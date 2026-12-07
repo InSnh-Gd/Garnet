@@ -178,6 +178,24 @@ static void test_ro_seqno_page_and_bar2_refusal() {
     garnet_seqno_page_publish(&pageB, &snapA);
     check(pageB.update_epoch == 0ull && pageB.gfx_retired == 0ull,
           "mismatched session_id snapshot refused without mutating target page");
+
+    // Shadow state is published strictly on opted-in WS pages and never regresses to older gen.
+    check((pageA.flags & RDNA4N_SEQNO_PAGE_F_SHADOW_STATE) == 0u && pageA.shadow_state == 0ull,
+          "non-WS seqno page keeps shadow_state isolated at zero");
+    GarnetSessionSeqnoSnapshot snapWs{};
+    snapWs.session_id = 22u;
+    snapWs.publish_shadow_state = true;
+    snapWs.shadow_state = garnet_seqno_page_pack_shadow_state(5ull, 3u);
+    garnet_seqno_page_publish(&pageB, &snapWs);
+    check((pageB.flags & RDNA4N_SEQNO_PAGE_F_SHADOW_STATE) != 0u &&
+          (pageB.shadow_state >> 16) == 5ull && (pageB.shadow_state & 0xFFFFu) == 3u,
+          "WS seqno page publishes packed shadow generation and active count");
+    garnet_seqno_page_publish_shadow_state(&pageB, garnet_seqno_page_pack_shadow_state(4ull, 0u));
+    check((pageB.shadow_state >> 16) == 5ull && (pageB.shadow_state & 0xFFFFu) == 3u,
+          "stale lower-generation shadow_state cannot overwrite newer WS snapshot");
+    garnet_seqno_page_publish_shadow_state(&pageB, garnet_seqno_page_pack_shadow_state(6ull, 0u));
+    check((pageB.shadow_state >> 16) == 6ull && (pageB.shadow_state & 0xFFFFu) == 0u,
+          "higher-generation shadow_state advances monotonically");
 }
 
 // ---- 2. Timeline Syncobj, HoL-DoS SW Queue, Mach Coalescing & Drain --------

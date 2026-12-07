@@ -1408,6 +1408,11 @@ static void nested_retire_locks_surface_cb(void *ctx) {
     gm_mutex_unlock(c->mu);
 }
 
+static void flush_with_concurrent_write_cb(void *ctx, const gm_vram_surf_entry_t *e) {
+    gm_vram_surf_cache_t *vc = (gm_vram_surf_cache_t *)ctx;
+    gm_vs_cache_mark_dirty(vc, e->vs_id, 5000ull);
+}
+
 static void test_lock_order_nested_pool_alloc_and_capture_syms(void) {
     /* Verify capture symbol matching covers WindowServer CaptureSurface/CGXCapture paths. */
     assert(gm_vs_caller_is_capture("CaptureSurfaceMetal::Populate"));
@@ -1450,6 +1455,40 @@ static void test_lock_order_nested_pool_alloc_and_capture_syms(void) {
     /* Next top-level reap (lock depth 0) drains the deferred callback cleanly. */
     gm_memory_pool_reap(&pool, ser, 1000000ull);
     assert(cb_ctx.calls == 1u);
+
+    /* Capture flush by iosurface_id must flush dirty Class 1 & Class 2 VRAM entries
+     * regardless of view format, preserve dirty_for_ios if a concurrent write advances
+     * write_gen mid-flush, and leave uncached capture destinations unpromoted. */
+    gm_vram_surf_cache_t vc;
+    gm_vs_cache_init(&vc, &vkd, &pool, true, false);
+    VkImage c1_img = VK_NULL_HANDLE, c2_img = VK_NULL_HANDLE;
+    uint64_t c1_id = 0ull, c2_id = 0ull;
+    bool c1_new = false;
+    VkImageLayout c1_lay = VK_IMAGE_LAYOUT_UNDEFINED;
+    assert(gm_vs_cache_bind_display(&vc, 7701u, 1920u, 1080u, 80u, 1000ull,
+                                    &c1_img, &c1_id, &c1_new, &c1_lay) == VK_SUCCESS);
+    gm_vs_cache_mark_dirty(&vc, c1_id, 2000ull);
+    assert(gm_vs_cache_observe_and_bind(&vc, 7702u, 512u, 512u, 80u, "SkyLight", 1000ull,
+                                        &c2_img, &c2_id) == VK_INCOMPLETE);
+    assert(gm_vs_cache_observe_and_bind(&vc, 7702u, 512u, 512u, 80u, "SkyLight", 2000ull,
+                                        &c2_img, &c2_id) == VK_SUCCESS);
+    gm_vs_cache_mark_dirty(&vc, c2_id, 3000ull);
+
+    uint32_t flushed = 0u;
+    assert(gm_vs_cache_flush_iosurface(&vc, 7701u, count_flush_one_cb, &flushed) == 1u);
+    assert(flushed == 1u);
+    /* Second capture flush of already-clean surface is a no-op. */
+    assert(gm_vs_cache_flush_iosurface(&vc, 7701u, count_flush_one_cb, &flushed) == 0u);
+    /* Concurrent write during flush preserves dirty_for_ios so next capture flushes again. */
+    assert(gm_vs_cache_flush_iosurface(&vc, 7702u, flush_with_concurrent_write_cb, &vc) == 1u);
+    assert(gm_vs_cache_flush_iosurface(&vc, 7702u, count_flush_one_cb, &flushed) == 1u);
+    assert(flushed == 2u);
+    assert(gm_vs_cache_flush_iosurface(&vc, 7702u, count_flush_one_cb, &flushed) == 0u);
+    assert(gm_vs_cache_flush_iosurface(&vc, 9999u, count_flush_one_cb, &flushed) == 0u);
+
+    gm_vs_cache_put(&vc, c1_id);
+    gm_vs_cache_put(&vc, c2_id);
+    gm_vs_cache_destroy(&vc);
 
     gm_mutex_destroy(&surf_mu);
     gm_impcache_destroy(&ic);

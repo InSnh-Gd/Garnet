@@ -749,6 +749,7 @@ void     n1c_hdp_invalidate_all(uint64_t gfxRet, uint64_t kcqRet,
                                 uint64_t sdmaRet, uint64_t vcnRet);
 void     n1c_session_seqno_publish_locked(Session *s);
 void     n1c_session_seqno_publish_all_irq_locked();
+void     n1c_session_seqno_publish_ws_shadow_state();
 void     n1c_timeline_init(BringupContext &ctx);
 void     n1c_timeline_shutdown(BringupContext &ctx);
 void     n1c_timeline_s3_quiesce();

@@ -142,6 +142,7 @@ public:
     bool isQuarantined() const;
     bool isS3Quiesced() const;
     uint32_t activeCount() const;
+    uint64_t shadowStateNoLock() const;
 
     // Selector 44: PRODUCER bind, CONSUMER_WS read-only bind, or UNBIND.
     kern_return_t bindShadow(const DeviceContext &dev,
@@ -222,6 +223,7 @@ private:
     void detachSlotLocked(uint32_t idx, bool forceLeak,
                           DetachedBacking *detached, uint32_t *detachedCount, uint32_t detachedCap);
     void drainAndFreeDetached(GMCContext &gmc, const DetachedBacking *items, uint32_t count);
+    void publishShadowStateLocked();
 
     IOLock              *lock_ { nullptr };
     ShadowVramLockHooks  vramHooks_ {};
@@ -246,6 +248,7 @@ private:
     volatile uint32_t    quiescing_ { 0u };
     volatile uint32_t    inFlight_ { 0u };
     volatile uint32_t    lockHeldDiag_ { 0u };
+    volatile uint64_t    atomicShadowState_ { 0ull };
 };
 
 } // namespace iosurf_shadow

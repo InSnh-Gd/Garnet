@@ -86,7 +86,25 @@ struct GarnetSessionSeqnoSnapshot {
     uint64_t sdma_slot_rptr[RDNA4N_SEQNO_SDMA_SLOTS];
     uint64_t sdma_slot_fence[RDNA4N_SEQNO_SDMA_SLOTS];
     uint64_t now_ns;
+    bool     publish_shadow_state;
+    uint64_t shadow_state;
 };
+
+static inline uint64_t garnet_seqno_page_pack_shadow_state(uint64_t gen, uint32_t active_count) {
+    return (gen << 16) | (uint64_t)(active_count & 0xFFFFu);
+}
+
+static inline void garnet_seqno_page_publish_shadow_state(struct rdna4n_session_seqno_page *page,
+                                                          uint64_t shadow_state) {
+    if (!page || shadow_state == 0ull) return;
+    uint64_t cur = __atomic_load_n(&page->shadow_state, __ATOMIC_RELAXED);
+    while ((shadow_state >> 16) > (cur >> 16)) {
+        if (__atomic_compare_exchange_n(&page->shadow_state, &cur, shadow_state,
+                                        false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+}
 
 /*
  * Publishes an isolated per-session seqno snapshot into `page`.
@@ -101,13 +119,17 @@ static inline void garnet_seqno_page_publish(struct rdna4n_session_seqno_page *p
     uint32_t flags = 0u;
     if (snap->gpu_hung)         flags |= RDNA4N_SEQNO_PAGE_F_HUNG;
     if (snap->session_poisoned) flags |= RDNA4N_SEQNO_PAGE_F_POISONED;
+    if (snap->publish_shadow_state && snap->shadow_state != 0ull) {
+        garnet_seqno_page_publish_shadow_state(page, snap->shadow_state);
+        flags |= RDNA4N_SEQNO_PAGE_F_SHADOW_STATE;
+    }
 
     const uint64_t gfx_ret = garnet_seqno_clamp_session(snap->global_gfx_retired, snap->session_gfx_emitted);
     const uint64_t cmp_ret = garnet_seqno_clamp_session(snap->global_compute_retired, snap->session_compute_emitted);
     const uint64_t sdma_ret = garnet_seqno_clamp_session(snap->global_sdma_retired, snap->session_sdma_emitted);
     const uint64_t vcn_ret = garnet_seqno_clamp_session(snap->global_vcn_retired, snap->session_vcn_emitted);
 
-    __atomic_store_n(&page->flags, flags, __ATOMIC_RELAXED);
+    __atomic_store_n(&page->flags, flags, __ATOMIC_RELEASE);
     __atomic_store_n(&page->gfx_emitted, snap->session_gfx_emitted, __ATOMIC_RELAXED);
     __atomic_store_n(&page->gfx_retired, gfx_ret, __ATOMIC_RELEASE);
     __atomic_store_n(&page->compute_emitted, snap->session_compute_emitted, __ATOMIC_RELAXED);

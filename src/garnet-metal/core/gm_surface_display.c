@@ -1634,6 +1634,50 @@ bool gm_vs_cache_flush_one(gm_vram_surf_cache_t *vc, uint64_t vs_id,
     return true;
 }
 
+uint32_t gm_vs_cache_flush_iosurface(gm_vram_surf_cache_t *vc, uint32_t iosurface_id,
+                                     void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                     void *ctx) {
+    if (!vc || iosurface_id == 0u || !flush_cb) return 0u;
+    gm_vram_surf_entry_t snaps[GM_VS_CACHE_CAP];
+    uint64_t snap_gens[GM_VS_CACHE_CAP];
+    uint32_t nsnaps = 0u;
+
+    gm_mutex_lock(&vc->surface_mu);
+    vc->capture_exclusions++;
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (e->occupied && !e->is_shadow_ro && e->admitted &&
+            e->iosurface_id == iosurface_id && e->dirty_for_ios) {
+            e->refcnt++;
+            snaps[nsnaps] = *e;
+            snap_gens[nsnaps] = e->write_gen;
+            nsnaps++;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
+
+    for (uint32_t k = 0u; k < nsnaps; ++k) {
+        flush_cb(ctx, &snaps[k]);
+    }
+
+    if (nsnaps > 0u) {
+        gm_mutex_lock(&vc->surface_mu);
+        for (uint32_t k = 0u; k < nsnaps; ++k) {
+            for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+                gm_vram_surf_entry_t *e = &vc->entries[i];
+                if (e->occupied && e->vs_id == snaps[k].vs_id) {
+                    if (e->refcnt > 0u) e->refcnt--;
+                    if (e->write_gen == snap_gens[k]) e->dirty_for_ios = false;
+                    vc->flushes_completed++;
+                    break;
+                }
+            }
+        }
+        gm_mutex_unlock(&vc->surface_mu);
+    }
+    return nsnaps;
+}
+
 void gm_vs_cache_put(gm_vram_surf_cache_t *vc, uint64_t vs_id) {
     if (!vc || vs_id == 0ull) return;
     uint32_t drop_sid = 0u;

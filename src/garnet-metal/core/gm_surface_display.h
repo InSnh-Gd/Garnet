@@ -462,6 +462,9 @@ void gm_vs_cache_set_seed(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios
 bool gm_vs_cache_flush_one(gm_vram_surf_cache_t *vc, uint64_t vs_id,
                            void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
                            void *ctx);
+uint32_t gm_vs_cache_flush_iosurface(gm_vram_surf_cache_t *vc, uint32_t iosurface_id,
+                                     void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                     void *ctx);
 
 void gm_vs_cache_put(gm_vram_surf_cache_t *vc, uint64_t vs_id);
 void gm_vs_cache_mark_dirty(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint64_t now_ns);

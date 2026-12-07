@@ -196,6 +196,7 @@ kern_return_t IosurfaceShadowManager::init(const DeviceContext &dev,
     __atomic_store_n(&quiescing_, 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&inFlight_, 0u, __ATOMIC_SEQ_CST);
     inited_ = true;
+    publishShadowStateLocked();
     lock_release(lock_, &lockHeldDiag_);
 
     SHADOW_LOG("init: full_bar=%u bar0=%lluMiB vram_limit=%lluMiB free=%lluMiB",
@@ -217,6 +218,7 @@ void IosurfaceShadowManager::shutdown(const DeviceContext &dev, GMCContext &gmc)
 
     lock_acquire(lock_, &lockHeldDiag_);
     inited_ = false;
+    publishShadowStateLocked();
     lock_release(lock_, &lockHeldDiag_);
 
     if (lock_) {
@@ -291,6 +293,17 @@ bool IosurfaceShadowManager::isS3Quiesced() const {
 
 uint32_t IosurfaceShadowManager::activeCount() const {
     return table_.active_count;
+}
+
+uint64_t IosurfaceShadowManager::shadowStateNoLock() const {
+    return __atomic_load_n(&atomicShadowState_, __ATOMIC_ACQUIRE);
+}
+
+void IosurfaceShadowManager::publishShadowStateLocked() {
+    const uint64_t prev = __atomic_load_n(&atomicShadowState_, __ATOMIC_RELAXED);
+    const uint64_t nextGen = (prev >> 16) + 1ull;
+    const uint64_t cnt = inited_ ? (static_cast<uint64_t>(table_.active_count) & 0xFFFFull) : 0ull;
+    __atomic_store_n(&atomicShadowState_, (nextGen << 16) | cnt, __ATOMIC_RELEASE);
 }
 
 kern_return_t IosurfaceShadowManager::verifyPageOwnershipUnlocked(
@@ -849,6 +862,7 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                 if (victimIdx != GARNET_SHADOW_SLOT_NONE) {
                     detachSlotLocked(victimIdx, /*forceLeak=*/false, detached, &detachedCount, 2u);
                     garnet_shadow_clear_slot(&table_, victimIdx);
+                    publishShadowStateLocked();
                     table_.total_evictions++;
 
                     // Release lock, drain victim GPU work, free victim VRAM, then re-lock.
@@ -959,6 +973,9 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
         }
     }
 
+    if (rc == kIOReturnSuccess || detachedCount > 0u) {
+        publishShadowStateLocked();
+    }
     lock_release(lock_, &lockHeldDiag_);
 
     if (pinsOwnedByLocal) {
@@ -1280,6 +1297,9 @@ void IosurfaceShadowManager::releaseSession(GMCContext &gmc, uint64_t sessionTok
             }
         }
     }
+    if (detachedCount > 0u) {
+        publishShadowStateLocked();
+    }
     lock_release(lock_, &lockHeldDiag_);
 
     if (detachedCount > 0u) {
@@ -1309,6 +1329,7 @@ void IosurfaceShadowManager::quarantineOnHang() {
     for (uint32_t r = 0u; r < kMaxRetiredShadows; ++r) {
         retired_[r] = RetiredShadow{};
     }
+    publishShadowStateLocked();
     lock_release(lock_, &lockHeldDiag_);
 
     for (uint32_t i = 0u; i < pinCount; ++i) {
@@ -1344,6 +1365,7 @@ kern_return_t IosurfaceShadowManager::s3Quiesce(const DeviceContext &dev,
         detachSlotLocked(i, /*forceLeak=*/false, detached, &detachedCount, GARNET_SHADOW_MAX_GLOBAL);
         garnet_shadow_clear_slot(&table_, i);
     }
+    publishShadowStateLocked();
     lock_release(lock_, &lockHeldDiag_);
 
     if (detachedCount > 0u) {
@@ -1364,6 +1386,7 @@ kern_return_t IosurfaceShadowManager::s3Resume(const DeviceContext &dev) {
     table_.s3_quiesced = false;
     table_.generation++;
     __atomic_store_n(&quiescing_, 0u, __ATOMIC_SEQ_CST);
+    publishShadowStateLocked();
     lock_release(lock_, &lockHeldDiag_);
     return kIOReturnSuccess;
 }

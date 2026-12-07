@@ -275,6 +275,15 @@ static void test_seqno_ro_page_and_bar2_deny(void) {
     f.seqno_page.flags = RDNA4N_SEQNO_PAGE_F_HUNG;
     assert(gm_seqno_page_is_faulted(&sp, &hung, &poisoned) && hung && !poisoned);
 
+    uint32_t sh_cnt = 99u;
+    uint64_t sh_gen = 99ull;
+    assert(!gm_seqno_page_shadow_state(&sp, &sh_cnt, &sh_gen) && sh_cnt == 0u && sh_gen == 0ull);
+    f.seqno_page.shadow_state = (7ull << 16) | 2ull;
+    f.seqno_page.flags = RDNA4N_SEQNO_PAGE_F_SHADOW_STATE;
+    assert(gm_seqno_page_shadow_state(&sp, &sh_cnt, &sh_gen) && sh_cnt == 2u && sh_gen == 7ull);
+    f.seqno_page.shadow_state = (8ull << 16) | 0ull;
+    assert(gm_seqno_page_shadow_state(&sp, &sh_cnt, &sh_gen) && sh_cnt == 0u && sh_gen == 8ull);
+
     gm_seqno_page_detach(&sp);
     assert(f.unmap_calls == 2u);
 }

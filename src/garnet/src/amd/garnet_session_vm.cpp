@@ -1369,6 +1369,7 @@ void n1c_close(const N1cRef &ref, const char *how) {
             }
         }
         gIosurfaceShadow.releaseSession(gCtx->gmc, sessTok, mustLeak);
+        n1c_session_seqno_publish_ws_shadow_state();
     }
     if (closeShadowHeap) {
         IOFree(closeShadowPins, static_cast<size_t>(closeShadowPinCap) * sizeof(CloseShadowPin));
@@ -2392,6 +2393,8 @@ void n1c_session_seqno_publish_locked(Session *s) {
     gSdmaUserRings.snapshotSessionSlotsNoLock(
         sessTok, &snap.owned_sdma_slot_mask, snap.sdma_slot_rptr, snap.sdma_slot_fence);
     snap.now_ns                  = n1c_now_ns();
+    snap.publish_shadow_state    = s->ws;
+    snap.shadow_state            = s->ws ? gIosurfaceShadow.shadowStateNoLock() : 0ull;
     // Invalidate HDP 7.0 read cache strictly BEFORE exposing newly retired seqnos in RO seqnoPage.
     n1c_hdp_invalidate_all(snap.global_gfx_retired, snap.global_compute_retired,
                            snap.global_sdma_retired, snap.global_vcn_retired);
@@ -2405,6 +2408,7 @@ void n1c_session_seqno_publish_all_irq_locked() {
     const uint64_t vcnRet  = gCtx ? gCtx->vcn.userRetired : 0ull;
     const bool hung        = n1c_hung();
     const uint64_t nowNs   = n1c_now_ns();
+    const uint64_t shState = gIosurfaceShadow.shadowStateNoLock();
 
     n1c_hdp_invalidate_all(gfxRet, cmpRet, sdmaRet, vcnRet);
 
@@ -2431,8 +2435,30 @@ void n1c_session_seqno_publish_all_irq_locked() {
         gSdmaUserRings.snapshotSessionSlotsNoLock(
             sessTok, &snap.owned_sdma_slot_mask, snap.sdma_slot_rptr, snap.sdma_slot_fence);
         snap.now_ns                  = nowNs;
+        snap.publish_shadow_state    = s->ws;
+        snap.shadow_state            = s->ws ? shState : 0ull;
         garnet_seqno_page_publish(page, &snap);
     }
+}
+
+void n1c_session_seqno_publish_ws_shadow_state() {
+    if (!gWaitLock) return;
+    const uint64_t shState = gIosurfaceShadow.shadowStateNoLock();
+    if (shState == 0ull) return;
+    IOLockLock(gWaitLock);
+    for (uint32_t i = 0u; i < kMaxSessions; ++i) {
+        rdna4n_session_seqno_page *page = gSeqnoPages[i];
+        Session *s = __atomic_load_n(&gSlot[i], __ATOMIC_ACQUIRE);
+        if (!page || !s || !s->ws) continue;
+        const uint32_t sessId = __atomic_load_n(&s->id, __ATOMIC_ACQUIRE);
+        if (sessId == 0u || page->session_id != sessId) continue;
+        garnet_seqno_page_publish_shadow_state(page, shState);
+        const uint32_t prevFlags = __atomic_load_n(&page->flags, __ATOMIC_RELAXED);
+        if ((prevFlags & RDNA4N_SEQNO_PAGE_F_SHADOW_STATE) == 0u) {
+            __atomic_fetch_or(&page->flags, RDNA4N_SEQNO_PAGE_F_SHADOW_STATE, __ATOMIC_RELEASE);
+        }
+    }
+    IOLockUnlock(gWaitLock);
 }
 
 void n1c_timeline_init(BringupContext &ctx) {
@@ -2550,12 +2576,14 @@ void n1c_iosurf_shadow_shutdown(BringupContext &ctx) {
 IOReturn n1c_iosurf_shadow_s3_quiesce(BringupContext &ctx, uint64_t timeoutUs) {
     if (!ctx.dev) return kIOReturnSuccess;
     const IOReturn rc = gIosurfaceShadow.s3Quiesce(*ctx.dev, ctx.gmc, timeoutUs);
+    n1c_session_seqno_publish_ws_shadow_state();
     return (rc == kIOReturnNotReady) ? kIOReturnSuccess : rc;
 }
 
 IOReturn n1c_iosurf_shadow_s3_resume(BringupContext &ctx) {
     if (!ctx.dev) return kIOReturnSuccess;
     const IOReturn rc = gIosurfaceShadow.s3Resume(*ctx.dev);
+    n1c_session_seqno_publish_ws_shadow_state();
     return (rc == kIOReturnNotReady) ? kIOReturnSuccess : rc;
 }
 
@@ -2852,6 +2880,7 @@ IOReturn n1c_iosurf_shadow_bind(const N1cRef &ref, task_t owningTask, uint32_t r
     caller.is_ws_or_admin = isWsOrAdmin;
 
     const kern_return_t kr = gIosurfaceShadow.bindShadow(*gCtx->dev, gCtx->gmc, caller, gin, &gout);
+    n1c_session_seqno_publish_ws_shadow_state();
     memcpy(out, &gout, sizeof(*out));
     return kr;
 }

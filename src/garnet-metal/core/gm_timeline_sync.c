@@ -120,6 +120,21 @@ bool gm_seqno_page_is_faulted(const gm_seqno_page_t *sp, bool *out_hung, bool *o
     return hung || poisoned;
 }
 
+bool gm_seqno_page_shadow_state(const gm_seqno_page_t *sp,
+                                uint32_t *out_active_count,
+                                uint64_t *out_bind_gen) {
+    if (out_active_count) *out_active_count = 0u;
+    if (out_bind_gen) *out_bind_gen = 0ull;
+    if (!sp || !sp->attached || !sp->page) return false;
+    const uint32_t flags = __atomic_load_n(&sp->page->flags, __ATOMIC_ACQUIRE);
+    if ((flags & RDNA4N_SEQNO_PAGE_F_SHADOW_STATE) == 0u) return false;
+    const uint64_t state = __atomic_load_n(&sp->page->shadow_state, __ATOMIC_ACQUIRE);
+    if (state == 0ull) return false;
+    if (out_active_count) *out_active_count = (uint32_t)(state & 0xFFFFu);
+    if (out_bind_gen) *out_bind_gen = (state >> 16);
+    return true;
+}
+
 /* ---- Kernel 64-bit timeline syncobj + IRQ async notify ---- */
 
 void gm_timeline_sync_init(gm_timeline_sync_t *ts,

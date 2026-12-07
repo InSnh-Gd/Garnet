@@ -88,12 +88,11 @@ GARNET_INTERNAL void rdna4_shadow_fence_release(uint64_t exportToken) {
     gm_shadow_fence_cache_release(&g_shadowFences, exportToken);
 }
 
-#define GM_SHADOW_NEG_CAP    128u
-#define GM_SHADOW_NEG_TTL_NS UINT64_C(250000000)
+#define GM_SHADOW_NEG_CAP 128u
 
 typedef struct {
     uint32_t sid;
-    uint64_t expire_ns;
+    uint64_t gen;
 } gm_shadow_neg_entry_t;
 
 static pthread_mutex_t       g_shadowNegMu = PTHREAD_MUTEX_INITIALIZER;
@@ -107,21 +106,30 @@ static int gm_shadow_io_seed(void *ctx,
     if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE || !g_radvRdna4nCall) return -ENOSYS;
     const bool isQuery = (in->flags == GARNET_SHADOW_SEED_F_QUERY);
     const uint32_t slot = in->iosurface_id & (GM_SHADOW_NEG_CAP - 1u);
-    if (isQuery && in->iosurface_id != 0u) {
-        const uint64_t nowNs = rdna4_now();
-        pthread_mutex_lock(&g_shadowNegMu);
-        const bool negHit = (g_shadowNegCache[slot].sid == in->iosurface_id &&
-                             nowNs < g_shadowNegCache[slot].expire_ns);
-        pthread_mutex_unlock(&g_shadowNegMu);
-        if (negHit) {
+    uint32_t shadowActive = 0u;
+    uint64_t shadowGen = 0ull;
+    const bool hasShadowState = isQuery &&
+        gm_seqno_page_shadow_state(&RDNA4R.seqnoPage, &shadowActive, &shadowGen);
+    if (hasShadowState) {
+        if (shadowActive == 0u) {
             memset(out, 0, sizeof(*out));
             return -ENOENT;
         }
-    } else if (in->iosurface_id != 0u) {
+        if (in->iosurface_id != 0u) {
+            pthread_mutex_lock(&g_shadowNegMu);
+            const bool negHit = (g_shadowNegCache[slot].sid == in->iosurface_id &&
+                                 g_shadowNegCache[slot].gen == shadowGen);
+            pthread_mutex_unlock(&g_shadowNegMu);
+            if (negHit) {
+                memset(out, 0, sizeof(*out));
+                return -ENOENT;
+            }
+        }
+    } else if (!isQuery && in->iosurface_id != 0u) {
         pthread_mutex_lock(&g_shadowNegMu);
         if (g_shadowNegCache[slot].sid == in->iosurface_id) {
             g_shadowNegCache[slot].sid = 0u;
-            g_shadowNegCache[slot].expire_ns = 0ull;
+            g_shadowNegCache[slot].gen = 0ull;
         }
         pthread_mutex_unlock(&g_shadowNegMu);
     }
@@ -129,12 +137,13 @@ static int gm_shadow_io_seed(void *ctx,
     int rc = g_radvRdna4nCall(RDNA4R.dev, RDNA4N_SEL_IOSURF_SHADOW_SEED,
                               NULL, 0u, in, sizeof(*in),
                               NULL, NULL, out, &outSz);
-    if (isQuery && in->iosurface_id != 0u &&
-        (rc != 0 || outSz != sizeof(*out) || out->status != GARNET_SHADOW_OK || out->shadow_seed == 0ull)) {
-        const uint64_t expNs = rdna4_now() + GM_SHADOW_NEG_TTL_NS;
+    /* Stamp negative misses with pre-ioctl shadowGen only on definitive NOT_FOUND
+     * (never on GARNET_SHADOW_OK); any bind/unbind bumps shadowGen immediately. */
+    if (hasShadowState && in->iosurface_id != 0u &&
+        (rc == -ENOENT || (outSz == sizeof(*out) && out->status == GARNET_SHADOW_ERR_NOT_FOUND))) {
         pthread_mutex_lock(&g_shadowNegMu);
         g_shadowNegCache[slot].sid = in->iosurface_id;
-        g_shadowNegCache[slot].expire_ns = expNs;
+        g_shadowNegCache[slot].gen = shadowGen;
         pthread_mutex_unlock(&g_shadowNegMu);
     }
     if (rc != 0) return rc;
@@ -662,8 +671,9 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
         callerSym = "CaptureSurface";
     }
     if (gm_vs_caller_is_capture(callerSym)) {
-        /* Guardrail #4: Evict & UNBIND any cached read-only shadow for this IOSurface
-         * before falling back to the DRAM IOSurface path for capture/SCStream callers. */
+        /* Guardrail #4: Evict/UNBIND any cached Tier-2 read-only shadow AND synchronously
+         * flush any dirty Class 1/2 VRAM entry for this IOSurface to DRAM before falling
+         * back to the DRAM IOSurface path for capture/SCStream/VNC callers. */
         uint64_t unusedSeed = 0ull;
         (void)gm_vs_cache_try_bind_shadow(&g_vsCache, tex->_iosId,
                                           (uint32_t)tex->_w, (uint32_t)tex->_h,
@@ -673,6 +683,7 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
             (void)gm_vs_cache_flush_shadow_idle(&g_vsCache, nowNs, true,
                                                 gm_surface_shadow_flush_cb, NULL);
         }
+        (void)gm_vs_cache_flush_iosurface(&g_vsCache, tex->_iosId, gm_surface_flush_cb, NULL);
         return NO;
     }
 
@@ -1334,13 +1345,15 @@ typedef struct {
     garnet_colorspace_t cs;
 } gm_scan_cs_cache_entry_t;
 
-#define GM_SCAN_SURF_CS_CAP 16u
+#define GM_SCAN_SURF_CS_CAP    16u
+#define GM_SCAN_SURF_CS_TTL_NS UINT64_C(200000000)
 typedef struct {
     bool                valid;
     uint32_t            sid;
     size_t              alloc;
     uint32_t            fourcc;
     uint32_t            seed;
+    uint64_t            expire_ns;
     garnet_colorspace_t cs;
 } gm_scan_surf_cs_entry_t;
 
@@ -1423,12 +1436,13 @@ static garnet_colorspace_t gm_scanout_query_iosurface_cs(IOSurfaceRef surf) {
     const size_t alloc = IOSurfaceGetAllocSize(surf);
     const uint32_t fourcc = (uint32_t)IOSurfaceGetPixelFormat(surf);
     const uint32_t seed = IOSurfaceGetSeed(surf);
+    const uint64_t nowNs = rdna4_now();
 
     pthread_mutex_lock(&g_scanCsMu);
     for (uint32_t i = 0u; i < GM_SCAN_SURF_CS_CAP; ++i) {
         const gm_scan_surf_cs_entry_t *e = &g_scanSurfCsCache[i];
         if (e->valid && e->sid == sid && e->alloc == alloc &&
-            e->fourcc == fourcc && e->seed == seed) {
+            e->fourcc == fourcc && e->seed == seed && nowNs < e->expire_ns) {
             garnet_colorspace_t hit = e->cs;
             pthread_mutex_unlock(&g_scanCsMu);
             return hit;
@@ -1468,6 +1482,7 @@ static garnet_colorspace_t gm_scanout_query_iosurface_cs(IOSurfaceRef surf) {
         .alloc = alloc,
         .fourcc = fourcc,
         .seed = seed,
+        .expire_ns = nowNs + GM_SCAN_SURF_CS_TTL_NS,
         .cs = cs,
     };
     pthread_mutex_unlock(&g_scanCsMu);

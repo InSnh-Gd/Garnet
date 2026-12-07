@@ -385,8 +385,9 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_sdma_submit_out) == 32, "rdna4n_sdma_s
 #define RDNA4N_SEQNO_PAGE_VERSION  1u
 #define RDNA4N_SEQNO_PAGE_BYTES    4096u
 #define RDNA4N_SEQNO_SDMA_SLOTS    4u
-#define RDNA4N_SEQNO_PAGE_F_HUNG     (1u << 0)
-#define RDNA4N_SEQNO_PAGE_F_POISONED (1u << 1)
+#define RDNA4N_SEQNO_PAGE_F_HUNG         (1u << 0)
+#define RDNA4N_SEQNO_PAGE_F_POISONED     (1u << 1)
+#define RDNA4N_SEQNO_PAGE_F_SHADOW_STATE (1u << 2) /* shadow_state valid (WindowServer page only) */
 
 struct rdna4n_session_seqno_page {
     uint32_t magic;
@@ -405,7 +406,8 @@ struct rdna4n_session_seqno_page {
     uint64_t sdma_slot_fence[RDNA4N_SEQNO_SDMA_SLOTS];
     uint64_t update_epoch;
     uint64_t last_irq_ns;
-    uint8_t  reserved[RDNA4N_SEQNO_PAGE_BYTES - 160u];
+    uint64_t shadow_state; /* bits[63:16]=monotonic bind gen, bits[15:0]=active shadow count */
+    uint8_t  reserved[RDNA4N_SEQNO_PAGE_BYTES - 168u];
 };
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_session_seqno_page) == 4096u, "rdna4n_session_seqno_page must be 4 KiB");
 
