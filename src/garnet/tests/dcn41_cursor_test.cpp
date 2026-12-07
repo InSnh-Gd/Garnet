@@ -873,6 +873,54 @@ void test_scaled_cursor_dims_and_positions() {
 		      "clamped upscale preserves bitmap-aligned hotspot without drift");
 	}
 
+	// >= 2x HiDPI downscales: far-edge backing pixel (scaledW - 1, scaledH - 1) MUST stay inside
+	// physical raster [0, timing - 1] (never rounding up to timingW / timingH and disappearing).
+	{
+		struct FarEdgeCase {
+			const char *label;
+			uint32_t scaledW, scaledH;
+			uint32_t timingW, timingH;
+		};
+		const FarEdgeCase cases[] = {
+			{ "2x-1080p", 3840u, 2160u, 1920u, 1080u },
+			{ "2x-1440p", 5120u, 2880u, 2560u, 1440u },
+			{ "2x-4K",    7680u, 4320u, 3840u, 2160u },
+		};
+		for (const auto &c : cases) {
+			uint32_t ow = 0u, oh = 0u, ohx = 0u, ohy = 0u;
+			int32_t ox = 0, oy = 0;
+
+			// hot = (0, 0) at rightmost/bottommost valid backing pixel (scaledW - 1, scaledH - 1).
+			scale_cursor_dims(64u, 64u, 0u, 0u, c.scaledW, c.scaledH, c.timingW, c.timingH, &ow, &oh, &ohx, &ohy);
+			check(ow == 32u && oh == 32u && ohx == 0u && ohy == 0u, c.label);
+			scale_cursor_position(static_cast<int32_t>(c.scaledW - 1u), static_cast<int32_t>(c.scaledH - 1u),
+			                      0u, 0u, ohx, ohy, c.scaledW, c.scaledH, c.timingW, c.timingH, &ox, &oy);
+			check(ox == static_cast<int32_t>(c.timingW - 1u) && oy == static_cast<int32_t>(c.timingH - 1u),
+			      "2x far-edge hot=(0,0) stays inside physical raster at (timingW-1, timingH-1)");
+
+			// hot > 0 at far-edge backing tip (scaledW - 1, scaledH - 1).
+			scale_cursor_dims(64u, 64u, 12u, 16u, c.scaledW, c.scaledH, c.timingW, c.timingH, &ow, &oh, &ohx, &ohy);
+			scale_cursor_position(static_cast<int32_t>(c.scaledW - 1u) - 12,
+			                      static_cast<int32_t>(c.scaledH - 1u) - 16,
+			                      12u, 16u, ohx, ohy, c.scaledW, c.scaledH, c.timingW, c.timingH, &ox, &oy);
+			check(ox + static_cast<int32_t>(ohx) == static_cast<int32_t>(c.timingW - 1u) &&
+			          oy + static_cast<int32_t>(ohy) == static_cast<int32_t>(c.timingH - 1u),
+			      "2x far-edge hot>0 tip lands inside physical raster at (timingW-1, timingH-1)");
+
+			// Origin (0,0), center, and out-of-bounds tip == scaled passthrough remain exact.
+			scale_cursor_position(0, 0, 0u, 0u, 0u, 0u, c.scaledW, c.scaledH, c.timingW, c.timingH, &ox, &oy);
+			check(ox == 0 && oy == 0, "2x origin stays (0,0)");
+			scale_cursor_position(static_cast<int32_t>(c.scaledW / 2u), static_cast<int32_t>(c.scaledH / 2u),
+			                      0u, 0u, 0u, 0u, c.scaledW, c.scaledH, c.timingW, c.timingH, &ox, &oy);
+			check(ox == static_cast<int32_t>(c.timingW / 2u) && oy == static_cast<int32_t>(c.timingH / 2u),
+			      "2x center stays exact");
+			scale_cursor_position(static_cast<int32_t>(c.scaledW), static_cast<int32_t>(c.scaledH),
+			                      0u, 0u, 0u, 0u, c.scaledW, c.scaledH, c.timingW, c.timingH, &ox, &oy);
+			check(ox == static_cast<int32_t>(c.timingW) && oy == static_cast<int32_t>(c.timingH),
+			      "2x out-of-bounds tip == scaled passes through unclamped");
+		}
+	}
+
 	// Zero / out-of-range / overflow boundary guards (no UB under UBSan).
 	{
 		uint32_t ow = 0u, oh = 0u, ohx = 0u, ohy = 0u;

@@ -172,6 +172,7 @@ bool AMDGarnetPrimaryFramebuffer::initCursorSlot(GarnetDriver *driver) {
         fCursorMcAddr         = mcAddr;
         fCursorSlotTotalBytes = slotTotalBytes;
         fCursorActiveSlot     = 0u;
+        fCursorProgrammedSlot = 0u;
         fCursorStage          = stage;
         fCursorPacked         = packed;
         __atomic_store_n(&fCursorReady, 1u, __ATOMIC_RELEASE);
@@ -211,6 +212,7 @@ void AMDGarnetPrimaryFramebuffer::teardownCursorSlot() {
         fCursorMcAddr = 0ull;
         fCursorSlotTotalBytes = 0u;
         fCursorActiveSlot = 0u;
+        fCursorProgrammedSlot = 0u;
         stage = fCursorStage;
         fCursorStage = nullptr;
         packed = fCursorPacked;
@@ -333,7 +335,7 @@ void AMDGarnetPrimaryFramebuffer::markCursorNeedsProgram() {
     IOLockUnlock(fCursorLock);
 }
 
-void AMDGarnetPrimaryFramebuffer::packAndUploadCursorLocked(GarnetDriver *driver,
+bool AMDGarnetPrimaryFramebuffer::packAndUploadCursorLocked(GarnetDriver *driver,
                                                             uint32_t timingW, uint32_t timingH,
                                                             uint32_t scaledW, uint32_t scaledH) {
     uint32_t outW = fCursorRawW;
@@ -349,18 +351,11 @@ void AMDGarnetPrimaryFramebuffer::packAndUploadCursorLocked(GarnetDriver *driver
     rdna4cursor::scale_and_pack_cursor_surface(
         fCursorStage, fCursorRawW, fCursorRawH, outW, outH, fCursorPacked);
 
-    fCursorW             = outW;
-    fCursorH             = outH;
-    fCursorHotX          = outHotX;
-    fCursorHotY          = outHotY;
-    fCursorPackedTimingW = timingW;
-    fCursorPackedTimingH = timingH;
-    fCursorPackedScaledW = scaledW;
-    fCursorPackedScaledH = scaledH;
-    fCursorNeedsProgram  = true;
-
-    const uint8_t nextSlot = rdna4cursor::cursor_next_slot(fCursorActiveSlot, fCursorSlotTotalBytes);
+    // Always upload into the slot NOT currently programmed in HUBP so repeated repacks
+    // before program_cursor_plane() never clobber the live hardware scanout slot.
+    const uint8_t nextSlot = rdna4cursor::cursor_next_slot(fCursorProgrammedSlot, fCursorSlotTotalBytes);
     const uint64_t slotOff = rdna4cursor::cursor_slot_byte_offset(nextSlot);
+    bool uploaded = false;
     if (fCursorSlotMap && fCursorSlotMap->getVirtualAddress() &&
         fCursorSlotMap->getLength() >= slotOff + rdna4cursor::kCursorSlotBytes) {
         memcpy(reinterpret_cast<uint8_t *>(fCursorSlotMap->getVirtualAddress()) + slotOff,
@@ -369,7 +364,7 @@ void AMDGarnetPrimaryFramebuffer::packAndUploadCursorLocked(GarnetDriver *driver
         if (driver && driver->deviceContext()) {
             (void)amdgpu::gmc_hdp_flush(*driver->deviceContext());
         }
-        fCursorActiveSlot = nextSlot;
+        uploaded = true;
     } else if (driver) {
         auto *dev = driver->deviceContext();
         auto *bc  = driver->bringupContext();
@@ -380,17 +375,34 @@ void AMDGarnetPrimaryFramebuffer::packAndUploadCursorLocked(GarnetDriver *driver
                 amdgpu::bar0_memcpy_to_vram(*dev, off, fCursorPacked, rdna4cursor::kCursorSlotBytes);
                 amdgpu::storeFence();
                 (void)amdgpu::gmc_hdp_flush(*dev);
-                fCursorActiveSlot = nextSlot;
+                uploaded = true;
             }
         }
     }
+
+    if (!uploaded) {
+        fCursorNeedsProgram = true;
+        return false;
+    }
+
+    fCursorActiveSlot    = nextSlot;
+    fCursorW             = outW;
+    fCursorH             = outH;
+    fCursorHotX          = outHotX;
+    fCursorHotY          = outHotY;
+    fCursorPackedTimingW = timingW;
+    fCursorPackedTimingH = timingH;
+    fCursorPackedScaledW = scaledW;
+    fCursorPackedScaledH = scaledH;
+    fCursorNeedsProgram  = true;
+    return true;
 }
 
 bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, bool visibilityChanged) {
     if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) == 0u || fCursorMcAddr == 0ull) {
         return false;
     }
-    if (fCursorW == 0u || fCursorH == 0u) {
+    if ((fCursorW == 0u || fCursorH == 0u) && (fCursorRawW == 0u || fCursorRawH == 0u)) {
         return true;
     }
 
@@ -407,8 +419,15 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
     if (fCursorRawW > 0u && fCursorRawH > 0u && fCursorStage && fCursorPacked &&
         (timingW != fCursorPackedTimingW || timingH != fCursorPackedTimingH ||
          scaledW != fCursorPackedScaledW || scaledH != fCursorPackedScaledH)) {
-        packAndUploadCursorLocked(drv, timingW, timingH, scaledW, scaledH);
+        if (!packAndUploadCursorLocked(drv, timingW, timingH, scaledW, scaledH)) {
+            drv->release();
+            return false;
+        }
         moveOnly = false;
+    }
+    if (fCursorW == 0u || fCursorH == 0u) {
+        drv->release();
+        return true;
     }
 
     const uint32_t pipe = __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE);
@@ -469,7 +488,10 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
                 ok = rdna4cursor::move_cursor_plane(hw, cfg, visibilityChanged);
             } else {
                 ok = rdna4cursor::program_cursor_plane(hw, cfg);
-                if (ok) fCursorNeedsProgram = false;
+                if (ok) {
+                    fCursorProgrammedSlot = fCursorActiveSlot;
+                    fCursorNeedsProgram = false;
+                }
             }
         }
     }
@@ -480,30 +502,33 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
 void AMDGarnetPrimaryFramebuffer::reprogramCursorAfterModeset() {
     if (!fCursorLock) return;
     GarnetDriver *drv = retainOwnerDriver();
-    bool needSubvpCheck = false;
+    bool dimsChanged = false;
     bool curVis = false;
     uint32_t curW = 0u, curH = 0u;
     IOLockLock(fCursorLock);
     if (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u &&
         !fCursorDpmsSuspended) {
+        const uint32_t prevW = fCursorW;
+        const uint32_t prevH = fCursorH;
         uint32_t timingW = 0u, timingH = 0u, scaledW = 0u, scaledH = 0u;
         loadActiveModeDims(&timingW, &timingH, &scaledW, &scaledH);
+        bool uploaded = true;
         if (fCursorRawW > 0u && fCursorRawH > 0u && fCursorStage && fCursorPacked &&
             (timingW != fCursorPackedTimingW || timingH != fCursorPackedTimingH ||
              scaledW != fCursorPackedScaledW || scaledH != fCursorPackedScaledH)) {
-            packAndUploadCursorLocked(drv, timingW, timingH, scaledW, scaledH);
-            needSubvpCheck = true;
+            uploaded = packAndUploadCursorLocked(drv, timingW, timingH, scaledW, scaledH);
         }
-        if (fCursorVisible && fCursorW > 0u && fCursorH > 0u) {
+        if (uploaded && fCursorVisible && fCursorW > 0u && fCursorH > 0u) {
             fCursorNeedsProgram = true;
             (void)programCursorHardwareLocked(/*moveOnly=*/false, /*visibilityChanged=*/true);
             curVis = true;
             curW = fCursorW;
             curH = fCursorH;
+            dimsChanged = (curW != prevW || curH != prevH);
         }
     }
     IOLockUnlock(fCursorLock);
-    if (needSubvpCheck && curVis) {
+    if (dimsChanged && curVis) {
         checkSubvpCursorEligibility(drv, curVis, curW, curH);
     }
     if (drv) drv->release();
@@ -576,7 +601,17 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorImage(void *cursorImage) {
 
     uint32_t timingW = 0u, timingH = 0u, scaledW = 0u, scaledH = 0u;
     loadActiveModeDims(&timingW, &timingH, &scaledW, &scaledH);
-    packAndUploadCursorLocked(drv, timingW, timingH, scaledW, scaledH);
+    const bool uploaded = packAndUploadCursorLocked(drv, timingW, timingH, scaledW, scaledH);
+    if (!uploaded) {
+        // Force a repack on the next attempt so a stale cached image isn't mistaken for the new one.
+        fCursorPackedTimingW = 0u;
+        fCursorPackedTimingH = 0u;
+        fCursorPackedScaledW = 0u;
+        fCursorPackedScaledH = 0u;
+        IOLockUnlock(fCursorLock);
+        if (drv) drv->release();
+        return kIOReturnError;
+    }
 
     bool ok = true;
     const bool dpmsBlanked = fCursorDpmsSuspended ||
@@ -621,7 +656,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setCursorState(SInt32 x, SInt32 y, bool vi
     }
 
     fCursorVisible = visible;
-    if (fCursorW == 0u || fCursorH == 0u ||
+    if (((fCursorW == 0u || fCursorH == 0u) && (fCursorRawW == 0u || fCursorRawH == 0u)) ||
         (!visibilityChanged && !fCursorNeedsProgram && (!visible || !posChanged))) {
         IOLockUnlock(fCursorLock);
         return kIOReturnSuccess;

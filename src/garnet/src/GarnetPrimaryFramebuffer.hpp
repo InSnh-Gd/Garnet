@@ -262,7 +262,7 @@ private:
     void     suspendCursorForDpms(GarnetDriver *driver);
     void     restoreCursorAfterDpms(GarnetDriver *driver);
     void     markCursorNeedsProgram();
-    void     packAndUploadCursorLocked(GarnetDriver *driver,
+    bool     packAndUploadCursorLocked(GarnetDriver *driver,
                                        uint32_t timingW, uint32_t timingH,
                                        uint32_t scaledW, uint32_t scaledH);
     bool     programCursorHardwareLocked(bool moveOnly = false, bool visibilityChanged = false);
@@ -402,6 +402,7 @@ private:
     uint64_t                    fCursorMcAddr   { 0ull };
     uint32_t                    fCursorSlotTotalBytes { 0u };
     uint8_t                     fCursorActiveSlot { 0u };
+    uint8_t                     fCursorProgrammedSlot { 0u };
     uint32_t                   *fCursorStage    { nullptr };
     uint32_t                   *fCursorPacked   { nullptr };
     uint32_t                    fCursorW        { 0u };

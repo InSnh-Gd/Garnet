@@ -144,15 +144,37 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(
         timing = {};
     }
 
-    rdna4fams2rt::KernelCursorSnapshot cursorSnap {};
-    if (fCursorLock) {
+    // Compute effective cursor footprint for the active (possibly just-switched) mode dims
+    // under fCursorLock before reprogramCursorAfterModeset() uploads the rescaled surface.
+    auto snapshotEffectiveCursor = [&](bool *visOut, uint32_t *wOut, uint32_t *hOut) {
+        if (!fCursorLock) {
+            *visOut = false;
+            *wOut = 0u;
+            *hOut = 0u;
+            return;
+        }
+        uint32_t timingW = 0u, timingH = 0u, scaledW = 0u, scaledH = 0u;
+        loadActiveModeDims(&timingW, &timingH, &scaledW, &scaledH);
         IOLockLock(fCursorLock);
-        cursorSnap.visible = fCursorVisible && !fCursorDpmsSuspended &&
-                             (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u);
-        cursorSnap.width   = fCursorW;
-        cursorSnap.height  = fCursorH;
+        const bool vis = fCursorVisible && !fCursorDpmsSuspended &&
+                         (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u);
+        uint32_t w = fCursorW;
+        uint32_t h = fCursorH;
+        if (fCursorRawW > 0u && fCursorRawH > 0u &&
+            (timingW != fCursorPackedTimingW || timingH != fCursorPackedTimingH ||
+             scaledW != fCursorPackedScaledW || scaledH != fCursorPackedScaledH)) {
+            rdna4cursor::scale_cursor_dims(
+                fCursorRawW, fCursorRawH, fCursorRawHotX, fCursorRawHotY,
+                scaledW, scaledH, timingW, timingH, &w, &h, nullptr, nullptr);
+        }
         IOLockUnlock(fCursorLock);
-    }
+        *visOut = vis;
+        *wOut = w;
+        *hOut = h;
+    };
+
+    rdna4fams2rt::KernelCursorSnapshot cursorSnap {};
+    snapshotEffectiveCursor(&cursorSnap.visible, &cursorSnap.width, &cursorSnap.height);
 
     ++fModeGeneration;
     if (fModeGeneration == 0ull) fModeGeneration = 1ull;
@@ -214,12 +236,9 @@ void AMDGarnetPrimaryFramebuffer::configureDmlFams2AndDetLocked(
                                          fFams2.underflowLatched || fUclkUnpinTripped));
 
     if (fFams2.subvpArmed && fCursorLock) {
-        IOLockLock(fCursorLock);
-        const bool curVis = fCursorVisible && !fCursorDpmsSuspended &&
-                            (__atomic_load_n(&fCursorReady, __ATOMIC_ACQUIRE) != 0u);
-        const uint32_t curW = fCursorW;
-        const uint32_t curH = fCursorH;
-        IOLockUnlock(fCursorLock);
+        bool curVis = false;
+        uint32_t curW = 0u, curH = 0u;
+        snapshotEffectiveCursor(&curVis, &curW, &curH);
         if (!rdna4cursor::mall_cursor_subvp_eligible(curVis, curW, curH)) {
             disarmFams2Locked(driver, rdna4fams2rt::DisarmReason::CursorIneligible, /*pinUclk=*/false);
             RDNA4LOG("primary-fb: SubVP disarmed after cursor update (%ux%u)", curW, curH);

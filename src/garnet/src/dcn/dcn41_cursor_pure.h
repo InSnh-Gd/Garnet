@@ -218,8 +218,20 @@ inline void scale_cursor_position(int32_t x, int32_t y,
         (scaledW != timingW || scaledH != timingH)) {
         const int64_t tipX = static_cast<int64_t>(x) + static_cast<int64_t>(rawHotX);
         const int64_t tipY = static_cast<int64_t>(y) + static_cast<int64_t>(rawHotY);
-        const int64_t physX = cursor_scale_round_i64(tipX, timingW, scaledW) - static_cast<int64_t>(outHotX);
-        const int64_t physY = cursor_scale_round_i64(tipY, timingH, scaledH) - static_cast<int64_t>(outHotY);
+        int64_t physTipX = cursor_scale_round_i64(tipX, timingW, scaledW);
+        int64_t physTipY = cursor_scale_round_i64(tipY, timingH, scaledH);
+        // Keep in-bounds backing tips [0, scaled - 1] inside physical raster [0, timing - 1]
+        // when scaled >= 2 * timing (where tip = scaled - 1 rounds to timing).
+        if (tipX >= 0 && tipX < static_cast<int64_t>(scaledW) &&
+            physTipX >= static_cast<int64_t>(timingW)) {
+            physTipX = static_cast<int64_t>(timingW - 1u);
+        }
+        if (tipY >= 0 && tipY < static_cast<int64_t>(scaledH) &&
+            physTipY >= static_cast<int64_t>(timingH)) {
+            physTipY = static_cast<int64_t>(timingH - 1u);
+        }
+        const int64_t physX = physTipX - static_cast<int64_t>(outHotX);
+        const int64_t physY = physTipY - static_cast<int64_t>(outHotY);
         px = physX < INT32_MIN ? INT32_MIN : (physX > INT32_MAX ? INT32_MAX : static_cast<int32_t>(physX));
         py = physY < INT32_MIN ? INT32_MIN : (physY > INT32_MAX ? INT32_MAX : static_cast<int32_t>(physY));
     }
