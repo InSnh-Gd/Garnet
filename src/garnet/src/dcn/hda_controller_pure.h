@@ -438,6 +438,7 @@ public:
 	}
 
 	OpResult shutdownLink() {
+		activeCvt_ = 0u;
 		uint32_t gctl = io_.read32(kRegGCTL);
 		if (gctl == 0xFFFFFFFFu) {
 			return OpResult::failure(Err::Timeout, 9u);

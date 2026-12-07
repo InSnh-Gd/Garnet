@@ -41,6 +41,9 @@ bool s3_restore_and_verify_pci(IOPCIDevice *pci,
 // Inspect companion PCI Function 1 AMD HDA audio device (1002:AB40, class 0x04).
 void s3_inspect_companion_audio(IOPCIDevice *gpuPci, bool *outPresent, bool *outInD3);
 
+// Return true iff PCI function is live, has Command.MSE enabled, and PMCSR is in D0.
+bool pci_mmio_accessible(IOPCIDevice *pci);
+
 // Quiesce a PCIe function for S5 shutdown or warm restart: clear BME, set INTX_DIS,
 // clear PMCSR.PME_En, RW1C-clear PMCSR.PME_Status, and enter D3hot only on power-off.
 bool pci_s5_quiesce_device(IOPCIDevice *pci, bool enterD3hot);

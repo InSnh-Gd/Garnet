@@ -76,6 +76,7 @@ private:
 	void publishTelemetryLocked(bool force);
 	void updateTelemetryLocked();
 	void telemetryFired();
+	void detachTimerUnlocked();
 	static void telemetryTrampoline(OSObject *target, IOTimerEventSource *sender);
 	static IOReturn stopTimerAction(OSObject *owner, void *arg0, void *arg1,
 	                                void *arg2, void *arg3);

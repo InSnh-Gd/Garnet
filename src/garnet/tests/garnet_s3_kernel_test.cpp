@@ -361,16 +361,29 @@ static void test_pci_s5_quiesce() {
         expect_u("S5 PowerOff D3hot delay ms", delayMs, 10u);
     }
 
-    // 2. Warm restart: clear BME/INTX_DIS/PME_En/PME_Status but keep D0 with zero delay
+    // 2. Warm restart from D3hot: clear PME_En/PME_Status, transition D3hot->D0 + 10 ms recovery delay
     {
         auto cfg = makeCfg(0x0007u, kPciStatusCapList, 0x64u);
         set16(cfg, 0x64u, 0x0001u);
         set16(cfg, 0x68u, 0x010Bu); // PME_En=1, No_Soft_Reset=1, D3hot
         const PciS5QuiesceResult r = runQuiesce(cfg, false, &writes, &delays, &delayMs);
         expect(r.linkAlive && r.cmdUpdated && r.pmFound && r.pmUpdated && !r.enteredD3,
-               "Warm restart quiesce keeps D0");
+               "Warm restart quiesce from D3hot returns to D0");
         expect_u("Warm restart PMCSR D0", r.pmcsrAfter, 0x8008u);
-        expect_u("Warm restart zero D3hot delay", delays, 0u);
+        expect_u("Warm restart D3hot->D0 recovery delay calls", delays, 1u);
+        expect_u("Warm restart D3hot->D0 recovery delay ms", delayMs, 10u);
+    }
+
+    // 2b. Warm restart already in D0: keeps D0 with zero delay
+    {
+        auto cfg = makeCfg(0x0007u, kPciStatusCapList, 0x64u);
+        set16(cfg, 0x64u, 0x0001u);
+        set16(cfg, 0x68u, 0x0108u); // PME_En=1, No_Soft_Reset=1, D0
+        const PciS5QuiesceResult r = runQuiesce(cfg, false, &writes, &delays, &delayMs);
+        expect(r.linkAlive && r.cmdUpdated && r.pmFound && r.pmUpdated && !r.enteredD3,
+               "Warm restart already in D0 stays D0");
+        expect_u("Warm restart already-D0 PMCSR", r.pmcsrAfter, 0x8008u);
+        expect_u("Warm restart already-D0 zero delay", delays, 0u);
     }
 
     // 3. PowerOff already in D3hot: still clears PME_En and RW1C PME_Status without redundant sleep
@@ -422,6 +435,61 @@ static void test_pci_s5_quiesce() {
         expect(r.linkAlive && r.cmdUpdated && !r.pmFound && !r.pmUpdated,
                "0xFF cap pointer fails closed");
         expect_u("0xFF cap pointer single Command write", writes, 1u);
+    }
+
+    // 8. Non-PM 4-byte cap at 0xFC traverses cleanly to PM Cap at 0x64; PM Cap at 0xFC rejected
+    {
+        auto cfg = makeCfg(0x0007u, kPciStatusCapList, 0xFCu);
+        set16(cfg, 0xFCu, 0x6405u); // Non-PM cap at 0xFC, Next=0x64
+        set16(cfg, 0x64u, 0x0001u); // PM Cap at 0x64
+        set16(cfg, 0x68u, 0x0108u);
+        const PciS5QuiesceResult r = runQuiesce(cfg, true, &writes, &delays, &delayMs);
+        expect(r.pmFound && r.pmUpdated && r.pmCapOff == 0x64u,
+               "Non-PM cap at 0xFC traverses to PM cap at 0x64");
+        expect_u("0xFC traversal PMCSR updated", r.pmcsrAfter, 0x800Bu);
+
+        auto badPm = makeCfg(0x0007u, kPciStatusCapList, 0xFCu);
+        set16(badPm, 0xFCu, 0x0001u); // PM Cap at 0xFC would place PMCSR out of bounds (0x100)
+        const PciS5QuiesceResult rb = runQuiesce(badPm, true, &writes, &delays, &delayMs);
+        expect(!rb.pmFound && !rb.pmUpdated, "PM cap at 0xFC rejected fail-closed");
+    }
+
+    // 9. pci_mmio_accessible_pure: requires live VendorID, Command.MSE=1, and PMCSR D0
+    {
+        auto checkMmio = [](const std::vector<uint8_t> &cfg) {
+            return pci_mmio_accessible_pure(
+                [&](uint8_t off) -> uint8_t { return cfg[off]; },
+                [&](uint8_t off) -> uint16_t {
+                    return static_cast<uint16_t>(cfg[off] | (cfg[off + 1u] << 8));
+                });
+        };
+
+        auto cfg = makeCfg(0x0007u, kPciStatusCapList, 0x64u);
+        set16(cfg, kPciRegVendorId, 0x1002u);
+        set16(cfg, 0x64u, 0x0001u);
+        set16(cfg, 0x68u, 0x0008u); // D0
+        expect(checkMmio(cfg), "Live VendorID + MSE=1 + D0 allows MMIO");
+
+        // D3hot still reports VendorID=0x1002 but MUST reject MMIO
+        set16(cfg, 0x68u, 0x000Bu); // D3hot
+        expect(!checkMmio(cfg), "D3hot with VendorID=0x1002 rejects MMIO");
+
+        // D0 with Command.MSE=0 rejects MMIO
+        set16(cfg, 0x68u, 0x0008u);
+        set16(cfg, kPciRegCommand, 0x0004u); // BME=1, MSE=0
+        expect(!checkMmio(cfg), "Command.MSE=0 rejects MMIO");
+
+        // Dead VendorID (0xFFFF / 0x0000) rejects MMIO
+        set16(cfg, kPciRegCommand, 0x0007u);
+        set16(cfg, kPciRegVendorId, 0xFFFFu);
+        expect(!checkMmio(cfg), "VendorID=0xFFFF rejects MMIO");
+        set16(cfg, kPciRegVendorId, 0x0000u);
+        expect(!checkMmio(cfg), "VendorID=0x0000 rejects MMIO");
+
+        // Missing PM cap rejects MMIO fail-closed
+        set16(cfg, kPciRegVendorId, 0x1002u);
+        set16(cfg, kPciRegStatus, 0x0000u);
+        expect(!checkMmio(cfg), "Missing PM cap rejects MMIO fail-closed");
     }
 }
 

@@ -158,40 +158,57 @@ IOReturn GarnetDriver::s3SleepInterestTrampoline(void *target, void *, UInt32 me
     return rc;
 }
 
+bool GarnetDriver::mmioAccessibleForShutdown() const {
+    return amdgpu::pci_mmio_accessible(pciDevice) && !s3SuspendedOrQuarantined();
+}
+
 void GarnetDriver::quiesceForEarlyShutdown() {
     uint32_t expected = 0u;
     if (!__atomic_compare_exchange_n(&earlyShutdownDone, &expected, 1u, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        for (uint32_t i = 0u; i < 2000u; ++i) {
+            if (__atomic_load_n(&earlyShutdownDone, __ATOMIC_ACQUIRE) == 2u) break;
+            IOSleep(1);
+        }
         return;
     }
 
     // Inhibit and wake Runtime PM FIRST, then stop its poll timer permanently so
     // runpm_timer_dispatch can never enter D3hot or arm BacoAudioD3PME/ArmD3 during S5.
     amdgpu::runpm_set_s3_inhibit(runPm, true);
-    (void)amdgpu::runpm_ensure_awake(runPm);
+    const IOReturn wakeRc = amdgpu::runpm_ensure_awake(runPm);
     amdgpu::runpm_stop(runPm);
 
     quiesceThermalTelemetry();
     amdgpu::telemetry_v2_arm(false);
-    rdna4dcn::autoSecondarySuspendForS3(this);
     garnet_primary_fb_block_system_transitions(true);
-    garnet_primary_fb_disarm_fams2_for_sleep(this);
-    rdna4dcn::dmubHandoffSuspend();
 
-    const bool linkAlive = pciDevice && (pciDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFu);
+    const bool mmioOk = (wakeRc == kIOReturnSuccess) && mmioAccessibleForShutdown();
+    if (mmioOk) {
+        rdna4dcn::autoSecondarySuspendForS3(this);
+        garnet_primary_fb_disarm_fams2_for_sleep(this);
+        rdna4dcn::dmubHandoffSuspend();
+    }
+
     if (pmLock) IOLockLock(pmLock);
     amdgpu::smu_idle_dpm_stop(/*unclampGfxclk=*/false);
-    if (linkAlive) {
-        if (devCtx.smuOnline && !devCtx.graphicsPowerQuarantined()) {
+    if (mmioOk) {
+        // Capture pre-existing SMU/wake fault BEFORE Shutdown marks gfxoffPowerQuarantined.
+        s5PreExistingPowerFault = devCtx.graphicsPowerQuarantined() || bringup.smu.wakeUnverified;
+        if (devCtx.smuOnline && !s5PreExistingPowerFault) {
             const kern_return_t pr = amdgpu::smu_teardown_unclamp_gfxclk(devCtx, bringup.smu);
             RDNA4LOG("shutdown: GFXCLK unclamp %s (0x%x)",
                      pr == kIOReturnSuccess ? "applied" : "FAILED", (unsigned)pr);
         }
         (void)amdgpu::vcn5::quiesce(bringup);
         (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::Shutdown);
+    } else {
+        s5PreExistingPowerFault = true;
+        __atomic_store_n(&devCtx.gfxoffPowerQuarantined, true, __ATOMIC_RELEASE);
     }
     if (pmLock) IOLockUnlock(pmLock);
     garnet_primary_fb_drain_system_transitions();
+    __atomic_store_n(&earlyShutdownDone, 2u, __ATOMIC_RELEASE);
 }
 
 void GarnetDriver::systemWillShutdown(IOOptionBits specifier) {
@@ -206,18 +223,22 @@ void GarnetDriver::systemWillShutdown(IOOptionBits specifier) {
     RDNA4LOG("s5: systemWillShutdown specifier=0x%x (%s)",
              (unsigned)specifier, powerOff ? "power-off" : "restart");
 
-    // 1. Run early shutdown quiesce if priority sleep-wake interest was skipped (garnet-syssleep=0).
+    // 1. Run early shutdown quiesce (or wait if already running) to wake & stop RunPM.
     quiesceForEarlyShutdown();
 
-    // 2. Quiesce primary framebuffer timers, audio/VRR, FAMS2, VBL, and HPD before disabling
-    //    MSI/IH/engines (covers sibling IOPower ordering and BootKC late-bound instances).
+    // 2. Quiesce primary framebuffer (3-state atomic waits until any parallel PMHaltWorker
+    //    finishes FB teardown and sets fStopping=1 before GarnetDriver touches hardware).
     garnet_primary_fb_on_shutdown(this, specifier);
 
-    const bool linkAlive = pciDevice && (pciDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFu);
+    // 3. Fence all subsequent display-peer leases and driver callbacks before D3hot.
+    isStopping = true;
+    publishDisplayPeer(rdna4peer::kStateStopping);
 
-    // 3. Fence n1c user clients with a short bounded drain, then quarantine permanently
+    const bool mmioOk = mmioAccessibleForShutdown();
+
+    // 4. Fence n1c user clients with a short bounded drain, then quarantine permanently
     //    so no concurrent submission can race hardware teardown.
-    if (linkAlive && bringup.dev != nullptr) {
+    if (mmioOk && bringup.dev != nullptr) {
         const IOReturn fenceRc = amdgpu::n1c_pm_begin_suspend(bringup, 500u);
         if (fenceRc != kIOReturnSuccess) {
             RDNA4LOG("s5: n1c drain returned 0x%x — quarantining clients", (unsigned)fenceRc);
@@ -225,29 +246,37 @@ void GarnetDriver::systemWillShutdown(IOOptionBits specifier) {
         amdgpu::n1c_pm_quarantine();
     }
 
-    // 4. Disable DCN VBL and all 4 HPD interrupt sources, then disarm and drain host MSI.
-    if (linkAlive) {
+    // 5. Disable DCN VBL and all 4 HPD interrupt sources, then disarm and drain host MSI.
+    if (mmioOk) {
         rdna4dcn::primaryHpdShutdown();
         rdna4dcn::primaryVblShutdown();
     }
     teardownInterrupts();
 
-    // 5. Best-effort hardware quiesce: halt VCN/SDMA/MES/CP/MEC/IH/PSP and notify MP1
+    // 6. Best-effort hardware quiesce: halt VCN/SDMA/MES/CP/MEC/IH/PSP and notify MP1
     //    (PPSMC::PrepareMp1ForUnload = 0x2E) without IOMalloc GART backup.
-    if (linkAlive && bringup.dev != nullptr) {
+    if (mmioOk && bringup.dev != nullptr) {
         if (pmLock) IOLockLock(pmLock);
         const kern_return_t hkr = amdgpu::bringup_hw_suspend(
-            bringup, /*sendPrepareUnload=*/true, /*saveGartPt=*/false, /*bestEffort=*/true);
+            bringup, /*sendPrepareUnload=*/true, /*saveGartPt=*/false,
+            /*bestEffort=*/true, /*smuFaulted=*/s5PreExistingPowerFault);
         if (hkr != kIOReturnSuccess) {
             RDNA4LOG("s5: bringup_hw_suspend returned 0x%x (continuing to PCIe quiesce)",
                      (unsigned)hkr);
         }
         if (pmLock) IOLockUnlock(pmLock);
-    } else if (!linkAlive) {
-        RDNA4LOG("s5: PCIe link dead — skipping hardware quiesce");
+    } else {
+        if (pmLock) IOLockLock(pmLock);
+        devCtx.smuOnline          = false;
+        bringup.smuOnline         = false;
+        bringup.smu.shutdownSeen  = true;
+        bringup.smu.wakeUnverified = true;
+        (void)amdgpu::gfx_off_teardown(devCtx, bringup.smu);
+        if (pmLock) IOLockUnlock(pmLock);
+        RDNA4LOG("s5: MMIO inaccessible (D3hot/MSE=0/quarantined) — skipping hardware quiesce");
     }
 
-    // 6. Quiesce PCIe Func 0: BME=0, INTX_DIS=1, PMCSR.PME_En=0, RW1C PMCSR.PME_Status=1,
+    // 7. Quiesce PCIe Func 0: BME=0, INTX_DIS=1, PMCSR.PME_En=0, RW1C PMCSR.PME_Status=1,
     //    D3hot on power-off or keep D0 on warm restart.
     (void)amdgpu::pci_s5_quiesce_device(pciDevice, powerOff);
 
@@ -500,8 +529,11 @@ IOReturn GarnetDriver::performS3Suspend() {
     (void)amdgpu::s3_snapshot_pci(pciDevice, bar0Size, &s3PciSnap);
     if (irqSource) irqSource->disable();
     s3SavedStage = bringup.reached;
+    const bool preSmuFault = devCtx.graphicsPowerQuarantined() || bringup.smu.wakeUnverified;
     (void)amdgpu::gfx_off_power_event(devCtx, bringup.smu, amdgpu::GfxOffPowerEvent::WillSleep);
-    const kern_return_t hkr = amdgpu::bringup_hw_suspend(bringup, /*sendPrepareUnload=*/true);
+    const kern_return_t hkr = amdgpu::bringup_hw_suspend(
+        bringup, /*sendPrepareUnload=*/true, /*saveGartPt=*/true,
+        /*bestEffort=*/false, /*smuFaulted=*/preSmuFault);
     if (hkr != kIOReturnSuccess) {
         RDNA4LOG("s3: bringup_hw_suspend returned 0x%x", hkr);
     }

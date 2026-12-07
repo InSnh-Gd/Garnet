@@ -145,6 +145,8 @@ public:
     bool     s3OptInEnabled() const { return s3OptIn; }
     bool     s3SuspendedOrQuarantined() const;
     IOReturn ensureAwakeForDisplay();
+    void     quiesceForEarlyShutdown();
+    bool     mmioAccessibleForShutdown() const;
     bool     registerFramebufferPowerChild(IOService *fb);
     void     publishInterruptCounters();
 
@@ -240,7 +242,6 @@ private:
     // PM / S3 / RunPM (GarnetDriverPmS3.cpp)
     void     initPowerManagement();
     void     teardownPowerManagement();
-    void     quiesceForEarlyShutdown();
     IOReturn handleSystemSleepMessage(UInt32 messageType);
     IOReturn performS3Suspend();
     IOReturn performS3Resume();
@@ -316,8 +317,9 @@ private:
     amdgpu::RuntimePmController  runPm        {};
     bool                         primaryActive { true };
     bool                         isStopping   { false };
-    volatile uint32_t            earlyShutdownDone  { 0u };
-    volatile uint32_t            s5Quiesced         { 0u };
+    volatile uint32_t            earlyShutdownDone       { 0u };
+    volatile uint32_t            s5Quiesced              { 0u };
+    bool                         s5PreExistingPowerFault { false };
 };
 
 #endif /* GarnetDriver_hpp */

@@ -768,6 +768,13 @@ void runpm_stop(RuntimePmController &ctl) {
     }
 }
 
+bool pci_mmio_accessible(IOPCIDevice *pci) {
+    if (!pci) return false;
+    return garnets3::pci_mmio_accessible_pure(
+        [pci](uint8_t off) -> uint8_t { return pci->configRead8(off); },
+        [pci](uint8_t off) -> uint16_t { return pci->configRead16(off); });
+}
+
 bool pci_s5_quiesce_device(IOPCIDevice *pci, bool enterD3hot) {
     if (!pci) return false;
     const garnets3::PciS5QuiesceResult res = garnets3::pci_s5_quiesce_pure(

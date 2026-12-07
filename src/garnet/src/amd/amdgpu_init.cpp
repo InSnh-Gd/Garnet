@@ -569,17 +569,20 @@ static kern_return_t s3_restore_gart_pt(const DeviceContext &dev, BringupContext
 }
 
 kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
-                                 bool saveGartPt, bool bestEffort) {
+                                 bool saveGartPt, bool bestEffort,
+                                 bool smuFaulted) {
     if (!ctx.dev) return kIOReturnNotReady;
     if (ctx.hwSuspended) return kIOReturnSuccess;
     DeviceContext &dev = *ctx.dev;
 
-    // 1. Stop idle DPM, unclamp GFXCLK, and disallow GFXOFF before touching GC/SDMA/VCN.
-    smu_idle_dpm_stop(/*unclampGfxclk=*/!dev.graphicsPowerQuarantined());
-    if (dev.smuOnline && !dev.graphicsPowerQuarantined()) {
+    // 1. Stop idle DPM, unclamp GFXCLK, and tear down GFXOFF (including its workloop timer).
+    //    Do NOT gate on dev.graphicsPowerQuarantined(): WillSleep/Shutdown power events set
+    //    that flag right before hw_suspend to fence user submits while MP1 is still live.
+    smu_idle_dpm_stop(/*unclampGfxclk=*/!smuFaulted);
+    if (dev.smuOnline && !smuFaulted) {
         (void)smu_teardown_unclamp_gfxclk(dev, ctx.smu);
-        (void)gfx_off_teardown(dev, ctx.smu);
     }
+    (void)gfx_off_teardown(dev, ctx.smu);
     ctx.gfxOffAllowed = false;
 
     // 2. Quiesce VCN before tearing down MMHUB/GC/SMU.
@@ -591,7 +594,7 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
     }
 
     // 3. Disable GFX12 clock gating before halting SDMA/CP/MES.
-    if (ctx.rlc.inited && !dev.graphicsPowerQuarantined()) {
+    if (ctx.rlc.inited && !smuFaulted) {
         (void)rlc_set_clock_gating(dev, false, dev.ip.isResolved(IPBlock::SDMA1));
     }
 
@@ -646,8 +649,9 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
         }
     }
 
-    // 8. Notify MP1 before S3/S5 entry when requested (skipped on Runtime PM BACO path).
-    if (sendPrepareUnload && dev.smuOnline && !dev.graphicsPowerQuarantined()) {
+    // 8. Notify MP1 before S3/S5 entry when requested (skipped on Runtime PM BACO path
+    //    or when a pre-existing SMU/wake fault was observed before sleep/shutdown).
+    if (sendPrepareUnload && dev.smuOnline && !smuFaulted) {
         const kern_return_t sr = smu_prepare_mp1_for_unload(dev);
         if (sr != kIOReturnSuccess) {
             INIT_LOG("hw_suspend: smu_prepare_mp1_for_unload failed (%#x)%s", sr,

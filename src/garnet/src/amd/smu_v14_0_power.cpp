@@ -791,7 +791,7 @@ kern_return_t gfx_off_teardown(const DeviceContext &dev, SMUContext &smu) {
             }
         }
 
-        if (result == kIOReturnSuccess && gGfxOffSmu == &smu) {
+        if ((result == kIOReturnSuccess || smu.shutdownSeen) && gGfxOffSmu == &smu) {
             gGfxOffDev         = nullptr;
             gGfxOffSmu         = nullptr;
             gGfxOffBusyFn      = nullptr;

@@ -954,45 +954,62 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
     uint32_t expected = 0u;
     if (!__atomic_compare_exchange_n(&fS5Quiesced, &expected, 1u, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        for (uint32_t i = 0u; i < 2000u; ++i) {
+            if (__atomic_load_n(&fS5Quiesced, __ATOMIC_ACQUIRE) == 2u) break;
+            IOSleep(1);
+        }
         return;
     }
 
     (void)specifier;
     __atomic_store_n(&fSystemSleeping, 1u, __ATOMIC_RELEASE);
     garnet_primary_fb_block_system_transitions(true);
-    drainSystemTransitions();
 
     GarnetDriver *drv = knownDriver ? knownDriver : retainOwnerDriver();
     const bool ownDrv = (knownDriver == nullptr && drv != nullptr);
-    const bool linkAlive = drv && drv->pci() &&
-                           (drv->pci()->configRead16(kIOPCIConfigVendorID) != 0xFFFFu);
 
-    if (linkAlive) {
-        disarmFams2ForSleep(drv);
+    // Ensure RunPM is awake and stopped (and FAMS2 disarmed) before any BAR5 MMIO
+    // and before fStopping=1 fences disarmFams2ForSleep().
+    if (drv) {
+        drv->quiesceForEarlyShutdown();
     }
 
-    // Quiesce DDC and gamma strictly OUTSIDE fFbLock.
+    // Fence all subsequent cursor, property, audio, timer, and IRQ callbacks before D3hot.
+    __atomic_store_n(&fStopping, 1u, __ATOMIC_SEQ_CST);
+    drainSystemTransitions();
+    if (fCursorLock) {
+        IOLockLock(fCursorLock);
+        IOLockUnlock(fCursorLock);
+    }
+
+    const bool mmioOk = drv && drv->mmioAccessibleForShutdown();
+
+    // Quiesce DDC and gamma strictly OUTSIDE fFbLock (pure software state).
     garnet_ddc_on_s3_suspend(0u);
     garnet::dcn::sharedDisplayGammaController().quiesceAllForS3();
 
     // Permanently cancel and remove UCLK, VBL, and HPD timers (strictly outside locks).
     teardownUclkWatchdog();
-    syncHardwareVbl(false, linkAlive ? drv : nullptr);
-    vblDispatchDrain();
-    syncHardwareHpd(false, linkAlive ? drv : nullptr);
+    if (mmioOk) {
+        syncHardwareVbl(false, drv);
+        syncHardwareHpd(false, drv);
+    }
     teardownVblAndHpdTimers();
 
-    if (linkAlive && fFbLock) {
+    if (fFbLock) {
         IOLockLock(fFbLock);
-        teardownAudioAndVrrLocked(drv, "s5-shutdown");
+        if (mmioOk) {
+            teardownAudioAndVrrLocked(drv, "s5-shutdown");
+        }
         IOLockUnlock(fFbLock);
     }
 
-    if (linkAlive) {
+    if (mmioOk) {
         rdna4dcn::primaryHpdShutdown();
         rdna4dcn::primaryVblShutdown();
     }
 
+    __atomic_store_n(&fS5Quiesced, 2u, __ATOMIC_RELEASE);
     if (ownDrv) drv->release();
 }
 

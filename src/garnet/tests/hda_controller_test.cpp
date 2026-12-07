@@ -734,8 +734,8 @@ void testShutdownLink() {
 		assert(io.read16(rdna4hda::kRegWAKEEN) == 0u);
 	}
 
-	// 2. Nominal S5 shutdownLink(): stops CORB/RIRB, clears WAKEEN, RW1C STATESTS/INTSTS,
-	//    clears INTCTL, and drives GCTL.CRST=0 while preserving non-reset bits.
+	// 2. Nominal S5 shutdownLink(): stops CORB/RIRB, clears activeCvt_/WAKEEN,
+	//    RW1C STATESTS/INTSTS, clears INTCTL, and drives GCTL.CRST=0 while preserving non-reset bits.
 	{
 		MockIo io;
 		rdna4hda::Controller<MockIo> ctl(io);
@@ -746,6 +746,12 @@ void testShutdownLink() {
 		assert(ctl.probe(nullptr).ok());
 		assert(ctl.resetLink(nullptr).ok());
 		assert(ctl.initCommandRings(0x1000u, 0x2000u, corb, rirb).ok());
+
+		// Configure a live route so activeCvt_ is armed before shutdownLink().
+		rdna4hda::Topology topo {};
+		assert(ctl.discoverTopology(&topo).ok());
+		const uint16_t fmt = rdna4hda::pcmFormat(48000u, 16u, 2u);
+		assert(ctl.configureRoute(topo, 1u, 1u, 0xFFFFFFFFu, fmt, 1u, 2u, nullptr).ok());
 
 		io.write16(rdna4hda::kRegWAKEEN, 0x7FFFu);
 		io.write32(rdna4hda::kRegINTCTL, 0x80000001u);
@@ -764,6 +770,11 @@ void testShutdownLink() {
 		assert(io.intStsClears >= 1u);
 		assert((io.read32(rdna4hda::kRegGCTL) & rdna4hda::kGctlReset) == 0u);
 		assert((io.read32(rdna4hda::kRegGCTL) & rdna4hda::kGctlUnsol) != 0u);
+
+		// Verify activeCvt_ was cleared so a subsequent stopStream() issues zero CORB/IC verbs.
+		io.verbs.clear();
+		assert(ctl.stopStream(0u).ok());
+		assert(io.verbs.empty());
 	}
 
 	// 3. Stuck GCTL.CRST==1 fails closed after bounded <= 1 ms poll, after WAKEEN cleared.

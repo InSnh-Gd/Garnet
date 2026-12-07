@@ -543,13 +543,44 @@ void GarnetHDAU::telemetryFired() {
 	}
 }
 
-IOReturn GarnetHDAU::stopTimerAction(OSObject *owner, void *, void *, void *, void *) {
+IOReturn GarnetHDAU::stopTimerAction(OSObject *owner, void *arg0, void *arg1, void *, void *) {
 	GarnetHDAU *self = OSDynamicCast(GarnetHDAU, owner);
-	if (self && self->fTimer) {
-		(void)self->fTimer->cancelTimeout();
-		if (self->fWorkLoop) (void)self->fWorkLoop->removeEventSource(self->fTimer);
+	IOTimerEventSource *timer = static_cast<IOTimerEventSource *>(arg0);
+	IOWorkLoop *wl = static_cast<IOWorkLoop *>(arg1);
+	if (self && timer) {
+		(void)timer->cancelTimeout();
+		timer->disable();
+		if (wl) (void)wl->removeEventSource(timer);
 	}
 	return kIOReturnSuccess;
+}
+
+void GarnetHDAU::detachTimerUnlocked() {
+	IOTimerEventSource *timer = nullptr;
+	IOWorkLoop *wl = nullptr;
+	if (fLock) {
+		IOLockLock(fLock);
+		timer = fTimer;
+		fTimer = nullptr;
+		wl = fWorkLoop;
+		if (wl) wl->retain();
+		IOLockUnlock(fLock);
+	} else {
+		timer = fTimer;
+		fTimer = nullptr;
+		wl = fWorkLoop;
+		if (wl) wl->retain();
+	}
+	if (timer) {
+		if (wl) {
+			(void)wl->runAction(&GarnetHDAU::stopTimerAction, this, timer, wl);
+		} else {
+			(void)timer->cancelTimeout();
+			timer->disable();
+		}
+		timer->release();
+	}
+	if (wl) wl->release();
 }
 
 void GarnetHDAU::publishStaticProperties() {
@@ -898,19 +929,17 @@ IOReturn GarnetHDAU::setPowerState(unsigned long powerStateOrdinal,
 		IOTimerEventSource *cancelTimer = nullptr;
 		IOLockLock(fLock);
 		if (powerStateOrdinal == 0ul) {
+			const bool wasSuspended = fSuspended;
 			fSuspended = true;
 			if (fTimer) {
 				cancelTimer = fTimer;
 				cancelTimer->retain();
 			}
-			const bool linkAlive = !fPci || (fPci->configRead16(kIOPCIConfigVendorID) != 0xFFFFu);
-			if (linkAlive && fMmio) {
+			fRunning = 0u;
+			if (!wasSuspended && fMmio && amdgpu::pci_mmio_accessible(fPci)) {
 				(void)fCtl.stopStream(fStreamIndex);
-				fRunning = 0u;
 				publishTelemetryLocked(true);
 				(void)fCtl.shutdownLink();
-			} else {
-				fRunning = 0u;
 			}
 		} else if (fSuspended) {
 			if (fPci) {
@@ -954,37 +983,23 @@ void GarnetHDAU::systemWillShutdown(IOOptionBits specifier) {
 	const bool powerOff = (specifier == kIOMessageSystemWillPowerOff);
 	__atomic_store_n(&fReady, 0u, __ATOMIC_SEQ_CST);
 
-	// Stop and detach telemetry timer strictly OUTSIDE fLock so IOWorkLoop gate
-	// never inverts with telemetryFired().
-	if (fTimer) {
-		if (fWorkLoop) {
-			(void)fWorkLoop->runAction(&GarnetHDAU::stopTimerAction, this);
-		} else {
-			(void)fTimer->cancelTimeout();
-		}
-		IOTimerEventSource *timer = fTimer;
-		if (fLock) {
-			IOLockLock(fLock);
-			fTimer = nullptr;
-			IOLockUnlock(fLock);
-		} else {
-			fTimer = nullptr;
-		}
-		timer->release();
-	}
+	// Atomically swap fTimer to nullptr under fLock and detach outside fLock
+	// to prevent IOWorkLoop gate <-> fLock inversion and stop()/shutdown double-release.
+	detachTimerUnlocked();
 
-	const bool linkAlive = fPci && (fPci->configRead16(kIOPCIConfigVendorID) != 0xFFFFu);
 	if (fLock) {
 		IOLockLock(fLock);
+		const bool wasSuspended = fSuspended;
 		fSuspended = true;
-		if (linkAlive && fMmio) {
-			stopStreamLocked();
+		fRunning = 0u;
+		if (!wasSuspended && fMmio && amdgpu::pci_mmio_accessible(fPci)) {
+			(void)fCtl.stopStream(fStreamIndex);
 			(void)fCtl.shutdownLink();
-		} else {
-			fRunning = 0u;
 		}
 		IOLockUnlock(fLock);
-	} else if (linkAlive && fMmio) {
+	} else if (!fSuspended && fMmio && amdgpu::pci_mmio_accessible(fPci)) {
+		fSuspended = true;
+		fRunning = 0u;
 		(void)fCtl.stopStream(fStreamIndex);
 		(void)fCtl.shutdownLink();
 	}
@@ -995,25 +1010,19 @@ void GarnetHDAU::systemWillShutdown(IOOptionBits specifier) {
 
 void GarnetHDAU::stop(IOService *provider) {
 	__atomic_store_n(&fReady, 0u, __ATOMIC_SEQ_CST);
-	if (fTimer) {
-		if (fWorkLoop) {
-			(void)fWorkLoop->runAction(&GarnetHDAU::stopTimerAction, this);
-		} else {
-			(void)fTimer->cancelTimeout();
-		}
-		IOTimerEventSource *timer = fTimer;
-		if (fLock) {
-			IOLockLock(fLock);
-			fTimer = nullptr;
-			IOLockUnlock(fLock);
-		} else {
-			fTimer = nullptr;
-		}
-		timer->release();
-	}
-	if (fWorkLoop) {
-		fWorkLoop->release();
+	detachTimerUnlocked();
+	IOWorkLoop *wl = nullptr;
+	if (fLock) {
+		IOLockLock(fLock);
+		wl = fWorkLoop;
 		fWorkLoop = nullptr;
+		IOLockUnlock(fLock);
+	} else {
+		wl = fWorkLoop;
+		fWorkLoop = nullptr;
+	}
+	if (wl) {
+		wl->release();
 	}
 	teardown();
 	if (fPmInited) {
@@ -1034,11 +1043,12 @@ void GarnetHDAU::teardown() {
 	IOBufferMemoryDescriptor *cmdBuf = nullptr;
 	if (fLock) {
 		IOLockLock(fLock);
-		if (fMmio) {
+		const bool mmioOk = !fSuspended && fMmio && amdgpu::pci_mmio_accessible(fPci);
+		if (mmioOk) {
 			(void)fCtl.stopStream(fStreamIndex);
 		}
 		fRunning = 0u;
-		if (fCtl.haveRings()) (void)fCtl.stopCommandRings();
+		if (mmioOk && fCtl.haveRings()) (void)fCtl.stopCommandRings();
 		publishControlLocked(true);
 		fRouteValid = false;
 		__atomic_store_n(&fClientOpen, 0u, __ATOMIC_RELEASE);
