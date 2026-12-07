@@ -1524,6 +1524,65 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               "tombstoned slots 1 and 2 permanently refuse reuse (preserving leaked GART PTEs and BAR2 pages)");
     }
 
+    // Per-session 16-bit PASID helper + PASID lookup + async fault-isolation preserveLeakRecord semantics.
+    {
+        const uint16_t pZeroGen = garnet_umq_session_pasid(0u, 0u);
+        const uint16_t pBigIdA  = garnet_umq_session_pasid(5u, 70001u);
+        const uint16_t pBigIdB  = garnet_umq_session_pasid(6u, 70001u);
+        check(pZeroGen != 0u && pBigIdA != 0u && pBigIdB != 0u && pBigIdA != pBigIdB &&
+              (pBigIdA & 0x3Fu) == 5u && (pBigIdB & 0x3Fu) == 6u,
+              "garnet_umq_session_pasid produces unique non-zero 16-bit PASIDs even for session_id > 65535");
+
+        // Clean async fault eviction on slot 5: evictedPasid_ absorbs stale IH burst packets and clears on slot reuse.
+        rdna4n_umq_create_out cleanOut{};
+        const uint16_t pasid5 = garnet_umq_session_pasid(5u, 55u);
+        check(mgr.createQueue(dev, gmc, mes, 5u, 0x9005ull, pasid5, 0x555500000ull, in0a, ctrl0a, &cleanOut) == kIOReturnSuccess &&
+              hw.adds.back().process_id == pasid5,
+              "UMQ records 16-bit session PASID on MES_ADD_QUEUE");
+
+        uint32_t foundSlot = 0xFFFFFFFFu;
+        uint64_t foundTok  = 0ull;
+        bool evicted = true;
+        check(mgr.findSessionByPasid(pasid5, &foundSlot, &foundTok, &evicted) &&
+              foundSlot == 5u && foundTok == 0x9005ull && !evicted &&
+              !mgr.findSessionByPasid(0u, &foundSlot, &foundTok, &evicted),
+              "findSessionByPasid resolves active UMQ owner and rejects PASID 0");
+
+        check(mgr.releaseSession(dev, gmc, mes, 0x9005ull, /*forceLeak=*/false, /*preserveLeakRecord=*/true) == true &&
+              !mgr.sessionHasLeakedQueue(0x9005ull),
+              "clean async fault eviction returns true and leaves no leak record");
+        check(mgr.findSessionByPasid(pasid5, &foundSlot, &foundTok, &evicted) &&
+              foundSlot == 5u && evicted,
+              "findSessionByPasid identifies stale IH burst packets for already-evicted PASID");
+
+        // Reusing slot 5 with a new session clears evictedPasid_ for old pasid5.
+        const uint16_t pasid5New = garnet_umq_session_pasid(5u, 56u);
+        check(mgr.createQueue(dev, gmc, mes, 5u, 0x9056ull, pasid5New, 0x555600000ull, in0a, ctrl0a, &cleanOut) == kIOReturnSuccess &&
+              !mgr.findSessionByPasid(pasid5, &foundSlot, &foundTok, &evicted) &&
+              mgr.findSessionByPasid(pasid5New, &foundSlot, &foundTok, &evicted) &&
+              foundSlot == 5u && foundTok == 0x9056ull && !evicted,
+              "new queue on slot 5 clears prior evictedPasid_ and binds new PASID");
+        check(mgr.releaseSession(dev, gmc, mes, 0x9056ull) == true,
+              "cleanup slot 5 reused session succeeds");
+
+        // Failed async fault eviction on slot 6: preserveLeakRecord=true retains leakedSessionToken_ for n1c_close().
+        rdna4n_umq_create_out leakIsoOut{};
+        const uint16_t pasid6 = garnet_umq_session_pasid(6u, 66u);
+        check(mgr.createQueue(dev, gmc, mes, 6u, 0x9006ull, pasid6, 0x666600000ull, in0a, ctrl0a, &leakIsoOut) == kIOReturnSuccess,
+              "slot 6 UMQ creates cleanly for failed eviction test");
+        hw.nextRemoveRc = kIOReturnTimeout;
+        check(mgr.releaseSession(dev, gmc, mes, 0x9006ull, /*forceLeak=*/false, /*preserveLeakRecord=*/true) == false &&
+              mgr.sessionHasLeakedQueue(0x9006ull),
+              "failed async fault eviction with preserveLeakRecord=true retains leak record for n1c_close");
+        hw.nextRemoveRc = kIOReturnSuccess;
+        check(mgr.findSessionByPasid(pasid6, &foundSlot, &foundTok, &evicted) &&
+              foundSlot == 6u && evicted,
+              "failed async fault eviction still absorbs stale IH burst packets");
+        check(mgr.releaseSession(dev, gmc, mes, 0x9006ull) == false &&
+              !mgr.sessionHasLeakedQueue(0x9006ull),
+              "subsequent n1c_close releaseSession still observes mustLeak=true and clears leak record");
+    }
+
     // Unaffected slot 3 & slot 4 remain usable AND survive concurrent s3Resume vs createQueue & releaseSession!
     {
         rdna4n_umq_create_out out3{};

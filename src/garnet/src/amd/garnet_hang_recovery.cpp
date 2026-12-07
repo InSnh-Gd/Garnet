@@ -18,10 +18,11 @@ namespace {
 
 volatile uint32_t gHungLatch { 0u };
 
-// Asynchronous UTCL2 ring recovery worker so blocking MES RESET_QUEUE and
-// 500 ms ring probes never run synchronously on GarnetDriver's irqWorkLoop.
+// Asynchronous UTCL2 recovery worker so blocking MES RESET_QUEUE / REMOVE_QUEUE
+// and 500 ms ring probes never run synchronously on GarnetDriver's irqWorkLoop.
 constexpr uint32_t kUtcl2RecBitGfx = 1u << 0;
 constexpr uint32_t kUtcl2RecBitKcq = 1u << 1;
+constexpr uint32_t kUtcl2RecBitUmq = 1u << 2;
 
 thread_call_t     gUtcl2RecoverCall     { nullptr };
 volatile uint32_t gUtcl2RecoverStopping { 0u };
@@ -29,6 +30,7 @@ volatile uint32_t gUtcl2RecoverInFlight { 0u };
 volatile uint32_t gUtcl2RecoverMask     { 0u };
 volatile uint32_t gUtcl2RecoverSlot     { kMaxSessions };
 volatile uint32_t gUtcl2RecoverSessId   { 0u };
+volatile uint64_t gUtcl2FaultUmqTokens[kMaxSessions] {};
 
 void utcl2_async_recover_cb(thread_call_param_t, thread_call_param_t) {
     __atomic_fetch_add(&gUtcl2RecoverInFlight, 1u, __ATOMIC_SEQ_CST);
@@ -40,7 +42,26 @@ void utcl2_async_recover_cb(thread_call_param_t, thread_call_param_t) {
             }
             const uint32_t slot   = __atomic_load_n(&gUtcl2RecoverSlot, __ATOMIC_ACQUIRE);
             const uint32_t sessId = __atomic_load_n(&gUtcl2RecoverSessId, __ATOMIC_ACQUIRE);
-            if ((mask & kUtcl2RecBitKcq) != 0u) {
+            if ((mask & kUtcl2RecBitUmq) != 0u && gCtx && gCtx->dev) {
+                for (uint32_t s = 0u; s < kMaxSessions; ++s) {
+                    const uint64_t tok = __atomic_exchange_n(&gUtcl2FaultUmqTokens[s], 0ull, __ATOMIC_ACQ_REL);
+                    if (tok == 0ull || n1c_hung()) continue;
+                    const bool clean = gMesUmq.releaseSession(
+                        *gCtx->dev, gCtx->gmc, gCtx->mes, tok,
+                        /*forceLeak=*/false, /*preserveLeakRecord=*/true);
+                    if (clean) {
+                        (void)flush_mes_vmids();
+                    } else {
+                        AMDGPU_LOG("hang", "utcl2: MES UMQ evict incomplete slot=%u tok=0x%llx (mesTimeout=%u)",
+                                   s, static_cast<unsigned long long>(tok), mes_timeout_seen() ? 1u : 0u);
+                        if (mes_timeout_seen()) {
+                            hang_announce("utcl2-mes-umq-evict-timeout");
+                            break;
+                        }
+                    }
+                }
+            }
+            if ((mask & kUtcl2RecBitKcq) != 0u && !n1c_hung()) {
                 (void)kcq_recover("utcl2-kcq-stall", slot, sessId);
             }
             if ((mask & kUtcl2RecBitGfx) != 0u && !n1c_hung()) {
@@ -415,6 +436,14 @@ void n1c_handle_utcl2_fault(const IHEntry &entry) {
         }
     }
 
+    // Resolve MES UMQ PASID owner BEFORE acquiring gVmidLock so gMesUmq.lock_ never nests inside gVmidLock.
+    uint32_t umqOwnerSlot   = kMaxSessions;
+    uint64_t umqOwnerTok    = 0ull;
+    bool     umqEvictedHit  = false;
+    const bool umqPasidHit =
+        rdna4utcl2::is_mes_vmid(pkt.vmid) &&
+        gMesUmq.findSessionByPasid(pkt.pasid, &umqOwnerSlot, &umqOwnerTok, &umqEvictedHit);
+
     rdna4utcl2::FaultDecision decision {};
     uint32_t ownerSlot = kMaxSessions;
     uint32_t ownerSessId = 0u;
@@ -422,11 +451,36 @@ void n1c_handle_utcl2_fault(const IHEntry &entry) {
 
     {
         ScopedLock vl(gVmidLock);
-        Session *ownerSess = find_session_for_vmid_locked(pkt.vmid);
+        Session *ownerSess = nullptr;
+        bool mesUmqOwner = false;
+        bool alreadyQuarantined = false;
+        if (rdna4utcl2::is_mes_vmid(pkt.vmid)) {
+            if (umqPasidHit && umqEvictedHit) {
+                // Stale in-flight IH fault packet from a UMQ session already isolated & evicted.
+                mesUmqOwner = true;
+                alreadyQuarantined = true;
+            } else if (umqPasidHit && umqOwnerSlot < kMaxSessions) {
+                Session *cand = __atomic_load_n(&gSlot[umqOwnerSlot], __ATOMIC_ACQUIRE);
+                if (cand && cand->open) {
+                    const uint32_t cid = __atomic_load_n(&cand->id, __ATOMIC_ACQUIRE);
+                    const uint64_t ctok = (static_cast<uint64_t>(cand->slot) << 32) | cid;
+                    if (cid != 0u && ctok == umqOwnerTok) {
+                        ownerSess = cand;
+                        mesUmqOwner = true;
+                        alreadyQuarantined = __atomic_load_n(&cand->faulted, __ATOMIC_ACQUIRE);
+                    }
+                }
+            }
+        } else {
+            ownerSess = find_session_for_vmid_locked(pkt.vmid);
+            alreadyQuarantined = gUtcl2Quarantine.is_quarantined(pkt.vmid);
+        }
+
         rdna4utcl2::FaultContext fctx {};
         fctx.ownerFound          = (ownerSess != nullptr);
         fctx.ownerIsWs           = (ownerSess != nullptr) && ownerSess->ws;
-        fctx.alreadyQuarantined  = gUtcl2Quarantine.is_quarantined(pkt.vmid);
+        fctx.mesUmqOwnerFound    = mesUmqOwner;
+        fctx.alreadyQuarantined  = alreadyQuarantined;
         fctx.gfxRingStalled      = gfxStalled;
         fctx.kcqRingStalled      = kcqStalled;
         fctx.mesAvailable        = gCtx->mes.sched_ucode_loaded;
@@ -450,6 +504,8 @@ void n1c_handle_utcl2_fault(const IHEntry &entry) {
 
         if (decision.action == rdna4utcl2::FaultAction::EscalateFullHang) {
             gUtcl2Quarantine.note_escalation();
+        } else if (decision.action == rdna4utcl2::FaultAction::IsolateMesUmq) {
+            newlyQuarantined = true;
         } else if (decision.action != rdna4utcl2::FaultAction::Ignore) {
             if (rdna4utcl2::is_pooled_user_vmid(pkt.vmid)) {
                 if (!ownerSess || !gVmidPool.quarantine(reinterpret_cast<uintptr_t>(ownerSess), pkt.vmid)) {
@@ -486,6 +542,18 @@ void n1c_handle_utcl2_fault(const IHEntry &entry) {
         return;
     }
 
+    if (decision.action == rdna4utcl2::FaultAction::IsolateMesUmq) {
+        AMDGPU_LOG("hang", "utcl2: isolated MES UMQ vmid=%u slot=%u id=%u client=0x%02x pasid=%u addr=0x%llx prot=0x%02x rw=%u",
+                   pkt.vmid, ownerSlot, ownerSessId, pkt.clientId, pkt.pasid,
+                   static_cast<unsigned long long>(pkt.addr), pkt.prot, pkt.rw ? 1u : 0u);
+        n1c_irq_notify();
+        if (ownerSlot < kMaxSessions && umqOwnerTok != 0ull) {
+            __atomic_store_n(&gUtcl2FaultUmqTokens[ownerSlot], umqOwnerTok, __ATOMIC_RELEASE);
+            schedule_utcl2_async_recovery(kUtcl2RecBitUmq, ownerSlot, ownerSessId);
+        }
+        return;
+    }
+
     if (newlyQuarantined) {
         AMDGPU_LOG("hang", "utcl2: isolated vmid=%u slot=%u id=%u client=0x%02x pasid=%u addr=0x%llx prot=0x%02x rw=%u",
                    pkt.vmid, ownerSlot, ownerSessId, pkt.clientId, pkt.pasid,
@@ -504,6 +572,9 @@ void n1c_handle_utcl2_fault(const IHEntry &entry) {
 void n1c_utcl2_shutdown() {
     __atomic_store_n(&gUtcl2RecoverStopping, 1u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gUtcl2RecoverMask, 0u, __ATOMIC_RELEASE);
+    for (uint32_t s = 0u; s < kMaxSessions; ++s) {
+        __atomic_store_n(&gUtcl2FaultUmqTokens[s], 0ull, __ATOMIC_RELEASE);
+    }
     thread_call_t call = __atomic_exchange_n(&gUtcl2RecoverCall, static_cast<thread_call_t>(nullptr), __ATOMIC_ACQ_REL);
     if (call) {
         (void)thread_call_cancel(call);

@@ -3120,12 +3120,13 @@ IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
     // resolve GTT sysmem backing for wptr/rptr (VMID-0 GART + zero-MMIO busy check),
     // and pin the backing BOs against BO_FREE / VA_UNMAP before handing VAs to MES 12.1.
     GarnetUmqVaPinSet pins {};
+    const uint32_t rxFlags = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE;
     const uint32_t rwFlags = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE;
     const uint8_t *rptrCpuRaw = nullptr;
     const uint8_t *wptrCpuRaw = nullptr;
     mes_umq::UmqControlBacking ctrl {};
     bool vaOk = umq_validate_and_collect_pin_locked(s, in->ring_gpu_va, in->ring_size_bytes,
-                                                    RDNA4N_VM_PAGE_READABLE, pins) &&
+                                                    rxFlags, pins) &&
                 umq_validate_and_collect_pin_locked(s, in->rptr_gpu_va, 8ull, rwFlags, pins) &&
                 umq_validate_and_collect_pin_locked(s, in->wptr_gpu_va, 8ull, rwFlags, pins) &&
                 umq_resolve_control_page_locked(s, in->rptr_gpu_va, &ctrl.rptrPhysPage,
@@ -3150,7 +3151,7 @@ IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
 
     const uint64_t tok    = make_session_token(ref);
     const uint64_t rootPa = s->rootPa;
-    const uint32_t pid    = (s->ownerPid > 0) ? static_cast<uint32_t>(s->ownerPid) : ref.id;
+    const uint32_t pasid  = garnet_umq_session_pasid(ref.slot, ref.id);
     IOLockUnlock(s->lock);
 
     if (!gCtx || !gCtx->dev) {
@@ -3172,18 +3173,32 @@ IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
     }
 
     const IOReturn rc = gMesUmq.createQueue(*gCtx->dev, gCtx->gmc, gCtx->mes,
-                                            ref.slot, tok, pid, rootPa, *in, ctrl, out);
+                                            ref.slot, tok, pasid, rootPa, *in, ctrl, out);
+    bool lateFaulted = false;
     if (Session *sr = session_acquire(ref)) {
-        if (rc == kIOReturnSuccess &&
+        lateFaulted = (rc == kIOReturnSuccess) &&
+            (__atomic_load_n(&sr->faulted, __ATOMIC_ACQUIRE) ||
+             __atomic_load_n(&sr->poisoned, __ATOMIC_ACQUIRE));
+        if (rc == kIOReturnSuccess && !lateFaulted &&
             (gMesUmq.hasQueue(tok, out->queue_id) || gMesUmq.sessionHasLeakedQueue(tok))) {
             sr->umqPins[pinIdx].queue_id = out->queue_id;
-        } else {
+        } else if (!lateFaulted) {
             umq_unpin_slot_locked(sr, pinIdx);
         }
         IOLockUnlock(sr->lock);
     } else if (rc == kIOReturnSuccess) {
         (void)gMesUmq.destroyQueue(*gCtx->dev, gCtx->gmc, gCtx->mes, tok, out->queue_id);
         return kIOReturnNotOpen;
+    }
+    if (lateFaulted) {
+        const IOReturn drc = gMesUmq.destroyQueue(*gCtx->dev, gCtx->gmc, gCtx->mes, tok, out->queue_id);
+        if (drc == kIOReturnSuccess || drc == kIOReturnNotFound) {
+            if (Session *sr = session_acquire(ref)) {
+                umq_unpin_slot_locked(sr, pinIdx);
+                IOLockUnlock(sr->lock);
+            }
+        }
+        return kIOReturnAborted;
     }
     return rc;
 }

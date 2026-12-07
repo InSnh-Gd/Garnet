@@ -203,14 +203,51 @@ void test_single_vmid_quarantine_vs_ws_and_vmid0_escalation() {
                d.escalationReason == rdna4utcl2::EscalationReason::KernelVmid0,
            "VMID 0 kernel fault always escalates to full recovery");
 
-    // 7. MES-reserved VMID 3 fails closed.
+    // 7. MES-reserved VMID 3 with no owning UMQ session fails closed.
     make_raw_iv(dw, rdna4utcl2::kIhClientVmc, 0u, 0u, 3u, 1u, 300ull, 0u, 0u,
                 0x0000000000400000ull, false, false);
     expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "reserved VMID 3 packet decodes");
     d = rdna4utcl2::decide_fault_action(pkt, ctx);
     expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
                d.escalationReason == rdna4utcl2::EscalationReason::ReservedMesVmid,
-           "MES-reserved VMID escalates fail-closed");
+           "unowned MES-reserved VMID escalates fail-closed");
+
+    // 7b. Owned non-WS MES UMQ fault on VMID 1..7 isolates ONLY that UMQ session without parking VMID root.
+    make_raw_iv(dw, rdna4utcl2::kIhClientGfx, 0u, 64u, 1u, 0u, 310ull, 0x00C3u, 0u,
+                0x0000000100000000ull, false, false);
+    expect(rdna4utcl2::decode_ih_fault_raw(dw, &pkt), "MES VMID 1 UMQ packet decodes");
+    ctx = rdna4utcl2::FaultContext{};
+    ctx.ownerFound       = true;
+    ctx.ownerIsWs        = false;
+    ctx.mesUmqOwnerFound = true;
+    ctx.mesAvailable     = true;
+    d = rdna4utcl2::decide_fault_action(pkt, ctx);
+    expect(d.action == rdna4utcl2::FaultAction::IsolateMesUmq &&
+               !d.parkVmidRoot && d.markSessionFaulted && d.clearVmFaultRegs,
+           "owned non-WS MES VMID 1..7 fault isolates UMQ session without global hang or root parking");
+
+    // 7c. Duplicate / stale burst fault on already-faulted or evicted MES UMQ is ignored after clearing regs.
+    ctx.alreadyQuarantined = true;
+    d = rdna4utcl2::decide_fault_action(pkt, ctx);
+    expect(d.action == rdna4utcl2::FaultAction::Ignore && d.clearVmFaultRegs,
+           "duplicate or post-eviction MES UMQ fault is ignored cleanly");
+
+    // 7d. WindowServer owner on MES VMID or FED/UCE on owned MES UMQ still fails closed.
+    ctx.alreadyQuarantined = false;
+    ctx.ownerIsWs = true;
+    d = rdna4utcl2::decide_fault_action(pkt, ctx);
+    expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
+               d.escalationReason == rdna4utcl2::EscalationReason::ReservedMesVmid,
+           "WS owner on MES VMID escalates fail-closed");
+
+    ctx.ownerIsWs = false;
+    rdna4utcl2::apply_mmio_fault_status(pkt, make_fault_status_lo(1u, 0x8u, 0u, false, 1u, false, true), 0u);
+    d = rdna4utcl2::decide_fault_action(pkt, ctx);
+    expect(d.action == rdna4utcl2::FaultAction::EscalateFullHang &&
+               d.escalationReason == rdna4utcl2::EscalationReason::FatalErrorDetected,
+           "UCE on owned MES UMQ VMID still triggers EscalateFullHang");
+    ctx = rdna4utcl2::FaultContext{};
+    ctx.mesAvailable = true;
 
     // 8. Hardware MMIO FED on a pooled client VMID 12 triggers EscalateFullHang.
     make_raw_iv(dw, rdna4utcl2::kIhClientUtcl2, 0u, 0u, 12u, 0u, 400ull, 5u, 0u,

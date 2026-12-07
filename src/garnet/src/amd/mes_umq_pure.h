@@ -384,9 +384,22 @@ static inline uint32_t garnet_umq_global_slot(uint32_t session_slot, uint32_t qu
     return session_slot * GARNET_UMQ_MAX_QUEUES_PER_SESSION + queue_subslot;
 }
 
+/*
+ * Computes a non-zero 16-bit MES process_id / GFX12 IH PASID uniquely identifying
+ * a session (low 6 bits = session_slot 0..63, high 10 bits = non-zero session_id
+ * generation). Both queues in a session share the same PASID/VMID while UTCL2 IH
+ * fault packets (16-bit PASID) resolve the exact session without PID > 65535 aliasing.
+ */
+static inline uint16_t garnet_umq_session_pasid(uint32_t session_slot, uint32_t session_id) {
+    uint32_t gen = session_id & 0x3FFu;
+    if (gen == 0u) gen = 1u;
+    return (uint16_t)((gen << 6) | (session_slot & 0x3Fu));
+}
+
 struct GarnetUmqEntry {
     bool     active;
     bool     hw_mapped;
+    uint16_t process_id;
     uint32_t queue_id;
     uint32_t session_slot;
     uint32_t queue_subslot;
@@ -482,6 +495,17 @@ static inline uint32_t garnet_umq_find_by_id(const struct GarnetUmqTable *t,
         if (t->slots[i].active &&
             t->slots[i].session_token == session_token &&
             t->slots[i].queue_id == queue_id) {
+            return i;
+        }
+    }
+    return GARNET_UMQ_SLOT_NONE;
+}
+
+static inline uint32_t garnet_umq_find_by_pasid(const struct GarnetUmqTable *t,
+                                                uint16_t pasid) {
+    if (!t || pasid == 0u) return GARNET_UMQ_SLOT_NONE;
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
+        if (t->slots[i].active && t->slots[i].process_id == pasid) {
             return i;
         }
     }

@@ -92,6 +92,7 @@ kern_return_t MesUmqManager::init(const DeviceContext &dev, const MESContext &me
     for (uint32_t s = 0u; s < GARNET_UMQ_MAX_SESSIONS; ++s) {
         sessionBacking_[s]     = UmqSessionBacking{};
         leakedSessionToken_[s] = 0ull;
+        evictedPasid_[s]       = 0u;
     }
     for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
         queueBacking_[i] = UmqQueueBacking{};
@@ -207,6 +208,33 @@ bool MesUmqManager::sessionHasLeakedQueue(uint64_t sessionToken) const {
     }
     IOLockUnlock(lock_);
     return leaked;
+}
+
+bool MesUmqManager::findSessionByPasid(uint16_t pasid,
+                                       uint32_t *outSessionSlot,
+                                       uint64_t *outSessionToken,
+                                       bool *outAlreadyEvicted) const {
+    if (outSessionSlot)    *outSessionSlot    = GARNET_UMQ_SLOT_NONE;
+    if (outSessionToken)   *outSessionToken   = 0ull;
+    if (outAlreadyEvicted) *outAlreadyEvicted = false;
+    if (!inited_ || !lock_ || pasid == 0u) return false;
+    IOLockLock(lock_);
+    const uint32_t gslot = garnet_umq_find_by_pasid(&table_, pasid);
+    if (gslot != GARNET_UMQ_SLOT_NONE) {
+        if (outSessionSlot)  *outSessionSlot  = table_.slots[gslot].session_slot;
+        if (outSessionToken) *outSessionToken = table_.slots[gslot].session_token;
+        IOLockUnlock(lock_);
+        return true;
+    }
+    const uint32_t slot = static_cast<uint32_t>(pasid & 0x3Fu);
+    if (slot < GARNET_UMQ_MAX_SESSIONS && evictedPasid_[slot] == pasid) {
+        if (outSessionSlot)    *outSessionSlot    = slot;
+        if (outAlreadyEvicted) *outAlreadyEvicted = true;
+        IOLockUnlock(lock_);
+        return true;
+    }
+    IOLockUnlock(lock_);
+    return false;
 }
 
 bool MesUmqManager::anyQueueBusy(bool consumeProgress) {
@@ -559,7 +587,13 @@ kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
     const uint64_t wptrGartMc = qb.wptrGartPageMc + ctrl.wptrPageOff;
     const uint64_t rptrGartMc = qb.rptrGartPageMc + ctrl.rptrPageOff;
 
-    // Populate the GFX12 GFX/Compute MQD page in VRAM before MES_ADD_QUEUE.
+    const uint16_t mesPasid =
+        (processId != 0u && processId <= 0xFFFFu)
+            ? static_cast<uint16_t>(processId)
+            : garnet_umq_session_pasid(sessionSlot, static_cast<uint32_t>(sessionToken & 0xFFFFFFFFull));
+
+    // Populate the GFX12 GFX/Compute MQD page in VRAM and publish PASID before MES_ADD_QUEUE
+    // so an immediate UTCL2 fault on the newly mapped queue resolves back to this session.
     IOLockLock(lock_);
     if (!table_.slots[gslot].active || table_.slots[gslot].queue_id != qid ||
         table_.quarantined || table_.s3_quiesced) {
@@ -570,6 +604,10 @@ kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
         rollbackSlotAndProcCtx(/*retainProc=*/false);
         out->status = quiesced ? GARNET_UMQ_ERR_NOT_READY : GARNET_UMQ_ERR_ABORTED;
         return quiesced ? kIOReturnNotReady : kUmqKrAborted;
+    }
+    table_.slots[gslot].process_id = mesPasid;
+    if (sessionSlot < GARNET_UMQ_MAX_SESSIONS && evictedPasid_[sessionSlot] != 0u) {
+        evictedPasid_[sessionSlot] = 0u;
     }
     populateMqdVramLocked(dev, gmc, table_.slots[gslot], qb);
     IOLockUnlock(lock_);
@@ -591,7 +629,7 @@ kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
     }
 
     MESAddQueueInput mesIn {};
-    mesIn.process_id                 = processId ? processId : (sessionSlot + 1u);
+    mesIn.process_id                 = mesPasid;
     mesIn.mqd_addr                   = mqdVa;
     mesIn.wptr_addr                  = wptrGartMc; // VMID-0 GART MC (never user-VMID VA)
     mesIn.doorbell_offset            = dbDw;
@@ -766,7 +804,8 @@ bool MesUmqManager::releaseSession(const DeviceContext &dev,
                                    GMCContext &gmc,
                                    MESContext &mes,
                                    uint64_t sessionToken,
-                                   bool forceLeak) {
+                                   bool forceLeak,
+                                   bool preserveLeakRecord) {
     if (!inited_ || !lock_ || !opLock_ || sessionToken == 0ull) return true;
     ScopedUmqLock opGuard(opLock_);
     if (!inited_ || !lock_) return true;
@@ -780,6 +819,7 @@ bool MesUmqManager::releaseSession(const DeviceContext &dev,
             break;
         }
         const uint32_t sessSlot = table_.slots[gslot].session_slot;
+        const uint16_t slotPasid = table_.slots[gslot].process_id;
         const uint32_t qType    = mes_queue_type_for(table_.slots[gslot].queue_type);
         const uint32_t dbOff    = table_.slots[gslot].doorbell_dword_offset;
         const uint64_t gangCtx  = table_.slots[gslot].gang_ctx_gpu_va;
@@ -788,6 +828,9 @@ bool MesUmqManager::releaseSession(const DeviceContext &dev,
         const bool hadGfxOff    = gfxOffHeld_[gslot];
         UmqQueueBacking qb      = queueBacking_[gslot];
         table_.slots[gslot].hw_mapped = false;
+        if (preserveLeakRecord && sessSlot < GARNET_UMQ_MAX_SESSIONS && slotPasid != 0u) {
+            evictedPasid_[sessSlot] = slotPasid;
+        }
         queueBacking_[gslot]    = UmqQueueBacking{};
         savedMesIn_[gslot]      = MESAddQueueInput{};
         gfxOffHeld_[gslot]      = false;
@@ -816,6 +859,9 @@ bool MesUmqManager::releaseSession(const DeviceContext &dev,
         IOLockLock(lock_);
         if (keepDma) {
             garnet_umq_tombstone_slot(&table_, gslot);
+            if (preserveLeakRecord && sessSlot < GARNET_UMQ_MAX_SESSIONS) {
+                leakedSessionToken_[sessSlot] = sessionToken;
+            }
         }
         garnet_umq_release_slot(&table_, gslot);
         syncActiveCountLocked();
@@ -826,7 +872,9 @@ bool MesUmqManager::releaseSession(const DeviceContext &dev,
     IOLockLock(lock_);
     for (uint32_t s = 0u; s < GARNET_UMQ_MAX_SESSIONS; ++s) {
         if (leakedSessionToken_[s] == sessionToken) {
-            leakedSessionToken_[s] = 0ull;
+            if (!preserveLeakRecord) {
+                leakedSessionToken_[s] = 0ull;
+            }
             allClean = false;
         }
     }

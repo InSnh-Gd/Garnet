@@ -113,6 +113,10 @@ public:
     uint32_t activeCount() const;
     bool hasQueue(uint64_t sessionToken, uint32_t queueId) const;
     bool sessionHasLeakedQueue(uint64_t sessionToken) const;
+    bool findSessionByPasid(uint16_t pasid,
+                            uint32_t *outSessionSlot,
+                            uint64_t *outSessionToken,
+                            bool *outAlreadyEvicted = nullptr) const;
 
     // Zero-MMIO sysmem check for IdleDpmGovernor / telemetry: returns true only
     // when an active mapped UMQ has unconsumed ring dwords or wptr movement.
@@ -150,7 +154,8 @@ public:
                         GMCContext &gmc,
                         MESContext &mes,
                         uint64_t sessionToken,
-                        bool forceLeak = false);
+                        bool forceLeak = false,
+                        bool preserveLeakRecord = false);
 
     void s3Quiesce(const DeviceContext &dev, MESContext &mes);
     void s3Resume(const DeviceContext &dev, GMCContext &gmc, MESContext &mes);
@@ -193,6 +198,7 @@ private:
     GarnetUmqTable    table_ {};
     UmqSessionBacking sessionBacking_[GARNET_UMQ_MAX_SESSIONS] {};
     uint64_t          leakedSessionToken_[GARNET_UMQ_MAX_SESSIONS] {};
+    uint16_t          evictedPasid_[GARNET_UMQ_MAX_SESSIONS] {};
     UmqQueueBacking   queueBacking_[GARNET_UMQ_MAX_QUEUES] {};
     MESAddQueueInput  savedMesIn_[GARNET_UMQ_MAX_QUEUES] {};
     bool              gfxOffHeld_[GARNET_UMQ_MAX_QUEUES] {};
