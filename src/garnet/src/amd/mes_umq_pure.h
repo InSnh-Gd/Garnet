@@ -33,6 +33,9 @@ extern "C" {
 #define GARNET_UMQ_PAGE_DWORDS            1024u /* 0x400 dwords per 4 KiB BAR2 page */
 #define GARNET_UMQ_DOORBELL_STRIDE_BYTES  64u   /* 64B cacheline-aligned per-queue offset inside session BAR2 page */
 #define GARNET_UMQ_DOORBELL_STRIDE_DWORDS (GARNET_UMQ_DOORBELL_STRIDE_BYTES / 4u)
+/* Per-4K-page CP engine partitions matching CP_MEC [0x000..0x450] and CP_RB [0x458..0x7F8]. */
+#define GARNET_UMQ_COMPUTE_DB_PAGE_BASE   0x000u
+#define GARNET_UMQ_GFX_DB_PAGE_BASE       0x480u
 #define GARNET_UMQ_MIN_PAGE_IDX           1u    /* Page 0 is strictly kernel-private! */
 #define GARNET_UMQ_CP_DOORBELL_REG_MASK   0x0FFFFFFCu
 #define GARNET_UMQ_CP_DOORBELL_QWORD_MASK 0x0FFFFFF8u
@@ -106,15 +109,19 @@ static inline bool garnet_umq_bar2_subrange_safe(uint64_t byte_off,
 /*
  * Computes the BAR2 doorbell page and 64B-aligned in-page offset for a queue sub-slot
  * (0..GARNET_UMQ_MAX_QUEUES_PER_SESSION-1) inside `session_slot`'s exclusive BAR2 page >= 1.
+ * GFX queues land inside CP_RB_DOORBELL_RANGE ([0x458..0x7F8]) and Compute queues inside
+ * CP_MEC_DOORBELL_RANGE ([0x000..0x450]) so GFX12 CPF does not misroute GFX rings into MEC.
  */
 static inline bool garnet_umq_doorbell_for_queue(uint32_t session_slot,
                                                  uint32_t queue_subslot,
+                                                 uint32_t queue_type,
                                                  uint64_t bar2_size,
                                                  uint32_t *out_page_idx,
                                                  uint64_t *out_page_byte_off,
                                                  uint32_t *out_in_page_off,
                                                  uint32_t *out_dword_off) {
     if (queue_subslot >= GARNET_UMQ_MAX_QUEUES_PER_SESSION) return false;
+    if (queue_type != RDNA4N_UMQ_TYPE_GFX && queue_type != RDNA4N_UMQ_TYPE_COMPUTE) return false;
     uint32_t page_idx = 0u, base_dw = 0u;
     uint64_t page_byte_off = 0ull;
     if (!garnet_umq_page_for_slot(session_slot, bar2_size, &page_idx, &page_byte_off, &base_dw)) {
@@ -123,7 +130,10 @@ static inline bool garnet_umq_doorbell_for_queue(uint32_t session_slot,
     if (!garnet_umq_bar2_subrange_safe(page_byte_off, GARNET_UMQ_PAGE_BYTES, bar2_size)) {
         return false;
     }
-    const uint32_t in_page_off = queue_subslot * GARNET_UMQ_DOORBELL_STRIDE_BYTES;
+    const uint32_t ip_base = (queue_type == RDNA4N_UMQ_TYPE_GFX)
+                                 ? GARNET_UMQ_GFX_DB_PAGE_BASE
+                                 : GARNET_UMQ_COMPUTE_DB_PAGE_BASE;
+    const uint32_t in_page_off = ip_base + queue_subslot * GARNET_UMQ_DOORBELL_STRIDE_BYTES;
     if ((in_page_off & 7u) != 0u || in_page_off > GARNET_UMQ_PAGE_BYTES - 8u) return false;
     if (out_page_idx)      *out_page_idx      = page_idx;
     if (out_page_byte_off) *out_page_byte_off = page_byte_off;
@@ -133,45 +143,17 @@ static inline bool garnet_umq_doorbell_for_queue(uint32_t session_slot,
 }
 
 /*
- * Computes the GFX12 CP_{RB,MEC}_DOORBELL_RANGE_UPPER byte-offset register value so CP
- * accepts UMQ doorbells across BAR2 pages 1..maxPages while staying within bar2_size
- * and the 28-bit GFX12 doorbell offset mask.
+ * GFX12 MQD rptr writeback block size (shift = 2 -> 2^(2+1) = 8 dwords = 32 bytes),
+ * matching RADV's 8-dword submit alignment so single submits flush rptr to sysmem.
  */
-static inline uint32_t garnet_umq_cp_doorbell_upper_byte(uint64_t bar2_size,
-                                                         uint32_t baseline_upper_byte) {
-    const uint32_t max_qword_reg = GARNET_UMQ_CP_DOORBELL_QWORD_MASK;
-    uint32_t upper = baseline_upper_byte & GARNET_UMQ_CP_DOORBELL_REG_MASK;
-    if (bar2_size == 0ull) return upper;
-    if (bar2_size < 8ull) return 0u;
-    uint64_t bar2_last = bar2_size - 8ull;
-    if (bar2_last > (uint64_t)max_qword_reg) bar2_last = (uint64_t)max_qword_reg;
-    const uint32_t bar2_cap = (uint32_t)(bar2_last & (uint64_t)max_qword_reg);
-    if (upper > bar2_cap) upper = bar2_cap;
-    const uint32_t max_pages = garnet_umq_max_pages_for_bar2(bar2_size);
-    if (max_pages > 0u) {
-        const uint64_t end_bytes =
-            (uint64_t)(GARNET_UMQ_MIN_PAGE_IDX + max_pages) * GARNET_UMQ_PAGE_BYTES;
-        uint64_t umq_last = ((end_bytes <= bar2_size) ? end_bytes : bar2_size) - 8ull;
-        if (umq_last > (uint64_t)max_qword_reg) umq_last = (uint64_t)max_qword_reg;
-        const uint32_t umq_upper = (uint32_t)(umq_last & (uint64_t)max_qword_reg);
-        if (umq_upper > upper) upper = umq_upper;
-    }
-    return upper;
-}
-
-static inline uint32_t garnet_umq_cp_doorbell_upper_qword(uint64_t bar2_size,
-                                                          uint32_t baseline_upper_qword) {
-    const uint64_t base_bytes = (uint64_t)baseline_upper_qword << 3;
-    const uint32_t clamped = (base_bytes > (uint64_t)GARNET_UMQ_CP_DOORBELL_QWORD_MASK)
-                                 ? GARNET_UMQ_CP_DOORBELL_QWORD_MASK
-                                 : (uint32_t)base_bytes;
-    return garnet_umq_cp_doorbell_upper_byte(bar2_size, clamped) >> 3;
-}
+enum {
+    GARNET_UMQ_RPTR_BLOCK_SHIFT  = 2u,
+    GARNET_UMQ_RPTR_BLOCK_DWORDS = (1u << (GARNET_UMQ_RPTR_BLOCK_SHIFT + 1u)),
+};
 
 /*
  * Wraparound-safe UMQ activity check from sysmem writeback pointers (zero GC MMIO):
- * busy when unconsumed ring dwords remain (rptr mod ring_dw != wptr mod ring_dw)
- * or wptr advanced since the last poll.
+ * busy when at least one full rptr-writeback block remains unconsumed or wptr moved.
  */
 static inline bool garnet_umq_ring_busy(uint32_t rptr_raw,
                                         uint64_t wptr_raw,
@@ -185,8 +167,8 @@ static inline bool garnet_umq_ring_busy(uint32_t rptr_raw,
     const uint32_t mask = (ring_size_bytes >> 2) - 1u;
     const bool moved = (wptr_raw != last_wptr);
     if (out_moved) *out_moved = moved;
-    const bool unconsumed = ((rptr_raw & mask) != (((uint32_t)wptr_raw) & mask));
-    return unconsumed || moved;
+    const uint32_t pending = (((uint32_t)wptr_raw) - rptr_raw) & mask;
+    return moved || (pending >= GARNET_UMQ_RPTR_BLOCK_DWORDS);
 }
 
 static inline bool garnet_umq_va_ok(uint64_t va, uint64_t align, uint64_t bytes) {
@@ -248,7 +230,7 @@ static inline void garnet_umq_build_gfx12_gfx_mqd(uint32_t mqd[1024],
     const uint32_t ring_dwords = ring_bytes >> 2;
     const uint32_t log2_dw     = garnet_umq_log2_u32(ring_dwords);
     const uint32_t bufsz       = (log2_dw > 0u) ? (log2_dw - 1u) : 0u;
-    const uint32_t blksz       = (bufsz > 2u) ? (bufsz - 2u) : 0u;
+    const uint32_t blksz       = (bufsz >= GARNET_UMQ_RPTR_BLOCK_SHIFT) ? GARNET_UMQ_RPTR_BLOCK_SHIFT : bufsz;
 
     /* Force shadow_base=0: GFX12 CSA shadowing hangs without a state-init preamble IB and INHERIT_VMID. */
     (void)csa_va;
@@ -290,7 +272,7 @@ static inline void garnet_umq_build_gfx12_compute_mqd(uint32_t mqd[1024],
     const uint32_t qsz         = (garnet_umq_log2_u32(ring_dwords) > 0u)
                                      ? (garnet_umq_log2_u32(ring_dwords) - 1u)
                                      : 0u;
-    const uint32_t rptr_blk    = garnet_umq_log2_u32(4096u / 4u) - 1u; /* 9 */
+    const uint32_t rptr_blk    = (qsz >= GARNET_UMQ_RPTR_BLOCK_SHIFT) ? GARNET_UMQ_RPTR_BLOCK_SHIFT : qsz;
     /* Default PQ_CONTROL with UNORD_DISPATCH=1, PRIV_STATE=0, KMD_QUEUE=0, NO_UPDATE_RPTR=0. */
     uint32_t pq_ctrl = 0x00308509u;
     pq_ctrl = (pq_ctrl & ~0x0000003Fu) | (qsz & 0x3Fu);
@@ -556,7 +538,7 @@ static inline uint32_t garnet_umq_reserve(struct GarnetUmqTable *t,
 
     uint32_t page_idx = 0u, in_page_off = 0u, dw_off = 0u;
     uint64_t byte_off = 0ull;
-    if (!garnet_umq_doorbell_for_queue(session_slot, chosen_sub, t->bar2_size,
+    if (!garnet_umq_doorbell_for_queue(session_slot, chosen_sub, in->queue_type, t->bar2_size,
                                        &page_idx, &byte_off, &in_page_off, &dw_off)) {
         return GARNET_UMQ_ERR_NO_RES;
     }

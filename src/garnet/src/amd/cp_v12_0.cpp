@@ -550,21 +550,16 @@ kern_return_t cp_compute_enable(const DeviceContext &dev, bool enable) {
 kern_return_t cp_set_doorbell_range(const DeviceContext &dev, const CPContext &cp,
                                     uint32_t mec_first_doorbell, uint32_t mec_last_doorbell) {
     if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
-    const uint32_t gfxLow = (dev.doorbell.index.gfx_ring0
-                                 ? ((dev.doorbell.index.gfx_ring0 * 2u) << 2)
-                                 : (cp.doorbell_index << 2)) & GARNET_UMQ_CP_DOORBELL_REG_MASK;
-    const uint64_t gfxBaseHigh64 = static_cast<uint64_t>(dev.doorbell.index.gfx_userqueue_end) << 3;
-    const uint32_t gfxBaseHigh   = (gfxBaseHigh64 > GARNET_UMQ_CP_DOORBELL_QWORD_MASK)
-                                       ? GARNET_UMQ_CP_DOORBELL_QWORD_MASK
-                                       : static_cast<uint32_t>(gfxBaseHigh64);
-    const uint32_t gfxHigh = garnet_umq_cp_doorbell_upper_byte(dev.bar2Size, gfxBaseHigh);
-
-    const uint32_t mecLow = ((mec_first_doorbell * 2u) << 2) & GARNET_UMQ_CP_DOORBELL_REG_MASK;
-    const uint64_t mecBaseHigh64 = static_cast<uint64_t>(mec_last_doorbell) << 3;
-    const uint32_t mecBaseHigh   = (mecBaseHigh64 > GARNET_UMQ_CP_DOORBELL_QWORD_MASK)
-                                       ? GARNET_UMQ_CP_DOORBELL_QWORD_MASK
-                                       : static_cast<uint32_t>(mecBaseHigh64);
-    const uint32_t mecHigh = garnet_umq_cp_doorbell_upper_byte(dev.bar2Size, mecBaseHigh);
+    // Keep GFX and MEC ranges strictly disjoint on BAR2 Page 0 (matching Linux gfx_v12_0.c);
+    // overlapping ranges latch CP_CPF_STATUS / GRBM_STATUS busy at 100%, while active MES
+    // Page >= 1 UMQ HQDs match exact 26-bit DOORBELL_OFFSET directly via NBIF S2A wildcard.
+    const uint32_t gfxLow  = (dev.doorbell.index.gfx_ring0
+                                  ? ((dev.doorbell.index.gfx_ring0 * 2u) << 2)
+                                  : (cp.doorbell_index << 2)) & GARNET_UMQ_CP_DOORBELL_REG_MASK;
+    const uint32_t gfxHigh = ((dev.doorbell.index.gfx_userqueue_end * 2u) << 2) &
+                             GARNET_UMQ_CP_DOORBELL_REG_MASK;
+    const uint32_t mecLow  = ((mec_first_doorbell * 2u) << 2) & GARNET_UMQ_CP_DOORBELL_REG_MASK;
+    const uint32_t mecHigh = ((mec_last_doorbell * 2u) << 2) & GARNET_UMQ_CP_DOORBELL_REG_MASK;
 
     WREG32(dev, cp_reg(dev, CPRegs::CP_RB_DOORBELL_RANGE_LOWER), gfxLow);
     WREG32(dev, cp_reg(dev, CPRegs::CP_RB_DOORBELL_RANGE_UPPER), gfxHigh);

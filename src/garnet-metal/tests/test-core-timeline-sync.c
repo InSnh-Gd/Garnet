@@ -105,14 +105,16 @@ static int fake_call(void *ctx, uint32_t sel,
     }
     case RDNA4N_SEL_UMQ_CREATE: {
         assert(stinsz == sizeof(struct rdna4n_umq_create_in));
+        const struct rdna4n_umq_create_in *uin = (const struct rdna4n_umq_create_in *)stin;
         uint32_t pidx = f->umq_reply_page_idx;
+        uint32_t in_page = (uin->queue_type == RDNA4N_UMQ_TYPE_GFX) ? 0x480u : 0u;
         struct rdna4n_umq_create_out out = {
             .queue_id = 3u,
             .status = 0u,
             .doorbell_page_index = pidx,
-            .doorbell_dword_offset = pidx * 1024u,
+            .doorbell_dword_offset = pidx * 1024u + (in_page >> 2),
             .doorbell_bar2_byte_offset = (uint64_t)pidx * 4096ull,
-            .doorbell_in_page_offset = 0u,
+            .doorbell_in_page_offset = in_page,
             .map_handle = f->umq_reply_map_handle,
         };
         memcpy(stout, &out, sizeof(out));

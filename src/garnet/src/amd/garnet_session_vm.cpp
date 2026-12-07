@@ -1178,7 +1178,10 @@ void n1c_close(const N1cRef &ref, const char *how) {
         if (!gSdmaUserRings.releaseSession(*gCtx->dev, gCtx->gmc, sessTok)) {
             mustLeak = true;
         }
-        if (!gMesUmq.releaseSession(*gCtx->dev, gCtx->gmc, gCtx->mes, sessTok, mustLeak)) {
+        if (!gMesUmq.releaseSession(*gCtx->dev, gCtx->gmc, gCtx->mes, sessTok,
+                                    /*forceLeak=*/n1c_hung(),
+                                    /*preserveLeakRecord=*/false,
+                                    /*resetBeforeRemove=*/(idleRc != kIOReturnSuccess))) {
             mustLeak = true;
         }
     }

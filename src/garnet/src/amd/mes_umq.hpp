@@ -179,6 +179,10 @@ private:
     kern_return_t callRemoveQueue(const DeviceContext &dev, MESContext &mes,
                                   uint32_t queueType, uint32_t doorbellOffset,
                                   uint64_t gangContextAddr, uint32_t flags = 0u);
+    kern_return_t drainAndUnmapQueue(const DeviceContext &dev, MESContext &mes,
+                                     uint32_t queueType, uint32_t doorbellOffset,
+                                     uint64_t gangContextAddr, uint32_t ringSizeBytes,
+                                     const UmqQueueBacking &qb, bool resetBeforeRemove);
     kern_return_t callGfxOffCtrl(const DeviceContext &dev, bool allow, bool *didAct);
     kern_return_t mapQueueGartPages(uint32_t globalSlot, uint64_t wptrPhys, uint64_t rptrPhys,
                                     uint64_t *outWptrPageMc, uint64_t *outRptrPageMc);

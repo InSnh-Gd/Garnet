@@ -292,7 +292,8 @@ kern_return_t mes_enable_unmapped_doorbell_handling(const DeviceContext &dev, bo
     const uint32_t reg = mes_reg(dev, MESRegs::CP_UNMAPPED_DOORBELL);
     uint32_t data = RREG32(dev, reg);
     data &= ~CP_UNMAPPED_DOORBELL__PROC_LSB_MASK;
-    data |= 0xdu << CP_UNMAPPED_DOORBELL__PROC_LSB__SHIFT;
+    // Match Garnet's 4 KiB (1-page) per-session BAR2 doorbell stride so adjacent sessions do not alias.
+    data |= 0xcu << CP_UNMAPPED_DOORBELL__PROC_LSB__SHIFT;
     if (enable) data |= (1u << CP_UNMAPPED_DOORBELL__ENABLE__SHIFT);
     else        data &= ~(1u << CP_UNMAPPED_DOORBELL__ENABLE__SHIFT);
     WREG32(dev, reg, data);
@@ -856,8 +857,8 @@ kern_return_t mes_init_full(DeviceContext &dev, PSPContext &psp,
     in.vmid_mask_mmhub  = 0xFE;
     in.vmid_mask_gfxhub = 0xFE;
     // GC 12.0.0 and 12.0.1 expose two MEC pipes with four queues each.
-    // Reserve queues 0..1 for kernel queues (including pipe 0 queue 0 KCQ).
-    for (uint32_t i = 0; i < 8u; ++i) in.compute_hqd_mask[i] = (i < 2u) ? 0xCu : 0u;
+    // Reserve queue 0 per pipe (pipe 0 queue 0 hosts KCQ), matching Linux amdgpu_mes_get_hqd_mask(2, 4, 1).
+    for (uint32_t i = 0; i < 8u; ++i) in.compute_hqd_mask[i] = (i < 2u) ? 0xEu : 0u;
     in.gfx_hqd_mask[0]  = 0xFE;
     in.gfx_hqd_mask[1]  = 0x00;
     in.sdma_hqd_mask[0] = 0x0F;

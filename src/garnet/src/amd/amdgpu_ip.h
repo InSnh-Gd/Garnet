@@ -486,10 +486,10 @@ struct DoorbellIndex {
     uint32_t gfx_userqueue_end   = 0x0FFu;
     uint32_t sdma_engine[4]      = { 0x100u, 0x10Au, 0x114u, 0x11Eu };
     uint32_t sdma_doorbell_range = 20u;
-    uint32_t mes_aggregated[5]   = { 0x140u, 0x142u, 0x144u, 0x146u, 0x148u };
+    uint32_t mes_aggregated[5]   = { 0x340u, 0x342u, 0x344u, 0x346u, 0x348u };
     uint32_t ih                  = 0x178u;
     uint32_t vcn_ring0_1         = 0x188u;
-    uint32_t max_assignment      = 0x190u << 1;
+    uint32_t max_assignment      = 0x349u;
     bool     legacy_map          = false;
 };
 

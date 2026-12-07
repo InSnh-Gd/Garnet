@@ -417,11 +417,12 @@ bool gm_umq_validate_create_out(const struct rdna4n_umq_create_out *out) {
     if (out->doorbell_bar2_byte_offset != (uint64_t)out->doorbell_page_index * GM_UMQ_PAGE_BYTES) {
         return false;
     }
-    if (out->doorbell_dword_offset != out->doorbell_page_index * GM_UMQ_PAGE_DWORDS) {
-        return false;
-    }
     if (out->doorbell_in_page_offset >= GM_UMQ_PAGE_BYTES ||
         (out->doorbell_in_page_offset & 7u) != 0u) {
+        return false;
+    }
+    if (out->doorbell_dword_offset !=
+        out->doorbell_page_index * GM_UMQ_PAGE_DWORDS + (out->doorbell_in_page_offset >> 2)) {
         return false;
     }
     return true;

@@ -42,7 +42,7 @@ constexpr uint32_t kMES_OversubTimerMinVersion     = 0x8bu;
 constexpr uint32_t kMES_SchCtxBytes                = 4096u;
 constexpr uint32_t kMES_StatusFenceBytes           = 4096u;
 constexpr uint32_t kMES_PriorityLevels             = 5u;
-constexpr uint32_t kMES_AggregatedDoorbellsBase    = 0x1A0u;
+constexpr uint32_t kMES_AggregatedDoorbellsBase    = 0x340u;
 constexpr uint32_t kMES_EnableMaxAttempts          = 3u;
 
 inline constexpr bool mes_instr_pntr_running(uint32_t pc) {

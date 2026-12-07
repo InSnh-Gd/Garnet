@@ -723,6 +723,56 @@ kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
     return kIOReturnSuccess;
 }
 
+kern_return_t MesUmqManager::drainAndUnmapQueue(const DeviceContext &dev,
+                                                MESContext &mes,
+                                                uint32_t qType,
+                                                uint32_t dbOff,
+                                                uint64_t gangCtx,
+                                                uint32_t ringSizeBytes,
+                                                const UmqQueueBacking &qb,
+                                                bool resetBeforeRemove) {
+    bool drained = true;
+    if (!resetBeforeRemove && qb.rptrCpu && qb.wptrCpu && ringSizeBytes >= GARNET_UMQ_MIN_RING_BYTES) {
+        drained = false;
+        uint64_t lastW = qb.lastObservedWptr;
+#ifdef KERNEL
+        constexpr uint32_t kFastIters  = 100u; // 2 ms @ 20 us
+        constexpr uint32_t kTotalIters = 198u; // + 98 ms @ 1 ms = 100 ms cap
+#else
+        constexpr uint32_t kFastIters  = 2u;
+        constexpr uint32_t kTotalIters = 2u;
+#endif
+        for (uint32_t iter = 0u; iter < kTotalIters; ++iter) {
+            if (dev.graphicsPowerQuarantined()) break;
+            sysmem_rmb();
+            const uint32_t rptr = *qb.rptrCpu;
+            const uint64_t wptr = *qb.wptrCpu;
+            bool moved = false;
+            if (!garnet_umq_ring_busy(rptr, wptr, ringSizeBytes, lastW, &moved)) {
+                drained = true;
+                break;
+            }
+            if (moved) lastW = wptr;
+#ifdef KERNEL
+            if (iter < kFastIters) IODelay(20);
+            else                   IOSleep(1);
+#else
+            (void)kFastIters;
+#endif
+        }
+    }
+
+    if (!resetBeforeRemove && drained) {
+        if (callRemoveQueue(dev, mes, qType, dbOff, gangCtx, 0u) == kIOReturnSuccess) {
+            return kIOReturnSuccess;
+        }
+    }
+    const kern_return_t resetKr = callResetQueue(dev, mes, qType, dbOff, gangCtx);
+    if (resetKr != kIOReturnSuccess) return resetKr;
+    const uint32_t rmFlags = mes_remove_umq_after_reset_flags(true, mes.sched_version);
+    return callRemoveQueue(dev, mes, qType, dbOff, gangCtx, rmFlags);
+}
+
 kern_return_t MesUmqManager::destroyQueue(const DeviceContext &dev,
                                           GMCContext &gmc,
                                           MESContext &mes,
@@ -743,6 +793,7 @@ kern_return_t MesUmqManager::destroyQueue(const DeviceContext &dev,
     const uint32_t qType     = mes_queue_type_for(table_.slots[gslot].queue_type);
     const uint32_t dbOff     = table_.slots[gslot].doorbell_dword_offset;
     const uint64_t gangCtx   = table_.slots[gslot].gang_ctx_gpu_va;
+    const uint32_t ringBytes = table_.slots[gslot].ring_size_bytes;
     const bool wasMapped     = table_.slots[gslot].hw_mapped;
     const bool hung          = table_.quarantined;
     const bool hadGfxOff     = gfxOffHeld_[gslot];
@@ -756,7 +807,8 @@ kern_return_t MesUmqManager::destroyQueue(const DeviceContext &dev,
     bool keepDma = hung;
     kern_return_t rkr = kIOReturnSuccess;
     if (wasMapped && !hung) {
-        rkr = callRemoveQueue(dev, mes, qType, dbOff, gangCtx);
+        rkr = drainAndUnmapQueue(dev, mes, qType, dbOff, gangCtx, ringBytes, qb,
+                                 /*resetBeforeRemove=*/false);
         if (rkr != kIOReturnSuccess) keepDma = true;
     }
     if (hadGfxOff) {
@@ -844,15 +896,16 @@ bool MesUmqManager::releaseSession(const DeviceContext &dev,
             IOLockUnlock(lock_);
             break;
         }
-        const uint32_t sessSlot = table_.slots[gslot].session_slot;
+        const uint32_t sessSlot  = table_.slots[gslot].session_slot;
         const uint16_t slotPasid = table_.slots[gslot].process_id;
-        const uint32_t qType    = mes_queue_type_for(table_.slots[gslot].queue_type);
-        const uint32_t dbOff    = table_.slots[gslot].doorbell_dword_offset;
-        const uint64_t gangCtx  = table_.slots[gslot].gang_ctx_gpu_va;
-        const bool wasMapped    = table_.slots[gslot].hw_mapped;
-        const bool hung         = table_.quarantined || forceLeak;
-        const bool hadGfxOff    = gfxOffHeld_[gslot];
-        UmqQueueBacking qb      = queueBacking_[gslot];
+        const uint32_t qType     = mes_queue_type_for(table_.slots[gslot].queue_type);
+        const uint32_t dbOff     = table_.slots[gslot].doorbell_dword_offset;
+        const uint64_t gangCtx   = table_.slots[gslot].gang_ctx_gpu_va;
+        const uint32_t ringBytes = table_.slots[gslot].ring_size_bytes;
+        const bool wasMapped     = table_.slots[gslot].hw_mapped;
+        const bool hung          = table_.quarantined || forceLeak;
+        const bool hadGfxOff     = gfxOffHeld_[gslot];
+        UmqQueueBacking qb       = queueBacking_[gslot];
         table_.slots[gslot].hw_mapped = false;
         queueBacking_[gslot]    = UmqQueueBacking{};
         savedMesIn_[gslot]      = MESAddQueueInput{};
@@ -861,13 +914,8 @@ bool MesUmqManager::releaseSession(const DeviceContext &dev,
 
         bool keepDma = hung;
         if (wasMapped && !hung) {
-            uint32_t rmFlags = 0u;
-            bool resetOk = true;
-            if (resetBeforeRemove) {
-                resetOk = (callResetQueue(dev, mes, qType, dbOff, gangCtx) == kIOReturnSuccess);
-                rmFlags = mes_remove_umq_after_reset_flags(resetOk, mes.sched_version);
-            }
-            if (!resetOk || callRemoveQueue(dev, mes, qType, dbOff, gangCtx, rmFlags) != kIOReturnSuccess) {
+            if (drainAndUnmapQueue(dev, mes, qType, dbOff, gangCtx, ringBytes, qb,
+                                   resetBeforeRemove) != kIOReturnSuccess) {
                 keepDma = true;
             }
         }
@@ -922,14 +970,17 @@ void MesUmqManager::s3Quiesce(const DeviceContext &dev, MESContext &mes) {
     table_.s3_quiesced = true;
     for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
         if (!table_.slots[i].active || !table_.slots[i].hw_mapped) continue;
-        const uint32_t qType   = mes_queue_type_for(table_.slots[i].queue_type);
-        const uint32_t dbOff   = table_.slots[i].doorbell_dword_offset;
-        const uint64_t gangCtx = table_.slots[i].gang_ctx_gpu_va;
-        const bool hadGfxOff   = gfxOffHeld_[i];
+        const uint32_t qType     = mes_queue_type_for(table_.slots[i].queue_type);
+        const uint32_t dbOff     = table_.slots[i].doorbell_dword_offset;
+        const uint64_t gangCtx   = table_.slots[i].gang_ctx_gpu_va;
+        const uint32_t ringBytes = table_.slots[i].ring_size_bytes;
+        const bool hadGfxOff     = gfxOffHeld_[i];
+        const UmqQueueBacking qb = queueBacking_[i];
         table_.slots[i].hw_mapped = false;
         gfxOffHeld_[i] = false;
         IOLockUnlock(lock_);
-        (void)callRemoveQueue(dev, mes, qType, dbOff, gangCtx);
+        (void)drainAndUnmapQueue(dev, mes, qType, dbOff, gangCtx, ringBytes, qb,
+                                 /*resetBeforeRemove=*/false);
         if (hadGfxOff) {
             bool ignored = false;
             (void)callGfxOffCtrl(dev, /*allow=*/true, &ignored);
