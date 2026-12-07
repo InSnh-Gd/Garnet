@@ -111,10 +111,13 @@ public:
     bool isReady() const;
     bool isQuarantined() const;
     uint32_t activeCount() const;
+    bool hasQueue(uint64_t sessionToken, uint32_t queueId) const;
+    bool sessionHasLeakedQueue(uint64_t sessionToken) const;
 
     // Zero-MMIO sysmem check for IdleDpmGovernor / telemetry: returns true only
     // when an active mapped UMQ has unconsumed ring dwords or wptr movement.
-    bool anyQueueBusy();
+    // Pass consumeProgress=false to peek without consuming wptr advancement.
+    bool anyQueueBusy(bool consumeProgress = true);
 
     kern_return_t createQueue(const DeviceContext &dev,
                               GMCContext &gmc,
@@ -179,7 +182,8 @@ private:
     void releaseSessionProcCtxLocked(uint32_t sessionSlot, bool retain,
                                      VRAMAllocation *outFreeAlloc, bool *outRetain);
 
-    IOLock           *lock_ { nullptr };
+    IOLock           *opLock_ { nullptr }; // Control-plane serializer (create/destroy/release/S3/shutdown)
+    IOLock           *lock_   { nullptr }; // Leaf state lock (never held across HW/VRAM/GART calls)
     bool              inited_ { false };
     uint64_t          bar2Size_ { 0ull };
     volatile uint32_t activeCountAtomic_ { 0u };

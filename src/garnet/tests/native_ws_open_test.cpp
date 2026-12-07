@@ -419,8 +419,11 @@ void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
     s.check(vm.find("if (!s->ws && gMesUmq.isReady()) infoFlags |= RDNA4N_CAP_MES_UMQ;") != std::string::npos &&
             vm.find("garnetboot::on_unless_zero(umqPresent, umqArg)") != std::string::npos &&
             vm.find("flush_mes_vmids()") != std::string::npos &&
-            vm.find("garnet_umq_pin_array_overlaps_range(") != std::string::npos,
-            "MES UMQ WS cap denial, default-ON boot switch, MES VMID TLB flush, and multi-queue pin guards wired");
+            vm.find("garnet_umq_pin_array_overlaps_range(") != std::string::npos &&
+            vm.find("gMesUmq.activeCount()") != std::string::npos &&
+            vm.find("gMesUmq.hasQueue(tok, out->queue_id)") != std::string::npos &&
+            vm.find("gMesUmq.sessionHasLeakedQueue(tok)") != std::string::npos,
+            "MES UMQ WS cap denial, default-ON boot switch, MES VMID TLB flush, RunPM activity, pin race guard, and multi-queue pins wired");
     s.check(gfx.find("gMesUmq.anyQueueBusy()") != std::string::npos &&
             gfx.find("gMesUmq.activeCount() > 0u") == std::string::npos,
             "n1c_rings_busy inspects zero-MMIO sysmem UMQ activity instead of unconditional activeCount");

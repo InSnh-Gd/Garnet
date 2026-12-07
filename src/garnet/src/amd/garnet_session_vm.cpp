@@ -2101,9 +2101,13 @@ void n1c_pm_activity_snapshot(const BringupContext *ctx, uint32_t *computeBusy,
     const uint64_t kcqR = kcq_seq_read();
     const uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
     const uint64_t gfxR = gfx_seq_read();
+    const uint32_t umqActive = gMesUmq.activeCount();
 
     if (computeBusy) *computeBusy = (kcqE > kcqR) ? static_cast<uint32_t>(kcqE - kcqR) : 0u;
-    if (otherBusy)   *otherBusy   = (gfxE > gfxR) ? static_cast<uint32_t>(gfxE - gfxR) : 0u;
+    if (otherBusy) {
+        const uint32_t gfxPending = (gfxE > gfxR) ? static_cast<uint32_t>(gfxE - gfxR) : 0u;
+        *otherBusy = (gfxPending > (0xFFFFFFFFu - umqActive)) ? 0xFFFFFFFFu : (gfxPending + umqActive);
+    }
     if (vcnBusy) {
         uint32_t vb = 0u;
         if (ctx != nullptr) {
@@ -3170,7 +3174,8 @@ IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
     const IOReturn rc = gMesUmq.createQueue(*gCtx->dev, gCtx->gmc, gCtx->mes,
                                             ref.slot, tok, pid, rootPa, *in, ctrl, out);
     if (Session *sr = session_acquire(ref)) {
-        if (rc == kIOReturnSuccess) {
+        if (rc == kIOReturnSuccess &&
+            (gMesUmq.hasQueue(tok, out->queue_id) || gMesUmq.sessionHasLeakedQueue(tok))) {
             sr->umqPins[pinIdx].queue_id = out->queue_id;
         } else {
             umq_unpin_slot_locked(sr, pinIdx);

@@ -20,6 +20,7 @@
 #include "amd/vram_pressure_pure.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -916,6 +917,7 @@ struct FakeUmqRemoveCall {
 };
 
 struct FakeUmqHw {
+    std::mutex mtx;
     uint32_t addCalls    { 0u };
     uint32_t removeCalls { 0u };
     int32_t  gfxOffDisallowDepth { 0 };
@@ -923,19 +925,32 @@ struct FakeUmqHw {
     kern_return_t nextRemoveRc { kIOReturnSuccess };
     kern_return_t nextGfxOffRc { kIOReturnSuccess };
     uint32_t failRemoveAfter   { 0xFFFFFFFFu };
+    void (*onAddHook)(void *)  { nullptr };
+    void *onAddHookCtx         { nullptr };
     std::vector<MESAddQueueInput>  adds;
     std::vector<FakeUmqRemoveCall> removes;
 
     static kern_return_t addQueue(void *ctx, const MESAddQueueInput &in) {
         auto *self = static_cast<FakeUmqHw *>(ctx);
-        self->addCalls++;
-        self->adds.push_back(in);
-        return self->nextAddRc;
+        void (*hook)(void *) = nullptr;
+        void *hookCtx = nullptr;
+        kern_return_t rc = kIOReturnSuccess;
+        {
+            std::lock_guard<std::mutex> lk(self->mtx);
+            self->addCalls++;
+            self->adds.push_back(in);
+            hook = self->onAddHook;
+            hookCtx = self->onAddHookCtx;
+            rc = self->nextAddRc;
+        }
+        if (hook) hook(hookCtx);
+        return rc;
     }
     static kern_return_t removeQueue(void *ctx, uint32_t queueType, uint32_t pipeId,
                                      uint32_t queueId, uint32_t doorbellOffset,
                                      uint64_t gangContextAddr, uint32_t flags) {
         auto *self = static_cast<FakeUmqHw *>(ctx);
+        std::lock_guard<std::mutex> lk(self->mtx);
         self->removeCalls++;
         self->removes.push_back(
             FakeUmqRemoveCall{ queueType, pipeId, queueId, doorbellOffset, gangContextAddr, flags });
@@ -947,6 +962,7 @@ struct FakeUmqHw {
     }
     static kern_return_t gfxOffCtrl(void *ctx, bool allow) {
         auto *self = static_cast<FakeUmqHw *>(ctx);
+        std::lock_guard<std::mutex> lk(self->mtx);
         if (!allow && self->nextGfxOffRc != kIOReturnSuccess) {
             return self->nextGfxOffRc;
         }
@@ -957,6 +973,7 @@ struct FakeUmqHw {
 
 struct FakeUmqGart {
     static constexpr uint64_t kBaseMc = 0x0000001000000000ull;
+    std::mutex mtx;
     std::unordered_map<uint64_t, uint64_t> mapped;
     uint32_t mapCalls   { 0u };
     uint32_t unmapCalls { 0u };
@@ -964,6 +981,7 @@ struct FakeUmqGart {
 
     static kern_return_t mapPage(void *ctx, uint64_t gartPageMc, uint64_t physPage) {
         auto *self = static_cast<FakeUmqGart *>(ctx);
+        std::lock_guard<std::mutex> lk(self->mtx);
         self->mapCalls++;
         if (self->failMapAfter != 0xFFFFFFFFu) {
             if (self->failMapAfter == 0u) return kIOReturnNoSpace;
@@ -979,6 +997,7 @@ struct FakeUmqGart {
 
     static void unmapPage(void *ctx, uint64_t gartPageMc) {
         auto *self = static_cast<FakeUmqGart *>(ctx);
+        std::lock_guard<std::mutex> lk(self->mtx);
         self->unmapCalls++;
         self->mapped.erase(gartPageMc);
     }
@@ -1255,8 +1274,10 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     // Completed-between-polls case: wptr and rptr both advance to 64 before next poll.
     wptr0a = 64ull;
     rptr0a = 64u;
-    check(mgr.anyQueueBusy(),
-          "anyQueueBusy returns true once on wptr progression even if completed between polls");
+    check(mgr.anyQueueBusy(/*consumeProgress=*/false),
+          "anyQueueBusy(consumeProgress=false) peeks wptr movement without consuming it");
+    check(mgr.anyQueueBusy(/*consumeProgress=*/true),
+          "anyQueueBusy(consumeProgress=true) still sees movement after non-consuming peek");
     check(!mgr.anyQueueBusy(),
           "anyQueueBusy returns false on subsequent poll when wptr stops advancing");
     // Wraparound test on 64 KiB ring (16384 dwords): rptr wraps to 0, wptr monotonic 16384.
@@ -1470,21 +1491,130 @@ static void test_mes_umq_exclusive_doorbell_pages() {
           "partial MES_REMOVE_QUEUE failure returns false (mustLeak=true) and retains failed queue MQD, GART, and shared procCtx");
     hw.failRemoveAfter = 0xFFFFFFFFu;
 
-    // Failed explicit destroyQueue() MUST poison session so subsequent releaseSession() STILL returns false (mustLeak=true)!
+    // Failed explicit destroyQueue() MUST poison session so subsequent releaseSession() STILL returns false (mustLeak=true),
+    // AND permanently tombstone leaked slots/BAR2 pages (slots 1 and 2) while keeping unaffected slots usable!
     {
         rdna4n_umq_create_out leakOut{};
-        check(mgr.createQueue(dev, gmc, mes, 2u, 0x9003ull, 1003u, 0x333300000ull, in0a, ctrl0a, &leakOut) == kIOReturnSuccess,
-              "session 2 creates UMQ for failed-destroy leak propagation test");
+        check(mgr.createQueue(dev, gmc, mes, 2u, 0x9003ull, 1003u, 0x333300000ull, in0a, ctrl0a, &leakOut) == kIOReturnSuccess &&
+              mgr.hasQueue(0x9003ull, leakOut.queue_id) &&
+              !mgr.sessionHasLeakedQueue(0x9003ull),
+              "session 2 creates UMQ and hasQueue=true / sessionHasLeakedQueue=false");
         const uint64_t freeBeforeFailDestroy = gmc.vram_alloc.bytes_free();
         hw.nextRemoveRc = kIOReturnTimeout;
         check(mgr.destroyQueue(dev, gmc, mes, 0x9003ull, leakOut.queue_id) == kIOReturnTimeout &&
+              !mgr.hasQueue(0x9003ull, leakOut.queue_id) &&
+              mgr.sessionHasLeakedQueue(0x9003ull) &&
               gmc.vram_alloc.bytes_free() == freeBeforeFailDestroy,
-              "failed destroyQueue retains MQD+gang and procCtx VRAM");
+              "failed destroyQueue retains MQD+gang and procCtx VRAM and marks sessionHasLeakedQueue=true");
         hw.nextRemoveRc = kIOReturnSuccess;
-        check(mgr.releaseSession(dev, gmc, mes, 0x9003ull) == false,
+        check(mgr.releaseSession(dev, gmc, mes, 0x9003ull) == false &&
+              !mgr.sessionHasLeakedQueue(0x9003ull),
               "releaseSession after failed destroyQueue still returns false so n1c_close sets mustLeak=true");
         check(mgr.releaseSession(dev, gmc, mes, 0x9003ull) == true,
               "leaked session token clears cleanly after releaseSession consumes it");
+
+        // Permanently tombstoned slots (slot 1 from partial releaseSession leak; slot 2 from failed destroyQueue)
+        // MUST refuse reuse by BOTH the old session and any brand-new session reusing those slots!
+        const size_t gartBeforeTombstoneRetry = gart.mapped.size();
+        rdna4n_umq_create_out tombOut{};
+        check(mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, in0a, ctrl1a, &tombOut) == kUmqKrAborted &&
+              mgr.createQueue(dev, gmc, mes, 1u, 0x9099ull, 1099u, 0x999900000ull, in0a, ctrl1a, &tombOut) == kUmqKrAborted &&
+              mgr.createQueue(dev, gmc, mes, 2u, 0x9098ull, 1098u, 0x888800000ull, in0a, ctrl0a, &tombOut) == kUmqKrAborted &&
+              gart.mapped.size() == gartBeforeTombstoneRetry,
+              "tombstoned slots 1 and 2 permanently refuse reuse (preserving leaked GART PTEs and BAR2 pages)");
+    }
+
+    // Unaffected slot 3 & slot 4 remain usable AND survive concurrent s3Resume vs createQueue & releaseSession!
+    {
+        rdna4n_umq_create_out out3{};
+        check(mgr.createQueue(dev, gmc, mes, 3u, 0x9004ull, 1004u, 0x444400000ull, in0a, ctrl0a, &out3) == kIOReturnSuccess &&
+              out3.doorbell_page_index == 4u &&
+              mgr.hasQueue(0x9004ull, out3.queue_id),
+              "unaffected slot 3 remains fully usable after tombstoning slots 1 and 2");
+
+        // Pause s3Resume inside callAddQueue while concurrent threads invoke createQueue(slot 4)
+        // and releaseSession(slot 3): opLock_ must serialize both without corrupting s3Resume,
+        // and table_.s3_quiesced must stay true throughout the resume loop!
+        mgr.s3Quiesce(dev, mes);
+        struct ResumeBarrier {
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool inAdd { false };
+            bool go    { false };
+            bool readyDuringAdd { true };
+            bool dbLookupOkDuringAdd { true };
+            MesUmqManager *mgr { nullptr };
+        } barrier;
+        barrier.mgr = &mgr;
+
+        hw.onAddHookCtx = &barrier;
+        hw.onAddHook = [](void *ctx) {
+            auto *b = static_cast<ResumeBarrier *>(ctx);
+            uint64_t off = 0ull, len = 0ull;
+            b->readyDuringAdd = b->mgr->isReady();
+            b->dbLookupOkDuringAdd =
+                (b->mgr->lookupSessionDoorbellPage(0x9004ull, &off, &len) == kIOReturnSuccess);
+            {
+                std::lock_guard<std::mutex> lk(b->mtx);
+                b->inAdd = true;
+            }
+            b->cv.notify_all();
+            std::unique_lock<std::mutex> lk(b->mtx);
+            b->cv.wait(lk, [&]() { return b->go; });
+        };
+
+        std::thread resumeThr([&]() { mgr.s3Resume(dev, gmc, mes); });
+        {
+            std::unique_lock<std::mutex> lk(barrier.mtx);
+            barrier.cv.wait(lk, [&]() { return barrier.inAdd; });
+        }
+
+        // Launch concurrent createQueue (slot 4) and releaseSession (slot 3) while s3Resume is blocked mid-loop!
+        std::atomic<bool> createFinishedDuringResume { false };
+        std::atomic<bool> releaseFinishedDuringResume { false };
+        kern_return_t createRc = kIOReturnError;
+        rdna4n_umq_create_out out4{};
+        bool rel3Clean = false;
+
+        std::thread createThr([&]() {
+            createRc = mgr.createQueue(dev, gmc, mes, 4u, 0x9005ull, 1005u, 0x555500000ull, in0b, ctrl0b, &out4);
+            std::lock_guard<std::mutex> lk(barrier.mtx);
+            if (!barrier.go) createFinishedDuringResume.store(true);
+        });
+        std::thread releaseThr([&]() {
+            rel3Clean = mgr.releaseSession(dev, gmc, mes, 0x9004ull);
+            std::lock_guard<std::mutex> lk(barrier.mtx);
+            if (!barrier.go) releaseFinishedDuringResume.store(true);
+        });
+
+        // Give the concurrent threads a brief moment to contend on opLock_, then clear hook & release resume.
+        for (int spin = 0; spin < 200; ++spin) std::this_thread::yield();
+        {
+            std::lock_guard<std::mutex> lk(hw.mtx);
+            hw.onAddHook = nullptr;
+            hw.onAddHookCtx = nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> lk(barrier.mtx);
+            barrier.go = true;
+        }
+        barrier.cv.notify_all();
+
+        resumeThr.join();
+        createThr.join();
+        releaseThr.join();
+
+        check(!barrier.readyDuringAdd && !barrier.dbLookupOkDuringAdd,
+              "s3Resume keeps s3_quiesced=true throughout resume loop (isReady and BAR2 lookup stay blocked)");
+        check(!createFinishedDuringResume.load() && !releaseFinishedDuringResume.load(),
+              "concurrent createQueue and releaseSession wait cleanly until s3Resume completes");
+        check(createRc == kIOReturnSuccess && mgr.hasQueue(0x9005ull, out4.queue_id) &&
+              rel3Clean && !mgr.hasQueue(0x9004ull, out3.queue_id),
+              "post-s3Resume createQueue(slot 4) succeeds and releaseSession(slot 3) cleanly unmaps resumed queue");
+        check(mgr.destroyQueue(dev, gmc, mes, 0x9005ull, out4.queue_id) == kIOReturnSuccess &&
+              !mgr.hasQueue(0x9005ull, out4.queue_id) &&
+              mgr.activeCount() == 0u,
+              "slot 4 queue destroys cleanly leaving activeCount=0");
     }
 
     mgr.shutdown(dev, gmc, mes);

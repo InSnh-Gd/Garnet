@@ -415,6 +415,8 @@ struct GarnetUmqTable {
     uint32_t              next_queue_id;
     bool                  quarantined;
     bool                  s3_quiesced;
+    bool                  session_tombstoned[GARNET_UMQ_MAX_SESSIONS];
+    bool                  slot_tombstoned[GARNET_UMQ_MAX_QUEUES];
     struct GarnetUmqEntry slots[GARNET_UMQ_MAX_QUEUES];
 };
 
@@ -425,6 +427,20 @@ static inline void garnet_umq_table_init(struct GarnetUmqTable *t, uint64_t bar2
     t->bar2_size     = bar2_size;
     t->max_pages     = garnet_umq_max_pages_for_bar2(bar2_size);
     t->next_queue_id = 1u;
+}
+
+/*
+ * Permanently tombstones a leaked queue slot and its session's BAR2 doorbell page
+ * after a failed MES_REMOVE_QUEUE so neither its VMID-0 GART PTEs nor its BAR2
+ * doorbell page can ever be reused by a subsequent queue or session.
+ */
+static inline void garnet_umq_tombstone_slot(struct GarnetUmqTable *t, uint32_t gslot) {
+    if (!t || gslot >= GARNET_UMQ_MAX_QUEUES) return;
+    t->slot_tombstoned[gslot] = true;
+    const uint32_t sess_slot = gslot / GARNET_UMQ_MAX_QUEUES_PER_SESSION;
+    if (sess_slot < GARNET_UMQ_MAX_SESSIONS) {
+        t->session_tombstoned[sess_slot] = true;
+    }
 }
 
 static inline uint32_t garnet_umq_session_active_count(const struct GarnetUmqTable *t,
@@ -489,6 +505,7 @@ static inline uint32_t garnet_umq_reserve(struct GarnetUmqTable *t,
     const uint32_t vrc = garnet_umq_validate_create(in);
     if (vrc != GARNET_UMQ_OK) return vrc;
     if (session_slot >= GARNET_UMQ_MAX_SESSIONS) return GARNET_UMQ_ERR_BAD_ARG;
+    if (t->session_tombstoned[session_slot]) return GARNET_UMQ_ERR_ABORTED;
 
     /* A session token must stay bound to a single session_slot (one BAR2 page). */
     for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
@@ -502,6 +519,7 @@ static inline uint32_t garnet_umq_reserve(struct GarnetUmqTable *t,
     uint32_t chosen_sub = GARNET_UMQ_SLOT_NONE;
     for (uint32_t sub = 0u; sub < GARNET_UMQ_MAX_QUEUES_PER_SESSION; ++sub) {
         const uint32_t idx = garnet_umq_global_slot(session_slot, sub);
+        if (t->slot_tombstoned[idx]) continue;
         if (t->slots[idx].active) {
             if (t->slots[idx].session_token != session_token) {
                 return GARNET_UMQ_ERR_BUSY;
