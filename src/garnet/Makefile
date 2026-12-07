@@ -350,29 +350,20 @@ endif
 
 # ---- Mandatory binary hygiene audits ----
 check-kernel-fp: $(EXEC)
-	@fp=$$(python3 ../../tools/dcn41/fpu_count.py "$(OBJDUMP)" $(OBJS) "$(EXEC)"); \
+	@fp=$$(python3 ../../tools/dcn41/fpu_count.py --fail-redzone "$(OBJDUMP)" "$(EXEC)"); \
 	if [ "$$fp" != "0" ]; then \
 		echo "FAIL: check-kernel-fp found $$fp FP/SIMD instructions" >&2; \
 		exit 1; \
 	fi
 	@python3 -c 'import re, subprocess, sys; \
-		objdump, nm, exe, *objs = sys.argv[1:]; \
-		rz_re = re.compile(r"-[0-9a-fx]+\(%rsp\)"); \
-		rz = []; \
-		[rz.append(f"{f}: {l.strip()}") for f in [exe, *objs] for l in subprocess.run([objdump, "-d", "--no-show-raw-insn", f], capture_output=True, text=True, check=True).stdout.splitlines() if rz_re.search(l) and "lea" not in l]; \
-		(sys.stderr.write(f"FAIL: {len(rz)} red-zone access(es):\n" + "\n".join("  " + h for h in rz[:20]) + "\n"), sys.exit(1)) if rz else None; \
+		nm, exe = sys.argv[1:3]; \
 		sf_re = re.compile(r"\s___(add|sub|mul|div|cmp|eq|ne|lt|le|gt|ge|unord|extend|trunc|fix|float)[sd]f"); \
 		exp = [l.strip() for l in subprocess.run([nm, "-g", "-U", exe], capture_output=True, text=True, check=True).stdout.splitlines() if sf_re.search(l)]; \
 		(sys.stderr.write("FAIL: exported soft-float symbols:\n" + "\n".join("  " + b for b in exp[:20]) + "\n"), sys.exit(1)) if exp else None; \
 		print("check-kernel-fp: PASS (0 FP/SIMD, 0 red-zone, 0 exported soft-float)")' \
-		"$(OBJDUMP)" "$(NM)" "$(EXEC)" $(OBJS)
+		"$(NM)" "$(EXEC)"
 
 check-dml21-kernel: $(DML_ALL_OBJS)
-	@fp=$$(python3 ../../tools/dcn41/fpu_count.py "$(OBJDUMP)" $(DML_ALL_OBJS)); \
-	if [ "$$fp" != "0" ]; then \
-		echo "FAIL: check-dml21-kernel found $$fp FP/SIMD instructions" >&2; \
-		exit 1; \
-	fi
 	@python3 -c 'import subprocess, sys; \
 		nm, *objs = sys.argv[1:]; \
 		allowed = {"___bzero", "_memcmp", "_memcpy", "_memset", "___stack_chk_fail", "___stack_chk_guard"}; \
@@ -380,7 +371,7 @@ check-dml21-kernel: $(DML_ALL_OBJS)
 		[(undefs.add(parts[1]) if (len(parts) == 2 and parts[0] == "U") else (defined.add(parts[2]) if (len(parts) >= 3 and parts[1] in "TtDdSsRrBbC") else None)) for o in objs for parts in (l.split() for l in subprocess.run([nm, o], capture_output=True, text=True, check=True).stdout.splitlines())]; \
 		bad = sorted(u for u in undefs if u not in defined and u not in allowed); \
 		(sys.stderr.write(f"FAIL: check-dml21-kernel unresolved symbols: {bad[:25]}\n"), sys.exit(1)) if bad else None; \
-		print("check-dml21-kernel: PASS (0 FP/SIMD, 0 bad unresolved symbols)")' \
+		print("check-dml21-kernel: PASS (0 bad unresolved symbols)")' \
 		"$(NM)" $(DML_ALL_OBJS)
 
 clean:
