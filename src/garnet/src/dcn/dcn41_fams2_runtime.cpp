@@ -145,8 +145,8 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		res.outcome = ArmOutcome::kLegacyFallback;
 		return res;
 	}
-	// Preserve default-off VBIOS safety: only invoke DML2.1 / A3 / FAMS2 / SubVP when DAL DMUB
-	// is active (garnet-dmcub-fw=1 path); otherwise fall back to legacy 9-seg DET0 untouched.
+	// Only invoke DML2.1 / A3 / FAMS2 / SubVP when DAL DMUB is active; otherwise fall
+	// back to legacy 9-seg DET0 untouched.
 	const bool dalActive = rdna4dcn::dcn_dal_dmub_active();
 	const bool dalFaulted = rdna4dcn::dcn_dal_dmub_faulted();
 	if (dalFaulted) {
@@ -157,7 +157,7 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		res.outcome = ArmOutcome::kLegacyFallback;
 		return res;
 	}
-	const bool disp2Active = rdna4dcn::dualDisplayLatchedOn();
+	const bool disp2Active = rdna4dcn::autoSecondaryIsActive();
 	if (disp2Active || !params.det0Allowed) {
 		res.outcome = ArmOutcome::kLegacyFallback;
 		return res;

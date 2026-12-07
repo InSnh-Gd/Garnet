@@ -13,14 +13,14 @@ Garnet is an open-source macOS 26 graphics, display, compute, and video driver f
 | --- | --- | --- | --- |
 | Radeon RX 9060 XT (16 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified on hardware |
 | Radeon RX 9060 XT (8 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified on hardware |
-| Radeon RX 9070 XT (16 GB) | `1002:7550` | Navi 48 (`gfx1201`) | Verified on hardware (requires Navi 48 opt-in in v0.2.5 installer) |
+| Radeon RX 9070 XT (16 GB, rev `0xC0`) | `1002:7550` | Navi 48 (`gfx1201`) | Verified on hardware |
 | Radeon RX 9060 (8 GB, rev `0xC7`) | `1002:7590` | Navi 44 (`gfx1200`) | Experimental, unverified on hardware |
 | Radeon RX 9070 (16 GB) | `1002:7550` | Navi 48 (`gfx1201`) | Experimental, unverified on hardware |
 | Radeon RX 9070 GRE (12 GB, rev `0xC2`, 192-bit / 48 MiB MALL) | `1002:7550` | Navi 48 (`gfx1201`) | Experimental, unverified on hardware |
 | Radeon AI PRO R9700 / R9700S (32 GB, rev `0xC0`/`0xC1`) | `1002:7551` | Navi 48 (`gfx1201`) | Experimental, unverified on hardware |
 | Radeon AI PRO R9600D kicker (rev `0xC8`) | `1002:7551` | Navi 48 kicker | Blocked by preflight |
 
-The release DMG ships microcode for both Navi 44 and Navi 48 and picks the matching set at boot. Full SIP BootKC mode stages SHA-256 verified firmware files under `/Library/Application Support/Garnet/firmware/`; AuxKC mode embeds them inside `Garnet.kext`. Current macOS 26.x support is verified on build `25G332`. In `v0.2.5`, any `1002:7550` or non-kicker `1002:7551` card (including RX 9070 XT) still requires enabling **Enable experimental Navi 48 support** in `Garnet.app` or passing `--experimental-navi48` to `garnetctl install`.
+The release DMG ships microcode for both Navi 44 and Navi 48 and picks the matching set at boot. Full SIP BootKC mode stages SHA-256 verified firmware files under `/Library/Application Support/Garnet/firmware/`; AuxKC mode embeds them inside `Garnet.kext`. Current macOS 26.x support is verified on build `25G332`. RX 9060 XT (`1002:7590`) and RX 9070 XT (`1002:7550 rev 0xC0`) pass preflight automatically; unverified Navi 48 SKUs (`1002:7550` other revisions or non-kicker `1002:7551`) require enabling **Enable experimental Navi 48 support** in `Garnet.app` or passing `--experimental-navi48` to `garnetctl install`.
 
 ## Core features
 
@@ -30,10 +30,11 @@ The default Garnet `v0.2.5` stack enables the components below out of the box wi
 | --- | --- |
 | Install and security | Primary Full SIP (`0x00000000`) BootKC mode with zero `/Library/Extensions` kexts, bundles in `/Library/GPUBundles`, and external SHA-256 firmware, plus AuxKC (`SIP 0x0003`) compatibility fallback. Preserves OpenCore `SecureBootModel`, auto-selects `AMFIAnchor` when `Lilu.kext` and a CA-signed payload are present, and ships an automatic boot watchdog plus `GarnetRecover.efi` (with Safe Mode `-x` bypass). |
 | Metal 2/3/4 and OpenGL 4.1 | Pure C11 core on top of the RADV Vulkan backend in `GarnetMetal.bundle` (plus an opt-in `GARNET_NATIVE_PM4` fast path), Metal 4 on by default for apps (`WindowServer` stays on Metal 3), `GARNET_SHARED_VRAM=auto` on Full-BAR, host-cached staging buffers for IOSurface GPU-to-CPU readback, complete `AppleMetalOpenGLRenderer` pipeline-reflection and indirect stage-in SPI selectors for OpenGL 4.1 apps on Metal, hardware ray tracing with motion blur, and GFX12 WMMA matrix compute. |
-| Display and cursor | DCN 4.01 with DML 2.1 clock planning, DSC, default-on 10-bit SDR and DP/HDMI HDR10 gated by sink EDID (native HDR10 verified live over DisplayPort up to 4K@120Hz), default-on CoreDisplay scaled HiDPI synthesis (`garnet-scaler=0` disables), DDC/CI System Settings and Control Center brightness slider (`garnet-ddc-edm`), and a 128 KiB double-buffered 128x128 hardware cursor. |
+| Display and cursor | DCN 4.01 with default-on DAL DMCUB firmware handoff (`garnet-dmcub-fw=0` keeps VBIOS DMUB), DML 2.1 clock planning, DSC, default-on 10-bit SDR and DP/HDMI HDR10 gated by sink EDID (native HDR10 verified live over DisplayPort up to 4K@120Hz), default-on VRR/FreeSync (`garnet-vrr=0`), DP MST (`garnet-mst=0`), automatic DP+HDMI dual display with dynamic single/dual DET0 and UCLK handoff (`garnet-dual-display=0`), default-on CoreDisplay scaled HiDPI synthesis (`garnet-scaler=0`), DDC/CI System Settings and Control Center brightness slider (`garnet-ddc-edm`), and a 128 KiB double-buffered 128x128 hardware cursor. |
 | Display audio | `GarnetDisplayAudio.driver` CoreAudio HAL plug-in paired with kernel `GarnetHDAU` (`1002:ab40`) for DP/HDMI audio playback, enabled by default and decoupled from `garnet-ddc=0` and `garnet-i2c=0`. |
-| Vulkan 1.4 WSI | Optional RADV Vulkan driver (`libvulkan_radeon.dylib`) with `VK_EXT_metal_surface` and Full-BAR default-on `vram-shadow` zero-copy presentation (`GARNET_WSI_PRESENT_MODE=vram-shadow`; set `GARNET_WSI_ZERO_COPY=0` to fall back to Metal blit). |
-| Hardware video | VCN 5.0 VideoToolbox acceleration (`libgarnetvt.dylib`) for H.264, HEVC, AV1, and VP9 decode plus H.264, HEVC (I/P/B), and AV1 encode, `GarnetVideoDecoder.appex` MediaExtension for system AV1/VP9, and default-on `GarnetVADriver.bundle` (`garnet-gva=0` disables it) for legacy AppleGVA H.264/HEVC apps. |
+| Vulkan 1.4 WSI | RADV Vulkan ICD (`libvulkan_radeon.dylib`) installed by default (uncheck in `Garnet.app` or pass `--without-vulkan` to skip), with `VK_EXT_metal_surface` and Full-BAR default-on `vram-shadow` zero-copy presentation (`GARNET_WSI_PRESENT_MODE=vram-shadow`; set `GARNET_WSI_ZERO_COPY=0` to fall back to Metal blit). |
+| Hardware video | VCN 5.0 VideoToolbox acceleration (`libgarnetvt.dylib`) for H.264, HEVC, AV1, and VP9 decode plus H.264, HEVC (I/P/B), and AV1 encode, default-on VCN/JPEG 5.0 hardware decode (`garnet-jpeg=0`), `GarnetVideoDecoder.appex` MediaExtension for system AV1/VP9, and default-on `GarnetVADriver.bundle` (`garnet-gva=0` disables it) for legacy AppleGVA H.264/HEVC apps. |
+| Memory, PCIe, and queues | Default-on all-core `IA32_PAT` PA6=WC write-combining (`garnet-pat-wc=0`), verified PCIe AtomicOps requester enablement (`garnet-pcie-atomic=0`), and per-session MES 12.1 user-mode graphics queues (`garnet-mes-umq=0` reverts to legacy KCQ). |
 | MetalFX upscaling | 1,485 bundled AMD FidelityFX FSR 3.1.6 shaders backing `MTLFXSpatialScaler`, `MTLFXTemporalScaler`, `MTLFXFrameInterpolator`, and `MTL4FX`, plus a public C11 plugin SDK (`sdk/`) for external FSR 4 and frame-generation providers. |
 | App and CLI tools | `Garnet.app` (Install / Uninstall, OpenCore Assistant, Status & Denylist, Apps & Tuning, Vulkan & OpenGL, MetalFX & Plugins) and `garnetctl` with 25 subcommands, including `verify`, `rebuild-aux`, `app-profile`, `vulkan`, `opengl`, `cache`, `plugin`, `fx`, and `trace` (Perfetto protobuf capture). |
 
@@ -46,8 +47,8 @@ These components and toggles stay opt-in or experimental while hardware coverage
 | Zink OpenGL 4.6 | `src/garnet-gl`, `garnetctl opengl` | OpenGL-on-Vulkan routing for macOS and Wine/CrossOver apps. |
 | OpenCL 3.0 | `src/garnet-opencl` | Standalone OpenCL 3.0 ICD over Vulkan 1.4; pending live macOS hardware testing. |
 | Vulkan AFMF | `src/garnet-afmf`, `GARNET_AFMF=1` | Opt-in Vulkan 1.4 optical-flow frame-generation layer (`VK_LAYER_GARNET_afmf`). |
-| Display toggles | `garnet-vrr=1`, `garnet-odm=1` (`=0` off; auto when mode requires 2:1 ODM), `garnet-mst=1`, `garnet-dual-display=1`, `garnet-hdmi-frl=1` | VRR/FreeSync, 2:1 ODM combine (auto when a mode requires it, force with `=1`, disable with `=0`), DP MST, DP+HDMI dual display, and HDMI 2.1 FRL (currently gated off until PHY training is ready). |
-| Power and queues | `garnet-s3=1`, `garnet-gfxoff=1`, `garnet-runpm=1`, `garnet-mes-umq=1`, `garnet-jpeg=1` | ACPI S3 sleep, GFXOFF idle gating, BAMACO/BACO runtime PM, per-session MES 12.1 user-mode queues, and VCN 5.0 hardware JPEG decode. |
+| Display toggles | `garnet-odm=1` (`=0` off; auto when mode requires 2:1 ODM), `garnet-hdmi-frl=1` | 2:1 ODM combine (auto when a mode requires it, force with `=1`, disable with `=0`) and HDMI 2.1 FRL (gated off until PHY training is ready). |
+| Power toggles | `garnet-s3=1`, `garnet-gfxoff=1`, `garnet-subvp=1`, `garnet-runpm=1` | Opt-in ACPI S3 sleep, GFXOFF idle power-gating, deprecated SubVP high-refresh memory saving, and BAMACO/BACO runtime PM for headless/secondary GPUs. |
 | Unverified SKUs and iGPU setups | `--experimental-navi48`, BIOS `Primary Display = PCIe / PEG` | Unverified Navi 44/48 SKUs listed in the GPU table and single-RDNA-4 plus headless iGPU setups described under Installation. |
 
 ## Known limits
@@ -61,7 +62,7 @@ The standalone OpenCL 3.0 ICD (`src/garnet-opencl`) awaits live macOS testing. A
 ## Installation
 
 > [!IMPORTANT]
-> Garnet requires a bare-metal x86_64 PC running macOS 26.x. Preflight passes a single RX 9060 XT (`1002:7590`) automatically and accepts `1002:7550` (including RX 9070 XT) or non-kicker `1002:7551` once Navi 48 opt-in is enabled. Preflight blocks virtual machines, Apple Silicon Macs, multiple RDNA 4 GPUs in one host, and kicker `1002:7551 rev 0xC8` (R9600D). Mount your EFI partition before configuring OpenCore.
+> Garnet requires a bare-metal x86_64 PC running macOS 26.x. Preflight passes a single RX 9060 XT (`1002:7590`) or RX 9070 XT (`1002:7550 rev 0xC0`) automatically and accepts unverified Navi 48 SKUs (`1002:7550` other revisions or non-kicker `1002:7551`) once Navi 48 opt-in is enabled. Preflight blocks virtual machines, Apple Silicon Macs, multiple RDNA 4 GPUs in one host, and kicker `1002:7551 rev 0xC8` (R9600D). Mount your EFI partition before configuring OpenCore.
 
 > [!NOTE]
 > Single RDNA 4 dGPU with a headless Intel or AMD iGPU: preflight allows one RDNA 4 GPU alongside one integrated GPU. Set BIOS **Primary Display / Initial Display Output = PCIe / PEG** so the RDNA 4 card owns display output. On Intel platforms, enable OpenCore `Kernel -> Quirks -> DisableIoMapper = true` (or pass `dart=0`) for VT-d DMA safety. On `iMac19,1`, `iMac20,1`, or `iMac20,2` SMBIOS, keep `WhateverGreen.kext` and `agdpmod=pikera` (BootKC coexistence with `WhateverGreen.kext` is still unverified live; Ryzen driverless iGPUs work under `MacPro7,1`). If you keep an Intel iGPU for Quick Sync, pass `garnet-gva=0` so `GarnetVADriver.bundle` does not claim AppleGVA; note that `libgarnetvt.dylib` also takes VideoToolbox priority for H.264/HEVC unless `garnet-vt=0` is set.
@@ -114,16 +115,16 @@ The standalone OpenCL 3.0 ICD (`src/garnet-opencl`) awaits live macOS testing. A
 
 If you are migrating from a `v0.2.0` AuxKC install to Full SIP BootKC, uninstall the old `/Library/Extensions/Garnet*.kext` first while `SIP 0x0003` is still active (`sudo /Applications/Garnet.app/Contents/Resources/garnetctl uninstall`), then switch OpenCore to Full SIP BootKC and continue below.
 
-1. Open **Garnet.app -> Install / Uninstall**, select **Full SIP BootKC (0x00000000)** (or **AuxKC** for fallback mode), wait for `READY`, and click **Install / Upgrade Driver...**. On `1002:7550` (including RX 9070 XT) or non-kicker `1002:7551`, check **Enable experimental Navi 48 support** first. Enable the Vulkan ICD option if you want RADV Vulkan.
+1. Open **Garnet.app -> Install / Uninstall**, select **Full SIP BootKC (0x00000000)** (or **AuxKC** for fallback mode), wait for `READY`, and click **Install / Upgrade Driver...**. The RADV Vulkan ICD is enabled by default (uncheck if not needed). On unverified Navi 48 SKUs (`1002:7550` other than RX 9070 XT `rev 0xC0`, or non-kicker `1002:7551`), check **Enable experimental Navi 48 support** first.
 
-   CLI equivalents (add `--experimental-navi48` on `1002:7550` or non-kicker `1002:7551`):
+   CLI equivalents (Vulkan ICD is installed by default; pass `--without-vulkan` to skip, and add `--experimental-navi48` on unverified `1002:7550` / non-kicker `1002:7551` SKUs):
 
    ```sh
    # Full SIP BootKC (recommended)
-   sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode bootkc --with-vulkan
+   sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode bootkc
 
    # AuxKC compatibility fallback
-   sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode auxkc --with-vulkan
+   sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode auxkc
    ```
 
 2. Reboot into macOS and run `/Applications/Garnet.app/Contents/Resources/garnetctl verify` to check driver health.
@@ -231,8 +232,8 @@ Normal installations do not need any `garnet-*` boot arguments. The switches bel
 
 | Category | Flags |
 | --- | --- |
-| Emergency and feature disable switches | `garnet=0` (`Garnet.kext`), `garnet-aux=0` (`GarnetAccel.kext`), `garnet-rebar-compat=0` (Full-BAR helper), `garnet-watchdog=0` (boot watchdog), `garnet-apps=0` (Metal limited to `WindowServer`), `garnet-vcn=0` (VCN 5.0), `garnet-vt=0` (VideoToolbox routing), `garnet-gva=0` (AppleGVA `GarnetVADriver.bundle`), `garnet-fb30=0` (force 8-bit SDR), `garnet-hdradv=0` / `garnet-hdr10=0` (disable HDR10), `garnet-scaler=0` (disable CoreDisplay scaled HiDPI), `garnet-audio=0` (DP/HDMI audio), `garnet-ddc=0` / `garnet-i2c=0` (DDC/CI control only; PCM audio stays on), `garnet-ddc-edm=0` (System Settings brightness capability tag) |
-| Opt-in and override boot arguments | `garnet-apps-allowlist=1` (strict app allowlist), `garnet-dual-display=1` (DP+HDMI dual display), `garnet-vrr=1` (VRR/FreeSync), `garnet-odm=1` / `=0` (2:1 ODM combine; auto when a mode requires it), `garnet-mst=1` (DP MST), `garnet-hdmi-frl=1` (HDMI 2.1 FRL, gated off), `garnet-s3=1` (ACPI S3 sleep), `garnet-gfxoff=1` (GFXOFF idle gating), `garnet-runpm=1` (BAMACO/BACO runtime PM), `garnet-mes-umq=1` (MES 12.1 user-mode queues), `garnet-jpeg=1` (VCN 5.0 JPEG decode), `garnet-pat-wc=1` (IA32_PAT write-combining) |
+| Emergency and feature disable switches | `garnet=0` (`Garnet.kext`), `garnet-aux=0` (`GarnetAccel.kext`), `garnet-rebar-compat=0` (Full-BAR helper), `garnet-watchdog=0` (boot watchdog), `garnet-apps=0` (Metal limited to `WindowServer`), `garnet-mes-umq=0` (MES 12.1 user-mode graphics queues; reverts to legacy KCQ), `garnet-pat-wc=0` (`IA32_PAT` PA6=WC write-combining), `garnet-pcie-atomic=0` (PCIe AtomicOps), `garnet-vcn=0` (VCN 5.0), `garnet-vt=0` (VideoToolbox routing), `garnet-jpeg=0` (VCN 5.0 hardware JPEG decode), `garnet-gva=0` (AppleGVA `GarnetVADriver.bundle`), `garnet-dmcub-fw=0` (DAL DMCUB display firmware; retains VBIOS DMUB), `garnet-dual-display=0` (automatic DP+HDMI dual display), `garnet-dmubcmd=0` (DMUB display command submission override), `garnet-vrr=0` (VRR/FreeSync), `garnet-mst=0` (DP MST), `garnet-fb30=0` (force 8-bit SDR), `garnet-hdradv=0` / `garnet-hdr10=0` (disable HDR10), `garnet-scaler=0` (disable CoreDisplay scaled HiDPI), `garnet-audio=0` (DP/HDMI audio), `garnet-ddc=0` / `garnet-i2c=0` (DDC/CI control only; PCM audio stays on), `garnet-ddc-edm=0` (System Settings brightness capability tag) |
+| Opt-in and override boot arguments | `garnet-apps-allowlist=1` (strict app allowlist), `garnet-odm=1` / `=0` (2:1 ODM combine; auto when a mode requires it), `garnet-hdmi-frl=1` (HDMI 2.1 FRL, gated off), `garnet-s3=1` (ACPI S3 sleep), `garnet-gfxoff=1` (GFXOFF idle gating), `garnet-subvp=1` / `garnet-subvp-stage=4` (SubVP memory saving, deprecated / opt-in), `garnet-runpm=1` (BAMACO/BACO runtime PM) |
 | Userspace environment variables | `GARNET_SHARED_VRAM=auto` (default on Full-BAR; `=0` forces host GTT, `=1` forces BAR0 VRAM), `GARNET_WSI_PRESENT_MODE=vram-shadow` (Full-BAR default; `iosurface` or `metal` overrides), `GARNET_WSI_ZERO_COPY=0` (disables zero-copy and `vram-shadow` for Metal blit fallback), `GARNET_METAL4=0` (disables Metal 4), `GARNET_NO_DGC=1` (disables Vulkan device-generated commands), `GARNET_METALFX_BACKEND=apple` (reverts to Apple MetalFX), `GARNET_DISPLAY_AUDIO=0` (disables HAL audio plug-in), `GARNET_AFMF=1` (enables Vulkan AFMF layer) |
 
 More documentation: [BUILDING.md](BUILDING.md), [docs/README.md](docs/README.md), [GLOSSARY.md](GLOSSARY.md), [CHANGES.md](CHANGES.md), [tools/rdna4/README.md](tools/rdna4/README.md), and [ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md).

@@ -273,7 +273,9 @@ public enum OpenCoreValidator {
 
     // MARK: - Power Feature Options
 
-    /// Opt-in power saving toggles. All default OFF.
+    /// Power feature toggles. displayPowerFirmware (garnet-dmcub-fw) defaults ON;
+    /// idleGpuSleep (garnet-gfxoff), highRefreshMemorySaving (garnet-subvp),
+    /// acpiS3Sleep (garnet-s3), and runtimePM (garnet-runpm) remain opt-in (default OFF).
     public struct PowerFeatureOptions: Codable, Equatable, Sendable {
         public var idleGpuSleep: Bool
         public var displayPowerFirmware: Bool
@@ -283,7 +285,7 @@ public enum OpenCoreValidator {
 
         public init(
             idleGpuSleep: Bool = false,
-            displayPowerFirmware: Bool = false,
+            displayPowerFirmware: Bool = true,
             highRefreshMemorySaving: Bool = false,
             acpiS3Sleep: Bool = false,
             runtimePM: Bool = false
@@ -297,10 +299,13 @@ public enum OpenCoreValidator {
 
         /// Read current state from an existing boot-args string.
         public static func from(bootArgs: String) -> PowerFeatureOptions {
-            let tokens = Set(bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+            let ordered = bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            let tokens = Set(ordered)
+            let lastDmub = ordered.last(where: { $0.hasPrefix("garnet-dmcub-fw=") })
+            let dmubOn = (lastDmub != "garnet-dmcub-fw=0")
             return PowerFeatureOptions(
                 idleGpuSleep: tokens.contains("garnet-gfxoff=1"),
-                displayPowerFirmware: tokens.contains("garnet-dmcub-fw=1"),
+                displayPowerFirmware: dmubOn,
                 highRefreshMemorySaving: tokens.contains("garnet-subvp=1") && !tokens.contains("garnet-mall=0"),
                 acpiS3Sleep: tokens.contains("garnet-s3=1"),
                 runtimePM: tokens.contains("garnet-runpm=1")
@@ -322,11 +327,13 @@ public enum OpenCoreValidator {
         }
 
         /// Boot-arg tokens this option set adds (after resolution).
+        /// Default-ON displayPowerFirmware writes garnet-dmcub-fw=0 only when disabled
+        /// and strips redundant garnet-dmcub-fw=1 when enabled.
         public var bootArgTokens: [String] {
             let r = resolved()
             var tokens: [String] = []
             if r.idleGpuSleep { tokens.append("garnet-gfxoff=1") }
-            if r.displayPowerFirmware { tokens.append("garnet-dmcub-fw=1") }
+            if !r.displayPowerFirmware { tokens.append("garnet-dmcub-fw=0") }
             if r.highRefreshMemorySaving {
                 tokens.append("garnet-subvp=1")
                 tokens.append("garnet-subvp-stage=4")
@@ -419,10 +426,11 @@ public enum OpenCoreValidator {
         )
     }
 
-    // MARK: - Experimental Dual Display (DP + HDMI)
+    // MARK: - Automatic Dual Display (DP + HDMI)
 
     public static let dualDisplayBootArgPrefix = "garnet-dual-display="
     public static let dualDisplayEnabledToken = "garnet-dual-display=1"
+    public static let dualDisplayDisabledToken = "garnet-dual-display=0"
     static let legacyManualDualDisplayPrefixes = [
         "garnet-disp2=", "garnet-fb2=", "garnet-m6=",
         "garnet-m6flip=", "garnet-m6flip1=", "garnet-dmubcmd=",
@@ -430,14 +438,15 @@ public enum OpenCoreValidator {
 
     public static func experimentalDualDisplayEnabled(in bootArgs: String) -> Bool {
         let tokens = bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        return tokens.contains(dualDisplayEnabledToken)
+        let lastToken = tokens.last(where: { $0.hasPrefix(dualDisplayBootArgPrefix) })
+        return lastToken != dualDisplayDisabledToken
     }
 
     public static func readExperimentalDualDisplay(configURL: URL) throws -> Bool {
         let resolvedURL = try resolveConfigURL(from: configURL)
         let rawData = try Data(contentsOf: resolvedURL, options: .mappedIfSafe)
         let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
-        guard let root = plistAny as? [String: Any] else { return false }
+        guard let root = plistAny as? [String: Any] else { return true }
         let nvramAdd = (((root["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[nvramBootGUID] as? [String: Any]) ?? [:]
         let bootArgs = (nvramAdd["boot-args"] as? String) ?? ""
         return experimentalDualDisplayEnabled(in: bootArgs)
@@ -454,21 +463,26 @@ public enum OpenCoreValidator {
             if tok == "garnet-dual-display" || tok.hasPrefix(dualDisplayBootArgPrefix) {
                 continue
             }
+            if tok == "garnet-dmubcmd=0" {
+                kept.append(tok)
+                continue
+            }
             if legacyManualDualDisplayPrefixes.contains(where: { tok.hasPrefix($0) }) {
                 removedLegacy.append(tok)
                 continue
             }
             kept.append(tok)
         }
-        if enabled {
-            kept.append(dualDisplayEnabledToken)
+        if !enabled {
+            kept.append(dualDisplayDisabledToken)
         }
         return (kept.joined(separator: " "), removedLegacy)
     }
 
-    /// One-click toggle for experimental automatic DP + HDMI dual display (`garnet-dual-display=1`).
-    /// Backs up config.plist, toggles `garnet-dual-display=1`, strips redundant/conflicting legacy manual
-    /// dual-display boot-args, ensures NVRAM.Delete clears `boot-args`, and preserves all other settings.
+    /// One-click toggle for automatic DP + HDMI dual display (default ON in Garnet.kext).
+    /// Backs up config.plist, strips redundant `garnet-dual-display=1` and legacy manual
+    /// dual-display boot-args when enabled, writes `garnet-dual-display=0` when disabled,
+    /// ensures NVRAM.Delete clears `boot-args`, and preserves all other settings.
     public static func setExperimentalDualDisplay(
         targetURL: URL,
         enabled: Bool
@@ -943,13 +957,6 @@ public enum OpenCoreValidator {
                 message: "garnet-runpm=1 enables opt-in runtime PCIe D3hot BAMACO/BACO for idle headless/secondary GPUs (requires zero active displays, zero live BAR0 mmaps, and Func 1 audio in D3)."
             ))
         }
-        if argSet.contains("garnet-pat-wc=1") {
-            findings.append(OpenCoreFinding(
-                severity: .info,
-                keyPath: "NVRAM.boot-args[garnet-pat-wc]",
-                message: "garnet-pat-wc=1 enables opt-in all-core IA32_PAT PA6=WC write-combining (remove or set garnet-pat-wc=0 to revert)."
-            ))
-        }
         if argSet.contains("garnet-vt=0") {
             findings.append(OpenCoreFinding(
                 severity: .warn,
@@ -978,7 +985,38 @@ public enum OpenCoreValidator {
             ))
         }
         for (key, desc) in [
+            ("garnet-vrr", "DCN 4.01 Variable Refresh Rate / FreeSync"),
+            ("garnet-pat-wc", "all-core IA32_PAT PA6=WC write-combining"),
             ("garnet-pcie-atomic", "PCIe AtomicOps requester enablement"),
+            ("garnet-jpeg", "VCN/JPEG 5.0 hardware decode"),
+            ("garnet-mst", "DisplayPort 1.4/2.1 MST topology and VCPI allocation"),
+            ("garnet-dmcub-fw", "DAL DMCUB display power firmware handoff"),
+            ("garnet-dual-display", "automatic DP + HDMI simultaneous dual display"),
+            ("garnet-mes-umq", "MES 12.1 user-mode graphics queue (UMQ)")
+        ] {
+            let lastTok = argTokens.last(where: { $0.hasPrefix("\(key)=") })
+            if lastTok == "\(key)=0" {
+                findings.append(OpenCoreFinding(
+                    severity: .warn,
+                    keyPath: "NVRAM.boot-args[\(key)]",
+                    message: "\(key)=0 disables \(desc) (default ON)."
+                ))
+            } else if lastTok == "\(key)=1" {
+                findings.append(OpenCoreFinding(
+                    severity: .info,
+                    keyPath: "NVRAM.boot-args[\(key)]",
+                    message: "\(key)=1 is redundant (default ON; remove or set \(key)=0 to disable \(desc))."
+                ))
+            }
+        }
+        if argSet.contains("garnet-dmubcmd=0") {
+            findings.append(OpenCoreFinding(
+                severity: .info,
+                keyPath: "NVRAM.boot-args[garnet-dmubcmd]",
+                message: "garnet-dmubcmd=0 disables DMUB display command submission independently (overrides default-ON garnet-dual-display)."
+            ))
+        }
+        for (key, desc) in [
             ("garnet-fams2", "DMUB FAMS2 display memory-clock switching"),
             ("garnet-mall", "SubVP MALL display caching"),
             ("garnet-dpms", "hardware DisplayPort DPMS sleep/wake"),
@@ -996,20 +1034,16 @@ public enum OpenCoreValidator {
                 message: "\(key)=0 disables \(desc)."
             ))
         }
-        if argSet.contains(dualDisplayEnabledToken) {
-            findings.append(OpenCoreFinding(
-                severity: .info,
-                keyPath: "NVRAM.boot-args[garnet-dual-display]",
-                message: "garnet-dual-display=1 enables experimental automatic DP + HDMI dual display (primary DP stays isolated if HDMI is absent or unsupported; disable or remove to revert)."
-            ))
+        if experimentalDualDisplayEnabled(in: bootArgsStr) {
             let redundantLegacy = argTokens.filter { tok in
+                tok != "garnet-dmubcmd=0" &&
                 legacyManualDualDisplayPrefixes.contains(where: { tok.hasPrefix($0) })
             }
             if !redundantLegacy.isEmpty {
                 findings.append(OpenCoreFinding(
                     severity: .warn,
                     keyPath: "NVRAM.boot-args[garnet-dual-display-legacy]",
-                    message: "Redundant legacy dual-display boot-args present alongside garnet-dual-display=1: \(redundantLegacy.joined(separator: " ")) (re-apply the one-click Dual Display toggle to clean them)."
+                    message: "Redundant legacy dual-display boot-args present alongside default-ON garnet-dual-display: \(redundantLegacy.joined(separator: " ")) (re-apply the one-click Dual Display toggle to clean them)."
                 ))
             }
         }
@@ -1019,7 +1053,7 @@ public enum OpenCoreValidator {
                 findings.append(OpenCoreFinding(
                     severity: .warn,
                     keyPath: "NVRAM.boot-args[garnet-dual-display]",
-                    message: "Unexpected \(tok) value for experimental dual display; expected 0 or 1."
+                    message: "Unexpected \(tok) value for automatic dual display; expected 0 or 1."
                 ))
             }
         }
@@ -2054,6 +2088,7 @@ public enum OpenCoreValidator {
                 "garnet-hwcursor=", "garnet-hugepage=", "garnet-pdb0=", "garnet-syssleep=", "garnet-row120=",
                 "garnet-pat-wc=", "garnet-linkbpc=", "garnet-fb30=", "garnet-hdradv=", "garnet-hdr10=",
                 "garnet-audio=", "garnet-vrr=", "garnet-hdmi-frl=",
+                "garnet-jpeg=", "garnet-mst=", "garnet-odm=", "garnet-mes-umq=",
                 "garnet-bootkc=",
                 dualDisplayBootArgPrefix,
                 "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
@@ -2261,30 +2296,35 @@ public enum OpenCoreValidator {
           - garnet-webkitgpu=0    Disables Garnet.kext's version-independent _mac_file_check_mmap Safari WebKit.GPU hook.
           - garnet-hpd-recover=0  Disables automatic DCN 4.0.1 DisplayPort HPD & link-loss recovery retraining.
           - garnet-idle-dpm=0     Disables activity-driven SMU GFXCLK idle governor (keeps SMUPowerState::Auto).
-          - garnet-gfxoff=0       Disables SMU GFXOFF power-gating and keeps the graphics core awake.
+          - garnet-gfxoff=1 / garnet-gfxoff=0 Opt-in SMU GFXOFF idle GPU power-gating (default OFF; =0 keeps the graphics core awake).
           - garnet-vcn=0          Skips VCN initialization while keeping the graphics driver enabled.
           - garnet-vcn-dpg=0      Uses static power gating when VCN is enabled. Use this to diagnose dynamic power gating.
           - garnet-vt=0           Disables kernel VideoToolbox VCN routing (default ON).
+          - garnet-jpeg=0         Disables default-ON VCN/JPEG 5.0 hardware decode.
           - garnet-gva=0 / garnet-gva=1 Disables (or explicitly forces) default-ON AppleGVA IORegistry advertisement and VT/replayd MACF allowlist for GarnetVADriver.bundle.
           - garnet-cold-post=1    Enables cold VBIOS POST when firmware did not initialize the GPU (default OFF).
-          - garnet-pcie-atomic=0  Disables PCIe AtomicOps requester enablement on root ports and GPU endpoint.
+          - garnet-pcie-atomic=0  Disables default-ON PCIe AtomicOps requester enablement on root ports and GPU endpoint.
           - garnet-synth-modes=0  Disables synthetic scaled display modes (keeps raw EDID/GOP modes only).
           - garnet-dcc=0          Disables GFX12 PTE.DCC VRAM delta color compression.
           - garnet-async-compute=0 Disables dedicated MEC async compute ring (ctx.kcq).
-          - garnet-dmcub-fw=0     Keeps the VBIOS display firmware and skips the experimental DAL firmware preflight.
+          - garnet-mes-umq=0      Disables default-ON MES 12.1 user-mode graphics queue (reverts to legacy KCQ).
+          - garnet-dmcub-fw=0     Disables default-ON DAL DMCUB display firmware handoff and keeps VBIOS DMUB untouched.
           - garnet-fams2=0        Keeps firmware-assisted display memory-clock switching off.
+          - garnet-subvp=1 / garnet-subvp=0 Opt-in SubVP high-refresh memory power saving (default OFF / deprecated).
           - garnet-mall=0         Keeps SubVP and static-screen display caching off.
           - garnet-s3=1 / =0      Opt-in ACPI S3 deep sleep (default OFF; =0 or removing restores the default sleep veto).
           - garnet-runpm=1 / =0   Opt-in runtime PCIe D3hot BAMACO/BACO for headless/secondary GPUs (default OFF; =0 disables).
-          - garnet-pat-wc=1 / =0  Opt-in all-core x86_64 IA32_PAT PA6=WC write-combining (default OFF; =0 disables).
+          - garnet-pat-wc=0       Disables default-ON all-core x86_64 IA32_PAT PA6=WC write-combining.
           - garnet-linkbpc=<8|10> Overrides DisplayPort link color depth in bits per channel (0 = auto).
           - garnet-fb30=<0|1>     Controls 10-bit RGB30 framebuffer mode (=0 forces 8-bit).
           - garnet-hdradv=<0|1>   Controls HDR capability advertisement (=0 disables HDR advertisement).
           - garnet-hdr10=<0|1>    Controls HDR10 ST2084/BT.2020 signaling (=0 disables HDR10 output).
           - garnet-audio=1 / =0   DCN 4.0.1 DisplayPort/HDMI display audio output (default ON; =0 disables).
-          - garnet-vrr=1 / =0     Opt-in DCN 4.0.1 Variable Refresh Rate / FreeSync (default OFF; =0 disables).
+          - garnet-vrr=0          Disables default-ON DCN 4.0.1 Variable Refresh Rate / FreeSync.
+          - garnet-mst=0          Disables default-ON DisplayPort 1.4/2.1 MST topology and VCPI allocation.
           - garnet-hdmi-frl=1 / =0 Opt-in HDMI 2.1 Fixed Rate Link modeset (default OFF; =0 disables).
-          - garnet-dual-display=1 / =0 Experimental automatic DP + HDMI simultaneous dual display (default OFF; =0 or removing reverts cleanly; primary DP stays isolated if HDMI is absent or unsupported).
+          - garnet-dual-display=0 Disables default-ON automatic DP + HDMI simultaneous dual display (single-monitor DP retains full DET0/UCLK power savings when no secondary monitor is attached).
+          - garnet-dmubcmd=0      Disables DMUB display command submission independently (overrides default-ON garnet-dual-display).
         """
     }
 }

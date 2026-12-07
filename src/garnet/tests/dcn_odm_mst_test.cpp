@@ -102,10 +102,13 @@ void test_boot_latches_and_mall_profiles() {
 	expect(!rdna4multi::odm_boot_enabled(false, 0u), "garnet-odm default OFF when absent");
 	expect(!rdna4multi::odm_boot_enabled(true, 0u), "garnet-odm=0 stays OFF");
 	expect(rdna4multi::odm_boot_enabled(true, 1u), "garnet-odm=1 enables ODM");
-	expect(!rdna4multi::mst_boot_enabled(false, 0u), "garnet-mst default OFF when absent");
-	expect(rdna4multi::mst_boot_enabled(true, 1u), "garnet-mst=1 enables MST");
+	expect(rdna4multi::mst_boot_enabled(false, 0u), "garnet-mst default ON when absent");
+	expect(!rdna4multi::mst_boot_enabled(true, 0u), "garnet-mst=0 disables MST");
+	expect(rdna4multi::mst_boot_enabled(true, 1u), "garnet-mst=1 keeps MST enabled");
 	expect(rdna4multi::odm_latch_is_on(rdna4multi::odm_latch_value(true, 1u)), "odm latch ON");
 	expect(!rdna4multi::odm_latch_is_on(rdna4multi::odm_latch_value(false, 1u)), "odm latch OFF when absent");
+	expect(rdna4multi::mst_latch_is_on(rdna4multi::mst_latch_value(false, 0u)), "mst latch ON when absent");
+	expect(!rdna4multi::mst_latch_is_on(rdna4multi::mst_latch_value(true, 0u)), "mst latch OFF on =0");
 	expect(rdna4multi::mst_latch_is_on(rdna4multi::mst_latch_value(true, 1u)), "mst latch ON");
 
 	// Navi 44: 16-ch VRAM -> 32 MiB MALL (8 display MALL channels)

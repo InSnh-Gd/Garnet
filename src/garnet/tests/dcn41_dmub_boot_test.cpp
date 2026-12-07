@@ -329,10 +329,10 @@ bool all_zero(const std::vector<uint8_t> &buf, uint64_t offset, uint32_t len) {
 
 int main(int argc, char **argv) {
     test_vbios_inbox_reservation();
-    check(!rdna4dmub::dmcub_fw_opt_in(false, 0u), "garnet-dmcub-fw absent defaults OFF");
+    check(rdna4dmub::dmcub_fw_opt_in(false, 0u), "garnet-dmcub-fw absent defaults ON");
     check(!rdna4dmub::dmcub_fw_opt_in(true, 0u), "garnet-dmcub-fw=0 disables DAL DMUB");
-    check(!rdna4dmub::dmcub_fw_opt_in(true, 2u), "garnet-dmcub-fw=2 stays OFF");
-    check(rdna4dmub::dmcub_fw_opt_in(true, 1u), "garnet-dmcub-fw=1 opts in");
+    check(rdna4dmub::dmcub_fw_opt_in(true, 2u), "garnet-dmcub-fw=2 stays ON");
+    check(rdna4dmub::dmcub_fw_opt_in(true, 1u), "garnet-dmcub-fw=1 stays ON");
     check(rdna4dmub::kDmubBootOptionsClean == 0x60u,
           "SCRATCH14 clean boot options set z10_disable=1, skip_phy_access=0, skip_phy_init_panel_sequence=1");
 
@@ -447,16 +447,38 @@ int main(int argc, char **argv) {
               "GPINT STOP acknowledgement and PWAIT do not replace DEADDEAD");
     }
 
-    // 1. Default OFF aborts cleanly with zero HW writes and leaves VBIOS untouched
+    // 1. Explicit garnet-dmcub-fw=0 kill-switch aborts cleanly with zero HW writes and leaves VBIOS untouched
     {
         SimDmubHw hw;
-        auto res = rdna4dmub::execute_handoff(hw, false, 0u, inst.data(), (uint32_t)inst.size(),
+        auto res = rdna4dmub::execute_handoff(hw, true, 0u, inst.data(), (uint32_t)inst.size(),
                                               0u, kArenaMc, kArenaSz, 0x003a1014u, 8u, 8u,
                                               static_cast<uint32_t>(hw.vfctRom.size()));
         check(!res.usingDalFw && res.fallbackVbios && !res.faulted &&
               res.stage == rdna4dmub::HandoffStage::DisabledByPolicy &&
               hw.callOrder.empty() && hw.writes == 0u && hw.regs == hw.originalRegs && hw.faultHookCalls == 0u,
-              "default OFF touches no hardware and leaves VBIOS DMUB untouched");
+              "garnet-dmcub-fw=0 kill-switch touches no hardware and leaves VBIOS DMUB untouched");
+    }
+
+    // 1b. Default-ON (boot-arg absent) with missing/empty firmware fails closed pre-STOP with zero HW writes
+    {
+        SimDmubHw hw;
+        auto res = rdna4dmub::execute_handoff(hw, false, 0u, nullptr, 0u,
+                                              0u, kArenaMc, kArenaSz, 0x003a1014u, 8u, 8u,
+                                              static_cast<uint32_t>(hw.vfctRom.size()));
+        check(!res.usingDalFw && res.fallbackVbios && !res.faulted &&
+              hw.callOrder.empty() && hw.writes == 0u && hw.regs == hw.originalRegs && hw.faultHookCalls == 0u,
+              "default-ON absent dmcub payload fails closed pre-STOP and leaves VBIOS DMUB untouched");
+    }
+
+    // 1c. Default-ON (boot-arg absent) with valid firmware executes full DAL handoff
+    {
+        SimDmubHw hw;
+        const uint32_t vfctSize = static_cast<uint32_t>(hw.vfctRom.size());
+        auto res = rdna4dmub::execute_handoff(hw, false, 0u, inst.data(), (uint32_t)inst.size(),
+                                              0u, kArenaMc, kArenaSz, 0x003a1014u, 8u, 8u, vfctSize);
+        check(res.usingDalFw && !res.fallbackVbios && !res.faulted &&
+              res.stage == rdna4dmub::HandoffStage::ActiveDalFw,
+              "default-ON absent boot-arg executes DAL DMUB handoff cleanly");
     }
 
     // 2. Opt-in happy path: exact flipped Linux sequence + CW3 VFCT copy + CW4..R6 zero + HDP flush + post-handoff CW4 batch

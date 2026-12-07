@@ -451,7 +451,7 @@ void GarnetDriver::latchHostRamTopAndPciBars() {
              amdgpu::sysmem_ramtop_derived_or_zero() != 0ull ? 1u : 0u);
 }
 
-// ---- Opt-in IA32_PAT PA6=WC restoration (`garnet-pat-wc=1`) ----------------
+// ---- IA32_PAT PA6=WC restoration (default ON; `garnet-pat-wc=0` disables) ---
 // Intel SDM Vol. 3A 11.12.4: SMP rendezvous with wbinvd / rdmsr / patch / wrmsr / wbinvd.
 extern "C" void mp_rendezvous_no_intrs(void (*action_func)(void *), void *arg);
 
@@ -497,7 +497,7 @@ void pat_rendezvous_cb(void *arg) {
 } // namespace
 
 void GarnetDriver::configurePatWcIfRequested() {
-    uint32_t arg = 0u;
+    uint32_t arg = 1u;
     const bool present = PE_parse_boot_argn("garnet-pat-wc", &arg, sizeof(arg));
     const bool wantWrite = garnetpat::pat_wc_opt_in(present, arg);
 
@@ -540,7 +540,7 @@ void GarnetDriver::configurePatWcIfRequested() {
 // ---- PCIe AtomicOp capability save / enable / restore ----------------------
 void GarnetDriver::enablePcieAtomicReq() {
     if (!pciDevice) return;
-    uint32_t arg = 0u;
+    uint32_t arg = 1u;
     const bool present = PE_parse_boot_argn("garnet-pcie-atomic", &arg, sizeof(arg));
     const bool optIn = amdgpu::garnet_pcie_atomic_boot_enabled(present, arg);
 

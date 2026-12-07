@@ -82,6 +82,19 @@ static void test_precheck() {
 	{ Pre p = good_pre(); p.dispNub = true; p.m6 = false; expect(precheck(p) == Reason::DispNub, "dispNub without m6"); }
 	{ Pre p = good_pre(); p.dispNub = true; p.m6 = true; expect(precheck(p) == Reason::None, "dispNub with m6 passes"); }
 
+	// Pre-boot M6 override stays decoupled from default-ON garnet-dual-display.
+	expect(!m6_preboot_override(false, 0u), "absent garnet-m6 does not bypass DispNub precheck");
+	expect(!m6_preboot_override(false, 1u), "absent garnet-m6 with stale value stays OFF");
+	expect(!m6_preboot_override(true, 0u), "garnet-m6=0 stays OFF");
+	expect(!m6_preboot_override(true, 2u), "garnet-m6=2 stays OFF");
+	expect(m6_preboot_override(true, 1u), "explicit garnet-m6=1 enables preboot override");
+	{
+		Pre p = good_pre();
+		p.dispNub = true;
+		p.m6 = m6_preboot_override(false, 0u);
+		expect(precheck(p) == Reason::DispNub, "default boot with stale DispNub still refuses precheck");
+	}
+
 	// Strict priority order: metal > stage > s1b > hung > aux > dispNub&&!m6.
 	{ Pre p = good_pre(); p.metalOn = false; p.stageFull = false; p.s1bOk = false; p.hung = true; p.auxOn = false; p.dispNub = true;
 	  expect(precheck(p) == Reason::MetalOff, "order: metal first"); }

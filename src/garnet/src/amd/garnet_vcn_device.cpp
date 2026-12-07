@@ -41,7 +41,7 @@ volatile uint32_t gPrefixMode = GARNET_VCN_PREFIX_LEGACY39_ENG17;
 volatile uint32_t gWorkloadSwitch = 0u;
 volatile uint32_t gVtEnabled = 1u;
 volatile uint32_t gVtBootLatched = 0u;
-volatile uint32_t gJpegEnabled = 0u;
+volatile uint32_t gJpegEnabled = 1u;
 volatile uint32_t gJpegBootLatched = 0u;
 uint64_t gVtDenySlots[GARNET_VT_DENY_MAX] {};
 volatile uint64_t gVtDenyHits = 0ull;
@@ -64,13 +64,13 @@ void ensure_vt_boot_latched() {
 
 void ensure_jpeg_boot_latched() {
     if (__atomic_load_n(&gJpegBootLatched, __ATOMIC_ACQUIRE) != 0u) return;
-    uint32_t argVal = 0u;
+    uint32_t argVal = 1u;
     const bool present = PE_parse_boot_argn("garnet-jpeg", &argVal, sizeof(argVal));
     const uint32_t defVal = garnet_jpeg_boot_default(present ? 1 : 0, argVal);
     uint32_t expected = 0u;
     if (__atomic_compare_exchange_n(&gJpegBootLatched, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gJpegEnabled, defVal, __ATOMIC_RELEASE);
-        if (defVal) AMDGPU_LOG("vcn", "garnet-jpeg=1 boot-arg: hardware JPEG 5.0 opt-in enabled");
+        if (!defVal) AMDGPU_LOG("vcn", "garnet-jpeg=0 boot-arg: hardware JPEG 5.0 disabled at boot");
     }
 }
 

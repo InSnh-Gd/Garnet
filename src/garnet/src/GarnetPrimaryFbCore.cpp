@@ -383,7 +383,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     arg = 0u;
     fAudio.gateEnabled = rdna4audio::boot_arg_enabled(
         PE_parse_boot_argn("garnet-audio", &arg, sizeof(arg)), arg);
-    arg = 0u;
+    arg = 1u;
     fVrr.gateEnabled = rdna4vrr::boot_arg_enabled(
         PE_parse_boot_argn("garnet-vrr", &arg, sizeof(arg)), arg);
 
@@ -2184,6 +2184,24 @@ void garnet_primary_fb_notify_vbl_for_gpu(uint32_t gpuIdx, uint32_t otg) {
 void garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpd, bool isShortPulse, bool senseHigh) {
     if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb_for_gpu(gpuIdx)) {
         fb->onHardwareHpd(hpd, isShortPulse, senseHigh);
+        fb->release();
+    }
+}
+
+bool garnet_primary_fb_prepare_for_secondary(GarnetDriver *driver, uint32_t secondarySegs) {
+    AMDGarnetPrimaryFramebuffer *fb =
+        driver ? retain_primary_fb_for_driver(driver) : retain_primary_fb();
+    if (!fb) return true;
+    const bool ok = fb->prepareForSecondaryDisplay(driver, secondarySegs);
+    fb->release();
+    return ok;
+}
+
+void garnet_primary_fb_notify_secondary_inactive(GarnetDriver *driver) {
+    AMDGarnetPrimaryFramebuffer *fb =
+        driver ? retain_primary_fb_for_driver(driver) : retain_primary_fb();
+    if (fb) {
+        fb->onSecondaryDisplayInactive(driver);
         fb->release();
     }
 }

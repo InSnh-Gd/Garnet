@@ -35,6 +35,8 @@ void     garnet_primary_fb_notify_vbl(uint32_t otg);
 void     garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
 void     garnet_primary_fb_notify_vbl_for_gpu(uint32_t gpuIdx, uint32_t otg);
 void     garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpd, bool isShortPulse, bool senseHigh);
+bool     garnet_primary_fb_prepare_for_secondary(GarnetDriver *driver, uint32_t secondarySegs);
+void     garnet_primary_fb_notify_secondary_inactive(GarnetDriver *driver);
 
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -165,6 +167,8 @@ public:
     bool     hdrState(uint32_t *refWhiteNitsOut) const;
     void     onHardwareVbl(uint32_t otg);
     void     onHardwareHpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
+    bool     prepareForSecondaryDisplay(GarnetDriver *driver, uint32_t secondarySegs);
+    void     onSecondaryDisplayInactive(GarnetDriver *driver);
 
 private:
     struct IrqSlot {

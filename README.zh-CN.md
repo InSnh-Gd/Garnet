@@ -13,14 +13,14 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 | --- | --- | --- | --- |
 | Radeon RX 9060 XT（16 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已在实机验证 |
 | Radeon RX 9060 XT（8 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已在实机验证 |
-| Radeon RX 9070 XT（16 GB） | `1002:7550` | Navi 48（`gfx1201`） | 已在实机验证（v0.2.5 安装器仍需开启 Navi 48 实验勾选或参数） |
+| Radeon RX 9070 XT（16 GB，rev `0xC0`） | `1002:7550` | Navi 48（`gfx1201`） | 已在实机验证 |
 | Radeon RX 9060（8 GB，rev `0xC7`） | `1002:7590` | Navi 44（`gfx1200`） | 实验性支持，尚未实机验证 |
 | Radeon RX 9070（16 GB） | `1002:7550` | Navi 48（`gfx1201`） | 实验性支持，尚未实机验证 |
 | Radeon RX 9070 GRE（12 GB，rev `0xC2`，192-bit / 48 MiB MALL） | `1002:7550` | Navi 48（`gfx1201`） | 实验性支持，尚未实机验证 |
 | Radeon AI PRO R9700 / R9700S（32 GB，rev `0xC0`/`0xC1`） | `1002:7551` | Navi 48（`gfx1201`） | 实验性支持，尚未实机验证 |
 | Radeon AI PRO R9600D kicker（rev `0xC8`） | `1002:7551` | Navi 48 kicker | 预检拦截，不支持 |
 
-发行版 DMG 同时包含 Navi 44 与 Navi 48 两套微码，启动时按设备自动加载。Full SIP BootKC 模式把通过 SHA-256 校验的固件外置在 `/Library/Application Support/Garnet/firmware/`；AuxKC 模式则将其内嵌在 `Garnet.kext` 中。当前 macOS 26.x 验证基线为 `25G332`。在 `v0.2.5` 中，凡属 `1002:7550` 或非 kicker 版 `1002:7551` 的显卡（含 RX 9070 XT），安装时仍需在 `Garnet.app` 勾选 **Enable experimental Navi 48 support**，或在 `garnetctl install` 中传入 `--experimental-navi48`。
+发行版 DMG 同时包含 Navi 44 与 Navi 48 两套微码，启动时按设备自动加载。Full SIP BootKC 模式把通过 SHA-256 校验的固件外置在 `/Library/Application Support/Garnet/firmware/`；AuxKC 模式则将其内嵌在 `Garnet.kext` 中。当前 macOS 26.x 验证基线为 `25G332`。RX 9060 XT（`1002:7590`）与 RX 9070 XT（`1002:7550 rev 0xC0`）会自动通过预检；未实机验证的 Navi 48 型号（`1002:7550` 其余步进或非 kicker 版 `1002:7551`）需在 `Garnet.app` 勾选 **Enable experimental Navi 48 support**，或在 `garnetctl install` 中传入 `--experimental-navi48`。
 
 ## 核心功能
 
@@ -30,10 +30,11 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 | --- | --- |
 | 安装与安全 | 主推 Full SIP（`0x00000000`）BootKC 模式，不在 `/Library/Extensions` 写入任何 kext，GPU 扩展包放在 `/Library/GPUBundles`，固件外置并校验 SHA-256；同时保留 AuxKC（`SIP 0x0003`）兼容回退模式。保留 OpenCore 原有 `SecureBootModel`，检测到 `Lilu.kext` 与 CA 签名载荷时自动选择 `AMFIAnchor`，并附带自动启动看门狗与 `GarnetRecover.efi`（支持 macOS 安全模式 `-x` 自动绕过）。 |
 | Metal 2/3/4 与 OpenGL 4.1 | `GarnetMetal.bundle` 采用纯 C11 核心与 RADV Vulkan 后端（另有按需实验性的 `GARNET_NATIVE_PM4` 直发快路径），应用默认启用 Metal 4（`WindowServer` 保持 Metal 3），Full-BAR 下默认启用 `GARNET_SHARED_VRAM=auto`，内部回读暂存缓冲使用主机缓存内存以加快 IOSurface GPU 到 CPU 回读，补全 `AppleMetalOpenGLRenderer` 管线反射与间接 stage-in SPI 选择子以支持基于 Metal 的 OpenGL 4.1 应用，同时提供硬件光线追踪（含动态模糊）与 GFX12 WMMA 矩阵计算。 |
-| 显示与硬件光标 | DCN 4.01 搭配 DML 2.1 时钟规划与 DSC，按显示器 EDID 能力默认开启 10 位 SDR 与 DP/HDMI HDR10（DisplayPort 原生 HDR10 已在实机验证至 4K@120Hz），默认开启 CoreDisplay HiDPI 缩放合成（`garnet-scaler=0` 可关闭），支持通过 DDC/CI 在“系统设置”与控制中心调节亮度（`garnet-ddc-edm`），并启用 128 KiB 双缓冲 128x128 硬件光标。 |
+| 显示与硬件光标 | DCN 4.01 默认启用 DAL DMCUB 固件交接（`garnet-dmcub-fw=0` 保留 VBIOS DMUB），搭配 DML 2.1 时钟规划与 DSC，按显示器 EDID 能力默认开启 10 位 SDR、DP/HDMI HDR10（DisplayPort 原生 HDR10 已在实机验证至 4K@120Hz）、VRR/FreeSync（`garnet-vrr=0`）、DP MST（`garnet-mst=0`）以及支持单双屏动态 DET0/UCLK 交接的自动 DP+HDMI 双屏（`garnet-dual-display=0`）；默认开启 CoreDisplay HiDPI 缩放合成（`garnet-scaler=0`），支持通过 DDC/CI 在“系统设置”与控制中心调节亮度（`garnet-ddc-edm`），并启用 128 KiB 双缓冲 128x128 硬件光标。 |
 | 显示音频 | `GarnetDisplayAudio.driver` CoreAudio HAL 插件配合内核 `GarnetHDAU`（`1002:ab40`）提供 DP/HDMI 音频输出，默认开启，且已与 `garnet-ddc=0`、`garnet-i2c=0` 解耦。 |
-| Vulkan 1.4 WSI | 可选安装 RADV Vulkan 驱动（`libvulkan_radeon.dylib`），支持 `VK_EXT_metal_surface`，Full-BAR 下默认启用 `vram-shadow` 零拷贝呈现（`GARNET_WSI_PRESENT_MODE=vram-shadow`；设置 `GARNET_WSI_ZERO_COPY=0` 可回退到 Metal blit）。 |
-| 硬件视频 | VCN 5.0 VideoToolbox 加速（`libgarnetvt.dylib`）支持 H.264、HEVC、AV1、VP9 解码及 H.264、HEVC（I/P/B 帧）、AV1 编码；`GarnetVideoDecoder.appex` 提供系统级 AV1/VP9 媒体扩展；`GarnetVADriver.bundle` 默认开启（`garnet-gva=0` 可关闭），供传统 AppleGVA H.264/HEVC 应用使用。 |
+| Vulkan 1.4 WSI | 默认安装 RADV Vulkan ICD（`libvulkan_radeon.dylib`，可在 `Garnet.app` 取消勾选或传 `--without-vulkan` 跳过），支持 `VK_EXT_metal_surface`，Full-BAR 下默认启用 `vram-shadow` 零拷贝呈现（`GARNET_WSI_PRESENT_MODE=vram-shadow`；设置 `GARNET_WSI_ZERO_COPY=0` 可回退到 Metal blit）。 |
+| 硬件视频 | VCN 5.0 VideoToolbox 加速（`libgarnetvt.dylib`）支持 H.264、HEVC、AV1、VP9 解码及 H.264、HEVC（I/P/B 帧）、AV1 编码，默认启用 VCN/JPEG 5.0 硬件解码（`garnet-jpeg=0`）；`GarnetVideoDecoder.appex` 提供系统级 AV1/VP9 媒体扩展；`GarnetVADriver.bundle` 默认开启（`garnet-gva=0` 可关闭），供传统 AppleGVA H.264/HEVC 应用使用。 |
+| 显存、PCIe 与队列 | 默认启用全核 `IA32_PAT` PA6=WC 写合并（`garnet-pat-wc=0`）、校验链路后的 PCIe AtomicOps 请求端启用（`garnet-pcie-atomic=0`）以及每会话 MES 12.1 用户态图形队列（`garnet-mes-umq=0` 回退传统 KCQ）。 |
 | MetalFX 超分与插帧 | 内置 1,485 个 AMD FidelityFX FSR 3.1.6 着色器，驱动 `MTLFXSpatialScaler`、`MTLFXTemporalScaler`、`MTLFXFrameInterpolator` 与 `MTL4FX`，并通过公开 C11 插件 SDK（`sdk/`）支持外部 FSR 4 与帧生成插件。 |
 | 应用与命令行管理 | `Garnet.app`（包含 Install / Uninstall、OpenCore Assistant、Status & Denylist、Apps & Tuning、Vulkan & OpenGL、MetalFX & Plugins 六个标签页）与 `garnetctl` 25 个子命令，覆盖 `verify`、`rebuild-aux`、`app-profile`、`vulkan`、`opengl`、`cache`、`plugin`、`fx` 及 `trace`（Perfetto protobuf 实时抓取）。 |
 
@@ -46,8 +47,8 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 | Zink OpenGL 4.6 | `src/garnet-gl`、`garnetctl opengl` | 面向 macOS 与 Wine/CrossOver 应用的 OpenGL-on-Vulkan 路由。 |
 | OpenCL 3.0 | `src/garnet-opencl` | 基于 Vulkan 1.4 的独立 OpenCL 3.0 ICD，尚未完成 macOS 实机测试。 |
 | Vulkan AFMF | `src/garnet-afmf`、`GARNET_AFMF=1` | 按需开启的 Vulkan 1.4 光流帧生成隐式层（`VK_LAYER_GARNET_afmf`）。 |
-| 显示开关 | `garnet-vrr=1`、`garnet-odm=1`（`=0` 关闭；模式需要 2:1 ODM 时自动启用）、`garnet-mst=1`、`garnet-dual-display=1`、`garnet-hdmi-frl=1` | VRR/FreeSync、2:1 ODM 合并（模式需要时自动启用，`=1` 强制开启，`=0` 关闭）、DP MST、DP+HDMI 双屏以及 HDMI 2.1 FRL（PHY 训练未实现前默认关闭拦截）。 |
-| 电源与队列实验开关 | `garnet-s3=1`、`garnet-gfxoff=1`、`garnet-runpm=1`、`garnet-mes-umq=1`、`garnet-jpeg=1` | ACPI S3 睡眠、GFXOFF 空闲门控、BAMACO/BACO 运行时电源管理、每会话 MES 12.1 用户态队列与 VCN 5.0 硬件 JPEG 解码。 |
+| 显示开关 | `garnet-odm=1`（`=0` 关闭；模式需要 2:1 ODM 时自动启用）、`garnet-hdmi-frl=1` | 2:1 ODM 合并（模式需要时自动启用，`=1` 强制开启，`=0` 关闭）与 HDMI 2.1 FRL（PHY 训练未实现前默认关闭拦截）。 |
+| 电源实验开关 | `garnet-s3=1`、`garnet-gfxoff=1`、`garnet-subvp=1`、`garnet-runpm=1` | 按需开启的 ACPI S3 睡眠、GFXOFF 空闲门控、已弃用的 SubVP 高刷显存节能，以及面向无头/副卡的 BAMACO/BACO 运行时电源管理。 |
 | 未验证型号与核显共存 | `--experimental-navi48`、BIOS `Primary Display = PCIe / PEG` | 上表所列未实机验证的 Navi 44/48 型号，以及安装章节说明的单 RDNA 4 独显加无头核显配置。 |
 
 ## 已知限制
@@ -61,7 +62,7 @@ DisplayPort 原生 HDR10 已在实机验证至 4K@120Hz。DisplayID/CVT-RB2 4K@1
 ## 安装指南
 
 > [!IMPORTANT]
-> 仅支持运行 macOS 26.x 的 x86_64 物理机。预检会自动放行单张 RX 9060 XT（`1002:7590`）；勾选 Navi 48 实验支持或传入 `--experimental-navi48` 后放行 `1002:7550`（含 RX 9070 XT）与非 kicker 版 `1002:7551`。虚拟机、Apple Silicon、同机插入多张 RDNA 4 显卡以及 kicker 版 `1002:7551 rev 0xC8`（R9600D）会被预检拦截。配置 OpenCore 前请先手动挂载 EFI 分区。
+> 仅支持运行 macOS 26.x 的 x86_64 物理机。预检会自动放行单张 RX 9060 XT（`1002:7590`）或 RX 9070 XT（`1002:7550 rev 0xC0`）；勾选 Navi 48 实验支持或传入 `--experimental-navi48` 后放行未实机验证的 Navi 48 型号（`1002:7550` 其余步进及非 kicker 版 `1002:7551`）。虚拟机、Apple Silicon、同机插入多张 RDNA 4 显卡以及 kicker 版 `1002:7551 rev 0xC8`（R9600D）会被预检拦截。配置 OpenCore 前请先手动挂载 EFI 分区。
 
 > [!NOTE]
 > 单张 RDNA 4 独显搭配无头 Intel 或 AMD 核显：预检允许单张 RDNA 4 显卡与一张核显共存。请在 BIOS 中将 **Primary Display / Initial Display Output** 设为 **PCIe / PEG**，让 RDNA 4 独显接管显示输出。Intel 平台需在 OpenCore 中启用 `Kernel -> Quirks -> DisableIoMapper = true`（或传 `dart=0`）以防 VT-d DMA 异常；使用 `iMac19,1`、`iMac20,1` 或 `iMac20,2` 机型时，保留 `WhateverGreen.kext` 与 `agdpmod=pikera`（BootKC 模式下与 `WhateverGreen.kext` 共存尚待实机验证；Ryzen 无驱动核显在 `MacPro7,1` 下可直接使用）。若保留 Intel 核显供 Quick Sync 使用，请添加 `garnet-gva=0` 避免 `GarnetVADriver.bundle` 接管传统 AppleGVA；另外 `libgarnetvt.dylib` 默认在 VideoToolbox 中优先处理 H.264/HEVC，除非同时设置 `garnet-vt=0`。
@@ -114,16 +115,16 @@ DisplayPort 原生 HDR10 已在实机验证至 4K@120Hz。DisplayID/CVT-RB2 4K@1
 
 如果从 `v0.2.0` 的 AuxKC 安装迁移到 Full SIP BootKC，请先在 `SIP 0x0003` 仍然生效时卸载旧的 `/Library/Extensions/Garnet*.kext`（执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl uninstall`），再把 OpenCore 切换到 Full SIP BootKC 并继续以下步骤。
 
-1. 打开 **Garnet.app -> Install / Uninstall**，选择 **Full SIP BootKC (0x00000000)**（或回退模式下的 **AuxKC**），等待状态变为 `READY` 后点击 **Install / Upgrade Driver...**。使用 `1002:7550`（含 RX 9070 XT）或非 kicker 版 `1002:7551` 时，先勾选 **Enable experimental Navi 48 support**。需要 RADV Vulkan 时勾选 Vulkan ICD 选项。
+1. 打开 **Garnet.app -> Install / Uninstall**，选择 **Full SIP BootKC (0x00000000)**（或回退模式下的 **AuxKC**），等待状态变为 `READY` 后点击 **Install / Upgrade Driver...**。RADV Vulkan ICD 默认勾选安装（无需时可取消勾选）。使用未实机验证的 Navi 48 型号（除 RX 9070 XT `rev 0xC0` 外的 `1002:7550`，或非 kicker 版 `1002:7551`）时，先勾选 **Enable experimental Navi 48 support**。
 
-   对应命令行（`1002:7550` 或非 kicker 版 `1002:7551` 追加 `--experimental-navi48`）：
+   对应命令行（默认安装 Vulkan ICD，可传 `--without-vulkan` 跳过；未实机验证的 `1002:7550` 或非 kicker 版 `1002:7551` 追加 `--experimental-navi48`）：
 
    ```sh
    # Full SIP BootKC（推荐）
-   sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode bootkc --with-vulkan
+   sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode bootkc
 
    # AuxKC 兼容回退
-   sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode auxkc --with-vulkan
+   sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode auxkc
    ```
 
 2. 重启进入 macOS 后，运行 `/Applications/Garnet.app/Contents/Resources/garnetctl verify` 检查驱动状态。
@@ -231,8 +232,8 @@ tools/rdna4/build-release-dmg.sh OUT_DIR/payload OUT_DIR/dmg
 
 | 分类 | 参数与环境变量 |
 | --- | --- |
-| 应急与功能关闭开关 | `garnet=0`（`Garnet.kext`）、`garnet-aux=0`（`GarnetAccel.kext`）、`garnet-rebar-compat=0`（Full-BAR 辅助）、`garnet-watchdog=0`（看门狗）、`garnet-apps=0`（仅 `WindowServer` 启用 Metal）、`garnet-vcn=0`（VCN 5.0）、`garnet-vt=0`（VideoToolbox 路由）、`garnet-gva=0`（AppleGVA `GarnetVADriver.bundle`）、`garnet-fb30=0`（强制 8 位 SDR）、`garnet-hdradv=0` / `garnet-hdr10=0`（关闭 HDR10）、`garnet-scaler=0`（关闭 CoreDisplay HiDPI 缩放合成）、`garnet-audio=0`（DP/HDMI 音频）、`garnet-ddc=0` / `garnet-i2c=0`（仅关闭 DDC/CI 显示器控制，PCM 音频不受影响）、`garnet-ddc-edm=0`（关闭“系统设置”亮度能力标记） |
-| 按需实验与覆盖启动参数 | `garnet-apps-allowlist=1`（严格应用白名单）、`garnet-dual-display=1`（DP+HDMI 双屏）、`garnet-vrr=1`（VRR/FreeSync）、`garnet-odm=1` / `=0`（2:1 ODM 合并；模式需要时自动启用）、`garnet-mst=1`（DP MST）、`garnet-hdmi-frl=1`（HDMI 2.1 FRL，当前默认拦截）、`garnet-s3=1`（ACPI S3 睡眠）、`garnet-gfxoff=1`（GFXOFF 空闲门控）、`garnet-runpm=1`（BAMACO/BACO 运行时电源管理）、`garnet-mes-umq=1`（MES 12.1 用户态队列）、`garnet-jpeg=1`（VCN 5.0 JPEG 解码）、`garnet-pat-wc=1`（IA32_PAT 写合并） |
+| 应急与功能关闭开关 | `garnet=0`（`Garnet.kext`）、`garnet-aux=0`（`GarnetAccel.kext`）、`garnet-rebar-compat=0`（Full-BAR 辅助）、`garnet-watchdog=0`（看门狗）、`garnet-apps=0`（仅 `WindowServer` 启用 Metal）、`garnet-mes-umq=0`（MES 12.1 用户态图形队列；回退传统 KCQ）、`garnet-pat-wc=0`（`IA32_PAT` PA6=WC 写合并）、`garnet-pcie-atomic=0`（PCIe AtomicOps）、`garnet-vcn=0`（VCN 5.0）、`garnet-vt=0`（VideoToolbox 路由）、`garnet-jpeg=0`（VCN 5.0 硬件 JPEG 解码）、`garnet-gva=0`（AppleGVA `GarnetVADriver.bundle`）、`garnet-dmcub-fw=0`（DAL DMCUB 显示固件；保留 VBIOS DMUB）、`garnet-dual-display=0`（自动 DP+HDMI 双屏）、`garnet-dmubcmd=0`（独立关闭 DMUB 显示命令提交）、`garnet-vrr=0`（VRR/FreeSync）、`garnet-mst=0`（DP MST）、`garnet-fb30=0`（强制 8 位 SDR）、`garnet-hdradv=0` / `garnet-hdr10=0`（关闭 HDR10）、`garnet-scaler=0`（关闭 CoreDisplay HiDPI 缩放合成）、`garnet-audio=0`（DP/HDMI 音频）、`garnet-ddc=0` / `garnet-i2c=0`（仅关闭 DDC/CI 显示器控制，PCM 音频不受影响）、`garnet-ddc-edm=0`（关闭“系统设置”亮度能力标记） |
+| 按需实验与覆盖启动参数 | `garnet-apps-allowlist=1`（严格应用白名单）、`garnet-odm=1` / `=0`（2:1 ODM 合并；模式需要时自动启用）、`garnet-hdmi-frl=1`（HDMI 2.1 FRL，当前默认拦截）、`garnet-s3=1`（ACPI S3 睡眠）、`garnet-gfxoff=1`（GFXOFF 空闲门控）、`garnet-subvp=1` / `garnet-subvp-stage=4`（SubVP 显存节能，已弃用 / 按需开启）、`garnet-runpm=1`（BAMACO/BACO 运行时电源管理） |
 | 用户态环境变量 | `GARNET_SHARED_VRAM=auto`（Full-BAR 默认值；`=0` 强制主机 GTT，`=1` 强制 BAR0 显存）、`GARNET_WSI_PRESENT_MODE=vram-shadow`（Full-BAR 默认值；可用 `iosurface` 或 `metal` 覆盖）、`GARNET_WSI_ZERO_COPY=0`（关闭零拷贝与 `vram-shadow` 回退 Metal blit）、`GARNET_METAL4=0`（关闭 Metal 4）、`GARNET_NO_DGC=1`（关闭 Vulkan 设备生成命令）、`GARNET_METALFX_BACKEND=apple`（回退苹果原版 MetalFX）、`GARNET_DISPLAY_AUDIO=0`（禁用 HAL 音频插件）、`GARNET_AFMF=1`（开启 Vulkan AFMF 隐式层） |
 
 更多文档：[BUILDING.md](BUILDING.md)、[docs/README.md](docs/README.md)、[GLOSSARY.md](GLOSSARY.md)、[CHANGES.md](CHANGES.md)、[tools/rdna4/README.md](tools/rdna4/README.md)、[ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)。

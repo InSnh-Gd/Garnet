@@ -134,9 +134,10 @@ void test_boot_arg_and_sleep_veto() {
         expect(releases == 1u, "releasePMAssertion not called twice");
     }
 
-    expect(!pat_wc_boot_enabled(false, 1u), "garnet-pat-wc absent stays OFF");
-    expect(!pat_wc_boot_enabled(true, 0u), "garnet-pat-wc=0 stays OFF");
-    expect(pat_wc_boot_enabled(true, 1u), "garnet-pat-wc=1 enables opt-in");
+    expect(pat_wc_boot_enabled(false, 0u), "garnet-pat-wc absent defaults ON");
+    expect(pat_wc_boot_enabled(false, 1u), "garnet-pat-wc absent with stale value defaults ON");
+    expect(!pat_wc_boot_enabled(true, 0u), "garnet-pat-wc=0 disables");
+    expect(pat_wc_boot_enabled(true, 1u), "garnet-pat-wc=1 stays ON");
 }
 
 void test_state_machine_and_direct_pci_ordering() {

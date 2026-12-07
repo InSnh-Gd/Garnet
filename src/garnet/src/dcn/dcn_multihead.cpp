@@ -92,16 +92,16 @@ bool odmCombineAllowed(bool modeRequired) {
 bool dpMstLatchedOn() {
 	uint32_t l = __atomic_load_n(&gMstLatch, __ATOMIC_ACQUIRE);
 	if (l == rdna4multi::kLatchUnset) {
-		uint32_t v = 0u;
+		uint32_t v = 1u;
 		const bool present = PE_parse_boot_argn("garnet-mst", &v, sizeof(v));
+		const uint32_t val = rdna4multi::mst_latch_value(present, v);
 		uint32_t unset = rdna4multi::kLatchUnset;
-		__atomic_compare_exchange_n(&gMstLatch, &unset,
-		                            rdna4multi::mst_latch_value(present, v),
-		                            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-		l = __atomic_load_n(&gMstLatch, __ATOMIC_ACQUIRE);
-		if (rdna4multi::mst_latch_is_on(l)) {
-			RDNA4LOG("multihead: boot-arg garnet-mst=1: DP MST topology/VCPI allocation is ENABLED for this boot");
+		if (__atomic_compare_exchange_n(&gMstLatch, &unset, val,
+		                                false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+		    !rdna4multi::mst_latch_is_on(val)) {
+			RDNA4LOG("multihead: boot-arg garnet-mst=0: DP MST topology/VCPI allocation is DISABLED for this boot");
 		}
+		l = __atomic_load_n(&gMstLatch, __ATOMIC_ACQUIRE);
 	}
 	return rdna4multi::mst_latch_is_on(l);
 }

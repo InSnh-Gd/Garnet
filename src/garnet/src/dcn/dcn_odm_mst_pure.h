@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "amd/amdgpu_asic.h"
+#include "amd/garnet_boot_default_pure.h"
 #include "amd/garnet_latch_pure.h"
 #include "dcn41_det_pure.h"
 #include "dcn41_dml21_bridge.h"
@@ -81,7 +82,7 @@ constexpr uint32_t kMpcOutMuxRateCtrlDisable  = 0x00004100u;
 constexpr uint32_t kMpcOutMuxOff              = 0x0000400Fu;
 constexpr uint32_t kOppPipeClockEnBit         = 0x00000001u;
 
-// ---- Opt-in boot-arg latches (garnet-odm=1, garnet-mst=1; both default OFF) ----
+// ---- Boot-arg latches (garnet-odm=1 explicit force; garnet-mst default ON, =0 disables) ----
 using rdna4latch::kLatchUnset;
 using rdna4latch::kLatchOff;
 using rdna4latch::kLatchOn;
@@ -92,7 +93,9 @@ inline uint32_t odm_latch_value(bool present, uint32_t value) {
 }
 inline bool odm_latch_is_on(uint32_t latch) { return latch == kLatchOn; }
 
-inline bool mst_boot_enabled(bool present, uint32_t value) { return present && value == 1u; }
+inline bool mst_boot_enabled(bool present, uint32_t value) {
+	return garnetboot::on_unless_zero(present, value);
+}
 inline uint32_t mst_latch_value(bool present, uint32_t value) {
 	return mst_boot_enabled(present, value) ? kLatchOn : kLatchOff;
 }
@@ -214,7 +217,7 @@ struct AllocatorConfig {
 	uint32_t maxDispClkKhz { 0u };       // 0 = skip upper DISPCLK check
 	uint32_t maxDppClkKhz { kSingleDppDefaultMaxClkKhz };
 	bool allowOdmCombine { false };      // Gated by garnet-odm=1 (default OFF)
-	bool allowMst { false };             // Gated by garnet-mst=1 (default OFF)
+	bool allowMst { false };             // Gated by garnet-mst (default ON; garnet-mst=0 disables)
 	uint32_t compbufSegs { kDefaultCompbufSegs };
 	MallProfile mall {};
 };

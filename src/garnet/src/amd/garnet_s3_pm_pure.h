@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "garnet_boot_default_pure.h"
+
 namespace garnet_s3 {
 
 constexpr uint64_t kMiB                     = 1ull << 20;
@@ -11,13 +13,13 @@ constexpr uint64_t kDefaultHostReserveBytes = 2ull * kGiB;
 constexpr uint64_t kDefaultMaxChunkBytes    = 16ull * kMiB;
 constexpr uint64_t kEvictionPageSize        = 4096ull;
 
-// Boot-arg opt-in helpers: both S3 and IA32_PAT PA6=WC default OFF unless explicitly =1.
+// Boot-arg helpers: S3 stays opt-in (=1); IA32_PAT PA6=WC defaults ON (=0 disables).
 constexpr bool s3_boot_enabled(bool present, uint32_t value) {
     return present && value == 1u;
 }
 
 constexpr bool pat_wc_boot_enabled(bool present, uint32_t value) {
-    return present && value == 1u;
+    return garnetboot::on_unless_zero(present, value);
 }
 
 // Framebuffers retain kIOPMPreventSystemSleep whenever garnet-s3 != 1.

@@ -1902,7 +1902,9 @@ struct GarnetCoreTestsRunner {
             "garnet-dpms=0", "garnet-irq-wait=0", "garnet-vbl-irq=0", "garnet-gfx-cg=0",
             "garnet-det0=0", "garnet-synth-modes=0", "garnet-dcc=0", "garnet-async-compute=0",
             "garnet-watchdog=0", "garnet-webkitgpu=0", "garnet-hpd-recover=0",
-            "garnet-idle-dpm=0", "garnet-uclk-pin=1"
+            "garnet-idle-dpm=0", "garnet-uclk-pin=1",
+            "garnet-vrr=0", "garnet-pat-wc=0", "garnet-jpeg=0", "garnet-mst=0",
+            "garnet-dmcub-fw=0", "garnet-dual-display=0", "garnet-mes-umq=0", "garnet-dmubcmd=0"
         ]
         var seededRoot = reconfRoot
         if var nv = seededRoot["NVRAM"] as? [String: Any],
@@ -1922,6 +1924,14 @@ struct GarnetCoreTestsRunner {
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-synth-modes]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dpms]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-pcie-atomic]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-vrr]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-pat-wc]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-jpeg]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-mst]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dmcub-fw]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-mes-umq]" })
+              && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dmubcmd]" })
               && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-gva]" })
               && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-cold-post]" }))
         if var nv = seededRoot["NVRAM"] as? [String: Any],
@@ -2707,22 +2717,29 @@ struct GarnetCoreTestsRunner {
               && killText.contains("garnet-webkitgpu=0")
               && killText.contains("garnet-hpd-recover=0")
               && killText.contains("garnet-idle-dpm=0")
+              && killText.contains("garnet-gfxoff=1")
               && killText.contains("garnet-gfxoff=0")
               && killText.contains("garnet-dmcub-fw=0")
               && killText.contains("garnet-fams2=0")
+              && killText.contains("garnet-subvp=1")
               && killText.contains("garnet-mall=0")
               && killText.contains("garnet-vcn=0")
               && killText.contains("garnet-vcn-dpg=0")
+              && killText.contains("garnet-jpeg=0")
+              && killText.contains("garnet-mes-umq=0")
               && killText.contains("garnet-s3=1")
               && killText.contains("garnet-runpm=1")
-              && killText.contains("garnet-pat-wc=1")
+              && killText.contains("garnet-pat-wc=0")
               && killText.contains("garnet-linkbpc=")
               && killText.contains("garnet-fb30=")
               && killText.contains("garnet-hdradv=")
               && killText.contains("garnet-hdr10=")
               && killText.contains("garnet-audio=1")
-              && killText.contains("garnet-vrr=1")
+              && killText.contains("garnet-vrr=0")
+              && killText.contains("garnet-mst=0")
               && killText.contains("garnet-hdmi-frl=1")
+              && killText.contains("garnet-dual-display=0")
+              && killText.contains("garnet-dmubcmd=0")
               && killText.contains("garnet-watchdog=0")
               && killText.contains("garnetctl watchdog reset")
               && killText.contains("config.plist.garnet-pre-garnet"))
@@ -3005,10 +3022,11 @@ struct GarnetCoreTestsRunner {
     }
 
     static func runPowerFeatureTests(tempRoot: URL) throws {
-        // 1. PowerFeatureOptions default is all OFF
+        // 1. PowerFeatureOptions defaults: displayPowerFirmware ON, opt-ins (gfxoff, subvp, s3, runpm) OFF, zero boot-arg tokens
         let defaults = OpenCoreValidator.PowerFeatureOptions()
-        check("PowerFeatureOptions defaults all false",
-              !defaults.idleGpuSleep && !defaults.displayPowerFirmware && !defaults.highRefreshMemorySaving)
+        check("PowerFeatureOptions defaults: dmcub-fw ON, opt-ins OFF",
+              !defaults.idleGpuSleep && defaults.displayPowerFirmware && !defaults.highRefreshMemorySaving
+              && !defaults.acpiS3Sleep && !defaults.runtimePM)
         check("PowerFeatureOptions defaults produce no boot-arg tokens",
               defaults.bootArgTokens.isEmpty)
 
@@ -3018,32 +3036,40 @@ struct GarnetCoreTestsRunner {
         check("PowerFeatureOptions.from reads dmcub-fw", parsed.displayPowerFirmware)
         check("PowerFeatureOptions.from reads subvp", parsed.highRefreshMemorySaving)
 
-        // 3. Absent power tokens parse as OFF
-        let parsedOff = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet=1 garnet-stage=17")
-        check("PowerFeatureOptions.from absent tokens are false",
-              !parsedOff.idleGpuSleep && !parsedOff.displayPowerFirmware && !parsedOff.highRefreshMemorySaving)
+        // 3. Absent power tokens parse as default-ON dmcub-fw and opt-ins OFF; explicit =0 disables dmcub-fw
+        let parsedDefault = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet=1 garnet-stage=17")
+        check("PowerFeatureOptions.from absent tokens leave dmcub-fw ON and opt-ins OFF",
+              !parsedDefault.idleGpuSleep && parsedDefault.displayPowerFirmware && !parsedDefault.highRefreshMemorySaving)
+        let parsedDmubOff = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet=1 garnet-dmcub-fw=0")
+        check("PowerFeatureOptions.from honors garnet-dmcub-fw=0 kill-switch",
+              !parsedDmubOff.displayPowerFirmware && !parsedDmubOff.highRefreshMemorySaving)
 
-        // 4. Enabling highRefreshMemorySaving auto-enables displayPowerFirmware
-        var opts = OpenCoreValidator.PowerFeatureOptions(highRefreshMemorySaving: true)
+        // 4. Enabling highRefreshMemorySaving auto-enables displayPowerFirmware (without emitting redundant =1)
+        var opts = OpenCoreValidator.PowerFeatureOptions(displayPowerFirmware: false, highRefreshMemorySaving: true)
         let resolved = opts.resolved()
         check("PowerFeatureOptions resolved: subvp enables dmcub-fw", resolved.displayPowerFirmware && resolved.highRefreshMemorySaving)
         let tokens = resolved.bootArgTokens
-        check("PowerFeatureOptions resolved tokens contain dmcub-fw+subvp+subvp-stage",
-              tokens.contains("garnet-dmcub-fw=1") && tokens.contains("garnet-subvp=1") && tokens.contains("garnet-subvp-stage=4"))
+        check("PowerFeatureOptions resolved tokens emit subvp+subvp-stage without redundant dmcub-fw=1",
+              !tokens.contains("garnet-dmcub-fw=1") && !tokens.contains("garnet-dmcub-fw=0")
+              && tokens.contains("garnet-subvp=1") && tokens.contains("garnet-subvp-stage=4"))
 
-        // 5. Disabling displayPowerFirmware also disables highRefreshMemorySaving
+        // 5. Disabling displayPowerFirmware writes garnet-dmcub-fw=0 when subvp is off
         opts = OpenCoreValidator.PowerFeatureOptions(displayPowerFirmware: false, highRefreshMemorySaving: true)
         let r2 = opts.resolved()
         check("PowerFeatureOptions resolved: subvp forces dmcub-fw on", r2.displayPowerFirmware)
         let r3 = OpenCoreValidator.PowerFeatureOptions(displayPowerFirmware: false, highRefreshMemorySaving: false).resolved()
-        check("PowerFeatureOptions resolved: no subvp keeps dmcub-fw off", !r3.displayPowerFirmware && !r3.highRefreshMemorySaving)
+        check("PowerFeatureOptions resolved: disabling dmcub-fw emits garnet-dmcub-fw=0",
+              !r3.displayPowerFirmware && !r3.highRefreshMemorySaving && r3.bootArgTokens == ["garnet-dmcub-fw=0"])
 
-        // 6. Toggle on/off round-trips through boot-args
+        // 6. Toggle on/off round-trips through boot-args (both default-ON and disabled dmcub-fw)
         let allOn = OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true, displayPowerFirmware: true, highRefreshMemorySaving: true)
         let allOnTokens = allOn.resolved().bootArgTokens
         let roundTrip = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: allOnTokens.joined(separator: " "))
         check("PowerFeatureOptions round-trips through boot-args",
               roundTrip.idleGpuSleep && roundTrip.displayPowerFirmware && roundTrip.highRefreshMemorySaving)
+        let dmubOffRoundTrip = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: r3.bootArgTokens.joined(separator: " "))
+        check("PowerFeatureOptions round-trips disabled dmcub-fw through garnet-dmcub-fw=0",
+              !dmubOffRoundTrip.displayPowerFirmware && !dmubOffRoundTrip.highRefreshMemorySaving)
 
         // 7. Only gfxoff toggle
         let gfxOnly = OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true)
@@ -3134,25 +3160,26 @@ struct GarnetCoreTestsRunner {
             return Set(s.split(whereSeparator: { $0.isWhitespace }).map(String.init))
         }
 
-        // 11a. Default-OFF leaves power args absent while preserving unrelated args
+        // 11a. Default options leave all power args absent (dmcub-fw is default ON, opt-ins OFF) while preserving unrelated args
         let resOff = try OpenCoreValidator.configure(targetURL: rtConfigURL, mode: .modeSmall, payloadURL: nil)
         let argsOff = try readBootArgs(rtConfigURL)
-        check("OC configure default-OFF leaves power args absent and keeps keepsyms=1",
+        check("OC configure defaults leave power args absent and keep keepsyms=1",
               resOff.report.valid
               && argsOff.contains("keepsyms=1") && argsOff.contains("alcid=11")
               && !argsOff.contains(where: { $0.hasPrefix("garnet-gfxoff=") || $0.hasPrefix("garnet-dmcub-fw=") || $0.hasPrefix("garnet-subvp=") || $0.hasPrefix("garnet-subvp-stage=") }))
         let readOff = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
-        check("OC readPowerOptions returns all false after default-OFF configure",
+        check("OC readPowerOptions returns default PowerFeatureOptions after default configure",
               readOff == OpenCoreValidator.PowerFeatureOptions())
 
-        // 11b. Enabling gfxoff + subvp + s3 + runpm auto-enables dmcub-fw and writes all tokens while preserving keepsyms=1
+        // 11b. Enabling gfxoff + subvp + s3 + runpm auto-enables dmcub-fw (no redundant =1) and writes opt-in tokens
         let enableOpts = OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true, displayPowerFirmware: false, highRefreshMemorySaving: true, acpiS3Sleep: true, runtimePM: true)
         let resOn = try OpenCoreValidator.configure(targetURL: rtConfigURL, mode: .modeSmall, payloadURL: nil, powerOptions: enableOpts)
         let argsOn = try readBootArgs(rtConfigURL)
-        check("OC configure with power options writes tokens and preserves unrelated args",
+        check("OC configure with power options writes opt-in tokens without redundant dmcub-fw=1",
               resOn.report.valid
               && argsOn.contains("keepsyms=1") && argsOn.contains("alcid=11")
-              && argsOn.contains("garnet-gfxoff=1") && argsOn.contains("garnet-dmcub-fw=1")
+              && argsOn.contains("garnet-gfxoff=1")
+              && !argsOn.contains("garnet-dmcub-fw=1") && !argsOn.contains("garnet-dmcub-fw=0")
               && argsOn.contains("garnet-subvp=1") && argsOn.contains("garnet-subvp-stage=4")
               && argsOn.contains("garnet-s3=1") && argsOn.contains("garnet-runpm=1"))
         let readOn = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
@@ -3160,17 +3187,25 @@ struct GarnetCoreTestsRunner {
               readOn.idleGpuSleep && readOn.displayPowerFirmware && readOn.highRefreshMemorySaving
               && readOn.acpiS3Sleep && readOn.runtimePM)
 
-        // 11c. Re-configuring with toggles OFF strips all power tokens while keeping keepsyms=1
+        // 11b2. Disabling displayPowerFirmware explicitly writes garnet-dmcub-fw=0
+        let disableDmubOpts = OpenCoreValidator.PowerFeatureOptions(displayPowerFirmware: false)
+        let resDmubOff = try OpenCoreValidator.configure(targetURL: rtConfigURL, mode: .modeSmall, payloadURL: nil, powerOptions: disableDmubOpts)
+        let argsDmubOff = try readBootArgs(rtConfigURL)
+        let readDmubOff = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
+        check("OC configure disabling displayPowerFirmware writes garnet-dmcub-fw=0 and reads back false",
+              resDmubOff.report.valid && argsDmubOff.contains("garnet-dmcub-fw=0") && !readDmubOff.displayPowerFirmware)
+
+        // 11c. Re-configuring with defaults strips garnet-dmcub-fw=0 and all opt-in tokens while keeping keepsyms=1
         let resReset = try OpenCoreValidator.configure(targetURL: rtConfigURL, mode: .modeSmall, payloadURL: nil, powerOptions: OpenCoreValidator.PowerFeatureOptions())
         let argsReset = try readBootArgs(rtConfigURL)
-        check("OC configure toggling OFF strips power args and keeps keepsyms=1",
+        check("OC configure resetting to defaults strips power args and keeps keepsyms=1",
               resReset.report.valid
               && argsReset.contains("keepsyms=1") && argsReset.contains("alcid=11")
-              && !argsReset.contains("garnet-gfxoff=1") && !argsReset.contains("garnet-dmcub-fw=1")
+              && !argsReset.contains("garnet-gfxoff=1") && !argsReset.contains("garnet-dmcub-fw=1") && !argsReset.contains("garnet-dmcub-fw=0")
               && !argsReset.contains("garnet-subvp=1") && !argsReset.contains("garnet-subvp-stage=4")
               && !argsReset.contains("garnet-s3=1") && !argsReset.contains("garnet-runpm=1"))
         let readReset = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
-        check("OC readPowerOptions returns all false after stripping",
+        check("OC readPowerOptions returns default options after reset",
               readReset == OpenCoreValidator.PowerFeatureOptions())
 
         // 12. S3 / RunPM / PAT-WC / display color boot-arg guidance and strip-only cleanup
@@ -3667,26 +3702,28 @@ struct GarnetCoreTestsRunner {
     }
 
     static func runDualDisplayTests(tempRoot: URL) throws {
-        // 1. One-click enable writes garnet-dual-display=1, strips legacy manual tokens, and preserves user args.
+        // 1. Default-ON dual display: absent token reads true; enable strips redundant =1 and legacy manual tokens while preserving user args.
         let ddDir = tempRoot.appendingPathComponent("oc-dual-display/EFI/OC")
         try FileManager.default.createDirectory(at: ddDir, withIntermediateDirectories: true)
         let cfgURL = ddDir.appendingPathComponent("config.plist")
         let initialPlist = makeOCPlist(
-            bootArgs: "-v keepsyms=1 amfi=0x80 alcid=11 garnet-disp2=1 garnet-fb2=1 garnet-m6=1 garnet-m6flip=1 garnet-m6flip1=1 garnet-dmubcmd=1"
+            bootArgs: "-v keepsyms=1 amfi=0x80 alcid=11 garnet-dual-display=1 garnet-disp2=1 garnet-fb2=1 garnet-m6=1 garnet-m6flip=1 garnet-m6flip1=1 garnet-dmubcmd=1"
         )
         try writePlist(initialPlist, to: cfgURL)
 
-        let before = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
-        check("Dual display defaults OFF when garnet-dual-display=1 is absent", !before)
+        let absentURL = ddDir.appendingPathComponent("config-dd-absent.plist")
+        try writePlist(makeOCPlist(bootArgs: "-v keepsyms=1 amfi=0x80"), to: absentURL)
+        let beforeAbsent = try OpenCoreValidator.readExperimentalDualDisplay(configURL: absentURL)
+        check("Dual display defaults ON when garnet-dual-display is absent", beforeAbsent)
 
         let enableRes = try OpenCoreValidator.setExperimentalDualDisplay(targetURL: cfgURL, enabled: true)
         let afterEnable = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
         let enableTokens = Set(enableRes.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
-        check("One-click enable sets garnet-dual-display=1, preserves user args, and strips all 6 legacy tokens",
+        check("One-click enable strips redundant garnet-dual-display=1 and all 6 legacy tokens while preserving user args",
               enableRes.enabled
               && afterEnable
               && FileManager.default.fileExists(atPath: enableRes.backupPath)
-              && enableTokens.contains("garnet-dual-display=1")
+              && !enableTokens.contains(where: { $0.hasPrefix("garnet-dual-display") })
               && enableTokens.contains("keepsyms=1")
               && enableTokens.contains("alcid=11")
               && enableRes.removedLegacyTokens.count == 6
@@ -3694,27 +3731,41 @@ struct GarnetCoreTestsRunner {
                   $0.hasPrefix("garnet-disp2=") || $0.hasPrefix("garnet-fb2=") || $0.hasPrefix("garnet-m6=")
                   || $0.hasPrefix("garnet-m6flip=") || $0.hasPrefix("garnet-m6flip1=") || $0.hasPrefix("garnet-dmubcmd=")
               })
-              && enableRes.report.valid
-              && enableRes.report.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" }))
+              && enableRes.report.valid)
 
-        // 2. One-click disable cleanly removes garnet-dual-display=1 while preserving user args.
+        // 2. One-click disable writes garnet-dual-display=0 while preserving user args and explicit garnet-dmubcmd=0.
+        let dmubOffKeep = OpenCoreValidator.applyDualDisplayBootArgs(to: "-v garnet-dmubcmd=0 garnet-disp2=1", enabled: true)
+        check("applyDualDisplayBootArgs preserves independent garnet-dmubcmd=0 override",
+              dmubOffKeep.bootArgs.contains("garnet-dmubcmd=0") && dmubOffKeep.removedLegacy == ["garnet-disp2=1"])
+
         let disableRes = try OpenCoreValidator.setExperimentalDualDisplay(targetURL: cfgURL, enabled: false)
         let afterDisable = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
         let disableTokens = Set(disableRes.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
-        check("One-click disable removes garnet-dual-display=1 cleanly and preserves user args",
+        check("One-click disable writes garnet-dual-display=0 and preserves user args",
               !disableRes.enabled
               && !afterDisable
-              && !disableTokens.contains(where: { $0.hasPrefix("garnet-dual-display") })
+              && disableTokens.contains("garnet-dual-display=0")
+              && !disableTokens.contains("garnet-dual-display=1")
               && disableTokens.contains("keepsyms=1")
-              && disableTokens.contains("alcid=11"))
+              && disableTokens.contains("alcid=11")
+              && disableRes.report.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" }))
 
-        // 3. OpenCoreValidator.validate flags invalid values and redundant legacy tokens alongside garnet-dual-display=1.
+        // 3. OpenCoreValidator.validate flags invalid values, redundant =1 info, and redundant legacy tokens.
         let warnURL = ddDir.appendingPathComponent("config-dd-warn.plist")
         try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dual-display=1 garnet-disp2=1 garnet-m6=1"), to: warnURL)
         let warnRep = try OpenCoreValidator.validate(configURL: warnURL, mode: .full)
-        check("OC validate warns when legacy manual dual-display args coexist with garnet-dual-display=1",
+        check("OC validate warns when legacy manual dual-display args coexist and marks garnet-dual-display=1 redundant info",
               warnRep.valid
+              && warnRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" })
               && warnRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display-legacy]" }))
+
+        let dmubOverrideURL = ddDir.appendingPathComponent("config-dd-dmuboff.plist")
+        try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dmubcmd=0"), to: dmubOverrideURL)
+        let dmubOverrideRep = try OpenCoreValidator.validate(configURL: dmubOverrideURL, mode: .full)
+        check("OC validate does not warn on independent garnet-dmubcmd=0 as redundant legacy arg",
+              dmubOverrideRep.valid
+              && !dmubOverrideRep.findings.contains(where: { $0.keyPath == "NVRAM.boot-args[garnet-dual-display-legacy]" })
+              && dmubOverrideRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dmubcmd]" }))
 
         let badValURL = ddDir.appendingPathComponent("config-dd-badval.plist")
         try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dual-display=2"), to: badValURL)
@@ -3723,11 +3774,13 @@ struct GarnetCoreTestsRunner {
               badValRep.valid
               && badValRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" }))
 
-        // 4. restore-oc --strip-only removes garnet-dual-display=1 and legacy manual dual-display tokens.
-        _ = try OpenCoreValidator.restore(targetURL: warnURL, stripOnly: true)
-        let dualAfterStrip = try OpenCoreValidator.readExperimentalDualDisplay(configURL: warnURL)
-        check("restore --strip-only strips garnet-dual-display and legacy dual-display tokens",
-              !dualAfterStrip)
+        // 4. restore-oc --strip-only removes garnet-dual-display=* and legacy manual dual-display tokens.
+        _ = try OpenCoreValidator.restore(targetURL: cfgURL, stripOnly: true)
+        let strippedRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let strippedArgs = ((((strippedRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["boot-args"] as? String ?? "")
+        let dualAfterStrip = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
+        check("restore --strip-only strips garnet-dual-display=0 and restores default-ON reading",
+              !strippedArgs.contains("garnet-dual-display") && dualAfterStrip)
 
         // 5. DiagnosticsManager.collectStatus parses Garnet,DualDisplay* IORegistry telemetry cleanly.
         let mock = MockCommandRunner()

@@ -1,10 +1,11 @@
 //
-//  dcn_dmub_handoff.cpp — opt-in (garnet-dmcub-fw=1) one-way fail-closed VBIOS -> DAL DMUB
-//  handoff and post-handoff BAR0 CW4 inbox ring seam.
+//  dcn_dmub_handoff.cpp — default-ON (garnet-dmcub-fw=0 disables) one-way fail-closed
+//  VBIOS -> DAL DMUB handoff and post-handoff BAR0 CW4 inbox ring seam.
 //
-//  Default OFF (boot-arg absent or != 1) performs zero hardware accesses and leaves VBIOS DMUB
-//  completely untouched. Any pre-STOP check failure aborts cleanly with zero register writes.
-//  Any post-STOP failure latches fail-closed (dalActive=false, dalFaulted=true), leaves active
+//  When disabled via garnet-dmcub-fw=0, performs zero hardware accesses and leaves VBIOS DMUB
+//  completely untouched. Any pre-STOP check failure (including absent dcn_4_0_1_dmcub.bin) aborts
+//  cleanly with zero register writes, keeping VBIOS DMUB intact. Any post-STOP failure (including
+//  PSP auth failure) latches fail-closed (dalActive=false, dalFaulted=true), leaves active
 //  scanout raster undisturbed, pins the allocated VRAM arena, and logs DMCUB diagnostic registers.
 //
 #include "dcn_internal.hpp"
@@ -214,7 +215,7 @@ struct LiveHandoffOps {
 } // namespace
 
 void handoffDalDmub(GarnetDriver *owner) {
-	uint32_t optIn = 0;
+	uint32_t optIn = 1u;
 	const bool present = PE_parse_boot_argn("garnet-dmcub-fw", &optIn, sizeof(optIn));
 	if (!rdna4dmub::dmcub_fw_opt_in(present, optIn)) return;
 	if (!owner) return;

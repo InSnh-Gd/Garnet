@@ -8,15 +8,16 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "amd/garnet_boot_default_pure.h"
 #include "dcn41_modeset.h"
 #include "dp_edid_aux.h"
 #include "edid_modes_pure.h"
 
 namespace rdna4vrr {
 
-// ---- Opt-in boot-arg policy (`garnet-vrr=1`, default OFF) ----
+// ---- Default-ON boot-arg policy (`garnet-vrr`, explicit `=0` disables) ----
 inline bool boot_arg_enabled(bool present, uint32_t value) {
-	return present && value != 0u;
+	return garnetboot::on_unless_zero(present, value);
 }
 
 // ---- DCN 4.01 OTG / VPG / DP / HDMI VRR register offsets (DMU segment 2, dcn_4_1_0_offset.h) ----
