@@ -40,6 +40,7 @@ public:
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	IOReturn setPowerState(unsigned long powerStateOrdinal,
 	                       IOService *whatDevice) APPLE_KEXT_OVERRIDE;
+	void systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
 	                       OSDictionary *properties,
 	                       IOUserClient **handler) APPLE_KEXT_OVERRIDE;
@@ -150,4 +151,5 @@ private:
 	volatile uint32_t fReady { 0u };
 	volatile uint32_t fClientOpen { 0u };
 	volatile uint32_t fRunning { 0u };
+	volatile uint32_t fS5Quiesced { 0u };
 };

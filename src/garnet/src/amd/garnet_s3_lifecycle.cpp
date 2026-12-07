@@ -768,4 +768,23 @@ void runpm_stop(RuntimePmController &ctl) {
     }
 }
 
+bool pci_s5_quiesce_device(IOPCIDevice *pci, bool enterD3hot) {
+    if (!pci) return false;
+    const garnets3::PciS5QuiesceResult res = garnets3::pci_s5_quiesce_pure(
+        [pci](uint8_t off) -> uint8_t { return pci->configRead8(off); },
+        [pci](uint8_t off) -> uint16_t { return pci->configRead16(off); },
+        [pci](uint8_t off, uint16_t val) { pci->configWrite16(off, val); },
+        [](uint32_t ms) { IOSleep(ms); },
+        enterD3hot);
+    if (!res.linkAlive) {
+        S3_LOG("s5-pci: link dead (cmd=0xFFFF) — skipping PCIe quiesce");
+        return false;
+    }
+    S3_LOG("s5-pci: cmd 0x%04x->0x%04x pmOff=0x%02x pmcsr 0x%04x->0x%04x (%s)",
+           res.cmdBefore, res.cmdAfter, res.pmCapOff,
+           res.pmcsrBefore, res.pmcsrAfter,
+           res.enteredD3 ? "D3hot" : "D0");
+    return res.cmdUpdated;
+}
+
 } // namespace amdgpu

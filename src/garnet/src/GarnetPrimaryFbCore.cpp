@@ -2099,6 +2099,15 @@ void garnet_primary_fb_notify_wake(GarnetDriver *driver) {
     }
 }
 
+void garnet_primary_fb_on_shutdown(GarnetDriver *driver, uint32_t specifier) {
+    AMDGarnetPrimaryFramebuffer *fb =
+        driver ? retain_primary_fb_for_driver(driver) : retain_primary_fb();
+    if (fb) {
+        fb->onSystemShutdown(driver, specifier);
+        fb->release();
+    }
+}
+
 void garnet_primary_fb_disarm_fams2_for_sleep(GarnetDriver *driver) {
     if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb_for_driver(driver)) {
         fb->disarmFams2ForSleep(driver);

@@ -44,6 +44,12 @@ struct MockIo {
 	uint32_t connListWord { 0u };
 	uint32_t revisionId { 0x00100300u };
 	uint32_t hbrControl { 0u };
+	bool gctlStuckOne { false };
+	bool linkDead { false };
+	uint32_t delayUsTotal { 0u };
+	uint32_t wakeEnWrites { 0u };
+	uint32_t stateStsClears { 0u };
+	uint32_t intStsClears { 0u };
 	std::vector<Verb> verbs;
 
 	MockIo() {
@@ -80,8 +86,17 @@ struct MockIo {
 	}
 
 	uint32_t read32(uint32_t off) {
+		if (linkDead) return 0xFFFFFFFFu;
 		switch (off) {
 		case 0x08u:
+			if (gctlStuckOne) {
+				const uint32_t v = static_cast<uint32_t>(mem[0x08]) |
+				                   (static_cast<uint32_t>(mem[0x09]) << 8) |
+				                   (static_cast<uint32_t>(mem[0x0A]) << 16) |
+				                   (static_cast<uint32_t>(mem[0x0B]) << 24);
+				return v | rdna4hda::kGctlReset;
+			}
+			break;
 		case 0x80u:
 		case 0x88u:
 		case 0x8Cu:
@@ -120,7 +135,13 @@ struct MockIo {
 
 	void write16(uint32_t off, uint16_t v) {
 		switch (off) {
+		case 0x0Cu:
+			wakeEnWrites++;
+			mem[0x0C] = static_cast<uint8_t>(v);
+			mem[0x0D] = static_cast<uint8_t>(v >> 8);
+			return;
 		case 0x0Eu:
+			if (v == 0xFFFFu) stateStsClears++;
 			mem[0x0E] = static_cast<uint8_t>(v);
 			mem[0x0F] = static_cast<uint8_t>(v >> 8);
 			return;
@@ -186,6 +207,13 @@ struct MockIo {
 			mem[off + 2u] = static_cast<uint8_t>(v >> 16);
 			mem[off + 3u] = static_cast<uint8_t>(v >> 24);
 			return;
+		case 0x24u:
+			if (v == 0xFFFFFFFFu) intStsClears++;
+			mem[off] = static_cast<uint8_t>(v);
+			mem[off + 1u] = static_cast<uint8_t>(v >> 8);
+			mem[off + 2u] = static_cast<uint8_t>(v >> 16);
+			mem[off + 3u] = static_cast<uint8_t>(v >> 24);
+			return;
 		case 0x60u:
 			icPending = v;
 			return;
@@ -198,7 +226,7 @@ struct MockIo {
 		}
 	}
 
-	void delayUs(uint32_t) {}
+	void delayUs(uint32_t us) { delayUsTotal += us; }
 	void ioBarrier() {}
 
 	uint32_t respond(uint32_t cmd) {
@@ -693,6 +721,77 @@ void testAmdPinInitAndRouteVerbOrdering() {
 	}
 }
 
+void testShutdownLink() {
+	// 1. resetLink() clears WAKEEN=0 alongside INTCTL/INTSTS.
+	{
+		MockIo io;
+		rdna4hda::Controller<MockIo> ctl(io);
+		io.write16(rdna4hda::kRegWAKEEN, 0x000Fu);
+		io.wakeEnWrites = 0u;
+		uint16_t mask = 0u;
+		assert(ctl.resetLink(&mask).ok());
+		assert(io.wakeEnWrites >= 1u);
+		assert(io.read16(rdna4hda::kRegWAKEEN) == 0u);
+	}
+
+	// 2. Nominal S5 shutdownLink(): stops CORB/RIRB, clears WAKEEN, RW1C STATESTS/INTSTS,
+	//    clears INTCTL, and drives GCTL.CRST=0 while preserving non-reset bits.
+	{
+		MockIo io;
+		rdna4hda::Controller<MockIo> ctl(io);
+		uint32_t corb[256] {};
+		uint32_t rirb[512] {};
+		io.corb = corb;
+		io.rirb = rirb;
+		assert(ctl.probe(nullptr).ok());
+		assert(ctl.resetLink(nullptr).ok());
+		assert(ctl.initCommandRings(0x1000u, 0x2000u, corb, rirb).ok());
+
+		io.write16(rdna4hda::kRegWAKEEN, 0x7FFFu);
+		io.write32(rdna4hda::kRegINTCTL, 0x80000001u);
+		io.write32(rdna4hda::kRegGCTL, rdna4hda::kGctlReset | rdna4hda::kGctlUnsol);
+		io.wakeEnWrites = 0u;
+		io.stateStsClears = 0u;
+		io.intStsClears = 0u;
+
+		const OpResult r = ctl.shutdownLink();
+		assert(r.ok());
+		assert((io.read8(rdna4hda::kRegCORBCTL) & rdna4hda::kCorbCtlRun) == 0u);
+		assert((io.read8(rdna4hda::kRegRIRBCTL) & rdna4hda::kRirbCtlDma) == 0u);
+		assert(io.wakeEnWrites >= 1u && io.read16(rdna4hda::kRegWAKEEN) == 0u);
+		assert(io.stateStsClears >= 1u);
+		assert(io.read32(rdna4hda::kRegINTCTL) == 0u);
+		assert(io.intStsClears >= 1u);
+		assert((io.read32(rdna4hda::kRegGCTL) & rdna4hda::kGctlReset) == 0u);
+		assert((io.read32(rdna4hda::kRegGCTL) & rdna4hda::kGctlUnsol) != 0u);
+	}
+
+	// 3. Stuck GCTL.CRST==1 fails closed after bounded <= 1 ms poll, after WAKEEN cleared.
+	{
+		MockIo io;
+		rdna4hda::Controller<MockIo> ctl(io);
+		io.write16(rdna4hda::kRegWAKEEN, 0x00FFu);
+		io.write32(rdna4hda::kRegGCTL, rdna4hda::kGctlReset);
+		io.gctlStuckOne = true;
+		io.delayUsTotal = 0u;
+		const OpResult r = ctl.shutdownLink();
+		assert(!r.ok() && r.err == rdna4hda::Err::Timeout && r.detail == 9u);
+		assert(io.read16(rdna4hda::kRegWAKEEN) == 0u);
+		assert(io.delayUsTotal == 20u * 50u);
+	}
+
+	// 4. Dead PCIe link (GCTL == 0xFFFFFFFF): fail closed immediately with zero polling delay.
+	{
+		MockIo io;
+		rdna4hda::Controller<MockIo> ctl(io);
+		io.linkDead = true;
+		io.delayUsTotal = 0u;
+		const OpResult r = ctl.shutdownLink();
+		assert(!r.ok() && r.err == rdna4hda::Err::Timeout && r.detail == 9u);
+		assert(io.delayUsTotal == 0u);
+	}
+}
+
 } // namespace
 
 int main() {
@@ -707,6 +806,7 @@ int main() {
 	testMultiSkuStreamIndex();
 	testBadLayoutsAndStatus();
 	testAmdPinInitAndRouteVerbOrdering();
+	testShutdownLink();
 	printf("hda_controller_test: PASS\n");
 	return 0;
 }

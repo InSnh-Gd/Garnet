@@ -568,14 +568,15 @@ static kern_return_t s3_restore_gart_pt(const DeviceContext &dev, BringupContext
     return kIOReturnSuccess;
 }
 
-kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload) {
+kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
+                                 bool saveGartPt, bool bestEffort) {
     if (!ctx.dev) return kIOReturnNotReady;
     if (ctx.hwSuspended) return kIOReturnSuccess;
     DeviceContext &dev = *ctx.dev;
 
     // 1. Stop idle DPM, unclamp GFXCLK, and disallow GFXOFF before touching GC/SDMA/VCN.
-    smu_idle_dpm_stop(/*unclampGfxclk=*/true);
-    if (dev.smuOnline) {
+    smu_idle_dpm_stop(/*unclampGfxclk=*/!dev.graphicsPowerQuarantined());
+    if (dev.smuOnline && !dev.graphicsPowerQuarantined()) {
         (void)smu_teardown_unclamp_gfxclk(dev, ctx.smu);
         (void)gfx_off_teardown(dev, ctx.smu);
     }
@@ -584,8 +585,9 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload) {
     // 2. Quiesce VCN before tearing down MMHUB/GC/SMU.
     const kern_return_t vkr = vcn5::quiesce(ctx);
     if (vkr != kIOReturnSuccess) {
-        INIT_LOG("hw_suspend: vcn5::quiesce failed (%#x)", vkr);
-        return vkr;
+        INIT_LOG("hw_suspend: vcn5::quiesce failed (%#x)%s", vkr,
+                 bestEffort ? " (continuing best-effort)" : "");
+        if (!bestEffort) return vkr;
     }
 
     // 3. Disable GFX12 clock gating before halting SDMA/CP/MES.
@@ -593,13 +595,14 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload) {
         (void)rlc_set_clock_gating(dev, false, dev.ip.isResolved(IPBlock::SDMA1));
     }
 
-    // 4. Quiesce SDMA instances fail-closed (preserve VRAM/GART backing).
+    // 4. Quiesce SDMA instances (preserve VRAM/GART backing; continue-on-error in S5 best-effort mode).
     for (uint32_t i = 0; i < kSDMAInstanceCount; ++i) {
         if (!ctx.sdma.instance[i].inited) continue;
         const kern_return_t qr = sdma_quiesce_for_teardown(dev, ctx.sdma.instance[i]);
         if (qr != kIOReturnSuccess) {
-            INIT_LOG("hw_suspend: SDMA%u quiesce failed (%#x)", i, qr);
-            return qr;
+            INIT_LOG("hw_suspend: SDMA%u quiesce failed (%#x)%s", i, qr,
+                     bestEffort ? " (continuing best-effort)" : "");
+            if (!bestEffort) return qr;
         }
     }
 
@@ -635,18 +638,21 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload) {
         (void)psp_ring_destroy(dev, ctx.psp);
     }
 
-    // 7. Save VRAM-resident GART page table to host RAM across S3 power-off.
-    const kern_return_t saveKr = s3_save_gart_pt(dev, ctx);
-    if (saveKr != kIOReturnSuccess) {
-        return saveKr;
+    // 7. Save VRAM-resident GART page table to host RAM across S3 power-off (skipped on S5).
+    if (saveGartPt) {
+        const kern_return_t saveKr = s3_save_gart_pt(dev, ctx);
+        if (saveKr != kIOReturnSuccess && !bestEffort) {
+            return saveKr;
+        }
     }
 
-    // 8. Notify MP1 before S3 entry when requested (skipped on Runtime PM BACO path).
-    if (sendPrepareUnload && dev.smuOnline) {
+    // 8. Notify MP1 before S3/S5 entry when requested (skipped on Runtime PM BACO path).
+    if (sendPrepareUnload && dev.smuOnline && !dev.graphicsPowerQuarantined()) {
         const kern_return_t sr = smu_prepare_mp1_for_unload(dev);
         if (sr != kIOReturnSuccess) {
-            INIT_LOG("hw_suspend: smu_prepare_mp1_for_unload failed (%#x)", sr);
-            return sr;
+            INIT_LOG("hw_suspend: smu_prepare_mp1_for_unload failed (%#x)%s", sr,
+                     bestEffort ? " (continuing best-effort)" : "");
+            if (!bestEffort) return sr;
         }
     }
 

@@ -364,6 +364,7 @@ public:
 		}
 		if (states == 0xFFFFu) states = 0u;
 		if (codecMask) *codecMask = states;
+		io_.write16(kRegWAKEEN, 0u);
 		io_.write32(kRegINTCTL, 0u);
 		io_.write32(kRegINTSTS, 0xFFFFFFFFu);
 		return OpResult::success();
@@ -434,6 +435,31 @@ public:
 		io_.write32(kRegINTSTS, 0xFFFFFFFFu);
 		io_.write16(kRegSTATESTS, 0xFFFFu);
 		return OpResult::success();
+	}
+
+	OpResult shutdownLink() {
+		uint32_t gctl = io_.read32(kRegGCTL);
+		if (gctl == 0xFFFFFFFFu) {
+			return OpResult::failure(Err::Timeout, 9u);
+		}
+		(void)stopCommandRings();
+		io_.write16(kRegWAKEEN, 0u);
+		io_.write16(kRegSTATESTS, 0xFFFFu);
+		io_.write32(kRegINTCTL, 0u);
+		io_.write32(kRegINTSTS, 0xFFFFFFFFu);
+		gctl = io_.read32(kRegGCTL);
+		if (gctl == 0xFFFFFFFFu) {
+			return OpResult::failure(Err::Timeout, 9u);
+		}
+		io_.write32(kRegGCTL, gctl & ~kGctlReset);
+		for (uint32_t i = 0u; i < 20u; ++i) {
+			const uint32_t cur = io_.read32(kRegGCTL);
+			if (cur != 0xFFFFFFFFu && (cur & kGctlReset) == 0u) {
+				return OpResult::success();
+			}
+			io_.delayUs(50u);
+		}
+		return OpResult::failure(Err::Timeout, 9u);
 	}
 
 	bool haveRings() const { return corbVa_ != nullptr && rirbVa_ != nullptr; }

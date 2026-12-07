@@ -292,6 +292,139 @@ static void test_aborted_s3_and_runpm() {
     expect_u("Func 1 HDA audio in D0 blocks", (uint32_t)evaluate_runpm_gate(t), (uint32_t)RunPmGateReason::AudioInD0);
 }
 
+static void test_pci_s5_quiesce() {
+    using namespace garnets3;
+
+    // Pure bit helpers
+    expect_u("pci_s5_command_next clears BME and sets INTX_DIS",
+             pci_s5_command_next(0x0007u), 0x0403u);
+    expect_u("pci_s5_command_next preserves unrelated command bits",
+             pci_s5_command_next(0x0146u), 0x0542u);
+    expect_u("pci_s5_pmcsr_next PowerOff clears PME_En, RW1C PME_Status, sets D3hot",
+             pci_s5_pmcsr_next(0x0108u, true), 0x800Bu);
+    expect_u("pci_s5_pmcsr_next Restart clears PME_En, RW1C PME_Status, keeps D0",
+             pci_s5_pmcsr_next(0x010Bu, false), 0x8008u);
+
+    auto makeCfg = [](uint16_t cmd, uint16_t status, uint8_t capPtr) {
+        std::vector<uint8_t> cfg(256u, 0u);
+        auto w16 = [&](uint8_t off, uint16_t v) {
+            cfg[off] = static_cast<uint8_t>(v & 0xFFu);
+            cfg[off + 1u] = static_cast<uint8_t>(v >> 8);
+        };
+        w16(kPciRegCommand, cmd);
+        w16(kPciRegStatus, status);
+        cfg[kPciRegCapPtr] = capPtr;
+        return cfg;
+    };
+    auto set16 = [](std::vector<uint8_t> &cfg, uint8_t off, uint16_t v) {
+        cfg[off] = static_cast<uint8_t>(v & 0xFFu);
+        cfg[off + 1u] = static_cast<uint8_t>(v >> 8);
+    };
+    auto runQuiesce = [](std::vector<uint8_t> &cfg, bool enterD3hot,
+                         uint32_t *writeCount, uint32_t *delayCalls, uint32_t *lastDelayMs) {
+        *writeCount = 0u;
+        *delayCalls = 0u;
+        *lastDelayMs = 0u;
+        return pci_s5_quiesce_pure(
+            [&](uint8_t off) -> uint8_t { return cfg[off]; },
+            [&](uint8_t off) -> uint16_t {
+                return static_cast<uint16_t>(cfg[off] | (cfg[off + 1u] << 8));
+            },
+            [&](uint8_t off, uint16_t val) {
+                (*writeCount)++;
+                cfg[off] = static_cast<uint8_t>(val & 0xFFu);
+                cfg[off + 1u] = static_cast<uint8_t>(val >> 8);
+            },
+            [&](uint32_t ms) {
+                (*delayCalls)++;
+                *lastDelayMs = ms;
+            },
+            enterD3hot);
+    };
+
+    uint32_t writes = 0u, delays = 0u, delayMs = 0u;
+
+    // 1. PowerOff: walk cap list 0x48 (PCIe 0x10) -> 0x64 (PM 0x01), enter D3hot + 10 ms delay
+    {
+        auto cfg = makeCfg(0x0007u, kPciStatusCapList, 0x48u);
+        set16(cfg, 0x48u, 0x6410u); // CapID=0x10, Next=0x64
+        set16(cfg, 0x64u, 0x0001u); // CapID=0x01 (PM), Next=0x00
+        set16(cfg, 0x68u, 0x0108u); // PMCSR: PME_En=1, No_Soft_Reset=1, D0
+        const PciS5QuiesceResult r = runQuiesce(cfg, true, &writes, &delays, &delayMs);
+        expect(r.linkAlive && r.cmdUpdated && r.pmFound && r.pmUpdated && r.enteredD3,
+               "S5 PowerOff quiesce updates Command and enters D3hot");
+        expect_u("S5 PowerOff pmCapOff", r.pmCapOff, 0x64u);
+        expect_u("S5 PowerOff Command", r.cmdAfter, 0x0403u);
+        expect_u("S5 PowerOff PMCSR", r.pmcsrAfter, 0x800Bu);
+        expect_u("S5 PowerOff write count", writes, 2u);
+        expect_u("S5 PowerOff D3hot delay calls", delays, 1u);
+        expect_u("S5 PowerOff D3hot delay ms", delayMs, 10u);
+    }
+
+    // 2. Warm restart: clear BME/INTX_DIS/PME_En/PME_Status but keep D0 with zero delay
+    {
+        auto cfg = makeCfg(0x0007u, kPciStatusCapList, 0x64u);
+        set16(cfg, 0x64u, 0x0001u);
+        set16(cfg, 0x68u, 0x010Bu); // PME_En=1, No_Soft_Reset=1, D3hot
+        const PciS5QuiesceResult r = runQuiesce(cfg, false, &writes, &delays, &delayMs);
+        expect(r.linkAlive && r.cmdUpdated && r.pmFound && r.pmUpdated && !r.enteredD3,
+               "Warm restart quiesce keeps D0");
+        expect_u("Warm restart PMCSR D0", r.pmcsrAfter, 0x8008u);
+        expect_u("Warm restart zero D3hot delay", delays, 0u);
+    }
+
+    // 3. PowerOff already in D3hot: still clears PME_En and RW1C PME_Status without redundant sleep
+    {
+        auto cfg = makeCfg(0x0003u, kPciStatusCapList, 0x64u);
+        set16(cfg, 0x64u, 0x0001u);
+        set16(cfg, 0x68u, 0x010Bu);
+        const PciS5QuiesceResult r = runQuiesce(cfg, true, &writes, &delays, &delayMs);
+        expect(r.pmUpdated && r.enteredD3, "Already-D3hot still clears PME_En");
+        expect_u("Already-D3hot PMCSR", r.pmcsrAfter, 0x800Bu);
+        expect_u("Already-D3hot skips redundant D3 delay", delays, 0u);
+    }
+
+    // 4. Dead link (0xFFFF): fail closed with zero writes
+    {
+        std::vector<uint8_t> cfg(256u, 0xFFu);
+        const PciS5QuiesceResult r = runQuiesce(cfg, true, &writes, &delays, &delayMs);
+        expect(!r.linkAlive && !r.cmdUpdated && !r.pmFound && !r.pmUpdated,
+               "Dead link fails closed");
+        expect_u("Dead link zero writes", writes, 0u);
+        expect_u("Dead link zero delays", delays, 0u);
+    }
+
+    // 5. Missing CapList status bit: updates Command only, skips PMCSR
+    {
+        auto cfg = makeCfg(0x0007u, 0x0000u, 0x64u);
+        set16(cfg, 0x64u, 0x0001u);
+        const PciS5QuiesceResult r = runQuiesce(cfg, true, &writes, &delays, &delayMs);
+        expect(r.linkAlive && r.cmdUpdated && !r.pmFound && !r.pmUpdated,
+               "Missing CapList skips PM cap walk");
+        expect_u("Missing CapList single Command write", writes, 1u);
+    }
+
+    // 6. Cyclic cap list (0x48 -> 0x64 -> 0x48): bounded fail-closed termination
+    {
+        auto cfg = makeCfg(0x0007u, kPciStatusCapList, 0x48u);
+        set16(cfg, 0x48u, 0x6410u);
+        set16(cfg, 0x64u, 0x4805u);
+        const PciS5QuiesceResult r = runQuiesce(cfg, true, &writes, &delays, &delayMs);
+        expect(r.linkAlive && r.cmdUpdated && !r.pmFound && !r.pmUpdated,
+               "Cyclic cap list terminates cleanly");
+        expect_u("Cyclic cap list single Command write", writes, 1u);
+    }
+
+    // 7. Malformed / 0xFF cap pointer: bounded fail-closed termination
+    {
+        auto cfg = makeCfg(0x0007u, kPciStatusCapList, 0xFFu);
+        const PciS5QuiesceResult r = runQuiesce(cfg, true, &writes, &delays, &delayMs);
+        expect(r.linkAlive && r.cmdUpdated && !r.pmFound && !r.pmUpdated,
+               "0xFF cap pointer fails closed");
+        expect_u("0xFF cap pointer single Command write", writes, 1u);
+    }
+}
+
 static void test_source_contracts(const std::string &root) {
     const std::string srcDir = root + "/src/garnet/src";
     const std::string drv   = slurp(srcDir + "/GarnetDriverCore.cpp") + "\n" +
@@ -361,6 +494,7 @@ int main(int argc, char **argv) {
     test_eviction_budget_and_chunking();
     test_pci_rebar_and_pfm64_wake();
     test_aborted_s3_and_runpm();
+    test_pci_s5_quiesce();
     if (argc > 1) test_source_contracts(argv[1]);
     std::printf("garnet_s3_kernel_test: %u checks, %u failed\n", gRun, gFail);
     return gFail ? 1 : 0;

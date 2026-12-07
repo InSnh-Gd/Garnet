@@ -51,6 +51,9 @@ inline void fbSuperStop(AMDGarnetPrimaryFramebuffer *self, IOService *provider) 
 inline void fbSuperFree(AMDGarnetPrimaryFramebuffer *self) {
     garnet_latebind::parent_fb_free(self);
 }
+inline void fbSuperSystemWillShutdown(AMDGarnetPrimaryFramebuffer *self, IOOptionBits specifier) {
+    self->IOService::systemWillShutdown(specifier);
+}
 inline IOReturn fbSuperMessage(AMDGarnetPrimaryFramebuffer *self, UInt32 type,
                                IOService *provider, void *argument) {
     return garnet_latebind::parent_fb_message(self, type, provider, argument);
@@ -104,6 +107,7 @@ struct SuperAccess {
     static bool start(AMDGarnetPrimaryFramebuffer *self, IOService *p) { return self->IOFramebuffer::start(p); }
     static void stop(AMDGarnetPrimaryFramebuffer *self, IOService *p) { self->IOFramebuffer::stop(p); }
     static void free(AMDGarnetPrimaryFramebuffer *self) { self->IOFramebuffer::free(); }
+    static void systemWillShutdown(AMDGarnetPrimaryFramebuffer *self, IOOptionBits s) { self->IOFramebuffer::systemWillShutdown(s); }
     static IOReturn message(AMDGarnetPrimaryFramebuffer *self, UInt32 t, IOService *p, void *a) { return self->IOFramebuffer::message(t, p, a); }
     static IOReturn setProperties(AMDGarnetPrimaryFramebuffer *self, OSObject *p) { return self->IOFramebuffer::setProperties(p); }
     static IOReturn validateDetailedTiming(AMDGarnetPrimaryFramebuffer *self, void *d, IOByteCount sz) { return self->IOFramebuffer::validateDetailedTiming(d, sz); }
@@ -123,6 +127,9 @@ inline void fbSuperStop(AMDGarnetPrimaryFramebuffer *self, IOService *provider) 
 }
 inline void fbSuperFree(AMDGarnetPrimaryFramebuffer *self) {
     SuperAccess::free(self);
+}
+inline void fbSuperSystemWillShutdown(AMDGarnetPrimaryFramebuffer *self, IOOptionBits specifier) {
+    SuperAccess::systemWillShutdown(self, specifier);
 }
 inline IOReturn fbSuperMessage(AMDGarnetPrimaryFramebuffer *self, UInt32 type,
                                IOService *provider, void *argument) {

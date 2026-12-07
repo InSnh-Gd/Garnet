@@ -89,6 +89,7 @@ public:
     IOReturn   setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
     IOReturn   powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber,
                                       IOService *whatDevice) APPLE_KEXT_OVERRIDE;
+    void       systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
 
     // Core hardware/context accessors
     amdgpu::DeviceContext  *deviceContext() { return &devCtx; }
@@ -239,6 +240,7 @@ private:
     // PM / S3 / RunPM (GarnetDriverPmS3.cpp)
     void     initPowerManagement();
     void     teardownPowerManagement();
+    void     quiesceForEarlyShutdown();
     IOReturn handleSystemSleepMessage(UInt32 messageType);
     IOReturn performS3Suspend();
     IOReturn performS3Resume();
@@ -314,6 +316,8 @@ private:
     amdgpu::RuntimePmController  runPm        {};
     bool                         primaryActive { true };
     bool                         isStopping   { false };
+    volatile uint32_t            earlyShutdownDone  { 0u };
+    volatile uint32_t            s5Quiesced         { 0u };
 };
 
 #endif /* GarnetDriver_hpp */

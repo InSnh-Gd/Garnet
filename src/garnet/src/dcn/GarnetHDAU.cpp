@@ -9,6 +9,7 @@
 
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/pci/IOPCIDevice.h>
@@ -20,6 +21,7 @@
 #include <sys/kauth.h>
 
 #include "../amd/amdgpu_asic.h"
+#include "../amd/garnet_s3_lifecycle.hpp"
 #include "GarnetAudioRate.h"
 #include "GarnetHDAUUserClient.h"
 
@@ -893,11 +895,23 @@ bool GarnetHDAU::start(IOService *provider) {
 IOReturn GarnetHDAU::setPowerState(unsigned long powerStateOrdinal,
                                    IOService *whatDevice) {
 	if (__atomic_load_n(&fReady, __ATOMIC_ACQUIRE) != 0u && fLock) {
+		IOTimerEventSource *cancelTimer = nullptr;
 		IOLockLock(fLock);
 		if (powerStateOrdinal == 0ul) {
 			fSuspended = true;
-			stopStreamLocked();
-			(void)fCtl.stopCommandRings();
+			if (fTimer) {
+				cancelTimer = fTimer;
+				cancelTimer->retain();
+			}
+			const bool linkAlive = !fPci || (fPci->configRead16(kIOPCIConfigVendorID) != 0xFFFFu);
+			if (linkAlive && fMmio) {
+				(void)fCtl.stopStream(fStreamIndex);
+				fRunning = 0u;
+				publishTelemetryLocked(true);
+				(void)fCtl.shutdownLink();
+			} else {
+				fRunning = 0u;
+			}
 		} else if (fSuspended) {
 			if (fPci) {
 				const uint16_t cmd = fPci->configRead16(kIOPCIConfigCommand);
@@ -920,9 +934,63 @@ IOReturn GarnetHDAU::setPowerState(unsigned long powerStateOrdinal,
 			fSuspended = false;
 		}
 		IOLockUnlock(fLock);
+		if (cancelTimer) {
+			(void)cancelTimer->cancelTimeout();
+			cancelTimer->release();
+		}
 	}
 	(void)whatDevice;
 	return kIOPMAckImplied;
+}
+
+void GarnetHDAU::systemWillShutdown(IOOptionBits specifier) {
+	uint32_t expected = 0u;
+	if (!__atomic_compare_exchange_n(&fS5Quiesced, &expected, 1u, false,
+	                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		super::systemWillShutdown(specifier);
+		return;
+	}
+
+	const bool powerOff = (specifier == kIOMessageSystemWillPowerOff);
+	__atomic_store_n(&fReady, 0u, __ATOMIC_SEQ_CST);
+
+	// Stop and detach telemetry timer strictly OUTSIDE fLock so IOWorkLoop gate
+	// never inverts with telemetryFired().
+	if (fTimer) {
+		if (fWorkLoop) {
+			(void)fWorkLoop->runAction(&GarnetHDAU::stopTimerAction, this);
+		} else {
+			(void)fTimer->cancelTimeout();
+		}
+		IOTimerEventSource *timer = fTimer;
+		if (fLock) {
+			IOLockLock(fLock);
+			fTimer = nullptr;
+			IOLockUnlock(fLock);
+		} else {
+			fTimer = nullptr;
+		}
+		timer->release();
+	}
+
+	const bool linkAlive = fPci && (fPci->configRead16(kIOPCIConfigVendorID) != 0xFFFFu);
+	if (fLock) {
+		IOLockLock(fLock);
+		fSuspended = true;
+		if (linkAlive && fMmio) {
+			stopStreamLocked();
+			(void)fCtl.shutdownLink();
+		} else {
+			fRunning = 0u;
+		}
+		IOLockUnlock(fLock);
+	} else if (linkAlive && fMmio) {
+		(void)fCtl.stopStream(fStreamIndex);
+		(void)fCtl.shutdownLink();
+	}
+
+	(void)amdgpu::pci_s5_quiesce_device(fPci, powerOff);
+	super::systemWillShutdown(specifier);
 }
 
 void GarnetHDAU::stop(IOService *provider) {

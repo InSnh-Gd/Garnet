@@ -949,3 +949,54 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
     }
     syncUclkWatchdog();
 }
+
+void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, uint32_t specifier) {
+    uint32_t expected = 0u;
+    if (!__atomic_compare_exchange_n(&fS5Quiesced, &expected, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+
+    (void)specifier;
+    __atomic_store_n(&fSystemSleeping, 1u, __ATOMIC_RELEASE);
+    garnet_primary_fb_block_system_transitions(true);
+    drainSystemTransitions();
+
+    GarnetDriver *drv = knownDriver ? knownDriver : retainOwnerDriver();
+    const bool ownDrv = (knownDriver == nullptr && drv != nullptr);
+    const bool linkAlive = drv && drv->pci() &&
+                           (drv->pci()->configRead16(kIOPCIConfigVendorID) != 0xFFFFu);
+
+    if (linkAlive) {
+        disarmFams2ForSleep(drv);
+    }
+
+    // Quiesce DDC and gamma strictly OUTSIDE fFbLock.
+    garnet_ddc_on_s3_suspend(0u);
+    garnet::dcn::sharedDisplayGammaController().quiesceAllForS3();
+
+    // Permanently cancel and remove UCLK, VBL, and HPD timers (strictly outside locks).
+    teardownUclkWatchdog();
+    syncHardwareVbl(false, linkAlive ? drv : nullptr);
+    vblDispatchDrain();
+    syncHardwareHpd(false, linkAlive ? drv : nullptr);
+    teardownVblAndHpdTimers();
+
+    if (linkAlive && fFbLock) {
+        IOLockLock(fFbLock);
+        teardownAudioAndVrrLocked(drv, "s5-shutdown");
+        IOLockUnlock(fFbLock);
+    }
+
+    if (linkAlive) {
+        rdna4dcn::primaryHpdShutdown();
+        rdna4dcn::primaryVblShutdown();
+    }
+
+    if (ownDrv) drv->release();
+}
+
+void AMDGarnetPrimaryFramebuffer::systemWillShutdown(IOOptionBits specifier) {
+    onSystemShutdown(nullptr, static_cast<uint32_t>(specifier));
+    fbSuperSystemWillShutdown(this, specifier);
+}

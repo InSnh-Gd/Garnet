@@ -22,6 +22,7 @@ void     garnet_primary_fb_notify_driver_ready(GarnetDriver *driver);
 void     garnet_primary_fb_notify_accel_unavailable(GarnetDriver *driver);
 void     garnet_primary_fb_notify_sleep(GarnetDriver *driver, bool enteringSleep);
 void     garnet_primary_fb_notify_wake(GarnetDriver *driver);
+void     garnet_primary_fb_on_shutdown(GarnetDriver *driver, uint32_t specifier);
 void     garnet_primary_fb_disarm_fams2_for_sleep(GarnetDriver *driver);
 void     garnet_primary_fb_disarm_fams2_for_fault();
 void     garnet_primary_fb_block_system_transitions(bool block);
@@ -94,6 +95,7 @@ public:
     bool       start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void       stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     void       free(void) APPLE_KEXT_OVERRIDE;
+    void       systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
 
     IOReturn        enableController(void) GARNET_FB_OVERRIDE;
     bool            isConsoleDevice(void) GARNET_FB_OVERRIDE;
@@ -155,6 +157,7 @@ public:
     void     onAccelUnavailable(GarnetDriver *driver);
     void     onSystemSleep(GarnetDriver *driver, bool enteringSleep);
     void     onSystemWake(GarnetDriver *driver);
+    void     onSystemShutdown(GarnetDriver *driver, uint32_t specifier);
     void     disarmFams2ForSleep(GarnetDriver *driver);
     void     disarmFams2ForFault();
     void     drainSystemTransitions();
@@ -308,6 +311,7 @@ private:
     bool                        fDpmsBlanked  { false };
     volatile uint32_t           fDpmsBlankedAtomic { 0u };
     volatile uint32_t           fSystemSleeping { 0u };
+    volatile uint32_t           fS5Quiesced   { 0u };
     bool                        fDpmsAllowed  { true };
     bool                        fPmRegistered { false };
     bool                        fRegisteredPmChild { false };
