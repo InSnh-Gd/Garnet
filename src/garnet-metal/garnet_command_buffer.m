@@ -339,10 +339,32 @@ static BOOL gm_cb_uc_inflight_enabled(void) {
 - (id)device { return _m4dev; }
 @end
 
+static void gm_cb_sync_hic_host_writes(VkCommandBuffer cmd, BOOL isCompute,
+                                       uint64_t *syncedGen, BOOL *syncedCompute) {
+    if (cmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
+    const uint64_t curWriteGen = atomic_load_explicit(&RDNA4R.coreDev.hic_host_write_gen,
+                                                      memory_order_acquire);
+    if (curWriteGen == 0ull) return;
+    if (syncedGen && syncedCompute && *syncedCompute == isCompute && curWriteGen <= *syncedGen) {
+        return;
+    }
+    uint64_t gen = 0ull;
+    if (gm_vk_cmd_sync_hic_host_writes(&RDNA4R.coreDev, cmd, isCompute ? true : false, &gen) &&
+        gen > 0ull) {
+        if (syncedGen && (!syncedCompute || *syncedCompute != isCompute || gen > *syncedGen)) {
+            *syncedGen = gen;
+        }
+        if (syncedCompute) *syncedCompute = isCompute;
+    }
+}
+
 @implementation RDNA4CommandBuffer {
     NSMutableArray *_ucSurfaces;
     NSMutableArray *_internalCompletedHandlers;
     BOOL _eventSegmentsTracked;
+    uint64_t _hicSyncedGen;
+    BOOL _hicSyncedCompute;
+    uint64_t _dbRecToken;
 }
 
 + (void)load {
@@ -448,6 +470,11 @@ static BOOL gm_cb_uc_inflight_enabled(void) {
     _pool = pool;
     _core.vk_cmd = cmd;
     _recording = YES;
+    if (_dbRecToken == 0ull) {
+        _dbRecToken = gm_db_begin_recording(&RDNA4R.descBufMgr);
+    }
+    gm_cb_sync_hic_host_writes(cmd, _core.uses_compute_queue ? YES : NO,
+                               &_hicSyncedGen, &_hicSyncedCompute);
     return YES;
 }
 
@@ -501,6 +528,11 @@ static BOOL gm_cb_uc_inflight_enabled(void) {
     _core.uses_compute_queue = true;
     _recording = YES;
     _dbRingsBound = NO;
+    if (_dbRecToken == 0ull) {
+        _dbRecToken = gm_db_begin_recording(&RDNA4R.descBufMgr);
+    }
+    _hicSyncedGen = 0ull;
+    gm_cb_sync_hic_host_writes(compVk, YES, &_hicSyncedGen, &_hicSyncedCompute);
     return YES;
 }
 
@@ -543,6 +575,11 @@ static BOOL gm_cb_uc_inflight_enabled(void) {
                 _core.uses_compute_queue = false;
                 _recording = YES;
                 _dbRingsBound = NO;
+                if (_dbRecToken == 0ull) {
+                    _dbRecToken = gm_db_begin_recording(&RDNA4R.descBufMgr);
+                }
+                _hicSyncedGen = 0ull;
+                gm_cb_sync_hic_host_writes(gfxVk, NO, &_hicSyncedGen, &_hicSyncedCompute);
                 return;
             }
             [_q rdna4FreeCmd:gfxVk pool:gfxPool];
@@ -1397,6 +1434,10 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         [seg->signals removeAllObjects];
     }
     if (!_pser) _pser = gm_memory_pool_next_serial(&RDNA4P.core);
+    if (_dbRecToken != 0ull) {
+        (void)gm_db_commit_recording(&RDNA4R.descBufMgr, _dbRecToken, _pser);
+        _dbRecToken = 0ull;
+    }
     gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
     [self rdna4RetireCompleted];
 }
@@ -1990,6 +2031,10 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
             }
             _pser = gm_memory_pool_next_serial(&RDNA4P.core);
             [self rdna4NoteDispCommit];
+            if (_dbRecToken != 0ull) {
+                (void)gm_db_commit_recording(&RDNA4R.descBufMgr, _dbRecToken, _pser);
+                _dbRecToken = 0ull;
+            }
             gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
         } else {
             if (_recording && !_ended && _vk != VK_NULL_HANDLE) {
@@ -2096,6 +2141,10 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
             _pser = _core.submit_serial;
             [self rdna4NoteDispCommit];
             for (id intent in _argumentIntents) rdna4_argument_sampler_submit(intent, _pser);
+            if (_dbRecToken != 0ull) {
+                (void)gm_db_commit_recording(&RDNA4R.descBufMgr, _dbRecToken, _pser);
+                _dbRecToken = 0ull;
+            }
             gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
 
             _kernelEnd = (double)rdna4_now() * 1e-9;
@@ -2360,6 +2409,14 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
     if (_pser) {
         rdna4_fence_close(_pser); _pser = 0;
     }
+    if (_dbRecToken != 0ull && RDNA4R.ok) {
+        gm_db_abort_recording(&RDNA4R.descBufMgr, _dbRecToken);
+        _dbRecToken = 0ull;
+    }
+    if (_committed && !_gpuRetireUnresolved && _hicSyncedGen != 0ull) {
+        gm_vk_complete_hic_host_sync(&RDNA4R.coreDev, _hicSyncedCompute ? true : false, _hicSyncedGen);
+    }
+    _hicSyncedGen = 0ull;
     if (_eventSegmentsTracked) {
         _eventSegmentsTracked = NO;
         if (_q) gm_cmd_sched_event_segments_end(&_q->_sched);
@@ -2660,6 +2717,10 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
     gm_bytes_ring_init(&_bytesRing, RDNA4R.bytesPool.initialized ? &RDNA4R.bytesPool : NULL);
     pthread_mutex_init(&_retireMu, NULL);
     pthread_cond_init(&_retireCond, NULL);
+    if (_recording && RDNA4R.ok) {
+        _dbRecToken = gm_db_begin_recording(&RDNA4R.descBufMgr);
+        gm_cb_sync_hic_host_writes(cmd, NO, &_hicSyncedGen, &_hicSyncedCompute);
+    }
     return self;
 }
 
@@ -3118,6 +3179,10 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
         }
         [_argumentSummaryAttempts removeAllObjects];
     }
+    if (ok && _hicSyncedGen != 0ull) {
+        gm_vk_complete_hic_host_sync(&RDNA4R.coreDev, _hicSyncedCompute ? true : false, _hicSyncedGen);
+        _hicSyncedGen = 0ull;
+    }
     _vk = VK_NULL_HANDLE;
     _core.vk_cmd = VK_NULL_HANDLE;
     _core.linear_init_cmd = VK_NULL_HANDLE;
@@ -3193,6 +3258,8 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
 
 - (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent indirect:(BOOL)indirect {
     if (cmd == VK_NULL_HANDLE) return;
+    gm_cb_sync_hic_host_writes(cmd, _core.uses_compute_queue ? YES : NO,
+                               &_hicSyncedGen, &_hicSyncedCompute);
     uint32_t dirty = _pendingBarrierMask;
     if (allowConcurrent) dirty &= ~GARNET_SEG_DIRTY_COMPUTE;
     if (forceCompute) dirty |= GARNET_SEG_DIRTY_COMPUTE;
@@ -3219,7 +3286,10 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
 
 - (void)rdna4FlushPendingBarrierForTransferPreserveNative:(BOOL)preserveNative {
     (void)preserveNative;
-    if (!_pendingBarrierMask || _vk == VK_NULL_HANDLE) return;
+    if (_vk == VK_NULL_HANDLE) return;
+    gm_cb_sync_hic_host_writes(_vk, _core.uses_compute_queue ? YES : NO,
+                               &_hicSyncedGen, &_hicSyncedCompute);
+    if (!_pendingBarrierMask) return;
     gm_cb_emit_pending_barrier(
         _vk, _pendingBarrierMask,
         VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -3229,7 +3299,9 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
 }
 
 - (void)rdna4FlushPendingBarrierForGraphics {
-    if (!_pendingBarrierMask || _vk == VK_NULL_HANDLE) return;
+    if (_vk == VK_NULL_HANDLE) return;
+    gm_cb_sync_hic_host_writes(_vk, NO, &_hicSyncedGen, &_hicSyncedCompute);
+    if (!_pendingBarrierMask) return;
     gm_cb_emit_pending_barrier(
         _vk, _pendingBarrierMask,
         VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
@@ -3239,7 +3311,10 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
 }
 
 - (void)rdna4FlushPendingBarrierForAll {
-    if (!_pendingBarrierMask || _vk == VK_NULL_HANDLE) return;
+    if (_vk == VK_NULL_HANDLE) return;
+    gm_cb_sync_hic_host_writes(_vk, _core.uses_compute_queue ? YES : NO,
+                               &_hicSyncedGen, &_hicSyncedCompute);
+    if (!_pendingBarrierMask) return;
     gm_cb_emit_pending_barrier(
         _vk, _pendingBarrierMask,
         _core.uses_compute_queue

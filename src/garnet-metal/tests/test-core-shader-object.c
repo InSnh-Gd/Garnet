@@ -35,7 +35,7 @@ static void cleanup_dir(const char *dir) {
 static void test_per_stage_lifecycle_and_binary_cache(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
-    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "1");
+    /* Default-ON for non-WS without setting GARNET_SHADER_OBJECT=1. */
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -413,6 +413,27 @@ static void test_shader_object_kill_switch(void) {
     gm_so_mgr_destroy(&mgr);
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));
+
+    /* WindowServer MUST stay disabled even when GARNET_SHADER_OBJECT=1 is set. */
+    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "1");
+    gm_vk_device_t ws;
+    assert(gm_vk_device_open(&ws, &vk, &plat, true) == VK_SUCCESS);
+    assert(!ws.feats.shader_object);
+    assert(!ws.feats.extended_dynamic_state3);
+    assert(!gm_so_is_enabled(&ws));
+    assert(!gm_eds3_is_enabled(&ws));
+    gm_vk_device_close(&ws);
+    assert(mock_vk_assert_no_leaks(&mv));
+
+    /* Missing EDS3 sample_locations_enable feature when VK_EXT_sample_locations is enabled fails closed. */
+    mv.omit_eds3_sample_locations = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.sample_locations && !dev.feats.eds3_sample_locations_enable);
+    assert(!gm_so_is_enabled(&dev));
+    gm_vk_device_close(&dev);
+    mv.omit_eds3_sample_locations = false;
+    assert(mock_vk_assert_no_leaks(&mv));
+
     mock_vk_destroy(&mv);
 }
 
@@ -462,6 +483,9 @@ static void test_shader_object_vertex_input_translation_and_emit(void) {
                                              false, false, VK_SAMPLE_COUNT_1_BIT, 0xFFFFFFFFu,
                                              false, false, &vi, runtime_strides, 31u));
     assert(mv.so_vertex_input_calls == 1u);
+    assert(mv.so_depth_bounds_test_enable_calls == 1u && mv.last_so_depth_bounds_test_enable == VK_FALSE);
+    assert(mv.so_line_width_calls == 1u && mv.last_so_line_width == 1.0f);
+    assert(mv.so_sample_locations_enable_calls == 1u && mv.last_so_sample_locations_enable == VK_FALSE);
     assert(mv.last_so_vtx_binding_count == 2u && mv.last_so_vtx_attr_count == 3u);
     assert(mv.last_so_vtx_bindings[0].stride == 32u);
     assert(mv.last_so_vtx_bindings[1].stride == 64u);

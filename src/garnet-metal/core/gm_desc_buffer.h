@@ -16,7 +16,8 @@ extern "C" {
 
 #define GM_DB_DEFAULT_RES_RING_BYTES (4u * 1024u * 1024u)
 #define GM_DB_DEFAULT_SMP_RING_BYTES (512u * 1024u)
-#define GM_DB_MAX_FRAMES_IN_FLIGHT   16u
+#define GM_DB_MAX_FRAMES_IN_FLIGHT   64u
+#define GM_DB_MAX_ACTIVE_RECORDERS   64u
 
 typedef enum {
     GM_DB_MODE_LEGACY_FALLBACK   = 0,
@@ -32,8 +33,15 @@ typedef enum {
 
 typedef struct {
     uint64_t     serial;
-    VkDeviceSize bytes_used;
+    uint64_t     end_pos; /* Monotonic total_allocated high-water mark */
 } gm_db_frame_mark_t;
+
+typedef struct {
+    uint64_t id;
+    uint64_t res_pin;
+    uint64_t smp_pin;
+    bool     active;
+} gm_db_recorder_t;
 
 typedef struct {
     VkBuffer            buffer;
@@ -46,6 +54,9 @@ typedef struct {
     VkDeviceSize        tail;
     VkDeviceSize        in_use;
     VkDeviceSize        frame_bytes_accum;
+    uint64_t            total_allocated;
+    uint64_t            total_reclaimed;
+    uint64_t            completed_pos;
     bool                is_sampler_ring;
 
     gm_db_frame_mark_t  marks[GM_DB_MAX_FRAMES_IN_FLIGHT];
@@ -57,6 +68,7 @@ typedef struct {
     uint64_t            wrap_count;
     uint64_t            overflow_fallbacks;
     uint64_t            bytes_written;
+    uint64_t            recorder_pin_stalls;
 } gm_db_ring_t;
 
 typedef struct {
@@ -76,6 +88,15 @@ typedef struct {
     gm_db_ring_t                                  smp_ring;
     bool                                          smp_ring_allows_resources;
     VkPhysicalDeviceDescriptorBufferPropertiesEXT props;
+
+    /* Active recording-CB pins so concurrent/out-of-order CB submissions never
+     * reclaim or overwrite slices belonging to a still-recording command buffer. */
+    gm_db_recorder_t                              recorders[GM_DB_MAX_ACTIVE_RECORDERS];
+    uint32_t                                      active_recorder_count;
+    uint32_t                                      overflow_recorder_count;
+    uint64_t                                      overflow_res_pin;
+    uint64_t                                      overflow_smp_pin;
+    uint64_t                                      next_recorder_id;
 
     /* Telemetry counters. */
     uint64_t                                      desc_buf_draws;
@@ -119,6 +140,12 @@ bool gm_db_alloc_sampler_slice(gm_desc_buf_mgr_t *mgr,
 bool gm_db_alloc_combined_slice(gm_desc_buf_mgr_t *mgr,
                                 VkDeviceSize size_bytes,
                                 gm_db_slice_t *out_slice);
+
+/* Per-CB recording pin lifecycle: prevents concurrent/out-of-order CB submission
+ * from reclaiming slices belonging to an unsubmitted or still-recording CB. */
+uint64_t gm_db_begin_recording(gm_desc_buf_mgr_t *mgr);
+bool     gm_db_commit_recording(gm_desc_buf_mgr_t *mgr, uint64_t recorder_id, uint64_t submit_serial);
+void     gm_db_abort_recording(gm_desc_buf_mgr_t *mgr, uint64_t recorder_id);
 
 /* Record frame submission watermark and reclaim completed GPU frames. */
 bool gm_db_end_frame(gm_desc_buf_mgr_t *mgr, uint64_t submit_serial);

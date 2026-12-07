@@ -227,7 +227,8 @@ static void test_modern_radv_and_serial_retirement(void) {
 }
 
 static void test_kill_switches_disable_modern_paths(void) {
-    /* Default env (unset): dynamic rendering, unified layout, shader-object & desc-buffer stay opt-in OFF. */
+    /* Default env (unset) on non-WS: dynamic rendering & unified layout stay opt-in OFF,
+     * while shader-object (+ EDS3) and desc-buffer are enabled by default! */
     {
         mock_vk_state_t dmock;
         mock_vk_init(&dmock);
@@ -239,9 +240,35 @@ static void test_kill_switches_disable_modern_paths(void) {
         assert(gm_vk_device_open(&ddev, &dvk, &dplat, false) == VK_SUCCESS);
         assert(!gm_dr_is_enabled(&ddev));
         assert(!gm_dr_unified_layouts_enabled(&ddev));
-        assert(!gm_so_is_enabled(&ddev));
-        assert(!gm_db_is_enabled(&ddev));
+        assert(gm_so_is_enabled(&ddev));
+        assert(gm_eds3_is_enabled(&ddev));
+        assert(gm_db_is_enabled(&ddev));
+        assert(ddev.feats.host_image_copy);
+        gm_desc_buf_mgr_t ddb;
+        assert(gm_db_mgr_init(&ddb, &ddev, 65536u, 16384u) == VK_SUCCESS);
+        assert(ddb.mode == GM_DB_MODE_DESCRIPTOR_BUFFER);
+        gm_hotpath_router_t drouter;
+        gm_hotpath_router_init(&drouter, &ddev, NULL, &ddb, NULL, 0u, NULL);
+        assert(gm_hotpath_select_render_route(&drouter, false, NULL, NULL) == GM_ROUTE_MODERN_RADV);
+        assert(gm_hotpath_select_compute_route(&drouter, NULL, NULL) == GM_ROUTE_MODERN_RADV);
+        gm_hotpath_router_destroy(&drouter);
+        gm_db_mgr_destroy(&ddb);
         gm_vk_device_close(&ddev);
+
+        /* WindowServer stays isolated on legacy RADV even with unset or =1 env overrides. */
+        gm_vk_device_t wsdev;
+        assert(gm_vk_device_open(&wsdev, &dvk, &dplat, true) == VK_SUCCESS);
+        assert(!gm_dr_is_enabled(&wsdev));
+        assert(!gm_so_is_enabled(&wsdev));
+        assert(!gm_eds3_is_enabled(&wsdev));
+        assert(!gm_db_is_enabled(&wsdev));
+        assert(!wsdev.feats.host_image_copy);
+        gm_hotpath_router_t wsrouter;
+        gm_hotpath_router_init(&wsrouter, &wsdev, NULL, NULL, NULL, 0u, NULL);
+        assert(gm_hotpath_select_render_route(&wsrouter, true, NULL, NULL) == GM_ROUTE_LEGACY_RADV);
+        assert(gm_hotpath_select_compute_route(&wsrouter, NULL, NULL) == GM_ROUTE_LEGACY_RADV);
+        gm_hotpath_router_destroy(&wsrouter);
+        gm_vk_device_close(&wsdev);
         assert(mock_vk_assert_no_leaks(&dmock));
         mock_vk_destroy(&dmock);
     }
@@ -674,6 +701,27 @@ static void test_shader_object_mandatory_procs_and_unbind(void) {
     assert(!gm_so_is_enabled(&dev));
     dev.vk.cmd_set_logic_op_enable = saved_lo;
 
+    PFN_vkCmdSetDepthBoundsTestEnable saved_db = dev.cmd_set_depth_bounds_test_enable;
+    dev.cmd_set_depth_bounds_test_enable = NULL;
+    assert(!gm_so_is_enabled(&dev));
+    dev.cmd_set_depth_bounds_test_enable = saved_db;
+
+    PFN_vkCmdSetLineWidth saved_lw = dev.cmd_set_line_width;
+    dev.cmd_set_line_width = NULL;
+    assert(!gm_so_is_enabled(&dev));
+    dev.cmd_set_line_width = saved_lw;
+
+    PFN_vkCmdSetSampleLocationsEnableEXT saved_sl = dev.cmd_set_sample_locations_enable;
+    dev.cmd_set_sample_locations_enable = NULL;
+    assert(!gm_so_is_enabled(&dev));
+    dev.cmd_set_sample_locations_enable = saved_sl;
+
+    PFN_vkCmdSetCullMode saved_cm = dev.vk.cmd_set_cull_mode;
+    dev.vk.cmd_set_cull_mode = NULL;
+    assert(!gm_so_is_enabled(&dev));
+    dev.vk.cmd_set_cull_mode = saved_cm;
+    assert(gm_so_is_enabled(&dev));
+
     /* (b2) Emit all mandatory VUID-vkCmdDraw-None-086xx states and verify unbind on pipeline switch. */
     VkCommandBuffer fake_cmd = (VkCommandBuffer)(uintptr_t)0x5100u;
     VkViewport vp = { 0.0f, 1080.0f, 1920.0f, -1080.0f, 0.0f, 1.0f };
@@ -686,6 +734,9 @@ static void test_shader_object_mandatory_procs_and_unbind(void) {
     assert(mock.so_vertex_input_calls == 1u);
     assert(mock.so_rasterizer_discard_calls == 1u);
     assert(mock.so_depth_bias_enable_calls == 1u);
+    assert(mock.so_depth_bounds_test_enable_calls == 1u && mock.last_so_depth_bounds_test_enable == VK_FALSE);
+    assert(mock.so_line_width_calls == 1u && mock.last_so_line_width == 1.0f);
+    assert(mock.so_sample_locations_enable_calls == 1u && mock.last_so_sample_locations_enable == VK_FALSE);
     assert(mock.eds3_sample_mask_calls == 1u);
     assert(mock.so_alpha_to_one_calls == 1u);
     assert(mock.so_logic_op_enable_calls == 1u);

@@ -333,6 +333,7 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
     }
 
     const bool unified = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev);
+    const bool hicDirty = atomic_exchange_explicit(&root->_hicHostDirty, false, memory_order_acq_rel);
 
     if (unified && layout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
         if (root->_layoutTracker.image != root->_img) {
@@ -342,7 +343,23 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
         VkImageMemoryBarrier2 b2;
         memset(&b2, 0, sizeof(b2));
         bool needBarrier = gm_dr_plan_layout_transition(&root->_layoutTracker, gm_layout_to_use(layout),
-                                                        root->_writtenDirty ? true : false, &b2);
+                                                        (root->_writtenDirty || hicDirty) ? true : false, &b2);
+        if (hicDirty) {
+            if (!needBarrier) {
+                b2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                b2.oldLayout = root->_layout;
+                b2.newLayout = root->_layoutTracker.current_layout;
+                b2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b2.image = root->_img;
+                b2.subresourceRange.aspectMask = aspect;
+                b2.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                b2.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+                needBarrier = true;
+            }
+            b2.srcStageMask |= VK_PIPELINE_STAGE_2_HOST_BIT;
+            b2.srcAccessMask |= VK_ACCESS_2_HOST_WRITE_BIT;
+        }
         if (needBarrier) {
             b2.subresourceRange.baseMipLevel = 0u;
             b2.subresourceRange.levelCount = (uint32_t)(root->_mips ? root->_mips : 1u);
@@ -357,6 +374,10 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
                 RDNA4R.coreDev.vk.cmd_pipeline_barrier2(cmd, &dep);
             } else if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
                 gm_layout_barrier_t lb = gm_tex_layout_barrier(root->_layout, b2.newLayout, true);
+                if (hicDirty) {
+                    lb.src_stage |= VK_PIPELINE_STAGE_HOST_BIT;
+                    lb.src_access |= VK_ACCESS_HOST_WRITE_BIT;
+                }
                 VkImageMemoryBarrier b = {
                     .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                     .srcAccessMask = lb.src_access,
@@ -372,6 +393,9 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
                                                        0u, NULL, 0u, NULL, 1u, &b);
             }
         }
+        if (hicDirty) {
+            (void)gm_vk_cmd_emit_hic_gl2_barrier(&RDNA4R.coreDev, cmd, false);
+        }
         root->_layout = root->_layoutTracker.current_layout;
         if (root->_vsOwned && root->_vsId) rdna4_vs_set_layout(root->_vsId, root->_layout);
         root->_writtenDirty = NO;
@@ -385,12 +409,16 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
 
     const VkImageLayout semLayout = layout;
     layout = rdna4_use_layout(root, layout);
-    if (root->_layout == layout && !root->_writtenDirty) {
+    if (root->_layout == layout && !root->_writtenDirty && !hicDirty) {
         tex->_layout = layout;
         return;
     }
     if (!RDNA4R.coreDev.vk.cmd_pipeline_barrier) return;
     gm_layout_barrier_t lb = gm_tex_layout_barrier(root->_layout, layout, RDNA4R.unifiedLayouts ? true : false);
+    if (hicDirty) {
+        lb.src_stage |= VK_PIPELINE_STAGE_HOST_BIT;
+        lb.src_access |= VK_ACCESS_HOST_WRITE_BIT;
+    }
     VkImageMemoryBarrier b = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = lb.src_access,
@@ -410,6 +438,9 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
     };
     RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd, lb.src_stage, lb.dst_stage, 0u,
                                            0u, NULL, 0u, NULL, 1u, &b);
+    if (hicDirty) {
+        (void)gm_vk_cmd_emit_hic_gl2_barrier(&RDNA4R.coreDev, cmd, false);
+    }
     root->_layout = layout;
     root->_layoutTracker.current_layout = layout;
     if (root->_vsOwned && root->_vsId) rdna4_vs_set_layout(root->_vsId, layout);
@@ -491,7 +522,8 @@ GARNET_INTERNAL void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex
                            gm_dr_unified_layouts_enabled(&RDNA4R.coreDev));
         root->_layoutTracker.current_layout = root->_layout;
     }
-    if (root->_layout == targetLay && !root->_writtenDirty &&
+    const bool hicDirty = atomic_exchange_explicit(&root->_hicHostDirty, false, memory_order_acq_rel);
+    if (root->_layout == targetLay && !root->_writtenDirty && !hicDirty &&
         !gm_dr_needs_memory_barrier(&root->_layoutTracker, semUse)) {
         tex->_layout = targetLay;
         return;
@@ -501,12 +533,13 @@ GARNET_INTERNAL void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex
     const BOOL isInit = (oldLay == VK_IMAGE_LAYOUT_UNDEFINED || oldLay == VK_IMAGE_LAYOUT_PREINITIALIZED);
     /* Strictly compute/transfer/host stages and access flags so async compute queue
      * submissions never violate Vulkan queue-family stage legality while still
-     * invalidating L2 for prior HIC host writes (root->_writtenDirty). */
+     * invalidating L2 for prior HIC host writes (root->_writtenDirty / _hicHostDirty). */
     VkPipelineStageFlags srcStage = isInit
-        ? (oldLay == VK_IMAGE_LAYOUT_PREINITIALIZED ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
+        ? ((oldLay == VK_IMAGE_LAYOUT_PREINITIALIZED || hicDirty)
+               ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
         : (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT);
     VkAccessFlags srcAccess = isInit
-        ? (oldLay == VK_IMAGE_LAYOUT_PREINITIALIZED ? VK_ACCESS_HOST_WRITE_BIT : 0u)
+        ? ((oldLay == VK_IMAGE_LAYOUT_PREINITIALIZED || hicDirty) ? VK_ACCESS_HOST_WRITE_BIT : 0u)
         : (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT);
     VkPipelineStageFlags dstStage = (semUse == GM_LAYOUT_USE_TRANSFER_SRC ||
                                      semUse == GM_LAYOUT_USE_TRANSFER_DST)
@@ -542,6 +575,9 @@ GARNET_INTERNAL void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex
     };
     RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd, srcStage, dstStage, 0u,
                                            0u, NULL, 0u, NULL, 1u, &b);
+    if (hicDirty) {
+        (void)gm_vk_cmd_emit_hic_gl2_barrier(&RDNA4R.coreDev, cmd, true);
+    }
     root->_layout = targetLay;
     if (root->_vsOwned && root->_vsId) rdna4_vs_set_layout(root->_vsId, targetLay);
     if (root->_bufLinear && targetLay == VK_IMAGE_LAYOUT_GENERAL) root->_linearSubmitted = YES;
@@ -1272,6 +1308,7 @@ static void gm_hic_env_init_once(void) {
 }
 
 static BOOL gm_hic_runtime_enabled(void) {
+    if (rdna4_is_ws() || RDNA4R.coreDev.is_ws) return NO;
     if (!RDNA4R.ok || !RDNA4R.coreDev.feats.host_image_copy) return NO;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->get_pd_format_properties2 || !vk->copy_memory_to_image ||
@@ -1279,8 +1316,8 @@ static BOOL gm_hic_runtime_enabled(void) {
         return NO;
     }
     pthread_once(&g_hicEnvOnce, gm_hic_env_init_once);
-    return garnet_radv_v021_hic_env_enabled(1, RDNA4R.coreDev.bar.full_bar ? 1 : 0,
-                                            g_hicNoEnv, g_hicEnv) ? YES : NO;
+    return garnet_radv_v021_hic_runtime_allowed(0, 1, RDNA4R.coreDev.bar.full_bar ? 1 : 0,
+                                                g_hicNoEnv, g_hicEnv) ? YES : NO;
 }
 
 static uint64_t gm_hic_read_max_bytes(void) {
@@ -1301,6 +1338,10 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
     if (!tex || !outLay || !gm_hic_runtime_enabled()) return NO;
     RDNA4Texture *root = gm_tex_root(tex);
     if (!root || root->_img == VK_NULL_HANDLE) return NO;
+    const bool gpuDirty = atomic_load_explicit(&root->_gpuDirty, memory_order_acquire);
+    /* Fall back to GPU staging readback when the GPU recently wrote the image so
+     * UMQ submissions without a kernel HDP read-cache invalidate never observe stale BAR0 lines. */
+    if (!isWrite && gpuDirty) return NO;
 
     const VkImageLayout cur = root->_layout;
     VkImageLayout targetLay = cur;
@@ -1311,7 +1352,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
     /* Always drain pending async recycled-VRAM zero-fills before CPU host image transitions or copies. */
     rdna4_mem_zero_drain();
     /* Drain in-flight GPU work before host transition/transfer when the image may be in use. */
-    if (cur != VK_IMAGE_LAYOUT_UNDEFINED || root->_gpuDirty || root->_writtenDirty || !isWrite) {
+    if (cur != VK_IMAGE_LAYOUT_UNDEFINED || gpuDirty || root->_writtenDirty || !isWrite) {
         const uint64_t subSer = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
         const uint64_t compSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
         if (subSer > compSer && !rdna4_fence_wait_serial(subSer, 5000000000ULL)) {
@@ -1405,18 +1446,29 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                     int hicMt = rdna4_find_mem(hicMr.memoryTypeBits,
                                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
                     BOOL hicDed = hicReqDed || (hicPrefDed && hicMr.size > GM_POOL_SUBALLOC_MAX_BYTES);
-                    BOOL hicAcq = (hicMt >= 0 && rdna4_mem_alloc((uint32_t)hicMt, hicMr, NO, hicDed,
+                    BOOL hicAcq = (hicMt >= 0 && rdna4_mem_alloc((uint32_t)hicMt, hicMr, YES, hicDed,
                                                                  VK_NULL_HANDLE, hicImg, &_mem) == VK_SUCCESS);
                     if (!hicAcq && hicDed && !hicReqDed) {
-                        hicAcq = (hicMt >= 0 && rdna4_mem_alloc((uint32_t)hicMt, hicMr, NO, NO,
+                        hicAcq = (hicMt >= 0 && rdna4_mem_alloc((uint32_t)hicMt, hicMr, YES, NO,
                                                                 VK_NULL_HANDLE, hicImg, &_mem) == VK_SUCCESS);
                     }
+                    const BOOL hicReused = hicAcq && (_mem.core.reused ? YES : NO);
                     if (hicAcq && rdna4_mem_zero_reused(&_mem) &&
                         vk->bind_image_memory(RDNA4R.dev, hicImg, _mem.mem, _mem.off) == VK_SUCCESS) {
                         image = hicImg;
                         plan.create.usage = hicCi.usage;
                         _vkUsage = hicCi.usage;
                         hicAllocated = YES;
+                        if (hicReused) {
+                            if (_mem.map && _mem.size >= sizeof(uint32_t)) {
+                                volatile uint32_t *bar0 = (volatile uint32_t *)_mem.map;
+                                uint32_t bar0Flush = *bar0;
+                                (void)bar0Flush;
+                            }
+                            atomic_thread_fence(memory_order_seq_cst);
+                            atomic_store_explicit(&_hicHostDirty, true, memory_order_release);
+                            (void)gm_vk_note_hic_host_write(&RDNA4R.coreDev);
+                        }
                     } else {
                         rdna4_mem_free(&_mem);
                         if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, hicImg, NULL);
@@ -2305,6 +2357,14 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
                 };
                 if (RDNA4R.coreDev.vk.copy_memory_to_image(RDNA4R.dev, &hicInfo) == VK_SUCCESS) {
                     gm_wc_sfence();
+                    if (rootTex && rootTex->_mem.map && rootTex->_mem.size >= sizeof(uint32_t)) {
+                        /* Non-posted PCIe BAR0 readback drains WC posted writes and GPU HDP write
+                         * FIFO into VRAM before subsequent UMQ or KIQ GPU reads. */
+                        volatile uint32_t *bar0 = (volatile uint32_t *)rootTex->_mem.map;
+                        uint32_t bar0Flush = *bar0;
+                        (void)bar0Flush;
+                    }
+                    atomic_thread_fence(memory_order_seq_cst);
                     if (rootTex) {
                         const RDNA4Fmt *rf = rdna4_fmt(rootTex->_pf);
                         const VkImageAspectFlags asp = rf ? rf->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -2316,10 +2376,12 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
                         rootTex->_layout = curLay;
                         self->_layout = curLay;
                         rootTex->_writtenDirty = YES;
-                        rootTex->_gpuDirty = NO;
+                        atomic_store_explicit(&rootTex->_hicHostDirty, true, memory_order_release);
+                        atomic_store_explicit(&rootTex->_gpuDirty, false, memory_order_release);
                         rootTex->_iosInitialDirty = NO;
                         rootTex->_lastWriterWasGfxAttachment = NO;
                     }
+                    (void)gm_vk_note_hic_host_write(&RDNA4R.coreDev);
                     return;
                 }
             }

@@ -2023,8 +2023,11 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *v = garnet_getenv("GARNET_SDMA_BLIT");
-        const BOOL explicitlyOn = (v && (strcmp(v, "1") == 0 || strcmp(v, "on") == 0 || strcmp(v, "true") == 0));
-        s_disabled = (explicitlyOn && RDNA4R.asyncTransferOn) ? NO : YES;
+        const int enabled = garnet_radv_v021_sdma_blit_enabled(
+            (rdna4_is_ws() || RDNA4R.coreDev.is_ws) ? 1 : 0,
+            RDNA4R.asyncTransferOn ? 1 : 0,
+            v);
+        s_disabled = enabled ? NO : YES;
     });
     return s_disabled;
 }

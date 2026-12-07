@@ -243,7 +243,9 @@ bool gm_so_cmd_emit_vertex_input(const gm_vk_device_t *vkd,
 
 /* Emit mandatory VK_EXT_shader_object dynamic states (VUID-vkCmdDraw-None-086xx) before draw:
  * ViewportWithCount, ScissorWithCount, VertexInputEXT, RasterizerDiscardEnable,
- * DepthBiasEnable, SampleMaskEXT, AlphaToOneEnableEXT, and LogicOpEnableEXT. */
+ * DepthBiasEnable, DepthBoundsTestEnable, LineWidth, SampleMaskEXT,
+ * SampleLocationsEnableEXT (when VK_EXT_sample_locations is enabled),
+ * AlphaToOneEnableEXT, and LogicOpEnableEXT. */
 bool gm_so_cmd_emit_mandatory_state_ex(const gm_vk_device_t *vkd,
                                        VkCommandBuffer cmd,
                                        uint32_t vp_count,

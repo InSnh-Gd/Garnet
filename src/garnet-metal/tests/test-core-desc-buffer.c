@@ -16,7 +16,7 @@
 static void test_desc_buffer_alloc_write_and_bind(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
-    mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
+    /* Default-ON for non-WS without setting GARNET_DESC_BUFFER=1. */
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -254,7 +254,7 @@ static void test_smp_ring_classification_combined_and_addr32_hi(void) {
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
 
     gm_desc_buf_mgr_t mgr;
-    assert(gm_db_mgr_init(&mgr, &dev, 4096u, 2048u) == VK_SUCCESS);
+    assert(gm_db_mgr_init(&mgr, &dev, 8192u, 2048u) == VK_SUCCESS);
     assert(mgr.smp_ring_allows_resources);
 
     /* Classify resource-only, sampler-only, combined, and unsupported sets. */
@@ -336,11 +336,136 @@ static void test_smp_ring_classification_combined_and_addr32_hi(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_multicb_concurrent_recording_pin_safety(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* WindowServer MUST stay disabled even if GARNET_DESC_BUFFER=1 is set. */
+    {
+        mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
+        gm_vk_device_t ws;
+        assert(gm_vk_device_open(&ws, &vk, &plat, true) == VK_SUCCESS);
+        assert(!gm_db_is_enabled(&ws));
+        gm_desc_buf_mgr_t wmgr;
+        assert(gm_db_mgr_init(&wmgr, &ws, 512u, 256u) == VK_SUCCESS);
+        assert(wmgr.mode == GM_DB_MODE_LEGACY_FALLBACK);
+        assert(gm_db_begin_recording(&wmgr) == 0ull);
+        gm_db_mgr_destroy(&wmgr);
+        gm_vk_device_close(&ws);
+        assert(mock_vk_assert_no_leaks(&mv));
+    }
+
+    mock_vk_destroy(&mv);
+    mock_vk_init(&mv);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(gm_db_is_enabled(&dev));
+
+    gm_desc_buf_mgr_t mgr;
+    assert(gm_db_mgr_init(&mgr, &dev, 512u, 256u) == VK_SUCCESS);
+
+    /* 1. Out-of-order commit & early reclaim hazard:
+     * CB1 begins & allocates [0..256), stays unsubmitted while CB2 allocates [256..512),
+     * commits serial=1, and retires on GPU. Ring MUST NOT reclaim CB1's [0..256)! */
+    uint64_t cb1 = gm_db_begin_recording(&mgr);
+    assert(cb1 != 0ull);
+    gm_db_slice_t s_cb1;
+    assert(gm_db_alloc_resource_slice(&mgr, 256u, &s_cb1));
+    assert(s_cb1.offset == 0u && s_cb1.size == 256u);
+    memset(s_cb1.cpu_ptr, 0xA1, 256u);
+
+    uint64_t cb2 = gm_db_begin_recording(&mgr);
+    assert(cb2 != 0ull && cb2 != cb1);
+    gm_db_slice_t s_cb2;
+    assert(gm_db_alloc_resource_slice(&mgr, 256u, &s_cb2));
+    assert(s_cb2.offset == 256u && s_cb2.size == 256u);
+    assert(gm_db_commit_recording(&mgr, cb2, 1ull));
+
+    /* CB2 retires on GPU while CB1 is still recording: reclaim MUST stall at CB1's pin! */
+    gm_db_reclaim(&mgr, 1ull);
+    assert(mgr.res_ring.in_use == 512u);
+    assert(mgr.res_ring.recorder_pin_stalls >= 1u);
+
+    /* CB3 attempting to allocate on the full ring MUST fail closed to legacy fallback
+     * rather than overwriting CB1's unsubmitted descriptor bytes! */
+    gm_db_slice_t s_cb3;
+    assert(!gm_db_alloc_resource_slice(&mgr, 64u, &s_cb3));
+    assert(gm_db_select_draw_path(&mgr, false) == GM_DB_MODE_LEGACY_FALLBACK);
+    for (size_t i = 0u; i < 256u; ++i) assert(s_cb1.cpu_ptr[i] == 0xA1u);
+
+    /* Now CB1 commits with serial=2: serial=1 reclaim STILL must NOT free CB1's slice! */
+    assert(gm_db_commit_recording(&mgr, cb1, 2ull));
+    gm_db_reclaim(&mgr, 1ull);
+    assert(mgr.res_ring.in_use == 512u);
+    assert(!gm_db_alloc_resource_slice(&mgr, 64u, &s_cb3));
+
+    /* Once GPU retires serial=2, all 512B reclaim cleanly and CB3 succeeds! */
+    gm_db_reclaim(&mgr, 2ull);
+    assert(mgr.res_ring.in_use == 0u);
+    assert(mgr.res_ring.head == mgr.res_ring.tail);
+    assert(gm_db_alloc_resource_slice(&mgr, 64u, &s_cb3));
+    assert(gm_db_end_frame(&mgr, 3ull));
+    gm_db_reclaim(&mgr, 3ull);
+    assert(mgr.res_ring.in_use == 0u);
+
+    /* 2. Aborted recorder with concurrent in-flight CB must not leak or prematurely free. */
+    uint64_t ab1 = gm_db_begin_recording(&mgr);
+    gm_db_slice_t a1, a2, a3;
+    assert(gm_db_alloc_resource_slice(&mgr, 128u, &a1));
+    uint64_t ab2 = gm_db_begin_recording(&mgr);
+    assert(gm_db_alloc_resource_slice(&mgr, 128u, &a2));
+    assert(gm_db_commit_recording(&mgr, ab2, 10ull));
+    assert(gm_db_alloc_resource_slice(&mgr, 128u, &a3));
+    gm_db_abort_recording(&mgr, ab1);
+    assert(mgr.res_ring.in_use == 384u);
+    gm_db_reclaim(&mgr, 10ull);
+    assert(mgr.res_ring.in_use == 0u && mgr.res_ring.mark_count == 0u);
+
+    /* Immediate reclaim on abort when no GPU marks are in flight. */
+    uint64_t solo = gm_db_begin_recording(&mgr);
+    assert(gm_db_alloc_resource_slice(&mgr, 128u, &a1));
+    assert(mgr.res_ring.in_use == 128u);
+    gm_db_abort_recording(&mgr, solo);
+    assert(mgr.res_ring.in_use == 0u);
+
+    /* 3. Overflow > GM_DB_MAX_ACTIVE_RECORDERS (70 concurrent CBs) preserves pin safety & full reclaim. */
+    uint64_t toks[GM_DB_MAX_ACTIVE_RECORDERS + 6u];
+    const uint32_t ntoks = GM_DB_MAX_ACTIVE_RECORDERS + 6u;
+    for (uint32_t i = 0u; i < ntoks; ++i) {
+        toks[i] = gm_db_begin_recording(&mgr);
+        assert(toks[i] != 0ull);
+    }
+    assert(mgr.active_recorder_count == GM_DB_MAX_ACTIVE_RECORDERS);
+    assert(mgr.overflow_recorder_count == 6u);
+    assert(gm_db_alloc_resource_slice(&mgr, 192u, &a1));
+    assert(gm_db_commit_recording(&mgr, toks[0], 20ull));
+    gm_db_reclaim(&mgr, 20ull);
+    assert(mgr.res_ring.in_use == 192u); /* Still pinned by remaining recorders including overflow */
+    for (uint32_t i = 1u; i < ntoks; ++i) {
+        gm_db_abort_recording(&mgr, toks[i]);
+    }
+    assert(mgr.active_recorder_count == 0u && mgr.overflow_recorder_count == 0u);
+    assert(mgr.res_ring.in_use == 0u);
+    assert(mgr.res_ring.head == (mgr.res_ring.tail + mgr.res_ring.in_use) % mgr.res_ring.capacity);
+
+    gm_db_mgr_destroy(&mgr);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_desc_buffer_alloc_write_and_bind();
     test_ring_wraparound_protection_and_stress();
     test_automatic_legacy_fallbacks();
     test_smp_ring_classification_combined_and_addr32_hi();
+    test_multicb_concurrent_recording_pin_safety();
     puts("PASS test-core-desc-buffer");
     return 0;
 }

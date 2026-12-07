@@ -662,6 +662,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     atomic_init(&d->save_pending, 0);
     atomic_init(&d->compiles_since_save, 0u);
     atomic_init(&d->last_save_ns, 0ull);
+    atomic_init(&d->hic_host_write_gen, 0ull);
+    atomic_init(&d->hic_host_synced_gen[0], 0ull);
+    atomic_init(&d->hic_host_synced_gen[1], 0ull);
     gm_mutex_init(&d->init_mu, GM_LOCK_RANK_DEV_INIT, "dev_init_mu");
     gm_mutex_init(&d->queue_mu, GM_LOCK_RANK_QUEUE, "queue_mu");
     gm_mutex_init(&d->compute_q_mu, GM_LOCK_RANK_QUEUE, "compute_q_mu");
@@ -734,6 +737,40 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     if (d->vk.get_pd_properties) d->vk.get_pd_properties(d->pd, &d->props);
     if (d->vk.get_pd_memory_properties) d->vk.get_pd_memory_properties(d->pd, &d->mem_props);
     d->vk_api_version = d->props.apiVersion ? d->props.apiVersion : app.apiVersion;
+
+    /* Derive Dual-BAR policy before extension selection so Full-BAR-only paths
+     * (such as VK_EXT_host_image_copy) fail closed cleanly on Small-BAR hosts. */
+    {
+        uint64_t bar0_bytes = 0ull, vram_bytes = 0ull;
+        if (d->plat.query_bar0_bytes_fn) {
+            (void)d->plat.query_bar0_bytes_fn(d->plat.ctx, &bar0_bytes, &vram_bytes);
+        }
+        if (vram_bytes == 0ull) {
+            for (uint32_t i = 0u; i < d->mem_props.memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; ++i) {
+                if (d->mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                    vram_bytes += d->mem_props.memoryHeaps[i].size;
+                }
+            }
+        }
+        const char *sv_env = gm_vk_env_str(&d->plat, "GARNET_SHARED_VRAM");
+        bool sv_on = false;
+        bool sv_off = false;
+        if (sv_env && sv_env[0] != '\0') {
+            if (strcmp(sv_env, "1") == 0) {
+                sv_on = true;
+            } else if (strcmp(sv_env, "0") == 0) {
+                sv_off = true;
+            } else if (strcmp(sv_env, "auto") != 0) {
+                /* Fail closed on unrecognized non-empty GARNET_SHARED_VRAM values. */
+                sv_off = true;
+            }
+        }
+        d->bar = gm_vk_derive_bar_policy(bar0_bytes, vram_bytes, sv_on);
+        if (sv_off || is_ws) {
+            d->bar.shared_vram_mode = GM_SHARED_VRAM_FORCE_OFF;
+            d->bar.shared_vram_opt_in = false;
+        }
+    }
 
     /* Query Vulkan 1.1/1.3 subgroup and Maintenance3 descriptor-set properties. */
     d->subgroup_size = 32u;
@@ -1044,10 +1081,16 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                             !gm_vk_env_eq(&d->plat, "GARNET_DYNAMIC_RENDERING", "0");
     const bool uil_optin  = gm_vk_env_eq(&d->plat, "GARNET_UNIFIED_LAYOUT", "1") &&
                             !gm_vk_env_eq(&d->plat, "GARNET_NO_UNIFIED_LAYOUT", "1");
-    /* Experimental multi-CB descriptor-buffer & shader-object paths stay opt-in (=1)
-     * until per-CB descriptor rings and full VUID-086xx state emission land. */
-    const bool so_optin   = gm_vk_env_eq(&d->plat, "GARNET_SHADER_OBJECT", "1");
-    const bool db_optin   = gm_vk_env_eq(&d->plat, "GARNET_DESC_BUFFER", "1");
+    /* Non-WindowServer clients enable HIC (on Full-BAR), descriptor buffers,
+     * shader objects, and full EDS3 by default; WindowServer stays isolated on
+     * legacy paths, and explicit =0 / GARNET_NO_* kill-switches remain available. */
+    const bool hic_killed = gm_vk_env_eq(&d->plat, "GARNET_HIC", "0") ||
+                            gm_vk_env_eq(&d->plat, "GARNET_NO_HIC", "1");
+    const bool so_killed  = gm_vk_env_eq(&d->plat, "GARNET_SHADER_OBJECT", "0");
+    const bool db_killed  = gm_vk_env_eq(&d->plat, "GARNET_DESC_BUFFER", "0");
+    const bool hic_want   = !is_ws && d->bar.full_bar && !hic_killed;
+    const bool so_want    = !is_ws && !so_killed;
+    const bool db_want    = !is_ws && !db_killed;
     const bool eds3_full_hw_ok = (eds3_avail.extendedDynamicState3PolygonMode != VK_FALSE) &&
                                  (eds3_avail.extendedDynamicState3DepthClampEnable != VK_FALSE) &&
                                  (eds3_avail.extendedDynamicState3ColorBlendEnable != VK_FALSE) &&
@@ -1055,7 +1098,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                                  (eds3_avail.extendedDynamicState3ColorWriteMask != VK_FALSE) &&
                                  (eds3_avail.extendedDynamicState3RasterizationSamples != VK_FALSE) &&
                                  (eds3_avail.extendedDynamicState3SampleMask != VK_FALSE) &&
-                                 (eds3_avail.extendedDynamicState3AlphaToCoverageEnable != VK_FALSE);
+                                 (eds3_avail.extendedDynamicState3AlphaToCoverageEnable != VK_FALSE) &&
+                                 (eds3_avail.extendedDynamicState3AlphaToOneEnable != VK_FALSE) &&
+                                 (eds3_avail.extendedDynamicState3LogicOpEnable != VK_FALSE);
     const char *en_exts[96];
     uint32_t n_exts = 0u;
     bool ext_gpl = false, ext_hic = false, ext_uil = false, ext_dr_lr = false;
@@ -1089,11 +1134,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
             ext_gpl = true;
         }
     }
-    /* Default HIC opt-in (GARNET_HIC=1) until BAR0 host writes invalidate GPU GL2 cleanly. */
     GM_TRY_EXT(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME, ext_hic,
-               gm_vk_env_eq(&d->plat, "GARNET_HIC", "1") &&
-               !gm_vk_env_eq(&d->plat, "GARNET_NO_HIC", "1") &&
-               hic_avail.hostImageCopy != VK_FALSE);
+               hic_want && hic_avail.hostImageCopy != VK_FALSE);
     GM_TRY_EXT(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME, ext_uil,
                uil_optin &&
                uil_avail.unifiedImageLayouts != VK_FALSE);
@@ -1101,9 +1143,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                dr_optin && vk13_avail.dynamicRendering != VK_FALSE &&
                dr_lr_avail.dynamicRenderingLocalRead != VK_FALSE);
     GM_TRY_EXT(VK_EXT_SHADER_OBJECT_EXTENSION_NAME, ext_so,
-               so_optin && so_avail.shaderObject != VK_FALSE);
+               so_want && so_avail.shaderObject != VK_FALSE);
     GM_TRY_EXT(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME, ext_desc_buf,
-               db_optin && desc_buf_avail.descriptorBuffer != VK_FALSE &&
+               db_want && desc_buf_avail.descriptorBuffer != VK_FALSE &&
                vk12_avail.bufferDeviceAddress != VK_FALSE);
 #ifdef VK_KHR_PIPELINE_BINARY_EXTENSION_NAME
     GM_TRY_EXT(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME, ext_pbin,
@@ -1166,7 +1208,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, ext_eds3,
                eds3_avail.extendedDynamicState3PolygonMode != VK_FALSE ||
                eds3_avail.extendedDynamicState3DepthClampEnable != VK_FALSE ||
-               (so_optin && eds3_full_hw_ok));
+               (so_want && eds3_full_hw_ok));
     GM_TRY_EXT(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, ext_bary,
                bary_avail.fragmentShaderBarycentric != VK_FALSE);
     GM_TRY_EXT(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, ext_rob2,
@@ -1273,14 +1315,15 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT,
         .extendedDynamicState3PolygonMode            = ext_eds3 ? eds3_avail.extendedDynamicState3PolygonMode : VK_FALSE,
         .extendedDynamicState3DepthClampEnable       = ext_eds3 ? eds3_avail.extendedDynamicState3DepthClampEnable : VK_FALSE,
-        .extendedDynamicState3ColorBlendEnable       = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3ColorBlendEnable : VK_FALSE,
-        .extendedDynamicState3ColorBlendEquation     = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3ColorBlendEquation : VK_FALSE,
-        .extendedDynamicState3ColorWriteMask         = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3ColorWriteMask : VK_FALSE,
-        .extendedDynamicState3RasterizationSamples   = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3RasterizationSamples : VK_FALSE,
-        .extendedDynamicState3SampleMask             = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3SampleMask : VK_FALSE,
-        .extendedDynamicState3AlphaToCoverageEnable  = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3AlphaToCoverageEnable : VK_FALSE,
-        .extendedDynamicState3AlphaToOneEnable       = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3AlphaToOneEnable : VK_FALSE,
-        .extendedDynamicState3LogicOpEnable          = (ext_eds3 && so_optin) ? eds3_avail.extendedDynamicState3LogicOpEnable : VK_FALSE,
+        .extendedDynamicState3ColorBlendEnable       = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3ColorBlendEnable : VK_FALSE,
+        .extendedDynamicState3ColorBlendEquation     = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3ColorBlendEquation : VK_FALSE,
+        .extendedDynamicState3ColorWriteMask         = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3ColorWriteMask : VK_FALSE,
+        .extendedDynamicState3RasterizationSamples   = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3RasterizationSamples : VK_FALSE,
+        .extendedDynamicState3SampleMask             = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3SampleMask : VK_FALSE,
+        .extendedDynamicState3AlphaToCoverageEnable  = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3AlphaToCoverageEnable : VK_FALSE,
+        .extendedDynamicState3AlphaToOneEnable       = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3AlphaToOneEnable : VK_FALSE,
+        .extendedDynamicState3LogicOpEnable          = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3LogicOpEnable : VK_FALSE,
+        .extendedDynamicState3SampleLocationsEnable  = (ext_eds3 && so_want && ext_sample_loc) ? eds3_avail.extendedDynamicState3SampleLocationsEnable : VK_FALSE,
     };
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR dr_lr_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR,
@@ -1563,6 +1606,25 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
 
     /* Stage 3 (post-vkCreateDevice): resolve all device/queue/cmd procs via GDPA(dev). */
     gm_vk_resolve_device_procs(&d->vk, d->inst, d->dev);
+    if (d->vk.get_device_proc_addr && d->dev != VK_NULL_HANDLE) {
+        PFN_vkGetDeviceProcAddr gdpa = d->vk.get_device_proc_addr;
+        if (!d->cmd_set_depth_bounds_test_enable) {
+            d->cmd_set_depth_bounds_test_enable =
+                (PFN_vkCmdSetDepthBoundsTestEnable)gdpa(d->dev, "vkCmdSetDepthBoundsTestEnable");
+        }
+        if (!d->cmd_set_depth_bounds_test_enable) {
+            d->cmd_set_depth_bounds_test_enable =
+                (PFN_vkCmdSetDepthBoundsTestEnable)gdpa(d->dev, "vkCmdSetDepthBoundsTestEnableEXT");
+        }
+        if (!d->cmd_set_line_width) {
+            d->cmd_set_line_width =
+                (PFN_vkCmdSetLineWidth)gdpa(d->dev, "vkCmdSetLineWidth");
+        }
+        if (!d->cmd_set_sample_locations_enable) {
+            d->cmd_set_sample_locations_enable =
+                (PFN_vkCmdSetSampleLocationsEnableEXT)gdpa(d->dev, "vkCmdSetSampleLocationsEnableEXT");
+        }
+    }
 
     /* Record negotiated feature state strictly from enabled feature bits. */
     d->feats.shader_int64                     = core10_en.shaderInt64 != VK_FALSE;
@@ -1624,9 +1686,11 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->feats.shader_bfloat16_dot_product      = ext_bf16 && bf16_en.shaderBFloat16DotProduct != VK_FALSE;
     d->feats.shader_float8                    = ext_fp8 && (fp8_en.shaderFloat8 != VK_FALSE ||
                                                             fp8_en.shaderFloat8CooperativeMatrix != VK_FALSE);
-    d->feats.extended_dynamic_state3          = ext_eds3 && (so_optin ? eds3_full_hw_ok : (eds3_en.extendedDynamicState3PolygonMode != VK_FALSE || eds3_en.extendedDynamicState3DepthClampEnable != VK_FALSE));
+    d->feats.extended_dynamic_state3          = ext_eds3 && so_want && eds3_full_hw_ok;
     d->feats.eds3_polygon_mode                = ext_eds3 && eds3_en.extendedDynamicState3PolygonMode != VK_FALSE;
     d->feats.eds3_depth_clamp_enable          = ext_eds3 && eds3_en.extendedDynamicState3DepthClampEnable != VK_FALSE;
+    d->feats.eds3_sample_locations_enable     = ext_eds3 && eds3_en.extendedDynamicState3SampleLocationsEnable != VK_FALSE;
+    d->feats.depth_bounds                     = core10_en.depthBounds != VK_FALSE;
     d->feats.fragment_shader_barycentric      = ext_bary && bary_en.fragmentShaderBarycentric != VK_FALSE;
     d->feats.null_descriptor                  = ext_rob2 && rob2_en.nullDescriptor != VK_FALSE;
     d->feats.robust_buffer_access2            = ext_rob2 && rob2_en.robustBufferAccess2 != VK_FALSE;
@@ -1756,37 +1820,6 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         }
     }
 
-    /* Derive Dual-BAR policy via IORegistry callback (or sum of DEVICE_LOCAL memory heaps). */
-    uint64_t bar0_bytes = 0ull, vram_bytes = 0ull;
-    if (d->plat.query_bar0_bytes_fn) {
-        (void)d->plat.query_bar0_bytes_fn(d->plat.ctx, &bar0_bytes, &vram_bytes);
-    }
-    if (vram_bytes == 0ull) {
-        for (uint32_t i = 0u; i < d->mem_props.memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; ++i) {
-            if (d->mem_props.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
-                vram_bytes += d->mem_props.memoryHeaps[i].size;
-            }
-        }
-    }
-    const char *sv_env = gm_vk_env_str(&d->plat, "GARNET_SHARED_VRAM");
-    bool sv_on = false;
-    bool sv_off = false;
-    if (sv_env && sv_env[0] != '\0') {
-        if (strcmp(sv_env, "1") == 0) {
-            sv_on = true;
-        } else if (strcmp(sv_env, "0") == 0) {
-            sv_off = true;
-        } else if (strcmp(sv_env, "auto") != 0) {
-            /* Fail closed on unrecognized non-empty GARNET_SHARED_VRAM values. */
-            sv_off = true;
-        }
-    }
-    d->bar = gm_vk_derive_bar_policy(bar0_bytes, vram_bytes, sv_on);
-    if (sv_off || is_ws) {
-        d->bar.shared_vram_mode = GM_SHARED_VRAM_FORCE_OFF;
-        d->bar.shared_vram_opt_in = false;
-    }
-
     /* Create VkPipelineCache seeded from per-process cache (or read-only WS cold seed). */
     if (d->vk.create_pipeline_cache) {
         uint8_t *seed_blob = NULL;
@@ -1831,4 +1864,89 @@ void gm_vk_device_close(gm_vk_device_t *d) {
     gm_mutex_destroy(&d->compute_q_mu);
     gm_mutex_destroy(&d->queue_mu);
     gm_mutex_destroy(&d->init_mu);
+}
+
+uint64_t gm_vk_note_hic_host_write(gm_vk_device_t *d) {
+    if (!d) return 0ull;
+    return atomic_fetch_add_explicit(&d->hic_host_write_gen, 1ull, memory_order_acq_rel) + 1ull;
+}
+
+bool gm_vk_cmd_emit_hic_gl2_barrier(const gm_vk_device_t *d,
+                                    VkCommandBuffer cmd,
+                                    bool is_compute_queue) {
+    if (!d || !d->ok || cmd == VK_NULL_HANDLE) return false;
+    /* Emit a global memory barrier (image == NULL) with HOST_WRITE | TRANSFER_WRITE so
+     * RADV GFX12 does not elide GL2 invalidation under radv_image_is_l2_coherent() or
+     * radv_gfx12_barrier_can_skip_src_l2_flush(). Keep compute-queue stages strictly
+     * compute/transfer-legal. */
+    if (d->feats.synchronization2 && d->vk.cmd_pipeline_barrier2) {
+        VkMemoryBarrier2 mb2 = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = is_compute_queue
+                ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT)
+                : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .dstAccessMask = is_compute_queue
+                ? (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                   VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT)
+                : (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT),
+        };
+        VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1u,
+            .pMemoryBarriers = &mb2,
+        };
+        d->vk.cmd_pipeline_barrier2(cmd, &dep);
+        return true;
+    }
+    if (d->vk.cmd_pipeline_barrier) {
+        VkMemoryBarrier mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = is_compute_queue
+                ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                   VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT)
+                : (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT),
+        };
+        const VkPipelineStageFlags src_stage =
+            VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        const VkPipelineStageFlags dst_stage = is_compute_queue
+            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+            : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        d->vk.cmd_pipeline_barrier(cmd, src_stage, dst_stage, 0u,
+                                   1u, &mb, 0u, NULL, 0u, NULL);
+        return true;
+    }
+    return false;
+}
+
+bool gm_vk_cmd_sync_hic_host_writes(gm_vk_device_t *d,
+                                    VkCommandBuffer cmd,
+                                    bool is_compute_queue,
+                                    uint64_t *out_synced_gen) {
+    if (out_synced_gen) *out_synced_gen = 0ull;
+    if (!d || !d->ok || cmd == VK_NULL_HANDLE) return false;
+    const uint32_t q_idx = is_compute_queue ? 1u : 0u;
+    const uint64_t write_gen = atomic_load_explicit(&d->hic_host_write_gen, memory_order_acquire);
+    const uint64_t synced_gen = atomic_load_explicit(&d->hic_host_synced_gen[q_idx], memory_order_acquire);
+    if (write_gen == 0ull || write_gen <= synced_gen) return false;
+    if (!gm_vk_cmd_emit_hic_gl2_barrier(d, cmd, is_compute_queue)) return false;
+    if (out_synced_gen) *out_synced_gen = write_gen;
+    return true;
+}
+
+void gm_vk_complete_hic_host_sync(gm_vk_device_t *d,
+                                  bool is_compute_queue,
+                                  uint64_t synced_gen) {
+    if (!d || synced_gen == 0ull) return;
+    const uint32_t q_idx = is_compute_queue ? 1u : 0u;
+    uint64_t cur = atomic_load_explicit(&d->hic_host_synced_gen[q_idx], memory_order_acquire);
+    while (cur < synced_gen) {
+        if (atomic_compare_exchange_weak_explicit(
+                &d->hic_host_synced_gen[q_idx], &cur, synced_gen,
+                memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
 }

@@ -1119,6 +1119,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         _sampleLocEmitted = NO;
         _dynDirty = GARNET_DYN_ALL;
         gm_draw_dirty_on_pass_begin(&_dd);
+        _eds3.dirty_mask = GM_EDS3_DIRTY_ALL;
         return;
     }
 
@@ -1192,6 +1193,10 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     gm_draw_cache_reset(&_dc);
     gm_draw_dirty_on_pass_begin(&_dd);
     rdna4dc_enc_reset_bound(&_encCache.dc);
+    _boundShaderObj = NO;
+    _boundVsSo = VK_NULL_HANDLE;
+    _boundFsSo = VK_NULL_HANDLE;
+    _eds3.dirty_mask = GM_EDS3_DIRTY_ALL;
 }
 
 - (void)rdna4TransitionBoundTexture:(RDNA4Texture *)t {
@@ -1226,17 +1231,18 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     }
     const VkImageLayout curLay = trk->_layout;
     const BOOL unified = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev) ? YES : NO;
+    const BOOL hicDirty = atomic_load_explicit(&trk->_hicHostDirty, memory_order_acquire) ? YES : NO;
 
     /* Avoid splitting an active render pass repeatedly for a texture already
      * transitioned in this pass segment (e.g. ShaderRead|ShaderWrite storage images).
      * Explicit intra-pass ordering comes from memoryBarrierWithScope: / textureBarrier. */
-    if ([_passBoundTexs containsObject:trk] && !needUpload &&
+    if ([_passBoundTexs containsObject:trk] && !needUpload && !hicDirty &&
         (curLay == want || (unified && curLay == VK_IMAGE_LAYOUT_GENERAL))) {
         if (writable) [_passWrittenTexs addObject:trk];
         return;
     }
 
-    const BOOL dirty = trk->_writtenDirty;
+    const BOOL dirty = trk->_writtenDirty || hicDirty;
     if (unified) {
         const gm_layout_use_t nextUse = writable ? GM_LAYOUT_USE_STORAGE : GM_LAYOUT_USE_SHADER_READ;
         if (trk->_layoutTracker.image != trk->_img) {
@@ -2233,6 +2239,10 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         (void)gm_draw_dirty_flush(&_dd, &RDNA4R.coreDev.vk, &ext, cmd);
         _dsStateEmitted = _dd.ds_emitted ? YES : NO;
         _dynDirty = 0u;
+    }
+    if (_boundShaderObj && _hasSamplePos && RDNA4R.coreDev.feats.sample_locations &&
+        RDNA4R.coreDev.cmd_set_sample_locations_enable) {
+        RDNA4R.coreDev.cmd_set_sample_locations_enable(cmd, VK_TRUE);
     }
     if (_hasSamplePos && RDNA4R.sampleLocationsExt && rdna4_vkCmdSetSampleLocationsEXT) {
         const uint32_t samples = _encSamples ?: 1u;

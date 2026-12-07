@@ -43,6 +43,7 @@ typedef struct {
     bool            omit_a8_storage;
     bool            omit_coop_matrix_maint1;
     bool            omit_bf16_dot_product;
+    bool            omit_eds3_sample_locations;
     bool            expose_lazy_mem_type;
     bool            inject_device_lost;
     bool            inject_compile_required;
@@ -56,6 +57,12 @@ typedef struct {
     uint32_t        copy_buf_calls;
     uint32_t        fill_buf_calls;
     uint32_t        barrier_calls;
+    uint32_t        barrier2_calls;
+    VkPipelineStageFlags2 last_barrier2_src_stage;
+    VkAccessFlags2  last_barrier2_src_access;
+    VkPipelineStageFlags2 last_barrier2_dst_stage;
+    VkAccessFlags2  last_barrier2_dst_access;
+    uint32_t        last_barrier2_mem_count;
     uint32_t        draw_calls;
     uint32_t        dispatch_calls;
     uint32_t        dispatch_indirect_calls;
@@ -105,6 +112,14 @@ typedef struct {
     VkVertexInputAttributeDescription2EXT last_so_vtx_attrs[8];
     uint32_t        so_rasterizer_discard_calls;
     uint32_t        so_depth_bias_enable_calls;
+    uint32_t        so_depth_bounds_test_enable_calls;
+    VkBool32        last_so_depth_bounds_test_enable;
+    uint32_t        so_line_width_calls;
+    float           last_so_line_width;
+    uint32_t        so_sample_locations_enable_calls;
+    VkBool32        last_so_sample_locations_enable;
+    uint32_t        so_cull_mode_calls;
+    uint32_t        so_front_face_calls;
     uint32_t        so_alpha_to_one_calls;
     uint32_t        so_logic_op_enable_calls;
     uint32_t        unbind_shaders_calls;
