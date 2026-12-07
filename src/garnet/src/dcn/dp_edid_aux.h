@@ -833,6 +833,7 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 			if (ext[0] > effectiveRev) effectiveRev = ext[0];
 			out->extMaxLinkRate = ext[1];
 			out->extMaxLaneCount = ext[2] & 0x1fu;
+			if ((ext[7] & 0x40u) != 0u) out->msaTimingParIgnore = true;
 		}
 		uint8_t feat = 0u;
 		if (readDpcdBytes(s, 0x2210u, &feat, 1u)) {

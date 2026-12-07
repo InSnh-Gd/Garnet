@@ -77,7 +77,13 @@ bool vrrApply(IOService *fb, VrrRuntimeState &st,
 	if (!out.found || !st.caps.supported) {
 		st.active = false;
 		vrrPacingDisable();
-		strlcpy(st.stateText, "unsupported", sizeof(st.stateText));
+		if (!out.found) {
+			strlcpy(st.stateText, "unsupported (no active output)", sizeof(st.stateText));
+		} else if (out.isDp && !st.caps.dpAdaptiveSyncCapable) {
+			strlcpy(st.stateText, "unsupported (DP sink lacks MSA_TIMING_PAR_IGNORE)", sizeof(st.stateText));
+		} else {
+			strlcpy(st.stateText, "unsupported (no EDID VRR range)", sizeof(st.stateText));
+		}
 		vrrPublishProperties(fb, st);
 		return false;
 	}

@@ -433,12 +433,19 @@ int main() {
 		expect_u("DPCD rev 1.2 skips 0x2214", rdna4aux::readDpcdCaps(io, out.aux, out.hpd, &c12), rdna4aux::kOk);
 		expect(!c12.adaptiveSyncSdpSupported, "DP 1.2 without ext caps -> adaptiveSyncSdpSupported=false");
 
-		// DP 1.2 base rev with extended rev 1.4 in 0x2200 reads 0x2214.
+		// DP 1.2 base rev with extended rev 1.4 in 0x2200 reads 0x2214 and merges 0x2207[6].
 		hw.dpcd00[14] = 0x80u;
 		hw.dpcd2200[0] = 0x14u;
+		hw.dpcd00[7] = 0x00u;
+		hw.dpcd2200[7] = 0x40u;
 		rdna4aux::DpcdCaps cExt14 {};
 		expect_u("DPCD ext rev 1.4 reads 0x2214", rdna4aux::readDpcdCaps(io, out.aux, out.hpd, &cExt14), rdna4aux::kOk);
 		expect(cExt14.adaptiveSyncSdpSupported, "DPCD ext rev 1.4 reads 0x2214[0]=1");
+		expect(cExt14.msaTimingParIgnore, "DPCD ext 0x2207[6]=1 sets msaTimingParIgnore");
+		hw.dpcd2200[7] = 0x00u;
+		rdna4aux::DpcdCaps cNoMsa {};
+		expect_u("DPCD 0x0007[6]=0 & 0x2207[6]=0 succeeds", rdna4aux::readDpcdCaps(io, out.aux, out.hpd, &cNoMsa), rdna4aux::kOk);
+		expect(!cNoMsa.msaTimingParIgnore, "both 0x0007[6] and 0x2207[6] clear -> msaTimingParIgnore=false");
 
 		hw.dpcd00[0] = savedRev;
 		hw.dpcd00[14] = savedExtFlag;
