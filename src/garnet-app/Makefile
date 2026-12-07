@@ -83,6 +83,14 @@ $(APP_BUNDLE): $(CORE_SRCS) $(APP_SRCS) $(CLI_BIN) Resources/Info.plist | $(BUIL
 				|| { echo "Missing CA signing file: $(GARNET_SIGN_CA_DIR)/$$f" >&2; exit 1; }; \
 		done; \
 		command -v "$(RCODESIGN)" >/dev/null 2>&1 || { echo "Required tool not found: $(RCODESIGN)" >&2; exit 1; }; \
+		if [ -d "$(APP_BUNDLE)/Contents/PlugIns/GarnetVideoDecoder.appex" ]; then \
+			if ! codesign --verify --deep --strict "$(APP_BUNDLE)/Contents/PlugIns/GarnetVideoDecoder.appex" >/dev/null 2>&1 \
+				|| codesign -dvv "$(APP_BUNDLE)/Contents/PlugIns/GarnetVideoDecoder.appex" 2>&1 | grep -q 'Signature=adhoc'; then \
+				bash ../../tools/rdna4/sign-with-anchor.sh \
+					--entitlements ../garnet-media-ext/GarnetVideoDecoder.entitlements \
+					"$(GARNET_SIGN_CA_DIR)" "$(APP_BUNDLE)/Contents/PlugIns/GarnetVideoDecoder.appex"; \
+			fi; \
+		fi; \
 		tmp="$$(mktemp -d "$${TMPDIR:-/tmp}/garnet-app-sign.XXXXXXXX")"; \
 		trap 'rm -rf "$$tmp"' EXIT; \
 		"$(RCODESIGN)" sign --shallow -C /dev/null --timestamp-url none \
@@ -95,12 +103,30 @@ $(APP_BUNDLE): $(CORE_SRCS) $(APP_SRCS) $(CLI_BIN) Resources/Info.plist | $(BUIL
 			|| { echo "Missing bundle seal: $(APP_BUNDLE)" >&2; exit 1; }; \
 		"$(RCODESIGN)" verify "$$tmp/Garnet.app/Contents/MacOS/Garnet" >/dev/null; \
 		"$(RCODESIGN)" verify "$$tmp/Garnet.app/Contents/Resources/garnetctl" >/dev/null; \
+		if [ -d "$$tmp/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex" ]; then \
+			"$(RCODESIGN)" verify "$$tmp/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex/Contents/MacOS/GarnetVideoDec" >/dev/null; \
+			if [ -f "$$tmp/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex/Contents/Resources/libvulkan_radeon.dylib" ]; then \
+				"$(RCODESIGN)" verify "$$tmp/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex/Contents/Resources/libvulkan_radeon.dylib" >/dev/null; \
+			fi; \
+		fi; \
 		rm -rf "$(APP_BUNDLE)"; \
 		mv "$$tmp/Garnet.app" "$(APP_BUNDLE)"; \
 	else \
 		codesign --force --sign "$(SIGN_IDENTITY)" "$(APP_BUNDLE)"; \
 	fi
 	codesign --verify --deep --strict "$(APP_BUNDLE)"
+	set -eu; \
+	if [ -d "$(APP_BUNDLE)/Contents/PlugIns/GarnetVideoDecoder.appex" ]; then \
+		ent="$$(codesign -d --entitlements :- "$(APP_BUNDLE)/Contents/PlugIns/GarnetVideoDecoder.appex" 2>/dev/null)"; \
+		printf '%s\n' "$$ent" | grep -q 'com.apple.security.app-sandbox' \
+			|| { echo "Embedded GarnetVideoDecoder.appex missing app-sandbox entitlement" >&2; exit 1; }; \
+		printf '%s\n' "$$ent" | grep -q 'com.apple.developer.mediaextension.videodecoder' \
+			|| { echo "Embedded GarnetVideoDecoder.appex missing mediaextension.videodecoder entitlement" >&2; exit 1; }; \
+		if [ -n "$(GARNET_SIGN_CA_DIR)" ] && codesign -dvv "$(APP_BUNDLE)/Contents/PlugIns/GarnetVideoDecoder.appex" 2>&1 | grep -q 'Signature=adhoc'; then \
+			echo "Embedded GarnetVideoDecoder.appex remained ad-hoc signed despite GARNET_SIGN_CA_DIR" >&2; \
+			exit 1; \
+		fi; \
+	fi
 
 clean:
 	rm -rf $(BUILD)

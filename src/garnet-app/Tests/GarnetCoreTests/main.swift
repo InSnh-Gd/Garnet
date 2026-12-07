@@ -732,6 +732,11 @@ struct GarnetCoreTestsRunner {
         var nvramDeleteNoop = false
         var pluginkitStdout = ""
         var pluginkitByIdStdout = ""
+        var lsregisterExitCode: Int32 = 0
+        var pluginkitAddExitCode: Int32 = 0
+        var pluginkitUseExitCode: Int32 = 0
+        var pluginkitStdoutAfterRegister: String?
+        var pluginkitStdoutAfterUse: String?
         var sqliteElectionStdout = ""
         var sqliteLegacyElectionStdout = ""
         var sqliteElectionByPath: [String: String] = [:]
@@ -883,7 +888,25 @@ struct GarnetCoreTestsRunner {
             if executable == "/usr/bin/log" {
                 return CommandResult(exitCode: 0, stdout: "2026-11-23 Garnet: init ok for /Users/\(NSUserName())\n", stderr: "")
             }
+            if executable == GarnetPaths.lsregisterPath {
+                if lsregisterExitCode == 0, let after = pluginkitStdoutAfterRegister {
+                    pluginkitStdout = after
+                }
+                return CommandResult(exitCode: lsregisterExitCode, stdout: "", stderr: "")
+            }
             if executable == "/usr/bin/pluginkit" {
+                if arguments.first == "-a" {
+                    if pluginkitAddExitCode == 0, let after = pluginkitStdoutAfterRegister {
+                        pluginkitStdout = after
+                    }
+                    return CommandResult(exitCode: pluginkitAddExitCode, stdout: "", stderr: "")
+                }
+                if arguments.first == "-e" {
+                    if pluginkitUseExitCode == 0, let after = pluginkitStdoutAfterUse {
+                        pluginkitStdout = after
+                    }
+                    return CommandResult(exitCode: pluginkitUseExitCode, stdout: "", stderr: "")
+                }
                 let out = arguments.contains("-i") ? pluginkitByIdStdout : pluginkitStdout
                 return CommandResult(exitCode: 0, stdout: out, stderr: "")
             }
@@ -3499,6 +3522,84 @@ struct GarnetCoreTestsRunner {
         check("MediaExtensionStatus decodes legacy JSON without explicitlyDisabled",
               decodedLegacy.embedded && decodedLegacy.registered && !decodedLegacy.enabled
               && !decodedLegacy.explicitlyDisabled && decodedLegacy.state == .registeredNotEnabled)
+
+        // 15. Proactive LaunchServices / PlugInKit MediaExtension registration helper.
+        // 15a. Embedded & unregistered -> calls lsregister -f, pluginkit -a, and best-effort pluginkit -e use; non-fatal under SIP.
+        let regAppURL = diagSysRoot.appendingPathComponent("Applications/Garnet.app")
+        diagMock.calls.removeAll()
+        diagMock.pluginkitStdout = ""
+        diagMock.pluginkitByIdStdout = ""
+        diagMock.sqliteElectionStdout = ""
+        diagMock.sqliteLegacyElectionStdout = ""
+        diagMock.lsregisterExitCode = 0
+        diagMock.pluginkitAddExitCode = 0
+        diagMock.pluginkitUseExitCode = 1
+        diagMock.pluginkitStdoutAfterRegister = "     org.garnet.app.videodecoder(0.2.5)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        diagMock.pluginkitStdoutAfterUse = nil
+        let sipReg = DiagnosticsManager.registerMediaExtension(
+            env: lsEnv,
+            forceRegister: false,
+            attemptEnable: true,
+            overrideExplicitDisable: false
+        )
+        check("registerMediaExtension registers unregistered appex with lsregister -f and pluginkit -a and stays non-fatal when SIP blocks pluginkit -e use",
+              sipReg.attempted
+              && sipReg.lsregisterSucceeded
+              && sipReg.pluginkitAddSucceeded
+              && sipReg.pluginkitUseAttempted
+              && !sipReg.pluginkitUseSucceeded
+              && sipReg.appBundlePath == regAppURL.path
+              && sipReg.status.registered
+              && !sipReg.status.enabled
+              && sipReg.status.state == .registeredNotEnabled
+              && !sipReg.message.contains("`")
+              && diagMock.calls.contains(where: { $0.exe == GarnetPaths.lsregisterPath && $0.args == ["-f", regAppURL.path] })
+              && diagMock.calls.contains(where: { $0.exe == "/usr/bin/pluginkit" && $0.args == ["-a", extDir.path] })
+              && diagMock.calls.contains(where: { $0.exe == "/usr/bin/pluginkit" && $0.args == ["-e", "use", "-i", GarnetPaths.mediaExtensionBundleID] }))
+
+        // 15b. Already registered with forceRegister=false -> skips redundant lsregister/pluginkit spawns.
+        diagMock.calls.removeAll()
+        let skipReg = DiagnosticsManager.registerMediaExtension(
+            env: lsEnv,
+            forceRegister: false,
+            attemptEnable: true,
+            overrideExplicitDisable: false
+        )
+        check("registerMediaExtension skips redundant spawns when already registered and forceRegister is false",
+              !skipReg.attempted
+              && !diagMock.calls.contains(where: { $0.exe == GarnetPaths.lsregisterPath })
+              && !diagMock.calls.contains(where: { $0.exe == "/usr/bin/pluginkit" && ($0.args.first == "-a" || $0.args.first == "-e") }))
+
+        // 15c. Explicitly disabled extension respects user choice unless overrideExplicitDisable=true.
+        diagMock.calls.removeAll()
+        diagMock.pluginkitStdout = "-    org.garnet.app.videodecoder(0.2.5)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        diagMock.pluginkitUseExitCode = 0
+        diagMock.pluginkitStdoutAfterRegister = nil
+        diagMock.pluginkitStdoutAfterUse = "+    org.garnet.app.videodecoder(0.2.5)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        let keepDisabledReg = DiagnosticsManager.registerMediaExtension(
+            env: lsEnv,
+            forceRegister: true,
+            attemptEnable: true,
+            overrideExplicitDisable: false
+        )
+        check("registerMediaExtension refreshes registration without overriding explicit user disable",
+              keepDisabledReg.attempted
+              && !keepDisabledReg.pluginkitUseAttempted
+              && keepDisabledReg.status.state == .disabled)
+
+        let overrideDisabledReg = DiagnosticsManager.registerMediaExtension(
+            env: lsEnv,
+            forceRegister: true,
+            attemptEnable: true,
+            overrideExplicitDisable: true
+        )
+        check("registerMediaExtension attempts pluginkit -e use when user explicitly triggers override",
+              overrideDisabledReg.attempted
+              && overrideDisabledReg.pluginkitUseAttempted
+              && overrideDisabledReg.pluginkitUseSucceeded
+              && overrideDisabledReg.status.enabled)
+        diagMock.pluginkitStdoutAfterRegister = nil
+        diagMock.pluginkitStdoutAfterUse = nil
     }
 
     static func runOptionalRealKCChecks() throws {

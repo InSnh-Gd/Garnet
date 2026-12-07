@@ -208,6 +208,10 @@ final class GarnetAppModel: ObservableObject {
     @Published var runtimeStatus: RuntimeStatusReport?
     @Published var videoSelfcheckReport: HardwareVideoSelfcheckReport?
     @Published var isRunningVideoSelfcheck: Bool = false
+    @Published var mediaExtensionActionMessage: String = ""
+    @Published var mediaExtensionActionFailed: Bool = false
+    @Published var isRegisteringMediaExtension: Bool = false
+    @Published var showPostInstallMediaExtCard: Bool = false
     @Published var denylistEntries: [DenylistEntry] = []
     @Published var appProfiles: [AppPerformanceProfile] = []
     @Published var appProfileMessage: String = ""
@@ -340,7 +344,7 @@ final class GarnetAppModel: ObservableObject {
         let pURL = payloadURL
         let installMode = selectedInstallMode
         Task { [weak self] in
-            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
+            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, meReg: MediaExtensionRegistrationResult, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
                 var vInfo: VerifiedPayloadInfo?
                 var pErr: String?
                 var pf: PreflightReport?
@@ -354,6 +358,12 @@ final class GarnetAppModel: ObservableObject {
                 } else {
                     pErr = "Embedded driver payload not found in application bundle."
                 }
+                let meReg = DiagnosticsManager.registerMediaExtension(
+                    env: currentEnv,
+                    forceRegister: false,
+                    attemptEnable: true,
+                    overrideExplicitDisable: false
+                )
                 let st = DiagnosticsManager.collectStatus(env: currentEnv)
                 let dl = (try? DenylistManager.load(env: currentEnv)) ?? []
                 let ap = (try? AppColdCacheConfig.load()) ?? []
@@ -361,7 +371,7 @@ final class GarnetAppModel: ObservableObject {
                 let gl = OpenGLRoutingManager.collectStatus(env: currentEnv)
                 let fxc = (try? FXPluginManager.loadFXConfig()) ?? FXConfig()
                 let fxp = FXPluginManager.listInstalledPlugins(runner: currentEnv.runner)
-                return (vInfo, pErr, pf, st, dl, ap, vk, gl, fxc, fxp)
+                return (vInfo, pErr, pf, meReg, st, dl, ap, vk, gl, fxc, fxp)
             }.value
 
             guard let self else { return }
@@ -369,6 +379,13 @@ final class GarnetAppModel: ObservableObject {
             self.payloadError = snap.pErr
             self.preflight = snap.pf
             self.runtimeStatus = snap.st
+            if snap.meReg.attempted {
+                self.appendLog("MediaExtension: \(snap.meReg.message)")
+            }
+            if snap.st.mediaExtension.enabled && self.mediaExtensionActionFailed {
+                self.mediaExtensionActionFailed = false
+                self.mediaExtensionActionMessage = ""
+            }
             self.videoSelfcheckReport = nil
             self.denylistEntries = snap.dl
             self.appProfiles = snap.ap
@@ -534,7 +551,67 @@ final class GarnetAppModel: ObservableObject {
         args.append(installVulkanICD ? "--with-vulkan" : "--without-vulkan")
         if needsNavi48Ack { args.append("--experimental-navi48") }
         if dryRun { args.append("--dry-run") }
-        runCLI(args: args, requiresAdmin: !dryRun, title: dryRun ? "Install Dry-Run" : "Install / Upgrade Driver")
+        if dryRun {
+            runCLI(args: args, requiresAdmin: false, title: "Install Dry-Run")
+        } else {
+            runCLI(args: args, requiresAdmin: true, title: "Install / Upgrade Driver") { [weak self] in
+                self?.handlePostInstallMediaExtension()
+            }
+        }
+    }
+
+    func openMediaExtensionSettings() {
+        if let url = URL(string: GarnetPaths.mediaExtensionSettingsURL) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func registerMediaExtension() {
+        guard !isRegisteringMediaExtension else { return }
+        isRegisteringMediaExtension = true
+        mediaExtensionActionFailed = false
+        mediaExtensionActionMessage = "Registering Garnet Video Decoder with macOS..."
+        let currentEnv = env
+        Task { [weak self] in
+            let reg = await Task.detached {
+                DiagnosticsManager.registerMediaExtension(
+                    env: currentEnv,
+                    forceRegister: true,
+                    attemptEnable: true,
+                    overrideExplicitDisable: true
+                )
+            }.value
+            guard let self else { return }
+            self.isRegisteringMediaExtension = false
+            self.mediaExtensionActionFailed = !reg.status.enabled
+            self.mediaExtensionActionMessage = reg.message
+            self.appendLog("MediaExtension: \(reg.message)")
+            self.refreshAll()
+        }
+    }
+
+    private func handlePostInstallMediaExtension() {
+        let currentEnv = env
+        isRegisteringMediaExtension = true
+        Task { [weak self] in
+            let reg = await Task.detached {
+                DiagnosticsManager.registerMediaExtension(
+                    env: currentEnv,
+                    forceRegister: true,
+                    attemptEnable: true,
+                    overrideExplicitDisable: false
+                )
+            }.value
+            guard let self else { return }
+            self.isRegisteringMediaExtension = false
+            if reg.status.embedded {
+                self.showPostInstallMediaExtCard = true
+                self.mediaExtensionActionFailed = !reg.status.enabled
+                self.mediaExtensionActionMessage = reg.message
+                self.appendLog("MediaExtension: \(reg.message)")
+            }
+            self.refreshAll()
+        }
     }
 
     func runUninstall(dryRun: Bool) {
@@ -1382,7 +1459,12 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
-    private func runCLI(args: [String], requiresAdmin: Bool, title: String) {
+    private func runCLI(
+        args: [String],
+        requiresAdmin: Bool,
+        title: String,
+        onSuccess: (@MainActor () -> Void)? = nil
+    ) {
         guard let cliURL = Self.locateBundledCLI() else {
             appendLog("ERROR [\(title)]: Bundled garnetctl executable not found.")
             return
@@ -1411,7 +1493,11 @@ final class GarnetAppModel: ObservableObject {
                 self.appendLog("stderr: \(res.stderr.trimmingCharacters(in: .newlines))")
             }
             self.appendLog("\(title) exited with code \(res.exitCode).")
-            self.refreshAll()
+            if res.exitCode == 0, let onSuccess {
+                onSuccess()
+            } else {
+                self.refreshAll()
+            }
         }
     }
 

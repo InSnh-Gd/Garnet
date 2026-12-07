@@ -464,6 +464,84 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         self.assertIn("build-all label self-check passed", res.stdout)
         self.assertIn("build-all va-gva policy self-check passed", res.stdout)
+        self.assertIn("build-all media-ext policy self-check passed", res.stdout)
+
+    def test_anchor_signs_media_ext_appex_with_entitlements(self):
+        appex = self.root / "GarnetVideoDecoder.appex"
+        exe = appex / "Contents/MacOS/GarnetVideoDec"
+        radv = appex / "Contents/Resources/libvulkan_radeon.dylib"
+        exe.parent.mkdir(parents=True)
+        radv.parent.mkdir(parents=True)
+        exe.write_bytes(b"candidate media-ext")
+        radv.write_bytes(b"candidate radv")
+        ent = self.root / "GarnetVideoDecoder.entitlements"
+        ent.write_text(
+            "<plist><dict><key>com.apple.security.app-sandbox</key><true/>"
+            "<key>com.apple.developer.mediaextension.videodecoder</key><true/></dict></plist>\n",
+            encoding="utf-8",
+        )
+        for name in ("leaf.key.pem", "leaf.cert.pem", "intermediate.cert.pem", "root.cert.pem"):
+            (self.root / name).touch()
+        sign_log = self.root / "sign-log.txt"
+        signer = self.root / "signer-appex"
+        signer.write_text(
+            '#!/usr/bin/env bash\n'
+            'set -euo pipefail\n'
+            f'log_file="{sign_log}"\n'
+            'if [[ $1 == sign ]]; then\n'
+            '    has_ent=0\n'
+            '    for arg in "$@"; do [[ $arg == --entitlements-xml-file ]] && has_ent=1; done\n'
+            '    source=${@: -2:1}\n'
+            '    dest=${@: -1}\n'
+            '    printf "%s|ent=%s\\n" "$(basename "$source")" "$has_ent" >> "$log_file"\n'
+            '    if [[ -d $source ]]; then\n'
+            '        [[ $has_ent == 1 ]]\n'
+            '        [[ $(cat "$source/Contents/Resources/libvulkan_radeon.dylib") == signed ]]\n'
+            '        cp -R "$source" "$dest"\n'
+            '        mkdir -p "$dest/Contents/_CodeSignature"\n'
+            '        printf seal > "$dest/Contents/_CodeSignature/CodeResources"\n'
+            '        printf signed-ent > "$dest/Contents/MacOS/GarnetVideoDec"\n'
+            '    else\n'
+            '        [[ $has_ent == 0 ]]\n'
+            '        printf signed > "$dest"\n'
+            '    fi\n'
+            'else\n'
+            '    [[ $1 == verify && -f $2 ]]\n'
+            '    [[ $(cat "$2") == signed || $(cat "$2") == signed-ent ]]\n'
+            'fi\n'
+        )
+        signer.chmod(0o755)
+        stub_bin = self.root / "stub-bin-appex"
+        stub_bin.mkdir(exist_ok=True)
+        codesign_stub = stub_bin / "codesign"
+        codesign_stub.write_text(
+            '#!/usr/bin/env bash\n'
+            'set -euo pipefail\n'
+            '[[ $1 == --verify && -s "${@: -1}/Contents/_CodeSignature/CodeResources" ]]\n'
+        )
+        codesign_stub.chmod(0o755)
+        command = [
+            "bash",
+            str(SCRIPT_DIR / "sign-with-anchor.sh"),
+            "--entitlements",
+            str(ent),
+            str(self.root),
+            str(appex),
+        ]
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+            "RCODESIGN": str(signer),
+            "TMPDIR": str(self.root),
+        }
+        result = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(radv.read_bytes(), b"signed")
+        self.assertEqual(exe.read_bytes(), b"signed-ent")
+        self.assertEqual(
+            sign_log.read_text(encoding="utf-8").splitlines(),
+            ["libvulkan_radeon.dylib|ent=0", "GarnetVideoDecoder.appex|ent=1"],
+        )
 
     def test_anchor_signs_thin_vadriver_bundle_without_inner_dylibs(self):
         bundle = self.root / "GarnetVADriver.bundle"

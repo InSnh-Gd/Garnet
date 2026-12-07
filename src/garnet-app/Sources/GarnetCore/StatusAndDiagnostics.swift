@@ -283,11 +283,11 @@ public struct MediaExtensionStatus: Codable, Equatable, Sendable {
         case .enabled, .notEmbedded:
             return nil
         case .disabled:
-            return "Garnet Video Decoder is disabled in macOS Login Items & Extensions, so VideoToolbox AV1/VP9 hardware decode is unavailable. Open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
+            return "Garnet Video Decoder is disabled in macOS Login Items & Extensions, so VideoToolbox AV1/VP9 hardware decode is unavailable. macOS requires explicit approval under SIP: open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
         case .registeredNotEnabled:
-            return "Garnet Video Decoder is registered but not yet enabled, so VideoToolbox AV1/VP9 hardware decode is unavailable. Open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
+            return "macOS keeps third-party MediaExtensions off by default under SIP until approved once. Open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on for system-wide AV1/VP9 hardware decode."
         case .embeddedNotRegistered:
-            return "Garnet Video Decoder is embedded in Garnet.app but not yet registered with macOS. Launch /Applications/Garnet.app once, then open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
+            return "Garnet Video Decoder is embedded in Garnet.app but not yet registered with macOS. Copy Garnet.app into /Applications and open it once, then open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
         }
     }
 
@@ -341,6 +341,37 @@ public struct MediaExtensionStatus: Codable, Equatable, Sendable {
     /// overrides the legacy `pluginkit` `+` prefix (macOS 26 ExtensionKit omits `+`).
     public static func resolveEnabled(pluginkitEnabled: Bool, electionEnabled: Bool?) -> Bool {
         electionEnabled ?? pluginkitEnabled
+    }
+}
+
+public struct MediaExtensionRegistrationResult: Codable, Equatable, Sendable {
+    public let attempted: Bool
+    public let lsregisterSucceeded: Bool
+    public let pluginkitAddSucceeded: Bool
+    public let pluginkitUseAttempted: Bool
+    public let pluginkitUseSucceeded: Bool
+    public let appBundlePath: String?
+    public let status: MediaExtensionStatus
+    public let message: String
+
+    public init(
+        attempted: Bool,
+        lsregisterSucceeded: Bool,
+        pluginkitAddSucceeded: Bool,
+        pluginkitUseAttempted: Bool,
+        pluginkitUseSucceeded: Bool,
+        appBundlePath: String?,
+        status: MediaExtensionStatus,
+        message: String
+    ) {
+        self.attempted = attempted
+        self.lsregisterSucceeded = lsregisterSucceeded
+        self.pluginkitAddSucceeded = pluginkitAddSucceeded
+        self.pluginkitUseAttempted = pluginkitUseAttempted
+        self.pluginkitUseSucceeded = pluginkitUseSucceeded
+        self.appBundlePath = appBundlePath
+        self.status = status
+        self.message = message
     }
 }
 
@@ -644,31 +675,94 @@ public enum DiagnosticsManager {
         )
     }
 
-    public static func collectMediaExtensionStatus(
+    private static func resolveEmbeddedMediaExtension(
         env: HostEnvironment,
         appBundleURL: URL? = nil
-    ) -> MediaExtensionStatus {
+    ) -> (appURL: URL, appexURL: URL)? {
         var candidateAppBundles: [URL] = []
         if let explicitApp = appBundleURL {
             candidateAppBundles.append(explicitApp)
         } else if env.sysRoot.path == "/" {
-            candidateAppBundles.append(Bundle.main.bundleURL)
+            let mainBundleURL = Bundle.main.bundleURL
+            if mainBundleURL.pathExtension == "app" {
+                candidateAppBundles.append(mainBundleURL)
+            } else if let arg0 = CommandLine.arguments.first, !arg0.isEmpty {
+                var cur = URL(fileURLWithPath: arg0)
+                    .standardizedFileURL
+                    .resolvingSymlinksInPath()
+                    .deletingLastPathComponent()
+                while cur.path != "/" && !cur.path.isEmpty {
+                    if cur.pathExtension == "app" {
+                        candidateAppBundles.append(cur)
+                        break
+                    }
+                    let parent = cur.deletingLastPathComponent()
+                    if parent.path == cur.path { break }
+                    cur = parent
+                }
+            }
         }
-        candidateAppBundles.append(env.url(forSystemPath: GarnetPaths.appInstallPath))
+        let installedAppURL = env.url(forSystemPath: GarnetPaths.appInstallPath)
+        if !candidateAppBundles.contains(where: { $0.standardizedFileURL.path == installedAppURL.standardizedFileURL.path }) {
+            candidateAppBundles.append(installedAppURL)
+        }
 
-        var embeddedMediaExtPath: String?
         for appURL in candidateAppBundles {
+            var appStat = stat()
+            guard lstat(appURL.path, &appStat) == 0,
+                  (appStat.st_mode & S_IFMT) == S_IFDIR else {
+                continue
+            }
             let extURL = appURL.appendingPathComponent(GarnetPaths.mediaExtensionBundleRelPath)
             var extStat = stat()
             if lstat(extURL.path, &extStat) == 0 && (extStat.st_mode & S_IFMT) == S_IFDIR {
-                embeddedMediaExtPath = extURL.path
-                break
+                return (appURL, extURL)
             }
         }
-        let pkOut = env.runner.run("/usr/bin/pluginkit", ["-m", "-p", GarnetPaths.mediaExtensionPointID, "-v"]).stdout
+        return nil
+    }
+
+    private static func runUserSessionTool(
+        _ executable: String,
+        arguments: [String],
+        env: HostEnvironment,
+        allowDirectFallbackWhenRoot: Bool
+    ) -> CommandResult {
+        if env.sysRoot.path == "/" && env.effectiveUID == 0 {
+            if let guiUID = VulkanRoutingManager.activeConsoleUID(env: env) {
+                let res = env.runner.run(
+                    "/bin/launchctl",
+                    ["asuser", "\(guiUID)", "/usr/bin/sudo", "-n", "-u", "#\(guiUID)", "--", executable] + arguments
+                )
+                if res.exitCode == 0 || !allowDirectFallbackWhenRoot {
+                    return res
+                }
+            } else if !allowDirectFallbackWhenRoot {
+                return CommandResult(exitCode: 1, stdout: "", stderr: "no active GUI user session")
+            }
+        }
+        return env.runner.run(executable, arguments)
+    }
+
+    public static func collectMediaExtensionStatus(
+        env: HostEnvironment,
+        appBundleURL: URL? = nil
+    ) -> MediaExtensionStatus {
+        let embedded = resolveEmbeddedMediaExtension(env: env, appBundleURL: appBundleURL)
+        let pkOut = runUserSessionTool(
+            "/usr/bin/pluginkit",
+            arguments: ["-m", "-p", GarnetPaths.mediaExtensionPointID, "-v"],
+            env: env,
+            allowDirectFallbackWhenRoot: true
+        ).stdout
         var pkParsed = MediaExtensionStatus.parsePluginkitDetails(pkOut)
         if !pkParsed.registered {
-            let pkByIdOut = env.runner.run("/usr/bin/pluginkit", ["-m", "-v", "-i", GarnetPaths.mediaExtensionBundleID]).stdout
+            let pkByIdOut = runUserSessionTool(
+                "/usr/bin/pluginkit",
+                arguments: ["-m", "-v", "-i", GarnetPaths.mediaExtensionBundleID],
+                env: env,
+                allowDirectFallbackWhenRoot: true
+            ).stdout
             pkParsed = MediaExtensionStatus.parsePluginkitDetails(pkByIdOut)
         }
         let electionEnabled = pkParsed.registered ? readLaunchServicesMediaExtensionElection(env: env) : nil
@@ -678,11 +772,114 @@ public enum DiagnosticsManager {
         let mediaExtDisabled = pkParsed.registered && !mediaExtEnabled
             && (electionEnabled == false || pkParsed.explicitlyDisabled)
         return MediaExtensionStatus(
-            embedded: embeddedMediaExtPath != nil,
+            embedded: embedded != nil,
             registered: pkParsed.registered,
             enabled: mediaExtEnabled,
             explicitlyDisabled: mediaExtDisabled,
-            bundlePath: embeddedMediaExtPath
+            bundlePath: embedded?.appexURL.path
+        )
+    }
+
+    /// Registers an embedded GarnetVideoDecoder.appex with LaunchServices and PlugInKit
+    /// (and optionally attempts best-effort activation via pluginkit -e use), then re-queries status.
+    /// Non-fatal under macOS 26 SIP where System Settings GUI approval is required.
+    public static func registerMediaExtension(
+        env: HostEnvironment,
+        appBundleURL: URL? = nil,
+        forceRegister: Bool = false,
+        attemptEnable: Bool = false,
+        overrideExplicitDisable: Bool = false
+    ) -> MediaExtensionRegistrationResult {
+        let before = collectMediaExtensionStatus(env: env, appBundleURL: appBundleURL)
+        guard let embedded = resolveEmbeddedMediaExtension(env: env, appBundleURL: appBundleURL) else {
+            return MediaExtensionRegistrationResult(
+                attempted: false,
+                lsregisterSucceeded: false,
+                pluginkitAddSucceeded: false,
+                pluginkitUseAttempted: false,
+                pluginkitUseSucceeded: false,
+                appBundlePath: nil,
+                status: before,
+                message: "GarnetVideoDecoder.appex is not embedded in Garnet.app."
+            )
+        }
+
+        if before.enabled && !forceRegister {
+            return MediaExtensionRegistrationResult(
+                attempted: false,
+                lsregisterSucceeded: false,
+                pluginkitAddSucceeded: false,
+                pluginkitUseAttempted: false,
+                pluginkitUseSucceeded: false,
+                appBundlePath: embedded.appURL.path,
+                status: before,
+                message: "Garnet Video Decoder is registered and enabled for system-wide AV1/VP9 hardware decode."
+            )
+        }
+
+        if before.registered && !forceRegister {
+            return MediaExtensionRegistrationResult(
+                attempted: false,
+                lsregisterSucceeded: false,
+                pluginkitAddSucceeded: false,
+                pluginkitUseAttempted: false,
+                pluginkitUseSucceeded: false,
+                appBundlePath: embedded.appURL.path,
+                status: before,
+                message: before.actionGuidance ?? before.summary
+            )
+        }
+
+        let lsRes = runUserSessionTool(
+            GarnetPaths.lsregisterPath,
+            arguments: ["-f", embedded.appURL.path],
+            env: env,
+            allowDirectFallbackWhenRoot: false
+        )
+        let pkAddRes = runUserSessionTool(
+            "/usr/bin/pluginkit",
+            arguments: ["-a", embedded.appexURL.path],
+            env: env,
+            allowDirectFallbackWhenRoot: false
+        )
+
+        var pkUseAttempted = false
+        var pkUseSucceeded = false
+        if attemptEnable && !before.enabled && (!before.explicitlyDisabled || overrideExplicitDisable) {
+            pkUseAttempted = true
+            let pkUseRes = runUserSessionTool(
+                "/usr/bin/pluginkit",
+                arguments: ["-e", "use", "-i", GarnetPaths.mediaExtensionBundleID],
+                env: env,
+                allowDirectFallbackWhenRoot: false
+            )
+            pkUseSucceeded = (pkUseRes.exitCode == 0)
+        }
+
+        let after = collectMediaExtensionStatus(env: env, appBundleURL: appBundleURL)
+        let message: String
+        switch after.state {
+        case .enabled:
+            message = "Garnet Video Decoder is registered and enabled for system-wide AV1/VP9 hardware decode."
+        case .disabled:
+            message = "Garnet Video Decoder is registered, but disabled in macOS settings. Open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
+        case .registeredNotEnabled:
+            message = "Registered Garnet Video Decoder with macOS. macOS requires a one-time toggle under SIP: open \(GarnetPaths.mediaExtensionSettingsPath) and enable Garnet Video Decoder."
+        case .embeddedNotRegistered:
+            message = "Attempted to register \(embedded.appURL.path) with LaunchServices, but macOS has not listed Garnet Video Decoder yet. Move Garnet.app into /Applications, open it once, then check \(GarnetPaths.mediaExtensionSettingsPath)."
+        case .notEmbedded:
+            message = "GarnetVideoDecoder.appex is not embedded in Garnet.app."
+        }
+
+        return MediaExtensionRegistrationResult(
+            attempted: true,
+            lsregisterSucceeded: lsRes.exitCode == 0,
+            pluginkitAddSucceeded: pkAddRes.exitCode == 0,
+            pluginkitUseAttempted: pkUseAttempted,
+            pluginkitUseSucceeded: pkUseSucceeded,
+            appBundlePath: embedded.appURL.path,
+            status: after,
+            message: message
         )
     }
 

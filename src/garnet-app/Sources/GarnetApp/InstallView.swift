@@ -15,6 +15,13 @@ struct InstallView: View {
             Divider()
 
             Form {
+                if let me = model.runtimeStatus?.mediaExtension,
+                   me.needsUserAction || (model.showPostInstallMediaExtCard && me.embedded) {
+                    Section("AV1 / VP9 Hardware Decode (MediaExtension)") {
+                        MediaExtensionGuidanceCard(model: model, status: me)
+                    }
+                }
+
                 Section("Preflight") {
                     if let err = model.payloadError {
                         Label(err, systemImage: "xmark.octagon.fill")
@@ -288,5 +295,94 @@ struct InstallView: View {
         case "WARN": return .orange
         default: return .red
         }
+    }
+}
+
+struct MediaExtensionGuidanceCard: View {
+    @ObservedObject var model: GarnetAppModel
+    let status: MediaExtensionStatus
+
+    var body: some View {
+        let isEnabled = status.enabled
+        let accent: Color = isEnabled ? .green : .orange
+
+        VStack(alignment: .leading, spacing: 6) {
+            Label(titleText, systemImage: isEnabled ? "checkmark.circle.fill" : "film.stack")
+                .font(.caption).bold()
+                .foregroundColor(accent)
+
+            Text(detailText)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+
+            if let path = status.bundlePath, !path.hasPrefix("/Applications/") {
+                Text("Tip: Copy Garnet.app into /Applications so AV1/VP9 hardware decode stays available after ejecting the installer disk image.")
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+            }
+
+            if !isEnabled {
+                HStack(spacing: 10) {
+                    Button {
+                        model.openMediaExtensionSettings()
+                    } label: {
+                        Label("Open Login Items & Extensions…", systemImage: "gearshape")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button {
+                        model.registerMediaExtension()
+                    } label: {
+                        Label("Register Extension", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .controlSize(.small)
+                    .disabled(model.isBusy || model.isRegisteringMediaExtension)
+
+                    Button("Refresh Status") {
+                        model.refreshAll()
+                    }
+                    .controlSize(.small)
+                    .disabled(model.isBusy || model.isRegisteringMediaExtension)
+
+                    if model.isRegisteringMediaExtension {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            }
+
+            if !model.mediaExtensionActionMessage.isEmpty {
+                Text(model.mediaExtensionActionMessage)
+                    .font(.caption2)
+                    .foregroundColor(model.mediaExtensionActionFailed ? .orange : .green)
+            }
+        }
+        .padding(8)
+        .background(accent.opacity(0.1))
+        .cornerRadius(6)
+    }
+
+    private var titleText: String {
+        switch status.state {
+        case .enabled:
+            return "AV1 / VP9 Hardware Decode Enabled (MediaExtension)"
+        case .disabled:
+            return "Garnet Video Decoder Is Disabled in System Settings"
+        case .registeredNotEnabled:
+            return "One-Time Toggle Needed for AV1 / VP9 Hardware Decode"
+        case .embeddedNotRegistered:
+            return "Register & Enable Garnet Video Decoder for AV1 / VP9 Decode"
+        case .notEmbedded:
+            return "Garnet Video Decoder Not Embedded"
+        }
+    }
+
+    private var detailText: String {
+        if status.enabled {
+            return "Garnet Video Decoder is registered and enabled for system-wide AV1 and VP9 hardware decode."
+        }
+        return status.actionGuidance
+            ?? "macOS keeps third-party MediaExtensions off by default under SIP until approved once. Open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
     }
 }

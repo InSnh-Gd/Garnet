@@ -457,6 +457,12 @@ struct GarnetCLI {
                 print("  Legacy AuxKC Advisory: /Library/Extensions/Garnet*.kext present; remove old AuxKC install while SIP 0x0003 is active before flipping to 0x00000000.")
             }
             print("  VA-GVA Driver: \(res.vaDriverInstalled ? "installed (\(GarnetPaths.vaDriverBundlePath))" : "not bundled")")
+            let mediaExt = res.mediaExtension ?? DiagnosticsManager.collectMediaExtensionStatus(env: env)
+            print("  MediaExtension (AV1/VP9): \(mediaExt.summary)")
+            if mediaExt.needsUserAction, let guidance = mediaExt.actionGuidance {
+                print("  MediaExtension Action: \(guidance)")
+                print("  Open Settings Command: open \(GarnetPaths.mediaExtensionSettingsURL)")
+            }
             print("  Vulkan ICD: \(res.vulkanICDInstalled ? "enabled (default)" : "disabled")")
             print("  Foreign AuxKC kexts preserved: \(res.preservedForeignAuxKexts.count)")
             for fk in res.preservedForeignAuxKexts {
@@ -542,6 +548,7 @@ struct GarnetCLI {
             print("MediaExtension: \(rep.mediaExtension.summary)")
             if let guidance = rep.mediaExtension.actionGuidance {
                 print("MediaExtension Action: \(guidance)")
+                print("Open Settings Command: open \(GarnetPaths.mediaExtensionSettingsURL)")
             }
             print("Hardware Video: \(rep.hardwareVideo.summary)")
             if let s3 = rep.s3Status {

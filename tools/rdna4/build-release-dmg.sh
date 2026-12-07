@@ -100,6 +100,10 @@ elif [ ! -L "$PAYLOAD_DIR/optional/GarnetVideoDecoder.appex" ] && [ -d "$PAYLOAD
     MEDIA_EXT_SRC="$PAYLOAD_DIR/optional/GarnetVideoDecoder.appex"
     echo "build-release-dmg: WARNING: embedding legacy in-payload MediaExtension ($MEDIA_EXT_SRC); rebuild payload with build-all.sh to avoid duplicating libvulkan_radeon.dylib inside Payload/." >&2
 fi
+if [ -z "$MEDIA_EXT_SRC" ] && [ "$(awk -F= '$1=="BUILD_MEDIA_EXT"{print $2; exit}' "$MANIFEST")" = "1" ]; then
+    echo "build-release-dmg.sh: payload MANIFEST.txt has BUILD_MEDIA_EXT=1 but GarnetVideoDecoder.appex was not found at $PAYLOAD_DIR/../GarnetVideoDecoder.appex; pass [media_ext_appex] or set GARNET_MEDIA_EXT_SRC" >&2
+    exit 1
+fi
 
 if [ "${SIGN:-0}" = "1" ] && [ -z "${GARNET_SIGN_CA_DIR:-}" ]; then
     echo "build-release-dmg.sh: SIGN=1 requires GARNET_SIGN_CA_DIR pointing to Garnet Local Root CA material" >&2
@@ -137,7 +141,23 @@ fi
 if [ -n "$MEDIA_EXT_SRC" ]; then
     EMBEDDED_APPEX="$APP_BUILD/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex"
     [ -d "$EMBEDDED_APPEX" ] || { echo "build-release-dmg: embedded GarnetVideoDecoder.appex missing after app build" >&2; exit 1; }
-    codesign --verify --strict "$EMBEDDED_APPEX"
+    codesign --verify --deep --strict "$EMBEDDED_APPEX"
+    APPEX_ENT=$(codesign -d --entitlements :- "$EMBEDDED_APPEX" 2>/dev/null) \
+        || { echo "build-release-dmg: failed to inspect entitlements on embedded GarnetVideoDecoder.appex" >&2; exit 1; }
+    printf '%s\n' "$APPEX_ENT" | grep -q 'com.apple.security.app-sandbox' \
+        || { echo "build-release-dmg: embedded GarnetVideoDecoder.appex missing com.apple.security.app-sandbox entitlement" >&2; exit 1; }
+    printf '%s\n' "$APPEX_ENT" | grep -q 'com.apple.developer.mediaextension.videodecoder' \
+        || { echo "build-release-dmg: embedded GarnetVideoDecoder.appex missing com.apple.developer.mediaextension.videodecoder entitlement" >&2; exit 1; }
+    if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        "${RCODESIGN:-rcodesign}" verify "$EMBEDDED_APPEX/Contents/MacOS/GarnetVideoDec" >/dev/null
+        if [ -f "$EMBEDDED_APPEX/Contents/Resources/libvulkan_radeon.dylib" ]; then
+            "${RCODESIGN:-rcodesign}" verify "$EMBEDDED_APPEX/Contents/Resources/libvulkan_radeon.dylib" >/dev/null
+        fi
+        if codesign -dvv "$EMBEDDED_APPEX" 2>&1 | grep -q 'Signature=adhoc'; then
+            echo "build-release-dmg: embedded GarnetVideoDecoder.appex remained ad-hoc signed despite GARNET_SIGN_CA_DIR" >&2
+            exit 1
+        fi
+    fi
 fi
 (cd "$APP_BUILD/Garnet.app/Contents/Resources/Payload" && shasum -a 256 -c SHA256SUMS >/dev/null) \
     || { echo "build-release-dmg: embedded Payload SHA256SUMS verification failed after app signing" >&2; exit 1; }
@@ -199,8 +219,9 @@ ${QUICKSTART_HEADER}
       (In Full SIP BootKC mode, Data-volume install runs directly under 0x00000000; if upgrading from an older AuxKC install,
       remove /Library/Extensions/Garnet*.kext while 0x0003 is still active before switching to 0x00000000.)
    d) Click "Install / Upgrade Driver..." (Vulkan ICD is enabled by default and can be unchecked; upgrades from v0.1.0 automatically migrate app-denylist.txt to /Library/Application Support/Garnet/native and clean up legacy runtime files), then reboot.
-   e) If GarnetVideoDecoder.appex is embedded in Garnet.app, launch /Applications/Garnet.app once and enable it in
-      System Settings -> General -> Login Items & Extensions -> Media Extensions for system-wide AV1/VP9 hardware decode.
+   e) AV1/VP9 Hardware Decode (MediaExtension): Garnet.app embeds GarnetVideoDecoder.appex and registers it with macOS automatically on launch and install.
+      Because macOS leaves third-party MediaExtensions off by default under SIP, enable Garnet Video Decoder once in
+      System Settings -> General -> Login Items & Extensions -> Media Extensions (or click "Open Login Items & Extensions..." inside Garnet.app).
 
 5. Emergency Recovery, Boot Watchdog, Kill-Switches & VideoToolbox Helper
    - Automatic boot watchdog:
@@ -222,7 +243,8 @@ ${QUICKSTART_HEADER}
        garnet-vt=0            Disable kernel VideoToolbox VCN routing (default ON)
        garnet-gva=0           Disable AppleGVA IORegistry advertisement and VT/replayd MACF allowlist for GarnetVADriver.bundle (default ON)
        garnet-s3=1 / =0       Opt-in ACPI S3 deep sleep (default OFF; default prevents idle sleep and S3)
-       garnet-dual-display=1  Opt-in experimental automatic DP + HDMI dual display
+       garnet-dual-display=0  Disable automatic DP + HDMI dual display (default ON)
+       garnet-mes-umq=0       Disable MES 12.1 user-mode queues and fall back to KCQ (default ON)
    - Optional VideoToolbox bridge launcher (when libgarnetvt.dylib is bundled):
        /Applications/Garnet.app/Contents/Resources/garnetctl vt-run -- <command> [args...]
 
@@ -248,10 +270,10 @@ ${SUPPORTED_GPU_ZH}
   * 完整 SIP BootKC 模式（SIP 0x00000000 / <00000000>，零 AuxKC）：使用带 GarnetBootKCLateBind=true 的延迟绑定 Garnet.kext 与 GarnetAccel.kext，按 Lilu -> AMFIAnchor -> GarnetAnchorInjector -> 用户 kext -> GarnetPCIBarCompat -> Garnet -> GarnetAccel 顺序放入 EFI/OC/Kexts/，数据卷仅写入 GarnetMetal.bundle、外置固件（/Library/Application Support/Garnet/firmware/）与工具，不修改 /Library/Extensions/。
   * GarnetRecover.efi 放 EFI/OC/Tools/。
 - 手动挂载 EFI 分区后，在“OpenCore Assistant”选择对应模式点击“Configure OpenCore...”即可自动保存首次基线备份并更新 config.plist（检测到 Lilu.kext 且载荷带 CA 签名时默认启用无 amfi=0x80 的 AMFIAnchor 模式，保留 Legacy amfi=0x80 回退），程序绝不自动挂载 ESP。
-- 若镜像内的 Garnet.app 已内嵌 GarnetVideoDecoder.appex，拖入 /Applications 后打开一次应用，并在“系统设置 -> 通用 -> 登录项与扩展 -> 媒体扩展”中启用即可获得系统级 AV1/VP9 硬件解码。
+- AV1/VP9 硬件解码（MediaExtension）：Garnet.app 默认内嵌 GarnetVideoDecoder.appex，并在启动和安装后自动向 macOS 注册。由于 macOS 在 SIP 下默认关闭第三方媒体扩展，请将 Garnet.app 拖入 /Applications 打开一次，并在“系统设置 -> 通用 -> 登录项与扩展 -> 媒体扩展”中启用 Garnet Video Decoder（或直接在 Garnet.app 内点击“Open Login Items & Extensions...”）。
 - 应急恢复与看门狗：连续两次启动未完成时，第三次启动会自动停用加速进入安全桌面，可在“Status & Denylist”点击重置或执行 sudo garnetctl watchdog reset 后重启；
   也可在 OpenCore 启动菜单选择“Garnet: Safe Boot & Recovery”：[1] 单次安全启动（仅写 NVRAM，保留 Full-BAR 兼容，不改 ESP），[2] 安全启动并卸载（在启动 ESP 校验后恢复基线并先备份，再卸载系统盘文件）。
-- 常用启动参数开关：garnet=0、garnet-aux=0、garnet-rebar-compat=0、garnet-watchdog=0、garnet-apps-allowlist=1、garnet-apps=0、garnet-vcn=0、garnet-vcn-dpg=0、garnet-vt=0、garnet-gva=0、garnet-s3=1、garnet-dual-display=1；若载荷包含 libgarnetvt.dylib，可通过 garnetctl vt-run -- <command> 启用 VideoToolbox 桥接。
+- 常用启动参数开关：garnet=0、garnet-aux=0、garnet-rebar-compat=0、garnet-watchdog=0、garnet-apps-allowlist=1、garnet-apps=0、garnet-vcn=0、garnet-vcn-dpg=0、garnet-vt=0、garnet-gva=0、garnet-s3=1、garnet-dual-display=0、garnet-mes-umq=0；若载荷包含 libgarnetvt.dylib，可通过 garnetctl vt-run -- <command> 启用 VideoToolbox 桥接。
 - 许可证与 LGPL-3.0 第 4 条声明：Garnet 主体采用 MIT 许可（见 LICENSE），AMD 固件见 LICENSE.amdgpu，第三方声明见 THIRD-PARTY-LICENSES.txt。GarnetMetal.bundle 动态加载基于 LGPL-3.0-or-later 许可的 libgarnetxlate.dylib，本镜像随附完整 LICENSE-LGPL-3.0 与 LICENSE-GPL-3.0 文本；对应源码位于 https://github.com/InSnh-Gd/metal2vulkan（garnet-v02 分支，具体提交记录于 deps/deps.lock 与 MANIFEST.txt），可按 LGPL-3.0 §4(d)(1) 自行编译并替换接口兼容版本。
 EOF
 

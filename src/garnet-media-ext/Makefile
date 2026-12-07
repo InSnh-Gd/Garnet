@@ -6,6 +6,7 @@ VK_INCLUDE ?=
 RADV_LIB ?=
 SIGN ?= 1
 SIGN_ID ?= -
+GARNET_SIGN_CA_DIR ?=
 
 VT_DIR := ../garnet-vt
 VT_CORE_SRCS := \
@@ -74,13 +75,18 @@ $(APPEX): $(VT_OBJS) $(OBJ_DIR)/GarnetMediaExtDecoder.o Info.plist GarnetVideoDe
 	if [ -n "$(RADV_LIB)" ]; then \
 		[ -f "$(RADV_LIB)" ] || { printf 'RADV_LIB not found: %s\n' "$(RADV_LIB)" >&2; exit 1; }; \
 		install -m 755 "$(RADV_LIB)" "$(APPEX)/Contents/Resources/libvulkan_radeon.dylib"; \
-		if [ "$(SIGN)" != "0" ]; then \
-			codesign --force --sign "$(SIGN_ID)" "$(APPEX)/Contents/Resources/libvulkan_radeon.dylib"; \
-		fi; \
+		install_name_tool -id @rpath/libvulkan_radeon.dylib "$(APPEX)/Contents/Resources/libvulkan_radeon.dylib"; \
 	fi
 	xattr -cr "$(APPEX)" 2>/dev/null || true
 	if [ "$(SIGN)" != "0" ]; then \
-		codesign --force --sign "$(SIGN_ID)" --entitlements GarnetVideoDecoder.entitlements "$(APPEX)"; \
+		if [ -n "$(GARNET_SIGN_CA_DIR)" ]; then \
+			bash ../../tools/rdna4/sign-with-anchor.sh --entitlements GarnetVideoDecoder.entitlements "$(GARNET_SIGN_CA_DIR)" "$(APPEX)"; \
+		else \
+			if [ -f "$(APPEX)/Contents/Resources/libvulkan_radeon.dylib" ]; then \
+				codesign --force --sign "$(SIGN_ID)" "$(APPEX)/Contents/Resources/libvulkan_radeon.dylib"; \
+			fi; \
+			codesign --force --sign "$(SIGN_ID)" --entitlements GarnetVideoDecoder.entitlements "$(APPEX)"; \
+		fi; \
 		codesign --verify --deep --strict "$(APPEX)"; \
 	fi
 

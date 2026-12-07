@@ -77,6 +77,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
     public let denylistPreservedOnUpgrade: Bool
     public let firmwareStagedCount: Int
     public let legacyAuxKCKextsDetected: Bool
+    public let mediaExtension: MediaExtensionStatus?
     public let backupDirectory: String?
     public let message: String
 
@@ -95,6 +96,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
         denylistPreservedOnUpgrade: Bool,
         firmwareStagedCount: Int = 0,
         legacyAuxKCKextsDetected: Bool = false,
+        mediaExtension: MediaExtensionStatus? = nil,
         backupDirectory: String?,
         message: String
     ) {
@@ -112,6 +114,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
         self.denylistPreservedOnUpgrade = denylistPreservedOnUpgrade
         self.firmwareStagedCount = firmwareStagedCount
         self.legacyAuxKCKextsDetected = legacyAuxKCKextsDetected
+        self.mediaExtension = mediaExtension
         self.backupDirectory = backupDirectory
         self.message = message
     }
@@ -1245,6 +1248,12 @@ public enum SystemDiskInstaller {
 
         let clearedIconCaches = clearIconCachesBestEffort(env: env)
         let cacheNote = clearedIconCaches.isEmpty ? "" : "; cleared \(clearedIconCaches.count) macOS icon cache path(s)"
+        let mediaExtReg = DiagnosticsManager.registerMediaExtension(
+            env: env,
+            forceRegister: true,
+            attemptEnable: true,
+            overrideExplicitDisable: false
+        )
 
         return InstallPlanResult(
             executed: true,
@@ -1261,6 +1270,7 @@ public enum SystemDiskInstaller {
             denylistPreservedOnUpgrade: willPreserveOrMigrateDenylist,
             firmwareStagedCount: payloadFwFiles.count,
             legacyAuxKCKextsDetected: legacyAuxKCKextsDetected,
+            mediaExtension: mediaExtReg.status,
             backupDirectory: backupDir.path,
             message: isBootKC
                 ? "Installed Garnet \(verified.garnetVersion) Data-volume components and \(payloadFwFiles.count) externalized firmware file(s) (Full SIP BootKC mode; /Library/Extensions, AuxKC & ESP untouched)\(cacheNote). Configure EFI/OC/Kexts/ with garnetctl configure-oc --mode bootkc (or OpenCore Assistant) and reboot.\(legacyAuxAdvisory)"

@@ -75,6 +75,44 @@ resolve_build_va_gva() {
         *) return 1 ;;
     esac
 }
+resolve_build_media_ext() {
+    local release_mode=$1 requested=${2:-} makefile_present=${3:-1} vk_present=${4:-1}
+    case "$requested" in
+        0|1) printf '%s\n' "$requested" ;;
+        '')
+            if [ "$release_mode" = 1 ]; then
+                printf '1\n'
+            elif [ "$makefile_present" = 1 ] && [ "$vk_present" = 1 ]; then
+                printf '1\n'
+            else
+                printf '0\n'
+            fi
+            ;;
+        *) return 1 ;;
+    esac
+}
+verify_media_ext_bundle_layout() {
+    local appex_dir=$1 links
+    [ -d "$appex_dir" ] && [ ! -L "$appex_dir" ] \
+        || fail "GarnetVideoDecoder.appex missing or symlink: $appex_dir"
+    [ -f "$appex_dir/Contents/Info.plist" ] && [ ! -L "$appex_dir/Contents/Info.plist" ] \
+        || fail "GarnetVideoDecoder.appex missing regular Contents/Info.plist: $appex_dir"
+    [ -f "$appex_dir/Contents/MacOS/GarnetVideoDec" ] && [ ! -L "$appex_dir/Contents/MacOS/GarnetVideoDec" ] \
+        || fail "GarnetVideoDecoder.appex missing regular executable: $appex_dir"
+    [ -f "$appex_dir/Contents/Resources/libvulkan_radeon.dylib" ] && [ ! -L "$appex_dir/Contents/Resources/libvulkan_radeon.dylib" ] \
+        || fail "GarnetVideoDecoder.appex missing regular Contents/Resources/libvulkan_radeon.dylib: $appex_dir"
+    links=$(find "$appex_dir" -type l -print)
+    [ -z "$links" ] || fail "GarnetVideoDecoder.appex must not contain symlinks: $links"
+}
+verify_media_ext_entitlements() {
+    local appex_dir=$1 codesign_bin=${CODESIGN:-codesign} ent
+    ent=$("$codesign_bin" -d --entitlements :- "$appex_dir" 2>/dev/null) \
+        || fail "Cannot inspect entitlements on GarnetVideoDecoder.appex: $appex_dir"
+    printf '%s\n' "$ent" | grep -q 'com.apple.security.app-sandbox' \
+        || fail "GarnetVideoDecoder.appex missing com.apple.security.app-sandbox entitlement: $appex_dir"
+    printf '%s\n' "$ent" | grep -q 'com.apple.developer.mediaextension.videodecoder' \
+        || fail "GarnetVideoDecoder.appex missing com.apple.developer.mediaextension.videodecoder entitlement: $appex_dir"
+}
 verify_va_gva_bundle_layout() {
     local bundle_dir=$1 dup links
     [ -d "$bundle_dir" ] && [ ! -L "$bundle_dir" ] \
@@ -321,6 +359,56 @@ if [ "$1" = --label-self-check ]; then
     fi
     rm -f "$work/va-ok/Contents/Resources/libvulkan_radeon.dylib"
     printf 'build-all va-gva policy self-check passed\n'
+    [ "$(resolve_build_media_ext 1 "" 1 1)" = 1 ] \
+        || fail 'GARNET_BUILD_MEDIA_EXT must default to 1 under RDNA4_RELEASE=1'
+    [ "$(resolve_build_media_ext 1 "" 0 0)" = 1 ] \
+        || fail 'GARNET_BUILD_MEDIA_EXT must default to 1 (fail-closed) under RDNA4_RELEASE=1'
+    [ "$(resolve_build_media_ext 1 0 1 1)" = 0 ] \
+        || fail 'GARNET_BUILD_MEDIA_EXT=0 opt-out must be honored under RDNA4_RELEASE=1'
+    [ "$(resolve_build_media_ext 0 "" 1 1)" = 1 ] \
+        || fail 'GARNET_BUILD_MEDIA_EXT must default to 1 when Makefile and Vulkan headers exist'
+    [ "$(resolve_build_media_ext 0 "" 0 1)" = 0 ] \
+        || fail 'GARNET_BUILD_MEDIA_EXT must auto-skip in dev mode when Makefile is absent'
+    [ "$(resolve_build_media_ext 0 "" 1 0)" = 0 ] \
+        || fail 'GARNET_BUILD_MEDIA_EXT must auto-skip in dev mode when Vulkan headers are absent'
+    [ "$(resolve_build_media_ext 0 0 1 1)" = 0 ] \
+        || fail 'GARNET_BUILD_MEDIA_EXT=0 opt-out must be honored under RDNA4_RELEASE=0'
+    [ "$(resolve_build_media_ext 0 1 0 0)" = 1 ] \
+        || fail 'GARNET_BUILD_MEDIA_EXT=1 opt-in must be honored under RDNA4_RELEASE=0'
+    if resolve_build_media_ext 1 invalid 1 1 >/dev/null 2>&1; then
+        fail 'resolve_build_media_ext accepted invalid value'
+    fi
+    mkdir -p "$work/me-ok/Contents/MacOS" "$work/me-ok/Contents/Resources"
+    printf 'plist\n' > "$work/me-ok/Contents/Info.plist"
+    printf 'bin\n' > "$work/me-ok/Contents/MacOS/GarnetVideoDec"
+    printf 'radv\n' > "$work/me-ok/Contents/Resources/libvulkan_radeon.dylib"
+    verify_media_ext_bundle_layout "$work/me-ok"
+    rm -f "$work/me-ok/Contents/Resources/libvulkan_radeon.dylib"
+    if (verify_media_ext_bundle_layout "$work/me-ok") >/dev/null 2>&1; then
+        fail 'verify_media_ext_bundle_layout accepted missing libvulkan_radeon.dylib'
+    fi
+    printf 'radv\n' > "$work/me-ok/Contents/Resources/libvulkan_radeon.dylib"
+    ln -s libvulkan_radeon.dylib "$work/me-ok/Contents/Resources/link.dylib"
+    if (verify_media_ext_bundle_layout "$work/me-ok") >/dev/null 2>&1; then
+        fail 'verify_media_ext_bundle_layout accepted symlink inside appex'
+    fi
+    rm -f "$work/me-ok/Contents/Resources/link.dylib"
+    cat > "$work/mock-codesign" <<'EOF'
+#!/bin/sh
+printf '%s\n' "${MOCK_ENTITLEMENTS:-}"
+EOF
+    chmod 755 "$work/mock-codesign"
+    CODESIGN="$work/mock-codesign" MOCK_ENTITLEMENTS='<key>com.apple.security.app-sandbox</key><true/><key>com.apple.developer.mediaextension.videodecoder</key><true/>' \
+        verify_media_ext_entitlements "$work/me-ok"
+    if (CODESIGN="$work/mock-codesign" MOCK_ENTITLEMENTS='<key>com.apple.security.app-sandbox</key><true/>' \
+        verify_media_ext_entitlements "$work/me-ok") >/dev/null 2>&1; then
+        fail 'verify_media_ext_entitlements accepted missing videodecoder entitlement'
+    fi
+    if (CODESIGN="$work/mock-codesign" MOCK_ENTITLEMENTS='<key>com.apple.developer.mediaextension.videodecoder</key><true/>' \
+        verify_media_ext_entitlements "$work/me-ok") >/dev/null 2>&1; then
+        fail 'verify_media_ext_entitlements accepted missing app-sandbox entitlement'
+    fi
+    printf 'build-all media-ext policy self-check passed\n'
     mkdir -p "$work/zink-src" "$work/win64-src"
     for lib in libEGL.1.dylib libgallium-27.1.0-devel.dylib libGLESv2.2.dylib libGLzink.dylib libglfw.3.dylib; do
         printf '%s\n' "$lib" > "$work/zink-src/$lib"
@@ -511,14 +599,16 @@ case "$GARNET_BUILD_VT" in
 esac
 GARNET_BUILD_VA_GVA=$(resolve_build_va_gva "$RDNA4_RELEASE" "${GARNET_BUILD_VA_GVA:-}") \
     || fail "GARNET_BUILD_VA_GVA must be empty, 0, or 1: ${GARNET_BUILD_VA_GVA:-}"
-GARNET_BUILD_MEDIA_EXT=${GARNET_BUILD_MEDIA_EXT:-0}
+GARNET_BUILD_MEDIA_EXT=${GARNET_BUILD_MEDIA_EXT:-}
+case "$GARNET_BUILD_MEDIA_EXT" in
+    ''|0|1) ;;
+    *) fail "GARNET_BUILD_MEDIA_EXT must be empty, 0, or 1: $GARNET_BUILD_MEDIA_EXT";;
+esac
 GARNET_BUILD_BOOTKC=${GARNET_BUILD_BOOTKC:-0}
-for flag in GARNET_BUILD_MEDIA_EXT GARNET_BUILD_BOOTKC; do
-    case "${!flag}" in
-        0|1) ;;
-        *) fail "$flag must be 0 or 1";;
-    esac
-done
+case "$GARNET_BUILD_BOOTKC" in
+    0|1) ;;
+    *) fail "GARNET_BUILD_BOOTKC must be 0 or 1: $GARNET_BUILD_BOOTKC";;
+esac
 GARNET_BUILD_ZINK_GL=${GARNET_BUILD_ZINK_GL:-0}
 case "$GARNET_BUILD_ZINK_GL" in
     0|1) ;;
@@ -582,6 +672,15 @@ fi
 # build.sh consumes a whitespace-separated flag string, without shell re-parsing.
 read -r -a vk_flags <<< "$RDNA4_VK_INC"
 [ "${#vk_flags[@]}" -gt 0 ] || fail 'RDNA4_VK_INC must contain Vulkan include flags'
+me_makefile_present=0
+[ -f "$repo/src/garnet-media-ext/Makefile" ] && me_makefile_present=1
+me_vk_present=0
+me_vk_include=
+if me_vk_include=$(resolve_vk_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}"); then
+    me_vk_present=1
+fi
+GARNET_BUILD_MEDIA_EXT=$(resolve_build_media_ext "$RDNA4_RELEASE" "$GARNET_BUILD_MEDIA_EXT" "$me_makefile_present" "$me_vk_present") \
+    || fail "GARNET_BUILD_MEDIA_EXT must be empty, 0, or 1: $GARNET_BUILD_MEDIA_EXT"
 for command in make clang codesign otool install_name_tool file find strings tar shasum git xcrun zsh python3 tr; do
     command -v "$command" >/dev/null 2>&1 || fail "Required tool not found: $command"
 done
@@ -712,11 +811,15 @@ if [ -z "${GARNET_VT_LIB:-}" ] && [ "${GARNET_BUILD_VT:-}" != 0 ] \
 fi
 media_ext_appex=
 if [ "$GARNET_BUILD_MEDIA_EXT" = 1 ]; then
-    me_vk_include=$(resolve_vk_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}") \
+    require_file 'MediaExtension Makefile' "$repo/src/garnet-media-ext/Makefile"
+    [ -n "$me_vk_include" ] \
         || fail 'GARNET_BUILD_MEDIA_EXT=1 requires GARNET_MESA_SRC or a Vulkan include directory in RDNA4_VK_INC'
+    me_make_sign=1
+    [ -z "${GARNET_SIGN_CA_DIR:-}" ] || me_make_sign=0
     make -C "$repo/src/garnet-media-ext" all "BUILD=$work/media-ext" \
-        "VK_INCLUDE=$me_vk_include" "RADV_LIB=$GARNET_RADV_LIB" >&2
+        "VK_INCLUDE=$me_vk_include" "RADV_LIB=$GARNET_RADV_LIB" "SIGN=$me_make_sign" >&2
     media_ext_appex="$work/media-ext/GarnetVideoDecoder.appex"
+    verify_media_ext_bundle_layout "$media_ext_appex"
 fi
 va_gva_bundle=
 if [ "$GARNET_BUILD_VA_GVA" = 1 ]; then
@@ -1128,6 +1231,20 @@ if [ "$recover_efi_staged" = 1 ]; then
     record_input OUTPUT_RECOVER_EFI "$payload/optional/GarnetRecover.efi"
 fi
 codesign --verify --deep --strict "$bundle"
+if [ -n "$staged_media_ext" ]; then
+    codesign --verify --deep --strict "$staged_media_ext"
+    verify_media_ext_bundle_layout "$staged_media_ext"
+    verify_media_ext_entitlements "$staged_media_ext"
+    if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        "${RCODESIGN:-rcodesign}" verify "$staged_media_ext/Contents/MacOS/GarnetVideoDec" >/dev/null \
+            || fail 'rcodesign verify failed on GarnetVideoDecoder.appex executable'
+        "${RCODESIGN:-rcodesign}" verify "$staged_media_ext/Contents/Resources/libvulkan_radeon.dylib" >/dev/null \
+            || fail 'rcodesign verify failed on GarnetVideoDecoder.appex RADV dylib'
+        if codesign -dvv "$staged_media_ext" 2>&1 | grep -q 'Signature=adhoc'; then
+            fail 'GarnetVideoDecoder.appex remained ad-hoc signed despite GARNET_SIGN_CA_DIR'
+        fi
+    fi
+fi
 if [ -n "$va_gva_bundle" ]; then
     ensure_signed "$payload/optional/GarnetVADriver.bundle" \
         || fail 'Cannot sign payload bundle: GarnetVADriver.bundle'
@@ -1361,6 +1478,11 @@ fi
         printf 'BUILD_VA_GVA=1\nVA_GVA_RADV_PATH=/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib\n'
     else
         printf 'BUILD_VA_GVA=0\n'
+    fi
+    if [ -n "$staged_media_ext" ]; then
+        printf 'BUILD_MEDIA_EXT=1\n'
+    else
+        printf 'BUILD_MEDIA_EXT=0\n'
     fi
     if [ -n "$zink_gl_dir" ]; then
         printf 'BUILD_ZINK_GL=1\nOPENGL_GALLIUM_DYLIB=%s\n' "$zink_gl_gallium"
