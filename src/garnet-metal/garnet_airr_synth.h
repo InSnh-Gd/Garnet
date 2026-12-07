@@ -131,13 +131,15 @@ static inline void gm_bc_align32(gm_bc_reader_t *r) {
     }
 }
 
-static inline int gm_bc_enter_subblock(gm_bc_reader_t *r, uint32_t *new_abbrev_w, uint64_t *end_bit) {
+static inline int gm_bc_enter_subblock(gm_bc_reader_t *r, uint64_t parent_end_bit,
+                                       uint32_t *new_abbrev_w, uint64_t *end_bit) {
     uint64_t aw = gm_bc_read_vbr(r, 4u);
     gm_bc_align32(r);
     uint32_t words = gm_bc_read(r, 32u);
-    if (r->err || aw == 0ull || aw > 32ull) { r->err = 1; return 0; }
+    uint64_t limit = (parent_end_bit <= r->bitlen) ? parent_end_bit : r->bitlen;
+    if (r->err || aw == 0ull || aw > 32ull || r->bitpos > limit) { r->err = 1; return 0; }
     uint64_t bits = (uint64_t)words * 32ull;
-    if (bits > r->bitlen - r->bitpos) { r->err = 1; return 0; }
+    if (bits > limit - r->bitpos) { r->err = 1; return 0; }
     if (new_abbrev_w) *new_abbrev_w = (uint32_t)aw;
     if (end_bit) *end_bit = r->bitpos + bits;
     return 1;
@@ -195,7 +197,9 @@ static inline int gm_bc_read_abbrev_def(gm_bc_reader_t *r, gm_bc_abbrev_t *out) 
             uint32_t enc = gm_bc_read(r, 3u);
             out->ops[i].enc = (uint8_t)enc;
             if (enc == 1u || enc == 2u) {
-                out->ops[i].val = gm_bc_read_vbr(r, 5u);
+                uint64_t w = gm_bc_read_vbr(r, 5u);
+                if (r->err || w > 32ull || (enc == 2u && w < 2ull)) { r->err = 1; return 0; }
+                out->ops[i].val = w;
             } else if (enc == 3u || enc == 4u || enc == 5u) {
                 out->ops[i].val = 0ull;
             } else {
@@ -220,10 +224,12 @@ static inline uint64_t gm_bc_decode_char6(uint32_t c) {
 static inline int gm_bc_read_scalar_op(gm_bc_reader_t *r, const gm_bc_abbrev_op_t *op, uint64_t *val_out) {
     if (op->is_lit) { *val_out = op->val; return 1; }
     if (op->enc == 1u) {
+        if (op->val > 32ull) { r->err = 1; return 0; }
         *val_out = (op->val == 0ull) ? 0ull : (uint64_t)gm_bc_read(r, (uint32_t)op->val);
         return !r->err;
     }
     if (op->enc == 2u) {
+        if (op->val < 2ull || op->val > 32ull) { r->err = 1; return 0; }
         *val_out = gm_bc_read_vbr(r, (uint32_t)op->val);
         return !r->err;
     }
@@ -418,7 +424,7 @@ static inline int gm_bc_parse_blockinfo(gm_bc_reader_t *r, gm_bc_state_t *st,
         if (id == 1u) {
             uint32_t sub_aw = 0u; uint64_t sub_end = 0ull;
             (void)gm_bc_read_vbr(r, 8u);
-            if (!gm_bc_enter_subblock(r, &sub_aw, &sub_end)) return 0;
+            if (!gm_bc_enter_subblock(r, end_bit, &sub_aw, &sub_end)) return 0;
             r->bitpos = sub_end;
         } else if (id == 2u) {
             gm_bc_abbrev_t ab;
@@ -447,7 +453,7 @@ static inline int gm_bc_parse_constants(gm_bc_reader_t *r, gm_bc_state_t *st,
         if (id == 1u) {
             uint32_t saw = 0u; uint64_t send = 0ull;
             (void)gm_bc_read_vbr(r, 8u);
-            if (!gm_bc_enter_subblock(r, &saw, &send)) break;
+            if (!gm_bc_enter_subblock(r, end_bit, &saw, &send)) break;
             r->bitpos = send;
         } else if (id == 2u) {
             gm_bc_abbrev_t ab;
@@ -487,7 +493,7 @@ static inline int gm_bc_parse_vst(gm_bc_reader_t *r, gm_bc_state_t *st,
         if (id == 1u) {
             uint32_t saw = 0u; uint64_t send = 0ull;
             (void)gm_bc_read_vbr(r, 8u);
-            if (!gm_bc_enter_subblock(r, &saw, &send)) break;
+            if (!gm_bc_enter_subblock(r, end_bit, &saw, &send)) break;
             r->bitpos = send;
         } else if (id == 2u) {
             gm_bc_abbrev_t ab;
@@ -528,7 +534,7 @@ static inline int gm_bc_parse_metadata(gm_bc_reader_t *r, gm_bc_state_t *st,
         if (id == 1u) {
             uint32_t saw = 0u; uint64_t send = 0ull;
             (void)gm_bc_read_vbr(r, 8u);
-            if (!gm_bc_enter_subblock(r, &saw, &send)) break;
+            if (!gm_bc_enter_subblock(r, end_bit, &saw, &send)) break;
             r->bitpos = send;
         } else if (id == 2u) {
             gm_bc_abbrev_t ab;
@@ -621,7 +627,7 @@ static inline int gm_bc_parse_module(gm_bc_reader_t *r, gm_bc_state_t *st,
         if (id == 1u) {
             uint64_t sub_id = gm_bc_read_vbr(r, 8u);
             uint32_t saw = 0u; uint64_t send = 0ull;
-            if (!gm_bc_enter_subblock(r, &saw, &send)) break;
+            if (!gm_bc_enter_subblock(r, end_bit, &saw, &send)) break;
             if (sub_id == 0ull) {
                 if (!gm_bc_parse_blockinfo(r, st, saw, send)) break;
             } else if (sub_id == 11ull) {
@@ -673,7 +679,7 @@ static inline int gm_bc_parse_strtab(gm_bc_reader_t *r, gm_bc_state_t *st,
         if (id == 1u) {
             uint32_t saw = 0u; uint64_t send = 0ull;
             (void)gm_bc_read_vbr(r, 8u);
-            if (!gm_bc_enter_subblock(r, &saw, &send)) break;
+            if (!gm_bc_enter_subblock(r, end_bit, &saw, &send)) break;
             r->bitpos = send;
         } else if (id == 2u) {
             gm_bc_abbrev_t ab;
@@ -863,7 +869,7 @@ static inline int gm_airr_extract_kernel(const uint8_t *raw, size_t raw_len,
         if (id != 1u) { r.err = 1; break; }
         uint64_t bid = gm_bc_read_vbr(&r, 8u);
         uint32_t saw = 0u; uint64_t send = 0ull;
-        if (!gm_bc_enter_subblock(&r, &saw, &send)) break;
+        if (!gm_bc_enter_subblock(&r, r.bitlen, &saw, &send)) break;
         if (bid == 8ull) {
             if (!gm_bc_parse_module(&r, st, saw, send)) break;
         } else if (bid == 23ull) {

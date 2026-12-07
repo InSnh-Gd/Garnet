@@ -643,6 +643,64 @@ static void test_fail_closed_malformed(void) {
     uint32_t bc_magic = 0xDEC04342u;
     memcpy(junk, &bc_magic, 4u);
     assert(gm_airr_synthesize_from_bitcode(junk, sizeof(junk), NULL, &out, &olen) == 0 && !out);
+
+    /* Adversarial abbrev width > 32 (including (1ull << 32) + k truncation trap) must fail closed. */
+    const struct { uint32_t enc; uint64_t width; } bad_abbrevs[3] = {
+        { 1u, (1ull << 32) + 4ull }, /* Fixed width truncating to 4 if unchecked */
+        { 2u, (1ull << 32) + 6ull }, /* VBR width truncating to 6 if unchecked */
+        { 2u, 1ull },                /* VBR width < 2 */
+    };
+    for (size_t i = 0u; i < 3u; ++i) {
+        bc_writer_t w = {0};
+        bw_bits(&w, 0xDEC04342u, 32u);
+        size_t mod_l = bw_enter_block(&w, 2u, 8u, 3u);
+        bw_bits(&w, 2u, 3u); /* DEFINE_ABBREV */
+        bw_vbr(&w, 1u, 5u);  /* n = 1 op */
+        bw_bits(&w, 0u, 1u); /* not literal */
+        bw_bits(&w, bad_abbrevs[i].enc, 3u);
+        bw_vbr(&w, bad_abbrevs[i].width, 5u);
+        bw_exit_block(&w, 3u, mod_l);
+        gm_bc_reader_t r = { w.buf, w.bitpos >> 3, 32ull, (uint64_t)w.bitpos, 0 };
+        gm_bc_state_t *st = (gm_bc_state_t *)calloc(1u, sizeof(*st));
+        assert(st != NULL);
+        assert(gm_bc_read(&r, 2u) == 1u);
+        (void)gm_bc_read_vbr(&r, 8u);
+        uint32_t saw = 0u; uint64_t send = 0ull;
+        assert(gm_bc_enter_subblock(&r, r.bitlen, &saw, &send) == 1);
+        assert(gm_bc_parse_module(&r, st, saw, send) == 0 && r.err == 1);
+        gm_bc_state_destroy(st);
+        free(st);
+        free(w.buf);
+    }
+
+    /* Inner subblock extending past its parent block end_bit (while inside file bitlen) must fail closed. */
+    {
+        bc_writer_t w = {0};
+        bw_bits(&w, 0xDEC04342u, 32u);
+        size_t mod_l = bw_enter_block(&w, 2u, 8u, 3u);
+        bw_bits(&w, 1u, 3u); /* ENTER_SUBBLOCK inside MODULE_BLOCK */
+        bw_vbr(&w, 11u, 8u); /* CONSTANTS_BLOCK */
+        bw_vbr(&w, 3u, 4u);  /* inner abbrev width = 3 */
+        bw_align32(&w);
+        bw_bits(&w, 4u, 32u); /* claim 4 words (128 bits), exceeding parent's 2-word body */
+        bw_bits(&w, 0u, 32u); /* only 1 word inside parent */
+        bw_exit_block(&w, 3u, mod_l);
+        /* Pad trailing words outside MODULE_BLOCK so inner subblock fits within r.bitlen. */
+        for (int pad = 0; pad < 8; ++pad) bw_bits(&w, 0u, 32u);
+        gm_bc_reader_t r = { w.buf, w.bitpos >> 3, 32ull, (uint64_t)(w.bitpos), 0 };
+        gm_bc_state_t *st = (gm_bc_state_t *)calloc(1u, sizeof(*st));
+        assert(st != NULL);
+        uint32_t id = gm_bc_read(&r, 2u);
+        assert(id == 1u);
+        (void)gm_bc_read_vbr(&r, 8u);
+        uint32_t saw = 0u; uint64_t send = 0ull;
+        assert(gm_bc_enter_subblock(&r, r.bitlen, &saw, &send) == 1);
+        assert(gm_bc_parse_module(&r, st, saw, send) == 0);
+        assert(r.err == 1);
+        gm_bc_state_destroy(st);
+        free(st);
+        free(w.buf);
+    }
 }
 
 int main(void) {
