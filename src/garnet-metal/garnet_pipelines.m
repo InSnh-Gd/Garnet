@@ -381,7 +381,7 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
                             ([d respondsToSelector:@selector(tessellationPartitionMode)] && d.tessellationPartitionMode != MTLTessellationPartitionModePow2);
     const BOOL hasVftOrIftLinks = ((vlk && (vlk->visibleFns.count || vlk->intersectionFns.count)) ||
                                    (flk && (flk->visibleFns.count || flk->intersectionFns.count))) ? YES : NO;
-    BOOL cacheEligible = (((options & ~3u) == 0u) && !_icb && !hasBinaryArchives && !isTessDesc &&
+    BOOL cacheEligible = (((options & ~3u) == 0u) && !forceNoShaderObj && !_icb && !hasBinaryArchives && !isTessDesc &&
                           !hasVftOrIftLinks && !rdna4_render_pso_cache_disabled()) ? YES : NO;
 
     /* Build full-state 256-entry Render PSO LRU key (formats, blend, depth/stencil, linkage, vertex desc). */
