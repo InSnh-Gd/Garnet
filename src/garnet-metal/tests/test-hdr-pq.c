@@ -193,6 +193,8 @@ static void test_classify_truth_table(void) {
                                 expect = GARNET_SCAN_COMPUTE_PQ_FP16;
                             else if (fc == RDNA4S_FOURCC_W30R && garnet_hdr_cs_is_ext_linear(cs))
                                 expect = GARNET_SCAN_COMPUTE_PQ_W30R;
+                            else if (fc == RDNA4S_FOURCC_BGRA)
+                                expect = GARNET_SCAN_BGRA_TO_L10R;
                         }
                     }
                     garnet_scan_action_t got = garnet_scan_classify(lf, hdr, fc, cs);
@@ -203,12 +205,20 @@ static void test_classify_truth_table(void) {
                         (expect == GARNET_SCAN_BGRA_TO_L10R) ? GARNET_SCAN_REJECT : expect;
                     garnet_scan_action_t got1 = garnet_scan_classify_ex(lf, hdr, 1u, fc, cs);
                     if (got1 != expect1) mismatches++;
+                    const int expect_native =
+                        (lf == 10u && !hdr && expect == GARNET_SCAN_RAW_COPY && fc == RDNA4S_FOURCC_L10R) ||
+                        (lf == 10u && hdr &&
+                         ((expect == GARNET_SCAN_RAW_COPY && fc == RDNA4S_FOURCC_L10R) ||
+                          (expect == GARNET_SCAN_COMPUTE_PQ_FP16 && fc == RDNA4S_FOURCC_RGHA) ||
+                          (expect == GARNET_SCAN_COMPUTE_PQ_W30R && fc == RDNA4S_FOURCC_W30R)));
+                    if (garnet_scan_action_is_native_10bit(lf, hdr, got, fc) != (expect_native ? 1 : 0))
+                        mismatches++;
                     total++;
                 }
             }
         }
     }
-    CHECK("exhaustive 504-case classify and native-l10r latch truth table",
+    CHECK("exhaustive 504-case classify, HDR BGRA unblock, and native-10bit priority table",
           total == 504u && mismatches == 0u);
 
     // Colorspace name parser checks (fail-closed on non-linear extended sRGB, HLG, unknown, NULL).
@@ -365,12 +375,136 @@ static void test_embedded_spv_sanity(void) {
     CHECK("spv drops NonWritable/NonReadable for in-place src==dst", saw_alias_qual == 0);
 }
 
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24u);
+    p[1] = (uint8_t)(v >> 16u);
+    p[2] = (uint8_t)(v >> 8u);
+    p[3] = (uint8_t)v;
+}
+
+static size_t build_icc_with_cicp(uint8_t *buf, size_t cap,
+                                  uint32_t leading_dummy_tags,
+                                  int include_cicp,
+                                  uint8_t primaries, uint8_t transfer,
+                                  uint8_t matrix, uint8_t full_range) {
+    const uint32_t ntags = leading_dummy_tags + (include_cicp ? 1u : 0u);
+    const uint32_t table_end = 132u + ntags * 12u;
+    const uint32_t dummy_off = table_end;
+    const uint32_t cicp_off = dummy_off + leading_dummy_tags * 16u;
+    const uint32_t total = cicp_off + (include_cicp ? 12u : 0u);
+    if (total > cap) return 0u;
+    memset(buf, 0, total);
+    put_be32(buf + 0u, total);
+    put_be32(buf + 36u, 0x61637370u /* 'acsp' */);
+    put_be32(buf + 128u, ntags);
+    for (uint32_t i = 0u; i < leading_dummy_tags; ++i) {
+        uint8_t *ent = buf + 132u + i * 12u;
+        put_be32(ent + 0u, 0x64657363u + i);
+        put_be32(ent + 4u, dummy_off + i * 16u);
+        put_be32(ent + 8u, 16u);
+    }
+    if (include_cicp) {
+        uint8_t *ent = buf + 132u + leading_dummy_tags * 12u;
+        put_be32(ent + 0u, 0x63696370u /* 'cicp' */);
+        put_be32(ent + 4u, cicp_off);
+        put_be32(ent + 8u, 12u);
+        uint8_t *tag = buf + cicp_off;
+        put_be32(tag + 0u, 0x63696370u /* 'cicp' */);
+        put_be32(tag + 4u, 0u);
+        tag[8] = primaries;
+        tag[9] = transfer;
+        tag[10] = matrix;
+        tag[11] = full_range;
+    }
+    return total;
+}
+
+static void test_icc_cicp_parser(void) {
+    uint8_t buf[1024];
+    size_t n = 0u;
+
+    /* Valid HDR10 PQ, extended-linear sRGB/P3/BT.2020, and SDR profiles. */
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 1u);
+    CHECK("icc cicp BT.2100 PQ", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_ITUR_2100_PQ);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 2u, 1, 1u, 8u, 0u, 1u);
+    CHECK("icc cicp ExtLinear sRGB (non-first tag)",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_EXT_LINEAR_SRGB);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 3u, 1, 12u, 8u, 0u, 1u);
+    CHECK("icc cicp ExtLinear Display P3",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_EXT_LINEAR_DISPLAY_P3);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 1u, 1, 9u, 8u, 0u, 1u);
+    CHECK("icc cicp ExtLinear BT.2020",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_EXT_LINEAR_ITUR_2020);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 1u, 13u, 0u, 1u);
+    CHECK("icc cicp SDR sRGB", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_SDR);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 12u, 13u, 0u, 1u);
+    CHECK("icc cicp SDR Display P3", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_SDR);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 1u, 0u, 1u);
+    CHECK("icc cicp SDR BT.2020/709", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_SDR);
+
+    /* Fail-closed on HLG (transfer=18), non-linear/unknown transfers, wrong primaries, non-RGB, narrow range. */
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 18u, 0u, 1u);
+    CHECK("icc cicp HLG fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 1u, 16u, 0u, 1u);
+    CHECK("icc cicp PQ with sRGB primaries fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 4u, 0u, 1u);
+    CHECK("icc cicp gamma-ext/unknown transfer fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 2u, 8u, 0u, 1u);
+    CHECK("icc cicp unspecified primaries fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 9u, 1u);
+    CHECK("icc cicp non-RGB matrix fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 0u);
+    CHECK("icc cicp narrow range fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+
+    /* EDID-style ICC v2.1.0 profile with 13 standard tags and no 'cicp' tag fails closed. */
+    n = build_icc_with_cicp(buf, sizeof buf, 13u, 0, 0u, 0u, 0u, 0u);
+    CHECK("icc v2.1.0 without cicp fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+
+    /* Truncated / corrupt / overflow header & tag bounds all fail closed cleanly. */
+    CHECK("icc NULL / short fails closed",
+          garnet_hdr_parse_icc_profile(NULL, 0u) == GARNET_CS_UNKNOWN &&
+          garnet_hdr_parse_icc_profile(buf, 131u) == GARNET_CS_UNKNOWN);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 1u);
+    CHECK("icc truncated buffer (len < prof_size) fails closed",
+          garnet_hdr_parse_icc_profile(buf, n - 1u) == GARNET_CS_UNKNOWN);
+
+    buf[36] = 'X'; /* corrupt 'acsp' magic */
+    CHECK("icc corrupt acsp magic fails closed",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 1u);
+    put_be32(buf + 128u, 2000u); /* excessive tag count */
+    CHECK("icc excessive tag count fails closed",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 1u);
+    put_be32(buf + 136u, 0xFFFFFFF0u); /* overflowing tag offset */
+    CHECK("icc overflowing cicp offset fails closed",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 1u);
+    put_be32(buf + 140u, 11u); /* cicp size < 12 */
+    CHECK("icc short cicp tag fails closed",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 1u);
+    put_be32(buf + 148u, 1u); /* non-zero reserved field */
+    CHECK("icc non-zero cicp reserved fails closed",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+}
+
 int main(void) {
     test_st2084_goldens();
     test_primaries_matrices();
     test_w30r_and_f16();
     test_bgra8_to_l10r_goldens();
     test_classify_truth_table();
+    test_icc_cicp_parser();
     test_geom_and_push_constants();
     test_embedded_spv_sanity();
     printf("test-hdr-pq: %u checks, %u failed\n", g_checks, g_fails);

@@ -889,6 +889,9 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     if ([t rdna4IsIOS]) {
         [self rdna4HoldIOSurfaceUseCount:t];
         _scheduleAfterPublish = YES;
+        RDNA4Texture *root = t;
+        while (root && root->_parentTex) root = root->_parentTex;
+        if (!root || !root->_vsOwned) _hasNonVsIOSWrite = YES;
         gm_cb_note_iosurface_write(&_core, [t rdna4IOSLinear] ? true : false);
     }
     if (![_iow containsObject:t]) [_iow addObject:t];
@@ -2273,13 +2276,23 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
     double nowSec = (double)rdna4_now() * 1e-9;
     if (_gpuStart <= 0.0) _gpuStart = (nowSec > 1e-6) ? (nowSec - 1e-6) : 1e-6;
     _gpuEnd = (nowSec > _gpuStart) ? nowSec : (_gpuStart + 1e-6);
-    if (_iow.count && !_iowPublished && !_encErr) {
+    const BOOL needPublish = (_iow.count > 0u && !_iowPublished && !_encErr) ? YES : NO;
+    const uint64_t pubCbId = _core.cb_id;
+    pthread_mutex_unlock(&_retireMu);
+
+    /* _retiring == YES guarantees single-entry per CB; run heavy IOSurface publish
+     * and scanout handoff outside _retireMu so wait/status callers never contend. */
+    BOOL didPublish = NO;
+    if (needPublish) {
         if (_eventSegments.count || gm_cb_publish_iosurface_staging(self, _iosWritebacks)) {
             gm_cb_publish_iosurfaces(self, _iow, _iosWritebacks);
-            _iowPublished = YES;
+            didPublish = YES;
         }
     }
-    rdna4_ios_end_pending_publish(_core.cb_id);
+    rdna4_ios_end_pending_publish(pubCbId);
+
+    pthread_mutex_lock(&_retireMu);
+    if (didPublish) _iowPublished = YES;
 
     /* Apply deferred write-then-sync demotions AFTER this CB's GPU DMA copy has completed. */
     uint64_t doneSer = _pser ? _pser : atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
@@ -2584,6 +2597,11 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
     return [self status] != MTLCommandBufferStatusError;
 }
 
+static BOOL gm_cb_vs_async_sched_allowed(void) {
+    const char *e = garnet_getenv("GARNET_NO_VS_ASYNC_SCHED");
+    return !(e && strcmp(e, "1") == 0);
+}
+
 - (void)waitUntilScheduled {
     if (!_committed) [self commit];
     gm_cb_wait_submission(self);
@@ -2593,6 +2611,13 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
         pthread_mutex_unlock(&_retireMu);
         if (!retiringHere) dispatch_group_wait(_iosHandoff, DISPATCH_TIME_FOREVER);
     } else if (_scheduleAfterPublish) {
+        if (rdna4_is_ws() && rdna4_scanout_is_active() &&
+            !_hasNonVsIOSWrite && !_hasIOSWritebacks &&
+            _eventSegments.count == 0u && !_core.uses_compute_queue &&
+            !_hasPm4Submit && !_segQueue.has_pm4 &&
+            gm_cb_vs_async_sched_allowed()) {
+            return;
+        }
         [self waitUntilCompleted];
     }
 }

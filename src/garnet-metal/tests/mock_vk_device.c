@@ -711,7 +711,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_create_img(VkDevice d, const VkImageCre
     }
     if ((ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && has_fl)
         g_mock->last_image_had_mutable_fmt_list = 1u;
-    uint64_t sz = (uint64_t)ci->extent.width * ci->extent.height * 4ull;
+    g_mock->last_image_usage = ci->usage;
+    g_mock->last_image_flags = ci->flags;
+    uint64_t bpp = 4ull;
+    if (ci->format == VK_FORMAT_R16G16B16A16_SFLOAT || ci->format == VK_FORMAT_R16G16B16A16_UNORM ||
+        ci->format == VK_FORMAT_R16G16B16A16_SNORM || ci->format == VK_FORMAT_R16G16B16A16_UINT ||
+        ci->format == VK_FORMAT_R16G16B16A16_SINT) {
+        bpp = 8ull;
+    } else if (ci->format == VK_FORMAT_R32G32B32A32_SFLOAT || ci->format == VK_FORMAT_R32G32B32A32_UINT ||
+               ci->format == VK_FORMAT_R32G32B32A32_SINT) {
+        bpp = 16ull;
+    }
+    uint64_t sz = (uint64_t)ci->extent.width * ci->extent.height * bpp;
     *out = (VkImage)mock_alloc_obj(MOCK_OBJ_IMG, sz ? sz : 4096ull, NULL);
     return VK_SUCCESS;
 }
@@ -1270,8 +1281,38 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_fmt_props(VkPhysicalDevice pd, VkFormat 
         VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
-    if (fmt == (VkFormat)1000470001 && !(g_mock && g_mock->omit_a8_storage))
+    if (fmt == (VkFormat)1000470001) {
+        if (!(g_mock && g_mock->omit_a8_storage))
+            p->optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    } else if (fmt != VK_FORMAT_B8G8R8A8_SRGB && fmt != VK_FORMAT_R8G8B8A8_SRGB &&
+               fmt != VK_FORMAT_R8_SRGB && fmt != VK_FORMAT_R8G8_SRGB &&
+               !(g_mock && g_mock->omit_storage_image_support)) {
         p->optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_pd_img_fmt_props(VkPhysicalDevice pd, VkFormat fmt,
+                                                         VkImageType type, VkImageTiling tiling,
+                                                         VkImageUsageFlags usage, VkImageCreateFlags flags,
+                                                         VkImageFormatProperties *p) {
+    (void)pd; (void)type; (void)tiling;
+    memset(p, 0, sizeof(*p));
+    const bool is_srgb = (fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_R8G8B8A8_SRGB ||
+                          fmt == VK_FORMAT_R8_SRGB || fmt == VK_FORMAT_R8G8_SRGB);
+    if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u) {
+        if (fmt == (VkFormat)1000470001 && g_mock && g_mock->omit_a8_storage)
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        if (g_mock && g_mock->omit_storage_image_support)
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        if (is_srgb && !(flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    p->maxExtent = (VkExtent3D){ 16384u, 16384u, 2048u };
+    p->maxMipLevels = 15u;
+    p->maxArrayLayers = 2048u;
+    p->sampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+    p->maxResourceSize = UINT32_MAX;
+    return VK_SUCCESS;
 }
 
 void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
@@ -1282,6 +1323,7 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->get_pd_properties              = mv_pd_props;
     vk->get_pd_properties2             = mv_pd_props2;
     vk->get_pd_format_properties       = mv_pd_fmt_props;
+    vk->get_pd_image_format_properties = mv_pd_img_fmt_props;
     vk->get_pd_memory_properties       = mv_pd_mem_props;
     vk->get_pd_queue_family_properties = mv_pd_qfs;
     vk->enumerate_device_ext_properties = mv_enum_exts;

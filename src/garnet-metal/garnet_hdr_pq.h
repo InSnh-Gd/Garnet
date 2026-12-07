@@ -153,6 +153,54 @@ static inline int garnet_hdr_cs_is_ext_linear(garnet_colorspace_t cs) {
            cs == GARNET_CS_EXT_LINEAR_ITUR_2020;
 }
 
+static inline uint32_t garnet_hdr_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24u) | ((uint32_t)p[1] << 16u) |
+           ((uint32_t)p[2] << 8u)  |  (uint32_t)p[3];
+}
+
+/* Pure-C ICC profile 'cicp' tag parser (ISO 15076-1 / ITU-T H.273).
+ * Fails closed to GARNET_CS_UNKNOWN on truncated/malformed headers, missing 'cicp'
+ * tags (e.g. EDID ICC v2.1.0), HLG (transfer=18), non-RGB matrices, or limited range. */
+static inline garnet_colorspace_t garnet_hdr_parse_icc_profile(const uint8_t *data, size_t len) {
+    if (!data || len < 132u) return GARNET_CS_UNKNOWN;
+    const uint32_t prof_size = garnet_hdr_be32(data + 0u);
+    if (prof_size < 132u || (size_t)prof_size > len) return GARNET_CS_UNKNOWN;
+    if (garnet_hdr_be32(data + 36u) != 0x61637370u /* 'acsp' */) return GARNET_CS_UNKNOWN;
+    const uint32_t tag_count = garnet_hdr_be32(data + 128u);
+    if (tag_count == 0u || tag_count > 1024u) return GARNET_CS_UNKNOWN;
+    if (132ull + (uint64_t)tag_count * 12ull > (uint64_t)prof_size) return GARNET_CS_UNKNOWN;
+    for (uint32_t i = 0u; i < tag_count; ++i) {
+        const uint8_t *ent = data + 132u + (size_t)i * 12u;
+        if (garnet_hdr_be32(ent + 0u) != 0x63696370u /* 'cicp' */) continue;
+        const uint32_t off = garnet_hdr_be32(ent + 4u);
+        const uint32_t sz  = garnet_hdr_be32(ent + 8u);
+        if (off < 128u || sz < 12u || off > prof_size || sz > prof_size - off)
+            return GARNET_CS_UNKNOWN;
+        const uint8_t *tag = data + off;
+        if (garnet_hdr_be32(tag + 0u) != 0x63696370u /* 'cicp' */ ||
+            garnet_hdr_be32(tag + 4u) != 0u)
+            return GARNET_CS_UNKNOWN;
+        const uint8_t primaries = tag[8];
+        const uint8_t transfer  = tag[9];
+        const uint8_t matrix    = tag[10];
+        const uint8_t full_rng  = tag[11];
+        if (matrix != 0u || full_rng != 1u) return GARNET_CS_UNKNOWN;
+        if (transfer == 16u && primaries == 9u)
+            return GARNET_CS_ITUR_2100_PQ;
+        if (transfer == 8u) {
+            if (primaries == 1u)  return GARNET_CS_EXT_LINEAR_SRGB;
+            if (primaries == 12u) return GARNET_CS_EXT_LINEAR_DISPLAY_P3;
+            if (primaries == 9u)  return GARNET_CS_EXT_LINEAR_ITUR_2020;
+            return GARNET_CS_UNKNOWN;
+        }
+        if ((transfer == 13u || transfer == 1u) &&
+            (primaries == 1u || primaries == 9u || primaries == 12u))
+            return GARNET_CS_SDR;
+        return GARNET_CS_UNKNOWN;
+    }
+    return GARNET_CS_UNKNOWN;
+}
+
 /* Fail-closed scanout classification against live HUBP format and HDR10 signaling state. */
 static inline garnet_scan_action_t garnet_scan_classify(uint32_t live_fmt, uint32_t hdr_active,
                                                         uint32_t fourcc, garnet_colorspace_t cs) {
@@ -171,12 +219,24 @@ static inline garnet_scan_action_t garnet_scan_classify(uint32_t live_fmt, uint3
         return garnet_hdr_cs_is_ext_linear(cs) ? GARNET_SCAN_COMPUTE_PQ_FP16 : GARNET_SCAN_REJECT;
     if (fourcc == RDNA4S_FOURCC_W30R)
         return garnet_hdr_cs_is_ext_linear(cs) ? GARNET_SCAN_COMPUTE_PQ_W30R : GARNET_SCAN_REJECT;
+    if (fourcc == RDNA4S_FOURCC_BGRA)
+        return GARNET_SCAN_BGRA_TO_L10R;
     return GARNET_SCAN_REJECT;
 }
 
-/* Generation-aware scanout classification: once native 10-bit 'l10r' is active on
- * an SDR ARGB2101010 plane (hdr_active == 0), reject secondary 8-bit 'BGRA' surfaces
- * so dual-format WindowServer surfaces never contend for HUBP0 scanout slots. */
+static inline int garnet_scan_action_is_native_10bit(uint32_t live_fmt, uint32_t hdr_active,
+                                                     garnet_scan_action_t action, uint32_t fourcc) {
+    if (live_fmt != RDNA4N_SCAN_FMT_ARGB2101010) return 0;
+    if (!hdr_active)
+        return action == GARNET_SCAN_RAW_COPY && fourcc == RDNA4S_FOURCC_L10R;
+    return (action == GARNET_SCAN_RAW_COPY && fourcc == RDNA4S_FOURCC_L10R) ||
+           (action == GARNET_SCAN_COMPUTE_PQ_FP16 && fourcc == RDNA4S_FOURCC_RGHA) ||
+           (action == GARNET_SCAN_COMPUTE_PQ_W30R && fourcc == RDNA4S_FOURCC_W30R);
+}
+
+/* Generation-aware scanout classification: once native 10-bit/HDR output is active on
+ * an ARGB2101010 plane ('l10r' in SDR, or 'l10r'/'RGhA'/'w30r' in HDR), reject secondary
+ * 8-bit 'BGRA' surfaces so dual-format WindowServer surfaces never contend for scanout slots. */
 static inline garnet_scan_action_t garnet_scan_classify_ex(uint32_t live_fmt,
                                                            uint32_t hdr_active,
                                                            uint32_t native_l10r_active,

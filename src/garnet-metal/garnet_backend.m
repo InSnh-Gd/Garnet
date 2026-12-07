@@ -647,6 +647,11 @@ GARNET_INTERNAL void rdna4_vram_pressure_tick(uint64_t completedSerial, uint64_t
     }
 #endif
 
+    const uint32_t effectivePressure = emergencyOom
+        ? RDNA4N_VRAM_PRESSURE_CRITICAL
+        : (RDNA4R.vramPressure.supported ? RDNA4R.vramPressure.level : RDNA4N_VRAM_PRESSURE_NORMAL);
+    rdna4_vs_update_vram_pressure(effectivePressure);
+
     uint64_t doneSer = completedSerial
         ? completedSerial
         : atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);

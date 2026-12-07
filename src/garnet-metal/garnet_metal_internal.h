@@ -952,6 +952,7 @@ GARNET_INTERNAL_EXTERN void rdna4_vs_set_layout(uint64_t vsId, VkImageLayout lay
 GARNET_INTERNAL_EXTERN VkImageLayout rdna4_vs_get_layout(uint64_t vsId);
 GARNET_INTERNAL_EXTERN void rdna4_vs_note_write_seed(uint64_t vsId, uint32_t seed);
 GARNET_INTERNAL_EXTERN void rdna4_vs_flush_one(uint64_t vsId);
+GARNET_INTERNAL_EXTERN void rdna4_vs_update_vram_pressure(uint32_t level);
 GARNET_INTERNAL_EXTERN void rdna4_ios_begin_pending_publish(uint64_t token, const uint32_t *sids, uint32_t count);
 GARNET_INTERNAL_EXTERN void rdna4_ios_end_pending_publish(uint64_t token);
 GARNET_INTERNAL_EXTERN void rdna4_ios_wait_pending_publish(uint32_t sid);

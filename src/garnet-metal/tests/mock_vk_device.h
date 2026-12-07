@@ -41,6 +41,7 @@ typedef struct {
     bool            omit_deferred_host_ops;
     bool            omit_pipeline_library;
     bool            omit_a8_storage;
+    bool            omit_storage_image_support;
     bool            omit_coop_matrix_maint1;
     bool            omit_bf16_dot_product;
     bool            omit_eds3_sample_locations;
@@ -69,6 +70,8 @@ typedef struct {
     uint32_t        push_desc_calls;
     uint32_t        merge_cache_calls;
     uint32_t        last_image_had_mutable_fmt_list;
+    VkImageUsageFlags  last_image_usage;
+    VkImageCreateFlags last_image_flags;
     uint32_t        last_alloc_had_bda_flag;
     uint32_t        last_create_dev_had_core10_feats;
     uint32_t        last_bf16_dot_enabled;

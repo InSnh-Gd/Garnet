@@ -19,10 +19,13 @@ extern "C" {
 #define GM_IMPCACHE_APP_CAP         128u
 #define GM_IMPCACHE_IDLE_NS         UINT64_C(2000000000)
 
-#define GM_VS_CACHE_CAP             64u
-#define GM_VS_CLASS2_MIN_DIM        256u
-#define GM_VS_CLASS2_WRITES_ADMIT   2u
-#define GM_VS_IDLE_FLUSH_NS         UINT64_C(50000000)   /* 50 ms idle writeback */
+#define GM_VS_CACHE_CAP                 64u
+#define GM_VS_CLASS2_MIN_DIM            256u
+#define GM_VS_CLASS2_WRITES_ADMIT       2u
+#define GM_VS_IDLE_FLUSH_NS             UINT64_C(50000000)   /* 50 ms idle writeback */
+#define GM_VS_CLASS2_CAP_NORMAL_BYTES   (256ull << 20)       /* 256 MiB normal pressure ceiling */
+#define GM_VS_CLASS2_CAP_WARN_BYTES     (96ull << 20)        /* 96 MiB warn pressure ceiling */
+#define GM_VS_CLASS2_CAP_CRITICAL_BYTES UINT64_C(0)          /* 0 MiB critical pressure ceiling */
 
 #define GM_DF_MAX_SLOTS             8u
 #define GM_DF_HOLD_ADAPT_DECAY      8u
@@ -157,12 +160,18 @@ typedef struct {
     uint32_t        last_ios_seed;
     bool            ios_seed_valid;
     gm_mem_alloc_t  vram_mem;
-    uint32_t        observed_writes;
-    bool            admitted;
-    bool            dirty_for_ios;
-    uint64_t        last_write_ns;
-    uint32_t        refcnt;
-    bool            occupied;
+    uint32_t           observed_writes;
+    bool               admitted;
+    bool               dirty_for_ios;
+    bool               needs_read_barrier;
+    bool               has_storage;
+    VkImageUsageFlags  vk_usage;
+    VkImageCreateFlags image_flags;
+    bool               is_class2;
+    uint64_t           vram_bytes;
+    uint64_t           last_write_ns;
+    uint32_t           refcnt;
+    bool               occupied;
     /* Optional retained IOSurface owner (prevents kernel IOSurfaceID reuse while cached). */
     void           *ios_owner;
     void          (*ios_release)(void *);
@@ -192,6 +201,11 @@ typedef struct {
     gm_vram_surf_entry_t entries[GM_VS_CACHE_CAP];
     uint64_t             flushes_completed;
     uint64_t             capture_exclusions;
+    uint32_t             vram_pressure_level;
+    uint64_t             class2_vram_bytes;
+    uint64_t             class2_cap_normal;
+    uint64_t             class2_cap_warn;
+    uint64_t             class2_cap_critical;
     /* Tier 2 opt-in VRAM Shadow consumer state (default OFF; ABI 2.0 supports multi-consumer). */
     bool                 shadow_consumer_enabled;
     bool                 shadow_multi_consumer;
@@ -297,6 +311,11 @@ void gm_vs_cache_configure_shadow_v2(gm_vram_surf_cache_t *vc,
                                      bool force_dram_sync,
                                      const gm_vs_shadow_ops_t *ops);
 void gm_vs_cache_set_vram_pressure(gm_vram_surf_cache_t *vc, uint32_t pressure_level);
+uint64_t gm_vs_cache_class2_active_cap(const gm_vram_surf_cache_t *vc);
+bool gm_vs_cache_class2_over_cap(gm_vram_surf_cache_t *vc);
+uint32_t gm_vs_cache_evict_class2_for_pressure(gm_vram_surf_cache_t *vc,
+                                               void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                               void *flush_ctx);
 
 /* Record latest WindowServer compositor submit timestamp for Guardrail #4 (50 ms quiescence). */
 void gm_vs_cache_note_submit(gm_vram_surf_cache_t *vc, uint64_t submit_ns);
@@ -357,6 +376,22 @@ VkResult gm_vs_cache_observe_and_bind_owned(gm_vram_surf_cache_t *vc,
                                             void (*ios_release)(void *),
                                             VkImage *out_img,
                                             uint64_t *out_vs_id);
+VkResult gm_vs_cache_observe_and_bind_owned_ex(gm_vram_surf_cache_t *vc,
+                                               uint32_t iosurface_id,
+                                               uint32_t width, uint32_t height,
+                                               uint32_t mtl_fmt,
+                                               const char *caller_sym,
+                                               uint64_t now_ns,
+                                               bool require_storage,
+                                               void *ios_owner,
+                                               void (*ios_release)(void *),
+                                               VkImage *out_img,
+                                               uint64_t *out_vs_id,
+                                               bool *out_is_new,
+                                               VkImageLayout *out_layout,
+                                               VkImageUsageFlags *out_vk_usage,
+                                               VkImageCreateFlags *out_image_flags,
+                                               bool *out_has_storage);
 
 /* Bind or immediately admit a Class 1 WindowServer display surface into persistent VRAM. */
 VkResult gm_vs_cache_bind_display(gm_vram_surf_cache_t *vc,
@@ -379,6 +414,21 @@ VkResult gm_vs_cache_bind_display_owned(gm_vram_surf_cache_t *vc,
                                         uint64_t *out_vs_id,
                                         bool *out_is_new,
                                         VkImageLayout *out_layout);
+VkResult gm_vs_cache_bind_display_owned_ex(gm_vram_surf_cache_t *vc,
+                                           uint32_t iosurface_id,
+                                           uint32_t width, uint32_t height,
+                                           uint32_t mtl_fmt,
+                                           uint64_t now_ns,
+                                           bool require_storage,
+                                           void *ios_owner,
+                                           void (*ios_release)(void *),
+                                           VkImage *out_img,
+                                           uint64_t *out_vs_id,
+                                           bool *out_is_new,
+                                           VkImageLayout *out_layout,
+                                           VkImageUsageFlags *out_vk_usage,
+                                           VkImageCreateFlags *out_image_flags,
+                                           bool *out_has_storage);
 /* Lookup an already-resident VRAM surface without allocating (for read-only WS wraps). */
 bool gm_vs_cache_lookup_existing(gm_vram_surf_cache_t *vc,
                                  uint32_t iosurface_id,
@@ -389,6 +439,19 @@ bool gm_vs_cache_lookup_existing(gm_vram_surf_cache_t *vc,
                                  VkImageLayout *out_layout,
                                  uint32_t *out_ios_seed,
                                  bool *out_seed_valid);
+bool gm_vs_cache_lookup_existing_ex(gm_vram_surf_cache_t *vc,
+                                    uint32_t iosurface_id,
+                                    uint32_t width, uint32_t height,
+                                    uint32_t mtl_fmt,
+                                    VkImage *out_img,
+                                    uint64_t *out_vs_id,
+                                    VkImageLayout *out_layout,
+                                    uint32_t *out_ios_seed,
+                                    bool *out_seed_valid,
+                                    VkImageUsageFlags *out_vk_usage,
+                                    VkImageCreateFlags *out_image_flags,
+                                    bool *out_has_storage,
+                                    bool *out_needs_read_barrier);
 void gm_vs_cache_set_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id, VkImageLayout layout);
 VkImageLayout gm_vs_cache_get_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id);
 bool gm_vs_cache_seed_matches(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed);

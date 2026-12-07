@@ -1125,6 +1125,228 @@ static void test_vs_cache_ios_owner_retain_evict_and_destroy(void) {
     mock_vk_destroy(&mock);
 }
 
+static void test_class2_storage_barrier_leak_fix_and_pressure_caps(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_bind_current(&mock);
+
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, true) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &vkd, 64ull << 20);
+    gm_vram_surf_cache_t vc;
+    gm_vs_cache_init(&vc, &vkd, &pool, true, false);
+
+    /* 1. Observation-slot leak fix: write #1 (VK_INCOMPLETE) MUST release ios_owner immediately
+     *    outside surface_mu and NEVER retain owners on unadmitted probe slots. */
+    mock_vs_ios_owner_t probe_owners[16];
+    memset(probe_owners, 0, sizeof(probe_owners));
+    VkImage img = VK_NULL_HANDLE;
+    uint64_t vs_id = 0ull;
+    bool is_new = false;
+    VkImageLayout lay = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageUsageFlags usage = 0u;
+    VkImageCreateFlags flags = 0u;
+    bool has_storage = false;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        probe_owners[i].vc = &vc;
+        probe_owners[i].id = 1000u + i;
+        assert(gm_vs_cache_observe_and_bind_owned_ex(
+                   &vc, 3000u + i, 512u, 512u, GM_PF_BGRA8Unorm, "HDRProcessor",
+                   1000ull + i, true, &probe_owners[i], mock_vs_ios_owner_release,
+                   &img, &vs_id, &is_new, &lay, &usage, &flags, &has_storage) == VK_INCOMPLETE);
+        assert(img == VK_NULL_HANDLE && vs_id == 0ull);
+        assert(probe_owners[i].release_calls == 1u && probe_owners[i].unlocked_ok);
+    }
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        if (vc.entries[i].occupied) {
+            assert(!vc.entries[i].admitted && vc.entries[i].ios_owner == NULL);
+        }
+    }
+
+    /* Write #2 admits surface 3000: retains owner, sets STORAGE_BIT + EXTENDED_USAGE_BIT + MUTABLE. */
+    mock_vs_ios_owner_t admit_owner = { .vc = &vc, .id = 2000u };
+    assert(gm_vs_cache_observe_and_bind_owned_ex(
+               &vc, 3000u, 512u, 512u, GM_PF_BGRA8Unorm, "HDRProcessor",
+               2000ull, true, &admit_owner, mock_vs_ios_owner_release,
+               &img, &vs_id, &is_new, &lay, &usage, &flags, &has_storage) == VK_SUCCESS);
+    assert(img != VK_NULL_HANDLE && vs_id != 0ull && is_new);
+    assert(admit_owner.release_calls == 0u);
+    assert(has_storage);
+    assert((usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u);
+    assert((flags & (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)) ==
+           (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT));
+    assert((mock.last_image_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u);
+    assert((mock.last_image_flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) != 0u);
+
+    /* 2. sRGB base with linear storage twin also gains STORAGE_BIT + EXTENDED_USAGE_BIT,
+     *    while FP16 (no sRGB partner) gets STORAGE_BIT without EXTENDED_USAGE_BIT. */
+    VkImage img_srgb = VK_NULL_HANDLE;
+    uint64_t vs_srgb = 0ull;
+    assert(gm_vs_cache_bind_display_owned_ex(
+               &vc, 3100u, 512u, 512u, GM_PF_BGRA8Unorm_sRGB, 2100ull, true,
+               NULL, NULL, &img_srgb, &vs_srgb, &is_new, &lay, &usage, &flags, &has_storage) == VK_SUCCESS);
+    assert(has_storage && (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u &&
+           (flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) != 0u);
+    gm_vs_cache_put(&vc, vs_srgb);
+
+    VkImage img_fp16 = VK_NULL_HANDLE;
+    uint64_t vs_fp16 = 0ull;
+    assert(gm_vs_cache_bind_display_owned_ex(
+               &vc, 3101u, 512u, 512u, GM_PF_RGBA16Float, 2200ull, true,
+               NULL, NULL, &img_fp16, &vs_fp16, &is_new, &lay, &usage, &flags, &has_storage) == VK_SUCCESS);
+    assert(has_storage && (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u &&
+           (flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) == 0u);
+    gm_vs_cache_put(&vc, vs_fp16);
+
+    /* 3. Storage probe fail-closed mismatch when physical device rejects STORAGE_BIT. */
+    mock.omit_storage_image_support = true;
+    mock_vs_ios_owner_t no_st_owner = { .vc = &vc, .id = 2001u };
+    VkImage img_nost = VK_NULL_HANDLE;
+    uint64_t vs_nost = 0ull;
+    assert(gm_vs_cache_bind_display_owned_ex(
+               &vc, 3102u, 512u, 512u, GM_PF_RGBA16Float, 2300ull, true,
+               &no_st_owner, mock_vs_ios_owner_release,
+               &img_nost, &vs_nost, &is_new, &lay, &usage, &flags, &has_storage) ==
+           VK_ERROR_FORMAT_NOT_SUPPORTED);
+    assert(img_nost == VK_NULL_HANDLE && vs_nost == 0ull && no_st_owner.release_calls == 1u);
+
+    /* Non-storage bind succeeds with has_storage=false; later require_storage=true fails closed. */
+    assert(gm_vs_cache_bind_display_owned_ex(
+               &vc, 3102u, 512u, 512u, GM_PF_RGBA16Float, 2310ull, false,
+               NULL, NULL, &img_nost, &vs_nost, &is_new, &lay, &usage, &flags, &has_storage) == VK_SUCCESS);
+    assert(!has_storage && (usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0u);
+    gm_vs_cache_put(&vc, vs_nost);
+
+    mock_vs_ios_owner_t st_mismatch_owner = { .vc = &vc, .id = 2002u };
+    assert(gm_vs_cache_bind_display_owned_ex(
+               &vc, 3102u, 512u, 512u, GM_PF_RGBA16Float, 2320ull, true,
+               &st_mismatch_owner, mock_vs_ios_owner_release,
+               &img_nost, &vs_nost, &is_new, &lay, &usage, &flags, &has_storage) ==
+           VK_ERROR_FORMAT_NOT_SUPPORTED);
+    assert(st_mismatch_owner.release_calls == 1u && st_mismatch_owner.unlocked_ok);
+    mock.omit_storage_image_support = false;
+
+    /* 4. Cross-CB needs_read_barrier set on write seed / mark_dirty and consumed on lookup_existing_ex. */
+    gm_vs_cache_set_seed(&vc, vs_id, 55u, true, 3000ull);
+    gm_vs_cache_put(&vc, vs_id);
+
+    bool needs_barrier = false;
+    uint32_t out_seed = 0u;
+    bool seed_valid = false;
+    assert(gm_vs_cache_lookup_existing_ex(&vc, 3000u, 512u, 512u, GM_PF_BGRA8Unorm,
+                                          &img, &vs_id, &lay, &out_seed, &seed_valid,
+                                          &usage, &flags, &has_storage, &needs_barrier));
+    assert(seed_valid && out_seed == 55u && has_storage && needs_barrier);
+    gm_vs_cache_put(&vc, vs_id);
+
+    /* Second lookup without an intervening write observes needs_barrier == false. */
+    assert(gm_vs_cache_lookup_existing_ex(&vc, 3000u, 512u, 512u, GM_PF_BGRA8Unorm,
+                                          &img, &vs_id, &lay, &out_seed, &seed_valid,
+                                          &usage, &flags, &has_storage, &needs_barrier));
+    assert(!needs_barrier);
+    gm_vs_cache_put(&vc, vs_id);
+
+    gm_vs_cache_mark_dirty(&vc, vs_id, 3500ull);
+    assert(gm_vs_cache_lookup_existing_ex(&vc, 3000u, 512u, 512u, GM_PF_BGRA8Unorm,
+                                          &img, &vs_id, &lay, &out_seed, &seed_valid,
+                                          &usage, &flags, &has_storage, &needs_barrier));
+    assert(needs_barrier);
+    gm_vs_cache_put(&vc, vs_id);
+
+    /* Reset cache cleanly for exact Class 2 byte-ceiling verification (256 / 96 / 0 MiB). */
+    gm_vs_cache_destroy(&vc);
+    assert(admit_owner.release_calls == 1u);
+
+    gm_vs_cache_init(&vc, &vkd, &pool, true, false);
+    assert(gm_vs_cache_class2_active_cap(&vc) == (256ull << 20));
+    gm_vs_cache_set_vram_pressure(&vc, 1u);
+    assert(gm_vs_cache_class2_active_cap(&vc) == (96ull << 20));
+    gm_vs_cache_set_vram_pressure(&vc, 2u);
+    assert(gm_vs_cache_class2_active_cap(&vc) == 0ull);
+    gm_vs_cache_set_vram_pressure(&vc, 0u);
+
+    /* Admit a Class 1 display swapchain surface (64 MiB): MUST NOT count toward class2_vram_bytes. */
+    uint64_t c1_id = 0ull;
+    assert(gm_vs_cache_bind_display_owned_ex(
+               &vc, 4000u, 4096u, 2048u, GM_PF_RGBA16Float, 1000ull, false,
+               NULL, NULL, &img, &c1_id, &is_new, &lay, &usage, &flags, &has_storage) == VK_SUCCESS);
+    assert(vc.class2_vram_bytes == 0ull);
+    gm_vs_cache_put(&vc, c1_id);
+
+    /* Fill Class 2 to exact 256 MiB ceiling: 4 x 64 MiB (4096x2048 RGBA16Float), all dirty. */
+    uint64_t c2_ids[4] = { 0 };
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t sid = 4100u + i;
+        assert(gm_vs_cache_observe_and_bind(&vc, sid, 4096u, 2048u, GM_PF_RGBA16Float,
+                                            "HDRProcessor", 2000ull + i * 100ull, &img, &vs_id) == VK_INCOMPLETE);
+        assert(gm_vs_cache_observe_and_bind(&vc, sid, 4096u, 2048u, GM_PF_RGBA16Float,
+                                            "HDRProcessor", 2010ull + i * 100ull, &img, &vs_id) == VK_SUCCESS);
+        c2_ids[i] = vs_id;
+        gm_vs_cache_mark_dirty(&vc, vs_id, 2020ull + i * 100ull);
+        gm_vs_cache_put(&vc, vs_id);
+    }
+    assert(vc.class2_vram_bytes == (256ull << 20));
+
+    /* 5th 64 MiB Class 2 surface fails closed (OOM -> Path 3) because all 4 resident entries are dirty
+     * and sync admission NEVER flushes dirty entries on ws_main_thread! */
+    assert(gm_vs_cache_observe_and_bind(&vc, 4104u, 4096u, 2048u, GM_PF_RGBA16Float,
+                                        "HDRProcessor", 3000ull, &img, &vs_id) == VK_INCOMPLETE);
+    assert(gm_vs_cache_observe_and_bind(&vc, 4104u, 4096u, 2048u, GM_PF_RGBA16Float,
+                                        "HDRProcessor", 3010ull, &img, &vs_id) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(vc.class2_vram_bytes == (256ull << 20));
+
+    /* Mark oldest Class 2 entry clean -> next Class 2 admission evicts ONLY the clean LRU entry. */
+    uint32_t dummy_flush = 0u;
+    assert(gm_vs_cache_flush_one(&vc, c2_ids[0], count_flush_one_cb, &dummy_flush));
+    assert(dummy_flush == 1u);
+    assert(gm_vs_cache_observe_and_bind(&vc, 4105u, 4096u, 2048u, GM_PF_RGBA16Float,
+                                        "HDRProcessor", 4000ull, &img, &vs_id) == VK_INCOMPLETE);
+    assert(gm_vs_cache_observe_and_bind(&vc, 4105u, 4096u, 2048u, GM_PF_RGBA16Float,
+                                        "HDRProcessor", 4010ull, &img, &vs_id) == VK_SUCCESS);
+    gm_vs_cache_mark_dirty(&vc, vs_id, 4020ull);
+    gm_vs_cache_put(&vc, vs_id);
+    assert(vc.class2_vram_bytes == (256ull << 20));
+
+    /* 5. WARN pressure (96 MiB cap): async eviction flushes dirty entries outside surface_mu
+     *    (proven by acquiring Rank 2 queue_mu inside callback!) until class2_vram_bytes <= 96 MiB. */
+    gm_vs_cache_set_vram_pressure(&vc, 1u);
+    assert(gm_vs_cache_class2_over_cap(&vc));
+    vs_flush_rank_ctx_t pctx = { .vkd = &vkd, .calls = 0u };
+    uint32_t evicted_warn = gm_vs_cache_evict_class2_for_pressure(&vc, vs_flush_acquires_queue_mu_cb, &pctx);
+    assert(evicted_warn == 3u && pctx.calls == 3u);
+    assert(vc.class2_vram_bytes == (64ull << 20));
+    assert(!gm_vs_cache_class2_over_cap(&vc));
+
+    /* 6. CRITICAL pressure (0 MiB cap): new Class 2 binds fail closed, pressure eviction drains to 0,
+     *    while Class 1 display swapchain surface (sid 4000) stays untouched! */
+    gm_vs_cache_set_vram_pressure(&vc, 2u);
+    assert(gm_vs_cache_class2_over_cap(&vc));
+    assert(gm_vs_cache_observe_and_bind(&vc, 4199u, 512u, 512u, GM_PF_BGRA8Unorm,
+                                        "HDRProcessor", 5000ull, &img, &vs_id) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    uint32_t evicted_crit = gm_vs_cache_evict_class2_for_pressure(&vc, vs_flush_acquires_queue_mu_cb, &pctx);
+    assert(evicted_crit == 1u && pctx.calls == 4u);
+    assert(vc.class2_vram_bytes == 0ull);
+    assert(!gm_vs_cache_class2_over_cap(&vc));
+
+    /* Class 1 display surface 4000 is still resident. */
+    assert(gm_vs_cache_lookup_existing(&vc, 4000u, 4096u, 2048u, GM_PF_RGBA16Float,
+                                       &img, &vs_id, &lay, NULL, NULL));
+    assert(vs_id == c1_id);
+    gm_vs_cache_put(&vc, vs_id);
+
+    gm_vs_cache_destroy(&vc);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&vkd);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -1136,6 +1358,7 @@ int main(void) {
     test_fullbar_default_on_atomic_bind_pitch_and_concurrent_miss();
     test_shadow_refcnt_deferred_retire_fence_lru_and_nonws_gates();
     test_vs_cache_ios_owner_retain_evict_and_destroy();
+    test_class2_storage_barrier_leak_fix_and_pressure_caps();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

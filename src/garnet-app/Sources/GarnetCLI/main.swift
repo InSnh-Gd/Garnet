@@ -399,7 +399,7 @@ struct GarnetCLI {
             if parsed.flags.contains("--json") {
                 try emitJSON(res)
             } else {
-                print("Experimental Dual Display (DP + HDMI) \(res.enabled ? "ENABLED (garnet-dual-display=1)" : "DISABLED"): \(res.configPath)")
+                print("Dual Display (DP + HDMI) \(res.enabled ? "ENABLED (default)" : "DISABLED (garnet-dual-display=0)"): \(res.configPath)")
                 print("  Backup: \(res.backupPath)")
                 if !res.removedLegacyTokens.isEmpty {
                     print("  Cleaned legacy boot-args: \(res.removedLegacyTokens.joined(separator: " "))")
@@ -971,7 +971,7 @@ struct GarnetCLI {
           configure-oc --config <EFI-or-config.plist> [--mode full|small|auxkc|bootkc] [--bar full|small] [--install-mode auxkc|bootkc] [--amfi anchor|legacy] [--seal-ssv] [--payload <dir>] [--json]
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]
           dual-display <status|enable|disable> [--config <EFI-or-config.plist>] [--json]
-            One-click experimental automatic DP + HDMI dual display toggle (garnet-dual-display=1, reboot required).
+            Toggle automatic DP + HDMI dual display (enabled by default; sets garnet-dual-display=0 to disable, reboot required).
           install [--payload <dir>] [--mode auxkc|bootkc] [--with-vulkan|--without-vulkan] [--experimental-navi48] [--dry-run] [--json]
             Use --mode bootkc for Full SIP (0x00000000) Data-volume + firmware install (zero AuxKC).
           rebuild-aux [--dry-run] [--sysroot <dir>] [--json]

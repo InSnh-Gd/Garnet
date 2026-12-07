@@ -188,6 +188,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     NSMutableArray<NSValue *> *_deferredQueryPools;
     NSMutableArray<RDNA4ResidencySnapshot *> *_residencySnaps;
     BOOL _scheduleAfterPublish;
+    BOOL _hasNonVsIOSWrite;
     RDNA4CommandSegment *_curSegment;
     NSMutableArray<RDNA4CommandSegment *> *_eventSegments;
     BOOL _asyncCommitted;
