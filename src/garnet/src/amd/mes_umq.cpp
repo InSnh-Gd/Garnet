@@ -718,14 +718,15 @@ kern_return_t MesUmqManager::destroyQueue(const DeviceContext &dev,
         IOLockUnlock(lock_);
         return kIOReturnNotFound;
     }
-    const uint32_t sessSlot = table_.slots[gslot].session_slot;
-    const uint32_t qType    = mes_queue_type_for(table_.slots[gslot].queue_type);
-    const uint32_t dbOff    = table_.slots[gslot].doorbell_dword_offset;
-    const uint64_t gangCtx  = table_.slots[gslot].gang_ctx_gpu_va;
-    const bool wasMapped    = table_.slots[gslot].hw_mapped;
-    const bool hung         = table_.quarantined;
-    const bool hadGfxOff    = gfxOffHeld_[gslot];
-    UmqQueueBacking qb      = queueBacking_[gslot];
+    const uint32_t sessSlot  = table_.slots[gslot].session_slot;
+    const uint16_t slotPasid = table_.slots[gslot].process_id;
+    const uint32_t qType     = mes_queue_type_for(table_.slots[gslot].queue_type);
+    const uint32_t dbOff     = table_.slots[gslot].doorbell_dword_offset;
+    const uint64_t gangCtx   = table_.slots[gslot].gang_ctx_gpu_va;
+    const bool wasMapped     = table_.slots[gslot].hw_mapped;
+    const bool hung          = table_.quarantined;
+    const bool hadGfxOff     = gfxOffHeld_[gslot];
+    UmqQueueBacking qb       = queueBacking_[gslot];
     table_.slots[gslot].hw_mapped = false;
     queueBacking_[gslot]    = UmqQueueBacking{};
     savedMesIn_[gslot]      = MESAddQueueInput{};
@@ -759,6 +760,10 @@ kern_return_t MesUmqManager::destroyQueue(const DeviceContext &dev,
         }
     }
     garnet_umq_release_slot(&table_, gslot);
+    if (!keepDma && wasMapped && slotPasid != 0u && sessSlot < GARNET_UMQ_MAX_SESSIONS &&
+        garnet_umq_session_active_count(&table_, sessionToken) == 0u) {
+        evictedPasid_[sessSlot] = slotPasid;
+    }
     syncActiveCountLocked();
     releaseSessionProcCtxLocked(sessSlot, keepDma, &procToFree, &retainProc);
     IOLockUnlock(lock_);
@@ -828,9 +833,6 @@ bool MesUmqManager::releaseSession(const DeviceContext &dev,
         const bool hadGfxOff    = gfxOffHeld_[gslot];
         UmqQueueBacking qb      = queueBacking_[gslot];
         table_.slots[gslot].hw_mapped = false;
-        if (preserveLeakRecord && sessSlot < GARNET_UMQ_MAX_SESSIONS && slotPasid != 0u) {
-            evictedPasid_[sessSlot] = slotPasid;
-        }
         queueBacking_[gslot]    = UmqQueueBacking{};
         savedMesIn_[gslot]      = MESAddQueueInput{};
         gfxOffHeld_[gslot]      = false;
@@ -862,6 +864,8 @@ bool MesUmqManager::releaseSession(const DeviceContext &dev,
             if (preserveLeakRecord && sessSlot < GARNET_UMQ_MAX_SESSIONS) {
                 leakedSessionToken_[sessSlot] = sessionToken;
             }
+        } else if (wasMapped && slotPasid != 0u && sessSlot < GARNET_UMQ_MAX_SESSIONS) {
+            evictedPasid_[sessSlot] = slotPasid;
         }
         garnet_umq_release_slot(&table_, gslot);
         syncActiveCountLocked();

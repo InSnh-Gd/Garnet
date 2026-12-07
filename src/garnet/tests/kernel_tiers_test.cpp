@@ -1555,17 +1555,35 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               foundSlot == 5u && evicted,
               "findSessionByPasid identifies stale IH burst packets for already-evicted PASID");
 
-        // Reusing slot 5 with a new session clears evictedPasid_ for old pasid5.
+        // Reusing slot 5 with a new dual-queue session clears evictedPasid_ for old pasid5.
+        // Destroying 1st of 2 queues keeps pasid5New active; destroying last queue arms evictedPasid_.
+        rdna4n_umq_create_out cleanOutB{};
         const uint16_t pasid5New = garnet_umq_session_pasid(5u, 56u);
         check(mgr.createQueue(dev, gmc, mes, 5u, 0x9056ull, pasid5New, 0x555600000ull, in0a, ctrl0a, &cleanOut) == kIOReturnSuccess &&
+              mgr.createQueue(dev, gmc, mes, 5u, 0x9056ull, pasid5New, 0x555600000ull, in0b, ctrl0b, &cleanOutB) == kIOReturnSuccess &&
               !mgr.findSessionByPasid(pasid5, &foundSlot, &foundTok, &evicted) &&
               mgr.findSessionByPasid(pasid5New, &foundSlot, &foundTok, &evicted) &&
               foundSlot == 5u && foundTok == 0x9056ull && !evicted,
-              "new queue on slot 5 clears prior evictedPasid_ and binds new PASID");
-        check(mgr.releaseSession(dev, gmc, mes, 0x9056ull) == true,
-              "cleanup slot 5 reused session succeeds");
+              "new dual-queue session on slot 5 clears prior evictedPasid_ and binds new PASID");
+        check(mgr.destroyQueue(dev, gmc, mes, 0x9056ull, cleanOut.queue_id) == kIOReturnSuccess &&
+              mgr.findSessionByPasid(pasid5New, &foundSlot, &foundTok, &evicted) &&
+              foundSlot == 5u && foundTok == 0x9056ull && !evicted,
+              "destroying 1st of 2 queues keeps PASID active (not marked evicted)");
+        check(mgr.destroyQueue(dev, gmc, mes, 0x9056ull, cleanOutB.queue_id) == kIOReturnSuccess &&
+              mgr.findSessionByPasid(pasid5New, &foundSlot, &foundTok, &evicted) &&
+              foundSlot == 5u && evicted,
+              "destroying last queue of session arms evictedPasid_ to absorb draining IH faults");
 
-        // Failed async fault eviction on slot 6: preserveLeakRecord=true retains leakedSessionToken_ for n1c_close().
+        // Normal n1c_close releaseSession (preserveLeakRecord=false) ALSO arms evictedPasid_ on clean removal.
+        const uint16_t pasid5Close = garnet_umq_session_pasid(5u, 57u);
+        check(mgr.createQueue(dev, gmc, mes, 5u, 0x9057ull, pasid5Close, 0x555700000ull, in0a, ctrl0a, &cleanOut) == kIOReturnSuccess &&
+              mgr.releaseSession(dev, gmc, mes, 0x9057ull) == true &&
+              mgr.findSessionByPasid(pasid5Close, &foundSlot, &foundTok, &evicted) &&
+              foundSlot == 5u && evicted,
+              "clean n1c_close releaseSession arms evictedPasid_ to absorb draining IH faults");
+
+        // Failed async fault eviction on slot 6: preserveLeakRecord=true retains leakedSessionToken_ for n1c_close()
+        // and MUST NOT arm evictedPasid_ because MES_REMOVE_QUEUE failed (queue still mapped in hardware).
         rdna4n_umq_create_out leakIsoOut{};
         const uint16_t pasid6 = garnet_umq_session_pasid(6u, 66u);
         check(mgr.createQueue(dev, gmc, mes, 6u, 0x9006ull, pasid6, 0x666600000ull, in0a, ctrl0a, &leakIsoOut) == kIOReturnSuccess,
@@ -1575,9 +1593,8 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               mgr.sessionHasLeakedQueue(0x9006ull),
               "failed async fault eviction with preserveLeakRecord=true retains leak record for n1c_close");
         hw.nextRemoveRc = kIOReturnSuccess;
-        check(mgr.findSessionByPasid(pasid6, &foundSlot, &foundTok, &evicted) &&
-              foundSlot == 6u && evicted,
-              "failed async fault eviction still absorbs stale IH burst packets");
+        check(!mgr.findSessionByPasid(pasid6, &foundSlot, &foundTok, &evicted),
+              "failed MES_REMOVE_QUEUE does NOT arm evictedPasid_ (fail-closed on un-removed queue)");
         check(mgr.releaseSession(dev, gmc, mes, 0x9006ull) == false &&
               !mgr.sessionHasLeakedQueue(0x9006ull),
               "subsequent n1c_close releaseSession still observes mustLeak=true and clears leak record");

@@ -52,12 +52,10 @@ void utcl2_async_recover_cb(thread_call_param_t, thread_call_param_t) {
                     if (clean) {
                         (void)flush_mes_vmids();
                     } else {
-                        AMDGPU_LOG("hang", "utcl2: MES UMQ evict incomplete slot=%u tok=0x%llx (mesTimeout=%u)",
+                        AMDGPU_LOG("hang", "utcl2: MES UMQ evict failed slot=%u tok=0x%llx (mesTimeout=%u)",
                                    s, static_cast<unsigned long long>(tok), mes_timeout_seen() ? 1u : 0u);
-                        if (mes_timeout_seen()) {
-                            hang_announce("utcl2-mes-umq-evict-timeout");
-                            break;
-                        }
+                        hang_announce("utcl2-mes-umq-evict-failed");
+                        break;
                     }
                 }
             }
@@ -456,7 +454,7 @@ void n1c_handle_utcl2_fault(const IHEntry &entry) {
         bool alreadyQuarantined = false;
         if (rdna4utcl2::is_mes_vmid(pkt.vmid)) {
             if (umqPasidHit && umqEvictedHit) {
-                // Stale in-flight IH fault packet from a UMQ session already isolated & evicted.
+                // Stale in-flight IH fault packet from a UMQ session already isolated & removed.
                 mesUmqOwner = true;
                 alreadyQuarantined = true;
             } else if (umqPasidHit && umqOwnerSlot < kMaxSessions) {
@@ -468,7 +466,14 @@ void n1c_handle_utcl2_fault(const IHEntry &entry) {
                         ownerSess = cand;
                         mesUmqOwner = true;
                         alreadyQuarantined = __atomic_load_n(&cand->faulted, __ATOMIC_ACQUIRE);
+                    } else {
+                        // Active non-WS UMQ session closed concurrently while IH entry was draining.
+                        mesUmqOwner = true;
+                        alreadyQuarantined = true;
                     }
+                } else {
+                    mesUmqOwner = true;
+                    alreadyQuarantined = true;
                 }
             }
         } else {

@@ -3194,7 +3194,9 @@ IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
         const IOReturn drc = gMesUmq.destroyQueue(*gCtx->dev, gCtx->gmc, gCtx->mes, tok, out->queue_id);
         if (drc == kIOReturnSuccess || drc == kIOReturnNotFound) {
             if (Session *sr = session_acquire(ref)) {
-                umq_unpin_slot_locked(sr, pinIdx);
+                if (drc == kIOReturnSuccess || !gMesUmq.sessionHasLeakedQueue(tok)) {
+                    umq_unpin_slot_locked(sr, pinIdx);
+                }
                 IOLockUnlock(sr->lock);
             }
         }
@@ -3224,10 +3226,12 @@ IOReturn n1c_umq_destroy(const N1cRef &ref, uint32_t queueId) {
     }
     if (rc == kIOReturnSuccess || rc == kIOReturnNotFound) {
         if (Session *sr = session_acquire(ref)) {
-            for (uint32_t q = 0u; q < GARNET_UMQ_MAX_QUEUES_PER_SESSION; ++q) {
-                if (sr->umqPins[q].active && sr->umqPins[q].queue_id == queueId) {
-                    umq_unpin_slot_locked(sr, q);
-                    break;
+            if (rc == kIOReturnSuccess || !gMesUmq.sessionHasLeakedQueue(tok)) {
+                for (uint32_t q = 0u; q < GARNET_UMQ_MAX_QUEUES_PER_SESSION; ++q) {
+                    if (sr->umqPins[q].active && sr->umqPins[q].queue_id == queueId) {
+                        umq_unpin_slot_locked(sr, q);
+                        break;
+                    }
                 }
             }
             IOLockUnlock(sr->lock);
