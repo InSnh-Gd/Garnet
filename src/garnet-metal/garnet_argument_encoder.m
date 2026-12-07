@@ -12,6 +12,7 @@
 #define RDNA4S_TRACE(...) ((void)0)
 #include "garnet_stitch_reflection.h"
 #undef RDNA4S_TRACE
+#include "garnet_airr_synth.h"
 #include "garnet_arguments_internal.h"
 
 #ifndef RDNA4_ARGUMENT_INC
@@ -131,6 +132,23 @@ _Static_assert(sizeof(RDNA4CompilerCacheStats) == 8, "MTLCompiler cache stats AB
         return;
     }
     if (!data) {
+        if (!wantStitch && function) {
+            NSData *bc = rdna4_fn_bitcode_data(function);
+            if (bc.length > 0u) {
+                NSString *fnName = [function respondsToSelector:@selector(name)] ? [(id<MTLFunction>)function name] : nil;
+                uint8_t *synthBytes = NULL;
+                size_t synthLen = 0u;
+                if (gm_airr_synthesize_from_bitcode((const uint8_t *)bc.bytes, bc.length,
+                                                    fnName ? fnName.UTF8String : NULL,
+                                                    &synthBytes, &synthLen)) {
+                    dispatch_data_t result = dispatch_data_create(synthBytes, synthLen, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
+                    if (!result) free(synthBytes);
+                    completion(result ? 0 : 1, result,
+                               result ? nil : @"Failed to create synthesized AIR reflection data");
+                    return;
+                }
+            }
+        }
         completion(1, wantStitch ? rdna4_reflection_error_data() : NULL, @"Function has no AIR reflection data");
         return;
     }
