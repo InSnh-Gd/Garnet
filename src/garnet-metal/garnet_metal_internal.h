@@ -1102,6 +1102,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     NSUInteger _iosPlane;
     NSUInteger _iosBpr;
     BOOL _iosLinear;
+    BOOL _bufLinear;
     BOOL _hostReadOnly;
     BOOL _isView;
     BOOL _framebufferOnly;

@@ -28,7 +28,6 @@
 
 @interface RDNA4Texture () {
 @public
-    BOOL _bufLinear;
     BOOL _linearSubmitted;
     BOOL _bufCopyInitialDirty;
     _Atomic bool _iosInitialDirty;
