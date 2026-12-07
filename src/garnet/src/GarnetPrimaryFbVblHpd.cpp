@@ -585,10 +585,13 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                                                 /*forceRetrain=*/true, /*deferPostModePolicy=*/true) ==
                         kIOReturnSuccess) {
                         fCurrentMode = targetMode;
+                        publishActiveModeDimsLocked();
                         syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
                         optimizeDet0AndUclkLocked(drv);
                         didRecover = true;
                     }
+                } else if (refreshed) {
+                    publishActiveModeDimsLocked();
                 }
                 if (auxHeld) {
                     rdna4dcn::ddc_aux_set_modeset_active(lockedAux, false);

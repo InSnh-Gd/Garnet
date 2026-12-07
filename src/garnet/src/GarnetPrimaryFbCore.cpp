@@ -34,6 +34,7 @@
 #include "amd/native_disp.h"
 #include "dcn/agdc_service.hpp"
 #include "dcn/dcn.hpp"
+#include "dcn/dcn41_cursor_pure.h"
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn_hdmi_modeset.h"
 #include "dcn/dcn_multihead.h"
@@ -440,6 +441,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     rebuildModeTableLocked();
     fCurrentMode  = static_cast<IODisplayModeID>(fModes.activeModeId);
     fCurrentDepth = 0;
+    publishActiveModeDimsLocked();
     IOLockUnlock(fFbLock);
 
     // Guard against dual-RDNA4 GPU split-brain: if GarnetDriver already claimed
@@ -673,6 +675,37 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
     }
 }
 
+void AMDGarnetPrimaryFramebuffer::publishActiveModeDimsLocked(IODisplayModeID modeId) {
+    uint32_t timingW = fConsoleW;
+    uint32_t timingH = fConsoleH;
+    uint32_t scaledW = fConsoleW;
+    uint32_t scaledH = fConsoleH;
+    rdna4edidmodes::DetailedTiming t {};
+    if (rdna4fbprimary::modeForId(fModes, modeId, &t) && t.width > 0u && t.height > 0u) {
+        timingW = t.width;
+        timingH = t.height;
+        scaledW = t.width;
+        scaledH = t.height;
+        rdna4fbprimary::InstalledMode im {};
+        if (rdna4fbprimary::installedModeForId(fModes, modeId, &im)) {
+            scaledW = im.nominalWidth();
+            scaledH = im.nominalHeight();
+        }
+    }
+    const uint64_t packed = rdna4cursor::pack_cursor_mode_dims(timingW, timingH, scaledW, scaledH);
+    __atomic_store_n(&fActiveModeDims, packed, __ATOMIC_RELEASE);
+}
+
+void AMDGarnetPrimaryFramebuffer::publishActiveModeDimsLocked() {
+    publishActiveModeDimsLocked(fCurrentMode);
+}
+
+void AMDGarnetPrimaryFramebuffer::loadActiveModeDims(uint32_t *timingW, uint32_t *timingH,
+                                                     uint32_t *scaledW, uint32_t *scaledH) const {
+    const uint64_t packed = __atomic_load_n(&fActiveModeDims, __ATOMIC_ACQUIRE);
+    rdna4cursor::unpack_cursor_mode_dims(packed, timingW, timingH, scaledW, scaledH);
+}
+
 // ---- GarnetDisplayDdc zero-fbLock helpers ----------------------------------
 GarnetDdcHeadConfig AMDGarnetPrimaryFramebuffer::buildDdcHeadConfigLocked() const {
     GarnetDdcHeadConfig cfg {};
@@ -797,6 +830,7 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
             }
         }
     }
+    publishActiveModeDimsLocked();
 
     // Headless boot (0 monitors) must not expose a phantom connected display.
     bool anyHpdSense = false;
@@ -874,6 +908,7 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
             if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &tmp)) {
                 fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
             }
+            publishActiveModeDimsLocked();
             shouldPublish = true;
             controllerUp = fControllerUp;
             connected = fDisplayConnected;
@@ -883,6 +918,7 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
 
     if (shouldPublish) {
         publishTimingRangeProperty();
+        reprogramCursorAfterModeset();
         RDNA4LOG("primary-fb: boot sequence finished without armed accelerator; "
                  "gating 30-bit FB, scaled HiDPI, and accelerator-backed mode flag off");
         if (controllerUp && connected) {
@@ -1050,6 +1086,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
     if (fDpmsBlanked) {
         fCurrentMode  = displayMode;
         fCurrentDepth = depth;
+        publishActiveModeDimsLocked();
         if (targetIsHdr10) {
             fHdrRequested = true;
         } else if (!fHdrMetaValid) {
@@ -1124,6 +1161,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
             }
             fCurrentMode  = displayMode;
             fCurrentDepth = appliedDepth;
+            publishActiveModeDimsLocked();
         }
     }
 
@@ -1400,9 +1438,15 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
                 fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
                 fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
         }
+        const uint64_t prevDims = __atomic_load_n(&fActiveModeDims, __ATOMIC_ACQUIRE);
+        publishActiveModeDimsLocked();
+        const bool dimsChanged = (__atomic_load_n(&fActiveModeDims, __ATOMIC_ACQUIRE) != prevDims);
         IOLockUnlock(fFbLock);
         if (resetCurrent && agdcSnap.valid) {
             rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
+        }
+        if (dimsChanged) {
+            reprogramCursorAfterModeset();
         }
         removeProperty(kIOFBDetailedTimingsKey);
         return kIOReturnSuccess;
@@ -1487,7 +1531,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
             fLinkBpc, fLinkBpcCap, allow30, fHdrAdvOn, fHdr10Gate, fHdrActive,
             fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
     }
+    const uint64_t prevDims = __atomic_load_n(&fActiveModeDims, __ATOMIC_ACQUIRE);
+    publishActiveModeDimsLocked();
+    const bool dimsChanged = (__atomic_load_n(&fActiveModeDims, __ATOMIC_ACQUIRE) != prevDims);
     IOLockUnlock(fFbLock);
+
+    if (dimsChanged) {
+        reprogramCursorAfterModeset();
+    }
 
     if (acceptedCount > 0u) {
         if (OSArray *filtered = OSArray::withCapacity(static_cast<unsigned int>(acceptedCount))) {

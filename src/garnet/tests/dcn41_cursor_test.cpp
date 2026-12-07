@@ -734,6 +734,272 @@ void test_cm_bypass_enable_for_cursor() {
 	check(mock.regs[kSeg2HubpCursorSize] == (128u | (128u << 16)), "128x128 CURSOR_SIZE is 1-based");
 }
 
+void test_scaled_cursor_dims_and_positions() {
+	using namespace rdna4cursor;
+
+	// Tear-free 64-bit mode-dimension packing/unpacking round-trip and clamp.
+	{
+		const uint64_t packed = pack_cursor_mode_dims(3840u, 2160u, 5120u, 2880u);
+		uint32_t tw = 0u, th = 0u, sw = 0u, sh = 0u;
+		unpack_cursor_mode_dims(packed, &tw, &th, &sw, &sh);
+		check(tw == 3840u && th == 2160u && sw == 5120u && sh == 2880u,
+		      "pack/unpack_cursor_mode_dims preserves timing and scaled dims");
+		const uint64_t clamped = pack_cursor_mode_dims(70000u, 0u, 80000u, 4320u);
+		unpack_cursor_mode_dims(clamped, &tw, &th, &sw, &sh);
+		check(tw == 0xffffu && th == 0u && sw == 0xffffu && sh == 4320u,
+		      "pack_cursor_mode_dims clamps values > 65535 safely");
+	}
+
+	// 1:1 identity pass-through when scaled == timing or any dim is 0.
+	{
+		uint32_t ow = 0u, oh = 0u, ohx = 0u, ohy = 0u;
+		scale_cursor_dims(64u, 128u, 10u, 12u, 3840u, 2160u, 3840u, 2160u, &ow, &oh, &ohx, &ohy);
+		check(ow == 64u && oh == 128u && ohx == 10u && ohy == 12u,
+		      "1:1 identity preserves raw cursor dims and hotspot");
+		int32_t ox = 0, oy = 0;
+		scale_cursor_position(1910, 1068, 10u, 12u, ohx, ohy, 3840u, 2160u, 3840u, 2160u, &ox, &oy);
+		check(ox == 1910 && oy == 1068, "1:1 identity preserves cursor position");
+
+		scale_cursor_dims(64u, 128u, 10u, 12u, 0u, 2880u, 3840u, 2160u, &ow, &oh, &ohx, &ohy);
+		check(ow == 64u && oh == 128u && ohx == 10u && ohy == 12u,
+		      "zero scaledW falls back to 1:1 identity");
+		scale_cursor_position(-10, -12, 10u, 12u, ohx, ohy, 5120u, 2880u, 0u, 2160u, &ox, &oy);
+		check(ox == -10 && oy == -12, "zero timingW falls back to 1:1 position identity");
+	}
+
+	// 5K->4K downscale (5120x2880 -> 3840x2160): center, origin, far edge, negative overhang, HW regs.
+	{
+		uint32_t ow = 0u, oh = 0u, ohx = 0u, ohy = 0u;
+		scale_cursor_dims(64u, 128u, 10u, 10u, 5120u, 2880u, 3840u, 2160u, &ow, &oh, &ohx, &ohy);
+		check(ow == 48u && oh == 96u && ohx == 8u && ohy == 8u,
+		      "5K->4K scales 64x128 hot(10,10) to 48x96 hot(8,8)");
+
+		int32_t ox = 0, oy = 0;
+		// Screen center tip (2560, 1440) -> setCursorState passes (2550, 1430) -> physical tip (1920, 1080)
+		scale_cursor_position(2550, 1430, 10u, 10u, ohx, ohy, 5120u, 2880u, 3840u, 2160u, &ox, &oy);
+		check(ox == 1912 && oy == 1072 && ox + static_cast<int32_t>(ohx) == 1920 &&
+		          oy + static_cast<int32_t>(ohy) == 1080,
+		      "5K->4K screen center maps tip exactly to physical (1920, 1080)");
+
+		// Origin tip (0, 0) -> setCursorState passes (-10, -10) -> out (-8, -8) -> px=0, py=0, hx=8, hy=8
+		scale_cursor_position(-10, -10, 10u, 10u, ohx, ohy, 5120u, 2880u, 3840u, 2160u, &ox, &oy);
+		EncodedPos originPos {};
+		encode_cursor_position(ox, oy, ow, oh, 0u, 0u, 1408000u, &originPos);
+		check(ox == -8 && oy == -8 &&
+		          originPos.px == 0u && originPos.py == 0u &&
+		          originPos.hx == 8u && originPos.hy == 8u,
+		      "5K->4K origin maps tip to physical pixel (0, 0) via HW hotspot (8, 8)");
+
+		// Far bottom-right tip (5119, 2879) -> physical tip (3839, 2159)
+		scale_cursor_position(5109, 2869, 10u, 10u, ohx, ohy, 5120u, 2880u, 3840u, 2160u, &ox, &oy);
+		check(ox == 3831 && oy == 2151 && ox + static_cast<int32_t>(ohx) == 3839 &&
+		          oy + static_cast<int32_t>(ohy) == 2159,
+		      "5K->4K far edge maps tip to physical (3839, 2159)");
+
+		// Negative off-edge tip (-4, -8) -> physical tip (-3, -6) -> out (-11, -14) -> px=0, py=0, hx=11, hy=14
+		scale_cursor_position(-14, -18, 10u, 10u, ohx, ohy, 5120u, 2880u, 3840u, 2160u, &ox, &oy);
+		EncodedPos negPos {};
+		encode_cursor_position(ox, oy, ow, oh, 0u, 0u, 1408000u, &negPos);
+		check(ox == -11 && oy == -14 &&
+		          negPos.px == 0u && negPos.py == 0u &&
+		          negPos.hx == 11u && negPos.hy == 14u,
+		      "5K->4K negative edge scales smoothly and clips via HW hotspot");
+
+		// Program scaled cursor into MockCursorHw and confirm 1-based 48x96 size + physical pos + dstOffset.
+		MockCursorHw mock;
+		CursorPlaneConfig cfg {};
+		cfg.pipe = 0u;
+		cfg.mcAddr = 0x008003ff0000ull;
+		cfg.width = ow;
+		cfg.height = oh;
+		cfg.x = 1912;
+		cfg.y = 1072;
+		cfg.hotX = 0u;
+		cfg.hotY = 0u;
+		cfg.pixClkKhz = 1408000u;
+		cfg.enabled = true;
+		check(program_cursor_plane(mock.hw(), cfg), "program scaled 48x96 cursor succeeds");
+		check(mock.regs[kSeg2HubpCursorSize] == (96u | (48u << 16)),
+		      "scaled 48x96 cursor writes 1-based CURSOR_SIZE=48x96");
+		check(mock.regs[kSeg2HubpCursorPosition] == (1072u | (1912u << 15)),
+		      "scaled cursor writes physical HUBP0_CURSOR_POSITION=(1912, 1072)");
+		check(((mock.regs[kSeg2HubpCursorControl] >> 16) & 3u) == 0u,
+		      "scaled 48-wide cursor uses 64-px pitch");
+	}
+
+	// 6K->4K (6016x3384 -> 3840x2160) and 6720x3780 -> 3840x2160 downscales.
+	{
+		uint32_t ow = 0u, oh = 0u, ohx = 0u, ohy = 0u;
+		int32_t ox = 0, oy = 0;
+		scale_cursor_dims(64u, 128u, 16u, 16u, 6016u, 3384u, 3840u, 2160u, &ow, &oh, &ohx, &ohy);
+		check(ow == 41u && oh == 82u && ohx == 10u && ohy == 10u,
+		      "6K->4K scales 64x128 hot(16,16) to 41x82 hot(10,10)");
+		scale_cursor_position(3008 - 16, 1692 - 16, 16u, 16u, ohx, ohy, 6016u, 3384u, 3840u, 2160u, &ox, &oy);
+		check(ox + static_cast<int32_t>(ohx) == 1920 && oy + static_cast<int32_t>(ohy) == 1080,
+		      "6K->4K center maps tip exactly to physical (1920, 1080)");
+
+		scale_cursor_dims(64u, 128u, 16u, 16u, 6720u, 3780u, 3840u, 2160u, &ow, &oh, &ohx, &ohy);
+		check(ow == 37u && oh == 73u && ohx == 9u && ohy == 9u,
+		      "6720x3780->4K scales 64x128 hot(16,16) to 37x73 hot(9,9)");
+		scale_cursor_position(3360 - 16, 1890 - 16, 16u, 16u, ohx, ohy, 6720u, 3780u, 3840u, 2160u, &ox, &oy);
+		check(ox + static_cast<int32_t>(ohx) == 1920 && oy + static_cast<int32_t>(ohy) == 1080,
+		      "6720x3780->4K center maps tip exactly to physical (1920, 1080)");
+	}
+
+	// 1440p->4K upscale (2560x1440 -> 3840x2160, 1.5x) + max-dim clamp + SubVP eligibility transitions.
+	{
+		uint32_t ow = 0u, oh = 0u, ohx = 0u, ohy = 0u;
+		int32_t ox = 0, oy = 0;
+		scale_cursor_dims(48u, 48u, 8u, 8u, 2560u, 1440u, 3840u, 2160u, &ow, &oh, &ohx, &ohy);
+		check(ow == 72u && oh == 72u && ohx == 12u && ohy == 12u,
+		      "1440p->4K upscales 48x48 hot(8,8) to 72x72 hot(12,12)");
+		scale_cursor_position(1280 - 8, 720 - 8, 8u, 8u, ohx, ohy, 2560u, 1440u, 3840u, 2160u, &ox, &oy);
+		check(ox == 1908 && oy == 1068 && ox + static_cast<int32_t>(ohx) == 1920 &&
+		          oy + static_cast<int32_t>(ohy) == 1080,
+		      "1440p->4K center maps tip exactly to physical (1920, 1080)");
+		// SubVP: raw 48x48 fits 16 KiB SRAM, upscaled 72x72 uses 128-px pitch (36 KiB) -> SubVP ineligible!
+		check(mall_cursor_subvp_eligible(true, 48u, 48u) && !mall_cursor_subvp_eligible(true, ow, oh),
+		      "SubVP eligibility reflects upscaled 72x72 cursor exceeding 16 KiB SRAM");
+
+		// SubVP: raw 64x80 exceeds 16 KiB SRAM, downscaled 5K->4K 48x60 (15 KiB) becomes SubVP eligible!
+		scale_cursor_dims(64u, 80u, 0u, 0u, 5120u, 2880u, 3840u, 2160u, &ow, &oh, &ohx, &ohy);
+		check(ow == 48u && oh == 60u && !mall_cursor_subvp_eligible(true, 64u, 80u) &&
+		          mall_cursor_subvp_eligible(true, ow, oh),
+		      "SubVP eligibility reflects downscaled 48x60 cursor fitting 16 KiB SRAM");
+
+		// Clamped upscale: 128x128 hot(64,64) at 1.5x clamps to 128x128 and keeps hotspot centered at (64,64).
+		scale_cursor_dims(128u, 128u, 64u, 64u, 2560u, 1440u, 3840u, 2160u, &ow, &oh, &ohx, &ohy);
+		check(ow == kCursorMaxDim && oh == kCursorMaxDim && ohx == 64u && ohy == 64u,
+		      "clamped upscale preserves bitmap-aligned hotspot without drift");
+	}
+
+	// Zero / out-of-range / overflow boundary guards (no UB under UBSan).
+	{
+		uint32_t ow = 0u, oh = 0u, ohx = 0u, ohy = 0u;
+		scale_cursor_dims(0u, 0u, 99u, 99u, 5120u, 2880u, 3840u, 2160u, &ow, &oh, &ohx, &ohy);
+		check(ow == 1u && oh == 1u && ohx == 0u && ohy == 0u,
+		      "zero raw dims clamp to 1x1 with hotspot (0,0)");
+		int32_t ox = 0, oy = 0;
+		scale_cursor_position(INT32_MAX, INT32_MIN, 127u, 127u, 64u, 64u, 1u, 1u, 1000000u, 1000000u, &ox, &oy);
+		check(ox == INT32_MAX && oy == INT32_MIN,
+		      "extreme coordinate scaling saturates cleanly to INT32 bounds without overflow");
+		scale_cursor_dims(64u, 64u, 10u, 10u, 5120u, 2880u, 3840u, 2160u, nullptr, nullptr, nullptr, nullptr);
+		scale_cursor_position(100, 100, 10u, 10u, 8u, 8u, 5120u, 2880u, 3840u, 2160u, nullptr, nullptr);
+	}
+}
+
+void test_scale_and_pack_cursor_surface_premult_bilinear() {
+	using namespace rdna4cursor;
+
+	// 1. Identity fast-path matches pack_cursor_surface bit-for-bit.
+	{
+		std::vector<uint32_t> src(64u * 96u, 0u);
+		src[0] = 0xffffffffu;
+		src[10u * 64u + 15u] = 0x80c04020u;
+		src[95u * 64u + 63u] = 0x00ff0000u;
+		std::vector<uint32_t> ref(kCursorPixels, 0xdeadbeefu);
+		std::vector<uint32_t> out(kCursorPixels, 0xbaadf00du);
+		pack_cursor_surface(src.data(), 64u, 96u, ref.data());
+		scale_and_pack_cursor_surface(src.data(), 64u, 96u, 64u, 96u, out.data());
+		check(out == ref, "scale_and_pack identity delegates identically to pack_cursor_surface");
+	}
+
+	// 2. Premultiplied bilinear anti-halo & transparent-color bleed check.
+	// Left half opaque white (0xFFFFFFFF), right half transparent bright red (0x00FF0000) and
+	// transparent black (0x00000000). Premultiplying BEFORE bilinear interpolation must yield
+	// R == G == B == A on every blended edge pixel (zero dark halo, zero red bleed).
+	{
+		std::vector<uint32_t> src(4u * 2u, 0u);
+		// Row 0: opaque white | opaque white | transparent black | transparent black
+		src[0] = 0xffffffffu; src[1] = 0xffffffffu; src[2] = 0x00000000u; src[3] = 0x00000000u;
+		// Row 1: opaque white | opaque white | transparent red   | transparent red
+		src[4] = 0xffffffffu; src[5] = 0xffffffffu; src[6] = 0x00ff0000u; src[7] = 0x00ff0000u;
+
+		std::vector<uint32_t> dst(kCursorPixels, 0xdeadbeefu);
+		scale_and_pack_cursor_surface(src.data(), 4u, 2u, 3u, 2u, dst.data());
+		// Center pixel dx=1 samples exactly x=1.5 (50/50 blend of white and transparent).
+		const uint32_t mid0 = dst[0u * 64u + 1u];
+		const uint32_t mid1 = dst[1u * 64u + 1u];
+		const uint32_t a0 = (mid0 >> 24) & 0xffu, r0 = (mid0 >> 16) & 0xffu,
+		               g0 = (mid0 >> 8) & 0xffu, b0 = mid0 & 0xffu;
+		const uint32_t a1 = (mid1 >> 24) & 0xffu, r1 = (mid1 >> 16) & 0xffu,
+		               g1 = (mid1 >> 8) & 0xffu, b1 = mid1 & 0xffu;
+		check(a0 == 128u && r0 == 128u && g0 == 128u && b0 == 128u,
+		      "premultiplied bilinear blend against transparent black produces 0x80808080 (no dark halo)");
+		check(a1 == 128u && r1 == 128u && g1 == 128u && b1 == 128u,
+		      "premultiplied bilinear blend against transparent red produces 0x80808080 (no red bleed)");
+		check(dst[0u * 64u + 0u] == 0xffffffffu && dst[0u * 64u + 2u] == 0u &&
+		          dst[0u * 64u + 3u] == 0u && dst[2u * 64u] == 0u,
+		      "scaled endpoints and padding outside dstW/dstH are exact and zeroed");
+	}
+
+	// 3. Downscale (64x128 -> 48x96, 64-px pitch) and upscale (48x48 -> 72x72, 128-px pitch):
+	// verify solid color preservation, premultiplied invariant (R,G,B <= A), and pitch padding zeros.
+	{
+		std::vector<uint32_t> solid(64u * 128u, 0x80c06030u);
+		const uint32_t wantSolid = premultiply_argb(0x80c06030u);
+		std::vector<uint32_t> dst(kCursorPixels, 0xdeadbeefu);
+		scale_and_pack_cursor_surface(solid.data(), 64u, 128u, 48u, 96u, dst.data());
+		bool solidOk = true;
+		for (uint32_t y = 0u; y < 96u && solidOk; ++y) {
+			for (uint32_t x = 0u; x < 64u; ++x) {
+				const uint32_t got = dst[y * 64u + x];
+				const uint32_t exp = (x < 48u) ? wantSolid : 0u;
+				if (got != exp) { solidOk = false; break; }
+			}
+		}
+		for (uint32_t i = 96u * 64u; i < kCursorPixels && solidOk; ++i) {
+			if (dst[i] != 0u) solidOk = false;
+		}
+		check(solidOk, "64x128->48x96 preserves solid translucent premultiplied color and zeroes 64-px padding/tail");
+
+		// Upscale 48x48 -> 72x72 (128-px pitch) with mixed alpha gradient.
+		std::vector<uint32_t> grad(48u * 48u, 0u);
+		for (uint32_t y = 0u; y < 48u; ++y) {
+			for (uint32_t x = 0u; x < 48u; ++x) {
+				const uint32_t a = (x + y) * 2u;
+				const uint32_t r = (x * 5u) & 0xffu;
+				const uint32_t g = (y * 5u) & 0xffu;
+				const uint32_t b = 0xc0u;
+				grad[y * 48u + x] = ((a > 255u ? 255u : a) << 24) | (r << 16) | (g << 8) | b;
+			}
+		}
+		dst.assign(kCursorPixels, 0xdeadbeefu);
+		scale_and_pack_cursor_surface(grad.data(), 48u, 48u, 72u, 72u, dst.data());
+		bool upOk = true;
+		for (uint32_t y = 0u; y < 72u && upOk; ++y) {
+			for (uint32_t x = 0u; x < 128u; ++x) {
+				const uint32_t p = dst[y * 128u + x];
+				if (x >= 72u) {
+					if (p != 0u) { upOk = false; break; }
+				} else {
+					const uint32_t a = (p >> 24) & 0xffu;
+					const uint32_t r = (p >> 16) & 0xffu;
+					const uint32_t g = (p >> 8) & 0xffu;
+					const uint32_t b = p & 0xffu;
+					if (r > a || g > a || b > a) { upOk = false; break; }
+				}
+			}
+		}
+		for (uint32_t i = 72u * 128u; i < kCursorPixels && upOk; ++i) {
+			if (dst[i] != 0u) upOk = false;
+		}
+		check(upOk, "48x48->72x72 upscale maintains R,G,B<=A premultiplied invariant and zeroes 128-px padding/tail");
+	}
+
+	// 4. Null / zero / out-of-range fail-closed guards zero dst cleanly.
+	{
+		std::vector<uint32_t> dst(kCursorPixels, 0xdeadbeefu);
+		scale_and_pack_cursor_surface(nullptr, 64u, 64u, 48u, 48u, dst.data());
+		check(dst[0] == 0u && dst[kCursorPixels - 1u] == 0u, "null src zeroes dst cleanly");
+		std::vector<uint32_t> tiny(4u, 0xffffffffu);
+		dst.assign(kCursorPixels, 0xdeadbeefu);
+		scale_and_pack_cursor_surface(tiny.data(), 2u, 2u, 129u, 64u, dst.data());
+		check(dst[0] == 0u && dst[kCursorPixels - 1u] == 0u, "dstW > kCursorMaxDim fails closed with zeroed dst");
+		scale_and_pack_cursor_surface(tiny.data(), 2u, 2u, 4u, 4u, nullptr);
+	}
+}
+
 } // namespace
 
 int main() {
@@ -746,6 +1012,8 @@ int main() {
 	test_cross_mapped_otg_hubp_cursor();
 	test_hidpi_converted_cursor_and_top_left_coords();
 	test_cm_bypass_enable_for_cursor();
+	test_scaled_cursor_dims_and_positions();
+	test_scale_and_pack_cursor_surface_premult_bilinear();
 	std::printf("dcn41_cursor_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

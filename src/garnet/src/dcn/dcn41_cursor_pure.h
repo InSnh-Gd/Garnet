@@ -138,6 +138,169 @@ inline void pack_cursor_128x128(const uint32_t *src, uint32_t srcW, uint32_t src
     pack_cursor_with_pitch(src, srcW, srcH, kCursorPitch, dst);
 }
 
+constexpr uint64_t cursor_clamp_u16(uint32_t v) {
+    return v > 0xffffu ? 0xffffull : static_cast<uint64_t>(v);
+}
+constexpr uint64_t pack_cursor_mode_dims(uint32_t timingW, uint32_t timingH,
+                                         uint32_t scaledW, uint32_t scaledH) {
+    return cursor_clamp_u16(timingW) | (cursor_clamp_u16(timingH) << 16) |
+           (cursor_clamp_u16(scaledW) << 32) | (cursor_clamp_u16(scaledH) << 48);
+}
+inline void unpack_cursor_mode_dims(uint64_t packed, uint32_t *timingW, uint32_t *timingH,
+                                    uint32_t *scaledW, uint32_t *scaledH) {
+    if (timingW) *timingW = static_cast<uint32_t>(packed & 0xffffu);
+    if (timingH) *timingH = static_cast<uint32_t>((packed >> 16) & 0xffffu);
+    if (scaledW) *scaledW = static_cast<uint32_t>((packed >> 32) & 0xffffu);
+    if (scaledH) *scaledH = static_cast<uint32_t>((packed >> 48) & 0xffffu);
+}
+
+inline uint64_t cursor_scale_round_u64(uint32_t v, uint32_t num, uint32_t den) {
+    if (den == 0u || num == den) return static_cast<uint64_t>(v);
+    return (static_cast<uint64_t>(v) * static_cast<uint64_t>(num) + static_cast<uint64_t>(den >> 1)) /
+           static_cast<uint64_t>(den);
+}
+
+inline int64_t cursor_scale_round_i64(int64_t v, uint32_t num, uint32_t den) {
+    if (den == 0u || num == den) return v;
+    const bool neg = v < 0;
+    const uint64_t mag = neg ? (static_cast<uint64_t>(-(v + 1)) + 1ull) : static_cast<uint64_t>(v);
+    const uint64_t q = mag / den;
+    const uint64_t r = mag % den;
+    const uint64_t remScaled = (r * static_cast<uint64_t>(num) + static_cast<uint64_t>(den >> 1)) / den;
+    if (num != 0u && q > (static_cast<uint64_t>(INT64_MAX) - remScaled) / num) {
+        return neg ? INT64_MIN : INT64_MAX;
+    }
+    const uint64_t res = q * static_cast<uint64_t>(num) + remScaled;
+    if (res > static_cast<uint64_t>(INT64_MAX)) return neg ? INT64_MIN : INT64_MAX;
+    return neg ? -static_cast<int64_t>(res) : static_cast<int64_t>(res);
+}
+
+inline void scale_cursor_dims(uint32_t rawW, uint32_t rawH, uint32_t rawHotX, uint32_t rawHotY,
+                              uint32_t scaledW, uint32_t scaledH, uint32_t timingW, uint32_t timingH,
+                              uint32_t *outW, uint32_t *outH, uint32_t *outHotX, uint32_t *outHotY) {
+    uint32_t w = rawW < 1u ? 1u : (rawW > kCursorMaxDim ? kCursorMaxDim : rawW);
+    uint32_t h = rawH < 1u ? 1u : (rawH > kCursorMaxDim ? kCursorMaxDim : rawH);
+    uint32_t hx = rawHotX;
+    uint32_t hy = rawHotY;
+    if (scaledW != 0u && scaledH != 0u && timingW != 0u && timingH != 0u &&
+        (scaledW != timingW || scaledH != timingH)) {
+        const uint64_t sw = cursor_scale_round_u64(w, timingW, scaledW);
+        const uint64_t sh = cursor_scale_round_u64(h, timingH, scaledH);
+        const uint32_t dstW = sw < 1ull ? 1u : (sw > kCursorMaxDim ? kCursorMaxDim : static_cast<uint32_t>(sw));
+        const uint32_t dstH = sh < 1ull ? 1u : (sh > kCursorMaxDim ? kCursorMaxDim : static_cast<uint32_t>(sh));
+        // Map hotspot through actual resampled bitmap ratio so clamping dstW/dstH to kCursorMaxDim
+        // keeps the hotspot aligned with the drawn tip pixel.
+        const uint64_t shx = cursor_scale_round_u64(rawHotX, dstW, w);
+        const uint64_t shy = cursor_scale_round_u64(rawHotY, dstH, h);
+        w = dstW;
+        h = dstH;
+        hx = shx > static_cast<uint64_t>(w - 1u) ? (w - 1u) : static_cast<uint32_t>(shx);
+        hy = shy > static_cast<uint64_t>(h - 1u) ? (h - 1u) : static_cast<uint32_t>(shy);
+    } else {
+        if (hx >= w) hx = w - 1u;
+        if (hy >= h) hy = h - 1u;
+    }
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+    if (outHotX) *outHotX = hx;
+    if (outHotY) *outHotY = hy;
+}
+
+inline void scale_cursor_position(int32_t x, int32_t y,
+                                  uint32_t rawHotX, uint32_t rawHotY,
+                                  uint32_t outHotX, uint32_t outHotY,
+                                  uint32_t scaledW, uint32_t scaledH,
+                                  uint32_t timingW, uint32_t timingH,
+                                  int32_t *outX, int32_t *outY) {
+    int32_t px = x;
+    int32_t py = y;
+    if (scaledW != 0u && scaledH != 0u && timingW != 0u && timingH != 0u &&
+        (scaledW != timingW || scaledH != timingH)) {
+        const int64_t tipX = static_cast<int64_t>(x) + static_cast<int64_t>(rawHotX);
+        const int64_t tipY = static_cast<int64_t>(y) + static_cast<int64_t>(rawHotY);
+        const int64_t physX = cursor_scale_round_i64(tipX, timingW, scaledW) - static_cast<int64_t>(outHotX);
+        const int64_t physY = cursor_scale_round_i64(tipY, timingH, scaledH) - static_cast<int64_t>(outHotY);
+        px = physX < INT32_MIN ? INT32_MIN : (physX > INT32_MAX ? INT32_MAX : static_cast<int32_t>(physX));
+        py = physY < INT32_MIN ? INT32_MIN : (physY > INT32_MAX ? INT32_MAX : static_cast<int32_t>(physY));
+    }
+    if (outX) *outX = px;
+    if (outY) *outY = py;
+}
+
+inline void scale_and_pack_cursor_surface(const uint32_t *src, uint32_t srcW, uint32_t srcH,
+                                          uint32_t dstW, uint32_t dstH, uint32_t *dst) {
+    if (!dst) return;
+    if (srcW == dstW && srcH == dstH) {
+        pack_cursor_surface(src, srcW, srcH, dst);
+        return;
+    }
+    for (uint32_t i = 0u; i < kCursorPixels; ++i) dst[i] = 0u;
+    if (!src || !srcW || !srcH || !dstW || !dstH ||
+        srcW > kCursorMaxDim || srcH > kCursorMaxDim ||
+        dstW > kCursorMaxDim || dstH > kCursorMaxDim) {
+        return;
+    }
+    const uint32_t pitch = cursor_pitch_for_width(dstW);
+    const int64_t denX = static_cast<int64_t>(2u * dstW);
+    const int64_t denY = static_cast<int64_t>(2u * dstH);
+    const int64_t maxFpX = static_cast<int64_t>(srcW - 1u) * 256ll;
+    const int64_t maxFpY = static_cast<int64_t>(srcH - 1u) * 256ll;
+    for (uint32_t dy = 0u; dy < dstH; ++dy) {
+        const int64_t numY = static_cast<int64_t>(2u * dy + 1u) * static_cast<int64_t>(srcH) -
+                             static_cast<int64_t>(dstH);
+        uint32_t sy0 = 0u, sy1 = 0u, fy = 0u;
+        if (numY > 0 && srcH > 1u) {
+            const int64_t fpY = (numY * 256ll + (denY >> 1)) / denY;
+            if (fpY >= maxFpY) {
+                sy0 = srcH - 1u;
+                sy1 = srcH - 1u;
+            } else {
+                sy0 = static_cast<uint32_t>(fpY >> 8);
+                sy1 = sy0 + 1u;
+                fy = static_cast<uint32_t>(fpY & 0xff);
+            }
+        }
+        const uint32_t wy0 = 256u - fy;
+        const uint32_t wy1 = fy;
+        for (uint32_t dx = 0u; dx < dstW; ++dx) {
+            const int64_t numX = static_cast<int64_t>(2u * dx + 1u) * static_cast<int64_t>(srcW) -
+                                 static_cast<int64_t>(dstW);
+            uint32_t sx0 = 0u, sx1 = 0u, fx = 0u;
+            if (numX > 0 && srcW > 1u) {
+                const int64_t fpX = (numX * 256ll + (denX >> 1)) / denX;
+                if (fpX >= maxFpX) {
+                    sx0 = srcW - 1u;
+                    sx1 = srcW - 1u;
+                } else {
+                    sx0 = static_cast<uint32_t>(fpX >> 8);
+                    sx1 = sx0 + 1u;
+                    fx = static_cast<uint32_t>(fpX & 0xff);
+                }
+            }
+            const uint32_t wx0 = 256u - fx;
+            const uint32_t wx1 = fx;
+            // Premultiply before bilinear blend so translucent edges never pick up dark RGB halos.
+            const uint32_t p00 = premultiply_argb(src[sy0 * srcW + sx0]);
+            const uint32_t p10 = premultiply_argb(src[sy0 * srcW + sx1]);
+            const uint32_t p01 = premultiply_argb(src[sy1 * srcW + sx0]);
+            const uint32_t p11 = premultiply_argb(src[sy1 * srcW + sx1]);
+            const uint32_t w00 = wx0 * wy0;
+            const uint32_t w10 = wx1 * wy0;
+            const uint32_t w01 = wx0 * wy1;
+            const uint32_t w11 = wx1 * wy1;
+            const uint32_t a = (((p00 >> 24) & 0xffu) * w00 + ((p10 >> 24) & 0xffu) * w10 +
+                                ((p01 >> 24) & 0xffu) * w01 + ((p11 >> 24) & 0xffu) * w11 + 32768u) >> 16;
+            const uint32_t r = (((p00 >> 16) & 0xffu) * w00 + ((p10 >> 16) & 0xffu) * w10 +
+                                ((p01 >> 16) & 0xffu) * w01 + ((p11 >> 16) & 0xffu) * w11 + 32768u) >> 16;
+            const uint32_t g = (((p00 >> 8) & 0xffu) * w00 + ((p10 >> 8) & 0xffu) * w10 +
+                                ((p01 >> 8) & 0xffu) * w01 + ((p11 >> 8) & 0xffu) * w11 + 32768u) >> 16;
+            const uint32_t b = ((p00 & 0xffu) * w00 + (p10 & 0xffu) * w10 +
+                                (p01 & 0xffu) * w01 + (p11 & 0xffu) * w11 + 32768u) >> 16;
+            dst[dy * pitch + dx] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
 inline bool plan_cursor_slot(uint64_t bar0Phys, uint64_t bar0Size, uint64_t consolePhys,
                              uint64_t consoleLen, uint64_t hubpPrimaryMc, CursorSlotPlan *out) {
     if (!out) return false;

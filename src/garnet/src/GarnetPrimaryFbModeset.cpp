@@ -742,6 +742,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         }
         const uint32_t pclkKhz = static_cast<uint32_t>((timing.pixelClockHz + 500ull) / 1000ull);
         __atomic_store_n(&fActivePixClkKhz, pclkKhz, __ATOMIC_RELEASE);
+        publishActiveModeDimsLocked(modeId);
     }
 
     // Release the display lease and transition guard strictly before SMU/DML/audio/VRR policy work.

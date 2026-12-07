@@ -726,6 +726,7 @@ bool AMDGarnetPrimaryFramebuffer::hasDDCConnect(IOIndex connectIndex) {
             decodeEdidCapsLocked();
             rebuildModeTableLocked();
             fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
+            publishActiveModeDimsLocked();
             probed = true;
         }
         ok = fDisplayConnected && fEdidLen >= rdna4edidmodes::BlockSize && rdna4edidmodes::baseBlockValid(fEdid);

@@ -180,6 +180,10 @@ private:
     bool                allow30BitLocked() const;
     void                clearConsoleVram(uint32_t bytes);
     void                rebuildModeTableLocked();
+    void                publishActiveModeDimsLocked();
+    void                publishActiveModeDimsLocked(IODisplayModeID modeId);
+    void                loadActiveModeDims(uint32_t *timingW, uint32_t *timingH,
+                                           uint32_t *scaledW, uint32_t *scaledH) const;
     void                registerPeerWithDriver(GarnetDriver *driver);
     void                unregisterPeerFromDriver();
     GarnetDdcHeadConfig buildDdcHeadConfigLocked() const;
@@ -258,6 +262,9 @@ private:
     void     suspendCursorForDpms(GarnetDriver *driver);
     void     restoreCursorAfterDpms(GarnetDriver *driver);
     void     markCursorNeedsProgram();
+    void     packAndUploadCursorLocked(GarnetDriver *driver,
+                                       uint32_t timingW, uint32_t timingH,
+                                       uint32_t scaledW, uint32_t scaledH);
     bool     programCursorHardwareLocked(bool moveOnly = false, bool visibilityChanged = false);
     void     reprogramCursorAfterModeset();
 
@@ -356,6 +363,9 @@ private:
     bool                        fHpdRecoverAllowed { true };
     volatile uint32_t           fVblPeriodUs    { 16667u };
     volatile uint32_t           fActivePixClkKhz { 0u };
+    // Packed active physical timing & backing/scaled dims for tear-free lockless cursor reads:
+    // [15:0]=timingW, [31:16]=timingH, [47:32]=scaledW, [63:48]=scaledH (updated under fFbLock).
+    alignas(8) volatile uint64_t fActiveModeDims { 0ull };
     uint64_t                    fLastHwVblNs    { 0ull };
     uint32_t                    fVblInFlight    { 0u };
     uint32_t                    fConnectInFlight { 0u };
@@ -398,6 +408,14 @@ private:
     uint32_t                    fCursorH        { 0u };
     uint32_t                    fCursorHotX     { 0u };
     uint32_t                    fCursorHotY     { 0u };
+    uint32_t                    fCursorRawW     { 0u };
+    uint32_t                    fCursorRawH     { 0u };
+    uint32_t                    fCursorRawHotX  { 0u };
+    uint32_t                    fCursorRawHotY  { 0u };
+    uint32_t                    fCursorPackedTimingW { 0u };
+    uint32_t                    fCursorPackedTimingH { 0u };
+    uint32_t                    fCursorPackedScaledW { 0u };
+    uint32_t                    fCursorPackedScaledH { 0u };
     SInt32                      fCursorX        { 0 };
     SInt32                      fCursorY        { 0 };
     bool                        fCursorVisible  { false };
