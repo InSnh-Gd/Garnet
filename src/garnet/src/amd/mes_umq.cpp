@@ -295,11 +295,31 @@ kern_return_t MesUmqManager::callAddQueue(const DeviceContext &dev, MESContext &
     return mes_add_hw_queue(dev, mes, in);
 }
 
+kern_return_t MesUmqManager::callResetQueue(const DeviceContext &dev, MESContext &mes,
+                                            uint32_t queueType, uint32_t doorbellOffset,
+                                            uint64_t gangContextAddr) {
+    if (hwOps_.resetQueue) {
+        return hwOps_.resetQueue(hwOps_.ctx, queueType, doorbellOffset, gangContextAddr);
+    }
+    if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
+    MES_ResetQueue pkt{};
+    pkt.header.u32All     = mes_api_header(kMES_API_TYPE_SCHEDULER, MESSchOp::RESET,
+                                           kMES_API_FRAME_DWORDS);
+    pkt.flags             = kResetFlag_reset_queue_only;
+    pkt.gang_context_addr = gangContextAddr;
+    pkt.doorbell_offset   = doorbellOffset;
+    pkt.queue_type        = queueType;
+    return mes_submit_pkt(dev, mes, MESPipe::Sched,
+                          reinterpret_cast<const uint32_t *>(&pkt),
+                          offsetof(MES_ResetQueue, api_status) / 4u,
+                          2000000u);
+}
+
 kern_return_t MesUmqManager::callRemoveQueue(const DeviceContext &dev, MESContext &mes,
                                              uint32_t queueType, uint32_t doorbellOffset,
-                                             uint64_t gangContextAddr) {
+                                             uint64_t gangContextAddr, uint32_t flags) {
     if (hwOps_.removeQueue) {
-        return hwOps_.removeQueue(hwOps_.ctx, queueType, 0u, 0u, doorbellOffset, gangContextAddr, 0u);
+        return hwOps_.removeQueue(hwOps_.ctx, queueType, 0u, 0u, doorbellOffset, gangContextAddr, flags);
     }
     if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
     MES_RemoveQueue pkt{};
@@ -307,7 +327,7 @@ kern_return_t MesUmqManager::callRemoveQueue(const DeviceContext &dev, MESContex
                                            kMES_API_FRAME_DWORDS);
     pkt.doorbell_offset   = doorbellOffset;
     pkt.gang_context_addr = gangContextAddr;
-    pkt.flags             = 0u;
+    pkt.flags             = flags;
     pkt.pipe_id           = 0u;
     pkt.queue_id          = 0u;
     pkt.queue_type        = queueType;
@@ -810,7 +830,8 @@ bool MesUmqManager::releaseSession(const DeviceContext &dev,
                                    MESContext &mes,
                                    uint64_t sessionToken,
                                    bool forceLeak,
-                                   bool preserveLeakRecord) {
+                                   bool preserveLeakRecord,
+                                   bool resetBeforeRemove) {
     if (!inited_ || !lock_ || !opLock_ || sessionToken == 0ull) return true;
     ScopedUmqLock opGuard(opLock_);
     if (!inited_ || !lock_) return true;
@@ -840,7 +861,13 @@ bool MesUmqManager::releaseSession(const DeviceContext &dev,
 
         bool keepDma = hung;
         if (wasMapped && !hung) {
-            if (callRemoveQueue(dev, mes, qType, dbOff, gangCtx) != kIOReturnSuccess) {
+            uint32_t rmFlags = 0u;
+            bool resetOk = true;
+            if (resetBeforeRemove) {
+                resetOk = (callResetQueue(dev, mes, qType, dbOff, gangCtx) == kIOReturnSuccess);
+                rmFlags = mes_remove_umq_after_reset_flags(resetOk, mes.sched_version);
+            }
+            if (!resetOk || callRemoveQueue(dev, mes, qType, dbOff, gangCtx, rmFlags) != kIOReturnSuccess) {
                 keepDma = true;
             }
         }

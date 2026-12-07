@@ -3120,8 +3120,9 @@ IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
     // resolve GTT sysmem backing for wptr/rptr (VMID-0 GART + zero-MMIO busy check),
     // and pin the backing BOs against BO_FREE / VA_UNMAP before handing VAs to MES 12.1.
     GarnetUmqVaPinSet pins {};
-    const uint32_t rxFlags = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE;
-    const uint32_t rwFlags = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE;
+    const uint32_t rxFlags  = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE;
+    const uint32_t rwFlags  = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE;
+    const uint32_t rwxFlags = rwFlags | RDNA4N_VM_PAGE_EXECUTABLE;
     const uint8_t *rptrCpuRaw = nullptr;
     const uint8_t *wptrCpuRaw = nullptr;
     mes_umq::UmqControlBacking ctrl {};
@@ -3134,7 +3135,7 @@ IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
                 umq_resolve_control_page_locked(s, in->wptr_gpu_va, &ctrl.wptrPhysPage,
                                                 &ctrl.wptrPageOff, &wptrCpuRaw);
     if (vaOk && (in->queue_type == RDNA4N_UMQ_TYPE_COMPUTE || in->eop_gpu_va != 0ull)) {
-        vaOk = umq_validate_and_collect_pin_locked(s, in->eop_gpu_va, GARNET_UMQ_PAGE_BYTES, rwFlags, pins);
+        vaOk = umq_validate_and_collect_pin_locked(s, in->eop_gpu_va, GARNET_UMQ_PAGE_BYTES, rwxFlags, pins);
     }
     if (!vaOk) {
         IOLockUnlock(s->lock);

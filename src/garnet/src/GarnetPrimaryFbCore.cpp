@@ -32,6 +32,7 @@
 #include "amd/garnet_boot_watchdog_pure.h"
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/native_disp.h"
+#include "amd/native_s1c.h"
 #include "dcn/agdc_service.hpp"
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_cursor_pure.h"
@@ -248,8 +249,26 @@ static_assert(rdna4fbprimary::kDesktopMetalMinStage == static_cast<uint32_t>(amd
 
 bool AMDGarnetPrimaryFramebuffer::desktopMetalBackedLocked() const {
     rdna4fbprimary::DesktopMetalGateIn gate = fDesktopMetalGate;
-    gate.accelUnavailable = fAccelUnavailable || garnet_boot_accel_unavailable();
+    gate.accelUnavailable = fAccelUnavailable || garnet_boot_accel_unavailable() || amdgpu::n1c_hung();
     return rdna4fbprimary::desktop_metal_accel_allowed(gate);
+}
+
+void AMDGarnetPrimaryFramebuffer::syncAccelUnavailableLocked() {
+    if (fAccelUnavailable || (!garnet_boot_accel_unavailable() && !amdgpu::n1c_hung())) {
+        return;
+    }
+    fAccelUnavailable = true;
+    if (amdgpu::n1c_hung() || !fHdrMetaValid) {
+        fHdrRequested = false;
+    }
+    if (rdna4fbprimary::desktop_metal_accel_allowed(fDesktopMetalGate)) {
+        rebuildModeTableLocked();
+        rdna4edidmodes::DetailedTiming tmp {};
+        if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &tmp)) {
+            fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
+        }
+        publishActiveModeDimsLocked();
+    }
 }
 
 bool AMDGarnetPrimaryFramebuffer::allow30BitLocked() const {
@@ -357,6 +376,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
         fDesktopMetalGate.garnetNativeVal        = nativeArg;
         fDesktopMetalGate.accelUnavailable       = false;
         fAccelUnavailable                        = garnet_boot_accel_unavailable();
+        fAccelUnavailNotified                    = fAccelUnavailable;
         if (!desktopMetalBackedLocked()) {
             RDNA4LOG("primary-fb: desktop Metal acceleration disabled/unavailable "
                      "(safe=%u metal=%u/%u aux=%u/%u disp=%u/%u ws=%u/%u stage=%u/%u native=%u/%u bootUnavail=%u); "
@@ -896,12 +916,15 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
     bool shouldPublish = false;
     bool controllerUp = false;
     bool connected = false;
+    const bool runtimeHung = amdgpu::n1c_hung();
+    __atomic_fetch_add(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
     IOLockLock(fFbLock);
     const bool bootAllowed = rdna4fbprimary::desktop_metal_accel_allowed(fDesktopMetalGate);
-    if (!fAccelUnavailable) {
+    if (!fAccelUnavailNotified) {
+        fAccelUnavailNotified = true;
         fAccelUnavailable = true;
         if (bootAllowed) {
-            if (!fHdrMetaValid) {
+            if (runtimeHung || !fHdrMetaValid) {
                 fHdrRequested = false;
             }
             rebuildModeTableLocked();
@@ -910,18 +933,27 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
                 fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
             }
             publishActiveModeDimsLocked();
+            // Runtime GPU HUNG drops WindowServer onto 8-bit software IOFramebuffer writes;
+            // restore a 10-bit ARGB2101010 plane to 8-bit ARGB8888 immediately to avoid tinting.
+            if (runtimeHung && fCurrentDepth != 0 && fControllerUp && fDisplayConnected &&
+                !fDpmsBlanked && __atomic_load_n(&gSystemTransitionsBlocked, __ATOMIC_ACQUIRE) == 0u) {
+                if (applyPlaneDepthOnlyLocked(0) == kIOReturnSuccess) {
+                    fCurrentDepth = 0;
+                }
+            }
             shouldPublish = true;
             controllerUp = fControllerUp;
             connected = fDisplayConnected;
         }
     }
     IOLockUnlock(fFbLock);
+    __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
 
     if (shouldPublish) {
         publishTimingRangeProperty();
         reprogramCursorAfterModeset();
-        RDNA4LOG("primary-fb: boot sequence finished without armed accelerator; "
-                 "gating 30-bit FB, scaled HiDPI, and accelerator-backed mode flag off");
+        RDNA4LOG("primary-fb: %s; gating 30-bit FB, scaled HiDPI, and accelerator-backed mode flag off",
+                 runtimeHung ? "runtime GPU HUNG latched" : "boot sequence finished without armed accelerator");
         if (controllerUp && connected) {
             fireConnectInterrupt();
         }
@@ -932,6 +964,7 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
 const char *AMDGarnetPrimaryFramebuffer::getPixelFormats(void) {
     if (!fFbLock) return rdna4fbprimary::pixelFormatsList(false);
     IOLockLock(fFbLock);
+    syncAccelUnavailableLocked();
     const bool allow30 = allow30BitLocked();
     IOLockUnlock(fFbLock);
     return rdna4fbprimary::pixelFormatsList(allow30);
@@ -940,6 +973,7 @@ const char *AMDGarnetPrimaryFramebuffer::getPixelFormats(void) {
 IOItemCount AMDGarnetPrimaryFramebuffer::getDisplayModeCount(void) {
     if (!fFbLock) return 1u;
     IOLockLock(fFbLock);
+    syncAccelUnavailableLocked();
     const size_t cnt = rdna4fbprimary::displayModeCount(fModes);
     IOLockUnlock(fFbLock);
     return static_cast<IOItemCount>(cnt ? cnt : 1u);
@@ -948,6 +982,7 @@ IOItemCount AMDGarnetPrimaryFramebuffer::getDisplayModeCount(void) {
 IOReturn AMDGarnetPrimaryFramebuffer::getDisplayModes(IODisplayModeID *allDisplayModes) {
     if (!allDisplayModes || !fFbLock) return kIOReturnBadArgument;
     IOLockLock(fFbLock);
+    syncAccelUnavailableLocked();
     const size_t cnt = rdna4fbprimary::displayModeCount(fModes);
     (void)rdna4fbprimary::copyDisplayModeIds(fModes, allDisplayModes, cnt);
     IOLockUnlock(fFbLock);
@@ -959,6 +994,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getInformationForDisplayMode(IODisplayMode
     if (!info || !fFbLock) return kIOReturnBadArgument;
     bzero(info, sizeof(*info));
     IOLockLock(fFbLock);
+    syncAccelUnavailableLocked();
     const bool desktopMetal = desktopMetalBackedLocked();
     const bool allow30 = allow30BitLocked();
     rdna4fbprimary::ModeInfoSummary s {};
@@ -997,6 +1033,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::getPixelInformation(IODisplayModeID displa
                   "IOGraphics gamma capability bit drift");
     bzero(pixelInfo, sizeof(*pixelInfo));
     IOLockLock(fFbLock);
+    syncAccelUnavailableLocked();
     const bool allow30 = allow30BitLocked();
     rdna4fbprimary::PixelSpec spec {};
     const bool ok = rdna4fbprimary::pixelSpecForMode(
@@ -1051,6 +1088,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
         return kIOReturnNotReady;
     }
+    syncAccelUnavailableLocked();
 
     const bool allow30 = allow30BitLocked();
     if (depth != 0 && !(depth == 1 && allow30)) {
@@ -1350,6 +1388,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
     uint16_t imgW = 0u, imgH = 0u;
 
     IOLockLock(fFbLock);
+    syncAccelUnavailableLocked();
     rdna4fbprimary::fbTelemetryRecordTiming(
         fTelem, 'V', v2Local.horizontalActive, v2Local.verticalActive,
         static_cast<uint32_t>(v2Local.pixelClock / 1000ULL),
@@ -1462,6 +1501,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     const unsigned int n = array->getCount();
 
     IOLockLock(fFbLock);
+    syncAccelUnavailableLocked();
     rdna4fbprimary::clearInstalledModes(fModes);
 
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);

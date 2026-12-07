@@ -907,6 +907,12 @@ static void test_timeline_retiring_wb_slot_and_async_non_reentrancy() {
 }
 
 // ---- 6. MES 12.1 UMQ Multi-Queue, Exclusive BAR2 Pages, GART wptr, Idle-DPM --
+struct FakeUmqResetCall {
+    uint32_t queueType;
+    uint32_t doorbellOffset;
+    uint64_t gangContextAddr;
+};
+
 struct FakeUmqRemoveCall {
     uint32_t queueType;
     uint32_t pipeId;
@@ -919,15 +925,18 @@ struct FakeUmqRemoveCall {
 struct FakeUmqHw {
     std::mutex mtx;
     uint32_t addCalls    { 0u };
+    uint32_t resetCalls  { 0u };
     uint32_t removeCalls { 0u };
     int32_t  gfxOffDisallowDepth { 0 };
     kern_return_t nextAddRc    { kIOReturnSuccess };
+    kern_return_t nextResetRc  { kIOReturnSuccess };
     kern_return_t nextRemoveRc { kIOReturnSuccess };
     kern_return_t nextGfxOffRc { kIOReturnSuccess };
     uint32_t failRemoveAfter   { 0xFFFFFFFFu };
     void (*onAddHook)(void *)  { nullptr };
     void *onAddHookCtx         { nullptr };
     std::vector<MESAddQueueInput>  adds;
+    std::vector<FakeUmqResetCall>  resets;
     std::vector<FakeUmqRemoveCall> removes;
 
     static kern_return_t addQueue(void *ctx, const MESAddQueueInput &in) {
@@ -945,6 +954,14 @@ struct FakeUmqHw {
         }
         if (hook) hook(hookCtx);
         return rc;
+    }
+    static kern_return_t resetQueue(void *ctx, uint32_t queueType, uint32_t doorbellOffset,
+                                    uint64_t gangContextAddr) {
+        auto *self = static_cast<FakeUmqHw *>(ctx);
+        std::lock_guard<std::mutex> lk(self->mtx);
+        self->resetCalls++;
+        self->resets.push_back(FakeUmqResetCall{ queueType, doorbellOffset, gangContextAddr });
+        return self->nextResetRc;
     }
     static kern_return_t removeQueue(void *ctx, uint32_t queueType, uint32_t pipeId,
                                      uint32_t queueId, uint32_t doorbellOffset,
@@ -1070,6 +1087,7 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     MesUmqHwOps ops{};
     ops.ctx         = &hw;
     ops.addQueue    = &FakeUmqHw::addQueue;
+    ops.resetQueue  = &FakeUmqHw::resetQueue;
     ops.removeQueue = &FakeUmqHw::removeQueue;
     ops.gfxOffCtrl  = &FakeUmqHw::gfxOffCtrl;
 
@@ -1548,9 +1566,22 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               !mgr.findSessionByPasid(0u, &foundSlot, &foundTok, &evicted),
               "findSessionByPasid resolves active UMQ owner and rejects PASID 0");
 
-        check(mgr.releaseSession(dev, gmc, mes, 0x9005ull, /*forceLeak=*/false, /*preserveLeakRecord=*/true) == true &&
-              !mgr.sessionHasLeakedQueue(0x9005ull),
-              "clean async fault eviction returns true and leaves no leak record");
+        check(mes_remove_umq_after_reset_flags(true, kMES_RemoveAfterResetMinVersion) == kRemoveQueueFlag_remove_after_reset &&
+              mes_remove_umq_after_reset_flags(true, kMES_RemoveAfterResetMinVersion - 1u) == 0u &&
+              mes_remove_umq_after_reset_flags(false, kMES_RemoveAfterResetMinVersion) == 0u,
+              "mes_remove_umq_after_reset_flags gates remove_after_reset on firmware version without unmap_legacy_queue");
+
+        // Clean async fault eviction with resetBeforeRemove=true: calls MES_RESET_QUEUE first,
+        // then MES_REMOVE_QUEUE with kRemoveQueueFlag_remove_after_reset on supported firmware.
+        mes.sched_version = kMES_RemoveAfterResetMinVersion;
+        const uint32_t resetsBefore = hw.resetCalls;
+        check(mgr.releaseSession(dev, gmc, mes, 0x9005ull, /*forceLeak=*/false,
+                                 /*preserveLeakRecord=*/true, /*resetBeforeRemove=*/true) == true &&
+              !mgr.sessionHasLeakedQueue(0x9005ull) &&
+              hw.resetCalls == resetsBefore + 1u &&
+              !hw.removes.empty() && hw.removes.back().flags == kRemoveQueueFlag_remove_after_reset,
+              "clean async fault eviction resets UMQ before remove_after_reset and leaves no leak record");
+        mes.sched_version = 0u;
         check(mgr.findSessionByPasid(pasid5, &foundSlot, &foundTok, &evicted) &&
               foundSlot == 5u && evicted,
               "findSessionByPasid identifies stale IH burst packets for already-evicted PASID");
@@ -1598,6 +1629,25 @@ static void test_mes_umq_exclusive_doorbell_pages() {
         check(mgr.releaseSession(dev, gmc, mes, 0x9006ull) == false &&
               !mgr.sessionHasLeakedQueue(0x9006ull),
               "subsequent n1c_close releaseSession still observes mustLeak=true and clears leak record");
+
+        // Failed MES_RESET_QUEUE during resetBeforeRemove=true on slot 7 MUST fail closed:
+        // skip MES_REMOVE_QUEUE, retain leak record for n1c_close, and NOT arm evictedPasid_.
+        rdna4n_umq_create_out resetFailOut{};
+        const uint16_t pasid7 = garnet_umq_session_pasid(7u, 77u);
+        check(mgr.createQueue(dev, gmc, mes, 7u, 0x9007ull, pasid7, 0x777700000ull, in0a, ctrl0a, &resetFailOut) == kIOReturnSuccess,
+              "slot 7 UMQ creates cleanly for reset-timeout eviction test");
+        const uint32_t remBeforeResetFail = hw.removeCalls;
+        hw.nextResetRc = kIOReturnTimeout;
+        check(mgr.releaseSession(dev, gmc, mes, 0x9007ull, /*forceLeak=*/false,
+                                 /*preserveLeakRecord=*/true, /*resetBeforeRemove=*/true) == false &&
+              hw.removeCalls == remBeforeResetFail &&
+              mgr.sessionHasLeakedQueue(0x9007ull) &&
+              !mgr.findSessionByPasid(pasid7, &foundSlot, &foundTok, &evicted),
+              "failed MES_RESET_QUEUE skips remove, preserves leak record, and does not arm evictedPasid_");
+        hw.nextResetRc = kIOReturnSuccess;
+        check(mgr.releaseSession(dev, gmc, mes, 0x9007ull) == false &&
+              !mgr.sessionHasLeakedQueue(0x9007ull),
+              "n1c_close releaseSession after failed MES_RESET_QUEUE observes mustLeak=true and clears leak record");
     }
 
     // Unaffected slot 3 & slot 4 remain usable AND survive concurrent s3Resume vs createQueue & releaseSession!

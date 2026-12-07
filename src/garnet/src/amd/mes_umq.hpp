@@ -36,6 +36,8 @@ inline constexpr kern_return_t kUmqKrAborted      = static_cast<kern_return_t>(G
 // directly; host tests inject mocks to verify MES packets & teardown).
 struct MesUmqHwOps {
     kern_return_t (*addQueue)(void *ctx, const MESAddQueueInput &in) { nullptr };
+    kern_return_t (*resetQueue)(void *ctx, uint32_t queueType, uint32_t doorbellOffset,
+                                uint64_t gangContextAddr) { nullptr };
     kern_return_t (*removeQueue)(void *ctx, uint32_t queueType, uint32_t pipeId,
                                  uint32_t queueId, uint32_t doorbellOffset,
                                  uint64_t gangContextAddr, uint32_t flags) { nullptr };
@@ -146,16 +148,18 @@ public:
                                             uint64_t *outBar2ByteOffset,
                                             uint64_t *outBytes) const;
 
-    // Called from n1c_close(): unmaps every active UMQ of `sessionToken` via MES_REMOVE_QUEUE,
-    // unmaps VMID-0 GART slots, and frees backing (including shared procCtx on last queue).
-    // Returns true if all active queues were cleanly unmapped from MES/CP; false if any
-    // MES_REMOVE_QUEUE failed (caller MUST set mustLeak = true and retain PT/BOs).
+    // Called from n1c_close() or UTCL2 fault isolation: unmaps every active UMQ of `sessionToken`
+    // via MES_REMOVE_QUEUE (preceded by MES_RESET_QUEUE when `resetBeforeRemove` is set for a
+    // fault-halted HQD), unmaps VMID-0 GART slots, and frees backing (including shared procCtx on
+    // last queue). Returns true if all active queues were cleanly unmapped from MES/CP; false if
+    // any MES reset/remove failed (caller MUST set mustLeak = true and retain PT/BOs).
     bool releaseSession(const DeviceContext &dev,
                         GMCContext &gmc,
                         MESContext &mes,
                         uint64_t sessionToken,
                         bool forceLeak = false,
-                        bool preserveLeakRecord = false);
+                        bool preserveLeakRecord = false,
+                        bool resetBeforeRemove = false);
 
     void s3Quiesce(const DeviceContext &dev, MESContext &mes);
     void s3Resume(const DeviceContext &dev, GMCContext &gmc, MESContext &mes);
@@ -169,9 +173,12 @@ private:
 
     kern_return_t callAddQueue(const DeviceContext &dev, MESContext &mes,
                                const MESAddQueueInput &in);
+    kern_return_t callResetQueue(const DeviceContext &dev, MESContext &mes,
+                                 uint32_t queueType, uint32_t doorbellOffset,
+                                 uint64_t gangContextAddr);
     kern_return_t callRemoveQueue(const DeviceContext &dev, MESContext &mes,
                                   uint32_t queueType, uint32_t doorbellOffset,
-                                  uint64_t gangContextAddr);
+                                  uint64_t gangContextAddr, uint32_t flags = 0u);
     kern_return_t callGfxOffCtrl(const DeviceContext &dev, bool allow, bool *didAct);
     kern_return_t mapQueueGartPages(uint32_t globalSlot, uint64_t wptrPhys, uint64_t rptrPhys,
                                     uint64_t *outWptrPageMc, uint64_t *outRptrPageMc);

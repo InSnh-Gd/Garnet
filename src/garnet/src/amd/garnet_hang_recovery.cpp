@@ -6,6 +6,7 @@
 // poisoning, and sticky HUNG quarantine latch.
 
 #include "garnet_submit_internal.hpp"
+#include "../GarnetPrimaryFramebuffer.hpp"
 #include "amdgpu_ih.h"
 #include <kern/thread_call.h>
 #include <libkern/OSAtomic.h>
@@ -18,11 +19,12 @@ namespace {
 
 volatile uint32_t gHungLatch { 0u };
 
-// Asynchronous UTCL2 recovery worker so blocking MES RESET_QUEUE / REMOVE_QUEUE
-// and 500 ms ring probes never run synchronously on GarnetDriver's irqWorkLoop.
-constexpr uint32_t kUtcl2RecBitGfx = 1u << 0;
-constexpr uint32_t kUtcl2RecBitKcq = 1u << 1;
-constexpr uint32_t kUtcl2RecBitUmq = 1u << 2;
+// Asynchronous UTCL2 recovery worker so blocking MES RESET_QUEUE / REMOVE_QUEUE,
+// 500 ms ring probes, and primary-FB HUNG fallback never run on irqWorkLoop or gRingLock.
+constexpr uint32_t kUtcl2RecBitGfx    = 1u << 0;
+constexpr uint32_t kUtcl2RecBitKcq    = 1u << 1;
+constexpr uint32_t kUtcl2RecBitUmq    = 1u << 2;
+constexpr uint32_t kUtcl2RecBitHungFb = 1u << 3;
 
 thread_call_t     gUtcl2RecoverCall     { nullptr };
 volatile uint32_t gUtcl2RecoverStopping { 0u };
@@ -34,12 +36,16 @@ volatile uint64_t gUtcl2FaultUmqTokens[kMaxSessions] {};
 
 void utcl2_async_recover_cb(thread_call_param_t, thread_call_param_t) {
     __atomic_fetch_add(&gUtcl2RecoverInFlight, 1u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&gUtcl2RecoverStopping, __ATOMIC_SEQ_CST) == 0u && !n1c_hung()) {
+    if (__atomic_load_n(&gUtcl2RecoverStopping, __ATOMIC_SEQ_CST) == 0u) {
         for (;;) {
             const uint32_t mask = __atomic_exchange_n(&gUtcl2RecoverMask, 0u, __ATOMIC_ACQ_REL);
-            if (mask == 0u || __atomic_load_n(&gUtcl2RecoverStopping, __ATOMIC_SEQ_CST) != 0u || n1c_hung()) {
+            if (mask == 0u || __atomic_load_n(&gUtcl2RecoverStopping, __ATOMIC_SEQ_CST) != 0u) {
                 break;
             }
+            if ((mask & kUtcl2RecBitHungFb) != 0u) {
+                garnet_primary_fb_notify_accel_unavailable(nullptr);
+            }
+            if (n1c_hung()) continue;
             const uint32_t slot   = __atomic_load_n(&gUtcl2RecoverSlot, __ATOMIC_ACQUIRE);
             const uint32_t sessId = __atomic_load_n(&gUtcl2RecoverSessId, __ATOMIC_ACQUIRE);
             if ((mask & kUtcl2RecBitUmq) != 0u && gCtx && gCtx->dev) {
@@ -48,7 +54,7 @@ void utcl2_async_recover_cb(thread_call_param_t, thread_call_param_t) {
                     if (tok == 0ull || n1c_hung()) continue;
                     const bool clean = gMesUmq.releaseSession(
                         *gCtx->dev, gCtx->gmc, gCtx->mes, tok,
-                        /*forceLeak=*/false, /*preserveLeakRecord=*/true);
+                        /*forceLeak=*/false, /*preserveLeakRecord=*/true, /*resetBeforeRemove=*/true);
                     if (clean) {
                         (void)flush_mes_vmids();
                     } else {
@@ -82,11 +88,15 @@ void schedule_utcl2_async_recovery(uint32_t bit, uint32_t ownerSlot, uint32_t ow
         call = __atomic_load_n(&gUtcl2RecoverCall, __ATOMIC_ACQUIRE);
     }
     if (!call) {
-        hang_announce("utcl2-async-alloc-failed");
+        if ((bit & kUtcl2RecBitHungFb) == 0u) {
+            hang_announce("utcl2-async-alloc-failed");
+        }
         return;
     }
-    __atomic_store_n(&gUtcl2RecoverSlot, ownerSlot, __ATOMIC_RELEASE);
-    __atomic_store_n(&gUtcl2RecoverSessId, ownerSessId, __ATOMIC_RELEASE);
+    if ((bit & (kUtcl2RecBitGfx | kUtcl2RecBitKcq)) != 0u) {
+        __atomic_store_n(&gUtcl2RecoverSlot, ownerSlot, __ATOMIC_RELEASE);
+        __atomic_store_n(&gUtcl2RecoverSessId, ownerSessId, __ATOMIC_RELEASE);
+    }
     __atomic_fetch_or(&gUtcl2RecoverMask, bit, __ATOMIC_ACQ_REL);
     (void)thread_call_enter(call);
 }
@@ -163,6 +173,7 @@ void hang_announce(const char *why) {
         garnet_accel_link::hung_latched();
         rdna4disp_on_hung_latched();
         n1c_irq_notify();
+        schedule_utcl2_async_recovery(kUtcl2RecBitHungFb, kMaxSessions, 0u);
     }
 }
 

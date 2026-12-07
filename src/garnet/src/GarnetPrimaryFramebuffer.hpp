@@ -185,6 +185,7 @@ private:
     bool                canUpgradeLinkBpcLocked() const;
     bool                desktopMetalBackedLocked() const;
     bool                allow30BitLocked() const;
+    void                syncAccelUnavailableLocked();
     void                clearConsoleVram(uint32_t bytes);
     void                rebuildModeTableLocked();
     void                publishActiveModeDimsLocked();
@@ -348,6 +349,7 @@ private:
     uint8_t                     fLinkBpcCap   { 10u };
     rdna4fbprimary::DesktopMetalGateIn fDesktopMetalGate {};
     bool                        fAccelUnavailable { false };
+    bool                        fAccelUnavailNotified { false };
     bool                        fAllow30Bit   { false };
     bool                        fHdrAdvOn     { false };
     bool                        fHdr10Gate    { false };
