@@ -650,6 +650,11 @@ RDNA4_DNR(RDNA4BinaryArchive)
     }
     RDNA4_LK_SCOPE;
     rdna4x_linkage_compute(descriptor);
+    NSError *lkErr = rdna4_lk_error(descriptor.computeFunction);
+    if (lkErr) {
+        if (error) *error = lkErr;
+        return NO;
+    }
 
     uint8_t keySha[32];
     uint64_t keyU64 = 0;

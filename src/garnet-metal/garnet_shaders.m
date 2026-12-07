@@ -1562,6 +1562,10 @@ static BOOL gm_v4_translate_stage_cached(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
 static BOOL rdna4x_v4_translate_stage_coalesced(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
                                                 NSData **spvOut, NSData **metaDataOut,
                                                 NSDictionary **metaOut, NSError **err) {
+    if (lctx && lctx->linkageError) {
+        if (err) *err = lctx->linkageError;
+        return NO;
+    }
     NSString *sha = (lctx && lctx->lsha.length == 64u) ? lctx->lsha : rdna4_fn_sha(fn);
     if (sha.length != 64u) {
         return gm_v4_translate_stage_cached(fn, lctx, spvOut, metaDataOut, metaOut, err);
@@ -2039,13 +2043,12 @@ static BOOL gm_extract_stage_input_descriptor(
     for (uint32_t i = 0u; i < RDNA4X_V4_MAX_VERTEX_ATTRIBUTES; ++i) {
         MTLAttributeDescriptor *ad = sd.attributes[i];
         if (!ad || ad.format == MTLAttributeFormatInvalid) continue;
-        if (ad.format > UINT32_MAX || ad.offset > UINT32_MAX || ad.bufferIndex > UINT32_MAX) {
+        if (ad.format > UINT32_MAX || ad.offset > UINT32_MAX ||
+            ad.bufferIndex >= RDNA4X_V4_MAX_VERTEX_LAYOUTS) {
             if (err) *err = rdna4_err(45, @"compute stageInputDescriptor attribute field exceeds ABI v4 range");
             return NO;
         }
-        if (ad.bufferIndex < RDNA4X_V4_MAX_VERTEX_LAYOUTS) {
-            usedBufMask |= (1u << (uint32_t)ad.bufferIndex);
-        }
+        usedBufMask |= (1u << (uint32_t)ad.bufferIndex);
         attrs[outDesc->attribute_count++] = (rdna4x_v4_vertex_attribute_t){
             .attribute_index = i,
             .format = (uint32_t)ad.format,

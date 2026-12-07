@@ -468,6 +468,15 @@ static inline int rdna4x_v4_vertex_descriptor_validate(const rdna4x_v4_vertex_de
     } else if (rdna4x_v4_stage_input_unpack_index(vd->reserved, NULL, NULL) != 0) {
         return -1;
     }
+    for (uint32_t i = 0u; i < vd->layout_count; ++i) {
+        if (vd->layouts[i].buffer_index >= RDNA4X_V4_MAX_VERTEX_LAYOUTS) return -1;
+    }
+    for (uint32_t i = 0u; i < vd->attribute_count; ++i) {
+        if (vd->attributes[i].attribute_index >= RDNA4X_V4_MAX_VERTEX_ATTRIBUTES ||
+            vd->attributes[i].buffer_index >= RDNA4X_V4_MAX_VERTEX_LAYOUTS) {
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -475,8 +484,8 @@ static inline int rdna4x_v4_init_stage_compile_options(rdna4x_v4_compile_options
                                                        uint32_t flags,
                                                        const rdna4x_v4_vertex_descriptor_t *stage_input) {
     if (!opts) return -1;
+    if (stage_input && rdna4x_v4_vertex_descriptor_validate(stage_input, 1) != 0) return -1;
     const int has_vd = (stage_input && (stage_input->layout_count > 0u || stage_input->attribute_count > 0u)) ? 1 : 0;
-    if (has_vd && rdna4x_v4_vertex_descriptor_validate(stage_input, 1) != 0) return -1;
     memset(opts, 0, sizeof(*opts));
     opts->struct_size = (uint32_t)sizeof(*opts);
     opts->version = RDNA4X_V4_ABI_VERSION;
@@ -488,12 +497,13 @@ static inline int rdna4x_v4_init_stage_compile_options(rdna4x_v4_compile_options
 static inline int rdna4x_v4_stage_cache_sha_with_vdesc(char out[65],
                                                        const char *base_sha,
                                                        const rdna4x_v4_vertex_descriptor_t *vd) {
+    if (out) out[0] = '\0';
     if (!out || !base_sha || strlen(base_sha) != 64u) return -1;
+    if (vd && rdna4x_v4_vertex_descriptor_validate(vd, 1) != 0) return -1;
     if (!vd || (vd->layout_count == 0u && vd->attribute_count == 0u)) {
         memcpy(out, base_sha, 65u);
         return 0;
     }
-    if (rdna4x_v4_vertex_descriptor_validate(vd, 1) != 0) return -1;
     gm_sha256_ctx_t ctx;
     gm_sha256_init(&ctx);
     gm_sha256_update(&ctx, "stage-vd-v1", 11u);
