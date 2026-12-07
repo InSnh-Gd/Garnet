@@ -122,6 +122,26 @@ static inline uint32_t rdna4x_v4_apply_fastpath_env(uint32_t opts, const char *e
 #define RDNA4X_V4_MAX_VERTEX_ATTRIBUTES         31u
 #define RDNA4X_V4_STRIDE_DYNAMIC                0xFFFFFFFFu
 
+/* MTLStepFunction raw values (0..4 match MTLVertexStepFunction; 5..8 are compute stage-in). */
+#define RDNA4X_V4_STEP_CONSTANT                 0u
+#define RDNA4X_V4_STEP_PER_VERTEX               1u
+#define RDNA4X_V4_STEP_PER_INSTANCE             2u
+#define RDNA4X_V4_STEP_PER_PATCH                3u
+#define RDNA4X_V4_STEP_PER_PATCH_CONTROL_POINT  4u
+#define RDNA4X_V4_STEP_THREAD_POS_IN_GRID_X     5u
+#define RDNA4X_V4_STEP_THREAD_POS_IN_GRID_Y     6u
+#define RDNA4X_V4_STEP_THREAD_POS_IN_GRID_X_IDX 7u
+#define RDNA4X_V4_STEP_THREAD_POS_IN_GRID_Y_IDX 8u
+
+/* Compute stageInputDescriptor index metadata packed into rdna4x_v4_vertex_descriptor_t.reserved
+ * (render vertex descriptors keep reserved == 0; non-indexed compute layouts also keep 0):
+ *   bits [0..4] = indexBufferIndex (0..30)
+ *   bit  [8]    = indexType (0 = MTLIndexTypeUInt16, 1 = MTLIndexTypeUInt32). */
+#define RDNA4X_V4_STAGE_IN_INDEX_BUF_MASK       0x1Fu
+#define RDNA4X_V4_STAGE_IN_INDEX_TYPE_SHIFT     8u
+#define RDNA4X_V4_STAGE_IN_INDEX_TYPE_MASK      0x1u
+#define RDNA4X_V4_STAGE_IN_RESERVED_VALID_MASK  0x11Fu
+
 /* Wire-ABI C structs verified by tools/rdna4/check-dep-abi.py. */
 typedef struct {
     uint32_t buffer_index;
@@ -397,6 +417,122 @@ static inline int rdna4x_v4_render_cache_sha(char out[65], const char *vsha, con
                                              uint32_t samples) {
     return rdna4x_v4_render_cache_sha_v2(out, vsha, fsha, color_fmts, ncolors,
                                          depth_fmt, stencil_fmt, samples, NULL);
+}
+
+static inline int rdna4x_v4_stage_input_is_indexed_step(uint32_t step_function) {
+    return (step_function == RDNA4X_V4_STEP_THREAD_POS_IN_GRID_X_IDX ||
+            step_function == RDNA4X_V4_STEP_THREAD_POS_IN_GRID_Y_IDX) ? 1 : 0;
+}
+
+static inline int rdna4x_v4_stage_input_pack_index(uint32_t index_type,
+                                                   uint32_t index_buffer_index,
+                                                   int has_indexed_layout,
+                                                   uint32_t *out_reserved) {
+    if (!out_reserved) return -1;
+    if (!has_indexed_layout) {
+        *out_reserved = 0u;
+        return 0;
+    }
+    if (index_type > 1u || index_buffer_index >= RDNA4X_V4_MAX_VERTEX_LAYOUTS) return -1;
+    *out_reserved = (index_type << RDNA4X_V4_STAGE_IN_INDEX_TYPE_SHIFT) |
+                    (index_buffer_index & RDNA4X_V4_STAGE_IN_INDEX_BUF_MASK);
+    return 0;
+}
+
+static inline int rdna4x_v4_stage_input_unpack_index(uint32_t reserved,
+                                                     uint32_t *out_index_type,
+                                                     uint32_t *out_index_buffer_index) {
+    if ((reserved & ~RDNA4X_V4_STAGE_IN_RESERVED_VALID_MASK) != 0u) return -1;
+    const uint32_t buf_idx = reserved & RDNA4X_V4_STAGE_IN_INDEX_BUF_MASK;
+    if (buf_idx >= RDNA4X_V4_MAX_VERTEX_LAYOUTS) return -1;
+    const uint32_t itype = (reserved >> RDNA4X_V4_STAGE_IN_INDEX_TYPE_SHIFT) & RDNA4X_V4_STAGE_IN_INDEX_TYPE_MASK;
+    if (out_index_type) *out_index_type = itype;
+    if (out_index_buffer_index) *out_index_buffer_index = buf_idx;
+    return 0;
+}
+
+static inline int rdna4x_v4_vertex_descriptor_validate(const rdna4x_v4_vertex_descriptor_t *vd,
+                                                       int is_compute) {
+    if (!vd) return 0;
+    if (vd->struct_size != (uint32_t)sizeof(*vd)) return -1;
+    if (vd->layout_count > RDNA4X_V4_MAX_VERTEX_LAYOUTS ||
+        vd->attribute_count > RDNA4X_V4_MAX_VERTEX_ATTRIBUTES) {
+        return -1;
+    }
+    if ((vd->layout_count > 0u && !vd->layouts) ||
+        (vd->attribute_count > 0u && !vd->attributes)) {
+        return -1;
+    }
+    if (!is_compute) {
+        if (vd->reserved != 0u) return -1;
+    } else if (rdna4x_v4_stage_input_unpack_index(vd->reserved, NULL, NULL) != 0) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < vd->layout_count; ++i) {
+        if (vd->layouts[i].buffer_index >= RDNA4X_V4_MAX_VERTEX_LAYOUTS) return -1;
+    }
+    for (uint32_t i = 0u; i < vd->attribute_count; ++i) {
+        if (vd->attributes[i].attribute_index >= RDNA4X_V4_MAX_VERTEX_ATTRIBUTES ||
+            vd->attributes[i].buffer_index >= RDNA4X_V4_MAX_VERTEX_LAYOUTS) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static inline int rdna4x_v4_init_stage_compile_options(rdna4x_v4_compile_options_t *opts,
+                                                       uint32_t flags,
+                                                       const rdna4x_v4_vertex_descriptor_t *stage_input) {
+    if (!opts) return -1;
+    if (stage_input && rdna4x_v4_vertex_descriptor_validate(stage_input, 1) != 0) return -1;
+    const int has_vd = (stage_input && (stage_input->layout_count > 0u || stage_input->attribute_count > 0u)) ? 1 : 0;
+    memset(opts, 0, sizeof(*opts));
+    opts->struct_size = (uint32_t)sizeof(*opts);
+    opts->version = RDNA4X_V4_ABI_VERSION;
+    opts->flags = flags;
+    if (has_vd) opts->vertex_descriptor = stage_input;
+    return 0;
+}
+
+static inline int rdna4x_v4_stage_cache_sha_with_vdesc(char out[65],
+                                                       const char *base_sha,
+                                                       const rdna4x_v4_vertex_descriptor_t *vd) {
+    if (out) out[0] = '\0';
+    if (!out || !base_sha || strlen(base_sha) != 64u) return -1;
+    if (vd && rdna4x_v4_vertex_descriptor_validate(vd, 1) != 0) return -1;
+    if (!vd || (vd->layout_count == 0u && vd->attribute_count == 0u)) {
+        memcpy(out, base_sha, 65u);
+        return 0;
+    }
+    gm_sha256_ctx_t ctx;
+    gm_sha256_init(&ctx);
+    gm_sha256_update(&ctx, "stage-vd-v1", 11u);
+    gm_sha256_update(&ctx, base_sha, 64u);
+    gm_sha256_update(&ctx, &vd->reserved, sizeof(vd->reserved));
+    gm_sha256_update(&ctx, &vd->layout_count, sizeof(vd->layout_count));
+    for (uint32_t i = 0u; i < vd->layout_count; ++i) {
+        const uint32_t lfields[4] = {
+            vd->layouts[i].buffer_index,
+            vd->layouts[i].stride,
+            vd->layouts[i].step_function,
+            vd->layouts[i].step_rate,
+        };
+        gm_sha256_update(&ctx, lfields, sizeof(lfields));
+    }
+    gm_sha256_update(&ctx, &vd->attribute_count, sizeof(vd->attribute_count));
+    for (uint32_t i = 0u; i < vd->attribute_count; ++i) {
+        const uint32_t afields[4] = {
+            vd->attributes[i].attribute_index,
+            vd->attributes[i].format,
+            vd->attributes[i].offset,
+            vd->attributes[i].buffer_index,
+        };
+        gm_sha256_update(&ctx, afields, sizeof(afields));
+    }
+    uint8_t digest[32];
+    gm_sha256_final(&ctx, digest);
+    gm_hex_encode(digest, 32u, out);
+    return 0;
 }
 
 static inline int rdna4x_v4_meta_needs_json_dict(const char *meta, size_t len) {

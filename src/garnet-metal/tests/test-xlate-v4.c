@@ -474,6 +474,351 @@ static void test_v4_store_self_heal_and_memcache_fallback(void) {
     rm_tree(root);
 }
 
+typedef struct {
+    int call_count;
+    int saw_vdesc;
+    uint32_t layout_count;
+    uint32_t attribute_count;
+    uint32_t reserved;
+    uint32_t first_stride;
+    uint32_t first_step;
+    uint32_t first_attr_fmt;
+} fake_stage_vdesc_capture_t;
+
+static fake_stage_vdesc_capture_t g_stage_vdesc_cap;
+
+static int fake_translate_stage_capture_vdesc(
+    const uint8_t *air, size_t airLen, const uint8_t *entry, size_t entryLen,
+    const rdna4x_v4_linked_t *linked, size_t nlinked,
+    const rdna4x_v4_device_profile_t *prof, const rdna4x_v4_compile_options_t *opts,
+    uint8_t **outSpv, size_t *outSpvLen, uint8_t **outMeta, size_t *outMetaLen,
+    char *err, size_t errLen)
+{
+    (void)air; (void)airLen; (void)entry; (void)entryLen;
+    (void)linked; (void)nlinked; (void)prof; (void)err; (void)errLen;
+    g_stage_vdesc_cap.call_count++;
+    uint32_t tagWord = 0u;
+    if (opts && opts->vertex_descriptor) {
+        const rdna4x_v4_vertex_descriptor_t *vd = opts->vertex_descriptor;
+        g_stage_vdesc_cap.saw_vdesc = 1;
+        g_stage_vdesc_cap.layout_count = vd->layout_count;
+        g_stage_vdesc_cap.attribute_count = vd->attribute_count;
+        g_stage_vdesc_cap.reserved = vd->reserved;
+        g_stage_vdesc_cap.first_stride = (vd->layout_count && vd->layouts) ? vd->layouts[0].stride : 0u;
+        g_stage_vdesc_cap.first_step = (vd->layout_count && vd->layouts) ? vd->layouts[0].step_function : 0u;
+        g_stage_vdesc_cap.first_attr_fmt = (vd->attribute_count && vd->attributes) ? vd->attributes[0].format : 0u;
+        tagWord = (g_stage_vdesc_cap.first_stride << 16) ^
+                  (g_stage_vdesc_cap.first_attr_fmt << 8) ^
+                  g_stage_vdesc_cap.reserved ^ 1u;
+    } else {
+        g_stage_vdesc_cap.saw_vdesc = 0;
+        g_stage_vdesc_cap.layout_count = 0u;
+        g_stage_vdesc_cap.attribute_count = 0u;
+        g_stage_vdesc_cap.reserved = 0u;
+        g_stage_vdesc_cap.first_stride = 0u;
+        g_stage_vdesc_cap.first_step = 0u;
+        g_stage_vdesc_cap.first_attr_fmt = 0u;
+    }
+
+    uint32_t spvWords[6] = { 0x07230203u, 0x00010500u, 0u, 2u, 0u, tagWord };
+    *outSpv = (uint8_t *)malloc(sizeof spvWords);
+    assert(*outSpv != NULL);
+    memcpy(*outSpv, spvWords, sizeof spvWords);
+    *outSpvLen = sizeof spvWords;
+
+    char metaBuf[128];
+    int mlen = snprintf(metaBuf, sizeof metaBuf, "{\"abi_version\":4,\"stage_in_tag\":%u}", tagWord);
+    assert(mlen > 0 && (size_t)mlen < sizeof metaBuf);
+    *outMeta = (uint8_t *)malloc((size_t)mlen);
+    assert(*outMeta != NULL);
+    memcpy(*outMeta, metaBuf, (size_t)mlen);
+    *outMetaLen = (size_t)mlen;
+    return 0;
+}
+
+static char *read_text_file_alloc(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    long sz = ftell(fp);
+    if (sz < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (!buf) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t nr = fread(buf, 1u, (size_t)sz, fp);
+    fclose(fp);
+    buf[nr] = '\0';
+    return buf;
+}
+
+static void test_compute_stage_input_options_and_cache_isolation(void) {
+    /* 1. Compute stage-input index metadata pack/unpack and validation. */
+    assert(rdna4x_v4_stage_input_is_indexed_step(RDNA4X_V4_STEP_THREAD_POS_IN_GRID_X) == 0);
+    assert(rdna4x_v4_stage_input_is_indexed_step(RDNA4X_V4_STEP_THREAD_POS_IN_GRID_Y) == 0);
+    assert(rdna4x_v4_stage_input_is_indexed_step(RDNA4X_V4_STEP_THREAD_POS_IN_GRID_X_IDX) == 1);
+    assert(rdna4x_v4_stage_input_is_indexed_step(RDNA4X_V4_STEP_THREAD_POS_IN_GRID_Y_IDX) == 1);
+
+    uint32_t packed = 0xFFFFFFFFu;
+    /* Non-indexed layouts always canonicalize reserved to 0 regardless of index fields. */
+    assert(rdna4x_v4_stage_input_pack_index(1u, 9u, 0, &packed) == 0 && packed == 0u);
+    /* Indexed layouts pack (index_type, index_buffer_index) cleanly and reject out-of-range values. */
+    assert(rdna4x_v4_stage_input_pack_index(0u, 0u, 1, &packed) == 0 && packed == 0u);
+    assert(rdna4x_v4_stage_input_pack_index(1u, 4u, 1, &packed) == 0 && packed == 0x104u);
+    uint32_t uType = 99u, uBuf = 99u;
+    assert(rdna4x_v4_stage_input_unpack_index(packed, &uType, &uBuf) == 0 && uType == 1u && uBuf == 4u);
+    assert(rdna4x_v4_stage_input_pack_index(0u, 30u, 1, &packed) == 0 && packed == 30u);
+    assert(rdna4x_v4_stage_input_unpack_index(packed, &uType, &uBuf) == 0 && uType == 0u && uBuf == 30u);
+    assert(rdna4x_v4_stage_input_pack_index(2u, 0u, 1, &packed) != 0);
+    assert(rdna4x_v4_stage_input_pack_index(0u, 31u, 1, &packed) != 0);
+    assert(rdna4x_v4_stage_input_unpack_index(0x200u, &uType, &uBuf) != 0);
+    assert(rdna4x_v4_stage_input_unpack_index(31u, &uType, &uBuf) != 0);
+
+    /* 2. Compile option plumbing & fail-closed validation. */
+    const rdna4x_v4_vertex_buffer_layout_t layA = {
+        .buffer_index = 0u, .stride = 16u,
+        .step_function = RDNA4X_V4_STEP_THREAD_POS_IN_GRID_X, .step_rate = 1u,
+    };
+    const rdna4x_v4_vertex_attribute_t attrA = {
+        .attribute_index = 0u, .format = 31u /* Float4 */, .offset = 0u, .buffer_index = 0u,
+    };
+    const rdna4x_v4_vertex_descriptor_t vdA = {
+        .struct_size = (uint32_t)sizeof(rdna4x_v4_vertex_descriptor_t),
+        .layout_count = 1u, .attribute_count = 1u, .reserved = 0u,
+        .layouts = &layA, .attributes = &attrA,
+    };
+
+    const rdna4x_v4_vertex_buffer_layout_t layB = {
+        .buffer_index = 0u, .stride = 32u,
+        .step_function = RDNA4X_V4_STEP_THREAD_POS_IN_GRID_X_IDX, .step_rate = 1u,
+    };
+    const rdna4x_v4_vertex_attribute_t attrB = {
+        .attribute_index = 0u, .format = 26u /* Half4 */, .offset = 8u, .buffer_index = 0u,
+    };
+    uint32_t idxResB = 0u;
+    assert(rdna4x_v4_stage_input_pack_index(1u /* UInt32 */, 3u, 1, &idxResB) == 0);
+    const rdna4x_v4_vertex_descriptor_t vdB = {
+        .struct_size = (uint32_t)sizeof(rdna4x_v4_vertex_descriptor_t),
+        .layout_count = 1u, .attribute_count = 1u, .reserved = idxResB,
+        .layouts = &layB, .attributes = &attrB,
+    };
+
+    /* Render validation rejects non-zero reserved; compute validation accepts valid packed index. */
+    assert(rdna4x_v4_vertex_descriptor_validate(&vdA, 0) == 0);
+    assert(rdna4x_v4_vertex_descriptor_validate(&vdB, 0) != 0);
+    assert(rdna4x_v4_vertex_descriptor_validate(&vdB, 1) == 0);
+
+    rdna4x_v4_vertex_descriptor_t vdBad = vdA;
+    vdBad.struct_size = 4u;
+    assert(rdna4x_v4_vertex_descriptor_validate(&vdBad, 1) != 0);
+    vdBad = vdA; vdBad.layout_count = RDNA4X_V4_MAX_VERTEX_LAYOUTS + 1u;
+    assert(rdna4x_v4_vertex_descriptor_validate(&vdBad, 1) != 0);
+    vdBad = vdA; vdBad.layouts = NULL;
+    assert(rdna4x_v4_vertex_descriptor_validate(&vdBad, 1) != 0);
+
+    const rdna4x_v4_vertex_attribute_t attrBadBuf = {
+        .attribute_index = 0u, .format = 31u, .offset = 0u,
+        .buffer_index = RDNA4X_V4_MAX_VERTEX_LAYOUTS,
+    };
+    const rdna4x_v4_vertex_attribute_t attrBadIdx = {
+        .attribute_index = RDNA4X_V4_MAX_VERTEX_ATTRIBUTES, .format = 31u, .offset = 0u,
+        .buffer_index = 0u,
+    };
+    const rdna4x_v4_vertex_buffer_layout_t layBadBuf = {
+        .buffer_index = RDNA4X_V4_MAX_VERTEX_LAYOUTS, .stride = 16u,
+        .step_function = RDNA4X_V4_STEP_THREAD_POS_IN_GRID_X, .step_rate = 1u,
+    };
+    rdna4x_v4_vertex_descriptor_t vdBadAttrBuf = vdA;
+    vdBadAttrBuf.attributes = &attrBadBuf;
+    assert(rdna4x_v4_vertex_descriptor_validate(&vdBadAttrBuf, 1) != 0);
+    rdna4x_v4_vertex_descriptor_t vdBadAttrIdx = vdA;
+    vdBadAttrIdx.attributes = &attrBadIdx;
+    assert(rdna4x_v4_vertex_descriptor_validate(&vdBadAttrIdx, 1) != 0);
+    rdna4x_v4_vertex_descriptor_t vdBadLayBuf = vdA;
+    vdBadLayBuf.layouts = &layBadBuf;
+    assert(rdna4x_v4_vertex_descriptor_validate(&vdBadLayBuf, 1) != 0);
+
+    rdna4x_v4_compile_options_t coptsNull, coptsEmpty, coptsA, coptsB;
+    rdna4x_v4_vertex_descriptor_t vdEmpty;
+    memset(&vdEmpty, 0, sizeof vdEmpty);
+    vdEmpty.struct_size = (uint32_t)sizeof vdEmpty;
+    rdna4x_v4_vertex_descriptor_t vdEmptyCorrupt = vdEmpty;
+    vdEmptyCorrupt.reserved = 0x200u;
+    assert(rdna4x_v4_init_stage_compile_options(&coptsNull, RDNA4X_V4_OPT_WIDE_BUFFERS, NULL) == 0);
+    assert(coptsNull.vertex_descriptor == NULL && coptsNull.flags == RDNA4X_V4_OPT_WIDE_BUFFERS);
+    assert(rdna4x_v4_init_stage_compile_options(&coptsEmpty, 0u, &vdEmpty) == 0);
+    assert(coptsEmpty.vertex_descriptor == NULL);
+    assert(rdna4x_v4_init_stage_compile_options(&coptsEmpty, 0u, &vdEmptyCorrupt) != 0);
+    assert(rdna4x_v4_init_stage_compile_options(&coptsA, 0u, &vdA) == 0 && coptsA.vertex_descriptor == &vdA);
+    assert(rdna4x_v4_init_stage_compile_options(&coptsB, 0u, &vdB) == 0 && coptsB.vertex_descriptor == &vdB);
+    assert(rdna4x_v4_init_stage_compile_options(&coptsB, 0u, &vdBad) != 0);
+    assert(rdna4x_v4_init_stage_compile_options(&coptsB, 0u, &vdBadAttrBuf) != 0);
+
+    /* 3. Stage cache-key separation: NULL vs empty vs descriptor A vs descriptor B vs index metadata. */
+    const char *baseSha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    char shaNull[65], shaEmpty[65], shaA[65], shaA2[65], shaB[65], shaBIdxAlt[65], shaBad[65];
+    assert(rdna4x_v4_stage_cache_sha_with_vdesc(shaNull, baseSha, NULL) == 0);
+    assert(strcmp(shaNull, baseSha) == 0);
+    assert(rdna4x_v4_stage_cache_sha_with_vdesc(shaEmpty, baseSha, &vdEmpty) == 0);
+    assert(strcmp(shaEmpty, baseSha) == 0);
+    assert(rdna4x_v4_stage_cache_sha_with_vdesc(shaA, baseSha, &vdA) == 0);
+    assert(rdna4x_v4_stage_cache_sha_with_vdesc(shaA2, baseSha, &vdA) == 0);
+    assert(rdna4x_v4_stage_cache_sha_with_vdesc(shaB, baseSha, &vdB) == 0);
+    assert(strcmp(shaA, shaA2) == 0);
+    assert(strcmp(shaNull, shaA) != 0);
+    assert(strcmp(shaNull, shaB) != 0);
+    assert(strcmp(shaA, shaB) != 0);
+
+    rdna4x_v4_vertex_descriptor_t vdBIdxAlt = vdB;
+    assert(rdna4x_v4_stage_input_pack_index(0u /* UInt16 */, 3u, 1, &vdBIdxAlt.reserved) == 0);
+    assert(rdna4x_v4_stage_cache_sha_with_vdesc(shaBIdxAlt, baseSha, &vdBIdxAlt) == 0);
+    assert(strcmp(shaB, shaBIdxAlt) != 0);
+    memcpy(shaBad, baseSha, 65u);
+    assert(rdna4x_v4_stage_cache_sha_with_vdesc(shaBad, "short", &vdA) != 0 && shaBad[0] == '\0');
+    memcpy(shaBad, baseSha, 65u);
+    assert(rdna4x_v4_stage_cache_sha_with_vdesc(shaBad, baseSha, &vdBad) != 0 && shaBad[0] == '\0');
+    memcpy(shaBad, baseSha, 65u);
+    assert(rdna4x_v4_stage_cache_sha_with_vdesc(shaBad, baseSha, &vdBadAttrBuf) != 0 && shaBad[0] == '\0');
+    memcpy(shaBad, baseSha, 65u);
+    assert(rdna4x_v4_stage_cache_sha_with_vdesc(shaBad, baseSha, &vdEmptyCorrupt) != 0 && shaBad[0] == '\0');
+
+    /* 4. End-to-end translate_stage_to_cache_out plumbing + zero memcache/disk collision. */
+    char tmpl[] = "/tmp/garnet-v4-stagein-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != NULL);
+
+    rdna4x_v4_xlib xl;
+    memset(&xl, 0, sizeof xl);
+    xl.translate_stage = fake_translate_stage_capture_vdesc;
+    xl.freep = fake_v4_free;
+    rdna4x_v4_device_profile_t prof;
+    memset(&prof, 0, sizeof prof);
+    prof.struct_size = (uint32_t)sizeof prof;
+    prof.version = RDNA4X_V4_ABI_VERSION;
+    const uint8_t air[8] = { 'M', 'T', 'L', 'B', 0x01, 0x02, 0x03, 0x04 };
+    char err[256] = "";
+
+    rdna4x_memcache_t mc;
+    rdna4x_memcache_init(&mc, RDNA4X_MEMCACHE_CAP);
+    memset(&g_stage_vdesc_cap, 0, sizeof g_stage_vdesc_cap);
+
+    uint8_t *spvNull = NULL, *metaNull = NULL;
+    size_t spvNullLen = 0u, metaNullLen = 0u;
+    assert(rdna4x_v4_translate_stage_to_cache_out(
+        &xl, dir, &mc, shaNull, air, sizeof air, "copy_generic", NULL, 0u, &prof, &coptsNull,
+        &spvNull, &spvNullLen, &metaNull, &metaNullLen, err, sizeof err) == 0);
+    assert(g_stage_vdesc_cap.saw_vdesc == 0);
+
+    uint8_t *spvA = NULL, *metaA = NULL;
+    size_t spvALen = 0u, metaALen = 0u;
+    assert(rdna4x_v4_translate_stage_to_cache_out(
+        &xl, dir, &mc, shaA, air, sizeof air, "copy_generic", NULL, 0u, &prof, &coptsA,
+        &spvA, &spvALen, &metaA, &metaALen, err, sizeof err) == 0);
+    assert(g_stage_vdesc_cap.saw_vdesc == 1 && g_stage_vdesc_cap.layout_count == 1u &&
+           g_stage_vdesc_cap.attribute_count == 1u && g_stage_vdesc_cap.reserved == 0u &&
+           g_stage_vdesc_cap.first_stride == 16u &&
+           g_stage_vdesc_cap.first_step == RDNA4X_V4_STEP_THREAD_POS_IN_GRID_X &&
+           g_stage_vdesc_cap.first_attr_fmt == 31u);
+
+    uint8_t *spvB = NULL, *metaB = NULL;
+    size_t spvBLen = 0u, metaBLen = 0u;
+    assert(rdna4x_v4_translate_stage_to_cache_out(
+        &xl, dir, &mc, shaB, air, sizeof air, "copy_generic", NULL, 0u, &prof, &coptsB,
+        &spvB, &spvBLen, &metaB, &metaBLen, err, sizeof err) == 0);
+    assert(g_stage_vdesc_cap.saw_vdesc == 1 && g_stage_vdesc_cap.reserved == idxResB &&
+           g_stage_vdesc_cap.first_stride == 32u &&
+           g_stage_vdesc_cap.first_step == RDNA4X_V4_STEP_THREAD_POS_IN_GRID_X_IDX &&
+           g_stage_vdesc_cap.first_attr_fmt == 26u);
+    assert(g_stage_vdesc_cap.call_count == 3);
+
+    /* Verify all 3 entries coexist in memcache with distinct SPIR-V payloads (zero collision). */
+    const char *keys[3] = { shaNull, shaA, shaB };
+    const uint8_t *expectSpv[3] = { spvNull, spvA, spvB };
+    const size_t expectLen[3] = { spvNullLen, spvALen, spvBLen };
+    assert(memcmp(spvNull, spvA, spvNullLen) != 0);
+    assert(memcmp(spvA, spvB, spvALen) != 0);
+    assert(memcmp(spvNull, spvB, spvNullLen) != 0);
+    for (int i = 0; i < 3; ++i) {
+        uint8_t *cSpv = NULL, *cMeta = NULL;
+        size_t cSpvLen = 0u, cMetaLen = 0u;
+        assert(rdna4x_memcache_get(&mc, keys[i], &cSpv, &cSpvLen, &cMeta, &cMetaLen, NULL, 0u) > 0);
+        assert(cSpvLen == expectLen[i] && memcmp(cSpv, expectSpv[i], cSpvLen) == 0);
+        free(cSpv);
+        free(cMeta);
+    }
+
+    /* 5. Invalid stageInputDescriptor fails closed without colliding with or poisoning baseSha. */
+    {
+        garnet_xlate_inflight_t infl;
+        garnet_xlate_inflight_init(&infl);
+        char failSha[65];
+        memcpy(failSha, baseSha, 65u);
+        rdna4x_v4_compile_options_t failOpts;
+        assert(rdna4x_v4_stage_cache_sha_with_vdesc(failSha, baseSha, &vdBadAttrBuf) != 0);
+        assert(failSha[0] == '\0');
+        assert(rdna4x_v4_init_stage_compile_options(&failOpts, 0u, &vdBadAttrBuf) != 0);
+        assert(g_stage_vdesc_cap.call_count == 3);
+
+        /* Base SHA entry in memcache and inflight table remain unpoisoned and usable. */
+        uint8_t *cSpv = NULL, *cMeta = NULL;
+        size_t cSpvLen = 0u, cMetaLen = 0u;
+        assert(rdna4x_memcache_get(&mc, shaNull, &cSpv, &cSpvLen, &cMeta, &cMetaLen, NULL, 0u) > 0);
+        assert(cSpvLen == spvNullLen && memcmp(cSpv, spvNull, cSpvLen) == 0);
+        free(cSpv);
+        free(cMeta);
+
+        uint32_t slot = UINT32_MAX;
+        assert(garnet_xlate_inflight_begin(&infl, 'S', shaNull, NULL, 0u, &slot) == GARNET_XLATE_LEADER);
+        garnet_xlate_inflight_finish(&infl, slot, 1, NULL);
+        garnet_xlate_inflight_destroy(&infl);
+    }
+
+    /* 6. Source-contract check: ObjC callers fail closed on linkageError before base-SHA lookup/inflight. */
+    {
+        char *shadersM = read_text_file_alloc("src/garnet-metal/garnet_shaders.m");
+        assert(shadersM != NULL);
+        const char *coalFn = strstr(shadersM, "static BOOL rdna4x_v4_translate_stage_coalesced(");
+        assert(coalFn != NULL);
+        const char *coalErr = strstr(coalFn, "if (lctx && lctx->linkageError)");
+        const char *coalInfl = strstr(coalFn, "garnet_xlate_inflight_begin(");
+        assert(coalErr != NULL && coalInfl != NULL && coalErr < coalInfl);
+        const char *extFn = strstr(shadersM, "static BOOL gm_extract_stage_input_descriptor(");
+        assert(extFn != NULL && strstr(extFn, "ad.bufferIndex >= RDNA4X_V4_MAX_VERTEX_LAYOUTS") != NULL);
+        free(shadersM);
+
+        char *spvCacheM = read_text_file_alloc("src/garnet-metal/garnet_spvcache.m");
+        assert(spvCacheM != NULL);
+        const char *lookupFn = strstr(spvCacheM, "rdna4_spv_lookup_raw(");
+        assert(lookupFn != NULL);
+        const char *lkErr = strstr(lookupFn, "if (lk && lk->linkageError)");
+        const char *fnSha = strstr(lookupFn, "rdna4_fn_sha(fn)");
+        assert(lkErr != NULL && fnSha != NULL && lkErr < fnSha);
+        free(spvCacheM);
+
+        char *baM = read_text_file_alloc("src/garnet-metal/garnet_binary_archive.m");
+        assert(baM != NULL);
+        const char *addComp = strstr(baM, "addComputePipelineFunctionsWithDescriptor:");
+        assert(addComp != NULL);
+        const char *baLkErr = strstr(addComp, "rdna4_lk_error(descriptor.computeFunction)");
+        const char *baRes = strstr(addComp, "rdna4_ba_resolve_stage(");
+        assert(baLkErr != NULL && baRes != NULL && baLkErr < baRes);
+        free(baM);
+    }
+
+    free(spvNull); free(metaNull);
+    free(spvA);    free(metaA);
+    free(spvB);    free(metaB);
+    rdna4x_memcache_destroy(&mc);
+    rm_tree(dir);
+}
+
 int main(void) {
     test_unconditional_v4_and_meta_compat();
     test_cache_key_and_isolation();
@@ -481,6 +826,7 @@ int main(void) {
     test_dynamic_spec_mapping();
     test_matmul2d_prepass_cache();
     test_v4_store_self_heal_and_memcache_fallback();
+    test_compute_stage_input_options_and_cache_isolation();
     test_optional_live_cdylib_roundtrip();
     printf("test-xlate-v4: all checks passed\n");
     return 0;

@@ -191,6 +191,13 @@ GARNET_INTERNAL VkRenderPass rdna4_mk_rp(const VkFormat *colorFmts, uint32_t col
     return rdna4_mk_rp_ex(colorFmts, colorCount, dsFmt, samples, NO);
 }
 
+static void gm_free_bind_plan_ptr(rdna4x_v4_bind_plan_t **p) {
+    if (p && *p) {
+        free(*p);
+        *p = NULL;
+    }
+}
+
 GARNET_INTERNAL BOOL rdna4_gpl_prewarm_v4_one(NSString *sha) {
     if (!sha.length || !RDNA4R.ok) return NO;
     NSDictionary *meta = nil;
@@ -198,12 +205,14 @@ GARNET_INTERNAL BOOL rdna4_gpl_prewarm_v4_one(NSString *sha) {
     if (!spv || !meta) return NO;
     NSData *json = [NSJSONSerialization dataWithJSONObject:meta options:0 error:NULL];
     if (!json) return NO;
-    rdna4x_v4_bind_plan_t plan;
-    if (rdna4x_v4_bind_plan_parse((const char *)json.bytes, json.length, &plan, NULL, 0) != 0)
+    __attribute__((cleanup(gm_free_bind_plan_ptr))) rdna4x_v4_bind_plan_t *plan =
+        (rdna4x_v4_bind_plan_t *)calloc(1u, sizeof(*plan));
+    if (!plan) return NO;
+    if (rdna4x_v4_bind_plan_parse((const char *)json.bytes, json.length, plan, NULL, 0) != 0)
         return NO;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
-    if (!rdna4_v4_create_set0_and_layout(&plan, &dsl, &layout, NULL, NULL, NULL, NULL))
+    if (!rdna4_v4_create_set0_and_layout(plan, &dsl, &layout, NULL, NULL, NULL, NULL))
         return NO;
     /* GPL 3-library fast-link flags (independent sets, no LTO). */
     const VkPipelineLayoutCreateFlags layoutFlags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
@@ -523,18 +532,27 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     if (fsSpv && !(fsSpv = rdna4_storage_alpha_shader(fsSpv, err))) return nil;
     if (fsSpv && !(fsSpv = rdna4_fragment_attachment_exports(fsSpv, d.colorAttachments, err))) return nil;
 
-    /* Parse unified render_pair metadata (or merge separate VS + FS ABI v4 plans). */
-    rdna4x_v4_bind_plan_t merged;
-    memset(&merged, 0, sizeof(merged));
+    /* Parse unified render_pair metadata (or merge separate VS + FS ABI v4 plans) on heap
+     * to keep this initializer's stack frame light across 256-entry push plans. */
+    __attribute__((cleanup(gm_free_bind_plan_ptr))) rdna4x_v4_bind_plan_t *merged =
+        (rdna4x_v4_bind_plan_t *)calloc(1u, sizeof(*merged));
+    if (!merged) {
+        if (err) *err = rdna4_err(42, @"out of memory allocating ABI v4 bind plan");
+        return nil;
+    }
     if (vsMetaData.length) {
-        (void)rdna4x_v4_bind_plan_parse((const char *)vsMetaData.bytes, vsMetaData.length, &merged, NULL, 0);
+        (void)rdna4x_v4_bind_plan_parse((const char *)vsMetaData.bytes, vsMetaData.length, merged, NULL, 0);
     }
     if (fsMetaData.length && fsMetaData != vsMetaData &&
         !(vsMetaData.length == fsMetaData.length && memcmp(vsMetaData.bytes, fsMetaData.bytes, fsMetaData.length) == 0)) {
-        rdna4x_v4_bind_plan_t fsPlan;
-        memset(&fsPlan, 0, sizeof(fsPlan));
-        if (rdna4x_v4_bind_plan_parse((const char *)fsMetaData.bytes, fsMetaData.length, &fsPlan, NULL, 0) == 0) {
-            gm_merge_v4_plans(&merged, &fsPlan);
+        __attribute__((cleanup(gm_free_bind_plan_ptr))) rdna4x_v4_bind_plan_t *fsPlan =
+            (rdna4x_v4_bind_plan_t *)calloc(1u, sizeof(*fsPlan));
+        if (!fsPlan) {
+            if (err) *err = rdna4_err(42, @"out of memory allocating ABI v4 fragment bind plan");
+            return nil;
+        }
+        if (rdna4x_v4_bind_plan_parse((const char *)fsMetaData.bytes, fsMetaData.length, fsPlan, NULL, 0) == 0) {
+            gm_merge_v4_plans(merged, fsPlan);
         }
     }
 
@@ -587,24 +605,24 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     /* Populate per-stage binding metadata, required vertex buffer slots, and argument-table flags. */
     {
         uint32_t seenMask = 0u;
-        for (uint32_t i = 0u; i < merged.nvtx_bindings && _nneed < 32u; ++i) {
-            uint32_t slot = merged.vtx_bindings[i].buffer_index;
+        for (uint32_t i = 0u; i < merged->nvtx_bindings && _nneed < 32u; ++i) {
+            uint32_t slot = merged->vtx_bindings[i].buffer_index;
             if (slot < 31u && !(seenMask & (1u << slot))) {
                 seenMask |= (1u << slot);
                 _need[_nneed++] = slot;
             }
         }
         uint32_t vCnt = 0u, fCnt = 0u;
-        for (uint32_t i = 0u; i < merged.nset0; ++i) {
-            const rdna4x_v4_set0_binding_t *b = &merged.set0[i];
+        for (uint32_t i = 0u; i < merged->nset0; ++i) {
+            const rdna4x_v4_set0_binding_t *b = &merged->set0[i];
             if (b->source_kind != RDNA4X_V4_SET0_SRC_BUFFER || b->slot_index >= 31u) continue;
             if (b->slot_stage == RDNA4X_V4_STAGE_VERTEX) vCnt++;
             else if (b->slot_stage == RDNA4X_V4_STAGE_FRAGMENT) fCnt++;
         }
         if (vCnt) _pbV = (RDNA4PB *)calloc(vCnt, sizeof(*_pbV));
         if (fCnt) _pbF = (RDNA4PB *)calloc(fCnt, sizeof(*_pbF));
-        for (uint32_t i = 0u; i < merged.nset0; ++i) {
-            const rdna4x_v4_set0_binding_t *b = &merged.set0[i];
+        for (uint32_t i = 0u; i < merged->nset0; ++i) {
+            const rdna4x_v4_set0_binding_t *b = &merged->set0[i];
             if (b->source_kind != RDNA4X_V4_SET0_SRC_BUFFER || b->slot_index >= 31u) continue;
             RDNA4PB entry;
             memset(&entry, 0, sizeof(entry));
@@ -769,12 +787,12 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
             }
         }
 
-        for (uint32_t i = 0u; i < merged.nset0; ++i) {
-            if (merged.set0[i].source_kind == RDNA4X_V4_SET0_SRC_INPUT ||
-                merged.set0[i].vk_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+        for (uint32_t i = 0u; i < merged->nset0; ++i) {
+            if (merged->set0[i].source_kind == RDNA4X_V4_SET0_SRC_INPUT ||
+                merged->set0[i].vk_type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
                 _fetch = YES;
-                if (merged.set0[i].slot_index + 1u > _fetchMax) {
-                    _fetchMax = merged.set0[i].slot_index + 1u;
+                if (merged->set0[i].slot_index + 1u > _fetchMax) {
+                    _fetchMax = merged->set0[i].slot_index + 1u;
                 }
             }
         }
@@ -902,14 +920,14 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
         _rp = useDynRender ? VK_NULL_HANDLE : rdna4_mk_rp_ex(colorFmts, nColors, dsFmt, _pc.samples, _fetch);
 
         if (_isTess) {
-            for (uint32_t i = 0u; i < merged.nset0; ++i) {
-                if (merged.set0[i].slot_stage == RDNA4X_V4_STAGE_VERTEX ||
-                    (merged.set0[i].stage_mask & VK_SHADER_STAGE_VERTEX_BIT)) {
-                    merged.set0[i].stage_mask |= VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+            for (uint32_t i = 0u; i < merged->nset0; ++i) {
+                if (merged->set0[i].slot_stage == RDNA4X_V4_STAGE_VERTEX ||
+                    (merged->set0[i].stage_mask & VK_SHADER_STAGE_VERTEX_BIT)) {
+                    merged->set0[i].stage_mask |= VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
                 }
             }
-            if (merged.push_stage_mask & VK_SHADER_STAGE_VERTEX_BIT) {
-                merged.push_stage_mask |= VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+            if (merged->push_stage_mask & VK_SHADER_STAGE_VERTEX_BIT) {
+                merged->push_stage_mask |= VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
             }
         }
 
@@ -917,7 +935,7 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
         VkPipelineLayout layout = VK_NULL_HANDLE;
         BOOL usePush = NO;
         BOOL useDescBuf = NO;
-        if (!rdna4_v4_create_set0_and_layout_ex(&merged, !_isTess, &dsl, &layout,
+        if (!rdna4_v4_create_set0_and_layout_ex(merged, !_isTess, &dsl, &layout,
                                                 _v4ConstexprSamps, _v4ConstexprIdx,
                                                 &usePush, &useDescBuf, err)) {
             if (vk->destroy_shader_module) {
@@ -977,17 +995,17 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
             VkDescriptorSetLayout tessSets[3] = { _dsl[0], (_dsl[1] != VK_NULL_HANDLE) ? _dsl[1] : _tessDsl, _tessDsl };
             uint32_t nTessSets = _tessSet + 1u;
             VkPushConstantRange tessPcr = {
-                .stageFlags = merged.push_stage_mask ? ((VkShaderStageFlags)merged.push_stage_mask | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
-                                                     : VK_SHADER_STAGE_ALL_GRAPHICS,
-                .offset = merged.push_range_offset,
-                .size = merged.push_range_size,
+                .stageFlags = merged->push_stage_mask ? ((VkShaderStageFlags)merged->push_stage_mask | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+                                                      : VK_SHADER_STAGE_ALL_GRAPHICS,
+                .offset = merged->push_range_offset,
+                .size = merged->push_range_size,
             };
             VkPipelineLayoutCreateInfo tplc = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
                 .setLayoutCount = nTessSets,
                 .pSetLayouts = tessSets,
-                .pushConstantRangeCount = merged.push_range_size > 0u ? 1u : 0u,
-                .pPushConstantRanges = merged.push_range_size > 0u ? &tessPcr : NULL,
+                .pushConstantRangeCount = merged->push_range_size > 0u ? 1u : 0u,
+                .pPushConstantRanges = merged->push_range_size > 0u ? &tessPcr : NULL,
             };
             VkPipelineLayout tessLayout = VK_NULL_HANDLE;
             VkResult lr = vk->create_pipeline_layout(RDNA4R.dev, &tplc, NULL, &tessLayout);
@@ -1002,26 +1020,26 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
 
         _pl = layout;
         _fast.layout = layout;
-        _fast.push_bytes = merged.push_range_size;
+        _fast.push_bytes = merged->push_range_size;
         _fast.sample_count = _pc.samples;
 
         _vbind = [RDNA4ResourceBindings new];
-        _vbind->_plan = merged;
+        _vbind->_plan = *merged;
         _vbind->_set0Layout = dsl;
         _vbind->_pipeLayout = layout;
         _vbind->_pushDesc = usePush;
         _vbind->_useDescBuf = useDescBuf;
-        if (_hasFrag || rdna4x_v4_find_stage(&merged, RDNA4X_V4_STAGE_FRAGMENT) != NULL) {
+        if (_hasFrag || rdna4x_v4_find_stage(merged, RDNA4X_V4_STAGE_FRAGMENT) != NULL) {
             _fbind = [RDNA4ResourceBindings new];
-            _fbind->_plan = merged;
+            _fbind->_plan = *merged;
             _fbind->_set0Layout = dsl;
             _fbind->_pipeLayout = layout;
             _fbind->_pushDesc = usePush;
             _fbind->_useDescBuf = useDescBuf;
         }
 
-        const rdna4x_v4_stage_plan_t *spV = rdna4x_v4_find_stage(&merged, RDNA4X_V4_STAGE_VERTEX);
-        const rdna4x_v4_stage_plan_t *spF = rdna4x_v4_find_stage(&merged, RDNA4X_V4_STAGE_FRAGMENT);
+        const rdna4x_v4_stage_plan_t *spV = rdna4x_v4_find_stage(merged, RDNA4X_V4_STAGE_VERTEX);
+        const rdna4x_v4_stage_plan_t *spF = rdna4x_v4_find_stage(merged, RDNA4X_V4_STAGE_FRAGMENT);
         if (RDNA4R.pm4CacheReady) {
             if (vsSpv.length > 0u) {
                 uint8_t vsKey[GM_PM4_SHA256_BYTES];
@@ -1054,18 +1072,18 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
         _usesViewportWithCount = useVpWithCount;
         {
             BOOL psoDynStride = NO;
-            for (uint32_t bi = 0u; bi < merged.nvtx_bindings && bi < RDNA4X_V4_MAX_VTX_BINDINGS; ++bi) {
-                const uint32_t mSlot = merged.vtx_bindings[bi].buffer_index;
+            for (uint32_t bi = 0u; bi < merged->nvtx_bindings && bi < RDNA4X_V4_MAX_VTX_BINDINGS; ++bi) {
+                const uint32_t mSlot = merged->vtx_bindings[bi].buffer_index;
                 MTLVertexBufferLayoutDescriptor *ld = (d.vertexDescriptor && mSlot < 31u)
                     ? d.vertexDescriptor.layouts[mSlot] : nil;
-                if (merged.vtx_bindings[bi].dynamic_stride != 0u ||
-                    merged.vtx_bindings[bi].stride == RDNA4X_V4_STRIDE_DYNAMIC ||
+                if (merged->vtx_bindings[bi].dynamic_stride != 0u ||
+                    merged->vtx_bindings[bi].stride == RDNA4X_V4_STRIDE_DYNAMIC ||
                     (ld && ld.stride == MTLBufferLayoutStrideDynamic)) {
                     psoDynStride = YES;
                     break;
                 }
             }
-            _hasDynStride = (psoDynStride && merged.nvtx_bindings > 0u) ? YES : NO;
+            _hasDynStride = (psoDynStride && merged->nvtx_bindings > 0u) ? YES : NO;
         }
 
         /* Wire VK_EXT_shader_object when enabled (GARNET_SHADER_OBJECT != 0) and EDS3 is
@@ -1085,11 +1103,11 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
             gm_so_vertex_input_t soVtx;
             memset(&soVtx, 0, sizeof(soVtx));
             BOOL soVtxOk = YES;
-            if (merged.nvtx_bindings > GM_SO_MAX_VTX_BINDINGS || merged.nvtx_attrs > GM_SO_MAX_VTX_ATTRS) {
+            if (merged->nvtx_bindings > GM_SO_MAX_VTX_BINDINGS || merged->nvtx_attrs > GM_SO_MAX_VTX_ATTRS) {
                 soVtxOk = NO;
             } else {
-                for (uint32_t bi = 0u; bi < merged.nvtx_bindings; ++bi) {
-                    const rdna4x_v4_vtx_binding_t *vb = &merged.vtx_bindings[bi];
+                for (uint32_t bi = 0u; bi < merged->nvtx_bindings; ++bi) {
+                    const rdna4x_v4_vtx_binding_t *vb = &merged->vtx_bindings[bi];
                     uint32_t stepFn = vb->per_instance ? GARNET_VSTEP_PER_INSTANCE : GARNET_VSTEP_PER_VERTEX;
                     uint64_t stepRate = 1u;
                     BOOL dynStride = (vb->dynamic_stride != 0u || vb->stride == RDNA4X_V4_STRIDE_DYNAMIC);
@@ -1110,8 +1128,8 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
                         .dynamic_stride = dynStride ? true : false,
                     };
                 }
-                for (uint32_t ai = 0u; ai < merged.nvtx_attrs; ++ai) {
-                    const rdna4x_v4_vtx_attr_t *va = &merged.vtx_attrs[ai];
+                for (uint32_t ai = 0u; ai < merged->nvtx_attrs; ++ai) {
+                    const rdna4x_v4_vtx_attr_t *va = &merged->vtx_attrs[ai];
                     uint32_t mtlFmt = 0u;
                     if (va->vk_format == VK_FORMAT_UNDEFINED && d.vertexDescriptor &&
                         va->location < GM_SO_MAX_VTX_ATTRS) {
@@ -1129,18 +1147,18 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
                 /* Conservative caps: fail closed to VkPipeline when divisor != 1 / Constant. */
                 const garnet_vdiv_caps_t vdivCaps = { 0u, 0u, 1u };
                 soVtxOk = gm_so_translate_vertex_input(&RDNA4R.coreDev,
-                                                       soVtxBinds, merged.nvtx_bindings,
-                                                       soVtxAttrs, merged.nvtx_attrs,
+                                                       soVtxBinds, merged->nvtx_bindings,
+                                                       soVtxAttrs, merged->nvtx_attrs,
                                                        &vdivCaps, &soVtx) ? YES : NO;
             }
             if (soVtxOk) {
             VkDescriptorSetLayout soLayouts[2] = { _dsl[0], _dsl[1] };
             uint32_t nSoLayouts = (_dsl[1] != VK_NULL_HANDLE) ? 2u : 1u;
             VkPushConstantRange soPcr = {
-                .stageFlags = merged.push_stage_mask ? (VkShaderStageFlags)merged.push_stage_mask
-                                                     : VK_SHADER_STAGE_ALL_GRAPHICS,
-                .offset = merged.push_range_offset,
-                .size = merged.push_range_size,
+                .stageFlags = merged->push_stage_mask ? (VkShaderStageFlags)merged->push_stage_mask
+                                                      : VK_SHADER_STAGE_ALL_GRAPHICS,
+                .offset = merged->push_range_offset,
+                .size = merged->push_range_size,
             };
             const char *soCacheDir = (RDNA4R.cachePlan.disk_writes_allowed && RDNA4R.cachePlan.cache_root[0])
                 ? RDNA4R.cachePlan.cache_root : NULL;
@@ -1149,28 +1167,28 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
 #else
             VkShaderCreateFlagsEXT soFlags = useDescBuf ? (VkShaderCreateFlagsEXT)0x00000010u : 0u;
 #endif
-            uint64_t lhash = gm_fnv1a64(&merged.nset0, sizeof(merged.nset0));
-            for (uint32_t bi = 0u; bi < merged.nset0; ++bi) {
+            uint64_t lhash = gm_fnv1a64(&merged->nset0, sizeof(merged->nset0));
+            for (uint32_t bi = 0u; bi < merged->nset0; ++bi) {
                 uint32_t bFields[6] = {
-                    merged.set0[bi].binding,
-                    merged.set0[bi].vk_type,
-                    merged.set0[bi].count ? merged.set0[bi].count : 1u,
-                    merged.set0[bi].stage_mask,
-                    merged.set0[bi].slot_stage,
-                    merged.set0[bi].slot_index,
+                    merged->set0[bi].binding,
+                    merged->set0[bi].vk_type,
+                    merged->set0[bi].count ? merged->set0[bi].count : 1u,
+                    merged->set0[bi].stage_mask,
+                    merged->set0[bi].slot_stage,
+                    merged->set0[bi].slot_index,
                 };
                 lhash = gm_fnv1a64_update(lhash, bFields, sizeof(bFields));
             }
-            lhash = gm_fnv1a64_update(lhash, &merged.nconstexpr, sizeof(merged.nconstexpr));
-            for (uint32_t ci = 0u; ci < merged.nconstexpr && ci < RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS; ++ci) {
-                lhash = gm_fnv1a64_update(lhash, &merged.constexpr_samplers[ci], sizeof(merged.constexpr_samplers[ci]));
+            lhash = gm_fnv1a64_update(lhash, &merged->nconstexpr, sizeof(merged->nconstexpr));
+            for (uint32_t ci = 0u; ci < merged->nconstexpr && ci < RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS; ++ci) {
+                lhash = gm_fnv1a64_update(lhash, &merged->constexpr_samplers[ci], sizeof(merged->constexpr_samplers[ci]));
             }
             uint32_t pFields[5] = {
-                merged.push_range_offset,
-                merged.push_range_size,
-                merged.push_stage_mask,
+                merged->push_range_offset,
+                merged->push_range_size,
+                merged->push_stage_mask,
                 (uint32_t)(useDescBuf ? 1u : 0u),
-                (uint32_t)(merged.uses_bindless_heap ? 1u : 0u),
+                (uint32_t)(merged->uses_bindless_heap ? 1u : 0u),
             };
             lhash = gm_fnv1a64_update(lhash, pFields, sizeof(pFields));
 
@@ -1184,8 +1202,8 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
             vsDesc.entry_point = (spV && spV->entry[0]) ? spV->entry : "main";
             vsDesc.set_layout_count = nSoLayouts;
             vsDesc.set_layouts = soLayouts;
-            vsDesc.push_range_count = merged.push_range_size > 0u ? 1u : 0u;
-            vsDesc.push_ranges = merged.push_range_size > 0u ? &soPcr : NULL;
+            vsDesc.push_range_count = merged->push_range_size > 0u ? 1u : 0u;
+            vsDesc.push_ranges = merged->push_range_size > 0u ? &soPcr : NULL;
             vsDesc.spec_info = vSpec.mapEntryCount ? &vSpec : NULL;
             vsDesc.layout_hash = lhash;
             vsDesc.disk_cache_dir = soCacheDir;
@@ -1297,20 +1315,20 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
         VkVertexInputAttributeDescription vtxAttrs[RDNA4X_V4_MAX_VTX_ATTRS];
         uint32_t nvb = 0u, ndiv = 0u, nva = 0u;
         BOOL hasDynStride = NO;
-        for (uint32_t i = 0u; i < merged.nvtx_bindings && i < RDNA4X_V4_MAX_VTX_BINDINGS; ++i) {
-            const uint32_t mSlot = merged.vtx_bindings[i].buffer_index;
+        for (uint32_t i = 0u; i < merged->nvtx_bindings && i < RDNA4X_V4_MAX_VTX_BINDINGS; ++i) {
+            const uint32_t mSlot = merged->vtx_bindings[i].buffer_index;
             MTLVertexBufferLayoutDescriptor *ld = (d.vertexDescriptor && mSlot < 31u)
                 ? d.vertexDescriptor.layouts[mSlot] : nil;
-            BOOL isDyn = (merged.vtx_bindings[i].dynamic_stride != 0u ||
-                          merged.vtx_bindings[i].stride == RDNA4X_V4_STRIDE_DYNAMIC ||
+            BOOL isDyn = (merged->vtx_bindings[i].dynamic_stride != 0u ||
+                          merged->vtx_bindings[i].stride == RDNA4X_V4_STRIDE_DYNAMIC ||
                           (ld && ld.stride == MTLBufferLayoutStrideDynamic));
             if (isDyn) hasDynStride = YES;
-            VkVertexInputRate rate = merged.vtx_bindings[i].per_instance
+            VkVertexInputRate rate = merged->vtx_bindings[i].per_instance
                 ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
             if (ld && ld.stepFunction == MTLVertexStepFunctionConstant && RDNA4R.vertexZeroDivisor) {
                 rate = VK_VERTEX_INPUT_RATE_INSTANCE;
                 vtxDivs[ndiv++] = (VkVertexInputBindingDivisorDescriptionEXT){
-                    .binding = merged.vtx_bindings[i].binding,
+                    .binding = merged->vtx_bindings[i].binding,
                     .divisor = 0u,
                 };
             } else if (ld && rate == VK_VERTEX_INPUT_RATE_INSTANCE &&
@@ -1320,23 +1338,23 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
                 if (RDNA4R.maxVertexDivisor && sr > RDNA4R.maxVertexDivisor) sr = RDNA4R.maxVertexDivisor;
                 if (sr != 1u) {
                     vtxDivs[ndiv++] = (VkVertexInputBindingDivisorDescriptionEXT){
-                        .binding = merged.vtx_bindings[i].binding,
+                        .binding = merged->vtx_bindings[i].binding,
                         .divisor = sr,
                     };
                 }
             }
             vtxBinds[nvb++] = (VkVertexInputBindingDescription){
-                .binding = merged.vtx_bindings[i].binding,
-                .stride = isDyn ? 0u : merged.vtx_bindings[i].stride,
+                .binding = merged->vtx_bindings[i].binding,
+                .stride = isDyn ? 0u : merged->vtx_bindings[i].stride,
                 .inputRate = rate,
             };
         }
-        for (uint32_t i = 0u; i < merged.nvtx_attrs && i < RDNA4X_V4_MAX_VTX_ATTRS; ++i) {
+        for (uint32_t i = 0u; i < merged->nvtx_attrs && i < RDNA4X_V4_MAX_VTX_ATTRS; ++i) {
             vtxAttrs[nva++] = (VkVertexInputAttributeDescription){
-                .location = merged.vtx_attrs[i].location,
-                .binding = merged.vtx_attrs[i].binding,
-                .format = (VkFormat)merged.vtx_attrs[i].vk_format,
-                .offset = merged.vtx_attrs[i].offset,
+                .location = merged->vtx_attrs[i].location,
+                .binding = merged->vtx_attrs[i].binding,
+                .format = (VkFormat)merged->vtx_attrs[i].vk_format,
+                .offset = merged->vtx_attrs[i].offset,
             };
         }
         VkPipelineVertexInputDivisorStateCreateInfoEXT divCi = {

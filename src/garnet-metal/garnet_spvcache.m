@@ -125,6 +125,10 @@ GARNET_INTERNAL NSData *rdna4_spv_lookup_raw(id fn, const char *role, uint32_t f
         sha = (NSString *)fn;
     } else {
         RDNA4LinkCtx *lk = rdna4_lk_for(fn);
+        if (lk && lk->linkageError) {
+            if (err) *err = lk->linkageError;
+            return nil;
+        }
         sha = (lk && lk->lsha.length) ? lk->lsha : rdna4_fn_sha(fn);
         if (fnameOut && [fn respondsToSelector:@selector(name)]) {
             *fnameOut = [(id<MTLFunction>)fn name];

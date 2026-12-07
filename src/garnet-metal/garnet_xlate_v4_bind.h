@@ -21,7 +21,8 @@
 #define RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS 32u
 #define RDNA4X_V4_MAX_STAGES              4u
 #define RDNA4X_V4_MAX_SPEC               64u
-#define RDNA4X_V4_MAX_PUSH_FIELDS       128u
+/* Covers Metal max 128 textures + 31 buffers + 16 samplers + aux push fields per stage. */
+#define RDNA4X_V4_MAX_PUSH_FIELDS       256u
 #define RDNA4X_V4_MAX_VTX_BINDINGS       32u
 #define RDNA4X_V4_MAX_VTX_ATTRS          32u
 #define RDNA4X_V4_MAX_PUSH_BYTES        256u
@@ -705,8 +706,11 @@ static inline int rdna4x_v4_bind_plan_parse(
 static inline int rdna4x_v4_meta_is_compatible(const char *json, size_t len, int allowWmma)
 {
     if (!json || len < 2u) return 0;
-    rdna4x_v4_bind_plan_t plan;
-    if (rdna4x_v4_bind_plan_parse(json, len, &plan, NULL, 0) == 0) return 1;
+    rdna4x_v4_bind_plan_t *plan = (rdna4x_v4_bind_plan_t *)malloc(sizeof(*plan));
+    if (!plan) return 0;
+    const int parsed = (rdna4x_v4_bind_plan_parse(json, len, plan, NULL, 0) == 0);
+    free(plan);
+    if (parsed) return 1;
     if (!allowWmma) return 0;
     rdna4x_v4_jcur_t cur = { json, json + len };
     if (!rdna4x_v4_jch(&cur, '{')) return 0;

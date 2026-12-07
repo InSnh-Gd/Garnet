@@ -754,7 +754,7 @@ static uint32_t gm_v4_stage_opt_flags(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
         NSString *fnName = (fn && [fn respondsToSelector:@selector(name)]) ? fn.name : nil;
         *wantMatmulOut = (isKernel &&
                           !(opts & RDNA4X_V4_OPT_OPENCL_MODE) &&
-                          (!lctx || (!lctx->deps.count && !lctx->dynlibs.count && !lctx->intersectionFns.count)) &&
+                          (!lctx || (!lctx->hasStageInput && !lctx->deps.count && !lctx->dynlibs.count && !lctx->intersectionFns.count)) &&
                           !env.noFoldMatmul2d &&
                           RDNA4R.coreDev.feats.cooperative_matrix &&
                           gm_v4_air_may_have_matmul2d(air, fnName))
@@ -1435,11 +1435,25 @@ static BOOL rdna4x_v4_translate_worker(NSData *air, NSString *entry, NSString *s
     if (!gm_pack_linked_array(lctx, &linkedArr, &nlinked, err)) return NO;
 
     rdna4x_v4_device_profile_t prof = rdna4_v4_device_profile();
+    rdna4x_v4_vertex_descriptor_t stageVdesc;
+    memset(&stageVdesc, 0, sizeof(stageVdesc));
+    const rdna4x_v4_vertex_descriptor_t *stageVdescPtr = NULL;
+    if (lctx && lctx->hasStageInput &&
+        (lctx->stageInputLayoutCount > 0u || lctx->stageInputAttrCount > 0u)) {
+        stageVdesc.struct_size = (uint32_t)sizeof(stageVdesc);
+        stageVdesc.layout_count = lctx->stageInputLayoutCount;
+        stageVdesc.attribute_count = lctx->stageInputAttrCount;
+        stageVdesc.reserved = lctx->stageInputReserved;
+        if (stageVdesc.layout_count) stageVdesc.layouts = lctx->stageInputLayouts;
+        if (stageVdesc.attribute_count) stageVdesc.attributes = lctx->stageInputAttrs;
+        stageVdescPtr = &stageVdesc;
+    }
     rdna4x_v4_compile_options_t copts;
-    memset(&copts, 0, sizeof(copts));
-    copts.struct_size = (uint32_t)sizeof(copts);
-    copts.version = RDNA4X_V4_ABI_VERSION;
-    copts.flags = optFlags;
+    if (rdna4x_v4_init_stage_compile_options(&copts, optFlags, stageVdescPtr) != 0) {
+        free(linkedArr);
+        rdna4x_translation_error(err, @"invalid compute stageInputDescriptor compile options");
+        return NO;
+    }
 
     NSString *cacheDir = rdna4x_v4_user_dir();
     GMXlateStageJob job;
@@ -1456,7 +1470,7 @@ static BOOL rdna4x_v4_translate_worker(NSData *air, NSString *entry, NSString *s
     job.copts = &copts;
     job.rc = -1;
 
-    if (tryMatmul2d && nlinked == 0u && xl->translate_matmul2d &&
+    if (tryMatmul2d && !copts.vertex_descriptor && nlinked == 0u && xl->translate_matmul2d &&
         (prof.feature_flags & RDNA4X_V4_FEAT_COOPERATIVE_MATRIX) != 0ull) {
         (void)rdna4x_run_on_worker_stack(gm_xlate_matmul2d_job_fn, &job);
     }
@@ -1548,6 +1562,10 @@ static BOOL gm_v4_translate_stage_cached(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
 static BOOL rdna4x_v4_translate_stage_coalesced(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
                                                 NSData **spvOut, NSData **metaDataOut,
                                                 NSDictionary **metaOut, NSError **err) {
+    if (lctx && lctx->linkageError) {
+        if (err) *err = lctx->linkageError;
+        return NO;
+    }
     NSString *sha = (lctx && lctx->lsha.length == 64u) ? lctx->lsha : rdna4_fn_sha(fn);
     if (sha.length != 64u) {
         return gm_v4_translate_stage_cached(fn, lctx, spvOut, metaDataOut, metaOut, err);
@@ -2007,6 +2025,106 @@ static void gm_extract_name_sha_arrays(NSArray<NSDictionary *> *items,
     *countOut = n;
 }
 
+static BOOL gm_extract_stage_input_descriptor(
+    MTLStageInputOutputDescriptor *sd,
+    rdna4x_v4_vertex_buffer_layout_t layouts[RDNA4X_V4_MAX_VERTEX_LAYOUTS],
+    rdna4x_v4_vertex_attribute_t attrs[RDNA4X_V4_MAX_VERTEX_ATTRIBUTES],
+    rdna4x_v4_vertex_descriptor_t *outDesc,
+    BOOL *outHasStageInput,
+    NSError **err) {
+    if (outHasStageInput) *outHasStageInput = NO;
+    if (outDesc) {
+        memset(outDesc, 0, sizeof(*outDesc));
+        outDesc->struct_size = (uint32_t)sizeof(*outDesc);
+    }
+    if (!sd || !outDesc) return YES;
+
+    uint32_t usedBufMask = 0u;
+    for (uint32_t i = 0u; i < RDNA4X_V4_MAX_VERTEX_ATTRIBUTES; ++i) {
+        MTLAttributeDescriptor *ad = sd.attributes[i];
+        if (!ad || ad.format == MTLAttributeFormatInvalid) continue;
+        if (ad.format > UINT32_MAX || ad.offset > UINT32_MAX ||
+            ad.bufferIndex >= RDNA4X_V4_MAX_VERTEX_LAYOUTS) {
+            if (err) *err = rdna4_err(45, @"compute stageInputDescriptor attribute field exceeds ABI v4 range");
+            return NO;
+        }
+        usedBufMask |= (1u << (uint32_t)ad.bufferIndex);
+        attrs[outDesc->attribute_count++] = (rdna4x_v4_vertex_attribute_t){
+            .attribute_index = i,
+            .format = (uint32_t)ad.format,
+            .offset = (uint32_t)ad.offset,
+            .buffer_index = (uint32_t)ad.bufferIndex,
+        };
+    }
+
+    int hasIndexedLayout = 0;
+    for (uint32_t i = 0u; i < RDNA4X_V4_MAX_VERTEX_LAYOUTS; ++i) {
+        MTLBufferLayoutDescriptor *ld = sd.layouts[i];
+        if (!ld) continue;
+        const BOOL needed = ((usedBufMask >> i) & 1u) != 0u;
+        if (!needed && ld.stride == 0u && ld.stepFunction == MTLStepFunctionPerVertex && ld.stepRate == 1u) {
+            continue;
+        }
+        if (ld.stepFunction > UINT32_MAX || ld.stepRate > UINT32_MAX) {
+            if (err) *err = rdna4_err(45, @"compute stageInputDescriptor layout step exceeds ABI v4 range");
+            return NO;
+        }
+        uint32_t stride = 0u;
+        if (ld.stride == MTLBufferLayoutStrideDynamic) {
+            stride = RDNA4X_V4_STRIDE_DYNAMIC;
+        } else if (ld.stride >= RDNA4X_V4_STRIDE_DYNAMIC) {
+            if (err) *err = rdna4_err(45, @"compute stageInputDescriptor layout stride exceeds ABI v4 range");
+            return NO;
+        } else {
+            stride = (uint32_t)ld.stride;
+        }
+        if (rdna4x_v4_stage_input_is_indexed_step((uint32_t)ld.stepFunction)) {
+            hasIndexedLayout = 1;
+        }
+        layouts[outDesc->layout_count++] = (rdna4x_v4_vertex_buffer_layout_t){
+            .buffer_index = i,
+            .stride = stride,
+            .step_function = (uint32_t)ld.stepFunction,
+            .step_rate = (uint32_t)ld.stepRate,
+        };
+    }
+
+    if (outDesc->layout_count == 0u && outDesc->attribute_count == 0u) {
+        return YES;
+    }
+
+    uint32_t packedIndex = 0u;
+    if (sd.indexType > UINT32_MAX || sd.indexBufferIndex > UINT32_MAX ||
+        rdna4x_v4_stage_input_pack_index((uint32_t)sd.indexType, (uint32_t)sd.indexBufferIndex,
+                                         hasIndexedLayout, &packedIndex) != 0) {
+        if (err) *err = rdna4_err(45, @"compute stageInputDescriptor index type or index buffer out of range");
+        return NO;
+    }
+    outDesc->reserved = packedIndex;
+    if (outDesc->layout_count) outDesc->layouts = layouts;
+    if (outDesc->attribute_count) outDesc->attributes = attrs;
+    if (outHasStageInput) *outHasStageInput = YES;
+    return YES;
+}
+
+static void gm_link_ctx_set_stage_input(
+    RDNA4LinkCtx *ctx,
+    const rdna4x_v4_vertex_descriptor_t *vd,
+    const rdna4x_v4_vertex_buffer_layout_t layouts[RDNA4X_V4_MAX_VERTEX_LAYOUTS],
+    const rdna4x_v4_vertex_attribute_t attrs[RDNA4X_V4_MAX_VERTEX_ATTRIBUTES]) {
+    if (!ctx || !vd) return;
+    ctx->hasStageInput = YES;
+    ctx->stageInputLayoutCount = vd->layout_count;
+    ctx->stageInputAttrCount = vd->attribute_count;
+    ctx->stageInputReserved = vd->reserved;
+    if (vd->layout_count > 0u) {
+        memcpy(ctx->stageInputLayouts, layouts, vd->layout_count * sizeof(*layouts));
+    }
+    if (vd->attribute_count > 0u) {
+        memcpy(ctx->stageInputAttrs, attrs, vd->attribute_count * sizeof(*attrs));
+    }
+}
+
 static RDNA4LinkCtx *gm_build_linkage_ctx(id desc, id<MTLFunction> fn,
                                           const char *linkedProp,
                                           const char *preloadProp,
@@ -2026,16 +2144,58 @@ static RDNA4LinkCtx *gm_build_linkage_ctx(id desc, id<MTLFunction> fn,
          (stageSlot == 1u && rdna4x_bool_prop(desc, "supportAddingFragmentBinaryFunctions")) ||
          (stageSlot == 2u && rdna4x_bool_prop(desc, "supportAddingBinaryFunctions")));
     const BOOL openCLMode = (stageSlot == 2u && desc) ? rdna4x_bool_prop(desc, "openCLModeEnabled") : NO;
+
+    rdna4x_v4_vertex_buffer_layout_t stageLayouts[RDNA4X_V4_MAX_VERTEX_LAYOUTS];
+    rdna4x_v4_vertex_attribute_t stageAttrs[RDNA4X_V4_MAX_VERTEX_ATTRIBUTES];
+    rdna4x_v4_vertex_descriptor_t stageVdesc;
+    memset(&stageVdesc, 0, sizeof(stageVdesc));
+    BOOL hasStageInput = NO;
+    if (stageSlot == 2u && desc) {
+        id rawStageIn = rdna4x_prop(desc, "stageInputDescriptor");
+        if ([rawStageIn isKindOfClass:MTLStageInputOutputDescriptor.class]) {
+            NSError *stageInErr = nil;
+            if (!gm_extract_stage_input_descriptor((MTLStageInputOutputDescriptor *)rawStageIn,
+                                                   stageLayouts, stageAttrs, &stageVdesc,
+                                                   &hasStageInput, &stageInErr)) {
+                RDNA4LinkCtx *ctx = [RDNA4LinkCtx new];
+                ctx->fn = fn;
+                ctx->deps = @[];
+                ctx->dynlibs = @[];
+                ctx->visibleFns = @[];
+                ctx->intersectionFns = @[];
+                ctx->openCLMode = openCLMode;
+                ctx->lsha = @"";
+                ctx->linkageError = stageInErr ?: rdna4_err(45, @"invalid compute stageInputDescriptor");
+                if (why) *why = ctx->linkageError;
+                return ctx;
+            }
+        }
+    }
+
     if (!(f || bf || pf || gg || pl || addBin)) {
-        if (!openCLMode) return nil;
+        if (!openCLMode && !hasStageInput) return nil;
         RDNA4LinkCtx *ctx = [RDNA4LinkCtx new];
         ctx->fn = fn;
         ctx->deps = @[];
         ctx->dynlibs = @[];
         ctx->visibleFns = @[];
         ctx->intersectionFns = @[];
-        ctx->openCLMode = YES;
-        ctx->lsha = rdna4_fn_sha_with_opts(fn, RDNA4X_V4_OPT_OPENCL_MODE);
+        ctx->openCLMode = openCLMode;
+        NSString *baseSha = rdna4_fn_sha_with_opts(fn, openCLMode ? RDNA4X_V4_OPT_OPENCL_MODE : 0u);
+        if (hasStageInput) {
+            gm_link_ctx_set_stage_input(ctx, &stageVdesc, stageLayouts, stageAttrs);
+            char stageSha[65] = { 0 };
+            if (baseSha.length == 64u &&
+                rdna4x_v4_stage_cache_sha_with_vdesc(stageSha, baseSha.UTF8String, &stageVdesc) == 0) {
+                ctx->lsha = [NSString stringWithUTF8String:stageSha];
+            } else {
+                ctx->lsha = @"";
+                ctx->linkageError = rdna4_err(45, @"failed to compute stageInputDescriptor cache key");
+                if (why) *why = ctx->linkageError;
+            }
+        } else {
+            ctx->lsha = baseSha;
+        }
         return ctx;
     }
 
@@ -2108,6 +2268,19 @@ static RDNA4LinkCtx *gm_build_linkage_ctx(id desc, id<MTLFunction> fn,
         free(iftNames); free(iftShas);
     } else {
         ctx->lsha = baseSha;
+    }
+
+    if (hasStageInput) {
+        gm_link_ctx_set_stage_input(ctx, &stageVdesc, stageLayouts, stageAttrs);
+        char stageSha[65] = { 0 };
+        if (ctx->lsha.length == 64u &&
+            rdna4x_v4_stage_cache_sha_with_vdesc(stageSha, ctx->lsha.UTF8String, &stageVdesc) == 0) {
+            ctx->lsha = [NSString stringWithUTF8String:stageSha];
+        } else {
+            ctx->lsha = @"";
+            ctx->linkageError = rdna4_err(45, @"failed to compute stageInputDescriptor cache key");
+            if (why) *why = ctx->linkageError;
+        }
     }
 
     return ctx;
