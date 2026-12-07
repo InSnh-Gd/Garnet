@@ -1313,6 +1313,7 @@ static VkResult gm_vs_cache_bind_impl(gm_vram_surf_cache_t *vc,
         slot->is_class2 = !immediate_admit;
         slot->vram_bytes = vmem.size;
         slot->needs_read_barrier = false;
+        slot->write_gen = 0ull;
         slot->admitted = true;
         if (slot->is_class2) vc->class2_vram_bytes += slot->vram_bytes;
         created = true;
@@ -1468,7 +1469,8 @@ bool gm_vs_cache_lookup_existing_ex(gm_vram_surf_cache_t *vc,
                                     VkImageUsageFlags *out_vk_usage,
                                     VkImageCreateFlags *out_image_flags,
                                     bool *out_has_storage,
-                                    bool *out_needs_read_barrier) {
+                                    bool *out_needs_read_barrier,
+                                    uint64_t *out_write_gen) {
     if (out_img) *out_img = VK_NULL_HANDLE;
     if (out_vs_id) *out_vs_id = 0ull;
     if (out_layout) *out_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1478,6 +1480,7 @@ bool gm_vs_cache_lookup_existing_ex(gm_vram_surf_cache_t *vc,
     if (out_image_flags) *out_image_flags = 0u;
     if (out_has_storage) *out_has_storage = false;
     if (out_needs_read_barrier) *out_needs_read_barrier = false;
+    if (out_write_gen) *out_write_gen = 0ull;
     if (!vc || !vc->enabled || iosurface_id == 0u) return false;
     gm_mutex_lock(&vc->surface_mu);
     for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
@@ -1494,16 +1497,29 @@ bool gm_vs_cache_lookup_existing_ex(gm_vram_surf_cache_t *vc,
             if (out_vk_usage) *out_vk_usage = e->vk_usage;
             if (out_image_flags) *out_image_flags = e->image_flags;
             if (out_has_storage) *out_has_storage = e->has_storage;
-            if (out_needs_read_barrier) {
-                *out_needs_read_barrier = e->needs_read_barrier;
-                e->needs_read_barrier = false;
-            }
+            if (out_needs_read_barrier) *out_needs_read_barrier = e->needs_read_barrier;
+            if (out_write_gen) *out_write_gen = e->write_gen;
             gm_mutex_unlock(&vc->surface_mu);
             return true;
         }
     }
     gm_mutex_unlock(&vc->surface_mu);
     return false;
+}
+
+void gm_vs_cache_clear_read_barrier(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint64_t seen_write_gen) {
+    if (!vc || vs_id == 0ull) return;
+    gm_mutex_lock(&vc->surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        gm_vram_surf_entry_t *e = &vc->entries[i];
+        if (e->occupied && e->vs_id == vs_id) {
+            if (e->write_gen == seen_write_gen) {
+                e->needs_read_barrier = false;
+            }
+            break;
+        }
+    }
+    gm_mutex_unlock(&vc->surface_mu);
 }
 
 bool gm_vs_cache_lookup_existing(gm_vram_surf_cache_t *vc,
@@ -1518,7 +1534,7 @@ bool gm_vs_cache_lookup_existing(gm_vram_surf_cache_t *vc,
     return gm_vs_cache_lookup_existing_ex(vc, iosurface_id, width, height, mtl_fmt,
                                           out_img, out_vs_id, out_layout,
                                           out_ios_seed, out_seed_valid,
-                                          NULL, NULL, NULL, NULL);
+                                          NULL, NULL, NULL, NULL, NULL);
 }
 
 void gm_vs_cache_set_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id, VkImageLayout layout) {
@@ -1572,6 +1588,7 @@ void gm_vs_cache_set_seed(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios
             if (mark_dirty) {
                 vc->entries[i].dirty_for_ios = true;
                 vc->entries[i].needs_read_barrier = true;
+                vc->entries[i].write_gen++;
                 vc->entries[i].last_write_ns = now_ns;
             }
             break;
@@ -1651,6 +1668,7 @@ void gm_vs_cache_mark_dirty(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint64_t n
         if (vc->entries[i].occupied && vc->entries[i].vs_id == vs_id) {
             vc->entries[i].dirty_for_ios = true;
             vc->entries[i].needs_read_barrier = true;
+            vc->entries[i].write_gen++;
             vc->entries[i].last_write_ns = now_ns;
             break;
         }
@@ -1659,7 +1677,7 @@ void gm_vs_cache_mark_dirty(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint64_t n
 }
 
 uint32_t gm_vs_cache_evict_class2_for_pressure(gm_vram_surf_cache_t *vc,
-                                               void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                               bool (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
                                                void *flush_ctx) {
     if (!vc) return 0u;
     uint32_t evicted_total = 0u;
@@ -1726,15 +1744,16 @@ uint32_t gm_vs_cache_evict_class2_for_pressure(gm_vram_surf_cache_t *vc,
         }
         if (!need_flush) break;
 
-        /* Flush dirty Class 2 entry strictly outside surface_mu to preserve Rank 2 -> Rank 3 order. */
-        flush_cb(flush_ctx, &flush_snap);
+        /* Flush dirty Class 2 entry strictly outside surface_mu to preserve Rank 2 -> Rank 3 order.
+         * Fail closed on readback failure: never clear dirty_for_ios or evict unsynced VRAM pixels. */
+        const bool flushed = flush_cb(flush_ctx, &flush_snap);
 
         gm_mutex_lock(&vc->surface_mu);
         for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
             gm_vram_surf_entry_t *e = &vc->entries[i];
             if (e->occupied && !e->is_shadow_ro && e->vs_id == flush_snap.vs_id) {
                 if (e->refcnt > 0u) e->refcnt--;
-                if (e->last_write_ns == flush_snap.last_write_ns) {
+                if (flushed && e->last_write_ns == flush_snap.last_write_ns) {
                     e->dirty_for_ios = false;
                     vc->flushes_completed++;
                     if (e->refcnt == 0u && e->is_class2 &&

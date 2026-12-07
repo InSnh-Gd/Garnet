@@ -510,6 +510,7 @@ static void test_ws_shadow_consumer_quiescence_and_capture(void) {
 typedef struct {
     gm_vk_device_t *vkd;
     uint32_t        calls;
+    bool            fail_flush;
 } vs_flush_rank_ctx_t;
 
 static void vs_flush_acquires_queue_mu_cb(void *ctx, const gm_vram_surf_entry_t *e) {
@@ -519,6 +520,16 @@ static void vs_flush_acquires_queue_mu_cb(void *ctx, const gm_vram_surf_entry_t 
     gm_mutex_lock(&fc->vkd->queue_mu);
     fc->calls++;
     gm_mutex_unlock(&fc->vkd->queue_mu);
+}
+
+static bool vs_pressure_flush_acquires_queue_mu_cb(void *ctx, const gm_vram_surf_entry_t *e) {
+    vs_flush_rank_ctx_t *fc = (vs_flush_rank_ctx_t *)ctx;
+    assert(e != NULL && e->dirty_for_ios);
+    gm_mutex_lock(&fc->vkd->queue_mu);
+    fc->calls++;
+    const bool ok = !fc->fail_flush;
+    gm_mutex_unlock(&fc->vkd->queue_mu);
+    return ok;
 }
 
 static void test_v021_vs_cache_refcnt_eviction_and_unlock_flush(void) {
@@ -1232,31 +1243,48 @@ static void test_class2_storage_barrier_leak_fix_and_pressure_caps(void) {
     assert(st_mismatch_owner.release_calls == 1u && st_mismatch_owner.unlocked_ok);
     mock.omit_storage_image_support = false;
 
-    /* 4. Cross-CB needs_read_barrier set on write seed / mark_dirty and consumed on lookup_existing_ex. */
+    /* 4. Cross-CB needs_read_barrier stays armed until caller confirms attach with matching write_gen. */
     gm_vs_cache_set_seed(&vc, vs_id, 55u, true, 3000ull);
     gm_vs_cache_put(&vc, vs_id);
 
     bool needs_barrier = false;
+    uint64_t write_gen = 0ull;
     uint32_t out_seed = 0u;
     bool seed_valid = false;
     assert(gm_vs_cache_lookup_existing_ex(&vc, 3000u, 512u, 512u, GM_PF_BGRA8Unorm,
                                           &img, &vs_id, &lay, &out_seed, &seed_valid,
-                                          &usage, &flags, &has_storage, &needs_barrier));
-    assert(seed_valid && out_seed == 55u && has_storage && needs_barrier);
+                                          &usage, &flags, &has_storage, &needs_barrier, &write_gen));
+    assert(seed_valid && out_seed == 55u && has_storage && needs_barrier && write_gen == 1ull);
+    /* Simulate failed attach (e.g. storage mismatch / upload failure): do NOT clear read barrier. */
     gm_vs_cache_put(&vc, vs_id);
 
-    /* Second lookup without an intervening write observes needs_barrier == false. */
     assert(gm_vs_cache_lookup_existing_ex(&vc, 3000u, 512u, 512u, GM_PF_BGRA8Unorm,
                                           &img, &vs_id, &lay, &out_seed, &seed_valid,
-                                          &usage, &flags, &has_storage, &needs_barrier));
-    assert(!needs_barrier);
+                                          &usage, &flags, &has_storage, &needs_barrier, &write_gen));
+    assert(needs_barrier && write_gen == 1ull);
+    gm_vs_cache_clear_read_barrier(&vc, vs_id, write_gen);
     gm_vs_cache_put(&vc, vs_id);
 
+    /* Next lookup without an intervening write observes needs_barrier == false. */
+    assert(gm_vs_cache_lookup_existing_ex(&vc, 3000u, 512u, 512u, GM_PF_BGRA8Unorm,
+                                          &img, &vs_id, &lay, &out_seed, &seed_valid,
+                                          &usage, &flags, &has_storage, &needs_barrier, &write_gen));
+    assert(!needs_barrier && write_gen == 1ull);
+    gm_vs_cache_put(&vc, vs_id);
+
+    /* Concurrent write advances write_gen: clearing with a stale write_gen MUST leave barrier armed. */
     gm_vs_cache_mark_dirty(&vc, vs_id, 3500ull);
     assert(gm_vs_cache_lookup_existing_ex(&vc, 3000u, 512u, 512u, GM_PF_BGRA8Unorm,
                                           &img, &vs_id, &lay, &out_seed, &seed_valid,
-                                          &usage, &flags, &has_storage, &needs_barrier));
-    assert(needs_barrier);
+                                          &usage, &flags, &has_storage, &needs_barrier, &write_gen));
+    assert(needs_barrier && write_gen == 2ull);
+    gm_vs_cache_clear_read_barrier(&vc, vs_id, 1ull); /* stale gen -> ignored */
+    gm_vs_cache_put(&vc, vs_id);
+    assert(gm_vs_cache_lookup_existing_ex(&vc, 3000u, 512u, 512u, GM_PF_BGRA8Unorm,
+                                          &img, &vs_id, &lay, &out_seed, &seed_valid,
+                                          &usage, &flags, &has_storage, &needs_barrier, &write_gen));
+    assert(needs_barrier && write_gen == 2ull);
+    gm_vs_cache_clear_read_barrier(&vc, vs_id, write_gen);
     gm_vs_cache_put(&vc, vs_id);
 
     /* Reset cache cleanly for exact Class 2 byte-ceiling verification (256 / 96 / 0 MiB). */
@@ -1313,13 +1341,33 @@ static void test_class2_storage_barrier_leak_fix_and_pressure_caps(void) {
     gm_vs_cache_put(&vc, vs_id);
     assert(vc.class2_vram_bytes == (256ull << 20));
 
-    /* 5. WARN pressure (96 MiB cap): async eviction flushes dirty entries outside surface_mu
-     *    (proven by acquiring Rank 2 queue_mu inside callback!) until class2_vram_bytes <= 96 MiB. */
+    /* 5. WARN pressure (96 MiB cap): first prove failed readback fails closed (zero eviction,
+     *    dirty_for_ios preserved, refcnt restored to 0, flushes_completed unchanged). */
     gm_vs_cache_set_vram_pressure(&vc, 1u);
     assert(gm_vs_cache_class2_over_cap(&vc));
-    vs_flush_rank_ctx_t pctx = { .vkd = &vkd, .calls = 0u };
-    uint32_t evicted_warn = gm_vs_cache_evict_class2_for_pressure(&vc, vs_flush_acquires_queue_mu_cb, &pctx);
+    const uint64_t flushes_before_fail = vc.flushes_completed;
+    vs_flush_rank_ctx_t fail_ctx = { .vkd = &vkd, .calls = 0u, .fail_flush = true };
+    uint32_t evicted_fail = gm_vs_cache_evict_class2_for_pressure(
+        &vc, vs_pressure_flush_acquires_queue_mu_cb, &fail_ctx);
+    assert(evicted_fail == 0u && fail_ctx.calls == 4u);
+    assert(vc.flushes_completed == flushes_before_fail);
+    assert(vc.class2_vram_bytes == (256ull << 20));
+    uint32_t dirty_c2_remaining = 0u;
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        if (vc.entries[i].occupied && vc.entries[i].admitted && vc.entries[i].is_class2) {
+            assert(vc.entries[i].dirty_for_ios && vc.entries[i].refcnt == 0u);
+            dirty_c2_remaining++;
+        }
+    }
+    assert(dirty_c2_remaining == 4u);
+
+    /* Succeeding pressure eviction flushes dirty entries outside surface_mu (acquires Rank 2
+     * queue_mu inside callback) until class2_vram_bytes <= 96 MiB. */
+    vs_flush_rank_ctx_t pctx = { .vkd = &vkd, .calls = 0u, .fail_flush = false };
+    uint32_t evicted_warn = gm_vs_cache_evict_class2_for_pressure(
+        &vc, vs_pressure_flush_acquires_queue_mu_cb, &pctx);
     assert(evicted_warn == 3u && pctx.calls == 3u);
+    assert(vc.flushes_completed == flushes_before_fail + 3u);
     assert(vc.class2_vram_bytes == (64ull << 20));
     assert(!gm_vs_cache_class2_over_cap(&vc));
 
@@ -1329,7 +1377,8 @@ static void test_class2_storage_barrier_leak_fix_and_pressure_caps(void) {
     assert(gm_vs_cache_class2_over_cap(&vc));
     assert(gm_vs_cache_observe_and_bind(&vc, 4199u, 512u, 512u, GM_PF_BGRA8Unorm,
                                         "HDRProcessor", 5000ull, &img, &vs_id) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
-    uint32_t evicted_crit = gm_vs_cache_evict_class2_for_pressure(&vc, vs_flush_acquires_queue_mu_cb, &pctx);
+    uint32_t evicted_crit = gm_vs_cache_evict_class2_for_pressure(
+        &vc, vs_pressure_flush_acquires_queue_mu_cb, &pctx);
     assert(evicted_crit == 1u && pctx.calls == 4u);
     assert(vc.class2_vram_bytes == 0ull);
     assert(!gm_vs_cache_class2_over_cap(&vc));

@@ -164,6 +164,7 @@ typedef struct {
     bool               admitted;
     bool               dirty_for_ios;
     bool               needs_read_barrier;
+    uint64_t           write_gen;
     bool               has_storage;
     VkImageUsageFlags  vk_usage;
     VkImageCreateFlags image_flags;
@@ -314,7 +315,7 @@ void gm_vs_cache_set_vram_pressure(gm_vram_surf_cache_t *vc, uint32_t pressure_l
 uint64_t gm_vs_cache_class2_active_cap(const gm_vram_surf_cache_t *vc);
 bool gm_vs_cache_class2_over_cap(gm_vram_surf_cache_t *vc);
 uint32_t gm_vs_cache_evict_class2_for_pressure(gm_vram_surf_cache_t *vc,
-                                               void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                               bool (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
                                                void *flush_ctx);
 
 /* Record latest WindowServer compositor submit timestamp for Guardrail #4 (50 ms quiescence). */
@@ -451,7 +452,9 @@ bool gm_vs_cache_lookup_existing_ex(gm_vram_surf_cache_t *vc,
                                     VkImageUsageFlags *out_vk_usage,
                                     VkImageCreateFlags *out_image_flags,
                                     bool *out_has_storage,
-                                    bool *out_needs_read_barrier);
+                                    bool *out_needs_read_barrier,
+                                    uint64_t *out_write_gen);
+void gm_vs_cache_clear_read_barrier(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint64_t seen_write_gen);
 void gm_vs_cache_set_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id, VkImageLayout layout);
 VkImageLayout gm_vs_cache_get_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id);
 bool gm_vs_cache_seed_matches(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed);

@@ -2611,7 +2611,11 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
         pthread_mutex_unlock(&_retireMu);
         if (!retiringHere) dispatch_group_wait(_iosHandoff, DISPATCH_TIME_FOREVER);
     } else if (_scheduleAfterPublish) {
-        if (rdna4_is_ws() && rdna4_scanout_is_active() &&
+        BOOL noSchedHandlers = NO;
+        pthread_mutex_lock(&_retireMu);
+        noSchedHandlers = (_scheduledHandlers.count == 0u);
+        pthread_mutex_unlock(&_retireMu);
+        if (noSchedHandlers && rdna4_is_ws() && rdna4_scanout_is_active() &&
             !_hasNonVsIOSWrite && !_hasIOSWritebacks &&
             _eventSegments.count == 0u && !_core.uses_compute_queue &&
             !_hasPm4Submit && !_segQueue.has_pm4 &&

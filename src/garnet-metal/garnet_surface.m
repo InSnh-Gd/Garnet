@@ -684,15 +684,18 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
         VkImageCreateFlags cachedFlags = 0u;
         bool cachedHasStorage = false;
         bool needsReadBarrier = false;
+        uint64_t cachedWriteGen = 0ull;
         if (gm_vs_cache_lookup_existing_ex(&g_vsCache, tex->_iosId,
                                            (uint32_t)tex->_w, (uint32_t)tex->_h,
                                            (uint32_t)tex->_pf, &optImg, &vsId,
                                            &cachedLay, &cachedSeed, &seedValid,
                                            &cachedUsage, &cachedFlags,
-                                           &cachedHasStorage, &needsReadBarrier) &&
+                                           &cachedHasStorage, &needsReadBarrier,
+                                           &cachedWriteGen) &&
             vsId != 0ull && optImg != VK_NULL_HANDLE) {
             if (wantShaderWrite && !cachedHasStorage) {
-                /* Fail closed to Path 3 when caller requests ShaderWrite on a non-storage slot. */
+                /* Fail closed to Path 3 when caller requests ShaderWrite on a non-storage slot;
+                 * keep needs_read_barrier armed since this wrapper was not attached. */
                 rdna4_vs_flush_one(vsId);
                 gm_vs_cache_put(&g_vsCache, vsId);
                 return NO;
@@ -710,7 +713,10 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
             }
             gm_surface_attach_opt_img(tex, optImg, vsId, cachedLay,
                                       cachedUsage, cachedFlags, cachedHasStorage ? YES : NO);
-            if (needsReadBarrier) tex->_writtenDirty = YES;
+            if (needsReadBarrier) {
+                tex->_writtenDirty = YES;
+                gm_vs_cache_clear_read_barrier(&g_vsCache, vsId, cachedWriteGen);
+            }
             return YES;
         }
     }
@@ -809,7 +815,7 @@ GARNET_INTERNAL void rdna4_vs_update_vram_pressure(uint32_t level) {
     if (level >= RDNA4N_VRAM_PRESSURE_WARN && gm_vs_cache_class2_over_cap(&g_vsCache)) {
         if (atomic_exchange_explicit(&g_vsPressureEvictQueued, 1, memory_order_acq_rel) == 0) {
             dispatch_async(gm_vs_pressure_evict_queue(), ^{
-                (void)gm_vs_cache_evict_class2_for_pressure(&g_vsCache, gm_surface_flush_cb, NULL);
+                (void)gm_vs_cache_evict_class2_for_pressure(&g_vsCache, gm_surface_shadow_flush_cb, NULL);
                 atomic_store_explicit(&g_vsPressureEvictQueued, 0, memory_order_release);
             });
         }
@@ -1879,35 +1885,26 @@ static bool gm_scanout_alloc_slots_locked(void) {
     return true;
 }
 
-typedef struct {
-    VkBuffer       buf;
-    VkDeviceMemory mem;
-} gm_scanout_deferred_scratch_t;
-
-static void gm_scanout_deferred_scratch_free_cb(void *ctx) {
-    gm_scanout_deferred_scratch_t *d = (gm_scanout_deferred_scratch_t *)ctx;
-    if (!d) return;
-    if (RDNA4R.ok && RDNA4R.dev != VK_NULL_HANDLE) {
-        const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-        if (d->buf != VK_NULL_HANDLE && vk->destroy_buffer)
-            vk->destroy_buffer(RDNA4R.dev, d->buf, NULL);
-        if (d->mem != VK_NULL_HANDLE && vk->free_memory)
-            vk->free_memory(RDNA4R.dev, d->mem, NULL);
-    }
-    free(d);
-}
-
 /* Dedicated non-scanout intermediate VRAM buffer for compute scanout conversions
- * ('BGRA'->'l10r', 'w30r'->PQ, and 8-Bpp 'RGhA'->PQ). Grows lazily when 8-Bpp
- * HDR10 FP16 requires > slot_bytes, safely deferring destruction of any replaced
- * scratch buffer until in-flight GPU work retires. */
+ * ('BGRA'->'l10r', 'w30r'->PQ, and 8-Bpp 'RGhA'->PQ). Pre-sizes for 8-Bpp HDR10 FP16
+ * when HDR is active so mid-stream growth is avoided, and never replaces an existing
+ * scratch buffer while any scanout slot is busy (preventing GPU UAF). */
 static bool gm_scanout_ensure_scratch_locked(size_t needBytes) {
     uint64_t targetBytes = g_scan.slot_bytes;
-    if ((uint64_t)needBytes > targetBytes) {
-        if ((uint64_t)needBytes > UINT64_MAX - 65535ull) return false;
-        targetBytes = ((uint64_t)needBytes + 65535ull) & ~UINT64_C(65535);
+    if (g_scan.hdr_active != 0u) {
+        uint64_t hdr8Bytes = 0ull;
+        if (!__builtin_mul_overflow((uint64_t)g_scan.pw, (uint64_t)g_scan.ph, &hdr8Bytes) &&
+            !__builtin_mul_overflow(hdr8Bytes, 8ull, &hdr8Bytes) &&
+            hdr8Bytes > targetBytes) {
+            targetBytes = hdr8Bytes;
+        }
+        if (g_scan.slot_bytes <= UINT64_MAX / 2ull && g_scan.slot_bytes * 2ull > targetBytes) {
+            targetBytes = g_scan.slot_bytes * 2ull;
+        }
     }
-    if (targetBytes == 0ull) return false;
+    if ((uint64_t)needBytes > targetBytes) targetBytes = (uint64_t)needBytes;
+    if (targetBytes == 0ull || targetBytes > UINT64_MAX - 65535ull) return false;
+    targetBytes = (targetBytes + 65535ull) & ~UINT64_C(65535);
     if (g_scan.alloc_scratch_bytes >= targetBytes &&
         g_scan.scratch_buf != VK_NULL_HANDLE && g_scan.scratch_mem != VK_NULL_HANDLE) {
         return true;
@@ -1915,6 +1912,12 @@ static bool gm_scanout_ensure_scratch_locked(size_t needBytes) {
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE ||
         !vk->create_buffer || !vk->allocate_memory || !vk->bind_buffer_memory) {
+        return false;
+    }
+    /* Fail closed if an existing scratch buffer must be replaced while any scanout slot
+     * is busy: !busy guarantees zero recording or in-flight scanout CBs reference it. */
+    if ((g_scan.scratch_buf != VK_NULL_HANDLE || g_scan.scratch_mem != VK_NULL_HANDLE) &&
+        gm_scanout_any_slot_busy_locked()) {
         return false;
     }
 
@@ -1953,26 +1956,10 @@ static bool gm_scanout_ensure_scratch_locked(size_t needBytes) {
     g_scan.scratch_mem = mem;
     g_scan.alloc_scratch_bytes = targetBytes;
 
-    if (oldBuf != VK_NULL_HANDLE || oldMem != VK_NULL_HANDLE) {
-        const uint64_t sub = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
-        const uint64_t comp = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
-        const bool busy = gm_scanout_any_slot_busy_locked();
-        if (busy || sub > comp) {
-            gm_scanout_deferred_scratch_t *d =
-                (gm_scanout_deferred_scratch_t *)malloc(sizeof(*d));
-            if (d) {
-                d->buf = oldBuf;
-                d->mem = oldMem;
-                gm_memory_pool_defer_callback(&RDNA4P.core, gm_scanout_deferred_scratch_free_cb,
-                                              d, busy ? (sub + 2ull) : sub);
-            }
-        } else {
-            if (oldBuf != VK_NULL_HANDLE && vk->destroy_buffer)
-                vk->destroy_buffer(RDNA4R.dev, oldBuf, NULL);
-            if (oldMem != VK_NULL_HANDLE && vk->free_memory)
-                vk->free_memory(RDNA4R.dev, oldMem, NULL);
-        }
-    }
+    if (oldBuf != VK_NULL_HANDLE && vk->destroy_buffer)
+        vk->destroy_buffer(RDNA4R.dev, oldBuf, NULL);
+    if (oldMem != VK_NULL_HANDLE && vk->free_memory)
+        vk->free_memory(RDNA4R.dev, oldMem, NULL);
     return true;
 }
 
@@ -2856,7 +2843,8 @@ GARNET_INTERNAL BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger u
     const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
     const size_t bpr = IOSurfaceGetBytesPerRow(surf);
     const size_t alloc = IOSurfaceGetAllocSize(surf);
-    if (bpr == 0u || alloc < bpr * sh) return NO;
+    size_t needAlloc = 0u;
+    if (bpr == 0u || __builtin_mul_overflow(bpr, sh, &needAlloc) || alloc < needAlloc) return NO;
 
     pthread_mutex_lock(&g_dispPosMu);
     for (uint32_t i = 0u; i < 64u; ++i) {
@@ -2920,7 +2908,8 @@ static BOOL rdna4_classify_ws_hdr_proc_surface(IOSurfaceRef surf, NSUInteger usa
     const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
     const size_t bpr = IOSurfaceGetBytesPerRow(surf);
     const size_t alloc = IOSurfaceGetAllocSize(surf);
-    if (bpr == 0u || alloc < bpr * sh) return NO;
+    size_t needAlloc = 0u;
+    if (bpr == 0u || __builtin_mul_overflow(bpr, sh, &needAlloc) || alloc < needAlloc) return NO;
 
     pthread_mutex_lock(&g_hdrProcPosMu);
     for (uint32_t i = 0u; i < 64u; ++i) {
