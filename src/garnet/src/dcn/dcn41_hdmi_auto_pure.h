@@ -1246,6 +1246,15 @@ struct DualDisplayStateMachine {
 		return true;
 	}
 
+	// True only if the probe started at `expectedProbeGen` is still live (no mid-probe
+	// unplug, S3 suspend, or newer probe superseded it).
+	bool can_commit_probe(uint32_t expectedProbeGen) const {
+		return enabled && !s3Suspended &&
+		       state == DualDisplayState::Probing &&
+		       lastHpdHigh &&
+		       probeGen == expectedProbeGen;
+	}
+
 	void complete_probe(const SecondaryRoute &route,
 	                    const HdmiNegotiatedMode &mode,
 	                    bool hwBringupOk,

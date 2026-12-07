@@ -22,7 +22,6 @@ namespace rdna4dcn {
 namespace {
 
 IOLock *gAutoLock = nullptr;
-volatile uint32_t gAutoBusy = 0u;
 volatile uint32_t gAutoStopReq = 0u;
 volatile uint32_t gAutoThreadsAlive = 0u;
 rdna4hdmiauto::DualDisplayStateMachine gAutoSm {};
@@ -30,6 +29,11 @@ bool gAutoSmInited = false;
 char gAutoModeStr[64] = "none";
 uint32_t gActiveDispIndex = 0u;
 uint32_t gActiveSecOtg = 0xFFFFFFFFu;
+bool gAutoWorkerRunning = false;
+bool gAutoTeardownPending = false;
+bool gAutoTeardownInProgress = false;
+bool gAutoBootProbePending = false;
+bool gAutoReprobePending = false;
 
 void ensure_auto_lock() {
 	if (gAutoLock) return;
@@ -454,6 +458,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 			dpOk = rdna4hdmiauto::bringup_secondary_dp_link(dpHw, resolved, dpcd, mode, dprefClkHz, &trainedRate);
 		}
 		if (!dpOk) {
+			disable_secondary_otg_hw(owner, secPipe->otg, primaryOtg);
 			RDNA4LOG("dual-display: DP secondary link bringup failed on OTG%u DIG%u AUX%u",
 			         resolved.otg, resolved.dig, resolved.auxLine);
 			return rdna4hdmiauto::Reason::PipeBringupFailed;
@@ -497,6 +502,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		const rdna4hdmi::HdmiSwitchResult sw =
 		    switchHdmiRefreshRate(owner, hRoute, mode.timing, hdmiPlan, prior, avi, nullptr);
 		if (sw.status != rdna4hdmi::HdmiSwitchStatus::Ok) {
+			disable_secondary_otg_hw(owner, secPipe->otg, primaryOtg);
 			return (sw.status == rdna4hdmi::HdmiSwitchStatus::ClockDmubFailed)
 			           ? rdna4hdmiauto::Reason::DmubFailed
 			           : rdna4hdmiauto::Reason::PipeBringupFailed;
@@ -528,25 +534,27 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 	    garnet_primary_fb_transitions_blocked()) {
 		return;
 	}
-	if (__atomic_exchange_n(&gAutoBusy, 1u, __ATOMIC_ACQ_REL) != 0u) {
-		return;
-	}
+	uint32_t probeGen = 0u;
+	bool probeStarted = false;
 	if (isHpdReprobe && gAutoLock) {
 		IOLockLock(gAutoLock);
 		ensure_sm_inited_locked();
-		const bool due = gAutoSm.poll_reprobe_due(now_ns() / 1000000ULL);
-		IOLockUnlock(gAutoLock);
-		if (!due) {
-			__atomic_store_n(&gAutoBusy, 0u, __ATOMIC_RELEASE);
+		if (!gAutoSm.poll_reprobe_due(now_ns() / 1000000ULL)) {
+			IOLockUnlock(gAutoLock);
 			return;
 		}
+		probeGen = gAutoSm.probeGen;
+		probeStarted = true;
+		IOLockUnlock(gAutoLock);
 	}
 
 	do {
 		if (bind(owner) != 0u) {
 			IOLockLock(gAutoLock);
 			ensure_sm_inited_locked();
-			gAutoSm.complete_probe({}, {}, false, false, rdna4hdmiauto::Reason::PrimaryNotReady);
+			if (!probeStarted || gAutoSm.can_commit_probe(probeGen)) {
+				gAutoSm.complete_probe({}, {}, false, false, rdna4hdmiauto::Reason::PrimaryNotReady);
+			}
 			strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));
 			IOLockUnlock(gAutoLock);
 			break;
@@ -658,11 +666,20 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 			if (!rdna4hpd::hpd_sense_connected(hpdReg)) continue;
 			anyConnected = true;
 
-			if (!isHpdReprobe) {
+			if (!probeStarted) {
+				bool entered = false;
 				IOLockLock(gAutoLock);
 				ensure_sm_inited_locked();
-				(void)gAutoSm.begin_boot_probe(/*primaryReady=*/true, /*hpdHigh=*/true);
+				entered = gAutoSm.begin_boot_probe(/*primaryReady=*/true, /*hpdHigh=*/true);
+				if (entered) {
+					probeGen = gAutoSm.probeGen;
+					probeStarted = true;
+				}
 				IOLockUnlock(gAutoLock);
+				if (!entered) {
+					lastFail = rdna4hdmiauto::Reason::Busy;
+					break;
+				}
 				publish_sm_properties(owner);
 			}
 
@@ -795,7 +812,18 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 			    frlBudget, primaryIsHdmiFrl, static_cast<uint8_t>(priDig), cand.dig,
 			    hdmiFrlLatchedOn() && hdmiFrlPhyReady());
 
-			// 4. Execute isolated secondary bringup + plane + GarnetDisplayNub publication.
+			// 4. Execute isolated secondary bringup + plane + GarnetDisplayNub publication,
+			//    skipping hardware bringup if an unplug/teardown/S3 already cancelled this probe.
+			bool probeStillValid = true;
+			IOLockLock(gAutoLock);
+			probeStillValid = gAutoSm.can_commit_probe(probeGen) && !gAutoTeardownPending;
+			IOLockUnlock(gAutoLock);
+			if (!probeStillValid) {
+				if (allowFrl) frlBudget.release(cand.dig);
+				lastFail = rdna4hdmiauto::Reason::Unplugged;
+				break;
+			}
+
 			bool routeNubOk = false;
 			const rdna4hdmiauto::Reason br = bringup_route(
 			    owner, cand, primaryOtg, mode, scdc, dpcd, allowFrl, mhPlan, edid, edidLen, &routeNubOk);
@@ -810,73 +838,169 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 			lastFail = (br != rdna4hdmiauto::Reason::Ok) ? br : rdna4hdmiauto::Reason::NubPublishFailed;
 		}
 
+		bool needAbortTeardown = false;
+		const bool liveHpdStillHigh =
+		    broughtUp && rdna4hpd::hpd_sense_connected(read_hpd_sense_ro(chosenRoute.hpd));
+
 		IOLockLock(gAutoLock);
 		ensure_sm_inited_locked();
 		if (broughtUp) {
-			const rdna4hdmiauto::Reason finalReason =
-			    hubpAndNubReady ? rdna4hdmiauto::Reason::Ok : rdna4hdmiauto::Reason::NubPublishFailed;
-			gAutoSm.complete_probe(chosenRoute, chosenMode, /*hwBringupOk=*/true,
-			                       /*nubOk=*/hubpAndNubReady, finalReason);
-			if (gAutoSm.state == rdna4hdmiauto::DualDisplayState::Active) {
-				format_mode_string(chosenMode, gAutoModeStr);
+			if (!liveHpdStillHigh && probeStarted && gAutoSm.can_commit_probe(probeGen)) {
+				(void)gAutoSm.on_hpd_event(false, now_ns() / 1000000ULL);
+			}
+			const bool commitAllowed =
+			    liveHpdStillHigh &&
+			    probeStarted &&
+			    gAutoSm.can_commit_probe(probeGen) &&
+			    !gAutoTeardownPending &&
+			    __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) == 0u &&
+			    !garnet_primary_fb_transitions_blocked();
+			if (commitAllowed) {
+				const rdna4hdmiauto::Reason finalReason =
+				    hubpAndNubReady ? rdna4hdmiauto::Reason::Ok : rdna4hdmiauto::Reason::NubPublishFailed;
+				gAutoSm.complete_probe(chosenRoute, chosenMode, /*hwBringupOk=*/true,
+				                       /*nubOk=*/hubpAndNubReady, finalReason);
+				if (gAutoSm.state == rdna4hdmiauto::DualDisplayState::Active) {
+					format_mode_string(chosenMode, gAutoModeStr);
+				} else {
+					strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));
+					needAbortTeardown = true;
+					gAutoTeardownInProgress = true;
+				}
 			} else {
 				strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));
+				needAbortTeardown = true;
+				gAutoTeardownPending = false;
+				gAutoTeardownInProgress = true;
 			}
 		} else if (!anyConnected) {
-			(void)gAutoSm.begin_boot_probe(/*primaryReady=*/true, /*hpdHigh=*/false);
+			if (probeStarted) {
+				if (gAutoSm.can_commit_probe(probeGen)) {
+					gAutoSm.complete_probe({}, {}, false, false, rdna4hdmiauto::Reason::Unplugged);
+				}
+			} else if (!gAutoReprobePending && !gAutoSm.reprobePending &&
+			           gAutoSm.state != rdna4hdmiauto::DualDisplayState::Active &&
+			           gAutoSm.state != rdna4hdmiauto::DualDisplayState::DpmsOff) {
+				(void)gAutoSm.begin_boot_probe(/*primaryReady=*/true, /*hpdHigh=*/false);
+			}
 			strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));
 		} else {
-			gAutoSm.complete_probe({}, {}, false, false, lastFail);
+			if (!probeStarted || gAutoSm.can_commit_probe(probeGen)) {
+				gAutoSm.complete_probe({}, {}, false, false, lastFail);
+			}
 			strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));
 		}
 		IOLockUnlock(gAutoLock);
-		if ((preparedPrimary || anyConnected) && !broughtUp) {
+
+		if (needAbortTeardown) {
+			teardown_active_secondary(owner, /*refreshPipes=*/true);
+			IOLockLock(gAutoLock);
+			gAutoTeardownInProgress = false;
+			IOLockUnlock(gAutoLock);
+			garnet_primary_fb_notify_secondary_inactive(owner);
+		} else if ((preparedPrimary || anyConnected) && !broughtUp) {
 			garnet_primary_fb_notify_secondary_inactive(owner);
 		}
 	} while (false);
 
 	publish_sm_properties(owner);
-	__atomic_store_n(&gAutoBusy, 0u, __ATOMIC_RELEASE);
 }
 
-struct AutoThreadArg {
-	GarnetDriver *owner;
-	uint32_t delayMs;
-	bool isHpdReprobe;
-};
-
 void auto_worker_main(void *arg, wait_result_t) {
-	auto *a = static_cast<AutoThreadArg *>(arg);
-	GarnetDriver *owner = a ? a->owner : nullptr;
-	const uint32_t delayMs = a ? a->delayMs : 0u;
-	const bool isReprobe = a ? a->isHpdReprobe : false;
-	if (a) IOFree(a, sizeof(AutoThreadArg));
+	GarnetDriver *owner = static_cast<GarnetDriver *>(arg);
+	for (;;) {
+		bool doTeardown = false;
+		bool doBootProbe = false;
+		bool doReprobe = false;
+		uint64_t waitMs = 0ULL;
 
-	for (uint32_t waited = 0u; waited < delayMs; waited += 10u) {
-		if (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) break;
-		IOSleep(10);
+		IOLockLock(gAutoLock);
+		if (!owner || __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) {
+			gAutoWorkerRunning = false;
+			IOLockUnlock(gAutoLock);
+			break;
+		}
+		ensure_sm_inited_locked();
+		if (gAutoReprobePending && !gAutoSm.reprobePending) {
+			gAutoReprobePending = false;
+		}
+		if (gAutoTeardownPending) {
+			gAutoTeardownPending = false;
+			gAutoTeardownInProgress = true;
+			doTeardown = true;
+		} else if (gAutoBootProbePending) {
+			gAutoBootProbePending = false;
+			doBootProbe = true;
+		} else if (gAutoReprobePending) {
+			const uint64_t nowMs = now_ns() / 1000000ULL;
+			if (nowMs < gAutoSm.reprobeEarliestMs) {
+				waitMs = gAutoSm.reprobeEarliestMs - nowMs;
+			} else {
+				gAutoReprobePending = false;
+				doReprobe = true;
+			}
+		} else {
+			gAutoWorkerRunning = false;
+			IOLockUnlock(gAutoLock);
+			break;
+		}
+		IOLockUnlock(gAutoLock);
+
+		if (waitMs > 0ULL) {
+			const uint32_t sliceMs = (waitMs > 10ULL) ? 10u : static_cast<uint32_t>(waitMs);
+			IOSleep(sliceMs);
+			continue;
+		}
+		if (doTeardown) {
+			teardown_active_secondary(owner, /*refreshPipes=*/true);
+			IOLockLock(gAutoLock);
+			gAutoTeardownInProgress = false;
+			IOLockUnlock(gAutoLock);
+			publish_sm_properties(owner);
+			garnet_primary_fb_notify_secondary_inactive(owner);
+		} else if (doBootProbe) {
+			run_probe_and_bringup(owner, /*isHpdReprobe=*/false);
+		} else if (doReprobe) {
+			run_probe_and_bringup(owner, /*isHpdReprobe=*/true);
+		}
 	}
-	if (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) == 0u && owner) {
-		run_probe_and_bringup(owner, isReprobe);
-	}
+
 	if (owner) owner->release();
 	__atomic_sub_fetch(&gAutoThreadsAlive, 1u, __ATOMIC_ACQ_REL);
 }
 
-void spawn_auto_worker(GarnetDriver *owner, uint32_t delayMs, bool isHpdReprobe) {
-	if (!owner || __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) return;
-	auto *a = static_cast<AutoThreadArg *>(IOMalloc(sizeof(AutoThreadArg)));
-	if (!a) return;
-	owner->retain();
-	a->owner = owner;
-	a->delayMs = delayMs;
-	a->isHpdReprobe = isHpdReprobe;
+// Caller holds gAutoLock and has already queued pending work.
+// Increments gAutoThreadsAlive under gAutoLock so autoSecondaryShutdown() cannot
+// race past a freshly claimed spawn before auto_worker_main starts.
+bool claim_worker_spawn_locked() {
+	if (gAutoWorkerRunning || __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) {
+		return false;
+	}
+	gAutoWorkerRunning = true;
 	__atomic_add_fetch(&gAutoThreadsAlive, 1u, __ATOMIC_ACQ_REL);
-	thread_t th = nullptr;
-	if (kernel_thread_start(&auto_worker_main, a, &th) != KERN_SUCCESS) {
+	return true;
+}
+
+void start_claimed_auto_worker(GarnetDriver *owner) {
+	if (!owner || __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) {
+		if (gAutoLock) {
+			IOLockLock(gAutoLock);
+			gAutoWorkerRunning = false;
+			IOLockUnlock(gAutoLock);
+		}
 		__atomic_sub_fetch(&gAutoThreadsAlive, 1u, __ATOMIC_ACQ_REL);
+		return;
+	}
+	owner->retain();
+	thread_t th = nullptr;
+	if (kernel_thread_start(&auto_worker_main, owner, &th) != KERN_SUCCESS) {
 		owner->release();
-		IOFree(a, sizeof(AutoThreadArg));
+		if (gAutoLock) {
+			IOLockLock(gAutoLock);
+			gAutoWorkerRunning = false;
+			IOLockUnlock(gAutoLock);
+		}
+		__atomic_sub_fetch(&gAutoThreadsAlive, 1u, __ATOMIC_ACQ_REL);
 		return;
 	}
 	thread_deallocate(th);
@@ -891,8 +1015,17 @@ void autoBringupSecondary(GarnetDriver *owner) {
 		publish_dual_props(owner, false, "off", "none", "disabled");
 		return;
 	}
+	if (!gAutoLock) return;
 	publish_dual_props(owner, true, "probing", "none", "ok");
-	spawn_auto_worker(owner, /*delayMs=*/0u, /*isHpdReprobe=*/false);
+	bool spawn = false;
+	IOLockLock(gAutoLock);
+	ensure_sm_inited_locked();
+	gAutoBootProbePending = true;
+	spawn = claim_worker_spawn_locked();
+	IOLockUnlock(gAutoLock);
+	if (spawn) {
+		start_claimed_auto_worker(owner);
+	}
 }
 
 void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh) {
@@ -905,25 +1038,29 @@ void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh) {
 	rdna4aux::ActiveOutput priOut {};
 	if (read_primary_output_ro(primaryOtg, &priOut) && priOut.hpd == hpd) return;
 
+	// Runs inside GPU IH workloop callback: only update gAutoSm under leaf gAutoLock
+	// and schedule the serialized async worker (never sleep or take fFbLock/SmuSeq/lease).
 	const uint64_t nowMs = now_ns() / 1000000ULL;
-	rdna4hdmiauto::HpdAction act = rdna4hdmiauto::HpdAction::None;
-	uint32_t debounceMs = rdna4hdmiauto::kDefaultHpdDebounceMs;
+	bool spawn = false;
 
 	IOLockLock(gAutoLock);
 	ensure_sm_inited_locked();
-	debounceMs = gAutoSm.debounceMs;
-	act = gAutoSm.on_hpd_event(senseHigh, nowMs);
+	const rdna4hdmiauto::HpdAction act = gAutoSm.on_hpd_event(senseHigh, nowMs);
 	if (act == rdna4hdmiauto::HpdAction::Teardown) {
 		strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));
+		gAutoReprobePending = false;
+		gAutoTeardownPending = true;
+		spawn = claim_worker_spawn_locked();
+	} else if (act == rdna4hdmiauto::HpdAction::ScheduleReprobe) {
+		gAutoReprobePending = true;
+		spawn = claim_worker_spawn_locked();
+	} else if (!senseHigh) {
+		gAutoReprobePending = false;
 	}
 	IOLockUnlock(gAutoLock);
 
-	if (act == rdna4hdmiauto::HpdAction::Teardown) {
-		teardown_active_secondary(owner, /*refreshPipes=*/true);
-		publish_sm_properties(owner);
-		garnet_primary_fb_notify_secondary_inactive(owner);
-	} else if (act == rdna4hdmiauto::HpdAction::ScheduleReprobe) {
-		spawn_auto_worker(owner, debounceMs, /*isHpdReprobe=*/true);
+	if (spawn) {
+		start_claimed_auto_worker(owner);
 	}
 }
 
@@ -933,6 +1070,9 @@ void autoSecondarySuspendForS3(GarnetDriver *owner) {
 	if (gAutoLock) {
 		IOLockLock(gAutoLock);
 		ensure_sm_inited_locked();
+		gAutoBootProbePending = false;
+		gAutoReprobePending = false;
+		gAutoTeardownPending = false;
 		(void)gAutoSm.on_s3_suspend();
 		IOLockUnlock(gAutoLock);
 	}
@@ -947,13 +1087,11 @@ void autoSecondaryResumeFromS3(GarnetDriver *owner) {
 
 	bool anyHpdHigh = false;
 	uint32_t activeHpd = 0xFFu;
-	uint32_t debounceMs = rdna4hdmiauto::kDefaultHpdDebounceMs;
 	IOLockLock(gAutoLock);
 	ensure_sm_inited_locked();
 	if (gAutoSm.activeRoute.fromAtomBios || gAutoSm.activeRoute.disp2Inst != 0u) {
 		activeHpd = gAutoSm.activeRoute.hpd;
 	}
-	debounceMs = gAutoSm.debounceMs;
 	IOLockUnlock(gAutoLock);
 
 	if (activeHpd < rdna4hpd::kMaxHpdPins) {
@@ -973,12 +1111,19 @@ void autoSecondaryResumeFromS3(GarnetDriver *owner) {
 
 	const uint64_t nowMs = now_ns() / 1000000ULL;
 	rdna4hdmiauto::HpdAction act = rdna4hdmiauto::HpdAction::None;
+	bool spawn = false;
 	IOLockLock(gAutoLock);
 	act = gAutoSm.on_s3_resume(anyHpdHigh, nowMs);
+	if (act == rdna4hdmiauto::HpdAction::ScheduleReprobe) {
+		gAutoReprobePending = true;
+		spawn = claim_worker_spawn_locked();
+	}
 	IOLockUnlock(gAutoLock);
 
 	if (act == rdna4hdmiauto::HpdAction::ScheduleReprobe) {
-		spawn_auto_worker(owner, debounceMs, /*isHpdReprobe=*/true);
+		if (spawn) {
+			start_claimed_auto_worker(owner);
+		}
 	} else {
 		publish_sm_properties(owner);
 	}
@@ -990,14 +1135,27 @@ bool autoSecondaryIsActive() {
 	IOLockLock(gAutoLock);
 	if (gAutoSmInited && !gAutoSm.s3Suspended) {
 		active = (gAutoSm.state == rdna4hdmiauto::DualDisplayState::Active ||
-		          gAutoSm.state == rdna4hdmiauto::DualDisplayState::Probing);
+		          gAutoSm.state == rdna4hdmiauto::DualDisplayState::Probing ||
+		          gAutoTeardownPending ||
+		          gAutoTeardownInProgress ||
+		          gActiveSecOtg < DCN41_NUM_PIPES ||
+		          gActiveDispIndex != 0u);
 	}
 	IOLockUnlock(gAutoLock);
 	return active;
 }
 
 void autoSecondaryShutdown() {
-	__atomic_store_n(&gAutoStopReq, 1u, __ATOMIC_RELEASE);
+	if (gAutoLock) {
+		IOLockLock(gAutoLock);
+		__atomic_store_n(&gAutoStopReq, 1u, __ATOMIC_RELEASE);
+		gAutoTeardownPending = false;
+		gAutoBootProbePending = false;
+		gAutoReprobePending = false;
+		IOLockUnlock(gAutoLock);
+	} else {
+		__atomic_store_n(&gAutoStopReq, 1u, __ATOMIC_RELEASE);
+	}
 	while (__atomic_load_n(&gAutoThreadsAlive, __ATOMIC_ACQUIRE) != 0u) {
 		IOSleep(1);
 	}

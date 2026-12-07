@@ -1216,6 +1216,35 @@ void test_dynamic_det_handoff_roundtrip() {
 	       ((hwState.rd(rdna4det::kSeg2Det0Ctrl + 0u) & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift) == 17u &&
 	       ((hwState.rd(rdna4det::kSeg2Det0Ctrl + 1u) & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift) == 0u,
 	       "unplug reclaims DET1->0 and restores primary single-monitor DET0=17");
+
+	// Step E: Mid-probe unplug, unplug+replug, and S3 suspend races must prevent stale Active commit.
+	{
+		DualDisplayStateMachine sm {};
+		sm.init(true);
+		expect(sm.begin_boot_probe(true, true), "boot probe enters Probing");
+		const uint32_t gen1 = sm.probeGen;
+		expect(sm.can_commit_probe(gen1), "live probe generation may commit");
+
+		// Mid-probe unplug: on_hpd_event(false) transitions to Unplugged and blocks stale commit.
+		expect(sm.on_hpd_event(false, 1000ULL) == HpdAction::None,
+		       "unplug while Probing returns None (worker handles abort teardown)");
+		expect(sm.state == DualDisplayState::Unplugged && !sm.lastHpdHigh && !sm.can_commit_probe(gen1),
+		       "mid-probe unplug blocks stale probe from committing Active");
+
+		// Rapid replug before old worker finishes: schedules reprobe, old gen1 still cannot commit.
+		expect(sm.on_hpd_event(true, 1020ULL) == HpdAction::ScheduleReprobe,
+		       "replug after mid-probe unplug schedules debounced reprobe");
+		expect(!sm.can_commit_probe(gen1),
+		       "stale probe gen1 stays blocked even after rapid replug sets lastHpdHigh");
+		expect(sm.poll_reprobe_due(1020ULL + sm.debounceMs), "debounced reprobe enters Probing");
+		const uint32_t gen2 = sm.probeGen;
+		expect(gen2 != gen1 && !sm.can_commit_probe(gen1) && sm.can_commit_probe(gen2),
+		       "new probe generation gen2 supersedes gen1");
+
+		// S3 suspend mid-probe blocks commit as well.
+		(void)sm.on_s3_suspend();
+		expect(!sm.can_commit_probe(gen2), "S3 suspend mid-probe blocks stale commit");
+	}
 }
 
 } // namespace
