@@ -269,7 +269,7 @@ $(BUILD)/garnet_gfxoff_guard_test: garnet_gfxoff_guard_test.cpp $(SRC)/amd/garne
 $(BUILD)/garnet_boot_watchdog_test: garnet_boot_watchdog_test.cpp $(SRC)/amd/garnet_boot_watchdog_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_boot_watchdog_test.cpp -o $@
 
-$(BUILD)/garnet_kcq_reset_test: garnet_kcq_reset_test.cpp $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/garnet_hang_recovery_pure.h | $(BUILD)
+$(BUILD)/garnet_kcq_reset_test: garnet_kcq_reset_test.cpp $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/garnet_hang_recovery_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DkIOReturnInternalError=kIOReturnError -DkIOReturnNotAttached=kIOReturnNotReady -ffunction-sections -fdata-sections $< $(SRC)/amd/cp_v12_0.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
 
 $(BUILD)/garnet_pcie_atomic_test: garnet_pcie_atomic_test.cpp $(SRC)/amd/garnet_pcie_atomic_pure.h | $(BUILD)
@@ -343,8 +343,8 @@ init-gart: $(BUILD)/init_gart_test
 $(BUILD)/mes_resources_actual.inc: test-mes-production.py $(SRC)/amd/mes_v12_1.cpp | $(BUILD)
 	python3 $< "$@" "$(SRC)/amd/mes_v12_1.cpp"
 
-$(BUILD)/mes_resources_test: mes_resources_test.cpp $(BUILD)/mes_resources_actual.inc $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/amdgpu_smu.h $(SRC)/amd/rdna4_vmid_pool.h $(SRC)/amd/garnet_native_boot_pure.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) -DkIOReturnInternalError=kIOReturnError -DkIOReturnNotAttached=kIOReturnNotReady -ffunction-sections -fdata-sections $< $(SRC)/amd/cp_v12_0.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
+$(BUILD)/mes_resources_test: mes_resources_test.cpp $(BUILD)/mes_resources_actual.inc $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_doorbell.cpp $(SRC)/amd/amdgpu_doorbell.h $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/amdgpu_smu.h $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/rdna4_vmid_pool.h $(SRC)/amd/garnet_native_boot_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) -DkIOReturnInternalError=kIOReturnError -DkIOReturnNotAttached=kIOReturnNotReady -ffunction-sections -fdata-sections $< $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_doorbell.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
 
 mes-resources: $(BUILD)/mes_resources_test
 	$<
@@ -516,7 +516,7 @@ $(BUILD)/sdma_user_ring_test: sdma_user_ring_test.cpp $(SRC)/amd/sdma_user_ring.
 $(BUILD)/iosurface_shadow_test: iosurface_shadow_test.cpp $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/iosurface_shadow.hpp $(SRC)/amd/iosurface_shadow_pure.h $(SRC)/amd/native_hostimport_pure.h $(SRC)/amd/rebar_pure.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
 	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread iosurface_shadow_test.cpp $(SRC)/amd/iosurface_shadow.cpp -o $@
 
-$(BUILD)/kernel_tiers_test: kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/timeline_syncobj.hpp $(SRC)/amd/timeline_syncobj_pure.h $(SRC)/amd/session_seqno_page_pure.h $(SRC)/amd/vram_pressure_pure.h $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/iosurface_shadow.hpp $(SRC)/amd/iosurface_shadow_pure.h $(SRC)/amd/mes_umq.cpp $(SRC)/amd/mes_umq.hpp $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_vcn_queue_pure.h $(SRC)/amd/cp_pm4_gfx12.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
+$(BUILD)/kernel_tiers_test: kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/timeline_syncobj.hpp $(SRC)/amd/timeline_syncobj_pure.h $(SRC)/amd/session_seqno_page_pure.h $(SRC)/amd/vram_pressure_pure.h $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/iosurface_shadow.hpp $(SRC)/amd/iosurface_shadow_pure.h $(SRC)/amd/mes_umq.cpp $(SRC)/amd/mes_umq.hpp $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/garnet_vcn_queue_pure.h $(SRC)/amd/cp_pm4_gfx12.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
 	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/mes_umq.cpp -o $@
 
 $(BUILD)/native_disp_test: native_disp_test.cpp $(SRC)/amd/native_disp_pure.h $(SRC)/amd/native_disp_flow.h $(SRC)/GarnetMetalOps.h | $(BUILD)

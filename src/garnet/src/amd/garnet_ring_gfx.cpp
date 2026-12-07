@@ -186,7 +186,7 @@ bool n1c_rings_busy() {
     const bool kcqBusy  = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE) > kcq_seq_read();
     const bool vcnBusy  = gCtx->vcn.userEmitted != gCtx->vcn.userRetired;
     const bool sdmaBusy = gSdmaUserRings.globalEmittedSeq() > gSdmaUserRings.globalRetiredSeq();
-    const bool umqBusy  = gMesUmq.activeCount() > 0u;
+    const bool umqBusy  = gMesUmq.anyQueueBusy();
     const bool mesBusy  = mes_kern_gfx_any_in_flight();
     return gfxBusy || kcqBusy || vcnBusy || sdmaBusy || umqBusy || mesBusy;
 }

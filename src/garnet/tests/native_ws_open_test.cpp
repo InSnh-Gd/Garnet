@@ -83,8 +83,8 @@ void test_open_and_selector_policy(Suite &s) {
     s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_SCAN_QUERY, false),
             "app blocked from scanout query");
 
-    // ABI 2.0 SDMA, IOSurface shadow, timeline, and MES UMQ selectors for WS and apps
-    for (uint32_t sel = RDNA4N_SEL_SDMA_RING_ALLOC; sel <= RDNA4N_SEL_UMQ_DESTROY; ++sel) {
+    // ABI 2.0 SDMA, IOSurface shadow, and timeline selectors for Admin, WS, and apps
+    for (uint32_t sel = RDNA4N_SEL_SDMA_RING_ALLOC; sel <= RDNA4N_SEL_SUBMIT_TIMELINE; ++sel) {
         s.check(selector_permitted(kRouteBringup, true, false, sel, false),
                 "admin allowed ABI 2.0 selector on bringup route");
         s.check(selector_permitted(kRouteBringup, false, false, sel, false),
@@ -92,9 +92,17 @@ void test_open_and_selector_policy(Suite &s) {
         s.check(selector_permitted(kRouteAccelerator, false, true, sel, false),
                 "app allowed ABI 2.0 selector on accelerator route");
     }
-    s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_UMQ_CREATE, true) &&
-            !selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_UMQ_DESTROY, true),
-            "video helper blocked from MES UMQ creation/destruction");
+    // MES 12.1 UMQ selectors: allowed for Admin and regular Apps; strictly denied for WindowServer and VideoHelpers
+    for (uint32_t sel = RDNA4N_SEL_UMQ_CREATE; sel <= RDNA4N_SEL_UMQ_DESTROY; ++sel) {
+        s.check(selector_permitted(kRouteBringup, true, false, sel, false),
+                "admin allowed MES UMQ selector on bringup route");
+        s.check(!selector_permitted(kRouteBringup, false, false, sel, false),
+                "WindowServer strictly denied MES UMQ selector on bringup route");
+        s.check(selector_permitted(kRouteAccelerator, false, true, sel, false),
+                "app allowed MES UMQ selector on accelerator route");
+        s.check(!selector_permitted(kRouteAccelerator, false, true, sel, true),
+                "video helper blocked from MES UMQ creation/destruction");
+    }
     s.check(selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_READREGS, false),
             "WS allowed ReadRegs on bringup route");
     s.check(!selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_DAL_STEP, false),
@@ -408,6 +416,14 @@ void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
             vram.find("kIOMapInhibitCache") != std::string::npos &&
             vram.find("kIOMapWriteCombineCache") != std::string::npos,
             "BO_CREATE placement_flags and VRAM-only cache-mode mapping enforced");
+    s.check(vm.find("if (!s->ws && gMesUmq.isReady()) infoFlags |= RDNA4N_CAP_MES_UMQ;") != std::string::npos &&
+            vm.find("garnetboot::on_unless_zero(umqPresent, umqArg)") != std::string::npos &&
+            vm.find("flush_mes_vmids()") != std::string::npos &&
+            vm.find("garnet_umq_pin_array_overlaps_range(") != std::string::npos,
+            "MES UMQ WS cap denial, default-ON boot switch, MES VMID TLB flush, and multi-queue pin guards wired");
+    s.check(gfx.find("gMesUmq.anyQueueBusy()") != std::string::npos &&
+            gfx.find("gMesUmq.activeCount() > 0u") == std::string::npos,
+            "n1c_rings_busy inspects zero-MMIO sysmem UMQ activity instead of unconditional activeCount");
 }
 
 }  // namespace

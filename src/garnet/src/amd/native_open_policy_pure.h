@@ -92,7 +92,7 @@ constexpr bool start_provider_ok(Route route, bool isOwner, bool isAccel) {
 
 constexpr bool selector_allowed_for_windowserver(uint32_t sel) {
     return sel <= 14u || (sel >= 21u && sel <= 32u) || sel == 39u ||
-           (sel >= RDNA4N_SEL_SDMA_RING_ALLOC && sel <= RDNA4N_SEL_UMQ_DESTROY);
+           (sel >= RDNA4N_SEL_SDMA_RING_ALLOC && sel <= RDNA4N_SEL_SUBMIT_TIMELINE);
 }
 
 constexpr bool selector_allowed(bool admin, uint32_t sel) {
