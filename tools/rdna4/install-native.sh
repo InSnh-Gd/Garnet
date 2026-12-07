@@ -514,7 +514,7 @@ verify_afmf_manifest() {  # manifest_json
                     else if (esc == "t") { out = out "\t" }
                     else if (esc == "u") {
                         hex = substr(src, pos, 4)
-                        if (length(hex) != 4 || hex !~ /^[0-9A-Fa-f]{4}$/) { err = 1; return "" }
+                        if (length(hex) != 4 || hex !~ /^[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]$/) { err = 1; return "" }
                         out = out "\\u" hex
                         pos += 4
                     } else {
@@ -627,10 +627,16 @@ if [ -e "$afmf_src" ] || [ -L "$afmf_src" ]; then
         || fail 'Invalid optional/afmf/garnet_afmf_layer.json manifest'
     codesign --verify --strict "$afmf_src/libgarnet_afmf_layer.dylib" \
         || fail 'Garnet AFMF signature failed'
-    for afmf_target in "$R/usr/local" "$R/usr/local/lib" "$R/usr/local/share" \
-        "$R/usr/local/share/vulkan" "$R/usr/local/share/vulkan/implicit_layer.d" \
-        "$afmf_lib_dst" "$afmf_json_dst"; do
-        [ ! -L "$afmf_target" ] || fail "Refusing symbolic-link AFMF install path: $afmf_target"
+    for afmf_parent in "$R/usr/local" "$R/usr/local/lib" "$R/usr/local/share" \
+        "$R/usr/local/share/vulkan" "$R/usr/local/share/vulkan/implicit_layer.d"; do
+        [ ! -L "$afmf_parent" ] || fail "Refusing symbolic-link AFMF install path: $afmf_parent"
+        [ ! -e "$afmf_parent" ] || [ -d "$afmf_parent" ] \
+            || fail "Refusing non-directory AFMF install parent path: $afmf_parent"
+    done
+    for afmf_file_dst in "$afmf_lib_dst" "$afmf_json_dst"; do
+        [ ! -L "$afmf_file_dst" ] || fail "Refusing symbolic-link AFMF install path: $afmf_file_dst"
+        [ ! -e "$afmf_file_dst" ] || [ -f "$afmf_file_dst" ] \
+            || fail "Refusing non-regular AFMF install target: $afmf_file_dst"
     done
     has_afmf=1
 fi
@@ -927,13 +933,14 @@ install_item() {  # source target
 install_file_atomic() {  # source target mode
     local source=$1 target=$2 mode=$3 tmp
     [ ! -L "$target" ] || fail "Refusing symbolic-link target: $target"
+    [ ! -e "$target" ] || [ -f "$target" ] || fail "Refusing non-regular file target: $target"
     tmp="$target.garnet-next.$$"
     [ ! -e "$tmp" ] && [ ! -L "$tmp" ] || rm -f "$tmp"
     if ! cp "$source" "$tmp" || ! chown root:wheel "$tmp" || ! chmod "$mode" "$tmp"; then
         rm -f "$tmp"
         fail "Failed staging atomic file: $target"
     fi
-    if [ -L "$target" ] || ! mv -f "$tmp" "$target"; then
+    if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; } || ! mv -f "$tmp" "$target"; then
         rm -f "$tmp"
         fail "Failed atomically installing file: $target"
     fi

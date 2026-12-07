@@ -22,10 +22,10 @@ record_input() {
         || fail "cannot record input identity: $label"
     cat "$work/input-$label.txt" >> "$input_identities"
 }
-resolve_vk_include_dir() {
-    local mesa_src=$1
-    shift
-    if [ -n "$mesa_src" ] && [ -f "$mesa_src/include/vulkan/vulkan.h" ]; then
+resolve_vk_header_dir() {
+    local req_header=$1 mesa_src=$2
+    shift 2
+    if [ -n "$mesa_src" ] && [ -f "$mesa_src/include/vulkan/vulkan.h" ] && [ -f "$mesa_src/include/$req_header" ]; then
         (cd "$mesa_src/include" && pwd -P)
         return 0
     fi
@@ -48,12 +48,18 @@ resolve_vk_include_dir() {
                 candidate=${flag#-isystem}
                 ;;
         esac
-        if [ -n "$candidate" ] && [ -f "$candidate/vulkan/vulkan.h" ]; then
+        if [ -n "$candidate" ] && [ -f "$candidate/vulkan/vulkan.h" ] && [ -f "$candidate/$req_header" ]; then
             (cd "$candidate" && pwd -P)
             return 0
         fi
     done
     return 1
+}
+resolve_vk_include_dir() {
+    resolve_vk_header_dir vulkan/vulkan.h "$@"
+}
+resolve_vk_layer_include_dir() {
+    resolve_vk_header_dir vulkan/vk_layer.h "$@"
 }
 resolve_build_va_gva() {
     local release_mode=$1 requested=${2:-}
@@ -285,6 +291,15 @@ if [ "$1" = --label-self-check ]; then
     if resolve_vk_include_dir "" -I"$work/empty" >/dev/null; then
         fail 'resolve_vk_include_dir accepted directory without vulkan/vulkan.h'
     fi
+    if resolve_vk_layer_include_dir "$work/mesa" -I"$work/vk" >/dev/null; then
+        fail 'resolve_vk_layer_include_dir accepted directory without vulkan/vk_layer.h'
+    fi
+    : > "$work/vk/vulkan/vk_layer.h"
+    [ "$(resolve_vk_layer_include_dir "$work/mesa" -I"$work/vk")" = "$vk_dir" ] \
+        || fail 'resolve_vk_layer_include_dir did not fall back to -I dir containing vulkan/vk_layer.h'
+    : > "$work/mesa/include/vulkan/vk_layer.h"
+    [ "$(resolve_vk_layer_include_dir "$work/mesa" -I"$work/vk")" = "$mesa_inc" ] \
+        || fail 'resolve_vk_layer_include_dir did not prefer GARNET_MESA_SRC/include when vulkan/vk_layer.h is present'
     [ "$(resolve_build_va_gva 1 "")" = 1 ] \
         || fail 'GARNET_BUILD_VA_GVA must default to 1 under RDNA4_RELEASE=1'
     [ "$(resolve_build_va_gva 1 0)" = 0 ] \
@@ -774,7 +789,10 @@ if [ -n "${GARNET_AFMF_LIB:-}" ]; then
         "STAGE_LIB_PATH=/usr/local/lib/libgarnet_afmf_layer.dylib" >&2
     afmf_json="$work/afmf/garnet_afmf_layer.json"
 elif [ "$GARNET_BUILD_AFMF" = 1 ]; then
+    afmf_vk_include=$(resolve_vk_layer_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}") \
+        || fail 'GARNET_BUILD_AFMF=1 requires GARNET_MESA_SRC or a Vulkan include directory containing vulkan/vk_layer.h in RDNA4_VK_INC'
     make -C "$repo/src/garnet-afmf" all "BUILD=$work/afmf" \
+        "VK_INCLUDE=$afmf_vk_include" \
         "STAGE_LIB_PATH=/usr/local/lib/libgarnet_afmf_layer.dylib" \
         "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" >&2
     afmf_lib="$work/afmf/libgarnet_afmf_layer.dylib"

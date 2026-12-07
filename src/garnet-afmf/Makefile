@@ -1,13 +1,15 @@
 CC := clang
 SHELL := $(shell command -v bash)
 BUILD ?= build
+VK_INCLUDE ?=
 UNAME_S := $(shell uname -s)
 SIGN_ID ?= -
 GARNET_SIGN_CA_DIR ?=
 GARNET_OPT_BASELINE ?= 0
 
-CFLAGS_COMMON := -std=c11 -Wall -Wextra -Werror -O2 -fPIC -fvisibility=hidden
-CFLAGS_TEST := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
+VK_INC_FLAG := $(if $(strip $(VK_INCLUDE)),-I"$(VK_INCLUDE)",)
+CFLAGS_COMMON := $(VK_INC_FLAG) -std=c11 -Wall -Wextra -Werror -O2 -fPIC -fvisibility=hidden
+CFLAGS_TEST := $(VK_INC_FLAG) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 
 ifeq ($(UNAME_S),Darwin)
 LIB_EXT := dylib

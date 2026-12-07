@@ -1881,6 +1881,26 @@ case_afmf_rejections_and_rollback() {
     expect_failure 'Refusing symbolic-link AFMF install path' deploy install --check
     assert_check_unchanged
 
+    fresh afmf-target-is-directory
+    check add-afmf-payload valid
+    mkdir -p "$base/root/usr/local/lib/libgarnet_afmf_layer.dylib"
+    printf 'keep\n' > "$base/root/usr/local/lib/libgarnet_afmf_layer.dylib/sentinel"
+    before_check
+    expect_failure 'Refusing non-regular AFMF install target' deploy install --check
+    assert_check_unchanged
+    before
+    expect_failure 'Refusing non-regular AFMF install target' deploy install
+    check snapshot > "$base/after"
+    cmp "$base/before" "$base/after"
+
+    fresh afmf-parent-is-file
+    check add-afmf-payload valid
+    mkdir -p "$base/root/usr/local/share"
+    printf 'not-a-dir\n' > "$base/root/usr/local/share/vulkan"
+    before_check
+    expect_failure 'Refusing non-directory AFMF install parent path' deploy install --check
+    assert_check_unchanged
+
     fresh afmf-install-rollback
     check add-afmf-payload valid
     before
