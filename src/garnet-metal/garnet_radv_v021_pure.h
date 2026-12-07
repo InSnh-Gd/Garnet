@@ -112,6 +112,19 @@ static inline int garnet_radv_v021_tex_has_gfx_attachment_hazard(
 
 /* ---- VK_EXT_host_image_copy ---- */
 
+static inline int garnet_radv_v021_str_eq_ci(const char *a, const char *b)
+{
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return 0;
+    }
+    return (*a == '\0' && *b == '\0') ? 1 : 0;
+}
+
 static inline int garnet_radv_v021_hic_enabled(
     int ext_supported,
     int full_bar,
@@ -127,7 +140,44 @@ static inline int garnet_radv_v021_hic_env_enabled(
     const char *hic_env)
 {
     if (!garnet_radv_v021_hic_enabled(ext_supported, full_bar, no_hic_env)) return 0;
-    return (hic_env != NULL && strcmp(hic_env, "1") == 0) ? 1 : 0;
+    if (hic_env != NULL && strcmp(hic_env, "0") == 0) return 0;
+    return 1;
+}
+
+static inline int garnet_radv_v021_hic_runtime_allowed(
+    int is_ws,
+    int ext_supported,
+    int full_bar,
+    const char *no_hic_env,
+    const char *hic_env)
+{
+    if (is_ws != 0) return 0;
+    return garnet_radv_v021_hic_env_enabled(ext_supported, full_bar, no_hic_env, hic_env);
+}
+
+static inline int garnet_radv_v021_sdma_blit_enabled(
+    int is_ws,
+    int async_transfer_on,
+    const char *sdma_blit_env)
+{
+    if (is_ws != 0 || async_transfer_on == 0) return 0;
+    if (sdma_blit_env != NULL &&
+        (strcmp(sdma_blit_env, "0") == 0 ||
+         garnet_radv_v021_str_eq_ci(sdma_blit_env, "off") ||
+         garnet_radv_v021_str_eq_ci(sdma_blit_env, "false"))) {
+        return 0;
+    }
+    return 1;
+}
+
+static inline int garnet_radv_v021_rt_curves_enabled(
+    int is_ws,
+    int allow_rt,
+    const char *rt_curves_env)
+{
+    if (is_ws != 0 || allow_rt == 0) return 0;
+    if (rt_curves_env != NULL && rt_curves_env[0] == '0' && rt_curves_env[1] == '\0') return 0;
+    return 1;
 }
 
 typedef enum {

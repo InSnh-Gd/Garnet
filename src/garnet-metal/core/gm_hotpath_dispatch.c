@@ -429,9 +429,10 @@ gm_hotpath_route_t gm_hotpath_select_render_route(
         }
     }
 
-    bool modern = gm_dr_is_enabled(r->vkd) || gm_so_is_enabled(r->vkd) ||
-                  (r->db_mgr && gm_db_get_mode(r->db_mgr) == GM_DB_MODE_DESCRIPTOR_BUFFER &&
-                   gm_db_is_enabled(r->vkd));
+    bool modern = gm_dr_is_enabled(r->vkd) ||
+                  (!is_ws && (gm_so_is_enabled(r->vkd) ||
+                              (r->db_mgr && gm_db_get_mode(r->db_mgr) == GM_DB_MODE_DESCRIPTOR_BUFFER &&
+                               gm_db_is_enabled(r->vkd))));
     if (modern) {
         atomic_fetch_add_explicit(&r->modern_radv_passes, 1ull, memory_order_relaxed);
         return GM_ROUTE_MODERN_RADV;

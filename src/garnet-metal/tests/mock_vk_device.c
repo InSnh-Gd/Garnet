@@ -348,7 +348,10 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
     f2->features.shaderInt16 = v;
     f2->features.independentBlend = v;
     f2->features.dualSrcBlend = v;
+    f2->features.logicOp = v;
     f2->features.depthClamp = v;
+    f2->features.depthBounds = v;
+    f2->features.alphaToOne = v;
     f2->features.fillModeNonSolid = v;
     f2->features.multiDrawIndirect = v;
     f2->features.drawIndirectFirstInstance = v;
@@ -448,6 +451,8 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->extendedDynamicState3AlphaToCoverageEnable = v;
             f->extendedDynamicState3AlphaToOneEnable = v;
             f->extendedDynamicState3LogicOpEnable = v;
+            f->extendedDynamicState3SampleLocationsEnable =
+                g_mock->omit_eds3_sample_locations ? VK_FALSE : v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT) {
             VkPhysicalDeviceDescriptorBufferFeaturesEXT *f =
                 (VkPhysicalDeviceDescriptorBufferFeaturesEXT *)n;
@@ -845,6 +850,22 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_barrier(VkCommandBuffer c, VkPipelineSt
     g_mock->barrier_calls++;
     g_mock->last_barrier_dst_stage = d;
 }
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_barrier2(VkCommandBuffer c, const VkDependencyInfo *dep) {
+    (void)c;
+    g_mock->barrier2_calls++;
+    g_mock->last_barrier2_mem_count = dep ? dep->memoryBarrierCount : 0u;
+    if (dep && dep->memoryBarrierCount > 0u && dep->pMemoryBarriers) {
+        g_mock->last_barrier2_src_stage = dep->pMemoryBarriers[0].srcStageMask;
+        g_mock->last_barrier2_src_access = dep->pMemoryBarriers[0].srcAccessMask;
+        g_mock->last_barrier2_dst_stage = dep->pMemoryBarriers[0].dstStageMask;
+        g_mock->last_barrier2_dst_access = dep->pMemoryBarriers[0].dstAccessMask;
+    } else {
+        g_mock->last_barrier2_src_stage = 0u;
+        g_mock->last_barrier2_src_access = 0u;
+        g_mock->last_barrier2_dst_stage = 0u;
+        g_mock->last_barrier2_dst_access = 0u;
+    }
+}
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_copy_buf(VkCommandBuffer c, VkBuffer s, VkBuffer d, uint32_t rc, const VkBufferCopy *r) {
     (void)c; (void)s; (void)d; (void)r;
     g_mock->copy_buf_calls += rc;
@@ -1006,6 +1027,26 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_bias_en(VkCommandBuffer c, Vk
     (void)c; (void)e;
     g_mock->so_depth_bias_enable_calls++;
 }
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_bias(
+    VkCommandBuffer c, float cfac, float clamp, float sfac) {
+    (void)c; (void)cfac; (void)clamp; (void)sfac;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_blend_constants(
+    VkCommandBuffer c, const float bc[4]) {
+    (void)c; (void)bc;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_stencil_compare_mask(
+    VkCommandBuffer c, VkStencilFaceFlags f, uint32_t m) {
+    (void)c; (void)f; (void)m;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_stencil_write_mask(
+    VkCommandBuffer c, VkStencilFaceFlags f, uint32_t m) {
+    (void)c; (void)f; (void)m;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_stencil_reference(
+    VkCommandBuffer c, VkStencilFaceFlags f, uint32_t r) {
+    (void)c; (void)f; (void)r;
+}
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_alpha_to_one(VkCommandBuffer c, VkBool32 e) {
     (void)c; (void)e;
     g_mock->so_alpha_to_one_calls++;
@@ -1013,6 +1054,55 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_alpha_to_one(VkCommandBuffer c, VkB
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_logic_op_en(VkCommandBuffer c, VkBool32 e) {
     (void)c; (void)e;
     g_mock->so_logic_op_enable_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_bounds_test_en(VkCommandBuffer c, VkBool32 e) {
+    (void)c;
+    g_mock->so_depth_bounds_test_enable_calls++;
+    g_mock->last_so_depth_bounds_test_enable = e;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_line_width(VkCommandBuffer c, float w) {
+    (void)c;
+    g_mock->so_line_width_calls++;
+    g_mock->last_so_line_width = w;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_sample_locations_en(VkCommandBuffer c, VkBool32 e) {
+    (void)c;
+    g_mock->so_sample_locations_enable_calls++;
+    g_mock->last_so_sample_locations_enable = e;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_cull_mode(VkCommandBuffer c, VkCullModeFlags m) {
+    (void)c; (void)m;
+    g_mock->so_cull_mode_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_front_face(VkCommandBuffer c, VkFrontFace f) {
+    (void)c; (void)f;
+    g_mock->so_front_face_calls++;
+}
+static PFN_vkVoidFunction VKAPI_CALL mv_get_dev_proc_addr(VkDevice d, const char *name) {
+    if (d == VK_NULL_HANDLE || !name) return NULL;
+    if (strcmp(name, "vkCmdSetDepthBoundsTestEnable") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_depth_bounds_test_en;
+    if (strcmp(name, "vkCmdSetLineWidth") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_line_width;
+    if (strcmp(name, "vkCmdSetSampleLocationsEnableEXT") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_sample_locations_en;
+    if (strcmp(name, "vkCmdSetDepthBias") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_depth_bias;
+    if (strcmp(name, "vkCmdSetBlendConstants") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_blend_constants;
+    if (strcmp(name, "vkCmdSetStencilCompareMask") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_stencil_compare_mask;
+    if (strcmp(name, "vkCmdSetStencilWriteMask") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_stencil_write_mask;
+    if (strcmp(name, "vkCmdSetStencilReference") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_stencil_reference;
+    if (strcmp(name, "vkCmdSetCullMode") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_cull_mode;
+    if (strcmp(name, "vkCmdSetFrontFace") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_front_face;
+    if (strcmp(name, "vkCmdPipelineBarrier2") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_barrier2;
+    return NULL;
 }
 
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_polygon_mode(VkCommandBuffer c, VkPolygonMode m) {
@@ -1228,6 +1318,7 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->cmd_push_descriptor_set        = mv_cmd_push_desc;
     vk->cmd_push_constants             = mv_cmd_push_const;
     vk->cmd_pipeline_barrier           = mv_cmd_barrier;
+    vk->cmd_pipeline_barrier2          = mv_cmd_barrier2;
     vk->cmd_copy_buffer                = mv_cmd_copy_buf;
     vk->cmd_fill_buffer                = mv_cmd_fill_buf;
     vk->cmd_begin_rendering            = mv_cmd_begin_rendering;
@@ -1243,9 +1334,17 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->cmd_bind_shaders               = mv_cmd_bind_shaders;
     vk->cmd_set_viewport_with_count    = mv_cmd_set_viewport_with_count;
     vk->cmd_set_scissor_with_count     = mv_cmd_set_scissor_with_count;
+    vk->cmd_set_cull_mode              = mv_cmd_set_cull_mode;
+    vk->cmd_set_front_face             = mv_cmd_set_front_face;
     vk->cmd_set_vertex_input           = mv_cmd_set_vertex_input;
+    vk->get_device_proc_addr           = mv_get_dev_proc_addr;
     vk->cmd_set_rasterizer_discard_enable = mv_cmd_set_rast_discard;
     vk->cmd_set_depth_bias_enable      = mv_cmd_set_depth_bias_en;
+    vk->cmd_set_depth_bias             = mv_cmd_set_depth_bias;
+    vk->cmd_set_blend_constants        = mv_cmd_set_blend_constants;
+    vk->cmd_set_stencil_compare_mask   = mv_cmd_set_stencil_compare_mask;
+    vk->cmd_set_stencil_write_mask     = mv_cmd_set_stencil_write_mask;
+    vk->cmd_set_stencil_reference      = mv_cmd_set_stencil_reference;
     vk->cmd_set_polygon_mode           = mv_cmd_set_polygon_mode;
     vk->cmd_set_depth_clamp_enable     = mv_cmd_set_depth_clamp;
     vk->cmd_set_color_blend_enable     = mv_cmd_set_blend_en;

@@ -302,9 +302,16 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
     }
 }
 
+static const NSUInteger RDNA4_PSO_OPT_NO_SHADER_OBJ = (1ul << 29);
+static const NSUInteger RDNA4_PSO_OPT_SAMPLE_LOC    = (1ul << 30);
+static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
+
 @implementation RDNA4RenderPipelineState {
     BOOL _hasDynStride;
     BOOL _usesViewportWithCount;
+    RDNA4RenderPipelineState *_legacyRpVariant;
+    RDNA4RenderPipelineState *_legacyRpSlVariant;
+    RDNA4RenderPipelineState *_dynPipeVariant;
 }
 
 + (void)load {
@@ -319,7 +326,10 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
                        options:(NSUInteger)options noFallback:(BOOL)nofb error:(NSError **)err {
-    (void)nofb;
+    const BOOL forceLegacyRp = ((options & RDNA4_PSO_OPT_LEGACY_RP) != 0u) ? YES : NO;
+    const BOOL forceNoShaderObj =
+        (nofb || (options & (RDNA4_PSO_OPT_NO_SHADER_OBJ | RDNA4_PSO_OPT_SAMPLE_LOC | RDNA4_PSO_OPT_LEGACY_RP)) != 0u)
+            ? YES : NO;
     self = [super init];
     if (!self) return nil;
     _dev = dev;
@@ -371,7 +381,7 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
                             ([d respondsToSelector:@selector(tessellationPartitionMode)] && d.tessellationPartitionMode != MTLTessellationPartitionModePow2);
     const BOOL hasVftOrIftLinks = ((vlk && (vlk->visibleFns.count || vlk->intersectionFns.count)) ||
                                    (flk && (flk->visibleFns.count || flk->intersectionFns.count))) ? YES : NO;
-    BOOL cacheEligible = (((options & ~3u) == 0u) && !_icb && !hasBinaryArchives && !isTessDesc &&
+    BOOL cacheEligible = (((options & ~3u) == 0u) && !forceNoShaderObj && !_icb && !hasBinaryArchives && !isTessDesc &&
                           !hasVftOrIftLinks && !rdna4_render_pso_cache_disabled()) ? YES : NO;
 
     /* Build full-state 256-entry Render PSO LRU key (formats, blend, depth/stencil, linkage, vertex desc). */
@@ -482,7 +492,8 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
     NSData *baVk = nil;
     rdna4ba_fingerprint_t baFp = { 0 };
     NSError *baErr = nil;
-    if (!rdna4_ba_lookup_render(dev, d, options, &vsSpv, &baVsMeta, &fsSpv, &baFsMeta, &baVk, &baFp, &baHit, &baErr)) {
+    if (!forceLegacyRp &&
+        !rdna4_ba_lookup_render(dev, d, (options & 0x7ul), &vsSpv, &baVsMeta, &fsSpv, &baFsMeta, &baVk, &baFp, &baHit, &baErr)) {
         if (err) *err = baErr;
         return nil;
     }
@@ -886,7 +897,7 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         _alphaToOne = d.isAlphaToOneEnabled ? YES : NO;
         _rasterizerDisabled = d.isRasterizationEnabled ? NO : YES;
 
-        const BOOL useDynRender = (gm_dr_is_enabled(&RDNA4R.coreDev) && !_fetch) ? YES : NO;
+        const BOOL useDynRender = (!forceLegacyRp && gm_dr_is_enabled(&RDNA4R.coreDev) && !_fetch) ? YES : NO;
         _useDynamicRendering = useDynRender;
         _rp = useDynRender ? VK_NULL_HANDLE : rdna4_mk_rp_ex(colorFmts, nColors, dsFmt, _pc.samples, _fetch);
 
@@ -1036,6 +1047,27 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         if (spV && spV->nspec > 0u) (void)rdna4x_v4_build_vk_spec(spV, &sctx, vEntries, vVals, &vSpec);
         if (spF && spF->nspec > 0u) (void)rdna4x_v4_build_vk_spec(spF, &sctx, fEntries, fVals, &fSpec);
 
+        /* Precompute dynamic-state flags before the shader-object early return so lazy
+         * fallback VkPipeline variants and the render encoder agree on viewport/stride state. */
+        const BOOL useVpWithCount = (RDNA4R.coreDev.vk.cmd_set_viewport_with_count != NULL &&
+                                     RDNA4R.coreDev.vk.cmd_set_scissor_with_count != NULL);
+        _usesViewportWithCount = useVpWithCount;
+        {
+            BOOL psoDynStride = NO;
+            for (uint32_t bi = 0u; bi < merged.nvtx_bindings && bi < RDNA4X_V4_MAX_VTX_BINDINGS; ++bi) {
+                const uint32_t mSlot = merged.vtx_bindings[bi].buffer_index;
+                MTLVertexBufferLayoutDescriptor *ld = (d.vertexDescriptor && mSlot < 31u)
+                    ? d.vertexDescriptor.layouts[mSlot] : nil;
+                if (merged.vtx_bindings[bi].dynamic_stride != 0u ||
+                    merged.vtx_bindings[bi].stride == RDNA4X_V4_STRIDE_DYNAMIC ||
+                    (ld && ld.stride == MTLBufferLayoutStrideDynamic)) {
+                    psoDynStride = YES;
+                    break;
+                }
+            }
+            _hasDynStride = (psoDynStride && merged.nvtx_bindings > 0u) ? YES : NO;
+        }
+
         /* Wire VK_EXT_shader_object when enabled (GARNET_SHADER_OBJECT != 0) and EDS3 is
          * supported; translate ABI v4 / MTLVertexDescriptor vertex inputs into
          * vkCmdSetVertexInputEXT (fail closed to Modern RADV VkPipeline if unsupported). */
@@ -1045,7 +1077,7 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
 #else
         const BOOL useBaCache = NO;
 #endif
-        if (useDynRender && !_isTess && !useBaCache &&
+        if (useDynRender && !forceNoShaderObj && !_isTess && !useBaCache &&
             gm_so_is_enabled(&RDNA4R.coreDev) && gm_eds3_is_enabled(&RDNA4R.coreDev) &&
             (vsSpv.length & 3u) == 0u && (!fsSpv.length || (fsSpv.length & 3u) == 0u)) {
             gm_so_vtx_binding_in_t soVtxBinds[GM_SO_MAX_VTX_BINDINGS];
@@ -1333,8 +1365,6 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
             .pNext = &tdo,
             .patchControlPoints = 1u,
         };
-        const BOOL useVpWithCount = (RDNA4R.coreDev.vk.cmd_set_viewport_with_count != NULL &&
-                                     RDNA4R.coreDev.vk.cmd_set_scissor_with_count != NULL);
         _usesViewportWithCount = useVpWithCount;
         _hasDynStride = (hasDynStride && nvb > 0u) ? YES : NO;
         VkPipelineViewportStateCreateInfo vps = {
@@ -1353,7 +1383,7 @@ static void gm_merge_v4_plans(rdna4x_v4_bind_plan_t *dst, const rdna4x_v4_bind_p
         };
         /* Match v0.2.0: enable VK_EXT_sample_locations ONLY for pipelines built for a pass
          * with explicit programmable sample positions (internal option bit 30), never by default. */
-        const BOOL wantSampleLoc = ((options & (1ul << 30)) != 0u) ? YES : NO;
+        const BOOL wantSampleLoc = ((options & RDNA4_PSO_OPT_SAMPLE_LOC) != 0u) ? YES : NO;
         const BOOL sampleLoc = (wantSampleLoc && RDNA4R.sampleLocationsExt &&
                                 (RDNA4R.sampleLocationCounts & _pc.samples)) ? YES : NO;
         VkSampleLocationEXT defSL[8];
@@ -1587,20 +1617,77 @@ rpso_insert_cache:
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
 - (VkPipeline)vkPipeline { return (VkPipeline)atomic_load_explicit(&_fast.vk_pipeline, memory_order_acquire); }
-- (VkPipeline)vkPipelineForSampleLocations:(BOOL)wantSampleLoc {
-    if (!wantSampleLoc || !RDNA4R.sampleLocationsExt || !(RDNA4R.sampleLocationCounts & _pc.samples)) {
+- (VkPipeline)rdna4VkPipelineForDynamicRendering:(BOOL)dynRender sampleLocations:(BOOL)wantSampleLoc {
+    RDNA4RenderPipelineState *real = [self rdna4Real];
+    if (real && real != self) {
+        return [real rdna4VkPipelineForDynamicRendering:dynRender sampleLocations:wantSampleLoc];
+    }
+    if ([self rdna4IsMeshPipeline] || !_specDesc || !_dev) {
         return [self vkPipeline];
     }
-    RDNA4RenderPipelineState *real = [self rdna4Real];
-    if (real && real != self) return [real vkPipelineForSampleLocations:YES];
-    [_lock lock];
-    if (!_slVariant && _specDesc && _dev) {
-        _slVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev descriptor:_specDesc
-                                                              options:(1ul << 30) noFallback:NO error:NULL];
+    const BOOL needSL = (wantSampleLoc && RDNA4R.sampleLocationsExt &&
+                         (RDNA4R.sampleLocationCounts & _pc.samples)) ? YES : NO;
+    if (dynRender) {
+        if (!needSL) {
+            VkPipeline selfPipe = [self vkPipeline];
+            if (_useDynamicRendering && !_useShaderObj && selfPipe != VK_NULL_HANDLE) {
+                return selfPipe;
+            }
+            if (_fetch || !gm_dr_is_enabled(&RDNA4R.coreDev)) {
+                return selfPipe;
+            }
+            [_lock lock];
+            if (!_dynPipeVariant) {
+                _dynPipeVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
+                                                                        descriptor:_specDesc
+                                                                           options:RDNA4_PSO_OPT_NO_SHADER_OBJ
+                                                                        noFallback:NO error:NULL];
+            }
+            VkPipeline dp = _dynPipeVariant ? [_dynPipeVariant vkPipeline] : VK_NULL_HANDLE;
+            [_lock unlock];
+            return dp;
+        }
+        [_lock lock];
+        if (!_slVariant) {
+            _slVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
+                                                               descriptor:_specDesc
+                                                                  options:(RDNA4_PSO_OPT_SAMPLE_LOC | RDNA4_PSO_OPT_NO_SHADER_OBJ)
+                                                               noFallback:NO error:NULL];
+        }
+        VkPipeline slPipe = _slVariant ? [_slVariant vkPipeline] : VK_NULL_HANDLE;
+        [_lock unlock];
+        return slPipe != VK_NULL_HANDLE ? slPipe : [self rdna4VkPipelineForDynamicRendering:YES sampleLocations:NO];
     }
-    VkPipeline slPipe = _slVariant ? [_slVariant vkPipeline] : VK_NULL_HANDLE;
+    /* Legacy VkRenderPass (dynRender == NO): never bind a dynamic-rendering VkPipeline or
+     * return VK_NULL_HANDLE from a shader-object PSO; lazily build a legacy VkRenderPass variant. */
+    if (!needSL) {
+        if (!_useDynamicRendering && !_useShaderObj) {
+            return [self vkPipeline];
+        }
+        [_lock lock];
+        if (!_legacyRpVariant) {
+            _legacyRpVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
+                                                                     descriptor:_specDesc
+                                                                        options:RDNA4_PSO_OPT_LEGACY_RP
+                                                                     noFallback:NO error:NULL];
+        }
+        VkPipeline lp = _legacyRpVariant ? [_legacyRpVariant vkPipeline] : VK_NULL_HANDLE;
+        [_lock unlock];
+        return lp;
+    }
+    [_lock lock];
+    if (!_legacyRpSlVariant) {
+        _legacyRpSlVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
+                                                                   descriptor:_specDesc
+                                                                      options:(RDNA4_PSO_OPT_LEGACY_RP | RDNA4_PSO_OPT_SAMPLE_LOC)
+                                                                   noFallback:NO error:NULL];
+    }
+    VkPipeline lslPipe = _legacyRpSlVariant ? [_legacyRpSlVariant vkPipeline] : VK_NULL_HANDLE;
     [_lock unlock];
-    return slPipe != VK_NULL_HANDLE ? slPipe : [self vkPipeline];
+    return lslPipe != VK_NULL_HANDLE ? lslPipe : [self rdna4VkPipelineForDynamicRendering:NO sampleLocations:NO];
+}
+- (VkPipeline)vkPipelineForSampleLocations:(BOOL)wantSampleLoc {
+    return [self rdna4VkPipelineForDynamicRendering:_useDynamicRendering sampleLocations:wantSampleLoc];
 }
 - (VkPipelineLayout)vkLayout { return _pl ?: _fast.layout; }
 - (VkPipelineLayout)layout { return _pl ?: _fast.layout; }

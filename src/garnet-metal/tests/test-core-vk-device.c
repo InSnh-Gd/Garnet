@@ -50,22 +50,72 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     assert(mv.last_cm_maint1_enabled == 1u && mv.last_bf16_dot_enabled == 1u);
     assert(dev.async_compute_on && dev.compute_qfi != dev.gfx_qfi);
     assert(dev.bar.full_bar && dev.bar.vram_surf_cap == (2048ull << 20));
+    /* Default-ON non-WS paths: HIC (Full-BAR), DescBuf, ShaderObj, full EDS3 + VUID-086xx procs. */
+    assert(!dev.is_ws);
+    assert(dev.feats.host_image_copy);
+    assert(dev.feats.descriptor_buffer);
+    assert(dev.feats.shader_object);
+    assert(dev.feats.extended_dynamic_state3);
+    assert(dev.feats.eds3_sample_locations_enable);
+    assert(dev.feats.depth_bounds);
+    assert(dev.cmd_set_depth_bounds_test_enable != NULL);
+    assert(dev.cmd_set_line_width != NULL);
+    assert(dev.cmd_set_sample_locations_enable != NULL);
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));
 
     /* WindowServer M4EX06: vulkan14_paths == 0, cooperative_matrix & swmmac disabled,
-     * and keeps Mesa's default GarnetDriver route (never forced onto GarnetAccelerator). */
+     * HIC / DescBuf / ShaderObj / full-EDS3 strictly OFF even if env overrides are set,
+     * while preserving legacy EDS3 polygon-mode & depth-clamp and Mesa's GarnetDriver route. */
+    mock_vk_set_env(&mv, "GARNET_HIC", "1");
+    mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
+    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "1");
     g_last_service_class = NULL;
     g_service_class_calls = 0u;
     gm_vk_device_t ws;
     assert(gm_vk_device_open(&ws, &vk, &plat, true) == VK_SUCCESS);
+    assert(ws.is_ws);
     assert(g_service_class_calls == 0u && g_last_service_class == NULL);
     assert(ws.vulkan14_paths == 0u);
     assert(!ws.feats.cooperative_matrix && !ws.feats.cooperative_matrix_maintenance1 && !ws.feats.garnet_swmmac);
     assert(!ws.feats.shader_bfloat16 && !ws.feats.shader_bfloat16_dot_product);
     assert(mv.last_cm_maint1_enabled == 0u && mv.last_bf16_dot_enabled == 0u);
     assert(!ws.feats.mesh_shader && !ws.feats.accel_struct);
+    assert(!ws.feats.host_image_copy);
+    assert(!ws.feats.descriptor_buffer);
+    assert(!ws.feats.shader_object);
+    assert(!ws.feats.extended_dynamic_state3);
+    assert(!ws.feats.eds3_sample_locations_enable);
+    assert(ws.feats.eds3_polygon_mode && ws.feats.eds3_depth_clamp_enable);
     gm_vk_device_close(&ws);
+    assert(mock_vk_assert_no_leaks(&mv));
+
+    /* Small-BAR non-WS host must fail closed on HIC even with default/explicit env. */
+    mv.bar0_bytes = 256ull << 20;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.bar.full_bar && !dev.feats.host_image_copy);
+    gm_vk_device_close(&dev);
+    mv.bar0_bytes = 16ull << 30;
+    assert(mock_vk_assert_no_leaks(&mv));
+
+    /* Explicit =0 / GARNET_NO_HIC=1 kill-switches disable HIC, DescBuf, ShaderObj, full EDS3. */
+    mock_vk_set_env(&mv, "GARNET_HIC", "0");
+    mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "0");
+    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "0");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.feats.host_image_copy);
+    assert(!dev.feats.descriptor_buffer);
+    assert(!dev.feats.shader_object);
+    assert(!dev.feats.extended_dynamic_state3);
+    assert(dev.feats.eds3_polygon_mode && dev.feats.eds3_depth_clamp_enable);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+
+    mock_vk_set_env(&mv, "GARNET_HIC", "1");
+    mock_vk_set_env(&mv, "GARNET_NO_HIC", "1");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.feats.host_image_copy);
+    gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));
 
     /* Small-BAR fails closed to 512 MiB cap and refuses shared_vram_opt_in. */
@@ -433,6 +483,77 @@ static void test_bar0_sample_resolution_prefers_rebar_property(void) {
     assert(!gm_vk_resolve_bar0_samples(NULL, 0u, &bar0, &vram));
 }
 
+static void test_hic_host_write_gl2_sync_tracking(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.host_image_copy && dev.feats.synchronization2);
+
+    VkCommandBuffer gfx_cb1 = (VkCommandBuffer)(uintptr_t)0xC001u;
+    VkCommandBuffer gfx_cb2 = (VkCommandBuffer)(uintptr_t)0xC002u;
+    VkCommandBuffer cmp_cb1 = (VkCommandBuffer)(uintptr_t)0xC003u;
+    uint64_t gen = 0ull;
+
+    /* 1. Fast path: zero barriers when no HIC host writes have occurred. */
+    assert(!gm_vk_cmd_sync_hic_host_writes(&dev, gfx_cb1, false, &gen));
+    assert(gen == 0ull && mv.barrier2_calls == 0u && mv.barrier_calls == 0u);
+
+    /* 2. Note HIC BAR0 host write -> graphics CB1 emits global HOST|TRANSFER -> ALL_COMMANDS barrier2. */
+    assert(gm_vk_note_hic_host_write(&dev) == 1ull);
+    assert(gm_vk_cmd_sync_hic_host_writes(&dev, gfx_cb1, false, &gen));
+    assert(gen == 1ull && mv.barrier2_calls == 1u && mv.last_barrier2_mem_count == 1u);
+    assert((mv.last_barrier2_src_stage & (VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT)) ==
+           (VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT));
+    assert((mv.last_barrier2_src_access & (VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT)) ==
+           (VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT));
+    assert(mv.last_barrier2_dst_stage == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+
+    /* 3. Before CB1 completes on GPU, concurrent graphics CB2 MUST still emit its own barrier! */
+    uint64_t gen2 = 0ull;
+    assert(gm_vk_cmd_sync_hic_host_writes(&dev, gfx_cb2, false, &gen2));
+    assert(gen2 == 1ull && mv.barrier2_calls == 2u);
+
+    /* 4. Compute queue CB emits strictly compute/transfer-legal stages and tracks completion independently. */
+    uint64_t cmp_gen = 0ull;
+    assert(gm_vk_cmd_sync_hic_host_writes(&dev, cmp_cb1, true, &cmp_gen));
+    assert(cmp_gen == 1ull && mv.barrier2_calls == 3u);
+    assert(mv.last_barrier2_dst_stage == (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT));
+
+    /* Completing compute sync MUST NOT suppress graphics queue sync (per-queue L0 isolation). */
+    gm_vk_complete_hic_host_sync(&dev, true, cmp_gen);
+    assert(!gm_vk_cmd_sync_hic_host_writes(&dev, cmp_cb1, true, &cmp_gen));
+    assert(mv.barrier2_calls == 3u);
+    assert(gm_vk_cmd_sync_hic_host_writes(&dev, gfx_cb2, false, &gen2));
+    assert(mv.barrier2_calls == 4u);
+
+    /* Completing graphics sync suppresses redundant graphics barriers until next HIC host write. */
+    gm_vk_complete_hic_host_sync(&dev, false, gen);
+    assert(!gm_vk_cmd_sync_hic_host_writes(&dev, gfx_cb2, false, &gen2));
+    assert(mv.barrier2_calls == 4u);
+
+    /* 5. Subsequent HIC write + fallback to vkCmdPipelineBarrier when sync2 proc is absent. */
+    assert(gm_vk_note_hic_host_write(&dev) == 2ull);
+    PFN_vkCmdPipelineBarrier2 saved_b2 = dev.vk.cmd_pipeline_barrier2;
+    dev.vk.cmd_pipeline_barrier2 = NULL;
+    assert(gm_vk_cmd_sync_hic_host_writes(&dev, gfx_cb1, false, &gen));
+    assert(gen == 2ull && mv.barrier_calls == 1u);
+    assert(mv.last_barrier_dst_stage == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    assert(gm_vk_cmd_sync_hic_host_writes(&dev, cmp_cb1, true, &cmp_gen));
+    assert(cmp_gen == 2ull && mv.barrier_calls == 2u);
+    assert(mv.last_barrier_dst_stage == (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT));
+    dev.vk.cmd_pipeline_barrier2 = saved_b2;
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_feature_negotiation_and_ws_isolation();
     test_pipecache_seatbelt_fsync_and_quarantine();
@@ -440,6 +561,7 @@ int main(void) {
     test_v021_features_subgroups_and_multiheap_vram();
     test_restored_extensions_and_spec_dependencies();
     test_bar0_sample_resolution_prefers_rebar_property();
+    test_hic_host_write_gl2_sync_tracking();
     puts("PASS test-core-vk-device");
     return 0;
 }

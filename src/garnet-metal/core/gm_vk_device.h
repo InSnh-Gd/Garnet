@@ -105,6 +105,8 @@ typedef struct {
     bool extended_dynamic_state3;
     bool eds3_polygon_mode;
     bool eds3_depth_clamp_enable;
+    bool eds3_sample_locations_enable;
+    bool depth_bounds;
     bool fragment_shader_barycentric;
     bool draw_indirect_count;
     bool sampler_filter_minmax;
@@ -236,6 +238,16 @@ typedef struct {
     gm_bar_policy_t      bar;
     gm_t1_telemetry_t    t1;
 
+    /* Additional dynamic-state procs required for full VUID-vkCmdDraw-None-086xx coverage. */
+    PFN_vkCmdSetDepthBoundsTestEnable    cmd_set_depth_bounds_test_enable;
+    PFN_vkCmdSetLineWidth                cmd_set_line_width;
+    PFN_vkCmdSetSampleLocationsEnableEXT cmd_set_sample_locations_enable;
+
+    /* Device-level BAR0 host-image-copy write generation & per-queue GPU sync completion
+     * (index 0 = graphics queue, index 1 = compute queue). */
+    _Atomic uint64_t     hic_host_write_gen;
+    _Atomic uint64_t     hic_host_synced_gen[2];
+
     /* Device-lost quarantine latch (Rank infinity: atomic only). */
     _Atomic int          submit_fault; /* VkResult stored as int */
 
@@ -308,6 +320,19 @@ int gm_vk_find_mem_type(const VkPhysicalDeviceMemoryProperties *mp,
                         VkMemoryPropertyFlags required,
                         VkMemoryPropertyFlags preferred,
                         VkMemoryPropertyFlags avoid);
+
+/* Host-image-copy BAR0 host-write -> GPU GL2/VMEM coherency helpers. */
+uint64_t gm_vk_note_hic_host_write(gm_vk_device_t *d);
+bool gm_vk_cmd_emit_hic_gl2_barrier(const gm_vk_device_t *d,
+                                    VkCommandBuffer cmd,
+                                    bool is_compute_queue);
+bool gm_vk_cmd_sync_hic_host_writes(gm_vk_device_t *d,
+                                    VkCommandBuffer cmd,
+                                    bool is_compute_queue,
+                                    uint64_t *out_synced_gen);
+void gm_vk_complete_hic_host_sync(gm_vk_device_t *d,
+                                  bool is_compute_queue,
+                                  uint64_t synced_gen);
 
 #ifdef __cplusplus
 }

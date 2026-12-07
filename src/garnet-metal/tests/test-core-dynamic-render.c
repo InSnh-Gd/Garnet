@@ -384,8 +384,40 @@ static void test_unified_layout_host_write_and_vertex_stage_sync(void) {
     assert((b2.dstStageMask & VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT) != 0ull);
 }
 
+static void test_default_on_non_ws_and_ws_isolation(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* Unset env, non-WindowServer: dynamic rendering (+ local read) enabled by default. */
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.dynamic_rendering);
+    assert(dev.feats.dynamic_rendering_local_read);
+    assert(gm_dr_is_enabled(&dev));
+    assert(gm_dr_local_read_enabled(&dev));
+    gm_vk_device_close(&dev);
+
+    /* WindowServer MUST remain isolated even if GARNET_DYNAMIC_RENDERING=1 is forced. */
+    mock_vk_set_env(&mv, "GARNET_DYNAMIC_RENDERING", "1");
+    gm_vk_device_t wsdev;
+    assert(gm_vk_device_open(&wsdev, &vk, &plat, true) == VK_SUCCESS);
+    assert(!wsdev.feats.dynamic_rendering);
+    assert(!wsdev.feats.dynamic_rendering_local_read);
+    assert(!gm_dr_is_enabled(&wsdev));
+    assert(!gm_dr_local_read_enabled(&wsdev));
+    gm_vk_device_close(&wsdev);
+
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_dynamic_rendering_translation_and_msaa();
+    test_default_on_non_ws_and_ws_isolation();
     test_kill_switch_and_unified_layout_state_machine();
     test_local_read_remapping_and_validation();
     test_memoryless_planning();

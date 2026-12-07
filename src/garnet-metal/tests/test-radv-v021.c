@@ -69,13 +69,43 @@ static void test_hic_eligibility_and_thresholds(void) {
     assert(garnet_radv_v021_hic_enabled(1, 0, NULL) == 0);
     assert(garnet_radv_v021_hic_enabled(0, 1, NULL) == 0);
 
-    // Combined opt-in GARNET_HIC=1 and kill-switch GARNET_NO_HIC=1 gate
-    assert(garnet_radv_v021_hic_env_enabled(1, 1, NULL, NULL) == 0);
+    // Default-ON HIC env gate (GARNET_HIC=0 or GARNET_NO_HIC=1 disables) + strict WS exclusion
+    assert(garnet_radv_v021_hic_env_enabled(1, 1, NULL, NULL) == 1);
     assert(garnet_radv_v021_hic_env_enabled(1, 1, "0", "1") == 1);
     assert(garnet_radv_v021_hic_env_enabled(1, 1, NULL, "1") == 1);
     assert(garnet_radv_v021_hic_env_enabled(1, 1, NULL, "0") == 0);
     assert(garnet_radv_v021_hic_env_enabled(1, 1, "1", "1") == 0);
+    assert(garnet_radv_v021_hic_env_enabled(1, 1, "1", NULL) == 0);
+    assert(garnet_radv_v021_hic_env_enabled(1, 0, NULL, NULL) == 0);
     assert(garnet_radv_v021_hic_env_enabled(1, 0, NULL, "1") == 0);
+    assert(garnet_radv_v021_hic_runtime_allowed(0, 1, 1, NULL, NULL) == 1);
+    assert(garnet_radv_v021_hic_runtime_allowed(1, 1, 1, NULL, NULL) == 0);
+    assert(garnet_radv_v021_hic_runtime_allowed(1, 1, 1, NULL, "1") == 0);
+    assert(garnet_radv_v021_hic_runtime_allowed(0, 1, 1, NULL, "0") == 0);
+    assert(garnet_radv_v021_hic_runtime_allowed(0, 1, 1, "1", NULL) == 0);
+
+    // Default-ON non-WS SDMA blit gate (disabled for WS, !asyncTransferOn, or 0/off/false)
+    assert(garnet_radv_v021_sdma_blit_enabled(0, 1, NULL) == 1);
+    assert(garnet_radv_v021_sdma_blit_enabled(0, 1, "") == 1);
+    assert(garnet_radv_v021_sdma_blit_enabled(0, 1, "1") == 1);
+    assert(garnet_radv_v021_sdma_blit_enabled(0, 1, "0") == 0);
+    assert(garnet_radv_v021_sdma_blit_enabled(0, 1, "off") == 0);
+    assert(garnet_radv_v021_sdma_blit_enabled(0, 1, "OFF") == 0);
+    assert(garnet_radv_v021_sdma_blit_enabled(0, 1, "false") == 0);
+    assert(garnet_radv_v021_sdma_blit_enabled(0, 1, "FALSE") == 0);
+    assert(garnet_radv_v021_sdma_blit_enabled(1, 1, NULL) == 0);
+    assert(garnet_radv_v021_sdma_blit_enabled(1, 1, "1") == 0);
+    assert(garnet_radv_v021_sdma_blit_enabled(0, 0, NULL) == 0);
+    assert(garnet_radv_v021_sdma_blit_enabled(0, 0, "1") == 0);
+
+    // Default-ON non-WS RT curves gate (disabled for WS, !allow_rt, or GARNET_RT_CURVES=0)
+    assert(garnet_radv_v021_rt_curves_enabled(0, 1, NULL) == 1);
+    assert(garnet_radv_v021_rt_curves_enabled(0, 1, "") == 1);
+    assert(garnet_radv_v021_rt_curves_enabled(0, 1, "1") == 1);
+    assert(garnet_radv_v021_rt_curves_enabled(0, 1, "0") == 0);
+    assert(garnet_radv_v021_rt_curves_enabled(1, 1, NULL) == 0);
+    assert(garnet_radv_v021_rt_curves_enabled(1, 1, "1") == 0);
+    assert(garnet_radv_v021_rt_curves_enabled(0, 0, NULL) == 0);
 
     // HIC layout transition vs direct-copy vs fail-closed fallback dispatch
     VkImageLayout targetLay = VK_IMAGE_LAYOUT_UNDEFINED;

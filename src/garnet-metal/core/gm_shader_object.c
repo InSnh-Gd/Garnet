@@ -11,35 +11,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static bool gm_so_env_optin(const gm_vk_device_t *vkd) {
+static bool gm_so_env_killed(const gm_vk_device_t *vkd) {
     const char *v = (vkd && vkd->plat.getenv_fn)
                         ? vkd->plat.getenv_fn(vkd->plat.ctx, "GARNET_SHADER_OBJECT")
                         : getenv("GARNET_SHADER_OBJECT");
-    return v && strcmp(v, "1") == 0;
-}
-
-bool gm_so_is_enabled(const gm_vk_device_t *vkd) {
-    if (!vkd || !vkd->ok) return false;
-    if (!vkd->feats.shader_object) return false;
-    if (!vkd->vk.create_shaders || !vkd->vk.destroy_shader || !vkd->vk.cmd_bind_shaders)
-        return false;
-    /* All VUID-vkCmdDraw-None-086xx mandatory dynamic-state procs must be resolved. */
-    if (!vkd->vk.cmd_set_viewport_with_count ||
-        !vkd->vk.cmd_set_scissor_with_count ||
-        !vkd->vk.cmd_set_vertex_input ||
-        !vkd->vk.cmd_set_rasterizer_discard_enable ||
-        !vkd->vk.cmd_set_depth_bias_enable ||
-        !vkd->vk.cmd_set_sample_mask ||
-        !vkd->vk.cmd_set_alpha_to_one_enable ||
-        !vkd->vk.cmd_set_logic_op_enable) {
-        return false;
-    }
-    if (!gm_so_env_optin(vkd)) return false;
-    return true;
+    return v && strcmp(v, "0") == 0;
 }
 
 bool gm_eds3_is_enabled(const gm_vk_device_t *vkd) {
-    if (!vkd || !vkd->ok) return false;
+    if (!vkd || !vkd->ok || vkd->is_ws) return false;
     if (!vkd->feats.extended_dynamic_state3) return false;
     if (!vkd->vk.cmd_set_polygon_mode ||
         !vkd->vk.cmd_set_depth_clamp_enable ||
@@ -51,7 +31,42 @@ bool gm_eds3_is_enabled(const gm_vk_device_t *vkd) {
         !vkd->vk.cmd_set_alpha_to_coverage_enable) {
         return false;
     }
-    if (!gm_so_env_optin(vkd)) return false;
+    if (gm_so_env_killed(vkd)) return false;
+    return true;
+}
+
+bool gm_so_is_enabled(const gm_vk_device_t *vkd) {
+    if (!vkd || !vkd->ok || vkd->is_ws) return false;
+    if (!vkd->feats.shader_object) return false;
+    if (!gm_eds3_is_enabled(vkd)) return false;
+    if (!vkd->vk.create_shaders || !vkd->vk.destroy_shader || !vkd->vk.cmd_bind_shaders)
+        return false;
+    /* All VUID-vkCmdDraw-None-086xx mandatory dynamic-state procs must be resolved. */
+    if (!vkd->vk.cmd_set_viewport_with_count ||
+        !vkd->vk.cmd_set_scissor_with_count ||
+        !vkd->vk.cmd_set_vertex_input ||
+        !vkd->vk.cmd_set_rasterizer_discard_enable ||
+        !vkd->vk.cmd_set_depth_bias_enable ||
+        !vkd->vk.cmd_set_depth_bias ||
+        !vkd->vk.cmd_set_blend_constants ||
+        !vkd->vk.cmd_set_stencil_compare_mask ||
+        !vkd->vk.cmd_set_stencil_write_mask ||
+        !vkd->vk.cmd_set_stencil_reference ||
+        !vkd->vk.cmd_set_cull_mode ||
+        !vkd->vk.cmd_set_front_face ||
+        !vkd->vk.cmd_set_sample_mask ||
+        !vkd->vk.cmd_set_alpha_to_one_enable ||
+        !vkd->vk.cmd_set_logic_op_enable ||
+        !vkd->cmd_set_line_width) {
+        return false;
+    }
+    if (vkd->feats.depth_bounds && !vkd->cmd_set_depth_bounds_test_enable)
+        return false;
+    if (vkd->feats.sample_locations &&
+        (!vkd->feats.eds3_sample_locations_enable || !vkd->cmd_set_sample_locations_enable)) {
+        return false;
+    }
+    if (gm_so_env_killed(vkd)) return false;
     return true;
 }
 
@@ -938,7 +953,16 @@ bool gm_so_cmd_emit_mandatory_state_ex(const gm_vk_device_t *vkd,
         return false;
     vkd->vk.cmd_set_rasterizer_discard_enable(cmd, rasterizer_discard ? VK_TRUE : VK_FALSE);
     vkd->vk.cmd_set_depth_bias_enable(cmd, depth_bias_enable ? VK_TRUE : VK_FALSE);
+    if (vkd->cmd_set_depth_bounds_test_enable) {
+        vkd->cmd_set_depth_bounds_test_enable(cmd, VK_FALSE);
+    }
+    if (vkd->cmd_set_line_width) {
+        vkd->cmd_set_line_width(cmd, 1.0f);
+    }
     vkd->vk.cmd_set_sample_mask(cmd, smp, &sm);
+    if (vkd->feats.sample_locations && vkd->cmd_set_sample_locations_enable) {
+        vkd->cmd_set_sample_locations_enable(cmd, VK_FALSE);
+    }
     vkd->vk.cmd_set_alpha_to_one_enable(cmd, alpha_to_one ? VK_TRUE : VK_FALSE);
     vkd->vk.cmd_set_logic_op_enable(cmd, logic_op_enable ? VK_TRUE : VK_FALSE);
     return true;

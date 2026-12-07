@@ -1086,6 +1086,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     VkImageLayout _layout;
     BOOL _writtenDirty;
     _Atomic bool _gpuDirty;
+    _Atomic bool _hicHostDirty;
     RDNA4Mem _mem;
     IOSurfaceRef _ios;
     uint32_t _iosId;

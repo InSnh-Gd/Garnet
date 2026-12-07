@@ -6,11 +6,11 @@
  */
 #include "gm_desc_buffer.h"
 
-static bool gm_db_env_optin(const gm_vk_device_t *vkd) {
+static bool gm_db_env_killed(const gm_vk_device_t *vkd) {
     const char *v = (vkd && vkd->plat.getenv_fn)
                         ? vkd->plat.getenv_fn(vkd->plat.ctx, "GARNET_DESC_BUFFER")
                         : getenv("GARNET_DESC_BUFFER");
-    return v && strcmp(v, "1") == 0;
+    return v && strcmp(v, "0") == 0;
 }
 
 static VkDeviceSize gm_db_align_up(VkDeviceSize v, VkDeviceSize align) {
@@ -23,7 +23,7 @@ static VkDeviceSize gm_db_align_up(VkDeviceSize v, VkDeviceSize align) {
 }
 
 bool gm_db_is_enabled(const gm_vk_device_t *vkd) {
-    if (!vkd || !vkd->ok) return false;
+    if (!vkd || !vkd->ok || vkd->is_ws) return false;
     if (!vkd->feats.descriptor_buffer || !vkd->feats.buffer_device_address) return false;
     if (!vkd->vk.create_buffer || !vkd->vk.destroy_buffer ||
         !vkd->vk.allocate_memory || !vkd->vk.free_memory ||
@@ -35,7 +35,7 @@ bool gm_db_is_enabled(const gm_vk_device_t *vkd) {
         !vkd->vk.cmd_set_descriptor_buffer_offsets) {
         return false;
     }
-    if (!gm_db_env_optin(vkd)) return false;
+    if (gm_db_env_killed(vkd)) return false;
     return true;
 }
 
@@ -298,6 +298,15 @@ static bool gm_db_ring_alloc_locked(gm_db_ring_t *r,
         offset = aligned_head;
         next_head = aligned_head + aligned_sz;
         if (next_head == r->capacity) next_head = 0u;
+    } else if (r->in_use == 0u) {
+        /* Empty ring: wrap cleanly to offset 0 with zero tail-padding waste. */
+        r->head = 0u;
+        r->tail = 0u;
+        consumed = aligned_sz;
+        offset = 0u;
+        next_head = aligned_sz;
+        if (next_head == r->capacity) next_head = 0u;
+        r->wrap_count++;
     } else {
         /* Wraparound to offset 0; guard against overlapping tail / live GPU descriptors. */
         const VkDeviceSize pad = r->capacity - r->head;
@@ -318,6 +327,7 @@ static bool gm_db_ring_alloc_locked(gm_db_ring_t *r,
 
     r->head = next_head;
     r->in_use += consumed;
+    r->total_allocated += consumed;
     r->frame_bytes_accum += consumed;
     r->alloc_count++;
 
@@ -433,39 +443,215 @@ bool gm_db_alloc_combined_slice(gm_desc_buf_mgr_t *mgr,
     return ok;
 }
 
-static bool gm_db_ring_push_mark_locked(gm_db_ring_t *r, uint64_t serial) {
-    if (r->mark_count >= GM_DB_MAX_FRAMES_IN_FLIGHT) {
-        /* Coalesce into the newest mark so frame_bytes_accum is never leaked across ring reclaim. */
-        uint32_t last_idx = (r->mark_head + r->mark_count - 1u) % GM_DB_MAX_FRAMES_IN_FLIGHT;
-        if (serial > r->marks[last_idx].serial)
-            r->marks[last_idx].serial = serial;
-        r->marks[last_idx].bytes_used += r->frame_bytes_accum;
-        r->frame_bytes_accum = 0u;
-        return true;
+static uint64_t gm_db_min_pin_locked(const gm_desc_buf_mgr_t *mgr, bool is_smp) {
+    uint64_t min_pin = UINT64_MAX;
+    for (uint32_t i = 0u; i < GM_DB_MAX_ACTIVE_RECORDERS; ++i) {
+        if (!mgr->recorders[i].active) continue;
+        uint64_t p = is_smp ? mgr->recorders[i].smp_pin : mgr->recorders[i].res_pin;
+        if (p < min_pin) min_pin = p;
     }
+    if (mgr->overflow_recorder_count > 0u) {
+        uint64_t p = is_smp ? mgr->overflow_smp_pin : mgr->overflow_res_pin;
+        if (p < min_pin) min_pin = p;
+    }
+    return min_pin;
+}
+
+static void gm_db_ring_advance_reclaim_locked(gm_db_ring_t *r, uint64_t min_pin) {
+    uint64_t target = r->completed_pos;
+    if (min_pin < target) {
+        if (r->completed_pos > r->total_reclaimed) {
+            r->recorder_pin_stalls++;
+        }
+        target = min_pin;
+    }
+    if (target > r->total_allocated) target = r->total_allocated;
+    if (target <= r->total_reclaimed) return;
+
+    const uint64_t freed = target - r->total_reclaimed;
+    r->total_reclaimed = target;
+    if (r->capacity > 0u) {
+        r->tail = (r->tail + (VkDeviceSize)(freed % r->capacity)) % r->capacity;
+    }
+    r->in_use = (VkDeviceSize)(r->total_allocated - r->total_reclaimed);
+}
+
+static bool gm_db_ring_push_mark_locked(gm_db_ring_t *r,
+                                        uint64_t serial,
+                                        bool has_pin,
+                                        uint64_t pin_pos) {
+    if (has_pin) {
+        /* If an earlier-committed CB already retired past this recorder's start pin
+         * while this recorder was still open, clamp completed_pos back to pin_pos and
+         * raise the serial on any in-flight marks past pin_pos so this CB's slices
+         * remain live until submit_serial completes. */
+        if (pin_pos < r->completed_pos) {
+            r->completed_pos = pin_pos;
+        }
+        for (uint32_t i = 0u; i < r->mark_count; ++i) {
+            uint32_t idx = (r->mark_head + i) % GM_DB_MAX_FRAMES_IN_FLIGHT;
+            if (r->marks[idx].end_pos > pin_pos && serial > r->marks[idx].serial) {
+                r->marks[idx].serial = serial;
+            }
+        }
+    }
+
+    const uint64_t end_pos = r->total_allocated;
+    r->frame_bytes_accum = 0u;
+
+    if (r->mark_count > 0u) {
+        uint32_t last_idx = (r->mark_head + r->mark_count - 1u) % GM_DB_MAX_FRAMES_IN_FLIGHT;
+        if (r->marks[last_idx].end_pos == end_pos && r->marks[last_idx].serial >= serial) {
+            return true;
+        }
+        if (r->mark_count >= GM_DB_MAX_FRAMES_IN_FLIGHT) {
+            if (serial > r->marks[last_idx].serial) {
+                r->marks[last_idx].serial = serial;
+            }
+            if (end_pos > r->marks[last_idx].end_pos) {
+                r->marks[last_idx].end_pos = end_pos;
+            }
+            return true;
+        }
+    }
+
     uint32_t idx = (r->mark_head + r->mark_count) % GM_DB_MAX_FRAMES_IN_FLIGHT;
     r->marks[idx].serial = serial;
-    r->marks[idx].bytes_used = r->frame_bytes_accum;
-    r->frame_bytes_accum = 0u;
+    r->marks[idx].end_pos = end_pos;
     r->mark_count++;
     return true;
 }
 
-static void gm_db_ring_reclaim_locked(gm_db_ring_t *r, uint64_t completed_serial) {
+static void gm_db_ring_reclaim_locked(gm_db_ring_t *r,
+                                      uint64_t completed_serial,
+                                      uint64_t min_pin) {
     while (r->mark_count > 0u) {
         gm_db_frame_mark_t *m = &r->marks[r->mark_head];
         if (m->serial > completed_serial) break;
-        if (r->capacity > 0u) {
-            r->tail = (r->tail + m->bytes_used) % r->capacity;
-        }
-        if (m->bytes_used <= r->in_use) {
-            r->in_use -= m->bytes_used;
-        } else {
-            r->in_use = 0u;
+        if (m->end_pos > r->completed_pos) {
+            r->completed_pos = m->end_pos;
         }
         r->mark_head = (r->mark_head + 1u) % GM_DB_MAX_FRAMES_IN_FLIGHT;
         r->mark_count--;
     }
+    gm_db_ring_advance_reclaim_locked(r, min_pin);
+}
+
+static bool gm_db_pop_recorder_locked(gm_desc_buf_mgr_t *mgr,
+                                      uint64_t recorder_id,
+                                      uint64_t *out_res_pin,
+                                      uint64_t *out_smp_pin) {
+    if (recorder_id == 0ull) return false;
+    for (uint32_t i = 0u; i < GM_DB_MAX_ACTIVE_RECORDERS; ++i) {
+        if (mgr->recorders[i].active && mgr->recorders[i].id == recorder_id) {
+            if (out_res_pin) *out_res_pin = mgr->recorders[i].res_pin;
+            if (out_smp_pin) *out_smp_pin = mgr->recorders[i].smp_pin;
+            mgr->recorders[i].active = false;
+            mgr->recorders[i].id = 0ull;
+            if (mgr->active_recorder_count > 0u) mgr->active_recorder_count--;
+            return true;
+        }
+    }
+    if (mgr->overflow_recorder_count > 0u) {
+        if (out_res_pin) *out_res_pin = mgr->overflow_res_pin;
+        if (out_smp_pin) *out_smp_pin = mgr->overflow_smp_pin;
+        mgr->overflow_recorder_count--;
+        if (mgr->overflow_recorder_count == 0u) {
+            mgr->overflow_res_pin = 0ull;
+            mgr->overflow_smp_pin = 0ull;
+        }
+        return true;
+    }
+    return false;
+}
+
+uint64_t gm_db_begin_recording(gm_desc_buf_mgr_t *mgr) {
+    if (!mgr) return 0ull;
+    gm_mutex_lock(&mgr->mu);
+    if (mgr->mode != GM_DB_MODE_DESCRIPTOR_BUFFER) {
+        gm_mutex_unlock(&mgr->mu);
+        return 0ull;
+    }
+    uint64_t id = ++mgr->next_recorder_id;
+    if (id == 0ull) id = ++mgr->next_recorder_id;
+
+    bool placed = false;
+    for (uint32_t i = 0u; i < GM_DB_MAX_ACTIVE_RECORDERS; ++i) {
+        if (!mgr->recorders[i].active) {
+            mgr->recorders[i].id = id;
+            mgr->recorders[i].res_pin = mgr->res_ring.total_allocated;
+            mgr->recorders[i].smp_pin = mgr->smp_ring.total_allocated;
+            mgr->recorders[i].active = true;
+            mgr->active_recorder_count++;
+            placed = true;
+            break;
+        }
+    }
+    if (!placed) {
+        if (mgr->overflow_recorder_count == 0u) {
+            mgr->overflow_res_pin = mgr->res_ring.total_allocated;
+            mgr->overflow_smp_pin = mgr->smp_ring.total_allocated;
+        } else {
+            if (mgr->res_ring.total_allocated < mgr->overflow_res_pin)
+                mgr->overflow_res_pin = mgr->res_ring.total_allocated;
+            if (mgr->smp_ring.total_allocated < mgr->overflow_smp_pin)
+                mgr->overflow_smp_pin = mgr->smp_ring.total_allocated;
+        }
+        mgr->overflow_recorder_count++;
+    }
+    gm_mutex_unlock(&mgr->mu);
+    return id;
+}
+
+bool gm_db_commit_recording(gm_desc_buf_mgr_t *mgr, uint64_t recorder_id, uint64_t submit_serial) {
+    if (!mgr) return false;
+    gm_mutex_lock(&mgr->mu);
+    if (mgr->mode != GM_DB_MODE_DESCRIPTOR_BUFFER) {
+        gm_mutex_unlock(&mgr->mu);
+        return true;
+    }
+    uint64_t res_pin = 0ull, smp_pin = 0ull;
+    const bool has_pin = gm_db_pop_recorder_locked(mgr, recorder_id, &res_pin, &smp_pin);
+    (void)gm_db_ring_push_mark_locked(&mgr->res_ring, submit_serial, has_pin, res_pin);
+    (void)gm_db_ring_push_mark_locked(&mgr->smp_ring, submit_serial, has_pin, smp_pin);
+    /* Advance reclaim for any already-completed prefix that was previously held only by this recorder. */
+    gm_db_ring_advance_reclaim_locked(&mgr->res_ring, gm_db_min_pin_locked(mgr, false));
+    gm_db_ring_advance_reclaim_locked(&mgr->smp_ring, gm_db_min_pin_locked(mgr, true));
+    gm_mutex_unlock(&mgr->mu);
+    return true;
+}
+
+static void gm_db_ring_on_abort_locked(gm_db_ring_t *r, bool no_active_recorders, uint64_t min_pin) {
+    if (no_active_recorders) {
+        if (r->mark_count == 0u) {
+            /* No GPU marks in flight and no active recorders: abandoned slices can be reclaimed now. */
+            if (r->total_allocated > r->completed_pos) {
+                r->completed_pos = r->total_allocated;
+            }
+            r->frame_bytes_accum = 0u;
+        } else {
+            /* Fold abandoned post-mark slices into the tail in-flight mark so they reclaim on its retirement. */
+            uint32_t last_idx = (r->mark_head + r->mark_count - 1u) % GM_DB_MAX_FRAMES_IN_FLIGHT;
+            if (r->total_allocated > r->marks[last_idx].end_pos) {
+                r->marks[last_idx].end_pos = r->total_allocated;
+            }
+            r->frame_bytes_accum = 0u;
+        }
+    }
+    gm_db_ring_advance_reclaim_locked(r, min_pin);
+}
+
+void gm_db_abort_recording(gm_desc_buf_mgr_t *mgr, uint64_t recorder_id) {
+    if (!mgr || recorder_id == 0ull) return;
+    gm_mutex_lock(&mgr->mu);
+    if (mgr->mode == GM_DB_MODE_DESCRIPTOR_BUFFER) {
+        (void)gm_db_pop_recorder_locked(mgr, recorder_id, NULL, NULL);
+        const bool none_active =
+            (mgr->active_recorder_count == 0u && mgr->overflow_recorder_count == 0u);
+        gm_db_ring_on_abort_locked(&mgr->res_ring, none_active, gm_db_min_pin_locked(mgr, false));
+        gm_db_ring_on_abort_locked(&mgr->smp_ring, none_active, gm_db_min_pin_locked(mgr, true));
+    }
+    gm_mutex_unlock(&mgr->mu);
 }
 
 bool gm_db_end_frame(gm_desc_buf_mgr_t *mgr, uint64_t submit_serial) {
@@ -475,8 +661,8 @@ bool gm_db_end_frame(gm_desc_buf_mgr_t *mgr, uint64_t submit_serial) {
         gm_mutex_unlock(&mgr->mu);
         return true;
     }
-    (void)gm_db_ring_push_mark_locked(&mgr->res_ring, submit_serial);
-    (void)gm_db_ring_push_mark_locked(&mgr->smp_ring, submit_serial);
+    (void)gm_db_ring_push_mark_locked(&mgr->res_ring, submit_serial, false, 0ull);
+    (void)gm_db_ring_push_mark_locked(&mgr->smp_ring, submit_serial, false, 0ull);
     gm_mutex_unlock(&mgr->mu);
     return true;
 }
@@ -485,8 +671,8 @@ void gm_db_reclaim(gm_desc_buf_mgr_t *mgr, uint64_t completed_serial) {
     if (!mgr) return;
     gm_mutex_lock(&mgr->mu);
     if (mgr->mode == GM_DB_MODE_DESCRIPTOR_BUFFER) {
-        gm_db_ring_reclaim_locked(&mgr->res_ring, completed_serial);
-        gm_db_ring_reclaim_locked(&mgr->smp_ring, completed_serial);
+        gm_db_ring_reclaim_locked(&mgr->res_ring, completed_serial, gm_db_min_pin_locked(mgr, false));
+        gm_db_ring_reclaim_locked(&mgr->smp_ring, completed_serial, gm_db_min_pin_locked(mgr, true));
     }
     gm_mutex_unlock(&mgr->mu);
 }

@@ -21,11 +21,10 @@ static bool gm_dr_env_eq1(const gm_vk_device_t *vkd, const char *key) {
 }
 
 bool gm_dr_is_enabled(const gm_vk_device_t *vkd) {
-    if (!vkd || !vkd->ok) return false;
+    if (!vkd || !vkd->ok || vkd->is_ws) return false;
     if (!vkd->feats.dynamic_rendering) return false;
     if (!vkd->vk.cmd_begin_rendering || !vkd->vk.cmd_end_rendering) return false;
-    if (!gm_dr_env_eq1(vkd, "GARNET_DYNAMIC_RENDERING") ||
-        gm_dr_env_disabled(vkd, "GARNET_DYNAMIC_RENDERING")) return false;
+    if (gm_dr_env_disabled(vkd, "GARNET_DYNAMIC_RENDERING")) return false;
     return true;
 }
 
