@@ -1433,6 +1433,11 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
     }
     RDNA4_LK_SCOPE;
     rdna4x_linkage_compute(d);
+    NSError *lkErr = rdna4_lk_error(fn);
+    if (lkErr) {
+        if (err) *err = lkErr;
+        return nil;
+    }
     if (!((NSUInteger)options & RDNA4_PIPELINE_OPT_FAIL_ON_ARCHIVE_MISS)) {
         const uint64_t computeDeadline = rdna4_is_ws() ? (rdna4_now() + UINT64_C(2000000000)) : UINT64_MAX;
         NSError *xlErr = nil;

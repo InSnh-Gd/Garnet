@@ -493,6 +493,10 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
     if (preloaded.count) legacy.preloadedLibraries = preloaded;
     if (maxCallStackDepth) legacy.maxCallStackDepth = maxCallStackDepth;
     if (archives.count) legacy.binaryArchives = archives;
+    id stageIn = rdna4x_prop(descriptor, "stageInputDescriptor");
+    if ([stageIn isKindOfClass:MTLStageInputOutputDescriptor.class]) {
+        legacy.stageInputDescriptor = (MTLStageInputOutputDescriptor *)stageIn;
+    }
     id<MTLComputePipelineState> pso = [_device newComputePipelineStateWithDescriptor:legacy options:legacyOpts reflection:NULL error:error];
     if (pso && _serializer) [_serializer rdna4RecordComputeDescriptor:legacy];
     return pso;
