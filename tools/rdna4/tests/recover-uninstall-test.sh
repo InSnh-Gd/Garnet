@@ -701,6 +701,7 @@ printf 'media-appex\n' > "$SYS20/Library/GPUBundles/GarnetMediaExtension.appex/C
 printf 'media-appex2\n' > "$SYS20/Library/Application Support/Garnet/GarnetMediaExtension.appex/Contents/MacOS/GarnetMediaExtension"
 printf '{"layer":"afmf"}\n' > "$SYS20/usr/local/share/vulkan/implicit_layer.d/VkLayer_garnet_afmf.json"
 printf '{"layer":"afmf"}\n' > "$SYS20/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
+printf 'afmf-dylib\n' > "$SYS20/usr/local/lib/libgarnet_afmf_layer.dylib"
 printf 'afmf-dylib\n' > "$SYS20/usr/local/lib/libVkLayer_garnet_afmf.dylib"
 
 PATH="$STUB_BIN20:$PATH" RDNA4_DEPLOY_ROOT="$SYS20" \
@@ -715,11 +716,12 @@ for cleaned in \
     "$SYS20/Library/Application Support/Garnet/GarnetMediaExtension.appex" \
     "$SYS20/usr/local/share/vulkan/implicit_layer.d/VkLayer_garnet_afmf.json" \
     "$SYS20/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" \
+    "$SYS20/usr/local/lib/libgarnet_afmf_layer.dylib" \
     "$SYS20/usr/local/lib/libVkLayer_garnet_afmf.dylib"; do
     [ ! -e "$cleaned" ] && [ ! -L "$cleaned" ] || fail "Case 20 left residual artifact after uninstall: $cleaned"
 done
 
-# Case 21: uninstall-native.sh refuses symlinked OpenCL/Audio cleanup path fail-closed.
+# Case 21: uninstall-native.sh refuses symlinked OpenCL/AFMF cleanup paths fail-closed.
 mkdir -p "$WORK/outside21"
 printf 'keep\n' > "$WORK/outside21/keep.txt"
 ln -s "$WORK/outside21/keep.txt" "$SYS20/usr/local/lib/GarnetOpenCL.dylib"
@@ -729,6 +731,15 @@ RDNA4_PLISTBUDDY="$REPO_ROOT/tools/rdna4/tests/plistbuddy-stub.py" \
     bash "$UNINSTALL_SCRIPT" "$ESP20" >/dev/null 2>&1 || rc=$?
 [ "$rc" -ne 0 ] || fail "Case 21 symlinked GarnetOpenCL.dylib must fail closed"
 [ -f "$WORK/outside21/keep.txt" ] || fail "Case 21 modified symlink target"
+rm -f "$SYS20/usr/local/lib/GarnetOpenCL.dylib"
+ln -s "$WORK/outside21/keep.txt" "$SYS20/usr/local/lib/libgarnet_afmf_layer.dylib"
+rc=0
+PATH="$STUB_BIN20:$PATH" RDNA4_DEPLOY_ROOT="$SYS20" \
+RDNA4_PLISTBUDDY="$REPO_ROOT/tools/rdna4/tests/plistbuddy-stub.py" \
+    bash "$UNINSTALL_SCRIPT" "$ESP20" >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || fail "Case 21 symlinked libgarnet_afmf_layer.dylib must fail closed"
+[ -f "$WORK/outside21/keep.txt" ] || fail "Case 21 modified AFMF symlink target"
+rm -f "$SYS20/usr/local/lib/libgarnet_afmf_layer.dylib"
 
 # Case 22: GARNET_WATCHDOG_AUTO_REBOOT=0 preserves counter=1 without rebooting.
 STATE22="$WORK/state22"

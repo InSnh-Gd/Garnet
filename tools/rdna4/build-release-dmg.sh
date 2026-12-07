@@ -51,15 +51,15 @@ case "$TARGET_SILICON" in
         ;;
     navi48)
         SILICON_TAG="Navi48"
-        QUICKSTART_HEADER="Garnet ${VERSION} for Navi 48 (experimental)"
-        SUPPORTED_GPU_EN="RX 9070 XT, RX 9070, RX 9070 GRE (1002:7550) and Radeon AI PRO R9700 (1002:7551) on bare-metal x86_64 macOS 26.x. Hardware testing is pending. Enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
-        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机，显卡为 RX 9070 XT、RX 9070、RX 9070 GRE（1002:7550）或 Radeon AI PRO R9700（1002:7551）。实机验证尚未完成。安装时请在 Garnet.app 中启用实验性支持，或给 garnetctl install 加上 --experimental-navi48。'
+        QUICKSTART_HEADER="Garnet ${VERSION} for Navi 48"
+        SUPPORTED_GPU_EN="RX 9070 XT (1002:7550 rev 0xC0) is formally supported on bare-metal x86_64 macOS 26.x. RX 9070 (rev 0xC3), RX 9070 GRE (rev 0xC2), and non-kicker Radeon AI PRO R9700 (1002:7551) remain experimental pending hardware testing; on those cards, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
+        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机：RX 9070 XT（1002:7550 rev 0xC0）已正式支持；RX 9070（rev 0xC3）、RX 9070 GRE（rev 0xC2）与非 kicker 版 Radeon AI PRO R9700（1002:7551）仍为实验性支持，安装时请在 Garnet.app 中开启实验性 Navi 48 支持或给 garnetctl install 加上 --experimental-navi48。'
         ;;
     rdna4)
         SILICON_TAG="RDNA4"
         QUICKSTART_HEADER="Garnet ${VERSION} for RDNA 4"
-        SUPPORTED_GPU_EN="RX 9060 XT (1002:7590) on bare-metal x86_64 macOS 26.x. RX 9070 XT, RX 9070, RX 9070 GRE (1002:7550) and Radeon AI PRO R9700 (1002:7551) are experimental pending hardware testing. On those cards, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
-        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机，显卡为 RX 9060 XT（1002:7590）。RX 9070 XT、RX 9070、RX 9070 GRE（1002:7550）和 Radeon AI PRO R9700（1002:7551）尚未完成实机验证。安装时请在 Garnet.app 中启用实验性支持，或给 garnetctl install 加上 --experimental-navi48。'
+        SUPPORTED_GPU_EN="RX 9060 XT (1002:7590) and RX 9070 XT (1002:7550 rev 0xC0) are formally supported on bare-metal x86_64 macOS 26.x. RX 9070 (rev 0xC3), RX 9070 GRE (rev 0xC2), and non-kicker Radeon AI PRO R9700 (1002:7551) remain experimental pending hardware testing; on those cards, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
+        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机：RX 9060 XT（1002:7590）与 RX 9070 XT（1002:7550 rev 0xC0）已正式支持；RX 9070（rev 0xC3）、RX 9070 GRE（rev 0xC2）与非 kicker 版 Radeon AI PRO R9700（1002:7551）仍为实验性支持，安装时请在 Garnet.app 中开启实验性 Navi 48 支持或给 garnetctl install 加上 --experimental-navi48。'
         ;;
     *)
         echo "build-release-dmg.sh: unsupported TARGET_SILICON in $MANIFEST: $TARGET_SILICON" >&2
@@ -198,7 +198,7 @@ ${QUICKSTART_HEADER}
    c) In AuxKC mode, if Preflight showed "SIP SETUP NEEDED", reboot once so csr-active-config = <03000000> takes effect.
       (In Full SIP BootKC mode, Data-volume install runs directly under 0x00000000; if upgrading from an older AuxKC install,
       remove /Library/Extensions/Garnet*.kext while 0x0003 is still active before switching to 0x00000000.)
-   d) Click "Install / Upgrade Driver..." (Vulkan ICD stays OFF by default unless checked; upgrades from v0.1.0 automatically migrate app-denylist.txt to /Library/Application Support/Garnet/native and clean up legacy runtime files), then reboot.
+   d) Click "Install / Upgrade Driver..." (Vulkan ICD is enabled by default and can be unchecked; upgrades from v0.1.0 automatically migrate app-denylist.txt to /Library/Application Support/Garnet/native and clean up legacy runtime files), then reboot.
    e) If GarnetVideoDecoder.appex is embedded in Garnet.app, launch /Applications/Garnet.app once and enable it in
       System Settings -> General -> Login Items & Extensions -> Media Extensions for system-wide AV1/VP9 hardware decode.
 

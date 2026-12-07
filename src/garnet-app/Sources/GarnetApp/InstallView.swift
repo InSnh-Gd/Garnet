@@ -21,7 +21,7 @@ struct InstallView: View {
                             .foregroundColor(.red)
                     }
                     if let p = model.verifiedPayload {
-                        let targetLabel = ["navi48": "Navi 48 (experimental)", "navi44": "Navi 44", "rdna4": "RDNA 4"][p.targetSilicon] ?? p.targetSilicon
+                        let targetLabel = ["navi48": "Navi 48", "navi44": "Navi 44", "rdna4": "RDNA 4"][p.targetSilicon] ?? p.targetSilicon
                         Text("Payload: Garnet \(p.garnetVersion) | GarnetAccel \(p.accelVersion) | GarnetPCIBarCompat \(p.pcibarCompatVersion) | Target: \(targetLabel) (\(p.targetPCIIDs))")
                             .font(.caption)
                             .foregroundColor(.secondary)
@@ -127,8 +127,8 @@ struct InstallView: View {
                     .background(Color.orange.opacity(0.1))
                     .cornerRadius(6)
 
-                    Toggle("Also install optional Vulkan ICD (\(GarnetPaths.vulkanICDPath) & radv-app)", isOn: $model.installVulkanICD)
-                    Text("Default OFF: Metal and OpenGL apps use GarnetMetal directly without exposing an unrequested Vulkan ICD.")
+                    Toggle("Install Vulkan ICD (\(GarnetPaths.vulkanICDPath) & radv-app)", isOn: $model.installVulkanICD)
+                    Text("Default ON: installs RADV Vulkan ICD and radv-app helper (uncheck to omit Vulkan ICD; Metal and OpenGL apps still use GarnetMetal directly).")
                         .font(.caption2)
                         .foregroundColor(.secondary)
 

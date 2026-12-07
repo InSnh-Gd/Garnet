@@ -1529,11 +1529,50 @@ struct GarnetCoreTestsRunner {
               && n44MissingDetail.contains("No Navi 44 GPU (1002:7590) found")
               && !n44MissingDetail.contains("RX 9060 XT"))
 
-        // Navi 48 payload against RX 9070 XT (0x7550) -> ready + GPU WARN + requiresExperimentalNavi48Ack
+        // PCIGPUInfo verified vs experimental Navi 48 classification (fail-closed when revision-id is nil)
+        let rx9070xtInfo = PCIGPUInfo(
+            vendorID: 0x1002, deviceID: 0x7550, revisionID: 0xC0,
+            classCode: 0x030000, model: "AMD Radeon RX 9070 XT", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
+        )
+        let rx9070Info = PCIGPUInfo(
+            vendorID: 0x1002, deviceID: 0x7550, revisionID: 0xC3,
+            classCode: 0x030000, model: "AMD Radeon RX 9070", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
+        )
+        let rx9070NoRevInfo = PCIGPUInfo(
+            vendorID: 0x1002, deviceID: 0x7550, revisionID: nil,
+            classCode: 0x030000, model: "AMD Radeon RX 9070 Series", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
+        )
+        let r9700Info = PCIGPUInfo(
+            vendorID: 0x1002, deviceID: 0x7551, revisionID: 0xC0,
+            classCode: 0x030000, model: "AMD Radeon AI PRO R9700", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
+        )
+        check("PCIGPUInfo classifies 1002:7550 rev 0xC0 as verified Navi 48 and non-0xC0/nil/R9700 as experimental",
+              rx9070xtInfo.isVerifiedNavi48 && !rx9070xtInfo.isExperimentalNavi48 && rx9070xtInfo.isSupportedNavi48
+              && !rx9070Info.isVerifiedNavi48 && rx9070Info.isExperimentalNavi48 && rx9070Info.isSupportedNavi48
+              && !rx9070NoRevInfo.isVerifiedNavi48 && rx9070NoRevInfo.isExperimentalNavi48 && rx9070NoRevInfo.isSupportedNavi48
+              && !r9700Info.isVerifiedNavi48 && r9700Info.isExperimentalNavi48 && r9700Info.isSupportedNavi48)
+
+        // Navi 48 payload against verified RX 9070 XT (0x7550 rev 0xC0) -> ready + GPU PASS + no experimental ack
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"revision-id\" = <c0000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 XT\""
+        let n48VerifiedXT = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        let n48VerifiedXTGpuCheck = n48VerifiedXT.checks.first(where: { $0.name == "GPU Hardware" })
+        check("Preflight passes Navi 48 payload on verified 1002:7550 rev 0xC0 with PASS and no experimental ack",
+              n48VerifiedXT.overallStatus == .ready && n48VerifiedXT.canInstall && !n48VerifiedXT.requiresExperimentalNavi48Ack
+              && n48VerifiedXTGpuCheck?.passed == true && n48VerifiedXTGpuCheck?.level == "PASS")
+
+        // Navi 48 payload against RX 9070 (0x7550 rev 0xC3) -> ready + GPU WARN + requiresExperimentalNavi48Ack
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"revision-id\" = <c3000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070\""
+        let n48Exp9070 = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        let n48Exp9070Check = n48Exp9070.checks.first(where: { $0.name == "GPU Hardware" })
+        check("Preflight passes Navi 48 payload on experimental 1002:7550 rev 0xC3 with WARN and ack flag",
+              n48Exp9070.overallStatus == .ready && n48Exp9070.canInstall && n48Exp9070.requiresExperimentalNavi48Ack
+              && n48Exp9070Check?.passed == true && n48Exp9070Check?.level == "WARN")
+
+        // Navi 48 payload against 0x7550 with missing revision-id -> fail closed to GPU WARN + requiresExperimentalNavi48Ack
         mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 XT\""
         let n48Ready = PreflightChecker.run(env: env, payloadURL: n48FullDir)
         let n48GpuCheck = n48Ready.checks.first(where: { $0.name == "GPU Hardware" })
-        check("Preflight passes Navi 48 payload on 1002:7550 with WARN and ack flag",
+        check("Preflight fails closed on Navi 48 payload for 1002:7550 with nil revision-id (WARN + ack flag)",
               n48Ready.overallStatus == .ready && n48Ready.canInstall && n48Ready.requiresExperimentalNavi48Ack
               && n48GpuCheck?.passed == true && n48GpuCheck?.level == "WARN")
         mock.pciGPUsIoreg = """
@@ -2045,7 +2084,15 @@ struct GarnetCoreTestsRunner {
         try Data("retired-act\n".utf8).write(to: sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/activate-native.sh"))
         try Data("retired-pub\n".utf8).write(to: sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/publish-metal"))
 
-        // Real sandbox install (Vulkan OFF by default, with self-contained garnetctl binary)
+        let defaultInstallOpts = InstallOptions()
+        check("InstallOptions defaults installVulkanICD to true", defaultInstallOpts.installVulkanICD)
+        check("InstallOptions.resolveInstallVulkanICD defaults true, honors --without-vulkan, accepts --with-vulkan, rejects conflict",
+              InstallOptions.resolveInstallVulkanICD(withVulkan: false, withoutVulkan: false) == true
+              && InstallOptions.resolveInstallVulkanICD(withVulkan: true, withoutVulkan: false) == true
+              && InstallOptions.resolveInstallVulkanICD(withVulkan: false, withoutVulkan: true) == false
+              && InstallOptions.resolveInstallVulkanICD(withVulkan: true, withoutVulkan: true) == nil)
+
+        // Real sandbox install (explicitly disabling Vulkan ICD, with self-contained garnetctl binary)
         let mockSelfCLI = tempRoot.appendingPathComponent("garnetctl")
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: mockSelfCLI)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockSelfCLI.path)
@@ -2071,7 +2118,7 @@ struct GarnetCoreTestsRunner {
               && instRes.message.contains("cleared 3 macOS icon cache"))
         check("Garnet.kext & GarnetAccel.kext installed", fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext/Contents/Info.plist").path) && fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/GarnetAccel.kext/Contents/Info.plist").path))
         check("GarnetPCIBarCompat.kext NEVER placed in /Library/Extensions", !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/GarnetPCIBarCompat.kext").path))
-        check("Vulkan ICD omitted by default", !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path))
+        check("Vulkan ICD omitted when installVulkanICD=false", !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path))
         check("GarnetMetal.bundle extracted", fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib").path))
         check("Installer enforces go-w,a+rX (o+r) permissions on GarnetMetal.bundle and kexts",
               mock.calls.contains(where: {
@@ -2731,6 +2778,21 @@ struct GarnetCoreTestsRunner {
         )
         check("Navi 48 dry-run and sandbox install succeed with allowExperimentalNavi48", okN48Dry.dryRun && okN48Exec.executed)
 
+        // Verified RX 9070 XT (1002:7550 rev 0xC0) succeeds on navi48 payload WITHOUT allowExperimentalNavi48
+        n48Mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"revision-id\" = <c0000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 XT\""
+        let ok9070XTDry = try SystemDiskInstaller.install(
+            payloadURL: n48InstFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true, allowExperimentalNavi48: false),
+            env: n48Env
+        )
+        let ok9070XTExec = try SystemDiskInstaller.install(
+            payloadURL: n48InstFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, allowExperimentalNavi48: false),
+            env: n48Env
+        )
+        check("Verified RX 9070 XT (1002:7550 rev 0xC0) installs on navi48 payload without experimental ack",
+              ok9070XTDry.dryRun && ok9070XTExec.executed)
+
         let unifiedManifest = n48ManifestInst
             .replacingOccurrences(of: "TARGET_SILICON=navi48", with: "TARGET_SILICON=rdna4")
             .replacingOccurrences(of: "TARGET_PCI_IDS=1002:7550,1002:7551", with: "TARGET_PCI_IDS=1002:7590,1002:7550,1002:7551")
@@ -2748,12 +2810,19 @@ struct GarnetCoreTestsRunner {
             ("single-n44", gpu("90750000"), "PASS", false),
             ("n44+amd-igpu", [gpu("90750000"), gpu("4e160000")].joined(separator: "\n"), "PASS", false),
             ("n44+intel-igpu", [gpu("90750000"), gpu("80460000", vendor: "86800000")].joined(separator: "\n"), "PASS", false),
-            ("single-n48-9070", gpu("50750000"), "WARN", true),
-            ("n48-9070+amd-igpu", [gpu("50750000"), gpu("4e160000")].joined(separator: "\n"), "WARN", true),
+            ("single-n48-9070xt-c0", gpu("50750000", rev: "c0000000"), "PASS", false),
+            ("n48-9070xt-c0+amd-igpu", [gpu("50750000", rev: "c0000000"), gpu("4e160000")].joined(separator: "\n"), "PASS", false),
+            ("single-n48-9070-c3", gpu("50750000", rev: "c3000000"), "WARN", true),
+            ("single-n48-9070gre-c2", gpu("50750000", rev: "c2000000"), "WARN", true),
+            ("single-n48-9070-norev", gpu("50750000"), "WARN", true),
+            ("n48-9070-norev+amd-igpu", [gpu("50750000"), gpu("4e160000")].joined(separator: "\n"), "WARN", true),
             ("single-n48-r9700-c0", gpu("51750000", rev: "c0000000"), "WARN", true),
             ("single-n48-r9600d-kicker-c8", gpu("51750000", rev: "c8000000"), "ERROR", false),
+            ("single-n48-7551-norev", gpu("51750000"), "ERROR", false),
             ("dual-n44", [gpu("90750000"), gpu("90750000")].joined(separator: "\n"), "ERROR", false),
+            ("dual-n48-9070xt-c0", [gpu("50750000", rev: "c0000000"), gpu("50750000", rev: "c0000000")].joined(separator: "\n"), "ERROR", false),
             ("dual-n48", [gpu("50750000"), gpu("50750000")].joined(separator: "\n"), "ERROR", false),
+            ("mixed-n44-n48-9070xt-c0", [gpu("90750000"), gpu("50750000", rev: "c0000000")].joined(separator: "\n"), "ERROR", false),
             ("mixed-n44-n48", [gpu("90750000"), gpu("50750000")].joined(separator: "\n"), "ERROR", false),
             ("mixed-n44-r9700", [gpu("90750000"), gpu("51750000", rev: "c0000000")].joined(separator: "\n"), "ERROR", false),
             ("non-rdna4-only", gpu("80740000"), "ERROR", false),
@@ -2768,11 +2837,15 @@ struct GarnetCoreTestsRunner {
 
         let installCases: [(label: String, ioreg: String, ack: Bool, allowed: Bool)] = [
             ("90750000", gpu("90750000"), false, true),
-            ("50750000", gpu("50750000"), false, false),
-            ("50750000", gpu("50750000"), true, true),
+            ("50750000-c0", gpu("50750000", rev: "c0000000"), false, true),
+            ("50750000-c3", gpu("50750000", rev: "c3000000"), false, false),
+            ("50750000-c3", gpu("50750000", rev: "c3000000"), true, true),
+            ("50750000-norev", gpu("50750000"), false, false),
+            ("50750000-norev", gpu("50750000"), true, true),
             ("51750000-c0", gpu("51750000", rev: "c0000000"), false, false),
             ("51750000-c0", gpu("51750000", rev: "c0000000"), true, true),
             ("51750000-c8-kicker", gpu("51750000", rev: "c8000000"), true, false),
+            ("51750000-norev", gpu("51750000"), true, false),
         ]
         for ic in installCases {
             n48Mock.pciGPUsIoreg = ic.ioreg
@@ -2790,6 +2863,145 @@ struct GarnetCoreTestsRunner {
                 }
             }
         }
+
+        // AFMF optional/afmf delivery + hoisted /usr/local symlink guards + default installVulkanICD=true
+        let afmfRoot = tempRoot.appendingPathComponent("sysroot-afmf-delivery")
+        try fm.createDirectory(at: afmfRoot, withIntermediateDirectories: true)
+        let afmfFix = try buildSyntheticKCsAndPayload(root: afmfRoot, iopciData: iopci)
+        let afmfPayloadDir = afmfFix.payloadDir.appendingPathComponent("optional/afmf")
+        try fm.createDirectory(at: afmfPayloadDir, withIntermediateDirectories: true)
+        let afmfDylibBytes = Data("afmf-dylib-v1\n".utf8)
+        let afmfValidManifest = """
+        {
+          "file_format_version": "1.2.0",
+          "layer": {
+            "name": "VK_LAYER_GARNET_afmf",
+            "type": "GLOBAL",
+            "library_path": "/usr/local/lib/libgarnet_afmf_layer.dylib",
+            "api_version": "1.4.304",
+            "implementation_version": "1",
+            "disable_environment": {
+              "GARNET_AFMF": "0"
+            }
+          }
+        }
+        """
+        try afmfDylibBytes.write(to: afmfPayloadDir.appendingPathComponent("libgarnet_afmf_layer.dylib"))
+        try Data(afmfValidManifest.utf8).write(to: afmfPayloadDir.appendingPathComponent("garnet_afmf_layer.json"))
+        try regenerateSHA256SUMS(at: afmfFix.payloadDir)
+
+        let afmfMock = MockCommandRunner()
+        let afmfEnv = HostEnvironment(sysRoot: afmfRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: afmfMock, effectiveUID: 501)
+
+        // 1. Even with installVulkanICD=false, hoisted /usr/local/share/vulkan/implicit_layer.d symlink check fails closed
+        let afmfOutside = tempRoot.appendingPathComponent("afmf-outside-dir")
+        try fm.createDirectory(at: afmfOutside, withIntermediateDirectories: true)
+        let afmfVulkanShare = afmfRoot.appendingPathComponent("usr/local/share/vulkan")
+        try fm.createDirectory(at: afmfVulkanShare, withIntermediateDirectories: true)
+        let afmfImplicitLink = afmfVulkanShare.appendingPathComponent("implicit_layer.d")
+        try fm.createSymbolicLink(at: afmfImplicitLink, withDestinationURL: afmfOutside)
+        var refusedAFMFDirSymlink = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: afmfFix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+                env: afmfEnv
+            )
+        } catch SystemInstallError.symlinkRefused {
+            refusedAFMFDirSymlink = true
+        }
+        check("Installer refuses symlinked /usr/local/share/vulkan/implicit_layer.d even when installVulkanICD=false", refusedAFMFDirSymlink)
+        try fm.removeItem(at: afmfImplicitLink)
+
+        // 2. With installVulkanICD=false, optional/afmf is STILL planned and installed atomically (0755/0644) and codesign-verified
+        let afmfDry = try SystemDiskInstaller.install(
+            payloadURL: afmfFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: true, allowNonRootSandbox: true),
+            env: afmfEnv
+        )
+        check("Dry-run plans AFMF paths even when installVulkanICD=false and invokes strict codesign verify",
+              !afmfDry.vulkanICDInstalled
+              && afmfDry.plannedPaths.contains(SystemDiskInstaller.afmfDylibPath)
+              && afmfDry.plannedPaths.contains(SystemDiskInstaller.afmfLayerManifestPath)
+              && afmfMock.calls.contains(where: { $0.exe == "/usr/bin/codesign" && $0.args.contains("--strict") && $0.args.last?.hasSuffix("optional/afmf/libgarnet_afmf_layer.dylib") == true }))
+
+        let afmfNoVkInst = try SystemDiskInstaller.install(
+            payloadURL: afmfFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: afmfEnv
+        )
+        let installedAFMFLib = afmfRoot.appendingPathComponent("usr/local/lib/libgarnet_afmf_layer.dylib")
+        let installedAFMFJson = afmfRoot.appendingPathComponent("usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json")
+        let afmfLibMode = (try? fm.attributesOfItem(atPath: installedAFMFLib.path)[.posixPermissions] as? Int) ?? 0
+        let afmfJsonMode = (try? fm.attributesOfItem(atPath: installedAFMFJson.path)[.posixPermissions] as? Int) ?? 0
+        check("AFMF installs with 0755/0644 when installVulkanICD=false while Vulkan ICD stays omitted",
+              afmfNoVkInst.executed
+              && !afmfNoVkInst.vulkanICDInstalled
+              && !fm.fileExists(atPath: afmfRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path)
+              && (try? Data(contentsOf: installedAFMFLib)) == afmfDylibBytes
+              && (try? String(contentsOf: installedAFMFJson, encoding: .utf8)) == afmfValidManifest
+              && (afmfLibMode & 0o777) == 0o755
+              && (afmfJsonMode & 0o777) == 0o644)
+
+        // 3. Rollback on kmutil failure restores previous AFMF dylib bytes
+        try Data("afmf-dylib-v2\n".utf8).write(to: afmfPayloadDir.appendingPathComponent("libgarnet_afmf_layer.dylib"))
+        try regenerateSHA256SUMS(at: afmfFix.payloadDir)
+        afmfMock.failKmutilCreate = true
+        var afmfRolledBack = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: afmfFix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+                env: afmfEnv
+            )
+        } catch SystemInstallError.kmutilFailed {
+            afmfRolledBack = true
+        }
+        afmfMock.failKmutilCreate = false
+        check("AFMF upgrade rollback restores previous dylib on kmutil failure",
+              afmfRolledBack && (try? Data(contentsOf: installedAFMFLib)) == afmfDylibBytes)
+
+        // 4. Default InstallOptions installs BOTH Vulkan ICD (default true) and AFMF; uninstall removes both
+        let defaultInstRes = try SystemDiskInstaller.install(
+            payloadURL: afmfFix.payloadDir,
+            options: InstallOptions(dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: afmfEnv
+        )
+        check("Default InstallOptions installs both Vulkan ICD and AFMF layer",
+              defaultInstRes.executed
+              && defaultInstRes.vulkanICDInstalled
+              && fm.fileExists(atPath: afmfRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path)
+              && fm.fileExists(atPath: installedAFMFLib.path)
+              && fm.fileExists(atPath: installedAFMFJson.path))
+
+        let afmfUninst = try SystemDiskInstaller.uninstall(
+            options: UninstallOptions(removeDenylist: true, dryRun: false, allowNonRootSandbox: true),
+            env: afmfEnv
+        )
+        check("Uninstall removes both installed AFMF files and Vulkan ICD",
+              afmfUninst.executed
+              && !fm.fileExists(atPath: installedAFMFLib.path)
+              && !fm.fileExists(atPath: installedAFMFJson.path)
+              && !fm.fileExists(atPath: afmfRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path))
+
+        // 5. Invalid AFMF manifest (wrong library_path) fails closed before touching disk
+        let badAFMFManifest = afmfValidManifest.replacingOccurrences(
+            of: "/usr/local/lib/libgarnet_afmf_layer.dylib",
+            with: "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_afmf_layer.dylib"
+        )
+        try Data(badAFMFManifest.utf8).write(to: afmfPayloadDir.appendingPathComponent("garnet_afmf_layer.json"))
+        try regenerateSHA256SUMS(at: afmfFix.payloadDir)
+        var rejectedBadAFMF = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: afmfFix.payloadDir,
+                options: InstallOptions(dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true),
+                env: afmfEnv
+            )
+        } catch SystemInstallError.payloadInvalid {
+            rejectedBadAFMF = true
+        }
+        check("Installer rejects optional/afmf manifest with wrong library_path", rejectedBadAFMF)
     }
 
     static func runPowerFeatureTests(tempRoot: URL) throws {

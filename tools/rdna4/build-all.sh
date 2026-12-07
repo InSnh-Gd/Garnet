@@ -162,6 +162,32 @@ verify_zink_gl_payload_layout() {
         fi
     fi
 }
+verify_afmf_payload_layout() {
+    local afmf_dir=$1 links
+    [ -d "$afmf_dir" ] && [ ! -L "$afmf_dir" ] \
+        || fail "optional/afmf missing or symlink: $afmf_dir"
+    links=$(find "$afmf_dir" -type l -print)
+    [ -z "$links" ] || fail "optional/afmf must not contain symlinks inside payload: $links"
+    [ -f "$afmf_dir/libgarnet_afmf_layer.dylib" ] && [ ! -L "$afmf_dir/libgarnet_afmf_layer.dylib" ] \
+        || fail "optional/afmf missing regular library: libgarnet_afmf_layer.dylib"
+    [ -f "$afmf_dir/garnet_afmf_layer.json" ] && [ ! -L "$afmf_dir/garnet_afmf_layer.json" ] \
+        || fail "optional/afmf missing regular manifest: garnet_afmf_layer.json"
+    python3 - "$afmf_dir/garnet_afmf_layer.json" <<'PY' \
+        || fail "optional/afmf/garnet_afmf_layer.json failed validation"
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    doc = json.load(fh)
+layer = doc.get("layer") if isinstance(doc, dict) else None
+if not isinstance(layer, dict):
+    raise SystemExit(1)
+if layer.get("library_path") != "/usr/local/lib/libgarnet_afmf_layer.dylib":
+    raise SystemExit(1)
+if layer.get("name") != "VK_LAYER_GARNET_afmf":
+    raise SystemExit(1)
+if layer.get("disable_environment") != {"GARNET_AFMF": "0"}:
+    raise SystemExit(1)
+PY
+}
 normalize_dylib_install_name() {
     local dylib=$1 otool_bin=${OTOOL:-otool} int_bin=${INSTALL_NAME_TOOL:-install_name_tool}
     local target="@rpath/$(basename "$dylib")" cur
@@ -314,6 +340,36 @@ if [ "$1" = --label-self-check ]; then
         fail 'verify_zink_gl_payload_layout accepted tampered win64/opengl32.dll'
     fi
     printf 'build-all opengl-zink staging self-check passed\n'
+    mkdir -p "$work/afmf-ok"
+    printf 'afmf-dylib-fixture\n' > "$work/afmf-ok/libgarnet_afmf_layer.dylib"
+    sed 's|@GARNET_AFMF_LIBRARY_PATH@|/usr/local/lib/libgarnet_afmf_layer.dylib|g' \
+        "$repo/src/garnet-afmf/garnet_afmf_layer.json.in" > "$work/afmf-ok/garnet_afmf_layer.json"
+    verify_afmf_payload_layout "$work/afmf-ok"
+    sed 's|/usr/local/lib/libgarnet_afmf_layer.dylib|/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_afmf_layer.dylib|g' \
+        "$work/afmf-ok/garnet_afmf_layer.json" > "$work/afmf-ok/bad-path.json"
+    cp "$work/afmf-ok/bad-path.json" "$work/afmf-ok/garnet_afmf_layer.json"
+    if (verify_afmf_payload_layout "$work/afmf-ok") >/dev/null 2>&1; then
+        fail 'verify_afmf_payload_layout accepted wrong library_path'
+    fi
+    sed 's|@GARNET_AFMF_LIBRARY_PATH@|/usr/local/lib/libgarnet_afmf_layer.dylib|g; s|VK_LAYER_GARNET_afmf|VK_LAYER_OTHER_afmf|g' \
+        "$repo/src/garnet-afmf/garnet_afmf_layer.json.in" > "$work/afmf-ok/garnet_afmf_layer.json"
+    if (verify_afmf_payload_layout "$work/afmf-ok") >/dev/null 2>&1; then
+        fail 'verify_afmf_payload_layout accepted wrong layer name'
+    fi
+    sed 's|@GARNET_AFMF_LIBRARY_PATH@|/usr/local/lib/libgarnet_afmf_layer.dylib|g; s|"0"|"1"|g' \
+        "$repo/src/garnet-afmf/garnet_afmf_layer.json.in" > "$work/afmf-ok/garnet_afmf_layer.json"
+    if (verify_afmf_payload_layout "$work/afmf-ok") >/dev/null 2>&1; then
+        fail 'verify_afmf_payload_layout accepted wrong disable_environment'
+    fi
+    rm -f "$work/afmf-ok/bad-path.json"
+    sed 's|@GARNET_AFMF_LIBRARY_PATH@|/usr/local/lib/libgarnet_afmf_layer.dylib|g' \
+        "$repo/src/garnet-afmf/garnet_afmf_layer.json.in" > "$work/afmf-ok/garnet_afmf_layer.json"
+    ln -s libgarnet_afmf_layer.dylib "$work/afmf-ok/link.dylib"
+    if (verify_afmf_payload_layout "$work/afmf-ok") >/dev/null 2>&1; then
+        fail 'verify_afmf_payload_layout accepted symlink inside payload optional/afmf'
+    fi
+    rm -f "$work/afmf-ok/link.dylib"
+    printf 'build-all afmf payload gate self-check passed\n'
     # Verify Metal bundle install-name gate ignores file-path header lines under /Users/
     # while rejecting build-host /Users/ or non-@rpath bundled dylib references.
     mock_home="/U""sers/builder"
@@ -458,12 +514,12 @@ case "$GARNET_BUILD_WINE_WGL_ZINK" in
     0|1) ;;
     *) fail "GARNET_BUILD_WINE_WGL_ZINK must be 0 or 1: $GARNET_BUILD_WINE_WGL_ZINK";;
 esac
-GARNET_BUILD_GARNETCTL=${GARNET_BUILD_GARNETCTL:-0}
+GARNET_BUILD_GARNETCTL=${GARNET_BUILD_GARNETCTL:-1}
 case "$GARNET_BUILD_GARNETCTL" in
     0|1) ;;
     *) fail "GARNET_BUILD_GARNETCTL must be 0 or 1: $GARNET_BUILD_GARNETCTL";;
 esac
-GARNET_BUILD_DISPLAY_AUDIO=${GARNET_BUILD_DISPLAY_AUDIO:-0}
+GARNET_BUILD_DISPLAY_AUDIO=${GARNET_BUILD_DISPLAY_AUDIO:-1}
 case "$GARNET_BUILD_DISPLAY_AUDIO" in
     0|1) ;;
     *) fail "GARNET_BUILD_DISPLAY_AUDIO must be 0 or 1: $GARNET_BUILD_DISPLAY_AUDIO";;
@@ -473,7 +529,7 @@ case "$GARNET_BUILD_OPENCL" in
     0|1) ;;
     *) fail "GARNET_BUILD_OPENCL must be 0 or 1: $GARNET_BUILD_OPENCL";;
 esac
-GARNET_BUILD_AFMF=${GARNET_BUILD_AFMF:-0}
+GARNET_BUILD_AFMF=${GARNET_BUILD_AFMF:-1}
 case "$GARNET_BUILD_AFMF" in
     0|1) ;;
     *) fail "GARNET_BUILD_AFMF must be 0 or 1: $GARNET_BUILD_AFMF";;
@@ -714,10 +770,13 @@ afmf_json=
 if [ -n "${GARNET_AFMF_LIB:-}" ]; then
     require_file GARNET_AFMF_LIB "$GARNET_AFMF_LIB"
     afmf_lib=$(absolute_file "$GARNET_AFMF_LIB")
-    make -C "$repo/src/garnet-afmf" manifest "BUILD=$work/afmf" >&2
+    make -C "$repo/src/garnet-afmf" manifest "BUILD=$work/afmf" \
+        "STAGE_LIB_PATH=/usr/local/lib/libgarnet_afmf_layer.dylib" >&2
     afmf_json="$work/afmf/garnet_afmf_layer.json"
 elif [ "$GARNET_BUILD_AFMF" = 1 ]; then
-    make -C "$repo/src/garnet-afmf" all "BUILD=$work/afmf" "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" >&2
+    make -C "$repo/src/garnet-afmf" all "BUILD=$work/afmf" \
+        "STAGE_LIB_PATH=/usr/local/lib/libgarnet_afmf_layer.dylib" \
+        "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" >&2
     afmf_lib="$work/afmf/libgarnet_afmf_layer.dylib"
     afmf_json="$work/afmf/garnet_afmf_layer.json"
 fi
@@ -1102,6 +1161,7 @@ if [ -n "$opencl_lib" ]; then
     record_input OUTPUT_OPENCL_LIB "$payload/optional/opencl/libgarnetopencl.dylib"
 fi
 if [ -n "$afmf_lib" ]; then
+    verify_afmf_payload_layout "$payload/optional/afmf"
     ensure_signed "$payload/optional/afmf/libgarnet_afmf_layer.dylib" \
         || fail 'Cannot sign payload libgarnet_afmf_layer.dylib'
     codesign --verify --strict "$payload/optional/afmf/libgarnet_afmf_layer.dylib"

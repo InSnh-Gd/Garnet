@@ -105,13 +105,14 @@ public enum PreflightChecker {
         let hasNavi44 = gpus.contains(where: { $0.isNavi44 })
         let hasNavi48 = gpus.contains(where: { $0.isNavi48 })
         let hasNavi48Kicker = gpus.contains(where: { $0.isNavi48Kicker })
-        let hasSupportedNavi48 = gpus.contains(where: { $0.isSupportedNavi48 })
+        let hasVerifiedNavi48 = gpus.contains(where: { $0.isVerifiedNavi48 })
+        let hasExperimentalNavi48 = gpus.contains(where: { $0.isExperimentalNavi48 })
         let detectedStr = gpus.isEmpty ? "none" : gpus.map { "\($0.model) [\($0.pciIDString)]" }.joined(separator: ", ")
 
         let gpuOk: Bool
         let gpuLevel: String
         let gpuDetail: String
-        var requiresExperimentalNavi48Ack = targetSilicon == "navi48"
+        var requiresExperimentalNavi48Ack = false
         switch targetSilicon {
         case "rdna4":
             if hasNavi48Kicker {
@@ -122,7 +123,11 @@ public enum PreflightChecker {
                 gpuOk = false
                 gpuLevel = "ERROR"
                 gpuDetail = "Multiple RDNA 4 GPUs detected (\(rdna4GPUs.count): \(detectedStr)); Garnet supports only a single RDNA 4 GPU per host — remove or disable the extra RDNA 4 GPU before installing"
-            } else if hasSupportedNavi48 {
+            } else if hasVerifiedNavi48 {
+                gpuOk = true
+                gpuLevel = "PASS"
+                gpuDetail = "Verified Navi 48 RX 9070 XT (1002:7550 rev 0xC0) (\(detectedStr))"
+            } else if hasExperimentalNavi48 {
                 gpuOk = true
                 gpuLevel = "WARN"
                 gpuDetail = "Experimental Navi 48 (\(detectedStr)). Physical testing is pending."
@@ -163,10 +168,15 @@ public enum PreflightChecker {
                 gpuOk = false
                 gpuLevel = "ERROR"
                 gpuDetail = "Multiple RDNA 4 GPUs detected (\(rdna4GPUs.count): \(detectedStr)); Garnet supports only a single RDNA 4 GPU per host — remove or disable the extra RDNA 4 GPU before installing"
-            } else if hasSupportedNavi48 && !hasNavi44 {
+            } else if hasVerifiedNavi48 && !hasNavi44 {
+                gpuOk = true
+                gpuLevel = "PASS"
+                gpuDetail = "Verified Navi 48 RX 9070 XT (1002:7550 rev 0xC0) present (\(detectedStr))"
+            } else if hasExperimentalNavi48 && !hasNavi44 {
                 gpuOk = true
                 gpuLevel = "WARN"
-                gpuDetail = "EXPERIMENTAL Navi 48 GPU detected (\(detectedStr)); 1002:7550 / 1002:7551 physical hardware validation is pending — explicit confirmation required before install"
+                gpuDetail = "EXPERIMENTAL Navi 48 GPU detected (\(detectedStr)); physical hardware validation is pending — explicit confirmation required before install"
+                requiresExperimentalNavi48Ack = true
             } else if hasNavi44 {
                 gpuOk = false
                 gpuLevel = "ERROR"

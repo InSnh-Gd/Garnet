@@ -418,11 +418,17 @@ struct GarnetCLI {
         let parsed = try parse(
             args,
             valueFlags: ["--payload", "--sysroot", "--mode"],
-            boolFlags: ["--with-vulkan", "--dry-run", "--json", "--no-codesign-verify", "--allow-nonroot-sandbox", "--experimental-navi48"]
+            boolFlags: ["--with-vulkan", "--without-vulkan", "--dry-run", "--json", "--no-codesign-verify", "--allow-nonroot-sandbox", "--experimental-navi48"]
         )
         let modeStr = parsed.options["--mode"] ?? OpenCoreInstallMode.auxkc.rawValue
         guard let installMode = OpenCoreInstallMode.parseCLI(modeStr) else {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid --mode '\(modeStr)' (expected auxkc or bootkc)"])
+        }
+        guard let installVulkanICD = InstallOptions.resolveInstallVulkanICD(
+            withVulkan: parsed.flags.contains("--with-vulkan"),
+            withoutVulkan: parsed.flags.contains("--without-vulkan")
+        ) else {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot pass both --with-vulkan and --without-vulkan"])
         }
         let env = buildEnv(sysRoot: parsed.options["--sysroot"])
         let payloadURL = try resolvePayloadURL(explicit: parsed.options["--payload"])
@@ -430,7 +436,7 @@ struct GarnetCLI {
         let allowSandbox = try resolveAllowNonRootSandbox(parsed.flags.contains("--allow-nonroot-sandbox"), env: env)
 
         let opts = InstallOptions(
-            installVulkanICD: parsed.flags.contains("--with-vulkan"),
+            installVulkanICD: installVulkanICD,
             dryRun: parsed.flags.contains("--dry-run"),
             verifyCodeSignatures: verifySig,
             allowNonRootSandbox: allowSandbox,
@@ -451,7 +457,7 @@ struct GarnetCLI {
                 print("  Legacy AuxKC Advisory: /Library/Extensions/Garnet*.kext present; remove old AuxKC install while SIP 0x0003 is active before flipping to 0x00000000.")
             }
             print("  VA-GVA Driver: \(res.vaDriverInstalled ? "installed (\(GarnetPaths.vaDriverBundlePath))" : "not bundled")")
-            print("  Vulkan ICD: \(res.vulkanICDInstalled ? "enabled" : "disabled (default)")")
+            print("  Vulkan ICD: \(res.vulkanICDInstalled ? "enabled (default)" : "disabled")")
             print("  Foreign AuxKC kexts preserved: \(res.preservedForeignAuxKexts.count)")
             for fk in res.preservedForeignAuxKexts {
                 print("    - \(fk.bundleID): \(fk.bundlePath)")
@@ -966,7 +972,7 @@ struct GarnetCLI {
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]
           dual-display <status|enable|disable> [--config <EFI-or-config.plist>] [--json]
             One-click experimental automatic DP + HDMI dual display toggle (garnet-dual-display=1, reboot required).
-          install [--payload <dir>] [--mode auxkc|bootkc] [--with-vulkan] [--experimental-navi48] [--dry-run] [--json]
+          install [--payload <dir>] [--mode auxkc|bootkc] [--with-vulkan|--without-vulkan] [--experimental-navi48] [--dry-run] [--json]
             Use --mode bootkc for Full SIP (0x00000000) Data-volume + firmware install (zero AuxKC).
           rebuild-aux [--dry-run] [--sysroot <dir>] [--json]
             Re-verify installed kexts & host KC layout and atomically rebuild AuxiliaryKernelExtensions.kc after macOS point updates.

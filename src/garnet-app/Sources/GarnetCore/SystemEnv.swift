@@ -126,6 +126,16 @@ public struct PCIGPUInfo: Codable, Equatable, Sendable {
         isNavi48RX9070 || (isNavi48R9700 && !isNavi48Kicker)
     }
 
+    public var isVerifiedNavi48: Bool {
+        // RX 9070 XT (1002:7550 rev 0xC0) is formally verified; missing revision-id fails closed to experimental.
+        guard isNavi48RX9070, let rev = revisionID else { return false }
+        return (rev & 0xFF) == 0xC0
+    }
+
+    public var isExperimentalNavi48: Bool {
+        isSupportedNavi48 && !isVerifiedNavi48
+    }
+
     public var isNavi48: Bool {
         isNavi48RX9070 || isNavi48R9700
     }

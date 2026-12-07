@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public struct InstallOptions: Sendable {
     public let installVulkanICD: Bool
@@ -10,7 +15,7 @@ public struct InstallOptions: Sendable {
     public let installMode: OpenCoreInstallMode
 
     public init(
-        installVulkanICD: Bool = false,
+        installVulkanICD: Bool = true,
         dryRun: Bool = false,
         verifyCodeSignatures: Bool = true,
         allowNonRootSandbox: Bool = false,
@@ -25,6 +30,11 @@ public struct InstallOptions: Sendable {
         self.selfContainedCLIURL = selfContainedCLIURL
         self.allowExperimentalNavi48 = allowExperimentalNavi48
         self.installMode = installMode
+    }
+
+    public static func resolveInstallVulkanICD(withVulkan: Bool, withoutVulkan: Bool) -> Bool? {
+        if withVulkan && withoutVulkan { return nil }
+        return !withoutVulkan
     }
 }
 
@@ -186,6 +196,9 @@ public enum SystemDiskInstaller {
     public static let vulkanICDDir = GarnetPaths.vulkanICDDir
     public static let vulkanICDPath = GarnetPaths.vulkanICDPath
     public static let radvAppBinPath = GarnetPaths.radvAppBinPath
+    public static let afmfPayloadRelDir = "optional/afmf"
+    public static let afmfDylibPath = "\(GarnetPaths.usrLocalLibDir)/libgarnet_afmf_layer.dylib"
+    public static let afmfLayerManifestPath = GarnetPaths.vulkanAFMFLayerPath
 
     private static let legacyDaemonLabels: [String] = [
         "com.garnet.native",
@@ -396,7 +409,7 @@ public enum SystemDiskInstaller {
         }
         if preflight.requiresExperimentalNavi48Ack && !options.allowExperimentalNavi48 {
             throw SystemInstallError.preflightFailed(
-                "For PCI 1002:7550 / 1002:7551, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48."
+                "For experimental Navi 48 GPUs (non-0xC0 1002:7550 or non-kicker 1002:7551), enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48."
             )
         }
         let matchedLayoutId: String
@@ -510,6 +523,41 @@ public enum SystemDiskInstaller {
             }
         }
 
+        let payloadAFMFDir = payloadRootResolved.appendingPathComponent(afmfPayloadRelDir)
+        let afmfDylibSrcURL = payloadAFMFDir.appendingPathComponent("libgarnet_afmf_layer.dylib")
+        let afmfManifestSrcURL = payloadAFMFDir.appendingPathComponent("garnet_afmf_layer.json")
+        var afmfEntrySt = stat()
+        var hasAFMF = false
+        if lstat(payloadAFMFDir.path, &afmfEntrySt) == 0 {
+            try assertNotSymlink(url: payloadAFMFDir)
+            guard (afmfEntrySt.st_mode & S_IFMT) == S_IFDIR else {
+                throw SystemInstallError.payloadInvalid("\(afmfPayloadRelDir) must be a directory")
+            }
+            if let enumr = FileManager.default.enumerator(atPath: payloadAFMFDir.path) {
+                while let rel = enumr.nextObject() as? String {
+                    try assertNotSymlink(url: payloadAFMFDir.appendingPathComponent(rel))
+                }
+            }
+            for (srcURL, label) in [
+                (afmfDylibSrcURL, "\(afmfPayloadRelDir)/libgarnet_afmf_layer.dylib"),
+                (afmfManifestSrcURL, "\(afmfPayloadRelDir)/garnet_afmf_layer.json")
+            ] {
+                try assertNotSymlink(url: srcURL)
+                var st = stat()
+                guard lstat(srcURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                    throw SystemInstallError.payloadInvalid("Missing regular file in payload: \(label)")
+                }
+            }
+            try verifyAFMFManifest(at: afmfManifestSrcURL)
+            if useSigVerify {
+                let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--strict", afmfDylibSrcURL.path])
+                if cs.exitCode != 0 {
+                    throw SystemInstallError.payloadInvalid("\(afmfPayloadRelDir)/libgarnet_afmf_layer.dylib code signature failed: \(cs.stderr)")
+                }
+            }
+            hasAFMF = true
+        }
+
         var planned: [String] = []
         if !isBootKC {
             planned.append("\(extensionsDir)/Garnet.kext")
@@ -527,6 +575,10 @@ public enum SystemDiskInstaller {
         }
         if hasDisplayAudio {
             planned.append(GarnetPaths.displayAudioBundlePath)
+        }
+        if hasAFMF {
+            planned.append(afmfDylibPath)
+            planned.append(afmfLayerManifestPath)
         }
         for fwName in payloadFwFiles {
             planned.append("\(GarnetPaths.firmwareDir)/\(fwName)")
@@ -652,7 +704,9 @@ public enum SystemDiskInstaller {
             GarnetPaths.supportRoot, nativeSupportDir, GarnetPaths.backupsDir,
             GarnetPaths.logsDir, GarnetPaths.translateLogsDir,
             GarnetPaths.xlateDumpDir, GarnetPaths.spvCacheDir,
-            "/Library/KernelCollections"
+            "/Library/KernelCollections",
+            "/usr/local", GarnetPaths.usrLocalLibDir,
+            "/usr/local/share", "/usr/local/share/vulkan", GarnetPaths.vulkanImplicitLayerDir
         ] {
             try assertNotSymlink(url: env.url(forSystemPath: abs))
         }
@@ -660,8 +714,7 @@ public enum SystemDiskInstaller {
             for abs in [
                 GarnetPaths.vulkanRootDir, vulkanICDDir, GarnetPaths.vulkanLibDir,
                 GarnetPaths.vulkanMvkBridgeDir, GarnetPaths.launchAgentsDir,
-                "/usr/local", "/usr/local/bin", "/usr/local/lib",
-                "/usr/local/share", "/usr/local/share/vulkan", GarnetPaths.usrLocalVulkanICDDir
+                "/usr/local/bin", GarnetPaths.usrLocalVulkanICDDir
             ] {
                 try assertNotSymlink(url: env.url(forSystemPath: abs))
             }
@@ -796,6 +849,10 @@ public enum SystemDiskInstaller {
             if hasDisplayAudio {
                 dirsToCreate.append(GarnetPaths.audioHalDir)
             }
+            if hasAFMF {
+                dirsToCreate.append(GarnetPaths.usrLocalLibDir)
+                dirsToCreate.append(GarnetPaths.vulkanImplicitLayerDir)
+            }
             for dirAbs in dirsToCreate {
                 try assertNotSymlink(url: env.url(forSystemPath: dirAbs))
                 try fm.createDirectory(at: env.url(forSystemPath: dirAbs), withIntermediateDirectories: true)
@@ -851,6 +908,30 @@ public enum SystemDiskInstaller {
             }
             if hasDisplayAudio {
                 try replaceItem(from: displayAudioSrcURL, to: displayAudioDstURL)
+            }
+            if hasAFMF {
+                for dirAbs in [
+                    "/usr/local", GarnetPaths.usrLocalLibDir,
+                    "/usr/local/share", "/usr/local/share/vulkan", GarnetPaths.vulkanImplicitLayerDir
+                ] {
+                    let dirURL = env.url(forSystemPath: dirAbs)
+                    try assertNotSymlink(url: dirURL)
+                    if let attrs = try? fm.attributesOfItem(atPath: dirURL.path),
+                       let perms = attrs[.posixPermissions] as? Int,
+                       (perms & 0o777) == 0o700 {
+                        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dirURL.path)
+                    }
+                }
+                try replaceFileAtomically(
+                    from: afmfDylibSrcURL,
+                    to: env.url(forSystemPath: afmfDylibPath),
+                    posixPermissions: 0o755
+                )
+                try replaceFileAtomically(
+                    from: afmfManifestSrcURL,
+                    to: env.url(forSystemPath: afmfLayerManifestPath),
+                    posixPermissions: 0o644
+                )
             }
 
             // Copy native support tools & metadata
@@ -1043,6 +1124,10 @@ public enum SystemDiskInstaller {
                 if hasDisplayAudio {
                     chownPaths.append(displayAudioDstURL.path)
                 }
+                if hasAFMF {
+                    chownPaths.append(env.url(forSystemPath: afmfDylibPath).path)
+                    chownPaths.append(env.url(forSystemPath: afmfLayerManifestPath).path)
+                }
                 if options.installVulkanICD {
                     chownPaths.append(env.url(forSystemPath: GarnetPaths.vulkanRootDir).path)
                     chownPaths.append(env.url(forSystemPath: GarnetPaths.vulkanEnvAgentPath).path)
@@ -1098,6 +1183,10 @@ public enum SystemDiskInstaller {
                     [.posixPermissions: 0o644],
                     ofItemAtPath: displayAudioDstURL.appendingPathComponent("Contents/Info.plist").path
                 )
+            }
+            if hasAFMF {
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: env.url(forSystemPath: afmfDylibPath).path)
+                try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: env.url(forSystemPath: afmfLayerManifestPath).path)
             }
             try fm.setAttributes([.posixPermissions: 0o1777], ofItemAtPath: env.url(forSystemPath: GarnetPaths.xlateDumpDir).path)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: env.url(forSystemPath: GarnetPaths.spvCacheDir).path)
@@ -1770,6 +1859,49 @@ public enum SystemDiskInstaller {
             throw SystemInstallError.preflightFailed(
                 "Refusing unmanaged bundle at \(bundleURL.path) (expected \(GarnetPaths.displayAudioBundleID))"
             )
+        }
+    }
+
+    private static func verifyAFMFManifest(at url: URL) throws {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            throw SystemInstallError.payloadInvalid("Cannot read \(afmfPayloadRelDir)/garnet_afmf_layer.json: \(error)")
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let layer = obj["layer"] as? [String: Any],
+              (layer["library_path"] as? String) == afmfDylibPath,
+              (layer["name"] as? String) == "VK_LAYER_GARNET_afmf",
+              let disableEnv = layer["disable_environment"] as? [String: String],
+              disableEnv == ["GARNET_AFMF": "0"] else {
+            throw SystemInstallError.payloadInvalid(
+                "Invalid \(afmfPayloadRelDir)/garnet_afmf_layer.json (expected library_path=\(afmfDylibPath), name=VK_LAYER_GARNET_afmf, disable_environment={\"GARNET_AFMF\":\"0\"})"
+            )
+        }
+    }
+
+    private static func replaceFileAtomically(from src: URL, to dst: URL, posixPermissions: Int) throws {
+        let fm = FileManager.default
+        try assertNotSymlink(url: dst)
+        let parent = dst.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let tmp = parent.appendingPathComponent(".\(dst.lastPathComponent).garnet-next-\(UUID().uuidString)")
+        do {
+            try fm.copyItem(at: src, to: tmp)
+            try fm.setAttributes([.posixPermissions: posixPermissions], ofItemAtPath: tmp.path)
+            try assertNotSymlink(url: dst)
+            if rename(tmp.path, dst.path) != 0 {
+                let code = errno
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(code),
+                    userInfo: [NSLocalizedDescriptionKey: "rename(\(tmp.path) -> \(dst.path)) failed with errno \(code)"]
+                )
+            }
+        } catch {
+            try? fm.removeItem(at: tmp)
+            throw error
         }
     }
 

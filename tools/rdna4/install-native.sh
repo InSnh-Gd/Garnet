@@ -482,6 +482,159 @@ if [ -e "$opencl_src" ] || [ -L "$opencl_src" ]; then
     has_opencl=1
 fi
 
+verify_afmf_manifest() {  # manifest_json
+    awk '
+        function skip_ws(    ch) {
+            while (pos <= n) {
+                ch = substr(src, pos, 1)
+                if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") {
+                    pos++
+                } else {
+                    break
+                }
+            }
+        }
+        function parse_string(    out, ch, esc, hex) {
+            if (substr(src, pos, 1) != "\"") { err = 1; return "" }
+            pos++
+            out = ""
+            while (pos <= n) {
+                ch = substr(src, pos, 1)
+                pos++
+                if (ch == "\"") { return out }
+                if (ch == "\\") {
+                    if (pos > n) { err = 1; return "" }
+                    esc = substr(src, pos, 1)
+                    pos++
+                    if (esc == "\"" || esc == "\\" || esc == "/") { out = out esc }
+                    else if (esc == "b") { out = out "\b" }
+                    else if (esc == "f") { out = out "\f" }
+                    else if (esc == "n") { out = out "\n" }
+                    else if (esc == "r") { out = out "\r" }
+                    else if (esc == "t") { out = out "\t" }
+                    else if (esc == "u") {
+                        hex = substr(src, pos, 4)
+                        if (length(hex) != 4 || hex !~ /^[0-9A-Fa-f]{4}$/) { err = 1; return "" }
+                        out = out "\\u" hex
+                        pos += 4
+                    } else {
+                        err = 1; return ""
+                    }
+                } else if (ch == "\n" || ch == "\r" || ch == "\t" || ch == SUBSEP) {
+                    err = 1; return ""
+                } else {
+                    out = out ch
+                }
+            }
+            err = 1
+            return ""
+        }
+        function parse_value(path,    ch, val, k, kpath) {
+            skip_ws()
+            if (pos > n) { err = 1; return }
+            ch = substr(src, pos, 1)
+            if (ch == "\"") {
+                val = parse_string()
+                if (err) { return }
+                str_seen[path]++
+                str_val[path] = val
+            } else if (ch == "{") {
+                obj_seen[path]++
+                pos++
+                skip_ws()
+                if (substr(src, pos, 1) == "}") { pos++; return }
+                while (1) {
+                    skip_ws()
+                    if (substr(src, pos, 1) != "\"") { err = 1; return }
+                    k = parse_string()
+                    if (err) { return }
+                    skip_ws()
+                    if (substr(src, pos, 1) != ":") { err = 1; return }
+                    pos++
+                    kpath = (path == "" ? k : path SUBSEP k)
+                    if (path == "layer" SUBSEP "disable_environment") {
+                        dis_keys++
+                    }
+                    parse_value(kpath)
+                    if (err) { return }
+                    skip_ws()
+                    ch = substr(src, pos, 1)
+                    if (ch == ",") { pos++; continue }
+                    if (ch == "}") { pos++; break }
+                    err = 1; return
+                }
+            } else if (ch == "[") {
+                pos++
+                skip_ws()
+                if (substr(src, pos, 1) == "]") { pos++; return }
+                while (1) {
+                    parse_value(path SUBSEP "[]")
+                    if (err) { return }
+                    skip_ws()
+                    ch = substr(src, pos, 1)
+                    if (ch == ",") { pos++; continue }
+                    if (ch == "]") { pos++; break }
+                    err = 1; return
+                }
+            } else if (substr(src, pos, 4) == "true") {
+                pos += 4
+            } else if (substr(src, pos, 5) == "false") {
+                pos += 5
+            } else if (substr(src, pos, 4) == "null") {
+                pos += 4
+            } else if (match(substr(src, pos), /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/)) {
+                pos += RLENGTH
+            } else {
+                err = 1
+            }
+        }
+        { src = src (NR > 1 ? "\n" : "") $0 }
+        END {
+            n = length(src)
+            pos = 1
+            err = 0
+            dis_keys = 0
+            skip_ws()
+            if (n == 0 || substr(src, pos, 1) != "{") { exit 1 }
+            parse_value("")
+            skip_ws()
+            if (err || pos <= n) { exit 1 }
+            if (obj_seen["layer"] != 1) { exit 1 }
+            if (str_seen["layer" SUBSEP "library_path"] != 1 ||
+                str_val["layer" SUBSEP "library_path"] != "/usr/local/lib/libgarnet_afmf_layer.dylib") { exit 1 }
+            if (str_seen["layer" SUBSEP "name"] != 1 ||
+                str_val["layer" SUBSEP "name"] != "VK_LAYER_GARNET_afmf") { exit 1 }
+            if (obj_seen["layer" SUBSEP "disable_environment"] != 1 ||
+                dis_keys != 1 ||
+                str_seen["layer" SUBSEP "disable_environment" SUBSEP "GARNET_AFMF"] != 1 ||
+                str_val["layer" SUBSEP "disable_environment" SUBSEP "GARNET_AFMF"] != "0") { exit 1 }
+        }
+    ' "$1"
+}
+
+afmf_src="$work/optional/afmf"
+afmf_lib_dst="$R/usr/local/lib/libgarnet_afmf_layer.dylib"
+afmf_json_dst="$R/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
+has_afmf=0
+if [ -e "$afmf_src" ] || [ -L "$afmf_src" ]; then
+    [ -d "$afmf_src" ] && [ ! -L "$afmf_src" ] || fail 'Invalid optional/afmf directory'
+    afmf_links=$(find "$afmf_src" -type l -print)
+    [ -z "$afmf_links" ] || fail "Refusing symbolic link inside optional/afmf payload: $afmf_links"
+    for file in libgarnet_afmf_layer.dylib garnet_afmf_layer.json; do
+        [ -f "$afmf_src/$file" ] && [ ! -L "$afmf_src/$file" ] || fail "Invalid optional/afmf/$file"
+    done
+    verify_afmf_manifest "$afmf_src/garnet_afmf_layer.json" \
+        || fail 'Invalid optional/afmf/garnet_afmf_layer.json manifest'
+    codesign --verify --strict "$afmf_src/libgarnet_afmf_layer.dylib" \
+        || fail 'Garnet AFMF signature failed'
+    for afmf_target in "$R/usr/local" "$R/usr/local/lib" "$R/usr/local/share" \
+        "$R/usr/local/share/vulkan" "$R/usr/local/share/vulkan/implicit_layer.d" \
+        "$afmf_lib_dst" "$afmf_json_dst"; do
+        [ ! -L "$afmf_target" ] || fail "Refusing symbolic-link AFMF install path: $afmf_target"
+    done
+    has_afmf=1
+fi
+
 vulkan_icd_src="$work/optional/vulkan/radeon_icd.x86_64.json"
 vulkan_loader_src="$work/optional/vulkan/libvulkan.1.dylib"
 vulkan_bridge_src="$work/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
@@ -649,6 +802,7 @@ if [ "$check" -eq 1 ]; then
     [ "$has_vadriver" -eq 0 ] || printf 'VADRIVER_INSTALL=%s\n' "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
     [ "$has_display_audio" -eq 0 ] || printf 'DISPLAY_AUDIO_INSTALL=%s\n' "$audio_dst"
     [ "$has_opencl" -eq 0 ] || printf 'OPENCL_LIB_INSTALL=%s\nOPENCL_ICD_INSTALL=%s\n' "$opencl_lib_dst" "$opencl_icd_dst"
+    [ "$has_afmf" -eq 0 ] || printf 'AFMF_LIB_INSTALL=%s\nAFMF_MANIFEST_INSTALL=%s\n' "$afmf_lib_dst" "$afmf_json_dst"
     [ "$has_vulkan_icd" -eq 0 ] || printf 'VULKAN_ICD_INSTALL=%s\nVULKAN_AGENT_INSTALL=%s\n' \
         "$R/Library/Vulkan/icd.d/radeon_icd.x86_64.json" \
         "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist"
@@ -770,6 +924,20 @@ install_item() {  # source target
     chown -R root:wheel "$target"
     chmod -R go-w "$target"
 }
+install_file_atomic() {  # source target mode
+    local source=$1 target=$2 mode=$3 tmp
+    [ ! -L "$target" ] || fail "Refusing symbolic-link target: $target"
+    tmp="$target.garnet-next.$$"
+    [ ! -e "$tmp" ] && [ ! -L "$tmp" ] || rm -f "$tmp"
+    if ! cp "$source" "$tmp" || ! chown root:wheel "$tmp" || ! chmod "$mode" "$tmp"; then
+        rm -f "$tmp"
+        fail "Failed staging atomic file: $target"
+    fi
+    if [ -L "$target" ] || ! mv -f "$tmp" "$target"; then
+        rm -f "$tmp"
+        fail "Failed atomically installing file: $target"
+    fi
+}
 
 record_path "$oc/Kexts/$GARNET_BUNDLE"
 record_path "$oc/Kexts/RDNA4Bringup.kext"
@@ -792,6 +960,10 @@ fi
 if [ "$has_opencl" -eq 1 ]; then
     record_path "$opencl_lib_dst"
     record_path "$opencl_icd_dst"
+fi
+if [ "$has_afmf" -eq 1 ]; then
+    record_path "$afmf_lib_dst"
+    record_path "$afmf_json_dst"
 fi
 for name in native-bundle-check mtlprobe-direct garnettest profile app-denylist.txt MANIFEST.txt; do
     record_path "$support/$name"
@@ -959,6 +1131,21 @@ if [ "$has_opencl" -eq 1 ]; then
     install_item "$opencl_src/garnet.icd" "$opencl_icd_dst"
     chmod 755 "$opencl_lib_dst"
     chmod 644 "$opencl_icd_dst"
+fi
+if [ "$has_afmf" -eq 1 ]; then
+    for afmf_parent in "$R/usr/local" "$R/usr/local/lib" "$R/usr/local/share" \
+        "$R/usr/local/share/vulkan" "$R/usr/local/share/vulkan/implicit_layer.d"; do
+        [ ! -L "$afmf_parent" ] || fail "Refusing symbolic-link AFMF install directory: $afmf_parent"
+    done
+    ensure_dir "${afmf_lib_dst%/*}"
+    ensure_dir "${afmf_json_dst%/*}"
+    repair_private_install_dir "$R/usr/local"
+    repair_private_install_dir "${afmf_lib_dst%/*}"
+    repair_private_install_dir "$R/usr/local/share"
+    repair_private_install_dir "$R/usr/local/share/vulkan"
+    repair_private_install_dir "${afmf_json_dst%/*}"
+    install_file_atomic "$afmf_src/libgarnet_afmf_layer.dylib" "$afmf_lib_dst" 755
+    install_file_atomic "$afmf_src/garnet_afmf_layer.json" "$afmf_json_dst" 644
 fi
 if [ "$install_mode" = auxkc ]; then
     chmod -R a+rX "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"

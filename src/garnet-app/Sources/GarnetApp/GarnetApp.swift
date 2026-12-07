@@ -240,7 +240,7 @@ final class GarnetAppModel: ObservableObject {
     @Published var pendingQuarantineInspection: FXPluginStaticInspection?
     @Published var pendingQuarantineSourceURL: URL?
 
-    @Published var installVulkanICD: Bool = false
+    @Published var installVulkanICD: Bool = true
     @Published var selectedInstallMode: OpenCoreInstallMode = .auxkc
     @Published var allowExperimentalNavi48: Bool = false
     @Published var removeDenylistOnUninstall: Bool = false
@@ -526,12 +526,12 @@ final class GarnetAppModel: ObservableObject {
         }
         let needsNavi48Ack = requiresExperimentalNavi48Ack
         if needsNavi48Ack && !allowExperimentalNavi48 {
-            appendLog("ERROR: Experimental Navi 48 (1002:7550 / 1002:7551) confirmation required before running install.")
+            appendLog("ERROR: Experimental Navi 48 (non-0xC0 1002:7550 / non-kicker 1002:7551) confirmation required before running install.")
             return
         }
         var args = ["install", "--payload", pURL.path]
         if selectedInstallMode == .bootkc { args.append(contentsOf: ["--mode", OpenCoreInstallMode.bootkc.rawValue]) }
-        if installVulkanICD { args.append("--with-vulkan") }
+        args.append(installVulkanICD ? "--with-vulkan" : "--without-vulkan")
         if needsNavi48Ack { args.append("--experimental-navi48") }
         if dryRun { args.append("--dry-run") }
         runCLI(args: args, requiresAdmin: !dryRun, title: dryRun ? "Install Dry-Run" : "Install / Upgrade Driver")

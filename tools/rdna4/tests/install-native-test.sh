@@ -853,6 +853,77 @@ elif mode == "check-opengl-uninstalled":
         assert not p.exists() and not p.is_symlink(), ("still present after uninstall", rel)
     trace = (base_arg / "trace").read_text()
     assert "launchctl unsetenv GARNET_GL_ZINK" in trace, trace
+elif mode == "add-afmf-payload":
+    import json
+    variant = sys.argv[3] if len(sys.argv) > 3 else "valid"
+    afmf_dir = payload / "optional/afmf"
+    shutil.rmtree(afmf_dir, ignore_errors=True)
+    afmf_dir.mkdir(parents=True, exist_ok=True)
+    dylib_bytes = b"afmf-layer-v2-fixture\n" if variant == "v2" else b"afmf-layer-fixture\n"
+    (afmf_dir / "libgarnet_afmf_layer.dylib").write_bytes(dylib_bytes)
+    doc = {
+        "file_format_version": "1.2.0",
+        "layer": {
+            "name": "VK_LAYER_GARNET_afmf",
+            "type": "GLOBAL",
+            "library_path": "/usr/local/lib/libgarnet_afmf_layer.dylib",
+            "api_version": "1.4.304",
+            "implementation_version": "1",
+            "description": "Garnet optical-flow frame generation layer",
+            "functions": {
+                "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion",
+                "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
+                "vkGetDeviceProcAddr": "vkGetDeviceProcAddr",
+            },
+            "disable_environment": {"GARNET_AFMF": "0"},
+        },
+    }
+    if variant == "bad-path":
+        doc["layer"]["library_path"] = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_afmf_layer.dylib"
+    elif variant == "bad-name":
+        doc["layer"]["name"] = "VK_LAYER_OTHER_afmf"
+    elif variant == "bad-disable":
+        doc["layer"]["disable_environment"] = {"GARNET_AFMF": "0", "OTHER": "1"}
+    elif variant == "bad-disable-type":
+        doc["layer"]["disable_environment"] = {"GARNET_AFMF": 0}
+    if variant == "bad-json":
+        (afmf_dir / "garnet_afmf_layer.json").write_text('{"layer": {"name": "VK_LAYER_GARNET_afmf"\n')
+    else:
+        (afmf_dir / "garnet_afmf_layer.json").write_text(json.dumps(doc, indent=2) + "\n")
+    write_checksums(payload)
+    if variant == "symlink-payload":
+        os.symlink("libgarnet_afmf_layer.dylib", afmf_dir / "extra-link.dylib")
+elif mode == "check-afmf-installed":
+    lib_dst = root / "usr/local/lib/libgarnet_afmf_layer.dylib"
+    json_dst = root / "usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
+    assert lib_dst.is_file() and not lib_dst.is_symlink(), "missing AFMF dylib"
+    assert json_dst.is_file() and not json_dst.is_symlink(), "missing AFMF manifest"
+    assert lib_dst.read_bytes() == (payload / "optional/afmf/libgarnet_afmf_layer.dylib").read_bytes()
+    assert json_dst.read_bytes() == (payload / "optional/afmf/garnet_afmf_layer.json").read_bytes()
+    for d in (
+        root / "usr/local",
+        root / "usr/local/lib",
+        root / "usr/local/share",
+        root / "usr/local/share/vulkan",
+        root / "usr/local/share/vulkan/implicit_layer.d",
+    ):
+        assert_mode(d, 0o755)
+    assert_mode(lib_dst, 0o755)
+    assert_mode(json_dst, 0o644)
+    trace = (base_arg / "trace").read_text()
+    assert f"codesign --verify --strict {payload / 'optional/afmf/libgarnet_afmf_layer.dylib'}" in trace, trace
+    assert f"chown root:wheel {lib_dst}.garnet-next." in trace, trace
+    assert f"chown root:wheel {json_dst}.garnet-next." in trace, trace
+elif mode == "check-afmf-uninstalled":
+    for rel in (
+        "usr/local/lib/libgarnet_afmf_layer.dylib",
+        "usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json",
+    ):
+        p = root / rel
+        assert not p.exists() and not p.is_symlink(), ("AFMF path left after uninstall", rel)
+    backup, = backups_root.glob("uninstall.*")
+    assert any(path.name.endswith("-libgarnet_afmf_layer.dylib") for path in backup.rglob("*")), "AFMF dylib not backed up"
+    assert any(path.name.endswith("-garnet_afmf_layer.json") for path in backup.rglob("*")), "AFMF manifest not backed up"
 else:
     sys.exit("unknown assertion mode: " + mode)
 PY
@@ -1750,6 +1821,98 @@ PY
     esac
 }
 
+case_afmf_install_and_uninstall() {
+    fresh afmf-install-uninstall
+    check add-afmf-payload valid
+    mkdir -p "$base/root/usr/local/share/vulkan"
+    chmod 700 "$base/root/usr/local" "$base/root/usr/local/share" "$base/root/usr/local/share/vulkan"
+    before_check
+    deploy install --check
+    assert_check_unchanged
+    grep -Fq "AFMF_LIB_INSTALL=$base/root/usr/local/lib/libgarnet_afmf_layer.dylib" "$base/output"
+    grep -Fq "AFMF_MANIFEST_INSTALL=$base/root/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" "$base/output"
+
+    deploy install
+    check installed with-lilu
+    check check-afmf-installed
+
+    before_check
+    deploy uninstall --check
+    assert_check_unchanged
+    grep -Fq "REMOVE=$base/root/usr/local/lib/libgarnet_afmf_layer.dylib" "$base/output"
+    grep -Fq "REMOVE=$base/root/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" "$base/output"
+
+    deploy uninstall
+    check uninstalled
+    check check-afmf-uninstalled
+}
+
+case_afmf_rejections_and_rollback() {
+    local bad_variant
+    for bad_variant in bad-path bad-name bad-disable bad-disable-type bad-json; do
+        fresh "afmf-$bad_variant"
+        check add-afmf-payload "$bad_variant"
+        before_check
+        expect_failure 'Invalid optional/afmf/garnet_afmf_layer.json manifest' deploy install --check
+        assert_check_unchanged
+    done
+
+    fresh afmf-symlink-payload
+    check add-afmf-payload symlink-payload
+    before_check
+    expect_failure 'Refusing symbolic link inside optional/afmf payload' deploy install --check
+    assert_check_unchanged
+
+    fresh afmf-symlink-target-lib
+    check add-afmf-payload valid
+    mkdir -p "$base/root/usr/local/lib" "$base/outside"
+    printf 'keep\n' > "$base/outside/lib.dylib"
+    ln -s "$base/outside/lib.dylib" "$base/root/usr/local/lib/libgarnet_afmf_layer.dylib"
+    before_check
+    expect_failure 'Refusing symbolic-link AFMF install path' deploy install --check
+    assert_check_unchanged
+    [ "$(cat "$base/outside/lib.dylib")" = keep ]
+
+    fresh afmf-symlink-target-dir
+    check add-afmf-payload valid
+    mkdir -p "$base/root/usr/local/share/vulkan" "$base/outside-dir"
+    ln -s "$base/outside-dir" "$base/root/usr/local/share/vulkan/implicit_layer.d"
+    before_check
+    expect_failure 'Refusing symbolic-link AFMF install path' deploy install --check
+    assert_check_unchanged
+
+    fresh afmf-install-rollback
+    check add-afmf-payload valid
+    before
+    export RDNA4_DEPLOY_STUB_FAIL=sync
+    expect_failure 'Installation failed (exit 9)' deploy install
+    unset RDNA4_DEPLOY_STUB_FAIL
+    check rollback 'Library/Application Support/Garnet/backups'
+    [ ! -e "$base/root/usr/local/lib/libgarnet_afmf_layer.dylib" ]
+    [ ! -e "$base/root/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" ]
+
+    fresh afmf-upgrade-and-uninstall-rollback
+    check add-afmf-payload valid
+    deploy install
+    check check-afmf-installed
+    rm -rf "$base/root/Library/Application Support/Garnet/backups"
+    check add-afmf-payload v2
+    before
+    export RDNA4_DEPLOY_STUB_FAIL=sync
+    expect_failure 'Installation failed (exit 9)' deploy install
+    unset RDNA4_DEPLOY_STUB_FAIL
+    check rollback 'Library/Application Support/Garnet/backups'
+    [ "$(cat "$base/root/usr/local/lib/libgarnet_afmf_layer.dylib")" = 'afmf-layer-fixture' ]
+
+    check add-afmf-payload valid
+    before
+    export RDNA4_DEPLOY_STUB_FAIL=sync
+    expect_failure 'Uninstall failed (exit 9)' deploy uninstall
+    unset RDNA4_DEPLOY_STUB_FAIL
+    check rollback 'Library/Application Support/Garnet/backups/uninstall.*'
+    check check-afmf-installed
+}
+
 base=
 failures=0
 run_case() {
@@ -1813,5 +1976,7 @@ run_case z5-opengl-java-tool-options-preservation case_opengl_java_tool_options_
 run_case z6-opengl-rejections-and-rollback case_opengl_rejections_and_rollback
 run_case z7-cpu-x86_64-v3-gate case_cpu_x86_64_v3_gate
 run_case z8-auxkc-amfianchor-and-optin-bootargs case_auxkc_amfianchor_and_optin_bootargs
-printf 'DEPLOY_SUITE cases=43 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z9-afmf-install-and-uninstall case_afmf_install_and_uninstall
+run_case z10-afmf-rejections-and-rollback case_afmf_rejections_and_rollback
+printf 'DEPLOY_SUITE cases=45 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

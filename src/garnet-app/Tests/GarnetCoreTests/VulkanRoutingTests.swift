@@ -182,14 +182,18 @@ func runVulkanRoutingTests(tempRoot: URL, check: (String, Bool) -> Void) throws 
     check("Vulkan enable reports Steam restart advisory when steam_osx is running",
           enableRes.steamRunning && enableRes.steamRestartAdvisory != nil)
 
-    let expRes = try VulkanRoutingManager.setWSIPresentMode(.vramShadow, env: env)
-    check("WSI mode vram-shadow is explicitly experimental and updates session env",
-          expRes.wsiPresentMode == .vramShadow
-          && expRes.wsiPresentMode.isExperimental
+    let shadowRes = try VulkanRoutingManager.setWSIPresentMode(.vramShadow, env: env)
+    check("WSI mode vram-shadow is non-experimental, reflects Full-BAR default-ON with fallbacks, and updates session env",
+          shadowRes.wsiPresentMode == .vramShadow
+          && !shadowRes.wsiPresentMode.isExperimental
           && !VulkanWSIPresentMode.auto.isExperimental
           && !VulkanWSIPresentMode.iosurface.isExperimental
+          && !VulkanWSIPresentMode.metal.isExperimental
+          && !shadowRes.wsiPresentMode.displayName.contains("Experimental")
+          && shadowRes.wsiPresentMode.shortDescription.contains("Full-BAR")
+          && shadowRes.wsiPresentMode.shortDescription.contains("iosurface")
           && runner.launchctlEnv["GARNET_WSI_PRESENT_MODE"] == "vram-shadow"
-          && expRes.message.contains("EXPERIMENTAL"))
+          && !shadowRes.message.contains("EXPERIMENTAL"))
 
     let disRes = try VulkanRoutingManager.disableGlobalRouting(env: env)
     check("Vulkan disable removes LaunchAgent plist and unsets all session env vars",
