@@ -484,6 +484,9 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
     if (visibilityChanged) {
         if (cfg.enabled && ok) {
             ok = ensure_cursor_cm_enabled(hw, hubp);
+            if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmScaleGY), kFp16One);
+            if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmScaleRB), kFp16One);
+            if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmMatrix), 0u);
             if (ok) ok = cursor_write_visibility(hw, hubp, true, cfg.width);
         }
         if (!cfg.enabled) ok = cursor_write_visibility(hw, hubp, false, cfg.width) && ok;

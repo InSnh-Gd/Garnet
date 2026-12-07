@@ -37,7 +37,7 @@ constexpr uint32_t kLmiCoherency = 0x203100, kLmiClean = 0xf, kUmcClean = 0x240;
 constexpr uint32_t kWaitMs = 100, kIdleMs = 1000;
 constexpr uint64_t kJobTimeoutNs = RDNA4N_WAIT_CAP_NS;
 IOLock *gVideoLock;
-volatile uint32_t gPrefixMode = GARNET_VCN_PREFIX_LEGACY39_ENG17;
+volatile uint32_t gPrefixMode = GARNET_VCN_PREFIX_ZERO_CLEAN;
 volatile uint32_t gWorkloadSwitch = 0u;
 volatile uint32_t gVtEnabled = 1u;
 volatile uint32_t gVtBootLatched = 0u;
@@ -690,29 +690,42 @@ void sync_vcn_perf_hints(BringupContext &ctx, bool forceRestore) {
             video.perfHint.queried_dclk0_mhz = static_cast<uint16_t>(GARNET_VCN_DCLK0_FALLBACK_MHZ);
         }
     }
+    if (anyPower && !video.suspended && !forceRestore && video.perfHint.queried_vclk0_mhz == 0u) {
+        uint32_t maxVclkMhz = 0u;
+        if (smu_query_dpm_max_mhz(*ctx.dev, PPCLK::VCLK_0, &maxVclkMhz)) {
+            video.perfHint.queried_vclk0_mhz = static_cast<uint16_t>(maxVclkMhz);
+        } else {
+            video.perfHint.queried_vclk0_mhz = static_cast<uint16_t>(GARNET_VCN_VCLK0_FALLBACK_MHZ);
+        }
+    }
     const auto act = garnet_vcn_perf_hint_plan(&video.perfHint, anyPower ? 1 : 0,
                                                video.suspended ? 1 : 0, forceRestore ? 1 : 0);
-    if (!act.send_df_cstate && !act.send_dclk0_min) return;
+    if (!act.send_df_cstate && !act.send_dclk0_min && !act.send_vclk0_min) return;
     SmuSeq seq;
     if (!seq.held) {
-        garnet_vcn_perf_hint_commit(&video.perfHint, act, 0, 0);
+        garnet_vcn_perf_hint_commit_v2(&video.perfHint, act, 0, 0, 0);
         return;
     }
     kern_return_t dfKr = kIOReturnSuccess;
     kern_return_t dclkKr = kIOReturnSuccess;
+    kern_return_t vclkKr = kIOReturnSuccess;
     if (!act.df_cstate_allow) {
         if (act.send_df_cstate) dfKr = smu_set_external_client_df_cstate_allow(*ctx.dev, false);
         if (act.send_dclk0_min) dclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::DCLK_0, act.dclk0_min_mhz, 0u);
+        if (act.send_vclk0_min) vclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::VCLK_0, act.vclk0_min_mhz, 0u);
     } else {
+        if (act.send_vclk0_min) vclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::VCLK_0, 0u, 0u);
         if (act.send_dclk0_min) dclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::DCLK_0, 0u, 0u);
         if (act.send_df_cstate) dfKr = smu_set_external_client_df_cstate_allow(*ctx.dev, true);
     }
-    garnet_vcn_perf_hint_commit(&video.perfHint, act,
-                                dfKr == kIOReturnSuccess ? 1 : 0,
-                                dclkKr == kIOReturnSuccess ? 1 : 0);
-    AMDGPU_LOG("vcn", "perf hints: df_cstate_allow=%u (kr=%#x) dclk0_min=%u MHz (kr=%#x) active=%u force=%u",
+    garnet_vcn_perf_hint_commit_v2(&video.perfHint, act,
+                                   dfKr == kIOReturnSuccess ? 1 : 0,
+                                   dclkKr == kIOReturnSuccess ? 1 : 0,
+                                   vclkKr == kIOReturnSuccess ? 1 : 0);
+    AMDGPU_LOG("vcn", "perf hints: df_cstate_allow=%u (kr=%#x) dclk0_min=%u MHz (kr=%#x) vclk0_min=%u MHz (kr=%#x) active=%u force=%u",
                static_cast<unsigned>(act.df_cstate_allow), dfKr,
                static_cast<unsigned>(act.dclk0_min_mhz), dclkKr,
+               static_cast<unsigned>(act.vclk0_min_mhz), vclkKr,
                anyPower ? 1u : 0u, forceRestore ? 1u : 0u);
 }
 

@@ -49,7 +49,7 @@ struct Device {
     GarnetVcnJobSlot scratchBatch[GARNET_VCN_QUEUE_MAX_INFLIGHT] {};
     bool rebindAllAfterDrain = false;
     garnet_vcn_workload_state_t workload { GARNET_SMU_WORKLOAD_DEFAULT, 0u };
-    garnet_vcn_perf_hint_state_t perfHint { 0u, 0u, 0u, 0u };
+    garnet_vcn_perf_hint_state_t perfHint { 0u, 0u, 0u, 0u, 0u, 0u };
     uint64_t prefixFullCount = 0;
     uint64_t prefixTrimCount = 0;
     uint64_t prefixZeroCount = 0;

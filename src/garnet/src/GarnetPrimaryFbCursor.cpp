@@ -487,6 +487,8 @@ bool AMDGarnetPrimaryFramebuffer::programCursorHardwareLocked(bool moveOnly, boo
             if (moveOnly && !fCursorNeedsProgram) {
                 ok = rdna4cursor::move_cursor_plane(hw, cfg, visibilityChanged);
             } else {
+                amdgpu::storeFence();
+                (void)amdgpu::gmc_hdp_flush(*dev);
                 ok = rdna4cursor::program_cursor_plane(hw, cfg);
                 if (ok) {
                     fCursorProgrammedSlot = fCursorActiveSlot;

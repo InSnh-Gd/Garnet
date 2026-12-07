@@ -115,8 +115,8 @@ void telemetry_refresh_cb(thread_call_param_t, thread_call_param_t) {
 							in3.uclkActivityPct = smuRes.metrics.AverageUclkActivity;
 							in3.fclkMhz         = smuRes.metrics.CurrClock[SMUClk::FCLK];
 							in3.socclkMhz       = smuRes.metrics.CurrClock[SMUClk::SOCCLK];
-							in3.dclkMhz         = smuRes.metrics.CurrClock[SMUClk::DCLK_0];
-							in3.vclkMhz         = smuRes.metrics.CurrClock[SMUClk::VCLK_0];
+							in3.dclkMhz         = smu_effective_dclk0_mhz(smuRes.metrics);
+							in3.vclkMhz         = smu_effective_vclk0_mhz(smuRes.metrics);
 							in3.pcieGen         = smuRes.metrics.PcieRate;
 							in3.pcieWidth       = smuRes.metrics.PcieWidth;
 							GarnetTelemetryV3 snap3 {};

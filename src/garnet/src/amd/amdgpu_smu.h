@@ -214,6 +214,18 @@ constexpr uint32_t smu_effective_gfxclk_mhz(const SmuMetrics &m) {
     return m.CurrClock[SMUClk::GFXCLK];
 }
 
+constexpr uint32_t smu_effective_dclk0_mhz(const SmuMetrics &m) {
+    if (m.AverageDclk0Frequency != 0u) return m.AverageDclk0Frequency;
+    if (m.MovingAverageDclk0Frequency != 0u) return m.MovingAverageDclk0Frequency;
+    return m.CurrClock[SMUClk::DCLK_0];
+}
+
+constexpr uint32_t smu_effective_vclk0_mhz(const SmuMetrics &m) {
+    if (m.AverageVclk0Frequency != 0u) return m.AverageVclk0Frequency;
+    if (m.MovingAverageVclk0Frequency != 0u) return m.MovingAverageVclk0Frequency;
+    return m.CurrClock[SMUClk::VCLK_0];
+}
+
 constexpr bool smu_metrics_plausible(const SmuMetrics &m) {
     const uint32_t gfx = smu_effective_gfxclk_mhz(m);
     if (gfx > 4500u) return false;

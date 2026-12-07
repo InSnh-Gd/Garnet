@@ -383,7 +383,10 @@ void test_move_visibility_only_controls() {
 	check(mock.regs[rdna4cursor::kSeg2DppCursorCmControl] == rdna4cursor::cursor_cm_control_word(false),
 	      "visibility off clears CUR0_EN");
 
-	// Re-show via move_cursor_plane must preserve 64-px pitch and bracket with OTG lock.
+	// Re-show via move_cursor_plane must preserve 64-px pitch, restore unity CM scale, and bracket with OTG lock.
+	mock.regs[rdna4cursor::kSeg2DppCursorCmScaleGY] = 0u;
+	mock.regs[rdna4cursor::kSeg2DppCursorCmScaleRB] = 0u;
+	mock.regs[rdna4cursor::kSeg2DppCursorCmMatrix] = 1u;
 	mock.clearLog();
 	cfg.enabled = true;
 	check(rdna4cursor::move_cursor_plane(mock.hw(), cfg, true), "re-show 64x64 cursor via move_cursor_plane");
@@ -395,6 +398,10 @@ void test_move_visibility_only_controls() {
 	check(mock.regs[rdna4cursor::kSeg2HubpCursorControl] == rdna4cursor::cursor_control_word(true, 64u) &&
 	      ((mock.regs[rdna4cursor::kSeg2HubpCursorControl] >> 16) & 3u) == 0u,
 	      "re-show preserves PITCH=0 (64 px) in CURSOR_CONTROL");
+	check(mock.regs[rdna4cursor::kSeg2DppCursorCmScaleGY] == rdna4cursor::kFp16One &&
+	          mock.regs[rdna4cursor::kSeg2DppCursorCmScaleRB] == rdna4cursor::kFp16One &&
+	          mock.regs[rdna4cursor::kSeg2DppCursorCmMatrix] == 0u,
+	      "re-show restores DPP cursor CM unity scale (prevents all-black cursor)");
 
 	// Fail on intermediate write during visibility change: OTG lock must still be released.
 	mock.clearLog();

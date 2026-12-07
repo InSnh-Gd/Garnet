@@ -295,6 +295,28 @@ int main() {
     expect(amdgpu::smu_effective_gfxclk_mhz(fb) == 1000u,
            "zero PreDs and PostDs falls back to CurrClock[GFXCLK]");
 
+    // Effective VCN0 DCLK/VCLK prefer average frequency over DPG/deep-sleep CurrClock 25 MHz.
+    amdgpu::SmuMetrics vcnClk = active;
+    vcnClk.CurrClock[amdgpu::SMUClk::DCLK_0] = 25u;
+    vcnClk.CurrClock[amdgpu::SMUClk::VCLK_0] = 25u;
+    vcnClk.AverageDclk0Frequency = 1600u;
+    vcnClk.AverageVclk0Frequency = 1920u;
+    expect(amdgpu::smu_effective_dclk0_mhz(vcnClk) == 1600u &&
+           amdgpu::smu_effective_vclk0_mhz(vcnClk) == 1920u,
+           "VCN0 clock helpers prefer AverageDclk0/Vclk0Frequency over 25 MHz CurrClock");
+    vcnClk.AverageDclk0Frequency = 0u;
+    vcnClk.AverageVclk0Frequency = 0u;
+    vcnClk.MovingAverageDclk0Frequency = 1400u;
+    vcnClk.MovingAverageVclk0Frequency = 1700u;
+    expect(amdgpu::smu_effective_dclk0_mhz(vcnClk) == 1400u &&
+           amdgpu::smu_effective_vclk0_mhz(vcnClk) == 1700u,
+           "VCN0 clock helpers fall back to MovingAverage when Average is 0");
+    vcnClk.MovingAverageDclk0Frequency = 0u;
+    vcnClk.MovingAverageVclk0Frequency = 0u;
+    expect(amdgpu::smu_effective_dclk0_mhz(vcnClk) == 25u &&
+           amdgpu::smu_effective_vclk0_mhz(vcnClk) == 25u,
+           "VCN0 clock helpers fall back to CurrClock when averages are 0");
+
     // Plausibility rejects corrupted/shifted fields.
     amdgpu::SmuMetrics badClk = active;
     badClk.AverageGfxclkFrequencyPreDs = 5500u;

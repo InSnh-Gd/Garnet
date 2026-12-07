@@ -735,11 +735,12 @@ IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint
         return kIOReturnNotFound;
     }
 
-    // G5 WindowServer-priority credit scheduler for non-WS apps.
+    // G5 WindowServer-priority credit scheduler for non-WS GFX/compute/SDMA apps.
+    // Exempt VCN submits: VCN0 is an independent hardware engine that does not touch the GFX ring.
     const uint64_t nowNs = n1c_now_ns();
     if (s->ws) {
         g5_note_ws_submit(nowNs);
-    } else if (s->isApp && g5_on() && !g5_credit_check(s, nowNs)) {
+    } else if (v.ipType != RDNA4N_HW_IP_VCN_UNIFIED && s->isApp && g5_on() && !g5_credit_check(s, nowNs)) {
         IOLockUnlock(s->lock);
         return kIOReturnBusy;
     }

@@ -708,49 +708,58 @@ static bool test_vcn_control_and_prefix_switches() {
                 "VCN perf hints idle on init emit no SMU traffic");
     ok &= check(garnet_vcn_perf_hint_active_dclk_mhz(0u) == GARNET_VCN_DCLK0_FALLBACK_MHZ &&
                 garnet_vcn_perf_hint_active_dclk_mhz(1600u) == 1600u &&
-                garnet_vcn_perf_hint_active_dclk_mhz(2600u) == GARNET_VCN_DCLK0_MAX_CAP_MHZ,
-                "VCN active DCLK0 floor uses queried DPM max capped at 2000 MHz with 1000 MHz fallback");
+                garnet_vcn_perf_hint_active_dclk_mhz(2600u) == GARNET_VCN_DCLK0_MAX_CAP_MHZ &&
+                garnet_vcn_perf_hint_active_vclk_mhz(0u) == GARNET_VCN_VCLK0_FALLBACK_MHZ &&
+                garnet_vcn_perf_hint_active_vclk_mhz(1900u) == 1900u &&
+                garnet_vcn_perf_hint_active_vclk_mhz(3000u) == GARNET_VCN_VCLK0_MAX_CAP_MHZ,
+                "VCN active DCLK0/VCLK0 floors use queried DPM max capped cleanly with fallback");
     ph.queried_dclk0_mhz = 1600u;
+    ph.queried_vclk0_mhz = 1900u;
     phAct = garnet_vcn_perf_hint_plan(&ph, 1, 0, 0);
     ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 0u &&
-                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 1600u,
-                "VCN power-up disallows DF C-state (0x3B=0) and raises DCLK0 soft-min");
+                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 1600u &&
+                phAct.send_vclk0_min == 1u && phAct.vclk0_min_mhz == 1900u,
+                "VCN power-up disallows DF C-state (0x3B=0) and raises DCLK0/VCLK0 soft-min");
     // Failed power-up send stays dirty & conservatively marks disallowed so teardown still restores 1
-    garnet_vcn_perf_hint_commit(&ph, phAct, 0, 1);
-    ok &= check(ph.df_cstate_disallowed == 1u && ph.dirty == 1u && ph.applied_dclk0_mhz == 1600u,
+    garnet_vcn_perf_hint_commit_v2(&ph, phAct, 0, 1, 1);
+    ok &= check(ph.df_cstate_disallowed == 1u && ph.dirty == 1u &&
+                ph.applied_dclk0_mhz == 1600u && ph.applied_vclk0_mhz == 1900u,
                 "failed DF C-state disallow conservatively tracks active so teardown restores allow=1");
     phAct = garnet_vcn_perf_hint_plan(&ph, 1, 0, 0);
     ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 0u,
                 "dirty DF C-state retries while VCN remains active");
-    garnet_vcn_perf_hint_commit(&ph, phAct, 1, 1);
+    garnet_vcn_perf_hint_commit_v2(&ph, phAct, 1, 1, 1);
     phAct = garnet_vcn_perf_hint_plan(&ph, 1, 0, 0);
-    ok &= check(!phAct.send_df_cstate && !phAct.send_dclk0_min,
+    ok &= check(!phAct.send_df_cstate && !phAct.send_dclk0_min && !phAct.send_vclk0_min,
                 "applied VCN perf hints are idempotent while instances stay active");
-    // Power-down restores DF C-state allow=1 and releases DCLK0 soft-min=0
+    // Power-down restores DF C-state allow=1 and releases DCLK0/VCLK0 soft-min=0
     phAct = garnet_vcn_perf_hint_plan(&ph, 0, 0, 0);
     ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 1u &&
-                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u,
-                "VCN power-down restores DF C-state allow=1 and releases DCLK0 soft-min");
-    garnet_vcn_perf_hint_commit(&ph, phAct, 1, 1);
+                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u &&
+                phAct.send_vclk0_min == 1u && phAct.vclk0_min_mhz == 0u,
+                "VCN power-down restores DF C-state allow=1 and releases DCLK0/VCLK0 soft-min");
+    garnet_vcn_perf_hint_commit_v2(&ph, phAct, 1, 1, 1);
     phAct = garnet_vcn_perf_hint_plan(&ph, 0, 0, 0);
-    ok &= check(!phAct.send_df_cstate && !phAct.send_dclk0_min &&
-                ph.df_cstate_disallowed == 0u && ph.applied_dclk0_mhz == 0u,
+    ok &= check(!phAct.send_df_cstate && !phAct.send_dclk0_min && !phAct.send_vclk0_min &&
+                ph.df_cstate_disallowed == 0u && ph.applied_dclk0_mhz == 0u && ph.applied_vclk0_mhz == 0u,
                 "restored VCN perf hints are idempotent while idle");
-    // Unconditional teardown/error restore ALWAYS sends 0x3B(1) + DCLK0(0), even if active or already idle
+    // Unconditional teardown/error restore ALWAYS sends 0x3B(1) + DCLK0(0) + VCLK0(0)
     phAct = garnet_vcn_perf_hint_plan(&ph, 1, 0, 1);
     ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 1u &&
-                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u,
-                "teardown/error forceRestore unconditionally restores DF C-state allow=1 and DCLK0=0");
+                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u &&
+                phAct.send_vclk0_min == 1u && phAct.vclk0_min_mhz == 0u,
+                "teardown/error forceRestore unconditionally restores DF C-state allow=1 and DCLK0/VCLK0=0");
     // Suspended VCN forces restore even when powerUnconfirmed is still set
-    garnet_vcn_perf_hint_commit(&ph, garnet_vcn_perf_hint_plan(&ph, 1, 0, 0), 1, 1);
+    garnet_vcn_perf_hint_commit_v2(&ph, garnet_vcn_perf_hint_plan(&ph, 1, 0, 0), 1, 1, 1);
     phAct = garnet_vcn_perf_hint_plan(&ph, 1, 1, 0);
     ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 1u &&
-                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u,
-                "suspended VCN forces DF C-state allow=1 and DCLK0=0");
-    // S3 resume invalidates cached DCLK0 query and marks dirty when previously active
+                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u &&
+                phAct.send_vclk0_min == 1u && phAct.vclk0_min_mhz == 0u,
+                "suspended VCN forces DF C-state allow=1 and DCLK0/VCLK0=0");
+    // S3 resume invalidates cached DCLK0/VCLK0 queries and marks dirty when previously active
     garnet_vcn_perf_hint_on_resume(&ph);
-    ok &= check(ph.queried_dclk0_mhz == 0u && ph.dirty == 1u,
-                "S3 resume resets cached DCLK0 DPM query and marks perf hints dirty");
+    ok &= check(ph.queried_dclk0_mhz == 0u && ph.queried_vclk0_mhz == 0u && ph.dirty == 1u,
+                "S3 resume resets cached DCLK0/VCLK0 DPM queries and marks perf hints dirty");
 
     return ok;
 }
