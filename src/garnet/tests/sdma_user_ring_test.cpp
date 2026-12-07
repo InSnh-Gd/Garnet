@@ -157,6 +157,20 @@ struct TestRig {
 };
 
 static void test_multi_sku_slot_gating() {
+    // Pin exact GC 12.0.0 SDMA QUEUE1/2 MMIO offsets (0x58 dword stride across both instances).
+    check(kSDMA_QUEUE_STRIDE == 0x58u, "SDMA v7.0 queue register stride is 0x58 dwords");
+    check(kSDMARegOffsets_gc_12_0_0.QUEUE0_RB_CNTL + kSDMA_QUEUE_STRIDE == 0x00d8u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_IB_CNTL + kSDMA_QUEUE_STRIDE == 0x00e1u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_DOORBELL + kSDMA_QUEUE_STRIDE == 0x00e7u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_DOORBELL_OFFSET + kSDMA_QUEUE_STRIDE == 0x00e9u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_RB_WPTR_POLL_ADDR_LO + kSDMA_QUEUE_STRIDE == 0x00f0u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_MINOR_PTR_UPDATE + kSDMA_QUEUE_STRIDE == 0x00f3u,
+          "SDMA0 QUEUE1 offsets match gc_12_0_0_offset.h (0x00d8..0x00f3)");
+    check(kSDMARegOffsets_gc_12_0_0.QUEUE0_RB_CNTL + 2u * kSDMA_QUEUE_STRIDE == 0x0130u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_RB_CNTL + kSDMA1_REG_OFFSET + kSDMA_QUEUE_STRIDE == 0x06d8u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_RB_CNTL + kSDMA1_REG_OFFSET + 2u * kSDMA_QUEUE_STRIDE == 0x0730u,
+          "SDMA0 QUEUE2 and SDMA1 QUEUE1/2 offsets match gc_12_0_0_offset.h");
+
     check(garnet_sdma_engine_count_for_sku(0x0c0000u, false) == 1u,
           "Navi 44 (GC 12.0.0) reports 1 SDMA engine");
     check(garnet_sdma_engine_count_for_sku(0x0c0001u, true) == 2u,

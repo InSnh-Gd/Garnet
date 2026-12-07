@@ -35,7 +35,7 @@ constexpr uint32_t kSDMA1_REG_OFFSET         = 0x600u;
 constexpr uint32_t kSDMA1_HYP_DEC_REG_OFFSET = 0x20u;
 constexpr uint32_t kSDMA0_HYP_DEC_REG_START  = 0x5880u;
 constexpr uint32_t kSDMA0_HYP_DEC_REG_END    = 0x589au;
-constexpr uint32_t kSDMA_QUEUE_STRIDE        = 0x80u;
+constexpr uint32_t kSDMA_QUEUE_STRIDE        = 0x58u; /* gc_12_0_0: QUEUE0 0x80 -> QUEUE1 0xd8 -> QUEUE2 0x130 */
 
 // SDMA packet opcodes and sub-opcodes (AMD MIT sdma_pkt_open.h).
 constexpr uint32_t SDMA_OP_NOP                 = 0u;
