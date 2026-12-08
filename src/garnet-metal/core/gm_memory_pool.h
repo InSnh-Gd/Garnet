@@ -39,6 +39,13 @@ enum {
     GM_HEAP_PLACEMENT = 1u,
 };
 
+/* Metal hazard tracking modes (matching MTLHazardTrackingMode). */
+enum {
+    GM_HAZARD_DEFAULT   = 0u,
+    GM_HAZARD_UNTRACKED = 1u,
+    GM_HAZARD_TRACKED   = 2u,
+};
+
 /* Metal purgeable states (matching MTLPurgeableState). */
 enum {
     GM_PURGEABLE_KEEP_CURRENT = 1u,
@@ -277,6 +284,24 @@ gm_heap_placement_t gm_heap_plan_placement(const gm_vk_device_t *vkd,
 bool     gm_heap_validate_subresource(uint32_t heap_type, uint32_t heap_storage,
                                       uint32_t res_storage, bool has_explicit_offset,
                                       bool is_optimal_texture);
+
+/* Validate heap subresource type/offset, storage mode, CPU cache mode, and hazard tracking mode. */
+bool     gm_heap_validate_resource_options(uint32_t heap_type,
+                                           uint32_t heap_storage,
+                                           uint32_t heap_cpu_cache,
+                                           uint32_t heap_hazard,
+                                           uint32_t res_storage,
+                                           uint32_t res_cpu_cache,
+                                           uint32_t res_hazard,
+                                           bool has_explicit_offset,
+                                           bool is_optimal_texture);
+
+/* Validate explicit placement offset, non-zero size, alignment/granularity, and overflow-safe bounds. */
+bool     gm_heap_validate_placement_range(uint64_t heap_size,
+                                          uint64_t offset,
+                                          uint64_t size,
+                                          uint64_t alignment,
+                                          uint64_t granularity);
 
 /* Purgeable state transition (initial NonVolatile). */
 uint32_t gm_heap_set_purgeable(uint32_t *cur_state, uint32_t req_state);

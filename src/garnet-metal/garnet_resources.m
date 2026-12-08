@@ -636,6 +636,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                           heap:(RDNA4Heap *)heap {
     self = [super init];
     if (!self) return nil;
+    if (heap && len == 0u) return nil;
     _dev = dev;
     _len = len;
     _sm = (opts >> 4) & 0xfu;
@@ -900,7 +901,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
 - (instancetype)initWithDevice:(id)dev length:(NSUInteger)len options:(MTLResourceOptions)opts
                           heap:(RDNA4Heap *)heap placementOffset:(NSUInteger)offset {
     self = [super init];
-    if (!self || !heap) return nil;
+    if (!self || !heap || len == 0u) return nil;
     _dev = dev;
     _len = len;
     _sm = (opts >> 4) & 0xfu;
@@ -910,7 +911,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     _hpHeap = heap;
     _resUid = rdna4_resource_uid(NULL);
     _purgeState = GM_PURGEABLE_NON_VOLATILE;
-    const VkDeviceSize vkLen = (VkDeviceSize)(len ? len : 16u);
+    const VkDeviceSize vkLen = (VkDeviceSize)len;
     if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_buffer || heap->_backing.mem == VK_NULL_HANDLE)
         return nil;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
@@ -927,9 +928,15 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     };
     if (vk->create_buffer(RDNA4R.dev, &bci, NULL, &_buf) != VK_SUCCESS) return nil;
     VkMemoryRequirements mr;
-    rdna4_requirements2(_buf, VK_NULL_HANDLE, &mr, NULL, NULL, NO);
-    uint64_t align = mr.alignment ? (uint64_t)mr.alignment : 256ull;
-    if ((offset & (align - 1ull)) != 0ull || offset > heap->_size || (uint64_t)mr.size > heap->_size - offset) {
+    BOOL requiresDed = NO;
+    rdna4_requirements2(_buf, VK_NULL_HANDLE, &mr, NULL, &requiresDed, NO);
+    uint64_t align = (mr.alignment > 256ull) ? (uint64_t)mr.alignment : 256ull;
+    uint64_t gran = (RDNA4R.ok && RDNA4R.lim.bufferImageGranularity)
+        ? (uint64_t)RDNA4R.lim.bufferImageGranularity : 1ull;
+    if (requiresDed ||
+        !gm_heap_validate_placement_range((uint64_t)heap->_size, (uint64_t)offset,
+                                          (uint64_t)mr.size, align, gran) ||
+        heap->_backing.mt >= 32u || (mr.memoryTypeBits & (1u << heap->_backing.mt)) == 0u) {
         vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
         _buf = VK_NULL_HANDLE;
         return nil;
@@ -1117,7 +1124,8 @@ static void gm_ios_cf_release_cb(void *arg) {
     if (_hpHeap && __atomic_load_n(&_hpEncodeRefs, __ATOMIC_SEQ_CST) == 0u) {
         uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
         if (aid) {
-            [(RDNA4Heap *)_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:NO];
+            BOOL immediate = ([(RDNA4Heap *)_hpHeap type] == MTLHeapTypePlacement);
+            [(RDNA4Heap *)_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:immediate];
         }
     }
 }

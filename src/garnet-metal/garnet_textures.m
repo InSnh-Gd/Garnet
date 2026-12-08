@@ -1665,9 +1665,15 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
     VkImage image = VK_NULL_HANDLE;
     if (vk->create_image(RDNA4R.dev, &plan.create, NULL, &image) != VK_SUCCESS) return nil;
     VkMemoryRequirements mr;
-    rdna4_requirements2(VK_NULL_HANDLE, image, &mr, NULL, NULL, YES);
+    BOOL requiresDedicated = NO;
+    rdna4_requirements2(VK_NULL_HANDLE, image, &mr, NULL, &requiresDedicated, YES);
     uint64_t align = mr.alignment ? (uint64_t)mr.alignment : 4096ull;
-    if ((offset & (align - 1ull)) != 0ull || offset > heap->_size || (uint64_t)mr.size > heap->_size - offset) {
+    uint64_t gran = (RDNA4R.ok && RDNA4R.lim.bufferImageGranularity)
+        ? (uint64_t)RDNA4R.lim.bufferImageGranularity : 1ull;
+    if (requiresDedicated ||
+        !gm_heap_validate_placement_range((uint64_t)heap->_size, (uint64_t)offset,
+                                          (uint64_t)mr.size, align, gran) ||
+        heap->_backing.mt >= 32u || (mr.memoryTypeBits & (1u << heap->_backing.mt)) == 0u) {
         vk->destroy_image(RDNA4R.dev, image, NULL);
         return nil;
     }
@@ -3162,7 +3168,8 @@ static void gm_linimg_retire_cb(void *arg) {
     if (_hpHeap && __atomic_load_n(&_hpEncodeRefs, __ATOMIC_SEQ_CST) == 0u) {
         uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
         if (aid) {
-            [(RDNA4Heap *)_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:NO];
+            BOOL immediate = ([(RDNA4Heap *)_hpHeap type] == MTLHeapTypePlacement);
+            [(RDNA4Heap *)_hpHeap rdna4ReleaseAliasSpan:aid immediateIfIdle:immediate];
         }
     }
 }

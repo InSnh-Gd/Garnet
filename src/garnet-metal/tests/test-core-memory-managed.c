@@ -930,6 +930,74 @@ static void test_heap_reuse_highwater_and_alias_gate(void) {
     gm_heap_alias_gate_destroy(&gate);
 }
 
+static void test_heap_subresource_and_placement_validation(void) {
+    /* 1. Subresource type/offset and storage-mode validation (both buffers and textures). */
+    assert(gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, true, false));
+    assert(gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, true, true));
+    assert(gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_SHARED, GM_STORAGE_SHARED, true, false));
+    assert(gm_heap_validate_subresource(GM_HEAP_AUTOMATIC, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, false, false));
+    assert(gm_heap_validate_subresource(GM_HEAP_AUTOMATIC, GM_STORAGE_SHARED, GM_STORAGE_SHARED, false, true));
+
+    /* Storage-mode mismatches rejected on both placement and automatic heaps. */
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_SHARED, true, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_SHARED, true, true));
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_SHARED, GM_STORAGE_PRIVATE, true, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_AUTOMATIC, GM_STORAGE_PRIVATE, GM_STORAGE_SHARED, false, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_AUTOMATIC, GM_STORAGE_SHARED, GM_STORAGE_PRIVATE, false, true));
+
+    /* Offset-vs-heap-type mismatch, Memoryless, and out-of-range enums rejected. */
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, false, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_AUTOMATIC, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, true, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_MEMORYLESS, GM_STORAGE_MEMORYLESS, true, true));
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_MEMORYLESS, true, true));
+    assert(!gm_heap_validate_subresource(2u, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, true, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, 4u, 4u, true, false));
+
+    /* 2. Full resource options: storage, CPU cache, and hazard tracking normalization. */
+    /* Heap hazard Default(0) resolves to Untracked(1); resource Default(0) inherits heap mode. */
+    assert(gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_DEFAULT,
+                                             GM_STORAGE_PRIVATE, 0u, GM_HAZARD_DEFAULT, true, false));
+    assert(gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_DEFAULT,
+                                             GM_STORAGE_PRIVATE, 0u, GM_HAZARD_UNTRACKED, true, false));
+    assert(!gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_DEFAULT,
+                                              GM_STORAGE_PRIVATE, 0u, GM_HAZARD_TRACKED, true, false));
+    assert(gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_TRACKED,
+                                             GM_STORAGE_PRIVATE, 0u, GM_HAZARD_DEFAULT, true, false));
+    assert(gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_TRACKED,
+                                             GM_STORAGE_PRIVATE, 0u, GM_HAZARD_TRACKED, true, false));
+    assert(!gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_TRACKED,
+                                              GM_STORAGE_PRIVATE, 0u, GM_HAZARD_UNTRACKED, true, false));
+    /* Invalid hazard mode (3), CPU cache mismatch, and storage mismatch rejected. */
+    assert(!gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_UNTRACKED,
+                                              GM_STORAGE_PRIVATE, 0u, 3u, true, false));
+    assert(!gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_UNTRACKED,
+                                              GM_STORAGE_PRIVATE, 1u, GM_HAZARD_UNTRACKED, true, false));
+    assert(!gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_UNTRACKED,
+                                              GM_STORAGE_SHARED, 0u, GM_HAZARD_UNTRACKED, true, false));
+    assert(!gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_UNTRACKED,
+                                              GM_STORAGE_SHARED, 0u, GM_HAZARD_UNTRACKED, true, true));
+
+    /* 3. Placement range validation: zero-length, alignment, granularity, OOB, overflow. */
+    const uint64_t heap_sz = 65536ull;
+    assert(gm_heap_validate_placement_range(heap_sz, 0ull, 1024ull, 256ull, 1ull));
+    assert(gm_heap_validate_placement_range(heap_sz, 0ull, heap_sz, 256ull, 4096ull));
+    assert(gm_heap_validate_placement_range(heap_sz, heap_sz - 256ull, 256ull, 256ull, 1ull));
+    /* Zero-length placement buffer & zero-sized heap MUST be rejected. */
+    assert(!gm_heap_validate_placement_range(heap_sz, 0ull, 0ull, 256ull, 1ull));
+    assert(!gm_heap_validate_placement_range(0ull, 0ull, 256ull, 256ull, 1ull));
+    /* Misaligned to alignment or bufferImageGranularity, or non-pow2 alignment/granularity. */
+    assert(!gm_heap_validate_placement_range(heap_sz, 1ull, 1024ull, 256ull, 1ull));
+    assert(!gm_heap_validate_placement_range(heap_sz, 1ull, 4096ull, 4096ull, 1ull));
+    assert(!gm_heap_validate_placement_range(heap_sz, 256ull, 1024ull, 256ull, 4096ull));
+    assert(!gm_heap_validate_placement_range(heap_sz, 0ull, 1024ull, 24ull, 1ull));
+    assert(!gm_heap_validate_placement_range(heap_sz, 0ull, 1024ull, 256ull, 3000ull));
+    /* Out-of-bounds and 64-bit wraparound offsets MUST be rejected. */
+    assert(!gm_heap_validate_placement_range(heap_sz, heap_sz, 256ull, 256ull, 1ull));
+    assert(!gm_heap_validate_placement_range(heap_sz, heap_sz - 256ull, 512ull, 256ull, 1ull));
+    assert(!gm_heap_validate_placement_range(heap_sz, UINT64_MAX & ~255ull, 256ull, 256ull, 1ull));
+    assert(!gm_heap_validate_placement_range(UINT64_MAX, UINT64_MAX & ~4095ull, 4096ull, 4096ull, 1ull));
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_promotion_bda_and_hysteresis();
@@ -941,6 +1009,7 @@ int main(void) {
     test_v021_oom_flush_and_wait_idle_retry();
     test_eager_managed_vram_bda_init_sync_and_pool_improvements();
     test_heap_reuse_highwater_and_alias_gate();
+    test_heap_subresource_and_placement_validation();
     puts("PASS test-core-memory-managed");
     return 0;
 }

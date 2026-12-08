@@ -188,11 +188,24 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
     self = [super init];
     if (!self) return nil;
     pthread_mutex_init(&_allocMu, NULL);
+    gm_heap_alloc_init(&_alloc, 0ull);
+    gm_heap_alias_gate_init(&_aliasGate);
+    if (!desc || desc.size == 0u ||
+        (desc.type != MTLHeapTypeAutomatic && desc.type != MTLHeapTypePlacement) ||
+        desc.storageMode == MTLStorageModeMemoryless || desc.storageMode > MTLStorageModePrivate ||
+        desc.hazardTrackingMode > MTLHazardTrackingModeTracked) {
+        RDNA4LOG_WARN("newHeapWithDescriptor: NIL: invalid descriptor (size=%lu type=%lu storage=%lu hazard=%lu)",
+                      desc ? (unsigned long)desc.size : 0ul,
+                      desc ? (unsigned long)desc.type : 0ul,
+                      desc ? (unsigned long)desc.storageMode : 0ul,
+                      desc ? (unsigned long)desc.hazardTrackingMode : 0ul);
+        return nil;
+    }
     _dev = dev;
     _size = desc.size;
     _sm = desc.storageMode;
     _cm = desc.cpuCacheMode;
-    _hz = desc.hazardTrackingMode;
+    _hz = desc.hazardTrackingMode ? desc.hazardTrackingMode : MTLHazardTrackingModeUntracked;
     _type = desc.type;
     _lbl = nil;
     _members = [NSHashTable weakObjectsHashTable];
@@ -201,7 +214,6 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
     atomic_init(&_liveTextureCount, 0u);
     _purgeState = GM_PURGEABLE_NON_VOLATILE;
     gm_heap_alloc_init(&_alloc, (uint64_t)_size);
-    gm_heap_alias_gate_init(&_aliasGate);
     _hb = [RDNA4HeapBacking new];
 
     /* Allocate Vulkan backing memory using budgeted Dual-BAR placement with OOM fallback. */
@@ -567,8 +579,9 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
                                         lease:(uint64_t *)leaseOut rangeSize:(uint64_t *)rangeOut error:(NSError **)err {
     (void)buf; (void)img; (void)hostImport;
     if (_type != MTLHeapTypePlacement || requiresDedicated || _backing.mem == VK_NULL_HANDLE ||
-        !mr.size || offset > _size || mr.size > _size - offset ||
-        (mr.alignment > 1u && (offset % mr.alignment) != 0u)) {
+        !gm_heap_validate_placement_range((uint64_t)_size, (uint64_t)offset, (uint64_t)mr.size,
+                                          (uint64_t)(mr.alignment ?: 1u), 1ull) ||
+        _backing.mt >= 32u || (mr.memoryTypeBits & (1u << _backing.mt)) == 0u) {
         if (err) *err = rdna4_err(142, @"placement heap offset or alignment invalid");
         return NO;
     }
@@ -616,17 +629,58 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
     (void)rdna4hb_finalized_retired;
 }
 
+- (BOOL)gmValidateStorage:(uint32_t)reqSm cpuCache:(uint32_t)reqCm hazard:(uint32_t)reqHz
+                hasOffset:(BOOL)hasOffset isTexture:(BOOL)isTexture what:(const char *)what {
+    if (!gm_heap_validate_resource_options((uint32_t)_type, (uint32_t)_sm, (uint32_t)_cm, (uint32_t)_hz,
+                                           reqSm, reqCm, reqHz, hasOffset ? true : false,
+                                           isTexture ? true : false)) {
+        RDNA4LOG_WARN("heap %s NIL: type=%lu hasOffset=%d req(sm=%u cm=%u hz=%u) heap(sm=%lu cm=%lu hz=%lu)",
+                      what, (unsigned long)_type, hasOffset ? 1 : 0, reqSm, reqCm, reqHz,
+                      (unsigned long)_sm, (unsigned long)_cm, (unsigned long)_hz);
+        return NO;
+    }
+    return YES;
+}
+
+- (BOOL)gmValidateOptions:(MTLResourceOptions)options hasOffset:(BOOL)hasOffset
+                isTexture:(BOOL)isTexture what:(const char *)what {
+    MTLResourceOptions pub = options & ~RDNA4_OPT_INTERNAL_MASK;
+    return [self gmValidateStorage:(uint32_t)((pub >> 4) & 0xfu)
+                          cpuCache:(uint32_t)(pub & 0xfu)
+                            hazard:(uint32_t)((pub >> 8) & 0x3u)
+                         hasOffset:hasOffset isTexture:isTexture what:what];
+}
+
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
-    if (_type == MTLHeapTypePlacement) return nil;
-    MTLResourceOptions eff = ((options & ~RDNA4_OPT_INTERNAL_MASK) & ~0xf0u) | (_sm << 4);
+    if (![self gmValidateOptions:options hasOffset:NO isTexture:NO what:"newBufferWithLength:options:"])
+        return nil;
+    if (length == 0u || length > _size) {
+        RDNA4LOG_WARN("heap newBufferWithLength:options: NIL: length=%lu heapSize=%lu",
+                      (unsigned long)length, (unsigned long)_size);
+        return nil;
+    }
+    MTLResourceOptions eff = ((options & ~RDNA4_OPT_INTERNAL_MASK) & ~(MTLResourceOptions)0x3ffu) |
+                             ((MTLResourceOptions)_sm << 4) | (MTLResourceOptions)_cm |
+                             ((MTLResourceOptions)_hz << 8);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:_dev length:length options:eff
                                                         bytes:NULL noCopy:NO readOnly:NO heap:self];
 }
 
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
                               offset:(NSUInteger)offset {
-    if (_type != MTLHeapTypePlacement || offset > _size || length > _size - offset) return nil;
-    MTLResourceOptions eff = ((options & ~RDNA4_OPT_INTERNAL_MASK) & ~0xf0u) | (_sm << 4);
+    if (![self gmValidateOptions:options hasOffset:YES isTexture:NO what:"newBufferWithLength:options:offset:"])
+        return nil;
+    uint64_t gran = (RDNA4R.ok && RDNA4R.lim.bufferImageGranularity)
+        ? (uint64_t)RDNA4R.lim.bufferImageGranularity : 1ull;
+    if (!gm_heap_validate_placement_range((uint64_t)_size, (uint64_t)offset, (uint64_t)length, 256ull, gran)) {
+        RDNA4LOG_WARN("placement heap newBufferWithLength:options:offset: NIL: length=%lu offset=%lu heapSize=%lu gran=%llu",
+                      (unsigned long)length, (unsigned long)offset, (unsigned long)_size,
+                      (unsigned long long)gran);
+        return nil;
+    }
+    MTLResourceOptions eff = ((options & ~RDNA4_OPT_INTERNAL_MASK) & ~(MTLResourceOptions)0x3ffu) |
+                             ((MTLResourceOptions)_sm << 4) | (MTLResourceOptions)_cm |
+                             ((MTLResourceOptions)_hz << 8);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:_dev length:length options:eff
                                                          heap:self placementOffset:offset];
 }
@@ -637,16 +691,37 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
-    if (_type == MTLHeapTypePlacement || !desc) return nil;
+    if (!desc) return nil;
+    if (![self gmValidateStorage:(uint32_t)desc.storageMode
+                        cpuCache:(uint32_t)desc.cpuCacheMode
+                          hazard:(uint32_t)desc.hazardTrackingMode
+                       hasOffset:NO isTexture:YES what:"newTextureWithDescriptor:"])
+        return nil;
     MTLTextureDescriptor *copy = [desc copy];
     copy.storageMode = (MTLStorageMode)_sm;
+    copy.cpuCacheMode = (MTLCPUCacheMode)_cm;
+    copy.hazardTrackingMode = (MTLHazardTrackingMode)_hz;
     return (id<MTLTexture>)[[RDNA4Texture alloc] initWithDevice:_dev descriptor:copy heap:self error:NULL];
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset {
-    if (_type != MTLHeapTypePlacement || !desc || offset >= _size) return nil;
+    if (!desc) return nil;
+    if (![self gmValidateStorage:(uint32_t)desc.storageMode
+                        cpuCache:(uint32_t)desc.cpuCacheMode
+                          hazard:(uint32_t)desc.hazardTrackingMode
+                       hasOffset:YES isTexture:YES what:"newTextureWithDescriptor:offset:"])
+        return nil;
+    uint64_t gran = (RDNA4R.ok && RDNA4R.lim.bufferImageGranularity)
+        ? (uint64_t)RDNA4R.lim.bufferImageGranularity : 1ull;
+    if (!gm_heap_validate_placement_range((uint64_t)_size, (uint64_t)offset, 1ull, 1ull, gran)) {
+        RDNA4LOG_WARN("placement heap newTextureWithDescriptor:offset: NIL: offset=%lu heapSize=%lu gran=%llu",
+                      (unsigned long)offset, (unsigned long)_size, (unsigned long long)gran);
+        return nil;
+    }
     MTLTextureDescriptor *copy = [desc copy];
     copy.storageMode = (MTLStorageMode)_sm;
+    copy.cpuCacheMode = (MTLCPUCacheMode)_cm;
+    copy.hazardTrackingMode = (MTLHazardTrackingMode)_hz;
     return (id<MTLTexture>)[[RDNA4Texture alloc] initWithDevice:_dev descriptor:copy heap:self
                                                 placementOffset:offset error:NULL];
 }

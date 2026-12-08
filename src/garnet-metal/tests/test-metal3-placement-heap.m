@@ -278,6 +278,10 @@ int main(int argc, char **argv) {
                         @"overflow offset placement buffer accepted");
                 require([heap newBufferWithLength:bufBytes options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked) offset:0] == nil,
                         @"storage-mode mismatch accepted on placement heap");
+                MTLTextureDescriptor *badTd = [td copy];
+                badTd.storageMode = MTLStorageModeShared;
+                require([heap newTextureWithDescriptor:badTd offset:0] == nil,
+                        @"texture storage-mode mismatch accepted on placement heap");
                 require(heap.usedSize == usedBeforeNeg, @"failed placements mutated heap.usedSize");
 
                 // Automatic heap still refuses offset placements.

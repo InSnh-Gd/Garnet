@@ -1297,11 +1297,50 @@ bool gm_heap_validate_subresource(uint32_t heap_type, uint32_t heap_storage,
                                   uint32_t res_storage, bool has_explicit_offset,
                                   bool is_optimal_texture) {
     (void)is_optimal_texture;
+    if (heap_type > GM_HEAP_PLACEMENT) return false;
     if (res_storage == GM_STORAGE_MEMORYLESS || heap_storage == GM_STORAGE_MEMORYLESS)
+        return false;
+    if (res_storage > GM_STORAGE_PRIVATE || heap_storage > GM_STORAGE_PRIVATE)
         return false;
     if (res_storage != heap_storage) return false;
     if (heap_type == GM_HEAP_PLACEMENT && !has_explicit_offset) return false;
     if (heap_type == GM_HEAP_AUTOMATIC && has_explicit_offset) return false;
+    return true;
+}
+
+bool gm_heap_validate_resource_options(uint32_t heap_type,
+                                       uint32_t heap_storage,
+                                       uint32_t heap_cpu_cache,
+                                       uint32_t heap_hazard,
+                                       uint32_t res_storage,
+                                       uint32_t res_cpu_cache,
+                                       uint32_t res_hazard,
+                                       bool has_explicit_offset,
+                                       bool is_optimal_texture) {
+    if (!gm_heap_validate_subresource(heap_type, heap_storage, res_storage,
+                                      has_explicit_offset, is_optimal_texture)) {
+        return false;
+    }
+    if (res_cpu_cache != heap_cpu_cache) return false;
+    /* MTLHeap resolves Default(0) hazard tracking to Untracked(1); resource Default(0) inherits heap mode. */
+    const uint32_t eff_heap_hz = heap_hazard ? heap_hazard : GM_HAZARD_UNTRACKED;
+    if (eff_heap_hz > GM_HAZARD_TRACKED) return false;
+    if (res_hazard != GM_HAZARD_DEFAULT && res_hazard != eff_heap_hz) return false;
+    return true;
+}
+
+bool gm_heap_validate_placement_range(uint64_t heap_size,
+                                      uint64_t offset,
+                                      uint64_t size,
+                                      uint64_t alignment,
+                                      uint64_t granularity) {
+    if (heap_size == 0ull || size == 0ull) return false;
+    uint64_t al = alignment ? alignment : 1ull;
+    uint64_t gran = granularity ? granularity : 1ull;
+    if (!gm_is_pow2_u64(al) || !gm_is_pow2_u64(gran)) return false;
+    if (gran > al) al = gran;
+    if ((offset & (al - 1ull)) != 0ull) return false;
+    if (offset >= heap_size || size > heap_size - offset) return false;
     return true;
 }
 
