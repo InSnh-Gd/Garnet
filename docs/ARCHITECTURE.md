@@ -2,6 +2,8 @@
 
 Garnet is a standalone x86_64 macOS driver stack for AMD RDNA 4 discrete GPUs: Navi 44 (`gfx1200`, `1002:7590`, 16-channel / 32 MiB MALL) and Navi 48 (`gfx1201`, `1002:7550` and non-kicker `1002:7551`, 32-channel / 64 MiB MALL or 48 MiB MALL on RX 9070 GRE). Active pipe/encoder/AUX indices, display timings, DET budgets, DSC state, MALL geometry, and DPM clock tables are discovered dynamically at runtime from IP discovery, VFCT/AtomBIOS, PMFW, and DML 2.1.
 
+For subsystem locking rules, ABI constraints, and historical failure modes to check before editing shared hot paths, see [INVARIANTS.md](INVARIANTS.md).
+
 ## Stack architecture
 
 ```mermaid
