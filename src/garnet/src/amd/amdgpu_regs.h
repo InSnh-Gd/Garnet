@@ -64,6 +64,7 @@ struct DeviceContext {
     mutable bool         gfxoffHwAllowed { false };
     mutable bool         gfxoffFaulted   { false };
     mutable bool         gfxoffGuardNeeded { true };
+    mutable uint64_t     gfxoffFastState   { 0ull };
 
     DoorbellState        doorbell      {};
 

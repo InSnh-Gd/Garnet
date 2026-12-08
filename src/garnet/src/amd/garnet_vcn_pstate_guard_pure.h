@@ -58,6 +58,89 @@ constexpr uint32_t dram_state_force_allow(uint32_t orig) {
     return (orig & ~kAllowPstateForceMask) | kAllowPstateForceEnableBit | kAllowPstateForceValueBit;
 }
 
+constexpr uint32_t dram_state_clear_force(uint32_t orig) {
+    return orig & ~kAllowPstateForceMask;
+}
+
+constexpr bool dram_state_is_force_allow(uint32_t reg) {
+    return (reg & kAllowPstateForceMask) == kAllowPstateForceMask;
+}
+
+// Primary-display UCLK pin / DCHUBBUB_ARB_DRAM_STATE_CNTL (0x39bc) sequencing callbacks.
+// Ordering invariant (matches DCN 4.01 clk_mgr):
+//   - Pin path:   pin UCLK to top DPM FIRST, then force ALLOW_PSTATE_CHANGE (|= 0x30).
+//   - Unpin path: clear force bits (&= ~0x30) FIRST, then unpin UCLK to 0 MHz.
+// Callbacks must keep SmuSeq and display leases disjoint (never nested).
+struct PrimaryUclkPstateOps {
+    void     *ctx { nullptr };
+    bool     (*pinUclkTop)(void *ctx) { nullptr };
+    bool     (*unpinUclk)(void *ctx) { nullptr };
+    void     (*setDalPstateAllow)(void *ctx, bool allow) { nullptr };
+    uint32_t (*readDramState)(void *ctx) { nullptr };
+    bool     (*writeDramState)(void *ctx, uint32_t val) { nullptr };
+};
+
+inline bool pin_uclk_and_force_pstate_allow(const PrimaryUclkPstateOps &ops,
+                                            bool alreadyPinned,
+                                            uint32_t *beforeOut = nullptr,
+                                            uint32_t *afterOut = nullptr) {
+    if (!alreadyPinned) {
+        if (!ops.pinUclkTop || !ops.pinUclkTop(ops.ctx)) {
+            return false;
+        }
+        if (ops.setDalPstateAllow) {
+            ops.setDalPstateAllow(ops.ctx, false);
+        }
+    }
+    if (ops.readDramState && ops.writeDramState) {
+        const uint32_t orig = ops.readDramState(ops.ctx);
+        if (beforeOut) *beforeOut = orig;
+        if (afterOut) *afterOut = orig;
+        if (orig != 0xFFFFFFFFu) {
+            const uint32_t forced = dram_state_force_allow(orig);
+            if (forced != orig && ops.writeDramState(ops.ctx, forced)) {
+                if (afterOut) *afterOut = forced;
+            }
+        }
+    }
+    return true;
+}
+
+inline bool clear_pstate_force_allow(const PrimaryUclkPstateOps &ops,
+                                     uint32_t *beforeOut = nullptr,
+                                     uint32_t *afterOut = nullptr) {
+    if (!ops.readDramState || !ops.writeDramState) {
+        return false;
+    }
+    const uint32_t orig = ops.readDramState(ops.ctx);
+    if (beforeOut) *beforeOut = orig;
+    if (afterOut) *afterOut = orig;
+    if (orig == 0xFFFFFFFFu) {
+        return false;
+    }
+    const uint32_t cleared = dram_state_clear_force(orig);
+    if (cleared == orig) {
+        return true;
+    }
+    if (!ops.writeDramState(ops.ctx, cleared)) {
+        return false;
+    }
+    if (afterOut) *afterOut = cleared;
+    return true;
+}
+
+inline bool clear_pstate_force_and_unpin_uclk(const PrimaryUclkPstateOps &ops,
+                                              uint32_t *beforeOut = nullptr,
+                                              uint32_t *afterOut = nullptr) {
+    if (!clear_pstate_force_allow(ops, beforeOut, afterOut)) {
+        return false;
+    }
+    if (ops.setDalPstateAllow) {
+        ops.setDalPstateAllow(ops.ctx, true);
+    }
+    return ops.unpinUclk && ops.unpinUclk(ops.ctx);
+}
+
 constexpr uint32_t pstate_vblank_watermark_us(uint32_t hwUclkWmReg) {
     if (hwUclkWmReg == 0xFFFFFFFFu) {
         return rdna4pwr::kUclkUnpinMinVblankUs;
@@ -225,7 +308,9 @@ public:
             (void)hw_.writeSeg2(hw_.ctx, kSeg2DramStateCntl, savedReg_);
             regRestorable_ = false;
         }
-        if (should_unpin_uclk_on_restore(uclkPinnedByGuard_, probe_) && hw_.unpinUclk) {
+        // Never unpin UCLK if PrimaryFb already owned force-ALLOW (0x30) on entry.
+        if (!dram_state_is_force_allow(savedReg_) &&
+            should_unpin_uclk_on_restore(uclkPinnedByGuard_, probe_) && hw_.unpinUclk) {
             uclkUnpinAttempted_ = true;
             uclkUnpinned_ = hw_.unpinUclk(hw_.ctx);
             uclkPinnedByGuard_ = false;

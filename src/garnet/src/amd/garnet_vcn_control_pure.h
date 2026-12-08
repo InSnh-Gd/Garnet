@@ -334,6 +334,44 @@ typedef struct garnet_vcn_page_spans {
     uint32_t len[2];
 } garnet_vcn_page_spans_t;
 
+enum { GARNET_VCN_IB_SLOTS = 4u };
+
+typedef struct garnet_vcn_ib_ring {
+    uint32_t next_slot;
+    uint64_t slot_seq[GARNET_VCN_IB_SLOTS];
+} garnet_vcn_ib_ring_t;
+
+static inline void garnet_vcn_ib_ring_reset(garnet_vcn_ib_ring_t *r) {
+    if (!r) return;
+    r->next_slot = 0u;
+    for (uint32_t i = 0u; i < GARNET_VCN_IB_SLOTS; ++i) r->slot_seq[i] = 0ull;
+}
+
+/* Select the next sealed IB staging slot and report the prior VCN sequence that
+ * must retire before reuse (0 when the slot is unused or already <= retired_seq). */
+static inline uint32_t garnet_vcn_ib_ring_acquire(
+    const garnet_vcn_ib_ring_t *r, uint64_t retired_seq, uint64_t *wait_seq_out) {
+    const uint32_t slot = r ? (r->next_slot % GARNET_VCN_IB_SLOTS) : 0u;
+    const uint64_t prev = r ? r->slot_seq[slot] : 0ull;
+    if (wait_seq_out) {
+        *wait_seq_out = (prev != 0ull && prev > retired_seq) ? prev : 0ull;
+    }
+    return slot;
+}
+
+static inline void garnet_vcn_ib_ring_commit(
+    garnet_vcn_ib_ring_t *r, uint32_t slot, uint64_t vcn_seq) {
+    if (!r) return;
+    const uint32_t idx = slot % GARNET_VCN_IB_SLOTS;
+    r->slot_seq[idx] = vcn_seq;
+    r->next_slot = (idx + 1u) % GARNET_VCN_IB_SLOTS;
+}
+
+static inline uint64_t garnet_vcn_ib_slot_base_va(
+    uint64_t base_va, uint32_t slot, uint32_t arena_pages, uint64_t page_size) {
+    return base_va + (uint64_t)(slot % GARNET_VCN_IB_SLOTS) * (uint64_t)arena_pages * page_size;
+}
+
 /* Compute exact sub-page byte spans to copy into VRAM for page `pageIdx` given
  * low IB [0, lowBytes) and high descriptor tail [highStart, arenaBytes). */
 static inline garnet_vcn_page_spans_t garnet_vcn_arena_page_spans(

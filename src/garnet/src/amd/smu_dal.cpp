@@ -1212,8 +1212,19 @@ kern_return_t smu_dal_set_uclk_pstate_allow(const DeviceContext &dev, bool allow
         return kIOReturnNoDevice;
     }
 
+    SmuSeq seq;
+    if (!seq.held) {
+        return kIOReturnNoResources;
+    }
+
     DalMsg m {};
-    return raw_send_locked(dev, kMsgSetUclkPstateAllow, allow ? 1u : 0u, 0ull, m);
+    const kern_return_t rc = raw_send_locked(dev, kMsgSetUclkPstateAllow, allow ? 1u : 0u, 0ull, m);
+    if (rc != kIOReturnSuccess) {
+        DAL_LOG("set_uclk_pstate_allow(%u) failed rc=0x%x resp=0x%x (%s) preResp=0x%x refuse=%u",
+                allow ? 1u : 0u, static_cast<unsigned>(rc), m.resp, resp_name(m.resp),
+                m.preResp, m.refuse);
+    }
+    return rc;
 }
 
 } // namespace amdgpu

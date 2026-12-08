@@ -35,7 +35,9 @@ constexpr uint32_t kAborted       = 0xe00002ebu;
 constexpr uint32_t kNotFound      = 0xe00002f0u;
 
 // Engine limits and geometry constants.
-constexpr uint64_t kVaFirst           = 0x10000ull;
+// Low kernel-reserved VA window [0x0000..0x3FFFF]: null guard (0x0000),
+// buffer-op IB (0x1000), and 4-slot VCN5 sealed IB staging arena (0x2000..0x39FFF).
+constexpr uint64_t kVaFirst           = 0x40000ull;
 constexpr uint64_t kMaxBoBytes        = 32ull << 30;
 constexpr uint64_t kMaxBoAlign        = 2ull << 20;
 

@@ -15,6 +15,7 @@
 #include "amd/amdgpu_init.h"
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_smu.h"
+#include "amd/garnet_vcn_pstate_guard_pure.h"
 #include "amd/smu_dal.h"
 #include "amd/garnet_s3_driver_pure.h"
 #include "amd/garnet_s3_pm_pure.h"
@@ -43,6 +44,75 @@ amdgpu::DeviceContext *awake_uclk_device(GarnetDriver *driver, const amdgpu::Smu
     }
     if (amdgpu::smu_display_wake_pin_allowed(bringup->smu)) return nullptr;
     return dev;
+}
+
+struct PrimaryUclkPstateCtx {
+    GarnetDriver                 *driver { nullptr };
+    const rdna4aux::ActiveOutput *output { nullptr };
+    uint64_t                      ownerId { 0ull };
+    uint32_t                      maxDispClkKhz { 0u };
+    uint32_t                      maxDppClkKhz { 0u };
+    const char                   *tag { "primaryfb-pstate" };
+    bool                          requireAwakeCheck { false };
+};
+
+amdgpu::vcn5::PrimaryUclkPstateOps make_uclk_pstate_ops(PrimaryUclkPstateCtx *ctx) {
+    amdgpu::vcn5::PrimaryUclkPstateOps ops {};
+    ops.ctx = ctx;
+    ops.pinUclkTop = [](void *c) -> bool {
+        auto *p = static_cast<PrimaryUclkPstateCtx *>(c);
+        if (!p || !p->driver || !p->driver->deviceContext() || !p->driver->deviceContext()->smuOnline) {
+            return false;
+        }
+        amdgpu::SmuSeq smu;
+        if (!smu.held) return false;
+        return amdgpu::smu_pin_uclk_top(*p->driver->deviceContext()) == kIOReturnSuccess;
+    };
+    ops.unpinUclk = [](void *c) -> bool {
+        auto *p = static_cast<PrimaryUclkPstateCtx *>(c);
+        if (!p || !p->driver) return false;
+        amdgpu::SmuSeq smu;
+        if (!smu.held) return false;
+        amdgpu::DeviceContext *dev = p->requireAwakeCheck
+            ? awake_uclk_device(p->driver, smu)
+            : p->driver->deviceContext();
+        if (!dev || !dev->smuOnline) return false;
+        return amdgpu::smu_set_uclk_hard_min(*dev, 0u) == kIOReturnSuccess;
+    };
+    ops.setDalPstateAllow = [](void *c, bool allow) {
+        auto *p = static_cast<PrimaryUclkPstateCtx *>(c);
+        if (!p || !p->driver) return;
+        amdgpu::SmuSeq smu;
+        if (!smu.held) return;
+        amdgpu::DeviceContext *dev = p->requireAwakeCheck
+            ? awake_uclk_device(p->driver, smu)
+            : p->driver->deviceContext();
+        if (!dev || !dev->smuOnline) return;
+        const kern_return_t rc = amdgpu::smu_dal_set_uclk_pstate_allow(*dev, allow);
+        if (rc != kIOReturnSuccess) {
+            RDNA4LOG("primary-fb: DALSMC SetUclkPstateAllow(%u) rc=0x%x",
+                     allow ? 1u : 0u, static_cast<unsigned>(rc));
+        }
+    };
+    ops.readDramState = [](void *c) -> uint32_t {
+        auto *p = static_cast<PrimaryUclkPstateCtx *>(c);
+        if (!p || !p->driver || rdna4dcn::bind(p->driver) != 0u) return 0xFFFFFFFFu;
+        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, p->ownerId);
+        if (!txn.ok) return 0xFFFFFFFFu;
+        PrimaryHwCookie cookie { p->driver, p->output, p->tag, p->maxDispClkKhz, p->maxDppClkKhz };
+        const rdna4det::Hw detHw = make_det_hw(&cookie);
+        return detHw.rdSeg2 ? detHw.rdSeg2(detHw.cookie, amdgpu::vcn5::kSeg2DramStateCntl) : 0xFFFFFFFFu;
+    };
+    ops.writeDramState = [](void *c, uint32_t val) -> bool {
+        auto *p = static_cast<PrimaryUclkPstateCtx *>(c);
+        if (!p || !p->driver || rdna4dcn::bind(p->driver) != 0u) return false;
+        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, p->ownerId);
+        if (!txn.ok) return false;
+        PrimaryHwCookie cookie { p->driver, p->output, p->tag, p->maxDispClkKhz, p->maxDppClkKhz };
+        const rdna4det::Hw detHw = make_det_hw(&cookie);
+        return detHw.wrSeg2 && detHw.wrSeg2(detHw.cookie, amdgpu::vcn5::kSeg2DramStateCntl, val);
+    };
+    return ops;
 }
 
 } // namespace
@@ -102,6 +172,19 @@ void AMDGarnetPrimaryFramebuffer::disarmFams2Locked(GarnetDriver *driver,
         if (dr.uclkPinned) {
             fUclkFloor = UclkFloor::Pinned;
             fUclkPinned = true;
+            if (d && d->deviceContext() && !amdgpu::smu_uclk_is_unpinned(*d->deviceContext())) {
+                PrimaryUclkPstateCtx pctx {
+                    d, &fActiveOutput, getRegistryEntryID(),
+                    fMaxDispClkKhz, fMaxDppClkKhz, "primaryfb-disarm-pstate", false
+                };
+                uint32_t before = 0u, after = 0u;
+                (void)amdgpu::vcn5::pin_uclk_and_force_pstate_allow(
+                    make_uclk_pstate_ops(&pctx), /*alreadyPinned=*/true, &before, &after);
+                if (before != after) {
+                    RDNA4LOG("primary-fb: DCHUBBUB_ARB_DRAM_STATE_CNTL %#010x -> %#010x (forceAllow=1)",
+                             before, after);
+                }
+            }
         } else if (fUclkFloor == UclkFloor::MayBeLowered) {
             fUclkUnpinTripped = true;
         }
@@ -401,16 +484,22 @@ void AMDGarnetPrimaryFramebuffer::onSecondaryDisplayInactive(GarnetDriver *drive
 
 bool AMDGarnetPrimaryFramebuffer::pinUclkForModesetLocked(GarnetDriver *driver) {
     if (!driver || !driver->deviceContext() || !driver->deviceContext()->smuOnline) return false;
-    if (fUclkFloor == UclkFloor::Pinned && fUclkPinned) return true;
-    amdgpu::SmuSeq smu;
-    if (!smu.held) return false;
     auto &dev = *driver->deviceContext();
-    if (amdgpu::smu_pin_uclk_top(dev) == kIOReturnSuccess) {
-        // Tell PMFW UCLK P-state switching is disallowed while UCLK is pinned so short-vblank
-        // modes never deadlock SMU P-state handshakes (matches dcn401_clk_mgr.c).
-        (void)amdgpu::smu_dal_set_uclk_pstate_allow(dev, false);
+    const bool alreadyPinned = (fUclkFloor == UclkFloor::Pinned && fUclkPinned &&
+                                !amdgpu::smu_uclk_is_unpinned(dev));
+    PrimaryUclkPstateCtx pctx {
+        driver, &fActiveOutput, getRegistryEntryID(),
+        fMaxDispClkKhz, fMaxDppClkKhz, "primaryfb-uclk-pin", false
+    };
+    uint32_t before = 0u, after = 0u;
+    if (amdgpu::vcn5::pin_uclk_and_force_pstate_allow(
+            make_uclk_pstate_ops(&pctx), alreadyPinned, &before, &after)) {
         fUclkFloor  = UclkFloor::Pinned;
         fUclkPinned = true;
+        if (before != after) {
+            RDNA4LOG("primary-fb: DCHUBBUB_ARB_DRAM_STATE_CNTL %#010x -> %#010x (forceAllow=1)",
+                     before, after);
+        }
         return true;
     }
     return false;
@@ -428,12 +517,18 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
 
     const bool secondaryActive = rdna4dcn::autoSecondaryIsActive();
     if (garnets3::dpms_may_unpin_uclk(fDpmsBlanked, secondaryActive)) {
-        amdgpu::SmuSeq smu;
-        if (smu.held) {
-            (void)amdgpu::smu_dal_set_uclk_pstate_allow(*dev, true);
-            if (amdgpu::smu_set_uclk_hard_min(*dev, 0u) == kIOReturnSuccess) {
-                fUclkFloor  = UclkFloor::MayBeLowered;
-                fUclkPinned = false;
+        PrimaryUclkPstateCtx pctx {
+            driver, &fActiveOutput, getRegistryEntryID(),
+            fMaxDispClkKhz, fMaxDppClkKhz, "primaryfb-dpms-unpin", false
+        };
+        uint32_t before = 0u, after = 0u;
+        if (amdgpu::vcn5::clear_pstate_force_and_unpin_uclk(
+                make_uclk_pstate_ops(&pctx), &before, &after)) {
+            fUclkFloor  = UclkFloor::MayBeLowered;
+            fUclkPinned = false;
+            if (before != after) {
+                RDNA4LOG("primary-fb: DCHUBBUB_ARB_DRAM_STATE_CNTL %#010x -> %#010x (forceAllow=0, dpms)",
+                         before, after);
             }
         }
         return;
@@ -479,21 +574,48 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
             PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-uclk", fMaxDispClkKhz, fMaxDppClkKhz };
             const rdna4det::Hw detHw = make_det_hw(&cookie);
             bool cleared = false;
+            bool pstateForceCleared = false;
+            uint32_t dramBefore = 0u, dramAfter = 0u;
             if (rdna4dcn::bind(driver) == 0u) {
                 rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
                 if (txn.ok) {
                     cleared = rdna4det::clear_optc_underflow_before_unpin(detHw, otg);
+                    if (cleared) {
+                        amdgpu::vcn5::PrimaryUclkPstateOps dramOps {};
+                        dramOps.ctx = const_cast<rdna4det::Hw *>(&detHw);
+                        dramOps.readDramState = [](void *c) -> uint32_t {
+                            const auto *h = static_cast<const rdna4det::Hw *>(c);
+                            return (h && h->rdSeg2)
+                                ? h->rdSeg2(h->cookie, amdgpu::vcn5::kSeg2DramStateCntl)
+                                : 0xFFFFFFFFu;
+                        };
+                        dramOps.writeDramState = [](void *c, uint32_t val) -> bool {
+                            const auto *h = static_cast<const rdna4det::Hw *>(c);
+                            return h && h->wrSeg2 &&
+                                   h->wrSeg2(h->cookie, amdgpu::vcn5::kSeg2DramStateCntl, val);
+                        };
+                        pstateForceCleared = amdgpu::vcn5::clear_pstate_force_allow(
+                            dramOps, &dramBefore, &dramAfter);
+                    }
                 }
             }
+            if (dramBefore != dramAfter) {
+                RDNA4LOG("primary-fb: DCHUBBUB_ARB_DRAM_STATE_CNTL %#010x -> %#010x (forceAllow=0, unpin)",
+                         dramBefore, dramAfter);
+            }
             uint32_t optcReg = 0xFFFFFFFFu;
-            if (cleared) {
+            if (cleared && pstateForceCleared) {
                 kern_return_t unpinRc = kIOReturnBusy;
                 {
                     amdgpu::SmuSeq smu;
                     if (auto *smuDev = awake_uclk_device(driver, smu)) {
                         fUclkFloor  = UclkFloor::MayBeLowered;
                         fUclkPinned = false;
-                        (void)amdgpu::smu_dal_set_uclk_pstate_allow(*smuDev, true);
+                        const kern_return_t dalRc = amdgpu::smu_dal_set_uclk_pstate_allow(*smuDev, true);
+                        if (dalRc != kIOReturnSuccess) {
+                            RDNA4LOG("primary-fb: DALSMC SetUclkPstateAllow(1) rc=0x%x",
+                                     static_cast<unsigned>(dalRc));
+                        }
                         unpinRc = amdgpu::smu_set_uclk_hard_min(*smuDev, 0u);
                     }
                 }
@@ -517,6 +639,18 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
             }
             RDNA4LOG("primary-fb: UCLK guard tripped (OPTC%u=%#010x, floor=%u); dynamic UCLK disabled",
                      otg, optcReg, fUclkFloor == UclkFloor::Pinned ? 1u : 0u);
+        } else if (fUclkFloor == UclkFloor::Pinned && !amdgpu::smu_uclk_is_unpinned(*dev)) {
+            PrimaryUclkPstateCtx pctx {
+                driver, &fActiveOutput, getRegistryEntryID(),
+                fMaxDispClkKhz, fMaxDppClkKhz, "primaryfb-uclk-hold", false
+            };
+            uint32_t before = 0u, after = 0u;
+            (void)amdgpu::vcn5::pin_uclk_and_force_pstate_allow(
+                make_uclk_pstate_ops(&pctx), /*alreadyPinned=*/true, &before, &after);
+            if (before != after) {
+                RDNA4LOG("primary-fb: DCHUBBUB_ARB_DRAM_STATE_CNTL %#010x -> %#010x (forceAllow=1)",
+                         before, after);
+            }
         }
     }
 
@@ -938,6 +1072,20 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
         __atomic_store_n(&fSystemSleeping, 0u, __ATOMIC_RELEASE);
         garnet_primary_fb_resume_system_transitions();
         if (driver) {
+            if (fFbLock) {
+                IOLockLock(fFbLock);
+                auto *dev = driver->deviceContext();
+                if (fUclkFloor == UclkFloor::Pinned && !fDpmsBlanked && dev &&
+                    !amdgpu::smu_uclk_is_unpinned(*dev)) {
+                    PrimaryUclkPstateCtx pctx {
+                        driver, &fActiveOutput, getRegistryEntryID(),
+                        fMaxDispClkKhz, fMaxDppClkKhz, "primaryfb-s3-abort", false
+                    };
+                    (void)amdgpu::vcn5::pin_uclk_and_force_pstate_allow(
+                        make_uclk_pstate_ops(&pctx), /*alreadyPinned=*/true);
+                }
+                IOLockUnlock(fFbLock);
+            }
             if (!__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE)) {
                 syncHardwareVbl(true, driver);
                 scheduleVblTimerIfEnabled();
@@ -970,6 +1118,19 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
 
     if (fFbLock) {
         IOLockLock(fFbLock);
+        if (driver) {
+            PrimaryUclkPstateCtx pctx {
+                driver, &fActiveOutput, getRegistryEntryID(),
+                fMaxDispClkKhz, fMaxDppClkKhz, "primaryfb-s3-sleep", false
+            };
+            uint32_t before = 0u, after = 0u;
+            (void)amdgpu::vcn5::clear_pstate_force_allow(
+                make_uclk_pstate_ops(&pctx), &before, &after);
+            if (before != after) {
+                RDNA4LOG("primary-fb: DCHUBBUB_ARB_DRAM_STATE_CNTL %#010x -> %#010x (forceAllow=0, s3)",
+                         before, after);
+            }
+        }
         teardownAudioAndVrrLocked(driver, "s3-sleep");
         IOLockUnlock(fFbLock);
     }

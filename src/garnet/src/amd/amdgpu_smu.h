@@ -359,6 +359,9 @@ kern_return_t gfx_off_try_disallow_nonblocking(const DeviceContext &dev, SMUCont
 kern_return_t gfx_off_teardown(const DeviceContext &dev, SMUContext &smu);
 kern_return_t gfx_off_power_event(DeviceContext &dev, SMUContext &smu, GfxOffPowerEvent ev);
 void          gfx_off_s3_reset(DeviceContext &dev, SMUContext &smu);
+void          gfxoff_sync_dev_state_locked(const DeviceContext &dev, const SMUContext &smu);
+kern_return_t gfx_off_idle_timer_tick(const DeviceContext &dev, SMUContext &smu,
+                                      uint64_t nowNs, uint32_t *rearmMsOut = nullptr);
 void          gfx_off_set_telemetry_cb(GfxOffTelemetryFn fn, void *ctx);
 void          gfx_off_set_transition_cb(GfxOffTelemetryFn fn, void *ctx);
 void          gfx_off_set_activity_hooks(GfxOffBusyFn busyFn, void *busyCtx,
@@ -373,12 +376,14 @@ public:
     ScopedGfxOffGuard(const ScopedGfxOffGuard &) = delete;
     ScopedGfxOffGuard &operator=(const ScopedGfxOffGuard &) = delete;
     bool          ok() const { return status_ == kIOReturnSuccess; }
+    bool          fastPath() const { return fastAcquired_; }
     kern_return_t status() const { return status_; }
 
 private:
-    const DeviceContext *dev_      = nullptr;
-    bool                 acquired_ = false;
-    kern_return_t        status_   = kIOReturnSuccess;
+    const DeviceContext *dev_          = nullptr;
+    bool                 acquired_     = false;
+    bool                 fastAcquired_ = false;
+    kern_return_t        status_       = kIOReturnSuccess;
 };
 
 // Activity-driven SMU idle-DPM governor.

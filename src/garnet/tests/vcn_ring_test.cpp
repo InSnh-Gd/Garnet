@@ -1528,6 +1528,184 @@ static bool test_vcn_powerup_short_vblank_guard() {
                     "already-pinned UCLK is never unpinned on restore");
     }
 
+    // 11. PrimaryFb already pinned UCLK + set 0x30 (0x20001032): ScopedPowerUpPstateGuard must
+    //     preserve 0x30 untouched on enter & restore and never unpin UCLK.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = false;
+        dcn.seg2[kSeg2DramStateCntl] = 0x20001032u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 408u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 4000u, 2160u, 2220u, 1480000000ull); // short vblank (~162 us < 408 us)
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && !g.regModified() && g.savedReg() == 0x20001032u &&
+                        g.guardedReg() == 0x20001032u &&
+                        dcn.events.size() == 1u && dcn.events[0] == "pin",
+                        "ScopedPowerUpPstateGuard preserves already-forced 0x30 without writing");
+        }
+        ok &= check(dcn.seg2[kSeg2DramStateCntl] == 0x20001032u &&
+                    dcn.events.size() == 1u && dcn.events[0] == "pin" &&
+                    dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
+                    "ScopedPowerUpPstateGuard::restore() keeps PrimaryFb 0x30 and pinned UCLK intact");
+    }
+
+    // 12. Even if isUclkUnpinned erroneously reports true while 0x30 is already forced on a
+    //     350..408 us pipe, ScopedPowerUpPstateGuard::restore() refuses to unpin UCLK.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = true;
+        dcn.seg2[kSeg2DramStateCntl] = 0x20001032u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull); // ~405 us (>= 350, < 450)
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && !g.regModified(), "pre-forced 0x30 skips register write");
+        }
+        ok &= check(dcn.seg2[kSeg2DramStateCntl] == 0x20001032u && dcn.unpinCalls == 0u,
+                    "ScopedPowerUpPstateGuard::restore() never unpins UCLK while 0x30 stays forced");
+    }
+
+    // 13. PrimaryFb ordering invariant: pin UCLK -> set 0x30 on short-vblank;
+    //     clear 0x30 -> unpin UCLK on long-vblank/DPMS/S3; fail closed on pin or MMIO failure.
+    {
+        struct OrderTrace {
+            uint32_t dramReg { 0x20001002u };
+            bool pinOk { true };
+            bool unpinOk { true };
+            bool writeOk { true };
+            std::vector<uint32_t> events {}; // 1=pin, 2=dal(0), 3=wr(force), 4=wr(clear), 5=dal(1), 6=unpin
+        } tr;
+        PrimaryUclkPstateOps ops {};
+        ops.ctx = &tr;
+        ops.pinUclkTop = [](void *c) -> bool {
+            auto *t = static_cast<OrderTrace *>(c);
+            t->events.push_back(1u);
+            return t->pinOk;
+        };
+        ops.unpinUclk = [](void *c) -> bool {
+            auto *t = static_cast<OrderTrace *>(c);
+            t->events.push_back(6u);
+            return t->unpinOk;
+        };
+        ops.setDalPstateAllow = [](void *c, bool allow) {
+            auto *t = static_cast<OrderTrace *>(c);
+            t->events.push_back(allow ? 5u : 2u);
+        };
+        ops.readDramState = [](void *c) -> uint32_t {
+            return static_cast<OrderTrace *>(c)->dramReg;
+        };
+        ops.writeDramState = [](void *c, uint32_t val) -> bool {
+            auto *t = static_cast<OrderTrace *>(c);
+            if (!t->writeOk) return false;
+            t->events.push_back(dram_state_is_force_allow(val) ? 3u : 4u);
+            t->dramReg = val;
+            return true;
+        };
+
+        // Failed pin must NEVER write 0x30 to DCHUBBUB_ARB_DRAM_STATE_CNTL.
+        tr.pinOk = false;
+        ok &= check(!pin_uclk_and_force_pstate_allow(ops, false) &&
+                    tr.dramReg == 0x20001002u && tr.events.size() == 1u && tr.events[0] == 1u,
+                    "failed UCLK pin never forces 0x30 on DRAM_STATE_CNTL");
+
+        // Confirmed pin sets 0x30 strictly AFTER pinUclkTop succeeds.
+        tr.pinOk = true;
+        tr.events.clear();
+        uint32_t before = 0u, after = 0u;
+        ok &= check(pin_uclk_and_force_pstate_allow(ops, false, &before, &after) &&
+                    before == 0x20001002u && after == 0x20001032u && tr.dramReg == 0x20001032u &&
+                    tr.events.size() == 3u && tr.events[0] == 1u && tr.events[1] == 2u && tr.events[2] == 3u,
+                    "short-vblank pin enforces exact order: pinUclkTop -> DALSMC(0) -> 0x39bc |= 0x30");
+
+        // Failed clear (write error or 0xFFFFFFFF read) fails closed and NEVER calls unpinUclk.
+        tr.writeOk = false;
+        tr.events.clear();
+        ok &= check(!clear_pstate_force_and_unpin_uclk(ops) && tr.dramReg == 0x20001032u &&
+                    tr.events.empty(),
+                    "failed 0x30 clear refuses to unpin UCLK (fail-closed)");
+        tr.writeOk = true;
+        tr.dramReg = 0xFFFFFFFFu;
+        ok &= check(!clear_pstate_force_and_unpin_uclk(ops) && tr.events.empty(),
+                    "0xFFFFFFFF DRAM_STATE_CNTL read refuses to unpin UCLK (fail-closed)");
+
+        // Long-vblank / DPMS unpin clears 0x30 strictly BEFORE DALSMC(1) and unpinUclk.
+        tr.dramReg = 0x20001032u;
+        tr.events.clear();
+        ok &= check(clear_pstate_force_and_unpin_uclk(ops, &before, &after) &&
+                    before == 0x20001032u && after == 0x20001002u && tr.dramReg == 0x20001002u &&
+                    tr.events.size() == 3u && tr.events[0] == 4u && tr.events[1] == 5u && tr.events[2] == 6u,
+                    "unpin enforces exact order: 0x39bc &= ~0x30 -> DALSMC(1) -> unpinUclk");
+
+        // S3 suspend clears 0x30 without unpinning UCLK.
+        tr.dramReg = 0x20001032u;
+        tr.events.clear();
+        ok &= check(clear_pstate_force_allow(ops, &before, &after) &&
+                    before == 0x20001032u && after == 0x20001002u && tr.dramReg == 0x20001002u &&
+                    tr.events.size() == 1u && tr.events[0] == 4u,
+                    "S3 suspend clears 0x30 cleanly without unpinning UCLK");
+    }
+
+    return ok;
+}
+
+bool test_vcn_ib_ring_buffer() {
+    bool ok = true;
+    garnet_vcn_ib_ring_t ring {};
+    garnet_vcn_ib_ring_reset(&ring);
+
+    // 4-slot VA layout sits strictly below kVaFirst (0x40000) with zero overlap.
+    constexpr uint64_t kBaseVa = 0x2000ull;
+    constexpr uint32_t kArenaPages = 14u;
+    constexpr uint64_t kPageSz = 4096ull;
+    for (uint32_t s = 0u; s < GARNET_VCN_IB_SLOTS; ++s) {
+        const uint64_t va = garnet_vcn_ib_slot_base_va(kBaseVa, s, kArenaPages, kPageSz);
+        ok &= check(va == kBaseVa + static_cast<uint64_t>(s) * kArenaPages * kPageSz &&
+                    va + static_cast<uint64_t>(kArenaPages) * kPageSz <= 0x40000ull,
+                    "4-slot VCN sealed IB VA window is disjoint and below kVaFirst");
+    }
+
+    // 4 back-to-back submits fill slots 0..3 with zero blocking even while retired=0.
+    for (uint32_t i = 0u; i < GARNET_VCN_IB_SLOTS; ++i) {
+        uint64_t waitSeq = 999ull;
+        const uint32_t slot = garnet_vcn_ib_ring_acquire(&ring, /*retired_seq=*/0ull, &waitSeq);
+        ok &= check(slot == i && waitSeq == 0ull,
+                    "initial 4 pipelined submits acquire slots 0..3 without waiting");
+        garnet_vcn_ib_ring_commit(&ring, slot, static_cast<uint64_t>(i + 10u));
+    }
+
+    // 5th submit wraps to slot 0: waits ONLY on slot 0's seq (10), not latest seq (13).
+    {
+        uint64_t waitSeq = 0ull;
+        const uint32_t slot = garnet_vcn_ib_ring_acquire(&ring, /*retired_seq=*/9ull, &waitSeq);
+        ok &= check(slot == 0u && waitSeq == 10ull,
+                    "wraparound onto busy slot 0 requests wait on slot 0's seq (10)");
+    }
+
+    // Failed submit (without commit) does not advance next_slot.
+    {
+        uint64_t waitSeq = 999ull;
+        const uint32_t slot = garnet_vcn_ib_ring_acquire(&ring, /*retired_seq=*/10ull, &waitSeq);
+        ok &= check(slot == 0u && waitSeq == 0ull,
+                    "retired slot 0 reuses cleanly with zero wait and stable cursor");
+        garnet_vcn_ib_ring_commit(&ring, slot, 14ull);
+    }
+
+    // Next submit moves to slot 1: still in flight (seq 11 > retired 10) -> waits on 11.
+    {
+        uint64_t waitSeq = 0ull;
+        const uint32_t slot = garnet_vcn_ib_ring_acquire(&ring, /*retired_seq=*/10ull, &waitSeq);
+        ok &= check(slot == 1u && waitSeq == 11ull,
+                    "slot 1 still in flight waits on seq 11 while slot 0 holds seq 14");
+    }
+
+    // Reset (session close / S3 restore) clears all 4 slots and resets cursor to 0.
+    garnet_vcn_ib_ring_reset(&ring);
+    {
+        uint64_t waitSeq = 999ull;
+        const uint32_t slot = garnet_vcn_ib_ring_acquire(&ring, 0ull, &waitSeq);
+        ok &= check(slot == 0u && waitSeq == 0ull && ring.slot_seq[0] == 0ull && ring.slot_seq[3] == 0ull,
+                    "reset clears all 4 VCN IB ring slots");
+    }
     return ok;
 }
 
@@ -1791,5 +1969,6 @@ int main() {
     ok &= test_decode_frame();
     ok &= test_vcn_control_and_prefix_switches();
     ok &= test_vcn_powerup_short_vblank_guard();
+    ok &= test_vcn_ib_ring_buffer();
     return ok ? 0 : 1;
 }

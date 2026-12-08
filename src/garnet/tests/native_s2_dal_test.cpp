@@ -636,6 +636,7 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
     // Disable hysteresis so ScopedGfxOffGuard release synchronously triggers SendAllow.
     smu.gfxoff.hysteresis_enabled = false;
     smu.gfxoff.pending_allow      = false;
+    amdgpu::gfxoff_sync_dev_state_locked(gPmfw.dev, smu);
 
     struct TelemLog {
         uint32_t calls = 0u;
@@ -701,6 +702,7 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
             "fresh SMUContext arms for S3/fail-closed checks");
     smu2.gfxoff.hysteresis_enabled = false;
     smu2.gfxoff.pending_allow      = false;
+    amdgpu::gfxoff_sync_dev_state_locked(gPmfw.dev, smu2);
 
     // Inactive conditional guard (MMHUB path) succeeds even while quarantined.
     s.check(amdgpu::gfx_off_power_event(gPmfw.dev, smu2, amdgpu::GfxOffPowerEvent::WillSleep) == kIOReturnSuccess,
@@ -739,6 +741,7 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
             "re-arm smu2 for DisallowGfxOff failure check");
     smu2.gfxoff.hysteresis_enabled = false;
     smu2.gfxoff.pending_allow      = false;
+    amdgpu::gfxoff_sync_dev_state_locked(gPmfw.dev, smu2);
     { amdgpu::ScopedGfxOffGuard g(gPmfw.dev); s.check(g.ok(), "acquire before AllowGfxOff"); }
     gPmfw.ppsmc_fail_disallow = true;
     {
@@ -844,6 +847,7 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
                 "live GFXOFF boot init arms while GC remains awake for MMIO");
         smuLive.gfxoff.hysteresis_enabled = false;
         smuLive.gfxoff.pending_allow      = false;
+        amdgpu::gfxoff_sync_dev_state_locked(gPmfw.dev, smuLive);
 
         struct TransLog {
             uint32_t calls = 0u;
@@ -928,6 +932,7 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
                 "S3 teardown test arms GFXOFF");
         smuS3.gfxoff.hysteresis_enabled = false;
         smuS3.gfxoff.pending_allow      = false;
+        amdgpu::gfxoff_sync_dev_state_locked(gPmfw.dev, smuS3);
         {
             amdgpu::ScopedGfxOffGuard enter(gPmfw.dev);
             s.check(enter.ok(), "S3 teardown test takes guard before entering GFXOFF");
@@ -957,6 +962,7 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
                 "fail-closed teardown test arms GFXOFF");
         smuFailTd.gfxoff.hysteresis_enabled = false;
         smuFailTd.gfxoff.pending_allow      = false;
+        amdgpu::gfxoff_sync_dev_state_locked(gPmfw.dev, smuFailTd);
         {
             amdgpu::ScopedGfxOffGuard enter(gPmfw.dev);
             s.check(enter.ok(), "fail-closed teardown test enters GFXOFF");
@@ -1129,6 +1135,39 @@ void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
     holdCtx.release.store(true, std::memory_order_release);
     pthread_join(holder, nullptr);
 
+    // 3b. Persistent UMQ disallow_count (e.g. MesUmqManager holding 2 queues) with GFXOFF OFF
+    //     must STILL keep gfxoffGuardNeeded==false and bypass SmuSeq under contention.
+    s.check(amdgpu::gfx_off_ctrl(gPmfw.dev, smuCache, /*allow=*/false) == kIOReturnSuccess &&
+            amdgpu::gfx_off_ctrl(gPmfw.dev, smuCache, /*allow=*/false) == kIOReturnSuccess &&
+            smuCache.gfxoff.disallow_count == 2u && !gPmfw.dev.gfxoffGuardNeeded,
+            "persistent disallow_count=2 with GFXOFF OFF preserves lock-free bypass");
+    {
+        HoldLockCtx umqHold {};
+        pthread_t umqHolder {};
+        s.check(pthread_create(
+            &umqHolder, nullptr,
+            [](void *arg) -> void * {
+                auto *c = static_cast<HoldLockCtx *>(arg);
+                amdgpu::SmuSeq seq;
+                c->acquired.store(seq.held, std::memory_order_release);
+                while (!c->release.load(std::memory_order_acquire)) sched_yield();
+                return nullptr;
+            },
+            &umqHold) == 0, "spawned SmuSeq holder for UMQ bypass check");
+        while (!umqHold.acquired.load(std::memory_order_acquire)) sched_yield();
+        const int locksBeforeUmq = gDalShimLockCount;
+        for (int i = 0; i < 1000; ++i) {
+            amdgpu::ScopedGfxOffGuard g(gPmfw.dev);
+            if (!g.ok()) { s.check(false, "UMQ bypass guard failed"); break; }
+        }
+        s.check(gDalShimLockCount == locksBeforeUmq,
+                "1000 ScopedGfxOffGuard scopes take zero SmuSeq locks with disallow_count=2 and GFXOFF OFF");
+        umqHold.release.store(true, std::memory_order_release);
+        pthread_join(umqHolder, nullptr);
+    }
+    (void)amdgpu::gfx_off_ctrl(gPmfw.dev, smuCache, /*allow=*/true);
+    (void)amdgpu::gfx_off_ctrl(gPmfw.dev, smuCache, /*allow=*/true);
+
     // Direct gfxoffPowerQuarantined write still fails closed immediately even if gfxoffGuardNeeded was false.
     __atomic_store_n(&gPmfw.dev.gfxoffPowerQuarantined, true, __ATOMIC_RELEASE);
     {
@@ -1138,32 +1177,160 @@ void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
     }
     __atomic_store_n(&gPmfw.dev.gfxoffPowerQuarantined, false, __ATOMIC_RELEASE);
 
-    // Non-S3 wake recovery: HasPoweredOn fences guardNeeded=true; clearing quarantine/wake flags
-    // under SmuSeq allows the next ScopedGfxOffGuard to succeed and re-enable lock-free bypass.
+    // Non-S3 / S3 wake recovery: HasPoweredOn fences guardNeeded=true and closes FAST_OPEN;
+    // clearing quarantine/wake flags under SmuSeq + calling gfxoff_sync_dev_state_locked
+    // immediately restores lock-free bypass on the very first ScopedGfxOffGuard after wake.
     s.check(amdgpu::gfx_off_power_event(gPmfw.dev, smuCache, amdgpu::GfxOffPowerEvent::WillSleep) == kIOReturnSuccess &&
             gPmfw.dev.gfxoffGuardNeeded &&
+            (gPmfw.dev.gfxoffFastState & rdna4gfxoff::kGfxOffFastOpenBit) == 0ull &&
             amdgpu::gfx_off_power_event(gPmfw.dev, smuCache, amdgpu::GfxOffPowerEvent::WillPowerOn) == kIOReturnSuccess &&
             amdgpu::gfx_off_power_event(gPmfw.dev, smuCache, amdgpu::GfxOffPowerEvent::HasPoweredOn) == kIOReturnSuccess,
-            "sleep/wake transitions latch gfxoffGuardNeeded=true");
+            "sleep/wake transitions latch gfxoffGuardNeeded=true and close FAST_OPEN");
     {
         amdgpu::SmuSeq seq;
         __atomic_store_n(&gPmfw.dev.gfxoffPowerQuarantined, false, __ATOMIC_RELEASE);
         smuCache.sleepPending = false;
         smuCache.wakeUnverified = false;
+        amdgpu::gfxoff_sync_dev_state_locked(gPmfw.dev, smuCache);
     }
-    {
-        amdgpu::ScopedGfxOffGuard postWake1(gPmfw.dev);
-        s.check(postWake1.ok(), "first ScopedGfxOffGuard after wake succeeds via slow path");
-    }
-    s.check(!gPmfw.dev.gfxoffGuardNeeded,
-            "first ScopedGfxOffGuard release after wake re-arms lock-free fast bypass");
+    s.check(!gPmfw.dev.gfxoffGuardNeeded &&
+            (gPmfw.dev.gfxoffFastState & rdna4gfxoff::kGfxOffFastOpenBit) != 0ull,
+            "gfxoff_sync_dev_state_locked immediately restores bypass & FAST_OPEN on S3 wake");
     const int locksAfterWake = gDalShimLockCount;
     {
-        amdgpu::ScopedGfxOffGuard postWake2(gPmfw.dev);
-        s.check(postWake2.ok(), "subsequent ScopedGfxOffGuard after wake uses lock-free fast bypass");
+        amdgpu::ScopedGfxOffGuard postWake1(gPmfw.dev);
+        s.check(postWake1.ok(), "first ScopedGfxOffGuard after wake uses lock-free fast bypass");
     }
     s.check(gDalShimLockCount == locksAfterWake,
-            "subsequent ScopedGfxOffGuard after wake acquires zero SmuSeq locks");
+            "first ScopedGfxOffGuard after S3 wake acquires zero SmuSeq locks");
+
+    // 4. Armed GFXOFF (garnet-gfxoff=1): lock-free awake fast path + concurrent pthread stress test.
+    //    Proves: (a) zero SmuSeq contention when GC is already awake even with hw_enabled=true;
+    //            (b) zero AllowGfxOff while any fast-path reader is in its critical section;
+    //            (c) zero refcount leak/underflow across timer AllowGfxOff & S3 quarantine races.
+    s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuCache, /*present=*/true, 1u, &armed, true) == kIOReturnSuccess &&
+            armed && gPmfw.dev.gfxoffGuardNeeded &&
+            (gPmfw.dev.gfxoffFastState & rdna4gfxoff::kGfxOffFastOpenBit) != 0ull,
+            "armed garnet-gfxoff=1 opens lock-free awake fast path while GC is awake");
+    {
+        HoldLockCtx armedHold {};
+        pthread_t armedHolder {};
+        s.check(pthread_create(
+            &armedHolder, nullptr,
+            [](void *arg) -> void * {
+                auto *c = static_cast<HoldLockCtx *>(arg);
+                amdgpu::SmuSeq seq;
+                c->acquired.store(seq.held, std::memory_order_release);
+                while (!c->release.load(std::memory_order_acquire)) sched_yield();
+                return nullptr;
+            },
+            &armedHold) == 0, "spawned SmuSeq holder for armed GFXOFF fast-path check");
+        while (!armedHold.acquired.load(std::memory_order_acquire)) sched_yield();
+        const int locksBeforeArmed = gDalShimLockCount;
+        for (int i = 0; i < 2000; ++i) {
+            amdgpu::ScopedGfxOffGuard g(gPmfw.dev);
+            if (!g.ok() || !gPmfw.dev.gfxoffAwakeForMmio()) {
+                s.check(false, "armed GFXOFF fast-path guard failed");
+                break;
+            }
+        }
+        s.check(gDalShimLockCount == locksBeforeArmed,
+                "2000 armed-GFXOFF ScopedGfxOffGuard scopes take zero SmuSeq locks while awake");
+        armedHold.release.store(true, std::memory_order_release);
+        pthread_join(armedHolder, nullptr);
+    }
+
+    // Concurrent race-freedom stress: 4 reader threads vs timer AllowGfxOff thread.
+    struct StressCtx {
+        amdgpu::DeviceContext *dev { nullptr };
+        amdgpu::SMUContext    *smu { nullptr };
+        std::atomic<uint32_t>  inCritical { 0u };
+        std::atomic<uint32_t>  sleepWhileActiveViolations { 0u };
+        std::atomic<uint32_t>  awakeCheckViolations { 0u };
+        std::atomic<uint32_t>  completedScopes { 0u };
+        std::atomic<uint32_t>  allowAttempts { 0u };
+        std::atomic<bool>      stop { false };
+    } stress {};
+    stress.dev = &gPmfw.dev;
+    stress.smu = &smuCache;
+
+    amdgpu::gfx_off_set_transition_cb(
+        [](void *ctx, const amdgpu::GfxOffTelemetry &snap) {
+            auto *sc = static_cast<StressCtx *>(ctx);
+            if (!snap.hwDisallowed && sc->inCritical.load(std::memory_order_acquire) != 0u) {
+                sc->sleepWhileActiveViolations.fetch_add(1u, std::memory_order_relaxed);
+            }
+        },
+        &stress);
+
+    pthread_t workers[4] {};
+    for (int i = 0; i < 4; ++i) {
+        s.check(pthread_create(
+            &workers[i], nullptr,
+            [](void *arg) -> void * {
+                auto *sc = static_cast<StressCtx *>(arg);
+                for (int it = 0; it < 4000; ++it) {
+                    amdgpu::ScopedGfxOffGuard g(*sc->dev);
+                    if (g.ok()) {
+                        sc->inCritical.fetch_add(1u, std::memory_order_acq_rel);
+                        if (!sc->dev->gfxoffAwakeForMmio()) {
+                            sc->awakeCheckViolations.fetch_add(1u, std::memory_order_relaxed);
+                        }
+                        if ((it & 63) == 0) sched_yield();
+                        sc->inCritical.fetch_sub(1u, std::memory_order_acq_rel);
+                        sc->completedScopes.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+                return nullptr;
+            },
+            &stress) == 0, "spawned concurrent ScopedGfxOffGuard worker");
+    }
+
+    pthread_t timerThr {};
+    s.check(pthread_create(
+        &timerThr, nullptr,
+        [](void *arg) -> void * {
+            auto *sc = static_cast<StressCtx *>(arg);
+            uint64_t fakeNow = 5000000000ull;
+            while (!sc->stop.load(std::memory_order_acquire)) {
+                fakeNow += 2000000000ull;
+                uint32_t rearmMs = 0u;
+                (void)amdgpu::gfx_off_idle_timer_tick(*sc->dev, *sc->smu, fakeNow, &rearmMs);
+                sc->allowAttempts.fetch_add(1u, std::memory_order_relaxed);
+                sched_yield();
+            }
+            return nullptr;
+        },
+        &stress) == 0, "spawned concurrent AllowGfxOff timer thread");
+
+    for (int i = 0; i < 4; ++i) pthread_join(workers[i], nullptr);
+    stress.stop.store(true, std::memory_order_release);
+    pthread_join(timerThr, nullptr);
+    amdgpu::gfx_off_set_transition_cb(nullptr, nullptr);
+
+    s.check(stress.completedScopes.load() == 16000u &&
+            stress.sleepWhileActiveViolations.load() == 0u &&
+            stress.awakeCheckViolations.load() == 0u &&
+            (gPmfw.dev.gfxoffFastState & rdna4gfxoff::kGfxOffFastCountMask) == 0ull &&
+            smuCache.gfxoff.disallow_count == 0u &&
+            smuCache.gfxoff.underflow_count == 0u,
+            "concurrent pthread stress: 16000 scopes, zero AllowGfxOff-while-active, zero leaks/underflows");
+
+    // Once quiet, two timer ticks (1st consumes ACTIVITY, 2nd closes FAST_OPEN) enter GFXOFF cleanly.
+    uint32_t rearmMs = 0u;
+    const uint64_t quietNow = 100000000000ull;
+    (void)amdgpu::gfx_off_idle_timer_tick(gPmfw.dev, smuCache, quietNow, &rearmMs);
+    (void)amdgpu::gfx_off_idle_timer_tick(gPmfw.dev, smuCache, quietNow + 2000000000ull, &rearmMs);
+    s.check(!smuCache.gfxoff.hw_disallowed &&
+            (gPmfw.dev.gfxoffFastState & rdna4gfxoff::kGfxOffFastOpenBit) == 0ull,
+            "quiet idle timer enters GFXOFF and closes FAST_OPEN cleanly");
+    {
+        // Next ScopedGfxOffGuard wakes from GFXOFF via slow path and re-opens FAST_OPEN.
+        amdgpu::ScopedGfxOffGuard wakeGuard(gPmfw.dev);
+        s.check(wakeGuard.ok() && smuCache.gfxoff.hw_disallowed &&
+                (gPmfw.dev.gfxoffFastState & rdna4gfxoff::kGfxOffFastOpenBit) != 0ull,
+                "0 -> 1 wake from GFXOFF takes slow path and re-opens FAST_OPEN");
+    }
 
     (void)amdgpu::gfx_off_teardown(gPmfw.dev, smuCache);
 }

@@ -424,14 +424,29 @@ IOReturn wait_gfx_seq(uint64_t target, uint64_t timeoutNs, uint64_t *outRetired,
 
 IOReturn own_wait(Session *s, uint64_t timeoutNs) {
     if (!s) return kIOReturnBadArgument;
-    // Drain in-flight VCN 5.0 video work before allowing bo_free / gem_va / close.
-    const uint64_t ownVcn = __atomic_load_n(&s->emittedVcn, __ATOMIC_ACQUIRE);
-    if (ownVcn != 0ull && gCtx != nullptr) {
-        uint64_t video[3] {};
-        const kern_return_t vkr = vcn5::wait_user(*gCtx, ownVcn, s->vcnFaultSeq, timeoutNs, video);
-        const bool abortedButDrained = (vkr == kIOReturnAborted) && (seq_raw(video[1]) >= ownVcn);
-        if (!abortedButDrained && (vkr != kIOReturnSuccess || video[0] != 0ull)) {
-            return (vkr != kIOReturnSuccess) ? vkr : kIOReturnTimeout;
+    // Drain all in-flight VCN 5.0 jobs across the session's multi-slot sealed IB ring
+    // before allowing bo_free / gem_va / close (handles dual-VCN out-of-order retirement).
+    if (gCtx != nullptr) {
+        auto waitOneVcn = [&](uint64_t seq) -> IOReturn {
+            if (seq == 0ull) return kIOReturnSuccess;
+            uint64_t video[3] {};
+            const kern_return_t vkr = vcn5::wait_user(*gCtx, seq, s->vcnFaultSeq, timeoutNs, video);
+            const bool abortedButDrained = (vkr == kIOReturnAborted) && (seq_raw(video[1]) >= seq);
+            if (!abortedButDrained && (vkr != kIOReturnSuccess || video[0] != 0ull)) {
+                return (vkr != kIOReturnSuccess) ? vkr : kIOReturnTimeout;
+            }
+            return kIOReturnSuccess;
+        };
+        const uint64_t ownVcn = __atomic_load_n(&s->emittedVcn, __ATOMIC_ACQUIRE);
+        const IOReturn mainRc = waitOneVcn(ownVcn);
+        if (mainRc != kIOReturnSuccess) return mainRc;
+        for (uint32_t sl = 0u; sl < kVideoIbSlots; ++sl) {
+            const uint64_t slotSeq = s->videoIbRing.slot_seq[sl];
+            if (slotSeq != 0ull && slotSeq != ownVcn &&
+                slotSeq > __atomic_load_n(&gCtx->vcn.userRetired, __ATOMIC_ACQUIRE)) {
+                const IOReturn slRc = waitOneVcn(slotSeq);
+                if (slRc != kIOReturnSuccess) return slRc;
+            }
         }
     }
     if (s->lastGfxSeq > gfx_seq_read()) {
@@ -506,13 +521,21 @@ bool video_read(const Session &session, uint64_t va, uint32_t bytes, uint32_t *c
 
 IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uint64_t *sequence) {
     if (!gCtx || !gCtx->dev || ibCount == 0u || ibCount > RDNA4N_MAX_IBS) return kIOReturnBadArgument;
-    // Wait for prior session VCN job before reusing the session's sealed RO IB staging pages.
-    const uint64_t prevVcn = __atomic_load_n(&session.emittedVcn, __ATOMIC_ACQUIRE);
-    if (prevVcn != 0ull) {
+
+    // 4-slot sealed IB staging ring: only wait when the slot being reused is still in flight.
+    const uint64_t retiredVcn = __atomic_load_n(&gCtx->vcn.userRetired, __ATOMIC_ACQUIRE);
+    const uint64_t faultVcn   = __atomic_load_n(&session.vcnFaultSeq, __ATOMIC_ACQUIRE);
+    uint64_t waitSeq = 0ull;
+    const uint32_t slot = garnet_vcn_ib_ring_acquire(&session.videoIbRing, retiredVcn, &waitSeq);
+    if (waitSeq == 0ull && faultVcn != 0ull && session.videoIbRing.slot_seq[slot] != 0ull) {
+        waitSeq = session.videoIbRing.slot_seq[slot];
+    }
+    if (waitSeq != 0ull) {
         uint64_t status[3] {};
-        const kern_return_t waited = vcn5::wait_user(*gCtx, prevVcn, session.vcnFaultSeq, kWaitCapNs, status);
+        const kern_return_t waited = vcn5::wait_user(*gCtx, waitSeq, session.vcnFaultSeq, kWaitCapNs, status);
         if (waited != kIOReturnSuccess) return waited;
         if (status[0] != 0ull) return kIOReturnBusy;
+        session.videoIbRing.slot_seq[slot] = 0ull;
     }
 
     vcn5::IbRange ranges[RDNA4N_MAX_IBS] {};
@@ -520,13 +543,15 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
         cs_ib(input, index, &ranges[index].address, &ranges[index].bytes);
     }
 
-    constexpr uint64_t ibVa         = 0x2000ull;
+    constexpr uint64_t arenaBaseVa  = 0x2000ull;
     constexpr size_t   arenaBytes   = static_cast<size_t>(kVideoIbPages) * kPage;
     constexpr size_t   arenaWords   = arenaBytes / sizeof(uint32_t);
-    constexpr uint64_t vp9ProbVa    = ibVa + arenaBytes;
     constexpr size_t   scratchBytes = static_cast<size_t>(kVideoArenaPages) * kPage;
-    static_assert(vp9ProbVa + static_cast<uint64_t>(kVideoProbPages) * kPage <= kVaFirst,
-                  "VCN sealed arena must sit below user VA floor");
+    constexpr uint32_t totalPages   = kVideoIbSlots * kVideoArenaPages;
+    const uint64_t     ibVa         = garnet_vcn_ib_slot_base_va(arenaBaseVa, slot, kVideoArenaPages, kPage);
+    const uint64_t     vp9ProbVa    = ibVa + arenaBytes;
+    static_assert(arenaBaseVa + static_cast<uint64_t>(totalPages) * kPage <= kVaFirst,
+                  "4-slot VCN sealed arena must sit below user VA floor");
     static_assert(vcn5::kVp9TableBytes <= static_cast<size_t>(kVideoProbPages) * kPage,
                   "VP9 probability staging fits in kVideoProbPages");
 
@@ -589,36 +614,46 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
     session.videoIbPrevTailWord  = static_cast<uint32_t>(tailWord);
     session.videoProbDirty       = vp9Prob.used;
 
-    if (session.videoIbPa[0] == 0ull) {
+    if (session.videoIbPa[0][0] == 0ull) {
         const IOReturn idleRc = own_wait(&session, kWaitCapNs);
         if (idleRc != kIOReturnSuccess) return idleRc;
 
-        uint32_t mapped = kNoMemory;
+        uint32_t mapped = kOk;
         bool needRollbackQuarantine = false;
+        auto clearSlotPas = [&]() {
+            for (uint32_t sl = 0u; sl < kVideoIbSlots; ++sl) {
+                for (uint32_t i = 0u; i < kVideoIbPages; ++i) session.videoIbPa[sl][i] = 0ull;
+                session.videoProbPa[sl] = 0ull;
+            }
+        };
         {
             ScopedLock vp(gVramPoolLock);
             PtMem memory { &session };
             const PtSnap snap = memory.snapshot();
-            for (uint32_t i = 0u; i < kVideoIbPages; ++i) {
-                session.videoIbPa[i] = memory.alloc_page();
-                if (session.videoIbPa[i] == 0ull) break;
-            }
-            if (session.videoIbPa[kVideoIbPages - 1u] != 0ull) {
-                session.videoProbPa = memory.alloc_page();
-            }
-            if (session.videoProbPa != 0ull) {
-                mapped = pt_map_pages(session.rootPa, ibVa, kVideoIbPages, session.videoIbPa,
-                                      kPteFlagsRwx & ~kPteWrite, memory);
+            for (uint32_t sl = 0u; sl < kVideoIbSlots && mapped == kOk; ++sl) {
+                for (uint32_t i = 0u; i < kVideoIbPages; ++i) {
+                    session.videoIbPa[sl][i] = memory.alloc_page();
+                    if (session.videoIbPa[sl][i] == 0ull) { mapped = kNoMemory; break; }
+                }
                 if (mapped == kOk) {
-                    mapped = pt_map_pages(session.rootPa, vp9ProbVa, kVideoProbPages, &session.videoProbPa,
-                                          kPteFlagsRwx, memory);
+                    session.videoProbPa[sl] = memory.alloc_page();
+                    if (session.videoProbPa[sl] == 0ull) mapped = kNoMemory;
+                }
+                if (mapped == kOk) {
+                    const uint64_t slotIbVa =
+                        garnet_vcn_ib_slot_base_va(arenaBaseVa, sl, kVideoArenaPages, kPage);
+                    mapped = pt_map_pages(session.rootPa, slotIbVa, kVideoIbPages,
+                                          session.videoIbPa[sl], kPteFlagsRwx & ~kPteWrite, memory);
+                    if (mapped == kOk) {
+                        mapped = pt_map_pages(session.rootPa, slotIbVa + arenaBytes, kVideoProbPages,
+                                              &session.videoProbPa[sl], kPteFlagsRwx, memory);
+                    }
                 }
             }
             if (mapped != kOk) {
-                memory.rollback(snap, session.rootPa, ibVa, kVideoArenaPages);
+                memory.rollback(snap, session.rootPa, arenaBaseVa, totalPages);
                 needRollbackQuarantine = true;
-                for (uint32_t i = 0u; i < kVideoIbPages; ++i) session.videoIbPa[i] = 0ull;
-                session.videoProbPa = 0ull;
+                clearSlotPas();
             }
             storeFence();
         }
@@ -628,9 +663,8 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
             if (flRc != kIOReturnSuccess) {
                 ScopedLock vp(gVramPoolLock);
                 PtMem memory { &session };
-                pt_unmap(session.rootPa, ibVa, kVideoArenaPages, memory);
-                for (uint32_t i = 0u; i < kVideoIbPages; ++i) session.videoIbPa[i] = 0ull;
-                session.videoProbPa = 0ull;
+                pt_unmap(session.rootPa, arenaBaseVa, totalPages, memory);
+                clearSlotPas();
                 return flRc;
             }
         } else {
@@ -648,7 +682,7 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
         const auto spans = garnet_vcn_arena_page_spans(
             page, static_cast<uint32_t>(kPage), lowBytes, highStart, static_cast<uint32_t>(arenaBytes));
         for (uint32_t si = 0u; si < spans.count; ++si) {
-            const uint64_t dstOff = (session.videoIbPa[page] - gCtx->gmc.vram_base_offset) + spans.off[si];
+            const uint64_t dstOff = (session.videoIbPa[slot][page] - gCtx->gmc.vram_base_offset) + spans.off[si];
             if (!bar0_range_ok(*gCtx->dev, dstOff, spans.len[si])) return kIOReturnNoSpace;
             bar0_memcpy_to_vram(*gCtx->dev, dstOff,
                                 copyBytes + static_cast<size_t>(page) * kPage + spans.off[si],
@@ -656,7 +690,7 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
         }
     }
     if (vp9Prob.used) {
-        const uint64_t probOff = session.videoProbPa - gCtx->gmc.vram_base_offset;
+        const uint64_t probOff = session.videoProbPa[slot] - gCtx->gmc.vram_base_offset;
         if (!bar0_range_ok(*gCtx->dev, probOff, vcn5::kVp9TableBytes)) return kIOReturnNoSpace;
         bar0_memcpy_to_vram(*gCtx->dev, probOff, vp9ProbWords, vcn5::kVp9TableBytes);
     }
@@ -670,6 +704,7 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
         uib, usage, session.vcnInstMask, vcnSeq, session.vcnFaultSeq, session.slot, session.id, nullptr,
         trace_ring::trace_pid_of(session.ownerPid));
     if (vkr == kIOReturnSuccess) {
+        garnet_vcn_ib_ring_commit(&session.videoIbRing, slot, vcnSeq);
         __atomic_store_n(&session.emittedVcn, vcnSeq, __ATOMIC_RELEASE);
         session.lastVcnSeq = seq_with_vcn(vcnSeq);
         *sequence = session.lastVcnSeq;

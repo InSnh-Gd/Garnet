@@ -359,9 +359,11 @@ static void test_guard_needed_fast_bypass_predicate() {
     g.configure(true, 0u, true);
     check(!g.guard_needed(false, false, false), "kill-switch awake state allows lock-free bypass");
 
-    // Non-zero disallow_count, faulted, pending_allow, or hw_disallowed==false force slow path.
-    g.disallow_count = 1u;
-    check(g.guard_needed(false, false, false), "active disallow_count disables bypass");
+    // Persistent disallow_count holders (e.g. MES UMQs) must NOT defeat the lock-free bypass
+    // while GFXOFF is inactive (!hw_enabled && hw_disallowed).
+    g.disallow_count = 2u;
+    check(!g.guard_needed(false, false, false),
+          "persistent disallow_count keeps lock-free bypass active when GFXOFF is OFF");
     g.disallow_count = 0u;
     g.pending_allow = true;
     check(g.guard_needed(false, false, false), "pending_allow disables bypass");
@@ -372,10 +374,28 @@ static void test_guard_needed_fast_bypass_predicate() {
     g.faulted = true;
     check(g.guard_needed(false, false, false), "faulted guard disables bypass");
 
-    // Armed GFXOFF requires full guarded path; 3-strike slow-Allow breaker restores bypass.
+    // Armed GFXOFF with hysteresis allows lock-free awake fast path while awake,
+    // and disables it when asleep, faulted, sleeping, or quarantined.
+    g.configure(true, 1u, true);
+    check(g.arm_while_awake(), "arm GFXOFF with hysteresis");
+    check(g.guard_needed(false, false, false) && g.fast_path_allowed(false, false, false),
+          "armed GFXOFF with hysteresis enables lock-free awake fast path while GC is awake");
+    check(!g.fast_path_allowed(true, false, false) &&
+          !g.fast_path_allowed(false, true, false) &&
+          !g.fast_path_allowed(false, false, true),
+          "sleep/wake/quarantine disables lock-free awake fast path");
+    g.hw_disallowed = false;
+    check(!g.fast_path_allowed(false, false, false), "asleep GC disables lock-free awake fast path");
+    g.hw_disallowed = true;
+    g.faulted = true;
+    check(!g.fast_path_allowed(false, false, false), "faulted guard disables lock-free awake fast path");
+
+    // Armed GFXOFF without hysteresis keeps fast_path_allowed=false so synchronous 1->0 AllowGfxOff
+    // never races a fast-path reader; 3-strike slow-Allow breaker restores full bypass.
     g.configure(true, 1u, false);
     check(g.arm_while_awake(), "arm GFXOFF");
-    check(g.guard_needed(false, false, false), "armed GFXOFF requires full SmuSeq guard");
+    check(g.guard_needed(false, false, false) && !g.fast_path_allowed(false, false, false),
+          "armed GFXOFF without hysteresis requires SmuSeq guard");
     (void)g.request(false, true);
     g.commit(g.request(true, true), true);
     (void)g.note_allow_latency_us(600000ull);
@@ -386,6 +406,37 @@ static void test_guard_needed_fast_bypass_predicate() {
     g.finish_disable(true);
     check(!g.guard_needed(false, false, false),
           "post-breaker awake state restores lock-free bypass");
+
+    // Atomic fast-path state word transitions (OPEN, ACTIVITY, active count).
+    volatile uint64_t fastState = 0ull;
+    check(!gfxoff_fast_try_acquire(&fastState, true), "closed fastState refuses acquire");
+    gfxoff_fast_set_open(&fastState, true);
+    check(gfxoff_fast_try_acquire(&fastState, true) &&
+          gfxoff_fast_try_acquire(&fastState, false) &&
+          (fastState & kGfxOffFastCountMask) == 2ull &&
+          (fastState & kGfxOffFastActivityBit) != 0ull,
+          "open fastState acquires nested fast-path readers and latches ACTIVITY");
+    // Closing FAST_OPEN preserves active count in bits [31:0].
+    gfxoff_fast_set_open(&fastState, false);
+    check(!gfxoff_fast_try_acquire(&fastState, true) &&
+          (fastState & kGfxOffFastCountMask) == 2ull,
+          "closing FAST_OPEN blocks new readers without clobbering active count");
+    gfxoff_fast_set_open(&fastState, true);
+    check(!gfxoff_fast_try_close_for_allow(&fastState),
+          "try_close_for_allow refuses while active readers exist");
+    gfxoff_fast_set_open(&fastState, true);
+    gfxoff_fast_release(&fastState);
+    gfxoff_fast_release(&fastState);
+    check((fastState & kGfxOffFastCountMask) == 0ull, "releases drain active count to 0");
+    // Set ACTIVITY via one brief acquire/release, then verify try_close_for_allow defers once
+    // and succeeds on the quiet second check.
+    check(gfxoff_fast_try_acquire(&fastState, true), "brief acquire sets ACTIVITY");
+    gfxoff_fast_release(&fastState);
+    check(!gfxoff_fast_try_close_for_allow(&fastState),
+          "try_close_for_allow defers once when ACTIVITY was latched");
+    gfxoff_fast_set_open(&fastState, true);
+    check(gfxoff_fast_try_close_for_allow(&fastState) && (fastState & kGfxOffFastOpenBit) == 0ull,
+          "quiet try_close_for_allow closes FAST_OPEN for safe AllowGfxOff");
 }
 
 static void test_production_pins(const std::string &srcRoot) {

@@ -343,6 +343,7 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
                     __atomic_store_n(&devCtx.gfxoffPowerQuarantined, false, __ATOMIC_RELEASE);
                     bringup.smu.sleepPending   = false;
                     bringup.smu.wakeUnverified = false;
+                    amdgpu::gfxoff_sync_dev_state_locked(devCtx, bringup.smu);
                 }
             }
             amdgpu::vcn5::resume(bringup);
@@ -650,6 +651,7 @@ IOReturn GarnetDriver::performS3Resume() {
             __atomic_store_n(&devCtx.gfxoffPowerQuarantined, false, __ATOMIC_RELEASE);
             bringup.smu.sleepPending   = false;
             bringup.smu.wakeUnverified = false;
+            amdgpu::gfxoff_sync_dev_state_locked(devCtx, bringup.smu);
         }
     }
     amdgpu::vcn5::resume(bringup);

@@ -292,8 +292,11 @@ void session_free_tables(Session *s) {
     if (s->maps)        { IOFree(s->maps, kMaxMaps * sizeof(VaEnt)); s->maps = nullptr; }
     if (s->vaOrder)        { IOFree(s->vaOrder, kMaxMaps * sizeof(uint16_t)); s->vaOrder = nullptr; }
     if (s->videoIbScratch) { IOFree(s->videoIbScratch, static_cast<size_t>(kVideoArenaPages) * kPage); s->videoIbScratch = nullptr; }
-    for (uint32_t i = 0u; i < kVideoIbPages; ++i) s->videoIbPa[i] = 0ull;
-    s->videoProbPa = 0ull;
+    garnet_vcn_ib_ring_reset(&s->videoIbRing);
+    for (uint32_t sl = 0u; sl < kVideoIbSlots; ++sl) {
+        for (uint32_t i = 0u; i < kVideoIbPages; ++i) s->videoIbPa[sl][i] = 0ull;
+        s->videoProbPa[sl] = 0ull;
+    }
     s->videoIbPrevUsedWords = 0u;
     s->videoIbPrevTailWord = 0u;
     s->videoProbDirty = false;
@@ -1040,8 +1043,11 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     chosen->emittedVcn = 0ull;
     chosen->vcnFaultSeq = 0ull;
     chosen->vcnInstMask = 0u;
-    for (uint32_t i = 0u; i < kVideoIbPages; ++i) chosen->videoIbPa[i] = 0ull;
-    chosen->videoProbPa = 0ull;
+    garnet_vcn_ib_ring_reset(&chosen->videoIbRing);
+    for (uint32_t sl = 0u; sl < kVideoIbSlots; ++sl) {
+        for (uint32_t i = 0u; i < kVideoIbPages; ++i) chosen->videoIbPa[sl][i] = 0ull;
+        chosen->videoProbPa[sl] = 0ull;
+    }
     chosen->videoIbScratch = nullptr;
     chosen->videoIbPrevUsedWords = 0u;
     chosen->videoIbPrevTailWord = 0u;
@@ -2255,6 +2261,7 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
         if (s->open) {
             s->boundVmid = 0u;
             ++s->tlbSeq;
+            garnet_vcn_ib_ring_reset(&s->videoIbRing);
             // Re-bind live GTT user-fence slots into this session's GART fence window.
             if (s->fWindowMc != 0ull && s->boUsed && s->bo) {
                 for (uint32_t f = 0u; f < RDNA4N_FENCE_SLOTS; ++f) {

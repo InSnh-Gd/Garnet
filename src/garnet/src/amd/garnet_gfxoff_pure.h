@@ -24,6 +24,60 @@ constexpr uint32_t kGfxOffIdleDelayMs  = 1000u;     // matches idle-dpm quiet wi
 constexpr uint64_t kGfxOffLateThreshUs = 500000ull; // 500 ms single AllowGfxOff SMU reply threshold
 constexpr uint32_t kGfxOffLateMax      = 3u;        // 3 slow AllowGfxOff replies disable GFXOFF for this boot
 
+// Lock-free awake fast-path state word layout (DeviceContext::gfxoffFastState):
+//   bit 63     : FAST_OPEN — GC confirmed awake and not entering AllowGfxOff/sleep/quarantine
+//   bit 62     : ACTIVITY  — at least one fast-path guard acquired since last idle-timer check
+//   bits [31:0]: active fast-path ScopedGfxOffGuard count (in-flight MMIO/submit readers)
+constexpr uint64_t kGfxOffFastOpenBit     = 1ull << 63;
+constexpr uint64_t kGfxOffFastActivityBit = 1ull << 62;
+constexpr uint64_t kGfxOffFastCountMask   = 0x00000000FFFFFFFFull;
+constexpr uint32_t kGfxOffFastCountMax    = 0xFFFFFFFEu;
+
+inline bool gfxoff_fast_try_acquire(volatile uint64_t *state, bool markActivity = true) {
+    if (!state) return false;
+    uint64_t cur = __atomic_load_n(state, __ATOMIC_ACQUIRE);
+    while ((cur & kGfxOffFastOpenBit) != 0ull &&
+           (cur & kGfxOffFastCountMask) < kGfxOffFastCountMax) {
+        const uint64_t next = (cur + 1ull) | (markActivity ? kGfxOffFastActivityBit : 0ull);
+        if (__atomic_compare_exchange_n(state, &cur, next, /*weak=*/true,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void gfxoff_fast_release(volatile uint64_t *state) {
+    if (!state) return;
+    (void)__atomic_fetch_sub(state, 1ull, __ATOMIC_ACQ_REL);
+}
+
+inline void gfxoff_fast_set_open(volatile uint64_t *state, bool open) {
+    if (!state) return;
+    if (open) {
+        (void)__atomic_fetch_or(state, kGfxOffFastOpenBit, __ATOMIC_RELEASE);
+    } else {
+        (void)__atomic_fetch_and(state, ~kGfxOffFastOpenBit, __ATOMIC_SEQ_CST);
+    }
+}
+
+// Atomically clears ACTIVITY and reports whether any fast-path reader is active or ran recently.
+inline bool gfxoff_fast_consume_activity_or_busy(volatile uint64_t *state) {
+    if (!state) return false;
+    const uint64_t prev = __atomic_fetch_and(state, ~kGfxOffFastActivityBit, __ATOMIC_ACQ_REL);
+    return (prev & (kGfxOffFastCountMask | kGfxOffFastActivityBit)) != 0ull;
+}
+
+// Atomically closes FAST_OPEN and clears ACTIVITY before sending AllowGfxOff.
+// Returns true iff zero fast-path readers were active and no fast-path activity occurred;
+// otherwise the caller must abort AllowGfxOff and re-open FAST_OPEN via sync under SmuSeq.
+inline bool gfxoff_fast_try_close_for_allow(volatile uint64_t *state) {
+    if (!state) return true;
+    const uint64_t prev = __atomic_fetch_and(
+        state, ~(kGfxOffFastOpenBit | kGfxOffFastActivityBit), __ATOMIC_ACQ_REL);
+    return (prev & (kGfxOffFastCountMask | kGfxOffFastActivityBit)) == 0ull;
+}
+
 inline bool gfxoff_kill_switch_active(bool present, uint32_t value) {
     return present && value == 0u;
 }
@@ -99,18 +153,30 @@ struct GuardState {
         return "none";
     }
 
-    // True when ScopedGfxOffGuard must enter SmuSeq / gfx_off_ctrl. False only when
-    // GFXOFF is inactive, GC is guaranteed awake, refcount is balanced at 0, and no
-    // sleep/wake/quarantine fence is active.
+    // True when ScopedGfxOffGuard must inspect GFXOFF state instead of bypassing
+    // unconditionally. When GFXOFF is inactive (!hw_enabled) and GC is already
+    // awake (hw_disallowed), returns false even while persistent holders such as
+    // UMQs keep disallow_count > 0.
     bool guard_needed(bool sleepPending, bool wakeUnverified, bool powerQuarantined) const {
         return (hw_enabled && !late_disabled) ||
                !hw_disallowed ||
                pending_allow ||
                faulted ||
-               disallow_count != 0u ||
                sleepPending ||
                wakeUnverified ||
                powerQuarantined;
+    }
+
+    // True when GC is confirmed awake and ScopedGfxOffGuard may use the lock-free
+    // atomic fast path without acquiring SmuSeq (including when hw_enabled is true
+    // with delayed-idle hysteresis).
+    bool fast_path_allowed(bool sleepPending, bool wakeUnverified, bool powerQuarantined) const {
+        return hw_disallowed &&
+               !faulted &&
+               !sleepPending &&
+               !wakeUnverified &&
+               !powerQuarantined &&
+               (!hw_enabled || late_disabled || hysteresis_enabled);
     }
 
     bool arm_while_awake() {
