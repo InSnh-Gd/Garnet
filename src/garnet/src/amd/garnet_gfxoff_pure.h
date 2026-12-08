@@ -135,7 +135,7 @@ struct GuardState {
     // Request GFXOFF disallowed (allow == false) or re-allowed (allow == true).
     // When SendDisallow, SendAllow, or ScheduleAllow is returned:
     //   - SendDisallow / SendAllow: caller MUST invoke commit(action, smuOk).
-    //   - ScheduleAllow: caller arms the ~100 ms idle timer to later run on_idle_timer().
+    //   - ScheduleAllow: caller arms the ~1000 ms idle timer to later run on_idle_timer().
     Action request(bool allow, bool smuReady) {
         if (!allow) {
             if (faulted) {
@@ -184,6 +184,29 @@ struct GuardState {
             return Action::SendAllow;
         }
         return Action::None;
+    }
+
+    // Non-blocking acquire for interrupt/leaf contexts that cannot issue blocking SMU RPCs:
+    //   - Action::None:         GC is already awake; disallow_count was incremented safely.
+    //   - Action::SendDisallow: GC may be asleep in GFXOFF; state unchanged, caller must defer.
+    //   - Action::Faulted:      GFXOFF guard is faulted; caller must fail closed.
+    Action try_acquire_nonblocking() {
+        if (faulted) {
+            return Action::Faulted;
+        }
+        if (disallow_count > 0u) {
+            if (disallow_count != UINT32_MAX) disallow_count++;
+            return Action::None;
+        }
+        if (hw_disallowed) {
+            if (pending_allow) {
+                pending_allow = false;
+                idle_timer_cancels++;
+            }
+            disallow_count = 1u;
+            return Action::None;
+        }
+        return Action::SendDisallow;
     }
 
     // An invocation already waiting on the SMU lock can outlive its scheduled epoch.

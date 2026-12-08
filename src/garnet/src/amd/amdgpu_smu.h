@@ -241,6 +241,7 @@ constexpr bool smu_metrics_plausible(const SmuMetrics &m) {
 
 // ---- Shared recursive SMU mailbox lock (serializes PPSMC and DALSMC) ----
 bool smu_lock_enter();
+bool smu_lock_try_enter();
 void smu_lock_exit();
 
 struct SmuSeq {
@@ -330,15 +331,21 @@ void          smu_log_metrics(const SmuMetricsResult &res);
 
 // GFXOFF refcounted guard, slow-AllowGfxOff circuit breaker telemetry, and power-event lifecycle.
 struct GfxOffTelemetry {
-    bool        hwEnabled      = false;
-    bool        hwDisallowed   = true;
-    bool        faulted        = false;
-    bool        lateDisabled   = false;
-    uint32_t    disallowOps    = 0;
-    uint32_t    allowOps       = 0;
-    uint32_t    lateAllowCount = 0;
-    uint64_t    maxAllowUs     = 0;
-    const char *disabledReason = "none";
+    bool        hwEnabled        = false;
+    bool        hwDisallowed     = true;
+    bool        faulted          = false;
+    bool        lateDisabled     = false;
+    bool        pendingAllow     = false;
+    uint32_t    disallowCount    = 0;
+    uint32_t    disallowOps      = 0;
+    uint32_t    allowOps         = 0;
+    uint32_t    idleTimerArms    = 0;
+    uint32_t    idleTimerCancels = 0;
+    uint32_t    underflowCount   = 0;
+    uint32_t    faultCount       = 0;
+    uint32_t    lateAllowCount   = 0;
+    uint64_t    maxAllowUs       = 0;
+    const char *disabledReason   = "none";
 };
 using GfxOffTelemetryFn = void (*)(void *ctx, const GfxOffTelemetry &snap);
 using GfxOffBusyFn      = bool (*)(void *ctx);
@@ -348,10 +355,12 @@ kern_return_t gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
                                 bool bootArgPresent, uint32_t bootArgValue,
                                 bool *outArmed = nullptr, bool allowArm = true);
 kern_return_t gfx_off_ctrl(const DeviceContext &dev, SMUContext &smu, bool allow);
+kern_return_t gfx_off_try_disallow_nonblocking(const DeviceContext &dev, SMUContext &smu);
 kern_return_t gfx_off_teardown(const DeviceContext &dev, SMUContext &smu);
 kern_return_t gfx_off_power_event(DeviceContext &dev, SMUContext &smu, GfxOffPowerEvent ev);
 void          gfx_off_s3_reset(DeviceContext &dev, SMUContext &smu);
 void          gfx_off_set_telemetry_cb(GfxOffTelemetryFn fn, void *ctx);
+void          gfx_off_set_transition_cb(GfxOffTelemetryFn fn, void *ctx);
 void          gfx_off_set_activity_hooks(GfxOffBusyFn busyFn, void *busyCtx,
                                          GfxOffPreAllowFn preAllowFn, void *preAllowCtx);
 bool          gfx_off_telemetry_snapshot(const SMUContext &smu, GfxOffTelemetry *out);

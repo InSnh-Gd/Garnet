@@ -66,14 +66,20 @@ kern_return_t gmc_bind_existing(DeviceContext &dev, GMCContext &gmc,
     return kIOReturnSuccess;
 }
 
-static void clear_hub_faults(const DeviceContext &dev, const HubContext &h) {
+static void clear_hub_faults_awake(const DeviceContext &dev, const HubContext &h) {
     if (!h.inited || !dev.ip.isResolved(h.ip) || h.vm_l2_protection_fault_cntl == 0u) return;
-    ScopedGfxOffGuard gfxGuard(dev, h.ip == IPBlock::GC);
-    if (!gfxGuard.ok()) return;
+    if (h.ip == IPBlock::GC && !dev.gfxoffAwakeForMmio()) return;
     const uint32_t reg = SOC15_REG_OFFSET_BIDX(dev, h.ip, h.base_idx, h.vm_l2_protection_fault_cntl);
     const uint32_t v = RREG32(dev, reg);
     WREG32(dev, reg, v | 1u);
     WREG32(dev, reg, v & ~1u);
+}
+
+static void clear_hub_faults(const DeviceContext &dev, const HubContext &h) {
+    if (!h.inited || !dev.ip.isResolved(h.ip) || h.vm_l2_protection_fault_cntl == 0u) return;
+    ScopedGfxOffGuard gfxGuard(dev, h.ip == IPBlock::GC);
+    if (!gfxGuard.ok()) return;
+    clear_hub_faults_awake(dev, h);
 }
 
 static void log_hub_faults(const DeviceContext &dev, const HubContext &h, const char *name) {
@@ -91,6 +97,11 @@ static void log_hub_faults(const DeviceContext &dev, const HubContext &h, const 
 void gmc_clear_vm_faults(const DeviceContext &dev, const GMCContext &gmc) {
     clear_hub_faults(dev, gmc.gfxhub);
     clear_hub_faults(dev, gmc.mmhub);
+}
+
+void gmc_clear_vm_faults_awake(const DeviceContext &dev, const GMCContext &gmc) {
+    clear_hub_faults_awake(dev, gmc.gfxhub);
+    clear_hub_faults_awake(dev, gmc.mmhub);
 }
 
 void gmc_log_vm_faults(const DeviceContext &dev, const GMCContext &gmc) {

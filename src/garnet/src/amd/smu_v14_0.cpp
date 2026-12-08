@@ -124,6 +124,20 @@ bool smu_lock_enter() {
     return true;
 }
 
+bool smu_lock_try_enter() {
+    IOLock *lock = static_cast<IOLock *>(__atomic_load_n(&gSmuLockPtr, __ATOMIC_ACQUIRE));
+    if (!lock) return false;
+    const thread_t self = current_thread();
+    if (__atomic_load_n(&gSmuOwner, __ATOMIC_ACQUIRE) == self) {
+        gSmuDepth++;
+        return true;
+    }
+    if (!IOLockTryLock(lock)) return false;
+    __atomic_store_n(&gSmuOwner, self, __ATOMIC_RELEASE);
+    gSmuDepth = 1u;
+    return true;
+}
+
 void smu_lock_exit() {
     if (gSmuDepth > 1u) {
         gSmuDepth--;

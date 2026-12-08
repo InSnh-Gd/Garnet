@@ -127,6 +127,7 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
     case kRDNA4SelGetInfo: {
         if (args->scalarOutputCount < 6u) return kIOReturnBadArgument;
         fDriver->publishInterruptCounters();
+        fDriver->publishGfxOffProperties();
         args->scalarOutput[0] = RDNA4_UC_ABI_VERSION;
         args->scalarOutput[1] = GARNET_KEXT_BUILD;
         args->scalarOutput[2] = static_cast<uint64_t>(fDriver->vramMB) << 20;
@@ -249,6 +250,7 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
     case kRDNA4SelGetState: {
         if (args->scalarOutputCount < 6u) return kIOReturnBadArgument;
         fDriver->publishInterruptCounters();
+        fDriver->publishGfxOffProperties();
         uint64_t flags = 0ull;
         if (dev->smuOnline)                       flags |= (1ull << 0);
         if (ctx->kgqMapped)                       flags |= (1ull << 1);

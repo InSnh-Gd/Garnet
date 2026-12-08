@@ -30,15 +30,15 @@ uint32_t kcq_ring_write_locked(ComputeQueue &cq, const uint32_t *src, uint32_t d
 
 } // namespace
 
+// Caller holds ScopedGfxOffGuard OUTSIDE gKcqRingLock.
 IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n) {
     if (!gCtx || !gCtx->dev || !gCtx->kcq.inited || !gCtx->kcq.mapped || !gCtx->kcq.ring_cpu ||
         !dw || n == 0u || n > 512u) {
         return kIOReturnNotReady;
     }
-    ScopedGfxOffGuard gfxGuard(*gCtx->dev);
-    if (!gfxGuard.ok()) return gfxGuard.status();
     auto &cq = gCtx->kcq;
     auto &dev = *gCtx->dev;
+    if (!dev.gfxoffAwakeForMmio()) return kIOReturnNotReady;
     const uint64_t dbOff = static_cast<uint64_t>(cq.doorbell_index) * kCPDoorbellStride;
     if (dev.bar2 == nullptr || dbOff > dev.bar2Size || 8ull > dev.bar2Size - dbOff) {
         return (dev.bar2 == nullptr) ? kIOReturnNotReady : kIOReturnBadArgument;
@@ -107,7 +107,10 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
     uint64_t nextRaw = 0ull;
     uint64_t taggedSeq = 0ull;
     // Independent sibling lock gKcqRingLock: executes in parallel with GFX gRingLock!
+    // Acquire ScopedGfxOffGuard BEFORE gKcqRingLock so DisallowGfxOff never runs under ring lock.
     {
+        ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+        if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock rl(gKcqRingLock);
         if (__atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
             return kIOReturnAborted;
@@ -300,31 +303,31 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
         n1c_video_strike(gs->appKey);
     }
 
-    // Poison guilty session and park its VMID under gVmidLock BEFORE taking gKcqRingLock.
-    if (isUser) {
-        __atomic_store_n(&gs->poisoned, true, __ATOMIC_RELEASE);
-        __atomic_store_n(&gs->guilty, true, __ATOMIC_RELEASE);
-        ScopedLock vl(gVmidLock);
-        const uint32_t bv = __atomic_load_n(&gs->boundVmid, __ATOMIC_ACQUIRE);
-        const bool stillOwns = (bv != 0u) &&
-            (gs->ws ? (bv == kNativeVmid)
-                    : (gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(gs)));
-        if (stillOwns && gParkRootPa != 0ull) {
-            (void)program_root(bv, gParkRootPa);
-        }
-    }
-
-    ScopedGfxOffGuard gfxGuard(*gCtx->dev);
-    if (!gfxGuard.ok()) {
-        ++gKcqResetStat.attempts;
-        __atomic_fetch_add(&gKcqRecoverFailCount, 1ull, __ATOMIC_RELAXED);
-        AMDGPU_LOG("native", "kcq_recover: GFXOFF guard failed (%#x)", gfxGuard.status());
-        hang_announce("kcq-gfxoff-failed");
-        return kIOReturnAborted;
-    }
-
     const char *failTag = nullptr;
     {
+        ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+        if (!gfxGuard.ok()) {
+            ++gKcqResetStat.attempts;
+            __atomic_fetch_add(&gKcqRecoverFailCount, 1ull, __ATOMIC_RELAXED);
+            AMDGPU_LOG("native", "kcq_recover: GFXOFF guard failed (%#x)", gfxGuard.status());
+            hang_announce("kcq-gfxoff-failed");
+            return kIOReturnAborted;
+        }
+
+        // Poison guilty session and park its VMID under gVmidLock BEFORE taking gKcqRingLock.
+        if (isUser) {
+            __atomic_store_n(&gs->poisoned, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&gs->guilty, true, __ATOMIC_RELEASE);
+            ScopedLock vl(gVmidLock);
+            const uint32_t bv = __atomic_load_n(&gs->boundVmid, __ATOMIC_ACQUIRE);
+            const bool stillOwns = (bv != 0u) &&
+                (gs->ws ? (bv == kNativeVmid)
+                        : (gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(gs)));
+            if (stillOwns && gParkRootPa != 0ull) {
+                (void)program_root_locked(bv, gParkRootPa);
+            }
+        }
+
         ScopedLock rl(gKcqRingLock);
         gKcqLastSessionId = 0u;
         gKcqLastVmid      = 0u;

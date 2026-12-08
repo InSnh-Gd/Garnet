@@ -636,6 +636,8 @@ kern_return_t cp_map_gfx_kgq_mes(const DeviceContext &dev, CPContext &cp, MESCon
     if (r != kIOReturnSuccess) return r;
 
     if (dev.ip.isResolved(IPBlock::GC)) {
+        ScopedGfxOffGuard gfxGuard(dev);
+        if (!gfxGuard.ok()) return gfxGuard.status();
         WREG32(dev, cp_reg(dev, CPRegs::CP_MAX_CONTEXT), 7u);
         WREG32(dev, cp_reg(dev, CPRegs::CP_DEVICE_ID), 1u);
     }

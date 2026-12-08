@@ -199,10 +199,10 @@ bool n1c_kcq_busy() {
 }
 
 // ---- Low-level GFX ring write & submit -------------------------------------
+// Caller holds ScopedGfxOffGuard OUTSIDE gRingLock.
 IOReturn ring_put_locked(const uint32_t *dw, uint32_t n) {
     if (!gCtx || !gCtx->dev || !gCtx->cp.inited || !dw || n == 0u || n > 512u) return kIOReturnNotReady;
-    ScopedGfxOffGuard gfxGuard(*gCtx->dev);
-    if (!gfxGuard.ok()) return gfxGuard.status();
+    if (!gCtx->dev->gfxoffAwakeForMmio()) return kIOReturnNotReady;
     auto &cp = gCtx->cp;
     const bool irqOn = n1c_irq_wait_enabled(gCtx);
     const uint64_t t0 = n1c_now_ns();
@@ -252,6 +252,8 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
 
     uint64_t nextSeq = 0ull;
     {
+        ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+        if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock rl(gRingLock);
         if (__atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
             return kIOReturnAborted;
@@ -356,6 +358,8 @@ IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint
 
     uint64_t nextSeq = 0ull;
     {
+        ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+        if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock rl(gRingLock);
         const uint64_t retired = gfx_seq_read();
         const uint64_t nowNs = n1c_now_ns();

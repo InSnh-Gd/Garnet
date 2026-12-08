@@ -749,7 +749,8 @@ bool sdma_ext_doorbell_in_nbif_range(const DeviceContext &dev, uint32_t doorbell
 }
 
 kern_return_t sdma_ext_queue_program(const DeviceContext &dev, uint32_t instance,
-                                     uint32_t queue_idx, const SDMAExtQueueConfig &cfg) {
+                                     uint32_t queue_idx, const SDMAExtQueueConfig &cfg,
+                                     bool callerHoldsGfxOff) {
     if (dev.graphicsPowerQuarantined()) return kIOReturnNotReady;
     if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
     if (instance >= sdma_active_instance_count(dev) || queue_idx == 0u || queue_idx > 2u) {
@@ -776,8 +777,10 @@ kern_return_t sdma_ext_queue_program(const DeviceContext &dev, uint32_t instance
     }
 
     // Wake GC/SDMA out of GFXOFF before programming runtime QUEUE1/2 MMIO registers.
-    ScopedGfxOffGuard gfxGuard(dev);
+    // Callers holding an inner queue lock pass callerHoldsGfxOff=true with an outer guard.
+    ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff);
     if (!gfxGuard.ok()) return gfxGuard.status();
+    if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) return kIOReturnNotReady;
 
     const uint32_t qStride  = queue_idx * kSDMA_QUEUE_STRIDE;
     const SDMARegOffsets &t = sdma_regs(dev);
@@ -830,14 +833,16 @@ kern_return_t sdma_ext_queue_program(const DeviceContext &dev, uint32_t instance
 }
 
 kern_return_t sdma_ext_queue_quiesce(const DeviceContext &dev, uint32_t instance,
-                                     uint32_t queue_idx, uint64_t timeout_us) {
+                                     uint32_t queue_idx, uint64_t timeout_us,
+                                     bool callerHoldsGfxOff) {
     if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
     if (instance >= kSDMAInstanceCount || queue_idx == 0u || queue_idx > 2u) {
         return kIOReturnBadArgument;
     }
 
-    ScopedGfxOffGuard gfxGuard(dev);
+    ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff);
     if (!gfxGuard.ok()) return gfxGuard.status();
+    if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) return kIOReturnNotReady;
 
     const uint32_t qStride  = queue_idx * kSDMA_QUEUE_STRIDE;
     const SDMARegOffsets &t = sdma_regs(dev);
@@ -899,6 +904,8 @@ kern_return_t sdma_ext_queue_kick_doorbell(const DeviceContext &dev, uint32_t do
 
 void sdma_log_status(const DeviceContext &dev, uint32_t instance) {
     if (!dev.ip.isResolved(IPBlock::GC)) return;
+    ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) return;
     const SDMARegOffsets &t = sdma_regs(dev);
     const uint32_t status = RREG32(dev, sdma_reg_offset(dev, instance, t.STATUS_REG));
     const uint32_t rptr   = RREG32(dev, sdma_reg_offset(dev, instance, t.QUEUE0_RB_RPTR));

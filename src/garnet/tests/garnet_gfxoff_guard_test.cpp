@@ -242,6 +242,107 @@ static void test_slow_allow_circuit_breaker() {
           "failed breaker DisallowGfxOff latches fail-closed faulted state");
 }
 
+static void test_nested_raii_error_unwind_and_nonblocking() {
+    using namespace rdna4gfxoff;
+
+    // 1. RAII error-path unwind and deep nesting stay balanced with zero refcount drift.
+    struct LocalGuard {
+        GuardState &st;
+        bool        acquired { false };
+        bool        smuOk    { true };
+        explicit LocalGuard(GuardState &s, bool ok = true) : st(s), smuOk(ok) {
+            const Action a = st.request(false, true);
+            if (a == Action::None) {
+                acquired = true;
+            } else if (a == Action::SendDisallow) {
+                st.commit(a, smuOk);
+                acquired = smuOk;
+            }
+        }
+        ~LocalGuard() {
+            if (!acquired) return;
+            const Action a = st.request(true, true);
+            if (a == Action::SendAllow) {
+                st.commit(a, true);
+            }
+        }
+    };
+
+    GuardState g;
+    g.configure(true, 1u, /*hysteresis=*/true);
+    check(g.arm_while_awake(), "arm for RAII error-unwind test");
+
+    auto simulatedDiagOp = [&](bool failMidway, bool smuOk) -> bool {
+        LocalGuard outer(g, smuOk);
+        if (!outer.acquired) return false;
+        {
+            LocalGuard inner1(g, smuOk);
+            if (!inner1.acquired) return false;
+            {
+                LocalGuard inner2(g, smuOk);
+                if (!inner2.acquired) return false;
+                if (failMidway) return false; // early return must unwind all 3 levels
+            }
+        }
+        return true;
+    };
+
+    check(!simulatedDiagOp(/*failMidway=*/true, /*smuOk=*/true), "simulated diag failure returns false");
+    check(g.disallow_count == 0u && g.pending_allow && g.idle_timer_arms == 1u &&
+          g.underflow_count == 0u && g.fault_count == 0u,
+          "early-return RAII unwind restores disallow_count to 0 and arms idle timer");
+
+    // Repeated nested enter/exit bursts coalesce while timer pending with zero SMU traffic.
+    for (int i = 0; i < 64; ++i) {
+        check(simulatedDiagOp(/*failMidway=*/(i & 1) != 0, /*smuOk=*/true) == ((i & 1) == 0),
+              "alternating ok/error diag ops return expected status");
+    }
+    check(g.disallow_count == 0u && g.disallow_ops == 0u && g.allow_ops == 0u &&
+          g.idle_timer_cancels == 64u && g.idle_timer_arms == 65u &&
+          g.underflow_count == 0u,
+          "64 nested bursts coalesce with zero SMU traffic and zero refcount drift");
+
+    // Let idle timer enter GFXOFF sleep, then verify non-blocking IRQ-safe acquire behavior.
+    g.allow_deadline = 1000ull;
+    const Action allowAct = g.on_idle_timer(true, 1000ull);
+    check(allowAct == Action::SendAllow, "idle timer transitions to SendAllow");
+    g.commit(allowAct, true);
+    check(!g.hw_disallowed && g.allow_ops == 1u && g.disallow_count == 0u,
+          "GC entered GFXOFF sleep cleanly");
+
+    // 2. try_acquire_nonblocking() MUST refuse without faulting when GC is asleep in GFXOFF.
+    check(g.try_acquire_nonblocking() == Action::SendDisallow &&
+          !g.faulted && g.fault_count == 0u && g.disallow_count == 0u && !g.hw_disallowed,
+          "non-blocking acquire refuses asleep GC without latching faulted or bumping refcount");
+
+    // Normal sleepable guard still wakes GC cleanly after non-blocking deferral.
+    {
+        LocalGuard wake(g, true);
+        check(wake.acquired && g.hw_disallowed && g.disallow_count == 1u && g.disallow_ops == 1u,
+              "sleepable guard wakes GC after non-blocking deferral");
+        // Nested non-blocking acquire while GC is awake succeeds immediately.
+        check(g.try_acquire_nonblocking() == Action::None && g.disallow_count == 2u,
+              "non-blocking acquire succeeds when GC already disallowed (nested 1->2)");
+        check(g.request(true, true) == Action::None && g.disallow_count == 1u,
+              "matching release restores depth 2->1");
+    }
+    check(g.disallow_count == 0u && g.pending_allow, "outer wake guard released to pending_allow");
+
+    // Non-blocking acquire during pending_allow window cancels pending allow with zero SMU ops.
+    const uint32_t prevCancels = g.idle_timer_cancels;
+    check(g.try_acquire_nonblocking() == Action::None && !g.pending_allow &&
+          g.disallow_count == 1u && g.idle_timer_cancels == prevCancels + 1u &&
+          g.disallow_ops == 1u,
+          "non-blocking acquire during pending_allow window cancels timer with zero SMU traffic");
+    check(g.request(true, true) == Action::ScheduleAllow && g.disallow_count == 0u && g.pending_allow,
+          "release after non-blocking acquire reschedules idle allow cleanly");
+
+    // Non-blocking acquire when faulted returns Action::Faulted without mutating refcount.
+    g.faulted = true;
+    check(g.try_acquire_nonblocking() == Action::Faulted && g.disallow_count == 0u,
+          "non-blocking acquire fails closed when guard is faulted");
+}
+
 static void test_production_pins(const std::string &srcRoot) {
     const std::string s1b = slurp(srcRoot + "/src/amd/native_s1b.cpp");
     const std::string vm  = slurp(srcRoot + "/src/amd/garnet_session_vm.cpp");
@@ -264,6 +365,7 @@ int main(int argc, char **argv) {
     test_underflow_and_fault_latch();
     test_unconfirmed_power_transition();
     test_slow_allow_circuit_breaker();
+    test_nested_raii_error_unwind_and_nonblocking();
     if (argc >= 2) test_production_pins(argv[1]);
     std::printf("garnet_gfxoff_guard_test: %d/%d checks passed, %d failed\n", gRun - gFail, gRun, gFail);
     return gFail ? 1 : 0;

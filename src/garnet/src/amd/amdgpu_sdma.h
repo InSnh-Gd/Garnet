@@ -379,9 +379,11 @@ struct SDMAExtQueueConfig {
 
 bool sdma_ext_doorbell_in_nbif_range(const DeviceContext &dev, uint32_t doorbell_dword);
 kern_return_t sdma_ext_queue_program(const DeviceContext &dev, uint32_t instance,
-                                     uint32_t queue_idx, const SDMAExtQueueConfig &cfg);
+                                     uint32_t queue_idx, const SDMAExtQueueConfig &cfg,
+                                     bool callerHoldsGfxOff = false);
 kern_return_t sdma_ext_queue_quiesce(const DeviceContext &dev, uint32_t instance,
-                                     uint32_t queue_idx, uint64_t timeout_us);
+                                     uint32_t queue_idx, uint64_t timeout_us,
+                                     bool callerHoldsGfxOff = false);
 kern_return_t sdma_ext_queue_kick_doorbell(const DeviceContext &dev, uint32_t doorbell_dword,
                                            uint64_t wptr_bytes);
 

@@ -14,6 +14,7 @@
 
 #include "amdgpu_gmc.h"
 #include "amdgpu_log.h"
+#include "amdgpu_smu.h"
 #include "garnet_power_policy_pure.h"
 
 namespace amdgpu {
@@ -223,6 +224,9 @@ rlc_set_clock_gating(const DeviceContext &dev, bool enable, bool includeSdma1)
     if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) {
         return kIOReturnNotReady;
     }
+
+    ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
 
     if (!rlc_safe_mode(dev, true)) {
         RLC_LOG("clock_gating: failed to enter RLC safe mode");

@@ -801,7 +801,91 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
         amdgpu::compute_power_stop(/*detach=*/true);
     }
 
+    // 9. Live GFXOFF transition callback, nested RAII balance, awake mirror, and non-blocking guard.
+    {
+        gPmfw.reset(4u, true);
+        amdgpu::SMUContext smuLive {};
+        bool liveArmed = false;
+        s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuLive, true, 1u, &liveArmed, true) == kIOReturnSuccess &&
+                liveArmed && gPmfw.dev.gfxoffAwakeForMmio(),
+                "live GFXOFF boot init arms while GC remains awake for MMIO");
+        smuLive.gfxoff.hysteresis_enabled = false;
+        smuLive.gfxoff.pending_allow      = false;
+
+        struct TransLog {
+            uint32_t calls = 0u;
+            amdgpu::GfxOffTelemetry last {};
+        } transLog {};
+        amdgpu::gfx_off_set_telemetry_cb(nullptr, nullptr);
+        amdgpu::gfx_off_set_transition_cb(
+            [](void *ctx, const amdgpu::GfxOffTelemetry &snap) {
+                auto *log = static_cast<TransLog *>(ctx);
+                ++log->calls;
+                log->last = snap;
+            },
+            &transLog);
+
+        // Nested ScopedGfxOffGuard early-return unwind leaves disallowCount == 0 and enters GFXOFF.
+        auto nestedDiag = [&]() -> bool {
+            amdgpu::ScopedGfxOffGuard outer(gPmfw.dev);
+            if (!outer.ok()) return false;
+            amdgpu::ScopedGfxOffGuard inner(gPmfw.dev);
+            if (!inner.ok()) return false;
+            amdgpu::GfxOffTelemetry mid {};
+            s.check(amdgpu::gfx_off_telemetry_snapshot(smuLive, &mid) &&
+                    mid.disallowCount == 2u && gPmfw.dev.gfxoffAwakeForMmio(),
+                    "nested ScopedGfxOffGuard exposes live refcount=2 and awake MMIO mirror");
+            return false; // simulated error path
+        };
+        s.check(!nestedDiag(), "simulated diag error unwinds nested guards");
+        amdgpu::GfxOffTelemetry postAllow {};
+        s.check(amdgpu::gfx_off_telemetry_snapshot(smuLive, &postAllow) &&
+                postAllow.disallowCount == 0u && postAllow.allowOps == 1u &&
+                !postAllow.hwDisallowed && !gPmfw.dev.gfxoffAwakeForMmio() &&
+                transLog.calls == 1u && transLog.last.allowOps == 1u,
+                "AllowGfxOff updates live counters, clears gfxoffAwakeForMmio, and fires transition cb");
+
+        // Non-blocking guard refuses asleep GC with kIOReturnBusy without SMU RPC or faulting.
+        const uint32_t disBefore = gPmfw.ppsmc_disallow_count;
+        s.check(amdgpu::gfx_off_try_disallow_nonblocking(gPmfw.dev, smuLive) == kIOReturnBusy &&
+                gPmfw.ppsmc_disallow_count == disBefore && !smuLive.gfxoff.faulted &&
+                smuLive.gfxoff.disallow_count == 0u,
+                "gfx_off_try_disallow_nonblocking returns Busy on asleep GC with zero SMU traffic");
+
+        // Normal ScopedGfxOffGuard wakes GC, updates mirror + transition cb, and allows non-blocking nest.
+        {
+            amdgpu::ScopedGfxOffGuard wake(gPmfw.dev);
+            s.check(wake.ok() && gPmfw.dev.gfxoffAwakeForMmio() &&
+                    transLog.calls == 2u && transLog.last.disallowOps == 1u,
+                    "ScopedGfxOffGuard wakes GC, restores gfxoffAwakeForMmio, and fires transition cb");
+            s.check(amdgpu::gfx_off_try_disallow_nonblocking(gPmfw.dev, smuLive) == kIOReturnSuccess &&
+                    smuLive.gfxoff.disallow_count == 2u,
+                    "gfx_off_try_disallow_nonblocking succeeds while GC is awake");
+            s.check(amdgpu::gfx_off_ctrl(gPmfw.dev, smuLive, true) == kIOReturnSuccess &&
+                    smuLive.gfxoff.disallow_count == 1u,
+                    "balanced release after non-blocking acquire restores depth 2->1");
+        }
+        s.check(smuLive.gfxoff.disallow_count == 0u && transLog.calls == 3u &&
+                transLog.last.allowOps == 2u && transLog.last.disallowOps == 1u,
+                "outer wake release re-allows GFXOFF cleanly with balanced counters");
+
+        // Underflow on extra release increments underflowCount and refuses without wrapping.
+        s.check(amdgpu::gfx_off_ctrl(gPmfw.dev, smuLive, true) == kIOReturnBadArgument &&
+                amdgpu::gfx_off_telemetry_snapshot(smuLive, &postAllow) &&
+                postAllow.underflowCount == 1u && postAllow.disallowCount == 0u,
+                "unmatched Allow increments underflowCount without refcount wrap");
+
+        // Non-blocking SMU lock try-enter works cleanly.
+        s.check(amdgpu::smu_lock_try_enter(), "smu_lock_try_enter acquires uncontended SMU lock");
+        amdgpu::smu_lock_exit();
+
+        amdgpu::gfx_off_set_transition_cb(nullptr, nullptr);
+        (void)amdgpu::gfx_off_teardown(gPmfw.dev, smuLive);
+        s.check(gPmfw.dev.gfxoffAwakeForMmio(), "teardown leaves GC awake for MMIO");
+    }
+
     amdgpu::gfx_off_set_telemetry_cb(nullptr, nullptr);
+    amdgpu::gfx_off_set_transition_cb(nullptr, nullptr);
     (void)amdgpu::gfx_off_teardown(gPmfw.dev, smu2);
 }
 

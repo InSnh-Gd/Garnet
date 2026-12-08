@@ -34,6 +34,14 @@ inline void IOLockLock(IOLock *lock) {
     ++gDalShimLockCount;
 }
 
+inline bool IOLockTryLock(IOLock *lock) {
+    if (pthread_mutex_trylock(&lock->mtx) != 0) {
+        return false;
+    }
+    ++gDalShimLockCount;
+    return true;
+}
+
 inline void IOLockUnlock(IOLock *lock) {
     pthread_mutex_unlock(&lock->mtx);
 }

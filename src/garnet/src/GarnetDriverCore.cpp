@@ -993,6 +993,7 @@ void GarnetDriver::stop(IOService *provider) {
     quiesceThermalTelemetry();
     amdgpu::telemetry_v2_teardown();
     amdgpu::gfx_off_set_telemetry_cb(nullptr, nullptr);
+    amdgpu::gfx_off_set_transition_cb(nullptr, nullptr);
     amdgpu::gfx_off_set_activity_hooks(nullptr, nullptr, nullptr, nullptr);
     rdna4_sdmadcc_reset();
     teardownPowerManagement();

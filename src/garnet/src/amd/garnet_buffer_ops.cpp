@@ -151,6 +151,8 @@ IOReturn n1c_sdma_copy_locked(BringupContext &ctx, uint64_t srcMc, uint64_t dstM
                               uint32_t bytes, uint64_t timeoutUs) {
     if (!ctx.dev || !ctx.sdma.instance[0].enabled || bytes == 0u) return kIOReturnNotReady;
     n1c_ensure_locks();
+    ScopedGfxOffGuard gfxGuard(*ctx.dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
     ScopedLock sl(gSdmaLock);
     return sdma_copy_linear_test(*ctx.dev, ctx.sdma.instance[0], srcMc, dstMc, bytes, timeoutUs);
 }
@@ -296,15 +298,17 @@ IOReturn grab_clear_vmid(uint32_t *outVmid) {
         rdna4vmid::Grant grant {};
         rdna4vmid::Result gr = rdna4vmid::Result::Busy;
         {
+            ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+            if (!gfxGuard.ok()) return gfxGuard.status();
             ScopedLock vl(gVmidLock);
             gr = gVmidPool.grab(kClearOwnerTag, gClearSess.rootPa, ++gClearSess.tlbSeq, grant);
             if (gr == rdna4vmid::Result::Ok) {
-                const IOReturn prc = ctx_prepare_vmid(grant.vmid, gClearSess.rootPa);
+                const IOReturn prc = ctx_prepare_vmid_locked(grant.vmid, gClearSess.rootPa);
                 if (prc != kIOReturnSuccess) {
                     (void)gVmidPool.quarantine(kClearOwnerTag, grant.vmid);
                     return prc;
                 }
-                const IOReturn frc = flush_vmid(grant.vmid);
+                const IOReturn frc = flush_vmid_locked(grant.vmid);
                 if (frc != kIOReturnSuccess) {
                     (void)gVmidPool.quarantine(kClearOwnerTag, grant.vmid);
                     return frc;
@@ -465,8 +469,11 @@ IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc) {
     }
 
     if (vmid != 0u) {
+        ScopedGfxOffGuard gfxGuard(*gCtx->dev);
         ScopedLock vl(gVmidLock);
-        const IOReturn parkRc = (gParkRootPa != 0ull) ? program_root(vmid, gParkRootPa) : flush_vmid(vmid);
+        const IOReturn parkRc = !gfxGuard.ok()
+            ? gfxGuard.status()
+            : ((gParkRootPa != 0ull) ? program_root_locked(vmid, gParkRootPa) : flush_vmid_locked(vmid));
         gVmidPool.endSubmit(vmid);
         if (parkRc == kIOReturnSuccess) {
             uint32_t released = 0u;
@@ -494,6 +501,8 @@ IOReturn bo_gpu_gl2_inv_async(uint64_t *seqOut) {
 
     uint64_t nextSeq = 0ull;
     {
+        ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+        if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock rl(gRingLock);
         const uint64_t retired = gfx_seq_read();
         const uint64_t nowNs = n1c_now_ns();

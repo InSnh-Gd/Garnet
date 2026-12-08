@@ -184,10 +184,12 @@ IOReturn s3_map_md_to_stage(BringupContext &ctx, IOBufferMemoryDescriptor *md,
         const uint64_t pte = (pageScratch[i] & ~0xFFFULL) | PTEFlags::SYSMEM_RW;
         WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, pte);
     }
+    ScopedGfxOffGuard gfxGuard(*ctx.dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
     ScopedLock tlb(gTlbLock);
     storeFence();
     (void)gmc_hdp_flush(*ctx.dev);
-    return gmc_flush_gpu_tlb(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+    return gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
 }
 
 void s3_unmap_stage(BringupContext &ctx, uint64_t stageMc, uint64_t bytes) {
@@ -201,10 +203,12 @@ void s3_unmap_stage(BringupContext &ctx, uint64_t stageMc, uint64_t bytes) {
     for (uint32_t i = 0u; i < nPages; ++i) {
         WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, dummyPte);
     }
+    ScopedGfxOffGuard gfxGuard(*ctx.dev);
+    if (!gfxGuard.ok()) return;
     ScopedLock tlb(gTlbLock);
     storeFence();
     (void)gmc_hdp_flush(*ctx.dev);
-    (void)gmc_flush_gpu_tlb(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+    (void)gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
 }
 
 } // namespace

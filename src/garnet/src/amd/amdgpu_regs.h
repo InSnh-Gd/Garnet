@@ -59,6 +59,8 @@ struct DeviceContext {
     bool                 gmcReady      { false };
     bool                 doorbell_works { false };
     bool                 gfxoffPowerQuarantined { false };
+    mutable bool         gfxoffHwAllowed { false };
+    mutable bool         gfxoffFaulted   { false };
 
     DoorbellState        doorbell      {};
 
@@ -72,6 +74,13 @@ struct DeviceContext {
 
     bool graphicsPowerQuarantined() const {
         return __atomic_load_n(&gfxoffPowerQuarantined, __ATOMIC_ACQUIRE);
+    }
+
+    // Lock-free check that GC is awake and safe for MMIO when caller holds an outer ScopedGfxOffGuard.
+    bool gfxoffAwakeForMmio() const {
+        return !graphicsPowerQuarantined() &&
+               !__atomic_load_n(&gfxoffFaulted, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&gfxoffHwAllowed, __ATOMIC_ACQUIRE);
     }
 };
 

@@ -45,6 +45,16 @@ void publish_gfxoff_ioreg(IOService *svc, const char *statusStr, const amdgpu::G
     } else if (statusStr) {
         svc->setProperty("Garnet,GfxOff", statusStr);
     }
+    const bool gfxOffActive = snap.hwEnabled && !snap.hwDisallowed && !snap.faulted && !snap.lateDisabled;
+    svc->setProperty("Garnet,GfxOffActive", gfxOffActive);
+    svc->setProperty("Garnet,GfxOffPendingAllow", snap.pendingAllow);
+    svc->setProperty("Garnet,GfxOffRefCount", static_cast<uint64_t>(snap.disallowCount), 32);
+    svc->setProperty("Garnet,GfxOffAllowCount", static_cast<uint64_t>(snap.allowOps), 32);
+    svc->setProperty("Garnet,GfxOffDisallowCount", static_cast<uint64_t>(snap.disallowOps), 32);
+    svc->setProperty("Garnet,GfxOffIdleArms", static_cast<uint64_t>(snap.idleTimerArms), 32);
+    svc->setProperty("Garnet,GfxOffIdleCancels", static_cast<uint64_t>(snap.idleTimerCancels), 32);
+    svc->setProperty("Garnet,GfxOffUnderflowCount", static_cast<uint64_t>(snap.underflowCount), 32);
+    svc->setProperty("Garnet,GfxOffFaultCount", static_cast<uint64_t>(snap.faultCount), 32);
     svc->setProperty("Garnet,GfxOffLateAllowCount", static_cast<uint64_t>(snap.lateAllowCount), 32);
     svc->setProperty("Garnet,GfxOffMaxAllowUs", snap.maxAllowUs, 64);
     svc->setProperty("Garnet,GfxOffDisabledReason", snap.disabledReason ? snap.disabledReason : "none");
@@ -303,6 +313,7 @@ void GarnetDriver::publishGfxOffProperties() {
 
 void GarnetDriver::runStages() {
     amdgpu::gfx_off_set_telemetry_cb(&gfxoff_telemetry_ioreg_cb, nullptr);
+    amdgpu::gfx_off_set_transition_cb(&gfxoff_telemetry_ioreg_cb, nullptr);
     bringup.dev = &devCtx;
     bringup.wantInterrupts = (irqArmed != 0u);
 

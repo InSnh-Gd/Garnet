@@ -6,13 +6,15 @@
 // and cross-TU declarations for the decomposed M3 native GPU engine.
 //
 // Strict Lock Order (never invert; never wait on GPU under Ranks 1..3):
+//   Rank 0: ScopedGfxOffGuard    (SmuSeq / DisallowGfxOff RPC — ALWAYS acquired
+//                                 OUTSIDE Ranks 2..4 and NEVER on irqWorkLoop)
 //   Rank 1: Session::lock        (per-session BO/VA/ctx/fence/execHint tables;
 //                                 never nests another session's lock)
 //   Rank 2: gSessionTableLock    (session open/close, slot allocation, WS identity)
 //           -> gVramPoolLock     (VRAM pools, PT reserve blocks, budgets, deferred frees)
 //           -> gVmidLock         (VMID pool, CONTEXTn programming, GART fence windows)
 //   Rank 3: gRingLock            (GFX KGQ ring)   ||   gKcqRingLock (MEC KCQ ring)
-//           (independent sibling locks: GFX and Compute submit in parallel)
+//           || gSdmaLock         (independent sibling ring/DMA locks)
 //   Rank 4: gHangLock, gTlbLock, gWaitLock (leaf locks; nothing acquired beneath)
 
 #pragma once
@@ -649,8 +651,10 @@ bool     session_exec_covered_mru(Session *s, uint64_t start, uint32_t bytes);
 uint64_t host_physmem_bytes();
 uint64_t host_cap_now();
 void     pt_release_session_blocks(Session *s, bool leak);
-IOReturn ctx_prepare_vmid(uint32_t vmid, uint64_t rootPa);
-IOReturn program_root(uint32_t vmid, uint64_t rootPa);
+IOReturn ctx_prepare_vmid_locked(uint32_t vmid, uint64_t rootPa);
+IOReturn program_root_locked(uint32_t vmid, uint64_t rootPa);
+IOReturn flush_vmid_locked(uint32_t vmid);
+IOReturn flush_vmid0_locked();
 IOReturn flush_vmid(uint32_t vmid);
 IOReturn flush_vmid0();
 IOReturn flush_mes_vmids();
@@ -661,6 +665,7 @@ void     gart_reset_all_fence_slots(Session *s);
 IOReturn session_flush_if_bound(Session *s);
 IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid);
 void     vmid_end_submit(Session *s, uint32_t vmid);
+void     fault_snap_awake(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr);
 void     fault_snap(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr);
 
 // VRAM & BO allocator (garnet_vram_alloc.cpp)
@@ -718,6 +723,7 @@ IOReturn hang_poll();
 IOReturn hang_from_wait(uint32_t ringKind, uint32_t suspectSlot, uint32_t suspectId, const char *why);
 IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId);
 IOReturn gpu_gate(Session *s);
+void     n1c_utcl2_init();
 void     n1c_utcl2_shutdown();
 
 // App policy & G4/G5 scheduler (garnet_app_policy.cpp)

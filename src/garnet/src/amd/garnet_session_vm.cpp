@@ -193,7 +193,7 @@ kern_return_t umq_gart_write_page(BringupContext *bc, uint64_t gartPageMc, uint6
     WBAR0_64_WC(*bc->dev, pteOff, pte);
     storeFence();
     (void)gmc_hdp_flush(*bc->dev);
-    const kern_return_t kr = gmc_flush_gpu_tlb(*bc->dev, bc->gmc, bc->gmc.gfxhub, 0u, 0u);
+    const kern_return_t kr = gmc_flush_gpu_tlb_awake(*bc->dev, bc->gmc, bc->gmc.gfxhub, 0u, 0u);
     if (kr != kIOReturnSuccess) {
         AMDGPU_LOG("native", "umq_gart_write_page flush_vmid0 FAILED kr=0x%x", kr);
     }
@@ -333,6 +333,7 @@ bool n1c_ensure_locks() {
         ensure_n1c_lock_once(&gSess.lock);
     if (!ok) return false;
     __atomic_store_n(&gSlot[0], &gSess, __ATOMIC_RELEASE);
+    n1c_utcl2_init();
     __atomic_store_n(&gLocksReady, 1u, __ATOMIC_RELEASE);
     return true;
 }
@@ -486,14 +487,13 @@ bool session_exec_covered_mru(Session *s, uint64_t start, uint32_t bytes) {
 }
 
 // ---- Hardware VMID & TLB management ----------------------------------------
-void fault_snap(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr) {
+void fault_snap_awake(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr) {
     if (statusLo) *statusLo = 0u;
     if (statusHi) *statusHi = 0u;
     if (addr) *addr = 0ull;
     if (!gCtx || !gCtx->dev || !gCtx->gmc.gfxhub.inited) return;
     const auto &dev = *gCtx->dev;
-    ScopedGfxOffGuard gfxGuard(dev);
-    if (!gfxGuard.ok()) return;
+    if (!dev.gfxoffAwakeForMmio()) return;
     const auto &hub = gCtx->gmc.gfxhub;
     if (statusLo) {
         *statusLo = RREG32(dev, SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.vm_l2_protection_fault_status));
@@ -511,14 +511,24 @@ void fault_snap(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr) {
     }
 }
 
-IOReturn ctx_prepare_vmid(uint32_t vmid, uint64_t rootPa) {
+void fault_snap(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr) {
+    if (statusLo) *statusLo = 0u;
+    if (statusHi) *statusHi = 0u;
+    if (addr) *addr = 0ull;
+    if (!gCtx || !gCtx->dev || !gCtx->gmc.gfxhub.inited) return;
+    ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+    if (!gfxGuard.ok()) return;
+    fault_snap_awake(statusLo, statusHi, addr);
+}
+
+IOReturn ctx_prepare_vmid_locked(uint32_t vmid, uint64_t rootPa) {
     if (!gCtx || !gCtx->dev || !gCtx->gmc.gfxhub.inited || !vmid_ok(vmid) || !pa_encodable(rootPa)) {
         return kIOReturnBadArgument;
     }
     const auto &dev = *gCtx->dev;
     const auto &hub = gCtx->gmc.gfxhub;
-    ScopedGfxOffGuard gfxGuard(dev);
-    if (!gfxGuard.ok()) return gfxGuard.status();
+    // Caller holds outer ScopedGfxOffGuard before gVmidLock.
+    if (!dev.gfxoffAwakeForMmio()) return kIOReturnNotReady;
     const uint32_t idx = vmid - 1u;
 
     const uint32_t baseLoReg  = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx0_pt_base_lo)  + vmid * hub.ctx_addr_distance;
@@ -549,13 +559,13 @@ IOReturn ctx_prepare_vmid(uint32_t vmid, uint64_t rootPa) {
     return kIOReturnSuccess;
 }
 
-IOReturn program_root(uint32_t vmid, uint64_t rootPa) {
+IOReturn program_root_locked(uint32_t vmid, uint64_t rootPa) {
     if (!gCtx || !gCtx->dev || !gCtx->gmc.gfxhub.inited || !vmid_ok(vmid) || !pa_encodable(rootPa)) {
         return kIOReturnBadArgument;
     }
     const auto &dev = *gCtx->dev;
-    ScopedGfxOffGuard gfxGuard(dev);
-    if (!gfxGuard.ok()) return gfxGuard.status();
+    // Caller holds outer ScopedGfxOffGuard before gVmidLock.
+    if (!dev.gfxoffAwakeForMmio()) return kIOReturnNotReady;
     const auto &hub = gCtx->gmc.gfxhub;
     const uint32_t idx = vmid - 1u;
     const uint32_t baseLoReg  = SOC15_REG_OFFSET_BIDX(dev, hub.ip, hub.base_idx, hub.ctx0_pt_base_lo)  + vmid * hub.ctx_addr_distance;
@@ -573,7 +583,7 @@ IOReturn program_root(uint32_t vmid, uint64_t rootPa) {
     WREG32(dev, endLoReg, static_cast<uint32_t>(lastPfn & 0xFFFFFFFFull));
     WREG32(dev, endHiReg, static_cast<uint32_t>(lastPfn >> 32));
     (void)RREG32(dev, endHiReg);
-    return flush_vmid(vmid);
+    return flush_vmid_locked(vmid);
 }
 
 namespace vcn5 {
@@ -600,18 +610,42 @@ kern_return_t mmhub_vmid_regs(const BringupContext &ctx, uint32_t vmid, VcnVmReg
 
 } // namespace vcn5
 
+IOReturn flush_vmid_locked(uint32_t vmid) {
+    if (!gCtx || !gCtx->dev || !gCtx->gmc.gfxhub.inited || !vmid_ok(vmid)) {
+        return kIOReturnNotReady;
+    }
+    if (!gCtx->dev->gfxoffAwakeForMmio()) return kIOReturnNotReady;
+    ScopedLock tlb(gTlbLock);
+    storeFence();
+    (void)gmc_hdp_flush(*gCtx->dev);
+    const kern_return_t kr = gmc_flush_gpu_tlb_awake(*gCtx->dev, gCtx->gmc, gCtx->gmc.gfxhub, vmid, 0u);
+    if (kr != kIOReturnSuccess) {
+        AMDGPU_LOG("native", "flush_vmid(%u) FAILED kr=0x%x", vmid, kr);
+        return kr;
+    }
+    return kIOReturnSuccess;
+}
+
 IOReturn flush_vmid(uint32_t vmid) {
     if (!gCtx || !gCtx->dev || !gCtx->gmc.gfxhub.inited || !vmid_ok(vmid)) {
         return kIOReturnNotReady;
     }
     ScopedGfxOffGuard gfxGuard(*gCtx->dev);
     if (!gfxGuard.ok()) return gfxGuard.status();
+    return flush_vmid_locked(vmid);
+}
+
+IOReturn flush_vmid0_locked() {
+    if (!gCtx || !gCtx->dev || !gCtx->gmc.gfxhub.inited) {
+        return kIOReturnNotReady;
+    }
+    if (!gCtx->dev->gfxoffAwakeForMmio()) return kIOReturnNotReady;
     ScopedLock tlb(gTlbLock);
     storeFence();
     (void)gmc_hdp_flush(*gCtx->dev);
-    const kern_return_t kr = gmc_flush_gpu_tlb(*gCtx->dev, gCtx->gmc, gCtx->gmc.gfxhub, vmid, 0u);
+    const kern_return_t kr = gmc_flush_gpu_tlb_awake(*gCtx->dev, gCtx->gmc, gCtx->gmc.gfxhub, 0u, 0u);
     if (kr != kIOReturnSuccess) {
-        AMDGPU_LOG("native", "flush_vmid(%u) FAILED kr=0x%x", vmid, kr);
+        AMDGPU_LOG("native", "flush_vmid0 FAILED kr=0x%x", kr);
         return kr;
     }
     return kIOReturnSuccess;
@@ -623,15 +657,7 @@ IOReturn flush_vmid0() {
     }
     ScopedGfxOffGuard gfxGuard(*gCtx->dev);
     if (!gfxGuard.ok()) return gfxGuard.status();
-    ScopedLock tlb(gTlbLock);
-    storeFence();
-    (void)gmc_hdp_flush(*gCtx->dev);
-    const kern_return_t kr = gmc_flush_gpu_tlb(*gCtx->dev, gCtx->gmc, gCtx->gmc.gfxhub, 0u, 0u);
-    if (kr != kIOReturnSuccess) {
-        AMDGPU_LOG("native", "flush_vmid0 FAILED kr=0x%x", kr);
-        return kr;
-    }
-    return kIOReturnSuccess;
+    return flush_vmid0_locked();
 }
 
 IOReturn flush_mes_vmids() {
@@ -646,7 +672,7 @@ IOReturn flush_mes_vmids() {
     IOReturn firstErr = kIOReturnSuccess;
     for (uint32_t vmid = 1u; vmid <= 7u; ++vmid) {
         if ((rdna4vmid::kMesGfxhubVmidMask & (1u << vmid)) == 0u) continue;
-        const kern_return_t kr = gmc_flush_gpu_tlb(*gCtx->dev, gCtx->gmc, gCtx->gmc.gfxhub, vmid, 0u);
+        const kern_return_t kr = gmc_flush_gpu_tlb_awake(*gCtx->dev, gCtx->gmc, gCtx->gmc.gfxhub, vmid, 0u);
         if (kr != kIOReturnSuccess) {
             AMDGPU_LOG("native", "flush_mes_vmids(%u) FAILED kr=0x%x", vmid, kr);
             if (firstErr == kIOReturnSuccess) firstErr = kr;
@@ -760,11 +786,13 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
     *outVmid = 0u;
 
     if (s->ws) {
+        ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+        if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock vl(gVmidLock);
         if (s->boundVmid != kNativeVmid) {
-            const IOReturn rc = ctx_prepare_vmid(kNativeVmid, s->rootPa);
+            const IOReturn rc = ctx_prepare_vmid_locked(kNativeVmid, s->rootPa);
             if (rc != kIOReturnSuccess) return rc;
-            const IOReturn fl = flush_vmid(kNativeVmid);
+            const IOReturn fl = flush_vmid_locked(kNativeVmid);
             if (fl != kIOReturnSuccess) return fl;
             __atomic_store_n(&s->boundVmid, kNativeVmid, __ATOMIC_RELEASE);
         }
@@ -784,6 +812,8 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
         rdna4vmid::Grant grant {};
         rdna4vmid::Result gr = rdna4vmid::Result::Busy;
         {
+            ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+            if (!gfxGuard.ok()) return gfxGuard.status();
             ScopedLock vl(gVmidLock);
             gr = gVmidPool.grab(reinterpret_cast<uintptr_t>(s), s->rootPa, s->tlbSeq, grant);
             if (gr != rdna4vmid::Result::Ok) {
@@ -803,7 +833,7 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
                         }
                     }
                     if (!gUtcl2Quarantine.can_reclaim(vmid, gfxR, kcqR, unbound)) continue;
-                    if (gParkRootPa != 0ull && program_root(vmid, gParkRootPa) != kIOReturnSuccess) {
+                    if (gParkRootPa != 0ull && program_root_locked(vmid, gParkRootPa) != kIOReturnSuccess) {
                         continue;
                     }
                     if (gUtcl2Quarantine.reclaim(vmid, gfxR, kcqR, unbound)) {
@@ -825,7 +855,7 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
                     }
                 }
                 if (grant.rebind || s->boundVmid != grant.vmid) {
-                    const IOReturn rc = ctx_prepare_vmid(grant.vmid, s->rootPa);
+                    const IOReturn rc = ctx_prepare_vmid_locked(grant.vmid, s->rootPa);
                     if (rc != kIOReturnSuccess) {
                         (void)gVmidPool.quarantine(reinterpret_cast<uintptr_t>(s), grant.vmid);
                         return rc;
@@ -833,7 +863,7 @@ IOReturn vmid_bind_for_submit(Session *s, uint32_t *outVmid) {
                     __atomic_store_n(&s->boundVmid, grant.vmid, __ATOMIC_RELEASE);
                 }
                 if (grant.rebind || grant.flush) {
-                    const IOReturn fl = flush_vmid(grant.vmid);
+                    const IOReturn fl = flush_vmid_locked(grant.vmid);
                     if (fl != kIOReturnSuccess) {
                         (void)gVmidPool.quarantine(reinterpret_cast<uintptr_t>(s), grant.vmid);
                         return fl;
@@ -1284,28 +1314,36 @@ void n1c_close(const N1cRef &ref, const char *how) {
     }
 
     // 5. Park/detach hardware VMID and flush TLB BEFORE releasing any BO or PT block.
-    //    Verify ownership under gVmidLock so a stolen VMID's active owner is never clobbered.
+    //    Acquire ScopedGfxOffGuard OUTSIDE gVmidLock so SmuSeq never nests inside gVmidLock.
     {
-        ScopedLock vl(gVmidLock);
-        const uint32_t boundVmid = s->boundVmid;
-        const bool stillOwns = (boundVmid != 0u) &&
-            (wasWs ? (boundVmid == kNativeVmid)
-                   : (gVmidPool.ownerOf(boundVmid) == reinterpret_cast<uintptr_t>(s)));
-        if (stillOwns && !mustLeak && gParkRootPa != 0ull) {
-            if (program_root(boundVmid, gParkRootPa) != kIOReturnSuccess) {
-                mustLeak = true;
-                if (!wasWs) (void)gVmidPool.quarantine(reinterpret_cast<uintptr_t>(s), boundVmid);
+        auto finishPark = [&](bool guardOk) {
+            ScopedLock vl(gVmidLock);
+            const uint32_t boundVmid = s->boundVmid;
+            const bool stillOwns = (boundVmid != 0u) &&
+                (wasWs ? (boundVmid == kNativeVmid)
+                       : (gVmidPool.ownerOf(boundVmid) == reinterpret_cast<uintptr_t>(s)));
+            if (stillOwns && !mustLeak && gParkRootPa != 0ull) {
+                if (!guardOk || program_root_locked(boundVmid, gParkRootPa) != kIOReturnSuccess) {
+                    mustLeak = true;
+                    if (!wasWs) (void)gVmidPool.quarantine(reinterpret_cast<uintptr_t>(s), boundVmid);
+                } else if (!wasWs) {
+                    uint32_t released = 0u;
+                    (void)gVmidPool.forget(reinterpret_cast<uintptr_t>(s), false, released);
+                }
+            } else if (stillOwns && !wasWs) {
+                (void)gVmidPool.quarantine(reinterpret_cast<uintptr_t>(s), boundVmid);
             } else if (!wasWs) {
                 uint32_t released = 0u;
                 (void)gVmidPool.forget(reinterpret_cast<uintptr_t>(s), false, released);
             }
-        } else if (stillOwns && !wasWs) {
-            (void)gVmidPool.quarantine(reinterpret_cast<uintptr_t>(s), boundVmid);
-        } else if (!wasWs) {
-            uint32_t released = 0u;
-            (void)gVmidPool.forget(reinterpret_cast<uintptr_t>(s), false, released);
+            __atomic_store_n(&s->boundVmid, 0u, __ATOMIC_RELEASE);
+        };
+        if (gCtx && gCtx->dev && !mustLeak && gParkRootPa != 0ull) {
+            ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+            finishPark(gfxGuard.ok());
+        } else {
+            finishPark(false);
         }
-        __atomic_store_n(&s->boundVmid, 0u, __ATOMIC_RELEASE);
     }
 
     // 6. Release buffer-op IB scratch VRAM if allocated.
@@ -1625,15 +1663,14 @@ IOReturn n1c_query_timestamp(const N1cRef &ref, uint64_t *ticksOut) {
 
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
+    IOLockUnlock(s->lock);
     if (!gCtx || !gCtx->dev) {
-        IOLockUnlock(s->lock);
         return kIOReturnNotReady;
     }
 
     const auto &dev = *gCtx->dev;
     ScopedGfxOffGuard gfxGuard(dev);
     if (!gfxGuard.ok()) {
-        IOLockUnlock(s->lock);
         return gfxGuard.status();
     }
     const uint32_t smuioSeg1 = dev.ip.isResolved(IPBlock::SMUIO, 1) ? dev.ip.getBase(IPBlock::SMUIO, 1) : 0u;
@@ -1644,7 +1681,6 @@ IOReturn n1c_query_timestamp(const N1cRef &ref, uint64_t *ticksOut) {
         smuioSeg1,
         dev.rmmioSize,
         [&dev](uint32_t reg) -> uint32_t { return RREG32(dev, reg); });
-    IOLockUnlock(s->lock);
 
     if (res.status != amdgpu::timestamp::Status::Ok) {
         return (res.status == amdgpu::timestamp::Status::DeviceHung) ? kIOReturnTimeout : kIOReturnNotReady;
@@ -1662,12 +1698,12 @@ IOReturn n1c_read_regs(const N1cRef &ref, uint64_t off, uint64_t count, uint64_t
 
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;
-    if (!rdna4native::g4::app_call_allowed(s->isApp, rdna4native::g4::kCallReadRegs)) {
-        IOLockUnlock(s->lock);
+    const bool allowed = rdna4native::g4::app_call_allowed(s->isApp, rdna4native::g4::kCallReadRegs);
+    IOLockUnlock(s->lock);
+    if (!allowed) {
         return kIOReturnNotPrivileged;
     }
     if (!gCtx || !gCtx->dev || !gCtx->dev->rmmio) {
-        IOLockUnlock(s->lock);
         return kIOReturnNotReady;
     }
 
@@ -1686,19 +1722,16 @@ IOReturn n1c_read_regs(const N1cRef &ref, uint64_t off, uint64_t count, uint64_t
     if ((!regs_allowed(off, count) && !mmhubOk) ||
         off > 0xFFFFFFFFull ||
         (off + count) * 4ull > static_cast<uint64_t>(dev.rmmioSize)) {
-        IOLockUnlock(s->lock);
         return kIOReturnBadArgument;
     }
 
     ScopedGfxOffGuard gfxGuard(dev);
     if (!gfxGuard.ok()) {
-        IOLockUnlock(s->lock);
         return gfxGuard.status();
     }
     for (uint64_t i = 0ull; i < count; ++i) {
         out[i] = RREG32(dev, static_cast<uint32_t>(off + i));
     }
-    IOLockUnlock(s->lock);
     return kIOReturnSuccess;
 }
 
@@ -2200,11 +2233,13 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
 
     // Re-initialize VMID pool and re-program WS VMID 8 if active.
     {
+        ScopedGfxOffGuard gfxGuard(*ctx.dev);
+        if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock vl(gVmidLock);
         gVmidPool.unbindAll();
         if (gParkRootPa != 0ull) {
             for (uint32_t v = 8u; v <= 15u; ++v) {
-                (void)ctx_prepare_vmid(v, gParkRootPa);
+                (void)ctx_prepare_vmid_locked(v, gParkRootPa);
             }
         }
     }
@@ -2344,8 +2379,13 @@ void vram_pool_sync_cb(void *ctx) {
     telemetry_v2_sync_vram(static_cast<const BringupContext *>(ctx));
 }
 
-void sdma_flush_vmid0_cb(void *) {
+void timeline_flush_vmid0_cb(void *) {
     (void)flush_vmid0();
+}
+
+void sdma_flush_vmid0_cb(void *) {
+    // SdmaUserRingManager holds an outer ScopedGfxOffGuard before taking lock_.
+    (void)flush_vmid0_locked();
 }
 
 kern_return_t shadow_fence_resolve_cb(void *, uint64_t sessionToken,
@@ -2471,7 +2511,7 @@ void n1c_timeline_init(BringupContext &ctx) {
     gTimelineMgr.setAsyncHooks(&timeline_async_deliver_cb, &timeline_async_release_cb, nullptr);
     (void)gTimelineMgr.init(*ctx.dev, ctx.gmc,
                             &n1c_dispatch_timeline_hw_job, nullptr,
-                            &sdma_flush_vmid0_cb, nullptr);
+                            &timeline_flush_vmid0_cb, nullptr);
     // Default-enable MES 12.1 UMQ unless explicitly disabled via `garnet-mes-umq=0`.
     uint32_t umqArg = 1u;
     const bool umqPresent = PE_parse_boot_argn("garnet-mes-umq", &umqArg, sizeof(umqArg));

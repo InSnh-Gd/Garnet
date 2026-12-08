@@ -149,6 +149,7 @@ public:
     bool     mmioAccessibleForShutdown() const;
     bool     registerFramebufferPowerChild(IOService *fb);
     void     publishInterruptCounters();
+    void     publishGfxOffProperties();
 
     // BAR5 MMIO helpers (GarnetDriverBarRebar.cpp)
     uint32_t mmioRead32(uint32_t regDw) const;
@@ -231,7 +232,6 @@ private:
     bool stagePSP();
     bool assembleDeviceContext();
     void runStages();
-    void publishGfxOffProperties();
     bool coldReinitAfterS3(bool abortedS3);
 
     // Interrupt setup/teardown/drain (GarnetDriverIrq.cpp)

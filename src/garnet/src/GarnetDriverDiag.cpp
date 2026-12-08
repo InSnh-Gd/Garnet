@@ -34,6 +34,7 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
     for (uint32_t i = 0u; i < outCap; ++i) out[i] = 0ull;
     if (action == 0u) {
         publishInterruptCounters();
+        publishGfxOffProperties();
         return kIOReturnSuccess;
     }
     amdgpu::ScopedGfxOffGuard gfxGuard(devCtx);
