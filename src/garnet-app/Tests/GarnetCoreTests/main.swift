@@ -98,6 +98,25 @@ struct GarnetCoreTestsRunner {
         try plist.write(to: dir.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
     }
 
+    private static func writeDummyLiluKext(at dir: URL, shortVersion: String? = "1.7.2") throws {
+        let fm = FileManager.default
+        let macosDir = dir.appendingPathComponent("Contents/MacOS")
+        try fm.createDirectory(at: macosDir, withIntermediateDirectories: true)
+        try Data("lilu-fixture".utf8).write(to: macosDir.appendingPathComponent("Lilu"))
+        let plistURL = dir.appendingPathComponent("Contents/Info.plist")
+        if let ver = shortVersion {
+            let plist: [String: Any] = [
+                "CFBundleIdentifier": "as.vit9696.Lilu",
+                "CFBundleExecutable": "Lilu",
+                "CFBundleShortVersionString": ver,
+                "CFBundleVersion": ver
+            ]
+            try writePlist(plist, to: plistURL)
+        } else if fm.fileExists(atPath: plistURL.path) {
+            try fm.removeItem(at: plistURL)
+        }
+    }
+
     // MARK: - Little-Endian Binary Builders for Synthetic Mach-O / KC Tests
 
     private static func appendLE32(_ d: inout Data, _ v: UInt32) {
@@ -730,6 +749,7 @@ struct GarnetCoreTestsRunner {
         var failGarnetTest = false
         var nvramWatchdogValue: String?
         var nvramDeleteNoop = false
+        var nvramWriteFail = false
         var pluginkitStdout = ""
         var pluginkitByIdStdout = ""
         var lsregisterExitCode: Int32 = 0
@@ -760,6 +780,17 @@ struct GarnetCoreTestsRunner {
                 if arguments.first == "-d" {
                     if !nvramDeleteNoop {
                         nvramWatchdogValue = nil
+                    }
+                    return CommandResult(exitCode: 0, stdout: "", stderr: "")
+                }
+                if let first = arguments.first, let eqIdx = first.firstIndex(of: "=") {
+                    if nvramWriteFail {
+                        return CommandResult(exitCode: 1, stdout: "", stderr: "nvram: write unsupported")
+                    }
+                    let key = String(first[..<eqIdx])
+                    let val = String(first[first.index(after: eqIdx)...])
+                    if key == DiagnosticsManager.bootWatchdogNVRAMKey {
+                        nvramWatchdogValue = val
                     }
                     return CommandResult(exitCode: 0, stdout: "", stderr: "")
                 }
@@ -1398,6 +1429,7 @@ struct GarnetCoreTestsRunner {
         let bootArgReadyCheck = amfiArrRep.checks.first(where: { $0.name == "Boot-Arg Readiness" })
         check("Preflight detects live AMFIAnchor (array shape) without amfi=0x80 and passes Boot-Arg Readiness",
               amfiArrRep.amfi.garnetAnchorLoaded && !amfiArrRep.amfi.amfiDisabledByBootArg
+              && amfiArrRep.amfiReady
               && (amfiArrCheck?.passed == true) && (bootArgReadyCheck?.passed == true))
 
         mock.optionsIoreg = "\"csr-active-config\" = <03080000>\n\"boot-args\" = \"garnet-metal=0\""
@@ -1420,13 +1452,18 @@ struct GarnetCoreTestsRunner {
           }
         """
         let amfiDictRep = PreflightChecker.run(env: env, payloadURL: anchorPayload)
-        check("Preflight detects live AMFIAnchor (dict shape)", amfiDictRep.amfi.garnetAnchorLoaded && amfiDictRep.amfi.installStatus == 1)
+        check("Preflight detects live AMFIAnchor (dict shape)", amfiDictRep.amfi.garnetAnchorLoaded && amfiDictRep.amfi.installStatus == 1 && amfiDictRep.amfiReady)
 
         mock.amfiAnchorIoreg = ""
         let amfiMissingRep = PreflightChecker.run(env: env, payloadURL: anchorPayload)
         let amfiMissingCheck = amfiMissingRep.checks.first(where: { $0.name == "AMFI / Trust Anchor" })
-        check("Preflight warns when neither AMFIAnchor nor amfi=0x80 is active",
-              !amfiMissingRep.amfi.garnetAnchorLoaded && (amfiMissingCheck?.passed == false) && (amfiMissingCheck?.level == "WARN"))
+        check("Preflight warns when neither AMFIAnchor nor amfi=0x80 is active while keeping install allowed and amfiReady=false",
+              !amfiMissingRep.amfi.garnetAnchorLoaded
+              && !amfiMissingRep.amfiReady
+              && amfiMissingRep.overallStatus == .ready
+              && amfiMissingRep.canInstall
+              && (amfiMissingCheck?.passed == false)
+              && (amfiMissingCheck?.level == "WARN"))
 
         let badHashDir = tempRoot.appendingPathComponent("pv-tamper")
         try FileManager.default.copyItem(at: fix.payloadDir, to: badHashDir)
@@ -2033,8 +2070,8 @@ struct GarnetCoreTestsRunner {
         let autoLegacyRes = try OpenCoreValidator.configure(targetURL: efiAnchor, mode: .full, amfiMode: nil, payloadURL: payloadDir)
         check("OC configure auto-mode selects legacy when Lilu.kext absent", autoLegacyRes.amfiMode == .legacy && autoLegacyRes.report.valid)
 
-        // Place Lilu.kext in EFI/OC/Kexts/ and configure in anchor mode (auto-detects .anchor)
-        try fm.createDirectory(at: ocAnchorDir.appendingPathComponent("Kexts/Lilu.kext/Contents/MacOS"), withIntermediateDirectories: true)
+        // Place Lilu.kext (>= 1.7.2) in EFI/OC/Kexts/ and configure in anchor mode (auto-detects .anchor)
+        try writeDummyLiluKext(at: ocAnchorDir.appendingPathComponent("Kexts/Lilu.kext"), shortVersion: "1.7.2")
         let anchorRes = try OpenCoreValidator.configure(targetURL: efiAnchor, mode: .full, amfiMode: nil, payloadURL: payloadDir)
         let anchorRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgAnchorURL), options: [], format: nil) as? [String: Any] ?? [:]
         let anchorAdd = ((anchorRoot["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
@@ -3941,9 +3978,9 @@ struct GarnetCoreTestsRunner {
         let recNoLilu = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: caPayload, trustAnchorEnabled: true)
         check("AMFIAnchor auto-rec falls back to legacy when Lilu.kext is absent", recNoLilu.mode == .legacy)
 
-        try fm.createDirectory(at: kextsDir.appendingPathComponent("Lilu.kext/Contents"), withIntermediateDirectories: true)
-        let recWithLilu = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: caPayload, trustAnchorEnabled: true)
-        check("AMFIAnchor auto-rec selects .anchor when CA payload + Lilu.kext + AMFIAnchor.kext are present", recWithLilu.mode == .anchor)
+        try writeDummyLiluKext(at: kextsDir.appendingPathComponent("Lilu.kext"), shortVersion: "1.7.2")
+        let recWithLilu = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: caPayload, trustAnchorEnabled: true, hostBuildVersion: "25G332")
+        check("AMFIAnchor auto-rec selects .anchor when CA payload + Lilu.kext >= 1.7.2 + AMFIAnchor.kext are present", recWithLilu.mode == .anchor)
 
         let recAdHoc = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: nil, trustAnchorEnabled: false)
         check("AMFIAnchor auto-rec selects .legacy for ad-hoc payload even when Lilu.kext is present", recAdHoc.mode == .legacy)
@@ -4127,8 +4164,7 @@ struct GarnetCoreTestsRunner {
         let ocDir = root.appendingPathComponent("EFI/OC")
         let kextsDir = ocDir.appendingPathComponent("Kexts")
         try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: kextsDir.appendingPathComponent("Lilu.kext/Contents/MacOS"), withIntermediateDirectories: true)
-        try Data("lilu".utf8).write(to: kextsDir.appendingPathComponent("Lilu.kext/Contents/MacOS/Lilu"))
+        try writeDummyLiluKext(at: kextsDir.appendingPathComponent("Lilu.kext"), shortVersion: "1.7.2")
 
         let cfgURL = ocDir.appendingPathComponent("config.plist")
         try writePlist(makeOCPlist(exts: [("GarnetPCIBarCompat.kext", true), ("Lilu.kext", true), ("VirtualSMC.kext", true)], csrHex: "03000000", bootArgs: "-v keepsyms=1 amfi=0x80"), to: cfgURL)
@@ -4355,6 +4391,232 @@ struct GarnetCoreTestsRunner {
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle").path))
     }
 
+    static func runAMFIGuardAndWatchdogArmingTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("amfi-lilu-watchdog-tests")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // 1. Semantic version parser & >= 1.7.2 check
+        let v169 = OpenCoreValidator.parseSemanticVersion("1.6.9")
+        let v171 = OpenCoreValidator.parseSemanticVersion("1.7.1")
+        let v172Pre = OpenCoreValidator.parseSemanticVersion("1.7.2-beta1")
+        let v172 = OpenCoreValidator.parseSemanticVersion("1.7.2")
+        let v173 = OpenCoreValidator.parseSemanticVersion("1.7.3")
+        let v1710 = OpenCoreValidator.parseSemanticVersion("1.7.10")
+        let v18 = OpenCoreValidator.parseSemanticVersion("1.8")
+        let v200 = OpenCoreValidator.parseSemanticVersion("2.0.0")
+        let vBad = OpenCoreValidator.parseSemanticVersion("not-a-version")
+        check("Lilu semantic version parser enforces >= 1.7.2 strictly",
+              v169?.meetsMinimumForAMFIAnchor == false
+              && v171?.meetsMinimumForAMFIAnchor == false
+              && v172Pre?.meetsMinimumForAMFIAnchor == false
+              && v172?.meetsMinimumForAMFIAnchor == true
+              && v173?.meetsMinimumForAMFIAnchor == true
+              && v1710?.meetsMinimumForAMFIAnchor == true
+              && v18?.meetsMinimumForAMFIAnchor == true
+              && v200?.meetsMinimumForAMFIAnchor == true
+              && vBad == nil)
+
+        // 2. macOS beta build detection
+        check("OpenCoreValidator.isMacOSBetaBuild distinguishes release vs beta seed builds",
+              !OpenCoreValidator.isMacOSBetaBuild("25G332")
+              && !OpenCoreValidator.isMacOSBetaBuild("25G83")
+              && !OpenCoreValidator.isMacOSBetaBuild(nil)
+              && !OpenCoreValidator.isMacOSBetaBuild("")
+              && OpenCoreValidator.isMacOSBetaBuild("25A5279m")
+              && OpenCoreValidator.isMacOSBetaBuild("25G5042a")
+              && OpenCoreValidator.isMacOSBetaBuild("26.0 Beta 1"))
+
+        // 3. Build EFI + CA payload fixtures
+        let efiDir = root.appendingPathComponent("EFI/OC")
+        let kextsDir = efiDir.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
+        let cfgURL = efiDir.appendingPathComponent("config.plist")
+        try writePlist(
+            makeOCPlist(
+                exts: [("Lilu.kext", true), ("VirtualSMC.kext", true)],
+                csrHex: "03000000",
+                bootArgs: "-v keepsyms=1 amfi=0x80"
+            ),
+            to: cfgURL
+        )
+
+        let payload = root.appendingPathComponent("ca-payload")
+        let compatDir = payload.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/MacOS")
+        let amfiDir = payload.appendingPathComponent("optional/AMFIAnchor.kext/Contents/MacOS")
+        let bootkcDir = payload.appendingPathComponent("optional/bootkc")
+        try fm.createDirectory(at: compatDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: amfiDir, withIntermediateDirectories: true)
+        try writePlist(["CFBundleIdentifier": "org.garnet.pcibarcompat"], to: payload.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/Info.plist"))
+        try Data("compat".utf8).write(to: compatDir.appendingPathComponent("GarnetPCIBarCompat"))
+        try writePlist(["CFBundleIdentifier": "org.b00t0x.AMFIAnchor"], to: payload.appendingPathComponent("optional/AMFIAnchor.kext/Contents/Info.plist"))
+        try Data("amfi".utf8).write(to: amfiDir.appendingPathComponent("AMFIAnchor"))
+        let freshSKID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        try writeDummyAnchorInjector(at: payload.appendingPathComponent("optional/GarnetAnchorInjector.kext"), skidHex: freshSKID)
+
+        let gKext = bootkcDir.appendingPathComponent("Garnet.kext")
+        let aKext = bootkcDir.appendingPathComponent("GarnetAccel.kext")
+        try fm.createDirectory(at: gKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: aKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        try writePlist([
+            "CFBundleIdentifier": "org.garnet.driver",
+            "CFBundleExecutable": "Garnet",
+            "GarnetBootKCLateBind": true,
+            "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
+        ], to: gKext.appendingPathComponent("Contents/Info.plist"))
+        try Data("garnet-bootkc".utf8).write(to: gKext.appendingPathComponent("Contents/MacOS/Garnet"))
+        try writePlist([
+            "CFBundleIdentifier": "org.garnet.accel",
+            "CFBundleExecutable": "GarnetAccel",
+            "GarnetBootKCLateBind": true,
+            "OSBundleLibraries": ["com.apple.kpi.iokit": "20.0.0", "com.apple.kpi.libkern": "20.0.0"]
+        ], to: aKext.appendingPathComponent("Contents/Info.plist"))
+        try Data("accel-bootkc".utf8).write(to: aKext.appendingPathComponent("Contents/MacOS/GarnetAccel"))
+
+        // 4. Lilu missing Info.plist -> recommendedAMFIMode & auto-configure fall back to .legacy (preserve amfi=0x80)
+        let liluURL = kextsDir.appendingPathComponent("Lilu.kext")
+        try writeDummyLiluKext(at: liluURL, shortVersion: nil)
+        let recNoPlist = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: payload, trustAnchorEnabled: true, hostBuildVersion: "25G332")
+        check("recommendedAMFIMode falls back to .legacy when Lilu Info.plist is missing",
+              recNoPlist.mode == .legacy && recNoPlist.reason.contains("1.7.2"))
+
+        // 5. Lilu 1.7.1 -> recommendedAMFIMode & auto-configure fall back to .legacy and DO NOT strip amfi=0x80
+        try writeDummyLiluKext(at: liluURL, shortVersion: "1.7.1")
+        let recOldLilu = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: payload, trustAnchorEnabled: true, hostBuildVersion: "25G332")
+        check("recommendedAMFIMode falls back to .legacy when Lilu.kext is 1.7.1 (< 1.7.2)",
+              recOldLilu.mode == .legacy && recOldLilu.reason.contains("1.7.1") && recOldLilu.reason.contains("1.7.2"))
+
+        let autoOldLiluRes = try OpenCoreValidator.configure(targetURL: cfgURL, mode: .full, amfiMode: nil, payloadURL: payload)
+        let oldLiluRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let oldLiluArgs = ((((oldLiluRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["boot-args"] as? String) ?? ""
+        check("OC configure auto-select keeps .legacy and amfi=0x80 when Lilu.kext is 1.7.1",
+              autoOldLiluRes.amfiMode == .legacy && oldLiluArgs.contains("amfi=0x80"))
+
+        let preOldAnchorSHA = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
+        var failedOldExplicitAnchor = false
+        do {
+            _ = try OpenCoreValidator.configure(targetURL: cfgURL, mode: .full, amfiMode: .anchor, payloadURL: payload)
+        } catch {
+            failedOldExplicitAnchor = true
+        }
+        let postOldAnchorSHA = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
+        check("OC configure explicit .anchor rejects Lilu.kext 1.7.1 without modifying config.plist",
+              failedOldExplicitAnchor && preOldAnchorSHA == postOldAnchorSHA)
+
+        var failedBootKCOldLilu = false
+        do {
+            _ = try OpenCoreValidator.configure(targetURL: cfgURL, mode: .full, amfiMode: nil, payloadURL: payload, installMode: .bootkc)
+        } catch {
+            failedBootKCOldLilu = true
+        }
+        check("OC configure BootKC rejects Lilu.kext 1.7.1 instead of falling back to legacy amfi=0x80",
+              failedBootKCOldLilu)
+
+        // 6. Upgrade Lilu to 1.7.2 -> beta advisory & Full SIP BootKC + legacy rejection
+        try writeDummyLiluKext(at: liluURL, shortVersion: "1.7.2")
+        let recBetaNoArg = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: payload, trustAnchorEnabled: true, hostBuildVersion: "25G5042a")
+        check("recommendedAMFIMode selects .anchor on Lilu 1.7.2 and includes -lilubetaall advisory on macOS beta",
+              recBetaNoArg.mode == .anchor && recBetaNoArg.reason.contains("-lilubetaall"))
+        let recRelease = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: payload, trustAnchorEnabled: true, hostBuildVersion: "25G332")
+        check("recommendedAMFIMode omits -lilubetaall advisory on release macOS build",
+              recRelease.mode == .anchor && !recRelease.reason.contains("-lilubetaall"))
+
+        let betaCfgURL = efiDir.appendingPathComponent("config-beta.plist")
+        try writePlist(
+            makeOCPlist(
+                exts: [("Lilu.kext", true), ("VirtualSMC.kext", true)],
+                csrHex: "03000000",
+                bootArgs: "-v keepsyms=1 -lilubetaall"
+            ),
+            to: betaCfgURL
+        )
+        let recBetaWithArg = OpenCoreValidator.recommendedAMFIMode(configURL: betaCfgURL, payloadURL: payload, trustAnchorEnabled: true, hostBuildVersion: "25G5042a")
+        check("recommendedAMFIMode omits -lilubetaall advisory when -lilubetaall is already in boot-args",
+              recBetaWithArg.mode == .anchor && !recBetaWithArg.reason.contains("-lilubetaall"))
+
+        let preBootKCLegacySHA = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
+        var failedBootKCLegacy = false
+        do {
+            _ = try OpenCoreValidator.configure(targetURL: cfgURL, mode: .full, amfiMode: .legacy, payloadURL: payload, installMode: .bootkc)
+        } catch {
+            failedBootKCLegacy = true
+        }
+        let postBootKCLegacySHA = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
+        check("OC configure rejects Full SIP BootKC + legacy amfi=0x80 without modifying config.plist",
+              failedBootKCLegacy && preBootKCLegacySHA == postBootKCLegacySHA)
+
+        let valBootKCLegacy = try OpenCoreValidator.validate(configURL: cfgURL, mode: .full, amfiMode: .legacy, installMode: .bootkc, hostBuildVersion: "25G332")
+        check("OC validate rejects Full SIP BootKC + legacy amfi=0x80 with error",
+              !valBootKCLegacy.valid
+              && valBootKCLegacy.findings.contains { $0.severity == .error && $0.message.contains("amfi=0x80") })
+
+        // 7. Always refresh GarnetAnchorInjector.kext from payload (never reuse stale EFI CA SKID)
+        let staleSKID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let efiInjURL = kextsDir.appendingPathComponent("GarnetAnchorInjector.kext")
+        try writeDummyAnchorInjector(at: efiInjURL, skidHex: staleSKID)
+        let stalePlistBefore = try String(contentsOf: efiInjURL.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
+        let staleB64 = hexToData(staleSKID).base64EncodedString()
+        let freshB64 = hexToData(freshSKID).base64EncodedString()
+
+        let refreshedBootKC = try OpenCoreValidator.configure(targetURL: cfgURL, mode: .full, amfiMode: .anchor, payloadURL: payload, installMode: .bootkc)
+        let freshPlistAfter = try String(contentsOf: efiInjURL.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
+        check("OC configure always refreshes GarnetAnchorInjector.kext from payload, replacing stale CA SKID",
+              refreshedBootKC.report.valid
+              && stalePlistBefore.contains(staleB64)
+              && freshPlistAfter.contains(freshB64)
+              && !freshPlistAfter.contains(staleB64))
+
+        // Validate catches beta missing -lilubetaall as INFO advisory and catches Lilu 1.7.1 on disk as ERROR
+        let valBetaInfo = try OpenCoreValidator.validate(configURL: cfgURL, mode: .full, amfiMode: .anchor, installMode: .bootkc, hostBuildVersion: "25G5042a")
+        check("OC validate emits -lilubetaall advisory on macOS beta without breaking valid status",
+              valBetaInfo.valid
+              && valBetaInfo.findings.contains { $0.severity == .info && $0.message.contains("-lilubetaall") })
+
+        try writeDummyLiluKext(at: liluURL, shortVersion: "1.7.1")
+        let valOldLiluDisk = try OpenCoreValidator.validate(configURL: cfgURL, mode: .full, amfiMode: .anchor, installMode: .bootkc, hostBuildVersion: "25G332")
+        check("OC validate fails when sibling EFI/OC/Kexts/Lilu.kext is 1.7.1 (< 1.7.2)",
+              !valOldLiluDisk.valid
+              && valOldLiluDisk.findings.contains { $0.severity == .error && $0.keyPath == "Kernel.Add[Lilu.kext]" && $0.message.contains("1.7.1") })
+        try writeDummyLiluKext(at: liluURL, shortVersion: "1.7.2")
+
+        // Payload lacking optional/GarnetAnchorInjector.kext refuses stale EFI injector in anchor mode
+        let noInjPayload = root.appendingPathComponent("no-inj-payload")
+        try fm.copyItem(at: payload, to: noInjPayload)
+        try fm.removeItem(at: noInjPayload.appendingPathComponent("optional/GarnetAnchorInjector.kext"))
+        var refusedStaleInj = false
+        do {
+            _ = try OpenCoreValidator.configure(targetURL: cfgURL, mode: .full, amfiMode: .anchor, payloadURL: noInjPayload, installMode: .auxkc)
+        } catch {
+            refusedStaleInj = true
+        }
+        check("OC configure refuses stale EFI GarnetAnchorInjector.kext when payload omits it", refusedStaleInj)
+
+        // 8. One-shot post-install boot watchdog NVRAM arming
+        let wdMock = MockCommandRunner()
+        let realRootEnv = HostEnvironment(sysRoot: URL(fileURLWithPath: "/"), runner: wdMock, effectiveUID: 0)
+        let armOK = SystemDiskInstaller.armPostInstallBootWatchdog(env: realRootEnv)
+        check("SystemDiskInstaller.armPostInstallBootWatchdog writes GarnetBootWatchdog=1 on live root",
+              armOK.armed
+              && armOK.warning == nil
+              && wdMock.nvramWatchdogValue == "1"
+              && wdMock.calls.contains { $0.exe == "/usr/sbin/nvram" && $0.args == ["\(DiagnosticsManager.bootWatchdogNVRAMKey)=1"] })
+
+        wdMock.calls.removeAll()
+        wdMock.nvramWriteFail = true
+        let armFail = SystemDiskInstaller.armPostInstallBootWatchdog(env: realRootEnv)
+        check("SystemDiskInstaller.armPostInstallBootWatchdog returns non-fatal warning when nvram write fails",
+              !armFail.armed && armFail.warning != nil)
+
+        wdMock.calls.removeAll()
+        wdMock.nvramWriteFail = false
+        let sandboxEnv = HostEnvironment(sysRoot: root, runner: wdMock, effectiveUID: 501)
+        let armSandbox = SystemDiskInstaller.armPostInstallBootWatchdog(env: sandboxEnv)
+        check("SystemDiskInstaller.armPostInstallBootWatchdog skips live host NVRAM on test sysroot",
+              !armSandbox.armed
+              && armSandbox.warning != nil
+              && !wdMock.calls.contains { $0.exe == "/usr/sbin/nvram" })
+    }
+
     static func runProcessCommandRunnerTests() {
         // Writing >64 KiB to stderr before stdout deadlocks sequential pipe draining.
         let res = ProcessCommandRunner().run(
@@ -4382,6 +4644,7 @@ struct GarnetCoreTestsRunner {
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
             try runSIP0003AndRebuildAuxTests(tempRoot: tempRoot)
             try runBootKCFullSIPTests(tempRoot: tempRoot)
+            try runAMFIGuardAndWatchdogArmingTests(tempRoot: tempRoot)
             try runPowerFeatureTests(tempRoot: tempRoot)
             try runDualDisplayTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)

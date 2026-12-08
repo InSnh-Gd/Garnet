@@ -91,6 +91,18 @@ resolve_build_media_ext() {
         *) return 1 ;;
     esac
 }
+verify_release_amfianchor_policy() {
+    local release_mode=$1 sign_ca_dir=$2 amfi_kext=$3 allow_unbundled=${4:-0}
+    case "$allow_unbundled" in
+        0|1) ;;
+        *) fail "GARNET_ALLOW_UNBUNDLED_AMFIANCHOR must be 0 or 1: $allow_unbundled" ;;
+    esac
+    if [ "$release_mode" = 1 ] && [ -n "$sign_ca_dir" ] && [ -z "$amfi_kext" ]; then
+        if [ "$allow_unbundled" != 1 ]; then
+            fail 'RDNA4_RELEASE=1 with GARNET_SIGN_CA_DIR requires GARNET_AMFIANCHOR_KEXT (set GARNET_ALLOW_UNBUNDLED_AMFIANCHOR=1 only for explicit dev/CI opt-out)'
+        fi
+    fi
+}
 verify_media_ext_bundle_layout() {
     local appex_dir=$1 links
     [ -d "$appex_dir" ] && [ ! -L "$appex_dir" ] \
@@ -518,6 +530,17 @@ EOF
         fail 'verify_metal_bundle_dylib_paths accepted non-@rpath libgarnetxlate.dylib'
     fi
     printf 'build-all metal dylib-path gate self-check passed\n'
+    if (verify_release_amfianchor_policy 1 /ca "" 0) >/dev/null 2>&1; then
+        fail 'verify_release_amfianchor_policy accepted unbundled AMFIAnchor in release CA build'
+    fi
+    verify_release_amfianchor_policy 1 /ca /path/AMFIAnchor.kext 0
+    verify_release_amfianchor_policy 1 /ca "" 1
+    verify_release_amfianchor_policy 0 /ca "" 0
+    verify_release_amfianchor_policy 1 "" "" 0
+    if (verify_release_amfianchor_policy 1 /ca "" invalid) >/dev/null 2>&1; then
+        fail 'verify_release_amfianchor_policy accepted invalid opt-out value'
+    fi
+    printf 'build-all amfianchor release policy self-check passed\n'
     printf 'build-all label self-check passed\n'
     exit 0
 fi
@@ -701,6 +724,8 @@ if [ -n "${GARNET_AMFIANCHOR_KEXT:-}" ]; then
     require_dir GARNET_AMFIANCHOR_KEXT "$GARNET_AMFIANCHOR_KEXT"
     GARNET_AMFIANCHOR_KEXT=$(cd "$GARNET_AMFIANCHOR_KEXT" && pwd -P)
 fi
+GARNET_ALLOW_UNBUNDLED_AMFIANCHOR=${GARNET_ALLOW_UNBUNDLED_AMFIANCHOR:-0}
+verify_release_amfianchor_policy "$RDNA4_RELEASE" "${GARNET_SIGN_CA_DIR:-}" "${GARNET_AMFIANCHOR_KEXT:-}" "$GARNET_ALLOW_UNBUNDLED_AMFIANCHOR"
 if [ "$GARNET_BUILD_BOOTKC" = 1 ] && [ -z "${GARNET_SIGN_CA_DIR:-}" ]; then
     fail 'GARNET_BUILD_BOOTKC=1 requires GARNET_SIGN_CA_DIR'
 fi
@@ -1200,6 +1225,8 @@ if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
         python3 "$helper" amfianchor "$payload/optional/AMFIAnchor.kext" > "$work/payload-amfianchor-identity.txt" \
             || fail 'GARNET_AMFIANCHOR_KEXT failed identity verification'
         amfianchor_bundled=1
+    elif [ "$RDNA4_RELEASE" = 1 ] && [ "$GARNET_ALLOW_UNBUNDLED_AMFIANCHOR" != 1 ]; then
+        fail 'RDNA4_RELEASE=1 with GARNET_SIGN_CA_DIR requires AMFIANCHOR_BUNDLED=1 (provide GARNET_AMFIANCHOR_KEXT or set GARNET_ALLOW_UNBUNDLED_AMFIANCHOR=1)'
     fi
 else
     mkdir -p "$work/signed-ref"
@@ -1515,7 +1542,11 @@ fi
     shasum -a 256 -c SHA256SUMS >&2
 )
 if [ "$RDNA4_RELEASE" = 1 ]; then
-    python3 "$helper" verify-release-payload "$payload" >&2 \
+    verify_rel_extra=()
+    if [ "$GARNET_ALLOW_UNBUNDLED_AMFIANCHOR" = 1 ]; then
+        verify_rel_extra+=(--allow-unbundled-amfianchor)
+    fi
+    python3 "$helper" verify-release-payload ${verify_rel_extra[@]+"${verify_rel_extra[@]}"} "$payload" >&2 \
         || fail 'Release payload verification failed'
 fi
 printf '%s\n' "$payload"

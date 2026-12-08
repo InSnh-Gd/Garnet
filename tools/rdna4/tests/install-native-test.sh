@@ -22,7 +22,7 @@ else
     trap 'rm -rf "$work"' EXIT
 fi
 mkdir "$work/bin"
-for name in uname id sw_vers sysctl plutil codesign kmutil launchctl chown sync nm; do
+for name in uname id sw_vers sysctl plutil codesign kmutil launchctl chown sync nm nvram; do
     cp "$source_dir/deploy-stub.sh" "$work/bin/$name"
     chmod 700 "$work/bin/$name"
 done
@@ -1932,6 +1932,51 @@ case_afmf_rejections_and_rollback() {
     check rollback 'Library/Application Support/Garnet/backups/uninstall.*'
     check check-afmf-installed
 }
+case_post_install_watchdog_nvram_arming() {
+    local wd_key='6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog'
+
+    # 1. Test sysroot without GARNET_NVRAM_BIN never calls nvram and logs a non-fatal warning.
+    fresh watchdog-sysroot-skip
+    unset GARNET_NVRAM_BIN
+    deploy install
+    grep -Fq 'INSTALLED ' "$base/output"
+    grep -Fq 'WARN: skipping one-shot boot watchdog NVRAM arming on test sysroot' "$base/output"
+    ! grep -Fq 'nvram ' "$base/trace"
+
+    # 2. --check dry-run never invokes nvram even when GARNET_NVRAM_BIN is provided.
+    fresh watchdog-check-no-nvram
+    GARNET_NVRAM_BIN="$work/bin/nvram" deploy install --check
+    grep -Fq 'PREFLIGHT PASS' "$base/output"
+    ! grep -Fq 'nvram ' "$base/trace"
+
+    # 3. AuxKC install arms GarnetBootWatchdog=1 once committed.
+    fresh watchdog-arm-auxkc
+    GARNET_NVRAM_BIN="$work/bin/nvram" deploy install
+    grep -Fq 'INSTALLED ' "$base/output"
+    grep -Fq "watchdog: armed one-shot post-install watchdog (${wd_key}=1)" "$base/output"
+    grep -Fqx "nvram ${wd_key}=1" "$base/trace"
+
+    # 4. BootKC install also arms GarnetBootWatchdog=1 once committed.
+    fresh watchdog-arm-bootkc
+    check add-bootkc-payload valid
+    GARNET_NVRAM_BIN="$work/bin/nvram" deploy install --mode bootkc
+    grep -Fq 'mode=bootkc' "$base/output"
+    grep -Fqx "nvram ${wd_key}=1" "$base/trace"
+
+    # 5. Unsupported/failing NVRAM write is non-fatal (keeps install committed and emits warning).
+    fresh watchdog-nvram-fail-nonfatal
+    RDNA4_DEPLOY_STUB_FAIL=nvram GARNET_NVRAM_BIN="$work/bin/nvram" deploy install
+    grep -Fq 'INSTALLED ' "$base/output"
+    grep -Fq "WARN: failed to arm one-shot boot watchdog NVRAM (${wd_key}=1); continuing" "$base/output"
+    grep -Fqx "nvram ${wd_key}=1" "$base/trace"
+
+    # 6. Rolled-back install never writes GarnetBootWatchdog=1.
+    fresh watchdog-rollback-no-nvram
+    before
+    RDNA4_DEPLOY_STUB_FAIL=sync GARNET_NVRAM_BIN="$work/bin/nvram" \
+        expect_failure 'Installation failed (exit 9)' deploy install
+    ! grep -Fq 'nvram ' "$base/trace"
+}
 
 base=
 failures=0
@@ -1998,5 +2043,6 @@ run_case z7-cpu-x86_64-v3-gate case_cpu_x86_64_v3_gate
 run_case z8-auxkc-amfianchor-and-optin-bootargs case_auxkc_amfianchor_and_optin_bootargs
 run_case z9-afmf-install-and-uninstall case_afmf_install_and_uninstall
 run_case z10-afmf-rejections-and-rollback case_afmf_rejections_and_rollback
-printf 'DEPLOY_SUITE cases=45 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z11-post-install-watchdog-nvram-arming case_post_install_watchdog_nvram_arming
+printf 'DEPLOY_SUITE cases=46 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

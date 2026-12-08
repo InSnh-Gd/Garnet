@@ -21,6 +21,7 @@ public struct PreflightCheckItem: Codable, Equatable, Sendable {
 public struct PreflightReport: Codable, Equatable, Sendable {
     public let overallStatus: PreflightStatus
     public let canInstall: Bool
+    public let amfiReady: Bool
     public let requiresExperimentalNavi48Ack: Bool
     public let macOSProductVersion: String
     public let macOSBuildVersion: String
@@ -301,12 +302,12 @@ public enum PreflightChecker {
             } else if amfi.amfiDisabledByBootArg {
                 amfiDetail = "Fallback amfi=0x80 active; use OpenCore Assistant (AMFIAnchor mode) to re-enable AMFI"
             } else {
-                amfiDetail = "Payload supports AMFIAnchor (org.garnet.code-signing), but neither AMFIAnchor nor amfi=0x80 is active; configure OpenCore and reboot"
+                amfiDetail = "Payload supports AMFIAnchor (org.garnet.code-signing), but neither AMFIAnchor nor amfi=0x80 is active; configure OpenCore Assistant before rebooting or macOS will boot to a grey screen with cursor only"
             }
         } else if amfi.amfiDisabledByBootArg {
             amfiDetail = "Ad-hoc payload with legacy amfi=0x80 active"
         } else {
-            amfiDetail = "Ad-hoc payload requires amfi=0x80 in OpenCore boot-args (or rebuild with GARNET_SIGN_CA_DIR for AMFIAnchor)"
+            amfiDetail = "Ad-hoc payload requires amfi=0x80 in OpenCore boot-args before rebooting or macOS will boot to a grey screen with cursor only (or rebuild with GARNET_SIGN_CA_DIR for AMFIAnchor)"
         }
         checks.append(PreflightCheckItem(
             name: "AMFI / Trust Anchor",
@@ -346,6 +347,7 @@ public enum PreflightChecker {
         return PreflightReport(
             overallStatus: overall,
             canInstall: overall == .ready,
+            amfiReady: amfiReady,
             requiresExperimentalNavi48Ack: requiresExperimentalNavi48Ack,
             macOSProductVersion: ver,
             macOSBuildVersion: build,

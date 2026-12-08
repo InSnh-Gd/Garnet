@@ -190,6 +190,116 @@ public enum OpenCoreValidator {
     public static let recoverToolDisplayName = "Garnet: Safe Boot & Recovery"
     public static let requiredCSRMask: UInt32 = 0x0003
     public static let unauthenticatedRootCSRBit: UInt32 = 0x0800
+    public static let minimumLiluVersionForAMFIAnchor = "1.7.2"
+
+    public struct LiluVersionInfo: Equatable, Sendable {
+        public let rawVersion: String
+        public let major: Int
+        public let minor: Int
+        public let patch: Int
+        public let isPrerelease: Bool
+
+        public init(rawVersion: String, major: Int, minor: Int, patch: Int, isPrerelease: Bool = false) {
+            self.rawVersion = rawVersion
+            self.major = major
+            self.minor = minor
+            self.patch = patch
+            self.isPrerelease = isPrerelease
+        }
+
+        public var meetsMinimumForAMFIAnchor: Bool {
+            if major != 1 { return major > 1 }
+            if minor != 7 { return minor > 7 }
+            if patch != 2 { return patch > 2 }
+            return !isPrerelease
+        }
+    }
+
+    public static func parseSemanticVersion(_ raw: String) -> LiluVersionInfo? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let noMeta = trimmed.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
+        let hyphenParts = noMeta.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let core = String(hyphenParts[0])
+        let isPrerelease = hyphenParts.count > 1 && !hyphenParts[1].isEmpty
+        let parts = core.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count >= 2 && parts.count <= 3 else { return nil }
+        var nums: [Int] = []
+        for part in parts {
+            guard !part.isEmpty, part.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(part) else {
+                return nil
+            }
+            nums.append(n)
+        }
+        return LiluVersionInfo(
+            rawVersion: trimmed,
+            major: nums[0],
+            minor: nums[1],
+            patch: nums.count == 3 ? nums[2] : 0,
+            isPrerelease: isPrerelease
+        )
+    }
+
+    /// Read CFBundleShortVersionString from EFI/OC/Kexts/Lilu.kext/Contents/Info.plist (rejecting symlinks).
+    public static func readLiluVersion(inKextsDir kextsDir: URL) -> LiluVersionInfo? {
+        let liluURL = kextsDir.appendingPathComponent("Lilu.kext")
+        let contentsURL = liluURL.appendingPathComponent("Contents")
+        let plistURL = contentsURL.appendingPathComponent("Info.plist")
+        guard isRegularDir(at: liluURL), isRegularDir(at: contentsURL) else { return nil }
+        var st = stat()
+        guard lstat(plistURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        guard let data = try? Data(contentsOf: plistURL, options: .mappedIfSafe),
+              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let rawVer = dict["CFBundleShortVersionString"] as? String else {
+            return nil
+        }
+        return parseSemanticVersion(rawVer)
+    }
+
+    /// Detect Apple macOS beta/seed builds (e.g. "25A5279m", "25G5012a") vs release builds (e.g. "25G332").
+    public static func isMacOSBetaBuild(_ buildVersion: String?) -> Bool {
+        guard let raw = buildVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        if raw.lowercased().contains("beta") {
+            return true
+        }
+        var chars = Array(raw)
+        guard let last = chars.popLast(), last.isASCII && last.isLowercase else {
+            return false
+        }
+        var idx = 0
+        let n = chars.count
+        let digitStart = idx
+        while idx < n && chars[idx].isASCII && chars[idx].isNumber { idx += 1 }
+        guard idx > digitStart, idx < n, chars[idx].isASCII && chars[idx].isUppercase else {
+            return false
+        }
+        idx += 1
+        let trainDigitStart = idx
+        while idx < n && chars[idx].isASCII && chars[idx].isNumber { idx += 1 }
+        return idx > trainDigitStart && idx == n
+    }
+
+    private static func currentHostBuildVersion() -> String? {
+        let s = ProcessInfo.processInfo.operatingSystemVersionString
+        guard let startRange = s.range(of: "(Build "),
+              let endIdx = s[startRange.upperBound...].firstIndex(of: ")") else {
+            return nil
+        }
+        let build = String(s[startRange.upperBound..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return build.isEmpty ? nil : build
+    }
+
+    private static func readBootArgsTokens(fromConfigURL configURL: URL) -> Set<String> {
+        guard let data = try? Data(contentsOf: configURL, options: .mappedIfSafe),
+              let root = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+            return []
+        }
+        let nvramAdd = (((root["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[nvramBootGUID] as? [String: Any]) ?? [:]
+        let bootArgs = (nvramAdd["boot-args"] as? String) ?? ""
+        return Set(bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+    }
 
     public struct AMFIModeRecommendation: Equatable, Sendable {
         public let mode: OpenCoreAMFIMode
@@ -202,13 +312,14 @@ public enum OpenCoreValidator {
     }
 
     /// Recommend AMFIAnchor mode when the payload is CA-signed (carries GarnetAnchorInjector.kext),
-    /// user-supplied Lilu.kext is present in EFI/OC/Kexts/ (or enabled in config.plist), and
-    /// AMFIAnchor.kext is present either in EFI/OC/Kexts/ or bundled inside the payload.
+    /// user-supplied Lilu.kext (>= 1.7.2) is present in EFI/OC/Kexts/, and AMFIAnchor.kext is present
+    /// either in EFI/OC/Kexts/ or bundled inside the payload.
     /// Strictly inspects only the user-selected configURL without auto-mounting any ESP.
     public static func recommendedAMFIMode(
         configURL: URL?,
         payloadURL: URL?,
-        trustAnchorEnabled: Bool
+        trustAnchorEnabled: Bool,
+        hostBuildVersion: String? = nil
     ) -> AMFIModeRecommendation {
         let injectorInPayload = payloadURL?.appendingPathComponent("optional/GarnetAnchorInjector.kext")
         let amfiInPayload = payloadURL?.appendingPathComponent("optional/AMFIAnchor.kext")
@@ -222,34 +333,71 @@ public enum OpenCoreValidator {
             )
         }
 
+        if payloadURL != nil && !hasInjectorInPayload {
+            return AMFIModeRecommendation(
+                mode: .legacy,
+                reason: "Payload is missing optional/GarnetAnchorInjector.kext; falling back to Legacy (amfi=0x80) to prevent reusing a stale CA trust anchor."
+            )
+        }
+
         var hasLilu = false
+        var liluVersion: LiluVersionInfo?
         var hasAmfiInEFI = false
         var hasInjectorInEFI = false
+        var bootArgsTokens: Set<String> = []
 
         if let targetURL = configURL, let resolvedConfig = try? resolveConfigURL(from: targetURL) {
             let kextsDir = resolvedConfig.deletingLastPathComponent().appendingPathComponent("Kexts")
             hasLilu = isRegularDir(at: kextsDir.appendingPathComponent("Lilu.kext"))
+            if hasLilu {
+                liluVersion = readLiluVersion(inKextsDir: kextsDir)
+            }
             hasAmfiInEFI = isRegularDir(at: kextsDir.appendingPathComponent("AMFIAnchor.kext"))
             hasInjectorInEFI = isRegularDir(at: kextsDir.appendingPathComponent("GarnetAnchorInjector.kext"))
+            bootArgsTokens = readBootArgsTokens(fromConfigURL: resolvedConfig)
         }
 
-        if hasLilu && (hasAmfiInPayload || hasAmfiInEFI) && (hasInjectorInPayload || hasInjectorInEFI) {
+        if hasLilu {
+            guard let ver = liluVersion else {
+                return AMFIModeRecommendation(
+                    mode: .legacy,
+                    reason: "Lilu.kext in EFI/OC/Kexts/ is missing a valid CFBundleShortVersionString in Contents/Info.plist (requires Lilu \(minimumLiluVersionForAMFIAnchor)+ for AMFIAnchor); falling back to Legacy (amfi=0x80)."
+                )
+            }
+            guard ver.meetsMinimumForAMFIAnchor else {
+                return AMFIModeRecommendation(
+                    mode: .legacy,
+                    reason: "Lilu.kext \(ver.rawVersion) in EFI/OC/Kexts/ is older than required \(minimumLiluVersionForAMFIAnchor) for AMFIAnchor; falling back to Legacy (amfi=0x80). Update Lilu.kext to \(minimumLiluVersionForAMFIAnchor)+ to enable AMFIAnchor."
+                )
+            }
+        }
+
+        let hasValidInjector = (payloadURL != nil) ? hasInjectorInPayload : hasInjectorInEFI
+        if hasLilu, let ver = liluVersion, ver.meetsMinimumForAMFIAnchor, (hasAmfiInPayload || hasAmfiInEFI), hasValidInjector {
+            let effectiveBuild = hostBuildVersion ?? currentHostBuildVersion()
+            let betaAdvisory: String
+            if isMacOSBetaBuild(effectiveBuild), !bootArgsTokens.contains("-lilubetaall") {
+                let buildLabel = effectiveBuild ?? "beta"
+                betaAdvisory = " Advisory: macOS beta build (\(buildLabel)) detected without -lilubetaall in boot-args; add -lilubetaall so Lilu and AMFIAnchor load on macOS beta seeds."
+            } else {
+                betaAdvisory = ""
+            }
             return AMFIModeRecommendation(
                 mode: .anchor,
-                reason: "CA-signed payload and Lilu.kext detected: AMFIAnchor (AMFI Enabled) is selected by default without amfi=0x80."
+                reason: "CA-signed payload and Lilu.kext \(ver.rawVersion) detected: AMFIAnchor (AMFI Enabled) is selected by default without amfi=0x80.\(betaAdvisory)"
             )
         }
 
         if configURL == nil {
             return AMFIModeRecommendation(
                 mode: .legacy,
-                reason: "Mount or select your EFI/OC/config.plist containing Lilu.kext to auto-select AMFIAnchor (AMFI Enabled); otherwise Legacy (amfi=0x80) fallback is used."
+                reason: "Mount or select your EFI/OC/config.plist containing Lilu.kext (\(minimumLiluVersionForAMFIAnchor)+) to auto-select AMFIAnchor (AMFI Enabled); otherwise Legacy (amfi=0x80) fallback is used."
             )
         }
 
         return AMFIModeRecommendation(
             mode: .legacy,
-            reason: "Lilu.kext (or AMFIAnchor.kext) not found in the selected EFI/OC/Kexts/; using Legacy (amfi=0x80) fallback. Place Lilu.kext in EFI/OC/Kexts/ to enable AMFIAnchor."
+            reason: "Lilu.kext (\(minimumLiluVersionForAMFIAnchor)+) or AMFIAnchor.kext not found in the selected EFI/OC/Kexts/; using Legacy (amfi=0x80) fallback. Place Lilu.kext \(minimumLiluVersionForAMFIAnchor)+ in EFI/OC/Kexts/ to enable AMFIAnchor."
         )
     }
 
@@ -640,7 +788,8 @@ public enum OpenCoreValidator {
         configURL: URL,
         mode: OpenCoreMode,
         amfiMode: OpenCoreAMFIMode = .legacy,
-        installMode: OpenCoreInstallMode = .auxkc
+        installMode: OpenCoreInstallMode = .auxkc,
+        hostBuildVersion: String? = nil
     ) throws -> OpenCoreReport {
         // Strictly read-only: open read bytes without ever writing or re-serializing the source file.
         let rawData = try Data(contentsOf: configURL, options: .mappedIfSafe)
@@ -854,14 +1003,34 @@ public enum OpenCoreValidator {
             }
         }
 
-        // AMFIAnchor load-order checks when in anchor mode
+        // AMFIAnchor load-order and Lilu version checks when in anchor mode
         if amfiMode == .anchor {
             if liluIdx == nil {
                 findings.append(OpenCoreFinding(
                     severity: .error,
                     keyPath: "Kernel.Add[Lilu.kext]",
-                    message: "AMFIAnchor mode requires user-installed Lilu.kext enabled in Kernel.Add"
+                    message: "AMFIAnchor mode requires user-installed Lilu.kext (\(minimumLiluVersionForAMFIAnchor)+) enabled in Kernel.Add"
                 ))
+            } else {
+                let siblingKextsDir = configURL.deletingLastPathComponent().appendingPathComponent("Kexts")
+                let siblingLiluDir = siblingKextsDir.appendingPathComponent("Lilu.kext")
+                if isRegularDir(at: siblingLiluDir) {
+                    if let ver = readLiluVersion(inKextsDir: siblingKextsDir) {
+                        if !ver.meetsMinimumForAMFIAnchor {
+                            findings.append(OpenCoreFinding(
+                                severity: .error,
+                                keyPath: "Kernel.Add[Lilu.kext]",
+                                message: "EFI/OC/Kexts/Lilu.kext version \(ver.rawVersion) is older than required \(minimumLiluVersionForAMFIAnchor) for AMFIAnchor; update Lilu.kext to \(minimumLiluVersionForAMFIAnchor)+ or switch to Legacy (amfi=0x80)"
+                            ))
+                        }
+                    } else {
+                        findings.append(OpenCoreFinding(
+                            severity: .error,
+                            keyPath: "Kernel.Add[Lilu.kext]",
+                            message: "EFI/OC/Kexts/Lilu.kext is missing a readable CFBundleShortVersionString in Contents/Info.plist (Lilu.kext >= \(minimumLiluVersionForAMFIAnchor) is required for AMFIAnchor)"
+                        ))
+                    }
+                }
             }
             if amfiAnchorIdx == nil {
                 findings.append(OpenCoreFinding(
@@ -1102,11 +1271,30 @@ public enum OpenCoreValidator {
             ))
         }
 
+        if installMode == .bootkc && amfiMode == .legacy {
+            findings.append(OpenCoreFinding(
+                severity: .error,
+                keyPath: "NVRAM.Add.\(nvramBootGUID).boot-args[amfi]",
+                message: "Full SIP BootKC (0x00000000) does not support Legacy (amfi=0x80); use AMFIAnchor with a CA-signed payload and Lilu.kext >= \(minimumLiluVersionForAMFIAnchor)"
+            ))
+        }
+
         if amfiMode == .anchor && argSet.contains("amfi=0x80") {
             findings.append(OpenCoreFinding(
-                severity: .warn,
+                severity: installMode == .bootkc ? .error : .warn,
                 keyPath: "NVRAM.Add.\(nvramBootGUID).boot-args[amfi]",
-                message: "Remove amfi=0x80 in AMFIAnchor mode so macOS AMFI remains enabled"
+                message: installMode == .bootkc
+                    ? "Full SIP BootKC mode cannot carry amfi=0x80 in boot-args; remove amfi=0x80 and use AMFIAnchor"
+                    : "Remove amfi=0x80 in AMFIAnchor mode so macOS AMFI remains enabled"
+            ))
+        }
+
+        let effectiveBuild = hostBuildVersion ?? currentHostBuildVersion()
+        if amfiMode == .anchor && isMacOSBetaBuild(effectiveBuild) && !argSet.contains("-lilubetaall") {
+            findings.append(OpenCoreFinding(
+                severity: .info,
+                keyPath: "NVRAM.Add.\(nvramBootGUID).boot-args[lilubetaall]",
+                message: "macOS beta build (\(effectiveBuild ?? "beta")) detected without -lilubetaall in boot-args; add -lilubetaall so Lilu and AMFIAnchor load on macOS beta seeds"
             ))
         }
 
@@ -1443,36 +1631,65 @@ public enum OpenCoreValidator {
         let recoverInPayload = payloadURL?.appendingPathComponent("optional/\(recoverToolFilename)")
 
         let hasLiluInEFI = isRegularDir(at: liluInEFI)
+        let liluVersion = hasLiluInEFI ? readLiluVersion(inKextsDir: kextsDir) : nil
+        let hasValidLiluInEFI = (liluVersion?.meetsMinimumForAMFIAnchor == true)
         let hasAmfiInPayload = amfiAnchorInPayload.map { isRegularDir(at: $0) } ?? false
         let hasAmfiInEFI = isRegularDir(at: amfiAnchorInEFI)
         let hasInjectorInPayload = injectorInPayload.map { isRegularDir(at: $0) } ?? false
         let hasInjectorInEFI = isRegularDir(at: injectorInEFI)
 
+        if installMode == .bootkc && amfiMode == .legacy {
+            throw OpenCoreConfigureError.failed(
+                "Full SIP BootKC (0x00000000) does not support Legacy (amfi=0x80); use AMFIAnchor mode with a CA-signed payload (GarnetAnchorInjector.kext), AMFIAnchor.kext, and Lilu.kext >= \(minimumLiluVersionForAMFIAnchor)."
+            )
+        }
+
         let resolvedAmfiMode: OpenCoreAMFIMode
         if let explicit = amfiMode {
             resolvedAmfiMode = explicit
-        } else if hasInjectorInPayload && hasLiluInEFI && (hasAmfiInPayload || hasAmfiInEFI) {
+        } else if installMode == .bootkc {
+            resolvedAmfiMode = .anchor
+        } else if hasInjectorInPayload && hasValidLiluInEFI && (hasAmfiInPayload || hasAmfiInEFI) {
             resolvedAmfiMode = .anchor
         } else {
             resolvedAmfiMode = .legacy
         }
 
-        // Fail closed before mutating config.plist or EFI if AMFIAnchor dependencies are missing.
+        // Fail closed before mutating config.plist or EFI if AMFIAnchor dependencies are missing or incompatible.
         if resolvedAmfiMode == .anchor {
+            let legacyFallbackHint = (installMode == .bootkc) ? "." : " or use --amfi legacy."
             guard hasLiluInEFI else {
                 throw OpenCoreConfigureError.failed(
-                    "AMFIAnchor mode requires user-installed Lilu.kext (1.7.2+) in \(kextsDir.path). Place Lilu.kext there or use --amfi legacy."
+                    "AMFIAnchor mode requires user-installed Lilu.kext (\(minimumLiluVersionForAMFIAnchor)+) in \(kextsDir.path). Place Lilu.kext there\(legacyFallbackHint)"
+                )
+            }
+            guard let ver = liluVersion else {
+                throw OpenCoreConfigureError.failed(
+                    "Lilu.kext in \(kextsDir.path) is missing a readable CFBundleShortVersionString in Contents/Info.plist; Lilu.kext >= \(minimumLiluVersionForAMFIAnchor) is required for AMFIAnchor\(installMode == .bootkc ? "." : " (or use --amfi legacy).")"
+                )
+            }
+            guard ver.meetsMinimumForAMFIAnchor else {
+                throw OpenCoreConfigureError.failed(
+                    "AMFIAnchor mode requires Lilu.kext >= \(minimumLiluVersionForAMFIAnchor) in \(kextsDir.path) (found \(ver.rawVersion)). Update Lilu.kext\(legacyFallbackHint)"
                 )
             }
             guard hasAmfiInPayload || hasAmfiInEFI else {
                 throw OpenCoreConfigureError.failed(
-                    "AMFIAnchor mode requires AMFIAnchor.kext in \(kextsDir.path) (or bundled in payload). Place AMFIAnchor.kext there or use --amfi legacy."
+                    "AMFIAnchor mode requires AMFIAnchor.kext in \(kextsDir.path) (or bundled in payload). Place AMFIAnchor.kext there\(legacyFallbackHint)"
                 )
             }
-            guard hasInjectorInPayload || hasInjectorInEFI else {
-                throw OpenCoreConfigureError.failed(
-                    "AMFIAnchor mode requires GarnetAnchorInjector.kext in payload (built with GARNET_SIGN_CA_DIR) or in \(kextsDir.path)."
-                )
+            if payloadURL != nil {
+                guard hasInjectorInPayload else {
+                    throw OpenCoreConfigureError.failed(
+                        "AMFIAnchor mode with a payload requires optional/GarnetAnchorInjector.kext in the payload (built with GARNET_SIGN_CA_DIR) to prevent reusing a stale CA trust anchor from \(kextsDir.path)."
+                    )
+                }
+            } else {
+                guard hasInjectorInEFI else {
+                    throw OpenCoreConfigureError.failed(
+                        "AMFIAnchor mode requires GarnetAnchorInjector.kext in payload (built with GARNET_SIGN_CA_DIR) or in \(kextsDir.path)."
+                    )
+                }
             }
         }
 
@@ -1559,7 +1776,8 @@ public enum OpenCoreValidator {
             }
 
             if resolvedAmfiMode == .anchor {
-                if let payloadURL, hasInjectorInPayload {
+                if let payloadURL {
+                    // Always refresh GarnetAnchorInjector.kext from payload so a stale EFI CA SKID is never reused.
                     try recordEFIArtifact(kextsDir.appendingPathComponent("GarnetAnchorInjector.kext"))
                     let dst = try SystemDiskInstaller.exportAnchorInjector(fromPayload: payloadURL, toDestination: kextsDir)
                     anchorInjectorInstalledPath = dst.path

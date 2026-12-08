@@ -1326,6 +1326,30 @@ sync
 committed=1
 trap - EXIT
 rm -rf "$stage"
+GARNET_WATCHDOG_KEY='6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog'
+arm_post_install_watchdog() {
+    local nvram_bin=${GARNET_NVRAM_BIN:-}
+    if [ -n "$R" ] && [ -z "$nvram_bin" ]; then
+        note "WARN: skipping one-shot boot watchdog NVRAM arming on test sysroot ($R)"
+        return 0
+    fi
+    if [ -z "$nvram_bin" ]; then
+        if [ -x /usr/sbin/nvram ]; then
+            nvram_bin=/usr/sbin/nvram
+        elif command -v nvram >/dev/null 2>&1; then
+            nvram_bin=$(command -v nvram)
+        else
+            note "WARN: nvram tool unavailable; skipping one-shot boot watchdog arming (${GARNET_WATCHDOG_KEY}=1)"
+            return 0
+        fi
+    fi
+    if "$nvram_bin" "${GARNET_WATCHDOG_KEY}=1" >/dev/null 2>&1; then
+        note "watchdog: armed one-shot post-install watchdog (${GARNET_WATCHDOG_KEY}=1)"
+    else
+        note "WARN: failed to arm one-shot boot watchdog NVRAM (${GARNET_WATCHDOG_KEY}=1); continuing"
+    fi
+}
+arm_post_install_watchdog
 printf 'INSTALLED profile=%s mode=%s BACKUP=%s\nBOOT_ARGS=%s\n' "$profile" "$install_mode" "$backup" "$args"
 if [ "$install_mode" = bootkc ]; then
     [ "$legacy_aux_advisory" -eq 0 ] || printf 'LEGACY_AUXKC_ADVISORY=remove /Library/Extensions/Garnet*.kext while SIP 0x0003 is active before flipping to 0x00000000\n'

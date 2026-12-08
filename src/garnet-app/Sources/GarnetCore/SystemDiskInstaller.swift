@@ -1254,6 +1254,15 @@ public enum SystemDiskInstaller {
             attemptEnable: true,
             overrideExplicitDisable: false
         )
+        let watchdogArm = armPostInstallBootWatchdog(env: env)
+        let watchdogNote: String
+        if watchdogArm.armed {
+            watchdogNote = "; armed one-shot boot watchdog (GarnetBootWatchdog=1)"
+        } else if let warn = watchdogArm.warning {
+            watchdogNote = "; warning: \(warn)"
+        } else {
+            watchdogNote = ""
+        }
 
         return InstallPlanResult(
             executed: true,
@@ -1273,8 +1282,8 @@ public enum SystemDiskInstaller {
             mediaExtension: mediaExtReg.status,
             backupDirectory: backupDir.path,
             message: isBootKC
-                ? "Installed Garnet \(verified.garnetVersion) Data-volume components and \(payloadFwFiles.count) externalized firmware file(s) (Full SIP BootKC mode; /Library/Extensions, AuxKC & ESP untouched)\(cacheNote). Configure EFI/OC/Kexts/ with garnetctl configure-oc --mode bootkc (or OpenCore Assistant) and reboot.\(legacyAuxAdvisory)"
-                : "Installed Garnet \(verified.garnetVersion) (layout \(matchedShortId)) to system disk & AuxKC\(cacheNote); reboot required to activate. ESP was not modified."
+                ? "Installed Garnet \(verified.garnetVersion) Data-volume components and \(payloadFwFiles.count) externalized firmware file(s) (Full SIP BootKC mode; /Library/Extensions, AuxKC & ESP untouched)\(cacheNote)\(watchdogNote). Configure EFI/OC/Kexts/ with garnetctl configure-oc --mode bootkc (or OpenCore Assistant) and reboot.\(legacyAuxAdvisory)"
+                : "Installed Garnet \(verified.garnetVersion) (layout \(matchedShortId)) to system disk & AuxKC\(cacheNote)\(watchdogNote); reboot required to activate. ESP was not modified."
         )
     }
 
@@ -1775,6 +1784,24 @@ public enum SystemDiskInstaller {
         let dst = destDir.appendingPathComponent("AMFIAnchor.kext")
         try replaceItem(from: src, to: dst)
         return dst
+    }
+
+    /// Arm the one-shot post-install boot watchdog (GarnetBootWatchdog=1) so the first boot
+    /// after install/upgrade increments 1 -> 2 ("armed"), hard power-cycle auto-parks the next boot,
+    /// an unhealthy desktop triggers a one-shot recovery reboot, and the first healthy desktop clears
+    /// NVRAM back to zero-wear standby (0). Non-fatal if NVRAM writes are unsupported or on a test sysroot.
+    public static func armPostInstallBootWatchdog(env: HostEnvironment) -> (armed: Bool, warning: String?) {
+        if env.sysRoot.path != "/" {
+            return (false, "skipped one-shot boot watchdog NVRAM arming on test sysroot (\(env.sysRoot.path))")
+        }
+        let arg = "\(DiagnosticsManager.bootWatchdogNVRAMKey)=1"
+        let res = env.runner.run("/usr/sbin/nvram", [arg])
+        if res.exitCode == 0 {
+            return (true, nil)
+        }
+        let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = detail.isEmpty ? "nvram exited \(res.exitCode)" : detail
+        return (false, "could not write \(arg) (\(reason))")
     }
 
     /// Best-effort deletion of macOS icon bitmap caches so iconservicesagent and Dock regenerate

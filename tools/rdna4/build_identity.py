@@ -990,6 +990,15 @@ def command_verify_release_payload(args):
     trust_enabled = manifest_kv.get("TRUST_ANCHOR_ENABLED", "0")
     anchor_kext = payload / "optional" / ANCHOR_INJECTOR_KEXT
     amfianchor_kext = payload / "optional" / AMFIANCHOR_KEXT
+    env_allow_unbundled = os.environ.get("GARNET_ALLOW_UNBUNDLED_AMFIANCHOR", "0")
+    if env_allow_unbundled not in ("0", "1", ""):
+        raise IdentityError(
+            "invalid GARNET_ALLOW_UNBUNDLED_AMFIANCHOR value: {!r}".format(env_allow_unbundled)
+        )
+    allow_unbundled_amfianchor = bool(getattr(args, "allow_unbundled_amfianchor", False)) or (
+        env_allow_unbundled == "1"
+    )
+    amfianchor_bundled_out = "0"
     if trust_enabled == "1":
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import make_anchor_injector  # noqa: E402
@@ -1006,11 +1015,27 @@ def command_verify_release_payload(args):
             raise IdentityError("MANIFEST.txt TRUST_ANCHOR_ID mismatch")
         if manifest_kv.get("TRUST_ANCHOR_SKID") != anchor_kv["anchor.skid"]:
             raise IdentityError("MANIFEST.txt TRUST_ANCHOR_SKID disagrees with GarnetAnchorInjector.kext")
-        if manifest_kv.get("AMFIANCHOR_BUNDLED") == "1":
+        amfianchor_flag = manifest_kv.get("AMFIANCHOR_BUNDLED")
+        if amfianchor_flag == "1":
             verify_amfianchor_kext(amfianchor_kext)
+            amfianchor_bundled_out = "1"
+        elif amfianchor_flag in ("0", None):
+            if amfianchor_kext.exists():
+                raise IdentityError(
+                    "AMFIAnchor.kext present while AMFIANCHOR_BUNDLED={!r}".format(amfianchor_flag)
+                )
+            if not allow_unbundled_amfianchor:
+                raise IdentityError(
+                    "Release payload with TRUST_ANCHOR_ENABLED=1 requires AMFIANCHOR_BUNDLED=1 and optional/AMFIAnchor.kext "
+                    "(pass --allow-unbundled-amfianchor or set GARNET_ALLOW_UNBUNDLED_AMFIANCHOR=1 for explicit dev/CI opt-out)"
+                )
+        else:
+            raise IdentityError("invalid AMFIANCHOR_BUNDLED value: {!r}".format(amfianchor_flag))
     elif trust_enabled == "0":
         if anchor_kext.exists():
             raise IdentityError("GarnetAnchorInjector.kext present while TRUST_ANCHOR_ENABLED=0")
+        if amfianchor_kext.exists():
+            raise IdentityError("AMFIAnchor.kext present while TRUST_ANCHOR_ENABLED=0")
     else:
         raise IdentityError("invalid TRUST_ANCHOR_ENABLED value: {!r}".format(trust_enabled))
 
@@ -1051,6 +1076,7 @@ def command_verify_release_payload(args):
     print("release_payload.variant_count={}".format(len(variants)))
     print("release_payload.default_layout_id={}".format(default_lid))
     print("release_payload.trust_anchor_enabled={}".format(trust_enabled))
+    print("release_payload.amfianchor_bundled={}".format(amfianchor_bundled_out))
     print("release_payload.va_gva_bundled={}".format(va_bundled_out))
 
 
@@ -1348,6 +1374,12 @@ def build_parser():
 
     verify_rel = subparsers.add_parser("verify-release-payload")
     verify_rel.add_argument("payload")
+    verify_rel.add_argument(
+        "--allow-unbundled-amfianchor",
+        action="store_true",
+        default=False,
+        help="Allow TRUST_ANCHOR_ENABLED=1 release payload without bundled AMFIAnchor.kext (dev/CI opt-out).",
+    )
     verify_rel.set_defaults(func=command_verify_release_payload)
 
     merge_var = subparsers.add_parser("merge-variants")

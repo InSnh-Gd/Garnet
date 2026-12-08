@@ -90,9 +90,10 @@ class BuildIdentityTests(unittest.TestCase):
     def tearDown(self):
         self._tmpdir.cleanup()
 
-    def run_cli(self, *args: str) -> subprocess.CompletedProcess:
+    def run_cli(self, *args: str, env=None) -> subprocess.CompletedProcess:
         return subprocess.run(
             [sys.executable, "-B", str(SCRIPT_DIR / "build_identity.py"), *args],
+            env=env,
             text=True,
             capture_output=True,
             check=False,
@@ -465,6 +466,7 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertIn("build-all label self-check passed", res.stdout)
         self.assertIn("build-all va-gva policy self-check passed", res.stdout)
         self.assertIn("build-all media-ext policy self-check passed", res.stdout)
+        self.assertIn("build-all amfianchor release policy self-check passed", res.stdout)
 
     def test_anchor_signs_media_ext_appex_with_entitlements(self):
         appex = self.root / "GarnetVideoDecoder.appex"
@@ -1192,11 +1194,71 @@ class BuildIdentityTests(unittest.TestCase):
         ok = self.run_cli("verify-release-payload", str(payload))
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn("release_payload.trust_anchor_enabled=1", ok.stdout)
+        self.assertIn("release_payload.amfianchor_bundled=1", ok.stdout)
 
         # Mismatched SKID in MANIFEST must fail
         (payload / "MANIFEST.txt").write_text(m_anchor.replace(skid.hex(), "22" * 20))
         self._write_sha256sums(payload)
         self.assertNotEqual(self.run_cli("verify-release-payload", str(payload)).returncode, 0)
+
+        # TRUST_ANCHOR_ENABLED=1 with AMFIANCHOR_BUNDLED=0 and AMFIAnchor.kext still present must fail
+        m_unbundled = m_anchor.replace("AMFIANCHOR_BUNDLED=1\n", "AMFIANCHOR_BUNDLED=0\n")
+        (payload / "MANIFEST.txt").write_text(m_unbundled)
+        self._write_sha256sums(payload)
+        self.assertNotEqual(
+            self.run_cli("verify-release-payload", "--allow-unbundled-amfianchor", str(payload)).returncode,
+            0,
+        )
+
+        # TRUST_ANCHOR_ENABLED=1 with AMFIANCHOR_BUNDLED=0 (AMFIAnchor.kext absent) fails closed by default
+        shutil.rmtree(payload / "optional" / "AMFIAnchor.kext")
+        self._write_sha256sums(payload)
+        clean_env = dict(os.environ)
+        clean_env.pop("GARNET_ALLOW_UNBUNDLED_AMFIANCHOR", None)
+        fail_default = self.run_cli("verify-release-payload", str(payload), env=clean_env)
+        self.assertNotEqual(fail_default.returncode, 0)
+        self.assertIn("AMFIANCHOR_BUNDLED=1", fail_default.stderr)
+
+        # Explicit CLI opt-out --allow-unbundled-amfianchor succeeds
+        ok_cli_optout = self.run_cli(
+            "verify-release-payload", "--allow-unbundled-amfianchor", str(payload), env=clean_env
+        )
+        self.assertEqual(ok_cli_optout.returncode, 0, ok_cli_optout.stderr)
+        self.assertIn("release_payload.amfianchor_bundled=0", ok_cli_optout.stdout)
+
+        # Explicit env opt-out GARNET_ALLOW_UNBUNDLED_AMFIANCHOR=1 succeeds
+        optout_env = dict(clean_env)
+        optout_env["GARNET_ALLOW_UNBUNDLED_AMFIANCHOR"] = "1"
+        ok_env_optout = self.run_cli("verify-release-payload", str(payload), env=optout_env)
+        self.assertEqual(ok_env_optout.returncode, 0, ok_env_optout.stderr)
+        self.assertIn("release_payload.amfianchor_bundled=0", ok_env_optout.stdout)
+
+        # Invalid GARNET_ALLOW_UNBUNDLED_AMFIANCHOR value fails closed
+        bad_env = dict(clean_env)
+        bad_env["GARNET_ALLOW_UNBUNDLED_AMFIANCHOR"] = "yes"
+        self.assertNotEqual(
+            self.run_cli("verify-release-payload", str(payload), env=bad_env).returncode, 0
+        )
+
+        # Missing AMFIANCHOR_BUNDLED key under TRUST_ANCHOR_ENABLED=1 also fails closed by default
+        m_missing_key = m_anchor.replace("AMFIANCHOR_BUNDLED=1\n", "")
+        (payload / "MANIFEST.txt").write_text(m_missing_key)
+        self._write_sha256sums(payload)
+        self.assertNotEqual(
+            self.run_cli("verify-release-payload", str(payload), env=clean_env).returncode, 0
+        )
+        self.assertEqual(
+            self.run_cli("verify-release-payload", "--allow-unbundled-amfianchor", str(payload), env=clean_env).returncode,
+            0,
+        )
+
+        # AMFIANCHOR_BUNDLED=1 while optional/AMFIAnchor.kext is missing must fail even with opt-out
+        (payload / "MANIFEST.txt").write_text(m_anchor)
+        self._write_sha256sums(payload)
+        self.assertNotEqual(
+            self.run_cli("verify-release-payload", "--allow-unbundled-amfianchor", str(payload), env=optout_env).returncode,
+            0,
+        )
 
     def test_non_2720_fingerprint_and_self_consistency(self):
         # Non-2720 slot total (2744 slots) passes when expectSlots == sum(nslots)

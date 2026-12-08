@@ -123,9 +123,12 @@ struct OpenCoreAssistantView: View {
                     .pickerStyle(.segmented)
 
                     if !model.amfiRecommendationNote.isEmpty {
+                        let noteIsWarning = model.amfiRecommendationNote.contains("older than required")
+                            || model.amfiRecommendationNote.contains("missing a valid")
+                            || model.amfiRecommendationNote.contains("Advisory:")
                         Text(model.amfiRecommendationNote)
                             .font(.caption2)
-                            .foregroundColor(model.selectedAMFIMode == .anchor ? .green : .secondary)
+                            .foregroundColor(noteIsWarning ? .orange : (model.selectedAMFIMode == .anchor ? .green : .secondary))
                     }
 
                     Picker("Install Mode", selection: $model.selectedInstallMode) {
@@ -136,7 +139,7 @@ struct OpenCoreAssistantView: View {
 
                     Text(
                         model.selectedInstallMode == .bootkc
-                            ? "Stages verified late-binding Garnet.kext + GarnetAccel.kext (GarnetBootKCLateBind=true, zero SystemKC links) into EFI/OC/Kexts/ in exact load order and sets csr-active-config = <00000000> (Full SIP ON, zero AuxKC)."
+                            ? "Stages verified late-binding Garnet.kext + GarnetAccel.kext (GarnetBootKCLateBind=true, zero SystemKC links) into EFI/OC/Kexts/ in exact load order and sets csr-active-config = <00000000> (Full SIP ON, zero AuxKC). Requires AMFIAnchor with a CA-signed payload and Lilu.kext 1.7.2+."
                             : "Keeps Garnet.kext + GarnetAccel.kext in /Library/Extensions/ (AuxKC) and sets csr-active-config = <03000000> (SSV sealed, preserving custom user SIP bits)."
                     )
                         .font(.caption2)
@@ -146,7 +149,28 @@ struct OpenCoreAssistantView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
+                    let bootKCRequiresAnchor = (model.selectedInstallMode == .bootkc && model.selectedAMFIMode == .legacy)
                     let needsPayloadForConfigure = (model.selectedOCMode == .full || model.selectedInstallMode == .bootkc) && model.payloadURL == nil
+                    let configureBlocked = needsPayloadForConfigure || bootKCRequiresAnchor
+
+                    if bootKCRequiresAnchor {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("Full SIP BootKC Requires AMFIAnchor", systemImage: "xmark.octagon.fill")
+                                .font(.caption).bold()
+                                .foregroundColor(.red)
+                            Text("Full SIP BootKC (0x00000000) does not allow Legacy (amfi=0x80). Switch AMFI Mode to AMFIAnchor with a CA-signed payload (GarnetAnchorInjector.kext), AMFIAnchor.kext, and Lilu.kext 1.7.2+ in EFI/OC/Kexts/, or switch Install Mode back to AuxKC.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            Button("Switch AMFI Mode to AMFIAnchor") {
+                                model.selectedAMFIMode = .anchor
+                                model.markAMFIModeEditedByUser()
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(8)
+                        .background(Color.red.opacity(0.1))
+                        .cornerRadius(6)
+                    }
 
                     HStack(spacing: 10) {
                         Button {
@@ -158,7 +182,7 @@ struct OpenCoreAssistantView: View {
                             )
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(needsPayloadForConfigure)
+                        .disabled(configureBlocked)
 
                         if model.activeOpenCoreConfigURL != nil {
                             Button {
@@ -166,7 +190,7 @@ struct OpenCoreAssistantView: View {
                             } label: {
                                 Label("Choose Other…", systemImage: "doc")
                             }
-                            .disabled(needsPayloadForConfigure)
+                            .disabled(configureBlocked)
                         }
 
                         Spacer()
@@ -180,8 +204,8 @@ struct OpenCoreAssistantView: View {
 
                     Text(
                         model.selectedInstallMode == .bootkc
-                            ? "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), stages verified BootKC Garnet.kext and GarnetAccel.kext, GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and GarnetAnchorInjector.kext (AMFIAnchor mode, requires user Lilu.kext in EFI/OC/Kexts/), and sets csr-active-config = <00000000>. Restore removes verified Garnet kexts (never touching Lilu or AMFIAnchor) and reverts to baseline or strips Garnet entries."
-                            : "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), installs GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and GarnetAnchorInjector.kext (AMFIAnchor mode, requires user Lilu.kext in EFI/OC/Kexts/). Restore reverts to the baseline or strips Garnet entries."
+                            ? "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), stages verified BootKC Garnet.kext and GarnetAccel.kext, GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and refreshes GarnetAnchorInjector.kext from payload (AMFIAnchor mode, requires user Lilu.kext 1.7.2+ in EFI/OC/Kexts/), and sets csr-active-config = <00000000>. Restore removes verified Garnet kexts (never touching Lilu or AMFIAnchor) and reverts to baseline or strips Garnet entries."
+                            : "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), installs GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and refreshes GarnetAnchorInjector.kext from payload (AMFIAnchor mode, requires user Lilu.kext 1.7.2+ in EFI/OC/Kexts/). Restore reverts to the baseline or strips Garnet entries."
                     )
                         .font(.caption)
                         .foregroundColor(.secondary)

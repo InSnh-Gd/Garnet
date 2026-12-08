@@ -6,6 +6,7 @@ import GarnetCore
 struct InstallView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var showUninstallConfirm = false
+    @State private var showAMFIWarningConfirm = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -148,6 +149,15 @@ struct InstallView: View {
                         ? (model.preflight?.overallStatus != .blocked && model.preflight != nil)
                         : (model.preflight?.canInstall == true)
 
+                    if model.preflight?.amfiReady == false {
+                        Label(
+                            "AMFI / Trust Anchor is not active yet: run OpenCore Assistant before rebooting or macOS will boot to a grey screen with cursor only.",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                    }
+
                     HStack(spacing: 12) {
                         Button {
                             model.runInstall(dryRun: true)
@@ -157,7 +167,11 @@ struct InstallView: View {
                         .disabled(model.isBusy || !installReady || needsNavi48Ack)
 
                         Button {
-                            model.runInstall(dryRun: false)
+                            if model.preflight?.amfiReady == false {
+                                showAMFIWarningConfirm = true
+                            } else {
+                                model.runInstall(dryRun: false)
+                            }
                         } label: {
                             Label("Install / Upgrade Driver…", systemImage: "square.and.arrow.down")
                         }
@@ -216,6 +230,17 @@ struct InstallView: View {
                     model.runUninstall(dryRun: false)
                 }
                 Button("Cancel", role: .cancel) {}
+            }
+            .alert(
+                "AMFI / Trust Anchor Is Not Active Yet",
+                isPresented: $showAMFIWarningConfirm
+            ) {
+                Button("Install Anyway (I Will Configure OpenCore Before Rebooting)") {
+                    model.runInstall(dryRun: false)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Neither AMFIAnchor (with org.garnet.code-signing) nor legacy amfi=0x80 is active on this Mac yet. You MUST run OpenCore Assistant and update EFI/OC/config.plist before rebooting, or macOS will reject GarnetMetal.bundle and boot to a grey screen with a cursor only.")
             }
         }
     }
