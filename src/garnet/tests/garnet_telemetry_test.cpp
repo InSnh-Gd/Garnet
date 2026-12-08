@@ -162,23 +162,12 @@ static void test_seqlock_concurrency() {
 
     // Concurrent multi-thread writer + readers: every observed snapshot must be internally coherent.
     std::atomic<bool> stop { false };
+    std::atomic<uint32_t> readersReady { 0 };
     std::atomic<uint64_t> readsOk { 0 };
     std::atomic<uint64_t> torn { 0 };
 
-    std::thread writer([&]() {
-        for (uint32_t i = 1u; i <= 40000u; ++i) {
-            GarnetTelemetryV2 s {};
-            s.valid_mask = GARNET_TELEM2_DEVICE_UTIL | GARNET_TELEM2_CORE_CLOCK | GARNET_TELEM2_TEMP;
-            s.device_util_pct = i % 101u;
-            s.core_clock_mhz = 1000u + (i % 2000u);
-            s.temp_c = 30 + static_cast<int32_t>(i % 70u);
-            s.fan_rpm = i; // correlation tag
-            cache_write(cache, static_cast<uint64_t>(i) * 1000ull, s);
-        }
-        stop.store(true, std::memory_order_release);
-    });
-
     auto readerFn = [&]() {
+        readersReady.fetch_add(1u, std::memory_order_release);
         while (!stop.load(std::memory_order_acquire)) {
             bool h = false;
             uint64_t t = 0ull;
@@ -199,6 +188,23 @@ static void test_seqlock_concurrency() {
 
     std::thread r1(readerFn);
     std::thread r2(readerFn);
+    while (readersReady.load(std::memory_order_acquire) < 2u) {
+        std::this_thread::yield();
+    }
+
+    std::thread writer([&]() {
+        for (uint32_t i = 1u; i <= 40000u; ++i) {
+            GarnetTelemetryV2 s {};
+            s.valid_mask = GARNET_TELEM2_DEVICE_UTIL | GARNET_TELEM2_CORE_CLOCK | GARNET_TELEM2_TEMP;
+            s.device_util_pct = i % 101u;
+            s.core_clock_mhz = 1000u + (i % 2000u);
+            s.temp_c = 30 + static_cast<int32_t>(i % 70u);
+            s.fan_rpm = i; // correlation tag
+            cache_write(cache, static_cast<uint64_t>(i) * 1000ull, s);
+        }
+        stop.store(true, std::memory_order_release);
+    });
+
     writer.join();
     r1.join();
     r2.join();
