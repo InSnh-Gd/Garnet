@@ -771,9 +771,16 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
             }
         }
         d->bar = gm_vk_derive_bar_policy(bar0_bytes, vram_bytes, sv_on);
-        if (sv_off || is_ws) {
+        if (sv_off) {
             d->bar.shared_vram_mode = GM_SHARED_VRAM_FORCE_OFF;
             d->bar.shared_vram_opt_in = false;
+        } else if (is_ws) {
+            /* WindowServer stays GTT-first (never opts into proactive BAR0 placement),
+             * but on Full-BAR allows emergency BAR0 VRAM spill if kernel GTT is OOM. */
+            d->bar.shared_vram_opt_in = false;
+            if (d->bar.full_bar) {
+                d->bar.shared_vram_mode = GM_SHARED_VRAM_GTT_PREFER_FALLBACK;
+            }
         }
     }
 

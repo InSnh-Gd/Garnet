@@ -1256,8 +1256,10 @@ GARNET_INTERNAL void rdna4_tex_sync_host_upload_for_cb(VkCommandBuffer cmd, RDNA
             if (IOSurfaceLock(tex->_ios, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
                 void *src = NULL;
                 gm_ios_plane_geometry(tex->_ios, tex->_iosPlane, NULL, NULL, NULL, NULL, &src);
-                if (src && !tex->_iosStaging->_isImported)
+                if (src && !tex->_iosStaging->_isImported) {
                     gm_plane_copy_rows(tex->_iosStaging->_ptr, src, tex->_w * tex->_fmt->bpp, tex->_iosBpr, tex->_h);
+                    if (tex->_iosStaging->_mem.devLocal) gm_wc_sfence();
+                }
                 IOSurfaceUnlock(tex->_ios, kIOSurfaceLockReadOnly, NULL);
                 if (src) {
                     gm_record_buffer_to_2d_image_ex(cmd, tex, tex->_iosStaging->_buf, [tex->_iosStaging rdna4VkOffset],
@@ -2491,6 +2493,7 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
             }
         }
     }
+    if (stg->_mem.devLocal) gm_wc_sfence();
     const BOOL lockManaged = (rootTex && rootTex->_parentBuf && rootTex->_parentBuf->_hasManaged &&
                               rootTex->_parentBuf->_managed.managed_dual &&
                               [rootTex->_parentBuf rdna4ManagedHasDirty]);

@@ -571,6 +571,7 @@ static BOOL gm_surface_upload_ios_to_opt(RDNA4Texture *tex, VkImage optImg, VkIm
     BOOL copied = NO;
     if (stg && stg->_ptr && stg->_buf != VK_NULL_HANDLE) {
         memcpy(stg->_ptr, src, total);
+        if (stg->_mem.devLocal) gm_wc_sfence();
         copied = YES;
     }
     IOSurfaceUnlock(tex->_ios, kIOSurfaceLockReadOnly, NULL);
@@ -662,7 +663,7 @@ static void gm_surface_attach_opt_img(RDNA4Texture *tex, VkImage optImg, uint64_
 }
 
 GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym) {
-    if (!tex || !tex->_ios || !RDNA4R.ok) return NO;
+    if (!tex || !tex->_ios || tex->_iosPlane > 0u || !RDNA4R.ok) return NO;
     pthread_once(&g_surfOnce, gm_surface_init_once);
 
     const uint64_t nowNs = rdna4_now();

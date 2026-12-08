@@ -561,7 +561,7 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
     };
 
     VkResult r = VK_SUCCESS;
-    if (s->vkd->bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF)
+    if (s->vkd->bar.full_bar || s->vkd->bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF)
         gm_wc_sfence();
     if (s->vkd->vk.queue_submit)
         r = s->vkd->vk.queue_submit(q, 1u, &si, VK_NULL_HANDLE);

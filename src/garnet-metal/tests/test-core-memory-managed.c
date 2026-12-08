@@ -458,9 +458,20 @@ static void test_shared_vram_large_buffer_and_oom_fallback(void) {
     gm_vk_device_t dev_ws_env;
     assert(gm_vk_device_open(&dev_ws_env, &vk, &plat, true) == VK_SUCCESS);
     assert(dev_ws_env.bar.full_bar);
-    assert(dev_ws_env.bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF);
+    /* WindowServer ignores proactive GARNET_SHARED_VRAM=1 (opt_in stays false), keeping
+     * steady-state allocations in HOST_CACHED GTT while allowing BAR0 spill on GTT OOM. */
+    assert(dev_ws_env.bar.shared_vram_mode == GM_SHARED_VRAM_GTT_PREFER_FALLBACK);
     assert(!dev_ws_env.bar.shared_vram_opt_in);
     gm_vk_device_close(&dev_ws_env);
+
+    /* Explicit GARNET_SHARED_VRAM=0 kill-switch forces WS strictly fail-closed (no BAR0 spill). */
+    mock_vk_set_env(&mv, "GARNET_SHARED_VRAM", "0");
+    gm_vk_device_t dev_ws_off;
+    assert(gm_vk_device_open(&dev_ws_off, &vk, &plat, true) == VK_SUCCESS);
+    assert(dev_ws_off.bar.full_bar);
+    assert(dev_ws_off.bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF);
+    assert(!dev_ws_off.bar.shared_vram_opt_in);
+    gm_vk_device_close(&dev_ws_off);
 
     assert(mock_vk_assert_no_leaks(&mv));
     mock_vk_destroy(&mv);
@@ -1176,6 +1187,94 @@ static void test_managed_and_host_cached_fullbar_oom_fallback(void) {
 
         gm_memory_pool_destroy(&pool);
         gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+    }
+
+    /* (d) WindowServer (is_ws == true) on Full-BAR: stays strictly GTT-first for IOSurface staging
+     * (_iosStaging / RDNA4_OPT_HOST_CACHED), Shared buffers, Shared heaps, and Managed buffers,
+     * spills to Full-BAR host-visible BAR0 VRAM ONLY on GTT OOM, and keeps GARNET_SHARED_VRAM=0
+     * and Small-BAR strictly fail-closed. */
+    {
+        mock_vk_set_env(&mv, "GARNET_SHARED_VRAM", "");
+        gm_vk_device_t ws_dev;
+        assert(gm_vk_device_open(&ws_dev, &vk, &plat, true) == VK_SUCCESS);
+        assert(ws_dev.is_ws && ws_dev.bar.full_bar);
+        assert(!ws_dev.bar.shared_vram_opt_in);
+        assert(ws_dev.bar.shared_vram_mode == GM_SHARED_VRAM_GTT_PREFER_FALLBACK);
+
+        gm_memory_pool_t ws_pool;
+        gm_memory_pool_init(&ws_pool, &ws_dev, 0ull);
+        gm_managed_mgr_t ws_mgr;
+        gm_managed_mgr_init(&ws_mgr, &ws_dev, &ws_pool, 16ull << 30);
+
+        /* Steady-state WS staging (4 MiB, >= 1.5 MiB threshold): stays in HOST_CACHED GTT, 0 VRAM. */
+        const uint64_t ios_stg_bytes = 4ull << 20;
+        gm_shared_buf_plan_t ws_plan = gm_buffer_plan_shared_placement_mode(
+            &ws_dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, ios_stg_bytes,
+            ws_dev.bar.shared_vram_mode);
+        assert(ws_plan.strategy != GM_BUF_PLACE_VRAM_HOST_FIRST);
+        assert(ws_plan.allow_oom_fallback && ws_plan.vram_host_mem_type >= 0);
+
+        gm_heap_placement_t ws_hp = gm_heap_plan_placement(
+            &ws_dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 64ull << 20);
+        assert(ws_hp.valid && !ws_hp.use_device_local_vram && ws_hp.fallback_mem_type >= 0);
+
+        gm_mem_alloc_t a_gtt;
+        bool fb = false;
+        uint64_t vram_before = atomic_load(&ws_pool.vram_alloc_total);
+        assert(gm_memory_pool_alloc_shared_buffer_mode(
+            &ws_pool, UINT32_MAX, false, GM_STORAGE_SHARED, ios_stg_bytes, 256ull,
+            ws_dev.bar.shared_vram_mode, false, &a_gtt, &fb) == VK_SUCCESS);
+        assert(!a_gtt.is_device_local && !fb);
+        assert((ws_dev.mem_props.memoryTypes[a_gtt.mem_type].propertyFlags &
+                VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u);
+        assert(atomic_load(&ws_pool.vram_alloc_total) == vram_before);
+        gm_memory_pool_free(&ws_pool, &a_gtt, 0ull);
+        gm_memory_pool_reap(&ws_pool, 0ull, mv.mock_clock_ns + GM_POOL_IDLE_RELEASE_NS + 1ull);
+
+        /* GTT OOM (e.g. concurrent VCN5 decode exhausting gSysHeldBytes): WS _iosStaging spills
+         * cleanly to Full-BAR host-visible BAR0 VRAM instead of returning nil. */
+        mv.inject_oom_countdown = 1;
+        gm_mem_alloc_t a_spill;
+        fb = false;
+        assert(gm_memory_pool_alloc_shared_buffer_mode(
+            &ws_pool, UINT32_MAX, false, GM_STORAGE_SHARED, ios_stg_bytes, 256ull,
+            ws_dev.bar.shared_vram_mode, false, &a_spill, &fb) == VK_SUCCESS);
+        assert(a_spill.is_device_local && fb && a_spill.mapped != NULL);
+        gm_memory_pool_free(&ws_pool, &a_spill, 0ull);
+        gm_memory_pool_reap(&ws_pool, 0ull, mv.mock_clock_ns + 2ull * (GM_POOL_IDLE_RELEASE_NS + 1ull));
+
+        /* WS Managed buffer on GTT OOM also spills to single-copy Full-BAR BAR0 VRAM. */
+        mv.inject_oom_countdown = 1;
+        gm_managed_buf_t ws_mb;
+        assert(gm_managed_buf_create(&ws_mgr, 512ull << 10, false, NULL, &ws_mb) == VK_SUCCESS);
+        assert(ws_mb.vram_single_copy && ws_mb.contents != NULL && !ws_mb.managed_dual);
+        gm_managed_buf_destroy(&ws_mgr, &ws_mb, 0ull);
+        gm_memory_pool_reap(&ws_pool, 0ull, mv.mock_clock_ns + 3ull * (GM_POOL_IDLE_RELEASE_NS + 1ull));
+
+        /* Strict GARNET_SHARED_VRAM=0 kill-switch forbids WS BAR0 spill on both staging & heap. */
+        ws_dev.bar.shared_vram_mode = GM_SHARED_VRAM_FORCE_OFF;
+        gm_heap_placement_t ws_hp_off = gm_heap_plan_placement(
+            &ws_dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 64ull << 20);
+        assert(ws_hp_off.valid && !ws_hp_off.use_device_local_vram && ws_hp_off.fallback_mem_type < 0);
+        mv.inject_oom_countdown = 1;
+        gm_mem_alloc_t a_blocked;
+        assert(gm_memory_pool_alloc_shared_buffer_mode(
+            &ws_pool, UINT32_MAX, false, GM_STORAGE_SHARED, ios_stg_bytes, 256ull,
+            GM_SHARED_VRAM_GTT_PREFER_FALLBACK, false, &a_blocked, &fb) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        ws_dev.bar.shared_vram_mode = GM_SHARED_VRAM_GTT_PREFER_FALLBACK;
+
+        /* Small-BAR also forbids WS BAR0 spill on GTT OOM. */
+        ws_dev.bar.full_bar = false;
+        mv.inject_oom_countdown = 1;
+        assert(gm_memory_pool_alloc_shared_buffer_mode(
+            &ws_pool, UINT32_MAX, false, GM_STORAGE_SHARED, ios_stg_bytes, 256ull,
+            GM_SHARED_VRAM_GTT_PREFER_FALLBACK, false, &a_blocked, &fb) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        ws_dev.bar.full_bar = true;
+
+        gm_managed_mgr_destroy(&ws_mgr);
+        gm_memory_pool_destroy(&ws_pool);
+        gm_vk_device_close(&ws_dev);
         assert(mock_vk_assert_no_leaks(&mv));
     }
 

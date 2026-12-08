@@ -1283,8 +1283,9 @@ gm_heap_placement_t gm_heap_plan_placement_budgeted(const gm_vk_device_t *vkd,
                                      0u, 0u);
     }
     int vram_host_mt = -1;
-    if (vkd->bar.full_bar && !vkd->is_ws && storage_mode == GM_STORAGE_SHARED &&
-        vkd->bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) {
+    if (vkd->bar.full_bar && storage_mode == GM_STORAGE_SHARED &&
+        vkd->bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF &&
+        (!vkd->is_ws || vkd->bar.shared_vram_mode == GM_SHARED_VRAM_GTT_PREFER_FALLBACK)) {
         vram_host_mt = gm_vk_find_mem_type(&vkd->mem_props, UINT32_MAX,
                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
@@ -1299,7 +1300,7 @@ gm_heap_placement_t gm_heap_plan_placement_budgeted(const gm_vk_device_t *vkd,
                             (vram_used_bytes < vram_budget && rounded <= vram_budget - vram_used_bytes));
     if (!fits_vram) vram_host_mt = -1;
 
-    const bool prefer_vram = fits_vram &&
+    const bool prefer_vram = fits_vram && !vkd->is_ws &&
         (vkd->bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_ON ||
          (vkd->bar.shared_vram_mode == GM_SHARED_VRAM_AUTO && rounded >= GM_SHARED_VRAM_AUTO_THRESHOLD));
 
@@ -1432,10 +1433,11 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mode(const gm_vk_device_t *
     }
     out.fallback_gtt_mem_type = gtt_mt;
 
-    if (storage_mode != GM_STORAGE_SHARED || !vkd->bar.full_bar || vkd->is_ws ||
+    if (storage_mode != GM_STORAGE_SHARED || !vkd->bar.full_bar ||
         mode == GM_SHARED_VRAM_FORCE_OFF ||
         (mode == GM_SHARED_VRAM_GTT_PREFER_FALLBACK &&
-         vkd->bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF)) {
+         vkd->bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF) ||
+        (vkd->is_ws && mode != GM_SHARED_VRAM_GTT_PREFER_FALLBACK)) {
         return out;
     }
 
@@ -1448,7 +1450,8 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mode(const gm_vk_device_t *
     if (vram_host_mt < 0) return out;
 
     /* Record BAR0 VRAM type for bidirectional GTT <-> BAR0 VRAM OOM spill in AUTO / FORCE_ON /
-     * GTT_PREFER_FALLBACK (staging/readback buffers stay cached GTT first, spilling on GTT OOM). */
+     * GTT_PREFER_FALLBACK (staging/readback buffers and WindowServer stay cached GTT first,
+     * spilling to BAR0 VRAM only on GTT OOM). */
     uint64_t single_cap = gm_shared_vram_single_buf_cap(vkd->bar.vram_bytes);
     uint64_t vram_budget = vkd->bar.vram_bytes ? (vkd->bar.vram_bytes * 9ull) / 10ull : 0ull;
     bool fits_vram = (length <= single_cap) &&
@@ -1459,8 +1462,9 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mode(const gm_vk_device_t *
         out.allow_oom_fallback = true;
     }
 
-    bool want_vram_first = (mode == GM_SHARED_VRAM_FORCE_ON) ||
-                           (mode == GM_SHARED_VRAM_AUTO && length >= GM_SHARED_VRAM_AUTO_THRESHOLD);
+    bool want_vram_first = !vkd->is_ws &&
+                           ((mode == GM_SHARED_VRAM_FORCE_ON) ||
+                            (mode == GM_SHARED_VRAM_AUTO && length >= GM_SHARED_VRAM_AUTO_THRESHOLD));
     if (fits_vram && want_vram_first) {
         out.strategy = GM_BUF_PLACE_VRAM_HOST_FIRST;
     }
