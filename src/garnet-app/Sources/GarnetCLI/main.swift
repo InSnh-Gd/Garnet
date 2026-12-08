@@ -433,6 +433,18 @@ struct GarnetCLI {
                 NSLocalizedDescriptionKey: "sip requires a subcommand: status, unlock-fs, or lock"
             ])
         }
+        if sub == "-h" || sub == "--help" || sub == "help" {
+            print("""
+            Usage: garnetctl sip <subcommand> [options]
+              status [--config <EFI-or-config.plist>] [--sysroot <dir>] [--json]
+                Show live SIP status and optional OpenCore csr-active-config value.
+              unlock-fs --config <EFI-or-config.plist> [--json]
+                Surgically set OpenCore csr-active-config to 0x0002 (unlock Filesystem Protections for /Library/GPUBundles maintenance).
+              lock --config <EFI-or-config.plist> [--json]
+                Surgically re-lock OpenCore csr-active-config to 0x00000000 (Full SIP ON for daily BootKC runtime).
+            """)
+            return 0
+        }
         let parsed = try parse(Array(args.dropFirst()), valueFlags: ["--config", "--sysroot"], boolFlags: ["--json"])
         switch sub {
         case "status":

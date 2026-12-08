@@ -5236,7 +5236,7 @@ struct GarnetCoreTestsRunner {
         let installedManifest = bundleCheckEnv.url(forSystemPath: GarnetPaths.manifestPath)
         try fm.createDirectory(at: installedMetalDir, withIntermediateDirectories: true)
         try fm.createDirectory(at: installedManifest.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("GARNET_VERSION=0.2.0\n".utf8).write(to: installedManifest)
+        try Data("GARNET_VERSION=0.1.9\n".utf8).write(to: installedManifest)
         let stateOutdated = DiagnosticsManager.inspectInstalledGPUBundleState(env: bundleCheckEnv, payloadURL: fix.payloadDir)
         check("Self-lockout warning triggers when installed GarnetMetal.bundle version is outdated vs current payload",
               stateOutdated.metalBundlePresent
