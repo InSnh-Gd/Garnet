@@ -906,7 +906,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 		     st == SecondaryDpFailStage::VidStreamUnblankTimeout) &&
 		    hw.auxIo.read && out.auxValid) {
 			uint8_t laneSt[3] {};
-			if (rdna4aux::dpcdRead(hw.auxIo, out.aux, out.hpd, 0x0202u, laneSt, 3u) == rdna4aux::kOk) {
+			if (rdna4aux::dpcdRead(hw.auxIo, out.aux, out.hpd, 0x0202u, laneSt, 3u)) {
 				diagOut->dpcdLane01Status = laneSt[0];
 				diagOut->dpcdLane23Status = laneSt[1];
 				diagOut->dpcdLaneAlignStatus = laneSt[2];
@@ -1353,6 +1353,37 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 	return failCleanup(SecondaryDpFailStage::VidStreamUnblankTimeout);
 }
 
+enum class SecondaryDpLinkCheck : uint8_t {
+	AuxError = 0u,
+	Healthy,
+	LinkLost,
+};
+
+// Probe DPCD 0x0202..0x0204 on an active secondary DP link after IRQ_HPD short pulse.
+// Distinguishes AUX I/O failure (do not tear down) from actual lane/alignment loss.
+inline SecondaryDpLinkCheck probe_secondary_dp_link_status(const rdna4aux::Io &auxIo,
+                                                           uint32_t auxLine,
+                                                           uint32_t hpd,
+                                                           uint8_t activeLanes,
+                                                           uint8_t laneStOut[3] = nullptr) {
+	uint8_t laneSt[3] {};
+	if (activeLanes == 0u || activeLanes > 4u ||
+	    !rdna4aux::dpcdRead(auxIo, auxLine, hpd, 0x0202u, laneSt, 3u)) {
+		return SecondaryDpLinkCheck::AuxError;
+	}
+	if (laneStOut) {
+		laneStOut[0] = laneSt[0];
+		laneStOut[1] = laneSt[1];
+		laneStOut[2] = laneSt[2];
+	}
+	if ((laneSt[2] & 0x01u) == 0u) return SecondaryDpLinkCheck::LinkLost; // INTERLANE_ALIGN_DONE
+	for (uint8_t l = 0u; l < activeLanes; ++l) {
+		const uint8_t nib = static_cast<uint8_t>((laneSt[l >> 1u] >> ((l & 1u) * 4u)) & 0x0Fu);
+		if ((nib & 0x07u) != 0x07u) return SecondaryDpLinkCheck::LinkLost; // CR_DONE | EQ_DONE | SYMBOL_LOCKED
+	}
+	return SecondaryDpLinkCheck::Healthy;
+}
+
 inline bool build_hdmi_auto_dmub_bringup(const SecondaryRoute &sec,
                                          const HdmiNegotiatedMode &mode,
                                          rdna4dpms::DmubCmd *pclkCmd,
@@ -1697,6 +1728,8 @@ struct DualDisplayStateMachine {
 	uint32_t probeGen { 0u };
 	uint32_t consecutiveFailures { 0u };
 	uint32_t maxConsecutiveFailures { kDefaultMaxFailures };
+	uint8_t probingHpd { 0xFFu };
+	uint8_t reprobeHpd { 0xFFu };
 	SecondaryRoute activeRoute {};
 	HdmiNegotiatedMode activeMode {};
 
@@ -1705,6 +1738,12 @@ struct DualDisplayStateMachine {
 		enabled = dualDisplayEnabled;
 		state = dualDisplayEnabled ? DualDisplayState::Unplugged : DualDisplayState::Off;
 		reason = dualDisplayEnabled ? Reason::Unplugged : Reason::Disabled;
+	}
+
+	void set_probing_hpd(uint8_t hpd) {
+		if (state == DualDisplayState::Probing) {
+			probingHpd = hpd;
+		}
 	}
 
 	bool begin_boot_probe(bool primaryReady, bool hpdHigh) {
@@ -1730,6 +1769,8 @@ struct DualDisplayStateMachine {
 		}
 		++probeGen;
 		reprobePending = false;
+		reprobeHpd = 0xFFu;
+		probingHpd = 0xFFu;
 		state = DualDisplayState::Probing;
 		reason = Reason::Ok;
 		return true;
@@ -1749,6 +1790,7 @@ struct DualDisplayStateMachine {
 	                    bool hwBringupOk,
 	                    bool nubOk,
 	                    Reason failReason = Reason::Ok) {
+		probingHpd = 0xFFu;
 		if (!enabled) {
 			state = DualDisplayState::Off;
 			reason = Reason::Disabled;
@@ -1804,6 +1846,8 @@ struct DualDisplayStateMachine {
 
 		if (!senseHigh) {
 			reprobePending = false;
+			reprobeHpd = 0xFFu;
+			probingHpd = 0xFFu;
 			const bool wasLive = (state == DualDisplayState::Active || state == DualDisplayState::DpmsOff);
 			state = DualDisplayState::Unplugged;
 			reason = Reason::Unplugged;
@@ -1829,16 +1873,59 @@ struct DualDisplayStateMachine {
 		return HpdAction::ScheduleReprobe;
 	}
 
+	// Pin-aware HPD event filter for 3- and 4-port GPUs: ignores disconnect/short-pulse
+	// events on unrelated non-primary ports so an unused port bounce never tears down
+	// live Display 1 or cancels an in-flight probe on another pin.
+	HpdAction on_hpd_event_for_pin(uint32_t hpd,
+	                               bool senseHigh,
+	                               uint64_t nowMs,
+	                               bool isShortPulse = false,
+	                               bool otherNonPrimaryHigh = false) {
+		if (!enabled || s3Suspended) return HpdAction::None;
+
+		if ((state == DualDisplayState::Active || state == DualDisplayState::DpmsOff) &&
+		    route_valid(activeRoute)) {
+			if (hpd != activeRoute.hpd) {
+				return HpdAction::None;
+			}
+		} else if (state == DualDisplayState::Probing) {
+			if (!senseHigh) {
+				if (probingHpd < 4u && hpd != probingHpd) {
+					return HpdAction::None;
+				}
+				if (probingHpd >= 4u && otherNonPrimaryHigh) {
+					return HpdAction::None;
+				}
+			}
+		} else if (reprobePending && !senseHigh) {
+			if (reprobeHpd < 4u && hpd != reprobeHpd) {
+				return HpdAction::None;
+			}
+		}
+
+		const HpdAction act = on_hpd_event(senseHigh, nowMs, isShortPulse);
+		if (act == HpdAction::ScheduleReprobe) {
+			reprobeHpd = (hpd < 4u) ? static_cast<uint8_t>(hpd) : 0xFFu;
+		} else if (!reprobePending) {
+			reprobeHpd = 0xFFu;
+		}
+		return act;
+	}
+
 	bool poll_reprobe_due(uint64_t nowMs) {
 		if (!enabled || s3Suspended || !reprobePending) return false;
 		if (nowMs < reprobeEarliestMs) return false;
 		reprobePending = false;
 		if (!lastHpdHigh) {
+			reprobeHpd = 0xFFu;
+			probingHpd = 0xFFu;
 			state = DualDisplayState::Unplugged;
 			reason = Reason::Unplugged;
 			return false;
 		}
 		++probeGen;
+		probingHpd = reprobeHpd;
+		reprobeHpd = 0xFFu;
 		state = DualDisplayState::Probing;
 		reason = Reason::Ok;
 		return true;
@@ -1849,6 +1936,8 @@ struct DualDisplayStateMachine {
 	bool on_s3_suspend() {
 		if (!enabled) return false;
 		reprobePending = false;
+		reprobeHpd = 0xFFu;
+		probingHpd = 0xFFu;
 		s3Suspended = true;
 		wasActiveBeforeS3 = (state == DualDisplayState::Active);
 		if (wasActiveBeforeS3) {

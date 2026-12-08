@@ -561,6 +561,38 @@ int  gm_dispflip_present_hold_wait(gm_dispflip_t *df, int slot, uint64_t wait_ns
 gm_rect_t gm_rect_union(gm_rect_t a, gm_rect_t b);
 gm_rect_t gm_rect_clamp(gm_rect_t r, int32_t max_w, int32_t max_h);
 
+/* Per-CB WindowServer DisplayPipe completion-sync decision: returns true when any display
+ * surface written by the CB requires GPU completion + IOSurface DRAM flush before returning
+ * to WindowServer (inactive scanout, different-geometry Display 1 surface needing vs_flush,
+ * or a non-superseded display write with no in-CB scanout slot). Display-0-only rdna4scan
+ * CBs return false so the zero-wait submit fast path stays intact. */
+static inline bool gm_cb_needs_display_pipe_sync(bool is_ws,
+                                                 bool has_disp,
+                                                 bool scanout_active,
+                                                 bool any_disp_needs_vs_flush,
+                                                 bool any_disp_unscanned) {
+    if (!is_ws || !has_disp) return false;
+    if (!scanout_active) return true;
+    return any_disp_needs_vs_flush || any_disp_unscanned;
+}
+
+/* Whether a WindowServer GFX command buffer may fire scheduledHandlers and return on GPU
+ * submit instead of waiting for GPU retirement and IOSurface DRAM publication. */
+static inline bool gm_cb_allow_ws_async_sched(bool is_ws,
+                                              bool scanout_active,
+                                              bool needs_display_pipe_sync,
+                                              bool has_non_vs_ios_write,
+                                              bool has_ios_writebacks,
+                                              bool has_event_segments,
+                                              bool uses_compute_queue,
+                                              bool has_pm4_submit,
+                                              bool env_async_allowed) {
+    if (!is_ws || !scanout_active || needs_display_pipe_sync) return false;
+    return !has_non_vs_ios_write && !has_ios_writebacks &&
+           !has_event_segments && !uses_compute_queue &&
+           !has_pm4_submit && env_async_allowed;
+}
+
 #ifdef __cplusplus
 }
 #endif

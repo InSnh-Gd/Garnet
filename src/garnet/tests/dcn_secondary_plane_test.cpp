@@ -514,6 +514,54 @@ void test_flip_and_blank() {
 	       "flip_secondary_plane adaptively polls delayed 28 ms flip within 50 ms budget");
 }
 
+void test_power_domain_ip_request_rmw() {
+	using namespace rdna4secplane;
+
+	struct IpReqMock {
+		uint32_t ipReq { 0u };
+		uint32_t pgCfg { 1u << 8 };
+		uint32_t pgStat { 0x80000000u };
+		bool failPgCfg { false };
+		static uint32_t rd(void *c, uint32_t seg, uint32_t off) {
+			auto *m = static_cast<IpReqMock *>(c);
+			if (seg != 2u) return 0u;
+			if (off == kSeg2DcIpReqCntl) return m->ipReq;
+			if (off == kSeg2Domain0PgConfig + 2u) return m->failPgCfg ? 0xFFFFFFFFu : m->pgCfg;
+			if (off == kSeg2Domain0PgStatus + 2u) return m->pgStat;
+			return 0u;
+		}
+		static bool wr(void *c, uint32_t seg, uint32_t off, uint32_t val) {
+			auto *m = static_cast<IpReqMock *>(c);
+			if (seg != 2u) return false;
+			if (off == kSeg2DcIpReqCntl) {
+				m->ipReq = val;
+				return true;
+			}
+			if (off == kSeg2Domain0PgConfig + 2u) {
+				m->pgCfg = val;
+				if ((val & 1u) != 0u && (val & (1u << 8)) == 0u) {
+					m->pgStat = 0u;
+					// Simulate another power-domain bit toggling concurrently while IP_REQUEST_EN=1.
+					m->ipReq |= (1u << 4);
+				}
+				return true;
+			}
+			return true;
+		}
+	};
+
+	IpReqMock okMock {};
+	PlaneHw hwOk { &okMock, IpReqMock::rd, IpReqMock::wr, nullptr };
+	expect(ensure_pipe_power_domain_on(hwOk, 1u) && okMock.ipReq == (1u << 4),
+	       "ensure_pipe_power_domain_on restores DC_IP_REQUEST_CNTL bit 0 via RMW preserving concurrent bits");
+
+	IpReqMock failMock {};
+	failMock.failPgCfg = true;
+	PlaneHw hwFail { &failMock, IpReqMock::rd, IpReqMock::wr, nullptr };
+	expect(!ensure_pipe_power_domain_on(hwFail, 1u) && (failMock.ipReq & 1u) == 0u,
+	       "ensure_pipe_power_domain_on restores DC_IP_REQUEST_CNTL bit 0 even on PG_CONFIG read failure");
+}
+
 } // namespace
 
 int main() {
@@ -522,6 +570,7 @@ int main() {
 	test_happy_bringup_all_secondary_pipes();
 	test_verification_failures_and_rollback();
 	test_flip_and_blank();
+	test_power_domain_ip_request_rmw();
 	std::printf("dcn_secondary_plane_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

@@ -1499,6 +1499,53 @@ static void test_lock_order_nested_pool_alloc_and_capture_syms(void) {
     mock_vk_destroy(&mock);
 }
 
+static void test_dual_display_cb_display_pipe_sync(void) {
+    /* 1. Single-display or Display-0-only rdna4scan CB: zero-wait fast path preserved. */
+    assert(!gm_cb_needs_display_pipe_sync(/*is_ws=*/true, /*has_disp=*/true,
+                                          /*scanout_active=*/true,
+                                          /*any_disp_needs_vs_flush=*/false,
+                                          /*any_disp_unscanned=*/false));
+    assert(gm_cb_allow_ws_async_sched(/*is_ws=*/true, /*scanout_active=*/true,
+                                      /*needs_display_pipe_sync=*/false,
+                                      /*has_non_vs_ios_write=*/false,
+                                      /*has_ios_writebacks=*/false,
+                                      /*has_event_segments=*/false,
+                                      /*uses_compute_queue=*/false,
+                                      /*has_pm4_submit=*/false,
+                                      /*env_async_allowed=*/true));
+
+    /* 2. Different-geometry dual display: Display-1-only CB (needs_vs_flush=true, scanout_active=true
+     *    because Display 0 owns rdna4scan) MUST wait for GPU + DRAM flush before returning. */
+    const bool disp1_sync = gm_cb_needs_display_pipe_sync(true, true, true, true, true);
+    assert(disp1_sync);
+    assert(!gm_cb_allow_ws_async_sched(true, true, disp1_sync,
+                                       false, false, false, false, false, true));
+
+    /* 3. Different-geometry dual display: mixed Display 0 + Display 1 CB (Display 0 scanned,
+     *    Display 1 needs vs_flush) MUST wait for completion so Display 1 DRAM flush finishes. */
+    const bool mixed_sync = gm_cb_needs_display_pipe_sync(true, true, true, true, false);
+    assert(mixed_sync);
+    assert(!gm_cb_allow_ws_async_sched(true, true, mixed_sync,
+                                       false, false, false, false, false, true));
+
+    /* 4. Display-0 CB where rdna4_scanout_record_in_cb declined (non-superseded _dispScanSlot < 0)
+     *    MUST wait for completion so DisplayPipe fallback receives fresh DRAM. */
+    const bool unscanned_sync = gm_cb_needs_display_pipe_sync(true, true, true, false, true);
+    assert(unscanned_sync);
+    assert(!gm_cb_allow_ws_async_sched(true, true, unscanned_sync,
+                                       false, false, false, false, false, true));
+
+    /* 5. Pre-scanout or same-geometry dual display (scanout_active=false) with display surface
+     *    always syncs; non-display WS CB and non-WS client CB never trigger DisplayPipe sync. */
+    assert(gm_cb_needs_display_pipe_sync(true, true, false, false, false));
+    assert(!gm_cb_needs_display_pipe_sync(true, false, true, false, false));
+    assert(!gm_cb_needs_display_pipe_sync(false, true, true, true, true));
+
+    /* 6. GARNET_NO_VS_ASYNC_SCHED=1 kill-switch still disables async sched even on Display 0. */
+    assert(!gm_cb_allow_ws_async_sched(true, true, false,
+                                       false, false, false, false, false, false));
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -1512,6 +1559,7 @@ int main(void) {
     test_vs_cache_ios_owner_retain_evict_and_destroy();
     test_class2_storage_barrier_leak_fix_and_pressure_caps();
     test_lock_order_nested_pool_alloc_and_capture_syms();
+    test_dual_display_cb_display_pipe_sync();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

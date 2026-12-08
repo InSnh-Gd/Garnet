@@ -1598,6 +1598,41 @@ static void gm_cb_wait_submission(RDNA4CommandBuffer *cb) {
 
 static BOOL gm_cb_vs_async_sched_allowed(void);
 
+static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPreparedSlots) {
+    const BOOL ws = rdna4_is_ws();
+    if (!ws || !cb) return NO;
+    const BOOL scanActive = rdna4_scanout_is_active();
+    BOOL hasDisp = NO;
+    BOOL anyNeedsVsFlush = NO;
+    for (RDNA4Texture *t in cb->_iow) {
+        RDNA4Texture *root = t;
+        while (root && root->_parentTex) root = root->_parentTex;
+        if (root && [root rdna4IsDisp]) {
+            hasDisp = YES;
+            if (root->_ios && rdna4_scanout_needs_vs_flush(root->_ios)) {
+                anyNeedsVsFlush = YES;
+                break;
+            }
+        }
+    }
+    BOOL anyUnscanned = NO;
+    if (checkPreparedSlots && cb->_nDispWrites > 0u) {
+        hasDisp = YES;
+        for (uint32_t i = 0u; i < cb->_nDispWrites; ++i) {
+            if (cb->_dispSlot[i] != -2 && cb->_dispScanSlot[i] < 0) {
+                anyUnscanned = YES;
+                break;
+            }
+        }
+    }
+    return gm_cb_needs_display_pipe_sync(
+        ws ? true : false,
+        hasDisp ? true : false,
+        scanActive ? true : false,
+        anyNeedsVsFlush ? true : false,
+        anyUnscanned ? true : false) ? YES : NO;
+}
+
 - (BOOL)rdna4Finish:(NSError **)err {
     if (RDNA4R.ok && RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) gm_wc_sfence();
     RDNA4CommandQueue *queue = _q;
@@ -2158,14 +2193,22 @@ static BOOL gm_cb_vs_async_sched_allowed(void);
             if (_kernelEnd < _kernelStart) _kernelEnd = _kernelStart;
             _gpuStart = (_kernelEnd > 0.0) ? _kernelEnd : 1e-6;
 
-            /* Pure WindowServer VRAM-resident GFX frames with active scanout do not publish
-             * CPU-visible IOSurface writebacks; fire scheduledHandlers and satisfy
-             * commitAndWaitUntilSubmitted upon GPU submit instead of blocking for completion. */
-            if (_scheduleAfterPublish && rdna4_is_ws() && rdna4_scanout_is_active() &&
-                !_hasNonVsIOSWrite && !_hasIOSWritebacks &&
-                _eventSegments.count == 0u && !_core.uses_compute_queue &&
-                !_hasPm4Submit && !_segQueue.has_pm4 &&
-                gm_cb_vs_async_sched_allowed()) {
+            /* Pure WindowServer VRAM-resident GFX frames whose display surfaces all target
+             * active rdna4scan do not publish CPU-visible DisplayPipe writebacks; fire
+             * scheduledHandlers and satisfy commitAndWaitUntilSubmitted on GPU submit. */
+            const bool cbNeedsDisplayPipeSync =
+                atomic_load_explicit(&_needsDisplayPipeSync, memory_order_acquire);
+            if (_scheduleAfterPublish &&
+                gm_cb_allow_ws_async_sched(
+                    rdna4_is_ws() ? true : false,
+                    rdna4_scanout_is_active() ? true : false,
+                    cbNeedsDisplayPipeSync,
+                    _hasNonVsIOSWrite ? true : false,
+                    _hasIOSWritebacks ? true : false,
+                    _eventSegments.count > 0u,
+                    _core.uses_compute_queue,
+                    (_hasPm4Submit || _segQueue.has_pm4) ? true : false,
+                    gm_cb_vs_async_sched_allowed() ? true : false)) {
                 _scheduleAfterPublish = NO;
             }
 
@@ -2572,19 +2615,13 @@ static BOOL gm_cb_vs_async_sched_allowed(void);
 }
 
 - (void)commit {
-    const BOOL ws = rdna4_is_ws();
-    BOOL hasDisp = NO;
-    if (ws && !rdna4_scanout_is_active()) {
-        for (RDNA4Texture *t in _iow) {
-            RDNA4Texture *root = t;
-            while (root && root->_parentTex) root = root->_parentTex;
-            if (root && [root rdna4IsDisp]) { hasDisp = YES; break; }
-        }
-    }
+    const BOOL preNeedsDisplayPipeSync = gm_cb_compute_display_pipe_sync(self, NO);
     if (![self rdna4Finish:NULL]) rdna4_ios_end_pending_publish(_core.cb_id);
-    if (hasDisp && !rdna4_scanout_is_active()) {
-        /* While DisplayPipe owns pre-scanout presentation, wait for GPU + IOSurface DRAM
-         * writeback before returning so boot progress never scans out stale frames. */
+    if (preNeedsDisplayPipeSync ||
+        atomic_load_explicit(&_needsDisplayPipeSync, memory_order_acquire)) {
+        /* When DisplayPipe owns presentation for any surface in this CB (pre-scanout,
+         * different-geometry Display 1, or unscanned display write), wait for GPU +
+         * IOSurface DRAM flush before returning so DisplayPipe never reads stale frames. */
         [self waitUntilCompleted];
     }
 }
@@ -2592,19 +2629,12 @@ static BOOL gm_cb_vs_async_sched_allowed(void);
 - (void)commitAndHold { [self commit]; }
 
 - (BOOL)commitAndWaitUntilSubmitted {
-    const BOOL ws = rdna4_is_ws();
-    BOOL hasDisp = NO;
-    if (ws) {
-        for (RDNA4Texture *t in _iow) {
-            RDNA4Texture *root = t;
-            while (root && root->_parentTex) root = root->_parentTex;
-            if (root && [root rdna4IsDisp]) { hasDisp = YES; break; }
-        }
-    }
+    const BOOL preNeedsDisplayPipeSync = gm_cb_compute_display_pipe_sync(self, NO);
     [self commit];
-    if (ws && hasDisp && !rdna4_scanout_is_active()) {
-        /* When DisplayPipe owns presentation, wait for GPU completion + IOSurface DRAM
-         * writeback so WindowServer never scans out a recycled 3-frames-old surface. */
+    if (preNeedsDisplayPipeSync ||
+        atomic_load_explicit(&_needsDisplayPipeSync, memory_order_acquire)) {
+        /* When DisplayPipe owns presentation for any surface in this CB, wait for GPU
+         * completion + IOSurface DRAM flush so WindowServer never presents stale DRAM. */
         [self waitUntilCompleted];
     } else {
         [self waitUntilScheduled];
@@ -2630,11 +2660,19 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
         pthread_mutex_lock(&_retireMu);
         noSchedHandlers = (_scheduledHandlers.count == 0u);
         pthread_mutex_unlock(&_retireMu);
-        if (noSchedHandlers && rdna4_is_ws() && rdna4_scanout_is_active() &&
-            !_hasNonVsIOSWrite && !_hasIOSWritebacks &&
-            _eventSegments.count == 0u && !_core.uses_compute_queue &&
-            !_hasPm4Submit && !_segQueue.has_pm4 &&
-            gm_cb_vs_async_sched_allowed()) {
+        const bool cbNeedsDisplayPipeSync =
+            atomic_load_explicit(&_needsDisplayPipeSync, memory_order_acquire);
+        if (noSchedHandlers &&
+            gm_cb_allow_ws_async_sched(
+                rdna4_is_ws() ? true : false,
+                rdna4_scanout_is_active() ? true : false,
+                cbNeedsDisplayPipeSync,
+                _hasNonVsIOSWrite ? true : false,
+                _hasIOSWritebacks ? true : false,
+                _eventSegments.count > 0u,
+                _core.uses_compute_queue,
+                (_hasPm4Submit || _segQueue.has_pm4) ? true : false,
+                gm_cb_vs_async_sched_allowed() ? true : false)) {
             return;
         }
         [self waitUntilCompleted];
@@ -2994,7 +3032,13 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
         }
         if (nPub > 0u) rdna4_ios_begin_pending_publish(_core.cb_id, pubSids, nPub);
     }
-    if (_nDispWrites == 0u || !rdna4_is_ws()) return;
+    if (!rdna4_is_ws()) return;
+    if (_nDispWrites == 0u) {
+        atomic_store_explicit(&_needsDisplayPipeSync,
+                              gm_cb_compute_display_pipe_sync(self, NO) ? true : false,
+                              memory_order_release);
+        return;
+    }
     if (_dispCommitSeq[0] != 0ull) return;
     const uint64_t commitNs = rdna4_now();
     for (uint32_t i = 0u; i < _nDispWrites; ++i) {
@@ -3008,6 +3052,9 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
                                              &_dispScanSlot[i], &_dispScanKsl[i], &_dispScanGen[i]);
         }
     }
+    atomic_store_explicit(&_needsDisplayPipeSync,
+                          gm_cb_compute_display_pipe_sync(self, YES) ? true : false,
+                          memory_order_release);
 }
 
 - (void)rdna4NoteDispCommit {

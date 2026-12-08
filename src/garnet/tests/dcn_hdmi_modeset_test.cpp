@@ -2,6 +2,7 @@
 // scrambling + 1/40 clock ratio), HDMI 2.1 FRL (3x3..4x12 Gbps) mode selection,
 // CTA-861 AVI & HDR10 InfoFrame packing, FRL link training, runtime refresh-rate
 // switching (60/120/144/240 Hz, SDR & HDR10), and atomic rollback on failure.
+#include <array>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -75,6 +76,7 @@ struct FakeHdmiHw {
 	std::map<uint32_t, uint32_t> regs;
 	std::map<uint8_t, uint8_t> scdc;
 	std::vector<uint32_t> dmubHeaders;
+	std::vector<std::array<uint32_t, 16>> dmubCmds;
 	uint32_t vpgSlots[16][9] {};
 	uint32_t vpgIndex { 0u };
 	uint64_t nowUsVal { 1000000ULL };
@@ -86,6 +88,14 @@ struct FakeHdmiHw {
 	bool sawHazard { false };
 	bool sawDisallowed { false };
 	bool forceUnderflow { false };
+	bool strictColdStartHw { false };
+	bool failRaiseClocks { false };
+	bool failOtgEnable { false };
+	uint32_t raiseClockCalls { 0u };
+	uint32_t lastDispClkKhz { 0u };
+	uint32_t lastDppClkKhz { 0u };
+	bool raiseClocksBeforeAnyWrite { false };
+	bool injectConcurrentIpReqBit { false };
 
 	// FRL training script
 	struct FrlStep {
@@ -201,11 +211,44 @@ struct FakeHdmiHw {
 		}
 		const uint32_t seg2 = segBase(2u);
 		const uint32_t ob = s->otgIdx * rdna4modeset::kSeg2OtgStride;
+		const uint32_t odmB = s->otgIdx * rdna4modeset::kSeg2OdmStride;
 		const uint32_t db = s->digIdx * rdna4modeset::kSeg2DigStride;
 
-		// Emulate OTG CURRENT_MASTER_EN[16] following MASTER_EN[0]
+		// Emulate DOMAIN<otg>_PG ungate + concurrent bit on DC_IP_REQUEST_CNTL.
+		if (absDw == seg2 + rdna4hdmiauto::kSeg2Domain0PgConfig + s->otgIdx * 2u) {
+			if ((val & 1u) != 0u && (val & (1u << 8)) == 0u) {
+				s->regs[seg2 + rdna4hdmiauto::kSeg2Domain0PgStatus + s->otgIdx * 2u] = 0u;
+				if (s->injectConcurrentIpReqBit) {
+					s->regs[seg2 + rdna4modeset::kSeg2DcIpReqCntl] |= (1u << 4);
+				}
+			}
+		}
+		// Emulate OPTC_INPUT_CLOCK_CONTROL CLK_ON[2] and OTG_CLOCK_CONTROL CLK_ON[8].
+		if (absDw == seg2 + rdna4modeset::kSeg2OptcInClkCtrl + odmB) {
+			val = (val & ~4u) | (((val & 3u) == 3u) ? 4u : 0u);
+		}
+		if (absDw == seg2 + rdna4modeset::kSeg2Otg0ClkCtrl + ob) {
+			val = (val & ~(1u << 8)) | (((val & 3u) == 3u) ? (1u << 8) : 0u);
+		}
+		// Emulate OTG CURRENT_MASTER_EN[16] following MASTER_EN[0].
+		// In strictColdStartHw mode, require VTG_ENABLE[31], OPTC CLK_ON[2], OTG CLK_ON[8],
+		// OPP_PIPE_CONTROL[0], and DOMAIN_PG powered-on before OTG MASTER_EN latches.
 		if (absDw == seg2 + rdna4modeset::kSeg2Otg0Control + ob) {
-			val = (val & ~(1u << 16)) | ((val & 1u) << 16);
+			bool canEnable = ((val & 1u) != 0u) && !s->failOtgEnable;
+			if (canEnable && s->strictColdStartHw) {
+				const uint32_t vtg = s->regs[seg2 + rdna4modeset::kSeg2Vtg0Control + s->otgIdx];
+				const uint32_t optcClk = s->regs[seg2 + rdna4modeset::kSeg2OptcInClkCtrl + odmB];
+				const uint32_t otgClk = s->regs[seg2 + rdna4modeset::kSeg2Otg0ClkCtrl + ob];
+				const uint32_t opp = s->regs[seg2 + rdna4hdmiauto::kSeg2OppPipe0Control +
+				                             s->otgIdx * rdna4hdmiauto::kSeg2OppPipeStride];
+				const uint32_t pgStat = s->regs[seg2 + rdna4hdmiauto::kSeg2Domain0PgStatus + s->otgIdx * 2u];
+				if ((vtg & (1u << 31)) == 0u || (optcClk & 4u) == 0u ||
+				    (otgClk & (1u << 8)) == 0u || (opp & 1u) == 0u ||
+				    ((pgStat >> 30) & 3u) != 0u) {
+					canEnable = false;
+				}
+			}
+			val = (val & ~(1u << 16)) | (canEnable ? (1u << 16) : 0u);
 		}
 		// Emulate FIFO_RESET_DONE[20] on FIFO_RESET[1]
 		if (absDw == seg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db && (val & 2u) != 0u) {
@@ -246,6 +289,9 @@ struct FakeHdmiHw {
 	static bool dmub(void *c, const uint32_t dw[16]) {
 		auto *s = static_cast<FakeHdmiHw *>(c);
 		s->dmubHeaders.push_back(dw[0]);
+		std::array<uint32_t, 16> copy {};
+		for (size_t i = 0u; i < 16u; ++i) copy[i] = dw[i];
+		s->dmubCmds.push_back(copy);
 		return true;
 	}
 
@@ -296,8 +342,19 @@ struct FakeHdmiHw {
 		return true;
 	}
 
+	static bool raise_clks(void *c, uint32_t dispKhz, uint32_t dppKhz) {
+		auto *s = static_cast<FakeHdmiHw *>(c);
+		if (s->raiseClockCalls == 0u && s->writeCount == 0u) {
+			s->raiseClocksBeforeAnyWrite = true;
+		}
+		++s->raiseClockCalls;
+		s->lastDispClkKhz = dispKhz;
+		s->lastDppClkKhz = dppKhz;
+		return !s->failRaiseClocks;
+	}
+
 	rdna4hdmi::HdmiHw iface() {
-		return { this, rd, wr, now, delay, dmub, scdc_rd, scdc_wr, frl_phy };
+		return { this, rd, wr, now, delay, dmub, scdc_rd, scdc_wr, frl_phy, raise_clks };
 	}
 
 	void extract_vpg_slot(uint32_t slot, uint8_t out[36]) const {
@@ -727,6 +784,151 @@ void test_runtime_refresh_switching_and_rollback() {
 	}
 }
 
+void test_cold_start_secondary_hdmi_and_rollback() {
+	using namespace rdna4hdmi;
+
+	const auto caps20 = make_hdmi21_caps(0u, 600000u);
+	const auto scdcOk = make_scdc_ok();
+	const auto t4k60 = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+	const HdmiRoute secRoute { /*otg=*/1u, /*dig=*/2u, /*link=*/2u, /*hpd=*/2u, /*ddcLine=*/2u, /*pllIdx=*/2u };
+	const auto plan = plan_hdmi_mode(t4k60, caps20, scdcOk, 8u, false, false);
+	expect(plan.status == HdmiPlanStatus::Ok && plan.transport == HdmiTransport::HdmiTmds &&
+	       plan.scrambling && plan.clockRatio1to40,
+	       "cold-start 4K60 HDMI plans TMDS with SCDC scrambling + 1/40 clock ratio");
+
+	HdmiPriorLink coldPrior {};
+	coldPrior.transport = HdmiTransport::None;
+	coldPrior.pixelClockKhz = 0u;
+	coldPrior.bpc = 8u;
+	coldPrior.scdcPresent = true;
+
+	AviInfoParams avi {};
+	avi.encoding = HdmiPixelEncoding::Rgb444;
+	avi.colorimetry = HdmiColorimetry::Bt709;
+	avi.quantRange = HdmiQuantRange::Full;
+
+	const uint32_t seg1 = dcn41_allow_expected_segs[1];
+	const uint32_t seg2 = dcn41_allow_expected_segs[2];
+	const uint32_t ob = secRoute.otg * rdna4modeset::kSeg2OtgStride;
+	const uint32_t odmB = secRoute.otg * rdna4modeset::kSeg2OdmStride;
+	const uint32_t db = secRoute.dig * rdna4modeset::kSeg2DigStride;
+	const uint32_t be = secRoute.link * rdna4modeset::kSeg2DigStride;
+	const uint32_t oppReg = rdna4hdmiauto::kSeg2OppPipe0Control +
+	                        secRoute.otg * rdna4hdmiauto::kSeg2OppPipeStride;
+
+	auto seedPrimaryAndColdSecondary = [&](FakeHdmiHw &hw) {
+		hw.otgIdx = secRoute.otg;
+		hw.digIdx = secRoute.dig;
+		hw.strictColdStartHw = true;
+		hw.injectConcurrentIpReqBit = true;
+		hw.activeFramePeriodUs = 16667ULL; // 60 Hz
+		// Primary OTG0 / DIG0 / LINK0 live state
+		hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control] = 0x00010201u;
+		hw.regs[seg2 + rdna4hdmiauto::kSeg2DccgGateDisable3] = rdna4hdmiauto::dccg_gate_disable3_mask(0u);
+		hw.regs[seg1 + rdna4hdmiauto::kSeg1DccgGateDisable5] = 1u;
+		hw.regs[seg1 + rdna4modeset::kSeg1SymClkAClkEn + 0u] = 0x00000011u;
+		// Cold secondary OTG1 power-gated, unlit, clocks off
+		hw.regs[seg2 + rdna4hdmiauto::kSeg2Domain0PgStatus + secRoute.otg * 2u] = 0x80000000u;
+		hw.regs[seg2 + rdna4hdmiauto::kSeg2Domain0PgConfig + secRoute.otg * 2u] = (1u << 8);
+		hw.regs[seg2 + rdna4modeset::kSeg2DcIpReqCntl] = 0u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control + ob] = 0u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Vtg0Control + secRoute.otg] = 0u;
+		hw.regs[seg2 + rdna4modeset::kSeg2OptcInClkCtrl + odmB] = 0u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Otg0ClkCtrl + ob] = 0u;
+		hw.regs[seg2 + oppReg] = 0u;
+	};
+
+	// 1. Happy cold-start secondary 4K60 HDMI bringup alongside live primary OTG0.
+	{
+		FakeHdmiHw hw {};
+		seedPrimaryAndColdSecondary(hw);
+		const auto res = switch_hdmi_mode(hw.iface(), secRoute, t4k60, plan, coldPrior, avi,
+		                                  nullptr, /*verifyFrames=*/true, /*coldStart=*/true);
+		expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack &&
+		       res.activeTransport == HdmiTransport::HdmiTmds,
+		       "cold-start secondary HDMI succeeds on unlit power-gated OTG1");
+		expect(!hw.sawHazard && !hw.sawDisallowed, "cold-start HDMI respects allowlist and hazard guard");
+		expect(hw.raiseClockCalls == 1u && hw.raiseClocksBeforeAnyWrite &&
+		       hw.lastDispClkKhz >= 623700u && hw.lastDppClkKhz >= 611820u,
+		       "cold-start HDMI raises DISPCLK/DPPCLK before any MMIO write");
+		expect(((hw.regs[seg2 + rdna4hdmiauto::kSeg2Domain0PgStatus + secRoute.otg * 2u] >> 30) & 3u) == 0u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2DcIpReqCntl] == (1u << 4),
+		       "cold-start ungates DOMAIN1_PG and preserves concurrent DC_IP_REQUEST_CNTL bits via RMW");
+		expect((hw.regs[seg2 + rdna4modeset::kSeg2Vtg0Control + secRoute.otg] & (1u << 31)) != 0u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control + ob] & 0x10001u) == 0x10001u,
+		       "cold-start sets VTG_ENABLE bit 31 and enables OTG1 master state");
+		expect((hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeEnCntl + be] & 1u) == 1u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeClkCntl + be] & 0x10u) == 0x10u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeCntl + be] & 0x70000007u) ==
+		           ((secRoute.hpd << 28) | rdna4dpms::kDigModeHdmiTmds) &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeCntl + be] & (1u << (8u + secRoute.dig))) != 0u &&
+		       (hw.regs[seg1 + rdna4modeset::kSeg1SymClkAClkEn + secRoute.link] & 1u) == 1u,
+		       "cold-start enables DIG BE clocks/enable/mode/HPD/FE-route and SYMCLK link");
+		expect((hw.regs[seg2 + rdna4hdmiauto::kSeg2DccgGateDisable3] &
+		        rdna4hdmiauto::dccg_gate_disable3_mask(secRoute.otg)) ==
+		           rdna4hdmiauto::dccg_gate_disable3_mask(secRoute.otg) &&
+		       (hw.regs[seg1 + rdna4hdmiauto::kSeg1DccgGateDisable5] & (1u << secRoute.otg)) != 0u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2OptcInClkCtrl + odmB] & 7u) == 7u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0ClkCtrl + ob] & 0x103u) == 0x103u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2OptcDataSrcSel + odmB] == (0xFFF00000u | (secRoute.otg << 16)) &&
+		       (hw.regs[seg2 + oppReg] & 1u) == 1u,
+		       "cold-start enables DCCG3/5, OPTC/OTG clocks, OPTC_DATA_SOURCE_SELECT, and OPP pipe");
+		expect(hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control] == 0x00010201u &&
+		       (hw.regs[seg2 + rdna4hdmiauto::kSeg2DccgGateDisable3] &
+		        rdna4hdmiauto::dccg_gate_disable3_mask(0u)) == rdna4hdmiauto::dccg_gate_disable3_mask(0u) &&
+		       (hw.regs[seg1 + rdna4hdmiauto::kSeg1DccgGateDisable5] & 1u) == 1u &&
+		       hw.regs[seg1 + rdna4modeset::kSeg1SymClkAClkEn + 0u] == 0x00000011u,
+		       "cold-start secondary HDMI preserves primary OTG0/DCCG0/SYMCLK0 bits");
+	}
+
+	// 2. Cold-start rollback on OTG enable timeout disables PHY & secondary clocks without touching primary.
+	{
+		FakeHdmiHw hw {};
+		seedPrimaryAndColdSecondary(hw);
+		hw.failOtgEnable = true;
+		const auto res = switch_hdmi_mode(hw.iface(), secRoute, t4k60, plan, coldPrior, avi,
+		                                  nullptr, /*verifyFrames=*/true, /*coldStart=*/true);
+		expect(res.status == HdmiSwitchStatus::OtgEnableTimeout && res.rolledBack &&
+		       res.activeTransport == HdmiTransport::None,
+		       "cold-start OTG enable timeout rolls back to HdmiTransport::None");
+		// Last DMUB command must be TRANSMITTER_CONTROL DISABLE (phyId in byte 0, action=0 in byte 1), not ENABLE.
+		const bool lastIsXmitDisable = !hw.dmubCmds.empty() &&
+		                               hw.dmubCmds.back()[0] == rdna4dpms::kDmubHdrXmit &&
+		                               (hw.dmubCmds.back()[1] & 0xFFu) == secRoute.link &&
+		                               ((hw.dmubCmds.back()[1] >> 8) & 0xFFu) == rdna4dpms::kAtomXmitDisable;
+		expect(lastIsXmitDisable, "cold-start rollback submits DMUB transmitter DISABLE instead of re-enabling PHY");
+		expect(hw.scdc[kScdcTmdsConfig] == 0u, "cold-start rollback clears SCDC TMDS scrambling");
+		expect((hw.regs[seg2 + rdna4modeset::kSeg2Vtg0Control + secRoute.otg] & (1u << 31)) == 0u &&
+		       (hw.regs[seg2 + oppReg] & 1u) == 0u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0ClkCtrl + ob] & 3u) == 0u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2OptcInClkCtrl + odmB] & 3u) == 0u &&
+		       (hw.regs[seg2 + rdna4hdmiauto::kSeg2DccgGateDisable3] &
+		        rdna4hdmiauto::dccg_gate_disable3_mask(secRoute.otg)) == 0u &&
+		       (hw.regs[seg1 + rdna4hdmiauto::kSeg1DccgGateDisable5] & (1u << secRoute.otg)) == 0u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeEnCntl + be] & 1u) == 0u &&
+		       (hw.regs[seg1 + rdna4modeset::kSeg1SymClkAClkEn + secRoute.link] & 1u) == 0u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db] & 1u) == 0u,
+		       "cold-start rollback turns off secondary VTG/OPP/OTG/OPTC/DCCG/DIG-BE/SYMCLK/FIFO");
+		expect(hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control] == 0x00010201u &&
+		       hw.regs[seg2 + rdna4hdmiauto::kSeg2DccgGateDisable3] == rdna4hdmiauto::dccg_gate_disable3_mask(0u) &&
+		       hw.regs[seg1 + rdna4hdmiauto::kSeg1DccgGateDisable5] == 1u &&
+		       hw.regs[seg1 + rdna4modeset::kSeg1SymClkAClkEn + 0u] == 0x00000011u,
+		       "cold-start rollback preserves primary OTG0/DCCG0/SYMCLK0 intact");
+	}
+
+	// 3. Cold-start raiseClocks failure fails closed with zero MMIO writes.
+	{
+		FakeHdmiHw hw {};
+		seedPrimaryAndColdSecondary(hw);
+		hw.failRaiseClocks = true;
+		const auto res = switch_hdmi_mode(hw.iface(), secRoute, t4k60, plan, coldPrior, avi,
+		                                  nullptr, /*verifyFrames=*/true, /*coldStart=*/true);
+		expect(res.status == HdmiSwitchStatus::ClockDmubFailed && !res.rolledBack &&
+		       hw.writeCount == 0u && hw.dmubHeaders.empty(),
+		       "cold-start raiseClocks failure fails closed before touching MMIO or DMUB");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -734,6 +936,7 @@ int main() {
 	test_cta_infoframe_packers();
 	test_frl_training_state_machine();
 	test_runtime_refresh_switching_and_rollback();
+	test_cold_start_secondary_hdmi_and_rollback();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

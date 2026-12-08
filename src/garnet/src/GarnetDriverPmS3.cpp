@@ -181,11 +181,14 @@ void GarnetDriver::quiesceForEarlyShutdown() {
 
     quiesceThermalTelemetry();
     amdgpu::telemetry_v2_arm(false);
-    garnet_primary_fb_block_system_transitions(true);
 
     const bool mmioOk = (wakeRc == kIOReturnSuccess) && mmioAccessibleForShutdown();
     if (mmioOk) {
+        // Tear down secondary OTG1 + DET1 before blocking system transitions.
         rdna4dcn::autoSecondarySuspendForS3(this);
+    }
+    garnet_primary_fb_block_system_transitions(true);
+    if (mmioOk) {
         garnet_primary_fb_disarm_fams2_for_sleep(this);
         rdna4dcn::dmubHandoffSuspend();
     }
@@ -390,11 +393,12 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
     if (messageType == kIOMessageSystemWillSleep) {
         amdgpu::runpm_set_s3_inhibit(runPm, true);
         (void)amdgpu::runpm_ensure_awake(runPm);
+        // Tear down secondary OTG1 + DET1 before blocking system transitions.
+        rdna4dcn::autoSecondarySuspendForS3(this);
         garnet_primary_fb_block_system_transitions(true);
         garnet_primary_fb_drain_system_transitions();
         garnet_primary_fb_disarm_fams2_for_sleep(this);
         garnet_primary_fb_notify_sleep(this, true);
-        rdna4dcn::autoSecondarySuspendForS3(this);
         rdna4dcn::dmubHandoffSuspend();
         if (pmLock) IOLockLock(pmLock);
         (void)s3Machine.on_fb_power_off();

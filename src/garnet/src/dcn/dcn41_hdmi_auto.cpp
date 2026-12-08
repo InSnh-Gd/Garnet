@@ -671,11 +671,13 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		hRoute.ddcLine = route.ddcLine;
 		hRoute.pllIdx = route.pll;
 
+		// Cold-start secondary HDMI: prior link was never active, so prior.pixelClockKhz=0
+		// ensures rollback disables clocks/PHY instead of re-enabling an inactive link.
 		rdna4hdmi::HdmiPriorLink prior {};
-		prior.transport = mode.isHdmiMode ? rdna4hdmi::HdmiTransport::HdmiTmds : rdna4hdmi::HdmiTransport::DviTmds;
-		prior.pixelClockKhz = mode.pixelClockKhz;
-		prior.bpc = mode.bpc;
-		prior.scdcPresent = mode.caps.scdcPresent;
+		prior.transport = rdna4hdmi::HdmiTransport::None;
+		prior.pixelClockKhz = 0u;
+		prior.bpc = 8u;
+		prior.scdcPresent = mode.caps.scdcPresent && scdc.readable;
 
 		rdna4hdmi::AviInfoParams avi {};
 		avi.encoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
@@ -683,7 +685,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		avi.quantRange = rdna4hdmi::HdmiQuantRange::Full;
 
 		const rdna4hdmi::HdmiSwitchResult sw =
-		    switchHdmiRefreshRate(owner, hRoute, mode.timing, hdmiPlan, prior, avi, nullptr);
+		    switchHdmiRefreshRate(owner, hRoute, mode.timing, hdmiPlan, prior, avi, nullptr, /*coldStart=*/true);
 		if (sw.status != rdna4hdmi::HdmiSwitchStatus::Ok) {
 			disable_secondary_otg_hw(owner, secPipe->otg, primaryOtg);
 			rollback_secondary_det_hw(owner, secPipe->hubp);
@@ -842,6 +844,12 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 
 		for (uint32_t idx = 0u; idx < routeCount; ++idx) {
 			if (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) break;
+			{
+				IOLockLock(gAutoLock);
+				const bool s3Susp = gAutoSmInited && gAutoSm.s3Suspended;
+				IOLockUnlock(gAutoLock);
+				if (s3Susp) break;
+			}
 			const auto &cand = routes[idx];
 			if (rdna4hdmiauto::route_conflicts_primary(cand, primaryOtg, priDig, priLink, priHpd)) {
 				lastFail = rdna4hdmiauto::Reason::PrimaryCollision;
@@ -857,6 +865,7 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 				ensure_sm_inited_locked();
 				entered = gAutoSm.begin_boot_probe(/*primaryReady=*/true, /*hpdHigh=*/true);
 				if (entered) {
+					gAutoSm.set_probing_hpd(cand.hpd);
 					probeGen = gAutoSm.probeGen;
 					probeStarted = true;
 				}
@@ -866,6 +875,12 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 					break;
 				}
 				publish_sm_properties(owner);
+			} else {
+				IOLockLock(gAutoLock);
+				if (gAutoSm.can_commit_probe(probeGen)) {
+					gAutoSm.set_probing_hpd(cand.hpd);
+				}
+				IOLockUnlock(gAutoLock);
 			}
 
 			// 1. Read EDID + sink capabilities over AUX (DP) or DDC/SCDC (HDMI).
@@ -1114,22 +1129,16 @@ void check_active_secondary_dp_link(GarnetDriver *owner) {
 	if (!activeDp || activeLanes == 0u || activeLanes > 4u || bind(owner) != 0u) return;
 
 	uint8_t laneSt[3] {};
-	bool readOk = false;
+	rdna4hdmiauto::SecondaryDpLinkCheck linkChk = rdna4hdmiauto::SecondaryDpLinkCheck::AuxError;
 	{
 		rdna4_display_fast_txn fastTxn(false);
 		if (!fastTxn.ok) return;
 		SecDpHwCookie ck { owner, rdna4hdmiauto::active_output_for_route(activeRt, false), nullptr, 0u, 0u };
 		const rdna4aux::Io auxIo = make_sec_aux_io(&ck);
-		readOk = (rdna4aux::dpcdRead(auxIo, activeRt.auxLine, activeRt.hpd, 0x0202u, laneSt, 3u) == rdna4aux::kOk);
+		linkChk = rdna4hdmiauto::probe_secondary_dp_link_status(
+		    auxIo, activeRt.auxLine, activeRt.hpd, activeLanes, laneSt);
 	}
-	if (!readOk) return;
-
-	bool linkOk = (laneSt[2] & 0x01u) != 0u; // INTERLANE_ALIGN_DONE
-	for (uint8_t l = 0u; l < activeLanes && linkOk; ++l) {
-		const uint8_t nib = static_cast<uint8_t>((laneSt[l >> 1u] >> ((l & 1u) * 4u)) & 0x0Fu);
-		if ((nib & 0x07u) != 0x07u) linkOk = false; // CR_DONE | EQ_DONE | SYMBOL_LOCKED
-	}
-	if (linkOk) return;
+	if (linkChk != rdna4hdmiauto::SecondaryDpLinkCheck::LinkLost) return;
 
 	RDNA4LOG("dual-display: DP secondary IRQ_HPD link loss detected on AUX%u (dpcd=%#02x/%#02x/%#02x); recovering",
 	         activeRt.auxLine, laneSt[0], laneSt[1], laneSt[2]);
@@ -1285,7 +1294,20 @@ void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh, bool 
 	// Never react to primary display's HPD pin.
 	const uint32_t primaryOtg = garnet_primary_fb_active_otg();
 	rdna4aux::ActiveOutput priOut {};
-	if (read_primary_output_ro(primaryOtg, &priOut) && priOut.hpd == hpd) return;
+	const bool priFound = read_primary_output_ro(primaryOtg, &priOut);
+	const uint32_t priHpd = priFound ? priOut.hpd : 0xFFu;
+	if (priFound && priHpd == hpd) return;
+
+	bool otherNonPrimaryHigh = false;
+	if (!senseHigh) {
+		for (uint32_t p = 0u; p < rdna4hpd::kMaxHpdPins; ++p) {
+			if (p == priHpd || p == hpd) continue;
+			if (rdna4hpd::hpd_sense_connected(read_hpd_sense_ro(p))) {
+				otherNonPrimaryHigh = true;
+				break;
+			}
+		}
+	}
 
 	// Runs inside GPU IH workloop callback: only update gAutoSm under leaf gAutoLock
 	// and schedule the serialized async worker (never sleep or take fFbLock/SmuSeq/lease).
@@ -1294,7 +1316,8 @@ void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh, bool 
 
 	IOLockLock(gAutoLock);
 	ensure_sm_inited_locked();
-	const rdna4hdmiauto::HpdAction act = gAutoSm.on_hpd_event(senseHigh, nowMs, isShortPulse);
+	const rdna4hdmiauto::HpdAction act =
+	    gAutoSm.on_hpd_event_for_pin(hpd, senseHigh, nowMs, isShortPulse, otherNonPrimaryHigh);
 	if (act == rdna4hdmiauto::HpdAction::Teardown) {
 		strlcpy(gAutoModeStr, "none", sizeof(gAutoModeStr));
 		gAutoReprobePending = false;
@@ -1308,8 +1331,8 @@ void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh, bool 
 		gAutoCheckLinkPending = true;
 		spawn = claim_worker_spawn_locked();
 	} else if (!senseHigh) {
-		gAutoReprobePending = false;
-		gAutoCheckLinkPending = false;
+		if (!gAutoSm.reprobePending) gAutoReprobePending = false;
+		if (gAutoSm.state != rdna4hdmiauto::DualDisplayState::Active) gAutoCheckLinkPending = false;
 	}
 	IOLockUnlock(gAutoLock);
 
@@ -1330,6 +1353,17 @@ void autoSecondarySuspendForS3(GarnetDriver *owner) {
 		gAutoCheckLinkPending = false;
 		(void)gAutoSm.on_s3_suspend();
 		IOLockUnlock(gAutoLock);
+
+		// Drain any in-flight auto_worker_main iteration before tearing down secondary
+		// hardware or letting performS3Suspend touch DCN/SMU.
+		constexpr uint32_t kS3WorkerDrainMaxMs = 2000u;
+		for (uint32_t waitedMs = 0u; waitedMs < kS3WorkerDrainMaxMs; ++waitedMs) {
+			IOLockLock(gAutoLock);
+			const bool running = gAutoWorkerRunning;
+			IOLockUnlock(gAutoLock);
+			if (!running) break;
+			IOSleep(1);
+		}
 	}
 	teardown_active_secondary(owner, /*refreshPipes=*/false);
 	if (owner) publish_sm_properties(owner);

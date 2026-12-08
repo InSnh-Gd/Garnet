@@ -442,24 +442,28 @@ inline bool ensure_pipe_power_domain_on(const PlaneHw &hw, uint32_t pipe) {
 	if (((st0 >> 30) & 3u) == 0u) return true; // already powered on
 
 	const uint32_t ipReq = safe_rd(hw, 2u, kSeg2DcIpReqCntl);
-	if (ipReq != 0xFFFFFFFFu && (ipReq & 1u) == 0u) {
+	const bool toggledIpReq = (ipReq != 0xFFFFFFFFu && (ipReq & 1u) == 0u);
+	if (toggledIpReq) {
 		(void)safe_wr(hw, 2u, kSeg2DcIpReqCntl, ipReq | 1u);
 	}
 	const uint32_t cfg = safe_rd(hw, 2u, pgCfgReg);
-	if (cfg == 0xFFFFFFFFu || !safe_wr(hw, 2u, pgCfgReg, (cfg & ~(1u << 8)) | 1u)) {
-		return false;
-	}
 	bool on = false;
-	for (uint32_t i = 0u; i < kPollMaxIters; ++i) {
-		const uint32_t st = safe_rd(hw, 2u, pgStatReg);
-		if (st != 0xFFFFFFFFu && ((st >> 30) & 3u) == 0u) {
-			on = true;
-			break;
+	if (cfg != 0xFFFFFFFFu && safe_wr(hw, 2u, pgCfgReg, (cfg & ~(1u << 8)) | 1u)) {
+		for (uint32_t i = 0u; i < kPollMaxIters; ++i) {
+			const uint32_t st = safe_rd(hw, 2u, pgStatReg);
+			if (st != 0xFFFFFFFFu && ((st >> 30) & 3u) == 0u) {
+				on = true;
+				break;
+			}
+			if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 		}
-		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	}
-	if (ipReq != 0xFFFFFFFFu && (ipReq & 1u) == 0u) {
-		(void)safe_wr(hw, 2u, kSeg2DcIpReqCntl, ipReq & ~1u);
+	if (toggledIpReq) {
+		// Restore bit 0 via RMW so concurrent power-domain bits are never clobbered.
+		const uint32_t curIpReq = safe_rd(hw, 2u, kSeg2DcIpReqCntl);
+		if (curIpReq != 0xFFFFFFFFu) {
+			(void)safe_wr(hw, 2u, kSeg2DcIpReqCntl, curIpReq & ~1u);
+		}
 	}
 	return on;
 }

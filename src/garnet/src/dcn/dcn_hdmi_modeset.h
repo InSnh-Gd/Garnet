@@ -26,14 +26,15 @@ rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming
                                             uint16_t dscBppX16 = 0u,
                                             bool allowSdrBpcFallback = false);
 
-// Execute a runtime HDMI refresh-rate / transport switch on bound DCN 4.01 hardware
-// under a display transaction, with automatic rollback on FRL training or timing failure.
+// Execute a runtime HDMI refresh-rate / transport switch (or cold-start secondary bringup
+// when coldStart=true) on bound DCN 4.01 hardware, with automatic rollback on failure.
 rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *owner,
                                                   const rdna4hdmi::HdmiRoute &route,
                                                   const rdna4edidmodes::DetailedTiming &target,
                                                   const rdna4hdmi::HdmiModePlan &plan,
                                                   const rdna4hdmi::HdmiPriorLink &prior,
                                                   const rdna4hdmi::AviInfoParams &avi,
-                                                  const rdna4modeset::HdrMeta *hdrMeta = nullptr);
+                                                  const rdna4modeset::HdrMeta *hdrMeta = nullptr,
+                                                  bool coldStart = false);
 
 } // namespace rdna4dcn
