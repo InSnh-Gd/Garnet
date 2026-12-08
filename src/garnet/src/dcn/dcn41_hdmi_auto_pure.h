@@ -1029,7 +1029,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 				}
 			}
 			if (toggledIpReq) {
-				(void)hw.wrSeg(hw.cookie, 2u, kSeg2DcIpReqCntl, ipReq & ~1u);
+				(void)rmw(2u, kSeg2DcIpReqCntl, 1u, 0u);
 			}
 			if (!domainOn) {
 				return failCleanup(SecondaryDpFailStage::PowerDomainUngate);

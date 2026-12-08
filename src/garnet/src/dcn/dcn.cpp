@@ -8,6 +8,7 @@
 #include "dcn_multihead.h"
 #include "dcn41_regs.h"
 
+#include <kern/thread_call.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -522,6 +523,8 @@ static IOLock *ensure_dcn_bind_lock() {
     return lk;
 }
 
+static void healed_hpd_quiesce_and_free();
+
 void detach(GarnetDriver *owner) {
     if (!owner) return;
     const uint32_t gpuIdx = dcn_gpu_slot(owner);
@@ -541,6 +544,9 @@ void detach(GarnetDriver *owner) {
     gLrInstances[gpuIdx] = rdna4lr_ro{};
     (void)garnet_registry_attach_dcn(gpuIdx, nullptr);
     if (lk) IOLockUnlock(lk);
+    if (gpuIdx == 0u) {
+        healed_hpd_quiesce_and_free();
+    }
 }
 
 static uint32_t arm_display_locked(GarnetDriver *owner);
@@ -1156,11 +1162,111 @@ uint32_t healLatchedVupdateBeforeRelease(HealedHpdBatch *hpdOut) {
     return recovered;
 }
 
-void dispatchHealedHpdEvents(const HealedHpdBatch &batch) {
-    for (uint32_t i = 0u; i < batch.count && i < 4u; ++i) {
-        const HealedHpdEvent &ev = batch.events[i];
-        garnet_primary_fb_notify_hpd(ev.pin, ev.isShortPulse, ev.senseHigh);
+namespace {
+
+IOLock           *gHealedHpdLock       { nullptr };
+thread_call_t     gHealedHpdCall       { nullptr };
+uint32_t          gHealedHpdMask       { 0u };
+bool              gHealedHpdScheduled  { false };
+volatile uint32_t gHealedHpdStopping   { 0u };
+int               gHealedHpdDrainEvent { 0 };
+
+IOLock *ensure_healed_hpd_lock() {
+    IOLock *lk = __atomic_load_n(&gHealedHpdLock, __ATOMIC_ACQUIRE);
+    if (lk) return lk;
+    IOLock *created = IOLockAlloc();
+    if (!created) return nullptr;
+    if (!OSCompareAndSwapPtr(nullptr, created, &gHealedHpdLock)) {
+        IOLockFree(created);
     }
+    return __atomic_load_n(&gHealedHpdLock, __ATOMIC_ACQUIRE);
+}
+
+// Asynchronous dispatch so healed HPD events never call hpdTimer->setTimeoutMS()
+// (which acquires fWorkLoop gate) while a caller of displayGateEnd() or
+// primaryHpdRecoverAckAll() holds fFbLock.
+void healed_hpd_dispatch_cb(thread_call_param_t, thread_call_param_t) {
+    IOLock *lk = __atomic_load_n(&gHealedHpdLock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    for (;;) {
+        IOLockLock(lk);
+        if (__atomic_load_n(&gHealedHpdStopping, __ATOMIC_SEQ_CST) != 0u ||
+            gHealedHpdMask == 0u) {
+            gHealedHpdScheduled = false;
+            IOLockWakeup(lk, &gHealedHpdDrainEvent, false);
+            IOLockUnlock(lk);
+            return;
+        }
+        const uint32_t mask = gHealedHpdMask;
+        gHealedHpdMask = 0u;
+        IOLockUnlock(lk);
+
+        for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+            bool isShort = false;
+            bool senseHigh = false;
+            bool sawLow = false;
+            if (!rdna4hpd::decode_healed_hpd_slot(mask, p, &isShort, &senseHigh, &sawLow)) {
+                continue;
+            }
+            if (sawLow && senseHigh) {
+                garnet_primary_fb_notify_hpd(p, false, false);
+            }
+            garnet_primary_fb_notify_hpd(p, isShort, senseHigh);
+        }
+    }
+}
+
+} // namespace
+
+static void healed_hpd_quiesce_and_free() {
+    __atomic_store_n(&gHealedHpdStopping, 1u, __ATOMIC_SEQ_CST);
+    IOLock *lk = __atomic_load_n(&gHealedHpdLock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    IOLockLock(lk);
+    gHealedHpdMask = 0u;
+    while (gHealedHpdScheduled) {
+        if (gHealedHpdCall && thread_call_cancel(gHealedHpdCall)) {
+            gHealedHpdScheduled = false;
+            break;
+        }
+        (void)IOLockSleep(lk, &gHealedHpdDrainEvent, THREAD_UNINT);
+    }
+    thread_call_t call = gHealedHpdCall;
+    gHealedHpdCall = nullptr;
+    IOLockUnlock(lk);
+    if (call) {
+        (void)thread_call_free(call);
+    }
+}
+
+void dispatchHealedHpdEvents(const HealedHpdBatch &batch) {
+    if (batch.count == 0u || __atomic_load_n(&gHealedHpdStopping, __ATOMIC_ACQUIRE) != 0u) return;
+    IOLock *lk = ensure_healed_hpd_lock();
+    if (!lk) return;
+
+    IOLockLock(lk);
+    if (__atomic_load_n(&gHealedHpdStopping, __ATOMIC_SEQ_CST) != 0u) {
+        IOLockUnlock(lk);
+        return;
+    }
+    if (!gHealedHpdCall) {
+        gHealedHpdCall = thread_call_allocate(&healed_hpd_dispatch_cb, nullptr);
+    }
+    if (!gHealedHpdCall) {
+        IOLockUnlock(lk);
+        return;
+    }
+    uint32_t merged = gHealedHpdMask;
+    for (uint32_t i = 0u; i < batch.count && i < DCN41_NUM_HPD; ++i) {
+        const HealedHpdEvent &ev = batch.events[i];
+        merged = rdna4hpd::coalesce_healed_hpd_word(merged, ev.pin, ev.isShortPulse, ev.senseHigh);
+    }
+    gHealedHpdMask = merged;
+    if (gHealedHpdMask != 0u && !gHealedHpdScheduled) {
+        gHealedHpdScheduled = true;
+        (void)thread_call_enter(gHealedHpdCall);
+    }
+    IOLockUnlock(lk);
 }
 
 void primaryVblRecoverAckIfNeeded(uint32_t otg) {
@@ -1254,6 +1360,7 @@ bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable) {
                 return false;
             }
             __atomic_store_n(&gDcn.hpdAckRecoveryNeeded, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&gHealedHpdStopping, 0u, __ATOMIC_RELEASE);
             gDcn.primaryHpdPin = static_cast<uint8_t>(hpd);
             __atomic_store_n(&gDcn.primaryHpdMask, armedMask, __ATOMIC_RELEASE);
             __atomic_store_n(&gDcn.primaryHpdEnabled, true, __ATOMIC_RELEASE);
@@ -1346,6 +1453,7 @@ void primaryHpdRecoverAckAll() {
 }
 
 void primaryHpdShutdown() {
+    healed_hpd_quiesce_and_free();
     if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return;
     for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
         (void)primaryHpdIrqSet(nullptr, p, false);

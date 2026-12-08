@@ -677,6 +677,46 @@ void test_offline_to_online_gamma_reset_edge() {
 	       "unplug does not reprogram the disconnected pipe");
 }
 
+void test_healed_hpd_coalescing() {
+	using namespace rdna4hpd;
+
+	// Single short pulse on pin 1 preserves short-pulse flag and senseHigh.
+	uint32_t w = coalesce_healed_hpd_word(0u, 1u, /*isShortPulse=*/true, /*senseHigh=*/true);
+	bool isShort = false, sense = false, sawLow = false;
+	expect(!decode_healed_hpd_slot(w, 0u, &isShort, &sense, &sawLow), "unmodified pin 0 stays empty");
+	expect(decode_healed_hpd_slot(w, 1u, &isShort, &sense, &sawLow) &&
+	       isShort && sense && !sawLow,
+	       "single short pulse decodes as short pulse with senseHigh");
+
+	// Short pulse followed by long pulse upgrades to long pulse (long takes precedence).
+	w = coalesce_healed_hpd_word(w, 1u, /*isShortPulse=*/false, /*senseHigh=*/true);
+	expect(decode_healed_hpd_slot(w, 1u, &isShort, &sense, &sawLow) &&
+	       !isShort && sense && !sawLow,
+	       "short + long coalescing preserves long-pulse precedence");
+
+	// Long pulse followed by short pulse NEVER downgrades back to short pulse.
+	w = coalesce_healed_hpd_word(w, 1u, /*isShortPulse=*/true, /*senseHigh=*/true);
+	expect(decode_healed_hpd_slot(w, 1u, &isShort, &sense, &sawLow) &&
+	       !isShort && sense && !sawLow,
+	       "long + short coalescing keeps long-pulse precedence");
+
+	// Rapid unplug + replug on pin 0 sets sawLow AND latest senseHigh=true with long-pulse precedence.
+	w = coalesce_healed_hpd_word(w, 0u, /*isShortPulse=*/false, /*senseHigh=*/false);
+	w = coalesce_healed_hpd_word(w, 0u, /*isShortPulse=*/true, /*senseHigh=*/true);
+	expect(decode_healed_hpd_slot(w, 0u, &isShort, &sense, &sawLow) &&
+	       !isShort && sense && sawLow,
+	       "coalesced unplug + replug preserves sawLow and upgrades to long-pulse reconnect");
+	// Pin 1 stayed completely untouched while pin 0 coalesced.
+	expect(decode_healed_hpd_slot(w, 1u, &isShort, &sense, &sawLow) && !isShort && sense && !sawLow,
+	       "per-pin coalescing isolates independent HPD pins");
+
+	// Out-of-range pins are safely ignored.
+	const uint32_t beforeBad = w;
+	expect(coalesce_healed_hpd_word(w, kMaxHpdPins, false, true) == beforeBad &&
+	       !decode_healed_hpd_slot(w, kMaxHpdPins, &isShort, &sense, &sawLow),
+	       "out-of-range HPD pin is ignored safely");
+}
+
 }  // namespace
 
 int main() {
@@ -690,6 +730,7 @@ int main() {
 	test_hpd_interrupt_dest_routing();
 	test_watchdog_tick_and_linkloss_d0();
 	test_offline_to_online_gamma_reset_edge();
+	test_healed_hpd_coalescing();
 	std::printf("dcn41_hpd_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }
