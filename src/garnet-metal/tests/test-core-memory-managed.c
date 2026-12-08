@@ -1066,6 +1066,16 @@ static void test_managed_and_host_cached_fullbar_oom_fallback(void) {
         gm_managed_buf_destroy(&mgr, &mb, 0ull);
         gm_memory_pool_reap(&pool, 0ull, mv.mock_clock_ns + GM_POOL_IDLE_RELEASE_NS + 1ull);
         assert(atomic_load(&pool.vram_alloc_total) == vram_before);
+
+        /* Strict GARNET_SHARED_VRAM=0 (GM_SHARED_VRAM_FORCE_OFF) forbids Managed BAR0 fallback. */
+        dev.bar.shared_vram_mode = GM_SHARED_VRAM_FORCE_OFF;
+        mv.inject_oom_countdown = 1;
+        gm_managed_buf_t mb_off;
+        assert(gm_managed_buf_create(&mgr, len, false, NULL, &mb_off) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        assert(mgr.buf_count == 0u);
+        assert(mgr.vram_single_copy_fallbacks == 1ull);
+        dev.bar.shared_vram_mode = GM_SHARED_VRAM_AUTO;
+
         free(init_buf);
         gm_managed_mgr_destroy(&mgr);
         gm_memory_pool_destroy(&pool);

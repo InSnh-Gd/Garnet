@@ -622,8 +622,7 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
     uint64_t fast = atomic_load_explicit(&tex->_v4ResId, memory_order_acquire);
     if (fast) return fast;
 
-    uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.bindlessHeap,
-                                           atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
+    uint32_t slot = rdna4_v4_bindless_alloc_slot(&RDNA4R.bindlessHeap, "texture");
     if (slot == 0u || slot == UINT32_MAX) return 0ull;
 
     const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(NULL);

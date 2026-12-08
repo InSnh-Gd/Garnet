@@ -2467,7 +2467,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     }
     for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
     if (_iosHandoff) dispatch_group_leave(_iosHandoff);
-    rdna4_vram_pressure_tick(pser, rdna4_now(), NO);
+    rdna4_vram_pressure_tick(_gpuRetireUnresolved ? 0ull : pser, rdna4_now(), NO);
     dispatch_queue_t callbacks = _q ? _q->_completionQueue : nil;
     if (callbacks && compH.count) {
         pthread_mutex_lock(&_retireMu);

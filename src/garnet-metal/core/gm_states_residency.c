@@ -65,6 +65,38 @@ bool gm_sampler_key_valid(const gm_sampler_key_t *k) {
     return true;
 }
 
+bool gm_sampler_lod_clamp_is_noop(const gm_sampler_key_t *k, float lod_min, float lod_max) {
+    if (!k) return false;
+    if (isnan(lod_min) || isnan(lod_max)) return false;
+    /* Without mipmaps or with pixel coordinates, gm_sampler_acquire pins minLod/maxLod to 0. */
+    if (k->mip_filter == 0u || k->normalized_coords == 0u) return true;
+    if (lod_min < 0.0f || lod_max < lod_min) return false;
+    const float eff_req_max = (lod_max > 1000.0f) ? 1000.0f : lod_max;
+    const float eff_cur_max = (k->lod_max_clamp > 1000.0f) ? 1000.0f : k->lod_max_clamp;
+    return lod_min == k->lod_min_clamp && eff_req_max == eff_cur_max;
+}
+
+VkSamplerCreateInfo gm_sampler_fallback_ci(void) {
+    return (VkSamplerCreateInfo){
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_NEAREST,
+        .minFilter = VK_FILTER_NEAREST,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .mipLodBias = 0.0f,
+        .anisotropyEnable = VK_FALSE,
+        .maxAnisotropy = 1.0f,
+        .compareEnable = VK_FALSE,
+        .compareOp = VK_COMPARE_OP_NEVER,
+        .minLod = 0.0f,
+        .maxLod = 0.0f,
+        .borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        .unnormalizedCoordinates = VK_FALSE,
+    };
+}
+
 static bool gm_sampler_key_eq(const gm_sampler_key_t *a, const gm_sampler_key_t *b) {
     return a->min_filter == b->min_filter &&
            a->mag_filter == b->mag_filter &&

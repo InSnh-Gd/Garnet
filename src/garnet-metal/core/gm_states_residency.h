@@ -105,6 +105,8 @@ typedef struct {
 void     gm_sampler_mgr_init(gm_sampler_mgr_t *mgr, gm_vk_device_t *vkd, uint32_t max_budget);
 void     gm_sampler_mgr_destroy(gm_sampler_mgr_t *mgr);
 bool     gm_sampler_key_valid(const gm_sampler_key_t *k);
+bool     gm_sampler_lod_clamp_is_noop(const gm_sampler_key_t *k, float lod_min, float lod_max);
+VkSamplerCreateInfo gm_sampler_fallback_ci(void);
 VkResult gm_sampler_acquire(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k, VkSampler *out);
 VkResult gm_sampler_acquire_ci(gm_sampler_mgr_t *mgr, const VkSamplerCreateInfo *ci, VkSampler *out);
 void     gm_sampler_release(gm_sampler_mgr_t *mgr, VkSampler sampler);

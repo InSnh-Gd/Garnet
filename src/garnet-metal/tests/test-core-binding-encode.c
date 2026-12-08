@@ -12,6 +12,8 @@
 #include "core/gm_states_residency.h"
 
 #include <assert.h>
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -509,6 +511,122 @@ static void test_depth_stencil_access_queries(void) {
     assert(!gm_depth_stencil_writes_stencil(NULL));
 }
 
+typedef struct {
+    _Atomic uint64_t *completed;
+    uint64_t          poll_target;
+    uint64_t          wait_target;
+    uint32_t          poll_calls;
+    uint32_t          wait_calls;
+} mock_bindless_retry_ctx_t;
+
+static void mock_bindless_poll(void *ctx) {
+    mock_bindless_retry_ctx_t *rc = (mock_bindless_retry_ctx_t *)ctx;
+    assert(gm_lock_tls()->depth == 0u);
+    rc->poll_calls++;
+    if (rc->poll_target > atomic_load(rc->completed)) {
+        atomic_store(rc->completed, rc->poll_target);
+    }
+}
+
+static bool mock_bindless_wait(void *ctx, uint64_t serial, uint64_t timeout_ns) {
+    mock_bindless_retry_ctx_t *rc = (mock_bindless_retry_ctx_t *)ctx;
+    assert(gm_lock_tls()->depth == 0u);
+    assert(timeout_ns > 0ull);
+    rc->wait_calls++;
+    if (rc->wait_target >= serial) {
+        atomic_store(rc->completed, serial);
+        return true;
+    }
+    return false;
+}
+
+static void test_bindless_retry_lod_noop_and_slot0_fallback(void) {
+    /* 1. Bindless slot exhaustion recovery: poll_fn first, then bounded serial drain,
+     * and zero callback invocation when caller holds a ranked lock. */
+    gm_bindless_heap_t h;
+    assert(gm_bindless_heap_init(&h, 4u) == 0); /* usable slots: 1, 2, 3 */
+    _Atomic uint64_t sub = 5ull;
+    _Atomic uint64_t comp = 0ull;
+
+    uint32_t s1 = gm_bindless_heap_alloc(&h, 0ull);
+    uint32_t s2 = gm_bindless_heap_alloc(&h, 0ull);
+    uint32_t s3 = gm_bindless_heap_alloc(&h, 0ull);
+    assert(s1 >= 1u && s2 >= 1u && s3 >= 1u);
+    gm_bindless_heap_retire(&h, s1, 5ull);
+    gm_bindless_heap_retire(&h, s2, 5ull);
+    gm_bindless_heap_retire(&h, s3, 5ull);
+
+    /* Ranked lock held -> suppresses poll/wait callbacks and fails closed with 0. */
+    mock_bindless_retry_ctx_t rc = { .completed = &comp, .poll_target = 5ull, .wait_target = 5ull };
+    gm_mutex_t qmu;
+    gm_mutex_init(&qmu, GM_LOCK_RANK_QUEUE, "test_qmu");
+    gm_mutex_lock(&qmu);
+    assert(gm_bindless_heap_alloc_with_retry(&h, &sub, &comp, mock_bindless_poll,
+                                             mock_bindless_wait, &rc, UINT64_C(1000000000)) == 0u);
+    gm_mutex_unlock(&qmu);
+    gm_mutex_destroy(&qmu);
+    assert(rc.poll_calls == 0u && rc.wait_calls == 0u);
+
+    /* Unlocked: poll_fn advances completed_serial to 5 -> recovers slot without wait_fn. */
+    uint32_t recovered_poll = gm_bindless_heap_alloc_with_retry(
+        &h, &sub, &comp, mock_bindless_poll, mock_bindless_wait, &rc, UINT64_C(1000000000));
+    assert(recovered_poll >= 1u && recovered_poll != UINT32_MAX);
+    assert(rc.poll_calls == 1u && rc.wait_calls == 0u);
+
+    /* Exhaust again behind serial 8 where poll_fn cannot advance -> wait_fn drains and recovers. */
+    uint32_t s4 = gm_bindless_heap_alloc(&h, 5ull);
+    uint32_t s5 = gm_bindless_heap_alloc(&h, 5ull);
+    assert(s4 >= 1u && s5 >= 1u);
+    atomic_store(&sub, 8ull);
+    gm_bindless_heap_retire(&h, recovered_poll, 8ull);
+    gm_bindless_heap_retire(&h, s4, 8ull);
+    gm_bindless_heap_retire(&h, s5, 8ull);
+    rc.poll_target = 5ull;
+    rc.wait_target = 8ull;
+    uint32_t recovered_wait = gm_bindless_heap_alloc_with_retry(
+        &h, &sub, &comp, mock_bindless_poll, mock_bindless_wait, &rc, UINT64_C(1000000000));
+    assert(recovered_wait >= 1u && recovered_wait != UINT32_MAX);
+    assert(rc.wait_calls == 1u);
+    assert(atomic_load(&comp) == 8ull);
+    gm_bindless_heap_destroy(&h);
+
+    /* 2. Sampler LOD-clamp no-op short-circuit avoids transient sampler/slot churn. */
+    gm_sampler_key_t k = {
+        .min_filter = 1u, .mag_filter = 1u, .mip_filter = 0u,
+        .normalized_coords = 1u, .max_anisotropy = 1u,
+        .lod_min_clamp = 0.0f, .lod_max_clamp = FLT_MAX,
+    };
+    /* Not mipmapped -> any valid LOD clamp is a no-op. */
+    assert(gm_sampler_lod_clamp_is_noop(&k, 0.0f, 1000.0f));
+    assert(gm_sampler_lod_clamp_is_noop(&k, 2.0f, 6.0f));
+    /* Pixel coordinates (unnormalized) -> always a no-op even if mip_filter != 0. */
+    k.mip_filter = 2u;
+    k.normalized_coords = 0u;
+    assert(gm_sampler_lod_clamp_is_noop(&k, 0.0f, 1000.0f));
+    assert(gm_sampler_lod_clamp_is_noop(&k, 1.0f, 4.0f));
+    /* Mipmapped normalized: clamped max (1000.0f) matches FLT_MAX; tighter clamps do NOT short-circuit. */
+    k.normalized_coords = 1u;
+    assert(gm_sampler_lod_clamp_is_noop(&k, 0.0f, 1000.0f));
+    assert(gm_sampler_lod_clamp_is_noop(&k, 0.0f, FLT_MAX));
+    assert(gm_sampler_lod_clamp_is_noop(&k, 0.0f, 5000.0f));
+    assert(!gm_sampler_lod_clamp_is_noop(&k, 0.0f, 4.0f));
+    assert(!gm_sampler_lod_clamp_is_noop(&k, 1.0f, 1000.0f));
+    assert(!gm_sampler_lod_clamp_is_noop(&k, -1.0f, 1.0f));
+    assert(!gm_sampler_lod_clamp_is_noop(&k, 5.0f, 2.0f));
+    assert(!gm_sampler_lod_clamp_is_noop(&k, NAN, 1.0f));
+
+    /* 3. Set-1 slot 0 safe fallback sampler descriptor contract. */
+    VkSamplerCreateInfo fb = gm_sampler_fallback_ci();
+    assert(fb.sType == VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+    assert(fb.magFilter == VK_FILTER_NEAREST && fb.minFilter == VK_FILTER_NEAREST);
+    assert(fb.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST);
+    assert(fb.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    assert(fb.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    assert(fb.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    assert(fb.unnormalizedCoordinates == VK_FALSE);
+    assert(fb.minLod == 0.0f && fb.maxLod == 0.0f);
+}
+
 int main(void) {
     test_bindless_fence_gated_recycling();
     test_draw_cache_backing_gen_and_continuation();
@@ -516,6 +634,7 @@ int main(void) {
     test_residency_o1_buffer_only_fast_path();
     test_v021_unaligned_fill_and_constexpr_sampler_mgr();
     test_depth_stencil_access_queries();
+    test_bindless_retry_lod_noop_and_slot0_fallback();
     printf("PASS test-core-binding-encode\n");
     return 0;
 }

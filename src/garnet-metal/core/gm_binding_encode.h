@@ -143,9 +143,19 @@ bool gm_res_track_add(gm_res_track_list_t *l, uintptr_t id);
 bool gm_res_track_contains(const gm_res_track_list_t *l, uintptr_t id);
 
 /* Fence-gated Set-1 bindless slot allocator (zero Set-1 UAF before GPU completion). */
+typedef void (*gm_bindless_poll_fn)(void *ctx);
+typedef bool (*gm_bindless_wait_serial_fn)(void *ctx, uint64_t serial, uint64_t timeout_ns);
+
 int      gm_bindless_heap_init(gm_bindless_heap_t *h, uint32_t capacity);
 void     gm_bindless_heap_destroy(gm_bindless_heap_t *h);
 GM_HOT uint32_t gm_bindless_heap_alloc(gm_bindless_heap_t *h, uint64_t completed_serial);
+uint32_t gm_bindless_heap_alloc_with_retry(gm_bindless_heap_t *h,
+                                           _Atomic uint64_t *submitted_serial,
+                                           _Atomic uint64_t *completed_serial,
+                                           gm_bindless_poll_fn poll_fn,
+                                           gm_bindless_wait_serial_fn wait_fn,
+                                           void *ctx,
+                                           uint64_t wait_timeout_ns);
 void     gm_bindless_heap_retire(gm_bindless_heap_t *h, uint32_t slot, uint64_t retire_serial);
 uint32_t gm_bindless_heap_reap(gm_bindless_heap_t *h, uint64_t completed_serial);
 

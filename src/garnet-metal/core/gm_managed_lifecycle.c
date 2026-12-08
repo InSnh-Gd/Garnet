@@ -248,6 +248,7 @@ VkResult gm_managed_buf_create(gm_managed_mgr_t *mgr,
                                         &out->shadow_buf, &out->shadow_mem, &out->shadow_va);
     if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
         mgr->vkd->bar.full_bar &&
+        mgr->vkd->bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF &&
         mgr->vram_primary_mt >= 0 &&
         mgr->vram_primary_mt != mgr->gtt_mt &&
         (uint32_t)mgr->vram_primary_mt < mgr->vkd->mem_props.memoryTypeCount) {

@@ -25,8 +25,40 @@ static _Atomic uintptr_t     g_bindlessSetFast = 0u;
 static rdna4x_v4_heap_caps_t g_bindlessCaps;
 static gm_bindless_heap_t    g_levelRunHeap;
 static RDNA4Buffer          *g_storageFormats;
+static VkSampler             g_fallbackSampler = VK_NULL_HANDLE;
 static BOOL                  g_levelRunReady = NO;
 static pthread_mutex_t       g_bindMu = PTHREAD_MUTEX_INITIALIZER;
+
+static void gm_bindless_poll_azero_cb(void *ctx) {
+    (void)ctx;
+    rdna4_mem_zero_poll();
+}
+
+static bool gm_bindless_wait_serial_cb(void *ctx, uint64_t serial, uint64_t timeout_ns) {
+    (void)ctx;
+    return rdna4_fence_wait_serial(serial, timeout_ns) ? true : false;
+}
+
+GARNET_INTERNAL uint32_t rdna4_v4_bindless_alloc_slot(gm_bindless_heap_t *heap, const char *kind) {
+    if (!heap) return 0u;
+    uint32_t slot = gm_bindless_heap_alloc_with_retry(
+        heap,
+        &RDNA4P.core.submitted_serial,
+        &RDNA4P.core.completed_serial,
+        gm_bindless_poll_azero_cb,
+        gm_bindless_wait_serial_cb,
+        NULL,
+        UINT64_C(2000000000));
+    if (slot == 0u) {
+        RDNA4LOG_WARN("rdna4_v4_bindless_alloc_slot(%s) exhausted: cap=%u nret=%zu sub=%llu comp=%llu",
+                      kind ? kind : "unknown",
+                      heap->alloc.cap,
+                      heap->nretired,
+                      (unsigned long long)atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_relaxed),
+                      (unsigned long long)atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_relaxed));
+    }
+    return slot;
+}
 
 /* Holder class for per-stage ABI v4 binding plans; pipeline layouts remain owned by the PSO. */
 @implementation RDNA4ResourceBindings
@@ -279,6 +311,35 @@ static void gm_ensure_bindless_locked(void) {
         .dstBinding = GM_A8_FORMAT_BINDING, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
         .descriptorCount = 1, .pBufferInfo = &info};
     vk->update_descriptor_sets(RDNA4R.dev, 1, &write, 0, NULL);
+    /* Populate Set-1 slot 0 with a valid CLAMP_TO_EDGE/NEAREST/normalized sampler so any
+     * fallback to slot 0 never reads an uninitialized all-zero REPEAT sampler descriptor. */
+    if (g_bindlessCaps.samplers_per_array > 0u && vk->create_sampler) {
+        if (g_fallbackSampler == VK_NULL_HANDLE) {
+            VkSamplerCreateInfo fbSci = gm_sampler_fallback_ci();
+            (void)vk->create_sampler(RDNA4R.dev, &fbSci, NULL, &g_fallbackSampler);
+        }
+        if (g_fallbackSampler != VK_NULL_HANDLE) {
+            VkDescriptorImageInfo fbInfo = { .sampler = g_fallbackSampler };
+            const uint32_t fbBnds[3] = {
+                RDNA4X_V4_HEAP_BINDING_SAMPLERS_PLAIN,
+                RDNA4X_V4_HEAP_BINDING_SAMPLERS_COMPARE,
+                RDNA4X_V4_HEAP_BINDING_SAMPLERS_INTEGER,
+            };
+            VkWriteDescriptorSet fbWrites[3];
+            for (uint32_t i = 0u; i < 3u; ++i) {
+                fbWrites[i] = (VkWriteDescriptorSet){
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = g_bindlessSet,
+                    .dstBinding = fbBnds[i],
+                    .dstArrayElement = 0u,
+                    .descriptorCount = 1u,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+                    .pImageInfo = &fbInfo,
+                };
+            }
+            vk->update_descriptor_sets(RDNA4R.dev, 3u, fbWrites, 0u, NULL);
+        }
+    }
     if (!g_levelRunReady && g_bindlessCaps.level_run_count > 0u) {
         if (gm_bindless_heap_init(&g_levelRunHeap, g_bindlessCaps.level_run_count + 1u) == 0) {
             g_levelRunReady = YES;
@@ -769,7 +830,6 @@ GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout_ex(const rdna4x_v4_bind_pla
             constexprIdx[i] = 0u;
         }
         if (plan->nconstexpr > 0u && vk->create_sampler) {
-            uint64_t doneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
             for (uint32_t i = 0u; i < plan->nconstexpr && i < RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS; ++i) {
                 const rdna4x_v4_constexpr_sampler_t *cs = &plan->constexpr_samplers[i];
                 VkSamplerReductionModeCreateInfo red = { 0 };
@@ -777,7 +837,7 @@ GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout_ex(const rdna4x_v4_bind_pla
                 VkSampler samp = VK_NULL_HANDLE;
                 if (gm_sampler_acquire_ci(&RDNA4R.samplerMgr, &sci, &samp) != VK_SUCCESS || samp == VK_NULL_HANDLE)
                     continue;
-                uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.samplerBindlessHeap, doneSer);
+                uint32_t slot = rdna4_v4_bindless_alloc_slot(&RDNA4R.samplerBindlessHeap, "constexpr-sampler");
                 if (slot == 0u || slot == UINT32_MAX) {
                     gm_sampler_release(&RDNA4R.samplerMgr, samp);
                     continue;

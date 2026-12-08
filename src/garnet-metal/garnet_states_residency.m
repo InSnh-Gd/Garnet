@@ -102,8 +102,7 @@ GARNET_INTERNAL uint64_t rdna4_v4_register_sampler_state(RDNA4SamplerState *smp,
     uint64_t fast = __atomic_load_n(&smp->_v4ResId, __ATOMIC_ACQUIRE);
     if (fast) return fast;
 
-    uint32_t slot = gm_bindless_heap_alloc(&RDNA4R.samplerBindlessHeap,
-                                           atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire));
+    uint32_t slot = rdna4_v4_bindless_alloc_slot(&RDNA4R.samplerBindlessHeap, "sampler");
     if (slot == 0u || slot == UINT32_MAX) return 0ull;
 
     uint32_t word = gm_sampler_v4_word(&smp->_key);
@@ -298,7 +297,7 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 }
 
 - (RDNA4SamplerState *)rdna4BindingWithLODMinClamp:(float)a lodMaxClamp:(float)b error:(NSError **)err {
-    if (a == _key.lod_min_clamp && b == _key.lod_max_clamp) return self;
+    if (gm_sampler_lod_clamp_is_noop(&_key, a, b)) return self;
     RDNA4SamplerState *v = [[RDNA4SamplerState alloc] init];
     if (!v) {
         if (err) *err = rdna4_err(70, @"out of memory allocating sampler LOD variant");

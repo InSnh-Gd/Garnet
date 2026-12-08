@@ -265,6 +265,44 @@ uint32_t gm_bindless_heap_alloc(gm_bindless_heap_t *h, uint64_t completed_serial
     return slot;
 }
 
+uint32_t gm_bindless_heap_alloc_with_retry(gm_bindless_heap_t *h,
+                                           _Atomic uint64_t *submitted_serial,
+                                           _Atomic uint64_t *completed_serial,
+                                           gm_bindless_poll_fn poll_fn,
+                                           gm_bindless_wait_serial_fn wait_fn,
+                                           void *ctx,
+                                           uint64_t wait_timeout_ns) {
+    if (!h) return 0u;
+    uint64_t done = completed_serial
+        ? atomic_load_explicit(completed_serial, memory_order_acquire) : 0ull;
+    uint32_t slot = gm_bindless_heap_alloc(h, done);
+    if (slot != 0u && slot != UINT32_MAX) return slot;
+
+    /* Never invoke poll/wait callbacks while caller holds any ranked gm_mutex_t. */
+    if (gm_lock_tls()->depth != 0u) return 0u;
+
+    if (poll_fn) {
+        poll_fn(ctx);
+        done = completed_serial
+            ? atomic_load_explicit(completed_serial, memory_order_acquire) : 0ull;
+        slot = gm_bindless_heap_alloc(h, done);
+        if (slot != 0u && slot != UINT32_MAX) return slot;
+    }
+
+    if (wait_fn && submitted_serial && completed_serial) {
+        uint64_t sub = atomic_load_explicit(submitted_serial, memory_order_acquire);
+        done = atomic_load_explicit(completed_serial, memory_order_acquire);
+        if (sub > done) {
+            (void)wait_fn(ctx, sub, wait_timeout_ns);
+            if (poll_fn) poll_fn(ctx);
+            done = atomic_load_explicit(completed_serial, memory_order_acquire);
+            slot = gm_bindless_heap_alloc(h, done);
+            if (slot != 0u && slot != UINT32_MAX) return slot;
+        }
+    }
+    return 0u;
+}
+
 void gm_bindless_heap_retire(gm_bindless_heap_t *h, uint32_t slot, uint64_t retire_serial) {
     if (!h || slot == 0u) return;
     gm_fast_mutex_lock(&h->mu);

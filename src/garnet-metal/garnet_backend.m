@@ -902,6 +902,8 @@ GARNET_INTERNAL BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer 
             .pCommandBuffers = &cmd,
         };
         rdna4_qlock();
+        if (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF)
+            gm_wc_sfence();
         sr = vk->queue_submit(RDNA4R.q, 1u, &si, fence);
         rdna4_qunlock();
         if (sr == VK_SUCCESS) {

@@ -833,6 +833,7 @@ GARNET_INTERNAL_EXTERN uint32_t rdna4_v4_bindless_alloc_level_run(const VkImageV
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_retire_level_run(uint32_t runId, uint64_t retireSerial);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_sampler(uint32_t slot, VkSampler sampler);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_sampler_triad(uint32_t slot, VkSampler plain, VkSampler cmp, VkSampler intSmp);
+GARNET_INTERNAL_EXTERN uint32_t rdna4_v4_bindless_alloc_slot(gm_bindless_heap_t *heap, const char *kind);
 GARNET_INTERNAL_EXTERN VkResult rdna4_fence_take(VkFence *out);
 GARNET_INTERNAL_EXTERN uint64_t rdna4_mtl_fence_take(RDNA4Fence *f);
 GARNET_INTERNAL_EXTERN void rdna4_fence_give(VkFence f);
