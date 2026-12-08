@@ -2318,6 +2318,9 @@ static NSUInteger gm_tex_copy_bpp(const RDNA4Fmt *f, VkImageAspectFlags copyAspe
     v->_parentTex = self;
     v->_parentLevel = _parentLevel + levelRange.location;
     v->_parentSlice = _parentSlice + sliceRange.location;
+    v->_hpHeap = root->_hpHeap;
+    v->_hpOff = root->_hpOff;
+    v->_hpSize = root->_hpSize;
     v->_resUid = rdna4_resource_uid(NULL);
     v->_swizzlePacked = gm_pack_swizzle(effSwz);
     if (RDNA4R.ok && RDNA4R.coreDev.vk.create_image_view) {

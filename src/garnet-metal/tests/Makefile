@@ -221,6 +221,7 @@ $(BUILD)/test-logstate: ../garnet_logstate_pure.h ../garnet_xlate_v4_bind.h
 $(BUILD)/test-tensor-matrix-pure: ../garnet_tensor_matrix_pure.h ../garnet_devcaps.h
 $(BUILD)/test-radv-v021: ../garnet_radv_v021_pure.h ../garnet_mtl4_pure.h ../garnet_xlate_v4_bind.h
 $(BUILD)/test-dispflip: ../garnet_scanout_flip_pure.h
+$(BUILD)/test-hdr-pq: ../garnet_hdr_pq.h
 $(BUILD)/test-airr-synth: ../garnet_airr_synth.h
 
 $(BUILD)/rt-sbt-smoke.%.spv: rt-sbt-smoke.% | $(BUILD)

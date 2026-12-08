@@ -1234,6 +1234,10 @@ GARNET_INTERNAL void rdna4_ios_usek(RDNA4CommandBuffer *cb, RDNA4Texture *t,
 
 /* ---- Zero-Copy DCN Scanout Flip via radv_darwin_scanout_* ---- */
 
+#ifndef RDNA4N_SCANQ_DUAL_SAME_GEOM
+#define RDNA4N_SCANQ_DUAL_SAME_GEOM (1u << 9)
+#endif
+
 #define GM_SCANOUT_NOFLIP_FILE     "/private/tmp/garnet-noflip"
 #define GM_SCANOUT_PRESENTALL_FILE "/private/tmp/garnet-presentall"
 #define GM_SCANOUT_IMP_CAP         4u
@@ -1300,6 +1304,7 @@ typedef struct {
     uint64_t              last_l10r_ns;
     uint64_t              last_bgra_status_poll_ns;
     bool                  native_l10r_seen;
+    garnet_scan_health_t  health;
     uint32_t              scan_ids[GM_SCANOUT_MAX_SURFS];
     uint32_t              nscan;
     uint32_t              scan_next;
@@ -1906,6 +1911,7 @@ static void gm_scanout_free_slots_locked(void) {
 }
 
 static void gm_scanout_release_locked(void) {
+    garnet_scan_health_begin_release(&g_scan.health);
     if (g_scanTimer) {
         dispatch_source_cancel(g_scanTimer);
         g_scanTimer = nil;
@@ -1924,6 +1930,35 @@ static void gm_scanout_release_locked(void) {
     g_scan.last_l10r_ns = 0ull;
     g_scan.last_bgra_status_poll_ns = 0ull;
     g_scan.native_l10r_seen = false;
+    garnet_scan_health_on_release(&g_scan.health, 0ull, 0ull);
+}
+
+static void gm_scanout_release_for_reject_locked(const char *why, uint64_t nowNs) {
+    gm_scanout_release_locked();
+    gm_scanout_clear_cs_cache();
+    g_scan.state = GM_SCANOUT_UNBOUND;
+    garnet_scan_health_on_release(&g_scan.health, nowNs, GARNET_SCAN_REACQUIRE_COOLDOWN_NS);
+    RDNA4LOG("scanout: released HUBP0 to DisplayPipe (%s); cooldown 250 ms", why ? why : "reject");
+}
+
+static void gm_scanout_note_reject_locked(const char *why, uint64_t nowNs) {
+    if (g_scan.state != GM_SCANOUT_ACTIVE || !g_scan.acquired) return;
+    if (garnet_scan_health_note_reject(&g_scan.health)) {
+        gm_scanout_release_for_reject_locked(why, nowNs);
+    }
+}
+
+static void gm_scanout_release_dual_same_geom_locked(uint64_t nowNs) {
+    const bool wasDual = (g_scan.health.dual_same_geom != 0u);
+    if (g_scan.acquired || g_scan.state == GM_SCANOUT_ACTIVE) {
+        gm_scanout_release_locked();
+        gm_scanout_clear_cs_cache();
+    }
+    g_scan.state = GM_SCANOUT_UNBOUND;
+    garnet_scan_health_note_dual_same_geom(&g_scan.health, nowNs, GARNET_SCAN_REACQUIRE_COOLDOWN_NS);
+    if (!wasDual) {
+        RDNA4LOG("scanout: secondary display shares identical geometry; leaving DisplayPipe active");
+    }
 }
 
 static void gm_scanout_free_host_imps_locked(void) {
@@ -1952,6 +1987,7 @@ static void gm_scanout_off_locked(const char *why) {
 }
 
 static void gm_scanout_rebind_mode_change_locked(void) {
+    garnet_scan_health_begin_release(&g_scan.health);
     if (g_scanTimer) {
         dispatch_source_cancel(g_scanTimer);
         g_scanTimer = nil;
@@ -1966,21 +2002,27 @@ static void gm_scanout_rebind_mode_change_locked(void) {
     g_scan.last_l10r_ns = 0ull;
     g_scan.last_bgra_status_poll_ns = 0ull;
     g_scan.native_l10r_seen = false;
+    garnet_scan_health_on_release(&g_scan.health, 0ull, 0ull);
+    g_scan.health.dual_same_geom = 0u;
     if (g_scan.fq && RDNA4R.ok && RDNA4R.dev != VK_NULL_HANDLE) {
         struct rdna4n_scan_query q;
         memset(&q, 0, sizeof(q));
         uint32_t pitch = 0u;
         uint64_t slotBytes = 0ull;
         const bool hasRawReg = (g_scan.raw_call != NULL && g_scan.bo_handle != NULL);
-        if (g_scan.fq(RDNA4R.dev, &q) == 0 &&
-            gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes)) {
-            g_scan.pw = q.plane_w;
-            g_scan.ph = q.plane_h;
-            g_scan.pitch = pitch;
-            g_scan.live_fmt = q.hubp_format;
-            g_scan.hdr_active = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
-            g_scan.refresh_mhz = q.refresh_mhz;
-            g_scan.slot_bytes = slotBytes;
+        if (g_scan.fq(RDNA4R.dev, &q) == 0) {
+            if (gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes)) {
+                g_scan.pw = q.plane_w;
+                g_scan.ph = q.plane_h;
+                g_scan.pitch = pitch;
+                g_scan.live_fmt = q.hubp_format;
+                g_scan.hdr_active = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
+                g_scan.refresh_mhz = q.refresh_mhz;
+                g_scan.slot_bytes = slotBytes;
+            }
+            if ((q.flags & RDNA4N_SCANQ_DUAL_SAME_GEOM) != 0u) {
+                gm_scanout_release_dual_same_geom_locked(rdna4_now());
+            }
         }
     }
     RDNA4LOG("scanout: kernel released plane for display mode change; re-bound %ux%u pitch=%u fmt=%u hdr=%u",
@@ -1999,6 +2041,7 @@ static void gm_scanout_atexit(void) {
 static void gm_scanout_keepalive_tick(void) {
     pthread_mutex_lock(&g_scanMu);
     if (g_scan.state == GM_SCANOUT_ACTIVE && g_scan.acquired && g_scan.fs &&
+        garnet_scan_health_allow_keepalive(&g_scan.health) &&
         RDNA4R.ok && RDNA4R.dev != VK_NULL_HANDLE) {
         struct rdna4n_scan_status st;
         memset(&st, 0, sizeof(st));
@@ -2008,6 +2051,13 @@ static void gm_scanout_keepalive_tick(void) {
             gm_scanout_rebind_mode_change_locked();
         } else if (v == GM_SCANOUT_ST_FAIL_CLOSED) {
             gm_scanout_off_locked("keep-alive status lost plane");
+        } else if (g_scan.fq) {
+            struct rdna4n_scan_query q;
+            memset(&q, 0, sizeof(q));
+            if (g_scan.fq(RDNA4R.dev, &q) == 0 &&
+                (q.flags & RDNA4N_SCANQ_DUAL_SAME_GEOM) != 0u) {
+                gm_scanout_release_dual_same_geom_locked(rdna4_now());
+            }
         }
     }
     pthread_mutex_unlock(&g_scanMu);
@@ -2021,6 +2071,7 @@ static void gm_scanout_keepalive_tick(void) {
 static void gm_scanout_bind_locked(void) {
     if (g_scan.bound) return;
     g_scan.bound = true;
+    garnet_scan_health_reset(&g_scan.health);
     for (uint32_t i = 0u; i < RDNA4N_SCAN_MAX_SLOTS; ++i) {
         g_scan.kslot[i] = RDNA4N_SCAN_NO_SLOT;
     }
@@ -2065,7 +2116,22 @@ static void gm_scanout_bind_locked(void) {
         gm_scanout_off_locked("scanout_query failed");
         return;
     }
-    if (!gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes)) {
+    const bool qValid = gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes);
+    if ((q.flags & RDNA4N_SCANQ_DUAL_SAME_GEOM) != 0u) {
+        g_scan.transient_fails = 0u;
+        if (qValid) {
+            g_scan.pw = q.plane_w;
+            g_scan.ph = q.plane_h;
+            g_scan.pitch = pitch;
+            g_scan.live_fmt = q.hubp_format;
+            g_scan.hdr_active = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
+            g_scan.refresh_mhz = q.refresh_mhz;
+            g_scan.slot_bytes = slotBytes;
+        }
+        gm_scanout_release_dual_same_geom_locked(rdna4_now());
+        return;
+    }
+    if (!qValid) {
         gm_scanout_off_locked("scanout_query unsupported or invalid plane geometry");
         return;
     }
@@ -2243,14 +2309,20 @@ static bool gm_scanout_ensure_scratch_locked(size_t needBytes) {
 static bool gm_scanout_acquire_locked(void) {
     if (g_scan.state != GM_SCANOUT_UNBOUND) return g_scan.state == GM_SCANOUT_ACTIVE;
     if (gm_scanout_any_slot_busy_locked()) return false;
+    const uint64_t nowNs = rdna4_now();
+    if (!garnet_scan_health_can_acquire(&g_scan.health, nowNs)) return false;
 
     struct rdna4n_scan_query q;
     memset(&q, 0, sizeof(q));
     uint32_t pitch = 0u;
     uint64_t slotBytes = 0ull;
     const bool hasRawReg = (g_scan.raw_call != NULL && g_scan.bo_handle != NULL);
-    if (g_scan.fq(RDNA4R.dev, &q) == 0 &&
-        gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes)) {
+    const int qrc = g_scan.fq(RDNA4R.dev, &q);
+    if (qrc == 0 && (q.flags & RDNA4N_SCANQ_DUAL_SAME_GEOM) != 0u) {
+        gm_scanout_release_dual_same_geom_locked(nowNs);
+        return false;
+    }
+    if (qrc == 0 && gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes)) {
         const uint32_t newHdr = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
         if (q.hubp_format != g_scan.live_fmt || newHdr != g_scan.hdr_active) {
             g_scan.native_l10r_seen = false;
@@ -2265,6 +2337,10 @@ static bool gm_scanout_acquire_locked(void) {
         g_scan.hdr_active = newHdr;
         g_scan.refresh_mhz = q.refresh_mhz;
         g_scan.slot_bytes = slotBytes;
+        g_scan.health.dual_same_geom = 0u;
+    } else if (g_scan.health.dual_same_geom != 0u) {
+        g_scan.health.reacquire_after_ns = nowNs + GARNET_SCAN_REACQUIRE_COOLDOWN_NS;
+        return false;
     }
     if (g_scan.alloc_slot_bytes != g_scan.slot_bytes ||
         (g_scan.scratch_buf != VK_NULL_HANDLE && g_scan.alloc_scratch_bytes < g_scan.slot_bytes)) {
@@ -2299,6 +2375,7 @@ static bool gm_scanout_acquire_locked(void) {
 
     g_scan.state = GM_SCANOUT_ACTIVE;
     g_scan.gen++;
+    garnet_scan_health_on_acquire(&g_scan.health);
     if (!g_scan.exit_set) {
         g_scan.exit_set = true;
         atexit(gm_scanout_atexit);
@@ -2648,9 +2725,9 @@ static bool gm_scanout_compute_from_vs_vram(uint32_t sid, int slotIdx, uint32_t 
     if (!garnet_scan_action_uses_compute(action))
         return false;
     if (scratchBuf == VK_NULL_HANDLE || dstBuf == VK_NULL_HANDLE) return false;
-    const uint32_t srcBpp = (action == GARNET_SCAN_COMPUTE_PQ_FP16) ? 8u : 4u;
-    const uint32_t scratchPitch = (action == GARNET_SCAN_COMPUTE_PQ_FP16) ? srcBpr : dstPitch;
-    if ((scratchPitch % srcBpp) != 0u) return false;
+    const uint32_t srcBpp = garnet_scan_action_src_bpp(action);
+    const uint32_t scratchPitch = garnet_scan_action_is_fp16(action) ? srcBpr : dstPitch;
+    if (srcBpp == 0u || (scratchPitch % srcBpp) != 0u) return false;
     if (!gm_scanout_hdr_ensure_pipeline()) return false;
     garnet_hdr_pq_pc_t pcCheck;
     if (!garnet_hdr_pq_fill_pc(&pcCheck, action, cs, pw, ph, scratchPitch, dstPitch, 0u, g_scanHdr.ref_white_nits))
@@ -2776,8 +2853,8 @@ static bool gm_scanout_compute_pq_surface_to_slot(IOSurfaceRef surf, uint32_t si
     if (srcBytes == 0u || !surf || dstBuf == VK_NULL_HANDLE) return false;
     if (!gm_scanout_hdr_ensure_pipeline()) return false;
 
-    const uint64_t bpp = (action == GARNET_SCAN_COMPUTE_PQ_FP16) ? 8u : 4u;
-    if (staging && stagingBpr >= pw * bpp && (stagingBpr & 3u) == 0u &&
+    const uint64_t bpp = (uint64_t)garnet_scan_action_src_bpp(action);
+    if (bpp != 0u && staging && stagingBpr >= pw * bpp && (stagingBpr & 3u) == 0u &&
         staging->_len >= (size_t)stagingBpr * (size_t)ph) {
         VkBuffer stgBuf = [staging vkBuffer];
         VkDeviceSize stgOff = [staging rdna4VkOffset];
@@ -2845,8 +2922,8 @@ static bool gm_scanout_in_cb_action_ok(garnet_scan_action_t action,
                                           surfW, surfH, surfBpr, surfAlloc, surfFourcc);
     }
     if (garnet_scan_action_uses_compute(action)) {
-        const uint32_t srcBpp = (action == GARNET_SCAN_COMPUTE_PQ_FP16) ? 8u : 4u;
-        if ((surfBpr % srcBpp) != 0u) return false;
+        const uint32_t srcBpp = garnet_scan_action_src_bpp(action);
+        if (srcBpp == 0u || (surfBpr % srcBpp) != 0u) return false;
         return garnet_hdr_src_geom_ok(action, surfW, surfH, surfBpr, (uint64_t)surfAlloc,
                                       g_scan.pw, g_scan.ph, g_scan.pitch) != 0;
     }
@@ -2862,10 +2939,15 @@ static bool gm_scanout_refresh_query_locked(uint32_t surfW, uint32_t surfH) {
     uint32_t pitch = 0u;
     uint64_t slotBytes = 0ull;
     const bool hasRawReg = (g_scan.raw_call != NULL && g_scan.bo_handle != NULL);
-    if (g_scan.fq(RDNA4R.dev, &q) != 0 ||
-        !gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes)) {
+    if (g_scan.fq(RDNA4R.dev, &q) != 0)
+        return false;
+    if ((q.flags & RDNA4N_SCANQ_DUAL_SAME_GEOM) != 0u) {
+        gm_scanout_release_dual_same_geom_locked(rdna4_now());
         return false;
     }
+    if (!gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes))
+        return false;
+    g_scan.health.dual_same_geom = 0u;
     const uint32_t newHdr = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
     const bool geomChanged = (g_scan.state == GM_SCANOUT_UNBOUND) &&
         (q.plane_w != g_scan.pw || q.plane_h != g_scan.ph ||
@@ -2942,6 +3024,18 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
         pthread_mutex_unlock(&g_scanMu);
         return false;
     }
+    const uint64_t nowNs = rdna4_now();
+    if (g_scan.state == GM_SCANOUT_UNBOUND &&
+        !garnet_scan_health_can_acquire(&g_scan.health, nowNs)) {
+        pthread_mutex_unlock(&g_scanMu);
+        return false;
+    }
+    if (surfFourcc == RDNA4S_FOURCC_BGRA && g_scan.native_l10r_seen &&
+        surfW == g_scan.pw && surfH == g_scan.ph &&
+        garnet_scan_should_unlatch_l10r(nowNs, g_scan.last_l10r_ns, GARNET_SCAN_L10R_UNLATCH_NS)) {
+        g_scan.native_l10r_seen = false;
+        g_scan.last_l10r_ns = 0ull;
+    }
 
     garnet_scan_action_t action = gm_scanout_classify_locked(surfFourcc, surfCs);
     bool geomMatches = gm_scanout_present_action_ok(action, surfW, surfH, surfBpr, surfAlloc, surfFourcc);
@@ -2950,6 +3044,7 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
         geomMatches = gm_scanout_present_action_ok(action, surfW, surfH, surfBpr, surfAlloc, surfFourcc);
     }
     if (!geomMatches) {
+        gm_scanout_note_reject_locked("try_present rejected format/colorspace/geometry", nowNs);
         pthread_mutex_unlock(&g_scanMu);
         return false;
     }
@@ -2961,13 +3056,14 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
         action = gm_scanout_classify_locked(surfFourcc, surfCs);
         geomMatches = gm_scanout_present_action_ok(action, surfW, surfH, surfBpr, surfAlloc, surfFourcc);
         if (!geomMatches) {
+            gm_scanout_note_reject_locked("try_present post-acquire reject", nowNs);
             pthread_mutex_unlock(&g_scanMu);
             return false;
         }
     }
     if (garnet_scan_action_is_native_10bit(g_scan.live_fmt, g_scan.hdr_active, action, surfFourcc)) {
         g_scan.native_l10r_seen = true;
-        g_scan.last_l10r_ns = rdna4_now();
+        g_scan.last_l10r_ns = nowNs;
     }
     const bool wantCompute = (garnet_scan_action_uses_compute(action) != 0);
 
@@ -2988,10 +3084,15 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
 
     VkBuffer scratchBuf = VK_NULL_HANDLE;
     if (wantCompute) {
-        const uint32_t scratchPitch = (action == GARNET_SCAN_COMPUTE_PQ_FP16) ? surfBpr : g_scan.pitch;
+        const uint32_t scratchPitch = garnet_scan_action_is_fp16(action) ? surfBpr : g_scan.pitch;
         uint64_t needScratch = 0ull;
         if (__builtin_mul_overflow((uint64_t)scratchPitch, (uint64_t)g_scan.ph, &needScratch) ||
             !gm_scanout_ensure_scratch_locked((size_t)needScratch)) {
+            if (!gm_scanout_any_slot_busy_locked()) {
+                gm_scanout_release_for_reject_locked("try_present compute scratch error", nowNs);
+            } else {
+                gm_scanout_note_reject_locked("try_present compute scratch busy", nowNs);
+            }
             pthread_mutex_unlock(&g_scanMu);
             return false;
         }
@@ -3003,6 +3104,9 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
                                                          g_scan.slot_retry, RDNA4N_SCAN_MAX_SLOTS,
                                                          g_scan.rr_cursor, &reclaimedRetry);
     if (slotIdx < 0) {
+        if (!gm_scanout_any_slot_busy_locked()) {
+            gm_scanout_release_for_reject_locked("try_present unrecoverable slot exhaustion", nowNs);
+        }
         pthread_mutex_unlock(&g_scanMu);
         return false;
     }
@@ -3040,6 +3144,9 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
     if (!copied || supAfterCopy || g_scan.state != GM_SCANOUT_ACTIVE || g_scan.gen != gen ||
         !gm_scanout_serial_is_current(presentSerial, g_scan.last_presented_serial,
                                       g_scan.latest_ready_serial)) {
+        if (!copied && !supAfterCopy && g_scan.state == GM_SCANOUT_ACTIVE && g_scan.gen == gen) {
+            gm_scanout_note_reject_locked("try_present surface copy/compute failed", rdna4_now());
+        }
         if (g_scan.state == GM_SCANOUT_OFF) gm_scanout_free_slots_locked();
         pthread_mutex_unlock(&g_scanMu);
         return false;
@@ -3053,6 +3160,7 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
     gm_scanout_present_verdict_t pv = gm_scanout_present_verdict(rc);
     if (pv == GM_SCANOUT_PRES_OK) {
         g_scan.presents++;
+        garnet_scan_health_on_present_ok(&g_scan.health);
         if (presentSerial > g_scan.last_presented_serial) {
             g_scan.last_presented_serial = presentSerial;
         }
@@ -3220,11 +3328,27 @@ GARNET_INTERNAL BOOL rdna4_scanout_is_active(void) {
 
 GARNET_INTERNAL BOOL rdna4_scanout_needs_vs_flush(IOSurfaceRef surf) {
     if (!surf) return YES;
+    const uint32_t surfW = (uint32_t)IOSurfaceGetWidth(surf);
+    const uint32_t surfH = (uint32_t)IOSurfaceGetHeight(surf);
+    const uint32_t surfBpr = (uint32_t)IOSurfaceGetBytesPerRow(surf);
+    const size_t surfAlloc = IOSurfaceGetAllocSize(surf);
+    const uint32_t surfFourcc = (uint32_t)IOSurfaceGetPixelFormat(surf);
+    const garnet_colorspace_t surfCs = (surfFourcc != RDNA4S_FOURCC_BGRA)
+        ? gm_scanout_query_iosurface_cs(surf)
+        : GARNET_CS_UNKNOWN;
+
     pthread_mutex_lock(&g_scanMu);
     const bool active = (g_scan.state == GM_SCANOUT_ACTIVE && g_scan.acquired);
+    garnet_scan_action_t action = GARNET_SCAN_REJECT;
+    bool geomOk = false;
+    if (active) {
+        action = gm_scanout_classify_locked(surfFourcc, surfCs);
+        geomOk = gm_scanout_present_action_ok(action, surfW, surfH, surfBpr, surfAlloc, surfFourcc);
+    }
+    const int needFlush = garnet_scan_surface_needs_vs_flush(
+        active ? 1 : 0, &g_scan.health, action, geomOk ? 1 : 0);
     pthread_mutex_unlock(&g_scanMu);
-    /* Only flush VRAM -> IOSurface DRAM synchronously when scanout is inactive (DisplayPipe). */
-    return (!active) ? YES : NO;
+    return needFlush ? YES : NO;
 }
 
 static _Atomic uint64_t g_dispCommitSeq = 0ull;
@@ -3270,6 +3394,18 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
         pthread_mutex_unlock(&g_scanMu);
         return NO;
     }
+    const uint64_t nowNs = rdna4_now();
+    if (g_scan.state == GM_SCANOUT_UNBOUND &&
+        !garnet_scan_health_can_acquire(&g_scan.health, nowNs)) {
+        pthread_mutex_unlock(&g_scanMu);
+        return NO;
+    }
+    if (surfFourcc == RDNA4S_FOURCC_BGRA && g_scan.native_l10r_seen &&
+        surfW == g_scan.pw && surfH == g_scan.ph &&
+        garnet_scan_should_unlatch_l10r(nowNs, g_scan.last_l10r_ns, GARNET_SCAN_L10R_UNLATCH_NS)) {
+        g_scan.native_l10r_seen = false;
+        g_scan.last_l10r_ns = 0ull;
+    }
     garnet_scan_action_t action = gm_scanout_classify_locked(surfFourcc, surfCs);
     bool geomMatches = gm_scanout_in_cb_action_ok(action, surfW, surfH, surfBpr, surfAlloc, surfFourcc);
     if (!geomMatches && gm_scanout_refresh_query_locked(surfW, surfH)) {
@@ -3277,6 +3413,7 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
         geomMatches = gm_scanout_in_cb_action_ok(action, surfW, surfH, surfBpr, surfAlloc, surfFourcc);
     }
     if (!geomMatches) {
+        gm_scanout_note_reject_locked("record_in_cb rejected format/colorspace/geometry", nowNs);
         pthread_mutex_unlock(&g_scanMu);
         return NO;
     }
@@ -3288,18 +3425,20 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
         action = gm_scanout_classify_locked(surfFourcc, surfCs);
         geomMatches = gm_scanout_in_cb_action_ok(action, surfW, surfH, surfBpr, surfAlloc, surfFourcc);
         if (!geomMatches) {
+            gm_scanout_note_reject_locked("record_in_cb post-acquire reject", nowNs);
             pthread_mutex_unlock(&g_scanMu);
             return NO;
         }
     }
     if (garnet_scan_action_is_native_10bit(g_scan.live_fmt, g_scan.hdr_active, action, surfFourcc)) {
         g_scan.native_l10r_seen = true;
-        g_scan.last_l10r_ns = rdna4_now();
+        g_scan.last_l10r_ns = nowNs;
     }
     const bool needCompute = (garnet_scan_action_uses_compute(action) != 0);
-    const uint32_t srcBpp = (action == GARNET_SCAN_COMPUTE_PQ_FP16) ? 8u : 4u;
-    const uint32_t scratchPitch = (action == GARNET_SCAN_COMPUTE_PQ_FP16) ? surfBpr : g_scan.pitch;
-    if (needCompute && (scratchPitch % srcBpp) != 0u) {
+    const uint32_t srcBpp = garnet_scan_action_src_bpp(action);
+    const uint32_t scratchPitch = garnet_scan_action_is_fp16(action) ? surfBpr : g_scan.pitch;
+    if (needCompute && (srcBpp == 0u || (scratchPitch % srcBpp) != 0u)) {
+        gm_scanout_note_reject_locked("record_in_cb unaligned compute scratch pitch", nowNs);
         pthread_mutex_unlock(&g_scanMu);
         return NO;
     }
@@ -3324,14 +3463,20 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
     const bool useImgCompute = needCompute && tex->_view != VK_NULL_HANDLE && swzIdent &&
                                ((tex->_vkUsage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0u) &&
                                (__atomic_load_n(&g_scanHdr.img_init, __ATOMIC_ACQUIRE) >= 0) &&
-                               ((action == GARNET_SCAN_COMPUTE_PQ_FP16 && tex->_pf == MTLPixelFormatRGBA16Float) ||
-                                (action == GARNET_SCAN_BGRA_TO_L10R && tex->_pf == MTLPixelFormatBGRA8Unorm));
+                               ((garnet_scan_action_is_fp16(action) && tex->_pf == MTLPixelFormatRGBA16Float) ||
+                                (action == GARNET_SCAN_BGRA_TO_L10R && tex->_pf == MTLPixelFormatBGRA8Unorm) ||
+                                (action == GARNET_SCAN_COMPUTE_SRGB_PQ_L10R && tex->_pf == MTLPixelFormatBGR10A2Unorm));
 
     VkBuffer scratchBuf = VK_NULL_HANDLE;
     if (needCompute && !useImgCompute) {
         uint64_t needScratch = 0ull;
         if (__builtin_mul_overflow((uint64_t)scratchPitch, (uint64_t)g_scan.ph, &needScratch) ||
             !gm_scanout_ensure_scratch_locked((size_t)needScratch)) {
+            if (!gm_scanout_any_slot_busy_locked()) {
+                gm_scanout_release_for_reject_locked("record_in_cb compute scratch error", nowNs);
+            } else {
+                gm_scanout_note_reject_locked("record_in_cb compute scratch busy", nowNs);
+            }
             pthread_mutex_unlock(&g_scanMu);
             return NO;
         }
@@ -3342,6 +3487,9 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
                                                          g_scan.slot_retry, RDNA4N_SCAN_MAX_SLOTS,
                                                          g_scan.rr_cursor, &reclaimedRetry);
     if (slotIdx < 0) {
+        if (!gm_scanout_any_slot_busy_locked()) {
+            gm_scanout_release_for_reject_locked("record_in_cb unrecoverable slot exhaustion", nowNs);
+        }
         pthread_mutex_unlock(&g_scanMu);
         return NO;
     }
@@ -3371,6 +3519,11 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
             !pipeOk) {
             /* Fail closed before recording any GPU copy into scratchBuf or dstBuf. */
             rdna4_scanout_cancel_slot(slotIdx);
+            pthread_mutex_lock(&g_scanMu);
+            if (g_scan.state == GM_SCANOUT_ACTIVE && g_scan.acquired) {
+                gm_scanout_release_for_reject_locked("compute pipeline or push-constant error", rdna4_now());
+            }
+            pthread_mutex_unlock(&g_scanMu);
             return NO;
         }
     }
@@ -3472,6 +3625,7 @@ static void gm_scanout_present_slot_try(int slotIdx, uint32_t ksl, uint32_t gen,
         gm_scanout_present_verdict_t pv = gm_scanout_present_verdict(rc);
         if (pv == GM_SCANOUT_PRES_OK) {
             g_scan.presents++;
+            garnet_scan_health_on_present_ok(&g_scan.health);
             if (presentSerial > g_scan.last_presented_serial) {
                 g_scan.last_presented_serial = presentSerial;
             }
@@ -3573,6 +3727,7 @@ GARNET_INTERNAL int rdna4_disp_commit_begin(IOSurfaceRef surf, uint32_t sid, uin
     pthread_mutex_lock(&g_scanMu);
     const bool shouldPresent = gm_scanout_account_disp_locked(sid, dispMask);
     bool rejectSecondaryBgra = false;
+    bool bypassHold = false;
     if (shouldPresent && surf && g_scan.bound && g_scan.state == GM_SCANOUT_ACTIVE &&
         g_scan.live_fmt == RDNA4N_SCAN_FMT_ARGB2101010) {
         const uint64_t nowNs = commitNs ? commitNs : rdna4_now();
@@ -3583,10 +3738,17 @@ GARNET_INTERNAL int rdna4_disp_commit_begin(IOSurfaceRef surf, uint32_t sid, uin
             g_scan.native_l10r_seen = true;
             g_scan.last_l10r_ns = nowNs;
         } else if (surfFourcc == RDNA4S_FOURCC_BGRA && g_scan.native_l10r_seen) {
-            const uint64_t pollCooldownNs = g_scan.hdr_active ? UINT64_C(250000000) : UINT64_C(50000000);
+            const uint64_t pollCooldownNs = g_scan.hdr_active
+                ? GARNET_SCAN_L10R_UNLATCH_NS
+                : UINT64_C(50000000);
+            const bool l10rExpired = garnet_scan_should_unlatch_l10r(
+                nowNs, g_scan.last_l10r_ns, GARNET_SCAN_L10R_UNLATCH_NS) != 0;
             if (surfW != g_scan.pw || surfH != g_scan.ph) {
-                rejectSecondaryBgra = true;
-            } else if (gm_scanout_should_poll_bgra_status(nowNs, g_scan.last_l10r_ns,
+                /* Different-geometry surface (e.g. Display 1): do not return -2 so retire
+                 * still runs surface-aware rdna4_scanout_needs_vs_flush() for DisplayPipe. */
+                bypassHold = true;
+            } else if (l10rExpired ||
+                       gm_scanout_should_poll_bgra_status(nowNs, g_scan.last_l10r_ns,
                                                           g_scan.last_bgra_status_poll_ns,
                                                           pollCooldownNs)) {
                 g_scan.last_bgra_status_poll_ns = nowNs;
@@ -3598,9 +3760,9 @@ GARNET_INTERNAL int rdna4_disp_commit_begin(IOSurfaceRef surf, uint32_t sid, uin
                     gm_scanout_rebind_mode_change_locked();
                 } else if (sv == GM_SCANOUT_ST_FAIL_CLOSED) {
                     gm_scanout_off_locked("scanout_status lost plane");
-                } else if (g_scan.hdr_active != 0u) {
-                    /* HDR mode stays ARGB2101010 when EDR returns to 1.0 without a mode change;
-                     * unlatch after 250 ms without native HDR frames so HDR 'BGRA' resumes cleanly. */
+                } else if (l10rExpired) {
+                    /* Unlatch after 250 ms without native 10-bit/HDR frames in both HDR10 and
+                     * SDR 10-bit so transient 'l10r' frames never permanently reject 'BGRA'. */
                     g_scan.native_l10r_seen = false;
                     g_scan.last_l10r_ns = 0ull;
                 } else {
@@ -3613,6 +3775,7 @@ GARNET_INTERNAL int rdna4_disp_commit_begin(IOSurfaceRef surf, uint32_t sid, uin
     }
     pthread_mutex_unlock(&g_scanMu);
     if (!shouldPresent || rejectSecondaryBgra) return -2;
+    if (bypassHold) return -1;
 
     if (presentSerial != 0ull && sid != 0u) {
         gm_dispflip_supersede_older(&g_dispFlip, sid, presentSerial);
