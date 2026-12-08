@@ -1,3 +1,5 @@
+#define COREVIDEO_SILENCE_GL_DEPRECATION 1
+
 #include "garnet_vt_device.h"
 #include "garnet_vcn5_native.h"
 #include "garnet_vt_debug.h"
@@ -94,15 +96,12 @@ struct decoder {
 static pthread_once_t vt_session_spi_once = PTHREAD_ONCE_INIT;
 static VTVideoDecoderSessionFunction_SetPixelBufferAttributes vt_set_pixel_attributes;
 static VTVideoDecoderSessionFunction_GetPixelBufferPool vt_get_pixel_pool;
-static VTVideoDecoderSessionFunction_CreatePixelBuffer vt_create_pixel_buffer;
 
 static void resolve_vt_session_spi(void) {
     vt_set_pixel_attributes = (VTVideoDecoderSessionFunction_SetPixelBufferAttributes)
         dlsym(RTLD_DEFAULT, "VTDecoderSessionSetPixelBufferAttributes");
     vt_get_pixel_pool = (VTVideoDecoderSessionFunction_GetPixelBufferPool)
         dlsym(RTLD_DEFAULT, "VTDecoderSessionGetPixelBufferPool");
-    vt_create_pixel_buffer = (VTVideoDecoderSessionFunction_CreatePixelBuffer)
-        dlsym(RTLD_DEFAULT, "VTDecoderSessionCreatePixelBuffer");
 }
 
 struct decode_retire_ctx {
@@ -555,6 +554,7 @@ static void configure_session_pixel_attributes(struct decoder *state, VkExtent2D
     const struct { bool metal; bool opengl; } attempts[] = {
         { true, true },
         { true, false },
+        { false, false },
     };
     OSStatus st = noErr;
     for (size_t i = 0; i < sizeof(attempts) / sizeof(attempts[0]); ++i) {
@@ -934,19 +934,6 @@ struct pixel_alloc_ctx {
     struct garnet_vt_surface *surface;
 };
 
-static int32_t alloc_via_session_create(void *ctxPtr, void **outBuffer) {
-    struct pixel_alloc_ctx *ctx = ctxPtr;
-    if (!vt_create_pixel_buffer || !ctx->state->output) return GARNET_VT_STATUS_ALLOC_FAILED;
-    CVPixelBufferRef buf = NULL;
-    const OSStatus st = vt_create_pixel_buffer(ctx->state->output, &buf);
-    if (st != noErr || !buf) {
-        if (buf) CVPixelBufferRelease(buf);
-        return st != noErr ? (int32_t)st : GARNET_VT_STATUS_ALLOC_FAILED;
-    }
-    *outBuffer = buf;
-    return GARNET_VT_STATUS_OK;
-}
-
 static int32_t alloc_via_session_pool(void *ctxPtr, void **outBuffer) {
     struct pixel_alloc_ctx *ctx = ctxPtr;
     if (!vt_get_pixel_pool || !ctx->state->output) return GARNET_VT_STATUS_ALLOC_FAILED;
@@ -1016,7 +1003,6 @@ static OSStatus acquire_output_pixel_buffer(struct decoder *state, VkExtent2D ex
         .surface = surfaceOut,
     };
     const struct garnet_vt_pixel_alloc_ops ops = {
-        .sessionCreate = vt_create_pixel_buffer ? alloc_via_session_create : NULL,
         .sessionPoolCreate = vt_get_pixel_pool ? alloc_via_session_pool : NULL,
         .fallbackPoolCreate = alloc_via_fallback_pool,
         .validateBuffer = validate_output_pixel_buffer,
@@ -1038,7 +1024,8 @@ static bool has_inflight_av1_conflict(const struct decoder *state, const struct 
                             summary->needsScratchOutput || summary->frameCount > 1u ||
                             (summary->decodeCount == 0u && summary->hasOutput) ||
                             garnet_vt_ring_has_inflight_staging(&state->ring);
-    return garnet_vt_ring_has_write_conflict(&state->ring, forceDrain, summary->dpbWrittenMask,
+    const uint32_t dpbConflictMask = garnet_vt_av1_conflict_dpb_mask(&state->av1, summary);
+    return garnet_vt_ring_has_write_conflict(&state->ring, forceDrain, dpbConflictMask,
                                              state->slotImages, STD_VIDEO_AV1_NUM_REF_FRAMES + 1u) ||
            garnet_vt_ring_has_write_conflict(&state->ring, false, summary->mirrorWrittenMask,
                                              state->av1Mirrors, STD_VIDEO_AV1_NUM_REF_FRAMES);

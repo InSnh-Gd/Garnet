@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "garnet_vt_av1_decode.h"
 #include "garnet_vt_import.h"
 #include "garnet_vt_pipeline.h"
 
@@ -59,13 +60,11 @@ static inline bool garnet_vt_surface_matches_output(const struct garnet_vt_surfa
 
 enum garnet_vt_pixel_source {
     GARNET_VT_PIXEL_SOURCE_NONE = 0,
-    GARNET_VT_PIXEL_SOURCE_SESSION_CREATE = 1,
-    GARNET_VT_PIXEL_SOURCE_SESSION_POOL = 2,
-    GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL = 3,
+    GARNET_VT_PIXEL_SOURCE_SESSION_POOL = 1,
+    GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL = 2,
 };
 
 struct garnet_vt_pixel_alloc_ops {
-    int32_t (*sessionCreate)(void *ctx, void **outBuffer);
     int32_t (*sessionPoolCreate)(void *ctx, void **outBuffer);
     int32_t (*fallbackPoolCreate)(void *ctx, void **outBuffer);
     bool (*validateBuffer)(void *ctx, void *buffer);
@@ -73,8 +72,6 @@ struct garnet_vt_pixel_alloc_ops {
 };
 
 struct garnet_vt_pixel_alloc_state {
-    bool sessionCreateSucceeded;
-    bool sessionCreateFailed;
     bool sessionPoolSucceeded;
     bool sessionDisabled;
 };
@@ -89,41 +86,21 @@ static inline int32_t garnet_vt_select_pixel_buffer(const struct garnet_vt_pixel
     if (!ops || !allocState || !outBuffer || !ops->validateBuffer || !ops->releaseBuffer)
         return GARNET_VT_STATUS_PARAMETER;
 
-    if (!allocState->sessionDisabled) {
-        if (!allocState->sessionCreateFailed && ops->sessionCreate) {
-            void *buf = NULL;
-            const int32_t st = ops->sessionCreate(ctx, &buf);
-            if (st == GARNET_VT_STATUS_OK && buf) {
-                if (ops->validateBuffer(ctx, buf)) {
-                    allocState->sessionCreateSucceeded = true;
-                    *outBuffer = buf;
-                    if (outSource) *outSource = GARNET_VT_PIXEL_SOURCE_SESSION_CREATE;
-                    return GARNET_VT_STATUS_OK;
-                }
-                ops->releaseBuffer(ctx, buf);
-                allocState->sessionDisabled = true;
-            } else {
-                if (buf) ops->releaseBuffer(ctx, buf);
-                if (!allocState->sessionCreateSucceeded) allocState->sessionCreateFailed = true;
+    if (!allocState->sessionDisabled && ops->sessionPoolCreate) {
+        void *buf = NULL;
+        const int32_t st = ops->sessionPoolCreate(ctx, &buf);
+        if (st == GARNET_VT_STATUS_OK && buf) {
+            if (ops->validateBuffer(ctx, buf)) {
+                allocState->sessionPoolSucceeded = true;
+                *outBuffer = buf;
+                if (outSource) *outSource = GARNET_VT_PIXEL_SOURCE_SESSION_POOL;
+                return GARNET_VT_STATUS_OK;
             }
-        }
-
-        if (!allocState->sessionDisabled && ops->sessionPoolCreate) {
-            void *buf = NULL;
-            const int32_t st = ops->sessionPoolCreate(ctx, &buf);
-            if (st == GARNET_VT_STATUS_OK && buf) {
-                if (ops->validateBuffer(ctx, buf)) {
-                    allocState->sessionPoolSucceeded = true;
-                    *outBuffer = buf;
-                    if (outSource) *outSource = GARNET_VT_PIXEL_SOURCE_SESSION_POOL;
-                    return GARNET_VT_STATUS_OK;
-                }
-                ops->releaseBuffer(ctx, buf);
-                allocState->sessionDisabled = true;
-            } else {
-                if (buf) ops->releaseBuffer(ctx, buf);
-                if (!allocState->sessionPoolSucceeded) allocState->sessionDisabled = true;
-            }
+            ops->releaseBuffer(ctx, buf);
+            allocState->sessionDisabled = true;
+        } else {
+            if (buf) ops->releaseBuffer(ctx, buf);
+            if (!allocState->sessionPoolSucceeded) allocState->sessionDisabled = true;
         }
     }
 
@@ -141,4 +118,21 @@ static inline int32_t garnet_vt_select_pixel_buffer(const struct garnet_vt_pixel
     *outBuffer = fallback;
     if (outSource) *outSource = GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL;
     return GARNET_VT_STATUS_OK;
+}
+
+/* AV1 Tier-3 coincide shares slotImages[] between VCN0 DPB reads and KCQ downloads;
+ * include live mapped DPB slots whenever the TU will not reset the DPB so VCN0 cannot
+ * transition a DPB image's layout ahead of an in-flight deferred KCQ download. */
+static inline uint32_t garnet_vt_av1_conflict_dpb_mask(const struct garnet_vt_av1_dpb *dpb,
+                                                       const struct garnet_vt_av1_tu_result *summary) {
+    if (!summary) return 0u;
+    uint32_t mask = (uint32_t)summary->dpbWrittenMask;
+    const bool dpbReset = summary->keyReset && summary->hasOutput;
+    if (!dpb || !dpb->initialized || dpbReset) return mask;
+    for (unsigned idx = 0u; idx < STD_VIDEO_AV1_NUM_REF_FRAMES; ++idx) {
+        const uint8_t slot = dpb->map[idx];
+        if (slot < STD_VIDEO_AV1_NUM_REF_FRAMES + 1u && dpb->slots[slot].valid)
+            mask |= 1u << slot;
+    }
+    return mask;
 }

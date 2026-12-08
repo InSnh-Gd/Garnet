@@ -1909,14 +1909,11 @@ struct mock_pixalloc_ctx {
     VkExtent2D visible;
     VkExtent2D coded;
     uint32_t expectedFourcc;
-    unsigned sessionCreateCalls;
     unsigned sessionPoolCalls;
     unsigned fallbackPoolCalls;
     unsigned liveBuffers;
-    int32_t sessionCreateStatus;
     int32_t sessionPoolStatus;
     int32_t fallbackPoolStatus;
-    struct mock_pixbuf sessionCreateProto;
     struct mock_pixbuf sessionPoolProto;
     struct mock_pixbuf fallbackPoolProto;
     struct garnet_vt_surface lastValidated;
@@ -1931,12 +1928,6 @@ static int32_t mock_alloc_from_proto(struct mock_pixalloc_ctx *ctx, int32_t stat
     ++ctx->liveBuffers;
     *outBuffer = buf;
     return GARNET_VT_STATUS_OK;
-}
-
-static int32_t mock_session_create_pb(void *ctxPtr, void **outBuffer) {
-    struct mock_pixalloc_ctx *ctx = ctxPtr;
-    ++ctx->sessionCreateCalls;
-    return mock_alloc_from_proto(ctx, ctx->sessionCreateStatus, &ctx->sessionCreateProto, outBuffer);
 }
 
 static int32_t mock_session_pool_pb(void *ctxPtr, void **outBuffer) {
@@ -2168,7 +2159,7 @@ static void test_decoder_lag_fixes_and_deferred_pipeline(void) {
     assert(garnet_vt_ring_submit_slot_deferred(&dev.handles, &ring, s0, true, true,
                                                GARNET_VT_DEFAULT_FRAME_DUR_NS, 0, 1u << 0, NULL) == VK_SUCCESS);
 
-    /* Reading valid slot 0 as reference while writing slot 1/2/3 must NOT drain. */
+    /* VP9 write-only check: reading valid slot 0 while writing slot 1/2/3 must NOT drain. */
     assert(!garnet_vt_ring_has_write_conflict(&ring, false, 1u << 1, slotImgs, 4u));
     assert(!garnet_vt_ring_has_write_conflict(&ring, false, (1u << 1) | (1u << 2) | (1u << 3), slotImgs, 4u));
     assert(!garnet_vt_ring_has_write_conflict(&ring, false, 0u, slotImgs, 4u));
@@ -2177,6 +2168,46 @@ static void test_decoder_lag_fixes_and_deferred_pipeline(void) {
     assert(garnet_vt_ring_has_write_conflict(&ring, false, (1u << 0) | (1u << 2), slotImgs, 4u));
     /* Force-drain conditions (e.g., show_existing_frame / resize / staging) MUST drain. */
     assert(garnet_vt_ring_has_write_conflict(&ring, true, 0u, slotImgs, 4u));
+
+    /* AV1 Tier-3 coincide DPB conflict policy: protect live mapped DPB slots against VCN0/KCQ layout races,
+     * while letting shown keyframe resets, dead/unmapped DPB slots, hidden frames, and grain mirrors pipeline. */
+    struct garnet_vt_av1_dpb av1Dpb = { .initialized = true };
+    memset(av1Dpb.map, UINT8_MAX, sizeof(av1Dpb.map));
+    memset(av1Dpb.mirrorMap, UINT8_MAX, sizeof(av1Dpb.mirrorMap));
+    av1Dpb.slots[0].valid = true;
+    av1Dpb.map[0] = 0u; /* slot 0 is live and in-flight on KCQ */
+    av1Dpb.slots[2].valid = true; /* slot 2 is dead/unmapped */
+
+    /* Inter frame writing slot 1 while live coincide slot 0 is in-flight MUST drain. */
+    const struct garnet_vt_av1_tu_result av1Inter = {
+        .frameCount = 1u, .decodeCount = 1u, .dpbWrittenMask = 1u << 1, .hasOutput = true, .keyReset = false,
+    };
+    const uint32_t interMask = garnet_vt_av1_conflict_dpb_mask(&av1Dpb, &av1Inter);
+    assert((interMask & (1u << 0)) != 0u && (interMask & (1u << 1)) != 0u && (interMask & (1u << 2)) == 0u);
+    assert(garnet_vt_ring_has_write_conflict(&ring, false, interMask, slotImgs, 4u));
+
+    /* Shown keyframe resets DPB: only checks dpbWrittenMask, so writing slot 1 does NOT drain slot 0. */
+    const struct garnet_vt_av1_tu_result av1ShownKey = {
+        .frameCount = 1u, .decodeCount = 1u, .dpbWrittenMask = 1u << 1, .hasOutput = true, .keyReset = true,
+    };
+    const uint32_t shownKeyMask = garnet_vt_av1_conflict_dpb_mask(&av1Dpb, &av1ShownKey);
+    assert(shownKeyMask == (1u << 1));
+    assert(!garnet_vt_ring_has_write_conflict(&ring, false, shownKeyMask, slotImgs, 4u));
+
+    /* Hidden keyframe does NOT reset DPB (matches commit_or_record_frame): live slot 0 MUST drain. */
+    const struct garnet_vt_av1_tu_result av1HiddenKey = {
+        .frameCount = 1u, .decodeCount = 1u, .dpbWrittenMask = 1u << 1, .hasOutput = false, .keyReset = true,
+    };
+    const uint32_t hiddenKeyMask = garnet_vt_av1_conflict_dpb_mask(&av1Dpb, &av1HiddenKey);
+    assert((hiddenKeyMask & (1u << 0)) != 0u);
+    assert(garnet_vt_ring_has_write_conflict(&ring, false, hiddenKeyMask, slotImgs, 4u));
+
+    /* Dead/unmapped in-flight DPB slot (unmap slot 0 so only slot 3 is live): inter frame pipelines cleanly. */
+    av1Dpb.map[0] = 3u;
+    av1Dpb.slots[3].valid = true;
+    const uint32_t unmappedMask = garnet_vt_av1_conflict_dpb_mask(&av1Dpb, &av1Inter);
+    assert((unmappedMask & (1u << 0)) == 0u && (unmappedMask & (1u << 3)) != 0u);
+    assert(!garnet_vt_ring_has_write_conflict(&ring, false, unmappedMask, slotImgs, 4u));
 
     /* Mirror conflict check: in-flight mirror[1] only conflicts when mirror[1] is written. */
     assert(garnet_vt_ring_begin_free_slot(&dev.handles, &ring, true, true, &s1) == VK_SUCCESS);
@@ -2269,7 +2300,7 @@ static void test_decoder_lag_fixes_and_deferred_pipeline(void) {
     garnet_vt_release_shared_device(shDec);
     free(engBacking);
 
-    /* (c) VTDecoderSessionCreatePixelBuffer preference, compatibility validation, and clean fallback. */
+    /* (c) VTDecoderSessionGetPixelBufferPool preference, compatibility validation, and clean fallback. */
     const struct garnet_vt_surface nv12Surf = {
         .id = 77u, .base = 0x10000u, .owner = (void *)0x10000u,
         .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 1920, .height = 1080,
@@ -2295,18 +2326,16 @@ static void test_decoder_lag_fixes_and_deferred_pipeline(void) {
     badBgraPb.surface.layout.format = VK_FORMAT_B8G8R8A8_UNORM;
 
     const struct garnet_vt_pixel_alloc_ops fullOps = {
-        .sessionCreate = mock_session_create_pb,
         .sessionPoolCreate = mock_session_pool_pb,
         .fallbackPoolCreate = mock_fallback_pool_pb,
         .validateBuffer = mock_validate_pb,
         .releaseBuffer = mock_release_pb,
     };
 
-    /* Case 1: Prefer VTDecoderSessionCreatePixelBuffer when available & compatible. */
+    /* Case 1: Prefer VTDecoderSessionGetPixelBufferPool when available & compatible. */
     struct mock_pixalloc_ctx pctx = {
         .expectedFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
         .visible = vis1080, .coded = coded1088, .expectedFourcc = GARNET_VT_PIXFMT_420V,
-        .sessionCreateStatus = GARNET_VT_STATUS_OK, .sessionCreateProto = goodPb,
         .sessionPoolStatus = GARNET_VT_STATUS_OK, .sessionPoolProto = goodPb,
         .fallbackPoolStatus = GARNET_VT_STATUS_OK, .fallbackPoolProto = goodPb,
     };
@@ -2314,53 +2343,51 @@ static void test_decoder_lag_fixes_and_deferred_pipeline(void) {
     void *chosen = NULL;
     enum garnet_vt_pixel_source src = GARNET_VT_PIXEL_SOURCE_NONE;
     assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
-    assert(src == GARNET_VT_PIXEL_SOURCE_SESSION_CREATE && chosen != NULL);
-    assert(pctx.sessionCreateCalls == 1u && pctx.sessionPoolCalls == 0u && pctx.fallbackPoolCalls == 0u);
+    assert(src == GARNET_VT_PIXEL_SOURCE_SESSION_POOL && chosen != NULL);
+    assert(pctx.sessionPoolCalls == 1u && pctx.fallbackPoolCalls == 0u);
     mock_release_pb(&pctx, chosen);
 
-    /* Transient failure after prior success falls back for 1 frame without permanently disabling sessionCreate. */
-    pctx.sessionCreateStatus = GARNET_VT_STATUS_ALLOC_FAILED;
+    /* Transient failure after prior success falls back for 1 frame without permanently disabling sessionPool. */
+    pctx.sessionPoolStatus = GARNET_VT_STATUS_ALLOC_FAILED;
     assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
-    assert(src == GARNET_VT_PIXEL_SOURCE_SESSION_POOL && !astate.sessionCreateFailed);
+    assert(src == GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL && !astate.sessionDisabled);
     mock_release_pb(&pctx, chosen);
-    pctx.sessionCreateStatus = GARNET_VT_STATUS_OK;
+    pctx.sessionPoolStatus = GARNET_VT_STATUS_OK;
     assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
-    assert(src == GARNET_VT_PIXEL_SOURCE_SESSION_CREATE);
+    assert(src == GARNET_VT_PIXEL_SOURCE_SESSION_POOL);
     mock_release_pb(&pctx, chosen);
     assert(pctx.liveBuffers == 0u);
 
-    /* Case 2: Initial sessionCreate failure latches off and uses sessionPool. */
+    /* Case 2: Initial sessionPool failure latches sessionDisabled and uses fallbackPool directly thereafter. */
     pctx = (struct mock_pixalloc_ctx){
         .expectedFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
         .visible = vis1080, .coded = coded1088, .expectedFourcc = GARNET_VT_PIXFMT_420V,
-        .sessionCreateStatus = GARNET_VT_STATUS_ALLOC_FAILED, .sessionCreateProto = goodPb,
-        .sessionPoolStatus = GARNET_VT_STATUS_OK, .sessionPoolProto = goodPb,
+        .sessionPoolStatus = GARNET_VT_STATUS_ALLOC_FAILED, .sessionPoolProto = goodPb,
         .fallbackPoolStatus = GARNET_VT_STATUS_OK, .fallbackPoolProto = goodPb,
     };
     astate = (struct garnet_vt_pixel_alloc_state){0};
     assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
-    assert(src == GARNET_VT_PIXEL_SOURCE_SESSION_POOL && astate.sessionCreateFailed);
+    assert(src == GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL && astate.sessionDisabled);
     mock_release_pb(&pctx, chosen);
     assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
-    assert(src == GARNET_VT_PIXEL_SOURCE_SESSION_POOL && pctx.sessionCreateCalls == 1u && pctx.sessionPoolCalls == 2u);
+    assert(src == GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL && pctx.sessionPoolCalls == 1u && pctx.fallbackPoolCalls == 2u);
     mock_release_pb(&pctx, chosen);
     assert(pctx.liveBuffers == 0u);
 
-    /* Case 3: Incompatible session pixel buffer (BGRA) falls back cleanly and latches sessionDisabled. */
+    /* Case 3: Incompatible session pool pixel buffer (BGRA) falls back cleanly and latches sessionDisabled. */
     pctx = (struct mock_pixalloc_ctx){
         .expectedFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
         .visible = vis1080, .coded = coded1088, .expectedFourcc = GARNET_VT_PIXFMT_420V,
-        .sessionCreateStatus = GARNET_VT_STATUS_OK, .sessionCreateProto = badBgraPb,
         .sessionPoolStatus = GARNET_VT_STATUS_OK, .sessionPoolProto = badBgraPb,
         .fallbackPoolStatus = GARNET_VT_STATUS_OK, .fallbackPoolProto = goodPb,
     };
     astate = (struct garnet_vt_pixel_alloc_state){0};
     assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
     assert(src == GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL && astate.sessionDisabled);
-    assert(pctx.sessionCreateCalls == 1u && pctx.sessionPoolCalls == 0u && pctx.fallbackPoolCalls == 1u);
+    assert(pctx.sessionPoolCalls == 1u && pctx.fallbackPoolCalls == 1u);
     mock_release_pb(&pctx, chosen);
     assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
-    assert(src == GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL && pctx.sessionCreateCalls == 1u && pctx.fallbackPoolCalls == 2u);
+    assert(src == GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL && pctx.sessionPoolCalls == 1u && pctx.fallbackPoolCalls == 2u);
     mock_release_pb(&pctx, chosen);
     assert(pctx.liveBuffers == 0u);
 
