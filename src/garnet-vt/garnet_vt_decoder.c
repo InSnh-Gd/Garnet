@@ -224,7 +224,7 @@ static void destroy_decoder_now(void *session) {
     garnet_vt_destroy_session(device, &state->video);
     free(state->vp9Sample);
     if (state->importLock) {
-        garnet_vt_import_purge(&state->imports);
+        garnet_vt_import_cache_destroy(&state->imports);
         pthread_mutex_destroy(&state->imports.lock);
     }
     garnet_vt_release_device(&state->owner);
@@ -793,6 +793,7 @@ static OSStatus start_decoder(VTVideoDecoderRef object, VTVideoDecoderSession ou
     state->initializedRingCond = true;
     if (pthread_mutex_init(&state->imports.lock, NULL)) goto failed;
     state->importLock = true;
+    if (!garnet_vt_import_async_init(&state->imports)) goto failed;
     state->retireQueue = dispatch_queue_create("org.garnet.vt.decoder.retire", DISPATCH_QUEUE_SERIAL);
     if (!state->retireQueue) goto failed;
     result = garnet_vt_ring_init(device, false, NULL, &state->ring);

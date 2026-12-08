@@ -1,10 +1,22 @@
 #pragma once
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "garnet_video_device.h"
+
+#define GARNET_VT_ALLOWED_CACHE_TTL_NS 2000000000ull
+
+struct garnet_vt_allowed_cache {
+    _Atomic uint64_t packed; /* bit 0: valid, bit 1: allowed, bits 63..2: checkedNs & ~3ull */
+    pthread_mutex_t lock;
+};
+
+#define GARNET_VT_ALLOWED_CACHE_INIT { .packed = 0, .lock = PTHREAD_MUTEX_INITIALIZER }
+
+typedef bool (*garnet_vt_allowed_eval_fn)(bool forceRefresh, void *ctx);
 
 struct garnet_vt_device {
     struct garnet_video_device handles;
@@ -44,6 +56,9 @@ uint32_t garnet_vt_shared_device_refcount(const struct garnet_vt_shared_device *
 VkResult garnet_vt_queue_submit(struct garnet_vt_device *device, VkQueue queue,
                                 uint32_t submitCount, const VkSubmitInfo *submits, VkFence fence);
 VkResult garnet_vt_queue_wait_idle(struct garnet_vt_device *device, VkQueue queue);
+bool garnet_vt_allowed_cache_eval(struct garnet_vt_allowed_cache *cache,
+                                  uint64_t nowNs, uint64_t ttlNs, bool forceRefresh,
+                                  garnet_vt_allowed_eval_fn evalFn, void *ctx);
 #ifdef __APPLE__
 bool garnet_vt_video_allowed(void);
 bool garnet_vt_video_allowed_refresh(void);

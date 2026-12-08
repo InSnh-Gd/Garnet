@@ -2404,21 +2404,265 @@ static void test_decoder_lag_fixes_and_deferred_pipeline(void) {
            atomic_load(&m.liveQueryPools) == 0);
 }
 
+/* ---------- 8. Async BO Eviction Cleanup & Monotonic TTL Video-Allowed Cache ---------- */
+
+static struct {
+    pthread_t callerThread;
+    pthread_mutex_t lock;
+    pthread_cond_t enteredCond;
+    pthread_cond_t releaseCond;
+    bool gateHold;
+    bool workerBlocked;
+    _Atomic unsigned otherThreadFrees;
+    _Atomic bool destroyReturned;
+} g_asyncEvict = {
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .enteredCond = PTHREAD_COND_INITIALIZER,
+    .releaseCond = PTHREAD_COND_INITIALIZER,
+};
+
+static VKAPI_ATTR void VKAPI_CALL async_evict_free_mem(VkDevice d, VkDeviceMemory mem,
+                                                       const VkAllocationCallbacks *a) {
+    assert(atomic_load(&m.destroyedDevices) == 0u);
+    const bool onOtherThread = !pthread_equal(pthread_self(), g_asyncEvict.callerThread);
+    if (onOtherThread) {
+        atomic_fetch_add(&g_asyncEvict.otherThreadFrees, 1u);
+        pthread_mutex_lock(&g_asyncEvict.lock);
+        if (g_asyncEvict.gateHold) {
+            g_asyncEvict.workerBlocked = true;
+            pthread_cond_broadcast(&g_asyncEvict.enteredCond);
+            while (g_asyncEvict.gateHold)
+                pthread_cond_wait(&g_asyncEvict.releaseCond, &g_asyncEvict.lock);
+        }
+        pthread_mutex_unlock(&g_asyncEvict.lock);
+    }
+    mk_free_mem(d, mem, a);
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL async_evict_dev_proc(VkDevice dev, const char *name) {
+    if (!strcmp(name, "vkFreeMemory")) return (PFN_vkVoidFunction)async_evict_free_mem;
+    return mk_dev_proc(dev, name);
+}
+
+static void *release_async_evict_gate_thread(void *arg) {
+    (void)arg;
+    usleep(5000);
+    /* cache_destroy MUST still be blocked waiting for the in-flight worker vkFreeMemory. */
+    assert(!atomic_load(&g_asyncEvict.destroyReturned));
+    pthread_mutex_lock(&g_asyncEvict.lock);
+    g_asyncEvict.gateHold = false;
+    pthread_cond_broadcast(&g_asyncEvict.releaseCond);
+    pthread_mutex_unlock(&g_asyncEvict.lock);
+    return NULL;
+}
+
+struct mock_allowed_ctx {
+    _Atomic bool allow;
+    _Atomic unsigned evalCount;
+    _Atomic unsigned forceRefreshCount;
+};
+
+static bool mock_allowed_eval(bool forceRefresh, void *ctxPtr) {
+    struct mock_allowed_ctx *ctx = ctxPtr;
+    atomic_fetch_add(&ctx->evalCount, 1u);
+    if (forceRefresh) atomic_fetch_add(&ctx->forceRefreshCount, 1u);
+    return atomic_load(&ctx->allow);
+}
+
+struct allowed_stress_arg {
+    struct garnet_vt_allowed_cache *cache;
+    struct mock_allowed_ctx *ctx;
+    _Atomic uint64_t *clockNs;
+    uint32_t threadIdx;
+};
+
+static void *allowed_cache_stress_worker(void *argPtr) {
+    struct allowed_stress_arg *arg = argPtr;
+    for (uint32_t i = 0; i < 1000u; ++i) {
+        const uint64_t now = atomic_fetch_add(arg->clockNs, 5000000ull);
+        const bool force = (arg->threadIdx == 0u && (i % 128u) == 0u);
+        const bool ok = garnet_vt_allowed_cache_eval(arg->cache, now, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                                     force, mock_allowed_eval, arg->ctx);
+        assert(ok);
+    }
+    return NULL;
+}
+
+static void test_async_import_eviction_and_allowed_ttl_cache(void) {
+    /* (a) Async off-critical-path BO eviction + synchronous drain barrier on cache destroy. */
+    mock_init();
+    atomic_store(&mockOwnerRefs, 0);
+    atomic_store(&m.manualTimeline, false);
+
+    g_asyncEvict.callerThread = pthread_self();
+    pthread_mutex_lock(&g_asyncEvict.lock);
+    g_asyncEvict.gateHold = true;
+    g_asyncEvict.workerBlocked = false;
+    pthread_mutex_unlock(&g_asyncEvict.lock);
+    atomic_store(&g_asyncEvict.otherThreadFrees, 0u);
+    atomic_store(&g_asyncEvict.destroyReturned, false);
+
+    struct garnet_vt_device dev;
+    assert(garnet_vt_acquire_device(&dev, NULL, mk_inst_proc, VK_QUEUE_VIDEO_DECODE_BIT_KHR, true) == VK_SUCCESS);
+    struct garnet_vt_import_device imp;
+    init_mock_imports(&dev.handles, &imp);
+    imp.proc = async_evict_dev_proc;
+    assert(garnet_vt_import_async_init(&imp));
+
+    const uint32_t totalSurfaces = GARNET_VT_IMPORT_SLOTS + 4u;
+    void *backings[GARNET_VT_IMPORT_SLOTS + 4u] = {0};
+    struct garnet_vt_surface surfs[GARNET_VT_IMPORT_SLOTS + 4u];
+    const VkImage img = (VkImage)(uintptr_t)0x5555;
+    const VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0x6666;
+    for (uint32_t i = 0; i < totalSurfaces; ++i) {
+        assert(posix_memalign(&backings[i], 4096, 65536u) == 0);
+        surfs[i] = (struct garnet_vt_surface){
+            .id = 5000u + i,
+            .base = (uintptr_t)backings[i],
+            .owner = backings[i],
+            .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 128, .height = 64,
+                        .bytes = 128u * 96u, .offset = {0, 128u * 64u}, .pitch = {128, 128} },
+        };
+    }
+
+    /* Warm all 24 slots: zero evictions, background thread stays unspawned. */
+    for (uint32_t i = 0; i < GARNET_VT_IMPORT_SLOTS; ++i) {
+        struct garnet_vt_frame frame;
+        assert(garnet_vt_prepare_frame(&imp, &surfs[i], img, cmd, true, &frame) == VK_SUCCESS);
+        assert(garnet_vt_retire_frame(&imp, &frame, 0) == VK_SUCCESS);
+    }
+    assert(imp.evictions == 0u && !imp.cleanup.threadStarted);
+    assert(atomic_load(&m.liveBuffers) == GARNET_VT_IMPORT_SLOTS);
+    assert(atomic_load(&m.liveMemories) == GARNET_VT_IMPORT_SLOTS);
+    assert(atomic_load(&mockOwnerRefs) == (int)GARNET_VT_IMPORT_SLOTS);
+
+    /* Evict 4 entries while worker is gated inside vkFreeMemory: caller MUST NOT block! */
+    for (uint32_t i = GARNET_VT_IMPORT_SLOTS; i < totalSurfaces; ++i) {
+        struct garnet_vt_frame frame;
+        assert(garnet_vt_prepare_frame(&imp, &surfs[i], img, cmd, true, &frame) == VK_SUCCESS);
+        assert(frame.transfers.evictedCount == 1u);
+        assert(garnet_vt_retire_frame(&imp, &frame, 0) == VK_SUCCESS);
+    }
+    assert(imp.evictions == 4u);
+
+    /* Confirm worker thread picked up the first eviction on a non-caller thread. */
+    pthread_mutex_lock(&g_asyncEvict.lock);
+    while (!g_asyncEvict.workerBlocked)
+        pthread_cond_wait(&g_asyncEvict.enteredCond, &g_asyncEvict.lock);
+    pthread_mutex_unlock(&g_asyncEvict.lock);
+    assert(atomic_load(&g_asyncEvict.otherThreadFrees) >= 1u);
+
+    /* Release gate shortly after entering cache_destroy to prove synchronous teardown barrier. */
+    pthread_t releaser;
+    assert(pthread_create(&releaser, NULL, release_async_evict_gate_thread, NULL) == 0);
+    assert(garnet_vt_import_cache_destroy(&imp));
+    atomic_store(&g_asyncEvict.destroyReturned, true);
+    assert(pthread_join(releaser, NULL) == 0);
+
+    /* All 4 evicted BOs freed on background worker; all 24 remaining freed on purge; zero leaks before vkDestroyDevice. */
+    assert(atomic_load(&g_asyncEvict.otherThreadFrees) == 4u);
+    assert(imp.cleanup.asyncEnqueued == 4u && imp.cleanup.asyncDestroyed == 4u);
+    assert(!imp.cleanup.initialized && !imp.cleanup.threadStarted);
+    assert(atomic_load(&m.liveBuffers) == 0u && atomic_load(&m.liveMemories) == 0u);
+    assert(atomic_load(&mockOwnerRefs) == 0);
+    /* Double destroy is a safe no-op. */
+    assert(garnet_vt_import_cache_destroy(&imp));
+
+    pthread_mutex_destroy(&imp.lock);
+    garnet_vt_release_device(&dev);
+    assert(atomic_load(&m.destroyedDevices) == 1u);
+    for (uint32_t i = 0; i < totalSurfaces; ++i) free(backings[i]);
+
+    /* (b) garnet_vt_allowed_cache_eval() 2 s monotonic TTL caching, expiry, forceRefresh, and MT safety. */
+    struct garnet_vt_allowed_cache cache = GARNET_VT_ALLOWED_CACHE_INIT;
+    struct mock_allowed_ctx actx = { .allow = true, .evalCount = 0u, .forceRefreshCount = 0u };
+    const uint64_t t0 = 10000000000ull; /* 10.0 s */
+    assert(garnet_vt_allowed_cache_eval(&cache, t0, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 1u);
+
+    /* 120 frames across [10.0 s, 11.999999 s] hit cache with zero re-evaluations. */
+    for (uint64_t f = 0; f < 120u; ++f) {
+        const uint64_t ts = t0 + f * 16666666ull;
+        assert(garnet_vt_allowed_cache_eval(&cache, ts, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                            false, mock_allowed_eval, &actx) == true);
+    }
+    assert(atomic_load(&actx.evalCount) == 1u);
+
+    /* Kill-file toggle stays cached until TTL boundary, then re-evaluates at t0 + 2.0 s. */
+    atomic_store(&actx.allow, false);
+    assert(garnet_vt_allowed_cache_eval(&cache, t0 + GARNET_VT_ALLOWED_CACHE_TTL_NS - 4ull,
+                                        GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 1u);
+    assert(garnet_vt_allowed_cache_eval(&cache, t0 + GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == false);
+    assert(atomic_load(&actx.evalCount) == 2u);
+    assert(garnet_vt_allowed_cache_eval(&cache, t0 + GARNET_VT_ALLOWED_CACHE_TTL_NS + 500000000ull,
+                                        GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == false);
+    assert(atomic_load(&actx.evalCount) == 2u);
+
+    /* forceRefresh bypasses TTL immediately and advances the cached timestamp. */
+    atomic_store(&actx.allow, true);
+    const uint64_t tRefresh = t0 + GARNET_VT_ALLOWED_CACHE_TTL_NS + 500000000ull;
+    assert(garnet_vt_allowed_cache_eval(&cache, tRefresh, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        true, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 3u && atomic_load(&actx.forceRefreshCount) == 1u);
+    assert(garnet_vt_allowed_cache_eval(&cache, tRefresh + 1500000000ull, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 3u);
+    assert(garnet_vt_allowed_cache_eval(&cache, tRefresh + GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 4u);
+
+    /* Backward clock edge case fails open to re-evaluation without unsigned underflow. */
+    assert(garnet_vt_allowed_cache_eval(&cache, 0ull, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 5u);
+    /* Timestamp 0 itself is valid and cached within TTL. */
+    assert(garnet_vt_allowed_cache_eval(&cache, 1000000ull, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 5u);
+
+    /* Concurrent multi-thread stress across TTL expiry and forceRefresh under ASan+UBSan. */
+    struct garnet_vt_allowed_cache mtCache = GARNET_VT_ALLOWED_CACHE_INIT;
+    struct mock_allowed_ctx mtCtx = { .allow = true, .evalCount = 0u, .forceRefreshCount = 0u };
+    _Atomic uint64_t mtClock = 1000000000ull;
+    pthread_t workers[4];
+    struct allowed_stress_arg args[4];
+    for (uint32_t i = 0; i < 4u; ++i) {
+        args[i] = (struct allowed_stress_arg){
+            .cache = &mtCache, .ctx = &mtCtx, .clockNs = &mtClock, .threadIdx = i,
+        };
+        assert(pthread_create(&workers[i], NULL, allowed_cache_stress_worker, &args[i]) == 0);
+    }
+    for (uint32_t i = 0; i < 4u; ++i) assert(pthread_join(workers[i], NULL) == 0);
+    /* 4000 calls spanning ~20 s + ~8 forced refreshes: far fewer than 4000 evals! */
+    assert(atomic_load(&mtCtx.evalCount) >= 8u && atomic_load(&mtCtx.evalCount) < 100u);
+    pthread_mutex_destroy(&mtCache.lock);
+    pthread_mutex_destroy(&cache.lock);
+}
+
 int main(void) {
     test_queue_locking_and_shared_device();
-    puts("PASS 1/7 Per-queue VkQueue locking, RADV bundle path, and refcounted shared device");
+    puts("PASS 1/8 Per-queue VkQueue locking, RADV bundle path, and refcounted shared device");
     test_async_3slot_ring_pipeline();
-    puts("PASS 2/7 Bounded 3-slot async decode/encode ring pipeline and clean Flush drain");
+    puts("PASS 2/8 Bounded 3-slot async decode/encode ring pipeline and clean Flush drain");
     test_fault_recovery_and_async_teardown();
-    puts("PASS 3/7 Fault recovery, MalfunctionErr mapping, DPB clear, and async wedged-session teardown");
+    puts("PASS 3/8 Fault recovery, MalfunctionErr mapping, DPB clear, and async wedged-session teardown");
     test_edge_cases_and_telemetry();
-    puts("PASS 4/7 Portrait zero-copy IOSurface, VP9 SVC >2x fail-closed, AV1 10/12-bit + grain, HEVC HDR, 1/fps telemetry");
+    puts("PASS 4/8 Portrait zero-copy IOSurface, VP9 SVC >2x fail-closed, AV1 10/12-bit + grain, HEVC HDR, 1/fps telemetry");
     test_shared_va_gva_engine();
-    puts("PASS 5/7 Shared C H.264/HEVC decode & H.264 encode engine interface with concurrent stress");
+    puts("PASS 5/8 Shared C H.264/HEVC decode & H.264 encode engine interface with concurrent stress");
     test_pr_encoder_pixel_formats_color_and_props();
-    puts("PASS 6/7 PR encoder pixel formats, Unspecified color VUI omit, and benign NLE property allowlist");
+    puts("PASS 6/8 PR encoder pixel formats, Unspecified color VUI omit, and benign NLE property allowlist");
     test_decoder_lag_fixes_and_deferred_pipeline();
-    puts("PASS 7/7 Invalidated async emit, AV1/VP9 write-conflict narrowing, session pixel buffer fallback, deferred VCN0->KCQ");
-    puts("ALL 7/7 GARNET-VT CORE HARDENING SUITES PASSED");
+    puts("PASS 7/8 Invalidated async emit, AV1/VP9 write-conflict narrowing, session pixel buffer fallback, deferred VCN0->KCQ");
+    test_async_import_eviction_and_allowed_ttl_cache();
+    puts("PASS 8/8 Async off-critical-path BO eviction drain and 2 s monotonic TTL video-allowed cache");
+    puts("ALL 8/8 GARNET-VT CORE HARDENING SUITES PASSED");
     return 0;
 }

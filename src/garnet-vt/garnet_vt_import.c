@@ -1,5 +1,6 @@
 #include "garnet_vt_import.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #define VulkanProc(context, name) ((PFN_##name)(context)->proc((context)->device, #name))
@@ -60,6 +61,11 @@ void garnet_vt_cache_unref(struct garnet_vt_import_device *device, VkDeviceMemor
     }
 }
 
+struct garnet_vt_import_cleanup_node {
+    struct garnet_vt_import_entry entry;
+    struct garnet_vt_import_cleanup_node *next;
+};
+
 static void destroy_entry(struct garnet_vt_import_device *device, const struct garnet_vt_import_entry *entry) {
     if (entry->buffer) {
         PFN_vkDestroyBuffer destroyBuffer = VulkanProc(device, vkDestroyBuffer);
@@ -72,14 +78,182 @@ static void destroy_entry(struct garnet_vt_import_device *device, const struct g
     if (entry->owner && device->release) device->release(entry->owner);
 }
 
-static void destroy_evicted_list(struct garnet_vt_import_device *device,
-                                 struct garnet_vt_import_entry *entries, uint32_t *count) {
+/* Destroys evicted host-import BOs off the serial decode retirement queue so
+ * gem_va unmap / bo_free latency does not stall frame presentation. */
+static void *import_cleanup_worker_main(void *arg) {
+    struct garnet_vt_import_device *device = arg;
+    struct garnet_vt_import_cleanup *c = &device->cleanup;
+    for (;;) {
+        pthread_mutex_lock(&c->lock);
+        while (!c->stopping && !c->head)
+            pthread_cond_wait(&c->cond, &c->lock);
+        if (!c->head) {
+            pthread_cond_broadcast(&c->drainedCond);
+            pthread_mutex_unlock(&c->lock);
+            return NULL;
+        }
+        struct garnet_vt_import_cleanup_node *batch = c->head;
+        c->head = c->tail = NULL;
+        ++c->inFlight;
+        pthread_mutex_unlock(&c->lock);
+
+        uint64_t destroyedNow = 0;
+        while (batch) {
+            struct garnet_vt_import_cleanup_node *node = batch;
+            batch = node->next;
+            destroy_entry(device, &node->entry);
+            free(node);
+            ++destroyedNow;
+        }
+
+        pthread_mutex_lock(&c->lock);
+        --c->inFlight;
+        c->asyncDestroyed += destroyedNow;
+        if (!c->head && c->inFlight == 0u)
+            pthread_cond_broadcast(&c->drainedCond);
+        pthread_mutex_unlock(&c->lock);
+    }
+}
+
+static bool enqueue_evicted_async(struct garnet_vt_import_device *device,
+                                  const struct garnet_vt_import_entry *entries, uint32_t count) {
+    if (!device || !device->cleanup.initialized || !count) return false;
+    struct garnet_vt_import_cleanup_node *head = NULL, *tail = NULL;
+    uint32_t built = 0;
+    for (uint32_t index = 0; index < count; ++index) {
+        if (!entries[index].buffer && !entries[index].memory && !entries[index].owner) continue;
+        struct garnet_vt_import_cleanup_node *node = calloc(1, sizeof(*node));
+        if (!node) {
+            while (head) {
+                struct garnet_vt_import_cleanup_node *next = head->next;
+                free(head);
+                head = next;
+            }
+            return false;
+        }
+        node->entry = entries[index];
+        if (tail) tail->next = node;
+        else head = node;
+        tail = node;
+        ++built;
+    }
+    if (!built) return true;
+
+    struct garnet_vt_import_cleanup *c = &device->cleanup;
+    pthread_mutex_lock(&c->lock);
+    if (!c->initialized || c->stopping) {
+        pthread_mutex_unlock(&c->lock);
+        while (head) {
+            struct garnet_vt_import_cleanup_node *next = head->next;
+            free(head);
+            head = next;
+        }
+        return false;
+    }
+    if (!c->threadStarted) {
+        if (pthread_create(&c->thread, NULL, import_cleanup_worker_main, device) != 0) {
+            pthread_mutex_unlock(&c->lock);
+            while (head) {
+                struct garnet_vt_import_cleanup_node *next = head->next;
+                free(head);
+                head = next;
+            }
+            return false;
+        }
+        c->threadStarted = true;
+    }
+    if (c->tail) c->tail->next = head;
+    else c->head = head;
+    c->tail = tail;
+    c->asyncEnqueued += built;
+    pthread_cond_signal(&c->cond);
+    pthread_mutex_unlock(&c->lock);
+    return true;
+}
+
+static void destroy_evicted_list_sync(struct garnet_vt_import_device *device,
+                                      struct garnet_vt_import_entry *entries, uint32_t *count) {
     const uint32_t n = *count;
     *count = 0;
     for (uint32_t index = 0; index < n; ++index) {
         destroy_entry(device, &entries[index]);
         entries[index] = (struct garnet_vt_import_entry){0};
     }
+}
+
+static void destroy_evicted_list(struct garnet_vt_import_device *device,
+                                 struct garnet_vt_import_entry *entries, uint32_t *count) {
+    const uint32_t n = *count;
+    *count = 0;
+    if (!n) return;
+    if (enqueue_evicted_async(device, entries, n)) {
+        for (uint32_t index = 0; index < n; ++index)
+            entries[index] = (struct garnet_vt_import_entry){0};
+        return;
+    }
+    for (uint32_t index = 0; index < n; ++index) {
+        destroy_entry(device, &entries[index]);
+        entries[index] = (struct garnet_vt_import_entry){0};
+    }
+}
+
+bool garnet_vt_import_async_init(struct garnet_vt_import_device *device) {
+    if (!device) return false;
+    struct garnet_vt_import_cleanup *c = &device->cleanup;
+    if (c->initialized) return true;
+    memset(c, 0, sizeof(*c));
+    if (pthread_mutex_init(&c->lock, NULL) != 0) return false;
+    if (pthread_cond_init(&c->cond, NULL) != 0) {
+        pthread_mutex_destroy(&c->lock);
+        return false;
+    }
+    if (pthread_cond_init(&c->drainedCond, NULL) != 0) {
+        pthread_cond_destroy(&c->cond);
+        pthread_mutex_destroy(&c->lock);
+        return false;
+    }
+    c->initialized = true;
+    return true;
+}
+
+void garnet_vt_import_async_drain(struct garnet_vt_import_device *device) {
+    if (!device || !device->cleanup.initialized) return;
+    struct garnet_vt_import_cleanup *c = &device->cleanup;
+    pthread_mutex_lock(&c->lock);
+    while (c->head || c->inFlight > 0u)
+        pthread_cond_wait(&c->drainedCond, &c->lock);
+    pthread_mutex_unlock(&c->lock);
+}
+
+bool garnet_vt_import_cache_destroy(struct garnet_vt_import_device *device) {
+    if (!device) return true;
+    const bool allIdle = garnet_vt_import_purge(device);
+    struct garnet_vt_import_cleanup *c = &device->cleanup;
+    if (!c->initialized) return allIdle;
+
+    pthread_mutex_lock(&c->lock);
+    c->stopping = true;
+    const bool join = c->threadStarted;
+    pthread_cond_broadcast(&c->cond);
+    pthread_mutex_unlock(&c->lock);
+    if (join) pthread_join(c->thread, NULL);
+
+    struct garnet_vt_import_cleanup_node *rem = c->head;
+    c->head = c->tail = NULL;
+    while (rem) {
+        struct garnet_vt_import_cleanup_node *next = rem->next;
+        destroy_entry(device, &rem->entry);
+        free(rem);
+        rem = next;
+    }
+    pthread_cond_destroy(&c->drainedCond);
+    pthread_cond_destroy(&c->cond);
+    pthread_mutex_destroy(&c->lock);
+    c->initialized = false;
+    c->threadStarted = false;
+    c->stopping = false;
+    c->inFlight = 0u;
+    return allIdle;
 }
 
 static void destroy_staging(struct garnet_vt_import_device *device, struct garnet_vt_staging *staging) {
@@ -118,8 +292,9 @@ bool garnet_vt_import_purge(struct garnet_vt_import_device *device) {
         device->staging = (struct garnet_vt_staging){0};
     }
     pthread_mutex_unlock(&device->lock);
-    destroy_evicted_list(device, doomed, &doomedCount);
+    destroy_evicted_list_sync(device, doomed, &doomedCount);
     if (staging.buffer || staging.memory) destroy_staging(device, &staging);
+    garnet_vt_import_async_drain(device);
     return allIdle;
 }
 
@@ -231,7 +406,8 @@ static VkResult import_whole_surface(struct garnet_vt_import_device *device, con
         batch->memory = cached->memory;
         duplicate = (struct garnet_vt_import_entry){ .buffer = buffer, .memory = memory, .owner = surface->owner };
         pthread_mutex_unlock(&device->lock);
-        destroy_entry(device, &duplicate);
+        uint32_t dupCount = 1u;
+        destroy_evicted_list(device, &duplicate, &dupCount);
         return VK_SUCCESS;
     }
 
@@ -250,7 +426,8 @@ static VkResult import_whole_surface(struct garnet_vt_import_device *device, con
     if (!slot) {
         pthread_mutex_unlock(&device->lock);
         duplicate = (struct garnet_vt_import_entry){ .buffer = buffer, .memory = memory, .owner = surface->owner };
-        destroy_entry(device, &duplicate);
+        uint32_t dupCount = 1u;
+        destroy_evicted_list(device, &duplicate, &dupCount);
         destroy_evicted_list(device, batch->evicted, &batch->evictedCount);
         destroy_evicted_list(device, overflow, &overflowCount);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;

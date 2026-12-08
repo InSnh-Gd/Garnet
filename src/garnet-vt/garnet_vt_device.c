@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <time.h>
 
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
@@ -309,6 +310,46 @@ bool garnet_vt_radv_path(const char *bridge, char *path, size_t capacity) {
     return true;
 }
 
+static bool allowed_cache_hit(uint64_t packed, uint64_t nowNs, uint64_t ttlNs, bool *allowedOut) {
+    if ((packed & 1ull) == 0ull || ttlNs == 0ull) return false;
+    const uint64_t qNow = nowNs & ~3ull;
+    const uint64_t cachedNs = packed & ~3ull;
+    if (qNow < cachedNs || (qNow - cachedNs) >= ttlNs) return false;
+    *allowedOut = (packed & 2ull) != 0ull;
+    return true;
+}
+
+/* Lock-free monotonic TTL cache for garnet_vt_video_allowed() so per-frame
+ * decode checks do not invoke stat()/open()/lstat() on every frame while still
+ * observing kill-file or denylist updates within ttlNs. */
+bool garnet_vt_allowed_cache_eval(struct garnet_vt_allowed_cache *cache,
+                                  uint64_t nowNs, uint64_t ttlNs, bool forceRefresh,
+                                  garnet_vt_allowed_eval_fn evalFn, void *ctx) {
+    if (!evalFn) return false;
+    if (!cache) return evalFn(forceRefresh, ctx);
+
+    if (!forceRefresh) {
+        bool cached = false;
+        const uint64_t packed = atomic_load_explicit(&cache->packed, memory_order_acquire);
+        if (allowed_cache_hit(packed, nowNs, ttlNs, &cached)) return cached;
+    }
+
+    pthread_mutex_lock(&cache->lock);
+    if (!forceRefresh) {
+        bool cached = false;
+        const uint64_t packed = atomic_load_explicit(&cache->packed, memory_order_acquire);
+        if (allowed_cache_hit(packed, nowNs, ttlNs, &cached)) {
+            pthread_mutex_unlock(&cache->lock);
+            return cached;
+        }
+    }
+    const bool allowed = evalFn(forceRefresh, ctx);
+    const uint64_t nextPacked = (nowNs & ~3ull) | (allowed ? 2ull : 0ull) | 1ull;
+    atomic_store_explicit(&cache->packed, nextPacked, memory_order_release);
+    pthread_mutex_unlock(&cache->lock);
+    return allowed;
+}
+
 #ifdef __APPLE__
 static pthread_mutex_t denylist_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
@@ -499,12 +540,35 @@ static bool video_allowed_internal(bool forceRefresh) {
                                  haveProbe, abiMinor, infoFlags);
 }
 
+static struct garnet_vt_allowed_cache video_allowed_cache = GARNET_VT_ALLOWED_CACHE_INIT;
+
+static bool monotonic_now_ns(uint64_t *outNs) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0) return false;
+    *outNs = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    return true;
+}
+
+static bool video_allowed_eval_cb(bool forceRefresh, void *ctx) {
+    (void)ctx;
+    return video_allowed_internal(forceRefresh);
+}
+
 bool garnet_vt_video_allowed(void) {
-    return video_allowed_internal(false);
+    uint64_t nowNs = 0;
+    if (!monotonic_now_ns(&nowNs)) return video_allowed_internal(false);
+    return garnet_vt_allowed_cache_eval(&video_allowed_cache, nowNs, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, video_allowed_eval_cb, NULL);
 }
 
 bool garnet_vt_video_allowed_refresh(void) {
-    return video_allowed_internal(true);
+    uint64_t nowNs = 0;
+    if (!monotonic_now_ns(&nowNs)) {
+        atomic_store_explicit(&video_allowed_cache.packed, 0ull, memory_order_release);
+        return video_allowed_internal(true);
+    }
+    return garnet_vt_allowed_cache_eval(&video_allowed_cache, nowNs, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        true, video_allowed_eval_cb, NULL);
 }
 
 bool garnet_vt_videotoolbox_loaded(void) {

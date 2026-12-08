@@ -33,6 +33,23 @@ struct garnet_vt_staging {
     bool coherent;
 };
 
+struct garnet_vt_import_cleanup_node;
+
+struct garnet_vt_import_cleanup {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    pthread_cond_t drainedCond;
+    pthread_t thread;
+    bool initialized;
+    bool threadStarted;
+    bool stopping;
+    uint32_t inFlight;
+    struct garnet_vt_import_cleanup_node *head;
+    struct garnet_vt_import_cleanup_node *tail;
+    uint64_t asyncEnqueued;
+    uint64_t asyncDestroyed;
+};
+
 struct garnet_vt_import_device {
     VkInstance instance;
     VkPhysicalDevice physicalDevice;
@@ -49,6 +66,7 @@ struct garnet_vt_import_device {
     uint64_t hits, misses, evictions, stagingFallbacks;
     struct garnet_vt_import_entry entries[GARNET_VT_IMPORT_SLOTS];
     struct garnet_vt_staging staging;
+    struct garnet_vt_import_cleanup cleanup;
 };
 
 struct garnet_vt_surface {
@@ -92,6 +110,9 @@ VkDeviceMemory garnet_vt_cache_acquire(struct garnet_vt_import_device *device, s
 struct garnet_vt_import_entry *garnet_vt_cache_reserve(struct garnet_vt_import_device *device, uint64_t bytes,
                                                        struct garnet_vt_import_entry *evicted);
 void garnet_vt_cache_unref(struct garnet_vt_import_device *device, VkDeviceMemory memory);
+bool garnet_vt_import_async_init(struct garnet_vt_import_device *device);
+void garnet_vt_import_async_drain(struct garnet_vt_import_device *device);
+bool garnet_vt_import_cache_destroy(struct garnet_vt_import_device *device);
 bool garnet_vt_import_purge(struct garnet_vt_import_device *device);
 
 void garnet_vt_release_memory(struct garnet_vt_import_device *device, VkDeviceMemory memory);
