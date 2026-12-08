@@ -82,6 +82,13 @@ struct DeviceContext {
                !__atomic_load_n(&gfxoffFaulted, __ATOMIC_ACQUIRE) &&
                !__atomic_load_n(&gfxoffHwAllowed, __ATOMIC_ACQUIRE);
     }
+
+    // Teardown-only awake check after WillSleep/Shutdown sets gfxoffPowerQuarantined and
+    // gfx_off_teardown() confirms DisallowGfxOff succeeded while MP1 is still live.
+    bool gfxoffHwAwakeForTeardown() const {
+        return !__atomic_load_n(&gfxoffFaulted, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&gfxoffHwAllowed, __ATOMIC_ACQUIRE);
+    }
 };
 
 static inline void storeFence() {

@@ -80,17 +80,17 @@ kern_return_t gmc_bind_existing(DeviceContext &dev, GMCContext &gmc, uint64_t bu
 
 kern_return_t gmc_hdp_flush(const DeviceContext &) { return kIOReturnSuccess; }
 
-kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAddQueueInput &) {
+kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAddQueueInput &, bool) {
     return kIOReturnUnsupported;
 }
 
 kern_return_t mes_submit_pkt(const DeviceContext &, MESContext &, MESPipe,
-                             const uint32_t *, uint32_t, uint64_t) {
+                             const uint32_t *, uint32_t, uint64_t, bool) {
     return kIOReturnUnsupported;
 }
 
 kern_return_t mes_remove_hw_queue_flags(const DeviceContext &, MESContext &,
-                                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+                                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool) {
     return kIOReturnUnsupported;
 }
 } // namespace amdgpu

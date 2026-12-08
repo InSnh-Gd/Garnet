@@ -68,6 +68,7 @@ kern_return_t rlc_wait_for_autoload_complete(const DeviceContext &dev, RLCContex
 kern_return_t rlc_setup_csb_buffer(const DeviceContext &dev, GMCContext &gmc, RLCContext &rlc);
 kern_return_t rlc_enable_srm(const DeviceContext &dev, RLCContext &rlc);
 kern_return_t rlc_init_full(const DeviceContext &dev, GMCContext &gmc, RLCContext &rlc);
-kern_return_t rlc_set_clock_gating(const DeviceContext &dev, bool enable, bool includeSdma1 = true);
+kern_return_t rlc_set_clock_gating(const DeviceContext &dev, bool enable, bool includeSdma1 = true,
+                                   bool callerOwnsGfxOff = false);
 
 } // namespace amdgpu

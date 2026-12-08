@@ -575,7 +575,7 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
     if (dev.smuOnline && !smuFaulted) {
         (void)smu_teardown_unclamp_gfxclk(dev, ctx.smu);
     }
-    (void)gfx_off_teardown(dev, ctx.smu);
+    const kern_return_t goTeardownKr = gfx_off_teardown(dev, ctx.smu);
     ctx.gfxOffAllowed = false;
 
     // 2. Quiesce VCN before tearing down MMHUB/GC/SMU.
@@ -587,8 +587,9 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
     }
 
     // 3. Disable GFX12 clock gating before halting SDMA/CP/MES.
-    if (ctx.rlc.inited && !smuFaulted) {
-        (void)rlc_set_clock_gating(dev, false, dev.ip.isResolved(IPBlock::SDMA1));
+    if (ctx.rlc.inited && !smuFaulted && goTeardownKr == kIOReturnSuccess) {
+        (void)rlc_set_clock_gating(dev, false, dev.ip.isResolved(IPBlock::SDMA1),
+                                   /*callerOwnsGfxOff=*/true);
     }
 
     // 4. Quiesce SDMA instances (preserve VRAM/GART backing; continue-on-error in S5 best-effort mode).

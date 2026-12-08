@@ -345,11 +345,15 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         auto &mes = gCtx->mes;
 
         // Reset and re-map KGQ via MES, passing guilty VMID (not hardcoded 0).
+        // Outer gfxGuard already holds GFXOFF disallowed; pass callerHoldsGfxOff=true
+        // so MES/CP helpers never nest SmuSeq inside gRingLock.
         const kern_return_t resetKr = mes_reset_legacy_gfx_queue(
-            dev, mes, 0u, 0u, resetVmid, cp.mqd_bus, cp.doorbell_index, cp.wptr_gpu_addr);
+            dev, mes, 0u, 0u, resetVmid, cp.mqd_bus, cp.doorbell_index, cp.wptr_gpu_addr,
+            /*callerHoldsGfxOff=*/true);
         const uint32_t rmFlags = mes_remove_after_reset_flags(resetKr == kIOReturnSuccess, mes.sched_version);
         const kern_return_t rmKr = mes_remove_hw_queue_flags(
-            dev, mes, kMESQueueType_GFX, 0u, 0u, cp.doorbell_index, rmFlags);
+            dev, mes, kMESQueueType_GFX, 0u, 0u, cp.doorbell_index, rmFlags,
+            /*callerHoldsGfxOff=*/true);
         if (rmKr != kIOReturnSuccess) {
             ++gG2Stat.failReset;
             failTag = "g2-remove-failed";
@@ -371,7 +375,9 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
                     static_cast<uint8_t *>(cp.wb_cpu) + kCPWBOffsetWptr) = 0ull;
             }
             const kern_return_t mqdKr = cp_gfx_mqd_init(dev, cp);
-            const kern_return_t mapKr = (mqdKr == kIOReturnSuccess) ? cp_map_gfx_kgq_mes(dev, cp, mes) : mqdKr;
+            const kern_return_t mapKr = (mqdKr == kIOReturnSuccess)
+                ? cp_map_gfx_kgq_mes(dev, cp, mes, /*callerHoldsGfxOff=*/true)
+                : mqdKr;
             if (mapKr != kIOReturnSuccess) {
                 ++gG2Stat.failMap;
                 failTag = "g2-remap-failed";

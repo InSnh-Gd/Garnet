@@ -27,7 +27,7 @@ kern_return_t sysmem_alloc(SysMem &, uint64_t, uint64_t) { return kIOReturnUnsup
 kern_return_t gmc_bind_existing(DeviceContext &, GMCContext &, uint64_t, uint64_t, uint64_t *) {
     return kIOReturnUnsupported;
 }
-kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAddQueueInput &in) {
+kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAddQueueInput &in, bool) {
     gLastAddQueue = in;
     ++gAddQueueCalls;
     return kIOReturnSuccess;

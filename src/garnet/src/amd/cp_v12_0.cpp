@@ -619,7 +619,8 @@ kern_return_t cp_gfx_mqd_init(const DeviceContext &dev, CPContext &cp) {
     return kIOReturnSuccess;
 }
 
-kern_return_t cp_map_gfx_kgq_mes(const DeviceContext &dev, CPContext &cp, MESContext &mes) {
+kern_return_t cp_map_gfx_kgq_mes(const DeviceContext &dev, CPContext &cp, MESContext &mes,
+                                 bool callerHoldsGfxOff) {
     if (!cp.inited || cp.mqd_bus == 0u) return kIOReturnNotReady;
     if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
 
@@ -632,12 +633,13 @@ kern_return_t cp_map_gfx_kgq_mes(const DeviceContext &dev, CPContext &cp, MESCon
     in.queue_id        = 0u;
     in.flags           = kAddQueueFlag_map_legacy_kq;
 
-    const kern_return_t r = mes_add_hw_queue(dev, mes, in);
+    const kern_return_t r = mes_add_hw_queue(dev, mes, in, callerHoldsGfxOff);
     if (r != kIOReturnSuccess) return r;
 
     if (dev.ip.isResolved(IPBlock::GC)) {
-        ScopedGfxOffGuard gfxGuard(dev);
+        ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff);
         if (!gfxGuard.ok()) return gfxGuard.status();
+        if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) return kIOReturnNotReady;
         WREG32(dev, cp_reg(dev, CPRegs::CP_MAX_CONTEXT), 7u);
         WREG32(dev, cp_reg(dev, CPRegs::CP_DEVICE_ID), 1u);
     }
@@ -881,7 +883,8 @@ kern_return_t cp_compute_mqd_publish(const DeviceContext &dev, const ComputeQueu
     return kIOReturnSuccess;
 }
 
-kern_return_t cp_compute_queue_map_mes(const DeviceContext &dev, ComputeQueue &cq, MESContext &mes) {
+kern_return_t cp_compute_queue_map_mes(const DeviceContext &dev, ComputeQueue &cq, MESContext &mes,
+                                       bool callerHoldsGfxOff) {
     if (!cq.inited || cq.mqd_mc == 0u) return kIOReturnNotReady;
     if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
 
@@ -894,7 +897,7 @@ kern_return_t cp_compute_queue_map_mes(const DeviceContext &dev, ComputeQueue &c
     in.queue_id        = cq.queue;
     in.flags           = kAddQueueFlag_map_legacy_kq;
 
-    const kern_return_t r = mes_add_hw_queue(dev, mes, in);
+    const kern_return_t r = mes_add_hw_queue(dev, mes, in, callerHoldsGfxOff);
     if (r == kIOReturnSuccess) cq.mapped = true;
     return r;
 }

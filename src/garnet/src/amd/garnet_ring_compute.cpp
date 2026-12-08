@@ -340,8 +340,10 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
         auto &mes = gCtx->mes;
 
         // 1. MES RESET + REMOVE_QUEUE (mes_reset_legacy_compute_queue performs both atomically).
+        //    Outer gfxGuard already holds GFXOFF disallowed; pass callerHoldsGfxOff=true so
+        //    MES/CP helpers never nest SmuSeq inside gKcqRingLock.
         const kern_return_t resetKr = mes_reset_legacy_compute_queue(
-            dev, mes, cq.pipe, cq.queue, cq.doorbell_index);
+            dev, mes, cq.pipe, cq.queue, cq.doorbell_index, /*callerHoldsGfxOff=*/true);
         if (resetKr != kIOReturnSuccess) {
             ++gKcqResetStat.failRemove;
             __atomic_fetch_add(&gKcqRecoverFailCount, 1ull, __ATOMIC_RELAXED);
@@ -374,7 +376,9 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
             // 3. Rebuild MQD, publish to VRAM, and re-map via MES ADD_QUEUE.
             const kern_return_t mqdKr = cp_compute_mqd_init(dev, cq);
             const kern_return_t pubKr = (mqdKr == kIOReturnSuccess) ? cp_compute_mqd_publish(dev, cq) : mqdKr;
-            const kern_return_t mapKr = (pubKr == kIOReturnSuccess) ? cp_compute_queue_map_mes(dev, cq, mes) : pubKr;
+            const kern_return_t mapKr = (pubKr == kIOReturnSuccess)
+                ? cp_compute_queue_map_mes(dev, cq, mes, /*callerHoldsGfxOff=*/true)
+                : pubKr;
             if (mapKr != kIOReturnSuccess) {
                 ++gKcqResetStat.failMap;
                 __atomic_fetch_add(&gKcqRecoverFailCount, 1ull, __ATOMIC_RELAXED);

@@ -881,7 +881,62 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
 
         amdgpu::gfx_off_set_transition_cb(nullptr, nullptr);
         (void)amdgpu::gfx_off_teardown(gPmfw.dev, smuLive);
-        s.check(gPmfw.dev.gfxoffAwakeForMmio(), "teardown leaves GC awake for MMIO");
+        s.check(gPmfw.dev.gfxoffAwakeForMmio() && gPmfw.dev.gfxoffHwAwakeForTeardown(),
+                "unquarantined teardown leaves GC awake for both runtime and teardown MMIO");
+
+        // Quarantined S3/S5 teardown: WillSleep sets gfxoffPowerQuarantined and disallows GFXOFF,
+        // then gfx_off_teardown() clears gGfxOffSmu. Runtime MMIO stays fenced while teardown
+        // helpers (e.g. rlc_set_clock_gating(..., callerOwnsGfxOff=true)) still observe awake GC.
+        gPmfw.reset(4u, true);
+        amdgpu::SMUContext smuS3 {};
+        bool s3Armed = false;
+        s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuS3, true, 1u, &s3Armed, true) == kIOReturnSuccess &&
+                s3Armed,
+                "S3 teardown test arms GFXOFF");
+        smuS3.gfxoff.hysteresis_enabled = false;
+        smuS3.gfxoff.pending_allow      = false;
+        {
+            amdgpu::ScopedGfxOffGuard enter(gPmfw.dev);
+            s.check(enter.ok(), "S3 teardown test takes guard before entering GFXOFF");
+        }
+        s.check(!gPmfw.dev.gfxoffAwakeForMmio() && !gPmfw.dev.gfxoffHwAwakeForTeardown(),
+                "asleep GC is neither runtime-awake nor teardown-awake");
+        s.check(amdgpu::gfx_off_power_event(gPmfw.dev, smuS3, amdgpu::GfxOffPowerEvent::WillSleep) == kIOReturnSuccess &&
+                gPmfw.dev.graphicsPowerQuarantined(),
+                "WillSleep disallows GFXOFF and quarantines runtime power paths");
+        s.check(amdgpu::gfx_off_teardown(gPmfw.dev, smuS3) == kIOReturnSuccess,
+                "gfx_off_teardown succeeds after WillSleep");
+        {
+            amdgpu::ScopedGfxOffGuard normalGuard(gPmfw.dev);
+            s.check(!normalGuard.ok() && normalGuard.status() == kIOReturnNotReady,
+                    "normal ScopedGfxOffGuard stays fenced during S3/S5 quarantine");
+        }
+        s.check(!gPmfw.dev.gfxoffAwakeForMmio() && gPmfw.dev.gfxoffHwAwakeForTeardown(),
+                "post-WillSleep teardown keeps runtime MMIO fenced while permitting teardown CG disable");
+
+        // Fail-closed teardown: if SMU is offline while GC is asleep in GFXOFF, gfx_off_teardown
+        // fails and gfxoffHwAwakeForTeardown stays false so teardown skips GC MMIO safely.
+        gPmfw.reset(4u, true);
+        amdgpu::SMUContext smuFailTd {};
+        bool failTdArmed = false;
+        s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuFailTd, true, 1u, &failTdArmed, true) == kIOReturnSuccess &&
+                failTdArmed,
+                "fail-closed teardown test arms GFXOFF");
+        smuFailTd.gfxoff.hysteresis_enabled = false;
+        smuFailTd.gfxoff.pending_allow      = false;
+        {
+            amdgpu::ScopedGfxOffGuard enter(gPmfw.dev);
+            s.check(enter.ok(), "fail-closed teardown test enters GFXOFF");
+        }
+        gPmfw.dev.smuOnline = false;
+        gPmfw.dev.gfxoffPowerQuarantined = true;
+        s.check(amdgpu::gfx_off_teardown(gPmfw.dev, smuFailTd) != kIOReturnSuccess &&
+                !gPmfw.dev.gfxoffAwakeForMmio() && !gPmfw.dev.gfxoffHwAwakeForTeardown(),
+                "failed gfx_off_teardown on offline SMU keeps teardown MMIO fail-closed");
+        gPmfw.dev.smuOnline = true;
+        gPmfw.dev.gfxoffPowerQuarantined = false;
+        smuFailTd.shutdownSeen = true;
+        (void)amdgpu::gfx_off_teardown(gPmfw.dev, smuFailTd);
     }
 
     amdgpu::gfx_off_set_telemetry_cb(nullptr, nullptr);

@@ -219,14 +219,16 @@ rlc_init_full(const DeviceContext &dev, GMCContext &gmc, RLCContext &rlc)
 }
 
 kern_return_t
-rlc_set_clock_gating(const DeviceContext &dev, bool enable, bool includeSdma1)
+rlc_set_clock_gating(const DeviceContext &dev, bool enable, bool includeSdma1,
+                     bool callerOwnsGfxOff)
 {
     if (!dev.ip.isResolved(IPBlock::GC, 0) || !dev.ip.isResolved(IPBlock::GC, 1)) {
         return kIOReturnNotReady;
     }
 
-    ScopedGfxOffGuard gfxGuard(dev);
+    ScopedGfxOffGuard gfxGuard(dev, !callerOwnsGfxOff);
     if (!gfxGuard.ok()) return gfxGuard.status();
+    if (callerOwnsGfxOff && !dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
 
     if (!rlc_safe_mode(dev, true)) {
         RLC_LOG("clock_gating: failed to enter RLC safe mode");
