@@ -14,7 +14,9 @@
 #include "amdgpu_log.h"
 #include "../GarnetAccelLink.hpp"
 #include "../GarnetDisplayNub.hpp"
+#include "../GarnetDriver.hpp"
 #include "../GarnetDriverInternal.hpp"
+#include "../GarnetPrimaryFramebuffer.hpp"
 #include "../dcn/dcn.hpp"
 #include "../dcn/dcn_scanout_mt.h"
 
@@ -22,6 +24,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
@@ -63,14 +66,77 @@ struct State {
     uint64_t vbl[rdna4disp::kVblCount];
     uint64_t vblLastT, vblLastNext, vblLastPeriodNs, vblLastDelayNs, vblLastPeriodAbs;
     volatile uint32_t autoCause;
+    rdna4disp::WsRearmState  wsRearm;
     rdna4disp::ReloadWin     reload;
     rdna4disp::ModeChangeWin modeChange;
     rdna4disp::CrashGuard    guard;
     rdna4disp::MdCache       mdc;
     uint32_t lastAdopt;
+    volatile uint32_t autoFallbackStopping;
+    volatile uint32_t autoFallbackInFlight;
+    volatile uint32_t autoFallbackMask;
+    thread_call_t     autoFallbackCall;
 };
 
 State gD {};
+
+constexpr uint32_t kFbMaskReleaseScanout = 1u << 0;
+constexpr uint32_t kFbMaskAccelUnavail   = 1u << 1;
+
+void publish_auto_disarm_cause(uint32_t cause) {
+    if (IOService *svc = garnet_driver_service_retained()) {
+        svc->setProperty("Garnet,AutoDisarmCause", rdna4disp::auto_cause_name(cause));
+        svc->release();
+    }
+}
+
+// Asynchronous fallback worker so scanEscape() and onAccelUnavailable() never block
+// irqWorkLoop (kAdHung) or IOAccelDisplayPipe's command gate (kAdGuard).
+void auto_fallback_cb(thread_call_param_t, thread_call_param_t) {
+    __atomic_fetch_add(&gD.autoFallbackInFlight, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_SEQ_CST) == 0u) {
+        for (;;) {
+            const uint32_t mask = __atomic_exchange_n(&gD.autoFallbackMask, 0u, __ATOMIC_ACQ_REL);
+            if (mask == 0u || __atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_SEQ_CST) != 0u) {
+                break;
+            }
+            if ((mask & kFbMaskReleaseScanout) != 0u && rdna4dcn::scanActive()) {
+                rdna4dcn::scanEscape("displaypipe auto-disarm");
+            }
+            if ((mask & kFbMaskAccelUnavail) != 0u) {
+                garnet_primary_fb_notify_accel_unavailable(nullptr);
+            }
+        }
+    }
+    __atomic_fetch_sub(&gD.autoFallbackInFlight, 1u, __ATOMIC_RELEASE);
+}
+
+void schedule_auto_fallback(uint32_t bits, bool syncFallbackAllowed) {
+    if (__atomic_load_n(&gD.autoFallbackStopping, __ATOMIC_SEQ_CST) != 0u) return;
+    thread_call_t call = __atomic_load_n(&gD.autoFallbackCall, __ATOMIC_ACQUIRE);
+    if (!call) {
+        thread_call_t created = thread_call_allocate(&auto_fallback_cb, nullptr);
+        if (created &&
+            !OSCompareAndSwapPtr(nullptr, created,
+                                 reinterpret_cast<void *volatile *>(&gD.autoFallbackCall))) {
+            (void)thread_call_free(created);
+        }
+        call = __atomic_load_n(&gD.autoFallbackCall, __ATOMIC_ACQUIRE);
+    }
+    if (!call) {
+        if (syncFallbackAllowed) {
+            if ((bits & kFbMaskReleaseScanout) != 0u && rdna4dcn::scanActive()) {
+                rdna4dcn::scanEscape("displaypipe auto-disarm");
+            }
+            if ((bits & kFbMaskAccelUnavail) != 0u) {
+                garnet_primary_fb_notify_accel_unavailable(nullptr);
+            }
+        }
+        return;
+    }
+    __atomic_fetch_or(&gD.autoFallbackMask, bits, __ATOMIC_ACQ_REL);
+    (void)thread_call_enter(call);
+}
 
 bool rdy_shortcut() {
     return __atomic_load_n(&gD.shortcutOff, __ATOMIC_ACQUIRE) == 0u;
@@ -123,6 +189,7 @@ void commit_pipe_map(const rdna4disp::PipeFbMap &m) {
 
 struct KernelEnv {
     rdna4disp::PipeFbMap probedMap {};
+    bool syncScanRelease { false };
     template <class T>
     bool rdT(uint64_t a, T *o) {
         if (!rdna4disp::kptr_ok(a)) return false;
@@ -159,19 +226,55 @@ struct KernelEnv {
     int32_t caller_pid() { return proc_selfpid(); }
 
     rdna4disp::CrashGuard &guard() { return gD.guard; }
+    rdna4disp::WsRearmState &ws_rearm() { return gD.wsRearm; }
     rdna4disp::ReloadWin &rw() { return gD.reload; }
     rdna4disp::ModeChangeWin &mc() { return gD.modeChange; }
     rdna4disp::Ival &ivl() { return gD.ivl; }
     rdna4disp::MdCache &mdc() { return gD.mdc; }
 
     void note_autodisarm(uint32_t cause) {
+        const uint32_t c = cause < rdna4disp::kAdCount ? cause : static_cast<uint32_t>(rdna4disp::kAdNone);
         __atomic_add_fetch(&gD.autoDisarms, 1ull, __ATOMIC_RELAXED);
-        __atomic_store_n(&gD.autoCause,
-                         cause < rdna4disp::kAdCount ? cause : static_cast<uint32_t>(rdna4disp::kAdNone),
-                         __ATOMIC_RELEASE);
-        DLOG("auto-disarm: %s", rdna4disp::auto_cause_name(cause));
+        __atomic_store_n(&gD.autoCause, c, __ATOMIC_RELEASE);
+        publish_auto_disarm_cause(c);
+        DLOG("auto-disarm: %s", rdna4disp::auto_cause_name(c));
     }
-    void clear_autodisarm() { __atomic_store_n(&gD.autoCause, 0u, __ATOMIC_RELEASE); }
+    void clear_autodisarm() {
+        __atomic_store_n(&gD.autoCause, 0u, __ATOMIC_RELEASE);
+        publish_auto_disarm_cause(rdna4disp::kAdNone);
+    }
+
+    void note_ws_rearm(uint32_t count) {
+        DLOG("ws close: bounded re-arm %u/%u (keeping +0xccf gate open for WindowServer respawn)",
+             (unsigned)count, (unsigned)rdna4disp::kWsRearmBudget);
+    }
+
+    void disarm_soft() {
+        __atomic_store_n(&gD.armed, 0u, __ATOMIC_RELEASE);
+    }
+
+    void clear_pipes_active() {
+        const uint32_t n = cap_n();
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint64_t p = __atomic_load_n(&gD.pipes[i], __ATOMIC_ACQUIRE);
+            if (rdna4disp::kptr_ok(p)) {
+                (void)wr8(p + rdna4disp::kPipeActive, 0u);
+            }
+        }
+    }
+
+    void release_scanout() {
+        if (!rdna4dcn::scanActive()) return;
+        if (syncScanRelease) {
+            rdna4dcn::scanEscape("WindowServer client closed");
+        } else {
+            schedule_auto_fallback(kFbMaskReleaseScanout, false);
+        }
+    }
+
+    void notify_accel_unavailable() {
+        schedule_auto_fallback(kFbMaskAccelUnavail, syncScanRelease);
+    }
 
     void note_reload(uint32_t ev) {
         if (ev == rdna4disp::kRwOpened)         DLOG("reload window opened");
@@ -786,6 +889,7 @@ int rdna4disp_res62(void *self, const uint64_t *args, uint32_t nargs, uint64_t *
 void rdna4disp_on_ws_client_closed(bool closingIsWsSession) {
     if (!rdna4disp_latched_on()) return;
     KernelEnv env;
+    env.syncScanRelease = true;
     (void)rdna4disp::ws_client_closed_flow(env, closingIsWsSession);
 }
 
@@ -811,7 +915,18 @@ void rdna4disp_on_unlink(void) {
 }
 
 void rdna4disp_shutdown(void) {
+    __atomic_store_n(&gD.autoFallbackStopping, 1u, __ATOMIC_SEQ_CST);
     rdna4disp_on_unlink();
+    if (thread_call_t call = __atomic_exchange_n(&gD.autoFallbackCall, static_cast<thread_call_t>(nullptr),
+                                                 __ATOMIC_ACQ_REL)) {
+        (void)thread_call_cancel(call);
+        for (uint32_t i = 0u; i < 1000u && __atomic_load_n(&gD.autoFallbackInFlight, __ATOMIC_ACQUIRE) != 0u; ++i) {
+            IOSleep(1);
+        }
+        if (__atomic_load_n(&gD.autoFallbackInFlight, __ATOMIC_ACQUIRE) == 0u) {
+            (void)thread_call_free(call);
+        }
+    }
 }
 
 uint32_t rdna4disp_birth_arm(IOService *accel, uint64_t out[13],

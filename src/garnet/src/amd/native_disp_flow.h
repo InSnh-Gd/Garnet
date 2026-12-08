@@ -110,6 +110,40 @@ inline bool mode_change_consume_flow(E &e) {
     return true;
 }
 
+// ---- Bounded per-boot WindowServer respawn re-arm state --------------------
+struct WsRearmState {
+    uint32_t count;   // Monotonic per-boot respawn count (never reset)
+    uint32_t pending; // 1 while awaiting respawned WindowServer slot 267 re-arm
+};
+
+inline uint32_t ws_rearm_count(const WsRearmState &r) {
+    return __atomic_load_n(&r.count, __ATOMIC_ACQUIRE);
+}
+
+inline bool ws_rearm_pending(const WsRearmState &r) {
+    return __atomic_load_n(&r.pending, __ATOMIC_ACQUIRE) != 0u;
+}
+
+inline void ws_rearm_set_pending(WsRearmState &r) {
+    __atomic_store_n(&r.pending, 1u, __ATOMIC_RELEASE);
+}
+
+inline void ws_rearm_clear_pending(WsRearmState &r) {
+    __atomic_store_n(&r.pending, 0u, __ATOMIC_RELEASE);
+}
+
+inline bool ws_rearm_try_consume(WsRearmState &r, bool hung) {
+    if (hung) return false;
+    uint32_t cur = __atomic_load_n(&r.count, __ATOMIC_ACQUIRE);
+    while (ws_close_can_rearm(cur, hung)) {
+        if (__atomic_compare_exchange_n(&r.count, &cur, cur + 1u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // ---- WindowServer reload window --------------------------------------------
 struct ReloadWin {
     uint64_t openNs;
@@ -405,6 +439,7 @@ inline bool pci_admit_flow(E &e) {
 template <class E>
 inline void withdraw_flow(E &e) {
     const bool was = e.armed();
+    ws_rearm_clear_pending(e.ws_rearm());
     e.disarm();
     mdc_teardown(e);
     reload_shut(e.rw());
@@ -557,15 +592,18 @@ inline uint32_t perform_flow(E &e, uint64_t pipe, uint64_t txn) {
     return r;
 }
 
-// ---- Auto-disarm flows (WindowServer close and HUNG latch) -----------------
+// ---- Auto-disarm flows (WindowServer close, guard trip, and HUNG latch) ----
 template <class E>
 inline bool auto_disarm_flow(E &e, uint32_t cause) {
-    if (!e.armed()) return false;
+    if (!e.armed() && !ws_rearm_pending(e.ws_rearm())) return false;
+    ws_rearm_clear_pending(e.ws_rearm());
     e.disarm();
+    e.release_scanout();
     mdc_teardown(e);
     reload_shut(e.rw());
     mode_change_shut(e.mc());
     e.note_autodisarm(cause);
+    e.notify_accel_unavailable();
     return true;
 }
 
@@ -574,7 +612,24 @@ inline bool ws_client_closed_flow(E &e, bool closingIsWsSession) {
     if (!ws_close_disarms(e.latch_on(), closingIsWsSession)) return false;
     guard_clear_pid(e.guard());
     if (e.armed() && reload_tolerate_close(e)) return false;
-    return auto_disarm_flow(e, kAdWsClose);
+    if (!e.armed() && !ws_rearm_pending(e.ws_rearm())) return false;
+    if (ws_rearm_try_consume(e.ws_rearm(), e.hung())) {
+        // Set pending before soft-disarming so a racing HUNG latch never sees both false.
+        // Keep accel+0xccf == 1 so the respawned WindowServer can open type-4 UC and reach slot 267.
+        ws_rearm_set_pending(e.ws_rearm());
+        e.disarm_soft();
+        e.release_scanout();
+        mdc_teardown(e);
+        e.clear_pipes_active();
+        guard_reset(e.guard());
+        reload_shut(e.rw());
+        mode_change_shut(e.mc());
+        ival_reset(e.ivl());
+        e.clear_autodisarm();
+        e.note_ws_rearm(ws_rearm_count(e.ws_rearm()));
+        return false;
+    }
+    return auto_disarm_flow(e, e.hung() ? kAdHung : kAdWsClose);
 }
 
 template <class E>
@@ -593,16 +648,29 @@ inline int init_fb_flow(E &e, uint64_t pipe, uint64_t res, uint64_t *ret) {
     if (!e.wr8(pipe + kPipeActive, 1u)) return 0;
     e.note_init_fb(pipe, res);
     *ret = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(obj));
+    if (ws_rearm_pending(e.ws_rearm())) {
+        if (e.hung()) {
+            (void)auto_disarm_flow(e, kAdHung);
+        } else if (e.arm_write(1u)) {
+            ws_rearm_clear_pending(e.ws_rearm());
+            if (e.hung()) {
+                (void)auto_disarm_flow(e, kAdHung);
+            } else {
+                guard_reset(e.guard());
+                mode_change_shut(e.mc());
+                ival_reset(e.ivl());
+                e.clear_autodisarm();
+            }
+        } else {
+            (void)auto_disarm_flow(e, kAdWsClose);
+        }
+    }
     if (e.armed()) {
         const int32_t pid = e.caller_pid();
         if (reload_on_init_fb(e) || mode_change_consume_flow(e)) {
             guard_note_pid(e.guard(), pid);
         } else if (guard_on_init_fb(e.guard(), e.now_ns(), pid)) {
-            e.disarm();
-            mdc_teardown(e);
-            reload_shut(e.rw());
-            mode_change_shut(e.mc());
-            e.note_autodisarm(kAdGuard);
+            (void)auto_disarm_flow(e, kAdGuard);
         }
     }
     return 1;
@@ -705,6 +773,7 @@ inline uint32_t arm_flow(E &e, uint64_t arg) {
     const uint32_t d = arm_decide(arg, a);
     if (d != kOk) return d;
     if (arg == 0ull) {
+        ws_rearm_clear_pending(e.ws_rearm());
         e.disarm();
         mdc_teardown(e);
         reload_shut(e.rw());
@@ -712,6 +781,7 @@ inline uint32_t arm_flow(E &e, uint64_t arg) {
         return kOk;
     }
     if (e.hung()) return kOff;
+    ws_rearm_clear_pending(e.ws_rearm());
     guard_reset(e.guard());
     mode_change_shut(e.mc());
     ival_reset(e.ivl());

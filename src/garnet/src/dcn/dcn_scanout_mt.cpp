@@ -6,6 +6,7 @@
 #include "dcn_vrr_pure.h"
 #include "dcn41_fams2_pure.h"
 #include "dcn41_regs.h"
+#include "dcn_secondary_plane.h"
 #include "GarnetPrimaryFramebuffer.hpp"
 
 namespace rdna4dcn {
@@ -860,6 +861,20 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 	o->plane_h = geom.h;
 
 	IOLockUnlock(mtx);
+
+	// Check secondary display geometry outside gScan.lock (querySecondaryPlane takes gSecPlaneLock).
+	const uint32_t priW = geom.w ? geom.w : o->h_active;
+	const uint32_t priH = geom.h ? geom.h : o->v_active;
+	if (priW != 0u && priH != 0u) {
+		for (uint32_t idx = 1u; idx <= GARNET_DISP_INDEX_MAX; ++idx) {
+			SecondaryPlaneInfo sec {};
+			if (querySecondaryPlane(idx, &sec) &&
+			    dual_same_geom(priW, priH, sec.active, sec.width, sec.height)) {
+				o->flags |= RDNA4N_SCANQ_DUAL_SAME_GEOM;
+				break;
+			}
+		}
+	}
 	return kOk;
 }
 

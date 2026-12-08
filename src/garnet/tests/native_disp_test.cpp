@@ -131,6 +131,7 @@ struct MockEnv {
     uint64_t secWrites = 0ull;
 
     CrashGuard guardSt {};
+    WsRearmState wsRearmSt {};
     ReloadWin reloadSt {};
     ModeChangeWin mcSt {};
     Ival ivlSt {};
@@ -143,8 +144,14 @@ struct MockEnv {
     uint32_t publishCapsCalls = 0u;
     uint32_t armWrites = 0u;
     uint32_t disarms = 0u;
+    uint32_t softDisarms = 0u;
+    uint32_t clearPipesActiveCalls = 0u;
+    uint32_t releaseScanoutCalls = 0u;
+    uint32_t accelUnavailCalls = 0u;
+    uint32_t wsRearmNotes = 0u;
     uint32_t autoDisarms = 0u;
     uint32_t lastAutoCause = 0u;
+    const char *publishedAutoCause = nullptr;
     uint32_t vblWroteCount = 0u;
     uint32_t lastPerfReason = 0u;
     uint32_t scanSkippedSubmits = 0u;
@@ -244,13 +251,39 @@ struct MockEnv {
     int32_t caller_pid() { return callerPid; }
 
     CrashGuard &guard() { return guardSt; }
+    WsRearmState &ws_rearm() { return wsRearmSt; }
     ReloadWin &rw() { return reloadSt; }
     ModeChangeWin &mc() { return mcSt; }
     Ival &ivl() { return ivlSt; }
     MdCache &mdc() { return mdcSt; }
 
-    void note_autodisarm(uint32_t cause) { autoDisarms++; lastAutoCause = cause; }
-    void clear_autodisarm() { lastAutoCause = 0u; }
+    void note_autodisarm(uint32_t cause) {
+        autoDisarms++;
+        lastAutoCause = cause;
+        publishedAutoCause = auto_cause_name(cause);
+    }
+    void clear_autodisarm() {
+        lastAutoCause = 0u;
+        publishedAutoCause = auto_cause_name(kAdNone);
+    }
+    void note_ws_rearm(uint32_t) { wsRearmNotes++; }
+    void disarm_soft() {
+        isArmed = false;
+        softDisarms++;
+    }
+    void clear_pipes_active() {
+        clearPipesActiveCalls++;
+        for (uint32_t i = 0u; i < nPipes && i < kMaxPipes; ++i) {
+            if (kptr_ok(pipes[i])) (void)wr8(pipes[i] + kPipeActive, 0u);
+        }
+    }
+    void release_scanout() {
+        if (scanOwned) {
+            scanOwned = false;
+            releaseScanoutCalls++;
+        }
+    }
+    void notify_accel_unavailable() { accelUnavailCalls++; }
     void note_reload(uint32_t) { reloadEvents++; }
     void note_mode_change_exempt() { modeChangeExempts++; }
     bool vbl_on() { return vblEnabled; }
@@ -649,15 +682,28 @@ void test_adopt_arm_and_hooks(Suite &s) {
     s.check(env.isArmed && env.modeChangeExempts == 1u && env.guardSt.n == 0u,
             "mode_change exemption prevents slot 267 from incrementing crash guard");
 
-    // 11. Reload window tolerates WindowServer close; outside reload window auto-disarms.
+    // 11. Reload window tolerates WindowServer close without consuming re-arm budget;
+    // outside reload window, bounded re-arm handles 2 respawns and 3rd close auto-disarms.
     reload_open_flow(env);
-    s.check(!ws_client_closed_flow(env, true) && env.isArmed,
-            "reload window tolerates WS client close");
+    s.check(!ws_client_closed_flow(env, true) && env.isArmed && env.wsRearmSt.count == 0u,
+            "reload window tolerates WS client close without consuming re-arm budget");
     env.nowNs += kReloadWindowNs + 1000ull;
-    s.check(!ws_client_closed_flow(env, false) && env.isArmed,
-            "non-WS client close does not disarm");
-    s.check(ws_client_closed_flow(env, true) && !env.isArmed && env.lastAutoCause == kAdWsClose,
-            "WS close outside reload window auto-disarms");
+    s.check(!ws_client_closed_flow(env, false) && env.isArmed && env.wsRearmSt.count == 0u,
+            "non-WS client close does not disarm or consume re-arm budget");
+    // Exhaust bounded re-arm budget (2 respawns), then verify 3rd close auto-disarms + notifies FB.
+    for (uint32_t r = 0u; r < kWsRearmBudget; ++r) {
+        s.check(!ws_client_closed_flow(env, true) && !env.isArmed && ws_rearm_pending(env.wsRearmSt) &&
+                env.wsRearmSt.count == r + 1u && env.accelUnavailCalls == 0u,
+                "WS close within budget enters re-arm pending without auto-disarm");
+        env.callerPid = 300 + static_cast<int32_t>(r);
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret) == 1 &&
+                env.isArmed && !ws_rearm_pending(env.wsRearmSt),
+                "respawned WS slot 267 cleanly re-arms DisplayPipe");
+    }
+    s.check(ws_client_closed_flow(env, true) && !env.isArmed && env.lastAutoCause == kAdWsClose &&
+            env.accelUnavailCalls == 1u &&
+            std::strcmp(env.publishedAutoCause, auto_cause_name(kAdWsClose)) == 0,
+            "WS close after budget exhaustion auto-disarms and triggers accel-unavailable fallback");
 
     // 12. Re-arm, prepare MD, then hung_latched_flow disarms and leaks MD instead of unpreparing.
     s.check(arm_flow(env, 1ull) == kOk && env.isArmed, "re-arm succeeds before hang");
@@ -797,8 +843,135 @@ void test_crash_guard_same_pid_vs_restart_loop(Suite &s) {
     env.callerPid = 340;
     env.nowNs += 2000000000ull; // +2 s
     (void)hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret);
-    s.check(!env.isArmed && env.guardSt.n == 3u && env.lastAutoCause == kAdGuard,
-            "third distinct WindowServer PID within window trips kAdGuard auto-disarm");
+    uint8_t gateAfterGuard = 0xffu;
+    s.check(!env.isArmed && env.guardSt.n == 3u && env.lastAutoCause == kAdGuard &&
+            env.rd8(env.accelAddr + kAccelPipeGate, &gateAfterGuard) && gateAfterGuard == 0u &&
+            env.accelUnavailCalls == 1u &&
+            env.publishedAutoCause != nullptr &&
+            std::strcmp(env.publishedAutoCause, auto_cause_name(kAdGuard)) == 0,
+            "third distinct WindowServer PID within window trips kAdGuard auto-disarm and notifies FB");
+}
+
+void test_bounded_ws_rearm_and_fallback(Suite &s) {
+    // 1. Pure re-arm budget policy checks.
+    static_assert(kWsRearmBudget == 2u, "WS respawn re-arm budget must be 2");
+    s.check(ws_close_can_rearm(0u, false) && ws_close_can_rearm(1u, false) &&
+            !ws_close_can_rearm(2u, false) && !ws_close_can_rearm(0u, true),
+            "ws_close_can_rearm enforces budget=2 and refuses hung GPU");
+    s.check(std::strcmp(auto_cause_name(kAdNone), "none") == 0,
+            "auto_cause_name(kAdNone) returns canonical \"none\"");
+
+    // 2. Full 2-respawn recovery + 3rd-crash permanent auto-disarm with scanout release,
+    // pipe+kPipeActive clearing, MdCache teardown, guard reset, and Garnet,AutoDisarmCause sync.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk &&
+                env.publishedAutoCause != nullptr &&
+                std::strcmp(env.publishedAutoCause, "none") == 0,
+                "initial birth-arm publishes Garnet,AutoDisarmCause = none");
+
+        uint64_t ret = 0ull;
+        const uint64_t args267[2] = { 0ull, env.resAddr };
+        const uint64_t args279[1] = { env.txnAddr };
+        env.callerPid = 200;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret) == 1 &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279, 1u, &ret) == 1,
+                "initial WS #0 registers pipe and prepares MD");
+        env.scanOwned = true;
+
+        // Crash #1 (budget 0 -> 1): soft-disarms, keeps +0xccf=1, releases scanout, clears pipe+kPipeActive/guard/MdCache.
+        const uint32_t unprepBefore = env.mdUnprepareCount;
+        s.check(!ws_client_closed_flow(env, true), "WS crash #1 consumes bounded re-arm instead of auto-disarm");
+        uint8_t gateByte = 0u, activeByte = 1u;
+        s.check(!env.isArmed && ws_rearm_pending(env.wsRearmSt) && env.wsRearmSt.count == 1u &&
+                env.rd8(env.accelAddr + kAccelPipeGate, &gateByte) && gateByte == 1u &&
+                env.rd8(env.pipeAddr + kPipeActive, &activeByte) && activeByte == 0u &&
+                !env.scanOwned && env.releaseScanoutCalls == 1u &&
+                env.mdUnprepareCount == unprepBefore + 1u &&
+                env.guardSt.n == 0u && env.guardSt.lastPid == 0 &&
+                env.accelUnavailCalls == 0u &&
+                std::strcmp(env.publishedAutoCause, "none") == 0,
+                "WS crash #1 cleanly resets pipe/scanout/guard/MD while keeping +0xccf open");
+
+        // Stray performTransaction during pending window is cleanly skipped.
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfDisarmed,
+                "late performTransaction while re-arm pending returns kPfDisarmed");
+
+        // Respawn #1 calls slot 267 -> re-arms DisplayPipe and restores normal presentation.
+        env.callerPid = 301;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret) == 1 &&
+                env.isArmed && !ws_rearm_pending(env.wsRearmSt) &&
+                env.rd8(env.pipeAddr + kPipeActive, &activeByte) && activeByte == 1u &&
+                env.guardSt.n == 1u && env.guardSt.lastPid == 301 &&
+                std::strcmp(env.publishedAutoCause, "none") == 0,
+                "respawn #1 slot 267 re-arms DisplayPipe and keeps Garnet,AutoDisarmCause = none");
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+                hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+                env.lastPerfReason == kPfCopied,
+                "respawn #1 presents frames normally after re-arm");
+
+        // Crash #2 (budget 1 -> 2) + Respawn #2 re-arms cleanly.
+        env.scanOwned = true;
+        s.check(!ws_client_closed_flow(env, true) && env.wsRearmSt.count == 2u &&
+                !env.scanOwned && env.releaseScanoutCalls == 2u && env.accelUnavailCalls == 0u,
+                "WS crash #2 consumes 2nd re-arm slot and releases scanout");
+        env.callerPid = 401;
+        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret) == 1 &&
+                env.isArmed && !ws_rearm_pending(env.wsRearmSt) &&
+                std::strcmp(env.publishedAutoCause, "none") == 0,
+                "respawn #2 slot 267 re-arms DisplayPipe");
+
+        // Crash #3 (count == 2 >= budget): permanent auto-disarm + +0xccf=0 + onAccelUnavailable().
+        env.scanOwned = true;
+        s.check(ws_client_closed_flow(env, true) && !env.isArmed && !ws_rearm_pending(env.wsRearmSt) &&
+                env.rd8(env.accelAddr + kAccelPipeGate, &gateByte) && gateByte == 0u &&
+                !env.scanOwned && env.releaseScanoutCalls == 3u &&
+                env.lastAutoCause == kAdWsClose && env.accelUnavailCalls == 1u &&
+                std::strcmp(env.publishedAutoCause, auto_cause_name(kAdWsClose)) == 0,
+                "WS crash #3 exhausts budget, disarms +0xccf, publishes cause, and invokes onAccelUnavailable");
+
+        // Monotonicity: ws_rearm_count never resets on explicit arm_flow(1).
+        s.check(arm_flow(env, 1ull) == kOk && env.wsRearmSt.count == 2u &&
+                std::strcmp(env.publishedAutoCause, "none") == 0,
+                "ws_rearm_count stays monotonic across manual arm_flow(1)");
+    }
+
+    // 3. Consecutive WS crashes BEFORE slot 267 still consume budget and auto-disarm on 3rd crash.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk, "setup crash-while-pending");
+        s.check(!ws_client_closed_flow(env, true) && ws_rearm_pending(env.wsRearmSt) && env.wsRearmSt.count == 1u,
+                "crash #1 enters pending");
+        s.check(!ws_client_closed_flow(env, true) && ws_rearm_pending(env.wsRearmSt) && env.wsRearmSt.count == 2u,
+                "crash #2 while still pending consumes 2nd re-arm slot");
+        uint8_t gateByte = 0xffu;
+        s.check(ws_client_closed_flow(env, true) && !ws_rearm_pending(env.wsRearmSt) &&
+                env.rd8(env.accelAddr + kAccelPipeGate, &gateByte) && gateByte == 0u &&
+                env.lastAutoCause == kAdWsClose && env.accelUnavailCalls == 1u,
+                "crash #3 while pending auto-disarms +0xccf=0 and notifies FB");
+    }
+
+    // 4. HUNG latch while ws_rearm_pending immediately disarms +0xccf=0 and invokes onAccelUnavailable.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        s.check(adopt_flow(env) == kOk && arm_flow(env, 1ull) == kOk, "setup hung-while-pending");
+        s.check(!ws_client_closed_flow(env, true) && ws_rearm_pending(env.wsRearmSt),
+                "crash #1 enters pending before HUNG");
+        env.isHung = true;
+        uint8_t gateByte = 0xffu;
+        s.check(hung_latched_flow(env) && !env.isArmed && !ws_rearm_pending(env.wsRearmSt) &&
+                env.rd8(env.accelAddr + kAccelPipeGate, &gateByte) && gateByte == 0u &&
+                env.lastAutoCause == kAdHung && env.accelUnavailCalls == 1u &&
+                std::strcmp(env.publishedAutoCause, auto_cause_name(kAdHung)) == 0,
+                "hung_latched_flow disarms pending re-arm, publishes kAdHung, and invokes onAccelUnavailable");
+        // Subsequent hung_latched_flow call is idempotent (no duplicate fallback).
+        s.check(!hung_latched_flow(env) && env.accelUnavailCalls == 1u,
+                "duplicate hung_latched_flow is idempotent");
+    }
 }
 
 void test_format_conversion_and_transition_guard(Suite &s) {
@@ -925,6 +1098,7 @@ int main() {
     test_adopt_null_pipe_refusal(s);
     test_multipipe_adopt_present_and_vbl(s);
     test_crash_guard_same_pid_vs_restart_loop(s);
+    test_bounded_ws_rearm_and_fallback(s);
     test_format_conversion_and_transition_guard(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;

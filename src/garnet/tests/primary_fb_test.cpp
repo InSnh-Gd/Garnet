@@ -1664,6 +1664,68 @@ int main() {
 			expect(upsertInstalledMode(scTbl, m), "upsertInstalledMode accepts >256 scaled+HDR modes up to 512");
 		}
 		expect_u("installedCount reaches 320 without 256 truncation", scTbl.installedCount, 320u);
+
+		// Small-BAR (256 MiB ReBAR OFF, fullBar == false) scaled HiDPI backing guard:
+		// Full-BAR stays unchanged; Small-BAR suppresses scaled backing stores with
+		// sw * 4 > 16384 or backing dimensions exceeding DisplayPipe copy/aperture bounds.
+		expect(!isFullBarDisplayAperture(kSmallBarMaxBytes), "256 MiB BAR0 is Small-BAR");
+		expect(isFullBarDisplayAperture(512ull << 20), "512 MiB BAR0 is Full-BAR");
+		expect(scaledBackingAllowedForBar(true, 6720u, 3780u, 3840u, 2160u, 3840u, 2160u, kMaxFullBarConsoleApertureBytes),
+		       "Full-BAR allows 6720x3780 scaled HiDPI backing unchanged");
+		expect(scaledBackingAllowedForBar(false, 4096u, 2160u, 4096u, 2160u, 4096u, 2160u, 64ull << 20),
+		       "Small-BAR allows exact 4096*4 == 16384 row boundary when within copy bounds");
+		expect(!scaledBackingAllowedForBar(false, 4097u, 2160u, 5120u, 2880u, 5120u, 2880u, 64ull << 20),
+		       "Small-BAR rejects 4097*4 == 16388 exceeding DisplayPipe 16384-byte scratch row");
+
+		const ScalerInfoSpec scSmall = buildScalerInfoSpec(false, 3840u, 2160u);
+		expect_u("Small-BAR ScalerInfoSpec caps horizontal pixels to console/4096", scSmall.maxHorizontalPixels, 3840u);
+		expect_u("Small-BAR ScalerInfoSpec caps vertical pixels to console", scSmall.maxVerticalPixels, 2160u);
+
+		// 4K panel (3840x2160, 33.18 MiB boot console) on 256 MiB Small-BAR:
+		// 5120x2880 / 6016x3384 / 6720x3780 rejected; 3008x1692 accepted; unscaled 3840x2160 accepted.
+		DetailedTimingValidationCaps vcapsSmall4k = vcaps;
+		vcapsSmall4k.smallBar = true;
+		vcapsSmall4k.maxApertureBytes = ((3840ull * 4ull * 2160ull) + 0xFFFFull) & ~0xFFFFull;
+		{
+			DetailedTimingCandidate c = sc5k;
+			c.horizontalScaled = 5120u; c.verticalScaled = 2880u;
+			expect(!validateDetailedTimingCandidate(c, vcapsSmall4k, &im),
+			       "Small-BAR 4K rejects 5120x2880 scaled HiDPI (sw*4 > 16384)");
+			c.horizontalScaled = 6016u; c.verticalScaled = 3384u;
+			expect(!validateDetailedTimingCandidate(c, vcapsSmall4k, &im),
+			       "Small-BAR 4K rejects 6016x3384 scaled HiDPI (sw*4 > 16384)");
+			c.horizontalScaled = 6720u; c.verticalScaled = 3780u;
+			expect(!validateDetailedTimingCandidate(c, vcapsSmall4k, &im),
+			       "Small-BAR 4K rejects 6720x3780 scaled HiDPI (sw*4 > 16384)");
+			c.horizontalScaled = 3008u; c.verticalScaled = 1692u;
+			expect(validateDetailedTimingCandidate(c, vcapsSmall4k, &im),
+			       "Small-BAR 4K accepts 3008x1692 within 16384-byte row and 4K console bounds");
+			c.horizontalScaled = 0u; c.verticalScaled = 0u;
+			expect(validateDetailedTimingCandidate(c, vcapsSmall4k, &im),
+			       "Small-BAR 4K keeps native unscaled 3840x2160 mode accepted");
+		}
+
+		// 1440p panel (2560x1440, ~14.75 MiB console) on 256 MiB Small-BAR:
+		// 3840x2160 (sw*4 <= 16384 but exceeds 2560x1440 copy bounds) rejected; 2048x1152 accepted.
+		{
+			DetailedTimingValidationCaps vcapsSmall1440 = vcaps;
+			vcapsSmall1440.smallBar         = true;
+			vcapsSmall1440.consoleWidth     = 2560u;
+			vcapsSmall1440.consoleHeight    = 1440u;
+			vcapsSmall1440.consoleRowBytes  = 2560u * 4u;
+			vcapsSmall1440.maxApertureBytes = kMaxNonConsoleApertureBytes;
+
+			DetailedTimingCandidate c = sc5k;
+			c.hActive = 2560u; c.hBlank = 160u; c.hSyncOffset = 48u; c.hSyncWidth = 32u;
+			c.vActive = 1440u; c.vBlank = 41u;  c.vSyncOffset = 3u;  c.vSyncWidth = 5u;
+			c.pixelClockHz = 241500000ULL;
+			c.horizontalScaled = 3840u; c.verticalScaled = 2160u;
+			expect(!validateDetailedTimingCandidate(c, vcapsSmall1440, &im),
+			       "Small-BAR 1440p rejects 3840x2160 scaled backing exceeding DisplayPipe copy bounds");
+			c.horizontalScaled = 2048u; c.verticalScaled = 1152u;
+			expect(validateDetailedTimingCandidate(c, vcapsSmall1440, &im),
+			       "Small-BAR 1440p accepts 2048x1152 within copy and aperture bounds");
+		}
 	}
 
 	// Desktop Metal acceleration gate (desktop_metal_accel_allowed):

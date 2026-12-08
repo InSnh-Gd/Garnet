@@ -283,7 +283,7 @@ $(BUILD)/dcn41_dmub_boot_test: dcn41_dmub_boot_test.cpp $(SRC)/dcn/dcn41_dmub_bo
 $(BUILD)/primary_fb_test: primary_fb_test.cpp $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h $(SRC)/dcn/display_state_pure.h $(SRC)/amd/rebar_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) primary_fb_test.cpp -o $@
 
-$(BUILD)/primary_vbl_test: primary_vbl_test.cpp garnet_version_check.h $(PRIMARY_FB_SRCS) $(DRIVER_SRCS) $(SRC)/GarnetNativeABI.h $(SRC)/dcn/scanout_pure.h $(SRC)/dcn/dcn41_fams2_runtime_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h | $(BUILD)
+$(BUILD)/primary_vbl_test: primary_vbl_test.cpp garnet_version_check.h $(PRIMARY_FB_SRCS) $(DRIVER_SRCS) $(SRC)/GarnetNativeABI.h $(SRC)/amd/native_disp_pure.h $(SRC)/dcn/scanout_pure.h $(SRC)/dcn/dcn41_fams2_runtime_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -pthread primary_vbl_test.cpp -o $@
 
 DCN_IRQ_INC := $(BUILD)/dcn_irq_actual.inc

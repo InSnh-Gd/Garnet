@@ -235,6 +235,17 @@ constexpr bool geom_matches_acquired(uint32_t widthPx,
            (pitchPixels == expectPitch) && (pixFmt == expectFmt);
 }
 
+// True when an active secondary display has identical width and height to Display 0,
+// preventing userspace from distinguishing Display 0 vs Display 1 IOSurfaces by geometry.
+constexpr bool dual_same_geom(uint32_t priW,
+                              uint32_t priH,
+                              bool secActive,
+                              uint32_t secW,
+                              uint32_t secH) {
+    return secActive && priW != 0u && priH != 0u &&
+           secW == priW && secH == priH;
+}
+
 constexpr bool restore_exact(uint32_t vmidVal, bool tmzEnabled, uint32_t flipMode, uint32_t vpOrigin) {
     return (vmidVal == 0u) && !tmzEnabled && (flipMode == 0u) && (vpOrigin == 0u);
 }

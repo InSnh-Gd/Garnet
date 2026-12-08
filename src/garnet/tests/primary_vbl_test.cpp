@@ -14,6 +14,7 @@
 #include "dcn/primary_fb_pure.h"
 #include "dcn/scanout_pure.h"
 #include "amd/garnet_power_policy_pure.h"
+#include "amd/native_disp_pure.h"
 #include "amd/rdna4_sleep_pure.h"
 #include "garnet_version_check.h"
 
@@ -196,6 +197,30 @@ void test_scanout_modechange_status_report() {
     r = eval(true, true, false, false, false, false);
     expect(r.acquired == 1u && r.flags == RDNA4N_SCANST_RESTORING,
            "non-mode-change restore reports acquired=1 RESTORING");
+
+    // ABI contract for RDNA4N_SCANQ_DUAL_SAME_GEOM and dual_same_geom() pure predicate.
+    static_assert(RDNA4N_SCANQ_DUAL_SAME_GEOM == (1u << 9),
+                  "RDNA4N_SCANQ_DUAL_SAME_GEOM must be bit 9");
+    static_assert(sizeof(struct rdna4n_scan_query) == 96u,
+                  "rdna4n_scan_query wire ABI size must stay 96 bytes");
+    static_assert(rdna4fbprimary::kDisplayPipeScratchRowBytes == rdna4disp::kScratchBytes,
+                  "Small-BAR scaled row limit must match DisplayPipe kScratchBytes");
+
+    expect(!rdna4scan::dual_same_geom(3840u, 2160u, false, 3840u, 2160u),
+           "inactive secondary display never triggers dual_same_geom");
+    expect(!rdna4scan::dual_same_geom(3840u, 2160u, true, 2560u, 1440u),
+           "active secondary display with distinct geometry does not trigger dual_same_geom");
+    expect(!rdna4scan::dual_same_geom(3840u, 2160u, true, 3840u, 1600u),
+           "width-only match does not trigger dual_same_geom");
+    expect(!rdna4scan::dual_same_geom(3840u, 2160u, true, 2560u, 2160u),
+           "height-only match does not trigger dual_same_geom");
+    expect(rdna4scan::dual_same_geom(3840u, 2160u, true, 3840u, 2160u),
+           "active secondary 4K display matching Display 0 triggers dual_same_geom");
+    expect(rdna4scan::dual_same_geom(1920u, 1080u, true, 1920u, 1080u),
+           "active secondary 1080p display matching Display 0 triggers dual_same_geom");
+    expect(!rdna4scan::dual_same_geom(0u, 2160u, true, 0u, 2160u) &&
+           !rdna4scan::dual_same_geom(3840u, 0u, true, 3840u, 0u),
+           "zero primary dimensions never trigger dual_same_geom");
 }
 
 } // namespace

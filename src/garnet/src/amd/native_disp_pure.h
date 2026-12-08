@@ -446,6 +446,14 @@ constexpr bool ws_close_disarms(bool latchOn, bool closingIsWsSession) {
     return latchOn && closingIsWsSession;
 }
 
+constexpr uint32_t kWsRearmBudget = 2u;
+
+// Bounded per-boot WindowServer respawn re-arm policy: allow up to kWsRearmBudget
+// respawns while the GPU is healthy; once exhausted or hung, permanently auto-disarm.
+constexpr bool ws_close_can_rearm(uint32_t rearmCount, bool hung) {
+    return !hung && rearmCount < kWsRearmBudget;
+}
+
 // ---- Display pipe submit / completion / BAR0 console present bounds --------
 constexpr uint32_t submit_result(bool statusKnown, uint32_t txnStatus) {
     return (statusKnown && txnStatus != 0u) ? txnStatus : kWillPerform;

@@ -918,6 +918,8 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
     bool connected = false;
     bool clearDdcHdr = false;
     const bool runtimeHung = amdgpu::n1c_hung();
+    const bool runtimeDispDisarm = !runtimeHung && rdna4disp_pipe_adopted() && !rdna4disp_is_armed();
+    const bool runtimeDegrade = runtimeHung || runtimeDispDisarm;
     __atomic_fetch_add(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
     IOLockLock(fFbLock);
     const bool bootAllowed = rdna4fbprimary::desktop_metal_accel_allowed(fDesktopMetalGate);
@@ -925,7 +927,7 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
         fAccelUnavailNotified = true;
         fAccelUnavailable = true;
         if (bootAllowed) {
-            if (runtimeHung) {
+            if (runtimeDegrade) {
                 fHdrRequested = false;
                 fHdrMetaValid = false;
                 clearDdcHdr = true;
@@ -938,9 +940,9 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
                 fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
             }
             publishActiveModeDimsLocked();
-            // Runtime GPU HUNG drops WindowServer onto 8-bit software IOFramebuffer writes;
-            // restore a 10-bit ARGB2101010 plane to 8-bit ARGB8888 immediately to avoid tinting.
-            if (runtimeHung && fCurrentDepth != 0 && fControllerUp && fDisplayConnected &&
+            // Runtime GPU HUNG or DisplayPipe auto-disarm drops WindowServer onto 8-bit software
+            // IOFramebuffer writes; restore a 10-bit ARGB2101010 plane to 8-bit ARGB8888 immediately.
+            if (runtimeDegrade && fCurrentDepth != 0 && fControllerUp && fDisplayConnected &&
                 !fDpmsBlanked && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
                 __atomic_load_n(&gSystemTransitionsBlocked, __ATOMIC_ACQUIRE) == 0u) {
                 if (applyPlaneDepthOnlyLocked(0) == kIOReturnSuccess) {
@@ -962,7 +964,9 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
         publishTimingRangeProperty();
         reprogramCursorAfterModeset();
         RDNA4LOG("primary-fb: %s; gating 30-bit FB, scaled HiDPI, and accelerator-backed mode flag off",
-                 runtimeHung ? "runtime GPU HUNG latched" : "boot sequence finished without armed accelerator");
+                 runtimeHung ? "runtime GPU HUNG latched"
+                             : (runtimeDispDisarm ? "DisplayPipe auto-disarmed"
+                                                  : "boot sequence finished without armed accelerator"));
         if (controllerUp && connected) {
             fireConnectInterrupt();
         }
@@ -1428,6 +1432,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::validateDetailedTiming(void *description, 
     vcaps.dscSupported           = fActiveOutput.found && fActiveOutput.isDp &&
                                    fDpcdCaps.valid && fDpcdCaps.dscSupported;
     vcaps.allowScaledModes       = desktopMetal && fModes.allowScaledModes;
+    vcaps.smallBar               = !rdna4fbprimary::isFullBarDisplayAperture(fBar0Size);
 
     ok = rdna4fbprimary::validateDetailedTimingCandidate(cand, vcaps, &validated);
     consW = fModes.consoleWidth;
@@ -1537,6 +1542,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
     vcaps.dscSupported           = fActiveOutput.found && fActiveOutput.isDp &&
                                    fDpcdCaps.valid && fDpcdCaps.dscSupported;
     vcaps.allowScaledModes       = desktopMetalBackedLocked() && fModes.allowScaledModes;
+    vcaps.smallBar               = !rdna4fbprimary::isFullBarDisplayAperture(fBar0Size);
 
     for (unsigned int i = 0u; i < n && i < 1024u && fModes.installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
         OSData *d = OSDynamicCast(OSData, array->getObject(i));

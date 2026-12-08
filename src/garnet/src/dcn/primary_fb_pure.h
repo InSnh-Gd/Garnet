@@ -26,6 +26,10 @@ constexpr uint32_t kScalerMaxVerticalPixels   = 4320u;
 constexpr uint32_t kScalerFeatureUpSample     = 0x00000002u; // kIOScaleCanUpSamplePixels
 constexpr uint32_t kScalerFeatureDownSample   = 0x00000004u; // kIOScaleCanDownSamplePixels
 
+// DisplayPipe BAR0 copy row buffer limit (must match rdna4disp::kScratchBytes = 16384).
+constexpr uint32_t kDisplayPipeScratchRowBytes = 16384u;
+constexpr uint32_t kDisplayPipeMaxScaledWidth  = kDisplayPipeScratchRowBytes / 4u;
+
 struct ScalerInfoSpec {
 	uint32_t version;
 	uint32_t scalerFeatures;
@@ -33,13 +37,53 @@ struct ScalerInfoSpec {
 	uint32_t maxVerticalPixels;
 };
 
-constexpr ScalerInfoSpec buildScalerInfoSpec() {
+constexpr ScalerInfoSpec buildScalerInfoSpec(bool fullBar = true,
+                                             uint32_t maxSmallBarW = kDisplayPipeMaxScaledWidth,
+                                             uint32_t maxSmallBarH = kScalerMaxVerticalPixels) {
+	const uint32_t maxW = fullBar ? kScalerMaxHorizontalPixels
+	                              : ((maxSmallBarW != 0u && maxSmallBarW < kDisplayPipeMaxScaledWidth)
+	                                     ? maxSmallBarW
+	                                     : kDisplayPipeMaxScaledWidth);
+	const uint32_t maxH = fullBar ? kScalerMaxVerticalPixels
+	                              : ((maxSmallBarH != 0u && maxSmallBarH < kScalerMaxVerticalPixels)
+	                                     ? maxSmallBarH
+	                                     : kScalerMaxVerticalPixels);
 	return ScalerInfoSpec {
 		0u,
 		kScalerFeatureUpSample | kScalerFeatureDownSample,
-		kScalerMaxHorizontalPixels,
-		kScalerMaxVerticalPixels,
+		maxW,
+		maxH,
 	};
+}
+
+// Small-BAR (<= 256 MiB BAR0, ReBAR OFF) cannot guarantee 3 visible-VRAM scanout slots
+// for rdna4scan, so scaled HiDPI backing stores may fall back to DisplayPipe BAR0 copies.
+// Full-BAR preserves the full 7680x4320 scaler range unchanged; Small-BAR suppresses scaled
+// backing stores whose rowbytes exceed 16384 (sw * 4 > 16384) or exceed DisplayPipe copy bounds.
+constexpr bool scaledBackingAllowedForBar(bool fullBar,
+                                          uint32_t scaledW,
+                                          uint32_t scaledH,
+                                          uint32_t activeW,
+                                          uint32_t activeH,
+                                          uint32_t consoleW,
+                                          uint32_t consoleH,
+                                          uint64_t maxApertureBytes) {
+	if (fullBar) return true;
+	if (scaledW == 0u || scaledH == 0u) return false;
+	const uint64_t rowMin = static_cast<uint64_t>(scaledW) * 4ull;
+	if (rowMin > kDisplayPipeScratchRowBytes) return false;
+	if (scaledW > activeW || scaledH > activeH) return false;
+	if (consoleW != 0u && scaledW > consoleW) return false;
+	if (consoleH != 0u && scaledH > consoleH) return false;
+	if (maxApertureBytes != 0ull) {
+		const uint64_t rowAligned = (rowMin + 255ull) & ~255ull;
+		if (rowAligned > UINT32_MAX) return false;
+		const uint64_t planeBytes = rowAligned * static_cast<uint64_t>(scaledH);
+		if (planeBytes == 0ull || planeBytes > UINT32_MAX || planeBytes > maxApertureBytes) {
+			return false;
+		}
+	}
+	return true;
 }
 
 // IOGraphicsTypes.h kConnectionColorMode / kConnectionColorModesSupported values.
@@ -716,6 +760,7 @@ struct DetailedTimingValidationCaps {
 	bool allow30Bit;
 	bool dscSupported;
 	bool allowScaledModes;
+	bool smallBar;
 };
 
 inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
@@ -733,6 +778,13 @@ inline bool validateDetailedTimingCandidate(const DetailedTimingCandidate &in,
 		if (in.horizontalScaled == 0u || in.verticalScaled == 0u) return false;
 		if (in.horizontalScaled < 320u || in.horizontalScaled > kScalerMaxHorizontalPixels ||
 		    in.verticalScaled < 200u || in.verticalScaled > kScalerMaxVerticalPixels) {
+			return false;
+		}
+		if (!scaledBackingAllowedForBar(!caps.smallBar,
+		                                in.horizontalScaled, in.verticalScaled,
+		                                in.hActive, in.vActive,
+		                                caps.consoleWidth, caps.consoleHeight,
+		                                caps.maxApertureBytes)) {
 			return false;
 		}
 		if ((in.scalerFlags & ~0x00000001u) != 0u) return false;
