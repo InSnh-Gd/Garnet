@@ -53,6 +53,7 @@ struct mock_grnt {
     uint32_t codec_disable_mask;
     int32_t fail_submit_after; /* >0: fail once total_submits >= value */
     int32_t busy_submit_once;  /* >0: return kIOReturnBusy on this submit count */
+    uint32_t busy_submit_burst; /* >0: return kIOReturnBusy this many consecutive submits */
     bool force_timeout;
     bool manual_retire;
     bool block_wait_until_flag;
@@ -357,6 +358,11 @@ static int32_t mg_submit(void *ctx, uint64_t conn, const void *cs_buf, uint32_t 
     assert(garnet_vcn_validate_rb_cmd_buf(words, ib.ib_bytes / 4u));
     assert(garnet_vcn5_validate_ib(words, ib.ib_bytes / 4u, 0u));
 
+    if (g->busy_submit_burst > 0u) {
+        g->busy_submit_burst--;
+        pthread_mutex_unlock(&g->lock);
+        return (int32_t)0xe00002d5u; /* kIOReturnBusy */
+    }
     if (g->busy_submit_once > 0 && (int32_t)g->total_submits == g->busy_submit_once) {
         g->busy_submit_once = -1; /* Fire once then succeed on retry */
         pthread_mutex_unlock(&g->lock);
@@ -1606,7 +1612,36 @@ static void test_suite3_multi_concurrent_16_ooo_and_busy(void) {
         .width = 320u, .height = 180u, .bit_depth = 10u,
     };
     struct garnet_vcn5_session *sess = NULL;
+    /* External VMID/queue contention: session open + decode submit with 0 own in-flight
+     * jobs must survive multi-attempt kIOReturnBusy backoff without poisoning, and bounded
+     * persistent busy must return GARNET_VCN5_ERR_BUSY while leaving session healthy. */
+    g.busy_submit_burst = 4u;
     assert(garnet_vcn5_session_open(&av1_prof, &xport2, &sess, &reason) == GARNET_VCN5_OK);
+    assert(g.busy_submit_burst == 0u);
+    {
+        struct garnet_vcn5_decode_job bj;
+        memset(&bj, 0, sizeof(bj));
+        bj.bitstream = key_obu; bj.bitstream_bytes = key_len;
+        bj.width = 320u; bj.height = 180u;
+        bj.av1_params = &av1_params; bj.av1_dpb = &av1_dpb;
+        uint64_t bf = 0ull;
+        g.busy_submit_burst = 5u;
+        assert(garnet_vcn5_session_submit_decode(sess, &bj, &bf) == GARNET_VCN5_OK && bf != 0ull);
+        assert(g.busy_submit_burst == 0u);
+        bool bdone = false;
+        assert(garnet_vcn5_session_query_fence(sess, bf, true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &bdone, NULL) == GARNET_VCN5_OK);
+        assert(bdone == true);
+
+        /* Persistent busy past short timeout returns BUSY without poisoning session. */
+        bj.timeout_ns = 3000000ull; /* 3 ms */
+        g.busy_submit_burst = 1000u;
+        assert(garnet_vcn5_session_submit_decode(sess, &bj, &bf) == GARNET_VCN5_ERR_BUSY);
+        g.busy_submit_burst = 0u;
+        bj.timeout_ns = GARNET_VCN5_DEFAULT_TIMEOUT_NS;
+        assert(garnet_vcn5_session_submit_decode(sess, &bj, &bf) == GARNET_VCN5_OK && bf != 0ull);
+        assert(garnet_vcn5_session_query_fence(sess, bf, true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &bdone, NULL) == GARNET_VCN5_OK);
+        assert(bdone == true);
+    }
     g.manual_retire = true;
     uint64_t f[16];
     for (uint32_t i = 0u; i < 16u; ++i) {
@@ -1618,7 +1653,7 @@ static void test_suite3_multi_concurrent_16_ooo_and_busy(void) {
         assert(garnet_vcn5_session_submit_decode(sess, &j, &f[i]) == GARNET_VCN5_OK);
     }
     for (int i = 15; i >= 0; --i) {
-        g.seq_done[2u + (uint32_t)i] = true; /* seq 1 was session create */
+        g.seq_done[4u + (uint32_t)i] = true; /* seq 1=create, 2..3=busy backoff frames */
         bool done = false;
         assert(garnet_vcn5_session_query_fence(sess, f[i], true, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done, NULL) == GARNET_VCN5_OK);
         assert(done == true);

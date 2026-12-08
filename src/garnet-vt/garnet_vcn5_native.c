@@ -17,13 +17,15 @@
 #include <ctype.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #ifdef __APPLE__
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
-#include <unistd.h>
 #endif
 
 #define GARNET_VCN5_SERVICE_NAME        "GarnetAccelerator"
@@ -1803,14 +1805,104 @@ static enum garnet_vcn5_status finalize_slot_locked(struct garnet_vcn5_session *
     return final_st;
 }
 
-static enum garnet_vcn5_status session_submit_control_ib(struct garnet_vcn5_session *session,
-                                                         uint32_t ib_dwords) {
+static uint64_t vcn5_mono_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ull;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void vcn5_sleep_ns(uint64_t ns) {
+    if (ns == 0ull) return;
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ns / 1000000000ull);
+    ts.tv_nsec = (long)(ns % 1000000000ull);
+    (void)nanosleep(&ts, NULL);
+}
+
+static uint32_t vcn5_next_session_handle(void) {
+    static _Atomic uint32_t g_session_seq = 0u;
+    const uint32_t seq = atomic_fetch_add_explicit(&g_session_seq, 1u, memory_order_relaxed) + 1u;
+    const uint32_t pid_hi = ((uint32_t)getpid() & 0xffffu) << 16;
+    const uint32_t handle = pid_hi | (seq & 0xffffu);
+    return handle ? handle : 0x47524e54u;
+}
+
+/* Bounded retry loop for transient kernel kIOReturnBusy (global VCN queue / 8 MMHUB VMID contention).
+ * Keeps slot->reserved pinned across temporary unlocks when lock_held && !allow_closing. */
+static enum garnet_vcn5_status session_submit_ib_retry_busy(struct garnet_vcn5_session *session,
+                                                            const struct garnet_vcn5_bo *ib_bo,
+                                                            uint32_t ib_dwords,
+                                                            uint64_t timeout_ns,
+                                                            bool lock_held,
+                                                            bool allow_closing,
+                                                            uint64_t *out_job_id) {
+    enum garnet_vcn5_status st =
+        garnet_vcn5_client_submit_ib(session->client, ib_bo, ib_dwords, out_job_id);
+    if (st != GARNET_VCN5_ERR_BUSY) return st;
+
+    const uint64_t budget_ns = timeout_ns ? timeout_ns : GARNET_VCN5_DEFAULT_TIMEOUT_NS;
+    const uint64_t start_ns = vcn5_mono_ns();
+    uint64_t backoff_ns = 250000ull; /* 250 us -> 500 us -> 1 ms -> 2 ms cap */
+
+    while (st == GARNET_VCN5_ERR_BUSY) {
+        const uint64_t now_ns = vcn5_mono_ns();
+        const uint64_t elapsed_ns = (now_ns >= start_ns) ? (now_ns - start_ns) : 0ull;
+        if (elapsed_ns >= budget_ns) break;
+        const uint64_t remaining_ns = budget_ns - elapsed_ns;
+
+        uint64_t oldest = UINT64_MAX;
+        if (lock_held && !allow_closing) {
+            for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+                if (session->slots[i].in_use && session->slots[i].fence < oldest)
+                    oldest = session->slots[i].fence;
+            }
+            pthread_mutex_unlock(&session->lock);
+        }
+
+        if (oldest != UINT64_MAX) {
+            bool done = false;
+            size_t enc_b = 0u;
+            (void)garnet_vcn5_session_query_fence(session, oldest, true, remaining_ns, &done, &enc_b);
+        } else {
+            const uint64_t nap_ns = (backoff_ns < remaining_ns) ? backoff_ns : remaining_ns;
+            vcn5_sleep_ns(nap_ns);
+            if (backoff_ns < 2000000ull) {
+                backoff_ns <<= 1;
+                if (backoff_ns > 2000000ull) backoff_ns = 2000000ull;
+            }
+        }
+
+        if (lock_held && !allow_closing) {
+            pthread_mutex_lock(&session->lock);
+            if (session->poisoned || session->closing) return GARNET_VCN5_ERR_POISONED;
+        } else if (session->poisoned || (!allow_closing && session->closing)) {
+            return GARNET_VCN5_ERR_POISONED;
+        }
+
+        st = garnet_vcn5_client_submit_ib(session->client, ib_bo, ib_dwords, out_job_id);
+    }
+    return st;
+}
+
+static enum garnet_vcn5_status session_submit_control_ib_ex(struct garnet_vcn5_session *session,
+                                                            uint32_t ib_dwords,
+                                                            uint64_t timeout_ns,
+                                                            bool lock_held,
+                                                            bool allow_closing) {
     uint64_t job_id = 0ull;
-    const enum garnet_vcn5_status st =
-        garnet_vcn5_client_submit_ib(session->client, &session->session_ib_bo, ib_dwords, &job_id);
+    const enum garnet_vcn5_status st = session_submit_ib_retry_busy(
+        session, &session->session_ib_bo, ib_dwords, timeout_ns, lock_held, allow_closing, &job_id);
     if (st != GARNET_VCN5_OK) return st;
     bool done = false;
-    return garnet_vcn5_client_wait_job(session->client, job_id, GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done);
+    return garnet_vcn5_client_wait_job(session->client, job_id,
+                                       timeout_ns ? timeout_ns : GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done);
+}
+
+static enum garnet_vcn5_status session_submit_control_ib(struct garnet_vcn5_session *session,
+                                                         uint32_t ib_dwords,
+                                                         bool allow_closing) {
+    return session_submit_control_ib_ex(session, ib_dwords, GARNET_VCN5_DEFAULT_TIMEOUT_NS,
+                                        false, allow_closing);
 }
 
 enum garnet_vcn5_status garnet_vcn5_session_open(const struct garnet_vcn5_profile_desc *profile,
@@ -1848,7 +1940,7 @@ enum garnet_vcn5_status garnet_vcn5_session_open(const struct garnet_vcn5_profil
     pthread_cond_init(&s->waiter_cv, NULL);
     s->client = client;
     s->profile = *profile;
-    s->session_handle = 0x47524e54u; /* 'GRNT' */
+    s->session_handle = vcn5_next_session_handle();
     s->task_counter = 1u;
     s->next_fence = 1ull;
 
@@ -1961,7 +2053,7 @@ enum garnet_vcn5_status garnet_vcn5_session_open(const struct garnet_vcn5_profil
             s->session_ctx_bo.gpu_va, s->task_counter++, &profile->rc);
     }
 
-    if (init_dw == 0u || (st = session_submit_control_ib(s, init_dw)) != GARNET_VCN5_OK) {
+    if (init_dw == 0u || (st = session_submit_control_ib(s, init_dw, false)) != GARNET_VCN5_OK) {
         garnet_vcn5_session_close(s);
         if (out_reason) *out_reason = GARNET_VCN5_FALLBACK_SESSION_INIT_ERROR;
         return (init_dw == 0u) ? GARNET_VCN5_ERR_INVALID_IB : st;
@@ -2006,7 +2098,7 @@ void garnet_vcn5_session_close(struct garnet_vcn5_session *session) {
                 session->session_ctx_bo.gpu_va, session->task_counter++);
         }
         if (close_dw > 0u) {
-            if (session_submit_control_ib(session, close_dw) != GARNET_VCN5_OK)
+            if (session_submit_control_ib(session, close_dw, true) != GARNET_VCN5_OK)
                 wedged = true;
         }
     }
@@ -2320,33 +2412,9 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
     }
 
     uint64_t job_id = 0ull;
-    st = garnet_vcn5_client_submit_ib(session->client, &s->ib_bo, ib_dw, &job_id);
-    if (st == GARNET_VCN5_ERR_BUSY) {
-        /* Transient backpressure: keep s->reserved=true while unlocked so no concurrent submit steals slot! */
-        uint64_t oldest = UINT64_MAX;
-        for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
-            if (session->slots[i].in_use && session->slots[i].fence < oldest)
-                oldest = session->slots[i].fence;
-        }
-        pthread_mutex_unlock(&session->lock);
-        if (oldest != UINT64_MAX) {
-            bool done = false;
-            size_t enc_b = 0u;
-            (void)garnet_vcn5_session_query_fence(session, oldest, true,
-                                                  job->timeout_ns ? job->timeout_ns : GARNET_VCN5_DEFAULT_TIMEOUT_NS,
-                                                  &done, &enc_b);
-        }
-        pthread_mutex_lock(&session->lock);
-        if (session->poisoned || session->closing) {
-            s->reserved = false;
-            pthread_mutex_unlock(&session->lock);
-            if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
-            return GARNET_VCN5_ERR_POISONED;
-        }
-        st = garnet_vcn5_client_submit_ib(session->client, &s->ib_bo, ib_dw, &job_id);
-    }
+    st = session_submit_ib_retry_busy(session, &s->ib_bo, ib_dw, job->timeout_ns, true, false, &job_id);
     if (st != GARNET_VCN5_OK) {
-        if (st != GARNET_VCN5_ERR_BUSY) {
+        if (st != GARNET_VCN5_ERR_BUSY && st != GARNET_VCN5_ERR_POISONED) {
             session->poisoned = true;
             session->fallback_reason = GARNET_VCN5_FALLBACK_SUBMIT_ERROR;
         }
@@ -2503,31 +2571,10 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_encode(struct garnet_vcn5_ses
             pthread_mutex_unlock(&session->lock);
             return GARNET_VCN5_ERR_INVALID_IB;
         }
-        enum garnet_vcn5_status rc_st = session_submit_control_ib(session, rc_dw);
-        if (rc_st == GARNET_VCN5_ERR_BUSY) {
-            uint64_t oldest = UINT64_MAX;
-            for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
-                if (session->slots[i].in_use && session->slots[i].fence < oldest)
-                    oldest = session->slots[i].fence;
-            }
-            pthread_mutex_unlock(&session->lock);
-            if (oldest != UINT64_MAX) {
-                bool done = false;
-                size_t enc_b = 0u;
-                (void)garnet_vcn5_session_query_fence(session, oldest, true,
-                                                      job->timeout_ns ? job->timeout_ns : GARNET_VCN5_DEFAULT_TIMEOUT_NS,
-                                                      &done, &enc_b);
-            }
-            pthread_mutex_lock(&session->lock);
-            if (session->poisoned || session->closing) {
-                s->reserved = false;
-                pthread_mutex_unlock(&session->lock);
-                return GARNET_VCN5_ERR_POISONED;
-            }
-            rc_st = session_submit_control_ib(session, rc_dw);
-        }
+        enum garnet_vcn5_status rc_st =
+            session_submit_control_ib_ex(session, rc_dw, job->timeout_ns, true, false);
         if (rc_st != GARNET_VCN5_OK) {
-            if (rc_st != GARNET_VCN5_ERR_BUSY) {
+            if (rc_st != GARNET_VCN5_ERR_BUSY && rc_st != GARNET_VCN5_ERR_POISONED) {
                 session->poisoned = true;
                 session->fallback_reason = GARNET_VCN5_FALLBACK_SUBMIT_ERROR;
             }
@@ -2570,32 +2617,9 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_encode(struct garnet_vcn5_ses
     }
 
     uint64_t job_id = 0ull;
-    st = garnet_vcn5_client_submit_ib(session->client, &s->ib_bo, ib_dw, &job_id);
-    if (st == GARNET_VCN5_ERR_BUSY) {
-        /* Keep s->reserved=true while unlocked so no concurrent submit steals slot! */
-        uint64_t oldest = UINT64_MAX;
-        for (uint32_t i = 0; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
-            if (session->slots[i].in_use && session->slots[i].fence < oldest)
-                oldest = session->slots[i].fence;
-        }
-        pthread_mutex_unlock(&session->lock);
-        if (oldest != UINT64_MAX) {
-            bool done = false;
-            size_t enc_b = 0u;
-            (void)garnet_vcn5_session_query_fence(session, oldest, true,
-                                                  job->timeout_ns ? job->timeout_ns : GARNET_VCN5_DEFAULT_TIMEOUT_NS,
-                                                  &done, &enc_b);
-        }
-        pthread_mutex_lock(&session->lock);
-        if (session->poisoned || session->closing) {
-            s->reserved = false;
-            pthread_mutex_unlock(&session->lock);
-            return GARNET_VCN5_ERR_POISONED;
-        }
-        st = garnet_vcn5_client_submit_ib(session->client, &s->ib_bo, ib_dw, &job_id);
-    }
+    st = session_submit_ib_retry_busy(session, &s->ib_bo, ib_dw, job->timeout_ns, true, false, &job_id);
     if (st != GARNET_VCN5_OK) {
-        if (st != GARNET_VCN5_ERR_BUSY) {
+        if (st != GARNET_VCN5_ERR_BUSY && st != GARNET_VCN5_ERR_POISONED) {
             session->poisoned = true;
             session->fallback_reason = GARNET_VCN5_FALLBACK_SUBMIT_ERROR;
         }

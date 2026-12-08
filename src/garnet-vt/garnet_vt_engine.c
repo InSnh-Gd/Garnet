@@ -597,6 +597,11 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
             pthread_mutex_unlock(&engine->lock);
             return VK_SUCCESS;
         }
+        if (nst == GARNET_VCN5_ERR_BUSY && engine->nativeDecodedAny) {
+            /* Keep live native session & sibling in-flight fences intact on sustained backpressure. */
+            pthread_mutex_unlock(&engine->lock);
+            return VK_TIMEOUT;
+        }
         /* Fail-closed automatic fallback: cleanly tear down native VCN 5.0 and fall through to Vulkan. */
         decode_engine_latch_fallback_locked(engine, fallback_reason_for_vcn5_status(nst, false));
         if (!engine->hasVulkanFallback) {
@@ -1307,6 +1312,10 @@ VkResult garnet_vt_encode_engine_submit(struct garnet_vt_encode_engine *engine,
             *outFence = nativeFence | GARNET_VT_NATIVE_FENCE_BIT;
             pthread_mutex_unlock(&engine->lock);
             return VK_SUCCESS;
+        }
+        if (nst == GARNET_VCN5_ERR_BUSY) {
+            pthread_mutex_unlock(&engine->lock);
+            return VK_TIMEOUT;
         }
         /* Fail-closed automatic fallback: cleanly tear down native VCN 5.0 and fall through to Vulkan. */
         encode_engine_latch_fallback_locked(engine, fallback_reason_for_vcn5_status(nst, false));
