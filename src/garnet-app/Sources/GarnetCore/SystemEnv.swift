@@ -214,6 +214,10 @@ public struct SIPStatusInfo: Codable, Equatable, Sendable {
         self.bootArgs = bootArgs
         self.detail = detail
     }
+
+    public var filesystemProtectionsDisabled: Bool {
+        fsProtectionsDisabled
+    }
 }
 
 public enum AMFISecurityState: String, Codable, Equatable, Sendable {
@@ -663,15 +667,17 @@ public struct HostEnvironment: Sendable {
             }
         }
 
-        if csrVal == nil && csrutilOut.trimmingCharacters(in: .whitespacesAndNewlines)
-            == "System Integrity Protection status: enabled." {
+        let trimmedCsrutil = csrutilOut.trimmingCharacters(in: .whitespacesAndNewlines)
+        if csrVal == nil && trimmedCsrutil == "System Integrity Protection status: enabled." {
             csrVal = 0
         }
-        let kextOffByUtil = csrutilOut.contains("Kext Signing: disabled")
-        let fsOffByUtil = csrutilOut.contains("Filesystem Protections: disabled")
-        let csrBitsOk = (csrVal ?? 0) & 0x003 == 0x003
-        let kextOff = kextOffByUtil || csrBitsOk
-        let fsOff = fsOffByUtil || csrBitsOk
+        let sipFullyDisabledByUtil = trimmedCsrutil == "System Integrity Protection status: disabled."
+        let kextOffByUtil = sipFullyDisabledByUtil || csrutilOut.contains("Kext Signing: disabled")
+        let fsOffByUtil = sipFullyDisabledByUtil || csrutilOut.contains("Filesystem Protections: disabled")
+        let csrKextBit = ((csrVal ?? 0) & 0x001) != 0
+        let csrFsBit = ((csrVal ?? 0) & 0x002) != 0
+        let kextOff = kextOffByUtil || csrKextBit
+        let fsOff = fsOffByUtil || csrFsBit
         let ready = kextOff && fsOff
         let authRootOut = runner.run("/usr/bin/csrutil", ["authenticated-root", "status"]).stdout
         let parsedAR = SecurityPostureInfo.parseAuthenticatedRootOutput(authRootOut)
@@ -685,9 +691,11 @@ public struct HostEnvironment: Sendable {
             authRootSealed = csrVal.map { ($0 & 0x0800) == 0 }
         }
         let detail: String
+        let ssvNote = authRootSealed.map { $0 ? ", SSV sealed" : ", SSV unauthenticated" } ?? ""
         if ready {
-            let ssvNote = authRootSealed.map { $0 ? ", SSV sealed" : ", SSV unauthenticated" } ?? ""
             detail = "Kext Signing & Filesystem Protections disabled (csr-active-config \(csrHex ?? "custom")\(ssvNote))"
+        } else if fsOff {
+            detail = "Filesystem Protections disabled, Kext Signing enabled (csr-active-config \(csrHex ?? "custom")\(ssvNote); AuxKC requires 0x0003)"
         } else {
             detail = "SIP blocks /Library/Extensions & AuxKC rebuild (need OpenCore csr-active-config = 03000000)"
         }

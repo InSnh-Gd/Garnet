@@ -4998,7 +4998,7 @@ struct GarnetCoreTestsRunner {
             env: env
         )
         let kmCreateCalled = mock.calls.contains { $0.exe == "/usr/bin/kmutil" && $0.args.first == "create" }
-        check("BootKC Data-volume install succeeds under Full SIP 0x00000000, stages firmware, and never touches AuxKC or /Library/Extensions",
+        check("BootKC Data-volume install succeeds on test sysroot, stages firmware, and never touches AuxKC or /Library/Extensions",
               res.executed
               && res.installMode == .bootkc
               && !res.legacyAuxKCKextsDetected
@@ -5009,18 +5009,249 @@ struct GarnetCoreTestsRunner {
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext").path)
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc").path))
 
-        // 4c. Uninstall under Full SIP 0x00000000 removes Data-volume artifacts & firmware without calling kmutil
+        // 4c. Uninstall on test sysroot under Full SIP 0x00000000 removes Data-volume artifacts & firmware without calling kmutil
         mock.calls.removeAll()
         let unRes = try SystemDiskInstaller.uninstall(
             options: UninstallOptions(removeDenylist: true, dryRun: false, allowNonRootSandbox: true),
             env: env
         )
         let kmCalledOnUninstall = mock.calls.contains { $0.exe == "/usr/bin/kmutil" }
-        check("BootKC uninstall under Full SIP 0x00000000 removes firmware & bundles without calling kmutil",
+        check("BootKC uninstall on test sysroot removes firmware & bundles without calling kmutil",
               unRes.executed
               && !kmCalledOnUninstall
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Application Support/Garnet/firmware").path)
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle").path))
+
+        // 4d. Live-root Full SIP (0x00000000) fails closed for BootKC preflight, install, and /Library/GPUBundles uninstall
+        mock.optionsIoreg = "\"csr-active-config\" = <00000000>\n\"boot-args\" = \"-v\""
+        mock.csrutilStatus = "System Integrity Protection status: enabled."
+        let liveFullSIPEnv = HostEnvironment(
+            sysRoot: URL(fileURLWithPath: "/"),
+            bootKCPath: fix.bootKC.path,
+            systemKCPath: fix.sysKC.path,
+            runner: mock,
+            effectiveUID: 0
+        )
+        let fullSipInfo = liveFullSIPEnv.readSIPStatus()
+        let fullSipBootPF = PreflightChecker.run(env: liveFullSIPEnv, payloadURL: fix.payloadDir, installMode: .bootkc)
+        let fullSipBootCheck = fullSipBootPF.checks.first(where: { $0.name == "SIP / AuxKC Policy" })
+        check("BootKC + Full SIP 0x00000000 reports sipSetupRequired and warns about /Library/GPUBundles SF_RESTRICTED",
+              !fullSipInfo.filesystemProtectionsDisabled
+              && !fullSipInfo.readyForAuxKC
+              && fullSipBootPF.overallStatus == .sipSetupRequired
+              && !fullSipBootPF.canInstall
+              && fullSipBootCheck?.passed == false
+              && fullSipBootCheck?.level == "WARN"
+              && (fullSipBootCheck?.detail.contains("SF_RESTRICTED") ?? false)
+              && (fullSipBootCheck?.detail.contains("0x0002") ?? false)
+              && !(fullSipBootCheck?.detail.contains("`") ?? true))
+
+        var liveInstallBlockedMsg = ""
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: fix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: false, installMode: .bootkc),
+                env: liveFullSIPEnv
+            )
+        } catch let err as SystemInstallError {
+            liveInstallBlockedMsg = err.description
+        }
+        check("BootKC live-root install fails closed under Full SIP 0x00000000 with actionable guidance",
+              liveInstallBlockedMsg.contains("/Library/GPUBundles")
+              && liveInstallBlockedMsg.contains("0x0002")
+              && liveInstallBlockedMsg.contains("0x00000000"))
+
+        var liveUninstallBlockedMsg = ""
+        do {
+            try SystemDiskInstaller.checkGPUBundlesSIPWritable(
+                env: liveFullSIPEnv,
+                targetPaths: ["/Library/GPUBundles/GarnetMetal.bundle", "/Library/GPUBundles/GarnetVADriver.bundle"],
+                operation: "uninstall"
+            )
+        } catch let err as SystemInstallError {
+            liveUninstallBlockedMsg = err.description
+        }
+        check("Live-root uninstall fails closed under Full SIP 0x00000000 when /Library/GPUBundles bundles exist",
+              liveUninstallBlockedMsg.contains("SF_RESTRICTED")
+              && liveUninstallBlockedMsg.contains("GarnetMetal.bundle")
+              && liveUninstallBlockedMsg.contains("0x0002")
+              && liveUninstallBlockedMsg.contains("0x0003"))
+
+        var liveUninstallNoGPUBundlesOK = true
+        do {
+            try SystemDiskInstaller.checkGPUBundlesSIPWritable(
+                env: liveFullSIPEnv,
+                targetPaths: ["/Library/Application Support/Garnet/firmware"],
+                operation: "uninstall"
+            )
+        } catch {
+            liveUninstallNoGPUBundlesOK = false
+        }
+        check("Live-root uninstall allows Full SIP when no /Library/GPUBundles targets exist",
+              liveUninstallNoGPUBundlesOK)
+
+        // 4e. FS-only unlock (0x0002) passes BootKC preflight + install, while AuxKC still requires 0x0003
+        mock.optionsIoreg = "\"csr-active-config\" = <02000000>\n\"boot-args\" = \"-v\""
+        mock.csrutilStatus = ""
+        let fs0002Info = env.readSIPStatus()
+        let fs0002BootPF = PreflightChecker.run(env: env, payloadURL: fix.payloadDir, installMode: .bootkc)
+        let fs0002BootCheck = fs0002BootPF.checks.first(where: { $0.name == "SIP / AuxKC Policy" })
+        check("BootKC + FS-only unlock 0x0002 sets filesystemProtectionsDisabled=true and passes preflight",
+              fs0002Info.filesystemProtectionsDisabled
+              && !fs0002Info.kextSigningDisabled
+              && !fs0002Info.readyForAuxKC
+              && fs0002BootPF.overallStatus == .ready
+              && fs0002BootPF.canInstall
+              && fs0002BootCheck?.passed == true
+              && fs0002BootCheck?.level == "PASS"
+              && (fs0002BootCheck?.detail.contains("/Library/GPUBundles") ?? false)
+              && !(fs0002BootCheck?.detail.contains("`") ?? true))
+
+        var live0002GPUBundlesOK = true
+        do {
+            try SystemDiskInstaller.checkGPUBundlesSIPWritable(
+                env: liveFullSIPEnv,
+                targetPaths: ["/Library/GPUBundles/GarnetMetal.bundle"],
+                operation: "uninstall"
+            )
+        } catch {
+            live0002GPUBundlesOK = false
+        }
+        check("Live-root /Library/GPUBundles SIP check allows 0x0002 FS-only unlock", live0002GPUBundlesOK)
+
+        let fs0002BootInstall = try SystemDiskInstaller.install(
+            payloadURL: fix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkc),
+            env: env
+        )
+        check("BootKC install succeeds under 0x0002 FS-only unlock",
+              fs0002BootInstall.executed && fs0002BootInstall.installMode == .bootkc)
+
+        let fs0002AuxPF = PreflightChecker.run(env: env, payloadURL: fix.payloadDir, installMode: .auxkc)
+        var auxBlockedUnder0002 = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: fix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .auxkc),
+                env: env
+            )
+        } catch {
+            auxBlockedUnder0002 = true
+        }
+        check("AuxKC still requires 0x0003 and blocks install under 0x0002 FS-only unlock",
+              fs0002AuxPF.overallStatus == .sipSetupRequired
+              && !fs0002AuxPF.canInstall
+              && auxBlockedUnder0002)
+
+        // 5. Guided BootKC SIP FS-unlock / Full-SIP re-lock & self-lockout prevention
+        let sipOCDir = root.appendingPathComponent("sip-guided-oc/EFI/OC")
+        let sipKextsDir = sipOCDir.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: sipKextsDir, withIntermediateDirectories: true)
+        try writeDummyLiluKext(at: sipKextsDir.appendingPathComponent("Lilu.kext"), shortVersion: "1.7.2")
+        let sipCfgURL = sipOCDir.appendingPathComponent("config.plist")
+        var sipPlist = makeOCPlist(
+            exts: [("Lilu.kext", true), ("VirtualSMC.kext", true), ("GarnetPCIBarCompat.kext", true)],
+            csrHex: "00000000",
+            bootArgs: "-v keepsyms=1 custom-flag=42"
+        )
+        sipPlist["Misc"] = ["Security": ["SecureBootModel": "j160"]]
+        if var nvram = sipPlist["NVRAM"] as? [String: Any],
+           var nvAdd = nvram["Add"] as? [String: Any],
+           var nvDel = nvram["Delete"] as? [String: Any] {
+            nvAdd["4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14"] = ["UIScale": Data([0x02])]
+            nvDel[OpenCoreValidator.nvramBootGUID] = ["boot-args"]
+            nvram["Add"] = nvAdd
+            nvram["Delete"] = nvDel
+            sipPlist["NVRAM"] = nvram
+        }
+        try writePlist(sipPlist, to: sipCfgURL)
+        let baselineURL = sipOCDir.appendingPathComponent(OpenCoreValidator.baselineBackupFilename)
+        try Data("pre-garnet-baseline-sentinel".utf8).write(to: baselineURL)
+
+        let unlockRes = try OpenCoreValidator.setBootKCSipFsMode(targetURL: sipCfgURL, unlockFs: true)
+        let unlockedRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: sipCfgURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let unlockedNvram = (unlockedRoot["NVRAM"] as? [String: Any]) ?? [:]
+        let unlockedAdd = ((unlockedNvram["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any]) ?? [:]
+        let unlockedDel = ((unlockedNvram["Delete"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String]) ?? []
+        let unlockedOtherGuid = ((unlockedNvram["Add"] as? [String: Any])?["4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14"] as? [String: Any]) ?? [:]
+        let unlockedSecModel = ((unlockedRoot["Misc"] as? [String: Any])?["Security"] as? [String: Any])?["SecureBootModel"] as? String
+        let unlockedKexts = (((unlockedRoot["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []).compactMap { $0["BundlePath"] as? String }
+        check("OpenCoreValidator.setBootKCSipFsMode(unlockFs: true) writes 0x0002, adds NVRAM.Delete, and preserves SecureBootModel, kexts, boot-args, and baseline backup",
+              unlockRes.csrValue == 0x0002
+              && unlockRes.filesystemProtectionsUnlocked
+              && !unlockRes.message.contains("`")
+              && (unlockedAdd["csr-active-config"] as? Data) == Data([0x02, 0x00, 0x00, 0x00])
+              && (unlockedAdd["boot-args"] as? String) == "-v keepsyms=1 custom-flag=42"
+              && unlockedDel.contains("boot-args")
+              && unlockedDel.contains("csr-active-config")
+              && (unlockedOtherGuid["UIScale"] as? Data) == Data([0x02])
+              && unlockedSecModel == "j160"
+              && unlockedKexts == ["Lilu.kext", "VirtualSMC.kext", "GarnetPCIBarCompat.kext"]
+              && (try? Data(contentsOf: baselineURL)) == Data("pre-garnet-baseline-sentinel".utf8)
+              && fm.fileExists(atPath: unlockRes.backupPath)
+              && (try? OpenCoreValidator.readCsrActiveConfig(configURL: sipCfgURL)) == 0x0002)
+
+        let lockRes = try OpenCoreValidator.setBootKCSipFsMode(targetURL: sipCfgURL, unlockFs: false)
+        let lockedRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: sipCfgURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let lockedAdd = (((lockedRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any]) ?? [:]
+        let lockedDel = (((lockedRoot["NVRAM"] as? [String: Any])?["Delete"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String]) ?? []
+        let lockedSecModel = ((lockedRoot["Misc"] as? [String: Any])?["Security"] as? [String: Any])?["SecureBootModel"] as? String
+        check("OpenCoreValidator.setBootKCSipFsMode(unlockFs: false) re-locks Full SIP 0x00000000 and preserves SecureBootModel & NVRAM.Delete",
+              lockRes.csrValue == 0x0000
+              && !lockRes.filesystemProtectionsUnlocked
+              && !lockRes.message.contains("`")
+              && (lockedAdd["csr-active-config"] as? Data) == Data([0x00, 0x00, 0x00, 0x00])
+              && lockedDel.contains("boot-args")
+              && lockedDel.contains("csr-active-config")
+              && lockedSecModel == "j160"
+              && (try? OpenCoreValidator.readCsrActiveConfig(configURL: sipCfgURL)) == 0x0000)
+
+        // BootKC configure with keepFsSipUnlockedForInstall=true writes 0x0002 and stays valid
+        let keepUnlockRes = try OpenCoreValidator.configure(
+            targetURL: sipCfgURL,
+            mode: .full,
+            amfiMode: .anchor,
+            payloadURL: payload,
+            installMode: .bootkc,
+            keepFsSipUnlockedForInstall: true
+        )
+        check("BootKC configure with keepFsSipUnlockedForInstall=true stages kexts with csr-active-config = 0x0002 and passes validation",
+              keepUnlockRes.report.valid
+              && (try? OpenCoreValidator.readCsrActiveConfig(configURL: sipCfgURL)) == 0x0002)
+
+        // Self-lockout detection across missing, outdated, current, and already-locked host states
+        let bundleCheckRoot = root.appendingPathComponent("bundle-state-check")
+        try fm.createDirectory(at: bundleCheckRoot, withIntermediateDirectories: true)
+        let bundleCheckEnv = HostEnvironment(sysRoot: bundleCheckRoot, runner: mock, effectiveUID: 501)
+        let stateMissing = DiagnosticsManager.inspectInstalledGPUBundleState(env: bundleCheckEnv, payloadURL: fix.payloadDir)
+        check("Self-lockout warning triggers when GarnetMetal.bundle is missing on an unlocked host, and not when already on Full SIP or AuxKC",
+              !stateMissing.metalBundlePresent
+              && !stateMissing.matchesCurrentPayload
+              && OpenCoreValidator.shouldWarnBootKCSelfLockout(installMode: .bootkc, bundleState: stateMissing, sip: fs0002Info)
+              && !OpenCoreValidator.shouldWarnBootKCSelfLockout(installMode: .bootkc, bundleState: stateMissing, sip: fullSipInfo)
+              && !OpenCoreValidator.shouldWarnBootKCSelfLockout(installMode: .auxkc, bundleState: stateMissing, sip: fs0002Info))
+
+        // Outdated version installed -> still warns before locking Full SIP
+        let installedMetalDir = bundleCheckEnv.url(forSystemPath: "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle")
+        let installedManifest = bundleCheckEnv.url(forSystemPath: GarnetPaths.manifestPath)
+        try fm.createDirectory(at: installedMetalDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: installedManifest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("GARNET_VERSION=0.2.0\n".utf8).write(to: installedManifest)
+        let stateOutdated = DiagnosticsManager.inspectInstalledGPUBundleState(env: bundleCheckEnv, payloadURL: fix.payloadDir)
+        check("Self-lockout warning triggers when installed GarnetMetal.bundle version is outdated vs current payload",
+              stateOutdated.metalBundlePresent
+              && stateOutdated.anyProtectedBundlePresent
+              && !stateOutdated.matchesCurrentPayload
+              && OpenCoreValidator.shouldWarnBootKCSelfLockout(installMode: .bootkc, bundleState: stateOutdated, sip: fs0002Info))
+
+        // Matching version installed -> clears self-lockout warning
+        try fm.removeItem(at: installedManifest)
+        try fm.copyItem(at: fix.payloadDir.appendingPathComponent("MANIFEST.txt"), to: installedManifest)
+        let stateCurrent = DiagnosticsManager.inspectInstalledGPUBundleState(env: bundleCheckEnv, payloadURL: fix.payloadDir)
+        check("Self-lockout warning clears once installed GarnetMetal.bundle matches current payload",
+              stateCurrent.metalBundlePresent
+              && stateCurrent.matchesCurrentPayload
+              && !OpenCoreValidator.shouldWarnBootKCSelfLockout(installMode: .bootkc, bundleState: stateCurrent, sip: fs0002Info))
     }
 
     static func runAMFIGuardAndWatchdogArmingTests(tempRoot: URL) throws {
@@ -5370,7 +5601,7 @@ struct GarnetCoreTestsRunner {
             effectiveUID: 501
         )
 
-        // 3. Full SIP BootKC preflight passes SIP check and reports overallStatus=.ready + parked watchdog WARN
+        // 3. Full SIP BootKC preflight requires Filesystem Protections unlock (0x0002/0x0003) and warns on parked watchdog
         mock.csrutilStatus = "System Integrity Protection status: enabled."
         mock.optionsIoreg = "\"csr-active-config\" = <00000000>\n\"boot-args\" = \"-v\""
         mock.nvramWatchdogValue = "2"
@@ -5378,11 +5609,12 @@ struct GarnetCoreTestsRunner {
         let sipItem = fullSipBootKCPreflight.checks.first(where: { $0.name == "SIP / AuxKC Policy" })
         let wdItem = fullSipBootKCPreflight.checks.first(where: { $0.name == "Boot Watchdog" })
         let gpuItem = fullSipBootKCPreflight.checks.first(where: { $0.name == "GPU Hardware" })
-        check("PreflightChecker passes SIP check in Full SIP BootKC mode, resolves RX 9060 XT name, and warns on parked watchdog",
-              fullSipBootKCPreflight.overallStatus == .ready
-              && fullSipBootKCPreflight.canInstall
-              && sipItem?.passed == true
-              && sipItem?.level == "PASS"
+        check("PreflightChecker requires FS unlock under Full SIP 0x00000000 in BootKC mode, resolves RX 9060 XT name, and warns on parked watchdog",
+              fullSipBootKCPreflight.overallStatus == .sipSetupRequired
+              && !fullSipBootKCPreflight.canInstall
+              && sipItem?.passed == false
+              && sipItem?.level == "WARN"
+              && (sipItem?.detail.contains("SF_RESTRICTED") ?? false)
               && (gpuItem?.detail.contains("AMD Radeon RX 9060 XT") ?? false)
               && wdItem?.passed == false
               && wdItem?.level == "WARN"
@@ -5449,8 +5681,8 @@ struct GarnetCoreTestsRunner {
               && accelDispText.contains("GarnetBootFramebufferHold")
               && summaryText.contains("artifact.recovery.log=absent_or_nonregular")
               && summaryText.contains("artifact.preflight.json=written(mode=bootkc)")
-              && exportedPreflight.overallStatus == .ready
-              && exportedPreflight.canInstall)
+              && exportedPreflight.overallStatus == .sipSetupRequired
+              && !exportedPreflight.canInstall)
 
         // Non-root export skips /sbin/dmesg and records skip line
         mock.calls.removeAll()

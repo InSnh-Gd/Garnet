@@ -379,6 +379,27 @@ public enum SystemDiskInstaller {
         return items
     }
 
+    /// Fails closed before mutating /Library/GPUBundles (SF_RESTRICTED) on live "/" when
+    /// SIP Filesystem Protections (CSR_ALLOW_UNRESTRICTED_FS, bit 0x2) are still enabled.
+    /// Test sysroots (env.sysRoot.path != "/") are never blocked by host SIP.
+    public static func checkGPUBundlesSIPWritable(
+        env: HostEnvironment,
+        targetPaths: [String],
+        operation: String,
+        sip: SIPStatusInfo? = nil
+    ) throws {
+        guard env.sysRoot.path == "/" else { return }
+        let protectedTargets = targetPaths.filter { $0 == gpuBundlesDir || $0.hasPrefix("\(gpuBundlesDir)/") }
+        guard !protectedTargets.isEmpty else { return }
+        let effectiveSIP = sip ?? env.readSIPStatus()
+        guard effectiveSIP.filesystemProtectionsDisabled else {
+            let names = protectedTargets.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ")
+            throw SystemInstallError.preflightFailed(
+                "Full SIP protects /Library/GPUBundles (SF_RESTRICTED) and blocks \(operation) of \(names). Temporarily disable Filesystem Protections (csr-active-config 0x0002 or 0x0003, or macOS Recovery) before installing, upgrading, or uninstalling, then re-lock SIP to 0x00000000 for daily BootKC use (\(effectiveSIP.detail))."
+            )
+        }
+    }
+
     public static func install(payloadURL: URL, options: InstallOptions, env: HostEnvironment) throws -> InstallPlanResult {
         let isSandbox = env.sysRoot.path != "/"
         let useSigVerify = options.verifyCodeSignatures
@@ -401,11 +422,18 @@ public enum SystemDiskInstaller {
             targetSilicon: verified.targetSilicon,
             installMode: options.installMode
         )
-        let preflightReady = isBootKC ? (preflight.overallStatus != .blocked) : preflight.canInstall
+        // On live "/", BootKC still requires Filesystem Protections disabled (0x0002 or 0x0003)
+        // because /Library/GPUBundles is SF_RESTRICTED; test sysroots stay unaffected by host SIP.
+        let preflightReady = (isBootKC && isSandbox)
+            ? (preflight.overallStatus != .blocked)
+            : preflight.canInstall
         if !preflightReady {
-            // Even in sandbox mode, block hardware/OS/layout mismatches; in BootKC mode Full SIP 0x0000 is allowed.
             let reasons = preflight.checks
-                .filter { !$0.passed && !(isBootKC && ($0.name == "SIP / AuxKC Policy" || $0.name == "KernelCollection Layout")) }
+                .filter {
+                    !$0.passed
+                        && !(isBootKC && $0.name == "KernelCollection Layout")
+                        && !(isBootKC && isSandbox && $0.name == "SIP / AuxKC Policy")
+                }
                 .map { "\($0.name): \($0.detail)" }
                 .joined(separator: "; ")
             throw SystemInstallError.preflightFailed(reasons.isEmpty ? "Preflight did not return ready" : reasons)
@@ -697,6 +725,13 @@ public enum SystemDiskInstaller {
                     : "Dry-run verified payload \(verified.garnetVersion) and layout \(matchedShortId); ESP untouched; \(foreignKexts.count) foreign AuxKC kext(s) preserved"
             )
         }
+
+        try checkGPUBundlesSIPWritable(
+            env: env,
+            targetPaths: planned,
+            operation: "install/upgrade",
+            sip: preflight.sip
+        )
 
         let fm = FileManager.default
         let payloadRoot = payloadURL.standardizedFileURL.resolvingSymlinksInPath()
@@ -1407,6 +1442,12 @@ public enum SystemDiskInstaller {
             try assertNotSymlink(url: legacyDenylistURL)
             try assertNotSymlink(url: newDenylistURL)
         }
+
+        try checkGPUBundlesSIPWritable(
+            env: env,
+            targetPaths: existingTargets,
+            operation: "uninstall"
+        )
 
         if !isSandbox {
             for lbl in bootoutLabelsForUninstall(skipRecoveryDaemonBootout: options.skipRecoveryDaemonBootout) {

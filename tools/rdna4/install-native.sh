@@ -89,6 +89,10 @@ config="$oc/config.plist"
 [ -f "$config" ] && [ ! -L "$config" ] && [ -f "$oc/OpenCore.efi" ] || fail 'Expected an OpenCore ESP'
 plutil -lint "$config" >/dev/null
 
+# /Library/GPUBundles is SF_RESTRICTED under Full SIP even for root; require Filesystem
+# Protections disabled (0x0002 or 0x0003) on live "/" before staging any temp files or bundles.
+require_gpubundles_sip_writable install/upgrade
+
 if [ "$check" -eq 1 ]; then
     stage=$(mktemp -d "${TMPDIR:-/tmp}/rdna4-install-check.XXXXXXXX")
 else

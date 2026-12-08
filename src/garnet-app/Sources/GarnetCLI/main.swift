@@ -38,6 +38,8 @@ struct GarnetCLI {
                 return try cmdRestoreOC(rest)
             case "dual-display":
                 return try cmdDualDisplay(rest)
+            case "sip":
+                return try cmdSIP(rest)
             case "install":
                 return try cmdInstall(rest)
             case "rebuild-aux":
@@ -421,6 +423,68 @@ struct GarnetCLI {
         default:
             throw NSError(domain: "garnetctl", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "Unknown dual-display subcommand '\(sub)' (expected status, enable, or disable)"
+            ])
+        }
+    }
+
+    private static func cmdSIP(_ args: [String]) throws -> Int32 {
+        guard let sub = args.first else {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "sip requires a subcommand: status, unlock-fs, or lock"
+            ])
+        }
+        let parsed = try parse(Array(args.dropFirst()), valueFlags: ["--config", "--sysroot"], boolFlags: ["--json"])
+        switch sub {
+        case "status":
+            let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+            let sip = env.readSIPStatus()
+            var configPath: String?
+            var configCsrHex: String?
+            if let cfg = parsed.options["--config"] ?? parsed.positional.first {
+                let resolved = try OpenCoreValidator.resolveConfigURL(from: URL(fileURLWithPath: cfg))
+                configPath = resolved.path
+                if let val = try OpenCoreValidator.readCsrActiveConfig(configURL: resolved) {
+                    configCsrHex = String(format: "0x%08x", val)
+                }
+            }
+            if parsed.flags.contains("--json") {
+                struct SIPStatusJSON: Encodable {
+                    let sip: SIPStatusInfo
+                    let configPath: String?
+                    let configCsrActiveConfigHex: String?
+                }
+                try emitJSON(SIPStatusJSON(sip: sip, configPath: configPath, configCsrActiveConfigHex: configCsrHex))
+            } else {
+                print("Live SIP: \(sip.csrActiveConfigHex ?? "unknown") (filesystemProtectionsDisabled=\(sip.filesystemProtectionsDisabled), readyForAuxKC=\(sip.readyForAuxKC))")
+                print("  Detail: \(sip.detail)")
+                if let configPath {
+                    print("  OpenCore config (\(configPath)): csr-active-config = \(configCsrHex ?? "unset")")
+                }
+            }
+            return 0
+        case "unlock-fs", "lock":
+            let unlockFs = (sub == "unlock-fs")
+            guard let targetPath = parsed.options["--config"] ?? parsed.positional.first else {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "sip \(sub) requires --config <EFI-or-config.plist>"
+                ])
+            }
+            let res = try OpenCoreValidator.setBootKCSipFsMode(
+                targetURL: URL(fileURLWithPath: targetPath),
+                unlockFs: unlockFs
+            )
+            if parsed.flags.contains("--json") {
+                try emitJSON(res)
+            } else {
+                print(res.message)
+                print("  Config: \(res.configPath)")
+                print("  Backup: \(res.backupPath)")
+                print("  csr-active-config: \(res.csrActiveConfigHex)")
+            }
+            return 0
+        default:
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Unknown sip subcommand '\(sub)' (expected status, unlock-fs, or lock)"
             ])
         }
     }
@@ -991,6 +1055,8 @@ struct GarnetCLI {
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]
           dual-display <status|enable|disable> [--config <EFI-or-config.plist>] [--json]
             Toggle automatic DP / HDMI dual display (enabled by default; sets garnet-dual-display=0 to disable, reboot required).
+          sip <status|unlock-fs|lock> [--config <EFI-or-config.plist>] [--json]
+            Inspect SIP status or surgically toggle OpenCore csr-active-config between 0x0002 (unlock-fs for /Library/GPUBundles) and 0x00000000 (lock Full SIP).
           install [--payload <dir>] [--mode auxkc|bootkc] [--with-vulkan|--without-vulkan] [--experimental-navi48] [--dry-run] [--json]
             Use --mode bootkc for Full SIP (0x00000000) Data-volume + firmware install (zero AuxKC).
           rebuild-aux [--dry-run] [--sysroot <dir>] [--json]

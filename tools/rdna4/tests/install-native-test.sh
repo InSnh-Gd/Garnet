@@ -2150,6 +2150,86 @@ case_rdna4_navi48_no_flag_install() {
     grep -Fqx 'TARGET_PCI_IDS=1002:7550,1002:7551' "$base/root/Library/Application Support/Garnet/native/MANIFEST.txt"
 }
 
+case_bootkc_sip_gpubundles_gate() {
+    fresh bootkc-sip-gate
+    check add-bootkc-payload valid
+
+    local sip_bin="$base/sip-stubs"
+    mkdir -p "$sip_bin"
+    cat > "$sip_bin/csrutil" <<'SH'
+#!/usr/bin/env bash
+printf '%b' "${GARNET_TEST_CSRUTIL_OUT:-}"
+SH
+    cat > "$sip_bin/ioreg" <<'SH'
+#!/usr/bin/env bash
+printf '%b' "${GARNET_TEST_IOREG_OUT:-}"
+SH
+    chmod 700 "$sip_bin/csrutil" "$sip_bin/ioreg"
+
+    # 1. Full SIP (0x00000000) blocks BootKC --check and install cleanly with zero disk writes.
+    before_check
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        expect_failure 'Full SIP protects /Library/GPUBundles (SF_RESTRICTED)' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        expect_failure 'csr-active-config 0x0002 or 0x0003' \
+        deploy install --mode bootkc
+    assert_check_unchanged
+
+    # 2. Kext-only unlock (0x0001) still has Filesystem Protections enabled -> blocked.
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: unknown (Custom Configuration).\n\tKext Signing: disabled\n\tFilesystem Protections: enabled\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <01000000>\n' \
+        expect_failure 'Full SIP protects /Library/GPUBundles (SF_RESTRICTED)' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    # 3. FS-only unlock (0x0002 via ioreg alone) allows BootKC install.
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <02000000>\n' \
+        deploy install --mode bootkc
+    check check-bootkc-installed
+
+    # 4. Full SIP blocks uninstall when /Library/GPUBundles/GarnetMetal.bundle is present.
+    before_check
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        expect_failure 'Full SIP protects /Library/GPUBundles (SF_RESTRICTED)' \
+        deploy uninstall
+    assert_check_unchanged
+
+    # 5. FS-only unlock (0x0002 via csrutil Filesystem Protections: disabled) allows uninstall.
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: unknown (Custom Configuration).\n\tKext Signing: enabled\n\tFilesystem Protections: disabled\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <02000000>\n' \
+        deploy uninstall
+    [ ! -e "$base/root/Library/GPUBundles/GarnetMetal.bundle" ]
+    [ ! -e "$base/root/Library/Application Support/Garnet/firmware" ]
+    [ ! -e "$base/root/ESP/EFI/OC/Kexts/Garnet.kext" ]
+    [ ! -e "$base/root/ESP/EFI/OC/Kexts/GarnetAccel.kext" ]
+
+    # 6. Full SIP allows uninstall when no /Library/GPUBundles targets remain.
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        deploy uninstall
+}
+
 base=
 failures=0
 run_case() {
@@ -2218,5 +2298,6 @@ run_case z10-afmf-rejections-and-rollback case_afmf_rejections_and_rollback
 run_case z11-post-install-watchdog-nvram-arming case_post_install_watchdog_nvram_arming
 run_case z12-rdna4-navi48-no-flag-install case_rdna4_navi48_no_flag_install
 run_case z13-uninstall-clears-watchdog-nvram case_uninstall_clears_watchdog_nvram
-printf 'DEPLOY_SUITE cases=48 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z14-bootkc-sip-gpubundles-gate case_bootkc_sip_gpubundles_gate
+printf 'DEPLOY_SUITE cases=49 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

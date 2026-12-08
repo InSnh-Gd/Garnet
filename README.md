@@ -36,7 +36,7 @@ The default Garnet `v0.2.5` stack enables the components below out of the box wi
 | Hardware video | VCN 5.0 VideoToolbox acceleration (`libgarnetvt.dylib`) for H.264, HEVC, AV1, and VP9 decode plus H.264, HEVC (I/P/B), and AV1 encode, default-on VCN/JPEG 5.0 hardware decode (`garnet-jpeg=0`), `GarnetVideoDecoder.appex` MediaExtension for system AV1/VP9, and default-on `GarnetVADriver.bundle` (`garnet-gva=0` disables it) for legacy AppleGVA H.264/HEVC apps. |
 | Memory, PCIe, and queues | Default-on all-core `IA32_PAT` PA6=WC write-combining (`garnet-pat-wc=0`), verified PCIe AtomicOps requester enablement (`garnet-pcie-atomic=0`), and per-session MES 12.1 user-mode graphics queues (`garnet-mes-umq=0` reverts to legacy KCQ). |
 | MetalFX upscaling | 1,485 bundled AMD FidelityFX FSR 3.1.6 shaders backing `MTLFXSpatialScaler`, `MTLFXTemporalScaler`, `MTLFXFrameInterpolator`, and `MTL4FX`, plus a public C11 plugin SDK (`sdk/`) for external FSR 4 and frame-generation providers. |
-| App and CLI tools | `Garnet.app` (Install / Uninstall, OpenCore Assistant, Status & Denylist, Apps & Tuning, Vulkan & OpenGL, MetalFX & Plugins) and `garnetctl` with 25 subcommands, including `verify`, `rebuild-aux`, `app-profile`, `vulkan`, `opengl`, `cache`, `plugin`, `fx`, and `trace` (Perfetto protobuf capture). |
+| App and CLI tools | `Garnet.app` (Install / Uninstall, OpenCore Assistant, Status & Denylist, Apps & Tuning, Vulkan & OpenGL, MetalFX & Plugins) and `garnetctl` with 26 subcommands, including `sip`, `verify`, `rebuild-aux`, `app-profile`, `vulkan`, `opengl`, `cache`, `plugin`, `fx`, and `trace` (Perfetto protobuf capture). |
 
 ## Optional and experimental features
 
@@ -74,7 +74,7 @@ The standalone OpenCL 3.0 ICD (`src/garnet-opencl`) awaits live macOS testing. A
 
 | Mode | SIP setting | Where files live | When to use |
 | --- | --- | --- | --- |
-| Full SIP BootKC (recommended) | `0x00000000` (Full SIP on, zero AuxKC) | Late-binding `Garnet.kext` and `GarnetAccel.kext` in `EFI/OC/Kexts/`, bundles in `/Library/GPUBundles`, external SHA-256 firmware in `/Library/Application Support/Garnet/firmware/` | Primary mode for daily installs on macOS 26.x without modifying `/Library/Extensions` |
+| Full SIP BootKC (recommended) | `0x00000000` for daily runtime (temporarily `0x0002` or `0x0003` to stage `/Library/GPUBundles`) | Late-binding `Garnet.kext` and `GarnetAccel.kext` in `EFI/OC/Kexts/`, bundles in `/Library/GPUBundles`, external SHA-256 firmware in `/Library/Application Support/Garnet/firmware/` | Primary mode for daily installs on macOS 26.x without modifying `/Library/Extensions` |
 | AuxKC (compatibility fallback) | `0x0003` (SSV sealed) | `Garnet.kext` and `GarnetAccel.kext` in `/Library/Extensions` and the Auxiliary Kernel Collection, bundles in `/Library/GPUBundles` | Fallback if your OpenCore setup requires traditional AuxKC loading (`garnetctl rebuild-aux`) |
 
 ### 1. Prepare BIOS and Garnet.app
@@ -109,11 +109,13 @@ The standalone OpenCL 3.0 ICD (`src/garnet-opencl`) awaits live macOS testing. A
 
    Omit `--amfi` to auto-select `anchor` when `Lilu.kext` and a CA-signed payload are present, or pass `--amfi anchor` or `--amfi legacy` explicitly.
 
-4. If AuxKC preflight reports `SIP SETUP NEEDED`, reboot once so `csr-active-config` takes effect.
+4. If preflight reports `SIP SETUP NEEDED`, reboot once with Filesystem Protections disabled (`0x0002` or `0x0003` for BootKC staging, or `0x0003` for AuxKC) so the installer can write `/Library/GPUBundles`.
 
 ### 3. Install and reboot
 
-If you are migrating from a `v0.2.0` AuxKC install to Full SIP BootKC, uninstall the old `/Library/Extensions/Garnet*.kext` first while `SIP 0x0003` is still active (`sudo /Applications/Garnet.app/Contents/Resources/garnetctl uninstall`), then switch OpenCore to Full SIP BootKC and continue below.
+Full SIP (`0x00000000`) is for daily BootKC runtime, but macOS protects `/Library/GPUBundles` (`SF_RESTRICTED`) even from `root`. On a Full SIP host, use the one-click **Temporarily Unlock Filesystem Protection (0x0002)** button in `Garnet.app` (or `garnetctl sip unlock-fs --config /Volumes/EFI/EFI/OC/config.plist`) and reboot before installing, upgrading, or uninstalling `GarnetMetal.bundle`, then click **Re-lock Full SIP (0x00000000) in OpenCore** (or `garnetctl sip lock --config /Volumes/EFI/EFI/OC/config.plist`) and reboot back into Full SIP.
+
+If you are migrating from a `v0.2.0` AuxKC install to Full SIP BootKC, uninstall the old `/Library/Extensions/Garnet*.kext` first while `SIP 0x0003` is still active (`sudo /Applications/Garnet.app/Contents/Resources/garnetctl uninstall`), install BootKC, then switch OpenCore to Full SIP (`0x00000000`).
 
 1. Open **Garnet.app -> Install / Uninstall**, select **Full SIP BootKC (0x00000000)** (or **AuxKC** for fallback mode), wait for `READY`, and click **Install / Upgrade Driver...**. The RADV Vulkan ICD is enabled by default (uncheck if not needed). On unverified Navi 48 SKUs (`1002:7550` other than RX 9070 XT `rev 0xC0` and RX 9070 GRE `rev 0xC2`, or non-kicker `1002:7551`), check **Enable experimental Navi 48 support** first.
 
@@ -139,7 +141,7 @@ If you are migrating from a `v0.2.0` AuxKC install to Full SIP BootKC, uninstall
 | Rebuild AuxKC (fallback mode) | Run `sudo /Applications/Garnet.app/Contents/Resources/garnetctl rebuild-aux` (pass `--dry-run` to preview) for a transactional rebuild with rollback. |
 | Reset automatic boot watchdog | After two incomplete boots in a row, Garnet pauses on the third boot so macOS reaches a safe desktop (15 seconds on a healthy desktop clears the counter; hardware UEFI NVRAM is required for persistence). Reset from **Status & Denylist** or run `sudo garnetctl watchdog reset`, then reboot. |
 | Recover from OpenCore Picker | Choose **Garnet: Safe Boot & Recovery** (`GarnetRecover.efi`): `[1] Safe Boot Once` disables Garnet via NVRAM for one boot without touching EFI files; `[2] Safe Boot & Uninstall Garnet` backs up the current config to `config.plist.garnet-before-recover`, restores `config.plist.garnet-pre-garnet`, and uninstalls Garnet on the next desktop boot (logged to `/Library/Logs/Garnet/recovery-complete.txt`). Booting macOS Safe Mode (`-x`) also bypasses Garnet automatically. |
-| Uninstall manually | Click **Install / Uninstall -> Uninstall Garnet...** (or `sudo garnetctl uninstall`), mount your EFI partition, and click **OpenCore Assistant -> Restore OpenCore...** (or `garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist`, adding `--strip-only` if no baseline backup exists). `restore-oc` never removes `Lilu.kext` or `AMFIAnchor.kext`. |
+| Uninstall manually | On a Full SIP host, temporarily disable Filesystem Protections (`0x0002` or `0x0003`, or Recovery) so `/Library/GPUBundles` can be removed, then click **Install / Uninstall -> Uninstall Garnet...** (or `sudo garnetctl uninstall`), mount your EFI partition, and click **OpenCore Assistant -> Restore OpenCore...** (or `garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist`, adding `--strip-only` if no baseline backup exists). `restore-oc` never removes `Lilu.kext` or `AMFIAnchor.kext`. |
 
 ## Building from source
 
@@ -191,7 +193,7 @@ To build with `AMFIAnchor` signing instead of ad-hoc (`amfi=0x80`), generate an 
 | `src/garnet-afmf` | Opt-in Vulkan 1.4 optical-flow frame-generation layer (`VK_LAYER_GARNET_afmf`) |
 | `src/garnet-opencl` | Standalone OpenCL 3.0 ICD runtime over Vulkan 1.4 |
 | `src/garnet-tet-cages` | Tetrahedral cage interpolation library and Metal shaders |
-| `src/garnet-app` | `Garnet.app` GUI installer, `garnetctl` CLI (25 subcommands), and unit tests |
+| `src/garnet-app` | `Garnet.app` GUI installer, `garnetctl` CLI (26 subcommands), and unit tests |
 | `src/dcn41` | DCN 4.01 display register definitions and write allowlist |
 | `sdk/` | Public C11 ABI headers (`v1`) for external MetalFX and AFMF plugins |
 | `examples/` | Standalone Vulkan 1.4, Metal 3/4, and FX plugin demos (`dgf-mesh`, `ntbc-decode`, `gi-nrc-shootout`, `fx-plugin-template`) |

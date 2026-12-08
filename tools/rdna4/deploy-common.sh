@@ -42,6 +42,73 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 note() { printf '%s\n' "$*"; }
 launch_job_loaded() { launchctl print "system/$1" >/dev/null 2>&1; }
 
+# True when SIP Filesystem Protections (CSR_ALLOW_UNRESTRICTED_FS, bit 0x2) are disabled,
+# allowing writes/removals under /Library/GPUBundles (SF_RESTRICTED).
+sip_fs_protections_disabled() {
+    local csrutil_bin=${GARNET_CSRUTIL_BIN:-} ioreg_bin=${GARNET_IOREG_BIN:-}
+    local csr_out ioreg_out raw_hex b0 val
+    if [ -z "$csrutil_bin" ]; then
+        if [ -x /usr/bin/csrutil ]; then
+            csrutil_bin=/usr/bin/csrutil
+        else
+            csrutil_bin=$(command -v csrutil 2>/dev/null || :)
+        fi
+    fi
+    if [ -z "$ioreg_bin" ]; then
+        if [ -x /usr/sbin/ioreg ]; then
+            ioreg_bin=/usr/sbin/ioreg
+        else
+            ioreg_bin=$(command -v ioreg 2>/dev/null || :)
+        fi
+    fi
+    if [ -n "$csrutil_bin" ]; then
+        csr_out=$("$csrutil_bin" status 2>/dev/null || :)
+        case "$csr_out" in
+            *"System Integrity Protection status: disabled."*|\
+            *"Filesystem Protections: disabled"*)
+                return 0
+                ;;
+        esac
+    fi
+    if [ -n "$ioreg_bin" ]; then
+        ioreg_out=$("$ioreg_bin" -rd1 -p IODeviceTree -n options 2>/dev/null || :)
+        raw_hex=$(printf '%s\n' "$ioreg_out" | awk '
+            /"csr-active-config"/ {
+                if (match($0, /<[0-9A-Fa-f ]+>/)) {
+                    s = substr($0, RSTART + 1, RLENGTH - 2)
+                    gsub(/[[:space:]]+/, "", s)
+                    print s
+                    exit
+                }
+            }
+        ')
+        if [ "${#raw_hex}" -eq 8 ]; then
+            # IODeviceTree csr-active-config is little-endian; bit 0x2 is in byte 0.
+            b0=${raw_hex%??????}
+            case "$b0" in
+                [0-9A-Fa-f][0-9A-Fa-f])
+                    val=$((16#$b0))
+                    if [ $((val & 2)) -ne 0 ]; then
+                        return 0
+                    fi
+                    ;;
+            esac
+        fi
+    fi
+    return 1
+}
+
+require_gpubundles_sip_writable() {  # $1 operation label
+    local op=${1:-modify}
+    # Preserve test-sysroot runs unless explicit SIP test stubs are supplied.
+    if [ -n "$R" ] && [ -z "${GARNET_CSRUTIL_BIN:-}" ] && [ -z "${GARNET_IOREG_BIN:-}" ]; then
+        return 0
+    fi
+    if ! sip_fs_protections_disabled; then
+        fail "Full SIP protects /Library/GPUBundles (SF_RESTRICTED) and blocks $op of GarnetMetal.bundle / GarnetVADriver.bundle. Temporarily disable Filesystem Protections (csr-active-config 0x0002 or 0x0003, or macOS Recovery) before installing, upgrading, or uninstalling, then re-lock SIP to 0x00000000 for daily BootKC use."
+    fi
+}
+
 # Boot-args the native profile sets: production Garnet features default ON in the kext;
 # legacy ad-hoc signing still adds amfi=0x80 (omitted in AMFIAnchor mode).
 RDNA4_ARGS_BASE=''

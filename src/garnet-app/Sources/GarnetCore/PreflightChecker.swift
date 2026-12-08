@@ -284,14 +284,16 @@ public enum PreflightChecker {
             }
         }
 
-        // SIP gate (can be resolved by user via OpenCore reboot; Full SIP BootKC needs no AuxKC mutation)
+        // SIP gate: AuxKC requires both Kext Signing & Filesystem Protections disabled (0x0003);
+        // BootKC skips AuxKC but still writes /Library/GPUBundles (SF_RESTRICTED), which requires
+        // Filesystem Protections disabled (0x0002 or 0x0003) during install/upgrade/uninstall.
         let sip = env.readSIPStatus()
-        let sipPassed = isBootKC ? true : sip.readyForAuxKC
+        let sipPassed = isBootKC ? sip.filesystemProtectionsDisabled : sip.readyForAuxKC
         let sipDetail: String
         if isBootKC {
-            sipDetail = sip.readyForAuxKC
-                ? "Full SIP BootKC mode selected (host currently allows AuxKC: \(sip.detail); you may lock SIP to 0x00000000 after configuring EFI/OC for BootKC)"
-                : "Full SIP BootKC mode compatible (no AuxKC or /Library/Extensions mutation; \(sip.detail))"
+            sipDetail = sip.filesystemProtectionsDisabled
+                ? "Filesystem Protections disabled (\(sip.detail)); /Library/GPUBundles is writable for BootKC install/upgrade, and you may re-lock SIP to 0x00000000 after configuring EFI/OC."
+                : "Full SIP protects /Library/GPUBundles (SF_RESTRICTED). Temporarily disable Filesystem Protections (csr-active-config 0x0002 or 0x0003) before installing, upgrading, or uninstalling GarnetMetal.bundle, then re-lock SIP to 0x00000000 for daily BootKC use (\(sip.detail))."
         } else {
             sipDetail = sip.detail
         }
@@ -382,7 +384,7 @@ public enum PreflightChecker {
         let overall: PreflightStatus
         if hardFailed || (!isBootKC && !sysKCOk) {
             overall = .blocked
-        } else if !isBootKC && !sip.readyForAuxKC {
+        } else if isBootKC ? !sip.filesystemProtectionsDisabled : !sip.readyForAuxKC {
             overall = .sipSetupRequired
         } else {
             overall = .ready

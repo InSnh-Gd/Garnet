@@ -139,13 +139,47 @@ struct OpenCoreAssistantView: View {
 
                     Text(
                         model.selectedInstallMode == .bootkc
-                            ? "Stages verified late-binding Garnet.kext + GarnetAccel.kext (GarnetBootKCLateBind=true, zero SystemKC links) into EFI/OC/Kexts/ in exact load order and sets csr-active-config = <00000000> (Full SIP ON, zero AuxKC). Requires AMFIAnchor with a CA-signed payload and Lilu.kext 1.7.2+."
+                            ? "Stages verified late-binding Garnet.kext + GarnetAccel.kext (GarnetBootKCLateBind=true, zero SystemKC links) into EFI/OC/Kexts/ in exact load order and sets csr-active-config = <00000000> (Full SIP ON for daily runtime, zero AuxKC). Install, upgrade, or uninstall /Library/GPUBundles first while Filesystem Protections are temporarily disabled (0x0002 or 0x0003, or Recovery), then apply this profile to re-lock SIP. Requires AMFIAnchor with a CA-signed payload and Lilu.kext 1.7.2+."
                             : "Keeps Garnet.kext + GarnetAccel.kext in /Library/Extensions/ (AuxKC) and sets csr-active-config = <03000000> (SSV sealed, preserving custom user SIP bits)."
                     )
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
-                    Text("Security Posture: \(model.selectedInstallMode == .bootkc ? "Full SIP (0x00000000), SSV Sealed" : "SSV Sealed (SIP 0x0003)") · \(model.selectedAMFIMode == .anchor ? "AMFI Enabled (AMFIAnchor)" : "AMFI Disabled (amfi=0x80)") · SecureBootModel Preserved.")
+                    let showBootKCSelfLockoutWarning = OpenCoreValidator.shouldWarnBootKCSelfLockout(
+                        installMode: model.selectedInstallMode,
+                        bundleState: model.installedBundleState,
+                        sip: model.preflight?.sip
+                    )
+
+                    if showBootKCSelfLockoutWarning {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("Install Driver Bundles Before Locking Full SIP", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption).bold()
+                                .foregroundColor(.orange)
+                            Text("GarnetMetal.bundle in /Library/GPUBundles is not installed yet or does not match this release. Locking SIP to 0x00000000 before installing will block /Library/GPUBundles writes on the next boot. Install the driver on the Install / Uninstall tab first, or keep Filesystem Protection temporarily unlocked (0x0002) below until installation completes.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(8)
+                        .background(Color.orange.opacity(0.1))
+                        .cornerRadius(6)
+                    }
+
+                    if model.selectedInstallMode == .bootkc {
+                        Toggle("Keep Filesystem Protection unlocked (0x0002) until driver install completes", isOn: Binding(
+                            get: { model.keepFsSipUnlockedInBootKC },
+                            set: { newValue in
+                                model.keepFsSipUnlockedInBootKC = newValue
+                                model.markKeepFsSipEditedByUser()
+                            }
+                        ))
+                        .font(.caption)
+                    }
+
+                    let sipPostureLabel = model.selectedInstallMode == .bootkc
+                        ? (model.keepFsSipUnlockedInBootKC ? "FS-SIP Temporarily Unlocked (0x0002), SSV Sealed" : "Full SIP (0x00000000), SSV Sealed")
+                        : "SSV Sealed (SIP 0x0003)"
+                    Text("Security Posture: \(sipPostureLabel) · \(model.selectedAMFIMode == .anchor ? "AMFI Enabled (AMFIAnchor)" : "AMFI Disabled (amfi=0x80)") · SecureBootModel Preserved.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
 

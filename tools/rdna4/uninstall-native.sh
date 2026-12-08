@@ -35,6 +35,26 @@ oc="$esp/EFI/OC"
 config="$oc/config.plist"
 [ -f "$config" ] && [ ! -L "$config" ] || fail 'Expected an OpenCore ESP'
 plutil -lint "$config" >/dev/null
+
+has_gpubundles_target=0
+if [ "$legacy_only" -eq 0 ]; then
+    for gpb in \
+        "$R/Library/GPUBundles/$METAL_BUNDLE" \
+        "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
+        "$R/Library/GPUBundles/GarnetOpenCL.dylib" \
+        "$R/Library/GPUBundles/GarnetMediaExtension.appex"; do
+        [ ! -e "$gpb" ] && [ ! -L "$gpb" ] || has_gpubundles_target=1
+    done
+fi
+for gpb in \
+    "$R/Library/GPUBundles/Navi48Metal.bundle" \
+    "$R/Library/GPUBundles/RDNA4Metal.bundle"; do
+    [ ! -e "$gpb" ] && [ ! -L "$gpb" ] || has_gpubundles_target=1
+done
+if [ "$has_gpubundles_target" -eq 1 ]; then
+    require_gpubundles_sip_writable uninstall
+fi
+
 if [ "$check" -eq 1 ]; then
     stage=$(mktemp -d "${TMPDIR:-/tmp}/rdna4-uninstall-check.XXXXXXXX")
 else

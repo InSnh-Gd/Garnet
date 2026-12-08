@@ -425,6 +425,38 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let bootWatchdog: BootWatchdogStatus
 }
 
+public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
+    public let metalBundlePresent: Bool
+    public let vaDriverPresent: Bool
+    public let installedVersion: String?
+    public let payloadVersion: String?
+    public let installedBuildUTC: String?
+    public let payloadBuildUTC: String?
+    public let matchesCurrentPayload: Bool
+
+    public var anyProtectedBundlePresent: Bool {
+        metalBundlePresent || vaDriverPresent
+    }
+
+    public init(
+        metalBundlePresent: Bool,
+        vaDriverPresent: Bool = false,
+        installedVersion: String? = nil,
+        payloadVersion: String? = nil,
+        installedBuildUTC: String? = nil,
+        payloadBuildUTC: String? = nil,
+        matchesCurrentPayload: Bool
+    ) {
+        self.metalBundlePresent = metalBundlePresent
+        self.vaDriverPresent = vaDriverPresent
+        self.installedVersion = installedVersion
+        self.payloadVersion = payloadVersion
+        self.installedBuildUTC = installedBuildUTC
+        self.payloadBuildUTC = payloadBuildUTC
+        self.matchesCurrentPayload = matchesCurrentPayload
+    }
+}
+
 public enum DiagnosticsManager {
     public static let bootWatchdogNVRAMKey =
         "6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog"
@@ -1300,6 +1332,62 @@ public enum DiagnosticsManager {
             return "\(absPath): \(ftype) mode=\(modeHex) size=\(st.st_size) content=\(sanitizeText(content))"
         }
         return "\(absPath): \(ftype) mode=\(modeHex) size=\(st.st_size)"
+    }
+
+    public static func inspectInstalledGPUBundleState(
+        env: HostEnvironment,
+        payloadURL: URL? = nil
+    ) -> InstalledGPUBundleState {
+        let fm = FileManager.default
+        let metalURL = env.url(forSystemPath: "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle")
+        let vaURL = env.url(forSystemPath: GarnetPaths.vaDriverBundlePath)
+        let metalPresent = fm.fileExists(atPath: metalURL.path)
+        let vaPresent = fm.fileExists(atPath: vaURL.path)
+
+        let primaryManifestURL = env.url(forSystemPath: GarnetPaths.manifestPath)
+        let legacyManifestURL = env.url(forSystemPath: GarnetPaths.legacyManifestPath)
+        let installedManifestURL = fm.fileExists(atPath: primaryManifestURL.path) ? primaryManifestURL : legacyManifestURL
+        let installedKV = fm.fileExists(atPath: installedManifestURL.path)
+            ? ((try? PayloadVerifier.parseKVFile(at: installedManifestURL)) ?? [:])
+            : [:]
+        let installedVersion = installedKV["GARNET_VERSION"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let installedBuildUTC = installedKV["BUILD_UTC"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let payloadKV: [String: String]
+        if let payloadURL {
+            let pManifest = payloadURL.appendingPathComponent("MANIFEST.txt")
+            payloadKV = fm.fileExists(atPath: pManifest.path)
+                ? ((try? PayloadVerifier.parseKVFile(at: pManifest)) ?? [:])
+                : [:]
+        } else {
+            payloadKV = [:]
+        }
+        let payloadVersion = payloadKV["GARNET_VERSION"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payloadBuildUTC = payloadKV["BUILD_UTC"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let versionMatches: Bool
+        if let pVer = payloadVersion, !pVer.isEmpty {
+            if installedVersion != pVer {
+                versionMatches = false
+            } else if let pUTC = payloadBuildUTC, !pUTC.isEmpty,
+                      let iUTC = installedBuildUTC, !iUTC.isEmpty {
+                versionMatches = (iUTC == pUTC)
+            } else {
+                versionMatches = true
+            }
+        } else {
+            versionMatches = metalPresent
+        }
+
+        return InstalledGPUBundleState(
+            metalBundlePresent: metalPresent,
+            vaDriverPresent: vaPresent,
+            installedVersion: installedVersion?.isEmpty == true ? nil : installedVersion,
+            payloadVersion: payloadVersion?.isEmpty == true ? nil : payloadVersion,
+            installedBuildUTC: installedBuildUTC?.isEmpty == true ? nil : installedBuildUTC,
+            payloadBuildUTC: payloadBuildUTC?.isEmpty == true ? nil : payloadBuildUTC,
+            matchesCurrentPayload: metalPresent && versionMatches
+        )
     }
 
     public static func inferredInstallMode(

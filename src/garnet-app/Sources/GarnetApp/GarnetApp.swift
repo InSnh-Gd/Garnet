@@ -246,6 +246,12 @@ final class GarnetAppModel: ObservableObject {
 
     @Published var installVulkanICD: Bool = true
     @Published var selectedInstallMode: OpenCoreInstallMode = .auxkc
+    @Published var installedBundleState: InstalledGPUBundleState?
+    @Published var keepFsSipUnlockedInBootKC: Bool = false
+    private var keepFsSipEditedByUser: Bool = false
+    @Published var justCompletedBootKCInstall: Bool = false
+    @Published var sipActionMessage: String = ""
+    @Published var sipActionFailed: Bool = false
     @Published var allowExperimentalNavi48: Bool = false
     @Published var removeDenylistOnUninstall: Bool = false
     @Published var isBusy: Bool = false
@@ -344,7 +350,7 @@ final class GarnetAppModel: ObservableObject {
         let pURL = payloadURL
         let installMode = selectedInstallMode
         Task { [weak self] in
-            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, meReg: MediaExtensionRegistrationResult, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
+            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, bState: InstalledGPUBundleState, meReg: MediaExtensionRegistrationResult, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
                 var vInfo: VerifiedPayloadInfo?
                 var pErr: String?
                 var pf: PreflightReport?
@@ -358,6 +364,7 @@ final class GarnetAppModel: ObservableObject {
                 } else {
                     pErr = "Embedded driver payload not found in application bundle."
                 }
+                let bState = DiagnosticsManager.inspectInstalledGPUBundleState(env: currentEnv, payloadURL: pURL)
                 let meReg = DiagnosticsManager.registerMediaExtension(
                     env: currentEnv,
                     forceRegister: false,
@@ -371,13 +378,21 @@ final class GarnetAppModel: ObservableObject {
                 let gl = OpenGLRoutingManager.collectStatus(env: currentEnv)
                 let fxc = (try? FXPluginManager.loadFXConfig()) ?? FXConfig()
                 let fxp = FXPluginManager.listInstalledPlugins(runner: currentEnv.runner)
-                return (vInfo, pErr, pf, meReg, st, dl, ap, vk, gl, fxc, fxp)
+                return (vInfo, pErr, pf, bState, meReg, st, dl, ap, vk, gl, fxc, fxp)
             }.value
 
             guard let self else { return }
             self.verifiedPayload = snap.vInfo
             self.payloadError = snap.pErr
             self.preflight = snap.pf
+            self.installedBundleState = snap.bState
+            if !self.keepFsSipEditedByUser {
+                self.keepFsSipUnlockedInBootKC = OpenCoreValidator.shouldWarnBootKCSelfLockout(
+                    installMode: .bootkc,
+                    bundleState: snap.bState,
+                    sip: snap.pf?.sip
+                )
+            }
             self.runtimeStatus = snap.st
             if snap.meReg.attempted {
                 self.appendLog("MediaExtension: \(snap.meReg.message)")
@@ -554,7 +569,11 @@ final class GarnetAppModel: ObservableObject {
         if dryRun {
             runCLI(args: args, requiresAdmin: false, title: "Install Dry-Run")
         } else {
+            let wasBootKC = (selectedInstallMode == .bootkc)
             runCLI(args: args, requiresAdmin: true, title: "Install / Upgrade Driver") { [weak self] in
+                if wasBootKC {
+                    self?.justCompletedBootKCInstall = true
+                }
                 self?.handlePostInstallMediaExtension()
             }
         }
@@ -1172,6 +1191,28 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
+    func markKeepFsSipEditedByUser() {
+        keepFsSipEditedByUser = true
+    }
+
+    func setOpenCoreBootKCSipFsMode(unlockFs: Bool, at url: URL) {
+        sipActionFailed = false
+        do {
+            let res = try OpenCoreValidator.setBootKCSipFsMode(targetURL: url, unlockFs: unlockFs)
+            activeOpenCoreConfigURL = URL(fileURLWithPath: res.configPath)
+            sipActionFailed = false
+            sipActionMessage = res.message
+            if !unlockFs {
+                justCompletedBootKCInstall = false
+            }
+            appendLog(res.message)
+        } catch {
+            sipActionFailed = true
+            sipActionMessage = "Failed to update OpenCore SIP setting: \(error)"
+            appendLog("ERROR [SIP]: \(error)")
+        }
+    }
+
     func configureOpenCore(at url: URL) {
         ocError = nil
         ocConfigureResult = nil
@@ -1185,13 +1226,15 @@ final class GarnetAppModel: ObservableObject {
                 powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? powerOptions
             }
             let effectivePower = powerOptions.resolved()
+            let keepFsUnlocked = (selectedInstallMode == .bootkc) && keepFsSipUnlockedInBootKC
             let result = try OpenCoreValidator.configure(
                 targetURL: url,
                 mode: selectedOCMode,
                 amfiMode: selectedAMFIMode,
                 payloadURL: payloadURL,
                 powerOptions: effectivePower,
-                installMode: selectedInstallMode
+                installMode: selectedInstallMode,
+                keepFsSipUnlockedForInstall: keepFsUnlocked
             )
             powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? effectivePower
             powerOptionsInitializedFromConfig = true

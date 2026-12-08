@@ -36,7 +36,7 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 | 硬件视频 | VCN 5.0 VideoToolbox 加速（`libgarnetvt.dylib`）支持 H.264、HEVC、AV1、VP9 解码及 H.264、HEVC（I/P/B 帧）、AV1 编码，默认启用 VCN/JPEG 5.0 硬件解码（`garnet-jpeg=0`）；`GarnetVideoDecoder.appex` 提供系统级 AV1/VP9 媒体扩展；`GarnetVADriver.bundle` 默认开启（`garnet-gva=0` 可关闭），供传统 AppleGVA H.264/HEVC 应用使用。 |
 | 显存、PCIe 与队列 | 默认启用全核 `IA32_PAT` PA6=WC 写合并（`garnet-pat-wc=0`）、校验链路后的 PCIe AtomicOps 请求端启用（`garnet-pcie-atomic=0`）以及每会话 MES 12.1 用户态图形队列（`garnet-mes-umq=0` 回退传统 KCQ）。 |
 | MetalFX 超分与插帧 | 内置 1,485 个 AMD FidelityFX FSR 3.1.6 着色器，驱动 `MTLFXSpatialScaler`、`MTLFXTemporalScaler`、`MTLFXFrameInterpolator` 与 `MTL4FX`，并通过公开 C11 插件 SDK（`sdk/`）支持外部 FSR 4 与帧生成插件。 |
-| 应用与命令行管理 | `Garnet.app`（包含 Install / Uninstall、OpenCore Assistant、Status & Denylist、Apps & Tuning、Vulkan & OpenGL、MetalFX & Plugins 六个标签页）与 `garnetctl` 25 个子命令，覆盖 `verify`、`rebuild-aux`、`app-profile`、`vulkan`、`opengl`、`cache`、`plugin`、`fx` 及 `trace`（Perfetto protobuf 实时抓取）。 |
+| 应用与命令行管理 | `Garnet.app`（包含 Install / Uninstall、OpenCore Assistant、Status & Denylist、Apps & Tuning、Vulkan & OpenGL、MetalFX & Plugins 六个标签页）与 `garnetctl` 26 个子命令，覆盖 `sip`、`verify`、`rebuild-aux`、`app-profile`、`vulkan`、`opengl`、`cache`、`plugin`、`fx` 及 `trace`（Perfetto protobuf 实时抓取）。 |
 
 ## 可选与实验性功能
 
@@ -74,7 +74,7 @@ DisplayPort 原生 HDR10 已在实机验证至 4K@120Hz。DisplayID/CVT-RB2 4K@1
 
 | 模式 | SIP 状态 | 文件位置 | 适用场景 |
 | --- | --- | --- | --- |
-| Full SIP BootKC（推荐） | `0x00000000`（完整开启 SIP，零 AuxKC） | 延迟绑定的 `Garnet.kext` 与 `GarnetAccel.kext` 放在 `EFI/OC/Kexts/`，用户态扩展包在 `/Library/GPUBundles`，SHA-256 校验固件在 `/Library/Application Support/Garnet/firmware/` | macOS 26.x 日常安装首选，不改动 `/Library/Extensions` |
+| Full SIP BootKC（推荐） | 日常运行 `0x00000000`（安装/升级/卸载 `/Library/GPUBundles` 时临时使用 `0x0002` 或 `0x0003`） | 延迟绑定的 `Garnet.kext` 与 `GarnetAccel.kext` 放在 `EFI/OC/Kexts/`，用户态扩展包在 `/Library/GPUBundles`，SHA-256 校验固件在 `/Library/Application Support/Garnet/firmware/` | macOS 26.x 日常安装首选，不改动 `/Library/Extensions` |
 | AuxKC（兼容回退） | `0x0003`（SSV 保持密封） | `Garnet.kext` 与 `GarnetAccel.kext` 安装在 `/Library/Extensions` 并加入辅助内核集合，用户态扩展包在 `/Library/GPUBundles` | 需要沿用传统 AuxKC 加载方式时的兼容选项（支持 `garnetctl rebuild-aux`） |
 
 ### 1. 准备 BIOS 与 Garnet.app
@@ -109,11 +109,13 @@ DisplayPort 原生 HDR10 已在实机验证至 4K@120Hz。DisplayID/CVT-RB2 4K@1
 
    省略 `--amfi` 时，检测到 `Lilu.kext` 与 CA 签名载荷会自动选择 `anchor`，也可显式传入 `--amfi anchor` 或 `--amfi legacy`。
 
-4. 若 AuxKC 预检提示 `SIP SETUP NEEDED`，先重启一次让新的 `csr-active-config` 生效。
+4. 若预检提示 `SIP SETUP NEEDED`，先以关闭文件系统保护的配置重启一次（BootKC 写入 `/Library/GPUBundles` 需 `0x0002` 或 `0x0003`，AuxKC 需 `0x0003`）。
 
 ### 3. 安装并重启
 
-如果从 `v0.2.0` 的 AuxKC 安装迁移到 Full SIP BootKC，请先在 `SIP 0x0003` 仍然生效时卸载旧的 `/Library/Extensions/Garnet*.kext`（执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl uninstall`），再把 OpenCore 切换到 Full SIP BootKC 并继续以下步骤。
+Full SIP（`0x00000000`）用于 BootKC 日常运行，但 macOS 会对 `/Library/GPUBundles` 启用 `SF_RESTRICTED` 保护（即使 `root` 也无法直接修改）。在 Full SIP 系统上安装、升级或卸载 `GarnetMetal.bundle` 前，可在 `Garnet.app` 一键点击 **Temporarily Unlock Filesystem Protection (0x0002)**（或执行 `garnetctl sip unlock-fs --config /Volumes/EFI/EFI/OC/config.plist`）并重启，完成后再一键点击 **Re-lock Full SIP (0x00000000) in OpenCore**（或执行 `garnetctl sip lock --config /Volumes/EFI/EFI/OC/config.plist`）并重启锁回 Full SIP。
+
+如果从 `v0.2.0` 的 AuxKC 安装迁移到 Full SIP BootKC，请先在 `SIP 0x0003` 仍然生效时卸载旧的 `/Library/Extensions/Garnet*.kext`（执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl uninstall`），安装 BootKC 后再把 OpenCore 切回 Full SIP（`0x00000000`）。
 
 1. 打开 **Garnet.app -> Install / Uninstall**，选择 **Full SIP BootKC (0x00000000)**（或回退模式下的 **AuxKC**），等待状态变为 `READY` 后点击 **Install / Upgrade Driver...**。RADV Vulkan ICD 默认勾选安装（无需时可取消勾选）。使用未实机验证的 Navi 48 型号（除 RX 9070 XT `rev 0xC0` 与 RX 9070 GRE `rev 0xC2` 外的 `1002:7550`，或非 kicker 版 `1002:7551`）时，先勾选 **Enable experimental Navi 48 support**。
 
@@ -139,7 +141,7 @@ DisplayPort 原生 HDR10 已在实机验证至 4K@120Hz。DisplayID/CVT-RB2 4K@1
 | 重建 AuxKC（回退模式） | 执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl rebuild-aux`（可加 `--dry-run` 预览），以事务方式重建并在失败时回滚。 |
 | 重置自动启动看门狗 | 连续两次未能进入桌面时，第三次开机会自动暂停 Garnet 以便回到基础显示桌面（稳定进入桌面 15 秒后计数清零；跨重启记录需要硬件 UEFI NVRAM）。可在 **Status & Denylist** 重置，或执行 `sudo garnetctl watchdog reset` 后重启。 |
 | 通过 OpenCore 菜单恢复 | 在 OpenCore 启动菜单选择 **Garnet: Safe Boot & Recovery**（`GarnetRecover.efi`）：`[1] Safe Boot Once` 仅通过 NVRAM 临时禁用本次启动，不改 EFI 文件；`[2] Safe Boot & Uninstall Garnet` 会先把当前配置备份为 `config.plist.garnet-before-recover`，再还原 `config.plist.garnet-pre-garnet`，并在下次进入安全桌面时自动卸载（日志见 `/Library/Logs/Garnet/recovery-complete.txt`）。以 macOS 安全模式（`-x`）启动也会自动绕过 Garnet。 |
-| 手动卸载 | 点击 **Install / Uninstall -> Uninstall Garnet...**（或执行 `sudo garnetctl uninstall`），再挂载 EFI 分区并点击 **OpenCore Assistant -> Restore OpenCore...**（或执行 `garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist`，缺少基线备份时追加 `--strip-only`）。`restore-oc` 不会删除 `Lilu.kext` 或 `AMFIAnchor.kext`。 |
+| 手动卸载 | 在 Full SIP 系统上先临时关闭文件系统保护（`0x0002` 或 `0x0003`，或进入恢复模式）以便移除 `/Library/GPUBundles`，然后点击 **Install / Uninstall -> Uninstall Garnet...**（或执行 `sudo garnetctl uninstall`），再挂载 EFI 分区并点击 **OpenCore Assistant -> Restore OpenCore...**（或执行 `garnetctl restore-oc --config /Volumes/EFI/EFI/OC/config.plist`，缺少基线备份时追加 `--strip-only`）。`restore-oc` 不会删除 `Lilu.kext` 或 `AMFIAnchor.kext`。 |
 
 ## 从源码构建
 
@@ -191,7 +193,7 @@ tools/rdna4/build-release-dmg.sh OUT_DIR/payload OUT_DIR/dmg
 | `src/garnet-afmf` | 按需开启的 Vulkan 1.4 光流帧生成隐式层（`VK_LAYER_GARNET_afmf`） |
 | `src/garnet-opencl` | 基于 Vulkan 1.4 的独立 OpenCL 3.0 ICD 运行时 |
 | `src/garnet-tet-cages` | 四面体笼插值库与 Metal 着色器 |
-| `src/garnet-app` | `Garnet.app` 图形安装器、`garnetctl` 命令行（25 个子命令）与单元测试 |
+| `src/garnet-app` | `Garnet.app` 图形安装器、`garnetctl` 命令行（26 个子命令）与单元测试 |
 | `src/dcn41` | DCN 4.01 显示寄存器定义与写入白名单 |
 | `sdk/` | 面向外部 MetalFX 与 AFMF 插件的公开 C11 ABI 头文件（`v1`） |
 | `examples/` | 独立 Vulkan 1.4、Metal 3/4 与 FX 插件示例（`dgf-mesh`、`ntbc-decode`、`gi-nrc-shootout`、`fx-plugin-template`） |

@@ -182,12 +182,39 @@ public struct PowerOptionsUpdateResult: Codable, Equatable, Sendable {
     public let bootArgs: String
 }
 
+public struct OpenCoreSIPUpdateResult: Codable, Equatable, Sendable {
+    public let configPath: String
+    public let backupPath: String
+    public let csrActiveConfigHex: String
+    public let csrValue: UInt32
+    public let filesystemProtectionsUnlocked: Bool
+    public let message: String
+
+    public init(
+        configPath: String,
+        backupPath: String,
+        csrActiveConfigHex: String,
+        csrValue: UInt32,
+        filesystemProtectionsUnlocked: Bool,
+        message: String
+    ) {
+        self.configPath = configPath
+        self.backupPath = backupPath
+        self.csrActiveConfigHex = csrActiveConfigHex
+        self.csrValue = csrValue
+        self.filesystemProtectionsUnlocked = filesystemProtectionsUnlocked
+        self.message = message
+    }
+}
+
 public enum OpenCoreValidator {
     public static let nvramBootGUID = "7C436110-AB2A-4BBB-A880-FE41995C9F82"
     public static let garnetVendorGUID = "6E727447-6172-4E65-9452-65636F766572"
     public static let baselineBackupFilename = "config.plist.garnet-pre-garnet"
     public static let recoverToolFilename = "GarnetRecover.efi"
     public static let recoverToolDisplayName = "Garnet: Safe Boot & Recovery"
+    public static let fullSIPCSRValue: UInt32 = 0x0000
+    public static let bootKCFsUnlockCSRValue: UInt32 = 0x0002
     public static let requiredCSRMask: UInt32 = 0x0003
     public static let unauthenticatedRootCSRBit: UInt32 = 0x0800
     public static let minimumLiluVersionForAMFIAnchor = "1.7.2"
@@ -701,6 +728,113 @@ public enum OpenCoreValidator {
             removedLegacyTokens: updated.removedLegacy,
             bootArgs: updated.bootArgs,
             report: report
+        )
+    }
+
+    // MARK: - Guided BootKC SIP FS-Unlock / Full-SIP Re-Lock
+
+    /// Returns true when the user selected Full SIP BootKC in OpenCore Assistant while
+    /// /Library/GPUBundles is missing or outdated and the current host is not already locked
+    /// at Full SIP, warning before locking csr-active-config to 0x00000000.
+    public static func shouldWarnBootKCSelfLockout(
+        installMode: OpenCoreInstallMode,
+        bundleState: InstalledGPUBundleState?,
+        sip: SIPStatusInfo?
+    ) -> Bool {
+        guard installMode == .bootkc else { return false }
+        guard bundleState?.matchesCurrentPayload != true else { return false }
+        return sip?.filesystemProtectionsDisabled ?? true
+    }
+
+    public static func readCsrActiveConfig(configURL: URL) throws -> UInt32? {
+        let resolvedURL = try resolveConfigURL(from: configURL)
+        let rawData = try Data(contentsOf: resolvedURL, options: .mappedIfSafe)
+        let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
+        guard let root = plistAny as? [String: Any] else {
+            throw OpenCoreConfigureError.failed("Root object of \(resolvedURL.path) must be a dictionary")
+        }
+        let nvramAdd = (((root["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[nvramBootGUID] as? [String: Any]) ?? [:]
+        return decodeCSRConfig(nvramAdd["csr-active-config"] as? Data)
+    }
+
+    /// Surgically updates ONLY NVRAM -> Add -> 7C436110-... -> csr-active-config (0x0002 to unlock
+    /// Filesystem Protection for /Library/GPUBundles maintenance, or 0x0000 to re-lock Full SIP)
+    /// and ensures NVRAM -> Delete includes csr-active-config so OpenCore applies the change on reboot.
+    /// Preserves baseline backups, SecureBootModel, all Kernel.Add entries, and all other NVRAM keys.
+    public static func setBootKCSipFsMode(
+        targetURL: URL,
+        unlockFs: Bool,
+        runner: CommandRunning = ProcessCommandRunner()
+    ) throws -> OpenCoreSIPUpdateResult {
+        let fm = FileManager.default
+        let configURL = try resolveConfigURL(from: targetURL)
+        let rawData = try Data(contentsOf: configURL)
+        let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
+        guard var root = plistAny as? [String: Any] else {
+            throw OpenCoreConfigureError.failed("Root object of \(configURL.path) must be a dictionary")
+        }
+
+        let targetValue: UInt32 = unlockFs ? bootKCFsUnlockCSRValue : fullSIPCSRValue
+        let targetData = encodeCSRConfig(targetValue)
+        let targetHex = unlockFs ? "0x0002" : "0x00000000"
+
+        var nvram = (root["NVRAM"] as? [String: Any]) ?? [:]
+        var nvramAdd = (nvram["Add"] as? [String: Any]) ?? [:]
+        var bootDict = (nvramAdd[nvramBootGUID] as? [String: Any]) ?? [:]
+        bootDict["csr-active-config"] = targetData
+        nvramAdd[nvramBootGUID] = bootDict
+        nvram["Add"] = nvramAdd
+
+        var nvramDelete = (nvram["Delete"] as? [String: Any]) ?? [:]
+        var deleteKeys = (nvramDelete[nvramBootGUID] as? [String]) ?? []
+        if !deleteKeys.contains("csr-active-config") {
+            deleteKeys.append("csr-active-config")
+        }
+        nvramDelete[nvramBootGUID] = deleteKeys
+        nvram["Delete"] = nvramDelete
+        root["NVRAM"] = nvram
+
+        let newData = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
+
+        // Validate serialized plist (and run plutil -lint when available) BEFORE writing backup or config.plist.
+        let preValTmpURL = fm.temporaryDirectory.appendingPathComponent("garnet-oc-sip-\(UUID().uuidString).plist")
+        defer { try? fm.removeItem(at: preValTmpURL) }
+        try newData.write(to: preValTmpURL, options: .atomic)
+        let reparsedAny = try PropertyListSerialization.propertyList(from: newData, options: [], format: nil)
+        guard let reparsedRoot = reparsedAny as? [String: Any],
+              let reparsedAdd = (((reparsedRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[nvramBootGUID] as? [String: Any]),
+              (reparsedAdd["csr-active-config"] as? Data) == targetData,
+              let reparsedDel = (((reparsedRoot["NVRAM"] as? [String: Any])?["Delete"] as? [String: Any])?[nvramBootGUID] as? [String]),
+              reparsedDel.contains("csr-active-config") else {
+            throw OpenCoreConfigureError.failed("Pre-write verification failed for csr-active-config (config.plist untouched)")
+        }
+        if fm.isExecutableFile(atPath: "/usr/bin/plutil") {
+            let lint = runner.run("/usr/bin/plutil", ["-lint", preValTmpURL.path])
+            guard lint.exitCode == 0 else {
+                let errDetail = lint.stderr.isEmpty ? lint.stdout : lint.stderr
+                throw OpenCoreConfigureError.failed("plutil -lint failed for updated config.plist (ESP untouched): \(errDetail.trimmingCharacters(in: .whitespacesAndNewlines))")
+            }
+        }
+
+        let backupURL = try writeTimestampedBackup(rawData: rawData, nextTo: configURL, label: "garnet-backup")
+        try newData.write(to: configURL, options: .atomic)
+
+        let verified = try readCsrActiveConfig(configURL: configURL)
+        guard verified == targetValue else {
+            try? rawData.write(to: configURL, options: .atomic)
+            throw OpenCoreConfigureError.failed("Post-write verification failed for csr-active-config (restored original config.plist)")
+        }
+
+        let message = unlockFs
+            ? "Updated \(configURL.lastPathComponent) to temporarily unlock Filesystem Protection (csr-active-config = 0x0002). Reboot now, then run Garnet install, upgrade, or uninstall."
+            : "Re-locked Full SIP (csr-active-config = 0x00000000) in \(configURL.lastPathComponent). Reboot now to return to Full SIP BootKC daily mode."
+        return OpenCoreSIPUpdateResult(
+            configPath: configURL.path,
+            backupPath: backupURL.path,
+            csrActiveConfigHex: targetHex,
+            csrValue: targetValue,
+            filesystemProtectionsUnlocked: unlockFs,
+            message: message
         )
     }
 
@@ -1583,7 +1717,8 @@ public enum OpenCoreValidator {
         payloadURL: URL?,
         powerOptions: PowerFeatureOptions = PowerFeatureOptions(),
         sealSSV: Bool = false,
-        installMode: OpenCoreInstallMode = .auxkc
+        installMode: OpenCoreInstallMode = .auxkc,
+        keepFsSipUnlockedForInstall: Bool = false
     ) throws -> OpenCoreConfigureResult {
         let fm = FileManager.default
         let configURL = try resolveConfigURL(from: targetURL)
@@ -1704,7 +1839,15 @@ public enum OpenCoreValidator {
 
         applyKernelSettings(to: &root, mode: mode, amfiMode: resolvedAmfiMode, installMode: installMode)
         applyQuirks(to: &root, mode: mode)
-        applySecurityAndNVRAM(to: &root, mode: mode, amfiMode: resolvedAmfiMode, powerOptions: powerOptions, sealSSV: sealSSV, installMode: installMode)
+        applySecurityAndNVRAM(
+            to: &root,
+            mode: mode,
+            amfiMode: resolvedAmfiMode,
+            powerOptions: powerOptions,
+            sealSSV: sealSSV,
+            installMode: installMode,
+            keepFsSipUnlockedForInstall: keepFsSipUnlockedForInstall
+        )
 
         // Validate the serialized plist BEFORE mutating EFI/OC/{Kexts,Tools} or config.plist.
         let newData = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
@@ -2357,15 +2500,18 @@ public enum OpenCoreValidator {
         amfiMode: OpenCoreAMFIMode,
         powerOptions: PowerFeatureOptions = PowerFeatureOptions(),
         sealSSV: Bool = false,
-        installMode: OpenCoreInstallMode = .auxkc
+        installMode: OpenCoreInstallMode = .auxkc,
+        keepFsSipUnlockedForInstall: Bool = false
     ) {
         var nvram = (root["NVRAM"] as? [String: Any]) ?? [:]
         var nvramAdd = (nvram["Add"] as? [String: Any]) ?? [:]
         var bootDict = (nvramAdd[nvramBootGUID] as? [String: Any]) ?? [:]
 
         if installMode == .bootkc {
-            // Full SIP ON (<00000000>): BootKC late-binding requires zero AuxKC SIP bits.
-            bootDict["csr-active-config"] = encodeCSRConfig(0x00000000)
+            // Full SIP ON (<00000000>) by default; keep FS-SIP unlocked (<02000000>) when requested
+            // so first-time or upgrading users can write /Library/GPUBundles before locking SIP.
+            let targetCSR = keepFsSipUnlockedForInstall ? bootKCFsUnlockCSRValue : fullSIPCSRValue
+            bootDict["csr-active-config"] = encodeCSRConfig(targetCSR)
         } else {
             let existingCSR = decodeCSRConfig(bootDict["csr-active-config"] as? Data) ?? 0
             var updatedCSR = existingCSR | requiredCSRMask
