@@ -2572,26 +2572,196 @@ static void test_vcn5_jpeg_parser_planner_and_fuzz(void) {
     }
 }
 
+static size_t build_av1_frame_obu_hidden(uint8_t *out, size_t cap, bool keyFrame, bool showFrame,
+                                         uint8_t orderHint, uint8_t refreshMask, uint8_t refIdx,
+                                         uint32_t width, uint32_t height) {
+    struct bit_writer w = {0};
+    bw_put(&w, 0, 1); /* show_existing_frame = 0 */
+    bw_put(&w, keyFrame ? 0 : 1, 2); /* KEY or INTER */
+    bw_put(&w, showFrame ? 1 : 0, 1);
+    if (!showFrame) bw_put(&w, 1, 1); /* showable_frame = 1 */
+    if (!keyFrame || !showFrame) bw_put(&w, 0, 1); /* error_resilient_mode = 0 */
+    bw_put(&w, 0, 1); /* disable_cdf_update */
+    bw_put(&w, 0, 1); /* allow_screen_content_tools */
+    bw_put(&w, 0, 1); /* frame_size_override_flag */
+    bw_put(&w, orderHint, 8);
+    if (!keyFrame) bw_put(&w, 7, 3); /* primary_ref_frame = NONE */
+    if (!(keyFrame && showFrame)) bw_put(&w, refreshMask, 8);
+    if (!keyFrame) {
+        bw_put(&w, 0, 1); /* frame_refs_short_signaling */
+        for (int r = 0; r < 7; ++r) bw_put(&w, refIdx & 7u, 3);
+    }
+    bw_put(&w, 0, 1); /* render_and_frame_size_different */
+    if (!keyFrame) {
+        bw_put(&w, 0, 1); /* allow_high_precision_mv */
+        bw_put(&w, 1, 1); /* is_filter_switchable */
+        bw_put(&w, 0, 1); /* is_motion_mode_switchable */
+    }
+    bw_put(&w, 0, 1); /* disable_frame_end_update_cdf */
+    bw_put(&w, 1, 1); /* uniform tiles */
+    const unsigned across = (width + 63u) / 64u, down = (height + 63u) / 64u;
+    if (across > 1) bw_put(&w, 0, 1);
+    if (down > 1) bw_put(&w, 0, 1);
+    bw_put(&w, 100, 8);
+    bw_put(&w, 0, 1); bw_put(&w, 0, 1); bw_put(&w, 0, 1);
+    bw_put(&w, 0, 1); bw_put(&w, 0, 1); bw_put(&w, 0, 1);
+    bw_put(&w, 0, 6); bw_put(&w, 0, 6); bw_put(&w, 0, 3); bw_put(&w, 0, 1);
+    bw_put(&w, 0, 1);
+    if (!keyFrame) bw_put(&w, 0, 1);
+    bw_put(&w, 0, 1);
+    if (!keyFrame) {
+        for (int r = 0; r < 7; ++r) bw_put(&w, 0, 1);
+    }
+    while (w.bits & 7u) bw_put(&w, 0, 1);
+    bw_put(&w, 0xaa, 8); bw_put(&w, 0xbb, 8);
+    const size_t pLen = w.bits / 8;
+    assert(pLen < 128 && pLen + 2 <= cap);
+    out[0] = (6u << 3) | 0x02u;
+    out[1] = (uint8_t)pLen;
+    memcpy(out + 2, w.data, pLen);
+    return pLen + 2;
+}
+
+static size_t build_av1_show_existing(uint8_t *out, size_t cap, uint8_t idx) {
+    struct bit_writer w = {0};
+    bw_put(&w, 1, 1); /* show_existing_frame = 1 */
+    bw_put(&w, idx & 7u, 3);
+    bw_rbsp_trailing(&w);
+    const size_t pLen = w.bits / 8;
+    assert(pLen < 128 && pLen + 2 <= cap);
+    out[0] = (3u << 3) | 0x02u;
+    out[1] = (uint8_t)pLen;
+    memcpy(out + 2, w.data, pLen);
+    return pLen + 2;
+}
+
+static size_t build_h264_slice_local(uint8_t *out, size_t cap, uint8_t nalRefIdc, uint8_t nalType,
+                                     uint32_t sliceType, uint32_t ppsId, uint32_t frameNum,
+                                     uint32_t idrPicId, uint32_t pocLsb) {
+    struct bit_writer w = {0};
+    bw_ue(&w, 0); /* first_mb_in_slice */
+    bw_ue(&w, sliceType);
+    bw_ue(&w, ppsId);
+    bw_put(&w, frameNum, 4); /* log2_max_frame_num_minus4 = 0 -> 4 bits */
+    if (nalType == 5) bw_ue(&w, idrPicId);
+    bw_put(&w, pocLsb, 4);   /* log2_max_pic_order_cnt_lsb_minus4 = 0 -> 4 bits */
+    if (sliceType == 0 || sliceType == 1) {
+        if (sliceType == 1) bw_put(&w, 0, 1);
+        bw_put(&w, 0, 1); /* num_ref_idx_active_override_flag */
+        bw_put(&w, 0, 1); /* ref_pic_list_modification_flag_l0 */
+        if (sliceType == 1) bw_put(&w, 0, 1);
+    }
+    if (nalRefIdc != 0) {
+        if (nalType == 5) {
+            bw_put(&w, 0, 1); /* no_output_of_prior_pics_flag */
+            bw_put(&w, 0, 1); /* long_term_reference_flag */
+        } else {
+            bw_put(&w, 0, 1); /* adaptive_ref_pic_marking_mode_flag */
+        }
+    }
+    bw_rbsp_trailing(&w);
+    const size_t len = w.bits / 8;
+    assert(1 + len <= cap);
+    out[0] = (uint8_t)(((nalRefIdc & 3u) << 5) | (nalType & 0x1Fu));
+    memcpy(out + 1, w.data, len);
+    return 1 + len;
+}
+
+static void test_native_dpb_planners_multi_idr_and_show_existing(void) {
+    /* 1. AV1 native TU planner: delayed hidden KEY -> show_existing_frame refreshes all 8 slots (spec 7.21),
+     *    multi-frame TU (hidden + shown), multi-IDR stale slot zeroing, and in-band sequence resize! */
+    uint8_t seq320[64], seq320P[64], seq640[64], seq640P[64];
+    size_t seq320PLen = 0, seq640PLen = 0;
+    build_av1_seq_obu(seq320, sizeof(seq320), 320, 180, seq320P, &seq320PLen);
+    const size_t seq640Len = build_av1_seq_obu(seq640, sizeof(seq640), 640, 360, seq640P, &seq640PLen);
+
+    struct garnet_vt_av1_parameters params, updated;
+    assert(garnet_vt_av1_parse_sequence(&params, seq320P, seq320PLen) == VK_SUCCESS);
+    struct garnet_vt_av1_dpb dpb = {0};
+    struct garnet_vt_av1_native_plan plans[4];
+    uint32_t planCount = 0;
+    uint8_t tu[256];
+
+    /* IDR1 -> slot 0 */
+    size_t len = build_av1_frame_obu_hidden(tu, sizeof(tu), true, true, 0, 0xff, 0, 320, 180);
+    assert(garnet_vt_av1_plan_tu(&params, tu, len, (VkExtent2D){320, 180}, &dpb, plans, 4, &planCount, &updated) == VK_SUCCESS);
+    assert(planCount == 1 && plans[0].setupSlot == 0 && plans[0].showFrame && !plans[0].showExisting && plans[0].reset);
+    dpb = plans[0].nextDpb;
+
+    /* Hidden KEY in logical slot 5 (physical slot 1), followed by show_existing_frame(5) in same TU! */
+    size_t p1 = build_av1_frame_obu_hidden(tu, sizeof(tu), true, false, 2, 1u << 5, 0, 320, 180);
+    size_t p2 = build_av1_show_existing(tu + p1, sizeof(tu) - p1, 5);
+    assert(garnet_vt_av1_plan_tu(&params, tu, p1 + p2, (VkExtent2D){320, 180}, &dpb, plans, 4, &planCount, &updated) == VK_SUCCESS);
+    assert(planCount == 2);
+    assert(!plans[0].showFrame && !plans[0].showExisting && plans[0].setupSlot == 1);
+    assert(plans[1].showExisting && plans[1].showFrame && plans[1].showExistingIdx == 5 && plans[1].showExistingSlot == 1);
+    /* Spec 7.21: showing an existing KEY frame refreshes all 8 logical slots to physical slot 1 and prunes slot 0! */
+    for (unsigned i = 0; i < STD_VIDEO_AV1_NUM_REF_FRAMES; ++i)
+        assert(plans[1].nextDpb.map[i] == 1u);
+    assert(plans[1].nextDpb.slots[1].valid && !plans[1].nextDpb.slots[0].valid);
+    dpb = plans[1].nextDpb;
+
+    /* In-band sequence resize 320x180 -> 640x360 + KEY frame */
+    memcpy(tu, seq640, seq640Len);
+    size_t k640 = build_av1_frame_obu_hidden(tu + seq640Len, sizeof(tu) - seq640Len, true, true, 0, 0xff, 0, 640, 360);
+    assert(garnet_vt_av1_plan_tu(&params, tu, seq640Len + k640, (VkExtent2D){320, 180}, &dpb, plans, 4, &planCount, &updated) == VK_SUCCESS);
+    assert(planCount == 1 && plans[0].sequenceChanged && plans[0].requiresSessionResize &&
+           plans[0].sequenceWidth == 640 && plans[0].sequenceHeight == 360 && plans[0].setupSlot == 0);
+    assert(plans[0].nextDpb.slots[0].valid && !plans[0].nextDpb.slots[1].valid);
+
+    /* 2. H.264 native planner: IDR -> P -> IDR2 zeroes stale slots cleanly */
+    uint8_t sps[128], pps[64];
+    const size_t spsLen = build_h264_sps(sps, sizeof(sps), 0, 20, 12, 4, false, false);
+    const size_t ppsLen = build_h264_pps(pps, sizeof(pps), 0, 0, false);
+    struct garnet_vt_h264_parameters h264Params;
+    assert(garnet_vt_h264_parameters_init(&h264Params, sps, spsLen, pps, ppsLen) == VK_SUCCESS);
+    struct garnet_vt_h264_dpb h264Dpb = {0};
+    struct garnet_vt_h264_native_plan h264Plan;
+    uint8_t sb[128];
+    const uint32_t off = 0;
+
+    sb[0] = 0; sb[1] = 0; sb[2] = 0; sb[3] = 1;
+    size_t slen = build_h264_slice_local(sb + 4, sizeof(sb) - 4, 3, 5, 2, 0, 0, 0, 0);
+    assert(garnet_vt_h264_plan_frame(&h264Params, sb, 4 + slen, &off, 1, &h264Dpb, &h264Plan) == VK_SUCCESS);
+    assert(h264Plan.setupSlot == 0 && h264Plan.reset);
+    h264Dpb = h264Plan.nextDpb;
+
+    slen = build_h264_slice_local(sb + 4, sizeof(sb) - 4, 2, 1, 0, 0, 1, 0, 4);
+    assert(garnet_vt_h264_plan_frame(&h264Params, sb, 4 + slen, &off, 1, &h264Dpb, &h264Plan) == VK_SUCCESS);
+    assert(h264Plan.setupSlot == 1 && h264Plan.refCount == 1);
+    h264Dpb = h264Plan.nextDpb;
+
+    /* IDR2 must zero slot 1 cleanly */
+    slen = build_h264_slice_local(sb + 4, sizeof(sb) - 4, 3, 5, 2, 0, 0, 1, 0);
+    assert(garnet_vt_h264_plan_frame(&h264Params, sb, 4 + slen, &off, 1, &h264Dpb, &h264Plan) == VK_SUCCESS);
+    assert(h264Plan.setupSlot == 0 && h264Plan.reset && h264Plan.refCount == 0);
+    assert(h264Plan.nextDpb.active == 1u &&
+           h264Plan.nextDpb.references[1].FrameNum == 0u &&
+           h264Plan.nextDpb.references[1].PicOrderCnt[0] == 0);
+}
+
 int main(void) {
     test_h264_vui_hrd_and_scaling();
-    puts("PASS 1/9 H.264 VUI HRD and custom scaling matrices");
+    puts("PASS 1/10 H.264 VUI HRD and custom scaling matrices");
     test_h264_multi_sps_pps();
-    puts("PASS 2/9 H.264 multi-SPS/PPS and slice selection");
+    puts("PASS 2/10 H.264 multi-SPS/PPS and slice selection");
     test_hevc_hrd_and_scaling();
-    puts("PASS 3/9 HEVC VPS/VUI HRD and custom scaling lists");
+    puts("PASS 3/10 HEVC VPS/VUI HRD and custom scaling lists");
     test_hevc_ltr_and_multi_param_sets();
-    puts("PASS 4/9 HEVC LTR and multi-VPS/SPS/PPS");
+    puts("PASS 4/10 HEVC LTR and multi-VPS/SPS/PPS");
     test_vp9_dynamic_resize();
-    puts("PASS 5/9 VP9 dynamic resolution change and atomic session resize");
+    puts("PASS 5/10 VP9 dynamic resolution change and atomic session resize");
     test_av1_dynamic_resize();
-    puts("PASS 6/9 AV1 dynamic resolution change, RPR, and atomic session resize");
+    puts("PASS 6/10 AV1 dynamic resolution change, RPR, and atomic session resize");
     test_encoder_profile_level_and_helpers();
     test_encoder_vui_entropy_and_dynamic_rate();
-    puts("PASS 7/9 Encoder ProfileLevel, GOP, Quality, dynamic rate control, VUI/color, 420f/xf20, staging");
+    puts("PASS 7/10 Encoder ProfileLevel, GOP, Quality, dynamic rate control, VUI/color, 420f/xf20, staging");
     test_encoder_min_extent_rgba_and_bframe_reorder();
-    puts("PASS 8/9 Encoder minCodedExtent crop, RGBA pitch, H.264/HEVC/AV1 B-frame & pyramid reorder");
+    puts("PASS 8/10 Encoder minCodedExtent crop, RGBA pitch, H.264/HEVC/AV1 B-frame & pyramid reorder");
     test_vcn5_jpeg_parser_planner_and_fuzz();
-    puts("PASS 9/9 VCN 5.0 JPEG baseline parser, chroma layouts, Annex K DHT, IB planner, and fuzz sweep");
-    puts("ALL 9/9 GARNET-VT CODEC, ENCODER & JPEG SUITES PASSED");
+    puts("PASS 9/10 VCN 5.0 JPEG baseline parser, chroma layouts, Annex K DHT, IB planner, and fuzz sweep");
+    test_native_dpb_planners_multi_idr_and_show_existing();
+    puts("PASS 10/10 Native DPB planners: multi-IDR reset, AV1 hidden/show_existing_frame/resize, H.264 stale-slot pruning");
+    puts("ALL 10/10 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
     return 0;
 }
