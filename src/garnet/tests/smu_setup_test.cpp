@@ -91,8 +91,11 @@ int main() {
         fine_uclk = unsupported;
         high_written = false;
         messages.clear();
+        dev.smuDriverDramAddrMc = 0x8002e00000ull;
         expect(amdgpu::smu_smc_hw_setup(dev, 0x8002e00000) == kIOReturnSuccess,
                "setup completes with explicit feature-mask fallback");
+        expect(dev.smuDriverDramAddrMc == 0ull,
+               "smu_smc_hw_setup invalidates cached metrics DRAM address across setup");
         size_t hi = messages.size(), lo = messages.size();
         size_t enable_idx = messages.size(), gfx_max_idx = messages.size(), gfx_min_idx = messages.size();
         unsigned dram_hi = 0, dram_lo = 0, dc_btc = 0;

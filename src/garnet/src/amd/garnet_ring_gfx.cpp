@@ -731,7 +731,8 @@ IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint
         const bool wsPeek = __atomic_load_n(&peek->ws, __ATOMIC_ACQUIRE);
         const uint32_t gfxActPct = smu_idle_dpm_cached_gfx_activity_pct();
         smu_idle_dpm_note_activity(/*canBlock=*/false,
-                                   rdna4pwr::idle_dpm_submit_heavy(v.ipType, wsPeek, gfxActPct));
+                                   rdna4pwr::idle_dpm_submit_heavy(v.ipType, wsPeek, gfxActPct),
+                                   wsPeek && v.ipType == RDNA4N_HW_IP_GFX);
     }
 
     Session *s = session_acquire(ref);
@@ -870,7 +871,8 @@ kern_return_t n1c_dispatch_timeline_hw_job(void *,
         const bool wsPeek = __atomic_load_n(&peek->ws, __ATOMIC_ACQUIRE);
         const uint32_t gfxActPct = smu_idle_dpm_cached_gfx_activity_pct();
         smu_idle_dpm_note_activity(/*canBlock=*/false,
-                                   rdna4pwr::idle_dpm_submit_heavy(batchIp, wsPeek, gfxActPct));
+                                   rdna4pwr::idle_dpm_submit_heavy(batchIp, wsPeek, gfxActPct),
+                                   wsPeek && batchIp == RDNA4N_HW_IP_GFX);
     }
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;

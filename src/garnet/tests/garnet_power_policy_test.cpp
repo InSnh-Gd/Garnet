@@ -622,6 +622,65 @@ int main() {
 		       "post-burst sample within 40 ms is reused without redundant SMU RPC");
 		expect(!idle_dpm_activity_cache_fresh(tBurst, tProbe, kIdleDpmProbeActRefreshNs, tBurst),
 		       "50 ms-old sample exceeds 40 ms Low-probe refresh bound");
+
+		// High-refresh WindowServer interactive UI animations (>= 24 WS submits / 250 ms)
+		// hold Auto and boost out of Low even when SMU AverageGfxActivity <= 15%, while
+		// static desktop and 30 FPS idle (~15 WS submits / 250 ms) still settle into Low.
+		static_assert(kIdleDpmWsAnimSubmits == 24u,
+		              "interactive WindowServer animation threshold is 24 submits / 250 ms");
+		expect(!idle_dpm_light_burst_boost(/*lightSubmits=*/30u, /*wsSubmits=*/15u, /*cachedAct=*/2u),
+		       "30 FPS idle (15 WS submits/250ms, 2% act) stays on Low probe");
+		expect(!idle_dpm_light_burst_boost(/*lightSubmits=*/23u, /*wsSubmits=*/23u, /*cachedAct=*/15u),
+		       "23 WS submits/250ms at 15% act stays below animation boost threshold");
+		expect(idle_dpm_light_burst_boost(/*lightSubmits=*/24u, /*wsSubmits=*/24u, /*cachedAct=*/2u),
+		       "24 WS submits/250ms immediately boosts Low -> Auto despite 2% cached activity");
+		expect(idle_dpm_light_burst_boost(/*lightSubmits=*/4u, /*wsSubmits=*/2u, kIdleDpmUnknownActivityPct),
+		       "unknown SMU activity preserves 4-submit fallback boost");
+
+		IdleDpmGovernor uiGov {};
+		uiGov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs,
+		           kIdleDpmTimeoutNs, /*graceNs=*/0ULL);
+		// Sustained 60-160 Hz UI animation (24..80 WS submits / 250 ms) at 8-15% SMU activity
+		// must NEVER drop Auto -> Low mid-animation.
+		for (uint64_t step = 1u; step <= 24u; ++step) {
+			const uint64_t now = (1000ULL + step * 250ULL) * kMs;
+			const uint32_t wsSub = (step & 1u) ? 24u : 80u;
+			const uint32_t actPct = (step & 1u) ? 8u : 15u;
+			expect(uiGov.on_tick(now, /*hwBusy=*/false, /*sampledSubmits=*/wsSub,
+			                     actPct, /*computeBusy=*/false, /*wsSubmits=*/wsSub) == IdleDpmAction::None,
+			       "active high-Hz WS UI animation holds Auto despite <= 15% SMU activity");
+		}
+		// Dropping to 30 FPS idle (~15 WS submits / 250 ms, 23 total light submits, 2% act)
+		// drops Auto -> Low after the 4000 ms quiet window.
+		const uint64_t tAnimEnd = 7000ULL * kMs;
+		for (uint64_t step = 1u; step <= 15u; ++step) {
+			const uint64_t now = tAnimEnd + step * 250ULL * kMs;
+			expect(uiGov.on_tick(now, true, 23u, 2u, false, /*wsSubmits=*/15u) == IdleDpmAction::None,
+			       "30 FPS idle before 4000 ms stays Auto");
+		}
+		const IdleDpmAction uiDrop =
+		    uiGov.on_tick(tAnimEnd + 4000ULL * kMs, true, 23u, 2u, false, /*wsSubmits=*/15u);
+		expect(uiDrop == IdleDpmAction::SetLow,
+		       "30 FPS idle (15 WS submits/250ms, 2% act) enters Low after 4000 ms");
+		uiGov.commit(uiDrop, true);
+		expect(uiGov.is_low(), "uiGov committed Low after 30 FPS idle");
+
+		// While Low, 30 FPS idle (15 WS submits) stays Low across probes, while a high-Hz UI
+		// animation burst (>= 24 WS submits) boosts immediately even at 6% SMU activity.
+		expect(uiGov.on_low_probe(tAnimEnd + 4050ULL * kMs, true, 12u, &probeMs, &probeReset,
+		                          6u, false, /*wsSubmits=*/8u) == IdleDpmAction::None &&
+		       probeMs == kIdleDpmWindowRemainMs && !probeReset && uiGov.is_low(),
+		       "Low 50 ms probe with 8 WS submits and 6% act arms remainder");
+		expect(uiGov.on_low_probe(tAnimEnd + 4250ULL * kMs, true, 37u, &probeMs, &probeReset,
+		                          15u, false, /*wsSubmits=*/15u) == IdleDpmAction::None &&
+		       probeMs == 0u && probeReset && uiGov.is_low(),
+		       "Low 200 ms probe with 15 WS submits and 15% act stays Low");
+		expect(uiGov.on_low_probe(tAnimEnd + 4300ULL * kMs, false, 24u, &probeMs, &probeReset,
+		                          6u, false, /*wsSubmits=*/24u) == IdleDpmAction::SetAuto &&
+		       probeReset,
+		       "Low probe with >= 24 WS submits boosts Low -> Auto even at 6% SMU activity");
+		uiGov.commit(IdleDpmAction::SetAuto, true);
+		expect(!uiGov.is_low(), "uiGov restored Auto on high-Hz WS animation");
 	}
 
 	// SMU COMPUTE workload (0x20) + DS_GFXCLK guard state machine.

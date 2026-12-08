@@ -24,6 +24,9 @@ namespace amdgpu {
 namespace {
 
 constexpr uint64_t kPpsmcTimeoutUs  = 2000000ull; // 2 s PPSMC reply bound
+constexpr uint64_t kPpsmcSpinMaxUs  = 1000ull;    // spin up to 1 ms before IOSleep(1) fallback
+constexpr uint32_t kPpsmcSpinStepUs = 10u;
+constexpr uint32_t kPpsmcSpinIters  = 100u;       // 100 x 10 us = 1000 us spin cap
 constexpr uint32_t kTestMsgPayload  = 0xABCD0001u;
 
 // Shared recursive lock serializing PPSMC and DALSMC mailbox transactions.
@@ -201,11 +204,20 @@ kern_return_t smu_send_msg_with_param(const DeviceContext &dev, uint32_t msg,
     WREG32(dev, msgReg,   msg);
 
     uint32_t resp = 0u;
+    uint32_t spins = 0u;
     while (true) {
         resp = RREG32(dev, respReg);
         if (resp != 0u) break;
-        if (smu_now_us() - t0 >= kPpsmcTimeoutUs) break;
-        IOSleep(1);
+        const uint64_t nowUs = smu_now_us();
+        const uint64_t elapsedUs = (nowUs >= t0) ? (nowUs - t0) : 0ull;
+        if (elapsedUs >= kPpsmcTimeoutUs) break;
+        // Spin-poll for the first 1 ms so sub-ms PMFW replies avoid XNU IOSleep(1) timer coalescing.
+        if (spins < kPpsmcSpinIters && elapsedUs < kPpsmcSpinMaxUs) {
+            ++spins;
+            IODelay(kPpsmcSpinStepUs);
+        } else {
+            IOSleep(1);
+        }
     }
 
     if (resp == 0u) {
@@ -269,12 +281,14 @@ void smu_set_driver_table(const DeviceContext &dev, uint64_t mcAddr, void *cpuVi
     gTableMc   = mcAddr;
     gTableCpu  = cpuVirt;
     gTableSize = size;
+    __atomic_store_n(&dev.smuDriverDramAddrMc, 0ull, __ATOMIC_RELEASE);
 }
 
 kern_return_t
 smu_smc_hw_setup(const DeviceContext &dev, uint64_t driverTableMc) {
     SmuSeq seq;
     if (!seq.held) return kIOReturnNoResources;
+    __atomic_store_n(&dev.smuDriverDramAddrMc, 0ull, __ATOMIC_RELEASE);
 
     uint64_t tableMc = driverTableMc;
     if (tableMc == 0ull) {
@@ -501,6 +515,8 @@ kern_return_t smu_repin_uclk_after_wake(const DeviceContext &dev, SMUContext &sm
 }
 
 kern_return_t smu_hw_init(DeviceContext &dev, SMUContext &smu, uint64_t driverTableMc) {
+    smu_invalidate_metrics_cache(dev);
+
     uint32_t echo = 0u;
     const kern_return_t tKr = smu_test_message(dev, &echo);
     if (tKr != kIOReturnSuccess) {
@@ -511,6 +527,9 @@ kern_return_t smu_hw_init(DeviceContext &dev, SMUContext &smu, uint64_t driverTa
     (void)smu_get_version(dev, &smu.smuVersion);
     if (smu_get_driver_if_version(dev, &smu.driverIfVersion) == kIOReturnSuccess) {
         dev.smuDriverIfVersion = smu.driverIfVersion;
+        if (smu.driverIfVersion != 0u) {
+            __atomic_store_n(&dev.smuMetricsIfVersion, smu.driverIfVersion, __ATOMIC_RELEASE);
+        }
     }
 
     const uint64_t tableMc = (driverTableMc != 0ull) ? driverTableMc : smu_driver_table_mc(dev);
@@ -531,6 +550,7 @@ kern_return_t smu_hw_init(DeviceContext &dev, SMUContext &smu, uint64_t driverTa
 // ---- S3 / Mode-1 Reset / Runtime PM BACO-BAMACO ----
 
 kern_return_t smu_prepare_mp1_for_unload(const DeviceContext &dev) {
+    smu_invalidate_metrics_cache(dev);
     if (!dev.smuOnline) return kIOReturnNotReady;
     return smu_send_msg_with_param(dev, PPSMC::PrepareMp1ForUnload, 0u, nullptr);
 }
@@ -538,6 +558,7 @@ kern_return_t smu_prepare_mp1_for_unload(const DeviceContext &dev) {
 kern_return_t smu_mode1_reset(const DeviceContext &dev) {
     SmuSeq seq;
     if (!seq.held) return kIOReturnNoResources;
+    smu_invalidate_metrics_cache(dev);
     if (!dev.ip.isResolved(IPBlock::MP1, 1)) {
         SMU_LOG("mode1_reset: MP1 BASE_IDX 1 unresolved");
         return kIOReturnNotReady;
@@ -575,12 +596,14 @@ kern_return_t smu_read_platform_caps(const DeviceContext &dev, uint32_t *outCaps
     const uint64_t mc = smu_driver_table_mc(dev);
     if (mc == 0ull) return kIOReturnNotReady;
 
+    __atomic_store_n(&dev.smuDriverDramAddrMc, 0ull, __ATOMIC_RELEASE);
     const kern_return_t hiKr = smu_send_msg_with_param(
         dev, PPSMC::SetDriverDramAddrHigh, static_cast<uint32_t>(mc >> 32), nullptr);
     if (hiKr != kIOReturnSuccess) return hiKr;
     const kern_return_t loKr = smu_send_msg_with_param(
         dev, PPSMC::SetDriverDramAddrLow, static_cast<uint32_t>(mc & 0xFFFFFFFFull), nullptr);
     if (loKr != kIOReturnSuccess) return loKr;
+    __atomic_store_n(&dev.smuDriverDramAddrMc, mc, __ATOMIC_RELEASE);
 
     const kern_return_t trKr = smu_send_msg_with_param(
         dev, PPSMC::TransferTableSmu2Dram, SMUTable::COMBO_PPTABLE, nullptr);
@@ -620,6 +643,7 @@ kern_return_t smu_baco_audio_d3_pme(const DeviceContext &dev) {
 }
 
 kern_return_t smu_baco_enter(const DeviceContext &dev, bool isBamaco, bool useArmD3) {
+    smu_invalidate_metrics_cache(dev);
     if (!dev.smuOnline) return kIOReturnNotReady;
     const uint32_t seqParam = isBamaco ? D3HotSeq::Bamaco : D3HotSeq::Baco;
     const uint32_t msg = useArmD3 ? PPSMC::ArmD3 : PPSMC::EnterBaco;
@@ -627,6 +651,7 @@ kern_return_t smu_baco_enter(const DeviceContext &dev, bool isBamaco, bool useAr
 }
 
 kern_return_t smu_baco_exit(const DeviceContext &dev, bool usedArmD3) {
+    smu_invalidate_metrics_cache(dev);
     if (!dev.smuOnline) return kIOReturnNotReady;
     if (usedArmD3) {
         IOSleep(10);

@@ -56,11 +56,14 @@ struct DeviceContext {
     mutable bool         smuMessagePending { false };
     mutable bool         smuUclkUnpinned   { false };
     uint32_t             smuDriverIfVersion { 0 };
+    mutable uint32_t     smuMetricsIfVersion { 0 };
+    mutable uint64_t     smuDriverDramAddrMc { 0 };
     bool                 gmcReady      { false };
     bool                 doorbell_works { false };
     bool                 gfxoffPowerQuarantined { false };
     mutable bool         gfxoffHwAllowed { false };
     mutable bool         gfxoffFaulted   { false };
+    mutable bool         gfxoffGuardNeeded { true };
 
     DoorbellState        doorbell      {};
 

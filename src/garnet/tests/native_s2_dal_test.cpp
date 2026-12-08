@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <pthread.h>
+#include <sched.h>
 #include <string>
 #include <vector>
 
@@ -70,9 +71,15 @@ struct VirtualPmfw {
     uint32_t ppsmc_pending_msg = 0u;
     uint64_t ppsmc_ready_ns = 0ull;
     uint32_t ppsmc_allow_delay_ms = 0u;
+    uint32_t ppsmc_delay_us = 0u;
+    uint32_t ppsmc_delay_calls = 0u;
+    uint32_t ppsmc_sleep_calls = 0u;
     uint32_t ppsmc_allow_count = 0u;
     uint32_t ppsmc_disallow_count = 0u;
+    uint32_t ppsmc_driver_if_ver = 0x33u;
     bool ppsmc_fail_disallow = false;
+    bool ppsmc_fail_next_transfer = false;
+    std::vector<uint32_t> ppsmc_msg_log{};
 
     bool lit = true;
     bool acquired = false;
@@ -135,9 +142,15 @@ struct VirtualPmfw {
         ppsmc_pending_msg = 0u;
         ppsmc_ready_ns = 0ull;
         ppsmc_allow_delay_ms = 0u;
+        ppsmc_delay_us = 0u;
+        ppsmc_delay_calls = 0u;
+        ppsmc_sleep_calls = 0u;
         ppsmc_allow_count = 0u;
         ppsmc_disallow_count = 0u;
+        ppsmc_driver_if_ver = 0x33u;
         ppsmc_fail_disallow = false;
+        ppsmc_fail_next_transfer = false;
+        ppsmc_msg_log.clear();
 
         lit = true;
         acquired = false;
@@ -180,17 +193,18 @@ struct VirtualPmfw {
     }
 
     void service_ppsmc_mailbox() {
-        const uint32_t msgReg  = 0x16200u + amdgpu::MP1Regs::C2PMSG_66;
-        const uint32_t respReg = 0x16200u + amdgpu::MP1Regs::C2PMSG_90;
+        const uint32_t msgReg   = 0x16200u + amdgpu::MP1Regs::C2PMSG_66;
+        const uint32_t paramReg = 0x16200u + amdgpu::MP1Regs::C2PMSG_82;
+        const uint32_t respReg  = 0x16200u + amdgpu::MP1Regs::C2PMSG_90;
         if (regs[respReg] != 0u || regs[msgReg] == 0u) {
             return;
         }
         if (ppsmc_pending_msg == 0u) {
             ppsmc_pending_msg = regs[msgReg];
-            const uint64_t delayMs = (ppsmc_pending_msg == amdgpu::PPSMC::AllowGfxOff)
-                                         ? ppsmc_allow_delay_ms
-                                         : 0u;
-            ppsmc_ready_ns = now_ns + delayMs * 1000000ull;
+            const uint64_t delayNs = (ppsmc_pending_msg == amdgpu::PPSMC::AllowGfxOff && ppsmc_allow_delay_ms != 0u)
+                                         ? (static_cast<uint64_t>(ppsmc_allow_delay_ms) * 1000000ull)
+                                         : (static_cast<uint64_t>(ppsmc_delay_us) * 1000ull);
+            ppsmc_ready_ns = now_ns + delayNs;
         }
         if (now_ns < ppsmc_ready_ns) {
             return;
@@ -198,12 +212,22 @@ struct VirtualPmfw {
         const uint32_t msg = ppsmc_pending_msg;
         ppsmc_pending_msg = 0u;
         regs[msgReg] = 0u;
+        ppsmc_msg_log.push_back(msg);
         if (msg == amdgpu::PPSMC::AllowGfxOff) {
             ++ppsmc_allow_count;
             regs[respReg] = amdgpu::SMUResp::OK;
         } else if (msg == amdgpu::PPSMC::DisallowGfxOff) {
             ++ppsmc_disallow_count;
             regs[respReg] = ppsmc_fail_disallow ? amdgpu::SMUResp::Failed : amdgpu::SMUResp::OK;
+        } else if (msg == amdgpu::PPSMC::TestMessage) {
+            regs[paramReg] = regs[paramReg] + 1u;
+            regs[respReg] = amdgpu::SMUResp::OK;
+        } else if (msg == amdgpu::PPSMC::GetDriverIfVersion) {
+            regs[paramReg] = ppsmc_driver_if_ver;
+            regs[respReg] = amdgpu::SMUResp::OK;
+        } else if (msg == amdgpu::PPSMC::TransferTableSmu2Dram && ppsmc_fail_next_transfer) {
+            ppsmc_fail_next_transfer = false;
+            regs[respReg] = amdgpu::SMUResp::CmdRejectedPrereq;
         } else {
             regs[respReg] = amdgpu::SMUResp::OK;
         }
@@ -319,8 +343,17 @@ bool gTrialBusy = false;
 
 extern "C" void dalshim_sleep(unsigned ms) {
     pthread_mutex_lock(&gPmfw.mu);
+    ++gPmfw.ppsmc_sleep_calls;
     gPmfw.now_ns += static_cast<uint64_t>(ms) * 1000000ull;
     gPmfw.advance_frames();
+    gPmfw.service_mailbox();
+    pthread_mutex_unlock(&gPmfw.mu);
+}
+
+static void dalshim_delay_impl(unsigned us) {
+    pthread_mutex_lock(&gPmfw.mu);
+    ++gPmfw.ppsmc_delay_calls;
+    gPmfw.now_ns += static_cast<uint64_t>(us) * 1000ull;
     gPmfw.service_mailbox();
     pthread_mutex_unlock(&gPmfw.mu);
 }
@@ -944,16 +977,209 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
     (void)amdgpu::gfx_off_teardown(gPmfw.dev, smu2);
 }
 
+void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
+    // 1. Sub-millisecond PPSMC reply completes inside the IODelay(10) spin window
+    //    with zero IOSleep(1) calls; >1 ms slow reply falls back to IOSleep(1).
+    gPmfw.reset(4u, true);
+    gPmfw.dev.ip.setVersion(amdgpu::IPBlock::MP1, amdgpu::IPVersion{14, 0, 2});
+    gPmfw.ppsmc_delay_us = 150u;
+    gPmfw.ppsmc_delay_calls = 0u;
+    gPmfw.ppsmc_sleep_calls = 0u;
+    uint32_t echo = 0u;
+    s.check(amdgpu::smu_test_message(gPmfw.dev, &echo) == kIOReturnSuccess &&
+            gPmfw.ppsmc_delay_calls > 0u && gPmfw.ppsmc_delay_calls <= 100u &&
+            gPmfw.ppsmc_sleep_calls == 0u,
+            "150 us PPSMC reply resolves via IODelay(10) spin-poll with zero IOSleep(1) calls");
+
+    gPmfw.ppsmc_delay_us = 5000u; // 5 ms > 1 ms spin cap
+    gPmfw.ppsmc_delay_calls = 0u;
+    gPmfw.ppsmc_sleep_calls = 0u;
+    s.check(amdgpu::smu_test_message(gPmfw.dev, &echo) == kIOReturnSuccess &&
+            gPmfw.ppsmc_delay_calls > 0u && gPmfw.ppsmc_delay_calls <= 100u &&
+            gPmfw.ppsmc_sleep_calls > 0u,
+            "5 ms slow PPSMC reply caps IODelay spin at <= 100 iters and falls back to IOSleep(1)");
+    gPmfw.ppsmc_delay_us = 0u;
+
+    // 2. smu_read_metrics caches driver_if_version and DriverDramAddr across steady-state
+    //    reads (4 RPCs -> 1 RPC), invalidates cleanly on driver-table/S3/BACO transitions,
+    //    and self-heals if TransferTableSmu2Dram rejects a cached DRAM address.
+    amdgpu::SmuMetrics tableBuf {};
+    tableBuf.CurrClock[amdgpu::SMUClk::GFXCLK] = 1750u;
+    tableBuf.CurrClock[amdgpu::SMUClk::UCLK]   = 1258u;
+    tableBuf.AverageGfxclkFrequencyPreDs       = 1750u;
+    tableBuf.AverageGfxActivity                = 12u;
+    tableBuf.AvgTemperature[amdgpu::SMUTemp::EDGE]    = 42u;
+    tableBuf.AvgTemperature[amdgpu::SMUTemp::HOTSPOT] = 46u;
+    amdgpu::smu_set_driver_table(gPmfw.dev, 0x8002e00000ull, &tableBuf, sizeof(tableBuf));
+
+    gPmfw.ppsmc_msg_log.clear();
+    amdgpu::SmuMetricsResult mres {};
+    s.check(amdgpu::smu_read_metrics(gPmfw.dev, &mres) == kIOReturnSuccess &&
+            mres.if_version == 0x33u && mres.layout_verified && mres.values_plausible &&
+            mres.metrics.AverageGfxActivity == 12u &&
+            gPmfw.ppsmc_msg_log.size() == 4u &&
+            gPmfw.ppsmc_msg_log[0] == amdgpu::PPSMC::GetDriverIfVersion &&
+            gPmfw.ppsmc_msg_log[1] == amdgpu::PPSMC::SetDriverDramAddrHigh &&
+            gPmfw.ppsmc_msg_log[2] == amdgpu::PPSMC::SetDriverDramAddrLow &&
+            gPmfw.ppsmc_msg_log[3] == amdgpu::PPSMC::TransferTableSmu2Dram,
+            "first smu_read_metrics sends 4 preamble+transfer RPCs and populates cache");
+
+    // Steady-state reads send ONLY 1 RPC (TransferTableSmu2Dram).
+    tableBuf.AverageGfxActivity = 18u;
+    gPmfw.ppsmc_msg_log.clear();
+    s.check(amdgpu::smu_read_metrics(gPmfw.dev, &mres) == kIOReturnSuccess &&
+            mres.if_version == 0x33u && mres.layout_verified && mres.values_plausible &&
+            mres.metrics.AverageGfxActivity == 18u &&
+            gPmfw.ppsmc_msg_log.size() == 1u &&
+            gPmfw.ppsmc_msg_log[0] == amdgpu::PPSMC::TransferTableSmu2Dram,
+            "steady-state smu_read_metrics reuses cached IF version & DRAM addr (1 RPC)");
+
+    // Self-healing retry when cached TransferTableSmu2Dram fails once.
+    gPmfw.ppsmc_msg_log.clear();
+    gPmfw.ppsmc_fail_next_transfer = true;
+    s.check(amdgpu::smu_read_metrics(gPmfw.dev, &mres) == kIOReturnSuccess &&
+            gPmfw.ppsmc_msg_log.size() == 4u &&
+            gPmfw.ppsmc_msg_log[0] == amdgpu::PPSMC::TransferTableSmu2Dram &&
+            gPmfw.ppsmc_msg_log[1] == amdgpu::PPSMC::SetDriverDramAddrHigh &&
+            gPmfw.ppsmc_msg_log[2] == amdgpu::PPSMC::SetDriverDramAddrLow &&
+            gPmfw.ppsmc_msg_log[3] == amdgpu::PPSMC::TransferTableSmu2Dram,
+            "cached TransferTableSmu2Dram rejection self-heals by re-sending SetDriverDramAddr");
+
+    // Re-registering driver table invalidates DRAM address cache while keeping IF version.
+    amdgpu::smu_set_driver_table(gPmfw.dev, 0x8002f00000ull, &tableBuf, sizeof(tableBuf));
+    gPmfw.ppsmc_msg_log.clear();
+    s.check(amdgpu::smu_read_metrics(gPmfw.dev, &mres) == kIOReturnSuccess &&
+            gPmfw.ppsmc_msg_log.size() == 3u &&
+            gPmfw.ppsmc_msg_log[0] == amdgpu::PPSMC::SetDriverDramAddrHigh &&
+            gPmfw.ppsmc_msg_log[1] == amdgpu::PPSMC::SetDriverDramAddrLow &&
+            gPmfw.ppsmc_msg_log[2] == amdgpu::PPSMC::TransferTableSmu2Dram,
+            "smu_set_driver_table invalidates cached DRAM addr while keeping IF version");
+
+    // S3 / BACO / unload transitions invalidate both IF version and DRAM address caches.
+    amdgpu::SMUContext smuCache {};
+    bool armed = false;
+    (void)amdgpu::gfx_off_boot_init(gPmfw.dev, smuCache, false, 0u, &armed, true);
+    (void)amdgpu::gfx_off_power_event(gPmfw.dev, smuCache, amdgpu::GfxOffPowerEvent::WillSleep);
+    amdgpu::gfx_off_s3_reset(gPmfw.dev, smuCache);
+    gPmfw.ppsmc_msg_log.clear();
+    s.check(amdgpu::smu_read_metrics(gPmfw.dev, &mres) == kIOReturnSuccess &&
+            gPmfw.ppsmc_msg_log.size() == 4u &&
+            gPmfw.ppsmc_msg_log[0] == amdgpu::PPSMC::GetDriverIfVersion,
+            "S3 WillSleep + gfx_off_s3_reset invalidates both metrics preamble caches");
+
+    (void)amdgpu::smu_prepare_mp1_for_unload(gPmfw.dev);
+    gPmfw.ppsmc_msg_log.clear();
+    s.check(amdgpu::smu_read_metrics(gPmfw.dev, &mres) == kIOReturnSuccess &&
+            gPmfw.ppsmc_msg_log.size() == 4u &&
+            gPmfw.ppsmc_msg_log[0] == amdgpu::PPSMC::GetDriverIfVersion,
+            "smu_prepare_mp1_for_unload invalidates both metrics preamble caches");
+
+    // Implausible metrics read invalidates cached DRAM address so next read re-programs it.
+    tableBuf.AverageGfxActivity = 200u; // implausible (> 100%)
+    gPmfw.ppsmc_msg_log.clear();
+    s.check(amdgpu::smu_read_metrics(gPmfw.dev, &mres) == kIOReturnSuccess &&
+            !mres.values_plausible && gPmfw.dev.smuDriverDramAddrMc == 0ull,
+            "implausible metrics read invalidates cached DRAM address");
+    tableBuf.AverageGfxActivity = 12u;
+
+    // 3. ScopedGfxOffGuard lock-free fast bypass when GFXOFF is OFF:
+    //    zero SmuSeq lock acquisitions even while another thread holds SmuSeq.
+    s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuCache, /*present=*/false, 0u, &armed, true) == kIOReturnSuccess &&
+            !armed && !gPmfw.dev.gfxoffGuardNeeded,
+            "gfx_off_boot_init with opt-in OFF clears gfxoffGuardNeeded for fast bypass");
+
+    const int locksBefore = gDalShimLockCount;
+    {
+        amdgpu::ScopedGfxOffGuard fastGuard(gPmfw.dev);
+        s.check(fastGuard.ok(), "ScopedGfxOffGuard fast bypass succeeds with GFXOFF OFF");
+    }
+    s.check(gDalShimLockCount == locksBefore && smuCache.gfxoff.disallow_count == 0u,
+            "ScopedGfxOffGuard fast bypass takes zero SmuSeq locks");
+
+    // Prove zero contention while a background thread actively holds SmuSeq.
+    struct HoldLockCtx {
+        std::atomic<bool> acquired { false };
+        std::atomic<bool> release  { false };
+    } holdCtx {};
+    pthread_t holder {};
+    const int rcCreate = pthread_create(
+        &holder, nullptr,
+        [](void *arg) -> void * {
+            auto *c = static_cast<HoldLockCtx *>(arg);
+            amdgpu::SmuSeq seq;
+            c->acquired.store(seq.held, std::memory_order_release);
+            while (!c->release.load(std::memory_order_acquire)) {
+                sched_yield();
+            }
+            return nullptr;
+        },
+        &holdCtx);
+    s.check(rcCreate == 0, "spawned SmuSeq holder thread");
+    while (!holdCtx.acquired.load(std::memory_order_acquire)) {
+        sched_yield();
+    }
+    const int locksWhileHeld = gDalShimLockCount;
+    {
+        amdgpu::ScopedGfxOffGuard concurrentGuard(gPmfw.dev);
+        s.check(concurrentGuard.ok(),
+                "ScopedGfxOffGuard bypasses without stalling while another thread holds SmuSeq");
+    }
+    s.check(gDalShimLockCount == locksWhileHeld,
+            "concurrent ScopedGfxOffGuard fast bypass performs zero lock acquisitions");
+    holdCtx.release.store(true, std::memory_order_release);
+    pthread_join(holder, nullptr);
+
+    // Direct gfxoffPowerQuarantined write still fails closed immediately even if gfxoffGuardNeeded was false.
+    __atomic_store_n(&gPmfw.dev.gfxoffPowerQuarantined, true, __ATOMIC_RELEASE);
+    {
+        amdgpu::ScopedGfxOffGuard quarGuard(gPmfw.dev);
+        s.check(!quarGuard.ok() && quarGuard.status() == kIOReturnNotReady,
+                "direct gfxoffPowerQuarantined=true immediately fences ScopedGfxOffGuard fail-closed");
+    }
+    __atomic_store_n(&gPmfw.dev.gfxoffPowerQuarantined, false, __ATOMIC_RELEASE);
+
+    // Non-S3 wake recovery: HasPoweredOn fences guardNeeded=true; clearing quarantine/wake flags
+    // under SmuSeq allows the next ScopedGfxOffGuard to succeed and re-enable lock-free bypass.
+    s.check(amdgpu::gfx_off_power_event(gPmfw.dev, smuCache, amdgpu::GfxOffPowerEvent::WillSleep) == kIOReturnSuccess &&
+            gPmfw.dev.gfxoffGuardNeeded &&
+            amdgpu::gfx_off_power_event(gPmfw.dev, smuCache, amdgpu::GfxOffPowerEvent::WillPowerOn) == kIOReturnSuccess &&
+            amdgpu::gfx_off_power_event(gPmfw.dev, smuCache, amdgpu::GfxOffPowerEvent::HasPoweredOn) == kIOReturnSuccess,
+            "sleep/wake transitions latch gfxoffGuardNeeded=true");
+    {
+        amdgpu::SmuSeq seq;
+        __atomic_store_n(&gPmfw.dev.gfxoffPowerQuarantined, false, __ATOMIC_RELEASE);
+        smuCache.sleepPending = false;
+        smuCache.wakeUnverified = false;
+    }
+    {
+        amdgpu::ScopedGfxOffGuard postWake1(gPmfw.dev);
+        s.check(postWake1.ok(), "first ScopedGfxOffGuard after wake succeeds via slow path");
+    }
+    s.check(!gPmfw.dev.gfxoffGuardNeeded,
+            "first ScopedGfxOffGuard release after wake re-arms lock-free fast bypass");
+    const int locksAfterWake = gDalShimLockCount;
+    {
+        amdgpu::ScopedGfxOffGuard postWake2(gPmfw.dev);
+        s.check(postWake2.ok(), "subsequent ScopedGfxOffGuard after wake uses lock-free fast bypass");
+    }
+    s.check(gDalShimLockCount == locksAfterWake,
+            "subsequent ScopedGfxOffGuard after wake acquires zero SmuSeq locks");
+
+    (void)amdgpu::gfx_off_teardown(gPmfw.dev, smuCache);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
+    dalshim_delay_hook() = &dalshim_delay_impl;
     Suite s;
     test_pure_decoders_and_allowlist(s);
     test_default_boot_clocks_and_snapshot(s);
     test_dal_steps_hold_and_fams2(s);
     test_gfxoff_breaker_and_scoped_guard(s);
+    test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(s);
     std::printf("native_s2_dal_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

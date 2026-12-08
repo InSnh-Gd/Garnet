@@ -15,6 +15,15 @@
 
 extern "C" void dalshim_sleep(unsigned duration_ms);
 
+inline void (*&dalshim_delay_hook())(unsigned) {
+    static void (*fn)(unsigned) = nullptr;
+    return fn;
+}
+
+inline void IODelay(unsigned duration_us) {
+    if (auto fn = dalshim_delay_hook()) fn(duration_us);
+}
+
 inline void IOSleep(unsigned duration_ms) { dalshim_sleep(duration_ms); }
 
 inline void *IOMalloc(std::size_t bytes) { return std::malloc(bytes); }

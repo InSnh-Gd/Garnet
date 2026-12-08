@@ -101,6 +101,7 @@ constexpr uint64_t kIdleDpmTimeoutNs          = 4000ULL * 1000ULL * 1000ULL; // 
 constexpr uint32_t kIdleDpmLowMaxMhz          = 600u; // Low soft GFXCLK max (low idle power without high-Hz wake stalls)
 constexpr uint32_t kIdleDpmBoostSubmits       = 4u;   // >= 4 submits / 250 ms fallback when SMU activity is unknown
 constexpr uint32_t kIdleDpmKeepAutoSubmits    = 3u;   // >= 3 submits / 250 ms fallback when SMU activity is unknown
+constexpr uint32_t kIdleDpmWsAnimSubmits      = 24u;  // >= 24 WindowServer submits / 250 ms (~>=50 Hz UI anim; above 30 FPS idle)
 constexpr uint32_t kIdleDpmBusyProbeMs        = 50u;  // quick probe after a light submit while Low
 constexpr uint32_t kIdleDpmWindowRemainMs     = 200u; // remaining 250 ms rate window after 50 ms probe
 constexpr uint32_t kIdleDpmLowActivityMaxPct  = 15u;  // SMU AverageGfxActivity <= 15% allows Low despite 30 FPS submits
@@ -113,6 +114,15 @@ constexpr bool idle_dpm_activity_cache_fresh(uint64_t sampleTsNs, uint64_t nowNs
                                              uint64_t maxAgeNs, uint64_t minFreshNs = 0ULL) {
 	return sampleTsNs != 0ULL && sampleTsNs >= minFreshNs &&
 	       nowNs >= sampleTsNs && (nowNs - sampleTsNs) < maxAgeNs;
+}
+
+// Immediate Low -> Auto boost check on light submits: high-rate WindowServer animation
+// bursts wake without waiting for the 50 ms probe even when pre-burst SMU activity was low.
+constexpr bool idle_dpm_light_burst_boost(uint32_t lightSubmits, uint32_t wsSubmits,
+                                          uint32_t cachedGfxActivityPct) {
+	if (wsSubmits >= kIdleDpmWsAnimSubmits) return true;
+	const bool knownLowActivity = (cachedGfxActivityPct <= kIdleDpmLowActivityMaxPct);
+	return !knownLowActivity && (lightSubmits >= kIdleDpmBoostSubmits);
 }
 
 // Explicit compute submits always wake immediately; WindowServer GFX stays light;
@@ -205,7 +215,8 @@ struct IdleDpmGovernor {
 	IdleDpmAction on_low_probe(uint64_t nowNs, bool hwBusy, uint32_t lightSubmits,
 	                           uint32_t *nextProbeMs, bool *resetWindow,
 	                           uint32_t gfxActivityPct = kIdleDpmUnknownActivityPct,
-	                           bool computeBusy = false) {
+	                           bool computeBusy = false,
+	                           uint32_t wsSubmits = 0u) {
 		if (nextProbeMs) *nextProbeMs = 0u;
 		if (resetWindow) *resetWindow = false;
 		if (!active() || currentState != kStateLow) {
@@ -215,7 +226,8 @@ struct IdleDpmGovernor {
 		}
 		const bool activityKnown = (gfxActivityPct <= 100u);
 		const bool activityHeavy = activityKnown && (gfxActivityPct > kIdleDpmLowActivityMaxPct);
-		const bool shouldBoost   = (inFlight > 0u) || computeBusy ||
+		const bool wsAnimActive  = (wsSubmits >= kIdleDpmWsAnimSubmits);
+		const bool shouldBoost   = (inFlight > 0u) || computeBusy || wsAnimActive ||
 		                           (activityKnown
 		                                ? activityHeavy
 		                                : (hwBusy || lightSubmits >= kIdleDpmBoostSubmits));
@@ -237,11 +249,13 @@ struct IdleDpmGovernor {
 
 	IdleDpmAction on_tick(uint64_t nowNs, bool hwBusy, uint32_t sampledSubmits = 0u,
 	                      uint32_t gfxActivityPct = kIdleDpmUnknownActivityPct,
-	                      bool computeBusy = false) {
+	                      bool computeBusy = false,
+	                      uint32_t wsSubmits = 0u) {
 		if (!active()) return IdleDpmAction::None;
 		const bool activityKnown = (gfxActivityPct <= 100u);
 		const bool activityHeavy = activityKnown && (gfxActivityPct > kIdleDpmLowActivityMaxPct);
-		const bool busyNow       = (inFlight > 0u) || computeBusy ||
+		const bool wsAnimActive  = (wsSubmits >= kIdleDpmWsAnimSubmits);
+		const bool busyNow       = (inFlight > 0u) || computeBusy || wsAnimActive ||
 		                           (activityKnown ? activityHeavy : hwBusy);
 		if (busyNow) {
 			if (nowNs > lastActiveNs) lastActiveNs = nowNs;

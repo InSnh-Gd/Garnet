@@ -388,6 +388,7 @@ void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
                         IdleDpmBusyFn kcqBusyFn = nullptr, void *kcqBusyCtx = nullptr);
 void smu_idle_dpm_stop(bool unclampGfxclk = true);
 void smu_idle_dpm_note_activity(bool canBlock, bool heavy = false);
+void smu_idle_dpm_note_activity(bool canBlock, bool heavy, bool wsSession);
 bool smu_idle_dpm_is_low();
 uint32_t smu_idle_dpm_cached_gfx_activity_pct();
 void smu_idle_dpm_kick_async(bool immediate);
@@ -409,8 +410,12 @@ void          compute_power_stop(bool detach);
 bool          compute_power_needs_immediate_tick();
 bool          compute_power_needs_poll();
 
-// Internal pending-reply helper shared with smu_v14_0_power.cpp.
+// Internal pending-reply and metrics-cache helpers shared with smu_v14_0_power.cpp.
 kern_return_t smu_drain_pending_reply_locked(const DeviceContext &dev);
 void         *smu_driver_table_cpu(const DeviceContext &dev, size_t *outSize);
+inline void   smu_invalidate_metrics_cache(const DeviceContext &dev) {
+    __atomic_store_n(&dev.smuMetricsIfVersion, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.smuDriverDramAddrMc, 0ull, __ATOMIC_RELEASE);
+}
 
 } // namespace amdgpu

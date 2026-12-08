@@ -343,6 +343,51 @@ static void test_nested_raii_error_unwind_and_nonblocking() {
           "non-blocking acquire fails closed when guard is faulted");
 }
 
+static void test_guard_needed_fast_bypass_predicate() {
+    using namespace rdna4gfxoff;
+
+    // Default opt-in-off, explicit kill-switch, and blocked states allow lock-free bypass
+    // whenever GC is awake, refcount is 0, and no sleep/wake/quarantine fence is active.
+    GuardState g;
+    g.configure(false, 0u, true);
+    check(!g.guard_needed(false, false, false),
+          "opt-in-off awake state with balanced refcount allows lock-free bypass");
+    check(g.guard_needed(true, false, false), "sleepPending disables lock-free bypass");
+    check(g.guard_needed(false, true, false), "wakeUnverified disables lock-free bypass");
+    check(g.guard_needed(false, false, true), "powerQuarantined disables lock-free bypass");
+
+    g.configure(true, 0u, true);
+    check(!g.guard_needed(false, false, false), "kill-switch awake state allows lock-free bypass");
+
+    // Non-zero disallow_count, faulted, pending_allow, or hw_disallowed==false force slow path.
+    g.disallow_count = 1u;
+    check(g.guard_needed(false, false, false), "active disallow_count disables bypass");
+    g.disallow_count = 0u;
+    g.pending_allow = true;
+    check(g.guard_needed(false, false, false), "pending_allow disables bypass");
+    g.pending_allow = false;
+    g.hw_disallowed = false;
+    check(g.guard_needed(false, false, false), "asleep GC (!hw_disallowed) disables bypass");
+    g.hw_disallowed = true;
+    g.faulted = true;
+    check(g.guard_needed(false, false, false), "faulted guard disables bypass");
+
+    // Armed GFXOFF requires full guarded path; 3-strike slow-Allow breaker restores bypass.
+    g.configure(true, 1u, false);
+    check(g.arm_while_awake(), "arm GFXOFF");
+    check(g.guard_needed(false, false, false), "armed GFXOFF requires full SmuSeq guard");
+    (void)g.request(false, true);
+    g.commit(g.request(true, true), true);
+    (void)g.note_allow_latency_us(600000ull);
+    (void)g.note_allow_latency_us(600000ull);
+    check(g.note_allow_latency_us(600000ull) == Action::SendDisallow, "3rd strike trips breaker");
+    check(g.guard_needed(false, false, false),
+          "breaker requires guard until DisallowGfxOff confirms GC is awake");
+    g.finish_disable(true);
+    check(!g.guard_needed(false, false, false),
+          "post-breaker awake state restores lock-free bypass");
+}
+
 static void test_production_pins(const std::string &srcRoot) {
     const std::string s1b = slurp(srcRoot + "/src/amd/native_s1b.cpp");
     const std::string vm  = slurp(srcRoot + "/src/amd/garnet_session_vm.cpp");
@@ -366,6 +411,7 @@ int main(int argc, char **argv) {
     test_unconfirmed_power_transition();
     test_slow_allow_circuit_breaker();
     test_nested_raii_error_unwind_and_nonblocking();
+    test_guard_needed_fast_bypass_predicate();
     if (argc >= 2) test_production_pins(argv[1]);
     std::printf("garnet_gfxoff_guard_test: %d/%d checks passed, %d failed\n", gRun - gFail, gRun, gFail);
     return gFail ? 1 : 0;

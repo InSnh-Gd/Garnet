@@ -99,6 +99,20 @@ struct GuardState {
         return "none";
     }
 
+    // True when ScopedGfxOffGuard must enter SmuSeq / gfx_off_ctrl. False only when
+    // GFXOFF is inactive, GC is guaranteed awake, refcount is balanced at 0, and no
+    // sleep/wake/quarantine fence is active.
+    bool guard_needed(bool sleepPending, bool wakeUnverified, bool powerQuarantined) const {
+        return (hw_enabled && !late_disabled) ||
+               !hw_disallowed ||
+               pending_allow ||
+               faulted ||
+               disallow_count != 0u ||
+               sleepPending ||
+               wakeUnverified ||
+               powerQuarantined;
+    }
+
     bool arm_while_awake() {
         if (!hw_disallowed || kill_switch || faulted || late_disabled) return false;
         hw_enabled = true;
