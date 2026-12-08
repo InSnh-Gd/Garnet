@@ -34,6 +34,9 @@
 #ifndef RDNA4N_SCANQ_DUAL_SAME_GEOM
 #define RDNA4N_SCANQ_DUAL_SAME_GEOM (1u << 9)
 #endif
+#ifndef RDNA4N_SCANQ_DUAL_ACTIVE
+#define RDNA4N_SCANQ_DUAL_ACTIVE (1u << 10)
+#endif
 #ifndef RDNA4N_SEL_SCAN_REGISTER
 #define RDNA4N_SEL_SCAN_REGISTER 11u
 #endif
@@ -58,6 +61,7 @@
 #define GARNET_HDR_PQ_LOCAL_SIZE_Y 8u
 
 #define GARNET_SCAN_MAX_CONSEC_REJECTS    3u
+#define GARNET_SCAN_IN_CB_REJECT_CAP      4u
 #define GARNET_SCAN_REACQUIRE_COOLDOWN_NS UINT64_C(250000000)
 #define GARNET_SCAN_L10R_UNLATCH_NS       UINT64_C(250000000)
 
@@ -89,7 +93,10 @@ typedef struct {
     uint8_t  last_present_ok;
     uint8_t  releasing;
     uint8_t  dual_same_geom;
-    uint8_t  reserved;
+    uint8_t  dual_active;
+    uint8_t  in_cb_reject_cnt;
+    uint8_t  reserved[3];
+    uint32_t in_cb_reject_sids[GARNET_SCAN_IN_CB_REJECT_CAP];
     uint64_t reacquire_after_ns;
 } garnet_scan_health_t;
 
@@ -631,6 +638,7 @@ static inline void garnet_scan_health_on_acquire(garnet_scan_health_t *h) {
     h->last_present_ok = 0u;
     h->releasing = 0u;
     h->dual_same_geom = 0u;
+    h->in_cb_reject_cnt = 0u;
     h->reacquire_after_ns = 0ull;
 }
 
@@ -638,6 +646,21 @@ static inline void garnet_scan_health_on_present_ok(garnet_scan_health_t *h) {
     if (!h) return;
     h->consec_rejects = 0u;
     h->last_present_ok = 1u;
+    h->in_cb_reject_cnt = 0u;
+}
+
+static inline void garnet_scan_health_set_dual_active(garnet_scan_health_t *h, int dual_active) {
+    if (!h) return;
+    h->dual_active = dual_active ? 1u : 0u;
+}
+
+/* Identifies secondary-display surfaces when dual-display is active with distinct geometry
+ * so Display 1 activity never poisons Display 0's consec_rejects or keepalive state. */
+static inline int garnet_scan_health_is_secondary_surface(const garnet_scan_health_t *h,
+                                                          uint32_t surf_w, uint32_t surf_h,
+                                                          uint32_t plane_w, uint32_t plane_h) {
+    if (!h || !h->dual_active || plane_w == 0u || plane_h == 0u) return 0;
+    return (surf_w != plane_w || surf_h != plane_h) ? 1 : 0;
 }
 
 /* Records a rejected frame while HUBP0 is acquired; returns 1 once the release threshold is reached. */
@@ -645,6 +668,35 @@ static inline int garnet_scan_health_note_reject(garnet_scan_health_t *h) {
     if (!h) return 0;
     if (h->consec_rejects < UINT32_MAX) h->consec_rejects++;
     return h->consec_rejects >= GARNET_SCAN_MAX_CONSEC_REJECTS ? 1 : 0;
+}
+
+/* Records a reject from record_in_cb and remembers sid so the matching retire-time
+ * try_present for the same frame does not double-count consec_rejects. */
+static inline int garnet_scan_health_note_in_cb_reject(garnet_scan_health_t *h, uint32_t sid) {
+    if (!h) return 0;
+    if (h->in_cb_reject_cnt < GARNET_SCAN_IN_CB_REJECT_CAP) {
+        h->in_cb_reject_sids[h->in_cb_reject_cnt++] = sid;
+    } else {
+        for (uint32_t i = 1u; i < GARNET_SCAN_IN_CB_REJECT_CAP; ++i)
+            h->in_cb_reject_sids[i - 1u] = h->in_cb_reject_sids[i];
+        h->in_cb_reject_sids[GARNET_SCAN_IN_CB_REJECT_CAP - 1u] = sid;
+    }
+    return garnet_scan_health_note_reject(h);
+}
+
+/* Consumes a matching pending in-CB reject for sid without double-counting; otherwise
+ * counts the retire-time try_present reject normally. */
+static inline int garnet_scan_health_note_try_present_reject(garnet_scan_health_t *h, uint32_t sid) {
+    if (!h) return 0;
+    for (uint32_t i = 0u; i < (uint32_t)h->in_cb_reject_cnt; ++i) {
+        if (h->in_cb_reject_sids[i] == sid) {
+            for (uint32_t j = i + 1u; j < (uint32_t)h->in_cb_reject_cnt; ++j)
+                h->in_cb_reject_sids[j - 1u] = h->in_cb_reject_sids[j];
+            h->in_cb_reject_cnt--;
+            return 0;
+        }
+    }
+    return garnet_scan_health_note_reject(h);
 }
 
 static inline void garnet_scan_health_begin_release(garnet_scan_health_t *h) {
@@ -658,6 +710,7 @@ static inline void garnet_scan_health_on_release(garnet_scan_health_t *h,
     h->consec_rejects = 0u;
     h->last_present_ok = 0u;
     h->releasing = 0u;
+    h->in_cb_reject_cnt = 0u;
     h->reacquire_after_ns = cooldown_ns ? (now_ns + cooldown_ns) : 0ull;
 }
 
@@ -668,6 +721,7 @@ static inline void garnet_scan_health_note_dual_same_geom(garnet_scan_health_t *
     h->consec_rejects = 0u;
     h->last_present_ok = 0u;
     h->releasing = 0u;
+    h->in_cb_reject_cnt = 0u;
     h->reacquire_after_ns = cooldown_ns ? (now_ns + cooldown_ns) : 0ull;
 }
 

@@ -703,8 +703,9 @@ static void test_scanout_health_state_machine(void) {
     garnet_scan_health_reset(&h);
     const uint64_t t0 = UINT64_C(1000000000);
 
-    CHECK("RDNA4N_SCANQ_DUAL_SAME_GEOM matches bit 9 contract",
-          RDNA4N_SCANQ_DUAL_SAME_GEOM == (1u << 9));
+    CHECK("RDNA4N_SCANQ_DUAL_SAME_GEOM and DUAL_ACTIVE match bits 9 and 10",
+          RDNA4N_SCANQ_DUAL_SAME_GEOM == (1u << 9) &&
+          RDNA4N_SCANQ_DUAL_ACTIVE == (1u << 10));
     CHECK("fresh health allows acquire and disallows keepalive before first present",
           garnet_scan_health_can_acquire(&h, t0) == 1 &&
           garnet_scan_health_allow_keepalive(&h) == 0);
@@ -772,6 +773,68 @@ static void test_scanout_health_state_machine(void) {
           garnet_scan_should_unlatch_l10r(t0 + GARNET_SCAN_L10R_UNLATCH_NS, t0, GARNET_SCAN_L10R_UNLATCH_NS) == 1 &&
           garnet_scan_should_unlatch_l10r(t0 - 1ull, t0, GARNET_SCAN_L10R_UNLATCH_NS) == 0 &&
           garnet_scan_should_unlatch_l10r(t0, 0ull, GARNET_SCAN_L10R_UNLATCH_NS) == 1);
+
+    /* Dual-display different-geometry isolation via RDNA4N_SCANQ_DUAL_ACTIVE:
+     * Display 1 surfaces never poison Display 0 consec_rejects or keepalive,
+     * while single-display or Display 0 same-geometry rejects still count. */
+    garnet_scan_health_reset(&h);
+    garnet_scan_health_on_acquire(&h);
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("single-display mismatch is not secondary",
+          garnet_scan_health_is_secondary_surface(&h, 2560u, 1440u, 3840u, 2160u) == 0);
+    garnet_scan_health_set_dual_active(&h, 1);
+    CHECK("dual_active classifies Display 1 geometry as secondary and Display 0 geometry as primary",
+          garnet_scan_health_is_secondary_surface(&h, 2560u, 1440u, 3840u, 2160u) == 1 &&
+          garnet_scan_health_is_secondary_surface(&h, 1920u, 1080u, 2560u, 1440u) == 1 &&
+          garnet_scan_health_is_secondary_surface(&h, 3840u, 2160u, 3840u, 2160u) == 0);
+    /* Repeated Display 1 frames leave Display 0 consec_rejects == 0 and keepalive active,
+     * while still requiring synchronous VS flush for Display 1. */
+    for (unsigned i = 0u; i < 6u; ++i) {
+        if (!garnet_scan_health_is_secondary_surface(&h, 2560u, 1440u, 3840u, 2160u)) {
+            (void)garnet_scan_health_note_in_cb_reject(&h, 500u + i);
+        }
+    }
+    CHECK("Display 1 activity preserves Display 0 keepalive and consec_rejects == 0 while flushing Display 1",
+          h.consec_rejects == 0u &&
+          garnet_scan_health_allow_keepalive(&h) == 1 &&
+          garnet_scan_surface_needs_vs_flush(1, &h, GARNET_SCAN_RAW_COPY, 0) == 1 &&
+          garnet_scan_surface_needs_vs_flush(1, &h, GARNET_SCAN_RAW_COPY, 1) == 0);
+    garnet_scan_health_on_release(&h, t0, GARNET_SCAN_REACQUIRE_COOLDOWN_NS);
+    garnet_scan_health_on_acquire(&h);
+    CHECK("dual_active topology flag survives release/acquire until updated from scanQuery",
+          h.dual_active == 1u);
+
+    /* record_in_cb -> try_present single-frame reject deduplication (sequential & pipelined). */
+    garnet_scan_health_reset(&h);
+    garnet_scan_health_on_acquire(&h);
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("sequential Frame 1 commit+retire counts once",
+          garnet_scan_health_note_in_cb_reject(&h, 101u) == 0 && h.consec_rejects == 1u &&
+          garnet_scan_health_note_try_present_reject(&h, 101u) == 0 && h.consec_rejects == 1u);
+    CHECK("sequential Frame 2 commit+retire counts once (does not release early)",
+          garnet_scan_health_note_in_cb_reject(&h, 102u) == 0 && h.consec_rejects == 2u &&
+          garnet_scan_health_note_try_present_reject(&h, 102u) == 0 && h.consec_rejects == 2u);
+    CHECK("sequential Frame 3 commit reaches exact threshold 3 and triggers release",
+          garnet_scan_health_note_in_cb_reject(&h, 103u) == 1 && h.consec_rejects == 3u);
+
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("on_present_ok clears consec_rejects and pending in_cb_reject_cnt",
+          h.consec_rejects == 0u && h.in_cb_reject_cnt == 0u);
+    CHECK("pipelined 2-CB swapchain (201, 202) retires do not double-count before Frame 3",
+          garnet_scan_health_note_in_cb_reject(&h, 201u) == 0 &&
+          garnet_scan_health_note_in_cb_reject(&h, 202u) == 0 &&
+          h.consec_rejects == 2u &&
+          garnet_scan_health_note_try_present_reject(&h, 201u) == 0 &&
+          garnet_scan_health_note_try_present_reject(&h, 202u) == 0 &&
+          h.consec_rejects == 2u &&
+          garnet_scan_health_note_in_cb_reject(&h, 203u) == 1 &&
+          h.consec_rejects == 3u);
+
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("direct try_present without record_in_cb counts 3 frames normally",
+          garnet_scan_health_note_try_present_reject(&h, 301u) == 0 && h.consec_rejects == 1u &&
+          garnet_scan_health_note_try_present_reject(&h, 302u) == 0 && h.consec_rejects == 2u &&
+          garnet_scan_health_note_try_present_reject(&h, 303u) == 1 && h.consec_rejects == 3u);
 }
 
 int main(void) {
