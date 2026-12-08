@@ -1491,6 +1491,165 @@ class BuildIdentityTests(unittest.TestCase):
             res = self.run_cli("verify-release-payload", str(payload))
             self.assertNotEqual(res.returncode, 0, f"{label} should have failed")
 
+    def test_anchor_signs_driver_bundle_standalone_dylibs_and_fx_dylib(self):
+        for name in ("leaf.key.pem", "leaf.cert.pem", "intermediate.cert.pem", "root.cert.pem"):
+            (self.root / name).touch()
+        sign_log = self.root / "ca-cov-log.txt"
+        signer = self.root / "signer-cov"
+        signer.write_text(
+            '#!/usr/bin/env bash\n'
+            'set -euo pipefail\n'
+            'if [[ $1 == sign ]]; then\n'
+            '    source=${@: -2:1}\n'
+            '    dest=${@: -1}\n'
+            f'    printf "%s\\n" "$(basename "$source")" >> "{sign_log}"\n'
+            '    if [[ -d $source ]]; then\n'
+            '        cp -R "$source" "$dest"\n'
+            '        mkdir -p "$dest/Contents/_CodeSignature"\n'
+            '        printf seal > "$dest/Contents/_CodeSignature/CodeResources"\n'
+            '        for exe in "$dest"/Contents/MacOS/*; do\n'
+            '            if [[ -f $exe && $exe != *.dylib ]]; then printf signed > "$exe"; fi\n'
+            '        done\n'
+            '    else\n'
+            '        printf signed > "$dest"\n'
+            '    fi\n'
+            'else\n'
+            '    [[ $1 == verify && -f $2 && $(cat "$2") == signed ]]\n'
+            'fi\n'
+        )
+        signer.chmod(0o755)
+        stub_bin = self.root / "stub-bin-cov"
+        stub_bin.mkdir(exist_ok=True)
+        codesign_stub = stub_bin / "codesign"
+        codesign_stub.write_text(
+            '#!/usr/bin/env bash\n'
+            'set -euo pipefail\n'
+            '[[ $1 == --verify && -s "${@: -1}/Contents/_CodeSignature/CodeResources" ]]\n'
+        )
+        codesign_stub.chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+            "RCODESIGN": str(signer),
+            "TMPDIR": str(self.root),
+        }
+
+        # 1. CoreAudio HAL .driver bundle
+        driver = self.root / "GarnetDisplayAudio.driver"
+        (driver / "Contents/MacOS").mkdir(parents=True)
+        (driver / "Contents/Resources").mkdir(parents=True)
+        (driver / "Contents/MacOS/GarnetDisplayAudio").write_bytes(b"candidate-audio")
+        res = subprocess.run(
+            ["bash", str(SCRIPT_DIR / "sign-with-anchor.sh"), str(self.root), str(driver)],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((driver / "Contents/MacOS/GarnetDisplayAudio").read_bytes(), b"signed")
+
+        # 2. Standalone dylibs (OpenCL / AFMF) and standalone tool (garnettest)
+        for fname in ("libgarnetopencl.dylib", "libgarnet_afmf_layer.dylib", "garnettest"):
+            target = self.root / fname
+            target.write_bytes(b"candidate")
+            res = subprocess.run(
+                ["bash", str(SCRIPT_DIR / "sign-with-anchor.sh"), str(self.root), str(target)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(target.read_bytes(), b"signed")
+
+        # 3. GarnetMetal.bundle with libgarnetvt, libgarnetfx, libvulkan_radeon, libgarnetxlate
+        metal = self.root / "GarnetMetal.bundle"
+        (metal / "Contents/MacOS").mkdir(parents=True)
+        (metal / "Contents/Resources").mkdir(parents=True)
+        (metal / "Contents/MacOS/GarnetMetal").write_bytes(b"candidate-metal")
+        (metal / "Contents/MacOS/libgarnetvt.dylib").write_bytes(b"candidate-vt")
+        (metal / "Contents/Resources/libvulkan_radeon.dylib").write_bytes(b"candidate-radv")
+        (metal / "Contents/Resources/libgarnetxlate.dylib").write_bytes(b"candidate-xlate")
+        (metal / "Contents/Resources/libgarnetfx.dylib").write_bytes(b"candidate-fx")
+        res = subprocess.run(
+            ["bash", str(SCRIPT_DIR / "sign-with-anchor.sh"), str(self.root), str(metal)],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for rel in (
+            "Contents/MacOS/GarnetMetal",
+            "Contents/MacOS/libgarnetvt.dylib",
+            "Contents/Resources/libvulkan_radeon.dylib",
+            "Contents/Resources/libgarnetxlate.dylib",
+            "Contents/Resources/libgarnetfx.dylib",
+        ):
+            self.assertEqual((metal / rel).read_bytes(), b"signed", f"{rel} not signed")
+
+        # 4. Symlinked dylib inside Contents/Resources must be rejected fail-closed.
+        sym_dylib = metal / "Contents/Resources/libevil.dylib"
+        sym_dylib.symlink_to(metal / "Contents/Resources/libgarnetfx.dylib")
+        bad_res = subprocess.run(
+            ["bash", str(SCRIPT_DIR / "sign-with-anchor.sh"), str(self.root), str(metal)],
+            env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(bad_res.returncode, 0)
+        sym_dylib.unlink()
+
+    def test_ca_signing_coverage_in_build_scripts(self):
+        build_all = (SCRIPT_DIR / "build-all.sh").read_text(encoding="utf-8")
+        build_dmg = (SCRIPT_DIR / "build-release-dmg.sh").read_text(encoding="utf-8")
+        build_tools = (SCRIPT_DIR / "build-native-tools.sh").read_text(encoding="utf-8")
+        app_makefile = (SCRIPT_DIR.parents[1] / "src" / "garnet-app" / "Makefile").read_text(encoding="utf-8")
+
+        # build-all.sh must sign and verify_ca_signed every shipped binary/bundle class.
+        for snippet in (
+            'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$bundle"',
+            'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/$name"',
+            'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/garnetctl"',
+            'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetDisplayAudio.driver"',
+            'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/opencl/libgarnetopencl.dylib"',
+            'sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$payload/optional/afmf/libgarnet_afmf_layer.dylib"',
+            'sign-with-anchor.sh" \\\n            "$GARNET_SIGN_CA_DIR" "$payload/optional/GarnetVADriver.bundle"',
+            'verify_ca_signed "$bundle"',
+            'verify_ca_signed "$payload/$name"',
+            'verify_ca_signed "$staged_media_ext"',
+            'verify_ca_signed "$payload/optional/GarnetVADriver.bundle"',
+            'verify_ca_signed "$gl_bin"',
+            'verify_ca_signed "$payload/garnetctl"',
+            'verify_ca_signed "$payload/optional/GarnetDisplayAudio.driver"',
+            'verify_ca_signed "$payload/optional/opencl/libgarnetopencl.dylib"',
+            'verify_ca_signed "$payload/optional/afmf/libgarnet_afmf_layer.dylib"',
+        ):
+            self.assertIn(snippet, build_all, f"build-all.sh missing CA coverage snippet: {snippet}")
+
+        # build-release-dmg.sh must audit Garnet.app, garnetctl, appex, and embedded Payload/.
+        for snippet in (
+            'verify_ca_signed_target "$APP_BUILD/Garnet.app"',
+            'verify_ca_signed_target "$APP_BUILD/Garnet.app/Contents/Resources/garnetctl"',
+            'verify_ca_signed_target "$EMBEDDED_APPEX"',
+            '$EMBEDDED_PAYLOAD/optional/GarnetDisplayAudio.driver',
+            '$EMBEDDED_PAYLOAD/optional/GarnetVADriver.bundle',
+            '$EMBEDDED_PAYLOAD/optional/opencl/libgarnetopencl.dylib',
+            '$EMBEDDED_PAYLOAD/optional/afmf/libgarnet_afmf_layer.dylib',
+            '$EMBEDDED_PAYLOAD/garnettest',
+            '$EMBEDDED_PAYLOAD/optional/gl',
+            'verify_ca_signed_target "$METAL_AUDIT/GarnetMetal.bundle"',
+        ):
+            self.assertIn(snippet, build_dmg, f"build-release-dmg.sh missing CA audit snippet: {snippet}")
+
+        # build-native-tools.sh must honor GARNET_SIGN_CA_DIR via sign-with-anchor.sh.
+        self.assertIn('sign-with-anchor.sh" "$GARNET_SIGN_CA_DIR" "$scratch/$name"', build_tools)
+        self.assertIn("Signature=adhoc", build_tools)
+
+        # src/garnet-app/Makefile must reject ad-hoc signatures on garnetctl, Garnet.app, and appex under CA mode.
+        self.assertIn("garnetctl remained ad-hoc signed despite GARNET_SIGN_CA_DIR", app_makefile)
+        self.assertIn("Garnet.app remained ad-hoc signed despite GARNET_SIGN_CA_DIR", app_makefile)
+        self.assertIn("Embedded GarnetVideoDecoder.appex remained ad-hoc signed despite GARNET_SIGN_CA_DIR", app_makefile)
+
+        # Run build-all.sh --label-self-check (exercises verify_ca_signed positive & negative mocks).
+        self_check = subprocess.run(
+            ["bash", str(SCRIPT_DIR / "build-all.sh"), "--label-self-check"],
+            env={**os.environ, "TMPDIR": str(self.root)},
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(self_check.returncode, 0, self_check.stderr + self_check.stdout)
+        self.assertIn("build-all ca-signing verification self-check passed", self_check.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

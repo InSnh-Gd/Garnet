@@ -56,9 +56,10 @@ sign_one() {
         fi
         local bin dylib sealed_dylib executable_found=0
         for bin in "$signed"/Contents/MacOS/*; do
-            [ -f "$bin" ] && [ "$bin" != "$signed/Contents/MacOS/libgarnetvt.dylib" ] || continue
+            [ -f "$bin" ] || continue
+            [[ "$bin" == *.dylib ]] && continue
             "$RCODESIGN" verify "$bin" >/dev/null || fail "rcodesign verify failed: $bin"
-            [[ "$bin" == *.dylib ]] || executable_found=1
+            executable_found=1
         done
         [ "$executable_found" = 1 ] || fail "Missing signed bundle executable: $item"
         while IFS= read -r -d '' dylib; do
@@ -75,22 +76,26 @@ sign_one() {
 
 bundle_dylibs() {
     local bundle=$1
-    local video_bridge="$bundle/Contents/MacOS/libgarnetvt.dylib"
-    if [ -f "$video_bridge" ]; then
-        printf '%s\0' "$video_bridge"
+    if [ -d "$bundle/Contents/MacOS" ]; then
+        LC_ALL=C find "$bundle/Contents/MacOS" -maxdepth 1 -type f -name '*.dylib' -print0
     fi
     if [ -d "$bundle/Contents/Resources" ]; then
-        find "$bundle/Contents/Resources" -maxdepth 2 -type f -name '*.dylib' -print0
+        LC_ALL=C find "$bundle/Contents/Resources" -maxdepth 2 -type f -name '*.dylib' -print0
+    fi
+    if [ -d "$bundle/Contents/Frameworks" ]; then
+        LC_ALL=C find "$bundle/Contents/Frameworks" -maxdepth 2 -type f -name '*.dylib' -print0
     fi
 }
 
 if [ -d "$target" ]; then
-    [ ! -L "$target/Contents" ] && [ ! -L "$target/Contents/MacOS" ] && [ ! -L "$target/Contents/Resources" ] \
+    [ ! -L "$target/Contents" ] && [ ! -L "$target/Contents/MacOS" ] \
+        && [ ! -L "$target/Contents/Resources" ] && [ ! -L "$target/Contents/Frameworks" ] \
         || fail 'Bundle signing directories must not be symlinks'
-    video_bridge="$target/Contents/MacOS/libgarnetvt.dylib"
-    if [ -e "$video_bridge" ] || [ -L "$video_bridge" ]; then
-        [ -f "$video_bridge" ] && [ ! -L "$video_bridge" ] || fail 'VideoToolbox bridge must be a regular file'
-    fi
+    for dylib_dir in "$target/Contents/MacOS" "$target/Contents/Resources" "$target/Contents/Frameworks"; do
+        [ -d "$dylib_dir" ] || continue
+        bad_links=$(find "$dylib_dir" -maxdepth 2 -type l -name '*.dylib' -print)
+        [ -z "$bad_links" ] || fail "Bundle dylib must be a regular file (symlink forbidden): $bad_links"
+    done
     while IFS= read -r -d '' dylib; do
         sign_one "$dylib"
     done < <(bundle_dylibs "$target")

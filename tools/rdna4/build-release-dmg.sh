@@ -132,11 +132,67 @@ make -C "$REPO_ROOT/src/garnet-app" clean all \
     RCODESIGN="${RCODESIGN:-rcodesign}" \
     BUILD="$APP_BUILD"
 
+verify_ca_signed_target() {
+    local target=$1 codesign_bin=${CODESIGN:-codesign} rcodesign_bin=${RCODESIGN:-rcodesign}
+    local info bin dylib dylib_dir executable_found=0
+    [ -e "$target" ] && [ ! -L "$target" ] \
+        || { echo "build-release-dmg: CA-signed target missing or symlink: $target" >&2; return 1; }
+    info=$("$codesign_bin" -dvv "$target" 2>&1) \
+        || { echo "build-release-dmg: codesign -dvv failed on $target" >&2; return 1; }
+    if printf '%s\n' "$info" | grep -q 'Signature=adhoc'; then
+        echo "build-release-dmg: $target remained ad-hoc signed despite GARNET_SIGN_CA_DIR" >&2
+        return 1
+    fi
+    if ! printf '%s\n' "$info" | grep -q '^Authority='; then
+        echo "build-release-dmg: $target missing CA Authority= chain" >&2
+        return 1
+    fi
+    if [ -d "$target" ]; then
+        for bin in "$target"/Contents/MacOS/*; do
+            [ -f "$bin" ] && [ ! -L "$bin" ] || continue
+            "$rcodesign_bin" verify "$bin" >/dev/null \
+                || { echo "build-release-dmg: rcodesign verify failed on $bin" >&2; return 1; }
+            if [[ "$bin" == *.dylib ]]; then
+                info=$("$codesign_bin" -dvv "$bin" 2>&1) \
+                    || { echo "build-release-dmg: codesign -dvv failed on $bin" >&2; return 1; }
+                if printf '%s\n' "$info" | grep -q 'Signature=adhoc'; then
+                    echo "build-release-dmg: $bin remained ad-hoc signed despite GARNET_SIGN_CA_DIR" >&2
+                    return 1
+                fi
+                printf '%s\n' "$info" | grep -q '^Authority=' \
+                    || { echo "build-release-dmg: $bin missing CA Authority= chain" >&2; return 1; }
+            else
+                executable_found=1
+            fi
+        done
+        [ "$executable_found" = 1 ] \
+            || { echo "build-release-dmg: CA-signed bundle missing executable: $target" >&2; return 1; }
+        for dylib_dir in "$target/Contents/Resources" "$target/Contents/Frameworks"; do
+            [ -d "$dylib_dir" ] || continue
+            while IFS= read -r -d '' dylib; do
+                "$rcodesign_bin" verify "$dylib" >/dev/null \
+                    || { echo "build-release-dmg: rcodesign verify failed on $dylib" >&2; return 1; }
+                info=$("$codesign_bin" -dvv "$dylib" 2>&1) \
+                    || { echo "build-release-dmg: codesign -dvv failed on $dylib" >&2; return 1; }
+                if printf '%s\n' "$info" | grep -q 'Signature=adhoc'; then
+                    echo "build-release-dmg: $dylib remained ad-hoc signed despite GARNET_SIGN_CA_DIR" >&2
+                    return 1
+                fi
+                printf '%s\n' "$info" | grep -q '^Authority=' \
+                    || { echo "build-release-dmg: $dylib missing CA Authority= chain" >&2; return 1; }
+            done < <(LC_ALL=C find "$dylib_dir" -maxdepth 2 -type f -name '*.dylib' -print0)
+        done
+    else
+        "$rcodesign_bin" verify "$target" >/dev/null \
+            || { echo "build-release-dmg: rcodesign verify failed on $target" >&2; return 1; }
+    fi
+}
+
 codesign --verify --deep --strict "$APP_BUILD/Garnet.app"
 codesign --verify --strict "$APP_BUILD/Garnet.app/Contents/Resources/garnetctl"
 if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
-    "${RCODESIGN:-rcodesign}" verify "$APP_BUILD/Garnet.app/Contents/MacOS/Garnet" >/dev/null
-    "${RCODESIGN:-rcodesign}" verify "$APP_BUILD/Garnet.app/Contents/Resources/garnetctl" >/dev/null
+    verify_ca_signed_target "$APP_BUILD/Garnet.app"
+    verify_ca_signed_target "$APP_BUILD/Garnet.app/Contents/Resources/garnetctl"
 fi
 if [ -n "$MEDIA_EXT_SRC" ]; then
     EMBEDDED_APPEX="$APP_BUILD/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex"
@@ -149,14 +205,41 @@ if [ -n "$MEDIA_EXT_SRC" ]; then
     printf '%s\n' "$APPEX_ENT" | grep -q 'com.apple.developer.mediaextension.videodecoder' \
         || { echo "build-release-dmg: embedded GarnetVideoDecoder.appex missing com.apple.developer.mediaextension.videodecoder entitlement" >&2; exit 1; }
     if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
-        "${RCODESIGN:-rcodesign}" verify "$EMBEDDED_APPEX/Contents/MacOS/GarnetVideoDec" >/dev/null
-        if [ -f "$EMBEDDED_APPEX/Contents/Resources/libvulkan_radeon.dylib" ]; then
-            "${RCODESIGN:-rcodesign}" verify "$EMBEDDED_APPEX/Contents/Resources/libvulkan_radeon.dylib" >/dev/null
-        fi
-        if codesign -dvv "$EMBEDDED_APPEX" 2>&1 | grep -q 'Signature=adhoc'; then
-            echo "build-release-dmg: embedded GarnetVideoDecoder.appex remained ad-hoc signed despite GARNET_SIGN_CA_DIR" >&2
-            exit 1
-        fi
+        verify_ca_signed_target "$EMBEDDED_APPEX"
+    fi
+fi
+if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+    EMBEDDED_PAYLOAD="$APP_BUILD/Garnet.app/Contents/Resources/Payload"
+    for shipped_bin in \
+        "$EMBEDDED_PAYLOAD/garnetctl" \
+        "$EMBEDDED_PAYLOAD/native-bundle-check" \
+        "$EMBEDDED_PAYLOAD/mtlprobe-direct" \
+        "$EMBEDDED_PAYLOAD/garnettest" \
+        "$EMBEDDED_PAYLOAD/coreml-check" \
+        "$EMBEDDED_PAYLOAD/optional/opencl/libgarnetopencl.dylib" \
+        "$EMBEDDED_PAYLOAD/optional/afmf/libgarnet_afmf_layer.dylib" \
+        "$EMBEDDED_PAYLOAD/optional/vulkan/libvulkan.1.dylib" \
+        "$EMBEDDED_PAYLOAD/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib" \
+        "$EMBEDDED_PAYLOAD/optional/gl/garnet-gl-test"; do
+        [ -f "$shipped_bin" ] && [ ! -L "$shipped_bin" ] || continue
+        verify_ca_signed_target "$shipped_bin"
+    done
+    if [ -d "$EMBEDDED_PAYLOAD/optional/gl" ]; then
+        while IFS= read -r -d '' gl_dylib; do
+            verify_ca_signed_target "$gl_dylib"
+        done < <(LC_ALL=C find "$EMBEDDED_PAYLOAD/optional/gl" -maxdepth 1 -type f -name '*.dylib' -print0)
+    fi
+    for shipped_bundle in \
+        "$EMBEDDED_PAYLOAD/optional/GarnetDisplayAudio.driver" \
+        "$EMBEDDED_PAYLOAD/optional/GarnetVADriver.bundle"; do
+        [ -d "$shipped_bundle" ] && [ ! -L "$shipped_bundle" ] || continue
+        verify_ca_signed_target "$shipped_bundle"
+    done
+    if [ -f "$EMBEDDED_PAYLOAD/GarnetMetal.bundle.tar" ]; then
+        METAL_AUDIT="$STAGE/ca-audit-metal"
+        mkdir -p "$METAL_AUDIT"
+        tar -xf "$EMBEDDED_PAYLOAD/GarnetMetal.bundle.tar" -C "$METAL_AUDIT"
+        verify_ca_signed_target "$METAL_AUDIT/GarnetMetal.bundle"
     fi
 fi
 (cd "$APP_BUILD/Garnet.app/Contents/Resources/Payload" && shasum -a 256 -c SHA256SUMS >/dev/null) \

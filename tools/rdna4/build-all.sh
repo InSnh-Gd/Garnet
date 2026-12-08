@@ -147,6 +147,54 @@ verify_media_ext_entitlements() {
     printf '%s\n' "$ent" | grep -q 'com.apple.developer.mediaextension.videodecoder' \
         || fail "GarnetVideoDecoder.appex missing com.apple.developer.mediaextension.videodecoder entitlement: $appex_dir"
 }
+verify_ca_signed() {
+    local target=$1 codesign_bin=${CODESIGN:-codesign} rcodesign_bin=${RCODESIGN:-rcodesign}
+    local info bin dylib dylib_dir executable_found=0
+    [ -e "$target" ] && [ ! -L "$target" ] || fail "CA-signed target missing or symlink: $target"
+    info=$("$codesign_bin" -dvv "$target" 2>&1) \
+        || fail "codesign -dvv failed on CA-signed target: $target"
+    if printf '%s\n' "$info" | grep -q 'Signature=adhoc'; then
+        fail "Target remained ad-hoc signed despite GARNET_SIGN_CA_DIR: $target"
+    fi
+    printf '%s\n' "$info" | grep -q '^Authority=' \
+        || fail "Target missing CA Authority= chain: $target"
+    if [ -d "$target" ]; then
+        for bin in "$target"/Contents/MacOS/*; do
+            [ -f "$bin" ] && [ ! -L "$bin" ] || continue
+            "$rcodesign_bin" verify "$bin" >/dev/null \
+                || fail "rcodesign verify failed on bundle binary: $bin"
+            if [[ "$bin" == *.dylib ]]; then
+                info=$("$codesign_bin" -dvv "$bin" 2>&1) \
+                    || fail "codesign -dvv failed on bundle dylib: $bin"
+                if printf '%s\n' "$info" | grep -q 'Signature=adhoc'; then
+                    fail "Bundle dylib remained ad-hoc signed despite GARNET_SIGN_CA_DIR: $bin"
+                fi
+                printf '%s\n' "$info" | grep -q '^Authority=' \
+                    || fail "Bundle dylib missing CA Authority= chain: $bin"
+            else
+                executable_found=1
+            fi
+        done
+        [ "$executable_found" = 1 ] || fail "CA-signed bundle missing executable: $target"
+        for dylib_dir in "$target/Contents/Resources" "$target/Contents/Frameworks"; do
+            [ -d "$dylib_dir" ] || continue
+            while IFS= read -r -d '' dylib; do
+                "$rcodesign_bin" verify "$dylib" >/dev/null \
+                    || fail "rcodesign verify failed on bundle dylib: $dylib"
+                info=$("$codesign_bin" -dvv "$dylib" 2>&1) \
+                    || fail "codesign -dvv failed on bundle dylib: $dylib"
+                if printf '%s\n' "$info" | grep -q 'Signature=adhoc'; then
+                    fail "Bundle dylib remained ad-hoc signed despite GARNET_SIGN_CA_DIR: $dylib"
+                fi
+                printf '%s\n' "$info" | grep -q '^Authority=' \
+                    || fail "Bundle dylib missing CA Authority= chain: $dylib"
+            done < <(LC_ALL=C find "$dylib_dir" -maxdepth 2 -type f -name '*.dylib' -print0)
+        done
+    else
+        "$rcodesign_bin" verify "$target" >/dev/null \
+            || fail "rcodesign verify failed on CA-signed binary: $target"
+    fi
+}
 verify_va_gva_bundle_layout() {
     local bundle_dir=$1 dup links
     [ -d "$bundle_dir" ] && [ ! -L "$bundle_dir" ] \
@@ -582,6 +630,54 @@ EOF
         fail 'resolve_opt_lto_passthrough accepted invalid mode'
     fi
     printf 'build-all opt/pgo passthrough self-check passed\n'
+    mkdir -p "$work/ca-ok.bundle/Contents/MacOS" "$work/ca-ok.bundle/Contents/Resources"
+    printf 'ca\n' > "$work/ca-ok.bundle/Contents/MacOS/GarnetMetal"
+    printf 'ca\n' > "$work/ca-ok.bundle/Contents/MacOS/libgarnetvt.dylib"
+    printf 'ca\n' > "$work/ca-ok.bundle/Contents/Resources/libvulkan_radeon.dylib"
+    printf 'ca\n' > "$work/ca-ok.bundle/Contents/Resources/libgarnetfx.dylib"
+    printf 'ca\n' > "$work/ca-tool"
+    cat > "$work/mock-ca-codesign" <<'EOF'
+#!/bin/sh
+target=$2
+if [ -d "$target" ]; then
+    target_tag=$(basename "$target")
+else
+    target_tag=$(basename "$target")
+fi
+if [ "$target_tag" = "${MOCK_ADHOC_TARGET:-}" ]; then
+    printf 'Signature=adhoc\n' >&2
+    exit 0
+fi
+if [ "$target_tag" = "${MOCK_NO_AUTH_TARGET:-}" ]; then
+    printf 'Format=Mach-O thin (x86_64)\n' >&2
+    exit 0
+fi
+printf 'Authority=Garnet Local Code Signing\n' >&2
+EOF
+    cat > "$work/mock-ca-rcodesign" <<'EOF'
+#!/bin/sh
+[ "$1" = verify ] && [ -f "$2" ] && [ "$(basename "$2")" != "${MOCK_BAD_VERIFY:-}" ]
+EOF
+    chmod 755 "$work/mock-ca-codesign" "$work/mock-ca-rcodesign"
+    CODESIGN="$work/mock-ca-codesign" RCODESIGN="$work/mock-ca-rcodesign" verify_ca_signed "$work/ca-tool"
+    CODESIGN="$work/mock-ca-codesign" RCODESIGN="$work/mock-ca-rcodesign" verify_ca_signed "$work/ca-ok.bundle"
+    if (CODESIGN="$work/mock-ca-codesign" RCODESIGN="$work/mock-ca-rcodesign" MOCK_ADHOC_TARGET="ca-tool" \
+        verify_ca_signed "$work/ca-tool") >/dev/null 2>&1; then
+        fail 'verify_ca_signed accepted ad-hoc standalone binary'
+    fi
+    if (CODESIGN="$work/mock-ca-codesign" RCODESIGN="$work/mock-ca-rcodesign" MOCK_ADHOC_TARGET="libgarnetfx.dylib" \
+        verify_ca_signed "$work/ca-ok.bundle") >/dev/null 2>&1; then
+        fail 'verify_ca_signed accepted ad-hoc inner bundle dylib'
+    fi
+    if (CODESIGN="$work/mock-ca-codesign" RCODESIGN="$work/mock-ca-rcodesign" MOCK_NO_AUTH_TARGET="ca-tool" \
+        verify_ca_signed "$work/ca-tool") >/dev/null 2>&1; then
+        fail 'verify_ca_signed accepted binary missing Authority='
+    fi
+    if (CODESIGN="$work/mock-ca-codesign" RCODESIGN="$work/mock-ca-rcodesign" MOCK_BAD_VERIFY="libgarnetvt.dylib" \
+        verify_ca_signed "$work/ca-ok.bundle") >/dev/null 2>&1; then
+        fail 'verify_ca_signed accepted bundle dylib failing rcodesign verify'
+    fi
+    printf 'build-all ca-signing verification self-check passed\n'
     printf 'build-all label self-check passed\n'
     exit 0
 fi
@@ -907,8 +1003,10 @@ if [ "$GARNET_BUILD_VA_GVA" = 1 ]; then
     gva_vk_include=$(resolve_vk_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}") \
         || fail 'GARNET_BUILD_VA_GVA=1 requires GARNET_MESA_SRC or a Vulkan include directory in RDNA4_VK_INC'
     # Omit RADV_LIB so GarnetVADriver.bundle loads the shared GarnetMetal.bundle copy.
+    va_make_sign=1
+    [ -z "${GARNET_SIGN_CA_DIR:-}" ] || va_make_sign=0
     make -C "$repo/src/garnet-va-gva" all "BUILD=$work/va-gva" \
-        "VK_INCLUDE=$gva_vk_include" "RADV_LIB=" >&2
+        "VK_INCLUDE=$gva_vk_include" "RADV_LIB=" "SIGN=$va_make_sign" >&2
     va_gva_bundle="$work/va-gva/GarnetVADriver.bundle"
     verify_va_gva_bundle_layout "$va_gva_bundle"
 fi
@@ -939,7 +1037,8 @@ if [ -n "${GARNET_GARNETCTL_BIN:-}" ]; then
     require_file GARNET_GARNETCTL_BIN "$GARNET_GARNETCTL_BIN"
     garnetctl_bin=$(absolute_file "$GARNET_GARNETCTL_BIN")
 elif [ "$GARNET_BUILD_GARNETCTL" = 1 ]; then
-    make -C "$repo/src/garnet-app" cli "BUILD=$work/garnet-app" "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" >&2
+    make -C "$repo/src/garnet-app" cli "BUILD=$work/garnet-app" \
+        "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" "RCODESIGN=${RCODESIGN:-rcodesign}" >&2
     garnetctl_bin="$work/garnet-app/garnetctl"
 fi
 display_audio_driver=
@@ -947,7 +1046,8 @@ if [ -n "${GARNET_DISPLAY_AUDIO_DRIVER:-}" ]; then
     require_dir GARNET_DISPLAY_AUDIO_DRIVER "$GARNET_DISPLAY_AUDIO_DRIVER"
     display_audio_driver=$(cd "$GARNET_DISPLAY_AUDIO_DRIVER" && pwd -P)
 elif [ "$GARNET_BUILD_DISPLAY_AUDIO" = 1 ]; then
-    make -C "$repo/src/garnet-display-audio" bundle "BUILD=$work/display-audio" "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" >&2
+    RCODESIGN="${RCODESIGN:-rcodesign}" make -C "$repo/src/garnet-display-audio" bundle "BUILD=$work/display-audio" \
+        "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" >&2
     display_audio_driver="$work/display-audio/GarnetDisplayAudio.driver"
 fi
 opencl_lib=
@@ -959,7 +1059,8 @@ if [ -n "${GARNET_OPENCL_LIB:-}" ]; then
 elif [ "$GARNET_BUILD_OPENCL" = 1 ]; then
     ocl_vk_include=$(resolve_vk_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}") \
         || fail 'GARNET_BUILD_OPENCL=1 requires GARNET_MESA_SRC or a Vulkan include directory in RDNA4_VK_INC'
-    make -C "$repo/src/garnet-opencl" lib "BUILD=$work/opencl" "VK_INCLUDE=$ocl_vk_include" "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" >&2
+    RCODESIGN="${RCODESIGN:-rcodesign}" make -C "$repo/src/garnet-opencl" lib "BUILD=$work/opencl" \
+        "VK_INCLUDE=$ocl_vk_include" "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" >&2
     opencl_lib="$work/opencl/libgarnetopencl.dylib"
     opencl_icd="$work/opencl/garnet.icd"
 fi
@@ -974,7 +1075,7 @@ if [ -n "${GARNET_AFMF_LIB:-}" ]; then
 elif [ "$GARNET_BUILD_AFMF" = 1 ]; then
     afmf_vk_include=$(resolve_vk_layer_include_dir "${GARNET_MESA_SRC:-}" "${vk_flags[@]}") \
         || fail 'GARNET_BUILD_AFMF=1 requires GARNET_MESA_SRC or a Vulkan include directory containing vulkan/vk_layer.h in RDNA4_VK_INC'
-    make -C "$repo/src/garnet-afmf" all "BUILD=$work/afmf" \
+    RCODESIGN="${RCODESIGN:-rcodesign}" make -C "$repo/src/garnet-afmf" all "BUILD=$work/afmf" \
         "VK_INCLUDE=$afmf_vk_include" \
         "STAGE_LIB_PATH=/usr/local/lib/libgarnet_afmf_layer.dylib" \
         "GARNET_SIGN_CA_DIR=${GARNET_SIGN_CA_DIR:-}" >&2
@@ -1318,24 +1419,34 @@ if [ "$recover_efi_staged" = 1 ]; then
     record_input OUTPUT_RECOVER_EFI "$payload/optional/GarnetRecover.efi"
 fi
 codesign --verify --deep --strict "$bundle"
+if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+    verify_ca_signed "$bundle"
+    for name in "${tools[@]}"; do
+        verify_ca_signed "$payload/$name"
+    done
+    for vk_dylib in \
+        "$payload/optional/vulkan/libvulkan.1.dylib" \
+        "$payload/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib"; do
+        if [ -f "$vk_dylib" ] && [ ! -L "$vk_dylib" ]; then
+            verify_ca_signed "$vk_dylib"
+        fi
+    done
+fi
 if [ -n "$staged_media_ext" ]; then
     codesign --verify --deep --strict "$staged_media_ext"
     verify_media_ext_bundle_layout "$staged_media_ext"
     verify_media_ext_entitlements "$staged_media_ext"
     if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
-        "${RCODESIGN:-rcodesign}" verify "$staged_media_ext/Contents/MacOS/GarnetVideoDec" >/dev/null \
-            || fail 'rcodesign verify failed on GarnetVideoDecoder.appex executable'
-        "${RCODESIGN:-rcodesign}" verify "$staged_media_ext/Contents/Resources/libvulkan_radeon.dylib" >/dev/null \
-            || fail 'rcodesign verify failed on GarnetVideoDecoder.appex RADV dylib'
-        if codesign -dvv "$staged_media_ext" 2>&1 | grep -q 'Signature=adhoc'; then
-            fail 'GarnetVideoDecoder.appex remained ad-hoc signed despite GARNET_SIGN_CA_DIR'
-        fi
+        verify_ca_signed "$staged_media_ext"
     fi
 fi
 if [ -n "$va_gva_bundle" ]; then
     ensure_signed "$payload/optional/GarnetVADriver.bundle" \
         || fail 'Cannot sign payload bundle: GarnetVADriver.bundle'
     codesign --verify --deep --strict "$payload/optional/GarnetVADriver.bundle"
+    if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        verify_ca_signed "$payload/optional/GarnetVADriver.bundle"
+    fi
     verify_va_gva_bundle_layout "$payload/optional/GarnetVADriver.bundle"
     python3 "$helper" vadriver "$payload/optional/GarnetVADriver.bundle" \
         > "$work/payload-vadriver-identity.txt" \
@@ -1350,11 +1461,17 @@ if [ -n "$zink_gl_dir" ]; then
         "$payload/optional/gl/libglfw.3.dylib"; do
         ensure_signed "$gl_bin" || fail "Cannot sign payload OpenGL library: $gl_bin"
         codesign --verify --strict "$gl_bin"
+        if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+            verify_ca_signed "$gl_bin"
+        fi
     done
     if [ -f "$payload/optional/gl/garnet-gl-test" ]; then
         ensure_signed "$payload/optional/gl/garnet-gl-test" \
             || fail 'Cannot sign payload OpenGL self-test: garnet-gl-test'
         codesign --verify --strict "$payload/optional/gl/garnet-gl-test"
+        if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+            verify_ca_signed "$payload/optional/gl/garnet-gl-test"
+        fi
     fi
     verify_zink_gl_payload_layout "$payload/optional/gl" "$([ -n "$wine_wgl_zink_dir" ] && printf 1 || printf 0)"
     record_input OUTPUT_OPENGL_ZINK_DIR "$payload/optional/gl"
@@ -1368,18 +1485,27 @@ fi
 if [ -n "$garnetctl_bin" ]; then
     ensure_signed "$payload/garnetctl" || fail 'Cannot sign payload garnetctl'
     codesign --verify --strict "$payload/garnetctl"
+    if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        verify_ca_signed "$payload/garnetctl"
+    fi
     record_input OUTPUT_GARNETCTL "$payload/garnetctl"
 fi
 if [ -n "$display_audio_driver" ]; then
     ensure_signed "$payload/optional/GarnetDisplayAudio.driver" \
         || fail 'Cannot sign payload GarnetDisplayAudio.driver'
     codesign --verify --deep --strict "$payload/optional/GarnetDisplayAudio.driver"
+    if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        verify_ca_signed "$payload/optional/GarnetDisplayAudio.driver"
+    fi
     record_input OUTPUT_DISPLAY_AUDIO_DRIVER "$payload/optional/GarnetDisplayAudio.driver"
 fi
 if [ -n "$opencl_lib" ]; then
     ensure_signed "$payload/optional/opencl/libgarnetopencl.dylib" \
         || fail 'Cannot sign payload libgarnetopencl.dylib'
     codesign --verify --strict "$payload/optional/opencl/libgarnetopencl.dylib"
+    if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        verify_ca_signed "$payload/optional/opencl/libgarnetopencl.dylib"
+    fi
     record_input OUTPUT_OPENCL_LIB "$payload/optional/opencl/libgarnetopencl.dylib"
 fi
 if [ -n "$afmf_lib" ]; then
@@ -1387,6 +1513,9 @@ if [ -n "$afmf_lib" ]; then
     ensure_signed "$payload/optional/afmf/libgarnet_afmf_layer.dylib" \
         || fail 'Cannot sign payload libgarnet_afmf_layer.dylib'
     codesign --verify --strict "$payload/optional/afmf/libgarnet_afmf_layer.dylib"
+    if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        verify_ca_signed "$payload/optional/afmf/libgarnet_afmf_layer.dylib"
+    fi
     record_input OUTPUT_AFMF_LIB "$payload/optional/afmf/libgarnet_afmf_layer.dylib"
 fi
 

@@ -36,7 +36,11 @@ $(CLI_BIN): $(CORE_SRCS) $(CLI_SRCS) | $(BUILD)
 	strip -x $@
 	xattr -cr $@ 2>/dev/null || true
 	if [ -n "$(GARNET_SIGN_CA_DIR)" ]; then \
-		bash ../../tools/rdna4/sign-with-anchor.sh "$(GARNET_SIGN_CA_DIR)" $@; \
+		RCODESIGN="$(RCODESIGN)" bash ../../tools/rdna4/sign-with-anchor.sh "$(GARNET_SIGN_CA_DIR)" $@; \
+		if codesign -dvv $@ 2>&1 | grep -q 'Signature=adhoc'; then \
+			echo "garnetctl remained ad-hoc signed despite GARNET_SIGN_CA_DIR" >&2; \
+			exit 1; \
+		fi; \
 	else \
 		codesign --force --sign "$(SIGN_IDENTITY)" $@; \
 	fi
@@ -86,7 +90,7 @@ $(APP_BUNDLE): $(CORE_SRCS) $(APP_SRCS) $(CLI_BIN) Resources/Info.plist | $(BUIL
 		if [ -d "$(APP_BUNDLE)/Contents/PlugIns/GarnetVideoDecoder.appex" ]; then \
 			if ! codesign --verify --deep --strict "$(APP_BUNDLE)/Contents/PlugIns/GarnetVideoDecoder.appex" >/dev/null 2>&1 \
 				|| codesign -dvv "$(APP_BUNDLE)/Contents/PlugIns/GarnetVideoDecoder.appex" 2>&1 | grep -q 'Signature=adhoc'; then \
-				bash ../../tools/rdna4/sign-with-anchor.sh \
+				RCODESIGN="$(RCODESIGN)" bash ../../tools/rdna4/sign-with-anchor.sh \
 					--entitlements ../garnet-media-ext/GarnetVideoDecoder.entitlements \
 					"$(GARNET_SIGN_CA_DIR)" "$(APP_BUNDLE)/Contents/PlugIns/GarnetVideoDecoder.appex"; \
 			fi; \
@@ -111,6 +115,14 @@ $(APP_BUNDLE): $(CORE_SRCS) $(APP_SRCS) $(CLI_BIN) Resources/Info.plist | $(BUIL
 		fi; \
 		rm -rf "$(APP_BUNDLE)"; \
 		mv "$$tmp/Garnet.app" "$(APP_BUNDLE)"; \
+		if codesign -dvv "$(APP_BUNDLE)" 2>&1 | grep -q 'Signature=adhoc'; then \
+			echo "Garnet.app remained ad-hoc signed despite GARNET_SIGN_CA_DIR" >&2; \
+			exit 1; \
+		fi; \
+		if codesign -dvv "$(APP_BUNDLE)/Contents/Resources/garnetctl" 2>&1 | grep -q 'Signature=adhoc'; then \
+			echo "Embedded garnetctl remained ad-hoc signed despite GARNET_SIGN_CA_DIR" >&2; \
+			exit 1; \
+		fi; \
 	else \
 		codesign --force --sign "$(SIGN_IDENTITY)" "$(APP_BUNDLE)"; \
 	fi
