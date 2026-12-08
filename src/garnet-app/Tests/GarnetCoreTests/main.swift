@@ -3470,10 +3470,74 @@ struct GarnetCoreTestsRunner {
         diagMock.garnetDriverIoreg = "\"ReBAR,BAR0,CurrentMB\" = 256"
         let olderKextRep = DiagnosticsManager.collectStatus(env: diagEnv)
         check("collectStatus leaves S3/RunPM/PAT/Thermal nil on older kexts without failing",
-              olderKextRep.s3Status == nil
+              olderKextRep.s3OptIn == nil
+              && olderKextRep.s3State == nil
+              && olderKextRep.s3Status == nil
               && olderKextRep.runPmStatus == nil
               && olderKextRep.patStatus == nil
-              && olderKextRep.thermalStatus == nil)
+              && olderKextRep.thermalStatus == nil
+              && !olderKextRep.s3Telemetry.isAvailable
+              && !olderKextRep.runPmTelemetry.isAvailable)
+
+        // 13b. Structured Garnet,S3OptIn / Garnet,S3State / Garnet,S3Status / Garnet,RunPmStatus parsing
+        diagMock.garnetDriverIoreg = """
+            "ReBAR,BAR0,CurrentMB" = 16384
+            "Garnet,S3OptIn" = Yes
+            "Garnet,S3State" = "running"
+            "Garnet,S3Status" = "ok"
+            "Garnet,RunPmStatus" = "armed:mode=bamaco,caps=0x3,enters=4,wakes=4,audio=1,audio_d3=1"
+            """
+        let s3ActiveRep = DiagnosticsManager.collectStatus(env: diagEnv)
+        check("collectStatus parses structured S3OptIn/S3State/S3Status and RunPmStatus (armed BAMACO)",
+              s3ActiveRep.s3OptIn == true
+              && s3ActiveRep.s3State == "running"
+              && s3ActiveRep.s3Status == "ok"
+              && s3ActiveRep.s3Telemetry.isAvailable
+              && s3ActiveRep.s3Telemetry.badge == "Active"
+              && s3ActiveRep.s3Telemetry.summary == "state=running | ok"
+              && !s3ActiveRep.s3Telemetry.isQuarantined
+              && s3ActiveRep.runPmTelemetry.isAvailable
+              && s3ActiveRep.runPmTelemetry.detail == "armed"
+              && s3ActiveRep.runPmTelemetry.mode == "bamaco"
+              && s3ActiveRep.runPmTelemetry.caps == "0x3"
+              && s3ActiveRep.runPmTelemetry.enters == 4
+              && s3ActiveRep.runPmTelemetry.wakes == 4
+              && s3ActiveRep.runPmTelemetry.audioPresent == true
+              && s3ActiveRep.runPmTelemetry.audioInD3 == true
+              && s3ActiveRep.runPmTelemetry.badge == "Active"
+              && s3ActiveRep.runPmTelemetry.summary == "armed, mode=bamaco, cycles=4/4, audio=D3, caps=0x3")
+
+        diagMock.garnetDriverIoreg = """
+            "Garnet,S3OptIn" = Yes
+            "Garnet,S3State" = "wake-quarantined"
+            "Garnet,S3Status" = "quarantined-hw-resume"
+            "Garnet,RunPmStatus" = "quarantined:hw-resume-failed:mode=baco,caps=0x1,enters=1,wakes=0,audio=1,audio_d3=0"
+            """
+        let s3QuarRep = DiagnosticsManager.collectStatus(env: diagEnv)
+        check("collectStatus classifies quarantined S3State and colon-prefixed quarantined RunPmStatus",
+              s3QuarRep.s3State == "wake-quarantined"
+              && s3QuarRep.s3Telemetry.isQuarantined
+              && s3QuarRep.s3Telemetry.badge == "Quarantined"
+              && s3QuarRep.runPmTelemetry.isQuarantined
+              && s3QuarRep.runPmTelemetry.detail == "quarantined:hw-resume-failed"
+              && s3QuarRep.runPmTelemetry.mode == "baco"
+              && s3QuarRep.runPmTelemetry.audioPresent == true
+              && s3QuarRep.runPmTelemetry.audioInD3 == false
+              && s3QuarRep.runPmTelemetry.badge == "Quarantined")
+
+        let s3Refused = S3Telemetry(optIn: true, state: "running", status: "refused-oom-budget")
+        let s3Disabled = S3Telemetry(optIn: false, state: "running", status: "disabled")
+        let runPmBlocked = RunPmTelemetry.parse("audio-active:mode=bamaco,caps=0x3,enters=0,wakes=0,audio=1,audio_d3=0")
+        let runPmSuspended = RunPmTelemetry.parse("suspended-bamaco:mode=bamaco,caps=0x3,enters=2,wakes=1,audio=1,audio_d3=1")
+        let runPmDisabled = RunPmTelemetry.parse("disabled:mode=off,caps=0x0,enters=0,wakes=0,audio=0,audio_d3=0")
+        let runPmLegacy = RunPmTelemetry.parse("BAMACO D0 (blocker=active-display)")
+        check("S3Telemetry and RunPmTelemetry classify refused, disabled, blocked, suspended, and legacy values",
+              s3Refused.isRefused && s3Refused.badge == "Refused"
+              && s3Disabled.badge == "Off"
+              && runPmBlocked.badge == "Blocked" && runPmBlocked.summary == "audio-active, mode=bamaco, cycles=0/0, audio=D0, caps=0x3"
+              && runPmSuspended.badge == "Suspended"
+              && runPmDisabled.badge == "Off" && runPmDisabled.summary == "disabled, mode=off, cycles=0/0, audio=none, caps=0x0"
+              && runPmLegacy.badge == "Blocked" && runPmLegacy.summary == "BAMACO D0 (blocker=active-display)")
 
         // 14. MediaExtension path constant, pluginkit parser, LaunchServices SettingsStore Election, and embedded bundle detection
         check("GarnetPaths.mediaExtensionBundleRelPath matches Contents/PlugIns/GarnetVideoDecoder.appex",

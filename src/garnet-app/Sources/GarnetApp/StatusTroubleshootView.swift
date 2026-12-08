@@ -203,22 +203,30 @@ struct StatusTroubleshootView: View {
                                 Text(powerHint(for: "subvp", badge: st.powerFeatures.subVPBadge))
                                     .foregroundColor(.secondary)
                             }
-                            if let s3 = st.s3Status {
+                            if st.s3Telemetry.isAvailable {
                                 GridRow {
                                     Text("S3 Deep Sleep (garnet-s3):").bold()
-                                    Text(s3)
-                                        .font(.system(.caption, design: .monospaced))
-                                    Text("Opt-in via garnet-s3=1; remove or set garnet-s3=0 to restore the sleep veto.")
-                                        .foregroundColor(.secondary)
+                                    Text(st.s3Telemetry.badge)
+                                        .foregroundColor(powerBadgeColor(st.s3Telemetry.badge))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(st.s3Telemetry.summary)
+                                            .font(.system(.caption, design: .monospaced))
+                                        Text(s3Hint(st.s3Telemetry))
+                                            .foregroundColor(.secondary)
+                                    }
                                 }
                             }
-                            if let runPm = st.runPmStatus {
+                            if st.runPmTelemetry.isAvailable {
                                 GridRow {
                                     Text("Runtime PM (garnet-runpm):").bold()
-                                    Text(runPm)
-                                        .font(.system(.caption, design: .monospaced))
-                                    Text("Opt-in BAMACO/BACO for idle headless/secondary GPUs (requires zero displays, zero BAR0 mmaps, Func 1 audio D3).")
-                                        .foregroundColor(.secondary)
+                                    Text(st.runPmTelemetry.badge)
+                                        .foregroundColor(powerBadgeColor(st.runPmTelemetry.badge))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(st.runPmTelemetry.summary)
+                                            .font(.system(.caption, design: .monospaced))
+                                        Text(runPmHint(st.runPmTelemetry))
+                                            .foregroundColor(.secondary)
+                                    }
                                 }
                             }
                             if let pat = st.patStatus {
@@ -548,12 +556,33 @@ struct StatusTroubleshootView: View {
     private func powerBadgeColor(_ badge: String) -> Color {
         switch badge {
         case "Active": return .green
+        case "Sleeping", "Waking", "Suspended": return .blue
         case "Off": return .secondary
         case "Not needed": return .secondary
-        case "Refused", "Faulted": return .orange
-        case "Fallback": return .orange
+        case "Blocked", "Refused", "Faulted", "Fallback": return .orange
+        case "Quarantined": return .red
         default: return .secondary
         }
+    }
+
+    private func s3Hint(_ telemetry: S3Telemetry) -> String {
+        if telemetry.isQuarantined {
+            return "S3 wake faulted and entered quarantine; reboot to recover, and remove garnet-s3=1 if repeatable."
+        }
+        if telemetry.isRefused {
+            return "Sleep transition was safely refused (for example VRAM eviction budget); remove garnet-s3=1 or set garnet-s3=0 to restore the sleep veto."
+        }
+        return "Opt-in via garnet-s3=1; remove or set garnet-s3=0 to restore the sleep veto."
+    }
+
+    private func runPmHint(_ telemetry: RunPmTelemetry) -> String {
+        if telemetry.isQuarantined {
+            return "Runtime PM wake faulted and entered quarantine; reboot to recover and remove garnet-runpm=1 if repeatable."
+        }
+        if telemetry.audioPresent == true && telemetry.audioInD3 == false {
+            return "Blocked until companion PCI Function 1 display audio enters D3; requires zero active displays and zero BAR0 mmaps."
+        }
+        return "Opt-in BAMACO/BACO for idle headless/secondary GPUs (requires zero displays, zero BAR0 mmaps, Func 1 audio D3)."
     }
 
     private func powerHint(for feature: String, badge: String) -> String {

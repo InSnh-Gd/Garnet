@@ -639,11 +639,11 @@ struct GarnetCLI {
                 print("Open Settings Command: open \(GarnetPaths.mediaExtensionSettingsURL)")
             }
             print("Hardware Video: \(rep.hardwareVideo.summary)")
-            if let s3 = rep.s3Status {
-                print("S3 Deep Sleep: \(s3)")
+            if rep.s3Telemetry.isAvailable {
+                print("S3 Deep Sleep: \(rep.s3Telemetry.badge) — \(rep.s3Telemetry.summary)")
             }
-            if let runPm = rep.runPmStatus {
-                print("Runtime PM (BACO/BAMACO): \(runPm)")
+            if rep.runPmTelemetry.isAvailable {
+                print("Runtime PM (BACO/BAMACO): \(rep.runPmTelemetry.badge) — \(rep.runPmTelemetry.summary)")
             }
             if let pat = rep.patStatus {
                 print("IA32_PAT WC: \(pat)")

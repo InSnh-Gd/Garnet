@@ -64,6 +64,187 @@ public struct PowerFeatureStatus: Codable, Equatable, Sendable {
     }
 }
 
+public struct S3Telemetry: Equatable, Sendable {
+    public let optIn: Bool?
+    public let state: String?
+    public let status: String?
+
+    public init(optIn: Bool? = nil, state: String? = nil, status: String? = nil) {
+        self.optIn = optIn
+        self.state = state
+        self.status = status
+    }
+
+    public var isAvailable: Bool {
+        optIn != nil || state != nil || status != nil
+    }
+
+    public var isQuarantined: Bool {
+        let st = state?.lowercased() ?? ""
+        let raw = status?.lowercased() ?? ""
+        return st == "wake-quarantined" || raw.contains("quarantined")
+    }
+
+    public var isRefused: Bool {
+        let raw = status?.lowercased() ?? ""
+        return raw.hasPrefix("refused") || raw.hasPrefix("vetoed")
+    }
+
+    public var badge: String {
+        if isQuarantined { return "Quarantined" }
+        if isRefused { return "Refused" }
+        switch state?.lowercased() {
+        case "suspending", "evicted", "suspended": return "Sleeping"
+        case "waking", "rebar-checked", "restored": return "Waking"
+        default: break
+        }
+        switch status?.lowercased() {
+        case "ok", "enabled": return "Active"
+        case let s? where s.hasPrefix("armed"): return "Active"
+        case "disabled": return "Off"
+        default:
+            if optIn == true { return "Active" }
+            if optIn == false { return "Off" }
+            if state != nil { return "Active" }
+            return "Unavailable"
+        }
+    }
+
+    public var summary: String {
+        guard isAvailable else { return "Unavailable" }
+        var parts: [String] = []
+        if let state, !state.isEmpty {
+            parts.append("state=\(state)")
+        }
+        if let status, !status.isEmpty {
+            parts.append(status)
+        } else if let optIn {
+            parts.append(optIn ? "enabled" : "disabled")
+        }
+        return parts.isEmpty ? badge : parts.joined(separator: " | ")
+    }
+}
+
+public struct RunPmTelemetry: Equatable, Sendable {
+    public let raw: String?
+    public let detail: String?
+    public let mode: String?
+    public let caps: String?
+    public let enters: Int?
+    public let wakes: Int?
+    public let audioPresent: Bool?
+    public let audioInD3: Bool?
+
+    public init(
+        raw: String? = nil,
+        detail: String? = nil,
+        mode: String? = nil,
+        caps: String? = nil,
+        enters: Int? = nil,
+        wakes: Int? = nil,
+        audioPresent: Bool? = nil,
+        audioInD3: Bool? = nil
+    ) {
+        self.raw = raw
+        self.detail = detail
+        self.mode = mode
+        self.caps = caps
+        self.enters = enters
+        self.wakes = wakes
+        self.audioPresent = audioPresent
+        self.audioInD3 = audioInD3
+    }
+
+    public static func parse(_ raw: String?) -> RunPmTelemetry {
+        guard let raw else { return RunPmTelemetry() }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return RunPmTelemetry() }
+        guard let marker = trimmed.range(of: ":mode=") else {
+            return RunPmTelemetry(raw: trimmed, detail: trimmed)
+        }
+        let detail = String(trimmed[..<marker.lowerBound])
+        let kvSlice = "mode=" + String(trimmed[marker.upperBound...])
+        var mode: String?
+        var caps: String?
+        var enters: Int?
+        var wakes: Int?
+        var audioPresent: Bool?
+        var audioInD3: Bool?
+        for token in kvSlice.split(separator: ",") {
+            let parts = token.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let key = String(parts[0])
+            let val = String(parts[1])
+            switch key {
+            case "mode": mode = val
+            case "caps": caps = val
+            case "enters": enters = Int(val)
+            case "wakes": wakes = Int(val)
+            case "audio": audioPresent = (val == "1")
+            case "audio_d3": audioInD3 = (val == "1")
+            default: break
+            }
+        }
+        return RunPmTelemetry(
+            raw: trimmed,
+            detail: detail,
+            mode: mode,
+            caps: caps,
+            enters: enters,
+            wakes: wakes,
+            audioPresent: audioPresent,
+            audioInD3: audioInD3
+        )
+    }
+
+    public var isAvailable: Bool {
+        raw != nil
+    }
+
+    public var isQuarantined: Bool {
+        (detail ?? "").lowercased().hasPrefix("quarantined")
+    }
+
+    public var badge: String {
+        guard let detail else { return "Unavailable" }
+        let d = detail.lowercased()
+        if d.hasPrefix("quarantined") { return "Quarantined" }
+        if d.hasPrefix("refused") || d.hasPrefix("unsupported") { return "Refused" }
+        if d.hasPrefix("suspended") { return "Suspended" }
+        if d == "disabled" { return "Off" }
+        if d == "armed" || d == "active" { return "Active" }
+        if d.contains("blocker=") || d.contains("active-display") || d.contains("audio-active")
+            || d.contains("open-client") || d.contains("bar0-mmap") || d.contains("idle-hysteresis") {
+            return "Blocked"
+        }
+        return "Active"
+    }
+
+    public var summary: String {
+        guard let raw else { return "Unavailable" }
+        guard let mode else { return raw }
+        var parts: [String] = []
+        if let detail, !detail.isEmpty {
+            parts.append(detail)
+        }
+        parts.append("mode=\(mode)")
+        if let enters, let wakes {
+            parts.append("cycles=\(enters)/\(wakes)")
+        }
+        if let audioPresent {
+            if audioPresent {
+                parts.append("audio=\(audioInD3 == true ? "D3" : "D0")")
+            } else {
+                parts.append("audio=none")
+            }
+        }
+        if let caps, !caps.isEmpty {
+            parts.append("caps=\(caps)")
+        }
+        return parts.joined(separator: ", ")
+    }
+}
+
 public struct DualDisplayStatus: Codable, Equatable, Sendable {
     public let enabled: Bool?
     public let state: String?
@@ -418,11 +599,21 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let recoveryCompleteNotice: String?
     public let powerFeatures: PowerFeatureStatus
     public let dualDisplay: DualDisplayStatus
+    public let s3OptIn: Bool?
+    public let s3State: String?
     public let s3Status: String?
     public let runPmStatus: String?
     public let patStatus: String?
     public let thermalStatus: String?
     public let bootWatchdog: BootWatchdogStatus
+
+    public var s3Telemetry: S3Telemetry {
+        S3Telemetry(optIn: s3OptIn, state: s3State, status: s3Status)
+    }
+
+    public var runPmTelemetry: RunPmTelemetry {
+        RunPmTelemetry.parse(runPmStatus)
+    }
 }
 
 public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
@@ -495,6 +686,8 @@ public enum DiagnosticsManager {
         var pwrSubVP: String?
         var pwrWatchdog: String?
         var pwrWatchdogFailCount: Int?
+        var s3OptIn: Bool?
+        var s3State: String?
         var s3Status: String?
         var runPmStatus: String?
         var patStatus: String?
@@ -538,6 +731,10 @@ public enum DiagnosticsManager {
                 pwrWatchdogFailCount = v
             } else if line.contains("\"Garnet,Watchdog\""), let s = stringValue(from: line) {
                 pwrWatchdog = s
+            } else if line.contains("\"Garnet,S3OptIn\""), let b = boolValue(from: line) {
+                s3OptIn = b
+            } else if line.contains("\"Garnet,S3State\""), let s = stringValue(from: line) {
+                s3State = s
             } else if line.contains("\"Garnet,S3Status\""), let s = stringValue(from: line) {
                 s3Status = s
             } else if line.contains("\"Garnet,RunPmStatus\""), let s = stringValue(from: line) {
@@ -738,6 +935,8 @@ public enum DiagnosticsManager {
                 mode: dualDisplayMode,
                 reason: dualDisplayReason
             ),
+            s3OptIn: s3OptIn,
+            s3State: s3State,
             s3Status: s3Status,
             runPmStatus: runPmStatus,
             patStatus: patStatus,
