@@ -455,6 +455,47 @@ static void test_production_pins(const std::string &srcRoot) {
     check(sdma.find("sdma_use_bar2_doorbell_only") != std::string::npos, "sdma_v7_0.cpp uses BAR2-only doorbell policy");
 }
 
+static void test_scoped_umq_control_plane_cycle() {
+    using namespace rdna4gfxoff;
+    GuardState g;
+    g.configure(true, 1u, /*hysteresis=*/true);
+    check(g.arm_while_awake(), "arm GFXOFF for scoped UMQ control-plane lifecycle");
+
+    // 1. Initial idle period allows GFXOFF sleep (simulating post-boot quiet window).
+    g.pending_allow  = true;
+    g.allow_deadline = 1000000000ull;
+    volatile uint64_t fastState = kGfxOffFastOpenBit;
+    check(gfxoff_fast_try_close_for_allow(&fastState), "quiet fast-state closes for AllowGfxOff");
+    Action a = g.on_idle_timer(true, 1000000000ull);
+    check(a == Action::SendAllow, "initial idle window issues SendAllow");
+    g.commit(a, true);
+    check(!g.hw_disallowed && !g.fast_path_allowed(false, false, false),
+          "GC asleep in GFXOFF disables fast path until woken");
+
+    // 2. Scoped UMQ createQueue control-plane RPC wakes GC via SendDisallow, then releases
+    //    back to disallow_count==0 and arms 1000 ms idle timer (no lifetime hold).
+    a = g.request(false, true);
+    check(a == Action::SendDisallow, "UMQ createQueue wakes asleep GC via SendDisallow");
+    g.commit(a, true);
+    gfxoff_fast_set_open(&fastState, true);
+    check(g.hw_disallowed && g.disallow_count == 1u && g.fast_path_allowed(false, false, false),
+          "UMQ createQueue RPC holds GC awake and re-opens fast path");
+
+    a = g.request(true, true);
+    check(a == Action::ScheduleAllow && g.disallow_count == 0u && g.pending_allow,
+          "UMQ createQueue release drops refcount to 0 and schedules idle AllowGfxOff");
+    g.allow_deadline = 3000000000ull;
+
+    // 3. Subsequent quiet idle timer closes fast state and re-enters GFXOFF while UMQ stays mapped.
+    check(gfxoff_fast_try_close_for_allow(&fastState), "quiet mapped UMQ closes fast state cleanly");
+    a = g.on_idle_timer(true, 3000000000ull);
+    check(a == Action::SendAllow, "quiet mapped UMQ enters GFXOFF via SendAllow");
+    g.commit(a, true);
+    check(!g.hw_disallowed && g.allow_ops == 2u && g.disallow_ops == 1u &&
+          g.disallow_count == 0u && g.underflow_count == 0u,
+          "mapped idle UMQ achieves balanced AllowGfxOff entry with zero refcount leaks or underflows");
+}
+
 int main(int argc, char **argv) {
     test_boot_policy();
     test_hysteresis_and_coalescing();
@@ -463,6 +504,7 @@ int main(int argc, char **argv) {
     test_slow_allow_circuit_breaker();
     test_nested_raii_error_unwind_and_nonblocking();
     test_guard_needed_fast_bypass_predicate();
+    test_scoped_umq_control_plane_cycle();
     if (argc >= 2) test_production_pins(argv[1]);
     std::printf("garnet_gfxoff_guard_test: %d/%d checks passed, %d failed\n", gRun - gFail, gRun, gFail);
     return gFail ? 1 : 0;

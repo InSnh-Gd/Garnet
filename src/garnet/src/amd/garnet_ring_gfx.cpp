@@ -192,6 +192,17 @@ bool n1c_rings_busy() {
     return gfxBusy || kcqBusy || vcnBusy || sdmaBusy || umqBusy || mesBusy;
 }
 
+bool n1c_rings_busy_for_gfxoff() {
+    if (!gCtx) return false;
+    const bool gfxBusy  = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE) > gfx_seq_read();
+    const bool kcqBusy  = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE) > kcq_seq_read();
+    const bool vcnBusy  = gCtx->vcn.userEmitted != gCtx->vcn.userRetired;
+    const bool sdmaBusy = gSdmaUserRings.globalEmittedSeq() > gSdmaUserRings.globalRetiredSeq();
+    const bool umqBusy  = gMesUmq.anyQueueBusyForGfxOff();
+    const bool mesBusy  = mes_kern_gfx_any_in_flight();
+    return gfxBusy || kcqBusy || vcnBusy || sdmaBusy || umqBusy || mesBusy;
+}
+
 bool n1c_kcq_busy() {
     if (!gCtx) return false;
     return (__atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE) > kcq_seq_read()) ||

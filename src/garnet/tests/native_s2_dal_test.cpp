@@ -20,6 +20,7 @@
 
 #include "GarnetNativeABI.h"
 #include "amdgpu_smu.h"
+#include "mes_umq_pure.h"
 #include "native_s1b.h"
 #include "smu_dal.h"
 #include "smu_dal_pure.h"
@@ -1332,6 +1333,89 @@ void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
         s.check(wakeGuard.ok() && smuCache.gfxoff.hw_disallowed &&
                 (gPmfw.dev.gfxoffFastState & rdna4gfxoff::kGfxOffFastOpenBit) != 0ull,
                 "0 -> 1 wake from GFXOFF takes slow path and re-opens FAST_OPEN");
+    }
+
+    // 5. End-to-end armed GFXOFF + mapped idle MES UMQ lifecycle:
+    //    - Control-plane ScopedGfxOffGuard (createQueue) releases refcount to 0 while UMQ stays mapped.
+    //    - Active UMQ ring (garnet_umq_ring_busy) defers AllowGfxOff and rearms hysteresis window.
+    //    - Idle mapped UMQ lets AllowGfxOff fire cleanly (!hw_disallowed, allow_ops incremented, 0 underflows).
+    //    - Subsequent control-plane ScopedGfxOffGuard (destroyQueue) wakes GC cleanly via DisallowGfxOff.
+    {
+        struct UmqRingProbe {
+            uint32_t rptr { 0u };
+            uint64_t wptr { 0ull };
+            uint64_t lastGfxOffWptr { 0ull };
+            uint32_t ringBytes { 65536u };
+            uint32_t calls { 0u };
+        } umqProbe {};
+
+        amdgpu::gfx_off_set_activity_hooks(
+            [](void *ctx) -> bool {
+                auto *p = static_cast<UmqRingProbe *>(ctx);
+                p->calls++;
+                bool moved = false;
+                const bool busy = garnet_umq_ring_busy(p->rptr, p->wptr, p->ringBytes,
+                                                       p->lastGfxOffWptr, &moved);
+                if (moved) p->lastGfxOffWptr = p->wptr;
+                return busy;
+            },
+            &umqProbe, nullptr, nullptr);
+
+        // Simulate createQueue MES_ADD_QUEUE control-plane guard, leaving UMQ mapped & active.
+        const uint32_t allowsBefore = gPmfw.ppsmc_allow_count;
+        {
+            amdgpu::ScopedGfxOffGuard createRpcGuard(gPmfw.dev);
+            s.check(createRpcGuard.ok() && smuCache.gfxoff.hw_disallowed,
+                    "UMQ createQueue ScopedGfxOffGuard wakes GC cleanly");
+        }
+        s.check(smuCache.gfxoff.disallow_count == 0u && smuCache.gfxoff.pending_allow,
+                "UMQ createQueue release drops disallow_count to 0 and arms idle AllowGfxOff while UMQ stays mapped");
+
+        // UMQ submits work via BAR2 doorbell (wptr=64, rptr=0): idle timer MUST defer AllowGfxOff.
+        umqProbe.wptr = 64ull;
+        umqProbe.rptr = 0u;
+        uint64_t tUmq = quietNow + 10000000000ull;
+        uint32_t umqRearm = 0u;
+        s.check(amdgpu::gfx_off_idle_timer_tick(gPmfw.dev, smuCache, tUmq, &umqRearm) == kIOReturnSuccess &&
+                umqRearm == rdna4gfxoff::kGfxOffIdleDelayMs &&
+                smuCache.gfxoff.hw_disallowed &&
+                gPmfw.ppsmc_allow_count == allowsBefore &&
+                umqProbe.calls == 1u,
+                "active UMQ (rptr=0, wptr=64) defers AllowGfxOff and rearms 1000 ms hysteresis");
+
+        // GPU finishes UMQ work (rptr catches up to 64) and goes quiet:
+        // 1st quiet tick consumes createRpcGuard's fast-path ACTIVITY bit; 2nd enters GFXOFF!
+        umqProbe.rptr = 64u;
+        tUmq += 2000000000ull;
+        umqRearm = 0u;
+        s.check(amdgpu::gfx_off_idle_timer_tick(gPmfw.dev, smuCache, tUmq, &umqRearm) == kIOReturnSuccess &&
+                umqRearm == rdna4gfxoff::kGfxOffIdleDelayMs &&
+                smuCache.gfxoff.hw_disallowed &&
+                gPmfw.ppsmc_allow_count == allowsBefore,
+                "first quiet tick after fast-path UMQ create consumes ACTIVITY and defers one hysteresis window");
+
+        tUmq += 2000000000ull;
+        umqRearm = 0u;
+        s.check(amdgpu::gfx_off_idle_timer_tick(gPmfw.dev, smuCache, tUmq, &umqRearm) == kIOReturnSuccess &&
+                umqRearm == 0u &&
+                !smuCache.gfxoff.hw_disallowed &&
+                (gPmfw.dev.gfxoffFastState & rdna4gfxoff::kGfxOffFastOpenBit) == 0ull &&
+                gPmfw.ppsmc_allow_count == allowsBefore + 1u &&
+                smuCache.gfxoff.disallow_count == 0u &&
+                smuCache.gfxoff.underflow_count == 0u,
+                "idle mapped UMQ allows PPSMC::AllowGfxOff cleanly with zero refcount leaks or underflows");
+
+        // Subsequent destroyQueue control-plane ScopedGfxOffGuard wakes GC cleanly from GFXOFF.
+        {
+            amdgpu::ScopedGfxOffGuard destroyRpcGuard(gPmfw.dev);
+            s.check(destroyRpcGuard.ok() && smuCache.gfxoff.hw_disallowed &&
+                    (gPmfw.dev.gfxoffFastState & rdna4gfxoff::kGfxOffFastOpenBit) != 0ull,
+                    "UMQ destroyQueue ScopedGfxOffGuard wakes GC from GFXOFF via DisallowGfxOff");
+        }
+        s.check(smuCache.gfxoff.disallow_count == 0u && smuCache.gfxoff.underflow_count == 0u,
+                "UMQ destroyQueue guard unwinds cleanly back to disallow_count=0");
+
+        amdgpu::gfx_off_set_activity_hooks(nullptr, nullptr, nullptr, nullptr);
     }
 
     (void)amdgpu::gfx_off_teardown(gPmfw.dev, smuCache);

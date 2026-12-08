@@ -47,6 +47,7 @@ bool n1c_hung();
 bool n1c_is_open();
 bool n1c_ws_is_open();
 bool n1c_rings_busy();
+bool n1c_rings_busy_for_gfxoff();
 bool n1c_multi_latched_on();
 bool n1c_g1_latched_on();
 bool n1c_apps_enabled();

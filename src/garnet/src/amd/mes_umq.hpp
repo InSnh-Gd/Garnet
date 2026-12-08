@@ -93,6 +93,7 @@ struct UmqQueueBacking {
     const volatile uint64_t *wptrCpu        { nullptr };
     uint64_t                 lastObservedWptr        { 0ull };
     uint64_t                 lastObservedComputeWptr { 0ull };
+    uint64_t                 lastObservedGfxOffWptr  { 0ull };
 };
 
 class MesUmqManager {
@@ -121,11 +122,14 @@ public:
                             uint64_t *outSessionToken,
                             bool *outAlreadyEvicted = nullptr) const;
 
-    // Zero-MMIO sysmem check for IdleDpmGovernor / telemetry: returns true only
-    // when an active mapped UMQ has unconsumed ring dwords or wptr movement.
+    // Zero-MMIO sysmem check for IdleDpmGovernor / telemetry / GFXOFF idle timer:
+    // returns true only when an active mapped UMQ has unconsumed ring dwords or
+    // wptr movement. Each observer tracks its own wptr watermark so 250 ms IdleDPM
+    // polls, compute-power polls, and 1000 ms GFXOFF idle checks never steal progress.
     // Pass consumeProgress=false to peek without consuming wptr advancement.
     bool anyQueueBusy(bool consumeProgress = true);
     bool anyComputeQueueBusy(bool consumeProgress = true);
+    bool anyQueueBusyForGfxOff(bool consumeProgress = true);
 
     kern_return_t createQueue(const DeviceContext &dev,
                               GMCContext &gmc,
@@ -174,18 +178,20 @@ private:
     static constexpr uint64_t kProcCtxVramBytes = GARNET_UMQ_PAGE_BYTES;        // shared process_ctx
 
     kern_return_t callAddQueue(const DeviceContext &dev, MESContext &mes,
-                               const MESAddQueueInput &in);
+                               const MESAddQueueInput &in,
+                               bool callerHoldsGfxOff = false);
     kern_return_t callResetQueue(const DeviceContext &dev, MESContext &mes,
                                  uint32_t queueType, uint32_t doorbellOffset,
-                                 uint64_t gangContextAddr);
+                                 uint64_t gangContextAddr,
+                                 bool callerHoldsGfxOff = false);
     kern_return_t callRemoveQueue(const DeviceContext &dev, MESContext &mes,
                                   uint32_t queueType, uint32_t doorbellOffset,
-                                  uint64_t gangContextAddr, uint32_t flags = 0u);
+                                  uint64_t gangContextAddr, uint32_t flags = 0u,
+                                  bool callerHoldsGfxOff = false);
     kern_return_t drainAndUnmapQueue(const DeviceContext &dev, MESContext &mes,
                                      uint32_t queueType, uint32_t doorbellOffset,
                                      uint64_t gangContextAddr, uint32_t ringSizeBytes,
                                      const UmqQueueBacking &qb, bool resetBeforeRemove);
-    kern_return_t callGfxOffCtrl(const DeviceContext &dev, bool allow, bool *didAct);
     kern_return_t mapQueueGartPages(uint32_t globalSlot, uint64_t wptrPhys, uint64_t rptrPhys,
                                     uint64_t *outWptrPageMc, uint64_t *outRptrPageMc);
     void unmapQueueGartPages(uint64_t wptrPageMc, uint64_t rptrPageMc, bool retain);
@@ -214,7 +220,6 @@ private:
     uint16_t          evictedPasid_[GARNET_UMQ_MAX_SESSIONS] {};
     UmqQueueBacking   queueBacking_[GARNET_UMQ_MAX_QUEUES] {};
     MESAddQueueInput  savedMesIn_[GARNET_UMQ_MAX_QUEUES] {};
-    bool              gfxOffHeld_[GARNET_UMQ_MAX_QUEUES] {};
     uint32_t          mqdScratch_[1024] {};
 };
 

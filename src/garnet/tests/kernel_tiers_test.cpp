@@ -942,9 +942,13 @@ struct FakeUmqRemoveCall {
 
 struct FakeUmqHw {
     std::mutex mtx;
-    uint32_t addCalls    { 0u };
-    uint32_t resetCalls  { 0u };
-    uint32_t removeCalls { 0u };
+    uint32_t addCalls            { 0u };
+    uint32_t resetCalls          { 0u };
+    uint32_t removeCalls         { 0u };
+    uint32_t unguardedMesCalls   { 0u };
+    uint32_t gfxOffDisallowCalls { 0u };
+    uint32_t gfxOffAllowCalls    { 0u };
+    uint32_t gfxOffUnderflows    { 0u };
     int32_t  gfxOffDisallowDepth { 0 };
     kern_return_t nextAddRc    { kIOReturnSuccess };
     kern_return_t nextResetRc  { kIOReturnSuccess };
@@ -964,6 +968,7 @@ struct FakeUmqHw {
         kern_return_t rc = kIOReturnSuccess;
         {
             std::lock_guard<std::mutex> lk(self->mtx);
+            if (self->gfxOffDisallowDepth <= 0) self->unguardedMesCalls++;
             self->addCalls++;
             self->adds.push_back(in);
             hook = self->onAddHook;
@@ -977,6 +982,7 @@ struct FakeUmqHw {
                                     uint64_t gangContextAddr) {
         auto *self = static_cast<FakeUmqHw *>(ctx);
         std::lock_guard<std::mutex> lk(self->mtx);
+        if (self->gfxOffDisallowDepth <= 0) self->unguardedMesCalls++;
         self->resetCalls++;
         self->resets.push_back(FakeUmqResetCall{ queueType, doorbellOffset, gangContextAddr });
         return self->nextResetRc;
@@ -986,6 +992,7 @@ struct FakeUmqHw {
                                      uint64_t gangContextAddr, uint32_t flags) {
         auto *self = static_cast<FakeUmqHw *>(ctx);
         std::lock_guard<std::mutex> lk(self->mtx);
+        if (self->gfxOffDisallowDepth <= 0) self->unguardedMesCalls++;
         self->removeCalls++;
         self->removes.push_back(
             FakeUmqRemoveCall{ queueType, pipeId, queueId, doorbellOffset, gangContextAddr, flags });
@@ -1001,7 +1008,14 @@ struct FakeUmqHw {
         if (!allow && self->nextGfxOffRc != kIOReturnSuccess) {
             return self->nextGfxOffRc;
         }
-        self->gfxOffDisallowDepth += allow ? -1 : 1;
+        if (allow) {
+            self->gfxOffAllowCalls++;
+            self->gfxOffDisallowDepth--;
+            if (self->gfxOffDisallowDepth < 0) self->gfxOffUnderflows++;
+        } else {
+            self->gfxOffDisallowCalls++;
+            self->gfxOffDisallowDepth++;
+        }
         return kIOReturnSuccess;
     }
 };
@@ -1206,8 +1220,9 @@ static void test_mes_umq_exclusive_doorbell_pages() {
 
     check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0a, ctrl0a, &out0a) == kIOReturnSuccess,
           "session 0 creates GFX MES UMQ (subslot 0)");
-    check(hw.gfxOffDisallowDepth == 1 && mgr.activeCount() == 1u,
-          "live GFX UMQ acquires GFXOFF disallow guard and updates atomic activeCount");
+    check(hw.gfxOffDisallowDepth == 0 && hw.unguardedMesCalls == 0u &&
+          hw.gfxOffDisallowCalls == 1u && hw.gfxOffAllowCalls == 1u && mgr.activeCount() == 1u,
+          "GFX UMQ scopes GFXOFF guard around MES_ADD_QUEUE and releases depth back to 0 while mapped");
     check(out0a.queue_id != 0u &&
           out0a.doorbell_page_index == 1u &&
           out0a.doorbell_bar2_byte_offset == 0x1000ull &&
@@ -1354,6 +1369,25 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     check(!mgr.anyComputeQueueBusy(),
           "anyComputeQueueBusy settles to false once Compute UMQ stops advancing");
 
+    // Verify anyQueueBusyForGfxOff() tracks UMQ wptr independently of anyQueueBusy() and anyComputeQueueBusy()
+    // so 250 ms IdleDPM polls never steal wptr movement from the 1000 ms GFXOFF idle check!
+    check(mgr.anyQueueBusyForGfxOff(/*consumeProgress=*/false),
+          "anyQueueBusyForGfxOff(false) still sees prior GFX/Compute UMQ movement after anyQueueBusy consumed its watermark");
+    check(mgr.anyQueueBusyForGfxOff(/*consumeProgress=*/true),
+          "anyQueueBusyForGfxOff(true) observes movement and advances its own watermark");
+    check(!mgr.anyQueueBusyForGfxOff(),
+          "anyQueueBusyForGfxOff settles to false once UMQs stop advancing (allowing GFXOFF entry)");
+    wptr0a = 16384ull + 128ull;
+    rptr0a = 128u;
+    check(mgr.anyQueueBusy(),
+          "IdleDPM anyQueueBusy consumes quick completed GFX UMQ burst");
+    check(!mgr.anyQueueBusy(),
+          "IdleDPM anyQueueBusy settles immediately after consuming burst");
+    check(mgr.anyQueueBusyForGfxOff(/*consumeProgress=*/true),
+          "GFXOFF anyQueueBusyForGfxOff STILL observes quick UMQ burst even after IdleDPM consumed its watermark");
+    check(!mgr.anyQueueBusyForGfxOff(),
+          "GFXOFF anyQueueBusyForGfxOff returns false on next quiet check");
+
     // Session 1 (slot 1) creates a Compute UMQ -> gets exclusive Page 2 (0x2000, offset 0, dword 0x800),
     // distinct process_context_addr from Session 0!
     {
@@ -1477,19 +1511,19 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     const uint32_t remsBeforeS3 = hw.removeCalls;
     mgr.s3Quiesce(dev, mes);
     check(hw.removeCalls == remsBeforeS3 + 3u &&
-          hw.gfxOffDisallowDepth == 0 &&
-          !mgr.anyQueueBusy() &&
+          hw.gfxOffDisallowDepth == 0 && hw.unguardedMesCalls == 0u &&
+          !mgr.anyQueueBusy() && !mgr.anyQueueBusyForGfxOff() &&
           mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) != kIOReturnSuccess,
-          "s3Quiesce unmaps all 3 active UMQs, releases GFXOFF holds, and blocks BAR2 lookup while suspended");
+          "s3Quiesce guards MES_REMOVE_QUEUE, unmaps all 3 active UMQs, leaves GFXOFF depth=0, and blocks BAR2 lookup");
     std::memset(fakeBar0.data(), 0, fakeBar0.size());
     gart.mapped.clear(); // Simulate GART wipe across S3
     mgr.s3Resume(dev, gmc, mes);
     check(hw.addCalls == addsBeforeS3 + 3u &&
-          hw.gfxOffDisallowDepth == 3 &&
+          hw.gfxOffDisallowDepth == 0 && hw.unguardedMesCalls == 0u &&
           gart.mapped.size() == 6u &&
           mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) == kIOReturnSuccess &&
           mgr.lookupSessionDoorbellPage(0x9002ull, &dbOff, &dbLen) == kIOReturnSuccess,
-          "s3Resume remaps VMID-0 GART pages, re-acquires GFXOFF holds, re-adds all 3 UMQs, and restores BAR2 lookup");
+          "s3Resume remaps VMID-0 GART pages, guards MES_ADD_QUEUE, leaves GFXOFF depth=0 while mapped, and restores BAR2 lookup");
     {
         const uint64_t mqdOff = hw.adds[addsBeforeS3].mqd_addr - gmc.vram_start;
         uint32_t mqdActive = 0u;
@@ -1528,19 +1562,20 @@ static void test_mes_umq_exclusive_doorbell_pages() {
           mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0b, ctrl0b, &out0b) == kIOReturnSuccess &&
           mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, in0a, ctrl1a, &out1) == kIOReturnSuccess &&
           mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, in1, ctrl1a, &out1b) == kIOReturnSuccess &&
-          hw.gfxOffDisallowDepth == 4 && mgr.activeCount() == 4u && gart.mapped.size() == 8u,
-          "two dual-queue sessions create cleanly after failed S3 resume");
+          hw.gfxOffDisallowDepth == 0 && hw.unguardedMesCalls == 0u &&
+          mgr.activeCount() == 4u && gart.mapped.size() == 8u,
+          "two dual-queue sessions create cleanly with GFXOFF depth=0 and zero unguarded MES calls");
 
     // Clean releaseSession on dual-queue Session 0 removes BOTH queues, frees both MQD+gang AND shared procCtx (3 VRAM chunks total)!
     const uint64_t freeBeforeClose0 = gmc.vram_alloc.bytes_free();
     const uint32_t remsBeforeClose0 = hw.removeCalls;
     check(mgr.releaseSession(dev, gmc, mes, 0x9001ull) == true,
           "clean multi-queue releaseSession returns true (no mustLeak)");
-    check(hw.gfxOffDisallowDepth == 2 && mgr.activeCount() == 2u &&
+    check(hw.gfxOffDisallowDepth == 0 && hw.unguardedMesCalls == 0u && mgr.activeCount() == 2u &&
           hw.removeCalls == remsBeforeClose0 + 2u &&
           gart.mapped.size() == 4u &&
           (gmc.vram_alloc.bytes_free() - freeBeforeClose0) == (3ull * kUnitVram),
-          "clean multi-queue releaseSession removes both queues, unmaps 4 GART pages, and frees 2xMQD+gang + shared procCtx");
+          "clean multi-queue releaseSession removes both queues under scoped GFXOFF guard, unmaps 4 GART pages, and frees 2xMQD+gang + shared procCtx");
     check(mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) != kIOReturnSuccess &&
           mgr.lookupSessionDoorbellPage(0x9002ull, &dbOff, &dbLen) == kIOReturnSuccess &&
           dbOff == 0x2000ull,
@@ -1811,9 +1846,36 @@ static void test_mes_umq_exclusive_doorbell_pages() {
               !mgr.hasQueue(0x9005ull, out4.queue_id) &&
               mgr.activeCount() == 0u,
               "slot 4 queue destroys cleanly leaving activeCount=0");
+
+        // Failed GFXOFF wake during destroyQueue MUST fail closed without sending an unguarded
+        // MES_REMOVE_QUEUE/MES_RESET_QUEUE, retain DMA & tombstone slot 9, and avoid underflow.
+        rdna4n_umq_create_out gfxDestroyFailOut{};
+        check(mgr.createQueue(dev, gmc, mes, 9u, 0x9009ull, 1009u, 0x999900000ull, in0a, ctrl0a, &gfxDestroyFailOut) == kIOReturnSuccess,
+              "slot 9 UMQ creates cleanly for destroyQueue GFXOFF fail-closed test");
+        const uint32_t remsBeforeGfxFail = hw.removeCalls;
+        const uint32_t resetsBeforeGfxFail = hw.resetCalls;
+        hw.nextGfxOffRc = kIOReturnNotReady;
+        check(mgr.destroyQueue(dev, gmc, mes, 0x9009ull, gfxDestroyFailOut.queue_id) == kIOReturnNotReady &&
+              hw.removeCalls == remsBeforeGfxFail &&
+              hw.resetCalls == resetsBeforeGfxFail &&
+              mgr.sessionHasLeakedQueue(0x9009ull) &&
+              hw.gfxOffDisallowDepth == 0 &&
+              hw.unguardedMesCalls == 0u &&
+              hw.gfxOffUnderflows == 0u,
+              "destroyQueue fails closed if GFXOFF wake fails (zero unguarded MES RPCs, DMA retained/tombstoned)");
+        hw.nextGfxOffRc = kIOReturnSuccess;
+        check(mgr.releaseSession(dev, gmc, mes, 0x9009ull) == false &&
+              !mgr.sessionHasLeakedQueue(0x9009ull),
+              "releaseSession observes mustLeak=true after GFXOFF-blocked destroyQueue");
     }
 
     mgr.shutdown(dev, gmc, mes);
+    check(hw.unguardedMesCalls == 0u &&
+          hw.gfxOffUnderflows == 0u &&
+          hw.gfxOffDisallowDepth == 0 &&
+          hw.gfxOffDisallowCalls == hw.gfxOffAllowCalls &&
+          hw.gfxOffDisallowCalls > 0u,
+          "every MES UMQ control-plane RPC ran under balanced scoped GFXOFF guard with zero leaks or underflows");
     gmc.vram_alloc.destroy();
 }
 

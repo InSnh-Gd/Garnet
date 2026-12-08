@@ -29,10 +29,15 @@ void rdna4_sdmadcc_reset(void);
 namespace amdgpu {
 
 bool n1c_rings_busy();
+bool n1c_rings_busy_for_gfxoff();
 bool n1c_kcq_busy();
 
 static bool idle_dpm_hw_busy(void *) {
     return n1c_rings_busy();
+}
+
+static bool gfxoff_hw_busy(void *) {
+    return n1c_rings_busy_for_gfxoff();
 }
 
 static bool idle_dpm_kcq_busy(void *) {
@@ -198,7 +203,7 @@ static void apply_cg_and_gfxoff(BringupContext &ctx,
                            !dev.graphicsPowerQuarantined();
 
     bool armed = false;
-    gfx_off_set_activity_hooks(&idle_dpm_hw_busy, nullptr, &gfxoff_pre_allow_cb, &ctx);
+    gfx_off_set_activity_hooks(&gfxoff_hw_busy, nullptr, &gfxoff_pre_allow_cb, &ctx);
     (void)gfx_off_boot_init(dev, ctx.smu, goPresent, goArg, &armed, /*allowArm=*/goSafe);
     ctx.gfxOffAllowed = armed;
     if (armed) {

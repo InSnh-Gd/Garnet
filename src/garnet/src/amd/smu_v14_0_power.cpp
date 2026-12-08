@@ -825,8 +825,52 @@ void gfxoff_sync_dev_state_locked(const DeviceContext &dev, const SMUContext &sm
 kern_return_t gfx_off_idle_timer_tick(const DeviceContext &dev, SMUContext &smu,
                                       uint64_t nowNs, uint32_t *rearmMsOut) {
     if (rearmMsOut) *rearmMsOut = 0u;
+    GfxOffBusyFn     busyFn      = nullptr;
+    void            *busyCtx     = nullptr;
+    GfxOffPreAllowFn preAllowFn  = nullptr;
+    void            *preAllowCtx = nullptr;
     GfxOffNotify notify {};
     kern_return_t ret = kIOReturnSuccess;
+    {
+        SmuSeq seq;
+        if (!seq.held) return kIOReturnNoResources;
+        if (!dev.smuOnline || dev.graphicsPowerQuarantined() ||
+            smu.sleepPending || smu.wakeUnverified) {
+            smu.gfxoff.pending_allow = false;
+            return kIOReturnNotReady;
+        }
+        if (smu.gfxoff.hw_enabled && !smu.gfxoff.faulted && !smu.gfxoff.late_disabled &&
+            smu.gfxoff.pending_allow && smu.gfxoff.disallow_count == 0u &&
+            nowNs >= smu.gfxoff.allow_deadline &&
+            (gGfxOffBusyFn != nullptr || gGfxOffPreAllowFn != nullptr)) {
+            busyFn      = gGfxOffBusyFn;
+            busyCtx     = gGfxOffBusyCtx;
+            preAllowFn  = gGfxOffPreAllowFn;
+            preAllowCtx = gGfxOffPreAllowCtx;
+        } else {
+            ret = gfxoff_try_idle_allow_locked(dev, smu, nowNs, &notify, rearmMsOut);
+        }
+    }
+    if (busyFn == nullptr && preAllowFn == nullptr) {
+        gfxoff_flush_notify(notify);
+        return ret;
+    }
+
+    const bool busy = (busyFn != nullptr && busyFn(busyCtx)) ||
+                      (preAllowFn != nullptr && !preAllowFn(preAllowCtx));
+    if (busy) {
+        SmuSeq seq;
+        if (seq.held && dev.smuOnline && !dev.graphicsPowerQuarantined() &&
+            !smu.sleepPending && !smu.wakeUnverified &&
+            smu.gfxoff.hw_enabled && !smu.gfxoff.faulted && !smu.gfxoff.late_disabled &&
+            smu.gfxoff.pending_allow && smu.gfxoff.disallow_count == 0u) {
+            smu.gfxoff.allow_deadline =
+                nowNs + static_cast<uint64_t>(rdna4gfxoff::kGfxOffIdleDelayMs) * 1000000ull;
+            if (rearmMsOut) *rearmMsOut = rdna4gfxoff::kGfxOffIdleDelayMs;
+        }
+        return kIOReturnSuccess;
+    }
+
     {
         SmuSeq seq;
         if (!seq.held) return kIOReturnNoResources;
