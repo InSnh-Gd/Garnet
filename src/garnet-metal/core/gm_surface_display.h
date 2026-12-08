@@ -561,11 +561,24 @@ int  gm_dispflip_present_hold_wait(gm_dispflip_t *df, int slot, uint64_t wait_ns
 gm_rect_t gm_rect_union(gm_rect_t a, gm_rect_t b);
 gm_rect_t gm_rect_clamp(gm_rect_t r, int32_t max_w, int32_t max_h);
 
-/* Per-CB WindowServer DisplayPipe completion-sync decision: returns true when any display
- * surface written by the CB requires GPU completion + IOSurface DRAM flush before returning
- * to WindowServer (inactive scanout, different-geometry Display 1 surface needing vs_flush,
- * or a non-superseded display write with no in-CB scanout slot). Display-0-only rdna4scan
- * CBs return false so the zero-wait submit fast path stays intact. */
+/* Per-surface DisplayPipe sync contribution for a WindowServer display texture:
+ * - disp_slot == -2 (suppressed same-geometry secondary 'BGRA' on a 10-bit/HDR10 primary,
+ *   skipped by gm_cb_publish_iosurfaces) never requires DisplayPipe sync.
+ * - Different-geometry Display 1 (disp_slot == -1, needs_vs_flush == true) or any active
+ *   display surface without an in-CB scanout slot (scan_slot < 0) requires sync. */
+static inline bool gm_cb_disp_surface_needs_sync(int disp_slot,
+                                                 int scan_slot,
+                                                 bool check_prepared_slots,
+                                                 bool needs_vs_flush) {
+    if (check_prepared_slots && disp_slot == -2) return false;
+    if (needs_vs_flush) return true;
+    return check_prepared_slots && scan_slot < 0;
+}
+
+/* Per-CB WindowServer DisplayPipe completion-sync decision: returns true when any active
+ * (non-suppressed) display surface written by the CB requires GPU completion + IOSurface
+ * DRAM flush before returning to WindowServer. Display-0-only rdna4scan CBs return false
+ * so the zero-wait submit fast path stays intact. */
 static inline bool gm_cb_needs_display_pipe_sync(bool is_ws,
                                                  bool has_disp,
                                                  bool scanout_active,

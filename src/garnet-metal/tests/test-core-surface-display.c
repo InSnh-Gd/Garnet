@@ -1541,7 +1541,28 @@ static void test_dual_display_cb_display_pipe_sync(void) {
     assert(!gm_cb_needs_display_pipe_sync(true, false, true, false, false));
     assert(!gm_cb_needs_display_pipe_sync(false, true, true, true, true));
 
-    /* 6. GARNET_NO_VS_ASYNC_SCHED=1 kill-switch still disables async sched even on Display 0. */
+    /* 6. Suppressed same-geometry 'BGRA' on 10-bit/HDR10 Display 0 (dfSlot == -2,
+     *    skipped by gm_cb_publish_iosurfaces) MUST NOT trigger DisplayPipe sync even when
+     *    rdna4_scanout_needs_vs_flush() reports true; different-geometry Display 1
+     *    (dfSlot == -1 via bypassHold) MUST still require sync. */
+    assert(!gm_cb_disp_surface_needs_sync(/*disp_slot=*/-2, /*scan_slot=*/-1,
+                                          /*check_prepared_slots=*/true,
+                                          /*needs_vs_flush=*/true));
+    assert(gm_cb_disp_surface_needs_sync(/*disp_slot=*/-1, /*scan_slot=*/-1,
+                                         /*check_prepared_slots=*/true,
+                                         /*needs_vs_flush=*/true));
+    assert(!gm_cb_disp_surface_needs_sync(/*disp_slot=*/0, /*scan_slot=*/1,
+                                          /*check_prepared_slots=*/true,
+                                          /*needs_vs_flush=*/false));
+    assert(gm_cb_disp_surface_needs_sync(/*disp_slot=*/0, /*scan_slot=*/-1,
+                                         /*check_prepared_slots=*/true,
+                                         /*needs_vs_flush=*/false));
+    /* CB containing only suppressed dfSlot == -2 surface keeps async sched fast path. */
+    assert(!gm_cb_needs_display_pipe_sync(true, /*has_disp=*/false, true, false, false));
+    assert(gm_cb_allow_ws_async_sched(true, true, false,
+                                      false, false, false, false, false, true));
+
+    /* 7. GARNET_NO_VS_ASYNC_SCHED=1 kill-switch still disables async sched even on Display 0. */
     assert(!gm_cb_allow_ws_async_sched(true, true, false,
                                        false, false, false, false, false, false));
 }

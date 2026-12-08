@@ -1604,22 +1604,39 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     const BOOL scanActive = rdna4_scanout_is_active();
     BOOL hasDisp = NO;
     BOOL anyNeedsVsFlush = NO;
+    BOOL anyUnscanned = NO;
     for (RDNA4Texture *t in cb->_iow) {
         RDNA4Texture *root = t;
         while (root && root->_parentTex) root = root->_parentTex;
-        if (root && [root rdna4IsDisp]) {
-            hasDisp = YES;
-            if (root->_ios && rdna4_scanout_needs_vs_flush(root->_ios)) {
-                anyNeedsVsFlush = YES;
-                break;
+        if (!root || ![root rdna4IsDisp]) continue;
+        int dispSlot = -1;
+        int scanSlot = -1;
+        if (checkPreparedSlots) {
+            for (uint32_t di = 0u; di < cb->_nDispWrites; ++di) {
+                if (cb->_dispTex[di] == root) {
+                    dispSlot = cb->_dispSlot[di];
+                    scanSlot = cb->_dispScanSlot[di];
+                    break;
+                }
             }
+            /* Suppressed same-geometry secondary 'BGRA' on 10-bit/HDR10 Display 0
+             * (dfSlot == -2) is skipped by gm_cb_publish_iosurfaces; never stall on it. */
+            if (dispSlot == -2) continue;
+        }
+        hasDisp = YES;
+        const BOOL surfNeedsFlush = (root->_ios && rdna4_scanout_needs_vs_flush(root->_ios)) ? YES : NO;
+        if (gm_cb_disp_surface_needs_sync(dispSlot, scanSlot, checkPreparedSlots ? true : false,
+                                          surfNeedsFlush ? true : false)) {
+            if (surfNeedsFlush) anyNeedsVsFlush = YES;
+            if (checkPreparedSlots && scanSlot < 0) anyUnscanned = YES;
+            break;
         }
     }
-    BOOL anyUnscanned = NO;
-    if (checkPreparedSlots && cb->_nDispWrites > 0u) {
-        hasDisp = YES;
+    if (checkPreparedSlots && !anyNeedsVsFlush && !anyUnscanned && cb->_nDispWrites > 0u) {
         for (uint32_t i = 0u; i < cb->_nDispWrites; ++i) {
-            if (cb->_dispSlot[i] != -2 && cb->_dispScanSlot[i] < 0) {
+            if (cb->_dispSlot[i] == -2) continue;
+            hasDisp = YES;
+            if (cb->_dispScanSlot[i] < 0) {
                 anyUnscanned = YES;
                 break;
             }
@@ -1667,6 +1684,9 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     _committed = YES;
     pthread_mutex_unlock(&_retireMu);
     if (deferred) {
+        atomic_store_explicit(&_needsDisplayPipeSync,
+                              gm_cb_compute_display_pipe_sync(self, NO) ? true : false,
+                              memory_order_release);
         dispatch_block_t submit = ^{
             if (![self rdna4SubmitCommitted:NULL]) {
                 gm_cb_submitted(self);
@@ -2615,11 +2635,9 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
 }
 
 - (void)commit {
-    const BOOL preNeedsDisplayPipeSync = gm_cb_compute_display_pipe_sync(self, NO);
     if (![self rdna4Finish:NULL]) rdna4_ios_end_pending_publish(_core.cb_id);
-    if (preNeedsDisplayPipeSync ||
-        atomic_load_explicit(&_needsDisplayPipeSync, memory_order_acquire)) {
-        /* When DisplayPipe owns presentation for any surface in this CB (pre-scanout,
+    if (atomic_load_explicit(&_needsDisplayPipeSync, memory_order_acquire)) {
+        /* When DisplayPipe owns presentation for any active surface in this CB (pre-scanout,
          * different-geometry Display 1, or unscanned display write), wait for GPU +
          * IOSurface DRAM flush before returning so DisplayPipe never reads stale frames. */
         [self waitUntilCompleted];
@@ -2629,11 +2647,9 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
 - (void)commitAndHold { [self commit]; }
 
 - (BOOL)commitAndWaitUntilSubmitted {
-    const BOOL preNeedsDisplayPipeSync = gm_cb_compute_display_pipe_sync(self, NO);
     [self commit];
-    if (preNeedsDisplayPipeSync ||
-        atomic_load_explicit(&_needsDisplayPipeSync, memory_order_acquire)) {
-        /* When DisplayPipe owns presentation for any surface in this CB, wait for GPU
+    if (atomic_load_explicit(&_needsDisplayPipeSync, memory_order_acquire)) {
+        /* When DisplayPipe owns presentation for any active surface in this CB, wait for GPU
          * completion + IOSurface DRAM flush so WindowServer never presents stale DRAM. */
         [self waitUntilCompleted];
     } else {
