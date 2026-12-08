@@ -3,6 +3,8 @@
 #include <cstring>
 
 #include "amd/garnet_boot_watchdog_pure.h"
+#define GARNET_HDAU_PURE_ONLY
+#include "dcn/GarnetHDAU.h"
 
 static int gRun = 0;
 static int gFail = 0;
@@ -127,6 +129,22 @@ int main() {
 	      "parked count never writes on start");
 	check(garnet_watchdog_should_write_on_start(1u, true, true) == false,
 	      "bypass never writes on start");
+
+	// GarnetHDAU probe/start boot gate: default ON; declines garnet=0, garnet-audio=0, or parked watchdog.
+	check(rdna4hda::probe_gate(false, 1u, false, 1u, false) == rdna4hda::ProbeDeclineReason::None,
+	      "HDAU admits default boot");
+	check(rdna4hda::probe_gate(true, 1u, true, 1u, false) == rdna4hda::ProbeDeclineReason::None,
+	      "HDAU admits explicit garnet=1 garnet-audio=1");
+	check(rdna4hda::probe_gate(true, 0u, false, 1u, false) == rdna4hda::ProbeDeclineReason::GarnetDisabled,
+	      "HDAU declines garnet=0");
+	check(rdna4hda::probe_gate(false, 1u, true, 0u, false) == rdna4hda::ProbeDeclineReason::AudioDisabled,
+	      "HDAU declines garnet-audio=0");
+	check(rdna4hda::probe_gate(false, 1u, false, 1u, true) == rdna4hda::ProbeDeclineReason::WatchdogParked,
+	      "HDAU declines watchdog-parked boot");
+	check(rdna4hda::probe_gate(true, 0u, true, 0u, true) == rdna4hda::ProbeDeclineReason::GarnetDisabled,
+	      "HDAU garnet=0 takes precedence over audio/watchdog");
+	check(rdna4hda::probe_gate(false, 1u, true, 0u, true) == rdna4hda::ProbeDeclineReason::AudioDisabled,
+	      "HDAU garnet-audio=0 takes precedence over watchdog");
 
 	std::printf("garnet_boot_watchdog_test: %d/%d checks passed, %d failed\n",
 	            gRun - gFail, gRun, gFail);

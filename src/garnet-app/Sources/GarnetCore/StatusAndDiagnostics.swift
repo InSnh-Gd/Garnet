@@ -382,6 +382,7 @@ public struct MediaExtensionRegistrationResult: Codable, Equatable, Sendable {
 
 public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let driverLoaded: Bool
+    public let driverAttached: Bool
     public let accelLoaded: Bool
     public let pciBarCompatLoaded: Bool
     public let bar0CurrentMB: Int?
@@ -433,10 +434,10 @@ public enum DiagnosticsManager {
         "6E727447-6172-4E65-9452-65636F766572:GarnetRecoverEspStatus"
 
     public static let kernelLogs15mPredicate =
-        "process == \"kernel\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\")"
+        "process == \"kernel\" AND subsystem != \"com.apple.sandbox.reporting\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\")"
 
     public static let bootHistory24hPredicate =
-        "(process == \"kernel\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"lilu\" OR eventMessage CONTAINS[c] \"displaypipe\")) OR process == \"amfid\" OR (process == \"WindowServer\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"metal\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"signature\"))"
+        "(process == \"kernel\" AND subsystem != \"com.apple.sandbox.reporting\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"lilu\" OR eventMessage CONTAINS[c] \"displaypipe\")) OR process == \"amfid\" OR (process == \"WindowServer\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"metal\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"signature\"))"
 
     public static func collectStatus(env: HostEnvironment, appBundleURL: URL? = nil) -> RuntimeStatusReport {
         let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
@@ -664,6 +665,7 @@ public enum DiagnosticsManager {
 
         return RuntimeStatusReport(
             driverLoaded: drvLoaded,
+            driverAttached: drvAttached,
             accelLoaded: accLoaded,
             pciBarCompatLoaded: barCompatLoaded,
             bar0CurrentMB: bar0MB,
@@ -1300,6 +1302,20 @@ public enum DiagnosticsManager {
         return "\(absPath): \(ftype) mode=\(modeHex) size=\(st.st_size)"
     }
 
+    public static func inferredInstallMode(
+        env: HostEnvironment,
+        status: RuntimeStatusReport? = nil
+    ) -> OpenCoreInstallMode {
+        let sipReady = status?.sipReadyForAuxKC ?? env.readSIPStatus().readyForAuxKC
+        let drvLoaded = status?.driverLoaded ?? false
+        let leGarnetPath = env.url(forSystemPath: "\(GarnetPaths.extensionsDir)/Garnet.kext").path
+        let hasLEGarnet = FileManager.default.fileExists(atPath: leGarnetPath)
+        if !sipReady && (drvLoaded || !hasLEGarnet) {
+            return .bootkc
+        }
+        return .auxkc
+    }
+
     public static func exportSanitizedDiagnostics(
         toArchive archiveURL: URL,
         env: HostEnvironment,
@@ -1330,9 +1346,10 @@ public enum DiagnosticsManager {
         summaryLines.append("artifact.status.json=written")
 
         if let pURL = payloadURL {
-            let preflight = PreflightChecker.run(env: env, payloadURL: pURL)
+            let inferredMode = inferredInstallMode(env: env, status: status)
+            let preflight = PreflightChecker.run(env: env, payloadURL: pURL, installMode: inferredMode)
             try enc.encode(preflight).write(to: stageDir.appendingPathComponent("preflight.json"))
-            summaryLines.append("artifact.preflight.json=written")
+            summaryLines.append("artifact.preflight.json=written(mode=\(inferredMode.rawValue))")
         } else {
             summaryLines.append("artifact.preflight.json=skipped(no_payload)")
         }
@@ -1349,6 +1366,8 @@ public enum DiagnosticsManager {
             ("ioreg -rc AMDGarnetPrimaryFramebuffer -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "AMDGarnetPrimaryFramebuffer", "-d", "2"])),
             ("ioreg -rc GarnetDisplayNub -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDisplayNub", "-d", "2"])),
             ("ioreg -rc GarnetFramebuffer -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetFramebuffer", "-d", "2"])),
+            ("ioreg -rc GarnetHDAU -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetHDAU", "-d", "2"])),
+            ("ioreg -rc GarnetBootFramebufferHold -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetBootFramebufferHold", "-d", "2"])),
             ("ioreg -rc GarnetPCIBarCompat -d 1", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetPCIBarCompat", "-d", "1"]))
         ].map { formatCommandDump(title: $0.0, result: $0.1) }
         writeText("ioreg-accel-display.txt", accelDispParts.joined(separator: "\n"))
@@ -1365,13 +1384,16 @@ public enum DiagnosticsManager {
         let amfiRaw = env.runner.run("/usr/sbin/ioreg", ["-r", "-c", "AMFIAnchor", "-l"]).stdout
         try sanitizeText(amfiRaw).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("ioreg-amfianchor.txt"))
 
+        let logTailLimit = 256 * 1024
         for (srcAbs, dstName) in [
             (GarnetPaths.recoveryLogPath, "recovery.log"),
             (GarnetPaths.recoveryCompletePath, "recovery-complete.txt")
         ] {
             let u = env.url(forSystemPath: srcAbs)
-            if let text = try? String(contentsOf: u, encoding: .utf8) {
-                try sanitizeText(text).data(using: .utf8)?.write(to: stageDir.appendingPathComponent(dstName))
+            if let text = readRegularFileTail(at: u, maxBytes: logTailLimit) {
+                writeText(dstName, text)
+            } else {
+                summaryLines.append("artifact.\(dstName)=absent_or_nonregular(\(srcAbs))")
             }
         }
 
@@ -1388,6 +1410,14 @@ public enum DiagnosticsManager {
         ].map { formatCommandDump(title: $0.0, result: $0.1) }
         writeText("system-info.txt", sysInfoParts.joined(separator: "\n"))
 
+        if env.effectiveUID == 0 {
+            let dmesgRes = env.runner.run("/sbin/dmesg", [])
+            let dmesgBody = truncateUTF8Tail(formatCommandDump(title: "dmesg", result: dmesgRes), maxBytes: 512 * 1024)
+            writeText("dmesg.txt", dmesgBody)
+        } else {
+            summaryLines.append("artifact.dmesg.txt=skipped(uid=\(env.effectiveUID))")
+        }
+
         let activationPaths = [
             GarnetPaths.profilePath,
             GarnetPaths.legacyProfilePath,
@@ -1399,6 +1429,9 @@ public enum DiagnosticsManager {
             GarnetPaths.videoToolboxBridgePath,
             "\(GarnetPaths.appInstallPath)/\(GarnetPaths.mediaExtensionBundleRelPath)",
             "\(GarnetPaths.launchDaemonsDir)/com.garnet.native-translate.plist",
+            GarnetPaths.recoveryDaemonPath,
+            GarnetPaths.firmwareDir,
+            GarnetPaths.firmwareManifestPath,
             GarnetPaths.nativeSupportDir,
             GarnetPaths.legacyNativeSupportDir,
             GarnetPaths.auxKCPath
@@ -1413,7 +1446,6 @@ public enum DiagnosticsManager {
             ("legacy-translate.stdout", "\(GarnetPaths.legacyTranslateLogsDir)/translate.stdout"),
             ("legacy-translate.stderr", "\(GarnetPaths.legacyTranslateLogsDir)/translate.stderr")
         ]
-        let logTailLimit = 256 * 1024
         for lf in logFiles {
             let u = env.url(forSystemPath: lf.path)
             if let text = readRegularFileTail(at: u, maxBytes: logTailLimit) {

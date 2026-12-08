@@ -417,6 +417,20 @@ bool garnet_park_boot_watchdog_nvram(void) {
     return read_watchdog_nvram_count() >= kWatchdogParkThreshold;
 }
 
+bool garnet_boot_watchdog_is_parked(uint32_t *outCount) {
+    ensure_driver_locks();
+    uint32_t wdArg = 1u;
+    const bool wdBypass = PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
+    if (gWatchdogLock) IOLockLock(gWatchdogLock);
+    const bool wdParked = (__atomic_load_n(&gWatchdogParkedThisBoot, __ATOMIC_ACQUIRE) != 0u);
+    const bool wdArmed = !wdParked && (__atomic_load_n(&gWatchdogArmedThisBoot, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t wdCount = wdParked ? kWatchdogParkThreshold : (wdArmed ? 0u : read_watchdog_nvram_count());
+    if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
+    if (outCount) *outCount = wdCount;
+    if (wdBypass) return false;
+    return wdParked || wdCount >= kWatchdogParkThreshold;
+}
+
 void garnet_boot_deadline_arm(uint32_t phase) {
     ensure_driver_locks();
     uint32_t wdArg = 1u;

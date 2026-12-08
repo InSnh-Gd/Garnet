@@ -22,10 +22,63 @@ else
     trap 'rm -rf "$work"' EXIT
 fi
 mkdir "$work/bin"
-for name in uname id sw_vers sysctl plutil codesign kmutil launchctl chown sync nm nvram; do
+for name in uname id sw_vers sysctl plutil codesign kmutil launchctl chown sync nm; do
     cp "$source_dir/deploy-stub.sh" "$work/bin/$name"
     chmod 700 "$work/bin/$name"
 done
+cat > "$work/bin/nvram" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'nvram %s\n' "$*" >> "$RDNA4_DEPLOY_TEST_TRACE"
+state="${RDNA4_DEPLOY_TEST_TRACE}.nvram-state"
+init_marker="${state}.init"
+if [ ! -f "$init_marker" ]; then
+    : > "$state"
+    if [ -n "${RDNA4_DEPLOY_TEST_NVRAM_INITIAL:-}" ]; then
+        printf '%s\n' "$RDNA4_DEPLOY_TEST_NVRAM_INITIAL" > "$state"
+    fi
+    : > "$init_marker"
+fi
+if [ "${1:-}" = "-d" ]; then
+    key=${2:-}
+    if [ "${RDNA4_DEPLOY_STUB_FAIL:-}" = nvram ]; then
+        printf 'nvram: Error deleting variable - %s\n' "$key" >&2
+        exit 1
+    fi
+    grep -Fv "${key}"$'\t' "$state" > "$state.next" || :
+    mv "$state.next" "$state"
+    exit 0
+fi
+case "${1:-}" in
+    *=*)
+        if [ "${RDNA4_DEPLOY_STUB_FAIL:-}" = nvram ]; then
+            printf 'nvram: Error setting variable - %s\n' "${1:-}" >&2
+            exit 1
+        fi
+        if [ "${RDNA4_DEPLOY_STUB_FAIL:-}" != nvram-write-noop ]; then
+            key=${1%%=*}
+            val=${1#*=}
+            grep -Fv "${key}"$'\t' "$state" > "$state.next" || :
+            printf '%s\t%s\n' "$key" "$val" >> "$state.next"
+            mv "$state.next" "$state"
+        fi
+        exit 0
+        ;;
+    *)
+        key=${1:-}
+        if grep -Fm1 "^${key}"$'\t' "$state" >/dev/null 2>&1; then
+            :
+        fi
+        match=$(awk -F'\t' -v k="$key" '$1 == k { print $0; found=1; exit } END { if (!found) exit 1 }' "$state" 2>/dev/null) || {
+            printf 'nvram: Error getting variable - %s\n' "$key" >&2
+            exit 1
+        }
+        printf '%s\n' "$match"
+        exit 0
+        ;;
+esac
+SH
+chmod 700 "$work/bin/nvram"
 cp "$source_dir/plistbuddy-stub.py" "$work/bin/PlistBuddy"
 chmod 700 "$work/bin/PlistBuddy"
 export PATH="$work/bin:$PATH"
@@ -1991,6 +2044,81 @@ case_post_install_watchdog_nvram_arming() {
     RDNA4_DEPLOY_STUB_FAIL=sync GARNET_NVRAM_BIN="$work/bin/nvram" \
         expect_failure 'Installation failed (exit 9)' deploy install
     ! grep -Fq 'nvram ' "$base/trace"
+
+    # 7. Parked watchdog (>= 2) overwritten to 1 succeeds when readback confirms 1.
+    fresh watchdog-unpark-ok
+    RDNA4_DEPLOY_TEST_NVRAM_INITIAL="$(printf '%s\t2' "$wd_key")" \
+        GARNET_NVRAM_BIN="$work/bin/nvram" deploy install
+    grep -Fq "watchdog: armed one-shot post-install watchdog (${wd_key}=1)" "$base/output"
+    ! grep -Fq 'still PARKED' "$base/output"
+
+    # 8. Parked watchdog (>= 2) with failing nvram write surfaces explicit ERROR + watchdog reset hint.
+    fresh watchdog-parked-write-fail
+    RDNA4_DEPLOY_TEST_NVRAM_INITIAL="$(printf '%s\t2' "$wd_key")" \
+        RDNA4_DEPLOY_STUB_FAIL=nvram GARNET_NVRAM_BIN="$work/bin/nvram" deploy install
+    grep -Fq 'INSTALLED ' "$base/output"
+    grep -Fq "ERROR: boot watchdog is still PARKED in NVRAM (${wd_key}=2)" "$base/output"
+    grep -Fq 'sudo garnetctl watchdog reset' "$base/output"
+
+    # 9. Parked watchdog (>= 2) with silent write no-op is caught by readback.
+    fresh watchdog-parked-readback-fail
+    RDNA4_DEPLOY_TEST_NVRAM_INITIAL="$(printf '%s\t2' "$wd_key")" \
+        RDNA4_DEPLOY_STUB_FAIL=nvram-write-noop GARNET_NVRAM_BIN="$work/bin/nvram" deploy install
+    grep -Fq 'INSTALLED ' "$base/output"
+    grep -Fq "ERROR: boot watchdog is still PARKED in NVRAM (${wd_key}=2)" "$base/output"
+    grep -Fq 'sudo garnetctl watchdog reset' "$base/output"
+}
+
+case_uninstall_clears_watchdog_nvram() {
+    local wd_key='6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog'
+    local act_key='6E727447-6172-4E65-9452-65636F766572:GarnetRecoverAction'
+    local esp_key='6E727447-6172-4E65-9452-65636F766572:GarnetRecoverEspStatus'
+
+    # 1. --check never invokes nvram even when GARNET_NVRAM_BIN is provided.
+    fresh uninstall-wd-check
+    deploy install
+    : > "$base/trace"
+    GARNET_NVRAM_BIN="$work/bin/nvram" deploy uninstall --check
+    ! grep -Fq 'nvram ' "$base/trace"
+
+    # 2. Test sysroot without GARNET_NVRAM_BIN never calls nvram.
+    fresh uninstall-wd-sysroot-skip
+    deploy install
+    : > "$base/trace"
+    unset GARNET_NVRAM_BIN
+    deploy uninstall
+    grep -Fq 'UNINSTALLED ' "$base/output"
+    ! grep -Fq 'nvram ' "$base/trace"
+
+    # 3. --legacy-only keeps current Garnet install and never deletes watchdog/recovery NVRAM keys.
+    fresh uninstall-wd-legacy-only
+    deploy install
+    : > "$base/trace"
+    GARNET_NVRAM_BIN="$work/bin/nvram" deploy uninstall --legacy-only
+    grep -Fq 'UNINSTALLED legacy_only=1' "$base/output"
+    ! grep -Fq 'nvram ' "$base/trace"
+
+    # 4. Normal uninstall after commit deletes all 3 NVRAM keys.
+    fresh uninstall-wd-clear
+    deploy install
+    : > "$base/trace"
+    rm -f "$base/trace.nvram-state" "$base/trace.nvram-state.init"
+    RDNA4_DEPLOY_TEST_NVRAM_INITIAL="$(printf '%s\t2\n%s\tuninstall\n%s\tok' "$wd_key" "$act_key" "$esp_key")" \
+        GARNET_NVRAM_BIN="$work/bin/nvram" deploy uninstall
+    grep -Fq 'UNINSTALLED legacy_only=0' "$base/output"
+    grep -Fq 'watchdog: cleared GarnetBootWatchdog and recovery NVRAM keys (best-effort)' "$base/output"
+    grep -Fqx "nvram -d ${wd_key}" "$base/trace"
+    grep -Fqx "nvram -d ${act_key}" "$base/trace"
+    grep -Fqx "nvram -d ${esp_key}" "$base/trace"
+
+    # 5. Rolled-back uninstall never clears NVRAM keys.
+    fresh uninstall-wd-rollback
+    deploy install
+    : > "$base/trace"
+    before
+    RDNA4_DEPLOY_STUB_FAIL=sync GARNET_NVRAM_BIN="$work/bin/nvram" \
+        expect_failure 'Uninstall failed (exit 9)' deploy uninstall
+    ! grep -Fq 'nvram ' "$base/trace"
 }
 
 case_rdna4_navi48_no_flag_install() {
@@ -2089,5 +2217,6 @@ run_case z9-afmf-install-and-uninstall case_afmf_install_and_uninstall
 run_case z10-afmf-rejections-and-rollback case_afmf_rejections_and_rollback
 run_case z11-post-install-watchdog-nvram-arming case_post_install_watchdog_nvram_arming
 run_case z12-rdna4-navi48-no-flag-install case_rdna4_navi48_no_flag_install
-printf 'DEPLOY_SUITE cases=47 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z13-uninstall-clears-watchdog-nvram case_uninstall_clears_watchdog_nvram
+printf 'DEPLOY_SUITE cases=48 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

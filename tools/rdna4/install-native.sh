@@ -1327,8 +1327,23 @@ committed=1
 trap - EXIT
 rm -rf "$stage"
 GARNET_WATCHDOG_KEY='6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog'
+nvram_watchdog_count() {  # nvram_bin -> prints integer count (0 if absent/invalid)
+    local nvram_bin=$1 raw val
+    raw=$("$nvram_bin" "$GARNET_WATCHDOG_KEY" 2>/dev/null || :)
+    [ -n "$raw" ] || { printf '0\n'; return 0; }
+    case "$raw" in
+        *$'\t'*) val=${raw#*$'\t'} ;;
+        "${GARNET_WATCHDOG_KEY}"*) val=${raw#"$GARNET_WATCHDOG_KEY"} ;;
+        *) val=$raw ;;
+    esac
+    val=$(printf '%s' "$val" | sed 's/%00//g; s/^[[:space:]]*//; s/[[:space:]]*$//')
+    case "$val" in
+        [0-9]|[0-9][0-9]) printf '%s\n' "$((10#$val))" ;;
+        *) printf '0\n' ;;
+    esac
+}
 arm_post_install_watchdog() {
-    local nvram_bin=${GARNET_NVRAM_BIN:-}
+    local nvram_bin=${GARNET_NVRAM_BIN:-} before_count after_count write_ok=0 parked_count
     if [ -n "$R" ] && [ -z "$nvram_bin" ]; then
         note "WARN: skipping one-shot boot watchdog NVRAM arming on test sysroot ($R)"
         return 0
@@ -1343,8 +1358,19 @@ arm_post_install_watchdog() {
             return 0
         fi
     fi
+    before_count=$(nvram_watchdog_count "$nvram_bin")
     if "$nvram_bin" "${GARNET_WATCHDOG_KEY}=1" >/dev/null 2>&1; then
+        write_ok=1
+    fi
+    after_count=$(nvram_watchdog_count "$nvram_bin")
+    if [ "$write_ok" -eq 1 ] && [ "$after_count" -eq 1 ]; then
         note "watchdog: armed one-shot post-install watchdog (${GARNET_WATCHDOG_KEY}=1)"
+    elif [ "$after_count" -ge 2 ] || [ "$before_count" -ge 2 ]; then
+        parked_count=$after_count
+        [ "$parked_count" -ge 2 ] || parked_count=$before_count
+        printf 'ERROR: boot watchdog is still PARKED in NVRAM (%s=%s); run sudo garnetctl watchdog reset before rebooting or Garnet will stay paused.\n' \
+            "$GARNET_WATCHDOG_KEY" "$parked_count" >&2
+        note "ERROR: boot watchdog is still PARKED in NVRAM (${GARNET_WATCHDOG_KEY}=${parked_count}); run sudo garnetctl watchdog reset before rebooting or Garnet will stay paused"
     else
         note "WARN: failed to arm one-shot boot watchdog NVRAM (${GARNET_WATCHDOG_KEY}=1); continuing"
     fi

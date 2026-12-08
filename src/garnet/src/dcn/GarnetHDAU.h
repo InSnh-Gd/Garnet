@@ -4,6 +4,30 @@
 // DDC volume and mute stay in the userspace plug-in.
 #pragma once
 
+#include <stdint.h>
+
+namespace rdna4hda {
+
+enum class ProbeDeclineReason : uint8_t {
+	None = 0u,
+	GarnetDisabled,
+	AudioDisabled,
+	WatchdogParked,
+};
+
+constexpr ProbeDeclineReason probe_gate(bool garnetPresent, uint32_t garnetVal,
+                                        bool audioPresent, uint32_t audioVal,
+                                        bool watchdogParked) {
+	if (garnetPresent && garnetVal == 0u) return ProbeDeclineReason::GarnetDisabled;
+	if (audioPresent && audioVal == 0u) return ProbeDeclineReason::AudioDisabled;
+	if (watchdogParked) return ProbeDeclineReason::WatchdogParked;
+	return ProbeDeclineReason::None;
+}
+
+} // namespace rdna4hda
+
+#ifndef GARNET_HDAU_PURE_ONLY
+
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -36,6 +60,7 @@ class GarnetHDAU : public IOService {
 public:
 	bool init(OSDictionary *properties = nullptr) APPLE_KEXT_OVERRIDE;
 	void free() APPLE_KEXT_OVERRIDE;
+	IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	IOReturn setPowerState(unsigned long powerStateOrdinal,
@@ -154,3 +179,5 @@ private:
 	volatile uint32_t fRunning { 0u };
 	volatile uint32_t fS5Quiesced { 0u };
 };
+
+#endif // GARNET_HDAU_PURE_ONLY

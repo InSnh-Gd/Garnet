@@ -17,6 +17,7 @@
 #include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/kauth.h>
 
@@ -24,6 +25,8 @@
 #include "../amd/garnet_s3_lifecycle.hpp"
 #include "GarnetAudioRate.h"
 #include "GarnetHDAUUserClient.h"
+
+extern bool garnet_boot_watchdog_is_parked(uint32_t *outCount);
 
 #define super IOService
 
@@ -51,6 +54,45 @@ constexpr uint16_t kPcieDeviceControlOffset = 0x08u;
 constexpr uint16_t kPcieDevCtlNoSnoopEnable = 0x0800u;
 
 #define HDA_LOG(fmt, ...) IOLog("GarnetHDAU: " fmt, ##__VA_ARGS__)
+
+const char *declineReasonName(rdna4hda::ProbeDeclineReason r) {
+	switch (r) {
+	case rdna4hda::ProbeDeclineReason::None:           return "admit";
+	case rdna4hda::ProbeDeclineReason::GarnetDisabled: return "garnet=0";
+	case rdna4hda::ProbeDeclineReason::AudioDisabled:  return "garnet-audio=0";
+	case rdna4hda::ProbeDeclineReason::WatchdogParked: return "watchdog-parked";
+	}
+	return "unknown";
+}
+
+bool hdauAdmitBoot(IOPCIDevice *pci, const char *who) {
+	uint32_t garnetArg = 1u;
+	const bool garnetPresent = PE_parse_boot_argn("garnet", &garnetArg, sizeof(garnetArg));
+	uint32_t audioArg = 1u;
+	const bool audioPresent = PE_parse_boot_argn("garnet-audio", &audioArg, sizeof(audioArg));
+	const bool garnetDisabled = garnetPresent && garnetArg == 0u;
+	const bool audioDisabled = audioPresent && audioArg == 0u;
+	uint32_t wdCount = 0u;
+	const bool wdParked = (!garnetDisabled && !audioDisabled)
+	    ? garnet_boot_watchdog_is_parked(&wdCount)
+	    : false;
+	const rdna4hda::ProbeDeclineReason reason =
+	    rdna4hda::probe_gate(garnetPresent, garnetArg, audioPresent, audioArg, wdParked);
+	if (reason != rdna4hda::ProbeDeclineReason::None) {
+		uint16_t vendor = 0u, device = 0u;
+		uint8_t rev = 0u;
+		if (pci) {
+			const uint32_t vd = pci->configRead32(kIOPCIConfigVendorID);
+			vendor = static_cast<uint16_t>(vd & 0xFFFFu);
+			device = static_cast<uint16_t>(vd >> 16);
+			rev = static_cast<uint8_t>(pci->configRead32(kIOPCIConfigRevisionID) & 0xFFu);
+		}
+		HDA_LOG("%s: declined PCI %04x:%04x rev 0x%02x (%s, watchdog=%u)\n",
+		        who ? who : "probe", vendor, device, rev, declineReasonName(reason), wdCount);
+		return false;
+	}
+	return true;
+}
 
 bool allocDmaBuffer(IOBufferMemoryDescriptor **outMd, void **outCpu,
                     uint32_t bytes, IOOptionBits cacheMode) {
@@ -845,10 +887,21 @@ bool GarnetHDAU::applyDisplayAudioRate(uint32_t rateHz, uint32_t channels,
 	return true;
 }
 
+IOService *GarnetHDAU::probe(IOService *provider, SInt32 *score) {
+	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+	if (!pci) return nullptr;
+	if (!hdauAdmitBoot(pci, "probe")) return nullptr;
+	return super::probe(provider, score);
+}
+
 bool GarnetHDAU::start(IOService *provider) {
 	if (!super::start(provider)) return false;
 	fPci = OSDynamicCast(IOPCIDevice, provider);
 	if (!fPci) return false;
+	if (!hdauAdmitBoot(fPci, "start")) {
+		fPci = nullptr;
+		return false;
+	}
 	fPci->retain();
 	if (!fPci->open(this)) {
 		HDA_LOG("IOPCIDevice open failed\n");

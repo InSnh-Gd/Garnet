@@ -24,48 +24,7 @@ struct StatusTroubleshootView: View {
             Divider()
 
             if let st = model.runtimeStatus, st.bootWatchdog.state == .parked {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label(
-                        "Garnet is paused to protect this Mac from a boot loop",
-                        systemImage: "exclamationmark.triangle.fill"
-                    )
-                    .font(.headline)
-                    .foregroundColor(.orange)
-
-                    Text("Garnet paused GPU acceleration after \(st.bootWatchdog.failCount) consecutive failed boots. macOS is using its basic safe display so you can recover.")
-                        .font(.callout)
-
-                    HStack(spacing: 10) {
-                        Button {
-                            model.resetBootWatchdog()
-                        } label: {
-                            Label("Reset Watchdog & Re-enable", systemImage: "arrow.clockwise.circle.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(model.isBusy)
-
-                        Button("Export Diagnostics") {
-                            model.exportDiagnosticsOneClick()
-                        }
-                        .disabled(model.isExportingDiag)
-
-                        if model.isBusy {
-                            ProgressView().controlSize(.small)
-                        }
-                    }
-
-                    Text("After the reset succeeds, reboot once so Garnet can load with GPU acceleration again.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                .padding(14)
-                .background(Color.orange.opacity(0.12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.orange.opacity(0.45), lineWidth: 1)
-                )
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
+                BootWatchdogParkedBanner(model: model, status: st.bootWatchdog)
             }
 
             Form {
@@ -74,7 +33,8 @@ struct StatusTroubleshootView: View {
                         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                             GridRow {
                                 Text("Garnet.kext:").bold()
-                                Text(st.driverLoaded ? "Loaded" : "Not loaded").foregroundColor(st.driverLoaded ? .green : .secondary)
+                                Text(st.driverAttached ? "Loaded" : (st.driverLoaded ? "Loaded (Parked / Not Attached)" : "Not loaded"))
+                                    .foregroundColor(st.driverAttached ? .green : (st.driverLoaded ? .orange : .secondary))
                                 Text("GarnetAccel.kext:").bold()
                                 Text(st.accelLoaded ? "Loaded" : "Not loaded").foregroundColor(st.accelLoaded ? .green : .secondary)
                             }
@@ -101,7 +61,7 @@ struct StatusTroubleshootView: View {
                                 Text("Installed Payload:").bold()
                                 Text(st.installedVersion ?? "none")
                                 Text("Vulkan ICD:").bold()
-                                Text(st.vulkanInstalled ? "Installed (Optional)" : "Disabled (Default)")
+                                Text(st.vulkanInstalled ? "Installed" : "Not Installed")
                             }
                             GridRow {
                                 Text("VideoToolbox Bridge:").bold()
@@ -621,5 +581,55 @@ struct StatusTroubleshootView: View {
         default:
             return ""
         }
+    }
+}
+
+struct BootWatchdogParkedBanner: View {
+    @ObservedObject var model: GarnetAppModel
+    let status: BootWatchdogStatus
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(
+                "Garnet is paused to protect this Mac from a boot loop",
+                systemImage: "exclamationmark.triangle.fill"
+            )
+            .font(.headline)
+            .foregroundColor(.orange)
+
+            Text("Garnet paused GPU acceleration after \(status.failCount) consecutive failed boots. macOS is using its basic safe display so you can recover.")
+                .font(.callout)
+
+            HStack(spacing: 10) {
+                Button {
+                    model.resetBootWatchdog()
+                } label: {
+                    Label("Reset Watchdog & Re-enable", systemImage: "arrow.clockwise.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.isBusy)
+
+                Button("Export Diagnostics") {
+                    model.exportDiagnosticsOneClick()
+                }
+                .disabled(model.isExportingDiag)
+
+                if model.isBusy {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            Text("After the reset succeeds, reboot once so Garnet can load with GPU acceleration again.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+        .padding(14)
+        .background(Color.orange.opacity(0.12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+        )
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
     }
 }

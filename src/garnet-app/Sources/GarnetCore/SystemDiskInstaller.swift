@@ -1512,6 +1512,7 @@ public enum SystemDiskInstaller {
         }
 
         let clearedIconCaches = clearIconCachesBestEffort(env: env)
+        let clearedNVRAMKeys = clearBootWatchdogAndRecoveryNVRAMBestEffort(env: env)
         let vulkanCleanupActions = VulkanRoutingManager.performUninstallCleanup(env: env, dryRun: false)
         let openglCleanupActions = OpenGLRoutingManager.performUninstallCleanup(env: env, dryRun: false)
         removeUserCacheJanitorLaunchAgents(env: env)
@@ -1520,6 +1521,7 @@ public enum SystemDiskInstaller {
             try? fm.removeItem(at: vulkanRootURL)
         }
         let cacheNote = clearedIconCaches.isEmpty ? "" : "; cleared \(clearedIconCaches.count) macOS icon cache path(s)"
+        let nvramNote = clearedNVRAMKeys.isEmpty ? "" : "; cleared \(clearedNVRAMKeys.count) Garnet NVRAM watchdog/recovery key(s)"
         let vkNote = vulkanCleanupActions.isEmpty ? "" : "; cleaned \(vulkanCleanupActions.count) Vulkan routing action(s)"
         let glNote = openglCleanupActions.isEmpty ? "" : "; cleaned \(openglCleanupActions.count) OpenGL 4.6 action(s)"
 
@@ -1531,7 +1533,7 @@ public enum SystemDiskInstaller {
             preservedForeignAuxKexts: foreignKexts,
             auxKCRemoved: auxRemoved,
             backupDirectory: backupDir.path,
-            message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote)\(vkNote)\(glNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
+            message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote)\(nvramNote)\(vkNote)\(glNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
         )
     }
 
@@ -1717,6 +1719,25 @@ public enum SystemDiskInstaller {
             throw SystemInstallError.transactionFailed("\(error)")
         }
 
+        var watchdogRebuildNote = ""
+        if !isSandbox {
+            let wdKey = DiagnosticsManager.bootWatchdogNVRAMKey
+            let wdRead = env.runner.run("/usr/sbin/nvram", [wdKey])
+            let wdVal = (wdRead.exitCode == 0) ? DiagnosticsManager.nvramValue(from: wdRead.stdout, key: wdKey) : nil
+            let wdCount = BootWatchdogStatus.parseFailCount(wdVal)
+            if wdCount >= 2 {
+                let rearm = armPostInstallBootWatchdog(env: env)
+                if rearm.armed {
+                    diagnostics.append("Reset parked boot watchdog in NVRAM (GarnetBootWatchdog=\(wdCount) -> 1)")
+                    watchdogRebuildNote = "; reset parked boot watchdog (GarnetBootWatchdog=1)"
+                } else {
+                    let warn = rearm.warning ?? "boot watchdog remains parked (GarnetBootWatchdog=\(wdCount)); run sudo garnetctl watchdog reset before rebooting"
+                    diagnostics.append("WARNING: \(warn)")
+                    watchdogRebuildNote = "; WARNING: \(warn)"
+                }
+            }
+        }
+
         return RebuildAuxResult(
             executed: true,
             dryRun: false,
@@ -1726,7 +1747,7 @@ public enum SystemDiskInstaller {
             backupDirectory: backupDir.path,
             auxKCPath: auxKCPath,
             diagnostics: diagnostics,
-            message: "Rebuilt \(auxKCPath) (layout \(layoutRes.matchedShortId ?? "?"), \(foreignKexts.count) foreign AuxKC kext(s) preserved; userspace bundles and ESP untouched). Reboot required to activate."
+            message: "Rebuilt \(auxKCPath) (layout \(layoutRes.matchedShortId ?? "?"), \(foreignKexts.count) foreign AuxKC kext(s) preserved; userspace bundles and ESP untouched)\(watchdogRebuildNote). Reboot required to activate."
         )
     }
 
@@ -1789,19 +1810,63 @@ public enum SystemDiskInstaller {
     /// Arm the one-shot post-install boot watchdog (GarnetBootWatchdog=1) so the first boot
     /// after install/upgrade increments 1 -> 2 ("armed"), hard power-cycle auto-parks the next boot,
     /// an unhealthy desktop triggers a one-shot recovery reboot, and the first healthy desktop clears
-    /// NVRAM back to zero-wear standby (0). Non-fatal if NVRAM writes are unsupported or on a test sysroot.
+    /// NVRAM back to zero-wear standby (0). Verifies readback so a failed overwrite of a parked
+    /// watchdog (>= 2) surfaces an explicit recovery action instead of failing silently.
     public static func armPostInstallBootWatchdog(env: HostEnvironment) -> (armed: Bool, warning: String?) {
         if env.sysRoot.path != "/" {
             return (false, "skipped one-shot boot watchdog NVRAM arming on test sysroot (\(env.sysRoot.path))")
         }
-        let arg = "\(DiagnosticsManager.bootWatchdogNVRAMKey)=1"
+        let key = DiagnosticsManager.bootWatchdogNVRAMKey
+        let beforeRes = env.runner.run("/usr/sbin/nvram", [key])
+        let beforeVal = (beforeRes.exitCode == 0) ? DiagnosticsManager.nvramValue(from: beforeRes.stdout, key: key) : nil
+        let beforeCount = BootWatchdogStatus.parseFailCount(beforeVal)
+
+        let arg = "\(key)=1"
         let res = env.runner.run("/usr/sbin/nvram", [arg])
-        if res.exitCode == 0 {
+        let afterRes = env.runner.run("/usr/sbin/nvram", [key])
+        let afterVal = (afterRes.exitCode == 0) ? DiagnosticsManager.nvramValue(from: afterRes.stdout, key: key) : nil
+        let afterCount = BootWatchdogStatus.parseFailCount(afterVal)
+
+        if res.exitCode == 0 && afterCount == 1 {
             return (true, nil)
         }
-        let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        let reason = detail.isEmpty ? "nvram exited \(res.exitCode)" : detail
+
+        let reason: String
+        if res.exitCode != 0 {
+            let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            reason = detail.isEmpty ? "nvram exited \(res.exitCode)" : detail
+        } else {
+            reason = "readback returned \(afterVal ?? "<empty>") instead of 1"
+        }
+
+        if afterCount >= 2 || beforeCount >= 2 {
+            let parkedCount = afterCount >= 2 ? afterCount : beforeCount
+            return (
+                false,
+                "ACTION REQUIRED: boot watchdog is still PARKED in NVRAM (GarnetBootWatchdog=\(parkedCount)) because arming \(arg) failed (\(reason)). Run sudo garnetctl watchdog reset (or click Reset Watchdog & Re-enable in Garnet.app) before rebooting or Garnet will stay paused."
+            )
+        }
         return (false, "could not write \(arg) (\(reason))")
+    }
+
+    /// Best-effort deletion of GarnetBootWatchdog and recovery NVRAM keys after live-root uninstall
+    /// commit (matching recover-uninstall.sh). Never touches host NVRAM on test sysroots.
+    @discardableResult
+    public static func clearBootWatchdogAndRecoveryNVRAMBestEffort(env: HostEnvironment) -> [String] {
+        guard env.sysRoot.path == "/" else { return [] }
+        let keys = [
+            DiagnosticsManager.bootWatchdogNVRAMKey,
+            DiagnosticsManager.recoverActionNVRAMKey,
+            DiagnosticsManager.recoverEspStatusNVRAMKey
+        ]
+        var cleared: [String] = []
+        for key in keys {
+            let res = env.runner.run("/usr/sbin/nvram", ["-d", key])
+            if res.exitCode == 0 {
+                cleared.append(key)
+            }
+        }
+        return cleared
     }
 
     /// Best-effort deletion of macOS icon bitmap caches so iconservicesagent and Dock regenerate

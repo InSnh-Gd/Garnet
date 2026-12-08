@@ -183,13 +183,24 @@ struct GarnetCLI {
     // MARK: - Subcommands
 
     private static func cmdPreflight(_ args: [String]) throws -> Int32 {
-        let parsed = try parse(args, valueFlags: ["--payload", "--sysroot"], boolFlags: ["--json", "--no-codesign-verify"])
+        let parsed = try parse(args, valueFlags: ["--payload", "--sysroot", "--mode"], boolFlags: ["--json", "--no-codesign-verify"])
+        let installMode: OpenCoreInstallMode
+        if let modeStr = parsed.options["--mode"] {
+            guard let parsedMode = OpenCoreInstallMode.parseCLI(modeStr) else {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid --mode '\(modeStr)' (expected auxkc or bootkc)"
+                ])
+            }
+            installMode = parsedMode
+        } else {
+            installMode = .auxkc
+        }
         let env = buildEnv(sysRoot: parsed.options["--sysroot"])
         let payloadURL = try resolvePayloadURL(explicit: parsed.options["--payload"])
         let verifySig = try resolveSigVerify(noCodesignVerify: parsed.flags.contains("--no-codesign-verify"), env: env)
 
         let verifiedPayload = try PayloadVerifier.verify(payloadURL: payloadURL, runner: env.runner, verifyCodeSignatures: verifySig)
-        let report = PreflightChecker.run(env: env, payloadURL: payloadURL)
+        let report = PreflightChecker.run(env: env, payloadURL: payloadURL, installMode: installMode)
 
         if parsed.flags.contains("--json") {
             struct PayloadAndPreflight: Encodable {
@@ -534,7 +545,8 @@ struct GarnetCLI {
         if parsed.flags.contains("--json") {
             try emitJSON(rep)
         } else {
-            print("Kexts Loaded: Garnet=\(rep.driverLoaded), GarnetAccel=\(rep.accelLoaded), GarnetPCIBarCompat=\(rep.pciBarCompatLoaded)")
+            let garnetState = rep.driverAttached ? "true" : (rep.driverLoaded ? "true (parked/not attached)" : "false")
+            print("Kexts Loaded: Garnet=\(garnetState), GarnetAccel=\(rep.accelLoaded), GarnetPCIBarCompat=\(rep.pciBarCompatLoaded)")
             print("Installed Version: \(rep.installedVersion ?? "none")")
             if let bs = rep.bootState {
                 let br = rep.bootReason.map { " (reason=\($0))" } ?? ""
@@ -973,7 +985,7 @@ struct GarnetCLI {
     private static func printUsage() {
         print("""
         Usage: garnetctl <command> [options]
-          preflight [--payload <dir>] [--sysroot <dir>] [--json]
+          preflight [--payload <dir>] [--mode auxkc|bootkc] [--sysroot <dir>] [--json]
           validate-oc --config <config.plist> [--mode full|small|auxkc|bootkc] [--bar full|small] [--install-mode auxkc|bootkc] [--amfi anchor|legacy] [--json]
           configure-oc --config <EFI-or-config.plist> [--mode full|small|auxkc|bootkc] [--bar full|small] [--install-mode auxkc|bootkc] [--amfi anchor|legacy] [--seal-ssv] [--payload <dir>] [--json]
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]

@@ -153,6 +153,36 @@ public struct PCIGPUInfo: Codable, Equatable, Sendable {
     public var isRDNA4: Bool {
         isNavi44 || isNavi48
     }
+
+    public static func fallbackDisplayName(vendorID: UInt32, deviceID: UInt32, revisionID: UInt32?) -> String? {
+        guard vendorID == 0x1002 else { return nil }
+        let rev = revisionID.map { $0 & 0xFF }
+        switch deviceID {
+        case 0x7590:
+            switch rev {
+            case 0xC0: return "AMD Radeon RX 9060 XT"
+            case 0xC1: return "AMD Radeon RX 9060 XT LP"
+            case 0xC7: return "AMD Radeon RX 9060"
+            default:   return "AMD Radeon RX 9060 XT"
+            }
+        case 0x7550:
+            switch rev {
+            case 0xC0: return "AMD Radeon RX 9070 XT"
+            case 0xC2: return "AMD Radeon RX 9070 GRE"
+            case 0xC3: return "AMD Radeon RX 9070"
+            default:   return "AMD Radeon RX 9070/XT"
+            }
+        case 0x7551:
+            switch rev {
+            case 0xC0: return "AMD Radeon AI PRO R9700"
+            case 0xC1: return "AMD Radeon AI PRO R9700S"
+            case 0xC8: return "AMD Radeon AI PRO R9600D"
+            default:   return "AMD Radeon AI PRO R9700"
+            }
+        default:
+            return nil
+        }
+    }
 }
 
 public struct SIPStatusInfo: Codable, Equatable, Sendable {
@@ -789,12 +819,15 @@ public struct HostEnvironment: Sendable {
             if let v = curVendor, let d = curDevice, let c = curClass {
                 // PCI display controller base class is 0x03 (little-endian raw dword: byte 2 == 0x03 -> 0x030000..0x03ffff)
                 if (c >> 16) == 0x03 {
+                    let resolvedModel = curModel.isEmpty
+                        ? (PCIGPUInfo.fallbackDisplayName(vendorID: v, deviceID: d, revisionID: curRevision) ?? "Unknown GPU")
+                        : curModel
                     gpus.append(PCIGPUInfo(
                         vendorID: v,
                         deviceID: d,
                         revisionID: curRevision,
                         classCode: c,
-                        model: curModel.isEmpty ? "Unknown GPU" : curModel,
+                        model: resolvedModel,
                         hasAssignedAddresses: curHasAssigned,
                         maxAssignedBarSizeBytes: curMaxBar
                     ))

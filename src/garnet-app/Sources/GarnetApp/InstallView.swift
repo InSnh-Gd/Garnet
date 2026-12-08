@@ -15,6 +15,10 @@ struct InstallView: View {
                 .padding(.vertical, 14)
             Divider()
 
+            if let st = model.runtimeStatus, st.bootWatchdog.state == .parked {
+                BootWatchdogParkedBanner(model: model, status: st.bootWatchdog)
+            }
+
             Form {
                 if let me = model.runtimeStatus?.mediaExtension,
                    me.needsUserAction || (model.showPostInstallMediaExtCard && me.embedded) {
@@ -309,6 +313,7 @@ struct InstallView: View {
     private func iconName(level: String) -> String {
         switch level {
         case "PASS": return "checkmark.circle.fill"
+        case "INFO": return "info.circle.fill"
         case "WARN": return "exclamationmark.triangle.fill"
         default: return "xmark.octagon.fill"
         }
@@ -317,6 +322,7 @@ struct InstallView: View {
     private func color(level: String) -> Color {
         switch level {
         case "PASS": return .green
+        case "INFO": return .blue
         case "WARN": return .orange
         default: return .red
         }

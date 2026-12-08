@@ -284,13 +284,22 @@ public enum PreflightChecker {
             }
         }
 
-        // SIP gate (can be resolved by user via OpenCore reboot)
+        // SIP gate (can be resolved by user via OpenCore reboot; Full SIP BootKC needs no AuxKC mutation)
         let sip = env.readSIPStatus()
+        let sipPassed = isBootKC ? true : sip.readyForAuxKC
+        let sipDetail: String
+        if isBootKC {
+            sipDetail = sip.readyForAuxKC
+                ? "Full SIP BootKC mode selected (host currently allows AuxKC: \(sip.detail); you may lock SIP to 0x00000000 after configuring EFI/OC for BootKC)"
+                : "Full SIP BootKC mode compatible (no AuxKC or /Library/Extensions mutation; \(sip.detail))"
+        } else {
+            sipDetail = sip.detail
+        }
         checks.append(PreflightCheckItem(
             name: "SIP / AuxKC Policy",
-            passed: sip.readyForAuxKC,
-            level: sip.readyForAuxKC ? "PASS" : "WARN",
-            detail: sip.detail
+            passed: sipPassed,
+            level: sipPassed ? "PASS" : "WARN",
+            detail: sipDetail
         ))
 
         // AMFI / Trust-Anchor readiness (advisory; resolved via OpenCore config + reboot)
@@ -335,6 +344,39 @@ public enum PreflightChecker {
             passed: bootArgsReady,
             level: bootArgsReady ? "PASS" : "WARN",
             detail: bootArgsDetail
+        ))
+
+        // Boot watchdog state (advisory: warns loudly when NVRAM counter is parked >= 2)
+        let wdKey = DiagnosticsManager.bootWatchdogNVRAMKey
+        let wdRes = env.runner.run("/usr/sbin/nvram", [wdKey])
+        let wdRaw = (wdRes.exitCode == 0) ? DiagnosticsManager.nvramValue(from: wdRes.stdout, key: wdKey) : nil
+        let wdCount = BootWatchdogStatus.parseFailCount(wdRaw)
+        let wdBypassed = currentBootTokens.contains("garnet-watchdog=0")
+        let wdPassed: Bool
+        let wdLevel: String
+        let wdDetail: String
+        if wdBypassed {
+            wdPassed = true
+            wdLevel = "PASS"
+            wdDetail = "Bypassed by garnet-watchdog=0 (NVRAM GarnetBootWatchdog=\(wdCount))"
+        } else if wdCount >= 2 {
+            wdPassed = false
+            wdLevel = "WARN"
+            wdDetail = "Boot watchdog is parked in NVRAM (GarnetBootWatchdog=\(wdCount)); Garnet will remain paused until cleared. Click Reset Watchdog & Re-enable, run sudo garnetctl watchdog reset, or reinstall Garnet before rebooting."
+        } else if wdCount == 1 {
+            wdPassed = true
+            wdLevel = "PASS"
+            wdDetail = "Armed for next boot (GarnetBootWatchdog=1)"
+        } else {
+            wdPassed = true
+            wdLevel = "PASS"
+            wdDetail = "Standby (zero-wear NVRAM mode; no parked failure count)"
+        }
+        checks.append(PreflightCheckItem(
+            name: "Boot Watchdog",
+            passed: wdPassed,
+            level: wdLevel,
+            detail: wdDetail
         ))
 
         let overall: PreflightStatus

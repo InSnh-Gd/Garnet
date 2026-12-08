@@ -756,6 +756,10 @@ struct GarnetCoreTestsRunner {
         var nvramRecoverEspStatusValue: String?
         var nvramDeleteNoop = false
         var nvramWriteFail = false
+        var nvramWriteNoop = false
+        var hdauIoreg = "+-o GarnetHDAU  <class GarnetHDAU>\n"
+        var bootFbHoldIoreg = "+-o GarnetBootFramebufferHold  <class GarnetBootFramebufferHold>\n"
+        var dmesgStdout = "Garnet: early boot msgbuf for /Users/alice/test\n"
         var logBootHistory24hStdout: String?
         var pluginkitStdout = ""
         var pluginkitByIdStdout = ""
@@ -801,14 +805,16 @@ struct GarnetCoreTestsRunner {
                     if nvramWriteFail {
                         return CommandResult(exitCode: 1, stdout: "", stderr: "nvram: write unsupported")
                     }
-                    let key = String(first[..<eqIdx])
-                    let val = String(first[first.index(after: eqIdx)...])
-                    if key == DiagnosticsManager.bootWatchdogNVRAMKey {
-                        nvramWatchdogValue = val
-                    } else if key == DiagnosticsManager.recoverActionNVRAMKey {
-                        nvramRecoverActionValue = val
-                    } else if key == DiagnosticsManager.recoverEspStatusNVRAMKey {
-                        nvramRecoverEspStatusValue = val
+                    if !nvramWriteNoop {
+                        let key = String(first[..<eqIdx])
+                        let val = String(first[first.index(after: eqIdx)...])
+                        if key == DiagnosticsManager.bootWatchdogNVRAMKey {
+                            nvramWatchdogValue = val
+                        } else if key == DiagnosticsManager.recoverActionNVRAMKey {
+                            nvramRecoverActionValue = val
+                        } else if key == DiagnosticsManager.recoverEspStatusNVRAMKey {
+                            nvramRecoverEspStatusValue = val
+                        }
                     }
                     return CommandResult(exitCode: 0, stdout: "", stderr: "")
                 }
@@ -878,7 +884,12 @@ struct GarnetCoreTestsRunner {
                 if arguments.contains("IOAccelGarnetNativeClient") { return CommandResult(exitCode: 0, stdout: nativeClientIoreg, stderr: "") }
                 if arguments.contains("GarnetUserClient") { return CommandResult(exitCode: 0, stdout: driverUserClientIoreg, stderr: "") }
                 if arguments.contains("AMDGarnetPrimaryFramebuffer") { return CommandResult(exitCode: 0, stdout: "+-o AMDGarnetPrimaryFramebuffer\n", stderr: "") }
+                if arguments.contains("GarnetHDAU") { return CommandResult(exitCode: 0, stdout: hdauIoreg, stderr: "") }
+                if arguments.contains("GarnetBootFramebufferHold") { return CommandResult(exitCode: 0, stdout: bootFbHoldIoreg, stderr: "") }
                 if arguments.contains("AMFIAnchor") { return CommandResult(exitCode: 0, stdout: amfiAnchorIoreg, stderr: "") }
+            }
+            if executable == "/sbin/dmesg" {
+                return CommandResult(exitCode: 0, stdout: dmesgStdout, stderr: "")
             }
             if executable.hasSuffix("native-bundle-check") {
                 return CommandResult(exitCode: bundleCheckExit, stdout: bundleCheckExit == 0 ? "ok\n" : "", stderr: bundleCheckExit == 0 ? "" : "bundle check failed")
@@ -5236,6 +5247,223 @@ struct GarnetCoreTestsRunner {
               !armSandbox.armed
               && armSandbox.warning != nil
               && !wdMock.calls.contains { $0.exe == "/usr/sbin/nvram" })
+
+        // 8b. armPostInstallBootWatchdog verifies readback and alerts loudly when parked (>= 2) fails
+        wdMock.calls.removeAll()
+        wdMock.nvramWatchdogValue = "2"
+        wdMock.nvramWriteFail = false
+        wdMock.nvramWriteNoop = false
+        let armUnparkOK = SystemDiskInstaller.armPostInstallBootWatchdog(env: realRootEnv)
+        check("armPostInstallBootWatchdog clears parked count 2 -> 1 and verifies readback",
+              armUnparkOK.armed && armUnparkOK.warning == nil && wdMock.nvramWatchdogValue == "1")
+
+        wdMock.calls.removeAll()
+        wdMock.nvramWatchdogValue = "2"
+        wdMock.nvramWriteFail = true
+        let armParkedWriteFail = SystemDiskInstaller.armPostInstallBootWatchdog(env: realRootEnv)
+        check("armPostInstallBootWatchdog emits ACTION REQUIRED with watchdog reset hint when write fails while parked",
+              !armParkedWriteFail.armed
+              && (armParkedWriteFail.warning?.contains("ACTION REQUIRED") ?? false)
+              && (armParkedWriteFail.warning?.contains("sudo garnetctl watchdog reset") ?? false))
+
+        wdMock.calls.removeAll()
+        wdMock.nvramWatchdogValue = "2"
+        wdMock.nvramWriteFail = false
+        wdMock.nvramWriteNoop = true
+        let armParkedReadbackFail = SystemDiskInstaller.armPostInstallBootWatchdog(env: realRootEnv)
+        check("armPostInstallBootWatchdog catches silent write no-op via readback when parked",
+              !armParkedReadbackFail.armed
+              && (armParkedReadbackFail.warning?.contains("ACTION REQUIRED") ?? false)
+              && (armParkedReadbackFail.warning?.contains("readback returned 2") ?? false)
+              && (armParkedReadbackFail.warning?.contains("sudo garnetctl watchdog reset") ?? false))
+        wdMock.nvramWriteNoop = false
+
+        // 8c. Uninstall clears GarnetBootWatchdog and recovery NVRAM keys on live root only
+        wdMock.calls.removeAll()
+        wdMock.nvramWatchdogValue = "2"
+        wdMock.nvramRecoverActionValue = "uninstall"
+        wdMock.nvramRecoverEspStatusValue = "ok"
+        let clearedLive = SystemDiskInstaller.clearBootWatchdogAndRecoveryNVRAMBestEffort(env: realRootEnv)
+        check("clearBootWatchdogAndRecoveryNVRAMBestEffort clears all 3 keys on live root",
+              clearedLive.count == 3
+              && wdMock.nvramWatchdogValue == nil
+              && wdMock.nvramRecoverActionValue == nil
+              && wdMock.nvramRecoverEspStatusValue == nil)
+
+        wdMock.calls.removeAll()
+        wdMock.nvramWatchdogValue = "2"
+        let clearedSandbox = SystemDiskInstaller.clearBootWatchdogAndRecoveryNVRAMBestEffort(env: sandboxEnv)
+        check("clearBootWatchdogAndRecoveryNVRAMBestEffort never touches host NVRAM on test sysroot",
+              clearedSandbox.isEmpty
+              && wdMock.nvramWatchdogValue == "2"
+              && !wdMock.calls.contains { $0.exe == "/usr/sbin/nvram" })
+    }
+
+    static func runWatchdogHdauAndDiagGapTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("watchdog-hdau-diag-gaps")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // 1. RuntimeStatusReport exposes driverAttached distinct from driverLoaded
+        let mock = MockCommandRunner()
+        let env = HostEnvironment(sysRoot: root, runner: mock, effectiveUID: 501)
+        mock.kmutilLoaded = "org.garnet.driver\norg.garnet.pcibarcompat"
+        mock.garnetDriverIoreg = ""
+        mock.nvramWatchdogValue = "2"
+        let parkedStatus = DiagnosticsManager.collectStatus(env: env)
+        check("collectStatus reports driverLoaded=true, driverAttached=false when kext loaded but GarnetDriver parked",
+              parkedStatus.driverLoaded && !parkedStatus.driverAttached && parkedStatus.bootWatchdog.state == .parked)
+
+        mock.garnetDriverIoreg = "\"Garnet,BootState\" = \"ARMED\"\n\"Garnet,Watchdog\" = \"healthy\""
+        mock.nvramWatchdogValue = nil
+        let attachedStatus = DiagnosticsManager.collectStatus(env: env)
+        check("collectStatus reports driverLoaded=true, driverAttached=true when GarnetDriver is attached",
+              attachedStatus.driverLoaded && attachedStatus.driverAttached && attachedStatus.bootWatchdog.state == .healthy)
+
+        // 2. PCI GPU fallback display names when IOPCIDevice has no model property
+        let noModelCases: [(String, String, String, String)] = [
+            ("02100000", "90750000", "c0000000", "AMD Radeon RX 9060 XT"),
+            ("02100000", "90750000", "c1000000", "AMD Radeon RX 9060 XT LP"),
+            ("02100000", "90750000", "c7000000", "AMD Radeon RX 9060"),
+            ("02100000", "50750000", "c0000000", "AMD Radeon RX 9070 XT"),
+            ("02100000", "50750000", "c2000000", "AMD Radeon RX 9070 GRE"),
+            ("02100000", "50750000", "c3000000", "AMD Radeon RX 9070"),
+            ("02100000", "51750000", "c0000000", "AMD Radeon AI PRO R9700"),
+            ("02100000", "51750000", "c1000000", "AMD Radeon AI PRO R9700S"),
+            ("02100000", "51750000", "c8000000", "AMD Radeon AI PRO R9600D")
+        ]
+        var allFallbackMatched = true
+        for (vHex, dHex, rHex, expectedName) in noModelCases {
+            mock.pciGPUsIoreg = """
+            +-o GFX0@0  <class IOPCIDevice>
+                "vendor-id" = <\(vHex)>
+                "device-id" = <\(dHex)>
+                "revision-id" = <\(rHex)>
+                "class-code" = <00000300>
+            """
+            let parsed = env.readPCIGPUs()
+            if parsed.first?.model != expectedName {
+                allFallbackMatched = false
+            }
+        }
+        check("readPCIGPUs resolves Navi 44 and Navi 48 fallback display names when IOPCIDevice omits model",
+              allFallbackMatched)
+
+        // Restore Navi 44 RX 9060 XT (no model property) for preflight + Full SIP BootKC checks
+        mock.pciGPUsIoreg = """
+        +-o GFX0@0  <class IOPCIDevice>
+            "vendor-id" = <02100000>
+            "device-id" = <90750000>
+            "revision-id" = <c0000000>
+            "class-code" = <00000300>
+            "assigned-addresses" = <00000000 00000000 00000000 00000004 00000000>
+        """
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let fix = try buildSyntheticKCsAndPayload(root: root, iopciData: iopci)
+        let kcEnv = HostEnvironment(
+            sysRoot: root,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: mock,
+            effectiveUID: 501
+        )
+
+        // 3. Full SIP BootKC preflight passes SIP check and reports overallStatus=.ready + parked watchdog WARN
+        mock.csrutilStatus = "System Integrity Protection status: enabled."
+        mock.optionsIoreg = "\"csr-active-config\" = <00000000>\n\"boot-args\" = \"-v\""
+        mock.nvramWatchdogValue = "2"
+        let fullSipBootKCPreflight = PreflightChecker.run(env: kcEnv, payloadURL: fix.payloadDir, installMode: .bootkc)
+        let sipItem = fullSipBootKCPreflight.checks.first(where: { $0.name == "SIP / AuxKC Policy" })
+        let wdItem = fullSipBootKCPreflight.checks.first(where: { $0.name == "Boot Watchdog" })
+        let gpuItem = fullSipBootKCPreflight.checks.first(where: { $0.name == "GPU Hardware" })
+        check("PreflightChecker passes SIP check in Full SIP BootKC mode, resolves RX 9060 XT name, and warns on parked watchdog",
+              fullSipBootKCPreflight.overallStatus == .ready
+              && fullSipBootKCPreflight.canInstall
+              && sipItem?.passed == true
+              && sipItem?.level == "PASS"
+              && (gpuItem?.detail.contains("AMD Radeon RX 9060 XT") ?? false)
+              && wdItem?.passed == false
+              && wdItem?.level == "WARN"
+              && (wdItem?.detail.contains("garnetctl watchdog reset") ?? false))
+
+        mock.nvramWatchdogValue = nil
+        let standbyPreflight = PreflightChecker.run(env: kcEnv, payloadURL: fix.payloadDir, installMode: .bootkc)
+        let wdStandbyItem = standbyPreflight.checks.first(where: { $0.name == "Boot Watchdog" })
+        check("PreflightChecker reports Boot Watchdog PASS when standby",
+              wdStandbyItem?.passed == true && wdStandbyItem?.level == "PASS")
+
+        // 4. DiagnosticsManager.inferredInstallMode infers .bootkc under Full SIP when /L/E/Garnet.kext is absent
+        check("inferredInstallMode returns .bootkc on Full SIP host without /L/E/Garnet.kext",
+              DiagnosticsManager.inferredInstallMode(env: kcEnv) == .bootkc)
+
+        // 5. Diagnostics export fixes: sandbox filter, dmesg (root vs non-root), firmware/recovery paths, HDAU/Hold ioreg, recovery.log summary, BootKC preflight
+        let rootEnv = HostEnvironment(
+            sysRoot: root,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: mock,
+            effectiveUID: 0
+        )
+        try fm.createDirectory(at: rootEnv.url(forSystemPath: GarnetPaths.firmwareDir), withIntermediateDirectories: true)
+        try "sha256  psp_14_0_2_sos.bin\n".write(
+            to: rootEnv.url(forSystemPath: GarnetPaths.firmwareManifestPath),
+            atomically: true,
+            encoding: .utf8
+        )
+        try fm.createDirectory(at: rootEnv.url(forSystemPath: GarnetPaths.launchDaemonsDir), withIntermediateDirectories: true)
+        try "<plist/>".write(
+            to: rootEnv.url(forSystemPath: GarnetPaths.recoveryDaemonPath),
+            atomically: true,
+            encoding: .utf8
+        )
+        mock.calls.removeAll()
+
+        let rootArchive = root.appendingPathComponent("root-diag.tar.gz")
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: rootArchive, env: rootEnv, payloadURL: fix.payloadDir)
+        let rootExtract = root.appendingPathComponent("root-extract")
+        try fm.createDirectory(at: rootExtract, withIntermediateDirectories: true)
+        _ = runSystemTar(["-xzf", rootArchive.path, "-C", rootExtract.path])
+
+        let k15Pred = mock.calls.first(where: { $0.exe == "/usr/bin/log" && $0.args.contains("15m") })?.args.last ?? ""
+        let b24Pred = mock.calls.first(where: { $0.exe == "/usr/bin/log" && $0.args.contains("24h") })?.args.last ?? ""
+        let dmesgText = (try? String(contentsOf: rootExtract.appendingPathComponent("dmesg.txt"), encoding: .utf8)) ?? ""
+        let actText = (try? String(contentsOf: rootExtract.appendingPathComponent("activation-state.txt"), encoding: .utf8)) ?? ""
+        let accelDispText = (try? String(contentsOf: rootExtract.appendingPathComponent("ioreg-accel-display.txt"), encoding: .utf8)) ?? ""
+        let summaryText = (try? String(contentsOf: rootExtract.appendingPathComponent("capture-summary.txt"), encoding: .utf8)) ?? ""
+        let exportedPreflight = try JSONDecoder().decode(
+            PreflightReport.self,
+            from: try Data(contentsOf: rootExtract.appendingPathComponent("preflight.json"))
+        )
+
+        check("exportSanitizedDiagnostics filters sandbox.reporting, captures root dmesg, HDAU/Hold ioreg, BootKC activation paths, recovery.log summary, and inferred BootKC preflight",
+              k15Pred.contains("subsystem != \"com.apple.sandbox.reporting\"")
+              && b24Pred.contains("subsystem != \"com.apple.sandbox.reporting\"")
+              && dmesgText.contains("Garnet: early boot msgbuf for /Users/<USER>/test")
+              && !dmesgText.contains("/Users/alice")
+              && actText.contains(GarnetPaths.firmwareDir)
+              && actText.contains(GarnetPaths.firmwareManifestPath)
+              && actText.contains(GarnetPaths.recoveryDaemonPath)
+              && accelDispText.contains("GarnetHDAU")
+              && accelDispText.contains("GarnetBootFramebufferHold")
+              && summaryText.contains("artifact.recovery.log=absent_or_nonregular")
+              && summaryText.contains("artifact.preflight.json=written(mode=bootkc)")
+              && exportedPreflight.overallStatus == .ready
+              && exportedPreflight.canInstall)
+
+        // Non-root export skips /sbin/dmesg and records skip line
+        mock.calls.removeAll()
+        let userArchive = root.appendingPathComponent("user-diag.tar.gz")
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: userArchive, env: kcEnv)
+        let userExtract = root.appendingPathComponent("user-extract")
+        try fm.createDirectory(at: userExtract, withIntermediateDirectories: true)
+        _ = runSystemTar(["-xzf", userArchive.path, "-C", userExtract.path])
+        let userSummary = (try? String(contentsOf: userExtract.appendingPathComponent("capture-summary.txt"), encoding: .utf8)) ?? ""
+        check("exportSanitizedDiagnostics skips /sbin/dmesg when non-root",
+              !mock.calls.contains(where: { $0.exe == "/sbin/dmesg" })
+              && !fm.fileExists(atPath: userExtract.appendingPathComponent("dmesg.txt").path)
+              && userSummary.contains("artifact.dmesg.txt=skipped(uid=501)"))
     }
 
     static func runProcessCommandRunnerTests() {
@@ -5270,6 +5498,7 @@ struct GarnetCoreTestsRunner {
             try runDualDisplayTests(tempRoot: tempRoot)
             try runDiagnosticsProcessAndTraceTests(tempRoot: tempRoot)
             try runDiagnosticsProvenanceAndRecoveryTests(tempRoot: tempRoot)
+            try runWatchdogHdauAndDiagGapTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)
             try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runHardwareVideoSelfcheckTests(tempRoot: tempRoot) { name, result in check(name, result) }

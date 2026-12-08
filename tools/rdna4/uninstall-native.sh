@@ -528,6 +528,29 @@ remove_legacy "$backup"
 sync
 committed=1
 trap - EXIT
+clear_uninstall_nvram_keys() {
+    local nvram_bin=${GARNET_NVRAM_BIN:-} key
+    if [ -n "$R" ] && [ -z "$nvram_bin" ]; then
+        return 0
+    fi
+    if [ -z "$nvram_bin" ]; then
+        if [ -x /usr/sbin/nvram ]; then
+            nvram_bin=/usr/sbin/nvram
+        elif command -v nvram >/dev/null 2>&1; then
+            nvram_bin=$(command -v nvram)
+        else
+            return 0
+        fi
+    fi
+    for key in \
+        '6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog' \
+        '6E727447-6172-4E65-9452-65636F766572:GarnetRecoverAction' \
+        '6E727447-6172-4E65-9452-65636F766572:GarnetRecoverEspStatus'; do
+        "$nvram_bin" -d "$key" >/dev/null 2>&1 || :
+    done
+    note 'watchdog: cleared GarnetBootWatchdog and recovery NVRAM keys (best-effort)'
+}
+[ "$legacy_only" -eq 1 ] || clear_uninstall_nvram_keys
 [ "$legacy_only" -eq 1 ] || restore_managed_bottle_opengl32
 [ "$legacy_only" -eq 1 ] || remove_user_cache_janitor_plists
 [ "$legacy_only" -eq 1 ] || rmdir "$R/Library/Vulkan" >/dev/null 2>&1 || :
