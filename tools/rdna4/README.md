@@ -23,7 +23,7 @@ AuxKC mode (`--mode auxkc`, the script's legacy CLI default when `--mode` is omi
 - `check-objc-selectors.py`: offline static completeness check verifying that unguarded Garnet-internal Objective-C selectors declared or called in `src/garnet-metal/` have matching `@implementation` definitions.
 - `build_identity.py`: enforces standalone `Garnet`/`GarnetAccel` bundle identities (rejecting any `Lilu` dependency or retired pre-Garnet token), deterministic local source snapshots, release payload verification, and the `garnet-delivery-v1` manifest contract. Uses only Python's standard library and local Git.
 - `build-all.sh OUT_DIR`: builds one matched, signed standalone Garnet payload (`OUT_DIR/payload`, outside the repo). Requires `MKSDK`, `GARNET_LAYOUT_OUT`, and `GARNET_KC_WORK` (holding target `kc/` and carved `kexts/`), plus `GARNET_RADV_LIB` or `GARNET_MESA_SRC`, `GARNET_XLATE_LIB` or `GARNET_M2V_SRC`, and `RDNA4_VK_INC` (default `-I$GARNET_MESA_SRC/include`). `CHIPS` defaults to `navi44` and accepts `navi44`, `navi48`, or unified `'navi48 navi44'` (`RDNA4_RELEASE=1` maps those to `TARGET_SILICON` `navi44`, `navi48`, or `rdna4` and implies `RDNA4_BUILD_PCIBARCOMPAT=1`). Set `GARNET_BUILD_BOOTKC=1` with `GARNET_SIGN_CA_DIR` to build Full SIP BootKC late-bind kexts (`GARNET_BOOTKC_LATEBIND=1`, `GARNET_EMBED_FW=0`) under `optional/bootkc/` and stage SHA-256 verified blobs under `firmware/`. Default-ON payload component switches are `GARNET_BUILD_MEDIA_EXT=1` (stages sibling `OUT_DIR/GarnetVideoDecoder.appex` whenever `RDNA4_RELEASE=1` or `src/garnet-media-ext/Makefile` and Vulkan headers are present), `GARNET_BUILD_DISPLAY_AUDIO=1`, `GARNET_BUILD_AFMF=1`, and `GARNET_BUILD_GARNETCTL=1` (set any to `=0` to skip). Optional inputs include `GARNET_VT_LIB` (auto-built under `RDNA4_RELEASE=1` or `GARNET_BUILD_VT=1` unless `GARNET_BUILD_VT=0`), `GARNET_FFX_SDK` + `GARNET_FSR3_SHADERS` (built-in FSR 3.1.6 recorded as `BUILD_METAL_FSR3=builtin-hlsl`), `RDNA4_RECOVER_EFI`, `GARNET_SIGN_CA_DIR`, and `GARNET_AMFIANCHOR_KEXT`. A non-empty source `spvcache` with paired `.spv`/`.meta.json` files is mandatory, and the extracted bundle must contain the same counts. Writes `MANIFEST.txt`, `LOCAL-SOURCE-MANIFEST.txt`, and `SHA256SUMS`, and never installs or loads anything.
-- `build-native-tools.sh OUT_DIR`: builds the signed x86_64 userspace tools (`native-bundle-check`, `mtlprobe-direct`, `garnettest`) without writing into the repo.
+- `build-native-tools.sh OUT_DIR`: builds the signed x86_64 userspace tools (`native-bundle-check`, `mtlprobe-direct`, `garnettest`, `coreml-check`) without writing into the repo. Set `GARNET_SIGN_CA_DIR` to CA-sign the built tools with `sign-with-anchor.sh`.
 - `build-release-dmg.sh <release_payload_dir> <out_dir> [version] [media_ext_appex]`: packages `Garnet.app` (embedding `GarnetVideoDecoder.appex` under `Contents/PlugIns/` when present), `garnetctl`, and the verified release payload into a compressed macOS `.dmg` and companion `.zip`. Supports `GARNET_DMG_FORMAT` (`ULMO`, `ULFO`, `UDZO`) and CA signing via `SIGN=1 GARNET_SIGN_CA_DIR=...`.
 - `build-vulkan-loader.sh [VULKAN_LOADER_SRC] OUT_DIR`: builds thin x86_64 Khronos `libvulkan.1.dylib` from the `deps/deps.lock` pin and generates the Mach-O re-export bridge `libMoltenVK.dylib` (`--bridge-only LIBVULKAN_DYLIB OUT_DIR` rebuilds only the bridge).
 - `build-zink-gl.sh`: builds thin x86_64 macOS OpenGL 4.6 / GLES 3.2 Zink runtime libraries and `garnet-gl-test` against Mesa and pinned GLFW (`optional/gl/`).
@@ -74,6 +74,25 @@ Release mode adds provenance and layout-variant selection assets while covering 
 - Sibling `OUT_DIR/GarnetVideoDecoder.appex` (system-wide AV1/VP9 MediaExtension embedded into `Garnet.app`).
 - `default-app-denylist.txt` (template initialized to `/Library/Application Support/Garnet/native/app-denylist.txt`).
 - `MANIFEST.txt` fields `RELEASE_MODE=1`, `TARGET_SILICON` (`navi44`, `navi48`, or `rdna4`), `TARGET_PCI_IDS` (`1002:7590`, `1002:7550,1002:7551`, or `1002:7590,1002:7550,1002:7551`), `DEFAULT_LAYOUT_ID=<sha256>`, and `AMD_FIRMWARE_LICENSE=LICENSE.amdgpu`.
+
+## CoreML validation
+
+`build-native-tools.sh` also produces `coreml-check`. It compiles
+`tools/rdna4/models/coreml-conv.mlmodel` at runtime and runs the same two-layer
+convolution under `.cpuOnly`, `.cpuAndGPU`, and `.all`, comparing every round
+with the CPU result (max absolute difference `5e-3`, matching top-1):
+
+```sh
+coreml-check tools/rdna4/models/coreml-conv.mlmodel --rounds 20
+```
+
+Run it once in the default configuration and once with `GARNET_METAL4=1` in the
+environment. The first line reports the Metal device name and whether Metal 4
+was requested; the command fails on a shape, non-finite value, or numeric
+mismatch, and on a top-1 mismatch when the CPU result has a decisive margin.
+`COREML_CHECK_CHANNELS` overrides the input channel count for diagnostic models.
+`tools/rdna4/models/make-conv-model.py` regenerates the fixture and prints its
+SHA-256; it needs `coremltools` and is not part of the build.
 
 ## Build identity and recovery tests
 
