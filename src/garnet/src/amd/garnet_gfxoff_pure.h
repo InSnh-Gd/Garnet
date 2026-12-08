@@ -94,6 +94,18 @@ inline bool sdma_use_bar2_doorbell_only(bool bar2Mapped, uint64_t offs, uint64_t
     return bar2Mapped && offs <= bar2Size && (bar2Size - offs) >= 8ull;
 }
 
+// Clean S5 Shutdown already sent DisallowGfxOff before setting wakeUnverified;
+// allow gfx_off_teardown() to report success iff GC was confirmed awake and unfaulted.
+inline bool teardown_already_awake_on_shutdown(bool shutdownSeen, bool faulted, bool hwDisallowed) {
+    return shutdownSeen && !faulted && hwDisallowed;
+}
+
+// Fail-closed gate for post-quarantine GC MMIO teardown (RLC CG, SDMA, MES, CP)
+// inside bringup_hw_suspend() after gfx_off_teardown().
+inline bool gc_teardown_mmio_allowed(bool smuFaulted, bool teardownOk, bool hwAwakeForTeardown) {
+    return !smuFaulted && teardownOk && hwAwakeForTeardown;
+}
+
 enum class Action : uint8_t {
     None          = 0, // No SMU mailbox or timer action needed.
     SendDisallow  = 1, // 0 -> 1 while hw_disallowed == false: send PPSMC::DisallowGfxOff and commit().

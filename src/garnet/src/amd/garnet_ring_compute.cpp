@@ -116,7 +116,6 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
             return kIOReturnAborted;
         }
         const uint64_t retired = kcq_seq_read();
-        const uint64_t nowNs = n1c_now_ns();
         const uint64_t prevEmitted = __atomic_load_n(&gKcqEmitted, __ATOMIC_RELAXED);
         nextRaw = prevEmitted + 1ull;
         taggedSeq = seq_with_ring(nextRaw, true);
@@ -176,15 +175,18 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
         gKcqLastSessionId = s->id;
         gKcqLastVmid      = vmid;
         gKcqLastNSigs     = nSigs;
-        __atomic_store_n(&gKcqEmitted, nextRaw, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&gKcqSubmitCount, 1ull, __ATOMIC_RELAXED);
+        // Kick gKcqHang and record owner BEFORE publishing gKcqEmitted so a concurrent
+        // hang_poll() on cold start or post-idle never sees nextRaw with stale tProgress.
+        const uint64_t kickNs = n1c_now_ns();
         rdna4native::g2::owner_note(gKcqOwners, nextRaw, static_cast<uint8_t>(s->slot), s->id,
-                                    0ull, static_cast<uint8_t>(vmid), nowNs);
-        ring_note_submit_stamp(taggedSeq, s->slot, nowNs);
+                                    0ull, static_cast<uint8_t>(vmid), kickNs);
+        ring_note_submit_stamp(taggedSeq, s->slot, kickNs);
         {
             ScopedLock hl(gHangLock);
-            hang_kick(gKcqHang, retired, nextRaw - 1ull, nowNs);
+            hang_kick(gKcqHang, retired, nextRaw - 1ull, kickNs);
         }
+        __atomic_store_n(&gKcqEmitted, nextRaw, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gKcqSubmitCount, 1ull, __ATOMIC_RELAXED);
     }
 
     // Acquire gVmidLock ONLY after releasing gKcqRingLock (canonical order: gVmidLock -> gKcqRingLock).
@@ -266,6 +268,13 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
         ScopedLock rl(gKcqRingLock);
         emitted = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
         const uint64_t retired = kcq_seq_read();
+        if (!isDiag && retired >= emitted) {
+            ScopedLock hl(gHangLock);
+            gKcqHang.hung        = false;
+            gKcqHang.lastRetired = retired;
+            gKcqHang.tProgress   = n1c_now_ns();
+            return kIOReturnSuccess;
+        }
         priorAttempts = gG2Stat.attempts + gKcqResetStat.attempts;
         if (guiltySlot < kMaxSessions && guiltyId != 0u) {
             guiltyKnown = true;

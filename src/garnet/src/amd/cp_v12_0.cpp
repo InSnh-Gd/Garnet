@@ -472,10 +472,14 @@ kern_return_t cp_submit_write_data_test(DeviceContext &dev, GMCContext &gmc,
     return (got == kMagic) ? kIOReturnSuccess : kIOReturnIOError;
 }
 
-kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t timeout_us) {
+kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t timeout_us,
+                           bool callerHoldsGfxOff) {
     if (!cp.inited || !dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) {
         return kIOReturnNotReady;
     }
+    ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+    if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) return kIOReturnNotReady;
     const uint32_t scratch = cp_reg(dev, CPRegs::SCRATCH_REG0);
     if (scratch < kPM4UconfigStart || scratch >= kPM4UconfigEnd) return kIOReturnBadArgument;
 
@@ -509,6 +513,7 @@ kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t tim
 
 kern_return_t cp_enable(const DeviceContext &dev, bool enable) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
+    if (!dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
     const uint32_t reg = cp_reg(dev, CPRegs::CP_ME_CNTL);
     uint32_t tmp = RREG32(dev, reg);
     if (tmp == UINT32_MAX) return kIOReturnNotAttached;
@@ -529,6 +534,7 @@ kern_return_t cp_enable(const DeviceContext &dev, bool enable) {
 
 kern_return_t cp_compute_enable(const DeviceContext &dev, bool enable) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
+    if (!dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
     const uint32_t reg = cp_reg(dev, CPRegs::CP_MEC_RS64_CNTL);
     uint32_t data = RREG32(dev, reg);
     if (data == UINT32_MAX) return kIOReturnNotAttached;
@@ -570,6 +576,7 @@ kern_return_t cp_set_doorbell_range(const DeviceContext &dev, const CPContext &c
 
 void cp_set_eop_interrupt(const DeviceContext &dev, bool enable) {
     if (!dev.ip.isResolved(IPBlock::GC)) return;
+    if (!dev.gfxoffHwAwakeForTeardown()) return;
     const uint32_t reg = cp_reg(dev, CPRegs::CP_INT_CNTL_RING0);
     uint32_t v = RREG32(dev, reg);
     constexpr uint32_t kRing0Bits =

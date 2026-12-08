@@ -152,6 +152,7 @@ kern_return_t sdma_quiesce_for_teardown(const DeviceContext &dev, SDMAInstance &
     if (!inst.inited) return kIOReturnSuccess;
     if (inst.unresolved_fence) return kIOReturnTimeout;
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
+    if (!dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
 
     const uint32_t statusReg = sdma_reg_offset(dev, inst.instance, sdma_regs(dev).STATUS_REG);
     const uint32_t preStatus = RREG32(dev, statusReg);

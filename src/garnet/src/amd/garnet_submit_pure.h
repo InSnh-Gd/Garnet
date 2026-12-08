@@ -1523,7 +1523,7 @@ inline void hang_note(Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowN
 }
 
 constexpr bool hang_expired(const Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowNs) {
-    if (h.hung || retired >= emitted) return false;
+    if (h.hung || h.tProgress == 0ull || retired >= emitted) return false;
     return nowNs >= h.tProgress && (nowNs - h.tProgress) >= kHangNs;
 }
 
@@ -1534,7 +1534,7 @@ inline bool hang_detect(Hang &h, uint64_t retired, uint64_t emitted, uint64_t no
         h.tProgress   = nowNs;
         return false;
     }
-    if (retired > h.lastRetired) {
+    if (h.tProgress == 0ull || retired > h.lastRetired) {
         h.lastRetired = retired;
         h.tProgress   = nowNs;
         return false;

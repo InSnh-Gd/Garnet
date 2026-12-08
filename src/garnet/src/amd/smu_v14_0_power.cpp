@@ -1049,7 +1049,10 @@ kern_return_t gfx_off_teardown(const DeviceContext &dev, SMUContext &smu) {
         smu.displayWakeDev   = nullptr;
 
         if (smu.wakeUnverified) {
-            result = kIOReturnNotReady;
+            if (!rdna4gfxoff::teardown_already_awake_on_shutdown(
+                    smu.shutdownSeen, smu.gfxoff.faulted, smu.gfxoff.hw_disallowed)) {
+                result = kIOReturnNotReady;
+            }
         } else {
             const rdna4gfxoff::Action act = smu.gfxoff.disable_hw();
             if (act == rdna4gfxoff::Action::SendDisallow) {
@@ -1165,9 +1168,15 @@ kern_return_t gfx_off_power_event(DeviceContext &dev, SMUContext &smu, GfxOffPow
             __atomic_store_n(&dev.gfxoffGuardNeeded, true, __ATOMIC_SEQ_CST);
             smu_invalidate_metrics_cache(dev);
             compute_power_stop(/*detach=*/false);
+            const bool priorWakeUnverified = smu.wakeUnverified;
             const rdna4gfxoff::Action act = smu.gfxoff.disable_hw();
-            if (act == rdna4gfxoff::Action::SendDisallow && dev.smuOnline && !smu.wakeUnverified) {
-                const kern_return_t kr = smu_send_msg(dev, PPSMC::DisallowGfxOff);
+            if (priorWakeUnverified) {
+                // Unverified S3 wake before S5: keep teardown fail-closed so GC MMIO is skipped.
+                smu.gfxoff.finish_disable(false);
+            } else if (act == rdna4gfxoff::Action::SendDisallow) {
+                const kern_return_t kr = dev.smuOnline
+                    ? smu_send_msg(dev, PPSMC::DisallowGfxOff)
+                    : kIOReturnNotReady;
                 smu.gfxoff.finish_disable(kr == kIOReturnSuccess);
             }
             smu.shutdownSeen           = true;

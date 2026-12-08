@@ -323,7 +323,8 @@ kern_return_t cp_submit_eop_test(const DeviceContext &dev, CPContext &cp,
                                  uint64_t timeout_us, uint32_t *outFence);
 kern_return_t cp_submit_write_data_test(DeviceContext &dev, GMCContext &gmc,
                                         CPContext &cp, uint64_t timeout_us);
-kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t timeout_us);
+kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t timeout_us,
+                           bool callerHoldsGfxOff = false);
 
 kern_return_t cp_enable(const DeviceContext &dev, bool enable);
 kern_return_t cp_compute_enable(const DeviceContext &dev, bool enable);

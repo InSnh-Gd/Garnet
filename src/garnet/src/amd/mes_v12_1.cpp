@@ -101,13 +101,18 @@ kern_return_t mes_kick_doorbell(const DeviceContext &dev, MESInstance &inst) {
 }
 
 void mes_log_queue_state(const DeviceContext &dev, const MESInstance &inst, uint32_t pipe,
-                         bool callerHoldsGfxOff = false) {
-    ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff);
+                         bool callerHoldsGfxOff = false, bool teardownOwnsGfxOff = false) {
+    ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff && !teardownOwnsGfxOff);
     if (!gfxGuard.ok()) {
         MES_LOG("pipe=%u queue state skipped (gfxoff guard %#x)", pipe, gfxGuard.status());
         return;
     }
-    if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) {
+    if (teardownOwnsGfxOff) {
+        if (!dev.gfxoffHwAwakeForTeardown()) {
+            MES_LOG("pipe=%u queue state skipped (gc not teardown-awake)", pipe);
+            return;
+        }
+    } else if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) {
         MES_LOG("pipe=%u queue state skipped (gc not awake)", pipe);
         return;
     }
@@ -193,13 +198,15 @@ kern_return_t mes_set_uc_start_addr(MESContext &mes, MESPipe pipe, uint64_t addr
     return kIOReturnSuccess;
 }
 
-kern_return_t mes_enable(const DeviceContext &dev, MESContext &mes, bool enable) {
+kern_return_t mes_enable(const DeviceContext &dev, MESContext &mes, bool enable,
+                         bool teardownOwnsGfxOff) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) {
         MES_LOG("enable: GC IP base unresolved");
         return kIOReturnNotReady;
     }
-    ScopedGfxOffGuard gfxGuard(dev);
+    ScopedGfxOffGuard gfxGuard(dev, !teardownOwnsGfxOff);
     if (!gfxGuard.ok()) return gfxGuard.status();
+    if (teardownOwnsGfxOff && !dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
 
     const uint32_t cntlReg = mes_reg(dev, MESRegs::CP_MES_CNTL);
     if (!enable) {
@@ -468,16 +475,21 @@ kern_return_t mes_queue_init(const DeviceContext &dev, MESContext &mes, MESPipe 
 
 kern_return_t mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe pipe,
                              const uint32_t *pkt, uint32_t api_status_off_dw,
-                             uint64_t timeout_us, bool callerHoldsGfxOff) {
+                             uint64_t timeout_us, bool callerHoldsGfxOff,
+                             bool teardownOwnsGfxOff) {
     const uint32_t p = static_cast<uint32_t>(pipe);
     if (p >= kMaxMESPipes) return kIOReturnBadArgument;
     MESInstance &inst = mes.pipe[p];
     if (!inst.inited || !inst.enabled || !inst.wb_cpu || !inst.ring_cpu) return kIOReturnNotReady;
     if (pkt == nullptr || api_status_off_dw > kMES_API_FRAME_DWORDS - 4u) return kIOReturnBadArgument;
 
-    ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff);
+    ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff && !teardownOwnsGfxOff);
     if (!gfxGuard.ok()) return gfxGuard.status();
-    if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) return kIOReturnNotReady;
+    if (teardownOwnsGfxOff) {
+        if (!dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
+    } else if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) {
+        return kIOReturnNotReady;
+    }
 
     auto *wbBytes    = static_cast<uint8_t *>(inst.wb_cpu);
     auto *apiSlot    = reinterpret_cast<volatile uint64_t *>(wbBytes + 0xC0u);
@@ -544,7 +556,7 @@ kern_return_t mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe 
             p, (unsigned long long)elapsed_us,
             (unsigned long long)*apiSlot, (unsigned long long)*querySlot,
             (unsigned long long)fence_value);
-    mes_log_queue_state(dev, inst, p, callerHoldsGfxOff);
+    mes_log_queue_state(dev, inst, p, callerHoldsGfxOff, teardownOwnsGfxOff);
     return kIOReturnTimeout;
 }
 
@@ -710,7 +722,8 @@ kern_return_t mes_add_hw_queue(const DeviceContext &dev, MESContext &mes, const 
 kern_return_t mes_remove_hw_queue_flags(const DeviceContext &dev, MESContext &mes,
                                         uint32_t queue_type, uint32_t pipe_id,
                                         uint32_t queue_id, uint32_t doorbell_offset,
-                                        uint32_t flags, bool callerHoldsGfxOff) {
+                                        uint32_t flags, bool callerHoldsGfxOff,
+                                        bool teardownOwnsGfxOff) {
     if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
 
     MES_RemoveQueue pkt{};
@@ -725,14 +738,16 @@ kern_return_t mes_remove_hw_queue_flags(const DeviceContext &dev, MESContext &me
     return mes_submit_pkt(dev, mes, MESPipe::Sched,
                           reinterpret_cast<const uint32_t *>(&pkt),
                           offsetof(MES_RemoveQueue, api_status) / 4u,
-                          1000000u, callerHoldsGfxOff);
+                          1000000u, callerHoldsGfxOff, teardownOwnsGfxOff);
 }
 
 kern_return_t mes_remove_hw_queue(const DeviceContext &dev, MESContext &mes,
                                   uint32_t queue_type, uint32_t pipe_id,
-                                  uint32_t queue_id, uint32_t doorbell_offset) {
+                                  uint32_t queue_id, uint32_t doorbell_offset,
+                                  bool teardownOwnsGfxOff) {
     return mes_remove_hw_queue_flags(dev, mes, queue_type, pipe_id, queue_id, doorbell_offset,
-                                     kRemoveQueueFlag_unmap_legacy_queue);
+                                     kRemoveQueueFlag_unmap_legacy_queue,
+                                     /*callerHoldsGfxOff=*/false, teardownOwnsGfxOff);
 }
 
 kern_return_t mes_reset_legacy_gfx_queue(const DeviceContext &dev, MESContext &mes,
@@ -780,7 +795,8 @@ kern_return_t mes_reset_legacy_compute_queue(const DeviceContext &dev, MESContex
                                      doorbell_offset, unmapFlags, callerHoldsGfxOff);
 }
 
-kern_return_t mes_unmap_sched_queue(const DeviceContext &dev, MESContext &mes) {
+kern_return_t mes_unmap_sched_queue(const DeviceContext &dev, MESContext &mes,
+                                    bool teardownOwnsGfxOff) {
     if (!mes.uni_mes_active || !mes.pipe[0].inited || !mes.pipe[0].enabled ||
         !mes.pipe[1].inited || !mes.pipe[1].enabled) {
         return kIOReturnSuccess;
@@ -797,7 +813,8 @@ kern_return_t mes_unmap_sched_queue(const DeviceContext &dev, MESContext &mes) {
     return mes_submit_pkt(dev, mes, MESPipe::KIQ,
                           reinterpret_cast<const uint32_t *>(&pkt),
                           offsetof(MES_RemoveQueue, api_status) / 4u,
-                          /*timeout_us=*/2000000);
+                          /*timeout_us=*/2000000, /*callerHoldsGfxOff=*/false,
+                          teardownOwnsGfxOff);
 }
 
 kern_return_t mes_init_full(DeviceContext &dev, PSPContext &psp,

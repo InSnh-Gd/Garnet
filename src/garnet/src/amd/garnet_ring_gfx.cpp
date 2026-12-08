@@ -270,7 +270,6 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
             return kIOReturnAborted;
         }
         const uint64_t retired = gfx_seq_read();
-        const uint64_t nowNs = n1c_now_ns();
         nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
 
         uint32_t k = 0u;
@@ -324,15 +323,18 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
         const IOReturn prc = ring_put_locked(pkt, k);
         if (prc != kIOReturnSuccess) return prc;
 
-        __atomic_store_n(&gGfxEmitted, nextSeq, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&gGfxSubmitCount, 1ull, __ATOMIC_RELAXED);
+        // Kick gHang and record owner BEFORE publishing gGfxEmitted so a concurrent
+        // hang_poll() on cold start or post-idle never sees nextSeq with stale tProgress.
+        const uint64_t kickNs = n1c_now_ns();
         rdna4native::g2::owner_note(gOwners, nextSeq, static_cast<uint8_t>(s->slot), s->id,
-                                    0ull, static_cast<uint8_t>(vmid), nowNs);
-        ring_note_submit_stamp(nextSeq, s->slot, nowNs);
+                                    0ull, static_cast<uint8_t>(vmid), kickNs);
+        ring_note_submit_stamp(nextSeq, s->slot, kickNs);
         {
             ScopedLock hl(gHangLock);
-            hang_kick(gHang, retired, nextSeq - 1ull, nowNs);
+            hang_kick(gHang, retired, nextSeq - 1ull, kickNs);
         }
+        __atomic_store_n(&gGfxEmitted, nextSeq, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gGfxSubmitCount, 1ull, __ATOMIC_RELAXED);
     }
 
     // Acquire gVmidLock ONLY after releasing gRingLock (canonical order: gVmidLock -> gRingLock).
@@ -373,7 +375,6 @@ IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint
         if (!gfxGuard.ok()) return gfxGuard.status();
         ScopedLock rl(gRingLock);
         const uint64_t retired = gfx_seq_read();
-        const uint64_t nowNs = n1c_now_ns();
         nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
 
         const uint32_t n = build_submit(pkt, 32u, &ibVa, &ibBytes, 1u, vmid,
@@ -383,12 +384,13 @@ IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint
         const IOReturn prc = ring_put_locked(pkt, n);
         if (prc != kIOReturnSuccess) return prc;
 
-        __atomic_store_n(&gGfxEmitted, nextSeq, __ATOMIC_RELEASE);
-        __atomic_fetch_add(&gGfxSubmitCount, 1ull, __ATOMIC_RELAXED);
+        const uint64_t kickNs = n1c_now_ns();
         {
             ScopedLock hl(gHangLock);
-            hang_kick(gHang, retired, nextSeq - 1ull, nowNs);
+            hang_kick(gHang, retired, nextSeq - 1ull, kickNs);
         }
+        __atomic_store_n(&gGfxEmitted, nextSeq, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gGfxSubmitCount, 1ull, __ATOMIC_RELAXED);
     }
     {
         ScopedLock vl(gVmidLock);

@@ -85,12 +85,12 @@ kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAdd
 }
 
 kern_return_t mes_submit_pkt(const DeviceContext &, MESContext &, MESPipe,
-                             const uint32_t *, uint32_t, uint64_t, bool) {
+                             const uint32_t *, uint32_t, uint64_t, bool, bool) {
     return kIOReturnUnsupported;
 }
 
 kern_return_t mes_remove_hw_queue_flags(const DeviceContext &, MESContext &,
-                                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool) {
+                                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool) {
     return kIOReturnUnsupported;
 }
 } // namespace amdgpu

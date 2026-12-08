@@ -440,19 +440,62 @@ static void test_guard_needed_fast_bypass_predicate() {
 }
 
 static void test_production_pins(const std::string &srcRoot) {
-    const std::string s1b = slurp(srcRoot + "/src/amd/native_s1b.cpp");
-    const std::string vm  = slurp(srcRoot + "/src/amd/garnet_session_vm.cpp");
-    const std::string rs  = slurp(srcRoot + "/src/amd/garnet_ring_gfx.cpp");
-    const std::string drv = slurp(srcRoot + "/src/GarnetDriverDiag.cpp");
-    const std::string ct  = slurp(srcRoot + "/src/amd/compute_test.cpp");
+    const std::string s1b  = slurp(srcRoot + "/src/amd/native_s1b.cpp");
+    const std::string vm   = slurp(srcRoot + "/src/amd/garnet_session_vm.cpp");
+    const std::string rs   = slurp(srcRoot + "/src/amd/garnet_ring_gfx.cpp");
+    const std::string rc   = slurp(srcRoot + "/src/amd/garnet_ring_compute.cpp");
+    const std::string hr   = slurp(srcRoot + "/src/amd/garnet_hang_recovery.cpp");
+    const std::string drv  = slurp(srcRoot + "/src/GarnetDriverDiag.cpp");
+    const std::string uc   = slurp(srcRoot + "/src/GarnetUserClient.cpp");
+    const std::string ct   = slurp(srcRoot + "/src/amd/compute_test.cpp");
     const std::string sdma = slurp(srcRoot + "/src/amd/sdma_v7_0.cpp");
+    const std::string cp   = slurp(srcRoot + "/src/amd/cp_v12_0.cpp");
+    const std::string mes  = slurp(srcRoot + "/src/amd/mes_v12_1.cpp");
+    const std::string init = slurp(srcRoot + "/src/amd/amdgpu_init.cpp");
 
     check(s1b.find("ScopedGfxOffGuard") != std::string::npos, "native_s1b.cpp uses ScopedGfxOffGuard");
     check(vm.find("ScopedGfxOffGuard") != std::string::npos, "garnet_session_vm.cpp uses ScopedGfxOffGuard");
     check(rs.find("ScopedGfxOffGuard") != std::string::npos, "garnet_ring_gfx.cpp uses ScopedGfxOffGuard");
+    check(rc.find("ScopedGfxOffGuard") != std::string::npos, "garnet_ring_compute.cpp uses ScopedGfxOffGuard");
+    check(hr.find("ScopedGfxOffGuard") != std::string::npos, "garnet_hang_recovery.cpp uses ScopedGfxOffGuard");
+    check(hr.find("cp_ring_test(dev, cp, 500000ull, /*callerHoldsGfxOff=*/true)") != std::string::npos,
+          "garnet_hang_recovery.cpp passes callerHoldsGfxOff=true to cp_ring_test under gRingLock");
     check(drv.find("ScopedGfxOffGuard") != std::string::npos, "GarnetDriverDiag.cpp uses ScopedGfxOffGuard");
+    check(uc.find("ScopedGfxOffGuard") != std::string::npos, "GarnetUserClient.cpp uses ScopedGfxOffGuard");
     check(ct.find("ScopedGfxOffGuard") != std::string::npos, "compute_test.cpp uses ScopedGfxOffGuard");
     check(sdma.find("sdma_use_bar2_doorbell_only") != std::string::npos, "sdma_v7_0.cpp uses BAR2-only doorbell policy");
+    check(sdma.find("dev.gfxoffHwAwakeForTeardown()") != std::string::npos,
+          "sdma_v7_0.cpp gates sdma_quiesce_for_teardown on gfxoffHwAwakeForTeardown");
+    check(cp.find("cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t timeout_us,\n                           bool callerHoldsGfxOff)") != std::string::npos &&
+          cp.find("dev.gfxoffHwAwakeForTeardown()") != std::string::npos,
+          "cp_v12_0.cpp guards cp_ring_test and teardown CP MMIO");
+    check(mes.find("teardownOwnsGfxOff") != std::string::npos &&
+          mes.find("dev.gfxoffHwAwakeForTeardown()") != std::string::npos,
+          "mes_v12_1.cpp supports post-quarantine teardownOwnsGfxOff with gfxoffHwAwakeForTeardown");
+    check(init.find("gc_teardown_mmio_allowed") != std::string::npos &&
+          init.find("/*teardownOwnsGfxOff=*/true") != std::string::npos,
+          "amdgpu_init.cpp gates GC teardown MMIO and passes teardownOwnsGfxOff=true to MES");
+}
+
+static void test_teardown_mmio_gates() {
+    using namespace rdna4gfxoff;
+    check(teardown_already_awake_on_shutdown(true, false, true),
+          "clean S5 Shutdown with confirmed awake GC permits teardown success");
+    check(!teardown_already_awake_on_shutdown(false, false, true),
+          "unverified S3 wake (shutdownSeen=false) fails closed");
+    check(!teardown_already_awake_on_shutdown(true, true, true),
+          "faulted S5 Shutdown fails closed");
+    check(!teardown_already_awake_on_shutdown(true, false, false),
+          "asleep GC during S5 Shutdown fails closed");
+
+    check(gc_teardown_mmio_allowed(false, true, true),
+          "GC teardown MMIO allowed only when unfaulted, teardownOk, and hwAwakeForTeardown");
+    check(!gc_teardown_mmio_allowed(true, true, true),
+          "smuFaulted blocks GC teardown MMIO");
+    check(!gc_teardown_mmio_allowed(false, false, true),
+          "failed gfx_off_teardown blocks GC teardown MMIO");
+    check(!gc_teardown_mmio_allowed(false, true, false),
+          "unverified/asleep GC blocks GC teardown MMIO");
 }
 
 static void test_scoped_umq_control_plane_cycle() {
@@ -504,6 +547,7 @@ int main(int argc, char **argv) {
     test_slow_allow_circuit_breaker();
     test_nested_raii_error_unwind_and_nonblocking();
     test_guard_needed_fast_bypass_predicate();
+    test_teardown_mmio_gates();
     test_scoped_umq_control_plane_cycle();
     if (argc >= 2) test_production_pins(argv[1]);
     std::printf("garnet_gfxoff_guard_test: %d/%d checks passed, %d failed\n", gRun - gFail, gRun, gFail);

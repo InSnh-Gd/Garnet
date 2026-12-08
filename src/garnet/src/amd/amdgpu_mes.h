@@ -525,14 +525,16 @@ bool mes_timeout_seen();
 kern_return_t mes_alloc_storage(DeviceContext &dev, MESInstance &inst, GMCContext &gmc, MESPipe pipe);
 void mes_release_storage(GMCContext &gmc, MESContext &mes);
 kern_return_t mes_set_uc_start_addr(MESContext &mes, MESPipe pipe, uint64_t uc_start_addr);
-kern_return_t mes_enable(const DeviceContext &dev, MESContext &mes, bool enable);
+kern_return_t mes_enable(const DeviceContext &dev, MESContext &mes, bool enable,
+                         bool teardownOwnsGfxOff = false);
 kern_return_t mes_kiq_setting(const DeviceContext &dev, uint32_t me, uint32_t pipe, uint32_t queue);
 kern_return_t mes_enable_unmapped_doorbell_handling(const DeviceContext &dev, bool enable);
 kern_return_t mes_read_sched_version(const DeviceContext &dev, MESContext &mes, MESPipe pipe);
 kern_return_t mes_queue_init(const DeviceContext &dev, MESContext &mes, MESPipe pipe);
 kern_return_t mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe pipe,
                              const uint32_t *pkt, uint32_t api_status_off_dw,
-                             uint64_t timeout_us, bool callerHoldsGfxOff = false);
+                             uint64_t timeout_us, bool callerHoldsGfxOff = false,
+                             bool teardownOwnsGfxOff = false);
 kern_return_t mes_query_sched_status(const DeviceContext &dev, MESContext &mes, MESPipe pipe);
 kern_return_t mes_set_hw_resources(DeviceContext &dev, MESContext &mes, GMCContext &gmc,
                                    const MESSetHwResourcesInput &in, MESPipe pipe = MESPipe::Sched);
@@ -543,11 +545,13 @@ kern_return_t mes_add_hw_queue(const DeviceContext &dev, MESContext &mes, const 
                                bool callerHoldsGfxOff = false);
 kern_return_t mes_remove_hw_queue(const DeviceContext &dev, MESContext &mes,
                                   uint32_t queue_type, uint32_t pipe_id,
-                                  uint32_t queue_id, uint32_t doorbell_offset);
+                                  uint32_t queue_id, uint32_t doorbell_offset,
+                                  bool teardownOwnsGfxOff = false);
 kern_return_t mes_remove_hw_queue_flags(const DeviceContext &dev, MESContext &mes,
                                         uint32_t queue_type, uint32_t pipe_id,
                                         uint32_t queue_id, uint32_t doorbell_offset,
-                                        uint32_t flags, bool callerHoldsGfxOff = false);
+                                        uint32_t flags, bool callerHoldsGfxOff = false,
+                                        bool teardownOwnsGfxOff = false);
 kern_return_t mes_reset_legacy_gfx_queue(const DeviceContext &dev, MESContext &mes,
                                          uint32_t pipe_id, uint32_t queue_id, uint32_t vmid,
                                          uint64_t mqd_mc_addr, uint32_t doorbell_offset,
@@ -556,7 +560,8 @@ kern_return_t mes_reset_legacy_compute_queue(const DeviceContext &dev, MESContex
                                              uint32_t pipe_id, uint32_t queue_id,
                                              uint32_t doorbell_offset,
                                              bool callerHoldsGfxOff = false);
-kern_return_t mes_unmap_sched_queue(const DeviceContext &dev, MESContext &mes);
+kern_return_t mes_unmap_sched_queue(const DeviceContext &dev, MESContext &mes,
+                                    bool teardownOwnsGfxOff = false);
 kern_return_t mes_init_full(DeviceContext &dev, PSPContext &psp,
                             GMCContext &gmc, MESContext &mes);
 

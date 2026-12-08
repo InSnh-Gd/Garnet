@@ -953,6 +953,39 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
         s.check(!gPmfw.dev.gfxoffAwakeForMmio() && gPmfw.dev.gfxoffHwAwakeForTeardown(),
                 "post-WillSleep teardown keeps runtime MMIO fenced while permitting teardown CG disable");
 
+        // Clean S5 Shutdown: Shutdown sends DisallowGfxOff and sets wakeUnverified+shutdownSeen,
+        // then gfx_off_teardown() must still succeed and leave gfxoffHwAwakeForTeardown() true.
+        gPmfw.reset(4u, true);
+        amdgpu::SMUContext smuS5 {};
+        bool s5Armed = false;
+        s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuS5, true, 1u, &s5Armed, true) == kIOReturnSuccess &&
+                s5Armed,
+                "S5 teardown test arms GFXOFF");
+        smuS5.gfxoff.hysteresis_enabled = false;
+        smuS5.gfxoff.pending_allow      = false;
+        amdgpu::gfxoff_sync_dev_state_locked(gPmfw.dev, smuS5);
+        {
+            amdgpu::ScopedGfxOffGuard enter(gPmfw.dev);
+            s.check(enter.ok(), "S5 teardown test enters GFXOFF");
+        }
+        s.check(amdgpu::gfx_off_power_event(gPmfw.dev, smuS5, amdgpu::GfxOffPowerEvent::Shutdown) == kIOReturnSuccess &&
+                gPmfw.dev.graphicsPowerQuarantined(),
+                "Shutdown disallows GFXOFF and quarantines runtime power paths");
+        s.check(amdgpu::gfx_off_teardown(gPmfw.dev, smuS5) == kIOReturnSuccess &&
+                !gPmfw.dev.gfxoffAwakeForMmio() && gPmfw.dev.gfxoffHwAwakeForTeardown(),
+                "gfx_off_teardown succeeds after clean Shutdown with awake GC for teardown");
+
+        // S5 Shutdown after unverified S3 wake stays fail-closed.
+        gPmfw.reset(4u, true);
+        amdgpu::SMUContext smuS5Bad {};
+        bool s5BadArmed = false;
+        (void)amdgpu::gfx_off_boot_init(gPmfw.dev, smuS5Bad, true, 1u, &s5BadArmed, true);
+        (void)amdgpu::gfx_off_power_event(gPmfw.dev, smuS5Bad, amdgpu::GfxOffPowerEvent::HasPoweredOn);
+        (void)amdgpu::gfx_off_power_event(gPmfw.dev, smuS5Bad, amdgpu::GfxOffPowerEvent::Shutdown);
+        s.check(amdgpu::gfx_off_teardown(gPmfw.dev, smuS5Bad) != kIOReturnSuccess &&
+                !gPmfw.dev.gfxoffHwAwakeForTeardown(),
+                "Shutdown after unverified S3 wake keeps teardown fail-closed");
+
         // Fail-closed teardown: if SMU is offline while GC is asleep in GFXOFF, gfx_off_teardown
         // fails and gfxoffHwAwakeForTeardown stays false so teardown skips GC MMIO safely.
         gPmfw.reset(4u, true);

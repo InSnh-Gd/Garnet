@@ -591,47 +591,62 @@ kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
         if (!bestEffort) return vkr;
     }
 
-    // 3. Disable GFX12 clock gating before halting SDMA/CP/MES.
-    if (ctx.rlc.inited && !smuFaulted && goTeardownKr == kIOReturnSuccess) {
-        (void)rlc_set_clock_gating(dev, false, dev.ip.isResolved(IPBlock::SDMA1),
-                                   /*callerOwnsGfxOff=*/true);
-    }
-
-    // 4. Quiesce SDMA instances (preserve VRAM/GART backing; continue-on-error in S5 best-effort mode).
-    for (uint32_t i = 0; i < kSDMAInstanceCount; ++i) {
-        if (!ctx.sdma.instance[i].inited) continue;
-        const kern_return_t qr = sdma_quiesce_for_teardown(dev, ctx.sdma.instance[i]);
-        if (qr != kIOReturnSuccess) {
-            INIT_LOG("hw_suspend: SDMA%u quiesce failed (%#x)%s", i, qr,
-                     bestEffort ? " (continuing best-effort)" : "");
-            if (!bestEffort) return qr;
+    // 3-6. Gate all GC-domain MMIO teardown (RLC CG, SDMA, MES, CP) fail-closed on
+    //      verified awake GC after gfx_off_teardown(), while using teardownOwnsGfxOff=true
+    //      so WillSleep/Shutdown runtime quarantine does not block MES unmap/halt.
+    const bool gcAwakeForTeardown = rdna4gfxoff::gc_teardown_mmio_allowed(
+        smuFaulted, goTeardownKr == kIOReturnSuccess, dev.gfxoffHwAwakeForTeardown());
+    if (!gcAwakeForTeardown) {
+        INIT_LOG("hw_suspend: skipping GC MMIO teardown (smuFaulted=%u goTd=%#x awake=%u)%s",
+                 smuFaulted ? 1u : 0u, static_cast<unsigned>(goTeardownKr),
+                 dev.gfxoffHwAwakeForTeardown() ? 1u : 0u,
+                 bestEffort ? " (continuing best-effort)" : "");
+        if (!bestEffort) return kIOReturnNotReady;
+    } else {
+        // 3. Disable GFX12 clock gating before halting SDMA/CP/MES.
+        if (ctx.rlc.inited) {
+            (void)rlc_set_clock_gating(dev, false, dev.ip.isResolved(IPBlock::SDMA1),
+                                       /*callerOwnsGfxOff=*/true);
         }
-    }
 
-    // 5. Unmap kernel compute/graphics queues and uni-MES scheduler queue cleanly.
-    if (ctx.kcqMapped && ctx.mes.pipe[0].enabled) {
-        (void)mes_remove_hw_queue(dev, ctx.mes, kMESQueueType_COMPUTE,
-                                  ctx.kcq.pipe, ctx.kcq.queue, ctx.kcq.doorbell_index);
-        ctx.kcqMapped  = false;
-        ctx.kcq.mapped = false;
-    }
-    if (ctx.kgqMapped && ctx.mes.pipe[0].enabled) {
-        (void)mes_remove_hw_queue(dev, ctx.mes, kMESQueueType_GFX, 0u, 0u, ctx.cp.doorbell_index);
-        ctx.kgqMapped     = false;
-        ctx.cp.kgq_mapped = false;
-    }
-    if (ctx.mes.pipe[0].enabled && ctx.mes.pipe[1].enabled) {
-        (void)mes_unmap_sched_queue(dev, ctx.mes);
-    }
+        // 4. Quiesce SDMA instances (preserve VRAM/GART backing; continue-on-error in S5 best-effort mode).
+        for (uint32_t i = 0; i < kSDMAInstanceCount; ++i) {
+            if (!ctx.sdma.instance[i].inited) continue;
+            const kern_return_t qr = sdma_quiesce_for_teardown(dev, ctx.sdma.instance[i]);
+            if (qr != kIOReturnSuccess) {
+                INIT_LOG("hw_suspend: SDMA%u quiesce failed (%#x)%s", i, qr,
+                         bestEffort ? " (continuing best-effort)" : "");
+                if (!bestEffort) return qr;
+            }
+        }
 
-    // 6. Halt CP / MEC / MES, disable IH, and destroy PSP ring.
-    if (ctx.cp.inited) {
-        cp_set_eop_interrupt(dev, false);
-        (void)cp_enable(dev, false);
-        (void)cp_compute_enable(dev, false);
-    }
-    if (ctx.mes.pipe[0].enabled || ctx.mes.pipe[1].enabled) {
-        (void)mes_enable(dev, ctx.mes, false);
+        // 5. Unmap kernel compute/graphics queues and uni-MES scheduler queue cleanly.
+        if (ctx.kcqMapped && ctx.mes.pipe[0].enabled) {
+            (void)mes_remove_hw_queue(dev, ctx.mes, kMESQueueType_COMPUTE,
+                                      ctx.kcq.pipe, ctx.kcq.queue, ctx.kcq.doorbell_index,
+                                      /*teardownOwnsGfxOff=*/true);
+            ctx.kcqMapped  = false;
+            ctx.kcq.mapped = false;
+        }
+        if (ctx.kgqMapped && ctx.mes.pipe[0].enabled) {
+            (void)mes_remove_hw_queue(dev, ctx.mes, kMESQueueType_GFX, 0u, 0u, ctx.cp.doorbell_index,
+                                      /*teardownOwnsGfxOff=*/true);
+            ctx.kgqMapped     = false;
+            ctx.cp.kgq_mapped = false;
+        }
+        if (ctx.mes.pipe[0].enabled && ctx.mes.pipe[1].enabled) {
+            (void)mes_unmap_sched_queue(dev, ctx.mes, /*teardownOwnsGfxOff=*/true);
+        }
+
+        // 6. Halt CP / MEC / MES.
+        if (ctx.cp.inited) {
+            cp_set_eop_interrupt(dev, false);
+            (void)cp_enable(dev, false);
+            (void)cp_compute_enable(dev, false);
+        }
+        if (ctx.mes.pipe[0].enabled || ctx.mes.pipe[1].enabled) {
+            (void)mes_enable(dev, ctx.mes, false, /*teardownOwnsGfxOff=*/true);
+        }
     }
     if (ctx.ih.inited) {
         ih_fini(dev, ctx.ih);

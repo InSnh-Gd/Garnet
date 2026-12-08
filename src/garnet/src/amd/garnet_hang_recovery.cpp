@@ -267,7 +267,13 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         ScopedLock rl(gRingLock);
         emitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
         const uint64_t retired = gfx_seq_read();
-        if (!isDiag && retired >= emitted) return kIOReturnSuccess;
+        if (!isDiag && retired >= emitted) {
+            ScopedLock hl(gHangLock);
+            gHang.hung        = false;
+            gHang.lastRetired = retired;
+            gHang.tProgress   = n1c_now_ns();
+            return kIOReturnSuccess;
+        }
         priorAttempts = gG2Stat.attempts + gKcqResetStat.attempts;
         if (guiltySlot < kMaxSessions && guiltyId != 0u) {
             guiltyKnown = true;
@@ -385,7 +391,7 @@ IOReturn g2_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) {
         }
 
         if (!failTag) {
-            const kern_return_t probeKr = cp_ring_test(dev, cp, 500000ull);
+            const kern_return_t probeKr = cp_ring_test(dev, cp, 500000ull, /*callerHoldsGfxOff=*/true);
             if (probeKr != kIOReturnSuccess) {
                 ++gG2Stat.failProbe;
                 failTag = "g2-probe-failed";

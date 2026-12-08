@@ -257,6 +257,16 @@ void test_va_index_cs_pm4_and_hang(Suite &s) {
     s.check(ring_advance(4090u, 10u, mask) == 4u, "ring_advance wraps cleanly");
 
     Hang hang{};
+    // Cold-start defense: uninitialized Hang{} (tProgress == 0) must never false-trigger
+    // hang_detect/hang_expired on the very first submit when uptime >> kHangNs.
+    const uint64_t coldUptimeNs = 60ull * 1000000000ull;
+    s.check(!hang_expired(hang, 0u, 1u, coldUptimeNs), "cold-start tProgress==0 not expired");
+    s.check(!hang_detect(hang, 0u, 1u, coldUptimeNs) && !hang.hung && hang.tProgress == coldUptimeNs,
+            "cold-start hang_detect seeds tProgress instead of false-positive hang");
+    s.check(!hang_detect(hang, 0u, 1u, coldUptimeNs + kHangNs - 1ull), "before seeded hang threshold not hung");
+    s.check(hang_detect(hang, 0u, 1u, coldUptimeNs + kHangNs) && hang.hung, "at seeded hang threshold latches hung");
+
+    hang = Hang{};
     hang_kick(hang, 0u, 0u, 1000ull);
     s.check(!hang_detect(hang, 0u, 1u, 1000ull + kHangNs - 1ull), "before hang threshold not hung");
     s.check(hang_detect(hang, 0u, 1u, 1000ull + kHangNs) && hang.hung, "at hang threshold latches hung");
