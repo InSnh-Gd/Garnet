@@ -1549,6 +1549,65 @@ GARNET_INTERNAL BOOL rdna4_icb_get_compute_expander(VkDescriptorSetLayout *outDs
     return YES;
 }
 
+GARNET_INTERNAL BOOL rdna4_icb_get_compute_v4_expander(VkDescriptorSetLayout *outDsl, VkPipelineLayout *outPl, VkPipeline *outPipe, NSError **err) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static VkDevice dev = VK_NULL_HANDLE;
+    static VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    static VkPipelineLayout pl = VK_NULL_HANDLE;
+    static VkPipeline pipe = VK_NULL_HANDLE;
+    if (!rdna4_radv_open(err)) return NO;
+    pthread_mutex_lock(&mu);
+    if (dev != RDNA4R.dev) {
+        if (dev) {
+            if (pipe) vkDestroyPipeline(dev, pipe, NULL);
+            if (pl) vkDestroyPipelineLayout(dev, pl, NULL);
+            if (dsl) vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+        }
+        dev = RDNA4R.dev; dsl = VK_NULL_HANDLE; pl = VK_NULL_HANDLE; pipe = VK_NULL_HANDLE;
+    }
+    if (!pipe) {
+        VkShaderModule sm = VK_NULL_HANDLE;
+        uint32_t *words = NULL; size_t nwords = 0;
+        BOOL ok = NO;
+        do {
+            VkDescriptorSetLayoutBinding bnd[6];
+            for (uint32_t i = 0; i < 6u; i++)
+                bnd[i] = (VkDescriptorSetLayoutBinding){ i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL };
+            VkDescriptorSetLayoutCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 6u, .pBindings = bnd };
+            VkResult r = vkCreateDescriptorSetLayout(RDNA4R.dev, &dci, NULL, &dsl);
+            if (r != VK_SUCCESS) { if (err) *err = rdna4_err(50, [NSString stringWithFormat:@"vkCreateDescriptorSetLayout(icb compute v4 expand) = %d", r]); break; }
+            VkPipelineLayoutCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1u, .pSetLayouts = &dsl };
+            r = vkCreatePipelineLayout(RDNA4R.dev, &pci, NULL, &pl);
+            if (r != VK_SUCCESS) { if (err) *err = rdna4_err(46, [NSString stringWithFormat:@"vkCreatePipelineLayout(icb compute v4 expand) = %d", r]); break; }
+            if (!rdna4_icb_emit_compute_v4_expand_spv(&words, &nwords)) { if (err) *err = rdna4_err(42, @"failed to emit GPU compute ICB ABI v4 expander SPIR-V"); break; }
+            sm = rdna4_spv_module(words, nwords * 4u, "icb-compute-v4-expand", err);
+            free(words); words = NULL;
+            if (!sm) break;
+            VkComputePipelineCreateInfo cpi = {
+                .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                           .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = sm, .pName = "main" },
+                .layout = pl
+            };
+            r = vkCreateComputePipelines(RDNA4R.dev, RDNA4R.pc, 1, &cpi, NULL, &pipe);
+            if (r != VK_SUCCESS) { if (err) *err = rdna4_err(47, [NSString stringWithFormat:@"vkCreateComputePipelines(icb compute v4 expand) = %d", r]); break; }
+            ok = YES;
+        } while (0);
+        if (words) free(words);
+        if (sm) vkDestroyShaderModule(RDNA4R.dev, sm, NULL);
+        if (!ok) {
+            if (pipe) { vkDestroyPipeline(RDNA4R.dev, pipe, NULL); pipe = VK_NULL_HANDLE; }
+            if (pl) { vkDestroyPipelineLayout(RDNA4R.dev, pl, NULL); pl = VK_NULL_HANDLE; }
+            if (dsl) { vkDestroyDescriptorSetLayout(RDNA4R.dev, dsl, NULL); dsl = VK_NULL_HANDLE; }
+            pthread_mutex_unlock(&mu);
+            return NO;
+        }
+    }
+    *outDsl = dsl; *outPl = pl; *outPipe = pipe;
+    pthread_mutex_unlock(&mu);
+    return YES;
+}
+
 GARNET_INTERNAL BOOL rdna4_icb_get_expander(VkDescriptorSetLayout *outDsl, VkPipelineLayout *outPl, VkPipeline *outPipe, NSError **err) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static VkDevice dev = VK_NULL_HANDLE;

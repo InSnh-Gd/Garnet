@@ -1458,11 +1458,277 @@ static void test_dgc_pure_planner(void) {
     free(w_r);
 }
 
+static void maybe_spirv_val(const uint32_t *words, size_t nwords, const char *tag) {
+    if (system("command -v spirv-val >/dev/null 2>&1") != 0) return;
+    char path[256];
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !tmp[0]) tmp = "/tmp";
+    snprintf(path, sizeof(path), "%s/garnet-test-icb-%s.spv", tmp, tag);
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    assert(fwrite(words, sizeof(uint32_t), nwords, f) == nwords);
+    fclose(f);
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "spirv-val --target-env vulkan1.3 '%s'", path);
+    int rc = system(cmd);
+    remove(path);
+    if (rc != 0) {
+        fprintf(stderr, "COMPUTE_ICB_FAIL spirv-val rejected %s (rc=%d)\n", tag, rc);
+        exit(1);
+    }
+}
+
+#ifdef RDNA4_TEST_HAS_VULKAN_H
+/* Build a synthetic ABI v4 WIDE_BUFFERS PushConstant compute shader matching k_mul_add / k_barrier_add
+ * (PushConstant struct holding SLOT_GUEST_BASE(0), SLOT_GUEST_BASE(1), DISPATCH_REGION, TAIL_WORD). */
+static void build_synth_v4_push_compute_spv(int with_barrier, int with_entry_phi,
+                                            uint32_t **out_words, size_t *out_nwords) {
+    rdna4_icbc_buf_t dec = {0}, types = {0}, vars = {0}, code = {0}, spv = {0};
+    uint32_t nid = 1u;
+
+    uint32_t fn_main = nid++;
+    uint32_t t_void = nid++, t_bool = nid++, t_u32 = nid++, t_u64 = nid++, t_v3u32 = nid++, t_fn = nid++;
+    uint32_t t_p_in_v3 = nid++, t_pc_st = nid++, t_p_pc_st = nid++, t_p_pc_u64 = nid++, t_p_pc_u32 = nid++;
+    uint32_t t_psb_st = nid++, t_p_psb_st = nid++, t_p_psb_u32 = nid++;
+    uint32_t v_gid = nid++, v_pc = nid++;
+    uint32_t c0 = nid++, c1 = nid++, c2 = nid++, c4_u64 = nid++, c_bias_u64 = nid++, c_true = nid++;
+    uint32_t c_sc2 = nid++, c_sem = nid++;
+
+    { uint32_t a[] = { t_void }; rdna4_icbc_emit_op(&types, 19, a, 1); }
+    { uint32_t a[] = { t_bool }; rdna4_icbc_emit_op(&types, 20, a, 1); }
+    { uint32_t a[] = { t_u32, 32u, 0u }; rdna4_icbc_emit_op(&types, 21, a, 3); }
+    { uint32_t a[] = { t_u64, 64u, 0u }; rdna4_icbc_emit_op(&types, 21, a, 3); }
+    { uint32_t a[] = { t_v3u32, t_u32, 3u }; rdna4_icbc_emit_op(&types, 23, a, 3); }
+    { uint32_t a[] = { t_fn, t_void }; rdna4_icbc_emit_op(&types, 33, a, 2); }
+    { uint32_t a[] = { t_p_in_v3, 1u, t_v3u32 }; rdna4_icbc_emit_op(&types, 32, a, 3); }
+    { uint32_t a[] = { t_u32, c0, 0u }; rdna4_icbc_emit_op(&types, 43, a, 3); }
+    { uint32_t a[] = { t_u32, c1, 1u }; rdna4_icbc_emit_op(&types, 43, a, 3); }
+    { uint32_t a[] = { t_u32, c2, 2u }; rdna4_icbc_emit_op(&types, 43, a, 3); }
+    { uint32_t a[] = { t_u64, c4_u64, 4u, 0u }; rdna4_icbc_emit_op(&types, 43, a, 4); }
+    { uint32_t a[] = { t_u64, c_bias_u64, 0x80000000u, 0u }; rdna4_icbc_emit_op(&types, 43, a, 4); }
+    { uint32_t a[] = { t_bool, c_true }; rdna4_icbc_emit_op(&types, 41, a, 2); }
+    { uint32_t a[] = { t_u32, c_sc2, 2u }; rdna4_icbc_emit_op(&types, 43, a, 3); }
+    { uint32_t a[] = { t_u32, c_sem, 0x108u }; rdna4_icbc_emit_op(&types, 43, a, 3); }
+
+    /* PushConstant struct { u64 buf0_guest; u64 buf1_guest; u32 grid_x; } */
+    { uint32_t a[] = { t_pc_st, t_u64, t_u64, t_u32 }; rdna4_icbc_emit_op(&types, 30, a, 4); }
+    { uint32_t a[] = { t_p_pc_st, 9u, t_pc_st }; rdna4_icbc_emit_op(&types, 32, a, 3); }
+    { uint32_t a[] = { t_p_pc_u64, 9u, t_u64 }; rdna4_icbc_emit_op(&types, 32, a, 3); }
+    { uint32_t a[] = { t_p_pc_u32, 9u, t_u32 }; rdna4_icbc_emit_op(&types, 32, a, 3); }
+
+    { uint32_t a[] = { t_psb_st, t_u32 }; rdna4_icbc_emit_op(&types, 30, a, 2); }
+    { uint32_t a[] = { t_p_psb_st, 5349u, t_psb_st }; rdna4_icbc_emit_op(&types, 32, a, 3); }
+    { uint32_t a[] = { t_p_psb_u32, 5349u, t_u32 }; rdna4_icbc_emit_op(&types, 32, a, 3); }
+
+    rdna4_icbc_dec(&dec, v_gid, 11u, 1, 28u);
+    rdna4_icbc_dec(&dec, t_pc_st, 2u, 0, 0u);
+    rdna4_icbc_mdec(&dec, t_pc_st, 0u, 35u, 0u);
+    rdna4_icbc_mdec(&dec, t_pc_st, 1u, 35u, 8u);
+    rdna4_icbc_mdec(&dec, t_pc_st, 2u, 35u, 32u); /* dispatch_region.gridThreads.x at offset +16+16=32 */
+    rdna4_icbc_dec(&dec, t_psb_st, 2u, 0, 0u);
+    rdna4_icbc_mdec(&dec, t_psb_st, 0u, 35u, 0u);
+
+    { uint32_t a[] = { t_p_in_v3, v_gid, 1u }; rdna4_icbc_emit_op(&vars, 59, a, 3); }
+    { uint32_t a[] = { t_p_pc_st, v_pc, 9u }; rdna4_icbc_emit_op(&vars, 59, a, 3); }
+
+    uint32_t l_entry = nid++, l_then = 0u, l_merge = 0u;
+    if (with_entry_phi) { l_then = nid++; l_merge = nid++; }
+    { uint32_t a[] = { t_void, fn_main, 0u, t_fn }; rdna4_icbc_emit_op(&code, 54, a, 4); }
+    { uint32_t a[] = { l_entry }; rdna4_icbc_emit_op(&code, 248, a, 1); }
+
+    uint32_t phi_val = c0;
+    if (with_entry_phi) {
+        uint32_t a_sm[] = { l_merge, 0u }; rdna4_icbc_emit_op(&code, 247, a_sm, 2);
+        uint32_t a_bc[] = { c_true, l_then, l_merge }; rdna4_icbc_emit_op(&code, 250, a_bc, 3);
+        { uint32_t a[] = { l_then }; rdna4_icbc_emit_op(&code, 248, a, 1); }
+        { uint32_t a[] = { l_merge }; rdna4_icbc_emit_op(&code, 249, a, 1); }
+        { uint32_t a[] = { l_merge }; rdna4_icbc_emit_op(&code, 248, a, 1); }
+        phi_val = nid++;
+        uint32_t a_phi[] = { t_u32, phi_val, c0, l_then, c1, l_entry };
+        rdna4_icbc_emit_op(&code, 245, a_phi, 6);
+    }
+
+    uint32_t gv = nid++, gx = nid++, gx64 = nid++, boff = nid++;
+    { uint32_t a[] = { t_v3u32, gv, v_gid }; rdna4_icbc_emit_op(&code, 61, a, 3); }
+    { uint32_t a[] = { t_u32, gx, gv, 0u }; rdna4_icbc_emit_op(&code, 81, a, 4); }
+    { uint32_t a[] = { t_u64, gx64, gx }; rdna4_icbc_emit_op(&code, 113, a, 3); }
+    { uint32_t a[] = { t_u64, boff, gx64, c4_u64 }; rdna4_icbc_emit_op(&code, 132, a, 4); }
+
+    uint32_t ac0 = nid++, gb0 = nid++, addr0 = nid++, ac1 = nid++, gb1 = nid++, addr1 = nid++;
+    uint32_t ac2 = nid++, gw = nid++;
+    { uint32_t a[] = { t_p_pc_u64, ac0, v_pc, c0 }; rdna4_icbc_emit_op(&code, 65, a, 4); }
+    { uint32_t a[] = { t_u64, gb0, ac0 }; rdna4_icbc_emit_op(&code, 61, a, 3); }
+    { uint32_t a[] = { t_u64, addr0, gb0, c_bias_u64 }; rdna4_icbc_emit_op(&code, 128, a, 4); }
+    { uint32_t a[] = { t_p_pc_u64, ac1, v_pc, c1 }; rdna4_icbc_emit_op(&code, 65, a, 4); }
+    { uint32_t a[] = { t_u64, gb1, ac1 }; rdna4_icbc_emit_op(&code, 61, a, 3); }
+    { uint32_t a[] = { t_u64, addr1, gb1, c_bias_u64 }; rdna4_icbc_emit_op(&code, 128, a, 4); }
+    { uint32_t a[] = { t_p_pc_u32, ac2, v_pc, c2 }; rdna4_icbc_emit_op(&code, 65, a, 4); }
+    { uint32_t a[] = { t_u32, gw, ac2 }; rdna4_icbc_emit_op(&code, 61, a, 3); }
+
+    uint32_t p0a = nid++, p0s = nid++, p0u = nid++, iv = nid++;
+    { uint32_t a[] = { t_u64, p0a, addr0, boff }; rdna4_icbc_emit_op(&code, 128, a, 4); }
+    { uint32_t a[] = { t_p_psb_st, p0s, p0a }; rdna4_icbc_emit_op(&code, 120, a, 3); }
+    { uint32_t a[] = { t_p_psb_u32, p0u, p0s, c0 }; rdna4_icbc_emit_op(&code, 65, a, 4); }
+    { uint32_t a[] = { t_u32, iv, p0u, 2u, 4u }; rdna4_icbc_emit_op(&code, 61, a, 5); }
+    if (with_barrier) {
+        uint32_t a[] = { c_sc2, c_sc2, c_sem }; rdna4_icbc_emit_op(&code, 224, a, 3);
+    }
+    uint32_t s1 = nid++, s2 = nid++;
+    { uint32_t a[] = { t_u32, s1, iv, gw }; rdna4_icbc_emit_op(&code, 128, a, 4); }
+    { uint32_t a[] = { t_u32, s2, s1, phi_val }; rdna4_icbc_emit_op(&code, 128, a, 4); }
+    uint32_t p1a = nid++, p1s = nid++, p1u = nid++;
+    { uint32_t a[] = { t_u64, p1a, addr1, boff }; rdna4_icbc_emit_op(&code, 128, a, 4); }
+    { uint32_t a[] = { t_p_psb_st, p1s, p1a }; rdna4_icbc_emit_op(&code, 120, a, 3); }
+    { uint32_t a[] = { t_p_psb_u32, p1u, p1s, c0 }; rdna4_icbc_emit_op(&code, 65, a, 4); }
+    { uint32_t a[] = { p1u, s2, 2u, 4u }; rdna4_icbc_emit_op(&code, 62, a, 4); }
+
+    rdna4_icbc_emit_op(&code, 253, NULL, 0);
+    rdna4_icbc_emit_op(&code, 56, NULL, 0);
+
+    rdna4_icbc_push(&spv, 0x07230203u);
+    rdna4_icbc_push(&spv, 0x00010500u);
+    rdna4_icbc_push(&spv, 0u);
+    rdna4_icbc_push(&spv, nid);
+    rdna4_icbc_push(&spv, 0u);
+    { uint32_t a[] = { 1u }; rdna4_icbc_emit_op(&spv, 17, a, 1); }
+    { uint32_t a[] = { 11u }; rdna4_icbc_emit_op(&spv, 17, a, 1); }
+    { uint32_t a[] = { 5347u }; rdna4_icbc_emit_op(&spv, 17, a, 1); }
+    { uint32_t a[] = { 5348u, 1u }; rdna4_icbc_emit_op(&spv, 14, a, 2); }
+    {
+        rdna4_icbc_op(&spv, 15, (uint16_t)(3u + 2u + 2u));
+        rdna4_icbc_push(&spv, 5u);
+        rdna4_icbc_push(&spv, fn_main);
+        rdna4_icbc_str(&spv, "main");
+        rdna4_icbc_push(&spv, v_gid);
+        rdna4_icbc_push(&spv, v_pc);
+    }
+    { uint32_t a[] = { fn_main, 17u, 32u, 1u, 1u }; rdna4_icbc_emit_op(&spv, 16, a, 5); }
+    for (size_t i = 0; i < dec.len; i++) rdna4_icbc_push(&spv, dec.w[i]);
+    for (size_t i = 0; i < types.len; i++) rdna4_icbc_push(&spv, types.w[i]);
+    for (size_t i = 0; i < vars.len; i++) rdna4_icbc_push(&spv, vars.w[i]);
+    for (size_t i = 0; i < code.len; i++) rdna4_icbc_push(&spv, code.w[i]);
+    free(dec.w); free(types.w); free(vars.w); free(code.w);
+    assert(!spv.oom);
+    *out_words = spv.w;
+    *out_nwords = spv.len;
+}
+#endif
+
+static void test_compute_v4_icb_lowering_and_expander(void) {
+    /* 1. Verify ABI v4 compute ICB expander SPIR-V generation + spirv-val */
+    uint32_t *exp_w = NULL;
+    size_t exp_n = 0u;
+    assert(rdna4_icb_emit_compute_v4_expand_spv(&exp_w, &exp_n) == 1);
+    assert(exp_w != NULL && exp_n > 150u);
+    assert(exp_w[0] == 0x07230203u && exp_w[1] == 0x00010500u);
+    maybe_spirv_val(exp_w, exp_n, "v4-compute-expand");
+
+#ifdef RDNA4_TEST_HAS_VULKAN_H
+    {
+        RDNA4sMod mod;
+        RDNA4sRefl refl;
+        char why[256] = "";
+        assert(rdna4s_parse(exp_w, exp_n, &mod, why, sizeof why) == 0);
+        assert(mod.has_ep && mod.ep_model == 5u);
+        assert(rdna4s_reflect(&mod, 0, &refl) == 0);
+        for (uint32_t b = 0u; b < 6u; b++) {
+            assert(refl.bind[0][b].used == 1 && refl.bind[0][b].type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+        }
+        assert(refl.bind[0][6].used == 0);
+        rdna4s_free(&mod);
+    }
+
+    /* 2. Verify rdna4s_icb_v4_compute_lower on barrier-free shader with OpPhi */
+    {
+        uint32_t *in_w = NULL, *out_w = NULL;
+        size_t in_n = 0u, out_n = 0u;
+        char why[256] = "";
+        build_synth_v4_push_compute_spv(0, 1, &in_w, &in_n);
+        maybe_spirv_val(in_w, in_n, "v4-in-nobarrier");
+        assert(rdna4s_icb_v4_compute_lower(in_w, in_n, &out_w, &out_n, why, sizeof why) == 0);
+        assert(out_w != NULL && out_n > in_n);
+        maybe_spirv_val(out_w, out_n, "v4-out-nobarrier");
+
+        RDNA4sMod mod;
+        assert(rdna4s_parse(out_w, out_n, &mod, why, sizeof why) == 0);
+        int found_pc = 0, found_676 = 0, found_677 = 0, found_rets = 0;
+        for (uint32_t id = 1u; id < mod.bound; id++) {
+            if (mod.id[id].op == 59u && mod.id[id].sc == 9u) found_pc++;
+            if (mod.id[id].op == 59u && mod.id[id].sc == 12u && mod.id[id].bind == (int)RDNA4_ICB_TABLE_BINDING) found_676++;
+            if (mod.id[id].op == 59u && mod.id[id].sc == 12u && mod.id[id].bind == (int)RDNA4_ICB_V4_META_BINDING) found_677++;
+        }
+        for (size_t p = 5u; p < out_n; p += out_w[p] >> 16) {
+            if ((out_w[p] & 0xffffu) == 253u) found_rets++;
+        }
+        assert(found_pc == 0);
+        assert(found_676 == 1 && found_677 == 1);
+        assert(found_rets >= 2);
+        rdna4s_free(&mod);
+        free(out_w);
+        free(in_w);
+    }
+
+    /* 3. Verify rdna4s_icb_v4_compute_lower on shader WITH OpControlBarrier (no divergent early return) */
+    {
+        uint32_t *in_w = NULL, *out_w = NULL;
+        size_t in_n = 0u, out_n = 0u;
+        char why[256] = "";
+        build_synth_v4_push_compute_spv(1, 0, &in_w, &in_n);
+        maybe_spirv_val(in_w, in_n, "v4-in-barrier");
+        assert(rdna4s_icb_v4_compute_lower(in_w, in_n, &out_w, &out_n, why, sizeof why) == 0);
+        maybe_spirv_val(out_w, out_n, "v4-out-barrier");
+
+        RDNA4sMod mod;
+        assert(rdna4s_parse(out_w, out_n, &mod, why, sizeof why) == 0);
+        int found_pc = 0, found_676 = 0, found_677 = 0, found_rets = 0;
+        for (uint32_t id = 1u; id < mod.bound; id++) {
+            if (mod.id[id].op == 59u && mod.id[id].sc == 9u) found_pc++;
+            if (mod.id[id].op == 59u && mod.id[id].sc == 12u && mod.id[id].bind == (int)RDNA4_ICB_TABLE_BINDING) found_676++;
+            if (mod.id[id].op == 59u && mod.id[id].sc == 12u && mod.id[id].bind == (int)RDNA4_ICB_V4_META_BINDING) found_677++;
+        }
+        for (size_t p = 5u; p < out_n; p += out_w[p] >> 16) {
+            if ((out_w[p] & 0xffffu) == 253u) found_rets++;
+        }
+        assert(found_pc == 0 && found_676 == 1 && found_677 == 0 && found_rets == 1);
+        rdna4s_free(&mod);
+        free(out_w);
+        free(in_w);
+    }
+#endif
+    free(exp_w);
+
+    /* 4. Bucket init and regression pin against the silent-stub bug (test-metal3-compute-icb gpu-mid-indirect 0xdeadbeef != 0x450) */
+    uint8_t tmpl[256];
+    memset(tmpl, 0x5a, sizeof tmpl);
+    const uint32_t loc32[3] = { 32u, 1u, 1u };
+    rdna4_icb_compute_v4_bucket_t bkt;
+    rdna4_icb_compute_v4_bucket_init(&bkt, RDNA4_ICB_PSO_TOKEN_TAG | RDNA4_ICB_COMPUTE_PSO_BIT | 1ull,
+                                     loc32, RDNA4_ICB_COMPUTE_BUCKET_ALLOW_FALLBACK, tmpl);
+    assert(bkt.local_x == 32u && bkt.local_y == 1u && bkt.local_z == 1u);
+    assert(bkt.dispatch_region_dw == UINT32_MAX && bkt.stage_in_region_dw == UINT32_MAX);
+    assert(bkt.buf_base_dw[0] == UINT32_MAX && bkt.buf_bounds_dw[30] == UINT32_MAX);
+    assert(bkt.push_template[0] == 0x5a5a5a5au && bkt.push_template[63] == 0x5a5a5a5au);
+
+    char *pipeTxt = read_text_file("src/garnet-metal/garnet_compute_pipelines.m");
+    assert(pipeTxt != NULL);
+    assert(strstr(pipeTxt, "GPU compute ICB lowering is unavailable under ABI v4") == NULL);
+    assert(strstr(pipeTxt, "rdna4s_icb_v4_compute_lower") != NULL);
+    assert(strstr(pipeTxt, "VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT") != NULL);
+    free(pipeTxt);
+
+    char *execTxt = read_text_file("src/garnet-metal/garnet_icb_execute.m");
+    assert(execTxt != NULL);
+    assert(strstr(execTxt, "rdna4_icb_get_compute_v4_expander") != NULL);
+    assert(strstr(execTxt, "effectiveHasBarrier") != NULL);
+    free(execTxt);
+}
+
 int main(void) {
     test_command_types_and_validators();
     test_compute_slot_mutators();
     test_compute_expand_spv();
     test_dgc_pure_planner();
+    test_compute_v4_icb_lowering_and_expander();
 #ifdef RDNA4_TEST_HAS_VULKAN_H
     test_compute_indirect_spv_transform();
 #endif
@@ -1470,6 +1736,6 @@ int main(void) {
 #ifdef RDNA4_TEST_LAVAPIPE
     test_lavapipe_gpu_compute_icb();
 #endif
-    printf("COMPUTE_ICB_TEST_PASS abi=640B spv=ok pins=ok\n");
+    printf("COMPUTE_ICB_TEST_PASS abi=640B spv=ok v4=ok pins=ok\n");
     return 0;
 }

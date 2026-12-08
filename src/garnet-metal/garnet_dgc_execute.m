@@ -829,11 +829,12 @@ static RDNA4DGCPreprocessBuffer *rdna4_dgc_alloc_preprocess_buffer(VkDeviceSize 
     if (garnet_dgc_compute_eligible(&cin) != GARNET_DGC_ELIGIBLE) return NO;
 
     RDNA4ComputePipelineState *primary = cands[0];
+    if ([primary rdna4ICBUsesV4Slots]) return NO;
     VkPipelineLayout sharedPl = [primary icbLayout];
     VkDescriptorSetLayout sharedDsl = [primary icbDsl];
     if (!sharedPl || !sharedDsl) return NO;
     for (RDNA4ComputePipelineState *P in cands) {
-        if ([P icbLayout] != sharedPl || [P icbDsl] != sharedDsl) return NO;
+        if ([P rdna4ICBUsesV4Slots] || [P icbLayout] != sharedPl || [P icbDsl] != sharedDsl) return NO;
     }
 
     uint32_t pcSize = [primary rdna4IsV4] ? [primary rdna4V4Plan]->push_range_size : [primary pcSize];

@@ -1607,6 +1607,50 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_error(id<MTLFunction> fn, const ch
     return rdna4x_v4_translate_stage_coalesced(fn, rdna4_lk_for(fn), NULL, NULL, NULL, err);
 }
 
+GARNET_INTERNAL BOOL rdna4x_v4_translate_compute_wide(id fn, RDNA4LinkCtx *lctx,
+                                                      NSData **spvOut, NSData **metaDataOut,
+                                                      NSError **err) {
+    if (!fn) {
+        rdna4x_translation_error(err, @"compute ICB wide translation missing function");
+        return NO;
+    }
+    if (lctx && lctx->linkageError) {
+        if (err) *err = lctx->linkageError;
+        return NO;
+    }
+    NSData *air = rdna4_fn_bitcode_data(fn);
+    if (!air.length) {
+        rdna4x_translation_error(err, @"compute ICB function missing AIR bitcode");
+        return NO;
+    }
+    NSString *sha = rdna4_fn_sha_with_opts(fn, RDNA4X_V4_OPT_WIDE_BUFFERS);
+    if (lctx && lctx->lsha.length == 64u) {
+        char hex[65];
+        gm_sha256_ctx_t ctx;
+        gm_sha256_init(&ctx);
+        gm_sha256_update(&ctx, lctx->lsha.UTF8String, 64u);
+        static const char kWideTag[] = ":icb-wide-v4";
+        gm_sha256_update(&ctx, kWideTag, sizeof(kWideTag) - 1u);
+        uint8_t dig[32];
+        gm_sha256_final(&ctx, dig);
+        gm_hex_encode(dig, 32u, hex);
+        sha = [NSString stringWithUTF8String:hex];
+    }
+    if (sha.length != 64u) {
+        rdna4x_translation_error(err, @"failed to compute compute ICB wide cache key");
+        return NO;
+    }
+    NSData *cached = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, NULL);
+    if (cached) {
+        if (spvOut) *spvOut = cached;
+        return YES;
+    }
+    uint32_t rtOpts = gm_v4_stage_opt_flags(fn, lctx, air, NULL) | RDNA4X_V4_OPT_WIDE_BUFFERS;
+    NSString *fnName = [fn respondsToSelector:@selector(name)] ? [(id<MTLFunction>)fn name] : nil;
+    return rdna4x_v4_translate_worker(air, fnName ?: @"", sha, lctx,
+                                      rtOpts, NO, spvOut, metaDataOut, NULL, err);
+}
+
 /* ---- Unified Render-Pair Translation (VS + FS Interface Linking via ABI v4) ---- */
 typedef struct {
     const rdna4x_v4_xlib *xl;

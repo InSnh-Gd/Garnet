@@ -252,6 +252,11 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     uint64_t _icbToken;
     BOOL _icbAllowFallback;
     BOOL _icbGpuReady;
+    BOOL _icbUsesV4Slots;
+    id _icbFn;
+    RDNA4LinkCtx *_icbLk;
+    rdna4x_v4_bind_plan_t _icbV4Plan;
+    VkShaderModule _icbSm;
     VkPipelineLayout _icbPl;
     VkDescriptorSetLayout _icbDsl;
     RDNA4PB *_icbPb;
@@ -328,6 +333,8 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (VkPipeline)icbPipelineForLocal:(const uint32_t *)l;
 - (const RDNA4PB *)icbPb;
 - (uint32_t)icbNpb;
+- (BOOL)rdna4ICBUsesV4Slots;
+- (const rdna4x_v4_bind_plan_t *)rdna4ICBV4Plan;
 - (BOOL)rdna4ICBAllowFallback GM_OBJC_DIRECT;
 - (uint32_t)rdna4CopyCompiledLocals:(uint32_t (*)[3])outLocals maxCount:(uint32_t)maxCount GM_OBJC_DIRECT;
 - (const uint32_t *)nominalLocal;
@@ -378,6 +385,9 @@ GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup(id fn, const char *role, NSError
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup_raw(id fn, const char *role, uint32_t flags,
                                                     NSError **err, NSString **fnameOut,
                                                     NSData **metaDataOut, NSDictionary **metaOut);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_translate_compute_wide(id fn, RDNA4LinkCtx *lctx,
+                                                             NSData **spvOut, NSData **metaDataOut,
+                                                             NSError **err);
 GARNET_INTERNAL_EXTERN NSData *rdna4_storage_alpha_shader(NSData *shader, NSError **err);
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_set(NSData *spv, uint32_t setIdx);
 GARNET_INTERNAL_EXTERN VkShaderModule rdna4_spv_module(const void *spvBytes, size_t spvLen,

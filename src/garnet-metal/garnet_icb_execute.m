@@ -48,7 +48,7 @@
             RDNA4Buffer *vb = RDNA4_ICB_SV.buf[in->buf_idx].b;
             NSUInteger vo = RDNA4_ICB_SV.buf[in->buf_idx].off;
             if (!vb || ![vb isKindOfClass:[RDNA4Buffer class]] || [vb device] != device ||
-                vo > [vb length] || ![vb gpuAddress] || vo > UINT64_MAX - [vb gpuAddress])
+                vo > [vb length] || ![vb rdna4InternalGpuAddress] || vo > UINT64_MAX - [vb rdna4InternalGpuAddress])
                 return NO;
         }
     } else
@@ -96,7 +96,7 @@
             RDNA4Buffer *vb = vertex.buf[in->buf_idx].b;
             NSUInteger vo = vertex.buf[in->buf_idx].off;
             if (!vb || ![vb isKindOfClass:[RDNA4Buffer class]] || [vb device] != device ||
-                vo > [vb length] || ![vb gpuAddress] || vo > UINT64_MAX - [vb gpuAddress])
+                vo > [vb length] || ![vb rdna4InternalGpuAddress] || vo > UINT64_MAX - [vb rdna4InternalGpuAddress])
                 return NO;
         }
     } else
@@ -296,28 +296,30 @@
     cfg.parent_pipeline_token = parentToken;
     cfg.parent_tess_factor_scale = _tessFactorScale;
     if ([_tessFactorBuf isKindOfClass:[RDNA4Buffer class]] && [(RDNA4Buffer *)_tessFactorBuf device] == dev &&
-        _tessFactorOff <= [(RDNA4Buffer *)_tessFactorBuf length] && [(RDNA4Buffer *)_tessFactorBuf gpuAddress]) {
-        cfg.parent_tess_factor_bda = [(RDNA4Buffer *)_tessFactorBuf gpuAddress] + _tessFactorOff;
+        _tessFactorOff <= [(RDNA4Buffer *)_tessFactorBuf length] && [(RDNA4Buffer *)_tessFactorBuf rdna4InternalGpuAddress]) {
+        cfg.parent_tess_factor_bda = [(RDNA4Buffer *)_tessFactorBuf rdna4InternalGpuAddress] + _tessFactorOff;
         cfg.parent_tess_factor_size = [(RDNA4Buffer *)_tessFactorBuf length] - _tessFactorOff;
         cfg.parent_tess_factor_stride = (uint32_t)_tessFactorStride;
         [_cb rdna4RetainEncoded:_tessFactorBuf];
     }
     RDNA4RenderScratch *icbSc = [self rdna4EnsureScratch];
     for (uint32_t j = 0; j < 31; j++) {
-        if (icbSc->sv.buf[j].b && [icbSc->sv.buf[j].b gpuAddress]) {
+        if (icbSc->sv.buf[j].b && [icbSc->sv.buf[j].b rdna4InternalGpuAddress]) {
+            uint64_t vva = [icbSc->sv.buf[j].b rdna4InternalGpuAddress];
             if ([icbSc->sv.buf[j].b device] != dev ||
-                !rdna4_buffer_table_set(&cfg.parent_v_table, j, [icbSc->sv.buf[j].b gpuAddress],
+                !rdna4_buffer_table_set(&cfg.parent_v_table, j, vva,
                                         icbSc->sv.buf[j].b.length, icbSc->sv.buf[j].off, [icbSc->sv.buf[j].b rdna4HostReadOnly])) {
                 [_cb rdna4Fail:@"parent vertex buffer slot is invalid for ICB execution"];
                 return;
             }
-            cfg.parent_vb_bda[j] = [icbSc->sv.buf[j].b gpuAddress] + icbSc->sv.buf[j].off;
+            cfg.parent_vb_bda[j] = vva + icbSc->sv.buf[j].off;
             cfg.parent_vb_size[j] = icbSc->sv.buf[j].b.length - icbSc->sv.buf[j].off;
             [_cb rdna4RetainEncoded:icbSc->sv.buf[j].b];
         }
-        if (icbSc->sf.buf[j].b && [icbSc->sf.buf[j].b gpuAddress]) {
+        if (icbSc->sf.buf[j].b && [icbSc->sf.buf[j].b rdna4InternalGpuAddress]) {
+            uint64_t fva = [icbSc->sf.buf[j].b rdna4InternalGpuAddress];
             if ([icbSc->sf.buf[j].b device] != dev ||
-                !rdna4_buffer_table_set(&cfg.parent_f_table, j, [icbSc->sf.buf[j].b gpuAddress],
+                !rdna4_buffer_table_set(&cfg.parent_f_table, j, fva,
                                         icbSc->sf.buf[j].b.length, icbSc->sf.buf[j].off, [icbSc->sf.buf[j].b rdna4HostReadOnly])) {
                 [_cb rdna4Fail:@"parent fragment buffer slot is invalid for ICB execution"];
                 return;
@@ -790,10 +792,12 @@ static void rdna4_icb_add_local(const rdna4dc_caps *caps, uint32_t (*locals)[3],
     uint32_t cpuTgs[32][3];
     uint32_t nCpuTgs = 0;
     BOOL cpuHasBarrier = NO;
+    BOOL icbGpuProduced = NO;
     uint32_t maxDynamicLds = 0u;
     pthread_mutex_lock(&icb->_mu);
     NSString *fatal = icb->_fatalError;
     RDNA4Buffer *icbBacking = icb->_gpuBacking;
+    icbGpuProduced = icb->_gpuProduced || (icb->_records.count == 0u);
     NSUInteger maxCommands = icb->_commandCount;
     BOOL inheritPipe = icb->_inheritPipelineState;
     BOOL inheritBufs = icb->_inheritBuffers;
@@ -823,7 +827,8 @@ static void rdna4_icb_add_local(const rdna4dc_caps *caps, uint32_t (*locals)[3],
         }
     }
     pthread_mutex_unlock(&icb->_mu);
-    (void)cpuHasBarrier;
+    /* GPU-encoded compute ICBs may encode per-slot set_barrier() invisible to CPU; never run unordered DGC on them. */
+    const BOOL effectiveHasBarrier = cpuHasBarrier || icbGpuProduced;
     (void)maxDynamicLds;
 
     if (fatal) { [_cb rdna4Fail:fatal]; return; }
@@ -842,7 +847,7 @@ static void rdna4_icb_add_local(const rdna4dc_caps *caps, uint32_t (*locals)[3],
     uint32_t maxBucketCap = RDNA4_ICB_MAX_COMPUTE_BUCKETS;
 #ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
     if (RDNA4R.dgcOn && RDNA4R.dgcComputeIesOn &&
-        !garnet_dgc_kill_switch_active(getenv("GARNET_NO_DGC")) && !cpuHasBarrier) {
+        !garnet_dgc_kill_switch_active(getenv("GARNET_NO_DGC")) && !effectiveHasBarrier) {
         uint32_t iesCap = RDNA4R.dgcMaxPipelines < GARNET_DGC_MAX_IES_PIPELINES
             ? RDNA4R.dgcMaxPipelines : GARNET_DGC_MAX_IES_PIPELINES;
         if (iesCap > 0u) {
@@ -928,10 +933,12 @@ static void rdna4_icb_add_local(const rdna4dc_caps *caps, uint32_t (*locals)[3],
     uint32_t maxPerCand = (uint32_t)(maxBucketsByDispatches / (uint64_t)cands.count);
     if (!maxPerCand) maxPerCand = 1u;
 
+    NSError *lastPrepErr = nil;
     for (uint32_t ci = 0; ci < (uint32_t)cands.count; ci++) {
         RDNA4ComputePipelineState *P = cands[ci];
         NSError *prepErr = nil;
         if (![P rdna4PrepareICBGPUVariant:&prepErr]) {
+            if (prepErr) lastPrepErr = prepErr;
             if (fromExplicitCands) {
                 free(bucketCand); free(bucketVkPipe); free(dynBuckets);
                 [_cb rdna4Fail:prepErr.localizedDescription ?: @"cannot prepare GPU compute ICB pipeline variant"];
@@ -989,15 +996,17 @@ static void rdna4_icb_add_local(const rdna4dc_caps *caps, uint32_t (*locals)[3],
     }
     if (!nb) {
         free(bucketCand); free(bucketVkPipe); free(dynBuckets);
+        [_cb rdna4Fail:lastPrepErr.localizedDescription ?: @"no GPU compute ICB candidate pipeline could be lowered"];
         return;
     }
 
     rdna4_buffer_table parentKTable = {0};
     if (inheritBufs) {
         for (uint32_t j = 0; j < 31; j++) {
-            if (_st.buf[j].b && [_st.buf[j].b gpuAddress]) {
+            if (_st.buf[j].b && [_st.buf[j].b rdna4InternalGpuAddress]) {
+                uint64_t kva = [_st.buf[j].b rdna4InternalGpuAddress];
                 if ([_st.buf[j].b device] != dev ||
-                    !rdna4_buffer_table_set(&parentKTable, j, [_st.buf[j].b gpuAddress],
+                    !rdna4_buffer_table_set(&parentKTable, j, kva,
                                             _st.buf[j].b.length, _st.buf[j].off, [_st.buf[j].b rdna4HostReadOnly])) {
                     free(bucketCand); free(bucketVkPipe); free(dynBuckets);
                     [_cb rdna4Fail:@"parent compute buffer slot is invalid for ICB execution"];
@@ -1034,7 +1043,7 @@ static void rdna4_icb_add_local(const rdna4dc_caps *caps, uint32_t (*locals)[3],
                               bucketVkPipe:bucketVkPipe
                                 numBuckets:nb
                                      cands:cands
-                                hasBarrier:cpuHasBarrier
+                                hasBarrier:effectiveHasBarrier
                                 dynamicLds:maxDynamicLds
                                     maxLds:caps.shared_memory
                                   rangeSrc:(useIndirect ? (RDNA4Buffer *)indirectBuf : dummyRangeBuf)
@@ -1073,6 +1082,240 @@ static void rdna4_icb_add_local(const rdna4dc_caps *caps, uint32_t (*locals)[3],
         (uint64_t)maxOutSlots * (uint64_t)nb > RDNA4_ICB_MAX_GPU_EXPANDED_DISPATCHES) {
         free(bucketCand); free(bucketVkPipe); free(dynBuckets);
         [_cb rdna4Fail:@"GPU compute ICB expanded dispatch count exceeds limit"];
+        return;
+    }
+
+    if ([cands[bucketCand[0]] rdna4ICBUsesV4Slots]) {
+        RDNA4Buffer *zb = rdna4_dummy_buffer(dev);
+        uint64_t zeroAddr = zb ? [zb rdna4InternalGpuAddress] : 0ull;
+        uint64_t zeroGuestBase = 0ull;
+        if (zeroAddr) (void)rdna4x_v4_slot_guest_base(zeroAddr, &zeroGuestBase);
+
+        rdna4_icb_compute_v4_bucket_t *v4Buckets = (rdna4_icb_compute_v4_bucket_t *)calloc(nb, sizeof(*v4Buckets));
+        if (!v4Buckets) {
+            free(bucketCand); free(bucketVkPipe); free(dynBuckets);
+            [_cb rdna4Fail:@"cannot allocate GPU compute ICB ABI v4 bucket table"];
+            return;
+        }
+        BOOL v4PackOk = YES;
+        for (uint32_t b = 0u; b < nb; b++) {
+            RDNA4ComputePipelineState *P = cands[bucketCand[b]];
+            const rdna4x_v4_bind_plan_t *v4Plan = [P rdna4ICBV4Plan];
+            const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(v4Plan, RDNA4X_V4_STAGE_KERNEL);
+            if (!sp) { v4PackOk = NO; break; }
+            rdna4x_v4_stage_inputs_t cin;
+            gm_pack_v4_stage_inputs(&_slots, zeroAddr, 0ull, 0ull, &cin);
+            if (v4Plan->private_arena_slot_bytes > 0u) {
+                uint64_t wantBytes = 0ull;
+                if (rdna4x_v4_private_arena_bytes(v4Plan->private_arena_slot_bytes, 16384ull, &wantBytes) &&
+                    wantBytes > 0ull) {
+                    if (wantBytes > (16ull << 20)) wantBytes = (16ull << 20);
+                    if (wantBytes < 65536ull) wantBytes = 65536ull;
+                    if (!_cb->_privateArenaBuf || _cb->_privateArenaBuf->_len < (NSUInteger)wantBytes) {
+                        if (_cb->_privateArenaBuf) [_cb rdna4Retain:_cb->_privateArenaBuf];
+                        RDNA4Buffer *pa = [[RDNA4Buffer alloc] initWithDevice:dev length:(NSUInteger)wantBytes
+                                                                      options:MTLResourceStorageModePrivate
+                                                                        bytes:NULL noCopy:NO readOnly:NO heap:nil];
+                        if (pa) _cb->_privateArenaBuf = pa;
+                    }
+                    if (_cb->_privateArenaBuf) {
+                        cin.private_arena_addr = [_cb->_privateArenaBuf rdna4InternalGpuAddress];
+                    }
+                }
+            }
+            if (!inheritBufs) {
+                memset(cin.buf_gpu_addr, 0, sizeof(cin.buf_gpu_addr));
+                memset(cin.buf_bind_offset, 0, sizeof(cin.buf_bind_offset));
+                memset(cin.buf_length, 0, sizeof(cin.buf_length));
+            }
+            const uint32_t *cIdx = [P rdna4V4ConstexprIndices];
+            if (cIdx) memcpy(cin.constexpr_samp_idx, cIdx, sizeof(cin.constexpr_samp_idx));
+            memcpy(cin.vbuf_stride, _bufStrides, sizeof(cin.vbuf_stride));
+            if (_hasStageInRegion) {
+                rdna4x_v4_pack_stage_in_region(cin.stage_in_region,
+                                               (uint32_t)_stageInRegion.origin.x, (uint32_t)_stageInRegion.origin.y, (uint32_t)_stageInRegion.origin.z,
+                                               (uint32_t)_stageInRegion.size.width, (uint32_t)_stageInRegion.size.height, (uint32_t)_stageInRegion.size.depth);
+            }
+            const uint32_t z3[3] = { 0u, 0u, 0u };
+            const uint32_t bLoc[3] = { dynBuckets[b].local_x ?: 1u, dynBuckets[b].local_y ?: 1u, dynBuckets[b].local_z ?: 1u };
+            (void)rdna4x_v4_pack_dispatch_region(cin.dispatch_region, z3, bLoc, bLoc, 0u);
+            uint8_t tmpl[RDNA4X_V4_MAX_PUSH_BYTES];
+            memset(tmpl, 0, sizeof(tmpl));
+            if ((sp->npush > 0u || sp->has_tail_word) &&
+                rdna4x_v4_pack_stage_push(sp, &cin, tmpl, sizeof(tmpl), NULL, 0u) != 0) {
+                v4PackOk = NO;
+                break;
+            }
+            rdna4_icb_compute_v4_bucket_init(&v4Buckets[b], dynBuckets[b].token, bLoc, dynBuckets[b].flags, tmpl);
+            for (uint32_t fi = 0u; fi < sp->npush; ++fi) {
+                const rdna4x_v4_push_entry_t *f = &sp->push[fi];
+                if (f->in_arg_table || (f->offset & 3u) != 0u) continue;
+                const uint32_t dw = f->offset / 4u;
+                if (f->kind == RDNA4X_V4_PF_SLOT_GUEST_BASE &&
+                    f->slot_class == RDNA4X_V4_SLOT_BUFFER &&
+                    f->slot_index < 31u && f->size == 8u && dw < 63u) {
+                    v4Buckets[b].buf_base_dw[f->slot_index] = dw;
+                } else if (f->kind == RDNA4X_V4_PF_SLOT_BOUNDS &&
+                           f->slot_class == RDNA4X_V4_SLOT_BUFFER &&
+                           f->slot_index < 31u && f->size == 8u && dw < 63u) {
+                    v4Buckets[b].buf_bounds_dw[f->slot_index] = dw;
+                } else if (f->kind == RDNA4X_V4_PF_DISPATCH_REGION && f->size == 32u && dw <= 56u) {
+                    v4Buckets[b].dispatch_region_dw = dw;
+                } else if (f->kind == RDNA4X_V4_PF_STAGE_IN_REGION && f->size == 32u && dw <= 56u) {
+                    v4Buckets[b].stage_in_region_dw = dw;
+                }
+            }
+        }
+        free(dynBuckets);
+        if (!v4PackOk) {
+            free(v4Buckets); free(bucketCand); free(bucketVkPipe);
+            [_cb rdna4Fail:@"cannot pack GPU compute ICB ABI v4 bucket push templates"];
+            return;
+        }
+
+        rdna4_icb_compute_v4_cfg_t v4Cfg = {0};
+        v4Cfg.direct_location = useIndirect ? 0u : (uint32_t)range.location;
+        v4Cfg.direct_length = useIndirect ? 0u : (uint32_t)range.length;
+        v4Cfg.use_indirect_range = useIndirect ? 1u : 0u;
+        v4Cfg.max_output_slots = maxOutSlots;
+        v4Cfg.inherit_pipeline = inheritPipe ? 1u : 0u;
+        v4Cfg.inherit_buffers = inheritBufs ? 1u : 0u;
+        v4Cfg.num_buckets = nb;
+        v4Cfg.parent_pipeline_token = parentToken;
+        v4Cfg.zero_guest_base = zeroGuestBase;
+
+        RDNA4Buffer *v4CfgBuf = nil; NSUInteger v4CfgOff = 0u;
+        RDNA4Buffer *v4BucketsBuf = nil; NSUInteger v4BucketsOff = 0u;
+        const size_t v4BucketsBytes = (size_t)nb * sizeof(*v4Buckets);
+        BOOL uploaded = [_cb rdna4Bytes:&v4Cfg length:sizeof(v4Cfg) buffer:&v4CfgBuf offset:&v4CfgOff] &&
+                        [_cb rdna4Bytes:v4Buckets length:v4BucketsBytes buffer:&v4BucketsBuf offset:&v4BucketsOff];
+        free(v4Buckets);
+        if (!uploaded) {
+            free(bucketCand); free(bucketVkPipe);
+            return;
+        }
+
+        NSUInteger dispatchesBytes = (NSUInteger)maxOutSlots * (NSUInteger)nb * sizeof(VkDispatchIndirectCommand);
+        NSUInteger slotDataBytes = (NSUInteger)maxOutSlots * RDNA4_ICB_V4_SLOT_STRIDE;
+        MTLResourceOptions privOpts = MTLResourceStorageModePrivate | (RDNA4P.on ? RDNA4_OPT_NOZERO : 0);
+        NSError *bErr = nil;
+        RDNA4Buffer *outDispatches = [[RDNA4Buffer alloc] initWithDevice:dev length:dispatchesBytes options:privOpts error:&bErr];
+        RDNA4Buffer *outSlotData = [[RDNA4Buffer alloc] initWithDevice:dev length:slotDataBytes options:privOpts error:&bErr];
+        if (!outDispatches || !outSlotData) {
+            free(bucketCand); free(bucketVkPipe);
+            [_cb rdna4Fail:bErr.localizedDescription ?: @"cannot allocate GPU compute ICB ABI v4 buffers"];
+            return;
+        }
+        [_cb rdna4RetainEncoded:v4CfgBuf];
+        [_cb rdna4RetainEncoded:v4BucketsBuf];
+        if (dummyRangeBuf) [_cb rdna4RetainEncoded:dummyRangeBuf];
+        [_cb rdna4RetainEncoded:outDispatches];
+        [_cb rdna4RetainEncoded:outSlotData];
+
+        VkDescriptorSetLayout expDsl = VK_NULL_HANDLE;
+        VkPipelineLayout expPl = VK_NULL_HANDLE;
+        VkPipeline expPipe = VK_NULL_HANDLE;
+        NSError *expErr = nil;
+        if (!rdna4_icb_get_compute_v4_expander(&expDsl, &expPl, &expPipe, &expErr)) {
+            free(bucketCand); free(bucketVkPipe);
+            [_cb rdna4Fail:expErr.localizedDescription ?: @"cannot build GPU compute ICB ABI v4 expander pipeline"];
+            return;
+        }
+
+        if ([_cb rdna4HasArgumentWrites]) {
+            [_cb rdna4ArgumentCheckpoint];
+            if ([_cb rdna4Error]) { free(bucketCand); free(bucketVkPipe); return; }
+        }
+        [self rdna4SnapshotResources];
+
+        VkCommandBuffer cmd = [_cb vk];
+        rdna4_full_barrier(cmd);
+        VkDescriptorSet expSet = [_cb rdna4AllocSet:expDsl];
+        if (!expSet) { free(bucketCand); free(bucketVkPipe); return; }
+        RDNA4Buffer *rangeSrc = useIndirect ? (RDNA4Buffer *)indirectBuf : dummyRangeBuf;
+        NSUInteger rangeSrcOff = useIndirect ? indirectOff : dummyRangeOff;
+        VkDescriptorBufferInfo expBi[6] = {
+            { [icbBacking vkBuffer], [icbBacking rdna4VkOffset], rdna4_icb_backing_bytes((uint32_t)maxCommands) },
+            { [v4CfgBuf vkBuffer], [v4CfgBuf rdna4VkOffset] + v4CfgOff, sizeof(v4Cfg) },
+            { [rangeSrc vkBuffer], [rangeSrc rdna4VkOffset] + rangeSrcOff, 8u },
+            { [outDispatches vkBuffer], [outDispatches rdna4VkOffset], dispatchesBytes },
+            { [outSlotData vkBuffer], [outSlotData rdna4VkOffset], slotDataBytes },
+            { [v4BucketsBuf vkBuffer], [v4BucketsBuf rdna4VkOffset] + v4BucketsOff, v4BucketsBytes },
+        };
+        VkWriteDescriptorSet expW[6];
+        for (uint32_t i = 0u; i < 6u; i++) {
+            expW[i] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = expSet,
+                .dstBinding = i,
+                .descriptorCount = 1u,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .pBufferInfo = &expBi[i],
+            };
+        }
+        vkUpdateDescriptorSets(RDNA4R.dev, 6u, expW, 0u, NULL);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, expPipe);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, expPl, 0u, 1u, &expSet, 0u, NULL);
+        vkCmdDispatch(cmd, (maxOutSlots + 63u) / 64u, 1u, 1u);
+        rdna4_full_barrier(cmd);
+
+        VkDescriptorSet candSet0[RDNA4_ICB_MAX_CANDIDATE_PIPELINES] = {0};
+        for (uint32_t ci = 0u; ci < (uint32_t)cands.count; ci++) {
+            RDNA4ComputePipelineState *P = cands[ci];
+            if (![P icbDsl]) continue;
+            candSet0[ci] = [_cb rdna4AllocSet:[P icbDsl]];
+            if (!candSet0[ci]) { free(bucketCand); free(bucketVkPipe); return; }
+            VkDescriptorBufferInfo dynBi[2] = {
+                { [outSlotData vkBuffer], [outSlotData rdna4VkOffset], RDNA4X_V4_MAX_PUSH_BYTES },
+                { [outSlotData vkBuffer], [outSlotData rdna4VkOffset] + RDNA4X_V4_MAX_PUSH_BYTES, 16u },
+            };
+            VkWriteDescriptorSet dynW[2] = {
+                {
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = candSet0[ci],
+                    .dstBinding = RDNA4_ICB_TABLE_BINDING,
+                    .descriptorCount = 1u,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                    .pBufferInfo = &dynBi[0],
+                },
+                {
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet = candSet0[ci],
+                    .dstBinding = RDNA4_ICB_V4_META_BINDING,
+                    .descriptorCount = 1u,
+                    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                    .pBufferInfo = &dynBi[1],
+                },
+            };
+            vkUpdateDescriptorSets(RDNA4R.dev, 2u, dynW, 0u, NULL);
+        }
+
+        VkDescriptorSet bindlessSet = rdna4_v4_bindless_set();
+        VkPipeline curPipe = VK_NULL_HANDLE;
+        for (uint32_t k = 0u; k < maxOutSlots; k++) {
+            if (k > 0u) [self rdna4ICBComputeBarrier];
+            const uint32_t dynOffs[2] = { k * RDNA4_ICB_V4_SLOT_STRIDE, k * RDNA4_ICB_V4_SLOT_STRIDE };
+            for (uint32_t b = 0u; b < nb; b++) {
+                uint32_t ci = bucketCand[b];
+                RDNA4ComputePipelineState *P = cands[ci];
+                VkPipeline vkp = bucketVkPipe[b];
+                if (vkp != curPipe) {
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vkp);
+                    curPipe = vkp;
+                }
+                VkPipelineLayout pl = [P icbLayout];
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0u, 1u, &candSet0[ci], 2u, dynOffs);
+                if ([P rdna4ICBV4Plan]->uses_bindless_heap && bindlessSet != VK_NULL_HANDLE) {
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 1u, 1u, &bindlessSet, 0u, NULL);
+                }
+                VkDeviceSize cmdOff = [outDispatches rdna4VkOffset] +
+                    ((VkDeviceSize)k * (VkDeviceSize)nb + (VkDeviceSize)b) * sizeof(VkDispatchIndirectCommand);
+                vkCmdDispatchIndirect(cmd, [outDispatches vkBuffer], cmdOff);
+            }
+        }
+        free(bucketCand); free(bucketVkPipe);
+        rdna4_full_barrier(cmd);
+        [_cb rdna4ArgumentCheckpoint];
         return;
     }
 

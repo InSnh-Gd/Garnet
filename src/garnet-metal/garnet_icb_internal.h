@@ -348,6 +348,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4icb_stage_buffers_ok(const RDNA4PB *bindings, u
 GARNET_INTERNAL_EXTERN BOOL rdna4icb_read_uint(id object, SEL selector, NSUInteger *value);
 #ifdef VK_VERSION_1_0
 GARNET_INTERNAL_EXTERN BOOL rdna4_icb_get_compute_expander(VkDescriptorSetLayout *outDsl, VkPipelineLayout *outPl, VkPipeline *outPipe, NSError **err);
+GARNET_INTERNAL_EXTERN BOOL rdna4_icb_get_compute_v4_expander(VkDescriptorSetLayout *outDsl, VkPipelineLayout *outPl, VkPipeline *outPipe, NSError **err);
 GARNET_INTERNAL_EXTERN BOOL rdna4_icb_get_expander(VkDescriptorSetLayout *outDsl, VkPipelineLayout *outPl, VkPipeline *outPipe, NSError **err);
 #endif
 

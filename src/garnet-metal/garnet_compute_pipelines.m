@@ -276,6 +276,8 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     rebuilt->_lbl = _lbl;
     rebuilt->_icb = _icb;
     rebuilt->_icbToken = _icbToken;
+    rebuilt->_icbFn = _icbFn;
+    rebuilt->_icbLk = _icbLk;
     rebuilt->_maxThreadsPerThreadgroup = _maxThreadsPerThreadgroup;
     if (rebuilt->_icb) rdna4_icb_compute_reg_add(rebuilt);
     uintptr_t retained = (uintptr_t)CFBridgingRetain(rebuilt);
@@ -290,6 +292,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         !descriptor.supportIndirectCommandBuffers)
         return;
     _icb = YES;
+    if (!_icbFn) _icbFn = descriptor.computeFunction;
     if (!_icbToken) {
         uint64_t seq = (atomic_fetch_add(&rdna4_icb_compute_pso_seq, 1) % UINT64_C(0x7FFFFFFF)) + 1ull;
         _icbToken = RDNA4_ICB_PSO_TOKEN_TAG | RDNA4_ICB_COMPUTE_PSO_BIT | seq;
@@ -349,6 +352,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         rdna4_ba_vkcache_scope_begin(&vcScope, baVk, &baFp);
         self = [self initWithDevice:dev function:fn spv:baSpv meta:baMeta fname:fname error:err];
         rdna4_ba_vkcache_scope_end(&vcScope);
+        RDNA4LinkCtx *icbLk = rdna4_lk_for(fn);
         if (installedLk) rdna4_lk_install(2, nil);
         if (self) {
             if (descriptor.label) _lbl = [descriptor.label copy];
@@ -356,6 +360,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             NSUInteger reqMax = descriptor.maxTotalThreadsPerThreadgroup;
             _maxThreadsPerThreadgroup = (reqMax > 0u && reqMax < devMax) ? reqMax : devMax;
             [self rdna4EnableICBForDescriptor:descriptor];
+            if (_icb && !_icbLk) _icbLk = icbLk;
         }
         return self;
     }
@@ -369,6 +374,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     }
 #endif
     self = [self initWithDevice:dev function:fn error:err];
+    RDNA4LinkCtx *icbLk = rdna4_lk_for(fn);
     if (installedLk) rdna4_lk_install(2, nil);
     if (self) {
         if (descriptor.label) _lbl = [descriptor.label copy];
@@ -376,6 +382,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         NSUInteger reqMax = descriptor.maxTotalThreadsPerThreadgroup;
         _maxThreadsPerThreadgroup = (reqMax > 0u && reqMax < devMax) ? reqMax : devMax;
         [self rdna4EnableICBForDescriptor:descriptor];
+        if (_icb && !_icbLk) _icbLk = icbLk;
     }
     return self;
 }
@@ -1022,24 +1029,222 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
 - (void)rdna4DestroyICBGPUState {
     if (RDNA4R.ok) {
         for (NSValue *v in _icbVariants.allValues) vkDestroyPipeline(RDNA4R.dev, (VkPipeline)v.pointerValue, NULL);
+        if (_icbSm) vkDestroyShaderModule(RDNA4R.dev, _icbSm, NULL);
         if (_icbPl) vkDestroyPipelineLayout(RDNA4R.dev, _icbPl, NULL);
         if (_icbDsl) vkDestroyDescriptorSetLayout(RDNA4R.dev, _icbDsl, NULL);
     }
     [_icbVariants removeAllObjects];
+    _icbSm = VK_NULL_HANDLE;
     _icbPl = VK_NULL_HANDLE;
     _icbDsl = VK_NULL_HANDLE;
     free(_icbPb); _icbPb = NULL; _icbNpb = 0;
     _icbSpv = nil;
+    memset(&_icbV4Plan, 0, sizeof(_icbV4Plan));
+    _icbUsesV4Slots = NO;
     _icbGpuReady = NO;
     _icbAllowFallback = NO;
 }
 - (BOOL)rdna4PrepareICBGPUVariant:(NSError **)err {
-    if (err) *err = rdna4_err(49, @"GPU compute ICB lowering is unavailable under ABI v4");
-    return NO;
+    [_lock lock];
+    if (_icbGpuReady) { [_lock unlock]; return YES; }
+    if (!_icb || _noop || !_spv || !_isV4) {
+        [_lock unlock];
+        if (err) *err = rdna4_err(49, @"compute pipeline does not support GPU indirect command buffers");
+        return NO;
+    }
+    if (!RDNA4R.bufferAddress) {
+        [_lock unlock];
+        if (err) *err = rdna4_err(49, @"GPU compute indirect command buffers require Vulkan bufferDeviceAddress");
+        return NO;
+    }
+    BOOL ok = NO;
+    uint32_t *loweredWords = NULL;
+    size_t loweredCount = 0u;
+    do {
+        NSData *srcSpv = _spv;
+        rdna4x_v4_bind_plan_t plan = _v4Plan;
+        if (plan.nset0 != 0u) {
+            if (!_icbFn) {
+                if (err) *err = rdna4_err(49, @"GPU compute ICB pipeline missing MTLFunction for wide-buffer lowering");
+                break;
+            }
+            NSData *wideSpv = nil, *wideMeta = nil;
+            if (!rdna4x_v4_translate_compute_wide(_icbFn, _icbLk, &wideSpv, &wideMeta, err) ||
+                !wideSpv.length || !wideMeta.length) {
+                if (err && !*err) *err = rdna4_err(42, @"GPU compute ICB wide-buffer translation failed");
+                break;
+            }
+            char perr[256] = "";
+            if (rdna4x_v4_bind_plan_parse((const char *)wideMeta.bytes, wideMeta.length, &plan, perr, sizeof perr) != 0) {
+                if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"GPU compute ICB wide bind_plan parse failed: %s",
+                                               perr[0] ? perr : "invalid"]);
+                break;
+            }
+            srcSpv = wideSpv;
+        }
+        if (plan.nset0 != 0u) {
+            if (err) *err = rdna4_err(49, @"GPU compute ICB shader still requires Set-0 descriptors after wide-buffer lowering");
+            break;
+        }
+        const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&plan, RDNA4X_V4_STAGE_KERNEL);
+        if (!sp) {
+            if (err) *err = rdna4_err(64, @"GPU compute ICB bind_plan lacks kernel stage");
+            break;
+        }
+        if (sp->argument_table_size != 0u ||
+            plan.push_range_offset + plan.push_range_size > RDNA4X_V4_MAX_PUSH_BYTES) {
+            if (err) *err = rdna4_err(49, @"GPU compute ICB shader exceeds 256-byte push block");
+            break;
+        }
+        if (srcSpv.length < 20u || (srcSpv.length & 3u) != 0u) {
+            if (err) *err = rdna4_err(42, @"GPU compute ICB source SPIR-V is malformed");
+            break;
+        }
+        char why[256] = "";
+        if (rdna4s_icb_v4_compute_lower((const uint32_t *)srcSpv.bytes, srcSpv.length / 4u,
+                                        &loweredWords, &loweredCount, why, sizeof why) != 0 ||
+            !loweredWords || loweredCount < 5u) {
+            if (err) *err = rdna4_err(42, [NSString stringWithFormat:@"GPU compute ICB ABI v4 SPIR-V lowering failed: %s",
+                                           why[0] ? why : "unknown"]);
+            break;
+        }
+        VkShaderModule sm = rdna4_spv_module(loweredWords, loweredCount * sizeof(uint32_t), "icb-compute-v4", err);
+        if (!sm) break;
+        _icbSm = sm;
+
+        VkDescriptorSetLayoutBinding bnd[2] = {
+            {
+                .binding = RDNA4_ICB_TABLE_BINDING,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                .descriptorCount = 1u,
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+            },
+            {
+                .binding = RDNA4_ICB_V4_META_BINDING,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                .descriptorCount = 1u,
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+            },
+        };
+        VkDescriptorSetLayoutCreateInfo dci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = 2u,
+            .pBindings = bnd,
+        };
+        VkResult dr = vkCreateDescriptorSetLayout(RDNA4R.dev, &dci, NULL, &_icbDsl);
+        if (dr != VK_SUCCESS) {
+            if (err) *err = rdna4_err(50, [NSString stringWithFormat:@"vkCreateDescriptorSetLayout(icb compute v4) = %d", dr]);
+            break;
+        }
+        VkDescriptorSetLayout sets[2] = { _icbDsl, plan.uses_bindless_heap ? rdna4_v4_bindless_layout() : VK_NULL_HANDLE };
+        const uint32_t nsets = (plan.uses_bindless_heap && sets[1] != VK_NULL_HANDLE) ? 2u : 1u;
+        VkPipelineLayoutCreateInfo plc = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = nsets,
+            .pSetLayouts = sets,
+            .pushConstantRangeCount = 0u,
+            .pPushConstantRanges = NULL,
+        };
+        VkResult pr = vkCreatePipelineLayout(RDNA4R.dev, &plc, NULL, &_icbPl);
+        if (pr != VK_SUCCESS) {
+            if (err) *err = rdna4_err(46, [NSString stringWithFormat:@"vkCreatePipelineLayout(icb compute v4) = %d", pr]);
+            break;
+        }
+        int allowFallback = 0;
+        rdna4s_icb_compute_inspect((const uint32_t *)srcSpv.bytes, srcSpv.length / 4u, NULL, &allowFallback);
+        _icbAllowFallback = allowFallback ? YES : NO;
+        _icbSpv = [NSData dataWithBytes:loweredWords length:loweredCount * sizeof(uint32_t)];
+        if (!_icbSpv) {
+            if (err) *err = rdna4_err(49, @"out of memory copying lowered compute ICB SPIR-V");
+            break;
+        }
+        _icbV4Plan = plan;
+        _icbUsesV4Slots = YES;
+        _icbGpuReady = YES;
+        ok = YES;
+    } while (0);
+    free(loweredWords);
+    if (!ok) [self rdna4DestroyICBGPUState];
+    [_lock unlock];
+    return ok;
 }
 - (VkPipeline)icbPipelineForLocal:(const uint32_t *)l {
-    (void)l;
-    return VK_NULL_HANDLE;
+    if (!l) return VK_NULL_HANDLE;
+    rdna4dc_caps caps = rdna4_device_caps();
+    if (!rdna4dc_workgroup_ok(&caps, l[0], l[1], l[2])) return VK_NULL_HANDLE;
+    if (!_mode && (l[0] != _local[0] || l[1] != _local[1] || l[2] != _local[2])) return VK_NULL_HANDLE;
+    uint64_t key = _mode ? ((uint64_t)l[0] | ((uint64_t)l[1] << 20) | ((uint64_t)l[2] << 40)) : 0ull;
+    [_lock lock];
+    if (!_icbGpuReady || !_icbSm || !_icbPl || !_icbUsesV4Slots) {
+        [_lock unlock];
+        return VK_NULL_HANDLE;
+    }
+    NSValue *v = _icbVariants[@(key)];
+    if (!v) {
+        const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_icbV4Plan, RDNA4X_V4_STAGE_KERNEL);
+        if (!sp) { [_lock unlock]; return VK_NULL_HANDLE; }
+        rdna4x_v4_spec_ctx_t sctx;
+        memset(&sctx, 0, sizeof sctx);
+        sctx.local_xyz[0] = l[0]; sctx.local_xyz[1] = l[1]; sctx.local_xyz[2] = l[2];
+        /* Enable multi_region so threads_per_grid reads exact active_threads from DISPATCH_REGION. */
+        sctx.multi_region = 1;
+        VkSpecializationMapEntry entries[RDNA4X_V4_MAX_SPEC];
+        uint32_t vals[RDNA4X_V4_MAX_SPEC];
+        VkSpecializationInfo si;
+        if (rdna4x_v4_build_vk_spec(sp, &sctx, entries, vals, &si) != 0) {
+            [_lock unlock];
+            return VK_NULL_HANDLE;
+        }
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sgCi;
+        VkPipelineShaderStageCreateFlags stageFlags = 0u;
+        int chainSg = 0;
+        rdna4x_v4_compute_subgroup_config(
+            sp->required_subgroup_size,
+            sp->require_full_subgroups != 0u ? 1 : 0,
+            sp->allow_varying_subgroup_size != 0u ? 1 : 0,
+            RDNA4R.subgroupSizeControl ? 1 : 0,
+            RDNA4R.computeFullSubgroups ? 1 : 0,
+            RDNA4R.minSubgroupSize, RDNA4R.maxSubgroupSize,
+            l, &sgCi, &stageFlags, &chainSg);
+
+        rdna4x_v4_pipeline_flags2_t flags2;
+        const void *pipeNext = NULL;
+#ifdef VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT
+        if (RDNA4R.dgcOn && RDNA4R.dgcComputeIesOn) {
+            memset(&flags2, 0, sizeof(flags2));
+            flags2.sType = (VkStructureType)RDNA4X_VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO;
+            flags2.flags = (uint64_t)VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT;
+            pipeNext = &flags2;
+        }
+#else
+        (void)flags2;
+#endif
+        const char *entryName = sp->entry[0] ? sp->entry : _ep;
+        VkComputePipelineCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .pNext = pipeNext,
+            .layout = _icbPl,
+            .stage = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .pNext = chainSg ? &sgCi : NULL,
+                .flags = stageFlags,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                .module = _icbSm,
+                .pName = entryName,
+                .pSpecializationInfo = si.mapEntryCount ? &si : NULL,
+            },
+        };
+        VkPipeline p = VK_NULL_HANDLE;
+        VkResult r = rdna4_create_compute_pipeline_guarded(RDNA4R.dev, RDNA4R.pc, &ci, _icbSpv.length, &p);
+        if (r != VK_SUCCESS) {
+            RDNA4LOG_ERR("icb compute v4 vkCreateComputePipelines(local %u,%u,%u) = %d", l[0], l[1], l[2], (int)r);
+        } else {
+            v = [NSValue valueWithPointer:(void *)p];
+            _icbVariants[@(key)] = v;
+        }
+    }
+    [_lock unlock];
+    return v ? (VkPipeline)v.pointerValue : VK_NULL_HANDLE;
 }
 - (void)dealloc {
     [self rdna4DestroyICBGPUState];
@@ -1082,6 +1287,8 @@ RDNA4_DNR(RDNA4ComputePipelineState)
 - (VkDescriptorSetLayout)icbDsl { return _icbDsl; }
 - (const RDNA4PB *)icbPb { return _icbPb; }
 - (uint32_t)icbNpb { return _icbNpb; }
+- (BOOL)rdna4ICBUsesV4Slots { return _icbUsesV4Slots; }
+- (const rdna4x_v4_bind_plan_t *)rdna4ICBV4Plan { return &_icbV4Plan; }
 - (uint32_t)rdna4CopyCompiledLocals:(uint32_t (*)[3])outLocals maxCount:(uint32_t)maxCount {
     if (!outLocals || !maxCount) return 0u;
     [_lock lock];
