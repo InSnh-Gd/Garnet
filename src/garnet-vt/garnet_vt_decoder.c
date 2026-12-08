@@ -815,9 +815,30 @@ static OSStatus start_decoder(VTVideoDecoderRef object, VTVideoDecoderSession ou
     pthread_once(&vt_session_spi_once, resolve_vt_session_spi);
     configure_session_pixel_attributes(state, visible);
 
-    /* Direct Native VCN 5.0 decode is deferred (ADR-0001); keep decode on RADV Vulkan Video. */
+    /* Direct Native VCN 5.0 decode stays default-OFF per ADR-0001 until HW-07 live PSNR passes;
+     * opt-in via GARNET_VCN_NATIVE_DECODE_TEST=1 for live hardware validation (with fail-closed Vulkan fallback). */
     state->nativeActive = false;
     state->nativeFallback = GARNET_VCN5_FALLBACK_UNSUPPORTED_PROFILE;
+    if (garnet_vcn5_native_decode_opt_in_enabled()) {
+        const enum garnet_vcn5_codec ncodec = garnet_vcn5_codec_from_fourcc((uint32_t)state->codec);
+        if (ncodec == GARNET_VCN5_CODEC_H264 || ncodec == GARNET_VCN5_CODEC_HEVC ||
+            ncodec == GARNET_VCN5_CODEC_AV1) {
+            const struct garnet_vcn5_profile_desc nativeProf = {
+                .codec = ncodec,
+                .direction = GARNET_VCN5_DIR_DECODE,
+                .width = extent.width,
+                .height = extent.height,
+                .bit_depth = state->video.bitDepth ? state->video.bitDepth : 8u,
+                .full_range = fullRange,
+                .film_grain = (ncodec == GARNET_VCN5_CODEC_AV1) &&
+                              (state->av1Parameters.sequence.flags.film_grain_params_present != 0),
+            };
+            if (garnet_vcn5_session_open(&nativeProf, NULL, &state->nativeVcn, &state->nativeFallback) == GARNET_VCN5_OK) {
+                state->nativeActive = true;
+                state->nativeFallback = GARNET_VCN5_FALLBACK_NONE;
+            }
+        }
+    }
 
     *storage = state;
     VT_LOG("GARNET_VT start: ok native=%d fb=%s\n", state->nativeActive ? 1 : 0,
@@ -1239,11 +1260,47 @@ static void latch_native_decoder_fallback_locked(struct decoder *state,
     }
 }
 
+struct decoder_native_iosurf_fallback {
+    IOSurfaceRef ioSurf;
+    struct garnet_vt_layout layout;
+};
+
+static bool decoder_native_iosurf_copy_cb(void *cb_ctx, const uint8_t *src_plane,
+                                          uint32_t width, uint32_t height,
+                                          uint32_t y_pitch, uint32_t uv_pitch,
+                                          uint32_t chroma_offset, uint32_t bit_depth) {
+    struct decoder_native_iosurf_fallback *fb = (struct decoder_native_iosurf_fallback *)cb_ctx;
+    if (!fb || !fb->ioSurf || !src_plane) return false;
+    const uint32_t sampleBytes = (bit_depth >= 10u) ? 2u : 1u;
+    const uint32_t copyW = (fb->layout.width && fb->layout.width < width) ? fb->layout.width : width;
+    const uint32_t copyH = (fb->layout.height && fb->layout.height < height) ? fb->layout.height : height;
+    struct garnet_vt_layout layout = fb->layout;
+    layout.width = copyW;
+    layout.height = copyH;
+    struct garnet_vt_plane planes[2];
+    if (garnet_vt_planes(&layout, planes) != 2u || planes[0].element != sampleBytes)
+        return false;
+
+    uint8_t *dst_base = (uint8_t *)garnet_vt_lock_iosurface(fb->ioSurf, false);
+    if (!dst_base) return false;
+    const size_t srcPitch[] = { (size_t)y_pitch * sampleBytes, (size_t)uv_pitch * 2u * sampleBytes };
+    const uint8_t *src[] = { src_plane, src_plane + chroma_offset };
+    for (unsigned i = 0; i < 2u; ++i) {
+        const struct garnet_vt_plane *p = &planes[i];
+        uint8_t *dst = dst_base + layout.offset[i];
+        for (uint32_t r = 0; r < p->height; ++r)
+            memcpy(dst + (size_t)r * layout.pitch[i], src[i] + (size_t)r * srcPitch[i], (size_t)p->rowBytes);
+    }
+    garnet_vt_unlock_iosurface(fb->ioSurf, false);
+    return true;
+}
+
 static bool try_native_decode_frame_locked(struct decoder *state, CMSampleBufferRef sample,
                                            const uint8_t *prepacked, size_t prepackedBytes,
                                            CVPixelBufferRef buffer,
                                            const struct garnet_vt_surface *surface) {
     if (!state->nativeActive || !state->nativeVcn || !surface) return false;
+    if (state->ring.inFlight > 0u || state->initializedDpb) return false;
     const uint8_t *bsPtr = prepacked;
     size_t bsLen = prepackedBytes;
     uint32_t sliceCount = 0u;
@@ -1274,29 +1331,35 @@ static bool try_native_decode_frame_locked(struct decoder *state, CMSampleBuffer
 
     const struct garnet_vt_layout *ly = &surface->layout;
     IOSurfaceRef ioSurf = buffer ? CVPixelBufferGetIOSurface(buffer) : NULL;
-    void *lockedBase = NULL;
-    if (ioSurf && garnet_vt_lock_iosurface(ioSurf, false) != NULL) {
-        lockedBase = IOSurfaceGetBaseAddress(ioSurf);
-    }
-    if (!lockedBase || ly->bytes <= ly->offset[0]) {
-        if (lockedBase && ioSurf) garnet_vt_unlock_iosurface(ioSurf, false);
+    if (buffer != NULL && (!ioSurf || ly->bytes <= ly->offset[0])) {
         latch_native_decoder_fallback_locked(state, GARNET_VCN5_FALLBACK_SUBMIT_ERROR);
         return false;
     }
 
+    struct decoder_native_iosurf_fallback fbCtx = {
+        .ioSurf = ioSurf,
+        .layout = *ly,
+    };
     struct garnet_vcn5_decode_job job;
     memset(&job, 0, sizeof(job));
     job.bitstream = bsPtr;
     job.bitstream_bytes = bsLen;
-    job.width = ly->width ? ly->width : state->coded.width;
-    job.height = ly->height ? ly->height : state->coded.height;
-    /* Keep internal target_bo DPB-aligned (y_pitch/uv_pitch/chroma_offset=0); copy row-by-row into IOSurface! */
-    job.output_buf = (uint8_t *)lockedBase + ly->offset[0];
-    job.output_buf_bytes = (size_t)(ly->bytes - ly->offset[0]);
-    job.output_y_pitch = ly->pitch[0];
-    job.output_uv_pitch = ly->pitch[1];
-    if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
-        job.output_chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
+    job.width = (buffer && ly->width) ? ly->width : state->coded.width;
+    job.height = (buffer && ly->height) ? ly->height : state->coded.height;
+    if (buffer != NULL) {
+        /* Zero-CPU BO_IMPORT_HOST / SDMA writeback into IOSurface; lockSurface only on CPU fallback. */
+        if (surface->base != 0u && ly->bytes > ly->offset[0]) {
+            job.zero_copy_host_base = (void *)(uintptr_t)surface->base;
+            job.zero_copy_host_bytes = (size_t)ly->bytes;
+            job.zero_copy_plane0_offset = (size_t)ly->offset[0];
+        }
+        job.output_y_pitch = ly->pitch[0];
+        job.output_uv_pitch = ly->pitch[1];
+        if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
+            job.output_chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
+        }
+        job.copy_output_cb = decoder_native_iosurf_copy_cb;
+        job.copy_output_ctx = &fbCtx;
     }
     job.timeout_ns = GARNET_VCN5_DEFAULT_TIMEOUT_NS;
     if (state->codec == kCMVideoCodecType_H264) {
@@ -1325,7 +1388,6 @@ static bool try_native_decode_frame_locked(struct decoder *state, CMSampleBuffer
         st = garnet_vcn5_session_query_fence(state->nativeVcn, fence, true,
                                              GARNET_VCN5_DEFAULT_TIMEOUT_NS, &done, NULL);
     }
-    if (lockedBase && ioSurf) garnet_vt_unlock_iosurface(ioSurf, false);
     if (st == GARNET_VCN5_OK && done) {
         state->nativeDecodedAny = true;
         return true;
@@ -1424,24 +1486,23 @@ static OSStatus decode_av1_frame(struct decoder *state, VTVideoDecoderFrame fram
 
     if (result == VK_SUCCESS && state->nativeActive && state->nativeVcn) {
         const bool av1NativeEligible =
-            summary.hasOutput && summary.frameCount == 1u &&
-            !summary.requiresSessionResize && !summary.sequenceBytes &&
             state->ring.inFlight == 0u && !state->initializedDpb &&
-            buffer != NULL && state->vp9Sample != NULL && sampleBytes > 0u;
+            (!summary.hasOutput || buffer != NULL) &&
+            state->vp9Sample != NULL && sampleBytes > 0u;
         if (av1NativeEligible &&
             try_native_decode_frame_locked(state, sample, state->vp9Sample, sampleBytes, buffer, &surface)) {
-            apply_color_attachments(state, format, buffer);
+            if (buffer) apply_color_attachments(state, format, buffer);
             const VTVideoDecoderSession output = state->output;
             pthread_mutex_unlock(&state->frameLock);
-            const bool drop = (flags & kVTDecodeFrame_DoNotOutputFrame) != 0;
+            const bool drop = !summary.hasOutput || (flags & kVTDecodeFrame_DoNotOutputFrame) != 0;
             const VTDecodeInfoFlags emittedFlags = drop ? kVTDecodeInfo_FrameDropped : 0;
             if (info) *info = emittedFlags;
             const OSStatus emitted = VTDecoderSessionEmitDecodedFrame(output, frame, noErr, emittedFlags,
                                                                       drop ? NULL : buffer);
-            CVPixelBufferRelease(buffer);
+            if (buffer) CVPixelBufferRelease(buffer);
             return emitted;
         }
-        /* Latch fallback to Vulkan before decoding an AV1 superframe/seq-change/hidden TU so we never bounce back to an empty native DPB. */
+        /* Latch fallback to Vulkan so we never bounce back to a diverged native DPB. */
         if (!av1NativeEligible) {
             latch_native_decoder_fallback_locked(state, GARNET_VCN5_FALLBACK_UNSUPPORTED_PROFILE);
         }

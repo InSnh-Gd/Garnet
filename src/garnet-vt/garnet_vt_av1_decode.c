@@ -1263,14 +1263,155 @@ void garnet_vt_av1_dpb_clear_mask(struct garnet_vt_av1_dpb *dpb, uint16_t slotMa
     }
 }
 
-VkResult garnet_vt_av1_plan_frame(const struct garnet_vt_av1_parameters *parameters,
-                                  const uint8_t *sample, size_t bytes,
-                                  VkExtent2D codedExtent,
-                                  const struct garnet_vt_av1_dpb *state,
-                                  struct garnet_vt_av1_native_plan *plan) {
-    if (!parameters || !sample || !bytes || bytes > UINT32_MAX / 8u || !state || !plan)
-        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+static VkResult av1_finalize_native_plan(const struct garnet_vt_av1_parameters *active,
+                                         const struct av1_frame *current,
+                                         struct garnet_vt_av1_dpb *working,
+                                         bool seqChanged,
+                                         bool requiresResize,
+                                         VkExtent2D seqExtent,
+                                         struct garnet_vt_av1_native_plan *plan) {
     memset(plan, 0, sizeof(*plan));
+    plan->sequence = active->sequence;
+    plan->color = active->color;
+    plan->sequenceChanged = seqChanged;
+    plan->requiresSessionResize = requiresResize;
+    plan->sequenceWidth = seqExtent.width;
+    plan->sequenceHeight = seqExtent.height;
+
+    if (current->showExisting) {
+        if (!working->initialized || current->showExistingIdx >= STD_VIDEO_AV1_NUM_REF_FRAMES)
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        const unsigned refSlot = working->map[current->showExistingIdx];
+        if (refSlot >= STD_VIDEO_AV1_NUM_REF_FRAMES + 1u || !working->slots[refSlot].valid)
+            return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
+        struct garnet_vt_av1_dpb next = *working;
+        /* AV1 spec 7.21: showing an existing KEY frame refreshes all 8 logical reference slots. */
+        if (working->slots[refSlot].info.frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY) {
+            for (unsigned idx = 0; idx < STD_VIDEO_AV1_NUM_REF_FRAMES; ++idx) {
+                next.map[idx] = (uint8_t)refSlot;
+                next.mirrorMap[idx] = UINT8_MAX;
+            }
+            for (unsigned s = 0; s <= STD_VIDEO_AV1_NUM_REF_FRAMES; ++s) {
+                if (s != refSlot)
+                    next.slots[s] = (struct garnet_vt_av1_reference){0};
+            }
+        }
+        plan->showExisting = true;
+        plan->showExistingIdx = current->showExistingIdx;
+        plan->showExistingSlot = refSlot;
+        plan->showFrame = true;
+        plan->setupSlot = refSlot;
+        plan->codedWidth = working->slots[refSlot].upscaledWidth;
+        plan->upscaledWidth = working->slots[refSlot].upscaledWidth;
+        plan->height = working->slots[refSlot].height;
+        for (unsigned name = 0; name < STD_VIDEO_AV1_REFS_PER_FRAME; ++name)
+            plan->referenceNameSlotIndices[name] = -1;
+        plan->nextDpb = next;
+        *working = next;
+        return VK_SUCCESS;
+    }
+
+    if (!current->tileCount || current->tileCount > maxTiles ||
+        current->tileCount != current->tiles.TileCols * current->tiles.TileRows)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
+    unsigned used = 0, live = 0;
+    const bool reset = !working->initialized || (current->key && current->showFrame);
+    if (!reset) {
+        for (unsigned index = 0; index < STD_VIDEO_AV1_NUM_REF_FRAMES; ++index) {
+            if (working->map[index] < STD_VIDEO_AV1_NUM_REF_FRAMES + 1u &&
+                working->slots[working->map[index]].valid)
+                live |= 1u << working->map[index];
+        }
+    }
+    for (unsigned name = 0; name < STD_VIDEO_AV1_REFS_PER_FRAME; ++name) {
+        const int32_t idx = current->info.referenceNameSlotIndices[name];
+        if (idx >= 0) used |= 1u << (unsigned)idx;
+    }
+    if (used & ~live) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+    const unsigned slot = (unsigned)__builtin_ctz(~live);
+    if (slot >= STD_VIDEO_AV1_NUM_REF_FRAMES + 1u)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+
+    /* Cleanly clear all stale slots on key/IDR reset and prune unreferenced slots after map update. */
+    struct garnet_vt_av1_dpb next;
+    if (reset) {
+        memset(&next, 0, sizeof(next));
+        memset(next.map, UINT8_MAX, sizeof(next.map));
+        memset(next.mirrorMap, UINT8_MAX, sizeof(next.mirrorMap));
+    } else {
+        next = *working;
+    }
+    next.initialized = true;
+    if (current->standard.refresh_frame_flags != 0u) {
+        next.slots[slot] = current->reference;
+    }
+    for (unsigned index = 0; index < STD_VIDEO_AV1_NUM_REF_FRAMES; ++index) {
+        if (current->standard.refresh_frame_flags & (1u << index)) {
+            next.map[index] = (uint8_t)slot;
+            next.mirrorMap[index] = UINT8_MAX;
+        } else if (reset || !(current->validLogical & (1u << index))) {
+            next.map[index] = UINT8_MAX;
+            next.mirrorMap[index] = UINT8_MAX;
+        }
+    }
+    unsigned nextLive = 0u;
+    for (unsigned index = 0; index < STD_VIDEO_AV1_NUM_REF_FRAMES; ++index) {
+        if (next.map[index] < STD_VIDEO_AV1_NUM_REF_FRAMES + 1u)
+            nextLive |= 1u << next.map[index];
+    }
+    for (unsigned s = 0; s <= STD_VIDEO_AV1_NUM_REF_FRAMES; ++s) {
+        if (!(nextLive & (1u << s)))
+            next.slots[s] = (struct garnet_vt_av1_reference){0};
+    }
+
+    plan->standard = current->standard;
+    plan->tiles = current->tiles;
+    plan->quant = current->quant;
+    plan->cdef = current->cdef;
+    plan->restoration = current->restoration;
+    plan->loopFilter = current->reference.filter;
+    plan->segmentation = current->reference.segmentation;
+    plan->globalMotion = current->reference.globalMotion;
+    memcpy(plan->colStarts, current->colStarts, sizeof(plan->colStarts));
+    memcpy(plan->rowStarts, current->rowStarts, sizeof(plan->rowStarts));
+    memcpy(plan->colWidths, current->colWidths, sizeof(plan->colWidths));
+    memcpy(plan->rowHeights, current->rowHeights, sizeof(plan->rowHeights));
+    memcpy(plan->tileOffsets, current->tileOffsets, current->tileCount * sizeof(plan->tileOffsets[0]));
+    memcpy(plan->tileSizes, current->tileSizes, current->tileCount * sizeof(plan->tileSizes[0]));
+    plan->tileCount = current->tileCount;
+    plan->codedWidth = current->width;
+    plan->upscaledWidth = current->reference.upscaledWidth;
+    plan->height = current->height;
+    plan->setupSlot = slot;
+    for (unsigned name = 0; name < STD_VIDEO_AV1_REFS_PER_FRAME; ++name) {
+        const int32_t rslot = current->info.referenceNameSlotIndices[name];
+        plan->referenceNameSlotIndices[name] = rslot;
+        plan->refSlotSignBias[name] = (rslot >= 0 && (uint32_t)rslot <= STD_VIDEO_AV1_NUM_REF_FRAMES)
+            ? working->slots[rslot].info.RefFrameSignBias : 0u;
+    }
+    plan->liveSlotMask = live;
+    plan->reset = reset;
+    plan->showFrame = current->showFrame;
+    plan->hasCdef = current->standard.pCDEF != NULL;
+    plan->hasRestoration = current->standard.pLoopRestoration != NULL;
+    plan->nextDpb = next;
+    *working = next;
+    return VK_SUCCESS;
+}
+
+VkResult garnet_vt_av1_plan_tu(const struct garnet_vt_av1_parameters *parameters,
+                               const uint8_t *sample, size_t bytes,
+                               VkExtent2D codedExtent,
+                               const struct garnet_vt_av1_dpb *state,
+                               struct garnet_vt_av1_native_plan *plans,
+                               uint32_t maxPlans,
+                               uint32_t *outPlanCount,
+                               struct garnet_vt_av1_parameters *outUpdatedParams) {
+    if (outPlanCount) *outPlanCount = 0u;
+    if (!parameters || !sample || !bytes || bytes > UINT32_MAX / 8u || !state || !plans || !maxPlans || !outPlanCount)
+        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     if (parameters->color.BitDepth > 10u ||
         !parameters->color.subsampling_x || !parameters->color.subsampling_y)
         return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
@@ -1278,9 +1419,17 @@ VkResult garnet_vt_av1_plan_frame(const struct garnet_vt_av1_parameters *paramet
     struct garnet_vt_av1_parameters active = *parameters;
     garnet_vt_av1_rebind_parameters(&active);
     struct garnet_vt_av1_dpb working = *state;
+    VkExtent2D activeExtent = codedExtent;
+    VkExtent2D seqExtent = {
+        active.sequence.max_frame_width_minus_1 + 1u,
+        active.sequence.max_frame_height_minus_1 + 1u,
+    };
+    bool seqChanged = false;
+    bool requiresResize = false;
     struct av1_frame current = {0};
     bool openFrame = false;
-    bool gotFrame = false;
+    uint32_t count = 0u;
+    uint32_t shownCount = 0u;
 
     size_t cursor = 0;
     while (cursor < bytes) {
@@ -1298,8 +1447,8 @@ VkResult garnet_vt_av1_plan_frame(const struct garnet_vt_av1_parameters *paramet
         if (header & 2u) {
             size = 0;
             unsigned shift = 0;
-            for (unsigned count = 0;; ++count) {
-                if (count == 8 || cursor >= bytes) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            for (unsigned i = 0;; ++i) {
+                if (i == 8 || cursor >= bytes) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
                 const uint8_t value = sample[cursor++];
                 size |= (uint64_t)(value & 127u) << shift;
                 shift += 7;
@@ -1311,20 +1460,54 @@ VkResult garnet_vt_av1_plan_frame(const struct garnet_vt_av1_parameters *paramet
         const size_t end = cursor + (size_t)size;
 
         if (type == 1) {
-            if (openFrame || gotFrame) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
-            if (size != active.sequenceBytes || memcmp(sample + cursor, active.sequencePayload, (size_t)size))
-                return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+            if (openFrame || count > 0u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            if (size != active.sequenceBytes || memcmp(sample + cursor, active.sequencePayload, (size_t)size)) {
+                struct garnet_vt_av1_parameters candidate;
+                const VkResult parsed = garnet_vt_av1_parse_sequence(&candidate, sample + cursor, (size_t)size);
+                if (parsed != VK_SUCCESS) return parsed;
+                const VkExtent2D nextSeqExtent = {
+                    candidate.sequence.max_frame_width_minus_1 + 1u,
+                    candidate.sequence.max_frame_height_minus_1 + 1u,
+                };
+                if (!nextSeqExtent.width || !nextSeqExtent.height ||
+                    nextSeqExtent.width > 8192u || nextSeqExtent.height > 4352u)
+                    return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+                if (candidate.color.BitDepth != parameters->color.BitDepth ||
+                    candidate.color.flags.color_range != parameters->color.flags.color_range ||
+                    !candidate.color.subsampling_x || !candidate.color.subsampling_y ||
+                    candidate.sequence.flags.film_grain_params_present)
+                    return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+                active = candidate;
+                garnet_vt_av1_rebind_parameters(&active);
+                seqChanged = true;
+                seqExtent = nextSeqExtent;
+                if (nextSeqExtent.width != codedExtent.width || nextSeqExtent.height != codedExtent.height) {
+                    requiresResize = true;
+                    activeExtent = nextSeqExtent;
+                    working = (struct garnet_vt_av1_dpb){0};
+                }
+            }
         } else if (type == 3 || type == 6) {
-            if (openFrame || gotFrame || !size)
-                return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+            if (openFrame) {
+                if (count >= maxPlans) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+                const VkResult fr = av1_finalize_native_plan(&active, &current, &working,
+                                                             count == 0u ? seqChanged : false,
+                                                             count == 0u ? requiresResize : false,
+                                                             seqExtent, &plans[count]);
+                if (fr != VK_SUCCESS) return fr;
+                if (plans[count].showFrame) shownCount++;
+                count++;
+                openFrame = false;
+            }
+            if (!size) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
             current = (struct av1_frame){0};
             struct av1_bits reader = { .data = sample + cursor, .bits = (size_t)size * 8u };
-            if (!av1_frame_header(&reader, &current, &active, &working, codedExtent, temporalId, spatialId))
+            if (!av1_frame_header(&reader, &current, &active, &working, activeExtent, temporalId, spatialId))
                 return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-            if (current.showExisting || !current.showFrame || current.standard.flags.apply_grain)
+            if (!current.showExisting && current.standard.flags.apply_grain)
                 return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
             current.info.frameHeaderOffset = (uint32_t)start;
-            if (type == 3) {
+            if (type == 3 || current.showExisting) {
                 if (av1_read(&reader, 1) != 1) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
                 if (av1_read(&reader, (8u - reader.index % 8u) % 8u) || reader.invalid)
                     return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
@@ -1338,16 +1521,30 @@ VkResult garnet_vt_av1_plan_frame(const struct garnet_vt_av1_parameters *paramet
                     return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
             }
             openFrame = true;
-            if (current.tileCount == current.tiles.TileCols * current.tiles.TileRows) {
+            if (current.showExisting || current.tileCount == current.tiles.TileCols * current.tiles.TileRows) {
+                if (count >= maxPlans) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+                const VkResult fr = av1_finalize_native_plan(&active, &current, &working,
+                                                             count == 0u ? seqChanged : false,
+                                                             count == 0u ? requiresResize : false,
+                                                             seqExtent, &plans[count]);
+                if (fr != VK_SUCCESS) return fr;
+                if (plans[count].showFrame) shownCount++;
+                count++;
                 openFrame = false;
-                gotFrame = true;
             }
         } else if (type == 4) {
-            if (!openFrame || !av1_tile_group(&current, sample, cursor, end))
+            if (!openFrame || current.showExisting || !av1_tile_group(&current, sample, cursor, end))
                 return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
             if (current.tileCount == current.tiles.TileCols * current.tiles.TileRows) {
+                if (count >= maxPlans) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
+                const VkResult fr = av1_finalize_native_plan(&active, &current, &working,
+                                                             count == 0u ? seqChanged : false,
+                                                             count == 0u ? requiresResize : false,
+                                                             seqExtent, &plans[count]);
+                if (fr != VK_SUCCESS) return fr;
+                if (plans[count].showFrame) shownCount++;
+                count++;
                 openFrame = false;
-                gotFrame = true;
             }
         } else if (type != 2 && type != 5 && type != 7 && type != 15) {
             return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
@@ -1355,73 +1552,26 @@ VkResult garnet_vt_av1_plan_frame(const struct garnet_vt_av1_parameters *paramet
         cursor = end;
     }
 
-    if (openFrame || !gotFrame || !current.tileCount || current.tileCount > maxTiles)
+    if (openFrame || count == 0u || shownCount > 1u)
         return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-
-    unsigned used = 0, live = 0;
-    const bool reset = !working.initialized || (current.key && current.showFrame);
-    if (!reset) {
-        for (unsigned index = 0; index < STD_VIDEO_AV1_NUM_REF_FRAMES; ++index) {
-            if (working.map[index] < STD_VIDEO_AV1_NUM_REF_FRAMES + 1u &&
-                working.slots[working.map[index]].valid)
-                live |= 1u << working.map[index];
-        }
+    if (outUpdatedParams) {
+        *outUpdatedParams = active;
+        garnet_vt_av1_rebind_parameters(outUpdatedParams);
     }
-    for (unsigned name = 0; name < STD_VIDEO_AV1_REFS_PER_FRAME; ++name) {
-        const int32_t idx = current.info.referenceNameSlotIndices[name];
-        if (idx >= 0) used |= 1u << (unsigned)idx;
-    }
-    if (used & ~live) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    const unsigned slot = (unsigned)__builtin_ctz(~live);
-    if (slot >= STD_VIDEO_AV1_NUM_REF_FRAMES + 1u)
-        return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-
-    struct garnet_vt_av1_dpb next = working;
-    next.initialized = true;
-    next.slots[slot] = current.reference;
-    for (unsigned index = 0; index < STD_VIDEO_AV1_NUM_REF_FRAMES; ++index) {
-        if (current.standard.refresh_frame_flags & (1u << index)) {
-            next.map[index] = (uint8_t)slot;
-            next.mirrorMap[index] = UINT8_MAX;
-        } else if (!(current.validLogical & (1u << index))) {
-            next.map[index] = UINT8_MAX;
-            next.mirrorMap[index] = UINT8_MAX;
-        }
-    }
-
-    plan->sequence = active.sequence;
-    plan->color = active.color;
-    plan->standard = current.standard;
-    plan->tiles = current.tiles;
-    plan->quant = current.quant;
-    plan->cdef = current.cdef;
-    plan->restoration = current.restoration;
-    plan->loopFilter = current.reference.filter;
-    plan->segmentation = current.reference.segmentation;
-    plan->globalMotion = current.reference.globalMotion;
-    memcpy(plan->colStarts, current.colStarts, sizeof(plan->colStarts));
-    memcpy(plan->rowStarts, current.rowStarts, sizeof(plan->rowStarts));
-    memcpy(plan->colWidths, current.colWidths, sizeof(plan->colWidths));
-    memcpy(plan->rowHeights, current.rowHeights, sizeof(plan->rowHeights));
-    memcpy(plan->tileOffsets, current.tileOffsets, current.tileCount * sizeof(plan->tileOffsets[0]));
-    memcpy(plan->tileSizes, current.tileSizes, current.tileCount * sizeof(plan->tileSizes[0]));
-    plan->tileCount = current.tileCount;
-    plan->codedWidth = current.width;
-    plan->upscaledWidth = current.reference.upscaledWidth;
-    plan->height = current.height;
-    plan->setupSlot = slot;
-    for (unsigned name = 0; name < STD_VIDEO_AV1_REFS_PER_FRAME; ++name) {
-        const int32_t rslot = current.info.referenceNameSlotIndices[name];
-        plan->referenceNameSlotIndices[name] = rslot;
-        plan->refSlotSignBias[name] = (rslot >= 0 && (uint32_t)rslot <= STD_VIDEO_AV1_NUM_REF_FRAMES)
-            ? working.slots[rslot].info.RefFrameSignBias : 0u;
-    }
-    plan->liveSlotMask = live;
-    plan->reset = reset;
-    plan->hasCdef = current.standard.pCDEF != NULL;
-    plan->hasRestoration = current.standard.pLoopRestoration != NULL;
-    plan->nextDpb = next;
+    *outPlanCount = count;
     return VK_SUCCESS;
+}
+
+VkResult garnet_vt_av1_plan_frame(const struct garnet_vt_av1_parameters *parameters,
+                                  const uint8_t *sample, size_t bytes,
+                                  VkExtent2D codedExtent,
+                                  const struct garnet_vt_av1_dpb *state,
+                                  struct garnet_vt_av1_native_plan *plan) {
+    uint32_t count = 0u;
+    const VkResult res = garnet_vt_av1_plan_tu(parameters, sample, bytes, codedExtent, state,
+                                               plan, 1u, &count, NULL);
+    if (res != VK_SUCCESS) return res;
+    return count == 1u ? VK_SUCCESS : VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
 }
 
 VkResult garnet_vt_inspect_av1_tu(const struct garnet_vt_av1_parameters *parameters, const uint8_t *sample, size_t bytes,

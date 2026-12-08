@@ -1011,12 +1011,23 @@ VkResult garnet_vt_h265_plan_frame(const struct garnet_vt_h265_parameters *param
     const uint32_t slot = (uint32_t)__builtin_ctz(~retained);
     if (slot >= 16u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
 
-    struct garnet_vt_h265_dpb next = *state;
+    struct garnet_vt_h265_dpb next;
+    if (reset) {
+        memset(&next, 0, sizeof(next));
+    } else {
+        next = *state;
+    }
     next.initialized = true;
     if (first.updatePoc || reset) next.previousPoc = first.picture.PicOrderCntVal;
     next.active = (uint16_t)retained;
-    next.references[slot] = (StdVideoDecodeH265ReferenceInfo){ .PicOrderCntVal = first.picture.PicOrderCntVal };
-    if (first.picture.flags.IsReference) next.active |= (uint16_t)(1u << slot);
+    if (first.picture.flags.IsReference) {
+        next.references[slot] = (StdVideoDecodeH265ReferenceInfo){ .PicOrderCntVal = first.picture.PicOrderCntVal };
+        next.active |= (uint16_t)(1u << slot);
+    }
+    for (uint32_t s = 0; s < 16u; ++s) {
+        if (!(next.active & (1u << s)))
+            next.references[s] = (StdVideoDecodeH265ReferenceInfo){0};
+    }
 
     uint32_t boundCount = 0;
     for (size_t includeUsed = 0; includeUsed < 2; ++includeUsed) {

@@ -548,7 +548,18 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
             job.slice_count = req->sliceCount;
             job.width = ly->width ? ly->width : engine->coded.width;
             job.height = ly->height ? ly->height : engine->coded.height;
-            /* Keep internal target_bo DPB-aligned (y_pitch/uv_pitch/chroma_offset=0); copy row-by-row into dst! */
+            job.output_y_pitch = ly->pitch[0];
+            job.output_uv_pitch = ly->pitch[1];
+            if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
+                job.output_chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
+            }
+            /* Supply page-aligned host backing for zero-CPU BO_IMPORT_HOST / SDMA writeback;
+             * copy_output_cb / output_buf remain wired as fail-closed CPU fallback only! */
+            if (req->outputSurface->base != 0u && ly->bytes > ly->offset[0]) {
+                job.zero_copy_host_base = (void *)(uintptr_t)req->outputSurface->base;
+                job.zero_copy_host_bytes = (size_t)ly->bytes;
+                job.zero_copy_plane0_offset = (size_t)ly->offset[0];
+            }
             if (engine->fourcc == 'avc1') {
                 job.h264_params = &engine->h264;
                 job.h264_dpb = &engine->h264Dpb;
@@ -579,11 +590,6 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
             } else if (req->outputSurface->base != 0u && ly->bytes > ly->offset[0]) {
                 job.output_buf = (void *)(req->outputSurface->base + ly->offset[0]);
                 job.output_buf_bytes = (size_t)(ly->bytes - ly->offset[0]);
-                job.output_y_pitch = ly->pitch[0];
-                job.output_uv_pitch = ly->pitch[1];
-                if (ly->offset[1] > ly->offset[0] && ly->offset[1] - ly->offset[0] <= UINT32_MAX) {
-                    job.output_chroma_offset = (uint32_t)(ly->offset[1] - ly->offset[0]);
-                }
                 hasWriteback = true;
             }
 

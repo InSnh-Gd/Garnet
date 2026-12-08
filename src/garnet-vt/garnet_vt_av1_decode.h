@@ -72,16 +72,35 @@ struct garnet_vt_av1_native_plan {
     uint8_t refSlotSignBias[STD_VIDEO_AV1_REFS_PER_FRAME];
     uint32_t liveSlotMask;
     bool reset;
+    bool showFrame;
+    bool showExisting;
+    uint8_t showExistingIdx;
+    uint32_t showExistingSlot;
+    bool sequenceChanged;
+    bool requiresSessionResize;
+    uint32_t sequenceWidth;
+    uint32_t sequenceHeight;
     bool hasCdef;
     bool hasRestoration;
     struct garnet_vt_av1_dpb nextDpb;
 };
+
+#define GARNET_VT_AV1_MAX_TU_PLANS 8u
 
 VkResult garnet_vt_av1_plan_frame(const struct garnet_vt_av1_parameters *parameters,
                                   const uint8_t *sample, size_t bytes,
                                   VkExtent2D codedExtent,
                                   const struct garnet_vt_av1_dpb *state,
                                   struct garnet_vt_av1_native_plan *plan);
+
+VkResult garnet_vt_av1_plan_tu(const struct garnet_vt_av1_parameters *parameters,
+                               const uint8_t *sample, size_t bytes,
+                               VkExtent2D codedExtent,
+                               const struct garnet_vt_av1_dpb *state,
+                               struct garnet_vt_av1_native_plan *plans,
+                               uint32_t maxPlans,
+                               uint32_t *outPlanCount,
+                               struct garnet_vt_av1_parameters *outUpdatedParams);
 
 VkResult garnet_vt_inspect_av1_tu(const struct garnet_vt_av1_parameters *parameters, const uint8_t *sample, size_t bytes,
                                   VkExtent2D codedExtent, const struct garnet_vt_av1_dpb *state,

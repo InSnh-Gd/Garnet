@@ -120,6 +120,7 @@ struct garnet_vt_h265_parameters;
 struct garnet_vt_h265_dpb;
 struct garnet_vt_av1_parameters;
 struct garnet_vt_av1_dpb;
+struct garnet_vt_av1_native_plan;
 struct garnet_vt_h264_encoder;
 struct garnet_vt_h265_encoder;
 
@@ -231,6 +232,11 @@ struct garnet_vcn5_transport {
                       uint64_t *out_seq);
     int32_t (*wait_seq)(void *user_ctx, uint64_t conn, uint64_t seq, uint64_t timeout_ns,
                         uint64_t flags, uint64_t out3[3]);
+    /* Optional ABI 1.9+/1.17+ zero-CPU host-page import & async SDMA submit hooks */
+    int32_t (*bo_import_host)(void *user_ctx, uint64_t conn, uint64_t host_va, uint64_t size,
+                              uint64_t vm_flags, uint64_t gpu_va, uint64_t out4[4]);
+    int32_t (*sdma_submit)(void *user_ctx, uint64_t conn, const void *sdma_buf, uint32_t sdma_bytes,
+                           struct rdna4n_sdma_submit_out *out_submit);
 };
 
 /* ---- Tracked BO & Client / Session Diagnostics ---- */
@@ -245,6 +251,7 @@ struct garnet_vcn5_bo {
     void *cpu_ptr;
     bool mapped_va;
     bool mapped_cpu;
+    bool host_imported;
     bool active;
     bool quarantined;
 };
@@ -260,7 +267,24 @@ struct garnet_vcn5_stats {
     uint64_t total_submits;
     uint64_t total_retires;
     uint64_t total_busy_retries;
+    uint64_t total_zero_copy_direct;
+    uint64_t total_zero_copy_sdma;
+    uint64_t total_cpu_copy_fallbacks;
     enum garnet_vcn5_fallback_reason fallback_reason;
+};
+
+struct garnet_vcn5_dec_surface_desc {
+    /* Internal DPB geometry (VRAM dpb_slot_bos[]) */
+    uint32_t db_y_pitch;
+    uint32_t db_uv_pitch;
+    uint32_t db_aligned_height;
+    uint32_t db_luma_bytes;
+    uint32_t db_chroma_bytes;
+    /* Decode target geometry (host-imported IOSurface BO or GTT staging target_bo) */
+    uint32_t dt_y_pitch;
+    uint32_t dt_uv_pitch;
+    uint32_t dt_chroma_offset;
+    uint32_t dt_target_bytes;
 };
 
 /* ---- Packet Builder Descriptors (strictly matching garnet_vcn_ring.cpp) ---- */
@@ -368,6 +392,11 @@ struct garnet_vcn5_decode_job {
     uint32_t output_y_pitch;      /* destination Y row stride in bytes (0 = width * sample_bytes) */
     uint32_t output_uv_pitch;     /* destination UV row stride in bytes (0 = output_y_pitch) */
     uint32_t output_chroma_offset;/* destination UV byte offset inside output_buf */
+    /* Optional host-backing range for zero-CPU RDNA4N_SEL_BO_IMPORT_HOST writeback
+     * (e.g. IOSurface base address & alloc size; page-aligned internally with fail-closed fallback). */
+    void *zero_copy_host_base;
+    size_t zero_copy_host_bytes;
+    size_t zero_copy_plane0_offset;
     garnet_vcn5_copy_output_fn copy_output_cb;
     garnet_vcn5_release_output_fn release_output_cb;
     void *copy_output_ctx;
@@ -417,6 +446,9 @@ struct garnet_vcn5_session;
 
 bool garnet_vcn5_native_env_enabled(const char *env_val);
 bool garnet_vcn5_native_enabled(void);
+bool garnet_vcn5_zero_copy_env_enabled(const char *env_val);
+bool garnet_vcn5_zero_copy_enabled(void);
+bool garnet_vcn5_native_decode_opt_in_enabled(void);
 enum garnet_vcn5_codec garnet_vcn5_codec_from_fourcc(uint32_t fourcc);
 const char *garnet_vcn5_fallback_reason_str(enum garnet_vcn5_fallback_reason reason);
 
@@ -529,6 +561,69 @@ bool garnet_vcn5_build_av1_dec_payload(const struct garnet_vt_av1_parameters *pa
                                        uint8_t *table_buf, size_t table_buf_cap,
                                        struct garnet_vt_av1_dpb *out_next_dpb);
 
+bool garnet_vcn5_build_h264_dec_payload_ex(const struct garnet_vt_h264_parameters *params,
+                                           const struct garnet_vt_h264_dpb *dpb,
+                                           const uint8_t *annex_b, size_t annex_b_bytes,
+                                           const uint32_t *slice_offsets, uint32_t slice_count,
+                                           uint32_t session_handle,
+                                           const struct garnet_vcn5_dec_surface_desc *surf,
+                                           uint64_t msg_va, uint64_t target_va,
+                                           uint64_t session_ctx_va, uint64_t bitstream_va,
+                                           uint64_t codec_ctx_va, uint32_t codec_ctx_bytes,
+                                           uint64_t table_va, const uint64_t dpb_slot_vas[17],
+                                           uint32_t *ib_words, uint32_t max_ib_words,
+                                           uint32_t *out_ib_dwords,
+                                           uint8_t *msg_buf, size_t msg_buf_cap,
+                                           uint8_t *table_buf, size_t table_buf_cap,
+                                           struct garnet_vt_h264_dpb *out_next_dpb);
+
+bool garnet_vcn5_build_hevc_dec_payload_ex(const struct garnet_vt_h265_parameters *params,
+                                           const struct garnet_vt_h265_dpb *dpb,
+                                           const uint8_t *annex_b, size_t annex_b_bytes,
+                                           const uint32_t *slice_offsets, uint32_t slice_count,
+                                           uint32_t session_handle, uint32_t bit_depth,
+                                           const struct garnet_vcn5_dec_surface_desc *surf,
+                                           uint64_t msg_va, uint64_t target_va,
+                                           uint64_t session_ctx_va, uint64_t bitstream_va,
+                                           uint64_t codec_ctx_va, uint32_t codec_ctx_bytes,
+                                           uint64_t table_va, const uint64_t dpb_slot_vas[17],
+                                           uint32_t *ib_words, uint32_t max_ib_words,
+                                           uint32_t *out_ib_dwords,
+                                           uint8_t *msg_buf, size_t msg_buf_cap,
+                                           uint8_t *table_buf, size_t table_buf_cap,
+                                           struct garnet_vt_h265_dpb *out_next_dpb);
+
+bool garnet_vcn5_build_av1_dec_payload_from_plan(const struct garnet_vt_av1_native_plan *plan,
+                                                 size_t obu_len,
+                                                 uint32_t session_handle, uint32_t bit_depth,
+                                                 bool av1_tier3,
+                                                 const struct garnet_vcn5_dec_surface_desc *surf,
+                                                 uint64_t msg_va, uint64_t target_va,
+                                                 uint64_t session_ctx_va, uint64_t bitstream_va,
+                                                 uint64_t codec_ctx_va, uint32_t codec_ctx_bytes,
+                                                 uint64_t table_va, const uint64_t dpb_slot_vas[9],
+                                                 uint32_t *ib_words, uint32_t max_ib_words,
+                                                 uint32_t *out_ib_dwords,
+                                                 uint8_t *msg_buf, size_t msg_buf_cap,
+                                                 uint8_t *table_buf, size_t table_buf_cap);
+
+bool garnet_vcn5_build_av1_dec_payload_ex(const struct garnet_vt_av1_parameters *params,
+                                          const struct garnet_vt_av1_dpb *dpb,
+                                          const uint8_t *obu_bytes, size_t obu_len,
+                                          uint32_t coded_width, uint32_t coded_height,
+                                          uint32_t session_handle, uint32_t bit_depth,
+                                          bool av1_tier3,
+                                          const struct garnet_vcn5_dec_surface_desc *surf,
+                                          uint64_t msg_va, uint64_t target_va,
+                                          uint64_t session_ctx_va, uint64_t bitstream_va,
+                                          uint64_t codec_ctx_va, uint32_t codec_ctx_bytes,
+                                          uint64_t table_va, const uint64_t dpb_slot_vas[9],
+                                          uint32_t *ib_words, uint32_t max_ib_words,
+                                          uint32_t *out_ib_dwords,
+                                          uint8_t *msg_buf, size_t msg_buf_cap,
+                                          uint8_t *table_buf, size_t table_buf_cap,
+                                          struct garnet_vt_av1_dpb *out_next_dpb);
+
 void garnet_vcn5_init_av1_hw_ctx(uint8_t *hw_ctx_ptr, size_t hw_ctx_bytes);
 
 size_t garnet_vcn5_serialize_h264_sps_pps(const struct garnet_vt_h264_encoder *enc,
@@ -561,6 +656,11 @@ enum garnet_vcn5_status garnet_vcn5_bo_alloc(struct garnet_vcn5_client *client,
                                              uint64_t domains, uint64_t domain_flags,
                                              uint32_t vm_flags,
                                              struct garnet_vcn5_bo *out_bo);
+
+enum garnet_vcn5_status garnet_vcn5_bo_import_host(struct garnet_vcn5_client *client,
+                                                   uint64_t host_va, uint64_t size,
+                                                   uint32_t vm_flags,
+                                                   struct garnet_vcn5_bo *out_bo);
 
 void garnet_vcn5_bo_free(struct garnet_vcn5_client *client, struct garnet_vcn5_bo *bo);
 void garnet_vcn5_bo_quarantine(struct garnet_vcn5_client *client, struct garnet_vcn5_bo *bo);
@@ -609,6 +709,9 @@ enum garnet_vcn5_status garnet_vcn5_session_query_fence(struct garnet_vcn5_sessi
 
 enum garnet_vcn5_status garnet_vcn5_session_flush(struct garnet_vcn5_session *session,
                                                   uint64_t timeout_ns);
+
+void garnet_vcn5_session_get_stats(const struct garnet_vcn5_session *session,
+                                   struct garnet_vcn5_stats *out_stats);
 
 #ifdef __cplusplus
 }

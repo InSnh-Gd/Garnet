@@ -693,7 +693,12 @@ VkResult garnet_vt_h264_plan_frame(const struct garnet_vt_h264_parameters *param
     const uint32_t slot = (uint32_t)__builtin_ctz(~active);
     if (slot > maxRefs || slot >= 17u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
 
-    struct garnet_vt_h264_dpb next = *state;
+    struct garnet_vt_h264_dpb next;
+    if (reset) {
+        memset(&next, 0, sizeof(next));
+    } else {
+        next = *state;
+    }
     next.order = plan->picture.order;
     next.active = active;
     if (maxRefs && plan->picture.std.flags.is_reference) {
@@ -715,6 +720,7 @@ VkResult garnet_vt_h264_plan_frame(const struct garnet_vt_h264_parameters *param
             }
             if (oldest == UINT32_MAX) return VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR;
             next.active &= ~(1u << oldest);
+            next.references[oldest] = (StdVideoDecodeH264ReferenceInfo){0};
         }
         next.active |= 1u << slot;
         next.references[slot] = plan->picture.reference;
@@ -727,6 +733,7 @@ VkResult garnet_vt_h264_plan_frame(const struct garnet_vt_h264_parameters *param
                 found = candidate;
         if (found == UINT32_MAX) continue;
         next.active &= ~(1u << found);
+        next.references[found] = (StdVideoDecodeH264ReferenceInfo){0};
     }
 
     uint32_t refCount = 0;

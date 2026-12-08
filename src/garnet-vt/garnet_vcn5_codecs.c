@@ -298,9 +298,10 @@ static bool emit_unified_decode_ib(uint32_t *ib_words, uint32_t max_ib_words,
     ib_words[17] = (uint32_t)(codec_ctx_va >> 32);
     ib_words[18] = (uint32_t)codec_ctx_va;
     /* Table address word matches rvcn_decode_buffer_t & garnet_vcn_ring.cpp:953:
-     *   prob_tbl_buffer_address_hi/lo = frame[23..24] (AV1 / probability)
+     *   prob_tbl_buffer_address_hi/lo = frame[23..24] (AV1 Tier-2/Tier-3 / probability)
      *   it_sclr_table_buffer_address_hi/lo = frame[27..28] (H.264 / HEVC scaling) */
-    if (frame_flags == GARNET_VCN5_DEC_FLAG_PROBABILITY) {
+    if (frame_flags == GARNET_VCN5_DEC_FLAG_PROBABILITY ||
+        frame_flags == GARNET_VCN5_DEC_FLAG_AV1_TIER3) {
         ib_words[23] = (uint32_t)(table_va >> 32);
         ib_words[24] = (uint32_t)table_va;
     } else {
@@ -314,120 +315,167 @@ static bool emit_unified_decode_ib(uint32_t *ib_words, uint32_t max_ib_words,
 
 #define GARNET_VCN5_DEC_MSG_HEADER_SIZE   40u
 #define GARNET_VCN5_DEC_DECODE_OFFSET     72u
+#define GARNET_VCN5_DEC_DECODE_T3_OFFSET  56u
 #define GARNET_VCN5_DEC_DECODE_SIZE       188u
 #define GARNET_VCN5_DEC_DPB_T2_OFFSET     260u
 #define GARNET_VCN5_DEC_DPB_T2_SIZE       168u
 #define GARNET_VCN5_DEC_CODEC_OFFSET      428u
+#define GARNET_VCN5_DEC_CODEC_T3_OFFSET   244u
 #define GARNET_VCN5_RDECODE_DITHER_RAND   2u
 
+static bool validate_dec_surface_desc(const struct garnet_vcn5_dec_surface_desc *surf,
+                                      uint32_t width, uint32_t height,
+                                      uint32_t sample_bytes, bool tier3) {
+    if (!surf || !width || !height || (sample_bytes != 1u && sample_bytes != 2u))
+        return false;
+    if (surf->db_y_pitch < width || surf->db_y_pitch > 65536u ||
+        surf->db_aligned_height < height || (surf->db_aligned_height & 1u) != 0u ||
+        surf->db_uv_pitch < (width + 1u) / 2u || surf->db_uv_pitch > 32768u)
+        return false;
+    const uint64_t min_db_luma = (uint64_t)surf->db_y_pitch * surf->db_aligned_height * sample_bytes;
+    const uint64_t min_db_chroma = (uint64_t)surf->db_uv_pitch * 2ull * (surf->db_aligned_height / 2u) * sample_bytes;
+    if (surf->db_luma_bytes < min_db_luma || surf->db_chroma_bytes < min_db_chroma ||
+        surf->db_luma_bytes > UINT32_MAX - surf->db_chroma_bytes)
+        return false;
+    const uint32_t dt_y_rows = tier3
+        ? align_up_u32(height, 16u / sample_bytes)
+        : height;
+    const uint32_t dt_uv_rows = tier3
+        ? align_up_u32((height + 1u) / 2u, 8u)
+        : (height + 1u) / 2u;
+    const uint64_t min_dt_luma = (uint64_t)surf->dt_y_pitch * dt_y_rows * sample_bytes;
+    const uint64_t min_dt_chroma = (uint64_t)surf->dt_uv_pitch * 2ull * dt_uv_rows * sample_bytes;
+    if (surf->dt_y_pitch < width || surf->dt_y_pitch > 65536u ||
+        surf->dt_uv_pitch < (width + 1u) / 2u || surf->dt_uv_pitch > 32768u ||
+        surf->dt_chroma_offset < min_dt_luma ||
+        surf->dt_chroma_offset > surf->dt_target_bytes ||
+        min_dt_chroma > (uint64_t)surf->dt_target_bytes - surf->dt_chroma_offset)
+        return false;
+    if (tier3) {
+        if ((surf->dt_y_pitch % 16u) != 0u || (surf->dt_uv_pitch % (16u / sample_bytes)) != 0u ||
+            (surf->dt_chroma_offset & 255u) != 0u)
+            return false;
+    }
+    return true;
+}
+
 static void fill_decode_header_and_common(uint8_t *msg_buf, uint32_t total_msg_bytes,
-                                          uint32_t frame_flags,
+                                          uint32_t frame_flags, bool tier3,
                                           uint32_t codec_msg_type, uint32_t codec_msg_bytes,
                                           uint32_t stream_type, uint32_t session_handle,
                                           uint32_t width, uint32_t height,
-                                          uint32_t bitstream_bytes, uint32_t target_bytes,
+                                          uint32_t bitstream_bytes,
                                           uint32_t codec_ctx_bytes,
-                                          uint32_t y_pitch, uint32_t uv_pitch,
-                                          uint32_t chroma_offset, uint32_t dpb_aligned_h,
+                                          const struct garnet_vcn5_dec_surface_desc *surf,
                                           uint32_t dpb_array_size,
                                           uint64_t dpb_curr_va,
                                           const uint64_t *dpb_ref_vas, uint32_t dpb_ref_count) {
     memset(msg_buf, 0, total_msg_bytes);
 
     /* Exact layout validated by garnet_vcn_ring.cpp:976-1011:
-     *   [0..71]    rvcn_dec_message_header_t + 3 index entries (header_size=40, num_buffers=3)
-     *   [72..259]  rvcn_dec_message_decode_t (188 bytes)
-     *   [260..427] rvcn_dec_message_dynamic_dpb_t2_t (168 bytes)
-     *   [428..]    codec message (AVC/HEVC/AV1) */
+     *   Tier-2 (num_buffers=3):
+     *     [0..71]    rvcn_dec_message_header_t + 3 index entries (header_size=40)
+     *     [72..259]  rvcn_dec_message_decode_t (188 bytes)
+     *     [260..427] rvcn_dec_message_dynamic_dpb_t2_t (168 bytes)
+     *     [428..]    codec message (AVC/HEVC/AV1)
+     *   Tier-3 (AV1 UNIFIED_DT, num_buffers=2):
+     *     [0..55]    rvcn_dec_message_header_t + 2 index entries (header_size=40)
+     *     [56..243]  rvcn_dec_message_decode_t (188 bytes)
+     *     [244..]    rvcn_dec_message_av1_t (3584 bytes) */
+    const uint32_t decode_off = tier3 ? GARNET_VCN5_DEC_DECODE_T3_OFFSET : GARNET_VCN5_DEC_DECODE_OFFSET;
+    const uint32_t codec_off = tier3 ? GARNET_VCN5_DEC_CODEC_T3_OFFSET : GARNET_VCN5_DEC_CODEC_OFFSET;
+
     rvcn_dec_message_header_t *hdr = (rvcn_dec_message_header_t *)msg_buf;
-    rvcn_dec_message_decode_t *dec =
-        (rvcn_dec_message_decode_t *)(msg_buf + GARNET_VCN5_DEC_DECODE_OFFSET);
-    rvcn_dec_message_dynamic_dpb_t2_t *dpb =
-        (rvcn_dec_message_dynamic_dpb_t2_t *)(msg_buf + GARNET_VCN5_DEC_DPB_T2_OFFSET);
+    rvcn_dec_message_decode_t *dec = (rvcn_dec_message_decode_t *)(msg_buf + decode_off);
 
     hdr->header_size = GARNET_VCN5_DEC_MSG_HEADER_SIZE;
     hdr->total_size = total_msg_bytes;
-    hdr->num_buffers = 3u;
+    hdr->num_buffers = tier3 ? 2u : 3u;
     hdr->msg_type = RDECODE_MSG_DECODE;
     hdr->stream_handle = session_handle;
     hdr->status_report_feedback_number = 0u; /* Required zero by garnet_vcn_ring.cpp:978 */
 
-    /* Index 0: decode (offset 72, size 188) */
+    /* Index 0: decode (offset 72 or 56, size 188) */
     hdr->index[0].message_id = RDECODE_MESSAGE_DECODE;
-    hdr->index[0].offset = GARNET_VCN5_DEC_DECODE_OFFSET;
+    hdr->index[0].offset = decode_off;
     hdr->index[0].size = GARNET_VCN5_DEC_DECODE_SIZE;
     hdr->index[0].filled = 0u;
 
-    /* Index 1: codec message (offset 428) */
+    /* Index 1: codec message (offset 428 or 244) */
     hdr->index[1].message_id = codec_msg_type;
-    hdr->index[1].offset = GARNET_VCN5_DEC_CODEC_OFFSET;
+    hdr->index[1].offset = codec_off;
     hdr->index[1].size = codec_msg_bytes;
     hdr->index[1].filled = 0u;
 
-    /* Index 2: dynamic DPB tier-2 (offset 260, size 168) */
-    hdr->index[2].message_id = RDECODE_MESSAGE_DYNAMIC_DPB;
-    hdr->index[2].offset = GARNET_VCN5_DEC_DPB_T2_OFFSET;
-    hdr->index[2].size = GARNET_VCN5_DEC_DPB_T2_SIZE;
-    hdr->index[2].filled = 0u;
+    if (!tier3) {
+        /* Index 2: dynamic DPB tier-2 (offset 260, size 168) */
+        hdr->index[2].message_id = RDECODE_MESSAGE_DYNAMIC_DPB;
+        hdr->index[2].offset = GARNET_VCN5_DEC_DPB_T2_OFFSET;
+        hdr->index[2].size = GARNET_VCN5_DEC_DPB_T2_SIZE;
+        hdr->index[2].filled = 0u;
+    }
 
     dec->stream_type = stream_type;
-    dec->decode_flags = RDECODE_FLAGS_USE_DYNAMIC_DPB_MASK;
+    dec->decode_flags = tier3 ? RDECODE_FLAGS_UNIFIED_DT_MASK : RDECODE_FLAGS_USE_DYNAMIC_DPB_MASK;
     dec->width_in_samples = width;
     dec->height_in_samples = height;
     dec->bsd_size = bitstream_bytes;
     dec->dpb_size = 0u; /* Required zero by garnet_vcn_ring.cpp:1115 */
-    dec->dt_size = target_bytes;
+    dec->dt_size = surf->dt_target_bytes;
     dec->hw_ctxt_size = codec_ctx_bytes;
     dec->sw_ctxt_size = GARNET_VCN5_SESSION_CTX_BYTES;
     dec->decode_buffer_flags = frame_flags & ~GARNET_VCN5_DEC_FLAG_SESSION;
-    dec->db_pitch = y_pitch;
-    dec->db_aligned_height = dpb_aligned_h;
+    dec->db_pitch = surf->db_y_pitch;
+    dec->db_aligned_height = surf->db_aligned_height;
     dec->db_swizzle_mode = RDECODE_SW_MODE_LINEAR;
     dec->db_array_mode = RDECODE_ARRAY_MODE_ADDRLIB_SEL_GFX11;
-    dec->dt_pitch = y_pitch;
-    dec->dt_uv_pitch = uv_pitch;
+    dec->dt_pitch = surf->dt_y_pitch;
+    dec->dt_uv_pitch = surf->dt_uv_pitch;
     dec->dt_swizzle_mode = RDECODE_SW_MODE_LINEAR;
     dec->dt_array_mode = RDECODE_ARRAY_MODE_ADDRLIB_SEL_GFX11;
-    dec->dt_chroma_top_offset = chroma_offset;
+    dec->dt_chroma_top_offset = surf->dt_chroma_offset;
     dec->mif_wrc_en = 1u;
-    dec->db_pitch_uv = uv_pitch;
+    dec->db_pitch_uv = surf->db_uv_pitch;
 
-    dpb->dpbConfigFlags = 0u;
-    dpb->dpbLumaPitch = y_pitch;
-    dpb->dpbLumaAlignedHeight = dpb_aligned_h;
-    dpb->dpbLumaAlignedSize = chroma_offset;
-    dpb->dpbChromaPitch = uv_pitch;
-    dpb->dpbChromaAlignedHeight = dpb_aligned_h / 2u;
-    dpb->dpbChromaAlignedSize = target_bytes - chroma_offset;
-    dpb->dpbArraySize = (uint8_t)dpb_array_size;
-    dpb->dpbCurrLo = (uint32_t)dpb_curr_va;
-    dpb->dpbCurrHi = (uint32_t)(dpb_curr_va >> 32);
-    for (uint32_t i = 0; i < dpb_ref_count && i < 16u; ++i) {
-        dpb->dpbAddrLo[i] = (uint32_t)dpb_ref_vas[i];
-        dpb->dpbAddrHi[i] = (uint32_t)(dpb_ref_vas[i] >> 32);
+    if (!tier3) {
+        rvcn_dec_message_dynamic_dpb_t2_t *dpb =
+            (rvcn_dec_message_dynamic_dpb_t2_t *)(msg_buf + GARNET_VCN5_DEC_DPB_T2_OFFSET);
+        dpb->dpbConfigFlags = 0u;
+        dpb->dpbLumaPitch = surf->db_y_pitch;
+        dpb->dpbLumaAlignedHeight = surf->db_aligned_height;
+        dpb->dpbLumaAlignedSize = surf->db_luma_bytes;
+        dpb->dpbChromaPitch = surf->db_uv_pitch;
+        dpb->dpbChromaAlignedHeight = surf->db_aligned_height / 2u;
+        dpb->dpbChromaAlignedSize = surf->db_chroma_bytes;
+        dpb->dpbArraySize = (uint8_t)dpb_array_size;
+        dpb->dpbCurrLo = (uint32_t)dpb_curr_va;
+        dpb->dpbCurrHi = (uint32_t)(dpb_curr_va >> 32);
+        for (uint32_t i = 0; i < dpb_ref_count && i < 16u; ++i) {
+            dpb->dpbAddrLo[i] = (uint32_t)dpb_ref_vas[i];
+            dpb->dpbAddrHi[i] = (uint32_t)(dpb_ref_vas[i] >> 32);
+        }
     }
 }
 
 /* ---- 1. Real H.264 Decode Payload Builder (MIT Mesa build_avc_msg + get_h264_param) ---- */
 
-bool garnet_vcn5_build_h264_dec_payload(const struct garnet_vt_h264_parameters *params,
-                                        const struct garnet_vt_h264_dpb *dpb,
-                                        const uint8_t *annex_b, size_t annex_b_bytes,
-                                        const uint32_t *slice_offsets, uint32_t slice_count,
-                                        uint32_t session_handle,
-                                        uint32_t y_pitch, uint32_t uv_pitch, uint32_t chroma_offset,
-                                        uint32_t target_bytes,
-                                        uint64_t msg_va, uint64_t target_va,
-                                        uint64_t session_ctx_va, uint64_t bitstream_va,
-                                        uint64_t codec_ctx_va, uint32_t codec_ctx_bytes,
-                                        uint64_t table_va, const uint64_t dpb_slot_vas[17],
-                                        uint32_t *ib_words, uint32_t max_ib_words,
-                                        uint32_t *out_ib_dwords,
-                                        uint8_t *msg_buf, size_t msg_buf_cap,
-                                        uint8_t *table_buf, size_t table_buf_cap,
-                                        struct garnet_vt_h264_dpb *out_next_dpb) {
+bool garnet_vcn5_build_h264_dec_payload_ex(const struct garnet_vt_h264_parameters *params,
+                                           const struct garnet_vt_h264_dpb *dpb,
+                                           const uint8_t *annex_b, size_t annex_b_bytes,
+                                           const uint32_t *slice_offsets, uint32_t slice_count,
+                                           uint32_t session_handle,
+                                           const struct garnet_vcn5_dec_surface_desc *surf,
+                                           uint64_t msg_va, uint64_t target_va,
+                                           uint64_t session_ctx_va, uint64_t bitstream_va,
+                                           uint64_t codec_ctx_va, uint32_t codec_ctx_bytes,
+                                           uint64_t table_va, const uint64_t dpb_slot_vas[17],
+                                           uint32_t *ib_words, uint32_t max_ib_words,
+                                           uint32_t *out_ib_dwords,
+                                           uint8_t *msg_buf, size_t msg_buf_cap,
+                                           uint8_t *table_buf, size_t table_buf_cap,
+                                           struct garnet_vt_h264_dpb *out_next_dpb) {
     if (!params || !dpb || !annex_b || !annex_b_bytes || !slice_offsets || !slice_count ||
-        !dpb_slot_vas || !msg_buf || msg_buf_cap < GARNET_VCN5_DEC_MSG_AVC_BYTES ||
+        !surf || !dpb_slot_vas || !msg_buf || msg_buf_cap < GARNET_VCN5_DEC_MSG_AVC_BYTES ||
         !table_buf || table_buf_cap < GARNET_VCN5_DEC_AVC_TABLE_BYTES || !out_next_dpb)
         return false;
 
@@ -445,27 +493,29 @@ bool garnet_vcn5_build_h264_dec_payload(const struct garnet_vt_h264_parameters *
 
     const uint32_t width = (sps->pic_width_in_mbs_minus1 + 1u) * 16u;
     const uint32_t height = (sps->pic_height_in_map_units_minus1 + 1u) * 16u;
-    const uint32_t dpb_aligned_h = align_up_u32(height, 16u);
+    if (!validate_dec_surface_desc(surf, width, height, 1u, false))
+        return false;
     const uint32_t dpb_array_size = sps->max_num_ref_frames;
     if (dpb_array_size > 16u || plan.refCount > dpb_array_size) return false;
 
     uint64_t ref_vas[16];
     memset(ref_vas, 0, sizeof(ref_vas));
     for (uint32_t i = 0; i < plan.refCount; ++i) {
-        if (plan.refSlots[i] >= 17u || !dpb_slot_vas[plan.refSlots[i]]) return false;
+        if (plan.refSlots[i] >= 17u || plan.refSlots[i] == plan.setupSlot ||
+            !dpb_slot_vas[plan.refSlots[i]])
+            return false;
         ref_vas[i] = dpb_slot_vas[plan.refSlots[i]];
     }
     const uint64_t curr_dpb_va = dpb_slot_vas[plan.setupSlot];
     if (!curr_dpb_va || (curr_dpb_va & 255ull)) return false;
 
     fill_decode_header_and_common(msg_buf, GARNET_VCN5_DEC_MSG_AVC_BYTES,
-                                  GARNET_VCN5_DEC_FLAG_SCALING,
+                                  GARNET_VCN5_DEC_FLAG_SCALING, false,
                                   RDECODE_MESSAGE_AVC, (uint32_t)sizeof(rvcn_dec_message_avc_t),
                                   GARNET_VCN5_DEC_STREAM_AVC, session_handle,
                                   width, height,
                                   (uint32_t)(annex_b_bytes - slice_offsets[0]),
-                                  target_bytes, codec_ctx_bytes,
-                                  y_pitch, uv_pitch, chroma_offset, dpb_aligned_h,
+                                  codec_ctx_bytes, surf,
                                   dpb_array_size, curr_dpb_va, ref_vas, plan.refCount);
 
     rvcn_dec_message_avc_t *msg =
@@ -564,13 +614,11 @@ bool garnet_vcn5_build_h264_dec_payload(const struct garnet_vt_h264_parameters *
     return true;
 }
 
-/* ---- 2. Real HEVC Decode Payload Builder (MIT Mesa build_hevc_msg + get_h265_param) ---- */
-
-bool garnet_vcn5_build_hevc_dec_payload(const struct garnet_vt_h265_parameters *params,
-                                        const struct garnet_vt_h265_dpb *dpb,
+bool garnet_vcn5_build_h264_dec_payload(const struct garnet_vt_h264_parameters *params,
+                                        const struct garnet_vt_h264_dpb *dpb,
                                         const uint8_t *annex_b, size_t annex_b_bytes,
                                         const uint32_t *slice_offsets, uint32_t slice_count,
-                                        uint32_t session_handle, uint32_t bit_depth,
+                                        uint32_t session_handle,
                                         uint32_t y_pitch, uint32_t uv_pitch, uint32_t chroma_offset,
                                         uint32_t target_bytes,
                                         uint64_t msg_va, uint64_t target_va,
@@ -581,9 +629,47 @@ bool garnet_vcn5_build_hevc_dec_payload(const struct garnet_vt_h265_parameters *
                                         uint32_t *out_ib_dwords,
                                         uint8_t *msg_buf, size_t msg_buf_cap,
                                         uint8_t *table_buf, size_t table_buf_cap,
-                                        struct garnet_vt_h265_dpb *out_next_dpb) {
+                                        struct garnet_vt_h264_dpb *out_next_dpb) {
+    if (!y_pitch || chroma_offset > target_bytes) return false;
+    const uint32_t aligned_h = (chroma_offset / y_pitch) & ~15u;
+    const struct garnet_vcn5_dec_surface_desc surf = {
+        .db_y_pitch = y_pitch,
+        .db_uv_pitch = uv_pitch,
+        .db_aligned_height = aligned_h,
+        .db_luma_bytes = chroma_offset,
+        .db_chroma_bytes = target_bytes - chroma_offset,
+        .dt_y_pitch = y_pitch,
+        .dt_uv_pitch = uv_pitch,
+        .dt_chroma_offset = chroma_offset,
+        .dt_target_bytes = target_bytes,
+    };
+    return garnet_vcn5_build_h264_dec_payload_ex(
+        params, dpb, annex_b, annex_b_bytes, slice_offsets, slice_count,
+        session_handle, &surf, msg_va, target_va, session_ctx_va, bitstream_va,
+        codec_ctx_va, codec_ctx_bytes, table_va, dpb_slot_vas,
+        ib_words, max_ib_words, out_ib_dwords, msg_buf, msg_buf_cap,
+        table_buf, table_buf_cap, out_next_dpb);
+}
+
+/* ---- 2. Real HEVC Decode Payload Builder (MIT Mesa build_hevc_msg + get_h265_param) ---- */
+
+bool garnet_vcn5_build_hevc_dec_payload_ex(const struct garnet_vt_h265_parameters *params,
+                                           const struct garnet_vt_h265_dpb *dpb,
+                                           const uint8_t *annex_b, size_t annex_b_bytes,
+                                           const uint32_t *slice_offsets, uint32_t slice_count,
+                                           uint32_t session_handle, uint32_t bit_depth,
+                                           const struct garnet_vcn5_dec_surface_desc *surf,
+                                           uint64_t msg_va, uint64_t target_va,
+                                           uint64_t session_ctx_va, uint64_t bitstream_va,
+                                           uint64_t codec_ctx_va, uint32_t codec_ctx_bytes,
+                                           uint64_t table_va, const uint64_t dpb_slot_vas[17],
+                                           uint32_t *ib_words, uint32_t max_ib_words,
+                                           uint32_t *out_ib_dwords,
+                                           uint8_t *msg_buf, size_t msg_buf_cap,
+                                           uint8_t *table_buf, size_t table_buf_cap,
+                                           struct garnet_vt_h265_dpb *out_next_dpb) {
     if (!params || !dpb || !annex_b || !annex_b_bytes || !slice_offsets || !slice_count ||
-        !dpb_slot_vas || !msg_buf || msg_buf_cap < GARNET_VCN5_DEC_MSG_HEVC_BYTES ||
+        !surf || !dpb_slot_vas || !msg_buf || msg_buf_cap < GARNET_VCN5_DEC_MSG_HEVC_BYTES ||
         !table_buf || table_buf_cap < GARNET_VCN5_DEC_HEVC_TABLE_BYTES || !out_next_dpb)
         return false;
 
@@ -601,7 +687,9 @@ bool garnet_vcn5_build_hevc_dec_payload(const struct garnet_vt_h265_parameters *
 
     const uint32_t width = sps->pic_width_in_luma_samples;
     const uint32_t height = sps->pic_height_in_luma_samples;
-    const uint32_t dpb_aligned_h = align_up_u32(height, 16u);
+    const uint32_t sample_bytes = (sps->bit_depth_luma_minus8 || sps->bit_depth_chroma_minus8) ? 2u : 1u;
+    if (!validate_dec_surface_desc(surf, width, height, sample_bytes, false))
+        return false;
     uint32_t dpb_array_size = plan.maxDecPicBufferingMinus1 + 1u;
     if (dpb_array_size > 15u) dpb_array_size = 15u;
     if (plan.refCount > dpb_array_size || plan.refCount > 15u) return false;
@@ -612,7 +700,7 @@ bool garnet_vcn5_build_hevc_dec_payload(const struct garnet_vt_h265_parameters *
     memset(slot_to_list_idx, 0xff, sizeof(slot_to_list_idx));
     for (uint32_t i = 0; i < plan.refCount; ++i) {
         uint32_t s = plan.refSlots[i];
-        if (s >= 16u || !dpb_slot_vas[s]) return false;
+        if (s >= 16u || s == plan.setupSlot || !dpb_slot_vas[s]) return false;
         ref_vas[i] = dpb_slot_vas[s];
         slot_to_list_idx[s] = (uint8_t)i;
     }
@@ -620,13 +708,12 @@ bool garnet_vcn5_build_hevc_dec_payload(const struct garnet_vt_h265_parameters *
     if (!curr_dpb_va || (curr_dpb_va & 255ull)) return false;
 
     fill_decode_header_and_common(msg_buf, GARNET_VCN5_DEC_MSG_HEVC_BYTES,
-                                  GARNET_VCN5_DEC_FLAG_SCALING,
+                                  GARNET_VCN5_DEC_FLAG_SCALING, false,
                                   RDECODE_MESSAGE_HEVC, (uint32_t)sizeof(rvcn_dec_message_hevc_t),
                                   GARNET_VCN5_DEC_STREAM_HEVC, session_handle,
                                   width, height,
                                   (uint32_t)annex_b_bytes,
-                                  target_bytes, codec_ctx_bytes,
-                                  y_pitch, uv_pitch, chroma_offset, dpb_aligned_h,
+                                  codec_ctx_bytes, surf,
                                   dpb_array_size, curr_dpb_va, ref_vas, plan.refCount);
 
     rvcn_dec_message_hevc_t *msg =
@@ -725,9 +812,13 @@ bool garnet_vcn5_build_hevc_dec_payload(const struct garnet_vt_h265_parameters *
         uint8_t b = plan.picture.RefPicSetStCurrBefore[i];
         uint8_t a = plan.picture.RefPicSetStCurrAfter[i];
         uint8_t l = plan.picture.RefPicSetLtCurr[i];
-        msg->ref_pic_set_st_curr_before[i] = (b == 0xffu || b >= 16u) ? 0xffu : slot_to_list_idx[b];
-        msg->ref_pic_set_st_curr_after[i]  = (a == 0xffu || a >= 16u) ? 0xffu : slot_to_list_idx[a];
-        msg->ref_pic_set_lt_curr[i]        = (l == 0xffu || l >= 16u) ? 0xffu : slot_to_list_idx[l];
+        if ((b != 0xffu && (b >= 16u || slot_to_list_idx[b] == 0xffu)) ||
+            (a != 0xffu && (a >= 16u || slot_to_list_idx[a] == 0xffu)) ||
+            (l != 0xffu && (l >= 16u || slot_to_list_idx[l] == 0xffu)))
+            return false;
+        msg->ref_pic_set_st_curr_before[i] = (b == 0xffu) ? 0xffu : slot_to_list_idx[b];
+        msg->ref_pic_set_st_curr_after[i]  = (a == 0xffu) ? 0xffu : slot_to_list_idx[a];
+        msg->ref_pic_set_lt_curr[i]        = (l == 0xffu) ? 0xffu : slot_to_list_idx[l];
     }
 
     memcpy(msg->ucScalingListDCCoefSizeID2, plan.scalingLists.ScalingListDCCoef16x16,
@@ -751,51 +842,95 @@ bool garnet_vcn5_build_hevc_dec_payload(const struct garnet_vt_h265_parameters *
     return true;
 }
 
+bool garnet_vcn5_build_hevc_dec_payload(const struct garnet_vt_h265_parameters *params,
+                                        const struct garnet_vt_h265_dpb *dpb,
+                                        const uint8_t *annex_b, size_t annex_b_bytes,
+                                        const uint32_t *slice_offsets, uint32_t slice_count,
+                                        uint32_t session_handle, uint32_t bit_depth,
+                                        uint32_t y_pitch, uint32_t uv_pitch, uint32_t chroma_offset,
+                                        uint32_t target_bytes,
+                                        uint64_t msg_va, uint64_t target_va,
+                                        uint64_t session_ctx_va, uint64_t bitstream_va,
+                                        uint64_t codec_ctx_va, uint32_t codec_ctx_bytes,
+                                        uint64_t table_va, const uint64_t dpb_slot_vas[17],
+                                        uint32_t *ib_words, uint32_t max_ib_words,
+                                        uint32_t *out_ib_dwords,
+                                        uint8_t *msg_buf, size_t msg_buf_cap,
+                                        uint8_t *table_buf, size_t table_buf_cap,
+                                        struct garnet_vt_h265_dpb *out_next_dpb) {
+    const uint32_t sample_bytes = (bit_depth >= 10u) ? 2u : 1u;
+    if (!y_pitch || chroma_offset > target_bytes) return false;
+    const uint32_t aligned_h = (chroma_offset / (y_pitch * sample_bytes)) & ~15u;
+    const struct garnet_vcn5_dec_surface_desc surf = {
+        .db_y_pitch = y_pitch,
+        .db_uv_pitch = uv_pitch,
+        .db_aligned_height = aligned_h,
+        .db_luma_bytes = chroma_offset,
+        .db_chroma_bytes = target_bytes - chroma_offset,
+        .dt_y_pitch = y_pitch,
+        .dt_uv_pitch = uv_pitch,
+        .dt_chroma_offset = chroma_offset,
+        .dt_target_bytes = target_bytes,
+    };
+    return garnet_vcn5_build_hevc_dec_payload_ex(
+        params, dpb, annex_b, annex_b_bytes, slice_offsets, slice_count,
+        session_handle, bit_depth, &surf, msg_va, target_va, session_ctx_va,
+        bitstream_va, codec_ctx_va, codec_ctx_bytes, table_va, dpb_slot_vas,
+        ib_words, max_ib_words, out_ib_dwords, msg_buf, msg_buf_cap,
+        table_buf, table_buf_cap, out_next_dpb);
+}
+
 /* ---- 3. Real AV1 Decode Payload Builder (MIT Mesa build_av1_msg + get_av1_param) ---- */
 
 void garnet_vcn5_init_av1_hw_ctx(uint8_t *hw_ctx_ptr, size_t hw_ctx_bytes) {
     garnet_vcn5_av1_init_probs_vcn5(hw_ctx_ptr, hw_ctx_bytes);
 }
 
-bool garnet_vcn5_build_av1_dec_payload(const struct garnet_vt_av1_parameters *params,
-                                       const struct garnet_vt_av1_dpb *dpb,
-                                       const uint8_t *obu_bytes, size_t obu_len,
-                                       uint32_t coded_width, uint32_t coded_height,
-                                       uint32_t session_handle, uint32_t bit_depth,
-                                       uint32_t y_pitch, uint32_t uv_pitch, uint32_t chroma_offset,
-                                       uint32_t target_bytes,
-                                       uint64_t msg_va, uint64_t target_va,
-                                       uint64_t session_ctx_va, uint64_t bitstream_va,
-                                       uint64_t codec_ctx_va, uint32_t codec_ctx_bytes,
-                                       uint64_t table_va, const uint64_t dpb_slot_vas[9],
-                                       uint32_t *ib_words, uint32_t max_ib_words,
-                                       uint32_t *out_ib_dwords,
-                                       uint8_t *msg_buf, size_t msg_buf_cap,
-                                       uint8_t *table_buf, size_t table_buf_cap,
-                                       struct garnet_vt_av1_dpb *out_next_dpb) {
-    if (!params || !dpb || !obu_bytes || !obu_len || !dpb_slot_vas ||
-        !msg_buf || msg_buf_cap < GARNET_VCN5_DEC_MSG_AV1_BYTES ||
-        !table_buf || table_buf_cap < GARNET_VCN5_DEC_AV1_TABLE_BYTES || !out_next_dpb)
+bool garnet_vcn5_build_av1_dec_payload_from_plan(const struct garnet_vt_av1_native_plan *plan,
+                                                 size_t obu_len,
+                                                 uint32_t session_handle, uint32_t bit_depth,
+                                                 bool av1_tier3,
+                                                 const struct garnet_vcn5_dec_surface_desc *surf,
+                                                 uint64_t msg_va, uint64_t target_va,
+                                                 uint64_t session_ctx_va, uint64_t bitstream_va,
+                                                 uint64_t codec_ctx_va, uint32_t codec_ctx_bytes,
+                                                 uint64_t table_va, const uint64_t dpb_slot_vas[9],
+                                                 uint32_t *ib_words, uint32_t max_ib_words,
+                                                 uint32_t *out_ib_dwords,
+                                                 uint8_t *msg_buf, size_t msg_buf_cap,
+                                                 uint8_t *table_buf, size_t table_buf_cap) {
+    const uint32_t msg_bytes = av1_tier3 ? GARNET_VCN5_DEC_MSG_AV1_T3_BYTES : GARNET_VCN5_DEC_MSG_AV1_BYTES;
+    if (!plan || plan->showExisting || !obu_len || !surf || !dpb_slot_vas ||
+        !msg_buf || msg_buf_cap < msg_bytes ||
+        !table_buf || table_buf_cap < GARNET_VCN5_DEC_AV1_TABLE_BYTES)
         return false;
 
-    struct garnet_vt_av1_native_plan plan;
-    VkExtent2D extent = { coded_width, coded_height };
-    if (garnet_vt_av1_plan_frame(params, obu_bytes, obu_len, extent, dpb, &plan) != VK_SUCCESS)
+    if (plan->setupSlot >= 9u || !plan->tileCount || plan->tileCount > 256u)
         return false;
-
-    if (plan.setupSlot >= 9u || !plan.tileCount || plan.tileCount > 256u)
-        return false;
-    const uint64_t curr_dpb_va = dpb_slot_vas[plan.setupSlot];
+    const uint64_t curr_dpb_va = dpb_slot_vas[plan->setupSlot];
     if (!curr_dpb_va || (curr_dpb_va & 255ull)) return false;
+
+    const StdVideoAV1SequenceHeader *seq = &plan->sequence;
+    const StdVideoDecodeAV1PictureInfo *pi = &plan->standard;
+    const uint32_t seq_bd = plan->color.BitDepth >= 10u ? 10u : 8u;
+    const uint32_t sample_bytes = (seq_bd > 8u) ? 2u : 1u;
+    if (seq_bd > 8u && bit_depth < 10u) return false;
+    const uint32_t max_w = seq->max_frame_width_minus_1 + 1u;
+    const uint32_t max_h = seq->max_frame_height_minus_1 + 1u;
+    if (!validate_dec_surface_desc(surf, plan->upscaledWidth, plan->height, sample_bytes, av1_tier3))
+        return false;
+    if (surf->db_y_pitch < max_w || surf->db_aligned_height < max_h ||
+        surf->db_uv_pitch < (max_w + 1u) / 2u)
+        return false;
 
     /* Build unique 8-slot ref_frame_map excluding curr_pic_idx (matching radv_video.c:1747-1764). */
     uint8_t ref_frame_map[8];
     uint64_t ref_vas[8];
-    uint16_t used_slots = (uint16_t)(1u << plan.setupSlot);
+    uint16_t used_slots = (uint16_t)(1u << plan->setupSlot);
     uint32_t map_idx = 0u;
     for (uint32_t s = 0; s < 9u && map_idx < 8u; ++s) {
-        if ((plan.liveSlotMask & (1u << s)) && !(used_slots & (1u << s))) {
-            if (!dpb_slot_vas[s]) return false;
+        if ((plan->liveSlotMask & (1u << s)) && !(used_slots & (1u << s))) {
+            if (!dpb_slot_vas[s] || (dpb_slot_vas[s] & 255ull)) return false;
             ref_frame_map[map_idx] = (uint8_t)s;
             ref_vas[map_idx] = dpb_slot_vas[s];
             used_slots |= (uint16_t)(1u << s);
@@ -804,7 +939,7 @@ bool garnet_vcn5_build_av1_dec_payload(const struct garnet_vt_av1_parameters *pa
     }
     for (uint32_t s = 0; s < 9u && map_idx < 8u; ++s) {
         if (!(used_slots & (1u << s))) {
-            if (!dpb_slot_vas[s]) return false;
+            if (!dpb_slot_vas[s] || (dpb_slot_vas[s] & 255ull)) return false;
             ref_frame_map[map_idx] = (uint8_t)s;
             ref_vas[map_idx] = dpb_slot_vas[s];
             used_slots |= (uint16_t)(1u << s);
@@ -813,29 +948,46 @@ bool garnet_vcn5_build_av1_dec_payload(const struct garnet_vt_av1_parameters *pa
     }
     if (map_idx != 8u || used_slots != 0x1ffu) return false;
 
-    const uint32_t dpb_aligned_h = align_up_u32(plan.height, 16u);
-    fill_decode_header_and_common(msg_buf, GARNET_VCN5_DEC_MSG_AV1_BYTES,
-                                  GARNET_VCN5_DEC_FLAG_PROBABILITY,
+    /* Verify every active named reference slot is live and distinct from curr_pic_idx. */
+    uint16_t mapped_ref_mask = 0u;
+    if (!av1_tier3) {
+        for (uint32_t i = 0; i < 8u; ++i)
+            mapped_ref_mask |= (uint16_t)(1u << ref_frame_map[i]);
+    } else {
+        for (uint32_t s = 0; s < 9u; ++s) {
+            if ((plan->liveSlotMask & (1u << s)) && s != plan->setupSlot)
+                mapped_ref_mask |= (uint16_t)(1u << s);
+        }
+    }
+    for (uint32_t i = 0; i < 7u; ++i) {
+        if (plan->referenceNameSlotIndices[i] >= 0) {
+            const uint32_t rslot = (uint32_t)plan->referenceNameSlotIndices[i];
+            if (rslot >= 9u || rslot == plan->setupSlot || !(mapped_ref_mask & (1u << rslot)))
+                return false;
+        }
+    }
+
+    const uint32_t frame_flags = av1_tier3 ? GARNET_VCN5_DEC_FLAG_AV1_TIER3 : GARNET_VCN5_DEC_FLAG_PROBABILITY;
+    fill_decode_header_and_common(msg_buf, msg_bytes,
+                                  frame_flags, av1_tier3,
                                   RDECODE_MESSAGE_AV1, (uint32_t)sizeof(rvcn_dec_message_av1_t),
                                   GARNET_VCN5_DEC_STREAM_AV1, session_handle,
-                                  plan.upscaledWidth, plan.height,
-                                  (uint32_t)obu_len, target_bytes, codec_ctx_bytes,
-                                  y_pitch, uv_pitch, chroma_offset, dpb_aligned_h,
+                                  plan->upscaledWidth, plan->height,
+                                  (uint32_t)obu_len, codec_ctx_bytes, surf,
                                   8u, curr_dpb_va, ref_vas, 8u);
 
-    rvcn_dec_message_av1_t *msg =
-        (rvcn_dec_message_av1_t *)(msg_buf + GARNET_VCN5_DEC_CODEC_OFFSET);
+    rvcn_dec_message_av1_t *msg = (rvcn_dec_message_av1_t *)(msg_buf +
+        (av1_tier3 ? GARNET_VCN5_DEC_CODEC_T3_OFFSET : GARNET_VCN5_DEC_CODEC_OFFSET));
     memset(msg, 0, sizeof(*msg));
 
-    const StdVideoAV1SequenceHeader *seq = &plan.sequence;
-    const StdVideoDecodeAV1PictureInfo *pi = &plan.standard;
     const uint32_t order_hint_bits = seq->flags.enable_order_hint ? (seq->order_hint_bits_minus_1 + 1u) : 0u;
-    const uint8_t qm_y = plan.quant.flags.using_qmatrix ? plan.quant.qm_y : 0xffu;
-    const uint8_t qm_u = plan.quant.flags.using_qmatrix ? plan.quant.qm_u : 0xffu;
-    const uint8_t qm_v = plan.quant.flags.using_qmatrix ? plan.quant.qm_v : 0xffu;
+    const uint8_t qm_y = plan->quant.flags.using_qmatrix ? plan->quant.qm_y : 0xffu;
+    const uint8_t qm_u = plan->quant.flags.using_qmatrix ? plan->quant.qm_u : 0xffu;
+    const uint8_t qm_v = plan->quant.flags.using_qmatrix ? plan->quant.qm_v : 0xffu;
     const uint32_t ref_frame_update = (pi->refresh_frame_flags != 0u) ? 1u : 0u;
 
-    msg->frame_header_flags |= (1u << RDECODE_FRAME_HDR_INFO_AV1_SHOW_FRAME_SHIFT);
+    msg->frame_header_flags |= ((uint32_t)(plan->showFrame ? 1u : 0u)
+                                << RDECODE_FRAME_HDR_INFO_AV1_SHOW_FRAME_SHIFT);
     msg->frame_header_flags |= ((uint32_t)(pi->flags.disable_cdf_update ? 1u : 0u)
                                 << RDECODE_FRAME_HDR_INFO_AV1_DISABLE_CDF_UPDATE_SHIFT);
     msg->frame_header_flags |= ((uint32_t)(!pi->flags.disable_frame_end_update_cdf ? 1u : 0u)
@@ -846,7 +998,7 @@ bool garnet_vcn5_build_av1_dec_payload(const struct garnet_vt_av1_parameters *pa
                                 << RDECODE_FRAME_HDR_INFO_AV1_ALLOW_INTRABC_SHIFT);
     msg->frame_header_flags |= ((uint32_t)(pi->flags.allow_high_precision_mv ? 1u : 0u)
                                 << RDECODE_FRAME_HDR_INFO_AV1_ALLOW_HIGH_PRECISION_MV_SHIFT);
-    msg->frame_header_flags |= ((uint32_t)(plan.color.flags.mono_chrome ? 1u : 0u)
+    msg->frame_header_flags |= ((uint32_t)(plan->color.flags.mono_chrome ? 1u : 0u)
                                 << RDECODE_FRAME_HDR_INFO_AV1_MONOCHROME_SHIFT);
     msg->frame_header_flags |= ((uint32_t)(pi->flags.skip_mode_present ? 1u : 0u)
                                 << RDECODE_FRAME_HDR_INFO_AV1_SKIP_MODE_FLAG_SHIFT);
@@ -874,9 +1026,9 @@ bool garnet_vcn5_build_av1_dec_payload(const struct garnet_vt_av1_parameters *pa
                                 << RDECODE_FRAME_HDR_INFO_AV1_ALLOW_SCREEN_CONTENT_TOOLS_SHIFT);
     msg->frame_header_flags |= ((uint32_t)(pi->flags.force_integer_mv ? 1u : 0u)
                                 << RDECODE_FRAME_HDR_INFO_AV1_CUR_FRAME_FORCE_INTEGER_MV_SHIFT);
-    msg->frame_header_flags |= ((uint32_t)(plan.loopFilter.flags.loop_filter_delta_enabled ? 1u : 0u)
+    msg->frame_header_flags |= ((uint32_t)(plan->loopFilter.flags.loop_filter_delta_enabled ? 1u : 0u)
                                 << RDECODE_FRAME_HDR_INFO_AV1_MODE_REF_DELTA_ENABLED_SHIFT);
-    msg->frame_header_flags |= ((uint32_t)(plan.loopFilter.flags.loop_filter_delta_update ? 1u : 0u)
+    msg->frame_header_flags |= ((uint32_t)(plan->loopFilter.flags.loop_filter_delta_update ? 1u : 0u)
                                 << RDECODE_FRAME_HDR_INFO_AV1_MODE_REF_DELTA_UPDATE_SHIFT);
     msg->frame_header_flags |= ((uint32_t)(pi->flags.delta_q_present ? 1u : 0u)
                                 << RDECODE_FRAME_HDR_INFO_AV1_DELTA_Q_PRESENT_FLAG_SHIFT);
@@ -904,138 +1056,263 @@ bool garnet_vcn5_build_av1_dec_payload(const struct garnet_vt_av1_parameters *pa
     msg->profile = (uint8_t)seq->seq_profile;
     msg->frame_type = (uint8_t)pi->frame_type;
     msg->primary_ref_frame = pi->primary_ref_frame;
-    msg->curr_pic_idx = (uint8_t)plan.setupSlot;
+    msg->curr_pic_idx = (uint8_t)plan->setupSlot;
     msg->sb_size = (uint8_t)seq->flags.use_128x128_superblock;
     msg->interp_filter = (uint8_t)pi->interpolation_filter;
-    msg->filter_level[0] = plan.loopFilter.loop_filter_level[0];
-    msg->filter_level[1] = plan.loopFilter.loop_filter_level[1];
-    msg->filter_level_u = plan.loopFilter.loop_filter_level[2];
-    msg->filter_level_v = plan.loopFilter.loop_filter_level[3];
-    msg->sharpness_level = plan.loopFilter.loop_filter_sharpness;
-    msg->mode_deltas[0] = plan.loopFilter.loop_filter_mode_deltas[0];
-    msg->mode_deltas[1] = plan.loopFilter.loop_filter_mode_deltas[1];
-    msg->base_qindex = plan.quant.base_q_idx;
-    msg->y_dc_delta_q = plan.quant.DeltaQYDc;
-    msg->u_dc_delta_q = plan.quant.DeltaQUDc;
-    msg->v_dc_delta_q = plan.quant.DeltaQVDc;
-    msg->u_ac_delta_q = plan.quant.DeltaQUAc;
-    msg->v_ac_delta_q = plan.quant.DeltaQVAc;
+    msg->filter_level[0] = plan->loopFilter.loop_filter_level[0];
+    msg->filter_level[1] = plan->loopFilter.loop_filter_level[1];
+    msg->filter_level_u = plan->loopFilter.loop_filter_level[2];
+    msg->filter_level_v = plan->loopFilter.loop_filter_level[3];
+    msg->sharpness_level = plan->loopFilter.loop_filter_sharpness;
+    msg->mode_deltas[0] = plan->loopFilter.loop_filter_mode_deltas[0];
+    msg->mode_deltas[1] = plan->loopFilter.loop_filter_mode_deltas[1];
+    msg->base_qindex = plan->quant.base_q_idx;
+    msg->y_dc_delta_q = plan->quant.DeltaQYDc;
+    msg->u_dc_delta_q = plan->quant.DeltaQUDc;
+    msg->v_dc_delta_q = plan->quant.DeltaQVDc;
+    msg->u_ac_delta_q = plan->quant.DeltaQUAc;
+    msg->v_ac_delta_q = plan->quant.DeltaQVAc;
     msg->qm_y = qm_y;
     msg->qm_u = qm_u;
     msg->qm_v = qm_v;
     msg->delta_q_res = (uint8_t)(1u << (pi->delta_q_res & 3u));
     msg->delta_lf_res = (uint8_t)(1u << (pi->delta_lf_res & 3u));
-    msg->tile_cols = plan.tiles.TileCols;
-    msg->tile_rows = plan.tiles.TileRows;
+    msg->tile_cols = plan->tiles.TileCols;
+    msg->tile_rows = plan->tiles.TileRows;
     msg->tx_mode = (uint8_t)pi->TxMode;
     msg->reference_mode = pi->flags.reference_select ? 2u : 0u;
-    msg->chroma_format = plan.color.flags.mono_chrome ? 0u : 1u;
+    msg->chroma_format = plan->color.flags.mono_chrome ? 0u : 1u;
     msg->tile_size_bytes = 0xffu;
-    msg->context_update_tile_id = plan.tiles.context_update_tile_id;
-    msg->max_width = seq->max_frame_width_minus_1 + 1u;
-    msg->max_height = seq->max_frame_height_minus_1 + 1u;
-    msg->width = plan.codedWidth;
-    msg->height = plan.height;
-    msg->superres_upscaled_width = plan.upscaledWidth;
+    msg->context_update_tile_id = plan->tiles.context_update_tile_id;
+    msg->max_width = max_w;
+    msg->max_height = max_h;
+    msg->width = plan->codedWidth;
+    msg->height = plan->height;
+    msg->superres_upscaled_width = plan->upscaledWidth;
     msg->superres_scale_denominator = (uint8_t)(pi->flags.use_superres ? (9u + pi->coded_denom) : 8u);
     msg->order_hint_bits = (uint8_t)order_hint_bits;
-    const uint32_t seq_bd = plan.color.BitDepth >= 10u ? 10u : 8u;
     msg->bit_depth_luma_minus8 = (uint8_t)(seq_bd - 8u);
     msg->bit_depth_chroma_minus8 = (uint8_t)(seq_bd - 8u);
     if (seq_bd > 8u) {
-        /* Kernel garnet_vcn_ring.cpp:877 requires luma_10to8==0 && chroma_10to8==0; fail closed on 10->8! */
-        if (bit_depth < 10u) return false;
         msg->p010_mode = 1u;
         msg->msb_mode = 1u;
     }
 
     const uint32_t sb_shift = seq->flags.use_128x128_superblock ? 5u : 4u;
-    for (uint32_t i = 0; i <= plan.tiles.TileCols && i < 65u; ++i)
-        msg->tile_col_start_sb[i] = (uint32_t)(plan.colStarts[i] >> sb_shift);
-    for (uint32_t i = 0; i <= plan.tiles.TileRows && i < 65u; ++i)
-        msg->tile_row_start_sb[i] = (uint32_t)(plan.rowStarts[i] >> sb_shift);
+    for (uint32_t i = 0; i <= plan->tiles.TileCols && i < 65u; ++i)
+        msg->tile_col_start_sb[i] = (uint32_t)(plan->colStarts[i] >> sb_shift);
+    for (uint32_t i = 0; i <= plan->tiles.TileRows && i < 65u; ++i)
+        msg->tile_row_start_sb[i] = (uint32_t)(plan->rowStarts[i] >> sb_shift);
 
     for (uint32_t i = 0; i < 8u; ++i) {
         msg->ref_frame_map[i] = ref_frame_map[i];
         msg->ref_frame_offset[i] = 0u; /* Required zero by kernel validator garnet_vcn_ring.cpp:883 */
-        msg->ref_deltas[i] = plan.loopFilter.loop_filter_ref_deltas[i];
-        msg->global_motion[i].wmtype = plan.globalMotion.GmType[i];
+        msg->ref_deltas[i] = plan->loopFilter.loop_filter_ref_deltas[i];
+        msg->global_motion[i].wmtype = plan->globalMotion.GmType[i];
         for (uint32_t j = 0; j < 6u; ++j)
-            msg->global_motion[i].wmmat[j] = plan.globalMotion.gm_params[i][j];
+            msg->global_motion[i].wmmat[j] = plan->globalMotion.gm_params[i][j];
     }
 
     for (uint32_t i = 0; i < 7u; ++i) {
-        if (plan.referenceNameSlotIndices[i] < 0) {
+        if (plan->referenceNameSlotIndices[i] < 0) {
             msg->frame_refs[i] = 0x7fu;
             msg->ref_frame_sign_bias[i] = 0u;
         } else {
-            msg->frame_refs[i] = (uint8_t)plan.referenceNameSlotIndices[i];
-            msg->ref_frame_sign_bias[i] = plan.refSlotSignBias[i];
+            msg->frame_refs[i] = (uint8_t)plan->referenceNameSlotIndices[i];
+            msg->ref_frame_sign_bias[i] = plan->refSlotSignBias[i];
         }
     }
 
     for (uint32_t i = 0; i < 8u; ++i) {
-        int32_t seg_q = (int32_t)plan.quant.base_q_idx;
-        if (plan.segmentation.FeatureEnabled[i] & 1u) {
-            seg_q += plan.segmentation.FeatureData[i][0];
+        int32_t seg_q = (int32_t)plan->quant.base_q_idx;
+        if (plan->segmentation.FeatureEnabled[i] & 1u) {
+            seg_q += plan->segmentation.FeatureData[i][0];
             if (seg_q < 0) seg_q = 0;
             if (seg_q > 255) seg_q = 255;
         }
-        int32_t qidx = pi->flags.segmentation_enabled ? seg_q : (int32_t)plan.quant.base_q_idx;
-        if (qidx == 0 && plan.quant.DeltaQYDc == 0 && plan.quant.DeltaQUDc == 0 &&
-            plan.quant.DeltaQVDc == 0 && plan.quant.DeltaQUAc == 0 && plan.quant.DeltaQVAc == 0)
+        int32_t qidx = pi->flags.segmentation_enabled ? seg_q : (int32_t)plan->quant.base_q_idx;
+        if (qidx == 0 && plan->quant.DeltaQYDc == 0 && plan->quant.DeltaQUDc == 0 &&
+            plan->quant.DeltaQVDc == 0 && plan->quant.DeltaQUAc == 0 && plan->quant.DeltaQVAc == 0)
             msg->seg_lossless_flag |= (uint8_t)(1u << i);
-        msg->feature_mask[i] = plan.segmentation.FeatureEnabled[i];
+        msg->feature_mask[i] = plan->segmentation.FeatureEnabled[i];
         for (uint32_t j = 0; j < 8u; ++j) {
-            msg->feature_data[i][j] = plan.segmentation.FeatureData[i][j];
-            if (plan.segmentation.FeatureEnabled[i] & (1u << j)) {
+            msg->feature_data[i][j] = plan->segmentation.FeatureData[i][j];
+            if (plan->segmentation.FeatureEnabled[i] & (1u << j)) {
                 msg->last_active_segid = (uint8_t)i;
                 if (j >= 5u) msg->preskip_segid = 1u;
             }
         }
     }
+    msg->coded_lossless = (msg->seg_lossless_flag == 0xffu) ? 1u : 0u;
 
-    if (plan.hasCdef) {
-        msg->cdef_damping = (uint8_t)(plan.cdef.cdef_damping_minus_3 + 3u);
-        msg->cdef_bits = plan.cdef.cdef_bits;
+    if (plan->hasCdef) {
+        msg->cdef_damping = (uint8_t)(plan->cdef.cdef_damping_minus_3 + 3u);
+        msg->cdef_bits = plan->cdef.cdef_bits;
         for (uint32_t i = 0; i < 8u; ++i) {
             msg->cdef_strengths[i] =
-                (uint16_t)(((uint16_t)plan.cdef.cdef_y_pri_strength[i] << 2u) |
-                           (plan.cdef.cdef_y_sec_strength[i] & 3u));
+                (uint16_t)(((uint16_t)plan->cdef.cdef_y_pri_strength[i] << 2u) |
+                           (plan->cdef.cdef_y_sec_strength[i] & 3u));
             msg->cdef_uv_strengths[i] =
-                (uint16_t)(((uint16_t)plan.cdef.cdef_uv_pri_strength[i] << 2u) |
-                           (plan.cdef.cdef_uv_sec_strength[i] & 3u));
+                (uint16_t)(((uint16_t)plan->cdef.cdef_uv_pri_strength[i] << 2u) |
+                           (plan->cdef.cdef_uv_sec_strength[i] & 3u));
         }
     } else {
         msg->cdef_damping = 3u;
     }
 
-    if (plan.hasRestoration && pi->flags.UsesLr) {
+    if (plan->hasRestoration && pi->flags.UsesLr) {
         for (uint32_t i = 0; i < 3u; ++i) {
-            msg->frame_restoration_type[i] = (uint8_t)plan.restoration.FrameRestorationType[i];
-            msg->log2_restoration_unit_size_minus5[i] = (uint8_t)plan.restoration.LoopRestorationSize[i];
+            msg->frame_restoration_type[i] = (uint8_t)plan->restoration.FrameRestorationType[i];
+            msg->log2_restoration_unit_size_minus5[i] = (uint8_t)plan->restoration.LoopRestorationSize[i];
         }
     }
 
-    for (uint32_t i = 0; i < plan.tileCount; ++i) {
-        msg->tile_info[i].offset = plan.tileOffsets[i];
-        msg->tile_info[i].size = plan.tileSizes[i];
+    for (uint32_t i = 0; i < plan->tileCount; ++i) {
+        msg->tile_info[i].offset = plan->tileOffsets[i];
+        msg->tile_info[i].size = plan->tileSizes[i];
     }
 
     rvcn_dec_av1_segment_fg_t *seg_fg = (rvcn_dec_av1_segment_fg_t *)table_buf;
     memset(seg_fg, 0, sizeof(*seg_fg));
     if (pi->flags.segmentation_enabled) {
-        memcpy(seg_fg->seg.feature_data, plan.segmentation.FeatureData, sizeof(seg_fg->seg.feature_data));
-        memcpy(seg_fg->seg.feature_mask, plan.segmentation.FeatureEnabled, sizeof(seg_fg->seg.feature_mask));
+        memcpy(seg_fg->seg.feature_data, plan->segmentation.FeatureData, sizeof(seg_fg->seg.feature_data));
+        memcpy(seg_fg->seg.feature_mask, plan->segmentation.FeatureEnabled, sizeof(seg_fg->seg.feature_mask));
     }
 
-    if (!emit_unified_decode_ib(ib_words, max_ib_words, GARNET_VCN5_DEC_FLAG_PROBABILITY,
+    if (!emit_unified_decode_ib(ib_words, max_ib_words, frame_flags,
                                 msg_va, target_va, session_ctx_va,
                                 bitstream_va, codec_ctx_va, table_va, out_ib_dwords))
         return false;
 
+    if (av1_tier3) {
+        /* Emit RDECODE_IB_PARAM_DYNAMIC_REFLIST_BUFFER (0xC) matching garnet_vcn_ring.cpp:890-921.
+         * When target_va == curr_dpb_va (RADV UNIFIED_DT retainsTarget), omit currentSlot from reflist;
+         * when target_va is a separate output surface and refresh_frame_flags != 0, include currentSlot. */
+        if ((target_va & 255ull) != 0ull) return false;
+        const bool include_curr = (target_va != curr_dpb_va) && (ref_frame_update != 0u);
+        uint32_t t3_slots[9];
+        uint32_t t3_count = 0u;
+        if (include_curr) {
+            t3_slots[t3_count++] = plan->setupSlot;
+        }
+        for (uint32_t s = 0; s < 9u; ++s) {
+            if ((plan->liveSlotMask & (1u << s)) && s != plan->setupSlot) {
+                t3_slots[t3_count++] = s;
+            }
+        }
+        const uint32_t total_dw = 43u + t3_count * 16u;
+        if (max_ib_words < total_dw) return false;
+
+        const uint32_t db_luma_exact = surf->db_y_pitch * surf->db_aligned_height * sample_bytes;
+        const uint32_t db_chroma_h = surf->db_aligned_height / 2u;
+        const uint32_t db_chroma_exact = surf->db_uv_pitch * 2u * db_chroma_h * sample_bytes;
+        if ((surf->db_y_pitch % 16u) != 0u || (surf->db_aligned_height % (16u / sample_bytes)) != 0u ||
+            (surf->db_uv_pitch % (16u / sample_bytes)) != 0u || (db_chroma_h % 8u) != 0u ||
+            surf->db_luma_bytes < db_luma_exact || surf->db_chroma_bytes < db_chroma_exact ||
+            (surf->db_luma_bytes & 255u) != 0u)
+            return false;
+
+        memset(ib_words + 39u, 0, (total_dw - 39u) * sizeof(uint32_t));
+        ib_words[3] = total_dw * 4u;
+        ib_words[39] = (total_dw - 39u) * 4u;
+        ib_words[40] = RDECODE_IB_PARAM_DYNAMIC_REFLIST_BUFFER;
+        ib_words[41] = ib_words[39] - 8u;
+        ib_words[42] = t3_count;
+        for (uint32_t i = 0; i < t3_count; ++i) {
+            const uint32_t slot = t3_slots[i];
+            const uint64_t luma_va = dpb_slot_vas[slot];
+            const uint64_t chroma_va = luma_va + surf->db_luma_bytes;
+            if (!luma_va || (luma_va & 255ull) || (chroma_va & 255ull)) return false;
+            uint32_t *ref = ib_words + 43u + i * 16u;
+            ref[0] = slot;
+            ref[1] = surf->db_y_pitch;
+            ref[2] = surf->db_aligned_height;
+            ref[3] = db_luma_exact;
+            ref[4] = (uint32_t)(luma_va >> 32);
+            ref[5] = (uint32_t)luma_va;
+            ref[6] = surf->db_uv_pitch;
+            ref[7] = db_chroma_h;
+            ref[8] = db_chroma_exact;
+            ref[9] = (uint32_t)(chroma_va >> 32);
+            ref[10] = (uint32_t)chroma_va;
+        }
+        *out_ib_dwords = total_dw;
+    }
+
+    return true;
+}
+
+bool garnet_vcn5_build_av1_dec_payload_ex(const struct garnet_vt_av1_parameters *params,
+                                          const struct garnet_vt_av1_dpb *dpb,
+                                          const uint8_t *obu_bytes, size_t obu_len,
+                                          uint32_t coded_width, uint32_t coded_height,
+                                          uint32_t session_handle, uint32_t bit_depth,
+                                          bool av1_tier3,
+                                          const struct garnet_vcn5_dec_surface_desc *surf,
+                                          uint64_t msg_va, uint64_t target_va,
+                                          uint64_t session_ctx_va, uint64_t bitstream_va,
+                                          uint64_t codec_ctx_va, uint32_t codec_ctx_bytes,
+                                          uint64_t table_va, const uint64_t dpb_slot_vas[9],
+                                          uint32_t *ib_words, uint32_t max_ib_words,
+                                          uint32_t *out_ib_dwords,
+                                          uint8_t *msg_buf, size_t msg_buf_cap,
+                                          uint8_t *table_buf, size_t table_buf_cap,
+                                          struct garnet_vt_av1_dpb *out_next_dpb) {
+    if (!params || !dpb || !obu_bytes || !obu_len || !out_next_dpb)
+        return false;
+
+    struct garnet_vt_av1_native_plan plan;
+    VkExtent2D extent = { coded_width, coded_height };
+    if (garnet_vt_av1_plan_frame(params, obu_bytes, obu_len, extent, dpb, &plan) != VK_SUCCESS)
+        return false;
+
+    if (!garnet_vcn5_build_av1_dec_payload_from_plan(
+            &plan, obu_len, session_handle, bit_depth, av1_tier3, surf,
+            msg_va, target_va, session_ctx_va, bitstream_va, codec_ctx_va,
+            codec_ctx_bytes, table_va, dpb_slot_vas, ib_words, max_ib_words,
+            out_ib_dwords, msg_buf, msg_buf_cap, table_buf, table_buf_cap))
+        return false;
+
     *out_next_dpb = plan.nextDpb;
     return true;
+}
+
+bool garnet_vcn5_build_av1_dec_payload(const struct garnet_vt_av1_parameters *params,
+                                       const struct garnet_vt_av1_dpb *dpb,
+                                       const uint8_t *obu_bytes, size_t obu_len,
+                                       uint32_t coded_width, uint32_t coded_height,
+                                       uint32_t session_handle, uint32_t bit_depth,
+                                       uint32_t y_pitch, uint32_t uv_pitch, uint32_t chroma_offset,
+                                       uint32_t target_bytes,
+                                       uint64_t msg_va, uint64_t target_va,
+                                       uint64_t session_ctx_va, uint64_t bitstream_va,
+                                       uint64_t codec_ctx_va, uint32_t codec_ctx_bytes,
+                                       uint64_t table_va, const uint64_t dpb_slot_vas[9],
+                                       uint32_t *ib_words, uint32_t max_ib_words,
+                                       uint32_t *out_ib_dwords,
+                                       uint8_t *msg_buf, size_t msg_buf_cap,
+                                       uint8_t *table_buf, size_t table_buf_cap,
+                                       struct garnet_vt_av1_dpb *out_next_dpb) {
+    const uint32_t sample_bytes = (bit_depth >= 10u) ? 2u : 1u;
+    if (!y_pitch || chroma_offset > target_bytes) return false;
+    const uint32_t aligned_h = (chroma_offset / (y_pitch * sample_bytes)) & ~15u;
+    const struct garnet_vcn5_dec_surface_desc surf = {
+        .db_y_pitch = y_pitch,
+        .db_uv_pitch = uv_pitch,
+        .db_aligned_height = aligned_h,
+        .db_luma_bytes = chroma_offset,
+        .db_chroma_bytes = target_bytes - chroma_offset,
+        .dt_y_pitch = y_pitch,
+        .dt_uv_pitch = uv_pitch,
+        .dt_chroma_offset = chroma_offset,
+        .dt_target_bytes = target_bytes,
+    };
+    return garnet_vcn5_build_av1_dec_payload_ex(
+        params, dpb, obu_bytes, obu_len, coded_width, coded_height,
+        session_handle, bit_depth, false, &surf, msg_va, target_va,
+        session_ctx_va, bitstream_va, codec_ctx_va, codec_ctx_bytes,
+        table_va, dpb_slot_vas, ib_words, max_ib_words, out_ib_dwords,
+        msg_buf, msg_buf_cap, table_buf, table_buf_cap, out_next_dpb);
 }
 
 /* ---- 4. Real H.264 / HEVC Encode Parameter Set Annex-B Serializers ---- */
