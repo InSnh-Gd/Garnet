@@ -606,6 +606,22 @@ int main() {
 		actGov.commit(IdleDpmAction::SetAuto, true);
 		expect(actGov.on_tick(20000ULL * kMs, false, 0u, 0u, true) == IdleDpmAction::None,
 		       "explicit computeBusy holds Auto past 4000 ms even at 0% SMU activity");
+
+		// Low-probe SMU cache freshness bound: < 50 ms probe window and >= probeArmNs so a
+		// pre-burst telemetry sample never stalls a heavy GFX burst at 600 MHz.
+		static_assert(kIdleDpmProbeActRefreshNs < static_cast<uint64_t>(kIdleDpmBusyProbeMs) * kMs,
+		              "Low-probe SMU activity refresh window must be strictly shorter than 50 ms probe");
+		const uint64_t tBurst = 10000ULL * kMs;
+		const uint64_t tProbe = tBurst + static_cast<uint64_t>(kIdleDpmBusyProbeMs) * kMs;
+		expect(!idle_dpm_activity_cache_fresh(tBurst - 100ULL * kMs, tProbe, kIdleDpmProbeActRefreshNs, tBurst),
+		       "pre-burst 100 ms-old telemetry sample is stale at 50 ms Low probe");
+		expect(!idle_dpm_activity_cache_fresh(tBurst - 5ULL * kMs, tBurst + 30ULL * kMs,
+		                                      kIdleDpmProbeActRefreshNs, tBurst),
+		       "pre-burst sample younger than 40 ms is still rejected by minFreshNs=probeArmNs");
+		expect(idle_dpm_activity_cache_fresh(tProbe - 10ULL * kMs, tProbe, kIdleDpmProbeActRefreshNs, tBurst),
+		       "post-burst sample within 40 ms is reused without redundant SMU RPC");
+		expect(!idle_dpm_activity_cache_fresh(tBurst, tProbe, kIdleDpmProbeActRefreshNs, tBurst),
+		       "50 ms-old sample exceeds 40 ms Low-probe refresh bound");
 	}
 
 	// SMU COMPUTE workload (0x20) + DS_GFXCLK guard state machine.

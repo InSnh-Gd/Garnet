@@ -211,10 +211,11 @@ void compute_power_note_kcq_submit(bool directCompute) {
 	}
 }
 
-void compute_power_tick(uint64_t nowNs, uint32_t gfxActivityPct) {
+void compute_power_tick(uint64_t nowNs, uint32_t gfxActivityPct, bool knownComputeBusy) {
 	SmuSeq seq;
 	if (!seq.held) return;
-	const bool kcqBusy = (gCpwKcqBusyFn != nullptr) && gCpwKcqBusyFn(gCpwKcqBusyCtx);
+	const bool kcqBusy = knownComputeBusy ||
+	                     ((gCpwKcqBusyFn != nullptr) && gCpwKcqBusyFn(gCpwKcqBusyCtx));
 	(void)cpw_eval_locked(nowNs, kcqBusy, gfxActivityPct, nullptr);
 }
 

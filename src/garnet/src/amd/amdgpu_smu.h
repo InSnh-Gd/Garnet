@@ -390,7 +390,8 @@ void          compute_power_init(DeviceContext &dev, SMUContext &smu,
                                  rdna4cpw::Mode initialMode = rdna4cpw::Mode::Auto);
 void          compute_power_note_kcq_submit(bool directCompute);
 void          compute_power_tick(uint64_t nowNs,
-                                 uint32_t gfxActivityPct = rdna4cpw::kGfxActivityUnknownPct);
+                                 uint32_t gfxActivityPct = rdna4cpw::kGfxActivityUnknownPct,
+                                 bool knownComputeBusy = false);
 kern_return_t compute_power_send_video_mask(const DeviceContext &dev, uint32_t mask);
 kern_return_t compute_power_set_mode(const DeviceContext &dev, rdna4cpw::Mode mode,
                                      uint32_t *outApplied = nullptr);

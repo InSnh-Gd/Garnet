@@ -147,7 +147,7 @@ inline ShortVblankProbe probe_short_vblank(const PstateGuardHw &hw) {
         out.activePipeMask |= (1u << pipe);
 
         const uint32_t vTotCtrl = hw.readSeg2(hw.ctx, kSeg2Otg0VTotalCtrl + stride);
-        if (vTotCtrl != 0xFFFFFFFFu && (vTotCtrl & kOtgVrrActiveMask) != 0u) {
+        if (vTotCtrl == 0xFFFFFFFFu || (vTotCtrl & kOtgVrrActiveMask) != 0u) {
             out.anyVrrActive = true;
         }
 

@@ -322,11 +322,11 @@ volatile uint32_t gIdleDpmTimerArmed    = 0u;
 volatile uint32_t gIdleDpmInCb          = 0u;
 volatile uint32_t gIdleDpmStopping      = 1u;
 volatile uint64_t gIdleDpmLastActNs     = 0ull;
+volatile uint64_t gIdleDpmLowProbeArmNs = 0ull;
 volatile uint32_t gSmuLastGfxActPct     = rdna4pwr::kIdleDpmUnknownActivityPct;
 volatile uint64_t gSmuLastGfxActNs      = 0ull;
 
 constexpr uint32_t kIdleDpmPollMs = 250u;
-constexpr uint64_t kSmuActStaleNs = 2000ull * 1000000ull;
 
 void smu_cache_gfx_activity(uint32_t pct, uint64_t nowNs) {
     if (pct > 100u) return;
@@ -336,7 +336,7 @@ void smu_cache_gfx_activity(uint32_t pct, uint64_t nowNs) {
 
 uint32_t smu_cached_gfx_activity_at(uint64_t nowNs) {
     const uint64_t ts = __atomic_load_n(&gSmuLastGfxActNs, __ATOMIC_ACQUIRE);
-    if (ts == 0ull || nowNs < ts || (nowNs - ts) > kSmuActStaleNs) {
+    if (!rdna4pwr::idle_dpm_activity_cache_fresh(ts, nowNs, rdna4pwr::kIdleDpmActStaleNs)) {
         return rdna4pwr::kIdleDpmUnknownActivityPct;
     }
     const uint32_t pct = __atomic_load_n(&gSmuLastGfxActPct, __ATOMIC_RELAXED);
@@ -344,12 +344,10 @@ uint32_t smu_cached_gfx_activity_at(uint64_t nowNs) {
 }
 
 #ifdef KERNEL
-constexpr uint64_t kSmuActAutoRefreshNs  = 500ull * 1000000ull;
-constexpr uint64_t kSmuActProbeRefreshNs = 200ull * 1000000ull;
-
-uint32_t smu_sample_gfx_activity_locked(const DeviceContext &dev, uint64_t nowNs, uint64_t maxAgeNs) {
+uint32_t smu_sample_gfx_activity_locked(const DeviceContext &dev, uint64_t nowNs,
+                                        uint64_t maxAgeNs, uint64_t minFreshNs = 0ull) {
     const uint64_t ts = __atomic_load_n(&gSmuLastGfxActNs, __ATOMIC_ACQUIRE);
-    if (ts != 0ull && nowNs >= ts && (nowNs - ts) < maxAgeNs) {
+    if (rdna4pwr::idle_dpm_activity_cache_fresh(ts, nowNs, maxAgeNs, minFreshNs)) {
         const uint32_t pct = __atomic_load_n(&gSmuLastGfxActPct, __ATOMIC_RELAXED);
         if (pct <= 100u) return pct;
     }
@@ -358,7 +356,9 @@ uint32_t smu_sample_gfx_activity_locked(const DeviceContext &dev, uint64_t nowNs
         res.layout_verified && res.values_plausible) {
         return res.metrics.AverageGfxActivity;
     }
-    return smu_cached_gfx_activity_at(nowNs);
+    return rdna4pwr::idle_dpm_activity_cache_fresh(ts, nowNs, rdna4pwr::kIdleDpmActStaleNs, minFreshNs)
+               ? smu_cached_gfx_activity_at(nowNs)
+               : rdna4pwr::kIdleDpmUnknownActivityPct;
 }
 #endif
 
@@ -443,7 +443,10 @@ void idle_dpm_timer_cb(OSObject *, IOTimerEventSource *sender) {
                     } else if (gov.is_low()) {
                         const uint32_t cnt = __atomic_load_n(&gIdleDpmLightSubmits, __ATOMIC_ACQUIRE);
                         if (cnt > 0u || hwBusy || compute_power_needs_poll()) {
-                            gfxActPct = smu_sample_gfx_activity_locked(*dev, nowNs, kSmuActProbeRefreshNs);
+                            const uint64_t minFreshNs =
+                                __atomic_load_n(&gIdleDpmLowProbeArmNs, __ATOMIC_ACQUIRE);
+                            gfxActPct = smu_sample_gfx_activity_locked(
+                                *dev, nowNs, rdna4pwr::kIdleDpmProbeActRefreshNs, minFreshNs);
                         }
                         act = gov.on_low_probe(nowNs, hwBusy, cnt, &nextTimerMs, &resetLowWin,
                                                gfxActPct, computeBusy);
@@ -451,7 +454,8 @@ void idle_dpm_timer_cb(OSObject *, IOTimerEventSource *sender) {
                         const uint32_t sampled =
                             __atomic_exchange_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_ACQ_REL);
                         if (gov.active() || compute_power_needs_poll()) {
-                            gfxActPct = smu_sample_gfx_activity_locked(*dev, nowNs, kSmuActAutoRefreshNs);
+                            gfxActPct = smu_sample_gfx_activity_locked(
+                                *dev, nowNs, rdna4pwr::kIdleDpmAutoActRefreshNs);
                         }
                         act = gov.on_tick(nowNs, hwBusy, sampled, gfxActPct, computeBusy);
                     }
@@ -462,6 +466,7 @@ void idle_dpm_timer_cb(OSObject *, IOTimerEventSource *sender) {
                         if (r == kIOReturnSuccess) {
                             __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
                             __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
+                            __atomic_store_n(&gIdleDpmLowProbeArmNs, 0ull, __ATOMIC_RELEASE);
                         }
                     } else if (act == rdna4pwr::IdleDpmAction::SetLow) {
                         const kern_return_t r = smu_set_power_state(*dev, SMUPowerState::Low);
@@ -469,20 +474,23 @@ void idle_dpm_timer_cb(OSObject *, IOTimerEventSource *sender) {
                         if (r == kIOReturnSuccess) {
                             __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
                             __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
+                            __atomic_store_n(&gIdleDpmLowProbeArmNs, 0ull, __ATOMIC_RELEASE);
                         }
                     } else if (resetLowWin) {
                         __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
                         __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
+                        __atomic_store_n(&gIdleDpmLowProbeArmNs, 0ull, __ATOMIC_RELEASE);
                         if (nextTimerMs == 0u && gov.active() && gov.is_low() &&
                             __atomic_load_n(&gIdleDpmLightSubmits, __ATOMIC_ACQUIRE) > 0u &&
                             __atomic_exchange_n(&gIdleDpmLowProbeArmed, 1u, __ATOMIC_ACQ_REL) == 0u) {
+                            __atomic_store_n(&gIdleDpmLowProbeArmNs, nowNs, __ATOMIC_RELEASE);
                             nextTimerMs = rdna4pwr::kIdleDpmBusyProbeMs;
                         }
                     }
 
                     const bool isLow = gov.active() && gov.is_low();
                     __atomic_store_n(&gIdleDpmInLow, isLow ? 1u : 0u, __ATOMIC_RELEASE);
-                    compute_power_tick(nowNs, gfxActPct);
+                    compute_power_tick(nowNs, gfxActPct, /*knownComputeBusy=*/computeBusy);
                     if ((gov.active() && !gov.is_low()) || compute_power_needs_poll()) {
                         if (nextTimerMs == 0u || nextTimerMs > kIdleDpmPollMs) {
                             nextTimerMs = kIdleDpmPollMs;
@@ -1053,6 +1061,7 @@ void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
         __atomic_store_n(&gIdleDpmWantBoost, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gIdleDpmLowProbeArmNs, 0ull, __ATOMIC_RELEASE);
         __atomic_store_n(&gIdleDpmInLow, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gSmuLastGfxActPct, rdna4pwr::kIdleDpmUnknownActivityPct, __ATOMIC_RELEASE);
         __atomic_store_n(&gSmuLastGfxActNs, 0ull, __ATOMIC_RELEASE);
@@ -1143,6 +1152,7 @@ void smu_idle_dpm_stop(bool unclampGfxclk) {
         gIdleDpmKcqBusyCtx = nullptr;
         __atomic_store_n(&gSmuLastGfxActPct, rdna4pwr::kIdleDpmUnknownActivityPct, __ATOMIC_RELEASE);
         __atomic_store_n(&gSmuLastGfxActNs, 0ull, __ATOMIC_RELEASE);
+        __atomic_store_n(&gIdleDpmLowProbeArmNs, 0ull, __ATOMIC_RELEASE);
     }
 }
 
@@ -1156,6 +1166,7 @@ void smu_idle_dpm_note_activity(bool canBlock, bool heavy) {
         const bool knownLowActivity = (cachedAct <= rdna4pwr::kIdleDpmLowActivityMaxPct);
         if (knownLowActivity || cnt < rdna4pwr::kIdleDpmBoostSubmits) {
             if (__atomic_exchange_n(&gIdleDpmLowProbeArmed, 1u, __ATOMIC_SEQ_CST) == 0u) {
+                __atomic_store_n(&gIdleDpmLowProbeArmNs, power_now_ns(), __ATOMIC_RELEASE);
                 smu_idle_dpm_kick_async_ms(rdna4pwr::kIdleDpmBusyProbeMs, /*overrideArmed=*/false);
             }
             return;
@@ -1193,12 +1204,14 @@ void smu_idle_dpm_note_activity(bool canBlock, bool heavy) {
             if (r == kIOReturnSuccess) {
                 __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gIdleDpmLowProbeArmNs, 0ull, __ATOMIC_RELEASE);
                 __atomic_store_n(&gIdleDpmInLow, 0u, __ATOMIC_RELEASE);
                 needRearm = true;
             }
         } else if (!gov.active() || !gov.is_low()) {
             __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gIdleDpmLowProbeArmNs, 0ull, __ATOMIC_RELEASE);
             __atomic_store_n(&gIdleDpmInLow, 0u, __ATOMIC_RELEASE);
             needRearm = gov.active();
         }

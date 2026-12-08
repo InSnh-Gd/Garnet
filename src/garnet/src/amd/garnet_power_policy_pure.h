@@ -105,6 +105,15 @@ constexpr uint32_t kIdleDpmBusyProbeMs        = 50u;  // quick probe after a lig
 constexpr uint32_t kIdleDpmWindowRemainMs     = 200u; // remaining 250 ms rate window after 50 ms probe
 constexpr uint32_t kIdleDpmLowActivityMaxPct  = 15u;  // SMU AverageGfxActivity <= 15% allows Low despite 30 FPS submits
 constexpr uint32_t kIdleDpmUnknownActivityPct = 0xFFFFu; // no fresh/verified SMU metrics sample available
+constexpr uint64_t kIdleDpmProbeActRefreshNs  = 40ULL * 1000ULL * 1000ULL;   // < 50 ms probe window so bursts never hit stale idle cache
+constexpr uint64_t kIdleDpmAutoActRefreshNs   = 500ULL * 1000ULL * 1000ULL;  // 500 ms SMU activity refresh while Auto
+constexpr uint64_t kIdleDpmActStaleNs         = 2000ULL * 1000ULL * 1000ULL; // 2 s max cached SMU activity TTL
+
+constexpr bool idle_dpm_activity_cache_fresh(uint64_t sampleTsNs, uint64_t nowNs,
+                                             uint64_t maxAgeNs, uint64_t minFreshNs = 0ULL) {
+	return sampleTsNs != 0ULL && sampleTsNs >= minFreshNs &&
+	       nowNs >= sampleTsNs && (nowNs - sampleTsNs) < maxAgeNs;
+}
 
 // Explicit compute submits always wake immediately; WindowServer GFX stays light;
 // non-WS GFX submits stay light when SMU confirms low GPU utilization (<= 15%).

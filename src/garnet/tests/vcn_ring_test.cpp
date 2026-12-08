@@ -1463,6 +1463,23 @@ static bool test_vcn_powerup_short_vblank_guard() {
                     "VRR-active pipe never unpins UCLK on restore");
     }
 
+    // 7b. Failed MMIO read (0xFFFFFFFF) of OTG_V_TOTAL_CONTROL fails closed as VRR-active and blocks unpin.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = true;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull);
+        dcn.seg2[kSeg2Otg0VTotalCtrl] = 0xFFFFFFFFu;
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.uclkPinnedByGuard() && g.probe().anyVrrActive,
+                        "0xFFFFFFFF OTG_V_TOTAL_CONTROL read fails closed as anyVrrActive=true");
+        }
+        ok &= check(dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
+                    "failed OTG_V_TOTAL_CONTROL read never unpins UCLK on restore");
+    }
+
     // 8. Sub-350 us short-vblank pipe (even if isUclkUnpinned returned true) must NOT unpin UCLK.
     {
         MockDcn dcn;

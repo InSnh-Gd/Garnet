@@ -758,6 +758,49 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
         amdgpu::compute_power_stop(/*detach=*/true);
     }
 
+    // 8. compute_power_tick(knownComputeBusy=true) preserves single-consumption compute UMQ wptr
+    //    progress across the 5 s lease boundary without double-calling gCpwKcqBusyFn.
+    {
+        struct OneShotComputeUmq {
+            bool     pendingProgress = false;
+            uint32_t calls           = 0u;
+            static bool poll(void *ctx) {
+                auto *self = static_cast<OneShotComputeUmq *>(ctx);
+                ++self->calls;
+                const bool busy = self->pendingProgress;
+                self->pendingProgress = false; // simulates anyComputeQueueBusy(true) consuming wptr
+                return busy;
+            }
+        } umq {};
+
+        amdgpu::SMUContext smuCpw {};
+        amdgpu::compute_power_init(gPmfw.dev, smuCpw, &OneShotComputeUmq::poll, &umq, rdna4cpw::Mode::Auto);
+        amdgpu::compute_power_note_kcq_submit(true);
+        const uint64_t tEnter = gPmfw.now_ns + 100000000ull;
+        amdgpu::compute_power_tick(tEnter, /*gfxActivityPct=*/0u, /*knownComputeBusy=*/false);
+        uint32_t applied = 0u;
+        s.check(amdgpu::compute_power_set_mode(gPmfw.dev, rdna4cpw::Mode::Auto, &applied) == kIOReturnSuccess &&
+                applied == (rdna4cpw::kWorkloadDefault | rdna4cpw::kWorkloadCompute),
+                "direct compute submit enters COMPUTE workload 0x21");
+
+        // Advance past the 5 s lease while a fast compute UMQ dispatch is consumed once by idle_dpm_timer_cb.
+        umq.pendingProgress = true;
+        const bool timerConsumed = OneShotComputeUmq::poll(&umq);
+        const uint32_t callsAfterTimer = umq.calls;
+        const uint64_t tAfterLease = tEnter + rdna4cpw::kLeaseNs + 500000000ull;
+        amdgpu::compute_power_tick(tAfterLease, /*gfxActivityPct=*/0u, /*knownComputeBusy=*/timerConsumed);
+        s.check(timerConsumed && umq.calls == callsAfterTimer,
+                "compute_power_tick(knownComputeBusy=true) does not double-poll gCpwKcqBusyFn");
+        // Next quiet tick within the renewed 5 s lease must still hold COMPUTE 0x21!
+        gPmfw.now_ns = tAfterLease + 1000000000ull;
+        amdgpu::compute_power_tick(gPmfw.now_ns, /*gfxActivityPct=*/0u, /*knownComputeBusy=*/false);
+        applied = 0u;
+        s.check(amdgpu::compute_power_set_mode(gPmfw.dev, rdna4cpw::Mode::Auto, &applied) == kIOReturnSuccess &&
+                applied == (rdna4cpw::kWorkloadDefault | rdna4cpw::kWorkloadCompute),
+                "compute_power_tick(knownComputeBusy=true) refreshes lease across 5 s boundary");
+        amdgpu::compute_power_stop(/*detach=*/true);
+    }
+
     amdgpu::gfx_off_set_telemetry_cb(nullptr, nullptr);
     (void)amdgpu::gfx_off_teardown(gPmfw.dev, smu2);
 }
