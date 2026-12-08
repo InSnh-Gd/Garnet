@@ -162,9 +162,17 @@ kern_return_t send_vcn_power_msg(const DeviceContext &dev, uint32_t msg, uint32_
             return true;
         };
         if (dev.smuOnline && !dev.graphicsPowerQuarantined()) {
+            guardHw.isUclkUnpinned = [](void *c) -> bool {
+                const auto *g = static_cast<const GuardCtx *>(c);
+                return smu_uclk_is_unpinned(*g->dev);
+            };
             guardHw.pinUclkTop = [](void *c) -> bool {
                 const auto *g = static_cast<const GuardCtx *>(c);
                 return smu_pin_uclk_top(*g->dev) == kIOReturnSuccess;
+            };
+            guardHw.unpinUclk = [](void *c) -> bool {
+                const auto *g = static_cast<const GuardCtx *>(c);
+                return smu_set_uclk_hard_min(*g->dev, 0u) == kIOReturnSuccess;
             };
         }
     }
@@ -172,11 +180,12 @@ kern_return_t send_vcn_power_msg(const DeviceContext &dev, uint32_t msg, uint32_
     const kern_return_t result = smu_send_msg_with_param(dev, msg, index << 16, nullptr);
     pstateGuard.restore();
     if (pstateGuard.engaged()) {
-        AMDGPU_LOG("vcn", "short-vblank guard on OTG%u (%u us < %u us): uclkPin=%u dramState=%#x->%#x %s=%#x",
+        AMDGPU_LOG("vcn", "short-vblank guard on OTG%u (%u us < %u us): uclkPin=%u uclkUnpin=%u dramState=%#x->%#x %s=%#x",
                    pstateGuard.probe().triggerPipe,
                    pstateGuard.probe().minVblankUs,
                    pstateGuard.probe().watermarkUs,
                    pstateGuard.uclkPinned() ? 1u : 0u,
+                   pstateGuard.uclkUnpinned() ? 1u : 0u,
                    pstateGuard.savedReg(),
                    pstateGuard.guardedReg(),
                    label,
@@ -444,7 +453,7 @@ void poll_user(BringupContext &ctx, uint64_t now) {
                     const uint64_t deltaNs = garnet_telem::vcn_elapsed_ns(job.submit_ns, nowNs);
                     if (deltaNs > 0ull) {
                         n1c_credit_session_gpu_time(job.sess_slot, job.sess_id, deltaNs);
-                        trace_ring_emit(RDNA4N_TRACE_EV_VCN_RETIRE, instIdx, job.sess_id, 0u, job.user_seq, deltaNs, 0ull);
+                        trace_ring_emit(RDNA4N_TRACE_EV_VCN_RETIRE, instIdx, job.sess_id, job.owner_pid, job.user_seq, deltaNs, 0ull);
                     }
                 }
             }
@@ -832,7 +841,7 @@ uint32_t submit_mask(const BringupContext &ctx) {
 kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root, uint64_t tlbSeq,
                           const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault,
                           uint32_t sessSlot, uint32_t sessId,
-                          const volatile uint32_t *hostIbWords) {
+                          const volatile uint32_t *hostIbWords, uint32_t ownerPid) {
     if (!garnet_vcn_validate_user_ib(ib.va, ib.dwords)) return kIOReturnBadArgument;
     if (hostIbWords != nullptr && !garnet_vcn_validate_rb_cmd_buf(hostIbWords, ib.dwords)) {
         return kIOReturnBadArgument;
@@ -940,6 +949,7 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
         job.vmid            = grant.vmid;
         job.sess_slot       = sessSlot;
         job.sess_id         = sessId;
+        job.owner_pid       = ownerPid;
         job.hw_seq          = instance.emitted;
         job.owner           = owner;
         job.app_key         = appKey;

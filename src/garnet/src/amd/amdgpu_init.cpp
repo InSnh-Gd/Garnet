@@ -199,28 +199,18 @@ static void apply_cg_and_gfxoff(BringupContext &ctx,
 
     bool armed = false;
     gfx_off_set_activity_hooks(&idle_dpm_hw_busy, nullptr, &gfxoff_pre_allow_cb, &ctx);
-    if (goOptIn && goSafe) {
-        (void)gfx_off_boot_init(dev, ctx.smu, goPresent, goArg, &armed);
-        ctx.gfxOffAllowed = armed;
-        if (armed) {
-            ctx.gfxOffStatus = "armed";
-        } else if (ctx.smu.gfxoff.late_disabled) {
-            ctx.gfxOffStatus = "disabled-late-allow";
-        } else {
-            ctx.gfxOffStatus = "off";
-        }
+    (void)gfx_off_boot_init(dev, ctx.smu, goPresent, goArg, &armed, /*allowArm=*/goSafe);
+    ctx.gfxOffAllowed = armed;
+    if (armed) {
+        ctx.gfxOffStatus = "armed";
+    } else if (ctx.smu.gfxoff.late_disabled) {
+        ctx.gfxOffStatus = "disabled-late-allow";
+    } else if (goPresent && goArg == 0u) {
+        ctx.gfxOffStatus = "disabled";
+    } else if (goOptIn && !goSafe) {
+        ctx.gfxOffStatus = "blocked";
     } else {
-        (void)gfx_off_boot_init(dev, ctx.smu, /*bootArgPresent=*/true, /*bootArgValue=*/0u, &armed);
-        ctx.gfxOffAllowed = false;
-        if (ctx.smu.gfxoff.late_disabled) {
-            ctx.gfxOffStatus = "disabled-late-allow";
-        } else if (goPresent && goArg == 0u) {
-            ctx.gfxOffStatus = "disabled";
-        } else if (goOptIn && !goSafe) {
-            ctx.gfxOffStatus = "blocked";
-        } else {
-            ctx.gfxOffStatus = "off";
-        }
+        ctx.gfxOffStatus = "off";
     }
 }
 
@@ -490,7 +480,10 @@ kern_return_t bringup_to(BringupContext &ctx, BringupStage target) {
         apply_cg_and_gfxoff(ctx, plan);
         if (!dev.graphicsPowerQuarantined()) {
             if (plan.forceLowClamp) {
-                (void)smu_set_power_state(dev, SMUPowerState::Low);
+                const kern_return_t lowKr = smu_set_power_state(dev, SMUPowerState::Low);
+                if (lowKr != kIOReturnSuccess) {
+                    INIT_LOG("power: smu_set_power_state(Low) failed (%#x)", lowKr);
+                }
                 if (ladderOk) {
                     smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/false, /*idleClamp=*/true,
                                        &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
@@ -878,7 +871,10 @@ kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool s
         apply_cg_and_gfxoff(ctx, plan);
         if (!dev.graphicsPowerQuarantined()) {
             if (plan.forceLowClamp) {
-                (void)smu_set_power_state(dev, SMUPowerState::Low);
+                const kern_return_t lowKr = smu_set_power_state(dev, SMUPowerState::Low);
+                if (lowKr != kIOReturnSuccess) {
+                    INIT_LOG("hw_resume: smu_set_power_state(Low) failed (%#x)", lowKr);
+                }
                 smu_idle_dpm_start(dev, ctx.smu, /*dpmEnabled=*/false, /*idleClamp=*/true,
                                    &idle_dpm_hw_busy, nullptr, &idle_dpm_kcq_busy, nullptr);
             } else if (plan.startIdleDpm) {

@@ -718,6 +718,46 @@ void test_gfxoff_breaker_and_scoped_guard(Suite &s) {
             std::strcmp(snap.disabledReason, "disallow-fault") == 0,
             "telemetry snapshot reports disallow-fault reason");
 
+    // 6. Boot-arg disabledReason distinction in production gfx_off_boot_init:
+    //    absent -> "opt-in-off", explicit =0 -> "kill-switch", =1 with allowArm=false -> "blocked".
+    {
+        amdgpu::SMUContext smuAbsent {};
+        bool armOut = true;
+        s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuAbsent, false, 0u, &armOut, true) == kIOReturnSuccess &&
+                !armOut && amdgpu::gfx_off_telemetry_snapshot(smuAbsent, &snap) &&
+                std::strcmp(snap.disabledReason, "opt-in-off") == 0,
+                "gfx_off_boot_init with absent boot-arg reports opt-in-off (not kill-switch)");
+
+        amdgpu::SMUContext smuKill {};
+        armOut = true;
+        s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuKill, true, 0u, &armOut, true) == kIOReturnSuccess &&
+                !armOut && amdgpu::gfx_off_telemetry_snapshot(smuKill, &snap) &&
+                std::strcmp(snap.disabledReason, "kill-switch") == 0,
+                "gfx_off_boot_init with garnet-gfxoff=0 reports kill-switch");
+
+        amdgpu::SMUContext smuBlocked {};
+        armOut = true;
+        s.check(amdgpu::gfx_off_boot_init(gPmfw.dev, smuBlocked, true, 1u, &armOut, /*allowArm=*/false) == kIOReturnSuccess &&
+                !armOut && amdgpu::gfx_off_telemetry_snapshot(smuBlocked, &snap) &&
+                std::strcmp(snap.disabledReason, "blocked") == 0,
+                "gfx_off_boot_init with garnet-gfxoff=1 and allowArm=false stays disarmed and reports blocked");
+    }
+
+    // 7. compute_power_init with Mode::ForceOff (garnet-idle-clamp=1) stays off even on KCQ submit.
+    {
+        amdgpu::SMUContext smuCpw {};
+        amdgpu::compute_power_init(gPmfw.dev, smuCpw, nullptr, nullptr, rdna4cpw::Mode::ForceOff);
+        amdgpu::compute_power_note_kcq_submit(true);
+        s.check(!amdgpu::compute_power_needs_immediate_tick() && !amdgpu::compute_power_needs_poll(),
+                "compute_power_init(ForceOff) ignores KCQ submit wake requests under idle-clamp");
+        amdgpu::compute_power_tick(gPmfw.now_ns + 1000000000ull);
+        uint32_t applied = 0u;
+        s.check(amdgpu::compute_power_set_mode(gPmfw.dev, rdna4cpw::Mode::ForceOff, &applied) == kIOReturnSuccess &&
+                applied == rdna4cpw::kWorkloadDefault,
+                "compute_power_init(ForceOff) stays on default workload 0x01 without entering COMPUTE");
+        amdgpu::compute_power_stop(/*detach=*/true);
+    }
+
     amdgpu::gfx_off_set_telemetry_cb(nullptr, nullptr);
     (void)amdgpu::gfx_off_teardown(gPmfw.dev, smu2);
 }

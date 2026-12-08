@@ -10,14 +10,20 @@ constexpr uint32_t kWorkloadCompute     = 0x20u;     // WORKLOAD_PPLIB_COMPUTE_B
 constexpr uint32_t kDsGfxclkMask        = 1u << 10;  // FEATURE_DS_GFXCLK_BIT
 constexpr uint64_t kLeaseNs             = 5000000000ull; // 5 s lease avoids thrashing across brief pauses
 constexpr uint64_t kGfxWindowNs         = 200000000ull;  // ~250 ms poll window with timer jitter margin
-constexpr uint32_t kGfxSustainedSubmits = 6u;            // >= 6 app-GFX submits / window (~24 Hz)
-constexpr uint32_t kGfxEnterWindows     = 3u;            // 3 consecutive sustained windows (~750 ms)
+constexpr uint32_t kGfxSustainedSubmits      = 6u;      // fallback threshold when SMU activity is unknown
+constexpr uint32_t kGfxEnterWindows          = 3u;      // 3 consecutive sustained windows (~750 ms)
+constexpr uint32_t kGfxComputeMinActivityPct = 60u;     // sustained SMU AverageGfxActivity >= 60% for GFX-ring COMPUTE
+constexpr uint32_t kGfxActivityUnknownPct    = 0xFFFFu; // no fresh/verified SMU metrics sample available
 
 enum class Mode : uint32_t {
 	Auto     = 0u,
 	ForceOn  = 1u,
 	ForceOff = 2u,
 };
+
+constexpr Mode initial_mode(bool idleClamp) {
+	return idleClamp ? Mode::ForceOff : Mode::Auto;
+}
 
 enum class DsState : uint32_t {
 	Unsupported = 0u,
@@ -51,10 +57,13 @@ constexpr bool gfx_pending(const State &s) {
 	return s.gfxWinStartNs != 0ull || s.gfxStreak != 0u;
 }
 
-// Gate non-WindowServer GFX submits so sporadic UI/resize bursts stay on DEFAULT workload
-// while sustained 3D workloads (>= 24 Hz or ring-busy for 3 consecutive windows) enter COMPUTE.
+// Gate non-WindowServer GFX submits so sporadic UI/resize bursts and low-utilization
+// 30 FPS desktop apps stay on DEFAULT workload with DS_GFXCLK enabled, while sustained
+// heavy GFX workloads (SMU AverageGfxActivity >= 60% for 3 consecutive windows, or
+// submit-rate fallback when SMU metrics are unavailable) enter COMPUTE.
 inline void observe_gfx(State &s, uint64_t nowNs, uint64_t firstGfxNs,
-                        uint32_t newGfxSubmits, bool ringBusy) {
+                        uint32_t newGfxSubmits, bool ringBusy,
+                        uint32_t gfxActivityPct = kGfxActivityUnknownPct) {
 	if (newGfxSubmits > 0u) {
 		if (s.gfxWinStartNs == 0ull) {
 			s.gfxWinStartNs = (firstGfxNs != 0ull && firstGfxNs <= nowNs) ? firstGfxNs : nowNs;
@@ -75,7 +84,11 @@ inline void observe_gfx(State &s, uint64_t nowNs, uint64_t firstGfxNs,
 	if (nowNs < s.gfxWinStartNs || (nowNs - s.gfxWinStartNs) < kGfxWindowNs) {
 		return;
 	}
-	const bool sustained = (s.gfxWinSubmits >= kGfxSustainedSubmits) || s.gfxWinBusy;
+	const bool activityKnown = (gfxActivityPct <= 100u);
+	const bool sustained = activityKnown
+	    ? (gfxActivityPct >= kGfxComputeMinActivityPct &&
+	       (s.gfxWinSubmits > 0u || s.gfxWinBusy || s.gfxStreak > 0u))
+	    : ((s.gfxWinSubmits >= kGfxSustainedSubmits) || s.gfxWinBusy);
 	if (sustained) {
 		if (s.gfxStreak < kGfxEnterWindows) ++s.gfxStreak;
 		if (s.gfxStreak >= kGfxEnterWindows || s.active) {

@@ -8,6 +8,7 @@
 
 #include "garnet_submit_internal.hpp"
 #include "garnet_trace_ring.hpp"
+#include "garnet_trace_ring_pure.h"
 #include "mes_kern_gfx.hpp"
 #include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
@@ -193,7 +194,8 @@ bool n1c_rings_busy() {
 
 bool n1c_kcq_busy() {
     if (!gCtx) return false;
-    return __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE) > kcq_seq_read();
+    return (__atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE) > kcq_seq_read()) ||
+           gMesUmq.anyComputeQueueBusy();
 }
 
 // ---- Low-level GFX ring write & submit -------------------------------------
@@ -334,7 +336,8 @@ IOReturn ring_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, c
     n1c_note_session_submit(s->slot, s->id, nowAbs);
     s->lastGfxSeq = nextSeq;
     n1c_session_seqno_publish_locked(s);
-    trace_ring_emit(RDNA4N_TRACE_EV_GFX_SUBMIT, 0u, s->id, 0u, nextSeq, vmid, nIbs);
+    trace_ring_emit(RDNA4N_TRACE_EV_GFX_SUBMIT, 0u, s->id,
+                    trace_ring::trace_pid_of(s->ownerPid), nextSeq, vmid, nIbs);
     *outSeq = nextSeq;
     return kIOReturnSuccess;
 }
@@ -376,6 +379,8 @@ IOReturn ring_submit_kernel(uint32_t vmid, uint64_t ibVa, uint32_t ibBytes, uint
         ScopedLock vl(gVmidLock);
         gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainGfx, nextSeq);
     }
+    trace_ring_emit(RDNA4N_TRACE_EV_GFX_SUBMIT, 0u, 0u, 0u, nextSeq, vmid, 1ull,
+                    trace_ring::kTraceFlagGfxKernClear);
     *outSeq = nextSeq;
     return kIOReturnSuccess;
 }
@@ -658,7 +663,8 @@ IOReturn submit_video(Session &session, const void *input, uint32_t ibCount, uin
     uint64_t vcnSeq = 0ull;
     const kern_return_t vkr = vcn5::submit_user(
         *gCtx, reinterpret_cast<uintptr_t>(&session), session.appKey, session.rootPa, session.tlbSeq,
-        uib, usage, session.vcnInstMask, vcnSeq, session.vcnFaultSeq, session.slot, session.id, nullptr);
+        uib, usage, session.vcnInstMask, vcnSeq, session.vcnFaultSeq, session.slot, session.id, nullptr,
+        trace_ring::trace_pid_of(session.ownerPid));
     if (vkr == kIOReturnSuccess) {
         __atomic_store_n(&session.emittedVcn, vcnSeq, __ATOMIC_RELEASE);
         session.lastVcnSeq = seq_with_vcn(vcnSeq);
@@ -719,7 +725,9 @@ IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint
                                   : nullptr;
         peek != nullptr && __atomic_load_n(&peek->open, __ATOMIC_ACQUIRE)) {
         const bool wsPeek = __atomic_load_n(&peek->ws, __ATOMIC_ACQUIRE);
-        smu_idle_dpm_note_activity(/*canBlock=*/false, rdna4pwr::idle_dpm_submit_heavy(v.ipType, wsPeek));
+        const uint32_t gfxActPct = smu_idle_dpm_cached_gfx_activity_pct();
+        smu_idle_dpm_note_activity(/*canBlock=*/false,
+                                   rdna4pwr::idle_dpm_submit_heavy(v.ipType, wsPeek, gfxActPct));
     }
 
     Session *s = session_acquire(ref);
@@ -856,7 +864,9 @@ kern_return_t n1c_dispatch_timeline_hw_job(void *,
                                   : nullptr;
         peek != nullptr && __atomic_load_n(&peek->open, __ATOMIC_ACQUIRE)) {
         const bool wsPeek = __atomic_load_n(&peek->ws, __ATOMIC_ACQUIRE);
-        smu_idle_dpm_note_activity(/*canBlock=*/false, rdna4pwr::idle_dpm_submit_heavy(batchIp, wsPeek));
+        const uint32_t gfxActPct = smu_idle_dpm_cached_gfx_activity_pct();
+        smu_idle_dpm_note_activity(/*canBlock=*/false,
+                                   rdna4pwr::idle_dpm_submit_heavy(batchIp, wsPeek, gfxActPct));
     }
     Session *s = session_acquire(ref);
     if (!s) return kIOReturnNotOpen;

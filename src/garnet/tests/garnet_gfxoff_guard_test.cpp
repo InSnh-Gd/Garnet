@@ -35,6 +35,31 @@ static void test_boot_policy() {
     check(gfxoff_kill_switch_active(true, 0u), "garnet-gfxoff=0 activates kill-switch");
     check(!gfxoff_kill_switch_active(false, 0u), "absent boot-arg does not set kill-switch");
 
+    // disabled_reason() distinguishes absent opt-in ("opt-in-off") from explicit
+    // garnet-gfxoff=0 ("kill-switch") and opted-in-but-not-armed ("blocked").
+    {
+        GuardState gAbsent;
+        gAbsent.configure(false, 0u, true);
+        check(!gAbsent.kill_switch && gAbsent.opt_in_off &&
+              std::string(gAbsent.disabled_reason()) == "opt-in-off",
+              "absent garnet-gfxoff reports opt-in-off rather than kill-switch");
+
+        GuardState gKill;
+        gKill.configure(true, 0u, true);
+        check(gKill.kill_switch && !gKill.opt_in_off &&
+              std::string(gKill.disabled_reason()) == "kill-switch",
+              "explicit garnet-gfxoff=0 reports kill-switch");
+
+        GuardState gBlocked;
+        gBlocked.configure(true, 1u, true);
+        check(!gBlocked.kill_switch && !gBlocked.opt_in_off && !gBlocked.hw_enabled &&
+              std::string(gBlocked.disabled_reason()) == "blocked",
+              "garnet-gfxoff=1 before arming reports blocked");
+        check(gBlocked.arm_while_awake() &&
+              std::string(gBlocked.disabled_reason()) == "none",
+              "garnet-gfxoff=1 after arming reports none");
+    }
+
     check(sdma_use_bar2_doorbell_only(true, 0x1000ull, 0x2000ull),
           "SDMA7 uses BAR2-only doorbell when aperture covers [offs, offs+8)");
     check(!sdma_use_bar2_doorbell_only(false, 0x1000ull, 0x2000ull),

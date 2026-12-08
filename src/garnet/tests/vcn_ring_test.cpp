@@ -1239,7 +1239,10 @@ static bool test_vcn_powerup_short_vblank_guard() {
         std::unordered_map<uint32_t, uint32_t> seg2;
         std::vector<std::string> events;
         uint32_t pinCalls = 0u;
+        uint32_t unpinCalls = 0u;
         bool pinOk = true;
+        bool uclkUnpinned = false;
+        bool unpinOk = true;
 
         void setOtgDto(uint32_t pipe, bool enabled, uint32_t hTotal, uint32_t vActive,
                        uint32_t vTotal, uint64_t pixClkHz, uint32_t refClkHz = 720000000u) {
@@ -1289,7 +1292,18 @@ static bool test_vcn_powerup_short_vblank_guard() {
                 auto *d = static_cast<MockDcn *>(c);
                 ++d->pinCalls;
                 d->events.push_back("pin");
+                if (d->pinOk) d->uclkUnpinned = false;
                 return d->pinOk;
+            };
+            h.isUclkUnpinned = [](void *c) -> bool {
+                return static_cast<MockDcn *>(c)->uclkUnpinned;
+            };
+            h.unpinUclk = [](void *c) -> bool {
+                auto *d = static_cast<MockDcn *>(c);
+                ++d->unpinCalls;
+                d->events.push_back("unpin");
+                if (d->unpinOk) d->uclkUnpinned = true;
+                return d->unpinOk;
             };
             return h;
         }
@@ -1398,6 +1412,103 @@ static bool test_vcn_powerup_short_vblank_guard() {
         }
         ok &= check(dcn.events.size() == 1u && dcn.events[0] == "pin",
                     "destructor after explicit restore() does not emit any register write");
+    }
+
+    // 6. UCLK unpin leak fix: single non-VRR 350..407 us pipe (e.g. 405 us < 450 us HW WM)
+    //    that was unpinned before VCN power-up -> restores DRAM_STATE_CNTL FIRST, then unpins UCLK.
+    {
+        MockDcn dcn;
+        constexpr uint32_t kOrigReg = 0x00000013u;
+        dcn.uclkUnpinned = true;
+        dcn.seg2[kSeg2DramStateCntl] = kOrigReg;
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull); // vblank = 405 us (>= 350 us, < 450 us)
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.uclkPinned() && g.uclkPinnedByGuard() && !dcn.uclkUnpinned &&
+                        !g.probe().anyVrrActive && g.probe().minVblankUs >= rdna4pwr::kUclkUnpinMinVblankUs,
+                        "350..407 us single non-VRR pipe records uclkPinnedByGuard=true");
+            dcn.events.push_back("vcn_msg");
+            g.restore();
+            ok &= check(g.uclkUnpinAttempted() && g.uclkUnpinned() && dcn.uclkUnpinned &&
+                        dcn.unpinCalls == 1u,
+                        "restore() unpins UCLK when guard pinned it on single non-VRR >= 350 us pipe");
+            // Explicit second restore() and destructor must be idempotent.
+            g.restore();
+        }
+        ok &= check(dcn.unpinCalls == 1u &&
+                    dcn.events.size() == 5u &&
+                    dcn.events[0] == "pin" &&
+                    dcn.events[1] == "wr:00000033" &&
+                    dcn.events[2] == "vcn_msg" &&
+                    dcn.events[3] == "wr:00000013" &&
+                    dcn.events[4] == "unpin",
+                    "restore() restores DRAM_STATE_CNTL before unpinning UCLK and is idempotent");
+    }
+
+    // 7. VRR active on a 350..407 us pipe must NOT unpin UCLK on restore.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = true;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull);
+        dcn.seg2[kSeg2Otg0VTotalCtrl] = kOtgVrrActiveMask;
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.uclkPinnedByGuard() && g.probe().anyVrrActive,
+                        "VRR OTG_V_TOTAL_CONTROL sets probe.anyVrrActive");
+        }
+        ok &= check(dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
+                    "VRR-active pipe never unpins UCLK on restore");
+    }
+
+    // 8. Sub-350 us short-vblank pipe (even if isUclkUnpinned returned true) must NOT unpin UCLK.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = true;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
+        dcn.setOtgDto(0u, true, 2640u, 1440u, 1500u, 950000000ull); // ~166 us < 350 us
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.probe().minVblankUs < rdna4pwr::kUclkUnpinMinVblankUs,
+                        "sub-350 us pipe engages guard");
+        }
+        ok &= check(dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
+                    "sub-350 us pipe never unpins UCLK on restore");
+    }
+
+    // 9. Multi-pipe active displays (even with >= 350 us vblank) must NOT unpin UCLK on restore.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = true;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull);
+        dcn.setOtgDto(1u, true, 3920u, 2160u, 2222u, 600000000ull);
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.probe().activePipeMask == 0x3u,
+                        "multi-pipe 405 us display engages guard");
+        }
+        ok &= check(dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
+                    "multi-pipe display never unpins UCLK on restore");
+    }
+
+    // 10. Pipe where UCLK was already pinned before guard entry must NOT unpin UCLK on restore.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = false;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull);
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.uclkPinned() && !g.uclkPinnedByGuard(),
+                        "already-pinned UCLK sets uclkPinnedByGuard=false");
+        }
+        ok &= check(dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
+                    "already-pinned UCLK is never unpinned on restore");
     }
 
     return ok;

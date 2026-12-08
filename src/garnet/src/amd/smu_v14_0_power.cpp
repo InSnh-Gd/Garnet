@@ -307,10 +307,12 @@ void gfxoff_destroy_timer() {}
 #endif
 
 // ---- Activity-driven GFXCLK Idle-DPM governor state ----
-DeviceContext *gIdleDpmDev     = nullptr;
-SMUContext    *gIdleDpmSmu     = nullptr;
-IdleDpmBusyFn  gIdleDpmBusyFn  = nullptr;
-void          *gIdleDpmBusyCtx = nullptr;
+DeviceContext *gIdleDpmDev       = nullptr;
+SMUContext    *gIdleDpmSmu       = nullptr;
+IdleDpmBusyFn  gIdleDpmBusyFn    = nullptr;
+void          *gIdleDpmBusyCtx   = nullptr;
+IdleDpmBusyFn  gIdleDpmKcqBusyFn = nullptr;
+void          *gIdleDpmKcqBusyCtx = nullptr;
 
 volatile uint32_t gIdleDpmInLow         = 0u;
 volatile uint32_t gIdleDpmWantBoost     = 0u;
@@ -320,8 +322,45 @@ volatile uint32_t gIdleDpmTimerArmed    = 0u;
 volatile uint32_t gIdleDpmInCb          = 0u;
 volatile uint32_t gIdleDpmStopping      = 1u;
 volatile uint64_t gIdleDpmLastActNs     = 0ull;
+volatile uint32_t gSmuLastGfxActPct     = rdna4pwr::kIdleDpmUnknownActivityPct;
+volatile uint64_t gSmuLastGfxActNs      = 0ull;
 
 constexpr uint32_t kIdleDpmPollMs = 250u;
+constexpr uint64_t kSmuActStaleNs = 2000ull * 1000000ull;
+
+void smu_cache_gfx_activity(uint32_t pct, uint64_t nowNs) {
+    if (pct > 100u) return;
+    __atomic_store_n(&gSmuLastGfxActPct, pct, __ATOMIC_RELAXED);
+    __atomic_store_n(&gSmuLastGfxActNs, nowNs, __ATOMIC_RELEASE);
+}
+
+uint32_t smu_cached_gfx_activity_at(uint64_t nowNs) {
+    const uint64_t ts = __atomic_load_n(&gSmuLastGfxActNs, __ATOMIC_ACQUIRE);
+    if (ts == 0ull || nowNs < ts || (nowNs - ts) > kSmuActStaleNs) {
+        return rdna4pwr::kIdleDpmUnknownActivityPct;
+    }
+    const uint32_t pct = __atomic_load_n(&gSmuLastGfxActPct, __ATOMIC_RELAXED);
+    return (pct <= 100u) ? pct : rdna4pwr::kIdleDpmUnknownActivityPct;
+}
+
+#ifdef KERNEL
+constexpr uint64_t kSmuActAutoRefreshNs  = 500ull * 1000000ull;
+constexpr uint64_t kSmuActProbeRefreshNs = 200ull * 1000000ull;
+
+uint32_t smu_sample_gfx_activity_locked(const DeviceContext &dev, uint64_t nowNs, uint64_t maxAgeNs) {
+    const uint64_t ts = __atomic_load_n(&gSmuLastGfxActNs, __ATOMIC_ACQUIRE);
+    if (ts != 0ull && nowNs >= ts && (nowNs - ts) < maxAgeNs) {
+        const uint32_t pct = __atomic_load_n(&gSmuLastGfxActPct, __ATOMIC_RELAXED);
+        if (pct <= 100u) return pct;
+    }
+    SmuMetricsResult res {};
+    if (smu_read_metrics(dev, &res) == kIOReturnSuccess &&
+        res.layout_verified && res.values_plausible) {
+        return res.metrics.AverageGfxActivity;
+    }
+    return smu_cached_gfx_activity_at(nowNs);
+}
+#endif
 
 #ifdef KERNEL
 IOLock *volatile    gIdleDpmCtlLock  = nullptr;
@@ -372,7 +411,8 @@ void idle_dpm_timer_cb(OSObject *, IOTimerEventSource *sender) {
     __atomic_store_n(&gIdleDpmInCb, 1u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gIdleDpmTimerArmed, 1u, __ATOMIC_SEQ_CST);
 
-    const bool hwBusy = (gIdleDpmBusyFn != nullptr) && gIdleDpmBusyFn(gIdleDpmBusyCtx);
+    const bool computeBusy = (gIdleDpmKcqBusyFn != nullptr) && gIdleDpmKcqBusyFn(gIdleDpmKcqBusyCtx);
+    const bool hwBusy      = computeBusy || ((gIdleDpmBusyFn != nullptr) && gIdleDpmBusyFn(gIdleDpmBusyCtx));
     uint32_t nextTimerMs = 0u;
     bool activeGate = false;
     {
@@ -393,6 +433,7 @@ void idle_dpm_timer_cb(OSObject *, IOTimerEventSource *sender) {
                     const bool wantBoost =
                         (__atomic_exchange_n(&gIdleDpmWantBoost, 0u, __ATOMIC_ACQ_REL) != 0u);
                     const uint64_t nowNs = power_now_ns();
+                    uint32_t gfxActPct = smu_cached_gfx_activity_at(nowNs);
                     rdna4pwr::IdleDpmAction act = rdna4pwr::IdleDpmAction::None;
                     bool resetLowWin = false;
 
@@ -401,11 +442,18 @@ void idle_dpm_timer_cb(OSObject *, IOTimerEventSource *sender) {
                         resetLowWin = true;
                     } else if (gov.is_low()) {
                         const uint32_t cnt = __atomic_load_n(&gIdleDpmLightSubmits, __ATOMIC_ACQUIRE);
-                        act = gov.on_low_probe(nowNs, hwBusy, cnt, &nextTimerMs, &resetLowWin);
+                        if (cnt > 0u || hwBusy || compute_power_needs_poll()) {
+                            gfxActPct = smu_sample_gfx_activity_locked(*dev, nowNs, kSmuActProbeRefreshNs);
+                        }
+                        act = gov.on_low_probe(nowNs, hwBusy, cnt, &nextTimerMs, &resetLowWin,
+                                               gfxActPct, computeBusy);
                     } else {
                         const uint32_t sampled =
                             __atomic_exchange_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_ACQ_REL);
-                        act = gov.on_tick(nowNs, hwBusy, sampled);
+                        if (gov.active() || compute_power_needs_poll()) {
+                            gfxActPct = smu_sample_gfx_activity_locked(*dev, nowNs, kSmuActAutoRefreshNs);
+                        }
+                        act = gov.on_tick(nowNs, hwBusy, sampled, gfxActPct, computeBusy);
                     }
 
                     if (act == rdna4pwr::IdleDpmAction::SetAuto) {
@@ -434,7 +482,7 @@ void idle_dpm_timer_cb(OSObject *, IOTimerEventSource *sender) {
 
                     const bool isLow = gov.active() && gov.is_low();
                     __atomic_store_n(&gIdleDpmInLow, isLow ? 1u : 0u, __ATOMIC_RELEASE);
-                    compute_power_tick(nowNs);
+                    compute_power_tick(nowNs, gfxActPct);
                     if ((gov.active() && !gov.is_low()) || compute_power_needs_poll()) {
                         if (nextTimerMs == 0u || nextTimerMs > kIdleDpmPollMs) {
                             nextTimerMs = kIdleDpmPollMs;
@@ -633,6 +681,9 @@ kern_return_t smu_read_metrics(const DeviceContext &dev, SmuMetricsResult *out) 
         memcpy(&out->metrics, cpu, sizeof(SmuMetrics));
     }
     out->values_plausible = smu_metrics_plausible(out->metrics);
+    if (out->layout_verified && out->values_plausible) {
+        smu_cache_gfx_activity(out->metrics.AverageGfxActivity, power_now_ns());
+    }
     return kIOReturnSuccess;
 }
 
@@ -651,11 +702,11 @@ void smu_log_metrics(const SmuMetricsResult &res) {
 
 kern_return_t gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
                                 bool bootArgPresent, uint32_t bootArgValue,
-                                bool *outArmed) {
+                                bool *outArmed, bool allowArm) {
     if (outArmed) *outArmed = false;
 
     const bool optIn = rdna4gfxoff::gfxoff_hw_opt_in(bootArgPresent, bootArgValue);
-    if (optIn) {
+    if (optIn && allowArm) {
         gfxoff_setup_timer();
     }
 
@@ -683,7 +734,7 @@ kern_return_t gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
         gGfxOffDev = &dev;
         gGfxOffSmu = &smu;
 
-        if (optIn && !smu.gfxoff.late_disabled) {
+        if (optIn && allowArm && !smu.gfxoff.late_disabled) {
             armed = smu.gfxoff.arm_while_awake();
             if (armed && dev.smuOnline) {
                 smu.gfxoff.pending_allow  = true;
@@ -992,17 +1043,21 @@ void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
         SmuSeq seq;
         if (!seq.held) return;
         smu.idleDpm.init(dpmEnabled, idleClamp, nowNs);
-        gIdleDpmDev     = &dev;
-        gIdleDpmSmu     = &smu;
-        gIdleDpmBusyFn  = hwBusyFn;
-        gIdleDpmBusyCtx = hwBusyCtx;
+        gIdleDpmDev       = &dev;
+        gIdleDpmSmu       = &smu;
+        gIdleDpmBusyFn    = hwBusyFn;
+        gIdleDpmBusyCtx   = hwBusyCtx;
+        gIdleDpmKcqBusyFn = kcqBusyFn;
+        gIdleDpmKcqBusyCtx = kcqBusyCtx;
         __atomic_store_n(&gIdleDpmLastActNs, nowNs, __ATOMIC_RELEASE);
         __atomic_store_n(&gIdleDpmWantBoost, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gIdleDpmLightSubmits, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gIdleDpmLowProbeArmed, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gIdleDpmInLow, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSmuLastGfxActPct, rdna4pwr::kIdleDpmUnknownActivityPct, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSmuLastGfxActNs, 0ull, __ATOMIC_RELEASE);
     }
-    compute_power_init(dev, smu, kcqBusyFn, kcqBusyCtx);
+    compute_power_init(dev, smu, kcqBusyFn, kcqBusyCtx, rdna4cpw::initial_mode(idleClamp));
     const bool idleActive = smu.idleDpm.active();
 
 #ifdef KERNEL
@@ -1080,10 +1135,14 @@ void smu_idle_dpm_stop(bool unclampGfxclk) {
             gIdleDpmSmu->idleDpm.currentState    = rdna4pwr::IdleDpmGovernor::kStateAuto;
             gIdleDpmSmu->idleDpm.lowProbePending = false;
         }
-        gIdleDpmDev     = nullptr;
-        gIdleDpmSmu     = nullptr;
-        gIdleDpmBusyFn  = nullptr;
-        gIdleDpmBusyCtx = nullptr;
+        gIdleDpmDev       = nullptr;
+        gIdleDpmSmu       = nullptr;
+        gIdleDpmBusyFn    = nullptr;
+        gIdleDpmBusyCtx   = nullptr;
+        gIdleDpmKcqBusyFn = nullptr;
+        gIdleDpmKcqBusyCtx = nullptr;
+        __atomic_store_n(&gSmuLastGfxActPct, rdna4pwr::kIdleDpmUnknownActivityPct, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSmuLastGfxActNs, 0ull, __ATOMIC_RELEASE);
     }
 }
 
@@ -1093,7 +1152,9 @@ void smu_idle_dpm_note_activity(bool canBlock, bool heavy) {
     if (!heavy) {
         const uint32_t cnt = __atomic_add_fetch(&gIdleDpmLightSubmits, 1u, __ATOMIC_ACQ_REL);
         if (__atomic_load_n(&gIdleDpmInLow, __ATOMIC_ACQUIRE) == 0u) return;
-        if (cnt < rdna4pwr::kIdleDpmBoostSubmits) {
+        const uint32_t cachedAct = smu_idle_dpm_cached_gfx_activity_pct();
+        const bool knownLowActivity = (cachedAct <= rdna4pwr::kIdleDpmLowActivityMaxPct);
+        if (knownLowActivity || cnt < rdna4pwr::kIdleDpmBoostSubmits) {
             if (__atomic_exchange_n(&gIdleDpmLowProbeArmed, 1u, __ATOMIC_SEQ_CST) == 0u) {
                 smu_idle_dpm_kick_async_ms(rdna4pwr::kIdleDpmBusyProbeMs, /*overrideArmed=*/false);
             }
@@ -1147,6 +1208,10 @@ void smu_idle_dpm_note_activity(bool canBlock, bool heavy) {
 
 bool smu_idle_dpm_is_low() {
     return __atomic_load_n(&gIdleDpmInLow, __ATOMIC_ACQUIRE) != 0u;
+}
+
+uint32_t smu_idle_dpm_cached_gfx_activity_pct() {
+    return smu_cached_gfx_activity_at(power_now_ns());
 }
 
 void smu_idle_dpm_kick_async(bool immediate) {

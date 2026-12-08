@@ -1330,6 +1330,30 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     check(!mgr.anyQueueBusy(),
           "anyQueueBusy returns false after wrap boundary settles (does not stick busy)");
 
+    // Verify anyComputeQueueBusy() tracks COMPUTE UMQs independently of anyQueueBusy() and ignores GFX UMQs.
+    check(mgr.anyComputeQueueBusy(),
+          "anyComputeQueueBusy still sees prior Compute UMQ progress after anyQueueBusy consumed its watermark");
+    check(!mgr.anyComputeQueueBusy(),
+          "anyComputeQueueBusy returns false once Compute UMQ is idle and observed");
+    wptr0a = 16384ull + 64ull; // Unconsumed GFX UMQ dwords + advancing GFX wptr
+    check(!mgr.anyComputeQueueBusy(),
+          "anyComputeQueueBusy ignores busy GFX UMQ (rptr=0, wptr=+64)");
+    check(mgr.anyQueueBusy(),
+          "anyQueueBusy still observes busy GFX UMQ");
+    rptr0a = 64u;
+    check(!mgr.anyQueueBusy(),
+          "GFX UMQ settles after rptr catches up");
+    wptr0b = 64ull;
+    rptr0b = 64u;
+    check(mgr.anyQueueBusy(),
+          "anyQueueBusy observes completed Compute UMQ burst");
+    check(mgr.anyComputeQueueBusy(/*consumeProgress=*/false),
+          "anyComputeQueueBusy(false) peeks Compute UMQ progress independently of anyQueueBusy");
+    check(mgr.anyComputeQueueBusy(/*consumeProgress=*/true),
+          "anyComputeQueueBusy(true) consumes Compute UMQ progress");
+    check(!mgr.anyComputeQueueBusy(),
+          "anyComputeQueueBusy settles to false once Compute UMQ stops advancing");
+
     // Session 1 (slot 1) creates a Compute UMQ -> gets exclusive Page 2 (0x2000, offset 0, dword 0x800),
     // distinct process_context_addr from Session 0!
     {

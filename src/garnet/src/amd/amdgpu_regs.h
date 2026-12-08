@@ -54,6 +54,7 @@ struct DeviceContext {
     bool                 psoCAlive     { false };
     bool                 smuOnline     { false };
     mutable bool         smuMessagePending { false };
+    mutable bool         smuUclkUnpinned   { false };
     uint32_t             smuDriverIfVersion { 0 };
     bool                 gmcReady      { false };
     bool                 doorbell_works { false };

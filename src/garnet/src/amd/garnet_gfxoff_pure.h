@@ -52,6 +52,7 @@ enum class Action : uint8_t {
 struct GuardState {
     bool     hw_enabled         { false }; // opt-in with a working guard and idle timer
     bool     kill_switch        { false }; // true when garnet-gfxoff=0 explicitly specified
+    bool     opt_in_off         { false }; // true when garnet-gfxoff absent or non-1 (default OFF)
     bool     hw_disallowed      { true };  // false also covers an unknown result from AllowGfxOff
     bool     faulted            { false }; // sticky fail-safe latch on DisallowGfxOff / SMU-not-ready failure
     bool     late_disabled      { false }; // sticky boot-lifetime latch after kGfxOffLateMax slow AllowGfxOff replies
@@ -70,6 +71,7 @@ struct GuardState {
 
     void configure(bool bootArgPresent, uint32_t bootArgValue, bool hysteresis = true) {
         kill_switch        = gfxoff_kill_switch_active(bootArgPresent, bootArgValue);
+        opt_in_off         = !kill_switch && !gfxoff_hw_opt_in(bootArgPresent, bootArgValue);
         hw_enabled         = false;
         hw_disallowed      = true;
         faulted            = false;
@@ -92,6 +94,8 @@ struct GuardState {
         if (late_disabled) return "late-allow-breaker";
         if (faulted)       return "disallow-fault";
         if (kill_switch)   return "kill-switch";
+        if (opt_in_off)    return "opt-in-off";
+        if (!hw_enabled)   return "blocked";
         return "none";
     }
 

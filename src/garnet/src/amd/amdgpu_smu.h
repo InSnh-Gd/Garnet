@@ -301,6 +301,9 @@ kern_return_t smu_teardown_unclamp_gfxclk(const DeviceContext &dev, SMUContext &
 
 kern_return_t smu_set_uclk_hard_min(const DeviceContext &dev, uint32_t mhz);
 kern_return_t smu_pin_uclk_top(const DeviceContext &dev, uint32_t *outMhz = nullptr);
+inline bool   smu_uclk_is_unpinned(const DeviceContext &dev) {
+    return __atomic_load_n(&dev.smuUclkUnpinned, __ATOMIC_ACQUIRE);
+}
 bool          smu_display_wake_pin_allowed(const SMUContext &smu);
 kern_return_t smu_repin_uclk_after_wake(const DeviceContext &dev, SMUContext &smu,
                                         uint32_t expectedSmuVersion);
@@ -343,7 +346,7 @@ using GfxOffPreAllowFn  = bool (*)(void *ctx);
 
 kern_return_t gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
                                 bool bootArgPresent, uint32_t bootArgValue,
-                                bool *outArmed = nullptr);
+                                bool *outArmed = nullptr, bool allowArm = true);
 kern_return_t gfx_off_ctrl(const DeviceContext &dev, SMUContext &smu, bool allow);
 kern_return_t gfx_off_teardown(const DeviceContext &dev, SMUContext &smu);
 kern_return_t gfx_off_power_event(DeviceContext &dev, SMUContext &smu, GfxOffPowerEvent ev);
@@ -377,14 +380,17 @@ void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
 void smu_idle_dpm_stop(bool unclampGfxclk = true);
 void smu_idle_dpm_note_activity(bool canBlock, bool heavy = false);
 bool smu_idle_dpm_is_low();
+uint32_t smu_idle_dpm_cached_gfx_activity_pct();
 void smu_idle_dpm_kick_async(bool immediate);
 void smu_idle_dpm_arm_poll();
 
 // Async compute-power workload manager (implemented in garnet_compute_power.cpp).
 void          compute_power_init(DeviceContext &dev, SMUContext &smu,
-                                 IdleDpmBusyFn kcqBusyFn, void *kcqBusyCtx);
+                                 IdleDpmBusyFn kcqBusyFn, void *kcqBusyCtx,
+                                 rdna4cpw::Mode initialMode = rdna4cpw::Mode::Auto);
 void          compute_power_note_kcq_submit(bool directCompute);
-void          compute_power_tick(uint64_t nowNs);
+void          compute_power_tick(uint64_t nowNs,
+                                 uint32_t gfxActivityPct = rdna4cpw::kGfxActivityUnknownPct);
 kern_return_t compute_power_send_video_mask(const DeviceContext &dev, uint32_t mask);
 kern_return_t compute_power_set_mode(const DeviceContext &dev, rdna4cpw::Mode mode,
                                      uint32_t *outApplied = nullptr);

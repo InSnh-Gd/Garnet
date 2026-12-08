@@ -91,7 +91,8 @@ struct UmqQueueBacking {
     bool                     gartMapped     { false };
     const volatile uint32_t *rptrCpu        { nullptr };
     const volatile uint64_t *wptrCpu        { nullptr };
-    uint64_t                 lastObservedWptr { 0ull };
+    uint64_t                 lastObservedWptr        { 0ull };
+    uint64_t                 lastObservedComputeWptr { 0ull };
 };
 
 class MesUmqManager {
@@ -124,6 +125,7 @@ public:
     // when an active mapped UMQ has unconsumed ring dwords or wptr movement.
     // Pass consumeProgress=false to peek without consuming wptr advancement.
     bool anyQueueBusy(bool consumeProgress = true);
+    bool anyComputeQueueBusy(bool consumeProgress = true);
 
     kern_return_t createQueue(const DeviceContext &dev,
                               GMCContext &gmc,

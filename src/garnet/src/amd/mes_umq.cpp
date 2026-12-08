@@ -265,6 +265,34 @@ bool MesUmqManager::anyQueueBusy(bool consumeProgress) {
     return busy;
 }
 
+bool MesUmqManager::anyComputeQueueBusy(bool consumeProgress) {
+    if (!inited_ || !lock_ || activeCount() == 0u) return false;
+    IOLockLock(lock_);
+    if (table_.quarantined || table_.s3_quiesced || table_.active_count == 0u) {
+        IOLockUnlock(lock_);
+        return false;
+    }
+    sysmem_rmb();
+    bool busy = false;
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
+        const GarnetUmqEntry &e = table_.slots[i];
+        if (!e.active || !e.hw_mapped || e.queue_type != RDNA4N_UMQ_TYPE_COMPUTE) continue;
+        UmqQueueBacking &b = queueBacking_[i];
+        if (!b.rptrCpu || !b.wptrCpu) continue;
+        const uint32_t rptr = *b.rptrCpu;
+        const uint64_t wptr = *b.wptrCpu;
+        bool moved = false;
+        if (garnet_umq_ring_busy(rptr, wptr, e.ring_size_bytes, b.lastObservedComputeWptr, &moved)) {
+            busy = true;
+        }
+        if (moved && consumeProgress) {
+            b.lastObservedComputeWptr = wptr;
+        }
+    }
+    IOLockUnlock(lock_);
+    return busy;
+}
+
 void MesUmqManager::syncActiveCountLocked() {
     __atomic_store_n(&activeCountAtomic_, table_.active_count, __ATOMIC_RELEASE);
 }

@@ -30,10 +30,12 @@ constexpr uint32_t kSeg2HubpReq0RefPix  = 0x0654u; // regHUBPREQ0_REF_FREQ_TO_PI
 constexpr uint32_t kSeg2HubpStride      = 0x00dcu;
 constexpr uint32_t kSeg2Otg0HTotal      = 0x1b2au;
 constexpr uint32_t kSeg2Otg0VTotal      = 0x1b2fu;
+constexpr uint32_t kSeg2Otg0VTotalCtrl  = 0x1b33u; // regOTG0_OTG_V_TOTAL_CONTROL (abs 0x4ff3)
 constexpr uint32_t kSeg2Otg0VBlankSE    = 0x1b38u;
 constexpr uint32_t kSeg2Otg0Control     = 0x1b43u;
 constexpr uint32_t kSeg2OtgStride       = 0x0080u;
 constexpr uint32_t kOtgMasterEnMask     = 0x00000001u;
+constexpr uint32_t kOtgVrrActiveMask    = 0x00000003u; // OTG_V_TOTAL_MIN_SEL | OTG_V_TOTAL_MAX_SEL
 
 // DCHUBBUB_ARB_DRAM_STATE_CNTL allow-pstate force fields (dcn_4_1_0_sh_mask.h):
 //   bit 4 (0x10): DCHUBBUB_ARB_ALLOW_PSTATE_CHANGE_FORCE_VALUE  (0 = disallow, 1 = allow)
@@ -73,15 +75,30 @@ struct PstateGuardHw {
     uint32_t (*readSeg2)(void *ctx, uint32_t seg2Off) { nullptr };
     bool     (*writeSeg2)(void *ctx, uint32_t seg2Off, uint32_t val) { nullptr };
     bool     (*pinUclkTop)(void *ctx) { nullptr };
+    bool     (*isUclkUnpinned)(void *ctx) { nullptr };
+    bool     (*unpinUclk)(void *ctx) { nullptr };
 };
 
 struct ShortVblankProbe {
     bool     shortVblank { false };
+    bool     anyVrrActive { false };
     uint32_t activePipeMask { 0u };
     uint32_t triggerPipe { 0u };
     uint32_t minVblankUs { 0u };
     uint32_t watermarkUs { rdna4pwr::kUclkUnpinMinVblankUs };
 };
+
+// Restore UCLK unpin only when this guard transitioned UCLK from unpinned -> pinned,
+// a single non-VRR pipe is active, and its vblank meets PrimaryFb's >= 350 us floor.
+constexpr bool should_unpin_uclk_on_restore(bool uclkPinnedByGuard,
+                                            const ShortVblankProbe &probe) {
+    if (!uclkPinnedByGuard || probe.anyVrrActive) return false;
+    if (probe.activePipeMask == 0u ||
+        (probe.activePipeMask & (probe.activePipeMask - 1u)) != 0u) {
+        return false;
+    }
+    return probe.minVblankUs >= rdna4pwr::kUclkUnpinMinVblankUs;
+}
 
 inline uint64_t read_pipe_pixel_clock_hz(const PstateGuardHw &hw, uint32_t pipe) {
     if (pipe >= kDcnNumPipes) return 0ull;
@@ -129,6 +146,11 @@ inline ShortVblankProbe probe_short_vblank(const PstateGuardHw &hw) {
         if (ctrl == 0xFFFFFFFFu || (ctrl & kOtgMasterEnMask) == 0u) continue;
         out.activePipeMask |= (1u << pipe);
 
+        const uint32_t vTotCtrl = hw.readSeg2(hw.ctx, kSeg2Otg0VTotalCtrl + stride);
+        if (vTotCtrl != 0xFFFFFFFFu && (vTotCtrl & kOtgVrrActiveMask) != 0u) {
+            out.anyVrrActive = true;
+        }
+
         const uint32_t hTotRaw = hw.readSeg2(hw.ctx, kSeg2Otg0HTotal + stride);
         const uint32_t vTotRaw = hw.readSeg2(hw.ctx, kSeg2Otg0VTotal + stride);
         const uint32_t vBlkRaw = hw.readSeg2(hw.ctx, kSeg2Otg0VBlankSE + stride);
@@ -168,10 +190,12 @@ public:
         probe_ = probe_short_vblank(hw_);
         if (!probe_.shortVblank) return;
 
+        const bool wasUnpinned = (hw_.isUclkUnpinned != nullptr) && hw_.isUclkUnpinned(hw_.ctx);
         if (hw_.pinUclkTop) {
             uclkPinAttempted_ = true;
             uclkPinned_ = hw_.pinUclkTop(hw_.ctx);
         }
+        uclkPinnedByGuard_ = wasUnpinned && uclkPinned_;
 
         const uint32_t orig = hw_.readSeg2(hw_.ctx, kSeg2DramStateCntl);
         if (orig != 0xFFFFFFFFu) {
@@ -195,9 +219,16 @@ public:
     ScopedPowerUpPstateGuard &operator=(const ScopedPowerUpPstateGuard &) = delete;
 
     void restore() {
+        // Restore DCHUBBUB_ARB_DRAM_STATE_CNTL before unpinning UCLK so PMFW cannot
+        // switch DRAM clocks while ALLOW_PSTATE_CHANGE is still forced.
         if (regRestorable_ && hw_.writeSeg2) {
             (void)hw_.writeSeg2(hw_.ctx, kSeg2DramStateCntl, savedReg_);
             regRestorable_ = false;
+        }
+        if (should_unpin_uclk_on_restore(uclkPinnedByGuard_, probe_) && hw_.unpinUclk) {
+            uclkUnpinAttempted_ = true;
+            uclkUnpinned_ = hw_.unpinUclk(hw_.ctx);
+            uclkPinnedByGuard_ = false;
         }
     }
 
@@ -205,6 +236,9 @@ public:
     bool regModified() const { return regRestorable_; }
     bool uclkPinAttempted() const { return uclkPinAttempted_; }
     bool uclkPinned() const { return uclkPinned_; }
+    bool uclkPinnedByGuard() const { return uclkPinnedByGuard_; }
+    bool uclkUnpinAttempted() const { return uclkUnpinAttempted_; }
+    bool uclkUnpinned() const { return uclkUnpinned_; }
     uint32_t savedReg() const { return savedReg_; }
     uint32_t guardedReg() const { return guardedReg_; }
     const ShortVblankProbe &probe() const { return probe_; }
@@ -218,6 +252,9 @@ private:
     bool             regRestorable_ { false };
     bool             uclkPinAttempted_ { false };
     bool             uclkPinned_ { false };
+    bool             uclkPinnedByGuard_ { false };
+    bool             uclkUnpinAttempted_ { false };
+    bool             uclkUnpinned_ { false };
 };
 
 } // namespace amdgpu::vcn5

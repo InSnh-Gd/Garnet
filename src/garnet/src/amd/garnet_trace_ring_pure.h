@@ -15,6 +15,15 @@
 
 namespace amdgpu::trace_ring {
 
+// Internal flags on RDNA4N_TRACE_EV_GFX_SUBMIT (session_id == 0) so kernel-emitted
+// KGQ seqnos (GL2 WB/INV and kernel VRAM clear) appear on GPU GFX0 without seqno gaps.
+constexpr uint32_t kTraceFlagGfxGl2Inv    = 1u << 0;
+constexpr uint32_t kTraceFlagGfxKernClear = 1u << 1;
+
+constexpr uint32_t trace_pid_of(int32_t ownerPid) {
+    return (ownerPid > 0) ? static_cast<uint32_t>(ownerPid) : 0u;
+}
+
 // Cache-line isolated Vyukov bounded MPSC slot (seq published with release after rec write).
 struct alignas(64) RingSlot {
     uint64_t            seq { 0ull };

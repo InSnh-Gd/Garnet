@@ -537,6 +537,75 @@ int main() {
 		       "1 Hz heavy compute/app submits refresh idle clock and never clamp to Low");
 		expect(lightDropped && lightClamp.is_low(),
 		       "1 Hz light submits without heavy activity refresh clamp to Low after 4000 ms");
+
+		// SMU AverageGfxActivity-aware classification & governor:
+		// 30 FPS low-duty non-WS GFX (<= 15%) stays light and settles into Low,
+		// while real GPU load (> 15%) or explicit compute stays in/boosts to Auto.
+		static_assert(kIdleDpmLowActivityMaxPct == 15u, "low-activity idle-DPM ceiling is 15%");
+		expect(!idle_dpm_submit_heavy(kIpGfx, false, 0u), "app GFX at 0% SMU activity stays light");
+		expect(!idle_dpm_submit_heavy(kIpGfx, false, 2u), "30 FPS app GFX at 2% SMU activity stays light");
+		expect(!idle_dpm_submit_heavy(kIpGfx, false, 15u), "app GFX at 15% boundary stays light");
+		expect(idle_dpm_submit_heavy(kIpGfx, false, 16u), "app GFX at 16% SMU activity is heavy");
+		expect(idle_dpm_submit_heavy(kIpGfx, false, 85u), "heavy app GFX at 85% SMU activity is heavy");
+		expect(idle_dpm_submit_heavy(kIpGfx, false, kIdleDpmUnknownActivityPct),
+		       "app GFX with unknown SMU activity falls back to heavy");
+		expect(idle_dpm_submit_heavy(kIpCompute, false, 0u),
+		       "explicit COMPUTE submit is always heavy even at 0% SMU activity");
+		expect(idle_dpm_submit_heavy(kIpCompute, true, 0u),
+		       "WS COMPUTE submit is always heavy even at 0% SMU activity");
+		expect(!idle_dpm_submit_heavy(kIpGfx, true, 90u),
+		       "WS GFX submit stays light regardless of SMU activity");
+
+		IdleDpmGovernor actGov {};
+		actGov.init(/*dpmEnabled=*/true, /*clampEnabled=*/false, 1000ULL * kMs,
+		            kIdleDpmTimeoutNs, /*graceNs=*/0ULL);
+		// Continuous 30 FPS desktop app (~23 submits / 250 ms, SMU activity 2%, occasional hwBusy):
+		// must NOT indefinitely block Auto -> Low.
+		for (uint64_t step = 1u; step <= 15u; ++step) {
+			const uint64_t now = (1000ULL + step * 250ULL) * kMs;
+			expect(actGov.on_tick(now, /*hwBusy=*/true, /*sampledSubmits=*/23u,
+			                      /*gfxActivityPct=*/2u, /*computeBusy=*/false) == IdleDpmAction::None,
+			       "low-duty 30 FPS app before 4000 ms stays Auto");
+		}
+		const IdleDpmAction lowAct = actGov.on_tick(5000ULL * kMs, /*hwBusy=*/true, /*sampledSubmits=*/23u,
+		                                            /*gfxActivityPct=*/2u, /*computeBusy=*/false);
+		expect(lowAct == IdleDpmAction::SetLow,
+		       "low-duty 30 FPS app (2% SMU activity, 23 submits/250ms) enters Low after 4000 ms");
+		actGov.commit(lowAct, true);
+		expect(actGov.is_low(), "low-duty 30 FPS app committed Low");
+
+		// While Low, 30 FPS low-duty submits (<= 15%, even with 37 submits/250ms and hwBusy=true)
+		// stay in Low across 50 ms and 200 ms probes.
+		uint32_t probeMs = 0u;
+		bool probeReset = false;
+		expect(actGov.on_low_probe(5050ULL * kMs, true, 12u, &probeMs, &probeReset, 2u, false) == IdleDpmAction::None &&
+		       probeMs == kIdleDpmWindowRemainMs && !probeReset && actGov.is_low(),
+		       "50 ms Low probe with 2% SMU activity stays Low");
+		expect(actGov.on_low_probe(5250ULL * kMs, true, 37u, &probeMs, &probeReset, 15u, false) == IdleDpmAction::None &&
+		       probeMs == 0u && probeReset && actGov.is_low(),
+		       "200 ms Low probe at 15% SMU activity stays Low");
+
+		// Real GPU load (16% SMU activity) boosts Low -> Auto immediately on probe.
+		expect(actGov.on_low_probe(5550ULL * kMs, false, 2u, &probeMs, &probeReset, 16u, false) == IdleDpmAction::SetAuto &&
+		       probeReset,
+		       "Low probe at 16% SMU activity immediately boosts Low -> Auto");
+		actGov.commit(IdleDpmAction::SetAuto, true);
+		expect(!actGov.is_low(), "committed real-load boost enters Auto");
+
+		// Real GPU load (> 15%) holds Auto past 4000 ms, then drops back to Low once idle.
+		expect(actGov.on_tick(10000ULL * kMs, false, 1u, 65u, false) == IdleDpmAction::None,
+		       "65% SMU activity keeps Auto alive past 4000 ms");
+		expect(actGov.on_tick(14000ULL * kMs, false, 0u, 1u, false) == IdleDpmAction::SetLow,
+		       "return to 1% activity drops back to Low after 4000 ms");
+		actGov.commit(IdleDpmAction::SetLow, true);
+
+		// Explicit compute queue busy boosts Low -> Auto immediately even when SMU activity == 0%.
+		expect(actGov.on_low_probe(14050ULL * kMs, true, 0u, &probeMs, &probeReset, 0u, true) == IdleDpmAction::SetAuto &&
+		       probeReset,
+		       "explicit computeBusy boosts Low -> Auto immediately even at 0% SMU activity");
+		actGov.commit(IdleDpmAction::SetAuto, true);
+		expect(actGov.on_tick(20000ULL * kMs, false, 0u, 0u, true) == IdleDpmAction::None,
+		       "explicit computeBusy holds Auto past 4000 ms even at 0% SMU activity");
 	}
 
 	// SMU COMPUTE workload (0x20) + DS_GFXCLK guard state machine.
@@ -566,6 +635,9 @@ int main() {
 
 		// Lease expiry boundary (kLeaseNs = 5 s: kLeaseNs - 1 active, kLeaseNs expired) and force modes.
 		static_assert(kLeaseNs == 5000000000ull, "compute-power anti-thrash lease is 5 s");
+		static_assert(kGfxComputeMinActivityPct == 60u, "GFX compute-workload SMU activity threshold is 60%");
+		static_assert(initial_mode(true) == Mode::ForceOff, "idle-clamp initializes compute_power to ForceOff");
+		static_assert(initial_mode(false) == Mode::Auto, "normal boot initializes compute_power to Auto");
 		const uint64_t t0 = 5000000000ull;
 		expect(!want_active(Mode::Auto, t0, 0ull, false, false), "Auto inactive with no KCQ timestamp and idle ring");
 		expect(!want_active(Mode::Auto, t0, 0ull, false, true),
@@ -634,6 +706,37 @@ int main() {
 			observe_gfx(heavy, 1750ull * kMs, 0ull, 0u, true);
 			expect(heavy.gfxStreak == kGfxEnterWindows && heavy.lastKcqNs == 1750ull * kMs,
 			       "long busy draw qualifies on window 3");
+
+			// SMU AverageGfxActivity gating: benign 30 FPS app (23 submits/250ms, < 2% or 59% SMU activity)
+			// must NEVER latch COMPUTE workload or disable DS_GFXCLK.
+			State light30 {};
+			light30.ds = DsState::Enabled;
+			for (uint64_t w = 1u; w <= 12u; ++w) {
+				const uint64_t now = (1000ull + w * 250ull) * kMs;
+				const uint32_t actPct = (w <= 6u) ? 2u : 59u;
+				observe_gfx(light30, now, now - 250ull * kMs, 23u, /*ringBusy=*/true, actPct);
+				const bool want = want_active(light30.mode, now, light30.lastKcqNs, light30.active, false);
+				const Plan p = plan(light30, want);
+				expect(!want && light30.gfxStreak == 0u && light30.lastKcqNs == 0ull &&
+				       !p.sendMask && p.ds == 0 && light30.ds == DsState::Enabled,
+				       "30 FPS low-utilization GFX (< 60% SMU activity) never enters COMPUTE or disables DS_GFXCLK");
+			}
+
+			// Sustained heavy GFX (>= 60% SMU activity across 3 windows) enters COMPUTE and suppresses DS_GFXCLK,
+			// including a single long draw (1 submit + 95% SMU activity across 3 windows).
+			State heavyAct {};
+			heavyAct.ds = DsState::Enabled;
+			observe_gfx(heavyAct, 1250ull * kMs, 1000ull * kMs, 1u, /*ringBusy=*/false, 95u);
+			expect(heavyAct.gfxStreak == 1u && heavyAct.lastKcqNs == 0ull, "heavy SMU activity window 1");
+			observe_gfx(heavyAct, 1500ull * kMs, 0ull, 0u, /*ringBusy=*/false, 60u);
+			expect(heavyAct.gfxStreak == 2u && heavyAct.lastKcqNs == 0ull, "heavy SMU activity window 2 at 60% boundary");
+			observe_gfx(heavyAct, 1750ull * kMs, 0ull, 0u, /*ringBusy=*/false, 85u);
+			expect(heavyAct.gfxStreak == kGfxEnterWindows && heavyAct.lastKcqNs == 1750ull * kMs &&
+			       want_active(heavyAct.mode, 1750ull * kMs, heavyAct.lastKcqNs, heavyAct.active, false),
+			       "3 consecutive windows >= 60% SMU activity enter COMPUTE");
+			const Plan pHeavy = plan(heavyAct, true);
+			expect(pHeavy.sendMask && pHeavy.mask == 0x21u && pHeavy.ds == -1,
+			       "heavy GFX COMPUTE entry requests 0x21 and disables DS_GFXCLK");
 		}
 
 		// DS_GFXCLK Unsupported stays completely silent on enter and leave.

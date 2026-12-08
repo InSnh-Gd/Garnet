@@ -120,6 +120,13 @@ struct MockEnv {
     bool secondaryPublished = false;
     bool probeInstallsSecondPipe = false;
     bool probeDupFb = false;
+    bool probeStaleLinks = false;
+    uint32_t staleLinksRetriesLeft = 0u;
+    uint32_t hangOnRetryCount = 0u;
+    uint32_t adoptRetryWaits = 0u;
+    uint32_t adoptRetryNotes = 0u;
+    uint32_t lastAdoptRetryCount = 0u;
+    uint32_t lastAdoptRetryVerdict = 0u;
     uint64_t vblPeriodNs2 = 8333333ull; // 120 Hz secondary pipe
     uint64_t vblDelayNs2 = 500000ull;
     uint8_t standinBuf[kMaxPipes][kObjSize] {};
@@ -498,7 +505,8 @@ struct MockEnv {
             mem.wr<uint64_t>(dmAddr + kDmPipes, pipeAddr);
             mem.wr<uint64_t>(pipeAddr + kPipeAccel, accelAddr);
             mem.wr<uint64_t>(pipeAddr + kPipeDm, dmAddr);
-            mem.wr<uint64_t>(pipeAddr + kPipeFb, fbAddr);
+            mem.wr<uint64_t>(pipeAddr + kPipeFb,
+                             (probeStaleLinks && !probeInstallsSecondPipe) ? 0ull : fbAddr);
             if (probeInstallsSecondPipe) {
                 pipes[1] = pipe2Addr;
                 nPipes = 2u;
@@ -506,10 +514,37 @@ struct MockEnv {
                 mem.wr<uint64_t>(dmAddr + kDmPipes + 8ull, pipe2Addr);
                 mem.wr<uint64_t>(pipe2Addr + kPipeAccel, accelAddr);
                 mem.wr<uint64_t>(pipe2Addr + kPipeDm, dmAddr);
-                mem.wr<uint64_t>(pipe2Addr + kPipeFb, probeDupFb ? fbAddr : fb2Addr);
+                const uint64_t fb2 = probeDupFb ? fbAddr : fb2Addr;
+                mem.wr<uint64_t>(pipe2Addr + kPipeFb, probeStaleLinks ? 0ull : fb2);
             }
         }
         return true;
+    }
+
+    bool adopt_retry_wait() {
+        if (isHung) return false;
+        adoptRetryWaits++;
+        nowNs += static_cast<uint64_t>(kAdoptMismatchRetrySliceMs) * 1000000ull;
+        if (hangOnRetryCount != 0u && adoptRetryWaits >= hangOnRetryCount) {
+            isHung = true;
+            return false;
+        }
+        if (probeStaleLinks && staleLinksRetriesLeft > 0u) {
+            --staleLinksRetriesLeft;
+            if (staleLinksRetriesLeft == 0u) {
+                mem.wr<uint64_t>(pipeAddr + kPipeFb, fbAddr);
+                if (probeInstallsSecondPipe) {
+                    mem.wr<uint64_t>(pipe2Addr + kPipeFb, probeDupFb ? fbAddr : fb2Addr);
+                }
+            }
+        }
+        return true;
+    }
+
+    void note_adopt_retry(uint32_t retries, uint32_t verdict, const PipeProbe &) {
+        adoptRetryNotes++;
+        lastAdoptRetryCount = retries;
+        lastAdoptRetryVerdict = verdict;
     }
 
     bool publish_caps() {
@@ -576,13 +611,31 @@ void test_pure_helpers(Suite &s) {
     s.check(b4P.handled && !b4P.shortcut && b4P.shortcutRefused,
             "res62_plan refuses shortcut when SysMemory+0xc bit 4 set");
 
-    // VBL math & stamp plan.
+    // VBL math & stamp plan: actual_host_time (t) is the last completed VBL (<= nowAbs)
+    // and next is the upcoming VBL (t + periodAbs > nowAbs).
     const uint64_t p60 = vbl_period_ns(2000u, 5000u, 600000000ull);
     s.check(p60 == 16666666ull, "vbl_period_ns computes 60 Hz period");
     s.check(vbl_period_ns(2000u, 5000u, 1000ull) == 0ull, "vbl_period_ns rejects out-of-range period");
     const VblPlan vp = vbl_plan(1000000000ull, 1000000ull, 16666667ull, 1u, 1u);
-    s.check(vp.ok && vp.t == 1001000000ull && vp.next == 1001000000ull + 16666667ull,
-            "vbl_plan computes monotonic t and next");
+    s.check(vp.ok && vp.t == 1000000000ull + 1000000ull - 16666667ull &&
+            vp.t <= 1000000000ull && vp.next == 1001000000ull &&
+            vp.next == vp.t + 16666667ull && vp.periodAbs == 16666667ull,
+            "vbl_plan computes completed t <= nowAbs and upcoming next == t + periodAbs");
+    const VblPlan vpZero = vbl_plan(1000000000ull, 0ull, 16666667ull, 1u, 1u);
+    s.check(vpZero.ok && vpZero.t == 1000000000ull && vpZero.next == 1000000000ull + 16666667ull,
+            "vbl_plan at exact VBL boundary (delay=0) reports t == nowAbs and next == nowAbs + period");
+    const VblPlan vpFull = vbl_plan(1000000000ull, 16666667ull, 16666667ull, 1u, 1u);
+    s.check(vpFull.ok && vpFull.t == 1000000000ull && vpFull.next == 1000000000ull + 16666667ull,
+            "vbl_plan with delay == period reports t == nowAbs and next == nowAbs + period");
+    s.check(!vbl_plan(1000000000ull, 16666668ull, 16666667ull, 1u, 1u).ok,
+            "vbl_plan rejects delayNs > periodNs");
+    s.check(!vbl_plan(5000000ull, 1000000ull, 16666667ull, 1u, 1u).ok,
+            "vbl_plan rejects uint64 underflow when nowAbs + delay < period");
+    const VblPlan vpScaled = vbl_plan(1000000000ull, 2000000ull, 16000000ull, 2u, 1u);
+    s.check(vpScaled.ok && vpScaled.periodAbs == 8000000ull &&
+            vpScaled.t == 993000000ull && vpScaled.t <= 1000000000ull &&
+            vpScaled.next == 1001000000ull && vpScaled.next - vpScaled.t == vpScaled.periodAbs,
+            "vbl_plan handles non-1:1 timebase scaling cleanly");
 }
 
 void test_adopt_arm_and_hooks(Suite &s) {
@@ -633,9 +686,11 @@ void test_adopt_arm_and_hooks(Suite &s) {
     s.check(h277 == 1 && ret == 0ull && env.lastPerfReason == kPfCopied && env.consoleWrites == 8u,
             "slot 277 copies all 8 rows to console");
     s.check(env.vblWroteCount == 1u &&
-            env.rd64(env.txnAddr + kTxnVblTime, &vblT) && vblT == env.nowAbs + env.vblDelayNs &&
-            env.rd64(env.txnAddr + kTxnVblNext, &vblNext) && vblNext == vblT + env.vblPeriodNs,
-            "slot 277 writes VBL timestamps into transaction");
+            env.rd64(env.txnAddr + kTxnVblTime, &vblT) &&
+            vblT == env.nowAbs + env.vblDelayNs - env.vblPeriodNs && vblT <= env.nowAbs &&
+            env.rd64(env.txnAddr + kTxnVblNext, &vblNext) &&
+            vblNext == env.nowAbs + env.vblDelayNs && vblNext == vblT + env.vblPeriodNs,
+            "slot 277 writes completed VBL timestamp <= nowAbs and upcoming next into transaction");
     const uint8_t *src = env.mem.locate(env.srcAddr, sizeof(env.consoleBuf));
     s.check(std::memcmp(env.consoleBuf, src, sizeof(env.consoleBuf)) == 0,
             "slot 277 copied exact pixel bytes to console");
@@ -797,9 +852,11 @@ void test_multipipe_adopt_present_and_vbl(Suite &s) {
 
         // Verify per-pipe VBL periods: pipe1 got 120 Hz (vblPeriodNs2), pipe0 gets 60 Hz (vblPeriodNs).
         uint64_t t2 = 0ull, next2 = 0ull;
-        s.check(env.rd64(env.txn2Addr + kTxnVblTime, &t2) && t2 == env.nowAbs + env.vblDelayNs2 &&
-                env.rd64(env.txn2Addr + kTxnVblNext, &next2) && next2 == t2 + env.vblPeriodNs2,
-                "secondary pipe1 stamps its own 120 Hz VBL timing");
+        s.check(env.rd64(env.txn2Addr + kTxnVblTime, &t2) &&
+                t2 == env.nowAbs + env.vblDelayNs2 - env.vblPeriodNs2 && t2 <= env.nowAbs &&
+                env.rd64(env.txn2Addr + kTxnVblNext, &next2) &&
+                next2 == env.nowAbs + env.vblDelayNs2 && next2 == t2 + env.vblPeriodNs2,
+                "secondary pipe1 stamps its own completed 120 Hz VBL timing");
 
         env.scanOwned = false;
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279Pri, 1u, &ret) == 1 &&
@@ -807,9 +864,11 @@ void test_multipipe_adopt_present_and_vbl(Suite &s) {
                 env.consoleWrites == 8u,
                 "primary pipe0 presents cleanly into console buffer");
         uint64_t t1 = 0ull, next1 = 0ull;
-        s.check(env.rd64(env.txnAddr + kTxnVblTime, &t1) && t1 == env.nowAbs + env.vblDelayNs &&
-                env.rd64(env.txnAddr + kTxnVblNext, &next1) && next1 == t1 + env.vblPeriodNs,
-                "primary pipe0 stamps its own 60 Hz VBL timing");
+        s.check(env.rd64(env.txnAddr + kTxnVblTime, &t1) &&
+                t1 == env.nowAbs + env.vblDelayNs - env.vblPeriodNs && t1 <= env.nowAbs &&
+                env.rd64(env.txnAddr + kTxnVblNext, &next1) &&
+                next1 == env.nowAbs + env.vblDelayNs && next1 == t1 + env.vblPeriodNs,
+                "primary pipe0 stamps its own completed 60 Hz VBL timing");
     }
 }
 
@@ -1089,6 +1148,83 @@ void test_format_conversion_and_transition_guard(Suite &s) {
             "unsupported source format ('RGhA') fails closed with kPfFormat");
 }
 
+void test_adopt_mismatch_retry(Suite &s) {
+    s.check(adopt_status_retryable(kPipeMismatch) &&
+            !adopt_status_retryable(kNullPipe) &&
+            !adopt_status_retryable(kPipeNotOurs) &&
+            !adopt_status_retryable(kNoPipe) &&
+            !adopt_status_retryable(kOk),
+            "adopt_status_retryable selects only transient kPipeMismatch");
+
+    // 1. Transient kPipeMismatch heals after 3 retries -> adopt_flow succeeds.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.probeStaleLinks = true;
+        env.staleLinksRetriesLeft = 3u;
+        const uint32_t st = adopt_flow(env);
+        s.check(st == kOk && env.adopted && env.capsPublished &&
+                env.adoptRetryWaits == 3u && env.adoptRetryNotes == 1u &&
+                env.lastAdoptRetryCount == 3u && env.lastAdoptRetryVerdict == kOk,
+                "adopt_flow recovers from transient kPipeMismatch after 3 bounded retries");
+    }
+
+    // 2. Transient kPipeMismatch on secondary pipe during refresh_pipes_flow heals on retry 2.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        s.check(adopt_flow(env) == kOk && env.adoptRetryWaits == 0u,
+                "initial adopt succeeds without retry when links are already ready");
+        env.secondaryPublished = true;
+        env.probeInstallsSecondPipe = true;
+        env.probeStaleLinks = true;
+        env.staleLinksRetriesLeft = 2u;
+        const uint32_t st = refresh_pipes_flow(env);
+        s.check(st == kOk && env.pipeMap.count == 2u &&
+                env.adoptRetryWaits == 2u && env.lastAdoptRetryVerdict == kOk,
+                "refresh_pipes_flow recovers from transient secondary kPipeMismatch after 2 retries");
+    }
+
+    // 3. Permanent kPipeMismatch stays bounded by kAdoptMismatchMaxRetries / 1000 ms and fails closed.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.probeStaleLinks = true;
+        env.staleLinksRetriesLeft = 0u; // never heals
+        const uint64_t tStart = env.nowNs;
+        const uint32_t st = adopt_flow(env);
+        s.check(st == kPipeMismatch && !env.adopted && !env.capsPublished &&
+                env.adoptRetryWaits == kAdoptMismatchMaxRetries &&
+                env.lastAdoptRetryCount == kAdoptMismatchMaxRetries &&
+                env.lastAdoptRetryVerdict == kPipeMismatch &&
+                (env.nowNs - tStart) == static_cast<uint64_t>(kAdoptMismatchRetryMaxMs) * 1000000ull,
+                "permanent kPipeMismatch exhausts bounded 1000 ms retry window and fails closed");
+    }
+
+    // 4. Hang latched during retry aborts immediately instead of spinning to 1000 ms.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.probeStaleLinks = true;
+        env.staleLinksRetriesLeft = 0u;
+        env.hangOnRetryCount = 2u;
+        const uint32_t st = adopt_flow(env);
+        s.check(st == kPipeMismatch && !env.adopted && env.adoptRetryWaits == 2u &&
+                env.lastAdoptRetryCount == 1u && env.lastAdoptRetryVerdict == kPipeMismatch,
+                "GPU hang mid-retry aborts adopt_flow retry loop immediately");
+    }
+
+    // 5. Non-retryable kNullPipe fails immediately with zero retry waits.
+    {
+        MockEnv env;
+        env.setupDefaultObjects();
+        env.probeNullPipe = true;
+        const uint32_t st = adopt_flow(env);
+        s.check(st == kNullPipe && env.adoptRetryWaits == 0u && env.adoptRetryNotes == 0u,
+                "kNullPipe fails immediately without entering kPipeMismatch retry loop");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1100,6 +1236,7 @@ int main() {
     test_crash_guard_same_pid_vs_restart_loop(s);
     test_bounded_ws_rearm_and_fallback(s);
     test_format_conversion_and_transition_guard(s);
+    test_adopt_mismatch_retry(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

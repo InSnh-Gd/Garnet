@@ -97,16 +97,26 @@ struct Fams2ModeProof {
 // (>= 16 Hz), heavy/compute submits, or any single frame still running at the 50 ms hwBusy
 // probe boost back to Auto. Bypassed when garnet-idle-dpm=0, garnet-idle-clamp=1, or
 // manual power state override is active.
-constexpr uint64_t kIdleDpmTimeoutNs       = 4000ULL * 1000ULL * 1000ULL; // 4000 ms
-constexpr uint32_t kIdleDpmLowMaxMhz       = 600u; // Low soft GFXCLK max (low idle power without high-Hz wake stalls)
-constexpr uint32_t kIdleDpmBoostSubmits    = 4u;  // >= 4 submits / 250 ms (16 Hz) boosts Low -> Auto
-constexpr uint32_t kIdleDpmKeepAutoSubmits = 3u;  // >= 3 submits / 250 ms (12 Hz) keeps Auto alive
-constexpr uint32_t kIdleDpmBusyProbeMs     = 50u; // quick hwBusy probe after a light submit while Low
-constexpr uint32_t kIdleDpmWindowRemainMs  = 200u; // remaining 250 ms rate window after 50 ms probe
+constexpr uint64_t kIdleDpmTimeoutNs          = 4000ULL * 1000ULL * 1000ULL; // 4000 ms
+constexpr uint32_t kIdleDpmLowMaxMhz          = 600u; // Low soft GFXCLK max (low idle power without high-Hz wake stalls)
+constexpr uint32_t kIdleDpmBoostSubmits       = 4u;   // >= 4 submits / 250 ms fallback when SMU activity is unknown
+constexpr uint32_t kIdleDpmKeepAutoSubmits    = 3u;   // >= 3 submits / 250 ms fallback when SMU activity is unknown
+constexpr uint32_t kIdleDpmBusyProbeMs        = 50u;  // quick probe after a light submit while Low
+constexpr uint32_t kIdleDpmWindowRemainMs     = 200u; // remaining 250 ms rate window after 50 ms probe
+constexpr uint32_t kIdleDpmLowActivityMaxPct  = 15u;  // SMU AverageGfxActivity <= 15% allows Low despite 30 FPS submits
+constexpr uint32_t kIdleDpmUnknownActivityPct = 0xFFFFu; // no fresh/verified SMU metrics sample available
 
-// App submits leave Low immediately; WindowServer GFX frames stay on the rate rule.
-constexpr bool idle_dpm_submit_heavy(uint32_t ipType, bool wsSession) {
-	return ipType == 1u /* RDNA4N_HW_IP_COMPUTE */ || !wsSession;
+// Explicit compute submits always wake immediately; WindowServer GFX stays light;
+// non-WS GFX submits stay light when SMU confirms low GPU utilization (<= 15%).
+constexpr bool idle_dpm_submit_heavy(uint32_t ipType, bool wsSession,
+                                     uint32_t gfxActivityPct = kIdleDpmUnknownActivityPct) {
+	if (ipType == 1u /* RDNA4N_HW_IP_COMPUTE */) return true;
+	if (wsSession) return false;
+	if (ipType == 0u /* RDNA4N_HW_IP_GFX */ &&
+	    gfxActivityPct <= kIdleDpmLowActivityMaxPct) {
+		return false;
+	}
+	return true;
 }
 
 enum class IdleDpmAction : uint8_t {
@@ -184,7 +194,9 @@ struct IdleDpmGovernor {
 
 	// Two-stage probe while in Low (50 ms busy check -> 200 ms rate-window completion).
 	IdleDpmAction on_low_probe(uint64_t nowNs, bool hwBusy, uint32_t lightSubmits,
-	                           uint32_t *nextProbeMs, bool *resetWindow) {
+	                           uint32_t *nextProbeMs, bool *resetWindow,
+	                           uint32_t gfxActivityPct = kIdleDpmUnknownActivityPct,
+	                           bool computeBusy = false) {
 		if (nextProbeMs) *nextProbeMs = 0u;
 		if (resetWindow) *resetWindow = false;
 		if (!active() || currentState != kStateLow) {
@@ -192,7 +204,13 @@ struct IdleDpmGovernor {
 			if (resetWindow) *resetWindow = true;
 			return IdleDpmAction::None;
 		}
-		if (inFlight > 0u || hwBusy || lightSubmits >= kIdleDpmBoostSubmits) {
+		const bool activityKnown = (gfxActivityPct <= 100u);
+		const bool activityHeavy = activityKnown && (gfxActivityPct > kIdleDpmLowActivityMaxPct);
+		const bool shouldBoost   = (inFlight > 0u) || computeBusy ||
+		                           (activityKnown
+		                                ? activityHeavy
+		                                : (hwBusy || lightSubmits >= kIdleDpmBoostSubmits));
+		if (shouldBoost) {
 			lowProbePending = false;
 			if (resetWindow) *resetWindow = true;
 			if (nowNs > lastActiveNs) lastActiveNs = nowNs;
@@ -208,20 +226,26 @@ struct IdleDpmGovernor {
 		return IdleDpmAction::None;
 	}
 
-	IdleDpmAction on_tick(uint64_t nowNs, bool hwBusy, uint32_t sampledSubmits = 0u) {
+	IdleDpmAction on_tick(uint64_t nowNs, bool hwBusy, uint32_t sampledSubmits = 0u,
+	                      uint32_t gfxActivityPct = kIdleDpmUnknownActivityPct,
+	                      bool computeBusy = false) {
 		if (!active()) return IdleDpmAction::None;
-		if (inFlight > 0u || hwBusy) {
+		const bool activityKnown = (gfxActivityPct <= 100u);
+		const bool activityHeavy = activityKnown && (gfxActivityPct > kIdleDpmLowActivityMaxPct);
+		const bool busyNow       = (inFlight > 0u) || computeBusy ||
+		                           (activityKnown ? activityHeavy : hwBusy);
+		if (busyNow) {
 			if (nowNs > lastActiveNs) lastActiveNs = nowNs;
 			return (currentState == kStateLow) ? IdleDpmAction::SetAuto : IdleDpmAction::None;
 		}
 		if (currentState == kStateLow) {
-			if (sampledSubmits >= kIdleDpmBoostSubmits) {
+			if (!activityKnown && sampledSubmits >= kIdleDpmBoostSubmits) {
 				if (nowNs > lastActiveNs) lastActiveNs = nowNs;
 				return IdleDpmAction::SetAuto;
 			}
 			return IdleDpmAction::None;
 		}
-		if (sampledSubmits >= kIdleDpmKeepAutoSubmits) {
+		if (!activityKnown && sampledSubmits >= kIdleDpmKeepAutoSubmits) {
 			if (nowNs > lastActiveNs) lastActiveNs = nowNs;
 			return IdleDpmAction::None;
 		}

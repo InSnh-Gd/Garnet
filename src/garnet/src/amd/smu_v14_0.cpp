@@ -346,6 +346,7 @@ smu_smc_hw_setup(const DeviceContext &dev, uint64_t driverTableMc) {
         }
     }
 
+    __atomic_store_n(&dev.smuUclkUnpinned, false, __ATOMIC_RELEASE);
     return kIOReturnSuccess;
 }
 
@@ -384,12 +385,20 @@ smu_set_uclk_hard_min(const DeviceContext &dev, uint32_t mhz) {
         const kern_return_t softKr = smu_send_msg_with_param(
             dev, PPSMC::SetSoftMinByFreq, (PPCLK::UCLK << 16) | 0u, nullptr);
         if (softKr != kIOReturnSuccess) return softKr;
-        return smu_send_msg_with_param(
+        const kern_return_t hardKr = smu_send_msg_with_param(
             dev, PPSMC::SetHardMinByFreq, (PPCLK::UCLK << 16) | 0u, nullptr);
+        if (hardKr == kIOReturnSuccess) {
+            __atomic_store_n(&dev.smuUclkUnpinned, true, __ATOMIC_RELEASE);
+        }
+        return hardKr;
     }
 
-    return smu_send_msg_with_param(
+    const kern_return_t setKr = smu_send_msg_with_param(
         dev, PPSMC::SetHardMinByFreq, (PPCLK::UCLK << 16) | (mhz & 0xFFFFu), nullptr);
+    if (setKr == kIOReturnSuccess) {
+        __atomic_store_n(&dev.smuUclkUnpinned, false, __ATOMIC_RELEASE);
+    }
+    return setKr;
 }
 
 kern_return_t
@@ -424,6 +433,7 @@ smu_pin_uclk_top(const DeviceContext &dev, uint32_t *outMhz) {
         dev, PPSMC::SetHardMinByFreq, (PPCLK::UCLK << 16) | topMhz, nullptr);
     if (pKr != kIOReturnSuccess) return pKr;
 
+    __atomic_store_n(&dev.smuUclkUnpinned, false, __ATOMIC_RELEASE);
     if (outMhz) *outMhz = topMhz;
     return kIOReturnSuccess;
 }
@@ -468,8 +478,12 @@ kern_return_t smu_repin_uclk_after_wake(const DeviceContext &dev, SMUContext &sm
         return kIOReturnError;
     }
 
-    return smu_send_msg_with_param(dev, PPSMC::SetHardMinByFreq,
-                                   (PPCLK::UCLK << 16) | topMhz, nullptr);
+    const kern_return_t repinKr = smu_send_msg_with_param(
+        dev, PPSMC::SetHardMinByFreq, (PPCLK::UCLK << 16) | topMhz, nullptr);
+    if (repinKr == kIOReturnSuccess) {
+        __atomic_store_n(&dev.smuUclkUnpinned, false, __ATOMIC_RELEASE);
+    }
+    return repinKr;
 }
 
 kern_return_t smu_hw_init(DeviceContext &dev, SMUContext &smu, uint64_t driverTableMc) {

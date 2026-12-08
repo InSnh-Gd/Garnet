@@ -14,6 +14,7 @@
 #include "garnet_vcn_control_pure.h"
 #include "garnet_vcn_ring.h"
 #include "garnet_trace_ring.hpp"
+#include "garnet_trace_ring_pure.h"
 #include "mes_kern_gfx.hpp"
 
 namespace amdgpu {
@@ -2784,7 +2785,8 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
             s->lastSdmaSubmitNs = n1c_now_ns();
         }
         n1c_session_seqno_publish_locked(s);
-        trace_ring_emit(RDNA4N_TRACE_EV_SDMA_SUBMIT, 0u, s->id, 0u, rawSeq, vmid, 0ull);
+        trace_ring_emit(RDNA4N_TRACE_EV_SDMA_SUBMIT, 0u, s->id,
+                        trace_ring::trace_pid_of(s->ownerPid), rawSeq, vmid, 0ull);
         memcpy(out, &gout, sizeof(*out));
     } else if (!s->ws) {
         ScopedLock vl(gVmidLock);
@@ -2804,6 +2806,7 @@ IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs
     if (!s) return kIOReturnNotOpen;
     const uint32_t sessSlot = ref.slot;
     const uint32_t sessId = s->id;
+    const uint32_t sessPid = trace_ring::trace_pid_of(s->ownerPid);
     IOLockUnlock(s->lock);
 
     if (!gCtx || !gCtx->dev) return kIOReturnNotReady;
@@ -2841,7 +2844,7 @@ IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs
                 if (deltaNs > 0ull) {
                     n1c_credit_session_gpu_time(sessSlot, sessId, deltaNs);
                 }
-                trace_ring_emit(RDNA4N_TRACE_EV_SDMA_RETIRE, 0u, sessId, 0u, newlyRetired, deltaNs, 0ull);
+                trace_ring_emit(RDNA4N_TRACE_EV_SDMA_RETIRE, 0u, sessId, sessPid, newlyRetired, deltaNs, 0ull);
             }
         }
     }
@@ -3234,6 +3237,10 @@ IOReturn n1c_umq_create(const N1cRef &ref, const rdna4n_umq_create_in *in,
             }
         }
         return kIOReturnAborted;
+    }
+    if (rc == kIOReturnSuccess && in->queue_type == RDNA4N_UMQ_TYPE_COMPUTE) {
+        smu_idle_dpm_note_activity(/*canBlock=*/false, /*heavy=*/true);
+        compute_power_note_kcq_submit(/*directCompute=*/true);
     }
     return rc;
 }

@@ -159,8 +159,20 @@ int main() {
            messages.front().id == amdgpu::PPSMC::SetSoftMinByFreq,
            "a failed soft-floor clear leaves the hard floor untouched");
     reject_softmin = false;
-    expect(amdgpu::smu_pin_uclk_top(dev, &pinnedMhz) == kIOReturnSuccess && pinnedMhz == 1258u,
-           "a confirmed hard floor reports the queried top level");
+    expect(amdgpu::smu_pin_uclk_top(dev, &pinnedMhz) == kIOReturnSuccess && pinnedMhz == 1258u &&
+           !amdgpu::smu_uclk_is_unpinned(dev),
+           "a confirmed hard floor reports the queried top level and marks UCLK pinned");
+    expect(amdgpu::smu_set_uclk_hard_min(dev, 0u) == kIOReturnSuccess &&
+           amdgpu::smu_uclk_is_unpinned(dev),
+           "smu_set_uclk_hard_min(0) marks UCLK unpinned");
+    expect(amdgpu::smu_pin_uclk_top(dev, &pinnedMhz) == kIOReturnSuccess &&
+           !amdgpu::smu_uclk_is_unpinned(dev),
+           "smu_pin_uclk_top clears smuUclkUnpinned");
+    expect(amdgpu::smu_set_uclk_hard_min(dev, 0u) == kIOReturnSuccess &&
+           amdgpu::smu_uclk_is_unpinned(dev) &&
+           amdgpu::smu_set_uclk_hard_min(dev, 1258u) == kIOReturnSuccess &&
+           !amdgpu::smu_uclk_is_unpinned(dev),
+           "non-zero smu_set_uclk_hard_min clears smuUclkUnpinned");
 
     // Out-of-range frequency is skipped safely without sending a bogus UCLK floor,
     // while boot GFXCLK soft-limit unclamp still runs unconditionally.

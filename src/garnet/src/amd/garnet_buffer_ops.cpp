@@ -6,6 +6,8 @@
 // GL2 invalidation for DCC->non-DCC VRAM reuse.
 
 #include "garnet_submit_internal.hpp"
+#include "garnet_trace_ring.hpp"
+#include "garnet_trace_ring_pure.h"
 
 namespace amdgpu {
 
@@ -490,22 +492,27 @@ IOReturn bo_gpu_gl2_inv_async(uint64_t *seqOut) {
     uint32_t k = buffer_build_gl2_inv(dw, 8u);
     if (k != 8u) return kIOReturnBadArgument;
 
-    ScopedLock rl(gRingLock);
-    const uint64_t retired = gfx_seq_read();
-    const uint64_t nowNs = n1c_now_ns();
-    const uint64_t nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
-    k += garnet_pm4_release_mem64(dw + k, seqAddr, nextSeq, false);
-
-    const IOReturn prc = ring_put_locked(dw, k);
-    if (prc != kIOReturnSuccess) return prc;
-
-    __atomic_store_n(&gGfxEmitted, nextSeq, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&gGfxSubmitCount, 1ull, __ATOMIC_RELAXED);
-    rdna4native::g2::owner_note(gOwners, nextSeq, rdna4native::g2::kOwnerKernel, 0u, 0ull, 0u, nowNs);
+    uint64_t nextSeq = 0ull;
     {
-        ScopedLock hl(gHangLock);
-        hang_kick(gHang, retired, nextSeq - 1ull, nowNs);
+        ScopedLock rl(gRingLock);
+        const uint64_t retired = gfx_seq_read();
+        const uint64_t nowNs = n1c_now_ns();
+        nextSeq = __atomic_load_n(&gGfxEmitted, __ATOMIC_RELAXED) + 1ull;
+        k += garnet_pm4_release_mem64(dw + k, seqAddr, nextSeq, false);
+
+        const IOReturn prc = ring_put_locked(dw, k);
+        if (prc != kIOReturnSuccess) return prc;
+
+        __atomic_store_n(&gGfxEmitted, nextSeq, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gGfxSubmitCount, 1ull, __ATOMIC_RELAXED);
+        rdna4native::g2::owner_note(gOwners, nextSeq, rdna4native::g2::kOwnerKernel, 0u, 0ull, 0u, nowNs);
+        {
+            ScopedLock hl(gHangLock);
+            hang_kick(gHang, retired, nextSeq - 1ull, nowNs);
+        }
     }
+    trace_ring_emit(RDNA4N_TRACE_EV_GFX_SUBMIT, 0u, 0u, 0u, nextSeq, 0ull, 0ull,
+                    trace_ring::kTraceFlagGfxGl2Inv);
     if (seqOut) *seqOut = nextSeq;
     return kIOReturnSuccess;
 }

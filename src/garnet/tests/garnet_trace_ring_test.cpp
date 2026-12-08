@@ -122,7 +122,52 @@ int main() {
         assert(seenTotal + mpsc.dropped_count() == static_cast<uint64_t>(kNumProducers) * kPerProducer);
     }
 
-    // 4. Perfetto protobuf encoding with overflow drop marker.
+    // 4. Perfetto protobuf encoding with overflow drop marker, PID preservation,
+    //    and kernel-internal GFX submit flags (GL2_INV / kernel VRAM clear).
+    assert(trace_pid_of(1234) == 1234u);
+    assert(trace_pid_of(0) == 0u);
+    assert(trace_pid_of(-1) == 0u);
+    {
+        rdna4n_trace_record pidRec {};
+        pidRec.gpu_tsc_ticks = anc.gpuTscTicks + 500000ull;
+        pidRec.host_abs_ns   = anc.hostAbsNs + 5000000ull;
+        pidRec.event_type    = RDNA4N_TRACE_EV_GFX_SUBMIT;
+        pidRec.engine_id     = 0u;
+        pidRec.session_id    = 7u;
+        pidRec.pid           = trace_pid_of(4321);
+        pidRec.seqno         = 42ull;
+        assert(ring.push(pidRec));
+
+        rdna4n_trace_record gl2Rec {};
+        gl2Rec.gpu_tsc_ticks = anc.gpuTscTicks + 600000ull;
+        gl2Rec.host_abs_ns   = anc.hostAbsNs + 6000000ull;
+        gl2Rec.event_type    = RDNA4N_TRACE_EV_GFX_SUBMIT;
+        gl2Rec.engine_id     = 0u;
+        gl2Rec.session_id    = 0u;
+        gl2Rec.pid           = 0u;
+        gl2Rec.flags         = kTraceFlagGfxGl2Inv;
+        gl2Rec.seqno         = 43ull;
+        gl2Rec.arg0          = 0u;
+        gl2Rec.arg1          = 24u;
+        assert(ring.push(gl2Rec));
+
+        rdna4n_trace_record clrRec = gl2Rec;
+        clrRec.flags = kTraceFlagGfxKernClear;
+        clrRec.seqno = 44ull;
+        assert(ring.push(clrRec));
+
+        rdna4n_trace_record popped[4] {};
+        assert(ring.pop_batch(popped, 4u) == 3u);
+        assert(popped[0].pid == 4321u && popped[0].seqno == 42ull && popped[0].flags == 0u);
+        assert(popped[1].pid == 0u && popped[1].session_id == 0u &&
+               popped[1].seqno == 43ull && popped[1].flags == kTraceFlagGfxGl2Inv);
+        assert(popped[2].seqno == 44ull && popped[2].flags == kTraceFlagGfxKernClear);
+
+        uint8_t pbInternal[256] {};
+        assert(encode_perfetto_record(anc, popped[1], false, pbInternal, sizeof(pbInternal)) > 10u &&
+               pbInternal[0] == 0x0Au);
+    }
+
     uint8_t pb[256] {};
     const size_t n = encode_perfetto_record(anc, batch[0], true, pb, sizeof(pb));
     assert(n > 10u && pb[0] == 0x0Au); // field 1 length-delimited Trace.packet

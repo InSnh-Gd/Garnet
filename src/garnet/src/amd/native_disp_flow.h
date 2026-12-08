@@ -714,6 +714,28 @@ inline int hook_dispatch(E &e, uint32_t cls, uint32_t slot, uint64_t self,
 
 // ---- Display pipe adoption (pre-register) and arming -----------------------
 template <class E>
+inline PipeProbe probe_pipe_with_retry(E &e, uint32_t *verdictOut) {
+    PipeProbe after = e.probe_pipe();
+    uint32_t v = pipe_verdict(after);
+    if (adopt_status_retryable(v)) {
+        const uint64_t t0 = e.now_ns();
+        const uint64_t maxNs = static_cast<uint64_t>(kAdoptMismatchRetryMaxMs) * 1000000ull;
+        uint32_t retries = 0u;
+        while (adopt_status_retryable(v) && retries < kAdoptMismatchMaxRetries) {
+            const uint64_t now = e.now_ns();
+            if (now >= t0 && (now - t0) >= maxNs) break;
+            if (!e.adopt_retry_wait()) break;
+            ++retries;
+            after = e.probe_pipe();
+            v = pipe_verdict(after);
+        }
+        e.note_adopt_retry(retries, v, after);
+    }
+    if (verdictOut) *verdictOut = v;
+    return after;
+}
+
+template <class E>
 inline uint32_t adopt_inner(E &e) {
     if (!e.find_accel()) return kNoAccel;
     if (!e.accel_layout_ok()) return kAccelLayout;
@@ -723,8 +745,8 @@ inline uint32_t adopt_inner(E &e) {
     e.facts_add(kNeedFacts);
     if (!facts_ok(e.facts())) return kFactsOff;
     if (pre == kOk && !e.request_probe()) return kProbeFailed;
-    const PipeProbe after = e.probe_pipe();
-    const uint32_t v = pipe_verdict(after);
+    uint32_t v = kNoPipe;
+    const PipeProbe after = probe_pipe_with_retry(e, &v);
     if (v != kOk) return v;
     if (!e.publish_caps()) return kCapsFailed;
     e.record_adopted(after);
@@ -750,8 +772,7 @@ inline uint32_t refresh_pipes_flow(E &e) {
         if (!e.find_accel()) { st = kNoAccel; break; }
         if (!e.accel_layout_ok()) { st = kAccelLayout; break; }
         if (!e.request_probe()) { st = kProbeFailed; break; }
-        const PipeProbe after = e.probe_pipe();
-        st = pipe_verdict(after);
+        const PipeProbe after = probe_pipe_with_retry(e, &st);
         if (st == kOk) e.record_adopted(after);
     } while (false);
     if (st == kNullPipe) e.note_null_pipe();

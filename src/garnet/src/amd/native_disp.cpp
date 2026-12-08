@@ -612,12 +612,13 @@ struct KernelEnv {
         uint32_t nKnown = 0u;
 
         if (IOService *pri = find_fb()) {
+            // find_fb() already validated primary identity via rdna4_display_primary().
             known[nKnown++] = KnownFb {
                 pri,
                 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pri)),
                 0u,
                 0u,
-                rdna4_display_is_primary(pri),
+                true,
             };
         }
         for (uint32_t idx = 1u; idx <= GARNET_DISP_INDEX_MAX; ++idx) {
@@ -712,6 +713,25 @@ struct KernelEnv {
         const IOReturn rc = gD.accel->requestProbe(1);
         DLOG("pipe adopt: requestProbe(1) -> %#x", (unsigned)rc);
         return rc == kIOReturnSuccess;
+    }
+
+    bool adopt_retry_wait() {
+        if (hung()) return false;
+        IOSleep(rdna4disp::kAdoptMismatchRetrySliceMs);
+        return !hung();
+    }
+
+    void note_adopt_retry(uint32_t retries, uint32_t verdict, const rdna4disp::PipeProbe &p) {
+        if (verdict == rdna4disp::kOk) {
+            DLOG("pipe adopt: back-links settled after %u retries (count=%u verified=%u)",
+                 (unsigned)retries, (unsigned)p.count, (unsigned)p.verifiedCount);
+        } else {
+            DLOG("pipe adopt: mismatch after %u retries (count=%u max=%u verified=%u "
+                 "bAcc=%d bDm=%d bFb=%d fbOurs=%d dupFb=%d)",
+                 (unsigned)retries, (unsigned)p.count, (unsigned)p.maxPipes,
+                 (unsigned)p.verifiedCount, (int)p.backAccel, (int)p.backDm,
+                 (int)p.backFb, (int)p.fbOurs, (int)p.dupFb);
+        }
     }
 
     bool publish_caps() {

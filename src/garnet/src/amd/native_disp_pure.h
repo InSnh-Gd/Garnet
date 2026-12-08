@@ -338,6 +338,14 @@ constexpr uint32_t adopt_precheck(const PipeProbe &before) {
          : kHasPipes;
 }
 
+constexpr uint32_t kAdoptMismatchRetrySliceMs = 20u;
+constexpr uint32_t kAdoptMismatchRetryMaxMs   = 1000u;
+constexpr uint32_t kAdoptMismatchMaxRetries   = kAdoptMismatchRetryMaxMs / kAdoptMismatchRetrySliceMs;
+
+constexpr bool adopt_status_retryable(uint32_t status) {
+    return status == kPipeMismatch;
+}
+
 struct ArmIn {
     bool latchOn;
     bool factsOk;
@@ -908,21 +916,33 @@ struct VblPlan {
     uint64_t periodAbs;
 };
 
+// Reports the most recent completed VBL timestamp (`t <= nowAbs`) for
+// actual_host_time and the upcoming VBL (`next = t + periodAbs > nowAbs`).
 constexpr VblPlan vbl_plan(uint64_t nowAbs, uint64_t delayNs, uint64_t periodNs,
                            uint32_t numer, uint32_t denom) {
     VblPlan p { false, 0ull, 0ull, 0ull };
+    if (delayNs > periodNs) return p;
     uint64_t dAbs = 0ull, pAbs = 0ull;
     if (!ns_to_abs(delayNs, numer, denom, &dAbs) ||
         !ns_to_abs(periodNs, numer, denom, &pAbs) ||
-        pAbs == 0ull) {
+        pAbs == 0ull || dAbs > pAbs) {
         return p;
     }
-    if (dAbs > ~0ull - nowAbs) return p;
-    const uint64_t t = nowAbs + dAbs;
-    if (pAbs > ~0ull - t) return p;
+    uint64_t t = 0ull;
+    uint64_t next = 0ull;
+    if (dAbs == 0ull) {
+        if (pAbs > ~0ull - nowAbs) return p;
+        t    = nowAbs;
+        next = nowAbs + pAbs;
+    } else {
+        if (dAbs > ~0ull - nowAbs) return p;
+        next = nowAbs + dAbs;
+        if (next < pAbs) return p;
+        t = next - pAbs;
+    }
     p.ok        = true;
     p.t         = t;
-    p.next      = t + pAbs;
+    p.next      = next;
     p.periodAbs = pAbs;
     return p;
 }
