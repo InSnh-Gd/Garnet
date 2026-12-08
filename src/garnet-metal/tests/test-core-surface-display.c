@@ -273,8 +273,8 @@ static int mock_shadow_seed_cb(void *ctx,
     out->shadow_seed = m->seed;
     out->last_submit_ns = m->last_submit_ns;
     out->dram_coherent = m->dram_coherent;
-    out->fence_export_token = m->fence_token;
-    out->fence_timeline_value = m->fence_value;
+    out->fence_export_token = __atomic_load_n(&m->fence_token, __ATOMIC_ACQUIRE);
+    out->fence_timeline_value = __atomic_load_n(&m->fence_value, __ATOMIC_ACQUIRE);
     out->status = GARNET_SHADOW_OK;
     return 0;
 }
@@ -308,6 +308,8 @@ static int mock_shadow_bind_cb(void *ctx,
     out->generation = m->generation;
     out->fence_export_token = m->bind_fence_token ? m->bind_fence_token : m->fence_token;
     out->fence_timeline_value = m->bind_fence_value ? m->bind_fence_value : m->fence_value;
+    if (m->bind_fence_token) __atomic_store_n(&m->fence_token, m->bind_fence_token, __ATOMIC_RELEASE);
+    if (m->bind_fence_value) __atomic_store_n(&m->fence_value, m->bind_fence_value, __ATOMIC_RELEASE);
     out->last_submit_ns = m->last_submit_ns;
     out->pitch_bytes = m->pitch_bytes;
     out->dram_coherent = m->dram_coherent;
@@ -816,7 +818,7 @@ static void test_fullbar_default_on_atomic_bind_pitch_and_concurrent_miss(void) 
         .pitch_bytes = 4096u,
         .last_submit_ns = 9000000ull,
         .dram_coherent = 0u,
-        .bind_delay_us = 3000u,
+        .bind_delay_us = 20000u,
     };
     gm_vs_shadow_ops_t sops = {
         .ctx = &sctx,

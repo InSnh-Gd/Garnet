@@ -64,6 +64,9 @@ def build_fingerprint(layout_out: Path, gates_dir: Path) -> dict:
         raise ValueError(
             f"LEAVES count {len(leaves.LEAVES)} != EXPECT_CLASSES {expect_classes}"
         )
+    for _, parent, _ in leaves.LEAVES:
+        if parent not in classes_map:
+            raise ValueError(f"parent class {parent} missing from model.json")
     expect_slots = int(leaves.expected_slots(classes_map))
     if expect_slots <= 0:
         raise ValueError(f"expected slot count must be positive, got {expect_slots}")

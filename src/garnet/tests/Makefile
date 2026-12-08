@@ -32,6 +32,7 @@ TESTS += $(BUILD)/dcn_hdmi_auto_test
 TESTS += $(BUILD)/dcn_secondary_plane_test
 TESTS += $(BUILD)/binding_rom_test
 TESTS += $(BUILD)/dcn_odm_mst_test
+TESTS += $(BUILD)/dcn_multi_display_sim_test
 TESTS += $(BUILD)/dcn_hdmi_modeset_test
 TESTS += $(BUILD)/garnet_s3_pm_test
 TESTS += $(BUILD)/garnet_baco_test
@@ -479,6 +480,9 @@ $(BUILD)/binding_rom_test: $(SRC)/dcn/tests/binding_rom_test.cpp $(SRC)/dcn/dcn4
 
 $(BUILD)/dcn_odm_mst_test: dcn_odm_mst_test.cpp $(SRC)/dcn/dcn_odm_mst_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_mall_pure.h $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_asic.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_odm_mst_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
+
+$(BUILD)/dcn_multi_display_sim_test: dcn_multi_display_sim_test.cpp dml21-oracle/fixture.h $(SRC)/dcn/dcn41_dml21_bridge.cpp $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn_odm_mst_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_mall_pure.h $(SRC)/dcn/dcn_secondary_plane_pure.h $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_asic.h ../../dcn41/dcn41_allow_ranges.h $(BUILD)/dml21-adapter.o $(DML21_OBJS) | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@
 
 $(BUILD)/dcn_hdmi_modeset_test: dcn_hdmi_modeset_test.cpp $(SRC)/dcn/dcn_hdmi_modeset_pure.h $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_hdmi_modeset_test.cpp -o $@

@@ -1249,6 +1249,7 @@ void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
         std::atomic<uint32_t>  awakeCheckViolations { 0u };
         std::atomic<uint32_t>  completedScopes { 0u };
         std::atomic<uint32_t>  allowAttempts { 0u };
+        std::atomic<uint64_t>  maxFakeNow { 5000000000ull };
         std::atomic<bool>      stop { false };
     } stress {};
     stress.dev = &gPmfw.dev;
@@ -1294,6 +1295,7 @@ void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
             uint64_t fakeNow = 5000000000ull;
             while (!sc->stop.load(std::memory_order_acquire)) {
                 fakeNow += 2000000000ull;
+                sc->maxFakeNow.store(fakeNow, std::memory_order_release);
                 uint32_t rearmMs = 0u;
                 (void)amdgpu::gfx_off_idle_timer_tick(*sc->dev, *sc->smu, fakeNow, &rearmMs);
                 sc->allowAttempts.fetch_add(1u, std::memory_order_relaxed);
@@ -1318,7 +1320,7 @@ void test_smu_spin_poll_metrics_cache_and_gfxoff_bypass(Suite &s) {
 
     // Once quiet, two timer ticks (1st consumes ACTIVITY, 2nd closes FAST_OPEN) enter GFXOFF cleanly.
     uint32_t rearmMs = 0u;
-    const uint64_t quietNow = 100000000000ull;
+    const uint64_t quietNow = stress.maxFakeNow.load(std::memory_order_acquire) + 10000000000ull;
     (void)amdgpu::gfx_off_idle_timer_tick(gPmfw.dev, smuCache, quietNow, &rearmMs);
     (void)amdgpu::gfx_off_idle_timer_tick(gPmfw.dev, smuCache, quietNow + 2000000000ull, &rearmMs);
     s.check(!smuCache.gfxoff.hw_disallowed &&
