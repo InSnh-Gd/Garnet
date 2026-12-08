@@ -100,4 +100,10 @@ VkResult garnet_vt_record_transfer(struct garnet_vt_import_device *device, const
                                    struct garnet_vt_transfer_batch *batch);
 VkResult garnet_vt_submit_frame(const struct garnet_video_device *device, struct garnet_vt_frame *frame,
                                 VkCommandBuffer videoCommands, VkSemaphore timeline, uint64_t firstSignal);
+VkResult garnet_vt_submit_video_stage(const struct garnet_video_device *device, struct garnet_vt_frame *frame,
+                                      VkCommandBuffer videoCommands, VkSemaphore timeline, uint64_t signalValue);
+VkResult garnet_vt_submit_transfer_cmd(const struct garnet_video_device *device, VkCommandBuffer transferCommands,
+                                       VkSemaphore timeline, uint64_t waitValue, uint64_t signalValue);
+VkResult garnet_vt_submit_transfer_stage(const struct garnet_video_device *device, struct garnet_vt_frame *frame,
+                                         VkSemaphore timeline, uint64_t waitValue, uint64_t signalValue);
 VkResult garnet_vt_retire_frame(struct garnet_vt_import_device *device, struct garnet_vt_frame *frame, uint64_t timeout);

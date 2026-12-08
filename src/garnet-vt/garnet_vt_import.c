@@ -609,6 +609,74 @@ VkResult garnet_vt_submit_frame(const struct garnet_video_device *device, struct
     return VK_SUCCESS;
 }
 
+VkResult garnet_vt_submit_video_stage(const struct garnet_video_device *device, struct garnet_vt_frame *frame,
+                                      VkCommandBuffer videoCommands, VkSemaphore timeline, uint64_t signalValue) {
+    if (!device || !frame || !videoCommands || frame->timeline || !device->submit || !device->videoQueue ||
+        !timeline || !signalValue)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkTimelineSemaphoreSubmitInfo signal = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .signalSemaphoreValueCount = 1,
+        .pSignalSemaphoreValues = &signalValue,
+    };
+    const VkSubmitInfo request = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = &signal,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &videoCommands,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &timeline,
+    };
+    const VkResult result = device->submit(device->videoQueue, 1, &request, VK_NULL_HANDLE);
+    if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) {
+        frame->timeline = timeline;
+        frame->value = signalValue;
+        frame->transferSubmitted = false;
+    }
+    return result;
+}
+
+VkResult garnet_vt_submit_transfer_cmd(const struct garnet_video_device *device, VkCommandBuffer transferCommands,
+                                       VkSemaphore timeline, uint64_t waitValue, uint64_t signalValue) {
+    if (!device || !transferCommands || !device->submit || !device->graphicsQueue || !timeline || !signalValue)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const uint32_t waitCount = waitValue ? 1u : 0u;
+    const VkTimelineSemaphoreSubmitInfo signal = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = waitCount,
+        .pWaitSemaphoreValues = waitCount ? &waitValue : NULL,
+        .signalSemaphoreValueCount = 1,
+        .pSignalSemaphoreValues = &signalValue,
+    };
+    const VkSubmitInfo request = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = &signal,
+        .waitSemaphoreCount = waitCount,
+        .pWaitSemaphores = waitCount ? &timeline : NULL,
+        .pWaitDstStageMask = waitCount ? &waitStage : NULL,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &transferCommands,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &timeline,
+    };
+    return device->submit(device->graphicsQueue, 1, &request, VK_NULL_HANDLE);
+}
+
+VkResult garnet_vt_submit_transfer_stage(const struct garnet_video_device *device, struct garnet_vt_frame *frame,
+                                         VkSemaphore timeline, uint64_t waitValue, uint64_t signalValue) {
+    if (!frame || !frame->transfers.count || !frame->transfers.commands)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult result = garnet_vt_submit_transfer_cmd(device, frame->transfers.commands, timeline,
+                                                          waitValue, signalValue);
+    if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) {
+        frame->timeline = timeline;
+        frame->value = signalValue;
+        if (result == VK_SUCCESS) frame->transferSubmitted = true;
+    }
+    return result;
+}
+
 VkResult garnet_vt_retire_frame(struct garnet_vt_import_device *device, struct garnet_vt_frame *frame, uint64_t timeout) {
     if (frame->timeline) {
         PFN_vkWaitSemaphores wait = VulkanProc(device, vkWaitSemaphores);

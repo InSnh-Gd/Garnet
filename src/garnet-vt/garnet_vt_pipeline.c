@@ -109,7 +109,7 @@ VkResult garnet_vt_ring_init(const struct garnet_video_device *device, bool enco
                              struct garnet_vt_ring *ring) {
     if (!device || !device->device || !device->getDeviceProcAddr || !ring)
         return VK_ERROR_INITIALIZATION_FAILED;
-    *ring = (struct garnet_vt_ring){ .encode = encode };
+    *ring = (struct garnet_vt_ring){ .device = *device, .encode = encode };
     garnet_vt_telemetry_init(&ring->telemetry, GARNET_VT_DEFAULT_FRAME_DUR_NS);
 
     if (!DeviceProc(vkCreateCommandPool) || !DeviceProc(vkDestroyCommandPool) ||
@@ -225,6 +225,34 @@ VkResult garnet_vt_ring_prepare_surface(const struct garnet_video_device *device
     return VK_SUCCESS;
 }
 
+static VkResult advance_deferred_transfer(struct garnet_vt_ring *ring,
+                                          struct garnet_vt_ring_slot *slot,
+                                          struct garnet_vt_import_device *imports,
+                                          uint64_t timeoutNs,
+                                          bool nonBlocking) {
+    if (!slot->transferPending) return VK_SUCCESS;
+    if (!ring || !imports || !imports->proc || !imports->device || !slot->picture.frame.timeline)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    PFN_vkWaitSemaphores waitFn = (PFN_vkWaitSemaphores)imports->proc(imports->device, "vkWaitSemaphores");
+    if (!waitFn) return VK_ERROR_INITIALIZATION_FAILED;
+
+    const VkSemaphoreWaitInfo waitInfo = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1,
+        .pSemaphores = &slot->picture.frame.timeline,
+        .pValues = &slot->vcnSignalValue,
+    };
+    const uint64_t waitBudget = nonBlocking ? 0ull : (timeoutNs ? timeoutNs : GARNET_VT_DEFAULT_TIMEOUT_NS);
+    const VkResult waited = waitFn(imports->device, &waitInfo, waitBudget);
+    if (waited != VK_SUCCESS) return waited;
+
+    const VkResult submitted = garnet_vt_submit_transfer_stage(&ring->device, &slot->picture.frame,
+                                                               slot->timeline, slot->vcnSignalValue,
+                                                               slot->signalValue);
+    slot->transferPending = false;
+    return submitted;
+}
+
 static VkResult retire_head_slot(struct garnet_vt_ring *ring, struct garnet_vt_import_device *imports,
                                  uint64_t timeoutNs, bool nonBlocking,
                                  garnet_vt_ring_complete_fn completeFn, void *ctx) {
@@ -232,6 +260,19 @@ static VkResult retire_head_slot(struct garnet_vt_ring *ring, struct garnet_vt_i
     struct garnet_vt_ring_slot *slot = &ring->slots[ring->head];
     if (slot->state != GARNET_VT_SLOT_SUBMITTED && slot->state != GARNET_VT_SLOT_WEDGED)
         return VK_ERROR_INITIALIZATION_FAILED;
+
+    if (slot->state == GARNET_VT_SLOT_SUBMITTED && slot->transferPending) {
+        const VkResult adv = advance_deferred_transfer(ring, slot, imports, timeoutNs, nonBlocking);
+        if (nonBlocking && adv == VK_TIMEOUT) return VK_TIMEOUT;
+        if (adv != VK_SUCCESS) {
+            slot->transferPending = false;
+            slot->signalValue = slot->picture.frame.value;
+            slot->state = GARNET_VT_SLOT_WEDGED;
+            ring->poisoned = true;
+            if (completeFn) completeFn(ctx, slot, adv);
+            return adv;
+        }
+    }
 
     const VkResult retired = garnet_vt_retire_surface_image(imports, &slot->picture, nonBlocking ? 0 : timeoutNs);
     if (nonBlocking && retired == VK_TIMEOUT) return VK_TIMEOUT;
@@ -250,6 +291,7 @@ static VkResult retire_head_slot(struct garnet_vt_ring *ring, struct garnet_vt_i
 
     if (retired == VK_SUCCESS) {
         slot->state = GARNET_VT_SLOT_FREE;
+        slot->vcnSignalValue = 0;
         slot->signalValue = 0;
         slot->fenceId = 0;
         slot->submitNs = 0;
@@ -258,6 +300,7 @@ static VkResult retire_head_slot(struct garnet_vt_ring *ring, struct garnet_vt_i
         slot->targetDpbMask = 0;
         slot->hasVideo = false;
         slot->hasTransfer = false;
+        slot->transferPending = false;
         slot->usedStaging = false;
         slot->userData = NULL;
         ring->head = (ring->head + 1u) % GARNET_VT_INFLIGHT_SLOTS;
@@ -272,8 +315,24 @@ VkResult garnet_vt_ring_poll_completed(struct garnet_vt_ring *ring,
     if (!ring || !imports) return VK_ERROR_INITIALIZATION_FAILED;
     while (ring->inFlight > 0) {
         const VkResult res = retire_head_slot(ring, imports, 0, true, completeFn, ctx);
-        if (res == VK_TIMEOUT) return VK_SUCCESS;
+        if (res == VK_TIMEOUT) break;
         if (res != VK_SUCCESS) return res;
+    }
+    /* Promote subsequent VCN-completed slots onto transfer queue in FIFO order without blocking. */
+    for (uint32_t step = 0; step < ring->inFlight; ++step) {
+        struct garnet_vt_ring_slot *slot = &ring->slots[(ring->head + step) % GARNET_VT_INFLIGHT_SLOTS];
+        if (slot->state != GARNET_VT_SLOT_SUBMITTED) break;
+        if (!slot->transferPending) continue;
+        const VkResult res = advance_deferred_transfer(ring, slot, imports, 0, true);
+        if (res == VK_TIMEOUT) break;
+        if (res != VK_SUCCESS) {
+            slot->transferPending = false;
+            slot->signalValue = slot->picture.frame.value;
+            slot->state = GARNET_VT_SLOT_WEDGED;
+            ring->poisoned = true;
+            if (completeFn) completeFn(ctx, slot, res);
+            return res;
+        }
     }
     return VK_SUCCESS;
 }
@@ -335,12 +394,14 @@ VkResult garnet_vt_ring_begin_free_slot(const struct garnet_video_device *device
     slot->state = GARNET_VT_SLOT_RECORDING;
     slot->picture = (struct garnet_vt_surface_image){0};
     slot->downloadImage = VK_NULL_HANDLE;
+    slot->vcnSignalValue = 0;
     slot->signalValue = 0;
     slot->fenceId = 0;
     slot->targetDpbSlot = -1;
     slot->targetDpbMask = 0;
     slot->hasVideo = video;
     slot->hasTransfer = transfer && slot->transferCmd != VK_NULL_HANDLE;
+    slot->transferPending = false;
     slot->usedStaging = false;
     slot->userData = NULL;
     *outSlot = slot;
@@ -354,12 +415,14 @@ void garnet_vt_ring_abort_slot(struct garnet_vt_ring *ring,
     if (imports) (void)garnet_vt_retire_surface_image(imports, &slot->picture, 0);
     slot->picture = (struct garnet_vt_surface_image){0};
     slot->downloadImage = VK_NULL_HANDLE;
+    slot->vcnSignalValue = 0;
     slot->signalValue = 0;
     slot->fenceId = 0;
     slot->targetDpbSlot = -1;
     slot->targetDpbMask = 0;
     slot->hasVideo = false;
     slot->hasTransfer = false;
+    slot->transferPending = false;
     slot->usedStaging = false;
     slot->userData = NULL;
     slot->state = GARNET_VT_SLOT_FREE;
@@ -406,6 +469,7 @@ VkResult garnet_vt_ring_submit_slot(const struct garnet_video_device *device,
     }
 
     slot->state = GARNET_VT_SLOT_SUBMITTED;
+    slot->vcnSignalValue = 0;
     slot->signalValue = slot->picture.frame.value;
     slot->fenceId = fenceId;
     slot->submitNs = garnet_vt_monotonic_ns();
@@ -414,10 +478,107 @@ VkResult garnet_vt_ring_submit_slot(const struct garnet_video_device *device,
     slot->targetDpbMask = targetDpbMask;
     slot->hasVideo = hasVideo;
     slot->hasTransfer = hasTransfer && slot->picture.frame.transfers.count != 0;
+    slot->transferPending = false;
     slot->userData = userData;
     ring->tail = (ring->tail + 1u) % GARNET_VT_INFLIGHT_SLOTS;
     ++ring->inFlight;
     return VK_SUCCESS;
+}
+
+VkResult garnet_vt_ring_submit_slot_deferred(const struct garnet_video_device *device,
+                                             struct garnet_vt_ring *ring,
+                                             struct garnet_vt_ring_slot *slot,
+                                             bool hasVideo, bool hasTransfer,
+                                             uint64_t frameBudgetNs,
+                                             int32_t targetDpbSlot, uint16_t targetDpbMask,
+                                             void *userData) {
+    if (!device || !ring || !slot || slot->state != GARNET_VT_SLOT_RECORDING)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const bool canDefer = hasVideo && hasTransfer &&
+                          slot->picture.frame.toSurface &&
+                          slot->picture.frame.transfers.count != 0u &&
+                          slot->picture.frame.transfers.commands != VK_NULL_HANDLE;
+    if (!canDefer) {
+        return garnet_vt_ring_submit_slot(device, ring, slot, hasVideo, hasTransfer,
+                                          frameBudgetNs, targetDpbSlot, targetDpbMask, userData);
+    }
+
+    VkResult res = VK_SUCCESS;
+    if (slot->hasTransfer && slot->transferCmd)
+        res = DeviceProc(vkEndCommandBuffer)(slot->transferCmd);
+    if (res == VK_SUCCESS && slot->hasVideo && slot->videoCmd)
+        res = DeviceProc(vkEndCommandBuffer)(slot->videoCmd);
+    if (res != VK_SUCCESS) return res;
+
+    if (slot->nextSignal == 0u || slot->nextSignal == UINT64_MAX)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const uint64_t vcnSignal = slot->nextSignal;
+    const uint64_t transferSignal = vcnSignal + 1ull;
+
+    res = garnet_vt_submit_video_stage(device, &slot->picture.frame, slot->videoCmd,
+                                       slot->timeline, vcnSignal);
+    slot->nextSignal += 2ull;
+    const uint64_t fenceId = ring->nextFence++;
+    if (res != VK_SUCCESS) {
+        ring->poisoned = true;
+        if (slot->picture.frame.timeline) {
+            slot->state = GARNET_VT_SLOT_WEDGED;
+            slot->vcnSignalValue = vcnSignal;
+            slot->signalValue = vcnSignal;
+            slot->transferPending = false;
+            slot->fenceId = fenceId;
+            slot->targetDpbSlot = targetDpbSlot;
+            slot->targetDpbMask = targetDpbMask;
+            slot->userData = userData;
+            ring->tail = (ring->tail + 1u) % GARNET_VT_INFLIGHT_SLOTS;
+            ++ring->inFlight;
+        }
+        return res;
+    }
+
+    slot->state = GARNET_VT_SLOT_SUBMITTED;
+    slot->vcnSignalValue = vcnSignal;
+    slot->signalValue = transferSignal;
+    slot->transferPending = true;
+    slot->fenceId = fenceId;
+    slot->submitNs = garnet_vt_monotonic_ns();
+    slot->frameBudgetNs = frameBudgetNs ? frameBudgetNs : ring->telemetry.frameBudgetNs;
+    slot->targetDpbSlot = targetDpbSlot;
+    slot->targetDpbMask = targetDpbMask;
+    slot->hasVideo = true;
+    slot->hasTransfer = true;
+    slot->userData = userData;
+    ring->tail = (ring->tail + 1u) % GARNET_VT_INFLIGHT_SLOTS;
+    ++ring->inFlight;
+    return VK_SUCCESS;
+}
+
+void garnet_vt_ring_commit_deferred_transfer(struct garnet_vt_ring *ring,
+                                             struct garnet_vt_ring_slot *slot,
+                                             VkResult submitResult) {
+    if (!ring || !slot || !slot->transferPending) return;
+    slot->transferPending = false;
+    if (submitResult == VK_SUCCESS) {
+        slot->picture.frame.timeline = slot->timeline;
+        slot->picture.frame.value = slot->signalValue;
+        slot->picture.frame.transferSubmitted = true;
+    } else if (submitResult == VK_ERROR_DEVICE_LOST) {
+        slot->picture.frame.timeline = slot->timeline;
+        slot->picture.frame.value = slot->signalValue;
+        slot->picture.frame.transferSubmitted = false;
+        slot->state = GARNET_VT_SLOT_WEDGED;
+        ring->poisoned = true;
+    } else {
+        slot->picture.frame.transferSubmitted = false;
+        ring->poisoned = true;
+    }
+}
+
+void garnet_vt_ring_cancel_deferred_transfer(struct garnet_vt_ring_slot *slot) {
+    if (!slot || !slot->transferPending) return;
+    slot->transferPending = false;
+    slot->signalValue = slot->vcnSignalValue;
+    slot->picture.frame.transferSubmitted = false;
 }
 
 VkResult garnet_vt_ring_drain(struct garnet_vt_ring *ring,
@@ -441,6 +602,10 @@ bool garnet_vt_ring_try_retire_all(struct garnet_vt_ring *ring,
                                    struct garnet_vt_import_device *imports,
                                    garnet_vt_ring_complete_fn completeFn, void *ctx) {
     if (!ring || !imports) return true;
+    for (uint32_t step = 0; step < ring->inFlight; ++step) {
+        struct garnet_vt_ring_slot *slot = &ring->slots[(ring->head + step) % GARNET_VT_INFLIGHT_SLOTS];
+        if (slot->transferPending) garnet_vt_ring_cancel_deferred_transfer(slot);
+    }
     while (ring->inFlight > 0) {
         const VkResult res = retire_head_slot(ring, imports, 0, true, completeFn, ctx);
         if (res != VK_SUCCESS) return false;
@@ -501,6 +666,22 @@ bool garnet_vt_ring_has_inflight_image(const struct garnet_vt_ring *ring, VkImag
         if ((ring->slots[i].state == GARNET_VT_SLOT_SUBMITTED ||
              ring->slots[i].state == GARNET_VT_SLOT_WEDGED) &&
             ring->slots[i].downloadImage == image)
+            return true;
+    }
+    return false;
+}
+
+bool garnet_vt_ring_has_write_conflict(const struct garnet_vt_ring *ring,
+                                       bool forceDrain,
+                                       uint32_t writtenMask,
+                                       const struct garnet_vt_optimal_image *images,
+                                       uint32_t imageCount) {
+    if (!ring || ring->inFlight == 0u) return false;
+    if (forceDrain) return true;
+    if (!writtenMask || !images) return false;
+    for (uint32_t i = 0u; i < imageCount && i < 32u; ++i) {
+        if ((writtenMask & (1u << i)) && images[i].image &&
+            garnet_vt_ring_has_inflight_image(ring, images[i].image))
             return true;
     }
     return false;

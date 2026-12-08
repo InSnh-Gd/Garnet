@@ -52,6 +52,7 @@ struct garnet_vt_ring_slot {
     struct garnet_vt_surface_image picture;
     VkQueryPool feedback;
     VkImage downloadImage;
+    uint64_t vcnSignalValue;
     uint64_t signalValue;
     uint64_t fenceId;
     uint64_t submitNs;
@@ -60,6 +61,7 @@ struct garnet_vt_ring_slot {
     uint16_t targetDpbMask;
     bool hasVideo;
     bool hasTransfer;
+    bool transferPending;
     bool usedStaging;
     void *userData;
 };
@@ -68,6 +70,7 @@ typedef void (*garnet_vt_ring_complete_fn)(void *ctx, struct garnet_vt_ring_slot
                                            VkResult retireResult);
 
 struct garnet_vt_ring {
+    struct garnet_video_device device;
     struct garnet_vt_ring_slot slots[GARNET_VT_INFLIGHT_SLOTS];
     uint64_t nextFence;
     uint32_t head;
@@ -154,6 +157,19 @@ VkResult garnet_vt_ring_submit_slot(const struct garnet_video_device *device,
                                     uint64_t frameBudgetNs,
                                     int32_t targetDpbSlot, uint16_t targetDpbMask,
                                     void *userData);
+/* Submits only the VCN decode stage immediately and defers the cross-queue transfer submit
+ * until VCN completes, letting consecutive frames pipeline on VCN without blocking the submitter. */
+VkResult garnet_vt_ring_submit_slot_deferred(const struct garnet_video_device *device,
+                                             struct garnet_vt_ring *ring,
+                                             struct garnet_vt_ring_slot *slot,
+                                             bool hasVideo, bool hasTransfer,
+                                             uint64_t frameBudgetNs,
+                                             int32_t targetDpbSlot, uint16_t targetDpbMask,
+                                             void *userData);
+void garnet_vt_ring_commit_deferred_transfer(struct garnet_vt_ring *ring,
+                                             struct garnet_vt_ring_slot *slot,
+                                             VkResult submitResult);
+void garnet_vt_ring_cancel_deferred_transfer(struct garnet_vt_ring_slot *slot);
 VkResult garnet_vt_ring_retire_oldest(struct garnet_vt_ring *ring,
                                       struct garnet_vt_import_device *imports,
                                       uint64_t timeoutNs,
@@ -173,6 +189,11 @@ VkResult garnet_vt_ring_flush_video_step(const struct garnet_video_device *devic
                                          uint64_t timeoutNs);
 bool garnet_vt_ring_has_inflight_staging(const struct garnet_vt_ring *ring);
 bool garnet_vt_ring_has_inflight_image(const struct garnet_vt_ring *ring, VkImage image);
+bool garnet_vt_ring_has_write_conflict(const struct garnet_vt_ring *ring,
+                                       bool forceDrain,
+                                       uint32_t writtenMask,
+                                       const struct garnet_vt_optimal_image *images,
+                                       uint32_t imageCount);
 
 bool garnet_vt_retire_queue_init(struct garnet_vt_retire_queue *q, uint32_t pollIntervalUs);
 bool garnet_vt_retire_queue_enqueue(struct garnet_vt_retire_queue *q, void *session,

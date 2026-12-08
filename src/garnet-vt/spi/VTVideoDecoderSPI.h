@@ -44,6 +44,9 @@ typedef OSStatus (*VTVideoDecoderFunction_DecodeFrame)(VTVideoDecoderRef, VTVide
                                                      VTDecodeFrameFlags, VTDecodeInfoFlags *);
 typedef OSStatus (*VTVideoDecoderFunction_CopySupportedPropertyDictionary)(VTVideoDecoderRef, CFDictionaryRef *);
 typedef OSStatus (*VTVideoDecoderFunction_TBD)();
+typedef OSStatus (*VTVideoDecoderSessionFunction_SetPixelBufferAttributes)(VTVideoDecoderSession, CFDictionaryRef);
+typedef CVPixelBufferPoolRef (*VTVideoDecoderSessionFunction_GetPixelBufferPool)(VTVideoDecoderSession);
+typedef OSStatus (*VTVideoDecoderSessionFunction_CreatePixelBuffer)(VTVideoDecoderSession, CVPixelBufferRef *);
 
 typedef struct {
     CMBaseClassVersion version;

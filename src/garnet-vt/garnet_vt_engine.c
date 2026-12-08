@@ -725,8 +725,8 @@ VkResult garnet_vt_decode_engine_submit(struct garnet_vt_decode_engine *engine,
     }
 
     const uint64_t budget = req->frameBudgetNs ? req->frameBudgetNs : engine->defaultBudgetNs;
-    res = garnet_vt_ring_submit_slot(&engine->handles, &engine->ring, slot, true, true,
-                                     budget, targetSlot, 0, NULL);
+    res = garnet_vt_ring_submit_slot_deferred(&engine->handles, &engine->ring, slot, true, true,
+                                              budget, targetSlot, 0, NULL);
     if (res != VK_SUCCESS) {
         engine->poisoned = true;
         if (targetSlot >= 0) {
