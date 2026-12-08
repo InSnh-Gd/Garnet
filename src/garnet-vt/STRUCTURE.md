@@ -1,6 +1,6 @@
 # `src/garnet-vt` structure
 
-`libgarnetvt.dylib` implements macOS VideoToolbox hardware decode and encode for H.264, HEVC, AV1, VP9, and JPEG 5.0 over RADV Vulkan Video (plus an opt-in native VCN 5.0 `'GRNT'` backend under `GARNET_VCN_NATIVE=1`). It is compiled as C11 (`-fvisibility=hidden`), staged inside `GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib`, and attached through `garnet_video_device.m`.
+`libgarnetvt.dylib` implements macOS VideoToolbox hardware decode and encode for H.264, HEVC, AV1, VP9, and JPEG 5.0. VideoToolbox SPI decoding (`garnet_vt_decoder.c`) routes through RADV Vulkan Video over kernel VCN0/VCN1 (per `docs/adr/0001-defer-vcn5-native-decode.md`), while `garnet_vt_engine.c` (consumed by `GarnetVADriver.bundle` / AppleGVA H.264 & HEVC) uses the direct native VCN 5.0 `'GRNT'` backend by default (`GARNET_VCN_NATIVE=0` falls back to RADV Vulkan Video). It is compiled as C11 (`-fvisibility=hidden`), staged inside `GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib`, and attached through `garnet_video_device.m`.
 
 ## File groups by responsibility
 
@@ -35,11 +35,11 @@
 | `garnet_vt_vp9.{h,c}` | VP9 uncompressed header parser, reference frame refresh tracking, and Vulkan Video picture assembly |
 | `garnet_vt_jpeg.{h,c}`, `garnet_vt_jpeg_pure.h` | Baseline JPEG marker/Huffman/quantization parsing and VCN JPEG 5.0 descriptor packing |
 
-### Optional native VCN 5.0 `'GRNT'` backend (`GARNET_VCN_NATIVE=1`)
+### Direct native VCN 5.0 `'GRNT'` backend (`garnet_vt_engine.c` default ON; `GARNET_VCN_NATIVE=0` kill-switch)
 
 | Files | Responsibilities |
 | --- | --- |
-| `garnet_vcn5_native.{h,c}`, `garnet_vcn5_codecs.c` | Opt-in direct VCN 5.0 unified queue submitter over `'GRNT'` BOs/ring with fail-closed fallback to Vulkan Video |
+| `garnet_vcn5_native.{h,c}`, `garnet_vcn5_codecs.c` | Direct VCN 5.0 unified queue submitter over `'GRNT'` BOs/ring (default primary in `garnet_vt_engine.c` / AppleGVA; deferred in `garnet_vt_decoder.c` & `GarnetMediaExtDecoder.m` per ADR-0001) with fail-closed fallback to Vulkan Video |
 | `garnet_vcn5_abi.h`, `garnet_vcn5_av1_cdf.h` | VCN 5.0 firmware message/IB wire structures and AV1 default CDF tables |
 
 ## Pure-logic headers and host ASan+UBSan tests

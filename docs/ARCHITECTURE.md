@@ -140,7 +140,7 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 | Area | Default-ON or auto (kill-switch) | Opt-in override |
 | --- | --- | --- |
 | Metal device and memory | `GARNET_SHARED_VRAM=auto` (`=0` disables), `GARNET_DYNAMIC_RENDERING` (`=0`), `GARNET_GPL` (`=0`), `GARNET_HIC` (`=0` / `GARNET_NO_HIC=1`), `GARNET_DESC_BUFFER` (`=0`), `GARNET_SHADER_OBJECT` (`=0`), `GARNET_METAL4` (`=0`), `GARNET_MANAGED_DUALCOPY` (`=0`), `GARNET_ASYNC_PREWARM` (`=0`) | `GARNET_ALLOW=1`, `GARNET_NATIVE_PM4=1`, `GARNET_NATIVE_PM4_WS=1`, `GARNET_UNIFIED_LAYOUT=1`, `GARNET_APP_ASYNC_PSO=1`, `GARNET_MANAGED_ADAPTIVE=1` |
-| Scanout, video, and caches | `GARNET_VT` (`GARNET_NO_VT=1` disables), `GARNET_SCANOUT_FLIP` (`=0`), `GARNET_WS_VRAM_SURF` (`=0`) | `GARNET_VCN_NATIVE=1`, `GARNET_WSI_PRESENT_MODE`, `GARNET_NO_HDR_BGRA_SCANOUT=1`, `GARNET_NO_DISK_CACHE=1`, `GARNET_PCACHE_DIR`, `GARNET_VERBOSE=1` |
+| Scanout, video, and caches | `GARNET_VT` (`GARNET_NO_VT=1` disables), `GARNET_VCN_NATIVE` (`=0` disables direct VCN5 in `garnet_vt_engine.c` / AppleGVA), `GARNET_SCANOUT_FLIP` (`=0`), `GARNET_WS_VRAM_SURF` (`=0`) | `GARNET_WSI_PRESENT_MODE`, `GARNET_NO_HDR_BGRA_SCANOUT=1`, `GARNET_NO_DISK_CACHE=1`, `GARNET_PCACHE_DIR`, `GARNET_VERBOSE=1` |
 | FX, AFMF, OpenGL, OpenCL | `GARNET_METALFX_BACKEND=auto`, `GARNET_AFMF_STRICT=1` (`=0` relaxes guard) | `GARNET_AFMF=1` (`=0` hard disable), `GARNET_MLFG_ENABLE=1`, `GARNET_FSR4_PROVIDER_PATH`, `GARNET_MLFG_WEIGHTS_PATH`, `GARNET_GL_ZINK=1`, `GARNET_GL_FALLBACK`, `GARNET_OPENCL_CLSPV` |
 
 ## Hot-path call maps and symptom routing
