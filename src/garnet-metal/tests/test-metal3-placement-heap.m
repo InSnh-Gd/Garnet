@@ -146,6 +146,13 @@ int main(int argc, char **argv) {
             [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill_u32"] error:&err];
         require(fillPso != nil, [NSString stringWithFormat:@"fillPso: %@", err]);
 
+        // Warm up persistent device-lifetime encoder/ring scratch allocations before baselining.
+        @autoreleasepool {
+            id<MTLBuffer> warmBuf = [dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            require(warmBuf != nil, @"warmup buffer failed");
+            fillBufferGPU(q, fillPso, warmBuf, 0u, 1, @"warmup");
+        }
+
         // 1. Private placement heap: disjoint buffers + texture + view + explicit-offset aliasing.
         NSUInteger baseAlloc = dev.currentAllocatedSize;
         @autoreleasepool {
