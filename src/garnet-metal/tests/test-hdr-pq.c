@@ -340,8 +340,11 @@ static void test_classify_truth_table(void) {
           garnet_hdr_parse_colorspace_name("kCGColorSpaceITUR_2100_PQ") == GARNET_CS_ITUR_2100_PQ &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceITUR_2020_PQ") == GARNET_CS_ITUR_2100_PQ &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceExtendedLinearSRGB") == GARNET_CS_EXT_LINEAR_SRGB &&
+          garnet_hdr_parse_colorspace_name("kCGColorSpaceLinearSRGB") == GARNET_CS_EXT_LINEAR_SRGB &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceExtendedLinearDisplayP3") == GARNET_CS_EXT_LINEAR_DISPLAY_P3 &&
+          garnet_hdr_parse_colorspace_name("kCGColorSpaceLinearDisplayP3") == GARNET_CS_EXT_LINEAR_DISPLAY_P3 &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceExtendedLinearITUR_2020") == GARNET_CS_EXT_LINEAR_ITUR_2020 &&
+          garnet_hdr_parse_colorspace_name("kCGColorSpaceLinearITUR_2020") == GARNET_CS_EXT_LINEAR_ITUR_2020 &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceExtendedSRGB") == GARNET_CS_EXT_SRGB &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceSRGB") == GARNET_CS_SDR &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceDisplayP3") == GARNET_CS_SDR &&
@@ -835,6 +838,44 @@ static void test_scanout_health_state_machine(void) {
           garnet_scan_health_note_try_present_reject(&h, 301u) == 0 && h.consec_rejects == 1u &&
           garnet_scan_health_note_try_present_reject(&h, 302u) == 0 && h.consec_rejects == 2u &&
           garnet_scan_health_note_try_present_reject(&h, 303u) == 1 && h.consec_rejects == 3u);
+
+    /* AFK Aerial / lockscreen unhealthy keepalive release: 1..2 rejects or post-acquire
+     * zero-present stall must release HUBP0 cleanly after 2 ticks (~2 s) instead of freezing
+     * for 5 s until the kernel kIdleNs watchdog forces permanent GM_SCANOUT_OFF. */
+    garnet_scan_health_reset(&h);
+    garnet_scan_health_on_acquire(&h);
+    CHECK("post-acquire with 0 presents releases cleanly on 2nd unhealthy keepalive tick",
+          garnet_scan_health_note_unhealthy_tick(&h) == 0 && h.unhealthy_ticks == 1u &&
+          garnet_scan_health_note_unhealthy_tick(&h) == 1 && h.unhealthy_ticks == 2u);
+    garnet_scan_health_on_release(&h, t0, GARNET_SCAN_REACQUIRE_COOLDOWN_NS);
+    CHECK("on_release clears unhealthy_ticks and stays recoverable after cooldown",
+          h.unhealthy_ticks == 0u &&
+          garnet_scan_health_can_acquire(&h, t0 + GARNET_SCAN_REACQUIRE_COOLDOWN_NS) == 1);
+
+    garnet_scan_health_on_acquire(&h);
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("healthy static idle never trips unhealthy keepalive tick",
+          garnet_scan_health_note_unhealthy_tick(&h) == 0 &&
+          garnet_scan_health_note_unhealthy_tick(&h) == 0 &&
+          h.unhealthy_ticks == 0u);
+    CHECK("single unresolved reject releases on 2nd tick, while recovery resets ticks",
+          garnet_scan_health_note_reject(&h) == 0 &&
+          garnet_scan_health_note_unhealthy_tick(&h) == 0 && h.unhealthy_ticks == 1u);
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("good present clears unhealthy_ticks after transient reject",
+          h.unhealthy_ticks == 0u && garnet_scan_health_allow_keepalive(&h) == 1);
+    CHECK("2 rejects followed by idle releases cleanly on 2nd tick",
+          garnet_scan_health_note_reject(&h) == 0 &&
+          garnet_scan_health_note_reject(&h) == 0 &&
+          garnet_scan_health_note_unhealthy_tick(&h) == 0 &&
+          garnet_scan_health_note_unhealthy_tick(&h) == 1);
+
+    /* Live HUBP pixel format change while ACTIVE requires slot rebind, never in-place mutation. */
+    CHECK("live_fmt_needs_rebind enforces rebind only when ACTIVE and format changes",
+          garnet_scan_live_fmt_needs_rebind(1, RDNA4N_SCAN_FMT_ARGB2101010, RDNA4N_SCAN_FMT_ARGB8888) == 1 &&
+          garnet_scan_live_fmt_needs_rebind(1, RDNA4N_SCAN_FMT_ARGB8888, RDNA4N_SCAN_FMT_ARGB2101010) == 1 &&
+          garnet_scan_live_fmt_needs_rebind(1, RDNA4N_SCAN_FMT_ARGB2101010, RDNA4N_SCAN_FMT_ARGB2101010) == 0 &&
+          garnet_scan_live_fmt_needs_rebind(0, RDNA4N_SCAN_FMT_ARGB2101010, RDNA4N_SCAN_FMT_ARGB8888) == 0);
 }
 
 int main(void) {

@@ -61,6 +61,7 @@
 #define GARNET_HDR_PQ_LOCAL_SIZE_Y 8u
 
 #define GARNET_SCAN_MAX_CONSEC_REJECTS    3u
+#define GARNET_SCAN_MAX_UNHEALTHY_TICKS   2u
 #define GARNET_SCAN_IN_CB_REJECT_CAP      4u
 #define GARNET_SCAN_REACQUIRE_COOLDOWN_NS UINT64_C(250000000)
 #define GARNET_SCAN_L10R_UNLATCH_NS       UINT64_C(250000000)
@@ -95,7 +96,8 @@ typedef struct {
     uint8_t  dual_same_geom;
     uint8_t  dual_active;
     uint8_t  in_cb_reject_cnt;
-    uint8_t  reserved[3];
+    uint8_t  unhealthy_ticks;
+    uint8_t  reserved[2];
     uint32_t in_cb_reject_sids[GARNET_SCAN_IN_CB_REJECT_CAP];
     uint64_t reacquire_after_ns;
 } garnet_scan_health_t;
@@ -190,11 +192,14 @@ static inline garnet_colorspace_t garnet_hdr_parse_colorspace_name(const char *n
         !strcmp(name, "kCGColorSpaceITUR_2020_PQ") ||
         !strcmp(name, "kCGColorSpaceITUR_2020_PQ_EOTF"))
         return GARNET_CS_ITUR_2100_PQ;
-    if (!strcmp(name, "kCGColorSpaceExtendedLinearSRGB"))
+    if (!strcmp(name, "kCGColorSpaceExtendedLinearSRGB") ||
+        !strcmp(name, "kCGColorSpaceLinearSRGB"))
         return GARNET_CS_EXT_LINEAR_SRGB;
-    if (!strcmp(name, "kCGColorSpaceExtendedLinearDisplayP3"))
+    if (!strcmp(name, "kCGColorSpaceExtendedLinearDisplayP3") ||
+        !strcmp(name, "kCGColorSpaceLinearDisplayP3"))
         return GARNET_CS_EXT_LINEAR_DISPLAY_P3;
-    if (!strcmp(name, "kCGColorSpaceExtendedLinearITUR_2020"))
+    if (!strcmp(name, "kCGColorSpaceExtendedLinearITUR_2020") ||
+        !strcmp(name, "kCGColorSpaceLinearITUR_2020"))
         return GARNET_CS_EXT_LINEAR_ITUR_2020;
     if (!strcmp(name, "kCGColorSpaceExtendedSRGB"))
         return GARNET_CS_EXT_SRGB;
@@ -639,6 +644,7 @@ static inline void garnet_scan_health_on_acquire(garnet_scan_health_t *h) {
     h->releasing = 0u;
     h->dual_same_geom = 0u;
     h->in_cb_reject_cnt = 0u;
+    h->unhealthy_ticks = 0u;
     h->reacquire_after_ns = 0ull;
 }
 
@@ -647,6 +653,7 @@ static inline void garnet_scan_health_on_present_ok(garnet_scan_health_t *h) {
     h->consec_rejects = 0u;
     h->last_present_ok = 1u;
     h->in_cb_reject_cnt = 0u;
+    h->unhealthy_ticks = 0u;
 }
 
 static inline void garnet_scan_health_set_dual_active(garnet_scan_health_t *h, int dual_active) {
@@ -711,6 +718,7 @@ static inline void garnet_scan_health_on_release(garnet_scan_health_t *h,
     h->last_present_ok = 0u;
     h->releasing = 0u;
     h->in_cb_reject_cnt = 0u;
+    h->unhealthy_ticks = 0u;
     h->reacquire_after_ns = cooldown_ns ? (now_ns + cooldown_ns) : 0ull;
 }
 
@@ -722,6 +730,7 @@ static inline void garnet_scan_health_note_dual_same_geom(garnet_scan_health_t *
     h->last_present_ok = 0u;
     h->releasing = 0u;
     h->in_cb_reject_cnt = 0u;
+    h->unhealthy_ticks = 0u;
     h->reacquire_after_ns = cooldown_ns ? (now_ns + cooldown_ns) : 0ull;
 }
 
@@ -731,6 +740,28 @@ static inline int garnet_scan_health_allow_keepalive(const garnet_scan_health_t 
     if (!h) return 0;
     return !h->releasing && !h->dual_same_geom &&
            h->consec_rejects == 0u && h->last_present_ok != 0u;
+}
+
+/* Called on the 1 Hz keepalive tick while HUBP0 is acquired. When keepalive is suppressed
+ * (1..2 unresolved rejects or zero successful presents after acquire), releases HUBP0 cleanly
+ * after GARNET_SCAN_MAX_UNHEALTHY_TICKS (~2 s) instead of letting HUBP0 freeze for 5 s until
+ * the kernel kIdleNs watchdog trips and permanently forces GM_SCANOUT_OFF. */
+static inline int garnet_scan_health_note_unhealthy_tick(garnet_scan_health_t *h) {
+    if (!h || h->releasing || h->dual_same_geom) return 0;
+    if (garnet_scan_health_allow_keepalive(h)) {
+        h->unhealthy_ticks = 0u;
+        return 0;
+    }
+    if (h->unhealthy_ticks < UINT8_MAX) h->unhealthy_ticks++;
+    return h->unhealthy_ticks >= GARNET_SCAN_MAX_UNHEALTHY_TICKS ? 1 : 0;
+}
+
+/* True when a live HUBP pixel format change is observed while HUBP0 is ACTIVE,
+ * requiring slot release + re-registration rather than mutating live_fmt in place. */
+static inline int garnet_scan_live_fmt_needs_rebind(int scanout_active,
+                                                    uint32_t old_fmt,
+                                                    uint32_t new_fmt) {
+    return (scanout_active && old_fmt != new_fmt) ? 1 : 0;
 }
 
 /* Applies equally to HDR10 and SDR 10-bit so a transient native 10-bit frame never

@@ -1969,11 +1969,30 @@ static void gm_scanout_release_locked(void) {
     garnet_scan_health_on_release(&g_scan.health, 0ull, 0ull);
 }
 
+static _Atomic int g_scanPostReleaseFlushQueued = 0;
+
+static void gm_scanout_schedule_post_release_vs_flush(void) {
+    if (!rdna4_is_ws() || !RDNA4R.ok) return;
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&g_scanPostReleaseFlushQueued, &expected, 1,
+                                                 memory_order_acq_rel, memory_order_relaxed)) {
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        atomic_store_explicit(&g_scanPostReleaseFlushQueued, 0, memory_order_release);
+        if (rdna4_is_ws() && RDNA4R.ok) {
+            (void)gm_vs_cache_flush_idle(&g_vsCache, rdna4_now() + GM_VS_IDLE_FLUSH_NS,
+                                         gm_surface_flush_cb, NULL);
+        }
+    });
+}
+
 static void gm_scanout_release_for_reject_locked(const char *why, uint64_t nowNs) {
     gm_scanout_release_locked();
     gm_scanout_clear_cs_cache();
     g_scan.state = GM_SCANOUT_UNBOUND;
     garnet_scan_health_on_release(&g_scan.health, nowNs, GARNET_SCAN_REACQUIRE_COOLDOWN_NS);
+    gm_scanout_schedule_post_release_vs_flush();
     RDNA4LOG("scanout: released HUBP0 to DisplayPipe (%s); cooldown 250 ms", why ? why : "reject");
 }
 
@@ -2097,6 +2116,7 @@ static void gm_scanout_rebind_mode_change_locked(void) {
             }
         }
     }
+    gm_scanout_schedule_post_release_vs_flush();
     RDNA4LOG("scanout: kernel released plane for display mode change; re-bound %ux%u pitch=%u fmt=%u hdr=%u",
              g_scan.pw, g_scan.ph, g_scan.pitch, g_scan.live_fmt, g_scan.hdr_active);
 }
@@ -2113,26 +2133,53 @@ static void gm_scanout_atexit(void) {
 static void gm_scanout_keepalive_tick(void) {
     pthread_mutex_lock(&g_scanMu);
     if (g_scan.state == GM_SCANOUT_ACTIVE && g_scan.acquired && g_scan.fs &&
-        garnet_scan_health_allow_keepalive(&g_scan.health) &&
         RDNA4R.ok && RDNA4R.dev != VK_NULL_HANDLE) {
-        struct rdna4n_scan_status st;
-        memset(&st, 0, sizeof(st));
-        int rc = g_scan.fs(RDNA4R.dev, &st);
-        gm_scanout_status_verdict_t v = gm_scanout_status_verdict(rc, &st);
-        if (v == GM_SCANOUT_ST_MODE_CHANGE) {
-            gm_scanout_rebind_mode_change_locked();
-        } else if (v == GM_SCANOUT_ST_FAIL_CLOSED) {
-            gm_scanout_off_locked("keep-alive status lost plane");
-        } else if (g_scan.fq) {
-            struct rdna4n_scan_query q;
-            memset(&q, 0, sizeof(q));
-            if (g_scan.fq(RDNA4R.dev, &q) == 0) {
-                garnet_scan_health_set_dual_active(&g_scan.health,
-                                                   (q.flags & RDNA4N_SCANQ_DUAL_ACTIVE) != 0u ? 1 : 0);
-                if ((q.flags & RDNA4N_SCANQ_DUAL_SAME_GEOM) != 0u) {
-                    gm_scanout_release_dual_same_geom_locked(rdna4_now());
+        const uint64_t nowNs = rdna4_now();
+        if (garnet_scan_health_allow_keepalive(&g_scan.health)) {
+            g_scan.health.unhealthy_ticks = 0u;
+            struct rdna4n_scan_status st;
+            memset(&st, 0, sizeof(st));
+            int rc = g_scan.fs(RDNA4R.dev, &st);
+            gm_scanout_status_verdict_t v = gm_scanout_status_verdict(rc, &st);
+            if (v == GM_SCANOUT_ST_MODE_CHANGE) {
+                gm_scanout_rebind_mode_change_locked();
+            } else if (v == GM_SCANOUT_ST_FAIL_CLOSED) {
+                gm_scanout_off_locked("keep-alive status lost plane");
+            } else if (g_scan.fq) {
+                struct rdna4n_scan_query q;
+                memset(&q, 0, sizeof(q));
+                if (g_scan.fq(RDNA4R.dev, &q) == 0) {
+                    garnet_scan_health_set_dual_active(&g_scan.health,
+                                                       (q.flags & RDNA4N_SCANQ_DUAL_ACTIVE) != 0u ? 1 : 0);
+                    if ((q.flags & RDNA4N_SCANQ_DUAL_SAME_GEOM) != 0u) {
+                        gm_scanout_release_dual_same_geom_locked(nowNs);
+                    } else {
+                        uint32_t pitch = 0u;
+                        uint64_t slotBytes = 0ull;
+                        const bool hasRawReg = (g_scan.raw_call != NULL && g_scan.bo_handle != NULL);
+                        if (gm_scanout_query_valid(&q, hasRawReg, &pitch, &slotBytes)) {
+                            const uint32_t newHdr = (q.flags & RDNA4N_SCANQ_HDR10) != 0 ? 1u : 0u;
+                            if (garnet_scan_live_fmt_needs_rebind(1, g_scan.live_fmt, q.hubp_format) ||
+                                q.plane_w != g_scan.pw || q.plane_h != g_scan.ph ||
+                                pitch != g_scan.pitch) {
+                                gm_scanout_release_for_reject_locked(
+                                    "keep-alive detected plane format/geometry change", nowNs);
+                            } else if (newHdr != g_scan.hdr_active) {
+                                g_scan.hdr_active = newHdr;
+                                g_scan.native_l10r_seen = false;
+                                g_scan.last_l10r_ns = 0ull;
+                                g_scan.last_bgra_status_poll_ns = 0ull;
+                                gm_scanout_clear_cs_cache();
+                                RDNA4LOG("scanout: keep-alive updated HDR state -> %u", newHdr);
+                            }
+                        }
+                    }
                 }
             }
+        } else if (garnet_scan_health_note_unhealthy_tick(&g_scan.health) &&
+                   !gm_scanout_any_slot_busy_locked()) {
+            /* Release cleanly before the 5 s kernel kIdleNs watchdog fires and forces GM_SCANOUT_OFF. */
+            gm_scanout_release_for_reject_locked("unhealthy keep-alive timeout", nowNs);
         }
     }
     pthread_mutex_unlock(&g_scanMu);
@@ -3037,6 +3084,27 @@ static bool gm_scanout_refresh_query_locked(uint32_t surfW, uint32_t surfH) {
          pitch != g_scan.pitch || slotBytes != g_scan.slot_bytes);
     if (!geomChanged && q.hubp_format == g_scan.live_fmt && newHdr == g_scan.hdr_active)
         return false;
+    if (garnet_scan_live_fmt_needs_rebind(g_scan.state == GM_SCANOUT_ACTIVE ? 1 : 0,
+                                          g_scan.live_fmt, q.hubp_format)) {
+        /* Never mutate live_fmt while kernel scanout slots are registered for the old format. */
+        const bool busy = gm_scanout_any_slot_busy_locked();
+        if (busy) {
+            gm_scanout_release_for_reject_locked("live HUBP format changed while slots busy", rdna4_now());
+            return false;
+        }
+        gm_scanout_release_locked();
+        gm_scanout_clear_cs_cache();
+        g_scan.state = GM_SCANOUT_UNBOUND;
+        g_scan.pw = q.plane_w;
+        g_scan.ph = q.plane_h;
+        g_scan.pitch = pitch;
+        g_scan.slot_bytes = slotBytes;
+        g_scan.refresh_mhz = q.refresh_mhz;
+        g_scan.live_fmt = q.hubp_format;
+        g_scan.hdr_active = newHdr;
+        gm_scanout_schedule_post_release_vs_flush();
+        return true;
+    }
     if (g_scan.state == GM_SCANOUT_UNBOUND) {
         g_scan.pw = q.plane_w;
         g_scan.ph = q.plane_h;
