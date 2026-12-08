@@ -12,7 +12,7 @@ class GarnetDriver;
 namespace rdna4dcn {
 
 void autoBringupSecondary(GarnetDriver *owner);
-void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh);
+void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh, bool isShortPulse);
 void autoSecondarySuspendForS3(GarnetDriver *owner);
 void autoSecondaryResumeFromS3(GarnetDriver *owner);
 bool autoSecondaryIsActive();

@@ -662,19 +662,21 @@ int main() {
 		}
 
 		// Exhaustive truth table for hdr10_preconditions_met (gate, bt2020, PQ EOTF, SMD Type 1, bpc, depth, req).
+		// Both depth=0 and depth=1 are admitted when linkBpc>=10u; invalid depths (-1, 2) fail closed.
+		static constexpr int32_t kTestDepths[] = { -1, 0, 1, 2 };
 		for (int g = 0; g < 2; ++g) {
 			for (int c20 = 0; c20 < 2; ++c20) {
 				for (int e = 0; e < 2; ++e) {
 					for (int smd = 0; smd < 2; ++smd) {
 						for (int b = 0; b < 2; ++b) {
-							for (int d = 0; d < 2; ++d) {
+							for (int32_t d : kTestDepths) {
 								for (int r = 0; r < 2; ++r) {
 									rdna4edidmodes::CtaColorCaps c {};
 									c.bt2020rgb = (c20 != 0);
 									c.eotfMask  = e ? 0x04u : 0x01u;
 									c.smdMask   = smd ? 0x01u : 0x00u;
 									const bool got = hdr10_preconditions_met(g != 0, c, b ? 10u : 8u, d, r != 0);
-									const bool want = (g && c20 && e && smd && b && d == 1 && r);
+									const bool want = (g && c20 && e && smd && b && (d == 0 || d == 1) && r);
 									expect(got == want, "hdr10_preconditions_met matches exact conjunction");
 								}
 							}

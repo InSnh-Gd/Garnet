@@ -785,6 +785,8 @@ struct MockSecDpHw {
 	uint32_t auxInst = 2u;
 	uint32_t hpdInst = 2u;
 	uint32_t digInst = 2u;
+	uint32_t linkInst = 2u;
+	uint32_t otgInst = 2u;
 	uint8_t cmdBuf[32] {};
 	uint32_t cmdPos = 0u;
 	uint8_t replyBuf[32] {};
@@ -793,6 +795,21 @@ struct MockSecDpHw {
 	uint32_t deniedWrites = 0u;
 	uint32_t phyEnableCalls = 0u;
 	uint32_t phyDisableCalls = 0u;
+	uint32_t dmubEncCalls = 0u;
+	uint32_t raiseClockCalls = 0u;
+	uint32_t lastDispClkKhz = 0u;
+	uint32_t lastDppClkKhz = 0u;
+	uint32_t lastDmubEncDw[4] {};
+	bool digBeReadyBeforeFirstPhyEnable = false;
+	bool dmubEncBeforeFirstPhyEnable = false;
+	bool otgMasterReadyBeforeFifoReset = false;
+	bool failRaiseClocks = false;
+	bool failDomainPg = false;
+	bool failDmubEnc = false;
+	bool failOptcClkOn = false;
+	bool failOtgClkOn = false;
+	bool failOtgMasterEn = false;
+	bool failDigFifoReset = false;
 	bool failUnblank = false;
 
 	static uint64_t key(uint32_t seg, uint32_t off) {
@@ -809,14 +826,23 @@ struct MockSecDpHw {
 			if (absDw >= dcn41_allow_ranges[i].abs_lo && absDw <= dcn41_allow_ranges[i].abs_hi) return true;
 		return false;
 	}
-	void init(uint32_t aux, uint32_t hpd, uint32_t dig) {
+	void init(uint32_t aux, uint32_t hpd, uint32_t dig, uint32_t link = UINT32_MAX, uint32_t otg = UINT32_MAX) {
 		regs.clear();
 		std::memset(dpcdMem, 0, sizeof(dpcdMem));
+		std::memset(lastDmubEncDw, 0, sizeof(lastDmubEncDw));
 		auxInst = aux;
 		hpdInst = hpd;
 		digInst = dig;
+		linkInst = (link == UINT32_MAX) ? dig : link;
+		otgInst = (otg == UINT32_MAX) ? dig : otg;
 		cmdPos = replyLen = replyPos = 0u;
-		deniedWrites = phyEnableCalls = phyDisableCalls = 0u;
+		deniedWrites = phyEnableCalls = phyDisableCalls = dmubEncCalls = raiseClockCalls = 0u;
+		lastDispClkKhz = lastDppClkKhz = 0u;
+		digBeReadyBeforeFirstPhyEnable = false;
+		dmubEncBeforeFirstPhyEnable = false;
+		otgMasterReadyBeforeFifoReset = false;
+		failRaiseClocks = failDomainPg = failDmubEnc = false;
+		failOptcClkOn = failOtgClkOn = failOtgMasterEn = failDigFifoReset = failUnblank = false;
 		dpcdMem[0x202] = 0x77u; // lane 0+1 CR+EQ+SYM
 		dpcdMem[0x203] = 0x77u; // lane 2+3 CR+EQ+SYM
 		dpcdMem[0x204] = 0x01u; // INTERLANE_ALIGN_DONE
@@ -885,6 +911,31 @@ struct MockSecDpHw {
 			regs[key(seg, off)] = val & ~1u;
 			return true;
 		}
+		if (seg == 2u && off == rdna4hdmiauto::kSeg2Domain0PgConfig + otgInst * 2u) {
+			regs[key(seg, off)] = val;
+			if (!failDomainPg && (val & 1u) != 0u && (val & (1u << 8)) == 0u) {
+				regs[key(2u, rdna4hdmiauto::kSeg2Domain0PgStatus + otgInst * 2u)] = 0u;
+			}
+			return true;
+		}
+		if (seg == 2u && off == rdna4modeset::kSeg2OptcInClkCtrl + otgInst * rdna4modeset::kSeg2OdmStride) {
+			uint32_t next = val & ~4u;
+			if ((val & 3u) == 3u && !failOptcClkOn) next |= 4u;
+			regs[key(seg, off)] = next;
+			return true;
+		}
+		if (seg == 2u && off == rdna4modeset::kSeg2Otg0ClkCtrl + otgInst * rdna4modeset::kSeg2OtgStride) {
+			uint32_t next = val & ~(1u << 8);
+			if ((val & 3u) == 3u && !failOtgClkOn) next |= (1u << 8);
+			regs[key(seg, off)] = next;
+			return true;
+		}
+		if (seg == 2u && off == rdna4modeset::kSeg2Otg0Control + otgInst * rdna4modeset::kSeg2OtgStride) {
+			uint32_t next = val & ~(1u << 16);
+			if ((val & 1u) != 0u && !failOtgMasterEn) next |= (1u << 16);
+			regs[key(seg, off)] = next;
+			return true;
+		}
 		if (seg == 2u && off == rdna4modeset::kSeg2Dp0VidStreamCntl + digInst * rdna4modeset::kSeg2DigStride) {
 			uint32_t next = val & ~(1u << 16);
 			if ((val & 1u) != 0u && !failUnblank) next |= (1u << 16);
@@ -892,8 +943,12 @@ struct MockSecDpHw {
 			return true;
 		}
 		if (seg == 2u && off == rdna4modeset::kSeg2Dig0FifoCtrl0 + digInst * rdna4modeset::kSeg2DigStride) {
+			if ((val & 2u) != 0u) {
+				const uint32_t oc = rd(2u, rdna4modeset::kSeg2Otg0Control + otgInst * rdna4modeset::kSeg2OtgStride);
+				if ((oc & (1u << 16)) != 0u) otgMasterReadyBeforeFifoReset = true;
+			}
 			uint32_t next = val & ~(1u << 20);
-			if ((val & 2u) != 0u) next |= (1u << 20);
+			if ((val & 2u) != 0u && !failDigFifoReset) next |= (1u << 20);
 			regs[key(seg, off)] = next;
 			return true;
 		}
@@ -909,10 +964,43 @@ struct MockSecDpHw {
 		hw.wrSeg = [](void *c, uint32_t seg, uint32_t off, uint32_t val) -> bool {
 			return static_cast<MockSecDpHw *>(c)->wr(seg, off, val);
 		};
+		hw.raiseClocks = [](void *c, uint32_t dispKhz, uint32_t dppKhz) -> bool {
+			auto *m = static_cast<MockSecDpHw *>(c);
+			++m->raiseClockCalls;
+			m->lastDispClkKhz = dispKhz;
+			m->lastDppClkKhz = dppKhz;
+			return !m->failRaiseClocks;
+		};
 		hw.phyControl = [](void *c, uint32_t action, uint8_t, uint8_t, uint8_t, uint8_t) -> bool {
 			auto *m = static_cast<MockSecDpHw *>(c);
-			if (action == 1u) ++m->phyEnableCalls;
-			else if (action == 2u) ++m->phyDisableCalls;
+			if (action == 1u) {
+				if (m->phyEnableCalls == 0u) {
+					const uint32_t be = m->linkInst * rdna4modeset::kSeg2DigStride;
+					const uint32_t beClk = m->rd(2u, rdna4modeset::kSeg2Dig0BeClkCntl + be);
+					const uint32_t beEn = m->rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl + be);
+					const uint32_t beCntl = m->rd(2u, rdna4modeset::kSeg2Dig0BeCntl + be);
+					const uint32_t symLink = m->rd(1u, rdna4modeset::kSeg1SymClkAClkEn + m->linkInst);
+					const uint32_t symFe = m->rd(1u, rdna4modeset::kSeg1SymClkAClkEn + m->digInst);
+					m->digBeReadyBeforeFirstPhyEnable =
+					    ((beClk & 0x17u) == 0x10u) && ((beEn & 1u) == 1u) &&
+					    ((beCntl & 7u) == 0u) && (((beCntl >> 28) & 7u) == m->hpdInst) &&
+					    ((beCntl & (0x100u << m->digInst)) != 0u) &&
+					    ((symLink & 1u) == 1u) && ((symFe & 0x10u) == 0x10u);
+					m->dmubEncBeforeFirstPhyEnable = (m->dmubEncCalls >= 1u);
+				}
+				++m->phyEnableCalls;
+			} else if (action == 2u) {
+				++m->phyDisableCalls;
+			}
+			return true;
+		};
+		hw.dmubSubmit = [](void *c, const uint32_t cmd[16]) -> bool {
+			auto *m = static_cast<MockSecDpHw *>(c);
+			if (cmd && cmd[0] == rdna4dpms::kDmubHdrDigEnc) {
+				++m->dmubEncCalls;
+				for (uint32_t i = 0u; i < 4u; ++i) m->lastDmubEncDw[i] = cmd[i];
+				return !m->failDmubEnc;
+			}
 			return true;
 		};
 		hw.nowUs = [](void *) -> uint64_t { return 1000ULL; };
@@ -1073,21 +1161,26 @@ void test_atombios_routing_dp_and_frl_budget() {
 		dpSec.fromAtomBios = true;
 
 		uint8_t trainedRate = 0u;
-		const bool dpOk = bringup_secondary_dp_link(hw, dpSec, dpcd, m1, 100000000u, &trainedRate);
-		expect(dpOk && trainedRate == 0x0au && mock.deniedWrites == 0u && mock.phyEnableCalls >= 1u,
-		       "secondary DP cold-start bringup trains link, programs OTG/DTO/MSA, and stays 100% allowlisted");
+		SecondaryDpBringupDiag diag {};
+		const bool dpOk = bringup_secondary_dp_link(hw, dpSec, dpcd, m1, kDefaultDprefClkHz, &trainedRate, &diag);
+		expect(dpOk && diag.stage == SecondaryDpFailStage::None && trainedRate == 0x0au &&
+		       mock.deniedWrites == 0u && mock.phyEnableCalls >= 1u &&
+		       mock.raiseClockCalls == 1u && mock.digBeReadyBeforeFirstPhyEnable &&
+		       mock.dmubEncBeforeFirstPhyEnable && mock.otgMasterReadyBeforeFifoReset,
+		       "secondary DP cold-start bringup sequences clocks/DIG-BE/DMUB/training/OTG/FIFO cleanly");
 		expect((mock.regs[MockSecDpHw::key(1u, rdna4modeset::kSeg1Otg0PixRateCntl + 2u * 4u)] & 0x1090u) == 0x1090u,
 		       "secondary DP enables DP_DTO pixel clock mode on OTG2");
-		expect((mock.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Otg0Control + 2u * rdna4modeset::kSeg2OtgStride)] & 1u) == 1u,
-		       "secondary DP starts OTG2 MASTER_EN");
+		expect((mock.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Otg0Control + 2u * rdna4modeset::kSeg2OtgStride)] & 0x10001u) == 0x10001u,
+		       "secondary DP starts OTG2 MASTER_EN and verifies CURRENT_MASTER_EN_STATE");
 
-		// Failure path: stream unblank timeout cleans up PHY and stops OTG2.
+		// Failure path: stream unblank timeout reports stage + cleans up PHY and all OTG2/DIG2/DCCG regs.
 		mock.failUnblank = true;
 		const uint32_t disBefore = mock.phyDisableCalls;
-		const bool dpFail = bringup_secondary_dp_link(hw, dpSec, dpcd, m1, 100000000u, &trainedRate);
-		expect(!dpFail && mock.phyDisableCalls > disBefore &&
+		const bool dpFail = bringup_secondary_dp_link(hw, dpSec, dpcd, m1, kDefaultDprefClkHz, &trainedRate, &diag);
+		expect(!dpFail && diag.stage == SecondaryDpFailStage::VidStreamUnblankTimeout &&
+		       mock.phyDisableCalls > disBefore &&
 		       (mock.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Otg0Control + 2u * rdna4modeset::kSeg2OtgStride)] & 1u) == 0u,
-		       "secondary DP unblank failure fails closed by disabling PHY and stopping OTG2");
+		       "secondary DP unblank failure reports exact stage and fails closed by disabling PHY and OTG2");
 	}
 }
 
@@ -1247,6 +1340,243 @@ void test_dynamic_det_handoff_roundtrip() {
 	}
 }
 
+void test_secondary_dp_cold_start_and_rollback() {
+	using namespace rdna4hdmiauto;
+
+	// 1. resolve_dpref_clk_hz derives real DPREFCLK from CLK0 PLL/DFS or primary DP_DTO_MODULO,
+	//    rejecting 100 MHz crystal values and falling back to 720 MHz.
+	{
+		// VCO = 2880 MHz (int=28, frac=0.8 -> 0xCCCC), DID=0x10 (div=16) -> 2880 * 4 / 16 = 720 MHz.
+		const uint32_t pll2880 = 28u | (0xCCCCu << 16);
+		const uint32_t hz720 = resolve_dpref_clk_hz(pll2880, 0x10u, 0u);
+		expect(hz720 >= 719900000u && hz720 <= 720100000u,
+		       "resolve_dpref_clk_hz decodes live 720 MHz DPREFCLK from CLK0 PLL + DFS");
+
+		// VCO = 2400 MHz (int=24, frac=0), DID=0x10 (div=16) -> 600 MHz.
+		expect(resolve_dpref_clk_hz(24u, 0x10u, 0u) == 600000000u,
+		       "resolve_dpref_clk_hz decodes live 600 MHz DPREFCLK from CLK0 PLL + DFS");
+
+		// Missing PLL/DFS falls back to live primary DP_DTO_MODULO (720 MHz).
+		expect(resolve_dpref_clk_hz(0u, 0u, 720000000u) == 720000000u,
+		       "resolve_dpref_clk_hz falls back to live primary DP_DTO_MODULO");
+
+		// Bogus 100 MHz crystal or invalid readings fall back to kDefaultDprefClkHz (720 MHz).
+		expect(resolve_dpref_clk_hz(0xFFFFFFFFu, 0xFFFFFFFFu, 100000000u) == kDefaultDprefClkHz &&
+		       resolve_dpref_clk_hz(0u, 0u, 0u) == kDefaultDprefClkHz,
+		       "resolve_dpref_clk_hz rejects 100 MHz crystal and falls back to 720 MHz");
+	}
+
+	// Build a standard 2560x1440@60 (241.5 MHz) secondary DP mode.
+	uint8_t edid[256] {};
+	initBaseEdid(edid, 0u);
+	writeDtd(edid + 54u, 24150u, 2560u, 160u, 1440u, 41u, 48u, 32u, 3u, 5u, true, false);
+	fixChecksum(edid);
+	rdna4aux::DpcdCaps dpcd {};
+	dpcd.valid = true;
+	dpcd.dpcdRev = 0x14u;
+	dpcd.maxLinkRate = 0x1eu;
+	dpcd.maxLaneCount = 4u;
+	dpcd.enhancedFraming = true;
+	dpcd.tps3Supported = true;
+	dpcd.tps4Supported = true;
+	const auto mode1440 = probe_and_select_dp_mode(edid, 128u, dpcd, 13500u);
+	expect(mode1440.ok && mode1440.isDp && mode1440.dpLinkRate == 0x0au && mode1440.dpLanes == 4u,
+	       "1440p60 DP mode negotiates HBR1 4-lane");
+
+	auto seedLivePrimary = [](MockSecDpHw &m, uint32_t priOtg, uint32_t priDig, uint32_t priLink) {
+		m.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Otg0Control + priOtg * rdna4modeset::kSeg2OtgStride)] = 0x00010201u;
+		m.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Otg0ClkCtrl + priOtg * rdna4modeset::kSeg2OtgStride)] = 0x00000103u;
+		m.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2OptcInClkCtrl + priOtg * rdna4modeset::kSeg2OdmStride)] = 0x00000007u;
+		m.regs[MockSecDpHw::key(2u, kSeg2DccgGateDisable3)] = dccg_gate_disable3_mask(priOtg);
+		m.regs[MockSecDpHw::key(1u, kSeg1DccgGateDisable5)] = (1u << priOtg);
+		m.regs[MockSecDpHw::key(1u, kSeg1DtbclkPCntl)] = (1u << (3u * priOtg + 2u));
+		m.regs[MockSecDpHw::key(1u, rdna4modeset::kSeg1OtgPixRateDiv)] = (2u << (1u + priOtg * 5u));
+		m.regs[MockSecDpHw::key(1u, rdna4modeset::kSeg1SymClkAClkEn + priLink)] = 0x00000001u;
+		m.regs[MockSecDpHw::key(1u, rdna4modeset::kSeg1SymClkAClkEn + priDig)] |= ((priLink << 8) | 0x10u);
+		m.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Dig0BeEnCntl + priLink * rdna4modeset::kSeg2DigStride)] = 1u;
+		m.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Dig0FeEnCntl + priDig * rdna4modeset::kSeg2DigStride)] = 1u;
+	};
+
+	// 2. Parameterized cold-start bringup from power-gated domain across multiple topologies
+	//    including non-identity dig != link (primary on OTG0/DIG0/LINK1).
+	struct TopoCase { uint32_t otg, dig, link, hpd, aux; };
+	const TopoCase cases[] = {
+		{ 1u, 1u, 0u, 1u, 0u },
+		{ 2u, 2u, 2u, 2u, 2u },
+		{ 3u, 3u, 3u, 3u, 3u },
+	};
+	for (const auto &tc : cases) {
+		MockSecDpHw mock;
+		mock.init(tc.aux, tc.hpd, tc.dig, tc.link, tc.otg);
+		seedLivePrimary(mock, /*priOtg=*/0u, /*priDig=*/0u, /*priLink=*/1u);
+		// Start secondary pipe power-gated (PGFSM_PWR_STATUS[31:30] = 2).
+		mock.regs[MockSecDpHw::key(2u, kSeg2Domain0PgStatus + tc.otg * 2u)] = 0x80000000u;
+
+		SecondaryRoute sec {};
+		sec.otg = static_cast<uint8_t>(tc.otg);
+		sec.dig = static_cast<uint8_t>(tc.dig);
+		sec.link = static_cast<uint8_t>(tc.link);
+		sec.pll = static_cast<uint8_t>(tc.link);
+		sec.hpd = static_cast<uint8_t>(tc.hpd);
+		sec.ddcLine = static_cast<uint8_t>(tc.aux);
+		sec.auxLine = static_cast<uint8_t>(tc.aux);
+		sec.isDp = true;
+		sec.fromAtomBios = true;
+
+		uint8_t trainedRate = 0u;
+		SecondaryDpBringupDiag diag {};
+		const bool ok = bringup_secondary_dp_link(
+		    mock.makeHw(), sec, dpcd, mode1440, kDefaultDprefClkHz, &trainedRate, &diag);
+		expect(ok && diag.stage == SecondaryDpFailStage::None && mock.deniedWrites == 0u,
+		       "cold-start DP bringup succeeds from power-gated domain with zero denied writes");
+		expect(mock.digBeReadyBeforeFirstPhyEnable && mock.dmubEncBeforeFirstPhyEnable,
+		       "DIG BE, SYMCLK, DIG_BE_CNTL (HPD/MODE=0), and DMUB encoder setup precede PHY enable");
+		expect(mock.otgMasterReadyBeforeFifoReset,
+		       "OTG_CURRENT_MASTER_EN_STATE == 1 verified before DIG FIFO reset");
+		expect(((mock.rd(2u, kSeg2Domain0PgStatus + tc.otg * 2u) >> 30) & 3u) == 0u,
+		       "secondary pipe power domain ungated cleanly");
+		expect((mock.rd(2u, kSeg2DccgGateDisable3) & dccg_gate_disable3_mask(tc.otg)) ==
+		           dccg_gate_disable3_mask(tc.otg) &&
+		       (mock.rd(1u, kSeg1DccgGateDisable5) & (1u << tc.otg)) != 0u &&
+		       (mock.rd(1u, kSeg1DtbclkPCntl) & (1u << (3u * tc.otg + 2u))) != 0u,
+		       "DCCG_GATE_DISABLE_CNTL3/5 and DTBCLK_P_CNTL enabled for secondary OTG");
+		expect(mock.rd(2u, rdna4modeset::kSeg2OptcMemCfg + tc.otg * rdna4modeset::kSeg2OdmStride) == 0u &&
+		       mock.rd(2u, rdna4modeset::kSeg2Otg0HTimingCntl + tc.otg * rdna4modeset::kSeg2OtgStride) == 0u &&
+		       (mock.rd(2u, kSeg2OppPipe0Control + tc.otg * kSeg2OppPipeStride) & 1u) == 1u,
+		       "OPTC_MEMORY_CONFIG, OTG_H_TIMING_CNTL, and OPP_PIPE_CONTROL programmed");
+		// At 241.5 MHz / 720 MHz DPREFCLK, pixPerCycle must be 0 (not 2 as with bogus 100 MHz!).
+		const uint32_t db = tc.dig * rdna4modeset::kSeg2DigStride;
+		const uint32_t vidTiming = mock.rd(2u, rdna4modeset::kSeg2Dp0VidTiming + db);
+		const uint32_t digFifo = mock.rd(2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db);
+		expect(((vidTiming >> 14) & 3u) == 0u && ((digFifo >> 8) & 3u) == 0u,
+		       "true 720 MHz DPREFCLK keeps pixPerCycle == 0 for 241.5 MHz 1440p60");
+		expect(mock.rd(1u, rdna4modeset::kSeg1DpDto0Modulo + tc.otg * 4u) == kDefaultDprefClkHz,
+		       "DP_DTO_MODULO reflects true 720 MHz DPREFCLK");
+		// Primary OTG0/DIG0/LINK1 bits stay strictly intact.
+		expect(mock.rd(2u, rdna4modeset::kSeg2Otg0Control) == 0x00010201u &&
+		       (mock.rd(2u, kSeg2DccgGateDisable3) & dccg_gate_disable3_mask(0u)) == dccg_gate_disable3_mask(0u) &&
+		       (mock.rd(1u, kSeg1DccgGateDisable5) & 1u) == 1u &&
+		       (mock.rd(1u, kSeg1DtbclkPCntl) & (1u << 2)) != 0u &&
+		       ((mock.rd(1u, rdna4modeset::kSeg1OtgPixRateDiv) >> 1) & 0xfu) == 2u,
+		       "primary OTG0 registers and shared clock slices untouched during secondary bringup");
+	}
+
+	// 3. Failure injection across every critical stage verifies exact SecondaryDpFailStage,
+	//    complete teardown of all secondary clocks/regs, and zero disturbance to live primary OTG0.
+	const SecondaryDpFailStage injectStages[] = {
+		SecondaryDpFailStage::RaiseClocks,
+		SecondaryDpFailStage::PowerDomainUngate,
+		SecondaryDpFailStage::DmubEncoderSetup,
+		SecondaryDpFailStage::OptcInputClkOn,
+		SecondaryDpFailStage::OtgClkOn,
+		SecondaryDpFailStage::OtgMasterEnTimeout,
+		SecondaryDpFailStage::DigFifoResetTimeout,
+		SecondaryDpFailStage::VidStreamUnblankTimeout,
+	};
+	for (SecondaryDpFailStage wantStage : injectStages) {
+		MockSecDpHw mock;
+		mock.init(/*aux=*/0u, /*hpd=*/1u, /*dig=*/1u, /*link=*/0u, /*otg=*/1u);
+		seedLivePrimary(mock, /*priOtg=*/0u, /*priDig=*/0u, /*priLink=*/1u);
+		if (wantStage == SecondaryDpFailStage::PowerDomainUngate) {
+			mock.regs[MockSecDpHw::key(2u, kSeg2Domain0PgStatus + 1u * 2u)] = 0x80000000u;
+			mock.failDomainPg = true;
+		}
+		mock.failRaiseClocks = (wantStage == SecondaryDpFailStage::RaiseClocks);
+		mock.failDmubEnc = (wantStage == SecondaryDpFailStage::DmubEncoderSetup);
+		mock.failOptcClkOn = (wantStage == SecondaryDpFailStage::OptcInputClkOn);
+		mock.failOtgClkOn = (wantStage == SecondaryDpFailStage::OtgClkOn);
+		mock.failOtgMasterEn = (wantStage == SecondaryDpFailStage::OtgMasterEnTimeout);
+		mock.failDigFifoReset = (wantStage == SecondaryDpFailStage::DigFifoResetTimeout);
+		mock.failUnblank = (wantStage == SecondaryDpFailStage::VidStreamUnblankTimeout);
+
+		SecondaryRoute sec {};
+		sec.otg = 1u; sec.dig = 1u; sec.link = 0u; sec.pll = 0u;
+		sec.hpd = 1u; sec.ddcLine = 0u; sec.auxLine = 0u;
+		sec.isDp = true; sec.fromAtomBios = true;
+
+		SecondaryDpBringupDiag diag {};
+		const bool ok = bringup_secondary_dp_link(
+		    mock.makeHw(), sec, dpcd, mode1440, kDefaultDprefClkHz, nullptr, &diag);
+		const char *stName = sec_dp_fail_stage_name(diag.stage);
+		expect(!ok && diag.stage == wantStage && stName && std::strcmp(stName, "unknown") != 0 &&
+		       mock.deniedWrites == 0u,
+		       "failure stage injection reports exact SecondaryDpFailStage with zero denied writes");
+
+		const uint32_t ob = 1u * rdna4modeset::kSeg2OtgStride;
+		const uint32_t odmB = 1u * rdna4modeset::kSeg2OdmStride;
+		const uint32_t db = 1u * rdna4modeset::kSeg2DigStride;
+		const uint32_t be = 0u * rdna4modeset::kSeg2DigStride;
+		// Verify complete secondary teardown:
+		expect((mock.rd(2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db) & 1u) == 0u &&
+		       (mock.rd(2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db) & 3u) == 0u &&
+		       (mock.rd(2u, rdna4modeset::kSeg2Otg0Control + ob) & 1u) == 0u &&
+		       (mock.rd(2u, rdna4modeset::kSeg2Vtg0Control + 1u) & (1u << 31)) == 0u &&
+		       (mock.rd(2u, kSeg2OppPipe0Control + 1u * kSeg2OppPipeStride) & 1u) == 0u &&
+		       (mock.rd(2u, rdna4modeset::kSeg2Otg0ClkCtrl + ob) & 3u) == 0u &&
+		       (mock.rd(2u, rdna4modeset::kSeg2OptcInClkCtrl + odmB) & 3u) == 0u &&
+		       (mock.rd(1u, rdna4modeset::kSeg1Otg0PixRateCntl + 1u * 4u) & 0x1090u) == 0u &&
+		       mock.rd(1u, rdna4modeset::kSeg1DpDto0Modulo + 1u * 4u) == 0u &&
+		       (mock.rd(1u, kSeg1DtbclkPCntl) & (1u << 5)) == 0u &&
+		       (mock.rd(1u, kSeg1DccgGateDisable5) & (1u << 1)) == 0u &&
+		       (mock.rd(2u, kSeg2DccgGateDisable3) & dccg_gate_disable3_mask(1u)) == 0u &&
+		       (mock.rd(2u, rdna4modeset::kSeg2Dig0FeEnCntl + db) & 1u) == 0u &&
+		       (mock.rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl + be) & 1u) == 0u &&
+		       (mock.rd(1u, rdna4modeset::kSeg1SymClkAClkEn + 1u) & 0x710u) == 0u &&
+		       (mock.rd(1u, rdna4modeset::kSeg1SymClkAClkEn + 0u) & 1u) == 0u,
+		       "failCleanup tears down every secondary register and clock cleanly");
+
+		// Verify live primary OTG0 / DIG0 / LINK1 bits remain 100% intact!
+		expect(mock.rd(2u, rdna4modeset::kSeg2Otg0Control) == 0x00010201u &&
+		       mock.rd(2u, rdna4modeset::kSeg2Otg0ClkCtrl) == 0x00000103u &&
+		       mock.rd(2u, rdna4modeset::kSeg2OptcInClkCtrl) == 0x00000007u &&
+		       mock.rd(2u, kSeg2DccgGateDisable3) == dccg_gate_disable3_mask(0u) &&
+		       mock.rd(1u, kSeg1DccgGateDisable5) == 1u &&
+		       mock.rd(1u, kSeg1DtbclkPCntl) == (1u << 2) &&
+		       ((mock.rd(1u, rdna4modeset::kSeg1OtgPixRateDiv) >> 1) & 0xfu) == 2u &&
+		       (mock.rd(1u, rdna4modeset::kSeg1SymClkAClkEn + 1u) & 1u) == 1u &&
+		       (mock.rd(1u, rdna4modeset::kSeg1SymClkAClkEn + 0u) & 0x710u) == ((1u << 8) | 0x10u) &&
+		       mock.rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl + 1u * rdna4modeset::kSeg2DigStride) == 1u &&
+		       mock.rd(2u, rdna4modeset::kSeg2Dig0FeEnCntl) == 1u,
+		       "failCleanup never disturbs primary OTG0, DIG0, LINK1, or shared DCCG/SYMCLK bits");
+	}
+
+	// 4. Short-pulse IRQ_HPD vs long plug/unplug handling in DualDisplayStateMachine.
+	{
+		DualDisplayStateMachine sm {};
+		sm.init(true);
+		// Short pulse while Unplugged or Faulted must NOT trigger a redundant reprobe.
+		expect(sm.on_hpd_event(/*senseHigh=*/true, 1000ULL, /*isShortPulse=*/true) == HpdAction::None &&
+		       !sm.reprobePending,
+		       "short-pulse IRQ_HPD while Unplugged does not schedule spurious reprobe");
+
+		expect(sm.begin_boot_probe(true, true), "boot probe starts");
+		sm.complete_probe({}, {}, false, false, Reason::PipeBringupFailed);
+		expect(sm.state == DualDisplayState::Faulted && sm.consecutiveFailures == 1u, "fault recorded");
+		expect(sm.on_hpd_event(/*senseHigh=*/true, 1050ULL, /*isShortPulse=*/true) == HpdAction::None &&
+		       !sm.reprobePending && sm.consecutiveFailures == 1u,
+		       "post-failure short-pulse IRQ_HPD does not trigger redundant reprobe or burn retries");
+
+		// Long plug while Faulted (under retry cap) still schedules debounced reprobe.
+		expect(sm.on_hpd_event(/*senseHigh=*/true, 1200ULL, /*isShortPulse=*/false) == HpdAction::ScheduleReprobe &&
+		       sm.poll_reprobe_due(1400ULL),
+		       "long HPD plug schedules debounced reprobe");
+		SecondaryRoute rt {};
+		rt.otg = 1u; rt.dig = 1u; rt.link = 0u; rt.hpd = 1u; rt.isDp = true;
+		sm.complete_probe(rt, mode1440, true, true);
+		expect(sm.state == DualDisplayState::Active, "secondary becomes Active");
+
+		// Short pulse while Active requests CheckLink without tearing down the live display.
+		expect(sm.on_hpd_event(/*senseHigh=*/true, 2000ULL, /*isShortPulse=*/true) == HpdAction::CheckLink &&
+		       sm.state == DualDisplayState::Active,
+		       "short-pulse IRQ_HPD while Active requests CheckLink and keeps display Active");
+
+		// Disconnect (senseHigh=false) still tears down even if flagged short.
+		expect(sm.on_hpd_event(/*senseHigh=*/false, 2500ULL, /*isShortPulse=*/true) == HpdAction::Teardown &&
+		       sm.state == DualDisplayState::Unplugged,
+		       "HPD sense low always tears down live secondary display");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -1257,6 +1587,7 @@ int main() {
 	test_dpms_hpd_s3_state_machine_and_isolation();
 	test_atombios_routing_dp_and_frl_budget();
 	test_dynamic_det_handoff_roundtrip();
+	test_secondary_dp_cold_start_and_rollback();
 	std::printf("dcn_hdmi_auto_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

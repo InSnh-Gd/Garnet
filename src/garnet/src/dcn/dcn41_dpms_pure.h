@@ -189,21 +189,22 @@ inline bool build_phy_control_cmd(DmubCmd *cmd, const rdna4aux::ActiveOutput &ou
 		uint8_t modeLaneSet = 0u;
 		uint8_t laneCount = lanes;
 		uint32_t pclkKhz = symClkKhz;
-		uint8_t connObjId = 0u;
-		if (action == 2u) {
+		uint8_t digFeSel = 0u;
+		const uint8_t connObjId = kConnObjIdDp;
+		if (action == 1u) {
+			digFeSel = static_cast<uint8_t>(1u << out.dig);
+		} else if (action == 2u) {
 			atomAction = kAtomXmitDisable;
 			laneCount = 0u;
 			pclkKhz = 0u;
-			connObjId = kConnObjIdDp;
 		} else if (action == 3u) {
 			atomAction = kAtomXmitSetDrive;
 			modeLaneSet = static_cast<uint8_t>((swing & 3u) | ((preEmph & 3u) << 3));
-			connObjId = kConnObjIdDp;
-		} else if (action != 1u) {
+		} else {
 			return false;
 		}
 		build_dmub_transmitter_control(cmd, phyId, atomAction, modeLaneSet, laneCount,
-		                               pclkKhz, hpdSel, 0u, connObjId, 0u);
+		                               pclkKhz, hpdSel, digFeSel, connObjId, 0u);
 		return true;
 	}
 

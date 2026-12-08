@@ -656,6 +656,49 @@ int main() {
 			       diag.failedBlock == 1u && diag.growPhase,
 			       "cross-mapped single-pipe HUBP1 (OTG2 lit, OTG1 off) is strictly polled as active");
 		}
+
+		// (f) expand_single_pipe_det clears leaked inactive DET1 even when DET0 >= targetSegs (e.g. 17 >= 9),
+		//     and zero_inactive_pipe_det safely rolls back an inactive pipe while refusing live/ODM pipes.
+		{
+			MockDet m;
+			m.initLiveRx9060Xt();
+			m.regs[kSeg2 + kSeg2Det0Ctrl + 0u] = 0x00001111u; // DET0 = 17 (>= 9)
+			m.regs[kSeg2 + kSeg2Det0Ctrl + 1u] = 0x00000303u; // leaked DET1 = 3
+			m.regs[kSeg2 + kSeg2Det0Ctrl + 2u] = 0u;
+			m.regs[kSeg2 + kSeg2Det0Ctrl + 3u] = 0u;
+			const auto rLeak = expand_single_pipe_det(m.makeHw(), 0u, kTargetDet0Segs);
+			expect(rLeak.status == kOk && rLeak.det0Before == 17u && rLeak.det0After == 17u &&
+			       m.regs[kSeg2 + kSeg2Det0Ctrl + 0u] == 0x00001111u &&
+			       m.regs[kSeg2 + kSeg2Det0Ctrl + 1u] == 0u &&
+			       m.writeOrder.size() == 1u && m.writeOrder[0] == kSeg2Det0Ctrl + 1u &&
+			       m.deniedWrites == 0u,
+			       "expand_single_pipe_det clears leaked inactive DET1 while preserving DET0=17");
+
+			m.writeOrder.clear();
+			const auto rClean = expand_single_pipe_det(m.makeHw(), 0u, kTargetDet0Segs);
+			expect(rClean.status == kAlreadyExpanded && m.writeOrder.empty(),
+			       "subsequent expand_single_pipe_det is a zero-write no-op once inactive DETs are 0");
+
+			// Direct zero_inactive_pipe_det rollback on inactive pipe 1.
+			m.regs[kSeg2 + kSeg2Det0Ctrl + 1u] = 0x00000303u;
+			m.writeOrder.clear();
+			expect(zero_inactive_pipe_det(m.makeHw(), 1u) == kOk &&
+			       m.regs[kSeg2 + kSeg2Det0Ctrl + 1u] == 0u && m.writeOrder.size() == 1u &&
+			       m.deniedWrites == 0u,
+			       "zero_inactive_pipe_det zeroes leaked DET1 cleanly");
+			m.writeOrder.clear();
+			expect(zero_inactive_pipe_det(m.makeHw(), 1u) == kOk && m.writeOrder.empty(),
+			       "zero_inactive_pipe_det is a zero-write no-op when pipe DET is already 0");
+
+			// Refuses live primary pipe 0 and live 2:1 ODM partner pipe 1.
+			expect(zero_inactive_pipe_det(m.makeHw(), 0u) == kSkippedMultiPipe,
+			       "zero_inactive_pipe_det refuses active primary pipe 0");
+			m.regs[kSeg2 + kSeg2Optc0DataSrcSel] = 1u | (0u << 16u) | (1u << 20u);
+			expect(zero_inactive_pipe_det(m.makeHw(), 1u) == kSkippedMultiPipe,
+			       "zero_inactive_pipe_det refuses active 2:1 ODM combine partner pipe 1");
+			expect(zero_inactive_pipe_det(m.makeHw(), kNumPipes) == kIoError,
+			       "zero_inactive_pipe_det rejects out-of-range pipe index");
+		}
 	}
 
 	std::printf("dcn41_det_test: %d checks, %d failed\n", gChecks, gFail);

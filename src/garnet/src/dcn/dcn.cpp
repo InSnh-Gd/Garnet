@@ -1084,56 +1084,83 @@ void recoverVupdateAckUnderTxn(uint32_t pipeIdx, bool verifyPending) {
 
 bool vupdateHealNeeded() {
     return __atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) &&
-           __atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE);
+           (__atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gDcn.hpdAckRecoveryNeeded, __ATOMIC_ACQUIRE));
 }
 
-uint32_t healLatchedVupdateBeforeRelease() {
+uint32_t healLatchedVupdateBeforeRelease(HealedHpdBatch *hpdOut) {
+    if (hpdOut) hpdOut->count = 0u;
     if (!vupdateHealNeeded() || !rdna4displaytxn::held()) return 0u;
 
-    uint32_t targetPipes[2];
-    uint32_t pipeCount = 0u;
-    if (__atomic_load_n(&gDcn.primaryVblEnabled, __ATOMIC_ACQUIRE) &&
-        gDcn.primaryVblOtg < DCN41_NUM_PIPES) {
-        targetPipes[pipeCount++] = gDcn.primaryVblOtg;
-    }
-    if (gDcn.srcEnabled && gDcn.srcKind == DCN41_IRQ_VUPDATE_NO_LOCK &&
-        gDcn.srcInst < DCN41_NUM_PIPES) {
-        if (pipeCount == 0u || targetPipes[0] != gDcn.srcInst) {
-            targetPipes[pipeCount++] = gDcn.srcInst;
+    uint32_t recovered = 0u;
+    if (__atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE)) {
+        uint32_t targetPipes[2];
+        uint32_t pipeCount = 0u;
+        if (__atomic_load_n(&gDcn.primaryVblEnabled, __ATOMIC_ACQUIRE) &&
+            gDcn.primaryVblOtg < DCN41_NUM_PIPES) {
+            targetPipes[pipeCount++] = gDcn.primaryVblOtg;
+        }
+        if (gDcn.srcEnabled && gDcn.srcKind == DCN41_IRQ_VUPDATE_NO_LOCK &&
+            gDcn.srcInst < DCN41_NUM_PIPES) {
+            if (pipeCount == 0u || targetPipes[0] != gDcn.srcInst) {
+                targetPipes[pipeCount++] = gDcn.srcInst;
+            }
+        }
+
+        for (uint32_t idx = 0u; idx < pipeCount; ++idx) {
+            const uint32_t pipe = targetPipes[idx];
+            if (idx > 0u) __atomic_store_n(&gDcn.irqAckRecoveryNeeded, true, __ATOMIC_RELEASE);
+            IOLock *scanLk = (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u && pipe == gScan.otg)
+                ? gScan.lock
+                : nullptr;
+            if (scanLk) IOLockLock(scanLk);
+            const bool pendingBefore = __atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE);
+            recoverVupdateAckUnderTxn(pipe, false);
+            if (pendingBefore && !__atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE)) {
+                ++recovered;
+            }
+            if (scanLk) IOLockUnlock(scanLk);
+        }
+        if (pipeCount == 0u) {
+            __atomic_store_n(&gDcn.irqAckRecoveryNeeded, false, __ATOMIC_RELEASE);
         }
     }
 
-    uint32_t recovered = 0u;
-    for (uint32_t idx = 0u; idx < pipeCount; ++idx) {
-        const uint32_t pipe = targetPipes[idx];
-        if (idx > 0u) __atomic_store_n(&gDcn.irqAckRecoveryNeeded, true, __ATOMIC_RELEASE);
-        IOLock *scanLk = (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u && pipe == gScan.otg)
-            ? gScan.lock
-            : nullptr;
-        if (scanLk) IOLockLock(scanLk);
-        const bool pendingBefore = __atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE);
-        recoverVupdateAckUnderTxn(pipe, false);
-        if (pendingBefore && !__atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE)) {
-            ++recovered;
-        }
-        if (scanLk) IOLockUnlock(scanLk);
-    }
-    if (__atomic_load_n(&gDcn.hpdAckRecoveryNeeded, __ATOMIC_ACQUIRE) &&
-        __atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE)) {
-        const uint32_t armedMask = __atomic_load_n(&gDcn.primaryHpdMask, __ATOMIC_ACQUIRE);
-        gDcn.tag = "hpdheal";
-        for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
-            if ((armedMask & (1u << p)) == 0u) continue;
-            const uint32_t st = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4hpd::hpd_status_reg(p));
-            if (st != 0xffffffffu && (st & rdna4hpd::kHpdAnyIrqStatusMask) != 0u) {
-                const uint8_t pin = static_cast<uint8_t>(p);
-                (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin });
-                (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD_RX, pin });
+    if (__atomic_load_n(&gDcn.hpdAckRecoveryNeeded, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE)) {
+            uint32_t armedMask = __atomic_load_n(&gDcn.primaryHpdMask, __ATOMIC_ACQUIRE);
+            if (gDcn.primaryHpdPin < DCN41_NUM_HPD) {
+                armedMask |= (1u << gDcn.primaryHpdPin);
+            }
+            gDcn.tag = "hpdheal";
+            for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+                if ((armedMask & (1u << p)) == 0u) continue;
+                const uint32_t st = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4hpd::hpd_status_reg(p));
+                if (st != 0xffffffffu && (st & rdna4hpd::kHpdAnyIrqStatusMask) != 0u) {
+                    const uint8_t pin = static_cast<uint8_t>(p);
+                    if (hpdOut && hpdOut->count < 4u) {
+                        HealedHpdEvent &ev = hpdOut->events[hpdOut->count++];
+                        ev.pin = pin;
+                        ev.isShortPulse = ((st & rdna4hpd::kHpdRxIntStatusMask) != 0u) &&
+                                          ((st & rdna4hpd::kHpdIntStatusMask) == 0u);
+                        ev.senseHigh = rdna4hpd::hpd_sense_delayed(st);
+                    }
+                    (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin });
+                    (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD_RX, pin });
+                    ++recovered;
+                }
             }
         }
         __atomic_store_n(&gDcn.hpdAckRecoveryNeeded, false, __ATOMIC_RELEASE);
     }
     return recovered;
+}
+
+void dispatchHealedHpdEvents(const HealedHpdBatch &batch) {
+    for (uint32_t i = 0u; i < batch.count && i < 4u; ++i) {
+        const HealedHpdEvent &ev = batch.events[i];
+        garnet_primary_fb_notify_hpd(ev.pin, ev.isShortPulse, ev.senseHigh);
+    }
 }
 
 void primaryVblRecoverAckIfNeeded(uint32_t otg) {
@@ -1250,25 +1277,72 @@ bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable) {
 }
 
 void primaryHpdRecoverAck(uint32_t hpd) {
-    if (hpd >= DCN41_NUM_HPD) return;
+    if (hpd != 0xFFFFFFFFu && hpd >= DCN41_NUM_HPD) return;
     if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return;
-    rdna4_display_txn lease(rdna4peer::kLeaseLocalDisplay);
-    if (!lease.ok) return;
 
-    bool shouldAck = __atomic_load_n(&gDcn.hpdAckRecoveryNeeded, __ATOMIC_ACQUIRE);
-    if (!shouldAck) {
-        const uint32_t statusWord = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4hpd::hpd_status_reg(hpd));
-        if (statusWord != 0xffffffffu && (statusWord & rdna4hpd::kHpdAnyIrqStatusMask) != 0u) {
-            shouldAck = true;
+    uint32_t preMask = __atomic_load_n(&gDcn.primaryHpdMask, __ATOMIC_ACQUIRE);
+    if (hpd < DCN41_NUM_HPD) {
+        preMask |= (1u << hpd);
+    }
+    if (gDcn.primaryHpdPin < DCN41_NUM_HPD &&
+        __atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE)) {
+        preMask |= (1u << gDcn.primaryHpdPin);
+    }
+    bool needLease = __atomic_load_n(&gDcn.hpdAckRecoveryNeeded, __ATOMIC_ACQUIRE);
+    if (!needLease) {
+        for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+            if ((preMask & (1u << p)) == 0u) continue;
+            const uint32_t st = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4hpd::hpd_status_reg(p));
+            if (st != 0xffffffffu && (st & rdna4hpd::kHpdAnyIrqStatusMask) != 0u) {
+                needLease = true;
+                break;
+            }
         }
     }
-    if (!shouldAck) return;
+    if (!needLease) return;
 
-    const uint8_t pin = static_cast<uint8_t>(hpd);
-    gDcn.tag = "hpdrecov";
-    (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin });
-    (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD_RX, pin });
-    __atomic_store_n(&gDcn.hpdAckRecoveryNeeded, false, __ATOMIC_RELEASE);
+    HealedHpdBatch batch {};
+    {
+        rdna4_display_txn lease(rdna4peer::kLeaseLocalDisplay);
+        if (!lease.ok) return;
+
+        uint32_t scanMask = __atomic_load_n(&gDcn.primaryHpdMask, __ATOMIC_ACQUIRE);
+        if (hpd < DCN41_NUM_HPD) {
+            scanMask |= (1u << hpd);
+        }
+        if (gDcn.primaryHpdPin < DCN41_NUM_HPD &&
+            __atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE)) {
+            scanMask |= (1u << gDcn.primaryHpdPin);
+        }
+
+        const bool recoveryFlagged = __atomic_load_n(&gDcn.hpdAckRecoveryNeeded, __ATOMIC_ACQUIRE);
+        gDcn.tag = "hpdrecov";
+        for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+            if ((scanMask & (1u << p)) == 0u) continue;
+            const uint32_t st = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4hpd::hpd_status_reg(p));
+            const bool latched = (st != 0xffffffffu && (st & rdna4hpd::kHpdAnyIrqStatusMask) != 0u);
+            if (!latched && !(recoveryFlagged && p == hpd)) continue;
+            const uint8_t pin = static_cast<uint8_t>(p);
+            if (latched && batch.count < 4u) {
+                HealedHpdEvent &ev = batch.events[batch.count++];
+                ev.pin = pin;
+                ev.isShortPulse = ((st & rdna4hpd::kHpdRxIntStatusMask) != 0u) &&
+                                  ((st & rdna4hpd::kHpdIntStatusMask) == 0u);
+                ev.senseHigh = rdna4hpd::hpd_sense_delayed(st);
+            }
+            (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin });
+            (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD_RX, pin });
+        }
+        __atomic_store_n(&gDcn.hpdAckRecoveryNeeded, false, __ATOMIC_RELEASE);
+    }
+
+    if (batch.count > 0u) {
+        dispatchHealedHpdEvents(batch);
+    }
+}
+
+void primaryHpdRecoverAckAll() {
+    primaryHpdRecoverAck(0xFFFFFFFFu);
 }
 
 void primaryHpdShutdown() {

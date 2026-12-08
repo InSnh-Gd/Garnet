@@ -380,9 +380,13 @@ constexpr bool ctaHdr10Supported(const rdna4edidmodes::CtaColorCaps &cta) {
 }
 
 // All preconditions required to drive live DP 1.4 / HDMI HDR10 signaling (PQ + BT.2020 + SMD Type 1).
+// macOS WindowServer drives 10-bit/FP16 HDR surfaces via native scanout while leaving IOFramebuffer
+// depth at either 0 (32-bit SDR surface depth) or 1 (30-bit ARGB2101010 surface depth); wire bpc is
+// enforced independently via linkBpc >= 10u.
 constexpr bool hdr10_preconditions_met(bool hdr10Gate, const rdna4edidmodes::CtaColorCaps &cta,
                                        uint8_t linkBpc, int32_t depth, bool hdrRequested) {
-	return hdr10Gate && ctaHdr10Supported(cta) && linkBpc >= 10u && depth == 1 && hdrRequested;
+	return hdr10Gate && ctaHdr10Supported(cta) && linkBpc >= 10u &&
+	       (depth == 0 || depth == 1) && hdrRequested;
 }
 
 inline bool planeFormatForDepth(int32_t depth, PlaneFormatSpec *out) {

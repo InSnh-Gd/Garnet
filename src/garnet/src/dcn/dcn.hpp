@@ -68,14 +68,27 @@ uint32_t dpPreflight(uint32_t observedOtg,
 uint32_t state(uint64_t verbArg, uint64_t *replyOut, unsigned replyCap);
 
 // Primary framebuffer VBLANK and HPD interrupt controls.
+struct HealedHpdEvent {
+    uint8_t pin { 0u };
+    bool    isShortPulse { false };
+    bool    senseHigh { false };
+};
+
+struct HealedHpdBatch {
+    HealedHpdEvent events[4] {};
+    uint32_t       count { 0u };
+};
+
 bool primaryVblIrqSet(GarnetDriver *drv, uint32_t pipeIdx, bool enable);
 void primaryVblRecoverAckIfNeeded(uint32_t pipeIdx);
 void primaryVblShutdown();
 bool vupdateHealNeeded();
-uint32_t healLatchedVupdateBeforeRelease();
+uint32_t healLatchedVupdateBeforeRelease(HealedHpdBatch *hpdOut = nullptr);
+void dispatchHealedHpdEvents(const HealedHpdBatch &batch);
 
 bool primaryHpdIrqSet(GarnetDriver *drv, uint32_t hpdPin, bool enable);
 void primaryHpdRecoverAck(uint32_t hpdPin);
+void primaryHpdRecoverAckAll();
 void primaryHpdShutdown();
 
 // DAL DMUB firmware handoff, FAMS2 routing, and clock snapshot bridge.
@@ -182,7 +195,7 @@ bool scdcProbeLine(GarnetDriver *drv, uint32_t lineIdx, uint8_t *sinkVerOut);
 
 bool dualDisplayLatchedOn();
 void autoBringupSecondary(GarnetDriver *drv);
-void autoSecondaryOnHpd(GarnetDriver *drv, uint32_t hpdPin, bool senseActive);
+void autoSecondaryOnHpd(GarnetDriver *drv, uint32_t hpdPin, bool senseActive, bool isShortPulse);
 void autoSecondarySuspendForS3(GarnetDriver *drv);
 void autoSecondaryResumeFromS3(GarnetDriver *drv);
 bool autoSecondaryIsActive();

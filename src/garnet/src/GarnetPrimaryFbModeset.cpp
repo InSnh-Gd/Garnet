@@ -698,7 +698,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         if (!fHdmiCaps.valid) {
             (void)rdna4hdmiauto::parse_hdmi_cta_caps(fEdid, fEdidLen, &fHdmiCaps);
         }
-        const uint8_t wantBpc = (depth == 1 && fSinkMaxBpc >= 10u && effectiveLinkBpcCap >= 10u) ? 10u : 8u;
+        const uint8_t wantBpc =
+            ((depth == 1 || fHdrRequested) && fSinkMaxBpc >= 10u && effectiveLinkBpcCap >= 10u) ? 10u : 8u;
         const bool wantHdr = rdna4fbprimary::hdr10_preconditions_met(
             fHdr10Gate, fCtaCaps, wantBpc, static_cast<int32_t>(depth), fHdrRequested);
 
@@ -809,8 +810,10 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, 
     if (outHdrChanged) *outHdrChanged = false;
     if (outHdrActive) *outHdrActive = fHdrActive;
 
+    const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30BitLocked(), fLinkBpcCap);
+    const uint8_t effHdrLinkBpc = (fLinkBpc < colorCap) ? fLinkBpc : colorCap;
     const bool want = rdna4fbprimary::hdr10_preconditions_met(
-        fHdr10Gate, fCtaCaps, fLinkBpc, fCurrentDepth, fHdrRequested);
+        fHdr10Gate, fCtaCaps, effHdrLinkBpc, fCurrentDepth, fHdrRequested);
     if (want == fHdrActive && !want) return;
 
     GarnetDriver *drv = retainOwnerDriver();

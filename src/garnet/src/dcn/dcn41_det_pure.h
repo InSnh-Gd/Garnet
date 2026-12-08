@@ -175,16 +175,15 @@ inline ExpandResult expand_single_pipe_det(const Hw &hw, uint32_t activeOtg,
 	res.compbufCur = (compProg > compCur) ? compProg : compCur;
 	res.det0Before = (detRaw & kDetCurMask) >> kDetCurShift;
 	res.det0After = res.det0Before;
-	if (res.det0Before >= targetSegs) {
-		res.status = kAlreadyExpanded;
-		return res;
-	}
-	if (res.compbufCur + targetSegs > kUefiCrbBudgetSegs) {
+	const bool alreadyAtTarget = (res.det0Before >= targetSegs);
+	if (!alreadyAtTarget && (res.compbufCur + targetSegs > kUefiCrbBudgetSegs)) {
 		res.status = kSkippedBudget;
 		return res;
 	}
 
-	// 3. Shrink all inactive pipes to 0 FIRST so total CRB segments never exceed budget.
+	// 3. Shrink all inactive pipes to 0 FIRST so total CRB segments never exceed budget
+	//    (and reclaim any leaked inactive DET segments even when activePipe is already >= targetSegs).
+	bool clearedInactive = false;
 	for (uint32_t p = 0u; p < kNumPipes; ++p) {
 		if (p == activePipe) continue;
 		const uint32_t reg = kSeg2Det0Ctrl + p;
@@ -199,7 +198,22 @@ inline ExpandResult expand_single_pipe_det(const Hw &hw, uint32_t activeOtg,
 				res.status = kPollTimeout;
 				return res;
 			}
+			clearedInactive = true;
 		}
+	}
+
+	if (alreadyAtTarget) {
+		if (!clearedInactive) {
+			res.status = kAlreadyExpanded;
+			return res;
+		}
+		const uint32_t compAfter = hw.rdSeg2(hw.cookie, kSeg2CompbufCtrl);
+		if (compAfter == 0xffffffffu || (compAfter & kCompbufCfgErrMask) != 0u) {
+			res.status = kIoError;
+			return res;
+		}
+		res.status = kOk;
+		return res;
 	}
 
 	// 4. Grow DET<activePipe> to targetSegs and wait for hardware DET_SIZE_CURRENT commit.
@@ -226,6 +240,37 @@ inline ExpandResult expand_single_pipe_det(const Hw &hw, uint32_t activeOtg,
 
 inline ExpandResult expand_single_pipe_det0(const Hw &hw, uint32_t targetSegs = kTargetDet0Segs) {
 	return expand_single_pipe_det(hw, 0u, targetSegs);
+}
+
+// Safely zero a single inactive pipe's DET segments (for example, rolling back after a failed
+// secondary bringup) after confirming no active OTG or 2:1 ODM combine partner maps that pipe.
+inline Status zero_inactive_pipe_det(const Hw &hw, uint32_t pipe,
+                                     uint32_t pollUs = kDetPollBudgetUs) {
+	if (!hw.rdSeg2 || !hw.wrSeg2 || pipe >= kNumPipes) return kIoError;
+	for (uint32_t otg = 0u; otg < kNumPipes; ++otg) {
+		const uint32_t otgCtrl = hw.rdSeg2(hw.cookie, kSeg2Otg0Control + otg * kSeg2OtgStride);
+		if (otgCtrl == 0xffffffffu) return kIoError;
+		if ((otgCtrl & kOtgActiveMask) == 0u) continue;
+		const uint32_t srcSel = hw.rdSeg2(hw.cookie, kSeg2Optc0DataSrcSel + otg * kSeg2OdmStride);
+		if (srcSel == 0xffffffffu) return kIoError;
+		const uint32_t seg0 = (srcSel != 0u) ? ((srcSel >> 16u) & 0x0Fu) : otg;
+		if (seg0 == pipe) return kSkippedMultiPipe;
+		if ((srcSel & 3u) >= 1u) {
+			const uint32_t seg1 = (srcSel >> 20u) & 0x0Fu;
+			if (seg1 == pipe) return kSkippedMultiPipe;
+		}
+	}
+	const uint32_t reg = kSeg2Det0Ctrl + pipe;
+	const uint32_t cur = hw.rdSeg2(hw.cookie, reg);
+	if (cur == 0xffffffffu) return kIoError;
+	if ((cur & kDetSizeMask) == 0u && ((cur & kDetCurMask) >> kDetCurShift) == 0u) {
+		return kOk;
+	}
+	if (!hw.wrSeg2(hw.cookie, reg, cur & ~kDetSizeMask)) return kIoError;
+	if (!wait_crb_current(hw, reg, 0u, pollUs)) return kPollTimeout;
+	const uint32_t compAfter = hw.rdSeg2(hw.cookie, kSeg2CompbufCtrl);
+	if (compAfter == 0xffffffffu || (compAfter & kCompbufCfgErrMask) != 0u) return kIoError;
+	return kOk;
 }
 
 struct CrbPlan {

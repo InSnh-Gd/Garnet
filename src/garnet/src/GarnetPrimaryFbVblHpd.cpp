@@ -383,13 +383,10 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
     }
     IOLockUnlock(fVblLock);
 
-    // Recover any wedged level-triggered DCN VBL / HPD IRQs outside fVblLock.
+    // Recover any wedged level-triggered DCN VBL / HPD (pins 0..3) IRQs outside fVblLock.
     if (needAckRecover) {
         rdna4dcn::primaryVblRecoverAckIfNeeded(__atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE));
-        const uint32_t hpdPin = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
-        if (hpdPin < rdna4hpd::kMaxHpdPins) {
-            rdna4dcn::primaryHpdRecoverAck(hpdPin);
-        }
+        rdna4dcn::primaryHpdRecoverAckAll();
     }
 
     if (proc) {
@@ -452,7 +449,7 @@ void AMDGarnetPrimaryFramebuffer::onHardwareHpd(uint32_t hpd, bool isShortPulse,
 
     if (!isPrimary) {
         if (GarnetDriver *drv = retainOwnerDriver()) {
-            rdna4dcn::autoSecondaryOnHpd(drv, hpd, senseHigh);
+            rdna4dcn::autoSecondaryOnHpd(drv, hpd, senseHigh, isShortPulse);
             drv->release();
         }
         return;
@@ -470,14 +467,12 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
     bool connected = true;
     bool isShort = false;
     bool sawDisconnect = false;
-    uint32_t hpdPin = 0u;
 
     IOLockLock(fHpdLock);
     connected = (fHpdPendingSense != 0u);
     isShort   = fHpdPendingShort;
     sawDisconnect = fHpdSawDisconnect;
     fHpdSawDisconnect = false;
-    hpdPin    = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
     IOLockUnlock(fHpdLock);
 
     bool hdrChanged = false;
@@ -604,10 +599,8 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
     ddcCfg = buildDdcHeadConfigLocked();
     IOLockUnlock(fFbLock);
 
-    // Recover any latched level-triggered HPD IRQ outside fFbLock.
-    if (hpdPin < rdna4hpd::kMaxHpdPins) {
-        rdna4dcn::primaryHpdRecoverAck(hpdPin);
-    }
+    // Recover any latched level-triggered HPD IRQ (pins 0..3) outside fFbLock.
+    rdna4dcn::primaryHpdRecoverAckAll();
 
     if (edidUpdated) {
         publishEdidProperty();

@@ -8,6 +8,7 @@
 
 #include "amd/garnet_boot_default_pure.h"
 #include "amd/garnet_latch_pure.h"
+#include "amd/smu_dal_pure.h"
 #include "dcn41_atom_pure.h"
 #include "dcn41_det_pure.h"
 #include "dcn41_dpms_pure.h"
@@ -22,6 +23,45 @@ constexpr uint32_t kDefaultHpdDebounceMs   = 150u;
 constexpr uint32_t kDefaultMaxFailures     = 3u;
 constexpr uint32_t kMinSecondaryDetSegs    = rdna4det::kDisp2DetSegs; // 3 segments (192 KiB)
 constexpr uint32_t kMinPrimaryDetSegs      = rdna4det::kDisp2DetSegs; // Never starve primary below 3 segs
+
+// DCN 4.01 DPREFCLK nominal reference (720 MHz) and plausible range (rejects 100 MHz crystal).
+constexpr uint32_t kDefaultDprefClkHz      = 720000000u;
+constexpr uint32_t kMinPlausibleDprefClkHz = 400000000u;
+constexpr uint32_t kMaxPlausibleDprefClkHz = 1200000000u;
+
+// Cold-start secondary DP DCCG/PG/OPP register offsets (all inside dcn41_allow_ranges.h).
+constexpr uint32_t kSeg1DtbclkPCntl         = 0x0068u; // DTBCLK_P_CNTL (abs 0x0128)
+constexpr uint32_t kSeg1DccgGateDisable5    = 0x0069u; // DCCG_GATE_DISABLE_CNTL5 (abs 0x0129)
+constexpr uint32_t kSeg2DccgGateDisable3    = 0x005au; // DCCG_GATE_DISABLE_CNTL3 (abs 0x351a)
+constexpr uint32_t kSeg2Domain0PgConfig     = 0x0080u; // DOMAIN0_PG_CONFIG (abs 0x3540, stride 2)
+constexpr uint32_t kSeg2Domain0PgStatus     = 0x0081u; // DOMAIN0_PG_STATUS (abs 0x3541, stride 2)
+constexpr uint32_t kSeg2OppPipe0Control     = 0x188cu; // OPP_PIPE0_OPP_PIPE_CONTROL (abs 0x4d4c, stride 0x5a)
+constexpr uint32_t kSeg2OppPipeStride       = 0x005au;
+
+constexpr uint32_t dccg_gate_disable3_mask(uint32_t otg) {
+	return (0x3u << (8u + 2u * otg)) | (0x3u << (20u + 2u * otg));
+}
+
+// Resolve true DCN 4.01 DPREFCLK in Hz from live CLK0 PLL + CLK2 DFS divider, or from an active
+// primary OTG's DP_DTO_MODULO register, falling back to 720 MHz (never 100 MHz crystal).
+inline uint32_t resolve_dpref_clk_hz(uint32_t clk0PllReq,
+                                     uint32_t clk0DpRefDfs,
+                                     uint32_t primaryDtoModulo) {
+	if (clk0PllReq != 0u && clk0PllReq != 0xFFFFFFFFu &&
+	    clk0DpRefDfs != 0xFFFFFFFFu && rdna4dal::dfs_did_ok(clk0DpRefDfs)) {
+		const uint32_t vcoKhz = rdna4dal::vco_khz(clk0PllReq);
+		if (vcoKhz > 0u) {
+			const uint64_t hz = static_cast<uint64_t>(rdna4dal::did_khz(vcoKhz, clk0DpRefDfs)) * 1000ULL;
+			if (hz >= kMinPlausibleDprefClkHz && hz <= kMaxPlausibleDprefClkHz) {
+				return static_cast<uint32_t>(hz);
+			}
+		}
+	}
+	if (primaryDtoModulo >= kMinPlausibleDprefClkHz && primaryDtoModulo <= kMaxPlausibleDprefClkHz) {
+		return primaryDtoModulo;
+	}
+	return kDefaultDprefClkHz;
+}
 
 // IEEE Registration Identifiers in CTA-861 Vendor-Specific Data Blocks (little-endian wire order).
 constexpr uint32_t kIeeeOuiHdmi14    = 0x000C03u;
@@ -714,23 +754,97 @@ inline rdna4aux::ActiveOutput active_output_for_route(const SecondaryRoute &sec,
 	return out;
 }
 
-// Cold-start a secondary DisplayPort link + OTG + DP_DTO + MSA + DIG stream on an unused pipe.
+enum class SecondaryDpFailStage : uint8_t {
+	None = 0u,
+	InvalidArgs,
+	TimingRegs,
+	RaiseClocks,
+	PowerDomainUngate,
+	DigBeInit,
+	DmubEncoderSetup,
+	LinkTrain,
+	DigFeBind,
+	DccgClockEnable,
+	DpDtoProgram,
+	OptcInputClkOn,
+	OtgClkOn,
+	OtgProgram,
+	OtgMasterEnTimeout,
+	DpMsaProgram,
+	SteerFifoReset,
+	DigFifoResetTimeout,
+	VidStreamUnblankTimeout,
+};
+
+inline const char *sec_dp_fail_stage_name(SecondaryDpFailStage st) {
+	switch (st) {
+	case SecondaryDpFailStage::None:                    return "none";
+	case SecondaryDpFailStage::InvalidArgs:             return "invalid-args";
+	case SecondaryDpFailStage::TimingRegs:              return "timing-regs";
+	case SecondaryDpFailStage::RaiseClocks:             return "raise-clocks";
+	case SecondaryDpFailStage::PowerDomainUngate:       return "power-domain-ungate";
+	case SecondaryDpFailStage::DigBeInit:               return "dig-be-init";
+	case SecondaryDpFailStage::DmubEncoderSetup:        return "dmub-encoder-setup";
+	case SecondaryDpFailStage::LinkTrain:               return "link-train";
+	case SecondaryDpFailStage::DigFeBind:               return "dig-fe-bind";
+	case SecondaryDpFailStage::DccgClockEnable:         return "dccg-clock-enable";
+	case SecondaryDpFailStage::DpDtoProgram:            return "dp-dto-program";
+	case SecondaryDpFailStage::OptcInputClkOn:          return "optc-input-clk-on";
+	case SecondaryDpFailStage::OtgClkOn:                return "otg-clk-on";
+	case SecondaryDpFailStage::OtgProgram:              return "otg-program";
+	case SecondaryDpFailStage::OtgMasterEnTimeout:      return "otg-master-en-timeout";
+	case SecondaryDpFailStage::DpMsaProgram:            return "dp-msa-program";
+	case SecondaryDpFailStage::SteerFifoReset:          return "steer-fifo-reset";
+	case SecondaryDpFailStage::DigFifoResetTimeout:     return "dig-fifo-reset-timeout";
+	case SecondaryDpFailStage::VidStreamUnblankTimeout: return "vid-stream-unblank-timeout";
+	default:                                            return "unknown";
+	}
+}
+
+struct SecondaryDpBringupDiag {
+	SecondaryDpFailStage stage { SecondaryDpFailStage::None };
+	uint32_t dprefClkHz { 0u };
+	uint32_t domainPgStatus { 0u };
+	uint32_t dtbclkPCntl { 0u };
+	uint32_t optcInClkCtrl { 0u };
+	uint32_t otgClkCtrl { 0u };
+	uint32_t otgControl { 0u };
+	uint32_t digBeCntl { 0u };
+	uint32_t digFifoCtrl0 { 0u };
+	uint32_t dpVidStreamCntl { 0u };
+	uint8_t  dpcdLane01Status { 0u };
+	uint8_t  dpcdLane23Status { 0u };
+	uint8_t  dpcdLaneAlignStatus { 0u };
+	bool     dpcdStatusValid { false };
+};
+
+// Cold-start a secondary DisplayPort link + OTG + DCCG/DTBCLK_P + DP_DTO + OPP/OPTC + MSA + DIG stream
+// on an unused pipe without touching any primary pipe/DIG/link registers.
 inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
                                       const SecondaryRoute &sec,
                                       const rdna4aux::DpcdCaps &dpcd,
                                       const HdmiNegotiatedMode &mode,
-                                      uint32_t dprefClkHz = 100000000u,
-                                      uint8_t *trainedRateOut = nullptr) {
+                                      uint32_t dprefClkHz = kDefaultDprefClkHz,
+                                      uint8_t *trainedRateOut = nullptr,
+                                      SecondaryDpBringupDiag *diagOut = nullptr) {
 	using namespace rdna4modeset;
+	if (diagOut) {
+		*diagOut = SecondaryDpBringupDiag {};
+		diagOut->dprefClkHz = dprefClkHz;
+	}
 	if (!hw.rdSeg || !hw.wrSeg || !hw.phyControl || !hw.delayUs ||
 	    !route_valid(sec) || !sec.isDp || !mode.ok || !mode.isDp ||
 	    mode.dpLinkRate < 0x06u || mode.dpLanes == 0u || mode.dpLanes > 4u || dprefClkHz == 0u) {
+		if (diagOut) diagOut->stage = SecondaryDpFailStage::InvalidArgs;
 		return false;
 	}
 
 	const rdna4aux::ActiveOutput out = active_output_for_route(sec, false);
 	TimingRegs tr {};
-	if (!computeTimingRegs(mode.timing, dprefClkHz, 0u, 0u, &tr)) return false;
+	if (!computeTimingRegs(mode.timing, dprefClkHz, 0u, 0u, &tr)) {
+		if (diagOut) diagOut->stage = SecondaryDpFailStage::TimingRegs;
+		return false;
+	}
 
 	const uint32_t otg = sec.otg;
 	const uint32_t dig = sec.dig;
@@ -740,129 +854,503 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 	const uint32_t db = dig * kSeg2DigStride;
 	const uint32_t be = link * kSeg2DigStride;
 	const uint32_t fb = otg * kSeg2FmtStride;
+	const uint32_t oppReg = kSeg2OppPipe0Control + otg * kSeg2OppPipeStride;
+	const uint32_t pgCfgReg = kSeg2Domain0PgConfig + otg * 2u;
+	const uint32_t pgStatReg = kSeg2Domain0PgStatus + otg * 2u;
+	const uint32_t divShift = 1u + otg * 5u;
+	const uint32_t divMask = 0x0fu << divShift;
+	const uint32_t dtbShift = 3u * otg;
+	const uint32_t dtbEnBit = 1u << (dtbShift + 2u);
 
-	// 1. Train secondary DP 1.4 8b/10b link with automatic rate downgrade fallback.
-	const uint64_t reqKbps = rdna4aux::requiredRgbKbps(mode.timing.pixelClockHz, 8u);
-	uint8_t trainedRate = mode.dpLinkRate;
-	if (!trainDpLinkWithFallback(hw, out, dpcd, mode.dpLinkRate, mode.dpLanes,
-	                             /*enableFec=*/false, reqKbps, 1003ULL, 1000ULL, &trainedRate)) {
-		return false;
-	}
-	if (trainedRateOut) *trainedRateOut = trainedRate;
-
-	auto failCleanup = [&]() -> bool {
-		(void)hw.phyControl(hw.cookie, 2u, trainedRate, mode.dpLanes, 0u, 0u);
-		const uint32_t oc = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
-		if (oc != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0Control + ob, oc & ~1u);
-		return false;
-	};
-
-	// 2. Bind DIG BE/FE clocks, SYMCLK, and stream mapper to this secondary link & OTG.
 	auto rmw = [&](uint32_t seg, uint32_t off, uint32_t clr, uint32_t set) -> bool {
 		const uint32_t cur = hw.rdSeg(hw.cookie, seg, off);
 		if (cur == 0xffffffffu) return false;
 		return hw.wrSeg(hw.cookie, seg, off, (cur & ~clr) | set);
 	};
-	bool ok = true;
-	ok &= rmw(2u, kSeg2Dig0BeClkCntl + be, 0x7u, 0x10u);
-	ok &= rmw(2u, kSeg2Dig0BeEnCntl + be, 0u, 1u);
-	ok &= rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, (link << 8) | 0x10u);
-	ok &= rmw(2u, kSeg2Dig0BeCntl + be, 0u, 0x100u << dig);
-	ok &= rmw(2u, kSeg2Dig0FeClkCntl + db, 0x17u, 0x10u);
-	ok &= rmw(2u, kSeg2Dig0FeEnCntl + db, 0u, 1u);
-	ok &= rmw(2u, kSeg2Dig0StreamMap + dig, 0x7u, link & 0x7u);
-	ok &= rmw(2u, kSeg2Dig0FeCntl + db, 0x7u, otg & 0x7u);
 
-	// 3. Program DP_DTO pixel clock for this secondary OTG.
-	const uint32_t divShift = 1u + otg * 5u;
-	const uint32_t divMask = 0x0fu << divShift;
-	ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, tr.dtoPhase);
-	ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, tr.dtoModulo);
-	ok &= rmw(1u, kSeg1OtgPixRateDiv, divMask, (tr.dtoInt << divShift) & divMask);
-	ok &= rmw(1u, kSeg1Otg0PixRateCntl + otg * 4u, 0x1093u, 0x1090u);
+	uint8_t trainedRate = mode.dpLinkRate;
+	bool touchedDigBe = false;
+	bool touchedSymClkLink = false;
+	bool addedSymClkLinkBit = false;
+	bool touchedSymClkFe = false;
+	bool touchedPhy = false;
+	bool touchedDigFe = false;
+	bool touchedDccg = false;
+	uint32_t addedGate3Mask = 0u;
+	uint32_t addedGate5Bit = 0u;
+	bool touchedDto = false;
+	uint32_t origPixRateDiv = 0u;
+	bool touchedOptcClk = false;
+	bool touchedOtgClk = false;
+	bool touchedOpp = false;
+	bool touchedOtg = false;
+	bool touchedVtg = false;
+	bool touchedSteer = false;
+	bool touchedDigFifo = false;
+	bool touchedVidStream = false;
 
-	// 4. Enable OPTC/OTG clocks, program OTG timing + VTG + FMT (8 bpc), then start OTG.
-	ok &= rmw(2u, kSeg2OptcInClkCtrl + odmB, 0u, 3u);
-	ok &= rmw(2u, kSeg2Otg0ClkCtrl + ob, 0u, 3u);
-	ok &= rmw(2u, kSeg2OptcDataFmt + odmB, 3u << 4, 0u);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2OptcBytesPerPx + odmB, 0u);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + odmB, 0xfff00000u | (otg << 16));
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTotal + ob, tr.hTotal);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HSyncA + ob, tr.hSyncA);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HBlankSE + ob, tr.hBlankSE);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HSyncACntl + ob, tr.hSyncACntl);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotal + ob, tr.vTotal);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, tr.vTotalMin);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob, tr.vTotalMax);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VSyncA + ob, tr.vSyncA);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VBlankSE + ob, tr.vBlankSE);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VSyncACntl + ob, tr.vSyncACntl);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VStartup + ob, tr.vStartup);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VUpdate + ob, tr.vUpdate);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VReady + ob, tr.vReady);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0PstateReg + ob, tr.pstateReg);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Vtg0Control + otg, (tr.vtgCtrl & 0x7fff7fffu) | (1u << 31));
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(8u));
-	ok &= rmw(2u, kSeg2Otg0Control + ob, 0x301u | (3u << 20), (2u << 8) | 1u);
-	if (!ok) return failCleanup();
+	auto captureDiag = [&](SecondaryDpFailStage st) {
+		if (!diagOut) return;
+		diagOut->stage = st;
+		diagOut->dprefClkHz = dprefClkHz;
+		diagOut->domainPgStatus = hw.rdSeg(hw.cookie, 2u, pgStatReg);
+		diagOut->dtbclkPCntl = hw.rdSeg(hw.cookie, 1u, kSeg1DtbclkPCntl);
+		diagOut->optcInClkCtrl = hw.rdSeg(hw.cookie, 2u, kSeg2OptcInClkCtrl + odmB);
+		diagOut->otgClkCtrl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0ClkCtrl + ob);
+		diagOut->otgControl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
+		diagOut->digBeCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0BeCntl + be);
+		diagOut->digFifoCtrl0 = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
+		diagOut->dpVidStreamCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
+		if ((st == SecondaryDpFailStage::LinkTrain ||
+		     st == SecondaryDpFailStage::DigFifoResetTimeout ||
+		     st == SecondaryDpFailStage::VidStreamUnblankTimeout) &&
+		    hw.auxIo.read && out.auxValid) {
+			uint8_t laneSt[3] {};
+			if (rdna4aux::dpcdRead(hw.auxIo, out.aux, out.hpd, 0x0202u, laneSt, 3u) == rdna4aux::kOk) {
+				diagOut->dpcdLane01Status = laneSt[0];
+				diagOut->dpcdLane23Status = laneSt[1];
+				diagOut->dpcdLaneAlignStatus = laneSt[2];
+				diagOut->dpcdStatusValid = true;
+			}
+		}
+	};
 
-	// 5. Program DP MSA timing, 8 bpc RGB pixel format, and DP_VID_M/N.
+	auto failCleanup = [&](SecondaryDpFailStage st) -> bool {
+		captureDiag(st);
+
+		if (touchedVidStream) {
+			(void)rmw(2u, kSeg2Dp0VidStreamCntl + db, 1u, 0u);
+		}
+		if (touchedDigFifo) {
+			(void)rmw(2u, kSeg2Dig0FifoCtrl0 + db, 3u, 0u);
+		}
+		if (touchedSteer) {
+			(void)rmw(2u, kSeg2Dp0SteerFifo + db, 3u, 0u);
+		}
+		if (touchedOtg) {
+			(void)rmw(2u, kSeg2Otg0Control + ob, 0x301u, 2u << 8);
+			uint32_t elapsed = 0u;
+			for (;;) {
+				const uint32_t oc = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
+				if (oc == 0xffffffffu || (oc & 0x10001u) == 0u) break;
+				if (elapsed >= 35000u) break;
+				const uint32_t step = (elapsed < 1000u) ? 100u : 1000u;
+				hw.delayUs(hw.cookie, step);
+				elapsed += step;
+			}
+		}
+		if (touchedVtg) {
+			(void)rmw(2u, kSeg2Vtg0Control + otg, 1u << 31, 0u);
+		}
+		if (touchedOpp) {
+			(void)rmw(2u, oppReg, 1u, 0u);
+		}
+		if (touchedOtgClk) {
+			(void)rmw(2u, kSeg2Otg0ClkCtrl + ob, 3u, 0u);
+		}
+		if (touchedOptcClk) {
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + odmB, 0xffff0000u);
+			(void)rmw(2u, kSeg2OptcInClkCtrl + odmB, 3u, 0u);
+		}
+		if (touchedDto) {
+			(void)rmw(1u, kSeg1Otg0PixRateCntl + otg * 4u, 0x1090u, 0u);
+			(void)rmw(1u, kSeg1OtgPixRateDiv, divMask, origPixRateDiv & divMask);
+			(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
+			(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
+		}
+		if (touchedDccg) {
+			(void)rmw(1u, kSeg1DtbclkPCntl, dtbEnBit, 0u);
+			if (addedGate5Bit != 0u) {
+				(void)rmw(1u, kSeg1DccgGateDisable5, addedGate5Bit, 0u);
+			}
+			if (addedGate3Mask != 0u) {
+				(void)rmw(2u, kSeg2DccgGateDisable3, addedGate3Mask, 0u);
+			}
+		}
+		if (touchedDigFe) {
+			(void)rmw(2u, kSeg2Dig0FeEnCntl + db, 1u, 0u);
+			(void)rmw(2u, kSeg2Dig0FeClkCntl + db, 0x10u, 0u);
+			(void)rmw(2u, kSeg2Dig0StreamMap + dig, 0x7u, 0u);
+		}
+		if (touchedDigBe) {
+			(void)rmw(2u, kSeg2Dig0BeCntl + be, 0x100u << dig, 0u);
+			(void)rmw(2u, kSeg2Dig0BeEnCntl + be, 1u, 0u);
+			(void)rmw(2u, kSeg2Dig0BeClkCntl + be, 0x10u, 0u);
+		}
+		if (touchedSymClkFe) {
+			(void)rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, 0u);
+		}
+		if (touchedSymClkLink && addedSymClkLinkBit) {
+			(void)rmw(1u, kSeg1SymClkAClkEn + link, 1u, 0u);
+		}
+		if (touchedPhy) {
+			(void)hw.phyControl(hw.cookie, 2u, trainedRate, mode.dpLanes, 0u, 0u);
+		}
+		return false;
+	};
+
+	// 0. Ensure DISPCLK/DPPCLK floors cover the secondary pixel clock before enabling pipes.
+	if (hw.raiseClocks) {
+		const uint32_t needDispKhz = static_cast<uint32_t>(
+		    (static_cast<uint64_t>(mode.pixelClockKhz) * 105ULL + 99ULL) / 100ULL);
+		const uint32_t needDppKhz = static_cast<uint32_t>(
+		    (static_cast<uint64_t>(mode.pixelClockKhz) * 103ULL + 99ULL) / 100ULL);
+		if (!hw.raiseClocks(hw.cookie, needDispKhz, needDppKhz)) {
+			return failCleanup(SecondaryDpFailStage::RaiseClocks);
+		}
+	}
+
+	// 1. Verify or ungate pipe power domain DOMAIN<otg>_PG before touching OTG/OPP registers.
+	{
+		const uint32_t pgStat0 = hw.rdSeg(hw.cookie, 2u, pgStatReg);
+		if (pgStat0 == 0xffffffffu) {
+			return failCleanup(SecondaryDpFailStage::PowerDomainUngate);
+		}
+		if (((pgStat0 >> 30) & 3u) != 0u) {
+			const uint32_t ipReq = hw.rdSeg(hw.cookie, 2u, kSeg2DcIpReqCntl);
+			const bool toggledIpReq = (ipReq != 0xffffffffu && (ipReq & 1u) == 0u);
+			if (toggledIpReq) {
+				(void)hw.wrSeg(hw.cookie, 2u, kSeg2DcIpReqCntl, ipReq | 1u);
+			}
+			const uint32_t pgCfg = hw.rdSeg(hw.cookie, 2u, pgCfgReg);
+			bool domainOn = false;
+			if (pgCfg != 0xffffffffu && hw.wrSeg(hw.cookie, 2u, pgCfgReg, (pgCfg & ~(1u << 8)) | 1u)) {
+				uint32_t elapsed = 0u;
+				for (;;) {
+					const uint32_t st = hw.rdSeg(hw.cookie, 2u, pgStatReg);
+					if (st != 0xffffffffu && ((st >> 30) & 3u) == 0u) {
+						domainOn = true;
+						break;
+					}
+					if (elapsed >= 10000u) break;
+					const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
+					hw.delayUs(hw.cookie, step);
+					elapsed += step;
+				}
+			}
+			if (toggledIpReq) {
+				(void)hw.wrSeg(hw.cookie, 2u, kSeg2DcIpReqCntl, ipReq & ~1u);
+			}
+			if (!domainOn) {
+				return failCleanup(SecondaryDpFailStage::PowerDomainUngate);
+			}
+		}
+	}
+
+	// 2. Cold-start DIG BE clock/enable, SYMCLK, DIG_BE_CNTL (HPD + DP mode + FE route),
+	//    and DMUB DIG1_ENCODER_CONTROL BEFORE DP link training.
+	{
+		bool ok = true;
+		ok &= rmw(2u, kSeg2Dig0BeClkCntl + be, 0x7u, 0x10u);
+		ok &= rmw(2u, kSeg2Dig0BeEnCntl + be, 0u, 1u);
+		touchedDigBe = true;
+
+		const uint32_t symLinkBefore = hw.rdSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + link);
+		if (symLinkBefore == 0xffffffffu) {
+			return failCleanup(SecondaryDpFailStage::DigBeInit);
+		}
+		addedSymClkLinkBit = (symLinkBefore & 1u) == 0u;
+		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + link, symLinkBefore | 1u);
+		touchedSymClkLink = true;
+
+		ok &= rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, ((link & 7u) << 8) | 0x10u);
+		touchedSymClkFe = true;
+
+		ok &= rmw(2u, kSeg2Dig0BeCntl + be, 0x70000007u, ((sec.hpd & 7u) << 28) | (0x100u << dig));
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::DigBeInit);
+		}
+	}
+
+	if (hw.dmubSubmit) {
+		rdna4dpms::DmubCmd encCmd {};
+		rdna4dpms::build_dmub_encoder_control(&encCmd,
+		                                      static_cast<uint8_t>(dig),
+		                                      rdna4dpms::kAtomEncStreamSetup,
+		                                      static_cast<uint8_t>(rdna4dpms::kDigModeDp),
+		                                      mode.dpLanes,
+		                                      mode.pixelClockKhz,
+		                                      /*bitPerColor=*/0u,
+		                                      /*dpLinkRate270Mhz=*/mode.dpLinkRate);
+		if (!hw.dmubSubmit(hw.cookie, encCmd.dw)) {
+			return failCleanup(SecondaryDpFailStage::DmubEncoderSetup);
+		}
+	}
+
+	// 3. Train secondary DP 1.4 8b/10b link with automatic rate downgrade fallback.
+	const uint64_t reqKbps = rdna4aux::requiredRgbKbps(mode.timing.pixelClockHz, 8u);
+	touchedPhy = true;
+	if (!trainDpLinkWithFallback(hw, out, dpcd, mode.dpLinkRate, mode.dpLanes,
+	                             /*enableFec=*/false, reqKbps, 1003ULL, 1000ULL, &trainedRate)) {
+		return failCleanup(SecondaryDpFailStage::LinkTrain);
+	}
+	if (trainedRateOut) *trainedRateOut = trainedRate;
+
+	if (hw.dmubSubmit && trainedRate != mode.dpLinkRate) {
+		rdna4dpms::DmubCmd encCmd {};
+		rdna4dpms::build_dmub_encoder_control(&encCmd,
+		                                      static_cast<uint8_t>(dig),
+		                                      rdna4dpms::kAtomEncStreamSetup,
+		                                      static_cast<uint8_t>(rdna4dpms::kDigModeDp),
+		                                      mode.dpLanes,
+		                                      mode.pixelClockKhz,
+		                                      /*bitPerColor=*/0u,
+		                                      /*dpLinkRate270Mhz=*/trainedRate);
+		(void)hw.dmubSubmit(hw.cookie, encCmd.dw);
+	}
+
+	// 4. Re-assert DIG BE/SYMCLK routing (in case PHY disable/enable inside link training
+	//    reset BE/SYMCLK fields), then bind DIG FE clocks, enable, stream mapper, and FE->OTG.
+	{
+		bool ok = true;
+		ok &= rmw(2u, kSeg2Dig0BeClkCntl + be, 0x7u, 0x10u);
+		ok &= rmw(2u, kSeg2Dig0BeEnCntl + be, 0u, 1u);
+		ok &= rmw(1u, kSeg1SymClkAClkEn + link, 0u, 1u);
+		ok &= rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, ((link & 7u) << 8) | 0x10u);
+		ok &= rmw(2u, kSeg2Dig0BeCntl + be, 0x70000007u, ((sec.hpd & 7u) << 28) | (0x100u << dig));
+		ok &= rmw(2u, kSeg2Dig0FeClkCntl + db, 0x17u, 0x10u);
+		ok &= rmw(2u, kSeg2Dig0FeEnCntl + db, 0u, 1u);
+		ok &= rmw(2u, kSeg2Dig0StreamMap + dig, 0x7u, link & 0x7u);
+		ok &= rmw(2u, kSeg2Dig0FeCntl + db, 0x7u, otg & 0x7u);
+		touchedDigFe = true;
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::DigFeBind);
+		}
+	}
+
+	// 5. Ungate DCCG pipe clocks, enable DTBCLK_P for this OTG, and program DP_DTO with true DPREFCLK.
+	{
+		const uint32_t gate3Before = hw.rdSeg(hw.cookie, 2u, kSeg2DccgGateDisable3);
+		const uint32_t gate5Before = hw.rdSeg(hw.cookie, 1u, kSeg1DccgGateDisable5);
+		const uint32_t dtbBefore = hw.rdSeg(hw.cookie, 1u, kSeg1DtbclkPCntl);
+		if (gate3Before == 0xffffffffu || gate5Before == 0xffffffffu || dtbBefore == 0xffffffffu) {
+			return failCleanup(SecondaryDpFailStage::DccgClockEnable);
+		}
+		const uint32_t gate3Mask = dccg_gate_disable3_mask(otg);
+		const uint32_t gate5Bit = 1u << otg;
+		addedGate3Mask = (~gate3Before) & gate3Mask;
+		addedGate5Bit = (~gate5Before) & gate5Bit;
+		const uint32_t nextDtb = (dtbBefore & ~(0x3u << dtbShift)) | dtbEnBit;
+
+		bool ok = true;
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2DccgGateDisable3, gate3Before | gate3Mask);
+		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DccgGateDisable5, gate5Before | gate5Bit);
+		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DtbclkPCntl, nextDtb);
+		touchedDccg = true;
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::DccgClockEnable);
+		}
+	}
+
+	{
+		origPixRateDiv = hw.rdSeg(hw.cookie, 1u, kSeg1OtgPixRateDiv);
+		if (origPixRateDiv == 0xffffffffu) {
+			return failCleanup(SecondaryDpFailStage::DpDtoProgram);
+		}
+		bool ok = true;
+		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, tr.dtoPhase);
+		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, tr.dtoModulo);
+		ok &= rmw(1u, kSeg1OtgPixRateDiv, divMask, (tr.dtoInt << divShift) & divMask);
+		ok &= rmw(1u, kSeg1Otg0PixRateCntl + otg * 4u, 0x1093u, 0x1090u);
+		touchedDto = true;
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::DpDtoProgram);
+		}
+	}
+
+	// 6. Enable OPTC/OTG clocks and verify CLK_ON bits, program OPTC/OTG/OPP/VTG/FMT,
+	//    start OTG, and wait for OTG_CURRENT_MASTER_EN_STATE == 1.
+	{
+		if (!rmw(2u, kSeg2OptcInClkCtrl + odmB, 0u, 3u)) {
+			return failCleanup(SecondaryDpFailStage::OptcInputClkOn);
+		}
+		touchedOptcClk = true;
+		bool optcClkOn = false;
+		for (uint32_t i = 0u; i < 200u; ++i) {
+			const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2OptcInClkCtrl + odmB);
+			if (r != 0xffffffffu && (r & 4u) != 0u) {
+				optcClkOn = true;
+				break;
+			}
+			hw.delayUs(hw.cookie, 10u);
+		}
+		if (!optcClkOn) {
+			return failCleanup(SecondaryDpFailStage::OptcInputClkOn);
+		}
+
+		if (!rmw(2u, kSeg2Otg0ClkCtrl + ob, 0u, 3u)) {
+			return failCleanup(SecondaryDpFailStage::OtgClkOn);
+		}
+		touchedOtgClk = true;
+		bool otgClkOn = false;
+		for (uint32_t i = 0u; i < 200u; ++i) {
+			const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0ClkCtrl + ob);
+			if (r != 0xffffffffu && (r & (1u << 8)) != 0u) {
+				otgClkOn = true;
+				break;
+			}
+			hw.delayUs(hw.cookie, 10u);
+		}
+		if (!otgClkOn) {
+			return failCleanup(SecondaryDpFailStage::OtgClkOn);
+		}
+	}
+
+	{
+		bool ok = true;
+		ok &= rmw(2u, kSeg2OptcDataFmt + odmB, 3u << 4, 0u);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2OptcBytesPerPx + odmB, 0u);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2OptcMemCfg + odmB, 0u);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + odmB, 0xfff00000u | (otg << 16));
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTimingCntl + ob, 0u);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTotal + ob, tr.hTotal);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HSyncA + ob, tr.hSyncA);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HBlankSE + ob, tr.hBlankSE);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HSyncACntl + ob, tr.hSyncACntl);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotal + ob, tr.vTotal);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, tr.vTotalMin);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob, tr.vTotalMax);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VSyncA + ob, tr.vSyncA);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VBlankSE + ob, tr.vBlankSE);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VSyncACntl + ob, tr.vSyncACntl);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VStartup + ob, tr.vStartup);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VUpdate + ob, tr.vUpdate);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VReady + ob, tr.vReady);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0PstateReg + ob, tr.pstateReg);
+		ok &= rmw(2u, oppReg, 0u, 1u);
+		touchedOpp = true;
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Vtg0Control + otg, (tr.vtgCtrl & 0x7fff7fffu) | (1u << 31));
+		touchedVtg = true;
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(8u));
+		ok &= rmw(2u, kSeg2Otg0Control + ob, 0x301u | (3u << 20), (2u << 8) | 1u);
+		touchedOtg = true;
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::OtgProgram);
+		}
+
+		bool otgMasterOn = false;
+		uint32_t elapsed = 0u;
+		for (;;) {
+			const uint32_t oc = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
+			if (oc != 0xffffffffu && (oc & (1u << 16)) != 0u) {
+				otgMasterOn = true;
+				break;
+			}
+			if (elapsed >= 50000u) break;
+			const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
+			hw.delayUs(hw.cookie, step);
+			elapsed += step;
+		}
+		if (!otgMasterOn) {
+			return failCleanup(SecondaryDpFailStage::OtgMasterEnTimeout);
+		}
+	}
+
+	// 7. Program DP MSA timing, 8 bpc RGB pixel format, and DP_VID_M/N.
 	const uint32_t pixPerCycle = (mode.timing.pixelClockHz > 4ULL * dprefClkHz) ? 3u
 	                           : (mode.timing.pixelClockHz > 2ULL * dprefClkHz) ? 2u
 	                           : (mode.timing.pixelClockHz > dprefClkHz)        ? 1u
 	                                                                            : 0u;
 	const uint32_t symClkKhz = rdna4aux::linkCodeToRateKbps(trainedRate) / 10u;
 	const uint32_t pixClkKhz = mode.pixelClockKhz;
-	if (!symClkKhz || !pixClkKhz) return failCleanup();
+	if (!symClkKhz || !pixClkKhz) {
+		return failCleanup(SecondaryDpFailStage::DpMsaProgram);
+	}
 	const uint32_t mVid = static_cast<uint32_t>((0x8000ULL * pixClkKhz) / symClkKhz);
 
 	const uint32_t prevPf = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0PixelFormat + db);
 	const uint32_t prevCol = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0MsaColorim + db);
-	if (prevPf == 0xffffffffu || prevCol == 0xffffffffu) return failCleanup();
+	if (prevPf == 0xffffffffu || prevCol == 0xffffffffu) {
+		return failCleanup(SecondaryDpFailStage::DpMsaProgram);
+	}
 
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam1 + db, tr.msa1);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam2 + db, tr.msa2);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam3 + db, tr.msa3);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam4 + db, tr.msa4);
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0PixelFormat + db, dpPixelFormatValue(prevPf, 8u, false));
-	ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaColorim + db, dpMsaColorimetryValue(prevCol, 8u));
-	ok &= rmw(2u, kSeg2Dp0VidTiming + db, 1u << 8, 0u);
-	ok &= rmw(2u, kSeg2Dp0VidN + db, 0xffffffu, 0x8000u);
-	ok &= rmw(2u, kSeg2Dp0VidM + db, 0xffffffu, mVid & 0xffffffu);
-	ok &= rmw(2u, kSeg2Dp0VidTiming + db, 0x0000c000u, ((pixPerCycle & 3u) << 14) | (1u << 8));
+	{
+		bool ok = true;
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam1 + db, tr.msa1);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam2 + db, tr.msa2);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam3 + db, tr.msa3);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam4 + db, tr.msa4);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0PixelFormat + db, dpPixelFormatValue(prevPf, 8u, false));
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaColorim + db, dpMsaColorimetryValue(prevCol, 8u));
+		ok &= rmw(2u, kSeg2Dp0VidTiming + db, 1u << 8, 0u);
+		ok &= rmw(2u, kSeg2Dp0VidN + db, 0xffffffu, 0x8000u);
+		ok &= rmw(2u, kSeg2Dp0VidM + db, 0xffffffu, mVid & 0xffffffu);
+		ok &= rmw(2u, kSeg2Dp0VidTiming + db, 0x0000c000u, ((pixPerCycle & 3u) << 14) | (1u << 8));
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::DpMsaProgram);
+		}
+	}
 
-	// 6. Reset steer + DIG FIFO and unblank DP video stream.
-	ok &= rmw(2u, kSeg2Dp0SteerFifo + db, 0x74u, 2u);
-	hw.delayUs(hw.cookie, 10u);
-	ok &= rmw(2u, kSeg2Dp0SteerFifo + db, 2u, 1u);
-	ok &= rmw(2u, kSeg2Dp0VidStreamCntl + db, 0x301u, 0x201u);
+	// 8. Reset steer + DIG FIFO (verifying FIFO reset handshake) and unblank DP video stream.
+	{
+		bool ok = true;
+		ok &= rmw(2u, kSeg2Dp0SteerFifo + db, 0x74u, 2u);
+		touchedSteer = true;
+		hw.delayUs(hw.cookie, 10u);
+		ok &= rmw(2u, kSeg2Dp0SteerFifo + db, 2u, 1u);
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::SteerFifoReset);
+		}
+	}
+
+	if (!rmw(2u, kSeg2Dp0VidStreamCntl + db, 0x301u, 0x201u)) {
+		return failCleanup(SecondaryDpFailStage::VidStreamUnblankTimeout);
+	}
+	touchedVidStream = true;
 	hw.delayUs(hw.cookie, 100u);
 
 	const uint32_t dfBase = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
-	if (!ok || dfBase == 0xffffffffu) return failCleanup();
+	if (dfBase == 0xffffffffu) {
+		return failCleanup(SecondaryDpFailStage::DigFifoResetTimeout);
+	}
 	const uint32_t df = (dfBase & ~0x3010037fu) | (7u << 2) | ((pixPerCycle & 3u) << 8);
-	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, df | 2u);
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, df | 2u)) {
+		return failCleanup(SecondaryDpFailStage::DigFifoResetTimeout);
+	}
+	touchedDigFifo = true;
+	bool resetDoneSet = false;
 	for (uint32_t i = 0u; i < 200u; ++i) {
 		const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
-		if (r != 0xffffffffu && (r & (1u << 20)) != 0u) break;
+		if (r != 0xffffffffu && (r & (1u << 20)) != 0u) {
+			resetDoneSet = true;
+			break;
+		}
 		hw.delayUs(hw.cookie, 10u);
 	}
-	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, df & ~2u);
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, df & ~2u)) {
+		return failCleanup(SecondaryDpFailStage::DigFifoResetTimeout);
+	}
+	bool resetDoneClr = false;
 	for (uint32_t i = 0u; i < 200u; ++i) {
 		const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
-		if (r != 0xffffffffu && (r & (1u << 20)) == 0u) break;
+		if (r != 0xffffffffu && (r & (1u << 20)) == 0u) {
+			resetDoneClr = true;
+			break;
+		}
 		hw.delayUs(hw.cookie, 10u);
 	}
-	(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, (df & ~2u) | 1u);
+	if (!resetDoneSet || !resetDoneClr ||
+	    !hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, (df & ~2u) | 1u)) {
+		return failCleanup(SecondaryDpFailStage::DigFifoResetTimeout);
+	}
 	hw.delayUs(hw.cookie, 100u);
 
-	if (!rmw(2u, kSeg2Dp0VidStreamCntl + db, 0u, 1u)) return failCleanup();
-	for (uint32_t i = 0u; i < 500u; ++i) {
-		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
-		if (v != 0xffffffffu && (v & 0x10001u) == 0x10001u) return true;
-		hw.delayUs(hw.cookie, 100u);
+	if (!rmw(2u, kSeg2Dp0VidStreamCntl + db, 0u, 1u)) {
+		return failCleanup(SecondaryDpFailStage::VidStreamUnblankTimeout);
 	}
-	return failCleanup();
+	uint32_t unblankElapsed = 0u;
+	for (;;) {
+		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
+		if (v != 0xffffffffu && (v & 0x10001u) == 0x10001u) {
+			captureDiag(SecondaryDpFailStage::None);
+			return true;
+		}
+		if (unblankElapsed >= 50000u) break;
+		const uint32_t step = (unblankElapsed < 1000u) ? 100u : 1000u;
+		hw.delayUs(hw.cookie, step);
+		unblankElapsed += step;
+	}
+	return failCleanup(SecondaryDpFailStage::VidStreamUnblankTimeout);
 }
 
 inline bool build_hdmi_auto_dmub_bringup(const SecondaryRoute &sec,
@@ -1193,6 +1681,7 @@ enum class HpdAction : uint8_t {
 	None = 0u,
 	ScheduleReprobe,
 	Teardown,
+	CheckLink,
 };
 
 struct DualDisplayStateMachine {
@@ -1309,7 +1798,7 @@ struct DualDisplayStateMachine {
 		return false;
 	}
 
-	HpdAction on_hpd_event(bool senseHigh, uint64_t nowMs) {
+	HpdAction on_hpd_event(bool senseHigh, uint64_t nowMs, bool isShortPulse = false) {
 		lastHpdHigh = senseHigh;
 		if (!enabled || s3Suspended) return HpdAction::None;
 
@@ -1320,6 +1809,13 @@ struct DualDisplayStateMachine {
 			reason = Reason::Unplugged;
 			consecutiveFailures = 0u;
 			return wasLive ? HpdAction::Teardown : HpdAction::None;
+		}
+
+		// Short pulse (DP IRQ_HPD) with HPD still high never triggers a fresh hotplug
+		// probe from Unplugged/Faulted/Probing/DpmsOff (avoiding spurious retry loops
+		// after PHY disable). While Active, request a lightweight link-status check.
+		if (isShortPulse) {
+			return (state == DualDisplayState::Active) ? HpdAction::CheckLink : HpdAction::None;
 		}
 
 		if (state == DualDisplayState::Active || state == DualDisplayState::Probing) {

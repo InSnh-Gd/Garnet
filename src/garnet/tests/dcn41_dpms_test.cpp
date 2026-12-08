@@ -338,8 +338,18 @@ int main() {
 		expect(dpDis.dw[1] == 0x00000001u && dpDis.dw[2] == 0u && dpDis.dw[3] == 0x00130002u,
 		       "DP disable uses mode=0, lanes=0, connObjId=0x13, HPD2");
 		expect(build_phy_control_cmd(&dpEn, dpOut, 1u, 0x14u, 4u, 0u, 0u), "DP enable builds");
-		expect(dpEn.dw[1] == 0x04000101u && dpEn.dw[2] == 54000u && dpEn.dw[3] == 0x00000002u,
-		       "DP HBR2 enable uses mode=0, lanes=4, symclk=54000, connObjId=0");
+		expect(dpEn.dw[1] == 0x04000101u && dpEn.dw[2] == 54000u && dpEn.dw[3] == 0x00130202u,
+		       "DP HBR2 enable uses mode=0, lanes=4, symclk=54000, connObjId=0x13, digFeSel=1<<dig");
+		for (uint32_t d = 0u; d < 4u; ++d) {
+			rdna4aux::ActiveOutput alt = dpOut;
+			alt.dig = d; alt.link = (d + 1u) & 3u; alt.hpd = (d + 2u) & 3u;
+			DmubCmd cmd {};
+			expect(build_phy_control_cmd(&cmd, alt, 1u, 0x0au, 4u, 0u, 0u), "DP enable builds for all DIGs");
+			const uint32_t wantDw3 = static_cast<uint32_t>(alt.hpd + 1u) |
+			                         (static_cast<uint32_t>(1u << d) << 8) |
+			                         (static_cast<uint32_t>(kConnObjIdDp) << 16);
+			expect(cmd.dw[3] == wantDw3, "DP enable encodes exact hpdSel, digFeSel=1<<dig, connObjId=0x13");
+		}
 		expect(build_phy_control_cmd(&dpDrv, dpOut, 3u, 0x14u, 4u, 2u, 1u), "DP setDrive builds");
 		expect(dpDrv.dw[1] == 0x040A0B01u && dpDrv.dw[3] == 0x00130002u,
 		       "DP setDrive packs swing/preEmph and connObjId=0x13");

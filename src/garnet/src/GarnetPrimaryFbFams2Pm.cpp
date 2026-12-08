@@ -384,7 +384,7 @@ void AMDGarnetPrimaryFramebuffer::onSecondaryDisplayInactive(GarnetDriver *drive
 
     bool reoptimized = false;
     IOLockLock(fFbLock);
-    if (fPci && fControllerUp && fDriverReady && !fDpmsBlanked &&
+    if (fPci && fDriverReady && !fDpmsBlanked &&
         __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
         !garnet_primary_fb_transitions_blocked() &&
         !rdna4dcn::autoSecondaryIsActive()) {
@@ -825,11 +825,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
     drv->notePrimaryDisplayActive(!blank);
 
     if (!blank) {
-        // Recover any level-triggered HPD IRQ latched during DPMS blank, restore cursor/DET/UCLK/VBL.
-        const uint32_t pin = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
-        if (pin < rdna4hpd::kMaxHpdPins) {
-            rdna4dcn::primaryHpdRecoverAck(pin);
-        }
+        // Recover any level-triggered HPD IRQ (pins 0..3) latched during DPMS blank,
+        // then restore cursor/DET/UCLK/VBL.
+        rdna4dcn::primaryHpdRecoverAckAll();
         restoreCursorAfterDpms(drv);
         optimizeDet0AndUclkLocked(drv);
         syncHardwareVbl(true, drv);
@@ -1045,10 +1043,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
         syncHardwareVbl(!__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE), driver);
         scheduleVblTimerIfEnabled();
         syncHardwareHpd(true, driver);
-        const uint32_t pin = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
-        if (pin < rdna4hpd::kMaxHpdPins) {
-            rdna4dcn::primaryHpdRecoverAck(pin);
-        }
+        rdna4dcn::primaryHpdRecoverAckAll();
         reprogramCursorAfterModeset();
     }
 
