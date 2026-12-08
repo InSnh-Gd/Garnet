@@ -228,9 +228,18 @@ uint32_t gm_bytes_pool_reap(gm_bytes_pool_t *pool, uint64_t completed_serial) {
 static gm_bytes_chunk_t *gm_bytes_pool_acquire(gm_bytes_pool_t *pool, uint64_t min_bytes,
                                                uint64_t completed_serial) {
     if (!pool || !pool->initialized) return NULL;
+    uint64_t eff_completed = completed_serial;
+    if (pool->mem_pool && pool->mem_pool->poll_extra_fn && gm_lock_tls()->depth == 0u) {
+        uint64_t before_comp = atomic_load_explicit(&pool->mem_pool->completed_serial, memory_order_acquire);
+        pool->mem_pool->poll_extra_fn(pool->mem_pool->poll_extra_ctx);
+        uint64_t after_comp = atomic_load_explicit(&pool->mem_pool->completed_serial, memory_order_acquire);
+        if (after_comp > before_comp && after_comp > eff_completed) {
+            eff_completed = after_comp;
+        }
+    }
     gm_bytes_chunk_t *trim_list = NULL;
     gm_mutex_lock(&pool->mu);
-    (void)gm_bytes_pool_reap_locked(pool, completed_serial, &trim_list);
+    (void)gm_bytes_pool_reap_locked(pool, eff_completed, &trim_list);
 
     gm_bytes_chunk_t **pp = &pool->free_list;
     gm_bytes_chunk_t *best = NULL;

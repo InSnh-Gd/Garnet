@@ -1311,7 +1311,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         .pSignalSemaphores = (sigSem != VK_NULL_HANDLE) ? &sigSem : NULL,
     };
 
-    if (RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) gm_wc_sfence();
+    if (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) gm_wc_sfence();
     VkResult sr = vk->queue_submit(useComp ? RDNA4R.coreDev.compute_q : RDNA4R.q, 1u, &si, fence);
     if (useComp) rdna4_compute_qunlock();
     else rdna4_qunlock();
@@ -1651,7 +1651,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
 }
 
 - (BOOL)rdna4Finish:(NSError **)err {
-    if (RDNA4R.ok && RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) gm_wc_sfence();
+    if (RDNA4R.ok && (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF)) gm_wc_sfence();
     RDNA4CommandQueue *queue = _q;
     dispatch_group_t prior = nil;
     pthread_mutex_lock(&_retireMu);
@@ -2048,7 +2048,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 radvOps.next_tl_val_fn = gm_cb_next_tl_val;
                 radvOps.submit_radv_seg_timeline_fn = gm_cb_submit_radv_seg_timeline;
             }
-            if (RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) gm_wc_sfence();
+            if (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) gm_wc_sfence();
             gm_pm4_status_t qst = gm_cb_seg_queue_execute(
                 &_segQueue, &RDNA4R.hotpathRouter, &radvOps, UINT64_C(5000000000));
             if (useGpuTl) {
@@ -2500,6 +2500,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     if (_pser) {
         rdna4_fence_close(_pser); _pser = 0;
     }
+    rdna4_mem_zero_poll();
     if (_dbRecToken != 0ull && RDNA4R.ok) {
         gm_db_abort_recording(&RDNA4R.descBufMgr, _dbRecToken);
         _dbRecToken = 0ull;

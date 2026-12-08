@@ -240,25 +240,47 @@ VkResult gm_managed_buf_create(gm_managed_mgr_t *mgr,
     atomic_init(&out->last_use_serial, 0ull);
     atomic_init(&out->last_use_ns, 0ull);
 
-    /* Always start with a full-usage cached-GTT shadow so contents pointer is immutable. */
+    /* Prefer cached-GTT shadow so contents pointer is immutable; on Full-BAR GTT OOM,
+     * fall back to a single-copy host-visible BAR0 VRAM buffer rather than returning nil. */
+    bool bar0_single_copy = false;
     VkResult r = gm_create_vk_buf_bound(mgr->vkd, mgr->pool, length, mgr->gtt_mt,
                                         true, !has_init_bytes,
                                         &out->shadow_buf, &out->shadow_mem, &out->shadow_va);
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+        mgr->vkd->bar.full_bar &&
+        mgr->vram_primary_mt >= 0 &&
+        mgr->vram_primary_mt != mgr->gtt_mt &&
+        (uint32_t)mgr->vram_primary_mt < mgr->vkd->mem_props.memoryTypeCount) {
+        const VkMemoryPropertyFlags need =
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if ((mgr->vkd->mem_props.memoryTypes[mgr->vram_primary_mt].propertyFlags & need) == need) {
+            r = gm_create_vk_buf_bound(mgr->vkd, mgr->pool, length, mgr->vram_primary_mt,
+                                       true, !has_init_bytes,
+                                       &out->shadow_buf, &out->shadow_mem, &out->shadow_va);
+            if (r == VK_SUCCESS) bar0_single_copy = true;
+        }
+    }
     if (r != VK_SUCCESS) return r;
 
+    out->vram_single_copy = bar0_single_copy;
     out->contents = out->shadow_mem.mapped;
-    if (has_init_bytes && init_data && out->contents)
+    if (has_init_bytes && init_data && out->contents) {
         memcpy(out->contents, init_data, (size_t)length);
+        if (bar0_single_copy) gm_wc_sfence();
+    }
 
     out->active_buf = out->shadow_buf;
     out->active_va  = out->shadow_va;
 
     gm_mutex_lock(&mgr->mu);
+    if (bar0_single_copy) mgr->vram_single_copy_fallbacks++;
     gm_mgr_list_push(mgr, out);
     gm_mutex_unlock(&mgr->mu);
 
     /* Default eager dual-copy VRAM allocation for >= GM_MANAGED_MIN_BYTES (64 KiB) within headroom. */
-    if (mgr->dualcopy_enabled && !mgr->adaptive_enabled &&
+    if (!bar0_single_copy && mgr->dualcopy_enabled && !mgr->adaptive_enabled &&
         length >= GM_MANAGED_MIN_BYTES && mgr->vram_primary_mt >= 0 &&
         mgr->vram_primary_mt != mgr->gtt_mt) {
         uint64_t now_ns = mgr->vkd->plat.now_ns_fn
@@ -356,8 +378,8 @@ VkDeviceAddress gm_managed_pin_bda(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
         /* Exclusive winner: perform one-time placement decision before freezing GPU VA forever.
          * Promote to VRAM even when init_bytes || host_modified (gm_managed_promote_vram_ex
          * queues the initial shadow -> vram upload) so initialized BDA buffers never trap in GTT. */
-        if (mgr && mgr->dualcopy_enabled && !buf->managed_dual && !buf->in_encode_segment &&
-            buf->length >= GM_MANAGED_MIN_BYTES) {
+        if (mgr && mgr->dualcopy_enabled && !buf->managed_dual && !buf->vram_single_copy &&
+            !buf->in_encode_segment && buf->length >= GM_MANAGED_MIN_BYTES) {
             uint64_t now_ns = (mgr->vkd && mgr->vkd->plat.now_ns_fn)
                 ? mgr->vkd->plat.now_ns_fn(mgr->vkd->plat.ctx) : gm_posix_now_ns(NULL);
             (void)gm_managed_promote_vram_ex(mgr, buf, now_ns, true);
@@ -383,7 +405,9 @@ bool gm_managed_did_modify_range(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
     gm_mutex_lock(&mgr->mu);
     buf->host_modified = true;
     if (!buf->managed_dual) {
+        bool wc_flush = buf->vram_single_copy || buf->shadow_mem.is_device_local;
         gm_mutex_unlock(&mgr->mu);
+        if (wc_flush) gm_wc_sfence();
         return true;
     }
     const bool was_empty = (buf->dirty.count == 0u);
@@ -399,7 +423,7 @@ bool gm_managed_did_modify_range(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
 static VkResult gm_managed_promote_vram_ex(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
                                            uint64_t now_ns, bool allow_pinning_state) {
     if (!mgr || !buf || !mgr->vkd || !mgr->pool) return VK_ERROR_INITIALIZATION_FAILED;
-    if (buf->is_heap || buf->is_imported || buf->length < GM_MANAGED_MIN_BYTES)
+    if (buf->is_heap || buf->is_imported || buf->vram_single_copy || buf->length < GM_MANAGED_MIN_BYTES)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (mgr->vram_primary_mt < 0 || mgr->vram_primary_mt == mgr->gtt_mt)
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -514,7 +538,8 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
     if (is_gpu_write && buf->managed_dual)
         buf->vram_dirty_for_host = true;
 
-    if (!mgr->dualcopy_enabled || buf->managed_dual || buf->in_encode_segment ||
+    if (!mgr->dualcopy_enabled || buf->managed_dual || buf->vram_single_copy ||
+        buf->in_encode_segment ||
         atomic_load_explicit(&buf->encode_refs, memory_order_acquire) > 0u ||
         buf->write_then_sync_demoted) {
         if (is_gpu_write && !buf->managed_dual) buf->shadow_gpu_written = true;

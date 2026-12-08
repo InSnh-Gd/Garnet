@@ -1567,6 +1567,101 @@ static void test_dual_display_cb_display_pipe_sync(void) {
                                        false, false, false, false, false, false));
 }
 
+static void test_impcache_byte_cap_lru_idle_and_active_protection(void) {
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_bind_current(&mock);
+
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_impcache_t app_c, ws_c;
+    gm_impcache_init(&app_c, &vkd, false, 0u);
+    gm_impcache_init(&ws_c, &vkd, true, 0u);
+    assert(app_c.byte_cap == GM_IMPCACHE_APP_BYTE_CAP);
+    assert(ws_c.byte_cap == GM_IMPCACHE_WS_BYTE_CAP);
+
+    /* 1. LRU byte-cap eviction on idle entries: 4 x 48 MiB exceeds 128 MiB app cap. */
+    const uint64_t surf_bytes = 48ull << 20;
+    VkDeviceMemory mems[4] = { 0 };
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 4096u };
+        assert(vk.allocate_memory(vkd.dev, &mai, NULL, &mems[i]) == VK_SUCCESS);
+        VkImage img = VK_NULL_HANDLE;
+        VkImageCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        assert(vk.create_image(vkd.dev, &ici, NULL, &img) == VK_SUCCESS);
+        gm_imp_key_t k = {
+            .iosurface_id = 1000u + i, .width = 3840u, .height = 2160u,
+            .mtl_fmt = 80u, .bytes_per_row = 16384u, .plane = 0u,
+        };
+        assert(gm_impcache_insert_sized(&app_c, &k, mems[i], img, NULL, NULL,
+                                        surf_bytes, (uint64_t)(i + 1u) * 1000ull));
+        gm_impcache_unref(&app_c, mems[i], (uint64_t)(i + 1u) * 1000ull);
+        assert(app_c.cached_bytes <= GM_IMPCACHE_APP_BYTE_CAP);
+    }
+    assert(app_c.count == 2u);
+    assert(app_c.cached_bytes == 2ull * surf_bytes);
+    assert(app_c.evictions == 2ull);
+
+    /* Oldest entries (1000, 1001) were evicted; newest entries (1002, 1003) still hit. */
+    VkDeviceMemory got_m = VK_NULL_HANDLE;
+    VkImage got_i = VK_NULL_HANDLE;
+    bool inited = false;
+    gm_imp_key_t k_old = { .iosurface_id = 1000u, .width = 3840u, .height = 2160u, .mtl_fmt = 80u, .bytes_per_row = 16384u };
+    gm_imp_key_t k_new = { .iosurface_id = 1003u, .width = 3840u, .height = 2160u, .mtl_fmt = 80u, .bytes_per_row = 16384u };
+    assert(!gm_impcache_lookup(&app_c, &k_old, 5000ull, &got_m, &got_i, &inited));
+    assert(gm_impcache_lookup(&app_c, &k_new, 5000ull, &got_m, &got_i, &inited));
+    gm_impcache_unref(&app_c, got_m, 5000ull);
+
+    /* 2. Flush idle entries cleanly via UINT64_MAX (OOM flush path). */
+    assert(gm_impcache_evict_idle(&app_c, UINT64_MAX) == 2u);
+    assert(app_c.count == 0u && app_c.cached_bytes == 0ull);
+
+    /* 3. Active-entry protection: 3 x 48 MiB active entries (144 MiB > 128 MiB) must NEVER be
+     * evicted while refcnt > 0, then trim cleanly to <= byte_cap the instant unref drops refcnt. */
+    VkDeviceMemory act_mems[3] = { 0 };
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 4096u };
+        assert(vk.allocate_memory(vkd.dev, &mai, NULL, &act_mems[i]) == VK_SUCCESS);
+        VkImage img = VK_NULL_HANDLE;
+        VkImageCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        assert(vk.create_image(vkd.dev, &ici, NULL, &img) == VK_SUCCESS);
+        gm_imp_key_t k = {
+            .iosurface_id = 2000u + i, .width = 3840u, .height = 2160u,
+            .mtl_fmt = 80u, .bytes_per_row = 16384u, .plane = 0u,
+        };
+        assert(gm_impcache_insert_sized(&app_c, &k, act_mems[i], img, NULL, NULL,
+                                        surf_bytes, 10000ull + (uint64_t)i * 1000ull));
+    }
+    assert(app_c.count == 3u && app_c.cached_bytes == 3ull * surf_bytes);
+    assert(gm_impcache_evict_idle(&app_c, UINT64_MAX) == 0u);
+    assert(app_c.count == 3u);
+
+    /* Unref first active entry -> immediately evicted to restore cached_bytes <= byte_cap. */
+    gm_impcache_unref(&app_c, act_mems[0], 20000ull);
+    assert(app_c.count == 2u && app_c.cached_bytes == 2ull * surf_bytes);
+
+    /* Unref remaining entries -> stay cached until GM_IMPCACHE_IDLE_NS expires, then evict cleanly. */
+    gm_impcache_unref(&app_c, act_mems[1], 21000ull);
+    gm_impcache_unref(&app_c, act_mems[2], 22000ull);
+    assert(app_c.count == 2u);
+    assert(gm_impcache_evict_idle(&app_c, 22000ull + GM_IMPCACHE_IDLE_NS - 1ull) == 1u);
+    assert(app_c.count == 1u && app_c.cached_bytes == surf_bytes);
+    assert(gm_impcache_evict_idle(&app_c, 22000ull + GM_IMPCACHE_IDLE_NS) == 1u);
+    assert(app_c.count == 0u && app_c.cached_bytes == 0ull);
+
+    gm_impcache_destroy(&ws_c);
+    gm_impcache_destroy(&app_c);
+    gm_vk_device_close(&vkd);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -1581,6 +1676,7 @@ int main(void) {
     test_class2_storage_barrier_leak_fix_and_pressure_caps();
     test_lock_order_nested_pool_alloc_and_capture_syms();
     test_dual_display_cb_display_pipe_sync();
+    test_impcache_byte_cap_lru_idle_and_active_protection();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

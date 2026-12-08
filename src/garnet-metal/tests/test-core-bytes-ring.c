@@ -227,10 +227,114 @@ static void test_over_cap_retire_defers_vk_destroy_until_reap(void) {
     mock_vk_destroy(&mv);
 }
 
+typedef struct {
+    gm_memory_pool_t *pool;
+    uint64_t          pending_serial;
+    bool              gpu_done;
+    uint32_t          poll_calls;
+} mock_azero_poll_ctx_t;
+
+static void mock_azero_poll_cb(void *ctx) {
+    mock_azero_poll_ctx_t *az = (mock_azero_poll_ctx_t *)ctx;
+    /* Must never run while caller holds any ranked gm_mutex_t. */
+    assert(gm_lock_tls()->depth == 0u);
+    az->poll_calls++;
+    if (az->gpu_done && az->pending_serial != 0ull) {
+        uint64_t ser = az->pending_serial;
+        az->pending_serial = 0ull;
+        gm_memory_pool_complete_serial(az->pool, ser);
+    }
+}
+
+static void test_async_zero_serial_poll_unsticks_bytes_ring_and_retired(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_memory_pool_t mpool;
+    gm_memory_pool_init(&mpool, &dev, 8ull << 20);
+    gm_bytes_pool_t bpool;
+    assert(gm_bytes_pool_init(&bpool, &dev, &mpool, 64ull * 1024ull, 4ull << 20) == 0);
+
+    mock_azero_poll_ctx_t az = { .pool = &mpool };
+    gm_memory_pool_set_poll_extra(&mpool, mock_azero_poll_cb, &az);
+
+    /* Simulate a reused Private buffer queuing an async-zero serial that pins min_active_serial. */
+    az.pending_serial = gm_memory_pool_next_serial(&mpool);
+    assert(az.pending_serial == 1ull);
+
+    /* Enqueue a deferred buffer retirement behind serial 2 (a subsequent Shared/bytes-ring CB). */
+    VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4096u };
+    VkBuffer deferred_buf = VK_NULL_HANDLE;
+    assert(vk.create_buffer(dev.dev, &bci, NULL, &deferred_buf) == VK_SUCCESS);
+    uint64_t cb1_ser = gm_memory_pool_next_serial(&mpool);
+    assert(cb1_ser == 2ull);
+    gm_memory_pool_defer_buffer(&mpool, deferred_buf, VK_NULL_HANDLE, 4096ull, 0u, false, cb1_ser);
+
+    /* CB #1 uses bytes_ring and finishes before async-zero completes -> completed_serial stays 0. */
+    gm_bytes_ring_t ring;
+    gm_bytes_ring_init(&ring, &bpool);
+    uint8_t payload[256];
+    memset(payload, 0x7Au, sizeof(payload));
+    gm_bytes_slice_t sl;
+    assert(gm_bytes_ring_alloc(&ring, payload, sizeof(payload),
+                               atomic_load(&mpool.completed_serial), &sl));
+    gm_bytes_ring_retire(&ring, cb1_ser);
+    gm_memory_pool_complete_serial(&mpool, cb1_ser);
+    assert(atomic_load(&mpool.completed_serial) == 0ull);
+    assert(mpool.nretired == 1u);
+
+    /* Verify poll_extra_fn is suppressed when caller holds a ranked lock (no lock-order inversion). */
+    az.gpu_done = true;
+    uint32_t polls_before_locked = az.poll_calls;
+    gm_mutex_lock(&dev.queue_mu);
+    gm_memory_pool_reap(&mpool, 0ull, mv.mock_clock_ns);
+    gm_mutex_unlock(&dev.queue_mu);
+    assert(az.poll_calls == polls_before_locked);
+    assert(atomic_load(&mpool.completed_serial) == 0ull);
+
+    /* Run steady-state Shared + bytes_ring CBs with zero further Private allocs:
+     * poll_extra_fn unsticks completed_serial immediately so chunks reuse and retired[] drains. */
+    uint64_t created_after_warmup = 0ull;
+    for (uint32_t iter = 0u; iter < 32u; ++iter) {
+        uint64_t ser = gm_memory_pool_next_serial(&mpool);
+        uint64_t done = atomic_load(&mpool.completed_serial);
+        gm_bytes_ring_t r_iter;
+        gm_bytes_ring_init(&r_iter, &bpool);
+        assert(gm_bytes_ring_alloc(&r_iter, payload, sizeof(payload), done, &sl));
+        gm_bytes_ring_retire(&r_iter, ser);
+        gm_memory_pool_complete_serial(&mpool, ser);
+        gm_memory_pool_reap(&mpool, 0ull, mv.mock_clock_ns);
+        if (iter == 1u) {
+            created_after_warmup = atomic_load(&bpool.chunks_created);
+            assert(atomic_load(&mpool.completed_serial) >= ser);
+            assert(mpool.nretired == 0u);
+        }
+    }
+    assert(az.pending_serial == 0ull);
+    assert(atomic_load(&mpool.completed_serial) == atomic_load(&mpool.submitted_serial));
+    assert(atomic_load(&bpool.chunks_created) == created_after_warmup);
+    assert(atomic_load(&bpool.chunks_recycled) >= 30ull);
+    assert(mpool.nretired == 0u);
+
+    gm_bytes_pool_destroy(&bpool);
+    gm_memory_pool_destroy(&mpool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_alignment_growth_and_serial_reuse();
     test_oom_fallback_no_leaks();
     test_over_cap_retire_defers_vk_destroy_until_reap();
+    test_async_zero_serial_poll_unsticks_bytes_ring_and_retired();
     printf("PASS test-core-bytes-ring\n");
     return 0;
 }

@@ -652,14 +652,24 @@ GARNET_INTERNAL void rdna4_vram_pressure_tick(uint64_t completedSerial, uint64_t
         : (RDNA4R.vramPressure.supported ? RDNA4R.vramPressure.level : RDNA4N_VRAM_PRESSURE_NORMAL);
     rdna4_vs_update_vram_pressure(effectivePressure);
 
-    uint64_t doneSer = completedSerial
-        ? completedSerial
-        : atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+    rdna4_mem_zero_poll();
+    if (completedSerial) {
+        gm_memory_pool_complete_serial(&RDNA4P.core, completedSerial);
+    }
+    uint64_t doneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
     const bool pressureReap = RDNA4R.vramPressure.supported && RDNA4R.vramPressure.reap_recycled;
     const bool pressureShed = RDNA4R.vramPressure.supported && RDNA4R.vramPressure.shed_caches;
-    if (RDNA4P.on && (pressureReap || emergencyOom)) {
-        gm_memory_pool_reap(&RDNA4P.core, doneSer, nowNs + GM_POOL_IDLE_RELEASE_NS + 1ull);
+    if (RDNA4P.on) {
+        /* Reap completed retirements and >2s idle blocks on every throttled tick; under VRAM
+         * pressure or emergency OOM, shed all ready recycled blocks and empty slabs immediately. */
+        uint64_t reapNowNs = (pressureReap || emergencyOom)
+            ? (nowNs + GM_POOL_IDLE_RELEASE_NS + 1ull)
+            : nowNs;
+        gm_memory_pool_reap(&RDNA4P.core, doneSer, reapNowNs);
     }
+    /* Evict idle (>2s) host-import cache entries on every throttled tick (or immediately on
+     * emergency OOM / pressure shed) after pool reap drops completed texture refcounts. */
+    (void)rdna4_linimg_evict_idle((pressureShed || emergencyOom) ? UINT64_MAX : nowNs);
     if (RDNA4R.managedMgr.vkd && RDNA4R.managedMgr.dualcopy_enabled) {
         /* Pass NULL sync_fn so background sweep demotes only clean idle Managed VRAM buffers. */
         (void)gm_managed_sweep_demote(&RDNA4R.managedMgr, doneSer, nowNs,
@@ -668,6 +678,18 @@ GARNET_INTERNAL void rdna4_vram_pressure_tick(uint64_t completedSerial, uint64_t
     }
 
     atomic_store_explicit(&g_vramTickActive, 0, memory_order_release);
+}
+
+static void gm_pool_poll_azero_cb(void *ctx) {
+    (void)ctx;
+    rdna4_mem_zero_poll();
+}
+
+static bool gm_pool_oom_flush_cb(void *ctx, uint32_t mem_type, bool is_device_local) {
+    (void)ctx;
+    (void)mem_type;
+    if (is_device_local) return false;
+    return rdna4_linimg_flush_idle() > 0u;
 }
 
 GARNET_INTERNAL void rdna4_verbose_log(const char *fmt, ...) {
@@ -2156,6 +2178,8 @@ static void gm_open_radv_once(void) {
     RDNA4P.bmr2 = YES;
     gm_memory_pool_init(&RDNA4P.core, &RDNA4R.coreDev,
                         garnet_pool_recycle_cap(RDNA4R.coreDev.bar.vram_bytes));
+    gm_memory_pool_set_poll_extra(&RDNA4P.core, gm_pool_poll_azero_cb, NULL);
+    gm_memory_pool_set_oom_flush(&RDNA4P.core, gm_pool_oom_flush_cb, NULL);
 #ifdef __APPLE__
     gm_darwin_init_grnt_tiers();
     if (RDNA4R.vramPressure.reap_recycled) {

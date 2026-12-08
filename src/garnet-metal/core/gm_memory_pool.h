@@ -99,6 +99,8 @@ typedef struct {
 } gm_mem_alloc_t;
 
 typedef void (*gm_retire_cb_fn)(void *ctx);
+typedef void (*gm_pool_poll_fn)(void *ctx);
+typedef bool (*gm_pool_oom_flush_fn)(void *ctx, uint32_t mem_type, bool is_device_local);
 
 typedef struct {
     VkBuffer        buf;
@@ -183,6 +185,11 @@ typedef struct {
     gm_slab_deferred_free_t *slab_deferred;
     size_t                   nslab_deferred;
     size_t                   slab_deferred_cap;
+
+    gm_pool_poll_fn          poll_extra_fn;
+    void                    *poll_extra_ctx;
+    gm_pool_oom_flush_fn     oom_flush_fn;
+    void                    *oom_flush_ctx;
 } gm_memory_pool_t;
 
 /* Heap placement policy decision for MTLHeapTypeAutomatic / Placement. */
@@ -239,6 +246,8 @@ bool     gm_heap_buffer_query_fast(uint64_t length, uint64_t min_align, uint64_t
 /* Memory pool lifecycle & accounting. */
 void     gm_memory_pool_init(gm_memory_pool_t *p, gm_vk_device_t *vkd, uint64_t recycle_cap);
 void     gm_memory_pool_destroy(gm_memory_pool_t *p);
+void     gm_memory_pool_set_poll_extra(gm_memory_pool_t *p, gm_pool_poll_fn fn, void *ctx);
+void     gm_memory_pool_set_oom_flush(gm_memory_pool_t *p, gm_pool_oom_flush_fn fn, void *ctx);
 
 uint64_t gm_memory_pool_next_serial(gm_memory_pool_t *p);
 void     gm_memory_pool_complete_serial(gm_memory_pool_t *p, uint64_t completed);

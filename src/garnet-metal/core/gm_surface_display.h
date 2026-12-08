@@ -17,6 +17,8 @@ extern "C" {
 
 #define GM_IMPCACHE_WS_CAP          128u
 #define GM_IMPCACHE_APP_CAP         128u
+#define GM_IMPCACHE_WS_BYTE_CAP     (256ull << 20)
+#define GM_IMPCACHE_APP_BYTE_CAP    (128ull << 20)
 #define GM_IMPCACHE_IDLE_NS         UINT64_C(2000000000)
 
 #define GM_VS_CACHE_CAP                 64u
@@ -60,6 +62,7 @@ typedef struct {
     VkImage         linear_img;
     void           *owner;
     void          (*release_owner)(void *);
+    uint64_t        bytes;
     bool            inited;
     uint32_t        refcnt;
     uint64_t        last_used_ns;
@@ -68,9 +71,11 @@ typedef struct {
 
 typedef struct {
     gm_vk_device_t *vkd;
-    gm_mutex_t      mu;       /* Rank 3 */
+    gm_mutex_t      mu;       /* Rank 4 (CACHE) */
     uint32_t        cap;
     uint32_t        count;
+    uint64_t        byte_cap;
+    uint64_t        cached_bytes;
     uint64_t        hits;
     uint64_t        misses;
     uint64_t        evictions;
@@ -83,6 +88,10 @@ void gm_impcache_init(gm_impcache_t *c, gm_vk_device_t *vkd, bool is_ws, uint32_
 void gm_impcache_destroy(gm_impcache_t *c);
 bool gm_impcache_lookup(gm_impcache_t *c, const gm_imp_key_t *key, uint64_t now_ns,
                         VkDeviceMemory *out_mem, VkImage *out_img, bool *out_inited);
+bool gm_impcache_insert_sized(gm_impcache_t *c, const gm_imp_key_t *key,
+                              VkDeviceMemory mem, VkImage linear_img,
+                              void *owner, void (*release_owner)(void *),
+                              uint64_t alloc_bytes, uint64_t now_ns);
 bool gm_impcache_insert(gm_impcache_t *c, const gm_imp_key_t *key,
                         VkDeviceMemory mem, VkImage linear_img,
                         void *owner, void (*release_owner)(void *), uint64_t now_ns);

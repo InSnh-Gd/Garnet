@@ -64,6 +64,7 @@ typedef struct gm_managed_buf {
     VkDeviceAddress          active_va;
 
     bool                     managed_dual;
+    bool                     vram_single_copy;
     bool                     init_bytes;
     bool                     host_modified;
     bool                     shadow_gpu_written;
@@ -123,6 +124,7 @@ typedef struct {
     uint64_t                 demotions_dirty_sync;
     uint64_t                 demotions_skipped_pinned;
     uint64_t                 demotions_skipped_inflight;
+    uint64_t                 vram_single_copy_fallbacks;
 } gm_managed_mgr_t;
 
 /* Callback invoked during Pass-2 demotion to record & complete vram->shadow sync copy. */

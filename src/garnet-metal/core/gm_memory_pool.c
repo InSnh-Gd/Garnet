@@ -249,6 +249,26 @@ void gm_memory_pool_init(gm_memory_pool_t *p, gm_vk_device_t *vkd, uint64_t recy
     atomic_init(&p->completed_serial, 0ull);
 }
 
+void gm_memory_pool_set_poll_extra(gm_memory_pool_t *p, gm_pool_poll_fn fn, void *ctx) {
+    if (!p) return;
+    p->poll_extra_fn = fn;
+    p->poll_extra_ctx = ctx;
+}
+
+void gm_memory_pool_set_oom_flush(gm_memory_pool_t *p, gm_pool_oom_flush_fn fn, void *ctx) {
+    if (!p) return;
+    p->oom_flush_fn = fn;
+    p->oom_flush_ctx = ctx;
+}
+
+/* Invoke optional external serial poller (e.g. async-zero fences) only when caller holds no
+ * ranked gm_mutex_t so callbacks ordered outside GM_LOCK_RANK_QUEUE never invert lock order. */
+static inline void gm_pool_poll_extra_unlocked(gm_memory_pool_t *p) {
+    if (p && p->poll_extra_fn && gm_lock_tls()->depth == 0u) {
+        p->poll_extra_fn(p->poll_extra_ctx);
+    }
+}
+
 typedef struct {
     VkImageView    view;
     VkImage        img;
@@ -713,6 +733,7 @@ static bool gm_pool_flush_ready_locked(gm_memory_pool_t *p, uint64_t completed,
 
 void gm_memory_pool_reap(gm_memory_pool_t *p, uint64_t completed_serial, uint64_t now_ns) {
     if (!p) return;
+    gm_pool_poll_extra_unlocked(p);
     gm_memory_pool_complete_serial(p, completed_serial);
     const bool can_run_cbs = (gm_lock_tls()->depth == 0u);
     gm_vk_destroy_list_t dlist = { 0 };
@@ -738,6 +759,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     memset(out, 0, sizeof(*out));
     if (!gm_is_pow2_u64(align)) align = 256ull;
 
+    gm_pool_poll_extra_unlocked(p);
     const bool is_dev_local = gm_mem_type_is_device_local(p->vkd, mem_type);
     const bool can_run_cbs = (gm_lock_tls()->depth == 0u);
     const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
@@ -927,10 +949,11 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkResult r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
     if (r != VK_SUCCESS) {
-        /* Reclaim ready recycled standalone blocks and empty slabs before failing, then
-         * drain in-flight retirements via vkDeviceWaitIdle if kernel BOs/VRAM are exhausted. */
+        /* Reclaim ready recycled standalone blocks, empty slabs, and idle host-import
+         * caches before failing, then drain in-flight retirements via vkDeviceWaitIdle. */
         gm_vk_destroy_list_t oom_dl = { 0 };
         gm_retire_cb_list_t oom_cbs = { 0 };
+        gm_pool_poll_extra_unlocked(p);
         uint64_t cur_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
         gm_mutex_lock(&p->pool_mu);
         bool freed_ready = gm_pool_flush_ready_locked(p, cur_comp, &oom_dl,
@@ -938,6 +961,10 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         gm_mutex_unlock(&p->pool_mu);
         gm_vk_destroy_list_run(p->vkd, &oom_dl);
         gm_retire_cb_list_run(&oom_cbs);
+        if (!is_dev_local && can_run_cbs && p->oom_flush_fn) {
+            if (p->oom_flush_fn(p->oom_flush_ctx, mem_type, is_dev_local))
+                freed_ready = true;
+        }
         if (freed_ready) {
             r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
         }
@@ -959,12 +986,17 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                 gm_mutex_unlock(&p->vkd->queue_mu);
                 if (wr == VK_SUCCESS) {
                     gm_memory_pool_complete_all_up_to(p, sub);
+                    gm_pool_poll_extra_unlocked(p);
                     uint64_t after_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
                     gm_mutex_lock(&p->pool_mu);
                     bool freed_idle = gm_pool_flush_ready_locked(p, after_comp, &oom_dl, &oom_cbs);
                     gm_mutex_unlock(&p->pool_mu);
                     gm_vk_destroy_list_run(p->vkd, &oom_dl);
                     gm_retire_cb_list_run(&oom_cbs);
+                    if (!is_dev_local && p->oom_flush_fn) {
+                        if (p->oom_flush_fn(p->oom_flush_ctx, mem_type, is_dev_local))
+                            freed_idle = true;
+                    }
                     if (freed_idle) {
                         r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
                     }
@@ -1401,7 +1433,9 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mode(const gm_vk_device_t *
     out.fallback_gtt_mem_type = gtt_mt;
 
     if (storage_mode != GM_STORAGE_SHARED || !vkd->bar.full_bar || vkd->is_ws ||
-        mode == GM_SHARED_VRAM_FORCE_OFF) {
+        mode == GM_SHARED_VRAM_FORCE_OFF ||
+        (mode == GM_SHARED_VRAM_GTT_PREFER_FALLBACK &&
+         vkd->bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF)) {
         return out;
     }
 
@@ -1413,7 +1447,8 @@ gm_shared_buf_plan_t gm_buffer_plan_shared_placement_mode(const gm_vk_device_t *
                                            0u);
     if (vram_host_mt < 0) return out;
 
-    /* Record BAR0 VRAM type for bidirectional GTT <-> BAR0 VRAM OOM spill in AUTO / FORCE_ON. */
+    /* Record BAR0 VRAM type for bidirectional GTT <-> BAR0 VRAM OOM spill in AUTO / FORCE_ON /
+     * GTT_PREFER_FALLBACK (staging/readback buffers stay cached GTT first, spilling on GTT OOM). */
     uint64_t single_cap = gm_shared_vram_single_buf_cap(vkd->bar.vram_bytes);
     uint64_t vram_budget = vkd->bar.vram_bytes ? (vkd->bar.vram_bytes * 9ull) / 10ull : 0ull;
     bool fits_vram = (length <= single_cap) &&
@@ -1467,6 +1502,7 @@ VkResult gm_memory_pool_alloc_shared_buffer_mode(gm_memory_pool_t *p,
     if (fell_back_out) *fell_back_out = false;
     if (!p || !p->vkd || !out || length == 0ull) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
+    gm_pool_poll_extra_unlocked(p);
     uint64_t vram_used = atomic_load_explicit(&p->vram_alloc_total, memory_order_acquire);
     gm_shared_buf_plan_t plan = gm_buffer_plan_shared_placement_mode(
         p->vkd, vram_used, mem_type_bits, in_heap, storage_mode, length, mode);

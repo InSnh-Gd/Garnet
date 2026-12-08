@@ -45,6 +45,7 @@ typedef struct {
 
 static gm_vram_surf_cache_t       g_vsCache;
 static gm_impcache_t              g_impCache;
+static _Atomic bool               g_impCacheReady = false;
 static gm_ledger_t                g_ledger;
 static gm_dispflip_t              g_dispFlip;
 static pthread_mutex_t            g_surfMu = PTHREAD_MUTEX_INITIALIZER;
@@ -387,6 +388,7 @@ static void gm_surface_init_once(void) {
                                       : RDNA4N_VRAM_PRESSURE_NORMAL);
 
     gm_impcache_init(&g_impCache, &RDNA4R.coreDev, isWs, 0u);
+    atomic_store_explicit(&g_impCacheReady, true, memory_order_release);
     gm_ledger_init(&g_ledger);
     gm_dispflip_init(&g_dispFlip, GM_DF_MAX_SLOTS);
 }
@@ -1059,7 +1061,17 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr_ex(IOSurfaceRef surface, uint3
         .allocationSize = alignedAlloc,
         .memoryTypeIndex = (uint32_t)mt,
     };
-    if (vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem) != VK_SUCCESS ||
+    VkResult allocR = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem);
+    if (allocR != VK_SUCCESS) {
+        if (RDNA4P.on) {
+            gm_memory_pool_reap(&RDNA4P.core,
+                                atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire),
+                                rdna4_now() + GM_POOL_IDLE_RELEASE_NS + 1ull);
+        }
+        (void)gm_impcache_evict_idle(&g_impCache, UINT64_MAX);
+        allocR = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem);
+    }
+    if (allocR != VK_SUCCESS ||
         vk->bind_image_memory(RDNA4R.dev, img, mem, 0u) != VK_SUCCESS) {
         if (mem != VK_NULL_HANDLE && vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
         if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
@@ -1067,7 +1079,8 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr_ex(IOSurfaceRef surface, uint3
     }
 
     CFRetain(surface);
-    if (!gm_impcache_insert(&g_impCache, &key, mem, img, (void *)surface, gm_imp_cf_release, rdna4_now())) {
+    if (!gm_impcache_insert_sized(&g_impCache, &key, mem, img, (void *)surface, gm_imp_cf_release,
+                                  (uint64_t)alignedAlloc, rdna4_now())) {
         if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
         if (vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
         CFRelease(surface);
@@ -1166,14 +1179,24 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire(uint32_t sid, uint32_t w, uint32_t h,
         .allocationSize = mr.size,
         .memoryTypeIndex = (uint32_t)mt,
     };
-    if (vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem) != VK_SUCCESS ||
+    VkResult allocR = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem);
+    if (allocR != VK_SUCCESS) {
+        if (RDNA4P.on) {
+            gm_memory_pool_reap(&RDNA4P.core,
+                                atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire),
+                                rdna4_now() + GM_POOL_IDLE_RELEASE_NS + 1ull);
+        }
+        (void)gm_impcache_evict_idle(&g_impCache, UINT64_MAX);
+        allocR = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem);
+    }
+    if (allocR != VK_SUCCESS ||
         vk->bind_image_memory(RDNA4R.dev, img, mem, 0u) != VK_SUCCESS) {
         if (mem != VK_NULL_HANDLE && vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
         if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
         return NO;
     }
 
-    if (!gm_impcache_insert(&g_impCache, &key, mem, img, NULL, NULL, rdna4_now())) {
+    if (!gm_impcache_insert_sized(&g_impCache, &key, mem, img, NULL, NULL, (uint64_t)mr.size, rdna4_now())) {
         if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
         if (vk->free_memory) vk->free_memory(RDNA4R.dev, mem, NULL);
         return NO;
@@ -1189,9 +1212,18 @@ GARNET_INTERNAL void rdna4_linimg_release(VkDeviceMemory mem) {
     gm_impcache_unref(&g_impCache, mem, rdna4_now());
 }
 
+GARNET_INTERNAL uint32_t rdna4_linimg_evict_idle(uint64_t nowNs) {
+    if (!atomic_load_explicit(&g_impCacheReady, memory_order_acquire)) return 0u;
+    return gm_impcache_evict_idle(&g_impCache, nowNs);
+}
+
+GARNET_INTERNAL uint32_t rdna4_linimg_flush_idle(void) {
+    if (!atomic_load_explicit(&g_impCacheReady, memory_order_acquire)) return 0u;
+    return gm_impcache_evict_idle(&g_impCache, UINT64_MAX);
+}
+
 GARNET_INTERNAL void rdna4_linimg_flush(void) {
-    pthread_once(&g_surfOnce, gm_surface_init_once);
-    (void)gm_impcache_evict_idle(&g_impCache, rdna4_now() + GM_IMPCACHE_IDLE_NS);
+    (void)rdna4_linimg_flush_idle();
 }
 
 GARNET_INTERNAL void rdna4_baseless_note(RDNA4Texture *tex) {

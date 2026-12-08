@@ -49,9 +49,10 @@ typedef struct {
 } gm_pipecache_hdr_t;
 
 typedef enum {
-    GM_SHARED_VRAM_AUTO      = 0,
-    GM_SHARED_VRAM_FORCE_OFF = 1,
-    GM_SHARED_VRAM_FORCE_ON  = 2,
+    GM_SHARED_VRAM_AUTO                = 0,
+    GM_SHARED_VRAM_FORCE_OFF           = 1,
+    GM_SHARED_VRAM_FORCE_ON            = 2,
+    GM_SHARED_VRAM_GTT_PREFER_FALLBACK = 3,
 } gm_shared_vram_mode_t;
 
 typedef struct {

@@ -270,7 +270,10 @@ GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t memType, VkMemoryRequirements 
         if (r != VK_SUCCESS) {
             gm_memory_pool_reap(&RDNA4P.core,
                                 atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire),
-                                rdna4_now());
+                                rdna4_now() + GM_POOL_IDLE_RELEASE_NS + 1ull);
+            bool isDevLocalRetry = (memType < RDNA4R.mp.memoryTypeCount) &&
+                                   ((RDNA4R.mp.memoryTypes[memType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u);
+            if (!isDevLocalRetry) (void)rdna4_linimg_flush_idle();
             r = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem);
         }
         if (r == VK_SUCCESS) {
@@ -783,7 +786,15 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                     .allocationSize = (VkDeviceSize)hostSpan,
                     .memoryTypeIndex = (uint32_t)mt,
                 };
-                if (vk->allocate_memory(RDNA4R.dev, &mai, NULL, &_mem.mem) == VK_SUCCESS &&
+                VkResult impR = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &_mem.mem);
+                if (impR != VK_SUCCESS) {
+                    gm_memory_pool_reap(&RDNA4P.core,
+                                        atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire),
+                                        rdna4_now() + GM_POOL_IDLE_RELEASE_NS + 1ull);
+                    (void)rdna4_linimg_flush_idle();
+                    impR = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &_mem.mem);
+                }
+                if (impR == VK_SUCCESS &&
                     vk->bind_buffer_memory(RDNA4R.dev, _buf, _mem.mem, 0u) == VK_SUCCESS) {
                     _mem.size = mai.allocationSize;
                     _mem.mt = (uint32_t)mt;
@@ -839,13 +850,15 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
         } else {
             /* Full-BAR tiered auto placement: >= 1.5 MiB user Shared buffers prefer BAR0 VRAM
              * with GTT fallback; internal CPU-readback/staging buffers tagged RDNA4_OPT_HOST_CACHED
-             * always stay in HOST_CACHED GTT even under AUTO or GARNET_SHARED_VRAM=1. */
+             * prefer HOST_CACHED GTT first and spill to Full-BAR VRAM on GTT OOM unless
+             * GARNET_SHARED_VRAM=0 (GM_SHARED_VRAM_FORCE_OFF) is explicitly set. */
             gm_mem_alloc_t a;
             bool fellBack = false;
             bool wantZero = (bytes == NULL) && !(_opts & RDNA4_OPT_NOZERO);
-            gm_shared_vram_mode_t svMode = (_opts & RDNA4_OPT_HOST_CACHED)
-                ? GM_SHARED_VRAM_FORCE_OFF
-                : RDNA4R.coreDev.bar.shared_vram_mode;
+            gm_shared_vram_mode_t svMode = RDNA4R.coreDev.bar.shared_vram_mode;
+            if ((_opts & RDNA4_OPT_HOST_CACHED) && svMode != GM_SHARED_VRAM_FORCE_OFF) {
+                svMode = GM_SHARED_VRAM_GTT_PREFER_FALLBACK;
+            }
             VkResult sr = gm_memory_pool_alloc_shared_buffer_mode(&RDNA4P.core, mr.memoryTypeBits, false,
                                                                   (uint32_t)_sm,
                                                                   (uint64_t)mr.size,

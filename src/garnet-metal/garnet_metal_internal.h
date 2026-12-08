@@ -974,6 +974,9 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire_hostptr_ex(IOSurfaceRef surface
                                                             VkImage *imgOut, VkDeviceMemory *memOut,
                                                             BOOL *initedOut);
 GARNET_INTERNAL_EXTERN void rdna4_linimg_mark_inited(VkDeviceMemory mem);
+GARNET_INTERNAL_EXTERN uint32_t rdna4_linimg_evict_idle(uint64_t nowNs);
+GARNET_INTERNAL_EXTERN uint32_t rdna4_linimg_flush_idle(void);
+GARNET_INTERNAL_EXTERN void rdna4_mem_zero_poll(void);
 GARNET_INTERNAL_EXTERN id rdna4x_prop(id obj, const char *selName);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_bool_prop(id obj, const char *selName);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_array_nonempty(id obj, const char *key);
