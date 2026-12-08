@@ -862,17 +862,15 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 
 	IOLockUnlock(mtx);
 
-	// Check secondary display geometry outside gScan.lock (querySecondaryPlane takes gSecPlaneLock).
+	// Check secondary displays outside gScan.lock (querySecondaryPlane takes gSecPlaneLock).
 	const uint32_t priW = geom.w ? geom.w : o->h_active;
 	const uint32_t priH = geom.h ? geom.h : o->v_active;
-	if (priW != 0u && priH != 0u) {
-		for (uint32_t idx = 1u; idx <= GARNET_DISP_INDEX_MAX; ++idx) {
-			SecondaryPlaneInfo sec {};
-			if (querySecondaryPlane(idx, &sec) &&
-			    dual_same_geom(priW, priH, sec.active, sec.width, sec.height)) {
-				o->flags |= RDNA4N_SCANQ_DUAL_SAME_GEOM;
-				break;
-			}
+	for (uint32_t idx = 1u; idx <= GARNET_DISP_INDEX_MAX; ++idx) {
+		SecondaryPlaneInfo sec {};
+		if (!querySecondaryPlane(idx, &sec) || !sec.active) continue;
+		o->flags |= RDNA4N_SCANQ_DUAL_ACTIVE;
+		if (dual_same_geom(priW, priH, sec.active, sec.width, sec.height)) {
+			o->flags |= RDNA4N_SCANQ_DUAL_SAME_GEOM;
 		}
 	}
 	return kOk;

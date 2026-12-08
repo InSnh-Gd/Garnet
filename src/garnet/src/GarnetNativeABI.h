@@ -618,6 +618,7 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_video_info) == 64, "rdna4n_video_info 
 #define RDNA4N_SCANQ_M6FLIP1        (1u << 7)
 #define RDNA4N_SCANQ_HDR10          (1u << 8)
 #define RDNA4N_SCANQ_DUAL_SAME_GEOM (1u << 9)
+#define RDNA4N_SCANQ_DUAL_ACTIVE    (1u << 10)
 
 #define RDNA4N_SCANSLOT_PENDING  (1u << 0)
 #define RDNA4N_SCANSLOT_INUSE    (1u << 1)

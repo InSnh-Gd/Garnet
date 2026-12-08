@@ -1677,9 +1677,18 @@ int main() {
 		expect(!scaledBackingAllowedForBar(false, 4097u, 2160u, 5120u, 2880u, 5120u, 2880u, 64ull << 20),
 		       "Small-BAR rejects 4097*4 == 16388 exceeding DisplayPipe 16384-byte scratch row");
 
+		const ScalerInfoSpec scFull = buildScalerInfoSpec(true, 2560u, 1440u);
+		expect_u("Full-BAR ScalerInfoSpec keeps full 7680 horizontal cap", scFull.maxHorizontalPixels, 7680u);
+		expect_u("Full-BAR ScalerInfoSpec keeps full 4320 vertical cap", scFull.maxVerticalPixels, 4320u);
 		const ScalerInfoSpec scSmall = buildScalerInfoSpec(false, 3840u, 2160u);
 		expect_u("Small-BAR ScalerInfoSpec caps horizontal pixels to console/4096", scSmall.maxHorizontalPixels, 3840u);
 		expect_u("Small-BAR ScalerInfoSpec caps vertical pixels to console", scSmall.maxVerticalPixels, 2160u);
+		const ScalerInfoSpec scSmall5k = buildScalerInfoSpec(false, 5120u, 2880u);
+		expect_u("Small-BAR ScalerInfoSpec clamps >4096 console width to 4096", scSmall5k.maxHorizontalPixels, 4096u);
+		expect_u("Small-BAR ScalerInfoSpec preserves 2880 vertical cap", scSmall5k.maxVerticalPixels, 2880u);
+		const ScalerInfoSpec scSmallZero = buildScalerInfoSpec(false, 0u, 0u);
+		expect_u("Small-BAR ScalerInfoSpec defaults 0 console width to 4096", scSmallZero.maxHorizontalPixels, 4096u);
+		expect_u("Small-BAR ScalerInfoSpec defaults 0 console height to 4320", scSmallZero.maxVerticalPixels, 4320u);
 
 		// 4K panel (3840x2160, 33.18 MiB boot console) on 256 MiB Small-BAR:
 		// 5120x2880 / 6016x3384 / 6720x3780 rejected; 3008x1692 accepted; unscaled 3840x2160 accepted.

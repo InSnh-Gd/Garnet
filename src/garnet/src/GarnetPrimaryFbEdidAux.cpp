@@ -483,6 +483,9 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     rdna4_agdc_port_state agdcSnap {};
     bool publishRange = false;
     bool publishScaler = false;
+    bool fullBar = true;
+    uint32_t consoleW = 0u;
+    uint32_t consoleH = 0u;
 
     IOLockLock(fFbLock);
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
@@ -494,6 +497,9 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && allow30;
     publishRange = fHdrAdvOn;
     publishScaler = desktopMetalBackedLocked() && fModes.allowScaledModes;
+    fullBar = rdna4fbprimary::isFullBarDisplayAperture(fBar0Size);
+    consoleW = fModes.consoleWidth;
+    consoleH = fModes.consoleHeight;
 
     uint64_t maxPclk = 600000000ULL;
     uint64_t maxBwBps = 17280000000ULL; // HBR2 4-lane DP default
@@ -692,7 +698,8 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     if (publishScaler) {
         IODisplayScalerInformation si {};
         bzero(&si, sizeof(si));
-        const rdna4fbprimary::ScalerInfoSpec ss = rdna4fbprimary::buildScalerInfoSpec();
+        const rdna4fbprimary::ScalerInfoSpec ss =
+            rdna4fbprimary::buildScalerInfoSpec(fullBar, consoleW, consoleH);
         si.version             = ss.version;
         si.scalerFeatures      = ss.scalerFeatures;
         si.maxHorizontalPixels = ss.maxHorizontalPixels;

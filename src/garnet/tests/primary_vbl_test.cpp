@@ -198,9 +198,13 @@ void test_scanout_modechange_status_report() {
     expect(r.acquired == 1u && r.flags == RDNA4N_SCANST_RESTORING,
            "non-mode-change restore reports acquired=1 RESTORING");
 
-    // ABI contract for RDNA4N_SCANQ_DUAL_SAME_GEOM and dual_same_geom() pure predicate.
+    // ABI contract for RDNA4N_SCANQ_DUAL_SAME_GEOM / RDNA4N_SCANQ_DUAL_ACTIVE and dual_same_geom().
     static_assert(RDNA4N_SCANQ_DUAL_SAME_GEOM == (1u << 9),
                   "RDNA4N_SCANQ_DUAL_SAME_GEOM must be bit 9");
+    static_assert(RDNA4N_SCANQ_DUAL_ACTIVE == (1u << 10),
+                  "RDNA4N_SCANQ_DUAL_ACTIVE must be bit 10");
+    static_assert((RDNA4N_SCANQ_DUAL_ACTIVE & RDNA4N_SCANQ_DUAL_SAME_GEOM) == 0u,
+                  "RDNA4N_SCANQ_DUAL_ACTIVE and RDNA4N_SCANQ_DUAL_SAME_GEOM must be distinct bits");
     static_assert(sizeof(struct rdna4n_scan_query) == 96u,
                   "rdna4n_scan_query wire ABI size must stay 96 bytes");
     static_assert(rdna4fbprimary::kDisplayPipeScratchRowBytes == rdna4disp::kScratchBytes,
