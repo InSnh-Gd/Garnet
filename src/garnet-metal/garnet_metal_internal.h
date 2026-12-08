@@ -1013,6 +1013,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     BOOL _isImported;
     BOOL _hasManaged;
     BOOL _isRingChunk;
+    _Atomic bool _argScanCached;
     VkDeviceSize _vkoff;
     NSUInteger _heapOff;
     uint64_t _heapAllocId;

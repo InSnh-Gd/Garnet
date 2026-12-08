@@ -716,11 +716,16 @@ static void test_source_pins(void) {
               strstr(args, "rdna4_argument_inc_cache_key") != NULL &&
               strstr(args, "rdna4_argument_note_dirty_range") != NULL,
               "missing incremental cache key or dirty notifier");
+        CHECK("garnet_argument_encoder.m gates static epoch cache via rdna4_as_buffer_can_use_epoch_cache",
+              strstr(args, "rdna4_as_buffer_can_use_epoch_cache(") != NULL &&
+              strstr(args, "hasActiveWriter") != NULL,
+              "missing static epoch cache gate or active-writer check");
     }
     if (res) {
-        CHECK("garnet_resources.m wires didModifyRange: to rdna4_argument_note_dirty_range",
-              strstr(res, "rdna4_argument_note_dirty_range(self, r)") != NULL,
-              "didModifyRange: missing dirty notification");
+        CHECK("garnet_resources.m wires didModifyRange: and GPU writes to rdna4_argument_note_dirty_range",
+              strstr(res, "rdna4_argument_note_dirty_range(self, r)") != NULL &&
+              strstr(res, "_argScanCached") != NULL,
+              "didModifyRange: or GPU-write invalidation missing");
     }
     if (hdr) {
         CHECK("garnet_metal_internal.h declares rdna4_argument_note_dirty_range",
@@ -733,6 +738,98 @@ static void test_source_pins(void) {
     free(hdr);
 }
 
+static void test_static_epoch_cache_and_invalidation(void) {
+    /* Policy matrix: Managed and host-read-only buffers use epoch cache;
+     * non-readonly Shared and active GPU writers stay on direct scanning. */
+    CHECK("epoch cache policy matrix",
+          rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_MANAGED, false, false) &&
+          rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_SHARED, true, false) &&
+          !rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_SHARED, false, false) &&
+          !rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_MANAGED, false, true) &&
+          !rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_SHARED, true, true),
+          "unexpected epoch cache policy verdict");
+
+    /* Small (<4 KiB) static argument buffer with strided layout gets O(1) epoch hits
+     * and invalidates immediately on mark_dirty, mark_all_dirty, or live-set change. */
+    const uint64_t len = 512u;
+    uint8_t *buf = (uint8_t *)calloc(1, len);
+    CHECK("alloc 512B static argbuf", buf != NULL, "calloc failed");
+    if (!buf) return;
+
+    uint64_t live_tokens_a[4] = { make_token(10), make_token(11), make_token(12), make_token(13) };
+    rdna4_as_live_entry entries_a[4];
+    for (uint32_t i = 0; i < 4u; ++i) {
+        entries_a[i].token = live_tokens_a[i];
+        entries_a[i].value_index = i;
+    }
+    rdna4_as_live_table live_a;
+    CHECK("live_a build", rdna4_as_live_table_build(&live_a, entries_a, 4u) == RDNA4_AS_OK, "build failed");
+
+    write_u64(buf, 16u, live_tokens_a[1]);
+    write_u64(buf, 48u, live_tokens_a[3]);
+
+    rdna4_as_inc_cache cache;
+    CHECK("small cache init", rdna4_as_inc_cache_init(&cache, len) == RDNA4_AS_OK, "init failed");
+
+    rdna4_as_work strided = {
+        .root = 0, .kind = RDNA4_AS_KIND_SAMPLER, .flags = 0,
+        .mode = RDNA4_AS_SCAN_CPU_MAPPED,
+        .offset = 16u, .stride = 32u, .count = 8u, .width = RDNA4_AS_TOKEN_BYTES,
+    };
+
+    rdna4_as_match_set m;
+    CHECK("strided miss #1",
+          rdna4_as_match_set_init(&m, 4u) &&
+          rdna4_as_inc_cache_scan_work(&cache, buf, len, &strided, &live_a, false, &m) == RDNA4_AS_OK &&
+          !rdna4_as_match_set_has(&m, 0) && rdna4_as_match_set_has(&m, 1) &&
+          !rdna4_as_match_set_has(&m, 2) && rdna4_as_match_set_has(&m, 3) &&
+          cache.epoch_cache_misses == 1u && cache.epoch_cache_hits == 0u,
+          "misses=%" PRIu64 " hits=%" PRIu64, cache.epoch_cache_misses, cache.epoch_cache_hits);
+    rdna4_as_match_set_destroy(&m);
+
+    /* Unmodified repeat hits epoch cache in O(matched). */
+    CHECK("strided epoch hit #1",
+          rdna4_as_match_set_init(&m, 4u) &&
+          rdna4_as_inc_cache_scan_work(&cache, buf, len, &strided, &live_a, false, &m) == RDNA4_AS_OK &&
+          rdna4_as_match_set_has(&m, 1) && rdna4_as_match_set_has(&m, 3) &&
+          cache.epoch_cache_hits == 1u && cache.epoch_cache_misses == 1u,
+          "misses=%" PRIu64 " hits=%" PRIu64, cache.epoch_cache_misses, cache.epoch_cache_hits);
+    rdna4_as_match_set_destroy(&m);
+
+    /* Mutation + mark_dirty (didModifyRange / setSamplerState / GPU write) invalidates cache. */
+    write_u64(buf, 80u, live_tokens_a[2]);
+    rdna4_as_inc_cache_mark_dirty(&cache, 80u, 8u);
+    CHECK("mark_dirty invalidates static epoch cache",
+          !cache.cached_work_valid &&
+          rdna4_as_match_set_init(&m, 4u) &&
+          rdna4_as_inc_cache_scan_work(&cache, buf, len, &strided, &live_a, false, &m) == RDNA4_AS_OK &&
+          rdna4_as_match_set_has(&m, 1) && rdna4_as_match_set_has(&m, 2) &&
+          rdna4_as_match_set_has(&m, 3) && cache.epoch_cache_misses == 2u,
+          "misses=%" PRIu64 " hits=%" PRIu64, cache.epoch_cache_misses, cache.epoch_cache_hits);
+    rdna4_as_match_set_destroy(&m);
+
+    /* Live sampler set change (fingerprint mismatch) forces re-scan without stale indices. */
+    uint64_t live_tokens_b[3] = { make_token(10), make_token(12), make_token(99) };
+    rdna4_as_live_entry entries_b[3];
+    for (uint32_t i = 0; i < 3u; ++i) {
+        entries_b[i].token = live_tokens_b[i];
+        entries_b[i].value_index = i;
+    }
+    rdna4_as_live_table live_b;
+    CHECK("live_b build", rdna4_as_live_table_build(&live_b, entries_b, 3u) == RDNA4_AS_OK, "build failed");
+    CHECK("live table change invalidates epoch cache via fingerprint",
+          live_a.fingerprint != live_b.fingerprint &&
+          rdna4_as_match_set_init(&m, 3u) &&
+          rdna4_as_inc_cache_scan_work(&cache, buf, len, &strided, &live_b, false, &m) == RDNA4_AS_OK &&
+          !rdna4_as_match_set_has(&m, 0) && rdna4_as_match_set_has(&m, 1) &&
+          !rdna4_as_match_set_has(&m, 2) && cache.epoch_cache_misses == 3u,
+          "misses=%" PRIu64, cache.epoch_cache_misses);
+    rdna4_as_match_set_destroy(&m);
+
+    rdna4_as_inc_cache_destroy(&cache);
+    free(buf);
+}
+
 int main(void) {
     test_empty_live_set();
     test_incremental_16mb_lifecycle();
@@ -741,6 +838,7 @@ int main(void) {
     test_strided_and_unaligned_offset();
     test_wide_span_and_large_live_set();
     test_fuzz_equivalence();
+    test_static_epoch_cache_and_invalidation();
     test_source_pins();
 
     if (g_fails) {

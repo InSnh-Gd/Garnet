@@ -1102,6 +1102,9 @@ static void gm_ios_cf_release_cb(void *arg) {
 
 - (void)rdna4BumpWriteGen {
     atomic_fetch_add_explicit(&_writeGen, 1u, memory_order_acq_rel);
+    if (atomic_load_explicit(&_argScanCached, memory_order_acquire) && _len > 0u) {
+        rdna4_argument_note_dirty_range(self, NSMakeRange(0u, _len));
+    }
 }
 
 - (void)didModifyRange:(NSRange)r {
@@ -1113,7 +1116,12 @@ static void gm_ios_cf_release_cb(void *arg) {
 }
 
 - (void)rdna4NotePreEncodeWrite:(BOOL)isWrite optimalTex:(BOOL)isOptTex {
-    if (isWrite) atomic_fetch_add_explicit(&_writeGen, 1u, memory_order_acq_rel);
+    if (isWrite) {
+        atomic_fetch_add_explicit(&_writeGen, 1u, memory_order_acq_rel);
+        if (atomic_load_explicit(&_argScanCached, memory_order_acquire) && _len > 0u) {
+            rdna4_argument_note_dirty_range(self, NSMakeRange(0u, _len));
+        }
+    }
     if (_hasManaged) {
         if (_managed.managed_dual && !RDNA4R.managedMgr.adaptive_enabled) {
             if (isWrite) _managed.vram_dirty_for_host = true;
