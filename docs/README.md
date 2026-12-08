@@ -8,6 +8,7 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 | --- | --- |
 | [README.md](../README.md) | Stack overview, supported hardware, installation, prerequisites, and credits |
 | [README.zh-CN.md](../README.zh-CN.md) | Simplified Chinese project README |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Stack architecture diagram, 16-module ownership table, ABI contracts, boot-args, env vars, and hot-path routing |
 | [GLOSSARY.md](../GLOSSARY.md) | Canonical names (`Garnet`, `RDNA4`, `Navi 44`, `Navi 48`), deployment modes, and stack terms |
 | [BUILDING.md](../BUILDING.md) | Prerequisites, Full SIP BootKC and AuxKC builds, companion targets, firmware, and `build-all.sh` |
 | [CHANGES.md](../CHANGES.md) | Release changelog and project version history |

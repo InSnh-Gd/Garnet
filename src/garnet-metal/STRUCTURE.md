@@ -42,6 +42,36 @@
 | `pm4/gm_pm4_compute.{h,c}` | Direct GFX12 KCQ/UMQ compute PM4 IB builder bypassing `VkCommandBuffer` and `VkDescriptorSet`, with dirty-state elision, bounds-checked IB growth, per-encoder RADV fallback classification, and `RDNA4N_SEL_SUBMIT` framing. |
 | `pm4/gm_pm4_ws2d.{h,c}` | WindowServer 2D composite PM4 path with strict per-pass eligibility checks (falling back to RADV for blur, custom CoreImage/QuartzCore filters, 3D transforms, unsupported blends/formats, MSAA/MRT, or depth/stencil) and direct scanout metadata planning. |
 
+## Objective-C ABI shell units (`garnet_*.m`)
+
+Production builds (`build.sh`) compile 41 independent Objective-C units with `-DGARNET_METAL_MODULAR_BUILD=1 -fvisibility=hidden` (`GarnetDevice.m` is a single-TU compatibility bridge for host/mock tests):
+
+| Group | Compilation units | Responsibilities |
+| --- | --- | --- |
+| Device, backend, and resources | `garnet_device.m`, `garnet_backend.m`, `garnet_resources.m`, `garnet_textures.m`, `garnet_heaps.m`, `garnet_states_residency.m`, `garnet_sparse.m`, `garnet_io_queue.m` | `GarnetDevice` (`MTLIOAccelDevice` / Metal 2/3/4 factories), RADV `dlopen` dispatch, buffers, textures, heaps, samplers/residency sets, sparse PRT, and Metal 3 IOQueue |
+| Surface and scanout | `garnet_surface.m`, `garnet_video_device.m` | WindowServer `OPTIMAL` VRAM surface pool, HDR10/PQ scanout and dual-display `rdna4scan` flip handoff, IOSurface shared VRAM shadows, and `libgarnetvt` video queue bridge |
+| Shaders and pipelines | `garnet_shaders.m`, `garnet_spvcache.m`, `garnet_pipelines.m`, `garnet_compute_pipelines.m`, `garnet_pipeline_bindings.m`, `garnet_binary_archive.m`, `garnet_dynlib_vft.m`, `garnet_mesh.m` | `libgarnetxlate` ABI v4 AIR-to-SPIR-V pool, Tier-1/Tier-2 SPIR-V cache, render/compute PSOs, ABI v4 binding layout, `MTLBinaryArchive`, `MTLDynamicLibrary`/VFT, and mesh/object shaders |
+| Commands and encoders | `garnet_commands.m`, `garnet_command_buffer.m`, `garnet_render_encoder.m`, `garnet_compute_blit_encoder.m`, `garnet_counters.m`, `garnet_logstate.m` | Command queues, bounded FIFO command buffers, render/compute/blit encoders, timestamp counter sampling, and `MTLLogState` |
+| Arguments and indirect execution | `garnet_arguments.m`, `garnet_argument_encoder.m`, `garnet_argument_summary.m`, `garnet_argument_summary_owners.m`, `garnet_icb.m`, `garnet_icb_execute.m`, `garnet_dgc_execute.m` | Argument buffers, GPU pointer summary shader coordination, indirect command buffers (`MTLIndirectCommandBuffer`), and `VK_EXT_device_generated_commands` |
+| Ray tracing | `garnet_rt_runtime.m`, `garnet_rt_accel.m`, `garnet_rt_plan.m`, `garnet_rt_encoder.m` | Hardware ray tracing BLAS/TLAS build/refit plans, curves/motion, `MTLAccelerationStructureCommandEncoder`, and intersection function tables |
+| Metal 4 and MetalFX | `garnet_mtl4_cmd.m`, `garnet_mtl4_enc.m`, `garnet_mtl4_compiler.m`, `garnet_mtl4_ml.m`, `garnet_metalfx.m`, `garnet_fsr3_metal.m` | `MTL4CommandQueue`/allocator/encoders/compiler/tensors/ML pipelines, plus `MTLFXTemporalScaler`/`MTLFXFrameInterpolator` backed by `src/garnet-fx/` |
+
+## Pure-logic headers and host test pairs
+
+Alongside the `core/` (`tests/test-core-*.c`) and `pm4/` (`tests/test_pm4_fastpath.c`) suites, standalone pure-logic headers pair with host ASan+UBSan tests under `tests/`:
+
+| Pure-logic header | Host test file (`tests/`) |
+| --- | --- |
+| `garnet_dgc_pure.h` | `test-compute-icb.c` |
+| `garnet_gl_surface_pure.h` | `test-gl-surface.c` |
+| `garnet_logstate_pure.h` | `test-logstate.c` |
+| `garnet_mtl4_pure.h` | `test-mtl4-pure.c` |
+| `garnet_mtl4_ml_pure.h` | `test-mtl4-ml.c` |
+| `garnet_radv_v021_pure.h` | `test-radv-v021.c` |
+| `garnet_scanout_flip_pure.h` | `test-dispflip.c` |
+| `garnet_tensor_pure.h` | `test-mtl4-tensor.c` |
+| `garnet_tensor_matrix_pure.h` | `test-tensor-matrix-pure.c` |
+
 ## Portable Metal shader headers
 
 - `garnet_wmma_ext.h`: portable MSL dense FP8 WMMA helper targeting GFX12 cooperative matrix lowering.
