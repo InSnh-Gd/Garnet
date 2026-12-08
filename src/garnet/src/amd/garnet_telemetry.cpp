@@ -127,11 +127,14 @@ void telemetry_refresh_cb(thread_call_param_t, thread_call_param_t) {
 				}
 			}
 
-			// Multi-SKU fallback: read THM MMIO only when IP discovery resolved IPBlock::THM.
+			// Multi-SKU fallback: read THM MMIO only when IP discovery resolved IPBlock::THM
+			// and SMU metrics did not already provide both temperature and a non-zero fan RPM.
 			const uint32_t thmBase = __atomic_load_n(&gTelemThmBaseDword, __ATOMIC_ACQUIRE);
 			const uint64_t mmioSz = __atomic_load_n(&gTelemRmmioSize, __ATOMIC_ACQUIRE);
-			if (((snap.valid_mask & (GARNET_TELEM2_TEMP | GARNET_TELEM2_FAN_RPM)) !=
-			     (GARNET_TELEM2_TEMP | GARNET_TELEM2_FAN_RPM)) &&
+			const bool smuHasTemp = (snap.valid_mask & GARNET_TELEM2_TEMP) != 0u;
+			const bool smuHasFan  = (snap.valid_mask & GARNET_TELEM2_FAN_RPM) != 0u;
+			const bool needThmFallback = !smuHasTemp || !smuHasFan || snap.fan_rpm == 0u;
+			if (needThmFallback &&
 			    thmBase != 0u && dev->rmmio != nullptr &&
 			    !dev->graphicsPowerQuarantined() &&
 			    __atomic_load_n(&gTelemReady, __ATOMIC_SEQ_CST) != 0u) {
@@ -143,7 +146,10 @@ void telemetry_refresh_cb(thread_call_param_t, thread_call_param_t) {
 					int32_t t = 0;
 					uint32_t f = 0u;
 					const bool tOk = garnetthm::decode_temp_c(rawT, &t);
-					const bool fOk = garnetthm::decode_fan_rpm(rawF, &f);
+					const bool fOk = garnetthm::resolve_fan_rpm(smuHasFan, snap.fan_rpm, rawF, &f);
+					if (smuHasFan && fOk) {
+						snap.fan_rpm = f;
+					}
 					garnet_telem::apply_thm_fallback(&snap, tOk, t, fOk, f);
 				}
 			}

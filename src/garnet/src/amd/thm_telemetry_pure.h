@@ -17,7 +17,8 @@
 namespace garnetthm {
 
 constexpr uint64_t kCacheIntervalNs      = 2000000000ull;  // >= 2 s rate limit
-// shortcut: uses Linux smu_v11/v13 25 MHz crystal tach numerator (2500 * 60 * 10000), verify on Navi 44/48 hardware against SMU METRICS_CURR_FANSPEED
+// Primary fan RPM comes directly from SMU METRICS_CURR_FANSPEED (AvgFanRpm) when available.
+// Fallback THM CG_TACH_STATUS uses the 25 MHz crystal tach numerator (2500 * 60 * 10000).
 constexpr uint64_t kTachCrystalNumerator = 2500ull * 60ull * 10000ull;
 constexpr uint32_t kMaxPlausibleRpm      = 25000u;
 constexpr int32_t  kMinPlausibleTempC    = -40;
@@ -66,6 +67,32 @@ constexpr bool decode_fan_rpm(uint32_t tachStatus, uint32_t *outRpm) {
     if (rpm > kMaxPlausibleRpm) return false;
     *outRpm = static_cast<uint32_t>(rpm);
     return true;
+}
+
+// SMU-first fan RPM resolution:
+//   1. Prefer direct SMU METRICS_CURR_FANSPEED (AvgFanRpm) whenever valid and non-zero.
+//   2. Fall back to THM CG_TACH_STATUS crystal tach decoding when SMU RPM is unavailable or zero.
+//   3. Preserve valid SMU zero-RPM fan-stop (0 RPM) if tach MMIO is unavailable.
+constexpr bool resolve_fan_rpm(bool smuValid, uint32_t smuRpm, uint32_t tachStatus,
+                               uint32_t *outRpm, bool *outUsedSmu = nullptr) {
+    if (!outRpm) return false;
+    if (smuValid && smuRpm > 0u && smuRpm <= kMaxPlausibleRpm) {
+        *outRpm = smuRpm;
+        if (outUsedSmu) *outUsedSmu = true;
+        return true;
+    }
+    uint32_t tachRpm = 0u;
+    if (decode_fan_rpm(tachStatus, &tachRpm)) {
+        *outRpm = tachRpm;
+        if (outUsedSmu) *outUsedSmu = false;
+        return true;
+    }
+    if (smuValid && smuRpm == 0u) {
+        *outRpm = 0u;
+        if (outUsedSmu) *outUsedSmu = true;
+        return true;
+    }
+    return false;
 }
 
 constexpr bool cache_fresh(bool hasSample, uint64_t lastNs, uint64_t nowNs,
