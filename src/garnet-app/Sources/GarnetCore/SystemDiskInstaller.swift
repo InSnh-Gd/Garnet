@@ -412,7 +412,7 @@ public enum SystemDiskInstaller {
         }
         if preflight.requiresExperimentalNavi48Ack && !options.allowExperimentalNavi48 {
             throw SystemInstallError.preflightFailed(
-                "For experimental Navi 48 GPUs (non-0xC0 1002:7550 or non-kicker 1002:7551), enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48."
+                "For experimental Navi 48 GPUs (non-0xC0/0xC2 1002:7550 or non-kicker 1002:7551), enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48."
             )
         }
         let matchedLayoutId: String

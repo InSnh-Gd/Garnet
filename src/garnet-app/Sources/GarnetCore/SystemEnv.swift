@@ -127,9 +127,19 @@ public struct PCIGPUInfo: Codable, Equatable, Sendable {
     }
 
     public var isVerifiedNavi48: Bool {
-        // RX 9070 XT (1002:7550 rev 0xC0) is formally verified; missing revision-id fails closed to experimental.
+        // RX 9070 XT (1002:7550 rev 0xC0) and RX 9070 GRE (1002:7550 rev 0xC2) are formally supported; missing revision-id fails closed to experimental.
         guard isNavi48RX9070, let rev = revisionID else { return false }
-        return (rev & 0xFF) == 0xC0
+        let revByte = rev & 0xFF
+        return revByte == 0xC0 || revByte == 0xC2
+    }
+
+    public var verifiedNavi48DisplayName: String? {
+        guard isNavi48RX9070, let rev = revisionID else { return nil }
+        switch rev & 0xFF {
+        case 0xC0: return "RX 9070 XT (1002:7550 rev 0xC0)"
+        case 0xC2: return "RX 9070 GRE (1002:7550 rev 0xC2)"
+        default: return nil
+        }
     }
 
     public var isExperimentalNavi48: Bool {
@@ -809,8 +819,8 @@ public struct HostEnvironment: Sendable {
                 curVendor = val
             } else if trimmed.contains("\"device-id\""), let val = parseLEDWord(from: trimmed) {
                 curDevice = val
-            } else if trimmed.contains("\"revision-id\""), let val = parseLEDWord(from: trimmed) {
-                curRevision = val & 0xFF
+            } else if trimmed.contains("\"revision-id\""), let val = parseLERevisionByte(from: trimmed) {
+                curRevision = val
             } else if trimmed.contains("\"class-code\""), let val = parseLEDWord(from: trimmed) {
                 curClass = val
             } else if trimmed.contains("\"model\""), let eq = trimmed.range(of: "=") {
@@ -864,6 +874,19 @@ public struct HostEnvironment: Sendable {
         }
         guard !bytes.isEmpty, let s = String(bytes: bytes, encoding: .utf8) else { return nil }
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func parseLERevisionByte(from line: String) -> UInt32? {
+        guard let lt = line.firstIndex(of: "<"), let gt = line.firstIndex(of: ">"), lt < gt else {
+            return nil
+        }
+        let hex = String(line[line.index(after: lt)..<gt]).replacingOccurrences(of: " ", with: "")
+        guard (hex.count == 2 || hex.count == 4 || hex.count == 8),
+              UInt32(hex, radix: 16) != nil,
+              let firstByte = UInt32(hex.prefix(2), radix: 16) else {
+            return nil
+        }
+        return firstByte
     }
 
     private func parseLEDWord(from line: String) -> UInt32? {

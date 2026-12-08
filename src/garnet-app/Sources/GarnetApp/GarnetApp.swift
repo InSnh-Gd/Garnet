@@ -533,7 +533,7 @@ final class GarnetAppModel: ObservableObject {
     }
 
     var requiresExperimentalNavi48Ack: Bool {
-        preflight?.requiresExperimentalNavi48Ack ?? (verifiedPayload?.targetSilicon == "navi48")
+        preflight?.requiresExperimentalNavi48Ack ?? false
     }
 
     func runInstall(dryRun: Bool) {
@@ -543,7 +543,7 @@ final class GarnetAppModel: ObservableObject {
         }
         let needsNavi48Ack = requiresExperimentalNavi48Ack
         if needsNavi48Ack && !allowExperimentalNavi48 {
-            appendLog("ERROR: Experimental Navi 48 (non-0xC0 1002:7550 / non-kicker 1002:7551) confirmation required before running install.")
+            appendLog("ERROR: Experimental Navi 48 (non-0xC0/0xC2 1002:7550 / non-kicker 1002:7551) confirmation required before running install.")
             return
         }
         var args = ["install", "--payload", pURL.path]

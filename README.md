@@ -14,13 +14,13 @@ Garnet is an open-source macOS 26 graphics, display, compute, and video driver f
 | Radeon RX 9060 XT (16 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified on hardware |
 | Radeon RX 9060 XT (8 GB) | `1002:7590` | Navi 44 (`gfx1200`) | Verified on hardware |
 | Radeon RX 9070 XT (16 GB, rev `0xC0`) | `1002:7550` | Navi 48 (`gfx1201`) | Verified on hardware |
+| Radeon RX 9070 GRE (12 GB, rev `0xC2`, 192-bit / 48 MiB MALL) | `1002:7550` | Navi 48 (`gfx1201`) | Verified on hardware |
 | Radeon RX 9060 (8 GB, rev `0xC7`) | `1002:7590` | Navi 44 (`gfx1200`) | Experimental, unverified on hardware |
-| Radeon RX 9070 (16 GB) | `1002:7550` | Navi 48 (`gfx1201`) | Experimental, unverified on hardware |
-| Radeon RX 9070 GRE (12 GB, rev `0xC2`, 192-bit / 48 MiB MALL) | `1002:7550` | Navi 48 (`gfx1201`) | Experimental, unverified on hardware |
+| Radeon RX 9070 (16 GB, rev `0xC3`) | `1002:7550` | Navi 48 (`gfx1201`) | Experimental, unverified on hardware |
 | Radeon AI PRO R9700 / R9700S (32 GB, rev `0xC0`/`0xC1`) | `1002:7551` | Navi 48 (`gfx1201`) | Experimental, unverified on hardware |
 | Radeon AI PRO R9600D kicker (rev `0xC8`) | `1002:7551` | Navi 48 kicker | Blocked by preflight |
 
-The release DMG ships microcode for both Navi 44 and Navi 48 and picks the matching set at boot. Full SIP BootKC mode stages SHA-256 verified firmware files under `/Library/Application Support/Garnet/firmware/`; AuxKC mode embeds them inside `Garnet.kext`. Current macOS 26.x support is verified on build `25G332`. RX 9060 XT (`1002:7590`) and RX 9070 XT (`1002:7550 rev 0xC0`) pass preflight automatically; unverified Navi 48 SKUs (`1002:7550` other revisions or non-kicker `1002:7551`) require enabling **Enable experimental Navi 48 support** in `Garnet.app` or passing `--experimental-navi48` to `garnetctl install`.
+The release DMG ships microcode for both Navi 44 and Navi 48 and picks the matching set at boot. Full SIP BootKC mode stages SHA-256 verified firmware files under `/Library/Application Support/Garnet/firmware/`; AuxKC mode embeds them inside `Garnet.kext`. Current macOS 26.x support is verified on build `25G332`. RX 9060 XT 8 GB / 16 GB (`1002:7590`), RX 9070 XT (`1002:7550 rev 0xC0`), and RX 9070 GRE (`1002:7550 rev 0xC2`) pass preflight automatically; unverified Navi 48 SKUs (`1002:7550` other revisions or non-kicker `1002:7551`) require enabling **Enable experimental Navi 48 support** in `Garnet.app` or passing `--experimental-navi48` to `garnetctl install`.
 
 ## Core features
 
@@ -53,7 +53,7 @@ These components and toggles stay opt-in or experimental while hardware coverage
 
 ## Known limits
 
-RX 9060 (`1002:7590 rev 0xC7`), RX 9070, RX 9070 GRE (`1002:7550 rev 0xC2`), and non-kicker Radeon AI PRO R9700 / R9700S (`1002:7551`) have not completed physical hardware testing yet. Radeon AI PRO R9600D (`1002:7551 rev 0xC8`) is blocked.
+RX 9060 (`1002:7590 rev 0xC7`), RX 9070 (`1002:7550 rev 0xC3`), and non-kicker Radeon AI PRO R9700 / R9700S (`1002:7551`) have not completed physical hardware testing yet. Radeon AI PRO R9600D (`1002:7551 rev 0xC8`) is blocked.
 
 Native HDR10 is verified live over DisplayPort up to 4K@120Hz. Paired HDR10 sibling modes for DisplayID/CVT-RB2 4K@144Hz and 4K@160Hz, primary HDMI 10-bit/HDR10, VRR, ODM, MST, and multi-display beyond two outputs remain experimental or pending live verification. HDMI 2.1 FRL stays fail-closed until PHY training is implemented.
 
@@ -62,7 +62,7 @@ The standalone OpenCL 3.0 ICD (`src/garnet-opencl`) awaits live macOS testing. A
 ## Installation
 
 > [!IMPORTANT]
-> Garnet requires a bare-metal x86_64 PC running macOS 26.x. Preflight passes a single RX 9060 XT (`1002:7590`) or RX 9070 XT (`1002:7550 rev 0xC0`) automatically and accepts unverified Navi 48 SKUs (`1002:7550` other revisions or non-kicker `1002:7551`) once Navi 48 opt-in is enabled. Preflight blocks virtual machines, Apple Silicon Macs, multiple RDNA 4 GPUs in one host, and kicker `1002:7551 rev 0xC8` (R9600D). Mount your EFI partition before configuring OpenCore.
+> Garnet requires a bare-metal x86_64 PC running macOS 26.x. Preflight passes a single RX 9060 XT 8 GB / 16 GB (`1002:7590`), RX 9070 XT (`1002:7550 rev 0xC0`), or RX 9070 GRE (`1002:7550 rev 0xC2`) automatically and accepts unverified Navi 48 SKUs (`1002:7550` other revisions or non-kicker `1002:7551`) once Navi 48 opt-in is enabled. Preflight blocks virtual machines, Apple Silicon Macs, multiple RDNA 4 GPUs in one host, and kicker `1002:7551 rev 0xC8` (R9600D). Mount your EFI partition before configuring OpenCore.
 
 > [!NOTE]
 > Single RDNA 4 dGPU with a headless Intel or AMD iGPU: preflight allows one RDNA 4 GPU alongside one integrated GPU. Set BIOS **Primary Display / Initial Display Output = PCIe / PEG** so the RDNA 4 card owns display output. On Intel platforms, enable OpenCore `Kernel -> Quirks -> DisableIoMapper = true` (or pass `dart=0`) for VT-d DMA safety. On `iMac19,1`, `iMac20,1`, or `iMac20,2` SMBIOS, keep `WhateverGreen.kext` and `agdpmod=pikera` (BootKC coexistence with `WhateverGreen.kext` is still unverified live; Ryzen driverless iGPUs work under `MacPro7,1`). If you keep an Intel iGPU for Quick Sync, pass `garnet-gva=0` so `GarnetVADriver.bundle` does not claim AppleGVA; note that `libgarnetvt.dylib` also takes VideoToolbox priority for H.264/HEVC unless `garnet-vt=0` is set.
@@ -115,7 +115,7 @@ The standalone OpenCL 3.0 ICD (`src/garnet-opencl`) awaits live macOS testing. A
 
 If you are migrating from a `v0.2.0` AuxKC install to Full SIP BootKC, uninstall the old `/Library/Extensions/Garnet*.kext` first while `SIP 0x0003` is still active (`sudo /Applications/Garnet.app/Contents/Resources/garnetctl uninstall`), then switch OpenCore to Full SIP BootKC and continue below.
 
-1. Open **Garnet.app -> Install / Uninstall**, select **Full SIP BootKC (0x00000000)** (or **AuxKC** for fallback mode), wait for `READY`, and click **Install / Upgrade Driver...**. The RADV Vulkan ICD is enabled by default (uncheck if not needed). On unverified Navi 48 SKUs (`1002:7550` other than RX 9070 XT `rev 0xC0`, or non-kicker `1002:7551`), check **Enable experimental Navi 48 support** first.
+1. Open **Garnet.app -> Install / Uninstall**, select **Full SIP BootKC (0x00000000)** (or **AuxKC** for fallback mode), wait for `READY`, and click **Install / Upgrade Driver...**. The RADV Vulkan ICD is enabled by default (uncheck if not needed). On unverified Navi 48 SKUs (`1002:7550` other than RX 9070 XT `rev 0xC0` and RX 9070 GRE `rev 0xC2`, or non-kicker `1002:7551`), check **Enable experimental Navi 48 support** first.
 
    CLI equivalents (Vulkan ICD is installed by default; pass `--without-vulkan` to skip, and add `--experimental-navi48` on unverified `1002:7550` / non-kicker `1002:7551` SKUs):
 

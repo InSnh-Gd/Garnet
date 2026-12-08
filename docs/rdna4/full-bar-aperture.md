@@ -88,7 +88,7 @@ Within validated VRAM, `Garnet.kext` reserves early boot console and framebuffer
 
 ## 5. RX 9060 XT 8 GB physical verification checklist
 
-RX 9060 XT 16 GB (`1002:7590`), RX 9060 XT 8 GB (`1002:7590`), and RX 9070 XT (`1002:7550`) are hardware-verified. Use the checklist below when validating new RX 9060 XT 8 GB board revisions or regression testing 8 GiB Full-BAR builds:
+RX 9060 XT 16 GB (`1002:7590`), RX 9060 XT 8 GB (`1002:7590`), RX 9070 XT (`1002:7550 rev 0xC0`), and RX 9070 GRE (`1002:7550 rev 0xC2`) are formally supported without experimental opt-in. Use the checklist below when validating new RX 9060 XT 8 GB board revisions or regression testing 8 GiB Full-BAR builds:
 
 1. Confirm `RCC_CONFIG_MEMSIZE` and `gmc.real_vram_size` (`~8112 to 8192 MiB`), and verify `Garnet,MemoryCaps` publishes `physical >= pool`, `pool = visible + high` (`~7280 to 7360 MiB`), and zero reserve overlap via `garnettest accel vramstat`.
 2. Verify firmware ReBAR reports `8 GiB` (ReBAR code `13`) and `GarnetPCIBarCompat` reports `PreservedBar0Bytes = 0x200000000` (`8 GiB`) alongside intact BAR2 doorbell probing in Full-BAR (`--mode full`) boots. Also verify a `--mode small` (`256 MiB` Small-BAR) recovery boot exposes usable `visible` and `high` VRAM without `GarnetPCIBarCompat.kext`.
@@ -98,9 +98,9 @@ RX 9060 XT 16 GB (`1002:7590`), RX 9060 XT 8 GB (`1002:7590`), and RX 9070 XT (`
 
 ## 6. RX 9070 series (`1002:7550`) and AI PRO R9700 (`1002:7551`) physical verification
 
-`Garnet-<version>-RDNA4-macOS26.dmg` ships Navi 48 firmware alongside Navi 44 firmware. Among Navi 48 boards, RX 9070 XT (`1002:7550`, `rev 0xC0`, 64 CU, 16 GB) is hardware-verified and formally supported by the installer without an experimental opt-in. RX 9070 (`1002:7550 rev 0xC3`, 56 CU, 16 GB), RX 9070 GRE (`1002:7550 rev 0xC2`, 48 CU, 12 GB), `1002:7550` cards with an unavailable PCI revision ID, and non-kicker Radeon AI PRO R9700 / R9700S (`1002:7551`, `rev 0xC0`/`0xC1`, 32 GiB) remain experimental and pending physical acceptance; those cards still require turning on **Enable experimental Navi 48 support** in `Garnet.app` or passing `--experimental-navi48` to `garnetctl install`. Kicker `1002:7551 rev 0xC8` (Radeon AI PRO R9600D) and `1002:7551` with a missing revision ID remain blocked fail-closed.
+`Garnet-<version>-RDNA4-macOS26.dmg` ships Navi 48 firmware alongside Navi 44 firmware. Among Navi 48 boards, RX 9070 XT (`1002:7550`, `rev 0xC0`, 64 CU, 16 GB) and RX 9070 GRE (`1002:7550`, `rev 0xC2`, 48 CU, 12 GB) are formally supported by the installer without experimental opt-in. RX 9070 (`1002:7550 rev 0xC3`, 56 CU, 16 GB), `1002:7550` cards with an unavailable PCI revision ID, and non-kicker Radeon AI PRO R9700 / R9700S (`1002:7551`, `rev 0xC0`/`0xC1`, 32 GiB) remain experimental and pending physical acceptance; those cards still require enabling **Enable experimental Navi 48 support** in `Garnet.app` or passing `--experimental-navi48` to `garnetctl install`. Kicker `1002:7551 rev 0xC8` (Radeon AI PRO R9600D) and `1002:7551` with a missing revision ID remain blocked fail-closed.
 
-Run the verification steps below on RX 9070, RX 9070 GRE, non-kicker AI PRO R9700 / R9700S, and new RX 9070 XT board revisions:
+Run the verification steps below on RX 9070, non-kicker AI PRO R9700 / R9700S, and new RX 9070 XT or RX 9070 GRE board revisions:
 
 1. Boot `GarnetDriver` and `GarnetAccel`. Confirm GC 12.0.1, PSP and SMU 14.0.3, SDMA 7.0.1, and `native-s1b POSITIVE PASS` with no GCVM or IH faults. Compare the harvested CU count and VRAM size with the board's SKU.
 2. In Full-BAR mode, check `PreservedBar0Bytes` against the firmware aperture (`16 GiB` or `32 GiB`) and run `garnettest accel bartest 0`. For a 16 GiB BAR0 on RX 9070 GRE, confirm the transfer tests stay inside its 12 GiB of VRAM. Verify Small-BAR recovery with `garnettest accel bartest 1`.

@@ -924,6 +924,21 @@ elif mode == "check-afmf-uninstalled":
     backup, = backups_root.glob("uninstall.*")
     assert any(path.name.endswith("-libgarnet_afmf_layer.dylib") for path in backup.rglob("*")), "AFMF dylib not backed up"
     assert any(path.name.endswith("-garnet_afmf_layer.json") for path in backup.rglob("*")), "AFMF manifest not backed up"
+elif mode == "set-manifest-target":
+    silicon, pci_ids, chips = sys.argv[3], sys.argv[4], sys.argv[5]
+    manifest = payload / "MANIFEST.txt"
+    text = manifest.read_text()
+    text += f"TARGET_SILICON={silicon}\nTARGET_PCI_IDS={pci_ids}\nCHIPS={chips}\n"
+    manifest.write_text(text)
+    fw = payload / "firmware"
+    if fw.is_dir():
+        blob = fw / "psp_14_0_3_sos.bin"
+        blob.write_bytes(b"navi48-firmware-blob-fixture")
+        lines = []
+        for f in sorted(fw.glob("*.bin")):
+            lines.append(f"{sha(f)}  {f.name}\n")
+        (fw / "manifest.sha256").write_text("".join(lines))
+    write_checksums(payload)
 else:
     sys.exit("unknown assertion mode: " + mode)
 PY
@@ -1978,6 +1993,35 @@ case_post_install_watchdog_nvram_arming() {
     ! grep -Fq 'nvram ' "$base/trace"
 }
 
+case_rdna4_navi48_no_flag_install() {
+    # Unified RDNA 4 and Navi 48 payloads (covering RX 9060 XT 8/16 GB, RX 9070 XT 0xC0, and RX 9070 GRE 0xC2)
+    # install cleanly in both AuxKC and BootKC modes without any experimental flag.
+    fresh rdna4-auxkc-no-flag
+    check set-manifest-target rdna4 '1002:7590,1002:7550,1002:7551' 'navi48 navi44'
+    before_check
+    deploy install --check
+    assert_check_unchanged
+    grep -Fq 'PREFLIGHT PASS' "$base/output"
+    deploy install
+    check installed with-lilu
+    grep -Fqx 'TARGET_SILICON=rdna4' "$base/root/Library/Application Support/Garnet/native/MANIFEST.txt"
+    grep -Fqx 'TARGET_PCI_IDS=1002:7590,1002:7550,1002:7551' "$base/root/Library/Application Support/Garnet/native/MANIFEST.txt"
+
+    fresh navi48-bootkc-no-flag
+    check add-bootkc-payload valid
+    check set-manifest-target navi48 '1002:7550,1002:7551' 'navi48'
+    before_check
+    deploy install --check --mode bootkc
+    assert_check_unchanged
+    grep -Fq 'PREFLIGHT PASS' "$base/output"
+    grep -Fq 'FIRMWARE_INSTALL=' "$base/output"
+    deploy install --mode bootkc
+    check check-bootkc-installed
+    [ -f "$base/root/Library/Application Support/Garnet/firmware/psp_14_0_3_sos.bin" ]
+    grep -Fqx 'TARGET_SILICON=navi48' "$base/root/Library/Application Support/Garnet/native/MANIFEST.txt"
+    grep -Fqx 'TARGET_PCI_IDS=1002:7550,1002:7551' "$base/root/Library/Application Support/Garnet/native/MANIFEST.txt"
+}
+
 base=
 failures=0
 run_case() {
@@ -2044,5 +2088,6 @@ run_case z8-auxkc-amfianchor-and-optin-bootargs case_auxkc_amfianchor_and_optin_
 run_case z9-afmf-install-and-uninstall case_afmf_install_and_uninstall
 run_case z10-afmf-rejections-and-rollback case_afmf_rejections_and_rollback
 run_case z11-post-install-watchdog-nvram-arming case_post_install_watchdog_nvram_arming
-printf 'DEPLOY_SUITE cases=46 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z12-rdna4-navi48-no-flag-install case_rdna4_navi48_no_flag_install
+printf 'DEPLOY_SUITE cases=47 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

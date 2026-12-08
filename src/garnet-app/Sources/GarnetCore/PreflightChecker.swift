@@ -106,7 +106,7 @@ public enum PreflightChecker {
         let hasNavi44 = gpus.contains(where: { $0.isNavi44 })
         let hasNavi48 = gpus.contains(where: { $0.isNavi48 })
         let hasNavi48Kicker = gpus.contains(where: { $0.isNavi48Kicker })
-        let hasVerifiedNavi48 = gpus.contains(where: { $0.isVerifiedNavi48 })
+        let verifiedNavi48GPU = gpus.first(where: { $0.isVerifiedNavi48 })
         let hasExperimentalNavi48 = gpus.contains(where: { $0.isExperimentalNavi48 })
         let detectedStr = gpus.isEmpty ? "none" : gpus.map { "\($0.model) [\($0.pciIDString)]" }.joined(separator: ", ")
 
@@ -124,10 +124,11 @@ public enum PreflightChecker {
                 gpuOk = false
                 gpuLevel = "ERROR"
                 gpuDetail = "Multiple RDNA 4 GPUs detected (\(rdna4GPUs.count): \(detectedStr)); Garnet supports only a single RDNA 4 GPU per host — remove or disable the extra RDNA 4 GPU before installing"
-            } else if hasVerifiedNavi48 {
+            } else if let gpu = verifiedNavi48GPU {
                 gpuOk = true
                 gpuLevel = "PASS"
-                gpuDetail = "Verified Navi 48 RX 9070 XT (1002:7550 rev 0xC0) (\(detectedStr))"
+                let skuLabel = gpu.verifiedNavi48DisplayName ?? "1002:7550"
+                gpuDetail = "Verified Navi 48 \(skuLabel) (\(detectedStr))"
             } else if hasExperimentalNavi48 {
                 gpuOk = true
                 gpuLevel = "WARN"
@@ -169,10 +170,11 @@ public enum PreflightChecker {
                 gpuOk = false
                 gpuLevel = "ERROR"
                 gpuDetail = "Multiple RDNA 4 GPUs detected (\(rdna4GPUs.count): \(detectedStr)); Garnet supports only a single RDNA 4 GPU per host — remove or disable the extra RDNA 4 GPU before installing"
-            } else if hasVerifiedNavi48 && !hasNavi44 {
+            } else if let gpu = verifiedNavi48GPU, !hasNavi44 {
                 gpuOk = true
                 gpuLevel = "PASS"
-                gpuDetail = "Verified Navi 48 RX 9070 XT (1002:7550 rev 0xC0) present (\(detectedStr))"
+                let skuLabel = gpu.verifiedNavi48DisplayName ?? "1002:7550"
+                gpuDetail = "Verified Navi 48 \(skuLabel) present (\(detectedStr))"
             } else if hasExperimentalNavi48 && !hasNavi44 {
                 gpuOk = true
                 gpuLevel = "WARN"

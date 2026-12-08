@@ -46,20 +46,20 @@ case "$TARGET_SILICON" in
     navi44)
         SILICON_TAG="Navi44"
         QUICKSTART_HEADER="Garnet ${VERSION} for Navi 44"
-        SUPPORTED_GPU_EN="RX 9060 XT (1002:7590) on bare-metal x86_64 macOS 26.x. Physical testing is complete for the 16 GB model and pending for the 8 GB model."
-        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机，显卡为 RX 9060 XT（1002:7590）。16 GB 版已通过实机验证，8 GB 版待验证。'
+        SUPPORTED_GPU_EN="RX 9060 XT 8 GB and 16 GB (1002:7590) are formally supported on bare-metal x86_64 macOS 26.x. RX 9060 (1002:7590 rev 0xC7) remains experimental pending hardware testing."
+        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机：RX 9060 XT 8 GB / 16 GB（1002:7590）已正式支持；RX 9060（1002:7590 rev 0xC7）仍为实验性支持，尚未实机验证。'
         ;;
     navi48)
         SILICON_TAG="Navi48"
         QUICKSTART_HEADER="Garnet ${VERSION} for Navi 48"
-        SUPPORTED_GPU_EN="RX 9070 XT (1002:7550 rev 0xC0) is formally supported on bare-metal x86_64 macOS 26.x. RX 9070 (rev 0xC3), RX 9070 GRE (rev 0xC2), and non-kicker Radeon AI PRO R9700 (1002:7551) remain experimental pending hardware testing; on those cards, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
-        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机：RX 9070 XT（1002:7550 rev 0xC0）已正式支持；RX 9070（rev 0xC3）、RX 9070 GRE（rev 0xC2）与非 kicker 版 Radeon AI PRO R9700（1002:7551）仍为实验性支持，安装时请在 Garnet.app 中开启实验性 Navi 48 支持或给 garnetctl install 加上 --experimental-navi48。'
+        SUPPORTED_GPU_EN="RX 9070 XT (1002:7550 rev 0xC0) and RX 9070 GRE (1002:7550 rev 0xC2) are formally supported on bare-metal x86_64 macOS 26.x. RX 9070 (rev 0xC3) and non-kicker Radeon AI PRO R9700 / R9700S (1002:7551 rev 0xC0/0xC1) remain experimental pending hardware testing; on those cards, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
+        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机：RX 9070 XT（1002:7550 rev 0xC0）与 RX 9070 GRE（1002:7550 rev 0xC2）已正式支持；RX 9070（rev 0xC3）与非 kicker 版 Radeon AI PRO R9700 / R9700S（1002:7551 rev 0xC0/0xC1）仍为实验性支持，安装时请在 Garnet.app 中开启实验性 Navi 48 支持或给 garnetctl install 加上 --experimental-navi48。'
         ;;
     rdna4)
         SILICON_TAG="RDNA4"
         QUICKSTART_HEADER="Garnet ${VERSION} for RDNA 4"
-        SUPPORTED_GPU_EN="RX 9060 XT (1002:7590) and RX 9070 XT (1002:7550 rev 0xC0) are formally supported on bare-metal x86_64 macOS 26.x. RX 9070 (rev 0xC3), RX 9070 GRE (rev 0xC2), and non-kicker Radeon AI PRO R9700 (1002:7551) remain experimental pending hardware testing; on those cards, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
-        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机：RX 9060 XT（1002:7590）与 RX 9070 XT（1002:7550 rev 0xC0）已正式支持；RX 9070（rev 0xC3）、RX 9070 GRE（rev 0xC2）与非 kicker 版 Radeon AI PRO R9700（1002:7551）仍为实验性支持，安装时请在 Garnet.app 中开启实验性 Navi 48 支持或给 garnetctl install 加上 --experimental-navi48。'
+        SUPPORTED_GPU_EN="RX 9060 XT 8 GB / 16 GB (1002:7590), RX 9070 XT (1002:7550 rev 0xC0), and RX 9070 GRE (1002:7550 rev 0xC2) are formally supported on bare-metal x86_64 macOS 26.x. RX 9060 (1002:7590 rev 0xC7), RX 9070 (1002:7550 rev 0xC3), and non-kicker Radeon AI PRO R9700 / R9700S (1002:7551 rev 0xC0/0xC1) remain experimental pending hardware testing; on unverified Navi 48 cards, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
+        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机：RX 9060 XT 8 GB / 16 GB（1002:7590）、RX 9070 XT（1002:7550 rev 0xC0）与 RX 9070 GRE（1002:7550 rev 0xC2）已正式支持；RX 9060（1002:7590 rev 0xC7）、RX 9070（1002:7550 rev 0xC3）与非 kicker 版 Radeon AI PRO R9700 / R9700S（1002:7551 rev 0xC0/0xC1）仍为实验性支持；使用未实机验证的 Navi 48 显卡时，请在 Garnet.app 中开启实验性 Navi 48 支持或给 garnetctl install 加上 --experimental-navi48。'
         ;;
     *)
         echo "build-release-dmg.sh: unsupported TARGET_SILICON in $MANIFEST: $TARGET_SILICON" >&2

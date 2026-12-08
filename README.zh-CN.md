@@ -14,13 +14,13 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 | Radeon RX 9060 XT（16 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已在实机验证 |
 | Radeon RX 9060 XT（8 GB） | `1002:7590` | Navi 44（`gfx1200`） | 已在实机验证 |
 | Radeon RX 9070 XT（16 GB，rev `0xC0`） | `1002:7550` | Navi 48（`gfx1201`） | 已在实机验证 |
+| Radeon RX 9070 GRE（12 GB，rev `0xC2`，192-bit / 48 MiB MALL） | `1002:7550` | Navi 48（`gfx1201`） | 已在实机验证 |
 | Radeon RX 9060（8 GB，rev `0xC7`） | `1002:7590` | Navi 44（`gfx1200`） | 实验性支持，尚未实机验证 |
-| Radeon RX 9070（16 GB） | `1002:7550` | Navi 48（`gfx1201`） | 实验性支持，尚未实机验证 |
-| Radeon RX 9070 GRE（12 GB，rev `0xC2`，192-bit / 48 MiB MALL） | `1002:7550` | Navi 48（`gfx1201`） | 实验性支持，尚未实机验证 |
+| Radeon RX 9070（16 GB，rev `0xC3`） | `1002:7550` | Navi 48（`gfx1201`） | 实验性支持，尚未实机验证 |
 | Radeon AI PRO R9700 / R9700S（32 GB，rev `0xC0`/`0xC1`） | `1002:7551` | Navi 48（`gfx1201`） | 实验性支持，尚未实机验证 |
 | Radeon AI PRO R9600D kicker（rev `0xC8`） | `1002:7551` | Navi 48 kicker | 预检拦截，不支持 |
 
-发行版 DMG 同时包含 Navi 44 与 Navi 48 两套微码，启动时按设备自动加载。Full SIP BootKC 模式把通过 SHA-256 校验的固件外置在 `/Library/Application Support/Garnet/firmware/`；AuxKC 模式则将其内嵌在 `Garnet.kext` 中。当前 macOS 26.x 验证基线为 `25G332`。RX 9060 XT（`1002:7590`）与 RX 9070 XT（`1002:7550 rev 0xC0`）会自动通过预检；未实机验证的 Navi 48 型号（`1002:7550` 其余步进或非 kicker 版 `1002:7551`）需在 `Garnet.app` 勾选 **Enable experimental Navi 48 support**，或在 `garnetctl install` 中传入 `--experimental-navi48`。
+发行版 DMG 同时包含 Navi 44 与 Navi 48 两套微码，启动时按设备自动加载。Full SIP BootKC 模式把通过 SHA-256 校验的固件外置在 `/Library/Application Support/Garnet/firmware/`；AuxKC 模式则将其内嵌在 `Garnet.kext` 中。当前 macOS 26.x 验证基线为 `25G332`。RX 9060 XT 8 GB / 16 GB（`1002:7590`）、RX 9070 XT（`1002:7550 rev 0xC0`）与 RX 9070 GRE（`1002:7550 rev 0xC2`）会自动通过预检；未实机验证的 Navi 48 型号（`1002:7550` 其余步进或非 kicker 版 `1002:7551`）需在 `Garnet.app` 勾选 **Enable experimental Navi 48 support**，或在 `garnetctl install` 中传入 `--experimental-navi48`。
 
 ## 核心功能
 
@@ -53,7 +53,7 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 
 ## 已知限制
 
-RX 9060（`1002:7590 rev 0xC7`）、RX 9070、RX 9070 GRE（`1002:7550 rev 0xC2`）与非 kicker 版 Radeon AI PRO R9700 / R9700S（`1002:7551`）尚未完成实机测试；Radeon AI PRO R9600D（`1002:7551 rev 0xC8`）会被拦截。
+RX 9060（`1002:7590 rev 0xC7`）、RX 9070（`1002:7550 rev 0xC3`）与非 kicker 版 Radeon AI PRO R9700 / R9700S（`1002:7551`）尚未完成实机测试；Radeon AI PRO R9600D（`1002:7551 rev 0xC8`）会被拦截。
 
 DisplayPort 原生 HDR10 已在实机验证至 4K@120Hz。DisplayID/CVT-RB2 4K@144Hz 与 4K@160Hz 的配对 HDR10 模式、主 HDMI 10 位色与 HDR10、VRR、ODM、MST 以及三屏及以上输出仍为实验状态或待实机复核。HDMI 2.1 FRL 在 PHY 训练完成前保持关闭。
 
@@ -62,7 +62,7 @@ DisplayPort 原生 HDR10 已在实机验证至 4K@120Hz。DisplayID/CVT-RB2 4K@1
 ## 安装指南
 
 > [!IMPORTANT]
-> 仅支持运行 macOS 26.x 的 x86_64 物理机。预检会自动放行单张 RX 9060 XT（`1002:7590`）或 RX 9070 XT（`1002:7550 rev 0xC0`）；勾选 Navi 48 实验支持或传入 `--experimental-navi48` 后放行未实机验证的 Navi 48 型号（`1002:7550` 其余步进及非 kicker 版 `1002:7551`）。虚拟机、Apple Silicon、同机插入多张 RDNA 4 显卡以及 kicker 版 `1002:7551 rev 0xC8`（R9600D）会被预检拦截。配置 OpenCore 前请先手动挂载 EFI 分区。
+> 仅支持运行 macOS 26.x 的 x86_64 物理机。预检会自动放行单张 RX 9060 XT 8 GB / 16 GB（`1002:7590`）、RX 9070 XT（`1002:7550 rev 0xC0`）或 RX 9070 GRE（`1002:7550 rev 0xC2`）；勾选 Navi 48 实验支持或传入 `--experimental-navi48` 后放行未实机验证的 Navi 48 型号（`1002:7550` 其余步进及非 kicker 版 `1002:7551`）。虚拟机、Apple Silicon、同机插入多张 RDNA 4 显卡以及 kicker 版 `1002:7551 rev 0xC8`（R9600D）会被预检拦截。配置 OpenCore 前请先手动挂载 EFI 分区。
 
 > [!NOTE]
 > 单张 RDNA 4 独显搭配无头 Intel 或 AMD 核显：预检允许单张 RDNA 4 显卡与一张核显共存。请在 BIOS 中将 **Primary Display / Initial Display Output** 设为 **PCIe / PEG**，让 RDNA 4 独显接管显示输出。Intel 平台需在 OpenCore 中启用 `Kernel -> Quirks -> DisableIoMapper = true`（或传 `dart=0`）以防 VT-d DMA 异常；使用 `iMac19,1`、`iMac20,1` 或 `iMac20,2` 机型时，保留 `WhateverGreen.kext` 与 `agdpmod=pikera`（BootKC 模式下与 `WhateverGreen.kext` 共存尚待实机验证；Ryzen 无驱动核显在 `MacPro7,1` 下可直接使用）。若保留 Intel 核显供 Quick Sync 使用，请添加 `garnet-gva=0` 避免 `GarnetVADriver.bundle` 接管传统 AppleGVA；另外 `libgarnetvt.dylib` 默认在 VideoToolbox 中优先处理 H.264/HEVC，除非同时设置 `garnet-vt=0`。
@@ -115,7 +115,7 @@ DisplayPort 原生 HDR10 已在实机验证至 4K@120Hz。DisplayID/CVT-RB2 4K@1
 
 如果从 `v0.2.0` 的 AuxKC 安装迁移到 Full SIP BootKC，请先在 `SIP 0x0003` 仍然生效时卸载旧的 `/Library/Extensions/Garnet*.kext`（执行 `sudo /Applications/Garnet.app/Contents/Resources/garnetctl uninstall`），再把 OpenCore 切换到 Full SIP BootKC 并继续以下步骤。
 
-1. 打开 **Garnet.app -> Install / Uninstall**，选择 **Full SIP BootKC (0x00000000)**（或回退模式下的 **AuxKC**），等待状态变为 `READY` 后点击 **Install / Upgrade Driver...**。RADV Vulkan ICD 默认勾选安装（无需时可取消勾选）。使用未实机验证的 Navi 48 型号（除 RX 9070 XT `rev 0xC0` 外的 `1002:7550`，或非 kicker 版 `1002:7551`）时，先勾选 **Enable experimental Navi 48 support**。
+1. 打开 **Garnet.app -> Install / Uninstall**，选择 **Full SIP BootKC (0x00000000)**（或回退模式下的 **AuxKC**），等待状态变为 `READY` 后点击 **Install / Upgrade Driver...**。RADV Vulkan ICD 默认勾选安装（无需时可取消勾选）。使用未实机验证的 Navi 48 型号（除 RX 9070 XT `rev 0xC0` 与 RX 9070 GRE `rev 0xC2` 外的 `1002:7550`，或非 kicker 版 `1002:7551`）时，先勾选 **Enable experimental Navi 48 support**。
 
    对应命令行（默认安装 Vulkan ICD，可传 `--without-vulkan` 跳过；未实机验证的 `1002:7550` 或非 kicker 版 `1002:7551` 追加 `--experimental-navi48`）：
 
