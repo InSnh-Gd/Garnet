@@ -516,10 +516,13 @@ void AMDGarnetPrimaryFramebuffer::updateUclkPolicyLocked(GarnetDriver *driver,
     if (!dev || !dev->smuOnline) return;
 
     const bool secondaryActive = rdna4dcn::autoSecondaryIsActive();
-    if (garnets3::dpms_may_unpin_uclk(fDpmsBlanked, secondaryActive)) {
+    const bool vcnActive = (driver->bringupContext() != nullptr) &&
+                           amdgpu::vcn5::is_active(*driver->bringupContext());
+    if (garnets3::dpms_may_unpin_uclk(fDpmsBlanked, secondaryActive,
+                                      fDpmsAllowed, fUclkForcePin, vcnActive)) {
         PrimaryUclkPstateCtx pctx {
             driver, &fActiveOutput, getRegistryEntryID(),
-            fMaxDispClkKhz, fMaxDppClkKhz, "primaryfb-dpms-unpin", false
+            fMaxDispClkKhz, fMaxDppClkKhz, "primaryfb-dpms-unpin", true
         };
         uint32_t before = 0u, after = 0u;
         if (amdgpu::vcn5::clear_pstate_force_and_unpin_uclk(
@@ -846,14 +849,19 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                     const rdna4dpms::OutputKind kind =
                         rdna4dpms::classify_output(fActiveOutput, otgCtrl, pclkKhz);
 
-                    if (fHdrActive && fActiveOutput.isDp) {
-                        (void)rdna4modeset::exitHdr10Signaling(hw, fActiveOutput, 0u);
-                        __atomic_store_n(&fHdrActive, false, __ATOMIC_RELEASE);
-                        // syncHdr10SignalingLocked() early-returns when both sides are
-                        // already false, so release the gamma controller lock here or
-                        // every post-DPMS SDR gamma update stays HDR10_LOCKED.
-                        (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(
-                            activeOtg(), false);
+                    if (fHdrExitDefer.pending || (fHdrActive && fActiveOutput.isDp)) {
+                        fHdrExitDefer.cancel();
+                        if (fActiveOutput.isDp) {
+                            (void)rdna4modeset::exitHdr10Signaling(hw, fActiveOutput, 0u);
+                        }
+                        if (fHdrActive) {
+                            __atomic_store_n(&fHdrActive, false, __ATOMIC_RELEASE);
+                            // syncHdr10SignalingLocked() early-returns when both sides are
+                            // already false, so release the gamma controller lock here or
+                            // every post-DPMS SDR gamma update stays HDR10_LOCKED.
+                            (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(
+                                activeOtg(), false);
+                        }
                     }
                     if (kind == rdna4dpms::OutputKind::Dp) {
                         rdna4dcn::ScopedAuxExclusive auxTxn(static_cast<uint8_t>(fAuxInst));
@@ -895,7 +903,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
             // Wake: ensure GPU awake, pin UCLK, restore AUX pads + DPCD D0 + retrain/unblank link.
             (void)drv->ensureAwakeForDisplay();
             drv->notePrimaryDisplayActive(true);
-            (void)pinUclkForModesetLocked(drv);
+            if (!pinUclkForModesetLocked(drv)) {
+                RDNA4LOG("primary-fb: DPMS wake UCLK floor pin failed (will recheck post-wake)");
+            }
 
             bool needFullRetrain = false;
             if (fActiveOutput.found) {
@@ -1131,9 +1141,11 @@ void AMDGarnetPrimaryFramebuffer::onSystemSleep(GarnetDriver *driver, bool enter
                          before, after);
             }
         }
+        fHdrExitDefer.cancel();
         teardownAudioAndVrrLocked(driver, "s3-sleep");
         IOLockUnlock(fFbLock);
     }
+    syncHdrExitTimer();
 }
 
 void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
@@ -1220,6 +1232,7 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
         }
     }
     syncUclkWatchdog();
+    syncHdrExitTimer();
 }
 
 void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, uint32_t specifier) {
@@ -1260,8 +1273,9 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
     garnet_ddc_on_s3_suspend(0u);
     garnet::dcn::sharedDisplayGammaController().quiesceAllForS3();
 
-    // Permanently cancel and remove UCLK, VBL, and HPD timers (strictly outside locks).
+    // Permanently cancel and remove UCLK, HDR exit, VBL, and HPD timers (strictly outside locks).
     teardownUclkWatchdog();
+    teardownHdrExitTimer();
     if (mmioOk) {
         syncHardwareVbl(false, drv);
         syncHardwareHpd(false, drv);

@@ -539,6 +539,7 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
     }
 
     teardownUclkWatchdog();
+    teardownHdrExitTimer();
     teardownVblAndHpdTimers();
     teardownCursorSlot();
     unregisterPeerFromDriver();
@@ -1265,6 +1266,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         }
         reprogramCursorAfterModeset();
         syncUclkWatchdog();
+        syncHdrExitTimer();
     }
     __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
     return rc;
@@ -1656,6 +1658,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         }
         scheduleVblTimerIfEnabled();
         syncUclkWatchdog();
+        syncHdrExitTimer();
 
         if (goingOn) (void)fbParentHandleEvent(this, kIOFBNotifyDidPowerOn, nullptr);
         return rc;
@@ -1685,6 +1688,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         if (hdrChanged) {
             garnet_ddc_set_hdr_active(0u, hdrActive);
         }
+        syncHdrExitTimer();
         return kIOReturnSuccess;
     }
     return fbSuperSetAttribute(this, attribute, value);
@@ -1736,6 +1740,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
         }
         scheduleVblTimerIfEnabled();
         syncUclkWatchdog();
+        syncHdrExitTimer();
         return rc;
     }
     if (attribute == kConnectionColorMode) {
@@ -1779,6 +1784,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
         if (hdrChanged) {
             garnet_ddc_set_hdr_active(0u, hdrActive);
         }
+        syncHdrExitTimer();
         return kIOReturnSuccess;
     }
     return fbSuperSetAttributeForConnection(this, connectIndex, attribute, value);
@@ -2104,6 +2110,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
     if (hdrChanged) {
         garnet_ddc_set_hdr_active(0u, hdrActive);
     }
+    syncHdrExitTimer();
     publishAttrTelemetry();
     return kIOReturnSuccess;
 }

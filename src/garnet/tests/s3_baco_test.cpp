@@ -180,6 +180,14 @@ void test_runtime_pm_interlocks_and_hysteresis() {
                "DPMS off unpins UCLK once all displays are blanked");
         expect(!dpms_may_unpin_uclk(false, false),
                "primary active keeps UCLK pinned");
+        expect(!dpms_may_unpin_uclk(true, false, /*hwDpmsAllowed=*/false, false, false),
+               "garnet-dpms=0 (no HW blank) MUST NOT unpin UCLK on lit panel");
+        expect(!dpms_may_unpin_uclk(true, false, true, /*uclkForcePin=*/true, false),
+               "garnet-uclk-pin=1 escape hatch MUST block DPMS UCLK unpin");
+        expect(!dpms_may_unpin_uclk(true, false, true, false, /*vcnActive=*/true),
+               "active VCN MUST block DPMS UCLK unpin to avoid OTG0 pstate race");
+        expect(dpms_may_unpin_uclk(true, false, true, false, false),
+               "DPMS off with HW blank, idle VCN, no secondary, no force-pin allows UCLK unpin");
     }
 
     // VCN video decode/encode active.
@@ -273,10 +281,12 @@ void test_kernel_hardening_contracts(const std::string &root) {
     expect(life.find("audio_d3=%u") != std::string::npos,
            "Garnet,RunPmStatus reports Func 1 audio D3 state");
 
-    // Multi-display DPMS UCLK unpin + default sleep safeguards.
+    // Multi-display DPMS UCLK unpin + VCN/escape-hatch/awake guards + default sleep safeguards.
     expect(pfb.find("autoSecondaryIsActive()") != std::string::npos &&
-           pfb.find("dpms_may_unpin_uclk") != std::string::npos,
-           "GarnetPrimaryFramebuffer guards DPMS UCLK unpin against active secondary display");
+           pfb.find("dpms_may_unpin_uclk(fDpmsBlanked, secondaryActive,") != std::string::npos &&
+           pfb.find("amdgpu::vcn5::is_active(") != std::string::npos &&
+           pfb.find("\"primaryfb-dpms-unpin\", true") != std::string::npos,
+           "GarnetPrimaryFramebuffer guards DPMS UCLK unpin against secondary, VCN, force-pin, and sleep");
     expect(drv.find("kIOPMPreventSystemSleep") != std::string::npos &&
            accel.find("kIOPMPreventSystemSleep") != std::string::npos,
            "Default garnet-s3=0 system-sleep safeguards remain intact");

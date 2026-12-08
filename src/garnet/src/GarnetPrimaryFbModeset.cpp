@@ -592,7 +592,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         }
     }
 
-    // Disarm FAMS2 and confirm UCLK pinned before touching OTG timing or link state.
+    // Disarm FAMS2, cancel any deferred HDR exit timer, and confirm UCLK pinned before touching OTG timing or link state.
+    fHdrExitDefer.cancel();
     ++fUclkWatchGeneration;
     if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
         const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) || pinUclkForModesetLocked(drv);
@@ -827,15 +828,24 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, 
             const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
             if (fActiveOutput.isDp) {
                 if (want) {
+                    fHdrExitDefer.cancel();
                     bool usedVsc = false;
                     hwOk = rdna4modeset::enterHdr10Signaling(
                         hw, fActiveOutput, fDpcdCaps, fLinkBpc, fHdrMeta, &usedVsc);
                     RDNA4LOG("primary-fb: DP HDR10 enter -> %s (otg=%u bpc=%u vsc=%u)",
                              hwOk ? "OK" : "FAILED", activeOtg(),
                              static_cast<unsigned>(fLinkBpc), usedVsc ? 1u : 0u);
+                } else if (fHdrExitTimer && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
+                    hwOk = rdna4modeset::beginHdr10Exit(hw, fActiveOutput);
+                    if (hwOk) {
+                        (void)fHdrExitDefer.arm(fActiveOutput.dig);
+                    }
+                    RDNA4LOG("primary-fb: DP HDR10 exit (deferred GSP3 off %u ms) -> %s (otg=%u)",
+                             fHdrExitDefer.holdMs, hwOk ? "OK" : "FAILED", activeOtg());
                 } else {
-                    hwOk = rdna4modeset::exitHdr10Signaling(hw, fActiveOutput);
-                    RDNA4LOG("primary-fb: DP HDR10 exit -> %s (otg=%u)",
+                    fHdrExitDefer.cancel();
+                    hwOk = rdna4modeset::exitHdr10Signaling(hw, fActiveOutput, 0u);
+                    RDNA4LOG("primary-fb: DP HDR10 exit (immediate) -> %s (otg=%u)",
                              hwOk ? "OK" : "FAILED", activeOtg());
                 }
             } else {
@@ -866,4 +876,86 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, 
     } else {
         (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(activeOtg(), fHdrActive);
     }
+}
+
+void AMDGarnetPrimaryFramebuffer::syncHdrExitTimer() {
+    if (!fFbLock) return;
+    IOTimerEventSource *timer = nullptr;
+    bool want = false;
+    uint32_t holdMs = rdna4modeset::kHdrExitGsp3HoldMs;
+    IOLockLock(fFbLock);
+    want = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
+           !fDpmsBlanked && !fHdrActive && fHdrExitDefer.pending;
+    holdMs = fHdrExitDefer.holdMs;
+    if (fHdrExitTimer) {
+        timer = fHdrExitTimer;
+        timer->retain();
+    }
+    IOLockUnlock(fFbLock);
+    if (timer) {
+        if (want) (void)timer->setTimeoutMS(holdMs);
+        else timer->cancelTimeout();
+        timer->release();
+    }
+}
+
+void AMDGarnetPrimaryFramebuffer::teardownHdrExitTimer() {
+    IOTimerEventSource *hdrTimer = nullptr;
+    IOWorkLoop *wl = nullptr;
+    if (fFbLock) {
+        IOLockLock(fFbLock);
+        fHdrExitDefer.cancel();
+        hdrTimer = fHdrExitTimer;
+        fHdrExitTimer = nullptr;
+        wl = fWorkLoop;
+        if (wl) wl->retain();
+        IOLockUnlock(fFbLock);
+    } else {
+        fHdrExitDefer.cancel();
+        hdrTimer = fHdrExitTimer;
+        fHdrExitTimer = nullptr;
+        wl = fWorkLoop;
+        if (wl) wl->retain();
+    }
+    if (hdrTimer) {
+        hdrTimer->cancelTimeout();
+        hdrTimer->disable();
+        if (wl) wl->removeEventSource(hdrTimer);
+        hdrTimer->release();
+    }
+    if (wl) wl->release();
+}
+
+void AMDGarnetPrimaryFramebuffer::hdrExitTimerTrampoline(OSObject *target, IOTimerEventSource *) {
+    auto *fb = castPrimaryFb(target);
+    if (fb) fb->onHdrExitTimer();
+}
+
+void AMDGarnetPrimaryFramebuffer::onHdrExitTimer() {
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fFbLock) return;
+    IOLockLock(fFbLock);
+    const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t gen = fHdrExitDefer.generation;
+    const uint32_t dig = fHdrExitDefer.dig;
+    if (fHdrExitDefer.shouldDisable(gen, fActiveOutput.dig, fHdrActive, fDpmsBlanked, stopping)) {
+        if (garnet_primary_fb_transitions_blocked()) {
+            fHdrExitDefer.cancel();
+        } else if (GarnetDriver *drv = retainOwnerDriver()) {
+            bool ok = false;
+            if (rdna4dcn::bind(drv) == 0u && fActiveOutput.found && fActiveOutput.isDp) {
+                rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+                if (txn.ok) {
+                    PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hdr10-gsp3-off",
+                                             fMaxDispClkKhz, fMaxDppClkKhz };
+                    const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+                    ok = rdna4modeset::finishHdr10ExitGsp3Disable(hw, dig);
+                }
+            }
+            (void)fHdrExitDefer.complete(gen);
+            RDNA4LOG("primary-fb: DP HDR10 deferred GSP3 disable -> %s (dig=%u)",
+                     ok ? "OK" : "FAILED", dig);
+            drv->release();
+        }
+    }
+    IOLockUnlock(fFbLock);
 }

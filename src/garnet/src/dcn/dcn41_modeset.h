@@ -308,13 +308,30 @@ struct DscSinkStatic {
 	bool blockPredEnable;           // DPCD 0x0066 bit 0
 };
 
-// Effective single-DSCC pixel-clock ceiling (Hz). Strict peakMps * slices on <=4-slice sinks;
-// on >4-slice decoders (e.g. 8-slice 340 MP/s = 2720 MP/s total sink capacity), allows 10%
-// blanking overhead on 4 slices so active pixel rate stays <= peakMps/slice (e.g. 4K@160 1408 MHz).
-// shortcut: single-DSCC 4-slice blanking tolerance on >4-slice sinks; upgrade to 2:1 ODM combine (8 slices) for >1500 MHz / 4K240.
+// Effective single-DSCC pixel-clock ceiling (Hz) for 1:1 single-pipe DSC (1, 2, or 4 slices).
+// Strict peakMps * slices on <=4-slice sinks; on >4-slice decoders (e.g. 8-slice 340 MP/s =
+// 2720 MP/s total sink capacity), allows 10% blanking overhead on 4 slices so active pixel rate
+// stays <= peakMps/slice (e.g. 4K@160 1408 MHz stays on 1 DSCC without needing ODM).
+// Modes above this ceiling (>1500 MHz / 4K240) transition automatically to 2:1 ODM 8-slice DSC
+// via odmDscPeakHz() / chooseOdmDscSlicesH().
 inline uint64_t singleEngineDscPeakHz(uint32_t peakMps, uint32_t singleEngineSlices, uint32_t maxSinkSlices) {
 	const uint64_t baseHz = static_cast<uint64_t>(peakMps) * 1000000ULL * static_cast<uint64_t>(singleEngineSlices);
 	if (singleEngineSlices == 4u && maxSinkSlices > 4u) {
+		const uint64_t totalSinkHz = static_cast<uint64_t>(peakMps) * 1000000ULL * static_cast<uint64_t>(maxSinkSlices);
+		const uint64_t tolHz = (baseHz * 110ULL) / 100ULL;
+		return (tolHz < totalSinkHz) ? tolHz : totalSinkHz;
+	}
+	return baseHz;
+}
+
+// Effective 2:1 ODM combine dual-DSCC pixel-clock ceiling (Hz) for 2, 4, or 8 horizontal slices
+// (2 DSCC engines x 1..4 slices/engine). Strict peakMps * slices on <=8-slice sinks (e.g.
+// 8 slices x 340 MP/s = 2720 MHz, covering 4K@240 ~2100-2400 MHz); on >8-slice sinks (10/12/16
+// slices), allows 10% blanking overhead on 8 slices capped at total sink throughput.
+inline uint64_t odmDscPeakHz(uint32_t peakMps, uint32_t odmSlices, uint32_t maxSinkSlices) {
+	if (odmSlices == 0u || (odmSlices & 1u) != 0u || odmSlices > 8u) return 0ULL;
+	const uint64_t baseHz = static_cast<uint64_t>(peakMps) * 1000000ULL * static_cast<uint64_t>(odmSlices);
+	if (odmSlices == 8u && maxSinkSlices > 8u) {
 		const uint64_t totalSinkHz = static_cast<uint64_t>(peakMps) * 1000000ULL * static_cast<uint64_t>(maxSinkSlices);
 		const uint64_t tolHz = (baseHz * 110ULL) / 100ULL;
 		return (tolHz < totalSinkHz) ? tolHz : totalSinkHz;
@@ -365,6 +382,7 @@ inline uint32_t chooseOdmDscSlicesH(uint32_t width, const rdna4aux::DpcdCaps &dp
 	const uint32_t sinkMaxSliceW = rdna4aux::dscMaxSliceWidthPx(dpcd.dscMaxSliceWidth);
 	const uint32_t maxSliceW = (sinkMaxSliceW < kDcn41MaxSliceWidth) ? sinkMaxSliceW : kDcn41MaxSliceWidth;
 	const uint32_t peakMps = rdna4aux::dscPeakThroughputMode0Mps(dpcd.dscPeakThroughput0, dpcd.dscRcBufBlkSize);
+	const uint32_t maxSinkSlices = rdna4aux::dscMaxSinkSlices(dpcd.dscSliceCap1, dpcd.dscSliceCap2);
 	if (pixelClockHz > 0ULL && peakMps == 0u) return 0u;
 
 	static constexpr uint32_t kOdmCandidates[] = { 8u, 4u, 2u };
@@ -374,7 +392,7 @@ inline uint32_t chooseOdmDscSlicesH(uint32_t width, const rdna4aux::DpcdCaps &dp
 		const uint32_t sliceW = width / slices;
 		if (sliceW == 0u || sliceW > maxSliceW) continue;
 		if (pixelClockHz > 0ULL) {
-			const uint64_t capHz = static_cast<uint64_t>(peakMps) * 1000000ULL * static_cast<uint64_t>(slices);
+			const uint64_t capHz = odmDscPeakHz(peakMps, slices, maxSinkSlices);
 			if (pixelClockHz > capHz) continue;
 		}
 		return slices;
@@ -724,8 +742,9 @@ inline uint64_t maxSupportedPixelClockHz(const rdna4aux::DpcdCaps &dpcd,
 				                            rdna4aux::dscSinkSupportsSlices(dpcd.dscSliceCap1, dpcd.dscSliceCap2, 8u))
 				                               ? 8u
 				                               : dscStat.maxSlicesSingleEngine;
-				const uint64_t odmPeakHz = static_cast<uint64_t>(dscStat.peakThroughputMps) * 1000000ULL *
-				                           static_cast<uint64_t>(odmSlices);
+				const uint64_t odmPeakHz = (odmSlices >= 2u && (odmSlices & 1u) == 0u)
+				                               ? odmDscPeakHz(dscStat.peakThroughputMps, odmSlices, dscStat.maxSinkSlices)
+				                               : 0ULL;
 				if (odmPeakHz > sinkPeakHz) sinkPeakHz = odmPeakHz;
 			}
 			if (sinkPeakHz < dscHz) dscHz = sinkPeakHz;
@@ -1935,11 +1954,49 @@ inline bool enterHdr10Signaling(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	return true;
 }
 
-// Exit DP 1.4 HDR10 signaling: transmit EOTF=0 HDR SMD packet before clearing GSP3/GSP0/MISC1 bit 6.
-// Preserves DP_SEC_STREAM_ENABLE (shared with DSC PPS) and PPS slots 11..14.
-// shortcut: waits sdrHoldUs (default 50 ms) instead of CTA-861.3's 2 s recommendation to avoid stalling kernel locks, upgrade to timer-deferred GSP3 disable if a sink stays stuck in HDR.
-inline bool exitHdr10Signaling(const Hw &hw, const rdna4aux::ActiveOutput &out,
-                               uint32_t sdrHoldUs = 50000u) {
+// CTA-861.3 recommends transmitting EOTF=0 SDR HDR-SMD for ~2 s on HDR exit before stopping GSP3.
+// Kernel callers split HDR exit into beginHdr10Exit() (lock-free, zero busy-wait) + a timer-deferred
+// finishHdr10ExitGsp3Disable() gated by HdrExitGsp3DeferState so no kernel lock is held across sleep.
+constexpr uint32_t kHdrExitGsp3HoldMs = 2000u;
+
+struct HdrExitGsp3DeferState {
+	bool     pending    { false };
+	uint32_t generation { 0u };
+	uint32_t dig        { 0u };
+	uint32_t holdMs     { kHdrExitGsp3HoldMs };
+
+	uint32_t arm(uint32_t digIdx, uint32_t delayMs = kHdrExitGsp3HoldMs) {
+		++generation;
+		if (generation == 0u) ++generation;
+		pending = (digIdx < 4u);
+		dig     = digIdx;
+		holdMs  = (delayMs > 0u) ? delayMs : kHdrExitGsp3HoldMs;
+		return generation;
+	}
+
+	void cancel() {
+		++generation;
+		if (generation == 0u) ++generation;
+		pending = false;
+	}
+
+	bool shouldDisable(uint32_t expectedGen, uint32_t currentDig,
+	                   bool hdrActive, bool dpmsBlanked, bool stopping) const {
+		return pending && expectedGen != 0u && expectedGen == generation &&
+		       dig < 4u && currentDig == dig && !hdrActive && !dpmsBlanked && !stopping;
+	}
+
+	bool complete(uint32_t expectedGen) {
+		if (!pending || expectedGen == 0u || expectedGen != generation) return false;
+		pending = false;
+		return true;
+	}
+};
+
+// Phase 1 of DP 1.4 HDR10 exit (non-blocking): upload EOTF=0 SDR HDR-SMD to VPG slot 3 and clear
+// DP_MSA_MISC[6] + GSP0 while leaving GSP3 enabled so the sink receives EOTF=0 frames during the
+// deferred CTA-861.3 hold window. Preserves DP_SEC_STREAM_ENABLE (shared with DSC PPS) and PPS 11..14.
+inline bool beginHdr10Exit(const Hw &hw, const rdna4aux::ActiveOutput &out) {
 	if (!hw.rdSeg || !hw.wrSeg || !out.found || !out.isDp || out.dig >= 4u) return false;
 	const uint32_t db = out.dig * kSeg2DigStride;
 
@@ -1949,10 +2006,46 @@ inline bool exitHdr10Signaling(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	uint8_t sdrPkt[36] {};
 	packHdrSmdSdp(sdrMeta, sdrPkt);
 	(void)uploadVpgGenericPacket(hw, out.dig, 3u, sdrPkt);
-	if (sdrHoldUs > 0u && hw.delayUs) hw.delayUs(hw.cookie, sdrHoldUs);
 
-	// Clear DP_MSA_MISC[6] (VSC colorimetry) before disabling GSP0/GSP3 so the sink never sees
+	// Clear DP_MSA_MISC[6] (VSC colorimetry) before disabling GSP0 so the sink never sees
 	// VSC-colorimetry signaling with GSP0 already off.
+	const uint32_t msaMisc = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0MsaMisc + db);
+	if (msaMisc == 0xffffffffu) return false;
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaMisc + db, msaMisc & ~kDpMsaMiscVscColorimetry)) return false;
+
+	const uint32_t sec = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db);
+	if (sec == 0xffffffffu) return false;
+	return hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db, sec & ~kDpSecGsp0Enable);
+}
+
+// Phase 2 of DP 1.4 HDR10 exit: disable GSP3 once the deferred hold window has elapsed (or immediately
+// during DPMS-off / teardown). Preserves DP_SEC_STREAM_ENABLE and PPS slots 11..14.
+inline bool finishHdr10ExitGsp3Disable(const Hw &hw, uint32_t dig) {
+	if (!hw.rdSeg || !hw.wrSeg || dig >= 4u) return false;
+	const uint32_t db = dig * kSeg2DigStride;
+	const uint32_t sec = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db);
+	if (sec == 0xffffffffu) return false;
+	return hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db, sec & ~kDpSecGsp3Enable);
+}
+
+// Synchronous helper combining EOTF=0 SDR HDR-SMD upload, optional caller-supplied delay,
+// and MISC1[6]/GSP0/GSP3 disable. Default sdrHoldUs = 0u never stalls kernel locks;
+// runtime HDR exit uses beginHdr10Exit() + timer-deferred finishHdr10ExitGsp3Disable().
+inline bool exitHdr10Signaling(const Hw &hw, const rdna4aux::ActiveOutput &out,
+                               uint32_t sdrHoldUs = 0u) {
+	if (!hw.rdSeg || !hw.wrSeg || !out.found || !out.isDp || out.dig >= 4u) return false;
+	if (sdrHoldUs == 0u) {
+		return beginHdr10Exit(hw, out) && finishHdr10ExitGsp3Disable(hw, out.dig);
+	}
+	const uint32_t db = out.dig * kSeg2DigStride;
+	HdrMeta sdrMeta {};
+	sdrMeta.eotf = kHdrEotfSdr;
+	sdrMeta.metadataType = 0u;
+	uint8_t sdrPkt[36] {};
+	packHdrSmdSdp(sdrMeta, sdrPkt);
+	(void)uploadVpgGenericPacket(hw, out.dig, 3u, sdrPkt);
+	if (hw.delayUs) hw.delayUs(hw.cookie, sdrHoldUs);
+
 	const uint32_t msaMisc = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0MsaMisc + db);
 	if (msaMisc == 0xffffffffu) return false;
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaMisc + db, msaMisc & ~kDpMsaMiscVscColorimetry)) return false;

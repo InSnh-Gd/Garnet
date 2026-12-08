@@ -60,11 +60,21 @@ void AMDGarnetPrimaryFramebuffer::setupVblAndHpdTimers() {
         uclk = nullptr;
     }
 
+    IOTimerEventSource *hdrExit = IOTimerEventSource::timerEventSource(
+        this, &AMDGarnetPrimaryFramebuffer::hdrExitTimerTrampoline);
+    if (hdrExit && wl->addEventSource(hdrExit) == kIOReturnSuccess) {
+        hdrExit->enable();
+    } else if (hdrExit) {
+        hdrExit->release();
+        hdrExit = nullptr;
+    }
+
     bool install = false;
     IOLockLock(fFbLock);
     if (!fWorkLoop && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
-        fWorkLoop  = wl;
-        fUclkTimer = uclk;
+        fWorkLoop     = wl;
+        fUclkTimer    = uclk;
+        fHdrExitTimer = hdrExit;
         IOLockLock(fVblLock);
         fVblTimer = vbl;
         IOLockUnlock(fVblLock);
@@ -76,9 +86,10 @@ void AMDGarnetPrimaryFramebuffer::setupVblAndHpdTimers() {
     IOLockUnlock(fFbLock);
 
     if (!install) {
-        if (vbl)  { vbl->cancelTimeout();  vbl->disable();  wl->removeEventSource(vbl);  vbl->release(); }
-        if (hpd)  { hpd->cancelTimeout();  hpd->disable();  wl->removeEventSource(hpd);  hpd->release(); }
-        if (uclk) { uclk->cancelTimeout(); uclk->disable(); wl->removeEventSource(uclk); uclk->release(); }
+        if (vbl)     { vbl->cancelTimeout();     vbl->disable();     wl->removeEventSource(vbl);     vbl->release(); }
+        if (hpd)     { hpd->cancelTimeout();     hpd->disable();     wl->removeEventSource(hpd);     hpd->release(); }
+        if (uclk)    { uclk->cancelTimeout();    uclk->disable();    wl->removeEventSource(uclk);    uclk->release(); }
+        if (hdrExit) { hdrExit->cancelTimeout(); hdrExit->disable(); wl->removeEventSource(hdrExit); hdrExit->release(); }
         wl->release();
     }
 }
@@ -624,6 +635,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
         reprogramCursorAfterModeset();
         syncUclkWatchdog();
     }
+    syncHdrExitTimer();
 
     // Never leave a reconnected or retrained link on the previous connector's
     // all-zero fade-to-black LUT.

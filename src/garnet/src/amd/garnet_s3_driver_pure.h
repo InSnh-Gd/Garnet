@@ -467,13 +467,18 @@ struct RunPmHysteresis {
 };
 
 // Multi-display DPMS UCLK unpin & active-output accounting policy:
-// UCLK may drop to minimum DPM floor only when ALL outputs on the GPU are blanked.
+// UCLK may drop to minimum DPM floor only when hardware DPMS actually blanked the
+// primary output, no secondary output is scanning out, the user did not force UCLK
+// pinned (garnet-uclk-pin=1), and VCN is idle (avoiding concurrent UCLK / DRAM
+// P-state mutations with VCN ScopedPowerUpPstateGuard while OTG_MASTER_EN stays 1).
 constexpr uint32_t gpu_active_display_count(bool primaryActive, bool secondaryActive) {
     return (primaryActive ? 1u : 0u) + (secondaryActive ? 1u : 0u);
 }
 
-constexpr bool dpms_may_unpin_uclk(bool primaryBlanked, bool secondaryActive) {
-    return primaryBlanked && !secondaryActive;
+constexpr bool dpms_may_unpin_uclk(bool primaryBlanked, bool secondaryActive,
+                                   bool hwDpmsAllowed = true, bool uclkForcePin = false,
+                                   bool vcnActive = false) {
+    return primaryBlanked && hwDpmsAllowed && !secondaryActive && !uclkForcePin && !vcnActive;
 }
 
 // Ordered S3 teardown / wake step verification (DCN -> VCN -> SDMA -> RLC -> MES/CP -> IH/PSP -> SMU/PCIe).

@@ -215,6 +215,10 @@ private:
                                      bool deferPostModePolicy = false);
     IOReturn applyPlaneDepthOnlyLocked(IOIndex depth);
     void     syncHdr10SignalingLocked(bool *outHdrChanged, bool *outHdrActive);
+    void     syncHdrExitTimer();
+    void     teardownHdrExitTimer();
+    void     onHdrExitTimer();
+    static void hdrExitTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
     void     syncAudioAndVrrLocked(GarnetDriver *driver, const rdna4edidmodes::DetailedTiming &timing,
                                    bool auxAlreadyHeld = false);
     void     teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason,
@@ -357,6 +361,7 @@ private:
     bool                        fHdrMetaValid { false };
     bool                        fHdrActive    { false };
     uint32_t                    fHdrRefWhiteNits { 203u };
+    rdna4modeset::HdrExitGsp3DeferState fHdrExitDefer {};
 
     rdna4fbprimary::ModeTable        fModes   {};
     rdna4fbprimary::FbTelemetryState fTelem   {};
@@ -368,6 +373,7 @@ private:
     IOTimerEventSource         *fVblTimer       { nullptr };
     IOTimerEventSource         *fHpdTimer       { nullptr };
     IOTimerEventSource         *fUclkTimer      { nullptr };
+    IOTimerEventSource         *fHdrExitTimer   { nullptr };
     IrqSlot                     fVblSlot        {};
     IrqSlot                     fConnectSlot    {};
     bool                        fHwVblArmed     { false };

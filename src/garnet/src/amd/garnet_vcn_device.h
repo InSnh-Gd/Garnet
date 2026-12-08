@@ -43,6 +43,7 @@ struct Device {
     IOLock *lock = nullptr;
     rdna4vmid::Pool vmids;
     uint32_t probeStatus = 0;
+    uint32_t activePowerMask = 0;
     uint64_t userEmitted = 0;
     uint64_t userRetired = 0;
     GarnetVcnJobQueue userJobs {};
@@ -63,6 +64,7 @@ struct VcnVmRegs;
 struct BatchUsage;
 struct UserIb { uint64_t va; uint32_t dwords; };
 uint32_t submit_mask(const BringupContext &ctx);
+bool is_active(const BringupContext &ctx);
 kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root, uint64_t tlbSeq,
                           const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault,
                           uint32_t sessSlot = 0u, uint32_t sessId = 0u,

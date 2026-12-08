@@ -235,6 +235,7 @@ kern_return_t stop_instance(BringupContext &ctx, uint32_t index, bool recovering
     if (result != kIOReturnSuccess) return restoreOnErr(result);
     instance.powerUnconfirmed = false;
     instance.ringEnabled = false;
+    __atomic_fetch_and(&ctx.vcn.activePowerMask, ~(1u << index), __ATOMIC_RELEASE);
     if (!recovering) detach_idle_vmids_for_powerdown(ctx);
     sync_workload_mask(ctx);
     sync_vcn_perf_hints(ctx, false);
@@ -337,6 +338,7 @@ kern_return_t start_instance(BringupContext &ctx, uint32_t index, bool dpg) {
     if (result != kIOReturnSuccess) return result;
     instance.routed = true;
     instance.powerUnconfirmed = true;
+    __atomic_fetch_or(&ctx.vcn.activePowerMask, 1u << index, __ATOMIC_RELEASE);
     result = send_vcn_power_msg(dev, PPSMC::PowerUpVcn, index, "PowerUpVcn");
     if (result != kIOReturnSuccess) {
         if (!otherActive) sync_vcn_perf_hints(ctx, /*forceRestore=*/true);
@@ -428,7 +430,7 @@ kern_return_t probe_fence(BringupContext &ctx, uint32_t index);
 void poll_user(BringupContext &ctx, uint64_t now) {
     auto &video = ctx.vcn;
     if (video.userJobs.active_count == 0u) {
-        video.userRetired = video.userJobs.user_retired;
+        __atomic_store_n(&video.userRetired, video.userJobs.user_retired, __ATOMIC_RELEASE);
         return;
     }
 
@@ -545,7 +547,7 @@ void poll_user(BringupContext &ctx, uint64_t now) {
         if (reset != kIOReturnSuccess) break;
     }
 
-    video.userRetired = video.userJobs.user_retired;
+    __atomic_store_n(&video.userRetired, video.userJobs.user_retired, __ATOMIC_RELEASE);
     if (video.userJobs.active_count == 0u && video.rebindAllAfterDrain) {
         detach_idle_vmids_for_powerdown(ctx);
     }
@@ -838,6 +840,12 @@ uint32_t submit_mask(const BringupContext &ctx) {
     return user_submit_mask(__atomic_load_n(&ctx.vcn.probeStatus, __ATOMIC_ACQUIRE) & 3u, kValidatedUserEngines);
 }
 
+bool is_active(const BringupContext &ctx) {
+    return (__atomic_load_n(&ctx.vcn.userEmitted, __ATOMIC_ACQUIRE) !=
+            __atomic_load_n(&ctx.vcn.userRetired, __ATOMIC_ACQUIRE)) ||
+           (__atomic_load_n(&ctx.vcn.activePowerMask, __ATOMIC_ACQUIRE) != 0u);
+}
+
 kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root, uint64_t tlbSeq,
                           const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault,
                           uint32_t sessSlot, uint32_t sessId,
@@ -959,7 +967,7 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
         job.fault_ptr       = &fault;
 
         if (!garnet_vcn_queue_enqueue(&video.userJobs, &job, &sequence)) return kIOReturnBusy;
-        video.userEmitted = video.userJobs.user_emitted;
+        __atomic_store_n(&video.userEmitted, video.userJobs.user_emitted, __ATOMIC_RELEASE);
         if (sessId != 0u) n1c_note_session_submit(sessSlot, sessId, now);
         return kIOReturnSuccess;
     }();

@@ -466,6 +466,108 @@ void testSdrExitOrderingAndAllowlist() {
 			idxSecClr = i;
 	}
 	assert(idxImm3 >= 0 && idxDelay > idxImm3 && idxMiscClr > idxDelay && idxSecClr > idxMiscClr);
+
+	// Two-phase lock-free deferred HDR10 exit: beginHdr10Exit() emits zero delayUs calls, uploads EOTF=0,
+	// clears MISC1[6] and GSP0, and keeps GSP3 + STREAM_ENABLE active until finishHdr10ExitGsp3Disable().
+	assert(rdna4modeset::enterHdr10Signaling(hw, out, dpcd, 10u, rdna4modeset::defaultBt2020HdrMeta(), &usedVsc) && usedVsc);
+	st.events.clear();
+	assert(rdna4modeset::beginHdr10Exit(hw, out));
+	assert(!st.ppsTouched && st.denied == 0u);
+	for (const auto &ev : st.events) {
+		assert(ev.kind != Event::Delay);
+	}
+	assert(st.slotData[3][6] == 0x00u); // EOTF=0 SDR HDR-SMD
+	assert(st.regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaMisc + db] == 0x00000001u);
+	assert(st.regs[kSeg2 + rdna4modeset::kSeg2Dp0SecCntl + db] ==
+	       (rdna4modeset::kDpSecStreamEnable | rdna4modeset::kDpSecGsp3Enable));
+
+	rdna4modeset::HdrExitGsp3DeferState defer {};
+	const uint32_t g1 = defer.arm(dig);
+	assert(defer.pending && defer.holdMs == rdna4modeset::kHdrExitGsp3HoldMs);
+	assert(defer.shouldDisable(g1, dig, /*hdrActive=*/false, /*dpmsBlanked=*/false, /*stopping=*/false));
+	assert(!defer.shouldDisable(g1, dig, /*hdrActive=*/true, false, false));
+	assert(!defer.shouldDisable(g1, dig, false, /*dpmsBlanked=*/true, false));
+	assert(!defer.shouldDisable(g1, dig, false, false, /*stopping=*/true));
+	assert(!defer.shouldDisable(g1, dig ^ 1u, false, false, false));
+	assert(!defer.shouldDisable(g1 + 1u, dig, false, false, false));
+
+	// Cancel (e.g., HDR re-entry / modeset / DPMS) invalidates prior generation.
+	defer.cancel();
+	assert(!defer.pending && !defer.shouldDisable(g1, dig, false, false, false));
+	assert(!defer.complete(g1));
+
+	// Re-arm and complete Phase 2: clears GSP3 while preserving STREAM_ENABLE and PPS.
+	const uint32_t g2 = defer.arm(dig, 1500u);
+	assert(g2 != g1 && defer.holdMs == 1500u);
+	assert(defer.shouldDisable(g2, dig, false, false, false));
+	assert(rdna4modeset::finishHdr10ExitGsp3Disable(hw, dig));
+	assert(defer.complete(g2) && !defer.pending);
+	assert(st.regs[kSeg2 + rdna4modeset::kSeg2Dp0SecCntl + db] == rdna4modeset::kDpSecStreamEnable);
+	assert(!st.ppsTouched && st.denied == 0u);
+}
+
+void testOdm8SliceDscBlankingEnvelope() {
+	// Single-engine 4-slice blanking tolerance on >4-slice sink vs strict cap on <=4-slice sink.
+	assert(rdna4modeset::singleEngineDscPeakHz(340u, 4u, 4u) == 1360000000ULL);
+	assert(rdna4modeset::singleEngineDscPeakHz(340u, 4u, 8u) == 1496000000ULL);
+
+	// 2:1 ODM dual-DSCC 8-slice envelope: strict 8*peakMps on 8-slice sink (2720 MHz at 340 MP/s),
+	// 10% blanking tolerance on >8-slice sinks (12/16 slices) capped at total sink throughput,
+	// fail-closed on odd/zero/>8 slice counts.
+	assert(rdna4modeset::odmDscPeakHz(340u, 8u, 8u) == 2720000000ULL);
+	assert(rdna4modeset::odmDscPeakHz(340u, 8u, 12u) == 2992000000ULL);
+	assert(rdna4modeset::odmDscPeakHz(340u, 4u, 8u) == 1360000000ULL);
+	assert(rdna4modeset::odmDscPeakHz(340u, 0u, 8u) == 0ULL);
+	assert(rdna4modeset::odmDscPeakHz(340u, 3u, 8u) == 0ULL);
+	assert(rdna4modeset::odmDscPeakHz(340u, 10u, 12u) == 0ULL);
+
+	// Construct an 8-slice, 340 MP/s/slice HBR3 4-lane DSC 1.2a + FEC sink (e.g. 4K@240 display).
+	rdna4aux::DpcdCaps dpcd {};
+	dpcd.valid = true;
+	dpcd.maxLinkRate = 0x1eu;      // HBR3
+	dpcd.maxLaneCount = 4u;
+	dpcd.curLinkBwSet = 0x1eu;
+	dpcd.curLaneCountSet = 4u;
+	dpcd.fecCap = 0x01u;
+	dpcd.dscSupported = true;
+	dpcd.dscRev = 0x21u;           // DSC 1.2 (major=1 [3:0], minor=2 [7:4])
+	dpcd.dscRcBufBlkSize = 0x02u;  // 16 KiB block
+	dpcd.dscRcBufSize = 0x03u;     // 4 blocks = 64 KiB
+	dpcd.dscSliceCap1 = 0x3bu;     // 1, 2, 4, 6, 8 slices
+	dpcd.dscLineBufDepth = 0x04u;  // 13-bit
+	dpcd.dscBlockPred = 0x01u;
+	dpcd.dscColorFormatCap = 0x01u; // RGB
+	dpcd.dscColorDepthCap = 0x06u;  // 8 + 10 bpc
+	dpcd.dscPeakThroughput0 = 0x01u; // 340 MP/s per slice
+	dpcd.dscMaxSliceWidth = 0x08u; // 2560 px
+	dpcd.dscMinBppInc = 0x00u;     // 1/16 bpp
+
+	// 4K@160 (1408 MHz): fits on 1 DSCC 4-slice with 10% blanking tolerance (no ODM required).
+	rdna4edidmodes::DetailedTiming t4k160 {};
+	t4k160.width = 3840u; t4k160.height = 2160u; t4k160.pixelClockHz = 1408000000ULL;
+	const auto plan160 = rdna4modeset::planMode(t4k160, dpcd, 1600000u, 1600000u,
+	                                            /*allowRetrain=*/true, /*allowDsc=*/true,
+	                                            10u, 10u, /*allowOdmCombine=*/true);
+	assert(plan160.tier == rdna4modeset::LinkTier::Hbr3_Dsc12);
+	assert(plan160.useDsc && !plan160.useOdmCombine && plan160.dscSlicesH == 4u);
+
+	// 4K@240 (2100 MHz, >1500 MHz): exceeds single-engine 4-slice cap (1496 MHz) and cleanly upgrades
+	// to 2:1 ODM 8-slice DSC without failing.
+	rdna4edidmodes::DetailedTiming t4k240 {};
+	t4k240.width = 3840u; t4k240.height = 2160u; t4k240.pixelClockHz = 2100000000ULL;
+	assert(rdna4modeset::chooseDscSlicesH(3840u, dpcd, t4k240.pixelClockHz) == 0u);
+	assert(rdna4modeset::chooseOdmDscSlicesH(3840u, dpcd, t4k240.pixelClockHz) == 8u);
+	const auto plan240 = rdna4modeset::planMode(t4k240, dpcd, 1600000u, 1600000u,
+	                                            /*allowRetrain=*/true, /*allowDsc=*/true,
+	                                            10u, 10u, /*allowOdmCombine=*/true);
+	assert(plan240.tier == rdna4modeset::LinkTier::Hbr3_Dsc12);
+	assert(plan240.useDsc && plan240.useOdmCombine && plan240.dscSlicesH == 8u);
+
+	// maxSupportedPixelClockHz reflects >1500 MHz ceiling when ODM combine is enabled.
+	const uint64_t maxSingle = rdna4modeset::maxSupportedPixelClockHz(dpcd, 1600000u, 1600000u, true, true, false);
+	const uint64_t maxOdm    = rdna4modeset::maxSupportedPixelClockHz(dpcd, 1600000u, 1600000u, true, true, true);
+	assert(maxSingle == 1496000000ULL);
+	assert(maxOdm > 2000000000ULL);
 }
 
 } // namespace
@@ -474,6 +576,7 @@ int main() {
 	testDscOracleMatrix();
 	testVscAndHdrSmdGoldenBytes();
 	testSdrExitOrderingAndAllowlist();
+	testOdm8SliceDscBlankingEnvelope();
 	printf("dcn_dsc_hdr_test: ALL PASS\n");
 	return 0;
 }

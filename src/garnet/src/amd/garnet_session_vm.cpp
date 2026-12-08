@@ -777,9 +777,16 @@ IOReturn session_flush_if_bound(Session *s) {
     }
     // Sessions with active MES 12.1 UMQ(s) execute on MES-assigned GFXHUB VMIDs (1..7)
     // outside the legacy VMID pool (8..15); invalidate UTCL2 on MES VMIDs on VM changes.
+    bool flushed = (vmid != 0u);
     if (garnet_umq_pin_array_any_active(s->umqPins, GARNET_UMQ_MAX_QUEUES_PER_SESSION)) {
         const IOReturn mrc = flush_mes_vmids();
         if (rc == kIOReturnSuccess) rc = mrc;
+        flushed = true;
+    }
+    if (!flushed && gCtx && gCtx->dev) {
+        // Ensure newly written VRAM page tables are flushed out of NBIF HDP even before first bind.
+        storeFence();
+        (void)gmc_hdp_flush(*gCtx->dev);
     }
     return rc;
 }
@@ -2153,12 +2160,7 @@ void n1c_pm_activity_snapshot(const BringupContext *ctx, uint32_t *computeBusy,
         *otherBusy = (gfxPending > (0xFFFFFFFFu - umqActive)) ? 0xFFFFFFFFu : (gfxPending + umqActive);
     }
     if (vcnBusy) {
-        uint32_t vb = 0u;
-        if (ctx != nullptr) {
-            if (ctx->vcn.userEmitted != ctx->vcn.userRetired) vb = 1u;
-            else if (ctx->vcn.instances[0].powerUnconfirmed || ctx->vcn.instances[1].powerUnconfirmed) vb = 1u;
-        }
-        *vcnBusy = vb;
+        *vcnBusy = (ctx != nullptr && amdgpu::vcn5::is_active(*ctx)) ? 1u : 0u;
     }
 }
 
