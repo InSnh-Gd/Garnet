@@ -1640,6 +1640,25 @@ struct garnet_vcn5_session {
     enum garnet_vcn5_fallback_reason fallback_reason;
 };
 
+/* Place GPU-only DPB / recon reference buffers in VRAM (unconditionally zeroed by kernel,
+ * no CPU map) so concurrent 4K10 sessions do not exhaust the 4 GiB global GTT/sysmem cap. */
+static enum garnet_vcn5_status alloc_vcn_gpu_bo(struct garnet_vcn5_client *client,
+                                                uint64_t size,
+                                                uint64_t align,
+                                                struct garnet_vcn5_bo *out_bo) {
+    enum garnet_vcn5_status st = garnet_vcn5_bo_alloc(
+        client, size, align, RDNA4N_GEM_DOMAIN_VRAM, RDNA4N_GEM_NO_CPU_ACCESS,
+        RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE, out_bo);
+    if (st == GARNET_VCN5_OK) return GARNET_VCN5_OK;
+    st = garnet_vcn5_bo_alloc(
+        client, size, align, RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED,
+        RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE, out_bo);
+    if (st == GARNET_VCN5_OK && out_bo->cpu_ptr) {
+        memset(out_bo->cpu_ptr, 0, (size_t)size);
+    }
+    return st;
+}
+
 static enum garnet_vcn5_status ensure_pooled_bo_flags(struct garnet_vcn5_client *c,
                                                       struct garnet_vcn5_bo *bo,
                                                       uint64_t min_size,
@@ -1980,12 +1999,7 @@ enum garnet_vcn5_status garnet_vcn5_session_open(const struct garnet_vcn5_profil
         const uint64_t chroma_b = align_up_u64((uint64_t)y_pitch * (aligned_h / 2u) * sample_bytes, 256ull);
         const uint64_t slot_sz = align_up_u64(luma_b + chroma_b, GARNET_VCN5_PAGE_ALIGN);
         for (uint32_t i = 0; i < s->dpb_slot_count && st == GARNET_VCN5_OK; ++i) {
-            st = garnet_vcn5_bo_alloc(client, slot_sz, GARNET_VCN5_PAGE_ALIGN,
-                                      RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED,
-                                      RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE,
-                                      &s->dpb_slot_bos[i]);
-            if (st == GARNET_VCN5_OK && s->dpb_slot_bos[i].cpu_ptr)
-                memset(s->dpb_slot_bos[i].cpu_ptr, 0, (size_t)slot_sz);
+            st = alloc_vcn_gpu_bo(client, slot_sz, GARNET_VCN5_PAGE_ALIGN, &s->dpb_slot_bos[i]);
         }
     } else if (st == GARNET_VCN5_OK && profile->direction == GARNET_VCN5_DIR_ENCODE) {
         /* Allocate 2 ping-pong recon BOs sized strictly to garnet_vcn_ring.cpp:747-796. */
@@ -2011,12 +2025,7 @@ enum garnet_vcn5_status garnet_vcn5_session_open(const struct garnet_vcn5_profil
         s->enc_dpb_chroma_bytes = chroma_bytes;
         s->enc_dpb_meta_bytes = meta_bytes;
         for (uint32_t i = 0; i < 2u && st == GARNET_VCN5_OK; ++i) {
-            st = garnet_vcn5_bo_alloc(client, recon_total, GARNET_VCN5_PAGE_ALIGN,
-                                      RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED,
-                                      RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE,
-                                      &s->enc_recon_bos[i]);
-            if (st == GARNET_VCN5_OK && s->enc_recon_bos[i].cpu_ptr)
-                memset(s->enc_recon_bos[i].cpu_ptr, 0, (size_t)recon_total);
+            st = alloc_vcn_gpu_bo(client, recon_total, GARNET_VCN5_PAGE_ALIGN, &s->enc_recon_bos[i]);
         }
     }
 

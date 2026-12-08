@@ -54,6 +54,9 @@ struct mock_grnt {
     int32_t fail_submit_after; /* >0: fail once total_submits >= value */
     int32_t busy_submit_once;  /* >0: return kIOReturnBusy on this submit count */
     uint32_t busy_submit_burst; /* >0: return kIOReturnBusy this many consecutive submits */
+    bool fail_vram_alloc;
+    uint32_t vram_bo_allocs;
+    uint32_t gtt_bo_allocs;
     bool force_timeout;
     bool manual_retire;
     bool block_wait_until_flag;
@@ -201,6 +204,10 @@ static int32_t mg_bo_create(void *ctx, uint64_t conn, const struct rdna4n_gem_cr
     struct mock_grnt *g = (struct mock_grnt *)ctx;
     assert(conn != 0ull && in && in->bo_size > 0ull);
     pthread_mutex_lock(&g->lock);
+    if ((in->domains & RDNA4N_GEM_DOMAIN_VRAM) != 0u && g->fail_vram_alloc) {
+        pthread_mutex_unlock(&g->lock);
+        return -12;
+    }
     uint32_t slot = MOCK_MAX_BOS;
     for (uint32_t i = 0u; i < MOCK_MAX_BOS; ++i) {
         if (!g->bos[i].live) {
@@ -225,10 +232,15 @@ static int32_t mg_bo_create(void *ctx, uint64_t conn, const struct rdna4n_gem_cr
         .buf = buf,
     };
     g->live_bos++;
+    const bool is_vram = (in->domains & RDNA4N_GEM_DOMAIN_VRAM) != 0u;
+    if (is_vram) g->vram_bo_allocs++;
+    else g->gtt_bo_allocs++;
     out4[0] = handle;
     out4[1] = in->bo_size;
-    out4[2] = RDNA4N_GEM_DOMAIN_GTT;
-    out4[3] = RDNA4N_PLACED_CPU_MAPPABLE | RDNA4N_PLACED_ZEROED;
+    out4[2] = is_vram ? RDNA4N_GEM_DOMAIN_VRAM : RDNA4N_GEM_DOMAIN_GTT;
+    out4[3] = (is_vram && (in->domain_flags & RDNA4N_GEM_NO_CPU_ACCESS))
+                  ? RDNA4N_PLACED_ZEROED
+                  : (RDNA4N_PLACED_CPU_MAPPABLE | RDNA4N_PLACED_ZEROED);
     pthread_mutex_unlock(&g->lock);
     return 0;
 }
@@ -1618,6 +1630,10 @@ static void test_suite3_multi_concurrent_16_ooo_and_busy(void) {
     g.busy_submit_burst = 4u;
     assert(garnet_vcn5_session_open(&av1_prof, &xport2, &sess, &reason) == GARNET_VCN5_OK);
     assert(g.busy_submit_burst == 0u);
+    /* AV1 decode's 9 GPU-only DPB slots must land in VRAM (no CPU maps) so concurrent
+     * 4K10 sessions do not exhaust the global 4 GiB GTT/sysmem cap. */
+    assert(g.vram_bo_allocs == 9u);
+    assert(g.live_cpu_maps == 3u); /* session_ctx + session_ib + session_msg only */
     {
         struct garnet_vcn5_decode_job bj;
         memset(&bj, 0, sizeof(bj));
@@ -1672,6 +1688,20 @@ static void test_suite3_multi_concurrent_16_ooo_and_busy(void) {
         .width = 320u, .height = 180u, .bit_depth = 8u,
     };
     assert(garnet_vcn5_session_open(&enc_prof, &xport3, &sess, &reason) == GARNET_VCN5_OK);
+    assert(g.vram_bo_allocs == 2u); /* 2 GPU-only encode recon BOs in VRAM */
+    /* Also verify graceful GTT fallback when VRAM allocation is unavailable. */
+    {
+        struct mock_grnt gfb;
+        mock_grnt_init(&gfb);
+        gfb.fail_vram_alloc = true;
+        const struct garnet_vcn5_transport xfb = make_mock_transport(&gfb);
+        struct garnet_vcn5_session *sfb = NULL;
+        assert(garnet_vcn5_session_open(&enc_prof, &xfb, &sfb, &reason) == GARNET_VCN5_OK);
+        assert(gfb.vram_bo_allocs == 0u && gfb.gtt_bo_allocs >= 4u);
+        garnet_vcn5_session_close(sfb);
+        mock_grnt_assert_no_leaks(&gfb);
+        mock_grnt_destroy(&gfb);
+    }
     uint8_t enc_y[512u * 180u];
     uint8_t enc_uv[512u * 90u];
     memset(enc_y, 0x40, sizeof(enc_y));
