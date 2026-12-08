@@ -91,7 +91,7 @@ struct StatusTroubleshootView: View {
                                 Text(st.displayPrimaryStatus ?? "unknown")
                             }
                             GridRow {
-                                Text("Dual Display (DP + HDMI):").bold()
+                                Text("Dual Display (DP / HDMI):").bold()
                                 Text(st.dualDisplay.summary)
                                     .font(.system(.caption, design: .monospaced))
                                     .foregroundColor(dualDisplayColor(st.dualDisplay.badge))

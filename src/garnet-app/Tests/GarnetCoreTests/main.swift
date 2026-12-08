@@ -735,6 +735,10 @@ struct GarnetCoreTestsRunner {
         var pciTreeIoreg = "+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n"
         var agdcIoreg = "+-o GarnetAGDC  <class AppleGraphicsDeviceControl, id 0x100000102>\n"
         var accelIoreg = "+-o GarnetAccelerator  <class GarnetAccelerator>\n  \"Garnet,DisplayActive\" = 1\n"
+        var nativeClientIoreg = ""
+        var driverUserClientIoreg = ""
+        var psStdout: String?
+        var psByPid: [String: String] = [:]
         var bootArgsSysctl = "amfi=0x80\n"
         var bundleCheckExit: Int32 = 0
         var kmutilLoadExit: Int32 = 0
@@ -845,6 +849,8 @@ struct GarnetCoreTestsRunner {
                 if arguments.contains("GarnetPCIBarCompat") { return CommandResult(exitCode: 0, stdout: pciCompatIoreg, stderr: "") }
                 if arguments.contains("GarnetAGDC") { return CommandResult(exitCode: 0, stdout: agdcIoreg, stderr: "") }
                 if arguments.contains("GarnetAccelerator") { return CommandResult(exitCode: 0, stdout: accelIoreg, stderr: "") }
+                if arguments.contains("IOAccelGarnetNativeClient") { return CommandResult(exitCode: 0, stdout: nativeClientIoreg, stderr: "") }
+                if arguments.contains("GarnetUserClient") { return CommandResult(exitCode: 0, stdout: driverUserClientIoreg, stderr: "") }
                 if arguments.contains("AMDGarnetPrimaryFramebuffer") { return CommandResult(exitCode: 0, stdout: "+-o AMDGarnetPrimaryFramebuffer\n", stderr: "") }
                 if arguments.contains("AMFIAnchor") { return CommandResult(exitCode: 0, stdout: amfiAnchorIoreg, stderr: "") }
             }
@@ -861,7 +867,28 @@ struct GarnetCoreTestsRunner {
                 return CommandResult(exitCode: 0, stdout: "Graphics/Displays:\n  AMD Radeon RX 9060 XT:\n    Metal Support: Metal 3\n    Hardware UUID: 11111111-2222-3333-4444-555555555555\n", stderr: "")
             }
             if executable == "/bin/ps" {
-                return CommandResult(exitCode: 0, stdout: "  PID  PPID   UID STAT      ETIME COMM\n  123     1    88 Ss     01:00 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n  456     1     0 S      01:00 /usr/sbin/unrelated\n", stderr: "")
+                if let pIdx = arguments.firstIndex(of: "-p"), pIdx + 1 < arguments.count {
+                    let pidKey = arguments[pIdx + 1]
+                    if let comm = psByPid[pidKey] {
+                        return CommandResult(exitCode: 0, stdout: comm + "\n", stderr: "")
+                    }
+                    return CommandResult(exitCode: 1, stdout: "", stderr: "")
+                }
+                if let psStdout {
+                    return CommandResult(exitCode: 0, stdout: psStdout, stderr: "")
+                }
+                if arguments.contains("pid=,comm=") {
+                    return CommandResult(
+                        exitCode: 0,
+                        stdout: "  123 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n  456 /usr/sbin/unrelated\n",
+                        stderr: ""
+                    )
+                }
+                return CommandResult(
+                    exitCode: 0,
+                    stdout: "  PID  PPID  %CPU %MEM      ETIME COMM\n  123     1   2.5  1.2      01:00 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n  456     1   0.0  0.1      01:00 /usr/sbin/unrelated\n",
+                    stderr: ""
+                )
             }
             if executable.hasSuffix("garnettest") {
                 if failGarnetTest { return CommandResult(exitCode: 1, stdout: "", stderr: "mock fail") }
@@ -3958,6 +3985,294 @@ struct GarnetCoreTestsRunner {
               absentRep.dualDisplay.enabled == nil
               && absentRep.dualDisplay.state == nil
               && absentRep.dualDisplay.badge == "Off")
+
+        // 6. OpenCoreValidator dual-display copy uses DP / HDMI (not DP + HDMI)
+        let ddWarnFinding = disableRes.report.findings.first(where: { $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" })
+        let ddSnippet = OpenCoreValidator.sampleConfigSnippet(mode: .full)
+        check("OpenCoreValidator dual-display findings and snippet advertise DP / HDMI",
+              (ddWarnFinding?.message.contains("DP / HDMI") ?? false)
+              && !(ddWarnFinding?.message.contains("DP + HDMI") ?? true)
+              && ddSnippet.contains("DP / HDMI")
+              && !ddSnippet.contains("DP + HDMI"))
+    }
+
+    static func runDiagnosticsProcessAndTraceTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+
+        // 1. IORegistry GPU user client parsing + object-ID deduplication across overlapping dumps.
+        let accelDump = """
+        +-o GarnetAccelerator  <class GarnetAccelerator, id 0x1000004f9, registered, matched, active>
+          | {
+          |   "Garnet,DisplayActive" = Yes
+          | }
+          +-o IOAccelDevice2  <class IOAccelDevice2, id 0x100000801, !registered, !matched, active>
+          |   {
+          |     "IOUserClientCreator" = "pid 204, WindowServer"
+          |   }
+          +-o IOAccelDevice2  <class IOAccelDevice2, id 0x100000802, !registered, !matched, active>
+          |   {
+          |     "IOUserClientCreator" = "pid 901, SampleApp Helpe"
+          |   }
+          +-o IOAccelGarnetNativeClient  <class IOAccelGarnetNativeClient, id 0x100000803, !registered, !matched, active>
+          |   {
+          |     "IOUserClientCreator" = "pid 901, SampleApp Helpe"
+          |   }
+        """
+        let nativeDump = """
+        +-o IOAccelGarnetNativeClient  <class IOAccelGarnetNativeClient, id 0x100000803, !registered, !matched, active>
+          {
+            "IOUserClientCreator" = "pid 901, SampleApp Helpe"
+          }
+        +-o IOAccelGarnetNativeClient  <class IOAccelGarnetNativeClient, id 0x100000804, !registered, !matched, active>
+          {
+            "IOUserClientCreator" = "pid 789, my-metal-tool"
+          }
+        """
+        let driverClientDump = """
+        +-o GarnetUserClient  <class GarnetUserClient, id 0x100000805, !registered, !matched, active>
+          {
+            "IOUserClientCreator" = "pid 9999, exited-tool"
+          }
+        """
+
+        let parsedClients = DiagnosticsManager.parseGPUUserClients(fromIoregOutputs: [
+            accelDump, nativeDump, driverClientDump
+        ])
+        check("parseGPUUserClients deduplicates shared registry IDs and aggregates classes per PID",
+              parsedClients.count == 4
+              && parsedClients[204]?.totalClients == 1
+              && parsedClients[204]?.clientClassCounts["IOAccelDevice2"] == 1
+              && parsedClients[901]?.totalClients == 2
+              && parsedClients[901]?.clientClassCounts["IOAccelDevice2"] == 1
+              && parsedClients[901]?.clientClassCounts["IOAccelGarnetNativeClient"] == 1
+              && parsedClients[789]?.clientClassCounts["IOAccelGarnetNativeClient"] == 1
+              && parsedClients[9999]?.creatorName == "exited-tool")
+
+        // 2. exportSanitizedDiagnostics includes GPU clients, core, top CPU, and active GUI rows without path/arg leaks.
+        let diagRoot = tempRoot.appendingPathComponent("diag-proc-vis")
+        try fm.createDirectory(at: diagRoot, withIntermediateDirectories: true)
+        let mock = MockCommandRunner()
+        mock.accelIoreg = accelDump
+        mock.nativeClientIoreg = nativeDump
+        mock.driverUserClientIoreg = driverClientDump
+        mock.psStdout = """
+          PID  PPID  %CPU %MEM      ETIME COMM
+          204     1   4.5  1.8   01:23:45 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+          456     1   0.0  0.1   01:00:00 /usr/sbin/unrelated
+          789     1   0.0  0.8   00:05:00 /Users/alice/private-folder/my-metal-tool
+          901   871   8.4  2.1   00:15:09 /Applications/SampleApp.app/Contents/Frameworks/SampleApp Helper (GPU).app/Contents/MacOS/SampleApp Helper (GPU)
+          950     1  14.2  0.4   00:02:00 /usr/local/bin/busy-worker
+          960     1   0.0  0.6   00:30:00 /Applications/DesktopViewer.app/Contents/MacOS/DesktopViewer
+        """
+        let env = HostEnvironment(sysRoot: diagRoot, runner: mock, effectiveUID: 501)
+        let archiveURL = diagRoot.appendingPathComponent("proc-diag.tar.gz")
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: archiveURL, env: env)
+        let extractDir = diagRoot.appendingPathComponent("extract")
+        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        let untarRes = runSystemTar(["-xzf", archiveURL.path, "-C", extractDir.path])
+        let psText = (try? String(contentsOf: extractDir.appendingPathComponent("processes.txt"), encoding: .utf8)) ?? ""
+
+        let usedAccelLongFlag = mock.calls.contains {
+            $0.exe == "/usr/sbin/ioreg" && $0.args.contains("GarnetAccelerator") && $0.args.contains("-l")
+        }
+        let usedSafePsCols = mock.calls.contains {
+            $0.exe == "/bin/ps"
+            && $0.args.contains("-axww")
+            && $0.args.contains("pid,ppid,pcpu,pmem,etime,comm")
+            && !$0.args.contains(where: { $0.contains("args") || $0.contains("command") })
+        }
+        check("export-diag processes.txt exposes GPU clients, core, top CPU, and GUI apps without leaking paths/args",
+              untarRes.exitCode == 0
+              && usedAccelLongFlag
+              && usedSafePsCols
+              && psText.contains("WindowServer")
+              && psText.contains("SampleApp Helper (GPU)")
+              && psText.contains("my-metal-tool")
+              && psText.contains("busy-worker")
+              && psText.contains("DesktopViewer")
+              && psText.contains("exited-tool (exited)")
+              && psText.contains("IOAccelDevice2(1)")
+              && psText.contains("IOAccelGarnetNativeClient(1)")
+              && !psText.contains("unrelated")
+              && !psText.contains("/Users/alice")
+              && !psText.contains("private-folder")
+              && !psText.contains("/Applications/SampleApp.app"))
+
+        // 3. GarnetTracePerfetto 64-byte record decode + Perfetto wire verification for pid==0 and non-zero pid.
+        var rawRec = Data()
+        appendLE64(&rawRec, 2_000_000)  // gpu_tsc_ticks
+        appendLE64(&rawRec, 5_000_000)  // host_abs_ns
+        appendLE64(&rawRec, 42)         // seqno
+        appendLE64(&rawRec, 12)         // arg0 (vmid)
+        appendLE64(&rawRec, 2)          // arg1 (nIbs)
+        appendLE32(&rawRec, 1)          // event_type = GFX_SUBMIT
+        appendLE32(&rawRec, 0)          // engine_id
+        appendLE32(&rawRec, 52)         // session_id
+        appendLE32(&rawRec, 901)        // pid
+        appendLE32(&rawRec, 0)          // flags
+        appendLE32(&rawRec, 0)          // reserved
+        let decoded = GarnetTracePerfetto.decodeTraceRecord(Array(rawRec), offset: 0)
+        let truncated = GarnetTracePerfetto.decodeTraceRecord(Array(rawRec.prefix(63)), offset: 0)
+        check("GarnetTracePerfetto decodes 64-byte record with non-zero pid and rejects short buffer",
+              decoded?.seqno == 42
+              && decoded?.sessionId == 52
+              && decoded?.pid == 901
+              && decoded?.eventType == 1
+              && truncated == nil)
+
+        // Minimal protobuf wire scanner for verifying emitted TracePackets.
+        func readVarint(_ bytes: [UInt8], _ pos: inout Int) -> UInt64? {
+            var val: UInt64 = 0
+            var shift: UInt64 = 0
+            while pos < bytes.count {
+                let b = bytes[pos]
+                pos += 1
+                val |= UInt64(b & 0x7F) << shift
+                if (b & 0x80) == 0 { return val }
+                shift += 7
+                if shift >= 64 { return nil }
+            }
+            return nil
+        }
+
+        struct RawProtoField {
+            let field: UInt64
+            let wire: UInt64
+            let varint: UInt64
+            let data: [UInt8]
+        }
+
+        func parseFields(_ bytes: [UInt8]) -> [RawProtoField] {
+            var out: [RawProtoField] = []
+            var pos = 0
+            while pos < bytes.count {
+                guard let tag = readVarint(bytes, &pos) else { break }
+                let field = tag >> 3
+                let wire = tag & 0x7
+                if wire == 0 {
+                    guard let v = readVarint(bytes, &pos) else { break }
+                    out.append(RawProtoField(field: field, wire: wire, varint: v, data: []))
+                } else if wire == 2 {
+                    guard let len = readVarint(bytes, &pos) else { break }
+                    let n = Int(len)
+                    guard n >= 0, pos + n <= bytes.count else { break }
+                    let slice = Array(bytes[pos..<(pos + n)])
+                    pos += n
+                    out.append(RawProtoField(field: field, wire: wire, varint: 0, data: slice))
+                } else {
+                    break
+                }
+            }
+            return out
+        }
+
+        struct DecodedTrackDesc {
+            let uuid: UInt64
+            let name: String?
+        }
+
+        struct DecodedProcDesc {
+            let uuid: UInt64
+            let pid: UInt64
+            let name: String?
+        }
+
+        struct DecodedTraceSummary {
+            var trackDescriptors: [DecodedTrackDesc] = []
+            var processDescriptors: [DecodedProcDesc] = []
+            var eventAnnotations: [[String: String]] = []
+        }
+
+        func decodeTrace(_ data: Data) -> DecodedTraceSummary {
+            var summary = DecodedTraceSummary()
+            for top in parseFields(Array(data)) where top.field == 1 && top.wire == 2 {
+                for pktField in parseFields(top.data) {
+                    if pktField.field == 60 && pktField.wire == 2 {
+                        let tdFields = parseFields(pktField.data)
+                        let uuid = tdFields.first(where: { $0.field == 1 && $0.wire == 0 })?.varint ?? 0
+                        if let procField = tdFields.first(where: { $0.field == 3 && $0.wire == 2 }) {
+                            let pdFields = parseFields(procField.data)
+                            let pid = pdFields.first(where: { $0.field == 1 && $0.wire == 0 })?.varint ?? 0
+                            let pname = pdFields.first(where: { $0.field == 6 && $0.wire == 2 })
+                                .map { String(decoding: $0.data, as: UTF8.self) }
+                            summary.processDescriptors.append(DecodedProcDesc(uuid: uuid, pid: pid, name: pname))
+                        } else {
+                            let tname = tdFields.first(where: { $0.field == 2 && $0.wire == 2 })
+                                .map { String(decoding: $0.data, as: UTF8.self) }
+                            summary.trackDescriptors.append(DecodedTrackDesc(uuid: uuid, name: tname))
+                        }
+                    } else if pktField.field == 11 && pktField.wire == 2 {
+                        var anns: [String: String] = [:]
+                        for evField in parseFields(pktField.data) where evField.field == 4 && evField.wire == 2 {
+                            let daFields = parseFields(evField.data)
+                            guard let nameBytes = daFields.first(where: { $0.field == 10 && $0.wire == 2 })?.data else {
+                                continue
+                            }
+                            let key = String(decoding: nameBytes, as: UTF8.self)
+                            if let u = daFields.first(where: { $0.field == 3 && $0.wire == 0 })?.varint {
+                                anns[key] = String(u)
+                            } else if let s = daFields.first(where: { $0.field == 6 && $0.wire == 2 })?.data {
+                                anns[key] = String(decoding: s, as: UTF8.self)
+                            }
+                        }
+                        summary.eventAnnotations.append(anns)
+                    }
+                }
+            }
+            return summary
+        }
+
+        // 3a. pid == 0 stays backward-compatible (no ProcessDescriptor, no process_name annotation).
+        var legacySession = GarnetTracePerfettoSession(initialProcessNames: [204: "WindowServer"])
+        var legacyOut = Data()
+        let legacyRec = GarnetTraceRecord(seqno: 1, arg0: 8, arg1: 2, eventType: 1, engineId: 0, sessionId: 1, pid: 0)
+        legacySession.emit(record: legacyRec, tsNs: 1_000, dropped: false, into: &legacyOut)
+        let legacyDecoded = decodeTrace(legacyOut)
+        check("GarnetTracePerfetto keeps pid==0 backward-compatible with zero ProcessDescriptors",
+              legacyDecoded.trackDescriptors.count == 1
+              && legacyDecoded.trackDescriptors[0].uuid == 0x1000
+              && legacyDecoded.processDescriptors.isEmpty
+              && legacyDecoded.eventAnnotations.count == 1
+              && legacyDecoded.eventAnnotations[0]["pid"] == "0"
+              && legacyDecoded.eventAnnotations[0]["process_name"] == nil)
+
+        // 3b. Non-zero pid emits deduplicated ProcessDescriptors + process_name annotations + cached dynamic lookup.
+        let traceMock = MockCommandRunner()
+        traceMock.psStdout = "  204 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n"
+        traceMock.psByPid["901"] = "/Applications/SampleApp.app/Contents/Frameworks/SampleApp Helper (GPU).app/Contents/MacOS/SampleApp Helper (GPU)"
+        let initialMap = GarnetTracePerfetto.collectProcessNameMap(runner: traceMock)
+        var activeSession = GarnetTracePerfettoSession(initialProcessNames: initialMap)
+        var activeOut = Data()
+
+        let recWs1 = GarnetTraceRecord(seqno: 10, arg0: 8, arg1: 2, eventType: 1, engineId: 0, sessionId: 1, pid: 204)
+        let recWs2 = GarnetTraceRecord(seqno: 11, arg0: 8, arg1: 2, eventType: 1, engineId: 0, sessionId: 1, pid: 204)
+        let recDyn = GarnetTraceRecord(seqno: 12, arg0: 12, arg1: 3, eventType: 1, engineId: 0, sessionId: 52, pid: 901)
+        let recGone1 = GarnetTraceRecord(seqno: 13, arg0: 13, arg1: 1, eventType: 1, engineId: 0, sessionId: 53, pid: 4242)
+        let recGone2 = GarnetTraceRecord(seqno: 14, arg0: 13, arg1: 1, eventType: 1, engineId: 0, sessionId: 53, pid: 4242)
+
+        activeSession.emit(record: recWs1, tsNs: 10_000, dropped: false, into: &activeOut, runner: traceMock)
+        activeSession.emit(record: recWs2, tsNs: 20_000, dropped: false, into: &activeOut, runner: traceMock)
+        activeSession.emit(record: recDyn, tsNs: 30_000, dropped: false, into: &activeOut, runner: traceMock)
+        activeSession.emit(record: recGone1, tsNs: 40_000, dropped: false, into: &activeOut, runner: traceMock)
+        activeSession.emit(record: recGone2, tsNs: 50_000, dropped: false, into: &activeOut, runner: traceMock)
+
+        let activeDecoded = decodeTrace(activeOut)
+        let goneLookupCount = traceMock.calls.filter { $0.exe == "/bin/ps" && $0.args.contains("4242") }.count
+        check("GarnetTracePerfetto emits ProcessDescriptors, process_name annotations, and caches dynamic lookups",
+              activeDecoded.trackDescriptors.count == 1
+              && activeDecoded.processDescriptors.count == 3
+              && activeDecoded.processDescriptors.contains(where: { $0.pid == 204 && $0.name == "WindowServer" && $0.uuid == GarnetTracePerfetto.processTrackUuid(forPid: 204) })
+              && activeDecoded.processDescriptors.contains(where: { $0.pid == 901 && $0.name == "SampleApp Helper (GPU)" })
+              && activeDecoded.processDescriptors.contains(where: { $0.pid == 4242 && $0.name == "pid-4242" })
+              && activeDecoded.eventAnnotations.count == 5
+              && activeDecoded.eventAnnotations[0]["pid"] == "204"
+              && activeDecoded.eventAnnotations[0]["process_name"] == "WindowServer"
+              && activeDecoded.eventAnnotations[1]["process_name"] == "WindowServer"
+              && activeDecoded.eventAnnotations[2]["pid"] == "901"
+              && activeDecoded.eventAnnotations[2]["process_name"] == "SampleApp Helper (GPU)"
+              && activeDecoded.eventAnnotations[3]["pid"] == "4242"
+              && activeDecoded.eventAnnotations[3]["process_name"] == nil
+              && goneLookupCount == 1)
     }
 
     static func runSIP0003AndRebuildAuxTests(tempRoot: URL) throws {
@@ -4647,6 +4962,7 @@ struct GarnetCoreTestsRunner {
             try runAMFIGuardAndWatchdogArmingTests(tempRoot: tempRoot)
             try runPowerFeatureTests(tempRoot: tempRoot)
             try runDualDisplayTests(tempRoot: tempRoot)
+            try runDiagnosticsProcessAndTraceTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)
             try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runHardwareVideoSelfcheckTests(tempRoot: tempRoot) { name, result in check(name, result) }

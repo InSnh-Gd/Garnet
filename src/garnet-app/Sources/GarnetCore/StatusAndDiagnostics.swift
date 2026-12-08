@@ -1161,14 +1161,24 @@ public enum DiagnosticsManager {
         let pciRaw = env.runner.run("/usr/sbin/ioreg", ["-rc", "IOPCIDevice", "-d", "1", "-l"]).stdout
         writeText("ioreg-pci.txt", pciRaw)
 
+        let accelIoregRes = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "3", "-l"])
         let accelDispParts = [
-            ("ioreg -rc GarnetAccelerator -d 3", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "3"])),
+            ("ioreg -rc GarnetAccelerator -d 3 -l", accelIoregRes),
             ("ioreg -rc AMDGarnetPrimaryFramebuffer -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "AMDGarnetPrimaryFramebuffer", "-d", "2"])),
             ("ioreg -rc GarnetDisplayNub -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDisplayNub", "-d", "2"])),
             ("ioreg -rc GarnetFramebuffer -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetFramebuffer", "-d", "2"])),
             ("ioreg -rc GarnetPCIBarCompat -d 1", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetPCIBarCompat", "-d", "1"]))
         ].map { formatCommandDump(title: $0.0, result: $0.1) }
         writeText("ioreg-accel-display.txt", accelDispParts.joined(separator: "\n"))
+
+        let nativeClientIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "IOAccelGarnetNativeClient", "-d", "1"]).stdout
+        let driverUserClientIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetUserClient", "-d", "1"]).stdout
+        let gpuClients = parseGPUUserClients(fromIoregOutputs: [
+            accelIoregRes.stdout,
+            nativeClientIoreg,
+            driverUserClientIoreg,
+            ioregRaw
+        ])
 
         let amfiRaw = env.runner.run("/usr/sbin/ioreg", ["-r", "-c", "AMFIAnchor", "-l"]).stdout
         try sanitizeText(amfiRaw).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("ioreg-amfianchor.txt"))
@@ -1235,26 +1245,8 @@ public enum DiagnosticsManager {
         let displaysRes = env.runner.run("/usr/sbin/system_profiler", ["SPDisplaysDataType", "-timeout", "15"])
         writeText("displays.txt", formatCommandDump(title: "system_profiler SPDisplaysDataType -timeout 15", result: displaysRes))
 
-        let psRes = env.runner.run("/bin/ps", ["-axo", "pid,ppid,uid,stat,etime,comm"])
-        let psLines = psRes.stdout.components(separatedBy: .newlines)
-        var filteredPS: [String] = []
-        for (idx, line) in psLines.enumerated() where !line.isEmpty {
-            if idx == 0 {
-                filteredPS.append(line)
-                continue
-            }
-            let lower = line.lowercased()
-            if lower.contains("windowserver")
-                || lower.contains("native-translate")
-                || lower.contains("garnet")
-                || lower.contains("loginwindow") {
-                filteredPS.append(line)
-            }
-        }
-        var psOut = "=== ps filtered (exit=\(psRes.exitCode)) ===\n" + filteredPS.joined(separator: "\n") + "\n"
-        if !psRes.stderr.isEmpty {
-            psOut += "--- stderr ---\n\(psRes.stderr)"
-        }
+        let psRes = env.runner.run("/bin/ps", ["-axww", "-o", "pid,ppid,pcpu,pmem,etime,comm"])
+        let psOut = formatProcessesReport(psResult: psRes, gpuClients: gpuClients)
         writeText("processes.txt", psOut)
 
         let logShow = env.runner.run("/usr/bin/log", ["show", "--last", "15m", "--predicate", "eventMessage CONTAINS 'garnet' OR eventMessage CONTAINS 'Garnet' OR eventMessage CONTAINS 'RDNA4'"]).stdout
@@ -1318,6 +1310,279 @@ public enum DiagnosticsManager {
         return archiveURL
     }
 
+    public static func processBasename(from comm: String) -> String {
+        let trimmed = comm.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "<unknown>" }
+        if let last = trimmed.split(separator: "/").last, !last.isEmpty {
+            return String(last)
+        }
+        return trimmed
+    }
+
+    public static func parseGPUUserClients(fromIoregOutputs outputs: [String]) -> [Int: GPUUserClientInfo] {
+        var seenObjectKeys = Set<String>()
+        var creatorByPid: [Int: String] = [:]
+        var classesByPid: [Int: [String: Int]] = [:]
+
+        for output in outputs {
+            var currentClass = "IOUserClient"
+            var currentObjectID: String?
+            for rawLine in output.components(separatedBy: .newlines) {
+                if rawLine.contains("+-o "), let classRange = rawLine.range(of: "<class ") {
+                    let afterClass = rawLine[classRange.upperBound...]
+                    let classEnd = afterClass.firstIndex(where: { $0 == "," || $0 == ">" }) ?? afterClass.endIndex
+                    let parsedClass = String(afterClass[..<classEnd]).trimmingCharacters(in: .whitespaces)
+                    currentClass = parsedClass.isEmpty ? "IOUserClient" : parsedClass
+                    if let idRange = afterClass.range(of: ", id ") {
+                        let afterID = afterClass[idRange.upperBound...]
+                        let idEnd = afterID.firstIndex(where: { $0 == "," || $0 == ">" }) ?? afterID.endIndex
+                        let parsedID = String(afterID[..<idEnd]).trimmingCharacters(in: .whitespaces)
+                        currentObjectID = parsedID.isEmpty ? nil : parsedID
+                    } else {
+                        currentObjectID = nil
+                    }
+                    continue
+                }
+
+                guard rawLine.contains("\"IOUserClientCreator\""),
+                      let rawCreator = stringValue(from: rawLine) else {
+                    continue
+                }
+                let trimmed = rawCreator.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.lowercased().hasPrefix("pid ") else { continue }
+                let afterPid = trimmed.dropFirst(4).drop(while: { $0.isWhitespace })
+                let digits = afterPid.prefix(while: { $0.isASCII && $0.isNumber })
+                guard let pid = Int(digits), pid > 0 else { continue }
+
+                var creatorName = ""
+                if let comma = afterPid.firstIndex(of: ",") {
+                    let rawName = String(afterPid[afterPid.index(after: comma)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    creatorName = rawName.contains("/") ? processBasename(from: rawName) : rawName
+                }
+
+                if let objID = currentObjectID {
+                    let key = "\(objID)|\(pid)|\(currentClass)"
+                    if !seenObjectKeys.insert(key).inserted {
+                        continue
+                    }
+                }
+
+                if creatorByPid[pid]?.isEmpty ?? true, !creatorName.isEmpty {
+                    creatorByPid[pid] = creatorName
+                } else if creatorByPid[pid] == nil {
+                    creatorByPid[pid] = ""
+                }
+                classesByPid[pid, default: [:]][currentClass, default: 0] += 1
+            }
+        }
+
+        var result: [Int: GPUUserClientInfo] = [:]
+        for (pid, counts) in classesByPid {
+            result[pid] = GPUUserClientInfo(
+                pid: pid,
+                creatorName: creatorByPid[pid] ?? "",
+                clientClassCounts: counts
+            )
+        }
+        return result
+    }
+
+    public static func parsePSOutput(_ stdout: String) -> [ProcessSnapshotEntry] {
+        var entries: [ProcessSnapshotEntry] = []
+        for rawLine in stdout.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            guard let (fields, comm) = splitLeadingFields(trimmed, count: 5) else { continue }
+            guard let pid = Int(fields[0]), pid > 0,
+                  let ppid = Int(fields[1]), ppid >= 0 else {
+                continue
+            }
+            let cpuStr = fields[2].replacingOccurrences(of: ",", with: ".")
+            let memStr = fields[3].replacingOccurrences(of: ",", with: ".")
+            guard let cpu = Double(cpuStr), cpu.isFinite,
+                  let mem = Double(memStr), mem.isFinite else {
+                continue
+            }
+            entries.append(ProcessSnapshotEntry(
+                pid: pid,
+                ppid: ppid,
+                cpuPercent: cpu,
+                memPercent: mem,
+                etime: fields[4],
+                rawComm: comm
+            ))
+        }
+        return entries
+    }
+
+    public static func formatProcessesReport(
+        psResult: CommandResult,
+        gpuClients: [Int: GPUUserClientInfo],
+        maxTopCpu: Int = 25,
+        maxGuiProcesses: Int = 50
+    ) -> String {
+        let entries = parsePSOutput(psResult.stdout)
+        var byPid: [Int: ProcessSnapshotEntry] = [:]
+        for entry in entries where byPid[entry.pid] == nil {
+            byPid[entry.pid] = entry
+        }
+
+        var lines: [String] = []
+        lines.append("=== active GPU user clients from ioreg ===")
+        if gpuClients.isEmpty {
+            lines.append("(none detected)")
+        } else {
+            lines.append(
+                "\(padLeft("PID", to: 7))  \(padLeft("CLIENTS", to: 7))  \(padLeft("%CPU", to: 6))  \(padLeft("%MEM", to: 5))  \(padLeft("ETIME", to: 11))  \(padRight("COMM", to: 26))  CLASSES"
+            )
+            let sortedClients = gpuClients.values.sorted { a, b in
+                if a.totalClients != b.totalClients { return a.totalClients > b.totalClients }
+                return a.pid < b.pid
+            }
+            for client in sortedClients {
+                let psEntry = byPid[client.pid]
+                let commLabel: String
+                if let psEntry {
+                    commLabel = psEntry.basename
+                } else if !client.creatorName.isEmpty {
+                    commLabel = "\(client.creatorName) (exited)"
+                } else {
+                    commLabel = "<exited>"
+                }
+                let cpuLabel = psEntry.map { formatOneDecimal($0.cpuPercent) } ?? "-"
+                let memLabel = psEntry.map { formatOneDecimal($0.memPercent) } ?? "-"
+                let etimeLabel = psEntry?.etime ?? "-"
+                let classSummary = client.clientClassCounts.keys.sorted().map { cls in
+                    "\(cls)(\(client.clientClassCounts[cls] ?? 0))"
+                }.joined(separator: ", ")
+                lines.append(
+                    "\(padLeft(String(client.pid), to: 7))  \(padLeft(String(client.totalClients), to: 7))  \(padLeft(cpuLabel, to: 6))  \(padLeft(memLabel, to: 5))  \(padLeft(etimeLabel, to: 11))  \(padRight(commLabel, to: 26))  \(classSummary)"
+                )
+            }
+        }
+
+        func isCore(_ entry: ProcessSnapshotEntry) -> Bool {
+            let baseLower = entry.basename.lowercased()
+            let rawLower = entry.rawComm.lowercased()
+            return baseLower.contains("windowserver")
+                || baseLower.contains("native-translate")
+                || baseLower.contains("garnet")
+                || baseLower.contains("loginwindow")
+                || rawLower.contains("native-translate")
+                || rawLower.contains("garnet")
+        }
+
+        func isGui(_ entry: ProcessSnapshotEntry) -> Bool {
+            entry.rawComm.contains(".app/Contents/MacOS/")
+                || entry.rawComm.contains(".appex/Contents/MacOS/")
+        }
+
+        let topCpuPids = Set(
+            entries
+                .filter { $0.cpuPercent > 0.0 }
+                .sorted { a, b in
+                    if abs(a.cpuPercent - b.cpuPercent) > 0.001 { return a.cpuPercent > b.cpuPercent }
+                    if abs(a.memPercent - b.memPercent) > 0.001 { return a.memPercent > b.memPercent }
+                    return a.pid < b.pid
+                }
+                .prefix(max(0, maxTopCpu))
+                .map(\.pid)
+        )
+
+        let selectedGuiPids = Set(
+            entries
+                .filter { isGui($0) }
+                .sorted { a, b in
+                    let aGpu = gpuClients[a.pid] != nil ? 0 : 1
+                    let bGpu = gpuClients[b.pid] != nil ? 0 : 1
+                    if aGpu != bGpu { return aGpu < bGpu }
+                    if abs(a.cpuPercent - b.cpuPercent) > 0.001 { return a.cpuPercent > b.cpuPercent }
+                    if abs(a.memPercent - b.memPercent) > 0.001 { return a.memPercent > b.memPercent }
+                    return a.pid < b.pid
+                }
+                .prefix(max(0, maxGuiProcesses))
+                .map(\.pid)
+        )
+
+        var seenPids = Set<Int>()
+        let selectedEntries = entries.filter { entry in
+            guard seenPids.insert(entry.pid).inserted else { return false }
+            return isCore(entry)
+                || gpuClients[entry.pid] != nil
+                || topCpuPids.contains(entry.pid)
+                || selectedGuiPids.contains(entry.pid)
+        }.sorted { a, b in
+            if abs(a.cpuPercent - b.cpuPercent) > 0.001 { return a.cpuPercent > b.cpuPercent }
+            let aPri = (gpuClients[a.pid] != nil || isCore(a)) ? 0 : 1
+            let bPri = (gpuClients[b.pid] != nil || isCore(b)) ? 0 : 1
+            if aPri != bPri { return aPri < bPri }
+            if abs(a.memPercent - b.memPercent) > 0.001 { return a.memPercent > b.memPercent }
+            return a.pid < b.pid
+        }
+
+        lines.append("")
+        lines.append("=== processes (core + GPU clients + top CPU + active GUI; exit=\(psResult.exitCode)) ===")
+        if selectedEntries.isEmpty {
+            lines.append("(no matching processes)")
+        } else {
+            lines.append(
+                "\(padLeft("PID", to: 7))  \(padLeft("PPID", to: 7))  \(padLeft("%CPU", to: 6))  \(padLeft("%MEM", to: 5))  \(padLeft("ETIME", to: 11))  \(padRight("ROLES", to: 24))  COMM"
+            )
+            for entry in selectedEntries {
+                var roles: [String] = []
+                if isCore(entry) { roles.append("core") }
+                if gpuClients[entry.pid] != nil { roles.append("gpu-client") }
+                if topCpuPids.contains(entry.pid) { roles.append("top-cpu") }
+                if isGui(entry) { roles.append("gui") }
+                lines.append(
+                    "\(padLeft(String(entry.pid), to: 7))  \(padLeft(String(entry.ppid), to: 7))  \(padLeft(formatOneDecimal(entry.cpuPercent), to: 6))  \(padLeft(formatOneDecimal(entry.memPercent), to: 5))  \(padLeft(entry.etime, to: 11))  \(padRight(roles.joined(separator: ","), to: 24))  \(entry.basename)"
+                )
+            }
+        }
+
+        var out = lines.joined(separator: "\n") + "\n"
+        if !psResult.stderr.isEmpty {
+            out += "--- stderr ---\n\(psResult.stderr)"
+        }
+        return out
+    }
+
+    private static func splitLeadingFields(_ line: String, count: Int) -> (fields: [String], remainder: String)? {
+        var fields: [String] = []
+        fields.reserveCapacity(count)
+        var idx = line.startIndex
+        let end = line.endIndex
+        for _ in 0..<count {
+            while idx < end && line[idx].isWhitespace {
+                idx = line.index(after: idx)
+            }
+            guard idx < end else { return nil }
+            let start = idx
+            while idx < end && !line[idx].isWhitespace {
+                idx = line.index(after: idx)
+            }
+            fields.append(String(line[start..<idx]))
+        }
+        while idx < end && line[idx].isWhitespace {
+            idx = line.index(after: idx)
+        }
+        let remainder = String(line[idx..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remainder.isEmpty else { return nil }
+        return (fields, remainder)
+    }
+
+    private static func formatOneDecimal(_ value: Double) -> String {
+        String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
+
+    private static func padLeft(_ text: String, to width: Int) -> String {
+        text.count >= width ? text : String(repeating: " ", count: width - text.count) + text
+    }
+
+    private static func padRight(_ text: String, to width: Int) -> String {
+        text.count >= width ? text : text + String(repeating: " ", count: width - text.count)
+    }
+
     private static func intValue(from line: String) -> Int? {
         guard let eq = line.range(of: "=") else { return nil }
         return Int(line[eq.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1339,6 +1604,50 @@ public enum DiagnosticsManager {
             rhs = String(rhs.dropFirst().dropLast())
         }
         return rhs
+    }
+}
+
+public struct GPUUserClientInfo: Equatable, Sendable {
+    public let pid: Int
+    public let creatorName: String
+    public let clientClassCounts: [String: Int]
+
+    public var totalClients: Int {
+        clientClassCounts.values.reduce(0, +)
+    }
+
+    public init(pid: Int, creatorName: String, clientClassCounts: [String: Int]) {
+        self.pid = pid
+        self.creatorName = creatorName
+        self.clientClassCounts = clientClassCounts
+    }
+}
+
+public struct ProcessSnapshotEntry: Equatable, Sendable {
+    public let pid: Int
+    public let ppid: Int
+    public let cpuPercent: Double
+    public let memPercent: Double
+    public let etime: String
+    public let rawComm: String
+    public let basename: String
+
+    public init(
+        pid: Int,
+        ppid: Int,
+        cpuPercent: Double,
+        memPercent: Double,
+        etime: String,
+        rawComm: String,
+        basename: String? = nil
+    ) {
+        self.pid = pid
+        self.ppid = ppid
+        self.cpuPercent = cpuPercent
+        self.memPercent = memPercent
+        self.etime = etime
+        self.rawComm = rawComm
+        self.basename = basename ?? DiagnosticsManager.processBasename(from: rawComm)
     }
 }
 

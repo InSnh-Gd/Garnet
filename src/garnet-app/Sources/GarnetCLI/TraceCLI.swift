@@ -1,5 +1,8 @@
 import Foundation
 import IOKit
+#if canImport(GarnetCore)
+import GarnetCore
+#endif
 
 enum TraceCLI {
     static let grntUserClientType: UInt32 = 0x4752_4E54 // 'GRNT'
@@ -10,11 +13,11 @@ enum TraceCLI {
     static let selTraceRead: UInt32 = 58
     static let traceOpEnable: UInt32 = 1
     static let traceOpDisable: UInt32 = 2
-    static let defaultTscHz: UInt64 = 100_000_000
+    static let defaultTscHz: UInt64 = GarnetTracePerfetto.defaultTscHz
     static let traceCtrlInSize = 8
     static let traceCtrlOutSize = 40
     static let traceReadOutSize = 4096
-    static let traceRecordSize = 64
+    static let traceRecordSize = GarnetTracePerfetto.traceRecordSize
     static let traceReadMaxRecs = 63
 
     struct TraceCtrlOut {
@@ -24,20 +27,6 @@ enum TraceCLI {
         var tscHz: UInt64 = 0
         var anchorGpuTsc: UInt64 = 0
         var anchorHostNs: UInt64 = 0
-    }
-
-    struct TraceRecord {
-        var gpuTscTicks: UInt64 = 0
-        var hostAbsNs: UInt64 = 0
-        var seqno: UInt64 = 0
-        var arg0: UInt64 = 0
-        var arg1: UInt64 = 0
-        var eventType: UInt32 = 0
-        var engineId: UInt32 = 0
-        var sessionId: UInt32 = 0
-        var pid: UInt32 = 0
-        var flags: UInt32 = 0
-        var reserved: UInt32 = 0
     }
 
     static func run(args: [String]) -> Int32 {
@@ -129,8 +118,11 @@ enum TraceCLI {
         }
 
         let tscHz = (ctrlOut.tscHz != 0) ? ctrlOut.tscHz : defaultTscHz
+        let runner = ProcessCommandRunner()
+        var session = GarnetTracePerfettoSession(
+            initialProcessNames: GarnetTracePerfetto.collectProcessNameMap(runner: runner)
+        )
         var pftrace = Data()
-        var emittedTracks = Set<UInt64>()
         let deadline = Date().addingTimeInterval(durationSec)
         var readBuf = [UInt8](repeating: 0, count: traceReadOutSize)
         var totalRecords: UInt64 = 0
@@ -142,29 +134,33 @@ enum TraceCLI {
                 IOConnectCallStructMethod(conn, selTraceRead, nil, 0, raw.baseAddress, &readSize)
             }
             guard rdRc == KERN_SUCCESS, readSize >= traceRecordSize else { return 0 }
-            let count = loadLE32(readBuf, offset: 0)
-            let dropped = loadLE64(readBuf, offset: 8)
-            let ancGpu = loadLE64(readBuf, offset: 16)
-            let ancHost = loadLE64(readBuf, offset: 24)
+            let count = GarnetTracePerfetto.loadLE32(readBuf, offset: 0)
+            let dropped = GarnetTracePerfetto.loadLE64(readBuf, offset: 8)
+            let ancGpu = GarnetTracePerfetto.loadLE64(readBuf, offset: 16)
+            let ancHost = GarnetTracePerfetto.loadLE64(readBuf, offset: 24)
             let hadNewDrops = dropped > lastDropped
             lastDropped = dropped
             let maxAvail = max(0, (readSize - traceRecordSize) / traceRecordSize)
             let n = min(Int(count), min(traceReadMaxRecs, maxAvail))
             for idx in 0..<n {
                 let off = traceRecordSize + idx * traceRecordSize
-                let rec = decodeTraceRecord(readBuf, offset: off)
-                let tsNs = calibrateNs(
+                guard let rec = GarnetTracePerfetto.decodeTraceRecord(readBuf, offset: off) else {
+                    continue
+                }
+                let tsNs = GarnetTracePerfetto.calibrateNs(
                     gpuTicks: rec.gpuTscTicks,
                     hostNs: rec.hostAbsNs,
                     ancGpu: ancGpu,
                     ancHost: ancHost,
                     tscHz: tscHz
                 )
-                let uuid = trackUuid(forEventType: rec.eventType, engineId: rec.engineId)
-                if emittedTracks.insert(uuid).inserted {
-                    appendTrackDescriptor(&pftrace, uuid: uuid, label: trackLabel(forEventType: rec.eventType, engineId: rec.engineId))
-                }
-                appendPerfettoPacket(&pftrace, tsNs: tsNs, trackUuid: uuid, rec: rec, dropped: hadNewDrops && idx == 0)
+                session.emit(
+                    record: rec,
+                    tsNs: tsNs,
+                    dropped: hadNewDrops && idx == 0,
+                    into: &pftrace,
+                    runner: runner
+                )
                 totalRecords += 1
             }
             return n
@@ -186,6 +182,15 @@ enum TraceCLI {
         do {
             try pftrace.write(to: URL(fileURLWithPath: outPath))
             print("Wrote \(totalRecords) GPU trace events (dropped: \(lastDropped)) to \(outPath)")
+            if !session.emittedProcessPids.isEmpty {
+                let pidSummary = session.emittedProcessPids.sorted().map { pid -> String in
+                    if let name = session.processNames[pid], !name.isEmpty {
+                        return "\(pid) (\(name))"
+                    }
+                    return "\(pid)"
+                }.joined(separator: ", ")
+                print("Observed GPU client PIDs: \(pidSummary)")
+            }
             return 0
         } catch {
             fputs("garnetctl trace: failed to write output file: \(error.localizedDescription)\n", stderr)
@@ -198,34 +203,6 @@ enum TraceCLI {
         buf[offset + 1] = UInt8(truncatingIfNeeded: value >> 8)
         buf[offset + 2] = UInt8(truncatingIfNeeded: value >> 16)
         buf[offset + 3] = UInt8(truncatingIfNeeded: value >> 24)
-    }
-
-    private static func loadLE32(_ buf: [UInt8], offset: Int) -> UInt32 {
-        buf.withUnsafeBytes {
-            UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
-        }
-    }
-
-    private static func loadLE64(_ buf: [UInt8], offset: Int) -> UInt64 {
-        buf.withUnsafeBytes {
-            UInt64(littleEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
-        }
-    }
-
-    private static func decodeTraceRecord(_ buf: [UInt8], offset: Int) -> TraceRecord {
-        TraceRecord(
-            gpuTscTicks: loadLE64(buf, offset: offset + 0),
-            hostAbsNs:   loadLE64(buf, offset: offset + 8),
-            seqno:       loadLE64(buf, offset: offset + 16),
-            arg0:        loadLE64(buf, offset: offset + 24),
-            arg1:        loadLE64(buf, offset: offset + 32),
-            eventType:   loadLE32(buf, offset: offset + 40),
-            engineId:    loadLE32(buf, offset: offset + 44),
-            sessionId:   loadLE32(buf, offset: offset + 48),
-            pid:         loadLE32(buf, offset: offset + 52),
-            flags:       loadLE32(buf, offset: offset + 56),
-            reserved:    loadLE32(buf, offset: offset + 60)
-        )
     }
 
     private static func callTraceCtrl(conn: io_connect_t, op: UInt32, flags: UInt32 = 0) -> (kern_return_t, TraceCtrlOut) {
@@ -247,142 +224,13 @@ enum TraceCLI {
             return (rc == KERN_SUCCESS ? KERN_FAILURE : rc, TraceCtrlOut())
         }
         let parsed = TraceCtrlOut(
-            enabled:      loadLE32(outBuf, offset: 0),
-            ringEntries:  loadLE32(outBuf, offset: 4),
-            droppedCount: loadLE64(outBuf, offset: 8),
-            tscHz:        loadLE64(outBuf, offset: 16),
-            anchorGpuTsc: loadLE64(outBuf, offset: 24),
-            anchorHostNs: loadLE64(outBuf, offset: 32)
+            enabled:      GarnetTracePerfetto.loadLE32(outBuf, offset: 0),
+            ringEntries:  GarnetTracePerfetto.loadLE32(outBuf, offset: 4),
+            droppedCount: GarnetTracePerfetto.loadLE64(outBuf, offset: 8),
+            tscHz:        GarnetTracePerfetto.loadLE64(outBuf, offset: 16),
+            anchorGpuTsc: GarnetTracePerfetto.loadLE64(outBuf, offset: 24),
+            anchorHostNs: GarnetTracePerfetto.loadLE64(outBuf, offset: 32)
         )
         return (KERN_SUCCESS, parsed)
-    }
-
-    private static func scaleTicksToNs(_ deltaTicks: UInt64, tscHz: UInt64) -> UInt64 {
-        guard tscHz != 0 else { return 0 }
-        if tscHz == defaultTscHz {
-            let maxTicks = UInt64.max / 10
-            return deltaTicks <= maxTicks ? (deltaTicks * 10) : UInt64.max
-        }
-        let nsPerSec: UInt64 = 1_000_000_000
-        let mulLimit = UInt64.max / nsPerSec
-        let wholeSec = deltaTicks / tscHz
-        if wholeSec > mulLimit { return UInt64.max }
-        let wholeNs = wholeSec * nsPerSec
-        var rem = deltaTicks % tscHz
-        var hz = tscHz
-        while rem > mulLimit && hz > 1 {
-            rem >>= 1
-            hz >>= 1
-        }
-        let fracNs = hz > 0 ? ((rem * nsPerSec) / hz) : 0
-        return wholeNs <= (UInt64.max - fracNs) ? (wholeNs + fracNs) : UInt64.max
-    }
-
-    private static func calibrateNs(gpuTicks: UInt64, hostNs: UInt64,
-                                    ancGpu: UInt64, ancHost: UInt64, tscHz: UInt64) -> UInt64 {
-        guard gpuTicks != 0, ancGpu != 0, tscHz != 0 else { return hostNs }
-        if gpuTicks >= ancGpu {
-            let deltaNs = scaleTicksToNs(gpuTicks - ancGpu, tscHz: tscHz)
-            return ancHost <= (UInt64.max - deltaNs) ? (ancHost + deltaNs) : UInt64.max
-        }
-        let deltaNs = scaleTicksToNs(ancGpu - gpuTicks, tscHz: tscHz)
-        return ancHost > deltaNs ? (ancHost - deltaNs) : 0
-    }
-
-    private static func writeVarint(_ out: inout Data, _ v: UInt64) {
-        var val = v
-        while val >= 0x80 {
-            out.append(UInt8((val & 0x7F) | 0x80))
-            val >>= 7
-        }
-        out.append(UInt8(val))
-    }
-
-    private static func writeBytesField(_ out: inout Data, field: UInt64, bytes: Data) {
-        writeVarint(&out, (field << 3) | 2)
-        writeVarint(&out, UInt64(bytes.count))
-        out.append(bytes)
-    }
-
-    private static func trackUuid(forEventType ev: UInt32, engineId: UInt32) -> UInt64 {
-        switch ev {
-        case 1, 2:   return 0x1000 | UInt64(engineId & 0xFF) // GFX
-        case 3, 4:   return 0x2000 | UInt64(engineId & 0xFF) // KCQ
-        case 5, 6:   return 0x3000 | UInt64(engineId & 0xFF) // SDMA
-        case 7, 8:   return 0x4000 | UInt64(engineId & 0xFF) // VCN
-        case 9, 10:  return 0x5000 | UInt64(engineId & 0xFF) // Display OTG
-        case 11, 12: return 0x6000                           // Power / GFXOFF / DPM
-        default:     return 0x7000 | UInt64(engineId & 0xFF)
-        }
-    }
-
-    private static func trackLabel(forEventType ev: UInt32, engineId: UInt32) -> String {
-        switch ev {
-        case 1, 2:   return "GPU GFX\(engineId)"
-        case 3, 4:   return "GPU KCQ\(engineId)"
-        case 5, 6:   return "GPU SDMA\(engineId)"
-        case 7, 8:   return "GPU VCN\(engineId)"
-        case 9, 10:  return "Display OTG\(engineId)"
-        case 11, 12: return "Power GFXOFF/DPM"
-        default:     return "GPU Event Track \(engineId)"
-        }
-    }
-
-    private static func eventName(forType ev: UInt32) -> String {
-        switch ev {
-        case 0:  return "CLOCK_SYNC"
-        case 1:  return "GFX_SUBMIT"
-        case 2:  return "GFX_RETIRE"
-        case 3:  return "KCQ_SUBMIT"
-        case 4:  return "KCQ_RETIRE"
-        case 5:  return "SDMA_SUBMIT"
-        case 6:  return "SDMA_RETIRE"
-        case 7:  return "VCN_SUBMIT"
-        case 8:  return "VCN_RETIRE"
-        case 9:  return "OTG_VBLANK"
-        case 10: return "OTG_FLIP"
-        case 11: return "GFXOFF"
-        case 12: return "DPM"
-        default: return "GPU_EV_\(ev)"
-        }
-    }
-
-    private static func appendTrackDescriptor(_ out: inout Data, uuid: UInt64, label: String) {
-        var td = Data()
-        writeVarint(&td, (1 << 3) | 0); writeVarint(&td, uuid) // TrackDescriptor.uuid
-        writeBytesField(&td, field: 2, bytes: Data(label.utf8)) // TrackDescriptor.name
-        var pkt = Data()
-        writeBytesField(&pkt, field: 60, bytes: td) // TracePacket.track_descriptor
-        writeBytesField(&out, field: 1, bytes: pkt)
-    }
-
-    private static func appendDebugAnnotationUInt(_ ev: inout Data, name: String, value: UInt64) {
-        var da = Data()
-        writeBytesField(&da, field: 10, bytes: Data(name.utf8)) // DebugAnnotation.name
-        writeVarint(&da, (3 << 3) | 0); writeVarint(&da, value) // DebugAnnotation.uint_value
-        writeBytesField(&ev, field: 4, bytes: da)               // TrackEvent.debug_annotations
-    }
-
-    private static func appendPerfettoPacket(_ out: inout Data, tsNs: UInt64,
-                                             trackUuid: UInt64, rec: TraceRecord, dropped: Bool) {
-        var ev = Data()
-        writeVarint(&ev, (9 << 3) | 0); writeVarint(&ev, 3) // TYPE_INSTANT
-        writeVarint(&ev, (11 << 3) | 0); writeVarint(&ev, trackUuid)
-        let name = eventName(forType: rec.eventType)
-        writeBytesField(&ev, field: 23, bytes: Data(name.utf8))
-        appendDebugAnnotationUInt(&ev, name: "seqno", value: rec.seqno)
-        appendDebugAnnotationUInt(&ev, name: "session_id", value: UInt64(rec.sessionId))
-        appendDebugAnnotationUInt(&ev, name: "pid", value: UInt64(rec.pid))
-        appendDebugAnnotationUInt(&ev, name: "arg0", value: rec.arg0)
-        appendDebugAnnotationUInt(&ev, name: "arg1", value: rec.arg1)
-
-        var pkt = Data()
-        writeVarint(&pkt, (8 << 3) | 0); writeVarint(&pkt, tsNs)
-        writeVarint(&pkt, (10 << 3) | 0); writeVarint(&pkt, 1)
-        writeBytesField(&pkt, field: 11, bytes: ev)
-        if dropped {
-            writeVarint(&pkt, (42 << 3) | 0); writeVarint(&pkt, 1)
-        }
-        writeBytesField(&out, field: 1, bytes: pkt)
     }
 }

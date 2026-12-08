@@ -1250,9 +1250,9 @@ final class GarnetAppModel: ObservableObject {
             experimentalDualDisplayEnabled = res.enabled
             dualDisplayToggleResult = res
             ocReport = res.report
-            appendLog("Dual Display (DP + HDMI) \(res.enabled ? "enabled" : "disabled") in \(res.configPath) (reboot required)")
+            appendLog("Dual Display (DP / HDMI) \(res.enabled ? "enabled" : "disabled") in \(res.configPath) (reboot required)")
         } catch {
-            dualDisplayToggleError = "Failed to update experimental dual-display setting: \(error)"
+            dualDisplayToggleError = "Failed to update dual-display setting: \(error)"
             appendLog("ERROR [Dual Display]: \(error)")
         }
     }

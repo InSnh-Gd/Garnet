@@ -279,7 +279,7 @@ struct OpenCoreAssistantView: View {
                     }
                 }
 
-                Section("Automatic Dual Display (DP + HDMI)") {
+                Section("Automatic Dual Display (DP / HDMI)") {
                     Toggle(isOn: Binding(
                         get: { model.experimentalDualDisplayEnabled },
                         set: { newValue in
@@ -288,7 +288,7 @@ struct OpenCoreAssistantView: View {
                     )) {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Text("Automatic DP + HDMI Dual Display")
+                                Text("Automatic Dual Display (DP / HDMI)")
                                 Text("Default ON")
                                     .font(.caption2.weight(.semibold))
                                     .padding(.horizontal, 6)

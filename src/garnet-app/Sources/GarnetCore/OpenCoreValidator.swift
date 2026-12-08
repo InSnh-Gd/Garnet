@@ -574,7 +574,7 @@ public enum OpenCoreValidator {
         )
     }
 
-    // MARK: - Automatic Dual Display (DP + HDMI)
+    // MARK: - Automatic Dual Display (DP / HDMI)
 
     public static let dualDisplayBootArgPrefix = "garnet-dual-display="
     public static let dualDisplayEnabledToken = "garnet-dual-display=1"
@@ -627,7 +627,7 @@ public enum OpenCoreValidator {
         return (kept.joined(separator: " "), removedLegacy)
     }
 
-    /// One-click toggle for automatic DP + HDMI dual display (default ON in Garnet.kext).
+    /// One-click toggle for automatic DP / HDMI dual display (default ON in Garnet.kext).
     /// Backs up config.plist, strips redundant `garnet-dual-display=1` and legacy manual
     /// dual-display boot-args when enabled, writes `garnet-dual-display=0` when disabled,
     /// ensures NVRAM.Delete clears `boot-args`, and preserves all other settings.
@@ -1160,7 +1160,7 @@ public enum OpenCoreValidator {
             ("garnet-jpeg", "VCN/JPEG 5.0 hardware decode"),
             ("garnet-mst", "DisplayPort 1.4/2.1 MST topology and VCPI allocation"),
             ("garnet-dmcub-fw", "DAL DMCUB display power firmware handoff"),
-            ("garnet-dual-display", "automatic DP + HDMI simultaneous dual display"),
+            ("garnet-dual-display", "automatic DP / HDMI simultaneous dual display"),
             ("garnet-mes-umq", "MES 12.1 user-mode graphics queue (UMQ)")
         ] {
             let lastTok = argTokens.last(where: { $0.hasPrefix("\(key)=") })
@@ -2541,7 +2541,7 @@ public enum OpenCoreValidator {
           - garnet-vrr=0          Disables default-ON DCN 4.0.1 Variable Refresh Rate / FreeSync.
           - garnet-mst=0          Disables default-ON DisplayPort 1.4/2.1 MST topology and VCPI allocation.
           - garnet-hdmi-frl=1 / =0 Opt-in HDMI 2.1 Fixed Rate Link modeset (default OFF; =0 disables).
-          - garnet-dual-display=0 Disables default-ON automatic DP + HDMI simultaneous dual display (single-monitor DP retains full DET0/UCLK power savings when no secondary monitor is attached).
+          - garnet-dual-display=0 Disables default-ON automatic DP / HDMI simultaneous dual display (single-monitor DP retains full DET0/UCLK power savings when no secondary monitor is attached).
           - garnet-dmubcmd=0      Disables DMUB display command submission independently (overrides default-ON garnet-dual-display).
         """
     }
