@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "mock_vk_device.h"
+#include "core/gm_command_sched.h"
 #include "core/gm_managed_lifecycle.h"
 
 static int g_sync_copy_calls = 0;
@@ -1281,6 +1282,118 @@ static void test_managed_and_host_cached_fullbar_oom_fallback(void) {
     mock_vk_destroy(&mv);
 }
 
+typedef struct {
+    gm_managed_mgr_t *mgr;
+    gm_memory_pool_t *pool;
+    uint64_t          now_ns;
+    int               vram_oom_calls;
+} test_vram_oom_ctx_t;
+
+static bool test_vram_oom_flush_cb(void *ctx, uint32_t mem_type, bool is_device_local) {
+    (void)mem_type;
+    test_vram_oom_ctx_t *c = (test_vram_oom_ctx_t *)ctx;
+    if (!c || !is_device_local) return false;
+    c->vram_oom_calls++;
+    uint64_t done = atomic_load_explicit(&c->pool->completed_serial, memory_order_acquire);
+    uint32_t dem = gm_managed_sweep_demote(c->mgr, done, c->now_ns, true, mock_sync_copy, NULL);
+    if (dem > 0u) {
+        gm_memory_pool_reap(c->pool, done, c->now_ns + GM_POOL_IDLE_RELEASE_NS + 1ull);
+    }
+    return dem > 0u;
+}
+
+static void test_v026_managed_6site_bda_stage_narrowing_and_vram_oom(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+    gm_managed_mgr_t mgr;
+    const uint64_t ws8  = 8ull << 30;
+    const uint64_t ws16 = 16ull << 30;
+    gm_managed_mgr_init(&mgr, &dev, &pool, ws8);
+
+    /* Exact 8 GiB & 16 GiB usable VRAM and 85% / 70% hysteresis watermark verification. */
+    assert(gm_managed_usable_vram(ws8) == (6ull << 30));
+    assert(gm_managed_high_watermark(ws8) == (((6ull << 30) / 100ull) * 85ull + (((6ull << 30) % 100ull) * 85ull) / 100ull));
+    assert(gm_managed_low_watermark(ws8) == (((6ull << 30) / 100ull) * 70ull + (((6ull << 30) % 100ull) * 70ull) / 100ull));
+    assert(gm_managed_usable_vram(ws16) == (12ull << 30));
+    assert(gm_managed_high_watermark(ws16) > gm_managed_low_watermark(ws16));
+    assert(gm_managed_low_watermark(ws16) > gm_managed_high_watermark(ws8));
+
+    /* All 6 external persistent BDA capture sites pin bda_pinned and block demotion. */
+    const gm_bda_pin_site_t sites[6] = {
+        GM_BDA_PIN_GPU_ADDRESS,
+        GM_BDA_PIN_ARG_ENCODER,
+        GM_BDA_PIN_MTL4_TENSOR,
+        GM_BDA_PIN_ICB_REF,
+        GM_BDA_PIN_RT_AS_SBT,
+        GM_BDA_PIN_TEXEL_BUFFER,
+    };
+    gm_managed_buf_t bufs[6];
+    for (int i = 0; i < 6; ++i) {
+        assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &bufs[i]) == VK_SUCCESS);
+        VkDeviceAddress va = gm_managed_pin_bda(&mgr, &bufs[i], sites[i]);
+        assert(va != 0ull && atomic_load(&bufs[i].bda_pinned));
+        assert(gm_managed_demote_to_gtt(&mgr, &bufs[i], 0ull, mv.mock_clock_ns, mock_sync_copy, NULL) ==
+               VK_ERROR_NOT_PERMITTED_KHR);
+        gm_managed_buf_destroy(&mgr, &bufs[i], 0ull);
+    }
+
+    /* GFX12 barrier dstStage narrowing vs fail-closed global fallback. */
+    const VkPipelineStageFlags gfxRender =
+        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    assert(gm_managed_upload_dst_stage(false, gfxRender, false) == gfxRender);
+    assert((gm_managed_upload_dst_stage(false, gfxRender, false) &
+            (VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)) == 0u);
+    assert(gm_managed_upload_dst_stage(false, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, false) ==
+           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    assert(gm_managed_upload_dst_stage(false, VK_PIPELINE_STAGE_TRANSFER_BIT, false) ==
+           VK_PIPELINE_STAGE_TRANSFER_BIT);
+    assert(gm_managed_upload_dst_stage(false, gfxRender, true) == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    assert(gm_managed_upload_dst_stage(false, 0u, false) == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    assert(gm_managed_upload_dst_stage(true, gfxRender, false) ==
+           (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT));
+
+    /* DEVICE_LOCAL hard OOM invokes oom_flush_fn -> emergency 250ms Pass-2 demotion -> retry succeeds. */
+    gm_managed_buf_t b_idle;
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b_idle) == VK_SUCCESS);
+    assert(gm_managed_promote_vram(&mgr, &b_idle, mv.mock_clock_ns) == VK_SUCCESS);
+    garnet_managed_range_t drained_idle[4];
+    (void)gm_managed_drain_buf_dirty(&mgr, &b_idle, drained_idle, 4u);
+    b_idle.vram_dirty_for_host = true;
+    mv.mock_clock_ns += UINT64_C(300000000); /* 300 ms >= 250 ms OOM threshold */
+
+    test_vram_oom_ctx_t oom_ctx = { .mgr = &mgr, .pool = &pool, .now_ns = mv.mock_clock_ns, .vram_oom_calls = 0 };
+    gm_memory_pool_set_oom_flush(&pool, test_vram_oom_flush_cb, &oom_ctx);
+    g_sync_copy_calls = 0;
+    mv.inject_oom_countdown = 1; /* Fail first DEVICE_LOCAL alloc once, recover after demotion flush. */
+    gm_mem_alloc_t recovered;
+    assert(gm_memory_pool_alloc(&pool, (uint32_t)mgr.vram_primary_mt, 256ull << 10, 256ull,
+                                false, false, false, &recovered) == VK_SUCCESS);
+    assert(oom_ctx.vram_oom_calls == 1 && g_sync_copy_calls == 1 && !b_idle.managed_dual);
+    gm_memory_pool_set_oom_flush(&pool, NULL, NULL);
+    gm_memory_pool_free(&pool, &recovered, 0ull);
+    gm_managed_buf_destroy(&mgr, &b_idle, 0ull);
+
+    gm_managed_mgr_destroy(&mgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_promotion_bda_and_hysteresis();
@@ -1294,6 +1407,7 @@ int main(void) {
     test_heap_reuse_highwater_and_alias_gate();
     test_heap_subresource_and_placement_validation();
     test_managed_and_host_cached_fullbar_oom_fallback();
+    test_v026_managed_6site_bda_stage_narrowing_and_vram_oom();
     puts("PASS test-core-memory-managed");
     return 0;
 }

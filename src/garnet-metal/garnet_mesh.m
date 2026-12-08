@@ -1626,13 +1626,18 @@ static BOOL rdna4_mesh_update_emul_descriptors(VkDescriptorSet ds, uint32_t emul
     RDNA4MeshEncoderState *ms = [self rdna4MeshState];
     RDNA4StageState *s = isMesh ? &ms->meshState : &ms->objState;
     RDNA4Buffer *rb = (RDNA4Buffer *)buf;
+    if (rb) {
+        [rb rdna4NotePreEncodeWrite:YES optimalTex:NO];
+        [_cb rdna4TouchManaged:rb];
+        gm_cb_note_managed_consumer_stages(&_cb->_core, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+    }
     s->buf[i].b = rb;
     s->buf[i].buf = rb ? [rb vkBuffer] : VK_NULL_HANDLE;
     s->buf[i].vkBuf = rb ? [rb vkBuffer] : VK_NULL_HANDLE;
     s->buf[i].off = (uint64_t)off;
     s->buf[i].len = rb ? (uint64_t)rb->_len : 0ull;
     s->buf[i].va = rb ? [rb rdna4InternalGpuAddress] : 0ull;
-    s->buf[i].gen = 0u;
+    s->buf[i].gen = rb ? [rb rdna4BackingGen] : 0u;
     s->buf[i].ro = rb ? [rb rdna4HostReadOnly] : NO;
     if (rb) {
         s->bufMask |= (1u << i);

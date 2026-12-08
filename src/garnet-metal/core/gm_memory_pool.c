@@ -961,7 +961,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
         gm_mutex_unlock(&p->pool_mu);
         gm_vk_destroy_list_run(p->vkd, &oom_dl);
         gm_retire_cb_list_run(&oom_cbs);
-        if (!is_dev_local && can_run_cbs && p->oom_flush_fn) {
+        if (can_run_cbs && p->oom_flush_fn) {
             if (p->oom_flush_fn(p->oom_flush_ctx, mem_type, is_dev_local))
                 freed_ready = true;
         }
@@ -993,7 +993,7 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                     gm_mutex_unlock(&p->pool_mu);
                     gm_vk_destroy_list_run(p->vkd, &oom_dl);
                     gm_retire_cb_list_run(&oom_cbs);
-                    if (!is_dev_local && p->oom_flush_fn) {
+                    if (p->oom_flush_fn) {
                         if (p->oom_flush_fn(p->oom_flush_ctx, mem_type, is_dev_local))
                             freed_idle = true;
                     }

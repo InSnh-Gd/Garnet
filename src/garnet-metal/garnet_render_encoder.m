@@ -2691,7 +2691,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         return NO;
     }
     RDNA4Buffer *tfBuf = [_tessFactorBuf isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)_tessFactorBuf : nil;
-    uint64_t tfVa = tfBuf ? [tfBuf gpuAddress] : 0ull;
+    uint64_t tfVa = tfBuf ? [tfBuf rdna4InternalGpuAddress] : 0ull;
     if (!tfBuf || [tfBuf device] != _dev || (_tessFactorOff & 3u) || (_tessFactorStride & 3u) ||
         _tessFactorOff > tfBuf->_len || !tfVa || _tessFactorOff > UINT64_MAX - tfVa) {
         [_cb rdna4Fail:@"tessellation factor buffer, offset, or instance stride is invalid"];
@@ -2707,7 +2707,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     uint64_t pIdxVa = 0ull;
     if (patchBuf) {
         pIdxBuf = [patchBuf isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)patchBuf : nil;
-        pIdxVa = pIdxBuf ? [pIdxBuf gpuAddress] : 0ull;
+        pIdxVa = pIdxBuf ? [pIdxBuf rdna4InternalGpuAddress] : 0ull;
         if (!pIdxBuf || [pIdxBuf device] != _dev || (patchOff & 3u) ||
             patchOff > pIdxBuf->_len || !pIdxVa || patchOff > UINT64_MAX - pIdxVa) {
             [_cb rdna4Fail:@"tessellation patch index buffer or offset is invalid"];
@@ -2723,7 +2723,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         }
         NSUInteger align = (cfg->cp_idx_type == RDNA4_TESS_CPIDX_U32) ? 4u : 2u;
         cpIdxBuf = [cpBuf isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)cpBuf : nil;
-        cpIdxVa = cpIdxBuf ? [cpIdxBuf gpuAddress] : 0ull;
+        cpIdxVa = cpIdxBuf ? [cpIdxBuf rdna4InternalGpuAddress] : 0ull;
         if (!cpIdxBuf || [cpIdxBuf device] != _dev || (cpOff & (align - 1u)) ||
             cpOff > cpIdxBuf->_len || !cpIdxVa || cpOff > UINT64_MAX - cpIdxVa) {
             [_cb rdna4Fail:@"control point index buffer, alignment, or offset is invalid"];
@@ -2758,7 +2758,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             [_cb rdna4Fail:[NSString stringWithFormat:@"tessellation vertex buffer %u missing or out of range", in->buf_idx]];
             return NO;
         }
-        uint64_t va = [vb gpuAddress];
+        uint64_t va = [vb rdna4InternalGpuAddress];
         if (!va || vo > UINT64_MAX - va) {
             [_cb rdna4Fail:[NSString stringWithFormat:@"tessellation vertex buffer %u has invalid GPU address", in->buf_idx]];
             return NO;

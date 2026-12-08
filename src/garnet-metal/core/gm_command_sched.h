@@ -71,6 +71,7 @@ typedef struct gm_cb_state {
     bool               retired;
     bool               needs_global_managed_drain; /* Managed overflow / residency / heap / BDA -> global drain, PM4-eligible */
     bool               uses_indirect_argbuf_or_rt; /* ICB / argbuf / RT VFT / IFT -> global drain AND PM4-ineligible */
+    VkPipelineStageFlags managed_dst_stages;       /* Active GFX consumer stages for barrier narrowing */
     bool               schedule_after_publish;     /* True for BOTH linear & copy-back IOSurface writes */
     bool               has_disp_copy;
     bool               disp_copy_superseded;
@@ -150,6 +151,10 @@ void gm_cb_fail(gm_cb_state_t *cb, int err_code);
 bool gm_cb_touch_managed(gm_cb_state_t *cb, gm_managed_buf_t *buf);
 void gm_cb_mark_global_managed_drain(gm_cb_state_t *cb);
 void gm_cb_mark_indirect_argbuf_or_rt(gm_cb_state_t *cb);
+void gm_cb_note_managed_consumer_stages(gm_cb_state_t *cb, VkPipelineStageFlags stages);
+VkPipelineStageFlags gm_managed_upload_dst_stage(bool uses_compute_queue,
+                                                 VkPipelineStageFlags recorded_stages,
+                                                 bool fail_closed_global);
 bool gm_cb_add_ext_timeline_wait(gm_cb_state_t *cb, VkSemaphore sem, uint64_t val,
                                  VkPipelineStageFlags stage);
 bool gm_cmd_sched_has_gpu_timeline_bridge(const gm_cmd_sched_t *s);

@@ -2720,42 +2720,54 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
     [self rdna4EnsureGfxSegment];
+    gm_cb_note_managed_consumer_stages(&_core,
+        VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+        VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     _hasWork = YES;
     return [self rdna4TrackFXEncoder:[[RDNA4RenderEncoder alloc] initWithCB:self descriptor:d]];
 }
 
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     (void)[self rdna4TrySwitchToComputeQueue];
+    gm_cb_note_managed_consumer_stages(&_core,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
     _hasWork = YES;
     return [self rdna4TrackFXEncoder:[[RDNA4ComputeEncoder alloc] initWithCB:self]];
 }
 
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
     (void)[self rdna4TrySwitchToComputeQueue];
+    gm_cb_note_managed_consumer_stages(&_core,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
     _hasWork = YES;
     return [self rdna4TrackFXEncoder:[[RDNA4ComputeEncoder alloc] initWithCommandBuffer:self dispatchType:dispatchType]];
 }
 
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)desc {
     (void)[self rdna4TrySwitchToComputeQueue];
+    gm_cb_note_managed_consumer_stages(&_core,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
     _hasWork = YES;
     return [self rdna4TrackFXEncoder:[[RDNA4ComputeEncoder alloc] initWithCommandBuffer:self descriptor:desc]];
 }
 
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     [self rdna4PrepareBlitSegment];
+    gm_cb_note_managed_consumer_stages(&_core, VK_PIPELINE_STAGE_TRANSFER_BIT);
     _hasWork = YES;
     return [self rdna4TrackFXEncoder:[[RDNA4BlitEncoder alloc] initWithCB:self]];
 }
 
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)desc {
     [self rdna4PrepareBlitSegment];
+    gm_cb_note_managed_consumer_stages(&_core, VK_PIPELINE_STAGE_TRANSFER_BIT);
     _hasWork = YES;
     return [self rdna4TrackFXEncoder:[[RDNA4BlitEncoder alloc] initWithCommandBuffer:self descriptor:desc]];
 }
 
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
     [self rdna4EnsureGfxSegment];
+    gm_cb_mark_indirect_argbuf_or_rt(&_core);
     (void)[self rdna4EnsureRecording];
     _hasWork = YES;
     return [self rdna4TrackFXEncoder:[[GarnetAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self descriptor:nil]];
@@ -2763,6 +2775,7 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
 
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:(MTLAccelerationStructurePassDescriptor *)desc {
     [self rdna4EnsureGfxSegment];
+    gm_cb_mark_indirect_argbuf_or_rt(&_core);
     (void)[self rdna4EnsureRecording];
     _hasWork = YES;
     return [self rdna4TrackFXEncoder:[[GarnetAccelerationStructureCommandEncoder alloc] initWithCommandBuffer:self descriptor:desc]];
@@ -3582,7 +3595,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
                 for (uint32_t j = 0u; j < 31u; ++j) {
                     RDNA4Buffer *sb = st->buf[j].b;
                     if (!sb) continue;
-                    uint64_t base = [sb gpuAddress];
+                    uint64_t base = [sb rdna4InternalGpuAddress];
                     if (!rdna4_buffer_table_set(&addresses, j, base, [sb length], st->buf[j].off,
                                                 [sb rdna4HostReadOnly])) {
                         [self rdna4Fail:@"buffer-address table contains an invalid bound resource"];

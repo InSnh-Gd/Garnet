@@ -95,6 +95,24 @@ void gm_cb_mark_indirect_argbuf_or_rt(gm_cb_state_t *cb) {
     }
 }
 
+void gm_cb_note_managed_consumer_stages(gm_cb_state_t *cb, VkPipelineStageFlags stages) {
+    if (cb) cb->managed_dst_stages |= stages;
+}
+
+VkPipelineStageFlags gm_managed_upload_dst_stage(bool uses_compute_queue,
+                                                 VkPipelineStageFlags recorded_stages,
+                                                 bool fail_closed_global) {
+    if (uses_compute_queue) {
+        return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+               VK_PIPELINE_STAGE_TRANSFER_BIT |
+               VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    }
+    if (fail_closed_global || recorded_stages == 0u) {
+        return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
+    return recorded_stages;
+}
+
 bool gm_cb_add_ext_timeline_wait(gm_cb_state_t *cb, VkSemaphore sem, uint64_t val,
                                  VkPipelineStageFlags stage) {
     if (!cb || sem == VK_NULL_HANDLE || val == 0ull) return true;
@@ -331,11 +349,11 @@ uint32_t gm_cmd_sched_prepare_managed_uploads(gm_cmd_sched_t *s, gm_cb_state_t *
     }
 
     if (total_ranges > 0u) {
-        /* Later submissions on this queue can read the upload from different stages. */
-        VkPipelineStageFlags dst_stage = cb->uses_compute_queue
-            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-               VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
-            : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        /* Narrow GFX-queue barrier dstStage to the CB's recorded consumer stages when
+         * CB-scoped; fail closed to ALL_COMMANDS_BIT when global/indirect or unset. */
+        VkPipelineStageFlags dst_stage = gm_managed_upload_dst_stage(
+            cb->uses_compute_queue, cb->managed_dst_stages,
+            cb->needs_global_managed_drain || cb->uses_indirect_argbuf_or_rt);
         s->last_barrier_dst_stage = dst_stage;
         if (upload_cmd != VK_NULL_HANDLE && s->vkd && s->vkd->vk.cmd_pipeline_barrier) {
             VkMemoryBarrier mb = {

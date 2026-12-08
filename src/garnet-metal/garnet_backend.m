@@ -685,10 +685,54 @@ static void gm_pool_poll_azero_cb(void *ctx) {
     rdna4_mem_zero_poll();
 }
 
+static _Atomic int g_managedOomSweepActive = 0;
+
+static VkResult gm_managed_vram_to_shadow_sync_cb(void *ctx, gm_managed_buf_t *buf) {
+    (void)ctx;
+    if (!buf || buf->vram_buf == VK_NULL_HANDLE || buf->shadow_buf == VK_NULL_HANDLE ||
+        buf->length == 0ull || !RDNA4R.ok || !RDNA4R.coreDev.vk.cmd_copy_buffer) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const VkBuffer src = buf->vram_buf;
+    const VkBuffer dst = buf->shadow_buf;
+    const VkDeviceSize len = (VkDeviceSize)buf->length;
+    BOOL ok = rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
+        VkBufferCopy cp = { .srcOffset = 0u, .dstOffset = 0u, .size = len };
+        RDNA4R.coreDev.vk.cmd_copy_buffer(cmd, src, dst, 1u, &cp);
+        if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
+            VkMemoryBarrier mb = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+            };
+            RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                   VK_PIPELINE_STAGE_HOST_BIT,
+                                                   0u, 1u, &mb, 0u, NULL, 0u, NULL);
+        }
+    }, NULL);
+    return ok ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+}
+
 static bool gm_pool_oom_flush_cb(void *ctx, uint32_t mem_type, bool is_device_local) {
     (void)ctx;
     (void)mem_type;
-    if (is_device_local) return false;
+    if (is_device_local) {
+        if (!RDNA4R.managedMgr.vkd || !RDNA4R.managedMgr.dualcopy_enabled) return false;
+        int expected = 0;
+        if (!atomic_compare_exchange_strong_explicit(&g_managedOomSweepActive, &expected, 1,
+                                                     memory_order_acq_rel, memory_order_relaxed)) {
+            return false;
+        }
+        uint64_t doneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+        uint64_t nowNs = rdna4_now();
+        uint32_t dem = gm_managed_sweep_demote(&RDNA4R.managedMgr, doneSer, nowNs, true,
+                                               gm_managed_vram_to_shadow_sync_cb, NULL);
+        if (dem > 0u && RDNA4P.on) {
+            gm_memory_pool_reap(&RDNA4P.core, doneSer, nowNs + GM_POOL_IDLE_RELEASE_NS + 1ull);
+        }
+        atomic_store_explicit(&g_managedOomSweepActive, 0, memory_order_release);
+        return dem > 0u;
+    }
     return rdna4_linimg_flush_idle() > 0u;
 }
 
