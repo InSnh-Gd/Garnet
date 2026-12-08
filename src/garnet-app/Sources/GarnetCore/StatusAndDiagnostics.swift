@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public enum SmuTelemetryState: String, Codable, Equatable, Sendable {
     case verified
@@ -386,6 +391,9 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let bootTimings: String?
     public let installedManifestPath: String?
     public let installedVersion: String?
+    public let installedRepository: String?
+    public let installedBuildUTC: String?
+    public let installedAmfiAnchorBundled: Bool?
     public let vulkanInstalled: Bool
     public let videoToolboxBridgeInstalled: Bool
     public let vaDriverInstalled: Bool
@@ -419,6 +427,16 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
 public enum DiagnosticsManager {
     public static let bootWatchdogNVRAMKey =
         "6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog"
+    public static let recoverActionNVRAMKey =
+        "6E727447-6172-4E65-9452-65636F766572:GarnetRecoverAction"
+    public static let recoverEspStatusNVRAMKey =
+        "6E727447-6172-4E65-9452-65636F766572:GarnetRecoverEspStatus"
+
+    public static let kernelLogs15mPredicate =
+        "process == \"kernel\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\")"
+
+    public static let bootHistory24hPredicate =
+        "(process == \"kernel\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"lilu\" OR eventMessage CONTAINS[c] \"displaypipe\")) OR process == \"amfid\" OR (process == \"WindowServer\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"metal\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"signature\"))"
 
     public static func collectStatus(env: HostEnvironment, appBundleURL: URL? = nil) -> RuntimeStatusReport {
         let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
@@ -526,10 +544,26 @@ public enum DiagnosticsManager {
         let manifestURL = FileManager.default.fileExists(atPath: primaryManifestURL.path) ? primaryManifestURL : legacyManifestURL
         var manifestPath: String?
         var instVer: String?
+        var instRepo: String?
+        var instBuildUTC: String?
+        var instAmfiAnchorBundled: Bool?
         if FileManager.default.fileExists(atPath: manifestURL.path),
            let kv = try? PayloadVerifier.parseKVFile(at: manifestURL) {
             manifestPath = manifestURL.path
             instVer = kv["GARNET_VERSION"]
+            if let repo = kv["REPOSITORY"]?.trimmingCharacters(in: .whitespacesAndNewlines), !repo.isEmpty {
+                instRepo = repo
+            }
+            if let buildUTC = kv["BUILD_UTC"]?.trimmingCharacters(in: .whitespacesAndNewlines), !buildUTC.isEmpty {
+                instBuildUTC = buildUTC
+            }
+            if let bundledRaw = kv["AMFIANCHOR_BUNDLED"]?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                if bundledRaw == "1" {
+                    instAmfiAnchorBundled = true
+                } else if bundledRaw == "0" {
+                    instAmfiAnchorBundled = false
+                }
+            }
         }
 
         let vulkanURL = env.url(forSystemPath: GarnetPaths.vulkanICDPath)
@@ -639,6 +673,9 @@ public enum DiagnosticsManager {
             bootTimings: bootTimings,
             installedManifestPath: manifestPath,
             installedVersion: instVer,
+            installedRepository: instRepo,
+            installedBuildUTC: instBuildUTC,
+            installedAmfiAnchorBundled: instAmfiAnchorBundled,
             vulkanInstalled: vulkanInstalled,
             videoToolboxBridgeInstalled: videoToolboxBridgeInstalled,
             vaDriverInstalled: hardwareVideoStatus.vaDriverInstalled,
@@ -1036,6 +1073,12 @@ public enum DiagnosticsManager {
             let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
             text = regex.stringByReplacingMatches(in: text, range: fullRange, withTemplate: "/Users/<USER>")
         }
+        // Also redact JSON-escaped \/Users\/<name> segments (e.g., .ips diagnostic headers).
+        if let escapedRegex = try? NSRegularExpression(pattern: #"\\/Users\\/(?!Shared(?:\\/|$|\s|"|')|<USER>(?:\\/|$|\s|"|'))[^/\\\s"'<>]+"#) {
+            let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+            let replacement = NSRegularExpression.escapedTemplate(for: #"\/Users\/<USER>"#)
+            text = escapedRegex.stringByReplacingMatches(in: text, range: fullRange, withTemplate: replacement)
+        }
         // Mask Mac serial / MLB / hardware UUID lines if present
         let outLines = text.components(separatedBy: .newlines).map { line -> String in
             let lower = line.trimmingCharacters(in: .whitespaces).lowercased()
@@ -1072,6 +1115,145 @@ public enum DiagnosticsManager {
         }
         let text = String(decoding: data, as: UTF8.self)
         return truncated ? "[truncated to last \(maxBytes) bytes]\n\(text)" : text
+    }
+
+    private static func readRegularFileHead(at url: URL, maxBytes: Int) -> String? {
+        guard maxBytes > 0 else { return "" }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        var data = Data()
+        var buf = [UInt8](repeating: 0, count: min(maxBytes, 4096))
+        while data.count < maxBytes {
+            let remaining = min(buf.count, maxBytes - data.count)
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return read(fd, base, remaining)
+            }
+            if n > 0 {
+                data.append(contentsOf: buf[0..<n])
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        let text = String(decoding: data, as: UTF8.self)
+        return st.st_size > Int64(maxBytes) ? "\(text)\n[truncated to first \(maxBytes) bytes]" : text
+    }
+
+    private static func isRelevantDiagnosticReportName(_ name: String) -> Bool {
+        guard !name.isEmpty && !name.hasPrefix(".") else { return false }
+        return name.hasPrefix("WindowServer")
+            || name.hasPrefix("panic-")
+            || name.hasPrefix("Garnet")
+            || name.hasPrefix("garnet")
+    }
+
+    private static func sanitizeDiagnosticHeader(_ raw: String) -> String {
+        var text = sanitizeText(raw)
+        if let keyRegex = try? NSRegularExpression(pattern: ##"("(?:crashReporterKey|deviceId)"\s*:\s*")[^"]*""##) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = keyRegex.stringByReplacingMatches(in: text, range: range, withTemplate: ##"$1[REDACTED]""##)
+        }
+        if let anonRegex = try? NSRegularExpression(pattern: #"(?i)(Anonymous\s+UUID\s*:\s*)\S+"#) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = anonRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1[REDACTED]")
+        }
+        return text
+    }
+
+    public static func collectDiagnosticReportsSummary(
+        env: HostEnvironment,
+        maxListed: Int = 20,
+        maxHeaders: Int = 10,
+        maxHeaderLines: Int = 20,
+        maxHeaderBytes: Int = 2048
+    ) -> String {
+        let reportsDir = env.url(forSystemPath: "/Library/Logs/DiagnosticReports")
+        var dirStat = stat()
+        guard lstat(reportsDir.path, &dirStat) == 0,
+              (dirStat.st_mode & S_IFMT) == S_IFDIR,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: reportsDir.path) else {
+            return "=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ===\n(directory absent or unreadable)\n"
+        }
+
+        struct ReportEntry {
+            let name: String
+            let url: URL
+            let size: Int64
+            let mtimeSec: Int64
+            let mtimeNsec: Int64
+        }
+
+        var entries: [ReportEntry] = []
+        for name in names where isRelevantDiagnosticReportName(name) {
+            let fileURL = reportsDir.appendingPathComponent(name)
+            var st = stat()
+            guard lstat(fileURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                continue
+            }
+            #if canImport(Darwin)
+            let mtimeSec = Int64(st.st_mtimespec.tv_sec)
+            let mtimeNsec = Int64(st.st_mtimespec.tv_nsec)
+            #else
+            let mtimeSec = Int64(st.st_mtim.tv_sec)
+            let mtimeNsec = Int64(st.st_mtim.tv_nsec)
+            #endif
+            entries.append(ReportEntry(
+                name: name,
+                url: fileURL,
+                size: Int64(st.st_size),
+                mtimeSec: mtimeSec,
+                mtimeNsec: mtimeNsec
+            ))
+        }
+
+        entries.sort { a, b in
+            if a.mtimeSec != b.mtimeSec { return a.mtimeSec > b.mtimeSec }
+            if a.mtimeNsec != b.mtimeNsec { return a.mtimeNsec > b.mtimeNsec }
+            return a.name < b.name
+        }
+
+        var lines: [String] = [
+            "=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ==="
+        ]
+        if entries.isEmpty {
+            lines.append("(none found)")
+            return lines.joined(separator: "\n") + "\n"
+        }
+
+        let utcFmt = ISO8601DateFormatter()
+        let listed = entries.prefix(max(0, maxListed))
+        lines.append("matched=\(entries.count) listed=\(listed.count)")
+        for entry in listed {
+            let ts = utcFmt.string(from: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)))
+            lines.append("\(ts)  size=\(entry.size)  \(entry.name)")
+        }
+
+        let headerCount = max(0, maxHeaders)
+        let lineLimit = max(1, maxHeaderLines)
+        for entry in entries.prefix(headerCount) {
+            let ts = utcFmt.string(from: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)))
+            lines.append("")
+            lines.append("--- \(entry.name) (\(ts), size=\(entry.size)) ---")
+            if let headRaw = readRegularFileHead(at: entry.url, maxBytes: maxHeaderBytes) {
+                let headLines = headRaw.components(separatedBy: .newlines).prefix(lineLimit)
+                let cleaned = sanitizeDiagnosticHeader(headLines.joined(separator: "\n"))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                lines.append(cleaned.isEmpty ? "(empty)" : cleaned)
+            } else {
+                lines.append("(unreadable)")
+            }
+        }
+
+        return sanitizeText(lines.joined(separator: "\n") + "\n")
     }
 
     private static func truncateUTF8Tail(_ text: String, maxBytes: Int) -> String {
@@ -1224,6 +1406,8 @@ public enum DiagnosticsManager {
         writeText("activation-state.txt", activationPaths.map { describeSystemPath($0, env: env) }.joined(separator: "\n") + "\n")
 
         let logFiles: [(name: String, path: String)] = [
+            ("recovery.stdout", "\(GarnetPaths.logsDir)/recovery.stdout"),
+            ("recovery.stderr", "\(GarnetPaths.logsDir)/recovery.stderr"),
             ("translate.stdout", "\(GarnetPaths.translateLogsDir)/translate.stdout"),
             ("translate.stderr", "\(GarnetPaths.translateLogsDir)/translate.stderr"),
             ("legacy-translate.stdout", "\(GarnetPaths.legacyTranslateLogsDir)/translate.stdout"),
@@ -1239,6 +1423,20 @@ public enum DiagnosticsManager {
             }
         }
 
+        let nvramParts = [
+            bootWatchdogNVRAMKey,
+            recoverActionNVRAMKey,
+            recoverEspStatusNVRAMKey
+        ].map { key in
+            formatCommandDump(
+                title: "nvram \(key)",
+                result: env.runner.run("/usr/sbin/nvram", [key])
+            )
+        }
+        writeText("garnet-nvram.txt", nvramParts.joined(separator: "\n"))
+
+        writeText("diagnostic-reports.txt", collectDiagnosticReportsSummary(env: env))
+
         let launchXlate = env.runner.run("/bin/launchctl", ["print", "system/com.garnet.native-translate"])
         writeText("launchctl-com.garnet.native-translate.txt", formatCommandDump(title: "launchctl print system/com.garnet.native-translate", result: launchXlate))
 
@@ -1249,7 +1447,7 @@ public enum DiagnosticsManager {
         let psOut = formatProcessesReport(psResult: psRes, gpuClients: gpuClients)
         writeText("processes.txt", psOut)
 
-        let logShow = env.runner.run("/usr/bin/log", ["show", "--last", "15m", "--predicate", "eventMessage CONTAINS 'garnet' OR eventMessage CONTAINS 'Garnet' OR eventMessage CONTAINS 'RDNA4'"]).stdout
+        let logShow = env.runner.run("/usr/bin/log", ["show", "--last", "15m", "--predicate", kernelLogs15mPredicate]).stdout
         writeText("kernel-logs-15m.txt", logShow)
 
         let unifiedRes = env.runner.run("/usr/bin/log", [
@@ -1258,6 +1456,13 @@ public enum DiagnosticsManager {
         ])
         let unifiedBody = truncateUTF8Tail(formatCommandDump(title: "log show --last 30m", result: unifiedRes), maxBytes: 2 * 1024 * 1024)
         writeText("unified-logs-30m.txt", unifiedBody)
+
+        let bootHistoryRes = env.runner.run("/usr/bin/log", [
+            "show", "--last", "24h", "--style", "compact", "--info", "--predicate",
+            bootHistory24hPredicate
+        ])
+        let bootHistoryBody = truncateUTF8Tail(formatCommandDump(title: "log show --last 24h", result: bootHistoryRes), maxBytes: 1024 * 1024)
+        writeText("boot-history-24h.txt", bootHistoryBody)
 
         let primaryTest = env.url(forSystemPath: GarnetPaths.garnetTestPath)
         let legacyTest = env.url(forSystemPath: GarnetPaths.legacyGarnetTestPath)

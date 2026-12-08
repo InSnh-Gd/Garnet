@@ -752,8 +752,11 @@ struct GarnetCoreTestsRunner {
         var failKmutilCreate = false
         var failGarnetTest = false
         var nvramWatchdogValue: String?
+        var nvramRecoverActionValue: String?
+        var nvramRecoverEspStatusValue: String?
         var nvramDeleteNoop = false
         var nvramWriteFail = false
+        var logBootHistory24hStdout: String?
         var pluginkitStdout = ""
         var pluginkitByIdStdout = ""
         var lsregisterExitCode: Int32 = 0
@@ -783,7 +786,14 @@ struct GarnetCoreTestsRunner {
             if executable == "/usr/sbin/nvram" {
                 if arguments.first == "-d" {
                     if !nvramDeleteNoop {
-                        nvramWatchdogValue = nil
+                        let key = arguments.count > 1 ? arguments[1] : DiagnosticsManager.bootWatchdogNVRAMKey
+                        if key == DiagnosticsManager.bootWatchdogNVRAMKey {
+                            nvramWatchdogValue = nil
+                        } else if key == DiagnosticsManager.recoverActionNVRAMKey {
+                            nvramRecoverActionValue = nil
+                        } else if key == DiagnosticsManager.recoverEspStatusNVRAMKey {
+                            nvramRecoverEspStatusValue = nil
+                        }
                     }
                     return CommandResult(exitCode: 0, stdout: "", stderr: "")
                 }
@@ -795,17 +805,33 @@ struct GarnetCoreTestsRunner {
                     let val = String(first[first.index(after: eqIdx)...])
                     if key == DiagnosticsManager.bootWatchdogNVRAMKey {
                         nvramWatchdogValue = val
+                    } else if key == DiagnosticsManager.recoverActionNVRAMKey {
+                        nvramRecoverActionValue = val
+                    } else if key == DiagnosticsManager.recoverEspStatusNVRAMKey {
+                        nvramRecoverEspStatusValue = val
                     }
                     return CommandResult(exitCode: 0, stdout: "", stderr: "")
                 }
-                if let value = nvramWatchdogValue {
-                    return CommandResult(
-                        exitCode: 0,
-                        stdout: "\(DiagnosticsManager.bootWatchdogNVRAMKey)\t\(value)\n",
-                        stderr: ""
-                    )
+                if let key = arguments.first {
+                    let value: String?
+                    if key == DiagnosticsManager.bootWatchdogNVRAMKey {
+                        value = nvramWatchdogValue
+                    } else if key == DiagnosticsManager.recoverActionNVRAMKey {
+                        value = nvramRecoverActionValue
+                    } else if key == DiagnosticsManager.recoverEspStatusNVRAMKey {
+                        value = nvramRecoverEspStatusValue
+                    } else {
+                        value = nil
+                    }
+                    if let value {
+                        return CommandResult(
+                            exitCode: 0,
+                            stdout: "\(key)\t\(value)\n",
+                            stderr: ""
+                        )
+                    }
                 }
-                return CommandResult(exitCode: 1, stdout: "", stderr: "")
+                return CommandResult(exitCode: 1, stdout: "", stderr: "nvram: Error getting variable")
             }
             if executable == "/usr/bin/uname" {
                 return CommandResult(exitCode: 0, stdout: arch, stderr: "")
@@ -944,6 +970,9 @@ struct GarnetCoreTestsRunner {
                 }
             }
             if executable == "/usr/bin/log" {
+                if arguments.contains("24h"), let hist = logBootHistory24hStdout {
+                    return CommandResult(exitCode: 0, stdout: hist, stderr: "")
+                }
                 return CommandResult(exitCode: 0, stdout: "2026-11-23 Garnet: init ok for /Users/\(NSUserName())\n", stderr: "")
             }
             if executable == GarnetPaths.lsregisterPath {
@@ -1484,13 +1513,22 @@ struct GarnetCoreTestsRunner {
         mock.amfiAnchorIoreg = ""
         let amfiMissingRep = PreflightChecker.run(env: env, payloadURL: anchorPayload)
         let amfiMissingCheck = amfiMissingRep.checks.first(where: { $0.name == "AMFI / Trust Anchor" })
+        let amfiAdhocMissingRep = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
+        let amfiAdhocMissingCheck = amfiAdhocMissingRep.checks.first(where: { $0.name == "AMFI / Trust Anchor" })
         check("Preflight warns when neither AMFIAnchor nor amfi=0x80 is active while keeping install allowed and amfiReady=false",
               !amfiMissingRep.amfi.garnetAnchorLoaded
               && !amfiMissingRep.amfiReady
               && amfiMissingRep.overallStatus == .ready
               && amfiMissingRep.canInstall
               && (amfiMissingCheck?.passed == false)
-              && (amfiMissingCheck?.level == "WARN"))
+              && (amfiMissingCheck?.level == "WARN")
+              && (amfiMissingCheck?.detail.contains("AMFIPass.kext") ?? false)
+              && (amfiMissingCheck?.detail.contains("GarnetMetal.bundle") ?? false)
+              && !(amfiMissingCheck?.detail.contains("`") ?? true)
+              && (amfiAdhocMissingCheck?.passed == false)
+              && (amfiAdhocMissingCheck?.detail.contains("AMFIPass.kext") ?? false)
+              && (amfiAdhocMissingCheck?.detail.contains("GarnetMetal.bundle") ?? false)
+              && !(amfiAdhocMissingCheck?.detail.contains("`") ?? true))
 
         let badHashDir = tempRoot.appendingPathComponent("pv-tamper")
         try FileManager.default.copyItem(at: fix.payloadDir, to: badHashDir)
@@ -2426,7 +2464,8 @@ struct GarnetCoreTestsRunner {
             "capture-summary.txt", "system-info.txt", "activation-state.txt",
             "translate.stderr", "launchctl-com.garnet.native-translate.txt",
             "ioreg-accel-display.txt", "displays.txt", "processes.txt",
-            "unified-logs-30m.txt", "app-action-log.txt"
+            "kernel-logs-15m.txt", "unified-logs-30m.txt", "boot-history-24h.txt",
+            "garnet-nvram.txt", "diagnostic-reports.txt", "app-action-log.txt"
         ]
         let allDiagFilesPresent = expectedDiagFiles.allSatisfy { fm.fileExists(atPath: diagExtract.appendingPathComponent($0).path) }
         let noRetiredDiagFiles = !fm.fileExists(atPath: diagExtract.appendingPathComponent("native-activation.stdout").path)
@@ -3988,12 +4027,14 @@ struct GarnetCoreTestsRunner {
 
         // 6. OpenCoreValidator dual-display copy uses DP / HDMI (not DP + HDMI)
         let ddWarnFinding = disableRes.report.findings.first(where: { $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" })
-        let ddSnippet = OpenCoreValidator.sampleConfigSnippet(mode: .full)
-        check("OpenCoreValidator dual-display findings and snippet advertise DP / HDMI",
+        let ddKillSwitches = OpenCoreValidator.emergencyKillSwitchesText()
+        let ddSampleSnippet = OpenCoreValidator.sampleConfigSnippet(mode: .full)
+        check("OpenCoreValidator dual-display findings and kill-switch copy advertise DP / HDMI",
               (ddWarnFinding?.message.contains("DP / HDMI") ?? false)
               && !(ddWarnFinding?.message.contains("DP + HDMI") ?? true)
-              && ddSnippet.contains("DP / HDMI")
-              && !ddSnippet.contains("DP + HDMI"))
+              && ddKillSwitches.contains("DP / HDMI")
+              && !ddKillSwitches.contains("DP + HDMI")
+              && !ddSampleSnippet.contains("DP + HDMI"))
     }
 
     static func runDiagnosticsProcessAndTraceTests(tempRoot: URL) throws {
@@ -4273,6 +4314,203 @@ struct GarnetCoreTestsRunner {
               && activeDecoded.eventAnnotations[3]["pid"] == "4242"
               && activeDecoded.eventAnnotations[3]["process_name"] == nil
               && goneLookupCount == 1)
+    }
+
+    static func runDiagnosticsProvenanceAndRecoveryTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("diag-prov-recovery")
+        let nativeDir = root.appendingPathComponent("Library/Application Support/Garnet/native")
+        let logsDir = root.appendingPathComponent("Library/Logs/Garnet")
+        let reportsDir = root.appendingPathComponent("Library/Logs/DiagnosticReports")
+        try fm.createDirectory(at: nativeDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: reportsDir, withIntermediateDirectories: true)
+
+        let manifestURL = nativeDir.appendingPathComponent("MANIFEST.txt")
+        let mock = MockCommandRunner()
+        let env = HostEnvironment(sysRoot: root, runner: mock, effectiveUID: 501)
+
+        // 1. MANIFEST.txt build provenance parsing (unbundled vs bundled vs legacy manifest) + status.json round-trip
+        let alphaManifest = """
+        FORMAT=garnet-delivery-v1
+        GARNET_VERSION=0.2.5
+        AMFIANCHOR_BUNDLED=0
+        #
+        # Payload and build provenance
+        REPOSITORY=ef9233e
+        BUILD_UTC=2026-12-05T10:45:05Z
+        """
+        try alphaManifest.write(to: manifestURL, atomically: true, encoding: .utf8)
+        let alphaStatus = DiagnosticsManager.collectStatus(env: env)
+        check("collectStatus parses REPOSITORY, BUILD_UTC, and AMFIANCHOR_BUNDLED=0 from installed MANIFEST.txt",
+              alphaStatus.installedVersion == "0.2.5"
+              && alphaStatus.installedRepository == "ef9233e"
+              && alphaStatus.installedBuildUTC == "2026-12-05T10:45:05Z"
+              && alphaStatus.installedAmfiAnchorBundled == false)
+
+        let legacyManifest = """
+        FORMAT=garnet-delivery-v1
+        GARNET_VERSION=0.2.0
+        """
+        try legacyManifest.write(to: manifestURL, atomically: true, encoding: .utf8)
+        let legacyManifestStatus = DiagnosticsManager.collectStatus(env: env)
+        check("collectStatus leaves provenance fields nil on older manifests lacking REPOSITORY/BUILD_UTC/AMFIANCHOR_BUNDLED",
+              legacyManifestStatus.installedVersion == "0.2.0"
+              && legacyManifestStatus.installedRepository == nil
+              && legacyManifestStatus.installedBuildUTC == nil
+              && legacyManifestStatus.installedAmfiAnchorBundled == nil)
+
+        let bundledManifest = """
+        FORMAT=garnet-delivery-v1
+        GARNET_VERSION=0.2.5
+        AMFIANCHOR_BUNDLED=1
+        REPOSITORY=73c3cb7
+        BUILD_UTC=2026-12-08T05:17:00Z
+        """
+        try bundledManifest.write(to: manifestURL, atomically: true, encoding: .utf8)
+        let bundledStatus = DiagnosticsManager.collectStatus(env: env)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let statusData = try enc.encode(bundledStatus)
+        let statusObj = (try JSONSerialization.jsonObject(with: statusData) as? [String: Any]) ?? [:]
+        var strippedObj = statusObj
+        strippedObj.removeValue(forKey: "installedRepository")
+        strippedObj.removeValue(forKey: "installedBuildUTC")
+        strippedObj.removeValue(forKey: "installedAmfiAnchorBundled")
+        let strippedData = try JSONSerialization.data(withJSONObject: strippedObj)
+        let decodedLegacy = try JSONDecoder().decode(RuntimeStatusReport.self, from: strippedData)
+        check("status.json exposes additive provenance fields while staying backward-compatible with older schemas",
+              bundledStatus.installedRepository == "73c3cb7"
+              && bundledStatus.installedBuildUTC == "2026-12-08T05:17:00Z"
+              && bundledStatus.installedAmfiAnchorBundled == true
+              && (statusObj["installedVersion"] as? String) == "0.2.5"
+              && (statusObj["installedRepository"] as? String) == "73c3cb7"
+              && (statusObj["installedBuildUTC"] as? String) == "2026-12-08T05:17:00Z"
+              && (statusObj["installedAmfiAnchorBundled"] as? Bool) == true
+              && decodedLegacy.installedVersion == "0.2.5"
+              && decodedLegacy.installedRepository == nil
+              && decodedLegacy.installedBuildUTC == nil
+              && decodedLegacy.installedAmfiAnchorBundled == nil)
+
+        // 2. Failed-boot diagnostics capture: 24h log history (1 MiB cap + sanitization),
+        //    kernel-logs-15m kernel predicate, recovery stdout/stderr (symlink-safe),
+        //    Garnet NVRAM keys, and sanitized recent DiagnosticReports.
+        try "recovery stdout for /Users/alice/secret\n".write(
+            to: logsDir.appendingPathComponent("recovery.stdout"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let symRecoveryTarget = tempRoot.appendingPathComponent("recovery-symlink-target.txt")
+        try "must-not-follow-symlink\n".write(to: symRecoveryTarget, atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(
+            at: logsDir.appendingPathComponent("recovery.stderr"),
+            withDestinationURL: symRecoveryTarget
+        )
+
+        let wsReport = reportsDir.appendingPathComponent("WindowServer-2026-12-08-120102.ips")
+        let panicReport = reportsDir.appendingPathComponent("panic-full-2026-12-08-115900.ips")
+        let garnetReport = reportsDir.appendingPathComponent("Garnet-2026-12-08-115800.crash")
+        let safariReport = reportsDir.appendingPathComponent("Safari-2026-12-08-120500.ips")
+        let symReport = reportsDir.appendingPathComponent("WindowServer-symlink.ips")
+
+        try #"{"app_name":"WindowServer","bug_type":"309","crashReporterKey":"DEADBEEF-1111-2222-3333-444444444444","procPath":"\/Users\/alice\/MyApp","shared":"\/Users\/Shared\/Garnet"}"#
+            .appending("\nTermination Reason: Namespace CODESIGNING, Code 2\n")
+            .write(to: wsReport, atomically: true, encoding: .utf8)
+        try """
+        panic(cpu 0 caller 0xffffff8000123456): AMFI violation
+        Anonymous UUID: 99999999-AAAA-BBBB-CCCC-DDDDDDDDDDDD
+        Path: /Users/bob/private/tool
+        """.write(to: panicReport, atomically: true, encoding: .utf8)
+        try """
+        Process: Garnet [1184]
+        Exception Type: EXC_BAD_ACCESS
+        """.write(to: garnetReport, atomically: true, encoding: .utf8)
+        try "unrelated safari report\n".write(to: safariReport, atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(at: symReport, withDestinationURL: symRecoveryTarget)
+
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_796_731_262)], ofItemAtPath: wsReport.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_796_731_140)], ofItemAtPath: panicReport.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_796_731_080)], ofItemAtPath: garnetReport.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_796_731_500)], ofItemAtPath: safariReport.path)
+
+        mock.nvramWatchdogValue = "2%00"
+        mock.nvramRecoverActionValue = "safe-uninstall%00"
+        mock.nvramRecoverEspStatusValue = nil
+        mock.logBootHistory24hStdout = "EARLY-SENTINEL-LINE\n"
+            + String(repeating: "A", count: 1_150_000)
+            + "\n2026-12-08 AMFIAnchor loaded for /Users/alice/test\n"
+        mock.calls.removeAll()
+
+        let archiveURL = root.appendingPathComponent("recovery-diag.tar.gz")
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: archiveURL, env: env)
+        let extractDir = root.appendingPathComponent("extract")
+        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        let untarRes = runSystemTar(["-xzf", archiveURL.path, "-C", extractDir.path])
+
+        let kernel15mCall = mock.calls.first(where: { $0.exe == "/usr/bin/log" && $0.args.contains("15m") })
+        let boot24hCall = mock.calls.first(where: { $0.exe == "/usr/bin/log" && $0.args.contains("24h") })
+        let boot24hPred = boot24hCall?.args.last ?? ""
+        let bootHistoryText = (try? String(contentsOf: extractDir.appendingPathComponent("boot-history-24h.txt"), encoding: .utf8)) ?? ""
+        let recStdoutText = (try? String(contentsOf: extractDir.appendingPathComponent("recovery.stdout"), encoding: .utf8)) ?? ""
+        let recStderrAbsent = !fm.fileExists(atPath: extractDir.appendingPathComponent("recovery.stderr").path)
+        let nvramText = (try? String(contentsOf: extractDir.appendingPathComponent("garnet-nvram.txt"), encoding: .utf8)) ?? ""
+        let diagReportsText = (try? String(contentsOf: extractDir.appendingPathComponent("diagnostic-reports.txt"), encoding: .utf8)) ?? ""
+        let archivedStatusData = try Data(contentsOf: extractDir.appendingPathComponent("status.json"))
+        let archivedStatus = try JSONDecoder().decode(RuntimeStatusReport.self, from: archivedStatusData)
+
+        check("exportSanitizedDiagnostics captures 24h boot history capped to 1 MiB, kernel-filtered 15m logs, and status.json provenance",
+              untarRes.exitCode == 0
+              && (kernel15mCall?.args.last?.contains("process == \"kernel\"") ?? false)
+              && (boot24hCall?.args.contains("--style") ?? false)
+              && (boot24hCall?.args.contains("compact") ?? false)
+              && (boot24hCall?.args.contains("--info") ?? false)
+              && boot24hPred.contains("process == \"kernel\"")
+              && boot24hPred.contains("displaypipe")
+              && boot24hPred.contains("process == \"amfid\"")
+              && boot24hPred.contains("process == \"WindowServer\"")
+              && boot24hPred.contains("signature")
+              && bootHistoryText.hasPrefix("[truncated to last 1048576 bytes]\n")
+              && !bootHistoryText.contains("EARLY-SENTINEL-LINE")
+              && bootHistoryText.contains("AMFIAnchor loaded for /Users/<USER>/test")
+              && !bootHistoryText.contains("/Users/alice")
+              && bootHistoryText.utf8.count <= (1024 * 1024 + 128)
+              && archivedStatus.installedRepository == "73c3cb7"
+              && archivedStatus.installedBuildUTC == "2026-12-08T05:17:00Z"
+              && archivedStatus.installedAmfiAnchorBundled == true)
+
+        let wsIdx = diagReportsText.range(of: "WindowServer-2026-12-08-120102.ips")?.lowerBound
+        let panicIdx = diagReportsText.range(of: "panic-full-2026-12-08-115900.ips")?.lowerBound
+        let garnetIdx = diagReportsText.range(of: "Garnet-2026-12-08-115800.crash")?.lowerBound
+        let orderedNewestFirst: Bool
+        if let wsIdx, let panicIdx, let garnetIdx {
+            orderedNewestFirst = wsIdx < panicIdx && panicIdx < garnetIdx
+        } else {
+            orderedNewestFirst = false
+        }
+
+        check("exportSanitizedDiagnostics captures recovery logs (symlink-safe), Garnet NVRAM keys, and sanitized DiagnosticReports",
+              recStdoutText.contains("/Users/<USER>/secret")
+              && !recStdoutText.contains("/Users/alice")
+              && recStderrAbsent
+              && nvramText.contains(DiagnosticsManager.bootWatchdogNVRAMKey)
+              && nvramText.contains("2%00")
+              && nvramText.contains(DiagnosticsManager.recoverActionNVRAMKey)
+              && nvramText.contains("safe-uninstall%00")
+              && nvramText.contains(DiagnosticsManager.recoverEspStatusNVRAMKey)
+              && nvramText.contains("exit=1")
+              && orderedNewestFirst
+              && !diagReportsText.contains("Safari-2026-12-08-120500.ips")
+              && !diagReportsText.contains("WindowServer-symlink.ips")
+              && !diagReportsText.contains("must-not-follow-symlink")
+              && diagReportsText.contains("Namespace CODESIGNING")
+              && diagReportsText.contains("panic(cpu 0")
+              && diagReportsText.contains("EXC_BAD_ACCESS")
+              && diagReportsText.contains(#"\/Users\/Shared\/Garnet"#)
+              && diagReportsText.contains(#"\/Users\/<USER>\/MyApp"#)
+              && !diagReportsText.contains("alice")
+              && !diagReportsText.contains("/Users/bob")
+              && !diagReportsText.contains("DEADBEEF-1111-2222-3333-444444444444")
+              && !diagReportsText.contains("99999999-AAAA-BBBB-CCCC-DDDDDDDDDDDD"))
     }
 
     static func runSIP0003AndRebuildAuxTests(tempRoot: URL) throws {
@@ -4963,6 +5201,7 @@ struct GarnetCoreTestsRunner {
             try runPowerFeatureTests(tempRoot: tempRoot)
             try runDualDisplayTests(tempRoot: tempRoot)
             try runDiagnosticsProcessAndTraceTests(tempRoot: tempRoot)
+            try runDiagnosticsProvenanceAndRecoveryTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)
             try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runHardwareVideoSelfcheckTests(tempRoot: tempRoot) { name, result in check(name, result) }

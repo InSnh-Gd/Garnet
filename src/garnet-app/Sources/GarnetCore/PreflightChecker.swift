@@ -302,12 +302,12 @@ public enum PreflightChecker {
             } else if amfi.amfiDisabledByBootArg {
                 amfiDetail = "Fallback amfi=0x80 active; use OpenCore Assistant (AMFIAnchor mode) to re-enable AMFI"
             } else {
-                amfiDetail = "Payload supports AMFIAnchor (org.garnet.code-signing), but neither AMFIAnchor nor amfi=0x80 is active; configure OpenCore Assistant before rebooting or macOS will boot to a grey screen with cursor only"
+                amfiDetail = "Payload supports AMFIAnchor (org.garnet.code-signing), but neither AMFIAnchor nor amfi=0x80 is active (AMFIPass.kext alone does not replace AMFIAnchor or amfi=0x80 for loading GarnetMetal.bundle); configure OpenCore Assistant before rebooting or macOS will boot to a grey screen with cursor only"
             }
         } else if amfi.amfiDisabledByBootArg {
             amfiDetail = "Ad-hoc payload with legacy amfi=0x80 active"
         } else {
-            amfiDetail = "Ad-hoc payload requires amfi=0x80 in OpenCore boot-args before rebooting or macOS will boot to a grey screen with cursor only (or rebuild with GARNET_SIGN_CA_DIR for AMFIAnchor)"
+            amfiDetail = "Ad-hoc payload requires amfi=0x80 in OpenCore boot-args before rebooting or macOS will boot to a grey screen with cursor only (AMFIPass.kext alone does not replace AMFIAnchor or amfi=0x80 for loading GarnetMetal.bundle; or rebuild with GARNET_SIGN_CA_DIR for AMFIAnchor)"
         }
         checks.append(PreflightCheckItem(
             name: "AMFI / Trust Anchor",
