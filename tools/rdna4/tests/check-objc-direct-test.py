@@ -132,7 +132,71 @@ def main() -> int:
         assert res.returncode != 0, "expected (id) receiver to fail"
         assert "rdna4FastPin:" in res.stderr and "(id)" in res.stderr, res.stderr
 
-    print("check-objc-direct-test: PASS (8 cases)")
+        # 9. Negative test: mixed direct + non-direct @interface declaration on same class MUST fail closed.
+        mix_bad = base / "mixed-same-class-decl"
+        mix_bad.mkdir()
+        (mix_bad / "a.h").write_text(
+            "@interface Pso : NSObject\n- (BOOL)rdna4IsCacheable GM_OBJC_DIRECT;\n@end\n",
+            encoding="utf-8",
+        )
+        (mix_bad / "a.m").write_text(
+            "@interface Pso (CacheCat)\n- (BOOL)rdna4IsCacheable;\n@end\n"
+            "@implementation Pso\n- (BOOL)rdna4IsCacheable { return YES; }\n@end\n",
+            encoding="utf-8",
+        )
+        res = run_checker(mix_bad)
+        assert res.returncode != 0, "expected mixed direct/non-direct same-class @interface to fail"
+        assert "rdna4IsCacheable" in res.stderr and "non-direct @interface" in res.stderr, res.stderr
+
+        # 10. Negative test: direct method declared in named category but implemented in primary @implementation MUST fail closed.
+        cat_to_prim = base / "category-decl-primary-impl"
+        cat_to_prim.mkdir()
+        (cat_to_prim / "a.h").write_text(
+            "@interface Enc : NSObject\n@end\n"
+            "@interface Enc (Internal)\n- (void *)rdna4Dest:(int)i GM_OBJC_DIRECT;\n@end\n",
+            encoding="utf-8",
+        )
+        (cat_to_prim / "a.m").write_text(
+            "@implementation Enc\n- (void *)rdna4Dest:(int)i { (void)i; return 0; }\n@end\n",
+            encoding="utf-8",
+        )
+        res = run_checker(cat_to_prim)
+        assert res.returncode != 0, "expected category-declared / primary-implemented direct method to fail"
+        assert "rdna4Dest:" in res.stderr and "container mismatch" in res.stderr, res.stderr
+
+        # 11. Negative test: direct method declared in primary @interface but implemented in named category @implementation MUST fail closed.
+        prim_to_cat = base / "primary-decl-category-impl"
+        prim_to_cat.mkdir()
+        (prim_to_cat / "a.h").write_text(
+            "@interface Enc : NSObject\n- (void)rdna4Bind:(int)i GM_OBJC_DIRECT;\n@end\n",
+            encoding="utf-8",
+        )
+        (prim_to_cat / "a.m").write_text(
+            "@implementation Enc (Bindings)\n- (void)rdna4Bind:(int)i { (void)i; }\n@end\n",
+            encoding="utf-8",
+        )
+        res = run_checker(prim_to_cat)
+        assert res.returncode != 0, "expected primary-declared / category-implemented direct method to fail"
+        assert "rdna4Bind:" in res.stderr and "container mismatch" in res.stderr, res.stderr
+
+        # 12. Positive test: matching named category @interface + @implementation, and anonymous class extension () + primary @implementation MUST pass.
+        cat_ok = base / "matching-containers-ok"
+        cat_ok.mkdir()
+        (cat_ok / "a.h").write_text(
+            "@interface Cmd : NSObject\n@end\n"
+            "@interface Cmd (ArgCommands)\n- (void)rdna4CopyArgs GM_OBJC_DIRECT;\n@end\n",
+            encoding="utf-8",
+        )
+        (cat_ok / "a.m").write_text(
+            "@interface Cmd ()\n- (void)rdna4ExtHelper GM_OBJC_DIRECT;\n@end\n"
+            "@implementation Cmd\n- (void)rdna4ExtHelper {}\n@end\n"
+            "@implementation Cmd (ArgCommands)\n- (void)rdna4CopyArgs {}\n@end\n",
+            encoding="utf-8",
+        )
+        res = run_checker(cat_ok)
+        assert res.returncode == 0, f"expected matching category + class-extension containers to pass: {res.stderr}"
+
+    print("check-objc-direct-test: PASS (12 cases)")
     return 0
 
 

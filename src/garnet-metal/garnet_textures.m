@@ -39,7 +39,7 @@
 @end
 
 static NSMapTable<NSNumber *, RDNA4Texture *> *g_v4Textures = nil;
-static pthread_mutex_t g_texRegMu = PTHREAD_MUTEX_INITIALIZER;
+static gm_fast_mutex_t g_texRegMu = GM_FAST_MUTEX_STATIC_INIT(GM_LOCK_RANK_CACHE, "tex_reg_mu");
 
 static PFN_vkCreateBufferView g_vkCreateBufferView = NULL;
 static PFN_vkDestroyBufferView g_vkDestroyBufferView = NULL;
@@ -83,15 +83,15 @@ static uint32_t gm_pack_swizzle(MTLTextureSwizzleChannels swz) {
 
 static RDNA4Fmt g_fmtBridge[128];
 static uint32_t g_fmtBridgeCount = 0u;
-static pthread_mutex_t g_fmtBridgeMu = PTHREAD_MUTEX_INITIALIZER;
+static gm_fast_mutex_t g_fmtBridgeMu = GM_FAST_MUTEX_STATIC_INIT(GM_LOCK_RANK_POOL, "fmt_bridge_mu");
 
 static const RDNA4Fmt *gm_fmt_bridge(const gm_fmt_info_t *info) {
     if (!info) return NULL;
-    pthread_mutex_lock(&g_fmtBridgeMu);
+    gm_fast_mutex_lock(&g_fmtBridgeMu);
     for (uint32_t i = 0u; i < g_fmtBridgeCount; ++i) {
         if (g_fmtBridge[i].mtl == info->mtl_fmt && g_fmtBridge[i].vk == info->vk_fmt) {
             const RDNA4Fmt *res = &g_fmtBridge[i];
-            pthread_mutex_unlock(&g_fmtBridgeMu);
+            gm_fast_mutex_unlock(&g_fmtBridgeMu);
             return res;
         }
     }
@@ -113,7 +113,7 @@ static const RDNA4Fmt *gm_fmt_bridge(const gm_fmt_info_t *info) {
         dst->copyAspect = info->copy_aspect;
         res = dst;
     }
-    pthread_mutex_unlock(&g_fmtBridgeMu);
+    gm_fast_mutex_unlock(&g_fmtBridgeMu);
     return res;
 }
 
@@ -610,9 +610,9 @@ GARNET_INTERNAL BOOL rdna4_region_ok(RDNA4Texture *tex, MTLRegion r, NSUInteger 
 GARNET_INTERNAL RDNA4Texture *rdna4_v4_lookup_texture(uint64_t resId, id dev) {
     uint32_t slot = (uint32_t)(resId & 0xFFFFFFFFull);
     if (!slot) return nil;
-    pthread_mutex_lock(&g_texRegMu);
+    gm_fast_mutex_lock(&g_texRegMu);
     RDNA4Texture *t = [g_v4Textures objectForKey:@((uint64_t)slot)];
-    pthread_mutex_unlock(&g_texRegMu);
+    gm_fast_mutex_unlock(&g_texRegMu);
     if (t && dev && t->_dev && t->_dev != dev) return nil;
     return t;
 }
@@ -649,10 +649,10 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
         rdna4_v4_bindless_write_texture_ex(slot, tex->_view, lay, stv, tex->_fmt && (tex->_fmt->flags & RDNA4F_A8));
     }
 
-    pthread_mutex_lock(&g_texRegMu);
+    gm_fast_mutex_lock(&g_texRegMu);
     uint64_t winner = atomic_load_explicit(&tex->_v4ResId, memory_order_relaxed);
     if (winner) {
-        pthread_mutex_unlock(&g_texRegMu);
+        gm_fast_mutex_unlock(&g_texRegMu);
         gm_bindless_heap_retire(&RDNA4R.bindlessHeap, slot,
                                 atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire));
         return winner;
@@ -661,7 +661,7 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_resource_id(RDNA4Texture *tex) {
     [g_v4Textures setObject:tex forKey:@((uint64_t)slot)];
     atomic_store_explicit(&tex->_v4HeapIdx, slot, memory_order_release);
     atomic_store_explicit(&tex->_v4ResId, encoded, memory_order_release);
-    pthread_mutex_unlock(&g_texRegMu);
+    gm_fast_mutex_unlock(&g_texRegMu);
 
     return encoded;
 }
@@ -689,17 +689,17 @@ GARNET_INTERNAL uint32_t rdna4_v4_texture_level_base(RDNA4Texture *tex) {
     uint32_t base = rdna4_v4_bindless_alloc_level_run(mviews, nlv, tex->_fmt && (tex->_fmt->flags & RDNA4F_A8), compSer, &runId);
     if (!base || !runId) return slot;
 
-    pthread_mutex_lock(&g_texRegMu);
+    gm_fast_mutex_lock(&g_texRegMu);
     uint32_t winBase = atomic_load_explicit(&tex->_v4LevelBase, memory_order_relaxed);
     if (winBase) {
-        pthread_mutex_unlock(&g_texRegMu);
+        gm_fast_mutex_unlock(&g_texRegMu);
         rdna4_v4_bindless_retire_level_run(
             runId, atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire));
         return winBase;
     }
     tex->_v4LevelRunCount = runId;
     atomic_store_explicit(&tex->_v4LevelBase, base, memory_order_release);
-    pthread_mutex_unlock(&g_texRegMu);
+    gm_fast_mutex_unlock(&g_texRegMu);
     return base;
 }
 
@@ -707,13 +707,13 @@ GARNET_INTERNAL uint64_t rdna4_v4_texture_release(RDNA4Texture *tex) {
     if (!tex) return 0ull;
     uint64_t prev = atomic_exchange_explicit(&tex->_v4ResId, 0ull, memory_order_acq_rel);
     uint32_t slot = (uint32_t)(prev & 0xFFFFFFFFull);
-    pthread_mutex_lock(&g_texRegMu);
+    gm_fast_mutex_lock(&g_texRegMu);
     uint32_t runId = tex->_v4LevelRunCount;
     tex->_v4LevelRunCount = 0u;
     atomic_store_explicit(&tex->_v4HeapIdx, 0u, memory_order_release);
     atomic_store_explicit(&tex->_v4LevelBase, 0u, memory_order_release);
     if (slot) [g_v4Textures removeObjectForKey:@((uint64_t)slot)];
-    pthread_mutex_unlock(&g_texRegMu);
+    gm_fast_mutex_unlock(&g_texRegMu);
     if (!slot && !runId) return 0ull;
     uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
     if (slot) gm_bindless_heap_retire(&RDNA4R.bindlessHeap, slot, ser);

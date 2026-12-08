@@ -4,7 +4,7 @@
 CC ?= clang
 UNAME_S := $(shell uname -s)
 
-WARN_FLAGS := -std=c99 -Wall -Wextra -Werror
+WARN_FLAGS := -std=c11 -Wall -Wextra -Werror
 SAN_FLAGS := -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
 PLATFORM_DEFS := $(if $(filter Darwin,$(UNAME_S)),-D_DARWIN_C_SOURCE,)
 

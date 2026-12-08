@@ -77,7 +77,7 @@ GARNET_INTERNAL RDNA4Buffer *rdna4_dummy_buffer(id dev) {
     return r;
 }
 
-static uint64_t gm_v4_private_arena_addr(RDNA4CommandBuffer *cb, id dev, uint32_t slotBytes) {
+static GM_OBJC_EXT_RETAINED uint64_t gm_v4_private_arena_addr(RDNA4CommandBuffer *cb, id dev, uint32_t slotBytes) {
     if (!dev || slotBytes == 0u) return 0ull;
     uint64_t wantBytes = 0ull;
     if (!rdna4x_v4_private_arena_bytes(slotBytes, 16384ull, &wantBytes) || wantBytes == 0ull)
@@ -939,7 +939,7 @@ GARNET_INTERNAL BOOL rdna4_v4_create_set0_and_layout(const rdna4x_v4_bind_plan_t
                                               pushDescOut, NULL, err);
 }
 
-static RDNA4Texture *gm_slots_lookup_tex(const gm_stage_slots_t *slots, uint32_t slotIdx, id dev) {
+static GM_OBJC_EXT_RETAINED RDNA4Texture *gm_slots_lookup_tex(const gm_stage_slots_t *slots, uint32_t slotIdx, id dev) {
     if (!slots || slotIdx >= GM_STAGE_MAX_TEXS) return nil;
     uint64_t bit = (slotIdx < 64u) ? ((slots->tex_mask_lo >> slotIdx) & 1ull)
                                    : ((slots->tex_mask_hi >> (slotIdx - 64u)) & 1ull);
@@ -948,7 +948,7 @@ static RDNA4Texture *gm_slots_lookup_tex(const gm_stage_slots_t *slots, uint32_t
     return rid ? rdna4_v4_lookup_texture(rid, dev) : nil;
 }
 
-static RDNA4SamplerState *gm_slots_lookup_samp(const gm_stage_slots_t *slots, uint32_t slotIdx, id dev) {
+static GM_OBJC_EXT_RETAINED RDNA4SamplerState *gm_slots_lookup_samp(const gm_stage_slots_t *slots, uint32_t slotIdx, id dev) {
     if (!slots || slotIdx >= GM_STAGE_MAX_SAMPS) return nil;
     if (!((slots->samp_mask >> slotIdx) & 1u)) return nil;
     uint64_t rid = slots->samp_res_ids[slotIdx];
@@ -1150,7 +1150,7 @@ GARNET_INTERNAL BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
 }
 
 /* Populate Set-0 descriptors for all descriptor types and update buf_desc_residual in stage inputs. */
-static BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
+static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
                                    VkCommandBuffer cmd, VkPipelineBindPoint bp,
                                    VkPipelineLayout layout, VkDescriptorSetLayout dsl,
                                    BOOL usePush, BOOL useDescBuf,
@@ -1417,7 +1417,7 @@ static BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, id dev,
     return YES;
 }
 
-static BOOL gm_v4_prepare_stage_arg_spill(RDNA4CommandBuffer *cb, id dev,
+static GM_OBJC_EXT_RETAINED BOOL gm_v4_prepare_stage_arg_spill(RDNA4CommandBuffer *cb, id dev,
                                           const rdna4x_v4_bind_plan_t *plan,
                                           const rdna4x_v4_stage_plan_t *sp,
                                           rdna4x_v4_stage_inputs_t *inCopy,

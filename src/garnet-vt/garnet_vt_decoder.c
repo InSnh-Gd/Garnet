@@ -1760,7 +1760,7 @@ _Alignas(8) static const struct {
     VTVideoDecoderClass value;
 } decoderClass = { .value = { .version = 1, .startSession = start_decoder, .decodeFrame = decode_frame,
                              .copySupportedPropertyDictionary = decoder_properties,
-                             .finishDelayedFrames = (VTVideoDecoderFunction_TBD)finish_delayed_frames } };
+                             .finishDelayedFrames = finish_delayed_frames } };
 static const VTVideoDecoderVTable decoderTable = { .base.baseClass = &baseClass.value, .videoDecoderClass = &decoderClass.value };
 
 static OSStatus create_decoder(FourCharCode codec, CFAllocatorRef allocator, VTVideoDecoderRef *object) {

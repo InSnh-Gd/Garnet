@@ -720,7 +720,7 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
     for (NSUInteger i = 0; i < count; ++i) [self useResidencySet:residencySets[i]];
 }
 
-- (RDNA4Buffer *)rdna4BindStageRTPrimTable:(RDNA4ResourceBindings *)p rtSlots:(const RDNA4RTStageSlots *)rtSlots {
+- (RDNA4Buffer *)rdna4BindStageRTPrimTable:(RDNA4ResourceBindings *)p rtSlots:(const RDNA4RTStageSlots *)rtSlots GM_OBJC_DIRECT {
     if (!p || !p->rtPrimDataTable) return nil;
     rdna4rt_stage_prim_table_t tbl;
     memset(&tbl, 0, sizeof(tbl));
@@ -731,7 +731,7 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
     return buf;
 }
 
-- (void)rdna4BindStageRTPrimTable:(RDNA4ResourceBindings *)p {
+- (void)rdna4BindStageRTPrimTable:(RDNA4ResourceBindings *)p GM_OBJC_DIRECT {
     (void)[self rdna4BindStageRTPrimTable:p rtSlots:NULL];
 }
 
@@ -849,7 +849,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     return out.count ? out : nil;
 }
 
-- (void)rdna4HoldIOSurfaceUseCount:(RDNA4Texture *)t {
+- (void)rdna4HoldIOSurfaceUseCount:(RDNA4Texture *)t GM_OBJC_DIRECT {
     if (!t || !gm_cb_uc_inflight_enabled()) return;
     IOSurfaceRef surf = [t rdna4UCSurface];
     if (!surf) return;
@@ -861,7 +861,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     }
 }
 
-- (void)rdna4ReleaseIOSurfaceUseCounts {
+- (void)rdna4ReleaseIOSurfaceUseCounts GM_OBJC_DIRECT {
     if (!_ucSurfaces.count) return;
     for (id obj in _ucSurfaces) {
         IOSurfaceRef surf = (__bridge IOSurfaceRef)obj;
@@ -902,7 +902,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     }
 }
 
-- (BOOL)rdna4RecordWriteback:(RDNA4Texture *)t command:(VkCommandBuffer)cmd forceSync:(BOOL)forceSync {
+- (BOOL)rdna4RecordWriteback:(RDNA4Texture *)t command:(VkCommandBuffer)cmd forceSync:(BOOL)forceSync GM_OBJC_DIRECT {
     RDNA4Texture *root = t;
     while (root->_parentTex) root = root->_parentTex;
     if (!root->_ios || root->_iosLinear || root->_vsOwned) {
@@ -963,7 +963,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     if (drawable) [_presentDrawables addObject:@[ drawable, @(2), @(duration) ]];
 }
 
-- (RDNA4CommandSegment *)rdna4EnsureEventSegment {
+- (RDNA4CommandSegment *)rdna4EnsureEventSegment GM_OBJC_DIRECT {
     if (!_eventSegments) {
         _eventSegments = [NSMutableArray array];
     }
@@ -974,7 +974,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     return _curSegment;
 }
 
-- (BOOL)rdna4SealCurrentEventSegment {
+- (BOOL)rdna4SealCurrentEventSegment GM_OBJC_DIRECT {
     if (!_curSegment) return YES;
     if (_recording && _vk != VK_NULL_HANDLE) {
         if (_eventDirty.count) {
@@ -1061,7 +1061,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 }
 
 // The caller holds _commitMu so a direct wait cannot retire frames out of submission order.
-- (void)rdna4ChainIOSurfaceHandoff {
+- (void)rdna4ChainIOSurfaceHandoff GM_OBJC_DIRECT {
     if (!_hasIOSWritebacks) return;
     if (!_retireDoneSem) _retireDoneSem = dispatch_semaphore_create(0);
     _asyncCommitted = YES;
@@ -1071,7 +1071,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     _q->_lastIOSurfaceHandoff = _iosHandoff;
 }
 
-- (BOOL)rdna4WaitTimelineVal:(uint64_t)sigVal onComputeQueue:(BOOL)isCompute {
+- (BOOL)rdna4WaitTimelineVal:(uint64_t)sigVal onComputeQueue:(BOOL)isCompute GM_OBJC_DIRECT {
     if (!_q || !RDNA4R.ok || gm_vk_is_quarantined(&RDNA4R.coreDev)) return NO;
     /* Check global GPU hang flag on the RO WB seqno page without a syscall.
      * Do not compare gm_seqno_page_is_retired() against sigVal or _pser: RDNA4R.seqnoPage
@@ -1133,7 +1133,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     return NO;
 }
 
-- (BOOL)rdna4AwaitEventList:(NSArray *)waits {
+- (BOOL)rdna4AwaitEventList:(NSArray *)waits GM_OBJC_DIRECT {
     for (NSArray *wait in waits) {
         if (wait.count < 2) continue;
         id ev = wait[0];
@@ -1192,7 +1192,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     return YES;
 }
 
-- (void)rdna4FailAllEventSegmentSignalsFrom:(NSUInteger)startIdx {
+- (void)rdna4FailAllEventSegmentSignalsFrom:(NSUInteger)startIdx GM_OBJC_DIRECT {
     NSMutableArray *rem = [NSMutableArray array];
     for (NSUInteger i = startIdx; i < _eventSegments.count; ++i) {
         RDNA4CommandSegment *seg = _eventSegments[i];
@@ -1201,7 +1201,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     if (rem.count) rdna4_event_fail_signals(rem);
 }
 
-- (BOOL)rdna4SubmitAndWaitSingleCmd:(VkCommandBuffer)cmd isCompute:(BOOL)isCompute {
+- (BOOL)rdna4SubmitAndWaitSingleCmd:(VkCommandBuffer)cmd isCompute:(BOOL)isCompute GM_OBJC_DIRECT {
     if (cmd == VK_NULL_HANDLE || !RDNA4R.ok) return YES;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->queue_submit || !vk->wait_for_fences) return NO;
@@ -1356,11 +1356,11 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     return NO;
 }
 
-- (BOOL)rdna4SubmitAndWaitSingleCmd:(VkCommandBuffer)cmd {
+- (BOOL)rdna4SubmitAndWaitSingleCmd:(VkCommandBuffer)cmd GM_OBJC_DIRECT {
     return [self rdna4SubmitAndWaitSingleCmd:cmd isCompute:NO];
 }
 
-- (void)rdna4ExecuteEventSegmentsAsync {
+- (void)rdna4ExecuteEventSegmentsAsync GM_OBJC_DIRECT {
     if (_uploadVk != VK_NULL_HANDLE) {
         if (![self rdna4SubmitAndWaitSingleCmd:_uploadVk isCompute:(_uploadPool == (_q ? _q->_compPool : VK_NULL_HANDLE) && _uploadPool != VK_NULL_HANDLE)]) {
             [self rdna4Fail:rdna4_err(52, @"managed upload submit failed for event CB")];
@@ -1703,7 +1703,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     return submitted;
 }
 
-- (BOOL)rdna4SubmitCommitted:(NSError **)err {
+- (BOOL)rdna4SubmitCommitted:(NSError **)err GM_OBJC_DIRECT {
     if (rdna4_is_ws()) rdna4_present_iosurface(NULL, 0ull);
 
     if (_scheduleAfterPublish && _eventDirty.count && _vk == VK_NULL_HANDLE)
@@ -2484,7 +2484,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     }
 }
 
-- (void)rdna4CompleteWithHandlers:(NSArray *)handlers {
+- (void)rdna4CompleteWithHandlers:(NSArray *)handlers GM_OBJC_DIRECT {
     for (MTLCommandBufferHandler h in handlers) h((id<MTLCommandBuffer>)self);
     pthread_mutex_lock(&_retireMu);
     _completed = YES;
@@ -3374,7 +3374,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
     RDNA4R.coreDev.vk.cmd_pipeline_barrier(cmd, srcStage, dstStage, 0u, 1u, &mb, 0u, NULL, 0u, NULL);
 }
 
-- (BOOL)rdna4HasPendingBarrierForComputeConcurrent:(BOOL)allowConcurrent {
+- (BOOL)rdna4HasPendingBarrierForComputeConcurrent:(BOOL)allowConcurrent GM_OBJC_DIRECT {
     uint32_t dirty = _pendingBarrierMask;
     if (allowConcurrent) dirty &= ~GARNET_SEG_DIRTY_COMPUTE;
     return dirty != 0u;

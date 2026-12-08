@@ -43,7 +43,8 @@ typedef OSStatus (*VTVideoDecoderFunction_StartSession)(VTVideoDecoderRef, VTVid
 typedef OSStatus (*VTVideoDecoderFunction_DecodeFrame)(VTVideoDecoderRef, VTVideoDecoderFrame, CMSampleBufferRef,
                                                      VTDecodeFrameFlags, VTDecodeInfoFlags *);
 typedef OSStatus (*VTVideoDecoderFunction_CopySupportedPropertyDictionary)(VTVideoDecoderRef, CFDictionaryRef *);
-typedef OSStatus (*VTVideoDecoderFunction_TBD)();
+typedef OSStatus (*VTVideoDecoderFunction_FinishDelayedFrames)(VTVideoDecoderRef);
+typedef OSStatus (*VTVideoDecoderFunction_TBD)(void);
 typedef OSStatus (*VTVideoDecoderSessionFunction_SetPixelBufferAttributes)(VTVideoDecoderSession, CFDictionaryRef);
 typedef CVPixelBufferPoolRef (*VTVideoDecoderSessionFunction_GetPixelBufferPool)(VTVideoDecoderSession);
 
@@ -55,7 +56,7 @@ typedef struct {
     VTVideoDecoderFunction_TBD setProperties;
     VTVideoDecoderFunction_TBD copySerializableProperties;
     VTVideoDecoderFunction_TBD canAcceptFormatDescription;
-    VTVideoDecoderFunction_TBD finishDelayedFrames;
+    VTVideoDecoderFunction_FinishDelayedFrames finishDelayedFrames;
     VTVideoDecoderFunction_TBD reserved7;
     VTVideoDecoderFunction_TBD reserved8;
     VTVideoDecoderFunction_TBD reserved9;

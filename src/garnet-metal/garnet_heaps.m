@@ -188,6 +188,7 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
     self = [super init];
     if (!self) return nil;
     pthread_mutex_init(&_allocMu, NULL);
+    gm_fast_mutex_init(&_membersMu, GM_LOCK_RANK_POOL, "heap_members_mu");
     gm_heap_alloc_init(&_alloc, 0ull);
     gm_heap_alias_gate_init(&_aliasGate);
     if (!desc || desc.size == 0u ||
@@ -245,6 +246,7 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
     gm_heap_alloc_destroy(&_alloc);
     pthread_mutex_unlock(&_allocMu);
     pthread_mutex_destroy(&_allocMu);
+    gm_fast_mutex_destroy(&_membersMu);
 }
 
 - (MTLHeapType)type { return (MTLHeapType)_type; }
@@ -349,7 +351,8 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
 - (void)rdna4TrackResource:(id)resource {
     if (!resource) return;
     @autoreleasepool {
-        @synchronized (self) {
+        {
+            GM_FAST_MUTEX_GUARD(_gm_heap_lock, &_membersMu);
             [_members addObject:resource];
             if ([resource isKindOfClass:RDNA4Texture.class]) {
                 [_liveTextures addObject:resource];
@@ -374,7 +377,8 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
 - (NSArray *)rdna4LiveTextures {
     NSArray *snapshot = nil;
     @autoreleasepool {
-        @synchronized (self) {
+        {
+            GM_FAST_MUTEX_GUARD(_gm_heap_lock, &_membersMu);
             snapshot = _liveTextures.allObjects;
         }
     }
@@ -384,7 +388,8 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
 - (NSArray *)rdna4LiveResources {
     NSArray *snapshot = nil;
     @autoreleasepool {
-        @synchronized (self) {
+        {
+            GM_FAST_MUTEX_GUARD(_gm_heap_lock, &_membersMu);
             snapshot = _members.allObjects;
         }
     }
@@ -615,7 +620,8 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
     rdna4dc_caps caps = rdna4_device_caps();
     NSArray *snapshot = nil;
     @autoreleasepool {
-        @synchronized (self) {
+        {
+            GM_FAST_MUTEX_GUARD(_gm_heap_lock, &_membersMu);
             snapshot = _members.allObjects;
         }
     }
@@ -630,7 +636,7 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
 }
 
 - (BOOL)gmValidateStorage:(uint32_t)reqSm cpuCache:(uint32_t)reqCm hazard:(uint32_t)reqHz
-                hasOffset:(BOOL)hasOffset isTexture:(BOOL)isTexture what:(const char *)what {
+                hasOffset:(BOOL)hasOffset isTexture:(BOOL)isTexture what:(const char *)what GM_OBJC_DIRECT {
     if (!gm_heap_validate_resource_options((uint32_t)_type, (uint32_t)_sm, (uint32_t)_cm, (uint32_t)_hz,
                                            reqSm, reqCm, reqHz, hasOffset ? true : false,
                                            isTexture ? true : false)) {
@@ -643,7 +649,7 @@ static BOOL gm_heap_alloc_backing(const gm_heap_placement_t *plan, uint64_t fall
 }
 
 - (BOOL)gmValidateOptions:(MTLResourceOptions)options hasOffset:(BOOL)hasOffset
-                isTexture:(BOOL)isTexture what:(const char *)what {
+                isTexture:(BOOL)isTexture what:(const char *)what GM_OBJC_DIRECT {
     MTLResourceOptions pub = options & ~RDNA4_OPT_INTERNAL_MASK;
     return [self gmValidateStorage:(uint32_t)((pub >> 4) & 0xfu)
                           cpuCache:(uint32_t)(pub & 0xfu)

@@ -103,6 +103,28 @@ verify_release_amfianchor_policy() {
         fi
     fi
 }
+resolve_opt_pgo_mode() {
+    local var_name=$1 baseline=$2 requested=${3:-off}
+    if [ "$baseline" = 1 ]; then
+        printf 'off\n'
+        return 0
+    fi
+    case "$requested" in
+        off|generate|use) printf '%s\n' "$requested" ;;
+        *) fail "$var_name must be off, generate, or use: $requested" ;;
+    esac
+}
+resolve_opt_lto_passthrough() {
+    local baseline=$1 requested=${2:-thin}
+    if [ "$baseline" = 1 ]; then
+        printf 'off\n'
+        return 0
+    fi
+    case "$requested" in
+        thin|fat|off) printf '%s\n' "$requested" ;;
+        *) fail "GARNET_LTO_MODE must be thin, fat, or off: $requested" ;;
+    esac
+}
 verify_media_ext_bundle_layout() {
     local appex_dir=$1 links
     [ -d "$appex_dir" ] && [ ! -L "$appex_dir" ] \
@@ -541,6 +563,25 @@ EOF
         fail 'verify_release_amfianchor_policy accepted invalid opt-out value'
     fi
     printf 'build-all amfianchor release policy self-check passed\n'
+    [ "$(resolve_opt_pgo_mode GARNET_PGO 0 "")" = off ] \
+        || fail 'resolve_opt_pgo_mode default must be off'
+    [ "$(resolve_opt_pgo_mode GARNET_PGO 0 use)" = use ] \
+        || fail 'resolve_opt_pgo_mode must pass through use'
+    [ "$(resolve_opt_pgo_mode GARNET_METAL_PGO 1 use)" = off ] \
+        || fail 'resolve_opt_pgo_mode must force off under GARNET_OPT_BASELINE=1'
+    if (resolve_opt_pgo_mode GARNET_METAL_PGO 0 bogus) >/dev/null 2>&1; then
+        fail 'resolve_opt_pgo_mode accepted invalid mode'
+    fi
+    [ "$(resolve_opt_lto_passthrough 0 "")" = thin ] \
+        || fail 'resolve_opt_lto_passthrough default must be thin'
+    [ "$(resolve_opt_lto_passthrough 0 fat)" = fat ] \
+        || fail 'resolve_opt_lto_passthrough must pass through fat'
+    [ "$(resolve_opt_lto_passthrough 1 fat)" = off ] \
+        || fail 'resolve_opt_lto_passthrough must force off under GARNET_OPT_BASELINE=1'
+    if (resolve_opt_lto_passthrough 0 bogus) >/dev/null 2>&1; then
+        fail 'resolve_opt_lto_passthrough accepted invalid mode'
+    fi
+    printf 'build-all opt/pgo passthrough self-check passed\n'
     printf 'build-all label self-check passed\n'
     exit 0
 fi
@@ -814,13 +855,27 @@ if [ -n "${GARNET_WINE_WGL_ZINK_DIR:-}" ]; then
 fi
 printf 'build-all.sh: starting sequential build (global build concurrency limit 2)\n' >&2
 
+GARNET_OPT_BASELINE=${GARNET_OPT_BASELINE:-0}
+case "$GARNET_OPT_BASELINE" in
+    0|1) ;;
+    *) fail "GARNET_OPT_BASELINE must be 0 or 1: $GARNET_OPT_BASELINE" ;;
+esac
+GARNET_LTO_MODE=$(resolve_opt_lto_passthrough "$GARNET_OPT_BASELINE" "${GARNET_LTO_MODE:-thin}")
+GARNET_PGO=$(resolve_opt_pgo_mode GARNET_PGO "$GARNET_OPT_BASELINE" "${GARNET_PGO:-off}")
+GARNET_METAL_PGO=$(resolve_opt_pgo_mode GARNET_METAL_PGO "$GARNET_OPT_BASELINE" "${GARNET_METAL_PGO:-off}")
+
 if [ -z "${GARNET_RADV_LIB:-}" ]; then
-    GARNET_RADV_LIB=$(bash "$repo/tools/rdna4/build-radv.sh" "$GARNET_MESA_SRC" "$work/radv")
+    GARNET_RADV_LIB=$(GARNET_OPT_BASELINE="$GARNET_OPT_BASELINE" \
+        bash "$repo/tools/rdna4/build-radv.sh" "$GARNET_MESA_SRC" "$work/radv")
 else
     bash "$repo/tools/rdna4/radv-guard.sh" verify "$repo" "$GARNET_RADV_LIB"
 fi
 if [ -z "${GARNET_XLATE_LIB:-}" ]; then
-    GARNET_XLATE_LIB=$(bash "$repo/tools/rdna4/build-xlate.sh" "$GARNET_M2V_SRC" "$work/xlate")
+    GARNET_XLATE_LIB=$(GARNET_OPT_BASELINE="$GARNET_OPT_BASELINE" \
+        GARNET_LTO_MODE="$GARNET_LTO_MODE" \
+        GARNET_PGO="$GARNET_PGO" \
+        GARNET_PGO_DIR="${GARNET_PGO_DIR:-}" \
+        bash "$repo/tools/rdna4/build-xlate.sh" "$GARNET_M2V_SRC" "$work/xlate")
 else
     bash "$repo/tools/rdna4/xlate-guard.sh" verify "$repo" "$GARNET_XLATE_LIB"
 fi
@@ -954,7 +1009,12 @@ fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     make -C "$repo/src/garnet-pci-compat" all "MKSDK=$MKSDK" "BUILD=$work/pcibarcompat" SIGN=1 >&2
 fi
-SIGN=1 GARNET_SIGN_CA_DIR="" RDNA4_RELEASE="$RDNA4_RELEASE" zsh "$repo/src/garnet-metal/build.sh" >&2
+SIGN=1 GARNET_SIGN_CA_DIR="" RDNA4_RELEASE="$RDNA4_RELEASE" \
+    GARNET_OPT_BASELINE="$GARNET_OPT_BASELINE" \
+    GARNET_METAL_PGO="$GARNET_METAL_PGO" \
+    GARNET_METAL_PGO_DIR="${GARNET_METAL_PGO_DIR:-}" \
+    GARNET_METAL_ORDER_FILE="${GARNET_METAL_ORDER_FILE:-}" \
+    zsh "$repo/src/garnet-metal/build.sh" >&2
 bash "$repo/tools/rdna4/build-native-tools.sh" "$work/tools" >&2
 
 payload="$out/payload"
@@ -1475,6 +1535,9 @@ fi
     printf 'BUILD_METAL_OPTIONS=RDNA4_LAZY=%s RDNA4_9D=%s\n' \
         "${RDNA4_LAZY:-1}" "${RDNA4_9D:-1}"
     printf 'GARNET_OPT_BASELINE=%s\n' "${GARNET_OPT_BASELINE:-0}"
+    printf 'GARNET_LTO_MODE=%s\n' "${GARNET_LTO_MODE:-thin}"
+    printf 'GARNET_PGO=%s\n' "${GARNET_PGO:-off}"
+    printf 'GARNET_METAL_PGO=%s\n' "${GARNET_METAL_PGO:-off}"
     if [ -n "${GARNET_FFX_SDK:-}" ]; then
         printf 'BUILD_METAL_FSR3=builtin-hlsl\n'
     fi

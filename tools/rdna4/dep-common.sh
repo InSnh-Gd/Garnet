@@ -80,18 +80,19 @@ dep_checkout() {
 }
 
 dep_output() {
-    local path=$1 repo=$2 suffix=
-    case "$path" in /*) ;; *) path="$PWD/$path" ;; esac
-    while [ ! -d "$path" ]; do
-        [ ! -e "$path" ] && [ ! -L "$path" ] || dep_fail "not a directory: $path"
-        suffix="/$(basename "$path")$suffix"
-        path=$(dirname "$path")
+    # Never name a local variable `path`: in zsh, `path` is tied to $PATH and clobbers command lookup.
+    local out_path=$1 repo=$2 suffix=
+    case "$out_path" in /*) ;; *) out_path="$PWD/$out_path" ;; esac
+    while [ ! -d "$out_path" ]; do
+        [ ! -e "$out_path" ] && [ ! -L "$out_path" ] || dep_fail "not a directory: $out_path"
+        suffix="/$(basename "$out_path")$suffix"
+        out_path=$(dirname "$out_path")
     done
-    path=$(cd "$path" && pwd -P) || exit 1
+    out_path=$(cd "$out_path" && pwd -P) || exit 1
     case "$suffix/" in */../*|*/./*) dep_fail 'output has unresolved . or .. components' ;; esac
-    path="${path%/}$suffix"
-    case "$path/" in "$repo/"*) dep_fail 'output must be outside the repository' ;; esac
-    printf '%s\n' "${path:-/}"
+    out_path="${out_path%/}$suffix"
+    case "$out_path/" in "$repo/"*) dep_fail 'output must be outside the repository' ;; esac
+    printf '%s\n' "${out_path:-/}"
 }
 
 dep_check_exports() {

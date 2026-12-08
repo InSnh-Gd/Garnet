@@ -7,8 +7,11 @@
 # and produces build/GarnetMetal.bundle + build/GarnetMetal.bundle.tar.
 #
 # Optimization env vars:
-#   GARNET_OPT_BASELINE=0|1   Disable x86-64-v3, core -O3, and ThinLTO for A/B comparison.
-#   GARNET_DRY_RUN=0|1        Print resolved per-arch compiler/linker flags and exit without compiling.
+#   GARNET_OPT_BASELINE=0|1         Disable x86-64-v3, core -O3, math opts, ThinLTO, PGO, and order_file.
+#   GARNET_METAL_PGO=off|generate|use  Opt-in Apple Clang PGO for x86_64 GarnetMetal.bundle (default: off).
+#   GARNET_METAL_PGO_DIR=<dir>      Directory holding profraw/ and garnet-metal.profdata (outside repo).
+#   GARNET_METAL_ORDER_FILE=<file>  Optional ld64 symbol order file (-Wl,-order_file,<file>).
+#   GARNET_DRY_RUN=0|1              Print resolved per-arch compiler/linker flags and exit without compiling.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -29,7 +32,48 @@ RDNA4_RELEASE="${RDNA4_RELEASE:-0}"
 SIGN="${SIGN:-1}"
 BUILD_ARM64_SANITY="${BUILD_ARM64_SANITY:-0}"
 GARNET_OPT_BASELINE="${GARNET_OPT_BASELINE:-0}"
+GARNET_METAL_PGO="${GARNET_METAL_PGO:-off}"
+GARNET_METAL_PGO_DIR="${GARNET_METAL_PGO_DIR:-}"
+GARNET_METAL_ORDER_FILE="${GARNET_METAL_ORDER_FILE:-}"
 GARNET_DRY_RUN="${GARNET_DRY_RUN:-0}"
+
+if [ "${GARNET_OPT_BASELINE}" = "1" ]; then
+    GARNET_METAL_PGO="off"
+    GARNET_METAL_ORDER_FILE=""
+fi
+case "${GARNET_METAL_PGO}" in
+    off|generate|use) ;;
+    *)
+        echo "ERROR: invalid GARNET_METAL_PGO=${GARNET_METAL_PGO} (expected off|generate|use)" >&2
+        exit 1
+        ;;
+esac
+METAL_PGO_DIR=""
+METAL_PGO_PROFDATA=""
+if [ "${GARNET_METAL_PGO}" != "off" ]; then
+    if [ -z "${GARNET_METAL_PGO_DIR}" ]; then
+        echo "ERROR: GARNET_METAL_PGO=${GARNET_METAL_PGO} requires GARNET_METAL_PGO_DIR" >&2
+        exit 1
+    fi
+    if command -v dep_output >/dev/null 2>&1; then
+        METAL_PGO_DIR="$(dep_output "${GARNET_METAL_PGO_DIR}" "${REPO_ROOT}")"
+    else
+        METAL_PGO_DIR="${GARNET_METAL_PGO_DIR}"
+    fi
+    if [ "${GARNET_METAL_PGO}" = "use" ]; then
+        METAL_PGO_PROFDATA="${METAL_PGO_DIR}/garnet-metal.profdata"
+        if [ ! -s "${METAL_PGO_PROFDATA}" ]; then
+            echo "ERROR: GARNET_METAL_PGO=use requires non-empty ${METAL_PGO_PROFDATA} (run tools/rdna4/train-pgo-metal.sh first)" >&2
+            exit 1
+        fi
+    fi
+fi
+if [ -n "${GARNET_METAL_ORDER_FILE}" ]; then
+    if [ ! -s "${GARNET_METAL_ORDER_FILE}" ]; then
+        echo "ERROR: GARNET_METAL_ORDER_FILE must name an existing non-empty file: ${GARNET_METAL_ORDER_FILE}" >&2
+        exit 1
+    fi
+fi
 RAW_JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
 if command -v garnet_opt_lto_threads >/dev/null 2>&1; then
     JOBS="$(garnet_opt_lto_threads "${RAW_JOBS}")"
@@ -175,14 +219,24 @@ fi
 
 arch_opt_flags() {
     local arch="$1"
-    local march_flag="" core_opt="-O2" objc_opt="-O2" lto_compile="" lto_link="" lto_mode="off"
+    local march_flag="" core_opt="-O2" objc_opt="-O2" math_flags="" lto_compile="" lto_link="" lto_mode="off"
+    local pgo_mode="off" pgo_compile="" pgo_link="" order_file=""
     local lto_cache="${GARNET_LTO_CACHE_DIR:-${OUT_DIR}/.lto-cache-${arch}}"
     if [ "${GARNET_OPT_BASELINE}" != "1" ]; then
         if [ "${arch}" = "x86_64" ]; then
             march_flag="-march=x86-64-v3"
+            pgo_mode="${GARNET_METAL_PGO}"
+            if [ "${pgo_mode}" = "generate" ]; then
+                pgo_compile="-fprofile-instr-generate=${METAL_PGO_DIR}/profraw/metal-%p-%m.profraw"
+                pgo_link="-fprofile-instr-generate"
+            elif [ "${pgo_mode}" = "use" ]; then
+                pgo_compile="-fprofile-instr-use=${METAL_PGO_PROFDATA} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+            fi
+            order_file="${GARNET_METAL_ORDER_FILE}"
         fi
         # -O3 on pure-C hot core modules only; keep -O2 on ObjC .m to avoid ARC bloat.
         core_opt="-O3"
+        math_flags="-fno-math-errno -fno-trapping-math"
         lto_compile="-flto=thin"
         lto_link="-flto=thin -Wl,-cache_path_lto,${lto_cache}"
         lto_mode="thin"
@@ -190,10 +244,15 @@ arch_opt_flags() {
     GM_ARCH_MARCH="${march_flag}"
     GM_CORE_OPT="${core_opt}"
     GM_OBJC_OPT="${objc_opt}"
+    GM_MATH_FLAGS="${math_flags}"
     GM_LTO_COMPILE="${lto_compile}"
     GM_LTO_LINK="${lto_link}"
     GM_LTO_CACHE="${lto_cache}"
     GM_LTO_MODE="${lto_mode}"
+    GM_PGO_MODE="${pgo_mode}"
+    GM_PGO_COMPILE="${pgo_compile}"
+    GM_PGO_LINK="${pgo_link}"
+    GM_ORDER_FILE="${order_file}"
 }
 
 build_arch() {
@@ -205,15 +264,20 @@ build_arch() {
     arch_opt_flags "${arch}"
 
     if [ "${GARNET_DRY_RUN}" = "1" ]; then
-        printf 'ARCH=%s BASELINE=%s CORE_OPT=%s OBJC_OPT=%s DEBUG_INFO=-gline-tables-only MARCH=%s LTO_COMPILE=%s LTO_LINK=%s DEAD_STRIP=off\n' \
+        printf 'ARCH=%s BASELINE=%s CORE_OPT=%s OBJC_OPT=%s DEBUG_INFO=-gline-tables-only MARCH=%s LTO_COMPILE=%s LTO_LINK=%s DEAD_STRIP=off MATH_FLAGS=%s PGO_MODE=%s PGO_COMPILE=%s PGO_LINK=%s ORDER_FILE=%s\n' \
             "${arch}" "${GARNET_OPT_BASELINE}" "${GM_CORE_OPT}" "${GM_OBJC_OPT}" \
-            "${GM_ARCH_MARCH:-none}" "${GM_LTO_COMPILE:-none}" "${GM_LTO_LINK:-none}"
+            "${GM_ARCH_MARCH:-none}" "${GM_LTO_COMPILE:-none}" "${GM_LTO_LINK:-none}" \
+            "${GM_MATH_FLAGS:-none}" "${GM_PGO_MODE}" "${GM_PGO_COMPILE:-none}" \
+            "${GM_PGO_LINK:-none}" "${GM_ORDER_FILE:-none}"
         return 0
     fi
 
     mkdir -p "${obj_dir}"
     if [ -n "${GM_LTO_COMPILE}" ]; then
         mkdir -p "${GM_LTO_CACHE}"
+    fi
+    if [ "${GM_PGO_MODE}" = "generate" ] && [ -n "${METAL_PGO_DIR}" ]; then
+        mkdir -p "${METAL_PGO_DIR}/profraw"
     fi
 
     export GM_ARCH="${arch}"
@@ -225,7 +289,7 @@ build_arch() {
     export GM_9D="${RDNA4_9D}"
     export GM_RELEASE="${RDNA4_RELEASE}"
     export GM_FSR_OBJC_FLAGS="${FSR_OBJC_FLAGS}"
-    export GM_ARCH_MARCH GM_CORE_OPT GM_OBJC_OPT GM_LTO_COMPILE
+    export GM_ARCH_MARCH GM_CORE_OPT GM_OBJC_OPT GM_MATH_FLAGS GM_LTO_COMPILE GM_PGO_COMPILE
 
     local minver_flag=""
     if [ "${arch}" = "x86_64" ]; then
@@ -251,7 +315,7 @@ build_arch() {
                 effect="$1"
                 # shellcheck disable=SC2086
                 exec clang++ ${GM_VK_INC_FLAGS} -arch "${GM_ARCH}" ${GM_ARCH_MARCH} ${GM_MINVER_FLAG} -std=c++17 \
-                    -O2 -gline-tables-only ${GM_LTO_COMPILE} -Wall -Wextra -Werror -fvisibility=hidden \
+                    -O2 ${GM_MATH_FLAGS} -gline-tables-only ${GM_LTO_COMPILE} -Wall -Wextra -Werror -fvisibility=hidden \
                     -Wno-unknown-pragmas -include "${GM_FSR_PIN}/host-compat.h" \
                     -isystem "${GM_FSR_HOST}" -isystem "${GM_FSR_HOST}/include" -isystem "${GM_FSR_HOST}/src/shared" \
                     -I"${GM_REPO_ROOT}/src/garnet-fx" -I"${GM_REPO_ROOT}/sdk/include" \
@@ -265,7 +329,7 @@ build_arch() {
                 ml_src="$1"
                 # shellcheck disable=SC2086
                 exec clang++ ${GM_VK_INC_FLAGS} -arch "${GM_ARCH}" ${GM_ARCH_MARCH} ${GM_MINVER_FLAG} -std=c++17 \
-                    -O2 -gline-tables-only ${GM_LTO_COMPILE} -Wall -Wextra -Werror -fvisibility=hidden \
+                    -O2 ${GM_MATH_FLAGS} -gline-tables-only ${GM_LTO_COMPILE} -Wall -Wextra -Werror -fvisibility=hidden \
                     -I"${GM_REPO_ROOT}/src/garnet-fx" -I"${GM_REPO_ROOT}/sdk/include" \
                     -c "${GM_REPO_ROOT}/src/garnet-fx/${ml_src}.cpp" \
                     -o "${GM_OBJDIR}/${ml_src}.o"
@@ -278,7 +342,7 @@ build_arch() {
         src="$1"
         base="$(basename "${src}" .c)"
         # shellcheck disable=SC2086
-        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -std=c11 ${GM_CORE_OPT} -gline-tables-only ${GM_LTO_COMPILE} \
+        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -std=c11 ${GM_CORE_OPT} ${GM_MATH_FLAGS} -gline-tables-only ${GM_LTO_COMPILE} ${GM_PGO_COMPILE} \
             -fvisibility=hidden -Wall -Wextra -Werror -DGM_HAS_VULKAN=1 \
             -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" -I"${GM_SCRIPT_DIR}/pm4" \
             -I"${GM_REPO_ROOT}/src/garnet/src" -I"${GM_REPO_ROOT}/src/garnet-fx" \
@@ -293,7 +357,7 @@ build_arch() {
         src="$1"
         base="$(basename "${src}" .m)"
         # shellcheck disable=SC2086
-        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -fobjc-arc ${GM_OBJC_OPT} -gline-tables-only ${GM_LTO_COMPILE} \
+        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -fobjc-arc ${GM_OBJC_OPT} ${GM_MATH_FLAGS} -gline-tables-only ${GM_LTO_COMPILE} ${GM_PGO_COMPILE} \
             -fvisibility=hidden \
             -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" -I"${GM_SCRIPT_DIR}/pm4" \
             -I"${GM_REPO_ROOT}/src/garnet/src" -I"${GM_REPO_ROOT}/src/garnet-fx" \
@@ -308,6 +372,12 @@ build_arch() {
     set -- -arch "${arch}" -bundle -fvisibility=hidden
     if [ -n "${GM_LTO_COMPILE}" ]; then
         set -- "$@" "${GM_LTO_COMPILE}" "-Wl,-cache_path_lto,${GM_LTO_CACHE}"
+    fi
+    if [ -n "${GM_PGO_LINK}" ]; then
+        set -- "$@" "${GM_PGO_LINK}"
+    fi
+    if [ -n "${GM_ORDER_FILE}" ]; then
+        set -- "$@" "-Wl,-order_file,${GM_ORDER_FILE}"
     fi
     for obj in "${obj_dir}"/*.o; do
         set -- "$@" "${obj}"
@@ -347,7 +417,7 @@ build_arch() {
 
     strip -x "${out_bin}"
     if command -v garnet_opt_report_binary >/dev/null 2>&1; then
-        garnet_opt_report_binary "GarnetMetal.${arch}" "${out_bin}" "${GM_LTO_MODE}" "off"
+        garnet_opt_report_binary "GarnetMetal.${arch}" "${out_bin}" "${GM_LTO_MODE}" "${GM_PGO_MODE}"
     fi
 }
 

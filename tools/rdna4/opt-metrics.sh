@@ -67,17 +67,21 @@ garnet_opt_lto_threads() {
     fi
 }
 
-# Run a build/link command while capturing peak RSS on macOS (/usr/bin/time -l).
+# Run a build/link external command while capturing peak RSS on macOS (/usr/bin/time -l).
+# Note: macOS BSD /usr/bin/time has no -o flag and cannot exec shell functions; pass an
+# external executable (e.g. clang or env ...) and capture BSD time's stderr directly.
 # Sets GARNET_OPT_LAST_PEAK_RSS_MIB in the caller's environment.
 GARNET_OPT_LAST_PEAK_RSS_MIB=0
 garnet_opt_run_timed() {
     local label="$1"
     shift
     GARNET_OPT_LAST_PEAK_RSS_MIB=0
-    if [ "$(uname -s)" = "Darwin" ] && [ -x /usr/bin/time ]; then
+    local time_bin="${GARNET_OPT_TIME_BIN:-/usr/bin/time}"
+    if { [ "$(uname -s)" = "Darwin" ] || [ -n "${GARNET_OPT_TIME_BIN:-}" ]; } && [ -x "${time_bin}" ]; then
         local tlog rss_bytes rc=0
         tlog=$(mktemp "${TMPDIR:-/tmp}/garnet-opt-time.XXXXXX")
-        /usr/bin/time -l -o "${tlog}" "$@" || rc=$?
+        "${time_bin}" -l "$@" 2> "${tlog}" || rc=$?
+        cat "${tlog}" >&2
         rss_bytes=$(awk '/maximum resident set size/ { print $1; exit }' "${tlog}" 2>/dev/null || echo 0)
         rm -f "${tlog}"
         if [ -n "${rss_bytes}" ] && [ "${rss_bytes}" -gt 0 ] 2>/dev/null; then

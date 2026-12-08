@@ -761,7 +761,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     [self setBytes:bytes length:len atIndex:idx];
 }
 
-- (BOOL)rdna4EnsureGfxForCompute {
+- (BOOL)rdna4EnsureGfxForCompute GM_OBJC_DIRECT {
     if (!_cb || ![_cb rdna4CurrentSegmentIsCompute]) return (_vkCmd != VK_NULL_HANDLE);
     if (_pm4Active) {
         (void)[self rdna4FlushNativePM4Compute];
@@ -1035,7 +1035,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                                                                      who:"compute"];
 }
 
-- (BOOL)rdna4FlushNativePM4Compute {
+- (BOOL)rdna4FlushNativePM4Compute GM_OBJC_DIRECT {
     if (!_pm4Active) return NO;
     /* Finalize the PM4 IB and enqueue it into the CB's ordered segment list so
      * execution happens strictly at [cb commit] in Metal encoder order (never during encoding). */
@@ -1055,7 +1055,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                              dsl:(VkDescriptorSetLayout)dsl
                          usePush:(BOOL)usePush
                             plan:(const rdna4x_v4_bind_plan_t *)plan
-                          inputs:(const rdna4x_v4_stage_inputs_t *)cin {
+                          inputs:(const rdna4x_v4_stage_inputs_t *)cin GM_OBJC_DIRECT {
     const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
     const BOOL needSet0 = (_set0Dirty ||
                            layout != _boundSet0Layout ||
@@ -1112,7 +1112,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
  * indirect dispatch, RT triangle trace, TensorMatrix WMMA, and MPS Conv2D WMMA). */
 - (void)rdna4RecordComputeGrid:(const uint32_t[3])g local:(const uint32_t[3])l
                          exact:(BOOL)exact indirect:(BOOL)indirect
-                   indirectBuf:(RDNA4Buffer *)indBuf indirectOff:(NSUInteger)indOff {
+                   indirectBuf:(RDNA4Buffer *)indBuf indirectOff:(NSUInteger)indOff GM_OBJC_DIRECT {
     if (!_pso || !_cb || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
     RDNA4ComputePipelineState *realPso = [_pso rdna4Real] ?: _pso;
     if ([realPso noop]) return;

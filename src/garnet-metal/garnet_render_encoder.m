@@ -16,13 +16,6 @@
 - (uint64_t)rdna4LogBufferAddress;
 - (RDNA4RenderScratch *)rdna4AcquireRenderScratch:(BOOL *)ownedOut;
 - (void)rdna4ReleaseRenderScratch:(RDNA4RenderScratch *)sc owned:(BOOL)owned;
-- (void)rdna4AddInternalCompletedHandler:(void (^)(void))block;
-@end
-
-@interface RDNA4RenderPipelineState (GarnetRenderEncoderDynCrossTU)
-- (BOOL)rdna4HasDynamicVertexStride;
-- (BOOL)rdna4UsesViewportWithCount;
-- (VkPipeline)rdna4VkPipelineForDynamicRendering:(BOOL)dynRender sampleLocations:(BOOL)wantSampleLoc;
 @end
 
 static PFN_vkCreateRenderPass2 g_vkCreateRenderPass2 = NULL;
@@ -1015,7 +1008,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     return _sc;
 }
 
-- (void)rdna4ReleaseScratch {
+- (void)rdna4ReleaseScratch GM_OBJC_DIRECT {
     if (_sc) {
         if (_cb && [_cb respondsToSelector:@selector(rdna4ReleaseRenderScratch:owned:)]) {
             [_cb rdna4ReleaseRenderScratch:_sc owned:_scOwned];
@@ -1040,7 +1033,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
 - (void)setLineWidth:(float)w { (void)w; }
 
-- (void)rdna4EmitDepthStencilState:(VkCommandBuffer)cmd {
+- (void)rdna4EmitDepthStencilState:(VkCommandBuffer)cmd GM_OBJC_DIRECT {
     if (cmd == VK_NULL_HANDLE) return;
     if (_dsState) {
         const gm_depth_stencil_state_t *st = [_dsState rdna4State];
@@ -1073,7 +1066,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     _dsStateEmitted = YES;
 }
 
-- (void)rdna4FlushDynamicState {
+- (void)rdna4FlushDynamicState GM_OBJC_DIRECT {
     VkCommandBuffer cmd = _vkCmd;
     if (cmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
     if (_boundShaderObj) {
@@ -1097,7 +1090,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     _dynDirty = 0u;
 }
 
-- (void)rdna4EnsurePass {
+- (void)rdna4EnsurePass GM_OBJC_DIRECT {
     if (_inPass || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
     [_cb rdna4FlushPendingBarrierForGraphics];
 
@@ -1310,7 +1303,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     _eds3.dirty_mask = GM_EDS3_DIRTY_ALL;
 }
 
-- (void)rdna4TransitionBoundTexture:(RDNA4Texture *)t {
+- (void)rdna4TransitionBoundTexture:(RDNA4Texture *)t GM_OBJC_DIRECT GM_OBJC_EXT_RETAINED {
     if (!t || t->_img == VK_NULL_HANDLE || _vkCmd == VK_NULL_HANDLE) return;
     RDNA4Texture *root = t;
     while (root && root->_parentTex) root = root->_parentTex;
@@ -1592,7 +1585,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 }
 
 /* ---- Dynamic Store Actions & Vertex Amplification ---- */
-- (void)rdna4RebuildInitialRenderPass {
+- (void)rdna4RebuildInitialRenderPass GM_OBJC_DIRECT {
     if (_passStartedOnce || !_attCount || !RDNA4R.ok || !RDNA4R.coreDev.vk.create_render_pass) return;
     VkSubpassDescription sub = {
         .flags = (_fetch && RDNA4R.orderedColorAccess)
@@ -2201,7 +2194,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     return mask;
 }
 
-- (BOOL)rdna4FlushWS2DPM4 {
+- (BOOL)rdna4FlushWS2DPM4 GM_OBJC_DIRECT {
     if (!_ws2dCandidate || _ws2dLayerCount == 0u || _ws2dSubmitted || !_cb) return NO;
     _ws2dPass.layer_count = _ws2dLayerCount;
     /* Build the WS2D PM4 IB and enqueue it into the CB's ordered segment list so
@@ -2234,7 +2227,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 }
 
 /* ---- Draw preparation & execution ---- */
-- (BOOL)rdna4PrepareDrawTopology:(VkPrimitiveTopology)topo baseVertex:(uint32_t)baseVtx baseInstance:(uint32_t)baseInst {
+- (BOOL)rdna4PrepareDrawTopology:(VkPrimitiveTopology)topo baseVertex:(uint32_t)baseVtx baseInstance:(uint32_t)baseInst GM_OBJC_DIRECT {
     if (!_cb) return NO;
     if (_ws2dLayerCount > 0u) {
         (void)[self rdna4FlushWS2DPM4];
@@ -2538,7 +2531,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     return YES;
 }
 
-- (BOOL)rdna4PrepareDrawTopology:(VkPrimitiveTopology)topo {
+- (BOOL)rdna4PrepareDrawTopology:(VkPrimitiveTopology)topo GM_OBJC_DIRECT {
     return [self rdna4PrepareDrawTopology:topo baseVertex:0u baseInstance:0u];
 }
 
@@ -2686,7 +2679,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
              patchIndexOffset:(NSUInteger)patchOff
                  controlIndex:(id)cpBuf
            controlIndexOffset:(NSUInteger)cpOff
-                     indirect:(BOOL)indirect {
+                     indirect:(BOOL)indirect GM_OBJC_DIRECT {
     if (_ended || _hostWriteDropped || !_pso || !RDNA4R.ok) return NO;
     if (![_pso rdna4IsTessellation]) {
         [_cb rdna4Fail:@"drawPatches requires a tessellation render pipeline"];

@@ -36,7 +36,7 @@ ifeq ($(GARNET_OPT_BASELINE),1)
 OPT_FLAGS :=
 OPT_LINK :=
 else
-OPT_FLAGS := -march=x86-64-v3 -flto=thin
+OPT_FLAGS := -march=x86-64-v3 -flto=thin -fno-math-errno -fno-trapping-math
 OPT_LINK := -flto=thin -Wl,-cache_path_lto,$(BUILD)/.lto-cache
 endif
 TARGET_FLAGS := -target $(TARGET) $(OPT_FLAGS)

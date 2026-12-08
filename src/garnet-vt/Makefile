@@ -8,7 +8,7 @@ ifeq ($(GARNET_OPT_BASELINE),1)
 OPT_CFLAGS :=
 OPT_LDFLAGS :=
 else
-OPT_CFLAGS := -march=x86-64-v3 -flto=thin
+OPT_CFLAGS := -march=x86-64-v3 -flto=thin -fno-math-errno -fno-trapping-math
 OPT_LDFLAGS := -flto=thin -Wl,-cache_path_lto,$(BUILD)/.lto-cache
 endif
 

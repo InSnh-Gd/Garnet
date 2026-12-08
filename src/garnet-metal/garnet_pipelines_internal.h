@@ -18,15 +18,11 @@ typedef struct {
     VkPipelineLayout layout;
 } RDNA4RenderHandles;
 
-typedef struct {
+struct RDNA4RenderScratch {
     RDNA4StageState sv;
     RDNA4StageState sf;
     rdna4dc_enc dc;
-} RDNA4RenderScratch;
-
-@interface RDNA4RenderEncoder (RDNA4RenderScratchAccess)
-- (RDNA4RenderScratch *)rdna4EnsureScratch;
-@end
+};
 
 @interface RDNA4ResourceBindings : NSObject {
 @public
@@ -187,7 +183,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (VkPipelineLayout)layout;
 - (VkDescriptorSetLayout)dsl:(uint32_t)stage;
 - (BOOL)pushDesc;
-- (void)rdna4FillFast:(gm_render_pso_fast_t *)out;
+- (void)rdna4FillFast:(gm_render_pso_fast_t *)out GM_OBJC_DIRECT;
 - (void)rdna4SetReflection:(id)reflection;
 - (const uint32_t *)rdna4V4ConstexprIndices;
 - (VkPipelineLayout)icbLayout;
@@ -195,10 +191,10 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (VkDescriptorSetLayout)tessDsl;
 - (VkDescriptorSetLayout)icbTessDsl;
 - (uint32_t)tessSet;
-- (BOOL)rdna4HasFragment;
+- (BOOL)rdna4HasFragment GM_OBJC_DIRECT;
 - (BOOL)rdna4HasDS;
 - (BOOL)rdna4HasDepth;
-- (BOOL)rdna4IsRenderFallback;
+- (BOOL)rdna4IsRenderFallback GM_OBJC_DIRECT;
 - (BOOL)rdna4IsMeshPipeline;
 - (BOOL)rdna4HasAddressRegistry;
 - (const RDNA4PB *)pbV;
@@ -215,20 +211,23 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (uint32_t)fetchMax;
 - (BOOL)rdna4PrepareICBGPUVariant:(NSError **)err;
 - (VkPipeline)icbPipelineForTopology:(VkPrimitiveTopology)topo cull:(VkCullModeFlags)cull front:(VkFrontFace)front ds:(uint32_t)ds;
-- (MTLRenderPipelineDescriptor *)rdna4BaseDescriptor;
+- (MTLRenderPipelineDescriptor *)rdna4BaseDescriptor GM_OBJC_DIRECT;
 - (uint64_t)rdna4ICBToken;
-- (BOOL)rdna4ICBHasVsParams;
+- (BOOL)rdna4ICBHasVsParams GM_OBJC_DIRECT;
 - (BOOL)rdna4IsV4;
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan;
 - (RDNA4RenderPipelineState *)rdna4Real;
 - (VkFormat)rdna4DSVk;
 - (uint32_t)rdna4SampleCount;
-- (BOOL)rdna4IsTessellation;
+- (BOOL)rdna4IsTessellation GM_OBJC_DIRECT;
 - (const rdna4_tess_cfg_t *)tessCfg;
 - (const uint32_t *)needBindings;
 - (uint32_t)nNeed;
 - (BOOL)supportIndirectCommandBuffers;
-- (uint32_t)rdna4DSKey:(const RDNA4DSInfo *)dsi;
+- (uint32_t)rdna4DSKey:(const RDNA4DSInfo *)dsi GM_OBJC_DIRECT;
+- (BOOL)rdna4HasDynamicVertexStride GM_OBJC_DIRECT;
+- (BOOL)rdna4UsesViewportWithCount GM_OBJC_DIRECT;
+- (VkPipeline)rdna4VkPipelineForDynamicRendering:(BOOL)dynRender sampleLocations:(BOOL)wantSampleLoc GM_OBJC_DIRECT;
 @end
 
 @interface RDNA4ComputePipelineState : NSObject {
@@ -329,7 +328,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (VkPipeline)icbPipelineForLocal:(const uint32_t *)l;
 - (const RDNA4PB *)icbPb;
 - (uint32_t)icbNpb;
-- (BOOL)rdna4ICBAllowFallback;
+- (BOOL)rdna4ICBAllowFallback GM_OBJC_DIRECT;
 - (uint32_t)rdna4CopyCompiledLocals:(uint32_t (*)[3])outLocals maxCount:(uint32_t)maxCount GM_OBJC_DIRECT;
 - (const uint32_t *)nominalLocal;
 - (BOOL)noop;
@@ -337,7 +336,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (const rdna4_argument_scan_reflection_plan *)scanPlan;
 - (BOOL)rdna4HasAddressRegistry;
 - (BOOL)rdna4IsV4;
-- (BOOL)rdna4IsTensorMatrix;
+- (BOOL)rdna4IsTensorMatrix GM_OBJC_DIRECT;
 - (NSString *)rdna4MatmulPath;
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan;
 - (const uint32_t *)rdna4V4ConstexprIndices;
@@ -347,17 +346,17 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (uint32_t)pcOffset;
 - (int)mode;
 - (const RDNA4WorkgroupSpec *)rdna4WorkgroupSpec GM_OBJC_DIRECT;
-- (BOOL)rdna4LumaWorkgroup;
-- (BOOL)rdna4IsCacheable;
+- (BOOL)rdna4LumaWorkgroup GM_OBJC_DIRECT;
+- (BOOL)rdna4IsCacheable GM_OBJC_DIRECT;
 - (RDNA4ComputePipelineState *)rdna4Real;
-- (BOOL)rdna4HotRebuild;
-- (void)rdna4EnableICBForDescriptor:(MTLComputePipelineDescriptor *)descriptor;
-- (BOOL)rdna4ValidateTensorMatrixBindings:(const RDNA4StageState *)st cb:(RDNA4CommandBuffer *)cb dev:(id)dev;
+- (BOOL)rdna4HotRebuild GM_OBJC_DIRECT;
+- (void)rdna4EnableICBForDescriptor:(MTLComputePipelineDescriptor *)descriptor GM_OBJC_DIRECT;
+- (BOOL)rdna4ValidateTensorMatrixBindings:(const RDNA4StageState *)st cb:(RDNA4CommandBuffer *)cb dev:(id)dev GM_OBJC_DIRECT;
 - (void)rdna4SetReflection:(MTLComputePipelineReflection *)reflection;
 - (id)reflection;
-- (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent;
-- (BOOL)rdna4TraceUsesIFT;
-- (BOOL)rdna4V4TraceCommand:(VkCommandBuffer)cmd cb:(RDNA4CommandBuffer *)cb dev:(id)dev stageState:(const RDNA4StageState *)st pushBuf:(const uint8_t *)pushBuf extent:(const uint32_t *)extent;
+- (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent GM_OBJC_DIRECT;
+- (BOOL)rdna4TraceUsesIFT GM_OBJC_DIRECT;
+- (BOOL)rdna4V4TraceCommand:(VkCommandBuffer)cmd cb:(RDNA4CommandBuffer *)cb dev:(id)dev stageState:(const RDNA4StageState *)st pushBuf:(const uint8_t *)pushBuf extent:(const uint32_t *)extent GM_OBJC_DIRECT;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupBytes:(NSUInteger)bytes;

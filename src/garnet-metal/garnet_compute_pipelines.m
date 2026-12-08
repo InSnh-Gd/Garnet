@@ -82,10 +82,6 @@ typedef struct {
 }
 @end
 
-@interface RDNA4ComputePipelineState (GarnetPSOCache)
-- (BOOL)rdna4IsCacheable;
-@end
-
 static BOOL rdna4_comp_pso_cache_disabled(void) {
     const char *env = getenv("GARNET_NO_COMP_PSO_CACHE");
     return (env && env[0] == '1' && env[1] == '\0') ? YES : NO;

@@ -93,6 +93,17 @@ static inline void gm_mutex_destroy(gm_mutex_t *m) {
     pthread_mutex_destroy(&m->mu);
 }
 
+/* Compile out acyclic lock-rank stack checks in RDNA4_RELEASE=1 unless
+ * GARNET_LOCK_RANK_CHECK is defined. Outer gm_mutex_t locks still maintain
+ * per-thread depth so gm_memory_pool defers retire callbacks while any ranked
+ * mutex is held; leaf gm_fast_mutex_t skips TLS completely on the release path. */
+#if defined(RDNA4_RELEASE) && RDNA4_RELEASE && !defined(GARNET_LOCK_RANK_CHECK)
+#  define GM_LOCK_RANK_CHECK_ENABLED 0
+#else
+#  define GM_LOCK_RANK_CHECK_ENABLED 1
+#endif
+
+#if GM_LOCK_RANK_CHECK_ENABLED
 static GM_COLD void gm_lock_order_abort(const char *acq_name, gm_lock_rank_t acq_rank,
                                         const char *held_name, gm_lock_rank_t held_rank) {
     fprintf(stderr,
@@ -138,15 +149,43 @@ static inline void gm_lock_rank_pop(gm_lock_rank_t rank) {
         }
     }
 }
+#else
+static inline void gm_lock_rank_enter(gm_lock_rank_t rank, const char *name) {
+    (void)rank;
+    (void)name;
+}
+
+static inline void gm_lock_rank_push(gm_lock_rank_t rank, const char *name) {
+    (void)rank;
+    (void)name;
+}
+
+static inline void gm_lock_rank_pop(gm_lock_rank_t rank) {
+    (void)rank;
+}
+#endif
 
 static inline void gm_mutex_lock(gm_mutex_t *m) {
     gm_lock_rank_enter(m->rank, m->name);
     pthread_mutex_lock(&m->mu);
+#if GM_LOCK_RANK_CHECK_ENABLED
     gm_lock_rank_push(m->rank, m->name);
+#else
+    if (m->rank != GM_LOCK_RANK_NONE) {
+        gm_lock_tls()->depth++;
+    }
+#endif
 }
 
 static inline void gm_mutex_unlock(gm_mutex_t *m) {
+#if GM_LOCK_RANK_CHECK_ENABLED
     gm_lock_rank_pop(m->rank);
+#else
+    if (m->rank != GM_LOCK_RANK_NONE) {
+        gm_lock_tls_t *tls = gm_lock_tls();
+        if (tls->depth > 0u) tls->depth--;
+    }
+#endif
     pthread_mutex_unlock(&m->mu);
 }
 
@@ -165,6 +204,12 @@ typedef struct {
     gm_lock_rank_t  rank;
     const char     *name;
 } gm_fast_mutex_t;
+
+#ifdef __APPLE__
+#  define GM_FAST_MUTEX_STATIC_INIT(r, n) { OS_UNFAIR_LOCK_INIT, (r), (n) }
+#else
+#  define GM_FAST_MUTEX_STATIC_INIT(r, n) { PTHREAD_MUTEX_INITIALIZER, (r), (n) }
+#endif
 
 static inline void gm_fast_mutex_init(gm_fast_mutex_t *m, gm_lock_rank_t rank, const char *name) {
 #ifdef __APPLE__
@@ -202,6 +247,14 @@ static inline GM_HOT void gm_fast_mutex_unlock(gm_fast_mutex_t *m) {
     pthread_mutex_unlock(&m->mu);
 #endif
 }
+
+static inline void gm_fast_mutex_scope_unlock(gm_fast_mutex_t **mp) {
+    if (mp && *mp) gm_fast_mutex_unlock(*mp);
+}
+
+#define GM_FAST_MUTEX_GUARD(var, mu_ptr) \
+    gm_fast_mutex_t *var __attribute__((cleanup(gm_fast_mutex_scope_unlock), unused)) = (mu_ptr); \
+    if (var) gm_fast_mutex_lock(var)
 
 #ifdef GM_HAS_VULKAN
 #include "gm_radv_darwin_abi.h"
