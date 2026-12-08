@@ -31,9 +31,10 @@ test: $(BUILD)/test-provider $(LIBRARIES) $(BUILD)/test-image-plan $(BUILD)/test
 	"$(BUILD)/test-fsr3-shaders"
 	"$(BUILD)/test-frame-pacing"
 	"$(BUILD)/test-mlfg" "$(abspath $(BUILD))"
-	"$(BUILD)/test-denoised" "$(abspath $(BUILD))" "$(BUILD)/garnet_temporal_denoise.embedded.spv"
+	"$(BUILD)/test-denoised" "$(abspath $(BUILD))" "$(BUILD)/garnet_temporal_denoise.embedded.spv" "$(BUILD)/garnet_spatial_denoise.embedded.spv"
 	@if command -v spirv-val >/dev/null 2>&1; then \
 		spirv-val --target-env vulkan1.3 "$(BUILD)/garnet_temporal_denoise.embedded.spv"; \
+		spirv-val --target-env vulkan1.3 "$(BUILD)/garnet_spatial_denoise.embedded.spv"; \
 	fi
 
 PLUGIN_TEMPLATE_DIR := ../../../examples/fx-plugin-template
@@ -198,7 +199,7 @@ $(BUILD):
 $(BUILD)/test-provider: test-provider.c $(SOURCES) | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I.. $< ../garnet_fx_loader.c $(LDLIBS) -o "$@"
 
-$(BUILD)/test-denoised: test-denoised.c $(SOURCES) ../garnet_fx_denoised.h ../garnet_temporal_denoise_spv.h | $(BUILD)
+$(BUILD)/test-denoised: test-denoised.c $(SOURCES) ../garnet_fx_denoised.h ../garnet_temporal_denoise_spv.h ../garnet_spatial_denoise_spv.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I.. $< ../garnet_fx_loader.c $(LDLIBS) -lm -o "$@"
 
 $(BUILD)/test-image-plan: test-image-plan.c ../garnet_fx_image_plan.h ../garnet_fx_provider.h | $(BUILD)

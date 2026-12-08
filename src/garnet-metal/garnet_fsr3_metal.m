@@ -626,6 +626,10 @@ static VkResult garnet_fsr3_upload(void *context, const void *data, size_t bytes
                         .normal = images[8],
                         .denoise_strength_mask = images[11],
                         .transparency_overlay = images[12],
+                        .diffuse_albedo = images[6],
+                        .specular_albedo = images[7],
+                        .roughness = images[9],
+                        .specular_hit_distance = images[10],
                         .reversed_depth = (bool)reversedDepth,
                     };
                     memcpy(denoise.view_to_clip, extraCopy.view_to_clip, sizeof(denoise.view_to_clip));
