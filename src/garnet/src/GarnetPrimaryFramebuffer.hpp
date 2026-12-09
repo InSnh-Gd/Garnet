@@ -20,6 +20,7 @@ class GarnetDriver;
 // when GARNET_BOOTKC_LATEBIND=1).
 void     garnet_primary_fb_notify_driver_ready(GarnetDriver *driver);
 void     garnet_primary_fb_notify_accel_unavailable(GarnetDriver *driver);
+void     garnet_primary_fb_notify_accel_available(GarnetDriver *driver);
 void     garnet_primary_fb_notify_sleep(GarnetDriver *driver, bool enteringSleep);
 void     garnet_primary_fb_notify_wake(GarnetDriver *driver);
 void     garnet_primary_fb_on_shutdown(GarnetDriver *driver, uint32_t specifier);
@@ -37,6 +38,7 @@ void     garnet_primary_fb_notify_vbl_for_gpu(uint32_t gpuIdx, uint32_t otg);
 void     garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpd, bool isShortPulse, bool senseHigh);
 bool     garnet_primary_fb_prepare_for_secondary(GarnetDriver *driver, uint32_t secondarySegs);
 void     garnet_primary_fb_notify_secondary_inactive(GarnetDriver *driver);
+void     garnet_primary_fb_set_late_display_callback(void (*callback)(GarnetDriver *driver));
 
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -157,6 +159,7 @@ public:
     // Non-virtual lifecycle & subsystem helpers across the 6 Primary FB TUs.
     void     onDriverReady(GarnetDriver *driver);
     void     onAccelUnavailable(GarnetDriver *driver);
+    void     onAccelAvailable(GarnetDriver *driver);
     void     onSystemSleep(GarnetDriver *driver, bool enteringSleep);
     void     onSystemWake(GarnetDriver *driver);
     void     onSystemShutdown(GarnetDriver *driver, uint32_t specifier);
@@ -210,6 +213,7 @@ private:
     void publishTimingRangeProperty();
 
     // Modeset, HDR10, Audio, VRR (GarnetPrimaryFbModeset.cpp)
+    bool     coldBringupPrimaryLocked(GarnetDriver *driver, uint32_t preferredHpd = 0xFFFFFFFFu);
     IOReturn applyHardwareModeLocked(IODisplayModeID modeId, IOIndex depth,
                                      bool forceRetrain = false,
                                      bool deferPostModePolicy = false);
@@ -356,6 +360,7 @@ private:
     rdna4fbprimary::DesktopMetalGateIn fDesktopMetalGate {};
     bool                        fAccelUnavailable { false };
     bool                        fAccelUnavailNotified { false };
+    bool                        fAccelRuntimeDegraded { false };
     bool                        fAllow30Bit   { false };
     bool                        fHdrAdvOn     { false };
     bool                        fHdr10Gate    { false };

@@ -10,10 +10,13 @@
 #include "GarnetDriver.hpp"
 
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IORegistryEntry.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/version.h>
 #include <libkern/c++/OSData.h>
+#include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
@@ -46,6 +49,7 @@
 #include "amd/sdma_dcc.h"
 #include "amd/thm_telemetry_pure.h"
 #include "dcn/dcn.hpp"
+#include "dcn/primary_fb_pure.h"
 #include "fw/fw_table.h"
 
 #define super IOService
@@ -67,6 +71,8 @@ uint32_t                            gWatchdogParkedThisBoot { 0u };
 uint32_t                            gWatchdogStandby      { 0u };
 uint32_t                            gWatchdogArmedCount   { 0u };
 uint32_t                            gWatchdogNvramOk      { 0u };
+uint32_t                            gWatchdogPersistenceProven { 0u };
+char                                gWatchdogCurrentSig[kWatchdogSigMaxLen + 1u] {};
 
 // Hard kernel boot-deadline watchdog: if driver or primary framebuffer start()
 // stalls past the deadline, park NVRAM to count=2 and trigger a clean restart.
@@ -250,6 +256,115 @@ bool write_watchdog_nvram_count(uint32_t count) {
     return stored;
 }
 
+void read_current_os_version(char *out, size_t outCap) {
+    if (!out || outCap == 0u) return;
+    out[0] = '\0';
+    if (IORegistryEntry *root = IORegistryEntry::getRegistryRoot()) {
+        if (OSObject *prop = root->copyProperty("OS Build Version")) {
+            if (OSString *s = OSDynamicCast(OSString, prop)) {
+                const char *cs = s->getCStringNoCopy();
+                if (cs && cs[0] != '\0') {
+                    strlcpy(out, cs, outCap);
+                }
+            }
+            prop->release();
+        }
+    }
+}
+
+size_t read_watchdog_nvram_sig(char *out, size_t outCap) {
+    if (out && outCap > 0u) out[0] = '\0';
+    IOService *nvram = open_nvram_service();
+    if (!nvram) return 0u;
+    OSObject *prop = nvram->copyProperty(GARNET_WATCHDOG_SIG_NVRAM_KEY);
+    nvram->release();
+    if (!prop) return 0u;
+    size_t len = 0u;
+    if (OSData *data = OSDynamicCast(OSData, prop)) {
+        len = garnet_watchdog_parse_build_sig(
+            static_cast<const uint8_t *>(data->getBytesNoCopy()), data->getLength(), out, outCap);
+    } else if (OSString *str = OSDynamicCast(OSString, prop)) {
+        len = garnet_watchdog_parse_build_sig(
+            reinterpret_cast<const uint8_t *>(str->getCStringNoCopy()), str->getLength(), out, outCap);
+    }
+    prop->release();
+    return len;
+}
+
+bool write_watchdog_nvram_sig(const char *sig) {
+    if (!sig || sig[0] == '\0') return false;
+    const size_t len = strlen(sig);
+    if (len == 0u || len > kWatchdogSigMaxLen) return false;
+    char existing[kWatchdogSigMaxLen + 1u] {};
+    if (read_watchdog_nvram_sig(existing, sizeof(existing)) > 0u &&
+        !garnet_watchdog_build_sig_changed(existing, sig)) {
+        return true;
+    }
+    IOService *nvram = open_nvram_service();
+    if (!nvram) return false;
+    bool stored = false;
+    if (OSData *data = OSData::withBytes(sig, static_cast<unsigned int>(len))) {
+        stored = nvram->setProperty(GARNET_WATCHDOG_SIG_NVRAM_KEY, data);
+        data->release();
+        if (stored) {
+            const bool synced = nvram->setProperty("IONVRAM-SYNCNOW-PROPERTY", GARNET_WATCHDOG_SIG_NVRAM_KEY);
+            stored = synced;
+        }
+    }
+    nvram->release();
+    return stored;
+}
+
+bool pci_owns_boot_console(IOPCIDevice *pci) {
+    if (!pci) return false;
+    IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+    if (!bar0) return false;
+    const uint64_t phys = static_cast<uint64_t>(bar0->getPhysicalAddress());
+    const uint64_t size = static_cast<uint64_t>(bar0->getLength());
+    const PE_Video &v = PE_state.video;
+    const rdna4fbprimary::BootConsolePlan plan = rdna4fbprimary::planBootConsole(
+        phys, size,
+        static_cast<uint64_t>(v.v_baseAddr),
+        static_cast<uint32_t>(v.v_width),
+        static_cast<uint32_t>(v.v_height),
+        static_cast<uint32_t>(v.v_rowBytes));
+    return plan.valid && plan.ownsBootConsole;
+}
+
+bool sibling_rdna4_owns_boot_console(IOPCIDevice *selfPci) {
+    if (!selfPci) return false;
+    const uint64_t selfRegId = selfPci->getRegistryEntryID();
+    OSDictionary *match = IOService::serviceMatching("IOPCIDevice");
+    if (!match) return false;
+    OSIterator *it = IOService::getMatchingServices(match);
+    match->release();
+    if (!it) return false;
+
+    bool foundConsoleSibling = false;
+    while (OSObject *obj = it->getNextObject()) {
+        IOPCIDevice *cand = OSDynamicCast(IOPCIDevice, obj);
+        if (!cand || cand == selfPci) continue;
+        if (selfRegId != 0ull && cand->getRegistryEntryID() == selfRegId) continue;
+        if (cand->getProperty("Garnet,TeardownQuarantined")) continue;
+
+        const uint32_t vd = cand->configRead32(kIOPCIConfigVendorID);
+        const uint16_t vendor = static_cast<uint16_t>(vd & 0xFFFFu);
+        if (vendor != 0x1002u) continue;
+        const uint16_t device = static_cast<uint16_t>(vd >> 16);
+        const uint8_t rev = static_cast<uint8_t>(cand->configRead32(kIOPCIConfigRevisionID) & 0xFFu);
+        const amdgpu::AsicInfo *info = amdgpu::asic_from_pci(vendor, device);
+        if (!info || amdgpu::asic_is_kicker(device, rev) || !amdgpu::fw_chip_complete(info)) {
+            continue;
+        }
+        if (pci_owns_boot_console(cand)) {
+            foundConsoleSibling = true;
+            break;
+        }
+    }
+    it->release();
+    return foundConsoleSibling;
+}
+
 void boot_deadline_callback(thread_call_param_t, thread_call_param_t) {
     __atomic_fetch_add(&gBootDeadlineInFlight, 1u, __ATOMIC_ACQ_REL);
     if (__atomic_load_n(&gBootDeadlineDepth, __ATOMIC_ACQUIRE) != 0u) {
@@ -265,15 +380,24 @@ void boot_deadline_callback(thread_call_param_t, thread_call_param_t) {
                      phase, phaseName, sec);
 
             const bool parked = garnet_park_boot_watchdog_nvram();
+            const bool persistenceProven =
+                (__atomic_load_n(&gWatchdogPersistenceProven, __ATOMIC_ACQUIRE) != 0u);
 
             uint32_t wdArg = 1u;
             const bool wdBypass = PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
             uint32_t rebArg = 1u;
             const bool rebPresent = PE_parse_boot_argn("garnet-boot-hang-reboot", &rebArg, sizeof(rebArg));
-            if (!parked) {
+            if (!persistenceProven) {
+                if (GarnetDriver *drv = retain_active_driver()) {
+                    drv->setProperty("Garnet,WatchdogPersistence", "unproven");
+                    drv->release();
+                }
+                kprintf("Garnet: NVRAM persistence unproven across reboot — skipping auto-reboot to prevent boot loop\n");
+                RDNA4LOG("watchdog: NVRAM persistence unproven across reboot — skipping auto-reboot");
+            } else if (!parked) {
                 kprintf("Garnet: failed to verify parked NVRAM watchdog — skipping auto-reboot to prevent boot loop\n");
                 RDNA4LOG("watchdog: failed to verify parked NVRAM — skipping auto-reboot");
-            } else if (garnet_boot_hang_reboot_enabled(rebPresent, rebArg, wdBypass)) {
+            } else if (garnet_boot_hang_reboot_allowed(rebPresent, rebArg, wdBypass, persistenceProven)) {
                 kprintf("Garnet: triggering safe recovery reboot into parked VESA mode...\n");
                 IOSleep(500);
                 (void)PEHaltRestart(kPERestartCPU);
@@ -319,12 +443,14 @@ void free_boot_deadline_call() {
 
 const char *probe_verdict_name(garnetboot::ProbeVerdict v) {
     switch (v) {
-    case garnetboot::ProbeVerdict::Admit:              return "admit";
-    case garnetboot::ProbeVerdict::KillSwitch:         return "kill-switch";
-    case garnetboot::ProbeVerdict::UnsupportedPci:     return "unsupported-pci";
-    case garnetboot::ProbeVerdict::KickerSilicon:      return "kicker-silicon";
-    case garnetboot::ProbeVerdict::FirmwareIncomplete: return "firmware-incomplete";
-    case garnetboot::ProbeVerdict::WatchdogParked:     return "watchdog-parked";
+    case garnetboot::ProbeVerdict::Admit:               return "admit";
+    case garnetboot::ProbeVerdict::KillSwitch:          return "kill-switch";
+    case garnetboot::ProbeVerdict::UnsupportedPci:      return "unsupported-pci";
+    case garnetboot::ProbeVerdict::KickerSilicon:       return "kicker-silicon";
+    case garnetboot::ProbeVerdict::FirmwareIncomplete:  return "firmware-incomplete";
+    case garnetboot::ProbeVerdict::WatchdogParked:      return "watchdog-parked";
+    case garnetboot::ProbeVerdict::SafeBoot:            return "safe-boot";
+    case garnetboot::ProbeVerdict::RecoveryOrInstaller: return "recovery-or-installer";
     }
     return "unknown";
 }
@@ -410,44 +536,82 @@ bool garnet_arm_boot_watchdog_once(IOService *owner) {
         return false;
     }
     if (__atomic_load_n(&gWatchdogArmedThisBoot, __ATOMIC_ACQUIRE) == 0u) {
+        // Read persisted count & build signature BEFORE any NVRAM write on this boot
+        // so cross-reboot persistence proof (P1-2) cannot be fooled by in-RAM IODTNVRAM state.
         const uint32_t stored = read_watchdog_nvram_count();
+        char storedSig[kWatchdogSigMaxLen + 1u] {};
+        const size_t storedSigLen = read_watchdog_nvram_sig(storedSig, sizeof(storedSig));
+        char osVer[32] {};
+        read_current_os_version(osVer, sizeof(osVer));
+        char currentSig[kWatchdogSigMaxLen + 1u] {};
+        (void)garnet_watchdog_format_build_sig(osVer, version, GARNET_KEXT_BUILD,
+                                               currentSig, sizeof(currentSig));
+        strlcpy(gWatchdogCurrentSig, currentSig, sizeof(gWatchdogCurrentSig));
+
+        const bool persistenceProven =
+            garnet_watchdog_persistence_proven(stored, storedSigLen > 0u);
+        __atomic_store_n(&gWatchdogPersistenceProven, persistenceProven ? 1u : 0u, __ATOMIC_RELEASE);
+        const bool sigChanged = garnet_watchdog_build_sig_changed(storedSig, currentSig);
+        const char *persistStr = persistenceProven ? "proven" : "unproven";
+
         const WatchdogDecisionResult wd = garnet_watchdog_decide(true, wdBypass, stored);
         if (wd.decision == kWatchdogPark) {
             __atomic_store_n(&gWatchdogParkedThisBoot, 1u, __ATOMIC_RELEASE);
+            if (owner) {
+                owner->setProperty("Garnet,WatchdogPersistence", persistStr);
+                if (currentSig[0] != '\0') owner->setProperty("Garnet,WatchdogBuildSig", currentSig);
+            }
             if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
-            RDNA4LOG("watchdog: parked before hardware bring-up");
+            RDNA4LOG("watchdog: parked before hardware bring-up (persistence=%s)", persistStr);
             return false;
         }
         if (wd.decision == kWatchdogArm) {
-            if (!garnet_watchdog_should_write_on_start(stored, eagerArg, wdBypass)) {
+            if (!garnet_watchdog_should_write_on_start(stored, eagerArg, wdBypass, sigChanged)) {
                 __atomic_store_n(&gWatchdogStandby, 1u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gWatchdogArmedCount, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gWatchdogNvramOk, 1u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gWatchdogArmedThisBoot, 1u, __ATOMIC_RELEASE);
-                if (owner) owner->setProperty("Garnet,Watchdog", "standby");
+                if (owner) {
+                    owner->setProperty("Garnet,Watchdog", "standby");
+                    owner->setProperty("Garnet,WatchdogPersistence", persistStr);
+                    if (currentSig[0] != '\0') owner->setProperty("Garnet,WatchdogBuildSig", currentSig);
+                }
                 if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
-                RDNA4LOG("watchdog: standby (zero-wear NVRAM mode; in-RAM hang deadline active)");
+                RDNA4LOG("watchdog: standby (zero-wear NVRAM mode; persistence=%s sig=%s; in-RAM hang deadline active)",
+                         persistStr, currentSig);
                 return true;
             }
-            const bool ok = write_watchdog_nvram_count(wd.nextCount);
+            const bool countOk = write_watchdog_nvram_count(wd.nextCount);
+            const bool sigOk = (!sigChanged || currentSig[0] == '\0')
+                                   ? true
+                                   : write_watchdog_nvram_sig(currentSig);
+            const bool ok = countOk && sigOk;
             __atomic_store_n(&gWatchdogStandby, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gWatchdogArmedCount, wd.nextCount, __ATOMIC_RELEASE);
             __atomic_store_n(&gWatchdogNvramOk, ok ? 1u : 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gWatchdogArmedThisBoot, 1u, __ATOMIC_RELEASE);
             if (owner) {
                 owner->setProperty("Garnet,Watchdog", ok ? "armed" : "unavailable");
+                owner->setProperty("Garnet,WatchdogPersistence", persistStr);
+                if (currentSig[0] != '\0') owner->setProperty("Garnet,WatchdogBuildSig", currentSig);
                 if (ok) {
                     owner->setProperty("Garnet,WatchdogCount", static_cast<uint64_t>(wd.nextCount), 32);
                     owner->setProperty("Garnet,WatchdogFailCount", static_cast<uint64_t>(wd.nextCount), 32);
                 }
             }
             if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
-            RDNA4LOG("watchdog: %s for boot %u", ok ? "armed" : "nvram-unavailable", wd.nextCount);
+            RDNA4LOG("watchdog: %s for boot %u (persistence=%s sigChanged=%u sig=%s)",
+                     ok ? "armed" : "nvram-unavailable", wd.nextCount,
+                     persistStr, sigChanged ? 1u : 0u, currentSig);
             return true;
         }
         __atomic_store_n(&gWatchdogArmedThisBoot, 1u, __ATOMIC_RELEASE);
-        if (owner && wd.decision == kWatchdogBypassed) {
-            owner->setProperty("Garnet,Watchdog", "bypassed");
+        if (owner) {
+            if (wd.decision == kWatchdogBypassed) {
+                owner->setProperty("Garnet,Watchdog", "bypassed");
+            }
+            owner->setProperty("Garnet,WatchdogPersistence", persistStr);
+            if (currentSig[0] != '\0') owner->setProperty("Garnet,WatchdogBuildSig", currentSig);
         }
         if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
         return true;
@@ -456,10 +620,15 @@ bool garnet_arm_boot_watchdog_once(IOService *owner) {
     const bool ok = (__atomic_load_n(&gWatchdogNvramOk, __ATOMIC_ACQUIRE) != 0u);
     const uint32_t cnt = __atomic_load_n(&gWatchdogArmedCount, __ATOMIC_ACQUIRE);
     const bool parked = (__atomic_load_n(&gWatchdogParkedThisBoot, __ATOMIC_ACQUIRE) != 0u);
+    const bool persistenceProven = (__atomic_load_n(&gWatchdogPersistenceProven, __ATOMIC_ACQUIRE) != 0u);
+    char sigSnap[kWatchdogSigMaxLen + 1u] {};
+    strlcpy(sigSnap, gWatchdogCurrentSig, sizeof(sigSnap));
     if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
 
     if (parked) return false;
     if (owner) {
+        owner->setProperty("Garnet,WatchdogPersistence", persistenceProven ? "proven" : "unproven");
+        if (sigSnap[0] != '\0') owner->setProperty("Garnet,WatchdogBuildSig", sigSnap);
         if (wdBypass) {
             owner->setProperty("Garnet,Watchdog", "bypassed");
         } else if (standby) {
@@ -559,14 +728,29 @@ IOService *garnet_driver_for_pci_reg_id_retained(uint64_t pciRegId) {
 bool garnet_registry_claim_primary_fb(uint64_t pciRegId, IOService *fb, uint32_t *outIdx) {
     ensure_driver_locks();
     if (!gInstanceRegistryLock || !fb || pciRegId == 0ull) return false;
+    IOPCIDevice *fbPci = OSDynamicCast(IOPCIDevice, fb->getProvider());
+    const bool selfOwnsConsole = fbPci ? pci_owns_boot_console(fbPci) : false;
+    const bool sibConsole = (fbPci && !selfOwnsConsole) ? sibling_rdna4_owns_boot_console(fbPci) : false;
+
     IOLockLock(gInstanceRegistryLock);
-    // Fail-closed single-active-GPU gate until per-GPU n1c/DCN/ASIC teardown isolation lands:
-    // allow FB to join the already-claimed PCI device or claim the first slot, but decline a 2nd GPU.
+    // Fail-closed single-active-GPU gate with console-owner preference (P1-4):
+    // allow FB to join its already-claimed PCI device or claim slot 0, but yield
+    // to an unclaimed sibling RDNA4 device that owns the boot console.
+    const bool alreadyClaimedForSelf =
+        (gGpuRegistry.findByPciRegId(pciRegId) != garnet_inst::kInvalidGpuIndex);
     const bool otherGpuActive =
-        (gGpuRegistry.occupiedSlotCount() != 0u) &&
-        (gGpuRegistry.findByPciRegId(pciRegId) == garnet_inst::kInvalidGpuIndex);
-    const bool ok = !otherGpuActive && gGpuRegistry.claimPrimaryFb(pciRegId, fb, outIdx);
+        (gGpuRegistry.occupiedSlotCount() != 0u) && !alreadyClaimedForSelf;
+    const garnetboot::SingleGpuClaimVerdict verdict = garnetboot::single_gpu_claim_decide(
+        otherGpuActive,
+        selfOwnsConsole || alreadyClaimedForSelf,
+        sibConsole);
+    const bool ok = (verdict == garnetboot::SingleGpuClaimVerdict::Admit) &&
+                    gGpuRegistry.claimPrimaryFb(pciRegId, fb, outIdx);
     IOLockUnlock(gInstanceRegistryLock);
+    if (verdict == garnetboot::SingleGpuClaimVerdict::YieldToConsoleSibling) {
+        RDNA4LOG("primary-fb: yielding non-console RDNA4 regId=%#llx to boot-console RDNA4 sibling",
+                 static_cast<unsigned long long>(pciRegId));
+    }
     return ok;
 }
 
@@ -629,6 +813,27 @@ bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
 
     uint32_t garnetArg = 1u;
     const bool garnetPresent = PE_parse_boot_argn("garnet", &garnetArg, sizeof(garnetArg));
+    // Non-Garnet XNU boot-args use named constants (matching GarnetPrimaryFbCore.cpp)
+    // so bootargs_alias_test validates every Garnet boot-arg literal has a legacy alias.
+    static constexpr char kSafeBootArg[]      = "-x";
+    static constexpr char kRp0BootArg[]       = "rp0";
+    static constexpr char kRootDmgArg[]       = "root-dmg";
+    static constexpr char kAuthRootDmgArg[]   = "auth-root-dmg";
+    static constexpr char kContainerDmgArg[]  = "container-dmg";
+    uint32_t safeFlag = 0u;
+    const bool safeBoot = PE_parse_boot_argn(kSafeBootArg, &safeFlag, sizeof(safeFlag));
+    uint32_t rpFlag = 0u;
+    char dmgTmp[16] {};
+    const bool recoveryOrInstaller =
+        PE_parse_boot_argn(kRp0BootArg, &rpFlag, sizeof(rpFlag)) ||
+        PE_parse_boot_argn(kRp0BootArg, dmgTmp, sizeof(dmgTmp)) ||
+        PE_parse_boot_argn(kRootDmgArg, dmgTmp, sizeof(dmgTmp)) ||
+        PE_parse_boot_argn(kAuthRootDmgArg, dmgTmp, sizeof(dmgTmp)) ||
+        PE_parse_boot_argn(kContainerDmgArg, dmgTmp, sizeof(dmgTmp));
+    uint32_t safeOptInArg = 0u;
+    const bool safeOptInPresent = PE_parse_boot_argn("garnet-safe", &safeOptInArg, sizeof(safeOptInArg));
+    const bool garnetSafeOptIn = garnetboot::safe_opt_in_enabled(safeOptInPresent, safeOptInArg);
+
     uint32_t wdArg = 1u;
     const bool wdBypass = PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
     const bool wdParked = (__atomic_load_n(&gWatchdogParkedThisBoot, __ATOMIC_ACQUIRE) != 0u);
@@ -644,6 +849,9 @@ bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
         wdBypass,
         wdArmed,
         wdCount,
+        safeBoot,
+        recoveryOrInstaller,
+        garnetSafeOptIn,
     };
     const garnetboot::ProbeVerdict verdict = garnetboot::probe_gate(gateIn);
     if (verdict != garnetboot::ProbeVerdict::Admit) {
@@ -771,7 +979,7 @@ IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
         return nullptr;
     }
     pciVendor = 0x1002u;
-    if (score) *score = 10000;
+    if (score) *score = garnetboot::probe_score_for_console(10000, pci_owns_boot_console(pci));
     return this;
 }
 
@@ -807,20 +1015,34 @@ bool GarnetDriver::start(IOService *provider) {
                                : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pciDevice));
 
     // Bounded registry claim with fail-closed single-active-GPU admission gate
-    // until per-GPU n1c/DCN/ASIC/stop isolation lands.
+    // and console-owner preference (P1-4): yield a non-console RDNA4 GPU when an
+    // unclaimed sibling RDNA4 IOPCIDevice owns PE_state.video.
     {
+        const bool selfOwnsConsole = pci_owns_boot_console(pciDevice);
+        const bool sibConsole = !selfOwnsConsole && sibling_rdna4_owns_boot_console(pciDevice);
         uint32_t claimedIdx = garnet_inst::kInvalidGpuIndex;
+        garnetboot::SingleGpuClaimVerdict claimVerdict = garnetboot::SingleGpuClaimVerdict::DeclineOtherActive;
+        bool claimed = false;
+
         IOLockLock(gInstanceRegistryLock);
         const bool otherGpuActive =
             (gGpuRegistry.activeDriverCount() != 0u) ||
             ((gGpuRegistry.occupiedSlotCount() != 0u) &&
              (gGpuRegistry.findByPciRegId(regId) == garnet_inst::kInvalidGpuIndex));
-        const bool claimed = !otherGpuActive && gGpuRegistry.claimDriver(
-            regId, pciVendor, pciDeviceId, pciRevId, this, &bringup, asicInfo, &claimedIdx);
+        claimVerdict = garnetboot::single_gpu_claim_decide(otherGpuActive, selfOwnsConsole, sibConsole);
+        if (claimVerdict == garnetboot::SingleGpuClaimVerdict::Admit) {
+            claimed = gGpuRegistry.claimDriver(
+                regId, pciVendor, pciDeviceId, pciRevId, this, &bringup, asicInfo, &claimedIdx);
+        }
         IOLockUnlock(gInstanceRegistryLock);
         if (!claimed) {
-            RDNA4LOG("start: declining secondary RDNA4 GPU 1002:%04x rev 0x%02x (active GPU gate / duplicate regId=%#llx)",
-                     pciDeviceId, pciRevId, static_cast<unsigned long long>(regId));
+            if (claimVerdict == garnetboot::SingleGpuClaimVerdict::YieldToConsoleSibling) {
+                RDNA4LOG("start: yielding non-console RDNA4 GPU 1002:%04x rev 0x%02x (regId=%#llx) to boot-console RDNA4 sibling",
+                         pciDeviceId, pciRevId, static_cast<unsigned long long>(regId));
+            } else {
+                RDNA4LOG("start: declining secondary RDNA4 GPU 1002:%04x rev 0x%02x (active GPU gate / duplicate regId=%#llx)",
+                         pciDeviceId, pciRevId, static_cast<unsigned long long>(regId));
+            }
             releaseBootHoldOnFail();
             return false;
         }
@@ -1038,12 +1260,28 @@ bool GarnetDriver::start(IOService *provider) {
     garnet_boot_deadline_mark(kBootPhasePmInit);
     initPowerManagement();
 
+    // P0-2: Wire late-display HPD callback and DCN discovery display-candidate state
+    // BEFORE notifying PrimaryFB and launching the boot sequencer so unlit-GOP /
+    // non-console GPUs with a connected monitor arm display cleanly and headless
+    // boots promote on first HPD connect.
+    garnet_primary_fb_set_late_display_callback(&garnet_boot_note_hpd_display_available);
+    {
+        bool anyLitOtg = false;
+        uint32_t hpdSenseMask = 0u;
+        const bool hasDispCandidate =
+            rdna4dcn::dcn_has_lit_otg_or_hpd(this, &anyLitOtg, &hpdSenseMask);
+        noteDisplayCandidate(hasDispCandidate);
+        setProperty("Garnet,DisplayCandidate", hasDispCandidate);
+        setProperty("Garnet,DisplayLitOtg", anyLitOtg);
+        setProperty("Garnet,DisplayHpdMask", static_cast<uint64_t>(hpdSenseMask), 32);
+    }
+
     // Notify primary framebuffer BEFORE registerService() so hardware cursor, live EDID,
     // and VBL IRQ are armed before WindowServer unblocks.
     garnet_boot_deadline_mark(kBootPhaseFbNotify);
     garnet_primary_fb_notify_driver_ready(this);
 
-    // Hold WindowServer busy right before registerService() until GarnetAccelerator links or caps at 15 s.
+    // Hold WindowServer busy right before registerService() until GarnetAccelerator links or caps at 15 s (AuxKC) / 45 s (BootKC).
     garnet_boot_hold(this);
     registerService();
     const uint64_t tBootDone = core_now_ns();
@@ -1082,6 +1320,7 @@ void GarnetDriver::stop(IOService *provider) {
     isStopping = true;
     smcOpsQuiesceAndDrain();
     clear_ready_driver(this);
+    garnet_primary_fb_set_late_display_callback(nullptr);
     free_boot_deadline_call();
     garnet_boot_cancel(this);
     publishDisplayPeer(rdna4peer::kStateStopping);
@@ -1120,7 +1359,6 @@ void GarnetDriver::stop(IOService *provider) {
     amdgpu::n1c_sdma_user_shutdown(bringup);
     amdgpu::n1c_shutdown();
     amdgpu::n1c_timeline_shutdown(bringup);
-    amdgpu::n1c_iosurf_shadow_shutdown(bringup);
     amdgpu::trace_ring_teardown();
     if (linkAlive) {
         (void)amdgpu::vcn5::teardown(bringup);
@@ -1160,6 +1398,7 @@ void GarnetDriver::stop(IOService *provider) {
 }
 
 void GarnetDriver::free(void) {
+    garnet_primary_fb_set_late_display_callback(nullptr);
     release_driver_slot(this);
     gpuIndex = garnet_inst::kInvalidGpuIndex;
     amdgpu::fw_release_runtime();

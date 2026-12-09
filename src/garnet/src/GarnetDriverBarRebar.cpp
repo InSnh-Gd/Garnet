@@ -300,6 +300,7 @@ void GarnetDriver::locateBootFramebuffer() {
         static_cast<uint32_t>(v.v_rowBytes));
 
     if (plan.valid && plan.ownsBootConsole) {
+        bootConsoleOwned = true;
         bootFbPhys     = plan.consolePhys;
         bootFbSize     = plan.consoleLen;
         bootFbWidth    = plan.width;
@@ -315,8 +316,21 @@ void GarnetDriver::locateBootFramebuffer() {
                  (unsigned long long)vramBase,
                  rdna4fbprimary::isFullBarDisplayAperture(bar0Size) ? 1u : 0u);
     } else {
+        bootConsoleOwned = false;
+        if (plan.valid) {
+            // Reserve the non-console fallback aperture strictly below vramBase (matching
+            // AMDGarnetPrimaryFramebuffer::captureBootConsole) so unlit-GOP / non-console
+            // cold-bringup and headless->HPD promotion can acquire display leases and register peers.
+            bootFbPhys     = plan.consolePhys;
+            bootFbSize     = plan.consoleLen;
+            bootFbWidth    = plan.width;
+            bootFbHeight   = plan.height;
+            bootFbRowBytes = plan.rowBytes;
+            bootFbDepth    = 32u;
+        }
         vramBase = rdna4fbprimary::computeEarlyVramBase(bar0Size, /*hasBootConsole=*/false, 0ull, 0ull);
-        RDNA4LOG("console: non-console GPU vramBase=%#llx bar0=%#llx fullBar=%u",
+        RDNA4LOG("console: non-console GPU fallback=%#llx+%#llx vramBase=%#llx bar0=%#llx fullBar=%u",
+                 (unsigned long long)bootFbPhys, (unsigned long long)bootFbSize,
                  (unsigned long long)vramBase, (unsigned long long)bar0Size,
                  rdna4fbprimary::isFullBarDisplayAperture(bar0Size) ? 1u : 0u);
     }

@@ -82,6 +82,97 @@ static void test_coalescer_16_threads_and_65th_failopen(void) {
     garnet_xlate_inflight_destroy(&inf);
 }
 
+typedef struct {
+    garnet_xlate_inflight_t *inf;
+    const char              *sha;
+    uint64_t                 deadline_ns;
+    int                      role_out;
+    uint64_t                 elapsed_ns;
+    char                     err_out[GARNET_XLATE_ERR_MAX];
+} timed_follower_arg_t;
+
+static void *timed_follower_thread(void *arg) {
+    timed_follower_arg_t *a = (timed_follower_arg_t *)arg;
+    uint32_t slot = UINT32_MAX;
+    uint64_t t0 = garnet_xlate_mono_now_ns();
+    a->role_out = garnet_xlate_inflight_begin_timed(
+        a->inf, 'S', a->sha, a->deadline_ns, a->err_out, sizeof(a->err_out), &slot);
+    a->elapsed_ns = garnet_xlate_mono_now_ns() - t0;
+    if (a->role_out == GARNET_XLATE_LEADER) {
+        garnet_xlate_inflight_finish(a->inf, slot, 1, NULL);
+    }
+    return NULL;
+}
+
+static void test_coalescer_timed_deadline_and_slot_reclaim(void) {
+    garnet_xlate_inflight_t inf;
+    garnet_xlate_inflight_init(&inf);
+
+    char sha[65];
+    make_sha64(sha, 777u);
+
+    /* 1. Leader holds slot; short-deadline follower times out while long-deadline follower succeeds. */
+    uint32_t lead_slot = UINT32_MAX;
+    assert(garnet_xlate_inflight_begin(&inf, 'S', sha, NULL, 0u, &lead_slot) == GARNET_XLATE_LEADER);
+    assert(lead_slot < GARNET_XLATE_INFLIGHT_CAP);
+
+    const uint64_t now0 = garnet_xlate_mono_now_ns();
+    timed_follower_arg_t f_expired = {
+        .inf = &inf, .sha = sha, .deadline_ns = (now0 > 1000ull) ? (now0 - 1000ull) : 1ull,
+    };
+    timed_follower_arg_t f_short = {
+        .inf = &inf, .sha = sha, .deadline_ns = now0 + UINT64_C(25000000), /* +25 ms */
+    };
+    timed_follower_arg_t f_long = {
+        .inf = &inf, .sha = sha, .deadline_ns = now0 + UINT64_C(2000000000), /* +2 s */
+    };
+
+    /* Already-expired deadline returns GARNET_XLATE_FOLLOWER_TIMEOUT immediately without blocking. */
+    uint32_t exp_slot = UINT32_MAX;
+    int exp_role = garnet_xlate_inflight_begin_timed(
+        &inf, 'S', sha, f_expired.deadline_ns, f_expired.err_out, sizeof(f_expired.err_out), &exp_slot);
+    assert(exp_role == GARNET_XLATE_FOLLOWER_TIMEOUT);
+    assert(strstr(f_expired.err_out, "timed out") != NULL);
+
+    pthread_t th_short, th_long;
+    assert(pthread_create(&th_short, NULL, timed_follower_thread, &f_short) == 0);
+    assert(pthread_create(&th_long, NULL, timed_follower_thread, &f_long) == 0);
+
+    /* Wait until short follower has definitely timed out (70 ms), then finish leader. */
+    struct timespec sleep_ts = { .tv_sec = 0, .tv_nsec = 70000000 };
+    nanosleep(&sleep_ts, NULL);
+    garnet_xlate_inflight_finish(&inf, lead_slot, 1, NULL);
+
+    assert(pthread_join(th_short, NULL) == 0);
+    assert(pthread_join(th_long, NULL) == 0);
+
+    assert(f_short.role_out == GARNET_XLATE_FOLLOWER_TIMEOUT);
+    assert(strstr(f_short.err_out, "timed out") != NULL);
+    assert(f_short.elapsed_ns < UINT64_C(500000000));
+    assert(f_long.role_out == GARNET_XLATE_FOLLOWER_OK);
+    assert(inf.slots[lead_slot].active == 0 && inf.slots[lead_slot].waiters == 0u);
+
+    /* 2. Sole follower times out -> leader finishing later still reclaims the slot cleanly. */
+    uint32_t lead_slot2 = UINT32_MAX;
+    assert(garnet_xlate_inflight_begin(&inf, 'S', sha, NULL, 0u, &lead_slot2) == GARNET_XLATE_LEADER);
+    timed_follower_arg_t f_only = {
+        .inf = &inf, .sha = sha, .deadline_ns = garnet_xlate_mono_now_ns() + UINT64_C(20000000),
+    };
+    pthread_t th_only;
+    assert(pthread_create(&th_only, NULL, timed_follower_thread, &f_only) == 0);
+    assert(pthread_join(th_only, NULL) == 0);
+    assert(f_only.role_out == GARNET_XLATE_FOLLOWER_TIMEOUT);
+    assert(inf.slots[lead_slot2].active == 1 && inf.slots[lead_slot2].waiters == 0u);
+    garnet_xlate_inflight_finish(&inf, lead_slot2, 1, NULL);
+    assert(inf.slots[lead_slot2].active == 0 && inf.slots[lead_slot2].waiters == 0u);
+
+    /* Subsequent leader on same SHA succeeds cleanly. */
+    uint32_t lead_slot3 = UINT32_MAX;
+    assert(garnet_xlate_inflight_begin_timed(&inf, 'S', sha, UINT64_MAX, NULL, 0u, &lead_slot3) == GARNET_XLATE_LEADER);
+    garnet_xlate_inflight_finish(&inf, lead_slot3, 1, NULL);
+    garnet_xlate_inflight_destroy(&inf);
+}
+
 static void test_worker_pool_clean_shutdown(void) {
     gm_shader_xlate_ctx_t ctx;
     assert(gm_shader_xlate_ctx_init(&ctx, 4, 8u * 1024u * 1024u, GM_XLATE_MEMCACHE_DIR, NULL, false) == 0);
@@ -719,6 +810,7 @@ int main(int argc, char **argv) {
     test_alpha_attachment_export();
     test_compute_readonly_buffer_slots();
     test_coalescer_16_threads_and_65th_failopen();
+    test_coalescer_timed_deadline_and_slot_reclaim();
     test_worker_pool_clean_shutdown();
     test_spv_reflection_and_caps();
     test_atomic_disk_cache_memcache_and_hotswap();

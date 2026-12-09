@@ -528,8 +528,11 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     uint32_t consoleH = 0u;
 
     IOLockLock(fFbLock);
-    const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
     const bool isDp = fActiveOutput.found ? fActiveOutput.isDp : fIsDp;
+    const uint8_t rawSinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
+    const uint8_t sinkBpc = (isDp && fDpcdCaps.valid)
+                                ? rdna4aux::pconEffectiveMaxBpc(fDpcdCaps, rawSinkBpc)
+                                : rawSinkBpc;
     const bool canDpSwitch = fActiveOutput.found && fActiveOutput.isDp &&
                              fActiveOutput.auxValid && fDpcdCaps.valid;
     const bool allowOdm = canDpSwitch && rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
@@ -586,6 +589,14 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         if (kbps > 0ULL) maxBwBps = kbps * 1000ULL;
     }
     const uint8_t gatedColorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
+    const bool pconDscOk = !isDp || !fDpcdCaps.valid || rdna4aux::pconAllowsDsc(fDpcdCaps);
+    const bool dpDscUsable =
+        isDp && canDpSwitch && fDpcdCaps.valid && fDpcdCaps.dscSupported && pconDscOk &&
+        rdna4modeset::validateDscSinkStatic(fDpcdCaps, 8u, 8u * 16u, nullptr, allowOdm);
+    if (dpDscUsable) {
+        maxBwBps = rdna4fbprimary::effectiveMaxBandwidthBps(
+            maxBwBps, maxPclk, /*dscEffective=*/true, sinkBpc, gatedColorCap);
+    }
     const rdna4fbprimary::TimingRangeCaps caps =
         rdna4fbprimary::buildTimingRangeCaps(
             sinkBpc, gatedColorCap, fCtaCaps, maxPclk, maxBwBps, allowHdr10);
@@ -644,7 +655,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         static_assert(__builtin_offsetof(IODisplayTimingRangeV2, dscMaxSlicePerLine) == 0x10cu,
                       "IODisplayTimingRangeV2 dscMaxSlicePerLine offset drift");
 
-        const bool dscCap = isDp && fDpcdCaps.valid && fDpcdCaps.dscSupported;
+        const bool dscCap = isDp && fDpcdCaps.valid && fDpcdCaps.dscSupported && pconDscOk;
         const rdna4fbprimary::TimingRangeV2Spec s = rdna4fbprimary::buildTimingRangeV2Spec(
             caps, fModes.list.limits, dscCap, sinkBpc, gatedColorCap,
             dscCap ? rdna4aux::dscMaxSliceWidthPx(fDpcdCaps.dscMaxSliceWidth) : 0u,

@@ -365,6 +365,177 @@ static void test_probe_gate_and_headless_boot() {
 	       "secondary display bringup refused in headless mode");
 }
 
+static void test_agdc_transient_retry() {
+	using namespace garnetboot;
+	using namespace rdna4agdc;
+	// Every rdna4agdc::Status code classified explicitly: only transient demand-load/service-race
+	// statuses retry; fatal ABI/layout/start/disabled/already-published statuses stop immediately.
+	for (uint32_t st = 0u; st <= static_cast<uint32_t>(kStatusCount) + 2u; ++st) {
+		const bool wantTransient =
+			(st == kNoAgdc || st == kNoFamily || st == kNoFbPci ||
+			 st == kNoWrangler || st == kHeld);
+		expect(agdc_status_transient(st) == wantTransient,
+		       "agdc_status_transient classifies transient vs fatal/terminal AGDC statuses");
+	}
+	expect(!agdc_status_transient(kPublished), "kPublished is not transient");
+	expect(!agdc_status_transient(kAlready), "kAlready is not transient");
+	expect(!agdc_status_transient(kOff), "kOff is fatal (not retried)");
+	expect(!agdc_status_transient(kClassSize) && !agdc_status_transient(kCodeBytes) &&
+	       !agdc_status_transient(kVtable) && !agdc_status_transient(kSlide),
+	       "AGDC ABI/layout verification failures are never retried");
+	expect(!agdc_status_transient(kAlloc) && !agdc_status_transient(kStartFailed) &&
+	       !agdc_status_transient(kBadArg),
+	       "AGDC alloc/start/arg failures are never retried");
+
+	// Bounded backoff schedule: 50 -> 100 -> 200 -> 250 ms plateau, strictly positive and bounded.
+	expect(agdc_retry_delay_ms(0u) == 50u, "AGDC retry attempt 0 waits 50 ms");
+	expect(agdc_retry_delay_ms(1u) == 100u, "AGDC retry attempt 1 waits 100 ms");
+	expect(agdc_retry_delay_ms(2u) == 200u, "AGDC retry attempt 2 waits 200 ms");
+	expect(agdc_retry_delay_ms(3u) == 250u, "AGDC retry attempt 3 caps at 250 ms");
+	expect(agdc_retry_delay_ms(100u) == 250u, "AGDC retry delay stays capped at 250 ms");
+	expect(step_fits_cap(0u, agdc_retry_delay_ms(0u), kBootKcHoldCapMs),
+	       "AGDC retry step fits inside BootKC hold cap");
+	expect(!step_fits_cap(kBootKcHoldCapMs, agdc_retry_delay_ms(0u), kBootKcHoldCapMs),
+	       "AGDC retry stops cleanly at hold cap ceiling");
+}
+
+static void test_v026_boot_robustness() {
+	using namespace garnetboot;
+
+	// P1-1: Safe Boot (-x) and Recovery/Installer boot-args scanning & probe gate.
+	expect(boot_args_is_safe_mode("-x"), "bare -x detected as safe mode");
+	expect(boot_args_is_safe_mode("-v keepsyms=1 -x debug=0x100"), "-x among boot-args detected");
+	expect(!boot_args_is_safe_mode("-v -xfoo keepsyms=1"), "-xfoo is not -x");
+	expect(!boot_args_is_safe_mode(""), "empty boot-args is not safe mode");
+	expect(!boot_args_is_safe_mode(nullptr), "null boot-args is not safe mode");
+
+	expect(boot_args_is_recovery_or_installer("rp0"), "bare rp0 detected as recovery");
+	expect(boot_args_is_recovery_or_installer("-v root-dmg=file:///BaseSystem/BaseSystem.dmg"),
+	       "root-dmg=... detected as recovery/installer");
+	expect(boot_args_is_recovery_or_installer("auth-root-dmg=file:///macOS%20Install%20Data/BaseSystem.dmg -v"),
+	       "auth-root-dmg=... detected as installer");
+	expect(boot_args_is_recovery_or_installer("container-dmg=file:///System/Volumes/Update/SFR/BaseSystem.dmg"),
+	       "container-dmg=... detected as installer");
+	expect(!boot_args_is_recovery_or_installer("-v keepsyms=1 garnet=1"), "normal boot-args not recovery");
+	expect(!boot_args_is_recovery_or_installer("rp00 my-root-dmg=1"), "partial token names do not false-match");
+
+	expect(!safe_opt_in_enabled(false, 1u), "absent garnet-safe stays OFF");
+	expect(!safe_opt_in_enabled(true, 0u), "garnet-safe=0 stays OFF");
+	expect(!safe_opt_in_enabled(true, 2u), "garnet-safe=2 stays OFF");
+	expect(safe_opt_in_enabled(true, 1u), "garnet-safe=1 enables opt-in");
+
+	{
+		ProbeGateIn in = good_probe_in();
+		in.safeBoot = true;
+		expect(probe_gate(in) == ProbeVerdict::SafeBoot, "Safe Boot (-x) declines by default");
+		in.garnetSafeOptIn = true;
+		expect(probe_gate(in) == ProbeVerdict::Admit, "Safe Boot (-x) with garnet-safe=1 admits");
+	}
+	{
+		ProbeGateIn in = good_probe_in();
+		in.recoveryOrInstaller = true;
+		expect(probe_gate(in) == ProbeVerdict::RecoveryOrInstaller, "Recovery/Installer declines by default");
+		in.garnetSafeOptIn = true;
+		expect(probe_gate(in) == ProbeVerdict::Admit, "Recovery/Installer with garnet-safe=1 admits");
+	}
+	{
+		ProbeGateIn in = good_probe_in();
+		in.safeBoot = true;
+		in.recoveryOrInstaller = true;
+		in.asicSupported = false;
+		expect(probe_gate(in) == ProbeVerdict::UnsupportedPci, "unsupported PCI still filtered before SafeBoot");
+		in.asicSupported = true;
+		in.garnetArgPresent = true;
+		in.garnetArgValue = 0u;
+		expect(probe_gate(in) == ProbeVerdict::KillSwitch, "garnet=0 wins over SafeBoot");
+	}
+
+	// P1-4: Dual RDNA4 console-owner preference in single-active-GPU claim.
+	expect(single_gpu_claim_decide(false, true, false) == SingleGpuClaimVerdict::Admit,
+	       "console-owning RDNA4 claims when slot free");
+	expect(single_gpu_claim_decide(false, true, true) == SingleGpuClaimVerdict::Admit,
+	       "console-owning RDNA4 claims even if sibling flag set");
+	expect(single_gpu_claim_decide(false, false, true) == SingleGpuClaimVerdict::YieldToConsoleSibling,
+	       "non-console RDNA4 yields when sibling RDNA4 owns boot console");
+	expect(single_gpu_claim_decide(false, false, false) == SingleGpuClaimVerdict::Admit,
+	       "non-console RDNA4 admits when iGPU owns boot console (no RDNA4 console sibling)");
+	expect(single_gpu_claim_decide(true, true, false) == SingleGpuClaimVerdict::DeclineOtherActive,
+	       "second GPU declined once another GPU is already active");
+
+	// P1-7: AGDC/Wrangler graceful degradation & lateLinkOpen retention.
+	expect(kWranglerAgdcCapMs > 0u && kWranglerAgdcCapMs < kHoldCapMs,
+	       "Wrangler/AGDC budget stays strictly under AuxKC hold cap so accel offer still runs");
+	expect(should_degrade_offer_on_agdc_failure(Reason::Agdc, false, false),
+	       "AGDC failure degrades display and still offers accel");
+	expect(should_degrade_offer_on_agdc_failure(Reason::NoWrangler, false, false),
+	       "NoWrangler degrades display and still offers accel");
+	expect(should_degrade_offer_on_agdc_failure(Reason::HoldTimeout, false, false),
+	       "HoldTimeout on AGDC still degrades/offers when healthy");
+	expect(!should_degrade_offer_on_agdc_failure(Reason::Agdc, true, false),
+	       "cancel suppresses AGDC degraded offer");
+	expect(!should_degrade_offer_on_agdc_failure(Reason::NoWrangler, false, true),
+	       "GPU hang suppresses AGDC degraded offer");
+
+	expect(should_keep_late_link(State::Failed, Reason::HoldTimeout, true, false, false),
+	       "keep lateLinkOpen on HoldTimeout");
+	expect(should_keep_late_link(State::Failed, Reason::AccelTimeout, true, false, false),
+	       "keep lateLinkOpen on AccelTimeout");
+	expect(should_keep_late_link(State::Failed, Reason::Agdc, true, false, false),
+	       "keep lateLinkOpen on Agdc degradation");
+	expect(should_keep_late_link(State::Failed, Reason::NoWrangler, true, false, false),
+	       "keep lateLinkOpen on NoWrangler degradation");
+	expect(!should_keep_late_link(State::Failed, Reason::Agdc, false, false, false),
+	       "do not keep lateLinkOpen without active offer");
+	expect(!should_keep_late_link(State::Failed, Reason::Agdc, true, true, false),
+	       "do not keep lateLinkOpen when cancelled");
+	expect(!should_keep_late_link(State::Failed, Reason::NoWrangler, true, false, true),
+	       "do not keep lateLinkOpen when hung");
+	expect(!should_keep_late_link(State::Failed, Reason::Stopped, true, false, false),
+	       "do not keep lateLinkOpen on Stopped");
+	expect(!should_keep_late_link(State::Armed, Reason::None, true, false, false),
+	       "do not keep lateLinkOpen once Armed");
+
+	// P0-2: Decoupled display_boot_enabled(dispLatchedOn, hasConsoleFb, hasDisplayCandidate)
+	// and first-HPD late display promotion from ReadyHeadless.
+	expect(display_boot_enabled(true, false, true),
+	       "non-console/unlit-GOP GPU with DCN display candidate enables display boot");
+	expect(display_boot_enabled(true, true, false),
+	       "console GPU without explicit candidate flag still enables display boot");
+	expect(!display_boot_enabled(true, false, false),
+	       "truly headless GPU (no console, no display candidate) stays headless");
+	expect(!display_boot_enabled(false, true, true),
+	       "garnet-metal-disp=0 kill-switch overrides both console and display candidate");
+
+	expect(should_promote_headless_on_hpd(true, false, false, false, false, State::ReadyHeadless),
+	       "first HPD promotes ReadyHeadless when disp latch ON and healthy");
+	expect(should_promote_headless_on_hpd(true, false, false, false, false, State::Failed),
+	       "first HPD can promote Failed/late-link state when disp latch ON");
+	expect(!should_promote_headless_on_hpd(false, false, false, false, false, State::ReadyHeadless),
+	       "HPD promotion respects disp latch OFF kill-switch");
+	expect(!should_promote_headless_on_hpd(true, true, false, false, false, State::ReadyHeadless),
+	       "HPD promotion no-op when dispOn already true");
+	expect(!should_promote_headless_on_hpd(true, false, true, false, false, State::ReadyHeadless),
+	       "HPD promotion skipped when AGDC degraded");
+	expect(!should_promote_headless_on_hpd(true, false, false, true, false, State::ReadyHeadless),
+	       "HPD promotion blocked when cancelled");
+	expect(!should_promote_headless_on_hpd(true, false, false, false, true, State::ReadyHeadless),
+	       "HPD promotion blocked when GPU hung");
+	expect(!should_promote_headless_on_hpd(true, false, false, false, false, State::Armed),
+	       "HPD promotion no-op when already Armed");
+
+	expect(link_admits_late(State::ReadyHeadless, false, true, false, false),
+	       "link_admits_late admits ReadyHeadless once HPD re-opens lateLinkOpen");
+	expect(!link_admits_late(State::ReadyHeadless, false, false, false, false),
+	       "link_admits_late refuses ReadyHeadless when lateLinkOpen is closed");
+
+	// P2: Boot-thread generation fencing.
+	expect(!boot_thread_gen_current(0ull, 0ull), "generation 0 is never current");
+	expect(!boot_thread_gen_current(0ull, 1ull), "thread gen 0 rejected");
+	expect(boot_thread_gen_current(1ull, 1ull), "matching generation 1 is current");
+	expect(!boot_thread_gen_current(1ull, 2ull), "stale thread gen 1 fenced by newer gen 2");
+	expect(boot_thread_gen_current(42ull, 42ull), "matching generation 42 is current");
+}
+
 int main() {
 	test_boot_default();
 	test_precheck();
@@ -372,6 +543,8 @@ int main() {
 	test_tokens();
 	test_release_once_race();
 	test_probe_gate_and_headless_boot();
+	test_agdc_transient_retry();
+	test_v026_boot_robustness();
 	std::printf("garnet_boot_seq_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail == 0 ? 0 : 1;
 }

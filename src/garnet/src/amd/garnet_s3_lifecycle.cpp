@@ -420,7 +420,6 @@ static IOReturn runpm_wake_locked(RuntimePmController &ctl, bool skipBacoExit = 
     vcn5::resume(*ctl.bringup);
     n1c_timeline_s3_resume();
     (void)n1c_sdma_user_s3_resume(*ctl.bringup);
-    (void)n1c_iosurf_shadow_s3_resume(*ctl.bringup);
 
     fan_on_power_event(garnet_fan::PowerEvent::ResumeReady);
     if (ctl.bringup->dev->smuOnline && !ctl.bringup->dev->graphicsPowerQuarantined()) {
@@ -504,16 +503,12 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
         return;
     }
 
-    // Quiesce timelines, user SDMA rings, IOSurface shadows, and VCN mirroring S3 suspend.
+    // Quiesce timelines, user SDMA rings, and VCN mirroring S3 suspend.
     n1c_timeline_s3_quiesce();
     const IOReturn sqrc = n1c_sdma_user_s3_quiesce(*ctl.bringup, 200000u);
-    const IOReturn shrc = (sqrc == kIOReturnSuccess)
-                              ? n1c_iosurf_shadow_s3_quiesce(*ctl.bringup, 200000u)
-                              : sqrc;
-    if (shrc != kIOReturnSuccess) {
+    if (sqrc != kIOReturnSuccess) {
         n1c_timeline_s3_resume();
         (void)n1c_sdma_user_s3_resume(*ctl.bringup);
-        (void)n1c_iosurf_shadow_s3_resume(*ctl.bringup);
         n1c_pm_abort_suspend(*ctl.bringup);
         ctl.hysteresis.reset();
         return;
@@ -522,7 +517,6 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
         vcn5::resume(*ctl.bringup);
         n1c_timeline_s3_resume();
         (void)n1c_sdma_user_s3_resume(*ctl.bringup);
-        (void)n1c_iosurf_shadow_s3_resume(*ctl.bringup);
         n1c_pm_abort_suspend(*ctl.bringup);
         ctl.hysteresis.reset();
         return;
@@ -538,7 +532,6 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
             vcn5::resume(*ctl.bringup);
             n1c_timeline_s3_resume();
             (void)n1c_sdma_user_s3_resume(*ctl.bringup);
-            (void)n1c_iosurf_shadow_s3_resume(*ctl.bringup);
             n1c_pm_abort_suspend(*ctl.bringup);
             ctl.hysteresis.reset();
             runpm_publish_status(ctl, "refused:evict-oom");
@@ -554,7 +547,6 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
         vcn5::resume(*ctl.bringup);
         n1c_timeline_s3_resume();
         (void)n1c_sdma_user_s3_resume(*ctl.bringup);
-        (void)n1c_iosurf_shadow_s3_resume(*ctl.bringup);
         n1c_pm_abort_suspend(*ctl.bringup);
         fan_on_power_event(garnet_fan::PowerEvent::ResumeReady);
         if (ctl.bringup->dev->smuOnline && !ctl.bringup->dev->graphicsPowerQuarantined()) {

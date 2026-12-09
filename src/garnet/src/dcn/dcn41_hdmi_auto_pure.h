@@ -464,6 +464,11 @@ inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
 		res.reason = Reason::NoSafeMode;
 		return res;
 	}
+	if (rdna4aux::dpcdBranchHasNoSink(dpcd)) {
+		res.reason = Reason::Unplugged;
+		return res;
+	}
+	const uint64_t pconMaxPclkHz = rdna4aux::pconEffectiveMaxPixelClockHz(dpcd, 8u);
 	const uint8_t lanes = (dpcd.maxLaneCount > 4u) ? 4u : dpcd.maxLaneCount;
 	const uint8_t boardCap = dp_rate_code_for_max_mbps(maxLinkRateMbps);
 	const uint8_t sinkCap = rdna4modeset::clamp8b10bRate(dpcd.maxLinkRate);
@@ -479,6 +484,7 @@ inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
 	uint8_t bestRate = 0u;
 
 	auto minRateForTiming = [&](const rdna4edidmodes::DetailedTiming &t) -> uint8_t {
+		if (t.pixelClockHz > pconMaxPclkHz) return 0u;
 		const uint64_t reqKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, 8u);
 		static constexpr uint8_t kRates[4] = { 0x06u, 0x0au, 0x14u, 0x1eu };
 		for (uint8_t r : kRates) {
@@ -694,12 +700,14 @@ inline SecondaryFallbackLadder build_dp_fallback_ladder(const uint8_t *edid,
 	out.modes[out.count++] = primary;
 	out.failReason = Reason::Ok;
 
+	const uint64_t pconMaxPclkHz = rdna4aux::pconEffectiveMaxPixelClockHz(dpcd, 8u);
 	const uint8_t lanes = primary.dpLanes;
 	const uint8_t boardCap = dp_rate_code_for_max_mbps(maxLinkRateMbps);
 	const uint8_t sinkCap = rdna4modeset::clamp8b10bRate(dpcd.maxLinkRate);
 	const uint8_t maxRate = (sinkCap < boardCap) ? sinkCap : boardCap;
 
 	auto minRateForTiming = [&](const rdna4edidmodes::DetailedTiming &t) -> uint8_t {
+		if (t.pixelClockHz > pconMaxPclkHz) return 0u;
 		const uint64_t reqKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, 8u);
 		static constexpr uint8_t kRates[4] = { 0x06u, 0x0au, 0x14u, 0x1eu };
 		for (uint8_t r : kRates) {
@@ -825,6 +833,14 @@ inline bool route_valid(const SecondaryRoute &sec) {
 	       sec.pll < 4u && sec.hpd < 4u && sec.ddcLine < 6u;
 }
 
+// Convert a DisplayPort connector route to HDMI/DVI TMDS for passive DP++ (dual-mode) adapters
+// whose AUX channel is absent and whose EDID/SCDC lives on the shared I2C DDC pad.
+inline SecondaryRoute route_as_passive_dp_plus_hdmi(const SecondaryRoute &dpRoute) {
+	SecondaryRoute hdmi = dpRoute;
+	hdmi.isDp = false;
+	return hdmi;
+}
+
 inline bool route_conflicts_primary(const SecondaryRoute &sec,
                                     uint32_t primaryOtg,
                                     uint32_t primaryDig,
@@ -926,6 +942,34 @@ inline uint32_t build_secondary_routes_from_topology(const rdna4atom::DisplayTop
 	}
 	return (count > 0u) ? count
 	                    : build_secondary_routes(primaryOtg, primaryDig, primaryLink, primaryHpd, out);
+}
+
+// Build candidate primary cold-start routes from AtomBIOS DisplayObjectInfo when no OTG
+// was lit by EFI GOP (or after headless boot). If `preferredHpd < 4`, rotates the matching
+// connector to slot 0 so HPD-triggered cold bringup probes the newly connected port first.
+inline uint32_t build_primary_cold_routes_from_topology(const rdna4atom::DisplayTopology *topo,
+                                                        SecondaryRoute out[rdna4det::kNumPipes],
+                                                        uint32_t preferredHpd = 0xFFFFFFFFu) {
+	const uint32_t count = build_secondary_routes_from_topology(
+	    topo, /*primaryOtg=*/0xFFu, /*primaryDig=*/0xFFu,
+	    /*primaryLink=*/0xFFu, /*primaryHpd=*/0xFFu, out);
+	for (uint32_t i = 0u; i < count; ++i) {
+		out[i].displayIndex = 0u;
+		out[i].otg = 0u;
+	}
+	if (preferredHpd < 4u && count > 1u) {
+		for (uint32_t i = 1u; i < count; ++i) {
+			if (out[i].hpd == preferredHpd) {
+				const SecondaryRoute match = out[i];
+				for (uint32_t j = i; j > 0u; --j) {
+					out[j] = out[j - 1u];
+				}
+				out[0] = match;
+				break;
+			}
+		}
+	}
+	return count;
 }
 
 // Enforce DCN 4.01's single HDMI 2.1 FRL encoder limit (max_num_hdmi_frl_outputs = 1)

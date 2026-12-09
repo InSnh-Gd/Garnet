@@ -73,7 +73,8 @@ GARNET_INTERNAL void rdna4_fence_wait_pending(void *ctx, int slices) {
 static gm_seatbelt_latch_t g_seatbeltLatch = { 0 };
 static gm_admission_t      g_admission;
 static pthread_once_t      g_gateOnce = PTHREAD_ONCE_INIT;
-static pthread_once_t      g_radvOnce = PTHREAD_ONCE_INIT;
+static pthread_mutex_t     g_radvOpenMu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic bool        g_radvOpenDone = false;
 static _Atomic uint64_t    g_nextResUid = 1;
 static void               *g_radvHandle = NULL;
 static BOOL                g_verboseOn = NO;
@@ -283,7 +284,12 @@ static int gm_darwin_query_bar0_bytes(void *ctx, uint64_t *out_bar0, uint64_t *o
 #ifdef __APPLE__
 static gm_platform_ops_t gm_default_platform(void);
 
+typedef int (*gm_radv_get_conn_fn)(VkDevice dev, uint32_t *out_conn);
+
+static gm_radv_get_conn_fn   g_radvGetConn = NULL;
 static io_connect_t          g_grntConn = IO_OBJECT_NULL;
+static BOOL                  g_grntConnOwned = NO;
+static BOOL                  g_grntUseRadv = NO;
 static IONotificationPortRef g_grntNotifyPort = NULL;
 static dispatch_queue_t      g_grntNotifyQ = nil;
 static pthread_mutex_t       g_grntMu = PTHREAD_MUTEX_INITIALIZER;
@@ -304,11 +310,33 @@ static void gm_grnt_mach_async_trampoline(void *refcon, IOReturn result, void *a
     if (cb) cb(userCtx, (int)result, val);
 }
 
+static int gm_darwin_radv_grnt_call(void *ctx, uint32_t selector,
+                                    const uint64_t *in_scalar, uint32_t in_cnt,
+                                    uint64_t *out_scalar, uint32_t *out_cnt,
+                                    void *out_struct, size_t *out_struct_sz) {
+    (void)ctx;
+    if (RDNA4R.dev == VK_NULL_HANDLE || !RDNA4R.radvRdna4nCall) {
+        return (int)kIOReturnNotOpen;
+    }
+    return RDNA4R.radvRdna4nCall(RDNA4R.dev, selector,
+                                 in_cnt ? in_scalar : NULL, in_cnt,
+                                 NULL, 0u,
+                                 out_scalar, out_cnt,
+                                 out_struct, out_struct_sz);
+}
+
 static int gm_darwin_grnt_call(void *ctx, uint32_t selector,
                                const uint64_t *in_scalar, uint32_t in_cnt,
                                uint64_t *out_scalar, uint32_t *out_cnt,
                                void *out_struct, size_t *out_struct_sz) {
     (void)ctx;
+    if (g_grntUseRadv && RDNA4R.dev != VK_NULL_HANDLE && RDNA4R.radvRdna4nCall) {
+        return RDNA4R.radvRdna4nCall(RDNA4R.dev, selector,
+                                     in_cnt ? in_scalar : NULL, in_cnt,
+                                     NULL, 0u,
+                                     out_scalar, out_cnt,
+                                     out_struct, out_struct_sz);
+    }
     if (g_grntConn == IO_OBJECT_NULL) return (int)kIOReturnNotOpen;
     uint32_t sc = (out_scalar && out_cnt) ? *out_cnt : 0u;
     size_t st = (out_struct && out_struct_sz) ? *out_struct_sz : 0u;
@@ -329,6 +357,13 @@ static int gm_darwin_tier_call(void *ctx, uint32_t selector,
                                uint64_t *sout, uint32_t *nsout,
                                void *stout, size_t *stoutsz) {
     (void)ctx;
+    if (g_grntUseRadv && RDNA4R.dev != VK_NULL_HANDLE && RDNA4R.radvRdna4nCall) {
+        return RDNA4R.radvRdna4nCall(RDNA4R.dev, selector,
+                                     nsin ? sin : NULL, nsin,
+                                     stinsz ? stin : NULL, stinsz,
+                                     sout, nsout,
+                                     stout, stoutsz);
+    }
     if (g_grntConn == IO_OBJECT_NULL) return (int)kIOReturnNotOpen;
     uint32_t sc = (sout && nsout) ? *nsout : 0u;
     size_t st = (stout && stoutsz) ? *stoutsz : 0u;
@@ -399,56 +434,93 @@ static int gm_darwin_tier_unmap(void *ctx, uint32_t mem_handle, void *addr) {
 
 static void gm_darwin_init_grnt_tiers(void) {
     pthread_mutex_lock(&g_grntMu);
-    if (g_grntConn == IO_OBJECT_NULL) {
-        const char *kServices[2];
-        gm_darwin_service_order(kServices);
-        for (size_t i = 0u; i < 2u && g_grntConn == IO_OBJECT_NULL; ++i) {
-            io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(kServices[i]));
-            if (svc == IO_OBJECT_NULL) continue;
-            io_connect_t conn = IO_OBJECT_NULL;
-            kern_return_t kr = IOServiceOpen(svc, mach_task_self(), GARNETN_UC_TYPE, &conn);
-            IOObjectRelease(svc);
-            if (kr == KERN_SUCCESS && conn != IO_OBJECT_NULL) {
-                g_grntConn = conn;
+    bool probed = false;
+
+    /* Prefer RADV's already-open 'GRNT' session to avoid opening a second UC (which kernel
+     * single-WS-slot isolation deterministically rejects in WindowServer with kReasonWsAlreadyOpen). */
+    if (RDNA4R.dev != VK_NULL_HANDLE && RDNA4R.radvRdna4nCall != NULL) {
+        g_grntUseRadv = YES;
+        if (g_grntConn == IO_OBJECT_NULL && g_radvGetConn != NULL) {
+            uint32_t borrowed = 0u;
+            if (g_radvGetConn(RDNA4R.dev, &borrowed) == 0 && borrowed != 0u) {
+                g_grntConn = (io_connect_t)borrowed;
+                g_grntConnOwned = NO;
             }
         }
-    }
-    if (g_grntConn != IO_OBJECT_NULL) {
         gm_platform_ops_t plat = gm_default_platform();
         plat.grnt_call_fn = gm_darwin_grnt_call;
         if (gm_gate_probe_grnt(&plat, &RDNA4R.grntProbe)) {
-            if (!g_grntNotifyPort) {
-                g_grntNotifyPort = IONotificationPortCreate(0);
-                if (g_grntNotifyPort) {
-                    g_grntNotifyQ = dispatch_queue_create("org.garnet.metal.grnt-notify", DISPATCH_QUEUE_SERIAL);
-                    IONotificationPortSetDispatchQueue(g_grntNotifyPort, g_grntNotifyQ);
+            probed = true;
+        } else {
+            g_grntUseRadv = NO;
+            if (!g_grntConnOwned) {
+                g_grntConn = IO_OBJECT_NULL;
+            }
+        }
+    }
+
+    /* Standalone IOServiceOpen fallback ONLY outside WindowServer (or if RADV has no device),
+     * preserving compatibility with standalone test harnesses and older Mesa builds. */
+    if (!probed && (!rdna4_is_ws() || RDNA4R.dev == VK_NULL_HANDLE)) {
+        if (g_grntConn == IO_OBJECT_NULL) {
+            const char *kServices[2];
+            gm_darwin_service_order(kServices);
+            for (size_t i = 0u; i < 2u && g_grntConn == IO_OBJECT_NULL; ++i) {
+                io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(kServices[i]));
+                if (svc == IO_OBJECT_NULL) continue;
+                io_connect_t conn = IO_OBJECT_NULL;
+                kern_return_t kr = IOServiceOpen(svc, mach_task_self(), GARNETN_UC_TYPE, &conn);
+                IOObjectRelease(svc);
+                if (kr == KERN_SUCCESS && conn != IO_OBJECT_NULL) {
+                    g_grntConn = conn;
+                    g_grntConnOwned = YES;
                 }
             }
-            gm_grnt_tier_ops_t tops = {
-                .ctx = NULL,
-                .call_method = gm_darwin_tier_call,
-                .call_async_method = g_grntNotifyPort ? gm_darwin_tier_call_async : NULL,
-                .map_memory = gm_darwin_tier_map,
-                .unmap_memory = gm_darwin_tier_unmap,
-                .now_ns = gm_posix_now_ns,
-            };
-            (void)gm_seqno_page_attach(&RDNA4R.seqnoPage, &tops, RDNA4R.grntProbe.info_flags);
-            gm_timeline_sync_init(&RDNA4R.timelineSync, &tops, RDNA4R.grntProbe.info_flags);
-            gm_umq_session_init(&RDNA4R.umqSession, &tops, RDNA4R.grntProbe.info_flags);
-            struct rdna4n_info infoSnap;
-            memset(&infoSnap, 0, sizeof(infoSnap));
-            infoSnap.flags = RDNA4R.grntProbe.info_flags;
-            infoSnap.vram_pressure_level = RDNA4R.grntProbe.vram_pressure_level;
-            infoSnap.vram_pressure_util_permille = RDNA4R.grntProbe.vram_pressure_util_permille;
-            infoSnap.vram_free_bytes = RDNA4R.grntProbe.vram_free_bytes;
-            infoSnap.vram_budget_bytes = RDNA4R.grntProbe.vram_budget_bytes;
-            gm_vram_pressure_update(&RDNA4R.vramPressure, &infoSnap);
-            atomic_store_explicit(&g_lastVramTickNs, gm_posix_now_ns(NULL), memory_order_relaxed);
-        } else {
-            IOServiceClose(g_grntConn);
-            g_grntConn = IO_OBJECT_NULL;
-            gm_vram_pressure_init(&RDNA4R.vramPressure);
         }
+        if (g_grntConn != IO_OBJECT_NULL) {
+            gm_platform_ops_t plat = gm_default_platform();
+            plat.grnt_call_fn = gm_darwin_grnt_call;
+            if (gm_gate_probe_grnt(&plat, &RDNA4R.grntProbe)) {
+                probed = true;
+            } else {
+                if (g_grntConnOwned) {
+                    IOServiceClose(g_grntConn);
+                }
+                g_grntConn = IO_OBJECT_NULL;
+                g_grntConnOwned = NO;
+            }
+        }
+    }
+
+    if (probed) {
+        const bool hasConn = (g_grntConn != IO_OBJECT_NULL);
+        if (hasConn && !g_grntNotifyPort) {
+            g_grntNotifyPort = IONotificationPortCreate(0);
+            if (g_grntNotifyPort) {
+                g_grntNotifyQ = dispatch_queue_create("org.garnet.metal.grnt-notify", DISPATCH_QUEUE_SERIAL);
+                IONotificationPortSetDispatchQueue(g_grntNotifyPort, g_grntNotifyQ);
+            }
+        }
+        gm_grnt_tier_ops_t tops = {
+            .ctx = NULL,
+            .call_method = gm_darwin_tier_call,
+            .call_async_method = (hasConn && g_grntNotifyPort) ? gm_darwin_tier_call_async : NULL,
+            .map_memory = hasConn ? gm_darwin_tier_map : NULL,
+            .unmap_memory = hasConn ? gm_darwin_tier_unmap : NULL,
+            .now_ns = gm_posix_now_ns,
+        };
+        (void)gm_seqno_page_attach(&RDNA4R.seqnoPage, &tops, RDNA4R.grntProbe.info_flags);
+        gm_timeline_sync_init(&RDNA4R.timelineSync, &tops, RDNA4R.grntProbe.info_flags);
+        gm_umq_session_init(&RDNA4R.umqSession, &tops, RDNA4R.grntProbe.info_flags);
+        struct rdna4n_info infoSnap;
+        memset(&infoSnap, 0, sizeof(infoSnap));
+        infoSnap.flags = RDNA4R.grntProbe.info_flags;
+        infoSnap.vram_pressure_level = RDNA4R.grntProbe.vram_pressure_level;
+        infoSnap.vram_pressure_util_permille = RDNA4R.grntProbe.vram_pressure_util_permille;
+        infoSnap.vram_free_bytes = RDNA4R.grntProbe.vram_free_bytes;
+        infoSnap.vram_budget_bytes = RDNA4R.grntProbe.vram_budget_bytes;
+        gm_vram_pressure_update(&RDNA4R.vramPressure, &infoSnap);
+        atomic_store_explicit(&g_lastVramTickNs, gm_posix_now_ns(NULL), memory_order_relaxed);
     } else {
         gm_vram_pressure_init(&RDNA4R.vramPressure);
     }
@@ -543,6 +615,12 @@ static BOOL gm_darwin_probe_grnt_snapshot(gm_grnt_probe_t *out) {
         *out = RDNA4R.grntProbe;
         return YES;
     }
+    if (RDNA4R.dev != VK_NULL_HANDLE && RDNA4R.radvRdna4nCall != NULL) {
+        gm_platform_ops_t plat = gm_default_platform();
+        plat.grnt_call_fn = gm_darwin_radv_grnt_call;
+        if (gm_gate_probe_grnt(&plat, out)) return YES;
+        if (rdna4_is_ws()) return NO;
+    }
     const char *kServices[2];
     gm_darwin_service_order(kServices);
     for (size_t i = 0u; i < 2u; ++i) {
@@ -631,7 +709,7 @@ GARNET_INTERNAL void rdna4_vram_pressure_tick(uint64_t completedSerial, uint64_t
     atomic_store_explicit(&g_lastVramTickNs, nowNs, memory_order_relaxed);
 
 #ifdef __APPLE__
-    if (g_grntConn != IO_OBJECT_NULL && RDNA4R.grntProbe.has_vram_pressure) {
+    if ((g_grntUseRadv || g_grntConn != IO_OBJECT_NULL) && RDNA4R.grntProbe.has_vram_pressure) {
         struct rdna4n_info info;
         memset(&info, 0, sizeof(info));
         size_t infoSz = sizeof(info);
@@ -1308,6 +1386,11 @@ static BOOL gm_populate_radv_dispatch_preopen(void *h, gm_vk_dispatch_t *vk) {
     GM_LOAD_SYM(h, radv_import_timeline_syncobj_v1, "radv_darwin_import_timeline_syncobj_v1");
     GM_LOAD_SYM(h, radv_submit_compute_pm4_v1, "radv_darwin_submit_compute_pm4_v1");
     GM_LOAD_SYM(h, radv_wait_seqno_v1, "radv_darwin_wait_seqno_v1");
+    RDNA4R.radvRdna4nCall = (rdna4_darwin_rdna4n_call_fn)dlsym(h, "radv_darwin_rdna4n_call");
+    RDNA4R.radvImportVramBo = (rdna4_darwin_import_vram_bo_fn)dlsym(h, "radv_darwin_import_vram_bo");
+#ifdef __APPLE__
+    g_radvGetConn = (gm_radv_get_conn_fn)dlsym(h, "radv_darwin_rdna4n_get_conn");
+#endif
     return vk->create_instance != NULL;
 }
 
@@ -1606,6 +1689,65 @@ static void gm_sync_radv_facade_from_core(void) {
     char uuidHex[33];
     gm_hex_encode(d->props.pipelineCacheUUID, VK_UUID_SIZE, uuidHex);
     snprintf(RDNA4R.radvUuid8, sizeof(RDNA4R.radvUuid8), "%.8s", uuidHex);
+
+    /* Startup RADV VK_IMAGE_TILING_LINEAR format capability probe for IOAccelResource2 Path A. */
+    uint32_t linMask = 0u;
+    if (d->ok && d->pd != VK_NULL_HANDLE &&
+        d->vk.get_pd_image_format_properties && d->vk.get_pd_format_properties) {
+        static const struct {
+            VkFormat fmt;
+            uint32_t bit;
+        } kLinearProbeFmts[] = {
+            { VK_FORMAT_B8G8R8A8_UNORM,           GM_IOACCEL_LIN_FMT_BGRA8      },
+            { VK_FORMAT_R8G8B8A8_UNORM,           GM_IOACCEL_LIN_FMT_RGBA8      },
+            { VK_FORMAT_A2R10G10B10_UNORM_PACK32, GM_IOACCEL_LIN_FMT_BGR10A2    },
+            { VK_FORMAT_R16G16B16A16_SFLOAT,      GM_IOACCEL_LIN_FMT_RGBA16F    },
+            { VK_FORMAT_R8_UNORM,                 GM_IOACCEL_LIN_FMT_R8         },
+            { VK_FORMAT_R8G8_UNORM,               GM_IOACCEL_LIN_FMT_RG8        },
+            { VK_FORMAT_B8G8R8A8_SRGB,            GM_IOACCEL_LIN_FMT_BGRA8_SRGB },
+            { VK_FORMAT_R8G8B8A8_SRGB,            GM_IOACCEL_LIN_FMT_RGBA8_SRGB },
+            { VK_FORMAT_A2B10G10R10_UNORM_PACK32, GM_IOACCEL_LIN_FMT_RGB10A2    },
+        };
+        const VkImageUsageFlags probeUsage =
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        const VkFormatFeatureFlags reqFeats =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        for (size_t i = 0u; i < sizeof(kLinearProbeFmts) / sizeof(kLinearProbeFmts[0]); ++i) {
+            VkFormatProperties fp;
+            memset(&fp, 0, sizeof(fp));
+            d->vk.get_pd_format_properties(d->pd, kLinearProbeFmts[i].fmt, &fp);
+            if ((fp.linearTilingFeatures & reqFeats) != reqFeats) continue;
+            VkImageFormatProperties ifp;
+            memset(&ifp, 0, sizeof(ifp));
+            if (d->vk.get_pd_image_format_properties(
+                    d->pd, kLinearProbeFmts[i].fmt, VK_IMAGE_TYPE_2D,
+                    VK_IMAGE_TILING_LINEAR, probeUsage, 0u, &ifp) == VK_SUCCESS) {
+                linMask |= kLinearProbeFmts[i].bit;
+            }
+        }
+    }
+    RDNA4R.ioAccelLinearFmtMask = linMask;
+    RDNA4LOG("ioaccel linear format probe: mask=0x%x importVramBo=%d importTimeline=%d rdna4nCall=%d",
+             linMask, RDNA4R.radvImportVramBo != NULL ? 1 : 0,
+             d->vk.radv_import_timeline_syncobj_v1 != NULL ? 1 : 0,
+             RDNA4R.radvRdna4nCall != NULL ? 1 : 0);
+}
+
+GARNET_INTERNAL BOOL rdna4_ioaccel_linear_fmt_supported(VkFormat vkFmt) {
+    const uint32_t m = RDNA4R.ioAccelLinearFmtMask;
+    switch (vkFmt) {
+    case VK_FORMAT_B8G8R8A8_UNORM:           return (m & GM_IOACCEL_LIN_FMT_BGRA8) != 0u;
+    case VK_FORMAT_R8G8B8A8_UNORM:           return (m & GM_IOACCEL_LIN_FMT_RGBA8) != 0u;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return (m & GM_IOACCEL_LIN_FMT_BGR10A2) != 0u;
+    case VK_FORMAT_R16G16B16A16_SFLOAT:      return (m & GM_IOACCEL_LIN_FMT_RGBA16F) != 0u;
+    case VK_FORMAT_R8_UNORM:                 return (m & GM_IOACCEL_LIN_FMT_R8) != 0u;
+    case VK_FORMAT_R8G8_UNORM:               return (m & GM_IOACCEL_LIN_FMT_RG8) != 0u;
+    case VK_FORMAT_B8G8R8A8_SRGB:            return (m & GM_IOACCEL_LIN_FMT_BGRA8_SRGB) != 0u;
+    case VK_FORMAT_R8G8B8A8_SRGB:            return (m & GM_IOACCEL_LIN_FMT_RGBA8_SRGB) != 0u;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return (m & GM_IOACCEL_LIN_FMT_RGB10A2) != 0u;
+    default:                                 return NO;
+    }
 }
 
 static BOOL gm_alloc_bda_mapped_bo(size_t bytes, VkBuffer *outBuf, VkDeviceMemory *outMem,
@@ -2062,7 +2204,7 @@ static void gm_install_vk_compiler_stack_guards(void) {
     }
 }
 
-static void gm_open_radv_once(void) {
+static void gm_open_radv_attempt(void) {
     pthread_once(&g_gateOnce, gm_init_gate_once);
 
     /* Query live free disk space before configuring Mesa shader cache env vars. */
@@ -2133,8 +2275,10 @@ static void gm_open_radv_once(void) {
     BOOL nogpl = (stat(GARNET_NOGPL_FILE, &st) == 0);
     (void)nogpl;
 
-    /* Load libvulkan_radeon.dylib and populate the real gm_vk_dispatch_t table. */
-    g_radvHandle = gm_open_radv_dylib();
+    /* Load libvulkan_radeon.dylib once and populate the real gm_vk_dispatch_t table. */
+    if (!g_radvHandle) {
+        g_radvHandle = gm_open_radv_dylib();
+    }
     gm_vk_dispatch_t vk;
     if (!gm_populate_radv_dispatch_preopen(g_radvHandle, &vk)) {
         RDNA4LOG_ERR("failed to load libvulkan_radeon.dylib Vulkan entry points");
@@ -2296,11 +2440,22 @@ static void gm_open_radv_once(void) {
 }
 
 GARNET_INTERNAL BOOL rdna4_radv_open(NSError **err) {
-    pthread_once(&g_radvOnce, gm_open_radv_once);
-    if (!RDNA4R.ok && err) {
+    if (atomic_load_explicit(&g_radvOpenDone, memory_order_acquire)) {
+        return RDNA4R.ok;
+    }
+    pthread_mutex_lock(&g_radvOpenMu);
+    if (!atomic_load_explicit(&g_radvOpenDone, memory_order_acquire)) {
+        gm_open_radv_attempt();
+        if (RDNA4R.ok) {
+            atomic_store_explicit(&g_radvOpenDone, true, memory_order_release);
+        }
+    }
+    const BOOL ok = RDNA4R.ok;
+    pthread_mutex_unlock(&g_radvOpenMu);
+    if (!ok && err) {
         *err = rdna4_err(1, @"RADV Vulkan backend failed to open");
     }
-    return RDNA4R.ok;
+    return ok;
 }
 
 #endif /* GARNET_ARGUMENT_LIMIT_SNAPSHOT_ONLY */

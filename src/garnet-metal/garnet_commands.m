@@ -529,7 +529,10 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
     pthread_mutex_init(&_poolMu, NULL);
     pthread_mutex_init(&_commitMu, NULL);
     pthread_mutex_init(&_tlWaitMu, NULL);
-    (void)[self rdna4EnsureQueueReady];
+    if (![self rdna4EnsureQueueReady]) {
+        if (err) *err = rdna4_err(50, @"RADV Vulkan backend unavailable for command queue");
+        return nil;
+    }
     if (desc && [desc respondsToSelector:@selector(label)]) {
         id lbl = ((id (*)(id, SEL))objc_msgSend)(desc, @selector(label));
         if ([lbl isKindOfClass:NSString.class]) _lbl = [(NSString *)lbl copy];
@@ -942,17 +945,17 @@ static void gm_init_no_tl_batch(void) {
 }
 
 - (id<MTLCommandBuffer>)commandBuffer {
-    (void)[self rdna4EnsureQueueReady];
+    if (![self rdna4EnsureQueueReady]) return nil;
     return (id<MTLCommandBuffer>)[[RDNA4CommandBuffer alloc] initWithQueue:self retainedReferences:YES];
 }
 
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences {
-    (void)[self rdna4EnsureQueueReady];
+    if (![self rdna4EnsureQueueReady]) return nil;
     return (id<MTLCommandBuffer>)[[RDNA4CommandBuffer alloc] initWithQueue:self retainedReferences:NO];
 }
 
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)desc {
-    (void)[self rdna4EnsureQueueReady];
+    if (![self rdna4EnsureQueueReady]) return nil;
     BOOL retained = (desc && [desc respondsToSelector:@selector(retainedReferences)]) ? desc.retainedReferences : YES;
     return (id<MTLCommandBuffer>)[[RDNA4CommandBuffer alloc] initWithQueue:self retainedReferences:retained];
 }

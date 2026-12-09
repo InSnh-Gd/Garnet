@@ -79,6 +79,8 @@ IOReturn gtt_alloc_pages(uint64_t size, IOBufferMemoryDescriptor **outMd,
 uint32_t gMappedLeakBos   = 0u;
 uint64_t gMappedLeakBytes = 0ull;
 
+} // namespace
+
 void vram_reclaim_or_defer(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, uint64_t kcqSeq,
                            bool needWaitForInv) {
     if (a.size == 0ull || !gCtx) return;
@@ -115,6 +117,8 @@ void vram_reclaim_or_defer(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, ui
         telemetry_v2_sync_vram(gCtx);
     }
 }
+
+namespace {
 
 IOReturn sdma_linear_copy_vram_sys(BringupContext &ctx, uint64_t vramMc, uint64_t sysGartMc,
                                    uint32_t bytes, bool vramToSys) {
@@ -306,7 +310,11 @@ void bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMe
         b.budgeted = 0u;
     }
 
-    if (b.kind == kBoVis || b.kind == kBoHi) {
+    if (b.sharedVramBo != nullptr) {
+        void *svbo = b.sharedVramBo;
+        b.sharedVramBo = nullptr;
+        ioaccel_res::release_shared_bo(svbo, leak);
+    } else if (b.kind == kBoVis || b.kind == kBoHi) {
         const bool isHi = (b.kind == kBoHi);
         if (isHi) {
             s->hiBytes = s->hiBytes >= b.size ? (s->hiBytes - b.size) : 0ull;
@@ -979,7 +987,7 @@ IOReturn n1c_memory_for_handle(const N1cRef &ref, uint32_t handle, IOOptionBits 
         return kIOReturnNotFound;
     }
     Bo &b = s->bo[handle];
-    if (b.kind == kBoHost || b.kind == kBoHi || b.dcc) {
+    if (b.kind == kBoHost || b.kind == kBoHi || b.dcc || b.sharedVramBo != nullptr) {
         IOLockUnlock(s->lock);
         return kIOReturnNotPermitted;
     }
@@ -1176,13 +1184,23 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
             return kIOReturnNoMemory;
         }
         for (uint32_t h = 1u; h < RDNA4N_MAX_BOS; ++h) {
-            if (s->boUsed[h] && (s->bo[h].kind == kBoVis || s->bo[h].kind == kBoHi)) {
+            if (s->boUsed[h] && s->bo[h].sharedVramBo == nullptr &&
+                (s->bo[h].kind == kBoVis || s->bo[h].kind == kBoHi)) {
                 if (!pushRange(s->bo[h].mc, s->bo[h].size, s->bo[h].kind == kBoHi)) {
                     freeRanges();
                     return kIOReturnNoMemory;
                 }
             }
         }
+    }
+
+    auto pushSharedCb = [](void *pCtx, uint64_t mc, uint64_t sz, bool hi) -> bool {
+        auto *fn = static_cast<decltype(pushRange) *>(pCtx);
+        return (*fn)(mc, sz, hi);
+    };
+    if (!ioaccel_res::s3_collect_vram_ranges(pushSharedCb, &pushRange)) {
+        freeRanges();
+        return kIOReturnNoMemory;
     }
 
     ScopedLock vp(gVramPoolLock);

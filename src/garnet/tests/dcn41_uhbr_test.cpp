@@ -1003,6 +1003,8 @@ void testModesetUhbrFallbackLadderAndRollback() {
 		       "UHBR LT failure automatically cascades down to HBR3+DSC on DIO");
 		expect(mock.dpcd[0x0108u] == 0x01u && mock.dpcd[0x0100u] == 0x1eu && mock.dpcd[0x0160u] == 0x01u,
 		       "UHBR->8b/10b fallback resets DPCD 0x0108=0x01 and trains HBR3+DSC");
+		expect(mock.phyEnableCalls >= 1u && mock.phyDisableCalls >= 1u,
+		       "UHBR->8b/10b fallback re-enables DIO PHY cleanly after disabling it for UHBR");
 		expect(((mock.regs[kSeg2 + rdna4uhbr::kSeg2Otg0Control] >> 20) & 3u) == rdna4uhbr::kOtgOutMuxDio,
 		       "UHBR->8b/10b fallback tears down HPO back to DIO OTG_OUT_MUX=0");
 		expect(cap.active && !cap.allows(true, kDpLinkRateUhbr10) && cap.allows(false, 0x1eu),
@@ -1187,10 +1189,10 @@ void testHpoPacketsAudioVrrAndDmub() {
 	       "HPO disableDisplayAudio disables APG0 and SDP audio");
 	expect(mock.deniedWrites == 0u, "All HPO HDR10/DSC/VRR/Audio writes stay strictly inside DCN41 allowlist");
 
-	// C DMUB UHBR builder wire-layout verification
+	// C DMUB UHBR builder wire-layout verification (UHBR20 = 20 Gbps / 32 = 625.0 MHz -> 62500 x 10 kHz)
 	dcn41_dmub_cmd cmd {};
 	dcn41_dmub_build_transmitter_control_uhbr(&cmd, /*phyid=*/2u, /*action=*/1u, /*mode_laneset=*/5u,
-	                                          /*lanenum=*/4u, /*symclk_10khz=*/200000u, /*hpdsel=*/3u,
+	                                          /*lanenum=*/4u, /*symclk_10khz=*/62500u, /*hpdsel=*/3u,
 	                                          /*connobj_id=*/0x13u, /*hpo_instance=*/1u,
 	                                          /*txffe_lane_sel=*/0x0fu, /*skip_ssc=*/false);
 	const uint32_t symLe = static_cast<uint32_t>(cmd.payload[4]) |
@@ -1201,7 +1203,7 @@ void testHpoPacketsAudioVrrAndDmub() {
 	       ((cmd.header >> 8) & 0xffu) == DCN41_DMUB_VBIOS_DIG1_TRANSMITTER_CONTROL &&
 	       cmd.payload[0] == 2u && cmd.payload[1] == 1u &&
 	       cmd.payload[2] == 5u && cmd.payload[3] == 4u &&
-	       symLe == 200000u && cmd.payload[8] == 3u &&
+	       symLe == 62500u && cmd.payload[8] == 3u &&
 	       cmd.payload[10] == 0x13u && cmd.payload[11] == 1u && cmd.payload[12] == 0x0fu,
 	       "dcn41_dmub_build_transmitter_control_uhbr packs exact UHBR20 DMUB wire fields");
 }

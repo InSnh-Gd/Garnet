@@ -124,9 +124,11 @@ constexpr OpsShape ops_shape(bool dispOn) {
     return OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V7, dispOn ? GARNET_DISP_F_ON : 0u };
 }
 
-// IOAccelDisplayPipe::init calls createResource(NULL, 0x40) unconditionally, so
-// RESOURCE, SYSMEMORY, and VIDMEMORY factories must be active before requestProbe(1).
-constexpr uint32_t kNeedFacts = GARNET_FACT_RESOURCE | GARNET_FACT_SYSMEMORY | GARNET_FACT_VIDMEMORY;
+// IOAccelDisplayPipe::init calls createResource(NULL, 0x40) unconditionally, and
+// IOAccelResource2::map() requires GarnetMemoryMap, so RESOURCE, SYSMEMORY,
+// VIDMEMORY, and MEMORYMAP factories must be active before requestProbe(1).
+constexpr uint32_t kNeedFacts = GARNET_FACT_RESOURCE | GARNET_FACT_SYSMEMORY |
+                                GARNET_FACT_VIDMEMORY | GARNET_FACT_MEMORYMAP;
 
 constexpr bool facts_ok(uint32_t mask) {
     return (mask & kNeedFacts) == kNeedFacts;

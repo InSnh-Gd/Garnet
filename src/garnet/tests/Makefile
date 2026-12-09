@@ -66,7 +66,6 @@ TESTS += $(BUILD)/fw_vfs_loader_test
 TESTS += $(BUILD)/syskc_latebind_test
 TESTS += $(BUILD)/dcn41_gamma_test
 TESTS += $(BUILD)/sdma_user_ring_test
-TESTS += $(BUILD)/iosurface_shadow_test
 TESTS += $(BUILD)/kernel_tiers_test
 TESTS += $(BUILD)/native_disp_test
 TESTS += $(BUILD)/utcl2_fault_test
@@ -77,6 +76,7 @@ TESTS += $(BUILD)/mes_kern_gfx_test
 TESTS += $(BUILD)/smu14_od_layout_test
 TESTS += $(BUILD)/garnet_fan_control_test
 TESTS += $(BUILD)/dcn41_uhbr_test
+TESTS += $(BUILD)/garnet_ioaccel_res_pure_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -441,7 +441,7 @@ $(BUILD)/thm_telemetry_test: thm_telemetry_test.cpp $(SRC)/amd/thm_telemetry_pur
 $(BUILD)/garnet_telemetry_test: garnet_telemetry_test.cpp $(SRC)/amd/garnet_telemetry_pure.h $(SRC)/amd/thm_telemetry_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/amdgpu_vram.h $(SRC)/GarnetMetalOps.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
 
-$(BUILD)/garnet_boot_seq_test: garnet_boot_seq_test.cpp $(SRC)/amd/garnet_boot_seq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/garnet_boot_watchdog_pure.h $(SRC)/amd/native_disp_pure.h | $(BUILD)
+$(BUILD)/garnet_boot_seq_test: garnet_boot_seq_test.cpp $(SRC)/amd/garnet_boot_seq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/garnet_boot_watchdog_pure.h $(SRC)/amd/native_agdc_pure.h $(SRC)/amd/native_disp_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
 
 $(BUILD)/native_s1c_test: native_s1c_test.cpp $(SRC)/amd/garnet_submit_pure.h $(SRC)/GarnetNativeABI.h | $(BUILD)
@@ -519,11 +519,8 @@ $(BUILD)/dcn41_gamma_test: dcn41_gamma_test.cpp $(SRC)/dcn/dcn41_gamma_hw.cpp $(
 $(BUILD)/sdma_user_ring_test: sdma_user_ring_test.cpp $(SRC)/amd/sdma_user_ring.cpp $(SRC)/amd/sdma_user_ring.hpp $(SRC)/amd/sdma_user_ring_pure.h $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp $(SRC)/amd/nbif_v6_3_1.h $(SRC)/amd/amdgpu_sdma.h $(SRC)/amd/amdgpu_regs.h $(SRC)/GarnetNativeABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffunction-sections -fdata-sections sdma_user_ring_test.cpp $(SRC)/amd/sdma_user_ring.cpp $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
 
-$(BUILD)/iosurface_shadow_test: iosurface_shadow_test.cpp $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/iosurface_shadow.hpp $(SRC)/amd/iosurface_shadow_pure.h $(SRC)/amd/native_hostimport_pure.h $(SRC)/amd/rebar_pure.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
-	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread iosurface_shadow_test.cpp $(SRC)/amd/iosurface_shadow.cpp -o $@
-
-$(BUILD)/kernel_tiers_test: kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/timeline_syncobj.hpp $(SRC)/amd/timeline_syncobj_pure.h $(SRC)/amd/session_seqno_page_pure.h $(SRC)/amd/vram_pressure_pure.h $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/iosurface_shadow.hpp $(SRC)/amd/iosurface_shadow_pure.h $(SRC)/amd/mes_umq.cpp $(SRC)/amd/mes_umq.hpp $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/garnet_vcn_queue_pure.h $(SRC)/amd/cp_pm4_gfx12.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
-	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/mes_umq.cpp -o $@
+$(BUILD)/kernel_tiers_test: kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/timeline_syncobj.hpp $(SRC)/amd/timeline_syncobj_pure.h $(SRC)/amd/session_seqno_page_pure.h $(SRC)/amd/vram_pressure_pure.h $(SRC)/amd/mes_umq.cpp $(SRC)/amd/mes_umq.hpp $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/garnet_submit_pure.h $(SRC)/amd/garnet_vcn_queue_pure.h $(SRC)/amd/cp_pm4_gfx12.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
+	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/mes_umq.cpp -o $@
 
 $(BUILD)/native_disp_test: native_disp_test.cpp $(SRC)/amd/native_disp_pure.h $(SRC)/amd/native_disp_flow.h $(SRC)/GarnetMetalOps.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
@@ -545,6 +542,9 @@ $(BUILD)/smu14_od_layout_test: smu14_od_layout_test.cpp $(SRC)/amd/smu14_od_pure
 
 $(BUILD)/garnet_fan_control_test: garnet_fan_control_test.cpp $(SRC)/amd/garnet_fan_control_pure.h $(SRC)/amd/smu14_od_pure.h $(SRC)/GarnetSmcOps.h $(SRC)/GarnetMetalOps.h $(SRC)/GarnetUserClientABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread garnet_fan_control_test.cpp -o $@
+
+$(BUILD)/garnet_ioaccel_res_pure_test: garnet_ioaccel_res_pure_test.cpp $(SRC)/amd/garnet_ioaccel_offsets_pure.h $(SRC)/amd/garnet_ioaccel_res_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/native_open_policy_pure.h $(SRC)/GarnetMetalOps.h $(SRC)/GarnetNativeABI.h $(SRC)/GarnetNativeClient.hpp | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wframe-larger-than=2048 garnet_ioaccel_res_pure_test.cpp -o $@
 
 $(LIVERASTER_TEST): dcn_liveraster_test.cpp ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) -x c++ $< ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c -o $@

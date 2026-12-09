@@ -172,8 +172,8 @@ int main() {
     const size_t n = encode_perfetto_record(anc, batch[0], true, pb, sizeof(pb));
     assert(n > 10u && pb[0] == 0x0Au); // field 1 length-delimited Trace.packet
 
-    // 5. ABI 2.1 wire validation for selectors 57 & 58.
-    assert(GARNET_NATIVE_ABI_MINOR == 1u);
+    // 5. ABI 2.1+ wire validation for selectors 57 & 58.
+    assert(GARNET_NATIVE_ABI_MINOR >= 1u);
     assert(garnet::native_abi::selector_wire_args_ok(
         RDNA4N_SEL_TRACE_CTRL, 0u, 0u, sizeof(rdna4n_trace_ctrl_in),
         sizeof(rdna4n_trace_ctrl_out), true, true));

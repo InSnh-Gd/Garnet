@@ -223,6 +223,7 @@ class GarnetMemoryMap : public IOAccelMemoryMap {
     OSDeclareDefaultStructors(GarnetMemoryMap)
 public:
     GARNET_FWD_DECLS_IOAccelMemoryMap
+    virtual void free() override;
     virtual bool commitIntoGPUPageTable() override;
     virtual bool releaseFromGPUPageTable() override;
     virtual bool updateGPUPageTable() override;
@@ -231,12 +232,17 @@ public:
 class GarnetVidMemory : public IOAccelVidMemory {
     OSDeclareDefaultStructors(GarnetVidMemory)
 public:
+    virtual void free() override;
     GARNET_TR_DECLS_GarnetVidMemory
 };
 
 class GarnetResource : public IOAccelResource2 {
     OSDeclareDefaultStructors(GarnetResource)
 public:
+    virtual void free() override;
+    virtual uint64_t initialize(IOAccelNewResourceArgs *args, unsigned long long argsSize) override;
+    virtual uint64_t prepare() override;
+    virtual uint64_t complete() override;
     GARNET_TR_DECLS_GarnetResource
 };
 
@@ -1019,6 +1025,56 @@ bool GarnetTask::setup(GarnetAccelerator *accel, uint32_t kind) {
     const bool ok = garnet_family_task_init(this, accel, 1u, &ioRa);
     if (ioRa) ioRa->release();
     return ok;
+}
+
+// ---- GarnetVidMemory & GarnetResource lifecycle overrides ----
+
+void GarnetVidMemory::free() {
+    if (!garnet_aux_killed()) {
+        uint64_t rv = 0u;
+        (void)garnet_vhook_dispatch(GARNET_VC_VIDMEMORY, 18u, this, nullptr, 0u, &rv);
+    }
+    IOAccelVidMemory::free();
+}
+
+void GarnetResource::free() {
+    if (!garnet_aux_killed()) {
+        uint64_t rv = 0u;
+        (void)garnet_vhook_dispatch(GARNET_VC_RESOURCE, 18u, this, nullptr, 0u, &rv);
+    }
+    IOAccelResource2::free();
+}
+
+uint64_t GarnetResource::initialize(IOAccelNewResourceArgs *args, unsigned long long argsSize) {
+    const uint64_t parentRet = IOAccelResource2::initialize(args, argsSize);
+    if (!garnet_aux_killed() && (parentRet & 0xFFu) != 0u) {
+        uint64_t hargs[3] = {
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(args)),
+            static_cast<uint64_t>(argsSize),
+            parentRet,
+        };
+        uint64_t rv = 0u;
+        (void)garnet_vhook_dispatch(GARNET_VC_RESOURCE, 40u, this, hargs, 3u, &rv);
+    }
+    return parentRet;
+}
+
+uint64_t GarnetResource::prepare() {
+    const uint64_t parentRet = IOAccelResource2::prepare();
+    if (!garnet_aux_killed()) {
+        uint64_t hargs[1] = { parentRet };
+        uint64_t rv = 0u;
+        (void)garnet_vhook_dispatch(GARNET_VC_RESOURCE, 46u, this, hargs, 1u, &rv);
+    }
+    return parentRet;
+}
+
+uint64_t GarnetResource::complete() {
+    if (!garnet_aux_killed()) {
+        uint64_t rv = 0u;
+        (void)garnet_vhook_dispatch(GARNET_VC_RESOURCE, 47u, this, nullptr, 0u, &rv);
+    }
+    return IOAccelResource2::complete();
 }
 
 // ---- IOAccelGarnetSubmitter (15th managed leaf class) ----

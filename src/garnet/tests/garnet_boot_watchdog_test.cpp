@@ -128,6 +128,93 @@ int main() {
 	check(garnet_watchdog_should_write_on_start(1u, true, true) == false,
 	      "bypass never writes on start");
 
+	// P1-2: Cross-reboot NVRAM persistence proof gates PEHaltRestart auto-reboot.
+	check(std::strcmp(GARNET_WATCHDOG_SIG_NVRAM_KEY,
+	                  "6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdogSig") == 0,
+	      "watchdog build-sig NVRAM key");
+	check(!garnet_watchdog_persistence_proven(0u, false),
+	      "uninitialized / non-persistent NVRAM is unproven");
+	check(garnet_watchdog_persistence_proven(1u, false),
+	      "non-zero persisted count read at start() proves persistence");
+	check(garnet_watchdog_persistence_proven(0u, true),
+	      "valid persisted Garnet build tag read at start() proves persistence");
+	check(garnet_watchdog_persistence_proven(2u, true),
+	      "both count and tag present proves persistence");
+
+	check(!garnet_boot_hang_reboot_allowed(false, 0u, false, false),
+	      "PEHaltRestart auto-reboot blocked when NVRAM persistence is unproven");
+	check(!garnet_boot_hang_reboot_allowed(true, 1u, false, false),
+	      "explicit hang-reboot=1 still blocked when NVRAM persistence is unproven");
+	check(garnet_boot_hang_reboot_allowed(false, 0u, false, true),
+	      "PEHaltRestart auto-reboot allowed when persistence is proven");
+	check(!garnet_boot_hang_reboot_allowed(true, 0u, false, true),
+	      "garnet-boot-hang-reboot=0 still disables reboot when proven");
+	check(!garnet_boot_hang_reboot_allowed(false, 1u, true, true),
+	      "garnet-watchdog=0 bypass still disables reboot when proven");
+
+	// P1-3: Compact (osversion, GARNET_KEXT_BUILD) signature formatting, parsing, and per-build auto-arm.
+	char sigA[kWatchdogSigMaxLen + 1u] {};
+	char sigB[kWatchdogSigMaxLen + 1u] {};
+	char sigC[kWatchdogSigMaxLen + 1u] {};
+	check(garnet_watchdog_format_build_sig("25G332", "Darwin Kernel Version 25.4.0", 55u, sigA, sizeof(sigA)) == 9u &&
+	      std::strcmp(sigA, "25G332/55") == 0,
+	      "format build sig from osversion + build");
+	check(garnet_watchdog_format_build_sig("25G400", "Darwin Kernel Version 25.5.0", 55u, sigB, sizeof(sigB)) == 9u &&
+	      std::strcmp(sigB, "25G400/55") == 0,
+	      "format build sig reflects OS update");
+	check(garnet_watchdog_format_build_sig("25G332", "Darwin Kernel Version 25.4.0", 56u, sigC, sizeof(sigC)) == 9u &&
+	      std::strcmp(sigC, "25G332/56") == 0,
+	      "format build sig reflects kext build bump");
+	check(garnet_watchdog_build_sig_changed(sigA, sigB), "OS version change detected");
+	check(garnet_watchdog_build_sig_changed(sigA, sigC), "kext build change detected");
+	check(!garnet_watchdog_build_sig_changed(sigA, sigA), "identical signature is unchanged");
+	check(garnet_watchdog_build_sig_changed("", sigA), "missing stored sig triggers initial arm");
+	check(!garnet_watchdog_build_sig_changed(sigA, ""), "empty current sig never triggers spurious write");
+
+	// Early BootKC fallback (empty osversion -> deterministic hashed kernel version tag).
+	char ksig1[kWatchdogSigMaxLen + 1u] {};
+	char ksig2[kWatchdogSigMaxLen + 1u] {};
+	char ksig3[kWatchdogSigMaxLen + 1u] {};
+	check(garnet_watchdog_format_build_sig("", "Darwin Kernel Version 25.4.0: root:xnu-11417.101.15~1", 55u, ksig1, sizeof(ksig1)) > 0u &&
+	      ksig1[0] == 'k',
+	      "early BootKC empty osversion falls back to hashed kernel version tag");
+	check(garnet_watchdog_format_build_sig("", "Darwin Kernel Version 25.4.0: root:xnu-11417.101.15~1", 55u, ksig2, sizeof(ksig2)) > 0u &&
+	      std::strcmp(ksig1, ksig2) == 0,
+	      "hashed kernel version tag is deterministic across reboots");
+	check(garnet_watchdog_format_build_sig("", "Darwin Kernel Version 25.5.0: root:xnu-11417.120.1~1", 55u, ksig3, sizeof(ksig3)) > 0u &&
+	      std::strcmp(ksig1, ksig3) != 0,
+	      "hashed kernel version tag changes on macOS kernel point update");
+	check(garnet_watchdog_format_build_sig("25G332", nullptr, 55u, sigA, 4u) == 0u,
+	      "format rejects undersized output buffer");
+
+	char parsed[kWatchdogSigMaxLen + 1u] {};
+	const uint8_t rawGood[] = { ' ', '2', '5', 'G', '3', '3', '2', '/', '5', '5', '\0', '\n' };
+	check(garnet_watchdog_parse_build_sig(rawGood, sizeof(rawGood), parsed, sizeof(parsed)) == 9u &&
+	      std::strcmp(parsed, "25G332/55") == 0,
+	      "parse valid persisted build sig with whitespace/NUL");
+	check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>(ksig1), std::strlen(ksig1), parsed, sizeof(parsed)) == std::strlen(ksig1),
+	      "parse round-trips hashed kernel build sig");
+	check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>("25G332"), 6u, parsed, sizeof(parsed)) == 0u,
+	      "parse rejects missing slash");
+	check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>("25G332/abc"), 10u, parsed, sizeof(parsed)) == 0u,
+	      "parse rejects non-numeric build");
+	check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>("/55"), 3u, parsed, sizeof(parsed)) == 0u,
+	      "parse rejects empty OS tag");
+	check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>("25G332/55/1"), 11u, parsed, sizeof(parsed)) == 0u,
+	      "parse rejects multiple slashes");
+	check(garnet_watchdog_parse_build_sig(reinterpret_cast<const uint8_t *>("25G 332/55"), 10u, parsed, sizeof(parsed)) == 0u,
+	      "parse rejects interior whitespace");
+
+	// Per-build auto-arm NVRAM write policy (P1-3): 0 SPI writes in steady state, single write on build change.
+	check(!garnet_watchdog_should_write_on_start(0u, false, false, false),
+	      "steady state unchanged build performs 0 SPI writes");
+	check(garnet_watchdog_should_write_on_start(0u, false, false, true),
+	      "OS/kext build change triggers single arm write (0 -> 1)");
+	check(!garnet_watchdog_should_write_on_start(0u, false, true, true),
+	      "watchdog bypass suppresses write even on build change");
+	check(!garnet_watchdog_should_write_on_start(2u, false, false, true),
+	      "parked state never writes even on build change");
+
 	std::printf("garnet_boot_watchdog_test: %d/%d checks passed, %d failed\n",
 	            gRun - gFail, gRun, gFail);
 	return gFail ? 1 : 0;

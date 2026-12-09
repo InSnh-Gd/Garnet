@@ -35,6 +35,7 @@
 #include "garnet_version.h"
 #include "amd/amdgpu_asic.h"
 #include "amd/amdgpu_log.h"
+#include "amd/garnet_ioaccel_res.hpp"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_telemetry.hpp"
 #include "amd/garnet_vcn_device.h"
@@ -379,8 +380,14 @@ void op_device_close(void *ctx) {
 }
 
 int op_populate_config(uint8_t *cfg, uint32_t bytes) {
+    const amdgpu::BringupContext &bctx = garnet_bringup_ctx();
+    const uint64_t realVram = bctx.gmc.real_vram_size;
+    const uint64_t visPool  = bctx.gmc.vram_alloc.is_inited() ? bctx.gmc.vram_alloc.size() : 0ull;
+    const uint64_t hiPool   = bctx.gmc.vram_alloc_hi.is_inited() ? bctx.gmc.vram_alloc_hi.size() : 0ull;
+    const uint64_t texRam   = (visPool + hiPool != 0ull) ? (visPool + hiPool) : realVram;
     const int rc = garnetmetal::config_populate(
-        cfg, bytes, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(kAccelName)));
+        cfg, bytes, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(kAccelName)),
+        realVram, texRam);
     if (rc != 0) {
         MNLOG("populate_config: refused rc %d", rc);
     }
@@ -418,8 +425,8 @@ uint32_t op_factory_mask(void *) {
     return garnetmetal_factory_mask_now();
 }
 
-int op_mm_hook(void *, uint32_t, void *) {
-    return static_cast<int>(kIOReturnUnsupported);
+int op_mm_hook(void *, uint32_t op, void *obj) {
+    return amdgpu::ioaccel_res::handle_mm_hook(op, obj);
 }
 
 void op_trace(uint32_t event, uint64_t a, uint64_t b) {
@@ -441,7 +448,10 @@ int op_vhook(void *ctx, uint32_t cls, uint32_t slot, void *self, const uint64_t 
         IOLockUnlock(gLinkLock);
     }
     int handled = 0;
-    if (cls == GARNET_VC_RESOURCE && slot == 62u) {
+    if (cls == GARNET_VC_RESOURCE || cls == GARNET_VC_VIDMEMORY) {
+        handled = amdgpu::ioaccel_res::handle_vhook(cls, slot, self, args, nargs, ret);
+    }
+    if (!handled && cls == GARNET_VC_RESOURCE && slot == 62u) {
         handled = rdna4disp_res62(self, args, nargs, ret);
     }
     if (!handled) {
@@ -543,7 +553,7 @@ int32_t op_pre_register(void *ctx, void *accelVoid) {
     IOLockUnlock(gLinkLock);
     if (prev) prev->release();
 
-    if (garnetboot::display_boot_enabled(rdna4disp_latched_on(), owner->hasConsoleFramebuffer())) {
+    if (garnet_boot_display_active(owner)) {
         const uint64_t tArm = now_ns();
         uint64_t birthOut[13] {};
         uint32_t failStep = 0u;
@@ -783,9 +793,10 @@ namespace garnet_accel_link {
 
 const GarnetMetalOps *ops() {
     IOService *svc = garnet_driver_service_retained();
-    const bool hasConsole = svc ? static_cast<GarnetDriver *>(svc)->hasConsoleFramebuffer() : false;
+    GarnetDriver *drv = svc ? static_cast<GarnetDriver *>(svc) : nullptr;
+    const bool dispActive = drv ? garnet_boot_display_active(drv) : false;
     if (svc) svc->release();
-    return garnetboot::display_boot_enabled(rdna4disp_latched_on(), hasConsole) ? &gOps : &gOpsOff;
+    return dispActive ? &gOps : &gOpsOff;
 }
 
 IOReturn offer(GarnetDriver *d) {

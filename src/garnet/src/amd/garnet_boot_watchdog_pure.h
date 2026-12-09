@@ -6,9 +6,13 @@
 #define GARNET_WATCHDOG_VENDOR_GUID "6E727447-6172-4E65-9452-65636F766572"
 #define GARNET_WATCHDOG_NVRAM_KEY \
 	GARNET_WATCHDOG_VENDOR_GUID ":GarnetBootWatchdog"
+#define GARNET_WATCHDOG_SIG_NVRAM_KEY \
+	GARNET_WATCHDOG_VENDOR_GUID ":GarnetBootWatchdogSig"
 
 constexpr uint32_t kWatchdogParkThreshold = 2u;
 constexpr uint32_t kWatchdogMaxCount = 99u;
+constexpr size_t   kWatchdogSigMaxLen = 32u;
+constexpr size_t   kWatchdogOsTagMaxLen = 16u;
 
 enum WatchdogDecision : uint8_t {
 	kWatchdogDisabled = 0u,
@@ -128,15 +132,173 @@ constexpr bool garnet_boot_hang_reboot_enabled(bool argPresent, uint32_t argVal,
 	return !argPresent || argVal != 0u;
 }
 
+// Cross-reboot persistence proof (P1-2): allow PEHaltRestart auto-reboot ONLY
+// when Garnet observed a non-zero persisted count or valid Garnet build tag
+// read from NVRAM at start() before any write on the current boot.
+constexpr bool garnet_watchdog_persistence_proven(
+	uint32_t storedCountAtStart,
+	bool storedSigValidAtStart
+) {
+	return storedCountAtStart > 0u || storedSigValidAtStart;
+}
+
+constexpr bool garnet_boot_hang_reboot_allowed(
+	bool argPresent,
+	uint32_t argVal,
+	bool watchdogBypass,
+	bool persistenceProven
+) {
+	return persistenceProven && garnet_boot_hang_reboot_enabled(argPresent, argVal, watchdogBypass);
+}
+
+inline bool garnet_watchdog_sig_char_ok(uint8_t c) {
+	return (c >= '0' && c <= '9') ||
+	       (c >= 'A' && c <= 'Z') ||
+	       (c >= 'a' && c <= 'z') ||
+	       c == '.' || c == '_' || c == '-';
+}
+
+inline uint32_t garnet_watchdog_fnv1a32(const char *s) {
+	uint32_t h = 2166136261u;
+	if (!s) return h;
+	for (const uint8_t *p = reinterpret_cast<const uint8_t *>(s); *p != 0u; ++p) {
+		h ^= static_cast<uint32_t>(*p);
+		h *= 16777619u;
+	}
+	return h;
+}
+
+// Format compact `(osversion, kextBuild)` signature as `<osTag>/<build>` (or
+// `k<fnv1a32>/<build>` when only the kernel version string is available at early boot).
+inline size_t garnet_watchdog_format_build_sig(
+	const char *osVersion,
+	const char *kernelVersion,
+	uint32_t kextBuild,
+	char *out,
+	size_t outCap
+) {
+	if (!out || outCap < 6u) return 0u;
+
+	char tag[kWatchdogOsTagMaxLen + 1u] {};
+	size_t tagLen = 0u;
+	if (osVersion && osVersion[0] != '\0') {
+		bool clean = true;
+		size_t n = 0u;
+		while (osVersion[n] != '\0') {
+			if (n >= kWatchdogOsTagMaxLen ||
+			    !garnet_watchdog_sig_char_ok(static_cast<uint8_t>(osVersion[n]))) {
+				clean = false;
+				break;
+			}
+			tag[n] = osVersion[n];
+			++n;
+		}
+		if (clean && n > 0u) {
+			tagLen = n;
+		}
+	}
+	if (tagLen == 0u) {
+		if (kernelVersion && kernelVersion[0] != '\0') {
+			static constexpr char kHex[] = "0123456789abcdef";
+			const uint32_t h = garnet_watchdog_fnv1a32(kernelVersion);
+			tag[0] = 'k';
+			for (size_t i = 0u; i < 8u; ++i) {
+				tag[1u + i] = kHex[(h >> ((7u - i) * 4u)) & 0xFu];
+			}
+			tagLen = 9u;
+		} else {
+			tag[0] = 'u';
+			tag[1] = '0';
+			tagLen = 2u;
+		}
+	}
+
+	char revDigits[12] {};
+	size_t dLen = 0u;
+	uint32_t b = kextBuild;
+	do {
+		revDigits[dLen++] = static_cast<char>('0' + (b % 10u));
+		b /= 10u;
+	} while (b != 0u && dLen < sizeof(revDigits));
+
+	const size_t total = tagLen + 1u + dLen;
+	if (total > kWatchdogSigMaxLen || total + 1u > outCap) return 0u;
+
+	for (size_t i = 0u; i < tagLen; ++i) out[i] = tag[i];
+	out[tagLen] = '/';
+	for (size_t i = 0u; i < dLen; ++i) out[tagLen + 1u + i] = revDigits[dLen - 1u - i];
+	out[total] = '\0';
+	return total;
+}
+
+// Parse and validate a persisted `<tag>/<build>` signature from NVRAM bytes.
+inline size_t garnet_watchdog_parse_build_sig(
+	const uint8_t *bytes,
+	size_t len,
+	char *out,
+	size_t outCap
+) {
+	if (out && outCap > 0u) out[0] = '\0';
+	if (!bytes || len == 0u || !out || outCap < 4u) return 0u;
+
+	size_t begin = 0u;
+	size_t end = len;
+	while (begin < end && garnet_watchdog_is_space(bytes[begin])) ++begin;
+	while (end > begin && (bytes[end - 1u] == '\0' || garnet_watchdog_is_space(bytes[end - 1u]))) --end;
+	if (begin == end) return 0u;
+
+	const size_t trimmed = end - begin;
+	if (trimmed > kWatchdogSigMaxLen || trimmed + 1u > outCap) return 0u;
+
+	size_t slashPos = trimmed;
+	for (size_t i = 0u; i < trimmed; ++i) {
+		if (bytes[begin + i] == '/') {
+			if (slashPos != trimmed) return 0u; // multiple slashes
+			slashPos = i;
+		}
+	}
+	if (slashPos == 0u || slashPos > kWatchdogOsTagMaxLen || slashPos + 1u >= trimmed) return 0u;
+
+	const size_t buildDigits = trimmed - (slashPos + 1u);
+	if (buildDigits == 0u || buildDigits > 10u) return 0u;
+
+	for (size_t i = 0u; i < slashPos; ++i) {
+		if (!garnet_watchdog_sig_char_ok(bytes[begin + i])) return 0u;
+	}
+	for (size_t i = slashPos + 1u; i < trimmed; ++i) {
+		const uint8_t c = bytes[begin + i];
+		if (c < '0' || c > '9') return 0u;
+	}
+
+	for (size_t i = 0u; i < trimmed; ++i) {
+		out[i] = static_cast<char>(bytes[begin + i]);
+	}
+	out[trimmed] = '\0';
+	return trimmed;
+}
+
+inline bool garnet_watchdog_build_sig_changed(const char *storedSig, const char *currentSig) {
+	if (!currentSig || currentSig[0] == '\0') return false;
+	if (!storedSig || storedSig[0] == '\0') return true;
+	size_t i = 0u;
+	while (storedSig[i] != '\0' && currentSig[i] != '\0') {
+		if (storedSig[i] != currentSig[i]) return true;
+		++i;
+	}
+	return storedSig[i] != currentSig[i];
+}
+
 // Zero-wear NVRAM policy (default on macOS 26): avoid writing UEFI SPI flash
-// on every healthy boot. Only write during start() when a prior armed counter
-// (>= 1) is already present or garnet-watchdog-eager=1 is explicitly set.
+// on steady-state healthy boots. Write during start() ONLY when a prior armed
+// counter (>= 1) is present, the (osversion, kextBuild) signature changed (P1-3),
+// or garnet-watchdog-eager=1 is explicitly set.
 constexpr bool garnet_watchdog_should_write_on_start(
 	uint32_t storedCount,
 	bool eagerArg,
-	bool watchdogBypass
+	bool watchdogBypass,
+	bool buildSigChanged = false
 ) {
 	if (watchdogBypass) return false;
 	if (storedCount >= kWatchdogParkThreshold) return false;
-	return eagerArg || storedCount > 0u;
+	return eagerArg || storedCount > 0u || buildSigChanged;
 }

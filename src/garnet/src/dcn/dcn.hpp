@@ -33,6 +33,9 @@ namespace rdna4dcn {
 void attach(GarnetDriver *drv);
 void detach(GarnetDriver *drv);
 uint32_t bind(GarnetDriver *drv);
+bool dcn_has_lit_otg_or_hpd(GarnetDriver *drv,
+                            bool *anyLitOtgOut = nullptr,
+                            uint32_t *hpdSenseMaskOut = nullptr);
 bool ihEntry(uint32_t clientId, uint32_t srcId, uint32_t srcData0);
 bool ihEntryForGpu(uint32_t gpuIdx, uint32_t clientId, uint32_t srcId, uint32_t srcData0);
 

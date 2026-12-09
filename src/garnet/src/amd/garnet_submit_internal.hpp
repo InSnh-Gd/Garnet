@@ -62,7 +62,7 @@
 #include "garnet_telemetry_pure.h"
 #include "garnet_timestamp_pure.h"
 #include "garnet_vcn_device.h"
-#include "iosurface_shadow.hpp"
+#include "garnet_ioaccel_res.hpp"
 #include "mes_umq.hpp"
 #include "native_buffer_pure.h"
 #include "native_disp.h"
@@ -141,6 +141,7 @@ struct Bo {
     uint8_t                 budgeted    { 0u };
     uint8_t                 userMapped  { 0u };
     uint16_t                umqPinCount { 0u };
+    void                   *sharedVramBo { nullptr }; // Non-null when aliasing a refcounted GarnetSharedVramBo
 };
 
 struct DetachedSysMem {
@@ -672,6 +673,8 @@ void     fault_snap(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr);
 
 // VRAM & BO allocator (garnet_vram_alloc.cpp)
 void     deferred_frees_drain_locked(uint64_t gfxRetired, uint64_t kcqRetired);
+void     vram_reclaim_or_defer(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, uint64_t kcqSeq,
+                               bool needWaitForInv);
 void     bo_detach_sysmem(Bo &b, DetachedSysMem *out);
 void     detached_sys_release(const DetachedSysMem &d, uint32_t mode);
 void     bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMem *detachedOut);
@@ -739,9 +742,8 @@ bool     g5_on();
 bool     g5_credit_check(Session *s, uint64_t nowNs);
 void     g5_note_ws_submit(uint64_t nowNs);
 
-// User-space SDMA transfer ring, IOSurface VRAM shadow, timeline syncobj, and seqno page state
+// User-space SDMA transfer ring, timeline syncobj, and seqno page state
 extern sdma_user::SdmaUserRingManager        gSdmaUserRings;
-extern iosurf_shadow::IosurfaceShadowManager gIosurfaceShadow;
 extern timeline::TimelineSyncobjManager      gTimelineMgr;
 extern mes_umq::MesUmqManager                gMesUmq;
 extern rdna4n_session_seqno_page            *gSeqnoPages[kMaxSessions];
@@ -757,7 +759,6 @@ void     n1c_hdp_invalidate_all(uint64_t gfxRet, uint64_t kcqRet,
                                 uint64_t sdmaRet, uint64_t vcnRet);
 void     n1c_session_seqno_publish_locked(Session *s);
 void     n1c_session_seqno_publish_all_irq_locked();
-void     n1c_session_seqno_publish_ws_shadow_state();
 void     n1c_timeline_init(BringupContext &ctx);
 void     n1c_timeline_shutdown(BringupContext &ctx);
 void     n1c_timeline_s3_quiesce();
@@ -778,16 +779,5 @@ IOReturn n1c_sdma_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes,
                          rdna4n_sdma_submit_out *out);
 IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs,
                        uint64_t out[3]);
-
-void     n1c_iosurf_shadow_init(BringupContext &ctx);
-void     n1c_iosurf_shadow_shutdown(BringupContext &ctx);
-IOReturn n1c_iosurf_shadow_s3_quiesce(BringupContext &ctx, uint64_t timeoutUs);
-IOReturn n1c_iosurf_shadow_s3_resume(BringupContext &ctx);
-IOReturn n1c_iosurf_shadow_bind(const N1cRef &ref, task_t owningTask, uint32_t route,
-                                bool isWsOrAdmin, const rdna4n_iosurf_shadow_bind_in *in,
-                                rdna4n_iosurf_shadow_bind_out *out);
-IOReturn n1c_iosurf_shadow_seed(const N1cRef &ref, task_t owningTask, uint32_t route,
-                                bool isWsOrAdmin, const rdna4n_iosurf_shadow_seed_in *in,
-                                rdna4n_iosurf_shadow_seed_out *out);
 
 } // namespace amdgpu

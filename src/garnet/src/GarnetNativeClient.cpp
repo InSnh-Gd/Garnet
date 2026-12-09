@@ -170,7 +170,7 @@ bool classify_caller(task_t task, void *securityID, uint32_t route,
 
     // Ordinary apps and VideoToolbox helpers require appsEnabled and uid >= kAppMinUid,
     // and are admitted on both kRouteAccelerator and kRouteBringup (selector_permitted enforces
-    // selector_allowed_for_app on both routes so IOSurface shadow bind/seed on GarnetDriver works).
+    // selector_allowed_for_app on both routes).
     bool struck = false, denied = false, strict = false;
     const bool isVideoHelper = video_helper_name(comm);
     bool allowOk = false;
@@ -315,9 +315,20 @@ void IOAccelGarnetNativeClient::closeSession(const char *how) {
     }
     // Wake blocked timeline waiters and drain in-flight externalMethod/memory ops BEFORE
     // unmapping or freeing the session slot so no in-flight op can race with teardown.
+    // Bounded drain prevents an indefinitely wedged op from hanging process exit / shutdown.
     amdgpu::n1c_timeline_drain_for_close(ref);
-    while (__atomic_load_n(&fInFlight, __ATOMIC_SEQ_CST) != 0u) {
+    constexpr uint32_t kCloseSessionDrainCapMs = 5000u;
+    uint32_t drainWaitedMs = 0u;
+    while (__atomic_load_n(&fInFlight, __ATOMIC_SEQ_CST) != 0u &&
+           drainWaitedMs < kCloseSessionDrainCapMs) {
         IOSleep(1);
+        ++drainWaitedMs;
+    }
+    const uint32_t remInFlight = __atomic_load_n(&fInFlight, __ATOMIC_SEQ_CST);
+    if (remInFlight != 0u) {
+        AMDGPU_LOG("native", "closeSession(%s): drain timed out after %u ms with %u in-flight op(s) remaining (role=%u uid=%u)",
+                   how ? how : "unknown", (unsigned)drainWaitedMs, (unsigned)remInFlight,
+                   (unsigned)fRole, (unsigned)fUid);
     }
     if (fRole == kRoleAdmin) {
         amdgpu::trace_ring_on_client_close(this);
@@ -453,7 +464,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         return kIOReturnBadArgument;
     }
 
-    if (rawSelector >= RDNA4N_SEL_COUNT_2_1) {
+    if (rawSelector >= RDNA4N_SEL_COUNT_2_2) {
         return kIOReturnUnsupported;
     }
 
@@ -465,9 +476,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     const garnet::native_abi::SelectorWireSpec &spec = garnet::native_abi::kSelectorWireTable[rawSelector];
-    if (!spec.defined ||
-        rawSelector == RDNA4N_SEL_METAL_NUB_PUBLISH ||
-        rawSelector == RDNA4N_SEL_METAL_NUB_WITHDRAW) {
+    if (garnet::native_abi::selector_is_retired_unsupported(rawSelector)) {
         return kIOReturnUnsupported;
     }
 
@@ -706,31 +715,9 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         return rc;
     }
 
-    case RDNA4N_SEL_IOSURF_SHADOW_BIND: {
-        if (sos != garnet::native_abi::kShadowBindOutV1Bytes &&
-            sos != sizeof(rdna4n_iosurf_shadow_bind_out)) {
-            return kIOReturnBadArgument;
-        }
-        rdna4n_iosurf_shadow_bind_in in {};
-        rdna4n_iosurf_shadow_bind_out out {};
-        memcpy(&in, args->structureInput, sizeof(in));
-        const bool isWsOrAdmin = (fRole == kRoleWindowServer || fRole == kRoleAdmin);
-        const IOReturn rc = amdgpu::n1c_iosurf_shadow_bind(ref, fTask, fRoute, isWsOrAdmin, &in, &out);
-        memcpy(args->structureOutput, &out, sos);
-        args->structureOutputSize = sos;
-        return rc;
-    }
-
-    case RDNA4N_SEL_IOSURF_SHADOW_SEED: {
-        rdna4n_iosurf_shadow_seed_in in {};
-        rdna4n_iosurf_shadow_seed_out out {};
-        memcpy(&in, args->structureInput, sizeof(in));
-        const bool isWsOrAdmin = (fRole == kRoleWindowServer || fRole == kRoleAdmin);
-        const IOReturn rc = amdgpu::n1c_iosurf_shadow_seed(ref, fTask, fRoute, isWsOrAdmin, &in, &out);
-        memcpy(args->structureOutput, &out, sizeof(out));
-        args->structureOutputSize = sizeof(out);
-        return rc;
-    }
+    case RDNA4N_SEL_IOSURF_SHADOW_BIND:
+    case RDNA4N_SEL_IOSURF_SHADOW_SEED:
+        return kIOReturnUnsupported;
 
     case RDNA4N_SEL_TIMELINE_CREATE: {
         rdna4n_timeline_create_in in {};
@@ -873,6 +860,26 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
             args->structureOutputSize = sizeof(*out);
         }
         IOFree(out, sizeof(*out));
+        return rc;
+    }
+
+    case RDNA4N_SEL_IOACCEL_RES_IMPORT: {
+        rdna4n_ioaccel_res_import_in in {};
+        rdna4n_ioaccel_res_import_out out {};
+        memcpy(&in, args->structureInput, sizeof(in));
+        const IOReturn rc = amdgpu::ioaccel_res::handle_import(ref, fTask, &in, &out);
+        memcpy(args->structureOutput, &out, sizeof(out));
+        args->structureOutputSize = sizeof(out);
+        return rc;
+    }
+
+    case RDNA4N_SEL_IOACCEL_RES_SYNC_STATE: {
+        rdna4n_ioaccel_res_sync_in in {};
+        rdna4n_ioaccel_res_sync_out out {};
+        memcpy(&in, args->structureInput, sizeof(in));
+        const IOReturn rc = amdgpu::ioaccel_res::handle_sync_state(ref, fTask, &in, &out);
+        memcpy(args->structureOutput, &out, sizeof(out));
+        args->structureOutputSize = sizeof(out);
         return rc;
     }
 

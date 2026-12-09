@@ -339,6 +339,152 @@ bool gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
     return true;
 }
 
+uint64_t gm_tex_min_row_bytes(uint32_t width, uint32_t bytes_per_block, uint32_t block_dim) {
+    if (width == 0u || bytes_per_block == 0u || block_dim == 0u) return 0ull;
+    const uint64_t blocks_x = ((uint64_t)width + (uint64_t)block_dim - 1ull) / (uint64_t)block_dim;
+    if (blocks_x == 0ull || blocks_x > UINT64_MAX / (uint64_t)bytes_per_block) return 0ull;
+    return blocks_x * (uint64_t)bytes_per_block;
+}
+
+bool gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p) {
+    if (!p) return false;
+    /* MTLIOAccelTexture IOSurface Path A supports only single-level, non-MSAA, 2D textures. */
+    if (p->texture_type != GM_TEX_2D) return false;
+    if (p->mipmap_level_count != 1u || p->array_length != 1u ||
+        p->sample_count != 1u || p->depth != 1u) {
+        return false;
+    }
+    if (p->max_dim_2d == 0u) return false;
+    if (p->width == 0u || p->height == 0u ||
+        p->width > p->max_dim_2d || p->height > p->max_dim_2d) {
+        return false;
+    }
+    /* Metal allows Shared (0), Managed (1), and Private (2 — required by
+     * newSharedTextureWithDescriptor: / newSharedTextureWithHandle:) on IOSurface
+     * textures; only Memoryless (3) and unknown storage modes are invalid. */
+    if (p->storage_mode > 2u) return false;
+
+    /* Validate plane index against planeCount and restrict Path A to single-plane surfaces
+     * (multi-plane YUV falls back cleanly to Path 3 standin). */
+    if (p->plane_count == 0u) {
+        if (p->plane != 0u) return false;
+    } else {
+        if (p->plane >= p->plane_count) return false;
+    }
+    if (p->plane != 0u || p->plane_count > 1u) return false;
+    /* Path A imports the full IOSurface plane into shared VRAM (kernel pageon/pageoff
+     * operates on the full plane dimensions); sub-rect descriptor wraps (width < plane_width
+     * or height < plane_height) must fall back cleanly to Path 3 standin. */
+    if (p->plane_width == 0u || p->plane_height == 0u ||
+        p->width != p->plane_width || p->height != p->plane_height) {
+        return false;
+    }
+
+    /* Path A linear shared VRAM requires uncompressed, non-depth/stencil color formats. */
+    if (p->is_compressed || p->is_depth_stencil) return false;
+    if (p->block_dim != 1u || p->bytes_per_block == 0u) return false;
+    const uint64_t min_row_bytes = gm_tex_min_row_bytes(p->width, p->bytes_per_block, p->block_dim);
+    if (min_row_bytes == 0ull) return false;
+
+    /* Enforce _mtlValidateStrideTextureParameters alignment and stride bounds. */
+    if (p->linear_align == 0ull) return false;
+    if (p->bytes_per_row == 0ull || p->bytes_per_row < min_row_bytes) return false;
+    if ((p->bytes_per_row % p->linear_align) != 0ull) return false;
+    if ((p->bytes_per_row % (uint64_t)p->bytes_per_block) != 0ull) return false;
+    if (p->bytes_per_row > (uint64_t)UINT32_MAX) return false;
+    const uint64_t max_stride = (uint64_t)p->max_dim_2d * (uint64_t)p->bytes_per_block;
+    if (p->bytes_per_row > max_stride) return false;
+
+    /* Enforce overflow-safe plane offset alignment and IOSurface allocation bounds. */
+    if ((p->plane_offset % p->linear_align) != 0ull) return false;
+    if (p->bytes_per_row > UINT64_MAX / (uint64_t)p->height) return false;
+    const uint64_t plane_bytes = p->bytes_per_row * (uint64_t)p->height;
+    if (p->plane_offset > p->alloc_size || plane_bytes > p->alloc_size - p->plane_offset) {
+        return false;
+    }
+    return true;
+}
+
+static uint32_t gm_iosurface_fourcc_for_mtl_fmt(uint32_t mtl_pixel_format) {
+    switch (mtl_pixel_format) {
+    case GM_PF_BGRA8Unorm:
+    case GM_PF_BGRA8Unorm_sRGB: return 0x42475241u; /* 'BGRA' */
+    case GM_PF_RGBA8Unorm:
+    case GM_PF_RGBA8Unorm_sRGB: return 0x52474241u; /* 'RGBA' */
+    case GM_PF_RGBA16Float:     return 0x52476841u; /* 'RGhA' */
+    case GM_PF_BGR10A2Unorm:    return 0x6C313072u; /* 'l10r' */
+    case GM_PF_RGB10A2Unorm:    return 0x5231306Bu; /* 'R10k' */
+    case GM_PF_R8Unorm:         return 0x4C303038u; /* 'L008' */
+    case GM_PF_RG8Unorm:        return 0x32433038u; /* '2C08' */
+    default:                    return 0u;
+    }
+}
+
+bool gm_shared_tex_iosurface_layout(uint32_t texture_type, uint32_t mtl_pixel_format,
+                                    uint32_t width, uint32_t height, uint32_t depth,
+                                    uint32_t mip_levels, uint32_t array_len, uint32_t sample_count,
+                                    uint32_t bytes_per_pixel, bool is_compressed, bool is_depth_stencil,
+                                    uint64_t linear_align, uint32_t max_dim_2d,
+                                    gm_shared_tex_iosurface_props_t *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (texture_type != GM_TEX_2D) return false;
+    if (mip_levels != 1u || array_len != 1u || sample_count != 1u || depth != 1u) return false;
+    if (max_dim_2d == 0u || width == 0u || height == 0u ||
+        width > max_dim_2d || height > max_dim_2d) {
+        return false;
+    }
+    if (is_compressed || is_depth_stencil || bytes_per_pixel == 0u) return false;
+    const uint64_t min_row = gm_tex_min_row_bytes(width, bytes_per_pixel, 1u);
+    if (min_row == 0ull) return false;
+    const uint64_t align = (linear_align > 0ull) ? linear_align : 256ull;
+    const uint64_t rem = min_row % align;
+    const uint64_t pad = (rem == 0ull) ? 0ull : (align - rem);
+    if (min_row > UINT64_MAX - pad) return false;
+    const uint64_t bpr = min_row + pad;
+    if (bpr == 0ull || bpr > (uint64_t)UINT32_MAX) return false;
+    if ((bpr % (uint64_t)bytes_per_pixel) != 0ull) return false;
+    const uint64_t max_stride = (uint64_t)max_dim_2d * (uint64_t)bytes_per_pixel;
+    if (bpr > max_stride) return false;
+    if (bpr > UINT64_MAX / (uint64_t)height) return false;
+    const uint64_t raw_bytes = bpr * (uint64_t)height;
+    if (raw_bytes == 0ull || raw_bytes > UINT64_MAX - 4095ull) return false;
+    const uint64_t alloc_size = (raw_bytes + 4095ull) & ~4095ull;
+
+    out->width = width;
+    out->height = height;
+    out->bytes_per_element = bytes_per_pixel;
+    out->bytes_per_row = (uint32_t)bpr;
+    out->alloc_size = alloc_size;
+    out->iosurface_pixel_format = gm_iosurface_fourcc_for_mtl_fmt(mtl_pixel_format);
+    return true;
+}
+
+bool gm_nocopy_tile_pool_eligible(bool has_deallocator, uint32_t usage,
+                                  uint64_t length, uint64_t max_bytes,
+                                  bool disable_env) {
+    if (disable_env || !has_deallocator || length == 0ull || max_bytes == 0ull) return false;
+    if (length > max_bytes) return false;
+    /* MTLTextureUsageUnknown (0) is conservatively writable; MTLTextureUsageShaderWrite (2)
+     * and MTLTextureUsageRenderTarget (4) require GPU writeback to caller's backing. */
+    if (usage == 0u || (usage & (2u | 4u)) != 0u) return false;
+    return true;
+}
+
+bool gm_buf_tex_linear_needs_host_barrier(bool is_buf_linear, bool host_read_only,
+                                          bool linear_submitted, VkImageLayout layout) {
+    if (!is_buf_linear) return false;
+    if (!linear_submitted && layout == VK_IMAGE_LAYOUT_PREINITIALIZED) return true;
+    return !host_read_only;
+}
+
+bool gm_buf_tex_fallback_skip_zero_ok(uint32_t tex_type, uint32_t mip_levels,
+                                      uint32_t array_len, uint32_t depth,
+                                      uint32_t sample_count) {
+    return tex_type == GM_TEX_2D && mip_levels == 1u && array_len == 1u &&
+           depth == 1u && sample_count == 1u;
+}
+
 void gm_plane_copy_rows(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows) {
     if (width_bytes == pitch) {
         memcpy(dst, src, pitch * rows);

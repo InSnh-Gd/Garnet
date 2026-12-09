@@ -14,6 +14,8 @@ FB_EXTRA: list[int] = [184, 310, 311, 319, 322, 325, 326, 330, 331, 332, 344, 34
 # Hand-implemented non-pure overrides on classes that also use generated trampolines.
 HAND: dict[str, list[int]] = {
     "GarnetEventMachine": [35],
+    "GarnetVidMemory": [18],
+    "GarnetResource": [18, 40, 46, 47],
     "GarnetDisplayPipe": [277],
 }
 
@@ -24,9 +26,9 @@ LEAVES: list[tuple[str, str, list[int]]] = [
     ("GarnetTask", "IOAccelTask", []),
     ("GarnetDisplayMachine", "IOAccelDisplayMachine", []),
     ("GarnetSysMemory", "IOAccelSysMemory", []),
-    ("GarnetMemoryMap", "IOAccelMemoryMap", []),
-    ("GarnetVidMemory", "IOAccelVidMemory", []),
-    ("GarnetResource", "IOAccelResource2", []),
+    ("GarnetMemoryMap", "IOAccelMemoryMap", [18]),
+    ("GarnetVidMemory", "IOAccelVidMemory", [18]),
+    ("GarnetResource", "IOAccelResource2", [18, 40, 46, 47]),
     ("Garnet2DContext", "IOAccel2DContext2", []),
     ("GarnetSharedUserClient", "IOAccelSharedUserClient2", []),
     ("GarnetCommandQueue", "IOAccelCommandQueue", []),
@@ -64,6 +66,8 @@ TRAMP: dict[str, tuple[str, dict[int, str], str]] = {
     "GarnetResource": (
         "GARNET_VC_RESOURCE",
         {
+            55: "base",
+            57: "base",
             58: "zero",
             60: "zero",
             61: "zero",

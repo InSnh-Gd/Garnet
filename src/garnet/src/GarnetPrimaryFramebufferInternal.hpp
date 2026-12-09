@@ -21,12 +21,45 @@ namespace garnet_primary_fb_internal {
 
 extern volatile uint32_t            gSystemTransitionsBlocked;
 
+struct PrimaryLeaseHolder {
+    uint64_t ownerId { 0ull };
+    uint64_t token   { 0ull };
+
+    explicit PrimaryLeaseHolder(uint64_t owner = 0ull) : ownerId(owner) {}
+
+    bool ensure() {
+        if (token != 0ull) return true;
+        if (rdna4displaytxn::covers(rdna4peer::kLeaseLocalDisplay, ownerId)) return true;
+        for (uint32_t retry = 0u; retry < 80u; ++retry) {
+            uint64_t tok = 0ull;
+            if (rdna4displaytxn::begin(rdna4peer::kLeaseLocalDisplay, ownerId, &tok)) {
+                token = tok;
+                return true;
+            }
+            IOSleep(1);
+        }
+        return false;
+    }
+
+    void release() {
+        if (token != 0ull) {
+            rdna4displaytxn::end(token);
+            token = 0ull;
+        }
+    }
+
+    ~PrimaryLeaseHolder() { release(); }
+    PrimaryLeaseHolder(const PrimaryLeaseHolder &) = delete;
+    PrimaryLeaseHolder &operator=(const PrimaryLeaseHolder &) = delete;
+};
+
 struct PrimaryHwCookie {
     GarnetDriver                  *drv { nullptr };
     const rdna4aux::ActiveOutput  *out { nullptr };
     const char                    *tag { "primaryfb" };
     uint32_t                       maxDispClkKhz { 0u };
     uint32_t                       maxDppClkKhz  { 0u };
+    PrimaryLeaseHolder            *lease         { nullptr };
 };
 
 AMDGarnetPrimaryFramebuffer *retain_primary_fb();
@@ -40,6 +73,7 @@ rdna4det::Hw                 make_det_hw(PrimaryHwCookie *cookie);
 void                         query_max_display_clocks(GarnetDriver *drv,
                                                       uint32_t *maxDispKhz,
                                                       uint32_t *maxDppKhz);
+void                         notify_late_display_available(GarnetDriver *drv);
 
 #if GARNET_BOOTKC_LATEBIND
 inline bool fbSuperStart(AMDGarnetPrimaryFramebuffer *self, IOService *provider) {

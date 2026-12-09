@@ -33,6 +33,7 @@
 #define GARNET_CAP_TELEMETRY         (1ull << 3)
 #define GARNET_CAP_TELEMETRY_V2      (1ull << 4)
 #define GARNET_CAP_TELEMETRY_V3      (1ull << 5)
+#define GARNET_CAP_IOACCEL_RES       (1ull << 6)
 
 /* ---- Telemetry v1 and v2 validity masks ---- */
 #define GARNET_TELEM_TEMP            (1u << 0)
@@ -125,6 +126,7 @@ struct GarnetTelemetryV3 {
 #define GARNET_MM_COMMIT       0u
 #define GARNET_MM_RELEASE      1u
 #define GARNET_MM_UPDATE       2u
+#define GARNET_MM_FREE         3u
 
 #define GARNET_TR_PROBE_OK     1u
 #define GARNET_TR_DEVICE_OPEN  2u

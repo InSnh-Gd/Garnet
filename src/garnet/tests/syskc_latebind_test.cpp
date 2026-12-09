@@ -444,27 +444,75 @@ int main() {
         shiftedVt[kVtableHeaderPtrs + kShiftedNSlots] = 0u;
 
         // Build LC_SYMTAB mapping IOFramebuffer's concrete virtual methods to their shifted disk addresses.
+        // IOFramebuffer::probe is omitted to exercise proven IOService inheritance via __ZTV9IOService.
         auto diskOf = [&](uint32_t slot) -> uint64_t {
             return static_cast<uint64_t>(shiftedVt[kVtableHeaderPtrs + slot]) - kSlide;
         };
+        std::vector<uintptr_t> shiftedSvcVt(260u + kVtableHeaderPtrs + 1u, 0u);
+        for (uint32_t i = 0u; i < 260u; ++i) {
+            shiftedSvcVt[kVtableHeaderPtrs + i] =
+                static_cast<uintptr_t>(slidTextLo + 0x50000ULL + i * 0x20ULL);
+        }
+        // IOFramebuffer inherits IOService::probe at shifted slot (183 + kShift).
+        shiftedSvcVt[kVtableHeaderPtrs + 183u + kShift] = shiftedVt[kVtableHeaderPtrs + 183u + kShift];
+        shiftedSvcVt[kVtableHeaderPtrs + 260u] = 0u;
+
+        auto makeShiftedSyms = [&](bool includeProbe, const char *dropSym) {
+            std::vector<std::pair<const char *, uint64_t>> syms = {
+                { kSymIOFramebufferD1,                 diskOf(0u) },
+                { kSymIOFramebufferD0,                 diskOf(1u) },
+                { kSymIOFramebufferGetMetaClass,       diskOf(7u) },
+                { kSymIOFramebufferFree,               diskOf(kPrimaryFbSlotFree) },
+                { kSymIOFramebufferSetProperties,      diskOf(kPrimaryFbSlotSetProperties + kShift) },
+                { kSymIOFramebufferStart,              diskOf(kPrimaryFbSlotStart + kShift) },
+                { kSymIOFramebufferStop,               diskOf(kPrimaryFbSlotStop + kShift) },
+                { kSymIOFramebufferMessage,            diskOf(kPrimaryFbSlotMessage + kShift) },
+                { kSymIOFramebufferDoI2CRequest,       diskOf(kPrimaryFbSlotDoI2CRequest + kShift) },
+                { kSymIOFramebufferSetGammaTable5,     diskOf(kPrimaryFbSlotSetGammaTable5 + kShift) },
+                { kSymIOFramebufferIsConsoleDevice,    diskOf(kPrimaryFbSlotIsConsoleDevice + kShift) },
+                { kSymIOFramebufferGetVRAMRange,       diskOf(kPrimaryFbSlotGetVRAMRange + kShift) },
+                { kSymIOFramebufferEnableController,   diskOf(kPrimaryFbSlotEnableController + kShift) },
+                { kSymIOFramebufferSetDisplayMode,     diskOf(kPrimaryFbSlotSetDisplayMode + kShift) },
+                { kSymIOFramebufferGetStartupMode,     diskOf(kPrimaryFbSlotGetStartupMode + kShift) },
+                { kSymIOFramebufferSetCLUT,            diskOf(kPrimaryFbSlotSetCLUTWithEntries + kShift) },
+                { kSymIOFramebufferSetGammaTable4,     diskOf(kPrimaryFbSlotSetGammaTable4 + kShift) },
+                { kSymIOFramebufferSetAttribute,       diskOf(kPrimaryFbSlotSetAttribute + kShift) },
+                { kSymIOFramebufferGetAttribute,       diskOf(kPrimaryFbSlotGetAttribute + kShift) },
+                { kSymIOFramebufferGetTimingInfo,      diskOf(kPrimaryFbSlotGetTimingInfo + kShift) },
+                { kSymIOFramebufferValidateTiming,     diskOf(kPrimaryFbSlotValidateTiming + kShift) },
+                { kSymIOFramebufferSetDetailedTimings, diskOf(kPrimaryFbSlotSetDetailedTimings + kShift) },
+                { kSymIOFramebufferGetConnectionCount, diskOf(kPrimaryFbSlotGetConnectionCount + kShift) },
+                { kSymIOFramebufferSetAttrForConn,     diskOf(kPrimaryFbSlotSetAttrForConn + kShift) },
+                { kSymIOFramebufferGetAttrForConn,     diskOf(kPrimaryFbSlotGetAttrForConn + kShift) },
+                { kSymIOFramebufferSetCursorImage,     diskOf(kPrimaryFbSlotSetCursorImage + kShift) },
+                { kSymIOFramebufferSetCursorState,     diskOf(kPrimaryFbSlotSetCursorState + kShift) },
+                { kSymIOFramebufferHasDDCConnect,      diskOf(kPrimaryFbSlotHasDDCConnect + kShift) },
+                { kSymIOFramebufferGetDDCBlock,        diskOf(kPrimaryFbSlotGetDDCBlock + kShift) },
+                { kSymIOFramebufferRegisterInterrupt,  diskOf(kPrimaryFbSlotRegisterInterrupt + kShift) },
+                { kSymIOFramebufferUnregisterInterrupt,diskOf(kPrimaryFbSlotUnregisterInterrupt + kShift) },
+                { kSymIOFramebufferSetInterruptState,  diskOf(kPrimaryFbSlotSetInterruptState + kShift) },
+            };
+            if (includeProbe) {
+                syms.push_back({ kSymIOFramebufferProbe, diskOf(kPrimaryFbSlotProbe + kShift) });
+            }
+            if (dropSym) {
+                std::vector<std::pair<const char *, uint64_t>> filtered;
+                for (const auto &kv : syms) {
+                    if (strcmp(kv.first, dropSym) != 0) filtered.push_back(kv);
+                }
+                return filtered;
+            }
+            return syms;
+        };
+
         const SyntheticSubimage shiftedImg = build_subimage(
-            gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u,
-            {
-                { kSymIOFramebufferD1,               diskOf(0u) },
-                { kSymIOFramebufferD0,               diskOf(1u) },
-                { kSymIOFramebufferGetMetaClass,     diskOf(7u) },
-                { kSymIOFramebufferProbe,            diskOf(183u + kShift) },
-                { kSymIOFramebufferStart,            diskOf(184u + kShift) },
-                { kSymIOFramebufferGetVRAMRange,     diskOf(310u + kShift) },
-                { kSymIOFramebufferEnableController, diskOf(311u + kShift) },
-                { kSymIOFramebufferSetDisplayMode,   diskOf(319u + kShift) },
-            });
+            gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u, makeShiftedSyms(true, nullptr));
 
         PrimaryFbResolvedLayout dynLayout {};
         const LateBindStatus dynSt = resolve_ioframebuffer_layout(
             shiftedImg.nlist.data(), static_cast<uint32_t>(shiftedImg.nlist.size() / 16u),
             shiftedImg.strtab.data(), static_cast<uint32_t>(shiftedImg.strtab.size()),
-            kSlide, shiftedVt.data(), kShiftedClassSize, kPureAddr, dynLayout);
+            kSlide, shiftedVt.data(), kShiftedClassSize, kPureAddr, dynLayout, shiftedSvcVt.data());
         check("dynamic resolver derives shifted macOS 26.x IOFramebuffer slots (354 slots, +4 shift)",
               dynSt == LateBindStatus::kOk
               && dynLayout.fromDynamicResolver
@@ -478,6 +526,54 @@ int main() {
               && dynLayout.slots.getPixelFormats == 312u + kShift
               && dynLayout.slots.getCurrentMode == 318u + kShift
               && dynLayout.slots.setDisplayMode == 319u + kShift);
+
+        // P2 fail-closed negative: missing concrete IOFramebuffer symbol in dynamic mode MUST fail closed
+        // (no blind baseline+shift structural slot guessing).
+        {
+            const SyntheticSubimage missFbImg = build_subimage(
+                gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u,
+                makeShiftedSyms(true, kSymIOFramebufferSetInterruptState));
+            PrimaryFbResolvedLayout badLay {};
+            check("P2 planted negative: missing concrete IOFramebuffer symbol fails closed in dynamic mode",
+                  resolve_ioframebuffer_layout(
+                      missFbImg.nlist.data(), static_cast<uint32_t>(missFbImg.nlist.size() / 16u),
+                      missFbImg.strtab.data(), static_cast<uint32_t>(missFbImg.strtab.size()),
+                      kSlide, shiftedVt.data(), kShiftedClassSize, kPureAddr, badLay, shiftedSvcVt.data()) ==
+                      LateBindStatus::kVtableSlotMismatch);
+        }
+
+        // P2 inherited slot proof: missing IOFramebuffer::probe succeeds iff proven equal in __ZTV9IOService,
+        // and fails closed without __ZTV9IOService or when __ZTV9IOService[probe] disagrees.
+        {
+            const SyntheticSubimage inheritedProbeImg = build_subimage(
+                gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u, makeShiftedSyms(false, nullptr));
+            PrimaryFbResolvedLayout inhLay {};
+            check("P2 inherited probe proven against __ZTV9IOService succeeds",
+                  resolve_ioframebuffer_layout(
+                      inheritedProbeImg.nlist.data(), static_cast<uint32_t>(inheritedProbeImg.nlist.size() / 16u),
+                      inheritedProbeImg.strtab.data(), static_cast<uint32_t>(inheritedProbeImg.strtab.size()),
+                      kSlide, shiftedVt.data(), kShiftedClassSize, kPureAddr, inhLay, shiftedSvcVt.data()) ==
+                      LateBindStatus::kOk &&
+                  inhLay.slots.probe == 183u + kShift);
+
+            PrimaryFbResolvedLayout noSvcLay {};
+            check("P2 planted negative: missing probe without __ZTV9IOService fails closed",
+                  resolve_ioframebuffer_layout(
+                      inheritedProbeImg.nlist.data(), static_cast<uint32_t>(inheritedProbeImg.nlist.size() / 16u),
+                      inheritedProbeImg.strtab.data(), static_cast<uint32_t>(inheritedProbeImg.strtab.size()),
+                      kSlide, shiftedVt.data(), kShiftedClassSize, kPureAddr, noSvcLay, nullptr) ==
+                      LateBindStatus::kVtableSlotMismatch);
+
+            auto badSvcVt = shiftedSvcVt;
+            badSvcVt[kVtableHeaderPtrs + 183u + kShift] += 0x10u;
+            PrimaryFbResolvedLayout badSvcLay {};
+            check("P2 planted negative: mismatched __ZTV9IOService[probe] fails closed",
+                  resolve_ioframebuffer_layout(
+                      inheritedProbeImg.nlist.data(), static_cast<uint32_t>(inheritedProbeImg.nlist.size() / 16u),
+                      inheritedProbeImg.strtab.data(), static_cast<uint32_t>(inheritedProbeImg.strtab.size()),
+                      kSlide, shiftedVt.data(), kShiftedClassSize, kPureAddr, badSvcLay, badSvcVt.data()) ==
+                      LateBindStatus::kVtableSlotMismatch);
+        }
 
         // Synthesize leaf vtable using dynamically resolved shifted slots and verify 0 pure virtuals remain.
         std::vector<uintptr_t> shiftedLeaf(kShiftedNSlots + kVtableHeaderPtrs + 1u, 0u);
@@ -568,23 +664,58 @@ int main() {
 
     // 10. Full 41-slot PrimaryFbSlotMap (inherited IOService::probe, setProperties=96) & IOI2CInterface layout
     {
+        auto parentDiskOf = [&](uint32_t slot) -> uint64_t {
+            return static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + slot]) - kSlide;
+        };
+        std::vector<uintptr_t> baseSvcVt(260u + kVtableHeaderPtrs + 1u, 0u);
+        for (uint32_t i = 0u; i < 260u; ++i) {
+            baseSvcVt[kVtableHeaderPtrs + i] =
+                static_cast<uintptr_t>(slidTextLo + 0x60000ULL + i * 0x20ULL);
+        }
+        baseSvcVt[kVtableHeaderPtrs + kPrimaryFbSlotProbe] = parentVt[kVtableHeaderPtrs + kPrimaryFbSlotProbe];
+        baseSvcVt[kVtableHeaderPtrs + 260u] = 0u;
+
+        std::vector<std::pair<const char *, uint64_t>> realKcSyms = {
+            { kSymIOFramebufferD1,                 parentDiskOf(0u) },
+            { kSymIOFramebufferD0,                 parentDiskOf(1u) },
+            { kSymIOFramebufferGetMetaClass,       parentDiskOf(7u) },
+            { kSymIOFramebufferFree,               parentDiskOf(kPrimaryFbSlotFree) },
+            { kSymIOFramebufferSetProperties,      parentDiskOf(kPrimaryFbSlotSetProperties) },
+            { kSymIOFramebufferStart,              parentDiskOf(kPrimaryFbSlotStart) },
+            { kSymIOFramebufferStop,               parentDiskOf(kPrimaryFbSlotStop) },
+            { kSymIOFramebufferMessage,            parentDiskOf(kPrimaryFbSlotMessage) },
+            { kSymIOFramebufferDoI2CRequest,       parentDiskOf(kPrimaryFbSlotDoI2CRequest) },
+            { kSymIOFramebufferSetGammaTable5,     parentDiskOf(kPrimaryFbSlotSetGammaTable5) },
+            { kSymIOFramebufferIsConsoleDevice,    parentDiskOf(kPrimaryFbSlotIsConsoleDevice) },
+            { kSymIOFramebufferGetVRAMRange,       parentDiskOf(kPrimaryFbSlotGetVRAMRange) },
+            { kSymIOFramebufferEnableController,   parentDiskOf(kPrimaryFbSlotEnableController) },
+            { kSymIOFramebufferSetDisplayMode,     parentDiskOf(kPrimaryFbSlotSetDisplayMode) },
+            { kSymIOFramebufferGetStartupMode,     parentDiskOf(kPrimaryFbSlotGetStartupMode) },
+            { kSymIOFramebufferSetCLUT,            parentDiskOf(kPrimaryFbSlotSetCLUTWithEntries) },
+            { kSymIOFramebufferSetGammaTable4,     parentDiskOf(kPrimaryFbSlotSetGammaTable4) },
+            { kSymIOFramebufferSetAttribute,       parentDiskOf(kPrimaryFbSlotSetAttribute) },
+            { kSymIOFramebufferGetAttribute,       parentDiskOf(kPrimaryFbSlotGetAttribute) },
+            { kSymIOFramebufferGetTimingInfo,      parentDiskOf(kPrimaryFbSlotGetTimingInfo) },
+            { kSymIOFramebufferValidateTiming,     parentDiskOf(kPrimaryFbSlotValidateTiming) },
+            { kSymIOFramebufferSetDetailedTimings, parentDiskOf(kPrimaryFbSlotSetDetailedTimings) },
+            { kSymIOFramebufferGetConnectionCount, parentDiskOf(kPrimaryFbSlotGetConnectionCount) },
+            { kSymIOFramebufferSetAttrForConn,     parentDiskOf(kPrimaryFbSlotSetAttrForConn) },
+            { kSymIOFramebufferGetAttrForConn,     parentDiskOf(kPrimaryFbSlotGetAttrForConn) },
+            { kSymIOFramebufferSetCursorImage,     parentDiskOf(kPrimaryFbSlotSetCursorImage) },
+            { kSymIOFramebufferSetCursorState,     parentDiskOf(kPrimaryFbSlotSetCursorState) },
+            { kSymIOFramebufferHasDDCConnect,      parentDiskOf(kPrimaryFbSlotHasDDCConnect) },
+            { kSymIOFramebufferGetDDCBlock,        parentDiskOf(kPrimaryFbSlotGetDDCBlock) },
+            { kSymIOFramebufferRegisterInterrupt,  parentDiskOf(kPrimaryFbSlotRegisterInterrupt) },
+            { kSymIOFramebufferUnregisterInterrupt,parentDiskOf(kPrimaryFbSlotUnregisterInterrupt) },
+            { kSymIOFramebufferSetInterruptState,  parentDiskOf(kPrimaryFbSlotSetInterruptState) },
+        };
         const SyntheticSubimage realKcImg = build_subimage(
-            gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u,
-            {
-                { kSymIOFramebufferD1,               static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 0u]) - kSlide },
-                { kSymIOFramebufferD0,               static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 1u]) - kSlide },
-                { kSymIOFramebufferGetMetaClass,     static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 7u]) - kSlide },
-                { kSymIOFramebufferSetProperties,    static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 96u]) - kSlide },
-                { kSymIOFramebufferStart,            static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 184u]) - kSlide },
-                { kSymIOFramebufferGetVRAMRange,     static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 310u]) - kSlide },
-                { kSymIOFramebufferEnableController, static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 311u]) - kSlide },
-                { kSymIOFramebufferSetDisplayMode,   static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 319u]) - kSlide },
-            });
+            gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u, realKcSyms);
         PrimaryFbResolvedLayout realLay {};
         const LateBindStatus realSt = resolve_ioframebuffer_layout(
             realKcImg.nlist.data(), static_cast<uint32_t>(realKcImg.nlist.size() / 16u),
             realKcImg.strtab.data(), static_cast<uint32_t>(realKcImg.strtab.size()),
-            kSlide, parentVt.data(), 464u, kPureAddr, realLay);
+            kSlide, parentVt.data(), 464u, kPureAddr, realLay, baseSvcVt.data());
         check("41-slot resolver handles inherited IOService::probe and setProperties=96",
               realSt == LateBindStatus::kOk && realLay.fromDynamicResolver
               && realLay.slots.setProperties == 96u
@@ -598,24 +729,15 @@ int main() {
         // Explicit convertCursorImage symbol resolution: resolves exact slot when present,
         // fails closed (hasConvertCursorSlot=false) when absent instead of guessing setCursorImage - 1.
         {
+            auto curSyms = realKcSyms;
+            curSyms.push_back({ kSymIOFramebufferConvertCursor, parentDiskOf(333u) });
             const SyntheticSubimage curImg = build_subimage(
-                gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u,
-                {
-                    { kSymIOFramebufferD1,               static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 0u]) - kSlide },
-                    { kSymIOFramebufferD0,               static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 1u]) - kSlide },
-                    { kSymIOFramebufferGetMetaClass,     static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 7u]) - kSlide },
-                    { kSymIOFramebufferSetProperties,    static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 96u]) - kSlide },
-                    { kSymIOFramebufferStart,            static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 184u]) - kSlide },
-                    { kSymIOFramebufferGetVRAMRange,     static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 310u]) - kSlide },
-                    { kSymIOFramebufferEnableController, static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 311u]) - kSlide },
-                    { kSymIOFramebufferSetDisplayMode,   static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 319u]) - kSlide },
-                    { kSymIOFramebufferConvertCursor,    static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 333u]) - kSlide },
-                });
+                gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u, curSyms);
             PrimaryFbResolvedLayout curLay {};
             const LateBindStatus curSt = resolve_ioframebuffer_layout(
                 curImg.nlist.data(), static_cast<uint32_t>(curImg.nlist.size() / 16u),
                 curImg.strtab.data(), static_cast<uint32_t>(curImg.strtab.size()),
-                kSlide, parentVt.data(), 464u, kPureAddr, curLay);
+                kSlide, parentVt.data(), 464u, kPureAddr, curLay, baseSvcVt.data());
             check("dynamic resolver resolves convertCursorImage explicitly by symbol",
                   curSt == LateBindStatus::kOk && curLay.hasConvertCursorSlot && curLay.convertCursorSlot == 333u);
 

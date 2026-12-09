@@ -635,6 +635,62 @@ static void test_indirect_threads_dispatch_helper(void) {
     assert(rdna4mtl4_spv_indirect_threads[1] == 0x00010600u);
 }
 
+static void test_ext_wait_list_and_ioaccel_publish_policy(void) {
+    /* 1. External timeline wait deduplication, max-value coalescing, stage ORing, and overflow. */
+    rdna4mtl4_ext_wait_list wl;
+    memset(&wl, 0, sizeof(wl));
+    /* Zero/null entries are ignored without occupying slots. */
+    assert(rdna4mtl4_ext_wait_add(&wl, VK_NULL_HANDLE, 5ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, false));
+    assert(rdna4mtl4_ext_wait_add(&wl, (VkSemaphore)(uintptr_t)0x101u, 0ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, false));
+    assert(wl.count == 0u);
+
+    const VkSemaphore s1 = (VkSemaphore)(uintptr_t)0x101u;
+    const VkSemaphore s2 = (VkSemaphore)(uintptr_t)0x202u;
+    assert(rdna4mtl4_ext_wait_add(&wl, s1, 4ull, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, false));
+    assert(rdna4mtl4_ext_wait_add(&wl, s1, 2ull, VK_PIPELINE_STAGE_TRANSFER_BIT, false));
+    assert(rdna4mtl4_ext_wait_add(&wl, s1, 9ull, 0u, false));
+    assert(wl.count == 1u);
+    assert(wl.sems[0] == s1 && wl.vals[0] == 9ull);
+    assert((wl.stages[0] & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) != 0u);
+    assert((wl.stages[0] & VK_PIPELINE_STAGE_TRANSFER_BIT) != 0u);
+    assert((wl.stages[0] & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0u);
+
+    /* Compute queue wait stage strips graphics-only bits and falls back to compute|transfer if emptied. */
+    assert(rdna4mtl4_ext_wait_add(&wl, s2, 3ull,
+                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                  true));
+    assert(wl.count == 2u);
+    assert(wl.stages[1] == (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT));
+
+    /* Fill to exact RDNA4MTL4_MAX_EXT_WAITS capacity, then verify distinct overflow returns false
+     * while updating an already-present semaphore still succeeds. */
+    for (uint32_t i = wl.count; i < RDNA4MTL4_MAX_EXT_WAITS; ++i) {
+        const VkSemaphore si = (VkSemaphore)(uintptr_t)(0x1000u + i);
+        assert(rdna4mtl4_ext_wait_add(&wl, si, (uint64_t)(i + 1u), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, false));
+    }
+    assert(wl.count == RDNA4MTL4_MAX_EXT_WAITS);
+    assert(rdna4mtl4_ext_wait_add(&wl, s1, 12ull, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, false));
+    assert(wl.vals[0] == 12ull);
+    assert(!rdna4mtl4_ext_wait_add(&wl, (VkSemaphore)(uintptr_t)0x9999u, 1ull,
+                                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, false));
+
+    /* 2. Metal 4 IOAccel shared-VRAM write publish state transitions (submit vs retire fallback). */
+    /* Normal path with exported queue timeline syncobj: publish at submit, skip redundant retire publish. */
+    assert(rdna4mtl4_ioaccel_publish_on_submit(true, false, 42u, 7ull));
+    assert(!rdna4mtl4_ioaccel_publish_on_submit(true, true, 42u, 7ull));
+    assert(!rdna4mtl4_ioaccel_publish_on_retire(true, true, true));
+
+    /* Fallback path without timeline syncobj (or if submit publish failed): skip submit, publish on ok retire. */
+    assert(!rdna4mtl4_ioaccel_publish_on_submit(true, false, 0u, 7ull));
+    assert(!rdna4mtl4_ioaccel_publish_on_submit(true, false, 42u, 0ull));
+    assert(rdna4mtl4_ioaccel_publish_on_retire(true, false, true));
+    /* Faulted recording never publishes dirty write to kernel. */
+    assert(!rdna4mtl4_ioaccel_publish_on_retire(true, false, false));
+    /* No written Path A textures: never publishes. */
+    assert(!rdna4mtl4_ioaccel_publish_on_submit(false, false, 42u, 7ull));
+    assert(!rdna4mtl4_ioaccel_publish_on_retire(false, false, true));
+}
+
 int main(void) {
     test_reset_does_not_recycle_live_buffers();
     test_reset_invalidates_old_recordings_only_in_its_pool();
@@ -650,6 +706,7 @@ int main(void) {
     test_suspending_resuming_render_pass_chains();
     test_placement_sparse_buffer_and_page_rules();
     test_indirect_threads_dispatch_helper();
-    puts("Metal 4 allocator, address lookup, stage barriers, segment routing, argument tables, batch fences, surface tracking, Suspending/Resuming chains, placement-sparse, and indirect dispatch passed");
+    test_ext_wait_list_and_ioaccel_publish_policy();
+    puts("Metal 4 allocator, address lookup, stage barriers, segment routing, argument tables, batch fences, surface tracking, Suspending/Resuming chains, placement-sparse, indirect dispatch, and IOAccel sync/publish passed");
     return 0;
 }

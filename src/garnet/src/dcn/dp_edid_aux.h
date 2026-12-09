@@ -152,7 +152,103 @@ struct DpcdCaps {
 	uint8_t lttprMaxLaneCount;  // 0xF0004 & 0x1f
 	uint8_t lttprCodingCap;     // 0xF0006 (bit 0 = 128b/132b)
 	uint8_t lttprUhbrRates;     // 0xF0007 (bit0=UHBR10, bit1=UHBR20, bit2=UHBR13.5)
+	// Downstream-facing port (DFP) / active DP-to-HDMI PCON & sink count (0x0005, 0x0007, 0x0080..0x0083, 0x0200).
+	bool downstreamPortPresent; // 0x0005 bit 0 (DWN_STRM_PORT_PRESENT)
+	uint8_t downstreamPortType; // 0x0005 bits [2:1] (0=DP, 1=VGA, 2=DVI/HDMI/DP++, 3=Other)
+	bool downstreamFormatConv;  // 0x0005 bit 3 (FORMAT_CONVERSION)
+	bool downstreamDetailedCap; // 0x0005 bit 4 (DETAILED_CAP_INFO_AVAILABLE)
+	uint8_t downstreamPortCount;// 0x0007 bits [3:0] (DWN_STRM_PORT_COUNT)
+	bool dfpCapsValid;          // 0x0080 (and 0x0081..0x0083 when detailedCap) read OK
+	uint8_t dfpType;            // 0x0080 bits [2:0] (0=DP, 1=VGA, 2=DVI, 3=HDMI, 4=Other, 5=DP++)
+	uint8_t dfpCapsRaw[4];      // 0x0080..0x0083 raw bytes
+	uint32_t dfpMaxTmdsClockKhz;// 0x0081 * 2500 kHz for DVI/HDMI/DP++ (0 = unspecified)
+	uint8_t dfpMaxBpc;          // 0x0082[1:0] max bpc (8/10/12; 8 for DVI; 0 = unspecified)
+	uint8_t pconMaxFrlBwCode;   // 0x0082[4:2] HDMI 2.1 FRL code (0 = TMDS-only, 1..6 = 9..48 Gbps)
+	bool sinkCountValid;        // 0x0200 SINK_COUNT read OK
+	uint8_t sinkCountRaw;       // 0x0200 raw register
+	uint8_t sinkCount;          // decoded 7-bit sink count: (raw & 0x3F) | ((raw & 0x80) >> 1)
 };
+
+// DPCD 0x0080[2:0] DFP port types (VESA DP 1.4a Table 2-151).
+constexpr uint8_t kDfpTypeDp     = 0u;
+constexpr uint8_t kDfpTypeVga    = 1u;
+constexpr uint8_t kDfpTypeDvi    = 2u;
+constexpr uint8_t kDfpTypeHdmi   = 3u;
+constexpr uint8_t kDfpTypeOther  = 4u;
+constexpr uint8_t kDfpTypeDpPlus = 5u;
+
+inline uint8_t parseDpcdSinkCount(uint8_t raw) {
+	return static_cast<uint8_t>((raw & 0x3Fu) | ((raw & 0x80u) >> 1));
+}
+
+inline void decodeDfpCaps(DpcdCaps *out, const uint8_t raw[4], bool detailed) {
+	if (!out || !raw) return;
+	out->dfpCapsValid = true;
+	out->dfpType = raw[0] & 0x07u;
+	out->dfpCapsRaw[0] = raw[0];
+	out->dfpCapsRaw[1] = detailed ? raw[1] : 0u;
+	out->dfpCapsRaw[2] = detailed ? raw[2] : 0u;
+	out->dfpCapsRaw[3] = detailed ? raw[3] : 0u;
+	out->dfpMaxTmdsClockKhz = 0u;
+	out->dfpMaxBpc = 0u;
+	out->pconMaxFrlBwCode = 0u;
+
+	const bool isTmdsDfp = (out->dfpType == kDfpTypeDvi ||
+	                        out->dfpType == kDfpTypeHdmi ||
+	                        out->dfpType == kDfpTypeDpPlus);
+	if (!isTmdsDfp) return;
+
+	if (out->dfpType == kDfpTypeDvi) {
+		out->dfpMaxBpc = 8u;
+	}
+	if (!detailed) return;
+
+	out->dfpMaxTmdsClockKhz = static_cast<uint32_t>(raw[1]) * 2500u;
+	if (out->dfpType != kDfpTypeDvi) {
+		static constexpr uint8_t kDfpBpcMap[4] = { 8u, 10u, 12u, 12u };
+		out->dfpMaxBpc = kDfpBpcMap[raw[2] & 0x03u];
+	}
+	if (out->dfpType == kDfpTypeHdmi) {
+		out->pconMaxFrlBwCode = static_cast<uint8_t>((raw[2] >> 2) & 0x07u);
+	}
+}
+
+inline bool isTmdsOnlyPcon(const DpcdCaps &dpcd) {
+	if (!dpcd.valid || !dpcd.downstreamPortPresent) return false;
+	if (dpcd.dfpCapsValid) {
+		const bool isTmdsDfp = (dpcd.dfpType == kDfpTypeDvi ||
+		                        dpcd.dfpType == kDfpTypeHdmi ||
+		                        dpcd.dfpType == kDfpTypeDpPlus);
+		return isTmdsDfp && dpcd.pconMaxFrlBwCode == 0u;
+	}
+	return dpcd.downstreamPortType == 2u;
+}
+
+inline bool pconAllowsDsc(const DpcdCaps &dpcd) {
+	return !isTmdsOnlyPcon(dpcd);
+}
+
+inline uint8_t pconEffectiveMaxBpc(const DpcdCaps &dpcd, uint8_t currentMaxBpc) {
+	if (dpcd.valid && dpcd.downstreamPortPresent && dpcd.dfpCapsValid &&
+	    dpcd.dfpMaxBpc >= 8u && dpcd.dfpMaxBpc < currentMaxBpc) {
+		return dpcd.dfpMaxBpc;
+	}
+	return currentMaxBpc;
+}
+
+inline uint64_t pconEffectiveMaxPixelClockHz(const DpcdCaps &dpcd, uint8_t bpc = 8u) {
+	if (!isTmdsOnlyPcon(dpcd)) return UINT64_MAX;
+	const uint8_t effBpc = (bpc >= 8u) ? bpc : 8u;
+	uint32_t maxTmdsKhz = dpcd.dfpMaxTmdsClockKhz;
+	if (maxTmdsKhz == 0u) {
+		maxTmdsKhz = (dpcd.dfpCapsValid && dpcd.dfpType == kDfpTypeDvi) ? 330000u : 600000u;
+	}
+	return (static_cast<uint64_t>(maxTmdsKhz) * 1000ULL * 8ULL) / static_cast<uint64_t>(effBpc);
+}
+
+inline bool dpcdBranchHasNoSink(const DpcdCaps &dpcd) {
+	return dpcd.valid && dpcd.downstreamPortPresent && dpcd.sinkCountValid && dpcd.sinkCount == 0u;
+}
 
 struct AuxDiag {
 	uint32_t ctl;
@@ -1072,10 +1168,23 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 	out->enhancedFraming = (rev[2] & 0x80u) != 0u;
 	out->maxDownspread = rev[3];
 	out->tps4Supported = (rev[3] & 0x80u) != 0u;
+	out->downstreamPortPresent = (rev[5] & 0x01u) != 0u;
+	out->downstreamPortType = static_cast<uint8_t>((rev[5] >> 1) & 0x03u);
+	out->downstreamFormatConv = (rev[5] & 0x08u) != 0u;
+	out->downstreamDetailedCap = (rev[5] & 0x10u) != 0u;
 	out->codingCap = rev[6];
+	out->downstreamPortCount = rev[7] & 0x0fu;
 	out->msaTimingParIgnore = (rev[7] & 0x40u) != 0u;
 	out->trainingAuxRdInt = rev[14] & 0x7fu;
 	out->extCapPresent = (rev[14] & 0x80u) != 0u ? 1u : 0u;
+
+	if (out->downstreamPortPresent) {
+		uint8_t dfpRaw[4] {};
+		const uint8_t dfpLen = out->downstreamDetailedCap ? 4u : 1u;
+		if (readDpcdBytes(s, 0x0080u, dfpRaw, dfpLen)) {
+			decodeDfpCaps(out, dfpRaw, out->downstreamDetailedCap);
+		}
+	}
 
 	uint8_t fec = 0u;
 	if (readDpcdBytes(s, 0x0090u, &fec, 1u)) {
@@ -1095,6 +1204,12 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 	uint8_t dscEn = 0u;
 	if (readDpcdBytes(s, 0x0160u, &dscEn, 1u)) {
 		out->curDscEnable = dscEn;
+	}
+	uint8_t sinkCnt = 0u;
+	if (readDpcdBytes(s, 0x0200u, &sinkCnt, 1u)) {
+		out->sinkCountValid = true;
+		out->sinkCountRaw = sinkCnt;
+		out->sinkCount = parseDpcdSinkCount(sinkCnt);
 	}
 	if (readDpcdBytes(s, 0x0202u, out->laneStatus, 6u)) {
 		out->sinkStatus = out->laneStatus[3]; // 0x0205 DP_SINK_STATUS

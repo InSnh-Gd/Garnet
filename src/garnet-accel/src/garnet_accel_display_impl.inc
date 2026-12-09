@@ -23,6 +23,11 @@ static bool garnet_mm_dispatch(uint32_t op, void *obj) {
     return garnetaccel::mm_result(ok, haveHook, rc);
 }
 
+void GarnetMemoryMap::free() {
+    (void)garnet_mm_dispatch(GARNET_MM_FREE, this);
+    IOAccelMemoryMap::free();
+}
+
 bool GarnetMemoryMap::commitIntoGPUPageTable() {
     return garnet_mm_dispatch(GARNET_MM_COMMIT, this);
 }

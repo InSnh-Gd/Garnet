@@ -908,4 +908,72 @@ static inline bool rdna4mtl4_sparse_tex_placement_get(const rdna4mtl4_sparse_tex
     return out->mapped != 0u;
 }
 
+// Deduplicated external timeline semaphore wait list for Metal 4 queue submissions.
+// Capacity 24 accommodates up to 16 cross-process syncobj waits plus queue order and async-zero waits.
+enum { RDNA4MTL4_MAX_EXT_WAITS = 24 };
+
+typedef struct {
+    VkSemaphore          sems[RDNA4MTL4_MAX_EXT_WAITS];
+    uint64_t             vals[RDNA4MTL4_MAX_EXT_WAITS];
+    VkPipelineStageFlags stages[RDNA4MTL4_MAX_EXT_WAITS];
+    uint32_t             count;
+} rdna4mtl4_ext_wait_list;
+
+static inline VkPipelineStageFlags rdna4mtl4_ext_wait_sanitize_stage(VkPipelineStageFlags stage,
+                                                                     bool is_compute_queue) {
+    VkPipelineStageFlags st = stage ? stage : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    if (is_compute_queue) {
+        st &= ~(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+        if (st == 0u) {
+            st = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        }
+    }
+    return st;
+}
+
+static inline bool rdna4mtl4_ext_wait_add(rdna4mtl4_ext_wait_list *list,
+                                          VkSemaphore sem,
+                                          uint64_t val,
+                                          VkPipelineStageFlags stage,
+                                          bool is_compute_queue) {
+    if (!list || sem == VK_NULL_HANDLE || val == 0ull) return true;
+    const VkPipelineStageFlags eff_stage = rdna4mtl4_ext_wait_sanitize_stage(stage, is_compute_queue);
+    for (uint32_t i = 0u; i < list->count; ++i) {
+        if (list->sems[i] == sem) {
+            if (val > list->vals[i]) list->vals[i] = val;
+            list->stages[i] |= eff_stage;
+            return true;
+        }
+    }
+    if (list->count >= RDNA4MTL4_MAX_EXT_WAITS) return false;
+    list->sems[list->count] = sem;
+    list->vals[list->count] = val;
+    list->stages[list->count] = eff_stage;
+    list->count++;
+    return true;
+}
+
+// Metal 4 Path A IOAccel shared-VRAM write publish gating:
+// - At submission time, publish non-blockingly when a kernel timeline syncobj handle and
+//   non-zero signal value are available.
+// - At retirement time (after GPU completion fence), publish with (0, 0) if submission-time
+//   publish did not occur or failed, guaranteeing dirtyLevel(0,0) before CPU IOSurfaceLock.
+static inline bool rdna4mtl4_ioaccel_publish_on_submit(bool has_written_textures,
+                                                       bool already_published,
+                                                       uint32_t syncobj_handle,
+                                                       uint64_t fence_value) {
+    return has_written_textures && !already_published &&
+           syncobj_handle != 0u && fence_value != 0ull;
+}
+
+static inline bool rdna4mtl4_ioaccel_publish_on_retire(bool has_written_textures,
+                                                       bool already_published,
+                                                       bool recording_ok) {
+    return has_written_textures && !already_published && recording_ok;
+}
+
 #endif

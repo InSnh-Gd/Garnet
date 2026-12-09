@@ -952,6 +952,87 @@ void test_cold_start_secondary_hdmi_and_rollback() {
 	}
 }
 
+void test_dprefclk_720mhz_and_cross_mapped_fmt() {
+	using namespace rdna4hdmi;
+
+	const auto caps21 = make_hdmi21_caps(6u, 600000u);
+	const auto scdcOk = make_scdc_ok();
+	const HdmiRoute route { 2u, 3u, 3u, 3u, 3u, 3u };
+	const auto t4k60 = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+	// >1.6 GHz pixel clock (2200 MHz 4K240 DSC): fails dtoInt > 15 under hardcoded 100 MHz,
+	// succeeds cleanly under unified 720 MHz DPREFCLK (explicit or default when dpRefClkHz == 0).
+	const auto t4k240 = make_timing(3840u, 2160u, 80u, 180u, 2200000000ULL);
+
+	HdmiPriorLink prior4k60 {};
+	prior4k60.transport = HdmiTransport::HdmiTmds;
+	prior4k60.pixelClockKhz = 594000u;
+	prior4k60.bpc = 8u;
+	prior4k60.scdcTmdsConfig = kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40;
+	prior4k60.scdcPresent = true;
+
+	// Confirm 2.2 GHz fails dtoInt > 15 under legacy 100 MHz refclk, proving unified 720 MHz is active.
+	{
+		rdna4modeset::TimingRegs trBad {}, trGood {};
+		expect(!rdna4modeset::computeTimingRegs(t4k240, 100000000u, 680u, 300u, &trBad),
+		       "2.2 GHz timing exceeds dtoInt<=15 under hardcoded 100 MHz refclk");
+		expect(rdna4modeset::computeTimingRegs(t4k240, 720000000u, 680u, 300u, &trGood),
+		       "2.2 GHz timing fits dtoInt<=15 under unified 720 MHz DPREFCLK");
+	}
+
+	for (uint32_t refHz : { 720000000u, 0u }) {
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.activeFramePeriodUs = 4167ULL; // 240 Hz
+		hw.frlScript = { { 0x00u, 0x00u } };
+		auto h = hw.iface();
+		h.dpRefClkHz = refHz;
+		const auto plan = plan_hdmi_mode(t4k240, caps21, scdcOk, 10u, true, true, 192u);
+		expect(plan.status == HdmiPlanStatus::Ok && plan.useDsc, "4K240 DSC plan ok");
+		AviInfoParams avi {};
+		avi.colorimetry = HdmiColorimetry::Bt2020Rgb;
+		const auto res = switch_hdmi_mode(h, route, t4k240, plan, prior4k60, avi);
+		expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack,
+		       "HDMI switch >1.6 GHz succeeds with unified 720 MHz DPREFCLK");
+	}
+
+	// Cross-mapped OPTC_DATA_SOURCE_SELECT: OTG2 fed by pipe 1 (0xFFF10000).
+	// 10-bpc HDMI switch must program FMT1_BIT_DEPTH_CONTROL (leaving FMT2 untouched)
+	// and roll back FMT1 cleanly on underflow.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		const uint32_t seg2 = dcn41_allow_expected_segs[2];
+		const uint32_t odmB = route.otg * rdna4modeset::kSeg2OdmStride;
+		const uint32_t fmt1 = seg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + 1u * rdna4modeset::kSeg2FmtStride;
+		const uint32_t fmt2 = seg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + 2u * rdna4modeset::kSeg2FmtStride;
+		hw.regs[seg2 + rdna4modeset::kSeg2OptcDataSrcSel + odmB] = 0xFFF10000u;
+		hw.regs[fmt1] = 0x00000000u;
+		hw.regs[fmt2] = 0xCAFE1234u; // sentinel on unmapped OTG-index FMT2
+		hw.activeFramePeriodUs = 8333ULL;
+		hw.frlScript = { { 0x00u, 0x00u } };
+		const auto t4k120 = make_timing(3840u, 2160u, 560u, 90u, 1188000000ULL);
+		const auto plan = plan_hdmi_mode(t4k120, caps21, scdcOk, 10u, true, true);
+		AviInfoParams avi {};
+		avi.colorimetry = HdmiColorimetry::Bt2020Rgb;
+
+		const auto ok = switch_hdmi_mode(hw.iface(), route, t4k120, plan, prior4k60, avi);
+		expect(ok.status == HdmiSwitchStatus::Ok && !ok.rolledBack,
+		       "cross-mapped OTG2<-pipe1 HDMI 10bpc switch succeeds");
+		expect(hw.regs[fmt1] == rdna4modeset::fmtBitDepthControl(10u) && hw.regs[fmt2] == 0xCAFE1234u,
+		       "cross-mapped HDMI switch programs resolved FMT1 and leaves FMT2 untouched");
+
+		// Rollback on underflow restores FMT1 to its pre-switch value (10-bpc) and still leaves FMT2 untouched.
+		hw.activeFramePeriodUs = 16667ULL; // match 60 Hz t4k60 target so verification reaches underflow check
+		hw.forceUnderflow = true;
+		const auto plan8 = plan_hdmi_mode(t4k60, caps21, scdcOk, 8u, false, true);
+		const auto fail = switch_hdmi_mode(hw.iface(), route, t4k60, plan8, prior4k60, avi);
+		expect(fail.status == HdmiSwitchStatus::Underflow && fail.rolledBack,
+		       "cross-mapped HDMI underflow triggers rollback");
+		expect(hw.regs[fmt1] == rdna4modeset::fmtBitDepthControl(10u) && hw.regs[fmt2] == 0xCAFE1234u,
+		       "cross-mapped HDMI rollback restores FMT1 and preserves FMT2");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -960,6 +1041,7 @@ int main() {
 	test_frl_training_state_machine();
 	test_runtime_refresh_switching_and_rollback();
 	test_cold_start_secondary_hdmi_and_rollback();
+	test_dprefclk_720mhz_and_cross_mapped_fmt();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

@@ -412,10 +412,12 @@ inline bool programHubpGeometryAndDlgLocked(const ResizeIo &io,
 // ---- Partner pipe selection, bring-up, teardown & direct ODM combine ----
 inline uint32_t selectFreePartnerPipe(const ResizeIo &io, uint32_t otg,
                                       uint32_t preferredPartner,
-                                      uint32_t prevPartnerPipe = kNoPartnerPipe) {
+                                      uint32_t prevPartnerPipe = kNoPartnerPipe,
+                                      uint32_t primaryPipe = kNoPartnerPipe) {
 	if (otg >= rdna4det::kNumPipes) return kNoPartnerPipe;
+	const uint32_t effPrimary = (primaryPipe < rdna4det::kNumPipes) ? primaryPipe : otg;
 	auto pipeUsable = [&](uint32_t p) -> bool {
-		if (p >= rdna4det::kNumPipes || p == otg) return false;
+		if (p >= rdna4det::kNumPipes || p == otg || p == effPrimary) return false;
 		if (p == prevPartnerPipe) return true;
 		const uint32_t otgCtrl = resizeRd(io, 2u, 0x1b43u + p * 0x0080u);
 		return otgCtrl != 0xffffffffu && (otgCtrl & rdna4det::kOtgActiveMask) == 0u;
@@ -624,6 +626,8 @@ inline bool programOdmTopologyLocked(const ResizeIo &io,
 struct ResizeSnapshot {
 	bool valid { false };
 	uint32_t otg { 0u };
+	bool hasPipe { false };
+	uint32_t pipe { 0u };
 	bool wasOdmCombine { false };
 	uint32_t prevPartnerPipe { kNoPartnerPipe };
 
@@ -660,18 +664,21 @@ struct ResizeSnapshot {
 };
 
 __attribute__((noinline)) inline void captureResizeSnapshot(const ResizeIo &io, uint32_t otg, uint32_t optcDataSrc,
-                                  ResizeSnapshot *s) {
+                                  ResizeSnapshot *s, uint32_t primaryPipe = kNoPartnerPipe) {
 	if (!s || otg >= rdna4det::kNumPipes) return;
 	*s = ResizeSnapshot {};
+	const uint32_t effPipe = (primaryPipe < rdna4det::kNumPipes) ? primaryPipe : otg;
 	s->otg = otg;
-	const uint32_t hb = otg * rdna4det::kSeg2HubpStride;
-	const uint32_t dp = otg * kSeg2DppStride;
-	const uint32_t dpgOff = otg * kSeg2DpgStride;
+	s->pipe = effPipe;
+	s->hasPipe = true;
+	const uint32_t hb = effPipe * rdna4det::kSeg2HubpStride;
+	const uint32_t dp = effPipe * kSeg2DppStride;
+	const uint32_t dpgOff = effPipe * kSeg2DpgStride;
 	const uint32_t ob = otg * 0x0080u;
 
 	if (optcDataSrc != 0xffffffffu && (optcDataSrc & 3u) == kOptcNumSeg2) {
 		const uint32_t seg1 = (optcDataSrc >> 20) & 0xfu;
-		if (seg1 < rdna4det::kNumPipes && seg1 != otg) {
+		if (seg1 < rdna4det::kNumPipes && seg1 != effPipe) {
 			s->wasOdmCombine = true;
 			s->prevPartnerPipe = seg1;
 		}
@@ -681,12 +688,12 @@ __attribute__((noinline)) inline void captureResizeSnapshot(const ResizeIo &io, 
 	s->dpgDim = resizeRd(io, 2u, kSeg2Dpg0Dimensions + dpgOff);
 	s->otgHTimingCntl = resizeRd(io, 2u, 0x1b2eu + ob);
 	s->otgGlobalCtrl2 = resizeRd(io, 2u, kSeg2Otg0GlobalCtrl2 + ob);
-	const uint32_t mp = otg * kSeg3MpccStride;
+	const uint32_t mp = effPipe * kSeg3MpccStride;
 	s->mpcRoute[0] = resizeRd(io, 3u, kSeg3Mpcc0TopSel + mp);
 	s->mpcRoute[1] = resizeRd(io, 3u, kSeg3Mpcc0BotSel + mp);
 	s->mpcRoute[2] = resizeRd(io, 3u, kSeg3Mpcc0OppId + mp);
 	s->mpcRoute[3] = resizeRd(io, 3u, kSeg3Mpcc0UpdateLockSel + mp);
-	s->mpcRoute[4] = resizeRd(io, 3u, kSeg3MpcOut0Mux + otg * kSeg3MpcOutStride);
+	s->mpcRoute[4] = resizeRd(io, 3u, kSeg3MpcOut0Mux + effPipe * kSeg3MpcOutStride);
 
 	s->hubpCtrl = resizeRd(io, 2u, 0x05f4u + hb);
 	s->hubpBlank0 = resizeRd(io, 2u, 0x063bu + hb);
@@ -766,7 +773,7 @@ __attribute__((noinline)) inline void captureResizeSnapshot(const ResizeIo &io, 
 			s->detSegs[p] = dr & rdna4det::kDetSizeMask;
 			sum += s->detSegs[p];
 		}
-		if (allGood && sum <= rdna4det::kHardwareCrbBudgetSegs && s->detSegs[otg] > 0u) {
+		if (allGood && sum <= rdna4det::kHardwareCrbBudgetSegs && s->detSegs[effPipe] > 0u) {
 			s->crbCaptured = true;
 		}
 	}
@@ -774,10 +781,11 @@ __attribute__((noinline)) inline void captureResizeSnapshot(const ResizeIo &io, 
 }
 
 __attribute__((noinline)) inline bool restoreResizeSnapshotLocked(const ResizeIo &io, const ResizeSnapshot &s, bool restoreRoute) {
-	if (!s.valid || s.otg >= rdna4det::kNumPipes) return false;
-	const uint32_t hb = s.otg * rdna4det::kSeg2HubpStride;
-	const uint32_t dp = s.otg * kSeg2DppStride;
-	const uint32_t dpgOff = s.otg * kSeg2DpgStride;
+	const uint32_t effPipe = s.hasPipe ? s.pipe : s.otg;
+	if (!s.valid || s.otg >= rdna4det::kNumPipes || effPipe >= rdna4det::kNumPipes) return false;
+	const uint32_t hb = effPipe * rdna4det::kSeg2HubpStride;
+	const uint32_t dp = effPipe * kSeg2DppStride;
+	const uint32_t dpgOff = effPipe * kSeg2DpgStride;
 	bool ok = true;
 	auto wrIf = [&](uint32_t off, uint32_t val) {
 		if (val != 0xffffffffu) ok &= resizeWr(io, 2u, off, val);
@@ -853,12 +861,12 @@ __attribute__((noinline)) inline bool restoreResizeSnapshotLocked(const ResizeIo
 	wrIf(kSeg2Dpg0Dimensions + dpgOff, s.dpgDim);
 	wrIf(kSeg2Dpg0Control + dpgOff, s.dpgCtrl);
 	if (restoreRoute) {
-		const uint32_t mp = s.otg * kSeg3MpccStride;
+		const uint32_t mp = effPipe * kSeg3MpccStride;
 		ok &= resizeWr(io, 3u, kSeg3Mpcc0TopSel + mp, s.mpcRoute[0]);
 		ok &= resizeWr(io, 3u, kSeg3Mpcc0BotSel + mp, s.mpcRoute[1]);
 		ok &= resizeWr(io, 3u, kSeg3Mpcc0OppId + mp, s.mpcRoute[2]);
 		ok &= resizeWr(io, 3u, kSeg3Mpcc0UpdateLockSel + mp, s.mpcRoute[3]);
-		ok &= resizeWr(io, 3u, kSeg3MpcOut0Mux + s.otg * kSeg3MpcOutStride, s.mpcRoute[4]);
+		ok &= resizeWr(io, 3u, kSeg3MpcOut0Mux + effPipe * kSeg3MpcOutStride, s.mpcRoute[4]);
 	}
 	return ok;
 }

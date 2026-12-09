@@ -58,6 +58,8 @@ void  garnet_ioservice_d2(void *self) __asm__("__ZN9IOServiceD2Ev");
 #define VNODE_LOOKUP_NOFOLLOW 0x01
 #endif
 
+extern "C" const uintptr_t _ZTV9IOService[];
+
 namespace garnet_latebind {
 
 namespace {
@@ -747,7 +749,8 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses, bool requestDemand
     }
 
     st = resolve_ioframebuffer_layout(nlistBuf, sc->gfxMeta.nsyms, strBuf, sc->gfxMeta.strsize,
-                                      slide, liveFbVt, liveFbClassSize, pureVirtAddr, sc->fbLayout);
+                                      slide, liveFbVt, liveFbClassSize, pureVirtAddr, sc->fbLayout,
+                                      ::_ZTV9IOService);
     freeGfxSymtab();
     if (st != LateBindStatus::kOk) return st;
 

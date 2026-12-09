@@ -129,6 +129,38 @@ int lit_otg() {
     return -1;
 }
 
+bool dcn_has_lit_otg_or_hpd(GarnetDriver *drv,
+                            bool *anyLitOtgOut,
+                            uint32_t *hpdSenseMaskOut) {
+    if (anyLitOtgOut) *anyLitOtgOut = false;
+    if (hpdSenseMaskOut) *hpdSenseMaskOut = 0u;
+    if (!drv) return false;
+    auto *dev = drv->deviceContext();
+    if (!dev || !dev->rmmio) return false;
+
+    const uint32_t dmuSeg2 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)
+                                 ? dev->ip.getBase(amdgpu::IPBlock::DMU, 2)
+                                 : rdna4aux::kDefaultDmuSeg2Base;
+    bool anyLitOtg = false;
+    for (uint32_t otg = 0u; otg < DCN41_NUM_PIPES; ++otg) {
+        const uint32_t ctrl = drv->mmioRead32(dmuSeg2 + rdna4aux::kOtgControl0 + otg * rdna4aux::kOtgStride);
+        if (ctrl != 0xFFFFFFFFu && (ctrl & (1u | (1u << 16))) != 0u) {
+            anyLitOtg = true;
+            break;
+        }
+    }
+    uint32_t hpdMask = 0u;
+    for (uint32_t pin = 0u; pin < rdna4hpd::kMaxHpdPins; ++pin) {
+        const uint32_t hpdVal = drv->mmioRead32(dmuSeg2 + rdna4hpd::hpd_status_reg(pin));
+        if (hpdVal != 0xFFFFFFFFu && rdna4hpd::hpd_sense_connected(hpdVal)) {
+            hpdMask |= (1u << pin);
+        }
+    }
+    if (anyLitOtgOut) *anyLitOtgOut = anyLitOtg;
+    if (hpdSenseMaskOut) *hpdSenseMaskOut = hpdMask;
+    return rdna4fbprimary::dcn_discovery_has_display_candidate(anyLitOtg, hpdMask);
+}
+
 namespace {
 
 IOService *retain_unique_primary_fb(IOPCIDevice *pci) {

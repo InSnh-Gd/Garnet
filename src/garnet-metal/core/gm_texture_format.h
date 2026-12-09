@@ -192,6 +192,87 @@ bool     gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
                                       uint64_t bytes_per_row, uint64_t pitch_align,
                                       bool disable_env, bool imported_env, bool is_imported);
 
+/* Pre-flight parameters for MTLIOAccelTexture IOSurface Path A initialization.
+ * Models Apple Metal's _mtlValidateStrideTextureParameters and MTLIOAccelTexture
+ * invariants so unaligned or incompatible IOSurfaces fall back cleanly to Path 3
+ * standin instead of triggering MTLReportFailure (SIGABRT). */
+typedef struct {
+    uint32_t texture_type;
+    uint32_t storage_mode;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t mipmap_level_count;
+    uint32_t array_length;
+    uint32_t sample_count;
+    uint32_t plane;
+    uint32_t plane_count;
+    uint32_t plane_width;
+    uint32_t plane_height;
+    uint32_t bytes_per_block;   /* Bytes per pixel (or per block_dim x block_dim block) */
+    uint32_t block_dim;         /* 1 for uncompressed/packed, 4 for BC */
+    bool     is_compressed;
+    bool     is_depth_stencil;
+    uint64_t bytes_per_row;
+    uint64_t plane_offset;
+    uint64_t alloc_size;
+    uint64_t linear_align;      /* From [dev minimumLinearTextureAlignmentForPixelFormat:] */
+    uint32_t max_dim_2d;        /* Device 2D texture dimension limit (16384 on RDNA4) */
+} gm_ioaccel_tex_preflight_t;
+
+/* Minimum bytesPerRow for regular, packed, compressed, and planar textures; 0 on invalid/overflow. */
+uint64_t gm_tex_min_row_bytes(uint32_t width, uint32_t bytes_per_block, uint32_t block_dim);
+
+/* Returns true iff all MTLIOAccelTexture / _mtlValidateStrideTextureParameters and
+ * Garnet Path A requirements hold so super IOSurface init cannot abort. */
+bool     gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p);
+
+/* Computed IOSurface backing properties for -[GarnetDevice copyIOSurfaceSharedTextureProperties:]. */
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t bytes_per_element;
+    uint32_t bytes_per_row;
+    uint64_t alloc_size;
+    uint32_t iosurface_pixel_format; /* FourCC or 0 if optional/unspecified */
+} gm_shared_tex_iosurface_props_t;
+
+/* Computes 256B-aligned bytesPerRow, 4 KiB-aligned allocSize, and IOSurface FourCC
+ * for -[_MTLDevice newSharedTextureWithDescriptor:] -> copyIOSurfaceSharedTextureProperties:. */
+bool     gm_shared_tex_iosurface_layout(uint32_t texture_type, uint32_t mtl_pixel_format,
+                                        uint32_t width, uint32_t height, uint32_t depth,
+                                        uint32_t mip_levels, uint32_t array_len, uint32_t sample_count,
+                                        uint32_t bytes_per_pixel, bool is_compressed, bool is_depth_stencil,
+                                        uint64_t linear_align, uint32_t max_dim_2d,
+                                        gm_shared_tex_iosurface_props_t *out);
+
+/* Max tile size (2 MiB) for pooling immutable deallocator-owned read-only NoCopy tiles
+ * instead of per-tile kernel host-BO import / GEMVA / page-pin churn. */
+#define GM_NOCOPY_TILE_POOL_MAX_BYTES (2ull << 20)
+
+/* Returns true iff a NoCopy texture with an explicit deallocator transfers immutable
+ * read-only tile bytes small enough to copy into a pooled Shared host-cached buffer
+ * (preserving deallocator timing until buffer release while avoiding acd_kext_bo_import_host).
+ * Returns false whenever deallocator is absent (caller may mutate ptr in-place), usage is
+ * writable or Unknown, length exceeds max_bytes, or kill-switch is active. */
+bool     gm_nocopy_tile_pool_eligible(bool has_deallocator, uint32_t usage,
+                                      uint64_t length, uint64_t max_bytes,
+                                      bool disable_env);
+
+/* Returns true iff a _bufLinear texture needs a HOST_WRITE -> GPU preamble barrier for
+ * the current command buffer. Writable _bufLinear textures require a per-CB host barrier
+ * (essential on UMQ where no kernel submit preamble ACQUIRE_MEM runs); read-only aliases
+ * only need the initial PREINITIALIZED -> GENERAL transition. */
+bool     gm_buf_tex_linear_needs_host_barrier(bool is_buf_linear, bool host_read_only,
+                                              bool linear_submitted, VkImageLayout layout);
+
+/* Returns true iff a buffer-backed non-linear fallback OPTIMAL texture will be 100%
+ * overwritten by gm_record_buffer_to_2d_image_ex on first use and can safely skip
+ * synchronous rdna4_mem_zero_reused(). */
+bool     gm_buf_tex_fallback_skip_zero_ok(uint32_t tex_type, uint32_t mip_levels,
+                                          uint32_t array_len, uint32_t depth,
+                                          uint32_t sample_count);
+
 /* Plane geometry overflow & bounds validation. */
 bool     gm_plane_validate(const gm_plane_geom_t *g, uint32_t bpp, uint64_t *req_bytes_out);
 void     gm_plane_copy_rows(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows);

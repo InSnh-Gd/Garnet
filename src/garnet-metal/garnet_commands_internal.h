@@ -280,7 +280,13 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (void)rdna4AttachSharedLogState:(id)logState ringBuffer:(id)ringBuf dictionaries:(NSArray *)dicts GM_OBJC_DIRECT;
 - (void)rdna4AttachResidencySnapshot:(RDNA4ResidencySnapshot *)snap GM_OBJC_DIRECT;
 - (void)rdna4CollectMetal4SurfaceIDs:(NSMutableSet *)outIds GM_OBJC_DIRECT;
-- (void)rdna4PublishMetal4Submission:(uint64_t)epoch GM_OBJC_DIRECT;
+- (uint32_t)rdna4CopyMetal4ExtWaits:(VkSemaphore *)sems
+                               vals:(uint64_t *)vals
+                             stages:(VkPipelineStageFlags *)stages
+                           maxCount:(uint32_t)maxCount GM_OBJC_DIRECT;
+- (void)rdna4PublishMetal4Submission:(uint64_t)epoch
+                       syncobjHandle:(uint32_t)syncobjHandle
+                          fenceValue:(uint64_t)fenceValue GM_OBJC_DIRECT;
 - (NSArray *)rdna4Metal4FenceUpdates;
 - (NSArray *)rdna4Metal4FenceWaits;
 - (void)rdna4FailMetal4FenceUpdates:(VkResult)fault GM_OBJC_DIRECT;

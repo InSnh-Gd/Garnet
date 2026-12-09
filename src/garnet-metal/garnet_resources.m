@@ -18,16 +18,21 @@ static BOOL gm_host_ptr_is_readonly(const void *ptr, size_t len) {
     mach_vm_address_t addr = (mach_vm_address_t)(uintptr_t)ptr;
     const mach_vm_address_t end = addr + (mach_vm_address_t)len;
     if (end < addr) return NO;
+    const mach_port_t selfTask = mach_task_self();
     while (addr < end) {
         mach_vm_address_t cur = addr;
         mach_vm_size_t sz = 0u;
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t obj = MACH_PORT_NULL;
-        kern_return_t kr = mach_vm_region(mach_task_self(), &cur, &sz,
-                                          VM_REGION_BASIC_INFO_64,
-                                          (vm_region_info_t)&info, &cnt, &obj);
-        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        natural_t depth = 0u;
+        vm_region_submap_short_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+        kern_return_t kr = mach_vm_region_recurse(selfTask, &cur, &sz, &depth,
+                                                  (vm_region_recurse_info_t)&info, &cnt);
+        while (kr == KERN_SUCCESS && cur <= addr && sz > 0u && info.is_submap && depth < 16u) {
+            depth++;
+            cnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+            kr = mach_vm_region_recurse(selfTask, &cur, &sz, &depth,
+                                        (vm_region_recurse_info_t)&info, &cnt);
+        }
         if (kr != KERN_SUCCESS || cur > addr || sz == 0u) return NO;
         if ((info.protection & VM_PROT_WRITE) == 0) return YES;
         const mach_vm_address_t next = cur + sz;
@@ -654,7 +659,8 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     _purgeState = GM_PURGEABLE_NON_VOLATILE;
 
     const VkDeviceSize vkLen = (VkDeviceSize)(len ? len : 16u);
-    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_buffer) return self;
+    if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);
+    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_buffer) return nil;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
 
     if (!heap && !noCopy && _sm == MTLStorageModeManaged) {
@@ -803,7 +809,9 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                     _vkoff = (VkDeviceSize)hostDelta;
                     _ptr = (void *)bytes;
                     _isImported = YES;
-                    if (gm_host_ptr_is_readonly(hostBase, (size_t)hostSpan)) _hostReadOnly = YES;
+                    if (!_hostReadOnly && gm_host_ptr_is_readonly(hostBase, (size_t)hostSpan)) {
+                        _hostReadOnly = YES;
+                    }
                 } else {
                     if (_mem.mem != VK_NULL_HANDLE) vk->free_memory(RDNA4R.dev, _mem.mem, NULL);
                     _mem.mem = VK_NULL_HANDLE;
@@ -925,6 +933,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     _resUid = rdna4_resource_uid(NULL);
     _purgeState = GM_PURGEABLE_NON_VOLATILE;
     const VkDeviceSize vkLen = (VkDeviceSize)len;
+    if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);
     if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_buffer || heap->_backing.mem == VK_NULL_HANDLE)
         return nil;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;

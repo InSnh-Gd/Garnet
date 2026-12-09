@@ -815,9 +815,26 @@ bool late_mm_dispatch(uint32_t op, void *self) {
     return garnetaccel::mm_result(ok, haveHook, rc);
 }
 
+void late_mm_free(void *self) {
+    (void)late_mm_dispatch(GARNET_MM_FREE, self);
+    using BaseFreeFn = void (*)(void *);
+    const uintptr_t base = parent_slot_fn(kClsMemoryMap, gLate.slots.mmFree);
+    if (base) reinterpret_cast<BaseFreeFn>(base)(self);
+}
+
 bool late_mm_commit(void *self)  { return late_mm_dispatch(GARNET_MM_COMMIT, self); }
 bool late_mm_release(void *self) { return late_mm_dispatch(GARNET_MM_RELEASE, self); }
 bool late_mm_update(void *self)  { return late_mm_dispatch(GARNET_MM_UPDATE, self); }
+
+void late_vidmem_free(void *self) {
+    if (!late_aux_killed()) {
+        uint64_t rv = 0u;
+        (void)late_vhook(GARNET_VC_VIDMEMORY, 18u, self, nullptr, 0u, &rv);
+    }
+    using BaseFreeFn = void (*)(void *);
+    const uintptr_t base = parent_slot_fn(kClsVidMemory, gLate.slots.vmFree);
+    if (base) reinterpret_cast<BaseFreeFn>(base)(self);
+}
 
 uint64_t late_vidmem_phys_seg(void *self, unsigned long long off, unsigned long long *len) {
     if (late_aux_killed()) return 0u;
@@ -836,6 +853,85 @@ uint64_t late_vidmem_dealloc(void *self) {
     if (late_aux_killed()) return 0u;
     uint64_t rv = 0u;
     return late_vhook(GARNET_VC_VIDMEMORY, 62u, self, nullptr, 0u, &rv) ? rv : 0u;
+}
+
+void late_res_free(void *self) {
+    if (!late_aux_killed()) {
+        uint64_t rv = 0u;
+        (void)late_vhook(GARNET_VC_RESOURCE, 18u, self, nullptr, 0u, &rv);
+    }
+    using BaseFreeFn = void (*)(void *);
+    const uintptr_t base = parent_slot_fn(kClsResource, gLate.slots.resFree);
+    if (base) reinterpret_cast<BaseFreeFn>(base)(self);
+}
+
+uint64_t late_res_initialize(void *self, void *args, unsigned long long argsSize) {
+    using BaseInitFn = uint64_t (*)(void *, void *, unsigned long long);
+    const uintptr_t base = parent_slot_fn(kClsResource, gLate.slots.resInitialize);
+    const uint64_t parentRet = base ? reinterpret_cast<BaseInitFn>(base)(self, args, argsSize) : 0ull;
+    if (!late_aux_killed() && (parentRet & 0xFFu) != 0u) {
+        uint64_t hargs[3] = {
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(args)),
+            static_cast<uint64_t>(argsSize),
+            parentRet,
+        };
+        uint64_t rv = 0u;
+        (void)late_vhook(GARNET_VC_RESOURCE, 40u, self, hargs, 3u, &rv);
+    }
+    return parentRet;
+}
+
+uint64_t late_res_prepare(void *self) {
+    using BaseFn = uint64_t (*)(void *);
+    const uintptr_t base = parent_slot_fn(kClsResource, gLate.slots.resPrepare);
+    const uint64_t parentRet = base ? reinterpret_cast<BaseFn>(base)(self) : 0u;
+    if (!late_aux_killed()) {
+        uint64_t hargs[1] = { parentRet };
+        uint64_t rv = 0u;
+        (void)late_vhook(GARNET_VC_RESOURCE, 46u, self, hargs, 1u, &rv);
+    }
+    return parentRet;
+}
+
+uint64_t late_res_complete(void *self) {
+    if (!late_aux_killed()) {
+        uint64_t rv = 0u;
+        (void)late_vhook(GARNET_VC_RESOURCE, 47u, self, nullptr, 0u, &rv);
+    }
+    using BaseFn = uint64_t (*)(void *);
+    const uintptr_t base = parent_slot_fn(kClsResource, gLate.slots.resComplete);
+    return base ? reinterpret_cast<BaseFn>(base)(self) : 0u;
+}
+
+uint64_t late_res_pageon(void *self, void *ev, bool a1, unsigned long long a2) {
+    if (!late_aux_killed()) {
+        uint64_t hargs[3] = {
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ev)),
+            static_cast<uint64_t>(a1),
+            static_cast<uint64_t>(a2),
+        };
+        uint64_t rv = 0u;
+        if (late_vhook(GARNET_VC_RESOURCE, 55u, self, hargs, 3u, &rv)) return rv;
+    }
+    using BaseFn = uint64_t (*)(void *, void *, bool, unsigned long long);
+    const uintptr_t base = parent_slot_fn(kClsResource, gLate.slots.resPageon);
+    return base ? reinterpret_cast<BaseFn>(base)(self, ev, a1, a2) : 0u;
+}
+
+uint64_t late_res_pageoff(void *self, void *ev, bool a1, bool *a2, unsigned long long a3) {
+    if (!late_aux_killed()) {
+        uint64_t hargs[4] = {
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ev)),
+            static_cast<uint64_t>(a1),
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(a2)),
+            static_cast<uint64_t>(a3),
+        };
+        uint64_t rv = 0u;
+        if (late_vhook(GARNET_VC_RESOURCE, 57u, self, hargs, 4u, &rv)) return rv;
+    }
+    using BaseFn = uint64_t (*)(void *, void *, bool, bool *, unsigned long long);
+    const uintptr_t base = parent_slot_fn(kClsResource, gLate.slots.resPageoff);
+    return base ? reinterpret_cast<BaseFn>(base)(self, ev, a1, a2, a3) : 0u;
 }
 
 uint64_t late_res_rebuild_paging(void *self) {

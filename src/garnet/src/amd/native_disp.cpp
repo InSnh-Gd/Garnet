@@ -12,6 +12,8 @@
 #include "native_display_identity.h"
 #include "native_s1c.h"
 #include "amdgpu_log.h"
+#include "garnet_ioaccel_res.hpp"
+#include "garnet_ioaccel_res_pure.h"
 #include "../GarnetAccelLink.hpp"
 #include "../GarnetDisplayNub.hpp"
 #include "../GarnetDriver.hpp"
@@ -900,9 +902,14 @@ void rdna4disp_on_trace(uint32_t event, uint64_t a, uint64_t b) {
 int rdna4disp_res62(void *self, const uint64_t *args, uint32_t nargs, uint64_t *ret) {
     if (!rdna4disp_latched_on()) return 0;
     KernelEnv env;
+    // Suppress legacy SysMem shortcut (A+0x70 / kResShortcutBit) while IOAccelResource2
+    // takeover is enabled or actively probing; fail-closed (kFailed / boot-arg=0 / hung)
+    // clears is_cap_advertised() immediately and restores the legacy shortcut.
+    const bool allowShortcut = garnet_ioaccel::res62_should_shortcut(
+        rdy_shortcut(), amdgpu::ioaccel_res::is_cap_advertised());
     return rdna4disp::res62_flow(
         env, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self)),
-        args, nargs, ret, rdy_shortcut());
+        args, nargs, ret, allowShortcut);
 }
 
 void rdna4disp_on_ws_client_closed(bool closingIsWsSession) {

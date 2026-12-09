@@ -532,7 +532,18 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 }
 
 - (void)gmInitCommonStateWithPort:(uint32_t)port {
-    _acceleratorPort = port;
+    _gmAccelPort = port;
+    if (!_lazyMuInited) {
+        atomic_init(&_superLazyInited, false);
+        atomic_init(&_lazyDone, false);
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        if (pthread_mutex_init(&_lazyMu, &attr) == 0) {
+            _lazyMuInited = YES;
+        }
+        pthread_mutexattr_destroy(&attr);
+    }
     _ws = rdna4_is_ws();
     if (port) {
         (void)IORegistryEntryGetRegistryEntryID((io_registry_entry_t)port, &_regId);
@@ -550,9 +561,16 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
         _name = [NSString stringWithUTF8String:_caps.name];
     }
 
-    pthread_mutex_init(&_mslMu, NULL);
-    garnet_msl_cache_init(&_mslCache, GARNET_MSL_MEM_CAP_DEFAULT,
-                          gm_msl_retain_lib, gm_msl_release_lib, NULL);
+    if (!_mslMuInited) {
+        if (pthread_mutex_init(&_mslMu, NULL) == 0) {
+            _mslMuInited = YES;
+        }
+    }
+    if (!_mslCacheInited) {
+        garnet_msl_cache_init(&_mslCache, GARNET_MSL_MEM_CAP_DEFAULT,
+                              gm_msl_retain_lib, gm_msl_release_lib, NULL);
+        _mslCacheInited = YES;
+    }
 
     uint32_t vid = RDNA4R.ok ? RDNA4R.coreDev.props.vendorID : 0x1002u;
     uint32_t did = RDNA4R.ok ? RDNA4R.coreDev.props.deviceID : 0u;
@@ -589,33 +607,89 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 
 - (instancetype)init {
     self = [super init];
-    if (self && !rdna4_is_ws()) rdna4_gl_surfaces_install();
     if (!self) return nil;
+    if (!rdna4_allow()) return nil;
     [self gmInitCommonStateWithPort:0u];
+    if (self && !rdna4_is_ws()) rdna4_gl_surfaces_install();
     return self;
 }
 
 - (void)dealloc {
-    garnet_msl_cache_destroy(&_mslCache);
-    pthread_mutex_destroy(&_mslMu);
+    if (_mslCacheInited) {
+        garnet_msl_cache_destroy(&_mslCache);
+        _mslCacheInited = NO;
+    }
+    if (_mslMuInited) {
+        pthread_mutex_destroy(&_mslMu);
+        _mslMuInited = NO;
+    }
+    if (_lazyMuInited) {
+        pthread_mutex_destroy(&_lazyMu);
+        _lazyMuInited = NO;
+    }
+}
+
+static BOOL gm_device_mock_or_test_mode(void) {
+    const char *m = garnet_getenv("RADV_DARWIN_MOCK");
+    if (m && strcmp(m, "0") != 0) return YES;
+    const char *t = garnet_getenv("RDNA4M_TEST_INPROC");
+    if (t && strcmp(t, "0") != 0) return YES;
+    const char *r = garnet_getenv("RDNA4M_TEST_READY");
+    if (r && strcmp(r, "0") != 0) return YES;
+    return NO;
+}
+
+- (uint32_t)gmSuperAcceleratorPort {
+    if ([MTLIOAccelDevice instancesRespondToSelector:@selector(acceleratorPort)]) {
+        struct objc_super sup = { self, [MTLIOAccelDevice class] };
+        return ((uint32_t (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, @selector(acceleratorPort));
+    }
+    return 0u;
+}
+
+- (uint32_t)gmEffectiveAcceleratorPort {
+    uint32_t p = [self gmSuperAcceleratorPort];
+    return p ? p : _gmAccelPort;
 }
 
 - (void)lazyInitialize {
-    if (!_gpuReady) {
-        _gpuReady = rdna4_radv_open(NULL);
-        if (_gpuReady) {
-            _caps = rdna4_device_caps();
-            uint32_t vid = RDNA4R.coreDev.props.vendorID;
-            uint32_t did = RDNA4R.coreDev.props.deviceID;
-            uint32_t rev = RDNA4R.coreDev.props.driverVersion & 0xffu;
-            (void)gm_msl_cache_device_tag(vid, did, rev, RDNA4R.osVersion,
-                                          _mslDeviceTag, sizeof(_mslDeviceTag));
-            if (RDNA4R.cachePlan.msl_dir[0]) {
-                snprintf(_mslCacheDir, sizeof(_mslCacheDir), "%s/%s",
-                         RDNA4R.cachePlan.msl_dir, _mslDeviceTag);
+    if (atomic_load_explicit(&_lazyDone, memory_order_acquire)) return;
+    if (_lazyMuInited) pthread_mutex_lock(&_lazyMu);
+    if (!atomic_load_explicit(&_lazyDone, memory_order_acquire)) {
+        /* Invoke -[MTLIOAccelDevice lazyInitialize] once on live accelerator-backed devices so
+         * _sharedRef (IOAccelSharedCreate + dirty ring) initializes natively alongside RADV,
+         * while staying strictly skipped when acceleratorPort == 0 or under mock/unit tests.
+         * Publish _superLazyInited ONLY AFTER [super lazyInitialize] completes so concurrent
+         * callers serialize behind _lazyMu and never observe sharedRef == NULL. */
+        if (!atomic_load_explicit(&_superLazyInited, memory_order_acquire) &&
+            !_superLazyRunning &&
+            !gm_device_mock_or_test_mode() && [self gmSuperAcceleratorPort] != 0u &&
+            [MTLIOAccelDevice instancesRespondToSelector:@selector(lazyInitialize)]) {
+            _superLazyRunning = YES;
+            [super lazyInitialize];
+            _superLazyRunning = NO;
+            atomic_store_explicit(&_superLazyInited, true, memory_order_release);
+        }
+        if (!_gpuReady) {
+            _gpuReady = rdna4_radv_open(NULL);
+            if (_gpuReady) {
+                _caps = rdna4_device_caps();
+                uint32_t vid = RDNA4R.coreDev.props.vendorID;
+                uint32_t did = RDNA4R.coreDev.props.deviceID;
+                uint32_t rev = RDNA4R.coreDev.props.driverVersion & 0xffu;
+                (void)gm_msl_cache_device_tag(vid, did, rev, RDNA4R.osVersion,
+                                              _mslDeviceTag, sizeof(_mslDeviceTag));
+                if (RDNA4R.cachePlan.msl_dir[0]) {
+                    snprintf(_mslCacheDir, sizeof(_mslCacheDir), "%s/%s",
+                             RDNA4R.cachePlan.msl_dir, _mslDeviceTag);
+                }
             }
         }
+        if (_gpuReady && !_superLazyRunning) {
+            atomic_store_explicit(&_lazyDone, true, memory_order_release);
+        }
     }
+    if (_lazyMuInited) pthread_mutex_unlock(&_lazyMu);
 }
 
 - (BOOL)supportLazyInitialization { return RDNA4_LAZY ? YES : NO; }
@@ -658,14 +732,15 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 - (uint64_t)registryID { return _regId; }
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isRemovable { return NO; }
-- (BOOL)isHeadless { return rdna4_headless(_acceleratorPort); }
+- (BOOL)isHeadless { return rdna4_headless([self gmEffectiveAcceleratorPort]); }
 - (BOOL)hasUnifiedMemory { return NO; }
 - (MTLDeviceLocation)location { return MTLDeviceLocationSlot; }
 
 - (NSUInteger)locationNumber {
-    if (!_acceleratorPort) return 0u;
+    const uint32_t port = [self gmEffectiveAcceleratorPort];
+    if (!port) return 0u;
     CFTypeRef prop = IORegistryEntrySearchCFProperty(
-        (io_registry_entry_t)_acceleratorPort, kIOServicePlane, CFSTR("pcidebug"),
+        (io_registry_entry_t)port, kIOServicePlane, CFSTR("pcidebug"),
         kCFAllocatorDefault, kIORegistryIterateParents);
     if (!prop) return 0u;
     uint32_t slot = 0u;
@@ -679,9 +754,10 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 }
 
 - (uint64_t)maxTransferRate {
-    if (_acceleratorPort) {
+    const uint32_t port = [self gmEffectiveAcceleratorPort];
+    if (port) {
         CFTypeRef prop = IORegistryEntrySearchCFProperty(
-            (io_registry_entry_t)_acceleratorPort, kIOServicePlane, CFSTR("IOPCIExpressLinkCapabilities"),
+            (io_registry_entry_t)port, kIOServicePlane, CFSTR("IOPCIExpressLinkCapabilities"),
             kCFAllocatorDefault, kIORegistryIterateParents);
         uint64_t caps = 0ull, rate = 0ull;
         if (prop) {
@@ -871,6 +947,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 
 /* ---- Command Queues ---- */
 - (id<MTLCommandQueue>)newCommandQueue {
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLCommandQueue>)[[RDNA4CommandQueue alloc] initWithDevice:(id<MTLDevice>)self];
 }
@@ -881,6 +958,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 }
 
 - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor {
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLCommandQueue>)[[RDNA4CommandQueue alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
 }
@@ -890,6 +968,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
     opts &= ~RDNA4_OPT_INTERNAL_MASK;
     const NSUInteger sm = (opts >> 4) & 0xFu;
     if (len == 0u || sm > 2u) return nil;
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:self length:len options:opts
                                                         bytes:NULL noCopy:NO readOnly:NO heap:nil];
@@ -899,6 +978,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
     opts &= ~RDNA4_OPT_INTERNAL_MASK;
     const NSUInteger sm = (opts >> 4) & 0xFu;
     if (len == 0u || sm == MTLStorageModePrivate || sm > 2u) return nil;
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:self length:len options:opts
                                                         bytes:ptr noCopy:NO readOnly:NO heap:nil];
@@ -910,12 +990,14 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
     opts &= ~RDNA4_OPT_INTERNAL_MASK;
     const NSUInteger sm = (opts >> 4) & 0xFu;
     if (!ptr || len == 0u || sm == MTLStorageModePrivate || sm > 2u) return nil;
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:self bytesNoCopy:ptr length:len
                                                       options:opts deallocator:deallocator error:NULL];
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLTexture>)[[RDNA4Texture alloc] initWithDevice:self descriptor:desc heap:nil error:NULL];
 }
@@ -923,9 +1005,78 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
                                  iosurface:(IOSurfaceRef)iosurface
                                      plane:(NSUInteger)plane {
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLTexture>)[[RDNA4Texture alloc] initWithDevice:self descriptor:desc
                                                       iosurface:iosurface plane:plane];
+}
+
+/* Called by -[_MTLDevice newSharedTextureWithDescriptor:] to build the IOSurfaceCreate
+ * properties dictionary (+1 retained NSMutableDictionary under ARC copy-family rules).
+ * _MTLDevice appends its kMetal* metadata (including kMetalRegistryID) before IOSurfaceCreate,
+ * enabling -[MTLIOAccelTexture newSharedTextureHandle] and -[MTLDevice newSharedTextureWithHandle:]. */
+- (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescriptor *)desc {
+    if (!desc) return nil;
+    if (desc.width > UINT32_MAX || desc.height > UINT32_MAX || desc.depth > UINT32_MAX ||
+        desc.mipmapLevelCount > UINT32_MAX || desc.arrayLength > UINT32_MAX ||
+        desc.sampleCount > UINT32_MAX) {
+        return nil;
+    }
+    if ([desc respondsToSelector:@selector(swizzle)]) {
+        MTLTextureSwizzleChannels swz = desc.swizzle;
+        if (!gm_tex_swizzle_valid((uint8_t)swz.red, (uint8_t)swz.green,
+                                  (uint8_t)swz.blue, (uint8_t)swz.alpha)) {
+            return nil;
+        }
+    }
+    const RDNA4Fmt *fmt = rdna4_fmt(desc.pixelFormat);
+    if (!fmt) return nil;
+    const NSUInteger linearAlign = [self minimumLinearTextureAlignmentForPixelFormat:desc.pixelFormat];
+    const uint32_t max2D = (RDNA4R.ok && RDNA4R.lim.maxImageDimension2D > 0u &&
+                            RDNA4R.lim.maxImageDimension2D < 16384u)
+        ? RDNA4R.lim.maxImageDimension2D
+        : 16384u;
+    gm_shared_tex_iosurface_props_t lay;
+    if (!gm_shared_tex_iosurface_layout((uint32_t)desc.textureType,
+                                        (uint32_t)desc.pixelFormat,
+                                        (uint32_t)desc.width,
+                                        (uint32_t)desc.height,
+                                        (uint32_t)desc.depth,
+                                        (uint32_t)desc.mipmapLevelCount,
+                                        (uint32_t)desc.arrayLength,
+                                        (uint32_t)desc.sampleCount,
+                                        (uint32_t)fmt->bpp,
+                                        (fmt->flags & RDNA4F_BC) != 0u,
+                                        rdna4_fmt_ds(desc.pixelFormat) != NULL,
+                                        (uint64_t)linearAlign,
+                                        max2D,
+                                        &lay)) {
+        return nil;
+    }
+    NSMutableDictionary *props = [[NSMutableDictionary alloc] initWithCapacity:8u];
+    if (!props) return nil;
+    props[(__bridge NSString *)kIOSurfaceWidth]           = @(lay.width);
+    props[(__bridge NSString *)kIOSurfaceHeight]          = @(lay.height);
+    props[(__bridge NSString *)kIOSurfaceBytesPerElement] = @(lay.bytes_per_element);
+    props[(__bridge NSString *)kIOSurfaceBytesPerRow]     = @(lay.bytes_per_row);
+    props[(__bridge NSString *)kIOSurfaceAllocSize]       = @(lay.alloc_size);
+    if (lay.iosurface_pixel_format != 0u) {
+        props[(__bridge NSString *)kIOSurfacePixelFormat] = @(lay.iosurface_pixel_format);
+    }
+    return props;
+}
+
+static pthread_once_t g_noCopyTilePoolOnce = PTHREAD_ONCE_INIT;
+static BOOL           g_noCopyTilePoolEnabled = YES;
+
+static void gm_nocopy_tile_pool_env_init(void) {
+    const char *e = garnet_getenv("GARNET_NO_NOCOPY_TILE_POOL");
+    g_noCopyTilePoolEnabled = (e && strcmp(e, "1") == 0) ? NO : YES;
+}
+
+static BOOL gm_nocopy_tile_pool_enabled(void) {
+    pthread_once(&g_noCopyTilePoolOnce, gm_nocopy_tile_pool_env_init);
+    return g_noCopyTilePoolEnabled;
 }
 
 - (id<MTLTexture>)gmNewNoCopyTexture:(void *)ptr length:(NSUInteger)len
@@ -933,6 +1084,36 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
                           descriptor:(MTLTextureDescriptor *)desc
                               offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {
     if (!ptr || !len || !desc) return nil;
+    /* When caller transfers ownership via a deallocator block for a small/medium read-only tile
+     * (<= 2 MiB), copy into a pooled host-cached RDNA4Buffer instead of per-tile kernel host-BO
+     * import / GEMVA / page-pin / TLB flush. Keep deallocator attached to the buffer so it fires
+     * cleanly on release (and never if texture creation returns nil). When deallocator == nil,
+     * caller retains ownership and may mutate ptr in-place, so stay on true NoCopy. */
+    if (gm_nocopy_tile_pool_eligible(dealloc != nil, (uint32_t)desc.usage, (uint64_t)len,
+                                     GM_NOCOPY_TILE_POOL_MAX_BYTES,
+                                     !gm_nocopy_tile_pool_enabled())) {
+        [self lazyInitialize];
+        rdna4_radv_open(NULL);
+        RDNA4Buffer *pbuf = [[RDNA4Buffer alloc] initWithDevice:self
+                                                         length:len
+                                                        options:(MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED)
+                                                          bytes:ptr
+                                                         noCopy:NO
+                                                       readOnly:NO
+                                                           heap:nil];
+        if (pbuf) {
+            pbuf->_hostReadOnly = YES;
+            pbuf->_origHostPtr = ptr;
+            pbuf->_deallocator = [dealloc copy];
+            id<MTLTexture> tex = [(id<MTLBuffer>)pbuf newTextureWithDescriptor:desc offset:offset bytesPerRow:bpr];
+            if (!tex) {
+                pbuf->_deallocator = nil;
+                pbuf->_origHostPtr = NULL;
+                return nil;
+            }
+            return tex;
+        }
+    }
     id<MTLBuffer> buf = [self newBufferWithBytesNoCopy:ptr length:len
                                                options:MTLResourceStorageModeShared
                                            deallocator:dealloc];
@@ -966,6 +1147,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 
 /* ---- Heaps, Sparse/PRT, & Size/Align Queries ---- */
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)desc {
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     if (desc && (NSInteger)desc.type == RDNA4SP_HEAP_SPARSE) {
         return rdna4_sparse_heap_new(self, desc, NULL);
