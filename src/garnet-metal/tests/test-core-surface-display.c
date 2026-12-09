@@ -1559,6 +1559,20 @@ static void test_dual_display_cb_display_pipe_sync(void) {
     assert(gm_cb_disp_surface_needs_sync(/*disp_slot=*/0, /*scan_slot=*/-1,
                                          /*check_prepared_slots=*/true,
                                          /*needs_vs_flush=*/false));
+    /* Transient 3-slot contention (GM_SCAN_SLOT_TRANSIENT_BUSY == -2) on Display 0 keeps
+     * ws_main_thread async when no DRAM flush is needed, and routes fallback asynchronously;
+     * when needs_vs_flush == true (e.g. Display 1 / non-scanout), it stays fail-closed sync. */
+    assert(!gm_cb_disp_surface_needs_sync(/*disp_slot=*/0, /*scan_slot=*/-2,
+                                          /*check_prepared_slots=*/true,
+                                          /*needs_vs_flush=*/false));
+    assert(gm_cb_disp_surface_needs_sync(/*disp_slot=*/0, /*scan_slot=*/-2,
+                                         /*check_prepared_slots=*/true,
+                                         /*needs_vs_flush=*/true));
+    assert(gm_cb_should_async_present_fallback(/*scan_active=*/true, /*needs_vs_flush=*/false, -2));
+    assert(!gm_cb_should_async_present_fallback(/*scan_active=*/true, /*needs_vs_flush=*/true, -2));
+    assert(!gm_cb_should_async_present_fallback(/*scan_active=*/false, /*needs_vs_flush=*/false, -2));
+    assert(!gm_cb_should_async_present_fallback(/*scan_active=*/true, /*needs_vs_flush=*/false, -1));
+    assert(!gm_cb_should_async_present_fallback(/*scan_active=*/true, /*needs_vs_flush=*/false, 0));
     /* CB containing only suppressed dfSlot == -2 surface keeps async sched fast path. */
     assert(!gm_cb_needs_display_pipe_sync(true, /*has_disp=*/false, true, false, false));
     assert(gm_cb_allow_ws_async_sched(true, true, false,

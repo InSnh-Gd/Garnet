@@ -1,0 +1,1220 @@
+// Host unit & simulated-DCN4.1 regression tests for DP 2.0/2.1 UHBR (128b/132b) HPO support.
+// Covers:
+//   1. Exact DCN 4.01 allowlist verification for all HPO/DCCG/VPG5..8/APG0..3 registers
+//   2. Mandatory fail-closed negative UHBR gating (7+ edge cases + zero HPO/128b/132b writes on DP 1.4 sinks)
+//   3. DP 2.0/2.1 Section 3.5.2.16.1 128b/132b link training state machine (TPS1 -> TPS2/FFE -> CDS -> ACTIVE,
+//      DPCD 0x2216 interval, LTTPR non-transparent, LT_FAILED)
+//   4. Mandatory SST MST-framed payload allocation (SAT/ACT/VC_RATE X.Y + HBLANK symbol width)
+//   5. Dynamic capability-driven link fallback ladder (UHBR -> lower UHBR -> HBR3+DSC with 0x0108=0x01,
+//      dead-AUX/HPD fast-abort within monotonic budget, atomic rollback, DegradedLinkCap + replug reset)
+//   6. UEFI HPO detectOutputForOtg()
+//   7. HPO HDR10, DSC PPS, VRR, Audio, and DMUB UHBR transmitter control wire layout
+
+#include "dcn/dcn41_modeset.h"
+#include "dcn/dcn_audio_pure.h"
+#include "dcn/dcn_vrr_pure.h"
+#include "dcn41_allow.h"
+#include "dcn41_dmub.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+constexpr uint32_t kSeg1 = 0x00c0u;
+constexpr uint32_t kSeg2 = 0x34c0u;
+constexpr uint32_t kSeg3 = 0x9000u;
+
+int gChecks = 0;
+int gFail = 0;
+
+void expect(bool cond, const char *msg) {
+	++gChecks;
+	if (!cond) {
+		++gFail;
+		fprintf(stderr, "FAIL: %s\n", msg);
+	}
+}
+
+uint32_t segBase(uint32_t seg) {
+	if (seg == 1u) return kSeg1;
+	if (seg == 2u) return kSeg2;
+	if (seg == 3u) return kSeg3;
+	return 0u;
+}
+
+rdna4aux::DpcdCaps makeUhbrDpcd(uint8_t uhbrMask = 0x07u, bool extCap = true, uint8_t codingCap = 0x03u) {
+	rdna4aux::DpcdCaps d {};
+	d.valid = true;
+	d.dpcdRev = 0x14u;
+	d.maxLinkRate = 0x1eu;
+	d.maxLaneCount = 4u;
+	d.enhancedFraming = true;
+	d.tps3Supported = true;
+	d.tps4Supported = true;
+	d.maxDownspread = 0x01u;
+	d.codingCap = codingCap;
+	d.trainingAuxRdInt = 0x01u;
+	d.extCapPresent = extCap;
+	d.extDpcdRev = 0x14u;
+	d.extMaxLinkRate = 0x1eu;
+	d.extMaxLaneCountRaw = 0xc4u;
+	d.extMaxLaneCount = 4u;
+	d.uhbrValid = extCap;
+	d.uhbrRates = uhbrMask;
+	d.uhbrAuxRdInt = 0x81u; // unit=1ms, val=1 -> 2ms
+	d.fecCap = 0x01u;
+	d.curLinkBwSet = 0x14u;
+	d.curLaneCountSet = 4u;
+	d.dscSupported = true;
+	d.dscRev = 0x21u;
+	d.dscRcBufBlkSize = 0x01u;
+	d.dscRcBufSize = 0x0fu;
+	d.dscSliceCap1 = 0x0au; // 2 & 4 slices
+	d.dscLineBufDepth = 0x04u;
+	d.dscBlockPred = 0x01u;
+	d.dscColorFormatCap = 0x01u;
+	d.dscColorDepthCap = 0x0eu; // 8, 10, 12 bpc
+	d.dscPeakThroughput0 = 0x02u; // 400 MP/s
+	d.dscMaxSliceWidth = 0x08u; // 2560 px
+	d.dscMinBppInc = 0x00u;
+	return d;
+}
+
+rdna4aux::ActiveOutput makeDpOut(uint32_t otg = 0u, uint32_t dig = 1u, uint32_t aux = 1u,
+                                 bool isHpo = false, uint32_t se = 0u, uint32_t le = 1u) {
+	rdna4aux::ActiveOutput o {};
+	o.found = true;
+	o.isDp = true;
+	o.isHpo = isHpo;
+	o.outMux = isHpo ? rdna4uhbr::kOtgOutMuxHpoDp : rdna4uhbr::kOtgOutMuxDio;
+	o.otg = otg;
+	o.dig = isHpo ? se : dig;
+	o.link = le;
+	o.hpoStreamEnc = se;
+	o.hpoLinkEnc = le;
+	o.digMode = isHpo ? 5u : 0u;
+	o.hpd = aux;
+	o.aux = aux;
+	o.auxValid = true;
+	return o;
+}
+
+struct MockUhbrDcn {
+	std::unordered_map<uint32_t, uint32_t> regs;
+	std::unordered_map<uint32_t, uint8_t> dpcd;
+	std::vector<uint32_t> writeLog;
+	std::vector<std::pair<uint32_t, uint8_t>> dpcdWriteLog;
+
+	uint64_t nowUs = 1000000ULL;
+	uint64_t frameAccum = 0ULL;
+	uint32_t frameCount = 100u;
+	uint32_t deniedWrites = 0u;
+	uint32_t phyEnableCalls = 0u;
+	uint32_t phyDisableCalls = 0u;
+	uint32_t phyDriveCalls = 0u;
+	uint32_t hpoPhyEnableCalls = 0u;
+	uint32_t hpoPhyDisableCalls = 0u;
+	uint32_t hpoPhyFfeCalls = 0u;
+	uint8_t lastFfePreset = 0u;
+	uint8_t lastHpoRate = 0u;
+	uint8_t lastHpoInstance = 0xffu;
+
+	// Fault injection
+	bool deadAux = false;
+	bool disconnectHpdOnTraining = false;
+	bool failUhbrAll = false;
+	uint8_t failUhbrMinKbpsTier = 0u; // 1=fail UHBR20, 2=fail UHBR13.5+20, 3=fail all UHBR
+	bool injectLtFailed = false;
+	bool fail8bAll = false;
+	uint32_t fail8bMaxPhyEnables = 0u;
+	uint32_t eqLoopsBeforePass = 1u;
+	uint32_t cdsPollsBeforePass = 1u;
+	uint32_t eqLoopsSeen = 0u;
+	uint32_t cdsPollsSeen = 0u;
+	uint32_t intraHopPollsRemaining = 1u;
+	uint32_t actPollsRemaining = 1u;
+
+	// AUX state machine
+	uint8_t auxTx[20] {};
+	uint32_t auxTxIdx = 0u;
+	uint8_t auxRx[20] {};
+	uint32_t auxRxLen = 0u;
+	uint32_t auxRxIdx = 0u;
+	uint32_t auxSw = 0u;
+	uint32_t auxSts = 0u;
+
+	uint32_t otg = 0u;
+	uint32_t dig = 1u;
+	uint32_t aux = 1u;
+	uint32_t hpd = 1u;
+
+	// Azalia indirect regs for audio testing + DIO VPG packet RAM
+	std::unordered_map<uint32_t, uint32_t> azRegs;
+	uint32_t azIndex = 0u;
+	uint32_t vpgSlots[15][9] {};
+	uint32_t vpgAccessIdx = 0u;
+
+	void initLiveDio4k60() {
+		regs.clear();
+		dpcd.clear();
+		writeLog.clear();
+		dpcdWriteLog.clear();
+		azRegs.clear();
+		frameAccum = 0ULL;
+		eqLoopsSeen = 0u;
+		cdsPollsSeen = 0u;
+
+		const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
+		const uint32_t db = dig * rdna4modeset::kSeg2DigStride;
+		const uint32_t hb = otg * rdna4modeset::kSeg2HubpStride;
+		const uint32_t cb = otg * rdna4modeset::kSeg2CnvcStride;
+		const uint32_t fb = otg * rdna4modeset::kSeg2FmtStride;
+		const uint32_t odmB = otg * rdna4modeset::kSeg2OdmStride;
+
+		regs[kSeg1 + rdna4modeset::kSeg1DpDto0Phase + otg * 4u]  = 533250000u;
+		regs[kSeg1 + rdna4modeset::kSeg1DpDto0Modulo + otg * 4u] = 720000000u;
+		regs[kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv]           = 0x00000000u;
+		regs[kSeg1 + rdna4modeset::kSeg1SymClkAClkEn + dig]      = 0x00000001u;
+		regs[kSeg1 + rdna4modeset::kSeg1DscClkDtoCtrl]           = 0x00000000u;
+
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0HTotal + ob]       = 0x00000f9fu;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0HSyncA + ob]       = 0x00200000u;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0HBlankSE + ob]     = 0x00700f70u;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0HSyncACntl + ob]   = 0x00000000u;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0VTotal + ob]       = 0x000008adu;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0VTotalMin + ob]    = 0x000008adu;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0VTotalMax + ob]    = 0x000008adu;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0VSyncA + ob]       = 0x00050000u;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0VBlankSE + ob]     = 0x003b08abu;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0VSyncACntl + ob]   = 0x00000001u;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0VStartup + ob]     = 0x0000000du;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0VUpdate + ob]      = 0x014003e8u;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0VReady + ob]       = 0x0000012cu;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0PstateReg + ob]    = 0x0000000bu;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0DbCtrl + ob]       = 0x02000000u;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0MasterLock + ob]   = 0x00000000u;
+		regs[kSeg2 + rdna4modeset::kSeg2Otg0StatusFrame + ob]  = frameCount;
+		regs[kSeg2 + rdna4modeset::kSeg2Vtg0Control + otg]     = 0x88ab0001u;
+		regs[kSeg2 + rdna4det::kSeg2Otg0Control + ob]          = 0x00010001u; // OTG_OUT_MUX=0 (DIO)
+
+		regs[kSeg2 + rdna4modeset::kSeg2HubpReq0Blank0 + hb]   = (0x3bu << 16) | 0x0015u;
+		regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb]  = 0x00000008u;
+		regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb]      = 0x00000008u;
+		regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb]     = 0x00000100u;
+		regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb] = 0xffaa5500u;
+		regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb] = 0x0000d100u;
+		regs[kSeg2 + rdna4modeset::kSeg2OptcInGlobal + odmB]   = 0x00000000u;
+		regs[kSeg2 + rdna4modeset::kSeg2OptcDataFmt + odmB]    = 0x00000000u;
+		regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + odmB] = 0x00000000u;
+
+		regs[kSeg2 + rdna4modeset::kSeg2Dig0StreamMap + dig]   = dig;
+		regs[kSeg2 + rdna4modeset::kSeg2Dig0BeClkCntl + db]    = 0x00000010u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dig0BeCntl + db]       = (hpd << 28) | ((1u << dig) << 8);
+		regs[kSeg2 + rdna4modeset::kSeg2Dig0BeEnCntl + db]     = 0x00000001u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dig0FeClkCntl + db]    = 0x00000010u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dig0FeCntl + db]       = otg;
+		regs[kSeg2 + rdna4modeset::kSeg2Dig0FeEnCntl + db]     = 0x00000001u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db]    = 0x0000001du;
+		regs[kSeg2 + rdna4modeset::kSeg2Dp0LinkCntl + db]      = 0x00000110u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dp0PixelFormat + db]   = 0x00000200u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dp0MsaColorim + db]    = 0x40000000u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dp0Config + db]        = 0x00000003u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dp0VidStreamCntl + db] = 0x00010001u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dp0SteerFifo + db]     = 0x00000001u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dp0VidTiming + db]     = 0x00000100u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dp0LinkFraming + db]   = 0x10002000u;
+		regs[kSeg2 + rdna4modeset::kSeg2Dp0DphyCntl + db]      = 0x00000000u;
+		regs[kSeg2 + rdna4modeset::kSeg2DscTop0Ctrl]           = 0x00000000u;
+
+		regs[kSeg2 + rdna4aux::kHpdStatus0 + hpd * rdna4aux::kHpdStride] = 0x00000012u;
+		const uint32_t ab = kSeg2 + rdna4aux::kAuxBase0 + aux * rdna4aux::kAuxStride;
+		regs[ab + rdna4aux::kAuxRegControl] = 0x00000001u | (hpd << 20);
+		regs[ab + rdna4aux::kAuxRegArb]     = 0x00010004u;
+
+		dpcd[0x0100u] = 0x14u;
+		dpcd[0x0101u] = 0x84u;
+		dpcd[0x0108u] = 0x01u;
+		dpcd[0x0160u] = 0x00u;
+		dpcd[0x0202u] = 0x77u;
+		dpcd[0x0203u] = 0x77u;
+		dpcd[0x0204u] = 0x01u;
+		dpcd[0x0205u] = 0x00u;
+		dpcd[0x0206u] = 0x33u; // TX FFE preset 3 request on lanes 0/1
+		dpcd[0x0207u] = 0x33u; // TX FFE preset 3 request on lanes 2/3
+		dpcd[0x02c0u] = 0x00u;
+	}
+
+	bool uhbrRateShouldFail(uint8_t rateCode) const {
+		if (failUhbrAll) return true;
+		if (failUhbrMinKbpsTier >= 3u) return true;
+		if (failUhbrMinKbpsTier == 2u &&
+		    (rateCode == rdna4aux::kDpLinkRateUhbr20 || rateCode == rdna4aux::kDpLinkRateUhbr13_5)) return true;
+		if (failUhbrMinKbpsTier == 1u && rateCode == rdna4aux::kDpLinkRateUhbr20) return true;
+		return false;
+	}
+
+	uint64_t livePixClkHz() const {
+		const uint32_t ph = regs.count(kSeg1 + rdna4modeset::kSeg1DpDto0Phase + otg * 4u)
+		                        ? regs.at(kSeg1 + rdna4modeset::kSeg1DpDto0Phase + otg * 4u) : 0u;
+		const uint32_t md = regs.count(kSeg1 + rdna4modeset::kSeg1DpDto0Modulo + otg * 4u)
+		                        ? regs.at(kSeg1 + rdna4modeset::kSeg1DpDto0Modulo + otg * 4u) : 1u;
+		const uint32_t dv = regs.count(kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv)
+		                        ? ((regs.at(kSeg1 + rdna4modeset::kSeg1OtgPixRateDiv) >> (1u + otg * 5u)) & 0x0fu) : 0u;
+		return static_cast<uint64_t>(dv) * md + ph;
+	}
+
+	void advanceTime(uint32_t us) {
+		nowUs += us;
+		const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
+		const uint64_t hTot = (regs[kSeg2 + rdna4modeset::kSeg2Otg0HTotal + ob] & 0x7fffu) + 1ULL;
+		const uint64_t vTot = (regs[kSeg2 + rdna4modeset::kSeg2Otg0VTotal + ob] & 0x7fffu) + 1ULL;
+		const uint64_t pclk = livePixClkHz();
+		if (hTot && vTot && pclk && us > 0u) {
+			const uint64_t denom = hTot * vTot * 1000000ULL;
+			const unsigned __int128 total = static_cast<unsigned __int128>(frameAccum) +
+			                                static_cast<unsigned __int128>(pclk) * us;
+			const uint64_t frames = static_cast<uint64_t>(total / denom);
+			frameAccum = static_cast<uint64_t>(total % denom);
+			frameCount += static_cast<uint32_t>(frames);
+			regs[kSeg2 + rdna4modeset::kSeg2Otg0StatusFrame + ob] = frameCount;
+		}
+	}
+
+	void handleAuxGo(uint32_t swVal) {
+		const uint32_t numBytes = (swVal >> 16) & 0x1fu;
+		auxRxLen = 0u;
+		auxRxIdx = 0u;
+		if (deadAux) {
+			auxSts = 0x1u | 0x4u; // DONE + RX_REPLY_TIMEOUT
+			return;
+		}
+		if (numBytes < 3u) {
+			auxSts = 0x100u;
+			return;
+		}
+		const uint8_t cmd = (auxTx[0] >> 4) & 0x0fu;
+		const uint32_t addr = (static_cast<uint32_t>(auxTx[0] & 0x0fu) << 16) |
+		                      (static_cast<uint32_t>(auxTx[1]) << 8) | auxTx[2];
+		const uint32_t len = (numBytes >= 4u) ? (static_cast<uint32_t>(auxTx[3]) + 1u) : 0u;
+		if (cmd == 0x8u) { // Native DPCD write
+			for (uint32_t i = 0u; i < len && (4u + i) < sizeof(auxTx); ++i) {
+				dpcd[addr + i] = auxTx[4u + i];
+				dpcdWriteLog.push_back({ addr + i, auxTx[4u + i] });
+			}
+			// Payload allocation table update sets DPCD 0x02C0 bit 0 (PAYLOAD_TABLE_UPDATED) + bit 1 (ACT_HANDLED).
+			if (addr <= 0x01c2u && addr + len > 0x01c0u) {
+				dpcd[0x02c0u] = 0x03u;
+			}
+			if (addr == 0x02c0u && (dpcd[0x02c0u] & 1u) != 0u) {
+				dpcd[0x02c0u] = 0x00u;
+			}
+			// Link training status updates
+			if (addr <= 0x0102u && addr + len > 0x0102u) {
+				if (disconnectHpdOnTraining) {
+					regs[kSeg2 + rdna4aux::kHpdStatus0 + hpd * rdna4aux::kHpdStride] = 0u;
+				}
+				const uint8_t pat = dpcd[0x0102u] & 0x0fu;
+				const bool is128 = (dpcd[0x0108u] == 0x02u);
+				if (is128) {
+					if (pat == 0x01u) { // 128b/132b TPS1
+						eqLoopsSeen = 0u;
+						cdsPollsSeen = 0u;
+						dpcd[0x0202u] = 0x00u;
+						dpcd[0x0203u] = 0x00u;
+						dpcd[0x0204u] = 0x00u;
+						dpcd[0x0205u] = 0x08u; // INTRA_HOP_AUX_REPLY_INDICATION while training
+					} else if (pat == 0x02u) { // 128b/132b TPS2
+						++eqLoopsSeen;
+						if (injectLtFailed) {
+							dpcd[0x0202u] = 0x00u;
+							dpcd[0x0203u] = 0x00u;
+							dpcd[0x0204u] = 0x10u; // LT_FAILED
+						} else if (uhbrRateShouldFail(dpcd[0x0100u])) {
+							dpcd[0x0202u] = 0x00u;
+							dpcd[0x0203u] = 0x00u;
+							dpcd[0x0204u] = 0x10u; // LT_FAILED -> fast fail into fallback!
+						} else if (eqLoopsSeen >= eqLoopsBeforePass) {
+							dpcd[0x0202u] = 0x22u; // CHANNEL_EQ_DONE on all 4 lanes
+							dpcd[0x0203u] = 0x22u;
+							dpcd[0x0204u] = 0x04u; // EQ_INTERLANE_ALIGN_DONE_128B_132B
+						} else {
+							dpcd[0x0202u] = 0x00u;
+							dpcd[0x0203u] = 0x00u;
+							dpcd[0x0204u] = 0x00u;
+						}
+					} else if (pat == 0x07u) { // 128b/132b CDS
+						cdsPollsSeen = 0u;
+						dpcd[0x0202u] = 0x22u;
+						dpcd[0x0203u] = 0x22u;
+						dpcd[0x0204u] = 0x04u;
+					} else if (pat == 0x00u) {
+						// Training ended; clear intra-hop after configured polls
+						if (intraHopPollsRemaining == 0u) dpcd[0x0205u] = 0x00u;
+					}
+				} else {
+					// Legacy 8b/10b training simulation
+					if (pat == 1u) {
+						dpcd[0x0202u] = 0x11u;
+						dpcd[0x0203u] = 0x11u;
+						dpcd[0x0204u] = 0x00u;
+					} else if (pat == 2u || pat == 3u || pat == 7u) {
+						const bool fail8 = fail8bAll &&
+						                   (fail8bMaxPhyEnables == 0u || phyEnableCalls <= fail8bMaxPhyEnables);
+						dpcd[0x0202u] = fail8 ? 0x11u : 0x77u;
+						dpcd[0x0203u] = fail8 ? 0x11u : 0x77u;
+						dpcd[0x0204u] = fail8 ? 0x00u : 0x01u;
+					}
+				}
+			} else if (addr == 0x0103u && dpcd[0x0108u] == 0x02u && (dpcd[0x0102u] & 0x0fu) == 0x02u) {
+				++eqLoopsSeen;
+				if (!injectLtFailed && !uhbrRateShouldFail(dpcd[0x0100u]) && eqLoopsSeen >= eqLoopsBeforePass) {
+					dpcd[0x0202u] = 0x22u;
+					dpcd[0x0203u] = 0x22u;
+					dpcd[0x0204u] = 0x04u;
+				}
+			}
+			auxRx[0] = 0x00u;
+			auxRxLen = 1u;
+		} else if (cmd == 0x9u) { // Native DPCD read
+			// Simulate CDS convergence on 0x0202..0x0204 read during pattern 7
+			if (addr == 0x0202u && dpcd[0x0108u] == 0x02u && (dpcd[0x0102u] & 0x0fu) == 0x07u) {
+				++cdsPollsSeen;
+				if (!uhbrRateShouldFail(dpcd[0x0100u]) && cdsPollsSeen >= cdsPollsBeforePass) {
+					dpcd[0x0202u] = 0x66u; // CHANNEL_EQ_DONE | SYMBOL_LOCKED
+					dpcd[0x0203u] = 0x66u;
+					dpcd[0x0204u] = 0x0cu; // EQ_INTERLANE_ALIGN_DONE | CDS_INTERLANE_ALIGN_DONE
+				}
+			}
+			// Simulate INTRA_HOP_AUX_REPLY_INDICATION clearing on 0x0205 read after training exit
+			if (addr == 0x0205u && dpcd[0x0108u] == 0x02u && (dpcd[0x0102u] & 0x0fu) == 0x00u) {
+				if (intraHopPollsRemaining > 0u) {
+					--intraHopPollsRemaining;
+					dpcd[0x0205u] = (intraHopPollsRemaining == 0u) ? 0x00u : 0x08u;
+				}
+			}
+			auxRx[0] = 0x00u;
+			for (uint32_t i = 0u; i < len && (1u + i) < sizeof(auxRx); ++i) {
+				auxRx[1u + i] = dpcd.count(addr + i) ? dpcd[addr + i] : 0u;
+			}
+			auxRxLen = 1u + len;
+		} else {
+			auxRx[0] = 0x10u;
+			auxRxLen = 1u;
+		}
+		auxSts = 0x1u | ((auxRxLen & 0x1fu) << 24);
+	}
+
+	uint32_t rdSeg(uint32_t seg, uint32_t off) {
+		const uint32_t absDw = segBase(seg) + off;
+		if (seg == 2u) {
+			const uint32_t ab = rdna4aux::kAuxBase0 + aux * rdna4aux::kAuxStride;
+			if (off == ab + rdna4aux::kAuxRegSwStat) return auxSts;
+			if (off == ab + rdna4aux::kAuxRegSwCntl) return auxSw & ~1u;
+			if (off == ab + rdna4aux::kAuxRegSwData) {
+				const uint8_t b = (auxRxIdx < auxRxLen) ? auxRx[auxRxIdx++] : 0u;
+				return static_cast<uint32_t>(b) << 8;
+			}
+			if (off == rdna4modeset::kSeg2Vpg0PacketData + dig * rdna4modeset::kSeg2DigStride) {
+				const uint32_t pkt = vpgAccessIdx / 9u;
+				const uint32_t w = vpgAccessIdx % 9u;
+				return (pkt < 15u && w < 9u) ? vpgSlots[pkt][w] : 0u;
+			}
+			// Azalia indirect data read
+			for (uint32_t ep = 0u; ep < 4u; ++ep) {
+				if (off == rdna4audio::kSeg2AzEp0Data + ep * rdna4audio::kSeg2AzEpStride) {
+					return azRegs.count(azIndex) ? azRegs[azIndex] : 0u;
+				}
+			}
+			// HPO SAT_UPDATE auto-clears after actPollsRemaining reads
+			for (uint32_t le = 0u; le < 4u; ++le) {
+				if (off == rdna4uhbr::kSeg2DpDphySym320SatUpdate + le * rdna4uhbr::kSeg2HpoStride) {
+					uint32_t cur = regs.count(absDw) ? regs[absDw] : 0u;
+					if ((cur & 3u) != 0u) {
+						if (actPollsRemaining > 0u) --actPollsRemaining;
+						if (actPollsRemaining == 0u) {
+							cur &= ~3u;
+							regs[absDw] = cur;
+						}
+					}
+					return cur;
+				}
+				// OTG_MASTER_UPDATE_LOCK status bit 8 mirrors lock bit 0
+				if (off == rdna4modeset::kSeg2Otg0MasterLock + le * rdna4modeset::kSeg2OtgStride) {
+					const uint32_t cur = regs.count(absDw) ? regs[absDw] : 0u;
+					return (cur & 1u) ? (cur | (1u << 8)) : cur;
+				}
+			}
+		}
+		return regs.count(absDw) ? regs[absDw] : 0u;
+	}
+
+	bool wrSeg(uint32_t seg, uint32_t off, uint32_t val) {
+		const uint32_t absDw = segBase(seg) + off;
+		writeLog.push_back(absDw);
+		if (dcn41_allow_classify(absDw, 0x100000u, nullptr, nullptr) != DCN41_ALLOW_OK) {
+			++deniedWrites;
+			return false;
+		}
+		if (seg == 2u) {
+			const uint32_t ab = rdna4aux::kAuxBase0 + aux * rdna4aux::kAuxStride;
+			if (off == ab + rdna4aux::kAuxRegSwData) {
+				if (val & 1u) {
+					auxRxIdx = 0u; // read-mode FIFO pointer reset (0x80000001)
+				} else {
+					if (val & 0x80000000u) auxTxIdx = 0u; // write-mode autoincrement reset with byte 0
+					if (auxTxIdx < sizeof(auxTx)) {
+						auxTx[auxTxIdx++] = static_cast<uint8_t>((val >> 8) & 0xffu);
+					}
+				}
+				return true;
+			}
+			if (off == ab + rdna4aux::kAuxRegSwCntl) {
+				auxSw = val;
+				if (val & 1u) handleAuxGo(val);
+				return true;
+			}
+			if (off == ab + rdna4aux::kAuxRegIntAck) {
+				if (val & 0x2u) auxSts &= ~0x1u;
+				return true;
+			}
+			if (off == ab + rdna4aux::kAuxRegArb) {
+				if (val & 0x10000u) regs[absDw] = 0x00010004u;
+				else if (val & 0x20000u) regs[absDw] = 0u;
+				return true;
+			}
+			if (off == rdna4modeset::kSeg2Vpg0AccessCtrl + dig * rdna4modeset::kSeg2DigStride) {
+				vpgAccessIdx = val & 0xffu;
+				regs[absDw] = val;
+				return true;
+			}
+			if (off == rdna4modeset::kSeg2Vpg0PacketData + dig * rdna4modeset::kSeg2DigStride) {
+				const uint32_t pkt = vpgAccessIdx / 9u;
+				const uint32_t w = vpgAccessIdx % 9u;
+				if (pkt < 15u && w < 9u) vpgSlots[pkt][w] = val;
+				++vpgAccessIdx;
+				regs[absDw] = val;
+				return true;
+			}
+			for (uint32_t ep = 0u; ep < 4u; ++ep) {
+				if (off == rdna4audio::kSeg2AzEp0Index + ep * rdna4audio::kSeg2AzEpStride) {
+					azIndex = val;
+					regs[absDw] = val;
+					return true;
+				}
+				if (off == rdna4audio::kSeg2AzEp0Data + ep * rdna4audio::kSeg2AzEpStride) {
+					azRegs[azIndex] = val;
+					regs[absDw] = val;
+					return true;
+				}
+			}
+			// Mirror hardware status bits on OTG, DIG FIFO, DIO/HPO VID_STREAM, HPO FIFO, SAT_UPDATE, APG
+			for (uint32_t i = 0u; i < 4u; ++i) {
+				if (off == rdna4modeset::kSeg2Otg0Control + i * rdna4modeset::kSeg2OtgStride) {
+					regs[absDw] = (val & 1u) ? (val | (1u << 16)) : (val & ~(1u << 16));
+					return true;
+				}
+				if (off == rdna4modeset::kSeg2Dig0FifoCtrl0 + i * rdna4modeset::kSeg2DigStride) {
+					regs[absDw] = (val & 2u) ? (val | (1u << 20)) : (val & ~(1u << 20));
+					return true;
+				}
+				if (off == rdna4modeset::kSeg2Dp0VidStreamCntl + i * rdna4modeset::kSeg2DigStride) {
+					regs[absDw] = (val & 1u) ? (val | 0x00010000u) : (val & ~0x00010000u);
+					return true;
+				}
+				if (off == rdna4uhbr::kSeg2DpSym32Enc0VidStream + i * rdna4uhbr::kSeg2HpoStride) {
+					regs[absDw] = (val & 1u) ? (val | 0x00000100u) : (val & ~0x00000100u);
+					return true;
+				}
+				if (off == rdna4uhbr::kSeg2DpSym32Enc0Control + i * rdna4uhbr::kSeg2HpoStride ||
+				    off == rdna4uhbr::kSeg2DpSym32Enc0VidFifo + i * rdna4uhbr::kSeg2HpoStride) {
+					regs[absDw] = (val & 0x10u) ? (val | 0x100u) : (val & ~0x100u);
+					return true;
+				}
+				if (off == rdna4uhbr::kSeg2DpStreamEnc0RampFifo0 + i * rdna4uhbr::kSeg2HpoStride) {
+					regs[absDw] = (val & 0x10u) ? (val | 0x100000u) : (val & ~0x100000u);
+					return true;
+				}
+				if (off == rdna4uhbr::kSeg2DpDphySym320SatUpdate + i * rdna4uhbr::kSeg2HpoStride) {
+					regs[absDw] = val;
+					if ((val & 3u) != 0u) actPollsRemaining = 1u;
+					return true;
+				}
+				// Mirror APG_RESET_DONE (bit 2) when APG_RESET (bit 1) is asserted
+				if (off == rdna4uhbr::kSeg2Apg0Control + i * rdna4uhbr::kSeg2HpoStride) {
+					regs[absDw] = (val & 2u) ? (val | 4u) : (val & ~4u);
+					return true;
+				}
+			}
+		}
+		regs[absDw] = val;
+		return true;
+	}
+
+	bool wroteAnyAbsRange(uint32_t lo, uint32_t hi) const {
+		for (uint32_t a : writeLog) {
+			if (a >= lo && a <= hi) return true;
+		}
+		return false;
+	}
+
+	bool wroteDpcd(uint32_t addr, uint8_t val) const {
+		for (const auto &kv : dpcdWriteLog) {
+			if (kv.first == addr && kv.second == val) return true;
+		}
+		return false;
+	}
+
+	bool wroteDpcdAddr(uint32_t addr) const {
+		for (const auto &kv : dpcdWriteLog) {
+			if (kv.first == addr) return true;
+		}
+		return false;
+	}
+
+	rdna4modeset::Hw makeHw() {
+		rdna4modeset::Hw hw {};
+		hw.cookie = this;
+		hw.rdSeg = [](void *c, uint32_t seg, uint32_t off) -> uint32_t {
+			return static_cast<MockUhbrDcn *>(c)->rdSeg(seg, off);
+		};
+		hw.wrSeg = [](void *c, uint32_t seg, uint32_t off, uint32_t val) -> bool {
+			return static_cast<MockUhbrDcn *>(c)->wrSeg(seg, off, val);
+		};
+		hw.phyControl = [](void *c, uint32_t action, uint8_t, uint8_t, uint8_t, uint8_t) -> bool {
+			auto *m = static_cast<MockUhbrDcn *>(c);
+			if (action == 1u) ++m->phyEnableCalls;
+			if (action == 2u) ++m->phyDisableCalls;
+			if (action == 3u) ++m->phyDriveCalls;
+			return true;
+		};
+		hw.hpoPhyControl = [](void *c, uint32_t action, uint8_t rateCode, uint8_t, uint8_t preset, uint8_t hpoInst) -> bool {
+			auto *m = static_cast<MockUhbrDcn *>(c);
+			m->lastHpoRate = rateCode;
+			m->lastHpoInstance = hpoInst;
+			if (action == 1u) ++m->hpoPhyEnableCalls;
+			if (action == 2u) ++m->hpoPhyDisableCalls;
+			if (action == 3u) {
+				++m->hpoPhyFfeCalls;
+				m->lastFfePreset = preset;
+			}
+			return true;
+		};
+		hw.raiseClocks = [](void *, uint32_t, uint32_t) -> bool { return true; };
+		hw.nowUs = [](void *c) -> uint64_t { return static_cast<MockUhbrDcn *>(c)->nowUs; };
+		hw.delayUs = [](void *c, uint32_t us) { static_cast<MockUhbrDcn *>(c)->advanceTime(us); };
+		hw.dpRefClkHz = 720000000u;
+		hw.auxIo = rdna4aux::Io {
+			this,
+			[](void *c, uint32_t off) -> uint32_t { return static_cast<MockUhbrDcn *>(c)->rdSeg(2u, off); },
+			[](void *c, uint32_t off, uint32_t val) -> bool { return static_cast<MockUhbrDcn *>(c)->wrSeg(2u, off, val); },
+			[](void *c) -> uint64_t { return static_cast<MockUhbrDcn *>(c)->nowUs; },
+			[](void *c, uint32_t us) { static_cast<MockUhbrDcn *>(c)->advanceTime(us); },
+			[](void *c, uint32_t seg, uint32_t off) -> uint32_t { return static_cast<MockUhbrDcn *>(c)->rdSeg(seg, off); },
+		};
+		return hw;
+	}
+
+	rdna4audio::AudioHw makeAudioHw() {
+		rdna4audio::AudioHw ahw {};
+		ahw.cookie = this;
+		ahw.rdSeg1 = [](void *c, uint32_t off) -> uint32_t { return static_cast<MockUhbrDcn *>(c)->rdSeg(1u, off); };
+		ahw.wrSeg1 = [](void *c, uint32_t off, uint32_t val) -> bool { return static_cast<MockUhbrDcn *>(c)->wrSeg(1u, off, val); };
+		ahw.rdSeg2 = [](void *c, uint32_t off) -> uint32_t { return static_cast<MockUhbrDcn *>(c)->rdSeg(2u, off); };
+		ahw.wrSeg2 = [](void *c, uint32_t off, uint32_t val) -> bool { return static_cast<MockUhbrDcn *>(c)->wrSeg(2u, off, val); };
+		ahw.wrAzaliaSeg2 = [](void *c, uint32_t off, uint32_t val) -> bool {
+			auto *m = static_cast<MockUhbrDcn *>(c);
+			if (!rdna4audio::isAzaliaEndpointSeg2(off)) return false;
+			for (uint32_t ep = 0u; ep < 4u; ++ep) {
+				if (off == rdna4audio::kSeg2AzEp0Index + ep * rdna4audio::kSeg2AzEpStride) {
+					m->azIndex = val;
+					m->regs[kSeg2 + off] = val;
+					return true;
+				}
+				if (off == rdna4audio::kSeg2AzEp0Data + ep * rdna4audio::kSeg2AzEpStride) {
+					m->azRegs[m->azIndex] = val;
+					m->regs[kSeg2 + off] = val;
+					return true;
+				}
+			}
+			return false;
+		};
+		ahw.dpDtoSourceClockKhz = 720000u;
+		return ahw;
+	}
+};
+
+// 1. Verify EVERY single DCN 4.01 HPO/DCCG/VPG5..8/APG0..3 register constant is within dcn41_allow_ranges!
+void testAllowlistCoverage() {
+	using namespace rdna4uhbr;
+	auto checkAbs = [](uint32_t seg, uint32_t off, const char *name) {
+		const uint32_t absDw = segBase(seg) + off;
+		expect(dcn41_allow_classify(absDw, 0x100000u, nullptr, nullptr) == DCN41_ALLOW_OK, name);
+	};
+
+	// Seg 1 DCCG HPO clock controls
+	checkAbs(1u, kSeg1DpstreamclkCntl, "DCCG DPSTREAMCLK_CNTL allowed");
+	checkAbs(1u, kSeg1Symclk32SeCntl,  "DCCG SYMCLK32_SE_CNTL allowed");
+	checkAbs(1u, kSeg1Symclk32LeCntl,  "DCCG SYMCLK32_LE_CNTL allowed");
+	checkAbs(1u, kSeg1DtbclkPCntl,     "DCCG DTBCLK_P_CNTL allowed");
+	checkAbs(1u, kSeg1DccgGateDisCntl5,"DCCG GATE_DISABLE_CNTL5 allowed");
+	checkAbs(1u, kSeg1DccgGateDisCntl2,"DCCG GATE_DISABLE_CNTL2 allowed");
+
+	// Seg 2 DCCG + Seg 3 HPO_TOP + per-instance HPO SE/LE/VPG5..8/APG0..3
+	checkAbs(2u, kSeg2DccgGateDisCntl3, "DCCG GATE_DISABLE_CNTL3 allowed");
+	checkAbs(3u, kSeg3HpoTopHwCntl,     "HPO_TOP_HW_CONTROL allowed");
+	checkAbs(3u, kSeg3HpoTopClkCntl,    "HPO_TOP_CLOCK_CONTROL allowed");
+	for (uint32_t i = 0u; i < 4u; ++i) {
+		const uint32_t h = i * kSeg2HpoStride;
+		checkAbs(2u, kSeg2PhyASymclkCntl + i,          "PHY{A..D}SYMCLK_CLOCK_CNTL allowed");
+		checkAbs(2u, kSeg2Otg0Control + i * kSeg2OtgStride, "OTG_CONTROL allowed");
+		checkAbs(2u, kSeg2DpStreamEnc0ClkCntl + h,     "DP_STREAM_ENC_CLOCK_CONTROL allowed");
+		checkAbs(2u, kSeg2DpStreamEnc0InputMux + h,    "DP_STREAM_ENC_INPUT_MUX_CONTROL allowed");
+		checkAbs(2u, kSeg2DpStreamEnc0AudioCntl + h,   "DP_STREAM_ENC_AUDIO_CONTROL allowed");
+		checkAbs(2u, kSeg2DpStreamEnc0RampFifo0 + h,   "DP_STREAM_ENC_RAMP_FIFO0 allowed");
+		checkAbs(2u, kSeg2Apg0Control + h,             "APG_CONTROL allowed");
+		checkAbs(2u, kSeg2Apg0Control2 + h,            "APG_CONTROL2 allowed");
+		checkAbs(2u, kSeg2Apg0PacketControl + h,       "APG_PACKET_CONTROL allowed");
+		checkAbs(2u, kSeg2Apg0MemPwr + h,              "APG_MEM_PWR allowed");
+		checkAbs(2u, kSeg2Vpg5AccessCtrl + h,          "VPG5..8 GENERIC_PACKET_ACCESS_CTRL allowed");
+		checkAbs(2u, kSeg2Vpg5Data + h,                "VPG5..8 GENERIC_PACKET_DATA allowed");
+		checkAbs(2u, kSeg2Vpg5FrameUpdate + h,         "VPG5..8 GENERIC_FRAME_UPDATE allowed");
+		checkAbs(2u, kSeg2Vpg5ImmUpdate + h,           "VPG5..8 GENERIC_IMM_UPDATE allowed");
+		checkAbs(2u, kSeg2Vpg5Status + h,              "VPG5..8 GENERIC_STATUS allowed");
+		checkAbs(2u, kSeg2Vpg5MemPwr + h,              "VPG5..8 MEM_PWR allowed");
+		checkAbs(2u, kSeg2DpSym32Enc0Control + h,      "DP_SYM32_ENC_CONTROL allowed");
+		checkAbs(2u, kSeg2DpSym32Enc0SdpCntl + h,      "DP_SYM32_ENC_SDP_CONTROL allowed");
+		checkAbs(2u, kSeg2DpSym32Enc0SdpAudio0 + h,    "DP_SYM32_ENC_SDP_AUDIO_CONTROL0 allowed");
+		checkAbs(2u, kSeg2DpSym32Enc0SdpGsp0 + h,      "DP_SYM32_ENC_SDP_GSP_CONTROL0 allowed");
+		checkAbs(2u, kSeg2DpSym32Enc0SdpGsp0 + 11u + h,"DP_SYM32_ENC_SDP_GSP_CONTROL11 allowed");
+		checkAbs(2u, kSeg2DpSym32Enc0VidCrc + h,       "DP_SYM32_ENC_VID_CRC_CONTROL allowed");
+		checkAbs(2u, kSeg2DpSym32Enc0PixFmt + h,       "DP_SYM32_ENC_VID_PIXEL_FORMAT allowed");
+		checkAbs(2u, kSeg2DpSym32Enc0VidMsa0 + h,      "DP_SYM32_ENC_VID_MSA0 allowed");
+		checkAbs(2u, kSeg2DpSym32Enc0VidMsa0 + 8u + h, "DP_SYM32_ENC_VID_MSA8 allowed");
+		checkAbs(2u, kSeg2DpSym32Enc0VidFifo + h,      "DP_SYM32_ENC_VID_FIFO_CONTROL allowed");
+		checkAbs(2u, kSeg2DpSym32Enc0VidStream + h,    "DP_SYM32_ENC_VID_STREAM_CONTROL allowed");
+		checkAbs(2u, kSeg2DpSym32Enc0VidVbid + h,      "DP_SYM32_ENC_VID_VBID_CONTROL allowed");
+		checkAbs(2u, kSeg2DpSym32Enc0HblankCntl + h,   "DP_SYM32_ENC_HBLANK_CONTROL allowed");
+		checkAbs(2u, kSeg2DpLinkEnc0ClkCntl + h,       "DP_LINK_ENC_CLOCK_CONTROL allowed");
+		checkAbs(2u, kSeg2DpDphySym320Control + h,     "DP_DPHY_SYM32_CONTROL allowed");
+		checkAbs(2u, kSeg2DpDphySym320Status + h,      "DP_DPHY_SYM32_STATUS allowed");
+		checkAbs(2u, kSeg2DpDphySym320TpConfig + h,    "DP_DPHY_SYM32_TP_CONFIG allowed");
+		checkAbs(2u, kSeg2DpDphySym320SatVc0 + h,      "DP_DPHY_SYM32_SAT_VC0 allowed");
+		checkAbs(2u, kSeg2DpDphySym320SatUpdate + h,   "DP_DPHY_SYM32_SAT_UPDATE allowed");
+		checkAbs(2u, kSeg2DpDphySym320VcRate0 + h,     "DP_DPHY_SYM32_VC_RATE_CNTL0 allowed");
+		// Seg 3 DP_STREAM_MAPPER_CONTROL0..3
+		checkAbs(3u, kSeg3DpStreamMapper0 + i,         "DP_STREAM_MAPPER_CONTROL0..3 allowed");
+	}
+}
+
+// 2. Mandatory fail-closed negative UHBR gating (ALL 7+ required cases) + zero HPO writes on non-UHBR sinks!
+void testFailClosedUhbrGatingAndZeroNonUhbrWrites() {
+	using namespace rdna4aux;
+	const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+	const auto t4k240 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 240u, 352000u, 2500000000ULL);
+
+	// Case 1: extCapPresent == 0 with garbage 0x2215 == 0xFF -> UHBR disabled!
+	{
+		DpcdCaps d = makeUhbrDpcd(0xffu, /*extCap=*/false, 0x03u);
+		d.uhbrValid = true; // even if caller erroneously marked valid
+		expect(validatedUhbrRatesMask(d) == 0u,
+		       "Gate 1: extCapPresent==0 with garbage 0x2215==0xFF disables UHBR");
+		const auto p = rdna4modeset::planMode(t4k160, d, 1900000u, 1800000u);
+		expect(!p.useUhbr && p.tier == rdna4modeset::LinkTier::Hbr3_Dsc12,
+		       "Gate 1: planMode falls back to 8b/10b HBR3+DSC when extCapPresent==0");
+	}
+
+	// Case 2: codingCap bit 1 == 0 with 0x2215 == 0x07 -> UHBR disabled!
+	{
+		DpcdCaps d = makeUhbrDpcd(0x07u, true, /*codingCap=*/0x01u);
+		expect(validatedUhbrRatesMask(d) == 0u,
+		       "Gate 2: codingCap bit1==0 with 0x2215==0x07 disables UHBR");
+		const auto p = rdna4modeset::planMode(t4k160, d, 1900000u, 1800000u);
+		expect(!p.useUhbr, "Gate 2: planMode never enables UHBR when codingCap bit1==0");
+	}
+
+	// Case 3: 0x2215 == 0xFF (all-ones bus error) -> UHBR disabled!
+	{
+		DpcdCaps d = makeUhbrDpcd(0xffu, true, 0x03u);
+		expect(validatedUhbrRatesMask(d) == 0u,
+		       "Gate 3: 0x2215==0xFF (stuck-high/bus error) disables UHBR");
+	}
+
+	// Case 4: 0x2215 == 0x01 (UHBR10 only) -> UHBR13.5 & UHBR20 strictly refused!
+	{
+		DpcdCaps d = makeUhbrDpcd(0x01u, true, 0x03u);
+		expect(validatedUhbrRatesMask(d) == 0x01u &&
+		       dpcdSupportsUhbrRate(d, kDpLinkRateUhbr10) &&
+		       !dpcdSupportsUhbrRate(d, kDpLinkRateUhbr13_5) &&
+		       !dpcdSupportsUhbrRate(d, kDpLinkRateUhbr20),
+		       "Gate 4: 0x2215==0x01 admits UHBR10 only and refuses UHBR13.5/UHBR20");
+		// 4K@160 8bpc uncompressed needs 33.8 Gbps -> fits UHBR10 (38.7 Gbps), never picks UHBR13.5/20!
+		const auto p160 = rdna4modeset::planMode(t4k160, d, 1900000u, 1800000u, true, true, 8u, 8u);
+		expect(p160.useUhbr && p160.targetLinkRate == kDpLinkRateUhbr10,
+		       "Gate 4: UHBR10-only sink uses UHBR10 for 4K@160 8bpc");
+		// 4K@240 8bpc uncompressed needs ~51 Gbps -> with ODM/high clock cap MUST use UHBR10+DSC, NEVER UHBR13.5/20!
+		d.dscPeakThroughput0 = 0x06u; // 600 MP/s per slice -> 2400 MHz @ 4 slices
+		const auto p240 = rdna4modeset::planMode(t4k240, d, 2500000u, 2500000u, true, true, 8u, 8u);
+		expect(p240.useUhbr && p240.useDsc && p240.targetLinkRate == kDpLinkRateUhbr10,
+		       "Gate 4: UHBR10-only sink never promotes to unadvertised UHBR13.5/20");
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		const auto hpoHw = rdna4modeset::makeHpoHw(mock.makeHw());
+		const auto tr13 = rdna4uhbr::trainUhbrLink(hpoHw, makeDpOut(), d, kDpLinkRateUhbr13_5, 4u, 0u, 1u);
+		const auto tr20 = rdna4uhbr::trainUhbrLink(hpoHw, makeDpOut(), d, kDpLinkRateUhbr20, 4u, 0u, 1u);
+		expect(tr13.status == rdna4uhbr::kTrainUnsupported && tr20.status == rdna4uhbr::kTrainUnsupported &&
+		       mock.writeLog.empty() && mock.dpcdWriteLog.empty(),
+		       "Gate 4: trainUhbrLink refuses unadvertised UHBR13.5/20 with zero HW/AUX writes");
+	}
+
+	// Case 5: 0x2215 == 0x05 (UHBR10 + UHBR13.5) -> UHBR20 strictly refused!
+	{
+		DpcdCaps d = makeUhbrDpcd(0x05u, true, 0x03u);
+		expect(validatedUhbrRatesMask(d) == 0x05u &&
+		       dpcdSupportsUhbrRate(d, kDpLinkRateUhbr10) &&
+		       dpcdSupportsUhbrRate(d, kDpLinkRateUhbr13_5) &&
+		       !dpcdSupportsUhbrRate(d, kDpLinkRateUhbr20),
+		       "Gate 5: 0x2215==0x05 admits UHBR10+UHBR13.5 and strictly refuses UHBR20");
+	}
+
+	// Case 6: LTTPR repeater without 128b/132b -> UHBR disabled; LTTPR with subset -> intersected!
+	{
+		DpcdCaps d = makeUhbrDpcd(0x07u, true, 0x03u);
+		d.lttprPresent = true;
+		d.lttprRev = 0x14u;
+		d.lttprRepeaterCount = 1u;
+		d.lttprMaxLaneCount = 4u;
+		d.lttprCodingCap = 0x00u; // repeater does NOT advertise 128b/132b!
+		d.lttprUhbrRates = 0x07u;
+		expect(validatedUhbrRatesMask(d) == 0u,
+		       "Gate 6a: LTTPR repeater without 128b/132b coding cap disables UHBR");
+
+		d.lttprCodingCap = 0x01u;
+		d.lttprUhbrRates = 0x01u; // repeater only supports UHBR10
+		expect(validatedUhbrRatesMask(d) == 0x01u &&
+		       dpcdSupportsUhbrRate(d, kDpLinkRateUhbr10) &&
+		       !dpcdSupportsUhbrRate(d, kDpLinkRateUhbr13_5) &&
+		       !dpcdSupportsUhbrRate(d, kDpLinkRateUhbr20),
+		       "Gate 6b: LTTPR repeater intersects sink UHBR rates down to UHBR10");
+	}
+
+	// Case 7: garnet-uhbr=0 kill-switch -> UHBR disabled; default absent -> ON!
+	{
+		expect(rdna4uhbr::boot_arg_enabled(false, 0u), "Gate 7: absent garnet-uhbr defaults ON");
+		expect(rdna4uhbr::boot_arg_enabled(true, 1u), "Gate 7: garnet-uhbr=1 enables UHBR");
+		expect(!rdna4uhbr::boot_arg_enabled(true, 0u), "Gate 7: garnet-uhbr=0 kill-switch disables UHBR");
+		const DpcdCaps d = makeUhbrDpcd(0x07u, true, 0x03u);
+		const auto pOff = rdna4modeset::planMode(t4k160, d, 1900000u, 1800000u, true, true, 10u, 10u,
+		                                         /*allowOdm=*/true, /*allowUhbr=*/false);
+		expect(!pOff.useUhbr && pOff.tier == rdna4modeset::LinkTier::Hbr3_Dsc12,
+		       "Gate 7: allowUhbr=false forces 8b/10b HBR3+DSC even on full UHBR20 sink");
+	}
+
+	// Case 8: Non-DP output (!out.isDp) refused by trainUhbrLink with zero writes!
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		auto hdmiOut = makeDpOut();
+		hdmiOut.isDp = false;
+		const auto tr = rdna4uhbr::trainUhbrLink(rdna4modeset::makeHpoHw(mock.makeHw()),
+		                                         hdmiOut, makeUhbrDpcd(), kDpLinkRateUhbr10, 4u, 0u, 1u);
+		expect(tr.status == rdna4uhbr::kTrainInvalid && mock.writeLog.empty() && mock.dpcdWriteLog.empty(),
+		       "Gate 8: non-DP output strictly refused by trainUhbrLink with zero writes");
+	}
+
+	// Case 9: ZERO HPO / 128b/132b register or DPCD writes during full applyMode() on a DP 1.4 sink!
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		DpcdCaps dp14 = makeUhbrDpcd(0xffu, /*extCap=*/false, 0x01u); // classic DP 1.4 sink + garbage 0x2215
+		const auto out = makeDpOut();
+		const auto r = rdna4modeset::applyMode(mock.makeHw(), out, dp14, t4k160, 1900000u, 1800000u);
+		expect(r.status == rdna4modeset::kOk && !r.uhbrActive && !r.rolledBack,
+		       "DP 1.4 sink applyMode 4K@160Hz succeeds purely on 8b/10b HBR3+DSC");
+		expect(!mock.wroteDpcd(0x0108u, 0x02u), "DP 1.4 sink: NEVER writes DPCD 0x0108=0x02 (128b/132b)");
+		expect(!mock.wroteDpcdAddr(0x0021u), "DP 1.4 sink: NEVER writes DPCD 0x0021 (MSTM_CTRL)");
+		expect(!mock.wroteAnyAbsRange(kSeg2 + rdna4uhbr::kSeg2DpStreamEnc0ClkCntl,
+		                              kSeg2 + rdna4uhbr::kSeg2DpDphySym320TpConfig + 3u * rdna4uhbr::kSeg2HpoStride),
+		       "DP 1.4 sink: ZERO writes to HPO / DP_SYM32_ENC / DP_DPHY_SYM32 / APG / VPG5..8");
+		expect(!mock.wroteAnyAbsRange(kSeg3 + rdna4uhbr::kSeg3HpoTopClkCntl,
+		                              kSeg3 + rdna4uhbr::kSeg3DpStreamMapper0 + 5u),
+		       "DP 1.4 sink: ZERO writes to HPO_TOP or DP_STREAM_MAPPER_CONTROL");
+		expect(!mock.wroteAnyAbsRange(kSeg1 + rdna4uhbr::kSeg1Symclk32SeCntl,
+		                              kSeg1 + rdna4uhbr::kSeg1DtbclkPCntl),
+		       "DP 1.4 sink: ZERO writes to SYMCLK32_SE/LE or DTBCLK_P_CNTL");
+		expect(mock.hpoPhyEnableCalls == 0u && mock.hpoPhyFfeCalls == 0u && mock.deniedWrites == 0u,
+		       "DP 1.4 sink: ZERO HPO DMUB calls and zero denied writes");
+	}
+}
+
+// 3. Complete 128b/132b Link Training state machine + SAT/ACT/VC_RATE X.Y math
+void test128b132bTrainingAndPayloadMath() {
+	using namespace rdna4aux;
+	using namespace rdna4uhbr;
+
+	// DPCD 0x2216 interval decoding
+	expect(dpcdAuxRdIntervalUs128b132b(0x00u) == 2000u, "0x2216=0x00 -> (0+1)*2ms = 2ms");
+	expect(dpcdAuxRdIntervalUs128b132b(0x03u) == 8000u, "0x2216=0x03 -> (3+1)*2ms = 8ms");
+	expect(dpcdAuxRdIntervalUs128b132b(0x80u) == 1000u, "0x2216=0x80 -> (0+1)*1ms = 1ms");
+	expect(dpcdAuxRdIntervalUs128b132b(0x84u) == 5000u, "0x2216=0x84 -> (4+1)*1ms = 5ms");
+
+	// VC_RATE X.Y & payload slot math (pure 64-bit, zero __uint128 division)
+	{
+		// 4K@160Hz (1408 MHz) * 10bpc (30bpp) = 42.24 Gbps on 4-lane UHBR13.5 (52.22 Gbps eff) -> ~52/63 slots
+		const auto t160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+		const uint64_t req160Kbps = requiredRgbKbps(t160.pixelClockHz, 10u);
+		const PayloadPlan p135 = computeUhbrPayloadSlots(req160Kbps, kDpLinkRateUhbr13_5, 4u);
+		expect(p135.valid && p135.slots >= 48u && p135.slots <= 63u &&
+		       p135.x >= 48u && p135.x <= p135.slots && p135.y < (1u << 25),
+		       "UHBR13.5 4K@160 10bpc payload slots and X.Y within valid 63-slot MTP bounds");
+
+		// 4K@240Hz (2124 MHz) * 10bpc (30bpp) = 63.72 Gbps on 4-lane UHBR20 (77.37 Gbps eff) -> ~53/63 slots
+		const PayloadPlan p20 = computeUhbrPayloadSlots(requiredRgbKbps(2124000000ULL, 10u), kDpLinkRateUhbr20, 4u);
+		expect(p20.valid && p20.slots >= 50u && p20.slots <= 63u,
+		       "UHBR20 4K@240 10bpc fits uncompressed in <=63 MTP slots");
+
+		// Oversubscribed mode (4K@240 10bpc on UHBR10) must fail cleanly
+		const PayloadPlan pBad = computeUhbrPayloadSlots(requiredRgbKbps(2124000000ULL, 10u), kDpLinkRateUhbr10, 4u);
+		expect(!pBad.valid, "Oversubscribed payload (>63 slots) cleanly rejected");
+
+		const uint32_t hblankSym = computeHblankMinSymbolWidth(t160, 10u, false, 0u, kDpLinkRateUhbr13_5, 4u);
+		expect(hblankSym > 0u && hblankSym < 0x3fffu, "HBLANK_MIN_SYMBOL_WIDTH computed in valid range");
+	}
+
+	// Full 128b/132b LT state machine (TPS1 -> 2x TPS2+FFE -> CDS -> exit+ACTIVE) + LTTPR non-transparent
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		mock.eqLoopsBeforePass = 2u; // require 2 FFE iterations before EQ align
+		mock.cdsPollsBeforePass = 2u;
+		mock.intraHopPollsRemaining = 2u;
+
+		auto dpcd = makeUhbrDpcd(0x07u, true, 0x03u);
+		dpcd.lttprPresent = true;
+		dpcd.lttprRev = 0x14u;
+		dpcd.lttprRepeaterCount = 2u;
+		dpcd.lttprMaxLaneCount = 4u;
+		dpcd.lttprCodingCap = 0x01u;
+		dpcd.lttprUhbrRates = 0x07u;
+
+		const auto out = makeDpOut();
+		const auto hw = mock.makeHw();
+		const auto hpoHw = rdna4modeset::makeHpoHw(hw);
+		const TrainResult tr = trainUhbrLink(hpoHw, out, dpcd, kDpLinkRateUhbr20, 4u, 0u, 1u);
+		expect(tr.status == kTrainOk && !tr.auxDead && tr.eqLoops == 2u,
+		       "128b/132b LT passes TPS1 -> 2x TPS2/FFE -> CDS -> exit+ACTIVE with LTTPR");
+		expect(mock.wroteDpcd(0xf0003u, 0xaau), "LTTPR non-transparent mode (0xF0003=0xAA) written");
+		expect(mock.wroteDpcd(0x0108u, 0x02u), "DPCD 0x0108=0x02 (128b/132b coding) written");
+		expect(mock.wroteDpcd(0x0100u, kDpLinkRateUhbr20), "DPCD 0x0100=0x02 (UHBR20) written");
+		expect(mock.wroteDpcd(0x0102u, 0x01u) && mock.wroteDpcd(0x0102u, 0x02u) &&
+		       mock.wroteDpcd(0x0102u, 0x07u) && mock.wroteDpcd(0x0102u, 0x00u),
+		       "DPCD 0x0102 transitioned cleanly through TPS1(1) -> TPS2(2) -> CDS(7) -> OFF(0)");
+		expect(mock.hpoPhyFfeCalls >= 2u && mock.lastFfePreset == 3u,
+		       "TX FFE preset loop updated DMUB action=3 to sink-requested preset 3");
+		expect((mock.regs[kSeg2 + kSeg2DpDphySym320Control + 1u * kSeg2HpoStride] & 0x33u) ==
+		       ((kDphyModeActive << 4) | 1u),
+		       "DP_DPHY_SYM32_CONTROL set to DPHY_RESET=0, DPHY_ENABLE=1, MODE=ACTIVE(2)");
+		expect(mock.dpcd[0x0205u] == 0x00u, "Polled DPCD 0x0205 INTRA_HOP_AUX_REPLY_INDICATION cleared");
+		expect(mock.deniedWrites == 0u, "128b/132b LT stays 100% inside DCN41 allowlist");
+
+		// Program SST MST-framed payload + SAT + ACT + VC_RATE + HBLANK
+		const auto t160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+		const PayloadPlan pp = computeUhbrPayloadSlots(requiredRgbKbps(t160.pixelClockHz, 10u), kDpLinkRateUhbr20, 4u);
+		const uint32_t hblankSym = computeHblankMinSymbolWidth(t160, 10u, false, 0u, kDpLinkRateUhbr20, 4u);
+		expect(programUhbrPayload(hpoHw, out, 0u, 1u, pp, hblankSym),
+		       "programUhbrPayload writes MSTM_CTRL, 0x2C0/0x1C0..0x1C2, SAT_VC0, SAT_UPDATE, ACT, VC_RATE");
+		expect(mock.wroteDpcd(0x0021u, 0x01u), "Mandatory SST MST framing DPCD 0x0021=1 written");
+		expect(mock.wroteDpcd(0x01c0u, 0x01u) && mock.dpcd[0x01c1u] == 1u && mock.dpcd[0x01c2u] == pp.slots,
+		       "DPCD payload table 0x01C0..0x01C2 allocated VCID=1 start=1 slots=pp.slots");
+		expect(((mock.regs[kSeg2 + kSeg2DpDphySym320SatVc0 + 1u * kSeg2HpoStride] >> 8) & 0x7fu) == pp.slots,
+		       "DP_DPHY_SYM32_SAT_VC0 programmed with exact slot count");
+		expect(mock.deniedWrites == 0u, "programUhbrPayload stays 100% inside DCN41 allowlist");
+	}
+
+	// LT_FAILED immediate abort
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		mock.injectLtFailed = true;
+		const TrainResult tr = trainUhbrLink(rdna4modeset::makeHpoHw(mock.makeHw()),
+		                                     makeDpOut(), makeUhbrDpcd(), kDpLinkRateUhbr20, 4u, 0u, 1u);
+		expect(tr.status == kTrainLtFailed, "DP_LANE_ALIGN LT_FAILED_128B_132B aborts immediately");
+	}
+}
+
+// 4. End-to-end DIO<->HPO modeset, dynamic fallback ladder, fast-abort, DegradedLinkCap, and atomic rollback!
+void testModesetUhbrFallbackLadderAndRollback() {
+	using namespace rdna4aux;
+	using namespace rdna4modeset;
+	const auto out = makeDpOut();
+	const auto dpcd = makeUhbrDpcd(0x07u, true, 0x03u);
+	const auto t4k60  = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u, 352000u, 1420000000ULL);
+	const auto t4k160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+
+	// 4a. Happy path: DIO 4K@60 -> HPO UHBR13.5 uncompressed 4K@160 (prefers uncompressed UHBR over DSC!) -> back to DIO 4K@60
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		const auto hw = mock.makeHw();
+		const ApplyResult rUp = applyMode(hw, out, dpcd, t4k160, 1900000u, 1800000u,
+		                                  true, true, false, 10u, 10u);
+		expect(rUp.status == rdna4modeset::kOk && !rUp.rolledBack && rUp.uhbrActive &&
+		       rUp.tierUsed == LinkTier::Uhbr13_5 && rUp.trainedLinkRate == kDpLinkRateUhbr13_5 &&
+		       rUp.dscBppX16 == 0u && rUp.fallbackSteps == 0u,
+		       "4K@160 10bpc on UHBR sink selects uncompressed UHBR13.5 over DSC");
+		expect(((mock.regs[kSeg2 + rdna4uhbr::kSeg2Otg0Control] >> 20) & 3u) == rdna4uhbr::kOtgOutMuxHpoDp,
+		       "OTG_OUT_MUX switched cleanly to HPO DP (2)");
+		expect(mock.dpcd[0x0108u] == 0x02u && mock.dpcd[0x0100u] == kDpLinkRateUhbr13_5,
+		       "DPCD 0x0108=0x02 and 0x0100=UHBR13.5 active");
+		expect(mock.deniedWrites == 0u, "DIO->HPO modeset zero denied writes");
+
+		// Transition HPO -> DIO back to 4K@60Hz (fits HBR2 8b/10b)
+		auto hpoOut = out;
+		hpoOut.isHpo = true;
+		hpoOut.outMux = rdna4uhbr::kOtgOutMuxHpoDp;
+		hpoOut.hpoStreamEnc = 0u;
+		hpoOut.hpoLinkEnc = 1u;
+		auto dpcdLive = dpcd;
+		dpcdLive.curLinkBwSet = kDpLinkRateUhbr13_5;
+		const ApplyResult rDn = applyMode(hw, hpoOut, dpcdLive, t4k60, 1900000u, 1800000u,
+		                                  true, true, false, 10u, 10u);
+		expect(rDn.status == rdna4modeset::kOk && !rDn.rolledBack && !rDn.uhbrActive,
+		       "HPO->DIO transition back to 4K@60Hz succeeds cleanly");
+		expect(((mock.regs[kSeg2 + rdna4uhbr::kSeg2Otg0Control] >> 20) & 3u) == rdna4uhbr::kOtgOutMuxDio,
+		       "OTG_OUT_MUX restored to DIO (0) on HPO->DIO transition");
+		expect(mock.dpcd[0x0108u] == 0x01u, "DPCD 0x0108 reset to 0x01 (8b/10b) on HPO->DIO");
+		expect(mock.deniedWrites == 0u, "HPO->DIO transition zero denied writes");
+	}
+
+	// 4b. Dynamic fallback cascade: UHBR13.5 + UHBR10 fail LT -> resets 0x0108=0x01, tears down HPO, succeeds on HBR3+DSC!
+	//     DegradedLinkCap remembers failure so next modeset starts directly on HBR3+DSC, and reset() restores UHBR on replug.
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		mock.failUhbrAll = true;
+		DegradedLinkCap cap {};
+		const ApplyResult rFb = applyMode(mock.makeHw(), out, dpcd, t4k160, 1900000u, 1800000u,
+		                                  true, true, false, 10u, 10u, -1, nullptr, true, &cap);
+		expect(rFb.status == rdna4modeset::kOk && !rFb.rolledBack && !rFb.uhbrActive &&
+		       rFb.trainedLinkRate == 0x1eu && rFb.dscBppX16 != 0u && rFb.fallbackSteps >= 2u,
+		       "UHBR LT failure automatically cascades down to HBR3+DSC on DIO");
+		expect(mock.dpcd[0x0108u] == 0x01u && mock.dpcd[0x0100u] == 0x1eu && mock.dpcd[0x0160u] == 0x01u,
+		       "UHBR->8b/10b fallback resets DPCD 0x0108=0x01 and trains HBR3+DSC");
+		expect(((mock.regs[kSeg2 + rdna4uhbr::kSeg2Otg0Control] >> 20) & 3u) == rdna4uhbr::kOtgOutMuxDio,
+		       "UHBR->8b/10b fallback tears down HPO back to DIO OTG_OUT_MUX=0");
+		expect(cap.active && !cap.allows(true, kDpLinkRateUhbr10) && cap.allows(false, 0x1eu),
+		       "DegradedLinkCap records UHBR failure ceiling while keeping HBR3 allowed");
+
+		// Next modeset with same DegradedLinkCap skips UHBR immediately (0 HPO calls, 0 fallback steps!)
+		const uint32_t prevHpoCalls = mock.hpoPhyEnableCalls;
+		auto dpcdAfter = dpcd;
+		dpcdAfter.curLinkBwSet = 0x1eu;
+		const ApplyResult rNext = applyMode(mock.makeHw(), out, dpcdAfter, t4k160, 1900000u, 1800000u,
+		                                    true, true, false, 10u, 10u, -1, nullptr, true, &cap);
+		expect(rNext.status == rdna4modeset::kOk && !rNext.uhbrActive && rNext.fallbackSteps == 0u &&
+		       mock.hpoPhyEnableCalls == prevHpoCalls,
+		       "Subsequent modeset honors DegradedLinkCap with zero UHBR thrashing");
+
+		// Replug clears DegradedLinkCap -> UHBR is re-enabled!
+		cap.reset();
+		expect(!cap.active && cap.allows(true, kDpLinkRateUhbr20),
+		       "DegradedLinkCap::reset() on HPD replug restores full UHBR eligibility");
+	}
+
+	// 4c. Dead AUX fast-abort: stops immediately well within monotonic budget (never stalls!)
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		mock.deadAux = true;
+		const uint64_t t0 = mock.nowUs;
+		const ApplyResult rDead = applyMode(mock.makeHw(), out, dpcd, t4k160, 1900000u, 1800000u,
+		                                    true, true, false, 10u, 10u);
+		const uint64_t elapsedUs = mock.nowUs - t0;
+		expect(rDead.status == kLinkTrainFailed && rDead.failedStage != nullptr &&
+		       strcmp(rDead.failedStage, "uhbr-aux-dead") == 0,
+		       "Dead AUX triggers immediate uhbr-aux-dead fast-abort");
+		expect(mock.hpoPhyEnableCalls == 1u && mock.phyEnableCalls <= 3u && elapsedUs < 1000000ULL,
+		       "Dead AUX never walks remaining ladder rungs and completes well under 1s");
+	}
+
+	// 4d. Total failure across all rungs (UHBR + HBR3 + HBR2) atomically restores pre-modeset HBR2 4K@60Hz!
+	{
+		MockUhbrDcn mock;
+		mock.initLiveDio4k60();
+		const uint32_t origHTot = mock.regs[kSeg2 + kSeg2Otg0HTotal];
+		const uint32_t origDtoP = mock.regs[kSeg1 + kSeg1DpDto0Phase];
+		mock.failUhbrAll = true;
+		mock.fail8bAll = true;
+		mock.fail8bMaxPhyEnables = 6u; // fail HBR3+DSC (3) and HBR2+DSC (3), allow rollback retrain (#7)
+		const ApplyResult rTot = applyMode(mock.makeHw(), out, dpcd, t4k160, 1900000u, 1800000u,
+		                                   true, true, false, 10u, 10u);
+		expect(rTot.status == kLinkTrainFailed && rTot.rolledBack,
+		       "Total ladder exhaustion triggers atomic rollback");
+		expect(mock.regs[kSeg2 + kSeg2Otg0HTotal] == origHTot &&
+		       mock.regs[kSeg1 + kSeg1DpDto0Phase] == origDtoP &&
+		       mock.dpcd[0x0108u] == 0x01u && mock.dpcd[0x0100u] == 0x14u &&
+		       mock.dpcd[0x0160u] == 0x00u && mock.deniedWrites == 0u,
+		       "Atomic rollback restores exact pre-modeset HBR2 4K@60Hz OTG/DTO/DPCD state");
+	}
+}
+
+// 5. UEFI-booted HPO DP detection in detectOutputForOtg()
+void testUefiHpoDetectOutputForOtg() {
+	MockUhbrDcn mock;
+	mock.initLiveDio4k60();
+	// Configure OTG0 with OTG_OUT_MUX=2 -> HPO SE 2 -> HPO LE 1 -> PHY 3 (AUX3/HPD3)
+	mock.regs[kSeg2 + rdna4uhbr::kSeg2Otg0Control] = (rdna4uhbr::kOtgOutMuxHpoDp << 20) | 1u;
+	mock.regs[kSeg2 + rdna4uhbr::kSeg2DpStreamEnc0InputMux + 2u * rdna4uhbr::kSeg2HpoStride] = 0u; // OTG0
+	mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0Control + 2u * rdna4uhbr::kSeg2HpoStride] = 1u;
+	mock.regs[kSeg3 + rdna4uhbr::kSeg3DpStreamMapper0 + 2u] = 1u; // SE2 -> LE1
+	mock.regs[kSeg2 + rdna4uhbr::kSeg2DpDphySym320Control + 1u * rdna4uhbr::kSeg2HpoStride] = 7u;
+	mock.regs[kSeg1 + rdna4uhbr::kSeg1Symclk32LeCntl] = (3u << 4) | (1u << 7); // LE1 -> PHY3, EN=1
+	mock.regs[kSeg2 + rdna4aux::kHpdStatus0 + 3u * rdna4aux::kHpdStride] = 0x12u;
+	mock.regs[kSeg2 + rdna4aux::kAuxBase0 + 3u * rdna4aux::kAuxStride + rdna4aux::kAuxRegControl] = 1u | (3u << 20);
+
+	const auto hw = mock.makeHw();
+	const auto det = rdna4aux::detectOutputForOtg(hw.auxIo, 0u);
+	expect(det.found && det.isDp && det.isHpo && det.outMux == 2u &&
+	       det.otg == 0u && det.hpoStreamEnc == 2u && det.hpoLinkEnc == 1u &&
+	       det.link == 3u && det.hpd == 3u && det.aux == 3u && det.auxValid,
+	       "detectOutputForOtg detects UEFI-booted HPO DP (OTG0 -> SE2 -> LE1 -> PHY3/AUX3/HPD3)");
+}
+
+// 6. HPO HDR10, DSC PPS, VRR, Audio, and DMUB UHBR transmitter control wire layout
+void testHpoPacketsAudioVrrAndDmub() {
+	using namespace rdna4modeset;
+	using namespace rdna4uhbr;
+
+	MockUhbrDcn mock;
+	mock.initLiveDio4k60();
+	const auto hpoOut = makeDpOut(0u, 0u, 1u, /*isHpo=*/true, /*se=*/0u, /*le=*/1u);
+	const auto hw = mock.makeHw();
+	const uint32_t hoff = hpoOut.hpoStreamEnc * kSeg2HpoStride;
+
+	// HPO HDR10 enter & exit
+	auto dpcdHdr = makeUhbrDpcd(0x07u, true, 0x03u);
+	dpcdHdr.dprxFeature = 0x08u; // DPCD 0x2210 bit 3: VSC SDP colorimetry supported
+	HdrMeta meta {};
+	meta.eotf = kHdrEotfPq;
+	meta.metadataType = 0u;
+	meta.maxLuminance = 1000u;
+	expect(enterHdr10Signaling(hw, hpoOut, dpcdHdr, 10u, meta), "HPO enterHdr10Signaling succeeds");
+	expect((mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + hoff] & 1u) != 0u &&
+	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + 3u + hoff] & 1u) != 0u &&
+	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0VidMsa0 + 7u + hoff] & (0x40u << 24)) != 0u,
+	       "HPO HDR10 enables GSP0+GSP3 and sets VID_MSA7 MISC1[6]");
+	expect(exitHdr10Signaling(hw, hpoOut, 1000u), "HPO exitHdr10Signaling succeeds");
+	expect((mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + hoff] & 1u) == 0u &&
+	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + 3u + hoff] & 1u) == 0u &&
+	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0VidMsa0 + 7u + hoff] & (0x40u << 24)) == 0u,
+	       "HPO HDR10 exit disables GSP0+GSP3 and clears VID_MSA7 MISC1[6]");
+
+	// HPO DSC PPS (VPG5 slots 11..14 + VBID + DSCC) & HPO stream pixel format
+	DscParams dsc {};
+	expect(computeDscParams(3840u, 2160u, 4u, 108u, 13u, &dsc, true, 2u, 10u, 12u * 16u),
+	       "computeDscParams valid for HPO DSC PPS test");
+	expect(configureDscHardware(hw, hpoOut, true, &dsc), "HPO configureDscHardware(enable) succeeds");
+	const auto t160Msa = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+	expect(programHpoStreamMsa(makeHpoHw(hw), hpoOut.hpoStreamEnc, t160Msa, 10u, /*useDsc=*/true),
+	       "HPO programHpoStreamMsa(useDsc=true) succeeds");
+	expect((mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + 11u + hoff] & 1u) != 0u &&
+	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0PixFmt + hoff] & 1u) != 0u &&
+	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0VidVbid + hoff] & 0xffff0000u) != 0u &&
+	       mock.dpcd[0x0160u] == 1u,
+	       "HPO DSC enables VPG5 GSP11, PIXEL_FORMAT compressed, VBID line number, and DPCD 0x0160=1");
+	expect(configureDscHardware(hw, hpoOut, false, nullptr), "HPO configureDscHardware(disable) succeeds");
+	expect(programHpoStreamMsa(makeHpoHw(hw), hpoOut.hpoStreamEnc, t160Msa, 10u, /*useDsc=*/false),
+	       "HPO programHpoStreamMsa(useDsc=false) succeeds");
+	expect((mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + 11u + hoff] & 1u) == 0u &&
+	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0PixFmt + hoff] & 1u) == 0u &&
+	       mock.dpcd[0x0160u] == 0u,
+	       "HPO DSC disable clears GSP11, PIXEL_FORMAT compressed, and DPCD 0x0160=0");
+
+	// HPO VRR (VPG5 GSP2 FreeSync + GSP5 Adaptive-Sync SDP)
+	rdna4vrr::VrrCaps vcaps {};
+	vcaps.valid = true;
+	vcaps.supported = true;
+	vcaps.vMinHz = 48u;
+	vcaps.vMaxHz = 160u;
+	vcaps.hasAmdVsdb = true;
+	vcaps.dpAdaptiveSyncCapable = true;
+	vcaps.dpAdaptiveSyncSdpSupported = true;
+	const auto t160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+	const auto bounds = rdna4vrr::computeVrrTimingBounds(t160, vcaps);
+	const auto vr = rdna4vrr::configureVrrHardware(hw, hpoOut, vcaps, bounds);
+	expect(vr.ok && vr.sdpUploaded && vr.otgProgrammed && vr.dpcdMsaIgnored,
+	       "HPO configureVrrHardware succeeds with VPG5 GSP2+GSP5");
+	expect((mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + 2u + hoff] & 1u) != 0u &&
+	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + 5u + hoff] & 1u) != 0u,
+	       "HPO VRR enables DP_SYM32_ENC_SDP_GSP_CONTROL2 and CONTROL5");
+	expect(rdna4vrr::disableVrrHardware(hw, hpoOut, bounds.nominalVTotal), "HPO disableVrrHardware succeeds");
+	expect((mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + 2u + hoff] & 1u) == 0u &&
+	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpGsp0 + 5u + hoff] & 1u) == 0u,
+	       "HPO VRR disable clears GSP2 and GSP5");
+
+	// HPO Audio (APG0 + DP_STREAM_ENC_AUDIO_CONTROL + DP_SYM32_ENC_SDP_AUDIO_CONTROL0)
+	rdna4audio::EdidAudioCaps acaps {};
+	acaps.valid = true;
+	acaps.audioSupported = true;
+	acaps.basicAudio = true;
+	acaps.maxChannels = 2u;
+	acaps.lpcmRateMask = rdna4audio::kRateBit48k;
+	acaps.lpcmBitMask = 0x07u;
+	acaps.sadCount = 1u;
+	acaps.sads[0].format = rdna4audio::kFormatLpcm;
+	acaps.sads[0].maxChannels = 2u;
+	acaps.sads[0].rateMask = rdna4audio::kRateBit48k;
+	acaps.sads[0].byte2 = 0x07u;
+	rdna4audio::AudioConfig acfg {};
+	acfg.endpoint = 1u;
+	acfg.sampleRateHz = 48000u;
+	acfg.channels = 2u;
+	acfg.bitsPerSample = 24u;
+	const auto ar = rdna4audio::configureDisplayAudio(mock.makeAudioHw(), hpoOut, acaps,
+	                                                  1408000000ULL, rdna4aux::kDpLinkRateUhbr13_5, &acfg);
+	expect(ar.ok && ar.azaliaProgrammed && ar.afmtProgrammed && ar.transportProgrammed,
+	       "HPO configureDisplayAudio succeeds via APG0 + DP_STREAM_ENC_AUDIO_CONTROL + SDP_AUDIO_CONTROL0");
+	expect((mock.regs[kSeg2 + kSeg2DpStreamEnc0AudioCntl + hoff] & 7u) == 1u &&
+	       (mock.regs[kSeg2 + kSeg2Apg0Control2 + hoff] & 1u) != 0u &&
+	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpAudio0 + hoff] & 0x05u) == 0x05u,
+	       "HPO audio binds endpoint=1, enables APG0, and enables SDP audio + infoframe");
+	expect(rdna4audio::disableDisplayAudio(mock.makeAudioHw(), hpoOut, 1u), "HPO disableDisplayAudio succeeds");
+	expect((mock.regs[kSeg2 + kSeg2Apg0Control2 + hoff] & 1u) == 0u &&
+	       (mock.regs[kSeg2 + kSeg2DpSym32Enc0SdpAudio0 + hoff] & 0x0fu) == 0u,
+	       "HPO disableDisplayAudio disables APG0 and SDP audio");
+	expect(mock.deniedWrites == 0u, "All HPO HDR10/DSC/VRR/Audio writes stay strictly inside DCN41 allowlist");
+
+	// C DMUB UHBR builder wire-layout verification
+	dcn41_dmub_cmd cmd {};
+	dcn41_dmub_build_transmitter_control_uhbr(&cmd, /*phyid=*/2u, /*action=*/1u, /*mode_laneset=*/5u,
+	                                          /*lanenum=*/4u, /*symclk_10khz=*/200000u, /*hpdsel=*/3u,
+	                                          /*connobj_id=*/0x13u, /*hpo_instance=*/1u,
+	                                          /*txffe_lane_sel=*/0x0fu, /*skip_ssc=*/false);
+	const uint32_t symLe = static_cast<uint32_t>(cmd.payload[4]) |
+	                       (static_cast<uint32_t>(cmd.payload[5]) << 8) |
+	                       (static_cast<uint32_t>(cmd.payload[6]) << 16) |
+	                       (static_cast<uint32_t>(cmd.payload[7]) << 24);
+	expect((cmd.header & 0xffu) == DCN41_DMUB_CMD_VBIOS &&
+	       ((cmd.header >> 8) & 0xffu) == DCN41_DMUB_VBIOS_DIG1_TRANSMITTER_CONTROL &&
+	       cmd.payload[0] == 2u && cmd.payload[1] == 1u &&
+	       cmd.payload[2] == 5u && cmd.payload[3] == 4u &&
+	       symLe == 200000u && cmd.payload[8] == 3u &&
+	       cmd.payload[10] == 0x13u && cmd.payload[11] == 1u && cmd.payload[12] == 0x0fu,
+	       "dcn41_dmub_build_transmitter_control_uhbr packs exact UHBR20 DMUB wire fields");
+}
+
+}  // namespace
+
+int main() {
+	testAllowlistCoverage();
+	testFailClosedUhbrGatingAndZeroNonUhbrWrites();
+	test128b132bTrainingAndPayloadMath();
+	testModesetUhbrFallbackLadderAndRollback();
+	testUefiHpoDetectOutputForOtg();
+	testHpoPacketsAudioVrrAndDmub();
+	printf("dcn41_uhbr_test: %d checks, %d failed\n", gChecks, gFail);
+	return gFail ? 1 : 0;
+}

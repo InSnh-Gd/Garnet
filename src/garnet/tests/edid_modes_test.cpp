@@ -428,6 +428,203 @@ int main() {
 		expect(has120, "synthesized 3840x2160@120Hz admitted when 0xFD H-rate is saturated 0xFF");
 	}
 
+	// 11. DisplayID 2.0 Type X (0x2A) CVT-RB1/RB2/RB3 formula timings, Type VIII (0x23) DMT,
+	// Type IX (0x24) formula, rev >= 3 & unknown sub-block tolerance, options mono+stereo (0x40),
+	// 0xFD d[8]==0xFF maxH saturation with d[7]!=0xFF, >600 MHz CVT-RB2 synthesis, and no-0xFD synthesis.
+	{
+		uint8_t edid[256] {};
+		make_base_edid(edid, 1u);
+		write_dtd(edid + 54, 533250u, 3840u, 160u, 48u, 32u, 2160u, 62u, 3u, 5u, true, false);
+		// 0xFD with d[7]=30 (minH != 0xFF), d[8]=0xFF (maxH saturated), d[9]=60 (legacy 600 MHz cap).
+		uint8_t *fd = edid + 72;
+		fd[0] = 0; fd[1] = 0; fd[2] = 0; fd[3] = 0xFD; fd[4] = 0x00;
+		fd[5] = 48; fd[6] = 240; fd[7] = 30; fd[8] = 0xFF; fd[9] = 60; fd[10] = 0x0A;
+		fix_checksum(edid);
+
+		uint8_t *did = edid + 128;
+		did[0] = 0x70;
+		did[1] = 0x21; // DisplayID 2.1 (>= 0x20)
+		// Sub-blocks:
+		//  (a) Unknown vendor block (tag 0x7F, len 4) -> must skip cleanly without aborting!
+		//  (b) Type X (0x2A) rev=1 (7-byte descriptors): 3840x2160@144Hz CVT-RB2 (alg=1) + 2560x1440@240Hz RB2
+		//  (c) Type IX (0x24) rev=0 (6-byte descriptors): 3840x2160@120Hz RB2 (alg=1)
+		//  (d) Type VIII (0x23) rev=0 (1-byte DMT code): 0x52 (1920x1080@60)
+		//  (e) Type VII (0x22) rev=4 (>2, tolerated!) with 2 entries:
+		//      entry 0: options=0x40 (mono+stereo progressive) -> 3840x2160@240Hz MUST BE ACCEPTED
+		//      entry 1: options=0x20 (stereo-only) -> 3840x2160@200Hz MUST BE REJECTED
+		size_t pos = 5u;
+		// (a) Unknown block
+		did[pos++] = 0x7Fu; did[pos++] = 0x00u; did[pos++] = 4u;
+		did[pos++] = 0x11u; did[pos++] = 0x22u; did[pos++] = 0x33u; did[pos++] = 0x44u;
+		// (b) Type X (0x2A), rev=1 -> 7B entries (2 entries = 14B)
+		did[pos++] = 0x2Au; did[pos++] = 0x01u; did[pos++] = 14u;
+		// Entry 0: 3840x2160@144Hz CVT-RB2 (alg=1 -> opt=0x01)
+		did[pos++] = 0x01u;
+		did[pos++] = static_cast<uint8_t>((3840u - 1u) & 0xFFu);
+		did[pos++] = static_cast<uint8_t>((3840u - 1u) >> 8);
+		did[pos++] = static_cast<uint8_t>((2160u - 1u) & 0xFFu);
+		did[pos++] = static_cast<uint8_t>((2160u - 1u) >> 8);
+		did[pos++] = 144u - 1u;
+		did[pos++] = 0u; // extra byte for rev=1
+		// Entry 1: 2560x1440@240Hz CVT-RB2 (alg=1)
+		did[pos++] = 0x01u;
+		did[pos++] = static_cast<uint8_t>((2560u - 1u) & 0xFFu);
+		did[pos++] = static_cast<uint8_t>((2560u - 1u) >> 8);
+		did[pos++] = static_cast<uint8_t>((1440u - 1u) & 0xFFu);
+		did[pos++] = static_cast<uint8_t>((1440u - 1u) >> 8);
+		did[pos++] = 240u - 1u;
+		did[pos++] = 0u;
+		// (c) Type IX (0x24), rev=0 -> 6B entry: 3840x2160@120Hz CVT-RB2
+		did[pos++] = 0x24u; did[pos++] = 0x00u; did[pos++] = 6u;
+		did[pos++] = 0x01u;
+		did[pos++] = static_cast<uint8_t>((3840u - 1u) & 0xFFu);
+		did[pos++] = static_cast<uint8_t>((3840u - 1u) >> 8);
+		did[pos++] = static_cast<uint8_t>((2160u - 1u) & 0xFFu);
+		did[pos++] = static_cast<uint8_t>((2160u - 1u) >> 8);
+		did[pos++] = 120u - 1u;
+		// (d) Type VIII (0x23), rev=0 (1B DMT code): 0x52 = 1920x1080@60
+		did[pos++] = 0x23u; did[pos++] = 0x00u; did[pos++] = 1u;
+		did[pos++] = 0x52u;
+		// (e) Type VII (0x22), rev=4 (>2, tolerated), 2 x 20B entries
+		did[pos++] = 0x22u; did[pos++] = 0x04u; did[pos++] = 40u;
+		auto writeDid2Type7 = [&](uint8_t *e, uint64_t pclkHz, uint8_t opts, uint16_t ha, uint16_t hb,
+		                          uint16_t hso, uint16_t hsw, uint16_t va, uint16_t vb, uint16_t vso, uint16_t vsw) {
+			const uint32_t pc = static_cast<uint32_t>(pclkHz / 1000ULL) - 1u;
+			e[0] = static_cast<uint8_t>(pc); e[1] = static_cast<uint8_t>(pc >> 8); e[2] = static_cast<uint8_t>(pc >> 16);
+			e[3] = opts;
+			e[4] = static_cast<uint8_t>(ha - 1u); e[5] = static_cast<uint8_t>((ha - 1u) >> 8);
+			e[6] = static_cast<uint8_t>(hb - 1u); e[7] = static_cast<uint8_t>((hb - 1u) >> 8);
+			e[8] = static_cast<uint8_t>(hso - 1u); e[9] = static_cast<uint8_t>(((hso - 1u) >> 8) | 0x80u);
+			e[10] = static_cast<uint8_t>(hsw - 1u); e[11] = static_cast<uint8_t>((hsw - 1u) >> 8);
+			e[12] = static_cast<uint8_t>(va - 1u); e[13] = static_cast<uint8_t>((va - 1u) >> 8);
+			e[14] = static_cast<uint8_t>(vb - 1u); e[15] = static_cast<uint8_t>((vb - 1u) >> 8);
+			e[16] = static_cast<uint8_t>(vso - 1u); e[17] = static_cast<uint8_t>((vso - 1u) >> 8);
+			e[18] = static_cast<uint8_t>(vsw - 1u); e[19] = static_cast<uint8_t>((vsw - 1u) >> 8);
+		};
+		// Entry 0: 3840x2160@240Hz, options=0x40 (mono+stereo progressive) -> accepted!
+		writeDid2Type7(did + pos, 2124000000ULL, 0x40u, 3840u, 80u, 8u, 32u, 2160u, 98u, 12u, 8u);
+		pos += 20u;
+		// Entry 1: 3840x2160@200Hz, options=0x20 (stereo-only) -> rejected!
+		writeDid2Type7(did + pos, 1770000000ULL, 0x20u, 3840u, 80u, 8u, 32u, 2160u, 98u, 12u, 8u);
+		pos += 20u;
+
+		did[2] = static_cast<uint8_t>(pos - 5u);
+		did[3] = 0x03u;
+		did[4] = 0x00u;
+		uint32_t didSum = 0u;
+		for (size_t i = 1u; i < pos; ++i) didSum += did[i];
+		did[pos] = static_cast<uint8_t>((256u - (didSum & 0xFFu)) & 0xFFu);
+		fix_checksum(did);
+
+		rdna4edidmodes::ModeList ml {};
+		(void)rdna4edidmodes::build(edid, sizeof(edid), 3840u, 2160u, 15360u, ml,
+		                            2500000000ULL, /*sameSizeOnly=*/false, /*synthesizeRefreshSteps=*/true);
+		expect(ml.limits.valid && ml.limits.maxHHz == 0u,
+		       "0xFD d[7]=30 + d[8]=0xFF treated as saturated maxHHz==0");
+		bool has4k144 = false, has4k120 = false, has4k240 = false, has4k200 = false;
+		bool has1440p240 = false, has1080p60 = false, has4k165Synth = false;
+		for (size_t i = 0u; i < ml.count; ++i) {
+			const auto &tm = ml.modes[i].timing;
+			const uint32_t hz = (tm.refreshMilliHz() + 500u) / 1000u;
+			if (tm.width == 3840u && tm.height == 2160u && hz == 144u) has4k144 = true;
+			if (tm.width == 3840u && tm.height == 2160u && hz == 120u) has4k120 = true;
+			if (tm.width == 3840u && tm.height == 2160u && hz == 240u &&
+			    tm.source == rdna4edidmodes::SourceDisplayId) has4k240 = true;
+			if (tm.width == 3840u && tm.height == 2160u && hz == 200u &&
+			    tm.source == rdna4edidmodes::SourceDisplayId) has4k200 = true;
+			if (tm.width == 2560u && tm.height == 1440u && hz == 240u) has1440p240 = true;
+			if (tm.width == 1920u && tm.height == 1080u && hz == 60u) has1080p60 = true;
+			if (tm.width == 3840u && tm.height == 2160u && hz == 165u) has4k165Synth = true;
+		}
+		expect(has4k144, "DisplayID 2.0 Type X (0x2A) rev=1 3840x2160@144Hz CVT-RB2 decoded after unknown block");
+		expect(has1440p240, "DisplayID 2.0 Type X (0x2A) 2560x1440@240Hz CVT-RB2 decoded");
+		expect(has4k120, "DisplayID 2.0 Type IX (0x24) 3840x2160@120Hz CVT-RB2 decoded");
+		expect(has1080p60, "DisplayID 2.0 Type VIII (0x23) DMT 0x52 1920x1080@60Hz decoded");
+		expect(has4k240, "DisplayID 2.0 Type VII rev=4 mono+stereo (0x40) 3840x2160@240Hz accepted");
+		expect(!has4k200, "DisplayID 2.0 Type VII stereo-only (0x20) 3840x2160@200Hz rejected");
+		expect(has4k165Synth, "CVT-RB2 >600 MHz synthesis (4K@165Hz) not clamped by legacy 600 MHz 0xFD");
+
+		// Also verify CVT-RB2 synthesis works even when Base Block 0 omits 0xFD entirely!
+		std::memset(edid + 72, 0, 18);
+		edid[72 + 3] = 0x10u; // dummy descriptor instead of 0xFD
+		fix_checksum(edid);
+		rdna4edidmodes::ModeList mlNoFd {};
+		(void)rdna4edidmodes::build(edid, sizeof(edid), 3840u, 2160u, 15360u, mlNoFd,
+		                            2500000000ULL, /*sameSizeOnly=*/true, /*synthesizeRefreshSteps=*/true);
+		bool hasNoFd165 = false;
+		for (size_t i = 0u; i < mlNoFd.count; ++i) {
+			const uint32_t hz = (mlNoFd.modes[i].timing.refreshMilliHz() + 500u) / 1000u;
+			if (mlNoFd.modes[i].timing.width == 3840u && hz == 165u) hasNoFd165 = true;
+		}
+		expect(!mlNoFd.limits.valid && hasNoFd165,
+		       "CVT-RB2 synthesis emits intermediate >60Hz steps even when Base Block 0 omits 0xFD");
+	}
+
+	// 12. DisplayID 1.x Types II (0x04), III (0x05), V (0x11), VI (0x13) + HF-EEODB (0x78) 6-block EDID + CTA VIC 118.
+	{
+		uint8_t edid[768] {}; // 6 blocks (base + 5 extensions via HF-EEODB)
+		make_base_edid(edid, 1u); // legacy ext count = 1, overridden to 5 by HF-EEODB in block 1!
+		write_dtd(edid + 54, 533250u, 3840u, 160u, 48u, 32u, 2160u, 62u, 3u, 5u, true, false);
+		fix_checksum(edid);
+
+		// Block 1: CTA-861 with HF-EEODB (ext tag 0x78 -> 5 extension blocks) + VIC 118 (4K@120)
+		uint8_t *b1 = edid + 128;
+		b1[0] = 0x02; b1[1] = 0x03; b1[2] = 10u; b1[3] = 0x00;
+		b1[4] = (7u << 5) | 2u; b1[5] = 0x78u; b1[6] = 5u; // HF-EEODB: 5 extension blocks (6 total)
+		b1[7] = (2u << 5) | 2u; b1[8] = 118u; b1[9] = 63u; // CTA VIC 118 (4K@120), VIC 63 (1080p@120)
+		fix_checksum(b1);
+
+		// Blocks 2..4: valid empty CTA blocks
+		for (size_t blk = 2u; blk <= 4u; ++blk) {
+			uint8_t *b = edid + blk * 128u;
+			b[0] = 0x02; b[1] = 0x03; b[2] = 4u; b[3] = 0x00;
+			fix_checksum(b);
+		}
+		// Block 5 (6th block, index 5 — only reachable with MaxBlocks >= 6 & HF-EEODB!):
+		// DisplayID 1.3 with Type III (0x05) 3840x2160@120Hz RB2 + Type V (0x11) 2560x1440@144Hz RB2.
+		uint8_t *b5 = edid + 5u * 128u;
+		b5[0] = 0x70; b5[1] = 0x13;
+		size_t p = 5u;
+		// Type III (0x05): 3 bytes: opt (alg=2 RB2 -> bits[6:4]=2 -> 0x20, aspect=4 16:9 -> 0x04), (hActive/8)-1, vFreq-1 (bits[6:0])
+		b5[p++] = 0x05u; b5[p++] = 0x00u; b5[p++] = 3u;
+		b5[p++] = 0x24u; // RB2 (2<<4) | 16:9 (4)
+		b5[p++] = static_cast<uint8_t>((1920u / 8u) - 1u); // 1920x1080
+		b5[p++] = 100u - 1u; // 100 Hz (bit 7 = 0 progressive)
+		// Type V (0x11): 7 bytes: opt=0 (progressive RB2), ha-1(2B), va-1(2B), vFreq-1(1B), reserved
+		b5[p++] = 0x11u; b5[p++] = 0x00u; b5[p++] = 7u;
+		b5[p++] = 0x00u;
+		b5[p++] = static_cast<uint8_t>((2560u - 1u) & 0xFFu); b5[p++] = static_cast<uint8_t>((2560u - 1u) >> 8);
+		b5[p++] = static_cast<uint8_t>((1440u - 1u) & 0xFFu); b5[p++] = static_cast<uint8_t>((1440u - 1u) >> 8);
+		b5[p++] = 165u - 1u;
+		b5[p++] = 0x00u;
+		b5[2] = static_cast<uint8_t>(p - 5u);
+		b5[3] = 0x03u;
+		b5[4] = 0x00u;
+		uint32_t s5 = 0u;
+		for (size_t i = 1u; i < p; ++i) s5 += b5[i];
+		b5[p] = static_cast<uint8_t>((256u - (s5 & 0xFFu)) & 0xFFu);
+		fix_checksum(b5);
+
+		expect(rdna4edidmodes::readExtensions(edid, sizeof(edid)) == 6u,
+		       "HF-EEODB (0x78) raises readExtensions block count to 6");
+		rdna4edidmodes::ModeList ml {};
+		(void)rdna4edidmodes::build(edid, sizeof(edid), 3840u, 2160u, 15360u, ml,
+		                            2500000000ULL, /*sameSizeOnly=*/false, /*synthesizeRefreshSteps=*/false);
+		bool hasVic118 = false, hasVic63 = false, hasType3 = false, hasType5 = false;
+		for (size_t i = 0u; i < ml.count; ++i) {
+			const auto &tm = ml.modes[i].timing;
+			const uint32_t hz = (tm.refreshMilliHz() + 500u) / 1000u;
+			if (tm.width == 3840u && tm.height == 2160u && hz == 120u) hasVic118 = true;
+			if (tm.width == 1920u && tm.height == 1080u && hz == 120u) hasVic63 = true;
+			if (tm.width == 1920u && tm.height == 1080u && hz == 100u) hasType3 = true;
+			if (tm.width == 2560u && tm.height == 1440u && hz == 165u) hasType5 = true;
+		}
+		expect(hasVic118, "CTA-861-H VIC 118 (3840x2160@120Hz) parsed");
+		expect(hasVic63, "CTA-861-H VIC 63 (1920x1080@120Hz) parsed");
+		expect(hasType3, "DisplayID 1.x Type III (0x05) 1920x1080@100Hz in HF-EEODB block 5 parsed");
+		expect(hasType5, "DisplayID 1.x Type V (0x11) 2560x1440@165Hz in HF-EEODB block 5 parsed");
+	}
+
 	std::printf("edid_modes_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

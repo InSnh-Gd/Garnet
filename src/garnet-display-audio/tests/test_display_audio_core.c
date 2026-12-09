@@ -736,6 +736,58 @@ static void test_ddcci_vcp_framing_and_reply_decode(void) {
 	g_tests_passed++;
 }
 
+static void test_fb_audio_state_classification_and_modeset_recheck(void) {
+	alloc_trap_begin();
+
+	assert(garnet_audio_classify_fb_state("active (DP DIG1 EP0 48000Hz 2ch N=0x8000 eld=32B)") ==
+	       GARNET_AUDIO_FB_STATE_READY);
+	assert(garnet_audio_classify_fb_state("active (HDMI DIG2 EP1 48000Hz 8ch N=6144 CTS=148500 eld=48B)") ==
+	       GARNET_AUDIO_FB_STATE_READY);
+	assert(garnet_audio_classify_fb_state("ready (EP0 DIG1 sads=2 ch=2)") ==
+	       GARNET_AUDIO_FB_STATE_READY);
+	assert(garnet_audio_classify_fb_state("inactive (modeset)") ==
+	       GARNET_AUDIO_FB_STATE_TRANSIENT_MODESET);
+
+	assert(garnet_audio_classify_fb_state("inactive (hpd-unplug)") ==
+	       GARNET_AUDIO_FB_STATE_INACTIVE);
+	assert(garnet_audio_classify_fb_state("inactive (dpms-off)") ==
+	       GARNET_AUDIO_FB_STATE_INACTIVE);
+	assert(garnet_audio_classify_fb_state("inactive (s3-sleep)") ==
+	       GARNET_AUDIO_FB_STATE_INACTIVE);
+	assert(garnet_audio_classify_fb_state("inactive (stop)") ==
+	       GARNET_AUDIO_FB_STATE_INACTIVE);
+	assert(garnet_audio_classify_fb_state("off (garnet-audio=0)") ==
+	       GARNET_AUDIO_FB_STATE_INACTIVE);
+	assert(garnet_audio_classify_fb_state("unsupported (no EDID audio)") ==
+	       GARNET_AUDIO_FB_STATE_INACTIVE);
+	assert(garnet_audio_classify_fb_state(NULL) == GARNET_AUDIO_FB_STATE_INACTIVE);
+	assert(garnet_audio_classify_fb_state("") == GARNET_AUDIO_FB_STATE_INACTIVE);
+
+	/* Bounded modeset re-check retries recover when modeset finishes and cap cleanly if stuck. */
+	struct garnet_audio_modeset_recheck recheck;
+	memset(&recheck, 0, sizeof(recheck));
+	uint32_t delay_ms = 0u;
+
+	for (uint32_t i = 0u; i < (uint32_t)GARNET_AUDIO_MODESET_RETRY_MAX; ++i) {
+		assert(garnet_audio_modeset_recheck_next(&recheck, true, &delay_ms));
+		assert(delay_ms == (uint32_t)GARNET_AUDIO_MODESET_RETRY_MS);
+		assert(recheck.pending && recheck.retries_used == i + 1u);
+	}
+	assert(!garnet_audio_modeset_recheck_next(&recheck, true, &delay_ms));
+	assert(delay_ms == 0u && !recheck.pending);
+
+	/* Property-change notification or transition to active resets the retry budget. */
+	garnet_audio_modeset_recheck_reset(&recheck);
+	assert(recheck.retries_used == 0u && !recheck.pending);
+	assert(garnet_audio_modeset_recheck_next(&recheck, true, &delay_ms));
+	assert(recheck.retries_used == 1u && delay_ms == (uint32_t)GARNET_AUDIO_MODESET_RETRY_MS);
+	assert(!garnet_audio_modeset_recheck_next(&recheck, false, &delay_ms));
+	assert(recheck.retries_used == 0u && !recheck.pending && delay_ms == 0u);
+
+	assert(alloc_trap_end() == 0u);
+	g_tests_passed++;
+}
+
 int main(void) {
 	test_scalar_db_vcp_roundtrip();
 	test_vcp_8d_mute_and_volume_up_unmute();
@@ -747,6 +799,7 @@ int main(void) {
 	test_zero_alloc_invariants();
 	test_format_change_utf8_truncation_and_gpu_filter();
 	test_eld_monitor_name_fallback();
+	test_fb_audio_state_classification_and_modeset_recheck();
 	test_ddcci_vcp_framing_and_reply_decode();
 
 	printf("garnet-display-audio: %d/%d test suites passed\n", g_tests_passed, g_tests_passed);

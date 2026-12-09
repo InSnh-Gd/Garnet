@@ -803,6 +803,31 @@ void testShutdownLink() {
 	}
 }
 
+void testSlowBootRecoveryAndSecondaryAudioFb() {
+	// Late GarnetDriver publication wakes HDAU from dormant state after initial timeout.
+	assert(rdna4hda::hdau_can_accept_driver_publish(/*bindStarted=*/false, /*dormant=*/false, /*pending=*/false, /*bound=*/false, /*stopping=*/false));
+	assert(rdna4hda::hdau_can_accept_driver_publish(/*bindStarted=*/true, /*dormant=*/true, /*pending=*/false, /*bound=*/false, /*stopping=*/false));
+	assert(!rdna4hda::hdau_can_accept_driver_publish(/*bindStarted=*/true, /*dormant=*/false, /*pending=*/false, /*bound=*/false, /*stopping=*/false));
+	assert(!rdna4hda::hdau_can_accept_driver_publish(/*bindStarted=*/true, /*dormant=*/true, /*pending=*/true, /*bound=*/false, /*stopping=*/false));
+	assert(!rdna4hda::hdau_can_accept_driver_publish(/*bindStarted=*/true, /*dormant=*/true, /*pending=*/false, /*bound=*/true, /*stopping=*/false));
+	assert(!rdna4hda::hdau_can_accept_driver_publish(/*bindStarted=*/true, /*dormant=*/true, /*pending=*/false, /*bound=*/false, /*stopping=*/true));
+
+	// Audio framebuffer selection falls back to secondary GarnetFramebuffer / GarnetDisplayNub
+	// when primary display has no audio sink.
+	assert(rdna4hda::hdau_select_audio_fb(/*priExists=*/true, /*priHasAudio=*/true, /*secFb=*/true, /*secNub=*/true)
+	       == rdna4hda::AudioFbChoice::Primary);
+	assert(rdna4hda::hdau_select_audio_fb(/*priExists=*/true, /*priHasAudio=*/false, /*secFb=*/true, /*secNub=*/true)
+	       == rdna4hda::AudioFbChoice::SecondaryFb);
+	assert(rdna4hda::hdau_select_audio_fb(/*priExists=*/true, /*priHasAudio=*/false, /*secFb=*/false, /*secNub=*/true)
+	       == rdna4hda::AudioFbChoice::SecondaryNub);
+	assert(rdna4hda::hdau_select_audio_fb(/*priExists=*/true, /*priHasAudio=*/false, /*secFb=*/false, /*secNub=*/false)
+	       == rdna4hda::AudioFbChoice::Primary);
+	assert(rdna4hda::hdau_select_audio_fb(/*priExists=*/false, /*priHasAudio=*/false, /*secFb=*/false, /*secNub=*/true)
+	       == rdna4hda::AudioFbChoice::SecondaryNub);
+	assert(rdna4hda::hdau_select_audio_fb(/*priExists=*/false, /*priHasAudio=*/false, /*secFb=*/false, /*secNub=*/false)
+	       == rdna4hda::AudioFbChoice::None);
+}
+
 } // namespace
 
 int main() {
@@ -818,6 +843,7 @@ int main() {
 	testBadLayoutsAndStatus();
 	testAmdPinInitAndRouteVerbOrdering();
 	testShutdownLink();
+	testSlowBootRecoveryAndSecondaryAudioFb();
 	printf("hda_controller_test: PASS\n");
 	return 0;
 }

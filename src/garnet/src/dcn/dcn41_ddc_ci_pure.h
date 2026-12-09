@@ -68,6 +68,10 @@ constexpr uint32_t kPostWakeSettleMs = 500u;
 constexpr uint32_t kSaveDebounceMs = 2000u;
 constexpr uint32_t kDdcCiI2cSpeedKhz = 50u;
 constexpr uint32_t kStandardI2cSpeedKhz = 100u;
+constexpr uint32_t kProbeRetryMax = 5u;
+constexpr uint32_t kProbeRetryBackoffMs[kProbeRetryMax] = {
+    500u, 1000u, 2000u, 4000u, 4000u
+};
 
 // DP AUX command nibbles (DisplayPort 1.4/2.1).
 constexpr uint8_t kAuxI2cWriteStop = 0x00u;
@@ -127,6 +131,12 @@ enum class XferStatus : uint32_t {
     kVcpUnsupported,
     kBreakerOpen,
 };
+
+constexpr bool is_transient_probe_status(XferStatus st) {
+    return st == XferStatus::kPreempted ||
+           st == XferStatus::kBusy ||
+           st == XferStatus::kNotReady;
+}
 
 enum ParamId : uint8_t {
     kParamBrightness = 0,
@@ -436,6 +446,8 @@ struct DisplayDdcState {
     VcpChannelState ch[kParamCount] {};
     NakBreaker breaker {};
     bool probeCompleted = false;
+    uint32_t probeRetryCount = 0u;
+    uint64_t lastProbeAttemptMs = 0u;
     bool hdr10Active = false;
     bool hdrBrightnessLocked = false;
     bool muteViaVcp8D = false;
@@ -450,6 +462,8 @@ struct DisplayDdcState {
         for (uint32_t i = 0u; i < kParamCount; ++i) ch[i] = VcpChannelState {};
         breaker.reset();
         probeCompleted = false;
+        probeRetryCount = 0u;
+        lastProbeAttemptMs = 0u;
         hdrBrightnessLocked = false;
         muteViaVcp8D = false;
         muteFallbackToVol62 = false;
@@ -460,9 +474,60 @@ struct DisplayDdcState {
         lastSaveSentMs = 0u;
     }
 
+    void reset_probe_retries() {
+        probeRetryCount = 0u;
+        lastProbeAttemptMs = 0u;
+    }
+
     void on_hpd_reconnect_or_wake() {
         breaker.reset();
+        probeRetryCount = 0u;
+        lastProbeAttemptMs = 0u;
         hdrBrightnessLocked = false;
+    }
+
+    // Record the outcome of one hardware VCP probe pass. Returns true with a
+    // bounded backoff delay when the caller should schedule another probe pass.
+    bool record_probe_outcome(bool verified, bool transientPreempt, uint64_t nowMs,
+                              uint32_t *outRetryDelayMs) {
+        if (outRetryDelayMs) *outRetryDelayMs = 0u;
+        lastProbeAttemptMs = nowMs;
+        if (verified) {
+            probeCompleted = true;
+            probeRetryCount = 0u;
+            return false;
+        }
+        if (probeRetryCount < kProbeRetryMax) {
+            uint32_t delayMs = kProbeRetryBackoffMs[probeRetryCount];
+            if (breaker.tripped && breaker.nextRetryMs > nowMs) {
+                const uint64_t waitBreaker = breaker.nextRetryMs - nowMs;
+                if (waitBreaker > delayMs) {
+                    delayMs = (waitBreaker > kBreakerBackoffMs[0])
+                                  ? kBreakerBackoffMs[0]
+                                  : static_cast<uint32_t>(waitBreaker);
+                }
+            }
+            ++probeRetryCount;
+            probeCompleted = false;
+            if (outRetryDelayMs) *outRetryDelayMs = delayMs;
+            return true;
+        }
+        probeCompleted = !transientPreempt;
+        return false;
+    }
+
+    bool should_probe_on_update(uint64_t nowMs) const {
+        if (!breaker.allows_io(nowMs)) return false;
+        if (!has_any_verified_param()) {
+            return (lastProbeAttemptMs == 0u) ||
+                   (nowMs >= lastProbeAttemptMs + kReadCacheThrottleMs);
+        }
+        for (uint32_t i = 0u; i < kParamCount; ++i) {
+            if (should_refresh_read_cache(static_cast<ParamId>(i), nowMs)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void set_hdr10_active(bool active) {

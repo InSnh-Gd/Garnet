@@ -166,6 +166,35 @@ static inline void gm_cmd_sched_event_segments_end(gm_cmd_sched_t *s) {
     if (s) atomic_fetch_sub_explicit(&s->event_segments_in_flight, 1u, memory_order_acq_rel);
 }
 
+typedef enum {
+    GM_EVSEG_SUBMIT_SYNC_WAIT  = 0, /* Submit + vkWaitForFences (host listener/action follows) */
+    GM_EVSEG_SUBMIT_GPU_CHAIN  = 1, /* Submit via timeline semaphore; more GPU segments follow */
+    GM_EVSEG_SUBMIT_ASYNC_TAIL = 2, /* Final GPU segment: timeline submit, release order, async retire */
+} gm_event_seg_submit_mode_t;
+
+/* Chooses how an event-segmented CB submits a GPU segment so plain GPU-only MTLEvent
+ * chains and terminal segments never stall CPU threads on per-segment vkWaitForFences
+ * or block subsequent waitUntilScheduled callers behind GPU execution. */
+static inline gm_event_seg_submit_mode_t gm_event_seg_plan_submit(
+    bool timeline_capable,
+    bool has_queue_timeline,
+    bool has_vk_cmd,
+    bool is_host_only,
+    bool has_later_active_work,
+    bool has_shared_signal,
+    bool has_mid_ios_writeback,
+    bool has_mid_ios_publish,
+    bool can_gpu_chain_plain_signals) {
+    if (is_host_only || !has_vk_cmd) return GM_EVSEG_SUBMIT_SYNC_WAIT;
+    if (!timeline_capable || !has_queue_timeline) return GM_EVSEG_SUBMIT_SYNC_WAIT;
+    if (!has_later_active_work) return GM_EVSEG_SUBMIT_ASYNC_TAIL;
+    if (!has_shared_signal && !has_mid_ios_writeback && !has_mid_ios_publish &&
+        can_gpu_chain_plain_signals) {
+        return GM_EVSEG_SUBMIT_GPU_CHAIN;
+    }
+    return GM_EVSEG_SUBMIT_SYNC_WAIT;
+}
+
 /* IOSurface write registration: sets schedule_after_publish = true for BOTH linear & copy-back. */
 void gm_cb_note_iosurface_write(gm_cb_state_t *cb, bool is_linear);
 

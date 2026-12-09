@@ -334,7 +334,7 @@ struct KernelEnv {
             gD.vblLastPeriodNs  = periodNs;
             gD.vblLastDelayNs   = delayNs;
         }
-        if (n <= 3u || (r == rdna4disp::kVblWrote && (n & 0x3ffu) == 0u)) {
+        if (n <= 3u || (r == rdna4disp::kVblWrote && (n & 0x1ffffu) == 0u)) {
             DLOG("vbl stamps: %s #%llu t=%llu next=%llu period=%llu ns",
                  rdna4disp::vbl_name(r), (unsigned long long)n,
                  (unsigned long long)p.t, (unsigned long long)p.next,
@@ -355,10 +355,9 @@ struct KernelEnv {
         }
         uint32_t otg = 0u;
         if (GarnetDisplayNub::timingForIndex(dispIdx, &otg, nullptr)) {
-            const uint32_t fmt = rdna4dcn::planeFormatForOtg(otg);
-            if (fmt != 0u) return fmt;
+            return rdna4dcn::planeFormatForOtg(otg);
         }
-        return rdna4disp::kPlaneFmtARGB8888;
+        return 0u;
     }
     void note_scan_owned_submit() { __atomic_add_fetch(&gD.submitScanSkipped, 1ull, __ATOMIC_RELAXED); }
 

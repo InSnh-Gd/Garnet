@@ -6,11 +6,21 @@
  */
 #include "gm_desc_buffer.h"
 
+static pthread_once_t g_db_env_once = PTHREAD_ONCE_INIT;
+static bool           g_db_env_killed_cached = false;
+
+static void gm_db_init_env_once(void) {
+    const char *v = getenv("GARNET_DESC_BUFFER");
+    g_db_env_killed_cached = (v && strcmp(v, "0") == 0);
+}
+
 static bool gm_db_env_killed(const gm_vk_device_t *vkd) {
-    const char *v = (vkd && vkd->plat.getenv_fn)
-                        ? vkd->plat.getenv_fn(vkd->plat.ctx, "GARNET_DESC_BUFFER")
-                        : getenv("GARNET_DESC_BUFFER");
-    return v && strcmp(v, "0") == 0;
+    if (vkd && vkd->plat.getenv_fn) {
+        const char *v = vkd->plat.getenv_fn(vkd->plat.ctx, "GARNET_DESC_BUFFER");
+        return v && strcmp(v, "0") == 0;
+    }
+    pthread_once(&g_db_env_once, gm_db_init_env_once);
+    return g_db_env_killed_cached;
 }
 
 static VkDeviceSize gm_db_align_up(VkDeviceSize v, VkDeviceSize align) {

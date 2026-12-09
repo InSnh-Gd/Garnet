@@ -26,9 +26,15 @@ GARNET_INTERNAL_EXTERN void gm_v4_desc_buf_layout_forget(VkDescriptorSetLayout d
 
 static _Atomic uint64_t rdna4_icb_pso_seq;
 
-static BOOL rdna4_render_pso_cache_disabled(void) {
+static pthread_once_t g_noRenderPsoCacheOnce = PTHREAD_ONCE_INIT;
+static BOOL           g_noRenderPsoCache = NO;
+static void rdna4_init_render_pso_cache_env(void) {
     const char *env = garnet_getenv("GARNET_NO_RENDER_PSO_CACHE");
-    return (env && env[0] == '1' && env[1] == '\0') ? YES : NO;
+    g_noRenderPsoCache = (env && env[0] == '1' && env[1] == '\0') ? YES : NO;
+}
+static BOOL rdna4_render_pso_cache_disabled(void) {
+    pthread_once(&g_noRenderPsoCacheOnce, rdna4_init_render_pso_cache_env);
+    return g_noRenderPsoCache;
 }
 
 static void gm_rpso_cf_retain_cb(void *p) {

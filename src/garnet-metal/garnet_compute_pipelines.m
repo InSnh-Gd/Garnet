@@ -82,9 +82,15 @@ typedef struct {
 }
 @end
 
-static BOOL rdna4_comp_pso_cache_disabled(void) {
+static pthread_once_t g_noCompPsoCacheOnce = PTHREAD_ONCE_INIT;
+static BOOL           g_noCompPsoCache = NO;
+static void rdna4_init_comp_pso_cache_env(void) {
     const char *env = getenv("GARNET_NO_COMP_PSO_CACHE");
-    return (env && env[0] == '1' && env[1] == '\0') ? YES : NO;
+    g_noCompPsoCache = (env && env[0] == '1' && env[1] == '\0') ? YES : NO;
+}
+static BOOL rdna4_comp_pso_cache_disabled(void) {
+    pthread_once(&g_noCompPsoCacheOnce, rdna4_init_comp_pso_cache_env);
+    return g_noCompPsoCache;
 }
 
 static BOOL rdna4_comp_pso_label_key(NSString *label, char out[128], uint8_t *hasLabel) {

@@ -27,6 +27,8 @@ enum {
 	GARNET_AUDIO_NAK_BREAKER_LIMIT = 3u,
 	GARNET_AUDIO_NAK_BACKOFF_BASE_MS = 5000u,
 	GARNET_AUDIO_NAK_BACKOFF_MAX_MS = 120000u,
+	GARNET_AUDIO_MODESET_RETRY_MS = 250u,
+	GARNET_AUDIO_MODESET_RETRY_MAX = 16u,
 
 	/* Deterministic CoreAudio AudioObjectID stride per active display slot. */
 	GARNET_AUDIO_OBJ_BASE = 0x100u,
@@ -68,6 +70,17 @@ enum garnet_audio_obj_kind {
 	GARNET_AUDIO_OBJ_STREAM = 2u,
 	GARNET_AUDIO_OBJ_VOLUME = 3u,
 	GARNET_AUDIO_OBJ_MUTE = 4u,
+};
+
+enum garnet_audio_fb_state {
+	GARNET_AUDIO_FB_STATE_INACTIVE = 0u,
+	GARNET_AUDIO_FB_STATE_READY = 1u,
+	GARNET_AUDIO_FB_STATE_TRANSIENT_MODESET = 2u,
+};
+
+struct garnet_audio_modeset_recheck {
+	uint32_t retries_used;
+	bool pending;
 };
 
 struct garnet_audio_policy {
@@ -174,6 +187,10 @@ bool garnet_audio_parse_boot_args_disabled(const char *boot_args);
 bool garnet_audio_parse_env_opt_out(const char *env_val);
 bool garnet_audio_is_garnet_framebuffer_class(const char *class_name);
 bool garnet_audio_is_rdna4_pci_ids(uint32_t vendor_id, uint32_t device_id);
+enum garnet_audio_fb_state garnet_audio_classify_fb_state(const char *state_str);
+void garnet_audio_modeset_recheck_reset(struct garnet_audio_modeset_recheck *state);
+bool garnet_audio_modeset_recheck_next(struct garnet_audio_modeset_recheck *state,
+                                       bool saw_transient_modeset, uint32_t *out_delay_ms);
 
 void garnet_audio_ddcci_encode_get_vcp(uint8_t vcp_code, uint8_t out[5]);
 void garnet_audio_ddcci_encode_set_vcp(uint8_t vcp_code, uint16_t value, uint8_t out[7]);

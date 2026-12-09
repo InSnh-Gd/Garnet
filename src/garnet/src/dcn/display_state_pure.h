@@ -473,7 +473,9 @@ inline uint32_t validate_primary(const Snapshot &s, const PrimaryView &p) {
         p.consoleRowBytes != s.consoleRowBytes ||
         p.consoleDepth != s.consoleDepth)
         return kPrimaryMismatch;
-    if (p.displayIndex != 0 || p.head != 0 || p.otg != 0) return kPrimaryMismatch;
+    // Primary console display is always displayIndex 0 on a valid physical OTG 0..3
+    // with head matching its active OTG pipe.
+    if (p.displayIndex != 0 || p.otg >= 4u || p.head != p.otg) return kPrimaryMismatch;
     // The primary identity carries the mode the console actually scans out.
     // A smaller mode is not a harmless subset: identity consumers compare the
     // mode against the console range, so only exact equality is usable.

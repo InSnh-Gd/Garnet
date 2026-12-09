@@ -18,6 +18,9 @@
 #define GM_SCAN_FOURCC_L10R 0x6C313072u /* 'l10r' ARGB2101010LEPacked */
 
 #define GM_SCAN_MAX_TRANSIENT_ACQUIRE 60u
+#ifndef GM_SCAN_SLOT_TRANSIENT_BUSY
+#define GM_SCAN_SLOT_TRANSIENT_BUSY (-2)
+#endif
 
 typedef enum {
     GM_SCANOUT_UNBOUND = 0,
@@ -194,6 +197,36 @@ static inline int gm_scanout_pick_reusable_or_retry_slot(const struct rdna4n_sca
     idx = gm_scanout_pick_reusable_slot(st, kslots, effective_busy, num_slots, rr_cursor);
     if (idx >= 0 && out_reclaimed_retry) *out_reclaimed_retry = true;
     return idx;
+}
+
+/* Releases locally held scanout slots whose older commit for the same sid has been
+ * superseded by newer_serial, incrementing slot_retry_gen so the waking hold task
+ * exits without touching slot_busy. Returns the number of slots reclaimed. */
+static inline uint32_t gm_scanout_reclaim_superseded_hold_slots(
+    bool slot_busy[RDNA4N_SCAN_MAX_SLOTS],
+    bool slot_hold[RDNA4N_SCAN_MAX_SLOTS],
+    uint32_t slot_hold_sid[RDNA4N_SCAN_MAX_SLOTS],
+    uint64_t slot_hold_serial[RDNA4N_SCAN_MAX_SLOTS],
+    uint64_t slot_retry_gen[RDNA4N_SCAN_MAX_SLOTS],
+    uint32_t num_slots,
+    uint32_t sid,
+    uint64_t newer_serial) {
+    if (!slot_busy || !slot_hold || !slot_hold_sid || !slot_hold_serial || !slot_retry_gen ||
+        sid == 0u || newer_serial == 0ull || num_slots == 0u || num_slots > RDNA4N_SCAN_MAX_SLOTS) {
+        return 0u;
+    }
+    uint32_t reclaimed = 0u;
+    for (uint32_t i = 0u; i < num_slots; ++i) {
+        if (slot_hold[i] && slot_hold_sid[i] == sid && slot_hold_serial[i] < newer_serial) {
+            slot_hold[i] = false;
+            slot_hold_sid[i] = 0u;
+            slot_hold_serial[i] = 0ull;
+            slot_retry_gen[i]++;
+            slot_busy[i] = false;
+            reclaimed++;
+        }
+    }
+    return reclaimed;
 }
 
 /* Rate-limits kernel scanStatus mode-change probes on secondary 'BGRA' commits while

@@ -66,26 +66,27 @@ struct Route {
 
 inline bool route_valid(const Route &r) {
     return r.inst < 3u &&
-           ((r.inst == 0u && !r.nub && r.index == 0u && r.otg == 0u && r.ddcLine == kDdcNone) ||
-            (r.nub && r.index != 0u && r.ddcLine != kDdcNone && r.w != 0u && r.h != 0u));
+           ((r.inst == 0u && !r.nub && r.index == 0u && r.otg < 4u && r.ddcLine == kDdcNone) ||
+            (r.nub && r.index != 0u && r.otg < 4u && r.ddcLine != kDdcNone && r.w != 0u && r.h != 0u));
 }
 
 // A caller-built Route is not trusted either: every published field must still
 // be the shared geometry table's row for that instance/index.
 inline bool route_matches_geom(const Route &r) {
     if (!route_valid(r)) return false;
-    if (!r.nub) return r.inst == 0u && r.index == 0u && r.otg == 0u && r.ddcLine == kDdcNone;
+    if (!r.nub) return r.inst == 0u && r.index == 0u && r.otg < 4u && r.ddcLine == kDdcNone;
     GarnetDispGeom g;
     return garnetdisp_geom_for_index(r.index, &g) && g.inst == r.inst && g.otg == r.otg &&
            g.ddcLine == r.ddcLine && g.w == r.w && g.h == r.h;
 }
 
-inline bool route_for_inst(uint32_t inst, Route *out) {
+inline bool route_for_inst(uint32_t inst, Route *out, uint32_t primaryOtg = 0u) {
     if (!out) return false;
     Route r {};
     switch (inst) {
     case 0u:
-        r = Route { 0u, 0u, 0u, kDdcNone, 0u, 0u, false };
+        if (primaryOtg >= 4u) return false;
+        r = Route { 0u, 0u, primaryOtg, kDdcNone, 0u, 0u, false };
         break;
     case GARNET_DISP_INST_MONA:
         r = Route { GARNET_DISP_INST_MONA, GARNET_DISPA_INDEX, GARNET_DISPA_OTG,

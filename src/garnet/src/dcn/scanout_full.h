@@ -101,6 +101,7 @@ typedef struct {
     uint32_t fc63_why;
     uint32_t fc89_state;
     uint32_t fc89_mode;
+    uint32_t expected_primary_otg;
 } rdna4_sf_ctx;
 
 typedef struct {
@@ -169,7 +170,7 @@ static inline const char *rdna4_sf_reason_name(uint32_t code) {
         case RDNA4_SF_OK:             return "captured";
         case RDNA4_SF_R_NO_CONTEXT:   return "bringup context unavailable";
         case RDNA4_SF_R_NO_DCN:       return "read-only DCN handle unready or read failed";
-        case RDNA4_SF_R_OTG:          return "active pipe is not OTG0";
+        case RDNA4_SF_R_OTG:          return "active pipe does not match primary OTG";
         case RDNA4_SF_R_TEST_PATTERN: return "diagnostic flip pattern active";
         case RDNA4_SF_R_FLIP_BUSY:    return "flip lock contended";
         case RDNA4_SF_R_FLIP_PENDING: return "flip in flight or primary/earliest mismatch";
@@ -227,7 +228,8 @@ static inline uint32_t rdna4_sf_decide(const rdna4_sf_dcn *hw, const rdna4_sf_ct
     if (!hw->dcn_ok) {
         return RDNA4_SF_R_NO_DCN;
     }
-    if (hw->lit_otg != 0u) {
+    if (hw->lit_otg >= 4u || state->expected_primary_otg >= 4u ||
+        hw->lit_otg != state->expected_primary_otg) {
         return RDNA4_SF_R_OTG;
     }
     if (state->fm_test_held) {

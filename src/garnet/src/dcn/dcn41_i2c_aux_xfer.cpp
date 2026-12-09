@@ -252,7 +252,17 @@ void ddc_transport_shutdown() {
 
 void ddc_aux_set_modeset_active(uint8_t auxInst, bool active) {
     if (auxInst >= rdna4ddc::kMaxAuxInsts) return;
-    __atomic_store_n(&gAuxModesetActive[auxInst], active ? 1u : 0u, __ATOMIC_RELEASE);
+    if (active) {
+        __atomic_fetch_add(&gAuxModesetActive[auxInst], 1u, __ATOMIC_ACQ_REL);
+        return;
+    }
+    uint32_t cur = __atomic_load_n(&gAuxModesetActive[auxInst], __ATOMIC_ACQUIRE);
+    while (cur > 0u) {
+        if (__atomic_compare_exchange_n(&gAuxModesetActive[auxInst], &cur, cur - 1u,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+    }
 }
 
 void ddc_aux_set_dpms_blanked(uint8_t auxInst, bool blanked) {

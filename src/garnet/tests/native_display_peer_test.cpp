@@ -600,11 +600,23 @@ static void primary_checks() {
              validate_primary(s, bad), kPrimaryMismatch);
     bad = make_primary_view(s);
     bad.head = 1;
-    expect_u("primary: non-OTG0 head refused",
+    expect_u("primary: mismatched head != otg refused",
              validate_primary(s, bad), kPrimaryMismatch);
     bad = make_primary_view(s);
     bad.otg = 1;
-    expect_u("primary: non-OTG0 OTG refused",
+    expect_u("primary: mismatched otg != head refused",
+             validate_primary(s, bad), kPrimaryMismatch);
+    for (uint32_t otg = 1u; otg < 4u; ++otg) {
+        PrimaryView alt = make_primary_view(s);
+        alt.head = otg;
+        alt.otg = otg;
+        expect_u("primary: non-0 UEFI GOP OTG1..3 with head==otg accepted",
+                 validate_primary(s, alt), kOk);
+    }
+    bad = make_primary_view(s);
+    bad.head = 4u;
+    bad.otg = 4u;
+    expect_u("primary: out-of-range OTG4 refused",
              validate_primary(s, bad), kPrimaryMismatch);
     bad = make_primary_view(s);
     bad.modeRowBytes = static_cast<uint32_t>(kRowBytes + 4);

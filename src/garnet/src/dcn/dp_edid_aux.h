@@ -1,6 +1,6 @@
-// dp_edid_aux.h — DCN 4.1 active-output detector, spec-compliant DP AUX
-// I2C-over-AUX E-DDC reader (blocks 0..3 with 0x30 segment pointer), and DPCD
-// capability reader (DP 1.4 / DSC 1.2a / DP 2.1 UHBR).
+// dp_edid_aux.h — DCN 4.1 active-output detector (DIO + HPO DP), spec-compliant
+// DP AUX I2C-over-AUX E-DDC reader (blocks 0..7 with 0x30 segment pointer & HF-EEODB),
+// and DPCD capability reader (DP 1.4 / DSC 1.2a / DP 2.0-2.1 UHBR / LTTPR).
 #pragma once
 
 #include <stddef.h>
@@ -34,12 +34,32 @@ constexpr uint32_t kAuxStride          = 0x001cu;
 constexpr uint32_t kHpdStatus0         = 0x175au; // stride 0x8
 constexpr uint32_t kHpdStride          = 0x0008u;
 
+// DCN 4.1 HPO DP (128b/132b) detection registers (verified against DCN 4.1.0 register map).
+constexpr uint32_t kSeg1Symclk32LeCntl       = 0x0066u; // DMU seg 1
+constexpr uint32_t kSeg3DpStreamMapper0      = 0x0e56u; // DMU seg 3 (+ se 0..5)
+constexpr uint32_t kHpoStride                = 0x00d4u; // DMU seg 2 HPO inst 0..3
+constexpr uint32_t kHpoStreamEnc0InputMux    = 0x3624u; // seg 2 + inst * 0xd4
+constexpr uint32_t kHpoSym32Enc0Control      = 0x365du; // seg 2 + inst * 0xd4
+constexpr uint32_t kHpoSym32Enc0VidStreamCtl = 0x3685u; // seg 2 + inst * 0xd4
+constexpr uint32_t kHpoDphySym320Control     = 0x36b4u; // seg 2 + inst * 0xd4
+constexpr uint32_t kHpoDphySym320SatVc0      = 0x36bfu; // seg 2 + inst * 0xd4 (+ vc 0..3)
+constexpr uint32_t kRdpcstx0ClockCntl        = 0x2931u; // seg 2 + phy * 0xd8
+constexpr uint32_t kRdpcstxStride            = 0x00d8u;
+
 constexpr uint32_t kAuxRegControl = 0u;
 constexpr uint32_t kAuxRegSwCntl  = 1u;
 constexpr uint32_t kAuxRegArb     = 2u;
 constexpr uint32_t kAuxRegIntAck  = 3u;
 constexpr uint32_t kAuxRegSwStat  = 4u;
 constexpr uint32_t kAuxRegSwData  = 6u;
+
+// DP 2.0/2.1 UHBR DPCD link rate codes (0x0100) and capability bits (0x2215 / 0xF0007).
+constexpr uint8_t kDpLinkRateUhbr10   = 0x01u;
+constexpr uint8_t kDpLinkRateUhbr20   = 0x02u;
+constexpr uint8_t kDpLinkRateUhbr13_5 = 0x04u;
+constexpr uint8_t kUhbrRateBit10      = 0x01u;
+constexpr uint8_t kUhbrRateBit20      = 0x02u;
+constexpr uint8_t kUhbrRateBit13_5    = 0x04u;
 
 enum Status : uint32_t {
 	kOk = 0u,
@@ -61,6 +81,8 @@ struct Io {
 	bool (*write)(void *cookie, uint32_t seg2Offset, uint32_t value);
 	uint64_t (*nowUs)(void *cookie);
 	void (*delayUs)(void *cookie, uint32_t us);
+	// Optional multi-segment reader (seg 1/2/3) for HPO stream mapper & DCCG clock detection.
+	uint32_t (*readSeg)(void *cookie, uint32_t segIdx, uint32_t offset) = nullptr;
 };
 
 struct ActiveOutput {
@@ -73,6 +95,10 @@ struct ActiveOutput {
 	uint32_t hpd;
 	uint32_t aux;
 	bool auxValid;
+	bool isHpo;
+	uint32_t outMux;
+	uint32_t hpoStreamEnc;
+	uint32_t hpoLinkEnc;
 };
 
 struct DpcdCaps {
@@ -113,6 +139,19 @@ struct DpcdCaps {
 	bool adaptiveSyncSdpSupported; // 0x2214: bit0=ADAPTIVE_SYNC_SDP_SUPPORTED (DP 2.0)
 	uint8_t extMaxLinkRate;     // 0x2201
 	uint8_t extMaxLaneCount;    // 0x2202 & 0x1f
+	uint8_t extDpcdRev;         // 0x2200
+	uint8_t extMaxLaneCountRaw; // 0x2202 raw (for stuck-high 0xFF validation)
+	uint8_t uhbrAuxRdInt;       // 0x2216 (128B132B_TRAINING_AUX_RD_INTERVAL)
+	uint8_t sinkStatus;         // 0x0205 (bit 3 = INTRA_HOP_AUX_REPLY_INDICATION)
+	uint8_t mstmCtrl;           // 0x0021 (MSTM_CTRL)
+	bool lttprPresent;          // 0xF0000..0xF0007 valid with repeaterCount 1..8
+	uint8_t lttprRev;           // 0xF0000
+	uint8_t lttprMaxLinkRate;   // 0xF0001
+	uint8_t lttprRepeaterCount; // decoded from 0xF0002 (0..8)
+	uint8_t lttprMode;          // 0xF0003 (0x55=transparent, 0xAA=non-transparent)
+	uint8_t lttprMaxLaneCount;  // 0xF0004 & 0x1f
+	uint8_t lttprCodingCap;     // 0xF0006 (bit 0 = 128b/132b)
+	uint8_t lttprUhbrRates;     // 0xF0007 (bit0=UHBR10, bit1=UHBR20, bit2=UHBR13.5)
 };
 
 struct AuxDiag {
@@ -123,21 +162,125 @@ struct AuxDiag {
 	uint32_t hpd;
 };
 
+inline bool isUhbrRateCode(uint8_t code) {
+	return code == kDpLinkRateUhbr10 || code == kDpLinkRateUhbr13_5 || code == kDpLinkRateUhbr20;
+}
+
 inline uint32_t linkCodeToRateKbps(uint8_t code) {
-	// Per-lane raw symbol rate in kHz * 10 = raw kbps; 8b/10b payload = raw * 8 / 10 = code * 216000 kbps.
+	// Per-lane raw bit rate in kbps (8b/10b and 128b/132b UHBR).
 	switch (code) {
-		case 0x06u: return 1620000u; // RBR  1.62 Gbps/lane
-		case 0x0au: return 2700000u; // HBR  2.70 Gbps/lane
-		case 0x14u: return 5400000u; // HBR2 5.40 Gbps/lane
-		case 0x1eu: return 8100000u; // HBR3 8.10 Gbps/lane
+		case 0x06u: return 1620000u;  // RBR     1.62 Gbps/lane
+		case 0x0au: return 2700000u;  // HBR     2.70 Gbps/lane
+		case 0x14u: return 5400000u;  // HBR2    5.40 Gbps/lane
+		case 0x1eu: return 8100000u;  // HBR3    8.10 Gbps/lane
+		case 0x01u: return 10000000u; // UHBR10  10.0 Gbps/lane
+		case 0x04u: return 13500000u; // UHBR13.5 13.5 Gbps/lane
+		case 0x02u: return 20000000u; // UHBR20  20.0 Gbps/lane
 		default: return 0u;
 	}
 }
 
+// DMUB / PHY transmitter symbol clock in 10 kHz units (RBR=16200 .. UHBR20=200000).
+inline uint32_t symclk10Khz(uint8_t code) {
+	return linkCodeToRateKbps(code) / 100u;
+}
+
 // Effective uncompressed payload bandwidth (kbps) for 8b/10b link (80% efficiency).
 inline uint64_t payloadKbps8b10b(uint8_t rateCode, uint8_t lanes) {
+	if (isUhbrRateCode(rateCode) || (lanes != 1u && lanes != 2u && lanes != 4u)) return 0ULL;
 	const uint64_t raw = static_cast<uint64_t>(linkCodeToRateKbps(rateCode)) * lanes;
 	return (raw * 8ULL) / 10ULL;
+}
+
+// Effective uncompressed payload bandwidth (kbps) for 128b/132b UHBR link.
+// DP 2.0/2.1 Table 3-13: 128/132 coding * 383/384 MTP/FEC framing (~96.719% of raw).
+inline uint64_t payloadKbps128b132b(uint8_t rateCode, uint8_t lanes) {
+	if (!isUhbrRateCode(rateCode) || (lanes != 1u && lanes != 2u && lanes != 4u)) return 0ULL;
+	const uint64_t raw = static_cast<uint64_t>(linkCodeToRateKbps(rateCode)) * lanes;
+	return ((raw * 128ULL) / 132ULL) * 383ULL / 384ULL;
+}
+
+// Decode VESA DP 1.4a Table 2-206 one-hot PHY_REPEATER_CNT (0xF0002): 0x80->1 .. 0x01->8.
+inline uint8_t parseLttprRepeaterCount(uint8_t raw) {
+	switch (raw) {
+		case 0x80u: return 1u;
+		case 0x40u: return 2u;
+		case 0x20u: return 3u;
+		case 0x10u: return 4u;
+		case 0x08u: return 5u;
+		case 0x04u: return 6u;
+		case 0x02u: return 7u;
+		case 0x01u: return 8u;
+		default:    return 0u;
+	}
+}
+
+// Strict fail-closed DP 2.0/2.1 UHBR capability gate.
+// Returns validated 0x2215 rate bitmask [2:0] (bit0=UHBR10, bit1=UHBR20, bit2=UHBR13.5)
+// ONLY when every sink DPCD + LTTPR invariant holds; otherwise returns 0 (fail closed to 8b/10b).
+inline uint8_t validatedUhbrRatesMask(const DpcdCaps &dpcd) {
+	if (!dpcd.valid) return 0u;
+	if (dpcd.dpcdRev < 0x14u || dpcd.dpcdRev == 0xffu) return 0u;
+	if ((dpcd.codingCap & 0x02u) == 0u) return 0u; // 0x0006 bit 1 = 128b/132b
+	if (dpcd.extCapPresent == 0u) return 0u;        // 0x000E bit 7 required before trusting 0x2200..0x2215
+	if (dpcd.extDpcdRev < 0x14u || dpcd.extDpcdRev == 0xffu) return 0u;
+	if (dpcd.extMaxLinkRate == 0x00u || dpcd.extMaxLinkRate == 0xffu) return 0u;
+	if (dpcd.extMaxLaneCountRaw == 0x00u || dpcd.extMaxLaneCountRaw == 0xffu) return 0u;
+	if (dpcd.extMaxLaneCount != 1u && dpcd.extMaxLaneCount != 2u && dpcd.extMaxLaneCount != 4u) return 0u;
+	if (!dpcd.uhbrValid || dpcd.uhbrRates == 0x00u || dpcd.uhbrRates == 0xffu) return 0u;
+
+	uint8_t mask = dpcd.uhbrRates & 0x07u;
+	if (mask == 0u) return 0u;
+
+	if (dpcd.lttprPresent) {
+		if (dpcd.lttprRev < 0x14u || dpcd.lttprRev == 0xffu) return 0u;
+		if ((dpcd.lttprCodingCap & 0x01u) == 0u) return 0u; // 0xF0006 bit 0 = 128b/132b
+		if (dpcd.lttprUhbrRates == 0x00u || dpcd.lttprUhbrRates == 0xffu) return 0u;
+		mask &= (dpcd.lttprUhbrRates & 0x07u);
+	}
+	return mask;
+}
+
+inline bool dpcdSupportsUhbrRate(const DpcdCaps &dpcd, uint8_t rateCode) {
+	const uint8_t mask = validatedUhbrRatesMask(dpcd);
+	switch (rateCode) {
+		case kDpLinkRateUhbr10:   return (mask & kUhbrRateBit10) != 0u;
+		case kDpLinkRateUhbr13_5: return (mask & kUhbrRateBit13_5) != 0u;
+		case kDpLinkRateUhbr20:   return (mask & kUhbrRateBit20) != 0u;
+		default:                  return false;
+	}
+}
+
+// Effective lane count (1, 2, or 4) intersected with extended caps and any LTTPR repeaters.
+inline uint8_t effectiveMaxLanes(const DpcdCaps &dpcd) {
+	uint8_t lanes = dpcd.maxLaneCount;
+	if (dpcd.extCapPresent && dpcd.extMaxLaneCountRaw != 0xffu &&
+	    dpcd.extMaxLaneCount >= 1u && dpcd.extMaxLaneCount <= 4u) {
+		lanes = dpcd.extMaxLaneCount;
+	}
+	if (dpcd.lttprPresent && dpcd.lttprMaxLaneCount >= 1u && dpcd.lttprMaxLaneCount < lanes) {
+		lanes = dpcd.lttprMaxLaneCount;
+	}
+	if (lanes >= 4u) return 4u;
+	if (lanes >= 2u) return 2u;
+	return (lanes == 1u) ? 1u : 0u;
+}
+
+// DPCD 0x000E[6:0] (8b/10b TRAINING_AUX_RD_INTERVAL) wait in microseconds.
+inline uint32_t dpcdAuxRdIntervalUs8b10b(uint8_t trainingAuxRdInt, bool forCr) {
+	const uint8_t code = trainingAuxRdInt & 0x7fu;
+	if (code == 0u) return forCr ? 100u : 400u;
+	const uint8_t clamped = (code <= 4u) ? code : 4u;
+	return static_cast<uint32_t>(clamped) * 4000u;
+}
+
+// DPCD 0x2216 (128B132B_TRAINING_AUX_RD_INTERVAL) wait in microseconds (DP 2.0 Section 3.5.2.16.1):
+// bit 7 = UNIT (0 -> 2 ms, 1 -> 1 ms); bits [6:0] = VALUE -> (VALUE + 1) * UNIT * 1000 us (max 256 ms).
+inline uint32_t dpcdAuxRdIntervalUs128b132b(uint8_t uhbrAuxRdInt) {
+	const uint32_t unitMs = (uhbrAuxRdInt & 0x80u) ? 1u : 2u;
+	const uint32_t val = static_cast<uint32_t>(uhbrAuxRdInt & 0x7fu);
+	const uint32_t us = (val + 1u) * unitMs * 1000u;
+	return (us <= 256000u) ? us : 256000u;
 }
 
 // Required uncompressed RGB payload bandwidth (kbps) at given bpc (usually 8 bpc -> 24 bpp).
@@ -231,12 +374,145 @@ inline uint32_t auxReg(uint32_t inst, uint32_t reg) {
 }
 
 // Detect the active display output bound to a specific lit OTG (0..3) from live DCN4.1 registers.
+// Supports both legacy DIO (OTG_OUT_MUX == 0) and UEFI-booted HPO DP 128b/132b (OTG_OUT_MUX == 2).
 inline ActiveOutput detectOutputForOtg(const Io &io, uint32_t targetOtg) {
 	ActiveOutput out {};
 	if (!io.read || targetOtg >= 4u) return out;
 
 	const uint32_t otgCtrl = io.read(io.cookie, kOtgControl0 + targetOtg * kOtgStride);
 	if (otgCtrl == 0xffffffffu || (otgCtrl & 1u) == 0u) return out;
+	const uint32_t outMux = (otgCtrl >> 20) & 3u;
+
+	if (outMux == 2u) {
+		uint32_t activeSe = 0xffffffffu;
+		for (uint32_t se = 0u; se < 4u; ++se) {
+			const uint32_t off = se * kHpoStride;
+			const uint32_t encCtl = io.read(io.cookie, kHpoSym32Enc0Control + off);
+			const uint32_t vidCtl = io.read(io.cookie, kHpoSym32Enc0VidStreamCtl + off);
+			const uint32_t inMux = io.read(io.cookie, kHpoStreamEnc0InputMux + off);
+			if (inMux == 0xffffffffu) continue;
+			const bool enabled = (encCtl != 0xffffffffu && (encCtl & 1u) != 0u) ||
+			                     (vidCtl != 0xffffffffu && (vidCtl & 1u) != 0u);
+			if (enabled && (inMux & 7u) == targetOtg) {
+				activeSe = se;
+				break;
+			}
+		}
+		uint32_t activeLe = 0xffffffffu;
+		if (activeSe != 0xffffffffu && io.readSeg) {
+			const uint32_t map = io.readSeg(io.cookie, 3u, kSeg3DpStreamMapper0 + activeSe);
+			if (map != 0xffffffffu && (map & 7u) < 4u) activeLe = map & 7u;
+		}
+		if (activeSe != 0xffffffffu && activeLe == 0xffffffffu) {
+			for (uint32_t le = 0u; le < 4u && activeLe == 0xffffffffu; ++le) {
+				const uint32_t loff = le * kHpoStride;
+				const uint32_t dphy = io.read(io.cookie, kHpoDphySym320Control + loff);
+				if (dphy == 0xffffffffu || (dphy & 1u) == 0u) continue;
+				for (uint32_t vc = 0u; vc < 4u; ++vc) {
+					const uint32_t sat = io.read(io.cookie, kHpoDphySym320SatVc0 + loff + vc);
+					if (sat == 0xffffffffu) continue;
+					const uint32_t slots = (sat >> 8) & 0x7fu;
+					if (slots > 0u && (sat & 7u) == activeSe) {
+						activeLe = le;
+						break;
+					}
+				}
+			}
+		}
+		if (activeSe != 0xffffffffu && activeLe == 0xffffffffu) {
+			const uint32_t dphy = io.read(io.cookie, kHpoDphySym320Control + activeSe * kHpoStride);
+			if (dphy != 0xffffffffu && (dphy & 1u) != 0u) activeLe = activeSe;
+		}
+		if (activeSe != 0xffffffffu && activeLe != 0xffffffffu) {
+			uint32_t activePhy = 0xffffffffu;
+			if (io.readSeg) {
+				const uint32_t leClk = io.readSeg(io.cookie, 1u, kSeg1Symclk32LeCntl);
+				if (leClk != 0xffffffffu && ((leClk >> (activeLe * 4u + 3u)) & 1u) != 0u) {
+					const uint32_t sel = (leClk >> (activeLe * 4u)) & 7u;
+					if (sel < 4u) activePhy = sel;
+				}
+			}
+			if (activePhy == 0xffffffffu) {
+				// Fallback: check RDPCSTX clock enable matching activeLe first, else first active PHY.
+				const uint32_t ownRdpcs = io.read(io.cookie, kRdpcstx0ClockCntl + activeLe * kRdpcstxStride);
+				if (ownRdpcs != 0xffffffffu && (ownRdpcs & 0x200u) != 0u) {
+					activePhy = activeLe;
+				} else {
+					for (uint32_t p = 0u; p < 4u; ++p) {
+						const uint32_t rdpcs = io.read(io.cookie, kRdpcstx0ClockCntl + p * kRdpcstxStride);
+						if (rdpcs != 0xffffffffu && (rdpcs & 0x200u) != 0u) {
+							activePhy = p;
+							break;
+						}
+					}
+				}
+			}
+			if (activePhy == 0xffffffffu) activePhy = activeLe;
+
+			out.found = true;
+			out.isDp = true;
+			out.isHpo = true;
+			out.outMux = outMux;
+			out.otg = targetOtg;
+			out.hpoStreamEnc = activeSe;
+			out.hpoLinkEnc = activeLe;
+			out.dig = activeSe;
+			out.link = activePhy;
+			out.digMode = 5u; // SIGNAL_TYPE_DISPLAY_PORT_MST / HPO DP 128b/132b
+			out.hpd = activePhy;
+
+			// Resolve AUX/HPD: prefer DIG_BE{phy} HPD hint if enabled AUX matches, then AUX==phy, then any live AUX+HPD.
+			const uint32_t beHint = io.read(io.cookie, kDigBeCntl0 + activePhy * kDigStride);
+			if (beHint != 0xffffffffu) {
+				const uint32_t hpdHint = (beHint >> 28) & 7u;
+				if (hpdHint < 4u) {
+					for (uint32_t k = 0u; k < 4u; ++k) {
+						const uint32_t ctl = io.read(io.cookie, auxReg(k, kAuxRegControl));
+						if (ctl == 0xffffffffu || (ctl & 1u) == 0u) continue;
+						if (((ctl >> 20) & 7u) == hpdHint) {
+							const uint32_t hs = io.read(io.cookie, kHpdStatus0 + hpdHint * kHpdStride);
+							if (hs != 0xffffffffu && (hs & 0x12u) == 0x12u) {
+								out.aux = k;
+								out.hpd = hpdHint;
+								out.auxValid = true;
+								break;
+							}
+						}
+					}
+				}
+			}
+			if (!out.auxValid && activePhy < 4u) {
+				const uint32_t ctl = io.read(io.cookie, auxReg(activePhy, kAuxRegControl));
+				if (ctl != 0xffffffffu && (ctl & 1u) != 0u) {
+					const uint32_t h = (ctl >> 20) & 7u;
+					if (h < 4u) {
+						const uint32_t hs = io.read(io.cookie, kHpdStatus0 + h * kHpdStride);
+						if (hs != 0xffffffffu && (hs & 0x12u) == 0x12u) {
+							out.aux = activePhy;
+							out.hpd = h;
+							out.auxValid = true;
+						}
+					}
+				}
+			}
+			if (!out.auxValid) {
+				for (uint32_t k = 0u; k < 4u; ++k) {
+					const uint32_t ctl = io.read(io.cookie, auxReg(k, kAuxRegControl));
+					if (ctl == 0xffffffffu || (ctl & 1u) == 0u) continue;
+					const uint32_t h = (ctl >> 20) & 7u;
+					if (h >= 4u) continue;
+					const uint32_t hs = io.read(io.cookie, kHpdStatus0 + h * kHpdStride);
+					if (hs != 0xffffffffu && (hs & 0x12u) == 0x12u) {
+						out.aux = k;
+						out.hpd = h;
+						out.auxValid = true;
+						break;
+					}
+				}
+			}
+			return out;
+		}
+	}
 
 	uint32_t activeDig = 0xffffffffu;
 	uint32_t activeLink = 0xffffffffu;
@@ -273,6 +549,8 @@ inline ActiveOutput detectOutputForOtg(const Io &io, uint32_t targetOtg) {
 	if (activeDig == 0xffffffffu) return out;
 
 	out.found = true;
+	out.isHpo = false;
+	out.outMux = outMux;
 	out.otg = targetOtg;
 	out.dig = activeDig;
 	out.link = activeLink;
@@ -665,8 +943,8 @@ inline uint32_t readEdidOverAux(const Io &io, uint32_t auxInst, uint32_t hpdIdx,
 	s.io = io;
 	s.inst = auxInst;
 	s.hpd = hpdIdx;
-	// 250 ms bounded total budget for up to 4 blocks + retries.
-	const uint32_t beginRc = auxBegin(s, 250000u);
+	// 400 ms bounded total budget for up to 8 blocks (including HF-EEODB) + retries.
+	const uint32_t beginRc = auxBegin(s, 400000u);
 	if (beginRc != kOk) {
 		if (outDiag) *outDiag = s.diag;
 		auxEnd(s);
@@ -695,6 +973,13 @@ inline uint32_t readEdidOverAux(const Io &io, uint32_t auxInst, uint32_t hpdIdx,
 			break;
 		}
 		totalBlocks = b + 1u;
+		// Honor CTA-861-H HF-EEODB (0x78) override in Block 1 so >2-block EDIDs are read completely.
+		if (b == 1u) {
+			const size_t eeodb = rdna4edidmodes::hfEeodbExtCount(dst);
+			if (eeodb > declaredExt) {
+				declaredExt = (eeodb > maxBlocks - 1u) ? (maxBlocks - 1u) : eeodb;
+			}
+		}
 	}
 
 	if (outDiag) *outDiag = s.diag;
@@ -796,6 +1081,10 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 	if (readDpcdBytes(s, 0x0090u, &fec, 1u)) {
 		out->fecCap = fec;
 	}
+	uint8_t mstm = 0u;
+	if (readDpcdBytes(s, 0x0021u, &mstm, 1u)) {
+		out->mstmCtrl = mstm;
+	}
 
 	uint8_t cfg[16] {};
 	if (readDpcdBytes(s, 0x0100u, cfg, 16u)) {
@@ -807,7 +1096,9 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 	if (readDpcdBytes(s, 0x0160u, &dscEn, 1u)) {
 		out->curDscEnable = dscEn;
 	}
-	(void)readDpcdBytes(s, 0x0202u, out->laneStatus, 6u);
+	if (readDpcdBytes(s, 0x0202u, out->laneStatus, 6u)) {
+		out->sinkStatus = out->laneStatus[3]; // 0x0205 DP_SINK_STATUS
+	}
 
 	uint8_t dsc[16] {};
 	if (readDpcdBytes(s, 0x0060u, dsc, 16u)) {
@@ -830,8 +1121,10 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 	if (out->extCapPresent) {
 		uint8_t ext[16] {};
 		if (readDpcdBytes(s, 0x2200u, ext, 16u)) {
-			if (ext[0] > effectiveRev) effectiveRev = ext[0];
+			out->extDpcdRev = ext[0];
+			if (ext[0] != 0xffu && ext[0] > effectiveRev) effectiveRev = ext[0];
 			out->extMaxLinkRate = ext[1];
+			out->extMaxLaneCountRaw = ext[2];
 			out->extMaxLaneCount = ext[2] & 0x1fu;
 			if ((ext[7] & 0x40u) != 0u) out->msaTimingParIgnore = true;
 		}
@@ -839,16 +1132,38 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 		if (readDpcdBytes(s, 0x2210u, &feat, 1u)) {
 			out->dprxFeature = feat;
 		}
+		// Only read 0x2215/0x2216 when extended receiver capabilities (0x000E[7]) are present.
 		uint8_t uhbr = 0u;
 		if (readDpcdBytes(s, 0x2215u, &uhbr, 1u)) {
 			out->uhbrValid = true;
 			out->uhbrRates = uhbr;
+		}
+		uint8_t uhbrRdInt = 0u;
+		if (readDpcdBytes(s, 0x2216u, &uhbrRdInt, 1u)) {
+			out->uhbrAuxRdInt = uhbrRdInt;
 		}
 	}
 	if (effectiveRev >= 0x13u) {
 		uint8_t featCont1 = 0u;
 		if (readDpcdBytes(s, 0x2214u, &featCont1, 1u)) {
 			out->adaptiveSyncSdpSupported = (featCont1 & 0x01u) != 0u;
+		}
+	}
+	// Probe LTTPR repeater capabilities (0xF0000..0xF0007) on DP 1.4+ sinks for UHBR intersection & CDS timeouts.
+	if (effectiveRev >= 0x14u) {
+		uint8_t lttpr[8] {};
+		if (readDpcdBytes(s, 0xF0000u, lttpr, 8u)) {
+			const uint8_t cnt = parseLttprRepeaterCount(lttpr[2]);
+			if (lttpr[0] >= 0x14u && lttpr[0] != 0xffu && cnt >= 1u && cnt <= 8u) {
+				out->lttprPresent = true;
+				out->lttprRev = lttpr[0];
+				out->lttprMaxLinkRate = lttpr[1];
+				out->lttprRepeaterCount = cnt;
+				out->lttprMode = lttpr[3];
+				out->lttprMaxLaneCount = lttpr[4] & 0x1fu;
+				out->lttprCodingCap = lttpr[6];
+				out->lttprUhbrRates = lttpr[7];
+			}
 		}
 	}
 

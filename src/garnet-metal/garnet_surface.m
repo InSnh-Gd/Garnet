@@ -662,6 +662,30 @@ static void gm_surface_attach_opt_img(RDNA4Texture *tex, VkImage optImg, uint64_
     (void)rdna4_create_image_view(&vci, tex->_vkUsage, tex->_imageFlags, f, &tex->_view);
 }
 
+static pthread_once_t g_surfEnvOnce = PTHREAD_ONCE_INIT;
+static BOOL           g_surfWsVramAllowed = YES;
+static BOOL           g_surfExplicitClass2 = NO;
+static BOOL           g_surfNoClass2 = NO;
+static bool           g_surfHdrBgraAllowed = true;
+static bool           g_surfTestDispflip = false;
+
+static void gm_surf_init_env_once(void) {
+    const char *wsVramEnv = garnet_getenv("GARNET_WS_VRAM_SURF");
+    g_surfWsVramAllowed = (!wsVramEnv || strcmp(wsVramEnv, "0") != 0) ? YES : NO;
+    g_surfExplicitClass2 = (wsVramEnv && strcmp(wsVramEnv, "1") == 0) ? YES : NO;
+    const char *noClass2Env = garnet_getenv("GARNET_NO_WS_CLASS2_VRAM");
+    g_surfNoClass2 = (noClass2Env && strcmp(noClass2Env, "1") == 0) ? YES : NO;
+    const char *noHdrBgraEnv = garnet_getenv("GARNET_NO_HDR_BGRA_SCANOUT");
+    g_surfHdrBgraAllowed = !(noHdrBgraEnv && strcmp(noHdrBgraEnv, "1") == 0);
+    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP");
+    g_surfTestDispflip = (rdna4_allow() && testEnv && strcmp(testEnv, "1") == 0);
+}
+
+static inline bool gm_surf_test_dispflip_enabled(void) {
+    pthread_once(&g_surfEnvOnce, gm_surf_init_env_once);
+    return g_surfTestDispflip;
+}
+
 GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym) {
     if (!tex || !tex->_ios || tex->_iosPlane > 0u || !RDNA4R.ok) return NO;
     pthread_once(&g_surfOnce, gm_surface_init_once);
@@ -692,9 +716,9 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
 
     /* Always bind to an already-resident VRAM entry BEFORE probing Tier 2 shadows so
      * WindowServer-owned Class 1/2 surfaces never incur per-wrap shadow seed ioctls. */
-    const char *wsVramEnv = garnet_getenv("GARNET_WS_VRAM_SURF");
-    const BOOL vsAllowed = (!wsVramEnv || strcmp(wsVramEnv, "0") != 0) ? YES : NO;
-    const BOOL explicitClass2 = (wsVramEnv && strcmp(wsVramEnv, "1") == 0) ? YES : NO;
+    pthread_once(&g_surfEnvOnce, gm_surf_init_env_once);
+    const BOOL vsAllowed = g_surfWsVramAllowed;
+    const BOOL explicitClass2 = g_surfExplicitClass2;
     const BOOL wantWrite = ((tex->_usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
     const BOOL wantShaderWrite = ((tex->_usage & MTLTextureUsageShaderWrite) != 0);
     const uint32_t curSeed = IOSurfaceGetSeed(tex->_ios);
@@ -823,8 +847,7 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
         tex->_iosPlane > 0u || tex->_w < GM_VS_CLASS2_MIN_DIM || tex->_h < GM_VS_CLASS2_MIN_DIM) {
         return NO;
     }
-    const char *noClass2Env = garnet_getenv("GARNET_NO_WS_CLASS2_VRAM");
-    if (!explicitClass2 && noClass2Env && strcmp(noClass2Env, "1") == 0) {
+    if (!explicitClass2 && g_surfNoClass2) {
         return NO;
     }
 
@@ -1331,6 +1354,9 @@ typedef struct {
     uint32_t              kslot[RDNA4N_SCAN_MAX_SLOTS];
     bool                  slot_busy[RDNA4N_SCAN_MAX_SLOTS];
     bool                  slot_retry[RDNA4N_SCAN_MAX_SLOTS];
+    bool                  slot_hold[RDNA4N_SCAN_MAX_SLOTS];
+    uint32_t              slot_hold_sid[RDNA4N_SCAN_MAX_SLOTS];
+    uint64_t              slot_hold_serial[RDNA4N_SCAN_MAX_SLOTS];
     uint64_t              slot_retry_gen[RDNA4N_SCAN_MAX_SLOTS];
     gm_scan_host_imp_t    host_imp[GM_SCANOUT_IMP_CAP];
     uint64_t              presents;
@@ -1531,8 +1557,8 @@ static garnet_colorspace_t gm_scanout_query_iosurface_cs(IOSurfaceRef surf) {
 }
 
 static bool gm_scanout_hdr_bgra_allowed(void) {
-    const char *e = garnet_getenv("GARNET_NO_HDR_BGRA_SCANOUT");
-    return !(e && strcmp(e, "1") == 0);
+    pthread_once(&g_surfEnvOnce, gm_surf_init_env_once);
+    return g_surfHdrBgraAllowed;
 }
 
 static garnet_scan_action_t gm_scanout_classify_locked(uint32_t fourcc, garnet_colorspace_t cs) {
@@ -1911,8 +1937,11 @@ static bool gm_scanout_any_slot_busy_locked(void) {
 
 static void gm_scanout_cancel_all_retries_locked(void) {
     for (uint32_t i = 0u; i < RDNA4N_SCAN_MAX_SLOTS; ++i) {
-        if (g_scan.slot_retry[i]) {
+        if (g_scan.slot_retry[i] || g_scan.slot_hold[i]) {
             g_scan.slot_retry[i] = false;
+            g_scan.slot_hold[i] = false;
+            g_scan.slot_hold_sid[i] = 0u;
+            g_scan.slot_hold_serial[i] = 0ull;
             g_scan.slot_retry_gen[i]++;
             g_scan.slot_busy[i] = false;
         }
@@ -2198,8 +2227,7 @@ static void gm_scanout_bind_locked(void) {
         g_scan.kslot[i] = RDNA4N_SCAN_NO_SLOT;
     }
 
-    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP");
-    const bool testMode = rdna4_allow() && testEnv && strcmp(testEnv, "1") == 0;
+    const bool testMode = gm_surf_test_dispflip_enabled();
     const bool noflipFile = (access(GM_SCANOUT_NOFLIP_FILE, F_OK) == 0);
     const char *flipEnv = getenv("GARNET_SCANOUT_FLIP");
     if (!gm_scanout_enabled(rdna4_is_ws() ? true : false, testMode, noflipFile, flipEnv)) {
@@ -2523,7 +2551,8 @@ static bool gm_scanout_acquire_locked(void) {
     return true;
 }
 
-static bool gm_scanout_copy_from_vs_vram(uint32_t sid, uint32_t pw, uint32_t ph,
+static bool gm_scanout_copy_from_vs_vram(uint32_t sid, uint32_t surfFourcc,
+                                         uint32_t pw, uint32_t ph,
                                          uint32_t pitch, VkBuffer dstBuf) {
     VkImage optImg = VK_NULL_HANDLE;
     uint64_t vsId = 0ull;
@@ -2532,7 +2561,8 @@ static bool gm_scanout_copy_from_vs_vram(uint32_t sid, uint32_t pw, uint32_t ph,
     for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
         gm_vram_surf_entry_t *e = &g_vsCache.entries[i];
         if (e->occupied && e->iosurface_id == sid && e->opt_img != VK_NULL_HANDLE &&
-            e->width == pw && e->height == ph) {
+            e->width == pw && e->height == ph &&
+            garnet_scan_mtl_fmt_matches_fourcc(surfFourcc, e->mtl_fmt)) {
             e->refcnt++;
             optImg = e->opt_img;
             vsId = e->vs_id;
@@ -2775,6 +2805,7 @@ static bool gm_scanout_copy_staging_buf_to_slot(RDNA4Buffer *staging, size_t cop
 }
 
 static bool gm_scanout_copy_surface_to_slot(IOSurfaceRef surf, uint32_t sid,
+                                            uint32_t surfFourcc,
                                             RDNA4Buffer *staging, uint32_t stagingBpr,
                                             uint32_t pw, uint32_t ph, uint32_t pitch,
                                             size_t allocSz,
@@ -2791,7 +2822,7 @@ static bool gm_scanout_copy_surface_to_slot(IOSurfaceRef surf, uint32_t sid,
         }
     }
     /* Fast path 1: GPU VRAM-to-VRAM copy when WindowServer holds the surface in g_vsCache. */
-    if (gm_scanout_copy_from_vs_vram(sid, pw, ph, pitch, dstBuf)) return true;
+    if (gm_scanout_copy_from_vs_vram(sid, surfFourcc, pw, ph, pitch, dstBuf)) return true;
 
     if (IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) return false;
     void *hostBase = IOSurfaceGetBaseAddress(surf);
@@ -2845,7 +2876,8 @@ static bool gm_scanout_copy_surface_to_slot(IOSurfaceRef surf, uint32_t sid,
     return ok;
 }
 
-static bool gm_scanout_compute_from_vs_vram(uint32_t sid, int slotIdx, uint32_t pw, uint32_t ph,
+static bool gm_scanout_compute_from_vs_vram(uint32_t sid, uint32_t surfFourcc,
+                                            int slotIdx, uint32_t pw, uint32_t ph,
                                             uint32_t dstPitch, uint32_t srcBpr,
                                             garnet_colorspace_t cs,
                                             garnet_scan_action_t action,
@@ -2868,7 +2900,8 @@ static bool gm_scanout_compute_from_vs_vram(uint32_t sid, int slotIdx, uint32_t 
     for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
         gm_vram_surf_entry_t *e = &g_vsCache.entries[i];
         if (e->occupied && e->iosurface_id == sid && e->opt_img != VK_NULL_HANDLE &&
-            e->width == pw && e->height == ph) {
+            e->width == pw && e->height == ph &&
+            garnet_scan_mtl_fmt_matches_fourcc(surfFourcc, e->mtl_fmt)) {
             e->refcnt++;
             optImg = e->opt_img;
             vsId = e->vs_id;
@@ -2970,6 +3003,7 @@ static bool gm_scanout_compute_from_vs_vram(uint32_t sid, int slotIdx, uint32_t 
 }
 
 static bool gm_scanout_compute_pq_surface_to_slot(IOSurfaceRef surf, uint32_t sid,
+                                                  uint32_t surfFourcc,
                                                   RDNA4Buffer *staging, uint32_t stagingBpr,
                                                   int slotIdx, uint32_t pw, uint32_t ph,
                                                   uint32_t dstPitch, uint32_t srcBpr,
@@ -3000,7 +3034,7 @@ static bool gm_scanout_compute_pq_surface_to_slot(IOSurfaceRef surf, uint32_t si
             }
         }
     }
-    if (gm_scanout_compute_from_vs_vram(sid, slotIdx, pw, ph, dstPitch, srcBpr, cs, action,
+    if (gm_scanout_compute_from_vs_vram(sid, surfFourcc, slotIdx, pw, ph, dstPitch, srcBpr, cs, action,
                                         scratchBuf, dstBuf)) {
         return true;
     }
@@ -3270,6 +3304,9 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
         g_scan.slot_retry[slotIdx] = false;
         g_scan.slot_retry_gen[slotIdx]++;
     }
+    g_scan.slot_hold[slotIdx] = false;
+    g_scan.slot_hold_sid[slotIdx] = 0u;
+    g_scan.slot_hold_serial[slotIdx] = 0ull;
     g_scan.slot_busy[slotIdx] = true;
     g_scan.rr_cursor = ((uint32_t)slotIdx + 1u) % RDNA4N_SCAN_MAX_SLOTS;
     const VkBuffer dstBuf = g_scan.buf[slotIdx];
@@ -3283,10 +3320,10 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
 
     BOOL unresolved = NO;
     const bool copied = wantCompute
-        ? gm_scanout_compute_pq_surface_to_slot(surf, sid, staging, stagingBpr, slotIdx,
+        ? gm_scanout_compute_pq_surface_to_slot(surf, sid, surfFourcc, staging, stagingBpr, slotIdx,
                                                 pw, ph, pitch, surfBpr, surfAlloc, surfCs,
                                                 action, scratchBuf, dstBuf, &unresolved)
-        : gm_scanout_copy_surface_to_slot(surf, sid, staging, stagingBpr,
+        : gm_scanout_copy_surface_to_slot(surf, sid, surfFourcc, staging, stagingBpr,
                                           pw, ph, pitch, surfAlloc, dstBuf, dstMem, &unresolved);
 
     const bool supAfterCopy = (dfSlot >= 0 && gm_dispflip_is_superseded(&g_dispFlip, dfSlot));
@@ -3433,8 +3470,7 @@ GARNET_INTERNAL BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger u
                                                  NSUInteger texW, NSUInteger texH,
                                                  NSUInteger plane) {
     if (!surf || plane > 0u || !(usage & MTLTextureUsageRenderTarget)) return NO;
-    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP");
-    const BOOL testMode = (rdna4_allow() && testEnv && strcmp(testEnv, "1") == 0) ? YES : NO;
+    const BOOL testMode = gm_surf_test_dispflip_enabled() ? YES : NO;
     if (!rdna4_is_ws() && !testMode) return NO;
 
     const size_t sw = IOSurfaceGetWidth(surf);
@@ -3623,6 +3659,12 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
                            tex->_swz.green == MTLTextureSwizzleGreen &&
                            tex->_swz.blue == MTLTextureSwizzleBlue &&
                            tex->_swz.alpha == MTLTextureSwizzleAlpha);
+    if (!garnet_scan_in_cb_tex_valid(surfFourcc, (uint32_t)tex->_pf, swzIdent ? 1 : 0)) {
+        gm_scanout_note_in_cb_reject_locked(
+            surfSid, "record_in_cb rejected mismatched tex pixelFormat/swizzle", nowNs);
+        pthread_mutex_unlock(&g_scanMu);
+        return NO;
+    }
     const bool useImgCompute = needCompute && tex->_view != VK_NULL_HANDLE && swzIdent &&
                                ((tex->_vkUsage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0u) &&
                                (__atomic_load_n(&g_scanHdr.img_init, __ATOMIC_ACQUIRE) >= 0) &&
@@ -3652,6 +3694,8 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
     if (slotIdx < 0) {
         if (!gm_scanout_any_slot_busy_locked()) {
             gm_scanout_release_for_reject_locked("record_in_cb unrecoverable slot exhaustion", nowNs);
+        } else if (outSlotIdx) {
+            *outSlotIdx = GM_SCAN_SLOT_TRANSIENT_BUSY;
         }
         pthread_mutex_unlock(&g_scanMu);
         return NO;
@@ -3660,6 +3704,9 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
         g_scan.slot_retry[slotIdx] = false;
         g_scan.slot_retry_gen[slotIdx]++;
     }
+    g_scan.slot_hold[slotIdx] = false;
+    g_scan.slot_hold_sid[slotIdx] = 0u;
+    g_scan.slot_hold_serial[slotIdx] = 0ull;
     g_scan.slot_busy[slotIdx] = true;
     g_scan.rr_cursor = ((uint32_t)slotIdx + 1u) % RDNA4N_SCAN_MAX_SLOTS;
     const VkBuffer dstBuf = g_scan.buf[slotIdx];
@@ -3754,6 +3801,9 @@ GARNET_INTERNAL void rdna4_scanout_cancel_slot(int slotIdx) {
     if (slotIdx < 0 || slotIdx >= (int)RDNA4N_SCAN_MAX_SLOTS) return;
     pthread_mutex_lock(&g_scanMu);
     g_scan.slot_retry[slotIdx] = false;
+    g_scan.slot_hold[slotIdx] = false;
+    g_scan.slot_hold_sid[slotIdx] = 0u;
+    g_scan.slot_hold_serial[slotIdx] = 0ull;
     g_scan.slot_retry_gen[slotIdx]++;
     g_scan.slot_busy[slotIdx] = false;
     if (g_scan.state == GM_SCANOUT_OFF) {
@@ -3821,6 +3871,9 @@ static void gm_scanout_present_slot_try(int slotIdx, uint32_t ksl, uint32_t gen,
     if (!scheduleRetry) {
         if (slotIdx >= 0 && slotIdx < (int)RDNA4N_SCAN_MAX_SLOTS) {
             g_scan.slot_retry[slotIdx] = false;
+            g_scan.slot_hold[slotIdx] = false;
+            g_scan.slot_hold_sid[slotIdx] = 0u;
+            g_scan.slot_hold_serial[slotIdx] = 0ull;
             g_scan.slot_busy[slotIdx] = false;
         }
         if (g_scan.state == GM_SCANOUT_OFF) {
@@ -3838,18 +3891,32 @@ static void gm_scanout_present_slot_try(int slotIdx, uint32_t ksl, uint32_t gen,
 }
 
 GARNET_INTERNAL void rdna4_scanout_present_slot_async(int slotIdx, uint32_t ksl, uint32_t gen,
-                                                      uint32_t dispMask, int dfSlot,
+                                                      uint32_t sid, uint32_t dispMask, int dfSlot,
                                                       uint64_t commitNs, uint64_t presentSerial) {
     pthread_once(&g_surfOnce, gm_surface_init_once);
     if (rdna4_is_ws()) gm_vs_cache_note_submit(&g_vsCache, rdna4_now());
-    if (presentSerial != 0ull) {
-        pthread_mutex_lock(&g_scanMu);
-        if (g_scan.state == GM_SCANOUT_ACTIVE && g_scan.gen == gen &&
-            presentSerial > g_scan.latest_ready_serial) {
-            g_scan.latest_ready_serial = presentSerial;
-        }
-        pthread_mutex_unlock(&g_scanMu);
+    if (dfSlot >= 0 && gm_dispflip_is_superseded(&g_dispFlip, dfSlot)) {
+        rdna4_scanout_cancel_slot(slotIdx);
+        gm_dispflip_complete_slot(&g_dispFlip, dfSlot);
+        return;
     }
+    bool armedHold = false;
+    uint64_t holdTok = 0ull;
+    pthread_mutex_lock(&g_scanMu);
+    if (presentSerial != 0ull && g_scan.state == GM_SCANOUT_ACTIVE && g_scan.gen == gen &&
+        presentSerial > g_scan.latest_ready_serial) {
+        g_scan.latest_ready_serial = presentSerial;
+    }
+    if (slotIdx >= 0 && slotIdx < (int)RDNA4N_SCAN_MAX_SLOTS && dfSlot >= 0 &&
+        (dispMask & RDNA4DF_W_DRAW_FINAL) != 0u && sid != 0u &&
+        g_scan.state == GM_SCANOUT_ACTIVE && g_scan.gen == gen) {
+        g_scan.slot_hold[slotIdx] = true;
+        g_scan.slot_hold_sid[slotIdx] = sid;
+        g_scan.slot_hold_serial[slotIdx] = presentSerial;
+        holdTok = ++g_scan.slot_retry_gen[slotIdx];
+        armedHold = true;
+    }
+    pthread_mutex_unlock(&g_scanMu);
     dispatch_async(gm_scanout_present_queue(), ^{
         if (dfSlot >= 0) {
             if ((dispMask & RDNA4DF_W_DRAW_FINAL) != 0u) {
@@ -3860,6 +3927,21 @@ GARNET_INTERNAL void rdna4_scanout_present_slot_async(int slotIdx, uint32_t ksl,
                 const uint64_t holdNs = rdna4df_hold_wait_ns(commitNs, rdna4_now(), holdCap);
                 if (holdNs > 0ull) {
                     (void)gm_dispflip_present_hold_wait(&g_dispFlip, dfSlot, holdNs);
+                }
+            }
+            if (armedHold) {
+                pthread_mutex_lock(&g_scanMu);
+                const bool reclaimed = (!g_scan.slot_hold[slotIdx] ||
+                                        g_scan.slot_retry_gen[slotIdx] != holdTok);
+                if (!reclaimed) {
+                    g_scan.slot_hold[slotIdx] = false;
+                    g_scan.slot_hold_sid[slotIdx] = 0u;
+                    g_scan.slot_hold_serial[slotIdx] = 0ull;
+                }
+                pthread_mutex_unlock(&g_scanMu);
+                if (reclaimed) {
+                    gm_dispflip_complete_slot(&g_dispFlip, dfSlot);
+                    return;
                 }
             }
             if (gm_dispflip_is_superseded(&g_dispFlip, dfSlot)) {
@@ -3876,8 +3958,7 @@ GARNET_INTERNAL void rdna4_scanout_present_slot_async(int slotIdx, uint32_t ksl,
 GARNET_INTERNAL int rdna4_disp_commit_begin(IOSurfaceRef surf, uint32_t sid, uint32_t dispMask,
                                             uint64_t presentSerial, uint64_t commitNs) {
     pthread_once(&g_surfOnce, gm_surface_init_once);
-    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP");
-    const bool testMode = rdna4_allow() && testEnv && strcmp(testEnv, "1") == 0;
+    const bool testMode = gm_surf_test_dispflip_enabled();
     if (!rdna4_is_ws() && !testMode) return -1;
 
     const uint32_t surfFourcc = surf ? (uint32_t)IOSurfaceGetPixelFormat(surf) : 0u;
@@ -3942,6 +4023,14 @@ GARNET_INTERNAL int rdna4_disp_commit_begin(IOSurfaceRef surf, uint32_t sid, uin
 
     if (presentSerial != 0ull && sid != 0u) {
         gm_dispflip_supersede_older(&g_dispFlip, sid, presentSerial);
+        /* Immediately release any scanout slot held in Present Hold for an older frame of
+         * the same display surface before rdna4_scanout_record_in_cb allocates a slot. */
+        pthread_mutex_lock(&g_scanMu);
+        (void)gm_scanout_reclaim_superseded_hold_slots(
+            g_scan.slot_busy, g_scan.slot_hold, g_scan.slot_hold_sid,
+            g_scan.slot_hold_serial, g_scan.slot_retry_gen,
+            RDNA4N_SCAN_MAX_SLOTS, sid, presentSerial);
+        pthread_mutex_unlock(&g_scanMu);
     }
     const bool isCompCommit = ((dispMask & RDNA4DF_W_DRAW_FINAL) == 0u &&
                                (dispMask & RDNA4DF_W_DRAW_COMP) != 0u);
@@ -4046,8 +4135,7 @@ GARNET_INTERNAL BOOL rdna4_present_iosurface_ex(IOSurfaceRef surf, RDNA4Buffer *
 
     /* Only run scanout flip & adaptive Present Hold when scanout flip is enabled for
      * WindowServer (or explicit test mode); never stall non-WS client apps 3 ms/frame. */
-    const char *testEnv = garnet_getenv("GARNET_TEST_DISPFLIP");
-    const bool testMode = rdna4_allow() && testEnv && strcmp(testEnv, "1") == 0;
+    const bool testMode = gm_surf_test_dispflip_enabled();
     if (!rdna4_is_ws() && !testMode) {
         if (dfSlot >= 0) gm_dispflip_complete_slot(&g_dispFlip, dfSlot);
         return NO;
@@ -4083,6 +4171,40 @@ GARNET_INTERNAL BOOL rdna4_present_iosurface_ex(IOSurfaceRef surf, RDNA4Buffer *
         gm_dispflip_complete_slot(&g_dispFlip, dfSlot);
     }
     return presented;
+}
+
+GARNET_INTERNAL void rdna4_present_iosurface_async(IOSurfaceRef surf, RDNA4Buffer *staging,
+                                                   uint32_t stagingBpr,
+                                                   uint32_t dispMask, int dfSlot,
+                                                   uint64_t commitNs, uint64_t presentSerial) {
+    pthread_once(&g_surfOnce, gm_surface_init_once);
+    if (rdna4_is_ws()) gm_vs_cache_note_submit(&g_vsCache, rdna4_now());
+    if (!surf) {
+        if (dfSlot >= 0) gm_dispflip_complete_slot(&g_dispFlip, dfSlot);
+        return;
+    }
+    if (dfSlot >= 0 && gm_dispflip_is_superseded(&g_dispFlip, dfSlot)) {
+        gm_dispflip_complete_slot(&g_dispFlip, dfSlot);
+        return;
+    }
+    CFRetain(surf);
+    dispatch_async(gm_scanout_present_queue(), ^{
+        bool stale = (dfSlot >= 0 && gm_dispflip_is_superseded(&g_dispFlip, dfSlot));
+        if (!stale && presentSerial != 0ull) {
+            pthread_mutex_lock(&g_scanMu);
+            stale = !gm_scanout_serial_is_current(
+                presentSerial, g_scan.last_presented_serial, g_scan.latest_ready_serial);
+            pthread_mutex_unlock(&g_scanMu);
+        }
+        if (stale) {
+            if (dfSlot >= 0) gm_dispflip_complete_slot(&g_dispFlip, dfSlot);
+            CFRelease(surf);
+            return;
+        }
+        (void)rdna4_present_iosurface_ex(surf, staging, stagingBpr,
+                                         dispMask, dfSlot, commitNs, presentSerial);
+        CFRelease(surf);
+    });
 }
 
 GARNET_INTERNAL void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial) {

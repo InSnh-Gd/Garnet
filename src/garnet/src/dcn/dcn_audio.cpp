@@ -3,12 +3,108 @@
 #include "../amd/rdna4_log.h"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOService.h>
+#include <kern/thread_call.h>
 #include <libkern/c++/OSData.h>
+#include <string.h>
 
 namespace rdna4dcn {
 
 namespace {
+
+constexpr uint32_t kMaxAudioNotifySlots = 4u;
+
+IOLock *gAudioNotifyLock = nullptr;
+thread_call_t gAudioNotifyCall = nullptr;
+IOService *gAudioNotifyPending[kMaxAudioNotifySlots] {};
+volatile uint32_t gAudioNotifyInFlight = 0u;
+
+IOLock *ensure_audio_notify_lock() {
+	IOLock *lk = __atomic_load_n(&gAudioNotifyLock, __ATOMIC_ACQUIRE);
+	if (lk) return lk;
+	IOLock *fresh = IOLockAlloc();
+	if (!fresh) return nullptr;
+	IOLock *expected = nullptr;
+	if (__atomic_compare_exchange_n(&gAudioNotifyLock, &expected, fresh, false,
+	                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		return fresh;
+	}
+	IOLockFree(fresh);
+	return expected;
+}
+
+void audio_notify_cb(thread_call_param_t, thread_call_param_t) {
+	__atomic_fetch_add(&gAudioNotifyInFlight, 1u, __ATOMIC_SEQ_CST);
+	IOLock *lk = __atomic_load_n(&gAudioNotifyLock, __ATOMIC_ACQUIRE);
+	if (lk) {
+		for (;;) {
+			IOService *batch[kMaxAudioNotifySlots] {};
+			uint32_t count = 0u;
+			IOLockLock(lk);
+			for (uint32_t i = 0u; i < kMaxAudioNotifySlots; ++i) {
+				if (gAudioNotifyPending[i]) {
+					batch[count++] = gAudioNotifyPending[i];
+					gAudioNotifyPending[i] = nullptr;
+				}
+			}
+			IOLockUnlock(lk);
+			if (count == 0u) break;
+			// Deliver kIOMessageServicePropertyChange strictly outside fFbLock.
+			for (uint32_t i = 0u; i < count; ++i) {
+				(void)batch[i]->messageClients(kIOMessageServicePropertyChange);
+				batch[i]->release();
+			}
+		}
+	}
+	__atomic_fetch_sub(&gAudioNotifyInFlight, 1u, __ATOMIC_SEQ_CST);
+}
+
+thread_call_t ensure_audio_notify_call() {
+	thread_call_t call = __atomic_load_n(&gAudioNotifyCall, __ATOMIC_ACQUIRE);
+	if (call) return call;
+	thread_call_t fresh = thread_call_allocate(&audio_notify_cb, nullptr);
+	if (!fresh) return nullptr;
+	thread_call_t expected = nullptr;
+	if (__atomic_compare_exchange_n(&gAudioNotifyCall, &expected, fresh, false,
+	                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		return fresh;
+	}
+	(void)thread_call_free(fresh);
+	return expected;
+}
+
+void audio_queue_property_notify(IOService *fb) {
+	if (!fb) return;
+	IOLock *lk = ensure_audio_notify_lock();
+	thread_call_t call = ensure_audio_notify_call();
+	if (!lk || !call) return;
+
+	bool queued = false;
+	IOLockLock(lk);
+	for (uint32_t i = 0u; i < kMaxAudioNotifySlots; ++i) {
+		if (gAudioNotifyPending[i] == fb) {
+			queued = true;
+			break;
+		}
+	}
+	if (!queued) {
+		for (uint32_t i = 0u; i < kMaxAudioNotifySlots; ++i) {
+			if (!gAudioNotifyPending[i]) {
+				fb->retain();
+				gAudioNotifyPending[i] = fb;
+				queued = true;
+				break;
+			}
+		}
+	}
+	IOLockUnlock(lk);
+
+	if (queued) {
+		(void)thread_call_enter(call);
+	}
+}
 
 uint64_t build_port_id(const rdna4aux::ActiveOutput &out, uint32_t endpoint) {
 	return (static_cast<uint64_t>(out.isDp ? 1u : 0u) << 32) |
@@ -19,6 +115,27 @@ uint64_t build_port_id(const rdna4aux::ActiveOutput &out, uint32_t endpoint) {
 }
 
 }  // namespace
+
+void audioCancelPropertyNotify(IOService *fb) {
+	if (!fb) return;
+	if (IOLock *lk = __atomic_load_n(&gAudioNotifyLock, __ATOMIC_ACQUIRE)) {
+		IOService *dropped = nullptr;
+		IOLockLock(lk);
+		for (uint32_t i = 0u; i < kMaxAudioNotifySlots; ++i) {
+			if (gAudioNotifyPending[i] == fb) {
+				dropped = gAudioNotifyPending[i];
+				gAudioNotifyPending[i] = nullptr;
+				break;
+			}
+		}
+		IOLockUnlock(lk);
+		if (dropped) dropped->release();
+	}
+	for (uint32_t i = 0u; i < 500u; ++i) {
+		if (__atomic_load_n(&gAudioNotifyInFlight, __ATOMIC_SEQ_CST) == 0u) break;
+		IOSleep(1u);
+	}
+}
 
 void audioPublishProperties(IOService *fb, const AudioRuntimeState &st) {
 	if (!fb) return;
@@ -39,6 +156,11 @@ void audioPublishProperties(IOService *fb, const AudioRuntimeState &st) {
 		}
 	} else {
 		fb->removeProperty("Garnet,AudioEld");
+	}
+
+	if (strcmp(st.stateText, "inactive (stop)") != 0 &&
+	    strcmp(st.stateText, "inactive (s5-shutdown)") != 0) {
+		audio_queue_property_notify(fb);
 	}
 }
 

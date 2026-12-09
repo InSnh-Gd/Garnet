@@ -491,7 +491,9 @@ static inline int gm_posix_fsync(void *ctx, int fd) {
 static inline gm_platform_ops_t gm_platform_posix_default(void) {
     gm_platform_ops_t ops;
     memset(&ops, 0, sizeof(ops));
-    ops.getenv_fn = gm_posix_getenv;
+    /* Leave getenv_fn NULL for POSIX getenv() so hot-path callers can distinguish
+     * real process env (safe to cache via pthread_once) from test-injected mocks. */
+    ops.getenv_fn = NULL;
     ops.setenv_fn = gm_posix_setenv;
     ops.now_ns_fn = gm_posix_now_ns;
     ops.fsync_fn  = gm_posix_fsync;

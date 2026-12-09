@@ -7,7 +7,9 @@
 #ifndef GARNET_METAL_CORE_GM_RENDER_COMPUTE_ENCODE_H
 #define GARNET_METAL_CORE_GM_RENDER_COMPUTE_ENCODE_H
 
+#include "gm_binding_encode.h"
 #include "gm_command_sched.h"
+#include "gm_dynamic_render.h"
 #include "gm_pipeline_core.h"
 #include "gm_texture_format.h"
 #include "../garnet_mtl4_pure.h"
@@ -141,6 +143,22 @@ bool gm_blit_record_tensor_copy(gm_vk_device_t *vkd, gm_cb_state_t *cb, VkComman
                                 uint32_t rank, const uint64_t *extents,
                                 const uint64_t *src_strides, const uint64_t *dst_strides,
                                 uint64_t elem_bytes, uint32_t *out_regions);
+
+/* Recycled per-render-pass working buffer kept out-of-line from RDNA4RenderEncoder
+ * so the ObjC encoder object stays well under macOS's 32 KiB small_malloc ceiling
+ * (avoiding per-encoder large_malloc / mach_vm_map / madvise syscalls in WindowServer). */
+typedef struct {
+    gm_stage_slots_t        vslots;
+    gm_stage_slots_t        fslots;
+    gm_dr_pass_desc_t       dr_desc;
+    gm_dr_built_pass_t      dr_built;
+    gm_dr_local_read_map_t  local_read_map;
+    VkAttachmentDescription att_descs[18];
+    VkClearValue            clears[18];
+} gm_render_pass_buf_t;
+
+_Static_assert(sizeof(gm_render_pass_buf_t) < 16384u,
+               "gm_render_pass_buf_t must stay under 16 KiB small_malloc budget");
 
 #ifdef __cplusplus
 }

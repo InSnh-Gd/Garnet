@@ -68,8 +68,25 @@ static inline SinkLink decodeDpcd(const uint8_t *config, size_t configBytes,
         case 0x02u: s.configuredRateKbps = 20000000u; break;
         default: s.status = SinkStatus::unsupported; return s;
         }
-        // UHBR requires its separate EQ/CDS/LT_FAILED checks, not legacy EQ bits.
-        s.status = SinkStatus::unsupported;
+        // DP 2.0/2.1 128b/132b status decoding:
+        // status[0..1] (0x0202..0x0203): bit 1 = CHANNEL_EQ_DONE, bit 2 = SYMBOL_LOCKED, bits 3/7 reserved.
+        // status[2]    (0x0204): bit 2 = EQ_INTERLANE_ALIGN_DONE, bit 3 = CDS_INTERLANE_ALIGN_DONE,
+        //                        bit 4 = LT_FAILED_128B_132B, bit 5 reserved.
+        if ((status[0] & 0x88u) || (status[1] & 0x88u) || (status[2] & 0x20u)) {
+            s.status = SinkStatus::invalidData;
+            return s;
+        }
+        const bool ltFailed = (status[2] & 0x10u) != 0u;
+        bool eqDone = !ltFailed && ((status[2] & 0x04u) != 0u);
+        bool cdsDone = eqDone && ((status[2] & 0x08u) != 0u);
+        for (uint32_t lane = 0; lane < lanes; ++lane) {
+            const uint32_t bits = (status[lane / 2u] >> (4u * (lane % 2u))) & 7u;
+            eqDone = eqDone && ((bits & 2u) != 0u);
+            cdsDone = cdsDone && ((bits & 4u) != 0u);
+        }
+        s.clockRecovery = eqDone ? 2u : 1u;
+        s.channelEq = cdsDone ? 2u : 1u;
+        s.status = SinkStatus::observed;
         return s;
     }
     // 0xff in defined status fields is not accepted as "all lanes passed".

@@ -1803,6 +1803,237 @@ void test_secondary_dp_cold_start_and_rollback() {
 	}
 }
 
+void test_multidisplay_fallback_and_agdc_metadata() {
+	using namespace rdna4hdmiauto;
+
+	// 1. Multi-display route builder assigns distinct displayIndex (1, 2, 3) across connectors.
+	{
+		rdna4atom::DisplayTopology topo {};
+		topo.valid = true;
+		topo.count = 4u;
+		topo.dpCount = 2u;
+		topo.hdmiCount = 2u;
+		for (uint8_t i = 0u; i < 4u; ++i) {
+			topo.connectors[i].kind = (i < 2u) ? rdna4atom::ConnectorKind::DisplayPort
+			                                   : rdna4atom::ConnectorKind::Hdmi;
+			topo.connectors[i].dig = i;
+			topo.connectors[i].phy = i;
+			topo.connectors[i].hpdIndex = i;
+			topo.connectors[i].ddcLine = i;
+			topo.connectors[i].maxLinkRateMbps = 8100u;
+		}
+		SecondaryRoute routes[rdna4det::kNumPipes] {};
+		const uint32_t n = build_secondary_routes_from_topology(&topo, /*priOtg=*/0u, /*priDig=*/0u,
+		                                                        /*priLink=*/0u, /*priHpd=*/0u, routes);
+		expect(n == 3u &&
+		       routes[0].displayIndex == 1u && routes[1].displayIndex == 2u && routes[2].displayIndex == 3u &&
+		       routes[0].otg != routes[1].otg && routes[1].otg != routes[2].otg && routes[0].otg != routes[2].otg,
+		       "multi-display topology yields 3 distinct secondary displayIndex & OTG assignments");
+	}
+
+	// 2. Dynamic EDID+DPCD/CTA fallback ladder (strictly sink-derived, descending pixel clock, zero hardcoding).
+	{
+		uint8_t edid[256] {};
+		initBaseEdid(edid, 1u);
+		edid[20] = 0xB5u; // EDID 1.4 digital 10 bpc panel (bits 6:4 = 011)
+		// DTD0: 3840x2160@60 (533.25 MHz), DTD1: 2560x1440@60 (241.50 MHz), DTD2: 1920x1080@60 (148.50 MHz).
+		writeDtd(edid + 54u, 53325u, 3840u, 160u, 2160u, 62u, 48u, 32u, 3u, 5u, true, false);
+		writeDtd(edid + 72u, 24150u, 2560u, 160u, 1440u, 41u, 48u, 32u, 3u, 5u, true, false);
+		writeDtd(edid + 90u, 14850u, 1920u, 280u, 1080u, 45u, 88u, 44u, 4u, 5u, true, true);
+		fixChecksum(edid);
+
+		std::vector<uint8_t> db;
+		appendHdmi14Vsdb(db, 60u); // 300 MHz TMDS cap
+		appendCtaVics(db, { 16u, 4u }); // 1080p60 + 720p60
+		// Colorimetry DB (BT2020RGB) + HDR Static Metadata DB (SMPTE ST 2084 EOTF)
+		db.push_back(static_cast<uint8_t>((7u << 5) | 3u)); // Extended tag: Colorimetry (5)
+		db.push_back(0x05u);
+		db.push_back(0xC0u); // BT2020_YCC | BT2020_RGB
+		db.push_back(0x00u);
+		db.push_back(static_cast<uint8_t>((7u << 5) | 3u)); // Extended tag: HDR Static Metadata (6)
+		db.push_back(0x06u);
+		db.push_back(0x05u); // SDR + PQ (bit 2 = 0x04)
+		db.push_back(0x01u);
+		initCtaExt(edid + 128u, db);
+
+		// DP fallback ladder: HBR3 4-lane supports all 3 DTD timings in descending pixel clock order.
+		rdna4aux::DpcdCaps dpcd {};
+		dpcd.valid = true;
+		dpcd.dpcdRev = 0x14u;
+		dpcd.maxLinkRate = 0x1Eu;
+		dpcd.maxLaneCount = 4u;
+		dpcd.dscSupported = true;
+		const SecondaryFallbackLadder dpLad = build_dp_fallback_ladder(edid, 256u, dpcd, 8100u);
+		expect(dpLad.count >= 3u &&
+		       dpLad.modes[0].timing.width == 3840u &&
+		       dpLad.modes[1].timing.width == 2560u &&
+		       dpLad.modes[2].timing.width == 1920u &&
+		       dpLad.modes[0].pixelClockKhz > dpLad.modes[1].pixelClockKhz &&
+		       dpLad.modes[1].pixelClockKhz > dpLad.modes[2].pixelClockKhz,
+		       "DP dynamic fallback ladder orders sink EDID timings strictly descending by pixel clock");
+
+		// Narrower DPCD sink (HBR 2-lane) dynamically filters out modes exceeding link bandwidth.
+		rdna4aux::DpcdCaps narrowDpcd = dpcd;
+		narrowDpcd.maxLinkRate = 0x0Au;
+		narrowDpcd.maxLaneCount = 2u;
+		const SecondaryFallbackLadder narrowLad = build_dp_fallback_ladder(edid, 256u, narrowDpcd, 8100u);
+		expect(narrowLad.count >= 1u && narrowLad.modes[0].timing.width == 1920u,
+		       "DP dynamic fallback ladder filters out modes exceeding sink DPCD link capacity");
+
+		// HDMI fallback ladder under 300 MHz TMDS cap filters out 533 MHz 4K and orders 1440p -> 1080p -> 720p.
+		ScdcProbe scdc {};
+		scdc.attempted = true;
+		scdc.readable = false;
+		const SecondaryFallbackLadder hdmiLad = build_hdmi_fallback_ladder(edid, 256u, scdc, false);
+		expect(hdmiLad.count >= 2u &&
+		       hdmiLad.modes[0].pixelClockKhz <= 300000u &&
+		       hdmiLad.modes[0].pixelClockKhz > hdmiLad.modes[1].pixelClockKhz,
+		       "HDMI dynamic fallback ladder respects sink TMDS cap and orders rungs descending");
+
+		// Fallback abort policy: immediate abort on HPD drop, dead bus/budget/stopping/budget timeout;
+		// continues stepping down on recoverable link/mode failures within budget.
+		expect(!should_abort_secondary_fallback(true, Reason::PipeBringupFailed, 400ULL, kSecondaryFallbackBudgetMs, false),
+		       "fallback continues stepping down on PipeBringupFailed within budget with HPD high");
+		expect(!should_abort_secondary_fallback(true, Reason::FrlUnsupported, 400ULL, kSecondaryFallbackBudgetMs, false),
+		       "fallback continues stepping down on FrlUnsupported within budget with HPD high");
+		expect(should_abort_secondary_fallback(false, Reason::PipeBringupFailed, 100ULL, kSecondaryFallbackBudgetMs, false),
+		       "fallback aborts immediately when HPD drops");
+		expect(should_abort_secondary_fallback(true, Reason::BadEdid, 100ULL, kSecondaryFallbackBudgetMs, false),
+		       "fallback aborts immediately on AUX/DDC BadEdid failure");
+		expect(should_abort_secondary_fallback(true, Reason::CrbBudgetInsufficient, 100ULL, kSecondaryFallbackBudgetMs, false),
+		       "fallback aborts immediately on CRB/DET budget exhaustion");
+		expect(should_abort_secondary_fallback(true, Reason::PipeBringupFailed, kSecondaryFallbackBudgetMs, kSecondaryFallbackBudgetMs, false),
+		       "fallback aborts immediately when monotonic time budget is reached");
+		expect(should_abort_secondary_fallback(true, Reason::PipeBringupFailed, 100ULL, kSecondaryFallbackBudgetMs, true),
+		       "fallback aborts immediately on driver stop/S3 transition");
+
+		// 3. Per-display AGDC port state reflects real sink EDID/DPCD/HDR/bpc metadata instead of static 8bpc SDR.
+		SecondaryRoute dpRt {};
+		dpRt.otg = 1u; dpRt.dig = 1u; dpRt.link = 1u; dpRt.hpd = 1u; dpRt.auxLine = 1u; dpRt.isDp = true;
+		const rdna4_agdc_port_state dpAgdc =
+		    build_secondary_agdc_port_state(dpRt, dpLad.modes[0], edid, 256u, &dpcd, 0x1Eu, 4u);
+		expect(dpAgdc.valid == 1u && dpAgdc.connected == 1u && dpAgdc.is_dp == 1u &&
+		       dpAgdc.has_aux == 1u && dpAgdc.has_ddc == 0u &&
+		       dpAgdc.sink_max_bpc == 10u && dpAgdc.hdr_capable == 1u &&
+		       dpAgdc.dsc_supported == 1u && dpAgdc.trained_link_rate == 0x1Eu &&
+		       dpAgdc.trained_lanes == dpLad.modes[0].dpLanes &&
+		       dpAgdc.h_positive == 1u && dpAgdc.v_positive == 0u && dpAgdc.max_pipes == 4u,
+		       "DP secondary AGDC state publishes real sink max_bpc, HDR capability, DSC, link rate, and sync polarity");
+
+		SecondaryRoute hdmiRt {};
+		hdmiRt.otg = 2u; hdmiRt.dig = 2u; hdmiRt.link = 2u; hdmiRt.hpd = 2u; hdmiRt.ddcLine = 2u; hdmiRt.isDp = false;
+		const rdna4_agdc_port_state hdmiAgdc =
+		    build_secondary_agdc_port_state(hdmiRt, hdmiLad.modes[0], edid, 256u, nullptr, 0u, 4u);
+		expect(hdmiAgdc.valid == 1u && hdmiAgdc.connected == 1u && hdmiAgdc.is_dp == 0u &&
+		       hdmiAgdc.has_aux == 0u && hdmiAgdc.has_ddc == 1u &&
+		       hdmiAgdc.sink_max_bpc == 10u && hdmiAgdc.hdr_capable == 1u &&
+		       hdmiAgdc.dsc_supported == 0u && hdmiAgdc.trained_link_rate == 0u,
+		       "HDMI secondary AGDC state distinguishes HDMI/DDC transport and sink capabilities");
+	}
+
+	// 4. DualDisplayStateMachine: short-pulse wake from Faulted after cooldown + 3rd display plug while Active.
+	{
+		DualDisplayStateMachine sm {};
+		sm.init(true);
+		expect(sm.begin_boot_probe(true, true), "wake test enters Probing");
+		sm.complete_probe({}, {}, false, false, Reason::PipeBringupFailed, /*nowMs=*/1000ULL);
+		expect(sm.state == DualDisplayState::Faulted && sm.faultedAtMs == 1000ULL, "faultedAtMs recorded");
+		// Short pulse before cooldown is suppressed (prevents post-PHY-disable bounce storms).
+		expect(sm.on_hpd_event(true, 1000ULL + kShortPulseWakeCooldownMs - 1ULL, true) == HpdAction::None &&
+		       !sm.reprobePending,
+		       "short-pulse wake before cooldown stays suppressed");
+		// Short pulse at/after cooldown schedules debounced reprobe so sleeping monitor wakes without replug.
+		expect(sm.on_hpd_event(true, 1000ULL + kShortPulseWakeCooldownMs, true) == HpdAction::ScheduleReprobe &&
+		       sm.reprobePending && sm.poll_reprobe_due(1000ULL + kShortPulseWakeCooldownMs + sm.debounceMs),
+		       "short-pulse wake after cooldown wakes sleeping Faulted display without cable replug");
+
+		// Exhaust consecutive failure cap: further short-pulse wakes are bounded and refused.
+		sm.complete_probe({}, {}, false, false, Reason::PipeBringupFailed, 4000ULL);
+		expect(sm.on_hpd_event(true, 7000ULL, true) == HpdAction::ScheduleReprobe &&
+		       sm.poll_reprobe_due(7300ULL), "2nd bounded wake permitted");
+		sm.complete_probe({}, {}, false, false, Reason::PipeBringupFailed, 8000ULL);
+		expect(sm.consecutiveFailures >= sm.maxConsecutiveFailures, "retry cap reached");
+		expect(sm.on_hpd_event(true, 20000ULL, true) == HpdAction::None,
+		       "short-pulse wake stops once maxConsecutiveFailures is reached");
+
+		// Reset on unplug, bring up HPD1 Active, then long-plug HPD2 schedules reprobe for 3rd display.
+		expect(sm.on_hpd_event(false, 21000ULL, false) == HpdAction::None && sm.consecutiveFailures == 0u,
+		       "unplug resets failure counter");
+		expect(sm.begin_boot_probe(true, true), "re-probe after replug");
+		SecondaryRoute rt1 {};
+		rt1.otg = 1u; rt1.dig = 1u; rt1.link = 1u; rt1.pll = 1u; rt1.hpd = 1u; rt1.isDp = true; rt1.fromAtomBios = true;
+		HdmiNegotiatedMode okMode {};
+		okMode.ok = true; okMode.isDp = true; okMode.dpLanes = 4u;
+		sm.complete_probe(rt1, okMode, true, true, Reason::Ok, 22000ULL);
+		expect(sm.state == DualDisplayState::Active, "HPD1 Active");
+		expect(sm.on_hpd_event_for_pin(/*hpd=*/2u, /*senseHigh=*/true, 23000ULL, /*isShortPulse=*/false) == HpdAction::ScheduleReprobe &&
+		       sm.reprobePending && sm.reprobeHpd == 2u,
+		       "long HPD plug on additional free port while Active schedules multi-display reprobe");
+	}
+
+	// 5. disable_secondary_link_hw rolls back Step 1 PHY/DIG/SYMCLK/DCCG/DTO/OPTC/OTG without touching primary OTG0.
+	{
+		struct RollbackHw {
+			std::unordered_map<uint64_t, uint32_t> regs;
+			uint32_t phyDisableCount = 0u;
+			uint32_t dmubOffCount = 0u;
+			static uint64_t key(uint32_t seg, uint32_t off) { return (static_cast<uint64_t>(seg) << 32) | off; }
+			uint32_t rd(uint32_t seg, uint32_t off) const {
+				auto it = regs.find(key(seg, off));
+				return (it != regs.end()) ? it->second : 0u;
+			}
+			bool wr(uint32_t seg, uint32_t off, uint32_t val) {
+				if (seg == 2u && off >= rdna4modeset::kSeg2Otg0Control &&
+				    ((off - rdna4modeset::kSeg2Otg0Control) % rdna4modeset::kSeg2OtgStride) == 0u) {
+					if ((val & 1u) == 0u) val &= ~(1u << 16);
+				}
+				regs[key(seg, off)] = val;
+				return true;
+			}
+		} hwState;
+
+		// Primary active on OTG0/DIG0/LINK0, secondary live on OTG1/DIG1/LINK1.
+		hwState.regs[RollbackHw::key(2u, rdna4modeset::kSeg2Otg0Control)] = 0x10001u;
+		hwState.regs[RollbackHw::key(2u, rdna4modeset::kSeg2Otg0Control + rdna4modeset::kSeg2OtgStride)] = 0x10001u;
+		hwState.regs[RollbackHw::key(2u, rdna4modeset::kSeg2Dig0BeEnCntl)] = 1u;
+		hwState.regs[RollbackHw::key(2u, rdna4modeset::kSeg2Dig0BeEnCntl + rdna4modeset::kSeg2DigStride)] = 1u;
+		hwState.regs[RollbackHw::key(2u, rdna4modeset::kSeg2Dig0FeEnCntl)] = 1u;
+		hwState.regs[RollbackHw::key(2u, rdna4modeset::kSeg2Dig0FeEnCntl + rdna4modeset::kSeg2DigStride)] = 1u;
+		hwState.regs[RollbackHw::key(2u, kSeg2DccgGateDisable3)] =
+		    dccg_gate_disable3_mask(0u) | dccg_gate_disable3_mask(1u);
+		hwState.regs[RollbackHw::key(1u, kSeg1DccgGateDisable5)] = (1u << 0) | (1u << 1);
+		hwState.regs[RollbackHw::key(1u, rdna4modeset::kSeg1SymClkAClkEn + 0u)] = 0x111u;
+		hwState.regs[RollbackHw::key(1u, rdna4modeset::kSeg1SymClkAClkEn + 1u)] = 0x111u;
+
+		rdna4modeset::Hw hw {};
+		hw.cookie = &hwState;
+		hw.rdSeg = [](void *c, uint32_t s, uint32_t o) -> uint32_t { return static_cast<RollbackHw *>(c)->rd(s, o); };
+		hw.wrSeg = [](void *c, uint32_t s, uint32_t o, uint32_t v) -> bool { return static_cast<RollbackHw *>(c)->wr(s, o, v); };
+		hw.delayUs = [](void *, uint32_t) {};
+		hw.phyControl = [](void *c, uint32_t action, uint8_t, uint8_t, uint8_t, uint8_t) -> bool {
+			if (action == 2u) ++static_cast<RollbackHw *>(c)->phyDisableCount;
+			return true;
+		};
+
+		SecondaryRoute secRt {};
+		secRt.otg = 1u; secRt.dig = 1u; secRt.link = 1u; secRt.pll = 1u; secRt.hpd = 1u; secRt.isDp = true;
+
+		expect(!disable_secondary_link_hw(hw, secRt, /*primaryOtg=*/1u),
+		       "disable_secondary_link_hw refuses colliding primaryOtg");
+		expect(disable_secondary_link_hw(hw, secRt, /*primaryOtg=*/0u) &&
+		       hwState.phyDisableCount == 1u &&
+		       hwState.rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl + rdna4modeset::kSeg2DigStride) == 0u &&
+		       hwState.rd(2u, rdna4modeset::kSeg2Dig0FeEnCntl + rdna4modeset::kSeg2DigStride) == 0u &&
+		       (hwState.rd(2u, rdna4modeset::kSeg2Otg0Control + rdna4modeset::kSeg2OtgStride) & 0x10001u) == 0u &&
+		       hwState.rd(2u, kSeg2DccgGateDisable3) == dccg_gate_disable3_mask(0u) &&
+		       hwState.rd(1u, kSeg1DccgGateDisable5) == 1u &&
+		       hwState.rd(2u, rdna4modeset::kSeg2Otg0Control) == 0x10001u &&
+		       hwState.rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl) == 1u &&
+		       hwState.rd(2u, rdna4modeset::kSeg2Dig0FeEnCntl) == 1u,
+		       "disable_secondary_link_hw disables secondary PHY/DIG/clocks/OTG without disturbing primary OTG0");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -1814,6 +2045,7 @@ int main() {
 	test_atombios_routing_dp_and_frl_budget();
 	test_dynamic_det_handoff_roundtrip();
 	test_secondary_dp_cold_start_and_rollback();
+	test_multidisplay_fallback_and_agdc_metadata();
 	std::printf("dcn_hdmi_auto_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

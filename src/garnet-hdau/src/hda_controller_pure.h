@@ -1039,4 +1039,35 @@ inline uint32_t fillBdl(uint8_t *bdl, uint64_t pcmPhys, uint32_t bufferBytes,
 	return entries;
 }
 
+// Allow GarnetHDAU to wake from a slow-boot dormant timeout if GarnetDriver
+// publishes later, while still rejecting duplicate binds or shutdown races.
+constexpr bool hdau_can_accept_driver_publish(bool bindStarted,
+                                              bool dormant,
+                                              bool hasPendingDriver,
+                                              bool hasBoundDriver,
+                                              bool stopping) {
+	if (stopping || hasPendingDriver || hasBoundDriver) return false;
+	return !bindStarted || dormant;
+}
+
+enum class AudioFbChoice : uint8_t {
+	None = 0u,
+	Primary,
+	SecondaryFb,
+	SecondaryNub,
+};
+
+// Prefer primary framebuffer when it exposes an audio sink; otherwise fall back
+// to an active secondary GarnetFramebuffer or GarnetDisplayNub under the same GPU.
+constexpr AudioFbChoice hdau_select_audio_fb(bool primaryPresent,
+                                             bool primaryHasAudioSink,
+                                             bool secondaryFbPresent,
+                                             bool secondaryNubPresent) {
+	if (primaryPresent && primaryHasAudioSink) return AudioFbChoice::Primary;
+	if (secondaryFbPresent) return AudioFbChoice::SecondaryFb;
+	if (secondaryNubPresent) return AudioFbChoice::SecondaryNub;
+	if (primaryPresent) return AudioFbChoice::Primary;
+	return AudioFbChoice::None;
+}
+
 } // namespace rdna4hda

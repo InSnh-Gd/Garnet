@@ -533,6 +533,7 @@ void AMDGarnetPrimaryFramebuffer::stop(IOService *provider) {
             teardownAudioAndVrrLocked(drv, "stop");
             IOLockUnlock(fFbLock);
         }
+        rdna4dcn::audioCancelPropertyNotify(this);
         syncHardwareVbl(false, drv);
         syncHardwareHpd(false, drv);
         drv->release();
@@ -776,6 +777,11 @@ void AMDGarnetPrimaryFramebuffer::registerPeerWithDriver(GarnetDriver *driver) {
     if (!driver->snapshotDisplayState(&snap)) return;
 
     rdna4peer::PrimaryView pv = rdna4fbprimary::makePrimaryView(snap, getRegistryEntryID());
+    const uint32_t liveOtg = activeOtg();
+    if (liveOtg < 4u) {
+        pv.head = liveOtg;
+        pv.otg = liveOtg;
+    }
     const uint32_t st = driver->registerPrimaryFramebuffer(this, pv, &snap, nullptr);
     if (st == rdna4peer::kOk) {
         IOLockLock(fFbLock);
@@ -812,7 +818,6 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
     if (fPmRegistered && !fRegisteredPmChild && driver->s3OptInEnabled()) {
         fRegisteredPmChild = driver->registerFramebufferPowerChild(this);
     }
-    registerPeerWithDriver(driver);
 
     bool connected = false;
     bool edidChanged = false;
@@ -891,6 +896,9 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
         optimizeDet0AndUclkLocked(driver);
     }
     IOLockUnlock(fFbLock);
+
+    // Register primary peer AFTER live output discovery so PrimaryView carries the real OTG (0..3).
+    registerPeerWithDriver(driver);
 
     publishEdidProperty();
     publishTimingRangeProperty();
@@ -1207,14 +1215,28 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         }
 
         if (rc == kIOReturnSuccess) {
-            // Keep plane depth and fCurrentDepth consistent if DP modeset fell back from 10 to 8 bpc.
-            const IOIndex appliedDepth = (depth == 1 && fLinkBpc < 10u) ? 0 : depth;
-            if (appliedDepth != depth) {
-                (void)applyPlaneDepthOnlyLocked(appliedDepth);
+            if (!rdna4fbprimary::depth_supported_on_link(static_cast<int32_t>(depth), fLinkBpc)) {
+                // Never return kIOReturnSuccess for depth=1 when link fell back below 10 bpc:
+                // reconcile hardware plane to 8-bit ARGB8888 and fail closed so WindowServer
+                // retries with depth=0 instead of rendering ARGB2101010 into an 8-bit plane.
+                const IOReturn restoreRc = applyPlaneDepthOnlyLocked(0);
+                if (restoreRc == kIOReturnSuccess) {
+                    fCurrentMode  = displayMode;
+                    fCurrentDepth = 0;
+                    publishActiveModeDimsLocked();
+                    RDNA4LOG("primary-fb: rejected depth=1 on %u-bpc link; restored plane to depth=0",
+                             static_cast<unsigned>(fLinkBpc));
+                    rc = kIOReturnUnsupported;
+                } else {
+                    RDNA4LOG("primary-fb: rejected depth=1 on %u-bpc link and depth=0 restore failed (%#x)",
+                             static_cast<unsigned>(fLinkBpc), restoreRc);
+                    rc = kIOReturnIOError;
+                }
+            } else {
+                fCurrentMode  = displayMode;
+                fCurrentDepth = depth;
+                publishActiveModeDimsLocked();
             }
-            fCurrentMode  = displayMode;
-            fCurrentDepth = appliedDepth;
-            publishActiveModeDimsLocked();
         }
     }
 

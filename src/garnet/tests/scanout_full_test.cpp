@@ -76,7 +76,17 @@ void test_decide_and_header(Suite &s) {
         s.check(rdna4_sf_decide(&dc, &cc, &p) == want, label);
     };
     check_refuse([](rdna4_sf_dcn &dc, rdna4_sf_ctx &) { dc.dcn_ok = 0u; }, RDNA4_SF_R_NO_DCN, "no DCN refused");
-    check_refuse([](rdna4_sf_dcn &dc, rdna4_sf_ctx &) { dc.lit_otg = 1u; }, RDNA4_SF_R_OTG, "non-OTG0 refused");
+    check_refuse([](rdna4_sf_dcn &dc, rdna4_sf_ctx &) { dc.lit_otg = 1u; }, RDNA4_SF_R_OTG, "lit_otg!=expected_primary_otg refused");
+    check_refuse([](rdna4_sf_dcn &dc, rdna4_sf_ctx &cc) { dc.lit_otg = 4u; cc.expected_primary_otg = 4u; }, RDNA4_SF_R_OTG, "out-of-range OTG4 refused");
+    for (uint32_t otg = 1u; otg < 4u; ++otg) {
+        rdna4_sf_dcn dc = d;
+        rdna4_sf_ctx cc = c;
+        dc.lit_otg = otg;
+        cc.expected_primary_otg = otg;
+        rdna4_sf_plan p{};
+        s.check(rdna4_sf_decide(&dc, &cc, &p) == RDNA4_SF_OK && p.which == 2u,
+                "non-0 UEFI GOP primary OTG matching expected_primary_otg accepted");
+    }
     check_refuse([](rdna4_sf_dcn &, rdna4_sf_ctx &cc) { cc.fm_test_held = 1u; }, RDNA4_SF_R_TEST_PATTERN, "test pattern refused");
     check_refuse([](rdna4_sf_dcn &dc, rdna4_sf_ctx &) { dc.pending = 1u; }, RDNA4_SF_R_FLIP_PENDING, "flip pending refused");
     check_refuse([](rdna4_sf_dcn &dc, rdna4_sf_ctx &) { dc.primary += 0x1000u; }, RDNA4_SF_R_FLIP_PENDING, "primary!=earliest refused");

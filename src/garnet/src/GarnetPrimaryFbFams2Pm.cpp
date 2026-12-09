@@ -943,6 +943,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                                  fActiveOutput.otg, wr.ok ? 1u : 0u, wr.pixelClockSet ? 1u : 0u,
                                  wr.encoderSetup ? 1u : 0u, wr.phyEnabled ? 1u : 0u,
                                  wr.streamUnblanked ? 1u : 0u);
+                        if (!wr.ok) needFullRetrain = true;
+                    }
+                    if (!needFullRetrain &&
+                        !rdna4modeset::programPlaneFormat(hw, fActiveOutput.otg,
+                                                          static_cast<int32_t>(fCurrentDepth))) {
+                        RDNA4LOG("primary-fb: DPMS fast wake plane format sync failed otg=%u depth=%d — retraining",
+                                 fActiveOutput.otg, static_cast<int>(fCurrentDepth));
+                        needFullRetrain = true;
                     }
                 }
             }
@@ -1173,25 +1181,35 @@ void AMDGarnetPrimaryFramebuffer::onSystemWake(GarnetDriver *driver) {
         } else {
             (void)pinUclkForModesetLocked(driver);
             bool wakeNeedsRetrain = false;
-            if (fActiveOutput.found && fActiveOutput.isDp && fActiveOutput.auxValid &&
-                rdna4dcn::bind(driver) == 0u) {
+            if (fActiveOutput.found && rdna4dcn::bind(driver) == 0u) {
                 rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
                 if (txn.ok) {
                     PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-wake", fMaxDispClkKhz, fMaxDppClkKhz };
-                    const rdna4ddcpad::DdcPadHw padHw = make_ddc_pad_hw(&cookie);
-                    if (fActiveOutput.aux < rdna4ddcpad::kMaxDdcLines &&
-                        rdna4ddcpad::set_ddc_pad_mode(padHw, static_cast<uint8_t>(fActiveOutput.aux), /*i2cMode=*/false)) {
-                        RDNA4LOG("primary-fb: wake restored DP AUX%u pads to AUX mode", fActiveOutput.aux);
+                    if (fActiveOutput.isDp && fActiveOutput.auxValid) {
+                        const rdna4ddcpad::DdcPadHw padHw = make_ddc_pad_hw(&cookie);
+                        if (fActiveOutput.aux < rdna4ddcpad::kMaxDdcLines &&
+                            rdna4ddcpad::set_ddc_pad_mode(padHw, static_cast<uint8_t>(fActiveOutput.aux), /*i2cMode=*/false)) {
+                            RDNA4LOG("primary-fb: wake restored DP AUX%u pads to AUX mode", fActiveOutput.aux);
+                        }
+                        if (fHpdRecoverAllowed && fActiveOutput.hpd < rdna4hpd::kMaxHpdPins &&
+                            fActiveOutput.dig < rdna4hpd::kMaxDigInsts) {
+                            const uint32_t hs   = rdna4dcn::readSeg(2u, rdna4hpd::hpd_status_reg(fActiveOutput.hpd));
+                            const uint32_t fifo = rdna4dcn::readSeg(2u, rdna4hpd::dig_fifo_ctrl0_reg(fActiveOutput.dig));
+                            const uint32_t vid  = rdna4dcn::readSeg(2u, rdna4modeset::kSeg2Dp0VidStreamCntl +
+                                                                    fActiveOutput.dig * rdna4hpd::kSeg2DigStride);
+                            if (rdna4hpd::hpd_sense_connected(hs) &&
+                                (rdna4hpd::dig_fifo_has_error(fifo) || vid == 0xFFFFFFFFu ||
+                                 (vid & 0x00010001u) != 0x00010001u)) {
+                                wakeNeedsRetrain = true;
+                            }
+                        }
                     }
-                    if (fHpdRecoverAllowed && fActiveOutput.hpd < rdna4hpd::kMaxHpdPins &&
-                        fActiveOutput.dig < rdna4hpd::kMaxDigInsts) {
-                        const uint32_t hs   = rdna4dcn::readSeg(2u, rdna4hpd::hpd_status_reg(fActiveOutput.hpd));
-                        const uint32_t fifo = rdna4dcn::readSeg(2u, rdna4hpd::dig_fifo_ctrl0_reg(fActiveOutput.dig));
-                        const uint32_t vid  = rdna4dcn::readSeg(2u, rdna4modeset::kSeg2Dp0VidStreamCntl +
-                                                                fActiveOutput.dig * rdna4hpd::kSeg2DigStride);
-                        if (rdna4hpd::hpd_sense_connected(hs) &&
-                            (rdna4hpd::dig_fifo_has_error(fifo) || vid == 0xFFFFFFFFu ||
-                             (vid & 0x00010001u) != 0x00010001u)) {
+                    if (!wakeNeedsRetrain) {
+                        const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+                        if (!rdna4modeset::programPlaneFormat(hw, fActiveOutput.otg,
+                                                              static_cast<int32_t>(fCurrentDepth))) {
+                            RDNA4LOG("primary-fb: S3 fast wake plane format sync failed otg=%u depth=%d — retraining",
+                                     fActiveOutput.otg, static_cast<int>(fCurrentDepth));
                             wakeNeedsRetrain = true;
                         }
                     }

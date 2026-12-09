@@ -533,8 +533,8 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     if (_pso) [_cb rdna4RetainEncoded:_pso];
     for (uint32_t i = 0u; i < 31u; ++i) {
         if (_st.buf[i].b) [_cb rdna4RetainEncoded:_st.buf[i].b];
-        if (_accel[i]) [_cb rdna4RetainEncoded:_accel[i]];
-        if (_ift[i]) [_cb rdna4RetainEncoded:_ift[i]];
+        if (_rt.as[i]) [_cb rdna4RetainEncoded:_rt.as[i]];
+        if (_rt.ift[i]) [_cb rdna4RetainEncoded:_rt.ift[i]];
     }
     for (uint32_t i = 0u; i < GM_STAGE_MAX_TEXS && i < 128u; ++i) {
         if (_st.tex[i]) [_cb rdna4RetainEncoded:_st.tex[i]];
@@ -669,9 +669,6 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         _rt.as[idx] = nil;
         _rt.ift[idx] = nil;
         _rt.iftMask &= ~(1u << idx);
-        _accel[idx] = nil;
-        _ift[idx] = nil;
-        _iftMask &= ~(1u << idx);
     }
     rdna4_stage_set_buf(&_slots, (uint32_t)idx, b, (uint64_t)off);
     if (idx < 31u) {
@@ -922,14 +919,11 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     [self setBuffer:(id<MTLBuffer>)backing offset:0 atIndex:idx];
     if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
         _rt.ift[idx] = ift;
-        _ift[idx] = ift;
         if (ift) {
             _rt.iftMask |= (1u << idx);
-            _iftMask |= (1u << idx);
             [_cb rdna4MarkIndirectArgbufOrRT];
         } else {
             _rt.iftMask &= ~(1u << idx);
-            _iftMask &= ~(1u << idx);
         }
         [self rdna4OwnResource:ift kind:RDNA4_RESOURCE_BUFFER fragment:NO index:idx];
     }
@@ -944,14 +938,11 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                                          id tbl = ifts[idx - range.location];
                                          if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
                                              self->_rt.ift[idx] = tbl;
-                                             self->_ift[idx] = tbl;
                                              if (tbl) {
                                                  self->_rt.iftMask |= (1u << idx);
-                                                 self->_iftMask |= (1u << idx);
                                                  [self->_cb rdna4MarkIndirectArgbufOrRT];
                                              } else {
                                                  self->_rt.iftMask &= ~(1u << idx);
-                                                 self->_iftMask &= ~(1u << idx);
                                              }
                                              [self rdna4OwnResource:tbl kind:RDNA4_RESOURCE_BUFFER fragment:NO index:idx];
                                          }
@@ -962,11 +953,6 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     if ([_cb rdna4Error]) return;
     if (as) (void)[self rdna4EnsureGfxForCompute];
     if (!rdna4_rt_encoder_bind_accel(_cb, _dev, "compute", &_rt, as, idx)) return;
-    if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
-        _accel[idx] = _rt.as[idx];
-        _ift[idx] = _rt.ift[idx];
-        _iftMask = _rt.iftMask;
-    }
     rdna4_stage_set_buf(&_slots, (uint32_t)idx, nil, 0ull);
     if (idx < 31u) {
         memset(&_st.buf[idx], 0, sizeof(_st.buf[idx]));
@@ -1065,7 +1051,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     if (needSet0) {
         if (!gm_v4_bind_stage_set0_dirty(_cb, _dev, _vkCmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                          RDNA4X_V4_STAGE_KERNEL, layout, dsl, usePush,
-                                         plan, &_slots, cin, _accel, &_dd)) {
+                                         plan, &_slots, cin, _rt.as, &_dd)) {
             return NO;
         }
         _boundSet0Layout = layout;
@@ -1830,15 +1816,10 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     _st = parentState;
     _slots = parentSlots;
     _rt = parentRt;
-    for (NSUInteger i = 0; i < 31u; ++i) {
-        _accel[i] = _rt.as[i];
-        _ift[i] = _rt.ift[i];
-    }
-    _iftMask = _rt.iftMask;
     [self rdna4OwnResource:_pso kind:RDNA4_RESOURCE_PIPELINE fragment:NO index:0];
     for (NSUInteger i = 0; i < 31u; ++i) {
         [self rdna4OwnResource:_st.buf[i].b kind:RDNA4_RESOURCE_BUFFER fragment:NO index:i];
-        [self rdna4OwnResource:_accel[i] kind:RDNA4_RESOURCE_ACCEL fragment:NO index:i];
+        [self rdna4OwnResource:_rt.as[i] kind:RDNA4_RESOURCE_ACCEL fragment:NO index:i];
     }
     _threadgroupBytes = parentTgBytes;
     memcpy(_tgMemLengths, parentTgLengths, sizeof(_tgMemLengths));

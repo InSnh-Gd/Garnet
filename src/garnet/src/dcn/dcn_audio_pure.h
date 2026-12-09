@@ -764,6 +764,50 @@ inline ProgramResult configureDisplayAudio(const AudioHw &hw, const rdna4aux::Ac
 		res.azaliaProgrammed = azOk;
 	}
 
+	// 3 & 4. HPO DP 2.0/2.1 UHBR audio path (APG0..3 + DP_STREAM_ENC_AUDIO_CONTROL + DP_SYM32_ENC_SDP_AUDIO_CONTROL0).
+	if (out.isDp && out.isHpo) {
+		const uint32_t se = out.hpoStreamEnc;
+		if (se >= kMaxDigInstances) return res;
+		const uint32_t hoff = se * rdna4uhbr::kSeg2HpoStride;
+		const uint32_t audCtl = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2DpStreamEnc0AudioCntl + hoff);
+		if (audCtl == 0xffffffffu) return res;
+		if (!hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2DpStreamEnc0AudioCntl + hoff,
+		               (audCtl & ~7u) | (cfg.endpoint & 7u))) {
+			return res;
+		}
+		const uint32_t apgMem = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0MemPwr + hoff);
+		if (apgMem == 0xffffffffu ||
+		    !hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0MemPwr + hoff, (apgMem & ~0x30u) | 1u)) {
+			return res;
+		}
+		const uint32_t apgCtl = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0Control + hoff);
+		if (apgCtl == 0xffffffffu) return res;
+		(void)hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0Control + hoff, apgCtl | 2u);
+		(void)hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0Control + hoff, apgCtl & ~2u);
+		const uint32_t apgPkt = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0PacketControl + hoff);
+		if (apgPkt != 0xffffffffu) {
+			(void)hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0PacketControl + hoff, apgPkt | 4u);
+		}
+		const uint32_t apgCtl2 = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0Control2 + hoff);
+		if (apgCtl2 == 0xffffffffu ||
+		    !hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0Control2 + hoff, apgCtl2 | 1u)) {
+			return res;
+		}
+		res.afmtProgrammed = true;
+
+		const uint32_t sdpAud = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2DpSym32Enc0SdpAudio0 + hoff);
+		const uint32_t sdpCtl = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2DpSym32Enc0SdpCntl + hoff);
+		if (sdpAud == 0xffffffffu || sdpCtl == 0xffffffffu) return res;
+		if (!hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2DpSym32Enc0SdpAudio0 + hoff, sdpAud | 0x07u) ||
+		    !hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2DpSym32Enc0SdpCntl + hoff, sdpCtl | 1u)) {
+			return res;
+		}
+		res.dpAudN = kDpSecAudNDefault;
+		res.transportProgrammed = true;
+		res.ok = true;
+		return res;
+	}
+
 	// 3. Enable DIG AFMT audio clock, bind AFMT source to endpoint, and configure IEC 60958 + packet ctrl.
 	const uint32_t afmtClkPrev = hw.rdSeg2(hw.cookie, kSeg2Dig0AfmtCntl + db);
 	if (afmtClkPrev == 0xffffffffu) return res;
@@ -883,6 +927,25 @@ inline bool disableDisplayAudio(const AudioHw &hw, const rdna4aux::ActiveOutput 
 	if (!hw.rdSeg2 || !hw.wrSeg2 || !out.found || out.dig >= kMaxDigInstances) return false;
 	const uint32_t db = out.dig * kSeg2DigStride;
 	bool ok = true;
+
+	if (out.isDp && out.isHpo) {
+		const uint32_t se = out.hpoStreamEnc;
+		if (se < kMaxDigInstances) {
+			const uint32_t hoff = se * rdna4uhbr::kSeg2HpoStride;
+			const uint32_t sdpAud = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2DpSym32Enc0SdpAudio0 + hoff);
+			if (sdpAud != 0xffffffffu) {
+				ok = hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2DpSym32Enc0SdpAudio0 + hoff, sdpAud & ~0x0fu) && ok;
+			}
+			const uint32_t apgCtl2 = hw.rdSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0Control2 + hoff);
+			if (apgCtl2 != 0xffffffffu) {
+				ok = hw.wrSeg2(hw.cookie, rdna4uhbr::kSeg2Apg0Control2 + hoff, apgCtl2 & ~1u) && ok;
+			}
+		}
+		if (hw.wrAzaliaSeg2 && endpoint < kMaxAzaliaEndpoints) {
+			(void)writeAzaliaIndirect(hw, endpoint, kAzIxHotPlugCtrl, 0u);
+		}
+		return ok;
+	}
 
 	if (out.isDp) {
 		const uint32_t secPrev = hw.rdSeg2(hw.cookie, kSeg2Dp0SecCntl + db);

@@ -76,6 +76,7 @@ TESTS += $(BUILD)/native_agdc_test
 TESTS += $(BUILD)/mes_kern_gfx_test
 TESTS += $(BUILD)/smu14_od_layout_test
 TESTS += $(BUILD)/garnet_fan_control_test
+TESTS += $(BUILD)/dcn41_uhbr_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -226,10 +227,13 @@ $(BUILD)/edid_modes_test: edid_modes_test.cpp $(SRC)/dcn/edid_modes_pure.h | $(B
 $(BUILD)/dp_edid_aux_test: dp_edid_aux_test.cpp $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) dp_edid_aux_test.cpp -o $@
 
-$(BUILD)/dcn41_modeset_test: dcn41_modeset_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_modeset_resize_pure.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_hazard_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+$(BUILD)/dcn41_modeset_test: dcn41_modeset_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dcn41_modeset_resize_pure.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_hazard_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_modeset_test.cpp -o $@
 
-$(BUILD)/dcn_dsc_hdr_test: dcn_dsc_hdr_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_modeset_resize_pure.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_hazard_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+$(BUILD)/dcn41_uhbr_test: dcn41_uhbr_test.cpp $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn_audio_pure.h $(SRC)/dcn/dcn_vrr_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_allow_ranges.h ../../dcn41/dcn41_dmub.h ../../dcn41/dcn41_dmub.c ../../dcn41/dcn41_core.c | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_uhbr_test.cpp -x c++ ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_core.c ../../dcn41/dcn41_dmub.c -o $@
+
+$(BUILD)/dcn_dsc_hdr_test: dcn_dsc_hdr_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dcn41_modeset_resize_pure.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_hazard_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_dsc_hdr_test.cpp -o $@
 
 $(BUILD)/dcn41_cursor_test: dcn41_cursor_test.cpp $(SRC)/dcn/dcn41_cursor_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_regs.h | $(BUILD)
@@ -250,7 +254,7 @@ $(BUILD)/garnet_irq_wait_test: garnet_irq_wait_test.cpp $(SRC)/amd/garnet_irq_wa
 $(BUILD)/dcn41_vbl_irq_test: dcn41_vbl_irq_test.cpp $(SRC)/dcn/dcn41_vbl_irq_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) dcn41_vbl_irq_test.cpp -o $@
 
-$(BUILD)/dcn41_dpms_test: dcn41_dpms_test.cpp $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_ddc_pad_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+$(BUILD)/dcn41_dpms_test: dcn41_dpms_test.cpp $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_uhbr_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/dcn41_ddc_pad_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) dcn41_dpms_test.cpp -o $@
 
 $(BUILD)/garnet_power_policy_test: garnet_power_policy_test.cpp $(SRC)/amd/garnet_power_policy_pure.h $(SRC)/amd/garnet_compute_power_pure.h $(SRC)/amd/garnet_vcn_control_pure.h | $(BUILD)

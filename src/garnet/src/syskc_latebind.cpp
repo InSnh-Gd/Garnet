@@ -132,6 +132,7 @@ struct LateBindState {
     IOLock            *lock                 { nullptr };
     bool               attempted            { false };
     bool               armed                { false };
+    bool               ddcSupported         { false };
     bool               compiledLateBind     { false };
     uint32_t           personalityPublished { 0u };
     uint32_t           holdReleased         { 0u };
@@ -145,6 +146,9 @@ struct LateBindState {
 
     uint32_t           fbParentClassSize    { 0u };
     uint32_t           fbInstanceBytes      { 0u };
+    uint32_t           fbNSlots             { 0u };
+    uint16_t           fbConvertCursorSlot  { kInvalidVtableSlot };
+    bool               hasFbConvertCursorSlot { false };
     PrimaryFbSlotMap   fbSlots              {};
     const OSMetaClass *fbParentMeta         { nullptr };
     const uintptr_t   *fbParentVt           { nullptr };
@@ -437,7 +441,8 @@ struct SysKcResolveScratch {
     SubimageMeta                        accDiskMeta;
     SubimageMeta                        liveMeta;
     SubimageMeta                        liveAccHdrMeta;
-    SymbolQuery                         queries[23];
+    SymbolQuery                         coreQueries[5];
+    OptionalDdcSymbols                  ddcSyms;
     PrimaryFbResolvedLayout             fbLayout;
     IOI2CResolvedLayout                 i2cLayout;
     IODisplayParamHandlerResolvedLayout paramLayout;
@@ -451,17 +456,17 @@ struct SysKcResolveScratch {
 
 LateBindStatus resolve_and_verify_syskc(bool registerClasses, bool requestDemandLoad) {
     const OSMetaClass *liveFbMeta    = lookup_metaclass("IOFramebuffer");
+    const OSMetaClass *liveAccMeta   = lookup_metaclass("IOGraphicsAccelerator2");
+    if (requestDemandLoad && (!liveFbMeta || !liveAccMeta)) {
+        demand_load_syskc_families(!liveFbMeta, !liveAccMeta);
+        if (!liveFbMeta)  liveFbMeta  = lookup_metaclass("IOFramebuffer");
+        if (!liveAccMeta) liveAccMeta = lookup_metaclass("IOGraphicsAccelerator2");
+    }
+    if (!liveFbMeta || !liveAccMeta) return LateBindStatus::kMissingSymbol;
+
+    // Optional DDC metaclasses (miss disables DDC tier only, never PrimaryFB).
     const OSMetaClass *liveI2cMeta   = lookup_metaclass("IOI2CInterface");
     const OSMetaClass *liveParamMeta = lookup_metaclass("IODisplayParameterHandler");
-    const OSMetaClass *liveAccMeta   = lookup_metaclass("IOGraphicsAccelerator2");
-    if (requestDemandLoad && (!liveFbMeta || !liveI2cMeta || !liveParamMeta || !liveAccMeta)) {
-        demand_load_syskc_families(!liveFbMeta || !liveI2cMeta || !liveParamMeta, !liveAccMeta);
-        if (!liveFbMeta)    liveFbMeta    = lookup_metaclass("IOFramebuffer");
-        if (!liveI2cMeta)   liveI2cMeta   = lookup_metaclass("IOI2CInterface");
-        if (!liveParamMeta) liveParamMeta = lookup_metaclass("IODisplayParameterHandler");
-        if (!liveAccMeta)   liveAccMeta   = lookup_metaclass("IOGraphicsAccelerator2");
-    }
-    if (!liveFbMeta || !liveI2cMeta || !liveParamMeta || !liveAccMeta) return LateBindStatus::kMissingSymbol;
 
     const uint32_t liveFbClassSize = liveFbMeta->getClassSize();
 #if GARNET_BOOTKC_LATEBIND
@@ -480,19 +485,21 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses, bool requestDemand
 #endif
     if (fbLaySt != LateBindStatus::kOk) return fbLaySt;
 
-    const uint32_t liveI2cClassSize = liveI2cMeta->getClassSize();
-    const uint32_t i2cExtraOff = (liveI2cClassSize + 15u) & ~15u;
-    const uint32_t i2cInstBytes = i2cExtraOff + static_cast<uint32_t>(sizeof(LateI2CExtra));
-    const LateBindStatus i2cLaySt =
-        validate_late_instance_layout(liveI2cClassSize, i2cExtraOff, i2cInstBytes);
-    if (i2cLaySt != LateBindStatus::kOk) return i2cLaySt;
-
-    const uint32_t liveParamClassSize = liveParamMeta->getClassSize();
-    const uint32_t paramExtraOff = (liveParamClassSize + 15u) & ~15u;
-    const uint32_t paramInstBytes = paramExtraOff + static_cast<uint32_t>(sizeof(LateParamHandlerExtra));
-    const LateBindStatus paramLaySt =
-        validate_late_instance_layout(liveParamClassSize, paramExtraOff, paramInstBytes);
-    if (paramLaySt != LateBindStatus::kOk) return paramLaySt;
+    uint32_t liveI2cClassSize = 0u, i2cExtraOff = 0u, i2cInstBytes = 0u;
+    uint32_t liveParamClassSize = 0u, paramExtraOff = 0u, paramInstBytes = 0u;
+    bool ddcCandidate = (liveI2cMeta != nullptr && liveParamMeta != nullptr);
+    if (ddcCandidate) {
+        liveI2cClassSize = liveI2cMeta->getClassSize();
+        i2cExtraOff = (liveI2cClassSize + 15u) & ~15u;
+        i2cInstBytes = i2cExtraOff + static_cast<uint32_t>(sizeof(LateI2CExtra));
+        liveParamClassSize = liveParamMeta->getClassSize();
+        paramExtraOff = (liveParamClassSize + 15u) & ~15u;
+        paramInstBytes = paramExtraOff + static_cast<uint32_t>(sizeof(LateParamHandlerExtra));
+        if (validate_late_instance_layout(liveI2cClassSize, i2cExtraOff, i2cInstBytes) != LateBindStatus::kOk ||
+            validate_late_instance_layout(liveParamClassSize, paramExtraOff, paramInstBytes) != LateBindStatus::kOk) {
+            ddcCandidate = false;
+        }
+    }
 
     SysKcResolveScratch *sc = static_cast<SysKcResolveScratch *>(IOMalloc(sizeof(SysKcResolveScratch)));
     if (!sc) return LateBindStatus::kReadFailed;
@@ -631,51 +638,34 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses, bool requestDemand
         return LateBindStatus::kReadFailed;
     }
 
-    sc->queries[0]  = { kSymIOFramebufferMeta,            0ULL, false };
-    sc->queries[1]  = { kSymIOFramebufferVtable,          0ULL, false };
-    sc->queries[2]  = { kSymIOFramebufferC2,              0ULL, false };
-    sc->queries[3]  = { kSymIOFramebufferD2,              0ULL, false };
-    sc->queries[4]  = { kSymIOFramebufferHandleEvent,     0ULL, false };
-    sc->queries[5]  = { kSymIOI2CInterfaceMeta,           0ULL, false };
-    sc->queries[6]  = { kSymIOI2CInterfaceVtable,         0ULL, false };
-    sc->queries[7]  = { kSymIOI2CInterfaceC2,             0ULL, false };
-    sc->queries[8]  = { kSymIOI2CInterfaceD2,             0ULL, false };
-    sc->queries[9]  = { kSymIOI2CInterfaceRegisterI2C,    0ULL, false };
-    sc->queries[10] = { kSymIODisplayParamHandlerMeta,    0ULL, false };
-    sc->queries[11] = { kSymIODisplayParamHandlerVtable,  0ULL, false };
-    sc->queries[12] = { kSymIODisplayParamHandlerC2,      0ULL, false };
-    sc->queries[13] = { kSymIODisplayParamHandlerD2,      0ULL, false };
-    sc->queries[14] = { kSymIODisplayAddParameter,        0ULL, false };
-    sc->queries[15] = { kSymIODisplaySetParameter,        0ULL, false };
-    sc->queries[16] = { kSymIODisplayParametersKey,       0ULL, false };
-    sc->queries[17] = { kSymIODisplayBrightnessKey,       0ULL, false };
-    sc->queries[18] = { kSymIODisplayContrastKey,         0ULL, false };
-    sc->queries[19] = { kSymIODisplaySpeakerVolumeKey,    0ULL, false };
-    sc->queries[20] = { kSymIODisplayAudioMuteKey,        0ULL, false };
-    sc->queries[21] = { kSymIODisplayParametersCommitKey, 0ULL, false };
-    sc->queries[22] = { kSymIODisplayCapabilityStringKey, 0ULL, false };
+    sc->coreQueries[0] = { kSymIOFramebufferMeta,        0ULL, false };
+    sc->coreQueries[1] = { kSymIOFramebufferVtable,      0ULL, false };
+    sc->coreQueries[2] = { kSymIOFramebufferC2,          0ULL, false };
+    sc->coreQueries[3] = { kSymIOFramebufferD2,          0ULL, false };
+    sc->coreQueries[4] = { kSymIOFramebufferHandleEvent, 0ULL, false };
     st = resolve_symtab_queries(nlistBuf, sc->gfxMeta.nsyms, strBuf, sc->gfxMeta.strsize,
-                                sc->queries, 23u);
+                                sc->coreQueries, 5u);
     if (st != LateBindStatus::kOk) {
         freeGfxSymtab();
         return st;
     }
 
+    if (ddcCandidate) {
+        ddcCandidate = resolve_optional_ddc_symbols(
+            nlistBuf, sc->gfxMeta.nsyms, strBuf, sc->gfxMeta.strsize, sc->ddcSyms);
+        if (!ddcCandidate) {
+            RDNA4LOG("bootkc-latebind: optional DDC symbol tier incomplete; disabling late-bound DDC only");
+        }
+    }
+
     uint64_t slide = 0ULL;
-    const uint64_t liveFbAddr    = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(liveFbMeta));
-    const uint64_t liveI2cAddr   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(liveI2cMeta));
-    const uint64_t liveParamAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(liveParamMeta));
-    const uint64_t liveAccAddr   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(liveAccMeta));
-    st = verify_dual_anchor_slide(liveFbAddr, sc->queries[0].diskAddr,
+    const uint64_t liveFbAddr  = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(liveFbMeta));
+    const uint64_t liveAccAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(liveAccMeta));
+    st = verify_dual_anchor_slide(liveFbAddr, sc->coreQueries[0].diskAddr,
                                   liveAccAddr, diskAccMetaAddr, slide);
     if (st != LateBindStatus::kOk) {
         freeGfxSymtab();
         return st;
-    }
-    if (liveI2cAddr != sc->queries[5].diskAddr + slide ||
-        liveParamAddr != sc->queries[10].diskAddr + slide) {
-        freeGfxSymtab();
-        return LateBindStatus::kSlideMismatch;
     }
 
     const uint64_t liveGfxHdrAddr = sc->gfxSlice.vmaddr + slide;
@@ -702,23 +692,12 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses, bool requestDemand
         freeGfxSymtab();
         return LateBindStatus::kNonCanonicalAddress;
     }
-    const uint64_t liveFbC2     = sc->queries[2].diskAddr + slide;
-    const uint64_t liveFbD2     = sc->queries[3].diskAddr + slide;
-    const uint64_t liveFbHe     = sc->queries[4].diskAddr + slide;
-    const uint64_t liveI2cC2    = sc->queries[7].diskAddr + slide;
-    const uint64_t liveI2cD2    = sc->queries[8].diskAddr + slide;
-    const uint64_t liveI2cReg   = sc->queries[9].diskAddr + slide;
-    const uint64_t liveParamC2  = sc->queries[12].diskAddr + slide;
-    const uint64_t liveParamD2  = sc->queries[13].diskAddr + slide;
-    const uint64_t liveDispAddP = sc->queries[14].diskAddr + slide;
-    const uint64_t liveDispSetP = sc->queries[15].diskAddr + slide;
-    const uint64_t nonVirtAddrs[10] = {
-        liveFbC2, liveFbD2, liveFbHe,
-        liveI2cC2, liveI2cD2, liveI2cReg,
-        liveParamC2, liveParamD2, liveDispAddP, liveDispSetP
-    };
-    for (uint32_t i = 0u; i < 10u; ++i) {
-        const uint64_t fnAddr = nonVirtAddrs[i];
+    const uint64_t liveFbC2 = sc->coreQueries[2].diskAddr + slide;
+    const uint64_t liveFbD2 = sc->coreQueries[3].diskAddr + slide;
+    const uint64_t liveFbHe = sc->coreQueries[4].diskAddr + slide;
+    const uint64_t coreNonVirtAddrs[3] = { liveFbC2, liveFbD2, liveFbHe };
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        const uint64_t fnAddr = coreNonVirtAddrs[i];
         uint8_t prologue[8] {};
         if (fnAddr >= textLo && fnAddr + 8ULL <= textHi) {
             memcpy(prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(fnAddr)), 8u);
@@ -730,31 +709,13 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses, bool requestDemand
         }
     }
 
-    uint64_t liveKeyAddrs[kDisplayKeyCount] {};
-    for (uint32_t i = 0u; i < kDisplayKeyCount; ++i) {
-        const uint64_t keyAddr = sc->queries[16u + i].diskAddr + slide;
-        if (!is_canonical_kernel_addr(keyAddr) || (keyAddr & 7ULL) != 0ULL) {
-            freeGfxSymtab();
-            return LateBindStatus::kNonCanonicalAddress;
-        }
-        liveKeyAddrs[i] = keyAddr;
-    }
-
-    const uint64_t liveFbVtAddr    = sc->queries[1].diskAddr + slide;
-    const uint64_t liveI2cVtAddr   = sc->queries[6].diskAddr + slide;
-    const uint64_t liveParamVtAddr = sc->queries[11].diskAddr + slide;
-    if (!is_canonical_kernel_addr(liveFbVtAddr) ||
-        !is_canonical_kernel_addr(liveI2cVtAddr) ||
-        !is_canonical_kernel_addr(liveParamVtAddr)) {
+    const uint64_t liveFbVtAddr = sc->coreQueries[1].diskAddr + slide;
+    if (!is_canonical_kernel_addr(liveFbVtAddr)) {
         freeGfxSymtab();
         return LateBindStatus::kNonCanonicalAddress;
     }
     const uintptr_t *liveFbVt =
         reinterpret_cast<const uintptr_t *>(static_cast<uintptr_t>(liveFbVtAddr));
-    const uintptr_t *liveI2cVt =
-        reinterpret_cast<const uintptr_t *>(static_cast<uintptr_t>(liveI2cVtAddr));
-    const uintptr_t *liveParamVt =
-        reinterpret_cast<const uintptr_t *>(static_cast<uintptr_t>(liveParamVtAddr));
     uint32_t probeSlots = 0u;
     if ((st = measure_vtable_slots(liveFbVt, kIOFramebufferMinSlots, kMaxVtableSlots, probeSlots)) !=
         LateBindStatus::kOk) {
@@ -790,14 +751,6 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses, bool requestDemand
     freeGfxSymtab();
     if (st != LateBindStatus::kOk) return st;
 
-    st = resolve_ioi2cinterface_layout(liveI2cVt, liveI2cClassSize, pureVirtAddr,
-                                       sc->fbLayout.slots.stop, sc->i2cLayout);
-    if (st != LateBindStatus::kOk) return st;
-
-    st = resolve_iodisplay_param_handler_layout(liveParamVt, liveParamClassSize, pureVirtAddr,
-                                                sc->fbLayout.slots.stop, sc->paramLayout);
-    if (st != LateBindStatus::kOk) return st;
-
     for (uint32_t i = 0u; i < kIOFramebufferPureCount; ++i) {
         sc->fbPureChecks[i] = { sc->fbLayout.pureSlots[i], 0ULL, true };
     }
@@ -808,28 +761,6 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses, bool requestDemand
     const VtableGateDetail fbDet = verify_parent_vtable(
         liveFbVt, liveFbClassSize, fbSpec, sc->fbPureChecks, kIOFramebufferPureCount, pureVirtAddr);
     if (fbDet.status != LateBindStatus::kOk) return fbDet.status;
-
-    sc->i2cPureChecks[0] = { sc->i2cLayout.startIO, 0ULL, true };
-    const ParentClassSpec i2cSpec = {
-        "GarnetI2CInterface", "IOI2CInterface",
-        sc->i2cLayout.classSize, sc->i2cLayout.nslots,
-    };
-    const VtableGateDetail i2cDet = verify_parent_vtable(
-        liveI2cVt, liveI2cClassSize, i2cSpec, sc->i2cPureChecks, 1u, pureVirtAddr);
-    if (i2cDet.status != LateBindStatus::kOk) return i2cDet.status;
-
-    sc->paramPureChecks[0] = { sc->paramLayout.setDisplay,   0ULL, true };
-    sc->paramPureChecks[1] = { sc->paramLayout.doIntegerSet, 0ULL, true };
-    sc->paramPureChecks[2] = { sc->paramLayout.doDataSet,    0ULL, true };
-    sc->paramPureChecks[3] = { sc->paramLayout.doUpdate,     0ULL, true };
-    const ParentClassSpec paramSpec = {
-        "GarnetDisplayParameterHandler", "IODisplayParameterHandler",
-        sc->paramLayout.classSize, sc->paramLayout.nslots,
-    };
-    const VtableGateDetail paramDet = verify_parent_vtable(
-        liveParamVt, liveParamClassSize, paramSpec,
-        sc->paramPureChecks, kIODisplayParamHandlerPureCount, pureVirtAddr);
-    if (paramDet.status != LateBindStatus::kOk) return paramDet.status;
 
     uintptr_t ownLo = 0u, ownHi = 0u;
     own_text_bounds(reinterpret_cast<uintptr_t>(&late_fb_d1), ownLo, ownHi);
@@ -880,77 +811,177 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses, bool requestDemand
                            sc->fbPatches, kPrimaryFbOverrideCount, ownLo, ownHi, nullptr, pureVirtAddr);
     if (st != LateBindStatus::kOk) return st;
 
-    sc->i2cPatches[0] = { sc->i2cLayout.d1,           reinterpret_cast<uintptr_t>(&late_i2c_d1) };
-    sc->i2cPatches[1] = { sc->i2cLayout.d0,           reinterpret_cast<uintptr_t>(&late_i2c_d0) };
-    sc->i2cPatches[2] = { sc->i2cLayout.getMetaClass, reinterpret_cast<uintptr_t>(&late_i2c_get_metaclass) };
-    sc->i2cPatches[3] = { sc->i2cLayout.stop,         reinterpret_cast<uintptr_t>(&late_i2c_stop) };
-    sc->i2cPatches[4] = { sc->i2cLayout.startIO,      reinterpret_cast<uintptr_t>(&late_i2c_start_io) };
-
-    st = synthesize_vtable(gState.i2cLeafVt, kVtStoragePtrs, liveI2cVt, sc->i2cLayout.nslots,
-                           sc->i2cPatches, 5u, ownLo, ownHi, nullptr, pureVirtAddr);
-    if (st != LateBindStatus::kOk) return st;
-
-    sc->paramPatches[0] = { sc->paramLayout.d1,           reinterpret_cast<uintptr_t>(&late_param_d1) };
-    sc->paramPatches[1] = { sc->paramLayout.d0,           reinterpret_cast<uintptr_t>(&late_param_d0) };
-    sc->paramPatches[2] = { sc->paramLayout.getMetaClass, reinterpret_cast<uintptr_t>(&late_param_get_metaclass) };
-    sc->paramPatches[3] = { sc->paramLayout.stop,         reinterpret_cast<uintptr_t>(&late_param_stop) };
-    sc->paramPatches[4] = { sc->paramLayout.setDisplay,   reinterpret_cast<uintptr_t>(&late_param_set_display) };
-    sc->paramPatches[5] = { sc->paramLayout.doIntegerSet, reinterpret_cast<uintptr_t>(&late_param_do_integer_set) };
-    sc->paramPatches[6] = { sc->paramLayout.doDataSet,    reinterpret_cast<uintptr_t>(&late_param_do_data_set) };
-    sc->paramPatches[7] = { sc->paramLayout.doUpdate,     reinterpret_cast<uintptr_t>(&late_param_do_update) };
-
-    st = synthesize_vtable(gState.paramLeafVt, kVtStoragePtrs, liveParamVt, sc->paramLayout.nslots,
-                           sc->paramPatches, kIODisplayParamHandlerOverrideCount,
-                           ownLo, ownHi, nullptr, pureVirtAddr);
-    if (st != LateBindStatus::kOk) return st;
-
-    gState.slide              = slide;
-    gState.fbParentClassSize  = sc->fbLayout.classSize;
-    gState.fbInstanceBytes    = fbInstBytes;
-    gState.fbSlots            = sc->fbLayout.slots;
-    gState.fbParentMeta       = liveFbMeta;
-    gState.fbParentVt         = liveFbVt;
-    gState.fbParentC2         = reinterpret_cast<ParentC2Fn>(static_cast<uintptr_t>(liveFbC2));
-    gState.fbParentD2         = reinterpret_cast<ParentD2Fn>(static_cast<uintptr_t>(liveFbD2));
-    gState.fbHandleEvent      = reinterpret_cast<HandleEventFn>(static_cast<uintptr_t>(liveFbHe));
-
-    gState.i2cParentClassSize = sc->i2cLayout.classSize;
-    gState.i2cExtraOffset     = i2cExtraOff;
-    gState.i2cInstanceBytes   = i2cInstBytes;
-    gState.i2cSlots           = sc->i2cLayout;
-    gState.i2cParentMeta      = liveI2cMeta;
-    gState.i2cParentVt        = liveI2cVt;
-    gState.i2cParentC2        = reinterpret_cast<ParentC2Fn>(static_cast<uintptr_t>(liveI2cC2));
-    gState.i2cParentD2        = reinterpret_cast<ParentD2Fn>(static_cast<uintptr_t>(liveI2cD2));
-    gState.i2cRegisterFn      = reinterpret_cast<I2cRegisterFn>(static_cast<uintptr_t>(liveI2cReg));
-
-    gState.paramParentClassSize = sc->paramLayout.classSize;
-    gState.paramExtraOffset     = paramExtraOff;
-    gState.paramInstanceBytes   = paramInstBytes;
-    gState.paramSlots           = sc->paramLayout;
-    gState.paramParentMeta      = liveParamMeta;
-    gState.paramParentVt        = liveParamVt;
-    gState.paramParentC2        = reinterpret_cast<ParentC2Fn>(static_cast<uintptr_t>(liveParamC2));
-    gState.paramParentD2        = reinterpret_cast<ParentD2Fn>(static_cast<uintptr_t>(liveParamD2));
-    gState.dispAddParamFn       = reinterpret_cast<DisplayAddParamFn>(static_cast<uintptr_t>(liveDispAddP));
-    gState.dispSetParamFn       = reinterpret_cast<DisplaySetParamFn>(static_cast<uintptr_t>(liveDispSetP));
-    for (uint32_t i = 0u; i < kDisplayKeyCount; ++i) {
-        gState.displayKeyPtrs[i] =
-            reinterpret_cast<const OSSymbol * const *>(static_cast<uintptr_t>(liveKeyAddrs[i]));
+    // Optional DDC feature tier: verify IOI2CInterface + IODisplayParameterHandler +
+    // IODisplay keys independently; any mismatch disables DDC only, keeping PrimaryFB alive.
+    bool ddcReady = false;
+    uint64_t liveI2cC2 = 0ULL, liveI2cD2 = 0ULL, liveI2cReg = 0ULL;
+    uint64_t liveParamC2 = 0ULL, liveParamD2 = 0ULL, liveDispAddP = 0ULL, liveDispSetP = 0ULL;
+    uint64_t liveKeyAddrs[kDisplayKeyCount] {};
+    const uintptr_t *liveI2cVt = nullptr;
+    const uintptr_t *liveParamVt = nullptr;
+    if (ddcCandidate && liveI2cMeta && liveParamMeta && sc->ddcSyms.complete) {
+        const uint64_t liveI2cAddr   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(liveI2cMeta));
+        const uint64_t liveParamAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(liveParamMeta));
+        bool ok = (liveI2cAddr == sc->ddcSyms.i2cMeta + slide) &&
+                  (liveParamAddr == sc->ddcSyms.paramMeta + slide);
+        if (ok) {
+            liveI2cC2    = sc->ddcSyms.i2cC2 + slide;
+            liveI2cD2    = sc->ddcSyms.i2cD2 + slide;
+            liveI2cReg   = sc->ddcSyms.i2cRegisterI2C + slide;
+            liveParamC2  = sc->ddcSyms.paramC2 + slide;
+            liveParamD2  = sc->ddcSyms.paramD2 + slide;
+            liveDispAddP = sc->ddcSyms.dispAddParam + slide;
+            liveDispSetP = sc->ddcSyms.dispSetParam + slide;
+            const uint64_t ddcFns[7] = {
+                liveI2cC2, liveI2cD2, liveI2cReg,
+                liveParamC2, liveParamD2, liveDispAddP, liveDispSetP
+            };
+            for (uint32_t i = 0u; ok && i < 7u; ++i) {
+                ok = (verify_x86_64_prologue(
+                          reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(ddcFns[i])),
+                          ddcFns[i], textLo, textHi) == LateBindStatus::kOk);
+            }
+        }
+        for (uint32_t i = 0u; ok && i < kDisplayKeyCount; ++i) {
+            const uint64_t keyAddr = sc->ddcSyms.displayKeys[i] + slide;
+            if (!is_canonical_kernel_addr(keyAddr) || (keyAddr & 7ULL) != 0ULL) {
+                ok = false;
+            } else {
+                liveKeyAddrs[i] = keyAddr;
+            }
+        }
+        if (ok) {
+            const uint64_t liveI2cVtAddr   = sc->ddcSyms.i2cVtable + slide;
+            const uint64_t liveParamVtAddr = sc->ddcSyms.paramVtable + slide;
+            ok = is_canonical_kernel_addr(liveI2cVtAddr) && is_canonical_kernel_addr(liveParamVtAddr);
+            if (ok) {
+                liveI2cVt   = reinterpret_cast<const uintptr_t *>(static_cast<uintptr_t>(liveI2cVtAddr));
+                liveParamVt = reinterpret_cast<const uintptr_t *>(static_cast<uintptr_t>(liveParamVtAddr));
+                ok = (resolve_ioi2cinterface_layout(liveI2cVt, liveI2cClassSize, pureVirtAddr,
+                                                    sc->fbLayout.slots.stop, sc->i2cLayout) == LateBindStatus::kOk) &&
+                     (resolve_iodisplay_param_handler_layout(liveParamVt, liveParamClassSize, pureVirtAddr,
+                                                             sc->fbLayout.slots.stop, sc->paramLayout) == LateBindStatus::kOk);
+            }
+        }
+        if (ok) {
+            sc->i2cPureChecks[0] = { sc->i2cLayout.startIO, 0ULL, true };
+            const ParentClassSpec i2cSpec = {
+                "GarnetI2CInterface", "IOI2CInterface",
+                sc->i2cLayout.classSize, sc->i2cLayout.nslots,
+            };
+            const VtableGateDetail i2cDet = verify_parent_vtable(
+                liveI2cVt, liveI2cClassSize, i2cSpec, sc->i2cPureChecks, 1u, pureVirtAddr);
+            sc->paramPureChecks[0] = { sc->paramLayout.setDisplay,   0ULL, true };
+            sc->paramPureChecks[1] = { sc->paramLayout.doIntegerSet, 0ULL, true };
+            sc->paramPureChecks[2] = { sc->paramLayout.doDataSet,    0ULL, true };
+            sc->paramPureChecks[3] = { sc->paramLayout.doUpdate,     0ULL, true };
+            const ParentClassSpec paramSpec = {
+                "GarnetDisplayParameterHandler", "IODisplayParameterHandler",
+                sc->paramLayout.classSize, sc->paramLayout.nslots,
+            };
+            const VtableGateDetail paramDet = verify_parent_vtable(
+                liveParamVt, liveParamClassSize, paramSpec,
+                sc->paramPureChecks, kIODisplayParamHandlerPureCount, pureVirtAddr);
+            ok = (i2cDet.status == LateBindStatus::kOk) && (paramDet.status == LateBindStatus::kOk);
+        }
+        if (ok) {
+            sc->i2cPatches[0] = { sc->i2cLayout.d1,           reinterpret_cast<uintptr_t>(&late_i2c_d1) };
+            sc->i2cPatches[1] = { sc->i2cLayout.d0,           reinterpret_cast<uintptr_t>(&late_i2c_d0) };
+            sc->i2cPatches[2] = { sc->i2cLayout.getMetaClass, reinterpret_cast<uintptr_t>(&late_i2c_get_metaclass) };
+            sc->i2cPatches[3] = { sc->i2cLayout.stop,         reinterpret_cast<uintptr_t>(&late_i2c_stop) };
+            sc->i2cPatches[4] = { sc->i2cLayout.startIO,      reinterpret_cast<uintptr_t>(&late_i2c_start_io) };
+            sc->paramPatches[0] = { sc->paramLayout.d1,           reinterpret_cast<uintptr_t>(&late_param_d1) };
+            sc->paramPatches[1] = { sc->paramLayout.d0,           reinterpret_cast<uintptr_t>(&late_param_d0) };
+            sc->paramPatches[2] = { sc->paramLayout.getMetaClass, reinterpret_cast<uintptr_t>(&late_param_get_metaclass) };
+            sc->paramPatches[3] = { sc->paramLayout.stop,         reinterpret_cast<uintptr_t>(&late_param_stop) };
+            sc->paramPatches[4] = { sc->paramLayout.setDisplay,   reinterpret_cast<uintptr_t>(&late_param_set_display) };
+            sc->paramPatches[5] = { sc->paramLayout.doIntegerSet, reinterpret_cast<uintptr_t>(&late_param_do_integer_set) };
+            sc->paramPatches[6] = { sc->paramLayout.doDataSet,    reinterpret_cast<uintptr_t>(&late_param_do_data_set) };
+            sc->paramPatches[7] = { sc->paramLayout.doUpdate,     reinterpret_cast<uintptr_t>(&late_param_do_update) };
+            ok = (synthesize_vtable(gState.i2cLeafVt, kVtStoragePtrs, liveI2cVt, sc->i2cLayout.nslots,
+                                    sc->i2cPatches, 5u, ownLo, ownHi, nullptr, pureVirtAddr) == LateBindStatus::kOk) &&
+                 (synthesize_vtable(gState.paramLeafVt, kVtStoragePtrs, liveParamVt, sc->paramLayout.nslots,
+                                    sc->paramPatches, kIODisplayParamHandlerOverrideCount,
+                                    ownLo, ownHi, nullptr, pureVirtAddr) == LateBindStatus::kOk);
+        }
+        ddcReady = ok;
+        if (!ddcReady) {
+            RDNA4LOG("bootkc-latebind: optional DDC tier verification failed; continuing with PrimaryFB only");
+        }
     }
 
-    if (registerClasses) {
+    gState.slide                  = slide;
+    gState.fbParentClassSize      = sc->fbLayout.classSize;
+    gState.fbInstanceBytes        = fbInstBytes;
+    gState.fbNSlots               = sc->fbLayout.nslots;
+    gState.fbConvertCursorSlot    = sc->fbLayout.convertCursorSlot;
+    gState.hasFbConvertCursorSlot = sc->fbLayout.hasConvertCursorSlot;
+    gState.fbSlots                = sc->fbLayout.slots;
+    gState.fbParentMeta           = liveFbMeta;
+    gState.fbParentVt             = liveFbVt;
+    gState.fbParentC2             = reinterpret_cast<ParentC2Fn>(static_cast<uintptr_t>(liveFbC2));
+    gState.fbParentD2             = reinterpret_cast<ParentD2Fn>(static_cast<uintptr_t>(liveFbD2));
+    gState.fbHandleEvent          = reinterpret_cast<HandleEventFn>(static_cast<uintptr_t>(liveFbHe));
+    if (!gState.hasFbConvertCursorSlot) {
+        RDNA4LOG("bootkc-latebind: IOFramebuffer::convertCursorImage symbol not resolved; HW cursor convert disabled");
+    }
+
+    if (ddcReady) {
+        gState.i2cParentClassSize   = sc->i2cLayout.classSize;
+        gState.i2cExtraOffset       = i2cExtraOff;
+        gState.i2cInstanceBytes     = i2cInstBytes;
+        gState.i2cSlots             = sc->i2cLayout;
+        gState.i2cParentMeta        = liveI2cMeta;
+        gState.i2cParentVt          = liveI2cVt;
+        gState.i2cParentC2          = reinterpret_cast<ParentC2Fn>(static_cast<uintptr_t>(liveI2cC2));
+        gState.i2cParentD2          = reinterpret_cast<ParentD2Fn>(static_cast<uintptr_t>(liveI2cD2));
+        gState.i2cRegisterFn        = reinterpret_cast<I2cRegisterFn>(static_cast<uintptr_t>(liveI2cReg));
+
+        gState.paramParentClassSize = sc->paramLayout.classSize;
+        gState.paramExtraOffset     = paramExtraOff;
+        gState.paramInstanceBytes   = paramInstBytes;
+        gState.paramSlots           = sc->paramLayout;
+        gState.paramParentMeta      = liveParamMeta;
+        gState.paramParentVt        = liveParamVt;
+        gState.paramParentC2        = reinterpret_cast<ParentC2Fn>(static_cast<uintptr_t>(liveParamC2));
+        gState.paramParentD2        = reinterpret_cast<ParentD2Fn>(static_cast<uintptr_t>(liveParamD2));
+        gState.dispAddParamFn       = reinterpret_cast<DisplayAddParamFn>(static_cast<uintptr_t>(liveDispAddP));
+        gState.dispSetParamFn       = reinterpret_cast<DisplaySetParamFn>(static_cast<uintptr_t>(liveDispSetP));
+        for (uint32_t i = 0u; i < kDisplayKeyCount; ++i) {
+            gState.displayKeyPtrs[i] =
+                reinterpret_cast<const OSSymbol * const *>(static_cast<uintptr_t>(liveKeyAddrs[i]));
+        }
+        gState.ddcSupported = true;
+    } else {
+        gState.i2cParentMeta  = nullptr;
+        gState.i2cParentVt    = nullptr;
+        gState.i2cParentC2    = nullptr;
+        gState.i2cParentD2    = nullptr;
+        gState.i2cRegisterFn  = nullptr;
+        gState.paramParentMeta = nullptr;
+        gState.paramParentVt   = nullptr;
+        gState.paramParentC2   = nullptr;
+        gState.paramParentD2   = nullptr;
+        gState.dispAddParamFn  = nullptr;
+        gState.dispSetParamFn  = nullptr;
+        for (uint32_t i = 0u; i < kDisplayKeyCount; ++i) gState.displayKeyPtrs[i] = nullptr;
+        gState.ddcSupported = false;
+    }
+
+    if (registerClasses && !gState.fbLeafMeta) {
         void *modHandle = OSMetaClass::preModLoad("org.garnet.driver");
         if (!modHandle) return LateBindStatus::kMetaClassRegFailed;
         gState.fbLeafMeta = new (gState.fbMetaStorage) LateMetaClass(
             "AMDGarnetPrimaryFramebuffer", liveFbMeta,
             static_cast<unsigned int>(gState.fbInstanceBytes), &late_fb_alloc);
-        gState.i2cLeafMeta = new (gState.i2cMetaStorage) LateMetaClass(
-            "GarnetI2CInterface", liveI2cMeta,
-            static_cast<unsigned int>(gState.i2cInstanceBytes), &late_i2c_alloc);
-        gState.paramLeafMeta = new (gState.paramMetaStorage) LateMetaClass(
-            "GarnetDisplayParameterHandler", liveParamMeta,
-            static_cast<unsigned int>(gState.paramInstanceBytes), &late_param_alloc);
+        if (ddcReady) {
+            gState.i2cLeafMeta = new (gState.i2cMetaStorage) LateMetaClass(
+                "GarnetI2CInterface", liveI2cMeta,
+                static_cast<unsigned int>(gState.i2cInstanceBytes), &late_i2c_alloc);
+            gState.paramLeafMeta = new (gState.paramMetaStorage) LateMetaClass(
+                "GarnetDisplayParameterHandler", liveParamMeta,
+                static_cast<unsigned int>(gState.paramInstanceBytes), &late_param_alloc);
+        }
         const IOReturn kr = OSMetaClass::postModLoad(modHandle);
         if (kr != kIOReturnSuccess) {
             gState.fbLeafMeta    = nullptr;
@@ -1098,18 +1129,14 @@ void latebind_worker_main(void *arg, wait_result_t) {
         const uint32_t elapsed = lb_elapsed_ms(tStartNs);
         if (firstIter) {
             firstIter = false;
-            const bool needGfx0 = (lookup_metaclass("IOFramebuffer") == nullptr) ||
-                                  (lookup_metaclass("IOI2CInterface") == nullptr) ||
-                                  (lookup_metaclass("IODisplayParameterHandler") == nullptr);
+            const bool needGfx0 = (lookup_metaclass("IOFramebuffer") == nullptr);
             const bool needAcc0 = (lookup_metaclass("IOGraphicsAccelerator2") == nullptr);
             if (needGfx0 || needAcc0) {
                 demand_load_syskc_families(needGfx0, needAcc0);
                 lastDemandMs = elapsed;
             }
         }
-        const bool gfxNow = (lookup_metaclass("IOFramebuffer") != nullptr) &&
-                            (lookup_metaclass("IOI2CInterface") != nullptr) &&
-                            (lookup_metaclass("IODisplayParameterHandler") != nullptr);
+        const bool gfxNow = (lookup_metaclass("IOFramebuffer") != nullptr);
         const bool accNow = (lookup_metaclass("IOGraphicsAccelerator2") != nullptr);
         const bool gfxJustArrived = (!prevGfxResident && gfxNow && !accNow);
         prevGfxResident = gfxNow;
@@ -1286,6 +1313,12 @@ void on_driver_stop() {
         }
     }
     __atomic_store_n(&gState.armed, false, __ATOMIC_RELEASE);
+    if (gState.workerRunning == 0u) {
+        gState.attempted = false;
+        gState.ddcSupported = false;
+        gState.status = LateBindStatus::kDisabled;
+        __atomic_store_n(&gState.personalityPublished, 0u, __ATOMIC_RELEASE);
+    }
     IOLockWakeup(gState.lock, &gState.doneEvent, false);
     IOLockUnlock(gState.lock);
 }
@@ -1296,6 +1329,10 @@ const char *runtime_status_string() {
     const LateBindStatus st = gState.status;
     IOLockUnlock(gState.lock);
     return status_name(st);
+}
+
+bool ddc_supported() {
+    return __atomic_load_n(&gState.armed, __ATOMIC_ACQUIRE) && gState.ddcSupported;
 }
 
 bool parent_fb_start(void *self, IOService *provider) {
@@ -1375,8 +1412,11 @@ IOReturn parent_fb_handle_event(void *self, int event, void *info) {
 }
 
 bool parent_fb_convert_cursor_image(void *self, void *cursorImage, void *desc, void *info) {
-    if (!gState.fbParentVt || gState.fbSlots.setCursorImage == 0u) return false;
-    const uintptr_t fn = gState.fbParentVt[kVtableHeaderPtrs + (gState.fbSlots.setCursorImage - 1u)];
+    if (!gState.fbParentVt || !gState.hasFbConvertCursorSlot ||
+        gState.fbConvertCursorSlot >= gState.fbNSlots) {
+        return false;
+    }
+    const uintptr_t fn = gState.fbParentVt[kVtableHeaderPtrs + gState.fbConvertCursorSlot];
     using ConvFn = bool (*)(void *, void *, void *, void *);
     return fn ? reinterpret_cast<ConvFn>(fn)(self, cursorImage, desc, info) : false;
 }
@@ -1384,6 +1424,7 @@ bool parent_fb_convert_cursor_image(void *self, void *cursorImage, void *desc, v
 IOService *create_late_i2c_interface(uint32_t headIndex, uint64_t interfaceId, bool isDp) {
     if (headIndex >= rdna4ddc::kMaxHeads ||
         !__atomic_load_n(&gState.armed, __ATOMIC_ACQUIRE) ||
+        !gState.ddcSupported ||
         !gState.i2cLeafMeta) {
         return nullptr;
     }
@@ -1409,13 +1450,14 @@ IOService *create_late_i2c_interface(uint32_t headIndex, uint64_t interfaceId, b
 }
 
 bool register_late_i2c_interface(IOService *i2cObj, uint64_t interfaceId) {
-    if (!i2cObj || !gState.i2cRegisterFn) return false;
+    if (!i2cObj || !gState.ddcSupported || !gState.i2cRegisterFn) return false;
     return gState.i2cRegisterFn(i2cObj, interfaceId);
 }
 
 IOService *create_late_display_param_handler(uint32_t headIndex) {
     if (headIndex >= rdna4ddc::kMaxHeads ||
         !__atomic_load_n(&gState.armed, __ATOMIC_ACQUIRE) ||
+        !gState.ddcSupported ||
         !gState.paramLeafMeta) {
         return nullptr;
     }
@@ -1436,6 +1478,7 @@ bool late_display_add_parameter(OSDictionary *params, const OSSymbol *paramName,
                                 int32_t minVal, int32_t maxVal) {
     if (!params || !paramName ||
         !__atomic_load_n(&gState.armed, __ATOMIC_ACQUIRE) ||
+        !gState.ddcSupported ||
         !gState.dispAddParamFn) {
         return false;
     }
@@ -1446,6 +1489,7 @@ bool late_display_set_parameter(OSDictionary *params, const OSSymbol *paramName,
                                 int32_t value) {
     if (!params || !paramName ||
         !__atomic_load_n(&gState.armed, __ATOMIC_ACQUIRE) ||
+        !gState.ddcSupported ||
         !gState.dispSetParamFn) {
         return false;
     }
@@ -1454,7 +1498,9 @@ bool late_display_set_parameter(OSDictionary *params, const OSSymbol *paramName,
 
 const OSSymbol *late_display_key(DisplayKeyId key) {
     const uint32_t idx = static_cast<uint32_t>(key);
-    if (idx >= kDisplayKeyCount || !__atomic_load_n(&gState.armed, __ATOMIC_ACQUIRE)) {
+    if (idx >= kDisplayKeyCount ||
+        !__atomic_load_n(&gState.armed, __ATOMIC_ACQUIRE) ||
+        !gState.ddcSupported) {
         return nullptr;
     }
     const OSSymbol * const *slot = gState.displayKeyPtrs[idx];

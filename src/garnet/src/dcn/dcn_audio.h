@@ -54,4 +54,7 @@ void audioTeardown(IOService *fb, AudioRuntimeState &st,
 // Publish `Garnet,AudioState`, `Garnet,AudioEndpoint`, `Garnet,AudioEld`, and rate capabilities.
 void audioPublishProperties(IOService *fb, const AudioRuntimeState &st);
 
+// Cancel and drain any queued async property-change notification for `fb` before stop().
+void audioCancelPropertyNotify(IOService *fb);
+
 }  // namespace rdna4dcn

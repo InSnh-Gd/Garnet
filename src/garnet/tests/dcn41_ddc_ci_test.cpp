@@ -1017,6 +1017,76 @@ int test_display_params_preserve_non_ddc_on_republish() {
     return 0;
 }
 
+int test_probe_retry_backoff_modeset_rearm_and_update_recovery() {
+    CHECK(is_transient_probe_status(XferStatus::kPreempted));
+    CHECK(is_transient_probe_status(XferStatus::kBusy));
+    CHECK(is_transient_probe_status(XferStatus::kNotReady));
+    CHECK(!is_transient_probe_status(XferStatus::kOk));
+    CHECK(!is_transient_probe_status(XferStatus::kNack));
+    CHECK(!is_transient_probe_status(XferStatus::kTimeout));
+
+    DisplayDdcState ddc {};
+    uint32_t delayMs = 0u;
+    const uint32_t expectedDelays[kProbeRetryMax] = { 500u, 1000u, 2000u, 4000u, 4000u };
+
+    // 1. Repeated transient preemption schedules bounded backoff and never latches probeCompleted=true.
+    for (uint32_t i = 0u; i < kProbeRetryMax; ++i) {
+        CHECK(ddc.record_probe_outcome(/*verified=*/false, /*transientPreempt=*/true,
+                                       1000u + i * 500u, &delayMs));
+        CHECK(delayMs == expectedDelays[i]);
+        CHECK(!ddc.probeCompleted);
+        CHECK(ddc.probeRetryCount == i + 1u);
+    }
+    // Exhausted retries under preemption stop automatic re-arming without latching probeCompleted=true.
+    CHECK(!ddc.record_probe_outcome(/*verified=*/false, /*transientPreempt=*/true, 10000u, &delayMs));
+    CHECK(delayMs == 0u);
+    CHECK(!ddc.probeCompleted);
+
+    // 2. Modeset-complete / HPD / wake resets retry budget so probing resumes cleanly.
+    ddc.on_hpd_reconnect_or_wake();
+    CHECK(ddc.probeRetryCount == 0u);
+    CHECK(ddc.lastProbeAttemptMs == 0u);
+    CHECK(ddc.should_probe_on_update(10100u));
+
+    // One more transient failure then verified brightness resets retries and latches probeCompleted.
+    CHECK(ddc.record_probe_outcome(/*verified=*/false, /*transientPreempt=*/true, 10200u, &delayMs));
+    CHECK(delayMs == 500u && ddc.probeRetryCount == 1u);
+    VcpReply rBr { true, 0u, kVcpBrightness, 0u, 100u, 55u };
+    CHECK(ddc.apply_continuous_probe(kParamBrightness, rBr, 10700u));
+    CHECK(!ddc.record_probe_outcome(/*verified=*/true, /*transientPreempt=*/false, 10700u, &delayMs));
+    CHECK(delayMs == 0u && ddc.probeCompleted && ddc.probeRetryCount == 0u);
+
+    // 3. Unverified display doUpdate recovery: throttled by kReadCacheThrottleMs, never stuck permanently.
+    DisplayDdcState unverified {};
+    CHECK(unverified.should_probe_on_update(500u));
+    for (uint32_t i = 0u; i < kProbeRetryMax; ++i) {
+        CHECK(unverified.record_probe_outcome(/*verified=*/false, /*transientPreempt=*/false,
+                                              1000u + i * 100u, &delayMs));
+    }
+    CHECK(!unverified.record_probe_outcome(/*verified=*/false, /*transientPreempt=*/false,
+                                           2000u, &delayMs));
+    CHECK(unverified.probeCompleted);
+    CHECK(!unverified.should_probe_on_update(3999u));
+    CHECK(unverified.should_probe_on_update(4000u));
+
+    // Breaker open suppresses doUpdate until backoff expires, then re-enables recovery.
+    unverified.breaker.record_failure(4000u);
+    unverified.breaker.record_failure(4001u);
+    unverified.breaker.record_failure(4002u);
+    CHECK(!unverified.should_probe_on_update(4002u + kBreakerBackoffMs[0] - 1u));
+    CHECK(unverified.should_probe_on_update(4002u + kBreakerBackoffMs[0]));
+
+    // 4. Breaker-open during probe respects remaining breaker window when scheduling retry.
+    DisplayDdcState brk {};
+    brk.breaker.record_failure(1000u);
+    brk.breaker.record_failure(1001u);
+    brk.breaker.record_failure(1002u);
+    CHECK(brk.record_probe_outcome(/*verified=*/false, /*transientPreempt=*/true, 1002u, &delayMs));
+    CHECK(delayMs == kBreakerBackoffMs[0]);
+
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1028,6 +1098,7 @@ int main() {
     if (test_dekker_quiesce_barrier() != 0) return 1;
     if (test_boot_arg_policy() != 0) return 1;
     if (test_display_params_preserve_non_ddc_on_republish() != 0) return 1;
+    if (test_probe_retry_backoff_modeset_rearm_and_update_recovery() != 0) return 1;
 
     std::printf("dcn41_ddc_ci_test: PASS (%u checks)\n", gChecks);
     return 0;

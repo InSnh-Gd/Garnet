@@ -165,6 +165,55 @@ constexpr uint32_t resolve_hubp_from_optc_src_sel(uint32_t otg, uint32_t srcSel,
     return seg0;
 }
 
+// Resolve all unique HUBP/CNVC pipe indices feeding `otg` (1:1, cross-mapped, or ODM combine).
+inline uint32_t resolve_hubps_from_optc_src_sel(uint32_t otg, uint32_t srcSel,
+                                                uint32_t pipesOut[4], uint32_t numPipes = 4u) {
+    if (!pipesOut || otg >= numPipes || numPipes > 4u) return 0u;
+    if (srcSel == 0u || srcSel == 0xFFFFFFFFu) {
+        pipesOut[0] = otg;
+        return 1u;
+    }
+    const uint32_t segCountMinus1 = srcSel & 3u;
+    uint32_t count = 0u;
+    for (uint32_t s = 0u; s <= segCountMinus1; ++s) {
+        const uint32_t p = (srcSel >> (16u + s * 4u)) & 0x0Fu;
+        if (p == 0x0Fu || p >= numPipes) continue;
+        bool seen = false;
+        for (uint32_t k = 0u; k < count; ++k) {
+            if (pipesOut[k] == p) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen && count < 4u) pipesOut[count++] = p;
+    }
+    return count;
+}
+
+// Require HUBP_DCSURF_SURFACE_CONFIG and CNVC_CFG0_CNVC_SURFACE_PIXEL_FORMAT to agree.
+// Returns 0 (fail-closed) when either register is unreadable, zero, or mismatched.
+constexpr uint32_t resolve_pipe_plane_format(uint32_t hubpSurfCfg, uint32_t cnvcPixFmt) {
+    if (hubpSurfCfg == 0xFFFFFFFFu || cnvcPixFmt == 0xFFFFFFFFu) return 0u;
+    const uint32_t hubpFmt = hubpSurfCfg & 0x7Fu;
+    const uint32_t cnvcFmt = cnvcPixFmt & 0x17Fu;
+    if (hubpFmt == 0u || hubpFmt != cnvcFmt) return 0u;
+    return hubpFmt;
+}
+
+// Require every active pipe feeding an OTG (including ODM combine partners) to agree on
+// HUBP/CNVC pixel format; returns 0 (fail-closed) on any mismatch.
+inline uint32_t resolve_otg_plane_format(const uint32_t *hubpSurfCfgs,
+                                         const uint32_t *cnvcPixFmts,
+                                         uint32_t pipeCount) {
+    if (!hubpSurfCfgs || !cnvcPixFmts || pipeCount == 0u || pipeCount > 4u) return 0u;
+    const uint32_t fmt0 = resolve_pipe_plane_format(hubpSurfCfgs[0], cnvcPixFmts[0]);
+    if (fmt0 == 0u) return 0u;
+    for (uint32_t i = 1u; i < pipeCount; ++i) {
+        if (resolve_pipe_plane_format(hubpSurfCfgs[i], cnvcPixFmts[i]) != fmt0) return 0u;
+    }
+    return fmt0;
+}
+
 // Enforce scanout session ownership whenever caller supplies a non-zero sessionId.
 // sessionId == 0u is reserved for internal kernel paths and legacy unwired callers.
 constexpr bool scan_session_authorized(uint32_t ownerSessionId, uint32_t callerSessionId) {

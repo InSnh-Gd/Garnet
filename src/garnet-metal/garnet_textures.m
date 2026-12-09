@@ -1097,7 +1097,9 @@ static BOOL gm_capture_surface(RDNA4Texture *tex, GarnetSurfaceUpload *upload) {
     uint32_t seed;
     if (IOSurfaceLock(tex->_ios, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) return NO;
     BOOL ok = YES;
-    if (!upload->buffer->_isImported) {
+    if (!gm_ios_capture_can_skip_cpu_copy(upload->buffer->_isImported ? true : false,
+                                          upload->valid ? true : false,
+                                          upload->seed, seed)) {
         void *plane = NULL;
         gm_ios_plane_geometry(tex->_ios, tex->_iosPlane, NULL, NULL, NULL, NULL, &plane);
         ok = plane != NULL;
@@ -1875,9 +1877,9 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
      * GPU read/load so wrapping surfaces during WindowServer compositing or resize never
      * stalls on a synchronous oneshot submit and Clear-only render targets skip the copy. */
     if (!_iosLinear && !_vsOwned && stageSz && _dev) {
-        /* NoCopy rounds the import out to 4 KiB pages. Keep every page inside the surface. */
-        if (RDNA4R.coreDev.feats.external_memory_host && base && !(base & 4095u) && pbase &&
-            !(geom.offset & 3u) && geom.offset + stageSz <= (allocSz & ~(size_t)4095u) &&
+        /* NoCopy rounds the import out to 4 KiB pages inside the IOSurface's whole-page VM mapping. */
+        if (RDNA4R.coreDev.feats.external_memory_host && pbase &&
+            gm_ios_staging_import_range_ok(base, geom.offset, stageSz, allocSz) &&
             IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
             void *locked = NULL;
             gm_ios_plane_geometry(iosurface, plane, NULL, NULL, NULL, NULL, &locked);
@@ -1902,14 +1904,25 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
     return self;
 }
 
+static pthread_once_t g_bufTexLinOnce = PTHREAD_ONCE_INIT;
+static BOOL           g_bufTexLinEnabled = YES;
+static BOOL           g_bufTexLinImported = NO;
+
+static void gm_buf_tex_lin_env_init(void) {
+    const char *e1 = getenv("GARNET_NO_BUF_TEX_LINEAR");
+    g_bufTexLinEnabled = (e1 && e1[0] == '1' && e1[1] == '\0') ? NO : YES;
+    const char *e2 = getenv("GARNET_BUF_TEX_LINEAR_IMPORTED");
+    g_bufTexLinImported = (e2 && e2[0] == '1' && e2[1] == '\0') ? YES : NO;
+}
+
 static BOOL gm_buf_tex_linear_enabled(void) {
-    const char *env = getenv("GARNET_NO_BUF_TEX_LINEAR");
-    return (env && env[0] == '1' && env[1] == '\0') ? NO : YES;
+    pthread_once(&g_bufTexLinOnce, gm_buf_tex_lin_env_init);
+    return g_bufTexLinEnabled;
 }
 
 static BOOL gm_buf_tex_linear_imported_enabled(void) {
-    const char *env = getenv("GARNET_BUF_TEX_LINEAR_IMPORTED");
-    return (env && env[0] == '1' && env[1] == '\0') ? YES : NO;
+    pthread_once(&g_bufTexLinOnce, gm_buf_tex_lin_env_init);
+    return g_bufTexLinImported;
 }
 
 - (instancetype)initWithBuffer:(RDNA4Buffer *)buf descriptor:(MTLTextureDescriptor *)d

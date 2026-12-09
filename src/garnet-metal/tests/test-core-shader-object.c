@@ -537,11 +537,45 @@ static void test_shader_object_vertex_input_translation_and_emit(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_shader_object_cached_posix_env_vs_mock(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(gm_so_is_enabled(&dev) && gm_eds3_is_enabled(&dev));
+
+    /* Mock getenv_fn continues to honor dynamic kill-switch toggling in unit tests. */
+    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "0");
+    assert(!gm_so_is_enabled(&dev) && !gm_eds3_is_enabled(&dev));
+    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "1");
+    assert(gm_so_is_enabled(&dev) && gm_eds3_is_enabled(&dev));
+
+    /* Real POSIX getenv path (plat.getenv_fn == NULL, as set by gm_platform_posix_default())
+     * caches GARNET_SHADER_OBJECT once via pthread_once so per-draw calls skip getenv(). */
+    unsetenv("GARNET_SHADER_OBJECT");
+    dev.plat.getenv_fn = NULL;
+    assert(gm_so_is_enabled(&dev) && gm_eds3_is_enabled(&dev));
+    setenv("GARNET_SHADER_OBJECT", "0", 1);
+    assert(gm_so_is_enabled(&dev) && gm_eds3_is_enabled(&dev));
+    unsetenv("GARNET_SHADER_OBJECT");
+    dev.plat.getenv_fn = plat.getenv_fn;
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_per_stage_lifecycle_and_binary_cache();
     test_lru_eviction_and_eds3_dirty_tracking();
     test_shader_object_kill_switch();
     test_shader_object_vertex_input_translation_and_emit();
+    test_shader_object_cached_posix_env_vs_mock();
     puts("PASS test-core-shader-object");
     return 0;
 }

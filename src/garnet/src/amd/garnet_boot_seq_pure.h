@@ -110,15 +110,52 @@ constexpr Reason precheck(const Pre &p) {
 // dependency can never stall macOS boot indefinitely. Individual stages wait
 // event-driven (IOKit matching notifications / condition wakeups) with no
 // artificial per-stage hardcoded timeouts.
-constexpr uint32_t kHoldCapMs       = 15000u;
-constexpr uint32_t kBootKcHoldCapMs = 50000u;
+// BootKC late-bind budgets up to 45 s for SysKC primary-FB late-bind plus 45 s
+// for GarnetAccel late-bind plus 15 s match/AGDC headroom.
+constexpr uint32_t kHoldCapMs            = 15000u;
+constexpr uint32_t kBootKcHoldCapMs      = 105000u;
+constexpr uint32_t kBootKcMatchBudgetMs  = 50000u;
 
 constexpr uint32_t hold_cap_ms(bool bootKcLateBind) {
     return bootKcLateBind ? kBootKcHoldCapMs : kHoldCapMs;
 }
 
+// Compute the remaining hold-cap budget when transitioning into matching after
+// primary FB / SysKC late-bind settles, preserving at least desiredMinMs up to capMs.
+constexpr uint32_t rearm_match_timeout_ms(uint64_t elapsedMs,
+                                          uint32_t capMs,
+                                          uint32_t desiredMinMs) {
+    if (elapsedMs >= static_cast<uint64_t>(capMs)) return 0u;
+    const uint32_t rem = static_cast<uint32_t>(static_cast<uint64_t>(capMs) - elapsedMs);
+    if (rem >= desiredMinMs) return rem;
+    return (desiredMinMs <= capMs) ? desiredMinMs : capMs;
+}
+
 constexpr bool link_admits(State s, bool holdHeld) {
     return s == State::Linking && holdHeld;
+}
+
+// Late GarnetAccel arrival is admitted after a hold-cap timeout provided the
+// offer stayed open and neither shutdown nor GPU hang occurred.
+constexpr bool link_admits_late(State s, bool holdHeld, bool lateLinkOpen,
+                                bool cancelReq, bool hung) {
+    if (cancelReq || hung) return false;
+    if (link_admits(s, holdHeld)) return true;
+    return lateLinkOpen && s == State::Failed;
+}
+
+// Secondary display bringup runs whenever the primary framebuffer is up and
+// the GPU is neither stopping nor hung, even if GarnetAccel timed out or was disabled.
+constexpr bool should_bringup_secondary(bool dispOn, bool primaryFbReady,
+                                        bool cancelReq, bool hung,
+                                        State finalState, Reason finalReason) {
+    if (!dispOn || !primaryFbReady || cancelReq || hung) return false;
+    if (finalState == State::Armed) return true;
+    if (finalReason == Reason::Stopped || finalReason == Reason::Hung ||
+        finalReason == Reason::NoFramebuffer) {
+        return false;
+    }
+    return true;
 }
 
 constexpr State terminal_ready_state(bool dispOn) {

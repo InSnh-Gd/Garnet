@@ -225,6 +225,75 @@ void test_scanout_modechange_status_report() {
     expect(!rdna4scan::dual_same_geom(0u, 2160u, true, 0u, 2160u) &&
            !rdna4scan::dual_same_geom(3840u, 0u, true, 3840u, 0u),
            "zero primary dimensions never trigger dual_same_geom");
+
+    // HUBP/CNVC plane format agreement and ODM multi-pipe consensus fail-closed checks.
+    expect(rdna4scan::resolve_pipe_plane_format(8u, 8u) == rdna4scan::kFmtArgb8888,
+           "matching 8-bit HUBP/CNVC returns ARGB8888");
+    expect(rdna4scan::resolve_pipe_plane_format(0x0000010Au, 0x0000020Au) == rdna4scan::kFmtArgb2101010,
+           "matching 10-bit HUBP/CNVC with upper non-format bits returns ARGB2101010");
+    expect(rdna4scan::resolve_pipe_plane_format(10u, 8u) == 0u,
+           "HUBP=10 vs CNVC=8 fails closed");
+    expect(rdna4scan::resolve_pipe_plane_format(8u, 10u) == 0u,
+           "HUBP=8 vs CNVC=10 fails closed");
+    expect(rdna4scan::resolve_pipe_plane_format(8u, 0x108u) == 0u,
+           "CNVC extended format bit 8 mismatch fails closed");
+    expect(rdna4scan::resolve_pipe_plane_format(0xFFFFFFFFu, 10u) == 0u &&
+           rdna4scan::resolve_pipe_plane_format(10u, 0xFFFFFFFFu) == 0u,
+           "unreadable HUBP or CNVC register fails closed");
+
+    uint32_t pipes[4] {};
+    expect(rdna4scan::resolve_hubps_from_optc_src_sel(1u, 0xfff20000u, pipes) == 1u && pipes[0] == 2u,
+           "cross-mapped OPTC1->HUBP2 resolves single pipe 2");
+    expect(rdna4scan::resolve_hubps_from_optc_src_sel(0u, 0xff310001u, pipes) == 2u &&
+           pipes[0] == 1u && pipes[1] == 3u,
+           "2:1 ODM combine OPTC0->HUBP1+HUBP3 resolves both pipes");
+    expect(rdna4scan::resolve_hubps_from_optc_src_sel(0u, 0xffff0000u, pipes) == 0u,
+           "unmapped OPTC_DATA_SOURCE_SELECT resolves zero pipes");
+
+    const uint32_t odmOkHubp[2] = { 10u, 10u };
+    const uint32_t odmOkCnvc[2] = { 10u, 10u };
+    expect(rdna4scan::resolve_otg_plane_format(odmOkHubp, odmOkCnvc, 2u) == rdna4scan::kFmtArgb2101010,
+           "2:1 ODM pipes agreeing on ARGB2101010 succeed");
+
+    const uint32_t odmPartnerMismatchHubp[2] = { 10u, 8u };
+    const uint32_t odmPartnerMismatchCnvc[2] = { 10u, 8u };
+    expect(rdna4scan::resolve_otg_plane_format(odmPartnerMismatchHubp, odmPartnerMismatchCnvc, 2u) == 0u,
+           "2:1 ODM partner pipe disagreeing with primary pipe fails closed");
+
+    const uint32_t odmPartnerCnvcSkewHubp[2] = { 10u, 10u };
+    const uint32_t odmPartnerCnvcSkewCnvc[2] = { 10u, 8u };
+    expect(rdna4scan::resolve_otg_plane_format(odmPartnerCnvcSkewHubp, odmPartnerCnvcSkewCnvc, 2u) == 0u,
+           "2:1 ODM partner pipe HUBP!=CNVC skew fails closed");
+}
+
+void test_primary_short_hpd_link_loss_and_port_swap() {
+    // 1. DPCD 0x0202..0x0204 lane lock validation across 1, 2, and 4 lanes.
+    const uint8_t healthy4[3] = { 0x77u, 0x77u, 0x01u };
+    const uint8_t healthy2[3] = { 0x77u, 0x00u, 0x01u };
+    const uint8_t healthy1[3] = { 0x07u, 0x00u, 0x01u };
+    const uint8_t dropLane3[3] = { 0x77u, 0x37u, 0x01u };
+    const uint8_t dropAlign[3] = { 0x77u, 0x77u, 0x00u };
+    expect(rdna4hpd::dpcd_link_ok(healthy4, 4u), "4-lane locked DPCD is healthy");
+    expect(rdna4hpd::dpcd_link_ok(healthy2, 2u), "2-lane locked DPCD is healthy");
+    expect(rdna4hpd::dpcd_link_ok(healthy1, 1u), "1-lane locked DPCD is healthy");
+    expect(!rdna4hpd::dpcd_link_ok(dropLane3, 4u), "lane 3 symbol lock drop triggers recovery");
+    expect(!rdna4hpd::dpcd_link_ok(dropAlign, 4u), "interlane align loss triggers recovery");
+    expect(!rdna4hpd::dpcd_link_ok(healthy4, 0u), "zero lane count fails closed");
+
+    // 2. Bounded short-HPD recovery retry budget & cooldown policy (prevents infinite short-HPD storms).
+    rdna4hpd::StateMachine sm {};
+    sm.init(/*enableRecover=*/true);
+    const auto a1 = sm.onHpdRxShortPulse(/*senseHigh=*/true, 1000ULL);
+    expect(a1.scheduleTimerMs == sm.cfg.debounceMs && a1.reason == rdna4hpd::Reason::HpdRxShortPulse,
+           "short-pulse IRQ_HPD schedules debounced recovery");
+    // Drop HPD mid-debounce -> cancels recovery cleanly and resets retry debt.
+    const auto aDrop = sm.onHpdIrq(/*senseHigh=*/false, 1050ULL);
+    expect(aDrop.cancelTimer && sm.state == rdna4hpd::State::Disconnected && sm.retryCount == 0u,
+           "HPD drop aborts pending short-pulse recovery cleanly");
+    // Short pulse while Disconnected upgrades to full HpdReconnect.
+    const auto aUp = sm.onHpdRxShortPulse(/*senseHigh=*/true, 2000ULL);
+    expect(aUp.reason == rdna4hpd::Reason::HpdReconnect && aUp.scheduleTimerMs > 0u,
+           "short pulse while Disconnected upgrades to full HpdReconnect");
 }
 
 } // namespace
@@ -235,6 +304,7 @@ int main(int argc, char **argv) {
     test_uclk_and_fams2_policy();
     test_production_fb_and_ddc_contracts(garnetDir);
     test_scanout_modechange_status_report();
+    test_primary_short_hpd_link_loss_and_port_swap();
     std::printf("primary_vbl_test: %d checks, %d failed\n", gChecks, gFail);
     return gFail == 0 ? 0 : 1;
 }

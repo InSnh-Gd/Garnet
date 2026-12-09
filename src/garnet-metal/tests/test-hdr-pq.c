@@ -878,6 +878,34 @@ static void test_scanout_health_state_machine(void) {
           garnet_scan_live_fmt_needs_rebind(0, RDNA4N_SCAN_FMT_ARGB2101010, RDNA4N_SCAN_FMT_ARGB8888) == 0);
 }
 
+static void test_scanout_pixel_format_validation(void) {
+    /* Valid exact matches across SDR, 10-bit, FP16, and XR formats. */
+    CHECK("BGRA matches BGRA8Unorm and BGRA8Unorm_sRGB",
+          garnet_scan_mtl_fmt_matches_fourcc(RDNA4S_FOURCC_BGRA, GARNET_MTL_PF_BGRA8_UNORM) == 1 &&
+          garnet_scan_mtl_fmt_matches_fourcc(RDNA4S_FOURCC_BGRA, GARNET_MTL_PF_BGRA8_UNORM_SRGB) == 1);
+    CHECK("l10r matches BGR10A2Unorm",
+          garnet_scan_mtl_fmt_matches_fourcc(RDNA4S_FOURCC_L10R, GARNET_MTL_PF_BGR10A2_UNORM) == 1);
+    CHECK("RGhA matches RGBA16Float",
+          garnet_scan_mtl_fmt_matches_fourcc(RDNA4S_FOURCC_RGHA, GARNET_MTL_PF_RGBA16_FLOAT) == 1);
+    CHECK("w30r matches BGR10_XR and BGR10_XR_sRGB",
+          garnet_scan_mtl_fmt_matches_fourcc(RDNA4S_FOURCC_W30R, GARNET_MTL_PF_BGR10_XR) == 1 &&
+          garnet_scan_mtl_fmt_matches_fourcc(RDNA4S_FOURCC_W30R, GARNET_MTL_PF_BGR10_XR_SRGB) == 1);
+
+    /* Fail-closed rejections: cross-format mismatch, unknown fourcc, non-identity swizzle. */
+    CHECK("cross-format BGR10A2 vs BGRA and BGRA8 vs l10r rejected",
+          garnet_scan_mtl_fmt_matches_fourcc(RDNA4S_FOURCC_BGRA, GARNET_MTL_PF_BGR10A2_UNORM) == 0 &&
+          garnet_scan_mtl_fmt_matches_fourcc(RDNA4S_FOURCC_L10R, GARNET_MTL_PF_BGRA8_UNORM) == 0 &&
+          garnet_scan_mtl_fmt_matches_fourcc(RDNA4S_FOURCC_L10R, GARNET_MTL_PF_RGBA16_FLOAT) == 0 &&
+          garnet_scan_mtl_fmt_matches_fourcc(RDNA4S_FOURCC_RGHA, GARNET_MTL_PF_BGR10A2_UNORM) == 0 &&
+          garnet_scan_mtl_fmt_matches_fourcc(0x31323334u, GARNET_MTL_PF_BGRA8_UNORM) == 0);
+    CHECK("in-CB texture validation requires BOTH identity swizzle and matching format",
+          garnet_scan_in_cb_tex_valid(RDNA4S_FOURCC_BGRA, GARNET_MTL_PF_BGRA8_UNORM, 1) == 1 &&
+          garnet_scan_in_cb_tex_valid(RDNA4S_FOURCC_BGRA, GARNET_MTL_PF_BGRA8_UNORM, 0) == 0 &&
+          garnet_scan_in_cb_tex_valid(RDNA4S_FOURCC_BGRA, GARNET_MTL_PF_BGR10A2_UNORM, 1) == 0 &&
+          garnet_scan_in_cb_tex_valid(RDNA4S_FOURCC_L10R, GARNET_MTL_PF_BGR10A2_UNORM, 1) == 1 &&
+          garnet_scan_in_cb_tex_valid(RDNA4S_FOURCC_L10R, GARNET_MTL_PF_BGR10A2_UNORM, 0) == 0);
+}
+
 int main(void) {
     test_st2084_goldens();
     test_primaries_matrices();
@@ -889,6 +917,7 @@ int main(void) {
     test_geom_and_push_constants();
     test_embedded_spv_sanity();
     test_scanout_health_state_machine();
+    test_scanout_pixel_format_validation();
     printf("test-hdr-pq: %u checks, %u failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

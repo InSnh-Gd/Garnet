@@ -281,6 +281,12 @@ void     dcn41_dmub_build_transmitter_control(struct dcn41_dmub_cmd *cmd,
                                               uint32_t pclk_khz, uint8_t hpdsel,
                                               uint8_t digfe_sel, uint8_t connobj_id,
                                               uint8_t hpo_instance, bool skip_ssc);
+void     dcn41_dmub_build_transmitter_control_uhbr(struct dcn41_dmub_cmd *cmd,
+                                                   uint8_t phyid, uint8_t action,
+                                                   uint8_t mode_laneset, uint8_t lanenum,
+                                                   uint32_t symclk_10khz, uint8_t hpdsel,
+                                                   uint8_t connobj_id, uint8_t hpo_instance,
+                                                   uint8_t txffe_lane_sel, bool skip_ssc);
 void     dcn41_dmub_build_set_pixel_clock(struct dcn41_dmub_cmd *cmd,
                                           uint32_t pclk_100hz, uint8_t pll_id,
                                           uint8_t enc_obj, uint8_t enc_mode,

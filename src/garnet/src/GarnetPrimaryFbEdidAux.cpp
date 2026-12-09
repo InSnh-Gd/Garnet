@@ -12,6 +12,7 @@
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include <kern/clock.h>
 #include <libkern/c++/OSData.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 
 #include "amd/amdgpu_log.h"
@@ -19,6 +20,7 @@
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_ddc_pad_pure.h"
 #include "dcn/dcn41_modeset.h"
+#include "dcn/dcn41_uhbr_pure.h"
 #include "dcn/dcn_hdmi_modeset.h"
 #include "dcn/dcn_multihead.h"
 #include "dcn/dispread_flow.h"
@@ -28,9 +30,19 @@ extern "C" {
 #include "dcn41_allow.h"
 }
 
+namespace garnet_primary_fb_internal {
+void reset_degraded_link_cap(uint32_t aux);
+}
+
 using namespace garnet_primary_fb_internal;
 
 namespace {
+
+bool uhbr_boot_arg_allowed() {
+    uint32_t arg = 1u;
+    const bool present = PE_parse_boot_argn("garnet-uhbr", &arg, sizeof(arg));
+    return rdna4uhbr::boot_arg_enabled(present, arg);
+}
 
 // Lightweight MMIO access supporting both GarnetDriver BAR5 and temporary early-start PCI BAR5 map.
 struct EdidMmioGuard {
@@ -38,6 +50,7 @@ struct EdidMmioGuard {
     uint32_t           rmmioDwords { 0u };
     uint32_t           seg1Base { 0x00c0u };
     uint32_t           seg2Base { rdna4aux::kDefaultDmuSeg2Base };
+    uint32_t           seg3Base { 0x9000u };
     IOMemoryMap       *tempMap { nullptr };
 
     bool open(IOPCIDevice *pci, GarnetDriver *driver) {
@@ -51,6 +64,9 @@ struct EdidMmioGuard {
             }
             if (dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)) {
                 seg2Base = dev->ip.getBase(amdgpu::IPBlock::DMU, 2);
+            }
+            if (dev->ip.isResolved(amdgpu::IPBlock::DMU, 3)) {
+                seg3Base = dev->ip.getBase(amdgpu::IPBlock::DMU, 3);
             }
             return true;
         }
@@ -78,7 +94,7 @@ struct EdidMmioGuard {
 
     uint32_t rdSeg(uint32_t segIdx, uint32_t off) const {
         if (!rmmio || rdna4modeset::is_read_hazard_seg(segIdx, off)) return 0xFFFFFFFFu;
-        const uint32_t base = (segIdx == 1u) ? seg1Base : seg2Base;
+        const uint32_t base = (segIdx == 1u) ? seg1Base : ((segIdx == 3u) ? seg3Base : seg2Base);
         const uint64_t dw = static_cast<uint64_t>(base) + off;
         return (dw < rmmioDwords) ? rmmio[dw] : 0xFFFFFFFFu;
     }
@@ -113,6 +129,10 @@ rdna4aux::Io make_edid_aux_io(EdidMmioGuard *m) {
     io.delayUs = [](void *, uint32_t us) {
         if (us >= 1000u) IOSleep(us / 1000u);
         else IODelay(us);
+    };
+    io.readSeg = [](void *c, uint32_t segIdx, uint32_t off) -> uint32_t {
+        const auto *g = static_cast<const EdidMmioGuard *>(c);
+        return g ? g->rdSeg(segIdx, off) : 0xFFFFFFFFu;
     };
     return io;
 }
@@ -258,10 +278,19 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
     fDdcLine = (live.link < 4u) ? live.link : ((live.dig < 4u) ? live.dig : hpdPin);
 
     if (live.isDp) {
-        const uint32_t db = live.dig * rdna4modeset::kSeg2DigStride;
-        const uint32_t pf = mmio.rdSeg(2u, rdna4modeset::kSeg2Dp0PixelFormat + db);
-        if (pf != 0xFFFFFFFFu) {
-            fLinkBpc = rdna4modeset::decodeDpPixelFormatBpc(pf);
+        if (live.isHpo && live.hpoStreamEnc < 4u) {
+            const uint32_t hpf = mmio.rdSeg(
+                2u, rdna4uhbr::kSeg2DpSym32Enc0PixFmt + live.hpoStreamEnc * rdna4uhbr::kSeg2HpoStride);
+            if (hpf != 0xFFFFFFFFu) {
+                static constexpr uint8_t kHpoBpc[4] = { 6u, 8u, 10u, 12u };
+                fLinkBpc = kHpoBpc[(hpf >> 8) & 3u];
+            }
+        } else {
+            const uint32_t db = live.dig * rdna4modeset::kSeg2DigStride;
+            const uint32_t pf = mmio.rdSeg(2u, rdna4modeset::kSeg2Dp0PixelFormat + db);
+            if (pf != 0xFFFFFFFFu) {
+                fLinkBpc = rdna4modeset::decodeDpPixelFormatBpc(pf);
+            }
         }
         if (live.auxValid) {
             rdna4aux::DpcdCaps caps {};
@@ -281,10 +310,16 @@ bool AMDGarnetPrimaryFramebuffer::detectLiveOutputLocked(GarnetDriver *driver, r
     }
 
     if (out) *out = live;
-    RDNA4LOG("primary-fb: detected live output OTG%u DIG%u link=%u %s hpd=%u aux=%u(valid=%u) ddc=%u bpc=%u dsc=%u",
-             live.otg, live.dig, live.link, live.isDp ? "DP" : "HDMI/TMDS",
-             live.hpd, live.aux, live.auxValid ? 1u : 0u, fDdcLine,
-             static_cast<unsigned>(fLinkBpc), fDscOn ? 1u : 0u);
+    const uint8_t validatedUhbr = fDpcdCaps.valid ? rdna4aux::validatedUhbrRatesMask(fDpcdCaps) : 0u;
+    RDNA4LOG("primary-fb: detected live output OTG%u DIG%u link=%u %s hpd=%u aux=%u(valid=%u) ddc=%u bpc=%u "
+             "dpcd(max=%#x ext=%#x uhbr=%#x dsc=%u) dscOn=%u uhbrActive=%u",
+             live.otg, live.dig, live.link, live.isDp ? (live.isHpo ? "DP-HPO" : "DP") : "HDMI/TMDS",
+             live.hpd, live.aux, live.auxValid ? 1u : 0u, fDdcLine, static_cast<unsigned>(fLinkBpc),
+             static_cast<unsigned>(fDpcdCaps.maxLinkRate),
+             static_cast<unsigned>(fDpcdCaps.extMaxLinkRate),
+             static_cast<unsigned>(validatedUhbr),
+             fDpcdCaps.dscSupported ? 1u : 0u,
+             fDscOn ? 1u : 0u, live.isHpo ? 1u : 0u);
     return true;
 }
 
@@ -299,6 +334,7 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
     const rdna4ddcpad::DdcPadHw padHw = make_edid_pad_hw(&mmio);
     const uint64_t ownerId = getRegistryEntryID();
 
+    const size_t maxStoredBlocks = sizeof(fEdid) / rdna4edidmodes::BlockSize;
     auto *buf = static_cast<uint8_t *>(IOMalloc(rdna4edidmodes::BlockSize * rdna4edidmodes::MaxBlocks));
     if (!buf) return false;
     bzero(buf, rdna4edidmodes::BlockSize * rdna4edidmodes::MaxBlocks);
@@ -308,13 +344,14 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
     // 1. DisplayPort E-DDC readback over DP AUX (3x retry + pad-mode recovery + passive DP++ I2C fallback).
     if (!haveLive || live.isDp) {
         if (haveLive && live.isDp && live.auxValid) {
+            reset_degraded_link_cap(live.aux);
             size_t got = 0u;
             bool extWrapped = false;
             rdna4aux::AuxDiag diag {};
             uint32_t rc = rdna4aux::kIoError;
             for (uint32_t tryIdx = 0u; tryIdx < 3u; ++tryIdx) {
                 rc = rdna4aux::readEdidOverAux(io, live.aux, live.hpd, buf,
-                                               rdna4edidmodes::MaxBlocks, &got, &extWrapped, &diag);
+                                               maxStoredBlocks, &got, &extWrapped, &diag);
                 if (rc == rdna4aux::kOk && got >= rdna4edidmodes::BlockSize &&
                     rdna4edidmodes::baseBlockValid(buf)) {
                     break;
@@ -327,7 +364,7 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                 live.aux < rdna4ddcpad::kMaxDdcLines &&
                 rdna4ddcpad::set_ddc_pad_mode(padHw, static_cast<uint8_t>(live.aux), /*i2cMode=*/false)) {
                 rc = rdna4aux::readEdidOverAux(io, live.aux, live.hpd, buf,
-                                               rdna4edidmodes::MaxBlocks, &got, &extWrapped, &diag);
+                                               maxStoredBlocks, &got, &extWrapped, &diag);
             }
             rdna4aux::DpcdCaps dpcd {};
             if (rdna4aux::readDpcdCaps(io, live.aux, live.hpd, &dpcd) == rdna4aux::kOk && dpcd.valid) {
@@ -339,8 +376,9 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
 
             if (rc == rdna4aux::kOk && got >= rdna4edidmodes::BlockSize &&
                 rdna4edidmodes::baseBlockValid(buf)) {
-                memcpy(fEdid, buf, got);
-                fEdidLen = got;
+                const size_t copyLen = (got > sizeof(fEdid)) ? sizeof(fEdid) : got;
+                memcpy(fEdid, buf, copyLen);
+                fEdidLen = copyLen;
                 fIsDp    = true;
                 fAuxInst = live.aux;
                 __atomic_store_n(&fHpdPin, live.hpd < 4u ? live.hpd : 0u, __ATOMIC_RELEASE);
@@ -377,7 +415,7 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                 size_t got = 0u;
                 uint32_t rc = rdna4aux::kIoError;
                 for (uint32_t tryIdx = 0u; tryIdx < 3u; ++tryIdx) {
-                    rc = rdna4aux::readEdidOverAux(io, aux, aux, buf, rdna4edidmodes::MaxBlocks, &got);
+                    rc = rdna4aux::readEdidOverAux(io, aux, aux, buf, maxStoredBlocks, &got);
                     if (rc == rdna4aux::kOk && got >= rdna4edidmodes::BlockSize &&
                         rdna4edidmodes::baseBlockValid(buf)) {
                         break;
@@ -386,8 +424,10 @@ bool AMDGarnetPrimaryFramebuffer::refreshLiveEdidLocked(GarnetDriver *driver) {
                 }
                 if (rc == rdna4aux::kOk && got >= rdna4edidmodes::BlockSize &&
                     rdna4edidmodes::baseBlockValid(buf)) {
-                    memcpy(fEdid, buf, got);
-                    fEdidLen = got;
+                    const size_t copyLen = (got > sizeof(fEdid)) ? sizeof(fEdid) : got;
+                    memcpy(fEdid, buf, copyLen);
+                    fEdidLen = copyLen;
+                    reset_degraded_link_cap(aux);
                     fIsDp    = true;
                     fAuxInst = aux;
                     __atomic_store_n(&fHpdPin, aux, __ATOMIC_RELEASE);
@@ -507,9 +547,10 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         rdna4fbprimary::hdmiNonFrlTimingLimits(
             fHdmiCaps.valid, fHdmiCaps.maxTmdsClockKhz, &maxPclk, &maxBwBps);
     }
+    const bool allowUhbr = uhbr_boot_arg_allowed();
     if (canDpSwitch) {
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
-            fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, true, true, allowOdm);
+            fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, true, true, allowOdm, allowUhbr);
     } else if (fActiveOutput.found && !fActiveOutput.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
                rdna4dcn::hdmiFrlPhyReady() &&
                fHdmiCaps.valid && fHdmiCaps.isHdmi && fHdmiCaps.hasHfVsdb &&
@@ -532,9 +573,16 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     if (isDp && fDpcdCaps.valid) {
         const uint8_t r = (fDpcdCaps.extMaxLinkRate > fDpcdCaps.maxLinkRate)
                               ? fDpcdCaps.extMaxLinkRate : fDpcdCaps.maxLinkRate;
-        const uint8_t l = (fDpcdCaps.extMaxLaneCount > fDpcdCaps.maxLaneCount)
-                              ? fDpcdCaps.extMaxLaneCount : fDpcdCaps.maxLaneCount;
-        const uint64_t kbps = rdna4aux::payloadKbps8b10b(r, l);
+        const uint8_t l = rdna4aux::effectiveMaxLanes(fDpcdCaps);
+        uint64_t kbps = rdna4aux::payloadKbps8b10b(r, l);
+        const uint8_t uhbrMask = allowUhbr ? rdna4aux::validatedUhbrRatesMask(fDpcdCaps) : 0u;
+        if (uhbrMask != 0u) {
+            const uint8_t bestUhbr = (uhbrMask & rdna4aux::kUhbrRateBit20) ? rdna4aux::kDpLinkRateUhbr20
+                                   : ((uhbrMask & rdna4aux::kUhbrRateBit13_5) ? rdna4aux::kDpLinkRateUhbr13_5
+                                                                              : rdna4aux::kDpLinkRateUhbr10);
+            const uint64_t uhbrKbps = rdna4aux::payloadKbps128b132b(bestUhbr, l);
+            if (uhbrKbps > kbps) kbps = uhbrKbps;
+        }
         if (kbps > 0ULL) maxBwBps = kbps * 1000ULL;
     }
     const uint8_t gatedColorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);

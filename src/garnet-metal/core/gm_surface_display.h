@@ -570,18 +570,33 @@ int  gm_dispflip_present_hold_wait(gm_dispflip_t *df, int slot, uint64_t wait_ns
 gm_rect_t gm_rect_union(gm_rect_t a, gm_rect_t b);
 gm_rect_t gm_rect_clamp(gm_rect_t r, int32_t max_w, int32_t max_h);
 
+#ifndef GM_SCAN_SLOT_TRANSIENT_BUSY
+#define GM_SCAN_SLOT_TRANSIENT_BUSY (-2)
+#endif
+
 /* Per-surface DisplayPipe sync contribution for a WindowServer display texture:
  * - disp_slot == -2 (suppressed same-geometry secondary 'BGRA' on a 10-bit/HDR10 primary,
  *   skipped by gm_cb_publish_iosurfaces) never requires DisplayPipe sync.
  * - Different-geometry Display 1 (disp_slot == -1, needs_vs_flush == true) or any active
- *   display surface without an in-CB scanout slot (scan_slot < 0) requires sync. */
+ *   display surface that structurally declined in-CB scanout (scan_slot == -1) requires sync.
+ * - Transient 3-slot contention (scan_slot == GM_SCAN_SLOT_TRANSIENT_BUSY) on an active
+ *   Display 0 surface (needs_vs_flush == false) stays asynchronous on gm_scanout_present_queue(). */
 static inline bool gm_cb_disp_surface_needs_sync(int disp_slot,
                                                  int scan_slot,
                                                  bool check_prepared_slots,
                                                  bool needs_vs_flush) {
     if (check_prepared_slots && disp_slot == -2) return false;
     if (needs_vs_flush) return true;
+    if (check_prepared_slots && scan_slot == GM_SCAN_SLOT_TRANSIENT_BUSY) return false;
     return check_prepared_slots && scan_slot < 0;
+}
+
+/* Returns true when an unscanned Display 0 surface should dispatch its scanout fallback
+ * asynchronously onto gm_scanout_present_queue() instead of blocking ws_main_thread. */
+static inline bool gm_cb_should_async_present_fallback(bool scanout_active,
+                                                       bool needs_vs_flush,
+                                                       int scan_slot) {
+    return scanout_active && !needs_vs_flush && scan_slot == GM_SCAN_SLOT_TRANSIENT_BUSY;
 }
 
 /* Per-CB WindowServer DisplayPipe completion-sync decision: returns true when any active

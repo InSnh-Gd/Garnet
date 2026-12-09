@@ -43,6 +43,7 @@ bool on_driver_ready(GarnetDriver *driver);
 bool wait_until_settled(uint32_t maxWaitMs, LateBindStatus *outStatus = nullptr);
 void on_driver_stop();
 const char *runtime_status_string();
+bool ddc_supported();
 void release_boot_fb_hold_for_pci(IOPCIDevice *pci, bool triggerRematch = true);
 bool is_boot_fb_hold_released_for_pci(IOPCIDevice *pci);
 

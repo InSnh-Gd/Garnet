@@ -850,6 +850,7 @@ GARNET_INTERNAL_EXTERN void rdna4_event_set_value(id ev, uint64_t val);
 GARNET_INTERNAL_EXTERN gm_timeline_wait_rc_t rdna4_event_await_timeline(id ev, uint64_t target, uint64_t timeoutNs);
 GARNET_INTERNAL_EXTERN BOOL rdna4_event_failed(id ev, uint64_t val);
 GARNET_INTERNAL_EXTERN void rdna4_event_fail_signals(NSArray *unsignaled);
+GARNET_INTERNAL_EXTERN VkSemaphore rdna4_event_vk_timeline(id ev);
 GARNET_INTERNAL_EXTERN void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);
 GARNET_INTERNAL_EXTERN void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);
 GARNET_INTERNAL_EXTERN void rdna4_tex_mark_written(RDNA4Texture *tex);
@@ -953,8 +954,12 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA
                                                        int *outSlotIdx, uint32_t *outKslot,
                                                        uint32_t *outGen);
 GARNET_INTERNAL_EXTERN void rdna4_scanout_present_slot_async(int slotIdx, uint32_t ksl, uint32_t gen,
-                                                             uint32_t dispMask, int dfSlot,
+                                                             uint32_t sid, uint32_t dispMask, int dfSlot,
                                                              uint64_t commitNs, uint64_t presentSerial);
+GARNET_INTERNAL_EXTERN void rdna4_present_iosurface_async(IOSurfaceRef surf, RDNA4Buffer *staging,
+                                                          uint32_t stagingBpr,
+                                                          uint32_t dispMask, int dfSlot,
+                                                          uint64_t commitNs, uint64_t presentSerial);
 GARNET_INTERNAL_EXTERN void rdna4_scanout_cancel_slot(int slotIdx);
 GARNET_INTERNAL_EXTERN void rdna4_vs_set_layout(uint64_t vsId, VkImageLayout layout);
 GARNET_INTERNAL_EXTERN VkImageLayout rdna4_vs_get_layout(uint64_t vsId);

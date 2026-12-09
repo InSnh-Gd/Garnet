@@ -347,7 +347,7 @@ private:
     bool                        fDscOn           { false };
     bool                        fOdmCombined     { false };
 
-    uint8_t                     fEdid[512]    {};
+    uint8_t                     fEdid[rdna4edidmodes::MaxBlocks * rdna4edidmodes::BlockSize] {};
     size_t                      fEdidLen      { 0u };
     rdna4edidmodes::CtaColorCaps fCtaCaps     {};
     uint8_t                     fSinkMaxBpc   { 8u };

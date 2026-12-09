@@ -11,11 +11,21 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static pthread_once_t g_so_env_once = PTHREAD_ONCE_INIT;
+static bool           g_so_env_killed_cached = false;
+
+static void gm_so_init_env_once(void) {
+    const char *v = getenv("GARNET_SHADER_OBJECT");
+    g_so_env_killed_cached = (v && strcmp(v, "0") == 0);
+}
+
 static bool gm_so_env_killed(const gm_vk_device_t *vkd) {
-    const char *v = (vkd && vkd->plat.getenv_fn)
-                        ? vkd->plat.getenv_fn(vkd->plat.ctx, "GARNET_SHADER_OBJECT")
-                        : getenv("GARNET_SHADER_OBJECT");
-    return v && strcmp(v, "0") == 0;
+    if (vkd && vkd->plat.getenv_fn) {
+        const char *v = vkd->plat.getenv_fn(vkd->plat.ctx, "GARNET_SHADER_OBJECT");
+        return v && strcmp(v, "0") == 0;
+    }
+    pthread_once(&g_so_env_once, gm_so_init_env_once);
+    return g_so_env_killed_cached;
 }
 
 bool gm_eds3_is_enabled(const gm_vk_device_t *vkd) {
@@ -66,7 +76,6 @@ bool gm_so_is_enabled(const gm_vk_device_t *vkd) {
         (!vkd->feats.eds3_sample_locations_enable || !vkd->cmd_set_sample_locations_enable)) {
         return false;
     }
-    if (gm_so_env_killed(vkd)) return false;
     return true;
 }
 

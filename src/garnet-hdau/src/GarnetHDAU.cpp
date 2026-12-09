@@ -804,10 +804,18 @@ bool GarnetHDAU::driverPublishedTrampoline(void *target, void *refCon,
 	wd->release();
 
 	IOTimerEventSource *bindTimer = nullptr;
+	bool wokeFromDormant = false;
 	if (self->fLock) {
 		IOLockLock(self->fLock);
-		if (!self->fBindStarted && !self->fPendingDriver && !self->fBoundDriver &&
-		    __atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) == 0u) {
+		if (rdna4hda::hdau_can_accept_driver_publish(
+		        self->fBindStarted, self->fDormant,
+		        self->fPendingDriver != nullptr, self->fBoundDriver != nullptr,
+		        __atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) != 0u)) {
+			if (self->fDormant) {
+				self->fDormant = false;
+				self->fBindStarted = false;
+				wokeFromDormant = true;
+			}
 			newService->retain();
 			self->fPendingDriver = newService;
 			if (self->fBindTimer) {
@@ -816,6 +824,9 @@ bool GarnetHDAU::driverPublishedTrampoline(void *target, void *refCon,
 			}
 		}
 		IOLockUnlock(self->fLock);
+	}
+	if (wokeFromDormant) {
+		HDA_LOG("late same-slot GarnetDriver published; waking from dormant state\n");
 	}
 	if (bindTimer) {
 		(void)bindTimer->setTimeoutMS(0u);
@@ -1143,23 +1154,61 @@ uint32_t GarnetHDAU::endpointHint() const {
 
 IOService *GarnetHDAU::copyAudioFramebuffer() const {
 	if (!fGpuPci) return nullptr;
-	OSDictionary *match = IOService::serviceMatching("AMDGarnetPrimaryFramebuffer");
-	if (!match) return nullptr;
-	OSIterator *iter = IOService::getMatchingServices(match);
-	match->release();
-	if (!iter) return nullptr;
-	IOService *candidate = nullptr;
-	while (OSObject *object = iter->getNextObject()) {
-		IOService *service = OSDynamicCast(IOService, object);
-		if (!service || service->isInactive()) continue;
-		if (serviceHasAncestor(service, fGpuPci)) {
-			service->retain();
-			candidate = service;
-			break;
+	auto findUnderGpu = [this](const char *className) -> IOService * {
+		OSDictionary *match = IOService::serviceMatching(className);
+		if (!match) return nullptr;
+		OSIterator *iter = IOService::getMatchingServices(match);
+		match->release();
+		if (!iter) return nullptr;
+		IOService *found = nullptr;
+		while (OSObject *object = iter->getNextObject()) {
+			IOService *service = OSDynamicCast(IOService, object);
+			if (!service || service->isInactive()) continue;
+			if (serviceHasAncestor(service, fGpuPci)) {
+				service->retain();
+				found = service;
+				break;
+			}
 		}
+		iter->release();
+		return found;
+	};
+	auto hasAudioSink = [](IOService *svc) -> bool {
+		if (!svc) return false;
+		if (OSObject *ch = svc->copyProperty("Garnet,AudioChannelsMax")) {
+			const OSNumber *num = OSDynamicCast(OSNumber, ch);
+			const bool ok = (num && num->unsigned32BitValue() > 0u);
+			ch->release();
+			return ok;
+		}
+		if (OSObject *eld = svc->copyProperty("Garnet,AudioEld")) {
+			eld->release();
+			return true;
+		}
+		return false;
+	};
+
+	IOService *primary = findUnderGpu("AMDGarnetPrimaryFramebuffer");
+	const bool primaryHasAudio = hasAudioSink(primary);
+	if (primary && primaryHasAudio) {
+		return primary;
 	}
-	iter->release();
-	return candidate;
+	IOService *secFb = findUnderGpu("GarnetFramebuffer");
+	IOService *secNub = secFb ? nullptr : findUnderGpu("GarnetDisplayNub");
+	const rdna4hda::AudioFbChoice choice = rdna4hda::hdau_select_audio_fb(
+	    primary != nullptr, primaryHasAudio, secFb != nullptr, secNub != nullptr);
+
+	IOService *selected = nullptr;
+	switch (choice) {
+	case rdna4hda::AudioFbChoice::Primary:      selected = primary; primary = nullptr; break;
+	case rdna4hda::AudioFbChoice::SecondaryFb:  selected = secFb;   secFb   = nullptr; break;
+	case rdna4hda::AudioFbChoice::SecondaryNub: selected = secNub;  secNub  = nullptr; break;
+	case rdna4hda::AudioFbChoice::None:         break;
+	}
+	if (primary) primary->release();
+	if (secFb) secFb->release();
+	if (secNub) secNub->release();
+	return selected;
 }
 
 bool GarnetHDAU::applyDisplayAudioRate(uint32_t rateHz, uint32_t channels,
@@ -1183,9 +1232,9 @@ bool GarnetHDAU::applyDisplayAudioRate(uint32_t rateHz, uint32_t channels,
 	request.endpoint = endpoint;
 	const IOReturn result = fb->message(kGarnetAudioSetRateMessage, this, &request);
 	fb->release();
-	if (result == kIOReturnNotReady) {
-		HDA_LOG("display framebuffer not ready; cached DCN rate %uHz/%uch for replay\n",
-		        rateHz, channels);
+	if (result == kIOReturnNotReady || result == kIOReturnUnsupported) {
+		HDA_LOG("display framebuffer returned %#x; cached DCN rate %uHz/%uch for replay\n",
+		        result, rateHz, channels);
 		return true;
 	}
 	if (result != kIOReturnSuccess) {
