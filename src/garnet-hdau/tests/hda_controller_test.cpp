@@ -3,7 +3,7 @@
 // codec widget discovery, pin/converter routing, BDL shape, and stream
 // descriptor programming across different GCAP input/output stream layouts.
 
-#include "dcn/hda_controller_pure.h"
+#include "hda_controller_pure.h"
 
 #include <assert.h>
 #include <stdint.h>

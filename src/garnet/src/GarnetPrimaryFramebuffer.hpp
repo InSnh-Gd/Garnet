@@ -223,7 +223,9 @@ private:
                                    bool auxAlreadyHeld = false);
     void     teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason,
                                        bool auxAlreadyHeld = false);
-    bool     applyAudioRateLocked(uint32_t rate_hz, uint32_t channels, uint32_t endpoint);
+    bool     applyAudioRateLocked(uint32_t rate_hz, uint32_t channels, uint32_t endpoint,
+                                  const rdna4edidmodes::DetailedTiming *overrideTiming = nullptr);
+    void     replayCachedAudioRateLocked(const rdna4edidmodes::DetailedTiming *overrideTiming = nullptr);
 
     // FAMS2, DET, UCLK pin/watchdog, DPMS, idle sleep (GarnetPrimaryFbFams2Pm.cpp)
     void     initForPM();

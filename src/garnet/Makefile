@@ -124,8 +124,6 @@ DCN_CPP_SRCS := \
 	src/dcn/garnet_display_lease.cpp \
 	src/dcn/dcn41_i2c_aux_xfer.cpp \
 	src/dcn/GarnetDisplayDdc.cpp \
-	src/dcn/GarnetHDAU.cpp \
-	src/dcn/GarnetHDAUUserClient.cpp \
 	src/dcn/dcn41_gamma_hw.cpp
 
 KERNEL_CPP_SRCS := $(CORE_CPP_SRCS) $(FB_CPP_SRCS) $(AMD_CPP_SRCS) $(VCN_CPP_SRCS) $(DCN_CPP_SRCS)
@@ -213,9 +211,9 @@ LIBKMOD := $(MKSDK)/Library/x86_64/libkmod.a
 LIBKMOD_CPP := $(wildcard $(MKSDK)/Library/x86_64/libkmodc++.a)
 
 # ---- Primary Targets ----
-.PHONY: all check-mksdk check-version check-firmware check-kernel-fp check-dml21-kernel clean
+.PHONY: all check-mksdk check-version check-firmware check-no-hdau-class check-kernel-fp check-dml21-kernel clean
 
-all: check-mksdk check-version check-firmware $(EXEC) $(PLIST_OUT)
+all: check-mksdk check-version check-firmware $(EXEC) check-no-hdau-class $(PLIST_OUT)
 ifeq ($(SIGN),1)
 	@xattr -d com.apple.FinderInfo "$(BUNDLE)" 2>/dev/null || true
 	@xattr -cr "$(BUNDLE)"
@@ -349,6 +347,15 @@ else
 endif
 
 # ---- Mandatory binary hygiene audits ----
+check-no-hdau-class: $(EXEC)
+	@bad="$$($(NM) "$(EXEC)" | grep -E '(__ZN10GarnetHDAU|__ZN20GarnetHDAUUserClient)' || true)"; \
+	if [ -n "$$bad" ]; then \
+		echo "FAIL: check-no-hdau-class found HDAU class symbols in $(EXEC):" >&2; \
+		printf '%s\n' "$$bad" >&2; \
+		exit 1; \
+	fi; \
+	echo "check-no-hdau-class: PASS (0 GarnetHDAU/GarnetHDAUUserClient symbols)"
+
 check-kernel-fp: $(EXEC)
 	@fp=$$(python3 ../../tools/dcn41/fpu_count.py --fail-redzone "$(OBJDUMP)" "$(EXEC)"); \
 	if [ "$$fp" != "0" ]; then \

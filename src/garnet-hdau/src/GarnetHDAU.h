@@ -1,4 +1,4 @@
-// GarnetHDAU.h: PCIe HD Audio controller for the RDNA4 display-audio function.
+// GarnetHDAU.h: PCIe HD Audio controller for the RDNA 4 display-audio function.
 // The controller owns CORB/RIRB, codec routing, and one cyclic output stream.
 // GarnetDisplayAudio.driver maps the PCM buffer through GarnetHDAUUserClient;
 // DDC volume and mute stay in the userspace plug-in.
@@ -6,36 +6,20 @@
 
 #include <stdint.h>
 
-namespace rdna4hda {
-
-enum class ProbeDeclineReason : uint8_t {
-	None = 0u,
-	GarnetDisabled,
-	AudioDisabled,
-	WatchdogParked,
-};
-
-constexpr ProbeDeclineReason probe_gate(bool garnetPresent, uint32_t garnetVal,
-                                        bool audioPresent, uint32_t audioVal,
-                                        bool watchdogParked) {
-	if (garnetPresent && garnetVal == 0u) return ProbeDeclineReason::GarnetDisabled;
-	if (audioPresent && audioVal == 0u) return ProbeDeclineReason::AudioDisabled;
-	if (watchdogParked) return ProbeDeclineReason::WatchdogParked;
-	return ProbeDeclineReason::None;
-}
-
-} // namespace rdna4hda
+#include "hdau_gate_pure.h"
 
 #ifndef GARNET_HDAU_PURE_ONLY
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IONotifier.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
+#include <kern/thread_call.h>
 
-#include "GarnetHDAUABI.h"
+#include "dcn/GarnetHDAUABI.h"
 #include "hda_controller_pure.h"
 
 class IOPCIDevice;
@@ -65,6 +49,12 @@ public:
 	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
 	IOReturn setPowerState(unsigned long powerStateOrdinal,
 	                       IOService *whatDevice) APPLE_KEXT_OVERRIDE;
+	IOReturn powerStateWillChangeTo(IOPMPowerFlags capabilities,
+	                                unsigned long stateNumber,
+	                                IOService *whatDevice) APPLE_KEXT_OVERRIDE;
+	IOReturn powerStateDidChangeTo(IOPMPowerFlags capabilities,
+	                               unsigned long stateNumber,
+	                               IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 	void systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
 	                       OSDictionary *properties,
@@ -92,20 +82,28 @@ private:
 	bool initBuffers();
 	bool initController();
 	bool initCodec();
+	void releaseHardwareResources();
 	bool configureFormatLocked(uint32_t rateHz, uint32_t channels,
 	                           uint32_t bits, uint32_t endpointHint);
 	bool programStreamLocked();
-	bool startStreamLocked();
-	void stopStreamLocked();
+	bool startStreamLocked(IOTimerEventSource **outArmTimer);
+	void stopStreamLocked(IOTimerEventSource **outCancelTimer);
 	void publishStaticProperties();
 	void publishTelemetryLocked(bool force);
 	void updateTelemetryLocked();
 	void telemetryFired();
-	void detachTimerUnlocked();
+	void bindTimerFired();
+	void completeGpuBind(IOService *garnetDriver);
+	void detachTimersUnlocked();
 	static void telemetryTrampoline(OSObject *target, IOTimerEventSource *sender);
+	static void bindTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
 	static IOReturn stopTimerAction(OSObject *owner, void *arg0, void *arg1,
 	                                void *arg2, void *arg3);
-	void findGpuSibling();
+	static bool driverPublishedTrampoline(void *target, void *refCon,
+	                                      IOService *newService, IONotifier *notifier);
+	static bool fbPublishedTrampoline(void *target, void *refCon,
+	                                  IOService *newService, IONotifier *notifier);
+	static void fbReplayTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 	uint32_t endpointHint() const;
 	IOService *copyAudioFramebuffer() const;
 	bool applyDisplayAudioRate(uint32_t rateHz, uint32_t channels, uint32_t endpoint);
@@ -116,12 +114,18 @@ private:
 
 	IOPCIDevice *fPci { nullptr };
 	IOPCIDevice *fGpuPci { nullptr };
+	IOService *fBoundDriver { nullptr };
+	IOService *fPendingDriver { nullptr };
+	IONotifier *fDriverNotifier { nullptr };
+	IONotifier *fFbNotifier { nullptr };
 	IOMemoryMap *fBarMap { nullptr };
 	volatile uint8_t *fMmio { nullptr };
 	uint32_t fMmioLength { 0u };
 
 	IOWorkLoop *fWorkLoop { nullptr };
 	IOTimerEventSource *fTimer { nullptr };
+	IOTimerEventSource *fBindTimer { nullptr };
+	thread_call_t fFbReplayCall { nullptr };
 	IOLock *fLock { nullptr };
 	IOLock *fOpLock { nullptr };
 
@@ -130,6 +134,7 @@ private:
 	rdna4hda::Caps fCaps {};
 	rdna4hda::Topology fTopo {};
 	rdna4hda::Route fRoute {};
+	rdna4hda::RateReplayCache fRateCache {};
 	uint16_t fCodecMask { 0u };
 
 	IOBufferMemoryDescriptor *fCmdBuf { nullptr };
@@ -165,6 +170,7 @@ private:
 	uint64_t fPlayHostTime { 0u };
 	uint64_t fZeroSampleTime { 0u };
 	uint64_t fZeroHostTime { 0u };
+	uint64_t fWaitStartNs { 0u };
 	uint32_t fLpibBytes { 0u };
 	uint32_t fStreamStatus { 0u };
 	uint32_t fErrors { 0u };
@@ -173,11 +179,16 @@ private:
 	bool fSuspended { false };
 	bool fRouteValid { false };
 	bool fPmInited { false };
+	bool fBindStarted { false };
+	bool fDormant { false };
+	bool fInterestedRegistered { false };
 
 	volatile uint32_t fReady { 0u };
+	volatile uint32_t fStopping { 0u };
 	volatile uint32_t fClientOpen { 0u };
 	volatile uint32_t fRunning { 0u };
 	volatile uint32_t fS5Quiesced { 0u };
+	volatile uint32_t fReplayInFlight { 0u };
 };
 
 #endif // GARNET_HDAU_PURE_ONLY

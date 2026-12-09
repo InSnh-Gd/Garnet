@@ -944,4 +944,56 @@ inline void formatSampleRates(uint8_t rateMask, char *buf, size_t cap) {
 	}
 }
 
+struct AudioRateCache {
+	bool valid { false };
+	uint32_t requestedRateHz { 0u };
+	uint32_t requestedChannels { 0u };
+	uint32_t requestedEndpoint { 0xFFFFFFFFu };
+};
+
+inline bool recordAudioRateRequest(AudioRateCache &cache,
+                                   uint32_t rateHz,
+                                   uint32_t channels,
+                                   uint32_t endpoint) {
+	if (rateBitForHz(rateHz) == 0u ||
+	    channels < 2u || channels > 8u || (channels & 1u) != 0u) {
+		return false;
+	}
+	if (endpoint != 0xFFFFFFFFu && endpoint >= kMaxAzaliaEndpoints) {
+		return false;
+	}
+	cache.valid = true;
+	cache.requestedRateHz = rateHz;
+	cache.requestedChannels = channels;
+	cache.requestedEndpoint = endpoint;
+	return true;
+}
+
+inline bool shouldReplayAudioRate(const AudioRateCache &cache,
+                                  bool gateEnabled,
+                                  bool outputFound,
+                                  const EdidAudioCaps &caps,
+                                  uint32_t activeEndpoint,
+                                  uint32_t *outEndpoint = nullptr) {
+	if (!cache.valid || !gateEnabled || !outputFound || !caps.audioSupported) {
+		return false;
+	}
+	const uint8_t rateBit = rateBitForHz(cache.requestedRateHz);
+	if (rateBit == 0u || (caps.lpcmRateMask & rateBit) == 0u) {
+		return false;
+	}
+	if (cache.requestedChannels < 2u || cache.requestedChannels > 8u ||
+	    (cache.requestedChannels & 1u) != 0u ||
+	    cache.requestedChannels > caps.maxChannels) {
+		return false;
+	}
+	const uint32_t ep =
+	    (cache.requestedEndpoint == 0xFFFFFFFFu) ? activeEndpoint : cache.requestedEndpoint;
+	if (ep != activeEndpoint || ep >= kMaxAzaliaEndpoints) {
+		return false;
+	}
+	if (outEndpoint) *outEndpoint = ep;
+	return true;
+}
+
 }  // namespace rdna4audio

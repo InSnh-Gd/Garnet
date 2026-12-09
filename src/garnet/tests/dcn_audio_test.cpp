@@ -541,6 +541,49 @@ void testHardwareProgramAndTeardownMatrix() {
 	}
 }
 
+void testAudioRateCacheAndReplay() {
+	rdna4audio::EdidAudioCaps caps {};
+	caps.valid = true;
+	caps.audioSupported = true;
+	caps.maxChannels = 6u;
+	caps.lpcmRateMask = rdna4audio::kRateBit44k1 | rdna4audio::kRateBit48k | rdna4audio::kRateBit96k;
+
+	rdna4audio::AudioRateCache cache {};
+	uint32_t ep = 99u;
+	assert(!rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 1u, &ep));
+
+	// Wildcard endpoint follows active endpoint across modeset/HPD.
+	assert(rdna4audio::recordAudioRateRequest(cache, 96000u, 2u, 0xFFFFFFFFu));
+	assert(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 0u, &ep) && ep == 0u);
+	assert(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 2u, &ep) && ep == 2u);
+
+	// Gate off, output absent, or unsupported sink suppresses replay without clearing cache.
+	assert(!rdna4audio::shouldReplayAudioRate(cache, false, true, caps, 2u));
+	assert(!rdna4audio::shouldReplayAudioRate(cache, true, false, caps, 2u));
+	rdna4audio::EdidAudioCaps noAudio = caps;
+	noAudio.audioSupported = false;
+	assert(!rdna4audio::shouldReplayAudioRate(cache, true, true, noAudio, 2u));
+	// Once gate/output/sink return, cached request replays again.
+	assert(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 2u, &ep) && ep == 2u);
+
+	// Explicit endpoint matches only its own endpoint.
+	assert(rdna4audio::recordAudioRateRequest(cache, 44100u, 6u, 1u));
+	assert(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 1u, &ep) && ep == 1u);
+	assert(!rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 2u));
+
+	// Sink downgrade (maxChannels 6 -> 2 or missing rate) declines replay safely.
+	rdna4audio::EdidAudioCaps stereoOnly = caps;
+	stereoOnly.maxChannels = 2u;
+	assert(!rdna4audio::shouldReplayAudioRate(cache, true, true, stereoOnly, 1u));
+
+	// Invalid request must fail closed and leave prior valid cache intact.
+	assert(!rdna4audio::recordAudioRateRequest(cache, 22050u, 2u, 1u));
+	assert(!rdna4audio::recordAudioRateRequest(cache, 48000u, 3u, 1u));
+	assert(!rdna4audio::recordAudioRateRequest(cache, 48000u, 2u, rdna4audio::kMaxAzaliaEndpoints));
+	assert(cache.valid && cache.requestedRateHz == 44100u &&
+	       cache.requestedChannels == 6u && cache.requestedEndpoint == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -551,6 +594,7 @@ int main() {
 	testPacketsAndIec60958();
 	testAzaliaAllowlistBoundaries();
 	testHardwareProgramAndTeardownMatrix();
+	testAudioRateCacheAndReplay();
 	printf("dcn_audio_test: ALL PASS\n");
 	return 0;
 }

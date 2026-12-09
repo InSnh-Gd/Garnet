@@ -1,9 +1,9 @@
-// GarnetHDAU.cpp: RDNA4 PCIe HD Audio controller (display function .1).
+// GarnetHDAU.cpp: RDNA 4 PCIe HD Audio controller (display function .1).
 //
 // The controller owns the HDA register block, CORB/RIRB, codec routing and a
-// single cyclic output stream. A userspace HAL plug-in maps the PCM buffer and
-// the read-only telemetry page through GarnetHDAUUserClient; the kernel never
-// copies audio frames itself.
+// single cyclic output stream. Hardware bring-up is deferred until the same-slot
+// GarnetDriver publishes itself, guaranteeing zero BAR0/MMIO access on parked or
+// unsupported boots and strict power-state ordering with the GPU.
 
 #include "GarnetHDAU.h"
 
@@ -16,17 +16,16 @@
 #include <IOKit/pci/IOPCIFamilyDefinitions.h>
 #include <kern/clock.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/kauth.h>
 
-#include "../amd/amdgpu_asic.h"
-#include "../amd/garnet_s3_lifecycle.hpp"
-#include "GarnetAudioRate.h"
+#include "amd/amdgpu_asic.h"
+#include "amd/garnet_pci_util.hpp"
+#include "dcn/GarnetAudioRate.h"
 #include "GarnetHDAUUserClient.h"
-
-extern bool garnet_boot_watchdog_is_parked(uint32_t *outCount);
 
 #define super IOService
 
@@ -55,41 +54,100 @@ constexpr uint16_t kPcieDevCtlNoSnoopEnable = 0x0800u;
 
 #define HDA_LOG(fmt, ...) IOLog("GarnetHDAU: " fmt, ##__VA_ARGS__)
 
+uint64_t currentTimeNs() {
+	uint64_t ns = 0ull;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
 const char *declineReasonName(rdna4hda::ProbeDeclineReason r) {
 	switch (r) {
 	case rdna4hda::ProbeDeclineReason::None:           return "admit";
 	case rdna4hda::ProbeDeclineReason::GarnetDisabled: return "garnet=0";
 	case rdna4hda::ProbeDeclineReason::AudioDisabled:  return "garnet-audio=0";
-	case rdna4hda::ProbeDeclineReason::WatchdogParked: return "watchdog-parked";
+	case rdna4hda::ProbeDeclineReason::NoRdna4Sibling: return "no-rdna4-sibling";
 	}
 	return "unknown";
 }
 
-bool hdauAdmitBoot(IOPCIDevice *pci, const char *who) {
+// Read a little-endian 16-bit PCI identity property directly from IORegistry
+// without issuing any PCI configuration space cycle.
+bool readRegistryU16(IORegistryEntry *entry, const char *key, uint16_t *out) {
+	if (!entry || !key || !out) return false;
+	OSObject *prop = entry->copyProperty(key);
+	OSData *data = OSDynamicCast(OSData, prop);
+	bool ok = false;
+	if (data && data->getLength() >= 2u) {
+		const uint8_t *b = static_cast<const uint8_t *>(data->getBytesNoCopy());
+		if (b) {
+			*out = static_cast<uint16_t>(b[0] | (static_cast<uint16_t>(b[1]) << 8));
+			ok = true;
+		}
+	}
+	if (prop) prop->release();
+	return ok;
+}
+
+// Locate the same-slot function 0 RDNA 4 GPU sibling using only IORegistry
+// properties and cached PCI BDF accessors (zero config space accesses).
+IOPCIDevice *copyRdna4GpuSibling(IOPCIDevice *hdauPci) {
+	if (!hdauPci) return nullptr;
+	const uint8_t hdauBus = hdauPci->getBusNumber();
+	const uint8_t hdauDev = hdauPci->getDeviceNumber();
+	const uint8_t hdauFunc = hdauPci->getFunctionNumber();
+	IORegistryEntry *parent = hdauPci->copyParentEntry(gIOServicePlane);
+	if (!parent) return nullptr;
+	OSIterator *iter = parent->getChildIterator(gIOServicePlane);
+	IOPCIDevice *found = nullptr;
+	if (iter) {
+		while (OSObject *obj = iter->getNextObject()) {
+			IOPCIDevice *sib = OSDynamicCast(IOPCIDevice, obj);
+			if (!sib || sib == hdauPci) continue;
+			if (!rdna4hda::hdau_sibling_slot_matches(
+			        hdauBus, hdauDev, hdauFunc,
+			        sib->getBusNumber(), sib->getDeviceNumber(), sib->getFunctionNumber())) {
+				continue;
+			}
+			uint16_t vid = 0u, did = 0u;
+			if (!readRegistryU16(sib, "vendor-id", &vid) ||
+			    !readRegistryU16(sib, "device-id", &did)) {
+				continue;
+			}
+			if (!amdgpu::asic_from_pci(vid, did)) continue;
+			sib->retain();
+			found = sib;
+			break;
+		}
+		iter->release();
+	}
+	parent->release();
+	return found;
+}
+
+bool hdauAdmitBoot(IOPCIDevice *pci, const char *who, IOPCIDevice **outGpuSibling) {
+	if (outGpuSibling) *outGpuSibling = nullptr;
 	uint32_t garnetArg = 1u;
 	const bool garnetPresent = PE_parse_boot_argn("garnet", &garnetArg, sizeof(garnetArg));
 	uint32_t audioArg = 1u;
 	const bool audioPresent = PE_parse_boot_argn("garnet-audio", &audioArg, sizeof(audioArg));
-	const bool garnetDisabled = garnetPresent && garnetArg == 0u;
-	const bool audioDisabled = audioPresent && audioArg == 0u;
-	uint32_t wdCount = 0u;
-	const bool wdParked = (!garnetDisabled && !audioDisabled)
-	    ? garnet_boot_watchdog_is_parked(&wdCount)
-	    : false;
+
+	IOPCIDevice *gpuSib = copyRdna4GpuSibling(pci);
 	const rdna4hda::ProbeDeclineReason reason =
-	    rdna4hda::probe_gate(garnetPresent, garnetArg, audioPresent, audioArg, wdParked);
+	    rdna4hda::hdau_probe_gate(garnetPresent, garnetArg, audioPresent, audioArg,
+	                              gpuSib != nullptr);
 	if (reason != rdna4hda::ProbeDeclineReason::None) {
+		if (gpuSib) gpuSib->release();
 		uint16_t vendor = 0u, device = 0u;
-		uint8_t rev = 0u;
-		if (pci) {
-			const uint32_t vd = pci->configRead32(kIOPCIConfigVendorID);
-			vendor = static_cast<uint16_t>(vd & 0xFFFFu);
-			device = static_cast<uint16_t>(vd >> 16);
-			rev = static_cast<uint8_t>(pci->configRead32(kIOPCIConfigRevisionID) & 0xFFu);
-		}
-		HDA_LOG("%s: declined PCI %04x:%04x rev 0x%02x (%s, watchdog=%u)\n",
-		        who ? who : "probe", vendor, device, rev, declineReasonName(reason), wdCount);
+		(void)readRegistryU16(pci, "vendor-id", &vendor);
+		(void)readRegistryU16(pci, "device-id", &device);
+		HDA_LOG("%s: declined PCI %04x:%04x (%s)\n",
+		        who ? who : "probe", vendor, device, declineReasonName(reason));
 		return false;
+	}
+	if (outGpuSibling) {
+		*outGpuSibling = gpuSib;
+	} else if (gpuSib) {
+		gpuSib->release();
 	}
 	return true;
 }
@@ -192,6 +250,24 @@ void clearPcieNoSnoop(IOPCIDevice *pci) {
 		}
 		cap = (header >> 8) & 0xffu;
 	}
+}
+
+void enablePciMemAndBusMaster(IOPCIDevice *pci) {
+	if (!pci) return;
+	const uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
+	if (cmd == 0xFFFFu) return;
+	pci->configWrite16(kIOPCIConfigCommand,
+	                   static_cast<uint16_t>(cmd | kIOPCICommandMemorySpace |
+	                                         kIOPCICommandBusMaster));
+	clearPcieNoSnoop(pci);
+}
+
+bool serviceHasAncestor(IOService *service, IOService *target) {
+	if (!service || !target) return false;
+	for (IOService *ancestor = service; ancestor; ancestor = ancestor->getProvider()) {
+		if (ancestor == target) return true;
+	}
+	return false;
 }
 
 } // namespace
@@ -297,7 +373,7 @@ bool GarnetHDAU::initController() {
 	}
 	// Capture streams occupy the first ISS tags. Give the output stream the
 	// next tag so it cannot collide with an input stream on a controller with
-	// a nonzero input-stream count; this is tag 1 on the RDNA4 HDAU.
+	// a nonzero input-stream count; this is tag 1 on the RDNA 4 HDAU.
 	fTag = static_cast<uint8_t>(fStreamIndex + 1u);
 	return true;
 }
@@ -431,7 +507,8 @@ bool GarnetHDAU::programStreamLocked() {
 	return true;
 }
 
-bool GarnetHDAU::startStreamLocked() {
+bool GarnetHDAU::startStreamLocked(IOTimerEventSource **outArmTimer) {
+	if (outArmTimer) *outArmTimer = nullptr;
 	if (!programStreamLocked()) return false;
 	fLastFrame = 0u;
 	fWrapCount = 0u;
@@ -459,15 +536,20 @@ bool GarnetHDAU::startStreamLocked() {
 	fZeroHostTime = startAbs;
 	fRunning = 1u;
 	publishTelemetryLocked(true);
-	if (fTimer && __atomic_load_n(&fReady, __ATOMIC_ACQUIRE) != 0u && !fSuspended) {
-		(void)fTimer->setTimeoutMS(kTimerMs);
+	if (outArmTimer && fTimer && __atomic_load_n(&fReady, __ATOMIC_ACQUIRE) != 0u && !fSuspended) {
+		fTimer->retain();
+		*outArmTimer = fTimer;
 	}
 	return true;
 }
 
-void GarnetHDAU::stopStreamLocked() {
-	if (fTimer) {
-		(void)fTimer->cancelTimeout();
+void GarnetHDAU::stopStreamLocked(IOTimerEventSource **outCancelTimer) {
+	if (outCancelTimer) {
+		*outCancelTimer = nullptr;
+		if (fTimer) {
+			fTimer->retain();
+			*outCancelTimer = fTimer;
+		}
 	}
 	if (fMmio) {
 		(void)fCtl.stopStream(fStreamIndex);
@@ -585,6 +667,209 @@ void GarnetHDAU::telemetryFired() {
 	}
 }
 
+void GarnetHDAU::bindTimerTrampoline(OSObject *target, IOTimerEventSource *sender) {
+	(void)sender;
+	if (target) static_cast<GarnetHDAU *>(target)->bindTimerFired();
+}
+
+void GarnetHDAU::bindTimerFired() {
+	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fLock) return;
+	IOService *drv = nullptr;
+	uint32_t rearmMs = 0u;
+	bool timedOut = false;
+
+	IOLockLock(fLock);
+	if (!fBindStarted && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
+		drv = fPendingDriver;
+		fPendingDriver = nullptr;
+		const uint64_t nowNs = currentTimeNs();
+		const uint64_t elapsedMs =
+		    (nowNs >= fWaitStartNs) ? ((nowNs - fWaitStartNs) / 1000000ull) : 0ull;
+		const rdna4hda::BindDecision dec =
+		    rdna4hda::hdau_bind_decision(drv != nullptr, drv != nullptr, elapsedMs);
+		if (dec == rdna4hda::BindDecision::Bind) {
+			fBindStarted = true;
+		} else if (dec == rdna4hda::BindDecision::DormantTimeout) {
+			fBindStarted = true;
+			fDormant = true;
+			timedOut = true;
+		} else {
+			const uint64_t rem =
+			    (elapsedMs < rdna4hda::kGpuBindTimeoutMs)
+			        ? (rdna4hda::kGpuBindTimeoutMs - elapsedMs)
+			        : 1ull;
+			rearmMs = static_cast<uint32_t>(rem);
+		}
+	}
+	IOLockUnlock(fLock);
+
+	if (rearmMs != 0u && fBindTimer &&
+	    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
+		(void)fBindTimer->setTimeoutMS(rearmMs);
+		return;
+	}
+	if (timedOut) {
+		setProperty("Garnet,HDAUState", "dormant-no-gpu");
+		HDA_LOG("no same-slot GarnetDriver after %u ms; staying dormant\n",
+		        rdna4hda::kGpuBindTimeoutMs);
+		return;
+	}
+	if (drv) {
+		completeGpuBind(drv);
+	}
+}
+
+void GarnetHDAU::completeGpuBind(IOService *garnetDriver) {
+	if (!garnetDriver) return;
+	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fPci) {
+		garnetDriver->release();
+		return;
+	}
+
+	enablePciMemAndBusMaster(fPci);
+	if (!initBar(fPci)) {
+		releaseHardwareResources();
+		setProperty("Garnet,HDAUState", "init-failed");
+		garnetDriver->release();
+		return;
+	}
+	fIo.dev = this;
+	const rdna4hda::OpResult probe = fCtl.probe(&fCaps);
+	if (!probe.ok()) {
+		HDA_LOG("probe failed err=%u detail=%#x\n",
+		        (unsigned)probe.err, probe.detail);
+		releaseHardwareResources();
+		setProperty("Garnet,HDAUState", "init-failed");
+		garnetDriver->release();
+		return;
+	}
+	HDA_LOG("GCAP=%#x VMAJ=%u VMIN=%u ISS=%u OSS=%u 64OK=%u\n",
+	        fCaps.gcap, fCaps.vmaj, fCaps.vmin, fCaps.iss, fCaps.oss,
+	        fCaps.ok64 ? 1u : 0u);
+	if (fCaps.oss == 0u) {
+		HDA_LOG("controller reports no output streams\n");
+		releaseHardwareResources();
+		setProperty("Garnet,HDAUState", "init-failed");
+		garnetDriver->release();
+		return;
+	}
+	if (!initBuffers() || !initController()) {
+		releaseHardwareResources();
+		setProperty("Garnet,HDAUState", "init-failed");
+		garnetDriver->release();
+		return;
+	}
+	if (fCodecMask != 0u) {
+		if (!initCodec()) {
+			HDA_LOG("codec topology unavailable; will retry on start\n");
+		}
+	}
+	publishStaticProperties();
+	IOLockLock(fLock);
+	publishTelemetryLocked(true);
+	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+		IOLockUnlock(fLock);
+		releaseHardwareResources();
+		garnetDriver->release();
+		return;
+	}
+	fBoundDriver = garnetDriver;
+	IOLockUnlock(fLock);
+
+	(void)garnetDriver->registerInterestedDriver(this);
+	IOLockLock(fLock);
+	fInterestedRegistered = true;
+	IOLockUnlock(fLock);
+
+	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+		return;
+	}
+	__atomic_store_n(&fReady, 1u, __ATOMIC_RELEASE);
+	setProperty("Garnet,HDAUState", "ready");
+	HDA_LOG("ready: BAR0 %u bytes stream=%u\n", fMmioLength, fStreamIndex);
+}
+
+bool GarnetHDAU::driverPublishedTrampoline(void *target, void *refCon,
+                                           IOService *newService,
+                                           IONotifier *notifier) {
+	(void)refCon;
+	(void)notifier;
+	GarnetHDAU *self = static_cast<GarnetHDAU *>(target);
+	if (!self || !newService || newService->isInactive()) return true;
+	if (__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) != 0u) return true;
+	if (!self->fGpuPci || newService->getProvider() != self->fGpuPci) return true;
+
+	OSObject *wd = newService->copyProperty("Garnet,Watchdog");
+	if (!wd) return true;
+	wd->release();
+
+	IOTimerEventSource *bindTimer = nullptr;
+	if (self->fLock) {
+		IOLockLock(self->fLock);
+		if (!self->fBindStarted && !self->fPendingDriver && !self->fBoundDriver &&
+		    __atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) == 0u) {
+			newService->retain();
+			self->fPendingDriver = newService;
+			if (self->fBindTimer) {
+				bindTimer = self->fBindTimer;
+				bindTimer->retain();
+			}
+		}
+		IOLockUnlock(self->fLock);
+	}
+	if (bindTimer) {
+		(void)bindTimer->setTimeoutMS(0u);
+		bindTimer->release();
+	}
+	return true;
+}
+
+bool GarnetHDAU::fbPublishedTrampoline(void *target, void *refCon,
+                                       IOService *newService,
+                                       IONotifier *notifier) {
+	(void)refCon;
+	(void)notifier;
+	GarnetHDAU *self = static_cast<GarnetHDAU *>(target);
+	if (!self || !newService || newService->isInactive()) return true;
+	if (__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) != 0u) return true;
+
+	const bool matchesGpu = serviceHasAncestor(newService, self->fGpuPci);
+	bool shouldReplay = false;
+	if (self->fLock) {
+		IOLockLock(self->fLock);
+		shouldReplay = rdna4hda::hdau_rate_replay_should_apply(
+		    self->fRateCache, matchesGpu,
+		    __atomic_load_n(&self->fReady, __ATOMIC_ACQUIRE) != 0u);
+		IOLockUnlock(self->fLock);
+	}
+	if (shouldReplay && self->fFbReplayCall) {
+		(void)thread_call_enter(self->fFbReplayCall);
+	}
+	return true;
+}
+
+void GarnetHDAU::fbReplayTrampoline(thread_call_param_t p0, thread_call_param_t) {
+	GarnetHDAU *self = static_cast<GarnetHDAU *>(p0);
+	if (!self) return;
+	__atomic_add_fetch(&self->fReplayInFlight, 1u, __ATOMIC_ACQ_REL);
+	if (__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) == 0u &&
+	    __atomic_load_n(&self->fReady, __ATOMIC_ACQUIRE) != 0u &&
+	    self->fOpLock && self->fLock) {
+		IOLockLock(self->fOpLock);
+		rdna4hda::RateReplayCache snap {};
+		IOLockLock(self->fLock);
+		snap = self->fRateCache;
+		IOLockUnlock(self->fLock);
+		if (snap.valid &&
+		    __atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) == 0u &&
+		    __atomic_load_n(&self->fReady, __ATOMIC_ACQUIRE) != 0u) {
+			(void)self->applyDisplayAudioRate(snap.sampleRateHz, snap.channels, snap.endpoint);
+		}
+		IOLockUnlock(self->fOpLock);
+	}
+	__atomic_sub_fetch(&self->fReplayInFlight, 1u, __ATOMIC_ACQ_REL);
+}
+
 IOReturn GarnetHDAU::stopTimerAction(OSObject *owner, void *arg0, void *arg1, void *, void *) {
 	GarnetHDAU *self = OSDynamicCast(GarnetHDAU, owner);
 	IOTimerEventSource *timer = static_cast<IOTimerEventSource *>(arg0);
@@ -597,31 +882,39 @@ IOReturn GarnetHDAU::stopTimerAction(OSObject *owner, void *arg0, void *arg1, vo
 	return kIOReturnSuccess;
 }
 
-void GarnetHDAU::detachTimerUnlocked() {
+void GarnetHDAU::detachTimersUnlocked() {
 	IOTimerEventSource *timer = nullptr;
+	IOTimerEventSource *bindTimer = nullptr;
 	IOWorkLoop *wl = nullptr;
 	if (fLock) {
 		IOLockLock(fLock);
 		timer = fTimer;
 		fTimer = nullptr;
+		bindTimer = fBindTimer;
+		fBindTimer = nullptr;
 		wl = fWorkLoop;
 		if (wl) wl->retain();
 		IOLockUnlock(fLock);
 	} else {
 		timer = fTimer;
 		fTimer = nullptr;
+		bindTimer = fBindTimer;
+		fBindTimer = nullptr;
 		wl = fWorkLoop;
 		if (wl) wl->retain();
 	}
-	if (timer) {
+	auto detachOne = [this, wl](IOTimerEventSource *t) {
+		if (!t) return;
 		if (wl) {
-			(void)wl->runAction(&GarnetHDAU::stopTimerAction, this, timer, wl);
+			(void)wl->runAction(&GarnetHDAU::stopTimerAction, this, t, wl);
 		} else {
-			(void)timer->cancelTimeout();
-			timer->disable();
+			(void)t->cancelTimeout();
+			t->disable();
 		}
-		timer->release();
-	}
+		t->release();
+	};
+	detachOne(bindTimer);
+	detachOne(timer);
 	if (wl) wl->release();
 }
 
@@ -723,13 +1016,15 @@ bool GarnetHDAU::userStart(const struct garnet_hda_start *request,
 		IOLockUnlock(fOpLock);
 		return false;
 	}
+	IOTimerEventSource *cancelTimer = nullptr;
+	IOTimerEventSource *armTimer = nullptr;
 	IOLockLock(fLock);
 	if (__atomic_load_n(&fReady, __ATOMIC_ACQUIRE) == 0u || fSuspended || !fPcm || !fBdl) {
 		IOLockUnlock(fLock);
 		IOLockUnlock(fOpLock);
 		return false;
 	}
-	if (fRunning != 0u) stopStreamLocked();
+	if (fRunning != 0u) stopStreamLocked(&cancelTimer);
 	if (!configureFormatLocked(request->sample_rate_hz, request->channels,
 	                           request->bits_per_sample, hint)) {
 		uint16_t codecMask = 0u;
@@ -743,18 +1038,36 @@ bool GarnetHDAU::userStart(const struct garnet_hda_start *request,
 		                           request->bits_per_sample, hint)) {
 			fCodecMask = codecMask;
 			IOLockUnlock(fLock);
+			if (cancelTimer) {
+				(void)cancelTimer->cancelTimeout();
+				cancelTimer->release();
+			}
 			IOLockUnlock(fOpLock);
 			return false;
 		}
 		fCodecMask = codecMask;
 	}
-	if (!startStreamLocked()) {
+	if (!startStreamLocked(&armTimer)) {
 		IOLockUnlock(fLock);
+		if (cancelTimer) {
+			(void)cancelTimer->cancelTimeout();
+			cancelTimer->release();
+		}
 		IOLockUnlock(fOpLock);
 		return false;
 	}
 	fillInfoLocked(info);
 	IOLockUnlock(fLock);
+	if (cancelTimer) {
+		(void)cancelTimer->cancelTimeout();
+		cancelTimer->release();
+	}
+	if (armTimer) {
+		if (__atomic_load_n(&fReady, __ATOMIC_ACQUIRE) != 0u) {
+			(void)armTimer->setTimeoutMS(kTimerMs);
+		}
+		armTimer->release();
+	}
 	IOLockUnlock(fOpLock);
 	return true;
 }
@@ -762,11 +1075,16 @@ bool GarnetHDAU::userStart(const struct garnet_hda_start *request,
 void GarnetHDAU::userStop() {
 	if (!fOpLock || !fLock) return;
 	IOLockLock(fOpLock);
+	IOTimerEventSource *cancelTimer = nullptr;
 	IOLockLock(fLock);
 	if (__atomic_load_n(&fReady, __ATOMIC_ACQUIRE) != 0u) {
-		stopStreamLocked();
+		stopStreamLocked(&cancelTimer);
 	}
 	IOLockUnlock(fLock);
+	if (cancelTimer) {
+		(void)cancelTimer->cancelTimeout();
+		cancelTimer->release();
+	}
 	IOLockUnlock(fOpLock);
 }
 
@@ -797,43 +1115,27 @@ IOMemoryDescriptor *GarnetHDAU::copyControlMemory() {
 	return md;
 }
 
-void GarnetHDAU::findGpuSibling() {
-	IORegistryEntry *parent = fPci ? fPci->getParentEntry(gIOServicePlane) : nullptr;
-	if (!parent) return;
-	OSIterator *iter = parent->getChildIterator(gIOServicePlane);
-	if (!iter) return;
-	IOService *child = nullptr;
-	while ((child = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
-		if (child == fPci) continue;
-		IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, child);
-		if (!pci) continue;
-		const OSData *vendor = OSDynamicCast(OSData, pci->getProperty("vendor-id"));
-		const OSData *device = OSDynamicCast(OSData, pci->getProperty("device-id"));
-		if (!vendor || vendor->getLength() < 2u || !device || device->getLength() < 2u) continue;
-		const uint16_t vid = *static_cast<const uint16_t *>(vendor->getBytesNoCopy());
-		const uint16_t did = *static_cast<const uint16_t *>(device->getBytesNoCopy());
-		if (!amdgpu::asic_from_pci(vid, did)) continue;
-		fGpuPci = pci;
-		fGpuPci->retain();
-		break;
-	}
-	iter->release();
-}
-
 uint32_t GarnetHDAU::endpointHint() const {
 	if (!fGpuPci) return 0xFFFFFFFFu;
-	OSNumber *value = OSDynamicCast(OSNumber, fGpuPci->getProperty("Garnet,AudioEndpoint"));
-	if (value) return value->unsigned32BitValue();
+	OSObject *prop = fGpuPci->copyProperty("Garnet,AudioEndpoint");
+	if (OSNumber *value = OSDynamicCast(OSNumber, prop)) {
+		const uint32_t hint = value->unsigned32BitValue();
+		prop->release();
+		return hint;
+	}
+	if (prop) prop->release();
 	OSIterator *iter = fGpuPci->getChildIterator(gIOServicePlane);
 	if (!iter) return 0xFFFFFFFFu;
 	uint32_t hint = 0xFFFFFFFFu;
 	IOService *child = nullptr;
 	while ((child = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
-		value = OSDynamicCast(OSNumber, child->getProperty("Garnet,AudioEndpoint"));
-		if (value) {
+		OSObject *cprop = child->copyProperty("Garnet,AudioEndpoint");
+		if (OSNumber *value = OSDynamicCast(OSNumber, cprop)) {
 			hint = value->unsigned32BitValue();
+			cprop->release();
 			break;
 		}
+		if (cprop) cprop->release();
 	}
 	iter->release();
 	return hint;
@@ -850,14 +1152,11 @@ IOService *GarnetHDAU::copyAudioFramebuffer() const {
 	while (OSObject *object = iter->getNextObject()) {
 		IOService *service = OSDynamicCast(IOService, object);
 		if (!service || service->isInactive()) continue;
-		for (IOService *ancestor = service; ancestor; ancestor = ancestor->getProvider()) {
-			if (ancestor == fGpuPci) {
-				service->retain();
-				candidate = service;
-				break;
-			}
+		if (serviceHasAncestor(service, fGpuPci)) {
+			service->retain();
+			candidate = service;
+			break;
 		}
-		if (candidate) break;
 	}
 	iter->release();
 	return candidate;
@@ -865,11 +1164,15 @@ IOService *GarnetHDAU::copyAudioFramebuffer() const {
 
 bool GarnetHDAU::applyDisplayAudioRate(uint32_t rateHz, uint32_t channels,
                                        uint32_t endpoint) {
+	if (fLock) {
+		IOLockLock(fLock);
+		(void)rdna4hda::hdau_rate_replay_record(fRateCache, rateHz, channels, endpoint);
+		IOLockUnlock(fLock);
+	}
 	IOService *fb = copyAudioFramebuffer();
 	if (!fb) {
-		// If no primary framebuffer is attached yet, leave the current DCN audio
-		// rate unchanged so StartIO stays independent.
-		HDA_LOG("no display framebuffer; DCN rate %u left unchanged\n", rateHz);
+		HDA_LOG("no display framebuffer; cached DCN rate %uHz/%uch for replay\n",
+		        rateHz, channels);
 		return true;
 	}
 	GarnetAudioRateRequest request {};
@@ -880,6 +1183,11 @@ bool GarnetHDAU::applyDisplayAudioRate(uint32_t rateHz, uint32_t channels,
 	request.endpoint = endpoint;
 	const IOReturn result = fb->message(kGarnetAudioSetRateMessage, this, &request);
 	fb->release();
+	if (result == kIOReturnNotReady) {
+		HDA_LOG("display framebuffer not ready; cached DCN rate %uHz/%uch for replay\n",
+		        rateHz, channels);
+		return true;
+	}
 	if (result != kIOReturnSuccess) {
 		HDA_LOG("display audio rate %u failed %#x\n", rateHz, result);
 		return false;
@@ -890,7 +1198,7 @@ bool GarnetHDAU::applyDisplayAudioRate(uint32_t rateHz, uint32_t channels,
 IOService *GarnetHDAU::probe(IOService *provider, SInt32 *score) {
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci) return nullptr;
-	if (!hdauAdmitBoot(pci, "probe")) return nullptr;
+	if (!hdauAdmitBoot(pci, "probe", nullptr)) return nullptr;
 	return super::probe(provider, score);
 }
 
@@ -898,52 +1206,22 @@ bool GarnetHDAU::start(IOService *provider) {
 	if (!super::start(provider)) return false;
 	fPci = OSDynamicCast(IOPCIDevice, provider);
 	if (!fPci) return false;
-	if (!hdauAdmitBoot(fPci, "start")) {
+	IOPCIDevice *gpuSib = nullptr;
+	if (!hdauAdmitBoot(fPci, "start", &gpuSib)) {
 		fPci = nullptr;
 		return false;
 	}
 	fPci->retain();
+	fGpuPci = gpuSib;
 	if (!fPci->open(this)) {
 		HDA_LOG("IOPCIDevice open failed\n");
 		teardown();
 		return false;
 	}
-	clearPcieNoSnoop(fPci);
-	const uint16_t command = fPci->configRead16(kIOPCIConfigCommand);
-	fPci->configWrite16(kIOPCIConfigCommand,
-	                    static_cast<uint16_t>(command | kIOPCICommandMemorySpace |
-	                                          kIOPCICommandBusMaster));
-	if (!initBar(provider)) {
-		teardown();
-		return false;
-	}
-	fIo.dev = this;
-	const rdna4hda::OpResult probe = fCtl.probe(&fCaps);
-	if (!probe.ok()) {
-		HDA_LOG("probe failed err=%u detail=%#x\n",
-		        (unsigned)probe.err, probe.detail);
-		teardown();
-		return false;
-	}
-	HDA_LOG("GCAP=%#x VMAJ=%u VMIN=%u ISS=%u OSS=%u 64OK=%u\n",
-	        fCaps.gcap, fCaps.vmaj, fCaps.vmin, fCaps.iss, fCaps.oss,
-	        fCaps.ok64 ? 1u : 0u);
-	if (fCaps.oss == 0u) {
-		HDA_LOG("controller reports no output streams\n");
-		teardown();
-		return false;
-	}
-	if (!initBuffers() || !initController()) {
-		teardown();
-		return false;
-	}
-	if (fCodecMask != 0u) {
-		if (!initCodec()) {
-			HDA_LOG("codec topology unavailable; will retry on start\n");
-		}
-	}
-	findGpuSibling();
-	publishStaticProperties();
+
+	__atomic_store_n(&fStopping, 0u, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&fReady, 0u, __ATOMIC_SEQ_CST);
+	setProperty("Garnet,HDAUState", "waiting-gpu");
 
 	fWorkLoop = IOWorkLoop::workLoop();
 	if (!fWorkLoop) {
@@ -952,15 +1230,19 @@ bool GarnetHDAU::start(IOService *provider) {
 		return false;
 	}
 	fTimer = IOTimerEventSource::timerEventSource(this, &GarnetHDAU::telemetryTrampoline);
-	if (!fTimer || fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess) {
-		HDA_LOG("telemetry timer allocation failed\n");
+	fBindTimer = IOTimerEventSource::timerEventSource(this, &GarnetHDAU::bindTimerTrampoline);
+	if (!fTimer || !fBindTimer ||
+	    fWorkLoop->addEventSource(fTimer) != kIOReturnSuccess ||
+	    fWorkLoop->addEventSource(fBindTimer) != kIOReturnSuccess) {
+		HDA_LOG("timer allocation failed\n");
+		detachTimersUnlocked();
+		fWorkLoop->release();
+		fWorkLoop = nullptr;
 		teardown();
 		return false;
 	}
-	IOLockLock(fLock);
-	publishTelemetryLocked(true);
-	IOLockUnlock(fLock);
-	__atomic_store_n(&fReady, 1u, __ATOMIC_RELEASE);
+	fFbReplayCall = thread_call_allocate(&GarnetHDAU::fbReplayTrampoline, this);
+
 	static IOPMPowerState powerStates[2] = {
 	    { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
 	    { kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable,
@@ -971,17 +1253,35 @@ bool GarnetHDAU::start(IOService *provider) {
 	(void)registerPowerDriver(this, powerStates, 2);
 	(void)changePowerStateTo(1ul);
 	fPmInited = true;
+
+	fWaitStartNs = currentTimeNs();
+	(void)fBindTimer->setTimeoutMS(rdna4hda::kGpuBindTimeoutMs);
+
+	if (OSDictionary *fbMatch = IOService::serviceMatching("AMDGarnetPrimaryFramebuffer")) {
+		fFbNotifier = IOService::addMatchingNotification(
+		    gIOPublishNotification, fbMatch, &GarnetHDAU::fbPublishedTrampoline, this);
+		fbMatch->release();
+	}
+	if (OSDictionary *drvMatch = IOService::serviceMatching("GarnetDriver")) {
+		fDriverNotifier = IOService::addMatchingNotification(
+		    gIOPublishNotification, drvMatch, &GarnetHDAU::driverPublishedTrampoline, this);
+		drvMatch->release();
+	}
+
 	registerService();
-	HDA_LOG("ready: BAR0 %u bytes stream=%u\n", fMmioLength, fStreamIndex);
+	HDA_LOG("started; waiting for same-slot GarnetDriver\n");
 	return true;
 }
 
-IOReturn GarnetHDAU::setPowerState(unsigned long powerStateOrdinal,
-                                   IOService *whatDevice) {
-	if (__atomic_load_n(&fReady, __ATOMIC_ACQUIRE) != 0u && fLock) {
+IOReturn GarnetHDAU::powerStateWillChangeTo(IOPMPowerFlags capabilities,
+                                            unsigned long stateNumber,
+                                            IOService *whatDevice) {
+	const bool goingLowPower = ((capabilities & kIOPMPowerOn) == 0u) || (stateNumber == 0ul);
+	if (goingLowPower && whatDevice && fLock) {
 		IOTimerEventSource *cancelTimer = nullptr;
 		IOLockLock(fLock);
-		if (powerStateOrdinal == 0ul) {
+		if (whatDevice == fBoundDriver &&
+		    __atomic_load_n(&fReady, __ATOMIC_ACQUIRE) != 0u) {
 			const bool wasSuspended = fSuspended;
 			fSuspended = true;
 			if (fTimer) {
@@ -994,14 +1294,25 @@ IOReturn GarnetHDAU::setPowerState(unsigned long powerStateOrdinal,
 				publishTelemetryLocked(true);
 				(void)fCtl.shutdownLink();
 			}
-		} else if (fSuspended) {
-			if (fPci) {
-				const uint16_t cmd = fPci->configRead16(kIOPCIConfigCommand);
-				fPci->configWrite16(kIOPCIConfigCommand,
-				                    static_cast<uint16_t>(cmd | kIOPCICommandMemorySpace |
-				                                          kIOPCICommandBusMaster));
-				clearPcieNoSnoop(fPci);
-			}
+		}
+		IOLockUnlock(fLock);
+		if (cancelTimer) {
+			(void)cancelTimer->cancelTimeout();
+			cancelTimer->release();
+		}
+	}
+	return kIOPMAckImplied;
+}
+
+IOReturn GarnetHDAU::powerStateDidChangeTo(IOPMPowerFlags capabilities,
+                                           unsigned long stateNumber,
+                                           IOService *whatDevice) {
+	const bool goingPowerOn = ((capabilities & kIOPMPowerOn) != 0u) && (stateNumber != 0ul);
+	if (goingPowerOn && whatDevice && fLock) {
+		IOLockLock(fLock);
+		if (whatDevice == fBoundDriver &&
+		    __atomic_load_n(&fReady, __ATOMIC_ACQUIRE) != 0u && fSuspended) {
+			enablePciMemAndBusMaster(fPci);
 			uint16_t codecMask = 0u;
 			(void)fCtl.resetLink(&codecMask);
 			fCodecMask = codecMask;
@@ -1016,10 +1327,21 @@ IOReturn GarnetHDAU::setPowerState(unsigned long powerStateOrdinal,
 			fSuspended = false;
 		}
 		IOLockUnlock(fLock);
-		if (cancelTimer) {
-			(void)cancelTimer->cancelTimeout();
-			cancelTimer->release();
+	}
+	return kIOPMAckImplied;
+}
+
+IOReturn GarnetHDAU::setPowerState(unsigned long powerStateOrdinal,
+                                   IOService *whatDevice) {
+	// HDAU's own PM callback only restores PCI config space; HDA link quiesce
+	// and resume are strictly ordered against GarnetDriver via power interest.
+	if (powerStateOrdinal != 0ul &&
+	    __atomic_load_n(&fReady, __ATOMIC_ACQUIRE) != 0u && fLock) {
+		IOLockLock(fLock);
+		if (__atomic_load_n(&fReady, __ATOMIC_ACQUIRE) != 0u) {
+			enablePciMemAndBusMaster(fPci);
 		}
+		IOLockUnlock(fLock);
 	}
 	(void)whatDevice;
 	return kIOPMAckImplied;
@@ -1034,45 +1356,90 @@ void GarnetHDAU::systemWillShutdown(IOOptionBits specifier) {
 	}
 
 	const bool powerOff = (specifier == kIOMessageSystemWillPowerOff);
+	__atomic_store_n(&fStopping, 1u, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&fReady, 0u, __ATOMIC_SEQ_CST);
 
-	// Atomically swap fTimer to nullptr under fLock and detach outside fLock
+	// Atomically swap timers to nullptr under fLock and detach outside fLock
 	// to prevent IOWorkLoop gate <-> fLock inversion and stop()/shutdown double-release.
-	detachTimerUnlocked();
+	detachTimersUnlocked();
 
+	bool hadMmio = false;
 	if (fLock) {
 		IOLockLock(fLock);
 		const bool wasSuspended = fSuspended;
 		fSuspended = true;
 		fRunning = 0u;
+		hadMmio = (fMmio != nullptr);
 		if (!wasSuspended && fMmio && amdgpu::pci_mmio_accessible(fPci)) {
 			(void)fCtl.stopStream(fStreamIndex);
 			(void)fCtl.shutdownLink();
 		}
 		IOLockUnlock(fLock);
-	} else if (!fSuspended && fMmio && amdgpu::pci_mmio_accessible(fPci)) {
-		fSuspended = true;
-		fRunning = 0u;
-		(void)fCtl.stopStream(fStreamIndex);
-		(void)fCtl.shutdownLink();
+	} else if (fMmio) {
+		hadMmio = true;
+		if (!fSuspended && amdgpu::pci_mmio_accessible(fPci)) {
+			fSuspended = true;
+			fRunning = 0u;
+			(void)fCtl.stopStream(fStreamIndex);
+			(void)fCtl.shutdownLink();
+		}
 	}
 
-	(void)amdgpu::pci_s5_quiesce_device(fPci, powerOff);
+	if (hadMmio) {
+		(void)amdgpu::pci_s5_quiesce_device(fPci, powerOff);
+	}
 	super::systemWillShutdown(specifier);
 }
 
 void GarnetHDAU::stop(IOService *provider) {
+	__atomic_store_n(&fStopping, 1u, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&fReady, 0u, __ATOMIC_SEQ_CST);
-	detachTimerUnlocked();
+
+	if (fDriverNotifier) {
+		fDriverNotifier->remove();
+		fDriverNotifier = nullptr;
+	}
+	if (fFbNotifier) {
+		fFbNotifier->remove();
+		fFbNotifier = nullptr;
+	}
+	if (fFbReplayCall) {
+		(void)thread_call_cancel(fFbReplayCall);
+		while (__atomic_load_n(&fReplayInFlight, __ATOMIC_ACQUIRE) != 0u) {
+			IOSleep(1);
+		}
+	}
+
+	detachTimersUnlocked();
+
+	IOService *boundDrv = nullptr;
+	IOService *pendingDrv = nullptr;
+	bool deregInterest = false;
 	IOWorkLoop *wl = nullptr;
 	if (fLock) {
 		IOLockLock(fLock);
+		boundDrv = fBoundDriver;
+		fBoundDriver = nullptr;
+		deregInterest = fInterestedRegistered;
+		fInterestedRegistered = false;
+		pendingDrv = fPendingDriver;
+		fPendingDriver = nullptr;
 		wl = fWorkLoop;
 		fWorkLoop = nullptr;
 		IOLockUnlock(fLock);
 	} else {
-		wl = fWorkLoop;
-		fWorkLoop = nullptr;
+		boundDrv = fBoundDriver; fBoundDriver = nullptr;
+		deregInterest = fInterestedRegistered; fInterestedRegistered = false;
+		pendingDrv = fPendingDriver; fPendingDriver = nullptr;
+		wl = fWorkLoop; fWorkLoop = nullptr;
+	}
+
+	if (boundDrv) {
+		if (deregInterest) (void)boundDrv->deRegisterInterestedDriver(this);
+		boundDrv->release();
+	}
+	if (pendingDrv) {
+		pendingDrv->release();
 	}
 	if (wl) {
 		wl->release();
@@ -1085,8 +1452,7 @@ void GarnetHDAU::stop(IOService *provider) {
 	super::stop(provider);
 }
 
-void GarnetHDAU::teardown() {
-	__atomic_store_n(&fReady, 0u, __ATOMIC_SEQ_CST);
+void GarnetHDAU::releaseHardwareResources() {
 	IODMACommand *pcmDma = nullptr;
 	IODMACommand *bdlDma = nullptr;
 	IODMACommand *cmdDma = nullptr;
@@ -1094,6 +1460,7 @@ void GarnetHDAU::teardown() {
 	IOBufferMemoryDescriptor *bdlBuf = nullptr;
 	IOBufferMemoryDescriptor *pcmBuf = nullptr;
 	IOBufferMemoryDescriptor *cmdBuf = nullptr;
+	IOMemoryMap *barMap = nullptr;
 	if (fLock) {
 		IOLockLock(fLock);
 		const bool mmioOk = !fSuspended && fMmio && amdgpu::pci_mmio_accessible(fPci);
@@ -1112,6 +1479,9 @@ void GarnetHDAU::teardown() {
 		bdlBuf = fBdlBuf; fBdlBuf = nullptr;
 		pcmBuf = fPcmBuf; fPcmBuf = nullptr;
 		cmdBuf = fCmdBuf; fCmdBuf = nullptr;
+		barMap = fBarMap; fBarMap = nullptr;
+		fMmio = nullptr;
+		fMmioLength = 0u;
 		fCorb = nullptr;
 		fRirb = nullptr;
 		fPcm = nullptr;
@@ -1126,6 +1496,9 @@ void GarnetHDAU::teardown() {
 		bdlBuf = fBdlBuf; fBdlBuf = nullptr;
 		pcmBuf = fPcmBuf; fPcmBuf = nullptr;
 		cmdBuf = fCmdBuf; fCmdBuf = nullptr;
+		barMap = fBarMap; fBarMap = nullptr;
+		fMmio = nullptr;
+		fMmioLength = 0u;
 	}
 	releaseDmaCommand(pcmDma);
 	releaseDmaCommand(bdlDma);
@@ -1134,12 +1507,15 @@ void GarnetHDAU::teardown() {
 	releaseBuffer(bdlBuf);
 	releaseBuffer(pcmBuf);
 	releaseBuffer(cmdBuf);
-	if (fBarMap) {
-		fBarMap->release();
-		fBarMap = nullptr;
+	if (barMap) {
+		barMap->release();
 	}
-	fMmio = nullptr;
-	fMmioLength = 0u;
+}
+
+void GarnetHDAU::teardown() {
+	__atomic_store_n(&fStopping, 1u, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&fReady, 0u, __ATOMIC_SEQ_CST);
+	releaseHardwareResources();
 	if (fGpuPci) {
 		fGpuPci->release();
 		fGpuPci = nullptr;
@@ -1153,6 +1529,11 @@ void GarnetHDAU::teardown() {
 
 void GarnetHDAU::free() {
 	teardown();
+	if (fFbReplayCall) {
+		(void)thread_call_cancel(fFbReplayCall);
+		thread_call_free(fFbReplayCall);
+		fFbReplayCall = nullptr;
+	}
 	if (fPmInited) {
 		PMstop();
 		fPmInited = false;

@@ -5,7 +5,7 @@
 
 #include <IOKit/IOUserClient.h>
 
-#include "GarnetHDAUABI.h"
+#include "dcn/GarnetHDAUABI.h"
 
 class GarnetHDAU;
 

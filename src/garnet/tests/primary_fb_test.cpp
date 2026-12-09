@@ -4,6 +4,7 @@
 #include <cstdio>
 
 #include "amd/rebar_pure.h"
+#include "dcn/dcn_audio_pure.h"
 #include "dcn/primary_fb_pure.h"
 
 namespace {
@@ -1834,6 +1835,46 @@ int main() {
 		               false, allowScaledMetalOffDefault);
 		expect(!metalOffTbl.allowScaledModes,
 		       "buildModeTable keeps allowScaledModes=false when desktop Metal is gated off");
+	}
+
+	// 8. Framebuffer audio rate-cache replay across modeset, HPD recovery, and gate re-enable.
+	{
+		rdna4audio::EdidAudioCaps caps {};
+		caps.valid = true;
+		caps.audioSupported = true;
+		caps.maxChannels = 8u;
+		caps.lpcmRateMask = rdna4audio::kRateBit44k1 | rdna4audio::kRateBit48k |
+		                    rdna4audio::kRateBit96k | rdna4audio::kRateBit192k;
+
+		rdna4audio::AudioRateCache cache {};
+		expect(!rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 0u),
+		       "empty FB audio rate cache does not replay on modeset");
+
+		// Cache successful set-rate request with wildcard endpoint.
+		expect(rdna4audio::recordAudioRateRequest(cache, 96000u, 2u, 0xFFFFFFFFu),
+		       "FB audio rate cache records valid 96 kHz stereo request");
+		uint32_t replayEp = 99u;
+		expect(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 1u, &replayEp) &&
+		           replayEp == 1u,
+		       "FB replays cached rate after modeset on active endpoint 1");
+
+		// HPD unplug / audio gate off suppress replay; HPD reconnect / gate re-enable replay it.
+		expect(!rdna4audio::shouldReplayAudioRate(cache, true, false, caps, 1u),
+		       "FB suppresses audio rate replay while HPD disconnected");
+		expect(!rdna4audio::shouldReplayAudioRate(cache, false, true, caps, 1u),
+		       "FB suppresses audio rate replay while audio gate disabled");
+		expect(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 3u, &replayEp) &&
+		           replayEp == 3u,
+		       "FB replays cached wildcard rate after HPD reconnect on new endpoint 3");
+
+		// Explicit endpoint stays bound to its endpoint across reconnect.
+		expect(rdna4audio::recordAudioRateRequest(cache, 192000u, 8u, 2u),
+		       "FB audio rate cache records pinned 192 kHz 8ch endpoint 2");
+		expect(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 2u, &replayEp) &&
+		           replayEp == 2u,
+		       "FB replays pinned endpoint 2 when active endpoint matches");
+		expect(!rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 0u),
+		       "FB does not replay pinned endpoint 2 onto unrelated endpoint 0");
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

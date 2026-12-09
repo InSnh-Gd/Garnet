@@ -229,36 +229,42 @@ void AMDGarnetPrimaryFramebuffer::syncAudioAndVrrLocked(GarnetDriver *driver,
     if (!driver || !fActiveOutput.found) return;
     if (rdna4dcn::bind(driver) != 0u) return;
 
-    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-    if (!txn.ok) return;
+    bool audioApplied = false;
+    {
+        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+        if (!txn.ok) return;
 
-    PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-av", fMaxDispClkKhz, fMaxDppClkKhz };
-    const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
-    const rdna4audio::AudioHw audHw = make_audio_hw(&cookie);
+        PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-av", fMaxDispClkKhz, fMaxDppClkKhz };
+        const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
+        const rdna4audio::AudioHw audHw = make_audio_hw(&cookie);
 
-    rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps, &timing, fActiveOutput.isDp);
-    if (fVrr.gateEnabled && fVrr.caps.supported && fActiveOutput.isDp && fActiveOutput.auxValid) {
-        const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
-        if (!auxAlreadyHeld) {
-            rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);
-            if (auxTxn.held()) {
+        rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps, &timing, fActiveOutput.isDp);
+        if (fVrr.gateEnabled && fVrr.caps.supported && fActiveOutput.isDp && fActiveOutput.auxValid) {
+            const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
+            if (!auxAlreadyHeld) {
+                rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);
+                if (auxTxn.held()) {
+                    rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+                    (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
+                    rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+                } else {
+                    RDNA4LOG("primary-fb: VRR apply skipped (AUX%u busy)", auxIdx);
+                }
+            } else {
                 rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
                 (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
                 rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
-            } else {
-                RDNA4LOG("primary-fb: VRR apply skipped (AUX%u busy)", auxIdx);
             }
         } else {
-            rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
             (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
-            rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
         }
-    } else {
-        (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
-    }
 
-    rdna4dcn::audioRefreshCapabilities(this, fAudio, fEdid, fEdidLen, fActiveOutput);
-    (void)rdna4dcn::audioApply(this, fAudio, audHw, fActiveOutput, timing.pixelClockHz, fTrainedLinkRate);
+        rdna4dcn::audioRefreshCapabilities(this, fAudio, fEdid, fEdidLen, fActiveOutput);
+        audioApplied = rdna4dcn::audioApply(this, fAudio, audHw, fActiveOutput, timing.pixelClockHz, fTrainedLinkRate);
+    }
+    if (audioApplied && fAudio.requestedValid) {
+        replayCachedAudioRateLocked(&timing);
+    }
 }
 
 void AMDGarnetPrimaryFramebuffer::teardownAudioAndVrrLocked(GarnetDriver *driver,
@@ -325,12 +331,39 @@ IOReturn AMDGarnetPrimaryFramebuffer::message(UInt32 type, IOService *provider, 
     }
     IOLockLock(fFbLock);
     const bool ok = applyAudioRateLocked(req->sample_rate_hz, req->channels, req->endpoint);
+    if (ok) {
+        rdna4audio::AudioRateCache cache {};
+        if (rdna4audio::recordAudioRateRequest(cache, req->sample_rate_hz,
+                                               req->channels, req->endpoint)) {
+            fAudio.requestedValid    = cache.valid;
+            fAudio.requestedRateHz   = cache.requestedRateHz;
+            fAudio.requestedChannels = cache.requestedChannels;
+            fAudio.requestedEndpoint = cache.requestedEndpoint;
+        }
+    }
     IOLockUnlock(fFbLock);
     return ok ? kIOReturnSuccess : kIOReturnNotReady;
 }
 
-bool AMDGarnetPrimaryFramebuffer::applyAudioRateLocked(uint32_t rate_hz, uint32_t channels,
-                                                       uint32_t endpoint) {
+void AMDGarnetPrimaryFramebuffer::replayCachedAudioRateLocked(
+    const rdna4edidmodes::DetailedTiming *overrideTiming) {
+    if (!fAudio.requestedValid) return;
+    rdna4audio::AudioRateCache cache {};
+    cache.valid             = fAudio.requestedValid;
+    cache.requestedRateHz   = fAudio.requestedRateHz;
+    cache.requestedChannels = fAudio.requestedChannels;
+    cache.requestedEndpoint = fAudio.requestedEndpoint;
+    if (!rdna4audio::shouldReplayAudioRate(cache, fAudio.gateEnabled, fActiveOutput.found,
+                                           fAudio.caps, fAudio.endpoint)) {
+        return;
+    }
+    (void)applyAudioRateLocked(fAudio.requestedRateHz, fAudio.requestedChannels,
+                               fAudio.requestedEndpoint, overrideTiming);
+}
+
+bool AMDGarnetPrimaryFramebuffer::applyAudioRateLocked(
+    uint32_t rate_hz, uint32_t channels, uint32_t endpoint,
+    const rdna4edidmodes::DetailedTiming *overrideTiming) {
     if (!fAudio.gateEnabled || !fActiveOutput.found ||
         !fAudio.caps.audioSupported || channels < 2u || channels > 8u ||
         (channels & 1u) != 0u) {
@@ -355,7 +388,9 @@ bool AMDGarnetPrimaryFramebuffer::applyAudioRateLocked(uint32_t rate_hz, uint32_
         return false;
     }
     rdna4edidmodes::DetailedTiming timing {};
-    if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &timing)) {
+    if (overrideTiming) {
+        timing = *overrideTiming;
+    } else if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &timing)) {
         drv->release();
         return false;
     }

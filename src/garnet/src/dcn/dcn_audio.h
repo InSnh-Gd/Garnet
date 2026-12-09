@@ -16,11 +16,15 @@ struct AudioRuntimeState {
 	bool active { false };
 	bool azaliaProgrammed { false };
 	bool hasOverride { false };
+	bool requestedValid { false };
 	uint32_t endpoint { 0u };
 	uint32_t dig { 0u };
 	uint32_t sampleRateHz { 0u };
 	uint8_t overrideChannels { 0u };
 	uint32_t overrideRateHz { 0u };
+	uint32_t requestedRateHz { 0u };
+	uint32_t requestedChannels { 0u };
+	uint32_t requestedEndpoint { 0xFFFFFFFFu };
 	uint32_t acrN { 0u };
 	uint32_t acrCts { 0u };
 	uint32_t dpAudN { 0u };
