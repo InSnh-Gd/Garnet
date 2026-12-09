@@ -54,7 +54,8 @@ void gm_impcache_init(gm_impcache_t *c, gm_vk_device_t *vkd, bool is_ws, uint32_
     memset(c, 0, sizeof(*c));
     c->vkd = vkd;
     c->cap = is_ws ? GM_IMPCACHE_WS_CAP : GM_IMPCACHE_APP_CAP;
-    c->byte_cap = is_ws ? GM_IMPCACHE_WS_BYTE_CAP : GM_IMPCACHE_APP_BYTE_CAP;
+    const uint64_t vram_pool = vkd ? vkd->bar.vram_bytes : 0ull;
+    c->byte_cap = gm_impcache_byte_cap_for_vram(vram_pool, is_ws);
     c->fault_inject_every = fault_every;
     c->entries = (gm_imp_entry_t *)calloc(c->cap, sizeof(*c->entries));
     /* Rank 4 (CACHE) strictly follows surface_mu (Rank 3) and precedes pool_mu (Rank 5). */
@@ -108,6 +109,16 @@ static uint32_t gm_imp_evict_lru_to_budget_locked(gm_impcache_t *c, uint64_t tar
         evicted++;
     }
     return evicted;
+}
+
+void gm_impcache_resize_budget(gm_impcache_t *c, uint64_t vram_pool_bytes, bool is_ws) {
+    if (!c) return;
+    gm_mutex_lock(&c->mu);
+    c->byte_cap = gm_impcache_byte_cap_for_vram(vram_pool_bytes, is_ws);
+    if (c->entries && c->byte_cap > 0ull && c->cached_bytes > c->byte_cap) {
+        (void)gm_imp_evict_lru_to_budget_locked(c, c->byte_cap);
+    }
+    gm_mutex_unlock(&c->mu);
 }
 
 void gm_impcache_destroy(gm_impcache_t *c) {

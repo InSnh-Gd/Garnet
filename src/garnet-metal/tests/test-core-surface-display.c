@@ -8,6 +8,7 @@
  */
 #include "mock_vk_device.h"
 #include "core/gm_surface_display.h"
+#include "garnet_managed_dirty.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -1595,12 +1596,14 @@ static void test_impcache_byte_cap_lru_idle_and_active_protection(void) {
 
     gm_vk_device_t vkd;
     assert(gm_vk_device_open(&vkd, &vk, &plat, false) == VK_SUCCESS);
+    /* Exercise floor budget (4 GiB VRAM -> 128 MiB app / 256 MiB WS) for 4 x 48 MiB eviction math. */
+    vkd.bar.vram_bytes = 4ull << 30;
 
     gm_impcache_t app_c, ws_c;
     gm_impcache_init(&app_c, &vkd, false, 0u);
     gm_impcache_init(&ws_c, &vkd, true, 0u);
-    assert(app_c.byte_cap == GM_IMPCACHE_APP_BYTE_CAP);
-    assert(ws_c.byte_cap == GM_IMPCACHE_WS_BYTE_CAP);
+    assert(app_c.byte_cap == GM_IMPCACHE_APP_MIN_BYTE_CAP);
+    assert(ws_c.byte_cap == GM_IMPCACHE_WS_MIN_BYTE_CAP);
 
     /* 1. LRU byte-cap eviction on idle entries: 4 x 48 MiB exceeds 128 MiB app cap. */
     const uint64_t surf_bytes = 48ull << 20;
@@ -1678,6 +1681,126 @@ static void test_impcache_byte_cap_lru_idle_and_active_protection(void) {
     mock_vk_destroy(&mock);
 }
 
+static void test_impcache_vram_scaled_caps_and_resize(void) {
+    /* Pure VRAM-scaled cap curve across 0 / 4 / 8 / 16 / 24 GiB VRAM pools. */
+    assert(gm_impcache_byte_cap_for_vram(0ull, true) == (256ull << 20));
+    assert(gm_impcache_byte_cap_for_vram(0ull, false) == (128ull << 20));
+    assert(gm_impcache_byte_cap_for_vram(4ull << 30, true) == (256ull << 20));
+    assert(gm_impcache_byte_cap_for_vram(4ull << 30, false) == (128ull << 20));
+    assert(gm_impcache_byte_cap_for_vram(8ull << 30, true) == (512ull << 20));
+    assert(gm_impcache_byte_cap_for_vram(8ull << 30, false) == (256ull << 20));
+    assert(gm_impcache_byte_cap_for_vram(16ull << 30, true) == (1024ull << 20));
+    assert(gm_impcache_byte_cap_for_vram(16ull << 30, false) == (512ull << 20));
+    assert(gm_impcache_byte_cap_for_vram(24ull << 30, true) == (1024ull << 20));
+    assert(gm_impcache_byte_cap_for_vram(24ull << 30, false) == (512ull << 20));
+
+    /* NULL device falls back to minimum floor budgets cleanly. */
+    gm_impcache_t null_ws, null_app;
+    gm_impcache_init(&null_ws, NULL, true, 0u);
+    gm_impcache_init(&null_app, NULL, false, 0u);
+    assert(null_ws.byte_cap == GM_IMPCACHE_WS_MIN_BYTE_CAP);
+    assert(null_app.byte_cap == GM_IMPCACHE_APP_MIN_BYTE_CAP);
+    gm_impcache_destroy(&null_ws);
+    gm_impcache_destroy(&null_app);
+
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_bind_current(&mock);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, false) == VK_SUCCESS);
+    vkd.bar.vram_bytes = 16ull << 30;
+
+    gm_impcache_t ws_c, app_c;
+    gm_impcache_init(&ws_c, &vkd, true, 0u);
+    gm_impcache_init(&app_c, &vkd, false, 0u);
+    assert(ws_c.byte_cap == (1024ull << 20));
+    assert(app_c.byte_cap == (512ull << 20));
+
+    /* 5 x 80 MiB 4K surfaces (400 MiB) stay resident in 16 GiB WS & App budgets with 0 evictions. */
+    const uint64_t surf_4k = 80ull << 20;
+    VkDeviceMemory ws_mems[5] = { 0 };
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 4096u };
+        assert(vk.allocate_memory(vkd.dev, &mai, NULL, &ws_mems[i]) == VK_SUCCESS);
+        VkImage img = VK_NULL_HANDLE;
+        VkImageCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        assert(vk.create_image(vkd.dev, &ici, NULL, &img) == VK_SUCCESS);
+        gm_imp_key_t k = {
+            .iosurface_id = 3000u + i, .width = 3840u, .height = 2160u,
+            .mtl_fmt = 80u, .bytes_per_row = 16384u, .plane = 0u,
+        };
+        assert(gm_impcache_insert_sized(&ws_c, &k, ws_mems[i], img, NULL, NULL,
+                                        surf_4k, (uint64_t)(i + 1u) * 1000ull));
+        if (i < 4u) {
+            gm_impcache_unref(&ws_c, ws_mems[i], (uint64_t)(i + 1u) * 1000ull);
+        }
+    }
+    assert(ws_c.count == 5u && ws_c.evictions == 0ull && ws_c.cached_bytes == 5ull * surf_4k);
+
+    /* Dynamic resize down to 4 GiB floor (256 MiB WS) evicts oldest idle entries while protecting active entry #4. */
+    gm_impcache_resize_budget(&ws_c, 4ull << 30, true);
+    assert(ws_c.byte_cap == (256ull << 20));
+    assert(ws_c.cached_bytes <= ws_c.byte_cap);
+    assert(ws_c.evictions == 2ull && ws_c.count == 3u);
+    gm_impcache_unref(&ws_c, ws_mems[4], 6000ull);
+
+    gm_impcache_destroy(&ws_c);
+    gm_impcache_destroy(&app_c);
+    gm_vk_device_close(&vkd);
+    assert(mock_vk_assert_no_leaks(&mock));
+    mock_vk_destroy(&mock);
+}
+
+static void test_buf_tex_linear_imported_default_and_killswitch(void) {
+    assert(gm_buf_tex_linear_imported_enabled(NULL));
+    assert(gm_buf_tex_linear_imported_enabled(""));
+    assert(gm_buf_tex_linear_imported_enabled("0"));
+    assert(gm_buf_tex_linear_imported_enabled("2"));
+    assert(!gm_buf_tex_linear_imported_enabled("1"));
+
+    /* Default-ON permits writable imported host buffers; kill-switch disables them while keeping Managed dual-copy ON. */
+    const int default_allow = gm_buf_tex_linear_imported_enabled(NULL) ? 1 : 0;
+    const int killed_allow = gm_buf_tex_linear_imported_enabled("1") ? 1 : 0;
+    assert(garnet_buf_tex_linear_backing_ok(0, 1, 0, default_allow) == 1);
+    assert(garnet_buf_tex_linear_backing_ok(0, 1, 0, killed_allow) == 0);
+    /* Read-only imported host buffers are always rejected for linear backing. */
+    assert(garnet_buf_tex_linear_backing_ok(0, 1, 1, default_allow) == 0);
+    /* Managed dual-copy buffers remain enabled regardless of imported kill-switch. */
+    assert(garnet_buf_tex_linear_backing_ok(1, 0, 0, killed_allow) == 1);
+}
+
+static void test_ioaccel_shared_vram_wait_sched_and_idle_flush_policy(void) {
+    /* Shared-VRAM IOAccelResource2 writes skip legacy DRAM staging when a GPU timeline exists,
+     * fail closed if no GPU timeline is available, and keep legacy non-VS IOSurfaces synchronous. */
+    assert(!gm_cb_iosurface_write_needs_staging_sync(false, true, true));
+    assert(gm_cb_iosurface_write_needs_staging_sync(false, true, false));
+    assert(gm_cb_iosurface_write_needs_staging_sync(false, false, true));
+    assert(!gm_cb_iosurface_write_needs_staging_sync(true, false, false));
+
+    /* waitUntilScheduled stays non-blocking for published shared-VRAM writes and WS async frames,
+     * while remaining synchronous for legacy DRAM-staging handoffs. */
+    assert(!gm_cb_wait_scheduled_needs_completion(false, false, false, false));
+    assert(!gm_cb_wait_scheduled_needs_completion(false, true, false, true));
+    assert(!gm_cb_wait_scheduled_needs_completion(false, true, true, false));
+    assert(gm_cb_wait_scheduled_needs_completion(true, false, false, true));
+    assert(gm_cb_wait_scheduled_needs_completion(false, true, false, false));
+
+    /* Idle readback flush bypass: shared-VRAM surfaces never enroll (kernel pageoff handles
+     * IOSurfaceLock on demand); WS OPTIMAL+DCC display surfaces skip idle desktop flushes and
+     * only run when capture/Screen Sharing or explicit CPU readback is active. */
+    assert(!gm_vs_idle_flush_should_run(true, false, false));
+    assert(!gm_vs_idle_flush_should_run(true, true, false));
+    assert(!gm_vs_idle_flush_should_run(true, false, true));
+    assert(!gm_vs_idle_flush_should_run(false, false, false));
+    assert(gm_vs_idle_flush_should_run(false, true, false));
+    assert(gm_vs_idle_flush_should_run(false, false, true));
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -1693,6 +1816,9 @@ int main(void) {
     test_lock_order_nested_pool_alloc_and_capture_syms();
     test_dual_display_cb_display_pipe_sync();
     test_impcache_byte_cap_lru_idle_and_active_protection();
+    test_impcache_vram_scaled_caps_and_resize();
+    test_buf_tex_linear_imported_default_and_killswitch();
+    test_ioaccel_shared_vram_wait_sched_and_idle_flush_policy();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

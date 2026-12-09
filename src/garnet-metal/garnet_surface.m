@@ -54,6 +54,10 @@ static gm_radv_rdna4n_call_fn     g_radvRdna4nCall = NULL;
 static gm_radv_import_shadow_bo_fn g_radvImportShadowBo = NULL;
 static gm_shadow_import_slot_t    g_shadowImports[GM_VS_CACHE_CAP];
 static gm_shadow_fence_cache_t    g_shadowFences;
+static pthread_mutex_t            g_vsReadbackStgMu = PTHREAD_MUTEX_INITIALIZER;
+static RDNA4Buffer               *g_vsReadbackStgBuf = nil;
+static size_t                     g_vsReadbackStgCap = 0u;
+static _Atomic uint64_t           g_vsCaptureActiveUntilNs = 0ull;
 
 static void *gm_scanout_radv_dlhandle(void);
 static void  gm_surface_init_once(void);
@@ -87,6 +91,146 @@ GARNET_INTERNAL void rdna4_shadow_fence_release(uint64_t exportToken) {
     if (exportToken == 0ull) return;
     pthread_once(&g_surfOnce, gm_surface_init_once);
     gm_shadow_fence_cache_release(&g_shadowFences, exportToken);
+}
+
+GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed(RDNA4Texture *tex,
+                                                 VkSemaphore *outWaitSem,
+                                                 uint64_t *outWaitVal) {
+    if (outWaitSem) *outWaitSem = VK_NULL_HANDLE;
+    if (outWaitVal) *outWaitVal = 0ull;
+    if (!tex) return NO;
+    RDNA4Texture *root = tex;
+    while (root && root->_parentTex) root = root->_parentTex;
+    if (!root || !root->_ioAccelSharedVram || !root->_ios ||
+        !root->_iosId || !root->_ioAccelResId || !RDNA4R.ok ||
+        RDNA4R.dev == VK_NULL_HANDLE) {
+        return NO;
+    }
+    pthread_once(&g_surfOnce, gm_surface_init_once);
+    if (!g_radvRdna4nCall) return NO;
+
+    const uint32_t curSeed = (uint32_t)IOSurfaceGetSeed(root->_ios);
+    struct rdna4n_ioaccel_res_sync_in in;
+    struct rdna4n_ioaccel_res_sync_out out;
+    memset(&in, 0, sizeof(in));
+    memset(&out, 0, sizeof(out));
+    in.op = RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED;
+    in.iosurface_id = root->_iosId;
+    in.ioaccel_resource_id = root->_ioAccelResId;
+    in.cur_seed = curSeed;
+
+    size_t outSz = sizeof(out);
+    int rc = g_radvRdna4nCall(RDNA4R.dev, RDNA4N_SEL_IOACCEL_RES_SYNC_STATE,
+                              NULL, 0u, &in, sizeof(in),
+                              NULL, NULL, &out, &outSz);
+    if (rc != 0 || outSz < sizeof(out) || out.status != RDNA4N_IOACCEL_RES_OK) {
+        pthread_mutex_lock(&g_surfMu);
+        if (root->_shadowWaitSem != VK_NULL_HANDLE && root->_shadowWaitVal != 0ull) {
+            if (outWaitSem) *outWaitSem = root->_shadowWaitSem;
+            if (outWaitVal) *outWaitVal = root->_shadowWaitVal;
+        }
+        pthread_mutex_unlock(&g_surfMu);
+        return NO;
+    }
+
+    atomic_store_explicit(&root->_iosLastSeed, out.synced_seed, memory_order_release);
+
+    uint64_t token = out.fence_export_token;
+    uint64_t val = out.fence_value;
+    if (token == 0ull || val == 0ull) {
+        pthread_mutex_lock(&g_surfMu);
+        if (root->_ioAccelSyncFenceToken != 0ull && root->_ioAccelSyncFenceVal != 0ull) {
+            token = root->_ioAccelSyncFenceToken;
+            val = root->_ioAccelSyncFenceVal;
+        }
+        pthread_mutex_unlock(&g_surfMu);
+    }
+    if (token != 0ull && val != 0ull) {
+        VkSemaphore wsem = VK_NULL_HANDLE;
+        pthread_mutex_lock(&g_surfMu);
+        if (root->_shadowFenceHeld && root->_shadowFenceToken == token &&
+            root->_shadowWaitSem != VK_NULL_HANDLE) {
+            wsem = root->_shadowWaitSem;
+            root->_shadowWaitVal = val;
+            root->_shadowFenceValue = val;
+            root->_ioAccelSyncFenceToken = token;
+            root->_ioAccelSyncFenceVal = val;
+            pthread_mutex_unlock(&g_surfMu);
+        } else {
+            pthread_mutex_unlock(&g_surfMu);
+            wsem = gm_shadow_fence_acquire(token);
+            if (wsem != VK_NULL_HANDLE) {
+                uint64_t oldToken = 0ull;
+                pthread_mutex_lock(&g_surfMu);
+                if (root->_shadowFenceHeld && root->_shadowFenceToken != 0ull) {
+                    oldToken = root->_shadowFenceToken;
+                }
+                root->_shadowFenceToken = token;
+                root->_shadowFenceValue = val;
+                root->_shadowWaitSem = wsem;
+                root->_shadowWaitVal = val;
+                root->_shadowFenceHeld = YES;
+                root->_ioAccelSyncFenceToken = token;
+                root->_ioAccelSyncFenceVal = val;
+                pthread_mutex_unlock(&g_surfMu);
+                if (oldToken != 0ull) {
+                    rdna4_shadow_fence_release(oldToken);
+                }
+            }
+        }
+        if (wsem != VK_NULL_HANDLE) {
+            if (outWaitSem) *outWaitSem = wsem;
+            if (outWaitVal) *outWaitVal = val;
+        }
+    }
+    return YES;
+}
+
+GARNET_INTERNAL BOOL rdna4_ioaccel_res_publish_write(RDNA4Texture *tex,
+                                                     uint32_t syncobjHandle,
+                                                     uint64_t fenceValue) {
+    if (!tex) return NO;
+    RDNA4Texture *root = tex;
+    while (root && root->_parentTex) root = root->_parentTex;
+    if (!root || !root->_ioAccelSharedVram || !root->_ios ||
+        !root->_iosId || !root->_ioAccelResId || !RDNA4R.ok ||
+        RDNA4R.dev == VK_NULL_HANDLE) {
+        return NO;
+    }
+    pthread_once(&g_surfOnce, gm_surface_init_once);
+    if (!g_radvRdna4nCall) return NO;
+
+    const uint32_t curSeed = (uint32_t)IOSurfaceGetSeed(root->_ios);
+    struct rdna4n_ioaccel_res_sync_in in;
+    struct rdna4n_ioaccel_res_sync_out out;
+    memset(&in, 0, sizeof(in));
+    memset(&out, 0, sizeof(out));
+    in.op = RDNA4N_IOACCEL_SYNC_OP_PUBLISH_WRITE;
+    in.iosurface_id = root->_iosId;
+    in.ioaccel_resource_id = root->_ioAccelResId;
+    in.cur_seed = curSeed;
+    if (syncobjHandle != 0u && fenceValue != 0ull) {
+        in.flags = RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ;
+        in.syncobj_handle = syncobjHandle;
+        in.fence_value = fenceValue;
+    }
+
+    size_t outSz = sizeof(out);
+    int rc = g_radvRdna4nCall(RDNA4R.dev, RDNA4N_SEL_IOACCEL_RES_SYNC_STATE,
+                              NULL, 0u, &in, sizeof(in),
+                              NULL, NULL, &out, &outSz);
+    if (rc != 0 || outSz < sizeof(out) || out.status != RDNA4N_IOACCEL_RES_OK) {
+        return NO;
+    }
+
+    atomic_store_explicit(&root->_iosLastSeed, out.synced_seed, memory_order_release);
+    if (out.fence_export_token != 0ull && out.fence_value != 0ull) {
+        pthread_mutex_lock(&g_surfMu);
+        root->_ioAccelSyncFenceToken = out.fence_export_token;
+        root->_ioAccelSyncFenceVal = out.fence_value;
+        pthread_mutex_unlock(&g_surfMu);
+    }
+    return YES;
 }
 
 #define GM_SHADOW_NEG_CAP 128u
@@ -435,13 +579,22 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
     const size_t total = stgBpr * h;
     if (!total || !f->bpp || !w || !h || bpr < tightRow || h > surfH) { CFRelease(surf); return false; }
 
-    RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:nil length:total
-                                                   options:MTLResourceStorageModeShared | RDNA4_OPT_NOZERO | RDNA4_OPT_HOST_CACHED
-                                                     bytes:NULL noCopy:NO readOnly:NO heap:nil];
-    if (!stg || stg->_buf == VK_NULL_HANDLE || !stg->_ptr) {
-        CFRelease(surf);
-        return false;
+    RDNA4Buffer *oldStg = nil;
+    pthread_mutex_lock(&g_vsReadbackStgMu);
+    if (!g_vsReadbackStgBuf || g_vsReadbackStgCap < total) {
+        RDNA4Buffer *fresh = [[RDNA4Buffer alloc] initWithDevice:nil length:total
+                                                         options:MTLResourceStorageModeShared | RDNA4_OPT_NOZERO | RDNA4_OPT_HOST_CACHED
+                                                           bytes:NULL noCopy:NO readOnly:NO heap:nil];
+        if (!fresh || fresh->_buf == VK_NULL_HANDLE || !fresh->_ptr) {
+            pthread_mutex_unlock(&g_vsReadbackStgMu);
+            CFRelease(surf);
+            return false;
+        }
+        oldStg = g_vsReadbackStgBuf;
+        g_vsReadbackStgBuf = fresh;
+        g_vsReadbackStgCap = total;
     }
+    RDNA4Buffer *stg = g_vsReadbackStgBuf;
 
     const uint32_t rowPixels = (uint32_t)(stgBpr / f->bpp);
     const VkImageLayout origLay = (e->last_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
@@ -528,6 +681,8 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
         }
         IOSurfaceUnlock(surf, 0, NULL);
     }
+    pthread_mutex_unlock(&g_vsReadbackStgMu);
+    oldStg = nil;
     CFRelease(surf);
     return ok;
 }
@@ -687,7 +842,7 @@ static inline bool gm_surf_test_dispflip_enabled(void) {
 }
 
 GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym) {
-    if (!tex || !tex->_ios || tex->_iosPlane > 0u || !RDNA4R.ok) return NO;
+    if (!tex || !tex->_ios || tex->_iosPlane > 0u || tex->_ioAccelSharedVram || !RDNA4R.ok) return NO;
     pthread_once(&g_surfOnce, gm_surface_init_once);
 
     const uint64_t nowNs = rdna4_now();
@@ -698,9 +853,11 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
         callerSym = "CaptureSurface";
     }
     if (gm_vs_caller_is_capture(callerSym)) {
-        /* Guardrail #4: Evict/UNBIND any cached Tier-2 read-only shadow AND synchronously
-         * flush any dirty Class 1/2 VRAM entry for this IOSurface to DRAM before falling
-         * back to the DRAM IOSurface path for capture/SCStream/VNC callers. */
+        /* Record active Screen Sharing / capture window so keepalive flushes dirty display
+         * surfaces only while capture is active, then immediately flush this IOSurface. */
+        atomic_store_explicit(&g_vsCaptureActiveUntilNs,
+                              nowNs + GM_VS_CAPTURE_ACTIVE_WINDOW_NS,
+                              memory_order_release);
         uint64_t unusedSeed = 0ull;
         (void)gm_vs_cache_try_bind_shadow(&g_vsCache, tex->_iosId,
                                           (uint32_t)tex->_w, (uint32_t)tex->_h,
@@ -719,8 +876,8 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
     pthread_once(&g_surfEnvOnce, gm_surf_init_env_once);
     const BOOL vsAllowed = g_surfWsVramAllowed;
     const BOOL explicitClass2 = g_surfExplicitClass2;
-    const BOOL wantWrite = ((tex->_usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
-    const BOOL wantShaderWrite = ((tex->_usage & MTLTextureUsageShaderWrite) != 0);
+    const BOOL wantWrite = ((tex->_gmUsage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
+    const BOOL wantShaderWrite = ((tex->_gmUsage & MTLTextureUsageShaderWrite) != 0);
     const uint32_t curSeed = IOSurfaceGetSeed(tex->_ios);
     const VkImageLayout initLay = RDNA4R.unifiedLayouts
         ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1273,7 +1430,7 @@ GARNET_INTERNAL BOOL rdna4_ios_touch(RDNA4CommandBuffer *cb, RDNA4Texture *t,
         [cb rdna4IOWritten:t];
         RDNA4Texture *root = t;
         while (root && root->_parentTex) root = root->_parentTex;
-        if (root && root->_vsId) {
+        if (root && root->_vsId && !root->_ioAccelSharedVram) {
             pthread_once(&g_surfOnce, gm_surface_init_once);
             gm_vs_cache_mark_dirty(&g_vsCache, root->_vsId, rdna4_now());
         }
@@ -2212,10 +2369,15 @@ static void gm_scanout_keepalive_tick(void) {
         }
     }
     pthread_mutex_unlock(&g_scanMu);
-    /* Flush idle persistent VRAM display surfaces to IOSurface DRAM after 50 ms quiescence
-     * so screenshots and Screen Sharing stay coherent without touching active 160 Hz frames. */
+    /* Flush dirty WindowServer OPTIMAL+DCC display surfaces to IOSurface DRAM only while
+     * Screen Sharing / capture is active; skip unconditional 50 ms readback on idle desktop. */
     if (rdna4_is_ws() && RDNA4R.ok) {
-        (void)gm_vs_cache_flush_idle(&g_vsCache, rdna4_now(), gm_surface_flush_cb, NULL);
+        const uint64_t flushNowNs = rdna4_now();
+        const uint64_t captureUntil = atomic_load_explicit(&g_vsCaptureActiveUntilNs, memory_order_acquire);
+        const bool captureActive = (captureUntil != 0ull && flushNowNs < captureUntil);
+        if (gm_vs_idle_flush_should_run(false, captureActive, false)) {
+            (void)gm_vs_cache_flush_idle(&g_vsCache, flushNowNs, gm_surface_flush_cb, NULL);
+        }
     }
 }
 

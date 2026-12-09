@@ -326,7 +326,7 @@ static void test_source_pins(const char *dir) {
           strstr(m, "rdna4swz_check(rdna4_swz_from_mtl(d.swizzle), (unsigned long)d.usage, 0, 0, &swzWhy)") != NULL &&
           strstr(m, "rdna4swz_check(rdna4_swz_from_mtl(d.swizzle), (unsigned long)d.usage, RDNA4SWZ_FMT_TEXEL, 0, &swzWhy)") != NULL &&
           strstr(m, "rdna4swz_compose(rdna4_swz_from_mtl(root->_swz), rdna4_swz_from_mtl(swz), &composed)") != NULL &&
-          strstr(m, "rdna4swz_check(composed, (unsigned long)root->_usage, 0, 1, &swzWhy)") != NULL,
+          strstr(m, "rdna4swz_check(composed, root->_gmUsage, 0, true, NULL)") != NULL,
           "swizzle descriptor, texel-buffer & view wiring");
     {
         const char *tb = strstr(m, "- (instancetype)initTextureBufferWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d\n"

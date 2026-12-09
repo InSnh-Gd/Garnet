@@ -17,14 +17,19 @@ extern "C" {
 
 #define GM_IMPCACHE_WS_CAP          128u
 #define GM_IMPCACHE_APP_CAP         128u
-#define GM_IMPCACHE_WS_BYTE_CAP     (256ull << 20)
-#define GM_IMPCACHE_APP_BYTE_CAP    (128ull << 20)
-#define GM_IMPCACHE_IDLE_NS         UINT64_C(2000000000)
+#define GM_IMPCACHE_WS_MIN_BYTE_CAP  (256ull << 20)
+#define GM_IMPCACHE_WS_MAX_BYTE_CAP  (1024ull << 20)
+#define GM_IMPCACHE_APP_MIN_BYTE_CAP (128ull << 20)
+#define GM_IMPCACHE_APP_MAX_BYTE_CAP (512ull << 20)
+#define GM_IMPCACHE_WS_BYTE_CAP      GM_IMPCACHE_WS_MIN_BYTE_CAP
+#define GM_IMPCACHE_APP_BYTE_CAP     GM_IMPCACHE_APP_MIN_BYTE_CAP
+#define GM_IMPCACHE_IDLE_NS          UINT64_C(2000000000)
 
 #define GM_VS_CACHE_CAP                 64u
 #define GM_VS_CLASS2_MIN_DIM            256u
 #define GM_VS_CLASS2_WRITES_ADMIT       2u
 #define GM_VS_IDLE_FLUSH_NS             UINT64_C(50000000)   /* 50 ms idle writeback */
+#define GM_VS_CAPTURE_ACTIVE_WINDOW_NS  UINT64_C(5000000000) /* 5 s Screen Sharing / capture readback window */
 #define GM_VS_CLASS2_CAP_NORMAL_BYTES   (512ull << 20)       /* 512 MiB normal pressure ceiling (fits 4K FP16 HDRProcessor + SkyLight surfaces) */
 #define GM_VS_CLASS2_CAP_WARN_BYTES     (96ull << 20)        /* 96 MiB warn pressure ceiling */
 #define GM_VS_CLASS2_CAP_CRITICAL_BYTES UINT64_C(0)          /* 0 MiB critical pressure ceiling */
@@ -84,7 +89,20 @@ typedef struct {
     gm_imp_entry_t *entries;
 } gm_impcache_t;
 
+/* VRAM-scaled IOSurface import cache byte budget:
+ * WindowServer = clamp(vram_pool / 16, 256 MiB, 1024 MiB)
+ * App          = clamp(vram_pool / 32, 128 MiB,  512 MiB) */
+static inline uint64_t gm_impcache_byte_cap_for_vram(uint64_t vram_pool_bytes, bool is_ws) {
+    const uint64_t min_cap = is_ws ? GM_IMPCACHE_WS_MIN_BYTE_CAP : GM_IMPCACHE_APP_MIN_BYTE_CAP;
+    const uint64_t max_cap = is_ws ? GM_IMPCACHE_WS_MAX_BYTE_CAP : GM_IMPCACHE_APP_MAX_BYTE_CAP;
+    const uint64_t scaled = is_ws ? (vram_pool_bytes / 16ull) : (vram_pool_bytes / 32ull);
+    if (scaled < min_cap) return min_cap;
+    if (scaled > max_cap) return max_cap;
+    return scaled;
+}
+
 void gm_impcache_init(gm_impcache_t *c, gm_vk_device_t *vkd, bool is_ws, uint32_t fault_every);
+void gm_impcache_resize_budget(gm_impcache_t *c, uint64_t vram_pool_bytes, bool is_ws);
 void gm_impcache_destroy(gm_impcache_t *c);
 bool gm_impcache_lookup(gm_impcache_t *c, const gm_imp_key_t *key, uint64_t now_ns,
                         VkDeviceMemory *out_mem, VkImage *out_img, bool *out_inited);
@@ -628,6 +646,45 @@ static inline bool gm_cb_allow_ws_async_sched(bool is_ws,
     return !has_non_vs_ios_write && !has_ios_writebacks &&
            !has_event_segments && !uses_compute_queue &&
            !has_pm4_submit && env_async_allowed;
+}
+
+/* Imported host-memory buffer-backed linear texture policy: default ON unless
+ * GARNET_NO_BUF_TEX_LINEAR_IMPORTED=1 is explicitly set. */
+static inline bool gm_buf_tex_linear_imported_enabled(const char *no_imported_env) {
+    return !(no_imported_env != NULL && no_imported_env[0] == '1' && no_imported_env[1] == '\0');
+}
+
+/* Whether an IOSurface GPU write requires legacy DRAM staging & synchronous completion sync.
+ * Shared-VRAM IOAccelResource2 surfaces synchronize across processes via 64-bit GPU timeline
+ * semaphores and kernel SDMA pageon/pageoff, so they bypass legacy staging when a GPU timeline
+ * is available (failing closed to synchronous completion if no timeline exists). */
+static inline bool gm_cb_iosurface_write_needs_staging_sync(bool is_vs_owned,
+                                                            bool is_ioaccel_shared_vram,
+                                                            bool has_gpu_timeline) {
+    if (is_vs_owned) return false;
+    if (is_ioaccel_shared_vram) return !has_gpu_timeline;
+    return true;
+}
+
+/* Whether waitUntilScheduled must block until GPU completion instead of returning on submit. */
+static inline bool gm_cb_wait_scheduled_needs_completion(bool has_ios_handoff,
+                                                         bool schedule_after_publish,
+                                                         bool allow_ws_async_sched,
+                                                         bool only_ioaccel_shared_vram_published) {
+    if (has_ios_handoff) return true;
+    if (!schedule_after_publish) return false;
+    if (only_ioaccel_shared_vram_published) return false;
+    return !allow_ws_async_sched;
+}
+
+/* Whether periodic idle VRAM->DRAM readback should run: shared-VRAM IOAccelResource2 surfaces
+ * never enroll (IOSurfaceLock triggers kernel pageoff on demand); WindowServer OPTIMAL+DCC
+ * display surfaces flush to DRAM only when capture/Screen Sharing or explicit readback is active. */
+static inline bool gm_vs_idle_flush_should_run(bool is_ioaccel_shared_vram,
+                                               bool capture_active,
+                                               bool explicit_readback) {
+    if (is_ioaccel_shared_vram) return false;
+    return capture_active || explicit_readback;
 }
 
 #ifdef __cplusplus
