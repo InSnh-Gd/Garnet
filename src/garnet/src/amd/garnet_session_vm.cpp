@@ -108,7 +108,6 @@ uint32_t          gMultiLatch        { rdna4latch::kLatchUnset };
 uint32_t          gG1Latch           { rdna4latch::kLatchUnset };
 
 sdma_user::SdmaUserRingManager        gSdmaUserRings   {};
-iosurf_shadow::IosurfaceShadowManager gIosurfaceShadow {};
 timeline::TimelineSyncobjManager      gTimelineMgr     {};
 mes_umq::MesUmqManager                gMesUmq          {};
 rdna4n_session_seqno_page            *gSeqnoPages[kMaxSessions] {};
@@ -1267,50 +1266,7 @@ void n1c_close(const N1cRef &ref, const char *how) {
         }
     }
 
-    // 4. Collect ALL active Tier 2 shadow GPU-VM pins (dynamic spill past 128 handles)
-    //    and clear PRT intervals under gVramPoolLock before releasing tables.
-    struct CloseShadowPin { uint32_t handle; uint32_t count; };
-    CloseShadowPin stackShadowPins[128] {};
-    CloseShadowPin *closeShadowPins = stackShadowPins;
-    uint32_t closeShadowPinCap = 128u;
-    uint32_t closeShadowPinN = 0u;
-    bool closeShadowHeap = false;
-    if (s->maps && s->vaOrder) {
-        for (uint32_t i = 0u; i < s->vaCount; ++i) {
-            const VaEnt &e = s->maps[s->vaOrder[i]];
-            if (e.handle >= iosurf_shadow::kShadowHandleBase) {
-                bool merged = false;
-                for (uint32_t j = 0u; j < closeShadowPinN; ++j) {
-                    if (closeShadowPins[j].handle == e.handle) {
-                        closeShadowPins[j].count++;
-                        merged = true;
-                        break;
-                    }
-                }
-                if (!merged) {
-                    if (closeShadowPinN == closeShadowPinCap) {
-                        const uint32_t nextCap = closeShadowPinCap * 2u;
-                        auto *grown = static_cast<CloseShadowPin *>(
-                            IOMalloc(static_cast<size_t>(nextCap) * sizeof(CloseShadowPin)));
-                        if (grown) {
-                            memcpy(grown, closeShadowPins,
-                                   static_cast<size_t>(closeShadowPinN) * sizeof(CloseShadowPin));
-                            if (closeShadowHeap) {
-                                IOFree(closeShadowPins,
-                                       static_cast<size_t>(closeShadowPinCap) * sizeof(CloseShadowPin));
-                            }
-                            closeShadowPins = grown;
-                            closeShadowPinCap = nextCap;
-                            closeShadowHeap = true;
-                        }
-                    }
-                    if (closeShadowPinN < closeShadowPinCap) {
-                        closeShadowPins[closeShadowPinN++] = CloseShadowPin{ e.handle, 1u };
-                    }
-                }
-            }
-        }
-    }
+    // 4. Clear PRT intervals under gVramPoolLock before releasing tables.
     if (s->maps && s->vaOrder && s->rootPa != 0ull) {
         {
             ScopedLock vp(gVramPoolLock);
@@ -1412,22 +1368,9 @@ void n1c_close(const N1cRef &ref, const char *how) {
     }
 
     // 9. AFTER own_wait + VMID park + TLB flush + s->lock unlock: drain any remaining timeline
-    //    syncobj waiters/jobs/handles, unpin shadow GPU-VM mappings, and release owned shadows.
+    //    syncobj waiters/jobs/handles.
     if (sessId != 0u) {
         gTimelineMgr.drainSession(sessTok);
-    }
-    if (gCtx && sessId != 0u) {
-        if (!mustLeak) {
-            for (uint32_t i = 0u; i < closeShadowPinN; ++i) {
-                gIosurfaceShadow.unpinBoForVm(
-                    gCtx->gmc, closeShadowPins[i].handle, closeShadowPins[i].count);
-            }
-        }
-        gIosurfaceShadow.releaseSession(gCtx->gmc, sessTok, mustLeak);
-        n1c_session_seqno_publish_ws_shadow_state();
-    }
-    if (closeShadowHeap) {
-        IOFree(closeShadowPins, static_cast<size_t>(closeShadowPinCap) * sizeof(CloseShadowPin));
     }
 
     if (mustLeak) {
@@ -1572,9 +1515,6 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     if (vcn5::vt_enabled()) infoFlags |= RDNA4N_INFO_VT_ENABLED;
     if (vcn5::vt_proc_denied(callerProc, s->ws)) infoFlags |= RDNA4N_INFO_VT_DENIED;
     if (gSdmaUserRings.activeSlots() > 0u) infoFlags |= RDNA4N_CAP_ASYNC_SDMA;
-    if (gIosurfaceShadow.isCapable()) {
-        infoFlags |= RDNA4N_CAP_IOSURF_SHADOW | RDNA4N_CAP_IOSURF_MULTI_CONS;
-    }
     if (s->seqnoMd != nullptr) infoFlags |= RDNA4N_CAP_SEQNO_RO_PAGE;
     if (gTimelineMgr.isReady()) infoFlags |= RDNA4N_CAP_TIMELINE_SYNCOBJ;
     if (!s->ws && gMesUmq.isReady()) infoFlags |= RDNA4N_CAP_MES_UMQ;
@@ -1822,94 +1762,20 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
     const uint64_t vaCanon = va_canonicalize(q.stripped);
     const bool hugeOn = n1c_hugepage_on();
 
-    struct ShadowUnpin { uint32_t handle; uint32_t count; };
-    ShadowUnpin stackShadowUnpins[128] {};
-    ShadowUnpin *shadowUnpins = stackShadowUnpins;
-    uint32_t shadowUnpinCap = 128u;
-    uint32_t shadowUnpinN = 0u;
-    bool shadowUnpinHeap = false;
-    auto freeShadowUnpins = [&]() {
-        if (shadowUnpinHeap) {
-            IOFree(shadowUnpins, static_cast<size_t>(shadowUnpinCap) * sizeof(ShadowUnpin));
-            shadowUnpins = stackShadowUnpins;
-            shadowUnpinCap = 128u;
-            shadowUnpinHeap = false;
-        }
-    };
-    auto queueShadowUnpin = [&](uint32_t h, uint32_t cnt) {
-        if (h < iosurf_shadow::kShadowHandleBase || cnt == 0u) return;
-        for (uint32_t i = 0u; i < shadowUnpinN; ++i) {
-            if (shadowUnpins[i].handle == h) {
-                shadowUnpins[i].count += cnt;
-                return;
-            }
-        }
-        if (shadowUnpinN == shadowUnpinCap) {
-            const uint32_t nextCap = shadowUnpinCap * 2u;
-            auto *grown = static_cast<ShadowUnpin *>(
-                IOMalloc(static_cast<size_t>(nextCap) * sizeof(ShadowUnpin)));
-            if (grown) {
-                memcpy(grown, shadowUnpins, static_cast<size_t>(shadowUnpinN) * sizeof(ShadowUnpin));
-                if (shadowUnpinHeap) {
-                    IOFree(shadowUnpins, static_cast<size_t>(shadowUnpinCap) * sizeof(ShadowUnpin));
-                }
-                shadowUnpins = grown;
-                shadowUnpinCap = nextCap;
-                shadowUnpinHeap = true;
-            }
-        }
-        if (shadowUnpinN < shadowUnpinCap) {
-            shadowUnpins[shadowUnpinN++] = ShadowUnpin{ h, cnt };
-        }
-    };
-    uint32_t tempLookupUnpinHandle = 0u;
-
     Bo *bp = nullptr;
-    bool isShadowBo = false;
-    bool shadowRo = false;
-    uint64_t shadowMc = 0ull;
-    uint32_t pinnedNewShadowHandle = 0u;
     if (in->operation != RDNA4N_VA_OP_CLEAR && !prt) {
-        if (in->handle >= iosurf_shadow::kShadowHandleBase) {
-            isShadowBo = true;
-            if (in->operation == RDNA4N_VA_OP_MAP || in->operation == RDNA4N_VA_OP_REPLACE) {
-                const uint64_t tok = (static_cast<uint64_t>(s->slot) << 32) | static_cast<uint64_t>(s->id);
-                uint64_t shadowSize = 0ull;
-                const bool found = gIosurfaceShadow.pinBoForVm(
-                    tok, in->handle, &shadowMc, &shadowSize, &shadowRo);
-                if (!found || shadowMc == 0ull) {
-                    IOLockUnlock(s->lock);
-                    return kIOReturnNotFound;
-                }
-                if (!range_in_bo(in->offset_in_bo, in->map_size, shadowSize)) {
-                    IOLockUnlock(s->lock);
-                    if (gCtx) gIosurfaceShadow.unpinBoForVm(gCtx->gmc, in->handle, 1u);
-                    return kIOReturnBadArgument;
-                }
-                pinnedNewShadowHandle = in->handle;
-            }
-        } else {
-            if (in->handle == 0u || in->handle >= RDNA4N_MAX_BOS || !s->boUsed[in->handle]) {
-                IOLockUnlock(s->lock);
-                return kIOReturnNotFound;
-            }
-            bp = &s->bo[in->handle];
-            if (!range_in_bo(in->offset_in_bo, in->map_size, bp->size)) {
-                IOLockUnlock(s->lock);
-                return kIOReturnBadArgument;
-            }
+        if (in->handle == 0u || in->handle >= RDNA4N_MAX_BOS || !s->boUsed[in->handle]) {
+            IOLockUnlock(s->lock);
+            return kIOReturnNotFound;
+        }
+        bp = &s->bo[in->handle];
+        if (!range_in_bo(in->offset_in_bo, in->map_size, bp->size)) {
+            IOLockUnlock(s->lock);
+            return kIOReturnBadArgument;
         }
     }
 
-    auto onDelta = [s, &queueShadowUnpin](uint32_t h, int32_t d) {
-        if (h >= iosurf_shadow::kShadowHandleBase) {
-            if (d > 0) {
-                for (int32_t k = 0; k < d; ++k) gIosurfaceShadow.bumpVmPin(h);
-            } else if (d < 0) {
-                queueShadowUnpin(h, static_cast<uint32_t>(-d));
-            }
-            return;
-        }
+    auto onDelta = [s](uint32_t h, int32_t d) {
         if (h > 0u && h < RDNA4N_MAX_BOS && s->boUsed[h]) {
             if (d > 0) s->bo[h].mapCount += static_cast<uint32_t>(d);
             else if (d < 0 && s->bo[h].mapCount >= static_cast<uint32_t>(-d)) {
@@ -1924,16 +1790,10 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
     if (in->operation == RDNA4N_VA_OP_MAP) {
         if (va_idx_overlap(s->maps, s->vaOrder, s->vaCount, q.stripped, in->map_size) >= 0) {
             IOLockUnlock(s->lock);
-            if (pinnedNewShadowHandle != 0u && gCtx) {
-                gIosurfaceShadow.unpinBoForVm(gCtx->gmc, pinnedNewShadowHandle, 1u);
-            }
             return kIOReturnExclusiveAccess;
         }
         if (s->vaCount >= kMaxMaps) {
             IOLockUnlock(s->lock);
-            if (pinnedNewShadowHandle != 0u && gCtx) {
-                gIosurfaceShadow.unpinBoForVm(gCtx->gmc, pinnedNewShadowHandle, 1u);
-            }
             return kIOReturnNoResources;
         }
 
@@ -1944,11 +1804,6 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             if (prt) {
                 const uint64_t prtLeaf = gmc_vm_pte_flags(0ull, true);
                 ptRc = pt_fill_tx(s->rootPa, vaCanon, pages, prtLeaf, mem);
-            } else if (isShadowBo) {
-                const uint32_t effFlags = shadowRo ? (in->flags & ~RDNA4N_VM_PAGE_WRITEABLE) : in->flags;
-                const uint64_t lf = leaf_flags(effFlags, false, false, false);
-                const uint64_t basePa = pa_of_mc(shadowMc) + in->offset_in_bo;
-                ptRc = pt_map_tx(s->rootPa, vaCanon, pages, basePa, lf, mem, hugeOn);
             } else if (bp->kind == kBoVis || bp->kind == kBoHi) {
                 const uint64_t lf = leaf_flags(in->flags, bp->uc != 0u, false, bp->dcc != 0u);
                 const uint64_t basePa = pa_of_mc(bp->mc) + in->offset_in_bo;
@@ -1963,20 +1818,16 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         }
         if (ptRc != kOk) {
             IOLockUnlock(s->lock);
-            if (pinnedNewShadowHandle != 0u && gCtx) {
-                gIosurfaceShadow.unpinBoForVm(gCtx->gmc, pinnedNewShadowHandle, 1u);
-            }
             return static_cast<IOReturn>(ptRc);
         }
 
         const uint32_t slot = va_idx_alloc_slot(s->maps, kMaxMaps, s->vaFreeHint);
-        const uint32_t effFlags = isShadowBo
-            ? (shadowRo ? (in->flags & ~RDNA4N_VM_PAGE_WRITEABLE) : in->flags)
-            : ((!prt && bp && bp->kind == kBoHost) ? host_vm_flags(in->flags, bp->hro != 0u) : in->flags);
+        const uint32_t effFlags = (!prt && bp && bp->kind == kBoHost)
+            ? host_vm_flags(in->flags, bp->hro != 0u)
+            : in->flags;
         const VaEnt ne { q.stripped, in->map_size, prt ? 0ull : in->offset_in_bo, prt ? 0u : in->handle, effFlags };
         va_idx_insert_at(s->maps, s->vaOrder, s->vaCount, s->vaHighWater, slot, ne);
         if (!prt && bp) ++bp->mapCount;
-        pinnedNewShadowHandle = 0u; // Ownership of pin transferred to VaEnt.
         session_sync_prt(s);
         session_invalidate_exec_hints(s);
         needFlush = true;
@@ -2012,9 +1863,6 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             va_idx_erase_pos(s->maps, s->vaOrder, s->vaCount, s->vaFreeHint, pos);
         }
         if (!prt && bp && bp->mapCount > 0u) --bp->mapCount;
-        if (!prt && targetHandle >= iosurf_shadow::kShadowHandleBase) {
-            queueShadowUnpin(targetHandle, 1u);
-        }
         session_sync_prt(s);
         session_invalidate_exec_hints(s);
         needFlush = true;
@@ -2055,26 +1903,17 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         if (garnet_umq_pin_array_overlaps_range(s->umqPins, GARNET_UMQ_MAX_QUEUES_PER_SESSION,
                                                 q.stripped, in->map_size)) {
             IOLockUnlock(s->lock);
-            if (pinnedNewShadowHandle != 0u && gCtx) {
-                gIosurfaceShadow.unpinBoForVm(gCtx->gmc, pinnedNewShadowHandle, 1u);
-            }
             return kIOReturnBusy;
         }
         const VaRangePlan plan = va_idx_range_plan(s->maps, kMaxMaps, s->vaOrder, s->vaCount, q.stripped, in->map_size);
         if (!va_replace_fits(plan)) {
             IOLockUnlock(s->lock);
-            if (pinnedNewShadowHandle != 0u && gCtx) {
-                gIosurfaceShadow.unpinBoForVm(gCtx->gmc, pinnedNewShadowHandle, 1u);
-            }
             return kIOReturnNoResources;
         }
         if (plan.overlapping > 0u) {
             const IOReturn wrc = own_wait(s, kWaitCapNs);
             if (wrc != kIOReturnSuccess) {
                 IOLockUnlock(s->lock);
-                if (pinnedNewShadowHandle != 0u && gCtx) {
-                    gIosurfaceShadow.unpinBoForVm(gCtx->gmc, pinnedNewShadowHandle, 1u);
-                }
                 return wrc;
             }
         }
@@ -2085,11 +1924,6 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
             if (prt) {
                 const uint64_t prtLeaf = gmc_vm_pte_flags(0ull, true);
                 ptRc = pt_fill_tx(s->rootPa, vaCanon, pages, prtLeaf, mem);
-            } else if (isShadowBo) {
-                const uint32_t effFlags = shadowRo ? (in->flags & ~RDNA4N_VM_PAGE_WRITEABLE) : in->flags;
-                const uint64_t lf = leaf_flags(effFlags, false, false, false);
-                const uint64_t basePa = pa_of_mc(shadowMc) + in->offset_in_bo;
-                ptRc = pt_replace_tx(s->rootPa, vaCanon, pages, basePa, lf, mem, hugeOn);
             } else if (bp->kind == kBoVis || bp->kind == kBoHi) {
                 const uint64_t lf = leaf_flags(in->flags, bp->uc != 0u, false, bp->dcc != 0u);
                 const uint64_t basePa = pa_of_mc(bp->mc) + in->offset_in_bo;
@@ -2104,23 +1938,14 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         }
         if (ptRc != kOk) {
             IOLockUnlock(s->lock);
-            if (pinnedNewShadowHandle != 0u && gCtx) {
-                gIosurfaceShadow.unpinBoForVm(gCtx->gmc, pinnedNewShadowHandle, 1u);
-            }
             return static_cast<IOReturn>(ptRc);
         }
-        const uint32_t effFlags = isShadowBo
-            ? (shadowRo ? (in->flags & ~RDNA4N_VM_PAGE_WRITEABLE) : in->flags)
-            : ((!prt && bp && bp->kind == kBoHost) ? host_vm_flags(in->flags, bp->hro != 0u) : in->flags);
+        const uint32_t effFlags = (!prt && bp && bp->kind == kBoHost)
+            ? host_vm_flags(in->flags, bp->hro != 0u)
+            : in->flags;
         const VaEnt ne { q.stripped, in->map_size, prt ? 0ull : in->offset_in_bo, prt ? 0u : in->handle, effFlags };
         (void)va_idx_replace_apply(s->maps, kMaxMaps, s->vaOrder, s->vaCount, s->vaFreeHint, s->vaHighWater,
                                    ne, onDelta);
-        // va_idx_replace_apply invoked onDelta(ne.handle, +1) for the inserted VaEnt;
-        // always release the temporary lookup pin after unlock regardless of flush status.
-        if (pinnedNewShadowHandle != 0u) {
-            tempLookupUnpinHandle = pinnedNewShadowHandle;
-            pinnedNewShadowHandle = 0u;
-        }
         session_sync_prt(s);
         session_invalidate_exec_hints(s);
         needFlush = true;
@@ -2130,15 +1955,6 @@ IOReturn n1c_gem_va(const N1cRef &ref, const rdna4n_gem_va *in) {
         rc = session_flush_if_bound(s);
     }
     IOLockUnlock(s->lock);
-    if (tempLookupUnpinHandle != 0u && gCtx) {
-        gIosurfaceShadow.unpinBoForVm(gCtx->gmc, tempLookupUnpinHandle, 1u);
-    }
-    if (rc == kIOReturnSuccess && gCtx) {
-        for (uint32_t i = 0u; i < shadowUnpinN; ++i) {
-            gIosurfaceShadow.unpinBoForVm(gCtx->gmc, shadowUnpins[i].handle, shadowUnpins[i].count);
-        }
-    }
-    freeShadowUnpins();
     return rc;
 }
 
@@ -2225,7 +2041,6 @@ void n1c_pm_quarantine() {
     if (gCtx && gCtx->dev) {
         gSdmaUserRings.quarantineOnHang(*gCtx->dev);
     }
-    gIosurfaceShadow.quarantineOnHang();
     gTimelineMgr.quarantineOnHang();
     gMesUmq.quarantineOnHang();
 }
@@ -2323,7 +2138,7 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
     return kIOReturnSuccess;
 }
 
-// ---- User-space SDMA transfer ring & Tier 2 IOSurface shadow engines -------
+// ---- User-space SDMA transfer ring & timeline syncobj engines --------------
 namespace {
 
 IOReturn sdma_resolve_fence_locked(Session *s, uint32_t handle, uint32_t offset, uint64_t *outAddr) {
@@ -2354,30 +2169,6 @@ IOReturn sdma_resolve_fence_locked(Session *s, uint32_t handle, uint32_t offset,
     return kIOReturnNotPermitted;
 }
 
-kern_return_t shadow_drain_callback(void *ctx, uint64_t lastSeqno) {
-    if (n1c_hung()) return kIOReturnAborted;
-    if (lastSeqno == 0ull) return kIOReturnSuccess;
-    auto *bc = static_cast<BringupContext *>(ctx);
-    const uint32_t kind = garnet_seq_ring_kind(lastSeqno);
-    if (kind == GARNET_RING_KIND_SDMA) {
-        if (!bc || !bc->dev) return kIOReturnNotReady;
-        bool busy = false;
-        const kern_return_t kr = gSdmaUserRings.waitSeq(
-            *bc->dev, lastSeqno, kWaitCapNs / 1000ull, &busy, nullptr, nullptr);
-        if (kr != kIOReturnSuccess) return kr;
-        return busy ? kIOReturnTimeout : kIOReturnSuccess;
-    }
-    if (kind == GARNET_RING_KIND_COMPUTE) {
-        uint64_t ret = 0ull;
-        return kcq_wait(garnet_seq_raw(lastSeqno), kWaitCapNs, &ret);
-    }
-    if (kind == GARNET_RING_KIND_GFX) {
-        uint64_t ret = 0ull;
-        return wait_gfx_seq(garnet_seq_raw(lastSeqno), kWaitCapNs, &ret);
-    }
-    return kIOReturnSuccess;
-}
-
 void vram_pool_lock_cb(void *) {
     if (gVramPoolLock) IOLockLock(gVramPoolLock);
 }
@@ -2397,11 +2188,6 @@ void timeline_flush_vmid0_cb(void *) {
 void sdma_flush_vmid0_cb(void *) {
     // SdmaUserRingManager holds an outer ScopedGfxOffGuard before taking lock_.
     (void)flush_vmid0_locked();
-}
-
-kern_return_t shadow_fence_resolve_cb(void *, uint64_t sessionToken,
-                                      uint32_t syncobjHandle, uint64_t *outExportToken) {
-    return gTimelineMgr.resolveFenceToken(sessionToken, syncobjHandle, outExportToken);
 }
 
 void timeline_async_deliver_cb(void *, const uint64_t asyncRef[8], kern_return_t status,
@@ -2448,8 +2234,8 @@ void n1c_session_seqno_publish_locked(Session *s) {
     gSdmaUserRings.snapshotSessionSlotsNoLock(
         sessTok, &snap.owned_sdma_slot_mask, snap.sdma_slot_rptr, snap.sdma_slot_fence);
     snap.now_ns                  = n1c_now_ns();
-    snap.publish_shadow_state    = s->ws;
-    snap.shadow_state            = s->ws ? gIosurfaceShadow.shadowStateNoLock() : 0ull;
+    snap.publish_shadow_state    = false;
+    snap.shadow_state            = 0ull;
     // Invalidate HDP 7.0 read cache strictly BEFORE exposing newly retired seqnos in RO seqnoPage.
     n1c_hdp_invalidate_all(snap.global_gfx_retired, snap.global_compute_retired,
                            snap.global_sdma_retired, snap.global_vcn_retired);
@@ -2463,7 +2249,6 @@ void n1c_session_seqno_publish_all_irq_locked() {
     const uint64_t vcnRet  = gCtx ? gCtx->vcn.userRetired : 0ull;
     const bool hung        = n1c_hung();
     const uint64_t nowNs   = n1c_now_ns();
-    const uint64_t shState = gIosurfaceShadow.shadowStateNoLock();
 
     n1c_hdp_invalidate_all(gfxRet, cmpRet, sdmaRet, vcnRet);
 
@@ -2490,30 +2275,10 @@ void n1c_session_seqno_publish_all_irq_locked() {
         gSdmaUserRings.snapshotSessionSlotsNoLock(
             sessTok, &snap.owned_sdma_slot_mask, snap.sdma_slot_rptr, snap.sdma_slot_fence);
         snap.now_ns                  = nowNs;
-        snap.publish_shadow_state    = s->ws;
-        snap.shadow_state            = s->ws ? shState : 0ull;
+        snap.publish_shadow_state    = false;
+        snap.shadow_state            = 0ull;
         garnet_seqno_page_publish(page, &snap);
     }
-}
-
-void n1c_session_seqno_publish_ws_shadow_state() {
-    if (!gWaitLock) return;
-    const uint64_t shState = gIosurfaceShadow.shadowStateNoLock();
-    if (shState == 0ull) return;
-    IOLockLock(gWaitLock);
-    for (uint32_t i = 0u; i < kMaxSessions; ++i) {
-        rdna4n_session_seqno_page *page = gSeqnoPages[i];
-        Session *s = __atomic_load_n(&gSlot[i], __ATOMIC_ACQUIRE);
-        if (!page || !s || !s->ws) continue;
-        const uint32_t sessId = __atomic_load_n(&s->id, __ATOMIC_ACQUIRE);
-        if (sessId == 0u || page->session_id != sessId) continue;
-        garnet_seqno_page_publish_shadow_state(page, shState);
-        const uint32_t prevFlags = __atomic_load_n(&page->flags, __ATOMIC_RELAXED);
-        if ((prevFlags & RDNA4N_SEQNO_PAGE_F_SHADOW_STATE) == 0u) {
-            __atomic_fetch_or(&page->flags, RDNA4N_SEQNO_PAGE_F_SHADOW_STATE, __ATOMIC_RELEASE);
-        }
-    }
-    IOLockUnlock(gWaitLock);
 }
 
 void n1c_timeline_init(BringupContext &ctx) {
@@ -2604,42 +2369,6 @@ IOReturn n1c_sdma_user_s3_resume(BringupContext &ctx) {
     if (!ctx.dev) return kIOReturnSuccess;
     mes_kern_gfx_s3_resume(ctx);
     return gSdmaUserRings.s3ResumeReprogram(*ctx.dev);
-}
-
-void n1c_iosurf_shadow_init(BringupContext &ctx) {
-    if (!ctx.dev || !ctx.gmc.vram_alloc.is_inited()) return;
-    n1c_ensure_locks();
-    iosurf_shadow::ShadowVramLockHooks vramHooks {};
-    vramHooks.lock      = &vram_pool_lock_cb;
-    vramHooks.unlock    = &vram_pool_unlock_cb;
-    vramHooks.on_change = &vram_pool_sync_cb;
-    vramHooks.ctx       = &ctx;
-    gIosurfaceShadow.setVramLockHooks(vramHooks);
-    gIosurfaceShadow.setFenceResolveHook(&shadow_fence_resolve_cb, nullptr);
-    if (gIosurfaceShadow.init(*ctx.dev, ctx.gmc, &shadow_drain_callback, &ctx) == kIOReturnSuccess) {
-        ScopedLock tbl(gSessionTableLock);
-        gIosurfaceShadow.setDeviceMemoryGuard(
-            gPciBars, gPciBarCount, __atomic_load_n(&gHostDramTop, __ATOMIC_ACQUIRE));
-    }
-}
-
-void n1c_iosurf_shadow_shutdown(BringupContext &ctx) {
-    if (!ctx.dev) return;
-    gIosurfaceShadow.shutdown(*ctx.dev, ctx.gmc);
-}
-
-IOReturn n1c_iosurf_shadow_s3_quiesce(BringupContext &ctx, uint64_t timeoutUs) {
-    if (!ctx.dev) return kIOReturnSuccess;
-    const IOReturn rc = gIosurfaceShadow.s3Quiesce(*ctx.dev, ctx.gmc, timeoutUs);
-    n1c_session_seqno_publish_ws_shadow_state();
-    return (rc == kIOReturnNotReady) ? kIOReturnSuccess : rc;
-}
-
-IOReturn n1c_iosurf_shadow_s3_resume(BringupContext &ctx) {
-    if (!ctx.dev) return kIOReturnSuccess;
-    const IOReturn rc = gIosurfaceShadow.s3Resume(*ctx.dev);
-    n1c_session_seqno_publish_ws_shadow_state();
-    return (rc == kIOReturnNotReady) ? kIOReturnSuccess : rc;
 }
 
 IOReturn n1c_sdma_query(const N1cRef &ref, rdna4n_sdma_query_out *out) {
@@ -2902,79 +2631,6 @@ IOReturn n1c_sdma_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs
     out[0] = busy ? 1ull : 0ull;
     out[1] = retired;
     out[2] = emitted;
-    return kr;
-}
-
-IOReturn n1c_iosurf_shadow_bind(const N1cRef &ref, task_t owningTask, uint32_t route,
-                                bool isWsOrAdmin, const rdna4n_iosurf_shadow_bind_in *in,
-                                rdna4n_iosurf_shadow_bind_out *out) {
-    if (!in || !out) return kIOReturnBadArgument;
-    bzero(out, sizeof(*out));
-    ScopedPmAccess pm;
-    if (!pm.entered) return pm.status;
-
-    Session *s = session_acquire(ref);
-    if (!s) return kIOReturnNotOpen;
-    const IOReturn gateRc = gpu_gate(s);
-    const uint64_t tok = make_session_token(ref);
-    IOLockUnlock(s->lock);
-    if (gateRc != kIOReturnSuccess) return gateRc;
-    if (!gCtx || !gCtx->dev) return kIOReturnNotReady;
-
-    static_assert(sizeof(rdna4n_iosurf_shadow_bind_in) == sizeof(garnet_iosurf_shadow_bind_in), "shadow bind in size");
-    static_assert(sizeof(rdna4n_iosurf_shadow_bind_out) == sizeof(garnet_iosurf_shadow_bind_out), "shadow bind out size");
-    garnet_iosurf_shadow_bind_in gin {};
-    garnet_iosurf_shadow_bind_out gout {};
-    memcpy(&gin, in, sizeof(gin));
-
-    iosurf_shadow::ShadowCaller caller {};
-    caller.session_token  = tok;
-    caller.owning_task    = owningTask;
-    caller.current_task   = current_task();
-    caller.route          = (route == rdna4native::policy::kRouteBringup)
-                                ? GARNET_SHADOW_ROUTE_BRINGUP
-                                : GARNET_SHADOW_ROUTE_ACCELERATOR;
-    caller.is_ws_or_admin = isWsOrAdmin;
-
-    const kern_return_t kr = gIosurfaceShadow.bindShadow(*gCtx->dev, gCtx->gmc, caller, gin, &gout);
-    n1c_session_seqno_publish_ws_shadow_state();
-    memcpy(out, &gout, sizeof(*out));
-    return kr;
-}
-
-IOReturn n1c_iosurf_shadow_seed(const N1cRef &ref, task_t owningTask, uint32_t route,
-                                bool isWsOrAdmin, const rdna4n_iosurf_shadow_seed_in *in,
-                                rdna4n_iosurf_shadow_seed_out *out) {
-    if (!in || !out) return kIOReturnBadArgument;
-    bzero(out, sizeof(*out));
-    ScopedPmAccess pm;
-    if (!pm.entered) return pm.status;
-
-    Session *s = session_acquire(ref);
-    if (!s) return kIOReturnNotOpen;
-    const IOReturn gateRc = gpu_gate(s);
-    const uint64_t tok = make_session_token(ref);
-    IOLockUnlock(s->lock);
-    if (gateRc != kIOReturnSuccess) return gateRc;
-    if (!gCtx || !gCtx->dev) return kIOReturnNotReady;
-
-    static_assert(sizeof(rdna4n_iosurf_shadow_seed_in) == sizeof(garnet_iosurf_shadow_seed_in), "shadow seed in size");
-    static_assert(sizeof(rdna4n_iosurf_shadow_seed_out) == sizeof(garnet_iosurf_shadow_seed_out), "shadow seed out size");
-    garnet_iosurf_shadow_seed_in gin {};
-    garnet_iosurf_shadow_seed_out gout {};
-    memcpy(&gin, in, sizeof(gin));
-
-    iosurf_shadow::ShadowCaller caller {};
-    caller.session_token  = tok;
-    caller.owning_task    = owningTask;
-    caller.current_task   = current_task();
-    caller.route          = (route == rdna4native::policy::kRouteBringup)
-                                ? GARNET_SHADOW_ROUTE_BRINGUP
-                                : GARNET_SHADOW_ROUTE_ACCELERATOR;
-    caller.is_ws_or_admin = isWsOrAdmin;
-
-    const kern_return_t kr = gIosurfaceShadow.handleSeed(*gCtx->dev, caller, gin, &gout);
-    memcpy(out, &gout, sizeof(*out));
     return kr;
 }
 

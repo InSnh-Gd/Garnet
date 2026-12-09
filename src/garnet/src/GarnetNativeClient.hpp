@@ -129,8 +129,8 @@ constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_2_2] = {
     /* 41 */ make_fixed(RDNA4N_SEL_SDMA_RING_FREE, RDNA4N_SEL_SDMA_RING_FREE, true, 1u, 0u, 0u, 0u),
     /* 42 */ make_var_stin(RDNA4N_SEL_SDMA_SUBMIT, RDNA4N_SEL_SDMA_SUBMIT, true, 0u, 0u, kSdmaSubmitStructInMin, kSdmaSubmitStructInMax, sizeof(rdna4n_sdma_submit_out)),
     /* 43 */ make_fixed(RDNA4N_SEL_SDMA_QUERY, RDNA4N_SEL_SDMA_QUERY, true, 0u, 0u, 0u, sizeof(rdna4n_sdma_query_out)),
-    /* 44 */ make_opt_stout(RDNA4N_SEL_IOSURF_SHADOW_BIND, RDNA4N_SEL_IOSURF_SHADOW_BIND, true, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), kShadowBindOutV1Bytes, sizeof(rdna4n_iosurf_shadow_bind_out)),
-    /* 45 */ make_fixed(RDNA4N_SEL_IOSURF_SHADOW_SEED, RDNA4N_SEL_IOSURF_SHADOW_SEED, true, 0u, 0u, sizeof(rdna4n_iosurf_shadow_seed_in), sizeof(rdna4n_iosurf_shadow_seed_out)),
+    /* 44 */ make_opt_stout(RDNA4N_SEL_IOSURF_SHADOW_BIND, RDNA4N_SEL_IOSURF_SHADOW_BIND, false, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), kShadowBindOutV1Bytes, sizeof(rdna4n_iosurf_shadow_bind_out)),
+    /* 45 */ make_fixed(RDNA4N_SEL_IOSURF_SHADOW_SEED, RDNA4N_SEL_IOSURF_SHADOW_SEED, false, 0u, 0u, sizeof(rdna4n_iosurf_shadow_seed_in), sizeof(rdna4n_iosurf_shadow_seed_out)),
     /* 46 */ make_fixed(RDNA4N_SEL_TIMELINE_CREATE, RDNA4N_SEL_TIMELINE_CREATE, true, 0u, 0u, sizeof(rdna4n_timeline_create_in), sizeof(rdna4n_timeline_create_out)),
     /* 47 */ make_fixed(RDNA4N_SEL_TIMELINE_DESTROY, RDNA4N_SEL_TIMELINE_DESTROY, true, 1u, 0u, 0u, 0u),
     /* 48 */ make_fixed(RDNA4N_SEL_TIMELINE_QUERY, RDNA4N_SEL_TIMELINE_QUERY, true, 1u, 2u, 0u, 0u),
@@ -170,6 +170,16 @@ constexpr bool selector_wire_args_ok(uint32_t rawSel,
     }
     if (sos > 0u && !hasStOut) return false;
     return true;
+}
+
+constexpr bool selector_is_retired_unsupported(uint32_t rawSel) {
+    if (rawSel >= RDNA4N_SEL_COUNT_2_2) return true;
+    const SelectorWireSpec &sp = kSelectorWireTable[rawSel];
+    return !sp.defined ||
+           rawSel == RDNA4N_SEL_METAL_NUB_PUBLISH ||
+           rawSel == RDNA4N_SEL_METAL_NUB_WITHDRAW ||
+           rawSel == RDNA4N_SEL_IOSURF_SHADOW_BIND ||
+           rawSel == RDNA4N_SEL_IOSURF_SHADOW_SEED;
 }
 
 } // namespace native_abi

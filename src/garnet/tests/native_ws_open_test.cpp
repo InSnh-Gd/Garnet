@@ -326,20 +326,35 @@ void test_selector_wire_contract_0_to_58(Suite &s) {
             !selector_wire_args_ok(RDNA4N_SEL_SDMA_QUERY, 0u, 1u, 0u, sizeof(rdna4n_sdma_query_out), false, true),
             "sel 43 SDMA_QUERY exact (0,0,0,32)");
 
-    // 44..45: Multi-consumer zero-trust IOSurface shared VRAM shadow selectors (ABI 2.0)
+    // 44..45: Retired IOSurface shadow slots stay reserved in the ABI wire table (never
+    // renumbering selectors 46..60) and return kIOReturnUnsupported in externalMethod().
+    static_assert(RDNA4N_SEL_IOSURF_SHADOW_BIND == 44, "slot 44 must remain reserved");
+    static_assert(RDNA4N_SEL_IOSURF_SHADOW_SEED == 45, "slot 45 must remain reserved");
+    static_assert(RDNA4N_SEL_TIMELINE_CREATE == 46, "slot 46 must not shift");
+    static_assert(RDNA4N_SEL_IOACCEL_RES_IMPORT == 59, "slot 59 must not shift");
+    static_assert(RDNA4N_SEL_IOACCEL_RES_SYNC_STATE == 60, "slot 60 must not shift");
+    s.check(kSelectorWireTable[RDNA4N_SEL_IOSURF_SHADOW_BIND].defined &&
+            !kSelectorWireTable[RDNA4N_SEL_IOSURF_SHADOW_BIND].active &&
+            kSelectorWireTable[RDNA4N_SEL_IOSURF_SHADOW_BIND].canonical == 44u &&
+            selector_is_retired_unsupported(RDNA4N_SEL_IOSURF_SHADOW_BIND) &&
+            kSelectorWireTable[RDNA4N_SEL_IOSURF_SHADOW_SEED].defined &&
+            !kSelectorWireTable[RDNA4N_SEL_IOSURF_SHADOW_SEED].active &&
+            kSelectorWireTable[RDNA4N_SEL_IOSURF_SHADOW_SEED].canonical == 45u &&
+            selector_is_retired_unsupported(RDNA4N_SEL_IOSURF_SHADOW_SEED) &&
+            !selector_is_retired_unsupported(RDNA4N_SEL_TIMELINE_CREATE) &&
+            !selector_is_retired_unsupported(RDNA4N_SEL_IOACCEL_RES_IMPORT) &&
+            !selector_is_retired_unsupported(RDNA4N_SEL_IOACCEL_RES_SYNC_STATE),
+            "sel 44..45 stay reserved/retired (returning kIOReturnUnsupported) without shifting 46..60");
     s.check(selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u,
                                   sizeof(rdna4n_iosurf_shadow_bind_in), kShadowBindOutV1Bytes, true, true) &&
             selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u,
                                   sizeof(rdna4n_iosurf_shadow_bind_in), sizeof(rdna4n_iosurf_shadow_bind_out), true, true) &&
-            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, 24u, sizeof(rdna4n_iosurf_shadow_bind_out), true, true) &&
-            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), 24u, true, true) &&
-            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), 48u, true, true) &&
-            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), 72u, true, true),
-            "sel 44 IOSURF_SHADOW_BIND accepts 32 B and 64 B output and rejects truncated/oversized outputs");
+            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, 24u, sizeof(rdna4n_iosurf_shadow_bind_out), true, true),
+            "sel 44 reserved wire-spec stays well-formed");
     s.check(selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_SEED, 0u, 0u,
                                   sizeof(rdna4n_iosurf_shadow_seed_in), sizeof(rdna4n_iosurf_shadow_seed_out), true, true) &&
             !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_SEED, 0u, 0u, sizeof(rdna4n_iosurf_shadow_seed_in), 24u, true, true),
-            "sel 45 IOSURF_SHADOW_SEED exact (0,0,32,40)");
+            "sel 45 reserved wire-spec stays well-formed");
 
     // 46..54: In-kernel 64-bit timeline syncobj & software dependency queue selectors (ABI 2.0)
     s.check(selector_wire_args_ok(RDNA4N_SEL_TIMELINE_CREATE, 0u, 0u,

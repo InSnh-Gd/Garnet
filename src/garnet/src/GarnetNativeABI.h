@@ -107,13 +107,13 @@ enum {
     RDNA4N_SEL_QUERY_TIMESTAMP    = 32,
     RDNA4N_SEL_BUFFER_COPY_APP    = 39,
     RDNA4N_SEL_COUNT_1_14         = 40,
-    /* Async SDMA transfer rings and IOSurface VRAM shadows (selectors 40..45) */
+    /* Async SDMA transfer rings (40..43) and retired IOSurface shadow slots (44..45, return kIOReturnUnsupported) */
     RDNA4N_SEL_SDMA_RING_ALLOC    = 40,
     RDNA4N_SEL_SDMA_RING_FREE     = 41,
     RDNA4N_SEL_SDMA_SUBMIT        = 42,
     RDNA4N_SEL_SDMA_QUERY         = 43,
-    RDNA4N_SEL_IOSURF_SHADOW_BIND = 44,
-    RDNA4N_SEL_IOSURF_SHADOW_SEED = 45,
+    RDNA4N_SEL_IOSURF_SHADOW_BIND = 44, /* Retired/reserved slot — returns kIOReturnUnsupported */
+    RDNA4N_SEL_IOSURF_SHADOW_SEED = 45, /* Retired/reserved slot — returns kIOReturnUnsupported */
     RDNA4N_SEL_COUNT_1_17         = 46,
     /* 64-bit timeline syncobj and software dependency queue (ABI 2.0, selectors 46..54) */
     RDNA4N_SEL_TIMELINE_CREATE     = 46,

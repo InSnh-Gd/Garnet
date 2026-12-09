@@ -452,7 +452,6 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
             amdgpu::n1c_s3_discard_evicted();
             amdgpu::n1c_timeline_s3_resume();
             (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
-            (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
             amdgpu::n1c_pm_abort_suspend(bringup);
             (void)s3Machine.abort_suspend_early();
             (void)s3Machine.on_fb_power_on();
@@ -529,18 +528,14 @@ IOReturn GarnetDriver::performS3Suspend() {
 
     amdgpu::n1c_timeline_s3_quiesce();
     const IOReturn sqrc = amdgpu::n1c_sdma_user_s3_quiesce(bringup, 200000u);
-    const IOReturn shrc = (sqrc == kIOReturnSuccess)
-                              ? amdgpu::n1c_iosurf_shadow_s3_quiesce(bringup, 200000u)
-                              : sqrc;
-    if (shrc != kIOReturnSuccess) {
+    if (sqrc != kIOReturnSuccess) {
         amdgpu::n1c_timeline_s3_resume();
         (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
-        (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
         amdgpu::n1c_pm_abort_suspend(bringup);
         (void)s3Machine.refuse_suspend_oom();
         restoreTelemetryOnAbort();
         IOLockUnlock(pmLock);
-        return shrc;
+        return sqrc;
     }
 
     uint64_t evBytes = 0ull;
@@ -549,7 +544,6 @@ IOReturn GarnetDriver::performS3Suspend() {
     if (erc != kIOReturnSuccess) {
         amdgpu::n1c_timeline_s3_resume();
         (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
-        (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
         amdgpu::n1c_pm_abort_suspend(bringup);
         (void)s3Machine.refuse_suspend_oom();
         restoreTelemetryOnAbort();
@@ -688,7 +682,6 @@ IOReturn GarnetDriver::performS3Resume() {
     amdgpu::vcn5::resume(bringup);
     amdgpu::n1c_timeline_s3_resume();
     (void)amdgpu::n1c_sdma_user_s3_resume(bringup);
-    (void)amdgpu::n1c_iosurf_shadow_s3_resume(bringup);
     (void)s3Machine.mark_restored();
     (void)s3Machine.finish_wake();
     (void)s3Machine.on_fb_power_on();

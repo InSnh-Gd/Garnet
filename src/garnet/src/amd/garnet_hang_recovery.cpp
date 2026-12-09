@@ -211,7 +211,6 @@ void hang_announce(const char *why) {
         if (gCtx && gCtx->dev) {
             gSdmaUserRings.quarantineOnHang(*gCtx->dev);
         }
-        gIosurfaceShadow.quarantineOnHang();
         gTimelineMgr.quarantineOnHang();
         gMesUmq.quarantineOnHang();
         garnet_accel_link::hung_latched();

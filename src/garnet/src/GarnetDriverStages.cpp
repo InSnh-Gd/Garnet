@@ -401,10 +401,6 @@ void GarnetDriver::runStages() {
              amdgpu::stage_name(bringup.reached), amdgpu::stage_name(bringup.failedAt),
              bringup.smuFullSetup ? 1u : 0u);
 
-    if (bringup.gmc.vram_alloc.is_inited()) {
-        amdgpu::n1c_iosurf_shadow_init(bringup);
-    }
-
     if (bringup.reached >= amdgpu::BringupStage::SDMAInit) {
         rdna4_sdmadcc_default();
         amdgpu::n1c_sdma_user_init(bringup);

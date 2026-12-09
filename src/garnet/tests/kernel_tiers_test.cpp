@@ -6,14 +6,13 @@
 //   2. 64-bit monotonic timeline syncobj slab, bounded-DAG GPU wait vs per-session
 //      software dependency queue (HoL-DoS isolation), Mach notification coalescing,
 //      and concurrent clientClose() waiter drain safety
-//   3. End-to-end multi-consumer zero-trust IOSurface shadow + timeline fence handoff
-//   4. Dynamic VRAM pressure watermarks with hysteresis across 8/12/16/32 GB SKUs
+//   3. Dynamic VRAM pressure watermarks with hysteresis across 8/12/16/32 GB SKUs
 
 #include "GarnetNativeABI.h"
 #include "amd/cp_pm4_gfx12.h"
 #include "amd/garnet_boot_default_pure.h"
+#include "amd/garnet_submit_pure.h"
 #include "amd/garnet_vcn_queue_pure.h"
-#include "amd/iosurface_shadow.hpp"
 #include "amd/mes_umq.hpp"
 #include "amd/session_seqno_page_pure.h"
 #include "amd/timeline_syncobj.hpp"
@@ -31,7 +30,6 @@
 
 using namespace amdgpu;
 using namespace amdgpu::timeline;
-using namespace amdgpu::iosurf_shadow;
 using namespace amdgpu::mes_umq;
 
 int gDalShimLockCount = 0;
@@ -675,108 +673,7 @@ static void test_mach_coalescing_and_concurrent_client_close_drain() {
     h.teardown();
 }
 
-// ---- 3. End-to-End Multi-Consumer Shadow + Timeline Fence Integration ------
-static void test_iosurface_shadow_timeline_fence_e2e() {
-    TimelineTestHarness tlH;
-    tlH.setup();
-
-    DeviceContext dev{};
-    dev.bar0Size      = 16ull << 30;
-    dev.vramSizeBytes = 16ull << 30;
-    dev.vramLimit     = 15ull << 30;
-    dev.vramMcBase    = 0x8000000000ull;
-
-    GMCContext gmc{};
-    gmc.vram_start = dev.vramMcBase;
-    gmc.vram_alloc.init(dev.vramMcBase, 2ull << 30);
-
-    IosurfaceShadowManager shadow{};
-    check(shadow.init(dev, gmc) == kIOReturnSuccess, "shadow init for e2e fence test");
-
-    struct PageRec { uint64_t sz, p0, p1, p2; };
-    std::unordered_map<uint64_t, PageRec> pageMap;
-    auto keyOf = [](ShadowTask t, uint64_t va) {
-        return (reinterpret_cast<uintptr_t>(t) * 1315423911ull) ^ va;
-    };
-    shadow.setPageVerifyHook([](void *ctx, ShadowTask task, uint64_t va, uint64_t sz,
-                                GarnetShadowPageFingerprint *out) -> kern_return_t {
-        auto *m = static_cast<std::unordered_map<uint64_t, PageRec> *>(ctx);
-        const uint64_t k = (reinterpret_cast<uintptr_t>(task) * 1315423911ull) ^ va;
-        auto it = m->find(k);
-        if (it == m->end() || it->second.sz < sz) return kIOReturnBadArgument;
-        return garnet_shadow_fingerprint_make(it->second.p0, it->second.p1, it->second.p2,
-                                              sz / GARNET_SHADOW_PAGE_BYTES, out)
-                   ? kIOReturnSuccess : kIOReturnBadArgument;
-    }, &pageMap);
-    shadow.setFenceResolveHook([](void *ctx, uint64_t sess, uint32_t h, uint64_t *outTok) -> kern_return_t {
-        return static_cast<TimelineSyncobjManager *>(ctx)->resolveFenceToken(sess, h, outTok);
-    }, &tlH.mgr);
-
-    ShadowCaller prod{ 0x5001ull, reinterpret_cast<ShadowTask>(0x1111u), reinterpret_cast<ShadowTask>(0x1111u),
-                       GARNET_SHADOW_ROUTE_ACCELERATOR, false };
-    ShadowCaller cons{ 0x5002ull, reinterpret_cast<ShadowTask>(0x2222u), reinterpret_cast<ShadowTask>(0x2222u),
-                       GARNET_SHADOW_ROUTE_ACCELERATOR, false };
-    const uint64_t sz = 4ull << 20;
-    pageMap[keyOf(prod.owning_task, 0x100000000ull)] = PageRec{ sz, 0x21000000ull, 0x21200000ull, 0x213FF000ull };
-    pageMap[keyOf(cons.owning_task, 0x200000000ull)] = PageRec{ sz, 0x21000000ull, 0x21200000ull, 0x213FF000ull };
-
-    rdna4n_timeline_create_out prodTl{};
-    check(tlH.mgr.create(prod.session_token, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &prodTl) == kIOReturnSuccess,
-          "producer creates frame timeline");
-
-    garnet_iosurf_shadow_bind_in bProd{};
-    bProd.iosurface_id = 777u;
-    bProd.width = 1024u; bProd.height = 1024u; bProd.pitch_bytes = 4096u; bProd.mtl_format = 80u;
-    bProd.flags = GARNET_SHADOW_F_PRODUCER;
-    bProd.host_va = 0x100000000ull; bProd.alloc_size = sz;
-    garnet_iosurf_shadow_bind_out bOut{};
-    check(shadow.bindShadow(dev, gmc, prod, bProd, &bOut) == kIOReturnSuccess, "producer binds shadow 777");
-
-    garnet_iosurf_shadow_bind_in bCons{};
-    bCons.iosurface_id = 777u;
-    bCons.flags = GARNET_SHADOW_F_CONSUMER;
-    bCons.host_va = 0x200000000ull; bCons.alloc_size = sz;
-    check(shadow.bindShadow(dev, gmc, cons, bCons, &bOut) == kIOReturnSuccess, "consumer binds shadow 777 with page proof");
-
-    // Producer bumps shadow seed with timeline fence value 42 -> consumer queries, imports token, and submits waiting on it!
-    garnet_iosurf_shadow_seed_in sIn{};
-    sIn.iosurface_id = 777u;
-    sIn.flags = GARNET_SHADOW_SEED_F_BUMP | GARNET_SHADOW_SEED_F_WITH_FENCE;
-    sIn.seqno = 10ull;
-    sIn.syncobj_handle = prodTl.handle;
-    sIn.timeline_value = 42ull;
-    garnet_iosurf_shadow_seed_out sOut{};
-    check(shadow.handleSeed(dev, prod, sIn, &sOut) == kIOReturnSuccess &&
-          sOut.fence_export_token != 0ull && sOut.fence_timeline_value == 42ull,
-          "producer binds real timeline export token onto shadow 777");
-
-    garnet_iosurf_shadow_seed_in qIn{};
-    qIn.iosurface_id = 777u;
-    qIn.flags = GARNET_SHADOW_SEED_F_QUERY;
-    garnet_iosurf_shadow_seed_out qOut{};
-    check(shadow.handleSeed(dev, cons, qIn, &qOut) == kIOReturnSuccess &&
-          qOut.fence_export_token == sOut.fence_export_token &&
-          qOut.fence_timeline_value == 42ull,
-          "consumer receives exact timeline export token + target value 42");
-
-    uint32_t consTlH = 0u;
-    uint64_t consTlVal = 0ull;
-    check(tlH.mgr.importHandle(cons.session_token, 501u, false, qOut.fence_export_token, &consTlH, &consTlVal) == kIOReturnSuccess &&
-          consTlH != 0u && consTlVal == 0ull,
-          "consumer imports producer timeline from shadow metadata");
-
-    uint64_t nv = 0ull;
-    check(tlH.mgr.signalCpu(prod.session_token, prodTl.handle, 42ull, &nv) == kIOReturnSuccess,
-          "producer signals timeline 42");
-    uint64_t qv = 0ull, qf = 0ull;
-    check(tlH.mgr.query(cons.session_token, consTlH, &qv, &qf) == kIOReturnSuccess && qv == 42ull,
-          "consumer immediately observes producer's timeline completion 42");
-
-    shadow.shutdown(dev, gmc);
-    tlH.teardown();
-}
-
-// ---- 4. Dynamic VRAM Pressure Watermarks + Hysteresis (8/12/16/32 GB SKUs) -
+// ---- 3. Dynamic VRAM Pressure Watermarks + Hysteresis (8/12/16/32 GB SKUs) -
 static void test_vram_pressure_watermarks_all_skus() {
     constexpr uint64_t GiB = 1ull << 30;
     constexpr uint64_t MiB = 1ull << 20;
@@ -2042,7 +1939,6 @@ int main() {
     test_timeline_monotonic_export_hol_dos_and_pm4();
     test_mach_coalescing_and_concurrent_client_close_drain();
     test_timeline_ring_reset_completion();
-    test_iosurface_shadow_timeline_fence_e2e();
     test_vram_pressure_watermarks_all_skus();
     test_timeline_retiring_wb_slot_and_async_non_reentrancy();
     test_mes_umq_exclusive_doorbell_pages();

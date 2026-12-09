@@ -1347,7 +1347,6 @@ void GarnetDriver::stop(IOService *provider) {
     amdgpu::n1c_sdma_user_shutdown(bringup);
     amdgpu::n1c_shutdown();
     amdgpu::n1c_timeline_shutdown(bringup);
-    amdgpu::n1c_iosurf_shadow_shutdown(bringup);
     amdgpu::trace_ring_teardown();
     if (linkAlive) {
         (void)amdgpu::vcn5::teardown(bringup);

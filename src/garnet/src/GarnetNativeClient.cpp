@@ -170,7 +170,7 @@ bool classify_caller(task_t task, void *securityID, uint32_t route,
 
     // Ordinary apps and VideoToolbox helpers require appsEnabled and uid >= kAppMinUid,
     // and are admitted on both kRouteAccelerator and kRouteBringup (selector_permitted enforces
-    // selector_allowed_for_app on both routes so IOSurface shadow bind/seed on GarnetDriver works).
+    // selector_allowed_for_app on both routes).
     bool struck = false, denied = false, strict = false;
     const bool isVideoHelper = video_helper_name(comm);
     bool allowOk = false;
@@ -476,9 +476,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
     }
 
     const garnet::native_abi::SelectorWireSpec &spec = garnet::native_abi::kSelectorWireTable[rawSelector];
-    if (!spec.defined ||
-        rawSelector == RDNA4N_SEL_METAL_NUB_PUBLISH ||
-        rawSelector == RDNA4N_SEL_METAL_NUB_WITHDRAW) {
+    if (garnet::native_abi::selector_is_retired_unsupported(rawSelector)) {
         return kIOReturnUnsupported;
     }
 
@@ -717,31 +715,9 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         return rc;
     }
 
-    case RDNA4N_SEL_IOSURF_SHADOW_BIND: {
-        if (sos != garnet::native_abi::kShadowBindOutV1Bytes &&
-            sos != sizeof(rdna4n_iosurf_shadow_bind_out)) {
-            return kIOReturnBadArgument;
-        }
-        rdna4n_iosurf_shadow_bind_in in {};
-        rdna4n_iosurf_shadow_bind_out out {};
-        memcpy(&in, args->structureInput, sizeof(in));
-        const bool isWsOrAdmin = (fRole == kRoleWindowServer || fRole == kRoleAdmin);
-        const IOReturn rc = amdgpu::n1c_iosurf_shadow_bind(ref, fTask, fRoute, isWsOrAdmin, &in, &out);
-        memcpy(args->structureOutput, &out, sos);
-        args->structureOutputSize = sos;
-        return rc;
-    }
-
-    case RDNA4N_SEL_IOSURF_SHADOW_SEED: {
-        rdna4n_iosurf_shadow_seed_in in {};
-        rdna4n_iosurf_shadow_seed_out out {};
-        memcpy(&in, args->structureInput, sizeof(in));
-        const bool isWsOrAdmin = (fRole == kRoleWindowServer || fRole == kRoleAdmin);
-        const IOReturn rc = amdgpu::n1c_iosurf_shadow_seed(ref, fTask, fRoute, isWsOrAdmin, &in, &out);
-        memcpy(args->structureOutput, &out, sizeof(out));
-        args->structureOutputSize = sizeof(out);
-        return rc;
-    }
+    case RDNA4N_SEL_IOSURF_SHADOW_BIND:
+    case RDNA4N_SEL_IOSURF_SHADOW_SEED:
+        return kIOReturnUnsupported;
 
     case RDNA4N_SEL_TIMELINE_CREATE: {
         rdna4n_timeline_create_in in {};
