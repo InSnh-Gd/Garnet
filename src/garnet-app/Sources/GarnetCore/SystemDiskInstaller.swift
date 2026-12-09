@@ -379,8 +379,52 @@ public enum SystemDiskInstaller {
         return items
     }
 
+    /// Atomically swaps two existing non-symlink directories using renamex_np(RENAME_SWAP).
+    public static func swapDirectories(at pathA: String, with pathB: String) throws {
+        for p in [pathA, pathB] {
+            var st = stat()
+            guard lstat(p, &st) == 0 else {
+                throw SystemInstallError.ioFailed("swap-dir target does not exist: \(p)")
+            }
+            guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                throw SystemInstallError.ioFailed("swap-dir target must be a regular directory (not symlink/file): \(p)")
+            }
+        }
+        #if canImport(Darwin)
+        if renamex_np(pathA, pathB, UInt32(RENAME_SWAP)) != 0 {
+            let err = errno
+            throw SystemInstallError.ioFailed("renamex_np(RENAME_SWAP) failed for \(pathA) <-> \(pathB): \(String(cString: strerror(err))) (errno=\(err))")
+        }
+        #else
+        throw SystemInstallError.ioFailed("renamex_np(RENAME_SWAP) is only supported on macOS")
+        #endif
+    }
+
+    /// Runtime probe for the BSD SF_RESTRICTED flag on an existing GPUBundle and its Contents/.
+    /// Returns true if either path is missing, unreadable, a symlink, or carries SF_RESTRICTED.
+    public static func bundleSubtreeIsRestricted(at bundlePath: String) -> Bool {
+        let contentsPath = (bundlePath as NSString).appendingPathComponent("Contents")
+        for p in [bundlePath, contentsPath] {
+            var st = stat()
+            guard lstat(p, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+                return true
+            }
+            #if canImport(Darwin)
+            if (st.st_flags & UInt32(SF_RESTRICTED)) != 0 {
+                return true
+            }
+            #else
+            return true
+            #endif
+        }
+        return false
+    }
+
     /// Fails closed before mutating /Library/GPUBundles (SF_RESTRICTED) on live "/" when
     /// SIP Filesystem Protections (CSR_ALLOW_UNRESTRICTED_FS, bit 0x2) are still enabled.
+    /// Creation or deletion of a top-level bundle always requires FS unlock; an in-place
+    /// upgrade of an existing bundle is allowed without FS unlock only when runtime probing
+    /// proves neither the bundle nor its Contents/ directory carries SF_RESTRICTED.
     /// Test sysroots (env.sysRoot.path != "/") are never blocked by host SIP.
     public static func checkGPUBundlesSIPWritable(
         env: HostEnvironment,
@@ -391,6 +435,17 @@ public enum SystemDiskInstaller {
         guard env.sysRoot.path == "/" else { return }
         let protectedTargets = targetPaths.filter { $0 == gpuBundlesDir || $0.hasPrefix("\(gpuBundlesDir)/") }
         guard !protectedTargets.isEmpty else { return }
+        let isDelete = operation.lowercased().contains("uninstall") || operation.lowercased().contains("remove")
+        let needsFSUnlock: Bool = {
+            if isDelete { return true }
+            for path in protectedTargets {
+                if path == gpuBundlesDir || bundleSubtreeIsRestricted(at: path) {
+                    return true
+                }
+            }
+            return false
+        }()
+        guard needsFSUnlock else { return }
         let effectiveSIP = sip ?? env.readSIPStatus()
         guard effectiveSIP.filesystemProtectionsDisabled else {
             let names = protectedTargets.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ")

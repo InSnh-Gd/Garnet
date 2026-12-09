@@ -2234,6 +2234,58 @@ SH
         deploy install --mode bootkc
     check check-bootkc-installed
 
+    # 3b. EFI-only BootKC update succeeds under Full SIP (0x00000000) without touching /Library/GPUBundles.
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        deploy install --mode bootkc --efi-only
+    grep -Fq 'bootkc-efi-only:' "$base/output"
+
+    # 3c. In-place GPUBundle upgrade under Full SIP uses garnetctl install swap-dir when ls -lOd is unrestricted.
+    cat > "$sip_bin/ls-unrestricted" <<'SH'
+#!/usr/bin/env bash
+printf 'drwxr-xr-x  3 root  wheel  - 96 Jan  1 00:00 %s\n' "$2"
+SH
+    cat > "$sip_bin/ls-restricted" <<'SH'
+#!/usr/bin/env bash
+printf 'drwxr-xr-x  3 root  wheel  restricted 96 Jan  1 00:00 %s\n' "$2"
+SH
+    cat > "$sip_bin/garnetctl-swap" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = install ] && [ "$2" = swap-dir ]
+a=$3; b=$4; tmp="${a}.swap-tmp.$$"
+mv "$a" "$tmp"
+mv "$b" "$a"
+mv "$tmp" "$b"
+SH
+    chmod 700 "$sip_bin/ls-unrestricted" "$sip_bin/ls-restricted" "$sip_bin/garnetctl-swap"
+
+    # Restricted runtime flag still blocks Full-SIP upgrade fail-closed.
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_LS_BIN="$sip_bin/ls-restricted" \
+    GARNET_CTL_BIN="$sip_bin/garnetctl-swap" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        expect_failure 'Full SIP protects /Library/GPUBundles (SF_RESTRICTED)' \
+        deploy install --mode bootkc
+
+    # Unrestricted runtime flag allows in-place swap-dir upgrade under Full SIP leaving Contents.new rollback source.
+    printf 'old-marker\n' > "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents/.old-marker"
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_LS_BIN="$sip_bin/ls-unrestricted" \
+    GARNET_CTL_BIN="$sip_bin/garnetctl-swap" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        deploy install --mode bootkc
+    grep -Fq 'inplace-upgrade: swapped' "$base/output"
+    [ -f "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents.new/.old-marker" ]
+    [ ! -e "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents/.old-marker" ]
+    rm -rf "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents.new"
+
     # 4. Full SIP blocks uninstall when /Library/GPUBundles/GarnetMetal.bundle is present.
     before_check
     GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \

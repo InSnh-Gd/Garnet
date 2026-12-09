@@ -11,16 +11,18 @@
 # unrelated extensions are never rewritten. This script never loads a kext.
 set -euo pipefail
 umask 077
-usage() { printf 'Usage: sudo bash install-native.sh [--check] [--mode auxkc|bootkc] [--vm-load-only] [--reset-boot-args] ESP_MOUNT\n'; }
+usage() { printf 'Usage: sudo bash install-native.sh [--check] [--mode auxkc|bootkc] [--efi-only] [--vm-load-only] [--reset-boot-args] ESP_MOUNT\n'; }
 check=0
 profile=native
 install_mode=auxkc
+efi_only=0
 vm_load_only=0
 reset_boot_args=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --help) usage; exit 0;;
         --check) check=1; shift;;
+        --efi-only) efi_only=1; shift;;
         --mode)
             [ "$#" -ge 2 ] || { usage >&2; exit 2; }
             case "$2" in
@@ -34,6 +36,9 @@ while [ "$#" -gt 0 ]; do
         *) break;;
     esac
 done
+if [ "$efi_only" -eq 1 ] && [ "$install_mode" != bootkc ]; then
+    fail '--efi-only requires --mode bootkc'
+fi
 [ "$#" -eq 1 ] || { usage >&2; exit 2; }
 work=$(cd "$(dirname "$0")" && pwd)
 . "$work/deploy-common.sh"
@@ -89,9 +94,94 @@ config="$oc/config.plist"
 [ -f "$config" ] && [ ! -L "$config" ] && [ -f "$oc/OpenCore.efi" ] || fail 'Expected an OpenCore ESP'
 plutil -lint "$config" >/dev/null
 
-# /Library/GPUBundles is SF_RESTRICTED under Full SIP even for root; require Filesystem
-# Protections disabled (0x0002 or 0x0003) on live "/" before staging any temp files or bundles.
-require_gpubundles_sip_writable install/upgrade
+# Runtime probe for SF_RESTRICTED on an existing /Library/GPUBundles/<bundle> and its Contents/.
+# Returns 0 only when both exist as non-symlink directories and ls -lOd shows no restricted flag.
+gpubundle_subtree_unrestricted() {  # $1 bundle_path
+    local b=$1 ls_bin=${GARNET_LS_BIN:-/bin/ls} flags_out
+    [ -d "$b" ] && [ ! -L "$b" ] && [ -d "$b/Contents" ] && [ ! -L "$b/Contents" ] || return 1
+    flags_out=$("$ls_bin" -lOd "$b" "$b/Contents" 2>/dev/null || :)
+    [ -n "$flags_out" ] || return 1
+    case "$flags_out" in
+        *restricted*) return 1;;
+    esac
+    return 0
+}
+
+find_swap_garnetctl() {
+    local cand
+    for cand in \
+        "${GARNET_CTL_BIN:-}" \
+        "$work/garnetctl" \
+        "$support/garnetctl" \
+        "$R/Applications/Garnet.app/Contents/Resources/garnetctl"; do
+        [ -n "$cand" ] && [ -x "$cand" ] && [ ! -L "$cand" ] || continue
+        printf '%s\n' "$cand"
+        return 0
+    done
+    return 1
+}
+
+# Only require SIP Filesystem Protections disabled when creating or deleting a top-level
+# /Library/GPUBundles/<bundle> directory or when runtime probing reports SF_RESTRICTED.
+# EFI-only BootKC updates never touch /Library/GPUBundles and never require FS unlock.
+check_gpubundles_sip_for_plan() {
+    [ "$efi_only" -eq 0 ] || return 0
+    local metal_dst="$R/Library/GPUBundles/$METAL_BUNDLE"
+    local va_dst="$R/Library/GPUBundles/$VADRIVER_BUNDLE"
+    local payload_has_va=0
+    if [ -d "$work/optional/$VADRIVER_BUNDLE" ] || [ -L "$work/optional/$VADRIVER_BUNDLE" ]; then
+        payload_has_va=1
+    fi
+    local swap_ctl=""
+    swap_ctl=$(find_swap_garnetctl 2>/dev/null || :)
+
+    local need_fs_unlock=0
+    if [ ! -d "$metal_dst" ] || [ -L "$metal_dst" ]; then
+        need_fs_unlock=1
+    elif ! gpubundle_subtree_unrestricted "$metal_dst" || [ -z "$swap_ctl" ]; then
+        need_fs_unlock=1
+    fi
+
+    if [ "$payload_has_va" -eq 1 ]; then
+        if [ ! -d "$va_dst" ] || [ -L "$va_dst" ]; then
+            need_fs_unlock=1
+        elif ! gpubundle_subtree_unrestricted "$va_dst" || [ -z "$swap_ctl" ]; then
+            need_fs_unlock=1
+        fi
+    elif [ -e "$va_dst" ] || [ -L "$va_dst" ]; then
+        need_fs_unlock=1
+    fi
+
+    if [ "$need_fs_unlock" -eq 1 ]; then
+        require_gpubundles_sip_writable install/upgrade
+    fi
+}
+
+check_gpubundles_sip_for_plan
+
+install_gpubundle_inplace_or_replace() {  # $1 src_bundle, $2 dst_bundle, $3 exec_rel
+    local src=$1 dst=$2 exec_rel=$3 swap_ctl="" src_sha dst_sha
+    if [ -d "$dst" ] && [ ! -L "$dst" ] && ! sip_fs_protections_disabled && gpubundle_subtree_unrestricted "$dst"; then
+        swap_ctl=$(find_swap_garnetctl) || fail "In-place GPUBundle upgrade requires garnetctl swap-dir helper"
+        [ ! -L "$dst/Contents" ] && [ -d "$dst/Contents" ] || fail "Invalid target Contents directory: $dst/Contents"
+        [ ! -L "$dst/Contents.new" ] || fail "Refusing symlink staging directory: $dst/Contents.new"
+        rm -rf "$dst/Contents.new"
+        cp -R "$src/Contents" "$dst/Contents.new"
+        chown -R root:wheel "$dst/Contents.new"
+        chmod -R u=rwX,go=rX "$dst/Contents.new"
+        codesign --verify --deep --strict "$src" || fail "Source bundle signature check failed before swap: $src"
+        if [ -f "$src/Contents/$exec_rel" ]; then
+            src_sha=$(shasum -a 256 "$src/Contents/$exec_rel" | awk '{print $1}')
+            dst_sha=$(shasum -a 256 "$dst/Contents.new/$exec_rel" | awk '{print $1}')
+            [ "$src_sha" = "$dst_sha" ] || fail "Staged Contents.new SHA-256 mismatch for $exec_rel"
+        fi
+        "$swap_ctl" install swap-dir "$dst/Contents" "$dst/Contents.new" \
+            || fail "Atomic directory swap failed for $dst/Contents <-> $dst/Contents.new"
+        note "inplace-upgrade: swapped $dst/Contents via garnetctl install swap-dir (rollback source in $dst/Contents.new)"
+        return 0
+    fi
+    install_item "$src" "$dst"
+}
 
 if [ "$check" -eq 1 ]; then
     stage=$(mktemp -d "${TMPDIR:-/tmp}/rdna4-install-check.XXXXXXXX")
@@ -808,8 +898,10 @@ is_garnet_vulkan_symlink() {  # path
 }
 
 if [ "$check" -eq 1 ]; then
+    check_gpubundles_sip_for_plan
     printf 'PREFLIGHT PASS profile=%s ESP=%s\n' "$profile" "$esp"
     printf 'INSTALL_MODE=%s\n' "$install_mode"
+    [ "$efi_only" -eq 0 ] || printf 'EFI_ONLY=1\n'
     printf 'MANIFEST=%s\n' "$manifest"
     printf 'GARNET_BUNDLE_ID=%s VERSION=%s EXE_SHA256=%s\n' \
         "$MF_GARNET_BUNDLE_ID" "$MF_GARNET_VERSION" "$MF_GARNET_EXECUTABLE_SHA256"
@@ -1093,8 +1185,26 @@ rollback() {
     rm -rf "$stage"
     exit "$result"
 }
+check_gpubundles_sip_for_plan
 committed=0
 trap rollback EXIT
+
+if [ "$efi_only" -eq 1 ]; then
+    ensure_dir "$oc/Kexts"
+    install_item "$bootkc_garnet_src" "$oc/Kexts/$GARNET_BUNDLE"
+    install_item "$bootkc_accel_src" "$oc/Kexts/$ACCEL_BUNDLE"
+    if [ "$bootkc_use_anchor" -eq 1 ]; then
+        [ -z "$bootkc_stage_amfi_src" ] || install_item "$bootkc_stage_amfi_src" "$oc/Kexts/AMFIAnchor.kext"
+        [ -z "$bootkc_stage_inj_src" ] || install_item "$bootkc_stage_inj_src" "$oc/Kexts/GarnetAnchorInjector.kext"
+    fi
+    cp "$next" "$oc/config-native-next.plist"
+    mv "$oc/config-native-next.plist" "$config"
+    validate_bootkc_kernel_config "$config" "$bootkc_use_anchor"
+    committed=1
+    trap cleanup_stage EXIT
+    note "bootkc-efi-only: updated verified $GARNET_BUNDLE and $ACCEL_BUNDLE in EFI/OC/Kexts/ (Data volume and /Library/GPUBundles untouched)"
+    exit 0
+fi
 
 ensure_dir "$support"
 ensure_dir "$GARNET_LOGS_DIR"
@@ -1133,14 +1243,14 @@ if [ "$bootkc_use_anchor" -eq 1 ]; then
     [ -z "$bootkc_stage_amfi_src" ] || install_item "$bootkc_stage_amfi_src" "$oc/Kexts/AMFIAnchor.kext"
     [ -z "$bootkc_stage_inj_src" ] || install_item "$bootkc_stage_inj_src" "$oc/Kexts/GarnetAnchorInjector.kext"
 fi
-install_item "$extracted/$METAL_BUNDLE" "$R/Library/GPUBundles/$METAL_BUNDLE"
-chmod 755 "$R/Library/GPUBundles"
+install_gpubundle_inplace_or_replace "$extracted/$METAL_BUNDLE" "$R/Library/GPUBundles/$METAL_BUNDLE" "MacOS/GarnetMetal"
+chmod 755 "$R/Library/GPUBundles" 2>/dev/null || :
 if [ "$has_vadriver" -eq 1 ]; then
     va_dst="$R/Library/GPUBundles/$VADRIVER_BUNDLE"
-    install_item "$vadriver_src" "$va_dst"
+    install_gpubundle_inplace_or_replace "$vadriver_src" "$va_dst" "MacOS/$VADRIVER_EXECUTABLE"
     # Enforce root:wheel and non-group/world-writable 0755/0644 modes for kernel MACF allowlist checks.
-    chmod -R u=rwX,go=rX "$va_dst"
-    chmod 755 "$va_dst" "$va_dst/Contents" "$va_dst/Contents/MacOS" "$va_dst/Contents/MacOS/$VADRIVER_EXECUTABLE"
+    chmod -R u=rwX,go=rX "$va_dst/Contents"
+    chmod 755 "$va_dst/Contents" "$va_dst/Contents/MacOS" "$va_dst/Contents/MacOS/$VADRIVER_EXECUTABLE"
     [ ! -d "$va_dst/Contents/Resources" ] || chmod 755 "$va_dst/Contents/Resources"
     chmod 644 "$va_dst/Contents/Info.plist"
 elif [ -e "$R/Library/GPUBundles/$VADRIVER_BUNDLE" ]; then

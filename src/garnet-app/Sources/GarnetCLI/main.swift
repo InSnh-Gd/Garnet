@@ -502,6 +502,18 @@ struct GarnetCLI {
     }
 
     private static func cmdInstall(_ args: [String]) throws -> Int32 {
+        if args.first == "swap-dir" {
+            let swapArgs = Array(args.dropFirst())
+            guard swapArgs.count == 2 else {
+                throw NSError(
+                    domain: "garnetctl",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Usage: garnetctl install swap-dir <dirA> <dirB>"]
+                )
+            }
+            try SystemDiskInstaller.swapDirectories(at: swapArgs[0], with: swapArgs[1])
+            return 0
+        }
         let parsed = try parse(
             args,
             valueFlags: ["--payload", "--sysroot", "--mode"],
