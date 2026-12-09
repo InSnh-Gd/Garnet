@@ -616,6 +616,35 @@ void dcn41_dmub_build_transmitter_control(struct dcn41_dmub_cmd *cmd,
     cmd->payload[13] = skip_ssc ? 1u : 0u;
 }
 
+void dcn41_dmub_build_transmitter_control_uhbr(struct dcn41_dmub_cmd *cmd,
+                                              uint8_t phyid, uint8_t action,
+                                              uint8_t mode_laneset, uint8_t lanenum,
+                                              uint32_t symclk_10khz, uint8_t hpdsel,
+                                              uint8_t connobj_id, uint8_t hpo_instance,
+                                              uint8_t txffe_lane_sel, bool skip_ssc)
+{
+    if (cmd == NULL) {
+        return;
+    }
+    dcn41_dmub_cmd_zero(cmd);
+
+    cmd->header = dcn41_dmub_header(DCN41_DMUB_CMD_VBIOS,
+                                    DCN41_DMUB_VBIOS_DIG1_TRANSMITTER_CONTROL,
+                                    (uint8_t)sizeof(struct dcn41_dmub_transmitter_control_v1_7),
+                                    false);
+    cmd->payload[0]  = phyid;
+    cmd->payload[1]  = action;
+    cmd->payload[2]  = mode_laneset;
+    cmd->payload[3]  = lanenum;
+    dmub_le32_store(&cmd->payload[4], symclk_10khz);
+    cmd->payload[8]  = hpdsel;
+    cmd->payload[9]  = 0u;
+    cmd->payload[10] = connobj_id;
+    cmd->payload[11] = hpo_instance;
+    cmd->payload[12] = txffe_lane_sel;
+    cmd->payload[13] = skip_ssc ? 1u : 0u;
+}
+
 void dcn41_dmub_build_set_pixel_clock(struct dcn41_dmub_cmd *cmd,
                                       uint32_t pclk_100hz, uint8_t pll_id,
                                       uint8_t enc_obj, uint8_t enc_mode,

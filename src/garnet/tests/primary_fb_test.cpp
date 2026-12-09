@@ -1891,6 +1891,60 @@ int main() {
 		expect(!rdna4fbprimary::depth_supported_on_link(2, 10u), "out-of-range depth rejected");
 	}
 
+	// 10. DisplayID 2.0 Type X high-refresh mode catalog + UHBR TimingRange bandwidth reporting.
+	{
+		// Build a 2-block EDID with 4K@60 base DTD + DisplayID 2.0 Type X (0x2A) 4K@240Hz RB2.
+		uint8_t edid[256] {};
+		edid[0] = 0x00; edid[1] = 0xFF; edid[2] = 0xFF; edid[3] = 0xFF;
+		edid[4] = 0xFF; edid[5] = 0xFF; edid[6] = 0xFF; edid[7] = 0x00;
+		edid[18] = 1; edid[19] = 4; edid[20] = 0xA5; // digital 10bpc DP
+		edid[126] = 1;
+		// Base DTD 0: 3840x2160@60 CVT-RB2 (533.25 MHz)
+		uint8_t *d = edid + 54;
+		d[0] = static_cast<uint8_t>(53325u & 0xFFu); d[1] = static_cast<uint8_t>(53325u >> 8);
+		d[2] = static_cast<uint8_t>(3840u & 0xFFu); d[3] = static_cast<uint8_t>(160u & 0xFFu);
+		d[4] = static_cast<uint8_t>(((3840u >> 8) << 4) | (160u >> 8));
+		d[5] = static_cast<uint8_t>(2160u & 0xFFu); d[6] = static_cast<uint8_t>(62u & 0xFFu);
+		d[7] = static_cast<uint8_t>(((2160u >> 8) << 4) | (62u >> 8));
+		d[8] = 48u; d[9] = 32u; d[10] = static_cast<uint8_t>((3u << 4) | 5u);
+		d[11] = 0u; d[17] = 0x1Au;
+		uint32_t s0 = 0u; for (size_t i = 0u; i < 127u; ++i) s0 += edid[i];
+		edid[127] = static_cast<uint8_t>((256u - (s0 & 0xFFu)) & 0xFFu);
+
+		uint8_t *did = edid + 128;
+		did[0] = 0x70; did[1] = 0x20; did[2] = 9u; did[3] = 0x03; did[4] = 0x00;
+		did[5] = 0x2A; did[6] = 0x00; did[7] = 6u; // Type X rev=0 (6B)
+		did[8] = 0x01; // RB2
+		did[9] = static_cast<uint8_t>((3840u - 1u) & 0xFFu); did[10] = static_cast<uint8_t>((3840u - 1u) >> 8);
+		did[11] = static_cast<uint8_t>((2160u - 1u) & 0xFFu); did[12] = static_cast<uint8_t>((2160u - 1u) >> 8);
+		did[13] = 240u - 1u;
+		uint32_t ds = 0u; for (size_t i = 1u; i < 14u; ++i) ds += did[i];
+		did[14] = static_cast<uint8_t>((256u - (ds & 0xFFu)) & 0xFFu);
+		uint32_t s1 = 0u; for (size_t i = 0u; i < 127u; ++i) s1 += did[i];
+		did[127] = static_cast<uint8_t>((256u - (s1 & 0xFFu)) & 0xFFu);
+
+		// UHBR20 4-lane payload is ~77.37 Gbps (~2.58 GHz @ 10bpc uncompressed); TimingRange admits 4K@240Hz!
+		const uint64_t uhbr20PayloadBps = rdna4aux::payloadKbps128b132b(rdna4aux::kDpLinkRateUhbr20, 4u) * 1000ULL;
+		expect(uhbr20PayloadBps > 70000000000ULL && uhbr20PayloadBps < 80000000000ULL,
+		       "UHBR20 4-lane effective 128b/132b payload is ~77.37 Gbps");
+
+		rdna4edidmodes::ModeList ml {};
+		(void)rdna4edidmodes::build(edid, sizeof(edid), 3840u, 2160u, 15360u, ml,
+		                            2500000000ULL, /*sameSizeOnly=*/true, /*synthesizeRefreshSteps=*/true);
+		bool has240 = false;
+		for (size_t i = 0u; i < ml.count; ++i) {
+			if ((ml.modes[i].timing.refreshMilliHz() + 500u) / 1000u == 240u) has240 = true;
+		}
+		expect(has240, "DisplayID 2.0 Type X 4K@240Hz admitted into primary FB mode catalog under UHBR20 clock cap");
+
+		rdna4edidmodes::CtaColorCaps ctaHdr { true, 0x05u, 0x01u, 0x60u, 0x60u, 0x04u };
+		const TimingRangeCaps trUhbr20 = buildTimingRangeCaps(10u, 10u, ctaHdr, 2500000000ULL, uhbr20PayloadBps);
+		expect(trUhbr20.maxPixelClockHz == 2500000000ULL &&
+		       trUhbr20.supportedBitsPerColorComponent == (0x0002u | 0x0004u) &&
+		       trUhbr20.supportedDynamicRangeModes == (0x0001u | 0x0002u),
+		       "UHBR20 TimingRange exposes 2.5 GHz pixel clock and 10bpc HDR10");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

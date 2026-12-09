@@ -31,6 +31,7 @@ constexpr uint32_t kDigModeHdmiFrl           = 6u;
 constexpr uint32_t kOtgOutMuxShift           = 20u;
 constexpr uint32_t kOtgOutMuxMask            = 3u << kOtgOutMuxShift;
 constexpr uint32_t kOtgOutMuxDio             = 0u;
+constexpr uint32_t kOtgOutMuxHpoDp           = 2u;
 constexpr uint8_t  kConnObjIdDp              = 0x13u;   // CONNECTOR_ID_DISPLAY_PORT
 constexpr uint8_t  kConnObjIdHdmiA           = 0x0Cu;   // CONNECTOR_ID_HDMI_TYPE_A
 constexpr uint8_t  kAtomCombophyPll0         = 0x14u;   // ATOM_COMBOPHY_PLL0..3 = 0x14..0x17
@@ -85,7 +86,9 @@ inline OutputKind classify_output(const rdna4aux::ActiveOutput &out,
 	                            ? ((otgControlReg & kOtgOutMuxMask) >> kOtgOutMuxShift)
 	                            : 0u;
 	if (out.isDp) {
-		if (outMux != kOtgOutMuxDio || !out.auxValid) return OutputKind::Unknown;
+		if ((outMux != kOtgOutMuxDio && outMux != kOtgOutMuxHpoDp) || !out.auxValid) {
+			return OutputKind::Unknown;
+		}
 		return OutputKind::Dp;
 	}
 	if (outMux != kOtgOutMuxDio || out.digMode == kDigModeHdmiFrl) {
@@ -184,27 +187,34 @@ inline bool build_phy_control_cmd(DmubCmd *cmd, const rdna4aux::ActiveOutput &ou
 	const uint8_t hpdSel = static_cast<uint8_t>(out.hpd + 1u);
 
 	if (out.isDp) {
+		const bool isUhbr = rdna4aux::isUhbrRateCode(rateCode) || (out.isHpo && action == 2u);
 		const uint32_t symClkKhz = rdna4aux::linkCodeToRateKbps(rateCode) / 10u;
 		uint8_t atomAction = kAtomXmitEnable;
-		uint8_t modeLaneSet = 0u;
+		uint8_t modeLaneSet = isUhbr ? static_cast<uint8_t>(kDigModeDpMst) : 0u;
 		uint8_t laneCount = lanes;
 		uint32_t pclkKhz = symClkKhz;
 		uint8_t digFeSel = 0u;
+		uint8_t hpoInstance = 0u;
 		const uint8_t connObjId = kConnObjIdDp;
+		if (isUhbr) {
+			hpoInstance = static_cast<uint8_t>(out.isHpo ? (out.hpoLinkEnc & 3u) : (preEmph & 3u));
+		}
 		if (action == 1u) {
-			digFeSel = static_cast<uint8_t>(1u << out.dig);
+			digFeSel = isUhbr ? 0u : static_cast<uint8_t>(1u << out.dig);
 		} else if (action == 2u) {
 			atomAction = kAtomXmitDisable;
 			laneCount = 0u;
 			pclkKhz = 0u;
 		} else if (action == 3u) {
 			atomAction = kAtomXmitSetDrive;
-			modeLaneSet = static_cast<uint8_t>((swing & 3u) | ((preEmph & 3u) << 3));
+			modeLaneSet = isUhbr
+			                  ? static_cast<uint8_t>(swing & 0x0fu) // TX FFE preset 0..15
+			                  : static_cast<uint8_t>((swing & 3u) | ((preEmph & 3u) << 3));
 		} else {
 			return false;
 		}
 		build_dmub_transmitter_control(cmd, phyId, atomAction, modeLaneSet, laneCount,
-		                               pclkKhz, hpdSel, digFeSel, connObjId, 0u);
+		                               pclkKhz, hpdSel, digFeSel, connObjId, hpoInstance);
 		return true;
 	}
 
@@ -231,6 +241,7 @@ struct DpSavedState {
 	uint8_t linkRate { 0u };
 	uint8_t laneCount { 0u };
 	bool fecEnabled { false };
+	bool isHpo { false };
 };
 
 struct HdmiSavedState {
@@ -297,35 +308,42 @@ inline OffResult dpStreamOff(const rdna4modeset::Hw &hw, const rdna4aux::ActiveO
 				if (rdna4aux::linkCodeToRateKbps(linkCfg[0]) > 0u && lanes >= 1u && lanes <= 4u) {
 					saved->linkRate = linkCfg[0];
 					saved->laneCount = lanes;
+					saved->isHpo = out.isHpo || rdna4aux::isUhbrRateCode(linkCfg[0]);
 					const uint32_t dphy = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0DphyCntl + be);
-					saved->fecEnabled = (dphy != 0xffffffffu) && ((dphy & (1u << 4)) != 0u);
+					saved->fecEnabled = !saved->isHpo && (dphy != 0xffffffffu) && ((dphy & (1u << 4)) != 0u);
 					saved->valid = true;
 				}
 			}
 		}
 	}
 
-	// 1. Blank DP video stream and wait for DP_VID_STREAM_STATUS (bit 16) == 0.
-	uint32_t v = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
-	if (v != 0xffffffffu) {
-		v = (v & ~(1u | (3u << 8))) | (2u << 8); // ENABLE=0, DIS_DEFER=2
-		if (hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db, v)) {
-			for (uint32_t i = 0u; i < kStreamIdlePolls; ++i) {
-				const uint32_t r = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
-				if (r != 0xffffffffu && (r & (1u << 16)) == 0u) {
-					res.streamBlanked = true;
-					break;
+	// 1. Blank DP video stream (HPO DP_SYM32_ENC or DIO DP_VID_STREAM_CNTL).
+	if (out.isHpo && out.hpoStreamEnc < 4u) {
+		const rdna4uhbr::HpoHw hpoHw = rdna4modeset::makeHpoHw(hw);
+		res.streamBlanked = rdna4uhbr::blankHpoStream(hpoHw, out.hpoStreamEnc);
+		if (res.streamBlanked) hw.delayUs(hw.cookie, kBlankSettleUs);
+	} else {
+		uint32_t v = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
+		if (v != 0xffffffffu) {
+			v = (v & ~(1u | (3u << 8))) | (2u << 8); // ENABLE=0, DIS_DEFER=2
+			if (hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db, v)) {
+				for (uint32_t i = 0u; i < kStreamIdlePolls; ++i) {
+					const uint32_t r = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
+					if (r != 0xffffffffu && (r & (1u << 16)) == 0u) {
+						res.streamBlanked = true;
+						break;
+					}
+					hw.delayUs(hw.cookie, 10u);
 				}
-				hw.delayUs(hw.cookie, 10u);
 			}
 		}
-	}
-	if (res.streamBlanked) {
-		const uint32_t sf = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0SteerFifo + db);
-		if (sf != 0xffffffffu) {
-			(void)hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0SteerFifo + db, sf | 2u);
+		if (res.streamBlanked) {
+			const uint32_t sf = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0SteerFifo + db);
+			if (sf != 0xffffffffu) {
+				(void)hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0SteerFifo + db, sf | 2u);
+			}
+			hw.delayUs(hw.cookie, kBlankSettleUs);
 		}
-		hw.delayUs(hw.cookie, kBlankSettleUs);
 	}
 
 	// 2. Notify sink to enter D3 sleep (DPCD 0x00600 = 0x02) BEFORE dropping PHY link.
@@ -337,19 +355,25 @@ inline OffResult dpStreamOff(const rdna4modeset::Hw &hw, const rdna4aux::ActiveO
 
 	// 3. Disable PHY transmitter via DMUB DIG1_TRANSMITTER_CONTROL (action=2 -> DISABLE).
 	if (hw.phyControl) {
-		res.phyDisabled = hw.phyControl(hw.cookie, 2u, 0u, 0u, 0u, 0u);
+		res.phyDisabled = hw.phyControl(hw.cookie, 2u, 0u, 0u, 0u,
+		                                out.isHpo ? static_cast<uint8_t>(out.hpoLinkEnc & 3u) : 0u);
 	} else if (hw.dmubSubmit) {
 		DmubCmd cmd {};
 		if (build_phy_control_cmd(&cmd, out, 2u, 0u, 0u, 0u, 0u, 0u)) {
 			res.phyDisabled = hw.dmubSubmit(hw.cookie, cmd.dw);
 		}
 	}
-	(void)hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0TrainPatSel + be, 0u);
-	const uint32_t lc = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0LinkCntl + be);
-	if (lc != 0xffffffffu) {
-		(void)hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0LinkCntl + be, lc & ~(1u << 4));
+	if (out.isHpo && out.hpoLinkEnc < 4u) {
+		const rdna4uhbr::HpoHw hpoHw = rdna4modeset::makeHpoHw(hw);
+		(void)rdna4uhbr::disableHpoLink(hpoHw, out.hpoLinkEnc);
+	} else {
+		(void)hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0TrainPatSel + be, 0u);
+		const uint32_t lc = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0LinkCntl + be);
+		if (lc != 0xffffffffu) {
+			(void)hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0LinkCntl + be, lc & ~(1u << 4));
+		}
+		(void)hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0DphyIntCtrl + be, 0u);
 	}
-	(void)hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0DphyIntCtrl + be, 0u);
 	return res;
 }
 
@@ -423,6 +447,23 @@ inline DpWakeResult dpStreamWake(const rdna4modeset::Hw &hw,
 	const uint8_t lanes = (saved.valid && saved.laneCount >= 1u && saved.laneCount <= 4u)
 	                          ? saved.laneCount
 	                          : dpcd.maxLaneCount;
+	const bool wakeHpo = (out.isHpo || saved.isHpo) && rdna4aux::isUhbrRateCode(rate) &&
+	                     rdna4aux::dpcdSupportsUhbrRate(dpcd, rate) &&
+	                     out.hpoStreamEnc < 4u && out.hpoLinkEnc < 4u;
+	if (wakeHpo) {
+		const rdna4uhbr::HpoHw hpoHw = rdna4modeset::makeHpoHw(hw);
+		const rdna4uhbr::TrainResult tr =
+		    rdna4uhbr::trainUhbrLink(hpoHw, out, dpcd, rate, lanes, out.hpoStreamEnc, out.hpoLinkEnc);
+		if (tr.status != rdna4uhbr::kTrainOk) return res;
+		res.linkTrained = true;
+		res.streamUnblanked = rdna4uhbr::enableHpoStream(hpoHw, out.hpoStreamEnc, out.hpoLinkEnc) &&
+		                      rdna4uhbr::unblankHpoStream(hpoHw, out.hpoStreamEnc, out.otg);
+		if (!res.streamUnblanked) return res;
+		res.underflowFree = detail::verify_optc_no_underflow(hw, out.otg);
+		res.ok = res.linkTrained && res.streamUnblanked && res.underflowFree;
+		return res;
+	}
+
 	const bool fec = saved.valid ? saved.fecEnabled : false;
 	if (!rdna4modeset::trainDpLink(hw, out, dpcd, rate, lanes, fec)) {
 		return res;

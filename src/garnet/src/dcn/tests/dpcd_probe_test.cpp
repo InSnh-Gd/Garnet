@@ -101,10 +101,45 @@ static void decoding() {
     m.config[8] = 2;
     for (unsigned i = 0; i < 3; ++i) {
         m.config[0] = uhbr[i];
+        // Legacy 8b/10b status (0x77/0x77/0x01) lacks 128b/132b EQ+CDS align (0x0C) -> EQ fails cleanly.
+        m.status[0] = 0x77; m.status[1] = 0x77; m.status[2] = 0x01;
         s = rdna4dp::decodeDpcd(m.config, 9, m.status, 6);
-        expect(s.configuredRateKbps == uhbrRates[i] && s.status == rdna4dp::SinkStatus::unsupported && s.channelEq == 0,
-               "UHBR config decodes without claiming legacy training proof");
+        expect(s.configuredRateKbps == uhbrRates[i] && s.configuredCoding == 132u &&
+               s.status == rdna4dp::SinkStatus::observed && s.channelEq == 1u,
+               "UHBR with legacy-only status fails 128b/132b EQ+CDS check");
+
+        // Proper 128b/132b trained status: per-lane EQ(0x02)|SYM_LOCK(0x04)=0x06, align EQ(0x04)|CDS(0x08)=0x0C.
+        m.status[0] = 0x66; m.status[1] = 0x66; m.status[2] = 0x0C;
+        s = rdna4dp::decodeDpcd(m.config, 9, m.status, 6);
+        expect(s.configuredRateKbps == uhbrRates[i] && s.configuredCoding == 132u &&
+               s.status == rdna4dp::SinkStatus::observed && s.clockRecovery == 2u && s.channelEq == 2u,
+               "UHBR with valid 128b/132b EQ+CDS status decodes as observed and trained");
+
+        // LT_FAILED (bit 4 = 0x10) must fail EQ even when align bits are set.
+        m.status[2] = 0x1C;
+        s = rdna4dp::decodeDpcd(m.config, 9, m.status, 6);
+        expect(s.status == rdna4dp::SinkStatus::observed && s.channelEq == 1u,
+               "UHBR LT_FAILED (0x10) fails channelEq");
+
+        // EQ align without CDS align (0x04) must fail channelEq.
+        m.status[2] = 0x04;
+        s = rdna4dp::decodeDpcd(m.config, 9, m.status, 6);
+        expect(s.status == rdna4dp::SinkStatus::observed && s.clockRecovery == 2u && s.channelEq == 1u,
+               "UHBR EQ align without CDS align fails channelEq");
+
+        // Missing SYMBOL_LOCKED on an active lane fails channelEq.
+        m.status[0] = 0x62; m.status[2] = 0x0C;
+        s = rdna4dp::decodeDpcd(m.config, 9, m.status, 6);
+        expect(s.status == rdna4dp::SinkStatus::observed && s.channelEq == 1u,
+               "UHBR missing SYMBOL_LOCKED on active lane fails channelEq");
+
+        // Reserved bit 5 (0x20) in 0x0204 must be rejected as invalidData.
+        m.status[0] = 0x66; m.status[2] = 0x2C;
+        s = rdna4dp::decodeDpcd(m.config, 9, m.status, 6);
+        expect(s.status == rdna4dp::SinkStatus::invalidData,
+               "UHBR reserved bits in DP_LANE_ALIGN_STATUS_UPDATED rejected");
     }
+    m.status[0] = 0x77; m.status[1] = 0x77; m.status[2] = 0x01;
     m.config[8] = 1;
     for (auto rate : {0u, 1u, 255u}) {
         m.config[0] = rate;

@@ -617,6 +617,67 @@ int main() {
 		       "secondary DPMS refuses active primary OTG1");
 	}
 
+	// ---- DP 2.0/2.1 UHBR HPO DP (OTG_OUT_MUX=2) classification & DMUB PHY command builder ----
+	{
+		rdna4aux::ActiveOutput hpoOut {};
+		hpoOut.found = true; hpoOut.isDp = true; hpoOut.isHpo = true;
+		hpoOut.outMux = kOtgOutMuxHpoDp; hpoOut.otg = 0u;
+		hpoOut.hpoStreamEnc = 0u; hpoOut.hpoLinkEnc = 1u;
+		hpoOut.dig = 0u; hpoOut.link = 1u; hpoOut.digMode = 5u;
+		hpoOut.hpd = 1u; hpoOut.aux = 1u; hpoOut.auxValid = true;
+		const uint32_t otgCtrlHpo = (kOtgOutMuxHpoDp << kOtgOutMuxShift) | 1u;
+		expect(classify_output(hpoOut, otgCtrlHpo, 1408000u) == OutputKind::Dp &&
+		       can_hw_dpms(hpoOut, otgCtrlHpo, 1408000u),
+		       "HPO DP (OTG_OUT_MUX=2, isDp=true) is classified as DP and admitted for HW DPMS");
+
+		// UHBR10 / UHBR13.5 / UHBR20 DMUB transmitter control: digmode=5, 0-based hpoInstance, symclk=100k/135k/200k.
+		const uint8_t uhbrCodes[3] = {
+			rdna4aux::kDpLinkRateUhbr10,
+			rdna4aux::kDpLinkRateUhbr13_5,
+			rdna4aux::kDpLinkRateUhbr20,
+		};
+		const uint32_t wantSym[3] = { 100000u, 135000u, 200000u };
+		for (uint32_t i = 0u; i < 3u; ++i) {
+			DmubCmd en {};
+			expect(build_phy_control_cmd(&en, hpoOut, 1u, uhbrCodes[i], 4u, 0u, 0u),
+			       "UHBR DMUB PHY enable command builds cleanly");
+			expect((en.dw[1] & 0xFFu) == 1u && ((en.dw[1] >> 8) & 0xFFu) == 1u &&
+			       ((en.dw[1] >> 16) & 0xFFu) == 5u && ((en.dw[1] >> 24) & 0xFFu) == 4u &&
+			       en.dw[2] == wantSym[i] &&
+			       ((en.dw[3] >> 16) & 0xFFu) == kConnObjIdDp &&
+			       ((en.dw[3] >> 24) & 0xFFu) == 1u, // 0-based hpoLinkEnc=1
+			       "UHBR DMUB PHY enable encodes phy=1, mode=5, lanes=4, exact symclk, 0-based hpoInstance");
+		}
+		// TX FFE preset (action=3): preset in swing[3:0] (0..15) packed into mode_laneset.
+		DmubCmd ffe {};
+		expect(build_phy_control_cmd(&ffe, hpoOut, 3u, rdna4aux::kDpLinkRateUhbr20, 4u, 9u, 0u),
+		       "UHBR TX FFE drive command builds cleanly");
+		expect(((ffe.dw[1] >> 8) & 0xFFu) == 0x0Bu && ((ffe.dw[1] >> 16) & 0xFFu) == 9u &&
+		       ((ffe.dw[3] >> 24) & 0xFFu) == 1u,
+		       "UHBR TX FFE action=3 packs preset=9 and 0-based hpoInstance=1");
+
+		// HPO DP stream off blanks DP_SYM32_ENC_VID_STREAM_CONTROL and disables PHY cleanly.
+		MockDpms mock;
+		mock.initLiveDp(0u, 0u, 1u);
+		const uint32_t seOff = hpoOut.hpoStreamEnc * rdna4uhbr::kSeg2HpoStride;
+		const uint32_t leOff = hpoOut.hpoLinkEnc * rdna4uhbr::kSeg2HpoStride;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Otg0Control] = otgCtrlHpo;
+		mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0VidStream + seOff] = 0x00010001u;
+		mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0Control + seOff] = 0x00000001u;
+		mock.regs[kSeg2 + rdna4uhbr::kSeg2DpDphySym320Control + leOff] = 0x00000007u;
+		mock.dpcd[0x0100u] = rdna4aux::kDpLinkRateUhbr20;
+		mock.dpcd[0x0101u] = 0x84u;
+		DpSavedState saved {};
+		const OffResult off = dpStreamOff(mock.makeHw(), hpoOut, &saved);
+		expect(off.streamBlanked && off.phyDisabled && off.sinkD3Written &&
+		       saved.valid && saved.linkRate == rdna4aux::kDpLinkRateUhbr20 && saved.laneCount == 4u,
+		       "HPO DP dpStreamOff blanks DP_SYM32_ENC stream, disables PHY, and writes D3");
+		expect((mock.regs[kSeg2 + rdna4uhbr::kSeg2DpSym32Enc0VidStream + seOff] & 1u) == 0u,
+		       "HPO DP_SYM32_ENC_VID_STREAM_CONTROL enable cleared on dpStreamOff");
+		expect(mock.deniedWrites == 0u && mock.hazardReads == 0u,
+		       "HPO DP dpStreamOff stays strictly within DCN41 allowlist");
+	}
+
 	std::printf("dcn41_dpms_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }

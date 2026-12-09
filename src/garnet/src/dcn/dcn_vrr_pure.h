@@ -526,7 +526,31 @@ inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
 
 	// 1. Upload VRR packets via VPG SRAM wake + conflict-checked write FIRST,
 	// before modifying DPCD or any OTG timing registers.
-	if (out.isDp) {
+	const rdna4uhbr::HpoHw hpoHw = rdna4modeset::makeHpoHw(hw);
+	if (out.isDp && out.isHpo) {
+		if (out.hpoStreamEnc >= kMaxDigInstances) return res;
+		if ((sendDpFreeSync || sendDpAsSdp) && !rdna4uhbr::wakeHpoVpgSram(hpoHw, out.hpoStreamEnc)) {
+			return res;
+		}
+		if (sendDpFreeSync) {
+			uint8_t fsPkt[36] {};
+			packFreeSyncSpdSdp(bounds, /*supported=*/true, /*enabled=*/true, /*active=*/true, fsPkt);
+			if (!rdna4uhbr::uploadHpoVpgGenericPacket(hpoHw, out.hpoStreamEnc, kVpgSlotDpFreeSyncSpd,
+			                                          fsPkt, fsPkt + 4u, true)) {
+				return res;
+			}
+			res.sdpUploaded = true;
+		}
+		if (sendDpAsSdp) {
+			uint8_t asPkt[36] {};
+			packDpAdaptiveSyncSdp(bounds, /*enabled=*/true, asPkt);
+			if (!rdna4uhbr::uploadHpoVpgGenericPacket(hpoHw, out.hpoStreamEnc, kVpgSlotDpAdaptiveSync,
+			                                          asPkt, asPkt + 4u, true)) {
+				return res;
+			}
+			res.sdpUploaded = true;
+		}
+	} else if (out.isDp) {
 		if (sendDpFreeSync) {
 			uint8_t fsPkt[36] {};
 			packFreeSyncSpdSdp(bounds, /*supported=*/true, /*enabled=*/true, /*active=*/true, fsPkt);
@@ -627,8 +651,21 @@ inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
 		return res;
 	}
 
-	// 5. Enable VRR packet transmission in DP_SEC_CNTL (GSP2/GSP5) or HDMI CONTROL3/CONTROL0.
-	if (out.isDp) {
+	// 5. Enable VRR packet transmission in DP_SEC_CNTL (DIO), DP_SYM32_ENC GSP2/5 (HPO), or HDMI CONTROL3/CONTROL0.
+	if (out.isDp && out.isHpo) {
+		if (sendDpFreeSync && !rdna4uhbr::configureHpoGsp(hpoHw, out.hpoStreamEnc, kVpgSlotDpFreeSyncSpd, true)) {
+			rollbackAll(/*lockAlreadyHeld=*/false);
+			return res;
+		}
+		if (sendDpAsSdp && !rdna4uhbr::configureHpoGsp(hpoHw, out.hpoStreamEnc, kVpgSlotDpAdaptiveSync,
+		                                               true, 0u, kDpSecGsp5LineNum, true)) {
+			if (sendDpFreeSync) {
+				(void)rdna4uhbr::configureHpoGsp(hpoHw, out.hpoStreamEnc, kVpgSlotDpFreeSyncSpd, false);
+			}
+			rollbackAll(/*lockAlreadyHeld=*/false);
+			return res;
+		}
+	} else if (out.isDp) {
 		uint32_t sec1Prev = 0u;
 		uint32_t sec5Prev = 0u;
 		bool wroteSec1 = false;
@@ -735,7 +772,16 @@ inline bool disableVrrHardware(const rdna4modeset::Hw &hw,
 	}
 
 	// 2. Disable VRR packet transmission without touching DP_SEC_STREAM_ENABLE / HDR / Audio / DSC.
-	if (out.isDp) {
+	if (out.isDp && out.isHpo) {
+		if (out.hpoStreamEnc < kMaxDigInstances) {
+			const rdna4uhbr::HpoHw hpoHw = rdna4modeset::makeHpoHw(hw);
+			ok = rdna4uhbr::configureHpoGsp(hpoHw, out.hpoStreamEnc, kVpgSlotDpFreeSyncSpd, false) && ok;
+			ok = rdna4uhbr::configureHpoGsp(hpoHw, out.hpoStreamEnc, kVpgSlotDpAdaptiveSync, false) && ok;
+		}
+		if (out.auxValid && hw.auxIo.read && hw.auxIo.write) {
+			ok = setDpcdIgnoreMsaTimingParam(hw, out, /*enable=*/false) && ok;
+		}
+	} else if (out.isDp) {
 		const uint32_t secPrev = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db);
 		if (secPrev != 0xffffffffu) {
 			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db, secPrev & ~kDpSecVrrBitsMask) && ok;

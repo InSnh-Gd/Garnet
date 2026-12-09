@@ -10,6 +10,7 @@
 
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 
 #include "amd/amdgpu_asic.h"
@@ -24,6 +25,7 @@
 #include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
 #include "dcn/dcn41_modeset.h"
+#include "dcn/dcn41_uhbr_pure.h"
 #include "dcn/GarnetAudioRate.h"
 #include "dcn/GarnetDisplayDdc.hpp"
 #include "dcn/dcn_audio.h"
@@ -35,12 +37,23 @@ namespace garnet_primary_fb_internal {
 
 namespace {
 
+rdna4modeset::DegradedLinkCap sDegradedLinkCaps[4] {};
+
+bool uhbr_boot_arg_allowed() {
+    uint32_t arg = 1u;
+    const bool present = PE_parse_boot_argn("garnet-uhbr", &arg, sizeof(arg));
+    return rdna4uhbr::boot_arg_enabled(present, arg);
+}
+
 rdna4dml::Link dp_rate_to_dml_link(uint8_t rateCode) {
     switch (rateCode) {
     case 0x06u: return rdna4dml::Link::DpRbr;
     case 0x0au: return rdna4dml::Link::DpHbr;
     case 0x14u: return rdna4dml::Link::DpHbr2;
     case 0x1eu: return rdna4dml::Link::DpHbr3;
+    case 0x01u: return rdna4dml::Link::DpUhbr10;
+    case 0x04u: return rdna4dml::Link::DpUhbr13_5;
+    case 0x02u: return rdna4dml::Link::DpUhbr20;
     default:    return rdna4dml::Link::DpHbr2;
     }
 }
@@ -141,6 +154,21 @@ bool hw_phy_control(void *cookie, uint32_t action, uint8_t rateCode, uint8_t lan
     return rdna4dcn::dmubSubmitRaw(c->drv, cmd.dw);
 }
 
+bool hw_hpo_phy_control(void *cookie, uint32_t action, uint8_t rateCode, uint8_t lanes,
+                        uint8_t ffePreset, uint8_t hpoInstance) {
+    const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
+    if (!c || !c->out || !c->out->found) return false;
+    rdna4aux::ActiveOutput hpoOut = *c->out;
+    hpoOut.isHpo      = true;
+    hpoOut.outMux     = rdna4uhbr::kOtgOutMuxHpoDp;
+    hpoOut.hpoLinkEnc = hpoInstance & 3u;
+    rdna4dpms::DmubCmd cmd {};
+    if (!rdna4dpms::build_phy_control_cmd(&cmd, hpoOut, action, rateCode, lanes, ffePreset, 0u, 0u)) {
+        return false;
+    }
+    return rdna4dcn::dmubSubmitRaw(c->drv, cmd.dw);
+}
+
 bool hw_wr_azalia(void *, uint32_t seg2Off, uint32_t val) {
     return rdna4dcn::writeAzaliaSeg2(seg2Off, val);
 }
@@ -160,17 +188,23 @@ uint32_t read_dp_dto_source_clock_khz(const PrimaryHwCookie *cookie) {
 
 } // namespace
 
+void reset_degraded_link_cap(uint32_t aux) {
+    if (aux < 4u) sDegradedLinkCaps[aux].reset();
+}
+
 rdna4modeset::Hw make_modeset_hw(PrimaryHwCookie *cookie) {
     rdna4modeset::Hw hw {};
     hw.cookie      = cookie;
     hw.rdSeg       = hw_rd_seg;
     hw.wrSeg       = hw_wr_seg;
-    hw.raiseClocks = hw_raise_clocks;
-    hw.phyControl  = hw_phy_control;
-    hw.nowUs       = hw_now_us;
+    hw.raiseClocks   = hw_raise_clocks;
+    hw.phyControl    = hw_phy_control;
+    hw.hpoPhyControl = hw_hpo_phy_control;
+    hw.nowUs         = hw_now_us;
     hw.delayUs     = hw_delay_us;
-    hw.auxIo       = rdna4aux::Io{ cookie, hw_rd_seg2, hw_wr_seg2, hw_now_us, hw_delay_us };
+    hw.auxIo       = rdna4aux::Io{ cookie, hw_rd_seg2, hw_wr_seg2, hw_now_us, hw_delay_us, hw_rd_seg };
     hw.dmubSubmit  = hw_dmub_submit;
+    hw.dpRefClkHz  = read_dp_dto_source_clock_khz(cookie) * 1000u;
     return hw;
 }
 
@@ -530,6 +564,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     }
     const uint32_t targetPitchPixels = targetPx.bytesPerRow / 4u;
     const bool allowOdm = rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
+    const bool allowUhbr = uhbr_boot_arg_allowed();
+    rdna4modeset::DegradedLinkCap *degradedCap =
+        (lockedAux < 4u) ? &sDegradedLinkCaps[lockedAux] : nullptr;
     rdna4modeset::ModePlan prePlan {};
 
     if (fActiveOutput.isDp) {
@@ -544,7 +581,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         const uint8_t sinkMaxBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
         prePlan = rdna4modeset::planMode(
             timing, fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz,
-            /*allowRetrain=*/true, /*allowDsc=*/true, sinkMaxBpc, effectiveLinkBpcCap, allowOdm);
+            /*allowRetrain=*/true, /*allowDsc=*/true, sinkMaxBpc, effectiveLinkBpcCap,
+            allowOdm, allowUhbr, degradedCap);
         if (prePlan.tier == rdna4modeset::LinkTier::Unsupported) {
             RDNA4LOG("primary-fb: DP modeset refused before teardown: unsupported %ux%u@%u.%03uHz pclk=%lluHz",
                      timing.width, timing.height,
@@ -694,7 +732,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         const rdna4modeset::ApplyResult ar = rdna4modeset::applyMode(
             hw, fActiveOutput, dpcd, timing, fMaxDispClkKhz, fMaxDppClkKhz,
             /*allowRetrain=*/true, /*allowDsc=*/true, forceRetrain,
-            fSinkMaxBpc, effectiveLinkBpcCap, planeDepth, needResizePath ? &geom : nullptr);
+            fSinkMaxBpc, effectiveLinkBpcCap, planeDepth, needResizePath ? &geom : nullptr,
+            allowUhbr, degradedCap);
 
         if (ar.status == rdna4modeset::kOk && fActiveOutput.auxValid) {
             rdna4aux::DpcdCaps postCaps {};
@@ -713,16 +752,24 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             fTrainedLanes    = ar.trainedLanes ? ar.trainedLanes : fDpcdCaps.curLaneCountSet;
             fDscOn           = ((fDpcdCaps.curDscEnable & 1u) != 0u) ||
                                (ar.tierUsed == rdna4modeset::LinkTier::Hbr3_Dsc12) ||
+                               (ar.tierUsed == rdna4modeset::LinkTier::Uhbr_Dsc12) ||
                                (ar.dscBppX16 != 0u);
             fDscBppX16       = fDscOn ? ar.dscBppX16 : 0u;
             fOdmCombined     = ar.odmCombined;
+            fActiveOutput.isHpo  = ar.uhbrActive;
+            fActiveOutput.outMux = ar.uhbrActive ? rdna4uhbr::kOtgOutMuxHpoDp : rdna4uhbr::kOtgOutMuxDio;
+            if (ar.uhbrActive) {
+                fActiveOutput.hpoStreamEnc = fActiveOutput.otg & 3u;
+                fActiveOutput.hpoLinkEnc   = ((fActiveOutput.link < 4u) ? fActiveOutput.link : fActiveOutput.dig) & 3u;
+            }
             rc = kIOReturnSuccess;
-            RDNA4LOG("primary-fb: DP modeset OK otg=%u %ux%u@%u.%03uHz measured=%umHz bpc=%u rate=%#x lanes=%u dsc=%u odm=%u dml=%u",
+            RDNA4LOG("primary-fb: DP modeset OK otg=%u %ux%u@%u.%03uHz measured=%umHz bpc=%u rate=%#x lanes=%u dsc=%u odm=%u uhbr=%u fb=%u dml=%u",
                      otg, timing.width, timing.height,
                      refreshMilliHz / 1000u, refreshMilliHz % 1000u, ar.measuredMilliHz,
                      static_cast<unsigned>(fLinkBpc), static_cast<unsigned>(fTrainedLinkRate),
                      static_cast<unsigned>(fTrainedLanes), fDscOn ? 1u : 0u,
-                     ar.odmCombined ? 1u : 0u, dmlSolved ? 1u : 0u);
+                     ar.odmCombined ? 1u : 0u, ar.uhbrActive ? 1u : 0u, ar.fallbackSteps,
+                     dmlSolved ? 1u : 0u);
         } else {
             RDNA4LOG("primary-fb: DP modeset FAILED otg=%u %ux%u status=%u rolledBack=%u stage=%s crb=%u dml=%u det=%u/%u compbuf=%u",
                      otg, timing.width, timing.height, ar.status, ar.rolledBack ? 1u : 0u,
@@ -995,7 +1042,8 @@ void AMDGarnetPrimaryFramebuffer::onHdrExitTimer() {
                     PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hdr10-gsp3-off",
                                              fMaxDispClkKhz, fMaxDppClkKhz };
                     const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
-                    ok = rdna4modeset::finishHdr10ExitGsp3Disable(hw, dig);
+                    ok = rdna4modeset::finishHdr10ExitGsp3Disable(
+                        hw, fActiveOutput.isHpo ? fActiveOutput.hpoStreamEnc : dig, fActiveOutput.isHpo);
                 }
             }
             (void)fHdrExitDefer.complete(gen);
