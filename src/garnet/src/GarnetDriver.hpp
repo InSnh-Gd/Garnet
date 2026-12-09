@@ -246,6 +246,10 @@ private:
     IOReturn performS3Suspend();
     IOReturn performS3Resume();
 
+    // SMC bridge lifecycle (GarnetDriverCore.cpp)
+    void     smcOpsActivate();
+    void     smcOpsQuiesceAndDrain();
+
     // PCI mappings
     IOMemoryMap        *bar5Map       { nullptr };
     IOMemoryMap        *bar2Map       { nullptr };

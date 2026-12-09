@@ -6,6 +6,7 @@
 // poisoning, and sticky HUNG quarantine latch.
 
 #include "garnet_submit_internal.hpp"
+#include "garnet_fan_control.hpp"
 #include "../GarnetPrimaryFramebuffer.hpp"
 #include "amdgpu_ih.h"
 #include <kern/thread_call.h>
@@ -214,6 +215,7 @@ void hang_announce(const char *why) {
         gTimelineMgr.quarantineOnHang();
         gMesUmq.quarantineOnHang();
         garnet_accel_link::hung_latched();
+        fan_on_power_event(garnet_fan::PowerEvent::Hung);
         rdna4disp_on_hung_latched();
         n1c_irq_notify();
         schedule_utcl2_async_recovery(kUtcl2RecBitHungFb, kMaxSessions, 0u);

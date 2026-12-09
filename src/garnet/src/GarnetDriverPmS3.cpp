@@ -14,6 +14,7 @@
 
 #include "GarnetPrimaryFramebuffer.hpp"
 #include "amd/amdgpu_log.h"
+#include "amd/garnet_fan_control.hpp"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_telemetry.hpp"
 #include "amd/garnet_vcn_device.h"
@@ -181,6 +182,7 @@ void GarnetDriver::quiesceForEarlyShutdown() {
 
     quiesceThermalTelemetry();
     amdgpu::telemetry_v2_arm(false);
+    amdgpu::fan_on_power_event(garnet_fan::PowerEvent::S5Shutdown);
 
     const bool mmioOk = (wakeRc == kIOReturnSuccess) && mmioAccessibleForShutdown();
     if (mmioOk) {
@@ -297,6 +299,7 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
         if (messageType == kIOMessageSystemWillSleep) {
             quiesceThermalTelemetry();
             amdgpu::telemetry_v2_arm(false);
+            amdgpu::fan_on_power_event(garnet_fan::PowerEvent::S3Suspend);
             rdna4dcn::autoSecondarySuspendForS3(this);
             garnet_primary_fb_block_system_transitions(true);
             garnet_primary_fb_disarm_fams2_for_sleep(this);
@@ -317,6 +320,10 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
                 }
                 amdgpu::telemetry_v2_arm(!devCtx.graphicsPowerQuarantined());
                 amdgpu::telemetry_v2_sync_vram(&bringup);
+                amdgpu::fan_on_power_event(garnet_fan::PowerEvent::ResumeReady);
+                if (devCtx.smuOnline && !devCtx.graphicsPowerQuarantined()) {
+                    amdgpu::fan_init(this, devCtx, bringup.smu);
+                }
             }
             if (pmLock) IOLockUnlock(pmLock);
             garnet_primary_fb_resume_system_transitions();
@@ -355,6 +362,12 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
             }
             amdgpu::telemetry_v2_arm(!devCtx.graphicsPowerQuarantined());
             amdgpu::telemetry_v2_sync_vram(&bringup);
+            if (smuWakeOk) {
+                amdgpu::fan_on_power_event(garnet_fan::PowerEvent::ResumeReady);
+                if (devCtx.smuOnline && !devCtx.graphicsPowerQuarantined()) {
+                    amdgpu::fan_init(this, devCtx, bringup.smu);
+                }
+            }
             if (pmLock) IOLockUnlock(pmLock);
             garnet_primary_fb_resume_system_transitions();
             rdna4dcn::handoffDalDmub(this);
@@ -442,6 +455,10 @@ IOReturn GarnetDriver::handleSystemSleepMessage(UInt32 messageType) {
                 __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
             }
             amdgpu::telemetry_v2_arm(!devCtx.graphicsPowerQuarantined());
+            amdgpu::fan_on_power_event(garnet_fan::PowerEvent::ResumeReady);
+            if (devCtx.smuOnline && !devCtx.graphicsPowerQuarantined()) {
+                amdgpu::fan_init(this, devCtx, bringup.smu);
+            }
             abortedEarly = true;
         }
         if (pmLock) IOLockUnlock(pmLock);
@@ -487,10 +504,15 @@ IOReturn GarnetDriver::performS3Suspend() {
             __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
         }
         amdgpu::telemetry_v2_arm(true);
+        amdgpu::fan_on_power_event(garnet_fan::PowerEvent::ResumeReady);
+        if (devCtx.smuOnline && !devCtx.graphicsPowerQuarantined()) {
+            amdgpu::fan_init(this, devCtx, bringup.smu);
+        }
     };
 
     quiesceThermalTelemetry();
     amdgpu::telemetry_v2_arm(false);
+    amdgpu::fan_on_power_event(garnet_fan::PowerEvent::S3Suspend);
 
     const IOReturn brc = amdgpu::n1c_pm_begin_suspend(bringup, 3000u);
     if (brc != kIOReturnSuccess) {
@@ -670,6 +692,12 @@ IOReturn GarnetDriver::performS3Resume() {
         __atomic_store_n(&telemReady, 1u, __ATOMIC_RELEASE);
     }
     amdgpu::telemetry_v2_arm(!devCtx.graphicsPowerQuarantined());
+    if (smuWakeOk) {
+        amdgpu::fan_on_power_event(garnet_fan::PowerEvent::ResumeReady);
+        if (devCtx.smuOnline && !devCtx.graphicsPowerQuarantined()) {
+            amdgpu::fan_init(this, devCtx, bringup.smu);
+        }
+    }
     amdgpu::runpm_refresh_pci_snapshot(runPm, s3PciSnap);
     publishGfxOffProperties();
     setProperty("Garnet,S3State", garnet_s3::s3_state_name(s3Machine.state));

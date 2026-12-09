@@ -74,6 +74,8 @@ TESTS += $(BUILD)/vrr_pacing_test
 TESTS += $(BUILD)/garnet_instance_table_test
 TESTS += $(BUILD)/native_agdc_test
 TESTS += $(BUILD)/mes_kern_gfx_test
+TESTS += $(BUILD)/smu14_od_layout_test
+TESTS += $(BUILD)/garnet_fan_control_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -533,6 +535,12 @@ $(BUILD)/garnet_instance_table_test: garnet_instance_table_test.cpp $(SRC)/amd/g
 
 $(BUILD)/mes_kern_gfx_test: mes_kern_gfx_test.cpp $(SRC)/amd/mes_kern_gfx_pure.h $(SRC)/amd/garnet_gfxoff_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) mes_kern_gfx_test.cpp -o $@
+
+$(BUILD)/smu14_od_layout_test: smu14_od_layout_test.cpp $(SRC)/amd/smu14_od_pure.h $(SRC)/GarnetSmcOps.h $(SRC)/GarnetMetalOps.h $(SRC)/GarnetUserClientABI.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) smu14_od_layout_test.cpp -o $@
+
+$(BUILD)/garnet_fan_control_test: garnet_fan_control_test.cpp $(SRC)/amd/garnet_fan_control_pure.h $(SRC)/amd/smu14_od_pure.h $(SRC)/GarnetSmcOps.h $(SRC)/GarnetMetalOps.h $(SRC)/GarnetUserClientABI.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread garnet_fan_control_test.cpp -o $@
 
 $(LIVERASTER_TEST): dcn_liveraster_test.cpp ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) -x c++ $< ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c -o $@

@@ -24,6 +24,7 @@
 #include "GarnetNativeABI.h"
 #include "GarnetNativeClient.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
+#include "GarnetSmcOps.h"
 #include "GarnetUserClient.hpp"
 #include "garnet_version.h"
 #include "syskc_latebind.hpp"
@@ -32,6 +33,7 @@
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_sysmem.h"
 #include "amd/garnet_boot_seq_pure.h"
+#include "amd/garnet_fan_control.hpp"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_trace_ring.hpp"
 #include "amd/mes_kern_gfx.hpp"
@@ -74,6 +76,74 @@ uint32_t      gBootDeadlinePhase    { kBootPhaseIdle };
 uint32_t      gBootDeadlineSec      { kBootDeadlineDefaultSec };
 uint32_t      gBootDeadlineInFlight { 0u };
 uint32_t      gBootDeadlineTripped  { 0u };
+
+// Epoch-gated lockless SMC vtable state. SMCGarnetGPU never retains GarnetDriver;
+// stop() bumps the epoch, clears active, and drains in-flight callbacks to zero.
+struct SmcOpsGate {
+    volatile uint32_t epoch    { 0u };
+    volatile uint32_t active   { 0u };
+    volatile uint32_t inFlight { 0u };
+};
+
+SmcOpsGate gSmcOps {};
+
+bool smc_ops_enter(void *ctx) {
+    __atomic_fetch_add(&gSmcOps.inFlight, 1u, __ATOMIC_SEQ_CST);
+    const bool ok = (__atomic_load_n(&gSmcOps.active, __ATOMIC_SEQ_CST) != 0u) &&
+                    (ctx != nullptr) &&
+                    (reinterpret_cast<uintptr_t>(ctx) ==
+                     static_cast<uintptr_t>(__atomic_load_n(&gSmcOps.epoch, __ATOMIC_SEQ_CST)));
+    if (!ok) {
+        __atomic_fetch_sub(&gSmcOps.inFlight, 1u, __ATOMIC_ACQ_REL);
+        return false;
+    }
+    return true;
+}
+
+void smc_ops_leave() {
+    __atomic_fetch_sub(&gSmcOps.inFlight, 1u, __ATOMIC_ACQ_REL);
+}
+
+int32_t smc_ops_read_telemetry(void *ctx, GarnetTelemetryV2 *v2, GarnetTelemetryV3 *v3) {
+    if (!v2 && !v3) return static_cast<int32_t>(kIOReturnBadArgument);
+    if (!smc_ops_enter(ctx)) return static_cast<int32_t>(kIOReturnNotReady);
+    int32_t r2 = static_cast<int32_t>(kIOReturnNotReady);
+    int32_t r3 = static_cast<int32_t>(kIOReturnNotReady);
+    if (v2) r2 = amdgpu::telemetry_v2_read(v2);
+    if (v3) r3 = amdgpu::telemetry_v3_read(v3);
+    smc_ops_leave();
+    if ((v2 && r2 == static_cast<int32_t>(kIOReturnSuccess)) ||
+        (v3 && r3 == static_cast<int32_t>(kIOReturnSuccess))) {
+        return static_cast<int32_t>(kIOReturnSuccess);
+    }
+    return v2 ? r2 : r3;
+}
+
+int32_t smc_ops_read_fan(void *ctx, GarnetFanState *out) {
+    if (!out) return static_cast<int32_t>(kIOReturnBadArgument);
+    if (!smc_ops_enter(ctx)) return static_cast<int32_t>(kIOReturnNotReady);
+    const int32_t rc = amdgpu::fan_smc_read_state(out);
+    smc_ops_leave();
+    return rc;
+}
+
+int32_t smc_ops_request_fan(void *ctx, uint32_t mode, uint32_t pct, uint32_t source) {
+    if (!smc_ops_enter(ctx)) return static_cast<int32_t>(kIOReturnNotReady);
+    const int32_t rc = amdgpu::fan_smc_request_async(mode, pct, source);
+    smc_ops_leave();
+    return rc;
+}
+
+GarnetSmcOpsV1 gSmcOpsTable {
+    GARNET_SMC_OPS_MAGIC,
+    GARNET_SMC_OPS_VERSION,
+    static_cast<uint32_t>(sizeof(GarnetSmcOpsV1)),
+    0u,
+    nullptr,
+    &smc_ops_read_telemetry,
+    &smc_ops_read_fan,
+    &smc_ops_request_fan,
+};
 
 void ensure_lock_once(IOLock **slot) {
     if (__atomic_load_n(slot, __ATOMIC_ACQUIRE)) return;
@@ -913,6 +983,8 @@ bool GarnetDriver::start(IOService *provider) {
     __atomic_store_n(&telemReady, (telemThmBaseDw != 0u && mmioBase != nullptr) ? 1u : 0u, __ATOMIC_RELEASE);
     amdgpu::telemetry_v2_init(devCtx, bringup.smu, telemThmBaseDw, bar5Size);
     amdgpu::telemetry_v2_sync_vram(&bringup);
+    amdgpu::fan_init(this, devCtx, bringup.smu);
+    smcOpsActivate();
 
     garnet_boot_deadline_mark(kBootPhaseDcnAttach);
     rdna4dcn::attach(this);
@@ -986,6 +1058,7 @@ bool GarnetDriver::start(IOService *provider) {
 
 bool GarnetDriver::willTerminate(IOService *provider, IOOptionBits options) {
     isStopping = true;
+    smcOpsQuiesceAndDrain();
     clear_ready_driver(this);
     force_cancel_boot_deadline();
     garnet_boot_cancel(this);
@@ -995,6 +1068,7 @@ bool GarnetDriver::willTerminate(IOService *provider, IOOptionBits options) {
 
 void GarnetDriver::stop(IOService *provider) {
     isStopping = true;
+    smcOpsQuiesceAndDrain();
     clear_ready_driver(this);
     free_boot_deadline_call();
     garnet_boot_cancel(this);
@@ -1003,6 +1077,11 @@ void GarnetDriver::stop(IOService *provider) {
     // Detect surprise Thunderbolt/eGPU hot-unplug (PCI vendor reads 0xFFFF) so
     // teardown skips hardware MMIO register polling that would stall for seconds.
     const bool linkAlive = pciDevice && (pciDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFu);
+
+    if (linkAlive && devCtx.smuOnline && !devCtx.graphicsPowerQuarantined()) {
+        amdgpu::fan_restore_auto();
+    }
+    amdgpu::fan_teardown();
 
     quiesceThermalTelemetry();
     amdgpu::telemetry_v2_teardown();
@@ -1118,11 +1197,37 @@ IOReturn GarnetDriver::newUserClient(task_t owningTask, void *securityID, UInt32
     return kIOReturnUnsupported;
 }
 
+void GarnetDriver::smcOpsActivate() {
+    uint32_t nextEpoch = __atomic_add_fetch(&gSmcOps.epoch, 1u, __ATOMIC_SEQ_CST);
+    if (nextEpoch == 0u) {
+        nextEpoch = __atomic_add_fetch(&gSmcOps.epoch, 1u, __ATOMIC_SEQ_CST);
+    }
+    gSmcOpsTable.ctx = reinterpret_cast<void *>(static_cast<uintptr_t>(nextEpoch));
+    __atomic_store_n(&gSmcOps.active, 1u, __ATOMIC_SEQ_CST);
+}
+
+void GarnetDriver::smcOpsQuiesceAndDrain() {
+    __atomic_store_n(&gSmcOps.active, 0u, __ATOMIC_SEQ_CST);
+    (void)__atomic_add_fetch(&gSmcOps.epoch, 1u, __ATOMIC_SEQ_CST);
+    for (uint32_t ms = 0u; ms < 2000u; ++ms) {
+        if (__atomic_load_n(&gSmcOps.inFlight, __ATOMIC_SEQ_CST) == 0u) break;
+        IOSleep(1);
+    }
+}
+
 IOReturn GarnetDriver::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
                                             void *param1, void *param2, void *param3, void *param4) {
     if (functionName && strcmp(functionName->getCStringNoCopy(), GARNET_METAL_FN_SYMBOL) == 0) {
         if (!param1) return kIOReturnBadArgument;
         *static_cast<const GarnetMetalOps **>(param1) = garnet_accel_link::ops();
+        return kIOReturnSuccess;
+    }
+    if (functionName && strcmp(functionName->getCStringNoCopy(), GARNET_SMC_FN_SYMBOL) == 0) {
+        if (!param1) return kIOReturnBadArgument;
+        if (isStopping || __atomic_load_n(&gSmcOps.active, __ATOMIC_ACQUIRE) == 0u) {
+            return kIOReturnNotReady;
+        }
+        *static_cast<const GarnetSmcOpsV1 **>(param1) = &gSmcOpsTable;
         return kIOReturnSuccess;
     }
     return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);

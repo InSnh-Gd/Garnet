@@ -16,6 +16,7 @@
 #include "garnet_version.h"
 #include "amd/amdgpu_init.h"
 #include "amd/amdgpu_smu.h"
+#include "amd/garnet_fan_control.hpp"
 #include "amd/garnet_vcn_device.h"
 #include "amd/native_s1c.h"
 #include "amd/rdna4_log.h"
@@ -81,6 +82,7 @@ void GarnetUserClient::releaseAllAllocs() {
 }
 
 IOReturn GarnetUserClient::clientClose(void) {
+    amdgpu::fan_on_client_close(reinterpret_cast<uint64_t>(this));
     releaseAllAllocs();
     terminate();
     return kIOReturnSuccess;
@@ -91,6 +93,7 @@ IOReturn GarnetUserClient::clientDied(void) {
 }
 
 void GarnetUserClient::stop(IOService *provider) {
+    amdgpu::fan_on_client_close(reinterpret_cast<uint64_t>(this));
     releaseAllAllocs();
     super::stop(provider);
 }
@@ -515,6 +518,40 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
         const IOReturn kr = amdgpu::compute_power_set_mode(
             *dev, static_cast<rdna4cpw::Mode>(modeRaw), &applied);
         if (args->scalarOutputCount >= 1u) args->scalarOutput[0] = applied;
+        return kr;
+    }
+
+    case kRDNA4SelFanGet: {
+        if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4FanState)) {
+            return kIOReturnBadArgument;
+        }
+        RDNA4FanState st {};
+        const IOReturn kr = amdgpu::fan_get_state(&st);
+        if (kr != kIOReturnSuccess) return kr;
+        memcpy(args->structureOutput, &st, sizeof(st));
+        args->structureOutputSize = sizeof(st);
+        return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelFanSet: {
+        if (!args->structureInput || args->structureInputSize < sizeof(RDNA4FanRequest)) {
+            return kIOReturnBadArgument;
+        }
+        RDNA4FanRequest req {};
+        memcpy(&req, args->structureInput, sizeof(req));
+        const uint32_t src = ((req.flags & RDNA4_FAN_FLAG_SOURCE_APP) != 0u)
+            ? GARNET_FAN_SRC_APP
+            : GARNET_FAN_SRC_CLI;
+        const IOReturn kr = amdgpu::fan_set_request(
+            req, src, reinterpret_cast<uint64_t>(this));
+        if (kr == kIOReturnSuccess && args->structureOutput &&
+            args->structureOutputSize >= sizeof(RDNA4FanState)) {
+            RDNA4FanState st {};
+            if (amdgpu::fan_get_state(&st) == kIOReturnSuccess) {
+                memcpy(args->structureOutput, &st, sizeof(st));
+                args->structureOutputSize = sizeof(st);
+            }
+        }
         return kr;
     }
 

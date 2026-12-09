@@ -5,6 +5,7 @@
 #include "garnet_s3_lifecycle.hpp"
 #include "amdgpu_log.h"
 #include "amdgpu_smu.h"
+#include "garnet_fan_control.hpp"
 #include "garnet_submit_internal.hpp"
 #include "garnet_vcn_device.h"
 #include "native_s1c.h"
@@ -421,6 +422,11 @@ static IOReturn runpm_wake_locked(RuntimePmController &ctl, bool skipBacoExit = 
     (void)n1c_sdma_user_s3_resume(*ctl.bringup);
     (void)n1c_iosurf_shadow_s3_resume(*ctl.bringup);
 
+    fan_on_power_event(garnet_fan::PowerEvent::ResumeReady);
+    if (ctl.bringup->dev->smuOnline && !ctl.bringup->dev->graphicsPowerQuarantined()) {
+        fan_init(nullptr, *ctl.bringup->dev, ctl.bringup->smu);
+    }
+
     ctl.suspended = false;
     ctl.hysteresis.reset();
     ++ctl.wakeCount;
@@ -541,6 +547,7 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
     }
 
     (void)s3_snapshot_pci(ctl.pci, ctl.pciSnap.bar0Len, &ctl.pciSnap);
+    fan_on_power_event(garnet_fan::PowerEvent::BacoEnter);
     const kern_return_t hkr = bringup_hw_suspend(*ctl.bringup, /*sendPrepareUnload=*/false);
     if (hkr != kIOReturnSuccess) {
         n1c_s3_discard_evicted();
@@ -549,6 +556,10 @@ static void runpm_try_enter_locked(RuntimePmController &ctl) {
         (void)n1c_sdma_user_s3_resume(*ctl.bringup);
         (void)n1c_iosurf_shadow_s3_resume(*ctl.bringup);
         n1c_pm_abort_suspend(*ctl.bringup);
+        fan_on_power_event(garnet_fan::PowerEvent::ResumeReady);
+        if (ctl.bringup->dev->smuOnline && !ctl.bringup->dev->graphicsPowerQuarantined()) {
+            fan_init(nullptr, *ctl.bringup->dev, ctl.bringup->smu);
+        }
         ctl.hysteresis.reset();
         return;
     }
