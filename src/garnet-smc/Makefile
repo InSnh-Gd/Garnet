@@ -78,7 +78,7 @@ KERNEL_CXX_FLAGS := \
 
 KERNEL_C_FLAGS := $(KERNEL_COMMON_FLAGS)
 
-KMOD_LIBDIR := $(MKSDK)/Library/x86_64
+KMOD_LIBDIR := $(firstword $(foreach d,$(MKSDK)/Library/universal $(MKSDK)/Library/x86_64 $(MKSDK)/Library/Frameworks/Kernel.framework/Versions/A/Libraries,$(if $(wildcard $(d)/libkmod.a),$(d),)))
 KMOD_LIBS   := $(if $(wildcard $(KMOD_LIBDIR)/libkmodc++.a),-lkmodc++) -lkmod
 
 LINK_FLAGS := \
@@ -89,8 +89,9 @@ LINK_FLAGS := \
 
 # Undefined symbols from Lilu and VirtualSMC are resolved by the kernel linker
 # via OSBundleLibraries; symbols from Garnet.kext or compiler runtime helpers
-# must never appear.
-FORBIDDEN_UNDEF_RE := GarnetDriver|GarnetHDAU|garnet_fan_|RDNA4|rdna4|operator delete\(void\*, unsigned long\)|___chkstk_darwin|___cxa_pure_virtual|___udivti3|___divti3
+# must never appear. Anchor sized operator delete so OSObject::operator delete
+# (standard XNU IOKit base class method) is not falsely rejected.
+FORBIDDEN_UNDEF_RE := GarnetDriver|GarnetHDAU|garnet_fan_|RDNA4|rdna4|(^|[[:space:]])operator delete\(void\*, unsigned long\)|___chkstk_darwin|___cxa_pure_virtual|___udivti3|___divti3
 
 .PHONY: all check-vendor test clean
 
@@ -133,6 +134,11 @@ $(KEXT_EXEC): $(OBJS)
 
 $(KEXT_PLST): Info.plist
 	@mkdir -p $(dir $@)
+	@python3 -c 'import plistlib, sys; \
+		p = plistlib.load(open(sys.argv[1], "rb")); \
+		v = lambda s: tuple(int(x) for x in str(s).split(".")); \
+		cv, bv = p.get("OSBundleCompatibleVersion"), p.get("CFBundleVersion"); \
+		(sys.stderr.write(f"error: OSBundleCompatibleVersion ({cv}) > CFBundleVersion ({bv})\n"), sys.exit(1)) if (cv and bv and v(cv) > v(bv)) else None' $<
 	cp $< $@
 
 $(KEXT_DIR): $(KEXT_EXEC) $(KEXT_PLST)
