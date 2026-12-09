@@ -1248,6 +1248,22 @@ bool GarnetDriver::start(IOService *provider) {
     garnet_boot_deadline_mark(kBootPhasePmInit);
     initPowerManagement();
 
+    // P0-2: Wire late-display HPD callback and DCN discovery display-candidate state
+    // BEFORE notifying PrimaryFB and launching the boot sequencer so unlit-GOP /
+    // non-console GPUs with a connected monitor arm display cleanly and headless
+    // boots promote on first HPD connect.
+    garnet_primary_fb_set_late_display_callback(&garnet_boot_note_hpd_display_available);
+    {
+        bool anyLitOtg = false;
+        uint32_t hpdSenseMask = 0u;
+        const bool hasDispCandidate =
+            rdna4dcn::dcn_has_lit_otg_or_hpd(this, &anyLitOtg, &hpdSenseMask);
+        noteDisplayCandidate(hasDispCandidate);
+        setProperty("Garnet,DisplayCandidate", hasDispCandidate);
+        setProperty("Garnet,DisplayLitOtg", anyLitOtg);
+        setProperty("Garnet,DisplayHpdMask", static_cast<uint64_t>(hpdSenseMask), 32);
+    }
+
     // Notify primary framebuffer BEFORE registerService() so hardware cursor, live EDID,
     // and VBL IRQ are armed before WindowServer unblocks.
     garnet_boot_deadline_mark(kBootPhaseFbNotify);
@@ -1292,6 +1308,7 @@ void GarnetDriver::stop(IOService *provider) {
     isStopping = true;
     smcOpsQuiesceAndDrain();
     clear_ready_driver(this);
+    garnet_primary_fb_set_late_display_callback(nullptr);
     free_boot_deadline_call();
     garnet_boot_cancel(this);
     publishDisplayPeer(rdna4peer::kStateStopping);
@@ -1370,6 +1387,7 @@ void GarnetDriver::stop(IOService *provider) {
 }
 
 void GarnetDriver::free(void) {
+    garnet_primary_fb_set_late_display_callback(nullptr);
     release_driver_slot(this);
     gpuIndex = garnet_inst::kInvalidGpuIndex;
     amdgpu::fw_release_runtime();

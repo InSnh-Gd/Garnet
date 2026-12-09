@@ -269,7 +269,30 @@ void AMDGarnetPrimaryFramebuffer::syncHardwareHpd(bool want, GarnetDriver *known
 
     GarnetDriver *drv = knownDriver ? knownDriver : retainOwnerDriver();
     const bool ownDrv = (knownDriver == nullptr && drv != nullptr);
-    const bool armed = drv && rdna4dcn::primaryHpdIrqSet(drv, pin, true);
+    const bool disconnected = (__atomic_load_n(&fDisplayConnectedAtomic, __ATOMIC_ACQUIRE) == 0u);
+    uint32_t stormTrippedMask = 0u;
+    if (disconnected) {
+        IOLockLock(fHpdLock);
+        for (uint32_t p = 0u; p < rdna4hpd::kMaxHpdPins; ++p) {
+            if (fHpdStorm[p].tripped) stormTrippedMask |= (1u << p);
+        }
+        IOLockUnlock(fHpdLock);
+    }
+    bool armed = false;
+    if (drv) {
+        if (disconnected) {
+            // Headless / disconnected primary: arm all non-storm-tripped HPD pins
+            // so first hotplug on any connector triggers cold-bringup + late promotion.
+            for (uint32_t p = 0u; p < rdna4hpd::kMaxHpdPins; ++p) {
+                if ((stormTrippedMask & (1u << p)) != 0u) continue;
+                if (rdna4dcn::primaryHpdIrqSet(drv, p, true)) {
+                    armed = true;
+                }
+            }
+        } else {
+            armed = rdna4dcn::primaryHpdIrqSet(drv, pin, true);
+        }
+    }
     if (ownDrv) drv->release();
 
     IOLockLock(fHpdLock);
@@ -545,9 +568,11 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
             if (onlineEdge) {
                 shortRetry = PrimaryShortHpdRetryState {};
             }
-            if (!fActiveOutput.found) {
+            if (!fActiveOutput.found ||
+                __atomic_load_n(&fActiveOutputFoundAtomic, __ATOMIC_ACQUIRE) == 0u) {
                 // Headless boot or port swap onto an unlit connector: perform AtomBIOS
                 // cold-bringup and fail closed (fDisplayConnected=false) if bringup fails.
+                fActiveOutput = rdna4aux::ActiveOutput {};
                 const uint32_t wantHpd = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
                 if (coldBringupPrimaryLocked(drv, wantHpd)) {
                     coldBroughtUp = true;
@@ -707,6 +732,11 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
 
     // Recover any latched level-triggered HPD IRQ (pins 0..3) outside fFbLock.
     rdna4dcn::primaryHpdRecoverAckAll();
+    if (!connected) {
+        // Re-arm all non-stormed HPD pins while disconnected so a port swap onto
+        // any other connector triggers cold-bringup on hotplug.
+        syncHardwareHpd(true);
+    }
 
     if (coldBroughtUp) {
         if (GarnetDriver *drv = retainOwnerDriver()) {

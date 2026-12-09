@@ -102,7 +102,9 @@ public:
     uint64_t                pciRegistryId() const { return pciRegistryEntryId; }
     const IpDiscovery      &ipDisc() const { return disc; }
     bool                    interruptsArmed() const { return __atomic_load_n(&irqArmed, __ATOMIC_ACQUIRE) != 0u; }
-    bool                    hasConsoleFramebuffer() const { return bootFbPhys != 0ull && bootFbWidth != 0u && bootFbHeight != 0u; }
+    bool                    hasConsoleFramebuffer() const {
+        return bootConsoleOwned && bootFbPhys != 0ull && bootFbWidth != 0u && bootFbHeight != 0u;
+    }
     bool                    hasDisplayCandidate() const {
         return hasConsoleFramebuffer() ||
                (__atomic_load_n(&displayCandidateLatched, __ATOMIC_ACQUIRE) != 0u);
@@ -193,6 +195,7 @@ public:
     uint32_t            fullBarRefusal  { 0u };
     rdna4rebar::PlanIn  bar0Plan    {};
 
+    bool                bootConsoleOwned { false };
     uint64_t            bootFbPhys     { 0ull };
     uint64_t            bootFbSize     { 0ull };
     uint32_t            bootFbWidth    { 0u };
