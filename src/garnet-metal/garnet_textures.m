@@ -1596,7 +1596,12 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
     _vkUsage = plan.create.usage;
     _imageFlags = plan.create.flags;
     _hasStorageUsage = plan.wantSt;
-    if (RDNA4R.ok && RDNA4R.coreDev.vk.create_image) {
+    if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);
+    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_image) {
+        if (err) *err = rdna4_err(50, @"RADV Vulkan backend unavailable for texture");
+        return nil;
+    }
+    {
         const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
         VkImage image = VK_NULL_HANDLE;
         BOOL hicAllocated = NO;
@@ -1815,6 +1820,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
     _vkUsage = plan.create.usage;
     _imageFlags = plan.create.flags;
     _hasStorageUsage = plan.wantSt;
+    if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);
     if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_image || heap->_backing.mem == VK_NULL_HANDLE)
         return nil;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
@@ -1908,6 +1914,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
     const BOOL cacheFmt = _pf != MTLPixelFormatA8Unorm || _fmt == rdna4_fmt(_pf);
 
     /* 1. WindowServer OPTIMAL VRAM surface pool / Tier 2 opt-in VRAM Shadow consumer. */
+    if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);
     if (cacheFmt && rdna4_is_ws() && RDNA4R.ok && rdna4_vs_try_bind(self, NULL)) {
         _vsOwned = YES;
         boundSpecial = YES;
@@ -1969,7 +1976,9 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
         _vkUsage = plan.create.usage;
         _imageFlags = plan.create.flags;
         _hasStorageUsage = plan.wantSt;
-        if (RDNA4R.ok && RDNA4R.coreDev.vk.create_image) {
+        if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);
+        if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_image) return nil;
+        {
             const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
             VkImage image = VK_NULL_HANDLE;
             if (vk->create_image(RDNA4R.dev, &plan.create, NULL, &image) != VK_SUCCESS) return nil;
@@ -2432,6 +2441,8 @@ static BOOL gm_buf_tex_linear_imported_enabled(void) {
 - (instancetype)initWithBuffer:(RDNA4Buffer *)buf descriptor:(MTLTextureDescriptor *)d
                         offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {
     if (!buf || !d || !gm_descriptor_swizzle_valid(d)) return nil;
+    if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);
+    if (!RDNA4R.ok) return nil;
     if (d.textureType == MTLTextureTypeTextureBuffer) {
         self = [self initGarnetStandinWithDevice:buf->_dev];
         if (!self) return nil;
@@ -2467,6 +2478,7 @@ static BOOL gm_buf_tex_linear_imported_enabled(void) {
     /* Try zero-copy VK_IMAGE_TILING_LINEAR / DRM_FORMAT_MOD_LINEAR aliasing over parent
      * buffer VkDeviceMemory (default ON; GARNET_NO_BUF_TEX_LINEAR=1 disables,
      * GARNET_BUF_TEX_LINEAR_IMPORTED=1 opts in imported host buffers). */
+    if (!RDNA4R.coreDev.vk.create_image) return nil;
     const RDNA4Fmt *fmt = gm_fmt_for_desc(d);
     const BOOL isDS = (rdna4_fmt_ds(d.pixelFormat) != NULL);
     const BOOL isBC = (fmt && (fmt->flags & RDNA4F_BC) != 0u);
