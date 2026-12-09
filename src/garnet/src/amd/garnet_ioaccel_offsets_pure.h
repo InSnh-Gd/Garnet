@@ -32,6 +32,7 @@ enum class ProbeField : uint8_t {
     kSurfGeom   = 8u,
     kSurfId     = 9u,
     kGetLength  = 10u,
+    kResStorage = 11u,
 };
 
 constexpr const char *probe_field_name(ProbeField f) {
@@ -46,8 +47,9 @@ constexpr const char *probe_field_name(ProbeField f) {
     case ProbeField::kVmRes:     return "off_vm_res";
     case ProbeField::kSurfGeom:  return "off_surf_geom";
     case ProbeField::kSurfId:    return "off_surf_id";
-    case ProbeField::kGetLength: return "get_length";
-    default:                     return "unknown";
+    case ProbeField::kGetLength:  return "get_length";
+    case ProbeField::kResStorage: return "off_res_storage";
+    default:                      return "unknown";
     }
 }
 
@@ -319,31 +321,35 @@ inline uint32_t find_unique_vtable_slot(const R &r, uint64_t vtSlot0, uint32_t m
 }
 
 struct DiscoveredOffsets {
-    uint32_t res_size       { 0u };
-    uint32_t vm_size        { 0u };
-    uint32_t sm_size        { 0u };
-    uint32_t surf_size      { 0u };
+    uint32_t res_size           { 0u };
+    uint32_t vm_size            { 0u };
+    uint32_t sm_size            { 0u };
+    uint32_t surf_size          { 0u };
 
-    uint32_t off_res_sysmem { 0u };
-    uint32_t off_res_vidmem { 0u };
-    uint32_t off_sm_md      { 0u };
-    uint32_t off_res_dc     { 0u };
-    uint32_t off_dc_surf    { 0u };
-    uint32_t off_vm_res     { 0u };
+    uint32_t off_res_sysmem     { 0u };
+    uint32_t off_res_sysmem_alt { 0u };
+    uint32_t off_res_vidmem     { 0u };
+    uint32_t off_sm_md          { 0u };
+    uint32_t off_res_dc         { 0u };
+    uint32_t off_dc_surf        { 0u };
+    uint32_t off_res_storage    { 0u };
+    uint32_t off_vm_res         { 0u };
 
-    uint32_t off_surf_w     { 0u };
-    uint32_t off_surf_h     { 0u };
-    uint32_t off_surf_bpr   { 0u };
-    uint32_t off_surf_id    { 0u };
+    uint32_t off_surf_w         { 0u };
+    uint32_t off_surf_h         { 0u };
+    uint32_t off_surf_bpr       { 0u };
+    uint32_t off_surf_id        { 0u };
 
-    bool has_res_sysmem   { false };
-    bool has_res_vidmem   { false };
-    bool has_sm_md        { false };
-    bool has_res_dc       { false };
-    bool has_vm_res       { false };
-    bool has_surf_geom    { false };
-    bool has_surf_id      { false };
-    bool surf_via_getters { false };
+    bool has_res_sysmem     { false };
+    bool has_res_sysmem_alt { false };
+    bool has_res_vidmem     { false };
+    bool has_sm_md          { false };
+    bool has_res_dc         { false };
+    bool has_res_storage    { false };
+    bool has_vm_res         { false };
+    bool has_surf_geom      { false };
+    bool has_surf_id        { false };
+    bool surf_via_getters   { false };
 };
 
 struct FieldCandList {
@@ -515,27 +521,97 @@ struct GarnetOffsetProber {
         off.sm_size = smSize;
         if (vmSize != 0u) off.vm_size = vmSize;
 
-        // 1. off_res_sysmem
+        // 1. off_res_vidmem inside IOAccelResource2 (scanned before off_res_sysmem so
+        // dual SysMem slots are accepted ONLY on SysMem-only / paged-off resources with
+        // 0 VidMemory matches, and cross-validated once the first VidMemory* appears).
+        uint64_t vmAddr = 0ull;
+        uint32_t vmMatches = 0u;
+        if (!off.has_res_vidmem) {
+            uint32_t vmOff = 0u;
+            vmMatches = scan_unique_ptr(
+                r, resAddr, resSize, kScanStartOff, resSize,
+                [&](uint64_t p) { return r.is_vidmem(p); }, &vmOff, &vmAddr);
+            if (vmMatches == 1u) {
+                off.off_res_vidmem = vmOff;
+                off.has_res_vidmem = true;
+                // Cross-validate against any earlier dual SysMem observation:
+                // _resident_mem (vmOff) cannot remain the primary off_res_sysmem.
+                if (off.has_res_sysmem && off.off_res_sysmem == vmOff) {
+                    if (off.has_res_sysmem_alt && off.off_res_sysmem_alt != vmOff) {
+                        off.off_res_sysmem = off.off_res_sysmem_alt;
+                        off.off_res_sysmem_alt = vmOff;
+                    } else {
+                        off.off_res_sysmem_alt = vmOff;
+                        off.has_res_sysmem_alt = true;
+                        off.has_res_sysmem = false;
+                        off.off_res_sysmem = 0u;
+                    }
+                }
+            } else if (vmMatches > 1u || expectVidMem) {
+                return fail(ProbeField::kResVidMem, vmMatches);
+            }
+        } else {
+            if (r.rd64(resAddr + off.off_res_vidmem, &vmAddr) &&
+                r.is_kptr(vmAddr) && r.is_vidmem(vmAddr)) {
+                vmMatches = 1u;
+            } else {
+                vmAddr = 0ull;
+            }
+        }
+
+        // 2. off_res_sysmem (with generic dual-slot _sys_mem/_resident_mem/_prepared_mem support).
         uint64_t smAddr = 0ull;
         if (!off.has_res_sysmem) {
-            uint32_t smOff = 0u;
-            const uint32_t m = scan_unique_ptr(
-                r, resAddr, resSize, kScanStartOff, resSize,
-                [&](uint64_t p) { return r.is_sysmem(p); }, &smOff, &smAddr);
+            uint32_t hitOff[3] {};
+            uint64_t hitPtr[3] {};
+            uint32_t m = 0u;
+            for (uint32_t cur = kScanStartOff; cur + 8u <= resSize; cur += 8u) {
+                if (off.has_res_vidmem && cur == off.off_res_vidmem) continue;
+                uint64_t val = 0ull;
+                if (!r.rd64(resAddr + cur, &val) || !r.is_kptr(val)) continue;
+                if (r.is_sysmem(val)) {
+                    if (m < 3u) {
+                        hitOff[m] = cur;
+                        hitPtr[m] = val;
+                    }
+                    ++m;
+                }
+            }
             if (m == 1u) {
-                off.off_res_sysmem = smOff;
+                off.off_res_sysmem = hitOff[0];
                 off.has_res_sysmem = true;
+                smAddr = hitPtr[0];
+            } else if (m == 2u && vmMatches == 0u &&
+                       (hitPtr[0] == hitPtr[1] || hitOff[1] == hitOff[0] + 8u)) {
+                // On SysMem-only, shortcutted, or paged-off IOAccelResource2 objects,
+                // Apple may mirror IOAccelSysMemory* across (_sys_mem, _resident_mem)
+                // or (_prepared_mem, _sys_mem). Record both slots and cross-validate
+                // when the first IOAccelVidMemory* arrives.
+                off.off_res_sysmem     = hitOff[0];
+                off.off_res_sysmem_alt = hitOff[1];
+                off.has_res_sysmem     = true;
+                off.has_res_sysmem_alt = true;
+                smAddr = hitPtr[0];
             } else if (m > 1u || expectSysMem) {
                 return fail(ProbeField::kResSysMem, m);
             }
         } else {
-            if (!r.rd64(resAddr + off.off_res_sysmem, &smAddr) ||
-                !r.is_kptr(smAddr) || !r.is_sysmem(smAddr)) {
-                smAddr = 0ull;
+            uint64_t cand = 0ull;
+            if (r.rd64(resAddr + off.off_res_sysmem, &cand) &&
+                r.is_kptr(cand) && r.is_sysmem(cand)) {
+                smAddr = cand;
+            } else if (off.has_res_sysmem_alt &&
+                       r.rd64(resAddr + off.off_res_sysmem_alt, &cand) &&
+                       r.is_kptr(cand) && r.is_sysmem(cand)) {
+                smAddr = cand;
+            } else if (off.has_res_vidmem &&
+                       r.rd64(resAddr + off.off_res_vidmem, &cand) &&
+                       r.is_kptr(cand) && r.is_sysmem(cand)) {
+                smAddr = cand;
             }
         }
 
-        // 2. off_sm_md inside IOAccelSysMemory
+        // 3. off_sm_md inside IOAccelSysMemory
         if (!off.has_sm_md && smAddr != 0ull) {
             uint32_t mdOff = 0u;
             uint64_t mdAddr = 0ull;
@@ -547,26 +623,6 @@ struct GarnetOffsetProber {
                 off.has_sm_md = true;
             } else if (m > 1u || expectSysMem) {
                 return fail(ProbeField::kSmMd, m);
-            }
-        }
-
-        // 3. off_res_vidmem inside IOAccelResource2
-        uint64_t vmAddr = 0ull;
-        if (!off.has_res_vidmem) {
-            uint32_t vmOff = 0u;
-            const uint32_t m = scan_unique_ptr(
-                r, resAddr, resSize, kScanStartOff, resSize,
-                [&](uint64_t p) { return r.is_vidmem(p); }, &vmOff, &vmAddr);
-            if (m == 1u) {
-                off.off_res_vidmem = vmOff;
-                off.has_res_vidmem = true;
-            } else if (m > 1u || expectVidMem) {
-                return fail(ProbeField::kResVidMem, m);
-            }
-        } else {
-            if (!r.rd64(resAddr + off.off_res_vidmem, &vmAddr) ||
-                !r.is_kptr(vmAddr) || !r.is_vidmem(vmAddr)) {
-                vmAddr = 0ull;
             }
         }
 
@@ -610,6 +666,44 @@ struct GarnetOffsetProber {
         }
 
         refresh_state();
+        return true;
+    }
+
+    // Discover optional storage-resource link on client IOSurface wrapper resources
+    // (resType=0x82 points to its shared 0xC0 IOAccelResource2* storage object).
+    // Returns false ONLY on fail-closed ambiguity (>1 matches) or invalid bounds;
+    // sets *outStorageAddr to 0 for non-wrapper resources.
+    template <class R>
+    bool probe_storage_wrapper(const R &r, uint64_t resAddr, uint32_t resSize,
+                               uint64_t *outStorageAddr) {
+        if (outStorageAddr) *outStorageAddr = 0ull;
+        if (get_state() == ProbeState::kFailed) return false;
+        if (!r.is_kptr(resAddr) || !class_size_sane(resSize)) {
+            return fail(ProbeField::kClassSize, 0u);
+        }
+        if (off.has_res_storage) {
+            uint64_t p = 0ull;
+            if (r.rd64(resAddr + off.off_res_storage, &p) &&
+                r.is_kptr(p) && p != resAddr && r.is_resource2(p)) {
+                if (outStorageAddr) *outStorageAddr = p;
+            }
+            return true;
+        }
+        uint32_t storOff = 0u;
+        uint64_t storPtr = 0ull;
+        const uint32_t m = scan_unique_ptr(
+            r, resAddr, resSize, kScanStartOff, resSize,
+            [&](uint64_t p) { return p != resAddr && r.is_resource2(p); },
+            &storOff, &storPtr);
+        if (m == 1u) {
+            off.off_res_storage = storOff;
+            off.has_res_storage = true;
+            if (outStorageAddr) *outStorageAddr = storPtr;
+            return true;
+        }
+        if (m > 1u) {
+            return fail(ProbeField::kResStorage, m);
+        }
         return true;
     }
 

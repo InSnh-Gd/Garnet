@@ -33,13 +33,15 @@ struct MockArena {
     static constexpr size_t   kSize = 0x10000u;
     uint8_t mem[kSize] {};
 
-    uint64_t sysmemPtr { 0ull };
-    uint64_t vidmemPtr { 0ull };
-    uint64_t mdPtr     { 0ull };
-    uint64_t surfPtr   { 0ull };
-    uint64_t surf2Ptr  { 0ull };
-    uint64_t resPtr    { 0ull };
-    uint64_t accelPtr  { 0ull };
+    uint64_t sysmemPtr  { 0ull };
+    uint64_t sysmem2Ptr { 0ull };
+    uint64_t vidmemPtr  { 0ull };
+    uint64_t mdPtr      { 0ull };
+    uint64_t surfPtr    { 0ull };
+    uint64_t surf2Ptr   { 0ull };
+    uint64_t resPtr     { 0ull };
+    uint64_t resWrapPtr { 0ull };
+    uint64_t accelPtr   { 0ull };
 
     uint64_t addr(uint32_t off) const { return kBase + off; }
 
@@ -65,11 +67,11 @@ struct MockArena {
     bool is_kptr(uint64_t p) const {
         return p >= kBase && p < kBase + kSize;
     }
-    bool is_sysmem(uint64_t p) const    { return p != 0ull && p == sysmemPtr; }
+    bool is_sysmem(uint64_t p) const    { return p != 0ull && (p == sysmemPtr || p == sysmem2Ptr); }
     bool is_vidmem(uint64_t p) const    { return p != 0ull && p == vidmemPtr; }
     bool is_md(uint64_t p) const        { return p != 0ull && p == mdPtr; }
     bool is_iosurface(uint64_t p) const { return p != 0ull && (p == surfPtr || p == surf2Ptr); }
-    bool is_resource2(uint64_t p) const { return p != 0ull && p == resPtr; }
+    bool is_resource2(uint64_t p) const { return p != 0ull && (p == resPtr || p == resWrapPtr); }
     bool is_accel(uint64_t p) const     { return p != 0ull && p == accelPtr; }
 };
 
@@ -358,6 +360,91 @@ void test_offset_prober_fail_closed() {
         // Ambiguous (2 matches) fails cleanly with count == 2.
         arena->wr64(vtOff + 40u * 8u, 0xFFFFFF8014BBA95Aull);
         assert(find_unique_vtable_slot(*arena, vtBase, 128u, cands, 2u, &slot, &fn) == 2u);
+    }
+
+    // 10. Generic dual-slot (_sys_mem, _resident_mem/_prepared_mem) probing, VRAM cross-validation,
+    //     paged-off transition, and 0x82 wrapper -> 0xC0 storage resource probing.
+    {
+        // 10a. SysMem-only resource with identical IOAccelSysMemory* in adjacent (_sys_mem, _resident_mem)
+        //      at +0x80 and +0x88 (0 VidMemory present) -> accepted cleanly, then cross-validated when
+        //      IOAccelVidMemory* arrives at +0x88!
+        *prober = GarnetOffsetProber{};
+        arena->sysmem2Ptr = 0ull;
+        arena->resWrapPtr = 0ull;
+        build_standard_layout(*arena, 0x80u, 0x88u, 0xD0u, 0xE0u, 0x10u, 0x38u,
+                              0x58u, 0x60u, 0x68u, 0x44u);
+        // Replace +0x88 (vidmem) with duplicate sysmemPtr (SysMem-only state before VRAM alloc).
+        arena->wr64(0x0100u + 0x88u, arena->sysmemPtr);
+        assert(prober->probe_resource(*arena, arena->resPtr, 0x180u, 0x198u, 0x110u,
+                                      /*expectVidMem=*/false, /*expectDc=*/true, /*expectSysMem=*/true));
+        assert(!prober->is_failed() && prober->off.has_res_sysmem && prober->off.has_res_sysmem_alt);
+        assert(prober->off.off_res_sysmem == 0x80u && prober->off.off_res_sysmem_alt == 0x88u);
+        assert(prober->off.has_sm_md && prober->off.off_sm_md == 0xD0u);
+        assert(prober->off.has_res_dc && prober->off.off_res_dc == 0xE0u && prober->off.off_dc_surf == 0x10u);
+        assert(!prober->is_valid()); // Still needs off_res_vidmem + off_vm_res.
+
+        // Now VidMemory attaches at +0x88 -> cross-validates off_res_vidmem=0x88 while keeping off_res_sysmem=0x80.
+        arena->wr64(0x0100u + 0x88u, arena->vidmemPtr);
+        assert(prober->probe_resource(*arena, arena->resPtr, 0x180u, 0x198u, 0x110u, false, false));
+        assert(prober->probe_vidmem(*arena, arena->vidmemPtr, 0x110u));
+        assert(prober->is_valid() && prober->off.off_res_sysmem == 0x80u &&
+               prober->off.off_res_vidmem == 0x88u && prober->off.off_vm_res == 0x38u);
+
+        // Paged-off transition: _sys_mem (+0x80) zeroed, _resident_mem (+0x88) holds IOAccelSysMemory*.
+        arena->wr64(0x0100u + 0x80u, 0ull);
+        arena->wr64(0x0100u + 0x88u, arena->sysmemPtr);
+        assert(prober->probe_resource(*arena, arena->resPtr, 0x180u, 0x198u, 0x110u, false, false));
+        assert(prober->is_valid());
+
+        // 10b. Identical sysmemPtr at non-adjacent (_prepared_mem=+0x70, _sys_mem=+0x80) when vidmem==0.
+        *prober = GarnetOffsetProber{};
+        build_standard_layout(*arena, 0x80u, 0x88u, 0xD0u, 0xE0u, 0x10u, 0x38u,
+                              0x58u, 0x60u, 0x68u, 0x44u);
+        arena->wr64(0x0100u + 0x88u, 0ull);
+        arena->wr64(0x0100u + 0x70u, arena->sysmemPtr);
+        assert(prober->probe_resource(*arena, arena->resPtr, 0x180u, 0x198u, 0x110u, false, true, true));
+        assert(!prober->is_failed() && prober->off.has_res_sysmem && prober->off.has_res_sysmem_alt);
+
+        // 10c. Genuine ambiguity: 2 DISTINCT non-adjacent IOAccelSysMemory* pointers -> fail closed!
+        *prober = GarnetOffsetProber{};
+        build_standard_layout(*arena, 0x80u, 0x88u, 0xD0u, 0xE0u, 0x10u, 0x38u,
+                              0x58u, 0x60u, 0x68u, 0x44u);
+        arena->sysmem2Ptr = arena->addr(0x1800u);
+        arena->wr64(0x0100u + 0x88u, 0ull);
+        arena->wr64(0x0100u + 0x50u, arena->sysmem2Ptr); // Distinct & non-adjacent -> must fail closed!
+        assert(!prober->probe_resource(*arena, arena->resPtr, 0x180u, 0x198u, 0x110u, false, true, true));
+        assert(prober->is_failed() && prober->fail_field == ProbeField::kResSysMem && prober->fail_matches == 2u);
+        arena->sysmem2Ptr = 0ull;
+
+        // 10d. Genuine ambiguity: 3 IOAccelSysMemory* matches -> fail closed!
+        *prober = GarnetOffsetProber{};
+        build_standard_layout(*arena, 0x80u, 0x88u, 0xD0u, 0xE0u, 0x10u, 0x38u,
+                              0x58u, 0x60u, 0x68u, 0x44u);
+        arena->wr64(0x0100u + 0x88u, arena->sysmemPtr);
+        arena->wr64(0x0100u + 0x70u, arena->sysmemPtr);
+        assert(!prober->probe_resource(*arena, arena->resPtr, 0x180u, 0x198u, 0x110u, false, true, true));
+        assert(prober->is_failed() && prober->fail_field == ProbeField::kResSysMem && prober->fail_matches == 3u);
+
+        // 10e. 0x82 client wrapper resource -> 0xC0 storage resource probing (unique, non-wrapper, >1 fail-closed).
+        *prober = GarnetOffsetProber{};
+        build_standard_layout(*arena, 0x80u, 0x88u, 0xD0u, 0xE0u, 0x10u, 0x38u,
+                              0x58u, 0x60u, 0x68u, 0x44u);
+        const uint32_t wrapOff = 0x0500u;
+        arena->resWrapPtr = arena->addr(wrapOff);
+        arena->wr64(wrapOff + 0xE0u, arena->resPtr); // Wrapper +0xE0 -> 0xC0 storage resource.
+        uint64_t stor = 0ull;
+        // Non-wrapper (0xC0) has 0 storage links.
+        assert(prober->probe_storage_wrapper(*arena, arena->resPtr, 0x180u, &stor) && stor == 0ull);
+        assert(!prober->off.has_res_storage);
+        // Wrapper (0x82) discovers off_res_storage = 0xE0 dynamically.
+        assert(prober->probe_storage_wrapper(*arena, arena->resWrapPtr, 0x180u, &stor));
+        assert(prober->off.has_res_storage && prober->off.off_res_storage == 0xE0u && stor == arena->resPtr);
+        // Ambiguous (2 IOAccelResource2* links in wrapper) fails closed.
+        *prober = GarnetOffsetProber{};
+        arena->wr64(wrapOff + 0xE8u, arena->resPtr);
+        assert(!prober->probe_storage_wrapper(*arena, arena->resWrapPtr, 0x180u, &stor));
+        assert(prober->is_failed() && prober->fail_field == ProbeField::kResStorage && prober->fail_matches == 2u);
+        arena->resWrapPtr = 0ull;
     }
 }
 
