@@ -872,7 +872,8 @@ public enum OpenCoreValidator {
         ("garnet-metal-ws=0", "WindowServer Metal admission"),
         ("garnet-multisession=0", "multi-session support"),
         ("garnet-apps=0", "user application Metal admission"),
-        ("garnet-aux=0", "GarnetAccel auxiliary driver")
+        ("garnet-aux=0", "GarnetAccel auxiliary driver"),
+        ("garnet-uabi-gate=0", "userspace ABI compatibility gate")
     ]
 
     /// Verify that a kext bundle is a valid BootKC late-binding build before staging into EFI/OC/Kexts/.
@@ -1140,6 +1141,42 @@ public enum OpenCoreValidator {
                         severity: .pass,
                         keyPath: "Kernel.Add[BootKC]",
                         message: "BootKC late-binding kext order verified: Garnet.kext -> GarnetHDAU.kext -> GarnetAccel.kext"
+                    ))
+                }
+            }
+            let siblingKextsDir = configURL.deletingLastPathComponent().appendingPathComponent("Kexts")
+            let siblingGarnetPlist = siblingKextsDir.appendingPathComponent("Garnet.kext/Contents/Info.plist")
+            let siblingAccelPlist = siblingKextsDir.appendingPathComponent("GarnetAccel.kext/Contents/Info.plist")
+            if FileManager.default.fileExists(atPath: siblingGarnetPlist.path)
+                && FileManager.default.fileExists(atPath: siblingAccelPlist.path) {
+                let gDict = (try? Data(contentsOf: siblingGarnetPlist))
+                    .flatMap { try? PropertyListSerialization.propertyList(from: $0, options: [], format: nil) as? [String: Any] }
+                let aDict = (try? Data(contentsOf: siblingAccelPlist))
+                    .flatMap { try? PropertyListSerialization.propertyList(from: $0, options: [], format: nil) as? [String: Any] }
+                let gUUID = (gDict?["GarnetBuildUUID"] as? String) ?? ""
+                let aUUID = (aDict?["GarnetBuildUUID"] as? String) ?? ""
+                let isWellFormedUUID: (String) -> Bool = { s in
+                    s.count == 32 && s.unicodeScalars.allSatisfy {
+                        ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f")
+                    }
+                }
+                if !isWellFormedUUID(gUUID) || !isWellFormedUUID(aUUID) {
+                    findings.append(OpenCoreFinding(
+                        severity: .error,
+                        keyPath: "Kernel.Add[BootKC]",
+                        message: "BootKC EFI/OC/Kexts Garnet.kext / GarnetAccel.kext missing or malformed GarnetBuildUUID ('\(gUUID)' vs '\(aUUID)')"
+                    ))
+                } else if gUUID != aUUID {
+                    findings.append(OpenCoreFinding(
+                        severity: .error,
+                        keyPath: "Kernel.Add[BootKC]",
+                        message: "BootKC kext GarnetBuildUUID mismatch: Garnet.kext ('\(gUUID)') != GarnetAccel.kext ('\(aUUID)'); reinstall a matched payload"
+                    ))
+                } else {
+                    findings.append(OpenCoreFinding(
+                        severity: .pass,
+                        keyPath: "Kernel.Add[BootKC]",
+                        message: "BootKC kext GarnetBuildUUID matched (\(gUUID.prefix(8))...)"
                     ))
                 }
             }

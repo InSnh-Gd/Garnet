@@ -44,6 +44,7 @@ public enum GarnetPaths {
     public static let sharedPipeCachePrefix = "garnet-pipecache.bin"
 
     public static let supportRoot = "/Library/Application Support/Garnet"
+    public static let bootKCMigrationStatePath = "/Library/Application Support/Garnet/bootkc-migration.json"
     public static let nativeSupportDir = "/Library/Application Support/Garnet/native"
     public static let firmwareDir = "/Library/Application Support/Garnet/firmware"
     public static let firmwareManifestPath = "/Library/Application Support/Garnet/firmware/manifest.sha256"

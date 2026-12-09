@@ -387,9 +387,26 @@ inline const char *status_name(LateBindStatus st) {
 
 // Bounded deferred retry policy for early BootKC boot before kernelmanagerd
 // finishes indexing SystemKernelExtensions.kc and loading IOGraphicsFamily.
-constexpr uint32_t kDeferredTimeoutMs    = 45000u;
-constexpr uint32_t kRetryPollMs          = 500u;
-constexpr uint32_t kDemandLoadIntervalMs = 2000u;
+constexpr uint32_t kDeferredTimeoutMs     = 45000u;
+constexpr uint32_t kBootFbHoldDeadlineMs  = kDeferredTimeoutMs + 15000u;
+constexpr uint32_t kRetryPollMs           = 500u;
+constexpr uint32_t kDemandLoadIntervalMs  = 2000u;
+
+enum class HoldWatchdogAction : uint8_t {
+    kKeep = 0,
+    kReleaseToIondrv,
+};
+
+// Self-watchdog decision for GarnetBootFramebufferHold: release to IONDRV if the
+// deadline elapsed while the driver is still active and neither published nor released.
+inline HoldWatchdogAction hold_watchdog_decide(bool personalityPublished,
+                                               bool holdReleased,
+                                               bool driverStopping) {
+    if (personalityPublished || holdReleased || driverStopping) {
+        return HoldWatchdogAction::kKeep;
+    }
+    return HoldWatchdogAction::kReleaseToIondrv;
+}
 
 // Only transient boot-order readiness errors may retry; every slide, UUID,
 // class-size, prologue, vtable, and layout mismatch fails closed immediately.
@@ -447,6 +464,20 @@ inline bool is_canonical_kernel_addr(uint64_t addr) {
 
 inline bool is_valid_syskc_disk_addr(uint64_t addr) {
     return (addr > 0ULL && addr < kMaxSysKCFileBytes) || is_canonical_kernel_addr(addr);
+}
+
+// Validate a 32-character lowercase hexadecimal kext build UUID string.
+inline bool build_uuid_well_formed(const char *s, bool rejectAllZero = false) {
+    if (!s) return false;
+    bool anyNonZero = false;
+    for (size_t i = 0u; i < 32u; ++i) {
+        const char c = s[i];
+        const bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!isHex) return false;
+        if (c != '0') anyNonZero = true;
+    }
+    if (s[32u] != '\0') return false;
+    return !rejectAllZero || anyNonZero;
 }
 
 inline uint32_t read_le32(const uint8_t *p) {
@@ -708,17 +739,22 @@ inline LateBindStatus verify_live_uuid(const uint8_t diskUuid[16], const uint8_t
 }
 
 // Gate 2A: Verify a resolved SysKC non-virtual function (C2, D2, handleEvent, etc.) lies inside
-// the owning fileset's slid __TEXT range and starts with standard x86_64 frame prologue (55 48 89 E5).
-inline LateBindStatus verify_x86_64_prologue(const uint8_t bytes[4], uint64_t liveAddr,
+// the owning fileset's slid __TEXT range and starts with an x86_64 frame prologue
+// (55 48 89 E5 / 55 48 8B EC), optionally preceded by an endbr64 prefix (F3 0F 1E FA).
+inline LateBindStatus verify_x86_64_prologue(const uint8_t bytes[8], uint64_t liveAddr,
                                              uint64_t textLo, uint64_t textHi) {
     if (!bytes || !is_canonical_kernel_addr(liveAddr)) return LateBindStatus::kNonCanonicalAddress;
     if (textHi <= textLo || liveAddr < textLo || liveAddr >= textHi) {
         return LateBindStatus::kPrologueOutsideText;
     }
+    const uint8_t *p = bytes;
+    if (p[0] == 0xF3u && p[1] == 0x0Fu && p[2] == 0x1Eu && p[3] == 0xFAu) {
+        p += 4u;
+    }
     const bool movRbpRsp =
-        (bytes[2] == 0x89u && bytes[3] == 0xE5u) ||
-        (bytes[2] == 0x8Bu && bytes[3] == 0xECu);
-    if (bytes[0] != 0x55u || bytes[1] != 0x48u || !movRbpRsp) {
+        (p[2] == 0x89u && p[3] == 0xE5u) ||
+        (p[2] == 0x8Bu && p[3] == 0xECu);
+    if (p[0] != 0x55u || p[1] != 0x48u || !movRbpRsp) {
         return LateBindStatus::kPrologueInvalid;
     }
     return LateBindStatus::kOk;

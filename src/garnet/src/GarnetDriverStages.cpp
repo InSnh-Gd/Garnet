@@ -257,6 +257,7 @@ bool GarnetDriver::assembleDeviceContext() {
 }
 
 bool GarnetDriver::stagePSP() {
+    firmwareReady = false;
     if (!mmioBase || !asicInfo || !disc.isValid()) return false;
 
     // Ensure external VFS firmware blobs are loaded even when PSP SOS is already live
@@ -264,6 +265,7 @@ bool GarnetDriver::stagePSP() {
     const char *fwStatus = nullptr;
     const char *fwSource = nullptr;
     const bool fwReady = amdgpu::fw_ensure_loaded(asicInfo, &fwStatus, &fwSource);
+    firmwareReady = fwReady;
     if (fwStatus) setProperty("Garnet,FirmwareStatus", fwStatus);
     if (fwSource) setProperty("ASIC,FirmwareSource", fwSource);
     if (!fwReady) {

@@ -3,6 +3,7 @@
 //  2,768-slot GarnetAccel BootKC late-binding gate (accel_latebind_pure.h).
 //
 #include "accel_latebind_pure.h"
+#include "GarnetUserspaceABI.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -560,6 +561,184 @@ int main() {
                                           0xFFFFFF7F94BE65F0ULL, 0x14BE65F0ULL,
                                           zbSlide)
               && zbSlide == 0xFFFFFF7F80000000ULL);
+
+        // Prologue heuristic tests (endbr64 acceptance, __TEXT bounds, garbage rejection)
+        {
+            const uint8_t stdP[8]      = { 0x55u, 0x48u, 0x89u, 0xE5u, 0x00u, 0x00u, 0x00u, 0x00u };
+            const uint8_t endbrP[8]    = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu, 0x55u, 0x48u, 0x89u, 0xE5u };
+            const uint8_t endbrAltP[8] = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu, 0x55u, 0x48u, 0x8Bu, 0xECu };
+            const uint8_t endbrBad[8]  = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu, 0x90u, 0x90u, 0x90u, 0x90u };
+            const uint8_t junkP[8]     = { 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu };
+            const uint64_t addr = Fixture14::kAccTextLo + 0x1200ULL;
+            check("valid_prologue accepts standard frame and endbr64-prefixed frame prologues",
+                  valid_prologue(stdP, addr, Fixture14::kAccTextLo, Fixture14::kAccTextHi)
+                  && valid_prologue(endbrP, addr, Fixture14::kAccTextLo, Fixture14::kAccTextHi)
+                  && valid_prologue(endbrAltP, addr, Fixture14::kAccTextLo, Fixture14::kAccTextHi));
+            check("valid_prologue rejects addresses outside owning __TEXT even with endbr64",
+                  !valid_prologue(endbrP, Fixture14::kAccTextHi + 0x10ULL, Fixture14::kAccTextLo, Fixture14::kAccTextHi)
+                  && !valid_prologue(endbrP, Fixture14::kAccTextLo - 0x10ULL, Fixture14::kAccTextLo, Fixture14::kAccTextHi));
+            check("valid_prologue rejects garbage bytes and endbr64 followed by non-frame opcodes",
+                  !valid_prologue(junkP, addr, Fixture14::kAccTextLo, Fixture14::kAccTextHi)
+                  && !valid_prologue(endbrBad, addr, Fixture14::kAccTextLo, Fixture14::kAccTextHi));
+        }
+
+        // Build UUID handshake format validation
+        check("build_uuid_well_formed accepts valid 32-char lowercase hex UUID",
+              build_uuid_well_formed("fedcba98765432100123456789abcdef", true));
+        check("build_uuid_well_formed enforces rejectAllZero on release UUIDs",
+              build_uuid_well_formed("00000000000000000000000000000000", false)
+              && !build_uuid_well_formed("00000000000000000000000000000000", true));
+        check("build_uuid_well_formed rejects malformed UUIDs",
+              !build_uuid_well_formed(nullptr)
+              && !build_uuid_well_formed("FEDCBA98765432100123456789abcdef")
+              && !build_uuid_well_formed("0123456789abcdef")
+              && !build_uuid_well_formed("0123456789abcdef0123456789abcdef0")
+              && !build_uuid_well_formed("0123456789abcdef0123456789abcdez"));
+
+        // IOAccelConfig +0xc88 dual-evidence code scanner & reconciliation truth table
+        {
+            // 1. Hit: push rbp; mov rbp, rsp; lea rdi, [rdi + 0xc88]
+            const uint8_t codeLeaRdi[] = {
+                0x55u, 0x48u, 0x89u, 0xE5u,
+                0x48u, 0x8Du, 0xBFu, 0x88u, 0x0Cu, 0x00u, 0x00u,
+                0xC3u
+            };
+            // Hit with lea rax, [rdi + 0xc88] after endbr64
+            const uint8_t codeEndbrLeaRax[] = {
+                0xF3u, 0x0Fu, 0x1Eu, 0xFAu,
+                0x55u, 0x48u, 0x89u, 0xE5u,
+                0x48u, 0x8Du, 0x87u, 0x88u, 0x0Cu, 0x00u, 0x00u
+            };
+            // Hit with mov dword ptr [rdi + 0xc88], 1
+            const uint8_t codeMovImm[] = {
+                0x55u, 0x48u, 0x89u, 0xE5u,
+                0xC7u, 0x87u, 0x88u, 0x0Cu, 0x00u, 0x00u, 0x01u, 0x00u, 0x00u, 0x00u
+            };
+            // 2. Shifted offset: lea rdi, [rdi + 0xc90]
+            const uint8_t codeShifted[] = {
+                0x55u, 0x48u, 0x89u, 0xE5u,
+                0x48u, 0x8Du, 0xBFu, 0x90u, 0x0Cu, 0x00u, 0x00u
+            };
+            // 3. Truncated instruction at end of buffer
+            const uint8_t codeTrunc[] = {
+                0x55u, 0x48u, 0x89u, 0xE5u,
+                0x48u, 0x8Du, 0xBFu, 0x88u, 0x0Cu
+            };
+            // 4. Non-rdi base register: lea rdi, [rsi + 0xc88] (modrm 0xBE) and [r15 + 0xc88] (REX.B=1, 0x49)
+            const uint8_t codeNonRdi[] = {
+                0x55u, 0x48u, 0x89u, 0xE5u,
+                0x48u, 0x8Du, 0xBEu, 0x88u, 0x0Cu, 0x00u, 0x00u,
+                0x49u, 0x8Du, 0xBFu, 0x88u, 0x0Cu, 0x00u, 0x00u
+            };
+
+            uint32_t off = 0u;
+            check("derive_config_offset_from_code extracts +0xc88 from lea rdi,[rdi+0xc88]",
+                  derive_config_offset_from_code(codeLeaRdi, sizeof(codeLeaRdi), off) && off == kIOAccelConfigOffset);
+            check("derive_config_offset_from_code extracts +0xc88 after endbr64 + lea rax,[rdi+0xc88]",
+                  derive_config_offset_from_code(codeEndbrLeaRax, sizeof(codeEndbrLeaRax), off) && off == kIOAccelConfigOffset);
+            check("derive_config_offset_from_code extracts +0xc88 from mov dword [rdi+0xc88], imm32",
+                  derive_config_offset_from_code(codeMovImm, sizeof(codeMovImm), off) && off == kIOAccelConfigOffset);
+            check("derive_config_offset_from_code reports shifted offset +0xc90 accurately",
+                  derive_config_offset_from_code(codeShifted, sizeof(codeShifted), off) && off == 0x0c90u);
+            check("derive_config_offset_from_code rejects truncated instruction safely",
+                  !derive_config_offset_from_code(codeTrunc, sizeof(codeTrunc), off));
+            check("derive_config_offset_from_code ignores non-rdi base registers (rsi / r15)",
+                  !derive_config_offset_from_code(codeNonRdi, sizeof(codeNonRdi), off));
+
+            // Reconcile truth table
+            const AccelConfigOffsetEvidence bothMatch  { true, kIOAccelConfigOffset, true, kIOAccelConfigOffset };
+            const AccelConfigOffsetEvidence tableOnly  { true, kIOAccelConfigOffset, false, 0u };
+            const AccelConfigOffsetEvidence derivedOnly{ false, 0u, true, kIOAccelConfigOffset };
+            const AccelConfigOffsetEvidence disagree   { true, kIOAccelConfigOffset, true, 0x0c90u };
+            const AccelConfigOffsetEvidence noneEv     { false, 0u, false, 0u };
+
+            check("reconcile passes verified build when table and derived both equal +0xc88",
+                  reconcile_accel_config_offset(bothMatch, kIOGraphicsAccel2VerifiedParentSize, false) == ConfigOffsetDecision::kOk);
+            check("reconcile fails closed on verified build when derived disagrees with table",
+                  reconcile_accel_config_offset(disagree, kIOGraphicsAccel2VerifiedParentSize, false) == ConfigOffsetDecision::kFailClosed);
+            check("reconcile allows exact verified build table fallback when no disassembly pattern matched",
+                  reconcile_accel_config_offset(tableOnly, kIOGraphicsAccel2VerifiedParentSize, false) == ConfigOffsetDecision::kOk);
+            check("reconcile passes dynamic mode when derived equals +0xc88 and parent size matches",
+                  reconcile_accel_config_offset(derivedOnly, kIOGraphicsAccel2VerifiedParentSize, true) == ConfigOffsetDecision::kOk);
+            check("reconcile fails closed in dynamic mode without derived evidence",
+                  reconcile_accel_config_offset(noneEv, kIOGraphicsAccel2VerifiedParentSize, true) == ConfigOffsetDecision::kFailClosed
+                  && reconcile_accel_config_offset(tableOnly, kIOGraphicsAccel2VerifiedParentSize, true) == ConfigOffsetDecision::kFailClosed);
+            check("reconcile fails closed when parent class size drifts",
+                  reconcile_accel_config_offset(bothMatch, kIOGraphicsAccel2VerifiedParentSize + 8u, false) == ConfigOffsetDecision::kFailClosed
+                  && reconcile_accel_config_offset(derivedOnly, kIOGraphicsAccel2VerifiedParentSize + 8u, true) == ConfigOffsetDecision::kFailClosed);
+            check("kLayoutMismatch verdict is non-retryable and named layout-mismatch",
+                  !is_retryable_verdict(AccelLateBindVerdict::kLayoutMismatch)
+                  && strcmp(verdict_name(AccelLateBindVerdict::kLayoutMismatch), "layout-mismatch") == 0);
+        }
+
+        // Userspace G-ABI 32-byte read-only gate tests
+        {
+            using namespace garnet_uabi;
+            auto makeRecord = [](uint32_t magic, uint16_t fmt, uint16_t flags,
+                                 uint32_t uc, uint16_t maj, uint16_t minMinor) {
+                GarnetUserspaceAbiRecord r {};
+                r.magic          = magic;
+                r.fmt            = fmt;
+                r.flags          = flags;
+                r.ucAbi          = uc;
+                r.nativeMajor    = maj;
+                r.nativeMinMinor = minMinor;
+                for (uint8_t i = 0u; i < 16u; ++i) r.buildUuid[i] = static_cast<uint8_t>(0xA0u + i);
+                return r;
+            };
+            GarnetUabiDetail det {};
+
+            const auto okRec = makeRecord(kGarnetUabiMagic, kGarnetUabiFormat, 0u,
+                                          kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor);
+            check("garnet_uabi_check accepts matching 32-byte G-ABI record",
+                  garnet_uabi_check(reinterpret_cast<const uint8_t *>(&okRec), sizeof(okRec),
+                                    kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor, &det) == GarnetUabiVerdict::kOk
+                  && det.ucAbi == kGarnetUabiExpectedUc
+                  && det.nativeMajor == kGarnetUabiNativeMajor
+                  && det.nativeMinMinor == kGarnetUabiNativeMinor);
+
+            const auto olderMinRec = makeRecord(kGarnetUabiMagic, kGarnetUabiFormat, 0u,
+                                                kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, 0u);
+            check("garnet_uabi_check accepts userspace requiring older minor <= kernelMinor",
+                  garnet_uabi_check(reinterpret_cast<const uint8_t *>(&olderMinRec), sizeof(olderMinRec),
+                                    kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor, &det) == GarnetUabiVerdict::kOk);
+
+            check("garnet_uabi_check returns kMissing for null+0",
+                  garnet_uabi_check(nullptr, 0u, kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kMissing);
+
+            check("garnet_uabi_check returns kBadFormat for wrong size",
+                  garnet_uabi_check(reinterpret_cast<const uint8_t *>(&okRec), 31u,
+                                    kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kBadFormat);
+
+            const auto badMagic = makeRecord(0xDEADBEEFu, kGarnetUabiFormat, 0u,
+                                             kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor);
+            const auto badFmt   = makeRecord(kGarnetUabiMagic, 2u, 0u,
+                                             kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor);
+            const auto badFlags = makeRecord(kGarnetUabiMagic, kGarnetUabiFormat, 1u,
+                                             kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor);
+            check("garnet_uabi_check returns kBadFormat for bad magic, fmt, or non-zero flags",
+                  garnet_uabi_check(reinterpret_cast<const uint8_t *>(&badMagic), sizeof(badMagic),
+                                    kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kBadFormat
+                  && garnet_uabi_check(reinterpret_cast<const uint8_t *>(&badFmt), sizeof(badFmt),
+                                       kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kBadFormat
+                  && garnet_uabi_check(reinterpret_cast<const uint8_t *>(&badFlags), sizeof(badFlags),
+                                       kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kBadFormat);
+
+            const auto badUc  = makeRecord(kGarnetUabiMagic, kGarnetUabiFormat, 0u,
+                                           kGarnetUabiExpectedUc + 1u, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor);
+            const auto badMaj = makeRecord(kGarnetUabiMagic, kGarnetUabiFormat, 0u,
+                                           kGarnetUabiExpectedUc, kGarnetUabiNativeMajor + 1u, kGarnetUabiNativeMinor);
+            const auto badMin = makeRecord(kGarnetUabiMagic, kGarnetUabiFormat, 0u,
+                                           kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor + 1u);
+            check("garnet_uabi_check returns kMismatch when ucAbi, nativeMajor, or nativeMinMinor mismatches",
+                  garnet_uabi_check(reinterpret_cast<const uint8_t *>(&badUc), sizeof(badUc),
+                                    kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor, &det) == GarnetUabiVerdict::kMismatch
+                  && det.ucAbi == kGarnetUabiExpectedUc + 1u
+                  && garnet_uabi_check(reinterpret_cast<const uint8_t *>(&badMaj), sizeof(badMaj),
+                                       kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kMismatch
+                  && garnet_uabi_check(reinterpret_cast<const uint8_t *>(&badMin), sizeof(badMin),
+                                       kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kMismatch);
+        }
     }
 
     printf("accel_latebind_test: %d passed, %d failed\n", gPass, gFail);

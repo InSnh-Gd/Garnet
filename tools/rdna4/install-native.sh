@@ -11,16 +11,18 @@
 # unrelated extensions are never rewritten. This script never loads a kext.
 set -euo pipefail
 umask 077
-usage() { printf 'Usage: sudo bash install-native.sh [--check] [--mode auxkc|bootkc] [--vm-load-only] [--reset-boot-args] ESP_MOUNT\n'; }
+usage() { printf 'Usage: sudo bash install-native.sh [--check] [--mode auxkc|bootkc] [--efi-only] [--vm-load-only] [--reset-boot-args] ESP_MOUNT\n'; }
 check=0
 profile=native
 install_mode=auxkc
+efi_only=0
 vm_load_only=0
 reset_boot_args=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --help) usage; exit 0;;
         --check) check=1; shift;;
+        --efi-only) efi_only=1; shift;;
         --mode)
             [ "$#" -ge 2 ] || { usage >&2; exit 2; }
             case "$2" in
@@ -34,6 +36,9 @@ while [ "$#" -gt 0 ]; do
         *) break;;
     esac
 done
+if [ "$efi_only" -eq 1 ] && [ "$install_mode" != bootkc ]; then
+    fail '--efi-only requires --mode bootkc'
+fi
 [ "$#" -eq 1 ] || { usage >&2; exit 2; }
 work=$(cd "$(dirname "$0")" && pwd)
 . "$work/deploy-common.sh"
@@ -89,9 +94,94 @@ config="$oc/config.plist"
 [ -f "$config" ] && [ ! -L "$config" ] && [ -f "$oc/OpenCore.efi" ] || fail 'Expected an OpenCore ESP'
 plutil -lint "$config" >/dev/null
 
-# /Library/GPUBundles is SF_RESTRICTED under Full SIP even for root; require Filesystem
-# Protections disabled (0x0002 or 0x0003) on live "/" before staging any temp files or bundles.
-require_gpubundles_sip_writable install/upgrade
+# Runtime probe for SF_RESTRICTED on an existing /Library/GPUBundles/<bundle> and its Contents/.
+# Returns 0 only when both exist as non-symlink directories and ls -lOd shows no restricted flag.
+gpubundle_subtree_unrestricted() {  # $1 bundle_path
+    local b=$1 ls_bin=${GARNET_LS_BIN:-/bin/ls} flags_out
+    [ -d "$b" ] && [ ! -L "$b" ] && [ -d "$b/Contents" ] && [ ! -L "$b/Contents" ] || return 1
+    flags_out=$("$ls_bin" -lOd "$b" "$b/Contents" 2>/dev/null || :)
+    [ -n "$flags_out" ] || return 1
+    case "$flags_out" in
+        *restricted*) return 1;;
+    esac
+    return 0
+}
+
+find_swap_garnetctl() {
+    local cand
+    for cand in \
+        "${GARNET_CTL_BIN:-}" \
+        "$work/garnetctl" \
+        "$support/garnetctl" \
+        "$R/Applications/Garnet.app/Contents/Resources/garnetctl"; do
+        [ -n "$cand" ] && [ -x "$cand" ] && [ ! -L "$cand" ] || continue
+        printf '%s\n' "$cand"
+        return 0
+    done
+    return 1
+}
+
+# Only require SIP Filesystem Protections disabled when creating or deleting a top-level
+# /Library/GPUBundles/<bundle> directory or when runtime probing reports SF_RESTRICTED.
+# EFI-only BootKC updates never touch /Library/GPUBundles and never require FS unlock.
+check_gpubundles_sip_for_plan() {
+    [ "$efi_only" -eq 0 ] || return 0
+    local metal_dst="$R/Library/GPUBundles/$METAL_BUNDLE"
+    local va_dst="$R/Library/GPUBundles/$VADRIVER_BUNDLE"
+    local payload_has_va=0
+    if [ -d "$work/optional/$VADRIVER_BUNDLE" ] || [ -L "$work/optional/$VADRIVER_BUNDLE" ]; then
+        payload_has_va=1
+    fi
+    local swap_ctl=""
+    swap_ctl=$(find_swap_garnetctl 2>/dev/null || :)
+
+    local need_fs_unlock=0
+    if [ ! -d "$metal_dst" ] || [ -L "$metal_dst" ]; then
+        need_fs_unlock=1
+    elif ! gpubundle_subtree_unrestricted "$metal_dst" || [ -z "$swap_ctl" ]; then
+        need_fs_unlock=1
+    fi
+
+    if [ "$payload_has_va" -eq 1 ]; then
+        if [ ! -d "$va_dst" ] || [ -L "$va_dst" ]; then
+            need_fs_unlock=1
+        elif ! gpubundle_subtree_unrestricted "$va_dst" || [ -z "$swap_ctl" ]; then
+            need_fs_unlock=1
+        fi
+    elif [ -e "$va_dst" ] || [ -L "$va_dst" ]; then
+        need_fs_unlock=1
+    fi
+
+    if [ "$need_fs_unlock" -eq 1 ]; then
+        require_gpubundles_sip_writable install/upgrade
+    fi
+}
+
+check_gpubundles_sip_for_plan
+
+install_gpubundle_inplace_or_replace() {  # $1 src_bundle, $2 dst_bundle, $3 exec_rel
+    local src=$1 dst=$2 exec_rel=$3 swap_ctl="" src_sha dst_sha
+    if [ -d "$dst" ] && [ ! -L "$dst" ] && ! sip_fs_protections_disabled && gpubundle_subtree_unrestricted "$dst"; then
+        swap_ctl=$(find_swap_garnetctl) || fail "In-place GPUBundle upgrade requires garnetctl swap-dir helper"
+        [ ! -L "$dst/Contents" ] && [ -d "$dst/Contents" ] || fail "Invalid target Contents directory: $dst/Contents"
+        [ ! -L "$dst/Contents.new" ] || fail "Refusing symlink staging directory: $dst/Contents.new"
+        rm -rf "$dst/Contents.new"
+        cp -R "$src/Contents" "$dst/Contents.new"
+        chown -R root:wheel "$dst/Contents.new"
+        chmod -R u=rwX,go=rX "$dst/Contents.new"
+        codesign --verify --deep --strict "$src" || fail "Source bundle signature check failed before swap: $src"
+        if [ -f "$src/Contents/$exec_rel" ]; then
+            src_sha=$(shasum -a 256 "$src/Contents/$exec_rel" | awk '{print $1}')
+            dst_sha=$(shasum -a 256 "$dst/Contents.new/$exec_rel" | awk '{print $1}')
+            [ "$src_sha" = "$dst_sha" ] || fail "Staged Contents.new SHA-256 mismatch for $exec_rel"
+        fi
+        "$swap_ctl" install swap-dir "$dst/Contents" "$dst/Contents.new" \
+            || fail "Atomic directory swap failed for $dst/Contents <-> $dst/Contents.new"
+        note "inplace-upgrade: swapped $dst/Contents via garnetctl install swap-dir (rollback source in $dst/Contents.new)"
+        return 0
+    fi
+    install_item "$src" "$dst"
+}
 
 if [ "$check" -eq 1 ]; then
     stage=$(mktemp -d "${TMPDIR:-/tmp}/rdna4-install-check.XXXXXXXX")
@@ -261,6 +351,7 @@ bootkc_stage_amfi_src=
 bootkc_stage_inj_src=
 bootkc_fw_dir="$work/firmware"
 bootkc_fw_count=0
+bootkc_external_fw=0
 legacy_aux_advisory=0
 has_smc=0
 smc_src="$work/optional/$SMC_BUNDLE"
@@ -301,15 +392,33 @@ if [ "$install_mode" = bootkc ]; then
     fi
     verify_bootkc_kext "$bootkc_accel_src" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" "BootKC $ACCEL_BUNDLE"
 
-    [ -d "$bootkc_fw_dir" ] && [ ! -L "$bootkc_fw_dir" ] \
-        || fail "Full SIP BootKC mode requires externalized firmware directory: $bootkc_fw_dir"
-    fw_links=$(find "$bootkc_fw_dir" -type l -print)
-    [ -z "$fw_links" ] || fail "Refusing symbolic link inside firmware payload: $fw_links"
-    [ -f "$bootkc_fw_dir/manifest.sha256" ] \
-        || fail "Full SIP BootKC mode requires firmware/manifest.sha256 in payload"
-    bootkc_fw_count=$(find "$bootkc_fw_dir" -maxdepth 1 -type f -name '*.bin' | wc -l | tr -d ' ')
-    [ "$bootkc_fw_count" -ge 1 ] \
-        || fail "Full SIP BootKC mode requires at least one firmware .bin blob under payload/firmware/"
+    bootkc_garnet_uuid=$(bundle_value "$bootkc_garnet_src" GarnetBuildUUID 2>/dev/null || :)
+    bootkc_accel_uuid=$(bundle_value "$bootkc_accel_src" GarnetBuildUUID 2>/dev/null || :)
+    [ -n "$bootkc_garnet_uuid" ] && [ -n "$bootkc_accel_uuid" ] \
+        || fail "BootKC kexts must declare GarnetBuildUUID in Contents/Info.plist"
+    case "$bootkc_garnet_uuid" in
+        *[!0-9a-f]*) fail "Malformed GarnetBuildUUID in $GARNET_BUNDLE: $bootkc_garnet_uuid";;
+    esac
+    [ "${#bootkc_garnet_uuid}" -eq 32 ] \
+        || fail "Malformed GarnetBuildUUID in $GARNET_BUNDLE: $bootkc_garnet_uuid"
+    [ "$bootkc_garnet_uuid" = "$bootkc_accel_uuid" ] \
+        || fail "BootKC kext GarnetBuildUUID mismatch: $GARNET_BUNDLE=$bootkc_garnet_uuid vs $ACCEL_BUNDLE=$bootkc_accel_uuid"
+
+    bootkc_ext_fw_raw=$(bundle_value "$bootkc_garnet_src" GarnetExternalFirmware 2>/dev/null || :)
+    if [ "$bootkc_ext_fw_raw" = true ] || [ "$bootkc_ext_fw_raw" = 1 ]; then
+        bootkc_external_fw=1
+        [ -d "$bootkc_fw_dir" ] && [ ! -L "$bootkc_fw_dir" ] \
+            || fail "Full SIP BootKC mode requires externalized firmware directory: $bootkc_fw_dir"
+        fw_links=$(find "$bootkc_fw_dir" -type l -print)
+        [ -z "$fw_links" ] || fail "Refusing symbolic link inside firmware payload: $fw_links"
+        [ -f "$bootkc_fw_dir/manifest.sha256" ] \
+            || fail "Full SIP BootKC mode requires firmware/manifest.sha256 in payload"
+        bootkc_fw_count=$(find "$bootkc_fw_dir" -maxdepth 1 -type f -name '*.bin' | wc -l | tr -d ' ')
+        [ "$bootkc_fw_count" -ge 1 ] \
+            || fail "Full SIP BootKC mode requires at least one firmware .bin blob under payload/firmware/"
+    elif [ -e "$bootkc_fw_dir" ] || [ -L "$bootkc_fw_dir" ]; then
+        fail "BootKC $GARNET_BUNDLE embeds firmware (GarnetExternalFirmware!=true); refusing stray firmware directory: $bootkc_fw_dir"
+    fi
 
     if [ -e "$R/Library/Extensions/$GARNET_BUNDLE" ] || [ -e "$R/Library/Extensions/$HDAU_BUNDLE" ] || [ -e "$R/Library/Extensions/$ACCEL_BUNDLE" ]; then
         legacy_aux_advisory=1
@@ -874,8 +983,10 @@ is_garnet_vulkan_symlink() {  # path
 }
 
 if [ "$check" -eq 1 ]; then
+    check_gpubundles_sip_for_plan
     printf 'PREFLIGHT PASS profile=%s ESP=%s\n' "$profile" "$esp"
     printf 'INSTALL_MODE=%s\n' "$install_mode"
+    [ "$efi_only" -eq 0 ] || printf 'EFI_ONLY=1\n'
     printf 'MANIFEST=%s\n' "$manifest"
     printf 'GARNET_BUNDLE_ID=%s VERSION=%s EXE_SHA256=%s\n' \
         "$MF_GARNET_BUNDLE_ID" "$MF_GARNET_VERSION" "$MF_GARNET_EXECUTABLE_SHA256"
@@ -889,7 +1000,11 @@ if [ "$check" -eq 1 ]; then
         else
             printf 'BOOTKC_KERNEL_ADD=%s %s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
         fi
-        printf 'FIRMWARE_INSTALL=%s/firmware (%s blob(s) + manifest.sha256)\n' "$GARNET_SUPPORT_ROOT" "$bootkc_fw_count"
+        if [ "$bootkc_external_fw" -eq 1 ]; then
+            printf 'FIRMWARE_INSTALL=%s/firmware (%s blob(s) + manifest.sha256)\n' "$GARNET_SUPPORT_ROOT" "$bootkc_fw_count"
+        else
+            printf 'FIRMWARE_INSTALL=embedded\n'
+        fi
         printf 'AUX_REBUILD=skipped-bootkc\n'
         [ "$legacy_aux_advisory" -eq 0 ] || printf 'LEGACY_AUXKC_ADVISORY=remove /Library/Extensions/Garnet*.kext while SIP 0x0003 is active before flipping to 0x00000000\n'
     else
@@ -1168,8 +1283,26 @@ rollback() {
     rm -rf "$stage"
     exit "$result"
 }
+check_gpubundles_sip_for_plan
 committed=0
 trap rollback EXIT
+
+if [ "$efi_only" -eq 1 ]; then
+    ensure_dir "$oc/Kexts"
+    install_item "$bootkc_garnet_src" "$oc/Kexts/$GARNET_BUNDLE"
+    install_item "$bootkc_accel_src" "$oc/Kexts/$ACCEL_BUNDLE"
+    if [ "$bootkc_use_anchor" -eq 1 ]; then
+        [ -z "$bootkc_stage_amfi_src" ] || install_item "$bootkc_stage_amfi_src" "$oc/Kexts/AMFIAnchor.kext"
+        [ -z "$bootkc_stage_inj_src" ] || install_item "$bootkc_stage_inj_src" "$oc/Kexts/GarnetAnchorInjector.kext"
+    fi
+    cp "$next" "$oc/config-native-next.plist"
+    mv "$oc/config-native-next.plist" "$config"
+    validate_bootkc_kernel_config "$config" "$bootkc_use_anchor"
+    committed=1
+    trap cleanup_stage EXIT
+    note "bootkc-efi-only: updated verified $GARNET_BUNDLE and $ACCEL_BUNDLE in EFI/OC/Kexts/ (Data volume and /Library/GPUBundles untouched)"
+    exit 0
+fi
 
 ensure_dir "$support"
 ensure_dir "$GARNET_LOGS_DIR"
@@ -1178,7 +1311,7 @@ ensure_dir "$R/Library/GPUBundles"
 ensure_dir "$R/Library/LaunchDaemons"
 ensure_dir "$oc/Kexts"
 if [ "$install_mode" = bootkc ]; then
-    ensure_dir "$GARNET_SUPPORT_ROOT/firmware"
+    [ "$bootkc_external_fw" -eq 0 ] || ensure_dir "$GARNET_SUPPORT_ROOT/firmware"
 else
     ensure_dir "$R/Library/Extensions"
     ensure_dir "$R/Library/KernelCollections"
@@ -1190,17 +1323,19 @@ if [ "$install_mode" = bootkc ]; then
         install_item "$bootkc_hdau_src" "$oc/Kexts/$HDAU_BUNDLE"
     fi
     install_item "$bootkc_accel_src" "$oc/Kexts/$ACCEL_BUNDLE"
-    fw_dst="$GARNET_SUPPORT_ROOT/firmware"
-    [ ! -L "$fw_dst" ] || fail "Refusing symbolic-link firmware target: $fw_dst"
-    rm -rf "$fw_dst"
-    mkdir -p "$fw_dst"
-    for fw_file in "$bootkc_fw_dir"/*.bin "$bootkc_fw_dir/manifest.sha256"; do
-        [ -f "$fw_file" ] || continue
-        cp "$fw_file" "$fw_dst/$(basename "$fw_file")"
-        chmod 644 "$fw_dst/$(basename "$fw_file")"
-    done
-    chown -R root:wheel "$fw_dst"
-    chmod 755 "$fw_dst"
+    if [ "$bootkc_external_fw" -eq 1 ]; then
+        fw_dst="$GARNET_SUPPORT_ROOT/firmware"
+        [ ! -L "$fw_dst" ] || fail "Refusing symbolic-link firmware target: $fw_dst"
+        rm -rf "$fw_dst"
+        mkdir -p "$fw_dst"
+        for fw_file in "$bootkc_fw_dir"/*.bin "$bootkc_fw_dir/manifest.sha256"; do
+            [ -f "$fw_file" ] || continue
+            cp "$fw_file" "$fw_dst/$(basename "$fw_file")"
+            chmod 644 "$fw_dst/$(basename "$fw_file")"
+        done
+        chown -R root:wheel "$fw_dst"
+        chmod 755 "$fw_dst"
+    fi
 else
     install_item "$work/$GARNET_BUNDLE" "$R/Library/Extensions/$GARNET_BUNDLE"
     if [ "$has_hdau" -eq 1 ]; then
@@ -1216,14 +1351,19 @@ if [ "$bootkc_use_anchor" -eq 1 ]; then
     [ -z "$bootkc_stage_amfi_src" ] || install_item "$bootkc_stage_amfi_src" "$oc/Kexts/AMFIAnchor.kext"
     [ -z "$bootkc_stage_inj_src" ] || install_item "$bootkc_stage_inj_src" "$oc/Kexts/GarnetAnchorInjector.kext"
 fi
-install_item "$extracted/$METAL_BUNDLE" "$R/Library/GPUBundles/$METAL_BUNDLE"
-chmod 755 "$R/Library/GPUBundles"
+install_gpubundle_inplace_or_replace "$extracted/$METAL_BUNDLE" "$R/Library/GPUBundles/$METAL_BUNDLE" "MacOS/GarnetMetal"
+chmod 755 "$R/Library/GPUBundles" 2>/dev/null || :
 if [ "$has_vadriver" -eq 1 ]; then
     va_dst="$R/Library/GPUBundles/$VADRIVER_BUNDLE"
-    install_item "$vadriver_src" "$va_dst"
+    install_gpubundle_inplace_or_replace "$vadriver_src" "$va_dst" "MacOS/$VADRIVER_EXECUTABLE"
     # Enforce root:wheel and non-group/world-writable 0755/0644 modes for kernel MACF allowlist checks.
-    chmod -R u=rwX,go=rX "$va_dst"
-    chmod 755 "$va_dst" "$va_dst/Contents" "$va_dst/Contents/MacOS" "$va_dst/Contents/MacOS/$VADRIVER_EXECUTABLE"
+    if { [ -n "$R" ] && [ -z "${GARNET_CSRUTIL_BIN:-}" ] && [ -z "${GARNET_IOREG_BIN:-}" ]; } || sip_fs_protections_disabled; then
+        chmod -R u=rwX,go=rX "$va_dst"
+        chmod 755 "$va_dst"
+    else
+        chmod -R u=rwX,go=rX "$va_dst/Contents"
+    fi
+    chmod 755 "$va_dst/Contents" "$va_dst/Contents/MacOS" "$va_dst/Contents/MacOS/$VADRIVER_EXECUTABLE"
     [ ! -d "$va_dst/Contents/Resources" ] || chmod 755 "$va_dst/Contents/Resources"
     chmod 644 "$va_dst/Contents/Info.plist"
 elif [ -e "$R/Library/GPUBundles/$VADRIVER_BUNDLE" ]; then
@@ -1400,7 +1540,11 @@ if [ "$install_mode" = auxkc ]; then
     mv "$aux.rdna4-next" "$aux"
     note "aux: rebuilt with $GARNET_BUNDLE and $ACCEL_BUNDLE; retired extensions excluded; foreign extensions preserved"
 else
-    note "bootkc: staged verified $GARNET_BUNDLE and $ACCEL_BUNDLE in EFI/OC/Kexts/ and $bootkc_fw_count firmware blob(s); Aux KC untouched"
+    if [ "$bootkc_external_fw" -eq 1 ]; then
+        note "bootkc: staged verified $GARNET_BUNDLE and $ACCEL_BUNDLE in EFI/OC/Kexts/ and $bootkc_fw_count firmware blob(s); Aux KC untouched"
+    else
+        note "bootkc: staged verified $GARNET_BUNDLE and $ACCEL_BUNDLE in EFI/OC/Kexts/ (embedded firmware); Aux KC untouched"
+    fi
 fi
 
 cp "$next" "$oc/config-native-next.plist"

@@ -75,6 +75,10 @@ inline const char *status_name(FwLoadStatus s) {
     return "unknown";
 }
 
+inline bool fw_status_blocks_bringup(FwLoadStatus s) {
+    return s != FwLoadStatus::ReadyEmbedded && s != FwLoadStatus::ReadyExternal;
+}
+
 // ---------------------------------------------------------------------------
 // Freestanding FIPS 180-4 SHA-256 (32-bit integer arithmetic)
 // ---------------------------------------------------------------------------

@@ -7,6 +7,8 @@ UNAME_S := $(shell uname -s)
 BUILD   ?= build
 SIGN    ?= $(if $(filter Darwin,$(UNAME_S)),1,0)
 GARNET_BOOTKC_LATEBIND ?= 0
+GARNET_BUILD_UUID      ?= 00000000000000000000000000000000
+RDNA4_RELEASE          ?= 0
 
 KEXT_CC  ?= clang
 KEXT_CXX ?= clang++
@@ -51,6 +53,7 @@ COMMON_KEXT_FLAGS := \
 	-D_FORTIFY_SOURCE=0 \
 	-DAPPLE -DNeXT -DDRIVER_PRIVATE -DKERNEL -DKERNEL_PRIVATE \
 	-DGARNET_BOOTKC_LATEBIND=$(GARNET_BOOTKC_LATEBIND) \
+	-DGARNET_BUILD_UUID_STR=\"$(GARNET_BUILD_UUID)\" \
 	-Wall -Wextra
 
 KEXT_CFLAGS := $(COMMON_KEXT_FLAGS) -std=c11
@@ -99,16 +102,20 @@ $(OBJ_DIR)/GarnetAccel.o: src/GarnetAccel.cpp src/garnet_accel_display_impl.inc 
 	@mkdir -p $(OBJ_DIR)
 	$(KEXT_CXX) $(KEXT_CXXFLAGS) -I$(GEN_DIR) -I$(GARNET_LAYOUT_OUT) -c $< -o $@
 
-$(OBJ_DIR)/accel_latebind.o: src/accel_latebind.cpp src/accel_latebind_delegates_accel.inc src/accel_latebind_delegates_fb.inc src/accel_latebind.hpp src/accel_latebind_pure.h src/garnetaccel_pure.h src/GarnetMetalOps.h src/GarnetDisplayOps.h src/GarnetBootArgs.h | check-mksdk
+$(OBJ_DIR)/accel_latebind.o: src/accel_latebind.cpp src/accel_latebind_delegates_accel.inc src/accel_latebind_delegates_fb.inc src/accel_latebind.hpp src/accel_latebind_pure.h src/garnetaccel_pure.h src/GarnetMetalOps.h src/GarnetDisplayOps.h src/GarnetBootArgs.h src/GarnetPciIds.h src/GarnetUserspaceABI.h | check-mksdk
 	@mkdir -p $(OBJ_DIR)
 	$(KEXT_CXX) $(KEXT_CXXFLAGS) -c $< -o $@
 
 $(PLIST): Info.plist
 	@mkdir -p $(dir $@)
+	@$(PYTHON) -c 'import re, sys; u, rel = sys.argv[1], int(sys.argv[2]); \
+		assert re.fullmatch(r"[0-9a-f]{32}", u), f"GARNET_BUILD_UUID must be 32 lowercase hex chars: {u!r}"; \
+		assert not (rel == 1 and u == "0" * 32), "RDNA4_RELEASE=1 forbids all-zero GARNET_BUILD_UUID"' \
+		"$(GARNET_BUILD_UUID)" "$(RDNA4_RELEASE)"
 ifeq ($(GARNET_BOOTKC_LATEBIND),1)
-	$(PYTHON) -c 'import plistlib, sys; d = plistlib.load(open(sys.argv[1], "rb")); d["OSBundleRequired"] = "Root"; d["GarnetBootKCLateBind"] = True; d["IOKitPersonalities"] = {}; libs = d.get("OSBundleLibraries", {}); libs.pop("com.apple.iokit.IOAcceleratorFamily2", None); libs.pop("com.apple.iokit.IOGraphicsFamily", None); libs["com.apple.kpi.bsd"] = "20.0.0"; plistlib.dump(d, open(sys.argv[2], "wb"))' $< $@
+	$(PYTHON) -c 'import plistlib, sys; d = plistlib.load(open(sys.argv[1], "rb")); d["OSBundleRequired"] = "Root"; d["GarnetBootKCLateBind"] = True; d["GarnetBuildUUID"] = sys.argv[3]; d["IOKitPersonalities"] = {}; libs = d.get("OSBundleLibraries", {}); libs.pop("com.apple.iokit.IOAcceleratorFamily2", None); libs.pop("com.apple.iokit.IOGraphicsFamily", None); libs["com.apple.kpi.bsd"] = "20.0.0"; plistlib.dump(d, open(sys.argv[2], "wb"))' $< $@ "$(GARNET_BUILD_UUID)"
 else
-	cp $< $@
+	$(PYTHON) -c 'import plistlib, sys; d = plistlib.load(open(sys.argv[1], "rb")); d["GarnetBuildUUID"] = sys.argv[3]; plistlib.dump(d, open(sys.argv[2], "wb"))' $< $@ "$(GARNET_BUILD_UUID)"
 endif
 
 $(BIN): $(OBJS)

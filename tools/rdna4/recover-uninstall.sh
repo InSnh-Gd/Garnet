@@ -23,7 +23,9 @@ SYSROOT=${GARNET_SYSROOT:-/}
 PGREP_BIN=${GARNET_PGREP_BIN:-/usr/bin/pgrep}
 PS_BIN=${GARNET_PS_BIN:-/bin/ps}
 IOREG_BIN=${GARNET_IOREG_BIN:-/usr/sbin/ioreg}
-PLISTBUDDY_BIN=${GARNET_PLISTBUDDY_BIN:-/usr/libexec/PlistBuddy}
+PLISTBUDDY_BIN=${GARNET_PLISTBUDDY:-${GARNET_PLISTBUDDY_BIN:-/usr/libexec/PlistBuddy}}
+LS_BIN=${GARNET_LS_BIN:-/bin/ls}
+ESP_CONFIG=${GARNET_ESP_CONFIG:-}
 WATCHDOG_WAIT_SEC=${GARNET_WATCHDOG_WAIT_SEC:-60}
 WATCHDOG_POLL_SEC=${GARNET_WATCHDOG_POLL_SEC:-2}
 WATCHDOG_DWELL_SEC=${GARNET_WATCHDOG_DWELL_SEC:-15}
@@ -31,8 +33,24 @@ WATCHDOG_DWELL_GRACE_POLLS=${GARNET_WATCHDOG_DWELL_GRACE_POLLS:-5}
 WATCHDOG_WS_U_RETRIES=${GARNET_WATCHDOG_WS_U_RETRIES:-3}
 WATCHDOG_AUTO_REBOOT=${GARNET_WATCHDOG_AUTO_REBOOT:-1}
 
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -f "$SCRIPT_DIR/deploy-common.sh" ]; then
+    _saved_logs_dir="$LOGS_DIR"
+    # shellcheck source=tools/rdna4/deploy-common.sh
+    . "$SCRIPT_DIR/deploy-common.sh"
+    LOGS_DIR="$_saved_logs_dir"
+    buddy="$PLISTBUDDY_BIN"
+elif [ -f "$SUPPORT_DIR/deploy-common.sh" ]; then
+    _saved_logs_dir="$LOGS_DIR"
+    # shellcheck source=tools/rdna4/deploy-common.sh
+    . "$SUPPORT_DIR/deploy-common.sh"
+    LOGS_DIR="$_saved_logs_dir"
+    buddy="$PLISTBUDDY_BIN"
+fi
+
 LOG_FILE=""
 COMPLETE_FILE=""
+RESIDUAL_PATHS=""
 
 log_line() {
     printf '%s [com.garnet.recovery] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG_FILE"
@@ -203,39 +221,105 @@ run_denylist_sync_phase() {
     return 0
 }
 
-cleanup_residual_vadriver() {
-    local sys_prefix="" va_path plist_path bid exec_name backups_root bak_dir
+full_sip_protects_gpubundles() {
+    if [ "$SYSROOT" != "/" ] && [ -z "${GARNET_CSRUTIL_BIN:-}" ]; then
+        return 1
+    fi
+    if declare -F sip_fs_protections_disabled >/dev/null 2>&1; then
+        ! sip_fs_protections_disabled
+        return $?
+    fi
+    return 1
+}
+
+path_is_unrestricted_subtree() {  # $1 bundle_path
+    local bundle=$1 out
+    [ -d "$bundle/Contents" ] && [ ! -L "$bundle/Contents" ] || return 1
+    out=$("$LS_BIN" -lOd "$bundle" "$bundle/Contents" 2>/dev/null || true)
+    [ -n "$out" ] || return 1
+    case "$out" in
+        *restricted*) return 1 ;;
+    esac
+    return 0
+}
+
+disable_esp_garnet_kexts() {
+    local cfg="$ESP_CONFIG" k
+    if [ -z "$cfg" ] && [ "$SYSROOT" = "/" ] && [ -f "/Volumes/EFI/EFI/OC/config.plist" ]; then
+        cfg="/Volumes/EFI/EFI/OC/config.plist"
+    fi
+    [ -n "$cfg" ] && [ -f "$cfg" ] && [ ! -L "$cfg" ] || return 0
+    if ! declare -F kernel_disable_bundle >/dev/null 2>&1; then
+        log_line "WARN: kernel_disable_bundle unavailable; cannot disable Garnet Kernel.Add entries in $cfg"
+        return 0
+    fi
+    buddy="$PLISTBUDDY_BIN"
+    for k in Garnet.kext GarnetAccel.kext GarnetPCIBarCompat.kext GarnetAnchorInjector.kext GarnetHDAU.kext; do
+        kernel_disable_bundle "$cfg" "$k" >> "$LOG_FILE" 2>&1 || true
+    done
+    log_line "Disabled Garnet Kernel.Add entries in $cfg for Full-SIP safe degradation"
+}
+
+handle_full_sip_residual_bundle() {  # $1 bundle_path
+    local bundle=$1
+    if path_is_unrestricted_subtree "$bundle"; then
+        rm -rf "$bundle/Contents/"* "$bundle/Contents/".[!.]* "$bundle/Contents/"..?* 2>/dev/null || true
+        log_line "Cleared unrestricted Contents/ subtree under $bundle (left inert directory)"
+    else
+        log_line "Preserved restricted subtree under $bundle untouched under Full SIP"
+    fi
+    printf 'RESIDUAL_RESTRICTED_PATH=%s\n' "$bundle"
+    log_line "RESIDUAL_RESTRICTED_PATH=$bundle"
+    log_line "Guidance: remove $bundle during a SIP Filesystem Protections unlock window (csr-active-config 0x0002/0x0003) or macOS Recovery Terminal."
+    if [ -z "$RESIDUAL_PATHS" ]; then
+        RESIDUAL_PATHS="$bundle"
+    else
+        RESIDUAL_PATHS="${RESIDUAL_PATHS}
+${bundle}"
+    fi
+}
+
+cleanup_residual_gpubundle() {  # $1 bundle_name, $2 expected_bid, $3 expected_exec, $4 backup_prefix
+    local bname=$1 exp_bid=$2 exp_exec=$3 bak_prefix=$4
+    local sys_prefix="" bpath plist_path bid exec_name backups_root bak_dir
     if [ "$SYSROOT" != "/" ]; then
         sys_prefix="${SYSROOT%/}"
     fi
-    va_path="${sys_prefix}/Library/GPUBundles/GarnetVADriver.bundle"
-    if [ ! -e "$va_path" ] && [ ! -L "$va_path" ]; then
+    bpath="${sys_prefix}/Library/GPUBundles/${bname}"
+    if [ ! -e "$bpath" ] && [ ! -L "$bpath" ]; then
         return 0
     fi
-    if [ -L "$va_path" ] || [ ! -d "$va_path" ]; then
-        log_line "ERROR: Refusing symbolic-link or non-directory $va_path during recovery uninstall"
+    if [ -L "$bpath" ] || [ ! -d "$bpath" ]; then
+        log_line "ERROR: Refusing symbolic-link or non-directory $bpath during recovery uninstall"
         return 1
     fi
-    plist_path="$va_path/Contents/Info.plist"
-    if [ -L "$va_path/Contents" ] || [ -L "$plist_path" ] || [ ! -f "$plist_path" ]; then
-        log_line "ERROR: Invalid GarnetVADriver.bundle plist at $va_path"
+    plist_path="$bpath/Contents/Info.plist"
+    if [ -L "$bpath/Contents" ] || [ -L "$plist_path" ] || [ ! -f "$plist_path" ]; then
+        log_line "ERROR: Invalid $bname plist at $bpath"
         return 1
     fi
     bid=$("$PLISTBUDDY_BIN" -c 'Print :CFBundleIdentifier' "$plist_path" 2>/dev/null || true)
     exec_name=$("$PLISTBUDDY_BIN" -c 'Print :CFBundleExecutable' "$plist_path" 2>/dev/null || true)
-    if [ "$bid" != "org.garnet.GarnetVADriver" ] || [ "$exec_name" != "GarnetVADriver" ]; then
-        log_line "ERROR: Refusing foreign bundle at $va_path (CFBundleIdentifier=${bid:-<none>}, CFBundleExecutable=${exec_name:-<none>})"
+    if [ "$bid" != "$exp_bid" ] || [ "$exec_name" != "$exp_exec" ]; then
+        log_line "ERROR: Refusing foreign bundle at $bpath (CFBundleIdentifier=${bid:-<none>}, CFBundleExecutable=${exec_name:-<none>})"
         return 1
     fi
+
+    if full_sip_protects_gpubundles; then
+        disable_esp_garnet_kexts
+        handle_full_sip_residual_bundle "$bpath"
+        return 0
+    fi
+
     backups_root="${sys_prefix}/Library/Application Support/Garnet/backups"
     if [ -L "${sys_prefix}/Library/Application Support/Garnet" ] || [ -L "$backups_root" ]; then
         log_line "ERROR: Refusing symbolic-link backups directory: $backups_root"
         return 1
     fi
     mkdir -p "$backups_root"
-    bak_dir=$(mktemp -d "$backups_root/recovery-vadriver.XXXXXXXX") || return 1
-    mv "$va_path" "$bak_dir/GarnetVADriver.bundle" || return 1
-    log_line "Backed up and removed residual $va_path -> $bak_dir/GarnetVADriver.bundle"
+    bak_dir=$(mktemp -d "$backups_root/${bak_prefix}.XXXXXXXX") || return 1
+    mv "$bpath" "$bak_dir/$bname" || return 1
+    log_line "Backed up and removed residual $bpath -> $bak_dir/$bname"
     return 0
 }
 
@@ -289,6 +373,14 @@ cleanup_residual_hdau_and_smc() {
     return 0
 }
 
+cleanup_residual_vadriver() {
+    cleanup_residual_gpubundle "GarnetVADriver.bundle" "org.garnet.GarnetVADriver" "GarnetVADriver" "recovery-vadriver"
+}
+
+cleanup_residual_metal_bundle() {
+    cleanup_residual_gpubundle "GarnetMetal.bundle" "org.garnet.metal" "GarnetMetal" "recovery-metal"
+}
+
 run_uninstall_phase() {
     local esp_status
     prepare_logs || exit 1
@@ -326,9 +418,14 @@ run_uninstall_phase() {
         GARNET_RECOVERY_DAEMON=1 "$ctl" uninstall >> "$LOG_FILE" 2>&1 || uninstall_rc=$?
     fi
 
-    if [ "$uninstall_rc" -ne 0 ]; then
+    if [ "$uninstall_rc" -ne 0 ] && [ "$uninstall_rc" -ne 3 ]; then
         log_line "ERROR: garnetctl uninstall exited $uninstall_rc"
         exit "$uninstall_rc"
+    fi
+
+    if ! cleanup_residual_metal_bundle; then
+        log_line "ERROR: residual GarnetMetal.bundle cleanup failed"
+        exit 1
     fi
 
     if ! cleanup_residual_vadriver; then
@@ -340,7 +437,7 @@ run_uninstall_phase() {
         exit 1
     fi
 
-    local now esp_modified next_step
+    local now esp_modified next_step final_status final_exit=0
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     if [ "$esp_status" = "restored" ]; then
         esp_modified=yes
@@ -350,16 +447,30 @@ run_uninstall_phase() {
         next_step="Mount your EFI partition and run: garnetctl restore-oc --strip-only --config /Volumes/EFI/EFI/OC/config.plist, then reboot."
     fi
 
-    cat > "$COMPLETE_FILE" <<EOF
-status=UNINSTALLED
-completed_at=$now
-esp_modified=$esp_modified
-auto_reboot=no
-next_step=$next_step
-EOF
+    if [ -n "$RESIDUAL_PATHS" ] || [ "$uninstall_rc" -eq 3 ]; then
+        final_status="UNINSTALLED_WITH_RESIDUAL"
+        final_exit=3
+        next_step="${next_step} Residual SF_RESTRICTED GPUBundles remain; remove them in a SIP Filesystem Protections unlock window (csr-active-config 0x0002/0x0003) or macOS Recovery Terminal."
+    else
+        final_status="UNINSTALLED"
+    fi
+
+    {
+        printf 'status=%s\n' "$final_status"
+        printf 'completed_at=%s\n' "$now"
+        printf 'esp_modified=%s\n' "$esp_modified"
+        printf 'auto_reboot=no\n'
+        printf 'next_step=%s\n' "$next_step"
+        if [ -n "$RESIDUAL_PATHS" ]; then
+            while IFS= read -r rpath; do
+                [ -n "$rpath" ] || continue
+                printf 'RESIDUAL_RESTRICTED_PATH=%s\n' "$rpath"
+            done <<< "$RESIDUAL_PATHS"
+        fi
+    } > "$COMPLETE_FILE"
     chmod 644 "$COMPLETE_FILE" 2>/dev/null || true
-    log_line "Recovery uninstall complete; staying on safe desktop (no auto-reboot). See $COMPLETE_FILE"
-    exit 0
+    log_line "Recovery uninstall complete (exit=$final_exit); staying on safe desktop (no auto-reboot). See $COMPLETE_FILE"
+    exit "$final_exit"
 }
 
 driver_watchdog_bypassed() {

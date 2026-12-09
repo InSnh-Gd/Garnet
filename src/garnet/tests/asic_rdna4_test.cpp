@@ -11,6 +11,7 @@
 #include <cstring>
 #include <vector>
 #include "amdgpu_asic.h"
+#include "GarnetPciIds.h"
 #include "fw/fw_table.h"
 
 using namespace amdgpu;
@@ -113,6 +114,37 @@ int main() {
            "non-kicker Navi 48 / Navi 44 revisions are not flagged as kicker");
     expect(n44->fallbackGeometry.max_shader_engines == 2 && n48->fallbackGeometry.max_shader_engines == 4, "fallback SE count 2 / 4");
     expect(n44->fallbackGeometry.valid && n48->fallbackGeometry.valid, "both fallback geometries valid");
+
+    // ---- single-source GARNET_IOPCI_PRIMARY_MATCH parity against amdgpu_asic ----
+    {
+        std::vector<uint32_t> expectedTokens;
+        for (const AsicInfo *a : { n48, n44 }) {
+            for (int j = 0; j < 4 && a->pciIds[j]; ++j) {
+                expectedTokens.push_back((static_cast<uint32_t>(a->pciIds[j]) << 16) | GARNET_PCI_VENDOR_AMD);
+            }
+        }
+        std::vector<uint32_t> macroTokens;
+        const char *p = GARNET_IOPCI_PRIMARY_MATCH;
+        while (*p) {
+            while (*p == ' ') ++p;
+            if (!*p) break;
+            uint32_t val = 0u;
+            int consumed = 0;
+            if (std::sscanf(p, "0x%x%n", &val, &consumed) != 1 || consumed <= 2) {
+                macroTokens.clear();
+                break;
+            }
+            macroTokens.push_back(val);
+            p += consumed;
+        }
+        expect(macroTokens == expectedTokens && macroTokens.size() == 3u,
+               "GARNET_IOPCI_PRIMARY_MATCH matches amdgpu_asic PCI device table item-for-item");
+        for (uint32_t tok : macroTokens) {
+            expect(asic_from_pci(static_cast<uint16_t>(tok & 0xFFFFu),
+                                 static_cast<uint16_t>(tok >> 16)) != nullptr,
+                   "every GARNET_IOPCI_PRIMARY_MATCH token resolves in asic_from_pci");
+        }
+    }
 
     const uint32_t harvested[4][2] = {{0x3f, 0xff}, {0xff, 0xfc}, {0xf3, 0xff}, {0xff, 0xcf}};
     const auto live = asic_active_cus(0x7550, 0xC0, 56, harvested);

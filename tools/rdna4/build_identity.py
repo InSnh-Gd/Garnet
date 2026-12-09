@@ -12,6 +12,7 @@ import plistlib
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1324,6 +1325,40 @@ def command_local_source(args):
         print("{}={}".format(key, value))
 
 
+def command_garnet_abi(args):
+    if not (0 <= args.uc <= 0xFFFFFFFF):
+        raise IdentityError(f"invalid --uc value: {args.uc}")
+    if not (0 <= args.native_major <= 0xFFFF):
+        raise IdentityError(f"invalid --native-major value: {args.native_major}")
+    if not (0 <= args.native_min_minor <= 0xFFFF):
+        raise IdentityError(f"invalid --native-min-minor value: {args.native_min_minor}")
+    uuid_str = args.build_uuid
+    if not re.fullmatch(r"[0-9a-f]{32}", uuid_str):
+        raise IdentityError(f"--build-uuid must be 32 lowercase hex characters: {uuid_str!r}")
+    payload = struct.pack(
+        "<4sHHIHH16s",
+        b"GRNA",
+        1,
+        0,
+        args.uc,
+        args.native_major,
+        args.native_min_minor,
+        bytes.fromhex(uuid_str),
+    )
+    if len(payload) != 32:
+        raise IdentityError(f"internal error: packed garnet-abi length {len(payload)} != 32")
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(payload)
+    os.chmod(out_path, 0o644)
+    verify = out_path.read_bytes()
+    if len(verify) != 32 or verify[:4] != b"GRNA":
+        raise IdentityError(f"garnet-abi verification failed for {out_path}")
+    print(f"garnet_abi.path={out_path}")
+    print(f"garnet_abi.size={len(verify)}")
+    print(f"garnet_abi.sha256={hashlib.sha256(verify).hexdigest()}")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="Verify standalone Garnet build outputs and local source inputs."
@@ -1391,6 +1426,14 @@ def build_parser():
     local_source.add_argument("--repo", required=True)
     local_source.add_argument("--output", required=True)
     local_source.set_defaults(func=command_local_source)
+
+    garnet_abi = subparsers.add_parser("garnet-abi")
+    garnet_abi.add_argument("--uc", type=int, required=True)
+    garnet_abi.add_argument("--native-major", type=int, required=True)
+    garnet_abi.add_argument("--native-min-minor", type=int, required=True)
+    garnet_abi.add_argument("--build-uuid", required=True)
+    garnet_abi.add_argument("--out", required=True)
+    garnet_abi.set_defaults(func=command_garnet_abi)
     return parser
 
 

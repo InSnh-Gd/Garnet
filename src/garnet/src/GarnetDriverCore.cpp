@@ -949,6 +949,18 @@ bool GarnetDriver::start(IOService *provider) {
 
     garnet_boot_deadline_mark(kBootPhaseStagePsp);
     pspSosAlive = stagePSP();
+    if (!firmwareReady) {
+        RDNA4LOG("start: firmware unavailable — aborting bringup fail-closed");
+        setProperty("Garnet,StartAbort", "firmware-unavailable");
+        garnet_webkit::uninstall();
+        unmapBars();
+        garnet_boot_deadline_disarm();
+        release_driver_slot(this);
+        gpuIndex = garnet_inst::kInvalidGpuIndex;
+        garnet_boot_cancel(this);
+        releaseBootHoldOnFail();
+        return false;
+    }
     const uint64_t tAfterPsp = core_now_ns();
 
     if (!assembleDeviceContext()) {

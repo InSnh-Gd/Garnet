@@ -5,6 +5,16 @@
 //  synthesis, and planted-defect fail-closed negative controls.
 //
 #include "syskc_latebind_pure.h"
+#include "GarnetNativeABI.h"
+#include "GarnetUserClientABI.h"
+#include "GarnetUserspaceABI.h"
+
+static_assert(garnet_uabi::kGarnetUabiExpectedUc == RDNA4_UC_ABI_VERSION,
+              "GarnetUserspaceABI.h ucAbi constant must match GarnetUserClientABI.h");
+static_assert(garnet_uabi::kGarnetUabiNativeMajor == GARNET_NATIVE_ABI_VERSION,
+              "GarnetUserspaceABI.h nativeMajor constant must match GarnetNativeABI.h");
+static_assert(garnet_uabi::kGarnetUabiNativeMinor == GARNET_NATIVE_ABI_MINOR,
+              "GarnetUserspaceABI.h nativeMinor constant must match GarnetNativeABI.h");
 
 #include <stdint.h>
 #include <stdio.h>
@@ -265,17 +275,25 @@ int main() {
     check("planted negative: 1-bit LC_UUID flip fails closed",
           verify_live_uuid(gfxUuid, liveUuid) == LateBindStatus::kUuidMismatch);
 
-    // 5. Gate 2A: x86_64 prologue & __TEXT range check
-    const uint8_t goodPrologue[4] = { 0x55u, 0x48u, 0x89u, 0xE5u };
-    const uint8_t badPrologue[4]  = { 0x90u, 0x90u, 0x90u, 0x90u };
+    // 5. Gate 2A: x86_64 prologue & __TEXT range check (including optional endbr64 prefix)
+    const uint8_t goodPrologue[8]     = { 0x55u, 0x48u, 0x89u, 0xE5u, 0x41u, 0x57u, 0x41u, 0x56u };
+    const uint8_t endbrPrologue[8]    = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu, 0x55u, 0x48u, 0x89u, 0xE5u };
+    const uint8_t endbrAltPrologue[8] = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu, 0x55u, 0x48u, 0x8Bu, 0xECu };
+    const uint8_t endbrBadPrologue[8] = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu, 0x90u, 0x90u, 0x90u, 0x90u };
+    const uint8_t badPrologue[8]      = { 0x90u, 0x90u, 0x90u, 0x90u, 0x90u, 0x90u, 0x90u, 0x90u };
     const uint64_t slidTextLo = kGfxVm + kSlide;
     const uint64_t slidTextHi = slidTextLo + 0x18000ULL;
     check("verify_x86_64_prologue passes for push rbp; mov rbp, rsp inside __TEXT",
           verify_x86_64_prologue(goodPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kOk);
-    check("planted negative: altered prologue bytes fail closed",
-          verify_x86_64_prologue(badPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kPrologueInvalid);
-    check("planted negative: address outside owning __TEXT fails closed",
-          verify_x86_64_prologue(goodPrologue, slidTextHi + 0x100ULL, slidTextLo, slidTextHi) == LateBindStatus::kPrologueOutsideText);
+    check("verify_x86_64_prologue accepts optional endbr64 prefix before frame prologue",
+          verify_x86_64_prologue(endbrPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kOk
+          && verify_x86_64_prologue(endbrAltPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kOk);
+    check("planted negative: altered prologue bytes (and endbr64 + garbage) fail closed",
+          verify_x86_64_prologue(badPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kPrologueInvalid
+          && verify_x86_64_prologue(endbrBadPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kPrologueInvalid);
+    check("planted negative: address outside owning __TEXT fails closed even with endbr64",
+          verify_x86_64_prologue(goodPrologue, slidTextHi + 0x100ULL, slidTextLo, slidTextHi) == LateBindStatus::kPrologueOutsideText
+          && verify_x86_64_prologue(endbrPrologue, slidTextHi + 0x100ULL, slidTextLo, slidTextHi) == LateBindStatus::kPrologueOutsideText);
 
     // 6. Gate 2B: 350-slot IOFramebuffer vtable structural check + planted defects
     constexpr uintptr_t kPureAddr = static_cast<uintptr_t>(0xFFFFFF8000123450ULL);
@@ -822,6 +840,43 @@ int main() {
             (void)tr.release_pci(0x3000ULL);
             check("overflow fails open to VESA recovery",
                   tr.globalReleased && tr.is_released(0x9999ULL, false));
+        }
+
+        // 12. GarnetBootFramebufferHold self-watchdog deadline & truth table
+        {
+            static_assert(kBootFbHoldDeadlineMs > kDeferredTimeoutMs,
+                          "BootFbHold self-watchdog must exceed deferred latebind timeout");
+            check("BootFbHold deadline strictly exceeds deferred latebind timeout",
+                  kBootFbHoldDeadlineMs == kDeferredTimeoutMs + 15000u);
+            check("hold_watchdog_decide releases to IONDRV when unpublished, unreleased, and active",
+                  hold_watchdog_decide(false, false, false) == HoldWatchdogAction::kReleaseToIondrv);
+            check("hold_watchdog_decide keeps when personality already published",
+                  hold_watchdog_decide(true, false, false) == HoldWatchdogAction::kKeep
+                  && hold_watchdog_decide(true, true, false) == HoldWatchdogAction::kKeep
+                  && hold_watchdog_decide(true, false, true) == HoldWatchdogAction::kKeep
+                  && hold_watchdog_decide(true, true, true) == HoldWatchdogAction::kKeep);
+            check("hold_watchdog_decide keeps when hold already released",
+                  hold_watchdog_decide(false, true, false) == HoldWatchdogAction::kKeep
+                  && hold_watchdog_decide(false, true, true) == HoldWatchdogAction::kKeep);
+            check("hold_watchdog_decide keeps when driver is stopping",
+                  hold_watchdog_decide(false, false, true) == HoldWatchdogAction::kKeep);
+        }
+
+        // 13. Build UUID format validation
+        {
+            check("build_uuid_well_formed accepts valid 32-char lowercase hex UUID",
+                  build_uuid_well_formed("0123456789abcdef0123456789abcdef", true));
+            check("build_uuid_well_formed accepts all-zero dev default unless rejectAllZero=true",
+                  build_uuid_well_formed("00000000000000000000000000000000", false)
+                  && !build_uuid_well_formed("00000000000000000000000000000000", true));
+            check("build_uuid_well_formed rejects null, uppercase, short, long, and non-hex",
+                  !build_uuid_well_formed(nullptr)
+                  && !build_uuid_well_formed("")
+                  && !build_uuid_well_formed("0123456789ABCDEF0123456789abcdef")
+                  && !build_uuid_well_formed("0123456789abcdef0123456789abcde")
+                  && !build_uuid_well_formed("0123456789abcdef0123456789abcdef0")
+                  && !build_uuid_well_formed("01234567-89ab-cdef-0123-456789abcdef")
+                  && !build_uuid_well_formed("0123456789abcdef0123456789abcdeg"));
         }
     }
 

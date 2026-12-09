@@ -12,7 +12,9 @@
 #include "syskc_latebind.hpp"
 #include "syskc_latebind_pure.h"
 #include "GarnetDriver.hpp"
+#include "GarnetPciIds.h"
 #include "GarnetPrimaryFramebuffer.hpp"
+#include "webkit_mmap_hook.hpp"
 #include "dcn/GarnetDisplayDdc.hpp"
 #include "amd/rdna4_log.h"
 
@@ -23,6 +25,7 @@
 #include <IOKit/IOService.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/OSAtomic.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSArray.h>
@@ -716,9 +719,11 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses, bool requestDemand
     };
     for (uint32_t i = 0u; i < 10u; ++i) {
         const uint64_t fnAddr = nonVirtAddrs[i];
-        st = verify_x86_64_prologue(
-            reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(fnAddr)),
-            fnAddr, textLo, textHi);
+        uint8_t prologue[8] {};
+        if (fnAddr >= textLo && fnAddr + 8ULL <= textHi) {
+            memcpy(prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(fnAddr)), 8u);
+        }
+        st = verify_x86_64_prologue(prologue, fnAddr, textLo, textHi);
         if (st != LateBindStatus::kOk) {
             freeGfxSymtab();
             return st;
@@ -1038,7 +1043,7 @@ void publish_primary_fb_personality(GarnetDriver *driver) {
         set_dict_str(dict, "CFBundleIdentifier", "org.garnet.driver") &&
         set_dict_str(dict, "IOClass", "AMDGarnetPrimaryFramebuffer") &&
         set_dict_str(dict, "IOMatchCategory", "IOFramebuffer") &&
-        set_dict_str(dict, "IOPCIPrimaryMatch", "0x75501002 0x75511002 0x75901002") &&
+        set_dict_str(dict, "IOPCIPrimaryMatch", GARNET_IOPCI_PRIMARY_MATCH) &&
         dict->setObject("IOProbeScore", scoreNum) &&
         set_dict_str(dict, "IOProviderClass", "IOPCIDevice") &&
         set_dict_str(dict, "device_type", "display") &&
@@ -1145,8 +1150,12 @@ void latebind_worker_main(void *arg, wait_result_t) {
 
     if (finalSt == LateBindStatus::kOk && compiled &&
         __atomic_load_n(&gState.stopping, __ATOMIC_ACQUIRE) == 0u) {
+        garnet_webkit::retry_deferred(driver);
         publish_primary_fb_personality(driver);
     } else if (compiled) {
+        if (__atomic_load_n(&gState.stopping, __ATOMIC_ACQUIRE) == 0u) {
+            garnet_webkit::retry_deferred(driver);
+        }
         release_boot_fb_hold(driver, /*triggerRematch=*/true);
     }
 
@@ -1490,6 +1499,13 @@ bool is_boot_fb_hold_released_for_pci(IOPCIDevice *pci) {
     return released;
 }
 
+HoldWatchdogAction evaluate_boot_fb_hold_watchdog(IOPCIDevice *pci, bool holdStopping) {
+    const bool published = (__atomic_load_n(&gState.personalityPublished, __ATOMIC_ACQUIRE) != 0u);
+    const bool released = is_boot_fb_hold_released_for_pci(pci);
+    const bool stopping = holdStopping || (__atomic_load_n(&gState.stopping, __ATOMIC_ACQUIRE) != 0u);
+    return hold_watchdog_decide(published, released, stopping);
+}
+
 } // namespace garnet_latebind
 
 #if GARNET_BOOTKC_LATEBIND
@@ -1499,9 +1515,40 @@ public:
     IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
+    void free() override;
+
+private:
+    static void watchdogCallback(thread_call_param_t p0, thread_call_param_t p1);
+
+    thread_call_t fWatchdog { nullptr };
+    IOPCIDevice  *fPci { nullptr };
+    uint32_t      fWatchdogArmed { 0u };
+    uint32_t      fStopping { 0u };
 };
 
 OSDefineMetaClassAndStructors(GarnetBootFramebufferHold, IOService)
+
+void GarnetBootFramebufferHold::watchdogCallback(thread_call_param_t p0, thread_call_param_t) {
+    auto *self = static_cast<GarnetBootFramebufferHold *>(p0);
+    if (!self) return;
+
+    const bool hadRef = (__atomic_exchange_n(&self->fWatchdogArmed, 0u, __ATOMIC_ACQ_REL) != 0u);
+    const bool holdStopping = (__atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) != 0u);
+    IOPCIDevice *pci = self->fPci;
+
+    if (pci &&
+        garnet_latebind::evaluate_boot_fb_hold_watchdog(pci, holdStopping) ==
+            garnet_latebind::HoldWatchdogAction::kReleaseToIondrv) {
+        self->setProperty("Garnet,BootFbHold", "watchdog-released");
+        RDNA4LOG("bootkc-latebind: GarnetBootFramebufferHold self-watchdog expired after %u ms — releasing to IONDRV",
+                 garnet_latebind::kBootFbHoldDeadlineMs);
+        garnet_latebind::release_boot_fb_hold_for_pci(pci, /*triggerRematch=*/true);
+    }
+
+    if (hadRef) {
+        self->release();
+    }
+}
 
 IOService *GarnetBootFramebufferHold::probe(IOService *provider, SInt32 *score) {
     uint32_t v = 1u;
@@ -1521,14 +1568,56 @@ IOService *GarnetBootFramebufferHold::probe(IOService *provider, SInt32 *score) 
 bool GarnetBootFramebufferHold::start(IOService *provider) {
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci || garnet_latebind::is_boot_fb_hold_released_for_pci(pci)) return false;
-    if (!IOService::start(provider)) return false;
+
+    fWatchdog = thread_call_allocate(&GarnetBootFramebufferHold::watchdogCallback, this);
+    if (!fWatchdog) {
+        RDNA4LOG("bootkc-latebind: GarnetBootFramebufferHold failed to allocate self-watchdog; declining hold");
+        return false;
+    }
+
+    if (!IOService::start(provider)) {
+        thread_call_free(fWatchdog);
+        fWatchdog = nullptr;
+        return false;
+    }
+
+    fPci = pci;
+    fPci->retain();
+    __atomic_store_n(&fStopping, 0u, __ATOMIC_RELEASE);
     setProperty("Garnet,BootFbHold", true);
-    RDNA4LOG("bootkc-latebind: GarnetBootFramebufferHold guarding IOFramebuffer slot on PCI provider");
+
+    AbsoluteTime deadline = 0;
+    clock_interval_to_deadline(garnet_latebind::kBootFbHoldDeadlineMs, kMillisecondScale, &deadline);
+    retain();
+    __atomic_store_n(&fWatchdogArmed, 1u, __ATOMIC_RELEASE);
+    (void)thread_call_enter_delayed(fWatchdog, deadline);
+
+    RDNA4LOG("bootkc-latebind: GarnetBootFramebufferHold guarding IOFramebuffer slot on PCI provider (watchdog=%u ms)",
+             garnet_latebind::kBootFbHoldDeadlineMs);
     return true;
 }
 
 void GarnetBootFramebufferHold::stop(IOService *provider) {
+    __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
+    if (fWatchdog && thread_call_cancel(fWatchdog)) {
+        if (__atomic_exchange_n(&fWatchdogArmed, 0u, __ATOMIC_ACQ_REL) != 0u) {
+            release();
+        }
+    }
     IOService::stop(provider);
+}
+
+void GarnetBootFramebufferHold::free() {
+    if (fWatchdog) {
+        (void)thread_call_cancel(fWatchdog);
+        thread_call_free(fWatchdog);
+        fWatchdog = nullptr;
+    }
+    if (fPci) {
+        fPci->release();
+        fPci = nullptr;
+    }
+    IOService::free();
 }
 #endif
 

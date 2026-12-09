@@ -17,8 +17,11 @@ namespace garnet_webkit {
 
 // Install the _mac_file_check_mmap hook (unless disabled by garnet-webkitgpu=0)
 // and publish IORegistry telemetry on `owner`. Safe to call once in start();
-// fails closed on any verification error without breaking driver startup.
+// under BootKC pre-mountroot, defers until retry_deferred() is invoked.
 void install(IOService *owner);
+
+// Complete a deferred BootKC install once the root volume is mounted.
+void retry_deferred(IOService *owner);
 
 // Restore original _mac_file_check_mmap bytes and drain active hook calls.
 // Safe to call unconditionally in stop().

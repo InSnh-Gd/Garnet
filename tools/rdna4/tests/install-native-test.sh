@@ -674,6 +674,13 @@ elif mode == "add-bootkc-payload":
             p = kb / "Contents/Info.plist"
             info = load(p)
             info["GarnetBootKCLateBind"] = True
+            if variant != "missing-uuid":
+                if variant == "uuid-mismatch" and kb == bk / accel:
+                    info["GarnetBuildUUID"] = "fedcba9876543210fedcba9876543210"
+                else:
+                    info["GarnetBuildUUID"] = "0123456789abcdef0123456789abcdef"
+            if kb == bk / garnet:
+                info["GarnetExternalFirmware"] = variant in ("external-fw", "missing-fw")
             dump(p, info)
     kext(payload / "optional/AMFIAnchor.kext", "org.b00t0x.AMFIAnchor", "AMFIAnchor", "0.1.0")
     inj_plist = payload / "optional/GarnetAnchorInjector.kext/Contents/Info.plist"
@@ -686,7 +693,7 @@ elif mode == "add-bootkc-payload":
             stream.write("TRUST_ANCHOR_ENABLED=1\nUSERSPACE_SIGNING=amfianchor-ca-rcodesign\n")
     fw = payload / "firmware"
     shutil.rmtree(fw, ignore_errors=True)
-    if variant != "missing-fw":
+    if variant in ("external-fw", "mixed-fw"):
         fw.mkdir(parents=True, exist_ok=True)
         blob = fw / "psp_14_0_2_sos.bin"
         blob.write_bytes(b"firmware-blob-fixture")
@@ -724,11 +731,15 @@ elif mode == "check-bootkc-installed":
     assert {"boot-args", "csr-active-config"} <= set(config["NVRAM"]["Delete"][guid])
     for name in (garnet, accel, "AMFIAnchor.kext", "GarnetAnchorInjector.kext"):
         assert (esp / "Kexts" / name).is_dir(), ("missing EFI bootkc kext", name)
+    expect_ext_fw = (len(sys.argv) > 3 and sys.argv[3] == "external-fw")
     fw_dir = root / "Library/Application Support/Garnet/firmware"
-    assert (fw_dir.lstat().st_mode & 0o777) == 0o755
-    for fname in ("psp_14_0_2_sos.bin", "manifest.sha256"):
-        fpath = fw_dir / fname
-        assert fpath.is_file() and (fpath.lstat().st_mode & 0o777) == 0o644, fpath
+    if expect_ext_fw:
+        assert (fw_dir.lstat().st_mode & 0o777) == 0o755
+        for fname in ("psp_14_0_2_sos.bin", "manifest.sha256"):
+            fpath = fw_dir / fname
+            assert fpath.is_file() and (fpath.lstat().st_mode & 0o777) == 0o644, fpath
+    else:
+        assert not fw_dir.exists(), f"unexpected firmware dir for embedded BootKC: {fw_dir}"
     assert (root / "Library/GPUBundles/GarnetMetal.bundle").is_dir()
     assert not (root / "Library/Extensions" / garnet).exists()
     assert not (root / "Library/Extensions" / accel).exists()
@@ -1635,6 +1646,29 @@ case_bootkc_rejections() {
     expect_failure 'requires externalized firmware directory' deploy install --check --mode bootkc
     assert_check_unchanged
 
+    fresh bootkc-mixed-fw
+    check add-bootkc-payload mixed-fw
+    before_check
+    expect_failure 'refusing stray firmware directory' deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    fresh bootkc-uuid-mismatch
+    check add-bootkc-payload uuid-mismatch
+    before_check
+    expect_failure 'GarnetBuildUUID mismatch' deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    fresh bootkc-missing-uuid
+    check add-bootkc-payload missing-uuid
+    before_check
+    expect_failure 'must declare GarnetBuildUUID' deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    fresh bootkc-external-fw
+    check add-bootkc-payload external-fw
+    deploy install --mode bootkc
+    check check-bootkc-installed external-fw
+
     fresh bootkc-invalid-mode
     before_check
     local rc=0
@@ -2260,10 +2294,9 @@ case_rdna4_navi48_no_flag_install() {
     deploy install --check --mode bootkc
     assert_check_unchanged
     grep -Fq 'PREFLIGHT PASS' "$base/output"
-    grep -Fq 'FIRMWARE_INSTALL=' "$base/output"
+    grep -Fq 'FIRMWARE_INSTALL=embedded' "$base/output"
     deploy install --mode bootkc
     check check-bootkc-installed
-    [ -f "$base/root/Library/Application Support/Garnet/firmware/psp_14_0_3_sos.bin" ]
     grep -Fqx 'TARGET_SILICON=navi48' "$base/root/Library/Application Support/Garnet/native/MANIFEST.txt"
     grep -Fqx 'TARGET_PCI_IDS=1002:7550,1002:7551' "$base/root/Library/Application Support/Garnet/native/MANIFEST.txt"
 }
@@ -2318,6 +2351,58 @@ SH
     GARNET_TEST_IOREG_OUT='    "csr-active-config" = <02000000>\n' \
         deploy install --mode bootkc
     check check-bootkc-installed
+
+    # 3b. EFI-only BootKC update succeeds under Full SIP (0x00000000) without touching /Library/GPUBundles.
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        deploy install --mode bootkc --efi-only
+    grep -Fq 'bootkc-efi-only:' "$base/output"
+
+    # 3c. In-place GPUBundle upgrade under Full SIP uses garnetctl install swap-dir when ls -lOd is unrestricted.
+    cat > "$sip_bin/ls-unrestricted" <<'SH'
+#!/usr/bin/env bash
+printf 'drwxr-xr-x  3 root  wheel  - 96 Jan  1 00:00 %s\n' "$2"
+SH
+    cat > "$sip_bin/ls-restricted" <<'SH'
+#!/usr/bin/env bash
+printf 'drwxr-xr-x  3 root  wheel  restricted 96 Jan  1 00:00 %s\n' "$2"
+SH
+    cat > "$sip_bin/garnetctl-swap" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$1" = install ] && [ "$2" = swap-dir ]
+a=$3; b=$4; tmp="${a}.swap-tmp.$$"
+mv "$a" "$tmp"
+mv "$b" "$a"
+mv "$tmp" "$b"
+SH
+    chmod 700 "$sip_bin/ls-unrestricted" "$sip_bin/ls-restricted" "$sip_bin/garnetctl-swap"
+
+    # Restricted runtime flag still blocks Full-SIP upgrade fail-closed.
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_LS_BIN="$sip_bin/ls-restricted" \
+    GARNET_CTL_BIN="$sip_bin/garnetctl-swap" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        expect_failure 'Full SIP protects /Library/GPUBundles (SF_RESTRICTED)' \
+        deploy install --mode bootkc
+
+    # Unrestricted runtime flag allows in-place swap-dir upgrade under Full SIP leaving Contents.new rollback source.
+    printf 'old-marker\n' > "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents/.old-marker"
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_LS_BIN="$sip_bin/ls-unrestricted" \
+    GARNET_CTL_BIN="$sip_bin/garnetctl-swap" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        deploy install --mode bootkc
+    grep -Fq 'inplace-upgrade: swapped' "$base/output"
+    [ -f "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents.new/.old-marker" ]
+    [ ! -e "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents/.old-marker" ]
+    rm -rf "$base/root/Library/GPUBundles/GarnetMetal.bundle/Contents.new"
 
     # 4. Full SIP blocks uninstall when /Library/GPUBundles/GarnetMetal.bundle is present.
     before_check

@@ -6,6 +6,10 @@
 //  Encapsulated behind garnet_webkit::{install, uninstall} to isolate hook
 //  installation from GarnetDriver and policy logic.
 //
+#ifndef GARNET_BOOTKC_LATEBIND
+#define GARNET_BOOTKC_LATEBIND 0
+#endif
+
 #include "webkit_mmap_hook.hpp"
 #include "webkit_mmap_hook_pure.h"
 #include "amd/rdna4_log.h"
@@ -308,19 +312,18 @@ int hooked_mac_file_check_mmap(void *cred, void *fg, int prot, int flags,
 
 void publish_telemetry(IOService *owner) {
     if (!owner) return;
+    const char *stName = garnet_webkit::status_name(gStatus);
     owner->setProperty("Garnet,WebKitMmapHook",
                        __atomic_load_n(&gInstalled, __ATOMIC_ACQUIRE) != 0u);
-    owner->setProperty("Garnet,WebKitMmapStatus", garnet_webkit::status_name(gStatus));
+    owner->setProperty("Garnet,WebKitMmapStatus", stName);
+    owner->setProperty("Garnet,WebKitHook", stName);
     owner->setProperty("Garnet,WebKitMmapPrologueBytes",
                        static_cast<uint64_t>(gPrologue.len), 32);
     owner->setProperty("Garnet,WebKitMmapRendezvous", gMpRendezvous != nullptr);
 }
 
-} // namespace
-
-namespace garnet_webkit {
-
-void install(IOService *owner) {
+void install_impl(IOService *owner, bool isRetry) {
+    using namespace garnet_webkit;
     if (__atomic_load_n(&gInstalled, __ATOMIC_ACQUIRE) != 0u) {
         publish_telemetry(owner);
         return;
@@ -343,9 +346,20 @@ void install(IOService *owner) {
     DiskSymbols disk {};
     const HookStatus symSt = read_disk_kernel_symbols(disk);
     if (symSt != HookStatus::kInstalled) {
-        gStatus = symSt;
-        amdgpu::rdna4_logf("Garnet: webkit-mmap: failed to read kernel LC_SYMTAB (%s); inactive\n",
-                           status_name(symSt));
+        if (symSt == HookStatus::kKernelOpenFailed) {
+            const HookStatus eff = classify_kernel_open_failure(GARNET_BOOTKC_LATEBIND != 0, isRetry);
+            gStatus = eff;
+            if (eff == HookStatus::kDeferredRootMount) {
+                amdgpu::rdna4_logf("Garnet: webkit-mmap: root volume not yet mounted; deferring until SysKC ready\n");
+            } else {
+                amdgpu::rdna4_logf("Garnet: webkit-mmap: failed to read kernel LC_SYMTAB (%s); inactive\n",
+                                   status_name(eff));
+            }
+        } else {
+            gStatus = symSt;
+            amdgpu::rdna4_logf("Garnet: webkit-mmap: failed to read kernel LC_SYMTAB (%s); inactive\n",
+                               status_name(symSt));
+        }
         publish_telemetry(owner);
         return;
     }
@@ -424,8 +438,27 @@ void install(IOService *owner) {
     publish_telemetry(owner);
 }
 
+} // namespace
+
+namespace garnet_webkit {
+
+void install(IOService *owner) {
+    install_impl(owner, /*isRetry=*/false);
+}
+
+void retry_deferred(IOService *owner) {
+    if (__atomic_load_n(&gInstalled, __ATOMIC_ACQUIRE) != 0u) return;
+    if (!should_retry_deferred(gStatus)) return;
+    install_impl(owner, /*isRetry=*/true);
+}
+
 void uninstall() {
-    if (__atomic_load_n(&gInstalled, __ATOMIC_ACQUIRE) == 0u) return;
+    if (__atomic_load_n(&gInstalled, __ATOMIC_ACQUIRE) == 0u) {
+        if (gStatus == HookStatus::kDeferredRootMount) {
+            gStatus = HookStatus::kUninstalled;
+        }
+        return;
+    }
 
     __atomic_store_n(&gVtXpcMmapOn, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gUninstalling, 1u, __ATOMIC_RELEASE);

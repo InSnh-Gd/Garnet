@@ -456,6 +456,20 @@ if [ -n "${VT_LIB}" ]; then
     install -m 755 "${VT_LIB}" "${BUNDLE}/Contents/MacOS/libgarnetvt.dylib"
 fi
 
+# Generate 32-byte read-only userspace G-ABI descriptor inside the signed bundle seal.
+GABI_UC="$(awk '/^#define[[:space:]]+RDNA4_UC_ABI_VERSION[[:space:]]+/ { gsub(/[uUlL]+$/, "", $3); print $3; exit }' "${REPO_ROOT}/src/garnet/src/GarnetUserClientABI.h")"
+GABI_NATIVE_MAJOR="$(awk '/^#define[[:space:]]+GARNET_NATIVE_ABI_VERSION[[:space:]]+/ { gsub(/[uUlL]+$/, "", $3); print $3; exit }' "${REPO_ROOT}/src/garnet/src/GarnetNativeABI.h")"
+GABI_NATIVE_MINOR="$(awk '/^#define[[:space:]]+GARNET_NATIVE_ABI_MINOR[[:space:]]+/ { gsub(/[uUlL]+$/, "", $3); print $3; exit }' "${REPO_ROOT}/src/garnet/src/GarnetNativeABI.h")"
+GABI_UUID="${GARNET_BUILD_UUID:-00000000000000000000000000000000}"
+GABI_OUT="${BUNDLE}/Contents/Resources/garnet-abi"
+python3 "${REPO_ROOT}/tools/rdna4/build_identity.py" garnet-abi \
+    --uc "${GABI_UC}" \
+    --native-major "${GABI_NATIVE_MAJOR}" \
+    --native-min-minor "${GABI_NATIVE_MINOR}" \
+    --build-uuid "${GABI_UUID}" \
+    --out "${GABI_OUT}" >/dev/null
+python3 -c 'import sys; from pathlib import Path; b = Path(sys.argv[1]).read_bytes(); assert len(b) == 32 and b[:4] == b"GRNA", f"invalid garnet-abi: len={len(b)} magic={b[:4]!r}"' "${GABI_OUT}"
+
 normalize_bundle_dylib_paths() {
     local bundle="$1"
     local bundle_bin="${bundle}/Contents/MacOS/GarnetMetal"

@@ -10,10 +10,16 @@
 #define GARNET_BOOTKC_LATEBIND 0
 #endif
 
+#ifndef GARNET_BUILD_UUID_STR
+#define GARNET_BUILD_UUID_STR "00000000000000000000000000000000"
+#endif
+
 #if GARNET_BOOTKC_LATEBIND
 
 #include "accel_latebind.hpp"
 #include "accel_latebind_pure.h"
+#include "GarnetPciIds.h"
+#include "GarnetUserspaceABI.h"
 #include "garnetaccel_pure.h"
 #include "GarnetDisplayOps.h"
 #include "GarnetMetalOps.h"
@@ -37,7 +43,9 @@
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/libkern.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSOrderedSet.h>
 #include <libkern/c++/OSSerialize.h>
@@ -226,6 +234,89 @@ bool set_accel_dict_str(OSDictionary *dict, const char *key, const char *val) {
     return ok;
 }
 
+bool read_exact_vnode(vnode_t vp, vfs_context_t ctx, off_t offset, void *buf, size_t len);
+
+garnet_uabi::GarnetUabiVerdict probe_userspace_abi(garnet_uabi::GarnetUabiDetail &detailOut, bool &gateBypassedOut) {
+    detailOut = garnet_uabi::GarnetUabiDetail {};
+    gateBypassedOut = false;
+
+    uint32_t gateArg = 1u;
+    if (PE_parse_boot_argn("garnet-uabi-gate", &gateArg, sizeof(gateArg)) && gateArg == 0u) {
+        gateBypassedOut = true;
+        return garnet_uabi::GarnetUabiVerdict::kOk;
+    }
+
+    vfs_context_t ctx = vfs_context_current();
+    if (!ctx) return garnet_uabi::GarnetUabiVerdict::kMissing;
+
+    vnode_t vp = nullptr;
+    if (vnode_open(garnet_uabi::kGarnetUabiPath, FREAD | O_NOFOLLOW, 0,
+                   VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0 || !vp) {
+        return garnet_uabi::GarnetUabiVerdict::kMissing;
+    }
+
+    bool attrsOk = false;
+    if (vnode_isreg(vp) != 0 && vnode_islnk(vp) == 0) {
+        struct vnode_attr va {};
+        VATTR_INIT(&va);
+        VATTR_WANTED(&va, va_uid);
+        VATTR_WANTED(&va, va_mode);
+        VATTR_WANTED(&va, va_data_size);
+        if (vnode_getattr(vp, &va, ctx) == 0 &&
+            VATTR_IS_SUPPORTED(&va, va_uid) &&
+            VATTR_IS_SUPPORTED(&va, va_mode) &&
+            VATTR_IS_SUPPORTED(&va, va_data_size) &&
+            va.va_uid == 0u &&
+            (va.va_mode & 0022u) == 0u &&
+            va.va_data_size == garnet_uabi::kGarnetUabiRecordBytes) {
+            attrsOk = true;
+        }
+    }
+
+    uint8_t raw[garnet_uabi::kGarnetUabiRecordBytes] {};
+    const bool readOk = attrsOk && read_exact_vnode(vp, ctx, 0, raw, sizeof(raw));
+    (void)vnode_close(vp, FREAD, ctx);
+    if (!readOk) {
+        return garnet_uabi::GarnetUabiVerdict::kBadFormat;
+    }
+
+    return garnet_uabi::garnet_uabi_check(raw, sizeof(raw),
+                                          garnet_uabi::kGarnetUabiExpectedUc,
+                                          garnet_uabi::kGarnetUabiNativeMajor,
+                                          garnet_uabi::kGarnetUabiNativeMinor,
+                                          &detailOut);
+}
+
+void publish_uabi_status_on_linked_pci(garnet_uabi::GarnetUabiVerdict verdict,
+                                       const garnet_uabi::GarnetUabiDetail &detail,
+                                       bool publishAccel) {
+    char abiStr[64] {};
+    if (verdict == garnet_uabi::GarnetUabiVerdict::kMismatch) {
+        snprintf(abiStr, sizeof(abiStr), "mismatch:%u.%u.%u",
+                 detail.ucAbi,
+                 static_cast<unsigned>(detail.nativeMajor),
+                 static_cast<unsigned>(detail.nativeMinMinor));
+    } else {
+        snprintf(abiStr, sizeof(abiStr), "%s", garnet_uabi::verdict_name(verdict));
+    }
+    const char *tierStr = publishAccel ? "full" : "display-only";
+
+    OSDictionary *match = IOService::serviceMatching("IOPCIDevice");
+    if (!match) return;
+    OSIterator *it = IOService::getMatchingServices(match);
+    match->release();
+    if (!it) return;
+    while (OSObject *obj = it->getNextObject()) {
+        IOService *svc = OSDynamicCast(IOService, obj);
+        if (!svc) continue;
+        if (svc->getProperty("Garnet,AccelLink") == kOSBooleanTrue) {
+            svc->setProperty("Garnet,UserspaceABI", abiStr);
+            svc->setProperty("Garnet,Tier", tierStr);
+        }
+    }
+    it->release();
+}
+
 void publish_deferred_accel_personalities() {
     if (__atomic_load_n(&gLate.stopping, __ATOMIC_ACQUIRE) != 0u ||
         !__atomic_load_n(&gLate.armed, __ATOMIC_ACQUIRE) ||
@@ -237,6 +328,17 @@ void publish_deferred_accel_personalities() {
                                      false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return;
     }
+
+    garnet_uabi::GarnetUabiDetail uabiDet {};
+    bool uabiBypassed = false;
+    const garnet_uabi::GarnetUabiVerdict uabiVerdict = probe_userspace_abi(uabiDet, uabiBypassed);
+    const bool publishAccel = (uabiVerdict == garnet_uabi::GarnetUabiVerdict::kOk);
+    publish_uabi_status_on_linked_pci(uabiVerdict, uabiDet, publishAccel);
+    IOLog("garnetaccel: userspace G-ABI gate=%s%s tier=%s\n",
+          garnet_uabi::verdict_name(uabiVerdict),
+          uabiBypassed ? " (garnet-uabi-gate=0)" : "",
+          publishAccel ? "full" : "display-only");
+
     auto buildFbPersonality = [](uint32_t dispIdx) -> OSDictionary * {
         OSDictionary *d = OSDictionary::withCapacity(6u);
         OSDictionary *pm = OSDictionary::withCapacity(1u);
@@ -255,31 +357,43 @@ void publish_deferred_accel_personalities() {
         return d;
     };
 
-    OSDictionary *accDict = OSDictionary::withCapacity(9u);
-    OSDictionary *propMatch = OSDictionary::withCapacity(1u);
-    OSNumber *scoreNum = OSNumber::withNumber(1000ULL, 32u);
+    // Publish secondary GarnetFramebuffer personalities unconditionally once armed.
     OSDictionary *fb1Dict = buildFbPersonality(1u);
     OSDictionary *fb2Dict = buildFbPersonality(2u);
-    OSArray *arr = OSArray::withCapacity(3u);
-    const bool built =
-        accDict && propMatch && scoreNum && fb1Dict && fb2Dict && arr &&
+    OSArray *fbArr = OSArray::withCapacity(2u);
+    if (fb1Dict && fb2Dict && fbArr &&
+        fbArr->setObject(fb1Dict) && fbArr->setObject(fb2Dict)) {
+        (void)gIOCatalogue->addDrivers(fbArr, /*doNubMatching=*/true);
+    }
+    if (fbArr) fbArr->release();
+    if (fb2Dict) fb2Dict->release();
+    if (fb1Dict) fb1Dict->release();
+
+    // Publish GarnetAccelerator only when the userspace G-ABI descriptor matches.
+    if (!publishAccel) {
+        return;
+    }
+
+    OSDictionary *accDict = OSDictionary::withCapacity(9u);
+    OSDictionary *propMatch = OSDictionary::withCapacity(2u);
+    OSNumber *scoreNum = OSNumber::withNumber(1000ULL, 32u);
+    OSArray *accArr = OSArray::withCapacity(1u);
+    const bool builtAcc =
+        accDict && propMatch && scoreNum && accArr &&
         propMatch->setObject("Garnet,AccelLink", kOSBooleanTrue) &&
+        set_accel_dict_str(propMatch, "Garnet,BuildUUID", GARNET_BUILD_UUID_STR) &&
         set_accel_dict_str(accDict, "CFBundleIdentifier", "org.garnet.accel") &&
         set_accel_dict_str(accDict, "IOClass", "GarnetAccelerator") &&
         set_accel_dict_str(accDict, "IOMatchCategory", "IOAccelerator") &&
-        set_accel_dict_str(accDict, "IOPCIPrimaryMatch", "0x75501002 0x75511002 0x75901002") &&
+        set_accel_dict_str(accDict, "IOPCIPrimaryMatch", GARNET_IOPCI_PRIMARY_MATCH) &&
         accDict->setObject("IOProbeScore", scoreNum) &&
         accDict->setObject("IOPropertyMatch", propMatch) &&
         set_accel_dict_str(accDict, "IOProviderClass", "IOPCIDevice") &&
         set_accel_dict_str(accDict, "MetalPluginClassName", "GarnetDevice") &&
         set_accel_dict_str(accDict, "MetalPluginName", "GarnetMetal") &&
-        arr->setObject(accDict) &&
-        arr->setObject(fb1Dict) &&
-        arr->setObject(fb2Dict);
-    if (built) (void)gIOCatalogue->addDrivers(arr, /*doNubMatching=*/true);
-    if (arr) arr->release();
-    if (fb2Dict) fb2Dict->release();
-    if (fb1Dict) fb1Dict->release();
+        accArr->setObject(accDict);
+    if (builtAcc) (void)gIOCatalogue->addDrivers(accArr, /*doNubMatching=*/true);
+    if (accArr) accArr->release();
     if (scoreNum) scoreNum->release();
     if (propMatch) propMatch->release();
     if (accDict) accDict->release();
@@ -471,14 +585,14 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
         initCfgFn.liveAddr    = accQ[initCfgIdx].diskAddr + slide;
         taskInitFn.liveAddr   = accQ[taskInitIdx].diskAddr + slide;
         fbHandleEvFn.liveAddr = gfxQ[fbHandleEvIdx].diskAddr + slide;
-        if (initCfgFn.liveAddr >= accTextLo && initCfgFn.liveAddr + 4ULL <= accTextHi) {
-            memcpy(initCfgFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(initCfgFn.liveAddr)), 4u);
+        if (initCfgFn.liveAddr >= accTextLo && initCfgFn.liveAddr + 8ULL <= accTextHi) {
+            memcpy(initCfgFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(initCfgFn.liveAddr)), 8u);
         }
-        if (taskInitFn.liveAddr >= accTextLo && taskInitFn.liveAddr + 4ULL <= accTextHi) {
-            memcpy(taskInitFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(taskInitFn.liveAddr)), 4u);
+        if (taskInitFn.liveAddr >= accTextLo && taskInitFn.liveAddr + 8ULL <= accTextHi) {
+            memcpy(taskInitFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(taskInitFn.liveAddr)), 8u);
         }
-        if (fbHandleEvFn.liveAddr >= gfxTextLo && fbHandleEvFn.liveAddr + 4ULL <= gfxTextHi) {
-            memcpy(fbHandleEvFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(fbHandleEvFn.liveAddr)), 4u);
+        if (fbHandleEvFn.liveAddr >= gfxTextLo && fbHandleEvFn.liveAddr + 8ULL <= gfxTextHi) {
+            memcpy(fbHandleEvFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(fbHandleEvFn.liveAddr)), 8u);
         }
     }
 
@@ -502,11 +616,11 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
             b.liveVtWithHdr = reinterpret_cast<const uintptr_t *>(static_cast<uintptr_t>(sq[1].diskAddr + slide));
             b.c2Addr = sq[2].diskAddr + slide;
             b.d2Addr = sq[3].diskAddr + slide;
-            if (b.c2Addr >= tLo && b.c2Addr + 4ULL <= tHi) {
-                memcpy(b.c2Prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(b.c2Addr)), 4u);
+            if (b.c2Addr >= tLo && b.c2Addr + 8ULL <= tHi) {
+                memcpy(b.c2Prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(b.c2Addr)), 8u);
             }
-            if (b.d2Addr >= tLo && b.d2Addr + 4ULL <= tHi) {
-                memcpy(b.d2Prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(b.d2Addr)), 4u);
+            if (b.d2Addr >= tLo && b.d2Addr + 8ULL <= tHi) {
+                memcpy(b.d2Prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(b.d2Addr)), 8u);
             }
         }
     }
@@ -526,6 +640,35 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
         gLate.armed = false;
         IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED IOFramebuffer::handleEvent prologue\n");
         return AccelLateBindVerdict::kNonVirtualPrologueInvalid;
+    }
+
+    uint8_t initCfgCode[kInitConfigScanBytes] {};
+    size_t initCfgScanLen = 0u;
+    if (initCfgFn.liveAddr >= accTextLo && initCfgFn.liveAddr < accTextHi) {
+        const uint64_t avail = accTextHi - initCfgFn.liveAddr;
+        initCfgScanLen = (avail < kInitConfigScanBytes) ? static_cast<size_t>(avail) : kInitConfigScanBytes;
+        memcpy(initCfgCode, reinterpret_cast<const void *>(static_cast<uintptr_t>(initCfgFn.liveAddr)), initCfgScanLen);
+    }
+    uint32_t derivedCfgOff = 0u;
+    const bool hasDerivedCfgOff = derive_config_offset_from_code(initCfgCode, initCfgScanLen, derivedCfgOff);
+    AccelConfigOffsetEvidence cfgEvidence {};
+    cfgEvidence.hasTable   = (!resolvedLayout.fromDynamicDiscovery && resolvedLayout.hasMatchedBuild);
+    cfgEvidence.tableOff   = cfgEvidence.hasTable ? kIOAccelConfigOffset : 0u;
+    cfgEvidence.hasDerived = hasDerivedCfgOff;
+    cfgEvidence.derivedOff = derivedCfgOff;
+    if (reconcile_accel_config_offset(cfgEvidence,
+                                      resolvedLayout.classes[kClsAccelerator].parentSize,
+                                      resolvedLayout.fromDynamicDiscovery) != ConfigOffsetDecision::kOk) {
+        freeSymtabs();
+        IOFree(sc, sizeof(*sc));
+        gLate.armed = false;
+        IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED IOAccelConfig offset mismatch "
+              "(dynamic=%u hasTable=%u tableOff=%#x hasDerived=%u derivedOff=%#x parentSize=%#x)\n",
+              resolvedLayout.fromDynamicDiscovery ? 1u : 0u,
+              cfgEvidence.hasTable ? 1u : 0u, cfgEvidence.tableOff,
+              cfgEvidence.hasDerived ? 1u : 0u, cfgEvidence.derivedOff,
+              resolvedLayout.classes[kClsAccelerator].parentSize);
+        return AccelLateBindVerdict::kLayoutMismatch;
     }
 
     uintptr_t pureVirtAddr = 0u;

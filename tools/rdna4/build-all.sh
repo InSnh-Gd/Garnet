@@ -808,6 +808,11 @@ GARNET_BUILD_HDAU=$(resolve_build_hdau "${GARNET_BUILD_HDAU:-}") \
     || fail "GARNET_BUILD_HDAU must be 0 or 1: ${GARNET_BUILD_HDAU:-}"
 GARNET_BUILD_SMC=$(resolve_build_smc "${GARNET_BUILD_SMC:-}") \
     || fail "GARNET_BUILD_SMC must be 0 or 1: ${GARNET_BUILD_SMC:-}"
+GARNET_BOOTKC_EXTERNAL_FW=${GARNET_BOOTKC_EXTERNAL_FW:-0}
+case "$GARNET_BOOTKC_EXTERNAL_FW" in
+    0|1) ;;
+    *) fail "GARNET_BOOTKC_EXTERNAL_FW must be 0 or 1: $GARNET_BOOTKC_EXTERNAL_FW";;
+esac
 GARNET_BUILD_ZINK_GL=${GARNET_BUILD_ZINK_GL:-0}
 case "$GARNET_BUILD_ZINK_GL" in
     0|1) ;;
@@ -1134,23 +1139,44 @@ record_input GARNET_XLATE_LIB "$GARNET_XLATE_LIB"
 if [ -n "${GARNET_VT_LIB:-}" ]; then
     record_input GARNET_VT_LIB "$GARNET_VT_LIB"
 fi
+if [ -z "${GARNET_BUILD_UUID:-}" ]; then
+    if command -v uuidgen >/dev/null 2>&1; then
+        GARNET_BUILD_UUID=$(uuidgen | tr -d '-' | tr 'A-F' 'a-f')
+    else
+        GARNET_BUILD_UUID=$(python3 -c 'import uuid; print(uuid.uuid4().hex)')
+    fi
+fi
+case "$GARNET_BUILD_UUID" in
+    *[!0-9a-f]*) fail "GARNET_BUILD_UUID must be 32 lowercase hex characters: $GARNET_BUILD_UUID";;
+esac
+[ "${#GARNET_BUILD_UUID}" -eq 32 ] || fail "GARNET_BUILD_UUID must be 32 lowercase hex characters: $GARNET_BUILD_UUID"
+if [ "$RDNA4_RELEASE" = 1 ] && [ "$GARNET_BUILD_UUID" = "00000000000000000000000000000000" ]; then
+    fail 'RDNA4_RELEASE=1 forbids all-zero GARNET_BUILD_UUID'
+fi
+export GARNET_BUILD_UUID
+
 export GARNET_RADV_LIB GARNET_XLATE_LIB GARNET_VT_LIB RDNA4_VK_INC GARNET_KC_WORK GARNET_FFX_SDK GARNET_FSR3_SHADERS
-make -C "$repo/src/garnet" all "CHIPS=$CHIPS" "MKSDK=$MKSDK" "BUILD=$work/garnet" >&2
+make -C "$repo/src/garnet" all "CHIPS=$CHIPS" "MKSDK=$MKSDK" "BUILD=$work/garnet" \
+    "GARNET_BUILD_UUID=$GARNET_BUILD_UUID" "RDNA4_RELEASE=$RDNA4_RELEASE" >&2
 if [ "$GARNET_BUILD_HDAU" = 1 ]; then
     make -C "$repo/src/garnet-hdau" all "MKSDK=$MKSDK" "BUILD=$work/hdau" >&2
 fi
 GARNET_MKSDK="$MKSDK" make -C "$repo/src/garnet-accel" all "MKSDK=$MKSDK" \
-    "GARNET_LAYOUT_OUT=$GARNET_LAYOUT_OUT" "GARNET_KC_WORK=$GARNET_KC_WORK" "BUILD=$work/accel" >&2
+    "GARNET_LAYOUT_OUT=$GARNET_LAYOUT_OUT" "GARNET_KC_WORK=$GARNET_KC_WORK" "BUILD=$work/accel" \
+    "GARNET_BUILD_UUID=$GARNET_BUILD_UUID" "RDNA4_RELEASE=$RDNA4_RELEASE" >&2
 if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
     bootkc_fw_src="$repo/src/garnet/firmware"
-    make -C "$repo/src/garnet" all "CHIPS=$CHIPS" "MKSDK=$MKSDK" "BUILD=$work/bootkc-garnet" \
-        "FW_DIR=$bootkc_fw_src" GARNET_BOOTKC_LATEBIND=1 GARNET_EMBED_FW=0 >&2
+    bootkc_embed_fw=1
+    [ "$GARNET_BOOTKC_EXTERNAL_FW" = 1 ] && bootkc_embed_fw=0
+    make -C "$repo/src/garnet" all "CHIPS=navi48 navi44" "MKSDK=$MKSDK" "BUILD=$work/bootkc-garnet" \
+        "FW_DIR=$bootkc_fw_src" GARNET_BOOTKC_LATEBIND=1 "GARNET_EMBED_FW=$bootkc_embed_fw" \
+        "GARNET_BUILD_UUID=$GARNET_BUILD_UUID" "RDNA4_RELEASE=$RDNA4_RELEASE" >&2
     if [ "$GARNET_BUILD_HDAU" = 1 ]; then
         make -C "$repo/src/garnet-hdau" bootkc "MKSDK=$MKSDK" "BUILD=$work/bootkc-hdau" >&2
     fi
     make -C "$repo/src/garnet-accel" all "MKSDK=$MKSDK" "BUILD=$work/bootkc-accel" \
         "GARNET_LAYOUT_OUT=$GARNET_LAYOUT_OUT" "GARNET_KC_WORK=$GARNET_KC_WORK" \
-        GARNET_BOOTKC_LATEBIND=1 >&2
+        GARNET_BOOTKC_LATEBIND=1 "GARNET_BUILD_UUID=$GARNET_BUILD_UUID" "RDNA4_RELEASE=$RDNA4_RELEASE" >&2
 fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     make -C "$repo/src/garnet-pci-compat" all "MKSDK=$MKSDK" "BUILD=$work/pcibarcompat" SIGN=1 >&2
@@ -1173,16 +1199,19 @@ if [ "$GARNET_BUILD_HDAU" = 1 ]; then
     cp -R "$work/hdau/GarnetHDAU.kext" "$payload/"
 fi
 if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
-    mkdir -p "$payload/optional/bootkc" "$payload/firmware"
+    mkdir -p "$payload/optional/bootkc"
     cp -R "$work/bootkc-garnet/Garnet.kext" "$work/bootkc-accel/GarnetAccel.kext" "$payload/optional/bootkc/"
     if [ "$GARNET_BUILD_HDAU" = 1 ]; then
         cp -R "$work/bootkc-hdau/GarnetHDAU.kext" "$payload/optional/bootkc/"
     fi
-    cp "$work/bootkc-garnet/firmware/manifest.sha256" "$payload/firmware/"
-    while read -r digest blob; do
-        cp "$bootkc_fw_src/$blob" "$payload/firmware/"
-    done < "$payload/firmware/manifest.sha256"
-    (cd "$payload/firmware" && shasum -a 256 -c manifest.sha256 >&2)
+    if [ "$GARNET_BOOTKC_EXTERNAL_FW" = 1 ]; then
+        mkdir -p "$payload/firmware"
+        cp "$work/bootkc-garnet/firmware/manifest.sha256" "$payload/firmware/"
+        while read -r digest blob; do
+            cp "$bootkc_fw_src/$blob" "$payload/firmware/"
+        done < "$payload/firmware/manifest.sha256"
+        (cd "$payload/firmware" && shasum -a 256 -c manifest.sha256 >&2)
+    fi
 fi
 release_layout_id=
 release_short_id=
@@ -1724,8 +1753,8 @@ fi
 {
     cat "$work/delivery-manifest.txt"
     printf '#\n# Payload and build provenance\n'
-    printf 'REPOSITORY=%s%s\nREPOSITORY_HEAD=%s%s\nCHIPS=%s\n' \
-        "$description" "$dirty" "$head" "$dirty" "$CHIPS"
+    printf 'REPOSITORY=%s%s\nREPOSITORY_HEAD=%s%s\nCHIPS=%s\nGARNET_BUILD_UUID=%s\n' \
+        "$description" "$dirty" "$head" "$dirty" "$CHIPS" "$GARNET_BUILD_UUID"
     cat "$work/local-source-identity.txt"
     printf 'LOCAL_SOURCE_MANIFEST=LOCAL-SOURCE-MANIFEST.txt\n'
     printf 'LOCAL_SOURCE_MANIFEST_SHA256=%s\n' "$local_source_sha"

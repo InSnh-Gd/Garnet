@@ -1326,4 +1326,153 @@ for cleaned44 in \
     [ ! -e "$cleaned44" ] && [ ! -L "$cleaned44" ] || fail "Case 44 left residual kext after recovery uninstall: $cleaned44"
 done
 
-printf 'PASS recover-uninstall-test (44/44 cases)\n'
+# Case 45: Full-SIP degraded uninstall with restricted /Library/GPUBundles/* -> disables OC Garnet Kernel.Add entries,
+# leaves restricted bundle untouched (no mv), prints RESIDUAL_RESTRICTED_PATH=, continues cleanup, and exits 3.
+STATE45="$WORK/state45"
+LOGS45="$WORK/logs45"
+SYS45="$WORK/sysroot45"
+mkdir -p "$SYS45/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS" \
+         "$SYS45/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS" \
+         "$WORK/esp45/EFI/OC"
+cat > "$SYS45/Library/GPUBundles/GarnetMetal.bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>org.garnet.metal</string>
+  <key>CFBundleExecutable</key><string>GarnetMetal</string>
+</dict></plist>
+PLIST
+printf 'metal-bin' > "$SYS45/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal"
+cat > "$SYS45/Library/GPUBundles/GarnetVADriver.bundle/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>org.garnet.GarnetVADriver</string>
+  <key>CFBundleExecutable</key><string>GarnetVADriver</string>
+</dict></plist>
+PLIST
+printf 'va-bin' > "$SYS45/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver"
+cat > "$WORK/esp45/EFI/OC/config.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Kernel</key><dict><key>Add</key><array>
+    <dict><key>BundlePath</key><string>Lilu.kext</string><key>Enabled</key><true/></dict>
+    <dict><key>BundlePath</key><string>Garnet.kext</string><key>Enabled</key><true/></dict>
+    <dict><key>BundlePath</key><string>GarnetAccel.kext</string><key>Enabled</key><true/></dict>
+  </array></dict>
+</dict></plist>
+PLIST
+cat > "$WORK/mock-csrutil-full" <<'SH'
+#!/usr/bin/env bash
+printf 'System Integrity Protection status: enabled.\n'
+SH
+cat > "$WORK/mock-ls-restricted" <<'SH'
+#!/usr/bin/env bash
+printf 'drwxr-xr-x  3 root  wheel  restricted 96 Jan  1 00:00 %s\n' "$2"
+SH
+cat > "$WORK/mock-plistbuddy" <<'PY'
+#!/usr/bin/env python3
+import plistlib, sys
+cmd = sys.argv[2]
+path = sys.argv[3]
+with open(path, "rb") as f:
+    data = plistlib.load(f)
+parts = cmd.split()
+action = parts[0]
+kp = [p for p in parts[1].split(":") if p]
+def get_node(root, keys):
+    cur = root
+    for k in keys:
+        cur = cur[int(k)] if isinstance(cur, list) else cur[k]
+    return cur
+if action == "Print":
+    v = get_node(data, kp)
+    if isinstance(v, bool):
+        print("true" if v else "false")
+    elif isinstance(v, list):
+        print("Array {")
+        for item in v:
+            print("    Dict {")
+        print("}")
+    else:
+        print(v)
+elif action == "Set":
+    parent = get_node(data, kp[:-1])
+    val = parts[2]
+    if val == "false":
+        val = False
+    elif val == "true":
+        val = True
+    key = int(kp[-1]) if isinstance(parent, list) else kp[-1]
+    parent[key] = val
+    with open(path, "wb") as f:
+        plistlib.dump(data, f)
+PY
+chmod 755 "$WORK/mock-csrutil-full" "$WORK/mock-ls-restricted" "$WORK/mock-plistbuddy"
+
+seed "$STATE45" "$ACTION_KEY" 'uninstall' "$STATUS_KEY" 'skipped-no-backup'
+: > "$WORK/nvram45.log"
+: > "$WORK/ctl45.log"
+printf 'com.apple.kpi.bsd\n' > "$WORK/km45.out"
+: > "$WORK/ioreg45.out"
+rc45=0
+out45=$(
+MOCK_NVRAM_STATE="$STATE45" MOCK_NVRAM_LOG="$WORK/nvram45.log" \
+MOCK_KMUTIL_OUT="$WORK/km45.out" MOCK_IOREG_OUT="$WORK/ioreg45.out" MOCK_CTL_LOG="$WORK/ctl45.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_CSRUTIL_BIN="$WORK/mock-csrutil-full" GARNET_LS_BIN="$WORK/mock-ls-restricted" \
+GARNET_PLISTBUDDY_BIN="$WORK/mock-plistbuddy" GARNET_ESP_CONFIG="$WORK/esp45/EFI/OC/config.plist" \
+GARNET_LOGS_DIR="$LOGS45" GARNET_SYSROOT="$SYS45" \
+    bash "$SCRIPT"
+) || rc45=$?
+[ "$rc45" -eq 3 ] || fail "Case 45 expected exit 3 under Full SIP, got $rc45"
+printf '%s\n' "$out45" | grep -Fq "RESIDUAL_RESTRICTED_PATH=$SYS45/Library/GPUBundles/GarnetMetal.bundle" \
+    || fail "Case 45 missing RESIDUAL_RESTRICTED_PATH for GarnetMetal.bundle"
+printf '%s\n' "$out45" | grep -Fq "RESIDUAL_RESTRICTED_PATH=$SYS45/Library/GPUBundles/GarnetVADriver.bundle" \
+    || fail "Case 45 missing RESIDUAL_RESTRICTED_PATH for GarnetVADriver.bundle"
+[ -f "$SYS45/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal" ] \
+    || fail "Case 45 must not touch restricted bundle subtree"
+[ -f "$SYS45/Library/GPUBundles/GarnetVADriver.bundle/Contents/MacOS/GarnetVADriver" ] \
+    || fail "Case 45 must not touch restricted VA bundle subtree"
+python3 -c 'import plistlib, sys; d = plistlib.load(open(sys.argv[1], "rb")); m = {e["BundlePath"]: e["Enabled"] for e in d["Kernel"]["Add"]}; assert m == {"Lilu.kext": True, "Garnet.kext": False, "GarnetAccel.kext": False}, m' \
+    "$WORK/esp45/EFI/OC/config.plist" || fail "Case 45 did not disable Garnet Kernel.Add entries on ESP"
+grep -Fqx 'status=UNINSTALLED_WITH_RESIDUAL' "$LOGS45/recovery-complete.txt" \
+    || fail "Case 45 missing UNINSTALLED_WITH_RESIDUAL status"
+
+# Case 46: Full-SIP degraded uninstall when Contents/ subtree is unrestricted -> clears Contents/ leaving inert dir and exits 3.
+STATE46="$WORK/state46"
+LOGS46="$WORK/logs46"
+SYS46="$WORK/sysroot46"
+mkdir -p "$SYS46/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS"
+cp "$SYS45/Library/GPUBundles/GarnetMetal.bundle/Contents/Info.plist" "$SYS46/Library/GPUBundles/GarnetMetal.bundle/Contents/Info.plist"
+printf 'metal-bin' > "$SYS46/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal"
+cat > "$WORK/mock-ls-unrestricted" <<'SH'
+#!/usr/bin/env bash
+printf 'drwxr-xr-x  3 root  wheel  - 96 Jan  1 00:00 %s\n' "$2"
+SH
+chmod 755 "$WORK/mock-ls-unrestricted"
+seed "$STATE46" "$ACTION_KEY" 'uninstall' "$STATUS_KEY" 'restored'
+: > "$WORK/nvram46.log"
+: > "$WORK/ctl46.log"
+rc46=0
+out46=$(
+MOCK_NVRAM_STATE="$STATE46" MOCK_NVRAM_LOG="$WORK/nvram46.log" \
+MOCK_KMUTIL_OUT="$WORK/km45.out" MOCK_IOREG_OUT="$WORK/ioreg45.out" MOCK_CTL_LOG="$WORK/ctl46.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_CSRUTIL_BIN="$WORK/mock-csrutil-full" GARNET_LS_BIN="$WORK/mock-ls-unrestricted" \
+GARNET_PLISTBUDDY_BIN="$WORK/mock-plistbuddy" \
+GARNET_LOGS_DIR="$LOGS46" GARNET_SYSROOT="$SYS46" \
+    bash "$SCRIPT"
+) || rc46=$?
+[ "$rc46" -eq 3 ] || fail "Case 46 expected exit 3 for unrestricted-subtree Full SIP cleanup, got $rc46"
+[ -d "$SYS46/Library/GPUBundles/GarnetMetal.bundle/Contents" ] || fail "Case 46 removed Contents dir itself"
+[ ! -e "$SYS46/Library/GPUBundles/GarnetMetal.bundle/Contents/MacOS/GarnetMetal" ] || fail "Case 46 did not clear unrestricted Contents/ payload"
+printf '%s\n' "$out46" | grep -Fq "RESIDUAL_RESTRICTED_PATH=$SYS46/Library/GPUBundles/GarnetMetal.bundle" \
+    || fail "Case 46 missing RESIDUAL_RESTRICTED_PATH output"
+
+printf 'PASS recover-uninstall-test (46/46 cases)\n'
