@@ -659,7 +659,7 @@ struct ResizeSnapshot {
 	bool crbCaptured { false };
 };
 
-inline void captureResizeSnapshot(const ResizeIo &io, uint32_t otg, uint32_t optcDataSrc,
+__attribute__((noinline)) inline void captureResizeSnapshot(const ResizeIo &io, uint32_t otg, uint32_t optcDataSrc,
                                   ResizeSnapshot *s) {
 	if (!s || otg >= rdna4det::kNumPipes) return;
 	*s = ResizeSnapshot {};
@@ -773,7 +773,7 @@ inline void captureResizeSnapshot(const ResizeIo &io, uint32_t otg, uint32_t opt
 	s->valid = true;
 }
 
-inline bool restoreResizeSnapshotLocked(const ResizeIo &io, const ResizeSnapshot &s, bool restoreRoute) {
+__attribute__((noinline)) inline bool restoreResizeSnapshotLocked(const ResizeIo &io, const ResizeSnapshot &s, bool restoreRoute) {
 	if (!s.valid || s.otg >= rdna4det::kNumPipes) return false;
 	const uint32_t hb = s.otg * rdna4det::kSeg2HubpStride;
 	const uint32_t dp = s.otg * kSeg2DppStride;

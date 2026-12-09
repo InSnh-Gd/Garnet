@@ -354,7 +354,7 @@ inline bool disableHpoLink(const HpoHw &hw, uint32_t le) {
 // ---- DP 2.0/2.1 Section 3.5.2.16.1 128b/132b Link Training State Machine ----
 // Non-blocking: strictly honors monotonic `deadlineUs`, checks live HPD, fast-aborts on dead AUX,
 // and derives every training wait from sink DPCD 0x2216 (never hardcoded sink delays).
-inline TrainResult trainUhbrLink(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
+__attribute__((noinline)) inline TrainResult trainUhbrLink(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
                                  const rdna4aux::DpcdCaps &dpcd, uint8_t rateCode,
                                  uint8_t lanes, uint32_t se, uint32_t le,
                                  uint64_t deadlineUs = 0ULL) {
@@ -573,7 +573,7 @@ inline TrainResult trainUhbrLink(const HpoHw &hw, const rdna4aux::ActiveOutput &
 }
 
 // ---- Mandatory DP 2.0 SST-over-MST Payload Table + SAT + ACT + VC_RATE Allocation ----
-inline bool programUhbrPayload(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
+__attribute__((noinline)) inline bool programUhbrPayload(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
                                uint32_t se, uint32_t le, const PayloadPlan &plan,
                                uint16_t hblankMinSym, uint64_t deadlineUs = 0ULL) {
 	if (!plan.valid || plan.slots == 0u || plan.slots > 63u || se >= 4u || le >= 4u || !out.auxValid) {
@@ -672,7 +672,7 @@ inline bool enableHpoStream(const HpoHw &hw, uint32_t se, uint32_t le) {
 }
 
 // Program DP 2.0 Section 2.7.4.1 MSA0..8 and VID_PIXEL_FORMAT on DP_SYM32_ENC{se}.
-inline bool programHpoStreamMsa(const HpoHw &hw, uint32_t se, const rdna4edidmodes::DetailedTiming &t,
+__attribute__((noinline)) inline bool programHpoStreamMsa(const HpoHw &hw, uint32_t se, const rdna4edidmodes::DetailedTiming &t,
                                 uint32_t bpc, bool compressed, bool useVscSdp = false,
                                 bool doubleBuffer = false) {
 	if (se >= 4u || t.width == 0u || t.height == 0u || t.hBlank == 0u || t.vBlank == 0u) return false;
@@ -790,7 +790,7 @@ inline bool disableHpoStream(const HpoHw &hw, uint32_t se) {
 }
 
 // Cleanly tear down HPO DP back to DIO (8b/10b) and optionally reset DPCD 0x0108 = 0x01.
-inline void teardownHpoToDio(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
+__attribute__((noinline)) inline void teardownHpoToDio(const HpoHw &hw, const rdna4aux::ActiveOutput &out,
                              uint32_t se, uint32_t le, uint32_t phy, bool resetDpcdTo8b10b) {
 	if (se < 4u) {
 		(void)blankHpoStream(hw, se);

@@ -686,7 +686,7 @@ inline bool selectMinUhbrLink(const rdna4aux::DpcdCaps &dpcd, uint64_t requiredK
 //   - Preserves 8b/10b DIO uncompressed when the mode already fits cleanly in 8b/10b;
 //   - Prefers uncompressed DP 2.0/2.1 UHBR over DSC when sink advertises UHBR (strictly fail-closed);
 //   - Falls back monotonically down advertised UHBR rates (uncompressed or +DSC) and then 8b/10b (uncompressed or +DSC).
-inline LinkFallbackLadder buildLinkFallbackLadder(const rdna4edidmodes::DetailedTiming &t,
+__attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(const rdna4edidmodes::DetailedTiming &t,
                                                   const rdna4aux::DpcdCaps &dpcd,
                                                   uint32_t maxDispClkKhz, uint32_t maxDppClkKhz,
                                                   bool allowRetrain = true, bool allowDsc = true,
@@ -1470,7 +1470,7 @@ inline bool computeTimingRegs(const rdna4edidmodes::DetailedTiming &t,
 }
 
 // ---- DP 1.4 link training (Clock Recovery TPS1 + Channel EQ TPS4/TPS3/TPS2 + Passthrough + FEC) ----
-inline bool trainDpLink(const Hw &hw, const rdna4aux::ActiveOutput &out,
+__attribute__((noinline)) inline bool trainDpLink(const Hw &hw, const rdna4aux::ActiveOutput &out,
                         const rdna4aux::DpcdCaps &dpcd,
                         uint8_t rateCode, uint8_t lanes, bool enableFec) {
 	if (!hw.rdSeg || !hw.wrSeg || !hw.phyControl || !hw.delayUs) return false;
@@ -1704,7 +1704,7 @@ inline bool trainDpLink(const Hw &hw, const rdna4aux::ActiveOutput &out,
 
 // Train DP link starting at startRate with HBR3 -> HBR2 -> HBR1 downgrade fallback on training failure,
 // only stepping down to rates that still satisfy requiredKbps.
-inline bool trainDpLinkWithFallback(const Hw &hw, const rdna4aux::ActiveOutput &out,
+__attribute__((noinline)) inline bool trainDpLinkWithFallback(const Hw &hw, const rdna4aux::ActiveOutput &out,
                                     const rdna4aux::DpcdCaps &dpcd,
                                     uint8_t startRate, uint8_t lanes, bool enableFec,
                                     uint64_t requiredKbps, uint64_t marginNum, uint64_t marginDen,
@@ -1977,7 +1977,7 @@ inline bool configureSingleDscEngine(const Hw &hw, uint32_t dscInst, uint32_t op
 }
 
 // ---- Program DCN 4.1 DSC (1-pipe or 2:1 ODM combine) + VPG PPS SDP + VBID6 + DPCD 0x0160 ----
-inline bool configureDscHardware(const Hw &hw, const rdna4aux::ActiveOutput &out,
+__attribute__((noinline)) inline bool configureDscHardware(const Hw &hw, const rdna4aux::ActiveOutput &out,
                                  bool enable, const DscParams *d,
                                  uint32_t partnerPipe = kNoPartnerPipe) {
 	if (!hw.rdSeg || !hw.wrSeg) return false;
@@ -2537,7 +2537,7 @@ inline PlaneFormatSnap capturePlaneFormatSnap(const Hw &hw, uint32_t pipe) {
 	return ps;
 }
 
-inline bool captureSnapshot(const Hw &hw, const rdna4aux::ActiveOutput &out,
+__attribute__((noinline)) inline bool captureSnapshot(const Hw &hw, const rdna4aux::ActiveOutput &out,
                             const rdna4aux::DpcdCaps &dpcd, Snapshot *s) {
 	if (!s || !hw.rdSeg || !out.found || !out.isDp) return false;
 	*s = Snapshot {};
@@ -2657,6 +2657,171 @@ struct ApplyResult {
 	uint32_t fallbackSteps { 0u };
 };
 
+struct LinkLadderExecOut {
+	bool linkReady { false };
+	bool linkTrainingAttempted { false };
+	bool hpoTouched { false };
+	bool hpoCurrentlyActive { false };
+	uint8_t activeLinkRate { 0u };
+	uint8_t activeLanes { 0u };
+	uint8_t activeBpc { 8u };
+	bool activeUseDsc { false };
+	bool activeUseOdm { false };
+	bool activeUseUhbr { false };
+	LinkTier tierUsed { LinkTier::Unsupported };
+	uint32_t fallbackSteps { 0u };
+	const char *failedStage { nullptr };
+};
+
+inline void rebindDigStreamHw(const Hw &hw, const rdna4aux::ActiveOutput &out,
+                              uint32_t link, uint32_t db, uint32_t be) {
+	// Exact hardware-verified DCN 4.1 stream-to-link binding (dpphy.cpp::streamSteps).
+	uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0BeClkCntl + be);
+	if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0BeClkCntl + be, (v & ~0x7u) | 0x10u);
+	v = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0BeEnCntl + be);
+	if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0BeEnCntl + be, v | 1u);
+	v = hw.rdSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + out.dig);
+	if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + out.dig, (v & ~0x710u) | (link << 8) | 0x10u);
+	v = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0BeCntl + be);
+	if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0BeCntl + be, v | (0x100u << out.dig));
+	v = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FeClkCntl + db);
+	if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FeClkCntl + db, (v & ~0x17u) | 0x10u);
+	v = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FeEnCntl + db);
+	if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FeEnCntl + db, v | 1u);
+	v = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0StreamMap + out.dig);
+	if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0StreamMap + out.dig, (v & ~7u) | (link & 7u));
+}
+
+// Keep LinkFallbackLadder (8 x ModePlan) off applyMode()'s stack frame to respect -Wframe-larger-than=3072.
+__attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
+    const Hw &hw, const rdna4uhbr::HpoHw &hpoHw, const rdna4aux::ActiveOutput &out,
+    const rdna4aux::DpcdCaps &dpcd, const rdna4edidmodes::DetailedTiming &target,
+    const Snapshot &snap, const ModePlan &rung0Plan,
+    uint32_t maxDispClkKhz, uint32_t maxDppClkKhz,
+    bool allowRetrain, bool allowDsc, bool forceRetrain,
+    uint8_t sinkMaxBpc, uint8_t capBpc, bool allowOdm, bool allowUhbr,
+    DegradedLinkCap *degradedCap,
+    uint32_t activeSe, uint32_t activeLe, uint32_t link, uint32_t db, uint32_t be,
+    DscParams *dscParamsOut) {
+	LinkLadderExecOut eo {};
+	eo.hpoCurrentlyActive = snap.wasHpo;
+	LinkFallbackLadder ladder = buildLinkFallbackLadder(
+	    target, dpcd, maxDispClkKhz, maxDppClkKhz, allowRetrain, allowDsc,
+	    sinkMaxBpc, capBpc, allowOdm, allowUhbr, degradedCap);
+	if (ladder.count == 0u) return eo;
+	ladder.rungs[0] = rung0Plan;
+
+	const uint64_t ladderDeadlineUs = hw.nowUs(hw.cookie) + 1500000ULL;
+	for (size_t rungIdx = 0u; rungIdx < ladder.count; ++rungIdx) {
+		const ModePlan &cand = ladder.rungs[rungIdx];
+		if (rungIdx > 0u && hw.nowUs(hw.cookie) >= ladderDeadlineUs) {
+			eo.failedStage = "fallback-budget";
+			break;
+		}
+		*dscParamsOut = DscParams {};
+		if (cand.useDsc) {
+			if (!computeDscParams(target.width, target.height, cand.dscSlicesH, cand.dscSliceHeight,
+			                      cand.dscLineBufDepth, dscParamsOut,
+			                      cand.dscBlockPred, cand.dscVersionMinor, cand.bpc, cand.dscBppX16)) {
+				continue;
+			}
+		}
+		const uint8_t candBpc = cand.bpc ? cand.bpc : 8u;
+		const uint64_t reqKbps = cand.useDsc
+		                             ? ((target.pixelClockHz * static_cast<uint64_t>(dscParamsOut->bppX16) + 15999ULL) / 16000ULL)
+		                             : rdna4aux::requiredRgbKbps(target.pixelClockHz, candBpc);
+
+		if (cand.useUhbr) {
+			const rdna4uhbr::PayloadPlan pp =
+			    rdna4uhbr::computeUhbrPayloadSlots(reqKbps, cand.targetLinkRate, cand.targetLanes);
+			if (!pp.valid) continue;
+			const uint16_t hblankSym = rdna4uhbr::computeHblankMinSymbolWidth(
+			    target, candBpc, cand.useDsc, cand.dscBppX16, cand.targetLinkRate, cand.targetLanes);
+
+			const bool reuseLiveUhbr = (rungIdx == 0u) && !forceRetrain && snap.wasHpo &&
+			                           snap.linkRate == cand.targetLinkRate && snap.lanes == cand.targetLanes &&
+			                           snap.dscWasOn == cand.useDsc;
+			if (reuseLiveUhbr) {
+				if (rdna4uhbr::programUhbrPayload(hpoHw, out, activeSe, activeLe, pp, hblankSym, ladderDeadlineUs)) {
+					eo.linkReady = true;
+				}
+			} else {
+				eo.linkTrainingAttempted = true;
+				eo.hpoTouched = true;
+				if (!eo.hpoCurrentlyActive && hw.phyControl) {
+					(void)hw.phyControl(hw.cookie, 2u, snap.linkRate, snap.lanes, 0u, 0u);
+				}
+				const uint64_t now = hw.nowUs(hw.cookie);
+				uint64_t rungDeadline = now + rdna4uhbr::kDefaultTrainBudgetUs;
+				if (rungDeadline > ladderDeadlineUs) rungDeadline = ladderDeadlineUs;
+				const rdna4uhbr::TrainResult trRes = rdna4uhbr::trainUhbrLink(
+				    hpoHw, out, dpcd, cand.targetLinkRate, cand.targetLanes, activeSe, activeLe, rungDeadline);
+				if (trRes.status == rdna4uhbr::kTrainOk &&
+				    rdna4uhbr::enableHpoStream(hpoHw, activeSe, activeLe) &&
+				    rdna4uhbr::programUhbrPayload(hpoHw, out, activeSe, activeLe, pp, hblankSym, rungDeadline)) {
+					eo.hpoCurrentlyActive = true;
+					eo.linkReady = true;
+				} else {
+					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, link,
+					                            /*resetDpcdTo8b10b=*/!trRes.auxDead);
+					eo.hpoCurrentlyActive = false;
+					if (degradedCap && !trRes.auxDead) {
+						degradedCap->recordFailure(true, cand.targetLinkRate);
+					}
+					if (trRes.auxDead) {
+						eo.failedStage = "uhbr-aux-dead";
+						break;
+					}
+				}
+			}
+		} else {
+			if (eo.hpoCurrentlyActive) {
+				eo.hpoTouched = true;
+				rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, link, /*resetDpcdTo8b10b=*/true);
+				eo.hpoCurrentlyActive = false;
+			}
+			const bool reuseLive8b = (rungIdx == 0u) && !forceRetrain && !snap.wasHpo &&
+			                         cand.targetLinkRate == snap.linkRate &&
+			                         cand.targetLanes == snap.lanes &&
+			                         cand.useFec == snap.fecWasOn;
+			if (reuseLive8b) {
+				eo.linkReady = true;
+			} else {
+				if (rungIdx > 0u && !rdna4uhbr::detail::hpdConnected(hpoHw, out.hpd)) {
+					eo.failedStage = "hpd-disconnected";
+					break;
+				}
+				eo.linkTrainingAttempted = true;
+				if (trainDpLink(hw, out, dpcd, cand.targetLinkRate, cand.targetLanes, cand.useFec)) {
+					rebindDigStreamHw(hw, out, link, db, be);
+					eo.linkReady = true;
+				} else {
+					if (!rdna4uhbr::detail::hpdConnected(hpoHw, out.hpd)) {
+						eo.failedStage = "hpd-disconnected";
+						break;
+					}
+					if (degradedCap) {
+						degradedCap->recordFailure(false, cand.targetLinkRate);
+					}
+				}
+			}
+		}
+
+		if (eo.linkReady) {
+			eo.activeLinkRate = cand.targetLinkRate;
+			eo.activeLanes = cand.targetLanes;
+			eo.activeBpc = candBpc;
+			eo.activeUseDsc = cand.useDsc;
+			eo.activeUseOdm = cand.useOdmCombine;
+			eo.activeUseUhbr = cand.useUhbr;
+			eo.tierUsed = cand.tier;
+			eo.fallbackSteps = static_cast<uint32_t>(rungIdx);
+			break;
+		}
+	}
+	return eo;
+}
+
 // Apply a target timing (with optional plane depth 0/1, physical resize/ODM geometry,
 // DP 2.0/2.1 UHBR support, and dynamic capability-driven fallback ladder)
 // to the live DCN 4.1 pipe with automatic atomic rollback on failure.
@@ -2679,14 +2844,13 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 
 	const bool resizeActive = (geom != nullptr && geom->enableResize);
 	const bool allowOdm = (geom != nullptr && geom->allowOdmCombine);
-	LinkFallbackLadder ladder = buildLinkFallbackLadder(
+	ModePlan plan = planMode(
 	    target, dpcd, maxDispClkKhz, maxDppClkKhz, allowRetrain, allowDsc,
 	    sinkMaxBpc, capBpc, allowOdm, allowUhbr, degradedCap);
-	if (ladder.count == 0u) {
+	if (plan.tier == LinkTier::Unsupported) {
 		res.status = kUnsupported;
 		return res;
 	}
-	ModePlan &plan = ladder.rungs[0];
 	if (geom && geom->forceOdmCombine && allowOdm && !plan.useOdmCombine) {
 		if ((target.width & 1u) != 0u) {
 			res.status = kUnsupported;
@@ -3015,26 +3179,6 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		return false;
 	};
 
-	auto rebindDigStream = [&]() {
-		// Exact hardware-verified DCN 4.1 stream-to-link binding (dpphy.cpp::streamSteps).
-		uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0BeClkCntl + be);
-		if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0BeClkCntl + be, (v & ~0x7u) | 0x10u);
-		v = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0BeEnCntl + be);
-		if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0BeEnCntl + be, v | 1u);
-		v = hw.rdSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + out.dig);
-		if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + out.dig, (v & ~0x710u) | (link << 8) | 0x10u);
-		v = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0BeCntl + be);
-		if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0BeCntl + be, v | (0x100u << out.dig));
-		v = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FeClkCntl + db);
-		if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FeClkCntl + db, (v & ~0x17u) | 0x10u);
-		v = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FeEnCntl + db);
-		if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FeEnCntl + db, v | 1u);
-		v = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0StreamMap + out.dig);
-		if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0StreamMap + out.dig, (v & ~7u) | (link & 7u));
-		v = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FeCntl + db);
-		if (v != 0xffffffffu) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FeCntl + db, (v & ~7u) | (out.otg & 7u));
-	};
-
 	auto computePixPerCycleCode = [&](uint64_t pixClkHz, uint32_t refModHz) -> uint32_t {
 		if (!refModHz) return 0u;
 		if (pixClkHz > 4ULL * refModHz) return 3u; // 8 px/cycle
@@ -3242,121 +3386,28 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 
 	// 3. Execute dynamic capability-driven link fallback ladder with bounded monotonic wall-clock budget
 	//    and immediate fast-abort on dead AUX / HPD disconnect.
-	const uint64_t ladderDeadlineUs = hw.nowUs(hw.cookie) + 1500000ULL;
-	bool linkReady = false;
-	for (size_t rungIdx = 0u; rungIdx < ladder.count; ++rungIdx) {
-		const ModePlan &cand = ladder.rungs[rungIdx];
-		if (rungIdx > 0u && hw.nowUs(hw.cookie) >= ladderDeadlineUs) {
-			res.failedStage = "fallback-budget";
-			break;
-		}
-		DscParams candDsc {};
-		if (cand.useDsc) {
-			if (!computeDscParams(target.width, target.height, cand.dscSlicesH, cand.dscSliceHeight,
-			                      cand.dscLineBufDepth, &candDsc,
-			                      cand.dscBlockPred, cand.dscVersionMinor, cand.bpc, cand.dscBppX16)) {
-				continue;
-			}
-		}
-		const uint8_t candBpc = cand.bpc ? cand.bpc : 8u;
-		const uint64_t reqKbps = cand.useDsc
-		                             ? ((target.pixelClockHz * static_cast<uint64_t>(candDsc.bppX16) + 15999ULL) / 16000ULL)
-		                             : rdna4aux::requiredRgbKbps(target.pixelClockHz, candBpc);
-
-		if (cand.useUhbr) {
-			const rdna4uhbr::PayloadPlan pp =
-			    rdna4uhbr::computeUhbrPayloadSlots(reqKbps, cand.targetLinkRate, cand.targetLanes);
-			if (!pp.valid) continue;
-			const uint16_t hblankSym = rdna4uhbr::computeHblankMinSymbolWidth(
-			    target, candBpc, cand.useDsc, cand.dscBppX16, cand.targetLinkRate, cand.targetLanes);
-
-			const bool reuseLiveUhbr = (rungIdx == 0u) && !forceRetrain && snap.wasHpo &&
-			                           snap.linkRate == cand.targetLinkRate && snap.lanes == cand.targetLanes &&
-			                           snap.dscWasOn == cand.useDsc;
-			if (reuseLiveUhbr) {
-				if (rdna4uhbr::programUhbrPayload(hpoHw, out, activeSe, activeLe, pp, hblankSym, ladderDeadlineUs)) {
-					linkReady = true;
-				}
-			} else {
-				linkTrainingAttempted = true;
-				hpoTouched = true;
-				if (!hpoCurrentlyActive && hw.phyControl) {
-					(void)hw.phyControl(hw.cookie, 2u, snap.linkRate, snap.lanes, 0u, 0u);
-				}
-				const uint64_t now = hw.nowUs(hw.cookie);
-				uint64_t rungDeadline = now + rdna4uhbr::kDefaultTrainBudgetUs;
-				if (rungDeadline > ladderDeadlineUs) rungDeadline = ladderDeadlineUs;
-				const rdna4uhbr::TrainResult trRes = rdna4uhbr::trainUhbrLink(
-				    hpoHw, out, dpcd, cand.targetLinkRate, cand.targetLanes, activeSe, activeLe, rungDeadline);
-				if (trRes.status == rdna4uhbr::kTrainOk &&
-				    rdna4uhbr::enableHpoStream(hpoHw, activeSe, activeLe) &&
-				    rdna4uhbr::programUhbrPayload(hpoHw, out, activeSe, activeLe, pp, hblankSym, rungDeadline)) {
-					hpoCurrentlyActive = true;
-					linkReady = true;
-				} else {
-					rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, link,
-					                            /*resetDpcdTo8b10b=*/!trRes.auxDead);
-					hpoCurrentlyActive = false;
-					if (degradedCap && !trRes.auxDead) {
-						degradedCap->recordFailure(true, cand.targetLinkRate);
-					}
-					if (trRes.auxDead) {
-						res.failedStage = "uhbr-aux-dead";
-						break;
-					}
-				}
-			}
-		} else {
-			if (hpoCurrentlyActive) {
-				hpoTouched = true;
-				rdna4uhbr::teardownHpoToDio(hpoHw, out, activeSe, activeLe, link, /*resetDpcdTo8b10b=*/true);
-				hpoCurrentlyActive = false;
-			}
-			const bool reuseLive8b = (rungIdx == 0u) && !forceRetrain && !snap.wasHpo &&
-			                         cand.targetLinkRate == snap.linkRate &&
-			                         cand.targetLanes == snap.lanes &&
-			                         cand.useFec == snap.fecWasOn;
-			if (reuseLive8b) {
-				linkReady = true;
-			} else {
-				if (rungIdx > 0u && !rdna4uhbr::detail::hpdConnected(hpoHw, out.hpd)) {
-					res.failedStage = "hpd-disconnected";
-					break;
-				}
-				linkTrainingAttempted = true;
-				if (trainDpLink(hw, out, dpcd, cand.targetLinkRate, cand.targetLanes, cand.useFec)) {
-					rebindDigStream();
-					linkReady = true;
-				} else {
-					if (!rdna4uhbr::detail::hpdConnected(hpoHw, out.hpd)) {
-						res.failedStage = "hpd-disconnected";
-						break;
-					}
-					if (degradedCap) {
-						degradedCap->recordFailure(false, cand.targetLinkRate);
-					}
-				}
-			}
-		}
-
-		if (linkReady) {
-			activeLinkRate = cand.targetLinkRate;
-			activeLanes = cand.targetLanes;
-			activeBpc = candBpc;
-			activeUseDsc = cand.useDsc;
-			activeUseOdm = cand.useOdmCombine;
-			activeUseUhbr = cand.useUhbr;
-			dscParams = candDsc;
-			res.tierUsed = cand.tier;
-			res.fallbackSteps = static_cast<uint32_t>(rungIdx);
-			break;
-		}
-	}
-	if (!linkReady) {
+	const LinkLadderExecOut eo = executeLinkFallbackLadder(
+	    hw, hpoHw, out, dpcd, target, snap, plan,
+	    maxDispClkKhz, maxDppClkKhz, allowRetrain, allowDsc, forceRetrain,
+	    sinkMaxBpc, capBpc, allowOdm, allowUhbr, degradedCap,
+	    activeSe, activeLe, link, db, be, &dscParams);
+	linkTrainingAttempted = eo.linkTrainingAttempted;
+	hpoTouched = eo.hpoTouched;
+	hpoCurrentlyActive = eo.hpoCurrentlyActive;
+	if (eo.failedStage) res.failedStage = eo.failedStage;
+	if (!eo.linkReady) {
 		res.status = kLinkTrainFailed;
 		if (!forceRetrain) rollback();
 		return res;
 	}
+	activeLinkRate = eo.activeLinkRate;
+	activeLanes = eo.activeLanes;
+	activeBpc = eo.activeBpc;
+	activeUseDsc = eo.activeUseDsc;
+	activeUseOdm = eo.activeUseOdm;
+	activeUseUhbr = eo.activeUseUhbr;
+	res.tierUsed = eo.tierUsed;
+	res.fallbackSteps = eo.fallbackSteps;
 
 	rdna4aux::ActiveOutput targetOut = out;
 	targetOut.isHpo = activeUseUhbr;
