@@ -1022,15 +1022,17 @@ struct PrimaryFbResolvedLayout {
 };
 
 // Resolve IOFramebuffer's live vtable layout dynamically via LC_SYMTAB symbol-to-slot
-// matching across any macOS 26.x build, falling back to the verified multi-build table
-// (25G83, 25G332) if method symbols are absent, and failing closed otherwise.
+// matching across any macOS 26.x build, proving any inherited IOService slots against
+// live __ZTV9IOService (kpi.iokit) and failing closed on any unresolved/unproven slot.
+// Falls back to the verified multi-build table (25G83, 25G332) only when symtab is absent.
 inline LateBindStatus resolve_ioframebuffer_layout(const uint8_t *nlistBuf, uint32_t nsyms,
                                                    const uint8_t *strBuf, uint32_t strsize,
                                                    uint64_t slide,
                                                    const uintptr_t *liveVtWithHdr,
                                                    uint32_t liveClassSize,
                                                    uintptr_t pureVirtualAddr,
-                                                   PrimaryFbResolvedLayout &out) {
+                                                   PrimaryFbResolvedLayout &out,
+                                                   const uintptr_t *ioServiceVtWithHdr = nullptr) {
     out = PrimaryFbResolvedLayout {};
     if (liveClassSize < kIOFramebufferMinClassSize ||
         liveClassSize > kIOFramebufferMaxClassSize ||
@@ -1051,9 +1053,9 @@ inline LateBindStatus resolve_ioframebuffer_layout(const uint8_t *nlistBuf, uint
     }
 
     // 1. Primary path: dynamic LC_SYMTAB symbol-to-slot resolution (handles shifted macOS 26.x builds).
-    // Note: IOFramebuffer inherits IOService::probe rather than defining IOFramebuffer::probe on real
-    // SystemKernelExtensions.kc, so resolve the 7 always-present IOFramebuffer anchor methods first
-    // and resolve optional concrete override methods individually with structural-offset fallback.
+    // IOFramebuffer concrete methods MUST resolve by exact symbol (fail closed on miss).
+    // Inherited IOService methods (e.g. IOService::probe) are admitted ONLY when proven equal
+    // to live __ZTV9IOService at the exact candidate slot; blind structural slot guessing is forbidden.
     if (nlistBuf && strBuf && nsyms > 0u && strsize > 0u) {
         VtableSymbolSlotQuery sq[7] = {
             { kSymIOFramebufferD1,               0u, false },
@@ -1094,7 +1096,27 @@ inline LateBindStatus resolve_ioframebuffer_layout(const uint8_t *nlistBuf, uint
                 out.pureSlots[i] = expectedPure[i];
             }
 
-            auto resolveOpt = [&](const char *sym, int32_t fallbackVal, uint16_t &dst) -> bool {
+            uint32_t ioServiceNSlots = 0u;
+            const bool haveIoServiceVt =
+                (ioServiceVtWithHdr != nullptr) &&
+                (measure_vtable_slots(ioServiceVtWithHdr, 100u, kMaxVtableSlots, ioServiceNSlots) == LateBindStatus::kOk);
+            const uintptr_t *fbSlots = liveVtWithHdr + kVtableHeaderPtrs;
+            const uintptr_t *svcSlots = haveIoServiceVt ? (ioServiceVtWithHdr + kVtableHeaderPtrs) : nullptr;
+
+            // Concrete IOFramebuffer method: exact symbol resolution only (fail closed on miss).
+            auto resolveFbMethod = [&](const char *sym, uint16_t &dst) -> bool {
+                VtableSymbolSlotQuery oq[1] = { { sym, 0u, false } };
+                if (resolve_vtable_slots_from_symtab(
+                        nlistBuf, nsyms, strBuf, strsize, slide, liveVtWithHdr, measuredSlots, oq, 1u) != LateBindStatus::kOk) {
+                    return false;
+                }
+                dst = oq[0].slot;
+                return true;
+            };
+
+            // IOService-inherited or overridden method: accept exact symbol, OR prove
+            // liveFbVt[slot] == __ZTV9IOService[slot] (fail closed otherwise).
+            auto resolveInherited = [&](const char *sym, int32_t candidateSlot, uint16_t &dst) -> bool {
                 VtableSymbolSlotQuery oq[1] = { { sym, 0u, false } };
                 const LateBindStatus ost = resolve_vtable_slots_from_symtab(
                     nlistBuf, nsyms, strBuf, strsize, slide, liveVtWithHdr, measuredSlots, oq, 1u);
@@ -1103,14 +1125,15 @@ inline LateBindStatus resolve_ioframebuffer_layout(const uint8_t *nlistBuf, uint
                     return true;
                 }
                 if (ost != LateBindStatus::kMissingSymbol) return false;
-                if (fallbackVal < 0 || static_cast<uint32_t>(fallbackVal) >= measuredSlots) return false;
-                dst = static_cast<uint16_t>(fallbackVal);
+                if (!haveIoServiceVt || candidateSlot < 0) return false;
+                const uint32_t idx = static_cast<uint32_t>(candidateSlot);
+                if (idx >= measuredSlots || idx >= ioServiceNSlots) return false;
+                if (fbSlots[idx] == 0u || fbSlots[idx] != svcSlots[idx]) return false;
+                dst = static_cast<uint16_t>(idx);
                 return true;
             };
 
-            const int32_t svcShift  = static_cast<int32_t>(start) - static_cast<int32_t>(kPrimaryFbSlotStart);
-            const int32_t fbShift   = static_cast<int32_t>(getVram) - static_cast<int32_t>(kPrimaryFbSlotGetVRAMRange);
-            const int32_t tailShift = static_cast<int32_t>(setMode) - static_cast<int32_t>(kPrimaryFbSlotSetDisplayMode);
+            const int32_t svcShift = static_cast<int32_t>(start) - static_cast<int32_t>(kPrimaryFbSlotStart);
 
             PrimaryFbSlotMap m {};
             m.d1                  = d1;
@@ -1129,32 +1152,32 @@ inline LateBindStatus resolve_ioframebuffer_layout(const uint8_t *nlistBuf, uint
             m.getCurrentMode      = expectedPure[7];
             m.setDisplayMode      = setMode;
 
-            if (!resolveOpt(kSymIOFramebufferFree, static_cast<int32_t>(kPrimaryFbSlotFree), m.free) ||
-                !resolveOpt(kSymIOFramebufferSetProperties, static_cast<int32_t>(kPrimaryFbSlotSetProperties) + svcShift, m.setProperties) ||
-                !resolveOpt(kSymIOFramebufferProbe, static_cast<int32_t>(start) - 1, m.probe) ||
-                !resolveOpt(kSymIOFramebufferStop, static_cast<int32_t>(start) + 1, m.stop) ||
-                !resolveOpt(kSymIOFramebufferMessage, static_cast<int32_t>(kPrimaryFbSlotMessage) + svcShift, m.message) ||
-                !resolveOpt(kSymIOFramebufferDoI2CRequest, static_cast<int32_t>(kPrimaryFbSlotDoI2CRequest) + fbShift, m.doI2CRequest) ||
-                !resolveOpt(kSymIOFramebufferSetGammaTable5, static_cast<int32_t>(kPrimaryFbSlotSetGammaTable5) + fbShift, m.setGammaTable5) ||
-                !resolveOpt(kSymIOFramebufferIsConsoleDevice, static_cast<int32_t>(kPrimaryFbSlotIsConsoleDevice) + fbShift, m.isConsoleDevice) ||
-                !resolveOpt(kSymIOFramebufferGetStartupMode, static_cast<int32_t>(kPrimaryFbSlotGetStartupMode) + tailShift, m.getStartupMode) ||
-                !resolveOpt(kSymIOFramebufferSetCLUT, static_cast<int32_t>(kPrimaryFbSlotSetCLUTWithEntries) + tailShift, m.setCLUTWithEntries) ||
-                !resolveOpt(kSymIOFramebufferSetGammaTable4, static_cast<int32_t>(kPrimaryFbSlotSetGammaTable4) + tailShift, m.setGammaTable4) ||
-                !resolveOpt(kSymIOFramebufferSetAttribute, static_cast<int32_t>(kPrimaryFbSlotSetAttribute) + tailShift, m.setAttribute) ||
-                !resolveOpt(kSymIOFramebufferGetAttribute, static_cast<int32_t>(kPrimaryFbSlotGetAttribute) + tailShift, m.getAttribute) ||
-                !resolveOpt(kSymIOFramebufferGetTimingInfo, static_cast<int32_t>(kPrimaryFbSlotGetTimingInfo) + tailShift, m.getTimingInfo) ||
-                !resolveOpt(kSymIOFramebufferValidateTiming, static_cast<int32_t>(kPrimaryFbSlotValidateTiming) + tailShift, m.validateTiming) ||
-                !resolveOpt(kSymIOFramebufferSetDetailedTimings, static_cast<int32_t>(kPrimaryFbSlotSetDetailedTimings) + tailShift, m.setDetailedTimings) ||
-                !resolveOpt(kSymIOFramebufferGetConnectionCount, static_cast<int32_t>(kPrimaryFbSlotGetConnectionCount) + tailShift, m.getConnectionCount) ||
-                !resolveOpt(kSymIOFramebufferSetAttrForConn, static_cast<int32_t>(kPrimaryFbSlotSetAttrForConn) + tailShift, m.setAttrForConn) ||
-                !resolveOpt(kSymIOFramebufferGetAttrForConn, static_cast<int32_t>(kPrimaryFbSlotGetAttrForConn) + tailShift, m.getAttrForConn) ||
-                !resolveOpt(kSymIOFramebufferSetCursorImage, static_cast<int32_t>(kPrimaryFbSlotSetCursorImage) + tailShift, m.setCursorImage) ||
-                !resolveOpt(kSymIOFramebufferSetCursorState, static_cast<int32_t>(kPrimaryFbSlotSetCursorState) + tailShift, m.setCursorState) ||
-                !resolveOpt(kSymIOFramebufferHasDDCConnect, static_cast<int32_t>(kPrimaryFbSlotHasDDCConnect) + tailShift, m.hasDDCConnect) ||
-                !resolveOpt(kSymIOFramebufferGetDDCBlock, static_cast<int32_t>(kPrimaryFbSlotGetDDCBlock) + tailShift, m.getDDCBlock) ||
-                !resolveOpt(kSymIOFramebufferRegisterInterrupt, static_cast<int32_t>(kPrimaryFbSlotRegisterInterrupt) + tailShift, m.registerInterrupt) ||
-                !resolveOpt(kSymIOFramebufferUnregisterInterrupt, static_cast<int32_t>(kPrimaryFbSlotUnregisterInterrupt) + tailShift, m.unregisterInterrupt) ||
-                !resolveOpt(kSymIOFramebufferSetInterruptState, static_cast<int32_t>(kPrimaryFbSlotSetInterruptState) + tailShift, m.setInterruptState)) {
+            if (!resolveInherited(kSymIOFramebufferFree, static_cast<int32_t>(kPrimaryFbSlotFree), m.free) ||
+                !resolveInherited(kSymIOFramebufferSetProperties, static_cast<int32_t>(kPrimaryFbSlotSetProperties) + svcShift, m.setProperties) ||
+                !resolveInherited(kSymIOFramebufferProbe, static_cast<int32_t>(start) - 1, m.probe) ||
+                !resolveInherited(kSymIOFramebufferStop, static_cast<int32_t>(start) + 1, m.stop) ||
+                !resolveInherited(kSymIOFramebufferMessage, static_cast<int32_t>(kPrimaryFbSlotMessage) + svcShift, m.message) ||
+                !resolveFbMethod(kSymIOFramebufferDoI2CRequest, m.doI2CRequest) ||
+                !resolveFbMethod(kSymIOFramebufferSetGammaTable5, m.setGammaTable5) ||
+                !resolveFbMethod(kSymIOFramebufferIsConsoleDevice, m.isConsoleDevice) ||
+                !resolveFbMethod(kSymIOFramebufferGetStartupMode, m.getStartupMode) ||
+                !resolveFbMethod(kSymIOFramebufferSetCLUT, m.setCLUTWithEntries) ||
+                !resolveFbMethod(kSymIOFramebufferSetGammaTable4, m.setGammaTable4) ||
+                !resolveFbMethod(kSymIOFramebufferSetAttribute, m.setAttribute) ||
+                !resolveFbMethod(kSymIOFramebufferGetAttribute, m.getAttribute) ||
+                !resolveFbMethod(kSymIOFramebufferGetTimingInfo, m.getTimingInfo) ||
+                !resolveFbMethod(kSymIOFramebufferValidateTiming, m.validateTiming) ||
+                !resolveFbMethod(kSymIOFramebufferSetDetailedTimings, m.setDetailedTimings) ||
+                !resolveFbMethod(kSymIOFramebufferGetConnectionCount, m.getConnectionCount) ||
+                !resolveFbMethod(kSymIOFramebufferSetAttrForConn, m.setAttrForConn) ||
+                !resolveFbMethod(kSymIOFramebufferGetAttrForConn, m.getAttrForConn) ||
+                !resolveFbMethod(kSymIOFramebufferSetCursorImage, m.setCursorImage) ||
+                !resolveFbMethod(kSymIOFramebufferSetCursorState, m.setCursorState) ||
+                !resolveFbMethod(kSymIOFramebufferHasDDCConnect, m.hasDDCConnect) ||
+                !resolveFbMethod(kSymIOFramebufferGetDDCBlock, m.getDDCBlock) ||
+                !resolveFbMethod(kSymIOFramebufferRegisterInterrupt, m.registerInterrupt) ||
+                !resolveFbMethod(kSymIOFramebufferUnregisterInterrupt, m.unregisterInterrupt) ||
+                !resolveFbMethod(kSymIOFramebufferSetInterruptState, m.setInterruptState)) {
                 return LateBindStatus::kVtableSlotMismatch;
             }
 

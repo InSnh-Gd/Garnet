@@ -1,8 +1,8 @@
 //
 //  GarnetBootSequencer.cpp - pure-IOKit boot sequencing for GarnetAccelerator.
 //  Holds adjustBusy(+1) on GarnetDriver from before registerService() until the
-//  accelerator is born armed (or fails/skips/times out at 15 s), so WindowServer's
-//  IOKitWaitQuiet observes the finished accelerator on its first start.
+//  accelerator is born armed (or fails/skips/times out at 15 s AuxKC / 45 s BootKC),
+//  so WindowServer's IOKitWaitQuiet observes the finished accelerator on its first start.
 //
 #ifndef GARNET_BOOTKC_LATEBIND
 #define GARNET_BOOTKC_LATEBIND 0
@@ -17,6 +17,7 @@
 #include "amd/garnet_boot_default_pure.h"
 #include "amd/native_agdc_pure.h"
 #include "amd/native_disp.h"
+#include "amd/native_disp_pure.h"
 #include "amd/native_display_identity.h"
 #include "amd/native_s1b.h"
 #include "amd/native_s1c.h"
@@ -51,10 +52,18 @@ struct CapTimer {
     GarnetDriver       *driver;   // retained for the cap timer's lifetime
     IOWorkLoop         *workLoop;
     IOTimerEventSource *timer;
+    uint64_t            gen;
+};
+
+struct BootThreadArgs {
+    GarnetDriver *driver;
+    uint64_t      gen;
 };
 
 struct SeqState {
     IOLock   *lock;
+    uint64_t  generation;      // monotonic generation; never reset across hold/cancel
+    uint64_t  runningGen;      // generation of the currently active boot thread
     uint32_t  holdHeld;        // 1 -> 0 via garnetboot::release_once only
     uint32_t  stateAtomic;     // garnetboot::State mirror for lockless link_admits
     uint32_t  accelUnavailable; // 1 once hold releases in a non-Armed terminal state
@@ -80,6 +89,7 @@ struct SeqState {
     uint32_t  lateLinkOpen;
     uint32_t  offerActive;
     uint32_t  dispOn;
+    uint32_t  dispDegraded;
     IONotifier *wranglerNotifier;
     CapTimer *cap;
     int       wakeEvent;
@@ -203,15 +213,19 @@ void remove_wrangler_notifier() {
     if (n) n->remove();
 }
 
+bool gen_current(uint64_t gen) {
+    return garnetboot::boot_thread_gen_current(gen, __atomic_load_n(&gSeq.generation, __ATOMIC_ACQUIRE));
+}
+
 // Transition to a terminal state, publish properties, and release adjustBusy once.
-void finish_hold(GarnetDriver *d, garnetboot::State finalState, garnetboot::Reason finalReason) {
-    const bool keepLateLink =
-        (finalState == garnetboot::State::Failed) &&
-        (finalReason == garnetboot::Reason::HoldTimeout ||
-         finalReason == garnetboot::Reason::AccelTimeout) &&
-        (__atomic_load_n(&gSeq.offerActive, __ATOMIC_ACQUIRE) != 0u) &&
-        (__atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) == 0u) &&
-        !amdgpu::n1c_hung();
+void finish_hold(GarnetDriver *d, garnetboot::State finalState, garnetboot::Reason finalReason,
+                 uint64_t expectedGen = 0ull) {
+    if (expectedGen != 0ull && !gen_current(expectedGen)) return;
+    const bool keepLateLink = garnetboot::should_keep_late_link(
+        finalState, finalReason,
+        __atomic_load_n(&gSeq.offerActive, __ATOMIC_ACQUIRE) != 0u,
+        __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u,
+        amdgpu::n1c_hung());
     if (keepLateLink) {
         __atomic_store_n(&gSeq.lateLinkOpen, 1u, __ATOMIC_RELEASE);
     } else {
@@ -223,6 +237,10 @@ void finish_hold(GarnetDriver *d, garnetboot::State finalState, garnetboot::Reas
     TimingsSnap snap {};
     if (gSeq.lock) {
         IOLockLock(gSeq.lock);
+        if (expectedGen != 0ull && !gen_current(expectedGen)) {
+            IOLockUnlock(gSeq.lock);
+            return;
+        }
         if (wonRelease || gSeq.state == garnetboot::State::Holding || gSeq.state == garnetboot::State::Linking) {
             set_state_locked(finalState, finalReason);
             gSeq.msHold = elapsed_ms_since(gSeq.tHoldStartNs);
@@ -264,15 +282,16 @@ void finish_hold(GarnetDriver *d, garnetboot::State finalState, garnetboot::Reas
 
 void cap_timer_action(OSObject *, IOTimerEventSource *) {
     CapTimer *c = __atomic_load_n(&gActiveCap, __ATOMIC_ACQUIRE);
-    if (c && c->driver) {
+    if (c && c->driver && gen_current(c->gen)) {
         // Release only if still held; otherwise the boot thread or cancel already released.
         if (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) != 0u) {
-            finish_hold(c->driver, garnetboot::State::Failed, garnetboot::Reason::HoldTimeout);
+            finish_hold(c->driver, garnetboot::State::Failed, garnetboot::Reason::HoldTimeout, c->gen);
         }
     }
 }
 
-bool stopped_or_capped() {
+bool stopped_or_capped(uint64_t gen = 0ull) {
+    if (gen != 0ull && !gen_current(gen)) return true;
     if (__atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u) return true;
     if (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) == 0u) return true;
     return false;
@@ -289,10 +308,10 @@ uint32_t bounded_wait_ms(uint32_t stepMs) {
 // garnet_boot_on_primary_fb_ready(), cap_timer_action(), or garnet_boot_cancel().
 // If IOPCIDevice async matching was coalesced while another driver was starting,
 // nudge pci->registerService(kIOServiceAsynchronous) on exponential backoff.
-bool wait_primary_fb_peer() {
+bool wait_primary_fb_peer(uint64_t gen) {
     uint32_t attempt = 0u;
     for (;;) {
-        if (stopped_or_capped()) return false;
+        if (stopped_or_capped(gen)) return false;
         const uint32_t seq = __atomic_load_n(&gSeq.primaryFbSeq, __ATOMIC_ACQUIRE);
         IOService *fb = nullptr;
         if (rdna4_display_primary(&fb)) {
@@ -305,12 +324,12 @@ bool wait_primary_fb_peer() {
         clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
         wait_result_t wr = THREAD_AWAKENED;
         IOLockLock(gSeq.lock);
-        if (!stopped_or_capped() &&
+        if (!stopped_or_capped(gen) &&
             __atomic_load_n(&gSeq.primaryFbSeq, __ATOMIC_ACQUIRE) == seq) {
             wr = IOLockSleepDeadline(gSeq.lock, &gSeq.wakeEvent, deadline, THREAD_UNINT);
         }
         IOLockUnlock(gSeq.lock);
-        if (wr == THREAD_TIMED_OUT && !stopped_or_capped()) {
+        if (wr == THREAD_TIMED_OUT && !stopped_or_capped(gen)) {
             ++attempt;
             if (IOService *pci = garnet_driver_pci()) {
                 pci->registerService(kIOServiceAsynchronous);
@@ -330,9 +349,13 @@ bool wrangler_publish_cb(void *, void *, IOService *, IONotifier *) {
     return true;
 }
 
-// Event-driven wait for AppleGPUWrangler publication via IOKit matching notification.
-bool wait_wrangler() {
-    if (stopped_or_capped()) return false;
+// Event-driven wait for AppleGPUWrangler publication via IOKit matching notification,
+// bounded by kWranglerAgdcCapMs so missing Wrangler degrades cleanly and still offers Metal.
+bool wait_wrangler(uint64_t gen) {
+    if (stopped_or_capped(gen)) return false;
+    const uint32_t budgetMs = bounded_wait_ms(garnetboot::kWranglerAgdcCapMs);
+    if (budgetMs == 0u) return false;
+
     IOLockLock(gSeq.lock);
     gSeq.wranglerReady = 0u;
     IOLockUnlock(gSeq.lock);
@@ -344,17 +367,22 @@ bool wait_wrangler() {
     m->release();
     if (!notifier) return false;
 
+    AbsoluteTime deadline = 0;
+    clock_interval_to_deadline(budgetMs, kMillisecondScale, &deadline);
+
     bool ok = false;
     IOLockLock(gSeq.lock);
-    if (gSeq.wranglerReady == 0u && !stopped_or_capped()) {
+    if (gSeq.wranglerReady == 0u && !stopped_or_capped(gen)) {
         gSeq.wranglerNotifier = notifier;
-        while (gSeq.wranglerReady == 0u && !stopped_or_capped()) {
-            (void)IOLockSleep(gSeq.lock, &gSeq.wakeEvent, THREAD_UNINT);
+        while (gSeq.wranglerReady == 0u && !stopped_or_capped(gen)) {
+            const wait_result_t wr =
+                IOLockSleepDeadline(gSeq.lock, &gSeq.wakeEvent, deadline, THREAD_UNINT);
+            if (wr == THREAD_TIMED_OUT) break;
         }
     } else {
         gSeq.wranglerNotifier = notifier;
     }
-    ok = (gSeq.wranglerReady != 0u) && !stopped_or_capped();
+    ok = (gSeq.wranglerReady != 0u) && !stopped_or_capped(gen);
     IOLockUnlock(gSeq.lock);
 
     remove_wrangler_notifier();
@@ -365,12 +393,12 @@ bool wait_wrangler() {
 // garnet_boot_on_accel_started(), cap_timer_action(), or garnet_boot_cancel().
 // Uses bounded exponential-backoff rematch nudges so a coalesced/dropped async
 // IOPCIDevice matching pass recovers within 500 ms instead of sleeping until cap.
-bool wait_accel_done(GarnetDriver *d, bool *outOk) {
+bool wait_accel_done(GarnetDriver *d, uint64_t gen, bool *outOk) {
     uint32_t attempt = 0u;
     for (;;) {
         IOLockLock(gSeq.lock);
-        if (gSeq.accelDone != 0u || stopped_or_capped()) {
-            const bool done = (gSeq.accelDone != 0u);
+        if (gSeq.accelDone != 0u || stopped_or_capped(gen)) {
+            const bool done = (gSeq.accelDone != 0u) && gen_current(gen);
             if (done && outOk) *outOk = (gSeq.accelOk != 0u);
             IOLockUnlock(gSeq.lock);
             return done;
@@ -380,14 +408,14 @@ bool wait_accel_done(GarnetDriver *d, bool *outOk) {
         clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
         const wait_result_t wr =
             IOLockSleepDeadline(gSeq.lock, &gSeq.wakeEvent, deadline, THREAD_UNINT);
-        const bool done = (gSeq.accelDone != 0u);
+        const bool done = (gSeq.accelDone != 0u) && gen_current(gen);
         if (done) {
             if (outOk) *outOk = (gSeq.accelOk != 0u);
             IOLockUnlock(gSeq.lock);
             return true;
         }
         IOLockUnlock(gSeq.lock);
-        if (wr == THREAD_TIMED_OUT && !stopped_or_capped()) {
+        if (wr == THREAD_TIMED_OUT && !stopped_or_capped(gen)) {
             ++attempt;
             BTLOG("accel rematch nudge #%u after %u ms", (unsigned)attempt, (unsigned)waitMs);
             (void)OSKextLoadKextWithIdentifier(kAccelBundleId);
@@ -415,17 +443,31 @@ garnetboot::Pre read_precheck(GarnetDriver *d) {
 }
 
 void boot_thread_main(void *arg, wait_result_t) {
-    GarnetDriver *d = static_cast<GarnetDriver *>(arg);
+    BootThreadArgs *bta = static_cast<BootThreadArgs *>(arg);
+    GarnetDriver *d = bta ? bta->driver : nullptr;
+    const uint64_t gen = bta ? bta->gen : 0ull;
+    if (bta) IOFree(bta, sizeof(BootThreadArgs));
+
     garnetboot::State finalState = garnetboot::State::Failed;
     garnetboot::Reason finalReason = garnetboot::Reason::AccelTimeout;
-    const bool dispOn = garnetboot::display_boot_enabled(rdna4disp_latched_on(), d && d->hasConsoleFramebuffer());
-    __atomic_store_n(&gSeq.dispOn, dispOn ? 1u : 0u, __ATOMIC_RELEASE);
+    const bool dispOn = garnetboot::display_boot_enabled(
+        rdna4disp_latched_on(),
+        d && d->hasConsoleFramebuffer(),
+        d && d->hasDisplayCandidate());
+    if (gen_current(gen)) {
+        __atomic_store_n(&gSeq.dispOn, dispOn ? 1u : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSeq.dispDegraded, 0u, __ATOMIC_RELEASE);
+    }
     bool primaryFbReady = false;
+    bool agdcDegraded = false;
+    garnetboot::Reason agdcDegradedReason = garnetboot::Reason::None;
 
     do {
-        if (stopped_or_capped()) {
+        if (stopped_or_capped(gen)) {
             finalState = garnetboot::State::Failed;
-            finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped : garnetboot::Reason::HoldTimeout;
+            finalReason = (__atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u || !gen_current(gen))
+                              ? garnetboot::Reason::Stopped
+                              : garnetboot::Reason::HoldTimeout;
             break;
         }
 
@@ -443,7 +485,7 @@ void boot_thread_main(void *arg, wait_result_t) {
             const uint32_t lbBudget = bounded_wait_ms(garnet_latebind::kDeferredTimeoutMs);
             garnet_latebind::LateBindStatus lbStatus = garnet_latebind::LateBindStatus::kDisabled;
             const bool settled = lbBudget > 0u && garnet_latebind::wait_until_settled(lbBudget, &lbStatus);
-            if (__atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u) {
+            if (__atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u || !gen_current(gen)) {
                 finalState = garnetboot::State::Failed;
                 finalReason = garnetboot::Reason::Stopped;
                 break;
@@ -459,23 +501,30 @@ void boot_thread_main(void *arg, wait_result_t) {
             }
             BTLOG("bootkc late-bind armed (elapsed=%llu ms); waiting for primary FB before accel link",
                   (unsigned long long)elapsed_ms_since(gSeq.tHoldStartNs));
-            if (stopped_or_capped()) {
+            if (stopped_or_capped(gen)) {
                 finalState = garnetboot::State::Failed;
-                finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped : garnetboot::Reason::HoldTimeout;
+                finalReason = (__atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u || !gen_current(gen))
+                                  ? garnetboot::Reason::Stopped
+                                  : garnetboot::Reason::HoldTimeout;
                 break;
             }
         }
 #endif
         if (dispOn) {
             const uint64_t tFb = now_ns();
-            const bool fbOk = wait_primary_fb_peer();
-            IOLockLock(gSeq.lock);
-            gSeq.msFbPeer = elapsed_ms_since(tFb);
-            IOLockUnlock(gSeq.lock);
-            if (!fbOk || stopped_or_capped()) {
+            const bool fbOk = wait_primary_fb_peer(gen);
+            if (gen_current(gen)) {
+                IOLockLock(gSeq.lock);
+                if (gen_current(gen)) gSeq.msFbPeer = elapsed_ms_since(tFb);
+                IOLockUnlock(gSeq.lock);
+            }
+            if (!fbOk || stopped_or_capped(gen)) {
                 finalState = garnetboot::State::Failed;
-                finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped
-                            : (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) == 0u ? garnetboot::Reason::HoldTimeout : garnetboot::Reason::NoFramebuffer);
+                finalReason = (__atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u || !gen_current(gen))
+                                  ? garnetboot::Reason::Stopped
+                                  : (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) == 0u
+                                         ? garnetboot::Reason::HoldTimeout
+                                         : garnetboot::Reason::NoFramebuffer);
                 break;
             }
             primaryFbReady = true;
@@ -486,94 +535,137 @@ void boot_thread_main(void *arg, wait_result_t) {
 #endif
 
             const uint64_t tAgdc = now_ns();
-            const bool wrOk = wait_wrangler();
-            if (!wrOk || stopped_or_capped()) {
-                IOLockLock(gSeq.lock);
-                gSeq.msAgdc = elapsed_ms_since(tAgdc);
-                IOLockUnlock(gSeq.lock);
-                finalState = garnetboot::State::Failed;
-                finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped
-                            : (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) == 0u ? garnetboot::Reason::HoldTimeout : garnetboot::Reason::NoWrangler);
-                break;
-            }
-            uint64_t agdcOut[13] = { 0 };
-            uint32_t agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
-            bool agdcKextRequested = false;
-            bool familyKextRequested = false;
-            bool accelFallbackRequested = false;
-            uint32_t agdcAttempt = 0u;
-            while (garnetboot::agdc_status_transient(agdcSt) && !stopped_or_capped()) {
-                if (agdcSt == rdna4agdc::kNoAgdc && !agdcKextRequested) {
-                    agdcKextRequested = true;
-                    const OSReturn arc = OSKextLoadKextWithIdentifier("com.apple.AppleGraphicsDeviceControl");
-                    BTLOG("KPI AGDC load -> %#x", (unsigned)arc);
-                } else if (agdcSt == rdna4agdc::kNoFamily && !familyKextRequested) {
-                    familyKextRequested = true;
-                    const OSReturn frc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAcceleratorFamily2");
-                    BTLOG("KPI family load for AGDC -> %#x", (unsigned)frc);
-                } else if (agdcSt == rdna4agdc::kNoFamily && !accelFallbackRequested && agdcAttempt >= 1u) {
-                    accelFallbackRequested = true;
-                    const OSReturn arc = OSKextLoadKextWithIdentifier(kAccelBundleId);
-                    BTLOG("KPI accel load for AGDC -> %#x", (unsigned)arc);
+            const bool wrOk = wait_wrangler(gen);
+            if (!wrOk) {
+                if (gen_current(gen)) {
+                    IOLockLock(gSeq.lock);
+                    if (gen_current(gen)) gSeq.msAgdc = elapsed_ms_since(tAgdc);
+                    IOLockUnlock(gSeq.lock);
                 }
-                if (stopped_or_capped()) break;
-                const uint32_t waitMs = bounded_wait_ms(garnetboot::agdc_retry_delay_ms(agdcAttempt));
-                if (waitMs == 0u) break;
-                AbsoluteTime deadline = 0;
-                clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
-                IOLockLock(gSeq.lock);
-                if (!stopped_or_capped()) {
-                    (void)IOLockSleepDeadline(gSeq.lock, &gSeq.wakeEvent, deadline, THREAD_UNINT);
+                const bool cancelled = (__atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u) || !gen_current(gen);
+                if (cancelled || !garnetboot::should_degrade_offer_on_agdc_failure(
+                                     garnetboot::Reason::NoWrangler, cancelled, amdgpu::n1c_hung())) {
+                    finalState = garnetboot::State::Failed;
+                    finalReason = cancelled ? garnetboot::Reason::Stopped : garnetboot::Reason::NoWrangler;
+                    break;
                 }
-                IOLockUnlock(gSeq.lock);
-                if (stopped_or_capped()) break;
-                ++agdcAttempt;
-                agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
-            }
-            IOLockLock(gSeq.lock);
-            gSeq.msAgdc = elapsed_ms_since(tAgdc);
-            gSeq.agdcStatus = agdcSt;
-            gSeq.agdcStatusValid = 1u;
-            IOLockUnlock(gSeq.lock);
-            if (d) {
-                d->setProperty("Garnet,AgdcStatus", rdna4agdc::status_name(agdcSt));
-                d->setProperty("Garnet,AgdcStatusCode", static_cast<unsigned long long>(agdcSt), 32u);
-            }
-            if (agdcAttempt > 0u && (agdcSt == rdna4agdc::kPublished || agdcSt == rdna4agdc::kAlready)) {
-                BTLOG("AGDC published after %u retry(s) (%llu ms)",
-                      (unsigned)agdcAttempt, (unsigned long long)elapsed_ms_since(tAgdc));
-            }
-            if (stopped_or_capped()) {
-                finalState = garnetboot::State::Failed;
-                finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped : garnetboot::Reason::HoldTimeout;
-                break;
-            }
-            if (agdcSt != rdna4agdc::kPublished && agdcSt != rdna4agdc::kAlready) {
-                BTLOG("AGDC publish failed: status %u (%s) after %u retry(s)",
-                      (unsigned)agdcSt, rdna4agdc::status_name(agdcSt), (unsigned)agdcAttempt);
-                finalState = garnetboot::State::Failed;
-                finalReason = garnetboot::Reason::Agdc;
-                break;
+                BTLOG("AppleGPUWrangler unavailable after %llu ms — degrading display state and continuing accel offer",
+                      (unsigned long long)elapsed_ms_since(tAgdc));
+                agdcDegraded = true;
+                agdcDegradedReason = garnetboot::Reason::NoWrangler;
+                __atomic_store_n(&gSeq.dispDegraded, 1u, __ATOMIC_RELEASE);
+                if (d) d->setProperty("Garnet,DisplayDegraded", kOSBooleanTrue);
+            } else {
+                uint64_t agdcOut[13] = { 0 };
+                uint32_t agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
+                bool agdcKextRequested = false;
+                bool familyKextRequested = false;
+                bool accelFallbackRequested = false;
+                uint32_t agdcAttempt = 0u;
+                while (garnetboot::agdc_status_transient(agdcSt) && !stopped_or_capped(gen)) {
+                    if (elapsed_ms_since(tAgdc) >= garnetboot::kWranglerAgdcCapMs) break;
+                    if (agdcSt == rdna4agdc::kNoAgdc && !agdcKextRequested) {
+                        agdcKextRequested = true;
+                        const OSReturn arc = OSKextLoadKextWithIdentifier("com.apple.AppleGraphicsDeviceControl");
+                        BTLOG("KPI AGDC load -> %#x", (unsigned)arc);
+                    } else if (agdcSt == rdna4agdc::kNoFamily && !familyKextRequested) {
+                        familyKextRequested = true;
+                        const OSReturn frc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAcceleratorFamily2");
+                        BTLOG("KPI family load for AGDC -> %#x", (unsigned)frc);
+                    } else if (agdcSt == rdna4agdc::kNoFamily && !accelFallbackRequested && agdcAttempt >= 1u) {
+                        accelFallbackRequested = true;
+                        const OSReturn arc = OSKextLoadKextWithIdentifier(kAccelBundleId);
+                        BTLOG("KPI accel load for AGDC -> %#x", (unsigned)arc);
+                    }
+                    if (stopped_or_capped(gen)) break;
+                    const uint32_t waitMs = bounded_wait_ms(garnetboot::agdc_retry_delay_ms(agdcAttempt));
+                    if (waitMs == 0u) break;
+                    AbsoluteTime deadline = 0;
+                    clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
+                    IOLockLock(gSeq.lock);
+                    if (!stopped_or_capped(gen)) {
+                        (void)IOLockSleepDeadline(gSeq.lock, &gSeq.wakeEvent, deadline, THREAD_UNINT);
+                    }
+                    IOLockUnlock(gSeq.lock);
+                    if (stopped_or_capped(gen)) break;
+                    ++agdcAttempt;
+                    agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
+                }
+                if (gen_current(gen)) {
+                    IOLockLock(gSeq.lock);
+                    if (gen_current(gen)) {
+                        gSeq.msAgdc = elapsed_ms_since(tAgdc);
+                        gSeq.agdcStatus = agdcSt;
+                        gSeq.agdcStatusValid = 1u;
+                    }
+                    IOLockUnlock(gSeq.lock);
+                }
+                if (d && gen_current(gen)) {
+                    d->setProperty("Garnet,AgdcStatus", rdna4agdc::status_name(agdcSt));
+                    d->setProperty("Garnet,AgdcStatusCode", static_cast<unsigned long long>(agdcSt), 32u);
+                }
+                if (agdcAttempt > 0u && (agdcSt == rdna4agdc::kPublished || agdcSt == rdna4agdc::kAlready)) {
+                    BTLOG("AGDC published after %u retry(s) (%llu ms)",
+                          (unsigned)agdcAttempt, (unsigned long long)elapsed_ms_since(tAgdc));
+                }
+                if (agdcSt != rdna4agdc::kPublished && agdcSt != rdna4agdc::kAlready) {
+                    const bool cancelled = (__atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u) || !gen_current(gen);
+                    if (cancelled || !garnetboot::should_degrade_offer_on_agdc_failure(
+                                         garnetboot::Reason::Agdc, cancelled, amdgpu::n1c_hung())) {
+                        finalState = garnetboot::State::Failed;
+                        finalReason = cancelled ? garnetboot::Reason::Stopped : garnetboot::Reason::Agdc;
+                        break;
+                    }
+                    BTLOG("AGDC publish degraded (status %u %s after %u retry(s)) — continuing accel offer",
+                          (unsigned)agdcSt, rdna4agdc::status_name(agdcSt), (unsigned)agdcAttempt);
+                    agdcDegraded = true;
+                    agdcDegradedReason = garnetboot::Reason::Agdc;
+                    __atomic_store_n(&gSeq.dispDegraded, 1u, __ATOMIC_RELEASE);
+                    if (d) d->setProperty("Garnet,DisplayDegraded", kOSBooleanTrue);
+                }
             }
         }
 
-        if (stopped_or_capped()) {
+        if (!gen_current(gen) || __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u) {
             finalState = garnetboot::State::Failed;
-            finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped : garnetboot::Reason::HoldTimeout;
+            finalReason = garnetboot::Reason::Stopped;
+            break;
+        }
+
+        // If the outer hold cap already tripped during Wrangler/AGDC degradation, still open
+        // the accel offer and lateLinkOpen so GarnetAccelerator can bind asynchronously.
+        if (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) == 0u) {
+            if (agdcDegraded && !amdgpu::n1c_hung()) {
+                __atomic_store_n(&gSeq.offerActive, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gSeq.lateLinkOpen, 1u, __ATOMIC_RELEASE);
+                if (garnet_accel_link::offer(d) == kIOReturnSuccess) {
+                    (void)OSKextLoadKextWithIdentifier(kAccelBundleId);
+                } else {
+                    __atomic_store_n(&gSeq.offerActive, 0u, __ATOMIC_RELEASE);
+                    __atomic_store_n(&gSeq.lateLinkOpen, 0u, __ATOMIC_RELEASE);
+                }
+                finalState = garnetboot::State::Failed;
+                finalReason = agdcDegradedReason;
+            } else {
+                finalState = garnetboot::State::Failed;
+                finalReason = garnetboot::Reason::HoldTimeout;
+            }
             break;
         }
 
         // Open linking window and trigger async matching on the IOPCIDevice.
         const uint64_t tMatch = now_ns();
         IOLockLock(gSeq.lock);
-        if (gSeq.cancelReq == 0u && __atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) != 0u) {
+        if (gen_current(gen) && gSeq.cancelReq == 0u && __atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) != 0u) {
             set_state_locked(garnetboot::State::Linking, garnetboot::Reason::None);
         }
         IOLockUnlock(gSeq.lock);
 
         if (!garnet_boot_linking()) {
             finalState = garnetboot::State::Failed;
-            finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped : garnetboot::Reason::HoldTimeout;
+            finalReason = (__atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u || !gen_current(gen))
+                              ? garnetboot::Reason::Stopped
+                              : (agdcDegraded ? agdcDegradedReason : garnetboot::Reason::HoldTimeout);
             break;
         }
 
@@ -584,10 +676,10 @@ void boot_thread_main(void *arg, wait_result_t) {
         if (offerRc != kIOReturnSuccess) {
             __atomic_store_n(&gSeq.offerActive, 0u, __ATOMIC_RELEASE);
             finalState = garnetboot::State::Failed;
-            finalReason = garnetboot::Reason::AccelTimeout;
+            finalReason = agdcDegraded ? agdcDegradedReason : garnetboot::Reason::AccelTimeout;
             break;
         }
-        if (!stopped_or_capped()) {
+        if (!stopped_or_capped(gen)) {
             const OSReturn lrc = OSKextLoadKextWithIdentifier(kAccelBundleId);
             if (lrc != kOSReturnSuccess) {
                 BTLOG("KPI kext load for %s -> %#x", kAccelBundleId, (unsigned)lrc);
@@ -595,55 +687,64 @@ void boot_thread_main(void *arg, wait_result_t) {
         }
 
         bool accelOk = false;
-        const bool done = wait_accel_done(d, &accelOk);
+        const bool done = wait_accel_done(d, gen, &accelOk);
 
-        IOLockLock(gSeq.lock);
-        gSeq.msMatch = elapsed_ms_since(tMatch);
-        const garnetboot::Reason preReason = gSeq.preRegReason;
-        IOLockUnlock(gSeq.lock);
+        garnetboot::Reason preReason = garnetboot::Reason::None;
+        if (gen_current(gen)) {
+            IOLockLock(gSeq.lock);
+            if (gen_current(gen)) {
+                gSeq.msMatch = elapsed_ms_since(tMatch);
+                preReason = gSeq.preRegReason;
+            }
+            IOLockUnlock(gSeq.lock);
+        }
 
         if (done && accelOk) {
-            finalState = garnetboot::terminal_ready_state(dispOn);
-            finalReason = garnetboot::Reason::None;
-        } else if (__atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u) {
+            finalState = garnetboot::terminal_ready_state(dispOn && !agdcDegraded);
+            finalReason = agdcDegraded ? agdcDegradedReason : garnetboot::Reason::None;
+        } else if (!gen_current(gen) || __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u) {
             finalState = garnetboot::State::Failed;
             finalReason = garnetboot::Reason::Stopped;
         } else if (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) == 0u) {
             finalState = garnetboot::State::Failed;
-            finalReason = garnetboot::Reason::HoldTimeout;
+            finalReason = agdcDegraded ? agdcDegradedReason : garnetboot::Reason::HoldTimeout;
         } else if (done && preReason != garnetboot::Reason::None) {
             finalState = garnetboot::State::Failed;
             finalReason = preReason;
         } else {
             finalState = garnetboot::State::Failed;
-            finalReason = garnetboot::Reason::AccelTimeout;
+            finalReason = agdcDegraded ? agdcDegradedReason : garnetboot::Reason::AccelTimeout;
         }
     } while (false);
 
-    finish_hold(d, finalState, finalReason);
-    disarm_cap();
+    if (gen_current(gen)) {
+        finish_hold(d, finalState, finalReason, gen);
+        disarm_cap();
 
-    // Trigger bounded non-blocking automatic secondary display bringup whenever the
-    // primary display is ready and GPU is healthy, even if GarnetAccel timed out or
-    // was disabled (default ON; inert when garnet-dual-display=0).
-    if (d && dispOn && !primaryFbReady &&
-        __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) == 0u) {
-        IOService *fb = nullptr;
-        if (rdna4_display_primary(&fb)) {
-            primaryFbReady = true;
+        // Trigger bounded non-blocking automatic secondary display bringup whenever the
+        // primary display is ready and GPU is healthy, even if GarnetAccel timed out or
+        // was disabled (default ON; inert when garnet-dual-display=0).
+        if (d && dispOn && !primaryFbReady &&
+            __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) == 0u) {
+            IOService *fb = nullptr;
+            if (rdna4_display_primary(&fb)) {
+                primaryFbReady = true;
+            }
+            if (fb) fb->release();
         }
-        if (fb) fb->release();
-    }
-    if (d && garnetboot::should_bringup_secondary(
-                 dispOn, primaryFbReady,
-                 __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u,
-                 amdgpu::n1c_hung(), finalState, finalReason)) {
-        rdna4dcn::autoBringupSecondary(d);
+        if (d && garnetboot::should_bringup_secondary(
+                     dispOn, primaryFbReady,
+                     __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u,
+                     amdgpu::n1c_hung(), finalState, finalReason)) {
+            rdna4dcn::autoBringupSecondary(d);
+        }
     }
 
     IOLockLock(gSeq.lock);
-    gSeq.threadRunning = 0u;
-    IOLockWakeup(gSeq.lock, &gSeq.doneEvent, false);
+    if (gSeq.runningGen == gen) {
+        gSeq.threadRunning = 0u;
+        IOLockWakeup(gSeq.lock, &gSeq.doneEvent, false);
+    }
     IOLockUnlock(gSeq.lock);
 
     if (d) d->release();
@@ -657,7 +758,16 @@ void garnet_boot_hold(GarnetDriver *d) {
     if (!gSeq.lock) return;
 
     const uint64_t t0 = now_ns();
+    uint64_t curGen = 0ull;
     IOLockLock(gSeq.lock);
+    // Monotonic generation bump fences any prior stranded boot thread from mutating gSeq.
+    curGen = __atomic_add_fetch(&gSeq.generation, 1ull, __ATOMIC_ACQ_REL);
+    if (curGen == 0ull) curGen = __atomic_add_fetch(&gSeq.generation, 1ull, __ATOMIC_ACQ_REL);
+    if (gSeq.threadRunning != 0u) {
+        BTLOG("hold: prior boot thread (gen=%llu) still draining; fenced by gen=%llu",
+              (unsigned long long)gSeq.runningGen, (unsigned long long)curGen);
+        gSeq.threadRunning = 0u;
+    }
     gSeq.tHoldStartNs = t0;
     gSeq.msReady = 0;
     gSeq.msFbPeer = 0;
@@ -677,6 +787,7 @@ void garnet_boot_hold(GarnetDriver *d) {
     __atomic_store_n(&gSeq.lateLinkOpen, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSeq.offerActive, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSeq.dispOn, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gSeq.dispDegraded, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSeq.accelUnavailable, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gSeq.holdHeld, 1u, __ATOMIC_RELEASE);
     set_state_locked(garnetboot::State::Holding, garnetboot::Reason::None);
@@ -691,6 +802,7 @@ void garnet_boot_hold(GarnetDriver *d) {
     CapTimer *c = static_cast<CapTimer *>(IOMalloc(sizeof(CapTimer)));
     if (c) {
         bzero(c, sizeof(CapTimer));
+        c->gen = curGen;
         c->workLoop = IOWorkLoop::workLoop();
         if (c->workLoop) {
             c->timer = IOTimerEventSource::timerEventSource(c->workLoop, &cap_timer_action);
@@ -707,7 +819,7 @@ void garnet_boot_hold(GarnetDriver *d) {
     }
     if (!c) {
         BTLOG("failed to allocate %u ms hold cap timer; releasing busy hold immediately", (unsigned)kActiveHoldCapMs);
-        finish_hold(d, garnetboot::State::Failed, garnetboot::Reason::HoldTimeout);
+        finish_hold(d, garnetboot::State::Failed, garnetboot::Reason::HoldTimeout, curGen);
         return;
     }
 
@@ -725,9 +837,12 @@ void garnet_boot_run(GarnetDriver *d) {
     if (__atomic_load_n(&gSeq.holdHeld, __ATOMIC_ACQUIRE) == 0u) return;
 
     const uint64_t tRun = now_ns();
+    uint64_t curGen = 0ull;
     IOLockLock(gSeq.lock);
+    curGen = __atomic_load_n(&gSeq.generation, __ATOMIC_ACQUIRE);
     gSeq.tHoldStartNs = tRun;
     gSeq.msReady = tRun / 1000000ull;
+    gSeq.runningGen = curGen;
     gSeq.threadRunning = 1u;
     IOLockUnlock(gSeq.lock);
 
@@ -735,15 +850,29 @@ void garnet_boot_run(GarnetDriver *d) {
     // not starve BootKC late-bind or GarnetAccel matching.
     rearm_cap_timer(kActiveHoldCapMs);
 
-    d->retain();   // owned by boot_thread_main until exit
-    thread_t th = nullptr;
-    const kern_return_t kr = kernel_thread_start(&boot_thread_main, d, &th);
-    if (kr != KERN_SUCCESS) {
+    BootThreadArgs *bta = static_cast<BootThreadArgs *>(IOMalloc(sizeof(BootThreadArgs)));
+    if (!bta) {
         IOLockLock(gSeq.lock);
-        gSeq.threadRunning = 0u;
+        if (gSeq.runningGen == curGen) gSeq.threadRunning = 0u;
+        IOLockUnlock(gSeq.lock);
+        BTLOG("BootThreadArgs allocation failed; releasing busy hold");
+        finish_hold(d, garnetboot::State::Failed, garnetboot::Reason::Stopped, curGen);
+        disarm_cap();
+        return;
+    }
+    d->retain();   // owned by boot_thread_main until exit
+    bta->driver = d;
+    bta->gen = curGen;
+
+    thread_t th = nullptr;
+    const kern_return_t kr = kernel_thread_start(&boot_thread_main, bta, &th);
+    if (kr != KERN_SUCCESS) {
+        IOFree(bta, sizeof(BootThreadArgs));
+        IOLockLock(gSeq.lock);
+        if (gSeq.runningGen == curGen) gSeq.threadRunning = 0u;
         IOLockUnlock(gSeq.lock);
         BTLOG("kernel_thread_start failed (%#x); releasing busy hold", (unsigned)kr);
-        finish_hold(d, garnetboot::State::Failed, garnetboot::Reason::Stopped);
+        finish_hold(d, garnetboot::State::Failed, garnetboot::Reason::Stopped, curGen);
         disarm_cap();
         d->release();
         return;
@@ -774,6 +903,14 @@ void garnet_boot_cancel(GarnetDriver *d) {
             if (wr == THREAD_TIMED_OUT) break;
         }
     }
+    const bool stranded = (gSeq.threadRunning != 0u);
+    if (stranded) {
+        uint64_t nextGen = __atomic_add_fetch(&gSeq.generation, 1ull, __ATOMIC_ACQ_REL);
+        if (nextGen == 0ull) nextGen = __atomic_add_fetch(&gSeq.generation, 1ull, __ATOMIC_ACQ_REL);
+        BTLOG("cancel: boot thread (gen=%llu) outlived %u ms wait; fenced by gen=%llu",
+              (unsigned long long)gSeq.runningGen, (unsigned)kCancelWaitMs,
+              (unsigned long long)nextGen);
+    }
     IOLockUnlock(gSeq.lock);
 
     // Ensure any pending AppleGPUWrangler IONotifier is removed even if boot_thread_main timed out.
@@ -803,12 +940,115 @@ bool garnet_boot_accel_unavailable(void) {
     return __atomic_load_n(&gSeq.accelUnavailable, __ATOMIC_ACQUIRE) != 0u;
 }
 
+bool garnet_boot_display_degraded(void) {
+    return __atomic_load_n(&gSeq.dispDegraded, __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool garnet_boot_display_active(const GarnetDriver *d) {
+    if (!d) return false;
+    if (garnet_boot_display_degraded()) return false;
+    return garnetboot::display_boot_enabled(
+        rdna4disp_latched_on(),
+        d->hasConsoleFramebuffer(),
+        d->hasDisplayCandidate());
+}
+
 void garnet_boot_on_primary_fb_ready(void) {
     __atomic_add_fetch(&gSeq.primaryFbSeq, 1u, __ATOMIC_RELEASE);
     if (!gSeq.lock) return;
     IOLockLock(gSeq.lock);
     IOLockWakeup(gSeq.lock, &gSeq.wakeEvent, false);
     IOLockUnlock(gSeq.lock);
+}
+
+void garnet_boot_note_hpd_display_available(GarnetDriver *d) {
+    IOService *retainedSvc = nullptr;
+    GarnetDriver *drv = d;
+    if (!drv) {
+        retainedSvc = garnet_driver_service_retained();
+        drv = OSDynamicCast(GarnetDriver, retainedSvc);
+    }
+    if (!drv) {
+        if (retainedSvc) retainedSvc->release();
+        return;
+    }
+
+    drv->noteDisplayCandidate(true);
+    if (!gSeq.lock) {
+        if (retainedSvc) retainedSvc->release();
+        return;
+    }
+
+    bool shouldPromote = false;
+    IOLockLock(gSeq.lock);
+    shouldPromote = garnetboot::should_promote_headless_on_hpd(
+        rdna4disp_latched_on(),
+        __atomic_load_n(&gSeq.dispOn, __ATOMIC_ACQUIRE) != 0u,
+        __atomic_load_n(&gSeq.dispDegraded, __ATOMIC_ACQUIRE) != 0u,
+        __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) != 0u,
+        amdgpu::n1c_hung(),
+        gSeq.state);
+    if (shouldPromote) {
+        __atomic_store_n(&gSeq.dispOn, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSeq.lateLinkOpen, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSeq.offerActive, 1u, __ATOMIC_RELEASE);
+    }
+    IOLockUnlock(gSeq.lock);
+
+    if (shouldPromote) {
+        drv->setProperty("Garnet,LateDisplayHpd", kOSBooleanTrue);
+        uint64_t agdcOut[13] {};
+        const uint32_t agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
+        drv->setProperty("Garnet,AgdcStatus", rdna4agdc::status_name(agdcSt));
+        drv->setProperty("Garnet,AgdcStatusCode", static_cast<unsigned long long>(agdcSt), 32u);
+
+        IOService *acc = garnet_accel_link::accelerator();
+        if (acc && (agdcSt == rdna4agdc::kPublished || agdcSt == rdna4agdc::kAlready)) {
+            uint64_t birthOut[13] {};
+            uint32_t failStep = 0u;
+            uint32_t pipes = 0u;
+            const uint32_t st = rdna4disp_birth_arm(acc, birthOut, &failStep, &pipes);
+            if (st == rdna4disp::kOk) {
+                acc->setProperty("Garnet,DisplayActive", kOSBooleanTrue);
+                TimingsSnap snap {};
+                IOLockLock(gSeq.lock);
+                __atomic_store_n(&gSeq.lateLinkOpen, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gSeq.offerActive, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gSeq.accelUnavailable, 0u, __ATOMIC_RELEASE);
+                gSeq.pipes = pipes;
+                gSeq.agdcStatus = agdcSt;
+                gSeq.agdcStatusValid = 1u;
+                set_state_locked(garnetboot::State::Armed, garnetboot::Reason::None);
+                snap.state = gSeq.state;
+                snap.reason = gSeq.reason;
+                snap.msReady = gSeq.msReady;
+                snap.msFbPeer = gSeq.msFbPeer;
+                snap.msAgdc = gSeq.msAgdc;
+                snap.msMatch = gSeq.msMatch;
+                snap.msArm = gSeq.msArm;
+                snap.msHold = gSeq.msHold;
+                snap.pipes = gSeq.pipes;
+                snap.agdcStatus = gSeq.agdcStatus;
+                snap.agdcStatusValid = gSeq.agdcStatusValid;
+                IOLockUnlock(gSeq.lock);
+                publish_status(drv, snap);
+                garnet_primary_fb_notify_accel_available(drv);
+                BTLOG("late HPD display promotion armed DisplayPipe (pipes=%u)", (unsigned)pipes);
+            } else {
+                BTLOG("late HPD DisplayPipe arm deferred (status=%u failStep=%u); keeping lateLinkOpen",
+                      (unsigned)st, (unsigned)failStep);
+            }
+        } else {
+            // Re-open accel offer via link_admits_late so GarnetAccelerator can bind with display active.
+            if (garnet_accel_link::offer(drv) == kIOReturnSuccess) {
+                (void)OSKextLoadKextWithIdentifier(kAccelBundleId);
+            }
+            BTLOG("late HPD display available: latched dispOn=1 + lateLinkOpen=1 (agdc=%s)",
+                  rdna4agdc::status_name(agdcSt));
+        }
+    }
+
+    if (retainedSvc) retainedSvc->release();
 }
 
 void garnet_boot_on_accel_started(bool ok) {
@@ -822,11 +1062,13 @@ void garnet_boot_on_accel_started(bool ok) {
         __atomic_load_n(&gSeq.lateLinkOpen, __ATOMIC_ACQUIRE) != 0u &&
         __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) == 0u &&
         !amdgpu::n1c_hung() &&
-        gSeq.state == garnetboot::State::Failed) {
+        (gSeq.state == garnetboot::State::Failed ||
+         gSeq.state == garnetboot::State::ReadyHeadless)) {
         __atomic_store_n(&gSeq.lateLinkOpen, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gSeq.offerActive, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gSeq.accelUnavailable, 0u, __ATOMIC_RELEASE);
-        const bool dispOn = (__atomic_load_n(&gSeq.dispOn, __ATOMIC_ACQUIRE) != 0u);
+        const bool dispOn = (__atomic_load_n(&gSeq.dispOn, __ATOMIC_ACQUIRE) != 0u) &&
+                            (__atomic_load_n(&gSeq.dispDegraded, __ATOMIC_ACQUIRE) == 0u);
         set_state_locked(garnetboot::terminal_ready_state(dispOn), garnetboot::Reason::None);
         lateSnap.state    = gSeq.state;
         lateSnap.reason   = gSeq.reason;

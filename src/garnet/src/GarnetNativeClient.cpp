@@ -315,9 +315,20 @@ void IOAccelGarnetNativeClient::closeSession(const char *how) {
     }
     // Wake blocked timeline waiters and drain in-flight externalMethod/memory ops BEFORE
     // unmapping or freeing the session slot so no in-flight op can race with teardown.
+    // Bounded drain prevents an indefinitely wedged op from hanging process exit / shutdown.
     amdgpu::n1c_timeline_drain_for_close(ref);
-    while (__atomic_load_n(&fInFlight, __ATOMIC_SEQ_CST) != 0u) {
+    constexpr uint32_t kCloseSessionDrainCapMs = 5000u;
+    uint32_t drainWaitedMs = 0u;
+    while (__atomic_load_n(&fInFlight, __ATOMIC_SEQ_CST) != 0u &&
+           drainWaitedMs < kCloseSessionDrainCapMs) {
         IOSleep(1);
+        ++drainWaitedMs;
+    }
+    const uint32_t remInFlight = __atomic_load_n(&fInFlight, __ATOMIC_SEQ_CST);
+    if (remInFlight != 0u) {
+        AMDGPU_LOG("native", "closeSession(%s): drain timed out after %u ms with %u in-flight op(s) remaining (role=%u uid=%u)",
+                   how ? how : "unknown", (unsigned)drainWaitedMs, (unsigned)remInFlight,
+                   (unsigned)fRole, (unsigned)fUid);
     }
     if (fRole == kRoleAdmin) {
         amdgpu::trace_ring_on_client_close(this);

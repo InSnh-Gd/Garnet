@@ -541,7 +541,7 @@ int32_t op_pre_register(void *ctx, void *accelVoid) {
     IOLockUnlock(gLinkLock);
     if (prev) prev->release();
 
-    if (garnetboot::display_boot_enabled(rdna4disp_latched_on(), owner->hasConsoleFramebuffer())) {
+    if (garnet_boot_display_active(owner)) {
         const uint64_t tArm = now_ns();
         uint64_t birthOut[13] {};
         uint32_t failStep = 0u;
@@ -781,9 +781,10 @@ namespace garnet_accel_link {
 
 const GarnetMetalOps *ops() {
     IOService *svc = garnet_driver_service_retained();
-    const bool hasConsole = svc ? static_cast<GarnetDriver *>(svc)->hasConsoleFramebuffer() : false;
+    GarnetDriver *drv = svc ? static_cast<GarnetDriver *>(svc) : nullptr;
+    const bool dispActive = drv ? garnet_boot_display_active(drv) : false;
     if (svc) svc->release();
-    return garnetboot::display_boot_enabled(rdna4disp_latched_on(), hasConsole) ? &gOps : &gOpsOff;
+    return dispActive ? &gOps : &gOpsOff;
 }
 
 IOReturn offer(GarnetDriver *d) {

@@ -103,6 +103,13 @@ public:
     const IpDiscovery      &ipDisc() const { return disc; }
     bool                    interruptsArmed() const { return __atomic_load_n(&irqArmed, __ATOMIC_ACQUIRE) != 0u; }
     bool                    hasConsoleFramebuffer() const { return bootFbPhys != 0ull && bootFbWidth != 0u && bootFbHeight != 0u; }
+    bool                    hasDisplayCandidate() const {
+        return hasConsoleFramebuffer() ||
+               (__atomic_load_n(&displayCandidateLatched, __ATOMIC_ACQUIRE) != 0u);
+    }
+    void                    noteDisplayCandidate(bool available) {
+        __atomic_store_n(&displayCandidateLatched, available ? 1u : 0u, __ATOMIC_RELEASE);
+    }
 
     bool consoleGeometry(uint64_t *off, uint64_t *len, uint32_t *w, uint32_t *h, uint32_t *row) const;
     bool updateConsoleGeometry(uint32_t w, uint32_t h, uint32_t rowBytes);
@@ -320,6 +327,7 @@ private:
     garnets3::PciConfigSnapshot  s3PciSnap    {};
     amdgpu::RuntimePmController  runPm        {};
     bool                         primaryActive { true };
+    uint32_t                     displayCandidateLatched { 0u };
     bool                         isStopping   { false };
     volatile uint32_t            earlyShutdownDone       { 0u };
     volatile uint32_t            s5Quiesced              { 0u };
