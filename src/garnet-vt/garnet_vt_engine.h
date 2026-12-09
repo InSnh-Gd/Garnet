@@ -4,7 +4,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "garnet_vcn5_native.h"
 #include "garnet_vt_device.h"
 #include "garnet_vt_import.h"
 #include "garnet_vt_session.h"
@@ -39,7 +38,6 @@ struct garnet_vt_decode_config {
     size_t ppsCount;
     struct garnet_vt_surface_ops surfaceOps;
     uint64_t frameBudgetNs;           /* optional stream 1/fps in ns (0 = default) */
-    bool requireVulkan;
 };
 
 struct garnet_vt_decode_submit {
@@ -92,9 +90,6 @@ VkResult garnet_vt_decode_engine_query_fence(struct garnet_vt_decode_engine *eng
                                              enum garnet_vt_fence_status *outStatus);
 VkResult garnet_vt_decode_engine_flush(struct garnet_vt_decode_engine *engine, uint64_t timeoutNs);
 void garnet_vt_decode_engine_destroy(struct garnet_vt_decode_engine *engine);
-bool garnet_vt_decode_engine_is_native(const struct garnet_vt_decode_engine *engine);
-enum garnet_vcn5_fallback_reason garnet_vt_decode_engine_fallback_reason(
-    const struct garnet_vt_decode_engine *engine);
 
 VkResult garnet_vt_encode_engine_create(struct garnet_vt_device *device,
                                         const struct garnet_vt_encode_config *config,
@@ -108,6 +103,3 @@ VkResult garnet_vt_encode_engine_query_fence(struct garnet_vt_encode_engine *eng
                                              size_t *outEncodedBytes);
 VkResult garnet_vt_encode_engine_flush(struct garnet_vt_encode_engine *engine, uint64_t timeoutNs);
 void garnet_vt_encode_engine_destroy(struct garnet_vt_encode_engine *engine);
-bool garnet_vt_encode_engine_is_native(const struct garnet_vt_encode_engine *engine);
-enum garnet_vcn5_fallback_reason garnet_vt_encode_engine_fallback_reason(
-    const struct garnet_vt_encode_engine *engine);

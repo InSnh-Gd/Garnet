@@ -293,17 +293,6 @@ static inline uint32_t garnet_vt_h265_level_idc_for_extent(uint32_t width, uint3
     return 120u;
 }
 
-static inline size_t garnet_vt_native_encode_bs_capacity(uint32_t width, uint32_t height, uint32_t bitDepth) {
-    const uint64_t pixels = (uint64_t)width * (uint64_t)height;
-    if (pixels >= 3840ull * 2160ull) {
-        return (bitDepth >= 10u) ? (16u << 20) : (8u << 20);
-    }
-    if (pixels > 1920ull * 1080ull) {
-        return 8u << 20;
-    }
-    return 4u << 20;
-}
-
 static inline bool garnet_vt_color_code_policy(int32_t codePoint,
                                                bool *outSpecified,
                                                uint8_t *outCode) {

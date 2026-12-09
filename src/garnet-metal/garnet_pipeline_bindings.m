@@ -52,7 +52,7 @@ GARNET_INTERNAL uint32_t rdna4_v4_bindless_alloc_slot(gm_bindless_heap_t *heap, 
     if (slot == 0u) {
         RDNA4LOG_WARN("rdna4_v4_bindless_alloc_slot(%s) exhausted: cap=%u nret=%zu sub=%llu comp=%llu",
                       kind ? kind : "unknown",
-                      heap->alloc.cap,
+                      heap->alloc.limit,
                       heap->nretired,
                       (unsigned long long)atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_relaxed),
                       (unsigned long long)atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_relaxed));

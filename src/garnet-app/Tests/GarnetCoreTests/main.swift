@@ -5458,19 +5458,31 @@ struct GarnetCoreTestsRunner {
         try writeDummyAnchorInjector(at: payload.appendingPathComponent("optional/GarnetAnchorInjector.kext"), skidHex: freshSKID)
 
         let gKext = bootkcDir.appendingPathComponent("Garnet.kext")
+        let hKext = bootkcDir.appendingPathComponent("GarnetHDAU.kext")
         let aKext = bootkcDir.appendingPathComponent("GarnetAccel.kext")
         try fm.createDirectory(at: gKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: hKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: aKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try writePlist([
             "CFBundleIdentifier": "org.garnet.driver",
             "CFBundleExecutable": "Garnet",
+            "CFBundleVersion": "0.2.6",
             "GarnetBootKCLateBind": true,
             "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
         ], to: gKext.appendingPathComponent("Contents/Info.plist"))
         try Data("garnet-bootkc".utf8).write(to: gKext.appendingPathComponent("Contents/MacOS/Garnet"))
         try writePlist([
+            "CFBundleIdentifier": "org.garnet.hdau",
+            "CFBundleExecutable": "GarnetHDAU",
+            "CFBundleVersion": "0.2.6",
+            "GarnetBootKCLateBind": true,
+            "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
+        ], to: hKext.appendingPathComponent("Contents/Info.plist"))
+        try Data("hdau-bootkc".utf8).write(to: hKext.appendingPathComponent("Contents/MacOS/GarnetHDAU"))
+        try writePlist([
             "CFBundleIdentifier": "org.garnet.accel",
             "CFBundleExecutable": "GarnetAccel",
+            "CFBundleVersion": "0.2.6",
             "GarnetBootKCLateBind": true,
             "OSBundleLibraries": ["com.apple.kpi.iokit": "20.0.0", "com.apple.kpi.libkern": "20.0.0"]
         ], to: aKext.appendingPathComponent("Contents/Info.plist"))
@@ -5791,6 +5803,7 @@ struct GarnetCoreTestsRunner {
             encoding: .utf8
         )
         mock.calls.removeAll()
+        mock.kmutilLoaded = "org.garnet.driver\norg.garnet.hdau\norg.garnet.accel\norg.garnet.pcibarcompat\norg.garnet.smc"
 
         let statusCheck = DiagnosticsManager.collectStatus(env: rootEnv)
         check("DiagnosticsManager.collectStatus reports GarnetHDAU, Garnet,HDAUState, and SMCGarnetGPU",

@@ -8,8 +8,6 @@ LIBS += -framework IOKit -framework CoreFoundation
 endif
 
 VT_SOURCES := \
-	../garnet_vcn5_codecs.c \
-	../garnet_vcn5_native.c \
 	../garnet_vt_import.c \
 	../garnet_vt_device.c \
 	../garnet_vt_session.c \
@@ -38,13 +36,8 @@ $(BUILD)/test-vt-hardening: test-vt-hardening.c $(VT_SOURCES) Makefile
 	mkdir -p "$(BUILD)"
 	$(CC) $(CFLAGS) $(INCLUDES) test-vt-hardening.c $(VT_SOURCES) $(LIBS) -o "$@"
 
-$(BUILD)/test-vcn5-native: test-vcn5-native.c $(VT_SOURCES) Makefile
-	mkdir -p "$(BUILD)"
-	$(CC) $(CFLAGS) $(INCLUDES) test-vcn5-native.c $(VT_SOURCES) $(LIBS) -o "$@"
-
-test: $(BUILD)/test-vt-codecs $(BUILD)/test-vt-hardening $(BUILD)/test-vcn5-native
+test: $(BUILD)/test-vt-codecs $(BUILD)/test-vt-hardening
 	"$(BUILD)/test-vt-codecs"
 	"$(BUILD)/test-vt-hardening"
-	"$(BUILD)/test-vcn5-native"
 
 .PHONY: all test
