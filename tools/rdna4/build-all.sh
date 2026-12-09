@@ -5,8 +5,8 @@ set -euo pipefail
 export LC_ALL=C
 export PYTHONDONTWRITEBYTECODE=1
 fail() { printf 'build-all.sh: %s\n' "$*" >&2; exit 1; }
-[ "$#" -eq 1 ] && [ -n "$1" ] || fail 'Usage: build-all.sh OUT_DIR'
-repo=$(cd "$(dirname "$0")/../.." && pwd -P)
+[ "${GARNET_BUILD_ALL_LIB_ONLY:-0}" = 1 ] || { [ "$#" -eq 1 ] && [ -n "$1" ]; } || fail 'Usage: build-all.sh OUT_DIR'
+repo=$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/../.." && pwd -P)
 . "$repo/tools/rdna4/dep-common.sh"
 dep_reject_retired
 helper="$repo/tools/rdna4/build_identity.py"
@@ -102,6 +102,192 @@ verify_release_amfianchor_policy() {
             fail 'RDNA4_RELEASE=1 with GARNET_SIGN_CA_DIR requires GARNET_AMFIANCHOR_KEXT (set GARNET_ALLOW_UNBUNDLED_AMFIANCHOR=1 only for explicit dev/CI opt-out)'
         fi
     fi
+}
+resolve_release_component_build() {
+    local var_name=$1 allow_var=$2 release_mode=$3 requested=${4:-} allow_no=${5:-0} prebuilt=${6:-}
+    case "$allow_no" in
+        0|1) ;;
+        *) fail "$allow_var must be 0 or 1: $allow_no" ;;
+    esac
+    case "$requested" in
+        0|1) ;;
+        '')
+            if [ "$release_mode" = 1 ] && [ -z "$prebuilt" ] && [ "$allow_no" != 1 ]; then
+                requested=1
+            else
+                requested=0
+            fi
+            ;;
+        *) fail "$var_name must be 0 or 1: $requested" ;;
+    esac
+    if [ "$release_mode" = 1 ] && [ "$requested" = 0 ] && [ -z "$prebuilt" ] && [ "$allow_no" != 1 ]; then
+        fail "RDNA4_RELEASE=1 requires $var_name=1 (set $allow_var=1 only for explicit dev/CI opt-out)"
+    fi
+    printf '%s\n' "$requested"
+}
+resolve_release_bootkc() {
+    local release_mode=$1 sign_ca_dir=${2:-} requested=${3:-} allow_no=${4:-0}
+    case "$allow_no" in
+        0|1) ;;
+        *) fail "GARNET_ALLOW_NO_BOOTKC must be 0 or 1: $allow_no" ;;
+    esac
+    case "$requested" in
+        0|1) ;;
+        '')
+            if [ "$release_mode" = 1 ] && [ -n "$sign_ca_dir" ] && [ "$allow_no" != 1 ]; then
+                requested=1
+            else
+                requested=0
+            fi
+            ;;
+        *) fail "GARNET_BUILD_BOOTKC must be 0 or 1: $requested" ;;
+    esac
+    if [ "$release_mode" = 1 ] && [ -n "$sign_ca_dir" ] && [ "$requested" = 0 ] && [ "$allow_no" != 1 ]; then
+        fail 'RDNA4_RELEASE=1 with GARNET_SIGN_CA_DIR requires GARNET_BUILD_BOOTKC=1 (set GARNET_ALLOW_NO_BOOTKC=1 only for explicit dev/CI opt-out)'
+    fi
+    printf '%s\n' "$requested"
+}
+resolve_release_pgo_mode() {
+    local release_mode=$1 baseline=$2 requested=${3:-} allow_no=${4:-0}
+    case "$allow_no" in
+        0|1) ;;
+        *) fail "GARNET_ALLOW_NO_PGO must be 0 or 1: $allow_no" ;;
+    esac
+    if [ "$release_mode" = 1 ] && [ "$baseline" = 1 ] && [ "$allow_no" != 1 ]; then
+        fail 'RDNA4_RELEASE=1 with GARNET_OPT_BASELINE=1 requires GARNET_ALLOW_NO_PGO=1'
+    fi
+    if [ "$baseline" = 1 ]; then
+        printf 'off\n'
+        return 0
+    fi
+    if [ -z "$requested" ]; then
+        if [ "$release_mode" = 1 ] && [ "$allow_no" != 1 ]; then
+            requested=use
+        else
+            requested=off
+        fi
+    fi
+    case "$requested" in
+        off|generate|use) ;;
+        *) fail "GARNET_PGO must be off, generate, or use: $requested" ;;
+    esac
+    if [ "$release_mode" = 1 ] && [ "$requested" != use ] && [ "$allow_no" != 1 ]; then
+        fail "RDNA4_RELEASE=1 requires GARNET_PGO=use (got $requested; set GARNET_ALLOW_NO_PGO=1 only for explicit dev/CI opt-out)"
+    fi
+    printf '%s\n' "$requested"
+}
+verify_release_pgo_profdata() {
+    local release_mode=$1 pgo_mode=$2 pgo_dir=${3:-} allow_no=${4:-0}
+    if [ "$release_mode" = 1 ] && [ "$allow_no" != 1 ]; then
+        [ "$pgo_mode" = use ] || fail "RDNA4_RELEASE=1 requires GARNET_PGO=use"
+        [ -n "$pgo_dir" ] && [ -s "$pgo_dir/xlate.profdata" ] \
+            || fail "RDNA4_RELEASE=1 with GARNET_PGO=use requires non-empty GARNET_PGO_DIR/xlate.profdata (got ${pgo_dir:-<unset>})"
+    fi
+}
+verify_release_fsr3_policy() {
+    local release_mode=$1 ffx_sdk=${2:-} fsr3_shaders=${3:-} allow_no=${4:-0}
+    case "$allow_no" in
+        0|1) ;;
+        *) fail "GARNET_ALLOW_NO_FSR3 must be 0 or 1: $allow_no" ;;
+    esac
+    if [ -n "$ffx_sdk" ] || [ -n "$fsr3_shaders" ]; then
+        [ -n "$ffx_sdk" ] && [ -n "$fsr3_shaders" ] \
+            || fail 'Set both GARNET_FFX_SDK and GARNET_FSR3_SHADERS for built-in FSR 3.1'
+    elif [ "$release_mode" = 1 ] && [ "$allow_no" != 1 ]; then
+        fail 'RDNA4_RELEASE=1 requires GARNET_FFX_SDK and GARNET_FSR3_SHADERS (set GARNET_ALLOW_NO_FSR3=1 only for explicit dev/CI opt-out)'
+    fi
+}
+verify_release_dep_revs() {
+    local release_mode=$1 mesa_rev=$2 mesa_dirty=$3 m2v_rev=$4 m2v_dirty=$5
+    if [ "$release_mode" = 1 ]; then
+        [ "$mesa_rev" != unknown ] && [ "$mesa_dirty" = 0 ] \
+            || fail "RDNA4_RELEASE=1 requires clean pinned mesa_rev (got mesa_rev=$mesa_rev, dirty=$mesa_dirty)"
+        [ "$m2v_rev" != unknown ] && [ "$m2v_dirty" = 0 ] \
+            || fail "RDNA4_RELEASE=1 requires clean pinned m2v_rev (got m2v_rev=$m2v_rev, dirty=$m2v_dirty)"
+    fi
+}
+resolve_xlate_expected_versions() {
+    local xlate_hdr=$1 m2v_src=${2:-}
+    python3 - "$xlate_hdr" "$m2v_src" <<'PY'
+import re, sys
+from pathlib import Path
+
+xlate_hdr = Path(sys.argv[1])
+m2v_src = Path(sys.argv[2]) if sys.argv[2] else None
+hdr_text = xlate_hdr.read_text(encoding="utf-8")
+abi_m = re.search(r"^#define\s+RDNA4X_V4_ABI_VERSION\s+(\d+)u?", hdr_text, re.M)
+wmma_m = re.search(r"^#define\s+RDNA4X_V4_WMMA_VERSION\s+(\d+)u?", hdr_text, re.M)
+if not abi_m or not wmma_m:
+    raise SystemExit("missing RDNA4X_V4_ABI_VERSION or RDNA4X_V4_WMMA_VERSION")
+abi = int(abi_m.group(1))
+wmma = int(wmma_m.group(1))
+if m2v_src:
+    m2v_hdr = m2v_src / "crates/garnetxlate/garnetxlate.h"
+    if m2v_hdr.is_file():
+        m_abi = re.search(
+            r"^#define\s+GARNETX_ABI_VERSION\s+(\d+)u?",
+            m2v_hdr.read_text(encoding="utf-8"),
+            re.M,
+        )
+        if m_abi and int(m_abi.group(1)) != abi:
+            raise SystemExit(
+                f"GARNETX_ABI_VERSION ({m_abi.group(1)}) != RDNA4X_V4_ABI_VERSION ({abi})"
+            )
+    wmma_rs = m2v_src / "crates/garnet-wmma-spv/src/lib.rs"
+    if wmma_rs.is_file():
+        m_wmma = re.search(
+            r"pub\s+const\s+WMMA_VERSION\s*:\s*u32\s*=\s*(\d+)\s*;",
+            wmma_rs.read_text(encoding="utf-8"),
+        )
+        if m_wmma:
+            wmma = int(m_wmma.group(1))
+print(f"{abi} {wmma}")
+PY
+}
+verify_spvcache_metadata() {
+    local release_mode=$1 cache_dir=$2 expected_abi=$3 expected_wmma=$4
+    python3 - "$release_mode" "$cache_dir" "$expected_abi" "$expected_wmma" <<'PY'
+import json, sys
+from pathlib import Path
+
+release_mode = sys.argv[1] == "1"
+cache_dir = Path(sys.argv[2])
+expected_abi = int(sys.argv[3])
+expected_wmma = int(sys.argv[4])
+errors = []
+for meta_path in sorted(cache_dir.glob("*.meta.json")):
+    if meta_path.is_symlink() or not meta_path.is_file():
+        errors.append(f"non-regular metadata file: {meta_path}")
+        continue
+    try:
+        doc = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        errors.append(f"invalid JSON in {meta_path.name}: {exc}")
+        continue
+    if not isinstance(doc, dict):
+        errors.append(f"metadata root is not a JSON object: {meta_path.name}")
+        continue
+    abi = doc.get("abi_version")
+    if isinstance(abi, bool) or not isinstance(abi, int) or abi != expected_abi:
+        errors.append(f"{meta_path.name}: abi_version={abi!r} (expected {expected_abi})")
+    wmma_obj = doc.get("wmma")
+    if wmma_obj is not None:
+        wver = wmma_obj.get("version") if isinstance(wmma_obj, dict) else None
+        if isinstance(wver, bool) or not isinstance(wver, int) or wver != expected_wmma:
+            errors.append(f"{meta_path.name}: wmma.version={wver!r} (expected {expected_wmma})")
+    if "wmma_version" in doc:
+        wver = doc.get("wmma_version")
+        if isinstance(wver, bool) or not isinstance(wver, int) or wver != expected_wmma:
+            errors.append(f"{meta_path.name}: wmma_version={wver!r} (expected {expected_wmma})")
+if errors:
+    msg = "; ".join(errors[:5])
+    if len(errors) > 5:
+        msg += f" (+{len(errors) - 5} more)"
+    if release_mode:
+        sys.stderr.write(f"build-all.sh: stale or mismatched spvcache metadata: {msg}\n")
+        sys.exit(1)
+    sys.stderr.write(f"build-all.sh: WARNING: stale or mismatched spvcache metadata: {msg}\n")
+PY
 }
 resolve_opt_pgo_mode() {
     local var_name=$1 baseline=$2 requested=${3:-off}
@@ -379,6 +565,9 @@ resolve_build_smc() {
         *) return 1;;
     esac
 }
+if [ "${GARNET_BUILD_ALL_LIB_ONLY:-0}" = 1 ]; then
+    return 0 2>/dev/null || exit 0
+fi
 if [ "$1" = --label-self-check ]; then
     command -v python3 >/dev/null 2>&1 || fail 'Required tool not found: python3'
     command -v tr >/dev/null 2>&1 || fail 'Required tool not found: tr'
@@ -395,12 +584,13 @@ if [ "$1" = --label-self-check ]; then
         record_input "OUTPUT_${name}_INFO_PLIST" "$work/fixture"
     done
     for name in native-bundle-check \
-        mtlprobe-direct garnettest; do
+        mtlprobe-direct garnettest coreml-check; do
         label=${name//-/_}
         record_input "OUTPUT_TOOL_${label}" "$work/fixture"
     done
     for label in GARNET_VT_LIB GARNET_FFX_SDK GARNET_FSR3_SHADERS \
         GARNET_GLFW_SRC GARNET_ZINK_GL_DIR GARNET_WINE_WGL_ZINK_DIR \
+        GARNET_VULKAN_LOADER_SRC GARNET_VULKAN_LOADER_DIR \
         OUTPUT_METAL_BUNDLE OUTPUT_METAL_EXECUTABLE OUTPUT_METAL_INFO \
         OUTPUT_METAL_RADV OUTPUT_METAL_XLATE OUTPUT_METAL_VT OUTPUT_METAL_SPVCACHE \
         OUTPUT_METAL_UNSIGNED_EXECUTABLE PAYLOAD_COLLECTOR \
@@ -799,20 +989,18 @@ case "$GARNET_BUILD_MEDIA_EXT" in
     ''|0|1) ;;
     *) fail "GARNET_BUILD_MEDIA_EXT must be empty, 0, or 1: $GARNET_BUILD_MEDIA_EXT";;
 esac
-GARNET_BUILD_BOOTKC=${GARNET_BUILD_BOOTKC:-0}
-case "$GARNET_BUILD_BOOTKC" in
-    0|1) ;;
-    *) fail "GARNET_BUILD_BOOTKC must be 0 or 1: $GARNET_BUILD_BOOTKC";;
-esac
+GARNET_ALLOW_NO_OPENCL=${GARNET_ALLOW_NO_OPENCL:-0}
+GARNET_ALLOW_NO_ZINK=${GARNET_ALLOW_NO_ZINK:-0}
+GARNET_ALLOW_NO_BOOTKC=${GARNET_ALLOW_NO_BOOTKC:-0}
+GARNET_ALLOW_NO_PGO=${GARNET_ALLOW_NO_PGO:-0}
+GARNET_ALLOW_NO_FSR3=${GARNET_ALLOW_NO_FSR3:-0}
+GARNET_ALLOW_NO_VULKAN_LOADER=${GARNET_ALLOW_NO_VULKAN_LOADER:-0}
+GARNET_BUILD_BOOTKC=$(resolve_release_bootkc "$RDNA4_RELEASE" "${GARNET_SIGN_CA_DIR:-}" "${GARNET_BUILD_BOOTKC:-}" "$GARNET_ALLOW_NO_BOOTKC")
 GARNET_BUILD_HDAU=$(resolve_build_hdau "${GARNET_BUILD_HDAU:-}") \
     || fail "GARNET_BUILD_HDAU must be 0 or 1: ${GARNET_BUILD_HDAU:-}"
 GARNET_BUILD_SMC=$(resolve_build_smc "${GARNET_BUILD_SMC:-}") \
     || fail "GARNET_BUILD_SMC must be 0 or 1: ${GARNET_BUILD_SMC:-}"
-GARNET_BUILD_ZINK_GL=${GARNET_BUILD_ZINK_GL:-0}
-case "$GARNET_BUILD_ZINK_GL" in
-    0|1) ;;
-    *) fail "GARNET_BUILD_ZINK_GL must be 0 or 1: $GARNET_BUILD_ZINK_GL";;
-esac
+GARNET_BUILD_ZINK_GL=$(resolve_release_component_build GARNET_BUILD_ZINK_GL GARNET_ALLOW_NO_ZINK "$RDNA4_RELEASE" "${GARNET_BUILD_ZINK_GL:-}" "$GARNET_ALLOW_NO_ZINK" "${GARNET_ZINK_GL_DIR:-}")
 GARNET_BUILD_WINE_WGL_ZINK=${GARNET_BUILD_WINE_WGL_ZINK:-0}
 case "$GARNET_BUILD_WINE_WGL_ZINK" in
     0|1) ;;
@@ -828,16 +1016,20 @@ case "$GARNET_BUILD_DISPLAY_AUDIO" in
     0|1) ;;
     *) fail "GARNET_BUILD_DISPLAY_AUDIO must be 0 or 1: $GARNET_BUILD_DISPLAY_AUDIO";;
 esac
-GARNET_BUILD_OPENCL=${GARNET_BUILD_OPENCL:-0}
-case "$GARNET_BUILD_OPENCL" in
-    0|1) ;;
-    *) fail "GARNET_BUILD_OPENCL must be 0 or 1: $GARNET_BUILD_OPENCL";;
-esac
+GARNET_BUILD_OPENCL=$(resolve_release_component_build GARNET_BUILD_OPENCL GARNET_ALLOW_NO_OPENCL "$RDNA4_RELEASE" "${GARNET_BUILD_OPENCL:-}" "$GARNET_ALLOW_NO_OPENCL" "${GARNET_OPENCL_LIB:-}")
+GARNET_BUILD_VULKAN_LOADER=$(resolve_release_component_build GARNET_BUILD_VULKAN_LOADER GARNET_ALLOW_NO_VULKAN_LOADER "$RDNA4_RELEASE" "${GARNET_BUILD_VULKAN_LOADER:-}" "$GARNET_ALLOW_NO_VULKAN_LOADER" "${GARNET_VULKAN_LOADER_DIR:-}")
 GARNET_BUILD_AFMF=${GARNET_BUILD_AFMF:-1}
 case "$GARNET_BUILD_AFMF" in
     0|1) ;;
     *) fail "GARNET_BUILD_AFMF must be 0 or 1: $GARNET_BUILD_AFMF";;
 esac
+if [ -n "${GARNET_VULKAN_LOADER_DIR:-}" ]; then
+    require_dir GARNET_VULKAN_LOADER_DIR "$GARNET_VULKAN_LOADER_DIR"
+    GARNET_VULKAN_LOADER_DIR=$(cd "$GARNET_VULKAN_LOADER_DIR" && pwd -P)
+elif [ "$GARNET_BUILD_VULKAN_LOADER" = 1 ]; then
+    require_dir 'GARNET_VULKAN_LOADER_SRC (required for GARNET_BUILD_VULKAN_LOADER=1)' "${GARNET_VULKAN_LOADER_SRC:-}"
+    GARNET_VULKAN_LOADER_SRC=$(cd "$GARNET_VULKAN_LOADER_SRC" && pwd -P)
+fi
 if [ -n "${GARNET_ZINK_GL_DIR:-}" ]; then
     require_dir GARNET_ZINK_GL_DIR "$GARNET_ZINK_GL_DIR"
     GARNET_ZINK_GL_DIR=$(cd "$GARNET_ZINK_GL_DIR" && pwd -P)
@@ -860,14 +1052,22 @@ if [ -n "${GARNET_VT_LIB:-}" ]; then
     require_file GARNET_VT_LIB "$GARNET_VT_LIB"
     GARNET_VT_LIB=$(absolute_file "$GARNET_VT_LIB")
 fi
+verify_release_fsr3_policy "$RDNA4_RELEASE" "${GARNET_FFX_SDK:-}" "${GARNET_FSR3_SHADERS:-}" "$GARNET_ALLOW_NO_FSR3"
 if [ -n "${GARNET_FFX_SDK:-}" ] || [ -n "${GARNET_FSR3_SHADERS:-}" ]; then
-    [ -n "${GARNET_FFX_SDK:-}" ] && [ -n "${GARNET_FSR3_SHADERS:-}" ] \
-        || fail 'Set both GARNET_FFX_SDK and GARNET_FSR3_SHADERS for built-in FSR 3.1'
     require_dir GARNET_FFX_SDK "$GARNET_FFX_SDK"
     require_dir GARNET_FSR3_SHADERS "$GARNET_FSR3_SHADERS"
     GARNET_FFX_SDK=$(cd "$GARNET_FFX_SDK" && pwd -P)
     GARNET_FSR3_SHADERS=$(cd "$GARNET_FSR3_SHADERS" && pwd -P)
 fi
+GARNET_OPT_BASELINE=${GARNET_OPT_BASELINE:-0}
+case "$GARNET_OPT_BASELINE" in
+    0|1) ;;
+    *) fail "GARNET_OPT_BASELINE must be 0 or 1: $GARNET_OPT_BASELINE" ;;
+esac
+GARNET_LTO_MODE=$(resolve_opt_lto_passthrough "$GARNET_OPT_BASELINE" "${GARNET_LTO_MODE:-thin}")
+GARNET_PGO=$(resolve_release_pgo_mode "$RDNA4_RELEASE" "$GARNET_OPT_BASELINE" "${GARNET_PGO:-}" "$GARNET_ALLOW_NO_PGO")
+verify_release_pgo_profdata "$RDNA4_RELEASE" "$GARNET_PGO" "${GARNET_PGO_DIR:-}" "$GARNET_ALLOW_NO_PGO"
+GARNET_METAL_PGO=$(resolve_opt_pgo_mode GARNET_METAL_PGO "$GARNET_OPT_BASELINE" "${GARNET_METAL_PGO:-off}")
 # build.sh consumes a whitespace-separated flag string, without shell re-parsing.
 read -r -a vk_flags <<< "$RDNA4_VK_INC"
 [ "${#vk_flags[@]}" -gt 0 ] || fail 'RDNA4_VK_INC must contain Vulkan include flags'
@@ -963,6 +1163,12 @@ while IFS= read -r meta_file; do
     stem=${meta_file%.meta.json}
     [ -f "$stem.spv" ] || [ -f "$stem.v.spv" ] || fail "Metal shader cache metadata missing SPIR-V: $meta_file"
 done < <(find "$metal_cache" -maxdepth 1 -type f -name '*.meta.json')
+if [ "$metal_meta_count" -gt 0 ]; then
+    read -r expected_spv_abi expected_spv_wmma < <(
+        resolve_xlate_expected_versions "$repo/src/garnet-metal/garnet_xlate_v4.h" "${GARNET_M2V_SRC:-}"
+    ) || fail 'cannot resolve expected translator ABI/WMMA versions for spvcache validation'
+    verify_spvcache_metadata "$RDNA4_RELEASE" "$metal_cache" "$expected_spv_abi" "$expected_spv_wmma"
+fi
 record_input MKSDK "$MKSDK"
 record_input GARNET_LAYOUT_OUT "$GARNET_LAYOUT_OUT"
 record_input GARNET_KC_WORK "$GARNET_KC_WORK"
@@ -982,6 +1188,12 @@ fi
 if [ -n "${GARNET_GLFW_SRC:-}" ]; then
     record_input GARNET_GLFW_SRC "$GARNET_GLFW_SRC"
 fi
+if [ -n "${GARNET_VULKAN_LOADER_SRC:-}" ]; then
+    record_input GARNET_VULKAN_LOADER_SRC "$GARNET_VULKAN_LOADER_SRC"
+fi
+if [ -n "${GARNET_VULKAN_LOADER_DIR:-}" ]; then
+    record_input GARNET_VULKAN_LOADER_DIR "$GARNET_VULKAN_LOADER_DIR"
+fi
 if [ -n "${GARNET_ZINK_GL_DIR:-}" ]; then
     record_input GARNET_ZINK_GL_DIR "$GARNET_ZINK_GL_DIR"
 fi
@@ -989,15 +1201,6 @@ if [ -n "${GARNET_WINE_WGL_ZINK_DIR:-}" ]; then
     record_input GARNET_WINE_WGL_ZINK_DIR "$GARNET_WINE_WGL_ZINK_DIR"
 fi
 printf 'build-all.sh: starting sequential build (global build concurrency limit 2)\n' >&2
-
-GARNET_OPT_BASELINE=${GARNET_OPT_BASELINE:-0}
-case "$GARNET_OPT_BASELINE" in
-    0|1) ;;
-    *) fail "GARNET_OPT_BASELINE must be 0 or 1: $GARNET_OPT_BASELINE" ;;
-esac
-GARNET_LTO_MODE=$(resolve_opt_lto_passthrough "$GARNET_OPT_BASELINE" "${GARNET_LTO_MODE:-thin}")
-GARNET_PGO=$(resolve_opt_pgo_mode GARNET_PGO "$GARNET_OPT_BASELINE" "${GARNET_PGO:-off}")
-GARNET_METAL_PGO=$(resolve_opt_pgo_mode GARNET_METAL_PGO "$GARNET_OPT_BASELINE" "${GARNET_METAL_PGO:-off}")
 
 if [ -z "${GARNET_RADV_LIB:-}" ]; then
     GARNET_RADV_LIB=$(GARNET_OPT_BASELINE="$GARNET_OPT_BASELINE" \
@@ -1121,6 +1324,25 @@ elif [ "$GARNET_BUILD_AFMF" = 1 ]; then
     afmf_lib="$work/afmf/libgarnet_afmf_layer.dylib"
     afmf_json="$work/afmf/garnet_afmf_layer.json"
 fi
+vulkan_loader_lib=
+vulkan_mvk_bridge=
+if [ -n "${GARNET_VULKAN_LOADER_DIR:-}" ]; then
+    if [ -f "$GARNET_VULKAN_LOADER_DIR/lib/libvulkan.1.dylib" ]; then
+        vulkan_loader_lib="$GARNET_VULKAN_LOADER_DIR/lib/libvulkan.1.dylib"
+    else
+        vulkan_loader_lib="$GARNET_VULKAN_LOADER_DIR/libvulkan.1.dylib"
+    fi
+    vulkan_mvk_bridge="$GARNET_VULKAN_LOADER_DIR/garnet-mvk-bridge/libMoltenVK.dylib"
+    require_file 'Prebuilt Vulkan-Loader (libvulkan.1.dylib)' "$vulkan_loader_lib"
+    require_file 'Prebuilt MoltenVK re-export bridge (libMoltenVK.dylib)' "$vulkan_mvk_bridge"
+elif [ "$GARNET_BUILD_VULKAN_LOADER" = 1 ]; then
+    SIGN=0 bash "$repo/tools/rdna4/build-vulkan-loader.sh" \
+        "$GARNET_VULKAN_LOADER_SRC" "$work/vulkan-loader" >&2
+    vulkan_loader_lib="$work/vulkan-loader/lib/libvulkan.1.dylib"
+    vulkan_mvk_bridge="$work/vulkan-loader/garnet-mvk-bridge/libMoltenVK.dylib"
+    require_file 'Built Vulkan-Loader (libvulkan.1.dylib)' "$vulkan_loader_lib"
+    require_file 'Built MoltenVK re-export bridge (libMoltenVK.dylib)' "$vulkan_mvk_bridge"
+fi
 mesa_rev=unknown; mesa_dirty=unknown
 m2v_rev=unknown; m2v_dirty=unknown
 if dep_read_rev "$GARNET_RADV_LIB.garnet-rev" mesa; then
@@ -1129,6 +1351,7 @@ fi
 if dep_read_rev "$GARNET_XLATE_LIB.garnet-rev" metal2vulkan; then
     m2v_rev=$REV_COMMIT; m2v_dirty=$REV_DIRTY
 fi
+verify_release_dep_revs "$RDNA4_RELEASE" "$mesa_rev" "$mesa_dirty" "$m2v_rev" "$m2v_dirty"
 record_input GARNET_RADV_LIB "$GARNET_RADV_LIB"
 record_input GARNET_XLATE_LIB "$GARNET_XLATE_LIB"
 if [ -n "${GARNET_VT_LIB:-}" ]; then
@@ -1278,9 +1501,20 @@ if [ -n "$afmf_lib" ]; then
     install -m 755 "$afmf_lib" "$payload/optional/afmf/libgarnet_afmf_layer.dylib"
     install -m 644 "$afmf_json" "$payload/optional/afmf/garnet_afmf_layer.json"
 fi
+if [ -n "$vulkan_loader_lib" ]; then
+    mkdir -p "$payload/optional/vulkan/garnet-mvk-bridge"
+    install -m 755 "$vulkan_loader_lib" "$payload/optional/vulkan/libvulkan.1.dylib"
+    install -m 755 "$vulkan_mvk_bridge" "$payload/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib"
+fi
+if [ "$RDNA4_RELEASE" = 1 ] && [ "$GARNET_ALLOW_NO_VULKAN_LOADER" != 1 ]; then
+    [ -f "$payload/optional/vulkan/libvulkan.1.dylib" ] && [ ! -L "$payload/optional/vulkan/libvulkan.1.dylib" ] \
+        || fail 'RDNA4_RELEASE=1 requires payload optional/vulkan/libvulkan.1.dylib (set GARNET_ALLOW_NO_VULKAN_LOADER=1 only for explicit dev/CI opt-out)'
+    [ -f "$payload/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib" ] && [ ! -L "$payload/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib" ] \
+        || fail 'RDNA4_RELEASE=1 requires payload optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib (set GARNET_ALLOW_NO_VULKAN_LOADER=1 only for explicit dev/CI opt-out)'
+fi
 cp "$repo/src/garnet-metal/build/GarnetMetal.bundle.tar" "$payload/"
 cp "$work/LOCAL-SOURCE-MANIFEST.txt" "$payload/"
-tools=(native-bundle-check mtlprobe-direct garnettest)
+tools=(native-bundle-check mtlprobe-direct garnettest coreml-check)
 for name in "${tools[@]}"; do cp "$work/tools/$name" "$payload/"; done
 for name in install-native.sh uninstall-native.sh deploy-common.sh \
     recover-uninstall.sh collect-installed.sh \
@@ -1754,7 +1988,17 @@ fi
     printf 'GARNET_METAL_PGO=%s\n' "${GARNET_METAL_PGO:-off}"
     if [ -n "${GARNET_FFX_SDK:-}" ]; then
         printf 'BUILD_METAL_FSR3=builtin-hlsl\n'
+    else
+        printf 'BUILD_METAL_FSR3=none\n'
     fi
+    printf 'GARNET_ALLOW_NO_OPENCL=%s\n' "$GARNET_ALLOW_NO_OPENCL"
+    printf 'GARNET_ALLOW_NO_ZINK=%s\n' "$GARNET_ALLOW_NO_ZINK"
+    printf 'GARNET_ALLOW_NO_BOOTKC=%s\n' "$GARNET_ALLOW_NO_BOOTKC"
+    printf 'GARNET_ALLOW_NO_PGO=%s\n' "$GARNET_ALLOW_NO_PGO"
+    printf 'GARNET_ALLOW_NO_FSR3=%s\n' "$GARNET_ALLOW_NO_FSR3"
+    printf 'GARNET_ALLOW_NO_VULKAN_LOADER=%s\n' "$GARNET_ALLOW_NO_VULKAN_LOADER"
+    printf 'BUILD_OPENCL=%s\n' "$([ -n "$opencl_lib" ] && printf 1 || printf 0)"
+    printf 'BUILD_VULKAN_LOADER=%s\n' "$([ -n "$vulkan_loader_lib" ] && printf 1 || printf 0)"
     printf 'BUILD_METAL_SPVCACHE_SOURCE=%s spv=%s meta=%s\n' \
         "$metal_cache" "$metal_spv_count" "$metal_meta_count"
     printf 'KEXT_SIGNING=strict-verified-after-ad-hoc-fallback\n'

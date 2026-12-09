@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 REPO = Path(__file__).resolve().parents[3]
 CHECKER = REPO / "tools/rdna4/check-dep-abi.py"
 MESA_HEADER = "include/darwin/rdna4_native_abi.h"
+MESA_PM4_HEADER = "src/amd/vulkan/winsys/amdgpu/radv_darwin_pm4.h"
 M2V_HEADER = "crates/garnetxlate/garnetxlate.h"
 
 
@@ -37,6 +38,23 @@ def main():
         translator_text = (m2v_src / M2V_HEADER).read_text()
         kernel.write_text(kernel_text)
         translator.write_text(translator_text)
+        pm4_header = mesa / MESA_PM4_HEADER
+        pm4_header.parent.mkdir(parents=True, exist_ok=True)
+        for rel in ("radv_darwin_pm4.h", "radv_darwin_pm4.c", "radv_darwin_scanout.h"):
+            src_pm4 = mesa_src / "src/amd/vulkan/winsys/amdgpu" / rel
+            if src_pm4.is_file():
+                (mesa / "src/amd/vulkan/winsys/amdgpu" / rel).write_text(src_pm4.read_text())
+        if not any((mesa / "src/amd/vulkan/winsys/amdgpu" / r).is_file()
+                   and "radv_darwin_compute_pm4_v1" in (mesa / "src/amd/vulkan/winsys/amdgpu" / r).read_text()
+                   for r in ("radv_darwin_pm4.h", "radv_darwin_pm4.c", "radv_darwin_scanout.h")):
+            pm4_header.write_text((REPO / "src/garnet-metal/core/gm_radv_darwin_abi.h").read_text())
+        if "GARNETX_V4_OPT_NATIVE_FASTPATH" not in translator_text:
+            translator_text = translator_text.replace(
+                "#define GARNETX_V4_OPT_NO_FOLD_MATMUL2D  (1u << 6)",
+                "#define GARNETX_V4_OPT_NO_FOLD_MATMUL2D  (1u << 6)\n"
+                "#define GARNETX_V4_OPT_NATIVE_FASTPATH   (1u << 7)",
+            )
+            translator.write_text(translator_text)
         for rel in ("crates/garnetxlate/src/lib.rs", "crates/garnetxlate/src/device_profile.rs"):
             src = m2v_src / rel
             if src.is_file():
@@ -76,7 +94,16 @@ def main():
         run(mesa, m2v, "rdna4x_v4_device_profile_t")
         translator.write_text(translator_text.replace("#define GARNETX_ABI_VERSION 4u", "#define GARNETX_ABI_VERSION 5u"))
         run(mesa, m2v, "GARNETX_ABI_VERSION")
+        translator.write_text(translator_text.replace("#define GARNETX_V4_OPT_NATIVE_FASTPATH   (1u << 7)", ""))
+        run(mesa, m2v, "GARNETX_V4_OPT_NATIVE_FASTPATH")
+        translator.write_text(translator_text.replace("GARNETX_V4_OPT_NATIVE_FASTPATH   (1u << 7)", "GARNETX_V4_OPT_NATIVE_FASTPATH   (1u << 9)"))
+        run(mesa, m2v, "translator v4 opt bit")
         translator.write_text(translator_text)
+
+        pm4_orig = pm4_header.read_text()
+        pm4_header.write_text(pm4_orig.replace("uint64_t pipeline_hash;", "uint32_t pipeline_hash;"))
+        run(mesa, m2v, "radv_darwin_compute_pm4_v1 layout")
+        pm4_header.write_text(pm4_orig)
 
         # Legacy ABI v3 checkout layout must be explicitly rejected.
         m2v_v3 = Path(work) / "m2v-v3"
@@ -88,7 +115,8 @@ def main():
         # Consumer binding drift in garnet_xlate_v4.h must be caught.
         fixture = Path(work) / "consumer"
         for relative in ("tools/rdna4/check-dep-abi.py", "tools/rdna4/xlate-guard.sh",
-                         "src/garnet/src/GarnetNativeABI.h", "src/garnet-metal/garnet_xlate_v4.h"):
+                         "src/garnet/src/GarnetNativeABI.h", "src/garnet-metal/garnet_xlate_v4.h",
+                         "src/garnet-metal/core/gm_radv_darwin_abi.h"):
             target = fixture / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes((REPO / relative).read_bytes())

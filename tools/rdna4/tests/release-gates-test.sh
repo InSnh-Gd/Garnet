@@ -1,0 +1,125 @@
+#!/bin/bash
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/../../.." && pwd -P)
+work=$(mktemp -d "${TMPDIR:-/tmp}/release-gates-test.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+bash "$repo/tools/rdna4/build-all.sh" --label-self-check
+
+GARNET_BUILD_ALL_LIB_ONLY=1
+. "$repo/tools/rdna4/build-all.sh"
+
+expect_fail() {
+    local expected=$1
+    shift
+    if ("$@") > "$work/out" 2> "$work/err"; then
+        printf 'expected failure (%s), but succeeded\n' "$expected" >&2
+        exit 1
+    fi
+    grep -F "$expected" "$work/err" >/dev/null || {
+        printf 'expected %r in stderr, got:\n' "$expected" >&2
+        cat "$work/err" >&2
+        exit 1
+    }
+}
+
+# 1. Release-required components (OpenCL, Zink GL, Vulkan-Loader)
+for pair in \
+    "GARNET_BUILD_OPENCL GARNET_ALLOW_NO_OPENCL" \
+    "GARNET_BUILD_ZINK_GL GARNET_ALLOW_NO_ZINK" \
+    "GARNET_BUILD_VULKAN_LOADER GARNET_ALLOW_NO_VULKAN_LOADER"; do
+    var=${pair%% *}
+    allow=${pair#* }
+    [ "$(resolve_release_component_build "$var" "$allow" 1 "" 0 "")" = 1 ]
+    [ "$(resolve_release_component_build "$var" "$allow" 0 "" 0 "")" = 0 ]
+    [ "$(resolve_release_component_build "$var" "$allow" 1 0 1 "")" = 0 ]
+    [ "$(resolve_release_component_build "$var" "$allow" 1 "" 1 "")" = 0 ]
+    [ "$(resolve_release_component_build "$var" "$allow" 1 "" 0 "/prebuilt")" = 0 ]
+    expect_fail "$allow=1" resolve_release_component_build "$var" "$allow" 1 0 0 ""
+    expect_fail "$allow must be 0 or 1" resolve_release_component_build "$var" "$allow" 1 "" bad ""
+    expect_fail "$var must be 0 or 1" resolve_release_component_build "$var" "$allow" 1 bad 0 ""
+done
+
+# 2. BootKC under RDNA4_RELEASE=1 with GARNET_SIGN_CA_DIR
+[ "$(resolve_release_bootkc 1 /ca "" 0)" = 1 ]
+[ "$(resolve_release_bootkc 1 "" "" 0)" = 0 ]
+[ "$(resolve_release_bootkc 0 /ca "" 0)" = 0 ]
+[ "$(resolve_release_bootkc 1 /ca 0 1)" = 0 ]
+[ "$(resolve_release_bootkc 1 /ca "" 1)" = 0 ]
+expect_fail "GARNET_ALLOW_NO_BOOTKC=1" resolve_release_bootkc 1 /ca 0 0
+expect_fail "GARNET_ALLOW_NO_BOOTKC must be 0 or 1" resolve_release_bootkc 1 /ca "" bad
+
+# 3. PGO=use + profdata under RDNA4_RELEASE=1
+pgo_dir="$work/pgo"
+mkdir -p "$pgo_dir"
+[ "$(resolve_release_pgo_mode 1 0 "" 0)" = use ]
+[ "$(resolve_release_pgo_mode 0 0 "" 0)" = off ]
+[ "$(resolve_release_pgo_mode 1 0 off 1)" = off ]
+[ "$(resolve_release_pgo_mode 1 1 "" 1)" = off ]
+expect_fail "GARNET_ALLOW_NO_PGO=1" resolve_release_pgo_mode 1 0 off 0
+expect_fail "GARNET_ALLOW_NO_PGO=1" resolve_release_pgo_mode 1 0 generate 0
+expect_fail "GARNET_ALLOW_NO_PGO=1" resolve_release_pgo_mode 1 1 "" 0
+expect_fail "xlate.profdata" verify_release_pgo_profdata 1 use "$pgo_dir" 0
+: > "$pgo_dir/xlate.profdata"
+expect_fail "xlate.profdata" verify_release_pgo_profdata 1 use "$pgo_dir" 0
+printf 'profdata\n' > "$pgo_dir/xlate.profdata"
+verify_release_pgo_profdata 1 use "$pgo_dir" 0
+verify_release_pgo_profdata 1 off "" 1
+
+# 4. FSR3 under RDNA4_RELEASE=1
+verify_release_fsr3_policy 1 /ffx /shaders 0
+verify_release_fsr3_policy 1 "" "" 1
+verify_release_fsr3_policy 0 "" "" 0
+expect_fail "GARNET_ALLOW_NO_FSR3=1" verify_release_fsr3_policy 1 "" "" 0
+expect_fail "Set both GARNET_FFX_SDK and GARNET_FSR3_SHADERS" verify_release_fsr3_policy 1 /ffx "" 0
+expect_fail "Set both GARNET_FFX_SDK and GARNET_FSR3_SHADERS" verify_release_fsr3_policy 1 "" /shaders 0
+
+# 5. Clean pinned mesa_rev / m2v_rev under RDNA4_RELEASE=1
+sha=0123456789abcdef0123456789abcdef01234567
+verify_release_dep_revs 1 "$sha" 0 "$sha" 0
+verify_release_dep_revs 0 unknown 1 unknown 1
+expect_fail "mesa_rev" verify_release_dep_revs 1 unknown 0 "$sha" 0
+expect_fail "mesa_rev" verify_release_dep_revs 1 "$sha" 1 "$sha" 0
+expect_fail "m2v_rev" verify_release_dep_revs 1 "$sha" 0 unknown 0
+expect_fail "m2v_rev" verify_release_dep_revs 1 "$sha" 0 "$sha" 1
+
+# 6. spvcache .meta.json ABI and WMMA version gate
+cache_dir="$work/spvcache"
+mkdir -p "$cache_dir"
+verify_spvcache_metadata 1 "$cache_dir" 4 2
+
+cat > "$cache_dir/good.meta.json" <<'JSON'
+{"abi_version": 4, "kind": "render"}
+JSON
+cat > "$cache_dir/good_wmma.meta.json" <<'JSON'
+{"abi_version": 4, "kind": "compute", "wmma": {"version": 2, "tier": "A"}}
+JSON
+verify_spvcache_metadata 1 "$cache_dir" 4 2
+
+cat > "$cache_dir/bad_abi.meta.json" <<'JSON'
+{"abi_version": 3, "kind": "render"}
+JSON
+expect_fail "abi_version=3" verify_spvcache_metadata 1 "$cache_dir" 4 2
+verify_spvcache_metadata 0 "$cache_dir" 4 2 2> "$work/warn"
+grep -F "WARNING" "$work/warn" >/dev/null
+rm -f "$cache_dir/bad_abi.meta.json"
+
+cat > "$cache_dir/bad_wmma.meta.json" <<'JSON'
+{"abi_version": 4, "kind": "compute", "wmma": {"version": 1, "tier": "B"}}
+JSON
+expect_fail "wmma.version=1" verify_spvcache_metadata 1 "$cache_dir" 4 2
+rm -f "$cache_dir/bad_wmma.meta.json"
+
+cat > "$cache_dir/bad_json.meta.json" <<'JSON'
+{not-json
+JSON
+expect_fail "invalid JSON" verify_spvcache_metadata 1 "$cache_dir" 4 2
+rm -f "$cache_dir/bad_json.meta.json"
+
+# 7. Check coreml-check and manifest allow flags in build-all.sh
+grep -F 'tools=(native-bundle-check mtlprobe-direct garnettest coreml-check)' "$repo/tools/rdna4/build-all.sh" >/dev/null
+for flag in GARNET_ALLOW_NO_OPENCL GARNET_ALLOW_NO_ZINK GARNET_ALLOW_NO_BOOTKC GARNET_ALLOW_NO_PGO GARNET_ALLOW_NO_FSR3 GARNET_ALLOW_NO_VULKAN_LOADER; do
+    grep -F "$flag=" "$repo/tools/rdna4/build-all.sh" >/dev/null
+done
+
+printf 'release-gates-test: all checks passed\n'

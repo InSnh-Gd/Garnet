@@ -24,4 +24,10 @@ fetch() {
 
 fetch mesa "${GARNET_MESA_FETCH_URL:-$MESA_REPO}" "$MESA_COMMIT"
 fetch metal2vulkan "${GARNET_M2V_FETCH_URL:-$M2V_REPO}" "$M2V_COMMIT"
-printf 'GARNET_MESA_SRC=%q\nGARNET_M2V_SRC=%q\n' "$out/mesa" "$out/metal2vulkan"
+if [ -n "${VULKAN_LOADER_COMMIT:-}" ]; then
+    fetch vulkan-loader "${GARNET_VULKAN_LOADER_FETCH_URL:-$VULKAN_LOADER_REPO}" "$VULKAN_LOADER_COMMIT"
+    printf 'GARNET_MESA_SRC=%q\nGARNET_M2V_SRC=%q\nGARNET_VULKAN_LOADER_SRC=%q\n' \
+        "$out/mesa" "$out/metal2vulkan" "$out/vulkan-loader"
+else
+    printf 'GARNET_MESA_SRC=%q\nGARNET_M2V_SRC=%q\n' "$out/mesa" "$out/metal2vulkan"
+fi

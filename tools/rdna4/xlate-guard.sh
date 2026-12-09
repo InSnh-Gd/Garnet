@@ -25,6 +25,20 @@ REQUIRED_SYMBOLS=(
     garnetx_v4_texture_word
     garnetx_v4_sampler_word
 )
+xlate_hdr="$1/src/garnet-metal/garnet_xlate_v4.h"
+if [ -f "$xlate_hdr" ]; then
+    while IFS= read -r sym; do
+        [ -n "$sym" ] || continue
+        case " ${REQUIRED_SYMBOLS[*]} " in
+            *" $sym "*) ;;
+            *) REQUIRED_SYMBOLS+=("$sym") ;;
+        esac
+    done < <(
+        {
+            grep -oE 'dlsym\([^,]+,[[:space:]]*"garnetx_[A-Za-z0-9_]+"' "$xlate_hdr" || [ "$?" -eq 1 ]
+        } | grep -oE 'garnetx_[A-Za-z0-9_]+' | sort -u
+    )
+fi
 dep_check_exports "$lib" "${REQUIRED_SYMBOLS[@]}"
 case $(uname -s) in
     Darwin)
