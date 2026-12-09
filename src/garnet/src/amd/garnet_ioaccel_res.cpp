@@ -284,11 +284,12 @@ void log_prober_transition(const GarnetOffsetProber &p) {
                   probe_field_name(p.fail_field), p.fail_matches);
     } else if (p.is_valid() && OSCompareAndSwap(0u, 1u, &gValidLogged)) {
         IORES_LOG("offset prober VALID: res_sz=0x%x vm_sz=0x%x sm_sz=0x%x surf_sz=0x%x "
-                  "sysmem=+0x%x vidmem=+0x%x sm_md=+0x%x dc=+0x%x dc_surf=+0x%x vm_res=+0x%x "
-                  "getlen_slot=%u surf_w=+0x%x surf_h=+0x%x surf_bpr=+0x%x surf_id=+0x%x",
+                  "sysmem=+0x%x vidmem=+0x%x vm_alt=+0x%x sm_md=+0x%x dc=+0x%x dc_surf=+0x%x "
+                  "stor=+0x%x vm_res=+0x%x getlen_slot=%u surf_w=+0x%x surf_h=+0x%x surf_bpr=+0x%x surf_id=+0x%x",
                   p.off.res_size, p.off.vm_size, p.off.sm_size, p.off.surf_size,
-                  p.off.off_res_sysmem, p.off.off_res_vidmem, p.off.off_sm_md,
-                  p.off.off_res_dc, p.off.off_dc_surf, p.off.off_vm_res,
+                  p.off.off_res_sysmem, p.off.off_res_vidmem, p.off.off_res_vidmem_alt,
+                  p.off.off_sm_md, p.off.off_res_dc, p.off.off_dc_surf,
+                  p.off.off_res_storage, p.off.off_vm_res,
                   gMeta.memGetLenSlot,
                   p.off.off_surf_w, p.off.off_surf_h, p.off.off_surf_bpr, p.off.off_surf_id);
     }
@@ -1260,8 +1261,16 @@ void extract_res_ptrs_locked(void *resSelf, void **outSm, void **outMd, void **o
                rd.rd64(resAddr + gProber.off.off_res_sysmem_alt, &cand) &&
                rd.is_sysmem(cand)) {
         smAddr = cand;
+    } else if (gProber.off.has_res_sysmem_alt2 &&
+               rd.rd64(resAddr + gProber.off.off_res_sysmem_alt2, &cand) &&
+               rd.is_sysmem(cand)) {
+        smAddr = cand;
     } else if (gProber.off.has_res_vidmem &&
                rd.rd64(resAddr + gProber.off.off_res_vidmem, &cand) &&
+               rd.is_sysmem(cand)) {
+        smAddr = cand;
+    } else if (gProber.off.has_res_vidmem_alt &&
+               rd.rd64(resAddr + gProber.off.off_res_vidmem_alt, &cand) &&
                rd.is_sysmem(cand)) {
         smAddr = cand;
     }
@@ -1279,6 +1288,10 @@ void extract_res_ptrs_locked(void *resSelf, void **outSm, void **outMd, void **o
     if (gProber.off.has_res_vidmem &&
         rd.rd64(resAddr + gProber.off.off_res_vidmem, &vmAddr) &&
         rd.is_vidmem(vmAddr)) {
+        if (outVm) *outVm = reinterpret_cast<void *>(static_cast<uintptr_t>(vmAddr));
+    } else if (gProber.off.has_res_vidmem_alt &&
+               rd.rd64(resAddr + gProber.off.off_res_vidmem_alt, &vmAddr) &&
+               rd.is_vidmem(vmAddr)) {
         if (outVm) *outVm = reinterpret_cast<void *>(static_cast<uintptr_t>(vmAddr));
     }
 

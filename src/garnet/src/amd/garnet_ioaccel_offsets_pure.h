@@ -321,35 +321,39 @@ inline uint32_t find_unique_vtable_slot(const R &r, uint64_t vtSlot0, uint32_t m
 }
 
 struct DiscoveredOffsets {
-    uint32_t res_size           { 0u };
-    uint32_t vm_size            { 0u };
-    uint32_t sm_size            { 0u };
-    uint32_t surf_size          { 0u };
+    uint32_t res_size            { 0u };
+    uint32_t vm_size             { 0u };
+    uint32_t sm_size             { 0u };
+    uint32_t surf_size           { 0u };
 
-    uint32_t off_res_sysmem     { 0u };
-    uint32_t off_res_sysmem_alt { 0u };
-    uint32_t off_res_vidmem     { 0u };
-    uint32_t off_sm_md          { 0u };
-    uint32_t off_res_dc         { 0u };
-    uint32_t off_dc_surf        { 0u };
-    uint32_t off_res_storage    { 0u };
-    uint32_t off_vm_res         { 0u };
+    uint32_t off_res_sysmem      { 0u };
+    uint32_t off_res_sysmem_alt  { 0u };
+    uint32_t off_res_sysmem_alt2 { 0u };
+    uint32_t off_res_vidmem      { 0u };
+    uint32_t off_res_vidmem_alt  { 0u };
+    uint32_t off_sm_md           { 0u };
+    uint32_t off_res_dc          { 0u };
+    uint32_t off_dc_surf         { 0u };
+    uint32_t off_res_storage     { 0u };
+    uint32_t off_vm_res          { 0u };
 
-    uint32_t off_surf_w         { 0u };
-    uint32_t off_surf_h         { 0u };
-    uint32_t off_surf_bpr       { 0u };
-    uint32_t off_surf_id        { 0u };
+    uint32_t off_surf_w          { 0u };
+    uint32_t off_surf_h          { 0u };
+    uint32_t off_surf_bpr        { 0u };
+    uint32_t off_surf_id         { 0u };
 
-    bool has_res_sysmem     { false };
-    bool has_res_sysmem_alt { false };
-    bool has_res_vidmem     { false };
-    bool has_sm_md          { false };
-    bool has_res_dc         { false };
-    bool has_res_storage    { false };
-    bool has_vm_res         { false };
-    bool has_surf_geom      { false };
-    bool has_surf_id        { false };
-    bool surf_via_getters   { false };
+    bool has_res_sysmem      { false };
+    bool has_res_sysmem_alt  { false };
+    bool has_res_sysmem_alt2 { false };
+    bool has_res_vidmem      { false };
+    bool has_res_vidmem_alt  { false };
+    bool has_sm_md           { false };
+    bool has_res_dc          { false };
+    bool has_res_storage     { false };
+    bool has_vm_res          { false };
+    bool has_surf_geom       { false };
+    bool has_surf_id         { false };
+    bool surf_via_getters    { false };
 };
 
 struct FieldCandList {
@@ -501,10 +505,77 @@ struct GarnetOffsetProber {
         return matches;
     }
 
+    struct DedupScan {
+        uint32_t totalHits    { 0u };
+        uint32_t distinctPtrs { 0u };
+        uint32_t hitOffs[4]   {};
+        uint64_t firstPtr     { 0ull };
+    };
+
+    // Scan 8-byte aligned slots for pointers satisfying pred(val, off), distinguishing
+    // identical-pointer aliasing (same object mirrored across slots, e.g. _prepared_mem
+    // and _resident_mem) from distinct-object ambiguity (distinctPtrs > 1).
+    template <class R, class Pred>
+    static DedupScan scan_dedup_ptr(const R &r, uint64_t objAddr, uint32_t objSize,
+                                    uint32_t startOff, uint32_t endOff, Pred pred) {
+        DedupScan out {};
+        const uint32_t limit = (endOff < objSize) ? endOff : objSize;
+        for (uint32_t cur = startOff; cur + 8u <= limit; cur += 8u) {
+            uint64_t val = 0ull;
+            if (!r.rd64(objAddr + cur, &val)) continue;
+            if (!r.is_kptr(val)) continue;
+            if (!pred(val, cur)) continue;
+            if (out.totalHits < 4u) out.hitOffs[out.totalHits] = cur;
+            ++out.totalHits;
+            if (out.distinctPtrs == 0u) {
+                out.firstPtr = val;
+                out.distinctPtrs = 1u;
+            } else if (val != out.firstPtr) {
+                ++out.distinctPtrs;
+            }
+        }
+        return out;
+    }
+
+    // True if resAddr directly owns an IOSurfaceDeviceCache*->IOSurface*, IOAccelSysMemory*,
+    // or IOAccelVidMemory* (characteristic of 0xC0 storage resources, never 0x82 client wrappers).
+    template <class R>
+    bool res_has_direct_backing(const R &r, uint64_t resAddr) const {
+        uint64_t p = 0ull;
+        if (off.has_res_dc && r.rd64(resAddr + off.off_res_dc, &p) && r.is_kptr(p) &&
+            p != resAddr && !r.is_resource2(p) && !r.is_sysmem(p) && !r.is_vidmem(p)) {
+            uint64_t surf = 0ull;
+            if (r.rd64(p + off.off_dc_surf, &surf) && r.is_kptr(surf) && r.is_iosurface(surf)) {
+                return true;
+            }
+        }
+        if (off.has_res_sysmem && r.rd64(resAddr + off.off_res_sysmem, &p) &&
+            r.is_kptr(p) && r.is_sysmem(p)) {
+            return true;
+        }
+        if (off.has_res_sysmem_alt && r.rd64(resAddr + off.off_res_sysmem_alt, &p) &&
+            r.is_kptr(p) && r.is_sysmem(p)) {
+            return true;
+        }
+        if (off.has_res_sysmem_alt2 && r.rd64(resAddr + off.off_res_sysmem_alt2, &p) &&
+            r.is_kptr(p) && r.is_sysmem(p)) {
+            return true;
+        }
+        if (off.has_res_vidmem && r.rd64(resAddr + off.off_res_vidmem, &p) &&
+            r.is_kptr(p) && (r.is_vidmem(p) || r.is_sysmem(p))) {
+            return true;
+        }
+        if (off.has_res_vidmem_alt && r.rd64(resAddr + off.off_res_vidmem_alt, &p) &&
+            r.is_kptr(p) && (r.is_vidmem(p) || r.is_sysmem(p))) {
+            return true;
+        }
+        return false;
+    }
+
     // Scan IOAccelResource2 (and attached IOAccelSysMemory / IOSurfaceDeviceCache).
     // expectSysMem/expectVidMem/expectDc distinguish IOSurface VRAM resources from
     // memoryless/minimal resources so early non-IOSurface resources stay kProbing on
-    // 0 matches while >1 ambiguous matches always fail closed.
+    // 0 matches while distinct-pointer ambiguity always fails closed.
     template <class R>
     bool probe_resource(const R &r, uint64_t resAddr, uint32_t resSize,
                         uint32_t smSize, uint32_t vmSize,
@@ -522,78 +593,110 @@ struct GarnetOffsetProber {
         if (vmSize != 0u) off.vm_size = vmSize;
 
         // 1. off_res_vidmem inside IOAccelResource2 (scanned before off_res_sysmem so
-        // dual SysMem slots are accepted ONLY on SysMem-only / paged-off resources with
-        // 0 VidMemory matches, and cross-validated once the first VidMemory* appears).
+        // identical-pointer mirroring across (_prepared_mem, _resident_mem) on prepared
+        // or mapped resources is handled generically and cross-validated against sysmem).
         uint64_t vmAddr = 0ull;
         uint32_t vmMatches = 0u;
         if (!off.has_res_vidmem) {
-            uint32_t vmOff = 0u;
-            vmMatches = scan_unique_ptr(
+            const DedupScan ds = scan_dedup_ptr(
                 r, resAddr, resSize, kScanStartOff, resSize,
-                [&](uint64_t p) { return r.is_vidmem(p); }, &vmOff, &vmAddr);
-            if (vmMatches == 1u) {
-                off.off_res_vidmem = vmOff;
-                off.has_res_vidmem = true;
-                // Cross-validate against any earlier dual SysMem observation:
-                // _resident_mem (vmOff) cannot remain the primary off_res_sysmem.
-                if (off.has_res_sysmem && off.off_res_sysmem == vmOff) {
-                    if (off.has_res_sysmem_alt && off.off_res_sysmem_alt != vmOff) {
+                [&](uint64_t p, uint32_t) { return r.is_vidmem(p); });
+            vmMatches = ds.totalHits;
+            if (ds.distinctPtrs == 1u && ds.totalHits <= 2u) {
+                if (ds.totalHits == 1u) {
+                    off.off_res_vidmem = ds.hitOffs[0];
+                    off.has_res_vidmem = true;
+                } else {
+                    // Two slots hold the exact same IOAccelVidMemory* pointer
+                    // (_prepared_mem at lower offset, _resident_mem at higher offset).
+                    off.off_res_vidmem_alt = ds.hitOffs[0];
+                    off.off_res_vidmem     = ds.hitOffs[1];
+                    off.has_res_vidmem_alt = true;
+                    off.has_res_vidmem     = true;
+                }
+                vmAddr = ds.firstPtr;
+
+                // Cross-validate against any earlier dual/triple SysMem observation:
+                // neither _resident_mem nor _prepared_mem may remain primary off_res_sysmem.
+                auto collides_vidmem = [&](uint32_t slotOff) {
+                    return slotOff == off.off_res_vidmem ||
+                           (off.has_res_vidmem_alt && slotOff == off.off_res_vidmem_alt);
+                };
+                if (off.has_res_sysmem && collides_vidmem(off.off_res_sysmem)) {
+                    if (off.has_res_sysmem_alt && !collides_vidmem(off.off_res_sysmem_alt)) {
+                        const uint32_t prev = off.off_res_sysmem;
                         off.off_res_sysmem = off.off_res_sysmem_alt;
-                        off.off_res_sysmem_alt = vmOff;
+                        off.off_res_sysmem_alt = prev;
+                    } else if (off.has_res_sysmem_alt2 && !collides_vidmem(off.off_res_sysmem_alt2)) {
+                        const uint32_t prev = off.off_res_sysmem;
+                        off.off_res_sysmem = off.off_res_sysmem_alt2;
+                        off.off_res_sysmem_alt2 = prev;
                     } else {
-                        off.off_res_sysmem_alt = vmOff;
+                        off.off_res_sysmem_alt = off.off_res_sysmem;
                         off.has_res_sysmem_alt = true;
                         off.has_res_sysmem = false;
                         off.off_res_sysmem = 0u;
                     }
                 }
-            } else if (vmMatches > 1u || expectVidMem) {
-                return fail(ProbeField::kResVidMem, vmMatches);
+            } else if (ds.totalHits > 0u || expectVidMem) {
+                return fail(ProbeField::kResVidMem, ds.totalHits);
             }
         } else {
-            if (r.rd64(resAddr + off.off_res_vidmem, &vmAddr) &&
-                r.is_kptr(vmAddr) && r.is_vidmem(vmAddr)) {
+            uint64_t cand = 0ull;
+            if (r.rd64(resAddr + off.off_res_vidmem, &cand) &&
+                r.is_kptr(cand) && r.is_vidmem(cand)) {
+                vmAddr = cand;
+                vmMatches = 1u;
+            } else if (off.has_res_vidmem_alt &&
+                       r.rd64(resAddr + off.off_res_vidmem_alt, &cand) &&
+                       r.is_kptr(cand) && r.is_vidmem(cand)) {
+                vmAddr = cand;
                 vmMatches = 1u;
             } else {
                 vmAddr = 0ull;
             }
         }
 
-        // 2. off_res_sysmem (with generic dual-slot _sys_mem/_resident_mem/_prepared_mem support).
+        // 2. off_res_sysmem (handles 1..3 identical IOAccelSysMemory* mirror slots across
+        // _prepared_mem/_sys_mem/_resident_mem while failing closed on any >=2 distinct pointers).
         uint64_t smAddr = 0ull;
         if (!off.has_res_sysmem) {
-            uint32_t hitOff[3] {};
-            uint64_t hitPtr[3] {};
-            uint32_t m = 0u;
-            for (uint32_t cur = kScanStartOff; cur + 8u <= resSize; cur += 8u) {
-                if (off.has_res_vidmem && cur == off.off_res_vidmem) continue;
-                uint64_t val = 0ull;
-                if (!r.rd64(resAddr + cur, &val) || !r.is_kptr(val)) continue;
-                if (r.is_sysmem(val)) {
-                    if (m < 3u) {
-                        hitOff[m] = cur;
-                        hitPtr[m] = val;
-                    }
-                    ++m;
-                }
-            }
-            if (m == 1u) {
-                off.off_res_sysmem = hitOff[0];
+            const DedupScan ds = scan_dedup_ptr(
+                r, resAddr, resSize, kScanStartOff, resSize,
+                [&](uint64_t p, uint32_t cur) {
+                    if (off.has_res_vidmem && cur == off.off_res_vidmem) return false;
+                    if (off.has_res_vidmem_alt && cur == off.off_res_vidmem_alt) return false;
+                    return r.is_sysmem(p);
+                });
+            if (ds.distinctPtrs == 1u && ds.totalHits == 1u) {
+                off.off_res_sysmem = ds.hitOffs[0];
                 off.has_res_sysmem = true;
-                smAddr = hitPtr[0];
-            } else if (m == 2u && vmMatches == 0u &&
-                       (hitPtr[0] == hitPtr[1] || hitOff[1] == hitOff[0] + 8u)) {
-                // On SysMem-only, shortcutted, or paged-off IOAccelResource2 objects,
-                // Apple may mirror IOAccelSysMemory* across (_sys_mem, _resident_mem)
-                // or (_prepared_mem, _sys_mem). Record both slots and cross-validate
-                // when the first IOAccelVidMemory* arrives.
-                off.off_res_sysmem     = hitOff[0];
-                off.off_res_sysmem_alt = hitOff[1];
+                smAddr = ds.firstPtr;
+            } else if (ds.distinctPtrs == 1u && ds.totalHits == 2u && vmMatches == 0u) {
+                // Identical IOAccelSysMemory* mirrored across (_sys_mem, _resident_mem)
+                // when adjacent, or (_prepared_mem, _sys_mem) when non-adjacent.
+                if (ds.hitOffs[1] == ds.hitOffs[0] + 8u) {
+                    off.off_res_sysmem     = ds.hitOffs[0];
+                    off.off_res_sysmem_alt = ds.hitOffs[1];
+                } else {
+                    off.off_res_sysmem     = ds.hitOffs[1];
+                    off.off_res_sysmem_alt = ds.hitOffs[0];
+                }
                 off.has_res_sysmem     = true;
                 off.has_res_sysmem_alt = true;
-                smAddr = hitPtr[0];
-            } else if (m > 1u || expectSysMem) {
-                return fail(ProbeField::kResSysMem, m);
+                smAddr = ds.firstPtr;
+            } else if (ds.distinctPtrs == 1u && ds.totalHits == 3u && vmMatches == 0u) {
+                // Prepared SysMem-only resource mirroring identical IOAccelSysMemory* across
+                // (_prepared_mem, _sys_mem, _resident_mem): middle slot is primary _sys_mem.
+                off.off_res_sysmem_alt2 = ds.hitOffs[0];
+                off.off_res_sysmem      = ds.hitOffs[1];
+                off.off_res_sysmem_alt  = ds.hitOffs[2];
+                off.has_res_sysmem      = true;
+                off.has_res_sysmem_alt  = true;
+                off.has_res_sysmem_alt2 = true;
+                smAddr = ds.firstPtr;
+            } else if (ds.totalHits > 0u || expectSysMem) {
+                return fail(ProbeField::kResSysMem, ds.totalHits);
             }
         } else {
             uint64_t cand = 0ull;
@@ -604,8 +707,16 @@ struct GarnetOffsetProber {
                        r.rd64(resAddr + off.off_res_sysmem_alt, &cand) &&
                        r.is_kptr(cand) && r.is_sysmem(cand)) {
                 smAddr = cand;
+            } else if (off.has_res_sysmem_alt2 &&
+                       r.rd64(resAddr + off.off_res_sysmem_alt2, &cand) &&
+                       r.is_kptr(cand) && r.is_sysmem(cand)) {
+                smAddr = cand;
             } else if (off.has_res_vidmem &&
                        r.rd64(resAddr + off.off_res_vidmem, &cand) &&
+                       r.is_kptr(cand) && r.is_sysmem(cand)) {
+                smAddr = cand;
+            } else if (off.has_res_vidmem_alt &&
+                       r.rd64(resAddr + off.off_res_vidmem_alt, &cand) &&
                        r.is_kptr(cand) && r.is_sysmem(cand)) {
                 smAddr = cand;
             }
@@ -627,9 +738,11 @@ struct GarnetOffsetProber {
         }
 
         // 4. off_res_dc + off_dc_surf: unique non-sysmem/vidmem/accel pointer whose [0x00..0x40]
-        // contains a unique IOSurface* pointer.
+        // contains a unique IOSurface* pointer (dedup identical dc ptrs; fail closed on distinct).
         if (!off.has_res_dc) {
-            uint32_t dcMatches = 0u;
+            uint32_t dcTotalHits = 0u;
+            uint32_t dcDistinct = 0u;
+            uint64_t dcFirstPtr = 0ull;
             uint32_t hitDcOff = 0u;
             uint32_t hitSurfOff = 0u;
             for (uint32_t cur = kScanStartOff; cur + 8u <= resSize; cur += 8u) {
@@ -649,19 +762,23 @@ struct GarnetOffsetProber {
                     return fail(ProbeField::kDcSurf, sm);
                 }
                 if (sm == 1u) {
-                    ++dcMatches;
-                    if (dcMatches == 1u) {
+                    ++dcTotalHits;
+                    if (dcDistinct == 0u) {
+                        dcFirstPtr = cand;
+                        dcDistinct = 1u;
                         hitDcOff = cur;
                         hitSurfOff = surfOff;
+                    } else if (cand != dcFirstPtr) {
+                        ++dcDistinct;
                     }
                 }
             }
-            if (dcMatches == 1u) {
+            if (dcDistinct == 1u && dcTotalHits <= 2u) {
                 off.off_res_dc = hitDcOff;
                 off.off_dc_surf = hitSurfOff;
                 off.has_res_dc = true;
-            } else if (dcMatches > 1u || expectDc) {
-                return fail(ProbeField::kResDc, dcMatches);
+            } else if (dcTotalHits > 0u || expectDc) {
+                return fail(ProbeField::kResDc, dcTotalHits);
             }
         }
 
@@ -671,8 +788,12 @@ struct GarnetOffsetProber {
 
     // Discover optional storage-resource link on client IOSurface wrapper resources
     // (resType=0x82 points to its shared 0xC0 IOAccelResource2* storage object).
-    // Returns false ONLY on fail-closed ambiguity (>1 matches) or invalid bounds;
-    // sets *outStorageAddr to 0 for non-wrapper resources.
+    // Distinguishes storage links from both intrusive doubly-linked list links
+    // (IOAccelResourceList next/prev) and client-wrapper TAILQ links (0xC0->B1, B1->B2)
+    // by requiring resAddr to have NO direct dc/sysmem/vidmem backing while the target
+    // storage resource DOES own direct backing and is not a doubly-linked-list neighbor.
+    // Returns false ONLY on fail-closed ambiguity (distinct storage targets) or invalid
+    // bounds; sets *outStorageAddr to 0 for non-wrapper resources.
     template <class R>
     bool probe_storage_wrapper(const R &r, uint64_t resAddr, uint32_t resSize,
                                uint64_t *outStorageAddr) {
@@ -681,28 +802,55 @@ struct GarnetOffsetProber {
         if (!r.is_kptr(resAddr) || !class_size_sane(resSize)) {
             return fail(ProbeField::kClassSize, 0u);
         }
+        // Wait until at least one backing offset (dc/sysmem/vidmem) is known so we can
+        // cleanly distinguish 0xC0 storage resources from 0x82 sibling/list pointers.
+        if (!off.has_res_dc && !off.has_res_sysmem && !off.has_res_vidmem) {
+            return true;
+        }
+        // A resource that already owns direct dc/sysmem/vidmem backing (e.g. 0xC0 storage)
+        // is never a client wrapper; do not scan its list/TAILQ pointers.
+        if (res_has_direct_backing(r, resAddr)) {
+            return true;
+        }
         if (off.has_res_storage) {
             uint64_t p = 0ull;
             if (r.rd64(resAddr + off.off_res_storage, &p) &&
-                r.is_kptr(p) && p != resAddr && r.is_resource2(p)) {
+                r.is_kptr(p) && p != resAddr && r.is_resource2(p) &&
+                res_has_direct_backing(r, p)) {
                 if (outStorageAddr) *outStorageAddr = p;
             }
             return true;
         }
-        uint32_t storOff = 0u;
-        uint64_t storPtr = 0ull;
-        const uint32_t m = scan_unique_ptr(
+        const DedupScan ds = scan_dedup_ptr(
             r, resAddr, resSize, kScanStartOff, resSize,
-            [&](uint64_t p) { return p != resAddr && r.is_resource2(p); },
-            &storOff, &storPtr);
-        if (m == 1u) {
-            off.off_res_storage = storOff;
+            [&](uint64_t p, uint32_t cur) {
+                if (p == resAddr || !r.is_resource2(p)) return false;
+                // Exclude intrusive doubly-linked list neighbors (next->prev==self / prev->next==self).
+                // On a homogeneous IOAccelResource2* list, p's own slot at cur must also hold
+                // NULL or an IOAccelResource2* (never a non-resource pointer such as
+                // IOSurfaceDeviceCache* in a union slot whose adjacent +8 field is a TAILQ head).
+                uint64_t back = 0ull;
+                uint64_t peerSame = 0ull;
+                const bool peerSlotListLike =
+                    r.rd64(p + cur, &peerSame) && (peerSame == 0ull || r.is_resource2(peerSame));
+                if (peerSlotListLike) {
+                    if (cur + 16u <= resSize && r.rd64(p + cur + 8u, &back) && back == resAddr) {
+                        return false;
+                    }
+                    if (cur >= kScanStartOff + 8u && r.rd64(p + cur - 8u, &back) && back == resAddr) {
+                        return false;
+                    }
+                }
+                return res_has_direct_backing(r, p);
+            });
+        if (ds.distinctPtrs == 1u && ds.totalHits <= 2u) {
+            off.off_res_storage = ds.hitOffs[0];
             off.has_res_storage = true;
-            if (outStorageAddr) *outStorageAddr = storPtr;
+            if (outStorageAddr) *outStorageAddr = ds.firstPtr;
             return true;
         }
-        if (m > 1u) {
-            return fail(ProbeField::kResStorage, m);
+        if (ds.totalHits > 0u) {
+            return fail(ProbeField::kResStorage, ds.totalHits);
         }
         return true;
     }
@@ -764,9 +912,12 @@ struct GarnetOffsetProber {
         scan_u32_slots(r, surfAddr, surfSize, height, curH);
         scan_u32_slots(r, surfAddr, surfSize, bpr, curBpr);
 
-        if (curW.count == 0u || curH.count == 0u || curBpr.count == 0u ||
-            curW.overflow || curH.overflow || curBpr.overflow) {
+        if (curW.count == 0u || curH.count == 0u || curBpr.count == 0u) {
             return fail(ProbeField::kSurfGeom, 0u);
+        }
+        if (curW.overflow || curH.overflow || curBpr.overflow) {
+            // Skip noisy degenerate small-integer observations; wait for cleaner geometry.
+            return true;
         }
 
         if (geom_cands.obsCount == 0u) {
@@ -828,8 +979,12 @@ struct GarnetOffsetProber {
 
         FieldCandList curId {};
         scan_u32_slots(r, surfAddr, surfSize, surfId, curId);
-        if (curId.count == 0u || curId.overflow) {
+        if (curId.count == 0u) {
             return fail(ProbeField::kSurfId, 0u);
+        }
+        if (curId.overflow) {
+            // Skip noisy small IOSurfaceID observations (e.g. id==1/2); wait for next surface.
+            return true;
         }
 
         if (id_cands.obsCount == 0u) {
