@@ -371,8 +371,13 @@ bool gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p) {
         if (p->plane >= p->plane_count) return false;
     }
     if (p->plane != 0u || p->plane_count > 1u) return false;
-    if (p->plane_width != 0u && p->width > p->plane_width) return false;
-    if (p->plane_height != 0u && p->height > p->plane_height) return false;
+    /* Path A imports the full IOSurface plane into shared VRAM (kernel pageon/pageoff
+     * operates on the full plane dimensions); sub-rect descriptor wraps (width < plane_width
+     * or height < plane_height) must fall back cleanly to Path 3 standin. */
+    if (p->plane_width == 0u || p->plane_height == 0u ||
+        p->width != p->plane_width || p->height != p->plane_height) {
+        return false;
+    }
 
     /* Path A linear shared VRAM requires uncompressed, non-depth/stencil color formats. */
     if (p->is_compressed || p->is_depth_stencil) return false;

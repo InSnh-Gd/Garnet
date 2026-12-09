@@ -1932,6 +1932,22 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
         t = valid;
         t.plane_width = 32u; /* texture width 64 > plane width 32 */
         assert(!gm_ioaccel_tex_preflight_ok(&t));
+
+        /* Sub-rect descriptor wraps (width < plane_width or height < plane_height)
+         * and missing plane dimensions MUST reject to Path 3 standin so Path A never
+         * sends cropped dimensions to kernel IOACCEL_RES_IMPORT / pageon / pageoff. */
+        t = valid;
+        t.width = 32u; /* 32 < plane_width 64 */
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid;
+        t.height = 32u; /* 32 < plane_height 64 */
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid;
+        t.plane_width = 0u;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid;
+        t.plane_height = 0u;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
     }
 
     /* 5. Non-2D, mipmapped, array, MSAA, 3D, and dimension bounds. */
