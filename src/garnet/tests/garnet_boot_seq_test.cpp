@@ -128,28 +128,20 @@ static void test_precheck() {
 
 static void test_step_fits_and_link_admits() {
 	using namespace garnetboot;
-	expect(kHoldCapMs == 15000u && kFbWaitMs == 5000u && kWranglerWaitMs == 3000u &&
-	       kAccelWaitMs == 2000u && kAccelLoadWaitMs == 3000u &&
-	       kBootKcHoldCapMs == 50000u && kBootKcAccelLoadWaitMs == 45000u,
-	       "budget constants match hold cap");
-	expect(accel_load_wait_ms(false) == kAccelLoadWaitMs &&
-	       accel_load_wait_ms(true) == kBootKcAccelLoadWaitMs &&
-	       kBootKcAccelLoadWaitMs <= kBootKcHoldCapMs,
-	       "BootKC accel load wait accommodates 45s latebind worker within BootKC hold cap");
-	expect(kFbWaitMs + kWranglerWaitMs + kAccelWaitMs + kAccelLoadWaitMs < kHoldCapMs,
-	       "sum of step budgets fits strictly inside hold cap");
+	expect(kHoldCapMs == 15000u && kBootKcHoldCapMs == 50000u,
+	       "outer hold safety ceilings match AuxKC/BootKC policy");
 
 	expect(step_fits(0u, 0u), "0 + 0 fits");
 	expect(step_fits(0u, kHoldCapMs), "0 + cap fits");
 	expect(!step_fits(0u, kHoldCapMs + 1u), "0 + cap + 1 exceeds");
-	expect(step_fits(kHoldCapMs - kAccelWaitMs, kAccelWaitMs), "exact remaining fits");
-	expect(!step_fits(kHoldCapMs - kAccelWaitMs + 1u, kAccelWaitMs), "1 ms over remaining refused");
+	expect(step_fits(kHoldCapMs - 2000u, 2000u), "exact remaining fits");
+	expect(!step_fits(kHoldCapMs - 2000u + 1u, 2000u), "1 ms over remaining refused");
 	expect(step_fits(kHoldCapMs, 0u), "at cap with 0 step fits");
 	expect(!step_fits(kHoldCapMs, 1u), "at cap with 1 ms step refused");
 	expect(!step_fits(kHoldCapMs + 1u, 0u), "past cap with 0 step refused");
 	expect(!step_fits(UINT64_MAX, 0u), "UINT64_MAX elapsed does not overflow");
 	expect(!step_fits(UINT64_MAX, 1u), "UINT64_MAX + 1 does not wrap");
-	expect(!step_fits(UINT64_MAX - 10u, kFbWaitMs), "near-UINT64_MAX + step does not wrap");
+	expect(!step_fits(UINT64_MAX - 10u, 5000u), "near-UINT64_MAX + step does not wrap");
 
 	const State allStates[] = {
 		State::Idle, State::Holding, State::Linking, State::Armed,

@@ -667,7 +667,9 @@ struct GarnetCLI {
                 print("Thermal: \(thermal)")
             }
             let amfiSummary: String
-            if rep.garnetAnchorLoaded {
+            if rep.garnetAnchorLoaded && rep.amfiDisabledByBootArg {
+                amfiSummary = "Disabled by amfi=0x80 (AMFIAnchor InstallStatus=\(rep.amfiAnchorInstallStatus.map(String.init) ?? "1") is ready — remove amfi=0x80 to re-enable AMFI)"
+            } else if rep.garnetAnchorLoaded {
                 amfiSummary = "AMFIAnchor active (InstallStatus=\(rep.amfiAnchorInstallStatus.map(String.init) ?? "1"), org.garnet.code-signing loaded)"
             } else if rep.amfiDisabledByBootArg {
                 amfiSummary = "Legacy amfi=0x80"

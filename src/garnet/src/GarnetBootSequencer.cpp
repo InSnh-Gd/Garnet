@@ -26,6 +26,7 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IONotifier.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
@@ -42,7 +43,6 @@
 namespace {
 
 static const char kAccelBundleId[] = "org.garnet.accel";
-constexpr uint32_t kPollSliceMs    = 25u;
 constexpr uint32_t kCancelWaitMs   = 1000u;
 constexpr uint32_t kActiveHoldCapMs = garnetboot::hold_cap_ms(GARNET_BOOTKC_LATEBIND != 0);
 
@@ -68,6 +68,8 @@ struct SeqState {
     uint64_t  msArm;
     uint64_t  msHold;
     uint32_t  pipes;
+    uint32_t  primaryFbSeq;
+    uint32_t  wranglerReady;
     uint32_t  accelDone;
     uint32_t  accelOk;
     uint32_t  cancelReq;
@@ -217,83 +219,81 @@ bool stopped_or_capped() {
     return false;
 }
 
+#if GARNET_BOOTKC_LATEBIND
 uint32_t bounded_wait_ms(uint32_t stepMs) {
     const uint64_t elapsed = elapsed_ms_since(gSeq.tHoldStartNs);
     if (garnetboot::step_fits_cap(elapsed, stepMs, kActiveHoldCapMs)) return stepMs;
     if (elapsed >= static_cast<uint64_t>(kActiveHoldCapMs)) return 0u;
     return static_cast<uint32_t>(static_cast<uint64_t>(kActiveHoldCapMs) - elapsed);
 }
+#endif
 
-void sleep_slice_ms(uint32_t ms) {
-    if (!gSeq.lock || ms == 0u) return;
-    AbsoluteTime deadline = 0;
-    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
-    IOLockLock(gSeq.lock);
-    if (!stopped_or_capped() && gSeq.accelDone == 0u) {
-        (void)IOLockSleepDeadline(gSeq.lock, &gSeq.wakeEvent, deadline, THREAD_UNINT);
-    }
-    IOLockUnlock(gSeq.lock);
-}
-
-bool wait_primary_fb_peer(uint32_t budgetMs) {
-    const uint64_t t0 = now_ns();
+// Event-driven wait for primary framebuffer registration; woken immediately by
+// garnet_boot_on_primary_fb_ready(), cap_timer_action(), or garnet_boot_cancel().
+bool wait_primary_fb_peer() {
     for (;;) {
         if (stopped_or_capped()) return false;
+        const uint32_t seq = __atomic_load_n(&gSeq.primaryFbSeq, __ATOMIC_ACQUIRE);
         IOService *fb = nullptr;
         if (rdna4_display_primary(&fb)) {
             if (fb) fb->release();
             return true;
         }
         if (fb) fb->release();
-        const uint64_t spent = elapsed_ms_since(t0);
-        if (spent >= budgetMs) return false;
-        const uint32_t rem = static_cast<uint32_t>(budgetMs - spent);
-        sleep_slice_ms(rem < kPollSliceMs ? rem : kPollSliceMs);
-    }
-}
-
-bool wait_wrangler(uint32_t budgetMs) {
-    const uint64_t t0 = now_ns();
-    for (;;) {
-        if (stopped_or_capped()) return false;
-        OSDictionary *m = IOService::serviceMatching("AppleGPUWrangler");
-        IOService *w = m ? IOService::waitForMatchingService(m, 0) : nullptr;
-        if (m) m->release();
-        if (w) {
-            w->release();
-            return true;
-        }
-        const uint64_t spent = elapsed_ms_since(t0);
-        if (spent >= budgetMs) return false;
-        const uint32_t rem = static_cast<uint32_t>(budgetMs - spent);
-        sleep_slice_ms(rem < kPollSliceMs ? rem : kPollSliceMs);
-    }
-}
-
-bool wait_accel_done(uint32_t budgetMs, bool *outOk) {
-    const uint64_t t0 = now_ns();
-    for (;;) {
         IOLockLock(gSeq.lock);
-        if (gSeq.accelDone != 0u) {
-            if (outOk) *outOk = (gSeq.accelOk != 0u);
-            IOLockUnlock(gSeq.lock);
-            return true;
+        if (!stopped_or_capped() &&
+            __atomic_load_n(&gSeq.primaryFbSeq, __ATOMIC_ACQUIRE) == seq) {
+            (void)IOLockSleep(gSeq.lock, &gSeq.wakeEvent, THREAD_UNINT);
         }
-        if (stopped_or_capped()) {
-            IOLockUnlock(gSeq.lock);
-            return false;
-        }
-        const uint64_t spent = elapsed_ms_since(t0);
-        if (spent >= budgetMs) {
-            IOLockUnlock(gSeq.lock);
-            return false;
-        }
-        const uint32_t rem = static_cast<uint32_t>(budgetMs - spent);
-        AbsoluteTime deadline = 0;
-        clock_interval_to_deadline(rem < kPollSliceMs ? rem : kPollSliceMs, kMillisecondScale, &deadline);
-        (void)IOLockSleepDeadline(gSeq.lock, &gSeq.wakeEvent, deadline, THREAD_UNINT);
         IOLockUnlock(gSeq.lock);
     }
+}
+
+bool wrangler_publish_cb(void *, void *, IOService *, IONotifier *) {
+    if (!gSeq.lock) return true;
+    IOLockLock(gSeq.lock);
+    gSeq.wranglerReady = 1u;
+    IOLockWakeup(gSeq.lock, &gSeq.wakeEvent, false);
+    IOLockUnlock(gSeq.lock);
+    return true;
+}
+
+// Event-driven wait for AppleGPUWrangler publication via IOKit matching notification.
+bool wait_wrangler() {
+    if (stopped_or_capped()) return false;
+    IOLockLock(gSeq.lock);
+    gSeq.wranglerReady = 0u;
+    IOLockUnlock(gSeq.lock);
+
+    OSDictionary *m = IOService::serviceMatching("AppleGPUWrangler");
+    if (!m) return false;
+    IONotifier *notifier = IOService::addMatchingNotification(
+        gIOPublishNotification, m, &wrangler_publish_cb, nullptr, nullptr, 0);
+    m->release();
+    if (!notifier) return false;
+
+    IOLockLock(gSeq.lock);
+    while (gSeq.wranglerReady == 0u && !stopped_or_capped()) {
+        (void)IOLockSleep(gSeq.lock, &gSeq.wakeEvent, THREAD_UNINT);
+    }
+    const bool ok = (gSeq.wranglerReady != 0u) && !stopped_or_capped();
+    IOLockUnlock(gSeq.lock);
+
+    notifier->remove();
+    return ok;
+}
+
+// Event-driven wait for GarnetAccelerator::start() completion; woken immediately by
+// garnet_boot_on_accel_started(), cap_timer_action(), or garnet_boot_cancel().
+bool wait_accel_done(bool *outOk) {
+    IOLockLock(gSeq.lock);
+    while (gSeq.accelDone == 0u && !stopped_or_capped()) {
+        (void)IOLockSleep(gSeq.lock, &gSeq.wakeEvent, THREAD_UNINT);
+    }
+    const bool done = (gSeq.accelDone != 0u);
+    if (done && outOk) *outOk = (gSeq.accelOk != 0u);
+    IOLockUnlock(gSeq.lock);
+    return done;
 }
 
 garnetboot::Pre read_precheck(GarnetDriver *d) {
@@ -356,8 +356,7 @@ void boot_thread_main(void *arg, wait_result_t) {
 #endif
         if (dispOn) {
             const uint64_t tFb = now_ns();
-            const uint32_t fbBudget = bounded_wait_ms(garnetboot::kFbWaitMs);
-            const bool fbOk = fbBudget > 0u && wait_primary_fb_peer(fbBudget);
+            const bool fbOk = wait_primary_fb_peer();
             IOLockLock(gSeq.lock);
             gSeq.msFbPeer = elapsed_ms_since(tFb);
             IOLockUnlock(gSeq.lock);
@@ -369,8 +368,7 @@ void boot_thread_main(void *arg, wait_result_t) {
             }
 
             const uint64_t tAgdc = now_ns();
-            const uint32_t wrBudget = bounded_wait_ms(garnetboot::kWranglerWaitMs);
-            const bool wrOk = wrBudget > 0u && wait_wrangler(wrBudget);
+            const bool wrOk = wait_wrangler();
             if (!wrOk) {
                 IOLockLock(gSeq.lock);
                 gSeq.msAgdc = elapsed_ms_since(tAgdc);
@@ -423,6 +421,17 @@ void boot_thread_main(void *arg, wait_result_t) {
             break;
         }
 
+#if !GARNET_BOOTKC_LATEBIND
+        // Ensure org.garnet.accel is resident before triggering matching instead of
+        // waiting on an arbitrary fallback timer.
+        if (!stopped_or_capped()) {
+            const OSReturn lrc = OSKextLoadKextWithIdentifier(kAccelBundleId);
+            if (lrc != kOSReturnSuccess) {
+                BTLOG("KPI kext load for %s -> %#x", kAccelBundleId, (unsigned)lrc);
+            }
+        }
+#endif
+
         const IOReturn offerRc = garnet_accel_link::offer(d);
         if (offerRc != kIOReturnSuccess) {
             finalState = garnetboot::State::Failed;
@@ -431,19 +440,7 @@ void boot_thread_main(void *arg, wait_result_t) {
         }
 
         bool accelOk = false;
-        const uint32_t w1 = bounded_wait_ms(garnetboot::kAccelWaitMs);
-        bool done = w1 > 0u && wait_accel_done(w1, &accelOk);
-        if (!done && !stopped_or_capped()) {
-            const uint32_t w2 = bounded_wait_ms(
-                garnetboot::accel_load_wait_ms(GARNET_BOOTKC_LATEBIND != 0));
-            if (w2 > 0u) {
-                const OSReturn lrc = OSKextLoadKextWithIdentifier(kAccelBundleId);
-                BTLOG("KPI kext load fallback for %s -> %#x (wait=%u ms)",
-                      kAccelBundleId, (unsigned)lrc, (unsigned)w2);
-                garnet_accel_link::rematch(d);
-                done = wait_accel_done(w2, &accelOk);
-            }
-        }
+        const bool done = wait_accel_done(&accelOk);
 
         IOLockLock(gSeq.lock);
         gSeq.msMatch = elapsed_ms_since(tMatch);
@@ -503,6 +500,7 @@ void garnet_boot_hold(GarnetDriver *d) {
     gSeq.msArm = 0;
     gSeq.msHold = 0;
     gSeq.pipes = 0;
+    gSeq.wranglerReady = 0;
     gSeq.accelDone = 0;
     gSeq.accelOk = 0;
     gSeq.preRegReason = garnetboot::Reason::None;
@@ -613,6 +611,14 @@ bool garnet_boot_linking(void) {
 
 bool garnet_boot_accel_unavailable(void) {
     return __atomic_load_n(&gSeq.accelUnavailable, __ATOMIC_ACQUIRE) != 0u;
+}
+
+void garnet_boot_on_primary_fb_ready(void) {
+    __atomic_add_fetch(&gSeq.primaryFbSeq, 1u, __ATOMIC_RELEASE);
+    if (!gSeq.lock) return;
+    IOLockLock(gSeq.lock);
+    IOLockWakeup(gSeq.lock, &gSeq.wakeEvent, false);
+    IOLockUnlock(gSeq.lock);
 }
 
 void garnet_boot_on_accel_started(bool ok) {

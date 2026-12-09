@@ -125,7 +125,7 @@ struct StatusTroubleshootView: View {
                             GridRow {
                                 Text("AMFI Trust Mode:").bold()
                                 Text(amfiStatusLabel(st))
-                                    .foregroundColor(st.garnetAnchorLoaded ? .green : (st.amfiDisabledByBootArg ? .secondary : .orange))
+                                    .foregroundColor(st.securityPosture.amfiState == .enabledViaAMFIAnchor ? .green : (st.amfiDisabledByBootArg ? .secondary : .orange))
                                 Text("AMFIAnchor Status:").bold()
                                 Text(st.amfiAnchorInstallStatus.map { "InstallStatus=\($0)" } ?? (st.amfiAnchorLoaded ? "Present" : "Not loaded"))
                                     .font(.system(.caption, design: .monospaced))

@@ -310,7 +310,9 @@ public enum PreflightChecker {
         let amfiReady = payloadHasTrustAnchor ? (amfi.garnetAnchorLoaded || amfi.amfiDisabledByBootArg) : amfi.amfiDisabledByBootArg
         let amfiDetail: String
         if payloadHasTrustAnchor {
-            if amfi.garnetAnchorLoaded {
+            if amfi.garnetAnchorLoaded && amfi.amfiDisabledByBootArg {
+                amfiDetail = "AMFIAnchor is ready with org.garnet.code-signing loaded, but amfi=0x80 is still disabling AMFI in boot-args — remove amfi=0x80 to re-enable AMFI"
+            } else if amfi.garnetAnchorLoaded {
                 amfiDetail = "AMFIAnchor active with org.garnet.code-signing loaded (AMFI enabled; amfi=0x80 not required)"
             } else if amfi.amfiDisabledByBootArg {
                 amfiDetail = "Fallback amfi=0x80 active; use OpenCore Assistant (AMFIAnchor mode) to re-enable AMFI"

@@ -4688,6 +4688,7 @@ struct GarnetCoreTestsRunner {
         let sip0067 = SIPStatusInfo(csrActiveConfigHex: "0x0067", csrValue: 0x0067, kextSigningDisabled: true, fsProtectionsDisabled: true, readyForAuxKC: true, authenticatedRootSealed: true, bootArgs: "-v", detail: "custom")
 
         let amfiAnchorOn = AMFIAnchorStatusInfo(servicePresent: true, installStatus: 1, anchorReady: true, loadedAnchors: ["org.garnet.code-signing"], garnetAnchorLoaded: true, amfiDisabledByBootArg: false, detail: "anchor")
+        let amfiAnchorOverridden = AMFIAnchorStatusInfo(servicePresent: true, installStatus: 1, anchorReady: true, loadedAnchors: ["org.garnet.code-signing"], garnetAnchorLoaded: true, amfiDisabledByBootArg: true, detail: "overridden")
         let amfiLegacy = AMFIAnchorStatusInfo(servicePresent: false, installStatus: nil, anchorReady: false, loadedAnchors: [], garnetAnchorLoaded: false, amfiDisabledByBootArg: true, detail: "legacy")
         let amfiNoAnchor = AMFIAnchorStatusInfo(servicePresent: false, installStatus: nil, anchorReady: false, loadedAnchors: [], garnetAnchorLoaded: false, amfiDisabledByBootArg: false, detail: "none")
 
@@ -4696,6 +4697,12 @@ struct GarnetCoreTestsRunner {
               pMinAnchor.amfiState == .enabledViaAMFIAnchor
               && pMinAnchor.authenticatedRootState == .sealed
               && pMinAnchor.sipKextFsState == .minimalAuxKC)
+
+        let pOverridden = SecurityPostureInfo.evaluate(sip: sip0803, amfi: amfiAnchorOverridden, authenticatedRootOutput: "Authenticated Root status: disabled\n")
+        check("3-axis posture: amfi=0x80 overrides loaded AMFIAnchor to disabledViaBootArg",
+              pOverridden.amfiState == .disabledViaBootArg
+              && pOverridden.authenticatedRootState == .unauthenticated
+              && pOverridden.sipKextFsState == .legacyAuxKC)
 
         let pLeg = SecurityPostureInfo.evaluate(sip: sip0803, amfi: amfiLegacy, authenticatedRootOutput: "Authenticated Root status: disabled\n")
         check("3-axis posture: Legacy amfi=0x80 + Unauthenticated Root + 0x0803 Legacy AuxKC",
