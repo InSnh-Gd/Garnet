@@ -358,6 +358,43 @@ static inline int garnet_hdr_ref_white_valid(float nits) {
     return nits >= GARNET_HDR_REF_WHITE_MIN_NITS && nits <= GARNET_HDR_REF_WHITE_MAX_NITS;
 }
 
+/* Metal MTLPixelFormat numeric constants for scanout pixel-format validation. */
+#define GARNET_MTL_PF_BGRA8_UNORM      80u
+#define GARNET_MTL_PF_BGRA8_UNORM_SRGB 81u
+#define GARNET_MTL_PF_BGR10A2_UNORM    94u
+#define GARNET_MTL_PF_RGBA16_FLOAT     115u
+#define GARNET_MTL_PF_BGRA10_XR        552u
+#define GARNET_MTL_PF_BGRA10_XR_SRGB   553u
+#define GARNET_MTL_PF_BGR10_XR         554u
+#define GARNET_MTL_PF_BGR10_XR_SRGB    555u
+
+/* Shared fail-closed check verifying that a Metal texture or vsCache entry pixel format
+ * matches the IOSurface fourcc before any raw copy, buffer-compute, or vsCache VRAM copy. */
+static inline int garnet_scan_mtl_fmt_matches_fourcc(uint32_t fourcc, uint32_t mtl_fmt) {
+    switch (fourcc) {
+    case RDNA4S_FOURCC_BGRA:
+        return mtl_fmt == GARNET_MTL_PF_BGRA8_UNORM ||
+               mtl_fmt == GARNET_MTL_PF_BGRA8_UNORM_SRGB;
+    case RDNA4S_FOURCC_L10R:
+        return mtl_fmt == GARNET_MTL_PF_BGR10A2_UNORM;
+    case RDNA4S_FOURCC_RGHA:
+        return mtl_fmt == GARNET_MTL_PF_RGBA16_FLOAT;
+    case RDNA4S_FOURCC_W30R:
+        return mtl_fmt == GARNET_MTL_PF_BGR10_XR ||
+               mtl_fmt == GARNET_MTL_PF_BGR10_XR_SRGB ||
+               mtl_fmt == GARNET_MTL_PF_BGRA10_XR ||
+               mtl_fmt == GARNET_MTL_PF_BGRA10_XR_SRGB;
+    default:
+        return 0;
+    }
+}
+
+/* Fail-closed in-CB texture check: requires both identity swizzle and matching Metal
+ * pixel format across raw copy, image compute, and buffer-compute fallback paths. */
+static inline int garnet_scan_in_cb_tex_valid(uint32_t fourcc, uint32_t mtl_fmt, int swz_ident) {
+    return swz_ident && garnet_scan_mtl_fmt_matches_fourcc(fourcc, mtl_fmt);
+}
+
 static inline float garnet_hdr_sanitize_ref_white(float nits) {
     return garnet_hdr_ref_white_valid(nits) ? nits : GARNET_HDR_REF_WHITE_DEFAULT_NITS;
 }

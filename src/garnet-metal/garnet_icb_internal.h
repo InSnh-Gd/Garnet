@@ -394,4 +394,6 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_icb_get_expander(VkDescriptorSetLayout *outDsl
 @end
 #endif
 
+GARNET_INTERNAL_EXTERN int rdna4_dgc_kill_switch_cached(void);
+
 #endif /* GARNET_ICB_INTERNAL_H */

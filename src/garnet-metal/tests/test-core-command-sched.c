@@ -14,6 +14,8 @@
 
 #include "mock_vk_device.h"
 #include "core/gm_command_sched.h"
+#include "core/gm_render_compute_encode.h"
+#include "core/gm_texture_format.h"
 
 static void test_pipelining_fifo_and_superseded_dispcopy(void) {
     mock_vk_state_t mv;
@@ -658,6 +660,64 @@ static void test_empty_cb_skip_and_ext_timeline_waits(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_event_seg_plan_ios_import_and_rpbuf_size(void) {
+    /* Recycled per-pass render buffer stays well below macOS 32 KiB small_malloc ceiling. */
+    assert(sizeof(gm_render_pass_buf_t) < 16384u);
+
+    /* IOSurface zero-copy staging import range check: non-4KiB-multiple alloc_size
+     * (e.g. Chromium/XMCL 800x600 or 1366x768) is valid because macOS maps whole pages. */
+    uintptr_t aligned_base = (uintptr_t)0x100000u;
+    uintptr_t unaligned_base = (uintptr_t)0x100040u;
+    assert(gm_ios_staging_import_range_ok(aligned_base, 0u, 800u * 4u * 600u, 800u * 4u * 600u));
+    assert(gm_ios_staging_import_range_ok(aligned_base, 0u, 1366u * 4u * 768u, 1366u * 4u * 768u));
+    assert(gm_ios_staging_import_range_ok(aligned_base, 4096u, 8192u, 12288u));
+    assert(gm_ios_staging_import_range_ok(aligned_base, 64u, 4096u, 8192u));
+    /* Fail-closed rejections: zero/unaligned base, unaligned offset, zero size, OOB, overflow. */
+    assert(!gm_ios_staging_import_range_ok(0u, 0u, 4096u, 4096u));
+    assert(!gm_ios_staging_import_range_ok(unaligned_base, 0u, 4096u, 4096u));
+    assert(!gm_ios_staging_import_range_ok(aligned_base, 3u, 4096u, 8192u));
+    assert(!gm_ios_staging_import_range_ok(aligned_base, 0u, 0u, 4096u));
+    assert(!gm_ios_staging_import_range_ok(aligned_base, 0u, 5000u, 4096u));
+    assert(!gm_ios_staging_import_range_ok(aligned_base, 4096u, 8193u, 12288u));
+    assert(!gm_ios_staging_import_range_ok(aligned_base, SIZE_MAX - 4095u, 8192u, SIZE_MAX));
+
+    /* IOSurface upload seed-unchanged skip predicate. */
+    assert(gm_ios_capture_can_skip_cpu_copy(true, false, 0u, 0u));
+    assert(gm_ios_capture_can_skip_cpu_copy(false, true, 42u, 42u));
+    assert(!gm_ios_capture_can_skip_cpu_copy(false, false, 42u, 42u));
+    assert(!gm_ios_capture_can_skip_cpu_copy(false, true, 42u, 43u));
+    assert(!gm_ios_capture_can_skip_cpu_copy(false, true, 0u, 0u));
+
+    /* Event-segmented CB submit mode planner. */
+    assert(gm_event_seg_plan_submit(
+               /*timeline_capable=*/true, /*has_queue_timeline=*/true, /*has_vk_cmd=*/true,
+               /*is_host_only=*/false, /*has_later_active_work=*/false,
+               /*has_shared_signal=*/false, /*has_mid_ios_writeback=*/false,
+               /*has_mid_ios_publish=*/false, /*can_gpu_chain_plain_signals=*/true) ==
+           GM_EVSEG_SUBMIT_ASYNC_TAIL);
+    assert(gm_event_seg_plan_submit(
+               true, true, true, false, /*has_later_active_work=*/true,
+               false, false, false, /*can_gpu_chain_plain_signals=*/true) ==
+           GM_EVSEG_SUBMIT_GPU_CHAIN);
+    /* Any host-sync requirement forces fail-closed synchronous wait. */
+    assert(gm_event_seg_plan_submit(false, true, true, false, false, false, false, false, true) ==
+           GM_EVSEG_SUBMIT_SYNC_WAIT);
+    assert(gm_event_seg_plan_submit(true, false, true, false, false, false, false, false, true) ==
+           GM_EVSEG_SUBMIT_SYNC_WAIT);
+    assert(gm_event_seg_plan_submit(true, true, false, false, false, false, false, false, true) ==
+           GM_EVSEG_SUBMIT_SYNC_WAIT);
+    assert(gm_event_seg_plan_submit(true, true, true, /*is_host_only=*/true, false, false, false, false, true) ==
+           GM_EVSEG_SUBMIT_SYNC_WAIT);
+    assert(gm_event_seg_plan_submit(true, true, true, false, true, /*has_shared_signal=*/true, false, false, true) ==
+           GM_EVSEG_SUBMIT_SYNC_WAIT);
+    assert(gm_event_seg_plan_submit(true, true, true, false, true, false, /*has_mid_ios_writeback=*/true, false, true) ==
+           GM_EVSEG_SUBMIT_SYNC_WAIT);
+    assert(gm_event_seg_plan_submit(true, true, true, false, true, false, false, /*has_mid_ios_publish=*/true, true) ==
+           GM_EVSEG_SUBMIT_SYNC_WAIT);
+    assert(gm_event_seg_plan_submit(true, true, true, false, true, false, false, false, /*can_gpu_chain_plain_signals=*/false) ==
+           GM_EVSEG_SUBMIT_SYNC_WAIT);
+}
+
 int main(void) {
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
@@ -666,6 +726,7 @@ int main(void) {
     test_linear_init_preamble_and_compute_queue_stage_mask();
     test_cross_queue_out_of_order_retire_no_uaf_and_serial_watermark();
     test_empty_cb_skip_and_ext_timeline_waits();
+    test_event_seg_plan_ios_import_and_rpbuf_size();
     puts("PASS test-core-command-sched");
     return 0;
 }

@@ -430,7 +430,7 @@ static RDNA4DGCPreprocessBuffer *rdna4_dgc_alloc_preprocess_buffer(VkDeviceSize 
 
     garnet_dgc_render_input_t rin = {
         .dgc_on = RDNA4R.dgcOn ? 1 : 0,
-        .kill_switch = garnet_dgc_kill_switch_active(getenv("GARNET_NO_DGC")),
+        .kill_switch = rdna4_dgc_kill_switch_cached(),
         .has_framebuffer_fetch = icbFetch ? 1 : 0,
         .has_tessellation = hasTess ? 1 : 0,
         .inherit_pipeline_state = inheritPipe ? 1 : 0,
@@ -817,7 +817,7 @@ static RDNA4DGCPreprocessBuffer *rdna4_dgc_alloc_preprocess_buffer(VkDeviceSize 
     garnet_dgc_compute_input_t cin = {
         .dgc_on = RDNA4R.dgcOn ? 1 : 0,
         .compute_ies_on = RDNA4R.dgcComputeIesOn ? 1 : 0,
-        .kill_switch = garnet_dgc_kill_switch_active(getenv("GARNET_NO_DGC")),
+        .kill_switch = rdna4_dgc_kill_switch_cached(),
         .has_barrier = hasBarrier ? 1 : 0,
         .dynamic_lds_bytes = dynamicLds,
         .max_lds_bytes = maxLds,

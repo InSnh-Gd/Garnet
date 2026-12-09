@@ -225,6 +225,24 @@ int main(void) {
 
     test_scanout_flip_state_and_fallbacks();
 
+    /* Hold-slot reclamation: newer commit for same sid immediately frees older held slot,
+     * bumps slot_retry_gen to disarm waking hold task, and leaves other sids/non-held busy slots intact. */
+    bool h_busy[3] = { true, true, true };
+    bool h_hold[3] = { true, true, false };
+    uint32_t h_sid[3] = { 100u, 200u, 100u };
+    uint64_t h_ser[3] = { 50ull, 51ull, 52ull };
+    uint64_t h_gen[3] = { 7ull, 8ull, 9ull };
+    uint32_t reclaimed = gm_scanout_reclaim_superseded_hold_slots(
+        h_busy, h_hold, h_sid, h_ser, h_gen, 3u, 100u, 55ull);
+    assert(reclaimed == 1u);
+    assert(!h_busy[0] && !h_hold[0] && h_sid[0] == 0u && h_ser[0] == 0ull && h_gen[0] == 8ull);
+    assert(h_busy[1] && h_hold[1] && h_sid[1] == 200u && h_ser[1] == 51ull && h_gen[1] == 8ull);
+    assert(h_busy[2] && !h_hold[2] && h_gen[2] == 9ull);
+    /* Equal or older serial must NOT reclaim. */
+    assert(gm_scanout_reclaim_superseded_hold_slots(
+        h_busy, h_hold, h_sid, h_ser, h_gen, 3u, 200u, 51ull) == 0u);
+    assert(h_busy[1] && h_hold[1]);
+
     printf("PASS test-dispflip\n");
     return 0;
 }

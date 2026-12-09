@@ -145,6 +145,7 @@ static const void *const kRDNA4EventTimelineKey = &kRDNA4EventTimelineKey;
 @interface RDNA4EventTimelineBox : NSObject {
 @public
     uint32_t _handle;
+    VkSemaphore _vkSem;
 }
 @end
 
@@ -153,6 +154,10 @@ static const void *const kRDNA4EventTimelineKey = &kRDNA4EventTimelineKey;
     if (_handle != 0u && RDNA4R.timelineSync.capable) {
         (void)gm_timeline_destroy(&RDNA4R.timelineSync, _handle);
     }
+    if (_vkSem != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.destroy_semaphore) {
+        RDNA4R.coreDev.vk.destroy_semaphore(RDNA4R.dev, _vkSem, NULL);
+        _vkSem = VK_NULL_HANDLE;
+    }
 }
 @end
 
@@ -160,14 +165,51 @@ static uint32_t rdna4_event_ensure_timeline_handle(id ev) {
     if (!ev || !RDNA4R.timelineSync.capable) return 0u;
     @synchronized (ev) {
         RDNA4EventTimelineBox *box = objc_getAssociatedObject(ev, kRDNA4EventTimelineKey);
-        if (box) return box->_handle;
+        if (box && box->_handle != 0u) return box->_handle;
         uint64_t cur = rdna4_event_is_shared(ev) ? [(id<MTLSharedEvent>)ev signaledValue] : 0ull;
         uint32_t h = 0u;
         if (!gm_timeline_create(&RDNA4R.timelineSync, cur, true, &h) || h == 0u) return 0u;
-        box = [RDNA4EventTimelineBox new];
+        if (!box) {
+            box = [RDNA4EventTimelineBox new];
+            objc_setAssociatedObject(ev, kRDNA4EventTimelineKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         box->_handle = h;
-        objc_setAssociatedObject(ev, kRDNA4EventTimelineKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return h;
+    }
+}
+
+/* Returns a GPU-only Vulkan timeline semaphore backing a plain MTLEvent so
+ * intra-CB and cross-queue MTLEvent chains execute purely on the GPU timeline. */
+GARNET_INTERNAL VkSemaphore rdna4_event_vk_timeline(id ev) {
+    if (!ev || rdna4_event_is_shared(ev)) return VK_NULL_HANDLE;
+    if (!RDNA4R.ok || !RDNA4R.timelineSync.capable ||
+        !RDNA4R.coreDev.feats.timeline_semaphore || !RDNA4R.coreDev.vk.create_semaphore) {
+        return VK_NULL_HANDLE;
+    }
+    @synchronized (ev) {
+        RDNA4EventTimelineBox *box = objc_getAssociatedObject(ev, kRDNA4EventTimelineKey);
+        if (box && box->_vkSem != VK_NULL_HANDLE) return box->_vkSem;
+        uint64_t cur = rdna4_event_value(ev);
+        VkSemaphoreTypeCreateInfo tci = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+            .initialValue = cur,
+        };
+        VkSemaphoreCreateInfo sci = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            .pNext = &tci,
+        };
+        VkSemaphore sem = VK_NULL_HANDLE;
+        if (RDNA4R.coreDev.vk.create_semaphore(RDNA4R.dev, &sci, NULL, &sem) != VK_SUCCESS ||
+            sem == VK_NULL_HANDLE) {
+            return VK_NULL_HANDLE;
+        }
+        if (!box) {
+            box = [RDNA4EventTimelineBox new];
+            objc_setAssociatedObject(ev, kRDNA4EventTimelineKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        box->_vkSem = sem;
+        return sem;
     }
 }
 
@@ -260,6 +302,24 @@ GARNET_INTERNAL void rdna4_event_set_value(id ev, uint64_t val) {
         }
         pthread_cond_broadcast(&rdna4_event_state_cond);
         pthread_mutex_unlock(&rdna4_event_state_mu);
+        if (RDNA4R.ok && RDNA4R.coreDev.vk.signal_semaphore && RDNA4R.coreDev.vk.get_semaphore_counter_value) {
+            RDNA4EventTimelineBox *box = nil;
+            @synchronized (ev) {
+                box = objc_getAssociatedObject(ev, kRDNA4EventTimelineKey);
+            }
+            if (box && box->_vkSem != VK_NULL_HANDLE) {
+                uint64_t curVk = 0ull;
+                if (RDNA4R.coreDev.vk.get_semaphore_counter_value(RDNA4R.dev, box->_vkSem, &curVk) == VK_SUCCESS &&
+                    curVk < val) {
+                    VkSemaphoreSignalInfo ssi = {
+                        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+                        .semaphore = box->_vkSem,
+                        .value = val,
+                    };
+                    (void)RDNA4R.coreDev.vk.signal_semaphore(RDNA4R.dev, &ssi);
+                }
+            }
+        }
         return;
     }
     rdna4_schedule_kick();
@@ -723,10 +783,17 @@ GARNET_INTERNAL dispatch_queue_t gm_cb_retire_dispatch_queue(void) {
     return g_tlRetireQ;
 }
 
+static pthread_once_t g_noTlBatchOnce = PTHREAD_ONCE_INIT;
+static BOOL           g_noTlBatchCached = NO;
+static void gm_init_no_tl_batch(void) {
+    const char *noBatch = getenv("GARNET_NO_TIMELINE_BATCH");
+    g_noTlBatchCached = (noBatch && noBatch[0] == '1' && noBatch[1] == '\0') ? YES : NO;
+}
+
 - (void)rdna4EnqueueTimelineRetire:(RDNA4CommandBuffer *)cb signalVal:(uint64_t)sigVal isCompute:(BOOL)isCompute {
     if (!cb) return;
-    const char *noBatch = getenv("GARNET_NO_TIMELINE_BATCH");
-    const BOOL batchDisabled = (noBatch && noBatch[0] == '1' && noBatch[1] == '\0') ? YES : NO;
+    pthread_once(&g_noTlBatchOnce, gm_init_no_tl_batch);
+    const BOOL batchDisabled = g_noTlBatchCached;
     VkSemaphore sem = isCompute ? _sched.compute_timeline : _sched.gfx_timeline;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (batchDisabled || !RDNA4R.ok || sigVal == 0ull || sem == VK_NULL_HANDLE ||

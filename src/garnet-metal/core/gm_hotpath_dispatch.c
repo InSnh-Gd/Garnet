@@ -16,6 +16,20 @@ static const char *gm_hp_getenv(const gm_vk_device_t *vkd, const char *key) {
     return getenv(key);
 }
 
+static const char *gm_hp_cached_pm4_env(const gm_hotpath_router_t *r) {
+    if (r->vkd && r->vkd->plat.getenv_fn) {
+        return r->vkd->plat.getenv_fn(r->vkd->plat.ctx, "GARNET_NATIVE_PM4");
+    }
+    return r->pm4_compute_enabled ? "1" : "0";
+}
+
+static const char *gm_hp_cached_ws_env(const gm_hotpath_router_t *r) {
+    if (r->vkd && r->vkd->plat.getenv_fn) {
+        return r->vkd->plat.getenv_fn(r->vkd->plat.ctx, "GARNET_NATIVE_PM4_WS");
+    }
+    return r->pm4_ws_enabled ? "1" : "0";
+}
+
 gm_pm4_ws2d_mode_t gm_hotpath_parse_ws_mode(const char *env_val) {
     if (!env_val || !env_val[0]) return GM_PM4_WS2D_MODE_COMPUTE_2D;
     if (strcasecmp(env_val, "kgq") == 0 ||
@@ -333,7 +347,7 @@ gm_hotpath_route_t gm_hotpath_select_compute_aco_route(
     const bool has_submit = (r->submit_ops.submit_ib_fn != NULL ||
                              r->submit_ops.submit_ib_timeline_fn != NULL);
     if (pm4 && r->pm4_compute_enabled && has_submit) {
-        const char *env = r->vkd ? gm_hp_getenv(r->vkd, "GARNET_NATIVE_PM4") : NULL;
+        const char *env = gm_hp_cached_pm4_env(r);
         gm_pm4_fallback_reason_t why = GM_PM4_FB_NONE;
         if (gm_pm4_compute_check_aco_eligibility(pm4, r->gc_version, threadgroup_mem_bytes,
                                                  r->dedicated_compute_queue_ok, env, &why) == GM_PM4_OK) {
@@ -370,8 +384,8 @@ gm_hotpath_route_t gm_hotpath_select_compute_route(
             eff.dedicated_compute_queue = false;
         }
         if (eff.gc_version == 0u) eff.gc_version = r->gc_version;
-        if (eff.env_override == NULL && r->vkd) {
-            eff.env_override = gm_hp_getenv(r->vkd, "GARNET_NATIVE_PM4");
+        if (eff.env_override == NULL) {
+            eff.env_override = gm_hp_cached_pm4_env(r);
         }
         gm_pm4_fallback_reason_t why = GM_PM4_FB_NONE;
         if (gm_pm4_compute_check_eligibility(&eff, &why) == GM_PM4_OK) {
@@ -407,11 +421,11 @@ gm_hotpath_route_t gm_hotpath_select_render_route(
         if (r->pm4_ws_enabled && r->submit_ops.submit_ib_fn != NULL) {
             gm_pm4_ws2d_pass_desc_t eff = *ws_pass;
             if (eff.gc_version == 0u) eff.gc_version = r->gc_version;
-            if (eff.env_override == NULL && r->vkd) {
-                eff.env_override = gm_hp_getenv(r->vkd, "GARNET_NATIVE_PM4");
+            if (eff.env_override == NULL) {
+                eff.env_override = gm_hp_cached_pm4_env(r);
             }
-            if (eff.ws_env_override == NULL && r->vkd) {
-                eff.ws_env_override = gm_hp_getenv(r->vkd, "GARNET_NATIVE_PM4_WS");
+            if (eff.ws_env_override == NULL) {
+                eff.ws_env_override = gm_hp_cached_ws_env(r);
             }
             gm_pm4_fallback_reason_t why = GM_PM4_FB_NONE;
             if (gm_pm4_ws2d_can_handle(&eff, &why) == GM_PM4_OK) {
@@ -490,11 +504,11 @@ gm_pm4_status_t gm_hotpath_submit_ws2d_pass(gm_hotpath_router_t *r,
 
     gm_pm4_ws2d_pass_desc_t eff = *pass;
     if (eff.gc_version == 0u) eff.gc_version = r->gc_version;
-    if (eff.env_override == NULL && r->vkd) {
-        eff.env_override = gm_hp_getenv(r->vkd, "GARNET_NATIVE_PM4");
+    if (eff.env_override == NULL) {
+        eff.env_override = gm_hp_cached_pm4_env(r);
     }
-    if (eff.ws_env_override == NULL && r->vkd) {
-        eff.ws_env_override = gm_hp_getenv(r->vkd, "GARNET_NATIVE_PM4_WS");
+    if (eff.ws_env_override == NULL) {
+        eff.ws_env_override = gm_hp_cached_ws_env(r);
     }
 
     uint32_t *ib = (uint32_t *)malloc(8192u * sizeof(uint32_t));

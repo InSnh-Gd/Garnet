@@ -847,7 +847,7 @@ static void rdna4_icb_add_local(const rdna4dc_caps *caps, uint32_t (*locals)[3],
     uint32_t maxBucketCap = RDNA4_ICB_MAX_COMPUTE_BUCKETS;
 #ifdef VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME
     if (RDNA4R.dgcOn && RDNA4R.dgcComputeIesOn &&
-        !garnet_dgc_kill_switch_active(getenv("GARNET_NO_DGC")) && !effectiveHasBarrier) {
+        !rdna4_dgc_kill_switch_cached() && !effectiveHasBarrier) {
         uint32_t iesCap = RDNA4R.dgcMaxPipelines < GARNET_DGC_MAX_IES_PIPELINES
             ? RDNA4R.dgcMaxPipelines : GARNET_DGC_MAX_IES_PIPELINES;
         if (iesCap > 0u) {

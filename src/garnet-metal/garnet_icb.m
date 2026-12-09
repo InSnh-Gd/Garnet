@@ -1676,9 +1676,21 @@ GARNET_INTERNAL BOOL rdna4_icb_get_expander(VkDescriptorSetLayout *outDsl, VkPip
     return b;
 }
 
+static pthread_once_t g_noDgcOnce = PTHREAD_ONCE_INIT;
+static int            g_noDgcCached = 0;
+
+static void rdna4_init_dgc_kill_env(void) {
+    g_noDgcCached = garnet_dgc_kill_switch_active(getenv("GARNET_NO_DGC"));
+}
+
+GARNET_INTERNAL int rdna4_dgc_kill_switch_cached(void) {
+    pthread_once(&g_noDgcOnce, rdna4_init_dgc_kill_env);
+    return g_noDgcCached;
+}
+
 - (NSUInteger)rdna4MaxCandidatePipelines {
     if (_isCompute && RDNA4R.dgcComputeIesOn &&
-        !garnet_dgc_kill_switch_active(getenv("GARNET_NO_DGC"))) {
+        !rdna4_dgc_kill_switch_cached()) {
         uint32_t cap = RDNA4R.dgcMaxPipelines < GARNET_DGC_MAX_IES_PIPELINES
             ? RDNA4R.dgcMaxPipelines : GARNET_DGC_MAX_IES_PIPELINES;
         if (cap > RDNA4_ICB_MAX_CANDIDATE_PIPELINES) return (NSUInteger)cap;

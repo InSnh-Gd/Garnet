@@ -196,6 +196,36 @@ bool     gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
 bool     gm_plane_validate(const gm_plane_geom_t *g, uint32_t bpp, uint64_t *req_bytes_out);
 void     gm_plane_copy_rows(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows);
 
+/* Validates whether a Path-3 IOSurface staging buffer can be zero-copy imported via
+ * VK_EXT_external_memory_host. macOS IOSurfaces are backed by whole 4 KiB VM pages
+ * spanning [base, base + round_up(alloc_size, 4096)); fail closed if base is not page-
+ * aligned, plane_offset is not 4-byte aligned, or the logical plane exceeds alloc_size. */
+static inline bool gm_ios_staging_import_range_ok(uintptr_t base,
+                                                  size_t plane_offset,
+                                                  uint64_t stage_bytes,
+                                                  size_t alloc_size) {
+    if (base == 0u || (base & 4095u) != 0u) return false;
+    if (stage_bytes == 0u || (plane_offset & 3u) != 0u) return false;
+    if (alloc_size == 0u || alloc_size > (SIZE_MAX - 4095u)) return false;
+    if ((uint64_t)plane_offset > (uint64_t)alloc_size) return false;
+    if (stage_bytes > (uint64_t)alloc_size - (uint64_t)plane_offset) return false;
+    const uint64_t vm_span = ((uint64_t)alloc_size + 4095ull) & ~4095ull;
+    const uint64_t end = (uint64_t)plane_offset + stage_bytes;
+    const uint64_t imp_end = (end + 4095ull) & ~4095ull;
+    return imp_end <= vm_span;
+}
+
+/* Returns true when gm_capture_surface can skip CPU row copies: either the staging
+ * buffer aliases the IOSurface zero-copy, or a recycled staging buffer already holds
+ * the exact same non-zero IOSurfaceGetSeed snapshot. */
+static inline bool gm_ios_capture_can_skip_cpu_copy(bool is_imported,
+                                                    bool upload_valid,
+                                                    uint32_t last_seed,
+                                                    uint32_t cur_seed) {
+    if (is_imported) return true;
+    return upload_valid && cur_seed != 0u && cur_seed == last_seed;
+}
+
 /* Image layout transition barrier masks (supports VK_KHR_unified_image_layouts). */
 gm_layout_barrier_t gm_tex_layout_barrier(VkImageLayout old_layout, VkImageLayout new_layout,
                                           bool unified_layouts);
