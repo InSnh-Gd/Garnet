@@ -30,6 +30,8 @@
 #include "GarnetDriverInternal.hpp"
 #include "GarnetNativeABI.h"
 #include "GarnetNativeClient.hpp"
+#include "GarnetUserClientABI.h"
+#include "GarnetUserspaceABI.h"
 #include "garnet_version.h"
 #include "amd/amdgpu_asic.h"
 #include "amd/amdgpu_log.h"
@@ -50,6 +52,12 @@
 
 static_assert(GARNET_METAL_UC_GARNETN == RDNA4N_UC_TYPE,
               "GarnetMetalOps.h and GarnetNativeABI.h 'GRNT' user-client type must match");
+static_assert(garnet_uabi::kGarnetUabiExpectedUc == RDNA4_UC_ABI_VERSION,
+              "GarnetUserspaceABI.h ucAbi constant must match GarnetUserClientABI.h");
+static_assert(garnet_uabi::kGarnetUabiNativeMajor == GARNET_NATIVE_ABI_VERSION,
+              "GarnetUserspaceABI.h nativeMajor constant must match GarnetNativeABI.h");
+static_assert(garnet_uabi::kGarnetUabiNativeMinor == GARNET_NATIVE_ABI_MINOR,
+              "GarnetUserspaceABI.h nativeMinor constant must match GarnetNativeABI.h");
 
 uint32_t garnetmetal_factory_mask_now(void) {
     uint32_t val = 0u;

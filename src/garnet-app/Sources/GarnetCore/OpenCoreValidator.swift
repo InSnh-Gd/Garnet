@@ -871,7 +871,8 @@ public enum OpenCoreValidator {
         ("garnet-metal-ws=0", "WindowServer Metal admission"),
         ("garnet-multisession=0", "multi-session support"),
         ("garnet-apps=0", "user application Metal admission"),
-        ("garnet-aux=0", "GarnetAccel auxiliary driver")
+        ("garnet-aux=0", "GarnetAccel auxiliary driver"),
+        ("garnet-uabi-gate=0", "userspace ABI compatibility gate")
     ]
 
     /// Verify that a kext bundle is a valid BootKC late-binding build before staging into EFI/OC/Kexts/.

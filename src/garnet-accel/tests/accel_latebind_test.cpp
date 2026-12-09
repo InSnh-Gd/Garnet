@@ -3,6 +3,7 @@
 //  2,768-slot GarnetAccel BootKC late-binding gate (accel_latebind_pure.h).
 //
 #include "accel_latebind_pure.h"
+#include "GarnetUserspaceABI.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -668,6 +669,75 @@ int main() {
             check("kLayoutMismatch verdict is non-retryable and named layout-mismatch",
                   !is_retryable_verdict(AccelLateBindVerdict::kLayoutMismatch)
                   && strcmp(verdict_name(AccelLateBindVerdict::kLayoutMismatch), "layout-mismatch") == 0);
+        }
+
+        // Userspace G-ABI 32-byte read-only gate tests
+        {
+            using namespace garnet_uabi;
+            auto makeRecord = [](uint32_t magic, uint16_t fmt, uint16_t flags,
+                                 uint32_t uc, uint16_t maj, uint16_t minMinor) {
+                GarnetUserspaceAbiRecord r {};
+                r.magic          = magic;
+                r.fmt            = fmt;
+                r.flags          = flags;
+                r.ucAbi          = uc;
+                r.nativeMajor    = maj;
+                r.nativeMinMinor = minMinor;
+                for (uint8_t i = 0u; i < 16u; ++i) r.buildUuid[i] = static_cast<uint8_t>(0xA0u + i);
+                return r;
+            };
+            GarnetUabiDetail det {};
+
+            const auto okRec = makeRecord(kGarnetUabiMagic, kGarnetUabiFormat, 0u,
+                                          kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor);
+            check("garnet_uabi_check accepts matching 32-byte G-ABI record",
+                  garnet_uabi_check(reinterpret_cast<const uint8_t *>(&okRec), sizeof(okRec),
+                                    kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor, &det) == GarnetUabiVerdict::kOk
+                  && det.ucAbi == kGarnetUabiExpectedUc
+                  && det.nativeMajor == kGarnetUabiNativeMajor
+                  && det.nativeMinMinor == kGarnetUabiNativeMinor);
+
+            const auto olderMinRec = makeRecord(kGarnetUabiMagic, kGarnetUabiFormat, 0u,
+                                                kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, 0u);
+            check("garnet_uabi_check accepts userspace requiring older minor <= kernelMinor",
+                  garnet_uabi_check(reinterpret_cast<const uint8_t *>(&olderMinRec), sizeof(olderMinRec),
+                                    kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor, &det) == GarnetUabiVerdict::kOk);
+
+            check("garnet_uabi_check returns kMissing for null+0",
+                  garnet_uabi_check(nullptr, 0u, kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kMissing);
+
+            check("garnet_uabi_check returns kBadFormat for wrong size",
+                  garnet_uabi_check(reinterpret_cast<const uint8_t *>(&okRec), 31u,
+                                    kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kBadFormat);
+
+            const auto badMagic = makeRecord(0xDEADBEEFu, kGarnetUabiFormat, 0u,
+                                             kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor);
+            const auto badFmt   = makeRecord(kGarnetUabiMagic, 2u, 0u,
+                                             kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor);
+            const auto badFlags = makeRecord(kGarnetUabiMagic, kGarnetUabiFormat, 1u,
+                                             kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor);
+            check("garnet_uabi_check returns kBadFormat for bad magic, fmt, or non-zero flags",
+                  garnet_uabi_check(reinterpret_cast<const uint8_t *>(&badMagic), sizeof(badMagic),
+                                    kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kBadFormat
+                  && garnet_uabi_check(reinterpret_cast<const uint8_t *>(&badFmt), sizeof(badFmt),
+                                       kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kBadFormat
+                  && garnet_uabi_check(reinterpret_cast<const uint8_t *>(&badFlags), sizeof(badFlags),
+                                       kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kBadFormat);
+
+            const auto badUc  = makeRecord(kGarnetUabiMagic, kGarnetUabiFormat, 0u,
+                                           kGarnetUabiExpectedUc + 1u, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor);
+            const auto badMaj = makeRecord(kGarnetUabiMagic, kGarnetUabiFormat, 0u,
+                                           kGarnetUabiExpectedUc, kGarnetUabiNativeMajor + 1u, kGarnetUabiNativeMinor);
+            const auto badMin = makeRecord(kGarnetUabiMagic, kGarnetUabiFormat, 0u,
+                                           kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor + 1u);
+            check("garnet_uabi_check returns kMismatch when ucAbi, nativeMajor, or nativeMinMinor mismatches",
+                  garnet_uabi_check(reinterpret_cast<const uint8_t *>(&badUc), sizeof(badUc),
+                                    kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor, &det) == GarnetUabiVerdict::kMismatch
+                  && det.ucAbi == kGarnetUabiExpectedUc + 1u
+                  && garnet_uabi_check(reinterpret_cast<const uint8_t *>(&badMaj), sizeof(badMaj),
+                                       kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kMismatch
+                  && garnet_uabi_check(reinterpret_cast<const uint8_t *>(&badMin), sizeof(badMin),
+                                       kGarnetUabiExpectedUc, kGarnetUabiNativeMajor, kGarnetUabiNativeMinor) == GarnetUabiVerdict::kMismatch);
         }
     }
 

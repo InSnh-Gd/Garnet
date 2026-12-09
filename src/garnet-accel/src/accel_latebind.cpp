@@ -19,6 +19,7 @@
 #include "accel_latebind.hpp"
 #include "accel_latebind_pure.h"
 #include "GarnetPciIds.h"
+#include "GarnetUserspaceABI.h"
 #include "garnetaccel_pure.h"
 #include "GarnetDisplayOps.h"
 #include "GarnetMetalOps.h"
@@ -42,7 +43,9 @@
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSMetaClass.h>
+#include <libkern/libkern.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSOrderedSet.h>
 #include <libkern/c++/OSSerialize.h>
@@ -231,6 +234,89 @@ bool set_accel_dict_str(OSDictionary *dict, const char *key, const char *val) {
     return ok;
 }
 
+bool read_exact_vnode(vnode_t vp, vfs_context_t ctx, off_t offset, void *buf, size_t len);
+
+garnet_uabi::GarnetUabiVerdict probe_userspace_abi(garnet_uabi::GarnetUabiDetail &detailOut, bool &gateBypassedOut) {
+    detailOut = garnet_uabi::GarnetUabiDetail {};
+    gateBypassedOut = false;
+
+    uint32_t gateArg = 1u;
+    if (PE_parse_boot_argn("garnet-uabi-gate", &gateArg, sizeof(gateArg)) && gateArg == 0u) {
+        gateBypassedOut = true;
+        return garnet_uabi::GarnetUabiVerdict::kOk;
+    }
+
+    vfs_context_t ctx = vfs_context_current();
+    if (!ctx) return garnet_uabi::GarnetUabiVerdict::kMissing;
+
+    vnode_t vp = nullptr;
+    if (vnode_open(garnet_uabi::kGarnetUabiPath, FREAD | O_NOFOLLOW, 0,
+                   VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0 || !vp) {
+        return garnet_uabi::GarnetUabiVerdict::kMissing;
+    }
+
+    bool attrsOk = false;
+    if (vnode_isreg(vp) != 0 && vnode_islnk(vp) == 0) {
+        struct vnode_attr va {};
+        VATTR_INIT(&va);
+        VATTR_WANTED(&va, va_uid);
+        VATTR_WANTED(&va, va_mode);
+        VATTR_WANTED(&va, va_data_size);
+        if (vnode_getattr(vp, &va, ctx) == 0 &&
+            VATTR_IS_SUPPORTED(&va, va_uid) &&
+            VATTR_IS_SUPPORTED(&va, va_mode) &&
+            VATTR_IS_SUPPORTED(&va, va_data_size) &&
+            va.va_uid == 0u &&
+            (va.va_mode & 0022u) == 0u &&
+            va.va_data_size == garnet_uabi::kGarnetUabiRecordBytes) {
+            attrsOk = true;
+        }
+    }
+
+    uint8_t raw[garnet_uabi::kGarnetUabiRecordBytes] {};
+    const bool readOk = attrsOk && read_exact_vnode(vp, ctx, 0, raw, sizeof(raw));
+    (void)vnode_close(vp, FREAD, ctx);
+    if (!readOk) {
+        return garnet_uabi::GarnetUabiVerdict::kBadFormat;
+    }
+
+    return garnet_uabi::garnet_uabi_check(raw, sizeof(raw),
+                                          garnet_uabi::kGarnetUabiExpectedUc,
+                                          garnet_uabi::kGarnetUabiNativeMajor,
+                                          garnet_uabi::kGarnetUabiNativeMinor,
+                                          &detailOut);
+}
+
+void publish_uabi_status_on_linked_pci(garnet_uabi::GarnetUabiVerdict verdict,
+                                       const garnet_uabi::GarnetUabiDetail &detail,
+                                       bool publishAccel) {
+    char abiStr[64] {};
+    if (verdict == garnet_uabi::GarnetUabiVerdict::kMismatch) {
+        snprintf(abiStr, sizeof(abiStr), "mismatch:%u.%u.%u",
+                 detail.ucAbi,
+                 static_cast<unsigned>(detail.nativeMajor),
+                 static_cast<unsigned>(detail.nativeMinMinor));
+    } else {
+        snprintf(abiStr, sizeof(abiStr), "%s", garnet_uabi::verdict_name(verdict));
+    }
+    const char *tierStr = publishAccel ? "full" : "display-only";
+
+    OSDictionary *match = IOService::serviceMatching("IOPCIDevice");
+    if (!match) return;
+    OSIterator *it = IOService::getMatchingServices(match);
+    match->release();
+    if (!it) return;
+    while (OSObject *obj = it->getNextObject()) {
+        IOService *svc = OSDynamicCast(IOService, obj);
+        if (!svc) continue;
+        if (svc->getProperty("Garnet,AccelLink") == kOSBooleanTrue) {
+            svc->setProperty("Garnet,UserspaceABI", abiStr);
+            svc->setProperty("Garnet,Tier", tierStr);
+        }
+    }
+    it->release();
+}
+
 void publish_deferred_accel_personalities() {
     if (__atomic_load_n(&gLate.stopping, __ATOMIC_ACQUIRE) != 0u ||
         !__atomic_load_n(&gLate.armed, __ATOMIC_ACQUIRE) ||
@@ -242,6 +328,17 @@ void publish_deferred_accel_personalities() {
                                      false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return;
     }
+
+    garnet_uabi::GarnetUabiDetail uabiDet {};
+    bool uabiBypassed = false;
+    const garnet_uabi::GarnetUabiVerdict uabiVerdict = probe_userspace_abi(uabiDet, uabiBypassed);
+    const bool publishAccel = (uabiVerdict == garnet_uabi::GarnetUabiVerdict::kOk);
+    publish_uabi_status_on_linked_pci(uabiVerdict, uabiDet, publishAccel);
+    IOLog("garnetaccel: userspace G-ABI gate=%s%s tier=%s\n",
+          garnet_uabi::verdict_name(uabiVerdict),
+          uabiBypassed ? " (garnet-uabi-gate=0)" : "",
+          publishAccel ? "full" : "display-only");
+
     auto buildFbPersonality = [](uint32_t dispIdx) -> OSDictionary * {
         OSDictionary *d = OSDictionary::withCapacity(6u);
         OSDictionary *pm = OSDictionary::withCapacity(1u);
@@ -260,14 +357,29 @@ void publish_deferred_accel_personalities() {
         return d;
     };
 
+    // Publish secondary GarnetFramebuffer personalities unconditionally once armed.
+    OSDictionary *fb1Dict = buildFbPersonality(1u);
+    OSDictionary *fb2Dict = buildFbPersonality(2u);
+    OSArray *fbArr = OSArray::withCapacity(2u);
+    if (fb1Dict && fb2Dict && fbArr &&
+        fbArr->setObject(fb1Dict) && fbArr->setObject(fb2Dict)) {
+        (void)gIOCatalogue->addDrivers(fbArr, /*doNubMatching=*/true);
+    }
+    if (fbArr) fbArr->release();
+    if (fb2Dict) fb2Dict->release();
+    if (fb1Dict) fb1Dict->release();
+
+    // Publish GarnetAccelerator only when the userspace G-ABI descriptor matches.
+    if (!publishAccel) {
+        return;
+    }
+
     OSDictionary *accDict = OSDictionary::withCapacity(9u);
     OSDictionary *propMatch = OSDictionary::withCapacity(2u);
     OSNumber *scoreNum = OSNumber::withNumber(1000ULL, 32u);
-    OSDictionary *fb1Dict = buildFbPersonality(1u);
-    OSDictionary *fb2Dict = buildFbPersonality(2u);
-    OSArray *arr = OSArray::withCapacity(3u);
-    const bool built =
-        accDict && propMatch && scoreNum && fb1Dict && fb2Dict && arr &&
+    OSArray *accArr = OSArray::withCapacity(1u);
+    const bool builtAcc =
+        accDict && propMatch && scoreNum && accArr &&
         propMatch->setObject("Garnet,AccelLink", kOSBooleanTrue) &&
         set_accel_dict_str(propMatch, "Garnet,BuildUUID", GARNET_BUILD_UUID_STR) &&
         set_accel_dict_str(accDict, "CFBundleIdentifier", "org.garnet.accel") &&
@@ -279,13 +391,9 @@ void publish_deferred_accel_personalities() {
         set_accel_dict_str(accDict, "IOProviderClass", "IOPCIDevice") &&
         set_accel_dict_str(accDict, "MetalPluginClassName", "GarnetDevice") &&
         set_accel_dict_str(accDict, "MetalPluginName", "GarnetMetal") &&
-        arr->setObject(accDict) &&
-        arr->setObject(fb1Dict) &&
-        arr->setObject(fb2Dict);
-    if (built) (void)gIOCatalogue->addDrivers(arr, /*doNubMatching=*/true);
-    if (arr) arr->release();
-    if (fb2Dict) fb2Dict->release();
-    if (fb1Dict) fb1Dict->release();
+        accArr->setObject(accDict);
+    if (builtAcc) (void)gIOCatalogue->addDrivers(accArr, /*doNubMatching=*/true);
+    if (accArr) accArr->release();
     if (scoreNum) scoreNum->release();
     if (propMatch) propMatch->release();
     if (accDict) accDict->release();

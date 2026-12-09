@@ -5,6 +5,16 @@
 //  synthesis, and planted-defect fail-closed negative controls.
 //
 #include "syskc_latebind_pure.h"
+#include "GarnetNativeABI.h"
+#include "GarnetUserClientABI.h"
+#include "GarnetUserspaceABI.h"
+
+static_assert(garnet_uabi::kGarnetUabiExpectedUc == RDNA4_UC_ABI_VERSION,
+              "GarnetUserspaceABI.h ucAbi constant must match GarnetUserClientABI.h");
+static_assert(garnet_uabi::kGarnetUabiNativeMajor == GARNET_NATIVE_ABI_VERSION,
+              "GarnetUserspaceABI.h nativeMajor constant must match GarnetNativeABI.h");
+static_assert(garnet_uabi::kGarnetUabiNativeMinor == GARNET_NATIVE_ABI_MINOR,
+              "GarnetUserspaceABI.h nativeMinor constant must match GarnetNativeABI.h");
 
 #include <stdint.h>
 #include <stdio.h>
