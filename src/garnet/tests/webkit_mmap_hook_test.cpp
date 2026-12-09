@@ -408,11 +408,38 @@ static void test_runtime_policy() {
                                     "/Library/GPUBundles/GarnetMetal.bundle/a\nb", true, 0u, 0755u, false));
 }
 
+static void test_deferred_root_mount_transitions() {
+    // BootKC early start before mountroot defers instead of failing permanently.
+    const HookStatus initialBootKC = classify_kernel_open_failure(/*isBootKCLateBind=*/true, /*isRetry=*/false);
+    check("BootKC initial open failure defers to kDeferredRootMount",
+          initialBootKC == HookStatus::kDeferredRootMount
+          && std::strcmp(status_name(initialBootKC), "deferred-root-mount") == 0);
+    check("should_retry_deferred triggers only for kDeferredRootMount",
+          should_retry_deferred(HookStatus::kDeferredRootMount)
+          && !should_retry_deferred(HookStatus::kNotEvaluated)
+          && !should_retry_deferred(HookStatus::kDisabledByBootArg)
+          && !should_retry_deferred(HookStatus::kKernelOpenFailed)
+          && !should_retry_deferred(HookStatus::kInstalled)
+          && !should_retry_deferred(HookStatus::kUninstalled));
+
+    // Retry after mountroot becomes terminal on failure (no retry loop).
+    const HookStatus retryFail = classify_kernel_open_failure(/*isBootKCLateBind=*/true, /*isRetry=*/true);
+    check("BootKC deferred retry open failure transitions to kKernelOpenFailed",
+          retryFail == HookStatus::kKernelOpenFailed
+          && !should_retry_deferred(retryFail));
+
+    // Non-BootKC (AuxKC) fails immediately without deferring.
+    const HookStatus auxFail = classify_kernel_open_failure(/*isBootKCLateBind=*/false, /*isRetry=*/false);
+    check("AuxKC open failure does not defer",
+          auxFail == HookStatus::kKernelOpenFailed);
+}
+
 int main() {
     test_boot_arg();
     test_macho_and_dual_anchor_slide();
     test_prologue_decoder_and_encoding();
     test_runtime_policy();
+    test_deferred_root_mount_transitions();
     std::printf("webkit_mmap_hook_test: %d passed, %d failed\n", gPassed, gFailed);
     return gFailed ? 1 : 0;
 }
