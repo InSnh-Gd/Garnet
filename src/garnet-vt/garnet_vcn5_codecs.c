@@ -427,7 +427,9 @@ static void fill_decode_header_and_common(uint8_t *msg_buf, uint32_t total_msg_b
     dec->decode_buffer_flags = frame_flags & ~GARNET_VCN5_DEC_FLAG_SESSION;
     dec->db_pitch = surf->db_y_pitch;
     dec->db_aligned_height = surf->db_aligned_height;
-    dec->db_swizzle_mode = RDECODE_SW_MODE_LINEAR;
+    /* VCN 5.0 Tier-2 DPB reference slots use GFX12 ADDR3_256B_2D tiling (ac_vcn_dec.c:2032,2070);
+     * decode target output remains linear so zero-copy host/SDMA writeback is untiled. */
+    dec->db_swizzle_mode = tier3 ? RDECODE_SW_MODE_LINEAR : RDECODE_VCN5_256B_D;
     dec->db_array_mode = RDECODE_ARRAY_MODE_ADDRLIB_SEL_GFX11;
     dec->dt_pitch = surf->dt_y_pitch;
     dec->dt_uv_pitch = surf->dt_uv_pitch;
@@ -1186,15 +1188,12 @@ bool garnet_vcn5_build_av1_dec_payload_from_plan(const struct garnet_vt_av1_nati
 
     if (av1_tier3) {
         /* Emit RDECODE_IB_PARAM_DYNAMIC_REFLIST_BUFFER (0xC) matching garnet_vcn_ring.cpp:890-921.
-         * When target_va == curr_dpb_va (RADV UNIFIED_DT retainsTarget), omit currentSlot from reflist;
-         * when target_va is a separate output surface and refresh_frame_flags != 0, include currentSlot. */
+         * Under UNIFIED_DT, any reference-refreshing frame MUST decode directly into curr_dpb_va
+         * and omit setupSlot from the dynamic reflist (firmware never dual-writes a separate DPB slot). */
         if ((target_va & 255ull) != 0ull) return false;
-        const bool include_curr = (target_va != curr_dpb_va) && (ref_frame_update != 0u);
+        if (ref_frame_update != 0u && target_va != curr_dpb_va) return false;
         uint32_t t3_slots[9];
         uint32_t t3_count = 0u;
-        if (include_curr) {
-            t3_slots[t3_count++] = plan->setupSlot;
-        }
         for (uint32_t s = 0; s < 9u; ++s) {
             if ((plan->liveSlotMask & (1u << s)) && s != plan->setupSlot) {
                 t3_slots[t3_count++] = s;

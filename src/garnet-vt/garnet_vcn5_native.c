@@ -641,7 +641,7 @@ uint32_t garnet_vcn5_build_decode_frame_ib(uint32_t *ib_words, uint32_t max_word
     }
 
     uint32_t *dec = msg_words + decode_off / 4u;
-    const uint32_t aligned_h = align_up_u32(desc->height, 16u);
+    const uint32_t aligned_h = align_up_u32(desc->height, 64u);
     dec[0] = stream;
     dec[1] = is_av1_t3 ? RDECODE_FLAGS_UNIFIED_DT_MASK : RDECODE_FLAGS_USE_DYNAMIC_DPB_MASK;
     dec[2] = desc->width;
@@ -654,9 +654,11 @@ uint32_t garnet_vcn5_build_decode_frame_ib(uint32_t *ib_words, uint32_t max_word
     dec[17] = frame_flags & ~GARNET_VCN5_DEC_FLAG_SESSION;
     dec[18] = desc->y_pitch;
     dec[19] = aligned_h;
+    dec[21] = is_av1_t3 ? RDECODE_SW_MODE_LINEAR : RDECODE_VCN5_256B_D;
     dec[22] = 3u;
     dec[25] = desc->y_pitch;
     dec[26] = desc->uv_pitch;
+    dec[28] = RDECODE_SW_MODE_LINEAR;
     dec[29] = 3u;
     dec[36] = desc->chroma_offset;
     dec[40] = 1u;
@@ -1383,11 +1385,15 @@ enum garnet_vcn5_status garnet_vcn5_bo_import_host(struct garnet_vcn5_client *cl
         return GARNET_VCN5_ERR_INVALID_ARG;
     memset(out_bo, 0, sizeof(*out_bo));
 
-    /* Strictly match kernel native_hostimport_pure.h page-alignment & size ceiling. */
-    if (((host_va | size) & (GARNET_VCN5_PAGE_ALIGN - 1ull)) != 0ull ||
-        size > (uint64_t)RDNA4N_IMPORT_MAX_BO) {
+    /* Strictly match kernel native_hostimport_pure.h page-alignment & size ceiling;
+     * round non-page-multiple IOSurface alloc sizes (e.g. 4K NV12 0xBDD800 -> 0xBDE000) up to 4 KiB. */
+    const uint64_t aligned_size = garnet_vt_import_size(size, GARNET_VCN5_PAGE_ALIGN);
+    if ((host_va & (GARNET_VCN5_PAGE_ALIGN - 1ull)) != 0ull ||
+        aligned_size == 0ull || aligned_size > (uint64_t)RDNA4N_IMPORT_MAX_BO ||
+        host_va > UINT64_MAX - aligned_size) {
         return GARNET_VCN5_ERR_INVALID_ARG;
     }
+    size = aligned_size;
 
     pthread_mutex_lock(&client->lock);
     if (client->poisoned) {
@@ -1718,6 +1724,9 @@ struct garnet_vcn5_session_slot {
     bool is_encode;
     bool is_idr;
     bool prepend_param_sets;
+    bool show_output;
+    int8_t readback_slot;       /* >= 0 when VCN decoded into dpb_slot_bos[] or av1_linear_slot_bos[] */
+    bool readback_from_dpb;     /* true -> dpb_slot_bos[readback_slot]; false -> av1_linear_slot_bos[] */
     enum garnet_vcn5_zc_mode zc_mode;
     uint64_t fence;
     uint64_t job_id;
@@ -1795,6 +1804,8 @@ struct garnet_vcn5_session {
     struct garnet_vcn5_bo session_ib_bo;
     struct garnet_vcn5_bo session_msg_bo;
     struct garnet_vcn5_bo dpb_slot_bos[17];
+    struct garnet_vcn5_bo av1_linear_slot_bos[9]; /* Tier-2 linear DT shadows for AV1 show_existing_frame */
+    bool av1_slot_linear_in_dpb[9];               /* true when slot linear pixels live in dpb_slot_bos[] (Tier-3) */
     struct garnet_vcn5_bo enc_recon_bos[2];
     struct garnet_vcn5_session_slot slots[GARNET_VCN5_MAX_OWNER_INFLIGHT];
     struct garnet_vcn5_retired_entry retired[GARNET_VCN5_RETIRED_CACHE_LEN];
@@ -1869,6 +1880,9 @@ static void clear_slot_job_state(struct garnet_vcn5_session_slot *s) {
     s->is_encode = false;
     s->is_idr = false;
     s->prepend_param_sets = false;
+    s->show_output = false;
+    s->readback_slot = -1;
+    s->readback_from_dpb = false;
     s->zc_mode = GARNET_VCN5_ZC_NONE;
     s->fence = 0ull;
     s->job_id = 0ull;
@@ -2027,6 +2041,28 @@ static bool client_supports_sdma_copy(const struct garnet_vcn5_client *c) {
            (c->info.flags & RDNA4N_CAP_ASYNC_SDMA) != 0u;
 }
 
+static enum garnet_vcn5_status ensure_av1_linear_slot_bo_locked(struct garnet_vcn5_session *session,
+                                                                uint32_t slot) {
+    if (!session || slot >= 9u) return GARNET_VCN5_ERR_INVALID_ARG;
+    const uint64_t slot_sz = align_up_u64(session->dpb_slot_bytes, GARNET_VCN5_PAGE_ALIGN);
+    struct garnet_vcn5_bo *bo = &session->av1_linear_slot_bos[slot];
+    if (bo->active && bo->size >= slot_sz) return GARNET_VCN5_OK;
+    if (bo->active) garnet_vcn5_bo_free(session->client, bo);
+    /* Place Tier-2 linear shadow in VRAM when SDMA readback is available (zero GTT pressure);
+     * fall back to CPU-mapped GTT only on transports without SDMA. */
+    if (client_supports_sdma_copy(session->client)) {
+        return alloc_vcn_gpu_bo(session->client, slot_sz, GARNET_VCN5_PAGE_ALIGN, bo);
+    }
+    enum garnet_vcn5_status st = garnet_vcn5_bo_alloc(
+        session->client, slot_sz, GARNET_VCN5_PAGE_ALIGN,
+        RDNA4N_GEM_DOMAIN_GTT, RDNA4N_GEM_CPU_ACCESS_REQUIRED,
+        RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE, bo);
+    if (st == GARNET_VCN5_OK && bo->cpu_ptr) {
+        memset(bo->cpu_ptr, 0, (size_t)slot_sz);
+    }
+    return st;
+}
+
 /* Submit and wait for a GPU-side SDMA linear copy into imported_target_bo (caller holds session->lock).
  * Returns GARNET_VCN5_OK on success, GARNET_VCN5_ERR_TIMEOUT / GARNET_VCN5_ERR_WAIT if GPU may still
  * be reading/writing (caller MUST quarantine), or GARNET_VCN5_ERR_SUBMIT / ERR_BO_ALLOC if safe to fall back. */
@@ -2129,6 +2165,75 @@ static bool copy_decode_output_cpu(const uint8_t *src,
     return true;
 }
 
+/* Copy linear Y+UV pixels from a GPU slot BO (VRAM or GTT) into CPU output_buf / copy_output_cb:
+ * uses direct CPU pointer when mapped, or stages through CPU-mapped s->target_bo via SDMA v7. */
+static enum garnet_vcn5_status copy_gpu_linear_slot_to_cpu_locked(
+    struct garnet_vcn5_session *session,
+    struct garnet_vcn5_session_slot *s,
+    const struct garnet_vcn5_bo *src_bo,
+    uint32_t width, uint32_t height,
+    uint32_t src_y_pitch, uint32_t src_uv_pitch,
+    uint32_t src_chroma_off, uint32_t bit_depth,
+    void *output_buf, uint32_t dst_y_pitch, uint32_t dst_uv_pitch, size_t dst_chroma_off,
+    garnet_vcn5_copy_output_fn copy_cb, void *copy_ctx, uint64_t timeout_ns) {
+    if (!session || !s || !src_bo || !src_bo->active) return GARNET_VCN5_ERR_UNSUPPORTED_PROFILE;
+    if (output_buf == NULL && copy_cb == NULL) return GARNET_VCN5_OK;
+
+    if (src_bo->cpu_ptr != NULL) {
+        if (copy_decode_output_cpu((const uint8_t *)src_bo->cpu_ptr,
+                                   width, height, src_y_pitch, src_uv_pitch,
+                                   src_chroma_off, bit_depth,
+                                   output_buf, dst_y_pitch, dst_uv_pitch, dst_chroma_off,
+                                   copy_cb, copy_ctx)) {
+            session->total_cpu_copy_fallbacks++;
+            return GARNET_VCN5_OK;
+        }
+        return GARNET_VCN5_ERR_WAIT;
+    }
+
+    if (!client_supports_sdma_copy(session->client)) {
+        return GARNET_VCN5_ERR_UNSUPPORTED_PROFILE;
+    }
+
+    const uint64_t tgt_alloc = align_up_u64(session->dpb_slot_bytes, GARNET_VCN5_PAGE_ALIGN);
+    enum garnet_vcn5_status st = ensure_pooled_bo(
+        session->client, &s->target_bo, tgt_alloc, GARNET_VCN5_PAGE_ALIGN);
+    if (st != GARNET_VCN5_OK || !s->target_bo.cpu_ptr) {
+        return (st != GARNET_VCN5_OK) ? st : GARNET_VCN5_ERR_BO_ALLOC;
+    }
+
+    const uint32_t sample_bytes = (bit_depth >= 10u) ? 2u : 1u;
+    const uint32_t src_y_stride = src_y_pitch * sample_bytes;
+    const uint32_t src_uv_stride = src_uv_pitch * 2u * sample_bytes;
+    st = session_exec_sdma_copy_locked(
+        session, s,
+        src_bo->gpu_va, src_y_stride, src_uv_stride, src_chroma_off,
+        s->target_bo.gpu_va, src_y_stride, src_uv_stride, src_chroma_off,
+        width, height, sample_bytes, timeout_ns);
+    if (st == GARNET_VCN5_ERR_TIMEOUT || st == GARNET_VCN5_ERR_WAIT) {
+        session->poisoned = true;
+        session->wedged = true;
+        session->fallback_reason = (st == GARNET_VCN5_ERR_TIMEOUT)
+                                       ? GARNET_VCN5_FALLBACK_TIMEOUT
+                                       : GARNET_VCN5_FALLBACK_WAIT_ERROR;
+        garnet_vcn5_bo_quarantine(session->client, &s->sdma_ib_bo);
+        return st;
+    }
+    if (st != GARNET_VCN5_OK) {
+        return st;
+    }
+
+    if (copy_decode_output_cpu((const uint8_t *)s->target_bo.cpu_ptr,
+                               width, height, src_y_pitch, src_uv_pitch,
+                               src_chroma_off, bit_depth,
+                               output_buf, dst_y_pitch, dst_uv_pitch, dst_chroma_off,
+                               copy_cb, copy_ctx)) {
+        session->total_cpu_copy_fallbacks++;
+        return GARNET_VCN5_OK;
+    }
+    return GARNET_VCN5_ERR_WAIT;
+}
+
 /* Complete a slot whose GPU fence has signaled (caller holds session->lock). */
 static enum garnet_vcn5_status finalize_slot_locked(struct garnet_vcn5_session *session,
                                                     struct garnet_vcn5_session_slot *s,
@@ -2138,7 +2243,9 @@ static enum garnet_vcn5_status finalize_slot_locked(struct garnet_vcn5_session *
     bool quarantine_import = false;
 
     if (!s->is_encode) {
-        if (s->zc_mode == GARNET_VCN5_ZC_DIRECT) {
+        if (!s->show_output) {
+            /* Hidden AV1 reference frame: DPB / linear shadow already populated by VCN. */
+        } else if (s->zc_mode == GARNET_VCN5_ZC_DIRECT) {
             /* VCN wrote decoded Y+UV planes directly into host-imported IOSurface BO — zero CPU copy! */
             session->total_zero_copy_direct++;
         } else if (s->zc_mode == GARNET_VCN5_ZC_SDMA) {
@@ -2163,25 +2270,45 @@ static enum garnet_vcn5_status finalize_slot_locked(struct garnet_vcn5_session *
                                                : GARNET_VCN5_FALLBACK_WAIT_ERROR;
                 garnet_vcn5_bo_quarantine(session->client, &s->sdma_ib_bo);
                 final_st = sdma_st;
-            } else if (s->target_bo.cpu_ptr != NULL && (s->output_buf != NULL || s->copy_output_cb != NULL)) {
-                /* Fail-closed CPU row-copy fallback when SDMA submit was refused before GPU execution. */
-                if (copy_decode_output_cpu((const uint8_t *)s->target_bo.cpu_ptr,
-                                           s->out_width, s->out_height,
-                                           s->out_y_pitch, s->out_uv_pitch,
-                                           s->out_chroma_offset, s->out_bit_depth,
-                                           s->output_buf, s->dst_y_pitch,
-                                           s->dst_uv_pitch, s->dst_chroma_offset,
-                                           s->copy_output_cb, s->copy_output_ctx)) {
-                    session->total_cpu_copy_fallbacks++;
-                } else {
-                    final_st = GARNET_VCN5_ERR_WAIT;
-                }
             } else {
-                final_st = sdma_st;
+                const uint8_t *cpu_src = NULL;
+                if (s->readback_slot < 0) {
+                    cpu_src = (const uint8_t *)s->target_bo.cpu_ptr;
+                } else if ((uint32_t)s->readback_slot < session->dpb_slot_count) {
+                    const struct garnet_vcn5_bo *rb = s->readback_from_dpb
+                        ? &session->dpb_slot_bos[s->readback_slot]
+                        : &session->av1_linear_slot_bos[s->readback_slot];
+                    cpu_src = (const uint8_t *)rb->cpu_ptr;
+                }
+                if (cpu_src != NULL && (s->output_buf != NULL || s->copy_output_cb != NULL)) {
+                    /* Fail-closed CPU row-copy fallback when SDMA submit was refused before GPU execution. */
+                    if (copy_decode_output_cpu(cpu_src,
+                                               s->out_width, s->out_height,
+                                               s->out_y_pitch, s->out_uv_pitch,
+                                               s->out_chroma_offset, s->out_bit_depth,
+                                               s->output_buf, s->dst_y_pitch,
+                                               s->dst_uv_pitch, s->dst_chroma_offset,
+                                               s->copy_output_cb, s->copy_output_ctx)) {
+                        session->total_cpu_copy_fallbacks++;
+                    } else {
+                        final_st = GARNET_VCN5_ERR_WAIT;
+                    }
+                } else {
+                    final_st = sdma_st;
+                }
             }
         } else {
-            if (s->target_bo.cpu_ptr != NULL) {
-                if (s->output_buf != NULL || s->copy_output_cb != NULL) {
+            if (s->output_buf != NULL || s->copy_output_cb != NULL) {
+                if (s->readback_slot >= 0 && (uint32_t)s->readback_slot < session->dpb_slot_count) {
+                    const struct garnet_vcn5_bo *rb = s->readback_from_dpb
+                        ? &session->dpb_slot_bos[s->readback_slot]
+                        : &session->av1_linear_slot_bos[s->readback_slot];
+                    final_st = copy_gpu_linear_slot_to_cpu_locked(
+                        session, s, rb, s->out_width, s->out_height,
+                        s->out_y_pitch, s->out_uv_pitch, s->out_chroma_offset, s->out_bit_depth,
+                        s->output_buf, s->dst_y_pitch, s->dst_uv_pitch, s->dst_chroma_offset,
+                        s->copy_output_cb, s->copy_output_ctx, s->job_timeout_ns);
+                } else if (s->target_bo.cpu_ptr != NULL) {
                     if (copy_decode_output_cpu((const uint8_t *)s->target_bo.cpu_ptr,
                                                s->out_width, s->out_height,
                                                s->out_y_pitch, s->out_uv_pitch,
@@ -2193,9 +2320,9 @@ static enum garnet_vcn5_status finalize_slot_locked(struct garnet_vcn5_session *
                     } else {
                         final_st = GARNET_VCN5_ERR_WAIT;
                     }
+                } else {
+                    final_st = GARNET_VCN5_ERR_WAIT;
                 }
-            } else if (s->output_buf || s->copy_output_cb) {
-                final_st = GARNET_VCN5_ERR_WAIT;
             }
         }
 
@@ -2380,6 +2507,8 @@ enum garnet_vcn5_status garnet_vcn5_session_open(const struct garnet_vcn5_profil
     s->session_handle = vcn5_next_session_handle();
     s->task_counter = 1u;
     s->next_fence = 1ull;
+    for (uint32_t i = 0u; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i)
+        s->slots[i].readback_slot = -1;
 
     uint64_t ctx_total = GARNET_VCN5_SESSION_CTX_BYTES;
     if (profile->direction == GARNET_VCN5_DIR_DECODE) {
@@ -2409,11 +2538,12 @@ enum garnet_vcn5_status garnet_vcn5_session_open(const struct garnet_vcn5_profil
                                   &s->session_msg_bo);
     }
     if (st == GARNET_VCN5_OK && profile->direction == GARNET_VCN5_DIR_DECODE) {
-        /* Allocate full multi-slot DPB BO pool so H.264/HEVC (17 slots) & AV1 (9 slots) have distinct VAs. */
+        /* Allocate full multi-slot DPB BO pool (H.264/HEVC: 17 slots, AV1: 9 slots) aligned to
+         * VCN 5.0 64-row height (ac_vcn_dec.c:2318-2319) and GFX12 ADDR3_256B_2D tile pitch/size. */
         const uint32_t sample_bytes = (profile->bit_depth >= 10u) ? 2u : 1u;
         const uint32_t y_pitch = align_up_u32(profile->width, 256u);
         const uint32_t uv_pitch = y_pitch / 2u;
-        const uint32_t aligned_h = align_up_u32(profile->height, 16u);
+        const uint32_t aligned_h = align_up_u32(profile->height, 64u);
         const uint64_t luma_b = align_up_u64((uint64_t)y_pitch * aligned_h * sample_bytes, 256ull);
         const uint64_t chroma_b = align_up_u64((uint64_t)uv_pitch * 2ull * (aligned_h / 2u) * sample_bytes, 256ull);
         const uint64_t slot_sz = align_up_u64(luma_b + chroma_b, GARNET_VCN5_PAGE_ALIGN);
@@ -2548,6 +2678,8 @@ void garnet_vcn5_session_close(struct garnet_vcn5_session *session) {
         quarantine_all ? garnet_vcn5_bo_quarantine : garnet_vcn5_bo_free;
     for (uint32_t i = 0; i < 17u; ++i)
         bo_cleanup(session->client, &session->dpb_slot_bos[i]);
+    for (uint32_t i = 0; i < 9u; ++i)
+        bo_cleanup(session->client, &session->av1_linear_slot_bos[i]);
     for (uint32_t i = 0; i < 2u; ++i)
         bo_cleanup(session->client, &session->enc_recon_bos[i]);
     bo_cleanup(session->client, &session->session_msg_bo);
@@ -2693,6 +2825,9 @@ static enum garnet_vcn5_status session_resize_decode(struct garnet_vcn5_session 
 
     for (uint32_t i = 0; i < 17u; ++i)
         garnet_vcn5_bo_free(session->client, &session->dpb_slot_bos[i]);
+    for (uint32_t i = 0; i < 9u; ++i)
+        garnet_vcn5_bo_free(session->client, &session->av1_linear_slot_bos[i]);
+    memset(session->av1_slot_linear_in_dpb, 0, sizeof(session->av1_slot_linear_in_dpb));
     garnet_vcn5_bo_free(session->client, &session->session_ctx_bo);
 
     session->profile = next_prof;
@@ -2710,7 +2845,7 @@ static enum garnet_vcn5_status session_resize_decode(struct garnet_vcn5_session 
         const uint32_t sample_bytes = (next_prof.bit_depth >= 10u) ? 2u : 1u;
         const uint32_t y_pitch = align_up_u32(new_w, 256u);
         const uint32_t uv_pitch = y_pitch / 2u;
-        const uint32_t aligned_h = align_up_u32(new_h, 16u);
+        const uint32_t aligned_h = align_up_u32(new_h, 64u);
         const uint64_t luma_b = align_up_u64((uint64_t)y_pitch * aligned_h * sample_bytes, 256ull);
         const uint64_t chroma_b = align_up_u64((uint64_t)uv_pitch * 2ull * (aligned_h / 2u) * sample_bytes, 256ull);
         const uint64_t slot_sz = align_up_u64(luma_b + chroma_b, GARNET_VCN5_PAGE_ALIGN);
@@ -2958,13 +3093,27 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
         }
     }
 
-    /* AV1 show_existing_frame / multi-frame TU requires prior queued frames to finish updating DPB slots. */
-    if (session->profile.codec == GARNET_VCN5_CODEC_AV1 &&
-        (av1_plan_count > 1u || av1_plans[av1_plan_count - 1u].showExisting)) {
-        enum garnet_vcn5_status fst = garnet_vcn5_session_flush(session, job->timeout_ns);
-        if (fst != GARNET_VCN5_OK) {
-            if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
-            return fst;
+    /* AV1 show_existing_frame / multi-frame TU (or overwriting a slot with pending readback)
+     * requires prior queued frames to finish updating/reading DPB & linear shadow slots. */
+    if (session->profile.codec == GARNET_VCN5_CODEC_AV1) {
+        bool need_flush = (av1_plan_count > 1u || av1_plans[av1_plan_count - 1u].showExisting);
+        if (!need_flush && av1_plans[av1_plan_count - 1u].standard.refresh_frame_flags != 0u) {
+            const int8_t target_slot = (int8_t)av1_plans[av1_plan_count - 1u].setupSlot;
+            pthread_mutex_lock(&session->lock);
+            for (uint32_t i = 0u; i < GARNET_VCN5_MAX_OWNER_INFLIGHT; ++i) {
+                if (session->slots[i].in_use && session->slots[i].readback_slot == target_slot) {
+                    need_flush = true;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&session->lock);
+        }
+        if (need_flush) {
+            enum garnet_vcn5_status fst = garnet_vcn5_session_flush(session, job->timeout_ns);
+            if (fst != GARNET_VCN5_OK) {
+                if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
+                return fst;
+            }
         }
     }
 
@@ -3008,7 +3157,8 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
         .dt_target_bytes = dpb_target_bytes,
     };
 
-    /* Attempt zero-CPU host-page import of the destination surface (page-aligned, fail-closed fallback). */
+    /* Attempt zero-CPU host-page import of the destination surface (4 KiB size-rounded like
+     * garnet_vt_import.c so 4K NV12 0xBDD800 rounds cleanly to 0xBDE000; fail-closed fallback). */
     struct garnet_vcn5_bo imported_bo;
     memset(&imported_bo, 0, sizeof(imported_bo));
     size_t imported_plane0_off = 0u;
@@ -3018,10 +3168,12 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
         const size_t zc_bytes = has_host_zc_desc ? job->zero_copy_host_bytes : job->output_buf_bytes;
         const size_t zc_p0 = has_host_zc_desc ? job->zero_copy_plane0_offset : 0u;
         const uintptr_t host_va = (uintptr_t)zc_base;
+        const uint64_t import_bytes = garnet_vt_import_size((uint64_t)zc_bytes, GARNET_VCN5_PAGE_ALIGN);
         if (zc_base != NULL && zc_bytes > 0u && zc_p0 <= zc_bytes &&
-            ((host_va | (uintptr_t)zc_bytes) & (GARNET_VCN5_PAGE_ALIGN - 1ull)) == 0ull &&
-            zc_bytes <= (size_t)RDNA4N_IMPORT_MAX_BO) {
-            if (garnet_vcn5_bo_import_host(session->client, (uint64_t)host_va, (uint64_t)zc_bytes,
+            (host_va & (GARNET_VCN5_PAGE_ALIGN - 1ull)) == 0ull &&
+            import_bytes > 0ull && import_bytes <= (uint64_t)RDNA4N_IMPORT_MAX_BO &&
+            host_va <= UINTPTR_MAX - import_bytes) {
+            if (garnet_vcn5_bo_import_host(session->client, (uint64_t)host_va, import_bytes,
                                            RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_WRITEABLE,
                                            &imported_bo) == GARNET_VCN5_OK) {
                 imported_plane0_off = zc_p0;
@@ -3030,7 +3182,7 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
         }
     }
 
-    /* Handle AV1 standalone or trailing show_existing_frame (output directly from DPB slot!). */
+    /* Handle AV1 standalone or trailing show_existing_frame (output directly from linear slot!). */
     if (session->profile.codec == GARNET_VCN5_CODEC_AV1 &&
         av1_plans[av1_plan_count - 1u].showExisting) {
         /* If hidden frames precede show_existing_frame in the same TU, decode them first. */
@@ -3067,10 +3219,21 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
             for (uint32_t k = 0u; k + 1u < av1_plan_count; ++k) {
                 if (av1_plans[k].showExisting) continue;
                 uint32_t hid_ib_dw = 0u;
-                const uint64_t hid_tgt_va =
-                    (use_t3 && av1_plans[k].standard.refresh_frame_flags != 0u)
-                        ? dpb_vas[av1_plans[k].setupSlot]
-                        : s->target_bo.gpu_va;
+                const bool hid_refreshes = (av1_plans[k].standard.refresh_frame_flags != 0u);
+                if (hid_refreshes && !use_t3) {
+                    hst = ensure_av1_linear_slot_bo_locked(session, av1_plans[k].setupSlot);
+                    if (hst != GARNET_VCN5_OK) {
+                        garnet_vcn5_bo_free(session->client, &imported_bo);
+                        s->reserved = false;
+                        pthread_mutex_unlock(&session->lock);
+                        if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
+                        return hst;
+                    }
+                }
+                const uint64_t hid_tgt_va = hid_refreshes
+                    ? (use_t3 ? dpb_vas[av1_plans[k].setupSlot]
+                              : session->av1_linear_slot_bos[av1_plans[k].setupSlot].gpu_va)
+                    : s->target_bo.gpu_va;
                 if (!garnet_vcn5_build_av1_dec_payload_from_plan(
                         &av1_plans[k], job->bitstream_bytes, session->session_handle,
                         session->profile.bit_depth, use_t3, &staging_surf,
@@ -3107,6 +3270,9 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
                     if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
                     return hst;
                 }
+                if (hid_refreshes && av1_plans[k].setupSlot < 9u) {
+                    session->av1_slot_linear_in_dpb[av1_plans[k].setupSlot] = use_t3;
+                }
             }
         }
 
@@ -3117,14 +3283,20 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
         const bool wants_output = (job->output_buf != NULL || job->copy_output_cb != NULL || has_host_zc_desc);
 
         if (wants_output) {
-            if (src_slot >= session->dpb_slot_count || !session->dpb_slot_bos[src_slot].active) {
+            const struct garnet_vcn5_bo *src_bo =
+                (src_slot < session->dpb_slot_count && src_slot < 9u)
+                    ? (session->av1_slot_linear_in_dpb[src_slot]
+                           ? &session->dpb_slot_bos[src_slot]
+                           : &session->av1_linear_slot_bos[src_slot])
+                    : NULL;
+            if (!src_bo || !src_bo->active) {
                 show_st = GARNET_VCN5_ERR_UNSUPPORTED_PROFILE;
             } else if (imported_bo.active && client_supports_sdma_copy(session->client)) {
                 const uint32_t src_y_stride = dpb_y_pitch * sample_bytes;
                 const uint32_t src_uv_stride = dpb_uv_pitch * 2u * sample_bytes;
                 show_st = session_exec_sdma_copy_locked(
                     session, s,
-                    session->dpb_slot_bos[src_slot].gpu_va, src_y_stride, src_uv_stride, dpb_chroma_off,
+                    src_bo->gpu_va, src_y_stride, src_uv_stride, dpb_chroma_off,
                     imported_bo.gpu_va + imported_plane0_off, output.pitch[0], output.pitch[1],
                     (size_t)output.offset[1], w, h, sample_bytes, job->timeout_ns);
                 if (show_st == GARNET_VCN5_OK) {
@@ -3134,8 +3306,9 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
                     session->poisoned = true;
                     session->wedged = true;
                     garnet_vcn5_bo_quarantine(session->client, &s->sdma_ib_bo);
-                } else if (session->dpb_slot_bos[src_slot].cpu_ptr != NULL &&
-                           copy_decode_output_cpu((const uint8_t *)session->dpb_slot_bos[src_slot].cpu_ptr,
+                } else if (src_bo->cpu_ptr != NULL &&
+                           (job->output_buf != NULL || job->copy_output_cb != NULL) &&
+                           copy_decode_output_cpu((const uint8_t *)src_bo->cpu_ptr,
                                                   w, h, dpb_y_pitch, dpb_uv_pitch, dpb_chroma_off,
                                                   session->profile.bit_depth,
                                                   job->output_buf, output.pitch[0], output.pitch[1],
@@ -3144,17 +3317,13 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
                     session->total_cpu_copy_fallbacks++;
                     show_st = GARNET_VCN5_OK;
                 }
-            } else if (session->dpb_slot_bos[src_slot].cpu_ptr != NULL) {
-                if (copy_decode_output_cpu((const uint8_t *)session->dpb_slot_bos[src_slot].cpu_ptr,
-                                           w, h, dpb_y_pitch, dpb_uv_pitch, dpb_chroma_off,
-                                           session->profile.bit_depth,
-                                           job->output_buf, output.pitch[0], output.pitch[1],
-                                           (size_t)output.offset[1],
-                                           job->copy_output_cb, job->copy_output_ctx)) {
-                    session->total_cpu_copy_fallbacks++;
-                } else {
-                    show_st = GARNET_VCN5_ERR_WAIT;
-                }
+            } else if (job->output_buf != NULL || job->copy_output_cb != NULL) {
+                /* Staged linear readback: copies directly if CPU-mapped, or via SDMA -> target_bo -> CPU
+                 * when src_bo is in VRAM (cpu_ptr == NULL, e.g. GARNET_VCN_ZERO_COPY=0 or import fail). */
+                show_st = copy_gpu_linear_slot_to_cpu_locked(
+                    session, s, src_bo, w, h, dpb_y_pitch, dpb_uv_pitch, dpb_chroma_off,
+                    session->profile.bit_depth, job->output_buf, output.pitch[0], output.pitch[1],
+                    (size_t)output.offset[1], job->copy_output_cb, job->copy_output_ctx, job->timeout_ns);
             } else {
                 show_st = GARNET_VCN5_ERR_UNSUPPORTED_PROFILE;
             }
@@ -3223,6 +3392,9 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
     uint32_t ib_dw = 0u;
     bool built = false;
     uint64_t sdma_src_va = 0ull;
+    bool show_output = true;
+    int8_t readback_slot = -1;
+    bool readback_from_dpb = false;
     struct garnet_vt_h264_dpb next_h264_dpb;
     struct garnet_vt_h265_dpb next_h265_dpb;
     struct garnet_vt_av1_dpb next_av1_dpb;
@@ -3362,10 +3534,21 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
             for (uint32_t k = 0u; k + 1u < av1_plan_count; ++k) {
                 if (av1_plans[k].showExisting) continue;
                 uint32_t hid_dw = 0u;
-                const uint64_t hid_tgt_va =
-                    (use_av1_tier3 && av1_plans[k].standard.refresh_frame_flags != 0u)
-                        ? dpb_vas[av1_plans[k].setupSlot]
-                        : s->target_bo.gpu_va;
+                const bool hid_refreshes = (av1_plans[k].standard.refresh_frame_flags != 0u);
+                if (hid_refreshes && !use_av1_tier3) {
+                    st = ensure_av1_linear_slot_bo_locked(session, av1_plans[k].setupSlot);
+                    if (st != GARNET_VCN5_OK) {
+                        garnet_vcn5_bo_free(session->client, &imported_bo);
+                        s->reserved = false;
+                        pthread_mutex_unlock(&session->lock);
+                        if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
+                        return st;
+                    }
+                }
+                const uint64_t hid_tgt_va = hid_refreshes
+                    ? (use_av1_tier3 ? dpb_vas[av1_plans[k].setupSlot]
+                                     : session->av1_linear_slot_bos[av1_plans[k].setupSlot].gpu_va)
+                    : s->target_bo.gpu_va;
                 if (!garnet_vcn5_build_av1_dec_payload_from_plan(
                         &av1_plans[k], job->bitstream_bytes, session->session_handle,
                         session->profile.bit_depth, use_av1_tier3, &staging_surf,
@@ -3402,44 +3585,30 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
                     if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
                     return st;
                 }
+                if (hid_refreshes && av1_plans[k].setupSlot < 9u) {
+                    session->av1_slot_linear_in_dpb[av1_plans[k].setupSlot] = use_av1_tier3;
+                }
             }
         }
 
         const struct garnet_vt_av1_native_plan *final_plan = &av1_plans[av1_plan_count - 1u];
         next_av1_dpb = final_plan->nextDpb;
+        const bool av1_refreshes = (final_plan->standard.refresh_frame_flags != 0u);
+        show_output = final_plan->showFrame;
 
-        if (zc_mode == GARNET_VCN5_ZC_DIRECT) {
-            const uint64_t imp_va = imported_bo.gpu_va + imported_plane0_off;
-            built = garnet_vcn5_build_av1_dec_payload_from_plan(
-                final_plan, job->bitstream_bytes, session->session_handle,
-                session->profile.bit_depth, use_av1_tier3, &direct_surf,
-                s->msg_bo.gpu_va, imp_va,
-                session->session_ctx_bo.gpu_va, s->bs_bo.gpu_va,
-                session->session_ctx_bo.gpu_va + GARNET_VCN5_SESSION_CTX_BYTES,
-                session->codec_ctx_bytes, s->table_bo.gpu_va, dpb_vas,
-                (uint32_t *)s->ib_bo.cpu_ptr, (uint32_t)(s->ib_bo.size / 4ull), &ib_dw,
-                (uint8_t *)s->msg_bo.cpu_ptr, (size_t)s->msg_bo.size,
-                (uint8_t *)s->table_bo.cpu_ptr, (size_t)s->table_bo.size);
-            if (!built) {
-                if (client_supports_sdma_copy(session->client)) {
-                    zc_mode = GARNET_VCN5_ZC_SDMA;
-                } else {
-                    garnet_vcn5_bo_free(session->client, &imported_bo);
-                    zc_mode = GARNET_VCN5_ZC_NONE;
-                }
-            }
+        if (!show_output && imported_bo.active) {
+            garnet_vcn5_bo_free(session->client, &imported_bo);
+            zc_mode = GARNET_VCN5_ZC_NONE;
         }
 
-        if (!built) {
-            uint64_t av1_tgt_va = 0ull;
-            if (use_av1_tier3 && zc_mode == GARNET_VCN5_ZC_SDMA &&
-                final_plan->standard.refresh_frame_flags != 0u) {
-                /* RADV-exact Tier-3 UNIFIED_DT retainsTarget: VCN writes directly to DPB slot,
-                 * then SDMA copies visible Y+UV rows to the host-imported IOSurface! */
-                av1_tgt_va = dpb_vas[final_plan->setupSlot];
-                sdma_src_va = av1_tgt_va;
-            } else {
-                st = ensure_pooled_bo(session->client, &s->target_bo, tgt_alloc, GARNET_VCN5_PAGE_ALIGN);
+        /* Any reference-refreshing AV1 frame MUST decode into its persistent slot BO:
+         *  - Tier-3 (UNIFIED_DT): directly into dpb_vas[setupSlot] (omitting setupSlot from reflist
+         *    across ZC_DIRECT, ZC_SDMA, and ZC_NONE — firmware never dual-writes a separate DPB slot!)
+         *  - Tier-2: linear DT into av1_linear_slot_bos[setupSlot] alongside 256B_2D DPB so later
+         *    show_existing_frame copies clean untiled pixels! */
+        if (av1_refreshes) {
+            if (!use_av1_tier3) {
+                st = ensure_av1_linear_slot_bo_locked(session, final_plan->setupSlot);
                 if (st != GARNET_VCN5_OK) {
                     garnet_vcn5_bo_free(session->client, &imported_bo);
                     s->reserved = false;
@@ -3447,9 +3616,21 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
                     if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
                     return st;
                 }
-                av1_tgt_va = s->target_bo.gpu_va;
-                sdma_src_va = av1_tgt_va;
             }
+            if (zc_mode == GARNET_VCN5_ZC_DIRECT) {
+                if (client_supports_sdma_copy(session->client)) {
+                    zc_mode = GARNET_VCN5_ZC_SDMA;
+                } else {
+                    garnet_vcn5_bo_free(session->client, &imported_bo);
+                    zc_mode = GARNET_VCN5_ZC_NONE;
+                }
+            }
+            const uint64_t av1_tgt_va = use_av1_tier3
+                ? dpb_vas[final_plan->setupSlot]
+                : session->av1_linear_slot_bos[final_plan->setupSlot].gpu_va;
+            sdma_src_va = av1_tgt_va;
+            readback_slot = (int8_t)final_plan->setupSlot;
+            readback_from_dpb = use_av1_tier3;
             built = garnet_vcn5_build_av1_dec_payload_from_plan(
                 final_plan, job->bitstream_bytes, session->session_handle,
                 session->profile.bit_depth, use_av1_tier3, &staging_surf,
@@ -3460,6 +3641,49 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
                 (uint32_t *)s->ib_bo.cpu_ptr, (uint32_t)(s->ib_bo.size / 4ull), &ib_dw,
                 (uint8_t *)s->msg_bo.cpu_ptr, (size_t)s->msg_bo.size,
                 (uint8_t *)s->table_bo.cpu_ptr, (size_t)s->table_bo.size);
+        } else {
+            if (zc_mode == GARNET_VCN5_ZC_DIRECT) {
+                const uint64_t imp_va = imported_bo.gpu_va + imported_plane0_off;
+                built = garnet_vcn5_build_av1_dec_payload_from_plan(
+                    final_plan, job->bitstream_bytes, session->session_handle,
+                    session->profile.bit_depth, use_av1_tier3, &direct_surf,
+                    s->msg_bo.gpu_va, imp_va,
+                    session->session_ctx_bo.gpu_va, s->bs_bo.gpu_va,
+                    session->session_ctx_bo.gpu_va + GARNET_VCN5_SESSION_CTX_BYTES,
+                    session->codec_ctx_bytes, s->table_bo.gpu_va, dpb_vas,
+                    (uint32_t *)s->ib_bo.cpu_ptr, (uint32_t)(s->ib_bo.size / 4ull), &ib_dw,
+                    (uint8_t *)s->msg_bo.cpu_ptr, (size_t)s->msg_bo.size,
+                    (uint8_t *)s->table_bo.cpu_ptr, (size_t)s->table_bo.size);
+                if (!built) {
+                    if (client_supports_sdma_copy(session->client)) {
+                        zc_mode = GARNET_VCN5_ZC_SDMA;
+                    } else {
+                        garnet_vcn5_bo_free(session->client, &imported_bo);
+                        zc_mode = GARNET_VCN5_ZC_NONE;
+                    }
+                }
+            }
+            if (!built) {
+                st = ensure_pooled_bo(session->client, &s->target_bo, tgt_alloc, GARNET_VCN5_PAGE_ALIGN);
+                if (st != GARNET_VCN5_OK) {
+                    garnet_vcn5_bo_free(session->client, &imported_bo);
+                    s->reserved = false;
+                    pthread_mutex_unlock(&session->lock);
+                    if (job->release_output_cb) job->release_output_cb(job->copy_output_ctx);
+                    return st;
+                }
+                sdma_src_va = s->target_bo.gpu_va;
+                built = garnet_vcn5_build_av1_dec_payload_from_plan(
+                    final_plan, job->bitstream_bytes, session->session_handle,
+                    session->profile.bit_depth, use_av1_tier3, &staging_surf,
+                    s->msg_bo.gpu_va, s->target_bo.gpu_va,
+                    session->session_ctx_bo.gpu_va, s->bs_bo.gpu_va,
+                    session->session_ctx_bo.gpu_va + GARNET_VCN5_SESSION_CTX_BYTES,
+                    session->codec_ctx_bytes, s->table_bo.gpu_va, dpb_vas,
+                    (uint32_t *)s->ib_bo.cpu_ptr, (uint32_t)(s->ib_bo.size / 4ull), &ib_dw,
+                    (uint8_t *)s->msg_bo.cpu_ptr, (size_t)s->msg_bo.size,
+                    (uint8_t *)s->table_bo.cpu_ptr, (size_t)s->table_bo.size);
+            }
         }
     }
 
@@ -3488,12 +3712,24 @@ enum garnet_vcn5_status garnet_vcn5_session_submit_decode(struct garnet_vcn5_ses
     /* Commit updated DPB state only after submit succeeds. */
     if (session->profile.codec == GARNET_VCN5_CODEC_H264) *job->h264_dpb = next_h264_dpb;
     else if (session->profile.codec == GARNET_VCN5_CODEC_HEVC) *job->h265_dpb = next_h265_dpb;
-    else if (session->profile.codec == GARNET_VCN5_CODEC_AV1) *job->av1_dpb = next_av1_dpb;
+    else if (session->profile.codec == GARNET_VCN5_CODEC_AV1) {
+        *job->av1_dpb = next_av1_dpb;
+        if (readback_slot >= 0 && (uint32_t)readback_slot < 9u) {
+            session->av1_slot_linear_in_dpb[readback_slot] = readback_from_dpb;
+        }
+    }
+
+    const bool has_pending_readback =
+        show_output &&
+        (zc_mode == GARNET_VCN5_ZC_SDMA || job->output_buf != NULL || job->copy_output_cb != NULL);
 
     const uint64_t fence = session->next_fence++;
     s->in_use = true;
     s->reserved = false;
     s->is_encode = false;
+    s->show_output = show_output;
+    s->readback_slot = has_pending_readback ? readback_slot : -1;
+    s->readback_from_dpb = has_pending_readback ? readback_from_dpb : false;
     s->zc_mode = zc_mode;
     s->fence = fence;
     s->job_id = job_id;
