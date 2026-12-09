@@ -34,6 +34,14 @@
 
 #define IORES_LOG(fmt, ...) AMDGPU_LOG("ioaccel-res", fmt, ##__VA_ARGS__)
 
+// Exported via com.apple.kpi.unsupported (imported by IOPCIFamily / IONDRVSupport);
+// provides fault-free kernel page-table validation before any probed memory read.
+extern "C" {
+typedef void *garnet_pmap_t;
+extern garnet_pmap_t kernel_pmap;
+extern uint32_t pmap_find_phys(garnet_pmap_t pmap, addr64_t va);
+}
+
 namespace amdgpu {
 namespace ioaccel_res {
 
@@ -45,7 +53,8 @@ constexpr uint32_t kResTableCap       = 2048u;
 constexpr uint32_t kVmTableCap        = 1024u;
 constexpr uint32_t kStageMaxPages     = kPagingStageChunkBytes >> kPageShift; // 4096 pages = 16 MiB
 constexpr uint32_t kBar0BounceBytes   = 4096u;
-constexpr uint64_t kKernelMinPtr      = 0xFFFFFF7000000000ull;
+constexpr uint64_t kKernelMinPtr      = 0xFFFFFF7F00000000ull;
+constexpr uint64_t kKernelMaxPtr      = 0xFFFFFFFFFFFFF000ull;
 
 struct GarnetSharedVramBo {
     volatile uint32_t refcnt                 { 0u };
@@ -95,17 +104,18 @@ struct GarnetResEntry {
 };
 
 struct MetaCache {
-    volatile uint32_t  inited    { 0u };
-    const OSMetaClass *sysMem    { nullptr };
-    const OSMetaClass *vidMem    { nullptr };
-    const OSMetaClass *memDesc   { nullptr };
-    const OSMetaClass *ioSurface { nullptr };
-    const OSMetaClass *res2      { nullptr };
-    const OSMetaClass *accel2    { nullptr };
-    uint32_t           resSize   { 0u };
-    uint32_t           vmSize    { 0u };
-    uint32_t           smSize    { 0u };
-    uint32_t           surfSize  { 0u };
+    volatile uint32_t  inited          { 0u };
+    const OSMetaClass *sysMem          { nullptr };
+    const OSMetaClass *vidMem          { nullptr };
+    const OSMetaClass *memDesc         { nullptr };
+    const OSMetaClass *ioSurface       { nullptr };
+    const OSMetaClass *res2            { nullptr };
+    const OSMetaClass *accel2          { nullptr };
+    uint64_t           osMetaGetMetaFn { 0ull };
+    uint32_t           resSize         { 0u };
+    uint32_t           vmSize          { 0u };
+    uint32_t           smSize          { 0u };
+    uint32_t           surfSize        { 0u };
 };
 
 // Global state: gResRegLock is strictly a leaf metadata lock; gIoAccelStageLock
@@ -123,15 +133,40 @@ uint64_t           gIoAccelStageGartMc { 0ull };
 uint64_t          *gIoAccelStagePages { nullptr };
 
 inline bool kptr_ok_u64(uint64_t p) {
-    return p >= kKernelMinPtr;
+    return p >= kKernelMinPtr && p < kKernelMaxPtr;
 }
 
 inline bool kptr_aligned(uint64_t p) {
-    return p >= kKernelMinPtr && (p & 7ull) == 0ull;
+    return kptr_ok_u64(p) && (p & 7ull) == 0ull;
 }
 
 inline bool kptr_aligned_ptr(const void *p) {
     return kptr_aligned(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)));
+}
+
+// Verify every 4 KiB page spanned by [addr, addr + len - 1] is currently mapped in
+// kernel_pmap before touching it; prevents #PF on sentinels (-1/-8) or guard pages.
+bool safe_kv_mapped(uint64_t addr, size_t len) {
+    if (!kernel_pmap || len == 0u || len > 0x1000u ||
+        addr < kKernelMinPtr || addr >= kKernelMaxPtr ||
+        addr > kKernelMaxPtr - static_cast<uint64_t>(len)) {
+        return false;
+    }
+    const uint64_t firstPage = addr & ~0xFFFull;
+    const uint64_t lastPage  = (addr + static_cast<uint64_t>(len) - 1ull) & ~0xFFFull;
+    for (uint64_t pg = firstPage; ; pg += 0x1000ull) {
+        if (pmap_find_phys(kernel_pmap, static_cast<addr64_t>(pg)) == 0u) {
+            return false;
+        }
+        if (pg == lastPage) break;
+    }
+    return true;
+}
+
+bool safe_kv_read(uint64_t addr, void *dst, size_t len) {
+    if (!dst || !safe_kv_mapped(addr, len)) return false;
+    memcpy(dst, reinterpret_cast<const void *>(static_cast<uintptr_t>(addr)), len);
+    return true;
 }
 
 void ensure_locks() {
@@ -205,6 +240,13 @@ bool ensure_meta_cache() {
     gMeta.ioSurface = surf;
     gMeta.res2      = r2;
     gMeta.accel2    = acc;
+    uint64_t metaVt = 0ull, metaGetFn = 0ull;
+    if (safe_kv_read(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r2)), &metaVt, sizeof(metaVt)) &&
+        kptr_aligned(metaVt) &&
+        safe_kv_read(metaVt + 7ull * 8ull, &metaGetFn, sizeof(metaGetFn)) &&
+        kptr_ok_u64(metaGetFn)) {
+        gMeta.osMetaGetMetaFn = metaGetFn;
+    }
     gMeta.resSize   = r2->getClassSize();
     gMeta.vmSize    = vm->getClassSize();
     gMeta.smSize    = sm->getClassSize();
@@ -213,33 +255,88 @@ bool ensure_meta_cache() {
     return true;
 }
 
-// Guard OSMetaClassBase::safeMetaCast against arbitrary non-OSObject kernel pointers
-// by checking Itanium C++ single-inheritance vtable header (offset_to_top==0, rtti==0)
-// and canonical getMetaClass slot 7 before invoking virtual dispatch.
+// Every OSMetaClass subclass in XNU, SysKC, AuxKC, and BootKC (including
+// AccelLateMetaClass) inherits OSMetaClass::getMetaClass() at vtable slot 7.
+// Matching mcVt[7] == gMeta.osMetaGetMetaFn proves mcAddr is a real OSMetaClass*
+// without executing any indirect call.
+bool is_known_metaclass_ptr(uint64_t mcAddr) {
+    if (!kptr_aligned(mcAddr) || gMeta.osMetaGetMetaFn == 0ull) return false;
+    uint64_t mcVt = 0ull;
+    if (!safe_kv_read(mcAddr, &mcVt, sizeof(mcVt)) || !kptr_aligned(mcVt)) return false;
+    if (mcVt < kKernelMinPtr + 16ull) return false;
+    uint64_t hdr[2] {};
+    if (!safe_kv_read(mcVt - 16ull, hdr, sizeof(hdr)) || hdr[0] != 0ull || hdr[1] != 0ull) {
+        return false;
+    }
+    uint64_t fn7 = 0ull;
+    if (!safe_kv_read(mcVt + 7ull * 8ull, &fn7, sizeof(fn7))) return false;
+    return fn7 == gMeta.osMetaGetMetaFn;
+}
+
+// Fault-free, zero-indirect-call OSMetaClass type check:
+// 1. Validate every accessed page via pmap_find_phys(kernel_pmap, page).
+// 2. Verify Itanium C++ vtable header (offset_to_top==0, rtti==0).
+// 3. Statically decode getMetaClass() x86-64 stub at vt[7] (leaq/movq disp(%rip),%rax)
+//    without ever executing an indirect call through an unvalidated pointer.
+// 4. Verify decoded OSMetaClass* vtable matches Apple/Garnet OSMetaClass before walking
+//    the non-virtual OSMetaClass::getSuperClass() chain.
 bool safe_is_meta(uint64_t addr, const OSMetaClass *targetMeta) {
     if (!targetMeta || !kptr_aligned(addr)) return false;
+
     uint64_t vptr = 0ull;
-    memcpy(&vptr, reinterpret_cast<const void *>(static_cast<uintptr_t>(addr)), sizeof(vptr));
-    if (!kptr_aligned(vptr)) return false;
-    const auto *vt = reinterpret_cast<const uint64_t *>(static_cast<uintptr_t>(vptr));
-    if (vt[-2] != 0ull || vt[-1] != 0ull) return false;
-    if (!kptr_ok_u64(vt[7])) return false;
-    const auto *obj = reinterpret_cast<const OSMetaClassBase *>(static_cast<uintptr_t>(addr));
-    return OSMetaClassBase::safeMetaCast(obj, targetMeta) != nullptr;
+    if (!safe_kv_read(addr, &vptr, sizeof(vptr)) || !kptr_aligned(vptr)) return false;
+    if (vptr < kKernelMinPtr + 16ull) return false;
+
+    uint64_t vtHdr[2] {};
+    if (!safe_kv_read(vptr - 16ull, vtHdr, sizeof(vtHdr))) return false;
+    if (vtHdr[0] != 0ull || vtHdr[1] != 0ull) return false;
+
+    uint64_t getMetaFn = 0ull;
+    if (!safe_kv_read(vptr + 7ull * 8ull, &getMetaFn, sizeof(getMetaFn)) ||
+        !kptr_ok_u64(getMetaFn)) {
+        return false;
+    }
+
+    uint8_t stub[16] {};
+    if (!safe_kv_read(getMetaFn, stub, sizeof(stub))) return false;
+
+    uint64_t symAddr = 0ull;
+    bool isIndirect = false;
+    if (!decode_x86_get_metaclass_stub(getMetaFn, stub, &symAddr, &isIndirect)) {
+        return false;
+    }
+
+    uint64_t mcAddr = symAddr;
+    if (isIndirect) {
+        if (!kptr_aligned(symAddr) || !safe_kv_read(symAddr, &mcAddr, sizeof(mcAddr))) {
+            return false;
+        }
+    }
+    if (!kptr_aligned(mcAddr)) return false;
+
+    const uint64_t targetAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(targetMeta));
+    if (mcAddr == targetAddr) return true;
+
+    for (uint32_t depth = 0u; depth < 16u && kptr_aligned(mcAddr); ++depth) {
+        if (mcAddr == targetAddr) return true;
+        if (!is_known_metaclass_ptr(mcAddr) || !safe_kv_mapped(mcAddr, sizeof(OSMetaClass))) {
+            return false;
+        }
+        const OSMetaClass *mc = reinterpret_cast<const OSMetaClass *>(static_cast<uintptr_t>(mcAddr));
+        const OSMetaClass *sup = mc->getSuperClass();
+        mcAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sup));
+    }
+    return false;
 }
 
 struct KernelMetaReader {
     bool rd64(uint64_t addr, uint64_t *out) const {
-        if (!out || !kptr_ok_u64(addr)) return false;
-        memcpy(out, reinterpret_cast<const void *>(static_cast<uintptr_t>(addr)), sizeof(*out));
-        return true;
+        return out && safe_kv_read(addr, out, sizeof(*out));
     }
     bool rd32(uint64_t addr, uint32_t *out) const {
-        if (!out || !kptr_ok_u64(addr)) return false;
-        memcpy(out, reinterpret_cast<const void *>(static_cast<uintptr_t>(addr)), sizeof(*out));
-        return true;
+        return out && safe_kv_read(addr, out, sizeof(*out));
     }
-    bool is_kptr(uint64_t p) const      { return kptr_aligned(p); }
+    bool is_kptr(uint64_t p) const      { return kptr_aligned(p) && safe_kv_mapped(p, 8u); }
     bool is_sysmem(uint64_t p) const    { return safe_is_meta(p, gMeta.sysMem); }
     bool is_vidmem(uint64_t p) const    { return safe_is_meta(p, gMeta.vidMem); }
     bool is_md(uint64_t p) const        { return safe_is_meta(p, gMeta.memDesc); }
@@ -251,12 +348,15 @@ struct KernelMetaReader {
 // Tier 1 virtual getter: IOAccelMemory::getLength() at verified vtable slot 36.
 uint64_t ioaccel_mem_get_length(void *memObj) {
     if (!kptr_aligned_ptr(memObj)) return 0ull;
-    const auto *vt = *reinterpret_cast<const uintptr_t *const *>(memObj);
-    if (!kptr_aligned_ptr(vt)) return 0ull;
-    const uintptr_t fnAddr = vt[36u];
-    if (!kptr_ok_u64(static_cast<uint64_t>(fnAddr))) return 0ull;
+    const uint64_t objAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(memObj));
+    uint64_t vtAddr = 0ull;
+    uint64_t fnAddr = 0ull;
+    if (!safe_kv_read(objAddr, &vtAddr, sizeof(vtAddr)) || !kptr_aligned(vtAddr)) return 0ull;
+    if (!safe_kv_read(vtAddr + 36ull * 8ull, &fnAddr, sizeof(fnAddr)) || !kptr_ok_u64(fnAddr)) {
+        return 0ull;
+    }
     using GetLenFn = uint64_t (*)(const void *);
-    return reinterpret_cast<GetLenFn>(fnAddr)(memObj);
+    return reinterpret_cast<GetLenFn>(static_cast<uintptr_t>(fnAddr))(memObj);
 }
 
 void log_prober_transition(const GarnetOffsetProber &p) {
@@ -743,6 +843,7 @@ bool read_surf_id_locked(void *surfPtr, uint32_t *outId) {
 int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, uint64_t *ret) {
     if (!args || !ret || nargs != 2u || !kptr_aligned_ptr(resSelf)) return 0;
     if (!kptr_aligned(args[0]) || !kptr_aligned(args[1]) || args[0] == args[1]) return 0;
+    if (!safe_kv_mapped(args[0], 8u) || !safe_kv_mapped(args[1], 8u)) return 0;
     if (!is_enabled() || !ensure_meta_cache()) return 0;
 
     ensure_locks();
@@ -846,14 +947,6 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
     ensure_locks();
     if (!gResRegLock) return 0;
 
-    // Tier 1 virtual getter: IOAccelMemory::getLength() (slot 36).
-    const uint64_t reqLen = ioaccel_mem_get_length(vmSelf);
-    const uint64_t allocBytes = align_up_page(reqLen);
-    if (allocBytes == 0ull || allocBytes > kMaxIoAccelBoBytes) {
-        *ret = 0ull;
-        return 1;
-    }
-
     // Check if already allocated for this GarnetVidMemory.
     {
         ScopedLock lk(gResRegLock);
@@ -865,8 +958,12 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
         }
     }
 
-    // Probe off_vm_res (unique IOAccelResource2* in GarnetVidMemory) if not yet discovered.
+    // Probe off_vm_res (unique IOAccelResource2* in GarnetVidMemory) and restrict
+    // VRAM takeover strictly to IOSurface-backed resources BEFORE checking length so
+    // DisplayPipe's non-IOSurface 0x40 dummy resource falls through cleanly (return 0)
+    // to garnetmetal::vhook_handle -> *ret = 1ull.
     void *resSelf = nullptr;
+    bool isIosurfaceRes = false;
     if (ensure_meta_cache()) {
         KernelMetaReader rd {};
         const uint64_t vmAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vmSelf));
@@ -881,6 +978,32 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
         }
         log_prober_transition(gProber);
         if (gProber.is_failed()) return 0;
+        if (resSelf) {
+            if (GarnetResEntry *re = find_res_locked(resSelf)) {
+                if (re->surf_ptr != nullptr) isIosurfaceRes = true;
+            }
+            if (!isIosurfaceRes) {
+                const uint64_t rAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(resSelf));
+                (void)gProber.probe_resource(rd, rAddr, gMeta.resSize, gMeta.smSize, gMeta.vmSize,
+                                             /*expectVidMem=*/false, /*expectDc=*/false);
+                log_prober_transition(gProber);
+                if (gProber.is_failed()) return 0;
+                void *surfPtr = nullptr;
+                extract_res_ptrs_locked(resSelf, nullptr, nullptr, nullptr, &surfPtr);
+                isIosurfaceRes = (surfPtr != nullptr);
+            }
+        }
+    }
+    if (!isIosurfaceRes) {
+        return 0;
+    }
+
+    // Tier 1 virtual getter: IOAccelMemory::getLength() (slot 36).
+    const uint64_t reqLen = ioaccel_mem_get_length(vmSelf);
+    const uint64_t allocBytes = align_up_page(reqLen);
+    if (allocBytes == 0ull || allocBytes > kMaxIoAccelBoBytes) {
+        *ret = 0ull;
+        return 1;
     }
 
     const bool fullBar = rdna4rebar::is_full_bar_aperture(
@@ -1007,7 +1130,8 @@ int handle_vidmem_dealloc_or_free(void *vmSelf, uint64_t *ret) {
 }
 
 int handle_vidmem_phys_seg(void *vmSelf, const uint64_t *args, uint32_t nargs, uint64_t *ret) {
-    if (!args || !ret || nargs != 2u || !kptr_aligned_ptr(vmSelf) || !kptr_aligned(args[1])) {
+    if (!args || !ret || nargs != 2u || !kptr_aligned_ptr(vmSelf) ||
+        !kptr_aligned(args[1]) || !safe_kv_mapped(args[1], 8u)) {
         return 0;
     }
     if (!gCtx || !gCtx->dev || !gResRegLock) return 0;
@@ -1190,7 +1314,7 @@ int handle_res_pageoff(void *resSelf, const uint64_t *args, uint32_t nargs, uint
     if (!ret || !resSelf || !gResRegLock || !is_enabled()) return 0;
 
     bool *outAsyncPending = nullptr;
-    if (args && nargs >= 3u && kptr_ok_u64(args[2])) {
+    if (args && nargs >= 3u && safe_kv_mapped(args[2], 1u)) {
         outAsyncPending = reinterpret_cast<bool *>(static_cast<uintptr_t>(args[2]));
     }
 

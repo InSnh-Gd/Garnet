@@ -65,6 +65,46 @@ constexpr uint32_t kScanStartOff     = 0x10u; // Skip vptr (+0x00) and OSObject 
 constexpr uint32_t kDcScanEndOff     = 0x40u; // IOSurfaceDeviceCache inner scan window [0x00..0x40].
 constexpr uint32_t kMaxSurfCands     = 32u;
 
+// Pure x86-64 decoder for IOKit getMetaClass() stubs (vtable slot 7).
+// Avoids executing indirect calls on arbitrary candidate pointers during probing:
+//   Pattern A (frame):   55 48 89 e5 48 (8d|8b) 05 <disp32> 5d c3  (13 bytes)
+//   Pattern B (noframe): 48 (8d|8b) 05 <disp32> c3                 (8 bytes)
+// Opcode 0x8d (leaq disp(%rip), %rax) yields the OSMetaClass* address directly
+// (Apple XNU/SysKC/AuxKC); opcode 0x8b (movq disp(%rip), %rax) yields the address
+// of a global pointer holding OSMetaClass* (BootKC late_cls_get_metaclass<C>).
+inline bool decode_x86_get_metaclass_stub(uint64_t fnAddr, const uint8_t code[16],
+                                          uint64_t *outTargetAddr,
+                                          bool *outIsIndirectLoad) {
+    if (!code || !outTargetAddr || !outIsIndirectLoad || fnAddr == 0ull) return false;
+    *outTargetAddr = 0ull;
+    *outIsIndirectLoad = false;
+
+    uint32_t opOff = 0u;
+    uint32_t ripOff = 0u;
+    if (code[0] == 0x55u && code[1] == 0x48u && code[2] == 0x89u && code[3] == 0xE5u &&
+        code[4] == 0x48u && (code[5] == 0x8Du || code[5] == 0x8Bu) && code[6] == 0x05u &&
+        code[11] == 0x5Du && code[12] == 0xC3u) {
+        opOff = 5u;
+        ripOff = 11u;
+    } else if (code[0] == 0x48u && (code[1] == 0x8Du || code[1] == 0x8Bu) && code[2] == 0x05u &&
+               code[7] == 0xC3u) {
+        opOff = 1u;
+        ripOff = 7u;
+    } else {
+        return false;
+    }
+
+    const uint32_t dispU = static_cast<uint32_t>(code[opOff + 2u]) |
+                           (static_cast<uint32_t>(code[opOff + 3u]) << 8) |
+                           (static_cast<uint32_t>(code[opOff + 4u]) << 16) |
+                           (static_cast<uint32_t>(code[opOff + 5u]) << 24);
+    const int64_t dispS = static_cast<int64_t>(static_cast<int32_t>(dispU));
+    const uint64_t rip = fnAddr + static_cast<uint64_t>(ripOff);
+    *outTargetAddr = static_cast<uint64_t>(static_cast<int64_t>(rip) + dispS);
+    *outIsIndirectLoad = (code[opOff] == 0x8Bu);
+    return true;
+}
+
 struct DiscoveredOffsets {
     uint32_t res_size       { 0u };
     uint32_t vm_size        { 0u };

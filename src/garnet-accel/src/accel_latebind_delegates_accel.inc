@@ -868,8 +868,8 @@ void late_res_free(void *self) {
 uint64_t late_res_initialize(void *self, void *args, unsigned long long argsSize) {
     using BaseInitFn = uint64_t (*)(void *, void *, unsigned long long);
     const uintptr_t base = parent_slot_fn(kClsResource, gLate.slots.resInitialize);
-    const uint64_t parentRet = base ? reinterpret_cast<BaseInitFn>(base)(self, args, argsSize) : 0xE00002C7ull;
-    if (!late_aux_killed() && parentRet == 0u) {
+    const uint64_t parentRet = base ? reinterpret_cast<BaseInitFn>(base)(self, args, argsSize) : 0ull;
+    if (!late_aux_killed() && (parentRet & 0xFFu) != 0u) {
         uint64_t hargs[3] = {
             static_cast<uint64_t>(reinterpret_cast<uintptr_t>(args)),
             static_cast<uint64_t>(argsSize),

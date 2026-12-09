@@ -257,6 +257,40 @@ void test_offset_prober_fail_closed() {
     *prober = GarnetOffsetProber{};
     assert(!prober->probe_resource(*arena, arena->resPtr, 0x10u, 0x80u, 0x80u, true, true));
     assert(prober->is_failed() && prober->fail_field == ProbeField::kClassSize);
+
+    // 7. Pure x86-64 getMetaClass() stub decoder (Apple leaq + BootKC movq + garbage rejection).
+    {
+        uint64_t target = 0ull;
+        bool indirect = false;
+        // Apple XNU/SysKC getMetaClass stub bytes (push rbp; mov rbp,rsp; leaq disp(%rip),%rax; pop rbp; ret)
+        const uint8_t appleLea[16] = {
+            0x55, 0x48, 0x89, 0xE5, 0x48, 0x8D, 0x05, 0x93, 0x03, 0x06, 0x00, 0x5D, 0xC3, 0x90, 0x55, 0x48
+        };
+        assert(decode_x86_get_metaclass_stub(0xFFFFFF8014B8606Aull, appleLea, &target, &indirect));
+        assert(!indirect && target == (0xFFFFFF8014B8606Aull + 11ull + 0x60393ull));
+
+        // Exact BootKC late_cls_get_metaclass<0> bytes (push rbp; mov rbp,rsp; movq 0x8f60(%rip),%rax; pop rbp; ret)
+        const uint8_t bootkcMov[16] = {
+            0x55, 0x48, 0x89, 0xE5, 0x48, 0x8B, 0x05, 0x60, 0x8F, 0x00, 0x00, 0x5D, 0xC3, 0x90, 0x90, 0x90
+        };
+        assert(decode_x86_get_metaclass_stub(0xFFFFFF7F9000778Dull, bootkcMov, &target, &indirect));
+        assert(indirect && target == (0xFFFFFF7F9000778Dull + 11ull + 0x8F60ull));
+
+        // Frameless negative disp32: leaq -0x100(%rip), %rax; ret
+        const uint8_t framelessNeg[16] = {
+            0x48, 0x8D, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xC3, 0, 0, 0, 0, 0, 0, 0, 0
+        };
+        assert(decode_x86_get_metaclass_stub(0xFFFFFF8000101000ull, framelessNeg, &target, &indirect));
+        assert(!indirect && target == (0xFFFFFF8000101000ull + 7ull - 0x100ull));
+
+        // Zeroed heap / random data / sentinel must be rejected cleanly.
+        const uint8_t zeros[16] {};
+        assert(!decode_x86_get_metaclass_stub(0xFFFFFF8000101000ull, zeros, &target, &indirect));
+        const uint8_t badOp[16] = {
+            0x55, 0x48, 0x89, 0xE5, 0x48, 0x89, 0x05, 0x10, 0x00, 0x00, 0x00, 0x5D, 0xC3, 0, 0, 0
+        };
+        assert(!decode_x86_get_metaclass_stub(0xFFFFFF8000101000ull, badOp, &target, &indirect));
+    }
 }
 
 void test_gating_layout_and_placement() {

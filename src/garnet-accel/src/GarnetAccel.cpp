@@ -1047,7 +1047,7 @@ void GarnetResource::free() {
 
 uint64_t GarnetResource::initialize(IOAccelNewResourceArgs *args, unsigned long long argsSize) {
     const uint64_t parentRet = IOAccelResource2::initialize(args, argsSize);
-    if (!garnet_aux_killed() && parentRet == 0u) {
+    if (!garnet_aux_killed() && (parentRet & 0xFFu) != 0u) {
         uint64_t hargs[3] = {
             static_cast<uint64_t>(reinterpret_cast<uintptr_t>(args)),
             static_cast<uint64_t>(argsSize),

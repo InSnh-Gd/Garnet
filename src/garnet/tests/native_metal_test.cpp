@@ -100,6 +100,9 @@ void test_vhook_buffers_and_gva(Suite &s) {
             out64 == 0ull && ret == 0ull, "vidmemory slot 43 zeroes out64");
     s.check(vhook_handle(GARNET_FACT_VIDMEMORY, GARNET_VC_VIDMEMORY, 43u, vm_args, 2u, &ret, ~0ull) == 0,
             "vhook rejects pointer below kmin");
+    ret = 0u;
+    s.check(vhook_handle(GARNET_FACT_VIDMEMORY, GARNET_VC_VIDMEMORY, 61u, nullptr, 0u, &ret, 0x1000ull) == 1 &&
+            ret == 1ull, "vidmemory slot 61 accepts BootKC nullptr args when nargs == 0 and returns 1");
 
     uint64_t a = 1u, b = 2u;
     const uint64_t res_same[2] = {reinterpret_cast<uintptr_t>(&a), reinterpret_cast<uintptr_t>(&a)};

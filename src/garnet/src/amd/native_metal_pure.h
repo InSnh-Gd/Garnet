@@ -214,7 +214,7 @@ inline bool vhook_ptr_ok(uint64_t ptr, uint64_t align, uint64_t kmin) {
 inline int vhook_handle(uint32_t mask, uint32_t cls, uint32_t slot,
                         const uint64_t *args, uint32_t nargs,
                         uint64_t *ret, uint64_t kmin) {
-    if (args == nullptr || ret == nullptr) return 0;
+    if ((nargs != 0u && args == nullptr) || ret == nullptr) return 0;
     if (cls == GARNET_VC_VIDMEMORY && (mask & GARNET_FACT_VIDMEMORY) != 0u) {
         if (slot == 43u && nargs == 2u) {
             if (!vhook_ptr_ok(args[1], 8u, kmin)) return 0;
