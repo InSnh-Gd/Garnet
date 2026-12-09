@@ -479,12 +479,29 @@ public enum SystemDiskInstaller {
         let legacyDenylistExists = FileManager.default.fileExists(atPath: legacyDenylistURL.path)
         let willPreserveOrMigrateDenylist = denylistExists || legacyDenylistExists
 
-        // Discover optional externalized firmware blobs + manifest.sha256 in payload/firmware/ (used by BootKC slim kexts).
+        // Discover optional externalized firmware blobs + manifest.sha256 in payload/firmware/.
+        // BootKC embeds dual-chip firmware by default (GarnetExternalFirmware=false) and only
+        // requires payload/firmware/ when GarnetExternalFirmware=true in BootKC Garnet.kext Info.plist.
         let payloadRootResolved = payloadURL.standardizedFileURL.resolvingSymlinksInPath()
+        let bootKCGarnetPlistURL: URL = {
+            let opt = payloadRootResolved.appendingPathComponent("optional/bootkc/Garnet.kext/Contents/Info.plist")
+            if FileManager.default.fileExists(atPath: opt.path) { return opt }
+            return payloadRootResolved.appendingPathComponent("Garnet.kext/Contents/Info.plist")
+        }()
+        let bootKCExternalFirmware: Bool = {
+            guard isBootKC,
+                  let data = try? Data(contentsOf: bootKCGarnetPlistURL),
+                  let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+                  let info = obj as? [String: Any] else {
+                return false
+            }
+            return (info["GarnetExternalFirmware"] as? Bool) ?? false
+        }()
         let payloadFwDir = payloadRootResolved.appendingPathComponent("firmware")
         var payloadFwFiles: [String] = []
         var fwDirIsDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: payloadFwDir.path, isDirectory: &fwDirIsDir), fwDirIsDir.boolValue {
+        let fwDirExists = FileManager.default.fileExists(atPath: payloadFwDir.path, isDirectory: &fwDirIsDir)
+        if fwDirExists && fwDirIsDir.boolValue {
             try assertNotSymlink(url: payloadFwDir)
             if let names = try? FileManager.default.contentsOfDirectory(atPath: payloadFwDir.path) {
                 for name in names.sorted() {
@@ -498,10 +515,18 @@ public enum SystemDiskInstaller {
         }
         let hasFwBlob = payloadFwFiles.contains(where: { $0.hasSuffix(".bin") })
         let hasFwManifest = payloadFwFiles.contains("manifest.sha256")
-        if isBootKC && (!hasFwBlob || !hasFwManifest) {
-            throw SystemInstallError.payloadInvalid(
-                "Full SIP BootKC mode requires externalized firmware .bin blobs and manifest.sha256 under payload/firmware/"
-            )
+        if isBootKC {
+            if bootKCExternalFirmware {
+                if !hasFwBlob || !hasFwManifest {
+                    throw SystemInstallError.payloadInvalid(
+                        "Full SIP BootKC mode requires externalized firmware .bin blobs and manifest.sha256 under payload/firmware/"
+                    )
+                }
+            } else if fwDirExists {
+                throw SystemInstallError.payloadInvalid(
+                    "BootKC Garnet.kext embeds firmware (GarnetExternalFirmware!=true); refusing mixed payload/firmware/ directory"
+                )
+            }
         }
 
         let legacyAuxKCKextsDetected = isBootKC && (

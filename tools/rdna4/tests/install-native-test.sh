@@ -674,6 +674,8 @@ elif mode == "add-bootkc-payload":
             p = kb / "Contents/Info.plist"
             info = load(p)
             info["GarnetBootKCLateBind"] = True
+            if kb == bk / garnet:
+                info["GarnetExternalFirmware"] = variant in ("external-fw", "missing-fw")
             dump(p, info)
     kext(payload / "optional/AMFIAnchor.kext", "org.b00t0x.AMFIAnchor", "AMFIAnchor", "0.1.0")
     inj_plist = payload / "optional/GarnetAnchorInjector.kext/Contents/Info.plist"
@@ -686,7 +688,7 @@ elif mode == "add-bootkc-payload":
             stream.write("TRUST_ANCHOR_ENABLED=1\nUSERSPACE_SIGNING=amfianchor-ca-rcodesign\n")
     fw = payload / "firmware"
     shutil.rmtree(fw, ignore_errors=True)
-    if variant != "missing-fw":
+    if variant in ("external-fw", "mixed-fw"):
         fw.mkdir(parents=True, exist_ok=True)
         blob = fw / "psp_14_0_2_sos.bin"
         blob.write_bytes(b"firmware-blob-fixture")
@@ -724,11 +726,15 @@ elif mode == "check-bootkc-installed":
     assert {"boot-args", "csr-active-config"} <= set(config["NVRAM"]["Delete"][guid])
     for name in (garnet, accel, "AMFIAnchor.kext", "GarnetAnchorInjector.kext"):
         assert (esp / "Kexts" / name).is_dir(), ("missing EFI bootkc kext", name)
+    expect_ext_fw = (len(sys.argv) > 3 and sys.argv[3] == "external-fw")
     fw_dir = root / "Library/Application Support/Garnet/firmware"
-    assert (fw_dir.lstat().st_mode & 0o777) == 0o755
-    for fname in ("psp_14_0_2_sos.bin", "manifest.sha256"):
-        fpath = fw_dir / fname
-        assert fpath.is_file() and (fpath.lstat().st_mode & 0o777) == 0o644, fpath
+    if expect_ext_fw:
+        assert (fw_dir.lstat().st_mode & 0o777) == 0o755
+        for fname in ("psp_14_0_2_sos.bin", "manifest.sha256"):
+            fpath = fw_dir / fname
+            assert fpath.is_file() and (fpath.lstat().st_mode & 0o777) == 0o644, fpath
+    else:
+        assert not fw_dir.exists(), f"unexpected firmware dir for embedded BootKC: {fw_dir}"
     assert (root / "Library/GPUBundles/GarnetMetal.bundle").is_dir()
     assert not (root / "Library/Extensions" / garnet).exists()
     assert not (root / "Library/Extensions" / accel).exists()
@@ -1517,6 +1523,17 @@ case_bootkc_rejections() {
     expect_failure 'requires externalized firmware directory' deploy install --check --mode bootkc
     assert_check_unchanged
 
+    fresh bootkc-mixed-fw
+    check add-bootkc-payload mixed-fw
+    before_check
+    expect_failure 'refusing stray firmware directory' deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    fresh bootkc-external-fw
+    check add-bootkc-payload external-fw
+    deploy install --mode bootkc
+    check check-bootkc-installed external-fw
+
     fresh bootkc-invalid-mode
     before_check
     local rc=0
@@ -2142,10 +2159,9 @@ case_rdna4_navi48_no_flag_install() {
     deploy install --check --mode bootkc
     assert_check_unchanged
     grep -Fq 'PREFLIGHT PASS' "$base/output"
-    grep -Fq 'FIRMWARE_INSTALL=' "$base/output"
+    grep -Fq 'FIRMWARE_INSTALL=embedded' "$base/output"
     deploy install --mode bootkc
     check check-bootkc-installed
-    [ -f "$base/root/Library/Application Support/Garnet/firmware/psp_14_0_3_sos.bin" ]
     grep -Fqx 'TARGET_SILICON=navi48' "$base/root/Library/Application Support/Garnet/native/MANIFEST.txt"
     grep -Fqx 'TARGET_PCI_IDS=1002:7550,1002:7551' "$base/root/Library/Application Support/Garnet/native/MANIFEST.txt"
 }

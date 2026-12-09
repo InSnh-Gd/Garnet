@@ -5014,7 +5014,8 @@ struct GarnetCoreTestsRunner {
         }
         let fix = try buildSyntheticKCsAndPayload(root: sysRoot, iopciData: iopci)
 
-        // 4a. Missing firmware/ is refused fail-closed in BootKC mode
+        // 4a. Embedded-firmware BootKC succeeds without payload/firmware/, whereas
+        // GarnetExternalFirmware=true fails closed when payload/firmware/ is absent.
         let mock = MockCommandRunner()
         mock.optionsIoreg = "\"csr-active-config\" = <00000000>\n\"boot-args\" = \"-v\""
         mock.csrutilStatus = "System Integrity Protection status: enabled."
@@ -5024,6 +5025,21 @@ struct GarnetCoreTestsRunner {
         check("Status reports Full SIP without an NVRAM override",
               env.readSecurityPosture().sipKextFsState == .fullSIP)
         mock.optionsIoreg = "\"csr-active-config\" = <00000000>\n\"boot-args\" = \"-v\""
+
+        let embeddedDry = try SystemDiskInstaller.install(
+            payloadURL: fix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkc),
+            env: env
+        )
+        check("BootKC embedded-firmware dry-run succeeds without payload/firmware/",
+              embeddedDry.dryRun && embeddedDry.firmwareStagedCount == 0)
+
+        let garnetPlistURL = fix.payloadDir.appendingPathComponent("Garnet.kext/Contents/Info.plist")
+        var garnetPlistObj = try PropertyListSerialization.propertyList(from: Data(contentsOf: garnetPlistURL), options: [], format: nil) as! [String: Any]
+        garnetPlistObj["GarnetExternalFirmware"] = true
+        try PropertyListSerialization.data(fromPropertyList: garnetPlistObj, format: .xml, options: 0).write(to: garnetPlistURL)
+        try regenerateSHA256SUMS(at: fix.payloadDir)
+
         var refusedMissingFw = false
         do {
             _ = try SystemDiskInstaller.install(
@@ -5034,7 +5050,7 @@ struct GarnetCoreTestsRunner {
         } catch {
             refusedMissingFw = true
         }
-        check("BootKC install fails closed when payload/firmware/ is absent", refusedMissingFw)
+        check("BootKC install fails closed when GarnetExternalFirmware=true and payload/firmware/ is absent", refusedMissingFw)
 
         let fwDir = fix.payloadDir.appendingPathComponent("firmware")
         try fm.createDirectory(at: fwDir, withIntermediateDirectories: true)

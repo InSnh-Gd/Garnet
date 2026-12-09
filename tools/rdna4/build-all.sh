@@ -769,6 +769,11 @@ case "$GARNET_BUILD_BOOTKC" in
     0|1) ;;
     *) fail "GARNET_BUILD_BOOTKC must be 0 or 1: $GARNET_BUILD_BOOTKC";;
 esac
+GARNET_BOOTKC_EXTERNAL_FW=${GARNET_BOOTKC_EXTERNAL_FW:-0}
+case "$GARNET_BOOTKC_EXTERNAL_FW" in
+    0|1) ;;
+    *) fail "GARNET_BOOTKC_EXTERNAL_FW must be 0 or 1: $GARNET_BOOTKC_EXTERNAL_FW";;
+esac
 GARNET_BUILD_ZINK_GL=${GARNET_BUILD_ZINK_GL:-0}
 case "$GARNET_BUILD_ZINK_GL" in
     0|1) ;;
@@ -1101,8 +1106,10 @@ GARNET_MKSDK="$MKSDK" make -C "$repo/src/garnet-accel" all "MKSDK=$MKSDK" \
     "GARNET_LAYOUT_OUT=$GARNET_LAYOUT_OUT" "GARNET_KC_WORK=$GARNET_KC_WORK" "BUILD=$work/accel" >&2
 if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
     bootkc_fw_src="$repo/src/garnet/firmware"
-    make -C "$repo/src/garnet" all "CHIPS=$CHIPS" "MKSDK=$MKSDK" "BUILD=$work/bootkc-garnet" \
-        "FW_DIR=$bootkc_fw_src" GARNET_BOOTKC_LATEBIND=1 GARNET_EMBED_FW=0 >&2
+    bootkc_embed_fw=1
+    [ "$GARNET_BOOTKC_EXTERNAL_FW" = 1 ] && bootkc_embed_fw=0
+    make -C "$repo/src/garnet" all "CHIPS=navi48 navi44" "MKSDK=$MKSDK" "BUILD=$work/bootkc-garnet" \
+        "FW_DIR=$bootkc_fw_src" GARNET_BOOTKC_LATEBIND=1 "GARNET_EMBED_FW=$bootkc_embed_fw" >&2
     make -C "$repo/src/garnet-accel" all "MKSDK=$MKSDK" "BUILD=$work/bootkc-accel" \
         "GARNET_LAYOUT_OUT=$GARNET_LAYOUT_OUT" "GARNET_KC_WORK=$GARNET_KC_WORK" \
         GARNET_BOOTKC_LATEBIND=1 >&2
@@ -1122,13 +1129,16 @@ payload="$out/payload"
 mkdir "$payload"
 cp -R "$work/garnet/Garnet.kext" "$payload/"
 if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
-    mkdir -p "$payload/optional/bootkc" "$payload/firmware"
+    mkdir -p "$payload/optional/bootkc"
     cp -R "$work/bootkc-garnet/Garnet.kext" "$work/bootkc-accel/GarnetAccel.kext" "$payload/optional/bootkc/"
-    cp "$work/bootkc-garnet/firmware/manifest.sha256" "$payload/firmware/"
-    while read -r digest blob; do
-        cp "$bootkc_fw_src/$blob" "$payload/firmware/"
-    done < "$payload/firmware/manifest.sha256"
-    (cd "$payload/firmware" && shasum -a 256 -c manifest.sha256 >&2)
+    if [ "$GARNET_BOOTKC_EXTERNAL_FW" = 1 ]; then
+        mkdir -p "$payload/firmware"
+        cp "$work/bootkc-garnet/firmware/manifest.sha256" "$payload/firmware/"
+        while read -r digest blob; do
+            cp "$bootkc_fw_src/$blob" "$payload/firmware/"
+        done < "$payload/firmware/manifest.sha256"
+        (cd "$payload/firmware" && shasum -a 256 -c manifest.sha256 >&2)
+    fi
 fi
 release_layout_id=
 release_short_id=

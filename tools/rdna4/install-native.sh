@@ -237,6 +237,7 @@ bootkc_stage_amfi_src=
 bootkc_stage_inj_src=
 bootkc_fw_dir="$work/firmware"
 bootkc_fw_count=0
+bootkc_external_fw=0
 legacy_aux_advisory=0
 
 if [ "$install_mode" = bootkc ]; then
@@ -253,15 +254,21 @@ if [ "$install_mode" = bootkc ]; then
     verify_bootkc_kext "$bootkc_garnet_src" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" "BootKC $GARNET_BUNDLE"
     verify_bootkc_kext "$bootkc_accel_src" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" "BootKC $ACCEL_BUNDLE"
 
-    [ -d "$bootkc_fw_dir" ] && [ ! -L "$bootkc_fw_dir" ] \
-        || fail "Full SIP BootKC mode requires externalized firmware directory: $bootkc_fw_dir"
-    fw_links=$(find "$bootkc_fw_dir" -type l -print)
-    [ -z "$fw_links" ] || fail "Refusing symbolic link inside firmware payload: $fw_links"
-    [ -f "$bootkc_fw_dir/manifest.sha256" ] \
-        || fail "Full SIP BootKC mode requires firmware/manifest.sha256 in payload"
-    bootkc_fw_count=$(find "$bootkc_fw_dir" -maxdepth 1 -type f -name '*.bin' | wc -l | tr -d ' ')
-    [ "$bootkc_fw_count" -ge 1 ] \
-        || fail "Full SIP BootKC mode requires at least one firmware .bin blob under payload/firmware/"
+    bootkc_ext_fw_raw=$(bundle_value "$bootkc_garnet_src" GarnetExternalFirmware 2>/dev/null || :)
+    if [ "$bootkc_ext_fw_raw" = true ] || [ "$bootkc_ext_fw_raw" = 1 ]; then
+        bootkc_external_fw=1
+        [ -d "$bootkc_fw_dir" ] && [ ! -L "$bootkc_fw_dir" ] \
+            || fail "Full SIP BootKC mode requires externalized firmware directory: $bootkc_fw_dir"
+        fw_links=$(find "$bootkc_fw_dir" -type l -print)
+        [ -z "$fw_links" ] || fail "Refusing symbolic link inside firmware payload: $fw_links"
+        [ -f "$bootkc_fw_dir/manifest.sha256" ] \
+            || fail "Full SIP BootKC mode requires firmware/manifest.sha256 in payload"
+        bootkc_fw_count=$(find "$bootkc_fw_dir" -maxdepth 1 -type f -name '*.bin' | wc -l | tr -d ' ')
+        [ "$bootkc_fw_count" -ge 1 ] \
+            || fail "Full SIP BootKC mode requires at least one firmware .bin blob under payload/firmware/"
+    elif [ -e "$bootkc_fw_dir" ] || [ -L "$bootkc_fw_dir" ]; then
+        fail "BootKC $GARNET_BUNDLE embeds firmware (GarnetExternalFirmware!=true); refusing stray firmware directory: $bootkc_fw_dir"
+    fi
 
     if [ -e "$R/Library/Extensions/$GARNET_BUNDLE" ] || [ -e "$R/Library/Extensions/$ACCEL_BUNDLE" ]; then
         legacy_aux_advisory=1
@@ -800,7 +807,11 @@ if [ "$check" -eq 1 ]; then
     if [ "$install_mode" = bootkc ]; then
         printf 'CSR_ACTIVE_CONFIG=0x00000000\n'
         printf 'BOOTKC_KERNEL_ADD=%s %s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
-        printf 'FIRMWARE_INSTALL=%s/firmware (%s blob(s) + manifest.sha256)\n' "$GARNET_SUPPORT_ROOT" "$bootkc_fw_count"
+        if [ "$bootkc_external_fw" -eq 1 ]; then
+            printf 'FIRMWARE_INSTALL=%s/firmware (%s blob(s) + manifest.sha256)\n' "$GARNET_SUPPORT_ROOT" "$bootkc_fw_count"
+        else
+            printf 'FIRMWARE_INSTALL=embedded\n'
+        fi
         printf 'AUX_REBUILD=skipped-bootkc\n'
         [ "$legacy_aux_advisory" -eq 0 ] || printf 'LEGACY_AUXKC_ADVISORY=remove /Library/Extensions/Garnet*.kext while SIP 0x0003 is active before flipping to 0x00000000\n'
     else
@@ -1080,7 +1091,7 @@ ensure_dir "$R/Library/GPUBundles"
 ensure_dir "$R/Library/LaunchDaemons"
 ensure_dir "$oc/Kexts"
 if [ "$install_mode" = bootkc ]; then
-    ensure_dir "$GARNET_SUPPORT_ROOT/firmware"
+    [ "$bootkc_external_fw" -eq 0 ] || ensure_dir "$GARNET_SUPPORT_ROOT/firmware"
 else
     ensure_dir "$R/Library/Extensions"
     ensure_dir "$R/Library/KernelCollections"
@@ -1089,17 +1100,19 @@ fi
 if [ "$install_mode" = bootkc ]; then
     install_item "$bootkc_garnet_src" "$oc/Kexts/$GARNET_BUNDLE"
     install_item "$bootkc_accel_src" "$oc/Kexts/$ACCEL_BUNDLE"
-    fw_dst="$GARNET_SUPPORT_ROOT/firmware"
-    [ ! -L "$fw_dst" ] || fail "Refusing symbolic-link firmware target: $fw_dst"
-    rm -rf "$fw_dst"
-    mkdir -p "$fw_dst"
-    for fw_file in "$bootkc_fw_dir"/*.bin "$bootkc_fw_dir/manifest.sha256"; do
-        [ -f "$fw_file" ] || continue
-        cp "$fw_file" "$fw_dst/$(basename "$fw_file")"
-        chmod 644 "$fw_dst/$(basename "$fw_file")"
-    done
-    chown -R root:wheel "$fw_dst"
-    chmod 755 "$fw_dst"
+    if [ "$bootkc_external_fw" -eq 1 ]; then
+        fw_dst="$GARNET_SUPPORT_ROOT/firmware"
+        [ ! -L "$fw_dst" ] || fail "Refusing symbolic-link firmware target: $fw_dst"
+        rm -rf "$fw_dst"
+        mkdir -p "$fw_dst"
+        for fw_file in "$bootkc_fw_dir"/*.bin "$bootkc_fw_dir/manifest.sha256"; do
+            [ -f "$fw_file" ] || continue
+            cp "$fw_file" "$fw_dst/$(basename "$fw_file")"
+            chmod 644 "$fw_dst/$(basename "$fw_file")"
+        done
+        chown -R root:wheel "$fw_dst"
+        chmod 755 "$fw_dst"
+    fi
 else
     install_item "$work/$GARNET_BUNDLE" "$R/Library/Extensions/$GARNET_BUNDLE"
     install_item "$work/$ACCEL_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
@@ -1288,7 +1301,11 @@ if [ "$install_mode" = auxkc ]; then
     mv "$aux.rdna4-next" "$aux"
     note "aux: rebuilt with $GARNET_BUNDLE and $ACCEL_BUNDLE; retired extensions excluded; foreign extensions preserved"
 else
-    note "bootkc: staged verified $GARNET_BUNDLE and $ACCEL_BUNDLE in EFI/OC/Kexts/ and $bootkc_fw_count firmware blob(s); Aux KC untouched"
+    if [ "$bootkc_external_fw" -eq 1 ]; then
+        note "bootkc: staged verified $GARNET_BUNDLE and $ACCEL_BUNDLE in EFI/OC/Kexts/ and $bootkc_fw_count firmware blob(s); Aux KC untouched"
+    else
+        note "bootkc: staged verified $GARNET_BUNDLE and $ACCEL_BUNDLE in EFI/OC/Kexts/ (embedded firmware); Aux KC untouched"
+    fi
 fi
 
 cp "$next" "$oc/config-native-next.plist"

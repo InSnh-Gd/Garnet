@@ -298,6 +298,13 @@ public enum PayloadVerifier {
 
         let idxData = try Data(contentsOf: root.appendingPathComponent("variants/index.json"))
         let index = try JSONDecoder().decode(VariantsIndex.self, from: idxData)
+        let bootkcGarnetPlistRel = "optional/bootkc/Garnet.kext/Contents/Info.plist"
+        if coveredFiles.contains(bootkcGarnetPlistRel) {
+            try verifyBootKCFirmwareContract(
+                garnetPlistURL: root.appendingPathComponent(bootkcGarnetPlistRel),
+                coveredFiles: coveredFiles
+            )
+        }
         guard index.schema == "garnet-accel-variants-v2", index.defaultVariant == lid, !index.variants.isEmpty else {
             throw PayloadVerifyError.failed("variants/index.json schema or defaultVariant mismatch")
         }
@@ -442,6 +449,30 @@ public enum PayloadVerifier {
         let subsystem = readUInt16LE(data, offset: optOff + 68)
         guard machine == 0x8664, magic == 0x020B, subsystem == 10 else {
             throw PayloadVerifyError.failed("EFI binary is not x86_64 PE32+ EFI application: \(url.path)")
+        }
+    }
+
+    private static func verifyBootKCFirmwareContract(
+        garnetPlistURL: URL,
+        coveredFiles: Set<String>
+    ) throws {
+        let data = try Data(contentsOf: garnetPlistURL)
+        let obj = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        let info = obj as? [String: Any]
+        let externalFirmware = (info?["GarnetExternalFirmware"] as? Bool) ?? false
+        let fwFiles = coveredFiles.filter { $0.hasPrefix("firmware/") }
+        if externalFirmware {
+            let hasManifest = fwFiles.contains("firmware/manifest.sha256")
+            let hasBlob = fwFiles.contains(where: { $0.hasSuffix(".bin") })
+            guard hasManifest && hasBlob else {
+                throw PayloadVerifyError.failed(
+                    "BootKC Garnet.kext has GarnetExternalFirmware=true but payload/firmware/ is missing manifest.sha256 or .bin blobs"
+                )
+            }
+        } else if !fwFiles.isEmpty {
+            throw PayloadVerifyError.failed(
+                "BootKC Garnet.kext embeds firmware (GarnetExternalFirmware!=true); refusing mixed payload/firmware/ directory"
+            )
         }
     }
 

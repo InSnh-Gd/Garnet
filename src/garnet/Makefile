@@ -213,9 +213,14 @@ LIBKMOD := $(MKSDK)/Library/x86_64/libkmod.a
 LIBKMOD_CPP := $(wildcard $(MKSDK)/Library/x86_64/libkmodc++.a)
 
 # ---- Primary Targets ----
-.PHONY: all check-mksdk check-version check-firmware check-kernel-fp check-dml21-kernel clean
+.PHONY: all check-mksdk check-version check-firmware check-embed-dual check-kernel-fp check-dml21-kernel clean
 
-all: check-mksdk check-version check-firmware $(EXEC) $(PLIST_OUT)
+ALL_DEPS := check-mksdk check-version check-firmware $(EXEC) $(PLIST_OUT)
+ifeq ($(GARNET_BOOTKC_LATEBIND),1)
+ALL_DEPS += check-embed-dual
+endif
+
+all: $(ALL_DEPS)
 ifeq ($(SIGN),1)
 	@xattr -d com.apple.FinderInfo "$(BUNDLE)" 2>/dev/null || true
 	@xattr -cr "$(BUNDLE)"
@@ -334,19 +339,65 @@ $(EXEC): $(OBJS) | $(MACOS_DIR)
 		print(f"post-link symbol audit: OK ({len(undefs)} kernel KPI imports, 0 unresolved internals)")' \
 		"$(NM)" "$@" "$(GARNET_BOOTKC_LATEBIND)"
 
-$(PLIST_OUT): Info.plist | $(MACOS_DIR)
+$(PLIST_OUT): Info.plist $(EMBED_STAMP) | $(MACOS_DIR)
 ifeq ($(GARNET_BOOTKC_LATEBIND),1)
-	@python3 -c 'import plistlib; from pathlib import Path; \
+	@python3 -c 'import plistlib, sys; from pathlib import Path; \
+		embed_fw = int(sys.argv[1]); \
 		p = plistlib.loads(Path("Info.plist").read_bytes()); \
 		pers = p.get("IOKitPersonalities", {}); \
 		fb = pers.pop("AMDGarnetPrimaryFramebuffer", None); \
 		pers.__setitem__("GarnetBootFramebufferHold", {**fb, "IOClass": "GarnetBootFramebufferHold", "IOProbeScore": 100000}) if isinstance(fb, dict) else None; \
 		p.get("OSBundleLibraries", {}).pop("com.apple.iokit.IOGraphicsFamily", None); \
 		p["GarnetBootKCLateBind"] = True; \
-		Path("$@").write_bytes(plistlib.dumps(p))'
+		p["GarnetExternalFirmware"] = (embed_fw == 0); \
+		Path("$@").write_bytes(plistlib.dumps(p))' "$(GARNET_EMBED_FW)"
 else
 	cp Info.plist $@
 endif
+
+check-embed-dual: $(EXEC)
+	@python3 -c 'import struct, subprocess, sys; from pathlib import Path; \
+		nm, exe, chips_str, embed_fw = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]); \
+		chips = set(chips_str.split()); \
+		if embed_fw != 1 or not ({"navi48", "navi44"} <= chips): \
+			print(f"check-embed-dual: skipped (CHIPS={chips_str}, GARNET_EMBED_FW={embed_fw})"); \
+			sys.exit(0); \
+		req = ["fw_psp_14_0_2_sos", "fw_psp_14_0_3_sos", "fw_smu_14_0_2", "fw_smu_14_0_3", "fw_dcn_4_0_1_dmcub", "fw_vcn_5_0_0"]; \
+		raw = Path(exe).read_bytes(); \
+		magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<IIIIIIII", raw, 0); \
+		assert magic == 0xFEEDFACF, f"unexpected Mach-O magic: {magic:#x}"; \
+		segs = []; off = 32; end = 32 + sizeofcmds; \
+		while off < end: \
+			cmd, cmdsize = struct.unpack_from("<II", raw, off); \
+			if cmd == 0x19 and cmdsize >= 72: \
+				_, vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<16sQQQQ", raw, off + 8); \
+				segs.append((vmaddr, vmsize, fileoff, filesize)); \
+			off += cmdsize; \
+		syms = {}; \
+		for line in subprocess.run([nm, "-n", exe], capture_output=True, text=True, check=True).stdout.splitlines(): \
+			parts = line.split(); \
+			if len(parts) >= 3 and parts[1] in "DdSsRrGgTt": \
+				syms[parts[2]] = int(parts[0], 16); \
+		bad = []; \
+		for base in req: \
+			sname = "_" + base + "_size"; \
+			if sname not in syms: \
+				bad.append(f"{sname}:missing"); continue; \
+			addr = syms[sname]; \
+			foff = None; \
+			for vmaddr, vmsize, fileoff, filesize in segs: \
+				if vmaddr <= addr and addr + 8 <= vmaddr + filesize: \
+					foff = fileoff + (addr - vmaddr); break; \
+			if foff is None or foff + 8 > len(raw): \
+				bad.append(f"{sname}:unmapped"); continue; \
+			val = struct.unpack_from("<Q", raw, foff)[0]; \
+			if val == 0: \
+				bad.append(f"{sname}:zero"); \
+		if bad: \
+			sys.stderr.write("FAIL: check-embed-dual failed: " + ", ".join(bad) + "\n"); \
+			sys.exit(1); \
+		print(f"check-embed-dual: PASS ({len(req)} dual-chip embedded firmware symbols non-zero)")' \
+		"$(NM)" "$(EXEC)" "$(CHIPS)" "$(GARNET_EMBED_FW)"
 
 # ---- Mandatory binary hygiene audits ----
 check-kernel-fp: $(EXEC)
