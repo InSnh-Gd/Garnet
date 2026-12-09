@@ -3,6 +3,7 @@
 //  and serialized display transaction helpers.
 //
 #include "GarnetDriver.hpp"
+#include "GarnetBootSequencer.hpp"
 #include "GarnetDisplayOps.h"
 #include "GarnetPrimaryFramebuffer.hpp"
 #include "amd/amdgpu_asic.h"
@@ -621,6 +622,9 @@ uint32_t GarnetDriver::registerPrimaryFramebuffer(IOService *fb,
 	publishDisplayDiagnostics(afterSnapshot, afterGate, afterPrimary, afterService,
 	                          status == rdna4peer::kOk ? "registered" :
 	                          rdna4peer::reason_name(status));
+	if (status == rdna4peer::kOk) {
+		garnet_boot_on_primary_fb_ready();
+	}
 	return status;
 }
 

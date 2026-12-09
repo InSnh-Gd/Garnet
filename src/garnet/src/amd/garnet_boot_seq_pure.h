@@ -106,20 +106,15 @@ constexpr Reason precheck(const Pre &p) {
     return Reason::None;
 }
 
-constexpr uint32_t kHoldCapMs             = 15000u;
-constexpr uint32_t kBootKcHoldCapMs       = 50000u;
-constexpr uint32_t kFbWaitMs              = 5000u;
-constexpr uint32_t kWranglerWaitMs        = 3000u;
-constexpr uint32_t kAccelWaitMs           = 2000u;
-constexpr uint32_t kAccelLoadWaitMs       = 3000u;
-constexpr uint32_t kBootKcAccelLoadWaitMs = 45000u;
+// Outer safety ceiling on GarnetDriver::adjustBusy(+1) so a missing external
+// dependency can never stall macOS boot indefinitely. Individual stages wait
+// event-driven (IOKit matching notifications / condition wakeups) with no
+// artificial per-stage hardcoded timeouts.
+constexpr uint32_t kHoldCapMs       = 15000u;
+constexpr uint32_t kBootKcHoldCapMs = 50000u;
 
 constexpr uint32_t hold_cap_ms(bool bootKcLateBind) {
     return bootKcLateBind ? kBootKcHoldCapMs : kHoldCapMs;
-}
-
-constexpr uint32_t accel_load_wait_ms(bool bootKcLateBind) {
-    return bootKcLateBind ? kBootKcAccelLoadWaitMs : kAccelLoadWaitMs;
 }
 
 constexpr bool link_admits(State s, bool holdHeld) {
@@ -130,7 +125,7 @@ constexpr State terminal_ready_state(bool dispOn) {
     return dispOn ? State::Armed : State::ReadyHeadless;
 }
 
-// Overflow-safe check against a hold cap (15 s AuxKC, 50 s BootKC late-bind).
+// Overflow-safe check for whether a bounded wait step still fits inside capMs.
 constexpr bool step_fits_cap(uint64_t elapsedMs, uint32_t stepMs, uint32_t capMs) {
     return elapsedMs <= static_cast<uint64_t>(capMs) &&
            static_cast<uint64_t>(stepMs) <= static_cast<uint64_t>(capMs) - elapsedMs;
