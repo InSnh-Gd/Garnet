@@ -264,7 +264,10 @@ API_AVAILABLE(macos(26.0))
                         retained:(nonnull NSMutableArray *)retained;
 - (void)rdna4Unsubmit;
 - (void)rdna4CollectSurfaceIDs:(NSMutableSet<NSNumber *> *)surfaceIDs;
-- (void)rdna4PublishSubmission:(uint64_t)epoch;
+- (VkResult)rdna4CollectExtWaits:(nonnull rdna4mtl4_ext_wait_list *)outWaits;
+- (void)rdna4PublishSubmission:(uint64_t)epoch
+                 syncobjHandle:(uint32_t)syncobjHandle
+                    fenceValue:(uint64_t)fenceValue;
 - (void)rdna4Retire:(BOOL)submitted;
 - (NSArray<RDNA4FenceCheckpoint *> *)rdna4FenceUpdates;
 - (NSArray<RDNA4FenceCheckpoint *> *)rdna4FenceWaits;
@@ -484,9 +487,40 @@ API_AVAILABLE(macos(26.0))
     }
 }
 
-- (void)rdna4PublishSubmission:(uint64_t)epoch {
+- (VkResult)rdna4CollectExtWaits:(nonnull rdna4mtl4_ext_wait_list *)outWaits {
     @synchronized (self) {
-        for (RDNA4CommandBuffer *rec in _encoderRecordings) [rec rdna4PublishMetal4Submission:epoch];
+        for (RDNA4CommandBuffer *rec in _encoderRecordings) {
+            VkSemaphore sems[GM_CB_MAX_EXT_WAITS];
+            uint64_t vals[GM_CB_MAX_EXT_WAITS];
+            VkPipelineStageFlags stages[GM_CB_MAX_EXT_WAITS];
+            const uint32_t n = [rec rdna4CopyMetal4ExtWaits:sems vals:vals stages:stages maxCount:GM_CB_MAX_EXT_WAITS];
+            for (uint32_t i = 0u; i < n; ++i) {
+                if (!rdna4mtl4_ext_wait_add(outWaits, sems[i], vals[i], stages[i], false)) {
+                    if (RDNA4R.ok && RDNA4R.coreDev.vk.wait_semaphores) {
+                        VkSemaphoreWaitInfo wi = {
+                            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                            .semaphoreCount = 1u,
+                            .pSemaphores = &sems[i],
+                            .pValues = &vals[i],
+                        };
+                        const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
+                        VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
+                        if (wr == VK_ERROR_DEVICE_LOST) return wr;
+                    }
+                }
+            }
+        }
+    }
+    return VK_SUCCESS;
+}
+
+- (void)rdna4PublishSubmission:(uint64_t)epoch
+                 syncobjHandle:(uint32_t)syncobjHandle
+                    fenceValue:(uint64_t)fenceValue {
+    @synchronized (self) {
+        for (RDNA4CommandBuffer *rec in _encoderRecordings) {
+            [rec rdna4PublishMetal4Submission:epoch syncobjHandle:syncobjHandle fenceValue:fenceValue];
+        }
     }
 }
 
@@ -924,6 +958,7 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
     _Atomic int _fault;
     NSMutableSet<RDNA4ResidencySet *> *_residency;
     VkSemaphore _orderSem;
+    uint32_t _orderTlKhandle;
     garnet_async_qorder_t _order;
     _Atomic uint32_t _lastSubmittedCompute;
 }
@@ -940,8 +975,11 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
     _residency = [NSMutableSet set];
     _order = (garnet_async_qorder_t){0, 0};
     atomic_init(&_lastSubmittedCompute, 0u);
-    if (RDNA4R.ok && !rdna4_is_ws() && RDNA4R.asyncComputeOn && RDNA4R.computeQ != VK_NULL_HANDLE &&
-        RDNA4R.computeQfi != RDNA4R.qfi && vkCreateSemaphore && vkDestroySemaphore) {
+    const BOOL needAsyncOrder = (!rdna4_is_ws() && RDNA4R.asyncComputeOn &&
+                                 RDNA4R.computeQ != VK_NULL_HANDLE &&
+                                 RDNA4R.computeQfi != RDNA4R.qfi);
+    const BOOL wantTimeline = (needAsyncOrder || RDNA4R.coreDev.feats.timeline_semaphore);
+    if (RDNA4R.ok && wantTimeline && vkCreateSemaphore && vkDestroySemaphore) {
         const VkSemaphoreTypeCreateInfo stci = {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
             .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
@@ -953,7 +991,13 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
         };
         if (vkCreateSemaphore(RDNA4R.dev, &sci, NULL, &_orderSem) != VK_SUCCESS) {
             _orderSem = VK_NULL_HANDLE;
-            return nil;
+            if (needAsyncOrder) return nil;
+        } else if (RDNA4R.coreDev.vk.radv_export_timeline_syncobj_v1) {
+            uint32_t kh = 0u;
+            if (RDNA4R.coreDev.vk.radv_export_timeline_syncobj_v1(RDNA4R.dev, _orderSem, &kh) == 0 &&
+                kh != 0u) {
+                _orderTlKhandle = kh;
+            }
         }
     }
     pthread_mutex_lock(&rdna4_mtl4_queues_lock);
@@ -1159,6 +1203,15 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                 runCmds[cmdCount++] = timing.commands[1];
             }
 
+            rdna4mtl4_ext_wait_list extWaits;
+            memset(&extWaits, 0, sizeof(extWaits));
+            if (result == VK_SUCCESS) {
+                for (RDNA4MTL4CommandBuffer *buffer in batch) {
+                    result = [buffer rdna4CollectExtWaits:&extWaits];
+                    if (result != VK_SUCCESS) break;
+                }
+            }
+            uint64_t lastSignalVal = 0ull;
             if (result == VK_SUCCESS) {
                 for (uint32_t r = 0; r < runCount && result == VK_SUCCESS; ++r) {
                     const BOOL isComp = runs[r].family == RDNA4MTL4_FAM_COMPUTE &&
@@ -1175,10 +1228,8 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                     VkTimelineSemaphoreSubmitInfo tsi = {
                         .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
                     };
-                    VkSemaphore waitSems[2];
-                    uint64_t waitVals[2];
-                    VkPipelineStageFlags waitStages[2];
-                    uint32_t nw = 0u;
+                    rdna4mtl4_ext_wait_list runWaits;
+                    memset(&runWaits, 0, sizeof(runWaits));
                     VkSubmitInfo si = {
                         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                         .commandBufferCount = runs[r].count,
@@ -1192,30 +1243,47 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                         si.signalSemaphoreCount = 1u;
                         si.pSignalSemaphores = &self->_orderSem;
                         if (ord.wait_value > 0u) {
-                            waitSems[nw] = self->_orderSem;
-                            waitVals[nw] = ord.wait_value;
-                            waitStages[nw] = isComp
-                                ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
-                                : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-                            nw++;
+                            (void)rdna4mtl4_ext_wait_add(&runWaits, self->_orderSem, ord.wait_value,
+                                isComp ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+                                       : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                isComp ? true : false);
                         }
                     }
                     if (isComp && azSem != VK_NULL_HANDLE && azVal != 0ull) {
-                        waitSems[nw] = azSem;
-                        waitVals[nw] = azVal;
-                        waitStages[nw] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                                         VK_PIPELINE_STAGE_TRANSFER_BIT |
-                                         VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
-                        nw++;
+                        (void)rdna4mtl4_ext_wait_add(&runWaits, azSem, azVal,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                            VK_PIPELINE_STAGE_TRANSFER_BIT |
+                            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                            true);
                     }
-                    if (nw > 0u) {
-                        tsi.waitSemaphoreValueCount = nw;
-                        tsi.pWaitSemaphoreValues = waitVals;
-                        si.waitSemaphoreCount = nw;
-                        si.pWaitSemaphores = waitSems;
-                        si.pWaitDstStageMask = waitStages;
+                    if ((r == 0u || self->_orderSem == VK_NULL_HANDLE) && extWaits.count > 0u) {
+                        for (uint32_t ew = 0u; ew < extWaits.count; ++ew) {
+                            if (!rdna4mtl4_ext_wait_add(&runWaits, extWaits.sems[ew],
+                                                        extWaits.vals[ew], extWaits.stages[ew],
+                                                        isComp ? true : false)) {
+                                if (RDNA4R.coreDev.vk.wait_semaphores) {
+                                    VkSemaphoreWaitInfo wi = {
+                                        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                                        .semaphoreCount = 1u,
+                                        .pSemaphores = &extWaits.sems[ew],
+                                        .pValues = &extWaits.vals[ew],
+                                    };
+                                    const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
+                                    VkResult wr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &wi, waitNs);
+                                    if (wr == VK_ERROR_DEVICE_LOST) { result = wr; break; }
+                                }
+                            }
+                        }
+                        if (result != VK_SUCCESS) break;
                     }
-                    if (nw > 0u || si.signalSemaphoreCount > 0u) {
+                    if (runWaits.count > 0u) {
+                        tsi.waitSemaphoreValueCount = runWaits.count;
+                        tsi.pWaitSemaphoreValues = runWaits.vals;
+                        si.waitSemaphoreCount = runWaits.count;
+                        si.pWaitSemaphores = runWaits.sems;
+                        si.pWaitDstStageMask = runWaits.stages;
+                    }
+                    if (runWaits.count > 0u || si.signalSemaphoreCount > 0u) {
                         si.pNext = &tsi;
                     }
                     if (isComp) rdna4_compute_qlock();
@@ -1227,6 +1295,8 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                         if (r == 0 && timing.queries) earliest = rdna4_now();
                         result = vkQueueSubmit(isComp ? RDNA4R.computeQ : RDNA4R.q, 1, &si, runFence);
                         if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) submitted = YES;
+                        if (result == VK_SUCCESS && self->_orderSem != VK_NULL_HANDLE)
+                            lastSignalVal = ord.signal_value;
                         if (result == VK_SUCCESS && r + 1u == runCount)
                             submissionEpoch = rdna4_argument_next_submission_epoch();
                     }
@@ -1237,7 +1307,10 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                     atomic_store_explicit(&self->_lastSubmittedCompute, anyCompute ? 1u : 0u, memory_order_release);
             }
             if (result == VK_SUCCESS)
-                for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4PublishSubmission:submissionEpoch];
+                for (RDNA4MTL4CommandBuffer *buffer in batch)
+                    [buffer rdna4PublishSubmission:submissionEpoch
+                                     syncobjHandle:self->_orderTlKhandle
+                                        fenceValue:lastSignalVal];
             if (result != VK_SUCCESS) atomic_store(&self->_fault, result);
             dispatch_async(self->_retirement, ^{
                 VkResult retired = result;

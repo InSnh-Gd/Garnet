@@ -3860,9 +3860,28 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
     for (RDNA4Texture *t in _iow) {
         if (t->_iosId) [outIds addObject:@(t->_iosId)];
     }
+    for (RDNA4Texture *t in _ioAccelWrittenTextures) {
+        if (t->_iosId) [outIds addObject:@(t->_iosId)];
+    }
 }
 
-- (void)rdna4PublishMetal4Submission:(uint64_t)epoch {
+- (uint32_t)rdna4CopyMetal4ExtWaits:(VkSemaphore *)sems
+                               vals:(uint64_t *)vals
+                             stages:(VkPipelineStageFlags *)stages
+                           maxCount:(uint32_t)maxCount {
+    if (!sems || !vals || !stages || maxCount == 0u || _core.ext_wait_count == 0u) return 0u;
+    const uint32_t n = (_core.ext_wait_count < maxCount) ? _core.ext_wait_count : maxCount;
+    for (uint32_t i = 0u; i < n; ++i) {
+        sems[i] = _core.ext_wait_sems[i];
+        vals[i] = _core.ext_wait_vals[i];
+        stages[i] = _core.ext_wait_stages[i];
+    }
+    return n;
+}
+
+- (void)rdna4PublishMetal4Submission:(uint64_t)epoch
+                       syncobjHandle:(uint32_t)syncobjHandle
+                          fenceValue:(uint64_t)fenceValue {
     if (_core.linear_init_cmd != VK_NULL_HANDLE) {
         for (RDNA4Texture *t in _linearInitTextures) {
             if ([t rdna4LinearNeedsInit]) [t rdna4LinearDidSubmit];
@@ -3879,6 +3898,11 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
             _dbRecToken = 0ull;
         }
         gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
+    }
+    if (rdna4mtl4_ioaccel_publish_on_submit(_ioAccelWrittenTextures.count > 0u,
+                                            _ioAccelSharedWritesPublished ? true : false,
+                                            syncobjHandle, fenceValue)) {
+        (void)[self rdna4PublishIOAccelSharedWritesWithSyncobj:syncobjHandle fenceValue:fenceValue];
     }
 }
 
@@ -3904,6 +3928,12 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
 - (void)rdna4RetireMetal4Recording {
     const BOOL ok = (_encErr == nil && _core.status != GM_CB_STATUS_ERROR) &&
         gm_cb_publish_iosurface_staging(self, _iosWritebacks);
+    if (rdna4mtl4_ioaccel_publish_on_retire(_ioAccelWrittenTextures.count > 0u,
+                                            _ioAccelSharedWritesPublished ? true : false,
+                                            ok ? true : false)) {
+        (void)[self rdna4PublishIOAccelSharedWritesWithSyncobj:0u fenceValue:0ull];
+    }
+    _core.ext_wait_count = 0u;
     if (_iow.count && ok) gm_cb_publish_iosurfaces(self, _iow, _iosWritebacks);
     NSArray *internalCompH = _internalCompletedHandlers.count ? [_internalCompletedHandlers copy] : nil;
     [_internalCompletedHandlers removeAllObjects];
