@@ -682,7 +682,7 @@ static bool gm_surface_readback_opt_to_ios(const gm_vram_surf_entry_t *e) {
         IOSurfaceUnlock(surf, 0, NULL);
     }
     pthread_mutex_unlock(&g_vsReadbackStgMu);
-    oldStg = nil;
+    (void)oldStg;
     CFRelease(surf);
     return ok;
 }

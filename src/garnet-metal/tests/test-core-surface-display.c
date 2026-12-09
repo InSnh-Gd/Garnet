@@ -1757,15 +1757,15 @@ static void test_impcache_vram_scaled_caps_and_resize(void) {
 }
 
 static void test_buf_tex_linear_imported_default_and_killswitch(void) {
-    assert(gm_buf_tex_linear_imported_enabled(NULL));
-    assert(gm_buf_tex_linear_imported_enabled(""));
-    assert(gm_buf_tex_linear_imported_enabled("0"));
-    assert(gm_buf_tex_linear_imported_enabled("2"));
-    assert(!gm_buf_tex_linear_imported_enabled("1"));
+    assert(gm_buf_tex_linear_imported_policy_enabled(NULL));
+    assert(gm_buf_tex_linear_imported_policy_enabled(""));
+    assert(gm_buf_tex_linear_imported_policy_enabled("0"));
+    assert(gm_buf_tex_linear_imported_policy_enabled("2"));
+    assert(!gm_buf_tex_linear_imported_policy_enabled("1"));
 
     /* Default-ON permits writable imported host buffers; kill-switch disables them while keeping Managed dual-copy ON. */
-    const int default_allow = gm_buf_tex_linear_imported_enabled(NULL) ? 1 : 0;
-    const int killed_allow = gm_buf_tex_linear_imported_enabled("1") ? 1 : 0;
+    const int default_allow = gm_buf_tex_linear_imported_policy_enabled(NULL) ? 1 : 0;
+    const int killed_allow = gm_buf_tex_linear_imported_policy_enabled("1") ? 1 : 0;
     assert(garnet_buf_tex_linear_backing_ok(0, 1, 0, default_allow) == 1);
     assert(garnet_buf_tex_linear_backing_ok(0, 1, 0, killed_allow) == 0);
     /* Read-only imported host buffers are always rejected for linear backing. */

@@ -650,7 +650,7 @@ static inline bool gm_cb_allow_ws_async_sched(bool is_ws,
 
 /* Imported host-memory buffer-backed linear texture policy: default ON unless
  * GARNET_NO_BUF_TEX_LINEAR_IMPORTED=1 is explicitly set. */
-static inline bool gm_buf_tex_linear_imported_enabled(const char *no_imported_env) {
+static inline bool gm_buf_tex_linear_imported_policy_enabled(const char *no_imported_env) {
     return !(no_imported_env != NULL && no_imported_env[0] == '1' && no_imported_env[1] == '\0');
 }
 
