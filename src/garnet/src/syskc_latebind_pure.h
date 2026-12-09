@@ -739,17 +739,22 @@ inline LateBindStatus verify_live_uuid(const uint8_t diskUuid[16], const uint8_t
 }
 
 // Gate 2A: Verify a resolved SysKC non-virtual function (C2, D2, handleEvent, etc.) lies inside
-// the owning fileset's slid __TEXT range and starts with standard x86_64 frame prologue (55 48 89 E5).
-inline LateBindStatus verify_x86_64_prologue(const uint8_t bytes[4], uint64_t liveAddr,
+// the owning fileset's slid __TEXT range and starts with an x86_64 frame prologue
+// (55 48 89 E5 / 55 48 8B EC), optionally preceded by an endbr64 prefix (F3 0F 1E FA).
+inline LateBindStatus verify_x86_64_prologue(const uint8_t bytes[8], uint64_t liveAddr,
                                              uint64_t textLo, uint64_t textHi) {
     if (!bytes || !is_canonical_kernel_addr(liveAddr)) return LateBindStatus::kNonCanonicalAddress;
     if (textHi <= textLo || liveAddr < textLo || liveAddr >= textHi) {
         return LateBindStatus::kPrologueOutsideText;
     }
+    const uint8_t *p = bytes;
+    if (p[0] == 0xF3u && p[1] == 0x0Fu && p[2] == 0x1Eu && p[3] == 0xFAu) {
+        p += 4u;
+    }
     const bool movRbpRsp =
-        (bytes[2] == 0x89u && bytes[3] == 0xE5u) ||
-        (bytes[2] == 0x8Bu && bytes[3] == 0xECu);
-    if (bytes[0] != 0x55u || bytes[1] != 0x48u || !movRbpRsp) {
+        (p[2] == 0x89u && p[3] == 0xE5u) ||
+        (p[2] == 0x8Bu && p[3] == 0xECu);
+    if (p[0] != 0x55u || p[1] != 0x48u || !movRbpRsp) {
         return LateBindStatus::kPrologueInvalid;
     }
     return LateBindStatus::kOk;

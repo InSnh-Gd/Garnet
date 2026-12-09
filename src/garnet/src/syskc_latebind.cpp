@@ -718,9 +718,11 @@ LateBindStatus resolve_and_verify_syskc(bool registerClasses, bool requestDemand
     };
     for (uint32_t i = 0u; i < 10u; ++i) {
         const uint64_t fnAddr = nonVirtAddrs[i];
-        st = verify_x86_64_prologue(
-            reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(fnAddr)),
-            fnAddr, textLo, textHi);
+        uint8_t prologue[8] {};
+        if (fnAddr >= textLo && fnAddr + 8ULL <= textHi) {
+            memcpy(prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(fnAddr)), 8u);
+        }
+        st = verify_x86_64_prologue(prologue, fnAddr, textLo, textHi);
         if (st != LateBindStatus::kOk) {
             freeGfxSymtab();
             return st;

@@ -561,6 +561,26 @@ int main() {
                                           zbSlide)
               && zbSlide == 0xFFFFFF7F80000000ULL);
 
+        // Prologue heuristic tests (endbr64 acceptance, __TEXT bounds, garbage rejection)
+        {
+            const uint8_t stdP[8]      = { 0x55u, 0x48u, 0x89u, 0xE5u, 0x00u, 0x00u, 0x00u, 0x00u };
+            const uint8_t endbrP[8]    = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu, 0x55u, 0x48u, 0x89u, 0xE5u };
+            const uint8_t endbrAltP[8] = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu, 0x55u, 0x48u, 0x8Bu, 0xECu };
+            const uint8_t endbrBad[8]  = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu, 0x90u, 0x90u, 0x90u, 0x90u };
+            const uint8_t junkP[8]     = { 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu };
+            const uint64_t addr = Fixture14::kAccTextLo + 0x1200ULL;
+            check("valid_prologue accepts standard frame and endbr64-prefixed frame prologues",
+                  valid_prologue(stdP, addr, Fixture14::kAccTextLo, Fixture14::kAccTextHi)
+                  && valid_prologue(endbrP, addr, Fixture14::kAccTextLo, Fixture14::kAccTextHi)
+                  && valid_prologue(endbrAltP, addr, Fixture14::kAccTextLo, Fixture14::kAccTextHi));
+            check("valid_prologue rejects addresses outside owning __TEXT even with endbr64",
+                  !valid_prologue(endbrP, Fixture14::kAccTextHi + 0x10ULL, Fixture14::kAccTextLo, Fixture14::kAccTextHi)
+                  && !valid_prologue(endbrP, Fixture14::kAccTextLo - 0x10ULL, Fixture14::kAccTextLo, Fixture14::kAccTextHi));
+            check("valid_prologue rejects garbage bytes and endbr64 followed by non-frame opcodes",
+                  !valid_prologue(junkP, addr, Fixture14::kAccTextLo, Fixture14::kAccTextHi)
+                  && !valid_prologue(endbrBad, addr, Fixture14::kAccTextLo, Fixture14::kAccTextHi));
+        }
+
         // Build UUID handshake format validation
         check("build_uuid_well_formed accepts valid 32-char lowercase hex UUID",
               build_uuid_well_formed("fedcba98765432100123456789abcdef", true));

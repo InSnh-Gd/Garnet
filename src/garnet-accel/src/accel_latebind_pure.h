@@ -374,13 +374,17 @@ inline bool is_valid_syskc_disk_addr(uint64_t addr) {
     return (addr > 0ULL && addr < kMaxSysKCFileBytes) || (addr >= kKernelCanonicalMin);
 }
 
-inline bool valid_prologue(const uint8_t bytes[4], uint64_t addr, uint64_t textLo, uint64_t textHi) {
+inline bool valid_prologue(const uint8_t bytes[8], uint64_t addr, uint64_t textLo, uint64_t textHi) {
     if (!bytes || addr < kKernelCanonicalMin || textHi <= textLo || addr < textLo || addr >= textHi) {
         return false;
     }
-    return bytes[0] == 0x55u && bytes[1] == 0x48u &&
-           ((bytes[2] == 0x89u && bytes[3] == 0xE5u) ||
-            (bytes[2] == 0x8Bu && bytes[3] == 0xECu));
+    const uint8_t *p = bytes;
+    if (p[0] == 0xF3u && p[1] == 0x0Fu && p[2] == 0x1Eu && p[3] == 0xFAu) {
+        p += 4u;
+    }
+    return p[0] == 0x55u && p[1] == 0x48u &&
+           ((p[2] == 0x89u && p[3] == 0xE5u) ||
+            (p[2] == 0x8Bu && p[3] == 0xECu));
 }
 
 // ---- Freestanding Mach-O MH_FILESET / LC_SYMTAB helpers for SystemKernelExtensions.kc ----
@@ -688,9 +692,9 @@ struct ObservedClassBinding {
     uint32_t         liveClassSize  { 0u };
     const uintptr_t *liveVtWithHdr  { nullptr };
     uint64_t         c2Addr         { 0ULL };
-    uint8_t          c2Prologue[4]  {};
+    uint8_t          c2Prologue[8]  {};
     uint64_t         d2Addr         { 0ULL };
-    uint8_t          d2Prologue[4]  {};
+    uint8_t          d2Prologue[8]  {};
     uintptr_t       *synthVtWithHdr { nullptr };
     size_t           synthCapPtrs   { 0u };
     const uint16_t  *overrideSlots  { nullptr };
@@ -700,7 +704,7 @@ struct ObservedClassBinding {
 
 struct NonVirtualFnCheck {
     uint64_t liveAddr    { 0ULL };
-    uint8_t  prologue[4] {};
+    uint8_t  prologue[8] {};
 };
 
 struct AccelResolvedLayout {

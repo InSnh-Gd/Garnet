@@ -477,14 +477,14 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
         initCfgFn.liveAddr    = accQ[initCfgIdx].diskAddr + slide;
         taskInitFn.liveAddr   = accQ[taskInitIdx].diskAddr + slide;
         fbHandleEvFn.liveAddr = gfxQ[fbHandleEvIdx].diskAddr + slide;
-        if (initCfgFn.liveAddr >= accTextLo && initCfgFn.liveAddr + 4ULL <= accTextHi) {
-            memcpy(initCfgFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(initCfgFn.liveAddr)), 4u);
+        if (initCfgFn.liveAddr >= accTextLo && initCfgFn.liveAddr + 8ULL <= accTextHi) {
+            memcpy(initCfgFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(initCfgFn.liveAddr)), 8u);
         }
-        if (taskInitFn.liveAddr >= accTextLo && taskInitFn.liveAddr + 4ULL <= accTextHi) {
-            memcpy(taskInitFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(taskInitFn.liveAddr)), 4u);
+        if (taskInitFn.liveAddr >= accTextLo && taskInitFn.liveAddr + 8ULL <= accTextHi) {
+            memcpy(taskInitFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(taskInitFn.liveAddr)), 8u);
         }
-        if (fbHandleEvFn.liveAddr >= gfxTextLo && fbHandleEvFn.liveAddr + 4ULL <= gfxTextHi) {
-            memcpy(fbHandleEvFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(fbHandleEvFn.liveAddr)), 4u);
+        if (fbHandleEvFn.liveAddr >= gfxTextLo && fbHandleEvFn.liveAddr + 8ULL <= gfxTextHi) {
+            memcpy(fbHandleEvFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(fbHandleEvFn.liveAddr)), 8u);
         }
     }
 
@@ -508,11 +508,11 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
             b.liveVtWithHdr = reinterpret_cast<const uintptr_t *>(static_cast<uintptr_t>(sq[1].diskAddr + slide));
             b.c2Addr = sq[2].diskAddr + slide;
             b.d2Addr = sq[3].diskAddr + slide;
-            if (b.c2Addr >= tLo && b.c2Addr + 4ULL <= tHi) {
-                memcpy(b.c2Prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(b.c2Addr)), 4u);
+            if (b.c2Addr >= tLo && b.c2Addr + 8ULL <= tHi) {
+                memcpy(b.c2Prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(b.c2Addr)), 8u);
             }
-            if (b.d2Addr >= tLo && b.d2Addr + 4ULL <= tHi) {
-                memcpy(b.d2Prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(b.d2Addr)), 4u);
+            if (b.d2Addr >= tLo && b.d2Addr + 8ULL <= tHi) {
+                memcpy(b.d2Prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(b.d2Addr)), 8u);
             }
         }
     }

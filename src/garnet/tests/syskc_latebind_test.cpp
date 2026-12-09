@@ -265,17 +265,25 @@ int main() {
     check("planted negative: 1-bit LC_UUID flip fails closed",
           verify_live_uuid(gfxUuid, liveUuid) == LateBindStatus::kUuidMismatch);
 
-    // 5. Gate 2A: x86_64 prologue & __TEXT range check
-    const uint8_t goodPrologue[4] = { 0x55u, 0x48u, 0x89u, 0xE5u };
-    const uint8_t badPrologue[4]  = { 0x90u, 0x90u, 0x90u, 0x90u };
+    // 5. Gate 2A: x86_64 prologue & __TEXT range check (including optional endbr64 prefix)
+    const uint8_t goodPrologue[8]     = { 0x55u, 0x48u, 0x89u, 0xE5u, 0x41u, 0x57u, 0x41u, 0x56u };
+    const uint8_t endbrPrologue[8]    = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu, 0x55u, 0x48u, 0x89u, 0xE5u };
+    const uint8_t endbrAltPrologue[8] = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu, 0x55u, 0x48u, 0x8Bu, 0xECu };
+    const uint8_t endbrBadPrologue[8] = { 0xF3u, 0x0Fu, 0x1Eu, 0xFAu, 0x90u, 0x90u, 0x90u, 0x90u };
+    const uint8_t badPrologue[8]      = { 0x90u, 0x90u, 0x90u, 0x90u, 0x90u, 0x90u, 0x90u, 0x90u };
     const uint64_t slidTextLo = kGfxVm + kSlide;
     const uint64_t slidTextHi = slidTextLo + 0x18000ULL;
     check("verify_x86_64_prologue passes for push rbp; mov rbp, rsp inside __TEXT",
           verify_x86_64_prologue(goodPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kOk);
-    check("planted negative: altered prologue bytes fail closed",
-          verify_x86_64_prologue(badPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kPrologueInvalid);
-    check("planted negative: address outside owning __TEXT fails closed",
-          verify_x86_64_prologue(goodPrologue, slidTextHi + 0x100ULL, slidTextLo, slidTextHi) == LateBindStatus::kPrologueOutsideText);
+    check("verify_x86_64_prologue accepts optional endbr64 prefix before frame prologue",
+          verify_x86_64_prologue(endbrPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kOk
+          && verify_x86_64_prologue(endbrAltPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kOk);
+    check("planted negative: altered prologue bytes (and endbr64 + garbage) fail closed",
+          verify_x86_64_prologue(badPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kPrologueInvalid
+          && verify_x86_64_prologue(endbrBadPrologue, kDiskFbHe + kSlide, slidTextLo, slidTextHi) == LateBindStatus::kPrologueInvalid);
+    check("planted negative: address outside owning __TEXT fails closed even with endbr64",
+          verify_x86_64_prologue(goodPrologue, slidTextHi + 0x100ULL, slidTextLo, slidTextHi) == LateBindStatus::kPrologueOutsideText
+          && verify_x86_64_prologue(endbrPrologue, slidTextHi + 0x100ULL, slidTextLo, slidTextHi) == LateBindStatus::kPrologueOutsideText);
 
     // 6. Gate 2B: 350-slot IOFramebuffer vtable structural check + planted defects
     constexpr uintptr_t kPureAddr = static_cast<uintptr_t>(0xFFFFFF8000123450ULL);
