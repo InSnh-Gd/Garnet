@@ -163,6 +163,7 @@ garnet_pmap_t     *gKernelPmapPtr     { nullptr };
 volatile uint32_t  gBootLatch         { rdna4latch::kLatchUnset };
 volatile uint32_t  gFailLogged        { 0u };
 volatile uint32_t  gValidLogged       { 0u };
+volatile uint32_t  gSurfLogged        { 0u };
 MetaCache          gMeta              {};
 GarnetOffsetProber gProber            {};
 GarnetResEntry    *gResTable          { nullptr };
@@ -291,6 +292,13 @@ void log_prober_transition(const GarnetOffsetProber &p) {
                   p.off.off_sm_md, p.off.off_res_dc, p.off.off_dc_surf,
                   p.off.off_res_storage, p.off.off_vm_res,
                   gMeta.memGetLenSlot,
+                  p.off.off_surf_w, p.off.off_surf_h, p.off.off_surf_bpr, p.off.off_surf_id);
+    }
+    if (p.is_valid() && p.off.has_surf_geom && p.off.has_surf_id &&
+        OSCompareAndSwap(0u, 1u, &gSurfLogged)) {
+        IORES_LOG("offset prober SURFACE LATCHED: surf_sz=0x%x stor=+0x%x "
+                  "surf_w=+0x%x surf_h=+0x%x surf_bpr=+0x%x surf_id=+0x%x",
+                  p.off.surf_size, p.off.off_res_storage,
                   p.off.off_surf_w, p.off.off_surf_h, p.off.off_surf_bpr, p.off.off_surf_id);
     }
 }

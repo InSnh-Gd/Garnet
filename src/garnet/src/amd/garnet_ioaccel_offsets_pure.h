@@ -933,7 +933,10 @@ struct GarnetOffsetProber {
         }
 
         // Wait until a surface with distinct geometry arrives before latching or failing.
-        if (width == geom_cands.firstW || height == geom_cands.firstH || bpr == geom_cands.firstBpr) {
+        // Also require at least one non-square surface (w != h) so width and height
+        // slots never alias across two square surfaces.
+        if (width == geom_cands.firstW || height == geom_cands.firstH || bpr == geom_cands.firstBpr ||
+            (width == height && geom_cands.firstW == geom_cands.firstH)) {
             return true;
         }
 
@@ -942,19 +945,65 @@ struct GarnetOffsetProber {
         geom_cands.bprCands.intersect_with(curBpr);
         geom_cands.obsCount = 2u;
 
-        if (geom_cands.wCands.count != 1u) {
-            return fail(ProbeField::kSurfGeom, geom_cands.wCands.count);
-        }
-        if (geom_cands.hCands.count != 1u) {
-            return fail(ProbeField::kSurfGeom, geom_cands.hCands.count);
-        }
-        if (geom_cands.bprCands.count != 1u) {
-            return fail(ProbeField::kSurfGeom, geom_cands.bprCands.count);
+        const uint32_t wc = geom_cands.wCands.count;
+        const uint32_t hc = geom_cands.hCands.count;
+        const uint32_t bc = geom_cands.bprCands.count;
+        if (wc == 0u || wc > 2u) return fail(ProbeField::kSurfGeom, wc);
+        if (hc == 0u || hc > 2u) return fail(ProbeField::kSurfGeom, hc);
+        if (bc == 0u || bc > 2u) return fail(ProbeField::kSurfGeom, bc);
+
+        uint32_t ow = 0u, oh = 0u, ob = 0u;
+        if (wc == 1u && hc == 1u && bc == 1u) {
+            ow = geom_cands.wCands.offs[0];
+            oh = geom_cands.hCands.offs[0];
+            ob = geom_cands.bprCands.offs[0];
+        } else if (wc == 2u && hc == 2u && bc == 2u) {
+            // Single-plane IOSurface holds both top-level (width, height, bpr) and an
+            // inline fPlanes[0] copy with identical values across all distinct 2D surfaces.
+            // Prefer a unique contiguous stride-8 or stride-4 triple (ow, ow+s, ow+2s);
+            // otherwise fall back to the lowest strictly ordered triple (ow < oh < ob).
+            uint32_t contigHits = 0u;
+            uint32_t cw = 0u, ch = 0u, cb = 0u;
+            for (uint32_t si = 0u; si < 2u; ++si) {
+                const uint32_t stride = (si == 0u) ? 8u : 4u;
+                for (uint32_t i = 0u; i < wc; ++i) {
+                    const uint32_t wOff = geom_cands.wCands.offs[i];
+                    if (geom_cands.hCands.contains(wOff + stride) &&
+                        geom_cands.bprCands.contains(wOff + 2u * stride)) {
+                        ++contigHits;
+                        cw = wOff;
+                        ch = wOff + stride;
+                        cb = wOff + 2u * stride;
+                    }
+                }
+            }
+            if (contigHits == 1u) {
+                ow = cw;
+                oh = ch;
+                ob = cb;
+            } else {
+                // Lowest strictly ordered triple (ow < oh < ob) among the two mirrored copies.
+                bool found = false;
+                for (uint32_t i = 0u; i < wc && !found; ++i) {
+                    for (uint32_t j = 0u; j < hc && !found; ++j) {
+                        if (geom_cands.hCands.offs[j] <= geom_cands.wCands.offs[i]) continue;
+                        for (uint32_t k = 0u; k < bc && !found; ++k) {
+                            if (geom_cands.bprCands.offs[k] <= geom_cands.hCands.offs[j]) continue;
+                            ow = geom_cands.wCands.offs[i];
+                            oh = geom_cands.hCands.offs[j];
+                            ob = geom_cands.bprCands.offs[k];
+                            found = true;
+                        }
+                    }
+                }
+                if (!found) return fail(ProbeField::kSurfGeom, 2u);
+            }
+        } else {
+            // Partial ambiguity (only 1 or 2 of the 3 fields duplicated) -> fail closed.
+            const uint32_t badCount = (wc != 1u) ? wc : (hc != 1u) ? hc : bc;
+            return fail(ProbeField::kSurfGeom, badCount);
         }
 
-        const uint32_t ow = geom_cands.wCands.offs[0];
-        const uint32_t oh = geom_cands.hCands.offs[0];
-        const uint32_t ob = geom_cands.bprCands.offs[0];
         if (ow == oh || ow == ob || oh == ob) {
             return fail(ProbeField::kSurfGeom, 2u);
         }
@@ -1000,9 +1049,10 @@ struct GarnetOffsetProber {
 
         id_cands.idCands.intersect_with(curId);
         id_cands.obsCount = 2u;
-        if (id_cands.idCands.count != 1u) {
+        if (id_cands.idCands.count == 0u || id_cands.idCands.count > 2u) {
             return fail(ProbeField::kSurfId, id_cands.idCands.count);
         }
+        // Accept unique match (or lowest offset if IOSurface mirrors ID into 2 identical fields).
         off.off_surf_id = id_cands.idCands.offs[0];
         off.has_surf_id = true;
         return true;

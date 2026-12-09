@@ -509,6 +509,84 @@ void test_offset_prober_fail_closed() {
         arena->resWrapPtr  = 0ull;
         arena->resWrap2Ptr = 0ull;
     }
+
+    // 11. IOSurface dual-copy geometry (top-level contiguous +0x58/+0x60/+0x68 AND inline
+    //     fPlanes[0] +0xA8/+0xB0/+0xC8), square-surface deferral, mirrored ID, and >2 fail-closed.
+    {
+        // 11a. Realistic IOSurface (0x3E0 bytes) with top-level (+0x58,+0x60,+0x68) and
+        //      inline plane-0 (+0xA8,+0xB0,+0xC8) holding identical (w, h, bpr) across surfaces.
+        *prober = GarnetOffsetProber{};
+        std::memset(arena->mem, 0, sizeof(arena->mem));
+        const uint32_t s1 = 0x5000u;
+        const uint32_t s2 = 0x6000u;
+        arena->surfPtr  = arena->addr(s1);
+        arena->surf2Ptr = arena->addr(s2);
+        // Surface 1: 128x64 bpr=512 id=17
+        arena->wr32(s1 + 0x10u, 17u);
+        arena->wr64(s1 + 0x58u, 128u); arena->wr64(s1 + 0x60u, 64u); arena->wr64(s1 + 0x68u, 512u);
+        arena->wr64(s1 + 0xA8u, 128u); arena->wr64(s1 + 0xB0u, 64u); arena->wr64(s1 + 0xC8u, 512u);
+        // Surface 2: 512x256 bpr=2048 id=18
+        arena->wr32(s2 + 0x10u, 18u);
+        arena->wr64(s2 + 0x58u, 512u); arena->wr64(s2 + 0x60u, 256u); arena->wr64(s2 + 0x68u, 2048u);
+        arena->wr64(s2 + 0xA8u, 512u); arena->wr64(s2 + 0xB0u, 256u); arena->wr64(s2 + 0xC8u, 2048u);
+
+        assert(prober->probe_iosurface_geom(*arena, arena->surfPtr, 0x3E0u, 128u, 64u, 512u));
+        assert(!prober->off.has_surf_geom);
+        assert(prober->probe_iosurface_geom(*arena, arena->surf2Ptr, 0x3E0u, 512u, 256u, 2048u));
+        assert(!prober->is_failed() && prober->off.has_surf_geom);
+        assert(prober->off.off_surf_w == 0x58u && prober->off.off_surf_h == 0x60u &&
+               prober->off.off_surf_bpr == 0x68u);
+        assert(prober->probe_iosurface_id(*arena, arena->surfPtr, 0x3E0u, 17u));
+        assert(prober->probe_iosurface_id(*arena, arena->surf2Ptr, 0x3E0u, 18u));
+        assert(!prober->is_failed() && prober->off.has_surf_id && prober->off.off_surf_id == 0x10u);
+
+        // 11b. Two consecutive square surfaces (256x256 then 512x512) defer instead of failing
+        //      on 4-way w/h aliasing; subsequent non-square 384x192 latches cleanly!
+        *prober = GarnetOffsetProber{};
+        std::memset(arena->mem, 0, sizeof(arena->mem));
+        arena->wr64(s1 + 0x58u, 256u); arena->wr64(s1 + 0x60u, 256u); arena->wr64(s1 + 0x68u, 1024u);
+        arena->wr64(s1 + 0xA8u, 256u); arena->wr64(s1 + 0xB0u, 256u); arena->wr64(s1 + 0xC8u, 1024u);
+        arena->wr64(s2 + 0x58u, 512u); arena->wr64(s2 + 0x60u, 512u); arena->wr64(s2 + 0x68u, 2048u);
+        arena->wr64(s2 + 0xA8u, 512u); arena->wr64(s2 + 0xB0u, 512u); arena->wr64(s2 + 0xC8u, 2048u);
+        assert(prober->probe_iosurface_geom(*arena, arena->surfPtr, 0x3E0u, 256u, 256u, 1024u));
+        assert(prober->probe_iosurface_geom(*arena, arena->surf2Ptr, 0x3E0u, 512u, 512u, 2048u));
+        assert(!prober->is_failed() && !prober->off.has_surf_geom);
+        // Non-square surface resolves cleanly!
+        arena->wr64(s2 + 0x58u, 384u); arena->wr64(s2 + 0x60u, 192u); arena->wr64(s2 + 0x68u, 1536u);
+        arena->wr64(s2 + 0xA8u, 384u); arena->wr64(s2 + 0xB0u, 192u); arena->wr64(s2 + 0xC8u, 1536u);
+        assert(prober->probe_iosurface_geom(*arena, arena->surf2Ptr, 0x3E0u, 384u, 192u, 1536u));
+        assert(!prober->is_failed() && prober->off.has_surf_geom &&
+               prober->off.off_surf_w == 0x58u && prober->off.off_surf_h == 0x60u &&
+               prober->off.off_surf_bpr == 0x68u);
+
+        // 11c. 3 copies of (w, h, bpr) -> fail closed!
+        *prober = GarnetOffsetProber{};
+        std::memset(arena->mem, 0, sizeof(arena->mem));
+        arena->wr64(s1 + 0x58u, 128u); arena->wr64(s1 + 0x60u, 64u); arena->wr64(s1 + 0x68u, 512u);
+        arena->wr64(s1 + 0xA8u, 128u); arena->wr64(s1 + 0xB0u, 64u); arena->wr64(s1 + 0xC8u, 512u);
+        arena->wr64(s1 + 0x108u, 128u); arena->wr64(s1 + 0x110u, 64u); arena->wr64(s1 + 0x118u, 512u);
+        arena->wr64(s2 + 0x58u, 512u); arena->wr64(s2 + 0x60u, 256u); arena->wr64(s2 + 0x68u, 2048u);
+        arena->wr64(s2 + 0xA8u, 512u); arena->wr64(s2 + 0xB0u, 256u); arena->wr64(s2 + 0xC8u, 2048u);
+        arena->wr64(s2 + 0x108u, 512u); arena->wr64(s2 + 0x110u, 256u); arena->wr64(s2 + 0x118u, 2048u);
+        assert(prober->probe_iosurface_geom(*arena, arena->surfPtr, 0x3E0u, 128u, 64u, 512u));
+        assert(!prober->probe_iosurface_geom(*arena, arena->surf2Ptr, 0x3E0u, 512u, 256u, 2048u));
+        assert(prober->is_failed() && prober->fail_field == ProbeField::kSurfGeom && prober->fail_matches == 3u);
+
+        // 11d. Mirrored IOSurfaceID (2 identical slots -> lowest offset); 3 slots -> fail closed!
+        *prober = GarnetOffsetProber{};
+        std::memset(arena->mem, 0, sizeof(arena->mem));
+        arena->wr32(s1 + 0x10u, 17u); arena->wr32(s1 + 0x44u, 17u);
+        arena->wr32(s2 + 0x10u, 18u); arena->wr32(s2 + 0x44u, 18u);
+        assert(prober->probe_iosurface_id(*arena, arena->surfPtr, 0x3E0u, 17u));
+        assert(prober->probe_iosurface_id(*arena, arena->surf2Ptr, 0x3E0u, 18u));
+        assert(!prober->is_failed() && prober->off.has_surf_id && prober->off.off_surf_id == 0x10u);
+
+        *prober = GarnetOffsetProber{};
+        arena->wr32(s1 + 0x80u, 17u); arena->wr32(s2 + 0x80u, 18u);
+        assert(prober->probe_iosurface_id(*arena, arena->surfPtr, 0x3E0u, 17u));
+        assert(!prober->probe_iosurface_id(*arena, arena->surf2Ptr, 0x3E0u, 18u));
+        assert(prober->is_failed() && prober->fail_field == ProbeField::kSurfId && prober->fail_matches == 3u);
+    }
 }
 
 void test_gating_layout_and_placement() {
