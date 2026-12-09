@@ -1249,7 +1249,12 @@ if [ "$has_vadriver" -eq 1 ]; then
     va_dst="$R/Library/GPUBundles/$VADRIVER_BUNDLE"
     install_gpubundle_inplace_or_replace "$vadriver_src" "$va_dst" "MacOS/$VADRIVER_EXECUTABLE"
     # Enforce root:wheel and non-group/world-writable 0755/0644 modes for kernel MACF allowlist checks.
-    chmod -R u=rwX,go=rX "$va_dst/Contents"
+    if sip_fs_protections_disabled; then
+        chmod -R u=rwX,go=rX "$va_dst"
+        chmod 755 "$va_dst"
+    else
+        chmod -R u=rwX,go=rX "$va_dst/Contents"
+    fi
     chmod 755 "$va_dst/Contents" "$va_dst/Contents/MacOS" "$va_dst/Contents/MacOS/$VADRIVER_EXECUTABLE"
     [ ! -d "$va_dst/Contents/Resources" ] || chmod 755 "$va_dst/Contents/Resources"
     chmod 644 "$va_dst/Contents/Info.plist"
