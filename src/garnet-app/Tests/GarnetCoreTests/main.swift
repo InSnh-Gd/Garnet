@@ -747,7 +747,7 @@ struct GarnetCoreTestsRunner {
         var garnetTestMetricsStdout = "clocks  gfx 3200 MHz  soc 1200 MHz  mem 1250 MHz  fclk 1800 MHz\n"
         var pciCompatIoreg = "\"GarnetPCIBarCompat,MatchMode\" = \"exact-uuid\"\n\"GarnetPCIBarCompat,IOPCIFamilyUUID\" = \"227771C6-ADC2-30C7-8408-263F723CF81C\""
         var amfiAnchorIoreg = ""
-        var kmutilLoaded = "org.garnet.driver\norg.garnet.accel\norg.garnet.pcibarcompat"
+        var kmutilLoaded = "org.garnet.driver\norg.garnet.hdau\norg.garnet.accel\norg.garnet.pcibarcompat\norg.garnet.smc"
         var foreignAuxKexts: [(bundleID: String, bundlePath: String)] = []
         var failKmutilCreate = false
         var failGarnetTest = false
@@ -757,7 +757,7 @@ struct GarnetCoreTestsRunner {
         var nvramDeleteNoop = false
         var nvramWriteFail = false
         var nvramWriteNoop = false
-        var hdauIoreg = "+-o GarnetHDAU  <class GarnetHDAU>\n"
+        var hdauIoreg = "+-o GarnetHDAU  <class GarnetHDAU>\n  {\n    \"Garnet,HDAUState\" = \"ready\"\n  }\n"
         var bootFbHoldIoreg = "+-o GarnetBootFramebufferHold  <class GarnetBootFramebufferHold>\n"
         var dmesgStdout = "Garnet: early boot msgbuf for /Users/alice/test\n"
         var logBootHistory24hStdout: String?
@@ -4924,10 +4924,12 @@ struct GarnetCoreTestsRunner {
         do { try OpenCoreValidator.verifyBootKCLateBindKext(at: badLiluLinkKext, expectedBundleID: "org.garnet.driver", expectedExecutable: "Garnet") } catch { refusedLiluLink = true }
         check("BootKC gate refuses core kext linking as.vit9696.Lilu", refusedLiluLink)
 
-        // 2. Valid BootKC late-bind Garnet.kext + GarnetAccel.kext pass configure & validate with csr-active-config = 0x00000000
+        // 2. Valid BootKC late-bind Garnet.kext + GarnetHDAU.kext + GarnetAccel.kext pass configure & validate with csr-active-config = 0x00000000
         let gKext = bootkcDir.appendingPathComponent("Garnet.kext")
+        let hKext = bootkcDir.appendingPathComponent("GarnetHDAU.kext")
         let aKext = bootkcDir.appendingPathComponent("GarnetAccel.kext")
         try fm.createDirectory(at: gKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: hKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: aKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try writePlist([
             "CFBundleIdentifier": "org.garnet.driver",
@@ -4936,6 +4938,13 @@ struct GarnetCoreTestsRunner {
             "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
         ], to: gKext.appendingPathComponent("Contents/Info.plist"))
         try Data("garnet-bootkc".utf8).write(to: gKext.appendingPathComponent("Contents/MacOS/Garnet"))
+        try writePlist([
+            "CFBundleIdentifier": "org.garnet.hdau",
+            "CFBundleExecutable": "GarnetHDAU",
+            "GarnetBootKCLateBind": true,
+            "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
+        ], to: hKext.appendingPathComponent("Contents/Info.plist"))
+        try Data("hdau-bootkc".utf8).write(to: hKext.appendingPathComponent("Contents/MacOS/GarnetHDAU"))
         try writePlist([
             "CFBundleIdentifier": "org.garnet.accel",
             "CFBundleExecutable": "GarnetAccel",
@@ -4959,8 +4968,9 @@ struct GarnetCoreTestsRunner {
         let enabledEntries = kAdd.filter { ($0["Enabled"] as? Bool) == true }
         let enabledNames = enabledEntries.compactMap { $0["BundlePath"] as? String }
         let garnetEntry = enabledEntries.first { ($0["BundlePath"] as? String) == "Garnet.kext" }
+        let hdauEntry = enabledEntries.first { ($0["BundlePath"] as? String) == "GarnetHDAU.kext" }
         let accelEntry = enabledEntries.first { ($0["BundlePath"] as? String) == "GarnetAccel.kext" }
-        check("BootKC configure stages Garnet + GarnetAccel in exact order with kernel bounds, strips amfi=0x80, and sets csr-active-config = 0x00000000",
+        check("BootKC configure stages Garnet + GarnetHDAU + GarnetAccel in exact order with kernel bounds, strips amfi=0x80, and sets csr-active-config = 0x00000000",
               cfgRes.report.valid
               && cfgRes.installMode == .bootkc
               && cfgRes.bootKCGarnetInstalledPath != nil
@@ -4969,6 +4979,8 @@ struct GarnetCoreTestsRunner {
               && !bootArgsOut.contains("amfi=0x80")
               && (garnetEntry?["MinKernel"] as? String) == "24.0.0"
               && (garnetEntry?["MaxKernel"] as? String) == "25.99.99"
+              && (hdauEntry?["MinKernel"] as? String) == "24.0.0"
+              && (hdauEntry?["MaxKernel"] as? String) == "25.99.99"
               && (accelEntry?["MinKernel"] as? String) == "24.0.0"
               && (accelEntry?["MaxKernel"] as? String) == "25.99.99"
               && enabledNames == [
@@ -4978,6 +4990,7 @@ struct GarnetCoreTestsRunner {
                   "VirtualSMC.kext",
                   "GarnetPCIBarCompat.kext",
                   "Garnet.kext",
+                  "GarnetHDAU.kext",
                   "GarnetAccel.kext"
               ])
 
@@ -4997,11 +5010,12 @@ struct GarnetCoreTestsRunner {
               && afterPowerCSR == Data([0x00, 0x00, 0x00, 0x00])
               && afterPowerKexts == enabledNames)
 
-        // 3. Restore removes verified BootKC Garnet.kext + GarnetAccel.kext while preserving Lilu + AMFIAnchor
+        // 3. Restore removes verified BootKC Garnet.kext + GarnetHDAU.kext + GarnetAccel.kext while preserving Lilu + AMFIAnchor
         let restRes = try OpenCoreValidator.restore(targetURL: cfgURL, stripOnly: true)
-        check("OC restore removes BootKC Garnet.kext & GarnetAccel.kext while preserving Lilu/AMFIAnchor",
+        check("OC restore removes BootKC Garnet.kext, GarnetHDAU.kext & GarnetAccel.kext while preserving Lilu/AMFIAnchor",
               restRes.stripOnly
               && !fm.fileExists(atPath: kextsDir.appendingPathComponent("Garnet.kext").path)
+              && !fm.fileExists(atPath: kextsDir.appendingPathComponent("GarnetHDAU.kext").path)
               && !fm.fileExists(atPath: kextsDir.appendingPathComponent("GarnetAccel.kext").path)
               && fm.fileExists(atPath: kextsDir.appendingPathComponent("Lilu.kext").path)
               && fm.fileExists(atPath: kextsDir.appendingPathComponent("AMFIAnchor.kext").path))
@@ -5716,6 +5730,10 @@ struct GarnetCoreTestsRunner {
         )
         mock.calls.removeAll()
 
+        let statusCheck = DiagnosticsManager.collectStatus(env: rootEnv)
+        check("DiagnosticsManager.collectStatus reports GarnetHDAU, Garnet,HDAUState, and SMCGarnetGPU",
+              statusCheck.hdauLoaded && statusCheck.hdauState == "ready" && statusCheck.smcLoaded)
+
         let rootArchive = root.appendingPathComponent("root-diag.tar.gz")
         _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: rootArchive, env: rootEnv, payloadURL: fix.payloadDir)
         let rootExtract = root.appendingPathComponent("root-extract")
@@ -5803,6 +5821,7 @@ struct GarnetCoreTestsRunner {
             try runOpenGLRoutingTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runCacheJanitorTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runFXPluginManagerTests(tempRoot: tempRoot)
+            try runFanControlTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runOptionalRealKCChecks()
         } catch {
             failed += 1

@@ -992,6 +992,124 @@ elif mode == "set-manifest-target":
             lines.append(f"{sha(f)}  {f.name}\n")
         (fw / "manifest.sha256").write_text("".join(lines))
     write_checksums(payload)
+elif mode == "add-hdau-payload":
+    ver = sys.argv[3] if len(sys.argv) > 3 else "0.0.673"
+    variant = sys.argv[4] if len(sys.argv) > 4 else "valid"
+    hdau_libs = {"com.apple.iokit.IOPCIFamily": "2.9", "com.apple.kpi.iokit": "20.0.0"}
+    if variant == "lilu-dep":
+        hdau_libs[lilu_id] = "1.7.2"
+    target = payload / "GarnetHDAU.kext"
+    shutil.rmtree(target, ignore_errors=True)
+    kext(target, "org.garnet.hdau", "GarnetHDAU", ver, hdau_libs)
+    write_checksums(payload)
+elif mode == "add-bootkc-hdau-payload":
+    ver = sys.argv[3] if len(sys.argv) > 3 else "0.2.1"
+    variant = sys.argv[4] if len(sys.argv) > 4 else "valid"
+    bk = payload / "optional/bootkc"
+    hdau_libs = {"com.apple.iokit.IOPCIFamily": "2.9", "com.apple.kpi.iokit": "20.0.0"}
+    if variant == "lilu-dep":
+        hdau_libs[lilu_id] = "1.7.2"
+    target = bk / "GarnetHDAU.kext"
+    shutil.rmtree(target, ignore_errors=True)
+    kext(target, "org.garnet.hdau", "GarnetHDAU", ver, hdau_libs)
+    if variant != "missing-latebind":
+        p = target / "Contents/Info.plist"
+        info = load(p)
+        info["GarnetBootKCLateBind"] = True
+        dump(p, info)
+    if variant == "garnet-lilu-dep":
+        gp = bk / garnet / "Contents/Info.plist"
+        ginfo = load(gp)
+        ginfo.setdefault("OSBundleLibraries", {})[lilu_id] = "1.7.2"
+        dump(gp, ginfo)
+    write_checksums(payload)
+elif mode == "add-smc-payload":
+    variant = sys.argv[3] if len(sys.argv) > 3 else "valid"
+    smc_libs = {
+        lilu_id: "1.7.2",
+        "as.vit9696.VirtualSMC": "1.3.8",
+        "com.apple.kpi.bsd": "20.0",
+        "com.apple.kpi.iokit": "20.0",
+        "com.apple.kpi.libkern": "20.0",
+        "com.apple.kpi.mach": "20.0",
+    }
+    if variant == "forbidden-garnet-dep":
+        smc_libs[garnet_id] = "0.2.6"
+    elif variant == "non-whitelisted-lib":
+        smc_libs["com.example.other"] = "1.0.0"
+    elif variant == "missing-lilu-lib":
+        smc_libs.pop(lilu_id)
+    elif variant == "missing-vsmc-lib":
+        smc_libs.pop("as.vit9696.VirtualSMC")
+    target = payload / "optional/SMCGarnetGPU.kext"
+    shutil.rmtree(target, ignore_errors=True)
+    kext(target, "org.garnet.smc", "SMCGarnetGPU", "0.2.6", smc_libs)
+    write_checksums(payload)
+elif mode == "add-virtualsmc-to-esp":
+    order = sys.argv[3] if len(sys.argv) > 3 else "after-lilu"
+    kext(esp / "Kexts/VirtualSMC.kext", "as.vit9696.VirtualSMC", "VirtualSMC", "1.3.8")
+    cfg = load(config_path)
+    entries = [item for item in cfg["Kernel"]["Add"] if item["BundlePath"] != "VirtualSMC.kext"]
+    if order == "before-lilu":
+        entries.insert(0, entry("VirtualSMC.kext", True))
+    else:
+        lilu_idx = next((i for i, item in enumerate(entries) if item["BundlePath"] == "Lilu.kext"), 0)
+        entries.insert(lilu_idx + 1, entry("VirtualSMC.kext", True))
+    cfg["Kernel"]["Add"] = entries
+    dump(config_path, cfg)
+    shutil.copy2(config_path, base_arg / "config-before.plist")
+elif mode == "check-hdau-smc-auxkc":
+    smc_expected = sys.argv[3] if len(sys.argv) > 3 else "enabled"
+    assert (root / "Library/Extensions/GarnetHDAU.kext/Contents/MacOS/GarnetHDAU").is_file()
+    assert not (root / "Library/Extensions/SMCGarnetGPU.kext").exists()
+    assert not (esp / "Kexts/GarnetHDAU.kext").exists()
+    assert (esp / "Kexts/SMCGarnetGPU.kext/Contents/MacOS/SMCGarnetGPU").is_file()
+    ids = aux_ids()
+    assert set(ids) == {garnet_id, "org.garnet.hdau", accel_id, "com.example.foreign"}, ids
+    entries = config_entries()
+    assert not by_name(entries, "GarnetHDAU.kext"), entries
+    smc_entries = by_name(entries, "SMCGarnetGPU.kext")
+    assert len(smc_entries) == 1, entries
+    if smc_expected == "enabled":
+        assert smc_entries[0]["Enabled"] is True, smc_entries[0]
+        vsmc_idx = next(i for i, item in enumerate(entries) if item["BundlePath"] == "VirtualSMC.kext")
+        smc_idx = next(i for i, item in enumerate(entries) if item["BundlePath"] == "SMCGarnetGPU.kext")
+        assert smc_idx == vsmc_idx + 1, (vsmc_idx, smc_idx, [e["BundlePath"] for e in entries])
+        assert smc_entries[0]["MinKernel"] == "20.0.0" and smc_entries[0]["MaxKernel"] == "25.99.99", smc_entries[0]
+    else:
+        assert smc_entries[0]["Enabled"] is False, smc_entries[0]
+elif mode == "check-hdau-smc-bootkc":
+    assert (esp / "Kexts/GarnetHDAU.kext/Contents/MacOS/GarnetHDAU").is_file()
+    assert (esp / "Kexts/SMCGarnetGPU.kext/Contents/MacOS/SMCGarnetGPU").is_file()
+    assert not (root / "Library/Extensions/GarnetHDAU.kext").exists()
+    assert not (root / "Library/Extensions/SMCGarnetGPU.kext").exists()
+    entries = config_entries()
+    enabled_names = [item["BundlePath"] for item in entries if item.get("Enabled") is True]
+    assert enabled_names == [
+        "Lilu.kext",
+        "AMFIAnchor.kext",
+        "GarnetAnchorInjector.kext",
+        "WhateverGreen.kext",
+        "VirtualSMC.kext",
+        "SMCGarnetGPU.kext",
+        "GarnetPCIBarCompat.kext",
+        "Garnet.kext",
+        "GarnetHDAU.kext",
+        "GarnetAccel.kext",
+    ], enabled_names
+    h_ent = by_name(entries, "GarnetHDAU.kext")[0]
+    assert h_ent["MinKernel"] == "24.0.0" and h_ent["MaxKernel"] == "25.99.99", h_ent
+elif mode == "check-hdau-smc-uninstalled":
+    assert not (root / "Library/Extensions/GarnetHDAU.kext").exists()
+    assert not (esp / "Kexts/GarnetHDAU.kext").exists()
+    assert not (esp / "Kexts/SMCGarnetGPU.kext").exists()
+    entries = config_entries()
+    assert not by_name(entries, "GarnetHDAU.kext"), entries
+    assert not by_name(entries, "SMCGarnetGPU.kext"), entries
+    assert by_name(entries, "Lilu.kext"), entries
+    assert (esp / "Kexts/Lilu.kext").is_dir()
+    if (esp / "Kexts/VirtualSMC.kext").exists():
+        assert by_name(entries, "VirtualSMC.kext"), entries
 else:
     sys.exit("unknown assertion mode: " + mode)
 PY
@@ -2230,6 +2348,132 @@ SH
         deploy uninstall
 }
 
+case_hdau_smc_auxkc_install_and_uninstall() {
+    # 1. Without VirtualSMC in config.plist, SMCGarnetGPU.kext is staged with Enabled=false + notice.
+    fresh hdau-smc-auxkc-no-vsmc
+    check add-hdau-payload 0.0.673 valid
+    check add-smc-payload valid
+    before_check
+    deploy install --check
+    assert_check_unchanged
+    grep -Fq 'staged SMCGarnetGPU.kext with Enabled=false' "$base/output"
+    deploy install
+    check check-hdau-smc-auxkc disabled
+
+    # 2. VirtualSMC ordered before Lilu keeps SMCGarnetGPU.kext disabled.
+    fresh hdau-smc-auxkc-bad-vsmc-order
+    check add-virtualsmc-to-esp before-lilu
+    check add-hdau-payload 0.0.673 valid
+    check add-smc-payload valid
+    deploy install
+    check check-hdau-smc-auxkc disabled
+
+    # 3. With Lilu < VirtualSMC enabled, SMCGarnetGPU.kext is auto-enabled right after VirtualSMC.
+    fresh hdau-smc-auxkc-with-vsmc
+    check add-virtualsmc-to-esp after-lilu
+    check add-hdau-payload 0.0.673 valid
+    check add-smc-payload valid
+    deploy install
+    grep -Fq 'enabled SMCGarnetGPU.kext after VirtualSMC.kext' "$base/output"
+    check check-hdau-smc-auxkc enabled
+
+    # 4. Uninstall cleanly removes GarnetHDAU.kext (AuxKC + /L/E) and SMCGarnetGPU.kext (EFI/OC/Kexts + Kernel.Add).
+    deploy uninstall
+    check check-hdau-smc-uninstalled
+    python3 - "$base/root/Library/KernelCollections/AuxiliaryKernelExtensions.kc" <<'PY'
+import plistlib, sys
+ids = {item["CFBundleIdentifier"] for item in plistlib.loads(open(sys.argv[1], "rb").read())["_PrelinkInfoDictionary"]}
+assert ids == {"com.example.foreign"}, ids
+PY
+}
+
+case_hdau_smc_bootkc_install_and_uninstall() {
+    fresh hdau-smc-bootkc
+    check add-bootkc-payload valid
+    check add-virtualsmc-to-esp after-lilu
+    check add-hdau-payload 0.0.673 valid
+    check add-bootkc-hdau-payload 0.2.1 valid
+    check add-smc-payload valid
+    check seed-bootkc-foreign-only-aux
+    before_check
+    deploy install --check --mode bootkc
+    assert_check_unchanged
+    grep -Fq 'BOOTKC_KERNEL_ADD=Garnet.kext GarnetHDAU.kext GarnetAccel.kext' "$base/output"
+
+    deploy install --mode bootkc
+    check check-hdau-smc-bootkc
+
+    deploy uninstall
+    check check-hdau-smc-uninstalled
+}
+
+case_hdau_smc_security_and_version_gates() {
+    # 1. verify_vsmc_plugin_kext rejects org.garnet.* dependency, non-whitelisted library, or missing Lilu/VirtualSMC.
+    fresh smc-reject-garnet-dep
+    check add-smc-payload forbidden-garnet-dep
+    before_check
+    expect_failure 'declaring forbidden Garnet dependency: org.garnet.driver' deploy install --check
+    assert_check_unchanged
+
+    fresh smc-reject-non-whitelisted
+    check add-smc-payload non-whitelisted-lib
+    before_check
+    expect_failure 'declaring non-whitelisted library: com.example.other' deploy install --check
+    assert_check_unchanged
+
+    fresh smc-reject-missing-lilu
+    check add-smc-payload missing-lilu-lib
+    before_check
+    expect_failure 'must declare as.vit9696.Lilu' deploy install --check
+    assert_check_unchanged
+
+    fresh smc-reject-missing-vsmc
+    check add-smc-payload missing-vsmc-lib
+    before_check
+    expect_failure 'must declare as.vit9696.VirtualSMC' deploy install --check
+    assert_check_unchanged
+
+    # 2. verify_bootkc_kext STILL rejects as.vit9696.Lilu on both Garnet.kext and GarnetHDAU.kext.
+    fresh bootkc-garnet-lilu-still-rejected
+    check add-bootkc-payload valid
+    check add-bootkc-hdau-payload 0.2.1 garnet-lilu-dep
+    before_check
+    expect_failure 'Refusing BootKC kext BootKC Garnet.kext that declares forbidden library as.vit9696.Lilu' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    fresh bootkc-hdau-lilu-rejected
+    check add-bootkc-payload valid
+    check add-bootkc-hdau-payload 0.2.1 lilu-dep
+    before_check
+    expect_failure 'Refusing BootKC kext BootKC GarnetHDAU.kext that declares forbidden library as.vit9696.Lilu' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    # 3. AuxKC GarnetHDAU.kext declaring Lilu is also rejected.
+    fresh auxkc-hdau-lilu-rejected
+    check add-hdau-payload 0.0.673 lilu-dep
+    before_check
+    expect_failure 'Payload GarnetHDAU.kext must not declare a Lilu dependency' deploy install --check
+    assert_check_unchanged
+
+    # 4. CFBundleVersion lockstep mismatch between Garnet.kext and GarnetHDAU.kext fails in both AuxKC and BootKC.
+    fresh auxkc-hdau-version-mismatch
+    check add-hdau-payload 0.0.999 valid
+    before_check
+    expect_failure 'Payload Garnet.kext (0.0.673) and GarnetHDAU.kext (0.0.999) CFBundleVersion mismatch' \
+        deploy install --check
+    assert_check_unchanged
+
+    fresh bootkc-hdau-version-mismatch
+    check add-bootkc-payload valid
+    check add-bootkc-hdau-payload 0.2.9 valid
+    before_check
+    expect_failure 'BootKC Garnet.kext (0.2.1) and GarnetHDAU.kext (0.2.9) CFBundleVersion mismatch' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+}
+
 base=
 failures=0
 run_case() {
@@ -2299,5 +2543,8 @@ run_case z11-post-install-watchdog-nvram-arming case_post_install_watchdog_nvram
 run_case z12-rdna4-navi48-no-flag-install case_rdna4_navi48_no_flag_install
 run_case z13-uninstall-clears-watchdog-nvram case_uninstall_clears_watchdog_nvram
 run_case z14-bootkc-sip-gpubundles-gate case_bootkc_sip_gpubundles_gate
-printf 'DEPLOY_SUITE cases=49 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z15-hdau-smc-auxkc-install-and-uninstall case_hdau_smc_auxkc_install_and_uninstall
+run_case z16-hdau-smc-bootkc-install-and-uninstall case_hdau_smc_bootkc_install_and_uninstall
+run_case z17-hdau-smc-security-and-version-gates case_hdau_smc_security_and_version_gates
+printf 'DEPLOY_SUITE cases=52 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

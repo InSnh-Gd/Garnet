@@ -28,9 +28,15 @@ aux="$R/Library/KernelCollections/AuxiliaryKernelExtensions.kc"
 GARNET_BUNDLE=Garnet.kext
 GARNET_BUNDLE_ID=org.garnet.driver
 GARNET_EXECUTABLE=Garnet
+HDAU_BUNDLE=GarnetHDAU.kext
+HDAU_BUNDLE_ID=org.garnet.hdau
+HDAU_EXECUTABLE=GarnetHDAU
 ACCEL_BUNDLE=GarnetAccel.kext
 ACCEL_BUNDLE_ID=org.garnet.accel
 ACCEL_EXECUTABLE=GarnetAccel
+SMC_BUNDLE=SMCGarnetGPU.kext
+SMC_BUNDLE_ID=org.garnet.smc
+SMC_EXECUTABLE=SMCGarnetGPU
 METAL_BUNDLE=GarnetMetal.bundle
 METAL_BUNDLE_ID=org.garnet.metal
 VADRIVER_BUNDLE=GarnetVADriver.bundle
@@ -483,6 +489,62 @@ verify_delivery_manifest() {  # $1 payload, $2 manifest -> sets MF_* globals
         fail "Payload $ACCEL_BUNDLE must not declare a Lilu dependency"
     fi
     verify_kext_kmod_abi "$payload/$ACCEL_BUNDLE" "$ACCEL_EXECUTABLE" "payload $ACCEL_BUNDLE"
+
+    if [ -e "$payload/$HDAU_BUNDLE" ] || [ -L "$payload/$HDAU_BUNDLE" ]; then
+        verify_bundle_identity "$payload/$HDAU_BUNDLE" "$HDAU_BUNDLE_ID" "$HDAU_EXECUTABLE" \
+            "payload $HDAU_BUNDLE"
+        if actual=$(bundle_value "$payload/$HDAU_BUNDLE" OSBundleLibraries:as.vit9696.Lilu 2>/dev/null) && [ -n "$actual" ]; then
+            fail "Payload $HDAU_BUNDLE must not declare a Lilu dependency"
+        fi
+        local garnet_ver hdau_ver
+        garnet_ver=$(bundle_value "$payload/$GARNET_BUNDLE" CFBundleVersion) \
+            || fail "payload $GARNET_BUNDLE has no CFBundleVersion"
+        hdau_ver=$(bundle_value "$payload/$HDAU_BUNDLE" CFBundleVersion) \
+            || fail "payload $HDAU_BUNDLE has no CFBundleVersion"
+        [ "$hdau_ver" = "$garnet_ver" ] \
+            || fail "Payload $GARNET_BUNDLE ($garnet_ver) and $HDAU_BUNDLE ($hdau_ver) CFBundleVersion mismatch"
+        verify_kext_kmod_abi "$payload/$HDAU_BUNDLE" "$HDAU_EXECUTABLE" "payload $HDAU_BUNDLE"
+    fi
+
+    if [ -e "$payload/optional/$SMC_BUNDLE" ] || [ -L "$payload/optional/$SMC_BUNDLE" ]; then
+        verify_bundle_identity "$payload/optional/$SMC_BUNDLE" "$SMC_BUNDLE_ID" "$SMC_EXECUTABLE" \
+            "payload optional/$SMC_BUNDLE"
+        verify_vsmc_plugin_libs "$payload/optional/$SMC_BUNDLE" "payload optional/$SMC_BUNDLE"
+        verify_kext_kmod_abi "$payload/optional/$SMC_BUNDLE" "$SMC_EXECUTABLE" "payload optional/$SMC_BUNDLE"
+    fi
+}
+# Whitelist OSBundleLibraries for VirtualSMC plugin kexts:
+# ONLY as.vit9696.Lilu, as.vit9696.VirtualSMC, and com.apple.kpi.* are allowed;
+# org.garnet.* and any unexpected library are rejected fail-closed.
+verify_vsmc_plugin_libs() {  # $1 bundle, $2 label
+    local bundle=$1 label=$2 raw libs has_lilu=0 has_vsmc=0 lib
+    raw=$($buddy -c 'Print :OSBundleLibraries' "$bundle/Contents/Info.plist" 2>/dev/null) \
+        || fail "$label is missing OSBundleLibraries"
+    libs=$(printf '%s\n' "$raw" | awk '
+        /^[[:space:]]*Dict[[:space:]]*\{/ { next }
+        /^[[:space:]]*\}[[:space:]]*$/ { next }
+        /=/ {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]*=.*$/, "", line)
+            if (length(line) > 0) print line
+        }
+    ')
+    [ -n "$libs" ] || fail "$label has empty OSBundleLibraries"
+    while IFS= read -r lib; do
+        [ -n "$lib" ] || continue
+        case "$lib" in
+            as.vit9696.Lilu) has_lilu=1 ;;
+            as.vit9696.VirtualSMC) has_vsmc=1 ;;
+            com.apple.kpi.*) ;;
+            org.garnet.*)
+                fail "Refusing VirtualSMC plugin $label declaring forbidden Garnet dependency: $lib" ;;
+            *)
+                fail "Refusing VirtualSMC plugin $label declaring non-whitelisted library: $lib" ;;
+        esac
+    done <<< "$libs"
+    [ "$has_lilu" -eq 1 ] || fail "VirtualSMC plugin $label must declare as.vit9696.Lilu"
+    [ "$has_vsmc" -eq 1 ] || fail "VirtualSMC plugin $label must declare as.vit9696.VirtualSMC"
 }
 validate_kernel_config() {  # $1 next config, $2 garnet bundle basename
     local config=$1 garnet=$2 i b e list
@@ -493,6 +555,8 @@ validate_kernel_config() {  # $1 next config, $2 garnet bundle basename
                 [ "$e" != true ] || fail "Retired kext remains enabled in Kernel.Add: $b";;
             "$garnet")
                 [ "$e" != true ] || fail "$garnet must stay in the Aux KC, not Kernel.Add";;
+            "$HDAU_BUNDLE")
+                [ "$e" != true ] || fail "$HDAU_BUNDLE must stay in the Aux KC, not Kernel.Add";;
             "$ACCEL_BUNDLE")
                 [ "$e" != true ] || fail "$ACCEL_BUNDLE must stay in the Aux KC, not Kernel.Add";;
         esac
@@ -516,7 +580,7 @@ aux_list() {  # $1 kc, $2 scratch plist
 }
 # Rebuild the Aux KC: keep every foreign extension, drop ours and retired ones, add $3.. (kext paths).
 # $1 stage dir, $2 output kc. Returns 2 when nothing would remain (caller removes the Aux KC).
-AUX_OURS="$ACCEL_BUNDLE_ID $GARNET_BUNDLE_ID com.rdna4.accelprobe com.hackintosh.RDNA4FB com.rdna4.bringup com.navi48.accelprobe com.navi48.bringup"
+AUX_OURS="$ACCEL_BUNDLE_ID $GARNET_BUNDLE_ID $HDAU_BUNDLE_ID com.rdna4.accelprobe com.hackintosh.RDNA4FB com.rdna4.bringup com.navi48.accelprobe com.navi48.bringup"
 rebuild_aux() {
     local stage=$1 out=$2 id path keep o list expected rc=0; shift 2
     local paths=()
@@ -539,6 +603,10 @@ rebuild_aux() {
             "/Library/Extensions/$GARNET_BUNDLE")
                 verify_bundle_identity "$path" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" "Aux KC addition $p"
                 printf '%s\t%s\n' "$GARNET_BUNDLE_ID" "$path" >> "$expected"
+                ;;
+            "/Library/Extensions/$HDAU_BUNDLE")
+                verify_bundle_identity "$path" "$HDAU_BUNDLE_ID" "$HDAU_EXECUTABLE" "Aux KC addition $p"
+                printf '%s\t%s\n' "$HDAU_BUNDLE_ID" "$path" >> "$expected"
                 ;;
             "/Library/Extensions/$ACCEL_BUNDLE")
                 verify_bundle_identity "$path" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" "Aux KC addition $p"
@@ -580,8 +648,8 @@ aux_has_id() {  # $1 kc, $2 id
     rm -rf "$stage"
     return 1
 }
-validate_aux() {  # $1 aux KC, $2 scratch dir; require Garnet + GarnetAccel and no legacy kexts
-    local kc=$1 stage=$2 id path garnet=0 accel=0
+validate_aux() {  # $1 aux KC, $2 scratch dir, [$3 require_hdau=0|1]; require Garnet + GarnetAccel (+ HDAU if requested)
+    local kc=$1 stage=$2 require_hdau=${3:-0} id path garnet=0 hdau=0 accel=0
     aux_list "$kc" "$stage/aux-check.plist" > "$stage/aux-check.tsv" \
         || fail 'Aux KC inspect failed after rebuild'
     while IFS=$'\t' read -r id path; do
@@ -590,6 +658,10 @@ validate_aux() {  # $1 aux KC, $2 scratch dir; require Garnet + GarnetAccel and 
                 [ "$path" = "$R/Library/Extensions/$GARNET_BUNDLE" ] \
                     || fail "Aux KC contains $GARNET_BUNDLE from an unexpected path: $path"
                 garnet=1;;
+            "$HDAU_BUNDLE_ID")
+                [ "$path" = "$R/Library/Extensions/$HDAU_BUNDLE" ] \
+                    || fail "Aux KC contains $HDAU_BUNDLE from an unexpected path: $path"
+                hdau=1;;
             "$ACCEL_BUNDLE_ID")
                 [ "$path" = "$R/Library/Extensions/$ACCEL_BUNDLE" ] \
                     || fail "Aux KC contains $ACCEL_BUNDLE from an unexpected path: $path"
@@ -600,4 +672,7 @@ validate_aux() {  # $1 aux KC, $2 scratch dir; require Garnet + GarnetAccel and 
     done < "$stage/aux-check.tsv"
     [ "$garnet" -eq 1 ] || fail "Aux KC did not adopt $GARNET_BUNDLE"
     [ "$accel" -eq 1 ] || fail "Aux KC did not adopt $ACCEL_BUNDLE"
+    if [ "$require_hdau" -eq 1 ]; then
+        [ "$hdau" -eq 1 ] || fail "Aux KC did not adopt $HDAU_BUNDLE"
+    fi
 }

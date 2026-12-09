@@ -70,10 +70,16 @@ managed_bundle() {  # path, id, executable, label
 }
 managed_bundle "$oc/Kexts/$GARNET_BUNDLE" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" \
     'residual ESP Garnet'
+managed_bundle "$oc/Kexts/$HDAU_BUNDLE" "$HDAU_BUNDLE_ID" "$HDAU_EXECUTABLE" \
+    'ESP GarnetHDAU'
 managed_bundle "$oc/Kexts/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
     'ESP GarnetAccel'
+managed_bundle "$oc/Kexts/$SMC_BUNDLE" "$SMC_BUNDLE_ID" "$SMC_EXECUTABLE" \
+    'ESP SMCGarnetGPU'
 managed_bundle "$R/Library/Extensions/$GARNET_BUNDLE" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" \
     'Library Garnet'
+managed_bundle "$R/Library/Extensions/$HDAU_BUNDLE" "$HDAU_BUNDLE_ID" "$HDAU_EXECUTABLE" \
+    'Library GarnetHDAU'
 managed_bundle "$R/Library/Extensions/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
     'Library GarnetAccel'
 managed_bundle "$R/Library/GPUBundles/$METAL_BUNDLE" "$METAL_BUNDLE_ID" GarnetMetal \
@@ -96,6 +102,7 @@ current_paths() {
     fi
     printf '%s\n' \
         "$R/Library/Extensions/$ACCEL_BUNDLE" \
+        "$R/Library/Extensions/$HDAU_BUNDLE" \
         "$R/Library/Extensions/$GARNET_BUNDLE" \
         "$R/Library/GPUBundles/$METAL_BUNDLE" \
         "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
@@ -133,7 +140,9 @@ current_paths() {
         "$R/Library/Vulkan/garnet-cxroot" \
         "$R/Library/Vulkan/gl" \
         "$oc/Kexts/$GARNET_BUNDLE" \
+        "$oc/Kexts/$HDAU_BUNDLE" \
         "$oc/Kexts/$ACCEL_BUNDLE" \
+        "$oc/Kexts/$SMC_BUNDLE" \
         "$oc/Kexts/RDNA4Bringup.kext" \
         "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext"
 }
@@ -166,6 +175,8 @@ if [ "$legacy_only" -eq 1 ]; then
     kernel_disable_bundle "$next" Navi48Accel.kext || fail 'Cannot disable Navi48Accel.kext'
 else
     kernel_delete_bundle "$next" "$GARNET_BUNDLE" || fail "Cannot remove $GARNET_BUNDLE"
+    kernel_delete_bundle "$next" "$HDAU_BUNDLE" || fail "Cannot remove $HDAU_BUNDLE"
+    kernel_delete_bundle "$next" "$SMC_BUNDLE" || fail "Cannot remove $SMC_BUNDLE"
     kernel_delete_bundle "$next" RDNA4FB.kext || fail 'Cannot remove RDNA4FB.kext'
     kernel_delete_bundle "$next" Navi48FB.kext || fail 'Cannot remove Navi48FB.kext'
     kernel_disable_bundle "$next" "$ACCEL_BUNDLE" || fail "Cannot disable $ACCEL_BUNDLE"
@@ -277,7 +288,7 @@ if [ -f "$aux" ]; then
     done < "$stage/aux-inspect.tsv"
     if [ "$aux_needs_mutation" -eq 0 ]; then
         if [ "$legacy_only" -eq 0 ]; then
-            for kp in "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"; do
+            for kp in "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$HDAU_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"; do
                 [ ! -e "$kp" ] && [ ! -L "$kp" ] || aux_needs_mutation=1
             done
         fi

@@ -564,8 +564,11 @@ public struct MediaExtensionRegistrationResult: Codable, Equatable, Sendable {
 public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let driverLoaded: Bool
     public let driverAttached: Bool
+    public let hdauLoaded: Bool
+    public let hdauState: String?
     public let accelLoaded: Bool
     public let pciBarCompatLoaded: Bool
+    public let smcLoaded: Bool
     public let bar0CurrentMB: Int?
     public let displayPrimaryStatus: String?
     public let bootState: String?
@@ -605,6 +608,7 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let runPmStatus: String?
     public let patStatus: String?
     public let thermalStatus: String?
+    public let fanStatus: GarnetFanSnapshot?
     public let bootWatchdog: BootWatchdogStatus
 
     public var s3Telemetry: S3Telemetry {
@@ -666,8 +670,20 @@ public enum DiagnosticsManager {
         let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
         let tokens = Set(km.split(whereSeparator: { $0.isWhitespace }).map(String.init))
         let drvLoaded = tokens.contains("org.garnet.driver")
+        let hdauLoaded = tokens.contains("org.garnet.hdau")
         let accLoaded = tokens.contains("org.garnet.accel")
         let barCompatLoaded = tokens.contains("org.garnet.pcibarcompat")
+        let smcLoaded = tokens.contains("org.garnet.smc")
+
+        let hdauIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetHDAU", "-d", "2"]).stdout
+        var hdauState: String?
+        for rawLine in hdauIoreg.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.contains("\"Garnet,HDAUState\""), let s = stringValue(from: line) {
+                hdauState = s
+                break
+            }
+        }
 
         let drvIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"]).stdout
         var bar0MB: Int?
@@ -892,11 +908,18 @@ public enum DiagnosticsManager {
             bypassed: watchdogBypassed
         )
 
+        let accelIoregForFan = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "2"]).stdout
+        let parsedFan = GarnetFanControl.parseIoregFanSnapshot(driverIoreg: drvIoreg, accelIoreg: accelIoregForFan)
+        let fanStatus: GarnetFanSnapshot? = parsedFan.available ? parsedFan : nil
+
         return RuntimeStatusReport(
             driverLoaded: drvLoaded,
             driverAttached: drvAttached,
+            hdauLoaded: hdauLoaded,
+            hdauState: hdauState,
             accelLoaded: accLoaded,
             pciBarCompatLoaded: barCompatLoaded,
+            smcLoaded: smcLoaded,
             bar0CurrentMB: bar0MB,
             displayPrimaryStatus: dispStatus,
             bootState: bootState,
@@ -941,6 +964,7 @@ public enum DiagnosticsManager {
             runPmStatus: runPmStatus,
             patStatus: patStatus,
             thermalStatus: thermalStatus,
+            fanStatus: fanStatus,
             bootWatchdog: watchdogStatus
         )
     }

@@ -9,6 +9,8 @@ struct StatusTroubleshootView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var manualProcName: String = ""
     @State private var showClearDenylistConfirm: Bool = false
+    @State private var fanTargetPct: Double = 50.0
+    @State private var fanSliderInitialized: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -37,6 +39,14 @@ struct StatusTroubleshootView: View {
                                     .foregroundColor(st.driverAttached ? .green : (st.driverLoaded ? .orange : .secondary))
                                 Text("GarnetAccel.kext:").bold()
                                 Text(st.accelLoaded ? "Loaded" : "Not loaded").foregroundColor(st.accelLoaded ? .green : .secondary)
+                            }
+                            GridRow {
+                                Text("GarnetHDAU.kext:").bold()
+                                Text(st.hdauLoaded ? (st.hdauState.map { "Loaded (\($0))" } ?? "Loaded") : "Not loaded")
+                                    .foregroundColor(st.hdauLoaded ? .green : .secondary)
+                                Text("SMCGarnetGPU.kext:").bold()
+                                Text(st.smcLoaded ? "Loaded" : "Not loaded")
+                                    .foregroundColor(st.smcLoaded ? .green : .secondary)
                             }
                             GridRow {
                                 Text("GarnetPCIBarCompat:").bold()
@@ -179,6 +189,10 @@ struct StatusTroubleshootView: View {
 
                 if let st = model.runtimeStatus {
                     hardwareVideoSection(model.videoSelfcheckReport ?? st.hardwareVideo)
+
+                    if let fan = st.fanStatus {
+                        fanControlSection(fan)
+                    }
 
                     Section("Power Saving Features") {
                         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
@@ -452,6 +466,74 @@ struct StatusTroubleshootView: View {
         panel.allowedContentTypes = [UTType.gzip]
         if panel.runModal() == .OK, let outURL = panel.url {
             model.exportDiagnostics(to: outURL, revealInFinder: true)
+        }
+    }
+
+    @ViewBuilder
+    private func fanControlSection(_ fan: GarnetFanSnapshot) -> some View {
+        let bounds = fan.sliderBounds
+        let lo = Double(bounds.lowerBound)
+        let hi = Double(max(bounds.lowerBound + 1, bounds.upperBound))
+        let effectiveTarget = min(hi, max(lo, fanSliderInitialized ? fanTargetPct : Double(fan.userPct > 0 ? fan.userPct : bounds.lowerBound)))
+
+        Section("GPU Fan Control") {
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                GridRow {
+                    Text("Mode:").bold()
+                    Text(fan.modeDisplayLabel)
+                        .foregroundColor(fan.overrideActive ? .orange : (fan.allowed ? .primary : .secondary))
+                    Text("Source:").bold()
+                    Text(fan.source)
+                        .font(.system(.caption, design: .monospaced))
+                }
+                GridRow {
+                    Text("Current Speed:").bold()
+                    Text("\(fan.fanRPM.map { "\($0) RPM" } ?? "n/a") (\(fan.fanPWMPct.map { "\($0)%" } ?? "n/a") PWM)")
+                        .font(.system(.caption, design: .monospaced))
+                    Text("PWM Limits:").bold()
+                    Text("\(bounds.lowerBound)%..\(bounds.upperBound)%")
+                        .font(.system(.caption, design: .monospaced))
+                }
+            }
+            .font(.caption)
+
+            if fan.allowed {
+                HStack(spacing: 12) {
+                    Text("Target PWM:")
+                        .font(.caption)
+                    Slider(
+                        value: Binding(
+                            get: { effectiveTarget },
+                            set: {
+                                fanSliderInitialized = true
+                                fanTargetPct = $0.rounded()
+                            }
+                        ),
+                        in: lo...hi,
+                        step: 1
+                    )
+                    .disabled(model.isBusy)
+                    Text("\(Int(effectiveTarget.rounded()))%")
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 40, alignment: .trailing)
+                    Button("Apply") {
+                        model.setFanSpeed(pct: Int(effectiveTarget.rounded()))
+                    }
+                    .disabled(model.isBusy)
+                    Button("Restore Auto") {
+                        fanSliderInitialized = false
+                        model.resetFanAuto()
+                    }
+                    .disabled(model.isBusy)
+                }
+                Text("Manual speed applies a firmware-resident floor curve; high temperatures automatically ramp to 100%.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            } else {
+                Text("Fan write control is unavailable (\(fan.reason ?? "read-only")). Monitoring remains active.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
         }
     }
 

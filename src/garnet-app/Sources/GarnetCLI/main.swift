@@ -72,6 +72,8 @@ struct GarnetCLI {
                 return try cmdFX(rest)
             case "trace":
                 return TraceCLI.run(args: rest)
+            case "fan":
+                return FanCLI.run(args: rest)
             case "export-pcibarcompat":
                 return try cmdExportPCIBarCompat(rest)
             case "export-recovery-tool":
@@ -622,7 +624,8 @@ struct GarnetCLI {
             try emitJSON(rep)
         } else {
             let garnetState = rep.driverAttached ? "true" : (rep.driverLoaded ? "true (parked/not attached)" : "false")
-            print("Kexts Loaded: Garnet=\(garnetState), GarnetAccel=\(rep.accelLoaded), GarnetPCIBarCompat=\(rep.pciBarCompatLoaded)")
+            let hdauStateSuffix = rep.hdauState.map { " (\($0))" } ?? ""
+            print("Kexts Loaded: Garnet=\(garnetState), GarnetHDAU=\(rep.hdauLoaded)\(hdauStateSuffix), GarnetAccel=\(rep.accelLoaded), GarnetPCIBarCompat=\(rep.pciBarCompatLoaded), SMCGarnetGPU=\(rep.smcLoaded)")
             print("Installed Version: \(rep.installedVersion ?? "none")")
             if let bs = rep.bootState {
                 let br = rep.bootReason.map { " (reason=\($0))" } ?? ""
@@ -1113,6 +1116,9 @@ struct GarnetCLI {
           fx status [--app <bundle-id-or-exec>] [--config <path>] [--json]
           fx set [--upscaler auto|fsr3|apple|off] [--framegen auto|fsr3|mlfg|plugin|off] [--plugin <id>] [--app <id>] [--clear-app <id>] [--config <path>] [--json]
           trace [--duration <seconds>] [--out <file.pftrace>]
+          fan status [--json]
+          fan set <0-100>% [--lease]
+          fan auto
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]
           export-anchor-injector [--payload <dir>] --out <dest-dir> [--json]

@@ -133,9 +133,14 @@ verify_checksum_coverage() {  # payload, scratch
 verify_checksum_coverage "$work" "$stage"
 (cd "$work" && shasum -a 256 -c SHA256SUMS >/dev/null 2>&1) \
     || fail 'Payload checksum verification failed'
+has_hdau=0
 for kext in "$GARNET_BUNDLE" "$ACCEL_BUNDLE"; do
     codesign --verify --deep --strict "$work/$kext" || fail "Payload signature failed: $kext"
 done
+if [ -e "$work/$HDAU_BUNDLE" ] || [ -L "$work/$HDAU_BUNDLE" ]; then
+    codesign --verify --deep --strict "$work/$HDAU_BUNDLE" || fail "Payload signature failed: $HDAU_BUNDLE"
+    has_hdau=1
+fi
 
 verify_delivery_manifest "$work" "$manifest"
 
@@ -154,6 +159,14 @@ verify_bootkc_kext() {  # $1 bundle, $2 expected_id, $3 expected_exec, $4 label
     verify_kext_kmod_abi "$bundle" "$expected_exec" "$label"
 }
 
+verify_vsmc_plugin_kext() {  # $1 bundle, $2 expected_id, $3 expected_exec, $4 label
+    local bundle=$1 expected_id=$2 expected_exec=$3 label=$4
+    verify_bundle_identity "$bundle" "$expected_id" "$expected_exec" "$label"
+    verify_vsmc_plugin_libs "$bundle" "$label"
+    codesign --verify --deep --strict "$bundle" || fail "VirtualSMC plugin kext signature failed: $label"
+    verify_kext_kmod_abi "$bundle" "$expected_exec" "$label"
+}
+
 kernel_add_count() {  # $1 config -> integer count
     local list
     list=$(kernel_add_list "$1") || return 1
@@ -164,8 +177,8 @@ kernel_add_count() {  # $1 config -> integer count
     fi
 }
 
-kernel_insert_entry() {  # $1 config, $2 index (empty=append), $3 bundle, $4 exec, $5 minK, $6 maxK, $7 comment
-    local cfg=$1 idx=$2 bundle=$3 exec_path=$4 min_k=$5 max_k=$6 comment=$7 target_idx
+kernel_insert_entry() {  # $1 config, $2 index (empty=append), $3 bundle, $4 exec, $5 minK, $6 maxK, $7 comment, [$8 enabled=true]
+    local cfg=$1 idx=$2 bundle=$3 exec_path=$4 min_k=$5 max_k=$6 comment=$7 enabled=${8:-true} target_idx
     if [ -z "$idx" ]; then
         target_idx=$(kernel_add_count "$cfg")
         $buddy -c "Add :Kernel:Add: dict" "$cfg"
@@ -176,17 +189,17 @@ kernel_insert_entry() {  # $1 config, $2 index (empty=append), $3 bundle, $4 exe
     $buddy -c "Add :Kernel:Add:$target_idx:Arch string x86_64" "$cfg"
     $buddy -c "Add :Kernel:Add:$target_idx:BundlePath string $bundle" "$cfg"
     $buddy -c "Add :Kernel:Add:$target_idx:Comment string $comment" "$cfg"
-    $buddy -c "Add :Kernel:Add:$target_idx:Enabled bool true" "$cfg"
+    $buddy -c "Add :Kernel:Add:$target_idx:Enabled bool $enabled" "$cfg"
     $buddy -c "Add :Kernel:Add:$target_idx:ExecutablePath string $exec_path" "$cfg"
     $buddy -c "Add :Kernel:Add:$target_idx:MaxKernel string $max_k" "$cfg"
     $buddy -c "Add :Kernel:Add:$target_idx:MinKernel string $min_k" "$cfg"
     $buddy -c "Add :Kernel:Add:$target_idx:PlistPath string Contents/Info.plist" "$cfg"
 }
 
-validate_bootkc_kernel_config() {  # $1 config, $2 use_anchor (0|1)
-    local cfg=$1 use_anchor=$2 i b e list
-    local lilu_i=-1 amfi_i=-1 inj_i=-1 compat_i=-1 garnet_i=-1 accel_i=-1
-    local g_min g_max a_min a_max
+validate_bootkc_kernel_config() {  # $1 config, $2 use_anchor (0|1), [$3 require_hdau (0|1)]
+    local cfg=$1 use_anchor=$2 require_hdau=${3:-0} i b e list
+    local lilu_i=-1 amfi_i=-1 inj_i=-1 compat_i=-1 garnet_i=-1 hdau_i=-1 accel_i=-1
+    local g_min g_max h_min h_max a_min a_max
     list=$(kernel_add_list "$cfg") || fail 'Cannot read prepared BootKC OpenCore Kernel.Add list'
     while IFS=$'\t' read -r i b e; do
         [ -n "$i" ] || continue
@@ -198,12 +211,21 @@ validate_bootkc_kernel_config() {  # $1 config, $2 use_anchor (0|1)
             GarnetAnchorInjector.kext) [ "$e" != true ] || [ "$inj_i" -ge 0 ] || inj_i=$i;;
             GarnetPCIBarCompat.kext) [ "$e" != true ] || [ "$compat_i" -ge 0 ] || compat_i=$i;;
             "$GARNET_BUNDLE") [ "$e" != true ] || [ "$garnet_i" -ge 0 ] || garnet_i=$i;;
+            "$HDAU_BUNDLE") [ "$e" != true ] || [ "$hdau_i" -ge 0 ] || hdau_i=$i;;
             "$ACCEL_BUNDLE") [ "$e" != true ] || [ "$accel_i" -ge 0 ] || accel_i=$i;;
         esac
     done <<< "$list"
     [ "$garnet_i" -ge 0 ] || fail "BootKC mode requires enabled $GARNET_BUNDLE in Kernel.Add"
     [ "$accel_i" -ge 0 ] || fail "BootKC mode requires enabled $ACCEL_BUNDLE in Kernel.Add"
     [ "$garnet_i" -lt "$accel_i" ] || fail "BootKC order error: $GARNET_BUNDLE must precede $ACCEL_BUNDLE"
+    if [ "$require_hdau" -eq 1 ] || [ "$hdau_i" -ge 0 ]; then
+        [ "$hdau_i" -ge 0 ] || fail "BootKC mode requires enabled $HDAU_BUNDLE in Kernel.Add after $GARNET_BUNDLE"
+        [ "$garnet_i" -lt "$hdau_i" ] || fail "BootKC order error: $GARNET_BUNDLE must precede $HDAU_BUNDLE"
+        h_min=$(kernel_get "$cfg" "$hdau_i" MinKernel 2>/dev/null || :)
+        h_max=$(kernel_get "$cfg" "$hdau_i" MaxKernel 2>/dev/null || :)
+        [ "$h_min" = 24.0.0 ] && [ "$h_max" = 25.99.99 ] \
+            || fail "BootKC $HDAU_BUNDLE must use MinKernel=24.0.0 MaxKernel=25.99.99"
+    fi
     if [ "$compat_i" -ge 0 ]; then
         [ "$compat_i" -lt "$garnet_i" ] || fail "BootKC order error: GarnetPCIBarCompat.kext must precede $GARNET_BUNDLE"
     fi
@@ -231,6 +253,8 @@ validate_bootkc_kernel_config() {  # $1 config, $2 use_anchor (0|1)
 }
 
 bootkc_garnet_src=
+bootkc_hdau_src=
+bootkc_has_hdau=0
 bootkc_accel_src=
 bootkc_use_anchor=0
 bootkc_stage_amfi_src=
@@ -238,6 +262,14 @@ bootkc_stage_inj_src=
 bootkc_fw_dir="$work/firmware"
 bootkc_fw_count=0
 legacy_aux_advisory=0
+has_smc=0
+smc_src="$work/optional/$SMC_BUNDLE"
+smc_enabled_in_config=false
+
+if [ -e "$smc_src" ] || [ -L "$smc_src" ]; then
+    verify_vsmc_plugin_kext "$smc_src" "$SMC_BUNDLE_ID" "$SMC_EXECUTABLE" "optional $SMC_BUNDLE"
+    has_smc=1
+fi
 
 if [ "$install_mode" = bootkc ]; then
     if [ -d "$work/optional/bootkc/$GARNET_BUNDLE" ] || [ -L "$work/optional/bootkc/$GARNET_BUNDLE" ]; then
@@ -245,12 +277,28 @@ if [ "$install_mode" = bootkc ]; then
     else
         bootkc_garnet_src="$work/$GARNET_BUNDLE"
     fi
+    if [ -d "$work/optional/bootkc/$HDAU_BUNDLE" ] || [ -L "$work/optional/bootkc/$HDAU_BUNDLE" ]; then
+        bootkc_hdau_src="$work/optional/bootkc/$HDAU_BUNDLE"
+        bootkc_has_hdau=1
+    elif [ -d "$work/$HDAU_BUNDLE" ] || [ -L "$work/$HDAU_BUNDLE" ]; then
+        bootkc_hdau_src="$work/$HDAU_BUNDLE"
+        bootkc_has_hdau=1
+    fi
     if [ -d "$work/optional/bootkc/$ACCEL_BUNDLE" ] || [ -L "$work/optional/bootkc/$ACCEL_BUNDLE" ]; then
         bootkc_accel_src="$work/optional/bootkc/$ACCEL_BUNDLE"
     else
         bootkc_accel_src="$work/$ACCEL_BUNDLE"
     fi
     verify_bootkc_kext "$bootkc_garnet_src" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" "BootKC $GARNET_BUNDLE"
+    if [ "$bootkc_has_hdau" -eq 1 ]; then
+        verify_bootkc_kext "$bootkc_hdau_src" "$HDAU_BUNDLE_ID" "$HDAU_EXECUTABLE" "BootKC $HDAU_BUNDLE"
+        bootkc_g_ver=$(bundle_value "$bootkc_garnet_src" CFBundleVersion) \
+            || fail "BootKC $GARNET_BUNDLE has no CFBundleVersion"
+        bootkc_h_ver=$(bundle_value "$bootkc_hdau_src" CFBundleVersion) \
+            || fail "BootKC $HDAU_BUNDLE has no CFBundleVersion"
+        [ "$bootkc_g_ver" = "$bootkc_h_ver" ] \
+            || fail "BootKC $GARNET_BUNDLE ($bootkc_g_ver) and $HDAU_BUNDLE ($bootkc_h_ver) CFBundleVersion mismatch"
+    fi
     verify_bootkc_kext "$bootkc_accel_src" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" "BootKC $ACCEL_BUNDLE"
 
     [ -d "$bootkc_fw_dir" ] && [ ! -L "$bootkc_fw_dir" ] \
@@ -263,7 +311,7 @@ if [ "$install_mode" = bootkc ]; then
     [ "$bootkc_fw_count" -ge 1 ] \
         || fail "Full SIP BootKC mode requires at least one firmware .bin blob under payload/firmware/"
 
-    if [ -e "$R/Library/Extensions/$GARNET_BUNDLE" ] || [ -e "$R/Library/Extensions/$ACCEL_BUNDLE" ]; then
+    if [ -e "$R/Library/Extensions/$GARNET_BUNDLE" ] || [ -e "$R/Library/Extensions/$HDAU_BUNDLE" ] || [ -e "$R/Library/Extensions/$ACCEL_BUNDLE" ]; then
         legacy_aux_advisory=1
     fi
 fi
@@ -316,12 +364,18 @@ managed_bundle() {  # path, id, executable, label
 }
 managed_bundle "$oc/Kexts/$GARNET_BUNDLE" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" \
     'residual ESP Garnet'
+managed_bundle "$oc/Kexts/$HDAU_BUNDLE" "$HDAU_BUNDLE_ID" "$HDAU_EXECUTABLE" \
+    'ESP GarnetHDAU'
+managed_bundle "$oc/Kexts/$SMC_BUNDLE" "$SMC_BUNDLE_ID" "$SMC_EXECUTABLE" \
+    'ESP SMCGarnetGPU'
 if [ "$install_mode" = bootkc ]; then
     managed_bundle "$oc/Kexts/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
         'existing ESP GarnetAccel'
 else
     managed_bundle "$R/Library/Extensions/$GARNET_BUNDLE" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" \
         'existing Library Garnet'
+    managed_bundle "$R/Library/Extensions/$HDAU_BUNDLE" "$HDAU_BUNDLE_ID" "$HDAU_EXECUTABLE" \
+        'existing Library GarnetHDAU'
     managed_bundle "$R/Library/Extensions/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
         'existing Library GarnetAccel'
 fi
@@ -375,6 +429,7 @@ if [ "$install_mode" = bootkc ]; then
         fi
     done <<< "$compat_list"
     kernel_delete_bundle "$next" "$GARNET_BUNDLE" || fail "Cannot reset $GARNET_BUNDLE in Kernel.Add"
+    kernel_delete_bundle "$next" "$HDAU_BUNDLE" || fail "Cannot reset $HDAU_BUNDLE in Kernel.Add"
     kernel_delete_bundle "$next" "$ACCEL_BUNDLE" || fail "Cannot reset $ACCEL_BUNDLE in Kernel.Add"
     if [ "$bootkc_use_anchor" -eq 1 ]; then
         kernel_delete_bundle "$next" Lilu.kext || fail 'Cannot reorder Lilu.kext'
@@ -389,10 +444,18 @@ if [ "$install_mode" = bootkc ]; then
         kernel_insert_entry "$next" "" GarnetPCIBarCompat.kext Contents/MacOS/GarnetPCIBarCompat 24.0.0 25.99.99 "Garnet Full-BAR compatibility"
     fi
     kernel_insert_entry "$next" "" "$GARNET_BUNDLE" "Contents/MacOS/$GARNET_EXECUTABLE" 24.0.0 25.99.99 "Garnet RDNA 4 driver (BootKC late-binding)"
+    if [ "$bootkc_has_hdau" -eq 1 ]; then
+        kernel_insert_entry "$next" "" "$HDAU_BUNDLE" "Contents/MacOS/$HDAU_EXECUTABLE" 24.0.0 25.99.99 "Garnet HDMI/DP audio driver (BootKC late-binding)"
+    fi
     kernel_insert_entry "$next" "" "$ACCEL_BUNDLE" "Contents/MacOS/$ACCEL_EXECUTABLE" 24.0.0 25.99.99 "GarnetAccel trampoline (BootKC late-binding)"
-    note "config: BootKC Full SIP mode ($GARNET_BUNDLE -> $ACCEL_BUNDLE staged in Kernel.Add)"
+    if [ "$bootkc_has_hdau" -eq 1 ]; then
+        note "config: BootKC Full SIP mode ($GARNET_BUNDLE -> $HDAU_BUNDLE -> $ACCEL_BUNDLE staged in Kernel.Add)"
+    else
+        note "config: BootKC Full SIP mode ($GARNET_BUNDLE -> $ACCEL_BUNDLE staged in Kernel.Add)"
+    fi
 else
     kernel_delete_bundle "$next" "$GARNET_BUNDLE" || fail "Cannot remove $GARNET_BUNDLE from Kernel.Add"
+    kernel_delete_bundle "$next" "$HDAU_BUNDLE" || fail "Cannot remove $HDAU_BUNDLE from Kernel.Add"
     kernel_disable_bundle "$next" "$ACCEL_BUNDLE" || fail "Cannot disable $ACCEL_BUNDLE in Kernel.Add"
     if [ "$bootkc_use_anchor" -eq 1 ]; then
         kernel_delete_bundle "$next" Lilu.kext || fail 'Cannot reorder Lilu.kext'
@@ -403,6 +466,28 @@ else
         kernel_insert_entry "$next" 2 GarnetAnchorInjector.kext "" 24.0.0 25.99.99 "Garnet Root CA trust anchor (codeless)"
     fi
     note "config: $GARNET_BUNDLE managed via Aux KC (excluded from Kernel.Add)"
+fi
+if [ "$has_smc" -eq 1 ]; then
+    kernel_delete_bundle "$next" "$SMC_BUNDLE" || fail "Cannot reset $SMC_BUNDLE in Kernel.Add"
+    smc_lilu_i=-1
+    smc_vsmc_i=-1
+    smc_klist=$(kernel_add_list "$next") || fail 'Cannot read Kernel.Add for SMCGarnetGPU placement'
+    while IFS=$'\t' read -r si sb se; do
+        [ -n "$si" ] || continue
+        case "${sb##*/}" in
+            Lilu.kext) [ "$se" != true ] || [ "$smc_lilu_i" -ge 0 ] || smc_lilu_i=$si;;
+            VirtualSMC.kext) [ "$se" != true ] || [ "$smc_vsmc_i" -ge 0 ] || smc_vsmc_i=$si;;
+        esac
+    done <<< "$smc_klist"
+    if [ "$smc_lilu_i" -ge 0 ] && [ "$smc_vsmc_i" -ge 0 ] && [ "$smc_lilu_i" -lt "$smc_vsmc_i" ]; then
+        smc_enabled_in_config=true
+        kernel_insert_entry "$next" "$((smc_vsmc_i + 1))" "$SMC_BUNDLE" "Contents/MacOS/$SMC_EXECUTABLE" 20.0.0 25.99.99 "Garnet VirtualSMC GPU sensor plugin" true
+        note "config: enabled $SMC_BUNDLE after VirtualSMC.kext (Lilu.kext and VirtualSMC.kext detected)"
+    else
+        smc_enabled_in_config=false
+        kernel_insert_entry "$next" "" "$SMC_BUNDLE" "Contents/MacOS/$SMC_EXECUTABLE" 20.0.0 25.99.99 "Garnet VirtualSMC GPU sensor plugin (requires Lilu + VirtualSMC)" false
+        note "config: staged $SMC_BUNDLE with Enabled=false (enable Lilu.kext and VirtualSMC.kext first)"
+    fi
 fi
 
 $buddy -c 'Print :NVRAM' "$next" >/dev/null 2>&1 || $buddy -c 'Add :NVRAM dict' "$next"
@@ -435,7 +520,7 @@ for key in boot-args csr-active-config; do
 done
 plutil -lint "$next" >/dev/null
 if [ "$install_mode" = bootkc ]; then
-    validate_bootkc_kernel_config "$next" "$bootkc_use_anchor"
+    validate_bootkc_kernel_config "$next" "$bootkc_use_anchor" "$bootkc_has_hdau"
 else
     validate_kernel_config "$next" "$GARNET_BUNDLE"
 fi
@@ -799,17 +884,27 @@ if [ "$check" -eq 1 ]; then
     printf 'BOOT_ARGS=%s\n' "$args"
     if [ "$install_mode" = bootkc ]; then
         printf 'CSR_ACTIVE_CONFIG=0x00000000\n'
-        printf 'BOOTKC_KERNEL_ADD=%s %s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
+        if [ "$bootkc_has_hdau" -eq 1 ]; then
+            printf 'BOOTKC_KERNEL_ADD=%s %s %s\n' "$GARNET_BUNDLE" "$HDAU_BUNDLE" "$ACCEL_BUNDLE"
+        else
+            printf 'BOOTKC_KERNEL_ADD=%s %s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
+        fi
         printf 'FIRMWARE_INSTALL=%s/firmware (%s blob(s) + manifest.sha256)\n' "$GARNET_SUPPORT_ROOT" "$bootkc_fw_count"
         printf 'AUX_REBUILD=skipped-bootkc\n'
         [ "$legacy_aux_advisory" -eq 0 ] || printf 'LEGACY_AUXKC_ADVISORY=remove /Library/Extensions/Garnet*.kext while SIP 0x0003 is active before flipping to 0x00000000\n'
     else
         printf 'CSR_ACTIVE_CONFIG=0x0003\n'
         printf 'KERNEL_REMOVE=%s\n' "$GARNET_BUNDLE"
-        printf 'AUX_KEEP=%s %s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
-        printf 'AUX_REBUILD=remove-retired preserve-foreign add-%s add-%s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
+        if [ "$has_hdau" -eq 1 ]; then
+            printf 'AUX_KEEP=%s %s %s\n' "$GARNET_BUNDLE" "$HDAU_BUNDLE" "$ACCEL_BUNDLE"
+            printf 'AUX_REBUILD=remove-retired preserve-foreign add-%s add-%s add-%s\n' "$GARNET_BUNDLE" "$HDAU_BUNDLE" "$ACCEL_BUNDLE"
+        else
+            printf 'AUX_KEEP=%s %s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
+            printf 'AUX_REBUILD=remove-retired preserve-foreign add-%s add-%s\n' "$GARNET_BUNDLE" "$ACCEL_BUNDLE"
+        fi
     fi
     [ "$has_vadriver" -eq 0 ] || printf 'VADRIVER_INSTALL=%s\n' "$R/Library/GPUBundles/$VADRIVER_BUNDLE"
+    [ "$has_smc" -eq 0 ] || printf 'SMC_INSTALL=%s ENABLED=%s\n' "$oc/Kexts/$SMC_BUNDLE" "$smc_enabled_in_config"
     [ "$has_display_audio" -eq 0 ] || printf 'DISPLAY_AUDIO_INSTALL=%s\n' "$audio_dst"
     [ "$has_opencl" -eq 0 ] || printf 'OPENCL_LIB_INSTALL=%s\nOPENCL_ICD_INSTALL=%s\n' "$opencl_lib_dst" "$opencl_icd_dst"
     [ "$has_afmf" -eq 0 ] || printf 'AFMF_LIB_INSTALL=%s\nAFMF_MANIFEST_INSTALL=%s\n' "$afmf_lib_dst" "$afmf_json_dst"
@@ -951,6 +1046,8 @@ install_file_atomic() {  # source target mode
 }
 
 record_path "$oc/Kexts/$GARNET_BUNDLE"
+record_path "$oc/Kexts/$HDAU_BUNDLE"
+record_path "$oc/Kexts/$SMC_BUNDLE"
 record_path "$oc/Kexts/RDNA4Bringup.kext"
 record_path "$oc/Kexts/RDNA4FB.kext"
 record_path "$oc/Kexts/Navi48Bringup.kext"
@@ -959,6 +1056,7 @@ if [ "$install_mode" = bootkc ]; then
     record_path "$GARNET_SUPPORT_ROOT/firmware"
 else
     record_path "$R/Library/Extensions/$GARNET_BUNDLE"
+    record_path "$R/Library/Extensions/$HDAU_BUNDLE"
     record_path "$R/Library/Extensions/$ACCEL_BUNDLE"
 fi
 [ -z "$bootkc_stage_amfi_src" ] || record_path "$oc/Kexts/AMFIAnchor.kext"
@@ -1088,6 +1186,9 @@ fi
 
 if [ "$install_mode" = bootkc ]; then
     install_item "$bootkc_garnet_src" "$oc/Kexts/$GARNET_BUNDLE"
+    if [ "$bootkc_has_hdau" -eq 1 ]; then
+        install_item "$bootkc_hdau_src" "$oc/Kexts/$HDAU_BUNDLE"
+    fi
     install_item "$bootkc_accel_src" "$oc/Kexts/$ACCEL_BUNDLE"
     fw_dst="$GARNET_SUPPORT_ROOT/firmware"
     [ ! -L "$fw_dst" ] || fail "Refusing symbolic-link firmware target: $fw_dst"
@@ -1102,7 +1203,14 @@ if [ "$install_mode" = bootkc ]; then
     chmod 755 "$fw_dst"
 else
     install_item "$work/$GARNET_BUNDLE" "$R/Library/Extensions/$GARNET_BUNDLE"
+    if [ "$has_hdau" -eq 1 ]; then
+        install_item "$work/$HDAU_BUNDLE" "$R/Library/Extensions/$HDAU_BUNDLE"
+        rm -rf "$oc/Kexts/$HDAU_BUNDLE"
+    fi
     install_item "$work/$ACCEL_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"
+fi
+if [ "$has_smc" -eq 1 ]; then
+    install_item "$smc_src" "$oc/Kexts/$SMC_BUNDLE"
 fi
 if [ "$bootkc_use_anchor" -eq 1 ]; then
     [ -z "$bootkc_stage_amfi_src" ] || install_item "$bootkc_stage_amfi_src" "$oc/Kexts/AMFIAnchor.kext"
@@ -1275,12 +1383,16 @@ if [ "$has_opengl_gl" -eq 1 ]; then
 fi
 
 if [ "$install_mode" = auxkc ]; then
-    # The Aux KC is rebuilt only after Garnet and GarnetAccel exist at their final paths.
+    # The Aux KC is rebuilt only after Garnet and GarnetAccel (and optional GarnetHDAU) exist at their final paths.
     # Retired extensions are excluded; foreign extensions are carried forward.
     [ ! -L "$aux" ] || fail 'Aux KC must not be a symbolic link'
-    rebuild_aux "$stage" "$stage/AuxiliaryKernelExtensions.kc" \
-        "/Library/Extensions/$GARNET_BUNDLE" "/Library/Extensions/$ACCEL_BUNDLE"
-    validate_aux "$stage/AuxiliaryKernelExtensions.kc" "$stage"
+    aux_additions=("/Library/Extensions/$GARNET_BUNDLE")
+    if [ "$has_hdau" -eq 1 ]; then
+        aux_additions+=("/Library/Extensions/$HDAU_BUNDLE")
+    fi
+    aux_additions+=("/Library/Extensions/$ACCEL_BUNDLE")
+    rebuild_aux "$stage" "$stage/AuxiliaryKernelExtensions.kc" "${aux_additions[@]}"
+    validate_aux "$stage/AuxiliaryKernelExtensions.kc" "$stage" "$has_hdau"
     chown root:wheel "$stage/AuxiliaryKernelExtensions.kc"
     chmod 600 "$stage/AuxiliaryKernelExtensions.kc"
     [ ! -L "$aux.rdna4-next" ] || fail 'Aux KC staging path must not be a symbolic link'
@@ -1294,7 +1406,7 @@ fi
 cp "$next" "$oc/config-native-next.plist"
 mv "$oc/config-native-next.plist" "$config"
 if [ "$install_mode" = bootkc ]; then
-    validate_bootkc_kernel_config "$config" "$bootkc_use_anchor"
+    validate_bootkc_kernel_config "$config" "$bootkc_use_anchor" "$bootkc_has_hdau"
 else
     validate_kernel_config "$config" "$GARNET_BUNDLE"
 fi

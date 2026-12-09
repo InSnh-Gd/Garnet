@@ -1502,6 +1502,20 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
+    func setFanSpeed(pct: Int) {
+        let args = GarnetFanControl.buildCLIArgsForSet(pct: pct)
+        runCLI(args: args, requiresAdmin: true, title: "Fan Speed (\(pct)%)") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
+    func resetFanAuto() {
+        let args = GarnetFanControl.buildCLIArgsForAuto()
+        runCLI(args: args, requiresAdmin: true, title: "Restore Auto Fan") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
     private func runCLI(
         args: [String],
         requiresAdmin: Bool,

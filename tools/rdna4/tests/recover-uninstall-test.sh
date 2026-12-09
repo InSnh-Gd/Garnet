@@ -1273,4 +1273,57 @@ GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=
 [ ! -s "$WORK/reboot43.log" ] || fail "Case 43 non-armed counter=2 unexpectedly rebooted"
 grep -Fq 'Watchdog preserved (already parked at 2)' "$LOGS43/recovery.log" || fail "Case 43 missing parked preservation log"
 
-printf 'PASS recover-uninstall-test (43/43 cases)\n'
+# Case 44: recovery uninstall cleans residual GarnetHDAU.kext and SMCGarnetGPU.kext in both /Library/Extensions and EFI/OC/Kexts.
+SYS44="$WORK/sys44"
+ESP44="$WORK/esp44"
+STATE44="$WORK/state44"
+LOGS44="$WORK/logs44"
+mkdir -p "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/MacOS" \
+         "$SYS44/Library/Extensions/SMCGarnetGPU.kext/Contents/MacOS" \
+         "$ESP44/EFI/OC/Kexts/GarnetHDAU.kext/Contents/MacOS" \
+         "$ESP44/EFI/OC/Kexts/SMCGarnetGPU.kext/Contents/MacOS"
+cat > "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.garnet.hdau</string>
+<key>CFBundleExecutable</key><string>GarnetHDAU</string>
+</dict></plist>
+EOF
+cp "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/Info.plist" "$ESP44/EFI/OC/Kexts/GarnetHDAU.kext/Contents/Info.plist"
+cat > "$SYS44/Library/Extensions/SMCGarnetGPU.kext/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.garnet.smc</string>
+<key>CFBundleExecutable</key><string>SMCGarnetGPU</string>
+</dict></plist>
+EOF
+cp "$SYS44/Library/Extensions/SMCGarnetGPU.kext/Contents/Info.plist" "$ESP44/EFI/OC/Kexts/SMCGarnetGPU.kext/Contents/Info.plist"
+printf 'hdau\n' > "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/MacOS/GarnetHDAU"
+printf 'hdau\n' > "$ESP44/EFI/OC/Kexts/GarnetHDAU.kext/Contents/MacOS/GarnetHDAU"
+printf 'smc\n' > "$SYS44/Library/Extensions/SMCGarnetGPU.kext/Contents/MacOS/SMCGarnetGPU"
+printf 'smc\n' > "$ESP44/EFI/OC/Kexts/SMCGarnetGPU.kext/Contents/MacOS/SMCGarnetGPU"
+seed "$STATE44" "$ACTION_KEY" 'uninstall'
+: > "$WORK/nvram44.log"
+: > "$WORK/ctl44.log"
+: > "$WORK/km44.out"
+: > "$WORK/ioreg44.out"
+MOCK_NVRAM_STATE="$STATE44" MOCK_NVRAM_LOG="$WORK/nvram44.log" \
+MOCK_KMUTIL_OUT="$WORK/km44.out" MOCK_IOREG_OUT="$WORK/ioreg44.out" MOCK_CTL_LOG="$WORK/ctl44.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_PLISTBUDDY_BIN="$REPO_ROOT/tools/rdna4/tests/plistbuddy-stub.py" \
+GARNET_SYSROOT="$SYS44" GARNET_RECOVERY_ESP_MOUNT="$ESP44" \
+GARNET_LOGS_DIR="$LOGS44" \
+    bash "$SCRIPT"
+for cleaned44 in \
+    "$SYS44/Library/Extensions/GarnetHDAU.kext" \
+    "$SYS44/Library/Extensions/SMCGarnetGPU.kext" \
+    "$ESP44/EFI/OC/Kexts/GarnetHDAU.kext" \
+    "$ESP44/EFI/OC/Kexts/SMCGarnetGPU.kext"; do
+    [ ! -e "$cleaned44" ] && [ ! -L "$cleaned44" ] || fail "Case 44 left residual kext after recovery uninstall: $cleaned44"
+done
+
+printf 'PASS recover-uninstall-test (44/44 cases)\n'

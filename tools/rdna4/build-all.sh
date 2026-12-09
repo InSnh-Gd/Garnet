@@ -363,6 +363,22 @@ verify_metal_bundle_dylib_paths() {
         done < <("$otool_bin" -L "$bin" | awk 'NR > 1 && $0 !~ /:$/ { print $1 }')
     done
 }
+resolve_build_hdau() {
+    local raw=${1:-}
+    case "$raw" in
+        '') printf '1\n';;
+        0|1) printf '%s\n' "$raw";;
+        *) return 1;;
+    esac
+}
+resolve_build_smc() {
+    local raw=${1:-}
+    case "$raw" in
+        '') printf '1\n';;
+        0|1) printf '%s\n' "$raw";;
+        *) return 1;;
+    esac
+}
 if [ "$1" = --label-self-check ]; then
     command -v python3 >/dev/null 2>&1 || fail 'Required tool not found: python3'
     command -v tr >/dev/null 2>&1 || fail 'Required tool not found: tr'
@@ -374,7 +390,7 @@ if [ "$1" = --label-self-check ]; then
     input_identities="$work/input-identities.txt"
     : > "$input_identities"
     printf 'fixture\n' > "$work/fixture"
-    for name in Garnet GarnetAccel GarnetPCIBarCompat; do
+    for name in Garnet GarnetHDAU GarnetAccel GarnetPCIBarCompat SMCGarnetGPU; do
         record_input "OUTPUT_${name}_EXECUTABLE" "$work/fixture"
         record_input "OUTPUT_${name}_INFO_PLIST" "$work/fixture"
     done
@@ -420,6 +436,25 @@ if [ "$1" = --label-self-check ]; then
     : > "$work/mesa/include/vulkan/vk_layer.h"
     [ "$(resolve_vk_layer_include_dir "$work/mesa" -I"$work/vk")" = "$mesa_inc" ] \
         || fail 'resolve_vk_layer_include_dir did not prefer GARNET_MESA_SRC/include when vulkan/vk_layer.h is present'
+    [ "$(resolve_build_hdau "")" = 1 ] \
+        || fail 'GARNET_BUILD_HDAU must default to 1'
+    [ "$(resolve_build_hdau 0)" = 0 ] \
+        || fail 'GARNET_BUILD_HDAU=0 opt-out must be honored'
+    [ "$(resolve_build_hdau 1)" = 1 ] \
+        || fail 'GARNET_BUILD_HDAU=1 must be honored'
+    if resolve_build_hdau invalid >/dev/null 2>&1; then
+        fail 'resolve_build_hdau accepted invalid value'
+    fi
+    [ "$(resolve_build_smc "")" = 1 ] \
+        || fail 'GARNET_BUILD_SMC must default to 1'
+    [ "$(resolve_build_smc 0)" = 0 ] \
+        || fail 'GARNET_BUILD_SMC=0 opt-out must be honored'
+    [ "$(resolve_build_smc 1)" = 1 ] \
+        || fail 'GARNET_BUILD_SMC=1 must be honored'
+    if resolve_build_smc invalid >/dev/null 2>&1; then
+        fail 'resolve_build_smc accepted invalid value'
+    fi
+    printf 'build-all hdau/smc policy self-check passed\n'
     [ "$(resolve_build_va_gva 1 "")" = 1 ] \
         || fail 'GARNET_BUILD_VA_GVA must default to 1 under RDNA4_RELEASE=1'
     [ "$(resolve_build_va_gva 1 0)" = 0 ] \
@@ -769,6 +804,10 @@ case "$GARNET_BUILD_BOOTKC" in
     0|1) ;;
     *) fail "GARNET_BUILD_BOOTKC must be 0 or 1: $GARNET_BUILD_BOOTKC";;
 esac
+GARNET_BUILD_HDAU=$(resolve_build_hdau "${GARNET_BUILD_HDAU:-}") \
+    || fail "GARNET_BUILD_HDAU must be 0 or 1: ${GARNET_BUILD_HDAU:-}"
+GARNET_BUILD_SMC=$(resolve_build_smc "${GARNET_BUILD_SMC:-}") \
+    || fail "GARNET_BUILD_SMC must be 0 or 1: ${GARNET_BUILD_SMC:-}"
 GARNET_BUILD_ZINK_GL=${GARNET_BUILD_ZINK_GL:-0}
 case "$GARNET_BUILD_ZINK_GL" in
     0|1) ;;
@@ -1097,18 +1136,27 @@ if [ -n "${GARNET_VT_LIB:-}" ]; then
 fi
 export GARNET_RADV_LIB GARNET_XLATE_LIB GARNET_VT_LIB RDNA4_VK_INC GARNET_KC_WORK GARNET_FFX_SDK GARNET_FSR3_SHADERS
 make -C "$repo/src/garnet" all "CHIPS=$CHIPS" "MKSDK=$MKSDK" "BUILD=$work/garnet" >&2
+if [ "$GARNET_BUILD_HDAU" = 1 ]; then
+    make -C "$repo/src/garnet-hdau" all "MKSDK=$MKSDK" "BUILD=$work/hdau" >&2
+fi
 GARNET_MKSDK="$MKSDK" make -C "$repo/src/garnet-accel" all "MKSDK=$MKSDK" \
     "GARNET_LAYOUT_OUT=$GARNET_LAYOUT_OUT" "GARNET_KC_WORK=$GARNET_KC_WORK" "BUILD=$work/accel" >&2
 if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
     bootkc_fw_src="$repo/src/garnet/firmware"
     make -C "$repo/src/garnet" all "CHIPS=$CHIPS" "MKSDK=$MKSDK" "BUILD=$work/bootkc-garnet" \
         "FW_DIR=$bootkc_fw_src" GARNET_BOOTKC_LATEBIND=1 GARNET_EMBED_FW=0 >&2
+    if [ "$GARNET_BUILD_HDAU" = 1 ]; then
+        make -C "$repo/src/garnet-hdau" bootkc "MKSDK=$MKSDK" "BUILD=$work/bootkc-hdau" >&2
+    fi
     make -C "$repo/src/garnet-accel" all "MKSDK=$MKSDK" "BUILD=$work/bootkc-accel" \
         "GARNET_LAYOUT_OUT=$GARNET_LAYOUT_OUT" "GARNET_KC_WORK=$GARNET_KC_WORK" \
         GARNET_BOOTKC_LATEBIND=1 >&2
 fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     make -C "$repo/src/garnet-pci-compat" all "MKSDK=$MKSDK" "BUILD=$work/pcibarcompat" SIGN=1 >&2
+fi
+if [ "$GARNET_BUILD_SMC" = 1 ]; then
+    make -C "$repo/src/garnet-smc" all "MKSDK=$MKSDK" "BUILD=$work/smc" SIGN=1 >&2
 fi
 SIGN=1 GARNET_SIGN_CA_DIR="" RDNA4_RELEASE="$RDNA4_RELEASE" \
     GARNET_OPT_BASELINE="$GARNET_OPT_BASELINE" \
@@ -1121,9 +1169,15 @@ bash "$repo/tools/rdna4/build-native-tools.sh" "$work/tools" >&2
 payload="$out/payload"
 mkdir "$payload"
 cp -R "$work/garnet/Garnet.kext" "$payload/"
+if [ "$GARNET_BUILD_HDAU" = 1 ]; then
+    cp -R "$work/hdau/GarnetHDAU.kext" "$payload/"
+fi
 if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
     mkdir -p "$payload/optional/bootkc" "$payload/firmware"
     cp -R "$work/bootkc-garnet/Garnet.kext" "$work/bootkc-accel/GarnetAccel.kext" "$payload/optional/bootkc/"
+    if [ "$GARNET_BUILD_HDAU" = 1 ]; then
+        cp -R "$work/bootkc-hdau/GarnetHDAU.kext" "$payload/optional/bootkc/"
+    fi
     cp "$work/bootkc-garnet/firmware/manifest.sha256" "$payload/firmware/"
     while read -r digest blob; do
         cp "$bootkc_fw_src/$blob" "$payload/firmware/"
@@ -1192,6 +1246,10 @@ if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     mkdir -p "$payload/optional"
     cp -R "$work/pcibarcompat/GarnetPCIBarCompat.kext" "$payload/optional/"
 fi
+if [ "$GARNET_BUILD_SMC" = 1 ]; then
+    mkdir -p "$payload/optional"
+    cp -R "$work/smc/SMCGarnetGPU.kext" "$payload/optional/"
+fi
 recover_efi_staged=0
 if [ -n "${RDNA4_RECOVER_EFI:-}" ]; then
     mkdir -p "$payload/optional"
@@ -1240,9 +1298,18 @@ check_identity() {
     require_file 'Bundle executable' "$1/Contents/MacOS/$3"
 }
 check_identity "$payload/Garnet.kext" org.garnet.driver Garnet
+if [ "$GARNET_BUILD_HDAU" = 1 ]; then
+    check_identity "$payload/GarnetHDAU.kext" org.garnet.hdau GarnetHDAU
+    if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
+        check_identity "$payload/optional/bootkc/GarnetHDAU.kext" org.garnet.hdau GarnetHDAU
+    fi
+fi
 check_identity "$accel_kext" org.garnet.accel GarnetAccel
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     check_identity "$payload/optional/GarnetPCIBarCompat.kext" org.garnet.pcibarcompat GarnetPCIBarCompat
+fi
+if [ "$GARNET_BUILD_SMC" = 1 ]; then
+    check_identity "$payload/optional/SMCGarnetGPU.kext" org.garnet.smc SMCGarnetGPU
 fi
 if [ -n "$staged_media_ext" ]; then
     check_identity "$staged_media_ext" org.garnet.app.videodecoder GarnetVideoDec
@@ -1265,7 +1332,20 @@ ensure_signed() {
     codesign --verify --deep --strict "$kext"
 }
 ensure_signed "$payload/Garnet.kext" || fail 'Cannot sign payload kext: Garnet'
+if [ "$GARNET_BUILD_HDAU" = 1 ]; then
+    ensure_signed "$payload/GarnetHDAU.kext" || fail 'Cannot sign payload kext: GarnetHDAU'
+    if [ "$GARNET_BUILD_BOOTKC" = 1 ]; then
+        ensure_signed "$payload/optional/bootkc/GarnetHDAU.kext" || fail 'Cannot sign BootKC kext: GarnetHDAU'
+    fi
+    record_input OUTPUT_GARNETHDAU_EXECUTABLE "$payload/GarnetHDAU.kext/Contents/MacOS/GarnetHDAU"
+    record_input OUTPUT_GARNETHDAU_INFO_PLIST "$payload/GarnetHDAU.kext/Contents/Info.plist"
+fi
 ensure_signed "$accel_kext" || fail 'Cannot sign payload kext: GarnetAccel'
+if [ "$GARNET_BUILD_SMC" = 1 ]; then
+    ensure_signed "$payload/optional/SMCGarnetGPU.kext" || fail 'Cannot sign payload kext: SMCGarnetGPU'
+    record_input OUTPUT_SMCGARNETGPU_EXECUTABLE "$payload/optional/SMCGarnetGPU.kext/Contents/MacOS/SMCGarnetGPU"
+    record_input OUTPUT_SMCGARNETGPU_INFO_PLIST "$payload/optional/SMCGarnetGPU.kext/Contents/Info.plist"
+fi
 python3 "$helper" garnet "$payload/Garnet.kext" > "$work/payload-garnet-identity.txt" \
     || fail 'payload Garnet.kext has the wrong identity'
 python3 "$helper" accel "$accel_kext" > "$work/payload-accel-identity.txt" \
@@ -1542,6 +1622,11 @@ else
         check_legacy "$kext_check/Contents/MacOS/$executable"
     done
 fi
+if [ "$GARNET_BUILD_HDAU" = 1 ]; then
+    executable=$(plist_value "$payload/GarnetHDAU.kext/Contents/Info.plist" CFBundleExecutable)
+    require_file 'Kext executable' "$payload/GarnetHDAU.kext/Contents/MacOS/$executable"
+    check_legacy "$payload/GarnetHDAU.kext/Contents/MacOS/$executable"
+fi
 if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
     executable=$(plist_value "$payload/optional/GarnetPCIBarCompat.kext/Contents/Info.plist" CFBundleExecutable)
     require_file 'Kext executable' "$payload/optional/GarnetPCIBarCompat.kext/Contents/MacOS/$executable"
@@ -1688,6 +1773,17 @@ fi
         [ -n "$version" ] || fail "Missing CFBundleVersion: $name"
         printf '%s_CFBUNDLEVERSION=%s\n' "$name" "$version"
     done
+    if [ "$GARNET_BUILD_HDAU" = 1 ]; then
+        version=$(plist_value "$payload/GarnetHDAU.kext/Contents/Info.plist" CFBundleVersion)
+        [ -n "$version" ] || fail 'Missing CFBundleVersion: GarnetHDAU'
+        printf 'GarnetHDAU_CFBUNDLEVERSION=%s\n' "$version"
+    fi
+    if [ "$GARNET_BUILD_SMC" = 1 ]; then
+        version=$(plist_value "$payload/optional/SMCGarnetGPU.kext/Contents/Info.plist" CFBundleVersion)
+        [ -n "$version" ] || fail 'Missing CFBundleVersion: SMCGarnetGPU'
+        printf 'SMCGarnetGPU_CFBUNDLEVERSION=%s\n' "$version"
+    fi
+    printf 'BUILD_HDAU=%s\nBUILD_SMC=%s\n' "$GARNET_BUILD_HDAU" "$GARNET_BUILD_SMC"
     if [ "$RDNA4_BUILD_PCIBARCOMPAT" = 1 ]; then
         version=$(plist_value "$payload/optional/GarnetPCIBarCompat.kext/Contents/Info.plist" CFBundleVersion)
         [ -n "$version" ] || fail 'Missing CFBundleVersion: GarnetPCIBarCompat'

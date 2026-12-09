@@ -239,6 +239,56 @@ cleanup_residual_vadriver() {
     return 0
 }
 
+cleanup_residual_managed_kext() {
+    local kext_path=$1 expected_id=$2 expected_exec=$3 label=$4
+    local sys_prefix="" plist_path bid exec_name backups_root bak_dir
+    if [ "$SYSROOT" != "/" ]; then
+        sys_prefix="${SYSROOT%/}"
+    fi
+    if [ ! -e "$kext_path" ] && [ ! -L "$kext_path" ]; then
+        return 0
+    fi
+    if [ -L "$kext_path" ] || [ ! -d "$kext_path" ]; then
+        log_line "ERROR: Refusing symbolic-link or non-directory $kext_path during recovery uninstall"
+        return 1
+    fi
+    plist_path="$kext_path/Contents/Info.plist"
+    if [ -L "$kext_path/Contents" ] || [ -L "$plist_path" ] || [ ! -f "$plist_path" ]; then
+        log_line "ERROR: Invalid $label plist at $kext_path"
+        return 1
+    fi
+    bid=$("$PLISTBUDDY_BIN" -c 'Print :CFBundleIdentifier' "$plist_path" 2>/dev/null || true)
+    exec_name=$("$PLISTBUDDY_BIN" -c 'Print :CFBundleExecutable' "$plist_path" 2>/dev/null || true)
+    if [ "$bid" != "$expected_id" ] || [ "$exec_name" != "$expected_exec" ]; then
+        log_line "ERROR: Refusing foreign bundle at $kext_path (CFBundleIdentifier=${bid:-<none>}, CFBundleExecutable=${exec_name:-<none>})"
+        return 1
+    fi
+    backups_root="${sys_prefix}/Library/Application Support/Garnet/backups"
+    if [ -L "${sys_prefix}/Library/Application Support/Garnet" ] || [ -L "$backups_root" ]; then
+        log_line "ERROR: Refusing symbolic-link backups directory: $backups_root"
+        return 1
+    fi
+    mkdir -p "$backups_root"
+    bak_dir=$(mktemp -d "$backups_root/recovery-kext.XXXXXXXX") || return 1
+    mv "$kext_path" "$bak_dir/$(basename "$kext_path")" || return 1
+    log_line "Backed up and removed residual $kext_path -> $bak_dir/$(basename "$kext_path")"
+    return 0
+}
+
+cleanup_residual_hdau_and_smc() {
+    local sys_prefix="" esp_mount="${GARNET_RECOVERY_ESP_MOUNT:-}"
+    if [ "$SYSROOT" != "/" ]; then
+        sys_prefix="${SYSROOT%/}"
+    fi
+    cleanup_residual_managed_kext "${sys_prefix}/Library/Extensions/GarnetHDAU.kext" "org.garnet.hdau" "GarnetHDAU" "GarnetHDAU.kext" || return 1
+    cleanup_residual_managed_kext "${sys_prefix}/Library/Extensions/SMCGarnetGPU.kext" "org.garnet.smc" "SMCGarnetGPU" "SMCGarnetGPU.kext" || return 1
+    if [ -n "$esp_mount" ] && [ ! -L "$esp_mount" ] && [ -d "$esp_mount/EFI/OC/Kexts" ] && [ ! -L "$esp_mount/EFI/OC/Kexts" ]; then
+        cleanup_residual_managed_kext "$esp_mount/EFI/OC/Kexts/GarnetHDAU.kext" "org.garnet.hdau" "GarnetHDAU" "ESP GarnetHDAU.kext" || return 1
+        cleanup_residual_managed_kext "$esp_mount/EFI/OC/Kexts/SMCGarnetGPU.kext" "org.garnet.smc" "SMCGarnetGPU" "ESP SMCGarnetGPU.kext" || return 1
+    fi
+    return 0
+}
+
 run_uninstall_phase() {
     local esp_status
     prepare_logs || exit 1
@@ -283,6 +333,10 @@ run_uninstall_phase() {
 
     if ! cleanup_residual_vadriver; then
         log_line "ERROR: residual GarnetVADriver.bundle cleanup failed"
+        exit 1
+    fi
+    if ! cleanup_residual_hdau_and_smc; then
+        log_line "ERROR: residual GarnetHDAU/SMCGarnetGPU cleanup failed"
         exit 1
     fi
 
