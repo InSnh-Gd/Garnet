@@ -84,8 +84,8 @@ Garnet 是面向 x86_64 OpenCore macOS 26 的开源 AMD Radeon RX 9000 系列（
 
 VCN 5.0 硬件解码支持 H.264（8 位）、HEVC（8/10 位）、AV1（8/10/12 位）、VP9（8/10 位）与基线 JPEG 5.0（`garnet-jpeg=0` 关闭）；硬件编码支持 H.264、HEVC（I/P/B 帧）与 AV1（含 EFC RGB 转换）。
 
-- `GarnetVADriver.bundle` / AppleGVA（`garnet-gva` 默认开启）负责系统 H.264 与 HEVC 客户端（`VTDecoderXPCService`、QuickTime、Safari、动态壁纸等），经 `garnet_vt_engine.c` 默认直连 Direct Native VCN 5.0（`'GRNT'`）后端（`GARNET_VCN_NATIVE=0` 回退至 RADV Vulkan Video）。解码 DPB（17 槽，每路 4K10 约 403 MiB）与编码重建缓冲位于 `VRAM + NO_CPU_ACCESS`（显存不足时回退 GTT），并对短暂 `kIOReturnBusy` 执行有界退避重试，避免并发 4K10 耗尽全局 GTT。
-- VideoToolbox SPI（`libgarnetvt.dylib`）与 `GarnetVideoDecoder.appex`（默认构建并完成 CA + App Sandbox 签名，经 `lsregister`/`pluginkit` 自动注册的系统级 AV1/VP9 媒体扩展）通过 RADV Vulkan Video 经由内核 VCN0/VCN1 调度器执行。
+- `GarnetVADriver.bundle` / AppleGVA（`garnet-gva` 默认开启）负责系统 H.264 与 HEVC 客户端（`VTDecoderXPCService`、QuickTime、Safari、动态壁纸等），经 `garnet_vt_engine.c` 统一通过 RADV Vulkan Video 与内核 VCN0/VCN1 调度器执行。
+- VideoToolbox SPI（`libgarnetvt.dylib`）与 `GarnetVideoDecoder.appex`（默认构建并完成 CA + App Sandbox 签名，经 `lsregister`/`pluginkit` 自动注册的系统级 AV1/VP9 媒体扩展）同样通过 RADV Vulkan Video 经由内核 VCN0/VCN1 调度器执行。
 
 ### 内核引擎、队列、电源、追踪与安全
 
@@ -254,7 +254,7 @@ DisplayPort 原生 10 位/HDR10 与缩放 HiDPI 已在单台 RX 9060 XT 显示�
 | --- | --- |
 | 应急与功能关闭开关（`=0`） | `garnet=0`（`Garnet.kext`）、`garnet-aux=0`（`GarnetAccel.kext`）、`garnet-rebar-compat=0`（Full-BAR 辅助）、`garnet-watchdog=0`（看门狗）、`garnet-apps=0`（仅 `WindowServer` 启用 Metal）、`garnet-mes-umq=0`（MES 12.1 用户态队列，回退 KCQ）、`garnet-pat-wc=0`（`IA32_PAT` PA6=WC）、`garnet-pcie-atomic=0`（PCIe AtomicOps）、`garnet-vcn=0`（VCN 5.0）、`garnet-vt=0`（VideoToolbox 路由）、`garnet-jpeg=0`（JPEG 5.0 硬件解码）、`garnet-gva=0`（AppleGVA `GarnetVADriver.bundle`）、`garnet-dmcub-fw=0`（DAL DMCUB 固件，保留 VBIOS DMUB）、`garnet-dual-display=0`（自动 DP+HDMI 双屏）、`garnet-dmubcmd=0`（DMUB 命令提交）、`garnet-vrr=0`（VRR/FreeSync）、`garnet-mst=0`（DP MST）、`garnet-fb30=0`（强制 8 位 SDR）、`garnet-hdradv=0` / `garnet-hdr10=0`（关闭 HDR10）、`garnet-scaler=0`（CoreDisplay HiDPI 缩放）、`garnet-audio=0`（DP/HDMI 音频）、`garnet-ddc=0` / `garnet-i2c=0`（仅关 DDC/CI，保留 PCM 音频）、`garnet-ddc-edm=0`（“系统设置”亮度能力标记）、`garnet-disp=0`（BootKC 应急显示总关） |
 | 按需实验与覆盖启动参数 | `garnet-apps-allowlist=1`（严格应用白名单）、`garnet-odm=1` / `=0`（2:1 ODM 合并，按需自动启用）、`garnet-hdmi-frl=1`（HDMI 2.1 FRL，当前默认拦截）、`garnet-s3=1`（ACPI S3 睡眠）、`garnet-gfxoff=1`（GFXOFF 空闲门控）、`garnet-subvp=1` / `garnet-subvp-stage=4`（SubVP，已弃用 / 按需）、`garnet-runpm=1`（BAMACO/BACO 运行时电源管理）、`garnet-boot-hang-reboot=1` / `garnet-boot-timeout=<sec>`（启动卡死自动重启） |
-| 用户态环境变量 | `GARNET_SHARED_VRAM=auto`（Full-BAR 默认；`=0` 强制 GTT，`=1` 强制 BAR0 显存）、`GARNET_WSI_PRESENT_MODE=vram-shadow`（可用 `iosurface` 或 `metal` 覆盖）、`GARNET_WSI_ZERO_COPY=0`（回退 Metal blit）、`GARNET_METAL4=0`（关闭 Metal 4）、`GARNET_DYNAMIC_RENDERING=0`、`GARNET_HIC=0` / `GARNET_NO_HIC=1`、`GARNET_DESC_BUFFER=0`、`GARNET_SHADER_OBJECT=0`、`GARNET_SDMA_BLIT=0`、`GARNET_RT_CURVES=0`、`GARNET_NO_DGC=1`、`GARNET_UNIFIED_LAYOUT=1`（按需）、`GARNET_NATIVE_PM4=1`（按需）、`GARNET_VCN_NATIVE=0`（关闭 AppleGVA / `garnet_vt_engine.c` 的 Direct Native VCN 5.0 直连并回退 RADV Vulkan Video）、`GARNET_METALFX_BACKEND=apple`（切回苹果原版 MetalFX）、`GARNET_MLFG_ENABLE=1`（WMMA MLFG）、`GARNET_DISPLAY_AUDIO=0`（禁用 HAL 音频插件）、`GARNET_AFMF=1`（开启 Vulkan AFMF 层）、`GARNET_GL_ZINK=1`（Zink OpenGL 4.6） |
+| 用户态环境变量 | `GARNET_SHARED_VRAM=auto`（Full-BAR 默认；`=0` 强制 GTT，`=1` 强制 BAR0 显存）、`GARNET_WSI_PRESENT_MODE=vram-shadow`（可用 `iosurface` 或 `metal` 覆盖）、`GARNET_WSI_ZERO_COPY=0`（回退 Metal blit）、`GARNET_METAL4=0`（关闭 Metal 4）、`GARNET_DYNAMIC_RENDERING=0`、`GARNET_HIC=0` / `GARNET_NO_HIC=1`、`GARNET_DESC_BUFFER=0`、`GARNET_SHADER_OBJECT=0`、`GARNET_SDMA_BLIT=0`、`GARNET_RT_CURVES=0`、`GARNET_NO_DGC=1`、`GARNET_UNIFIED_LAYOUT=1`（按需）、`GARNET_NATIVE_PM4=1`（按需）、`GARNET_METALFX_BACKEND=apple`（切回苹果原版 MetalFX）、`GARNET_MLFG_ENABLE=1`（WMMA MLFG）、`GARNET_DISPLAY_AUDIO=0`（禁用 HAL 音频插件）、`GARNET_AFMF=1`（开启 Vulkan AFMF 层）、`GARNET_GL_ZINK=1`（Zink OpenGL 4.6） |
 
 </details>
 

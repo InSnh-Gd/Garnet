@@ -473,7 +473,6 @@ static int32_t garnet_apple_create_context(void *userCtx,
         cfg.fullRange = (desc->dstFourCC == GARNET_AVD_FOURCC_420F ||
                          desc->dstFourCC == GARNET_AVD_FOURCC_XF20);
         cfg.surfaceOps = garnet_apple_iosurface_ops();
-        cfg.requireVulkan = true;
         const VkResult vr = garnet_vt_decode_engine_create(vtDev, &cfg, &ctx->decodeEngine);
         if (vr != VK_SUCCESS || !ctx->decodeEngine) {
             if (ctx->holdsDecodeRef) {

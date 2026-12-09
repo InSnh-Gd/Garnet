@@ -10,8 +10,6 @@ GARNET_SIGN_CA_DIR ?=
 
 VT_DIR := ../garnet-vt
 VT_CORE_SRCS := \
-	$(VT_DIR)/garnet_vcn5_codecs.c \
-	$(VT_DIR)/garnet_vcn5_native.c \
 	$(VT_DIR)/garnet_vt_av1.c \
 	$(VT_DIR)/garnet_vt_av1_decode.c \
 	$(VT_DIR)/garnet_vt_device.c \
