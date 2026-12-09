@@ -731,6 +731,58 @@ void test_gating_layout_and_placement() {
     assert(compute_physical_segment(true, 0x1000ull, bo16m, vramBase, 0xC00000000ull,
                                     256ull << 20, vramBase + 0x04000000ull, &phys, &len));
     assert(phys == 0xC04001000ull && len == bo16m - 0x1000ull);
+
+    // bar0_fallback_span derives CPU pointer from DeviceContext::bar0 (never vramBase offset)
+    // and fails closed on null VA, zero vramStart/bound/size, underflow, OOB, or pointer wrap.
+    const uintptr_t bar0Va = static_cast<uintptr_t>(0xFFFFFF9000000000ull);
+    const uint64_t bar0Bounds[2] = { 256ull << 20, 16ull << 30 };
+    for (uint64_t bound : bar0Bounds) {
+        const uint64_t off = 0x02800000ull;
+        uintptr_t cpuOut = 0u;
+        assert(bar0_fallback_span(bar0Va, bound, vramBase, vramBase + off, bo16m, &cpuOut));
+        assert(cpuOut == bar0Va + static_cast<uintptr_t>(off));
+
+        // Exact end of BAR0 succeeds.
+        const uint64_t endOff = bound - bo16m;
+        cpuOut = 0u;
+        assert(bar0_fallback_span(bar0Va, bound, vramBase, vramBase + endOff, bo16m, &cpuOut));
+        assert(cpuOut == bar0Va + static_cast<uintptr_t>(endOff));
+
+        // 1 byte past bound fails closed and zeroes output.
+        cpuOut = static_cast<uintptr_t>(0xDEADBEEFull);
+        assert(!bar0_fallback_span(bar0Va, bound, vramBase, vramBase + endOff + 1ull, bo16m, &cpuOut));
+        assert(cpuOut == 0u);
+    }
+
+    uintptr_t badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(0u, 256ull << 20, vramBase, vramBase + 0x02800000ull, bo16m, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(bar0Va, 256ull << 20, 0ull, 0x02800000ull, bo16m, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(bar0Va, 0ull, vramBase, vramBase, bo16m, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(bar0Va, 256ull << 20, vramBase, vramBase, 0ull, &badCpu));
+    assert(badCpu == 0u);
+    assert(!bar0_fallback_span(bar0Va, 256ull << 20, vramBase, vramBase, bo16m, nullptr));
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(bar0Va, 256ull << 20, vramBase, vramBase - 4096ull, bo16m, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(bar0Va, 256ull << 20, vramBase, 0x01000000ull, bo16m, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(bar0Va, 256ull << 20, vramBase, vramBase + (256ull << 20), 4096ull, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    const uintptr_t nearTop = ~static_cast<uintptr_t>(0) - 0xFFFu;
+    assert(!bar0_fallback_span(nearTop, 256ull << 20, vramBase, vramBase + 0x1000ull, 4096ull, &badCpu));
+    assert(badCpu == 0u);
+    badCpu = static_cast<uintptr_t>(0xCAFEBABEull);
+    assert(!bar0_fallback_span(nearTop, 256ull << 20, vramBase, vramBase, 0x2000ull, &badCpu));
+    assert(badCpu == 0u);
 }
 
 void test_paging_and_lock_order() {

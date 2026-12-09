@@ -351,6 +351,110 @@ void test_buffer_validation() {
 	}
 }
 
+void test_vram_mc_bar0_conversions() {
+	using namespace rdna4secplane;
+
+	constexpr uint64_t kVramStart = 0x8000000000ULL;
+	constexpr uint64_t kAllocOff  = 24ULL << 20;
+	constexpr uint64_t kFrameBytes = 8ULL << 20;
+	constexpr uint64_t kVramBases[2] = { 16ULL << 20, 64ULL << 20 };
+	constexpr uint64_t kBar0Limits[2] = { 256ULL << 20, 16ULL << 30 };
+
+	for (uint64_t vramBase : kVramBases) {
+		for (uint64_t bar0Limit : kBar0Limits) {
+			const uint64_t gpuVaA = kVramStart + vramBase + kAllocOff;
+			const uint64_t gpuVaB = gpuVaA + kFrameBytes;
+
+			uint64_t priMc = 0ULL;
+			expect(bar0_off_to_mc(kVramStart, 0x00100000ULL, bar0Limit, &priMc) &&
+			       priMc == kVramStart + 0x00100000ULL,
+			       "console BAR0 offset converts to MC using vram_start");
+
+			BufferLayout good {};
+			good.mcA = gpuVaA;
+			good.mcB = gpuVaB;
+			good.frameBytes = kFrameBytes;
+			good.vramMcBase = kVramStart;
+			good.bar0LimitBytes = bar0Limit;
+			good.primaryMc = priMc;
+			good.primaryBytes = 8ULL << 20;
+			expect(validate_secondary_buffers(good) == Status::Ok,
+			       "real RDNA4 vram_start layout passes validate_secondary_buffers");
+
+			// Passing BAR0 workspace offset (vramBase) as vramMcBase must fail with BufferOutsideBar0.
+			BufferLayout buggy = good;
+			buggy.vramMcBase = vramBase;
+			expect(validate_secondary_buffers(buggy) == Status::BufferOutsideBar0,
+			       "BAR0 workspace offset passed as vramMcBase fails with BufferOutsideBar0");
+
+			// Roundtrip BAR0 offset <-> MC address using vram_start.
+			uint64_t offA = 0ULL, offB = 0ULL, rtMcA = 0ULL, rtMcB = 0ULL;
+			expect(mc_to_bar0_off(kVramStart, gpuVaA, kFrameBytes, bar0Limit, &offA) &&
+			       offA == vramBase + kAllocOff,
+			       "mc_to_bar0_off extracts exact BAR0 offset for buffer A");
+			expect(mc_to_bar0_off(kVramStart, gpuVaB, kFrameBytes, bar0Limit, &offB) &&
+			       offB == vramBase + kAllocOff + kFrameBytes,
+			       "mc_to_bar0_off extracts exact BAR0 offset for buffer B");
+			expect(bar0_off_to_mc(kVramStart, offA, bar0Limit, &rtMcA) && rtMcA == gpuVaA,
+			       "bar0_off_to_mc roundtrips buffer A MC");
+			expect(bar0_off_to_mc(kVramStart, offB, bar0Limit, &rtMcB) && rtMcB == gpuVaB,
+			       "bar0_off_to_mc roundtrips buffer B MC");
+
+			// Using vramBase instead of vram_start fails closed on reverse conversion.
+			uint64_t badOff = 0xDEADBEEFULL;
+			expect(!mc_to_bar0_off(vramBase, gpuVaA, kFrameBytes, bar0Limit, &badOff) && badOff == 0ULL,
+			       "mc_to_bar0_off rejects vramBase as MC base");
+
+			// Exact upper boundary of BAR0 succeeds; 1 byte past fails closed.
+			const uint64_t endOff = bar0Limit - kFrameBytes;
+			uint64_t endMc = 0ULL, endRt = 0ULL;
+			expect(bar0_off_to_mc(kVramStart, endOff, bar0Limit, &endMc) &&
+			       mc_to_bar0_off(kVramStart, endMc, kFrameBytes, bar0Limit, &endRt) &&
+			       endRt == endOff,
+			       "exact BAR0 upper boundary roundtrips cleanly");
+			uint64_t overOff = 0xCAFEULL;
+			expect(!mc_to_bar0_off(kVramStart, endMc + 1ULL, kFrameBytes, bar0Limit, &overOff) &&
+			       overOff == 0ULL,
+			       "mc_to_bar0_off fails closed 1 byte past BAR0 limit");
+		}
+	}
+
+	// Fail-closed guards: zero vramMcBase, zero limit/bytes, null outputs, out-of-bounds, overflow.
+	uint64_t out = 0x1234ULL;
+	expect(!bar0_off_to_mc(0ULL, 0ULL, 256ULL << 20, &out) && out == 0ULL,
+	       "bar0_off_to_mc rejects vramMcBase==0");
+	out = 0x1234ULL;
+	expect(!bar0_off_to_mc(kVramStart, 0ULL, 0ULL, &out) && out == 0ULL,
+	       "bar0_off_to_mc rejects bar0Limit==0");
+	expect(!bar0_off_to_mc(kVramStart, 0ULL, 256ULL << 20, nullptr),
+	       "bar0_off_to_mc rejects null output");
+	out = 0x1234ULL;
+	expect(!bar0_off_to_mc(kVramStart, 256ULL << 20, 256ULL << 20, &out) && out == 0ULL,
+	       "bar0_off_to_mc rejects bar0Off == bar0Limit");
+	out = 0x1234ULL;
+	expect(!bar0_off_to_mc(UINT64_MAX - (1ULL << 20), 65536ULL, 256ULL << 20, &out) && out == 0ULL,
+	       "bar0_off_to_mc rejects vramMcBase + bar0Limit overflow");
+
+	out = 0x1234ULL;
+	expect(!mc_to_bar0_off(0ULL, kVramStart, 65536ULL, 256ULL << 20, &out) && out == 0ULL,
+	       "mc_to_bar0_off rejects vramMcBase==0");
+	out = 0x1234ULL;
+	expect(!mc_to_bar0_off(kVramStart, kVramStart, 0ULL, 256ULL << 20, &out) && out == 0ULL,
+	       "mc_to_bar0_off rejects bytes==0");
+	out = 0x1234ULL;
+	expect(!mc_to_bar0_off(kVramStart, kVramStart, 65536ULL, 0ULL, &out) && out == 0ULL,
+	       "mc_to_bar0_off rejects bar0Limit==0");
+	expect(!mc_to_bar0_off(kVramStart, kVramStart, 65536ULL, 256ULL << 20, nullptr),
+	       "mc_to_bar0_off rejects null output");
+	out = 0x1234ULL;
+	expect(!mc_to_bar0_off(kVramStart, kVramStart - 65536ULL, 65536ULL, 256ULL << 20, &out) && out == 0ULL,
+	       "mc_to_bar0_off rejects mc < vramMcBase");
+	out = 0x1234ULL;
+	expect(!mc_to_bar0_off(UINT64_MAX - (1ULL << 20), UINT64_MAX - 4096ULL, 65536ULL, 256ULL << 20, &out) &&
+	       out == 0ULL,
+	       "mc_to_bar0_off rejects mc + bytes overflow");
+}
+
 void test_hazard_guard() {
 	using namespace rdna4secplane;
 	MockPlaneHw mock;
@@ -565,13 +669,20 @@ void test_power_domain_ip_request_rmw() {
 void test_cold_start_primary_plane_bringup() {
 	using namespace rdna4secplane;
 
+	constexpr uint64_t kVramStart = 0x8000000000ULL;
+	constexpr uint64_t kConsoleOff = 0x00100000ULL;
+
 	BringupConfig cfg = makeValidConfig(0u, 0u);
 	cfg.primaryPipe = kNoPrimaryPipe;
 	cfg.coldStartPrimary = true;
 	cfg.plannedDetSegs = 14u;
+	cfg.buffers.vramMcBase = kVramStart;
+	cfg.buffers.bar0LimitBytes = 256ULL << 20;
 	cfg.buffers.primaryMc = 0ULL;
 	cfg.buffers.primaryBytes = 0ULL;
-	cfg.buffers.mcA = cfg.buffers.vramMcBase;
+	expect(bar0_off_to_mc(kVramStart, kConsoleOff, cfg.buffers.bar0LimitBytes, &cfg.buffers.mcA) &&
+	       cfg.buffers.mcA == kVramStart + kConsoleOff,
+	       "cold-start primary derives console MC from vram_start + console BAR0 offset");
 	cfg.buffers.mcB = 0ULL;
 
 	// Single-buffer validation: accepted iff allowSingleBuffer == true.
@@ -581,7 +692,7 @@ void test_cold_start_primary_plane_bringup() {
 	       "primary cold-start accepts single boot console buffer when allowSingleBuffer=true");
 
 	// Full primary cold-start on pipe=0, otg=0 with zeroed HUBP VM aperture registers:
-	// must synthesize VM aperture from vramMcBase/bar0LimitBytes and succeed allowlisted.
+	// must synthesize VM aperture from vram_start/bar0LimitBytes and succeed allowlisted.
 	MockPlaneHw mock;
 	mock.domainStartsOff = true;
 	mock.init(0u, 0u, /*primaryPipe=*/0u, /*detPri=*/0u, /*detSec=*/14u);
@@ -598,11 +709,12 @@ void test_cold_start_primary_plane_bringup() {
 	       "cold-start primary plane bringup succeeds on pipe0/otg0 with zeroed GOP VM state");
 	expect(mock.deniedWrites == 0u && mock.hazardTouches == 0u,
 	       "cold-start primary plane bringup stays 100% allowlisted and hazard-free");
-	expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0VmAperLo)] ==
-	           static_cast<uint32_t>(cfg.buffers.vramMcBase >> 18) &&
-	       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0VmAperHi)] ==
-	           static_cast<uint32_t>((cfg.buffers.vramMcBase + cfg.buffers.bar0LimitBytes - 1ULL) >> 18),
-	       "cold-start primary synthesizes HUBP0 VM system aperture from VRAM MC base + BAR0 limit");
+	const uint32_t wantVmLo = static_cast<uint32_t>((kVramStart >> 18) & 0x3FFFFFFFu);
+	const uint32_t wantVmHi =
+	    static_cast<uint32_t>(((kVramStart + cfg.buffers.bar0LimitBytes - 1ULL) >> 18) & 0x3FFFFFFFu);
+	expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0VmAperLo)] == wantVmLo &&
+	       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0VmAperHi)] == wantVmHi,
+	       "cold-start primary synthesizes HUBP0 VM_APER_LO/HI from vram_start + BAR0 limit");
 	expect(r.observedDetCur == 14u && r.observedEarliestMc == cfg.buffers.mcA,
 	       "cold-start primary verifies DET segments and earliest in-use console MC address");
 }
@@ -611,6 +723,7 @@ void test_cold_start_primary_plane_bringup() {
 
 int main() {
 	test_buffer_validation();
+	test_vram_mc_bar0_conversions();
 	test_hazard_guard();
 	test_happy_bringup_all_secondary_pipes();
 	test_verification_failures_and_rollback();

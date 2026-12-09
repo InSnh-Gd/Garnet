@@ -238,6 +238,29 @@ inline uint32_t aligned_pitch_px(uint32_t width) {
 	return (width + 63u) & ~63u;
 }
 
+// BAR0 byte offset <-> GPU MC address. vramMcBase is MMHUB FB_LOCATION (gmc.vram_start),
+// never the BAR0 workspace offset (GarnetDriver::vramBase).
+inline bool bar0_off_to_mc(uint64_t vramMcBase, uint64_t bar0Off, uint64_t bar0Limit, uint64_t *mc) {
+	if (mc) *mc = 0ULL;
+	if (!mc || vramMcBase == 0ULL || bar0Limit == 0ULL) return false;
+	if (bar0Off >= bar0Limit) return false;
+	if (vramMcBase > UINT64_MAX - bar0Limit) return false;
+	*mc = vramMcBase + bar0Off;
+	return true;
+}
+
+inline bool mc_to_bar0_off(uint64_t vramMcBase, uint64_t mc, uint64_t bytes,
+                           uint64_t bar0Limit, uint64_t *off) {
+	if (off) *off = 0ULL;
+	if (!off || vramMcBase == 0ULL || bar0Limit == 0ULL || bytes == 0ULL) return false;
+	if (vramMcBase > UINT64_MAX - bar0Limit) return false;
+	if (mc < vramMcBase || mc > UINT64_MAX - bytes) return false;
+	const uint64_t rel = mc - vramMcBase;
+	if (rel >= bar0Limit || bytes > bar0Limit - rel) return false;
+	*off = rel;
+	return true;
+}
+
 struct BufferLayout {
 	uint64_t mcA { 0ULL };
 	uint64_t mcB { 0ULL };

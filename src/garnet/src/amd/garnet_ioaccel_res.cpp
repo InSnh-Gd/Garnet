@@ -1303,16 +1303,21 @@ void unmap_gart_slice(BringupContext &ctx, uint64_t stageMc, uint32_t nPages) {
 IOReturn bar0_fallback_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
                                 uint64_t vramMc, uint64_t boSize,
                                 const TransferPlan &plan, bool vramToSys) {
-    if (!ctx.dev || !md || !ctx.dev->vramBase || vramMc < ctx.gmc.vram_start) {
+    if (!ctx.dev || !md || !ctx.dev->bar0 || ctx.gmc.vram_start == 0ull ||
+        vramMc < ctx.gmc.vram_start) {
         return kIOReturnNotReady;
     }
-    const uint64_t vramOff = vramMc - ctx.gmc.vram_start;
-    if (!bar0_range_ok(*ctx.dev, vramOff, boSize)) return kIOReturnNoSpace;
+    uintptr_t span = 0u;
+    if (!bar0_fallback_span(reinterpret_cast<uintptr_t>(const_cast<uint8_t *>(ctx.dev->bar0)),
+                            bar0_cpu_bound(*ctx.dev), ctx.gmc.vram_start,
+                            vramMc, boSize, &span)) {
+        return kIOReturnNoSpace;
+    }
 
     uint8_t *bounce = static_cast<uint8_t *>(IOMalloc(kBar0BounceBytes));
     if (!bounce) return kIOReturnNoMemory;
 
-    auto *vramBase = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(ctx.dev->vramBase)) + vramOff;
+    auto *bar0Span = reinterpret_cast<uint8_t *>(span);
     if (vramToSys) {
         amdgpu_hdp_invalidate(*ctx.dev);
     }
@@ -1323,7 +1328,7 @@ IOReturn bar0_fallback_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
             const uint32_t chunk = static_cast<uint32_t>(
                 (len - done > kBar0BounceBytes) ? kBar0BounceBytes : (len - done));
             if (vramToSys) {
-                memcpy(bounce, vramBase + vOff + done, chunk);
+                memcpy(bounce, bar0Span + vOff + done, chunk);
                 if (md->writeBytes(static_cast<IOByteCount>(mOff + done), bounce, chunk) != chunk) {
                     return false;
                 }
@@ -1331,7 +1336,7 @@ IOReturn bar0_fallback_transfer(BringupContext &ctx, IOMemoryDescriptor *md,
                 if (md->readBytes(static_cast<IOByteCount>(mOff + done), bounce, chunk) != chunk) {
                     return false;
                 }
-                memcpy(vramBase + vOff + done, bounce, chunk);
+                memcpy(bar0Span + vOff + done, bounce, chunk);
             }
             done += chunk;
         }

@@ -154,15 +154,20 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 		return rdna4secplane::Status::BufferOutsideBar0;
 	}
 
-	const uint64_t vramBase = owner->vramBase;
+	const uint64_t vramMc = ctx->gmc.vram_start;
+	if (vramMc == 0ULL) {
+		amdgpu::n1c_vram_free_excl(*ctx, allocB);
+		amdgpu::n1c_vram_free_excl(*ctx, allocA);
+		return rdna4secplane::Status::InvalidArgs;
+	}
 	uint64_t priMc = 0ULL;
 	uint64_t priBytes = 0ULL;
 	read_primary_surface_span(primaryPipe, &priMc, &priBytes);
 
 	// Also guard against boot console region if primary HUBP readback was unavailable.
 	uint64_t conOff = 0ULL, conLen = 0ULL;
-	if (priMc == 0ULL && owner->consoleGeometry(&conOff, &conLen, nullptr, nullptr, nullptr)) {
-		priMc = vramBase + conOff;
+	if (priMc == 0ULL && owner->consoleGeometry(&conOff, &conLen, nullptr, nullptr, nullptr) &&
+	    rdna4secplane::bar0_off_to_mc(vramMc, conOff, owner->bar0Limit, &priMc)) {
 		priBytes = conLen;
 	}
 
@@ -193,7 +198,7 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 	cfg.buffers.mcA = allocA.gpu_va;
 	cfg.buffers.mcB = allocB.gpu_va;
 	cfg.buffers.frameBytes = allocBytes;
-	cfg.buffers.vramMcBase = vramBase;
+	cfg.buffers.vramMcBase = vramMc;
 	cfg.buffers.bar0LimitBytes = owner->bar0Limit;
 	cfg.buffers.primaryMc = priMc;
 	cfg.buffers.primaryBytes = priBytes;
@@ -210,8 +215,14 @@ rdna4secplane::Status bringupSecondaryPlane(GarnetDriver *owner,
 		return bufCheck;
 	}
 
-	const uint64_t vramOffA = allocA.gpu_va - vramBase;
-	const uint64_t vramOffB = allocB.gpu_va - vramBase;
+	uint64_t vramOffA = 0ULL;
+	uint64_t vramOffB = 0ULL;
+	if (!rdna4secplane::mc_to_bar0_off(vramMc, allocA.gpu_va, allocBytes, owner->bar0Limit, &vramOffA) ||
+	    !rdna4secplane::mc_to_bar0_off(vramMc, allocB.gpu_va, allocBytes, owner->bar0Limit, &vramOffB)) {
+		amdgpu::n1c_vram_free_excl(*ctx, allocB);
+		amdgpu::n1c_vram_free_excl(*ctx, allocA);
+		return rdna4secplane::Status::BufferOutsideBar0;
+	}
 	zero_vram_bar0(owner, vramOffA, rawFrameBytes);
 	zero_vram_bar0(owner, vramOffB, rawFrameBytes);
 

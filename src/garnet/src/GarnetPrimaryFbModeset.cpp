@@ -582,9 +582,14 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                                    ? atomBoard.crystalKhz
                                    : rdna4secplane::kDefaultRefClkKhz;
     const uint64_t consoleVramOff = fConsolePhys - fBar0Phys;
-    const uint64_t mcA = driver->vramBase + consoleVramOff;
-    if ((mcA & (rdna4secplane::kBufferAlignBytes - 1ULL)) != 0ULL) {
-        RDNA4LOG("primary-fb: cold-bringup skipped (unaligned console MC %#llx)",
+    if (dev->vramMcBase == 0ull) {
+        IOFree(sc, sizeof(ColdBringupScratch));
+        return false;
+    }
+    uint64_t mcA = 0ULL;
+    if (!rdna4secplane::bar0_off_to_mc(dev->vramMcBase, consoleVramOff, driver->bar0Limit, &mcA) ||
+        (mcA & (rdna4secplane::kBufferAlignBytes - 1ULL)) != 0ULL) {
+        RDNA4LOG("primary-fb: cold-bringup skipped (unaligned or out-of-BAR0 console MC %#llx)",
                  static_cast<unsigned long long>(mcA));
         IOFree(sc, sizeof(ColdBringupScratch));
         return false;
@@ -779,7 +784,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                         cfg.buffers.mcA = mcA;
                         cfg.buffers.mcB = 0ULL;
                         cfg.buffers.frameBytes = rawFrameBytes;
-                        cfg.buffers.vramMcBase = driver->vramBase;
+                        cfg.buffers.vramMcBase = dev->vramMcBase;
                         cfg.buffers.bar0LimitBytes = driver->bar0Limit;
 
                         const rdna4secplane::BringupResult pr =

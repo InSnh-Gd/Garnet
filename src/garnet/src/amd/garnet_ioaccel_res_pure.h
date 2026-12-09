@@ -161,6 +161,33 @@ inline bool compute_physical_segment(bool boVis, uint64_t offset, uint64_t boSiz
     return true;
 }
 
+// CPU span for the Full-BAR fallback copy; bar0Va is DeviceContext::bar0.
+inline bool bar0_fallback_span(uintptr_t bar0Va, uint64_t bar0CpuBound, uint64_t vramStart,
+                               uint64_t vramMc, uint64_t bytes, uintptr_t *cpuOut) {
+    if (cpuOut) *cpuOut = 0u;
+    if (!cpuOut || bar0Va == 0u || bar0CpuBound == 0ull || vramStart == 0ull || bytes == 0ull) {
+        return false;
+    }
+    if (vramMc < vramStart || vramMc > 0xFFFFFFFFFFFFFFFFull - bytes) {
+        return false;
+    }
+    const uint64_t off = vramMc - vramStart;
+    if (off > bar0CpuBound || bytes > bar0CpuBound - off) {
+        return false;
+    }
+    const uintptr_t maxPtr = ~static_cast<uintptr_t>(0);
+    if (off > static_cast<uint64_t>(maxPtr) || bytes > static_cast<uint64_t>(maxPtr)) {
+        return false;
+    }
+    const uintptr_t offPtr = static_cast<uintptr_t>(off);
+    const uintptr_t bytesPtr = static_cast<uintptr_t>(bytes);
+    if (bar0Va > maxPtr - offPtr) return false;
+    const uintptr_t startVa = bar0Va + offPtr;
+    if (startVa > maxPtr - bytesPtr) return false;
+    *cpuOut = startVa;
+    return true;
+}
+
 // ---- Paging (pageon / pageoff) & row-stride transfer planning --------------
 enum class PagingAction : uint8_t {
     kSkipNoOp     = 0u,
