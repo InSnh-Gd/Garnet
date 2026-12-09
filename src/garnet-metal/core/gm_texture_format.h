@@ -227,6 +227,33 @@ uint64_t gm_tex_min_row_bytes(uint32_t width, uint32_t bytes_per_block, uint32_t
  * Garnet Path A requirements hold so super IOSurface init cannot abort. */
 bool     gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p);
 
+/* Max tile size (2 MiB) for pooling immutable deallocator-owned read-only NoCopy tiles
+ * instead of per-tile kernel host-BO import / GEMVA / page-pin churn. */
+#define GM_NOCOPY_TILE_POOL_MAX_BYTES (2ull << 20)
+
+/* Returns true iff a NoCopy texture with an explicit deallocator transfers immutable
+ * read-only tile bytes small enough to copy into a pooled Shared host-cached buffer
+ * (preserving deallocator timing until buffer release while avoiding acd_kext_bo_import_host).
+ * Returns false whenever deallocator is absent (caller may mutate ptr in-place), usage is
+ * writable or Unknown, length exceeds max_bytes, or kill-switch is active. */
+bool     gm_nocopy_tile_pool_eligible(bool has_deallocator, uint32_t usage,
+                                      uint64_t length, uint64_t max_bytes,
+                                      bool disable_env);
+
+/* Returns true iff a _bufLinear texture needs a HOST_WRITE -> GPU preamble barrier for
+ * the current command buffer. Writable _bufLinear textures require a per-CB host barrier
+ * (essential on UMQ where no kernel submit preamble ACQUIRE_MEM runs); read-only aliases
+ * only need the initial PREINITIALIZED -> GENERAL transition. */
+bool     gm_buf_tex_linear_needs_host_barrier(bool is_buf_linear, bool host_read_only,
+                                              bool linear_submitted, VkImageLayout layout);
+
+/* Returns true iff a buffer-backed non-linear fallback OPTIMAL texture will be 100%
+ * overwritten by gm_record_buffer_to_2d_image_ex on first use and can safely skip
+ * synchronous rdna4_mem_zero_reused(). */
+bool     gm_buf_tex_fallback_skip_zero_ok(uint32_t tex_type, uint32_t mip_levels,
+                                          uint32_t array_len, uint32_t depth,
+                                          uint32_t sample_count);
+
 /* Plane geometry overflow & bounds validation. */
 bool     gm_plane_validate(const gm_plane_geom_t *g, uint32_t bpp, uint64_t *req_bytes_out);
 void     gm_plane_copy_rows(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows);

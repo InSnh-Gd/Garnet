@@ -1011,11 +1011,54 @@ static BOOL gm_device_mock_or_test_mode(void) {
                                                       iosurface:iosurface plane:plane];
 }
 
+static pthread_once_t g_noCopyTilePoolOnce = PTHREAD_ONCE_INIT;
+static BOOL           g_noCopyTilePoolEnabled = YES;
+
+static void gm_nocopy_tile_pool_env_init(void) {
+    const char *e = garnet_getenv("GARNET_NO_NOCOPY_TILE_POOL");
+    g_noCopyTilePoolEnabled = (e && strcmp(e, "1") == 0) ? NO : YES;
+}
+
+static BOOL gm_nocopy_tile_pool_enabled(void) {
+    pthread_once(&g_noCopyTilePoolOnce, gm_nocopy_tile_pool_env_init);
+    return g_noCopyTilePoolEnabled;
+}
+
 - (id<MTLTexture>)gmNewNoCopyTexture:(void *)ptr length:(NSUInteger)len
                          deallocator:(void (^)(void *, NSUInteger))dealloc
                           descriptor:(MTLTextureDescriptor *)desc
                               offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {
     if (!ptr || !len || !desc) return nil;
+    /* When caller transfers ownership via a deallocator block for a small/medium read-only tile
+     * (<= 2 MiB), copy into a pooled host-cached RDNA4Buffer instead of per-tile kernel host-BO
+     * import / GEMVA / page-pin / TLB flush. Keep deallocator attached to the buffer so it fires
+     * cleanly on release (and never if texture creation returns nil). When deallocator == nil,
+     * caller retains ownership and may mutate ptr in-place, so stay on true NoCopy. */
+    if (gm_nocopy_tile_pool_eligible(dealloc != nil, (uint32_t)desc.usage, (uint64_t)len,
+                                     GM_NOCOPY_TILE_POOL_MAX_BYTES,
+                                     !gm_nocopy_tile_pool_enabled())) {
+        [self lazyInitialize];
+        rdna4_radv_open(NULL);
+        RDNA4Buffer *pbuf = [[RDNA4Buffer alloc] initWithDevice:self
+                                                         length:len
+                                                        options:(MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED)
+                                                          bytes:ptr
+                                                         noCopy:NO
+                                                       readOnly:NO
+                                                           heap:nil];
+        if (pbuf) {
+            pbuf->_hostReadOnly = YES;
+            pbuf->_origHostPtr = ptr;
+            pbuf->_deallocator = [dealloc copy];
+            id<MTLTexture> tex = [(id<MTLBuffer>)pbuf newTextureWithDescriptor:desc offset:offset bytesPerRow:bpr];
+            if (!tex) {
+                pbuf->_deallocator = nil;
+                pbuf->_origHostPtr = NULL;
+                return nil;
+            }
+            return tex;
+        }
+    }
     id<MTLBuffer> buf = [self newBufferWithBytesNoCopy:ptr length:len
                                                options:MTLResourceStorageModeShared
                                            deallocator:dealloc];

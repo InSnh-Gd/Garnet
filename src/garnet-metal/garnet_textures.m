@@ -39,6 +39,9 @@
 - (instancetype)initGarnetStandinWithDevice:(id)dev;
 - (instancetype)initGarnetStandinWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d
                                   iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane;
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d
+                          heap:(RDNA4Heap *)heap allowHIC:(BOOL)allowHIC
+                      skipZero:(BOOL)skipZero error:(NSError **)err;
 @end
 
 static NSMapTable<NSNumber *, RDNA4Texture *> *g_v4Textures = nil;
@@ -1581,7 +1584,8 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
 #endif
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d
-                          heap:(RDNA4Heap *)heap allowHIC:(BOOL)allowHIC error:(NSError **)err {
+                          heap:(RDNA4Heap *)heap allowHIC:(BOOL)allowHIC
+                      skipZero:(BOOL)skipZero error:(NSError **)err {
     self = [self initGarnetStandinWithDevice:dev];
     if (!self || !d) return nil;
     _dev = dev;
@@ -1763,7 +1767,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                 if (!acquired && dedicated && !requiresDedicated) {
                     acquired = (mt >= 0 && rdna4_mem_alloc((uint32_t)mt, mr, NO, NO, VK_NULL_HANDLE, image, &_mem) == VK_SUCCESS);
                 }
-                if (!acquired || (!_memoryless && !rdna4_mem_zero_reused(&_mem)) ||
+                if (!acquired || (!_memoryless && !skipZero && !rdna4_mem_zero_reused(&_mem)) ||
                     vk->bind_image_memory(RDNA4R.dev, image, _mem.mem, _mem.off) != VK_SUCCESS) {
                     rdna4_mem_free(&_mem);
                     vk->destroy_image(RDNA4R.dev, image, NULL);
@@ -1796,7 +1800,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
 }
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap error:(NSError **)err {
-    return [self initWithDevice:dev descriptor:d heap:heap allowHIC:(heap == nil) error:err];
+    return [self initWithDevice:dev descriptor:d heap:heap allowHIC:(heap == nil) skipZero:NO error:err];
 }
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap
@@ -2133,26 +2137,33 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
         geom.offset == 0u &&
         gm_ioaccel_tex_preflight_ok(&pathAPreflight) &&
         gm_ioaccel_res_enabled() &&
-        RDNA4R.ok && RDNA4R.radvRdna4nCall != NULL && RDNA4R.radvImportVramBo != NULL &&
-        RDNA4R.grntProbe.ok && (RDNA4R.grntProbe.info_flags & RDNA4N_CAP_IOACCEL_RES) != 0u &&
-        rdna4_ioaccel_linear_fmt_supported(fmt->vk) &&
-        RDNA4R.coreDev.vk.create_image && RDNA4R.coreDev.vk.get_image_subresource_layout &&
-        RDNA4R.coreDev.vk.bind_image_memory &&
-        dev != nil && [dev respondsToSelector:@selector(sharedRef)] &&
-        ((void *(*)(id, SEL))objc_msgSend)(dev, @selector(sharedRef)) != NULL &&
-        [MTLIOAccelTexture instancesRespondToSelector:@selector(initWithDevice:descriptor:iosurface:plane:field:args:argsSize:)]) {
-        tryPathA = YES;
-        if ((d.usage & MTLTextureUsageShaderWrite) != 0u) {
-            VkFormatProperties lfp;
-            memset(&lfp, 0, sizeof(lfp));
-            if (RDNA4R.coreDev.vk.get_pd_format_properties) {
-                RDNA4R.coreDev.vk.get_pd_format_properties(RDNA4R.pd, fmt->vk, &lfp);
-            }
-            if ((lfp.linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0u) {
-                wantStorageLin = YES;
-            } else {
-                /* Linear storage image unsupported for this format: fall back cleanly to Path 3. */
-                tryPathA = NO;
+        dev != nil) {
+        /* Ensure MTLIOAccelDevice lazyInitialize (which creates _sharedRef) and RADV init
+         * have completed before checking RDNA4R.ok / [dev sharedRef] != NULL. */
+        if ([dev respondsToSelector:@selector(lazyInitialize)]) {
+            ((void (*)(id, SEL))objc_msgSend)(dev, @selector(lazyInitialize));
+        }
+        if (RDNA4R.ok && RDNA4R.radvRdna4nCall != NULL && RDNA4R.radvImportVramBo != NULL &&
+            RDNA4R.grntProbe.ok && (RDNA4R.grntProbe.info_flags & RDNA4N_CAP_IOACCEL_RES) != 0u &&
+            rdna4_ioaccel_linear_fmt_supported(fmt->vk) &&
+            RDNA4R.coreDev.vk.create_image && RDNA4R.coreDev.vk.get_image_subresource_layout &&
+            RDNA4R.coreDev.vk.bind_image_memory &&
+            [dev respondsToSelector:@selector(sharedRef)] &&
+            ((void *(*)(id, SEL))objc_msgSend)(dev, @selector(sharedRef)) != NULL &&
+            [MTLIOAccelTexture instancesRespondToSelector:@selector(initWithDevice:descriptor:iosurface:plane:field:args:argsSize:)]) {
+            tryPathA = YES;
+            if ((d.usage & MTLTextureUsageShaderWrite) != 0u) {
+                VkFormatProperties lfp;
+                memset(&lfp, 0, sizeof(lfp));
+                if (RDNA4R.coreDev.vk.get_pd_format_properties) {
+                    RDNA4R.coreDev.vk.get_pd_format_properties(RDNA4R.pd, fmt->vk, &lfp);
+                }
+                if ((lfp.linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0u) {
+                    wantStorageLin = YES;
+                } else {
+                    /* Linear storage image unsupported for this format: fall back cleanly to Path 3. */
+                    tryPathA = NO;
+                }
             }
         }
     }
@@ -2459,7 +2470,7 @@ static BOOL gm_buf_tex_linear_imported_enabled(void) {
     const RDNA4Fmt *fmt = gm_fmt_for_desc(d);
     const BOOL isDS = (rdna4_fmt_ds(d.pixelFormat) != NULL);
     const BOOL isBC = (fmt && (fmt->flags & RDNA4F_BC) != 0u);
-    if (RDNA4R.ok && fmt && !isDS && !isBC && gm_buf_tex_linear_enabled() &&
+    if (RDNA4R.ok && fmt && !isDS && !isBC && offset < buf->_len && gm_buf_tex_linear_enabled() &&
         d.textureType == MTLTextureType2D && (d.mipmapLevelCount ?: 1u) == 1u &&
         (d.arrayLength ?: 1u) == 1u && (d.sampleCount ?: 1u) == 1u &&
         RDNA4R.coreDev.vk.create_image && RDNA4R.coreDev.vk.get_image_subresource_layout &&
@@ -2660,8 +2671,16 @@ static BOOL gm_buf_tex_linear_imported_enabled(void) {
     }
 
     /* Fallback non-linear copy path: allocate OPTIMAL VkImage and defer initial upload
-     * to first GPU use via _bufCopyInitialDirty instead of blocking synchronously here. */
-    self = [self initWithDevice:buf->_dev descriptor:d heap:nil allowHIC:NO error:NULL];
+     * to first GPU use via _bufCopyInitialDirty instead of blocking synchronously here.
+     * Single-level 2D buffer-backed textures are 100% overwritten by gm_record_buffer_to_2d_image_ex
+     * on first use, so skip synchronous rdna4_mem_zero_reused() on recycled VRAM blocks. */
+    const BOOL skipZero = gm_buf_tex_fallback_skip_zero_ok(
+        (uint32_t)d.textureType,
+        (uint32_t)(d.mipmapLevelCount ?: 1u),
+        (uint32_t)(d.arrayLength ?: 1u),
+        (uint32_t)(d.depth ?: 1u),
+        (uint32_t)(d.sampleCount ?: 1u)) ? YES : NO;
+    self = [self initWithDevice:buf->_dev descriptor:d heap:nil allowHIC:NO skipZero:skipZero error:NULL];
     if (!self) return nil;
     _parentBuf = buf;
     _bufOff = offset;
@@ -3690,6 +3709,12 @@ static void gm_ioaccel_vram_mem_retire_cb(void *arg) {
     RDNA4Texture *root = gm_tex_root(self);
     if (!root || root->_img == VK_NULL_HANDLE) return NO;
     if (!root->_bufLinear && !root->_iosLinear) return NO;
+    if (gm_buf_tex_linear_needs_host_barrier(root->_bufLinear ? true : false,
+                                             root->_hostReadOnly ? true : false,
+                                             root->_linearSubmitted ? true : false,
+                                             root->_layout)) {
+        return YES;
+    }
     if (!root->_linearSubmitted && root->_layout == VK_IMAGE_LAYOUT_PREINITIALIZED) return YES;
     if (root->_iosLinear && root->_ios &&
         (root->_iosInitialDirty || IOSurfaceGetSeed(root->_ios) != root->_iosLastSeed)) {

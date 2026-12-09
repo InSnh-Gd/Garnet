@@ -2050,6 +2050,82 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
         assert(mock_vk_assert_no_leaks(&mock));
         mock_vk_destroy(&mock);
     }
+
+    /* 9. Source-order pin: Path A preflight runs before super IOSurface init, and
+     * [dev lazyInitialize] runs before checking [dev sharedRef] != NULL. */
+    {
+        FILE *fp = fopen("../garnet_textures.m", "rb");
+        if (!fp) fp = fopen("src/garnet-metal/garnet_textures.m", "rb");
+        assert(fp != NULL);
+        assert(fseek(fp, 0, SEEK_END) == 0);
+        long flen = ftell(fp);
+        assert(flen > 0);
+        rewind(fp);
+        char *buf = (char *)malloc((size_t)flen + 1u);
+        assert(buf != NULL);
+        assert(fread(buf, 1u, (size_t)flen, fp) == (size_t)flen);
+        buf[flen] = '\0';
+        fclose(fp);
+
+        const char *fn = strstr(buf, "- (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d\n"
+                                     "                     iosurface:(IOSurfaceRef)iosurface plane:(NSUInteger)plane {");
+        assert(fn != NULL);
+        const char *preflight = strstr(fn, "gm_ioaccel_tex_preflight_ok(&pathAPreflight)");
+        const char *lazy = strstr(fn, "@selector(lazyInitialize)");
+        const char *shared_ref = strstr(fn, "@selector(sharedRef)");
+        const char *super_init = strstr(fn, "self = [super initWithDevice:dev");
+        assert(preflight != NULL && lazy != NULL && shared_ref != NULL && super_init != NULL);
+        assert(preflight < lazy && lazy < shared_ref && shared_ref < super_init);
+        free(buf);
+    }
+
+    /* 10. NoCopy deallocator tile pooling eligibility, _bufLinear per-CB host barrier policy,
+     * and non-linear buffer-backed texture skipZero eligibility. */
+    {
+        /* Pooling allowed ONLY for deallocator-owned read-only tiles <= 2 MiB (kill-switchable). */
+        assert(gm_nocopy_tile_pool_eligible(true, 1u /* ShaderRead */, 262144ull,
+                                            GM_NOCOPY_TILE_POOL_MAX_BYTES, false));
+        assert(gm_nocopy_tile_pool_eligible(true, 1u | 16u /* ShaderRead|PixelFormatView */,
+                                            GM_NOCOPY_TILE_POOL_MAX_BYTES,
+                                            GM_NOCOPY_TILE_POOL_MAX_BYTES, false));
+        /* deallocator == nil MUST stay true NoCopy (caller can mutate ptr in-place). */
+        assert(!gm_nocopy_tile_pool_eligible(false, 1u, 262144ull,
+                                             GM_NOCOPY_TILE_POOL_MAX_BYTES, false));
+        /* Unknown (0), ShaderWrite (2), and RenderTarget (4) usages MUST stay true NoCopy. */
+        assert(!gm_nocopy_tile_pool_eligible(true, 0u, 262144ull,
+                                             GM_NOCOPY_TILE_POOL_MAX_BYTES, false));
+        assert(!gm_nocopy_tile_pool_eligible(true, 1u | 2u, 262144ull,
+                                             GM_NOCOPY_TILE_POOL_MAX_BYTES, false));
+        assert(!gm_nocopy_tile_pool_eligible(true, 1u | 4u, 262144ull,
+                                             GM_NOCOPY_TILE_POOL_MAX_BYTES, false));
+        /* Over-cap, zero-length, and kill-switch reject cleanly. */
+        assert(!gm_nocopy_tile_pool_eligible(true, 1u, GM_NOCOPY_TILE_POOL_MAX_BYTES + 1ull,
+                                             GM_NOCOPY_TILE_POOL_MAX_BYTES, false));
+        assert(!gm_nocopy_tile_pool_eligible(true, 1u, 0ull,
+                                             GM_NOCOPY_TILE_POOL_MAX_BYTES, false));
+        assert(!gm_nocopy_tile_pool_eligible(true, 1u, 262144ull,
+                                             GM_NOCOPY_TILE_POOL_MAX_BYTES, true));
+
+        /* Writable _bufLinear textures require a HOST_WRITE preamble barrier on EVERY CB
+         * (including after initial PREINITIALIZED -> GENERAL transition on UMQ), while
+         * read-only _bufLinear textures only need the initial transition. */
+        assert(gm_buf_tex_linear_needs_host_barrier(true, false, false, VK_IMAGE_LAYOUT_PREINITIALIZED));
+        assert(gm_buf_tex_linear_needs_host_barrier(true, false, true, VK_IMAGE_LAYOUT_GENERAL));
+        assert(gm_buf_tex_linear_needs_host_barrier(true, true, false, VK_IMAGE_LAYOUT_PREINITIALIZED));
+        assert(!gm_buf_tex_linear_needs_host_barrier(true, true, true, VK_IMAGE_LAYOUT_GENERAL));
+        assert(!gm_buf_tex_linear_needs_host_barrier(false, false, false, VK_IMAGE_LAYOUT_PREINITIALIZED));
+
+        /* Non-linear fallback OPTIMAL textures can skip rdna4_mem_zero_reused() iff single-level
+         * single-slice 2D 1x MSAA (100% overwritten by gm_record_buffer_to_2d_image_ex). */
+        assert(gm_buf_tex_fallback_skip_zero_ok(GM_TEX_2D, 1u, 1u, 1u, 1u));
+        assert(!gm_buf_tex_fallback_skip_zero_ok(GM_TEX_2D, 2u, 1u, 1u, 1u));
+        assert(!gm_buf_tex_fallback_skip_zero_ok(GM_TEX_2D, 1u, 2u, 1u, 1u));
+        assert(!gm_buf_tex_fallback_skip_zero_ok(GM_TEX_2D, 1u, 1u, 2u, 1u));
+        assert(!gm_buf_tex_fallback_skip_zero_ok(GM_TEX_2D, 1u, 1u, 1u, 4u));
+        assert(!gm_buf_tex_fallback_skip_zero_ok(GM_TEX_3D, 1u, 1u, 1u, 1u));
+        assert(!gm_buf_tex_fallback_skip_zero_ok(GM_TEX_2D_ARRAY, 1u, 1u, 1u, 1u));
+        assert(!gm_buf_tex_fallback_skip_zero_ok(GM_TEX_CUBE, 1u, 1u, 1u, 1u));
+    }
 }
 
 int main(void) {

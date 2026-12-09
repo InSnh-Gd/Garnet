@@ -399,6 +399,31 @@ bool gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p) {
     return true;
 }
 
+bool gm_nocopy_tile_pool_eligible(bool has_deallocator, uint32_t usage,
+                                  uint64_t length, uint64_t max_bytes,
+                                  bool disable_env) {
+    if (disable_env || !has_deallocator || length == 0ull || max_bytes == 0ull) return false;
+    if (length > max_bytes) return false;
+    /* MTLTextureUsageUnknown (0) is conservatively writable; MTLTextureUsageShaderWrite (2)
+     * and MTLTextureUsageRenderTarget (4) require GPU writeback to caller's backing. */
+    if (usage == 0u || (usage & (2u | 4u)) != 0u) return false;
+    return true;
+}
+
+bool gm_buf_tex_linear_needs_host_barrier(bool is_buf_linear, bool host_read_only,
+                                          bool linear_submitted, VkImageLayout layout) {
+    if (!is_buf_linear) return false;
+    if (!linear_submitted && layout == VK_IMAGE_LAYOUT_PREINITIALIZED) return true;
+    return !host_read_only;
+}
+
+bool gm_buf_tex_fallback_skip_zero_ok(uint32_t tex_type, uint32_t mip_levels,
+                                      uint32_t array_len, uint32_t depth,
+                                      uint32_t sample_count) {
+    return tex_type == GM_TEX_2D && mip_levels == 1u && array_len == 1u &&
+           depth == 1u && sample_count == 1u;
+}
+
 void gm_plane_copy_rows(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows) {
     if (width_bytes == pitch) {
         memcpy(dst, src, pitch * rows);
