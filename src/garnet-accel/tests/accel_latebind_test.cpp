@@ -593,6 +593,82 @@ int main() {
               && !build_uuid_well_formed("0123456789abcdef")
               && !build_uuid_well_formed("0123456789abcdef0123456789abcdef0")
               && !build_uuid_well_formed("0123456789abcdef0123456789abcdez"));
+
+        // IOAccelConfig +0xc88 dual-evidence code scanner & reconciliation truth table
+        {
+            // 1. Hit: push rbp; mov rbp, rsp; lea rdi, [rdi + 0xc88]
+            const uint8_t codeLeaRdi[] = {
+                0x55u, 0x48u, 0x89u, 0xE5u,
+                0x48u, 0x8Du, 0xBFu, 0x88u, 0x0Cu, 0x00u, 0x00u,
+                0xC3u
+            };
+            // Hit with lea rax, [rdi + 0xc88] after endbr64
+            const uint8_t codeEndbrLeaRax[] = {
+                0xF3u, 0x0Fu, 0x1Eu, 0xFAu,
+                0x55u, 0x48u, 0x89u, 0xE5u,
+                0x48u, 0x8Du, 0x87u, 0x88u, 0x0Cu, 0x00u, 0x00u
+            };
+            // Hit with mov dword ptr [rdi + 0xc88], 1
+            const uint8_t codeMovImm[] = {
+                0x55u, 0x48u, 0x89u, 0xE5u,
+                0xC7u, 0x87u, 0x88u, 0x0Cu, 0x00u, 0x00u, 0x01u, 0x00u, 0x00u, 0x00u
+            };
+            // 2. Shifted offset: lea rdi, [rdi + 0xc90]
+            const uint8_t codeShifted[] = {
+                0x55u, 0x48u, 0x89u, 0xE5u,
+                0x48u, 0x8Du, 0xBFu, 0x90u, 0x0Cu, 0x00u, 0x00u
+            };
+            // 3. Truncated instruction at end of buffer
+            const uint8_t codeTrunc[] = {
+                0x55u, 0x48u, 0x89u, 0xE5u,
+                0x48u, 0x8Du, 0xBFu, 0x88u, 0x0Cu
+            };
+            // 4. Non-rdi base register: lea rdi, [rsi + 0xc88] (modrm 0xBE) and [r15 + 0xc88] (REX.B=1, 0x49)
+            const uint8_t codeNonRdi[] = {
+                0x55u, 0x48u, 0x89u, 0xE5u,
+                0x48u, 0x8Du, 0xBEu, 0x88u, 0x0Cu, 0x00u, 0x00u,
+                0x49u, 0x8Du, 0xBFu, 0x88u, 0x0Cu, 0x00u, 0x00u
+            };
+
+            uint32_t off = 0u;
+            check("derive_config_offset_from_code extracts +0xc88 from lea rdi,[rdi+0xc88]",
+                  derive_config_offset_from_code(codeLeaRdi, sizeof(codeLeaRdi), off) && off == kIOAccelConfigOffset);
+            check("derive_config_offset_from_code extracts +0xc88 after endbr64 + lea rax,[rdi+0xc88]",
+                  derive_config_offset_from_code(codeEndbrLeaRax, sizeof(codeEndbrLeaRax), off) && off == kIOAccelConfigOffset);
+            check("derive_config_offset_from_code extracts +0xc88 from mov dword [rdi+0xc88], imm32",
+                  derive_config_offset_from_code(codeMovImm, sizeof(codeMovImm), off) && off == kIOAccelConfigOffset);
+            check("derive_config_offset_from_code reports shifted offset +0xc90 accurately",
+                  derive_config_offset_from_code(codeShifted, sizeof(codeShifted), off) && off == 0x0c90u);
+            check("derive_config_offset_from_code rejects truncated instruction safely",
+                  !derive_config_offset_from_code(codeTrunc, sizeof(codeTrunc), off));
+            check("derive_config_offset_from_code ignores non-rdi base registers (rsi / r15)",
+                  !derive_config_offset_from_code(codeNonRdi, sizeof(codeNonRdi), off));
+
+            // Reconcile truth table
+            const AccelConfigOffsetEvidence bothMatch  { true, kIOAccelConfigOffset, true, kIOAccelConfigOffset };
+            const AccelConfigOffsetEvidence tableOnly  { true, kIOAccelConfigOffset, false, 0u };
+            const AccelConfigOffsetEvidence derivedOnly{ false, 0u, true, kIOAccelConfigOffset };
+            const AccelConfigOffsetEvidence disagree   { true, kIOAccelConfigOffset, true, 0x0c90u };
+            const AccelConfigOffsetEvidence noneEv     { false, 0u, false, 0u };
+
+            check("reconcile passes verified build when table and derived both equal +0xc88",
+                  reconcile_accel_config_offset(bothMatch, kIOGraphicsAccel2VerifiedParentSize, false) == ConfigOffsetDecision::kOk);
+            check("reconcile fails closed on verified build when derived disagrees with table",
+                  reconcile_accel_config_offset(disagree, kIOGraphicsAccel2VerifiedParentSize, false) == ConfigOffsetDecision::kFailClosed);
+            check("reconcile allows exact verified build table fallback when no disassembly pattern matched",
+                  reconcile_accel_config_offset(tableOnly, kIOGraphicsAccel2VerifiedParentSize, false) == ConfigOffsetDecision::kOk);
+            check("reconcile passes dynamic mode when derived equals +0xc88 and parent size matches",
+                  reconcile_accel_config_offset(derivedOnly, kIOGraphicsAccel2VerifiedParentSize, true) == ConfigOffsetDecision::kOk);
+            check("reconcile fails closed in dynamic mode without derived evidence",
+                  reconcile_accel_config_offset(noneEv, kIOGraphicsAccel2VerifiedParentSize, true) == ConfigOffsetDecision::kFailClosed
+                  && reconcile_accel_config_offset(tableOnly, kIOGraphicsAccel2VerifiedParentSize, true) == ConfigOffsetDecision::kFailClosed);
+            check("reconcile fails closed when parent class size drifts",
+                  reconcile_accel_config_offset(bothMatch, kIOGraphicsAccel2VerifiedParentSize + 8u, false) == ConfigOffsetDecision::kFailClosed
+                  && reconcile_accel_config_offset(derivedOnly, kIOGraphicsAccel2VerifiedParentSize + 8u, true) == ConfigOffsetDecision::kFailClosed);
+            check("kLayoutMismatch verdict is non-retryable and named layout-mismatch",
+                  !is_retryable_verdict(AccelLateBindVerdict::kLayoutMismatch)
+                  && strcmp(verdict_name(AccelLateBindVerdict::kLayoutMismatch), "layout-mismatch") == 0);
+        }
     }
 
     printf("accel_latebind_test: %d passed, %d failed\n", gPass, gFail);

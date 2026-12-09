@@ -284,6 +284,7 @@ enum class AccelLateBindVerdict : uint32_t {
     kSysKcIoFailed,
     kSymbolResolutionFailed,
     kLayoutUnverified,
+    kLayoutMismatch,
     kWaitingSysKC,
     kTimedOut,
 };
@@ -309,6 +310,7 @@ inline const char *verdict_name(AccelLateBindVerdict v) {
     case AccelLateBindVerdict::kSysKcIoFailed:             return "syskc-io-failed";
     case AccelLateBindVerdict::kSymbolResolutionFailed:    return "symbol-resolution-failed";
     case AccelLateBindVerdict::kLayoutUnverified:          return "layout-unverified";
+    case AccelLateBindVerdict::kLayoutMismatch:            return "layout-mismatch";
     case AccelLateBindVerdict::kWaitingSysKC:              return "waiting-syskc";
     case AccelLateBindVerdict::kTimedOut:                  return "timeout";
     }
@@ -399,6 +401,111 @@ inline uint32_t read_le32(const uint8_t *p) {
 inline uint64_t read_le64(const uint8_t *p) {
     return static_cast<uint64_t>(read_le32(p))
          | (static_cast<uint64_t>(read_le32(p + 4)) << 32);
+}
+
+constexpr size_t kInitConfigScanBytes = 64u;
+
+struct AccelConfigOffsetEvidence {
+    bool     hasTable   { false };
+    uint32_t tableOff   { 0u };
+    bool     hasDerived { false };
+    uint32_t derivedOff { 0u };
+};
+
+enum class ConfigOffsetDecision : uint8_t {
+    kOk = 0,
+    kFailClosed,
+};
+
+// Parse-only scan of the first 64 bytes of IOGraphicsAccelerator2::initializeConfigStructure
+// to extract the first [rdi + disp32] (or add rdi, imm32) embedded IOAccelConfig offset.
+inline bool derive_config_offset_from_code(const uint8_t *code, size_t len, uint32_t &outOffset) {
+    outOffset = 0u;
+    if (!code || len < 7u) return false;
+    const size_t scanLen = (len < kInitConfigScanBytes) ? len : kInitConfigScanBytes;
+
+    auto acceptDisp = [&](uint32_t disp) -> bool {
+        if (disp < 0x100u || disp >= kMaxParentClassSize || (disp & 7u) != 0u) {
+            return false;
+        }
+        outOffset = disp;
+        return true;
+    };
+
+    size_t i = 0u;
+    if (scanLen >= 4u && code[0] == 0xF3u && code[1] == 0x0Fu && code[2] == 0x1Eu && code[3] == 0xFAu) {
+        i = 4u; // optional endbr64 prefix
+    }
+
+    while (i < scanLen) {
+        const uint8_t b0 = code[i];
+
+        // REX.W (0x48) or REX.WR (0x4C) with REX.B=0 so rm==7 strictly selects rdi (not r15).
+        if ((b0 == 0x48u || b0 == 0x4Cu) && i + 7u <= scanLen) {
+            const uint8_t op = code[i + 1u];
+            const uint8_t modrm = code[i + 2u];
+            if ((op == 0x8Du || op == 0x89u || op == 0x8Bu) && (modrm & 0xC7u) == 0x87u) {
+                if (acceptDisp(read_le32(code + i + 3u))) return true;
+                i += 7u;
+                continue;
+            }
+            if (b0 == 0x48u && op == 0x81u && modrm == 0xC7u) {
+                // add rdi, imm32
+                if (acceptDisp(read_le32(code + i + 3u))) return true;
+                i += 7u;
+                continue;
+            }
+            if (b0 == 0x48u && op == 0xC7u && modrm == 0x87u && i + 11u <= scanLen) {
+                // mov qword ptr [rdi + disp32], imm32
+                if (acceptDisp(read_le32(code + i + 3u))) return true;
+                i += 11u;
+                continue;
+            }
+        }
+
+        // mov dword ptr [rdi + disp32], imm32
+        if (b0 == 0xC7u && i + 10u <= scanLen && code[i + 1u] == 0x87u) {
+            if (acceptDisp(read_le32(code + i + 2u))) return true;
+            i += 10u;
+            continue;
+        }
+
+        // movups/movaps [rdi + disp32], xmm
+        if (b0 == 0x0Fu && i + 7u <= scanLen &&
+            (code[i + 1u] == 0x11u || code[i + 1u] == 0x29u) &&
+            (code[i + 2u] & 0xC7u) == 0x87u) {
+            if (acceptDisp(read_le32(code + i + 3u))) return true;
+            i += 7u;
+            continue;
+        }
+
+        ++i;
+    }
+    return false;
+}
+
+// Reconcile table and code-derived IOAccelConfig offset evidence before writing +0xc88.
+// Known verified builds require the table offset (and any derived offset) to match
+// kIOAccelConfigOffset. Dynamic KC mode strictly requires code-derived confirmation
+// plus the verified IOGraphicsAccelerator2 parent class size.
+inline ConfigOffsetDecision reconcile_accel_config_offset(const AccelConfigOffsetEvidence &ev,
+                                                          uint32_t liveParentSize,
+                                                          bool isDynamicMode) {
+    if (liveParentSize != kIOGraphicsAccel2VerifiedParentSize) {
+        return ConfigOffsetDecision::kFailClosed;
+    }
+    if (isDynamicMode || !ev.hasTable) {
+        return (ev.hasDerived && ev.derivedOff == kIOAccelConfigOffset)
+            ? ConfigOffsetDecision::kOk
+            : ConfigOffsetDecision::kFailClosed;
+    }
+    if (ev.tableOff != kIOAccelConfigOffset) {
+        return ConfigOffsetDecision::kFailClosed;
+    }
+    if (ev.hasDerived && ev.derivedOff != kIOAccelConfigOffset) {
+        return ConfigOffsetDecision::kFailClosed;
+    }
+    return ConfigOffsetDecision::kOk;
 }
 
 inline bool cstr_equals_bounded(const uint8_t *buf, size_t maxLen, const char *target) {

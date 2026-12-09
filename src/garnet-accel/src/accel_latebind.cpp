@@ -534,6 +534,35 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
         return AccelLateBindVerdict::kNonVirtualPrologueInvalid;
     }
 
+    uint8_t initCfgCode[kInitConfigScanBytes] {};
+    size_t initCfgScanLen = 0u;
+    if (initCfgFn.liveAddr >= accTextLo && initCfgFn.liveAddr < accTextHi) {
+        const uint64_t avail = accTextHi - initCfgFn.liveAddr;
+        initCfgScanLen = (avail < kInitConfigScanBytes) ? static_cast<size_t>(avail) : kInitConfigScanBytes;
+        memcpy(initCfgCode, reinterpret_cast<const void *>(static_cast<uintptr_t>(initCfgFn.liveAddr)), initCfgScanLen);
+    }
+    uint32_t derivedCfgOff = 0u;
+    const bool hasDerivedCfgOff = derive_config_offset_from_code(initCfgCode, initCfgScanLen, derivedCfgOff);
+    AccelConfigOffsetEvidence cfgEvidence {};
+    cfgEvidence.hasTable   = (!resolvedLayout.fromDynamicDiscovery && resolvedLayout.hasMatchedBuild);
+    cfgEvidence.tableOff   = cfgEvidence.hasTable ? kIOAccelConfigOffset : 0u;
+    cfgEvidence.hasDerived = hasDerivedCfgOff;
+    cfgEvidence.derivedOff = derivedCfgOff;
+    if (reconcile_accel_config_offset(cfgEvidence,
+                                      resolvedLayout.classes[kClsAccelerator].parentSize,
+                                      resolvedLayout.fromDynamicDiscovery) != ConfigOffsetDecision::kOk) {
+        freeSymtabs();
+        IOFree(sc, sizeof(*sc));
+        gLate.armed = false;
+        IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED IOAccelConfig offset mismatch "
+              "(dynamic=%u hasTable=%u tableOff=%#x hasDerived=%u derivedOff=%#x parentSize=%#x)\n",
+              resolvedLayout.fromDynamicDiscovery ? 1u : 0u,
+              cfgEvidence.hasTable ? 1u : 0u, cfgEvidence.tableOff,
+              cfgEvidence.hasDerived ? 1u : 0u, cfgEvidence.derivedOff,
+              resolvedLayout.classes[kClsAccelerator].parentSize);
+        return AccelLateBindVerdict::kLayoutMismatch;
+    }
+
     uintptr_t pureVirtAddr = 0u;
     const bool pureAddrOk = find_unique_pure_virtual_addr(
         bindings[kClsAccelerator].liveVtWithHdr,
