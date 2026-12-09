@@ -279,7 +279,10 @@ uint32_t bounded_wait_ms(uint32_t stepMs) {
 
 // Event-driven wait for primary framebuffer registration; woken immediately by
 // garnet_boot_on_primary_fb_ready(), cap_timer_action(), or garnet_boot_cancel().
+// If IOPCIDevice async matching was coalesced while another driver was starting,
+// nudge pci->registerService(kIOServiceAsynchronous) on exponential backoff.
 bool wait_primary_fb_peer() {
+    uint32_t attempt = 0u;
     for (;;) {
         if (stopped_or_capped()) return false;
         const uint32_t seq = __atomic_load_n(&gSeq.primaryFbSeq, __ATOMIC_ACQUIRE);
@@ -289,12 +292,22 @@ bool wait_primary_fb_peer() {
             return true;
         }
         if (fb) fb->release();
+        const uint32_t waitMs = garnetboot::rematch_backoff_ms(attempt);
+        AbsoluteTime deadline = 0;
+        clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
+        wait_result_t wr = THREAD_AWAKENED;
         IOLockLock(gSeq.lock);
         if (!stopped_or_capped() &&
             __atomic_load_n(&gSeq.primaryFbSeq, __ATOMIC_ACQUIRE) == seq) {
-            (void)IOLockSleep(gSeq.lock, &gSeq.wakeEvent, THREAD_UNINT);
+            wr = IOLockSleepDeadline(gSeq.lock, &gSeq.wakeEvent, deadline, THREAD_UNINT);
         }
         IOLockUnlock(gSeq.lock);
+        if (wr == THREAD_TIMED_OUT && !stopped_or_capped()) {
+            ++attempt;
+            if (IOService *pci = garnet_driver_pci()) {
+                pci->registerService(kIOServiceAsynchronous);
+            }
+        }
     }
 }
 
@@ -342,15 +355,37 @@ bool wait_wrangler() {
 
 // Event-driven wait for GarnetAccelerator::start() completion; woken immediately by
 // garnet_boot_on_accel_started(), cap_timer_action(), or garnet_boot_cancel().
-bool wait_accel_done(bool *outOk) {
-    IOLockLock(gSeq.lock);
-    while (gSeq.accelDone == 0u && !stopped_or_capped()) {
-        (void)IOLockSleep(gSeq.lock, &gSeq.wakeEvent, THREAD_UNINT);
+// Uses bounded exponential-backoff rematch nudges so a coalesced/dropped async
+// IOPCIDevice matching pass recovers within 500 ms instead of sleeping until cap.
+bool wait_accel_done(GarnetDriver *d, bool *outOk) {
+    uint32_t attempt = 0u;
+    for (;;) {
+        IOLockLock(gSeq.lock);
+        if (gSeq.accelDone != 0u || stopped_or_capped()) {
+            const bool done = (gSeq.accelDone != 0u);
+            if (done && outOk) *outOk = (gSeq.accelOk != 0u);
+            IOLockUnlock(gSeq.lock);
+            return done;
+        }
+        const uint32_t waitMs = garnetboot::rematch_backoff_ms(attempt);
+        AbsoluteTime deadline = 0;
+        clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
+        const wait_result_t wr =
+            IOLockSleepDeadline(gSeq.lock, &gSeq.wakeEvent, deadline, THREAD_UNINT);
+        const bool done = (gSeq.accelDone != 0u);
+        if (done) {
+            if (outOk) *outOk = (gSeq.accelOk != 0u);
+            IOLockUnlock(gSeq.lock);
+            return true;
+        }
+        IOLockUnlock(gSeq.lock);
+        if (wr == THREAD_TIMED_OUT && !stopped_or_capped()) {
+            ++attempt;
+            BTLOG("accel rematch nudge #%u after %u ms", (unsigned)attempt, (unsigned)waitMs);
+            (void)OSKextLoadKextWithIdentifier(kAccelBundleId);
+            garnet_accel_link::rematch(d);
+        }
     }
-    const bool done = (gSeq.accelDone != 0u);
-    if (done && outOk) *outOk = (gSeq.accelOk != 0u);
-    IOLockUnlock(gSeq.lock);
-    return done;
 }
 
 garnetboot::Pre read_precheck(GarnetDriver *d) {
@@ -414,19 +449,8 @@ void boot_thread_main(void *arg, wait_result_t) {
                                   : garnetboot::Reason::NoFramebuffer;
                 break;
             }
-            // Re-arm the outer hold cap cleanly once SysKC late-bind settles so
-            // GarnetAccel matching gets its full post-latebind budget.
-            const uint32_t matchCap = garnetboot::rearm_match_timeout_ms(
-                elapsed_ms_since(gSeq.tHoldStartNs), kActiveHoldCapMs, garnetboot::kBootKcMatchBudgetMs);
-            rearm_cap_timer(matchCap);
-            if (stopped_or_capped()) {
-                finalState = garnetboot::State::Failed;
-                finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped : garnetboot::Reason::HoldTimeout;
-                break;
-            }
-            // Demand-load BootKC org.garnet.accel now that SysKC families are resident.
-            const OSReturn arc = OSKextLoadKextWithIdentifier(kAccelBundleId);
-            BTLOG("bootkc late-bind armed; KPI load %s -> %#x", kAccelBundleId, (unsigned)arc);
+            BTLOG("bootkc late-bind armed (elapsed=%llu ms); waiting for primary FB before accel link",
+                  (unsigned long long)elapsed_ms_since(gSeq.tHoldStartNs));
             if (stopped_or_capped()) {
                 finalState = garnetboot::State::Failed;
                 finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped : garnetboot::Reason::HoldTimeout;
@@ -516,22 +540,8 @@ void boot_thread_main(void *arg, wait_result_t) {
             break;
         }
 
-#if !GARNET_BOOTKC_LATEBIND
-        // Ensure org.garnet.accel is resident before triggering matching instead of
-        // waiting on an arbitrary fallback timer.
-        if (!stopped_or_capped()) {
-            const OSReturn lrc = OSKextLoadKextWithIdentifier(kAccelBundleId);
-            if (lrc != kOSReturnSuccess) {
-                BTLOG("KPI kext load for %s -> %#x", kAccelBundleId, (unsigned)lrc);
-            }
-        }
-#endif
-        if (stopped_or_capped()) {
-            finalState = garnetboot::State::Failed;
-            finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped : garnetboot::Reason::HoldTimeout;
-            break;
-        }
-
+        // Open offer BEFORE demand-loading org.garnet.accel so the very first
+        // GarnetAccelerator::probe() sees GARNET_METAL_LINK_PROPERTY + Linking.
         __atomic_store_n(&gSeq.offerActive, 1u, __ATOMIC_RELEASE);
         const IOReturn offerRc = garnet_accel_link::offer(d);
         if (offerRc != kIOReturnSuccess) {
@@ -540,9 +550,15 @@ void boot_thread_main(void *arg, wait_result_t) {
             finalReason = garnetboot::Reason::AccelTimeout;
             break;
         }
+        if (!stopped_or_capped()) {
+            const OSReturn lrc = OSKextLoadKextWithIdentifier(kAccelBundleId);
+            if (lrc != kOSReturnSuccess) {
+                BTLOG("KPI kext load for %s -> %#x", kAccelBundleId, (unsigned)lrc);
+            }
+        }
 
         bool accelOk = false;
-        const bool done = wait_accel_done(&accelOk);
+        const bool done = wait_accel_done(d, &accelOk);
 
         IOLockLock(gSeq.lock);
         gSeq.msMatch = elapsed_ms_since(tMatch);
