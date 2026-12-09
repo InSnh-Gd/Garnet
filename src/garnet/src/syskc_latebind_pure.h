@@ -73,6 +73,7 @@ constexpr char kSymIOFramebufferSetDetailedTimings[]= "__ZN13IOFramebuffer18setD
 constexpr char kSymIOFramebufferGetConnectionCount[]= "__ZN13IOFramebuffer18getConnectionCountEv";
 constexpr char kSymIOFramebufferSetAttrForConn[]    = "__ZN13IOFramebuffer25setAttributeForConnectionEijm";
 constexpr char kSymIOFramebufferGetAttrForConn[]    = "__ZN13IOFramebuffer25getAttributeForConnectionEijPm";
+constexpr char kSymIOFramebufferConvertCursor[]       = "__ZN13IOFramebuffer18convertCursorImageEPvP26IOHardwareCursorDescriptorP20IOHardwareCursorInfo";
 constexpr char kSymIOFramebufferSetCursorImage[]    = "__ZN13IOFramebuffer14setCursorImageEPv";
 constexpr char kSymIOFramebufferSetCursorState[]    = "__ZN13IOFramebuffer14setCursorStateEiib";
 constexpr char kSymIOFramebufferHasDDCConnect[]     = "__ZN13IOFramebuffer13hasDDCConnectEi";
@@ -142,7 +143,9 @@ constexpr uint16_t kPrimaryFbSlotSetDetailedTimings   = 329u;
 constexpr uint16_t kPrimaryFbSlotGetConnectionCount   = 330u;
 constexpr uint16_t kPrimaryFbSlotSetAttrForConn       = 331u;
 constexpr uint16_t kPrimaryFbSlotGetAttrForConn       = 332u;
+constexpr uint16_t kPrimaryFbSlotConvertCursor        = 333u;
 constexpr uint16_t kPrimaryFbSlotSetCursorImage       = 334u;
+constexpr uint16_t kInvalidVtableSlot                 = 0xFFFFu;
 constexpr uint16_t kPrimaryFbSlotSetCursorState       = 335u;
 constexpr uint16_t kPrimaryFbSlotHasDDCConnect        = 344u;
 constexpr uint16_t kPrimaryFbSlotGetDDCBlock          = 345u;
@@ -1007,13 +1010,15 @@ inline LateBindStatus resolve_vtable_slots_from_symtab(const uint8_t *nlistBuf, 
 }
 
 struct PrimaryFbResolvedLayout {
-    uint32_t         classSize           { 0u };
-    uint32_t         nslots              { 0u };
-    bool             fromDynamicResolver { false };
-    bool             hasMatchedBuild     { false };
-    MacOSBuildId     matchedBuild        {};
-    PrimaryFbSlotMap slots               {};
+    uint32_t         classSize            { 0u };
+    uint32_t         nslots               { 0u };
+    bool             fromDynamicResolver  { false };
+    bool             hasMatchedBuild      { false };
+    MacOSBuildId     matchedBuild         {};
+    PrimaryFbSlotMap slots                {};
     uint16_t         pureSlots[kIOFramebufferPureCount] {};
+    uint16_t         convertCursorSlot    { kInvalidVtableSlot };
+    bool             hasConvertCursorSlot { false };
 };
 
 // Resolve IOFramebuffer's live vtable layout dynamically via LC_SYMTAB symbol-to-slot
@@ -1153,6 +1158,19 @@ inline LateBindStatus resolve_ioframebuffer_layout(const uint8_t *nlistBuf, uint
                 return LateBindStatus::kVtableSlotMismatch;
             }
 
+            // Resolve IOFramebuffer::convertCursorImage explicitly by symbol/vtable
+            // lookup (never setCursorImage - 1 guesswork); fail closed if absent.
+            VtableSymbolSlotQuery ccq[1] = { { kSymIOFramebufferConvertCursor, 0u, false } };
+            if (resolve_vtable_slots_from_symtab(nlistBuf, nsyms, strBuf, strsize, slide,
+                                                 liveVtWithHdr, measuredSlots, ccq, 1u) == LateBindStatus::kOk &&
+                ccq[0].slot < measuredSlots) {
+                out.convertCursorSlot = ccq[0].slot;
+                out.hasConvertCursorSlot = true;
+            } else {
+                out.convertCursorSlot = kInvalidVtableSlot;
+                out.hasConvertCursorSlot = false;
+            }
+
             out.classSize = liveClassSize;
             out.nslots = measuredSlots;
             out.fromDynamicResolver = true;
@@ -1189,6 +1207,8 @@ inline LateBindStatus resolve_ioframebuffer_layout(const uint8_t *nlistBuf, uint
         out.hasMatchedBuild = true;
         out.matchedBuild = lay.build;
         out.slots = lay.slots;
+        out.convertCursorSlot = kPrimaryFbSlotConvertCursor;
+        out.hasConvertCursorSlot = (kPrimaryFbSlotConvertCursor < lay.nslots);
         for (uint32_t p = 0u; p < kIOFramebufferPureCount; ++p) out.pureSlots[p] = tablePure[p];
         return LateBindStatus::kOk;
     }
@@ -1297,6 +1317,72 @@ inline LateBindStatus resolve_iodisplay_param_handler_layout(const uintptr_t *li
     out.doDataSet    = foundPure[2];
     out.doUpdate     = foundPure[3];
     return LateBindStatus::kOk;
+}
+
+// Optional DDC/brightness feature tier resolved independently from core IOFramebuffer
+// so macOS point-update symbol renames in IOI2CInterface / IODisplayParameterHandler /
+// IODisplay keys disable DDC cleanly without kicking PrimaryFB back to VESA.
+constexpr uint32_t kOptionalDdcKeyCount = 7u;
+
+struct OptionalDdcSymbols {
+    uint64_t i2cMeta        { 0ULL };
+    uint64_t i2cVtable      { 0ULL };
+    uint64_t i2cC2          { 0ULL };
+    uint64_t i2cD2          { 0ULL };
+    uint64_t i2cRegisterI2C { 0ULL };
+    uint64_t paramMeta      { 0ULL };
+    uint64_t paramVtable    { 0ULL };
+    uint64_t paramC2        { 0ULL };
+    uint64_t paramD2        { 0ULL };
+    uint64_t dispAddParam   { 0ULL };
+    uint64_t dispSetParam   { 0ULL };
+    uint64_t displayKeys[kOptionalDdcKeyCount] {};
+    bool     complete       { false };
+};
+
+inline bool resolve_optional_ddc_symbols(const uint8_t *nlistBuf, uint32_t nsyms,
+                                         const uint8_t *strBuf, uint32_t strsize,
+                                         OptionalDdcSymbols &out) {
+    out = OptionalDdcSymbols {};
+    SymbolQuery ddcQ[18] = {
+        { kSymIOI2CInterfaceMeta,           0ULL, false },
+        { kSymIOI2CInterfaceVtable,         0ULL, false },
+        { kSymIOI2CInterfaceC2,             0ULL, false },
+        { kSymIOI2CInterfaceD2,             0ULL, false },
+        { kSymIOI2CInterfaceRegisterI2C,    0ULL, false },
+        { kSymIODisplayParamHandlerMeta,    0ULL, false },
+        { kSymIODisplayParamHandlerVtable,  0ULL, false },
+        { kSymIODisplayParamHandlerC2,      0ULL, false },
+        { kSymIODisplayParamHandlerD2,      0ULL, false },
+        { kSymIODisplayAddParameter,        0ULL, false },
+        { kSymIODisplaySetParameter,        0ULL, false },
+        { kSymIODisplayParametersKey,       0ULL, false },
+        { kSymIODisplayBrightnessKey,       0ULL, false },
+        { kSymIODisplayContrastKey,         0ULL, false },
+        { kSymIODisplaySpeakerVolumeKey,    0ULL, false },
+        { kSymIODisplayAudioMuteKey,        0ULL, false },
+        { kSymIODisplayParametersCommitKey, 0ULL, false },
+        { kSymIODisplayCapabilityStringKey, 0ULL, false },
+    };
+    if (resolve_symtab_queries(nlistBuf, nsyms, strBuf, strsize, ddcQ, 18u) != LateBindStatus::kOk) {
+        return false;
+    }
+    out.i2cMeta        = ddcQ[0].diskAddr;
+    out.i2cVtable      = ddcQ[1].diskAddr;
+    out.i2cC2          = ddcQ[2].diskAddr;
+    out.i2cD2          = ddcQ[3].diskAddr;
+    out.i2cRegisterI2C = ddcQ[4].diskAddr;
+    out.paramMeta      = ddcQ[5].diskAddr;
+    out.paramVtable    = ddcQ[6].diskAddr;
+    out.paramC2        = ddcQ[7].diskAddr;
+    out.paramD2        = ddcQ[8].diskAddr;
+    out.dispAddParam   = ddcQ[9].diskAddr;
+    out.dispSetParam   = ddcQ[10].diskAddr;
+    for (uint32_t i = 0u; i < kOptionalDdcKeyCount; ++i) {
+        out.displayKeys[i] = ddcQ[11u + i].diskAddr;
+    }
+    out.complete = true;
+    return true;
 }
 
 // Per-PCI-device BootKC framebuffer hold tracker.

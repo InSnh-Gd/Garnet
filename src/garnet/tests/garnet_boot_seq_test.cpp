@@ -128,7 +128,7 @@ static void test_precheck() {
 
 static void test_step_fits_and_link_admits() {
 	using namespace garnetboot;
-	expect(kHoldCapMs == 15000u && kBootKcHoldCapMs == 50000u,
+	expect(kHoldCapMs == 15000u && kBootKcHoldCapMs == 105000u && kBootKcMatchBudgetMs == 50000u,
 	       "outer hold safety ceilings match AuxKC/BootKC policy");
 
 	expect(step_fits(0u, 0u), "0 + 0 fits");
@@ -315,11 +315,48 @@ static void test_probe_gate_and_headless_boot() {
 	expect(terminal_ready_state(display_boot_enabled(true, false)) == State::ReadyHeadless,
 	       "iGPU-primary + RDNA4-secondary lands in READY_HEADLESS");
 
-	// 4. BootKC vs AuxKC hold cap selection.
+	// 4. BootKC vs AuxKC hold cap selection, re-arm budget, late accel binding, and secondary display bringup.
 	expect_u("AuxKC hold cap remains 15000 ms", hold_cap_ms(false), kHoldCapMs);
-	expect_u("BootKC late-bind hold cap expands to 50000 ms", hold_cap_ms(true), kBootKcHoldCapMs);
-	expect(step_fits_cap(20000u, 5000u, kBootKcHoldCapMs), "20 s elapsed + 5 s step fits BootKC 50 s cap");
-	expect(!step_fits_cap(46000u, 5000u, kBootKcHoldCapMs), "46 s elapsed + 5 s step exceeds BootKC 50 s cap");
+	expect_u("BootKC late-bind hold cap expands to 105000 ms", hold_cap_ms(true), kBootKcHoldCapMs);
+	expect(step_fits_cap(46000u, 45000u, kBootKcHoldCapMs), "46 s + 45 s accel latebind fits BootKC 105 s cap");
+	expect(!step_fits_cap(101000u, 5000u, kBootKcHoldCapMs), "101 s elapsed + 5 s step exceeds BootKC 105 s cap");
+
+	expect_u("rearm_match_timeout_ms keeps full remaining budget when above desired minimum",
+	         rearm_match_timeout_ms(20000u, kBootKcHoldCapMs, kBootKcMatchBudgetMs), 85000u);
+	expect_u("rearm_match_timeout_ms re-arms to desired match budget when latebind ran slow",
+	         rearm_match_timeout_ms(95000u, kBootKcHoldCapMs, kBootKcMatchBudgetMs), kBootKcMatchBudgetMs);
+	expect_u("rearm_match_timeout_ms returns 0 when outer cap already exhausted",
+	         rearm_match_timeout_ms(kBootKcHoldCapMs, kBootKcHoldCapMs, kBootKcMatchBudgetMs), 0u);
+
+	expect(link_admits_late(State::Linking, true, false, false, false),
+	       "normal Linking + holdHeld admits accel link");
+	expect(link_admits_late(State::Failed, false, true, false, false),
+	       "late GarnetAccel arrival admitted after hold/accel timeout when offer stays open");
+	expect(!link_admits_late(State::Failed, false, true, true, false),
+	       "late GarnetAccel arrival refused once stop/cancel requested");
+	expect(!link_admits_late(State::Failed, false, true, false, true),
+	       "late GarnetAccel arrival refused when GPU is hung");
+	expect(!link_admits_late(State::Failed, false, false, false, false),
+	       "late GarnetAccel arrival refused when offer is closed");
+
+	expect(should_bringup_secondary(true, true, false, false, State::Armed, Reason::None),
+	       "secondary display bringup runs when Armed");
+	expect(should_bringup_secondary(true, true, false, false, State::Failed, Reason::AccelTimeout),
+	       "secondary display bringup still runs when GarnetAccel timed out");
+	expect(should_bringup_secondary(true, true, false, false, State::Failed, Reason::HoldTimeout),
+	       "secondary display bringup still runs when BootKC hold cap timed out");
+	expect(should_bringup_secondary(true, true, false, false, State::Skipped, Reason::MetalOff),
+	       "secondary display bringup still runs when garnet-metal=0");
+	expect(!should_bringup_secondary(true, true, false, false, State::Failed, Reason::Stopped),
+	       "secondary display bringup refused when driver is stopping");
+	expect(!should_bringup_secondary(true, true, true, false, State::Armed, Reason::None),
+	       "secondary display bringup refused when cancelReq is set");
+	expect(!should_bringup_secondary(true, true, false, true, State::Failed, Reason::AccelTimeout),
+	       "secondary display bringup refused when GPU is hung");
+	expect(!should_bringup_secondary(true, false, false, false, State::Armed, Reason::None),
+	       "secondary display bringup refused without primary framebuffer");
+	expect(!should_bringup_secondary(false, true, false, false, State::ReadyHeadless, Reason::None),
+	       "secondary display bringup refused in headless mode");
 }
 
 int main() {

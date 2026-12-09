@@ -209,6 +209,11 @@ static void association() {
     Route monb {}, mona {}, dp {};
     expect(route_for_inst(2, &monb) && route_for_inst(1, &mona) && route_for_inst(0, &dp),
            "association: routes");
+    Route dpOtg2 {};
+    expect(route_for_inst(0, &dpOtg2, 2u) && dpOtg2.otg == 2u && route_valid(dpOtg2) &&
+           route_matches_geom(dpOtg2) &&
+           !route_for_inst(0, &dpOtg2, 4u),
+           "association: primary instance accepts non-0 UEFI GOP OTG1..3 and refuses OTG4");
 
     ConnectorList monbList = list("DisplayPort/ddc3/hpd4");
     ConnectorList mona7590 = list("DisplayPort/ddc0/hpd1,DisplayPort/ddc1/hpd2,HDMI-A/ddc2/hpd3");

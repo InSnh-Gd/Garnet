@@ -574,7 +574,72 @@ int main() {
               && realLay.slots.start == 184u
               && realLay.slots.stop == 185u
               && realLay.slots.doI2CRequest == 271u
-              && realLay.slots.setInterruptState == 348u);
+              && realLay.slots.setInterruptState == 348u
+              && !realLay.hasConvertCursorSlot);
+
+        // Explicit convertCursorImage symbol resolution: resolves exact slot when present,
+        // fails closed (hasConvertCursorSlot=false) when absent instead of guessing setCursorImage - 1.
+        {
+            const SyntheticSubimage curImg = build_subimage(
+                gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u,
+                {
+                    { kSymIOFramebufferD1,               static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 0u]) - kSlide },
+                    { kSymIOFramebufferD0,               static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 1u]) - kSlide },
+                    { kSymIOFramebufferGetMetaClass,     static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 7u]) - kSlide },
+                    { kSymIOFramebufferSetProperties,    static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 96u]) - kSlide },
+                    { kSymIOFramebufferStart,            static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 184u]) - kSlide },
+                    { kSymIOFramebufferGetVRAMRange,     static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 310u]) - kSlide },
+                    { kSymIOFramebufferEnableController, static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 311u]) - kSlide },
+                    { kSymIOFramebufferSetDisplayMode,   static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 319u]) - kSlide },
+                    { kSymIOFramebufferConvertCursor,    static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 333u]) - kSlide },
+                });
+            PrimaryFbResolvedLayout curLay {};
+            const LateBindStatus curSt = resolve_ioframebuffer_layout(
+                curImg.nlist.data(), static_cast<uint32_t>(curImg.nlist.size() / 16u),
+                curImg.strtab.data(), static_cast<uint32_t>(curImg.strtab.size()),
+                kSlide, parentVt.data(), 464u, kPureAddr, curLay);
+            check("dynamic resolver resolves convertCursorImage explicitly by symbol",
+                  curSt == LateBindStatus::kOk && curLay.hasConvertCursorSlot && curLay.convertCursorSlot == 333u);
+
+            // Verified-build fallback also populates verified convertCursorSlot (333).
+            PrimaryFbResolvedLayout fbVer {};
+            check("verified-build fallback populates convertCursorSlot=333",
+                  resolve_ioframebuffer_layout(nullptr, 0u, nullptr, 0u, kSlide, parentVt.data(), 464u, kPureAddr, fbVer) == LateBindStatus::kOk
+                  && fbVer.hasConvertCursorSlot && fbVer.convertCursorSlot == kPrimaryFbSlotConvertCursor);
+        }
+
+        // Optional DDC symbol tier: renaming/dropping any DDC symbol disables DDC cleanly
+        // without failing core IOFramebuffer resolution.
+        {
+            const char *ddcNames[18] = {
+                kSymIOI2CInterfaceMeta, kSymIOI2CInterfaceVtable, kSymIOI2CInterfaceC2, kSymIOI2CInterfaceD2,
+                kSymIOI2CInterfaceRegisterI2C, kSymIODisplayParamHandlerMeta, kSymIODisplayParamHandlerVtable,
+                kSymIODisplayParamHandlerC2, kSymIODisplayParamHandlerD2, kSymIODisplayAddParameter,
+                kSymIODisplaySetParameter, kSymIODisplayParametersKey, kSymIODisplayBrightnessKey,
+                kSymIODisplayContrastKey, kSymIODisplaySpeakerVolumeKey, kSymIODisplayAudioMuteKey,
+                kSymIODisplayParametersCommitKey, kSymIODisplayCapabilityStringKey,
+            };
+            std::vector<std::pair<const char *, uint64_t>> fullDdc;
+            for (uint32_t i = 0u; i < 18u; ++i) {
+                fullDdc.push_back({ ddcNames[i], kGfxVm + 0x5000ULL + i * 0x40ULL });
+            }
+            const SyntheticSubimage ddcFullImg = build_subimage(gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u, fullDdc);
+            OptionalDdcSymbols ddcOut {};
+            check("resolve_optional_ddc_symbols succeeds when all 18 DDC symbols exist",
+                  resolve_optional_ddc_symbols(ddcFullImg.nlist.data(), 18u, ddcFullImg.strtab.data(),
+                                               static_cast<uint32_t>(ddcFullImg.strtab.size()), ddcOut)
+                  && ddcOut.complete
+                  && ddcOut.i2cMeta == kGfxVm + 0x5000ULL
+                  && ddcOut.displayKeys[6] == kGfxVm + 0x5000ULL + 17u * 0x40ULL);
+
+            fullDdc.pop_back(); // simulate a macOS point update renaming _gIODisplayCapabilityStringKey
+            const SyntheticSubimage ddcMissingImg = build_subimage(gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u, fullDdc);
+            OptionalDdcSymbols ddcMiss {};
+            check("optional DDC symbol miss fails only DDC tier (ddcOut.complete=false)",
+                  !resolve_optional_ddc_symbols(ddcMissingImg.nlist.data(), 17u, ddcMissingImg.strtab.data(),
+                                                static_cast<uint32_t>(ddcMissingImg.strtab.size()), ddcMiss)
+                  && !ddcMiss.complete);
+        }
 
         const PrimaryFbSlotMap &s = realLay.slots;
         const uint16_t all41Slots[kPrimaryFbOverrideCount] = {

@@ -11,8 +11,11 @@
 #include <VirtualSMCSDK/kern_vsmcapi.hpp>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
 
+#include "amd/garnet_boot_watchdog_pure.h"
 #include "smc_fan_bridge.hpp"
 
 OSDefineMetaClassAndStructors(SMCGarnetGPU, IOService)
@@ -52,6 +55,41 @@ void parse_garnet_smc_boot_args() {
     } else {
         gEnableFans = false;
     }
+}
+
+bool is_garnet_watchdog_parked(const IOService *boundDriver) {
+    uint32_t wdArg = 1u;
+    const bool wdBypass =
+        PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
+    if (wdBypass) return false;
+    // If a live GarnetDriver is already bound or published in IORegistry, it is active.
+    if (boundDriver != nullptr) return false;
+    if (OSDictionary *drvMatch = IOService::serviceMatching("GarnetDriver")) {
+        IOService *drv = IOService::copyMatchingService(drvMatch);
+        drvMatch->release();
+        if (drv) {
+            drv->release();
+            return false;
+        }
+    }
+    OSDictionary *nvMatch = IOService::serviceMatching("IODTNVRAM");
+    if (!nvMatch) return false;
+    IOService *nvram = IOService::waitForMatchingService(nvMatch, 0);
+    nvMatch->release();
+    if (!nvram) return false;
+    OSObject *prop = nvram->copyProperty(GARNET_WATCHDOG_NVRAM_KEY);
+    nvram->release();
+    if (!prop) return false;
+    uint32_t count = 0u;
+    if (OSData *data = OSDynamicCast(OSData, prop)) {
+        count = garnet_watchdog_parse_count(
+            static_cast<const uint8_t *>(data->getBytesNoCopy()), data->getLength());
+    } else if (OSString *str = OSDynamicCast(OSString, prop)) {
+        count = garnet_watchdog_parse_count(
+            reinterpret_cast<const uint8_t *>(str->getCStringNoCopy()), str->getLength());
+    }
+    prop->release();
+    return garnet_watchdog_decide(true, wdBypass, count).decision == kWatchdogPark;
 }
 
 SMC_KEY_TYPE wire_to_smc_type(garnet_smc::SmcWireType t) {
@@ -169,6 +207,11 @@ bool SMCGarnetGPU::start(IOService *provider) {
         SYSLOG("gsmc", "garnet=0 active; skipping VirtualSMC plugin registration");
         return true;
     }
+    if (is_garnet_watchdog_parked(boundDriver_)) {
+        setProperty("Garnet,SMCParked", 1ULL, 32u);
+        SYSLOG("gsmc", "boot watchdog parked; skipping VirtualSMC GPU sensor registration");
+        return true;
+    }
 
     if (gEnableFans) {
         fanDebounceCall_ = thread_call_allocate(fanDebounceEntry, this);
@@ -253,7 +296,8 @@ bool SMCGarnetGPU::vsmcNotificationHandler(void *sensors, void *,
                                            IOService *vsmc, IONotifier *) {
     auto *self = static_cast<SMCGarnetGPU *>(sensors);
     if (!self || !vsmc) return false;
-    if (!garnet_smc::smc_should_submit_plugin(gGarnetDisabled)) {
+    if (!garnet_smc::smc_should_submit_plugin(gGarnetDisabled) ||
+        is_garnet_watchdog_parked(self->boundDriver_)) {
         return false;
     }
     if (__atomic_exchange_n(&self->keysSubmitted_, 1u, __ATOMIC_ACQ_REL) == 0u) {

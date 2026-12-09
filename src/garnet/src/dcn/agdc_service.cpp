@@ -7,6 +7,7 @@
 #include "agdc_service.hpp"
 #include "agdc_types.h"
 #include "dcn.hpp"
+#include "dcn41_hdmi_auto.h"
 #include "primary_fb_pure.h"
 #include "../GarnetDisplayNub.hpp"
 #include "../GarnetDriver.hpp"
@@ -142,15 +143,19 @@ void agdc_build_port_states(const uint32_t dispIdx[RDNA4_AGDC_MAX_FB], uint32_t 
             out[i] = primary;
         } else {
             rdna4_agdc_port_state sec {};
-            sec.valid              = 1u;
-            sec.connected          = 1u;
-            sec.has_ddc            = 1u;
-            sec.h_positive         = 1u;
-            sec.v_positive         = 1u;
-            sec.pixel_encoding     = 0x0001u;
-            sec.bits_per_component = 0x0002u;
-            sec.colorimetry        = 0x0002u;
-            sec.dynamic_range      = 0x0001u;
+            if (!rdna4dcn::querySecondaryAgdcPortState(dispIdx[i], &sec) || !sec.valid) {
+                sec = rdna4_agdc_port_state {};
+                sec.valid              = 1u;
+                sec.connected          = 1u;
+                sec.has_ddc            = 1u;
+                sec.h_positive         = 1u;
+                sec.v_positive         = 1u;
+                sec.pixel_encoding     = 0x0001u;
+                sec.bits_per_component = 0x0002u;
+                sec.colorimetry        = 0x0002u;
+                sec.dynamic_range      = 0x0001u;
+            }
+            if (sec.max_pipes == 0u) sec.max_pipes = maxPipes;
             out[i] = sec;
         }
     }

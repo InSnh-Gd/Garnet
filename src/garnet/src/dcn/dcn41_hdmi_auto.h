@@ -7,6 +7,8 @@
 
 #include <stdint.h>
 
+#include "agdc_types.h"
+
 class GarnetDriver;
 
 namespace rdna4dcn {
@@ -16,6 +18,8 @@ void autoSecondaryOnHpd(GarnetDriver *owner, uint32_t hpd, bool senseHigh, bool 
 void autoSecondarySuspendForS3(GarnetDriver *owner);
 void autoSecondaryResumeFromS3(GarnetDriver *owner);
 bool autoSecondaryIsActive();
+void autoSecondaryResetStop();
 void autoSecondaryShutdown();
+bool querySecondaryAgdcPortState(uint32_t displayIndex, rdna4_agdc_port_state *out);
 
 } // namespace rdna4dcn

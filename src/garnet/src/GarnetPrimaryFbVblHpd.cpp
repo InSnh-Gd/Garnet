@@ -411,6 +411,36 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
     }
 }
 
+namespace {
+
+constexpr uint32_t kMaxPrimaryShortHpdSlots = 4u;
+constexpr uint64_t kShortHpdMinGapNs        = 500000000ULL; // 500 ms minimum gap between short-HPD retrains
+
+struct PrimaryShortHpdRetryState {
+    uint32_t retries         { 0u };
+    uint64_t lastRetryNs     { 0ULL };
+    uint64_t cooldownUntilNs { 0ULL };
+};
+
+PrimaryShortHpdRetryState gPrimaryShortHpdState[kMaxPrimaryShortHpdSlots] {};
+
+PrimaryShortHpdRetryState &short_hpd_state_for_gpu(uint32_t gpuIndex) {
+    return gPrimaryShortHpdState[(gpuIndex < kMaxPrimaryShortHpdSlots) ? gpuIndex : 0u];
+}
+
+bool read_live_hpd_sense(GarnetDriver *drv, uint32_t hpdPin) {
+    if (!drv || hpdPin >= rdna4hpd::kMaxHpdPins) return false;
+    auto *dev = drv->deviceContext();
+    if (!dev || !dev->rmmio) return false;
+    const uint32_t dmuSeg2 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)
+                                 ? dev->ip.getBase(amdgpu::IPBlock::DMU, 2)
+                                 : rdna4aux::kDefaultDmuSeg2Base;
+    const uint32_t val = drv->mmioRead32(dmuSeg2 + rdna4hpd::hpd_status_reg(hpdPin));
+    return val != 0xFFFFFFFFu && rdna4hpd::hpd_sense_connected(val);
+}
+
+} // namespace
+
 void AMDGarnetPrimaryFramebuffer::onHardwareHpd(uint32_t hpd, bool isShortPulse, bool senseHigh) {
     // Runs on the IH interrupt thread: acquire ONLY lightweight fHpdLock (never fFbLock).
     if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fHpdLock ||
@@ -430,11 +460,13 @@ void AMDGarnetPrimaryFramebuffer::onHardwareHpd(uint32_t hpd, bool isShortPulse,
         }
         stormTripped = true;
     } else {
-        // On headless boot (no active display yet), adopt the first hotplugged port as primary.
-        if (__atomic_load_n(&fDisplayConnectedAtomic, __ATOMIC_ACQUIRE) == 0u &&
-            __atomic_load_n(&fActiveOutputFoundAtomic, __ATOMIC_ACQUIRE) == 0u &&
-            senseHigh) {
-            __atomic_store_n(&fHpdPin, hpd, __ATOMIC_RELEASE);
+        // On headless boot or after primary unplug (port swap), adopt a rising HPD
+        // on any connector as primary and clear stale active-output state so it is probed.
+        if (__atomic_load_n(&fDisplayConnectedAtomic, __ATOMIC_ACQUIRE) == 0u && senseHigh) {
+            if (hpd != __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&fActiveOutputFoundAtomic, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&fHpdPin, hpd, __ATOMIC_RELEASE);
+            }
         }
         if (hpd == __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE)) {
             isPrimary = true;
@@ -503,72 +535,108 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
     __atomic_store_n(&fDisplayConnectedAtomic, connected ? 1u : 0u, __ATOMIC_RELEASE);
 
     if (GarnetDriver *drv = retainOwnerDriver()) {
+        PrimaryShortHpdRetryState &shortRetry = short_hpd_state_for_gpu(fGpuIndex);
         if (!connected) {
+            shortRetry = PrimaryShortHpdRetryState {};
             teardownAudioAndVrrLocked(drv, "hpd-unplug");
         } else if (fHpdRecoverAllowed &&
                    __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u) {
+            if (onlineEdge) {
+                shortRetry = PrimaryShortHpdRetryState {};
+            }
             if (isShort && fActiveOutput.found && fActiveOutput.isDp && fActiveOutput.auxValid &&
                 rdna4dcn::bind(drv) == 0u) {
-                // DP short HPD pulse (IRQ_HPD): bracket AUX read so DDC/CI yields cleanly.
-                const uint8_t lockedAux = static_cast<uint8_t>(fAuxInst);
-                bool linkHealthy = true;
-                bool auxHeld = false;
-                {
-                    rdna4dcn::ScopedAuxExclusive auxTxn(lockedAux);
-                    auxHeld = auxTxn.held();
-                    if (auxHeld) {
-                        rdna4dcn::ddc_aux_set_modeset_active(lockedAux, true);
-                        PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hpd-short",
-                                                 fMaxDispClkKhz, fMaxDppClkKhz };
-                        const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
-                        uint8_t st[3] {};
-                        if (rdna4aux::dpcdRead(hw.auxIo, fActiveOutput.aux,
-                                               fActiveOutput.hpd, 0x0202u, st, 3u)) {
-                            const uint8_t lanes = (fTrainedLanes >= 1u && fTrainedLanes <= 4u)
-                                                      ? fTrainedLanes
-                                                      : 4u;
-                            linkHealthy = (st[2] & 0x01u) != 0u;
-                            for (uint8_t l = 0u; l < lanes; ++l) {
-                                const uint8_t nib =
-                                    (st[l / 2u] >> ((l & 1u) * 4u)) & 0x0fu;
-                                if ((nib & 0x07u) != 0x07u) linkHealthy = false;
+                // DP short HPD pulse (IRQ_HPD): abort immediately if live HPD dropped,
+                // read DPCD 0x0202..0x0204 under AUX exclusion, and bound retrains per connection.
+                const uint64_t nowNs = fb_now_ns();
+                if (!read_live_hpd_sense(drv, fActiveOutput.hpd)) {
+                    RDNA4LOG("primary-fb: DP short-HPD aborted on otg=%u (live HPD low)", activeOtg());
+                } else {
+                    const uint8_t lockedAux = static_cast<uint8_t>(fAuxInst);
+                    bool linkHealthy = true;
+                    bool auxHeld = false;
+                    {
+                        rdna4dcn::ScopedAuxExclusive auxTxn(lockedAux);
+                        auxHeld = auxTxn.held();
+                        if (auxHeld) {
+                            rdna4dcn::ddc_aux_set_modeset_active(lockedAux, true);
+                            PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hpd-short",
+                                                     fMaxDispClkKhz, fMaxDppClkKhz };
+                            const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+                            uint8_t st[3] {};
+                            if (rdna4aux::dpcdRead(hw.auxIo, fActiveOutput.aux,
+                                                   fActiveOutput.hpd, 0x0202u, st, 3u)) {
+                                const uint8_t lanes = (fTrainedLanes >= 1u && fTrainedLanes <= 4u)
+                                                          ? fTrainedLanes
+                                                          : 4u;
+                                linkHealthy = rdna4hpd::dpcd_link_ok(st, lanes);
+                            } else {
+                                linkHealthy = false;
                             }
-                        } else {
-                            linkHealthy = false;
                         }
                     }
-                }
-                if (auxHeld && !linkHealthy && !fDpmsBlanked) {
-                    RDNA4LOG("primary-fb: DP short-HPD detected link drop on otg=%u — retraining", activeOtg());
-                    attemptedRecovery = true;
-                    syncHardwareVbl(false, drv);
-                    vblDispatchDrain();
-                    markCursorNeedsProgram();
-                    if (applyHardwareModeLocked(fCurrentMode, fCurrentDepth,
-                                                /*forceRetrain=*/true, /*deferPostModePolicy=*/true) ==
-                        kIOReturnSuccess) {
-                        syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
-                        optimizeDet0AndUclkLocked(drv);
-                        didRecover = true;
+                    const bool hpdStillHigh = read_live_hpd_sense(drv, fActiveOutput.hpd);
+                    const bool cooldownElapsed =
+                        (shortRetry.cooldownUntilNs == 0ULL) || (nowNs >= shortRetry.cooldownUntilNs);
+                    const bool gapElapsed =
+                        (shortRetry.lastRetryNs == 0ULL) ||
+                        (nowNs >= shortRetry.lastRetryNs && (nowNs - shortRetry.lastRetryNs) >= kShortHpdMinGapNs);
+                    if (auxHeld && !linkHealthy && hpdStillHigh && !fDpmsBlanked &&
+                        cooldownElapsed && gapElapsed) {
+                        if (shortRetry.cooldownUntilNs != 0ULL && nowNs >= shortRetry.cooldownUntilNs) {
+                            shortRetry.retries = 0u;
+                            shortRetry.cooldownUntilNs = 0ULL;
+                        }
+                        if (shortRetry.retries < rdna4hpd::kDefaultMaxRetries) {
+                            shortRetry.retries++;
+                            shortRetry.lastRetryNs = nowNs;
+                            RDNA4LOG("primary-fb: DP short-HPD detected link drop on otg=%u (attempt %u/%u) — retraining",
+                                     activeOtg(), shortRetry.retries, rdna4hpd::kDefaultMaxRetries);
+                            attemptedRecovery = true;
+                            syncHardwareVbl(false, drv);
+                            vblDispatchDrain();
+                            markCursorNeedsProgram();
+                            if (applyHardwareModeLocked(fCurrentMode, fCurrentDepth,
+                                                        /*forceRetrain=*/true, /*deferPostModePolicy=*/true) ==
+                                kIOReturnSuccess) {
+                                syncHdr10SignalingLocked(&hdrChanged, &hdrActive);
+                                optimizeDet0AndUclkLocked(drv);
+                                didRecover = true;
+                                shortRetry.retries = 0u;
+                                shortRetry.cooldownUntilNs = 0ULL;
+                            } else if (shortRetry.retries >= rdna4hpd::kDefaultMaxRetries) {
+                                shortRetry.cooldownUntilNs =
+                                    nowNs + static_cast<uint64_t>(rdna4hpd::kDefaultCooldownMs) * 1000000ULL;
+                                RDNA4LOG("primary-fb: DP short-HPD retry cap reached on otg=%u; entering %u ms cooldown",
+                                         activeOtg(), rdna4hpd::kDefaultCooldownMs);
+                            }
+                        }
+                    } else if (auxHeld && !linkHealthy && !hpdStillHigh) {
+                        RDNA4LOG("primary-fb: DP short-HPD retrain skipped on otg=%u (HPD dropped)", activeOtg());
+                    }
+                    if (auxHeld) {
+                        rdna4dcn::ddc_aux_set_modeset_active(lockedAux, false);
+                        garnet_ddc_on_modeset_complete(0u);
                     }
                 }
-                if (auxHeld) {
-                    rdna4dcn::ddc_aux_set_modeset_active(lockedAux, false);
-                    garnet_ddc_on_modeset_complete(0u);
-                }
             } else {
-                // Long HPD reconnect: bracket live EDID AUX read so DDC/CI yields cleanly.
-                // Capture lockedAux before refreshLiveEdidLocked(), which may update fAuxInst.
-                const uint8_t lockedAux = static_cast<uint8_t>(fAuxInst);
+                // Long HPD reconnect: bracket live EDID AUX read so DDC/CI yields cleanly,
+                // then snapshot lockedAux AFTER refreshLiveEdidLocked() in case port swap updated fAuxInst.
+                const uint8_t preAux = static_cast<uint8_t>(fAuxInst);
                 bool auxHeld = false;
                 bool refreshed = false;
                 {
-                    rdna4dcn::ScopedAuxExclusive auxTxn(lockedAux);
+                    rdna4dcn::ScopedAuxExclusive auxTxn(preAux);
                     auxHeld = auxTxn.held();
                     if (auxHeld) {
-                        rdna4dcn::ddc_aux_set_modeset_active(lockedAux, true);
+                        rdna4dcn::ddc_aux_set_modeset_active(preAux, true);
                         refreshed = refreshLiveEdidLocked(drv);
                     }
+                }
+                const uint8_t lockedAux = static_cast<uint8_t>(fAuxInst);
+                if (auxHeld && lockedAux != preAux) {
+                    rdna4dcn::ddc_aux_set_modeset_active(preAux, false);
+                    rdna4dcn::ddc_aux_set_modeset_active(lockedAux, true);
                 }
                 if (refreshed) {
                     if (fMaxDispClkKhz == 0u || fMaxDppClkKhz == 0u) {

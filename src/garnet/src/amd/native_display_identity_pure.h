@@ -4,7 +4,8 @@
 
 namespace rdna4primary {
 
-// Local primary consumers currently require the console mode on head/OTG0.
+// Local primary consumers validate the console mode on whichever physical OTG (0..3)
+// UEFI GOP lit, requiring head == otg and displayIndex == 0.
 inline bool valid(const rdna4peer::PrimaryView &p, const rdna4peer::Expected &e,
                   uint64_t framebufferID, uint64_t consoleOffset,
                   uint64_t consoleLength, uint32_t width, uint32_t height,
@@ -15,7 +16,7 @@ inline bool valid(const rdna4peer::PrimaryView &p, const rdna4peer::Expected &e,
         p.device != e.device || !e.asic || p.asic != e.asic)
         return false;
     if (!e.bar0Phys || !e.bar0Size || p.bar0Phys != e.bar0Phys ||
-        p.bar0Size != e.bar0Size || p.displayIndex != 0 || p.head != 0 || p.otg != 0)
+        p.bar0Size != e.bar0Size || p.displayIndex != 0 || p.otg >= 4u || p.head != p.otg)
         return false;
     uint64_t physical = 0, physicalEnd = 0;
     if (!rdna4peer::add_ok(e.bar0Phys, consoleOffset, physical) ||

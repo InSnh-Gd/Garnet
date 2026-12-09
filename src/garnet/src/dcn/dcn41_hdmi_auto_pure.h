@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "agdc_types.h"
 #include "amd/garnet_boot_default_pure.h"
 #include "amd/garnet_latch_pure.h"
 #include "amd/smu_dal_pure.h"
@@ -19,8 +20,11 @@ namespace rdna4hdmiauto {
 constexpr uint32_t kHdmi14TmdsCeilingKhz   = 340000u; // HDMI 1.4 TMDS max without scrambling
 constexpr uint32_t kHdmiTmdsSafeCeilingKhz = 600000u; // HDMI 2.0 TMDS max with SCDC scrambling
 constexpr uint32_t kDviBaselineTmdsKhz     = 165000u; // Single-link DVI baseline
-constexpr uint32_t kDefaultHpdDebounceMs   = 150u;
-constexpr uint32_t kDefaultMaxFailures     = 3u;
+constexpr uint32_t kDefaultHpdDebounceMs      = 150u;
+constexpr uint32_t kDefaultMaxFailures        = 3u;
+constexpr uint32_t kShortPulseWakeCooldownMs  = 2000u;
+constexpr uint32_t kMaxSecondaryFallbackModes = 6u;
+constexpr uint32_t kSecondaryFallbackBudgetMs = 3000u;
 constexpr uint32_t kMinSecondaryDetSegs    = rdna4det::kDisp2DetSegs; // 3 segments (192 KiB)
 constexpr uint32_t kMinPrimaryDetSegs      = rdna4det::kDisp2DetSegs; // Never starve primary below 3 segs
 
@@ -544,6 +548,211 @@ inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
 	return res;
 }
 
+// ---- Dynamic EDID/DPCD/CTA secondary fallback ladder (zero hardcoded modes) ----
+
+struct SecondaryFallbackLadder {
+	uint32_t count { 0u };
+	HdmiNegotiatedMode modes[kMaxSecondaryFallbackModes] {};
+	Reason failReason { Reason::NoSafeMode };
+};
+
+// Return true when secondary link fallback MUST abort immediately without walking
+// remaining rungs (unplugged sink, shutdown/S3, monotonic time budget exhausted,
+// or non-link failures such as bad EDID / busy lease / CRB / DMUB error).
+constexpr bool should_abort_secondary_fallback(bool hpdHigh,
+                                               Reason stepFailReason,
+                                               uint64_t elapsedMs,
+                                               uint32_t budgetMs = kSecondaryFallbackBudgetMs,
+                                               bool stopping = false) {
+	if (stopping || !hpdHigh) return true;
+	if (elapsedMs >= static_cast<uint64_t>(budgetMs)) return true;
+	switch (stepFailReason) {
+	case Reason::PipeBringupFailed:
+	case Reason::FrlUnsupported:
+	case Reason::NoSafeMode:
+		return false;
+	default:
+		return true;
+	}
+}
+
+inline bool fallback_mode_equivalent(const HdmiNegotiatedMode &a, const HdmiNegotiatedMode &b) {
+	return a.timing.width == b.timing.width &&
+	       a.timing.height == b.timing.height &&
+	       a.pixelClockKhz == b.pixelClockKhz &&
+	       a.bpc == b.bpc &&
+	       a.timing.refreshMilliHz() == b.timing.refreshMilliHz();
+}
+
+inline void insert_descending_fallback_rung(SecondaryFallbackLadder &out,
+                                            const HdmiNegotiatedMode &cand,
+                                            bool preferAbi2Profile) {
+	if (out.count == 0u || cand.pixelClockKhz == 0u ||
+	    cand.pixelClockKhz >= out.modes[0].pixelClockKhz) {
+		return;
+	}
+	for (uint32_t i = 1u; i < out.count; ++i) {
+		if (out.modes[i].pixelClockKhz == cand.pixelClockKhz) {
+			if (mode_rank_score(cand.timing, preferAbi2Profile) >
+			    mode_rank_score(out.modes[i].timing, preferAbi2Profile)) {
+				out.modes[i] = cand;
+			}
+			return;
+		}
+	}
+	uint32_t pos = out.count;
+	for (uint32_t i = 1u; i < out.count; ++i) {
+		if (cand.pixelClockKhz > out.modes[i].pixelClockKhz) {
+			pos = i;
+			break;
+		}
+	}
+	if (pos >= kMaxSecondaryFallbackModes) return;
+	const uint32_t newCount = (out.count < kMaxSecondaryFallbackModes)
+	                              ? (out.count + 1u)
+	                              : kMaxSecondaryFallbackModes;
+	for (uint32_t j = newCount - 1u; j > pos; --j) {
+		out.modes[j] = out.modes[j - 1u];
+	}
+	out.modes[pos] = cand;
+	out.count = newCount;
+}
+
+// Build an ordered secondary HDMI fallback ladder derived strictly from parsed
+// EDID/CTA/DisplayID timings + SCDC caps: rung 0 is the preferred mode, followed
+// by strictly lower-bandwidth valid EDID timings down to the safest sink timing.
+inline SecondaryFallbackLadder build_hdmi_fallback_ladder(const uint8_t *edid,
+                                                          size_t edidBytes,
+                                                          const ScdcProbe &scdc,
+                                                          bool preferAbi2Profile = false) {
+	SecondaryFallbackLadder out {};
+	const HdmiNegotiatedMode primary =
+	    probe_and_select_hdmi_mode(edid, edidBytes, scdc, preferAbi2Profile);
+	if (!primary.ok) {
+		out.failReason = primary.reason;
+		return out;
+	}
+	out.modes[out.count++] = primary;
+	out.failReason = Reason::Ok;
+
+	rdna4edidmodes::DetailedTiming scratch[12] {};
+	auto considerLower = [&](const rdna4edidmodes::DetailedTiming &t) {
+		if (t.interlaced || !t.pixelClockHz || !t.width || !t.height || !t.hBlank || !t.vBlank) return;
+		if (t.hSyncOffset + t.hSyncWidth > t.hBlank || t.vSyncOffset + t.vSyncWidth > t.vBlank) return;
+		const uint64_t pclkKhz64 = (t.pixelClockHz + 500ULL) / 1000ULL;
+		if (pclkKhz64 == 0ULL || pclkKhz64 >= primary.pixelClockKhz ||
+		    pclkKhz64 > primary.tmdsCeilingKhz || pclkKhz64 > kHdmiTmdsSafeCeilingKhz) {
+			return;
+		}
+		if (t.width < 640u || t.height < 480u || t.width > 7680u || t.height > 4320u) return;
+		const uint32_t mhz = t.refreshMilliHz();
+		if (mhz < 24000u || mhz > 360000u) return;
+		HdmiNegotiatedMode m = primary;
+		m.timing = t;
+		m.pixelClockKhz = static_cast<uint32_t>(pclkKhz64);
+		m.bpc = 8u;
+		m.hdrEnabled = false;
+		m.dscEnabled = false;
+		m.needsTmdsScrambling = m.pixelClockKhz > kHdmi14TmdsCeilingKhz;
+		m.matchedAbi2Index = abi2_index_for_timing(m.timing);
+		insert_descending_fallback_rung(out, m, preferAbi2Profile);
+	};
+
+	const size_t nBase = rdna4edidmodes::parseBaseBlock(edid, scratch, 4u, nullptr);
+	for (size_t i = 0u; i < nBase; ++i) considerLower(scratch[i]);
+	size_t blockIndices[rdna4edidmodes::MaxBlocks] {};
+	const size_t validBlocks = rdna4edidmodes::readExtensions(edid, edidBytes, blockIndices);
+	for (size_t b = 1u; b < validBlocks; ++b) {
+		const uint8_t *ext = edid + blockIndices[b] * rdna4edidmodes::BlockSize;
+		if (ext[0] == 0x02u) {
+			const size_t nCta = rdna4edidmodes::parseCtaBlock(ext, scratch, 6u);
+			for (size_t i = 0u; i < nCta; ++i) considerLower(scratch[i]);
+			const size_t nVic = rdna4edidmodes::parseCtaVics(ext, scratch, 12u);
+			for (size_t i = 0u; i < nVic; ++i) considerLower(scratch[i]);
+		} else if (ext[0] == 0x70u) {
+			const size_t nDid = rdna4edidmodes::parseDisplayIdBlock(ext, scratch, 12u);
+			for (size_t i = 0u; i < nDid; ++i) considerLower(scratch[i]);
+		}
+	}
+	return out;
+}
+
+// Build an ordered secondary DP fallback ladder derived strictly from parsed
+// EDID/CTA/DisplayID timings + DPCD caps: rung 0 is the preferred mode, followed
+// by strictly lower-bandwidth valid EDID timings with matching minimum DP link rate.
+inline SecondaryFallbackLadder build_dp_fallback_ladder(const uint8_t *edid,
+                                                        size_t edidBytes,
+                                                        const rdna4aux::DpcdCaps &dpcd,
+                                                        uint32_t maxLinkRateMbps = 0u) {
+	SecondaryFallbackLadder out {};
+	const HdmiNegotiatedMode primary =
+	    probe_and_select_dp_mode(edid, edidBytes, dpcd, maxLinkRateMbps);
+	if (!primary.ok) {
+		out.failReason = primary.reason;
+		return out;
+	}
+	out.modes[out.count++] = primary;
+	out.failReason = Reason::Ok;
+
+	const uint8_t lanes = primary.dpLanes;
+	const uint8_t boardCap = dp_rate_code_for_max_mbps(maxLinkRateMbps);
+	const uint8_t sinkCap = rdna4modeset::clamp8b10bRate(dpcd.maxLinkRate);
+	const uint8_t maxRate = (sinkCap < boardCap) ? sinkCap : boardCap;
+
+	auto minRateForTiming = [&](const rdna4edidmodes::DetailedTiming &t) -> uint8_t {
+		const uint64_t reqKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, 8u);
+		static constexpr uint8_t kRates[4] = { 0x06u, 0x0au, 0x14u, 0x1eu };
+		for (uint8_t r : kRates) {
+			if (r > maxRate) break;
+			if (rdna4modeset::linkFitsBandwidth(r, lanes, reqKbps, 1003ULL, 1000ULL, false)) {
+				return r;
+			}
+		}
+		return 0u;
+	};
+
+	rdna4edidmodes::DetailedTiming scratch[12] {};
+	auto considerLower = [&](const rdna4edidmodes::DetailedTiming &t) {
+		if (t.interlaced || !t.pixelClockHz || !t.width || !t.height || !t.hBlank || !t.vBlank) return;
+		if (t.hSyncOffset + t.hSyncWidth > t.hBlank || t.vSyncOffset + t.vSyncWidth > t.vBlank) return;
+		const uint64_t pclkKhz64 = (t.pixelClockHz + 500ULL) / 1000ULL;
+		if (pclkKhz64 == 0ULL || pclkKhz64 >= primary.pixelClockKhz) return;
+		if (t.width < 640u || t.height < 480u || t.width > 7680u || t.height > 4320u) return;
+		const uint32_t mhz = t.refreshMilliHz();
+		if (mhz < 24000u || mhz > 360000u) return;
+		const uint8_t rate = minRateForTiming(t);
+		if (rate == 0u) return;
+		HdmiNegotiatedMode m = primary;
+		m.timing = t;
+		m.pixelClockKhz = static_cast<uint32_t>(pclkKhz64);
+		m.bpc = 8u;
+		m.hdrEnabled = false;
+		m.dscEnabled = false;
+		m.dpLinkRate = rate;
+		m.dpLanes = lanes;
+		m.matchedAbi2Index = abi2_index_for_timing(m.timing);
+		insert_descending_fallback_rung(out, m, false);
+	};
+
+	const size_t nBase = rdna4edidmodes::parseBaseBlock(edid, scratch, 4u, nullptr);
+	for (size_t i = 0u; i < nBase; ++i) considerLower(scratch[i]);
+	size_t blockIndices[rdna4edidmodes::MaxBlocks] {};
+	const size_t validBlocks = rdna4edidmodes::readExtensions(edid, edidBytes, blockIndices);
+	for (size_t b = 1u; b < validBlocks; ++b) {
+		const uint8_t *ext = edid + blockIndices[b] * rdna4edidmodes::BlockSize;
+		if (ext[0] == 0x02u) {
+			const size_t nCta = rdna4edidmodes::parseCtaBlock(ext, scratch, 6u);
+			for (size_t i = 0u; i < nCta; ++i) considerLower(scratch[i]);
+			const size_t nVic = rdna4edidmodes::parseCtaVics(ext, scratch, 12u);
+			for (size_t i = 0u; i < nVic; ++i) considerLower(scratch[i]);
+		} else if (ext[0] == 0x70u) {
+			const size_t nDid = rdna4edidmodes::parseDisplayIdBlock(ext, scratch, 12u);
+			for (size_t i = 0u; i < nDid; ++i) considerLower(scratch[i]);
+		}
+	}
+	return out;
+}
+
 // ---- Generic DCN 4.1 OTG timing computation & DMUB packet generation ----
 
 struct OtgTimingWords {
@@ -710,7 +919,7 @@ inline uint32_t build_secondary_routes_from_topology(const rdna4atom::DisplayTop
 		cand.auxLine = c.ddcLine;
 		cand.maxLinkRateMbps = c.maxLinkRateMbps;
 		cand.fromAtomBios = true;
-		cand.displayIndex = 1u;
+		cand.displayIndex = static_cast<uint8_t>(count + 1u);
 		if (!route_conflicts_primary(cand, primaryOtg, primaryDig, primaryLink, primaryHpd)) {
 			out[count++] = cand;
 		}
@@ -752,6 +961,60 @@ inline rdna4aux::ActiveOutput active_output_for_route(const SecondaryRoute &sec,
 		out.auxValid = false;
 	}
 	return out;
+}
+
+// Build real per-display AGDC port state for an active secondary display from its
+// probed EDID, CTA colorimetry/HDR blocks, DPCD caps, and active timing polarity.
+inline rdna4_agdc_port_state build_secondary_agdc_port_state(
+    const SecondaryRoute &route,
+    const HdmiNegotiatedMode &mode,
+    const uint8_t *edid,
+    size_t edidLen,
+    const rdna4aux::DpcdCaps *dpcd,
+    uint8_t trainedRate,
+    uint32_t maxPipes) {
+	rdna4_agdc_port_state st {};
+	st.valid = 1u;
+	st.connected = 1u;
+	st.is_dp = route.isDp ? 1u : 0u;
+	st.has_aux = (route.isDp && route.auxLine < 6u) ? 1u : 0u;
+	st.has_ddc = (!route.isDp && route.ddcLine < 6u) ? 1u : 0u;
+	st.h_positive = mode.timing.hPositive ? 1u : 0u;
+	st.v_positive = mode.timing.vPositive ? 1u : 0u;
+	st.pixel_encoding = 0x0001u; // RGB444
+
+	uint8_t sinkMaxBpc = (edid && edidLen >= rdna4edidmodes::BlockSize)
+	                         ? rdna4edidmodes::edidMaxBpc(edid, edidLen)
+	                         : 8u;
+	if (sinkMaxBpc < 8u) sinkMaxBpc = 8u;
+	if (sinkMaxBpc > 12u) sinkMaxBpc = 12u;
+	st.sink_max_bpc = sinkMaxBpc;
+
+	const uint8_t activeBpc = (mode.bpc == 10u || mode.bpc == 12u) ? mode.bpc : 8u;
+	st.active_bpc = activeBpc;
+	st.bits_per_component = (activeBpc >= 12u) ? 0x0008u
+	                      : (activeBpc >= 10u) ? 0x0004u
+	                                           : 0x0002u;
+
+	rdna4edidmodes::CtaColorCaps cta {};
+	if (edid && edidLen >= rdna4edidmodes::BlockSize * 2u) {
+		rdna4edidmodes::parseCtaColorCaps(edid, edidLen, &cta);
+	}
+	const bool hdrCapable = cta.bt2020rgb && ((cta.eotfMask & 0x04u) != 0u) && (sinkMaxBpc >= 10u);
+	st.hdr_capable = hdrCapable ? 1u : 0u;
+	st.hdr_active = (mode.hdrEnabled && hdrCapable) ? 1u : 0u;
+	st.colorimetry = (st.hdr_active != 0u) ? 0x0100u : 0x0002u;
+	st.dynamic_range = (st.hdr_active != 0u) ? 0x0002u : 0x0001u;
+
+	if (route.isDp) {
+		st.trained_link_rate = (trainedRate != 0u) ? trainedRate : mode.dpLinkRate;
+		st.trained_lanes = mode.dpLanes;
+		if (dpcd && dpcd->valid) {
+			st.dsc_supported = dpcd->dscSupported ? 1u : 0u;
+		}
+	}
+	st.max_pipes = maxPipes;
+	return st;
 }
 
 enum class SecondaryDpFailStage : uint8_t {
@@ -1353,6 +1616,85 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 	return failCleanup(SecondaryDpFailStage::VidStreamUnblankTimeout);
 }
 
+// Cleanly roll back secondary link PHY/DIG/SYMCLK/DCCG/DTO/OPTC/OPP/VTG/OTG state
+// after Step 2 (CRB) or Step 3 (plane/nub) failure or unplug, never touching primaryOtg.
+inline bool disable_secondary_link_hw(const rdna4modeset::Hw &hw,
+                                      const SecondaryRoute &sec,
+                                      uint32_t primaryOtg,
+                                      uint8_t dpRateCode = 0x06u,
+                                      uint8_t dpLanes = 4u) {
+	using namespace rdna4modeset;
+	if (!hw.rdSeg || !hw.wrSeg || !route_valid(sec) || sec.otg == primaryOtg) {
+		return false;
+	}
+	const uint32_t otg = sec.otg;
+	const uint32_t dig = sec.dig;
+	const uint32_t link = sec.link;
+	const uint32_t ob = otg * kSeg2OtgStride;
+	const uint32_t odmB = otg * kSeg2OdmStride;
+	const uint32_t db = dig * kSeg2DigStride;
+	const uint32_t be = link * kSeg2DigStride;
+	const uint32_t oppReg = kSeg2OppPipe0Control + otg * kSeg2OppPipeStride;
+	const uint32_t dtbShift = 3u * otg;
+	const uint32_t dtbEnBit = 1u << (dtbShift + 2u);
+
+	auto rmw = [&](uint32_t seg, uint32_t off, uint32_t clr, uint32_t set) {
+		const uint32_t cur = hw.rdSeg(hw.cookie, seg, off);
+		if (cur != 0xffffffffu) {
+			(void)hw.wrSeg(hw.cookie, seg, off, (cur & ~clr) | set);
+		}
+	};
+
+	if (sec.isDp) {
+		rmw(2u, kSeg2Dp0VidStreamCntl + db, 1u, 0u);
+		rmw(2u, kSeg2Dig0FifoCtrl0 + db, 3u, 0u);
+		rmw(2u, kSeg2Dp0SteerFifo + db, 3u, 0u);
+	} else {
+		rmw(2u, kSeg2Dig0FifoCtrl0 + db, 3u, 0u);
+	}
+
+	// Disable OTG master and wait for OTG_CURRENT_MASTER_EN_STATE == 0.
+	rmw(2u, kSeg2Otg0Control + ob, 0x301u, 2u << 8);
+	uint32_t elapsed = 0u;
+	for (;;) {
+		const uint32_t oc = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
+		if (oc == 0xffffffffu || (oc & 0x10001u) == 0u) break;
+		if (elapsed >= 35000u) break;
+		const uint32_t step = (elapsed < 1000u) ? 100u : 1000u;
+		if (hw.delayUs) hw.delayUs(hw.cookie, step);
+		elapsed += step;
+	}
+
+	if (sec.isDp) {
+		rmw(2u, kSeg2Vtg0Control + otg, 1u << 31, 0u);
+		rmw(2u, oppReg, 1u, 0u);
+		rmw(2u, kSeg2Otg0ClkCtrl + ob, 3u, 0u);
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + odmB, 0xffff0000u);
+		rmw(2u, kSeg2OptcInClkCtrl + odmB, 3u, 0u);
+		rmw(1u, kSeg1Otg0PixRateCntl + otg * 4u, 0x1090u, 0u);
+		(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
+		(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
+		rmw(1u, kSeg1DtbclkPCntl, dtbEnBit, 0u);
+		rmw(2u, kSeg2DccgGateDisable3, dccg_gate_disable3_mask(otg), 0u);
+		rmw(1u, kSeg1DccgGateDisable5, 1u << otg, 0u);
+	}
+
+	rmw(2u, kSeg2Dig0FeEnCntl + db, 1u, 0u);
+	rmw(2u, kSeg2Dig0FeClkCntl + db, 0x10u, 0u);
+	rmw(2u, kSeg2Dig0StreamMap + dig, 0x7u, 0u);
+	rmw(2u, kSeg2Dig0BeCntl + be, 0x100u << dig, 0u);
+	rmw(2u, kSeg2Dig0BeEnCntl + be, 1u, 0u);
+	rmw(2u, kSeg2Dig0BeClkCntl + be, 0x10u, 0u);
+	if (sec.isDp) {
+		rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, 0u);
+	}
+	if (hw.phyControl) {
+		const uint8_t lanes = (dpLanes >= 1u && dpLanes <= 4u) ? dpLanes : 4u;
+		(void)hw.phyControl(hw.cookie, 2u, sec.isDp ? dpRateCode : 0u, lanes, 0u, 0u);
+	}
+	return true;
+}
+
 enum class SecondaryDpLinkCheck : uint8_t {
 	AuxError = 0u,
 	Healthy,
@@ -1724,7 +2066,11 @@ struct DualDisplayStateMachine {
 	bool lastHpdHigh { false };
 	bool reprobePending { false };
 	uint64_t reprobeEarliestMs { 0ULL };
+	uint64_t lastEventMs { 0ULL };
+	uint64_t faultedAtMs { 0ULL };
+	uint64_t lastShortWakeMs { 0ULL };
 	uint32_t debounceMs { kDefaultHpdDebounceMs };
+	uint32_t shortPulseWakeCooldownMs { kShortPulseWakeCooldownMs };
 	uint32_t probeGen { 0u };
 	uint32_t consecutiveFailures { 0u };
 	uint32_t maxConsecutiveFailures { kDefaultMaxFailures };
@@ -1789,7 +2135,8 @@ struct DualDisplayStateMachine {
 	                    const HdmiNegotiatedMode &mode,
 	                    bool hwBringupOk,
 	                    bool nubOk,
-	                    Reason failReason = Reason::Ok) {
+	                    Reason failReason = Reason::Ok,
+	                    uint64_t nowMs = 0ULL) {
 		probingHpd = 0xFFu;
 		if (!enabled) {
 			state = DualDisplayState::Off;
@@ -1800,6 +2147,8 @@ struct DualDisplayStateMachine {
 			activeRoute = route;
 			activeMode = mode;
 			consecutiveFailures = 0u;
+			faultedAtMs = 0ULL;
+			lastShortWakeMs = 0ULL;
 			state = DualDisplayState::Active;
 			reason = Reason::Ok;
 			return;
@@ -1811,11 +2160,14 @@ struct DualDisplayStateMachine {
 			else effective = Reason::NubPublishFailed;
 		}
 		if (effective == Reason::Unplugged) {
+			faultedAtMs = 0ULL;
+			lastShortWakeMs = 0ULL;
 			state = DualDisplayState::Unplugged;
 			reason = Reason::Unplugged;
 			return;
 		}
 		if (consecutiveFailures < 0xFFFFFFFFu) ++consecutiveFailures;
+		faultedAtMs = (nowMs != 0ULL) ? nowMs : lastEventMs;
 		state = DualDisplayState::Faulted;
 		reason = effective;
 	}
@@ -1842,12 +2194,15 @@ struct DualDisplayStateMachine {
 
 	HpdAction on_hpd_event(bool senseHigh, uint64_t nowMs, bool isShortPulse = false) {
 		lastHpdHigh = senseHigh;
+		lastEventMs = nowMs;
 		if (!enabled || s3Suspended) return HpdAction::None;
 
 		if (!senseHigh) {
 			reprobePending = false;
 			reprobeHpd = 0xFFu;
 			probingHpd = 0xFFu;
+			faultedAtMs = 0ULL;
+			lastShortWakeMs = 0ULL;
 			const bool wasLive = (state == DualDisplayState::Active || state == DualDisplayState::DpmsOff);
 			state = DualDisplayState::Unplugged;
 			reason = Reason::Unplugged;
@@ -1855,11 +2210,28 @@ struct DualDisplayStateMachine {
 			return wasLive ? HpdAction::Teardown : HpdAction::None;
 		}
 
-		// Short pulse (DP IRQ_HPD) with HPD still high never triggers a fresh hotplug
-		// probe from Unplugged/Faulted/Probing/DpmsOff (avoiding spurious retry loops
-		// after PHY disable). While Active, request a lightweight link-status check.
+		// Short pulse (DP IRQ_HPD) with HPD high:
+		// - While Active: request a lightweight DPCD link-status check.
+		// - While Faulted: allow a wake pulse to schedule a debounced reprobe once
+		//   the post-failure cooldown has elapsed and retry budget remains (waking a
+		//   monitor that was asleep at boot without cable replug), while still suppressing
+		//   immediate post-PHY-disable bounce storms.
 		if (isShortPulse) {
-			return (state == DualDisplayState::Active) ? HpdAction::CheckLink : HpdAction::None;
+			if (state == DualDisplayState::Active) {
+				return HpdAction::CheckLink;
+			}
+			if (state == DualDisplayState::Faulted && !reprobePending &&
+			    consecutiveFailures < maxConsecutiveFailures) {
+				const uint64_t refMs = (lastShortWakeMs > faultedAtMs) ? lastShortWakeMs : faultedAtMs;
+				if (nowMs >= refMs &&
+				    (nowMs - refMs) >= static_cast<uint64_t>(shortPulseWakeCooldownMs)) {
+					lastShortWakeMs = nowMs;
+					reprobePending = true;
+					reprobeEarliestMs = nowMs + static_cast<uint64_t>(debounceMs);
+					return HpdAction::ScheduleReprobe;
+				}
+			}
+			return HpdAction::None;
 		}
 
 		if (state == DualDisplayState::Active || state == DualDisplayState::Probing) {
@@ -1875,7 +2247,8 @@ struct DualDisplayStateMachine {
 
 	// Pin-aware HPD event filter for 3- and 4-port GPUs: ignores disconnect/short-pulse
 	// events on unrelated non-primary ports so an unused port bounce never tears down
-	// live Display 1 or cancels an in-flight probe on another pin.
+	// live secondary displays or cancels an in-flight probe on another pin, while
+	// allowing long-plug events on an additional free port to schedule multi-display bringup.
 	HpdAction on_hpd_event_for_pin(uint32_t hpd,
 	                               bool senseHigh,
 	                               uint64_t nowMs,
@@ -1886,6 +2259,15 @@ struct DualDisplayStateMachine {
 		if ((state == DualDisplayState::Active || state == DualDisplayState::DpmsOff) &&
 		    route_valid(activeRoute)) {
 			if (hpd != activeRoute.hpd) {
+				if (state == DualDisplayState::Active && senseHigh && !isShortPulse &&
+				    !reprobePending) {
+					lastHpdHigh = true;
+					lastEventMs = nowMs;
+					reprobePending = true;
+					reprobeHpd = (hpd < 4u) ? static_cast<uint8_t>(hpd) : 0xFFu;
+					reprobeEarliestMs = nowMs + static_cast<uint64_t>(debounceMs);
+					return HpdAction::ScheduleReprobe;
+				}
 				return HpdAction::None;
 			}
 		} else if (state == DualDisplayState::Probing) {

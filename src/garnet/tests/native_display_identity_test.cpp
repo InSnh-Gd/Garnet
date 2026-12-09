@@ -51,6 +51,15 @@ int main() {
     assert(!accepts(bad));
     bad = primary; bad.otg = 2;
     assert(!accepts(bad));
+    // Non-0 UEFI GOP primary OTG handoff (OTG1/2/3 with head == otg) is valid; OTG >= 4 is refused.
+    for (uint32_t otg = 1u; otg < 4u; ++otg) {
+        auto nonZero = primary;
+        nonZero.head = otg;
+        nonZero.otg = otg;
+        assert(accepts(nonZero));
+    }
+    bad = primary; bad.head = 4u; bad.otg = 4u;
+    assert(!accepts(bad));
     bad = primary; bad.displayIndex = 1;
     assert(!accepts(bad));
     bad = primary; bad.consolePhysBase++;

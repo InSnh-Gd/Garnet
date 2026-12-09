@@ -777,6 +777,11 @@ void AMDGarnetPrimaryFramebuffer::registerPeerWithDriver(GarnetDriver *driver) {
     if (!driver->snapshotDisplayState(&snap)) return;
 
     rdna4peer::PrimaryView pv = rdna4fbprimary::makePrimaryView(snap, getRegistryEntryID());
+    const uint32_t liveOtg = activeOtg();
+    if (liveOtg < 4u) {
+        pv.head = liveOtg;
+        pv.otg = liveOtg;
+    }
     const uint32_t st = driver->registerPrimaryFramebuffer(this, pv, &snap, nullptr);
     if (st == rdna4peer::kOk) {
         IOLockLock(fFbLock);
@@ -813,7 +818,6 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
     if (fPmRegistered && !fRegisteredPmChild && driver->s3OptInEnabled()) {
         fRegisteredPmChild = driver->registerFramebufferPowerChild(this);
     }
-    registerPeerWithDriver(driver);
 
     bool connected = false;
     bool edidChanged = false;
@@ -892,6 +896,9 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
         optimizeDet0AndUclkLocked(driver);
     }
     IOLockUnlock(fFbLock);
+
+    // Register primary peer AFTER live output discovery so PrimaryView carries the real OTG (0..3).
+    registerPeerWithDriver(driver);
 
     publishEdidProperty();
     publishTimingRangeProperty();
