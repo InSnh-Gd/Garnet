@@ -128,8 +128,9 @@ static void test_precheck() {
 
 static void test_step_fits_and_link_admits() {
 	using namespace garnetboot;
-	expect(kHoldCapMs == 15000u && kBootKcHoldCapMs == 105000u && kBootKcMatchBudgetMs == 50000u,
-	       "outer hold safety ceilings match AuxKC/BootKC policy");
+	expect(kHoldCapMs == 15000u && kBootKcHoldCapMs == 45000u && kBootKcHoldCapMs < 60000u &&
+	           kBootKcMatchBudgetMs == 20000u,
+	       "outer hold safety ceilings stay strictly below XNU 60s busy timeout");
 
 	expect(step_fits(0u, 0u), "0 + 0 fits");
 	expect(step_fits(0u, kHoldCapMs), "0 + cap fits");
@@ -315,18 +316,23 @@ static void test_probe_gate_and_headless_boot() {
 	expect(terminal_ready_state(display_boot_enabled(true, false)) == State::ReadyHeadless,
 	       "iGPU-primary + RDNA4-secondary lands in READY_HEADLESS");
 
-	// 4. BootKC vs AuxKC hold cap selection, re-arm budget, late accel binding, and secondary display bringup.
+	// 4. BootKC vs AuxKC hold cap selection, non-extending re-arm budget, backoff, late accel binding, and secondary display bringup.
 	expect_u("AuxKC hold cap remains 15000 ms", hold_cap_ms(false), kHoldCapMs);
-	expect_u("BootKC late-bind hold cap expands to 105000 ms", hold_cap_ms(true), kBootKcHoldCapMs);
-	expect(step_fits_cap(46000u, 45000u, kBootKcHoldCapMs), "46 s + 45 s accel latebind fits BootKC 105 s cap");
-	expect(!step_fits_cap(101000u, 5000u, kBootKcHoldCapMs), "101 s elapsed + 5 s step exceeds BootKC 105 s cap");
+	expect_u("BootKC late-bind hold cap stays 45000 ms (< XNU 60 s busy timeout)", hold_cap_ms(true), kBootKcHoldCapMs);
+	expect(step_fits_cap(20000u, 25000u, kBootKcHoldCapMs), "20 s + 25 s fits BootKC 45 s cap");
+	expect(!step_fits_cap(41000u, 5000u, kBootKcHoldCapMs), "41 s elapsed + 5 s step exceeds BootKC 45 s cap");
 
-	expect_u("rearm_match_timeout_ms keeps full remaining budget when above desired minimum",
-	         rearm_match_timeout_ms(20000u, kBootKcHoldCapMs, kBootKcMatchBudgetMs), 85000u);
-	expect_u("rearm_match_timeout_ms re-arms to desired match budget when latebind ran slow",
-	         rearm_match_timeout_ms(95000u, kBootKcHoldCapMs, kBootKcMatchBudgetMs), kBootKcMatchBudgetMs);
+	expect_u("rearm_match_timeout_ms returns remaining budget within cap",
+	         rearm_match_timeout_ms(20000u, kBootKcHoldCapMs, kBootKcMatchBudgetMs), 25000u);
+	expect_u("rearm_match_timeout_ms never extends total hold past capMs",
+	         rearm_match_timeout_ms(40000u, kBootKcHoldCapMs, kBootKcMatchBudgetMs), 5000u);
 	expect_u("rearm_match_timeout_ms returns 0 when outer cap already exhausted",
 	         rearm_match_timeout_ms(kBootKcHoldCapMs, kBootKcHoldCapMs, kBootKcMatchBudgetMs), 0u);
+	expect_u("rematch_backoff_ms attempt 0", rematch_backoff_ms(0u), 500u);
+	expect_u("rematch_backoff_ms attempt 1", rematch_backoff_ms(1u), 1000u);
+	expect_u("rematch_backoff_ms attempt 2", rematch_backoff_ms(2u), 2000u);
+	expect_u("rematch_backoff_ms attempt 3+", rematch_backoff_ms(3u), 4000u);
+	expect_u("rematch_backoff_ms attempt 10 saturates at 4000", rematch_backoff_ms(10u), 4000u);
 
 	expect(link_admits_late(State::Linking, true, false, false, false),
 	       "normal Linking + holdHeld admits accel link");

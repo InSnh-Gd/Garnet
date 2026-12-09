@@ -12,6 +12,7 @@
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <pexpert/pexpert.h>
 
+#include "GarnetBootSequencer.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
 #include "amd/amdgpu_log.h"
 #include "amd/garnet_fan_control.hpp"
@@ -173,6 +174,10 @@ void GarnetDriver::quiesceForEarlyShutdown() {
         }
         return;
     }
+
+    // Release any in-flight BootSequencer adjustBusy(+1) immediately so early
+    // shutdown/reboot can never stall IOKitWaitQuiet or generate a shutdownStall.
+    garnet_boot_cancel(this);
 
     // Inhibit and wake Runtime PM FIRST, then stop its poll timer permanently so
     // runpm_timer_dispatch can never enter D3hot or arm BacoAudioD3PME/ArmD3 during S5.

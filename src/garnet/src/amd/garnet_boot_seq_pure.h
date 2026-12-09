@@ -108,27 +108,35 @@ constexpr Reason precheck(const Pre &p) {
 
 // Outer safety ceiling on GarnetDriver::adjustBusy(+1) so a missing external
 // dependency can never stall macOS boot indefinitely. Individual stages wait
-// event-driven (IOKit matching notifications / condition wakeups) with no
-// artificial per-stage hardcoded timeouts.
-// BootKC late-bind budgets up to 45 s for SysKC primary-FB late-bind plus 45 s
-// for GarnetAccel late-bind plus 15 s match/AGDC headroom.
+// event-driven (IOKit matching notifications / condition wakeups) with bounded
+// dead-letter rematch nudges. BootKC MUST stay strictly under XNU's 60 s
+// IOKitWaitQuiet busy-timeout and the 60 s desktop recovery watchdog; late
+// GarnetAccel arrival still promotes via link_admits_late() after release.
 constexpr uint32_t kHoldCapMs            = 15000u;
-constexpr uint32_t kBootKcHoldCapMs      = 105000u;
-constexpr uint32_t kBootKcMatchBudgetMs  = 50000u;
+constexpr uint32_t kBootKcHoldCapMs      = 45000u;
+constexpr uint32_t kBootKcMatchBudgetMs  = 20000u;
 
 constexpr uint32_t hold_cap_ms(bool bootKcLateBind) {
     return bootKcLateBind ? kBootKcHoldCapMs : kHoldCapMs;
 }
 
-// Compute the remaining hold-cap budget when transitioning into matching after
-// primary FB / SysKC late-bind settles, preserving at least desiredMinMs up to capMs.
+// Compute the remaining hold-cap budget without ever extending total
+// adjustBusy(+1) duration past capMs (keeping BootKC strictly < 60 s).
 constexpr uint32_t rearm_match_timeout_ms(uint64_t elapsedMs,
                                           uint32_t capMs,
                                           uint32_t desiredMinMs) {
+    (void)desiredMinMs;
     if (elapsedMs >= static_cast<uint64_t>(capMs)) return 0u;
-    const uint32_t rem = static_cast<uint32_t>(static_cast<uint64_t>(capMs) - elapsedMs);
-    if (rem >= desiredMinMs) return rem;
-    return (desiredMinMs <= capMs) ? desiredMinMs : capMs;
+    return static_cast<uint32_t>(static_cast<uint64_t>(capMs) - elapsedMs);
+}
+
+// Exponential backoff (500 -> 1000 -> 2000 -> 4000 ms) for dead-letter
+// IOPCIDevice rematch nudges when an async matching event is coalesced/dropped.
+constexpr uint32_t rematch_backoff_ms(uint32_t attempt) {
+    if (attempt == 0u) return 500u;
+    if (attempt == 1u) return 1000u;
+    if (attempt == 2u) return 2000u;
+    return 4000u;
 }
 
 constexpr bool link_admits(State s, bool holdHeld) {
