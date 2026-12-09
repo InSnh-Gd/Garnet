@@ -1,8 +1,8 @@
 SCHEMA=garnet-deps-lock-v1
 MESA_REPO=https://github.com/InSnh-Gd/mesa.git
 MESA_BRANCH=garnet-radv-darwin-v27-hardened
-MESA_UPSTREAM_BASE=f5cb8ee032adabef599ae892ec4e42d796b84da9
-MESA_COMMIT=6d5e023d15fe598dcaa29a0b40875690f18bb64a
+MESA_UPSTREAM_BASE=f47b7a31bf99b07d1cc64ec60afa62f8a939f951
+MESA_COMMIT=419565c8e65cd2640de8dbd76e39bdf0f9aaca2c
 M2V_REPO=https://github.com/InSnh-Gd/metal2vulkan.git
 M2V_BRANCH=garnet-v02
 M2V_UPSTREAM_BASE=43c46ac8a24adf1a6e872b8a52c706ec9614fad0
