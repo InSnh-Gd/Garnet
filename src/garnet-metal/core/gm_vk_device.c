@@ -847,10 +847,11 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                            !gm_vk_env_eq(&d->plat, "GARNET_NO_ASYNC_COMPUTE", "1") &&
                            access(GARNET_NO_ASYNC_COMPUTE_FILE, F_OK) != 0);
     d->compute_qfi = d->async_compute_on ? comp_qfi : gfx_qfi;
-    /* Dedicated SDMA transfer queue is opt-in: RADV creates an extra queue family and
-     * nothing submits async transfer work unless explicitly enabled via GARNET_ASYNC_SDMA=1. */
+    /* Dedicated SDMA transfer queue is default-ON for non-WindowServer clients when RADV
+     * exposes a transfer-only family (kernel RDNA4N_CAP_ASYNC_SDMA); kill-switches:
+     * GARNET_ASYNC_SDMA=0 or GARNET_NO_ASYNC_SDMA=1. */
     d->async_transfer_on = (!is_ws && xfer_qfi != UINT32_MAX &&
-                            gm_vk_env_eq(&d->plat, "GARNET_ASYNC_SDMA", "1") &&
+                            !gm_vk_env_eq(&d->plat, "GARNET_ASYNC_SDMA", "0") &&
                             !gm_vk_env_eq(&d->plat, "GARNET_NO_ASYNC_SDMA", "1"));
     d->transfer_qfi = d->async_transfer_on ? xfer_qfi : gfx_qfi;
 
@@ -1091,9 +1092,10 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                             (access("/private/tmp/garnet-nogpl", F_OK) == 0);
     const bool dr_killed  = gm_vk_env_eq(&d->plat, "GARNET_DYNAMIC_RENDERING", "0");
     const bool dr_want    = !is_ws && !dr_killed;
-    const bool uil_optin  = gm_vk_env_eq(&d->plat, "GARNET_UNIFIED_LAYOUT", "1") &&
-                            !gm_vk_env_eq(&d->plat, "GARNET_NO_UNIFIED_LAYOUT", "1");
-    /* Non-WindowServer clients enable dynamic rendering, HIC (on Full-BAR),
+    const bool uil_killed = gm_vk_env_eq(&d->plat, "GARNET_UNIFIED_LAYOUT", "0") ||
+                            gm_vk_env_eq(&d->plat, "GARNET_NO_UNIFIED_LAYOUT", "1");
+    const bool uil_want   = !is_ws && !uil_killed;
+    /* Non-WindowServer clients enable dynamic rendering, unified image layouts, HIC (on Full-BAR),
      * descriptor buffers, shader objects, and full EDS3 by default; WindowServer
      * stays isolated on legacy paths, and explicit =0 / GARNET_NO_* kill-switches
      * remain available. */
@@ -1150,7 +1152,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME, ext_hic,
                hic_want && hic_avail.hostImageCopy != VK_FALSE);
     GM_TRY_EXT(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME, ext_uil,
-               uil_optin &&
+               uil_want &&
                uil_avail.unifiedImageLayouts != VK_FALSE);
     GM_TRY_EXT(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME, ext_dr_lr,
                dr_want && vk13_avail.dynamicRendering != VK_FALSE &&

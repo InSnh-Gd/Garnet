@@ -10,12 +10,6 @@ static bool gm_mgr_env_zero(const gm_vk_device_t *vkd, const char *key) {
     return v && strcmp(v, "0") == 0;
 }
 
-static bool gm_mgr_env_one(const gm_vk_device_t *vkd, const char *key) {
-    const char *v = (vkd && vkd->plat.getenv_fn)
-        ? vkd->plat.getenv_fn(vkd->plat.ctx, key) : getenv(key);
-    return v && strcmp(v, "1") == 0;
-}
-
 static VkBufferUsageFlags gm_full_managed_usage(const gm_vk_device_t *vkd) {
     VkBufferUsageFlags u =
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -97,9 +91,9 @@ void gm_managed_mgr_init(gm_managed_mgr_t *mgr,
     }
 
     mgr->dualcopy_enabled = !gm_mgr_env_zero(vkd, "GARNET_MANAGED_DUALCOPY");
-    /* Eager dual-copy VRAM allocation is default ON for >= 64 KiB Managed buffers;
-     * adaptive lazy promotion is opt-in via GARNET_MANAGED_ADAPTIVE=1. */
-    mgr->adaptive_enabled = gm_mgr_env_one(vkd, "GARNET_MANAGED_ADAPTIVE");
+    /* Adaptive lazy VRAM promotion is default-ON for non-WindowServer clients;
+     * WindowServer stays off, and GARNET_MANAGED_ADAPTIVE=0 forces eager dual-copy. */
+    mgr->adaptive_enabled = vkd && !vkd->is_ws && !gm_mgr_env_zero(vkd, "GARNET_MANAGED_ADAPTIVE");
 
     int vram_only = -1, vram_vis = -1, gtt = -1;
     if (vkd) {

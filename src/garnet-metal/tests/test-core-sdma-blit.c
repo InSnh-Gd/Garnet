@@ -71,29 +71,36 @@ static void test_transfer_queue_discovery_and_killswitch(void) {
     mock_vk_fill_dispatch(&vk);
     mock_vk_fill_platform(&mv, &plat);
 
-    /* Dedicated SDMA transfer queue is opt-in (GARNET_ASYNC_SDMA=1) to avoid creating
-     * an unused 3rd queue family in RADV on workloads that don't submit async SDMA. */
+    /* Dedicated SDMA transfer queue is default-ON for non-WS processes when RADV exposes
+     * a transfer-only queue family. */
     gm_vk_device_t dev;
-    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
-    assert(!dev.async_transfer_on);
-    assert(dev.transfer_qfi == dev.gfx_qfi);
-    gm_vk_device_close(&dev);
-
-    /* GARNET_ASYNC_SDMA=1 enables dedicated transfer queue for non-WS processes. */
-    mock_vk_set_env(&mv, "GARNET_ASYNC_SDMA", "1");
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
     assert(dev.async_transfer_on);
     assert(dev.transfer_qfi != dev.gfx_qfi);
     assert(dev.transfer_q != VK_NULL_HANDLE && dev.transfer_q != dev.gfx_q);
     gm_vk_device_close(&dev);
 
-    /* WindowServer keeps async transfer OFF even if GARNET_ASYNC_SDMA=1. */
+    /* WindowServer keeps async transfer OFF by default and even if GARNET_ASYNC_SDMA=1. */
     assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);
     assert(!dev.async_transfer_on);
     assert(dev.transfer_qfi == dev.gfx_qfi);
     gm_vk_device_close(&dev);
 
-    /* GARNET_NO_ASYNC_SDMA=1 overrides GARNET_ASYNC_SDMA=1 cleanly. */
+    mock_vk_set_env(&mv, "GARNET_ASYNC_SDMA", "1");
+    assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);
+    assert(!dev.async_transfer_on);
+    assert(dev.transfer_qfi == dev.gfx_qfi);
+    gm_vk_device_close(&dev);
+
+    /* GARNET_ASYNC_SDMA=0 kill-switch disables dedicated transfer queue for non-WS processes. */
+    mock_vk_set_env(&mv, "GARNET_ASYNC_SDMA", "0");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.async_transfer_on);
+    assert(dev.transfer_qfi == dev.gfx_qfi);
+    gm_vk_device_close(&dev);
+
+    /* GARNET_NO_ASYNC_SDMA=1 overrides default-ON and GARNET_ASYNC_SDMA=1 cleanly. */
+    mock_vk_set_env(&mv, "GARNET_ASYNC_SDMA", "1");
     mock_vk_set_env(&mv, "GARNET_NO_ASYNC_SDMA", "1");
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
     assert(!dev.async_transfer_on);

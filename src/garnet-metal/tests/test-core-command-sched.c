@@ -404,6 +404,7 @@ static void test_linear_init_preamble_and_compute_queue_stage_mask(void) {
     /* Compute-queue managed upload barrier MUST NOT emit graphics stages even if work mask has graphics bits. */
     gm_managed_buf_t b;
     assert(gm_managed_buf_create(&mmgr, 128ull << 10, false, NULL, &b) == VK_SUCCESS);
+    assert(gm_managed_promote_vram(&mmgr, &b, mv.mock_clock_ns) == VK_SUCCESS);
     assert(b.managed_dual);
     assert(gm_managed_did_modify_range(&mmgr, &b, 0ull, 4096ull));
 

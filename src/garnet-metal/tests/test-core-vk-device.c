@@ -49,9 +49,11 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     assert(dev.feats.shader_bfloat16 && dev.feats.shader_bfloat16_dot_product);
     assert(mv.last_cm_maint1_enabled == 1u && mv.last_bf16_dot_enabled == 1u);
     assert(dev.async_compute_on && dev.compute_qfi != dev.gfx_qfi);
+    assert(dev.async_transfer_on && dev.transfer_qfi != dev.gfx_qfi);
     assert(dev.bar.full_bar && dev.bar.vram_surf_cap == (2048ull << 20));
-    /* Default-ON non-WS paths: HIC (Full-BAR), DescBuf, ShaderObj, full EDS3 + VUID-086xx procs. */
+    /* Default-ON non-WS paths: UIL, HIC (Full-BAR), DescBuf, ShaderObj, full EDS3 + VUID-086xx procs. */
     assert(!dev.is_ws);
+    assert(dev.feats.unified_image_layouts);
     assert(dev.feats.host_image_copy);
     assert(dev.feats.descriptor_buffer);
     assert(dev.feats.shader_object);
@@ -70,17 +72,21 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     mock_vk_set_env(&mv, "GARNET_HIC", "1");
     mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
     mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "1");
+    mock_vk_set_env(&mv, "GARNET_UNIFIED_LAYOUT", "1");
+    mock_vk_set_env(&mv, "GARNET_ASYNC_SDMA", "1");
     g_last_service_class = NULL;
     g_service_class_calls = 0u;
     gm_vk_device_t ws;
     assert(gm_vk_device_open(&ws, &vk, &plat, true) == VK_SUCCESS);
     assert(ws.is_ws);
+    assert(!ws.async_transfer_on);
     assert(g_service_class_calls == 0u && g_last_service_class == NULL);
     assert(ws.vulkan14_paths == 0u);
     assert(!ws.feats.cooperative_matrix && !ws.feats.cooperative_matrix_maintenance1 && !ws.feats.garnet_swmmac);
     assert(!ws.feats.shader_bfloat16 && !ws.feats.shader_bfloat16_dot_product);
     assert(mv.last_cm_maint1_enabled == 0u && mv.last_bf16_dot_enabled == 0u);
     assert(!ws.feats.mesh_shader && !ws.feats.accel_struct);
+    assert(!ws.feats.unified_image_layouts);
     assert(!ws.feats.host_image_copy);
     assert(!ws.feats.descriptor_buffer);
     assert(!ws.feats.shader_object);

@@ -78,9 +78,7 @@ GARNET_INTERNAL_EXTERN id _Nullable rdna4_mtl4_archive_new(id device, NSURL * _N
                                                            NSError * _Nullable * _Nullable error) API_AVAILABLE(macos(26.0));
 #endif
 
-#ifdef GARNET_BUILTIN_FSR3
 GARNET_INTERNAL_EXTERN void garnet_metalfx_install(void);
-#endif
 
 typedef struct {
     unsigned int major;
@@ -516,11 +514,9 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
     rdna4_add_protocols(self, n, 2u, "GarnetDevice");
 }
 
-#ifdef GARNET_BUILTIN_FSR3
 + (void)initialize {
     if (self == GarnetDevice.class) garnet_metalfx_install();
 }
-#endif
 
 + (instancetype)sharedGarnetDevice {
     static GarnetDevice *g_dev = nil;

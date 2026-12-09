@@ -711,11 +711,12 @@ static VKAPI_ATTR void VKAPI_CALL mock_reentrant_destroy_buffer(
 }
 
 static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
-    /* 1. Default eager VRAM allocation (>= 64 KiB) with init_bytes queues initial upload,
-     *    and write-then-sync does NOT permanently demote compute buffers to GTT. */
+    /* 1. GARNET_MANAGED_ADAPTIVE=0 eager VRAM allocation (>= 64 KiB) with init_bytes queues
+     *    initial upload, and write-then-sync does NOT permanently demote compute buffers to GTT. */
     {
         mock_vk_state_t mv;
         mock_vk_init(&mv);
+        mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "0");
         mock_vk_bind_current(&mv);
         gm_vk_dispatch_t vk;
         gm_platform_ops_t plat;
@@ -800,11 +801,10 @@ static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
         mock_vk_destroy(&mv);
     }
 
-    /* 2. In opt-in adaptive mode, gm_managed_pin_bda promotes even init_bytes/host_modified buffers. */
+    /* 2. In default-ON non-WS adaptive mode, gm_managed_pin_bda promotes even init_bytes/host_modified buffers. */
     {
         mock_vk_state_t mv;
         mock_vk_init(&mv);
-        mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
         gm_vk_dispatch_t vk;
         gm_platform_ops_t plat;
         mock_vk_fill_dispatch(&vk);
@@ -837,6 +837,7 @@ static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
     {
         mock_vk_state_t mv;
         mock_vk_init(&mv);
+        mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "0");
         gm_vk_dispatch_t vk;
         gm_platform_ops_t plat;
         mock_vk_fill_dispatch(&vk);
@@ -848,6 +849,7 @@ static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
         gm_memory_pool_init(&pool, &dev, 64ull << 20);
         gm_managed_mgr_t mgr;
         gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+        assert(!mgr.adaptive_enabled);
 
         gm_managed_buf_t b1, b2;
         assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b1) == VK_SUCCESS);
@@ -1394,8 +1396,70 @@ static void test_v026_managed_6site_bda_stage_narrowing_and_vram_oom(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_managed_adaptive_defaults_ws_and_killswitch(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* Non-WS unset env: adaptive lazy promotion is default-ON. */
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+    gm_managed_mgr_t mgr;
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    assert(mgr.dualcopy_enabled && mgr.adaptive_enabled);
+    gm_managed_buf_t b;
+    assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b) == VK_SUCCESS);
+    assert(!b.managed_dual);
+    gm_managed_buf_destroy(&mgr, &b, 0ull);
+    gm_managed_mgr_destroy(&mgr);
+
+    /* Non-WS GARNET_MANAGED_ADAPTIVE=0 kill-switch disables adaptive and restores eager dual-copy. */
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "0");
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    assert(mgr.dualcopy_enabled && !mgr.adaptive_enabled);
+    assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b) == VK_SUCCESS);
+    assert(b.managed_dual);
+    gm_managed_buf_destroy(&mgr, &b, 0ull);
+    gm_managed_mgr_destroy(&mgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+
+    /* WindowServer stays strictly OFF with unset env and even if GARNET_MANAGED_ADAPTIVE=1. */
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "");
+    gm_vk_device_t wsdev;
+    assert(gm_vk_device_open(&wsdev, &vk, &plat, true) == VK_SUCCESS);
+    gm_memory_pool_t wspool;
+    gm_memory_pool_init(&wspool, &wsdev, 64ull << 20);
+    gm_managed_mgr_t wsmgr;
+    gm_managed_mgr_init(&wsmgr, &wsdev, &wspool, 8ull << 30);
+    assert(!wsmgr.adaptive_enabled);
+    gm_managed_mgr_destroy(&wsmgr);
+
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
+    gm_managed_mgr_init(&wsmgr, &wsdev, &wspool, 8ull << 30);
+    assert(!wsmgr.adaptive_enabled);
+    gm_managed_mgr_destroy(&wsmgr);
+
+    /* NULL device fails closed to adaptive_enabled == false. */
+    gm_managed_mgr_t nullmgr;
+    gm_managed_mgr_init(&nullmgr, NULL, NULL, 8ull << 30);
+    assert(!nullmgr.adaptive_enabled);
+    gm_managed_mgr_destroy(&nullmgr);
+
+    gm_memory_pool_destroy(&wspool);
+    gm_vk_device_close(&wsdev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
+    test_managed_adaptive_defaults_ws_and_killswitch();
     test_managed_adaptive_promotion_bda_and_hysteresis();
     test_managed_background_clean_only_sweep();
     test_managed_killswitches();

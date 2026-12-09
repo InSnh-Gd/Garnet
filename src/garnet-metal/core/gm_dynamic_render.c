@@ -8,14 +8,14 @@
 
 static pthread_once_t g_dr_env_once = PTHREAD_ONCE_INIT;
 static bool           g_dr_disabled_cached = false;
-static bool           g_dr_unified_en_cached = false;
+static bool           g_dr_unified_disabled_cached = false;
 static bool           g_dr_unified_no_cached = false;
 
 static void gm_dr_init_env_once(void) {
     const char *v = getenv("GARNET_DYNAMIC_RENDERING");
     g_dr_disabled_cached = (v && strcmp(v, "0") == 0);
     v = getenv("GARNET_UNIFIED_LAYOUT");
-    g_dr_unified_en_cached = (v && strcmp(v, "1") == 0);
+    g_dr_unified_disabled_cached = (v && strcmp(v, "0") == 0);
     v = getenv("GARNET_NO_UNIFIED_LAYOUT");
     g_dr_unified_no_cached = (v && strcmp(v, "1") == 0);
 }
@@ -27,6 +27,7 @@ static bool gm_dr_env_disabled(const gm_vk_device_t *vkd, const char *key) {
     }
     pthread_once(&g_dr_env_once, gm_dr_init_env_once);
     if (strcmp(key, "GARNET_DYNAMIC_RENDERING") == 0) return g_dr_disabled_cached;
+    if (strcmp(key, "GARNET_UNIFIED_LAYOUT") == 0) return g_dr_unified_disabled_cached;
     const char *v = getenv(key);
     return v && strcmp(v, "0") == 0;
 }
@@ -37,7 +38,6 @@ static bool gm_dr_env_eq1(const gm_vk_device_t *vkd, const char *key) {
         return v && strcmp(v, "1") == 0;
     }
     pthread_once(&g_dr_env_once, gm_dr_init_env_once);
-    if (strcmp(key, "GARNET_UNIFIED_LAYOUT") == 0) return g_dr_unified_en_cached;
     if (strcmp(key, "GARNET_NO_UNIFIED_LAYOUT") == 0) return g_dr_unified_no_cached;
     const char *v = getenv(key);
     return v && strcmp(v, "1") == 0;
@@ -53,8 +53,9 @@ bool gm_dr_is_enabled(const gm_vk_device_t *vkd) {
 
 bool gm_dr_unified_layouts_enabled(const gm_vk_device_t *vkd) {
     if (!vkd || !vkd->ok) return false;
+    if (vkd->is_ws) return false;
     if (!vkd->feats.unified_image_layouts) return false;
-    if (!gm_dr_env_eq1(vkd, "GARNET_UNIFIED_LAYOUT") ||
+    if (gm_dr_env_disabled(vkd, "GARNET_UNIFIED_LAYOUT") ||
         gm_dr_env_eq1(vkd, "GARNET_NO_UNIFIED_LAYOUT")) return false;
     return true;
 }

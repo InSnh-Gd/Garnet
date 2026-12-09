@@ -392,23 +392,57 @@ static void test_default_on_non_ws_and_ws_isolation(void) {
     mock_vk_fill_dispatch(&vk);
     mock_vk_fill_platform(&mv, &plat);
 
-    /* Unset env, non-WindowServer: dynamic rendering (+ local read) enabled by default. */
+    /* Unset env, non-WindowServer: dynamic rendering (+ local read) and unified image layouts
+     * are enabled by default. */
     gm_vk_device_t dev;
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
     assert(dev.feats.dynamic_rendering);
     assert(dev.feats.dynamic_rendering_local_read);
+    assert(dev.feats.unified_image_layouts);
     assert(gm_dr_is_enabled(&dev));
     assert(gm_dr_local_read_enabled(&dev));
+    assert(gm_dr_unified_layouts_enabled(&dev));
+    /* Runtime kill-switches must also disable gm_dr_unified_layouts_enabled() directly. */
+    mock_vk_set_env(&mv, "GARNET_UNIFIED_LAYOUT", "0");
+    assert(!gm_dr_unified_layouts_enabled(&dev));
+    mock_vk_set_env(&mv, "GARNET_UNIFIED_LAYOUT", "1");
+    assert(gm_dr_unified_layouts_enabled(&dev));
+    mock_vk_set_env(&mv, "GARNET_NO_UNIFIED_LAYOUT", "1");
+    assert(!gm_dr_unified_layouts_enabled(&dev));
     gm_vk_device_close(&dev);
 
-    /* WindowServer MUST remain isolated even if GARNET_DYNAMIC_RENDERING=1 is forced. */
+    /* Explicit GARNET_UNIFIED_LAYOUT=0 kill-switch disables UIL at device open. */
+    mock_vk_set_env(&mv, "GARNET_NO_UNIFIED_LAYOUT", "");
+    mock_vk_set_env(&mv, "GARNET_UNIFIED_LAYOUT", "0");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.feats.unified_image_layouts);
+    assert(!gm_dr_unified_layouts_enabled(&dev));
+    gm_vk_device_close(&dev);
+
+    /* Explicit GARNET_NO_UNIFIED_LAYOUT=1 kill-switch overrides GARNET_UNIFIED_LAYOUT=1. */
+    mock_vk_set_env(&mv, "GARNET_UNIFIED_LAYOUT", "1");
+    mock_vk_set_env(&mv, "GARNET_NO_UNIFIED_LAYOUT", "1");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.feats.unified_image_layouts);
+    assert(!gm_dr_unified_layouts_enabled(&dev));
+    gm_vk_device_close(&dev);
+
+    /* WindowServer MUST remain isolated even if GARNET_DYNAMIC_RENDERING=1 and
+     * GARNET_UNIFIED_LAYOUT=1 are forced. */
+    mock_vk_set_env(&mv, "GARNET_NO_UNIFIED_LAYOUT", "");
     mock_vk_set_env(&mv, "GARNET_DYNAMIC_RENDERING", "1");
+    mock_vk_set_env(&mv, "GARNET_UNIFIED_LAYOUT", "1");
     gm_vk_device_t wsdev;
     assert(gm_vk_device_open(&wsdev, &vk, &plat, true) == VK_SUCCESS);
     assert(!wsdev.feats.dynamic_rendering);
     assert(!wsdev.feats.dynamic_rendering_local_read);
+    assert(!wsdev.feats.unified_image_layouts);
     assert(!gm_dr_is_enabled(&wsdev));
     assert(!gm_dr_local_read_enabled(&wsdev));
+    assert(!gm_dr_unified_layouts_enabled(&wsdev));
+    /* Even if unified_image_layouts bit were forced true on a WS device, is_ws guard refuses it. */
+    wsdev.feats.unified_image_layouts = true;
+    assert(!gm_dr_unified_layouts_enabled(&wsdev));
     gm_vk_device_close(&wsdev);
 
     assert(mock_vk_assert_no_leaks(&mv));

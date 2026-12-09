@@ -227,9 +227,8 @@ static void test_modern_radv_and_serial_retirement(void) {
 }
 
 static void test_kill_switches_disable_modern_paths(void) {
-    /* Default env (unset) on non-WS: unified layout stays opt-in OFF, while dynamic
-     * rendering (+ local read), shader-object (+ EDS3), desc-buffer, and HIC are
-     * enabled by default! */
+    /* Default env (unset) on non-WS: dynamic rendering (+ local read), unified image layouts,
+     * shader-object (+ EDS3), desc-buffer, and HIC are enabled by default. */
     {
         mock_vk_state_t dmock;
         mock_vk_init(&dmock);
@@ -241,7 +240,7 @@ static void test_kill_switches_disable_modern_paths(void) {
         assert(gm_vk_device_open(&ddev, &dvk, &dplat, false) == VK_SUCCESS);
         assert(gm_dr_is_enabled(&ddev));
         assert(gm_dr_local_read_enabled(&ddev));
-        assert(!gm_dr_unified_layouts_enabled(&ddev));
+        assert(gm_dr_unified_layouts_enabled(&ddev));
         assert(gm_so_is_enabled(&ddev));
         assert(gm_eds3_is_enabled(&ddev));
         assert(gm_db_is_enabled(&ddev));
@@ -261,6 +260,7 @@ static void test_kill_switches_disable_modern_paths(void) {
         gm_vk_device_t wsdev;
         assert(gm_vk_device_open(&wsdev, &dvk, &dplat, true) == VK_SUCCESS);
         assert(!gm_dr_is_enabled(&wsdev));
+        assert(!gm_dr_unified_layouts_enabled(&wsdev));
         assert(!gm_so_is_enabled(&wsdev));
         assert(!gm_eds3_is_enabled(&wsdev));
         assert(!gm_db_is_enabled(&wsdev));
@@ -278,6 +278,7 @@ static void test_kill_switches_disable_modern_paths(void) {
     mock_vk_state_t mock;
     mock_vk_init(&mock);
     mock_vk_set_env(&mock, "GARNET_DYNAMIC_RENDERING", "0");
+    mock_vk_set_env(&mock, "GARNET_UNIFIED_LAYOUT", "0");
     mock_vk_set_env(&mock, "GARNET_SHADER_OBJECT", "0");
     mock_vk_set_env(&mock, "GARNET_DESC_BUFFER", "0");
 
@@ -290,6 +291,7 @@ static void test_kill_switches_disable_modern_paths(void) {
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
     assert(!gm_dr_is_enabled(&dev));
     assert(!gm_dr_local_read_enabled(&dev));
+    assert(!gm_dr_unified_layouts_enabled(&dev));
     assert(!gm_so_is_enabled(&dev));
     assert(!gm_eds3_is_enabled(&dev));
     assert(!gm_db_is_enabled(&dev));
