@@ -5741,6 +5741,7 @@ struct GarnetCoreTestsRunner {
             encoding: .utf8
         )
         mock.calls.removeAll()
+        mock.kmutilLoaded = "org.garnet.driver\norg.garnet.hdau\norg.garnet.accel\norg.garnet.pcibarcompat\norg.garnet.smc"
 
         let statusCheck = DiagnosticsManager.collectStatus(env: rootEnv)
         check("DiagnosticsManager.collectStatus reports GarnetHDAU, Garnet,HDAUState, and SMCGarnetGPU",
