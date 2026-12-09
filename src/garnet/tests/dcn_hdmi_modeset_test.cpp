@@ -91,6 +91,7 @@ struct FakeHdmiHw {
 	bool strictColdStartHw { false };
 	bool failRaiseClocks { false };
 	bool failOtgEnable { false };
+	uint32_t failDmubOnCall { 0u }; // 1-based call index to fail, 0 = never
 	uint32_t raiseClockCalls { 0u };
 	uint32_t lastDispClkKhz { 0u };
 	uint32_t lastDppClkKhz { 0u };
@@ -292,6 +293,9 @@ struct FakeHdmiHw {
 		std::array<uint32_t, 16> copy {};
 		for (size_t i = 0u; i < 16u; ++i) copy[i] = dw[i];
 		s->dmubCmds.push_back(copy);
+		if (s->failDmubOnCall != 0u && s->dmubCmds.size() == s->failDmubOnCall) {
+			return false;
+		}
 		return true;
 	}
 
@@ -923,9 +927,28 @@ void test_cold_start_secondary_hdmi_and_rollback() {
 		hw.failRaiseClocks = true;
 		const auto res = switch_hdmi_mode(hw.iface(), secRoute, t4k60, plan, coldPrior, avi,
 		                                  nullptr, /*verifyFrames=*/true, /*coldStart=*/true);
-		expect(res.status == HdmiSwitchStatus::ClockDmubFailed && !res.rolledBack &&
+		expect(res.status == HdmiSwitchStatus::ClockDmubFailed &&
+		       res.failSubstage == HdmiFailSubstage::RaiseClocks &&
+		       !res.rolledBack &&
 		       hw.writeCount == 0u && hw.dmubHeaders.empty(),
-		       "cold-start raiseClocks failure fails closed before touching MMIO or DMUB");
+		       "cold-start raiseClocks failure fails closed with RaiseClocks substage before MMIO/DMUB");
+	}
+
+	// 4. Cold-start TMDS DMUB failure reports exact substage and rolls back cleanly.
+	{
+		FakeHdmiHw hw {};
+		seedPrimaryAndColdSecondary(hw);
+		hw.failDmubOnCall = 2u; // fail encoder_control after set_pixel_clock
+		const auto res = switch_hdmi_mode(hw.iface(), secRoute, t4k60, plan, coldPrior, avi,
+		                                  nullptr, /*verifyFrames=*/true, /*coldStart=*/true);
+		expect(res.status == HdmiSwitchStatus::ClockDmubFailed &&
+		       res.failSubstage == HdmiFailSubstage::TmdsEncDmub &&
+		       res.rolledBack && res.activeTransport == HdmiTransport::None,
+		       "cold-start TMDS DMUB failure reports TmdsEncDmub substage and rolls back");
+		expect((hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeEnCntl + be] & 1u) == 0u &&
+		       (hw.regs[seg1 + rdna4modeset::kSeg1SymClkAClkEn + secRoute.link] & 1u) == 0u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control] == 0x00010201u,
+		       "cold-start TMDS DMUB rollback cleans DIG BE/SYMCLK and preserves primary OTG0");
 	}
 }
 

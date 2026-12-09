@@ -599,15 +599,10 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		return rdna4hdmiauto::Reason::Busy;
 	}
 
-	// 1. Program multi-head CRB/DET budget from dcn_multihead.cpp.
-	const rdna4det::Status crbSt = applyMultiHeadCrbPlan(owner, mhPlan);
-	if (crbSt != rdna4det::kOk) {
-		RDNA4LOG("dual-display: applyMultiHeadCrbPlan failed (status=%u)", static_cast<unsigned>(crbSt));
-		return rdna4hdmiauto::Reason::CrbBudgetInsufficient;
-	}
-
+	// 1. Train/enable the secondary link BEFORE mutating multi-head CRB/DET so a cold-start
+	//    link failure never leaves secondary DET dirty or triggers collateral primary fallback.
 	if (route.isDp) {
-		// 2a. Secondary DisplayPort cold-start bringup on allocated OTG/DIG/PHY.
+		// 1a. Secondary DisplayPort cold-start bringup on allocated OTG/DIG/PHY.
 		rdna4hdmiauto::SecondaryRoute resolved = route;
 		resolved.otg = static_cast<uint8_t>(secPipe->otg);
 		resolved.dig = static_cast<uint8_t>(secPipe->dig);
@@ -633,7 +628,6 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		lease.release();
 		if (!dpOk) {
 			disable_secondary_otg_hw(owner, secPipe->otg, primaryOtg);
-			rollback_secondary_det_hw(owner, secPipe->hubp);
 			RDNA4LOG("dual-display: DP secondary link bringup failed stage=%s OTG%u DIG%u AUX%u dpref=%uHz "
 			         "pg=%#x dtb=%#x optcClk=%#x otgClk=%#x otgCtrl=%#x beCntl=%#x fifo=%#x vid=%#x dpcd=%u(%#02x/%#02x/%#02x)",
 			         rdna4hdmiauto::sec_dp_fail_stage_name(diag.stage),
@@ -649,11 +643,10 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		         trainedRate, mode.dpLanes, resolved.otg, resolved.dig, resolved.auxLine,
 		         mode.timing.width, mode.timing.height, mode.pixelClockKhz, dprefClkHz);
 	} else {
-		// 2b. Secondary HDMI bringup enforcing single-FRL-encoder silicon limit.
+		// 1b. Secondary HDMI bringup enforcing single-FRL-encoder silicon limit.
 		const rdna4hdmi::HdmiModePlan hdmiPlan = rdna4hdmi::plan_hdmi_mode(
 		    mode.timing, mode.caps, scdc, mode.bpc, /*hdr10=*/false, allowFrl, /*dscBppX16=*/0u);
 		if (hdmiPlan.status != rdna4hdmi::HdmiPlanStatus::Ok) {
-			rollback_secondary_det_hw(owner, secPipe->hubp);
 			RDNA4LOG("dual-display: plan_hdmi_mode rejected %ux%u@%ukHz (status=%u allowFrl=%u)",
 			         mode.timing.width, mode.timing.height, mode.pixelClockKhz,
 			         static_cast<unsigned>(hdmiPlan.status), allowFrl ? 1u : 0u);
@@ -687,8 +680,11 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		const rdna4hdmi::HdmiSwitchResult sw =
 		    switchHdmiRefreshRate(owner, hRoute, mode.timing, hdmiPlan, prior, avi, nullptr, /*coldStart=*/true);
 		if (sw.status != rdna4hdmi::HdmiSwitchStatus::Ok) {
-			disable_secondary_otg_hw(owner, secPipe->otg, primaryOtg);
-			rollback_secondary_det_hw(owner, secPipe->hubp);
+			// When switch_hdmi_mode already rolled back cold-start clocks/OTG, avoid
+			// polling a clock-gated OTG again.
+			if (!sw.rolledBack) {
+				disable_secondary_otg_hw(owner, secPipe->otg, primaryOtg);
+			}
 			return (sw.status == rdna4hdmi::HdmiSwitchStatus::ClockDmubFailed)
 			           ? rdna4hdmiauto::Reason::DmubFailed
 			           : rdna4hdmiauto::Reason::PipeBringupFailed;
@@ -696,6 +692,14 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		RDNA4LOG("dual-display: HDMI secondary link trained on OTG%u DIG%u DDC%u (%ux%u@%ukHz, 8bpc SDR)",
 		         secPipe->otg, secPipe->dig, route.ddcLine,
 		         mode.timing.width, mode.timing.height, mode.pixelClockKhz);
+	}
+
+	// 2. Program multi-head CRB/DET budget only once the secondary link is live.
+	const rdna4det::Status crbSt = applyMultiHeadCrbPlan(owner, mhPlan);
+	if (crbSt != rdna4det::kOk) {
+		RDNA4LOG("dual-display: applyMultiHeadCrbPlan failed (status=%u)", static_cast<unsigned>(crbSt));
+		disable_secondary_otg_hw(owner, secPipe->otg, primaryOtg);
+		return rdna4hdmiauto::Reason::CrbBudgetInsufficient;
 	}
 
 	// 3. Bring up secondary scanout plane and publish GarnetDisplayNub (displayIndex 1).

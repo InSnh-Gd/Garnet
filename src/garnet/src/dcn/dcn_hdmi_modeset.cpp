@@ -436,9 +436,10 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     const char *linkKind = (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl)
                                ? rdna4hdmi::frl_rate_name(plan.frlRate)
                                : "TMDS";
-    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s cold=%u status=%u rolledBack=%u measured=%umHz",
+    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s cold=%u status=%u substage=%s diag=%#x rolledBack=%u measured=%umHz",
              route.otg, route.dig, target.width, target.height, plan.pixelClockKhz, plan.bpc,
              linkKind, coldStart ? 1u : 0u, static_cast<uint32_t>(out.status),
+             rdna4hdmi::hdmi_fail_substage_name(out.failSubstage), out.diagReg,
              out.rolledBack ? 1u : 0u, out.measuredMilliHz);
     return out;
 }
