@@ -1560,6 +1560,7 @@ static BOOL gm_v4_translate_stage_cached(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
 }
 
 static BOOL rdna4x_v4_translate_stage_coalesced(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
+                                                uint64_t deadlineNs,
                                                 NSData **spvOut, NSData **metaDataOut,
                                                 NSDictionary **metaOut, NSError **err) {
     if (lctx && lctx->linkageError) {
@@ -1572,16 +1573,29 @@ static BOOL rdna4x_v4_translate_stage_coalesced(id<MTLFunction> fn, RDNA4LinkCtx
     }
     char leaderErr[GARNET_XLATE_ERR_MAX] = { 0 };
     uint32_t slot = UINT32_MAX;
-    int st = garnet_xlate_inflight_begin(&RDNA4R.xlateCtx.inflight, 'S', sha.UTF8String,
-                                         leaderErr, sizeof(leaderErr), &slot);
+    const BOOL bounded = (deadlineNs != 0ull && deadlineNs != UINT64_MAX);
+    int st = bounded
+        ? garnet_xlate_inflight_begin_timed(&RDNA4R.xlateCtx.inflight, 'S', sha.UTF8String,
+                                            deadlineNs, leaderErr, sizeof(leaderErr), &slot)
+        : garnet_xlate_inflight_begin(&RDNA4R.xlateCtx.inflight, 'S', sha.UTF8String,
+                                      leaderErr, sizeof(leaderErr), &slot);
     if (st == GARNET_XLATE_FOLLOWER_OK) {
         NSData *cached = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
         if (cached) {
             if (spvOut) *spvOut = cached;
             return YES;
         }
-    } else if (st == GARNET_XLATE_FOLLOWER_FAIL) {
-        rdna4x_translation_error(err, [NSString stringWithUTF8String:leaderErr[0] ? leaderErr : "coalesced translation failed"]);
+    } else if (st == GARNET_XLATE_FOLLOWER_FAIL || st == GARNET_XLATE_FOLLOWER_TIMEOUT) {
+        rdna4x_translation_error(err, [NSString stringWithUTF8String:leaderErr[0]
+            ? leaderErr
+            : (st == GARNET_XLATE_FOLLOWER_TIMEOUT ? "coalesced translation timed out" : "coalesced translation failed")]);
+        return NO;
+    }
+    if (bounded && rdna4_now() >= deadlineNs) {
+        if (st == GARNET_XLATE_LEADER) {
+            garnet_xlate_inflight_finish(&RDNA4R.xlateCtx.inflight, slot, 0, "shader translation deadline exceeded");
+        }
+        rdna4x_translation_error(err, @"shader translation deadline exceeded");
         return NO;
     }
     NSError *localErr = nil;
@@ -1597,14 +1611,14 @@ static BOOL rdna4x_v4_translate_stage_coalesced(id<MTLFunction> fn, RDNA4LinkCtx
 GARNET_INTERNAL BOOL rdna4x_translate_fn_with_samples_out(id<MTLFunction> fn, const char *stageKind,
                                                           uint64_t deadlineNs, NSData **spvOut,
                                                           NSDictionary **metaOut, NSError **err) {
-    (void)stageKind; (void)deadlineNs;
-    return rdna4x_v4_translate_stage_coalesced(fn, rdna4_lk_for(fn), spvOut, NULL, metaOut, err);
+    (void)stageKind;
+    return rdna4x_v4_translate_stage_coalesced(fn, rdna4_lk_for(fn), deadlineNs, spvOut, NULL, metaOut, err);
 }
 
 GARNET_INTERNAL BOOL rdna4x_translate_fn_with_error(id<MTLFunction> fn, const char *role,
                                                     uint64_t deadlineNs, NSError **err) {
-    (void)role; (void)deadlineNs;
-    return rdna4x_v4_translate_stage_coalesced(fn, rdna4_lk_for(fn), NULL, NULL, NULL, err);
+    (void)role;
+    return rdna4x_v4_translate_stage_coalesced(fn, rdna4_lk_for(fn), deadlineNs, NULL, NULL, NULL, err);
 }
 
 GARNET_INTERNAL BOOL rdna4x_v4_translate_compute_wide(id fn, RDNA4LinkCtx *lctx,
@@ -1925,11 +1939,15 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
         return YES;
     }
 
-    /* Coalesce concurrent identical render-pair translations. */
+    /* Coalesce concurrent identical render-pair translations (bounded 2 s wait in WindowServer). */
     char leaderErr[GARNET_XLATE_ERR_MAX] = { 0 };
     uint32_t slot = UINT32_MAX;
-    int st = garnet_xlate_inflight_begin(&RDNA4R.xlateCtx.inflight, 'R', pairSha,
-                                         leaderErr, sizeof(leaderErr), &slot);
+    const uint64_t pairDeadline = rdna4_is_ws() ? (rdna4_now() + UINT64_C(2000000000)) : 0ull;
+    int st = pairDeadline
+        ? garnet_xlate_inflight_begin_timed(&RDNA4R.xlateCtx.inflight, 'R', pairSha,
+                                            pairDeadline, leaderErr, sizeof(leaderErr), &slot)
+        : garnet_xlate_inflight_begin(&RDNA4R.xlateCtx.inflight, 'R', pairSha,
+                                      leaderErr, sizeof(leaderErr), &slot);
     if (st == GARNET_XLATE_FOLLOWER_OK) {
         hitMeta = nil;
         hitFMeta = nil;
@@ -1942,8 +1960,10 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
             if (fsMetaData && fs) *fsMetaData = hitFMeta.length ? hitFMeta : hitMeta;
             return YES;
         }
-    } else if (st == GARNET_XLATE_FOLLOWER_FAIL) {
-        rdna4x_translation_error(err, [NSString stringWithUTF8String:leaderErr[0] ? leaderErr : "coalesced render pair translation failed"]);
+    } else if (st == GARNET_XLATE_FOLLOWER_FAIL || st == GARNET_XLATE_FOLLOWER_TIMEOUT) {
+        rdna4x_translation_error(err, [NSString stringWithUTF8String:leaderErr[0]
+            ? leaderErr
+            : (st == GARNET_XLATE_FOLLOWER_TIMEOUT ? "coalesced render pair translation timed out" : "coalesced render pair translation failed")]);
         return NO;
     }
 

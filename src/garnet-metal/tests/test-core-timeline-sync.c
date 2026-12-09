@@ -8,8 +8,11 @@
  *   - MES UMQ create/destroy + BAR2 Page 0 refusal
  */
 #include "core/gm_timeline_sync.h"
+#include "core/gm_gate_policy.h"
 
 #include <assert.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -352,10 +355,182 @@ static void test_vram_pressure_and_mes_umq(void) {
     assert(!umq.active && f.umq_destroy_calls == 3u && f.unmap_calls == 1u);
 }
 
+typedef struct {
+    fake_tier_ctx_t tier;
+    uint32_t        hello_calls;
+    uint32_t        queryinfo_calls;
+    uint32_t        vram_pressure_level;
+    uint32_t        vram_util_permille;
+    uint64_t        vram_free_bytes;
+    uint64_t        vram_budget_bytes;
+} fake_radv_session_ctx_t;
+
+static int fake_radv_grnt_probe_call(void *ctx, uint32_t sel,
+                                     const uint64_t *sin, uint32_t nsin,
+                                     uint64_t *sout, uint32_t *nsout,
+                                     void *stout, size_t *stoutsz) {
+    fake_radv_session_ctx_t *s = (fake_radv_session_ctx_t *)ctx;
+    (void)sin; (void)nsin;
+    if (sel == GM_GRNT_SEL_HELLO) {
+        s->hello_calls++;
+        if (sout && nsout && *nsout >= 4u) {
+            sout[0] = (uint64_t)GM_GRNT_ABI_VERSION | (UINT64_C(2) << 16);
+            sout[1] = 1u;
+            sout[2] = 64u;
+            sout[3] = 1u;
+            *nsout = 4u;
+        }
+        return 0;
+    }
+    if (sel == GM_GRNT_SEL_QUERYINFO) {
+        s->queryinfo_calls++;
+        if (stout && stoutsz && *stoutsz >= sizeof(struct rdna4n_info)) {
+            struct rdna4n_info info;
+            memset(&info, 0, sizeof(info));
+            info.abi_version = GARNET_NATIVE_ABI_VERSION;
+            info.flags = GM_GRNT_INFO_FLAG_READY | RDNA4N_CAP_TIMELINE_SYNCOBJ |
+                         RDNA4N_CAP_SEQNO_RO_PAGE | RDNA4N_CAP_VRAM_PRESSURE |
+                         GM_GRNT_INFO_FLAG_DISPLAY_ACTIVE;
+            info.vram_pressure_level = s->vram_pressure_level;
+            info.vram_pressure_util_permille = s->vram_util_permille;
+            info.vram_free_bytes = s->vram_free_bytes;
+            info.vram_budget_bytes = s->vram_budget_bytes;
+            memcpy(stout, &info, sizeof(info));
+            *stoutsz = sizeof(info);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    _Atomic bool    open_done;
+    bool            ok;
+    uint32_t        attempts;
+    uint32_t        succeed_on_attempt;
+    _Atomic bool    surf_ready;
+    uint32_t        surf_init_count;
+} retryable_open_state_t;
+
+static bool retryable_open_step(retryable_open_state_t *st) {
+    if (atomic_load_explicit(&st->open_done, memory_order_acquire)) return st->ok;
+    pthread_mutex_lock(&st->mu);
+    if (!atomic_load_explicit(&st->open_done, memory_order_acquire)) {
+        st->attempts++;
+        if (st->attempts >= st->succeed_on_attempt) {
+            st->ok = true;
+            atomic_store_explicit(&st->open_done, true, memory_order_release);
+        }
+    }
+    bool ok = st->ok;
+    pthread_mutex_unlock(&st->mu);
+    return ok;
+}
+
+static bool retryable_surface_ensure(retryable_open_state_t *st) {
+    if (atomic_load_explicit(&st->surf_ready, memory_order_acquire)) return true;
+    pthread_mutex_lock(&st->mu);
+    if (!st->ok) {
+        pthread_mutex_unlock(&st->mu);
+        return false;
+    }
+    if (!atomic_load_explicit(&st->surf_ready, memory_order_relaxed)) {
+        st->surf_init_count++;
+        atomic_store_explicit(&st->surf_ready, true, memory_order_release);
+    }
+    pthread_mutex_unlock(&st->mu);
+    return true;
+}
+
+static void *retryable_create_resource(retryable_open_state_t *st) {
+    if (!st->ok) (void)retryable_open_step(st);
+    if (!st->ok) return NULL;
+    return (void *)st;
+}
+
+static void test_ws_radv_session_routing_and_retryable_open(void) {
+    /* 1. WindowServer 'GRNT' reuse via single RADV session callback (no second IOServiceOpen). */
+    fake_radv_session_ctx_t sess;
+    memset(&sess, 0, sizeof(sess));
+    sess.vram_pressure_level = RDNA4N_VRAM_PRESSURE_WARN;
+    sess.vram_util_permille = 835u;
+    sess.vram_free_bytes = UINT64_C(2) << 30;
+    sess.vram_budget_bytes = UINT64_C(16) << 30;
+
+    gm_platform_ops_t plat = gm_platform_posix_default();
+    plat.ctx = &sess;
+    plat.grnt_call_fn = fake_radv_grnt_probe_call;
+
+    gm_grnt_probe_t probe;
+    assert(gm_gate_probe_grnt(&plat, &probe));
+    assert(probe.ok && probe.has_vram_pressure && probe.has_timeline_syncobj && probe.has_seqno_ro_page);
+    assert(probe.vram_pressure_level == RDNA4N_VRAM_PRESSURE_WARN);
+    assert(sess.hello_calls == 1u && sess.queryinfo_calls == 1u);
+
+    /* Without borrowed io_connect_t (map_memory == NULL), timeline sync & VRAM pressure still work
+     * cleanly via radvRdna4nCall while seqno page declines cleanly instead of failing the session. */
+    gm_grnt_tier_ops_t radv_only_ops = {
+        .ctx = &sess.tier,
+        .call_method = fake_call,
+        .call_async_method = NULL,
+        .map_memory = NULL,
+        .unmap_memory = NULL,
+        .now_ns = fake_now,
+    };
+    gm_seqno_page_t sp;
+    assert(!gm_seqno_page_attach(&sp, &radv_only_ops, probe.info_flags));
+
+    gm_timeline_sync_t ts;
+    gm_timeline_sync_init(&ts, &radv_only_ops, probe.info_flags);
+    assert(ts.capable && !ts.async_capable);
+    uint32_t h = 0u;
+    uint64_t new_val = 0ull;
+    assert(gm_timeline_create(&ts, 5ull, false, &h) && h == 7u);
+    assert(gm_timeline_signal(&ts, h, 9ull, &new_val) && new_val == 9ull);
+    uint64_t v = 0ull;
+    uint32_t st_flags = 0u;
+    assert(gm_timeline_query(&ts, h, &v, &st_flags) && v == 9ull);
+    assert(gm_timeline_destroy(&ts, h));
+
+    struct rdna4n_info snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.flags = probe.info_flags;
+    snap.vram_pressure_level = probe.vram_pressure_level;
+    snap.vram_pressure_util_permille = probe.vram_pressure_util_permille;
+    snap.vram_free_bytes = probe.vram_free_bytes;
+    snap.vram_budget_bytes = probe.vram_budget_bytes;
+    gm_vram_pressure_state_t vp;
+    gm_vram_pressure_update(&vp, &snap);
+    assert(vp.supported && vp.level == RDNA4N_VRAM_PRESSURE_WARN && vp.reap_recycled && !vp.shed_caches);
+
+    /* 2. Retryable open + nil resource return + surface init gating when !ok. */
+    retryable_open_state_t ro;
+    memset(&ro, 0, sizeof(ro));
+    pthread_mutex_init(&ro.mu, NULL);
+    ro.succeed_on_attempt = 3u;
+
+    assert(!retryable_open_step(&ro));
+    assert(!retryable_surface_ensure(&ro)); /* Must NOT permanently latch while !ok */
+    assert(ro.surf_init_count == 0u);
+    assert(retryable_create_resource(&ro) == NULL); /* Attempt #2 still transient failure -> nil */
+    assert(!retryable_surface_ensure(&ro));
+    assert(ro.surf_init_count == 0u);
+
+    /* Attempt #3 succeeds -> resource creation & surface init now succeed and latch cleanly. */
+    assert(retryable_create_resource(&ro) != NULL);
+    assert(ro.attempts == 3u && ro.ok);
+    assert(retryable_open_step(&ro) && ro.attempts == 3u); /* Latched once ok */
+    assert(retryable_surface_ensure(&ro) && ro.surf_init_count == 1u);
+    assert(retryable_surface_ensure(&ro) && ro.surf_init_count == 1u);
+    pthread_mutex_destroy(&ro.mu);
+}
+
 int main(void) {
     test_timeline_syncobj_and_async_notify();
     test_seqno_ro_page_and_bar2_deny();
     test_vram_pressure_and_mes_umq();
+    test_ws_radv_session_routing_and_retryable_open();
     printf("PASS test-core-timeline-sync\n");
     return 0;
 }

@@ -659,7 +659,8 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     _purgeState = GM_PURGEABLE_NON_VOLATILE;
 
     const VkDeviceSize vkLen = (VkDeviceSize)(len ? len : 16u);
-    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_buffer) return self;
+    if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);
+    if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_buffer) return nil;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
 
     if (!heap && !noCopy && _sm == MTLStorageModeManaged) {
@@ -932,6 +933,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     _resUid = rdna4_resource_uid(NULL);
     _purgeState = GM_PURGEABLE_NON_VOLATILE;
     const VkDeviceSize vkLen = (VkDeviceSize)len;
+    if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);
     if (!RDNA4R.ok || !RDNA4R.coreDev.vk.create_buffer || heap->_backing.mem == VK_NULL_HANDLE)
         return nil;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
