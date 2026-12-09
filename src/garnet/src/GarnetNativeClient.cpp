@@ -453,7 +453,7 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         return kIOReturnBadArgument;
     }
 
-    if (rawSelector >= RDNA4N_SEL_COUNT_2_1) {
+    if (rawSelector >= RDNA4N_SEL_COUNT_2_2) {
         return kIOReturnUnsupported;
     }
 
