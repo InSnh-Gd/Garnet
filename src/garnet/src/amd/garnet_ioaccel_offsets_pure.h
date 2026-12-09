@@ -395,6 +395,7 @@ struct DiscoveredOffsets {
     uint32_t off_res_dc          { 0u };
     uint32_t off_dc_surf         { 0u };
     uint32_t off_res_storage     { 0u };
+    uint32_t off_res_accel       { 0u };
     uint32_t off_vm_res          { 0u };
 
     uint32_t off_surf_w          { 0u };
@@ -410,6 +411,7 @@ struct DiscoveredOffsets {
     bool has_sm_md           { false };
     bool has_res_dc          { false };
     bool has_res_storage     { false };
+    bool has_res_accel       { false };
     bool has_vm_res          { false };
     bool has_surf_geom       { false };
     bool has_surf_id         { false };
@@ -865,6 +867,17 @@ struct GarnetOffsetProber {
                 off.has_res_dc = true;
             } else if (dcTotalHits > 0u || expectDc) {
                 return fail(ProbeField::kResDc, dcTotalHits);
+            }
+        }
+
+        // 5. Optional off_res_accel: unique IOGraphicsAccelerator2* owner pointer inside IOAccelResource2.
+        if (!off.has_res_accel) {
+            uint32_t accOff = 0u;
+            uint64_t accPtr = 0ull;
+            if (scan_unique_ptr(r, resAddr, resSize, kScanStartOff, resSize,
+                                [&](uint64_t p) { return r.is_accel(p); }, &accOff, &accPtr) == 1u) {
+                off.off_res_accel = accOff;
+                off.has_res_accel = true;
             }
         }
 

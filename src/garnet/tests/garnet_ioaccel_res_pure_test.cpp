@@ -441,7 +441,8 @@ void test_offset_prober_fail_closed() {
         assert(prober->probe_vidmem(*arena, arena->vidmemPtr, 0x110u));
         assert(prober->is_valid() && prober->off.off_res_sysmem == 0x80u &&
                prober->off.off_res_vidmem == 0x88u && prober->off.has_res_vidmem_alt &&
-               prober->off.off_res_vidmem_alt == 0x70u && prober->off.off_vm_res == 0x38u);
+               prober->off.off_res_vidmem_alt == 0x70u && prober->off.off_vm_res == 0x38u &&
+               prober->off.has_res_accel && prober->off.off_res_accel == 0x10u);
 
         // 10e. Genuine ambiguity: 2 DISTINCT IOAccelVidMemory* pointers -> fail closed!
         *prober = GarnetOffsetProber{};

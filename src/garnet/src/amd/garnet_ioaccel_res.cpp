@@ -119,6 +119,7 @@ struct GarnetResEntry {
     bool                inUse         { false };
     void               *res_self      { nullptr };
     void               *storage_res   { nullptr }; // Non-null on 0x82 client wrappers pointing to 0xC0 storage resource.
+    void               *accel_ptr     { nullptr };
     void               *vm_self       { nullptr };
     void               *sysmem_ptr    { nullptr };
     void               *md_ptr        { nullptr };
@@ -136,36 +137,47 @@ struct GarnetResEntry {
     GarnetSharedVramBo *bo            { nullptr };
 };
 
-using SurfU64GetterFn = uint64_t (*)(const void *);
-using SurfU32GetterFn = uint32_t (*)(const void *);
+using SurfU64GetterFn  = uint64_t (*)(const void *);
+using SurfU32GetterFn  = uint32_t (*)(const void *);
+using AccelLockBusyFn  = void (*)(void *);
+using ResPrepareFn     = bool (*)(void *);
+using ResCompleteFn    = void (*)(void *);
+using ResDirtyLevelFn  = void (*)(void *, uint32_t, uint32_t);
 
 struct MetaCache {
-    volatile uint32_t  inited          { 0u }; // 0=uninited, 1=ready, 2=failed
-    const OSMetaClass *sysMem          { nullptr };
-    const OSMetaClass *vidMem          { nullptr };
-    const OSMetaClass *memDesc         { nullptr };
-    const OSMetaClass *ioSurface       { nullptr };
-    const OSMetaClass *res2            { nullptr };
-    const OSMetaClass *accel2          { nullptr };
-    uint64_t           kernelTextSlide { 0ull };
-    uint64_t           osMetaGetMetaFn { 0ull };
-    uint32_t           memGetLenSlot   { 0u };
-    uint64_t           sysMemGetLenFn  { 0ull };
-    uint64_t           vidMemGetLenFn  { 0ull };
-    uint64_t           surfGetWFn      { 0ull };
-    uint64_t           surfGetHFn      { 0ull };
-    uint64_t           surfGetBprFn    { 0ull };
-    uint64_t           surfGetIdFn     { 0ull };
-    uint32_t           surfOffW        { 0u };
-    uint32_t           surfOffH        { 0u };
-    uint32_t           surfOffBpr      { 0u };
-    uint32_t           surfOffId       { 0u };
-    bool               surfFnsReady    { false };
-    bool               surfOffsReady   { false };
-    uint32_t           resSize         { 0u };
-    uint32_t           vmSize          { 0u };
-    uint32_t           smSize          { 0u };
-    uint32_t           surfSize        { 0u };
+    volatile uint32_t  inited            { 0u }; // 0=uninited, 1=ready, 2=failed
+    const OSMetaClass *sysMem            { nullptr };
+    const OSMetaClass *vidMem            { nullptr };
+    const OSMetaClass *memDesc           { nullptr };
+    const OSMetaClass *ioSurface         { nullptr };
+    const OSMetaClass *res2              { nullptr };
+    const OSMetaClass *accel2            { nullptr };
+    uint64_t           kernelTextSlide   { 0ull };
+    uint64_t           osMetaGetMetaFn   { 0ull };
+    uint32_t           memGetLenSlot     { 0u };
+    uint64_t           sysMemGetLenFn    { 0ull };
+    uint64_t           vidMemGetLenFn    { 0ull };
+    uint64_t           accelLockBusyFn   { 0ull };
+    uint64_t           accelUnlockBusyFn { 0ull };
+    uint64_t           resPrepareFn      { 0ull };
+    uint64_t           resCompleteFn     { 0ull };
+    uint64_t           resDirtyLevelFn   { 0ull };
+    bool               resLifecycleReady { false };
+    uint64_t           surfGetWFn        { 0ull };
+    uint64_t           surfGetHFn        { 0ull };
+    uint64_t           surfGetBprFn      { 0ull };
+    uint64_t           surfGetIdFn       { 0ull };
+    uint64_t           surfGetSeedFn     { 0ull };
+    uint32_t           surfOffW          { 0u };
+    uint32_t           surfOffH          { 0u };
+    uint32_t           surfOffBpr        { 0u };
+    uint32_t           surfOffId         { 0u };
+    bool               surfFnsReady      { false };
+    bool               surfOffsReady     { false };
+    uint32_t           resSize           { 0u };
+    uint32_t           vmSize            { 0u };
+    uint32_t           smSize            { 0u };
+    uint32_t           surfSize          { 0u };
 };
 
 // Global state: gMetaInitLock serializes one-shot KC/OSMetaClass initialization
@@ -302,12 +314,14 @@ void log_prober_transition(const GarnetOffsetProber &p) {
     } else if (p.is_valid() && OSCompareAndSwap(0u, 1u, &gValidLogged)) {
         IORES_LOG("offset prober VALID: res_sz=0x%x vm_sz=0x%x sm_sz=0x%x surf_sz=0x%x "
                   "sysmem=+0x%x vidmem=+0x%x vm_alt=+0x%x sm_md=+0x%x dc=+0x%x dc_surf=+0x%x "
-                  "stor=+0x%x vm_res=+0x%x getlen_slot=%u surf_w=+0x%x surf_h=+0x%x surf_bpr=+0x%x surf_id=+0x%x",
+                  "stor=+0x%x acc=+0x%x vm_res=+0x%x getlen_slot=%u life=%u seed=%u "
+                  "surf_w=+0x%x surf_h=+0x%x surf_bpr=+0x%x surf_id=+0x%x",
                   p.off.res_size, p.off.vm_size, p.off.sm_size, p.off.surf_size,
                   p.off.off_res_sysmem, p.off.off_res_vidmem, p.off.off_res_vidmem_alt,
                   p.off.off_sm_md, p.off.off_res_dc, p.off.off_dc_surf,
-                  p.off.off_res_storage, p.off.off_vm_res,
-                  gMeta.memGetLenSlot,
+                  p.off.off_res_storage, p.off.off_res_accel, p.off.off_vm_res,
+                  gMeta.memGetLenSlot, gMeta.resLifecycleReady ? 1u : 0u,
+                  gMeta.surfGetSeedFn ? 1u : 0u,
                   p.off.off_surf_w, p.off.off_surf_h, p.off.off_surf_bpr, p.off.off_surf_id);
     }
     if (p.is_valid() && p.off.has_surf_geom && p.off.has_surf_id &&
@@ -537,6 +551,8 @@ bool resolve_ioaccel_get_length_locked() {
 
     uint64_t diskAccelMeta = 0ull, diskResMeta = 0ull;
     uint64_t diskSmVt = 0ull, diskVmVt = 0ull;
+    uint64_t diskLockBusy = 0ull, diskUnlockBusy = 0ull;
+    uint64_t diskResPrepare = 0ull, diskResComplete = 0ull, diskResDirtyLevel = 0ull;
     uint64_t diskGetLens[kMaxGetLenCands] {};
     uint32_t getLenCount = 0u;
     bool ioOk = read_exact_vnode(vp, ctx, static_cast<off_t>(sub.stroff), strtab, sub.strsize);
@@ -572,6 +588,21 @@ bool resolve_ioaccel_get_length_locked() {
             } else if (!diskVmVt && garnet_webkit::cstr_equals_bounded(
                     strtab, sub.strsize, strx, "__ZTV16IOAccelVidMemory")) {
                 diskVmVt = val;
+            } else if (!diskLockBusy && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN22IOGraphicsAccelerator29lock_busyEv")) {
+                diskLockBusy = val;
+            } else if (!diskUnlockBusy && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN22IOGraphicsAccelerator211unlock_busyEv")) {
+                diskUnlockBusy = val;
+            } else if (!diskResPrepare && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN16IOAccelResource27prepareEv")) {
+                diskResPrepare = val;
+            } else if (!diskResComplete && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN16IOAccelResource28completeEv")) {
+                diskResComplete = val;
+            } else if (!diskResDirtyLevel && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN16IOAccelResource210dirtyLevelEjj")) {
+                diskResDirtyLevel = val;
             } else if (garnet_webkit::cstr_equals_bounded(
                     strtab, sub.strsize, strx, "__ZNK13IOAccelMemory9getLengthEv")) {
                 bool dup = false;
@@ -638,6 +669,27 @@ bool resolve_ioaccel_get_length_locked() {
     gMeta.memGetLenSlot  = smSlot;
     gMeta.sysMemGetLenFn = smFn;
     gMeta.vidMemGetLenFn = vmFn;
+
+    auto lifecycle_ok = [&](uint64_t diskFn, uint64_t *outFn) {
+        if (diskFn == 0ull) return false;
+        const uint64_t fn = diskFn + slide1;
+        if (fn < textLo || fn >= textHi || !kptr_ok_u64(fn) || !safe_kv_mapped(fn, 16u)) return false;
+        *outFn = fn;
+        return true;
+    };
+    uint64_t lbFn = 0ull, ulbFn = 0ull, prepFn = 0ull, compFn = 0ull, dirtyFn = 0ull;
+    if (lifecycle_ok(diskLockBusy, &lbFn) &&
+        lifecycle_ok(diskUnlockBusy, &ulbFn) &&
+        lifecycle_ok(diskResPrepare, &prepFn) &&
+        lifecycle_ok(diskResComplete, &compFn) &&
+        lifecycle_ok(diskResDirtyLevel, &dirtyFn)) {
+        gMeta.accelLockBusyFn   = lbFn;
+        gMeta.accelUnlockBusyFn = ulbFn;
+        gMeta.resPrepareFn      = prepFn;
+        gMeta.resCompleteFn     = compFn;
+        gMeta.resDirtyLevelFn   = dirtyFn;
+        gMeta.resLifecycleReady = true;
+    }
     return true;
 }
 
@@ -714,7 +766,7 @@ bool resolve_bootkc_iosurface_getters_locked() {
     }
 
     uint64_t diskGMeta = 0ull, diskMetaPtr = 0ull, diskGetMeta = 0ull;
-    uint64_t diskGetW = 0ull, diskGetH = 0ull, diskGetBpr = 0ull, diskGetId = 0ull;
+    uint64_t diskGetW = 0ull, diskGetH = 0ull, diskGetBpr = 0ull, diskGetId = 0ull, diskGetSeed = 0ull;
     bool ioOk = read_exact_vnode(vp, ctx, static_cast<off_t>(sub.stroff), strtab, sub.strsize);
     const size_t totalSymBytes = static_cast<size_t>(sub.nsyms) * 16u;
     size_t pos = 0u;
@@ -757,11 +809,14 @@ bool resolve_bootkc_iosurface_getters_locked() {
             } else if (!diskGetId && garnet_webkit::cstr_equals_bounded(
                     strtab, sub.strsize, strx, "__ZNK9IOSurface12getSurfaceIDEv")) {
                 diskGetId = val;
+            } else if (!diskGetSeed && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface13getUnlockSeedEv")) {
+                diskGetSeed = val;
             }
         }
         pos += chunk;
         if (diskGMeta && diskMetaPtr && diskGetMeta &&
-            diskGetW && diskGetH && diskGetBpr && diskGetId) break;
+            diskGetW && diskGetH && diskGetBpr && diskGetId && diskGetSeed) break;
     }
 
     IOFree(symBuf, kSymScanChunkBytes);
@@ -823,6 +878,10 @@ bool resolve_bootkc_iosurface_getters_locked() {
     gMeta.surfGetHFn   = fnH;
     gMeta.surfGetBprFn = fnBpr;
     gMeta.surfGetIdFn  = fnId;
+    if (diskGetSeed != 0ull) {
+        const uint64_t fnSeed = diskGetSeed + slide;
+        if (fn_ok(fnSeed)) gMeta.surfGetSeedFn = fnSeed;
+    }
     gMeta.surfFnsReady = true;
 
     // Decode exact field offsets when getters are simple leaf loads (zero indirect calls under lock).
@@ -2070,6 +2129,15 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
         uint32_t w = 0u, h = 0u, bpr = 0u, sid = 0u;
         const bool haveGeom = read_surf_geom_locked(surfPtr, &w, &h, &bpr);
         const bool haveId   = read_surf_id_locked(surfPtr, &sid);
+        const uint32_t alignedPitch = haveGeom ? align_up_256(bpr) : 0u;
+
+        void *accelPtr = nullptr;
+        if (gProber.off.has_res_accel) {
+            uint64_t aPtr = 0ull;
+            if (rd.rd64(targetAddr + gProber.off.off_res_accel, &aPtr) && rd.is_accel(aPtr)) {
+                accelPtr = reinterpret_cast<void *>(static_cast<uintptr_t>(aPtr));
+            }
+        }
 
         // Keep storage resource (0xC0) registered so deviceCacheControl -> pageoff(A) finds it.
         if (storageRes != resSelf) {
@@ -2079,11 +2147,15 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
                     retain_bo(bo);
                     se->bo = bo;
                 }
+                se->accel_ptr  = accelPtr;
                 se->vm_self    = vmPtr;
                 se->sysmem_ptr = smPtr;
                 se->md_ptr     = mdPtr;
                 se->surf_ptr   = surfPtr;
-                if (haveGeom) { se->width = w; se->height = h; se->surf_bpr = bpr; }
+                if (haveGeom) {
+                    se->width = w; se->height = h; se->surf_bpr = bpr;
+                    se->vram_pitch = alignedPitch;
+                }
                 if (haveId)   { se->iosurface_id = sid; }
             }
         }
@@ -2096,6 +2168,7 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
             e->bo = bo;
         }
         e->storage_res = (storageRes != resSelf) ? storageRes : nullptr;
+        e->accel_ptr   = accelPtr;
         e->vm_self     = vmPtr;
         e->sysmem_ptr  = smPtr;
         e->md_ptr      = mdPtr;
@@ -2105,10 +2178,12 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
             e->width = w;
             e->height = h;
             e->surf_bpr = bpr;
+            e->vram_pitch = alignedPitch;
             if (bo && bo->width == 0u) {
                 bo->width = w;
                 bo->height = h;
                 bo->surf_bpr = bpr;
+                bo->vram_pitch = alignedPitch;
             }
         }
         if (haveId) {
@@ -2315,7 +2390,11 @@ GarnetResEntry *find_owned_res_locked(task_t callerTask, uint32_t iosurfId, uint
         if (height != 0u && e.height != 0u && e.height != height) continue;
         if (bpr != 0u && e.surf_bpr != 0u && e.surf_bpr != bpr) continue;
 
-        if (!unboundMatch || e.seq >= bestUnboundSeq) {
+        const bool isWrapper     = (e.storage_res != nullptr);
+        const bool bestIsWrapper = (unboundMatch != nullptr && unboundMatch->storage_res != nullptr);
+        if (!unboundMatch ||
+            (isWrapper && !bestIsWrapper) ||
+            (isWrapper == bestIsWrapper && e.seq >= bestUnboundSeq)) {
             unboundMatch = &e;
             bestUnboundSeq = e.seq;
         }
@@ -2453,6 +2532,8 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     void *lazyVmSelf = nullptr;
     void *lazyStorageRes = nullptr;
     void *lazyClientRes = nullptr;
+    OSObject *prepResObj = nullptr;
+    OSObject *prepAccelObj = nullptr;
     uint64_t lazyAllocBytes = 0ull;
     GarnetSharedVramBo *lazyBo = nullptr;
 
@@ -2512,10 +2593,35 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             lazyStorageRes = e->storage_res ? e->storage_res : e->res_self;
             lazyClientRes  = e->res_self;
             lazyAllocBytes = (e->vm_len > wantLay.allocSize) ? e->vm_len : wantLay.allocSize;
+            if (gMeta.resLifecycleReady && e->res_self && e->accel_ptr) {
+                prepResObj = static_cast<OSObject *>(e->res_self);
+                prepResObj->retain();
+                prepAccelObj = static_cast<OSObject *>(e->accel_ptr);
+                prepAccelObj->retain();
+            }
         }
     }
 
     if (lazyVmSelf) {
+        // Wire IOAccelVidMemory cleanly through Apple's IOAccelResource2::prepare/complete
+        // (under IOGraphicsAccelerator2::lock_busy, strictly outside gResRegLock & Session::lock)
+        // so IOAccelVidMemory's resident/wired flag bit (0x2) and vidmemList state are valid
+        // for subsequent IOSurfaceLock(ReadOnly) -> deviceCacheControl -> pageoff (slot 57).
+        if (prepResObj && prepAccelObj && gMeta.resLifecycleReady) {
+            const auto lockBusy   = reinterpret_cast<AccelLockBusyFn>(static_cast<uintptr_t>(gMeta.accelLockBusyFn));
+            const auto unlockBusy = reinterpret_cast<AccelLockBusyFn>(static_cast<uintptr_t>(gMeta.accelUnlockBusyFn));
+            const auto resPrep    = reinterpret_cast<ResPrepareFn>(static_cast<uintptr_t>(gMeta.resPrepareFn));
+            const auto resComp    = reinterpret_cast<ResCompleteFn>(static_cast<uintptr_t>(gMeta.resCompleteFn));
+            lockBusy(prepAccelObj);
+            const bool prepOk = resPrep(prepResObj);
+            if (prepOk) {
+                resComp(prepResObj);
+            }
+            unlockBusy(prepAccelObj);
+        }
+        if (prepResObj)   { prepResObj->release();   prepResObj = nullptr; }
+        if (prepAccelObj) { prepAccelObj->release(); prepAccelObj = nullptr; }
+
         const IOReturn brc = ensure_vram_bo_unlocked(
             lazyVmSelf, lazyStorageRes, lazyClientRes, lazyAllocBytes, &lazyBo);
         if (brc != kIOReturnSuccess || !lazyBo) {
@@ -2711,31 +2817,73 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         const uint64_t curKcq = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
 
         bool permDenied = false;
-        ScopedLock lk(gResRegLock);
-        GarnetResEntry *e = find_owned_res_locked(
-            callerTask, in->iosurface_id, in->ioaccel_resource_id, 0u, 0u, 0u, &permDenied);
-        if (!e || !e->bo) {
-            out->status = permDenied ? RDNA4N_IOACCEL_RES_ERR_NOT_PERM
-                                     : RDNA4N_IOACCEL_RES_ERR_NOT_FOUND;
-            return permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
-        }
-        GarnetSharedVramBo *bo = e->bo;
-        bo->gpu_dirty              = true;
-        bo->vram_valid             = true;
-        bo->last_synced_seed       = in->cur_seed;
-        bo->write_gen             += 1ull;
-        bo->producer_fence_token   = resolvedToken;
-        bo->producer_fence_value   = (hasSyncobj || hasToken) ? in->fence_value : 0ull;
-        bo->producer_session_token = hasSyncobj ? sessTok : 0ull;
-        bo->producer_syncobj_h     = hasSyncobj ? in->syncobj_handle : 0u;
-        bo->producer_gfx_seq       = curGfx;
-        bo->producer_kcq_seq       = curKcq;
+        OSObject *dirtyResObj = nullptr;
+        OSObject *surfObj = nullptr;
+        GarnetSharedVramBo *dirtyBo = nullptr;
+        uint64_t myWriteGen = 0ull;
+        {
+            ScopedLock lk(gResRegLock);
+            GarnetResEntry *e = find_owned_res_locked(
+                callerTask, in->iosurface_id, in->ioaccel_resource_id, 0u, 0u, 0u, &permDenied);
+            if (!e || !e->bo) {
+                out->status = permDenied ? RDNA4N_IOACCEL_RES_ERR_NOT_PERM
+                                         : RDNA4N_IOACCEL_RES_ERR_NOT_FOUND;
+                return permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
+            }
+            GarnetSharedVramBo *bo = e->bo;
+            bo->gpu_dirty              = true;
+            bo->vram_valid             = true;
+            bo->last_synced_seed       = in->cur_seed;
+            bo->write_gen             += 1ull;
+            myWriteGen                 = bo->write_gen;
+            bo->producer_fence_token   = resolvedToken;
+            bo->producer_fence_value   = (hasSyncobj || hasToken) ? in->fence_value : 0ull;
+            bo->producer_session_token = hasSyncobj ? sessTok : 0ull;
+            bo->producer_syncobj_h     = hasSyncobj ? in->syncobj_handle : 0u;
+            bo->producer_gfx_seq       = curGfx;
+            bo->producer_kcq_seq       = curKcq;
 
-        out->fence_export_token = bo->producer_fence_token;
-        out->fence_value        = bo->producer_fence_value;
-        out->synced_seed        = bo->last_synced_seed;
-        out->flags              = RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY | RDNA4N_IOACCEL_SYNC_F_VRAM_VALID;
-        out->status             = RDNA4N_IOACCEL_RES_OK;
+            out->fence_export_token = bo->producer_fence_token;
+            out->fence_value        = bo->producer_fence_value;
+            out->synced_seed        = bo->last_synced_seed;
+            out->flags              = RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY | RDNA4N_IOACCEL_SYNC_F_VRAM_VALID;
+            out->status             = RDNA4N_IOACCEL_RES_OK;
+
+            if (gMeta.resLifecycleReady && e->res_self) {
+                dirtyResObj = static_cast<OSObject *>(e->res_self);
+                dirtyResObj->retain();
+                retain_bo(bo);
+                dirtyBo = bo;
+                if (e->surf_ptr) {
+                    surfObj = static_cast<OSObject *>(e->surf_ptr);
+                    surfObj->retain();
+                }
+            }
+        }
+
+        // Notify IOSurfaceDeviceCache::setCurrent() + mark A's dirty-level bits via
+        // IOAccelResource2::dirtyLevel(0, 0) strictly OUTSIDE all Garnet locks (preserving
+        // IOSurface::fLock -> Garnet lock hierarchy). Because setCurrent() bumps IOSurface's
+        // unlock seed, refresh bo->last_synced_seed immediately so cross-process GPU consumers
+        // do not mistake the GPU's own seed bump for a CPU write.
+        if (dirtyResObj && dirtyBo) {
+            const auto resDirty = reinterpret_cast<ResDirtyLevelFn>(
+                static_cast<uintptr_t>(gMeta.resDirtyLevelFn));
+            resDirty(dirtyResObj, 0u, 0u);
+            if (surfObj && gMeta.surfGetSeedFn != 0ull) {
+                const auto getSeed = reinterpret_cast<SurfU32GetterFn>(
+                    static_cast<uintptr_t>(gMeta.surfGetSeedFn));
+                const uint32_t postSeed = getSeed(surfObj);
+                ScopedLock lk(gResRegLock);
+                if (dirtyBo->write_gen == myWriteGen) {
+                    dirtyBo->last_synced_seed = postSeed;
+                    out->synced_seed = postSeed;
+                }
+            }
+            if (surfObj) surfObj->release();
+            dirtyResObj->release();
+            release_bo_internal(dirtyBo, n1c_hung());
+        }
         return kIOReturnSuccess;
     }
 
