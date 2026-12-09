@@ -27,19 +27,6 @@ static void on_vs_flush(void *ctx, const gm_vram_surf_entry_t *e) {
     fc->last_sid = e->iosurface_id;
 }
 
-static bool on_vs_shadow_flush_ok(void *ctx, const gm_vram_surf_entry_t *e) {
-    flush_ctx_t *fc = (flush_ctx_t *)ctx;
-    fc->flushed_count++;
-    fc->last_sid = e->iosurface_id;
-    return true;
-}
-
-static bool on_vs_shadow_flush_noop(void *ctx, const gm_vram_surf_entry_t *e) {
-    (void)ctx;
-    (void)e;
-    return false;
-}
-
 static void test_ws_vram_surface_cache_and_dcc(void) {
     mock_vk_state_t mock;
     mock_vk_init(&mock);
@@ -229,140 +216,7 @@ static void test_impcache_and_hic_bounds(void) {
     mock_vk_destroy(&mock);
 }
 
-typedef struct {
-    gm_vk_device_t *vkd;
-    bool            active;
-    uint32_t        sid;
-    uint32_t        bo_handle;
-    uint64_t        bo_size;
-    uint64_t        seed;
-    uint64_t        generation;
-    uint64_t        fence_token;
-    uint64_t        fence_value;
-    uint64_t        bind_fence_token; /* optional override to verify atomic 64 B bind > stale query */
-    uint64_t        bind_fence_value;
-    uint32_t        pitch_bytes;
-    uint64_t        last_submit_ns;
-    uint32_t        dram_coherent;
-    uint32_t        last_bind_flags;
-    uint64_t        last_bind_host_va;
-    uint32_t        last_import_bpr;
-    uint32_t        bind_delay_us;
-    uint32_t        query_calls;
-    uint32_t        bind_calls;
-    uint32_t        unbind_calls;
-    uint32_t        dram_sync_calls;
-    uint32_t        import_calls;
-    uint32_t        release_calls;
-} mock_shadow_ctx_t;
-
-static int mock_shadow_seed_cb(void *ctx,
-                               const struct garnet_iosurf_shadow_seed_in *in,
-                               struct garnet_iosurf_shadow_seed_out *out) {
-    mock_shadow_ctx_t *m = (mock_shadow_ctx_t *)ctx;
-    memset(out, 0, sizeof(*out));
-    if (!m->active || in->iosurface_id != m->sid) {
-        out->status = GARNET_SHADOW_ERR_NOT_FOUND;
-        return (int)GARNET_SHADOW_ERR_NOT_FOUND;
-    }
-    if (in->flags == GARNET_SHADOW_SEED_F_QUERY) {
-        __atomic_fetch_add(&m->query_calls, 1u, __ATOMIC_RELAXED);
-    } else if (in->flags == GARNET_SHADOW_SEED_F_DRAM_SYNCED) {
-        __atomic_fetch_add(&m->dram_sync_calls, 1u, __ATOMIC_RELAXED);
-        m->dram_coherent = 1u;
-    }
-    out->shadow_seed = m->seed;
-    out->last_submit_ns = m->last_submit_ns;
-    out->dram_coherent = m->dram_coherent;
-    out->fence_export_token = __atomic_load_n(&m->fence_token, __ATOMIC_ACQUIRE);
-    out->fence_timeline_value = __atomic_load_n(&m->fence_value, __ATOMIC_ACQUIRE);
-    out->status = GARNET_SHADOW_OK;
-    return 0;
-}
-
-static int mock_shadow_bind_cb(void *ctx,
-                               const struct garnet_iosurf_shadow_bind_in *in,
-                               gm_shadow_bind_out_v2_t *out) {
-    mock_shadow_ctx_t *m = (mock_shadow_ctx_t *)ctx;
-    memset(out, 0, sizeof(*out));
-    if (in->flags == GARNET_SHADOW_F_UNBIND) {
-        __atomic_fetch_add(&m->unbind_calls, 1u, __ATOMIC_RELAXED);
-        out->status = GARNET_SHADOW_OK;
-        return 0;
-    }
-    const bool ok_role = (in->flags == GARNET_SHADOW_F_CONSUMER_WS) ||
-                         (in->flags == GARNET_SHADOW_F_CONSUMER && in->host_va != 0ull && in->alloc_size >= 4096ull);
-    if (!m->active || in->iosurface_id != m->sid || !ok_role) {
-        out->status = GARNET_SHADOW_ERR_NOT_FOUND;
-        return (int)GARNET_SHADOW_ERR_NOT_FOUND;
-    }
-    if (m->bind_delay_us > 0u) {
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = (long)m->bind_delay_us * 1000L };
-        nanosleep(&ts, NULL);
-    }
-    __atomic_fetch_add(&m->bind_calls, 1u, __ATOMIC_RELAXED);
-    m->last_bind_flags = in->flags;
-    m->last_bind_host_va = in->host_va;
-    out->bo_handle = m->bo_handle;
-    out->bo_size = m->bo_size;
-    out->shadow_seed = m->seed;
-    out->generation = m->generation;
-    out->fence_export_token = m->bind_fence_token ? m->bind_fence_token : m->fence_token;
-    out->fence_timeline_value = m->bind_fence_value ? m->bind_fence_value : m->fence_value;
-    if (m->bind_fence_token) __atomic_store_n(&m->fence_token, m->bind_fence_token, __ATOMIC_RELEASE);
-    if (m->bind_fence_value) __atomic_store_n(&m->fence_value, m->bind_fence_value, __ATOMIC_RELEASE);
-    out->last_submit_ns = m->last_submit_ns;
-    out->pitch_bytes = m->pitch_bytes;
-    out->dram_coherent = m->dram_coherent;
-    out->status = GARNET_SHADOW_OK;
-    return 0;
-}
-
-static VkResult mock_shadow_import_cb(void *ctx,
-                                      uint32_t bo_handle,
-                                      uint64_t bo_size,
-                                      uint32_t width,
-                                      uint32_t height,
-                                      uint32_t mtl_fmt,
-                                      uint32_t expected_bytes_per_row,
-                                      VkImage *out_img) {
-    (void)bo_handle;
-    (void)bo_size;
-    (void)mtl_fmt;
-    mock_shadow_ctx_t *m = (mock_shadow_ctx_t *)ctx;
-    __atomic_fetch_add(&m->import_calls, 1u, __ATOMIC_RELAXED);
-    m->last_import_bpr = expected_bytes_per_row;
-    VkImageCreateInfo ici = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-        .imageType = VK_IMAGE_TYPE_2D,
-        .extent = { width, height, 1u },
-    };
-    return m->vkd->vk.create_image(m->vkd->dev, &ici, NULL, out_img);
-}
-
-static void mock_shadow_release_cb(void *ctx, uint32_t bo_handle, VkImage img) {
-    (void)bo_handle;
-    mock_shadow_ctx_t *m = (mock_shadow_ctx_t *)ctx;
-    m->release_calls++;
-    if (img != VK_NULL_HANDLE) {
-        m->vkd->vk.destroy_image(m->vkd->dev, img, NULL);
-    }
-}
-
-static void test_ws_shadow_consumer_quiescence_and_capture(void) {
-    /* 1. Opt-in gating: strictly default OFF unless explicitly enabled for WindowServer. */
-    assert(!gm_vs_shadow_consumer_enabled(true, false, NULL, NULL, NULL));
-    assert(!gm_vs_shadow_consumer_enabled(true, false, "auto", NULL, NULL));
-    assert(!gm_vs_shadow_consumer_enabled(true, false, "iosurface", "0", NULL));
-    assert(!gm_vs_shadow_consumer_enabled(false, false, "vram-shadow", "1", NULL));
-    assert(!gm_vs_shadow_consumer_enabled(true, true, "vram-shadow", "1", NULL));
-    assert(!gm_vs_shadow_consumer_enabled(true, false, "vram-shadow", "1", "1"));
-    assert(gm_vs_shadow_consumer_enabled(true, false, "vram-shadow", NULL, NULL));
-    assert(gm_vs_shadow_consumer_enabled(true, false, NULL, "1", NULL));
-    assert(gm_vs_force_dram_sync_active("1"));
-    assert(!gm_vs_force_dram_sync_active("0"));
-    assert(!gm_vs_force_dram_sync_active(NULL));
-
+static void test_ws_vram_idle_flush_quiescence(void) {
     mock_vk_state_t mock;
     mock_vk_init(&mock);
     mock_vk_bind_current(&mock);
@@ -374,134 +228,29 @@ static void test_ws_shadow_consumer_quiescence_and_capture(void) {
 
     gm_vk_device_t vkd;
     assert(gm_vk_device_open(&vkd, &vk, &plat, true) == VK_SUCCESS);
-
     gm_memory_pool_t pool;
     gm_memory_pool_init(&pool, &vkd, 0u);
-
     gm_vram_surf_cache_t vc;
     gm_vs_cache_init(&vc, &vkd, &pool, true, false);
-    /* Default OFF immediately after gm_vs_cache_init. */
-    assert(!vc.shadow_consumer_enabled);
 
-    mock_shadow_ctx_t sctx = {
-        .vkd = &vkd,
-        .active = true,
-        .sid = 501u,
-        .bo_handle = 0x40000010u,
-        .bo_size = 8ull << 20,
-        .seed = 1ull,
-        .last_submit_ns = 100000000ull,
-        .dram_coherent = 0u,
-    };
-    gm_vs_shadow_ops_t sops = {
-        .ctx = &sctx,
-        .shadow_seed = mock_shadow_seed_cb,
-        .shadow_bind = mock_shadow_bind_cb,
-        .import_shadow_bo = mock_shadow_import_cb,
-        .release_shadow_img = mock_shadow_release_cb,
-    };
-
-    /* With shadow consumer still OFF, try_bind_shadow falls back cleanly. */
     VkImage img = VK_NULL_HANDLE;
-    uint64_t vs_id = 0ull, seed = 0ull;
-    assert(gm_vs_cache_try_bind_shadow(&vc, 501u, 1920u, 1080u, 80u,
-                                       "WindowServerComposite", 105000000ull,
-                                       &img, &vs_id, &seed) == VK_ERROR_FEATURE_NOT_PRESENT);
-
-    /* Enable explicit opt-in WindowServer shadow consumer. */
-    gm_vs_cache_configure_shadow(&vc, true, false, &sops);
-    assert(vc.shadow_consumer_enabled);
-
-    /* First bind queries seed, binds CONSUMER_WS, imports read-only VkImage. */
-    assert(gm_vs_cache_try_bind_shadow(&vc, 501u, 1920u, 1080u, 80u,
-                                       "WindowServerComposite", 105000000ull,
-                                       &img, &vs_id, &seed) == VK_SUCCESS);
-    assert(img != VK_NULL_HANDLE && vs_id != 0ull && seed == 1ull);
-    assert(sctx.query_calls == 1u && sctx.bind_calls == 1u && sctx.import_calls == 1u);
-    VkImage first_img = img;
-
-    /* Second bind with unchanged seed hits cache without re-binding or re-importing. */
-    assert(gm_vs_cache_try_bind_shadow(&vc, 501u, 1920u, 1080u, 80u,
-                                       "WindowServerComposite", 106000000ull,
-                                       &img, &vs_id, &seed) == VK_SUCCESS);
-    assert(img == first_img && seed == 1ull);
-    assert(vc.shadow_hits == 1u && sctx.bind_calls == 1u && sctx.import_calls == 1u);
-    gm_vs_cache_put(&vc, vs_id);
+    uint64_t vs_id = 0ull;
+    assert(gm_vs_cache_observe_and_bind(&vc, 501u, 1920u, 1080u, 80u, "WindowServerComposite",
+                                        100000000ull, &img, &vs_id) == VK_INCOMPLETE);
+    assert(gm_vs_cache_observe_and_bind(&vc, 501u, 1920u, 1080u, 80u, "WindowServerComposite",
+                                        100001000ull, &img, &vs_id) == VK_SUCCESS);
+    gm_vs_cache_mark_dirty(&vc, vs_id, 100001000ull);
     gm_vs_cache_put(&vc, vs_id);
 
-    /* Producer bumps seed (same BO handle) -> rebinds shadow_seed without re-importing VkImage. */
-    sctx.seed = 2ull;
-    sctx.last_submit_ns = 120000000ull;
-    assert(gm_vs_cache_try_bind_shadow(&vc, 501u, 1920u, 1080u, 80u,
-                                       "WindowServerComposite", 121000000ull,
-                                       &img, &vs_id, &seed) == VK_SUCCESS);
-    assert(img == first_img && seed == 2ull);
-    assert(sctx.bind_calls == 2u && sctx.import_calls == 1u);
-    gm_vs_cache_put(&vc, vs_id);
-
-    /* Producer resizes (new BO handle) -> re-imports VkImage and releases old unreferenced image cleanly. */
-    sctx.seed = 3ull;
-    sctx.bo_handle = 0x40000020u;
-    sctx.last_submit_ns = 130000000ull;
-    assert(gm_vs_cache_try_bind_shadow(&vc, 501u, 1920u, 1080u, 80u,
-                                       "WindowServerComposite", 131000000ull,
-                                       &img, &vs_id, &seed) == VK_SUCCESS);
-    assert(img != VK_NULL_HANDLE && img != first_img && seed == 3ull);
-    assert(sctx.import_calls == 2u && sctx.release_calls == 1u);
-    gm_vs_cache_put(&vc, vs_id);
-
-    /* Guardrail #4: 50 ms quiescence prevents flush during active WindowServer compositing. */
+    /* Active compositor submit within 50 ms defers idle flush via quiesce_deferrals. */
     gm_vs_cache_note_submit(&vc, 140000000ull);
-    flush_ctx_t fc = { 0 };
-    assert(gm_vs_cache_flush_shadow_idle(&vc, 140000000ull + 49999999ull,
-                                         false, on_vs_shadow_flush_ok, &fc) == 0u);
-    assert(fc.flushed_count == 0u && vc.shadow_quiesce_deferrals >= 1u && sctx.dram_sync_calls == 0u);
+    flush_ctx_t fc = { 0, 0 };
+    assert(gm_vs_cache_flush_idle(&vc, 160000000ull, on_vs_flush, &fc) == 0u);
+    assert(fc.flushed_count == 0u && vc.quiesce_deferrals == 1u);
 
-    /* Honest coherence guard: NULL or false-returning no-op flush_cb NEVER sends DRAM_SYNCED
-     * or falsely marks shadow_dram_coherent = true. */
-    assert(gm_vs_cache_flush_shadow_idle(&vc, 140000000ull + GM_VS_IDLE_FLUSH_NS,
-                                         false, NULL, NULL) == 0u);
-    assert(sctx.dram_sync_calls == 0u && sctx.dram_coherent == 0u);
-    assert(gm_vs_cache_flush_shadow_idle(&vc, 140000000ull + GM_VS_IDLE_FLUSH_NS,
-                                         false, on_vs_shadow_flush_noop, &fc) == 0u);
-    assert(fc.flushed_count == 0u && sctx.dram_sync_calls == 0u && sctx.dram_coherent == 0u);
-
-    /* Once lastSubmitNs + 50 ms elapses and real writeback succeeds, DRAM_SYNCED is signaled. */
-    assert(gm_vs_cache_flush_shadow_idle(&vc, 140000000ull + GM_VS_IDLE_FLUSH_NS,
-                                         false, on_vs_shadow_flush_ok, &fc) == 1u);
-    assert(fc.flushed_count == 1u && fc.last_sid == 501u && sctx.dram_sync_calls == 1u &&
-           sctx.dram_coherent == 1u);
-
-    /* Guardrail #4: New frame followed by active SCStream capture immediately flushes & falls back to DRAM. */
-    sctx.seed = 4ull;
-    sctx.dram_coherent = 0u;
-    sctx.last_submit_ns = 250000000ull;
-    assert(gm_vs_cache_try_bind_shadow(&vc, 501u, 1920u, 1080u, 80u,
-                                       "WindowServerComposite", 251000000ull,
-                                       &img, &vs_id, &seed) == VK_SUCCESS);
-    gm_vs_cache_put(&vc, vs_id);
-    gm_vs_cache_note_submit(&vc, 252000000ull);
-    assert(gm_vs_cache_flush_shadow_idle(&vc, 253000000ull, true, on_vs_shadow_flush_ok, &fc) == 1u);
-    assert(fc.flushed_count == 2u && sctx.dram_sync_calls == 2u);
-
-    /* Capture caller trying to bind shadow is immediately excluded & unbound -> DRAM IOSurface path. */
-    assert(gm_vs_cache_try_bind_shadow(&vc, 501u, 1920u, 1080u, 80u,
-                                       "SCStreamFrameCapture", 254000000ull,
-                                       &img, &vs_id, &seed) == VK_ERROR_NOT_PERMITTED_KHR);
-    assert(img == VK_NULL_HANDLE && vc.capture_exclusions == 1u && sctx.unbind_calls == 1u &&
-           sctx.release_calls == 2u);
-
-    /* Non-shadow surface (unknown sid) falls back cleanly to DRAM path. */
-    assert(gm_vs_cache_try_bind_shadow(&vc, 999u, 1920u, 1080u, 80u,
-                                       "WindowServerComposite", 260000000ull,
-                                       &img, &vs_id, &seed) == VK_ERROR_FEATURE_NOT_PRESENT);
-
-    /* GARNET_WSI_FORCE_DRAM_SYNC=1 forces immediate DRAM fallback even for non-capture callers. */
-    gm_vs_cache_configure_shadow(&vc, true, true, &sops);
-    assert(!vc.shadow_consumer_enabled && vc.shadow_force_dram_sync);
-    assert(gm_vs_cache_try_bind_shadow(&vc, 501u, 1920u, 1080u, 80u,
-                                       "WindowServerComposite", 261000000ull,
-                                       &img, &vs_id, &seed) == VK_ERROR_NOT_PERMITTED_KHR);
+    /* After 50 ms quiescence past last_submit_ns, idle flush runs once. */
+    assert(gm_vs_cache_flush_idle(&vc, 140000000ull + GM_VS_IDLE_FLUSH_NS, on_vs_flush, &fc) == 1u);
+    assert(fc.flushed_count == 1u && fc.last_sid == 501u);
 
     gm_vs_cache_destroy(&vc);
     gm_memory_pool_destroy(&pool);
@@ -594,87 +343,6 @@ static void test_v021_vs_cache_refcnt_eviction_and_unlock_flush(void) {
     mock_vk_destroy(&mock);
 }
 
-static void test_abi20_multi_consumer_shadow_and_pressure(void) {
-    mock_vk_state_t mock;
-    mock_vk_init(&mock);
-    mock_vk_bind_current(&mock);
-
-    gm_vk_dispatch_t vk;
-    gm_platform_ops_t plat;
-    mock_vk_fill_dispatch(&vk);
-    mock_vk_fill_platform(&mock, &plat);
-
-    gm_vk_device_t vkd;
-    assert(gm_vk_device_open(&vkd, &vk, &plat, false) == VK_SUCCESS);
-    gm_memory_pool_t pool;
-    gm_memory_pool_init(&pool, &vkd, 0u);
-
-    /* Non-WindowServer app process using ABI 2.0 multi-consumer shadow. */
-    gm_vram_surf_cache_t vc;
-    gm_vs_cache_init(&vc, &vkd, &pool, false, false);
-    assert(!vc.enabled && !vc.is_ws);
-
-    mock_shadow_ctx_t sctx = {
-        .vkd = &vkd,
-        .active = true,
-        .sid = 707u,
-        .bo_handle = 0x40000033u,
-        .bo_size = 4ull << 20,
-        .seed = 10ull,
-        .generation = 1ull,
-        .fence_token = UINT64_C(0x1122334455667788),
-        .fence_value = 99ull,
-    };
-    gm_vs_shadow_ops_t sops = {
-        .ctx = &sctx,
-        .shadow_seed = mock_shadow_seed_cb,
-        .shadow_bind = mock_shadow_bind_cb,
-        .import_shadow_bo = mock_shadow_import_cb,
-        .release_shadow_img = mock_shadow_release_cb,
-    };
-    gm_vs_cache_configure_shadow_v2(&vc, true, true, false, &sops);
-    assert(vc.shadow_consumer_enabled && vc.shadow_multi_consumer);
-
-    /* Missing page-ownership proof (host_va == 0) is rejected fail-closed. */
-    VkImage img = VK_NULL_HANDLE;
-    uint64_t vs_id = 0ull, seed = 0ull, ftok = 0ull, fval = 0ull;
-    assert(gm_vs_cache_try_bind_shadow_ex(&vc, 707u, 1280u, 720u, 80u,
-                                          0ull, 0ull, "AppConsumer", 1000ull,
-                                          &img, &vs_id, &seed, &ftok, &fval) == VK_ERROR_NOT_PERMITTED_KHR);
-
-    /* Valid 4 KiB-aligned page proof binds with GARNET_SHADOW_F_CONSUMER and returns fence metadata. */
-    assert(gm_vs_cache_try_bind_shadow_ex(&vc, 707u, 1280u, 720u, 80u,
-                                          0x100000ull, 4ull << 20, "AppConsumer", 2000ull,
-                                          &img, &vs_id, &seed, &ftok, &fval) == VK_SUCCESS);
-    assert(img != VK_NULL_HANDLE && seed == 10ull);
-    assert(sctx.last_bind_flags == GARNET_SHADOW_F_CONSUMER && sctx.last_bind_host_va == 0x100000ull);
-    assert(ftok == UINT64_C(0x1122334455667788) && fval == 99ull);
-    gm_vs_cache_put(&vc, vs_id);
-
-    /* Generation change forces fresh import even when bo_handle is reused. */
-    sctx.seed = 11ull;
-    sctx.generation = 2ull;
-    VkImage img2 = VK_NULL_HANDLE;
-    assert(gm_vs_cache_try_bind_shadow_ex(&vc, 707u, 1280u, 720u, 80u,
-                                          0x100000ull, 4ull << 20, "AppConsumer", 3000ull,
-                                          &img2, &vs_id, &seed, &ftok, &fval) == VK_SUCCESS);
-    assert(img2 != VK_NULL_HANDLE && img2 != img && sctx.import_calls == 2u && sctx.release_calls == 1u);
-    gm_vs_cache_put(&vc, vs_id);
-
-    /* CRITICAL VRAM pressure suppresses shadow bind and evicts active shadow entry. */
-    gm_vs_cache_set_vram_pressure(&vc, 2u);
-    assert(gm_vs_cache_try_bind_shadow_ex(&vc, 707u, 1280u, 720u, 80u,
-                                          0x100000ull, 4ull << 20, "AppConsumer", 4000ull,
-                                          &img, &vs_id, &seed, &ftok, &fval) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
-    assert(sctx.unbind_calls == 1u && sctx.release_calls == 2u);
-
-    gm_vs_cache_destroy(&vc);
-    gm_memory_pool_destroy(&pool);
-    gm_vk_device_close(&vkd);
-    assert(mock_vk_assert_no_leaks(&mock));
-    mock_vk_destroy(&mock);
-}
-
 static void count_flush_one_cb(void *ctx, const gm_vram_surf_entry_t *e) {
     uint32_t *n = (uint32_t *)ctx;
     if (n && e && e->opt_img != VK_NULL_HANDLE) (*n)++;
@@ -748,118 +416,6 @@ static void test_class1_display_vram_bind_and_layout(void) {
 }
 
 typedef struct {
-    gm_vram_surf_cache_t *vc;
-    mock_vk_state_t      *mock;
-    pthread_barrier_t    *barrier;
-    uint32_t              sid;
-    uint32_t              width;
-    uint32_t              height;
-    VkResult              rc;
-    VkImage               img;
-    uint64_t              vs_id;
-    uint64_t              seed;
-    uint64_t              ftok;
-    uint64_t              fval;
-} concurrent_bind_arg_t;
-
-static void *concurrent_shadow_bind_thread(void *arg) {
-    concurrent_bind_arg_t *a = (concurrent_bind_arg_t *)arg;
-    mock_vk_bind_current(a->mock);
-    pthread_barrier_wait(a->barrier);
-    a->rc = gm_vs_cache_try_bind_shadow_ex(a->vc, a->sid, a->width, a->height, 80u,
-                                           0ull, 0ull, "WindowServerComposite", 5000000ull,
-                                           &a->img, &a->vs_id, &a->seed, &a->ftok, &a->fval);
-    return NULL;
-}
-
-static void test_fullbar_default_on_atomic_bind_pitch_and_concurrent_miss(void) {
-    /* 1. Full-BAR WindowServer default-ON gate + opt-outs + Small-BAR/non-WS fail-closed. */
-    assert(gm_vs_shadow_consumer_enabled_v2(true, false, true, true, true, NULL, NULL, NULL, NULL));
-    assert(gm_vs_shadow_consumer_enabled_v2(true, false, true, true, true, "vram-shadow", NULL, "1", "0"));
-    assert(!gm_vs_shadow_consumer_enabled_v2(false, false, true, true, true, NULL, NULL, NULL, NULL));
-    assert(!gm_vs_shadow_consumer_enabled_v2(true, true, true, true, true, NULL, NULL, NULL, NULL));
-    assert(!gm_vs_shadow_consumer_enabled_v2(true, false, false, true, true, NULL, NULL, NULL, NULL));
-    assert(!gm_vs_shadow_consumer_enabled_v2(true, false, true, false, true, NULL, NULL, NULL, NULL));
-    assert(!gm_vs_shadow_consumer_enabled_v2(true, false, true, true, false, NULL, NULL, NULL, NULL));
-    assert(!gm_vs_shadow_consumer_enabled_v2(true, false, true, true, true, "iosurface", NULL, NULL, NULL));
-    assert(!gm_vs_shadow_consumer_enabled_v2(true, false, true, true, true, "metal", NULL, NULL, NULL));
-    assert(!gm_vs_shadow_consumer_enabled_v2(true, false, true, true, true, NULL, "0", NULL, NULL));
-    assert(!gm_vs_shadow_consumer_enabled_v2(true, false, true, true, true, NULL, NULL, "0", NULL));
-    assert(!gm_vs_shadow_consumer_enabled_v2(true, false, true, true, true, NULL, NULL, NULL, "1"));
-
-    mock_vk_state_t mock;
-    mock_vk_init(&mock);
-    mock_vk_bind_current(&mock);
-    gm_vk_dispatch_t vk;
-    gm_platform_ops_t plat;
-    mock_vk_fill_dispatch(&vk);
-    mock_vk_fill_platform(&mock, &plat);
-
-    gm_vk_device_t vkd;
-    assert(gm_vk_device_open(&vkd, &vk, &plat, true) == VK_SUCCESS);
-    gm_memory_pool_t pool;
-    gm_memory_pool_init(&pool, &vkd, 0u);
-    gm_vram_surf_cache_t vc;
-    gm_vs_cache_init(&vc, &vkd, &pool, true, false);
-
-    /* 2. Atomic 64 B SHADOW_BIND metadata supersedes stale QUERY fields and propagates
-     *    canonical 256B-aligned linear row pitch (e.g. 1000px BGRA -> 4096 B) to import_shadow_bo. */
-    mock_shadow_ctx_t sctx = {
-        .vkd = &vkd,
-        .active = true,
-        .sid = 888u,
-        .bo_handle = 0x50000010u,
-        .bo_size = 4096ull * 800ull,
-        .seed = 5ull,
-        .generation = 1ull,
-        .fence_token = UINT64_C(0x1111),
-        .fence_value = 10ull,
-        .bind_fence_token = UINT64_C(0x2222),
-        .bind_fence_value = 42ull,
-        .pitch_bytes = 4096u,
-        .last_submit_ns = 9000000ull,
-        .dram_coherent = 0u,
-        .bind_delay_us = 20000u,
-    };
-    gm_vs_shadow_ops_t sops = {
-        .ctx = &sctx,
-        .shadow_seed = mock_shadow_seed_cb,
-        .shadow_bind = mock_shadow_bind_cb,
-        .import_shadow_bo = mock_shadow_import_cb,
-        .release_shadow_img = mock_shadow_release_cb,
-    };
-    gm_vs_cache_configure_shadow_v2(&vc, true, false, false, &sops);
-
-    /* 3. Concurrent 2-thread miss on the same IOSurface triggers ONLY 1 bind + 1 import + 0 unbinds. */
-    pthread_barrier_t barrier;
-    assert(pthread_barrier_init(&barrier, NULL, 2u) == 0);
-    concurrent_bind_arg_t a0 = { .vc = &vc, .mock = &mock, .barrier = &barrier, .sid = 888u, .width = 1000u, .height = 800u };
-    concurrent_bind_arg_t a1 = { .vc = &vc, .mock = &mock, .barrier = &barrier, .sid = 888u, .width = 1000u, .height = 800u };
-    pthread_t t0, t1;
-    assert(pthread_create(&t0, NULL, concurrent_shadow_bind_thread, &a0) == 0);
-    assert(pthread_create(&t1, NULL, concurrent_shadow_bind_thread, &a1) == 0);
-    pthread_join(t0, NULL);
-    pthread_join(t1, NULL);
-    pthread_barrier_destroy(&barrier);
-
-    assert(a0.rc == VK_SUCCESS && a1.rc == VK_SUCCESS);
-    assert(a0.img != VK_NULL_HANDLE && a0.img == a1.img && a0.vs_id == a1.vs_id);
-    assert(a0.seed == 5ull && a1.seed == 5ull);
-    assert(a0.ftok == UINT64_C(0x2222) && a0.fval == 42ull);
-    assert(a1.ftok == UINT64_C(0x2222) && a1.fval == 42ull);
-    assert(sctx.last_import_bpr == 4096u);
-    assert(sctx.bind_calls == 1u && sctx.import_calls == 1u && sctx.unbind_calls == 0u);
-    gm_vs_cache_put(&vc, a0.vs_id);
-    gm_vs_cache_put(&vc, a1.vs_id);
-
-    gm_vs_cache_destroy(&vc);
-    gm_memory_pool_destroy(&pool);
-    gm_vk_device_close(&vkd);
-    assert(mock_vk_assert_no_leaks(&mock));
-    mock_vk_destroy(&mock);
-}
-
-typedef struct {
     uint32_t    import_calls;
     uint32_t    destroy_calls;
     VkSemaphore last_destroyed;
@@ -881,18 +437,7 @@ static void mock_fence_destroy_cb(void *ctx, VkSemaphore sem) {
     m->last_destroyed = sem;
 }
 
-static void test_shadow_refcnt_deferred_retire_fence_lru_and_nonws_gates(void) {
-    /* 1. Non-WS explicit opt-in must honor all kill-switches (iosurface/metal/zero_copy=0/force_dram=1). */
-    assert(!gm_vs_shadow_nonws_consumer_enabled(false, true, true, NULL, NULL, NULL, NULL));
-    assert(gm_vs_shadow_nonws_consumer_enabled(false, true, true, "vram-shadow", NULL, NULL, NULL));
-    assert(gm_vs_shadow_nonws_consumer_enabled(false, true, true, NULL, "1", NULL, NULL));
-    assert(!gm_vs_shadow_nonws_consumer_enabled(false, true, true, "iosurface", "1", NULL, NULL));
-    assert(!gm_vs_shadow_nonws_consumer_enabled(false, true, true, "metal", "1", NULL, NULL));
-    assert(!gm_vs_shadow_nonws_consumer_enabled(false, true, true, "vram-shadow", "1", "0", NULL));
-    assert(!gm_vs_shadow_nonws_consumer_enabled(false, true, true, "vram-shadow", "0", NULL, NULL));
-    assert(!gm_vs_shadow_nonws_consumer_enabled(false, true, true, "vram-shadow", "1", NULL, "1"));
-    assert(!gm_vs_shadow_nonws_consumer_enabled(false, false, true, "vram-shadow", "1", NULL, NULL));
-
+static void test_shadow_fence_cache_lru_and_deferred_reap(void) {
     mock_vk_state_t mock;
     mock_vk_init(&mock);
     gm_vk_dispatch_t vk;
@@ -904,74 +449,6 @@ static void test_shadow_refcnt_deferred_retire_fence_lru_and_nonws_gates(void) {
     assert(gm_vk_device_open(&vkd, &vk, &plat, true) == VK_SUCCESS);
     gm_memory_pool_t pool;
     gm_memory_pool_init(&pool, &vkd, 64ull << 20);
-
-    /* 2. Shadow QUERY miss & capture eviction while refcnt > 0 never synchronously destroy VkImage. */
-    gm_vram_surf_cache_t vc;
-    gm_vs_cache_init(&vc, &vkd, &pool, true, false);
-    mock_shadow_ctx_t sctx = {
-        .vkd = &vkd,
-        .active = true,
-        .sid = 901u,
-        .bo_handle = 0x60000001u,
-        .bo_size = 4096ull * 64ull,
-        .seed = 1ull,
-        .generation = 1ull,
-        .pitch_bytes = 4096u,
-        .last_submit_ns = 1000000ull,
-    };
-    gm_vs_shadow_ops_t sops = {
-        .ctx = &sctx,
-        .shadow_seed = mock_shadow_seed_cb,
-        .shadow_bind = mock_shadow_bind_cb,
-        .import_shadow_bo = mock_shadow_import_cb,
-        .release_shadow_img = mock_shadow_release_cb,
-    };
-    gm_vs_cache_configure_shadow_v2(&vc, true, false, false, &sops);
-
-    VkImage img1 = VK_NULL_HANDLE;
-    uint64_t vs1 = 0ull, seed1 = 0ull;
-    assert(gm_vs_cache_try_bind_shadow(&vc, 901u, 64u, 64u, 80u, "WindowServer",
-                                       2000000ull, &img1, &vs1, &seed1) == VK_SUCCESS);
-    assert(img1 != VK_NULL_HANDLE && vs1 != 0ull && sctx.release_calls == 0u);
-
-    /* Producer disappears (QUERY miss) while texture still holds refcnt == 1 -> tombstoned, 0 destroys. */
-    sctx.active = false;
-    VkImage img_miss = VK_NULL_HANDLE;
-    uint64_t vs_miss = 0ull, seed_miss = 0ull;
-    assert(gm_vs_cache_try_bind_shadow(&vc, 901u, 64u, 64u, 80u, "WindowServer",
-                                       3000000ull, &img_miss, &vs_miss, &seed_miss) ==
-           VK_ERROR_FEATURE_NOT_PRESENT);
-    assert(sctx.release_calls == 0u);
-
-    /* Advance submitted_serial to simulate in-flight GPU work; dropping refcnt to 0 still defers release! */
-    uint64_t ser1 = gm_memory_pool_next_serial(&pool);
-    gm_vs_cache_put(&vc, vs1);
-    assert(sctx.release_calls == 0u);
-
-    /* Completing + reaping ser1 executes the deferred shadow image destroy cleanly. */
-    gm_memory_pool_complete_serial(&pool, ser1);
-    gm_memory_pool_reap(&pool, ser1, 4000000ull);
-    assert(sctx.release_calls == 1u && sctx.unbind_calls == 0u);
-
-    /* Capture eviction while refcnt > 0 also tombstones and defers UNBIND + image destroy. */
-    sctx.active = true;
-    sctx.seed = 2ull;
-    VkImage img2 = VK_NULL_HANDLE;
-    uint64_t vs2 = 0ull, seed2 = 0ull;
-    assert(gm_vs_cache_try_bind_shadow(&vc, 901u, 64u, 64u, 80u, "WindowServer",
-                                       5000000ull, &img2, &vs2, &seed2) == VK_SUCCESS);
-    assert(gm_vs_cache_try_bind_shadow(&vc, 901u, 64u, 64u, 80u, "SCStreamCapture",
-                                       6000000ull, &img_miss, &vs_miss, &seed_miss) ==
-           VK_ERROR_NOT_PERMITTED_KHR);
-    assert(sctx.release_calls == 1u && sctx.unbind_calls == 0u);
-    uint64_t ser2 = gm_memory_pool_next_serial(&pool);
-    gm_vs_cache_put(&vc, vs2);
-    assert(sctx.release_calls == 1u && sctx.unbind_calls == 0u);
-    gm_memory_pool_complete_serial(&pool, ser2);
-    gm_memory_pool_reap(&pool, ser2, 7000000ull);
-    assert(sctx.release_calls == 2u && sctx.unbind_calls == 1u);
-
-    gm_vs_cache_destroy(&vc);
 
     /* 3. Refcounted shadow fence cache: never evicts pinned (refcnt > 0) semaphores; revives pending-reap. */
     mock_fence_cache_ctx_t fctx;
@@ -2248,12 +1725,10 @@ int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
     test_impcache_and_hic_bounds();
-    test_ws_shadow_consumer_quiescence_and_capture();
+    test_ws_vram_idle_flush_quiescence();
     test_v021_vs_cache_refcnt_eviction_and_unlock_flush();
-    test_abi20_multi_consumer_shadow_and_pressure();
     test_class1_display_vram_bind_and_layout();
-    test_fullbar_default_on_atomic_bind_pitch_and_concurrent_miss();
-    test_shadow_refcnt_deferred_retire_fence_lru_and_nonws_gates();
+    test_shadow_fence_cache_lru_and_deferred_reap();
     test_vs_cache_ios_owner_retain_evict_and_destroy();
     test_class2_storage_barrier_leak_fix_and_pressure_caps();
     test_lock_order_nested_pool_alloc_and_capture_syms();
