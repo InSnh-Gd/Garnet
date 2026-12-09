@@ -1011,6 +1011,61 @@ static BOOL gm_device_mock_or_test_mode(void) {
                                                       iosurface:iosurface plane:plane];
 }
 
+/* Called by -[_MTLDevice newSharedTextureWithDescriptor:] to build the IOSurfaceCreate
+ * properties dictionary (+1 retained NSMutableDictionary under ARC copy-family rules).
+ * _MTLDevice appends its kMetal* metadata (including kMetalRegistryID) before IOSurfaceCreate,
+ * enabling -[MTLIOAccelTexture newSharedTextureHandle] and -[MTLDevice newSharedTextureWithHandle:]. */
+- (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescriptor *)desc {
+    if (!desc) return nil;
+    if (desc.width > UINT32_MAX || desc.height > UINT32_MAX || desc.depth > UINT32_MAX ||
+        desc.mipmapLevelCount > UINT32_MAX || desc.arrayLength > UINT32_MAX ||
+        desc.sampleCount > UINT32_MAX) {
+        return nil;
+    }
+    if ([desc respondsToSelector:@selector(swizzle)]) {
+        MTLTextureSwizzleChannels swz = desc.swizzle;
+        if (!gm_tex_swizzle_valid((uint8_t)swz.red, (uint8_t)swz.green,
+                                  (uint8_t)swz.blue, (uint8_t)swz.alpha)) {
+            return nil;
+        }
+    }
+    const RDNA4Fmt *fmt = rdna4_fmt(desc.pixelFormat);
+    if (!fmt) return nil;
+    const NSUInteger linearAlign = [self minimumLinearTextureAlignmentForPixelFormat:desc.pixelFormat];
+    const uint32_t max2D = (RDNA4R.ok && RDNA4R.lim.maxImageDimension2D > 0u &&
+                            RDNA4R.lim.maxImageDimension2D < 16384u)
+        ? RDNA4R.lim.maxImageDimension2D
+        : 16384u;
+    gm_shared_tex_iosurface_props_t lay;
+    if (!gm_shared_tex_iosurface_layout((uint32_t)desc.textureType,
+                                        (uint32_t)desc.pixelFormat,
+                                        (uint32_t)desc.width,
+                                        (uint32_t)desc.height,
+                                        (uint32_t)desc.depth,
+                                        (uint32_t)desc.mipmapLevelCount,
+                                        (uint32_t)desc.arrayLength,
+                                        (uint32_t)desc.sampleCount,
+                                        (uint32_t)fmt->bpp,
+                                        (fmt->flags & RDNA4F_BC) != 0u,
+                                        rdna4_fmt_ds(desc.pixelFormat) != NULL,
+                                        (uint64_t)linearAlign,
+                                        max2D,
+                                        &lay)) {
+        return nil;
+    }
+    NSMutableDictionary *props = [[NSMutableDictionary alloc] initWithCapacity:8u];
+    if (!props) return nil;
+    props[(__bridge NSString *)kIOSurfaceWidth]           = @(lay.width);
+    props[(__bridge NSString *)kIOSurfaceHeight]          = @(lay.height);
+    props[(__bridge NSString *)kIOSurfaceBytesPerElement] = @(lay.bytes_per_element);
+    props[(__bridge NSString *)kIOSurfaceBytesPerRow]     = @(lay.bytes_per_row);
+    props[(__bridge NSString *)kIOSurfaceAllocSize]       = @(lay.alloc_size);
+    if (lay.iosurface_pixel_format != 0u) {
+        props[(__bridge NSString *)kIOSurfacePixelFormat] = @(lay.iosurface_pixel_format);
+    }
+    return props;
+}
+
 static pthread_once_t g_noCopyTilePoolOnce = PTHREAD_ONCE_INIT;
 static BOOL           g_noCopyTilePoolEnabled = YES;
 

@@ -1974,11 +1974,11 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
         t = valid; t.max_dim_2d = 0u; assert(!gm_ioaccel_tex_preflight_ok(&t));
     }
 
-    /* 6. Invalid storageMode (Private / Memoryless / unknown) and compressed / depth-stencil. */
+    /* 6. storageMode (Shared/Managed/Private valid; Memoryless/unknown rejected) and BC/DS. */
     {
         gm_ioaccel_tex_preflight_t t = valid;
         t.storage_mode = GM_STORAGE_PRIVATE;
-        assert(!gm_ioaccel_tex_preflight_ok(&t));
+        assert(gm_ioaccel_tex_preflight_ok(&t));
         t.storage_mode = GM_STORAGE_MEMORYLESS;
         assert(!gm_ioaccel_tex_preflight_ok(&t));
         t.storage_mode = 4u;
@@ -2141,6 +2141,106 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
         assert(!gm_buf_tex_fallback_skip_zero_ok(GM_TEX_3D, 1u, 1u, 1u, 1u));
         assert(!gm_buf_tex_fallback_skip_zero_ok(GM_TEX_2D_ARRAY, 1u, 1u, 1u, 1u));
         assert(!gm_buf_tex_fallback_skip_zero_ok(GM_TEX_CUBE, 1u, 1u, 1u, 1u));
+    }
+
+    /* 11. Shared-texture IOSurface layout (copyIOSurfaceSharedTextureProperties:) and
+     * end-to-end round-trip into Path A preflight with MTLStorageModePrivate. */
+    {
+        gm_shared_tex_iosurface_props_t lay;
+        assert(!gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_BGRA8Unorm, 256u, 256u, 1u,
+                                               1u, 1u, 1u, 4u, false, false, 256ull, 16384u, NULL));
+
+        /* Unaligned width (16x16 BGRA8 -> min 64B -> aligned up to 256B, page-aligned 4096B). */
+        assert(gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_BGRA8Unorm, 16u, 16u, 1u,
+                                              1u, 1u, 1u, 4u, false, false, 256ull, 16384u, &lay));
+        assert(lay.width == 16u && lay.height == 16u && lay.bytes_per_element == 4u);
+        assert(lay.bytes_per_row == 256u && lay.alloc_size == 4096ull);
+        assert(lay.iosurface_pixel_format == 0x42475241u); /* 'BGRA' */
+
+        /* Round-trip into Path A preflight with MTLStorageModePrivate MUST succeed. */
+        gm_ioaccel_tex_preflight_t rt = {
+            .texture_type = GM_TEX_2D,
+            .storage_mode = GM_STORAGE_PRIVATE,
+            .width = lay.width,
+            .height = lay.height,
+            .depth = 1u,
+            .mipmap_level_count = 1u,
+            .array_length = 1u,
+            .sample_count = 1u,
+            .plane = 0u,
+            .plane_count = 0u,
+            .plane_width = lay.width,
+            .plane_height = lay.height,
+            .bytes_per_block = lay.bytes_per_element,
+            .block_dim = 1u,
+            .is_compressed = false,
+            .is_depth_stencil = false,
+            .bytes_per_row = lay.bytes_per_row,
+            .plane_offset = 0ull,
+            .alloc_size = lay.alloc_size,
+            .linear_align = 256ull,
+            .max_dim_2d = 16384u,
+        };
+        assert(gm_ioaccel_tex_preflight_ok(&rt));
+
+        /* Non-power-of-two 300x200 BGRA8: minRow=1200 -> bpr=1280, allocSize=align4k(256000)=258048. */
+        assert(gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_RGBA8Unorm_sRGB, 300u, 200u, 1u,
+                                              1u, 1u, 1u, 4u, false, false, 256ull, 16384u, &lay));
+        assert(lay.bytes_per_row == 1280u && lay.alloc_size == 258048ull);
+        assert(lay.iosurface_pixel_format == 0x52474241u); /* 'RGBA' */
+
+        /* FourCC coverage: RGBA16F, BGR10A2, RGB10A2, R8, RG8, and generic RGBA32F (FourCC 0). */
+        assert(gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_RGBA16Float, 64u, 64u, 1u,
+                                              1u, 1u, 1u, 8u, false, false, 256ull, 16384u, &lay));
+        assert(lay.bytes_per_row == 512u && lay.iosurface_pixel_format == 0x52476841u);
+        assert(gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_BGR10A2Unorm, 64u, 64u, 1u,
+                                              1u, 1u, 1u, 4u, false, false, 256ull, 16384u, &lay));
+        assert(lay.iosurface_pixel_format == 0x6C313072u);
+        assert(gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_RGB10A2Unorm, 64u, 64u, 1u,
+                                              1u, 1u, 1u, 4u, false, false, 256ull, 16384u, &lay));
+        assert(lay.iosurface_pixel_format == 0x5231306Bu);
+        assert(gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_R8Unorm, 64u, 64u, 1u,
+                                              1u, 1u, 1u, 1u, false, false, 256ull, 16384u, &lay));
+        assert(lay.bytes_per_row == 256u && lay.iosurface_pixel_format == 0x4C303038u);
+        assert(gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_RG8Unorm, 64u, 64u, 1u,
+                                              1u, 1u, 1u, 2u, false, false, 256ull, 16384u, &lay));
+        assert(lay.bytes_per_row == 256u && lay.iosurface_pixel_format == 0x32433038u);
+        assert(gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_RGBA32Float, 64u, 64u, 1u,
+                                              1u, 1u, 1u, 16u, false, false, 256ull, 16384u, &lay));
+        assert(lay.bytes_per_row == 1024u && lay.iosurface_pixel_format == 0u);
+
+        /* Reject non-2D, mipmapped, array, MSAA, 3D, compressed, depth/stencil, and out-of-bounds. */
+        assert(!gm_shared_tex_iosurface_layout(GM_TEX_3D, GM_PF_BGRA8Unorm, 64u, 64u, 1u,
+                                               1u, 1u, 1u, 4u, false, false, 256ull, 16384u, &lay));
+        assert(!gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_BGRA8Unorm, 64u, 64u, 1u,
+                                               2u, 1u, 1u, 4u, false, false, 256ull, 16384u, &lay));
+        assert(!gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_BGRA8Unorm, 64u, 64u, 1u,
+                                               1u, 2u, 1u, 4u, false, false, 256ull, 16384u, &lay));
+        assert(!gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_BGRA8Unorm, 64u, 64u, 1u,
+                                               1u, 1u, 4u, 4u, false, false, 256ull, 16384u, &lay));
+        assert(!gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_BC1_RGBA, 64u, 64u, 1u,
+                                               1u, 1u, 1u, 8u, true, false, 256ull, 16384u, &lay));
+        assert(!gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_Depth32Float, 64u, 64u, 1u,
+                                               1u, 1u, 1u, 4u, false, true, 256ull, 16384u, &lay));
+        assert(!gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_BGRA8Unorm, 16385u, 64u, 1u,
+                                               1u, 1u, 1u, 4u, false, false, 256ull, 16384u, &lay));
+
+        /* Source pin: GarnetDevice implements copyIOSurfaceSharedTextureProperties:. */
+        FILE *dfp = fopen("../garnet_device.m", "rb");
+        if (!dfp) dfp = fopen("src/garnet-metal/garnet_device.m", "rb");
+        assert(dfp != NULL);
+        assert(fseek(dfp, 0, SEEK_END) == 0);
+        long dlen = ftell(dfp);
+        assert(dlen > 0);
+        rewind(dfp);
+        char *dbuf = (char *)malloc((size_t)dlen + 1u);
+        assert(dbuf != NULL);
+        assert(fread(dbuf, 1u, (size_t)dlen, dfp) == (size_t)dlen);
+        dbuf[dlen] = '\0';
+        fclose(dfp);
+        assert(strstr(dbuf, "- (NSMutableDictionary *)copyIOSurfaceSharedTextureProperties:(MTLTextureDescriptor *)desc") != NULL);
+        assert(strstr(dbuf, "kIOSurfaceAllocSize") != NULL);
+        free(dbuf);
     }
 }
 

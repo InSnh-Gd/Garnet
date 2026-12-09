@@ -227,6 +227,25 @@ uint64_t gm_tex_min_row_bytes(uint32_t width, uint32_t bytes_per_block, uint32_t
  * Garnet Path A requirements hold so super IOSurface init cannot abort. */
 bool     gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p);
 
+/* Computed IOSurface backing properties for -[GarnetDevice copyIOSurfaceSharedTextureProperties:]. */
+typedef struct {
+    uint32_t width;
+    uint32_t height;
+    uint32_t bytes_per_element;
+    uint32_t bytes_per_row;
+    uint64_t alloc_size;
+    uint32_t iosurface_pixel_format; /* FourCC or 0 if optional/unspecified */
+} gm_shared_tex_iosurface_props_t;
+
+/* Computes 256B-aligned bytesPerRow, 4 KiB-aligned allocSize, and IOSurface FourCC
+ * for -[_MTLDevice newSharedTextureWithDescriptor:] -> copyIOSurfaceSharedTextureProperties:. */
+bool     gm_shared_tex_iosurface_layout(uint32_t texture_type, uint32_t mtl_pixel_format,
+                                        uint32_t width, uint32_t height, uint32_t depth,
+                                        uint32_t mip_levels, uint32_t array_len, uint32_t sample_count,
+                                        uint32_t bytes_per_pixel, bool is_compressed, bool is_depth_stencil,
+                                        uint64_t linear_align, uint32_t max_dim_2d,
+                                        gm_shared_tex_iosurface_props_t *out);
+
 /* Max tile size (2 MiB) for pooling immutable deallocator-owned read-only NoCopy tiles
  * instead of per-tile kernel host-BO import / GEMVA / page-pin churn. */
 #define GM_NOCOPY_TILE_POOL_MAX_BYTES (2ull << 20)
