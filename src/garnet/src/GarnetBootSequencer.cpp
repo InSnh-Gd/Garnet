@@ -69,6 +69,8 @@ struct SeqState {
     uint64_t  msArm;
     uint64_t  msHold;
     uint32_t  pipes;
+    uint32_t  agdcStatus;
+    uint32_t  agdcStatusValid;
     uint32_t  primaryFbSeq;
     uint32_t  wranglerReady;
     uint32_t  accelDone;
@@ -144,12 +146,18 @@ struct TimingsSnap {
     garnetboot::Reason reason;
     uint64_t msReady, msFbPeer, msAgdc, msMatch, msArm, msHold;
     uint32_t pipes;
+    uint32_t agdcStatus;
+    uint32_t agdcStatusValid;
 };
 
 void publish_status(GarnetDriver *d, const TimingsSnap &t) {
     if (!d) return;
     d->setProperty("Garnet,BootState", garnetboot::state_token(t.state));
     d->setProperty("Garnet,BootReason", garnetboot::reason_token(t.reason));
+    if (t.agdcStatusValid != 0u) {
+        d->setProperty("Garnet,AgdcStatus", rdna4agdc::status_name(t.agdcStatus));
+        d->setProperty("Garnet,AgdcStatusCode", static_cast<unsigned long long>(t.agdcStatus), 32u);
+    }
     OSDictionary *dict = OSDictionary::withCapacity(7);
     if (!dict) return;
     const char *keys[7] = { "msReady", "msFbPeer", "msAgdc", "msMatch", "msArm", "msHold", "pipes" };
@@ -228,6 +236,8 @@ void finish_hold(GarnetDriver *d, garnetboot::State finalState, garnetboot::Reas
         snap.msArm    = gSeq.msArm;
         snap.msHold   = gSeq.msHold;
         snap.pipes    = gSeq.pipes;
+        snap.agdcStatus      = gSeq.agdcStatus;
+        snap.agdcStatusValid = gSeq.agdcStatusValid;
         IOLockWakeup(gSeq.lock, &gSeq.wakeEvent, false);
         IOLockUnlock(gSeq.lock);
     } else {
@@ -268,14 +278,12 @@ bool stopped_or_capped() {
     return false;
 }
 
-#if GARNET_BOOTKC_LATEBIND
 uint32_t bounded_wait_ms(uint32_t stepMs) {
     const uint64_t elapsed = elapsed_ms_since(gSeq.tHoldStartNs);
     if (garnetboot::step_fits_cap(elapsed, stepMs, kActiveHoldCapMs)) return stepMs;
     if (elapsed >= static_cast<uint64_t>(kActiveHoldCapMs)) return 0u;
     return static_cast<uint32_t>(static_cast<uint64_t>(kActiveHoldCapMs) - elapsed);
 }
-#endif
 
 // Event-driven wait for primary framebuffer registration; woken immediately by
 // garnet_boot_on_primary_fb_ready(), cap_timer_action(), or garnet_boot_cancel().
@@ -490,30 +498,59 @@ void boot_thread_main(void *arg, wait_result_t) {
             }
             uint64_t agdcOut[13] = { 0 };
             uint32_t agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
-            if (agdcSt == rdna4agdc::kNoFamily && !stopped_or_capped()) {
-                const OSReturn frc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAcceleratorFamily2");
-                BTLOG("KPI family load for AGDC -> %#x", (unsigned)frc);
-                if (!stopped_or_capped()) {
-                    agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
-                }
-                if (agdcSt == rdna4agdc::kNoFamily && !stopped_or_capped()) {
+            bool agdcKextRequested = false;
+            bool familyKextRequested = false;
+            bool accelFallbackRequested = false;
+            uint32_t agdcAttempt = 0u;
+            while (garnetboot::agdc_status_transient(agdcSt) && !stopped_or_capped()) {
+                if (agdcSt == rdna4agdc::kNoAgdc && !agdcKextRequested) {
+                    agdcKextRequested = true;
+                    const OSReturn arc = OSKextLoadKextWithIdentifier("com.apple.AppleGraphicsDeviceControl");
+                    BTLOG("KPI AGDC load -> %#x", (unsigned)arc);
+                } else if (agdcSt == rdna4agdc::kNoFamily && !familyKextRequested) {
+                    familyKextRequested = true;
+                    const OSReturn frc = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAcceleratorFamily2");
+                    BTLOG("KPI family load for AGDC -> %#x", (unsigned)frc);
+                } else if (agdcSt == rdna4agdc::kNoFamily && !accelFallbackRequested && agdcAttempt >= 1u) {
+                    accelFallbackRequested = true;
                     const OSReturn arc = OSKextLoadKextWithIdentifier(kAccelBundleId);
                     BTLOG("KPI accel load for AGDC -> %#x", (unsigned)arc);
-                    if (!stopped_or_capped()) {
-                        agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
-                    }
                 }
+                if (stopped_or_capped()) break;
+                const uint32_t waitMs = bounded_wait_ms(garnetboot::agdc_retry_delay_ms(agdcAttempt));
+                if (waitMs == 0u) break;
+                AbsoluteTime deadline = 0;
+                clock_interval_to_deadline(waitMs, kMillisecondScale, &deadline);
+                IOLockLock(gSeq.lock);
+                if (!stopped_or_capped()) {
+                    (void)IOLockSleepDeadline(gSeq.lock, &gSeq.wakeEvent, deadline, THREAD_UNINT);
+                }
+                IOLockUnlock(gSeq.lock);
+                if (stopped_or_capped()) break;
+                ++agdcAttempt;
+                agdcSt = rdna4_agdc_native_control(1ull, agdcOut, 13u);
             }
             IOLockLock(gSeq.lock);
             gSeq.msAgdc = elapsed_ms_since(tAgdc);
+            gSeq.agdcStatus = agdcSt;
+            gSeq.agdcStatusValid = 1u;
             IOLockUnlock(gSeq.lock);
+            if (d) {
+                d->setProperty("Garnet,AgdcStatus", rdna4agdc::status_name(agdcSt));
+                d->setProperty("Garnet,AgdcStatusCode", static_cast<unsigned long long>(agdcSt), 32u);
+            }
+            if (agdcAttempt > 0u && (agdcSt == rdna4agdc::kPublished || agdcSt == rdna4agdc::kAlready)) {
+                BTLOG("AGDC published after %u retry(s) (%llu ms)",
+                      (unsigned)agdcAttempt, (unsigned long long)elapsed_ms_since(tAgdc));
+            }
             if (stopped_or_capped()) {
                 finalState = garnetboot::State::Failed;
                 finalReason = __atomic_load_n(&gSeq.cancelReq, __ATOMIC_ACQUIRE) ? garnetboot::Reason::Stopped : garnetboot::Reason::HoldTimeout;
                 break;
             }
             if (agdcSt != rdna4agdc::kPublished && agdcSt != rdna4agdc::kAlready) {
-                BTLOG("AGDC publish failed: status %u (%s)", (unsigned)agdcSt, rdna4agdc::status_name(agdcSt));
+                BTLOG("AGDC publish failed: status %u (%s) after %u retry(s)",
+                      (unsigned)agdcSt, rdna4agdc::status_name(agdcSt), (unsigned)agdcAttempt);
                 finalState = garnetboot::State::Failed;
                 finalReason = garnetboot::Reason::Agdc;
                 break;
@@ -629,6 +666,8 @@ void garnet_boot_hold(GarnetDriver *d) {
     gSeq.msArm = 0;
     gSeq.msHold = 0;
     gSeq.pipes = 0;
+    gSeq.agdcStatus = 0;
+    gSeq.agdcStatusValid = 0;
     gSeq.wranglerReady = 0;
     gSeq.accelDone = 0;
     gSeq.accelOk = 0;
@@ -798,6 +837,8 @@ void garnet_boot_on_accel_started(bool ok) {
         lateSnap.msArm    = gSeq.msArm;
         lateSnap.msHold   = gSeq.msHold;
         lateSnap.pipes    = gSeq.pipes;
+        lateSnap.agdcStatus      = gSeq.agdcStatus;
+        lateSnap.agdcStatusValid = gSeq.agdcStatusValid;
         lateBound = true;
     }
     IOLockWakeup(gSeq.lock, &gSeq.wakeEvent, false);

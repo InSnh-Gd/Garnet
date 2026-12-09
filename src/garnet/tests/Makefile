@@ -442,7 +442,7 @@ $(BUILD)/thm_telemetry_test: thm_telemetry_test.cpp $(SRC)/amd/thm_telemetry_pur
 $(BUILD)/garnet_telemetry_test: garnet_telemetry_test.cpp $(SRC)/amd/garnet_telemetry_pure.h $(SRC)/amd/thm_telemetry_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/amdgpu_vram.h $(SRC)/GarnetMetalOps.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
 
-$(BUILD)/garnet_boot_seq_test: garnet_boot_seq_test.cpp $(SRC)/amd/garnet_boot_seq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/garnet_boot_watchdog_pure.h $(SRC)/amd/native_disp_pure.h | $(BUILD)
+$(BUILD)/garnet_boot_seq_test: garnet_boot_seq_test.cpp $(SRC)/amd/garnet_boot_seq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/garnet_boot_watchdog_pure.h $(SRC)/amd/native_agdc_pure.h $(SRC)/amd/native_disp_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
 
 $(BUILD)/native_s1c_test: native_s1c_test.cpp $(SRC)/amd/garnet_submit_pure.h $(SRC)/GarnetNativeABI.h | $(BUILD)

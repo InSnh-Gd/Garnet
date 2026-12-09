@@ -365,6 +365,40 @@ static void test_probe_gate_and_headless_boot() {
 	       "secondary display bringup refused in headless mode");
 }
 
+static void test_agdc_transient_retry() {
+	using namespace garnetboot;
+	using namespace rdna4agdc;
+	// Every rdna4agdc::Status code classified explicitly: only transient demand-load/service-race
+	// statuses retry; fatal ABI/layout/start/disabled/already-published statuses stop immediately.
+	for (uint32_t st = 0u; st <= static_cast<uint32_t>(kStatusCount) + 2u; ++st) {
+		const bool wantTransient =
+			(st == kNoAgdc || st == kNoFamily || st == kNoFbPci ||
+			 st == kNoWrangler || st == kHeld);
+		expect(agdc_status_transient(st) == wantTransient,
+		       "agdc_status_transient classifies transient vs fatal/terminal AGDC statuses");
+	}
+	expect(!agdc_status_transient(kPublished), "kPublished is not transient");
+	expect(!agdc_status_transient(kAlready), "kAlready is not transient");
+	expect(!agdc_status_transient(kOff), "kOff is fatal (not retried)");
+	expect(!agdc_status_transient(kClassSize) && !agdc_status_transient(kCodeBytes) &&
+	       !agdc_status_transient(kVtable) && !agdc_status_transient(kSlide),
+	       "AGDC ABI/layout verification failures are never retried");
+	expect(!agdc_status_transient(kAlloc) && !agdc_status_transient(kStartFailed) &&
+	       !agdc_status_transient(kBadArg),
+	       "AGDC alloc/start/arg failures are never retried");
+
+	// Bounded backoff schedule: 50 -> 100 -> 200 -> 250 ms plateau, strictly positive and bounded.
+	expect(agdc_retry_delay_ms(0u) == 50u, "AGDC retry attempt 0 waits 50 ms");
+	expect(agdc_retry_delay_ms(1u) == 100u, "AGDC retry attempt 1 waits 100 ms");
+	expect(agdc_retry_delay_ms(2u) == 200u, "AGDC retry attempt 2 waits 200 ms");
+	expect(agdc_retry_delay_ms(3u) == 250u, "AGDC retry attempt 3 caps at 250 ms");
+	expect(agdc_retry_delay_ms(100u) == 250u, "AGDC retry delay stays capped at 250 ms");
+	expect(step_fits_cap(0u, agdc_retry_delay_ms(0u), kBootKcHoldCapMs),
+	       "AGDC retry step fits inside BootKC hold cap");
+	expect(!step_fits_cap(kBootKcHoldCapMs, agdc_retry_delay_ms(0u), kBootKcHoldCapMs),
+	       "AGDC retry stops cleanly at hold cap ceiling");
+}
+
 int main() {
 	test_boot_default();
 	test_precheck();
@@ -372,6 +406,7 @@ int main() {
 	test_tokens();
 	test_release_once_race();
 	test_probe_gate_and_headless_boot();
+	test_agdc_transient_retry();
 	std::printf("garnet_boot_seq_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail == 0 ? 0 : 1;
 }

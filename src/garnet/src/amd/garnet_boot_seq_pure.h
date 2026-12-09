@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include "garnet_boot_default_pure.h"
 #include "garnet_boot_watchdog_pure.h"
+#include "native_agdc_pure.h"
 
 namespace garnetboot {
 
@@ -137,6 +138,25 @@ constexpr uint32_t rematch_backoff_ms(uint32_t attempt) {
     if (attempt == 1u) return 1000u;
     if (attempt == 2u) return 2000u;
     return 4000u;
+}
+
+// AGDC publish statuses that can clear while demand-loaded kexts (AppleGraphicsDeviceControl,
+// IOAcceleratorFamily2) or peer services finish registering; fatal layout/ABI/start errors fail immediately.
+constexpr bool agdc_status_transient(uint32_t st) {
+    return st == rdna4agdc::kNoAgdc ||
+           st == rdna4agdc::kNoFamily ||
+           st == rdna4agdc::kNoFbPci ||
+           st == rdna4agdc::kNoWrangler ||
+           st == rdna4agdc::kHeld;
+}
+
+// Bounded retry backoff (50 -> 100 -> 200 -> 250 ms) while AGDC / IOAcceleratorFamily2
+// metaclasses finish registering under the outer hold-cap ceiling.
+constexpr uint32_t agdc_retry_delay_ms(uint32_t attempt) {
+    if (attempt == 0u) return 50u;
+    if (attempt == 1u) return 100u;
+    if (attempt == 2u) return 200u;
+    return 250u;
 }
 
 constexpr bool link_admits(State s, bool holdHeld) {
