@@ -9,8 +9,8 @@
   "prerelease": "alpha.0",
   "bundle_build": 30000,
   "abi": {
-    "native_grnt": "2.0",
-    "metal_ops": 6,
+    "native_grnt": "2.1",
+    "metal_ops": 7,
     "display_ops": 3,
     "xlate_v4": 4,
     "fx_plugin": 1

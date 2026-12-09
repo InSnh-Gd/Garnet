@@ -51,15 +51,15 @@ fi
 echo "PASS: no single-build macOS pin literals in production code (0 hits)"
 
 echo "=== 5. Shared ops-header byte parity ==="
-cmp -s "$TARGET/src/garnet/src/GarnetDisplayOps.h" "$TARGET/src/garnet-accel/src/GarnetDisplayOps.h" || {
-  echo "FAIL: GarnetDisplayOps.h drifted between src/garnet and src/garnet-accel" >&2
-  exit 1
-}
-cmp -s "$TARGET/src/garnet/src/GarnetMetalOps.h" "$TARGET/src/garnet-accel/src/GarnetMetalOps.h" || {
-  echo "FAIL: GarnetMetalOps.h drifted between src/garnet and src/garnet-accel" >&2
-  exit 1
-}
-echo "PASS: GarnetDisplayOps.h and GarnetMetalOps.h are byte-identical"
+for hdr in GarnetDisplayOps.h GarnetMetalOps.h GarnetBootArgs.h GarnetPciIds.h GarnetUserspaceABI.h; do
+  if [ -f "$TARGET/src/garnet/src/$hdr" ] || [ -f "$TARGET/src/garnet-accel/src/$hdr" ]; then
+    cmp -s "$TARGET/src/garnet/src/$hdr" "$TARGET/src/garnet-accel/src/$hdr" || {
+      echo "FAIL: $hdr drifted between src/garnet and src/garnet-accel" >&2
+      exit 1
+    }
+  fi
+done
+echo "PASS: shared Garnet/GarnetAccel headers are byte-identical"
 
 echo "=== 6. Shell syntax validation (bash -n) ==="
 sh_checked=0

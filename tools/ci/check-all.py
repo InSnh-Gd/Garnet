@@ -47,6 +47,13 @@ ALLOWED_PUBLIC_UUIDS = frozenset(
         "00000000-0000-0000-0000-000000000000",  # Nil UUID
         "7C436110-AB2A-4BBB-A880-FE41995C9F82",  # Apple NVRAM Boot GUID
         "94B73556-2197-4702-82A8-3E1337DAFBFB",  # Apple SecureBootPolicy NVRAM GUID
+        "8BE4DF61-93CA-11D2-AA0D-00E098032B8C",  # UEFI Global Variable GUID (Lilu SDK)
+        "4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14",  # Apple Vendor Variable GUID (Lilu SDK)
+        "8D63D4FE-BD3C-4AAD-881D-86FD974BC1DF",  # Apple Wireless/Boot Variable GUID (Lilu SDK)
+        "9EBA2D25-BBE3-4AC2-A2C6-C87F44A1278C",  # Apple FeatureFlags/Firmware Variable GUID (Lilu SDK)
+        "4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102",  # OpenCore Vendor NVRAM GUID (Lilu SDK)
+        "E09B9297-7928-4440-9AAB-D1F8536FBF0A",  # OpenCore Read-Only Variable GUID (Lilu SDK)
+        "F0B9AF8F-2222-4840-8A37-ECF7CC8C12E1",  # Acidanthera/Lilu NVRAM GUID (Lilu SDK)
         "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",  # UEFI GPT ESP type GUID
         "6E727447-6172-4E65-9452-65636F766572",  # Garnet Vendor NVRAM GUID
         "443ABAB8-E7B3-491A-B985-BEB9187030DB",  # CoreAudio AudioServerPlugIn type UUID
@@ -62,6 +69,9 @@ LOCAL_LOGS_REF_RE = re.compile(r"(?<![A-Za-z0-9_])logs/[A-Za-z0-9._-]+")
 OPS_HEADER_PAIRS: tuple[tuple[str, str], ...] = (
     ("src/garnet/src/GarnetDisplayOps.h", "src/garnet-accel/src/GarnetDisplayOps.h"),
     ("src/garnet/src/GarnetMetalOps.h", "src/garnet-accel/src/GarnetMetalOps.h"),
+    ("src/garnet/src/GarnetBootArgs.h", "src/garnet-accel/src/GarnetBootArgs.h"),
+    ("src/garnet/src/GarnetPciIds.h", "src/garnet-accel/src/GarnetPciIds.h"),
+    ("src/garnet/src/GarnetUserspaceABI.h", "src/garnet-accel/src/GarnetUserspaceABI.h"),
 )
 
 BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
@@ -512,6 +522,8 @@ def check_include_boundaries(repo_root: Path) -> CheckResult:
     pure_roots = (
         repo_root / "src/garnet",
         repo_root / "src/garnet-accel",
+        repo_root / "src/garnet-hdau",
+        repo_root / "src/garnet-smc",
         repo_root / "src/garnet-pci-compat",
         repo_root / "src/garnet-recover-efi",
         repo_root / "kernel",
