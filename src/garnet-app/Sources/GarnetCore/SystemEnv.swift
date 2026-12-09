@@ -308,10 +308,11 @@ public struct SecurityPostureInfo: Codable, Equatable, Sendable {
         authenticatedRootOutput: String? = nil
     ) -> SecurityPostureInfo {
         let amfiState: AMFISecurityState
-        if amfi.garnetAnchorLoaded {
-            amfiState = .enabledViaAMFIAnchor
-        } else if amfi.amfiDisabledByBootArg {
+        // amfi=0x80 disables AMFI globally even when AMFIAnchor is also loaded.
+        if amfi.amfiDisabledByBootArg {
             amfiState = .disabledViaBootArg
+        } else if amfi.garnetAnchorLoaded {
+            amfiState = .enabledViaAMFIAnchor
         } else {
             amfiState = .enabledWithoutAnchor
         }
@@ -790,7 +791,9 @@ public struct HostEnvironment: Sendable {
 
         let garnetLoaded = (installStatus == 1) && anchorReady && loadedAnchors.contains("org.garnet.code-signing")
         let detail: String
-        if garnetLoaded {
+        if garnetLoaded && amfiOff {
+            detail = "AMFIAnchor installed (InstallStatus=1) with org.garnet.code-signing loaded, but amfi=0x80 is still disabling AMFI — remove amfi=0x80 from OpenCore boot-args to re-enable AMFI"
+        } else if garnetLoaded {
             detail = "AMFIAnchor installed (InstallStatus=1) with org.garnet.code-signing active (AMFI enabled)"
         } else if servicePresent {
             detail = "AMFIAnchor present (InstallStatus=\(installStatus.map(String.init) ?? "?"), AnchorReady=\(anchorReady)), but org.garnet.code-signing is not loaded"
