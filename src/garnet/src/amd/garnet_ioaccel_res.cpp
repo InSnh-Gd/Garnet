@@ -82,7 +82,9 @@ constexpr uint32_t kMaxGetLenCands      = 16u;
 constexpr uint32_t kMaxMemVtableSlots   = 128u;
 constexpr char     kKernelDiskPath[]    = "/System/Library/Kernels/kernel";
 constexpr char     kSysKcDiskPath[]     = "/System/Library/KernelCollections/SystemKernelExtensions.kc";
+constexpr char     kBootKcDiskPath[]    = "/System/Library/KernelCollections/BootKernelExtensions.kc";
 constexpr char     kIOAccelBundleId[]   = "com.apple.iokit.IOAcceleratorFamily2";
+constexpr char     kIOSurfaceBundleId[] = "com.apple.iokit.IOSurface";
 
 struct GarnetSharedVramBo {
     volatile uint32_t refcnt                 { 0u };
@@ -134,6 +136,9 @@ struct GarnetResEntry {
     GarnetSharedVramBo *bo            { nullptr };
 };
 
+using SurfU64GetterFn = uint64_t (*)(const void *);
+using SurfU32GetterFn = uint32_t (*)(const void *);
+
 struct MetaCache {
     volatile uint32_t  inited          { 0u }; // 0=uninited, 1=ready, 2=failed
     const OSMetaClass *sysMem          { nullptr };
@@ -142,10 +147,21 @@ struct MetaCache {
     const OSMetaClass *ioSurface       { nullptr };
     const OSMetaClass *res2            { nullptr };
     const OSMetaClass *accel2          { nullptr };
+    uint64_t           kernelTextSlide { 0ull };
     uint64_t           osMetaGetMetaFn { 0ull };
     uint32_t           memGetLenSlot   { 0u };
     uint64_t           sysMemGetLenFn  { 0ull };
     uint64_t           vidMemGetLenFn  { 0ull };
+    uint64_t           surfGetWFn      { 0ull };
+    uint64_t           surfGetHFn      { 0ull };
+    uint64_t           surfGetBprFn    { 0ull };
+    uint64_t           surfGetIdFn     { 0ull };
+    uint32_t           surfOffW        { 0u };
+    uint32_t           surfOffH        { 0u };
+    uint32_t           surfOffBpr      { 0u };
+    uint32_t           surfOffId       { 0u };
+    bool               surfFnsReady    { false };
+    bool               surfOffsReady   { false };
     uint32_t           resSize         { 0u };
     uint32_t           vmSize          { 0u };
     uint32_t           smSize          { 0u };
@@ -444,6 +460,7 @@ bool resolve_pmap_symbols_locked() {
         return false;
     }
 
+    gMeta.kernelTextSlide = textSlide1;
     __atomic_store_n(&gKernelPmapPtr, pmapPtr, __ATOMIC_RELEASE);
     __atomic_store_n(&gPmapFindPhysFn, fn, __ATOMIC_RELEASE);
     return true;
@@ -624,6 +641,209 @@ bool resolve_ioaccel_get_length_locked() {
     return true;
 }
 
+// Tier 1: Dynamically resolve non-virtual leaf IOSurface getters (getWidth, getHeight,
+// getBytesPerRow, getSurfaceID) from BootKernelExtensions.kc (com.apple.iokit.IOSurface)
+// without static KPI linkage, verifying KASLR slide against gMeta.ioSurface and
+// gMeta.kernelTextSlide. Decodes direct field offsets when stubs are simple leaf loads
+// (zero indirect calls under gResRegLock) while keeping validated getter fn pointers as
+// fallback for future macOS versions.
+bool resolve_bootkc_iosurface_getters_locked() {
+    if (!gMeta.ioSurface || !class_size_sane(gMeta.surfSize)) return false;
+    vfs_context_t ctx = vfs_context_current();
+    if (!ctx) return false;
+
+    vnode_t vp = nullptr;
+    if (vnode_open(kBootKcDiskPath, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0 || !vp) {
+        IORES_LOG("iosurface resolve: failed to open %s", kBootKcDiskPath);
+        return false;
+    }
+
+    struct vnode_attr va {};
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    if (vnode_getattr(vp, &va, ctx) != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size) ||
+        va.va_data_size < 64ull || va.va_data_size > kMaxSysKcFileBytes) {
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+    const uint64_t fileSize = va.va_data_size;
+    const size_t kcHdrLen = (fileSize < kSysKcHdrReadBytes)
+                                ? static_cast<size_t>(fileSize)
+                                : kSysKcHdrReadBytes;
+    auto *kcHdr = static_cast<uint8_t *>(IOMalloc(kcHdrLen));
+    if (!kcHdr) {
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+
+    SysKcSubimageInfo sub {};
+    const bool bundleOk = read_exact_vnode(vp, ctx, 0, kcHdr, kcHdrLen) &&
+                          find_fileset_bundle(kcHdr, kcHdrLen, fileSize, kIOSurfaceBundleId,
+                                              &sub.vmaddr, &sub.fileoff);
+    IOFree(kcHdr, kcHdrLen);
+    if (!bundleOk) {
+        vnode_close(vp, FREAD, ctx);
+        IORES_LOG("iosurface resolve: bundle %s not found in BootKC", kIOSurfaceBundleId);
+        return false;
+    }
+
+    const uint64_t remBytes = fileSize - sub.fileoff;
+    const size_t subHdrLen = (remBytes < kSubHdrReadBytes)
+                                 ? static_cast<size_t>(remBytes)
+                                 : kSubHdrReadBytes;
+    auto *subHdr = static_cast<uint8_t *>(IOMalloc(subHdrLen));
+    if (!subHdr) {
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+    const bool subOk = read_exact_vnode(vp, ctx, static_cast<off_t>(sub.fileoff), subHdr, subHdrLen) &&
+                       parse_fileset_subimage_symtab(subHdr, subHdrLen, fileSize, sub);
+    IOFree(subHdr, subHdrLen);
+    if (!subOk) {
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+
+    auto *strtab = static_cast<char *>(IOMalloc(sub.strsize));
+    auto *symBuf = static_cast<uint8_t *>(IOMalloc(kSymScanChunkBytes));
+    if (!strtab || !symBuf) {
+        if (strtab) IOFree(strtab, sub.strsize);
+        if (symBuf) IOFree(symBuf, kSymScanChunkBytes);
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+
+    uint64_t diskGMeta = 0ull, diskMetaPtr = 0ull, diskGetMeta = 0ull;
+    uint64_t diskGetW = 0ull, diskGetH = 0ull, diskGetBpr = 0ull, diskGetId = 0ull;
+    bool ioOk = read_exact_vnode(vp, ctx, static_cast<off_t>(sub.stroff), strtab, sub.strsize);
+    const size_t totalSymBytes = static_cast<size_t>(sub.nsyms) * 16u;
+    size_t pos = 0u;
+    while (ioOk && pos < totalSymBytes) {
+        size_t chunk = totalSymBytes - pos;
+        if (chunk > kSymScanChunkBytes) chunk = kSymScanChunkBytes;
+        chunk &= ~static_cast<size_t>(15u);
+        if (chunk == 0u) break;
+        if (!read_exact_vnode(vp, ctx, static_cast<off_t>(sub.symoff + pos), symBuf, chunk)) {
+            ioOk = false;
+            break;
+        }
+        const size_t count = chunk / 16u;
+        for (size_t i = 0u; i < count; ++i) {
+            const uint8_t *e = symBuf + i * 16u;
+            const uint8_t nType = e[4];
+            if ((nType & 0xE0u) != 0u || (nType & 0x0Eu) != 0x0Eu) continue;
+            const uint32_t strx = garnet_webkit::read_le32(e);
+            if (strx == 0u || strx >= sub.strsize) continue;
+            const uint64_t val = garnet_webkit::read_le64(e + 8u);
+            if (val == 0ull) continue;
+            if (!diskGMeta && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN9IOSurface10gMetaClassE")) {
+                diskGMeta = val;
+            } else if (!diskMetaPtr && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN9IOSurface9metaClassE")) {
+                diskMetaPtr = val;
+            } else if (!diskGetMeta && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface12getMetaClassEv")) {
+                diskGetMeta = val;
+            } else if (!diskGetW && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface8getWidthEv")) {
+                diskGetW = val;
+            } else if (!diskGetH && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface9getHeightEv")) {
+                diskGetH = val;
+            } else if (!diskGetBpr && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface14getBytesPerRowEv")) {
+                diskGetBpr = val;
+            } else if (!diskGetId && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface12getSurfaceIDEv")) {
+                diskGetId = val;
+            }
+        }
+        pos += chunk;
+        if (diskGMeta && diskMetaPtr && diskGetMeta &&
+            diskGetW && diskGetH && diskGetBpr && diskGetId) break;
+    }
+
+    IOFree(symBuf, kSymScanChunkBytes);
+    IOFree(strtab, sub.strsize);
+    vnode_close(vp, FREAD, ctx);
+
+    if (!ioOk || !diskGMeta || !diskGetMeta || !diskGetW || !diskGetH || !diskGetBpr || !diskGetId) {
+        IORES_LOG("iosurface resolve: missing BootKC IOSurface symbols");
+        return false;
+    }
+
+    const uint64_t liveSurfMeta = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gMeta.ioSurface));
+    const uint64_t slide = liveSurfMeta - diskGMeta;
+    if ((slide & 0xFFFull) != 0ull) {
+        IORES_LOG("iosurface resolve: BootKC slide not page-aligned");
+        return false;
+    }
+    if (diskMetaPtr != 0ull) {
+        uint64_t metaPtrVal = 0ull;
+        if (!safe_kv_read(diskMetaPtr + slide, &metaPtrVal, sizeof(metaPtrVal)) ||
+            metaPtrVal != liveSurfMeta) {
+            IORES_LOG("iosurface resolve: metaClass data anchor verification failed");
+            return false;
+        }
+    }
+
+    const uint64_t textLo = sub.textVm + slide;
+    const uint64_t textHi = textLo + sub.textSize;
+    const uint64_t fnMeta = diskGetMeta + slide;
+    const uint64_t fnW    = diskGetW + slide;
+    const uint64_t fnH    = diskGetH + slide;
+    const uint64_t fnBpr  = diskGetBpr + slide;
+    const uint64_t fnId   = diskGetId + slide;
+    auto fn_ok = [&](uint64_t fn) {
+        return fn >= textLo && fn < textHi && kptr_ok_u64(fn) && safe_kv_mapped(fn, 16u);
+    };
+    if (!fn_ok(fnMeta) || !fn_ok(fnW) || !fn_ok(fnH) || !fn_ok(fnBpr) || !fn_ok(fnId)) {
+        IORES_LOG("iosurface resolve: getter address out of mapped __TEXT bounds");
+        return false;
+    }
+    // Cross-verify __TEXT slide independently via IOSurface::getMetaClass() -> gMetaClass.
+    uint8_t metaCode[20] {};
+    uint64_t decodedMeta = 0ull;
+    bool metaIndirect = false;
+    if (!safe_kv_read(fnMeta, metaCode, sizeof(metaCode)) ||
+        !decode_x86_get_metaclass_stub(fnMeta, metaCode, sizeof(metaCode), &decodedMeta, &metaIndirect)) {
+        IORES_LOG("iosurface resolve: getMetaClass __TEXT anchor decode failed");
+        return false;
+    }
+    if (metaIndirect) {
+        if (!safe_kv_read(decodedMeta, &decodedMeta, sizeof(decodedMeta))) return false;
+    }
+    if (decodedMeta != liveSurfMeta) {
+        IORES_LOG("iosurface resolve: getMetaClass __TEXT anchor mismatch");
+        return false;
+    }
+
+    gMeta.surfGetWFn   = fnW;
+    gMeta.surfGetHFn   = fnH;
+    gMeta.surfGetBprFn = fnBpr;
+    gMeta.surfGetIdFn  = fnId;
+    gMeta.surfFnsReady = true;
+
+    // Decode exact field offsets when getters are simple leaf loads (zero indirect calls under lock).
+    uint8_t cW[16] {}, cH[16] {}, cBpr[16] {}, cId[16] {};
+    uint32_t oW = 0u, oH = 0u, oBpr = 0u, oId = 0u;
+    uint32_t bW = 0u, bH = 0u, bBpr = 0u, bId = 0u;
+    if (safe_kv_read(fnW, cW, sizeof(cW)) && safe_kv_read(fnH, cH, sizeof(cH)) &&
+        safe_kv_read(fnBpr, cBpr, sizeof(cBpr)) && safe_kv_read(fnId, cId, sizeof(cId)) &&
+        decode_x86_this_field_getter(cW, sizeof(cW), &oW, &bW) &&
+        decode_x86_this_field_getter(cH, sizeof(cH), &oH, &bH) &&
+        decode_x86_this_field_getter(cBpr, sizeof(cBpr), &oBpr, &bBpr) &&
+        decode_x86_this_field_getter(cId, sizeof(cId), &oId, &bId)) {
+        gMeta.surfOffW      = oW;
+        gMeta.surfOffH      = oH;
+        gMeta.surfOffBpr    = oBpr;
+        gMeta.surfOffId     = oId;
+        gMeta.surfOffsReady = true;
+    }
+    return true;
+}
+
 const OSMetaClass *lookup_meta(const char *name) {
     const OSSymbol *sym = OSSymbol::withCStringNoCopy(name);
     if (!sym) return nullptr;
@@ -693,9 +913,24 @@ bool ensure_meta_cache() {
                 failField = ProbeField::kGetLength;
                 __atomic_store_n(&gMeta.inited, 2u, __ATOMIC_RELEASE);
             } else {
+                // Best-effort Tier 1 BootKC IOSurface getter resolution; falls back cleanly
+                // to non-poisoning Tier 2 probing if BootKC is unavailable.
+                (void)resolve_bootkc_iosurface_getters_locked();
                 __atomic_store_n(&gMeta.inited, 1u, __ATOMIC_RELEASE);
                 ok = true;
             }
+        }
+    }
+
+    if (ok && (gMeta.surfOffsReady || gMeta.surfFnsReady) && gResRegLock) {
+        ScopedLock lk(gResRegLock);
+        bool latched = false;
+        if (gMeta.surfOffsReady) {
+            latched = gProber.latch_surf_offsets_from_getters(
+                gMeta.surfSize, gMeta.surfOffW, gMeta.surfOffH, gMeta.surfOffBpr, gMeta.surfOffId);
+        }
+        if (!latched && gMeta.surfFnsReady) {
+            gProber.mark_surf_getters_available();
         }
     }
 
@@ -1494,12 +1729,32 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
 
 bool read_surf_geom_locked(void *surfPtr, uint32_t *outW, uint32_t *outH, uint32_t *outBpr) {
     if (!surfPtr || !gProber.off.has_surf_geom) return false;
-    KernelMetaReader rd {};
-    const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surfPtr));
     uint32_t w = 0u, h = 0u, bpr = 0u;
-    if (!rd.rd32(sa + gProber.off.off_surf_w, &w) ||
-        !rd.rd32(sa + gProber.off.off_surf_h, &h) ||
-        !rd.rd32(sa + gProber.off.off_surf_bpr, &bpr)) {
+    if (gProber.off.off_surf_w != 0u && gProber.off.off_surf_h != 0u && gProber.off.off_surf_bpr != 0u) {
+        KernelMetaReader rd {};
+        const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surfPtr));
+        if (!rd.rd32(sa + gProber.off.off_surf_w, &w) ||
+            !rd.rd32(sa + gProber.off.off_surf_h, &h) ||
+            !rd.rd32(sa + gProber.off.off_surf_bpr, &bpr)) {
+            return false;
+        }
+    } else if (gProber.off.surf_via_getters && gMeta.surfFnsReady) {
+        const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surfPtr));
+        if (!kptr_aligned(sa) || !safe_kv_mapped(sa, gMeta.surfSize)) return false;
+        const auto getW   = reinterpret_cast<SurfU64GetterFn>(static_cast<uintptr_t>(gMeta.surfGetWFn));
+        const auto getH   = reinterpret_cast<SurfU64GetterFn>(static_cast<uintptr_t>(gMeta.surfGetHFn));
+        const auto getBpr = reinterpret_cast<SurfU64GetterFn>(static_cast<uintptr_t>(gMeta.surfGetBprFn));
+        const uint64_t rawW   = getW(surfPtr);
+        const uint64_t rawH   = getH(surfPtr);
+        const uint64_t rawBpr = getBpr(surfPtr);
+        if (rawW == 0ull || rawW > 0xFFFFFFFFull || rawH == 0ull || rawH > 0xFFFFFFFFull ||
+            rawBpr == 0ull || rawBpr > 0xFFFFFFFFull) {
+            return false;
+        }
+        w   = static_cast<uint32_t>(rawW);
+        h   = static_cast<uint32_t>(rawH);
+        bpr = static_cast<uint32_t>(rawBpr);
+    } else {
         return false;
     }
     if (w == 0u || h == 0u || bpr < w) return false;
@@ -1511,9 +1766,21 @@ bool read_surf_geom_locked(void *surfPtr, uint32_t *outW, uint32_t *outH, uint32
 
 bool read_surf_id_locked(void *surfPtr, uint32_t *outId) {
     if (!surfPtr || !outId || !gProber.off.has_surf_id) return false;
-    KernelMetaReader rd {};
-    const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surfPtr));
-    return rd.rd32(sa + gProber.off.off_surf_id, outId) && (*outId != 0u);
+    if (gProber.off.off_surf_id != 0u) {
+        KernelMetaReader rd {};
+        const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surfPtr));
+        return rd.rd32(sa + gProber.off.off_surf_id, outId) && (*outId != 0u);
+    }
+    if (gProber.off.surf_via_getters && gMeta.surfFnsReady) {
+        const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surfPtr));
+        if (!kptr_aligned(sa) || !safe_kv_mapped(sa, gMeta.surfSize)) return false;
+        const auto getId = reinterpret_cast<SurfU32GetterFn>(static_cast<uintptr_t>(gMeta.surfGetIdFn));
+        const uint32_t id = getId(surfPtr);
+        if (id == 0u) return false;
+        *outId = id;
+        return true;
+    }
+    return false;
 }
 
 // ---- Individual vhook handlers ---------------------------------------------
@@ -2204,16 +2471,39 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             return permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
         }
 
-        // Feed authoritative userspace (width, height, bpr, iosurface_id) into 2-surface prober.
+        // Validate (width, height, bpr, iosurface_id) against live IOSurface.
+        // If Tier 1 BootKC getters are unavailable and fallback Tier 2 probing runs,
+        // pass failOnZero=false so untrusted/cropped userspace dimensions reject ONLY
+        // this request (kIOReturnBadArgument) and NEVER poison global gProber!
         if (e->surf_ptr && metaReady) {
-            KernelMetaReader rd {};
-            const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e->surf_ptr));
-            (void)gProber.probe_iosurface_geom(rd, sa, gMeta.surfSize, in->width, in->height, in->bpr);
-            (void)gProber.probe_iosurface_id(rd, sa, gMeta.surfSize, in->iosurface_id);
-            log_prober_transition(gProber);
-            if (gProber.is_failed()) {
-                out->status = RDNA4N_IOACCEL_RES_ERR_DISABLED;
-                return kIOReturnUnsupported;
+            if (!gProber.off.has_surf_geom || !gProber.off.has_surf_id) {
+                KernelMetaReader rd {};
+                const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e->surf_ptr));
+                const bool gOk = gProber.probe_iosurface_geom(
+                    rd, sa, gMeta.surfSize, in->width, in->height, in->bpr, /*failOnZero=*/false);
+                const bool iOk = gOk && gProber.probe_iosurface_id(
+                    rd, sa, gMeta.surfSize, in->iosurface_id, /*failOnZero=*/false);
+                log_prober_transition(gProber);
+                if (gProber.is_failed()) {
+                    out->status = RDNA4N_IOACCEL_RES_ERR_DISABLED;
+                    return kIOReturnUnsupported;
+                }
+                if (!gOk || !iOk) {
+                    out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
+                    return kIOReturnBadArgument;
+                }
+            }
+            uint32_t liveW = 0u, liveH = 0u, liveBpr = 0u;
+            if (read_surf_geom_locked(e->surf_ptr, &liveW, &liveH, &liveBpr)) {
+                if (in->width != liveW || in->height != liveH || in->bpr != liveBpr) {
+                    out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
+                    return kIOReturnBadArgument;
+                }
+            }
+            uint32_t liveId = 0u;
+            if (read_surf_id_locked(e->surf_ptr, &liveId) && liveId != in->iosurface_id) {
+                out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
+                return kIOReturnBadArgument;
             }
         }
 

@@ -587,6 +587,64 @@ void test_offset_prober_fail_closed() {
         assert(!prober->probe_iosurface_id(*arena, arena->surf2Ptr, 0x3E0u, 18u));
         assert(prober->is_failed() && prober->fail_field == ProbeField::kSurfId && prober->fail_matches == 3u);
     }
+
+    // 12. Tier 1 IOSurface leaf getter decoder, latch_surf_offsets_from_getters, and
+    //     non-poisoning failOnZero=false fallback against untrusted userspace dimensions.
+    {
+        uint32_t off = 0u, wb = 0u;
+        // Exact macOS BootKC IOSurface::getSurfaceID() (push rbp; mov rbp,rsp; movl 0x10(%rdi),%eax; pop rbp; ret)
+        const uint8_t getIdBytes[16] = { 0x55, 0x48, 0x89, 0xE5, 0x8B, 0x47, 0x10, 0x5D, 0xC3, 0x90 };
+        assert(decode_x86_this_field_getter(getIdBytes, sizeof(getIdBytes), &off, &wb));
+        assert(off == 0x10u && wb == 4u);
+        // Exact macOS BootKC IOSurface::getWidth() (push rbp; mov rbp,rsp; movq 0x58(%rdi),%rax; pop rbp; ret)
+        const uint8_t getWBytes[16] = { 0x55, 0x48, 0x89, 0xE5, 0x48, 0x8B, 0x47, 0x58, 0x5D, 0xC3 };
+        assert(decode_x86_this_field_getter(getWBytes, sizeof(getWBytes), &off, &wb));
+        assert(off == 0x58u && wb == 8u);
+        // CET endbr64 + disp32 + frameless movq 0x120(%rdi),%rax; ret
+        const uint8_t cetDisp32[16] = { 0xF3, 0x0F, 0x1E, 0xFA, 0x48, 0x8B, 0x87, 0x20, 0x01, 0x00, 0x00, 0xC3 };
+        assert(decode_x86_this_field_getter(cetDisp32, sizeof(cetDisp32), &off, &wb));
+        assert(off == 0x120u && wb == 8u);
+        // Non-leaf / garbage rejected cleanly.
+        const uint8_t badStub[16] = { 0x55, 0x48, 0x89, 0xE5, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x5D, 0xC3 };
+        assert(!decode_x86_this_field_getter(badStub, sizeof(badStub), &off, &wb));
+
+        // Tier 1 latch sets surf_via_getters + has_surf_geom + has_surf_id with exact offsets.
+        *prober = GarnetOffsetProber{};
+        assert(prober->latch_surf_offsets_from_getters(0x3E0u, 0x58u, 0x60u, 0x68u, 0x10u));
+        assert(prober->off.surf_via_getters && prober->off.has_surf_geom && prober->off.has_surf_id);
+        assert(prober->off.off_surf_w == 0x58u && prober->off.off_surf_h == 0x60u &&
+               prober->off.off_surf_bpr == 0x68u && prober->off.off_surf_id == 0x10u);
+
+        // Non-poisoning failOnZero=false: untrusted cropped/mismatched userspace dims on
+        // Surface #1 OR Surface #2 MUST return false WITHOUT poisoning global prober to kFailed!
+        *prober = GarnetOffsetProber{};
+        std::memset(arena->mem, 0, sizeof(arena->mem));
+        const uint32_t s1 = 0x5000u;
+        const uint32_t s2 = 0x6000u;
+        arena->surfPtr  = arena->addr(s1);
+        arena->surf2Ptr = arena->addr(s2);
+        arena->wr32(s1 + 0x10u, 17u);
+        arena->wr64(s1 + 0x58u, 512u); arena->wr64(s1 + 0x60u, 256u); arena->wr64(s1 + 0x68u, 2048u);
+        arena->wr32(s2 + 0x10u, 18u);
+        arena->wr64(s2 + 0x58u, 1024u); arena->wr64(s2 + 0x60u, 768u); arena->wr64(s2 + 0x68u, 4096u);
+
+        // Cropped sub-rect (300x200 with bpr=2048) on Surface #1 returns false, NOT kFailed!
+        assert(!prober->probe_iosurface_geom(*arena, arena->surfPtr, 0x3E0u, 300u, 200u, 2048u, /*failOnZero=*/false));
+        assert(!prober->is_failed() && !prober->off.has_surf_geom);
+        // Valid Surface #1 records obsCount=1.
+        assert(prober->probe_iosurface_geom(*arena, arena->surfPtr, 0x3E0u, 512u, 256u, 2048u, /*failOnZero=*/false));
+        // Bogus/cropped Surface #2 returns false, does NOT poison prober OR clobber obsCount=1!
+        assert(!prober->probe_iosurface_geom(*arena, arena->surf2Ptr, 0x3E0u, 333u, 222u, 4096u, /*failOnZero=*/false));
+        assert(!prober->is_failed() && !prober->off.has_surf_geom);
+        // Bogus ID with failOnZero=false returns false, NOT kFailed!
+        assert(!prober->probe_iosurface_id(*arena, arena->surfPtr, 0x3E0u, 9999u, /*failOnZero=*/false));
+        assert(!prober->is_failed());
+        // Valid Surface #2 still intersects cleanly with preserved Surface #1!
+        assert(prober->probe_iosurface_geom(*arena, arena->surf2Ptr, 0x3E0u, 1024u, 768u, 4096u, /*failOnZero=*/false));
+        assert(!prober->is_failed() && prober->off.has_surf_geom &&
+               prober->off.off_surf_w == 0x58u && prober->off.off_surf_h == 0x60u &&
+               prober->off.off_surf_bpr == 0x68u);
+    }
 }
 
 void test_gating_layout_and_placement() {

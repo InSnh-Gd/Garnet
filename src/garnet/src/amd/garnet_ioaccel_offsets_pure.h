@@ -171,6 +171,66 @@ inline bool kc_cstr_eq(const uint8_t *buf, size_t maxLen, const char *target) {
     return (i == maxLen) || (buf[i] == 0u);
 }
 
+// Pure x86-64 decoder for simple const leaf field getters (e.g. IOSurface::getWidth/
+// getHeight/getBytesPerRow/getSurfaceID):
+//   [endbr64] [push rbp; mov rbp, rsp] movl/movq disp8|disp32(%rdi), %eax/%rax [pop rbp] ret
+// Returns true and writes *outOff and *outWidthBytes (4 or 8) iff the stub matches.
+inline bool decode_x86_this_field_getter(const uint8_t *code, size_t codeLen,
+                                         uint32_t *outOff, uint32_t *outWidthBytes) {
+    if (outOff) *outOff = 0u;
+    if (outWidthBytes) *outWidthBytes = 0u;
+    if (!code || codeLen < 4u) return false;
+
+    size_t i = 0u;
+    if (codeLen >= 4u && code[0] == 0xF3u && code[1] == 0x0Fu &&
+        code[2] == 0x1Eu && code[3] == 0xFAu) {
+        i = 4u; // Optional CET endbr64.
+    }
+    bool framed = false;
+    if (i + 4u <= codeLen && code[i] == 0x55u && code[i + 1u] == 0x48u &&
+        code[i + 2u] == 0x89u && code[i + 3u] == 0xE5u) {
+        framed = true;
+        i += 4u;
+    }
+
+    uint32_t widthBytes = 4u;
+    if (i < codeLen && code[i] == 0x48u) {
+        widthBytes = 8u;
+        ++i;
+    }
+    if (i + 2u > codeLen || code[i] != 0x8Bu) return false;
+    const uint8_t modrm = code[i + 1u];
+    i += 2u;
+
+    int32_t disp = 0;
+    if (modrm == 0x47u) {
+        if (i + 1u > codeLen) return false;
+        disp = static_cast<int8_t>(code[i]);
+        i += 1u;
+    } else if (modrm == 0x87u) {
+        if (i + 4u > codeLen) return false;
+        const uint32_t raw = static_cast<uint32_t>(code[i]) |
+                             (static_cast<uint32_t>(code[i + 1u]) << 8) |
+                             (static_cast<uint32_t>(code[i + 2u]) << 16) |
+                             (static_cast<uint32_t>(code[i + 3u]) << 24);
+        disp = static_cast<int32_t>(raw);
+        i += 4u;
+    } else {
+        return false;
+    }
+    if (disp < 0 || static_cast<uint32_t>(disp) >= kMaxClassSize) return false;
+
+    if (framed) {
+        if (i + 2u > codeLen || code[i] != 0x5Du || code[i + 1u] != 0xC3u) return false;
+    } else {
+        if (i + 1u > codeLen || code[i] != 0xC3u) return false;
+    }
+
+    if (outOff) *outOff = static_cast<uint32_t>(disp);
+    if (outWidthBytes) *outWidthBytes = widthBytes;
+    return true;
+}
+
 struct SysKcSubimageInfo {
     uint64_t fileoff  { 0ull };
     uint64_t vmaddr   { 0ull };
@@ -475,6 +535,32 @@ struct GarnetOffsetProber {
         off.has_surf_geom = true;
         off.has_surf_id = true;
         refresh_state();
+    }
+
+    // Latch verified IOSurface offsets decoded directly from Tier 1 BootKC getters.
+    bool latch_surf_offsets_from_getters(uint32_t surfSize,
+                                         uint32_t offW, uint32_t offH,
+                                         uint32_t offBpr, uint32_t offId) {
+        if (get_state() == ProbeState::kFailed) return false;
+        if (!class_size_sane(surfSize)) return false;
+        auto ok_off = [&](uint32_t o) {
+            return o >= kScanStartOff && (o & 3u) == 0u && o + 4u <= surfSize;
+        };
+        if (!ok_off(offW) || !ok_off(offH) || !ok_off(offBpr) || !ok_off(offId)) return false;
+        if (offW == offH || offW == offBpr || offH == offBpr ||
+            offId == offW || offId == offH || offId == offBpr) {
+            return false;
+        }
+        off.surf_size = surfSize;
+        off.off_surf_w = offW;
+        off.off_surf_h = offH;
+        off.off_surf_bpr = offBpr;
+        off.off_surf_id = offId;
+        off.has_surf_geom = true;
+        off.has_surf_id = true;
+        off.surf_via_getters = true;
+        refresh_state();
+        return true;
     }
 
     template <class R, class Pred>
@@ -893,9 +979,12 @@ struct GarnetOffsetProber {
     }
 
     // Two-surface distinct-geometry cross-verification for IOSurface (width, height, bpr).
+    // When failOnZero==false (untrusted userspace handle_import fallback), a 0-match
+    // observation returns false without mutating candidate state or poisoning kFailed.
     template <class R>
     bool probe_iosurface_geom(const R &r, uint64_t surfAddr, uint32_t surfSize,
-                              uint32_t width, uint32_t height, uint32_t bpr) {
+                              uint32_t width, uint32_t height, uint32_t bpr,
+                              bool failOnZero = true) {
         if (get_state() == ProbeState::kFailed) return false;
         if (off.surf_via_getters || off.has_surf_geom) {
             refresh_state();
@@ -903,7 +992,7 @@ struct GarnetOffsetProber {
         }
         if (!r.is_kptr(surfAddr) || !class_size_sane(surfSize) ||
             width == 0u || height == 0u || bpr < width) {
-            return fail(ProbeField::kSurfGeom, 0u);
+            return failOnZero ? fail(ProbeField::kSurfGeom, 0u) : false;
         }
         off.surf_size = surfSize;
 
@@ -913,7 +1002,7 @@ struct GarnetOffsetProber {
         scan_u32_slots(r, surfAddr, surfSize, bpr, curBpr);
 
         if (curW.count == 0u || curH.count == 0u || curBpr.count == 0u) {
-            return fail(ProbeField::kSurfGeom, 0u);
+            return failOnZero ? fail(ProbeField::kSurfGeom, 0u) : false;
         }
         if (curW.overflow || curH.overflow || curBpr.overflow) {
             // Skip noisy degenerate small-integer observations; wait for cleaner geometry.
@@ -940,17 +1029,32 @@ struct GarnetOffsetProber {
             return true;
         }
 
-        geom_cands.wCands.intersect_with(curW);
-        geom_cands.hCands.intersect_with(curH);
-        geom_cands.bprCands.intersect_with(curBpr);
+        FieldCandList nextW = geom_cands.wCands;
+        FieldCandList nextH = geom_cands.hCands;
+        FieldCandList nextBpr = geom_cands.bprCands;
+        nextW.intersect_with(curW);
+        nextH.intersect_with(curH);
+        nextBpr.intersect_with(curBpr);
+
+        const uint32_t wc = nextW.count;
+        const uint32_t hc = nextH.count;
+        const uint32_t bc = nextBpr.count;
+        if (wc == 0u || hc == 0u || bc == 0u) {
+            if (!failOnZero) return false;
+            geom_cands.wCands = nextW;
+            geom_cands.hCands = nextH;
+            geom_cands.bprCands = nextBpr;
+            geom_cands.obsCount = 2u;
+            return fail(ProbeField::kSurfGeom, 0u);
+        }
+        geom_cands.wCands = nextW;
+        geom_cands.hCands = nextH;
+        geom_cands.bprCands = nextBpr;
         geom_cands.obsCount = 2u;
 
-        const uint32_t wc = geom_cands.wCands.count;
-        const uint32_t hc = geom_cands.hCands.count;
-        const uint32_t bc = geom_cands.bprCands.count;
-        if (wc == 0u || wc > 2u) return fail(ProbeField::kSurfGeom, wc);
-        if (hc == 0u || hc > 2u) return fail(ProbeField::kSurfGeom, hc);
-        if (bc == 0u || bc > 2u) return fail(ProbeField::kSurfGeom, bc);
+        if (wc > 2u) return fail(ProbeField::kSurfGeom, wc);
+        if (hc > 2u) return fail(ProbeField::kSurfGeom, hc);
+        if (bc > 2u) return fail(ProbeField::kSurfGeom, bc);
 
         uint32_t ow = 0u, oh = 0u, ob = 0u;
         if (wc == 1u && hc == 1u && bc == 1u) {
@@ -1017,19 +1121,22 @@ struct GarnetOffsetProber {
     }
 
     // Two-surface distinct-ID cross-verification for IOSurfaceID field.
+    // When failOnZero==false (untrusted userspace handle_import fallback), a 0-match
+    // observation returns false without mutating candidate state or poisoning kFailed.
     template <class R>
-    bool probe_iosurface_id(const R &r, uint64_t surfAddr, uint32_t surfSize, uint32_t surfId) {
+    bool probe_iosurface_id(const R &r, uint64_t surfAddr, uint32_t surfSize, uint32_t surfId,
+                            bool failOnZero = true) {
         if (get_state() == ProbeState::kFailed) return false;
         if (off.surf_via_getters || off.has_surf_id) return true;
         if (!r.is_kptr(surfAddr) || !class_size_sane(surfSize) || surfId == 0u) {
-            return fail(ProbeField::kSurfId, 0u);
+            return failOnZero ? fail(ProbeField::kSurfId, 0u) : false;
         }
         off.surf_size = surfSize;
 
         FieldCandList curId {};
         scan_u32_slots(r, surfAddr, surfSize, surfId, curId);
         if (curId.count == 0u) {
-            return fail(ProbeField::kSurfId, 0u);
+            return failOnZero ? fail(ProbeField::kSurfId, 0u) : false;
         }
         if (curId.overflow) {
             // Skip noisy small IOSurfaceID observations (e.g. id==1/2); wait for next surface.
@@ -1047,9 +1154,17 @@ struct GarnetOffsetProber {
             return true;
         }
 
-        id_cands.idCands.intersect_with(curId);
+        FieldCandList nextId = id_cands.idCands;
+        nextId.intersect_with(curId);
+        if (nextId.count == 0u) {
+            if (!failOnZero) return false;
+            id_cands.idCands = nextId;
+            id_cands.obsCount = 2u;
+            return fail(ProbeField::kSurfId, 0u);
+        }
+        id_cands.idCands = nextId;
         id_cands.obsCount = 2u;
-        if (id_cands.idCands.count == 0u || id_cands.idCands.count > 2u) {
+        if (id_cands.idCands.count > 2u) {
             return fail(ProbeField::kSurfId, id_cands.idCands.count);
         }
         // Accept unique match (or lowest offset if IOSurface mirrors ID into 2 identical fields).
