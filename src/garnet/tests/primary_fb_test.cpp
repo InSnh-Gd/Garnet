@@ -2088,6 +2088,30 @@ int main() {
 		       "DisplayPipe auto-disarm never clears");
 	}
 
+	// 15. Unlit-GOP discovery & fail-closed primary cold-bringup policy (exhaustive parameter sweep).
+	{
+		for (int lit = 0; lit <= 1; ++lit) {
+			for (uint32_t mask = 0u; mask < 16u; ++mask) {
+				const bool got = dcn_discovery_has_display_candidate(lit != 0, mask);
+				const bool want = (lit != 0) || (mask != 0u);
+				expect(got == want, "dcn_discovery_has_display_candidate == anyLitOtg || hpdSenseMask != 0");
+			}
+		}
+
+		expect(decide_primary_bringup_action(true, false) == PrimaryBringupAction::KeepLive,
+		       "lit GOP OTG stays KeepLive even without HPD mask");
+		expect(decide_primary_bringup_action(true, true) == PrimaryBringupAction::KeepLive,
+		       "lit GOP OTG + HPD stays KeepLive");
+		expect(decide_primary_bringup_action(false, true) == PrimaryBringupAction::ColdBringup,
+		       "unlit GOP + HPD sense triggers ColdBringup");
+		expect(decide_primary_bringup_action(false, false) == PrimaryBringupAction::HeadlessDisconnected,
+		       "unlit GOP + zero HPD sense stays HeadlessDisconnected");
+
+		expect(primary_connected_after_bringup(true, false), "live output keeps fDisplayConnected=true");
+		expect(primary_connected_after_bringup(false, true), "successful cold-bringup sets fDisplayConnected=true");
+		expect(!primary_connected_after_bringup(false, false), "failed cold-bringup fails closed to fDisplayConnected=false");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

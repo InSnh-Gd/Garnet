@@ -476,6 +476,8 @@ struct HdmiHw {
 	                 const uint8_t laneLtp[4]) { nullptr };
 	// Optional DISPCLK/DPPCLK floor raise callback (must run outside exclusive display lease).
 	bool (*raiseClocks)(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) { nullptr };
+	// Optional resolved DPREFCLK in Hz (0 falls back to 720 MHz via resolveDpDtoModuloHz).
+	uint32_t dpRefClkHz { 0u };
 };
 
 inline bool safe_wr(const HdmiHw &hw, uint32_t segIdx, uint32_t off, uint32_t val) {
@@ -913,7 +915,15 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 
 	const uint32_t otgOff = route.otg * rdna4modeset::kSeg2OtgStride;
 	const uint32_t odmOff = route.otg * rdna4modeset::kSeg2OdmStride;
-	const uint32_t fmtOff = route.otg * rdna4modeset::kSeg2FmtStride;
+	uint32_t primaryPipe = route.otg;
+	if (!coldStart) {
+		const uint32_t srcSel = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2OptcDataSrcSel + odmOff);
+		if (srcSel != 0u && srcSel != 0xFFFFFFFFu) {
+			const uint32_t seg0 = (srcSel >> 16) & 0x0Fu;
+			if (seg0 < 4u) primaryPipe = seg0;
+		}
+	}
+	const uint32_t fmtOff = primaryPipe * rdna4modeset::kSeg2FmtStride;
 	const uint32_t digBase = route.dig * rdna4modeset::kSeg2DigStride;
 	const uint32_t beBase = route.link * rdna4modeset::kSeg2DigStride;
 	const uint32_t oppReg = rdna4hdmiauto::kSeg2OppPipe0Control + route.otg * rdna4hdmiauto::kSeg2OppPipeStride;
@@ -1029,7 +1039,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	rdna4modeset::TimingRegs tr {};
 	const uint32_t seedVUpdate = coldStart ? 0u : snap.vUpdate;
 	const uint32_t seedVReady  = coldStart ? 0u : snap.vReady;
-	if (!rdna4modeset::computeTimingRegs(target, 100000000u, seedVUpdate, seedVReady, &tr)) {
+	const uint32_t dtoModuloHz = rdna4modeset::resolveDpDtoModuloHz(hw.dpRefClkHz, 0u);
+	if (!rdna4modeset::computeTimingRegs(target, dtoModuloHz, seedVUpdate, seedVReady, &tr)) {
 		res.status = HdmiSwitchStatus::InvalidArgs;
 		return res;
 	}

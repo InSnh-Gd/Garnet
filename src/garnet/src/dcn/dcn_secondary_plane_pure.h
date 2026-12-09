@@ -18,6 +18,7 @@
 namespace rdna4secplane {
 
 constexpr uint32_t kNumPipes            = rdna4det::kNumPipes;
+constexpr uint32_t kNoPrimaryPipe       = 0xFFFFFFFFu;
 constexpr uint64_t kBufferAlignBytes    = 65536ULL;
 constexpr uint32_t kMaxPitchBytes       = 65536u;
 constexpr uint64_t kMaxFrameBytes       = 256ULL << 20;
@@ -247,30 +248,30 @@ struct BufferLayout {
 	uint64_t primaryBytes { 0ULL };
 };
 
-inline Status validate_secondary_buffers(const BufferLayout &b) {
+inline Status validate_secondary_buffers(const BufferLayout &b, bool allowSingleBuffer = false) {
 	if (b.frameBytes == 0ULL || b.frameBytes > kMaxFrameBytes || b.bar0LimitBytes == 0ULL) {
 		return Status::InvalidArgs;
 	}
-	if (b.mcA == 0ULL || b.mcB == 0ULL ||
-	    (b.mcA & (kBufferAlignBytes - 1ULL)) != 0ULL ||
-	    (b.mcB & (kBufferAlignBytes - 1ULL)) != 0ULL) {
+	const bool checkB = !(allowSingleBuffer && b.mcB == 0ULL);
+	if (b.mcA == 0ULL || (b.mcA & (kBufferAlignBytes - 1ULL)) != 0ULL ||
+	    (checkB && (b.mcB == 0ULL || (b.mcB & (kBufferAlignBytes - 1ULL)) != 0ULL))) {
 		return Status::BufferUnaligned;
 	}
-	if (b.mcA > UINT64_MAX - b.frameBytes || b.mcB > UINT64_MAX - b.frameBytes ||
+	if (b.mcA > UINT64_MAX - b.frameBytes || (checkB && b.mcB > UINT64_MAX - b.frameBytes) ||
 	    b.vramMcBase > UINT64_MAX - b.bar0LimitBytes) {
 		return Status::BufferOutsideBar0;
 	}
 	const uint64_t bar0End = b.vramMcBase + b.bar0LimitBytes;
 	if (b.mcA < b.vramMcBase || b.mcA + b.frameBytes > bar0End ||
-	    b.mcB < b.vramMcBase || b.mcB + b.frameBytes > bar0End) {
+	    (checkB && (b.mcB < b.vramMcBase || b.mcB + b.frameBytes > bar0End))) {
 		return Status::BufferOutsideBar0;
 	}
-	if (ranges_overlap(b.mcA, b.frameBytes, b.mcB, b.frameBytes)) {
+	if (checkB && ranges_overlap(b.mcA, b.frameBytes, b.mcB, b.frameBytes)) {
 		return Status::BufferOverlapAB;
 	}
 	if (b.primaryMc != 0ULL && b.primaryBytes != 0ULL) {
 		if (ranges_overlap(b.mcA, b.frameBytes, b.primaryMc, b.primaryBytes) ||
-		    ranges_overlap(b.mcB, b.frameBytes, b.primaryMc, b.primaryBytes)) {
+		    (checkB && ranges_overlap(b.mcB, b.frameBytes, b.primaryMc, b.primaryBytes))) {
 			return Status::BufferPrimaryOverlap;
 		}
 	}
@@ -294,6 +295,7 @@ struct BringupConfig {
 	uint32_t refClkKhz { kDefaultRefClkKhz };
 	uint32_t plannedDetSegs { rdna4det::kDisp2DetSegs };
 	BufferLayout buffers {};
+	bool coldStartPrimary { false };
 };
 
 struct BringupResult {
@@ -470,9 +472,11 @@ inline bool ensure_pipe_power_domain_on(const PlaneHw &hw, uint32_t pipe) {
 
 inline BringupResult bringup_secondary_plane(const PlaneHw &hw, const BringupConfig &cfg) {
 	BringupResult res {};
+	const bool primaryBad = cfg.coldStartPrimary
+	                            ? (cfg.primaryPipe != kNoPrimaryPipe && cfg.primaryPipe >= kNumPipes)
+	                            : (cfg.primaryPipe >= kNumPipes || cfg.pipe == cfg.primaryPipe || cfg.otg == cfg.primaryPipe);
 	if (!hw.rdSeg || !hw.wrSeg ||
-	    cfg.pipe >= kNumPipes || cfg.otg >= kNumPipes || cfg.primaryPipe >= kNumPipes ||
-	    cfg.pipe == cfg.primaryPipe || cfg.otg == cfg.primaryPipe ||
+	    cfg.pipe >= kNumPipes || cfg.otg >= kNumPipes || primaryBad ||
 	    cfg.width < 640u || cfg.width > 7680u || cfg.height < 480u || cfg.height > 4320u ||
 	    cfg.pitchPx < cfg.width || static_cast<uint64_t>(cfg.pitchPx) * 4ULL > kMaxPitchBytes ||
 	    cfg.hTotal <= cfg.width || cfg.vTotal <= cfg.height ||
@@ -486,7 +490,7 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &hw, const BringupCon
 		res.status = Status::InvalidArgs;
 		return res;
 	}
-	const Status bufSt = validate_secondary_buffers(cfg.buffers);
+	const Status bufSt = validate_secondary_buffers(cfg.buffers, cfg.coldStartPrimary);
 	if (bufSt != Status::Ok) {
 		res.status = bufSt;
 		return res;
@@ -502,7 +506,7 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &hw, const BringupCon
 	};
 
 	const uint32_t hb = cfg.pipe * kSeg2HubpStride;
-	const uint32_t priHb = cfg.primaryPipe * kSeg2HubpStride;
+	const uint32_t priHb = (cfg.primaryPipe < kNumPipes) ? (cfg.primaryPipe * kSeg2HubpStride) : hb;
 	const uint32_t db = cfg.pipe * kSeg2DppStride;
 	const uint32_t ob = cfg.otg * kSeg2OtgStride;
 	const uint32_t odmB = cfg.otg * rdna4det::kSeg2OdmStride;
@@ -567,11 +571,29 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &hw, const BringupCon
 	}
 
 	// 4. Program HUBP / HUBPREQ / CNVC / DSCL (unity bypass) + CM + OPP/DPG.
-	// Mirror live primary HUBP VM system aperture & L1 TLB control so secondary HUBP
-	// fetches from the exact same VRAM MC address space.
-	const uint32_t vmLo = safe_rd(hw, 2u, kSeg2HubpReq0VmAperLo + priHb);
-	const uint32_t vmHi = safe_rd(hw, 2u, kSeg2HubpReq0VmAperHi + priHb);
-	const uint32_t vmTlb = safe_rd(hw, 2u, kSeg2HubpReq0VmL1Tlb + priHb);
+	// Mirror live primary HUBP VM system aperture & L1 TLB control so the new HUBP
+	// fetches from the exact same VRAM MC address space. On cold-start primary bringup
+	// (no live primary pipe), fall back to pipe 0 or synthesize from VRAM MC base/limit.
+	uint32_t vmLo = safe_rd(hw, 2u, kSeg2HubpReq0VmAperLo + priHb);
+	uint32_t vmHi = safe_rd(hw, 2u, kSeg2HubpReq0VmAperHi + priHb);
+	uint32_t vmTlb = safe_rd(hw, 2u, kSeg2HubpReq0VmL1Tlb + priHb);
+	if (cfg.coldStartPrimary && cfg.primaryPipe == kNoPrimaryPipe) {
+		if ((vmLo == 0u && vmHi == 0u) && cfg.pipe != 0u) {
+			const uint32_t p0Lo = safe_rd(hw, 2u, kSeg2HubpReq0VmAperLo);
+			const uint32_t p0Hi = safe_rd(hw, 2u, kSeg2HubpReq0VmAperHi);
+			const uint32_t p0Tlb = safe_rd(hw, 2u, kSeg2HubpReq0VmL1Tlb);
+			if (p0Lo != 0xFFFFFFFFu && p0Hi != 0xFFFFFFFFu && (p0Lo != 0u || p0Hi != 0u)) {
+				vmLo = p0Lo;
+				vmHi = p0Hi;
+				if (p0Tlb != 0xFFFFFFFFu) vmTlb = p0Tlb;
+			}
+		}
+		if ((vmLo == 0u && vmHi == 0u) && cfg.buffers.bar0LimitBytes > 0ULL) {
+			vmLo = static_cast<uint32_t>((cfg.buffers.vramMcBase >> 18) & 0x3FFFFFFFu);
+			vmHi = static_cast<uint32_t>(((cfg.buffers.vramMcBase + cfg.buffers.bar0LimitBytes - 1ULL) >> 18) & 0x3FFFFFFFu);
+			if (vmTlb == 0xFFFFFFFFu) vmTlb = 0u;
+		}
+	}
 	if (vmLo == 0xFFFFFFFFu || vmHi == 0xFFFFFFFFu || vmTlb == 0xFFFFFFFFu) {
 		return fail(Status::ProgrammingFailed);
 	}

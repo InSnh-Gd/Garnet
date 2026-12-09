@@ -562,6 +562,51 @@ void test_power_domain_ip_request_rmw() {
 	       "ensure_pipe_power_domain_on restores DC_IP_REQUEST_CNTL bit 0 even on PG_CONFIG read failure");
 }
 
+void test_cold_start_primary_plane_bringup() {
+	using namespace rdna4secplane;
+
+	BringupConfig cfg = makeValidConfig(0u, 0u);
+	cfg.primaryPipe = kNoPrimaryPipe;
+	cfg.coldStartPrimary = true;
+	cfg.plannedDetSegs = 14u;
+	cfg.buffers.primaryMc = 0ULL;
+	cfg.buffers.primaryBytes = 0ULL;
+	cfg.buffers.mcA = cfg.buffers.vramMcBase;
+	cfg.buffers.mcB = 0ULL;
+
+	// Single-buffer validation: accepted iff allowSingleBuffer == true.
+	expect(validate_secondary_buffers(cfg.buffers, false) == Status::BufferUnaligned,
+	       "secondary plane still requires distinct A/B buffers when allowSingleBuffer=false");
+	expect(validate_secondary_buffers(cfg.buffers, true) == Status::Ok,
+	       "primary cold-start accepts single boot console buffer when allowSingleBuffer=true");
+
+	// Full primary cold-start on pipe=0, otg=0 with zeroed HUBP VM aperture registers:
+	// must synthesize VM aperture from vramMcBase/bar0LimitBytes and succeed allowlisted.
+	MockPlaneHw mock;
+	mock.domainStartsOff = true;
+	mock.init(0u, 0u, /*primaryPipe=*/0u, /*detPri=*/0u, /*detSec=*/14u);
+	// Simulate unlit GOP: clear all HUBP VM aperture registers across every pipe.
+	for (uint32_t p = 0u; p < 4u; ++p) {
+		const uint32_t hb = p * kSeg2HubpStride;
+		mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0VmAperLo + hb)] = 0u;
+		mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0VmAperHi + hb)] = 0u;
+		mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0VmL1Tlb + hb)] = 0u;
+	}
+
+	const BringupResult r = bringup_secondary_plane(mock.hw(), cfg);
+	expect(r.status == Status::Ok && !r.rolledBack,
+	       "cold-start primary plane bringup succeeds on pipe0/otg0 with zeroed GOP VM state");
+	expect(mock.deniedWrites == 0u && mock.hazardTouches == 0u,
+	       "cold-start primary plane bringup stays 100% allowlisted and hazard-free");
+	expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0VmAperLo)] ==
+	           static_cast<uint32_t>(cfg.buffers.vramMcBase >> 18) &&
+	       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0VmAperHi)] ==
+	           static_cast<uint32_t>((cfg.buffers.vramMcBase + cfg.buffers.bar0LimitBytes - 1ULL) >> 18),
+	       "cold-start primary synthesizes HUBP0 VM system aperture from VRAM MC base + BAR0 limit");
+	expect(r.observedDetCur == 14u && r.observedEarliestMc == cfg.buffers.mcA,
+	       "cold-start primary verifies DET segments and earliest in-use console MC address");
+}
+
 } // namespace
 
 int main() {
@@ -571,6 +616,7 @@ int main() {
 	test_verification_failures_and_rollback();
 	test_flip_and_blank();
 	test_power_domain_ip_request_rmw();
+	test_cold_start_primary_plane_bringup();
 	std::printf("dcn_secondary_plane_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

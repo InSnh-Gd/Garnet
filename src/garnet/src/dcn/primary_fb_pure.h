@@ -1695,6 +1695,32 @@ inline bool sliceDdcBlock(const uint8_t *edid, size_t edidLen, uint32_t blockNum
 	return true;
 }
 
+// True when DCN hardware discovery sees at least one active OTG or HPD-sensed port.
+constexpr bool dcn_discovery_has_display_candidate(bool anyLitOtg, uint32_t hpdSenseMask) {
+	return anyLitOtg || (hpdSenseMask != 0u);
+}
+
+enum class PrimaryBringupAction : uint8_t {
+	KeepLive = 0u,
+	ColdBringup,
+	HeadlessDisconnected,
+};
+
+constexpr PrimaryBringupAction decide_primary_bringup_action(bool foundLiveOutput,
+                                                             bool anyHpdSense) {
+	if (foundLiveOutput) return PrimaryBringupAction::KeepLive;
+	return anyHpdSense ? PrimaryBringupAction::ColdBringup
+	                   : PrimaryBringupAction::HeadlessDisconnected;
+}
+
+// Fail-closed connection predicate: if no live GOP output exists, primary FB stays
+// disconnected unless AtomBIOS cold-bringup succeeded, preventing WindowServer from
+// binding an unlit OTG0.
+constexpr bool primary_connected_after_bringup(bool foundLiveOutput,
+                                               bool coldBringupSucceeded) {
+	return foundLiveOutput || coldBringupSucceeded;
+}
+
 inline rdna4peer::PrimaryView makePrimaryView(const rdna4peer::Snapshot &snap,
                                               uint64_t fbEntryId) {
 	rdna4peer::PrimaryView p {};

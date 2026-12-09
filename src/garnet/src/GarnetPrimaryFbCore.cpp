@@ -47,6 +47,13 @@ OSDefineMetaClassAndStructors(AMDGarnetPrimaryFramebuffer, IOFramebuffer)
 namespace garnet_primary_fb_internal {
 
 volatile uint32_t gSystemTransitionsBlocked { 0u };
+using LateDisplayCallbackFn = void (*)(GarnetDriver *);
+LateDisplayCallbackFn gLateDisplayCallback { nullptr };
+
+void notify_late_display_available(GarnetDriver *drv) {
+    LateDisplayCallbackFn cb = __atomic_load_n(&gLateDisplayCallback, __ATOMIC_ACQUIRE);
+    if (cb && drv) cb(drv);
+}
 
 AMDGarnetPrimaryFramebuffer *retain_primary_fb() {
     return static_cast<AMDGarnetPrimaryFramebuffer *>(garnet_registry_primary_fb_retained());
@@ -855,9 +862,11 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
 
     // Probe live active output & OTG FIRST so fVblOtg, fIsDp, fAuxInst, fHpdPin, fDdcLine
     // are populated before configuring DET/FAMS2, VBL IRQ, HPD IRQ, or GarnetDisplayDdc.
+    // Note: refreshLiveEdidLocked() can succeed via AUX/DDC probe even when GOP lit no OTG;
+    // foundOutput tracks whether a live hardware OTG/DIG output is actually running.
     bool foundOutput = false;
     if (refreshLiveEdidLocked(driver)) {
-        foundOutput = true;
+        foundOutput = fActiveOutput.found;
         decodeEdidCapsLocked();
         rebuildModeTableLocked();
         fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
@@ -880,29 +889,34 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
     }
     publishActiveModeDimsLocked();
 
-    // Headless boot (0 monitors) must not expose a phantom connected display.
-    bool anyHpdSense = false;
-    if (!foundOutput && driver->deviceContext() && driver->deviceContext()->rmmio) {
-        auto *dev = driver->deviceContext();
-        const uint32_t dmuSeg2 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)
-                                     ? dev->ip.getBase(amdgpu::IPBlock::DMU, 2)
-                                     : rdna4aux::kDefaultDmuSeg2Base;
-        for (uint32_t pin = 0u; pin < rdna4hpd::kMaxHpdPins; ++pin) {
-            const uint32_t hpdVal = driver->mmioRead32(dmuSeg2 + rdna4hpd::hpd_status_reg(pin));
-            if (rdna4hpd::hpd_sense_connected(hpdVal)) {
-                anyHpdSense = true;
-                break;
-            }
+    // Unlit-GOP & headless discovery: if no OTG is lit, check HPD sense via DCN discovery.
+    // When HPD is sensed on an unlit GPU, perform AtomBIOS cold-bringup onto a free OTG/pipe;
+    // fail closed (fDisplayConnected=false) if cold-bringup fails so WindowServer never binds
+    // an unlit OTG0.
+    uint32_t hpdSenseMask = 0u;
+    if (!foundOutput) {
+        (void)rdna4dcn::dcn_has_lit_otg_or_hpd(driver, nullptr, &hpdSenseMask);
+    }
+    const bool anyHpdSense = (hpdSenseMask != 0u);
+    const rdna4fbprimary::PrimaryBringupAction action =
+        rdna4fbprimary::decide_primary_bringup_action(foundOutput, anyHpdSense);
+    bool coldBroughtUp = false;
+    if (action == rdna4fbprimary::PrimaryBringupAction::ColdBringup) {
+        RDNA4LOG("primary-fb: no lit GOP OTG but HPD sense=%#x — attempting AtomBIOS cold-bringup",
+                 hpdSenseMask);
+        coldBroughtUp = coldBringupPrimaryLocked(driver);
+        if (coldBroughtUp) {
+            foundOutput = true;
+            edidChanged = true;
+        } else {
+            RDNA4LOG("primary-fb: AtomBIOS cold-bringup failed (hpdMask=%#x); clearing fDisplayConnected",
+                     hpdSenseMask);
         }
-    }
-    if (!foundOutput && !anyHpdSense) {
-        fDisplayConnected = false;
-        __atomic_store_n(&fDisplayConnectedAtomic, 0u, __ATOMIC_RELEASE);
+    } else if (action == rdna4fbprimary::PrimaryBringupAction::HeadlessDisconnected) {
         RDNA4LOG("primary-fb: headless boot (no live output or HPD sense); cleared fDisplayConnected");
-    } else if (foundOutput) {
-        fDisplayConnected = true;
-        __atomic_store_n(&fDisplayConnectedAtomic, 1u, __ATOMIC_RELEASE);
     }
+    fDisplayConnected = rdna4fbprimary::primary_connected_after_bringup(foundOutput, coldBroughtUp);
+    __atomic_store_n(&fDisplayConnectedAtomic, fDisplayConnected ? 1u : 0u, __ATOMIC_RELEASE);
     connected = fDisplayConnected;
 
     rdna4edidmodes::DetailedTiming activeTiming {};
@@ -918,6 +932,11 @@ void AMDGarnetPrimaryFramebuffer::onDriverReady(GarnetDriver *driver) {
         optimizeDet0AndUclkLocked(driver);
     }
     IOLockUnlock(fFbLock);
+
+    if (coldBroughtUp) {
+        driver->notePrimaryDisplayActive(true);
+        (void)rdna4disp_refresh_pipes();
+    }
 
     // Register primary peer AFTER live output discovery so PrimaryView carries the real OTG (0..3).
     registerPeerWithDriver(driver);
@@ -2370,4 +2389,8 @@ void garnet_primary_fb_notify_secondary_inactive(GarnetDriver *driver) {
         fb->onSecondaryDisplayInactive(driver);
         fb->release();
     }
+}
+
+void garnet_primary_fb_set_late_display_callback(void (*callback)(GarnetDriver *driver)) {
+    __atomic_store_n(&gLateDisplayCallback, callback, __ATOMIC_RELEASE);
 }

@@ -523,6 +523,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
     bool didRecover = false;
     bool attemptedRecovery = false;
     bool edidUpdated = false;
+    bool coldBroughtUp = false;
     GarnetDdcHeadConfig ddcCfg {};
 
     IOLockLock(fFbLock);
@@ -544,7 +545,31 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
             if (onlineEdge) {
                 shortRetry = PrimaryShortHpdRetryState {};
             }
-            if (isShort && fActiveOutput.found && fActiveOutput.isDp && fActiveOutput.auxValid &&
+            if (!fActiveOutput.found) {
+                // Headless boot or port swap onto an unlit connector: perform AtomBIOS
+                // cold-bringup and fail closed (fDisplayConnected=false) if bringup fails.
+                const uint32_t wantHpd = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
+                if (coldBringupPrimaryLocked(drv, wantHpd)) {
+                    coldBroughtUp = true;
+                    edidUpdated = true;
+                    didRecover = true;
+                    attemptedRecovery = true;
+                    rdna4edidmodes::DetailedTiming activeTiming {};
+                    const bool haveTiming = rdna4fbprimary::modeForId(fModes, fCurrentMode, &activeTiming);
+                    rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps,
+                                                     haveTiming ? &activeTiming : nullptr,
+                                                     fActiveOutput.isDp);
+                    rdna4dcn::audioRefreshCapabilities(this, fAudio, fEdid, fEdidLen, fActiveOutput);
+                    if (haveTiming) {
+                        syncAudioAndVrrLocked(drv, activeTiming);
+                    }
+                    optimizeDet0AndUclkLocked(drv);
+                } else {
+                    connected = false;
+                    fDisplayConnected = false;
+                    __atomic_store_n(&fDisplayConnectedAtomic, 0u, __ATOMIC_RELEASE);
+                }
+            } else if (isShort && fActiveOutput.found && fActiveOutput.isDp && fActiveOutput.auxValid &&
                 rdna4dcn::bind(drv) == 0u) {
                 // DP short HPD pulse (IRQ_HPD): abort immediately if live HPD dropped,
                 // read DPCD 0x0202..0x0204 under AUX exclusion, and bound retrains per connection.
@@ -682,6 +707,18 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
 
     // Recover any latched level-triggered HPD IRQ (pins 0..3) outside fFbLock.
     rdna4dcn::primaryHpdRecoverAckAll();
+
+    if (coldBroughtUp) {
+        if (GarnetDriver *drv = retainOwnerDriver()) {
+            drv->notePrimaryDisplayActive(true);
+            registerPeerWithDriver(drv);
+            (void)initCursorSlot(drv);
+            notify_late_display_available(drv);
+            drv->release();
+        }
+        (void)rdna4disp_refresh_pipes();
+        attachDdcUnlocked();
+    }
 
     if (edidUpdated) {
         publishEdidProperty();

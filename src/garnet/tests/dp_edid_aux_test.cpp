@@ -65,7 +65,9 @@ struct FakeAuxHw {
 
 	uint8_t dpcd00[16] {};
 	uint8_t dpcd60[16] {};
+	uint8_t dpcd80[4] {};
 	uint8_t dpcd100[16] {};
+	uint8_t dpcd200 = 0x01u;
 	uint8_t dpcd202[6] {};
 	uint8_t dpcd2200[16] {};
 	uint8_t dpcd2214 = 0u;
@@ -109,7 +111,9 @@ struct FakeAuxHw {
 				uint8_t v = 0u;
 				if (a < 0x10u) v = dpcd00[a];
 				else if (a >= 0x60u && a < 0x70u) v = dpcd60[a - 0x60u];
+				else if (a >= 0x80u && a < 0x84u) v = dpcd80[a - 0x80u];
 				else if (a >= 0x100u && a < 0x110u) v = dpcd100[a - 0x100u];
+				else if (a == 0x200u) v = dpcd200;
 				else if (a >= 0x202u && a < 0x208u) v = dpcd202[a - 0x202u];
 				else if (a >= 0x2200u && a < 0x2210u) v = dpcd2200[a - 0x2200u];
 				else if (a == 0x2214u) v = dpcd2214;
@@ -562,6 +566,72 @@ int main() {
 		const rdna4aux::ActiveOutput match1 = rdna4aux::detectActiveOutput(mio, 0x02000000ULL);
 		expect(match1.found && match1.otg == 1u && match1.isDp,
 		       "detectActiveOutput matches HUBP console surface at non-zero VRAM offset (OTG1)");
+	}
+
+	// 12. DPCD DFP/PCON capability parsing (0x0005, 0x0007, 0x0080..0x0083) & SINK_COUNT (0x0200).
+	{
+		// 12a. Native DP sink (downstreamPortPresent=0): unrestricted PCON helpers.
+		expect(!dpcd.downstreamPortPresent && !rdna4aux::isTmdsOnlyPcon(dpcd) &&
+		       rdna4aux::pconAllowsDsc(dpcd) && rdna4aux::pconEffectiveMaxBpc(dpcd, 12u) == 12u &&
+		       rdna4aux::pconEffectiveMaxPixelClockHz(dpcd, 10u) == UINT64_MAX &&
+		       !rdna4aux::dpcdBranchHasNoSink(dpcd),
+		       "native DP sink has no PCON TMDS/DSC/bpc caps");
+
+		// 12b. Active DP-to-HDMI 2.0 TMDS PCON (600 MHz TMDS, 10 bpc max, CP_READY=1 + sinkCount=1).
+		hw.dpcd00[5] = 0x1Du; // present(1) | type=TMDS(2<<1=4) | formatConv(0x08) | detailedCap(0x10)
+		hw.dpcd00[7] = 0x01u; // 1 downstream port
+		hw.dpcd80[0] = rdna4aux::kDfpTypeHdmi; // DFP type = HDMI (3)
+		hw.dpcd80[1] = 240u;  // 240 * 2.5 MHz = 600 MHz max TMDS
+		hw.dpcd80[2] = 0x01u; // max 10 bpc [1:0]=1, FRL [4:2]=0
+		hw.dpcd80[3] = 0x00u;
+		hw.dpcd200   = 0x41u; // CP_READY(bit 6) | sinkCount=1
+		rdna4aux::DpcdCaps pcon20 {};
+		expect_u("DP-to-HDMI 2.0 PCON DPCD read succeeds",
+		         rdna4aux::readDpcdCaps(io, out.aux, out.hpd, &pcon20), rdna4aux::kOk);
+		expect(pcon20.downstreamPortPresent && pcon20.downstreamDetailedCap &&
+		       pcon20.downstreamPortCount == 1u && pcon20.dfpCapsValid &&
+		       pcon20.dfpType == rdna4aux::kDfpTypeHdmi && pcon20.dfpMaxTmdsClockKhz == 600000u &&
+		       pcon20.dfpMaxBpc == 10u && pcon20.pconMaxFrlBwCode == 0u,
+		       "HDMI 2.0 PCON 0x0005/0x0007/0x0080..0x0083 decoded");
+		expect(rdna4aux::isTmdsOnlyPcon(pcon20) && !rdna4aux::pconAllowsDsc(pcon20),
+		       "TMDS-only PCON disables DP DSC");
+		expect_u("HDMI 2.0 PCON caps 12 bpc request to 10 bpc", rdna4aux::pconEffectiveMaxBpc(pcon20, 12u), 10u);
+		expect_u("HDMI 2.0 PCON 8-bpc max pclk = 600 MHz",
+		         rdna4aux::pconEffectiveMaxPixelClockHz(pcon20, 8u), 600000000ULL);
+		expect_u("HDMI 2.0 PCON 10-bpc max pclk = 480 MHz",
+		         rdna4aux::pconEffectiveMaxPixelClockHz(pcon20, 10u), 480000000ULL);
+		expect(pcon20.sinkCountValid && pcon20.sinkCount == 1u && !rdna4aux::dpcdBranchHasNoSink(pcon20),
+		       "SINK_COUNT masks CP_READY bit 6 cleanly");
+
+		// 12c. Active DP-to-HDMI 1.4 TMDS PCON (340 MHz TMDS, 8 bpc max).
+		hw.dpcd80[1] = 136u;  // 136 * 2.5 MHz = 340 MHz
+		hw.dpcd80[2] = 0x00u; // 8 bpc max
+		rdna4aux::DpcdCaps pcon14 {};
+		expect_u("DP-to-HDMI 1.4 PCON read succeeds",
+		         rdna4aux::readDpcdCaps(io, out.aux, out.hpd, &pcon14), rdna4aux::kOk);
+		expect_u("HDMI 1.4 PCON max TMDS = 340 MHz", pcon14.dfpMaxTmdsClockKhz, 340000u);
+		expect_u("HDMI 1.4 PCON max bpc = 8", rdna4aux::pconEffectiveMaxBpc(pcon14, 10u), 8u);
+		expect_u("HDMI 1.4 PCON 8-bpc pclk = 340 MHz",
+		         rdna4aux::pconEffectiveMaxPixelClockHz(pcon14, 8u), 340000000ULL);
+
+		// 12d. Active DP-to-HDMI 2.1 FRL PCON (FRL code 5 = 40 Gbps in [4:2], 12 bpc in [1:0]): not TMDS-limited, DSC allowed.
+		hw.dpcd80[1] = 240u;
+		hw.dpcd80[2] = static_cast<uint8_t>((5u << 2) | 0x02u); // FRL code 5 [4:2] | 12 bpc [1:0]=2
+		rdna4aux::DpcdCaps pconFrl {};
+		expect_u("DP-to-HDMI 2.1 FRL PCON read succeeds",
+		         rdna4aux::readDpcdCaps(io, out.aux, out.hpd, &pconFrl), rdna4aux::kOk);
+		expect(pconFrl.dfpCapsValid && pconFrl.pconMaxFrlBwCode == 5u && pconFrl.dfpMaxBpc == 12u &&
+		       !rdna4aux::isTmdsOnlyPcon(pconFrl) && rdna4aux::pconAllowsDsc(pconFrl) &&
+		       rdna4aux::pconEffectiveMaxPixelClockHz(pconFrl, 10u) == UINT64_MAX,
+		       "HDMI 2.1 FRL PCON stays uncapped by TMDS clock and allows DSC");
+
+		// 12e. Branch device with SINK_COUNT=0 (dongle unplugged on HDMI side) vs bit-7 high count (64).
+		hw.dpcd200 = 0x40u; // CP_READY=1, count=0
+		rdna4aux::DpcdCaps pconEmpty {};
+		expect_u("empty branch read succeeds", rdna4aux::readDpcdCaps(io, out.aux, out.hpd, &pconEmpty), rdna4aux::kOk);
+		expect(pconEmpty.sinkCountValid && pconEmpty.sinkCount == 0u && rdna4aux::dpcdBranchHasNoSink(pconEmpty),
+		       "branch with SINK_COUNT=0 reports dpcdBranchHasNoSink=true");
+		expect_u("parseDpcdSinkCount bit-7 high bit decodes 64", rdna4aux::parseDpcdSinkCount(0xC0u), 64u);
 	}
 
 	std::printf("dp_edid_aux_test: %d checks, %d failed\n", gRun, gFail);

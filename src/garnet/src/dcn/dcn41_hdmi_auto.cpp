@@ -1043,18 +1043,48 @@ bool probe_and_bringup_candidate(GarnetDriver *owner,
                                  rdna4hdmiauto::Reason *failReasonOut,
                                  bool *abortLoopOut) {
 	if (abortLoopOut) *abortLoopOut = false;
+	rdna4hdmiauto::SecondaryRoute activeCand = cand;
 	uint8_t edid[256] {};
 	uint32_t edidLen = 0u;
 	rdna4hdmiauto::ScdcProbe scdc {};
 	rdna4aux::DpcdCaps dpcd {};
 	rdna4hdmiauto::SecondaryFallbackLadder ladder {};
-	const bool probed = cand.isDp
-	    ? probe_secondary_dp_sink(owner, cand, edid, &edidLen, &dpcd, &ladder)
-	    : probe_secondary_hdmi_sink(cand, edid, &edidLen, &scdc, &ladder);
+	bool probed = activeCand.isDp
+	    ? probe_secondary_dp_sink(owner, activeCand, edid, &edidLen, &dpcd, &ladder)
+	    : probe_secondary_hdmi_sink(activeCand, edid, &edidLen, &scdc, &ladder);
+	if (!probed && activeCand.isDp &&
+	    ladder.failReason == rdna4hdmiauto::Reason::BadEdid &&
+	    activeCand.ddcLine < rdna4ddcpad::kMaxDdcLines) {
+		// Passive DP++ (dual-mode) I2C DDC fallback on the shared connector pad.
+		const rdna4hdmiauto::SecondaryRoute hdmiCand =
+		    rdna4hdmiauto::route_as_passive_dp_plus_hdmi(activeCand);
+		SecDpHwCookie padCk { owner, rdna4hdmiauto::active_output_for_route(hdmiCand, true), nullptr, 0u, 0u };
+		const rdna4ddcpad::DdcPadHw padHw = make_sec_pad_hw(&padCk);
+		bool padSwitched = false;
+		{
+			rdna4_display_txn padTxn(rdna4peer::kLeaseLocalDisplay);
+			if (padTxn.ok) {
+				padSwitched = rdna4ddcpad::set_ddc_pad_mode(padHw, hdmiCand.ddcLine, /*i2cMode=*/true);
+			}
+		}
+		if (padSwitched) {
+			if (probe_secondary_hdmi_sink(hdmiCand, edid, &edidLen, &scdc, &ladder) && ladder.count > 0u) {
+				activeCand = hdmiCand;
+				probed = true;
+				RDNA4LOG("dual-display: passive DP++ I2C EDID fallback succeeded on DDC%u (%u B)",
+				         activeCand.ddcLine, edidLen);
+			} else {
+				rdna4_display_txn padTxn(rdna4peer::kLeaseLocalDisplay);
+				if (padTxn.ok) {
+					(void)rdna4ddcpad::set_ddc_pad_mode(padHw, hdmiCand.ddcLine, /*i2cMode=*/false);
+				}
+			}
+		}
+	}
 	if (!probed || ladder.count == 0u) {
 		RDNA4LOG("dual-display: %s%u no safe mode (%s)",
-		         cand.isDp ? "AUX" : "DDC",
-		         cand.isDp ? cand.auxLine : cand.ddcLine,
+		         activeCand.isDp ? "AUX" : "DDC",
+		         activeCand.isDp ? activeCand.auxLine : activeCand.ddcLine,
 		         rdna4hdmiauto::reason_name(ladder.failReason));
 		if (failReasonOut) *failReasonOut = ladder.failReason;
 		return false;
@@ -1102,7 +1132,7 @@ bool probe_and_bringup_candidate(GarnetDriver *owner,
 		const uint64_t elapsedMs = (nowMs >= fallbackStartMs) ? (nowMs - fallbackStartMs) : 0ULL;
 		const bool stopping = (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) ||
 		                      garnet_primary_fb_transitions_blocked();
-		const bool liveHpdHigh = rdna4hpd::hpd_sense_connected(read_hpd_sense_ro(cand.hpd));
+		const bool liveHpdHigh = rdna4hpd::hpd_sense_connected(read_hpd_sense_ro(activeCand.hpd));
 		if (stopping || !liveHpdHigh || elapsedMs >= rdna4hdmiauto::kSecondaryFallbackBudgetMs) {
 			if (failReasonOut) {
 				*failReasonOut = !liveHpdHigh ? rdna4hdmiauto::Reason::Unplugged : rdna4hdmiauto::Reason::Busy;
@@ -1111,15 +1141,15 @@ bool probe_and_bringup_candidate(GarnetDriver *owner,
 		}
 
 		rdna4hdmiauto::Reason rungFail = rdna4hdmiauto::Reason::PipeBringupFailed;
-		if (plan_and_try_rung(owner, pctx, activeSnap, activeSnapCount, cand, dispIdx, secPrefOtg,
+		if (plan_and_try_rung(owner, pctx, activeSnap, activeSnapCount, activeCand, dispIdx, secPrefOtg,
 		                      ladder.modes[rung], scdc, dpcd, priCur, partnerCur, compEff,
 		                      probeStarted, probeGen, rung, ladder.count, edid, edidLen,
 		                      frlBudget, slotOut, &rungFail)) {
 			if (rung > 0u) {
 				RDNA4LOG("dual-display: fallback rung %u/%u succeeded on %s%u (%ux%u@%ukHz)",
 				         rung + 1u, ladder.count,
-				         cand.isDp ? "AUX" : "DDC",
-				         cand.isDp ? cand.auxLine : cand.ddcLine,
+				         activeCand.isDp ? "AUX" : "DDC",
+				         activeCand.isDp ? activeCand.auxLine : activeCand.ddcLine,
 				         ladder.modes[rung].timing.width,
 				         ladder.modes[rung].timing.height,
 				         ladder.modes[rung].pixelClockKhz);
@@ -1127,7 +1157,7 @@ bool probe_and_bringup_candidate(GarnetDriver *owner,
 			return true;
 		}
 		if (failReasonOut) *failReasonOut = rungFail;
-		const bool postHpd = rdna4hpd::hpd_sense_connected(read_hpd_sense_ro(cand.hpd));
+		const bool postHpd = rdna4hpd::hpd_sense_connected(read_hpd_sense_ro(activeCand.hpd));
 		const uint64_t postNowMs = now_ns() / 1000000ULL;
 		const uint64_t postElapsed = (postNowMs >= fallbackStartMs) ? (postNowMs - fallbackStartMs) : 0ULL;
 		const bool postStop = (__atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) ||
@@ -1135,14 +1165,14 @@ bool probe_and_bringup_candidate(GarnetDriver *owner,
 		if (rdna4hdmiauto::should_abort_secondary_fallback(
 		        postHpd, rungFail, postElapsed, rdna4hdmiauto::kSecondaryFallbackBudgetMs, postStop)) {
 			RDNA4LOG("dual-display: aborting fallback on %s%u after rung %u/%u (reason=%s hpd=%u elapsed=%llums)",
-			         cand.isDp ? "AUX" : "DDC", cand.isDp ? cand.auxLine : cand.ddcLine,
+			         activeCand.isDp ? "AUX" : "DDC", activeCand.isDp ? activeCand.auxLine : activeCand.ddcLine,
 			         rung + 1u, ladder.count, rdna4hdmiauto::reason_name(rungFail),
 			         postHpd ? 1u : 0u, static_cast<unsigned long long>(postElapsed));
 			return false;
 		}
 		if (rung + 1u < ladder.count) {
 			RDNA4LOG("dual-display: stepping down %s%u after rung %u/%u failed (%s, elapsed=%llums)",
-			         cand.isDp ? "AUX" : "DDC", cand.isDp ? cand.auxLine : cand.ddcLine,
+			         activeCand.isDp ? "AUX" : "DDC", activeCand.isDp ? activeCand.auxLine : activeCand.ddcLine,
 			         rung + 1u, ladder.count, rdna4hdmiauto::reason_name(rungFail),
 			         static_cast<unsigned long long>(postElapsed));
 		}

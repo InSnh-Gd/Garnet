@@ -393,21 +393,32 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
 
     uint32_t maxDispKhz = 0u;
     uint32_t maxDppKhz = 0u;
-    if (coldStart) {
-        rdna4dal::ClockSnapshot snap {};
-        bool haveSnap = dcn_dal_clock_snapshot(&snap);
-        if (!haveSnap) {
-            haveSnap = dcn_dal_refresh_clock_snapshot(drv, &snap);
+    rdna4dal::ClockSnapshot clkSnap {};
+    bool haveSnap = dcn_dal_clock_snapshot(&clkSnap);
+    if (!haveSnap && coldStart) {
+        haveSnap = dcn_dal_refresh_clock_snapshot(drv, &clkSnap);
+    }
+    uint32_t pllReq = haveSnap ? clkSnap.references.pllRequest : 0u;
+    uint32_t dpRefDfs = haveSnap ? clkSnap.references.dpRefDfs : 0u;
+    if (haveSnap && coldStart) {
+        if (clkSnap.dispclk.count > 0u && clkSnap.dispclk.count <= rdna4dal::kDpmMaxLevels) {
+            maxDispKhz = clkSnap.dispclk.kHz[clkSnap.dispclk.count - 1u];
         }
-        if (haveSnap) {
-            if (snap.dispclk.count > 0u && snap.dispclk.count <= rdna4dal::kDpmMaxLevels) {
-                maxDispKhz = snap.dispclk.kHz[snap.dispclk.count - 1u];
-            }
-            if (snap.dppclk.count > 0u && snap.dppclk.count <= rdna4dal::kDpmMaxLevels) {
-                maxDppKhz = snap.dppclk.kHz[snap.dppclk.count - 1u];
-            }
+        if (clkSnap.dppclk.count > 0u && clkSnap.dppclk.count <= rdna4dal::kDpmMaxLevels) {
+            maxDppKhz = clkSnap.dppclk.kHz[clkSnap.dppclk.count - 1u];
         }
     }
+    auto *dev = drv->deviceContext();
+    if ((pllReq == 0u || pllReq == 0xFFFFFFFFu || dpRefDfs == 0u || dpRefDfs == 0xFFFFFFFFu) &&
+        dev && dev->rmmio) {
+        pllReq = amdgpu::RREG32(*dev, rdna4dal::kRegPllReq);
+        dpRefDfs = amdgpu::RREG32(*dev, rdna4dal::kRegDpRefDfs);
+    }
+    const uint32_t dtoMod = (route.otg < DCN41_NUM_PIPES)
+                                ? readSeg(1u, rdna4modeset::kSeg1DpDto0Modulo + route.otg * 4u)
+                                : 0u;
+    const uint32_t resolvedDpRefClkHz =
+        rdna4hdmiauto::resolve_dpref_clk_hz(pllReq, dpRefDfs, dtoMod);
 
     HdmiLeaseHolder lease;
     HdmiAuditTag audit {
@@ -430,6 +441,7 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     // HPO FRL PHY backend remains null until validated on physical HDMI 2.1 FRL hardware;
     // train_hdmi_frl_link fails closed and restores prior TMDS state if invoked.
     ops.frlPhyOp = nullptr;
+    ops.dpRefClkHz = resolvedDpRefClkHz;
 
     out = rdna4hdmi::switch_hdmi_mode(ops, route, target, plan, prior, avi, hdrMeta, true, coldStart);
     lease.release();

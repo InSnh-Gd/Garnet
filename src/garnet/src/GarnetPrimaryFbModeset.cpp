@@ -31,6 +31,7 @@
 #include "dcn/dcn_audio.h"
 #include "dcn/dcn_hdmi_modeset.h"
 #include "dcn/dcn_multihead.h"
+#include "dcn/dcn_secondary_plane_pure.h"
 #include "dcn/dcn_vrr.h"
 
 namespace garnet_primary_fb_internal {
@@ -77,39 +78,53 @@ bool odm_apply_modeset_hook(void *cookie,
     return rdna4dcn::applyOdmCombine(drv, regs, /*modeRequired=*/true);
 }
 
-uint32_t hw_rd_seg(void *, uint32_t segIdx, uint32_t off) {
+bool hw_reg_needs_rmw_lease(uint32_t segIdx, uint32_t off) {
+    return segIdx == 1u ||
+           (segIdx == 2u && (off == rdna4hdmiauto::kSeg2DccgGateDisable3 ||
+                             off == rdna4modeset::kSeg2DcIpReqCntl));
+}
+
+uint32_t hw_rd_seg(void *cookie, uint32_t segIdx, uint32_t off) {
+    auto *c = static_cast<PrimaryHwCookie *>(cookie);
+    if (c && c->lease && hw_reg_needs_rmw_lease(segIdx, off) && !c->lease->ensure()) {
+        return 0xffffffffu;
+    }
     return rdna4dcn::readSeg(segIdx, off);
 }
 
 bool hw_wr_seg(void *cookie, uint32_t segIdx, uint32_t off, uint32_t val) {
-    const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
+    auto *c = static_cast<PrimaryHwCookie *>(cookie);
+    if (c && c->lease && !c->lease->ensure()) return false;
     return rdna4dcn::writeSegAllowlisted(segIdx, off, val, (c && c->tag) ? c->tag : "primaryfb");
 }
 
-uint32_t hw_rd_seg1(void *, uint32_t seg1Off) {
-    return rdna4dcn::readSeg(1u, seg1Off);
+uint32_t hw_rd_seg1(void *cookie, uint32_t seg1Off) {
+    return hw_rd_seg(cookie, 1u, seg1Off);
 }
 
 bool hw_wr_seg1(void *cookie, uint32_t seg1Off, uint32_t val) {
-    const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
+    auto *c = static_cast<PrimaryHwCookie *>(cookie);
+    if (c && c->lease && !c->lease->ensure()) return false;
     return rdna4dcn::writeSegAllowlisted(1u, seg1Off, val, (c && c->tag) ? c->tag : "primaryfb-seg1");
 }
 
-uint32_t hw_rd_seg2(void *, uint32_t seg2Off) {
-    return rdna4dcn::readSeg(2u, seg2Off);
+uint32_t hw_rd_seg2(void *cookie, uint32_t seg2Off) {
+    return hw_rd_seg(cookie, 2u, seg2Off);
 }
 
 bool hw_wr_seg2(void *cookie, uint32_t seg2Off, uint32_t val) {
-    const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
+    auto *c = static_cast<PrimaryHwCookie *>(cookie);
+    if (c && c->lease && !c->lease->ensure()) return false;
     return rdna4dcn::writeSegAllowlisted(2u, seg2Off, val, (c && c->tag) ? c->tag : "primaryfb-seg2");
 }
 
-uint32_t hw_rd_seg3(void *, uint32_t seg3Off) {
-    return rdna4dcn::readSeg(3u, seg3Off);
+uint32_t hw_rd_seg3(void *cookie, uint32_t seg3Off) {
+    return hw_rd_seg(cookie, 3u, seg3Off);
 }
 
 bool hw_wr_seg3(void *cookie, uint32_t seg3Off, uint32_t val) {
-    const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
+    auto *c = static_cast<PrimaryHwCookie *>(cookie);
+    if (c && c->lease && !c->lease->ensure()) return false;
     return rdna4dcn::writeSegAllowlisted(3u, seg3Off, val, (c && c->tag) ? c->tag : "primaryfb-seg3");
 }
 
@@ -117,18 +132,29 @@ uint64_t hw_now_us(void *) {
     return fb_now_ns() / 1000ull;
 }
 
-void hw_delay_us(void *, uint32_t us) {
-    if (us >= 1000u) IOSleep(us / 1000u);
+void hw_delay_us(void *cookie, uint32_t us) {
+    auto *c = static_cast<PrimaryHwCookie *>(cookie);
+    if (us >= 1000u) {
+        // Yield exclusive display lease across >=1 ms waits (link training, polls) while
+        // ScopedDisplayTransition keeps scanout transitions serialized.
+        if (c && c->lease) c->lease->release();
+        IOSleep(us / 1000u);
+    }
     const uint32_t rem = us % 1000u;
     if (rem > 0u) IODelay(rem);
 }
 
-void hw_sleep_ms(void *, uint32_t ms) {
-    IOSleep(ms);
+void hw_sleep_ms(void *cookie, uint32_t ms) {
+    auto *c = static_cast<PrimaryHwCookie *>(cookie);
+    if (ms > 0u) {
+        if (c && c->lease) c->lease->release();
+        IOSleep(ms);
+    }
 }
 
 bool hw_raise_clocks(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) {
-    const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
+    auto *c = static_cast<PrimaryHwCookie *>(cookie);
+    if (c && c->lease) c->lease->release();
     if (!c || !c->drv || !c->drv->deviceContext()) return false;
     const auto &dev = *c->drv->deviceContext();
     if (!dev.smuOnline) return false;
@@ -139,14 +165,16 @@ bool hw_raise_clocks(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) {
 }
 
 bool hw_dmub_submit(void *cookie, const uint32_t cmdDwords[16]) {
-    const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
+    auto *c = static_cast<PrimaryHwCookie *>(cookie);
+    if (c && c->lease && !c->lease->ensure()) return false;
     return rdna4dcn::dmubSubmitRaw(c ? c->drv : nullptr, cmdDwords);
 }
 
 bool hw_phy_control(void *cookie, uint32_t action, uint8_t rateCode, uint8_t lanes,
                     uint8_t swing, uint8_t preEmph) {
-    const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
+    auto *c = static_cast<PrimaryHwCookie *>(cookie);
     if (!c || !c->out || !c->out->found) return false;
+    if (c->lease && !c->lease->ensure()) return false;
     rdna4dpms::DmubCmd cmd {};
     if (!rdna4dpms::build_phy_control_cmd(&cmd, *c->out, action, rateCode, lanes, swing, preEmph, 0u)) {
         return false;
@@ -156,8 +184,9 @@ bool hw_phy_control(void *cookie, uint32_t action, uint8_t rateCode, uint8_t lan
 
 bool hw_hpo_phy_control(void *cookie, uint32_t action, uint8_t rateCode, uint8_t lanes,
                         uint8_t ffePreset, uint8_t hpoInstance) {
-    const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
+    auto *c = static_cast<PrimaryHwCookie *>(cookie);
     if (!c || !c->out || !c->out->found) return false;
+    if (c->lease && !c->lease->ensure()) return false;
     rdna4aux::ActiveOutput hpoOut = *c->out;
     hpoOut.isHpo      = true;
     hpoOut.outMux     = rdna4uhbr::kOtgOutMuxHpoDp;
@@ -169,21 +198,29 @@ bool hw_hpo_phy_control(void *cookie, uint32_t action, uint8_t rateCode, uint8_t
     return rdna4dcn::dmubSubmitRaw(c->drv, cmd.dw);
 }
 
-bool hw_wr_azalia(void *, uint32_t seg2Off, uint32_t val) {
+bool hw_wr_azalia(void *cookie, uint32_t seg2Off, uint32_t val) {
+    auto *c = static_cast<PrimaryHwCookie *>(cookie);
+    if (c && c->lease && !c->lease->ensure()) return false;
     return rdna4dcn::writeAzaliaSeg2(seg2Off, val);
 }
 
-uint32_t read_dp_dto_source_clock_khz(const PrimaryHwCookie *cookie) {
-    if (!cookie || !cookie->drv) return 0u;
-    const uint32_t pll = cookie->drv->mmioRead32(rdna4dal::kRegPllReq);
-    const uint32_t dfs = cookie->drv->mmioRead32(rdna4dal::kRegDpRefDfs);
-    if (pll == 0xffffffffu || dfs == 0xffffffffu) return 0u;
-    const uint32_t vco = rdna4dal::vco_khz(pll);
-    if (vco != 0u && rdna4dal::dfs_did_ok(dfs)) {
-        return rdna4dal::did_khz(vco, dfs);
+uint32_t resolve_dp_dto_source_clock_hz(const PrimaryHwCookie *cookie) {
+    uint32_t pll = 0u;
+    uint32_t dfs = 0u;
+    rdna4dal::ClockSnapshot snap {};
+    if (rdna4dcn::dcn_dal_clock_snapshot(&snap)) {
+        pll = snap.references.pllRequest;
+        dfs = snap.references.dpRefDfs;
     }
-    // Firmware leaves CLK0 clear on some boots; DCN 4.x DPREFCLK is 600 MHz.
-    return pll == 0u ? 600000u : 0u;
+    if ((pll == 0u || pll == 0xffffffffu || dfs == 0u || dfs == 0xffffffffu) &&
+        cookie && cookie->drv) {
+        pll = cookie->drv->mmioRead32(rdna4dal::kRegPllReq);
+        dfs = cookie->drv->mmioRead32(rdna4dal::kRegDpRefDfs);
+    }
+    const uint32_t dtoMod = (cookie && cookie->out && cookie->out->found && cookie->out->otg < 4u)
+                                ? rdna4dcn::readSeg(1u, rdna4modeset::kSeg1DpDto0Modulo + cookie->out->otg * 4u)
+                                : 0u;
+    return rdna4hdmiauto::resolve_dpref_clk_hz(pll, dfs, dtoMod);
 }
 
 } // namespace
@@ -204,7 +241,7 @@ rdna4modeset::Hw make_modeset_hw(PrimaryHwCookie *cookie) {
     hw.delayUs     = hw_delay_us;
     hw.auxIo       = rdna4aux::Io{ cookie, hw_rd_seg2, hw_wr_seg2, hw_now_us, hw_delay_us, hw_rd_seg };
     hw.dmubSubmit  = hw_dmub_submit;
-    hw.dpRefClkHz  = read_dp_dto_source_clock_khz(cookie) * 1000u;
+    hw.dpRefClkHz  = resolve_dp_dto_source_clock_hz(cookie);
     return hw;
 }
 
@@ -225,7 +262,7 @@ rdna4audio::AudioHw make_audio_hw(PrimaryHwCookie *cookie) {
     hw.rdSeg2       = hw_rd_seg2;
     hw.wrSeg2       = hw_wr_seg2;
     hw.wrAzaliaSeg2 = hw_wr_azalia;
-    hw.dpDtoSourceClockKhz = read_dp_dto_source_clock_khz(cookie);
+    hw.dpDtoSourceClockKhz = resolve_dp_dto_source_clock_hz(cookie) / 1000u;
     return hw;
 }
 
@@ -501,6 +538,327 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
     return rc;
 }
 
+__attribute__((noinline))
+bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver, uint32_t preferredHpd) {
+    if (!driver || !driver->hasVerifiedBar0() || fBar0Phys == 0ull ||
+        fConsolePhys < fBar0Phys || fConsoleLen < 4096ull ||
+        rdna4dcn::bind(driver) != 0u) {
+        return false;
+    }
+    auto *dev = driver->deviceContext();
+    if (!dev || !dev->rmmio) return false;
+
+    if (fMaxDispClkKhz == 0u || fMaxDppClkKhz == 0u) {
+        queryClockCapsLocked(driver);
+    }
+
+    struct ColdBringupScratch {
+        rdna4atom::DisplayTopology            atomTopo {};
+        rdna4hdmiauto::SecondaryRoute         routes[rdna4det::kNumPipes] {};
+        uint8_t                               edid[256] {};
+        rdna4aux::DpcdCaps                    dpcd {};
+        rdna4hdmiauto::ScdcProbe              scdc {};
+        rdna4hdmiauto::SecondaryFallbackLadder ladder {};
+    };
+    auto *sc = static_cast<ColdBringupScratch *>(IOMalloc(sizeof(ColdBringupScratch)));
+    if (!sc) return false;
+    bzero(sc, sizeof(*sc));
+
+    const uint8_t *romBytes = nullptr;
+    uint32_t romSize = 0u;
+    if (driver->validatedVfctRom(&romBytes, &romSize) && romBytes && romSize > 0u) {
+        (void)rdna4atom::parse_display_topology(romBytes, romSize, sc->atomTopo);
+    }
+    const uint32_t nRoutes = rdna4hdmiauto::build_primary_cold_routes_from_topology(
+        sc->atomTopo.valid ? &sc->atomTopo : nullptr, sc->routes, preferredHpd);
+
+    const uint32_t dmuSeg2 = dev->ip.isResolved(amdgpu::IPBlock::DMU, 2)
+                                 ? dev->ip.getBase(amdgpu::IPBlock::DMU, 2)
+                                 : rdna4aux::kDefaultDmuSeg2Base;
+    PrimaryHwCookie dprefCk { driver, nullptr, "primaryfb-cold-dpref", fMaxDispClkKhz, fMaxDppClkKhz, nullptr };
+    const uint32_t dprefClkHz = resolve_dp_dto_source_clock_hz(&dprefCk);
+    rdna4atom::Board atomBoard {};
+    const uint32_t refClkKhz = (driver->validatedAtomBoard(&atomBoard) && atomBoard.crystalKhz != 0u)
+                                   ? atomBoard.crystalKhz
+                                   : rdna4secplane::kDefaultRefClkKhz;
+    const uint64_t consoleVramOff = fConsolePhys - fBar0Phys;
+    const uint64_t mcA = driver->vramBase + consoleVramOff;
+    if ((mcA & (rdna4secplane::kBufferAlignBytes - 1ULL)) != 0ULL) {
+        RDNA4LOG("primary-fb: cold-bringup skipped (unaligned console MC %#llx)",
+                 static_cast<unsigned long long>(mcA));
+        IOFree(sc, sizeof(ColdBringupScratch));
+        return false;
+    }
+
+    bool broughtUp = false;
+    for (uint32_t ri = 0u; ri < nRoutes && !broughtUp; ++ri) {
+        rdna4hdmiauto::SecondaryRoute cand = sc->routes[ri];
+        if (!rdna4hdmiauto::route_valid(cand)) continue;
+        const uint32_t hpdVal = driver->mmioRead32(dmuSeg2 + rdna4hpd::hpd_status_reg(cand.hpd));
+        if (hpdVal == 0xFFFFFFFFu || !rdna4hpd::hpd_sense_connected(hpdVal)) continue;
+
+        bzero(sc->edid, sizeof(sc->edid));
+        uint32_t edidLen = 0u;
+        sc->dpcd = rdna4aux::DpcdCaps {};
+        sc->scdc = rdna4hdmiauto::ScdcProbe {};
+        sc->ladder = rdna4hdmiauto::SecondaryFallbackLadder {};
+
+        bool probed = false;
+        if (cand.isDp) {
+            const uint8_t auxLine = cand.auxLine;
+            rdna4dcn::ScopedAuxExclusive auxTxn(auxLine);
+            if (auxTxn.held()) {
+                rdna4dcn::ddc_aux_set_modeset_active(auxLine, true);
+                PrimaryLeaseHolder probeLease(getRegistryEntryID());
+                const rdna4aux::ActiveOutput tmpOut = rdna4hdmiauto::active_output_for_route(cand, false);
+                PrimaryHwCookie probeCk { driver, &tmpOut, "primaryfb-cold-probe",
+                                          fMaxDispClkKhz, fMaxDppClkKhz, &probeLease };
+                const rdna4modeset::Hw probeHw = make_modeset_hw(&probeCk);
+                const rdna4ddcpad::DdcPadHw padHw = make_ddc_pad_hw(&probeCk);
+                (void)rdna4hpd::restore_aux_routing(padHw, probeHw.auxIo, cand.auxLine, cand.hpd);
+
+                size_t got = 0u;
+                const uint32_t er = rdna4aux::readEdidOverAux(
+                    probeHw.auxIo, cand.auxLine, cand.hpd, sc->edid, 2u, &got);
+                if (er == rdna4aux::kOk && got >= rdna4edidmodes::BlockSize &&
+                    rdna4edidmodes::baseBlockValid(sc->edid) &&
+                    rdna4aux::readDpcdCaps(probeHw.auxIo, cand.auxLine, cand.hpd, &sc->dpcd) == rdna4aux::kOk &&
+                    sc->dpcd.valid && !rdna4aux::dpcdBranchHasNoSink(sc->dpcd)) {
+                    edidLen = (got >= 256u && sc->edid[126] != 0u) ? 256u : 128u;
+                    if (edidLen == 128u) bzero(sc->edid + 128u, 128u);
+                    sc->ladder = rdna4hdmiauto::build_dp_fallback_ladder(
+                        sc->edid, edidLen, sc->dpcd, cand.maxLinkRateMbps);
+                    probed = (sc->ladder.count > 0u && sc->ladder.modes[0].ok);
+                } else if (cand.ddcLine < rdna4ddcpad::kMaxDdcLines) {
+                    // Passive DP++ I2C fallback on the same connector pad.
+                    const bool padSwitched = rdna4ddcpad::set_ddc_pad_mode(padHw, cand.ddcLine, /*i2cMode=*/true);
+                    probeLease.release();
+                    if (padSwitched && rdna4dcn::ddcEdidRead(driver, cand.ddcLine, sc->edid) &&
+                        rdna4edidmodes::baseBlockValid(sc->edid)) {
+                        edidLen = (sc->edid[126] != 0u) ? 256u : 128u;
+                        if (edidLen == 128u) bzero(sc->edid + 128u, 128u);
+                        uint8_t scdcVer = 0u;
+                        sc->scdc.attempted = true;
+                        if (rdna4dcn::scdcProbeLine(driver, cand.ddcLine, &scdcVer)) {
+                            sc->scdc.readable = true;
+                            sc->scdc.sinkVersion = scdcVer;
+                        }
+                        sc->ladder = rdna4hdmiauto::build_hdmi_fallback_ladder(sc->edid, edidLen, sc->scdc, false);
+                        if (sc->ladder.count > 0u && sc->ladder.modes[0].ok) {
+                            cand = rdna4hdmiauto::route_as_passive_dp_plus_hdmi(cand);
+                            probed = true;
+                            RDNA4LOG("primary-fb: cold-bringup passive DP++ I2C fallback on DDC%u (%u B)",
+                                     cand.ddcLine, edidLen);
+                        }
+                    }
+                    if (!probed) {
+                        (void)rdna4ddcpad::set_ddc_pad_mode(padHw, cand.ddcLine, /*i2cMode=*/false);
+                    }
+                }
+                probeLease.release();
+                rdna4dcn::ddc_aux_set_modeset_active(auxLine, false);
+            }
+        } else {
+            if (rdna4dcn::ddcEdidRead(driver, cand.ddcLine, sc->edid) &&
+                rdna4edidmodes::baseBlockValid(sc->edid)) {
+                edidLen = (sc->edid[126] != 0u) ? 256u : 128u;
+                if (edidLen == 128u) bzero(sc->edid + 128u, 128u);
+                uint8_t scdcVer = 0u;
+                sc->scdc.attempted = true;
+                if (rdna4dcn::scdcProbeLine(driver, cand.ddcLine, &scdcVer)) {
+                    sc->scdc.readable = true;
+                    sc->scdc.sinkVersion = scdcVer;
+                }
+                sc->ladder = rdna4hdmiauto::build_hdmi_fallback_ladder(sc->edid, edidLen, sc->scdc, false);
+                probed = (sc->ladder.count > 0u && sc->ladder.modes[0].ok);
+            }
+        }
+        if (!probed) continue;
+
+        for (uint32_t rung = 0u; rung < sc->ladder.count && !broughtUp; ++rung) {
+            const rdna4hdmiauto::HdmiNegotiatedMode &mode = sc->ladder.modes[rung];
+            const uint32_t pitchPx = rdna4secplane::aligned_pitch_px(mode.timing.width);
+            const uint32_t pitchBytes = pitchPx * 4u;
+            const uint64_t rawFrameBytes = static_cast<uint64_t>(pitchBytes) * static_cast<uint64_t>(mode.timing.height);
+            if (rawFrameBytes == 0ULL || rawFrameBytes > fConsoleLen || rawFrameBytes > 0xFFFFFFFFULL) {
+                continue;
+            }
+            rdna4hdmiauto::OtgTimingWords otgWords {};
+            if (!rdna4hdmiauto::otg_timing_from_mode(mode.timing, &otgWords)) {
+                continue;
+            }
+
+            rdna4dcn::ScopedDisplayTransition transGuard;
+            const rdna4aux::ActiveOutput candOut = rdna4hdmiauto::active_output_for_route(
+                cand, !cand.isDp && mode.isHdmiMode);
+            uint8_t trainedRate = mode.dpLinkRate;
+            rdna4hdmi::HdmiModePlan hdmiPlan {};
+            rdna4hdmi::HdmiSwitchResult hdmiRes {};
+            bool linkOk = false;
+
+            if (cand.isDp) {
+                rdna4dcn::ScopedAuxExclusive auxTxn(cand.auxLine);
+                if (!auxTxn.held()) continue;
+                rdna4dcn::ddc_aux_set_modeset_active(cand.auxLine, true);
+                PrimaryLeaseHolder dpLease(getRegistryEntryID());
+                PrimaryHwCookie dpCk { driver, &candOut, "primaryfb-cold-dp",
+                                       fMaxDispClkKhz, fMaxDppClkKhz, &dpLease };
+                const rdna4modeset::Hw dpHw = make_modeset_hw(&dpCk);
+                rdna4hdmiauto::SecondaryDpBringupDiag diag {};
+                linkOk = rdna4hdmiauto::bringup_secondary_dp_link(
+                    dpHw, cand, sc->dpcd, mode, dprefClkHz, &trainedRate, &diag);
+                dpLease.release();
+                rdna4dcn::ddc_aux_set_modeset_active(cand.auxLine, false);
+                if (!linkOk) {
+                    RDNA4LOG("primary-fb: cold-bringup DP rung %u/%u failed stage=%s OTG%u DIG%u AUX%u",
+                             rung + 1u, sc->ladder.count, rdna4hdmiauto::sec_dp_fail_stage_name(diag.stage),
+                             cand.otg, cand.dig, cand.auxLine);
+                }
+            } else {
+                hdmiPlan = rdna4dcn::planHdmiRuntimeMode(
+                    mode.timing, mode.caps, sc->scdc, 8u, /*hdr10=*/false, 0u, /*allowSdrBpcFallback=*/false);
+                if (hdmiPlan.status == rdna4hdmi::HdmiPlanStatus::Ok) {
+                    rdna4hdmi::HdmiRoute hRoute {};
+                    hRoute.otg     = cand.otg;
+                    hRoute.dig     = cand.dig;
+                    hRoute.link    = cand.link;
+                    hRoute.hpd     = cand.hpd;
+                    hRoute.ddcLine = cand.ddcLine;
+                    hRoute.pllIdx  = cand.pll;
+                    rdna4hdmi::HdmiPriorLink prior {};
+                    prior.transport = rdna4hdmi::HdmiTransport::None;
+                    prior.bpc = 8u;
+                    prior.scdcPresent = mode.caps.scdcPresent && sc->scdc.readable;
+                    rdna4hdmi::AviInfoParams avi {};
+                    avi.encoding = rdna4hdmi::HdmiPixelEncoding::Rgb444;
+                    avi.colorimetry = rdna4hdmi::HdmiColorimetry::Bt709;
+                    avi.quantRange = rdna4hdmi::HdmiQuantRange::Full;
+                    hdmiRes = rdna4dcn::switchHdmiRefreshRate(
+                        driver, hRoute, mode.timing, hdmiPlan, prior, avi, nullptr, /*coldStart=*/true);
+                    linkOk = (hdmiRes.status == rdna4hdmi::HdmiSwitchStatus::Ok);
+                }
+            }
+            if (!linkOk) continue;
+
+            // Program single-pipe CRB/DET budget and primary HUBP/DPP/MPC scanout plane.
+            const uint32_t compSegs = 4u;
+            const uint32_t detSegs = rdna4det::kHardwareCrbBudgetSegs - compSegs;
+            const rdna4det::CrbPlan crb = rdna4det::plan_single_pipe_crb(cand.otg, compSegs, detSegs);
+            bool planeOk = false;
+            {
+                PrimaryLeaseHolder planeLease(getRegistryEntryID());
+                PrimaryHwCookie planeCk { driver, &candOut, "primaryfb-cold-plane",
+                                          fMaxDispClkKhz, fMaxDppClkKhz, &planeLease };
+                if (crb.status == rdna4det::kOk && planeLease.ensure()) {
+                    const rdna4det::Hw detHw = make_det_hw(&planeCk);
+                    if (rdna4det::program_multi_pipe_det(detHw, crb, 50000u) == rdna4det::kOk) {
+                        clearConsoleVram(static_cast<uint32_t>(rawFrameBytes));
+                        rdna4secplane::PlaneHw phw {};
+                        phw.cookie = &planeCk;
+                        phw.rdSeg = hw_rd_seg;
+                        phw.wrSeg = hw_wr_seg;
+                        phw.delayUs = hw_delay_us;
+
+                        rdna4secplane::BringupConfig cfg {};
+                        cfg.pipe = cand.otg;
+                        cfg.otg = cand.otg;
+                        cfg.primaryPipe = rdna4secplane::kNoPrimaryPipe;
+                        cfg.coldStartPrimary = true;
+                        cfg.width = mode.timing.width;
+                        cfg.height = mode.timing.height;
+                        cfg.pitchPx = pitchPx;
+                        cfg.hTotal = mode.timing.width + mode.timing.hBlank;
+                        cfg.vTotal = mode.timing.height + mode.timing.vBlank;
+                        cfg.hBlankStart = otgWords.hBlankStartEnd & 0xFFFFu;
+                        cfg.hBlankEnd = (otgWords.hBlankStartEnd >> 16) & 0xFFFFu;
+                        cfg.vBlankStart = otgWords.vBlankStartEnd & 0xFFFFu;
+                        cfg.vBlankEnd = (otgWords.vBlankStartEnd >> 16) & 0xFFFFu;
+                        cfg.pixelClockKhz = mode.pixelClockKhz;
+                        cfg.refClkKhz = refClkKhz;
+                        cfg.plannedDetSegs = detSegs;
+                        cfg.buffers.mcA = mcA;
+                        cfg.buffers.mcB = 0ULL;
+                        cfg.buffers.frameBytes = rawFrameBytes;
+                        cfg.buffers.vramMcBase = driver->vramBase;
+                        cfg.buffers.bar0LimitBytes = driver->bar0Limit;
+
+                        const rdna4secplane::BringupResult pr =
+                            rdna4secplane::bringup_secondary_plane(phw, cfg);
+                        planeOk = (pr.status == rdna4secplane::Status::Ok);
+                        if (!planeOk) {
+                            RDNA4LOG("primary-fb: cold-bringup plane FAILED on OTG%u (%s)",
+                                     cand.otg, rdna4secplane::status_name(pr.status));
+                        }
+                    }
+                }
+                if (!planeOk) {
+                    const rdna4modeset::Hw rbHw = make_modeset_hw(&planeCk);
+                    (void)rdna4hdmiauto::disable_secondary_link_hw(
+                        rbHw, cand, /*primaryOtg=*/0xFFFFFFFFu,
+                        trainedRate ? trainedRate : 0x06u,
+                        mode.dpLanes ? mode.dpLanes : 4u);
+                }
+                planeLease.release();
+            }
+            if (!planeOk) continue;
+
+            // Commit live primary output, EDID, console geometry, and mode table.
+            fActiveOutput = candOut;
+            __atomic_store_n(&fActiveOutputFoundAtomic, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&fVblOtg, cand.otg, __ATOMIC_RELEASE);
+            __atomic_store_n(&fHpdPin, cand.hpd, __ATOMIC_RELEASE);
+            fIsDp = cand.isDp;
+            fAuxInst = cand.auxLine;
+            fDdcLine = cand.ddcLine;
+            memcpy(fEdid, sc->edid, edidLen);
+            fEdidLen = edidLen;
+            if (cand.isDp) {
+                fDpcdCaps = sc->dpcd;
+                fTrainedLinkRate = trainedRate;
+                fTrainedLanes = mode.dpLanes ? mode.dpLanes : 4u;
+            } else {
+                fDpcdCaps = rdna4aux::DpcdCaps {};
+                fHdmiCaps = mode.caps;
+                fScdcProbe = sc->scdc;
+                fHdmiPrior.transport = hdmiPlan.transport;
+                fHdmiPrior.pixelClockKhz = hdmiPlan.pixelClockKhz;
+                fHdmiPrior.bpc = hdmiPlan.bpc;
+                fHdmiPrior.scdcTmdsConfig = hdmiPlan.scdcTmdsConfig;
+                fHdmiPrior.frlRate = hdmiRes.trainedFrlRate;
+                fHdmiPrior.scdcPresent = mode.caps.scdcPresent && sc->scdc.readable;
+            }
+            fLinkBpc = 8u;
+            fDscOn = false;
+            fDscBppX16 = 0u;
+            fOdmCombined = false;
+            fConsoleW = mode.timing.width;
+            fConsoleH = mode.timing.height;
+            fConsoleRow = pitchBytes;
+            (void)driver->updateConsoleGeometry(fConsoleW, fConsoleH, fConsoleRow);
+            decodeEdidCapsLocked();
+            rebuildModeTableLocked();
+            fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
+            publishActiveModeDimsLocked();
+            fDisplayConnected = true;
+            __atomic_store_n(&fDisplayConnectedAtomic, 1u, __ATOMIC_RELEASE);
+
+            RDNA4LOG("primary-fb: cold-bringup OK %s OTG%u DIG%u HPD%u %ux%u@%ukHz (row=%u)",
+                     cand.isDp ? "DP" : "HDMI", cand.otg, cand.dig, cand.hpd,
+                     fConsoleW, fConsoleH, mode.pixelClockKhz, fConsoleRow);
+            broughtUp = true;
+        }
+    }
+
+    IOFree(sc, sizeof(ColdBringupScratch));
+    if (!broughtUp) {
+        fActiveOutput = rdna4aux::ActiveOutput {};
+        __atomic_store_n(&fActiveOutputFoundAtomic, 0u, __ATOMIC_RELEASE);
+        fDisplayConnected = false;
+        __atomic_store_n(&fDisplayConnectedAtomic, 0u, __ATOMIC_RELEASE);
+    }
+    return broughtUp;
+}
+
 IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID modeId,
                                                               IOIndex depth,
                                                               bool forceRetrain,
@@ -681,12 +1039,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         return kIOReturnError;
     }
 
-    // Hold display transition guard + one exclusive display lease from scanEscapeModeChange
-    // through console clear and modeset programming so neither rdna4scan nor
-    // IOAccelDisplayPipe can race stale-format writes across format/geometry changes.
+    // Hold display transition guard across the entire modeset while yielding the exclusive
+    // display lease across >=1 ms link-training/poll sleeps (matching sec_dp_delay_us) so
+    // IH VBL/HPD ACKs and secondary fast-txns are never stalled, yet rdna4scan/DisplayPipe
+    // cannot race stale-format writes across format/geometry changes.
     rdna4dcn::ScopedDisplayTransition transGuard;
-    rdna4_display_txn modeTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-    if (!modeTxn.ok) {
+    PrimaryLeaseHolder modeLease(getRegistryEntryID());
+    if (!modeLease.ensure()) {
         if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
         drv->release();
         return kIOReturnBusy;
@@ -713,7 +1072,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         // Bracket DP AUX so in-flight DDC/CI yields cleanly during link training & modeset.
         rdna4dcn::ddc_aux_set_modeset_active(lockedAux, true);
 
-        PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-modeset", fMaxDispClkKhz, fMaxDppClkKhz };
+        PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-modeset",
+                                 fMaxDispClkKhz, fMaxDppClkKhz, &modeLease };
         const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
 
         rdna4aux::DpcdCaps dpcd = fDpcdCaps;
@@ -819,6 +1179,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                                   : rdna4hdmi::HdmiColorimetry::DefaultSrgb;
         avi.quantRange  = rdna4hdmi::HdmiQuantRange::Full;
 
+        // Yield modeLease before switchHdmiRefreshRate so HdmiLeaseHolder can yield across >=1 ms waits.
+        modeLease.release();
         const rdna4modeset::HdrMeta *hdrPtr = wantHdr ? &fHdrMeta : nullptr;
         const rdna4hdmi::HdmiSwitchResult hr = rdna4dcn::switchHdmiRefreshRate(
             drv, route, timing, plan, fHdmiPrior, avi, hdrPtr);
@@ -836,9 +1198,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             fHdmiPrior.scdcPresent    = fHdmiCaps.scdcPresent && fScdcProbe.readable;
 
             bool planeOk = false;
-            rdna4_display_txn pTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-            if (pTxn.ok) {
-                PrimaryHwCookie pCookie { drv, &fActiveOutput, "primaryfb-hdmi-depth", fMaxDispClkKhz, fMaxDppClkKhz };
+            if (modeLease.ensure()) {
+                PrimaryHwCookie pCookie { drv, &fActiveOutput, "primaryfb-hdmi-depth",
+                                          fMaxDispClkKhz, fMaxDppClkKhz, &modeLease };
                 const rdna4modeset::Hw pHw = make_modeset_hw(&pCookie);
                 planeOk = rdna4modeset::programPlaneFormat(pHw, otg, static_cast<int32_t>(depth));
             }
@@ -883,7 +1245,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     }
 
     // Release the display lease and transition guard strictly before SMU/DML/audio/VRR policy work.
-    modeTxn.release();
+    modeLease.release();
     transGuard.release();
 
     if (rc == kIOReturnSuccess) {

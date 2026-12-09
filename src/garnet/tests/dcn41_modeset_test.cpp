@@ -2406,6 +2406,199 @@ void testTenBitDscBeforeEightBitUncompAndLockBudget() {
 	}
 }
 
+void testCrossMappedResizeAndOdmRollback() {
+	constexpr uint32_t kDispMax = 1900000u;
+	constexpr uint32_t kDppMax  = 1800000u;
+
+	// Cross-mapped OTG0 fed by HUBP2 (OPTC_DATA_SOURCE_SELECT = 0xFFF20000):
+	// resize + FMT + DPG + DET + rollback must target pipe 2 and leave pipe 0 untouched!
+	MockDcn mock;
+	mock.otg = 0u;
+	mock.initLiveMiMonitor4k60();
+	const auto out = makeOut();
+	const auto dpcd = makeMiMonitorDpcd(0x14u);
+
+	const uint32_t hb0 = 0u;
+	const uint32_t hb2 = 2u * rdna4modeset::kSeg2HubpStride;
+	const uint32_t ds0 = 0u;
+	const uint32_t ds2 = 2u * rdna4modeset::kSeg2DppStride;
+	const uint32_t dp0 = 0u;
+	const uint32_t dp2 = 2u * rdna4modeset::kSeg2DpgStride;
+	const uint32_t fb0 = 0u;
+	const uint32_t fb2 = 2u * rdna4modeset::kSeg2FmtStride;
+	const uint32_t cb2 = 2u * rdna4modeset::kSeg2CnvcStride;
+
+	// Seed pipe 2 as the active cross-mapped pipe feeding OTG0, and put sentinels on pipe 0.
+	mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel] = 0xFFF20000u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfPitch + hb2] = 3839u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0SurfCtrl + hb2] = 1u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0PriAddrLo + hb2] = 0x00100000u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0PriAddrHi + hb2] = 0x0000007cu;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb2] = (2160u << 16) | 3840u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb2] = 8u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb2] = 0x3210u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb2] = 8u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb2] = 0x100u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb2] = 0xffaa5500u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + ds2] = (2160u << 16) | 3840u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0MpcSize + ds2] = (2160u << 16) | 3840u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dpg0Control + dp2] = 0u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dpg0Dimensions + dp2] = (3840u << 16) | 2160u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb2] = 0x0000d100u;
+	mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 0u] = 0x00000000u;
+	mock.regs[kSeg2 + rdna4det::kSeg2Det0Ctrl + 2u] = 0x00000303u;
+	mock.regs[kSeg3 + rdna4modeset::kSeg3Mpcc0TopSel + 2u * rdna4modeset::kSeg3MpccStride] = 2u;
+	mock.regs[kSeg3 + rdna4modeset::kSeg3Mpcc0BotSel + 2u * rdna4modeset::kSeg3MpccStride] = rdna4modeset::kMpccSrcNone;
+	mock.regs[kSeg3 + rdna4modeset::kSeg3Mpcc0OppId + 2u * rdna4modeset::kSeg3MpccStride] = 2u;
+
+	// Sentinels on pipe 0 (must remain untouched by OTG0<-HUBP2 resize & rollback).
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb0] = 0x04380780u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + ds0] = 0x04380780u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Dpg0Dimensions + dp0] = 0x07800438u;
+	mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb0] = 0xCAFEBEEFu;
+
+	const auto t2k = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 60u);
+	rdna4modeset::ModeGeometry geom {};
+	geom.pitchPixels = 2560u;
+	geom.enableResize = true;
+	geom.allowOdmCombine = false;
+	const auto rOk = rdna4modeset::applyMode(
+		mock.makeHw(), out, dpcd, t2k, kDispMax, kDppMax,
+		true, true, false, 10u, 10u, 0, &geom);
+	assert(rOk.status == rdna4modeset::kOk && !rOk.rolledBack);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb2] == ((1440u << 16) | 2560u));
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + ds2] == ((1440u << 16) | 2560u));
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dpg0Dimensions + dp2] == ((2560u << 16) | 1440u));
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb0] == 0x04380780u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + ds0] == 0x04380780u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dpg0Dimensions + dp0] == 0x07800438u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb0] == 0xCAFEBEEFu);
+
+	// Failure rollback on cross-mapped resize must restore pipe 2 geometry and keep pipe 0 sentinels intact.
+	const auto t4k = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u);
+	geom.pitchPixels = 3840u;
+	mock.injectUnderflow = true;
+	const auto rFail = rdna4modeset::applyMode(
+		mock.makeHw(), out, dpcd, t4k, kDispMax, kDppMax,
+		true, true, false, 10u, 10u, 1, &geom);
+	assert(rFail.status != rdna4modeset::kOk && rFail.rolledBack);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb2] == ((1440u << 16) | 2560u));
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dscl0RecoutSize + ds2] == ((1440u << 16) | 2560u));
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Dpg0Dimensions + dp2] == ((2560u << 16) | 1440u));
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb0] == 0x04380780u);
+	assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Fmt0BitDepthCntl + fb0] == 0xCAFEBEEFu);
+	assert(mock.deniedWrites == 0u);
+}
+
+void testBoundedTrainingAndRollbackBudget() {
+	constexpr uint32_t kDispMax = 1900000u;
+	constexpr uint32_t kDppMax  = 1800000u;
+
+	// 1. Failing forward ladder + failing rollback retrain must stay bounded by kModesetTotalBudgetUs (1.5 s).
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		mock.failLinkCr = true;
+		const auto out = makeOut();
+		const auto dpcd = makeMiMonitorDpcd(0x14u);
+		const auto t160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+		const uint64_t t0 = mock.nowUs;
+		const auto r = rdna4modeset::applyMode(
+			mock.makeHw(), out, dpcd, t160, kDispMax, kDppMax,
+			true, true, /*forceRetrain=*/false, 10u, 10u);
+		const uint64_t elapsedUs = mock.nowUs - t0;
+		assert(r.status == rdna4modeset::kLinkTrainFailed && !r.rolledBack);
+		assert(elapsedUs <= rdna4modeset::kModesetTotalBudgetUs + 50000ULL);
+		assert(mock.deniedWrites == 0u);
+	}
+
+	// 2. Failing forward HBR3 ladder with healthy prior HBR2 recovers inside rollback reserve budget.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		mock.failEqMinRate = 0x1eu; // fail HBR3 only; prior HBR2 (0x14) rollback succeeds
+		const auto out = makeOut();
+		const auto dpcd = makeMiMonitorDpcd(0x14u);
+		// 4K@120Hz uncompressed requires HBR3 (exceeds HBR2 17.28 Gbps), so with allowDsc=false
+		// failing HBR3 exhausts the forward ladder and must roll back cleanly to prior HBR2.
+		const auto t120 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 120u, 352000u, 1420000000ULL);
+		const uint64_t t0 = mock.nowUs;
+		const auto r = rdna4modeset::applyMode(
+			mock.makeHw(), out, dpcd, t120, kDispMax, kDppMax,
+			true, /*allowDsc=*/false, /*forceRetrain=*/false, 8u, 8u);
+		const uint64_t elapsedUs = mock.nowUs - t0;
+		assert(r.status == rdna4modeset::kLinkTrainFailed && r.rolledBack);
+		assert(elapsedUs <= rdna4modeset::kModesetTotalBudgetUs + 50000ULL);
+		assert(mock.deniedWrites == 0u);
+	}
+
+	// 3. Unplugged HPD during rollback must fast-abort retrain cleanly without burning budget.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		mock.failLinkCr = true;
+		// Drop HPD sense on HPD1 to simulate cable pull mid-modeset.
+		mock.regs[kSeg2 + rdna4aux::kHpdStatus0 + mock.hpd * rdna4aux::kHpdStride] = 0u;
+		const auto out = makeOut();
+		const auto dpcd = makeMiMonitorDpcd(0x14u);
+		const auto t160 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 160u, 352000u, 1420000000ULL);
+		const uint64_t t0 = mock.nowUs;
+		const auto r = rdna4modeset::applyMode(
+			mock.makeHw(), out, dpcd, t160, kDispMax, kDppMax,
+			true, true, /*forceRetrain=*/false, 10u, 10u);
+		const uint64_t elapsedUs = mock.nowUs - t0;
+		assert(r.status == rdna4modeset::kLinkTrainFailed && !r.rolledBack);
+		assert(elapsedUs < rdna4modeset::kModesetTotalBudgetUs);
+		assert(mock.deniedWrites == 0u);
+	}
+}
+
+void testPconLinkPlanningAndClockCeiling() {
+	constexpr uint32_t kDispMax = 1900000u;
+	constexpr uint32_t kDppMax  = 1800000u;
+
+	auto dpcd = makeMiMonitorDpcd(0x1eu); // HBR3 + DSC 1.2a capable DP link
+	const uint64_t nativeMax = rdna4modeset::maxSupportedPixelClockHz(dpcd, kDispMax, kDppMax, true, true, false, true);
+	assert(nativeMax > 1400000000ULL);
+
+	// 600 MHz 10-bpc DP-to-HDMI 2.0 TMDS PCON: disables DSC and caps max pixel clock to 600 MHz.
+	auto pcon600 = dpcd;
+	pcon600.downstreamPortPresent = true;
+	pcon600.downstreamPortType = 2u;
+	pcon600.downstreamDetailedCap = true;
+	pcon600.dfpCapsValid = true;
+	pcon600.dfpType = rdna4aux::kDfpTypeHdmi;
+	pcon600.dfpMaxTmdsClockKhz = 600000u;
+	pcon600.dfpMaxBpc = 10u;
+	pcon600.pconMaxFrlBwCode = 0u;
+	assert(rdna4modeset::maxSupportedPixelClockHz(pcon600, kDispMax, kDppMax, true, true, false, true) == 600000000ULL);
+
+	// 4K@60Hz (533.25 MHz) exceeds 10-bpc TMDS (480 MHz) so ladder must drop to 8-bpc uncompressed (<= 600 MHz), no DSC!
+	const auto t4k60 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u);
+	const auto p4k60 = rdna4modeset::planMode(t4k60, pcon600, kDispMax, kDppMax, true, true, 10u, 10u);
+	assert(p4k60.tier != rdna4modeset::LinkTier::Unsupported && !p4k60.useDsc && p4k60.bpc == 8u);
+
+	// 4K@120Hz (> 600 MHz) must be rejected on a 600 MHz TMDS-only PCON even though DP side supports HBR3+DSC.
+	const auto t4k120 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 120u);
+	const auto p4k120 = rdna4modeset::planMode(t4k120, pcon600, kDispMax, kDppMax, true, true, 10u, 10u);
+	assert(p4k120.tier == rdna4modeset::LinkTier::Unsupported);
+
+	// 340 MHz 8-bpc DP-to-HDMI 1.4 TMDS PCON caps ceiling to 340 MHz and rejects 4K60.
+	auto pcon340 = pcon600;
+	pcon340.dfpMaxTmdsClockKhz = 340000u;
+	pcon340.dfpMaxBpc = 8u;
+	assert(rdna4modeset::maxSupportedPixelClockHz(pcon340, kDispMax, kDppMax, true, true, false, true) == 340000000ULL);
+	assert(rdna4modeset::planMode(t4k60, pcon340, kDispMax, kDppMax, true, true, 10u, 10u).tier == rdna4modeset::LinkTier::Unsupported);
+
+	// HDMI 2.1 FRL PCON (FRL code 5 = 40 Gbps) is NOT TMDS-limited and keeps DSC/high-clock support.
+	auto pconFrl = pcon600;
+	pconFrl.pconMaxFrlBwCode = 5u;
+	pconFrl.dfpMaxBpc = 12u;
+	assert(rdna4modeset::maxSupportedPixelClockHz(pconFrl, kDispMax, kDppMax, true, true, false, true) == nativeMax);
+	const auto pFrl120 = rdna4modeset::planMode(t4k120, pconFrl, kDispMax, kDppMax, true, true, 10u, 10u);
+	assert(pFrl120.tier != rdna4modeset::LinkTier::Unsupported && pFrl120.useDsc && pFrl120.bpc == 10u);
+}
+
 int main() {
 	testPlanModeTiers();
 	testDscParamsAndPps();
@@ -2430,6 +2623,9 @@ int main() {
 	testCrossMappedPlaneSnapshotApplyAndRollback();
 	testDpRefClkCrystalRejectionAndDscGranularThroughput();
 	testTenBitDscBeforeEightBitUncompAndLockBudget();
+	testCrossMappedResizeAndOdmRollback();
+	testBoundedTrainingAndRollbackBudget();
+	testPconLinkPlanningAndClockCeiling();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

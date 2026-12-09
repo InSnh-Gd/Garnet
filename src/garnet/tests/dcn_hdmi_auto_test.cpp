@@ -2034,6 +2034,102 @@ void test_multidisplay_fallback_and_agdc_metadata() {
 	}
 }
 
+void test_primary_cold_routes_pcon_and_dp_plus_fallback() {
+	using namespace rdna4hdmiauto;
+
+	// 1. Primary cold-bringup routes from AtomBIOS topology (unlit GPU): displayIndex==0,
+	//    OTG0/pipe0 allocated, and preferredHpd rotated to slot 0.
+	{
+		rdna4atom::DisplayTopology topo {};
+		topo.valid = true;
+		topo.hasGpioLut = true;
+		topo.count = 3u;
+		topo.dpCount = 2u;
+		topo.hdmiCount = 1u;
+		topo.connectors[0].kind = rdna4atom::ConnectorKind::DisplayPort;
+		topo.connectors[0].dig = 0u; topo.connectors[0].phy = 0u;
+		topo.connectors[0].ddcLine = 0u; topo.connectors[0].hpdIndex = 0u;
+		topo.connectors[1].kind = rdna4atom::ConnectorKind::Hdmi;
+		topo.connectors[1].dig = 1u; topo.connectors[1].phy = 1u;
+		topo.connectors[1].ddcLine = 1u; topo.connectors[1].hpdIndex = 1u;
+		topo.connectors[2].kind = rdna4atom::ConnectorKind::DisplayPort;
+		topo.connectors[2].dig = 2u; topo.connectors[2].phy = 2u;
+		topo.connectors[2].ddcLine = 2u; topo.connectors[2].hpdIndex = 2u;
+
+		SecondaryRoute routes[rdna4det::kNumPipes] {};
+		const uint32_t n = build_primary_cold_routes_from_topology(&topo, routes, /*preferredHpd=*/2u);
+		expect(n == 3u, "primary cold-bringup discovers all 3 AtomBIOS connectors");
+		expect(routes[0].hpd == 2u && routes[0].dig == 2u && routes[0].isDp &&
+		       routes[0].displayIndex == 0u && routes[0].otg == 0u,
+		       "preferredHpd=2 rotated to slot 0 with displayIndex=0 and OTG0");
+		for (uint32_t i = 0u; i < n; ++i) {
+			expect(routes[i].displayIndex == 0u && routes[i].otg == 0u,
+			       "all primary cold-bringup routes target displayIndex=0 / OTG0");
+		}
+
+		// Null topology fallback still synthesizes primary DP/HDMI candidates and honors preferredHpd.
+		SecondaryRoute fb[rdna4det::kNumPipes] {};
+		const uint32_t nFb = build_primary_cold_routes_from_topology(nullptr, fb, /*preferredHpd=*/1u);
+		expect(nFb == rdna4det::kNumPipes && fb[0].hpd == 1u && fb[0].displayIndex == 0u && !fb[0].fromAtomBios,
+		       "null topology primary cold-bringup fallback honors preferredHpd");
+	}
+
+	// 2. Passive DP++ route conversion preserves DIG/link/OTG/HPD while switching to HDMI/I2C DDC.
+	{
+		SecondaryRoute dpRt {};
+		dpRt.otg = 1u; dpRt.dig = 2u; dpRt.link = 2u; dpRt.pll = 2u;
+		dpRt.hpd = 2u; dpRt.auxLine = 2u; dpRt.ddcLine = 2u; dpRt.isDp = true;
+		const SecondaryRoute dpp = route_as_passive_dp_plus_hdmi(dpRt);
+		expect(!dpp.isDp && dpp.otg == 1u && dpp.dig == 2u && dpp.link == 2u &&
+		       dpp.hpd == 2u && dpp.ddcLine == 2u,
+		       "route_as_passive_dp_plus_hdmi converts DP route to passive DP++ HDMI/I2C route");
+	}
+
+	// 3. PCON DPCD caps in secondary DP probe & fallback ladder.
+	{
+		uint8_t edid[256] {};
+		initBaseEdid(edid, 0u);
+		// 3840x2160@60 (533.25 MHz)
+		writeDtd(edid + 54u, 53325u, 3840u, 160u, 2160u, 62u, 48u, 32u, 3u, 5u, true, false);
+		// 1920x1080@60 (148.5 MHz)
+		writeDtd(edid + 72u, 14850u, 1920u, 280u, 1080u, 45u, 88u, 44u, 4u, 5u, true, true);
+		fixChecksum(edid);
+
+		rdna4aux::DpcdCaps pcon {};
+		pcon.valid = true;
+		pcon.dpcdRev = 0x14u;
+		pcon.maxLinkRate = 0x1eu;
+		pcon.maxLaneCount = 4u;
+		pcon.enhancedFraming = true;
+		pcon.downstreamPortPresent = true;
+		pcon.downstreamPortType = 2u;
+		pcon.downstreamDetailedCap = true;
+		pcon.dfpCapsValid = true;
+		pcon.dfpType = rdna4aux::kDfpTypeHdmi; // HDMI (3)
+		pcon.dfpMaxTmdsClockKhz = 340000u; // HDMI 1.4 TMDS PCON
+		pcon.dfpMaxBpc = 8u;
+		pcon.sinkCountValid = true;
+		pcon.sinkCount = 0u;
+
+		// Empty branch (SINK_COUNT=0) -> Reason::Unplugged.
+		const auto empty = probe_and_select_dp_mode(edid, 128u, pcon, 13500u);
+		expect(!empty.ok && empty.reason == Reason::Unplugged,
+		       "PCON branch with SINK_COUNT=0 fails closed with Reason::Unplugged");
+
+		// Connected 340 MHz HDMI 1.4 TMDS PCON caps 4K60 (533 MHz) down to 1080p60 (148.5 MHz).
+		pcon.sinkCount = 1u;
+		const auto cap340 = probe_and_select_dp_mode(edid, 128u, pcon, 13500u);
+		expect(cap340.ok && cap340.timing.width == 1920u && cap340.timing.height == 1080u,
+		       "340 MHz TMDS PCON rejects 533 MHz 4K60 and selects 1080p60");
+
+		// Connected 600 MHz HDMI 2.0 TMDS PCON admits 4K60 (533 MHz) cleanly.
+		pcon.dfpMaxTmdsClockKhz = 600000u;
+		const auto cap600 = probe_and_select_dp_mode(edid, 128u, pcon, 13500u);
+		expect(cap600.ok && cap600.timing.width == 3840u && cap600.timing.height == 2160u,
+		       "600 MHz TMDS PCON admits 533 MHz 4K60 cleanly");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -2046,6 +2142,7 @@ int main() {
 	test_dynamic_det_handoff_roundtrip();
 	test_secondary_dp_cold_start_and_rollback();
 	test_multidisplay_fallback_and_agdc_metadata();
+	test_primary_cold_routes_pcon_and_dp_plus_fallback();
 	std::printf("dcn_hdmi_auto_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }
