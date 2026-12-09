@@ -339,6 +339,66 @@ bool gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
     return true;
 }
 
+uint64_t gm_tex_min_row_bytes(uint32_t width, uint32_t bytes_per_block, uint32_t block_dim) {
+    if (width == 0u || bytes_per_block == 0u || block_dim == 0u) return 0ull;
+    const uint64_t blocks_x = ((uint64_t)width + (uint64_t)block_dim - 1ull) / (uint64_t)block_dim;
+    if (blocks_x == 0ull || blocks_x > UINT64_MAX / (uint64_t)bytes_per_block) return 0ull;
+    return blocks_x * (uint64_t)bytes_per_block;
+}
+
+bool gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p) {
+    if (!p) return false;
+    /* MTLIOAccelTexture IOSurface Path A supports only single-level, non-MSAA, 2D textures. */
+    if (p->texture_type != GM_TEX_2D) return false;
+    if (p->mipmap_level_count != 1u || p->array_length != 1u ||
+        p->sample_count != 1u || p->depth != 1u) {
+        return false;
+    }
+    if (p->max_dim_2d == 0u) return false;
+    if (p->width == 0u || p->height == 0u ||
+        p->width > p->max_dim_2d || p->height > p->max_dim_2d) {
+        return false;
+    }
+    /* Metal rejects Private (2) and Memoryless (3) storage modes on IOSurface textures;
+     * only Shared (0) and Managed (1) are valid. */
+    if (p->storage_mode != 0u && p->storage_mode != 1u) return false;
+
+    /* Validate plane index against planeCount and restrict Path A to single-plane surfaces
+     * (multi-plane YUV falls back cleanly to Path 3 standin). */
+    if (p->plane_count == 0u) {
+        if (p->plane != 0u) return false;
+    } else {
+        if (p->plane >= p->plane_count) return false;
+    }
+    if (p->plane != 0u || p->plane_count > 1u) return false;
+    if (p->plane_width != 0u && p->width > p->plane_width) return false;
+    if (p->plane_height != 0u && p->height > p->plane_height) return false;
+
+    /* Path A linear shared VRAM requires uncompressed, non-depth/stencil color formats. */
+    if (p->is_compressed || p->is_depth_stencil) return false;
+    if (p->block_dim != 1u || p->bytes_per_block == 0u) return false;
+    const uint64_t min_row_bytes = gm_tex_min_row_bytes(p->width, p->bytes_per_block, p->block_dim);
+    if (min_row_bytes == 0ull) return false;
+
+    /* Enforce _mtlValidateStrideTextureParameters alignment and stride bounds. */
+    if (p->linear_align == 0ull) return false;
+    if (p->bytes_per_row == 0ull || p->bytes_per_row < min_row_bytes) return false;
+    if ((p->bytes_per_row % p->linear_align) != 0ull) return false;
+    if ((p->bytes_per_row % (uint64_t)p->bytes_per_block) != 0ull) return false;
+    if (p->bytes_per_row > (uint64_t)UINT32_MAX) return false;
+    const uint64_t max_stride = (uint64_t)p->max_dim_2d * (uint64_t)p->bytes_per_block;
+    if (p->bytes_per_row > max_stride) return false;
+
+    /* Enforce overflow-safe plane offset alignment and IOSurface allocation bounds. */
+    if ((p->plane_offset % p->linear_align) != 0ull) return false;
+    if (p->bytes_per_row > UINT64_MAX / (uint64_t)p->height) return false;
+    const uint64_t plane_bytes = p->bytes_per_row * (uint64_t)p->height;
+    if (p->plane_offset > p->alloc_size || plane_bytes > p->alloc_size - p->plane_offset) {
+        return false;
+    }
+    return true;
+}
+
 void gm_plane_copy_rows(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows) {
     if (width_bytes == pitch) {
         memcpy(dst, src, pitch * rows);

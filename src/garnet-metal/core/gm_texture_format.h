@@ -192,6 +192,41 @@ bool     gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
                                       uint64_t bytes_per_row, uint64_t pitch_align,
                                       bool disable_env, bool imported_env, bool is_imported);
 
+/* Pre-flight parameters for MTLIOAccelTexture IOSurface Path A initialization.
+ * Models Apple Metal's _mtlValidateStrideTextureParameters and MTLIOAccelTexture
+ * invariants so unaligned or incompatible IOSurfaces fall back cleanly to Path 3
+ * standin instead of triggering MTLReportFailure (SIGABRT). */
+typedef struct {
+    uint32_t texture_type;
+    uint32_t storage_mode;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t mipmap_level_count;
+    uint32_t array_length;
+    uint32_t sample_count;
+    uint32_t plane;
+    uint32_t plane_count;
+    uint32_t plane_width;
+    uint32_t plane_height;
+    uint32_t bytes_per_block;   /* Bytes per pixel (or per block_dim x block_dim block) */
+    uint32_t block_dim;         /* 1 for uncompressed/packed, 4 for BC */
+    bool     is_compressed;
+    bool     is_depth_stencil;
+    uint64_t bytes_per_row;
+    uint64_t plane_offset;
+    uint64_t alloc_size;
+    uint64_t linear_align;      /* From [dev minimumLinearTextureAlignmentForPixelFormat:] */
+    uint32_t max_dim_2d;        /* Device 2D texture dimension limit (16384 on RDNA4) */
+} gm_ioaccel_tex_preflight_t;
+
+/* Minimum bytesPerRow for regular, packed, compressed, and planar textures; 0 on invalid/overflow. */
+uint64_t gm_tex_min_row_bytes(uint32_t width, uint32_t bytes_per_block, uint32_t block_dim);
+
+/* Returns true iff all MTLIOAccelTexture / _mtlValidateStrideTextureParameters and
+ * Garnet Path A requirements hold so super IOSurface init cannot abort. */
+bool     gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p);
+
 /* Plane geometry overflow & bounds validation. */
 bool     gm_plane_validate(const gm_plane_geom_t *g, uint32_t bpp, uint64_t *req_bytes_out);
 void     gm_plane_copy_rows(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows);

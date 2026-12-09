@@ -1801,6 +1801,257 @@ static void test_ioaccel_shared_vram_wait_sched_and_idle_flush_policy(void) {
     assert(gm_vs_idle_flush_should_run(false, false, true));
 }
 
+typedef struct {
+    mock_vk_state_t *mock;
+    bool             ran;
+    uint32_t         live_images_at_cb;
+} ioaccel_retire_probe_t;
+
+static void on_ioaccel_vram_mem_retire_probe(void *ctx) {
+    ioaccel_retire_probe_t *pr = (ioaccel_retire_probe_t *)ctx;
+    pr->ran = true;
+    pr->live_images_at_cb = mock_vk_live_count(pr->mock, 3u);
+}
+
+static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
+    /* 1. Minimum bytesPerRow helper: regular, packed, compressed, and invalid inputs. */
+    assert(gm_tex_min_row_bytes(16u, 1u, 1u) == 16ull);
+    assert(gm_tex_min_row_bytes(16u, 2u, 1u) == 32ull);
+    assert(gm_tex_min_row_bytes(16u, 4u, 1u) == 64ull);     /* BGRA8 / BGR10A2 */
+    assert(gm_tex_min_row_bytes(16u, 8u, 1u) == 128ull);    /* RGBA16F */
+    assert(gm_tex_min_row_bytes(16u, 16u, 1u) == 256ull);   /* RGBA32F */
+    assert(gm_tex_min_row_bytes(1u, 8u, 4u) == 8ull);       /* BC1 1px -> 1 block */
+    assert(gm_tex_min_row_bytes(5u, 8u, 4u) == 16ull);      /* BC1 5px -> 2 blocks */
+    assert(gm_tex_min_row_bytes(17u, 16u, 4u) == 80ull);    /* BC7 17px -> 5 blocks */
+    assert(gm_tex_min_row_bytes(0u, 4u, 1u) == 0ull);
+    assert(gm_tex_min_row_bytes(16u, 0u, 1u) == 0ull);
+    assert(gm_tex_min_row_bytes(16u, 4u, 0u) == 0ull);
+
+    /* Base valid 64x64 BGRA8 IOSurface with 256B-aligned stride. */
+    const gm_ioaccel_tex_preflight_t valid = {
+        .texture_type = GM_TEX_2D,
+        .storage_mode = GM_STORAGE_SHARED,
+        .width = 64u,
+        .height = 64u,
+        .depth = 1u,
+        .mipmap_level_count = 1u,
+        .array_length = 1u,
+        .sample_count = 1u,
+        .plane = 0u,
+        .plane_count = 0u,
+        .plane_width = 64u,
+        .plane_height = 64u,
+        .bytes_per_block = 4u,
+        .block_dim = 1u,
+        .is_compressed = false,
+        .is_depth_stencil = false,
+        .bytes_per_row = 256ull,
+        .plane_offset = 0ull,
+        .alloc_size = 256ull * 64ull,
+        .linear_align = 256ull,
+        .max_dim_2d = 16384u,
+    };
+    assert(gm_ioaccel_tex_preflight_ok(&valid));
+    assert(!gm_ioaccel_tex_preflight_ok(NULL));
+
+    /* 2. Exact live regression cases: unaligned bytesPerRow (64, 128, 192, 448) MUST reject. */
+    const uint64_t bad_bprs[] = { 64ull, 128ull, 192ull, 448ull };
+    for (size_t i = 0u; i < sizeof(bad_bprs) / sizeof(bad_bprs[0]); ++i) {
+        gm_ioaccel_tex_preflight_t t = valid;
+        t.width = (uint32_t)(bad_bprs[i] / 4ull);
+        t.plane_width = t.width;
+        t.bytes_per_row = bad_bprs[i];
+        t.alloc_size = bad_bprs[i] * t.height;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+    }
+
+    /* Aligned strides (256, 512, 7680, 24064, 262144) succeed. */
+    {
+        gm_ioaccel_tex_preflight_t t = valid;
+        t.width = 16u; t.plane_width = 16u; t.bytes_per_row = 256ull; t.alloc_size = 256ull * 64ull;
+        assert(gm_ioaccel_tex_preflight_ok(&t));
+        t.storage_mode = GM_STORAGE_MANAGED;
+        assert(gm_ioaccel_tex_preflight_ok(&t));
+
+        t.width = 1920u; t.height = 1080u; t.plane_width = 1920u; t.plane_height = 1080u;
+        t.bytes_per_row = 7680ull; t.alloc_size = 7680ull * 1080ull;
+        assert(gm_ioaccel_tex_preflight_ok(&t));
+
+        t.width = 3008u; t.height = 1692u; t.plane_width = 3008u; t.plane_height = 1692u;
+        t.bytes_per_block = 8u; t.bytes_per_row = 24064ull; t.alloc_size = 24064ull * 1692ull;
+        assert(gm_ioaccel_tex_preflight_ok(&t));
+
+        t.width = 16384u; t.height = 1u; t.plane_width = 16384u; t.plane_height = 1u;
+        t.bytes_per_block = 16u; t.bytes_per_row = 262144ull; t.alloc_size = 262144ull;
+        assert(gm_ioaccel_tex_preflight_ok(&t));
+    }
+
+    /* 3. Zero/insufficient stride, zero linearAlign, non-multiple of bpp, and max stride bounds. */
+    {
+        gm_ioaccel_tex_preflight_t t = valid;
+        t.linear_align = 0ull;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+
+        t = valid;
+        t.bytes_per_row = 0ull;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+
+        t = valid;
+        t.width = 100u; t.plane_width = 100u; /* minRowBytes = 400 > 256 */
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+
+        t = valid;
+        t.linear_align = 2ull; t.bytes_per_row = 258ull; /* not divisible by bpp=4 */
+        t.alloc_size = 258ull * 64ull;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+
+        t = valid;
+        t.bytes_per_row = (uint64_t)valid.max_dim_2d * 4ull + 256ull;
+        t.alloc_size = t.bytes_per_row * t.height;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+    }
+
+    /* 4. Planar YUV (NV12 / P010) and out-of-range planes MUST reject to Path 3 standin. */
+    {
+        gm_ioaccel_tex_preflight_t t = valid;
+        t.plane_count = 2u; t.plane = 0u;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t.plane = 1u;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+
+        t = valid;
+        t.plane_count = 0u; t.plane = 1u;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+
+        t = valid;
+        t.plane_count = 1u; t.plane = 0u;
+        assert(gm_ioaccel_tex_preflight_ok(&t));
+        t.plane = 1u;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+
+        t = valid;
+        t.plane_width = 32u; /* texture width 64 > plane width 32 */
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+    }
+
+    /* 5. Non-2D, mipmapped, array, MSAA, 3D, and dimension bounds. */
+    {
+        const uint32_t bad_types[] = {
+            GM_TEX_1D, GM_TEX_1D_ARRAY, GM_TEX_2D_ARRAY, GM_TEX_2D_MS,
+            GM_TEX_CUBE, GM_TEX_CUBE_ARRAY, GM_TEX_3D, GM_TEX_2D_MS_ARR, GM_TEX_BUFFER
+        };
+        for (size_t i = 0u; i < sizeof(bad_types) / sizeof(bad_types[0]); ++i) {
+            gm_ioaccel_tex_preflight_t t = valid;
+            t.texture_type = bad_types[i];
+            assert(!gm_ioaccel_tex_preflight_ok(&t));
+        }
+        gm_ioaccel_tex_preflight_t t = valid;
+        t.mipmap_level_count = 2u; assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid; t.mipmap_level_count = 0u; assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid; t.array_length = 2u; assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid; t.sample_count = 4u; assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid; t.depth = 2u; assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid; t.width = 0u; assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid; t.height = 0u; assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid; t.width = 16385u; t.plane_width = 16385u; assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid; t.height = 16385u; t.plane_height = 16385u; assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid; t.max_dim_2d = 0u; assert(!gm_ioaccel_tex_preflight_ok(&t));
+    }
+
+    /* 6. Invalid storageMode (Private / Memoryless / unknown) and compressed / depth-stencil. */
+    {
+        gm_ioaccel_tex_preflight_t t = valid;
+        t.storage_mode = GM_STORAGE_PRIVATE;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t.storage_mode = GM_STORAGE_MEMORYLESS;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t.storage_mode = 4u;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+
+        t = valid; t.is_compressed = true; assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid; t.block_dim = 4u; assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid; t.is_depth_stencil = true; assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t = valid; t.bytes_per_block = 0u; assert(!gm_ioaccel_tex_preflight_ok(&t));
+    }
+
+    /* 7. Plane offset alignment & allocSize bounds (overflow-safe). */
+    {
+        gm_ioaccel_tex_preflight_t t = valid;
+        t.alloc_size = valid.bytes_per_row * valid.height - 1ull;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+
+        t = valid;
+        t.plane_offset = 4096ull;
+        t.alloc_size = 4096ull + valid.bytes_per_row * valid.height;
+        assert(gm_ioaccel_tex_preflight_ok(&t));
+
+        t.alloc_size = 4096ull + valid.bytes_per_row * valid.height - 1ull;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+
+        t = valid;
+        t.plane_offset = 64ull; /* not 256B aligned */
+        t.alloc_size = 64ull + valid.bytes_per_row * valid.height;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+
+        t = valid;
+        t.plane_offset = t.alloc_size + 256ull;
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
+    }
+
+    /* 8. Path A deferred teardown ordering: views & image destroy strictly before vkFreeMemory cb. */
+    {
+        mock_vk_state_t mock;
+        mock_vk_init(&mock);
+        mock_vk_bind_current(&mock);
+        gm_vk_dispatch_t vk;
+        gm_platform_ops_t plat;
+        mock_vk_fill_dispatch(&vk);
+        mock_vk_fill_platform(&mock, &plat);
+
+        gm_vk_device_t vkd;
+        assert(gm_vk_device_open(&vkd, &vk, &plat, false) == VK_SUCCESS);
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &vkd, 0u);
+
+        VkImageCreateInfo ici = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_B8G8R8A8_UNORM,
+            .extent = { 64u, 64u, 1u },
+            .mipLevels = 1u,
+            .arrayLayers = 1u,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_LINEAR,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        };
+        VkImage img = VK_NULL_HANDLE;
+        assert(vkd.vk.create_image(vkd.dev, &ici, NULL, &img) == VK_SUCCESS && img != VK_NULL_HANDLE);
+
+        const uint32_t live_before_retire = mock_vk_live_count(&mock, 3u);
+        assert(live_before_retire >= 1u);
+
+        const uint64_t ser = gm_memory_pool_next_serial(&pool);
+        ioaccel_retire_probe_t probe = { .mock = &mock, .live_images_at_cb = 99u };
+        gm_memory_pool_defer_image(&pool, img, VK_NULL_HANDLE, VK_NULL_HANDLE, 0ull, 0u, false, ser);
+        gm_memory_pool_defer_callback(&pool, on_ioaccel_vram_mem_retire_probe, &probe, ser);
+
+        /* Must remain deferred while GPU serial is still in flight. */
+        assert(!probe.ran);
+        assert(mock_vk_live_count(&mock, 3u) == live_before_retire);
+
+        /* Once GPU completes serial, views & image destroy BEFORE memory-free callback fires. */
+        gm_memory_pool_complete_serial(&pool, ser);
+        gm_memory_pool_reap(&pool, ser, 1000000ull);
+        assert(probe.ran);
+        assert(probe.live_images_at_cb == 0u);
+
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&vkd);
+        assert(mock_vk_assert_no_leaks(&mock));
+        mock_vk_destroy(&mock);
+    }
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -1819,6 +2070,7 @@ int main(void) {
     test_impcache_vram_scaled_caps_and_resize();
     test_buf_tex_linear_imported_default_and_killswitch();
     test_ioaccel_shared_vram_wait_sched_and_idle_flush_policy();
+    test_ioaccel_tex_preflight_and_deferred_retire();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

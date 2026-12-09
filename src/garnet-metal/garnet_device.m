@@ -533,7 +533,17 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 
 - (void)gmInitCommonStateWithPort:(uint32_t)port {
     _gmAccelPort = port;
-    atomic_init(&_superLazyInited, false);
+    if (!_lazyMuInited) {
+        atomic_init(&_superLazyInited, false);
+        atomic_init(&_lazyDone, false);
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        if (pthread_mutex_init(&_lazyMu, &attr) == 0) {
+            _lazyMuInited = YES;
+        }
+        pthread_mutexattr_destroy(&attr);
+    }
     _ws = rdna4_is_ws();
     if (port) {
         (void)IORegistryEntryGetRegistryEntryID((io_registry_entry_t)port, &_regId);
@@ -551,9 +561,16 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
         _name = [NSString stringWithUTF8String:_caps.name];
     }
 
-    pthread_mutex_init(&_mslMu, NULL);
-    garnet_msl_cache_init(&_mslCache, GARNET_MSL_MEM_CAP_DEFAULT,
-                          gm_msl_retain_lib, gm_msl_release_lib, NULL);
+    if (!_mslMuInited) {
+        if (pthread_mutex_init(&_mslMu, NULL) == 0) {
+            _mslMuInited = YES;
+        }
+    }
+    if (!_mslCacheInited) {
+        garnet_msl_cache_init(&_mslCache, GARNET_MSL_MEM_CAP_DEFAULT,
+                              gm_msl_retain_lib, gm_msl_release_lib, NULL);
+        _mslCacheInited = YES;
+    }
 
     uint32_t vid = RDNA4R.ok ? RDNA4R.coreDev.props.vendorID : 0x1002u;
     uint32_t did = RDNA4R.ok ? RDNA4R.coreDev.props.deviceID : 0u;
@@ -590,15 +607,26 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 
 - (instancetype)init {
     self = [super init];
-    if (self && !rdna4_is_ws()) rdna4_gl_surfaces_install();
     if (!self) return nil;
+    if (!rdna4_allow()) return nil;
     [self gmInitCommonStateWithPort:0u];
+    if (self && !rdna4_is_ws()) rdna4_gl_surfaces_install();
     return self;
 }
 
 - (void)dealloc {
-    garnet_msl_cache_destroy(&_mslCache);
-    pthread_mutex_destroy(&_mslMu);
+    if (_mslCacheInited) {
+        garnet_msl_cache_destroy(&_mslCache);
+        _mslCacheInited = NO;
+    }
+    if (_mslMuInited) {
+        pthread_mutex_destroy(&_mslMu);
+        _mslMuInited = NO;
+    }
+    if (_lazyMuInited) {
+        pthread_mutex_destroy(&_lazyMu);
+        _lazyMuInited = NO;
+    }
 }
 
 static BOOL gm_device_mock_or_test_mode(void) {
@@ -625,33 +653,43 @@ static BOOL gm_device_mock_or_test_mode(void) {
 }
 
 - (void)lazyInitialize {
-    /* Invoke -[MTLIOAccelDevice lazyInitialize] once on live accelerator-backed devices so
-     * _sharedRef (IOAccelSharedCreate + dirty ring) initializes natively alongside RADV,
-     * while staying strictly skipped when acceleratorPort == 0 or under mock/unit tests. */
-    if (!atomic_load_explicit(&_superLazyInited, memory_order_acquire) &&
-        !gm_device_mock_or_test_mode() && [self gmSuperAcceleratorPort] != 0u &&
-        [MTLIOAccelDevice instancesRespondToSelector:@selector(lazyInitialize)]) {
-        bool expected = false;
-        if (atomic_compare_exchange_strong_explicit(&_superLazyInited, &expected, true,
-                                                    memory_order_acq_rel, memory_order_relaxed)) {
+    if (atomic_load_explicit(&_lazyDone, memory_order_acquire)) return;
+    if (_lazyMuInited) pthread_mutex_lock(&_lazyMu);
+    if (!atomic_load_explicit(&_lazyDone, memory_order_acquire)) {
+        /* Invoke -[MTLIOAccelDevice lazyInitialize] once on live accelerator-backed devices so
+         * _sharedRef (IOAccelSharedCreate + dirty ring) initializes natively alongside RADV,
+         * while staying strictly skipped when acceleratorPort == 0 or under mock/unit tests.
+         * Publish _superLazyInited ONLY AFTER [super lazyInitialize] completes so concurrent
+         * callers serialize behind _lazyMu and never observe sharedRef == NULL. */
+        if (!atomic_load_explicit(&_superLazyInited, memory_order_acquire) &&
+            !_superLazyRunning &&
+            !gm_device_mock_or_test_mode() && [self gmSuperAcceleratorPort] != 0u &&
+            [MTLIOAccelDevice instancesRespondToSelector:@selector(lazyInitialize)]) {
+            _superLazyRunning = YES;
             [super lazyInitialize];
+            _superLazyRunning = NO;
+            atomic_store_explicit(&_superLazyInited, true, memory_order_release);
         }
-    }
-    if (!_gpuReady) {
-        _gpuReady = rdna4_radv_open(NULL);
-        if (_gpuReady) {
-            _caps = rdna4_device_caps();
-            uint32_t vid = RDNA4R.coreDev.props.vendorID;
-            uint32_t did = RDNA4R.coreDev.props.deviceID;
-            uint32_t rev = RDNA4R.coreDev.props.driverVersion & 0xffu;
-            (void)gm_msl_cache_device_tag(vid, did, rev, RDNA4R.osVersion,
-                                          _mslDeviceTag, sizeof(_mslDeviceTag));
-            if (RDNA4R.cachePlan.msl_dir[0]) {
-                snprintf(_mslCacheDir, sizeof(_mslCacheDir), "%s/%s",
-                         RDNA4R.cachePlan.msl_dir, _mslDeviceTag);
+        if (!_gpuReady) {
+            _gpuReady = rdna4_radv_open(NULL);
+            if (_gpuReady) {
+                _caps = rdna4_device_caps();
+                uint32_t vid = RDNA4R.coreDev.props.vendorID;
+                uint32_t did = RDNA4R.coreDev.props.deviceID;
+                uint32_t rev = RDNA4R.coreDev.props.driverVersion & 0xffu;
+                (void)gm_msl_cache_device_tag(vid, did, rev, RDNA4R.osVersion,
+                                              _mslDeviceTag, sizeof(_mslDeviceTag));
+                if (RDNA4R.cachePlan.msl_dir[0]) {
+                    snprintf(_mslCacheDir, sizeof(_mslCacheDir), "%s/%s",
+                             RDNA4R.cachePlan.msl_dir, _mslDeviceTag);
+                }
             }
         }
+        if (_gpuReady && !_superLazyRunning) {
+            atomic_store_explicit(&_lazyDone, true, memory_order_release);
+        }
     }
+    if (_lazyMuInited) pthread_mutex_unlock(&_lazyMu);
 }
 
 - (BOOL)supportLazyInitialization { return RDNA4_LAZY ? YES : NO; }
@@ -920,6 +958,7 @@ static BOOL gm_device_mock_or_test_mode(void) {
 }
 
 - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor {
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLCommandQueue>)[[RDNA4CommandQueue alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
 }
@@ -929,6 +968,7 @@ static BOOL gm_device_mock_or_test_mode(void) {
     opts &= ~RDNA4_OPT_INTERNAL_MASK;
     const NSUInteger sm = (opts >> 4) & 0xFu;
     if (len == 0u || sm > 2u) return nil;
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:self length:len options:opts
                                                         bytes:NULL noCopy:NO readOnly:NO heap:nil];
@@ -938,6 +978,7 @@ static BOOL gm_device_mock_or_test_mode(void) {
     opts &= ~RDNA4_OPT_INTERNAL_MASK;
     const NSUInteger sm = (opts >> 4) & 0xFu;
     if (len == 0u || sm == MTLStorageModePrivate || sm > 2u) return nil;
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:self length:len options:opts
                                                         bytes:ptr noCopy:NO readOnly:NO heap:nil];
@@ -949,12 +990,14 @@ static BOOL gm_device_mock_or_test_mode(void) {
     opts &= ~RDNA4_OPT_INTERNAL_MASK;
     const NSUInteger sm = (opts >> 4) & 0xFu;
     if (!ptr || len == 0u || sm == MTLStorageModePrivate || sm > 2u) return nil;
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLBuffer>)[[RDNA4Buffer alloc] initWithDevice:self bytesNoCopy:ptr length:len
                                                       options:opts deallocator:deallocator error:NULL];
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLTexture>)[[RDNA4Texture alloc] initWithDevice:self descriptor:desc heap:nil error:NULL];
 }
@@ -1006,6 +1049,7 @@ static BOOL gm_device_mock_or_test_mode(void) {
 
 /* ---- Heaps, Sparse/PRT, & Size/Align Queries ---- */
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)desc {
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     if (desc && (NSInteger)desc.type == RDNA4SP_HEAP_SPARSE) {
         return rdna4_sparse_heap_new(self, desc, NULL);

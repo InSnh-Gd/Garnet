@@ -1314,11 +1314,12 @@ typedef struct {
     ptrdiff_t framebufferOnly;
     ptrdiff_t isDrawable;
     ptrdiff_t shareable;
+    ptrdiff_t iosurface;
     ptrdiff_t iosurfacePlane;
 } gm_ioaccel_tex_ivar_offs_t;
 
 static gm_ioaccel_tex_ivar_offs_t g_ioAccelTexOffs = {
-    -1, -1, -1, -1, -1, -1, -1, -1, -1
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1
 };
 static pthread_once_t g_ioAccelTexOffsOnce = PTHREAD_ONCE_INIT;
 
@@ -1351,6 +1352,7 @@ static void gm_ioaccel_tex_ivar_offs_init(void) {
     g_ioAccelTexOffs.framebufferOnly = gm_lookup_ioaccel_ivar_off(cls, "_framebufferOnly", sizeof(BOOL));
     g_ioAccelTexOffs.isDrawable      = gm_lookup_ioaccel_ivar_off(cls, "_isDrawable", sizeof(BOOL));
     g_ioAccelTexOffs.shareable       = gm_lookup_ioaccel_ivar_off(cls, "_shareable", sizeof(BOOL));
+    g_ioAccelTexOffs.iosurface       = gm_lookup_ioaccel_ivar_off(cls, "_iosurface", sizeof(IOSurfaceRef));
     g_ioAccelTexOffs.iosurfacePlane  = gm_lookup_ioaccel_ivar_off(cls, "_iosurfacePlane", sizeof(NSUInteger));
 }
 
@@ -1386,6 +1388,17 @@ static void gm_sync_ioaccel_super_ivars(RDNA4Texture *tex) {
         BOOL v = (tex->_ios != NULL) ? YES : NO;
         memcpy(base + g_ioAccelTexOffs.shareable, &v, sizeof(v));
     }
+    if (g_ioAccelTexOffs.iosurface >= 0 && !tex->_ioAccelSharedVram) {
+        /* Mirror tex->_ios into super->_iosurface on standin textures as a non-owning view;
+         * gm_clear_ioaccel_super_iosurface zeroes it before [super dealloc] to prevent over-release. */
+        IOSurfaceRef cur = NULL;
+        memcpy(&cur, base + g_ioAccelTexOffs.iosurface, sizeof(cur));
+        if (cur == NULL || tex->_superIosMirrored) {
+            IOSurfaceRef v = tex->_ios;
+            memcpy(base + g_ioAccelTexOffs.iosurface, &v, sizeof(v));
+            tex->_superIosMirrored = (v != NULL) ? YES : NO;
+        }
+    }
     if (g_ioAccelTexOffs.iosurfacePlane >= 0) {
         NSUInteger v = tex->_iosPlane;
         memcpy(base + g_ioAccelTexOffs.iosurfacePlane, &v, sizeof(v));
@@ -1394,6 +1407,17 @@ static void gm_sync_ioaccel_super_ivars(RDNA4Texture *tex) {
         BOOL v = NO;
         memcpy(base + g_ioAccelTexOffs.isDrawable, &v, sizeof(v));
     }
+}
+
+static void gm_clear_ioaccel_super_iosurface(RDNA4Texture *tex) {
+    if (!tex || !tex->_superIosMirrored) return;
+    pthread_once(&g_ioAccelTexOffsOnce, gm_ioaccel_tex_ivar_offs_init);
+    if (g_ioAccelTexOffs.iosurface >= 0) {
+        uint8_t *base = (uint8_t *)(__bridge void *)tex;
+        IOSurfaceRef zero = NULL;
+        memcpy(base + g_ioAccelTexOffs.iosurface, &zero, sizeof(zero));
+    }
+    tex->_superIosMirrored = NO;
 }
 
 static pthread_once_t g_ioAccelResEnvOnce = PTHREAD_ONCE_INIT;
@@ -1417,7 +1441,7 @@ static BOOL gm_ioaccel_res_enabled(void) {
 }
 
 - (instancetype)initGarnetStandinWithDevice:(id)dev {
-    if ([MTLIOAccelResource instancesRespondToSelector:@selector(initStandinWithDevice:)]) {
+    if (dev != nil && [MTLIOAccelResource instancesRespondToSelector:@selector(initStandinWithDevice:)]) {
         self = [super initStandinWithDevice:dev];
     } else {
         self = [super init];
@@ -2067,10 +2091,47 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
 
     /* Path A: Official IOAccelResource2 / IOSurfaceDeviceCache / GarnetVidMemory shared VRAM
      * for cross-process App and non-_disp WindowServer IOSurfaces. WindowServer Class 1 _disp
-     * swapchains stay on standin + rdna4_vs_try_bind (OPTIMAL+DCC + rdna4scan). */
+     * swapchains stay on standin + rdna4_vs_try_bind (OPTIMAL+DCC + rdna4scan).
+     * Pre-flight validates every MTLIOAccelTexture / _mtlValidateStrideTextureParameters rule
+     * (256B linear alignment, storageMode, dimensions, plane, bounds) BEFORE calling super so
+     * unaligned IOSurfaces (e.g. 64/128/192/448 B rows) fall back cleanly to Path 3 standin
+     * instead of aborting via MTLReportFailure. */
     BOOL tryPathA = NO;
     BOOL wantStorageLin = NO;
-    if (!disp && plane == 0u && planeCount <= 1u && cacheFmt &&
+    const NSUInteger linearAlign = (dev != nil &&
+                                    [dev respondsToSelector:@selector(minimumLinearTextureAlignmentForPixelFormat:)])
+        ? [(id<MTLDevice>)dev minimumLinearTextureAlignmentForPixelFormat:d.pixelFormat]
+        : 0u;
+    const uint32_t max2D = (RDNA4R.ok && RDNA4R.lim.maxImageDimension2D > 0u &&
+                            RDNA4R.lim.maxImageDimension2D < 16384u)
+        ? RDNA4R.lim.maxImageDimension2D
+        : 16384u;
+    const gm_ioaccel_tex_preflight_t pathAPreflight = {
+        .texture_type = (uint32_t)d.textureType,
+        .storage_mode = (uint32_t)d.storageMode,
+        .width = (uint32_t)texW,
+        .height = (uint32_t)texH,
+        .depth = (uint32_t)d.depth,
+        .mipmap_level_count = (uint32_t)d.mipmapLevelCount,
+        .array_length = (uint32_t)d.arrayLength,
+        .sample_count = (uint32_t)d.sampleCount,
+        .plane = (uint32_t)plane,
+        .plane_count = (uint32_t)planeCount,
+        .plane_width = (uint32_t)pw,
+        .plane_height = (uint32_t)ph,
+        .bytes_per_block = (uint32_t)fmt->bpp,
+        .block_dim = fmt->blockDim ? (uint32_t)fmt->blockDim : 1u,
+        .is_compressed = (fmt->flags & RDNA4F_BC) != 0u,
+        .is_depth_stencil = rdna4_fmt_ds(d.pixelFormat) != NULL,
+        .bytes_per_row = (uint64_t)pbpr,
+        .plane_offset = (uint64_t)geom.offset,
+        .alloc_size = (uint64_t)allocSz,
+        .linear_align = (uint64_t)linearAlign,
+        .max_dim_2d = max2D,
+    };
+    if (!disp && cacheFmt &&
+        geom.offset == 0u &&
+        gm_ioaccel_tex_preflight_ok(&pathAPreflight) &&
         gm_ioaccel_res_enabled() &&
         RDNA4R.ok && RDNA4R.radvRdna4nCall != NULL && RDNA4R.radvImportVramBo != NULL &&
         RDNA4R.grntProbe.ok && (RDNA4R.grntProbe.info_flags & RDNA4N_CAP_IOACCEL_RES) != 0u &&
@@ -3283,6 +3344,13 @@ static void gm_linimg_retire_cb(void *arg) {
     if (mem != VK_NULL_HANDLE) rdna4_linimg_release(mem);
 }
 
+static void gm_ioaccel_vram_mem_retire_cb(void *arg) {
+    VkDeviceMemory mem = (VkDeviceMemory)(uintptr_t)arg;
+    if (mem != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.vk.free_memory) {
+        RDNA4R.coreDev.vk.free_memory(RDNA4R.dev, mem, NULL);
+    }
+}
+
 - (void)dealloc {
     rdna4_v4_texture_release(self);
     if (_vsId) rdna4_vs_put(_vsId);
@@ -3292,36 +3360,52 @@ static void gm_linimg_retire_cb(void *arg) {
     }
     uint64_t ser = atomic_load_explicit(&RDNA4P.core.submitted_serial, memory_order_acquire);
     if (_ioAccelSharedVram) {
-        /* Destroy RADV VkImageView(s), VkImage, and VkDeviceMemory (unmap VA + RDNA4N_SEL_BOFREE)
-         * BEFORE ARC invokes -[MTLIOAccelTexture dealloc] -> IOAccelResourceRelease(). */
+        /* Defer RADV VkImageView(s), VkImage, and VkDeviceMemory (unmap VA + RDNA4N_SEL_BOFREE)
+         * at submitted_serial so in-flight GPU work (including commandBufferWithUnretainedReferences
+         * and deferred bindless lifetimes) never UAFs. GarnetSharedVramBo is independently
+         * refcounted by RADV's Session BO handle, so VRAM stays alive safely across
+         * -[MTLIOAccelTexture dealloc] -> IOAccelResourceRelease(). Because
+         * gm_memory_pool_defer_callback is strictly FIFO behind defer_image items, all views
+         * and VkImage are destroyed before vkFreeMemory runs. */
         if (RDNA4R.ok) {
-            const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
-            if (_lvViews && vk->destroy_image_view) {
+            if (_lvViews) {
                 for (NSNumber *vnum in _lvViews.allValues) {
                     VkImageView lv = (VkImageView)(uintptr_t)[vnum unsignedLongLongValue];
-                    if (lv != VK_NULL_HANDLE) vk->destroy_image_view(RDNA4R.dev, lv, NULL);
+                    if (lv != VK_NULL_HANDLE) {
+                        gm_memory_pool_defer_image(&RDNA4P.core, VK_NULL_HANDLE, lv,
+                                                   VK_NULL_HANDLE, 0ull, 0u, false, ser);
+                    }
                 }
                 [_lvViews removeAllObjects];
             }
-            if (_stViews && vk->destroy_image_view) {
+            if (_stViews) {
                 for (NSNumber *vnum in _stViews.allValues) {
                     VkImageView sv = (VkImageView)(uintptr_t)[vnum unsignedLongLongValue];
-                    if (sv != VK_NULL_HANDLE) vk->destroy_image_view(RDNA4R.dev, sv, NULL);
+                    if (sv != VK_NULL_HANDLE) {
+                        gm_memory_pool_defer_image(&RDNA4P.core, VK_NULL_HANDLE, sv,
+                                                   VK_NULL_HANDLE, 0ull, 0u, false, ser);
+                    }
                 }
                 [_stViews removeAllObjects];
             }
-            if (_view != VK_NULL_HANDLE && vk->destroy_image_view) {
-                vk->destroy_image_view(RDNA4R.dev, _view, NULL);
-                _view = VK_NULL_HANDLE;
+            VkImage deferImg = _img;
+            VkImageView deferView = _view;
+            VkDeviceMemory deferMem = _mem.mem;
+            _img = VK_NULL_HANDLE;
+            _view = VK_NULL_HANDLE;
+            _mem.mem = VK_NULL_HANDLE;
+            if (deferImg != VK_NULL_HANDLE || deferView != VK_NULL_HANDLE) {
+                gm_memory_pool_defer_image(&RDNA4P.core, deferImg, deferView,
+                                           VK_NULL_HANDLE, 0ull, 0u, false, ser);
             }
-            if (_img != VK_NULL_HANDLE && vk->destroy_image) {
-                vk->destroy_image(RDNA4R.dev, _img, NULL);
-                _img = VK_NULL_HANDLE;
+            if (deferMem != VK_NULL_HANDLE) {
+                gm_memory_pool_defer_callback(&RDNA4P.core, gm_ioaccel_vram_mem_retire_cb,
+                                              (void *)(uintptr_t)deferMem, ser);
             }
-            if (_mem.mem != VK_NULL_HANDLE && vk->free_memory) {
-                vk->free_memory(RDNA4R.dev, _mem.mem, NULL);
-                _mem.mem = VK_NULL_HANDLE;
-            }
+        } else {
+            _img = VK_NULL_HANDLE;
+            _view = VK_NULL_HANDLE;
+            _mem.mem = VK_NULL_HANDLE;
         }
         _ioAccelBoHandle = 0u;
         _ioAccelSyncFenceToken = 0ull;
@@ -3393,6 +3477,7 @@ static void gm_linimg_retire_cb(void *arg) {
         gm_memory_pool_defer_image(&RDNA4P.core, VK_NULL_HANDLE, deferView,
                                    VK_NULL_HANDLE, 0ull, 0u, false, ser);
     }
+    gm_clear_ioaccel_super_iosurface(self);
     if (_ios) CFRelease(_ios);
 }
 

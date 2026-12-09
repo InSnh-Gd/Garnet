@@ -1300,6 +1300,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     _Atomic uint64_t _v4ResId;
     uint64_t _heapAllocId;
     BOOL _trackedHeapTex;
+    BOOL _superIosMirrored;
     BOOL _ioAccelSharedVram;
     uint32_t _ioAccelResId;
     uint32_t _ioAccelBoHandle;
@@ -1563,6 +1564,10 @@ enum {
     NSString *_name;
     uint32_t _gmAccelPort;
     _Atomic bool _superLazyInited;
+    _Atomic bool _lazyDone;
+    pthread_mutex_t _lazyMu;
+    BOOL _lazyMuInited;
+    BOOL _superLazyRunning;
     uint64_t _regId;
     rdna4dc_caps _caps;
     rdna4dc_native_memory _nativeMemory;
@@ -1570,7 +1575,9 @@ enum {
     BOOL _ws;
     BOOL _gpuReady;
     garnet_msl_cache_t _mslCache;
+    BOOL _mslCacheInited;
     pthread_mutex_t _mslMu;
+    BOOL _mslMuInited;
     char _mslDeviceTag[96];
     char _mslCacheDir[GM_XLATE_PATH_MAX];
 }
