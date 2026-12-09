@@ -19,10 +19,14 @@ namespace ioaccel_res {
 
 using S3PushRangeFn = bool (*)(void *ctx, uint64_t mc, uint64_t size, bool hi);
 
-// True when default-ON (unless garnet-ioaccel-res=0), GPU not hung, and offset prober not failed.
+// True when default-ON (unless garnet-ioaccel-res=0), GPU not hung, and offset prober is kValid.
 bool is_enabled();
 
-// True once GarnetOffsetProber has latched kValid across all pointer & 2-surface checks.
+// True when RDNA4N_CAP_IOACCEL_RES should be advertised in GET_INFO (kUnprobed/kProbing/kValid,
+// false when garnet-ioaccel-res=0, GPU hung, or prober failed closed).
+bool is_cap_advertised();
+
+// True once GarnetOffsetProber has latched kValid across all core pointer checks.
 bool is_prober_valid();
 
 void shutdown();

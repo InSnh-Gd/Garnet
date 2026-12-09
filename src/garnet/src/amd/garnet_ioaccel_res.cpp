@@ -7,6 +7,7 @@
 //
 // Lock discipline (docs/INVARIANTS.md):
 //   IOSurface::lockSurface -> deviceCacheControl -> pageoff (57) ->
+//   gMetaInitLock (one-shot KC/OSMetaClass init; strictly OUTSIDE gResRegLock) ->
 //   gResRegLock (leaf, ALWAYS dropped before wire/SDMA/wait/Ranks 0..4) ->
 //   IOMemoryDescriptor::prepare (outside all Garnet locks) ->
 //   gIoAccelStageLock -> ScopedGfxOffGuard (Rank 0) -> gVmidLock (Rank 2, first-use) ->
@@ -23,8 +24,23 @@
 #include <libkern/c++/OSSymbol.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
+#include <sys/fcntl.h>
+#include <sys/proc.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+
+#ifndef FREAD
+#define FREAD 0x0001
+#endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0x0100
+#endif
+#ifndef VNODE_LOOKUP_NOFOLLOW
+#define VNODE_LOOKUP_NOFOLLOW 0x0001
+#endif
 
 #include "../GarnetMetalOps.h"
+#include "../webkit_mmap_hook_pure.h"
 #include "amdgpu_log.h"
 #include "garnet_ioaccel_offsets_pure.h"
 #include "garnet_ioaccel_res_pure.h"
@@ -34,12 +50,12 @@
 
 #define IORES_LOG(fmt, ...) AMDGPU_LOG("ioaccel-res", fmt, ##__VA_ARGS__)
 
-// Exported via com.apple.kpi.unsupported (imported by IOPCIFamily / IONDRVSupport);
-// provides fault-free kernel page-table validation before any probed memory read.
+// Official com.apple.kpi.bsd anchors used for dual-anchor KASLR slide proof when
+// dynamically resolving _pmap_find_phys and _kernel_pmap from /System/Library/Kernels/kernel
+// (zero hard-linked com.apple.kpi.unsupported imports from this translation unit).
 extern "C" {
-typedef void *garnet_pmap_t;
-extern garnet_pmap_t kernel_pmap;
-extern uint32_t pmap_find_phys(garnet_pmap_t pmap, addr64_t va);
+proc_t current_proc(void);
+int vn_getpath(vnode_t vp, char *pathbuf, int *len);
 }
 
 namespace amdgpu {
@@ -49,12 +65,24 @@ namespace {
 
 using namespace garnet_ioaccel;
 
-constexpr uint32_t kResTableCap       = 2048u;
-constexpr uint32_t kVmTableCap        = 1024u;
-constexpr uint32_t kStageMaxPages     = kPagingStageChunkBytes >> kPageShift; // 4096 pages = 16 MiB
-constexpr uint32_t kBar0BounceBytes   = 4096u;
-constexpr uint64_t kKernelMinPtr      = 0xFFFFFF7F00000000ull;
-constexpr uint64_t kKernelMaxPtr      = 0xFFFFFFFFFFFFF000ull;
+using garnet_pmap_t  = void *;
+using PmapFindPhysFn = uint32_t (*)(garnet_pmap_t pmap, addr64_t va);
+
+constexpr uint32_t kResTableCap         = 2048u;
+constexpr uint32_t kVmTableCap          = 1024u;
+constexpr uint32_t kStageMaxPages       = kPagingStageChunkBytes >> kPageShift; // 4096 pages = 16 MiB
+constexpr uint32_t kBar0BounceBytes     = 4096u;
+constexpr uint64_t kKernelMinPtr        = 0xFFFFFF7F00000000ull;
+constexpr uint64_t kKernelMaxPtr        = 0xFFFFFFFFFFFFF000ull;
+constexpr size_t   kKernelHdrReadBytes  = 64u * 1024u;
+constexpr size_t   kSysKcHdrReadBytes   = 256u * 1024u;
+constexpr size_t   kSubHdrReadBytes     = 32u * 1024u;
+constexpr size_t   kSymScanChunkBytes   = 64u * 1024u;
+constexpr uint32_t kMaxGetLenCands      = 16u;
+constexpr uint32_t kMaxMemVtableSlots   = 128u;
+constexpr char     kKernelDiskPath[]    = "/System/Library/Kernels/kernel";
+constexpr char     kSysKcDiskPath[]     = "/System/Library/KernelCollections/SystemKernelExtensions.kc";
+constexpr char     kIOAccelBundleId[]   = "com.apple.iokit.IOAcceleratorFamily2";
 
 struct GarnetSharedVramBo {
     volatile uint32_t refcnt                 { 0u };
@@ -104,7 +132,7 @@ struct GarnetResEntry {
 };
 
 struct MetaCache {
-    volatile uint32_t  inited          { 0u };
+    volatile uint32_t  inited          { 0u }; // 0=uninited, 1=ready, 2=failed
     const OSMetaClass *sysMem          { nullptr };
     const OSMetaClass *vidMem          { nullptr };
     const OSMetaClass *memDesc         { nullptr };
@@ -112,16 +140,23 @@ struct MetaCache {
     const OSMetaClass *res2            { nullptr };
     const OSMetaClass *accel2          { nullptr };
     uint64_t           osMetaGetMetaFn { 0ull };
+    uint32_t           memGetLenSlot   { 0u };
+    uint64_t           sysMemGetLenFn  { 0ull };
+    uint64_t           vidMemGetLenFn  { 0ull };
     uint32_t           resSize         { 0u };
     uint32_t           vmSize          { 0u };
     uint32_t           smSize          { 0u };
     uint32_t           surfSize        { 0u };
 };
 
-// Global state: gResRegLock is strictly a leaf metadata lock; gIoAccelStageLock
-// serializes the 16 MiB GART paging window outside Ranks 0..4.
+// Global state: gMetaInitLock serializes one-shot KC/OSMetaClass initialization
+// strictly OUTSIDE gResRegLock; gResRegLock is strictly a leaf metadata lock;
+// gIoAccelStageLock serializes the 16 MiB GART paging window outside Ranks 0..4.
+IOLock            *gMetaInitLock      { nullptr };
 IOLock            *gResRegLock        { nullptr };
 IOLock            *gIoAccelStageLock  { nullptr };
+PmapFindPhysFn     gPmapFindPhysFn    { nullptr };
+garnet_pmap_t     *gKernelPmapPtr     { nullptr };
 volatile uint32_t  gBootLatch         { rdna4latch::kLatchUnset };
 volatile uint32_t  gFailLogged        { 0u };
 volatile uint32_t  gValidLogged       { 0u };
@@ -147,7 +182,11 @@ inline bool kptr_aligned_ptr(const void *p) {
 // Verify every 4 KiB page spanned by [addr, addr + len - 1] is currently mapped in
 // kernel_pmap before touching it; prevents #PF on sentinels (-1/-8) or guard pages.
 bool safe_kv_mapped(uint64_t addr, size_t len) {
-    if (!kernel_pmap || len == 0u || len > 0x1000u ||
+    const PmapFindPhysFn fn = __atomic_load_n(&gPmapFindPhysFn, __ATOMIC_ACQUIRE);
+    garnet_pmap_t *const pmapPtr = __atomic_load_n(&gKernelPmapPtr, __ATOMIC_ACQUIRE);
+    if (!fn || !pmapPtr) return false;
+    const garnet_pmap_t pmap = *pmapPtr;
+    if (!pmap || len == 0u || len > 0x1000u ||
         addr < kKernelMinPtr || addr >= kKernelMaxPtr ||
         addr > kKernelMaxPtr - static_cast<uint64_t>(len)) {
         return false;
@@ -155,7 +194,7 @@ bool safe_kv_mapped(uint64_t addr, size_t len) {
     const uint64_t firstPage = addr & ~0xFFFull;
     const uint64_t lastPage  = (addr + static_cast<uint64_t>(len) - 1ull) & ~0xFFFull;
     for (uint64_t pg = firstPage; ; pg += 0x1000ull) {
-        if (pmap_find_phys(kernel_pmap, static_cast<addr64_t>(pg)) == 0u) {
+        if (fn(pmap, static_cast<addr64_t>(pg)) == 0u) {
             return false;
         }
         if (pg == lastPage) break;
@@ -169,7 +208,26 @@ bool safe_kv_read(uint64_t addr, void *dst, size_t len) {
     return true;
 }
 
+// Read up to maxLen bytes of a code stub without crossing into an unmapped next page.
+size_t read_kv_stub(uint64_t addr, uint8_t *dst, size_t maxLen) {
+    if (!dst || maxLen == 0u || maxLen > 0x1000u ||
+        addr < kKernelMinPtr || addr >= kKernelMaxPtr) {
+        return 0u;
+    }
+    if (safe_kv_read(addr, dst, maxLen)) return maxLen;
+    const size_t pageRem = static_cast<size_t>(0x1000ull - (addr & 0xFFFull));
+    const size_t clipped = (pageRem < maxLen) ? pageRem : maxLen;
+    if (clipped > 0u && safe_kv_read(addr, dst, clipped)) return clipped;
+    return 0u;
+}
+
 void ensure_locks() {
+    if (!__atomic_load_n(&gMetaInitLock, __ATOMIC_ACQUIRE)) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, &gMetaInitLock)) {
+            IOLockFree(l);
+        }
+    }
     if (!__atomic_load_n(&gResRegLock, __ATOMIC_ACQUIRE)) {
         IOLock *l = IOLockAlloc();
         if (l && !OSCompareAndSwapPtr(nullptr, l, &gResRegLock)) {
@@ -212,6 +270,347 @@ bool boot_enabled() {
     return v == rdna4latch::kLatchOn;
 }
 
+bool can_probe() {
+    return ioaccel_res_can_probe(boot_enabled(), n1c_hung(), gProber.get_state());
+}
+
+void log_prober_transition(const GarnetOffsetProber &p) {
+    if (p.is_failed() && OSCompareAndSwap(0u, 1u, &gFailLogged)) {
+        IORES_LOG("offset prober FAIL-CLOSED: field=%s matches=%u (falling back to legacy SysMem shortcut)",
+                  probe_field_name(p.fail_field), p.fail_matches);
+    } else if (p.is_valid() && OSCompareAndSwap(0u, 1u, &gValidLogged)) {
+        IORES_LOG("offset prober VALID: res_sz=0x%x vm_sz=0x%x sm_sz=0x%x surf_sz=0x%x "
+                  "sysmem=+0x%x vidmem=+0x%x sm_md=+0x%x dc=+0x%x dc_surf=+0x%x vm_res=+0x%x "
+                  "getlen_slot=%u surf_w=+0x%x surf_h=+0x%x surf_bpr=+0x%x surf_id=+0x%x",
+                  p.off.res_size, p.off.vm_size, p.off.sm_size, p.off.surf_size,
+                  p.off.off_res_sysmem, p.off.off_res_vidmem, p.off.off_sm_md,
+                  p.off.off_res_dc, p.off.off_dc_surf, p.off.off_vm_res,
+                  gMeta.memGetLenSlot,
+                  p.off.off_surf_w, p.off.off_surf_h, p.off.off_surf_bpr, p.off.off_surf_id);
+    }
+}
+
+bool read_exact_vnode(vnode_t vp, vfs_context_t ctx, off_t offset, void *buf, size_t len) {
+    uint8_t *dst = static_cast<uint8_t *>(buf);
+    size_t done = 0u;
+    while (done < len) {
+        const size_t chunk = (len - done > 0x100000u) ? 0x100000u : (len - done);
+        int resid = 0;
+        const int err = vn_rdwr(UIO_READ, vp, reinterpret_cast<caddr_t>(dst + done),
+                                static_cast<int>(chunk), offset + static_cast<off_t>(done),
+                                UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid,
+                                vfs_context_proc(ctx));
+        if (err != 0) return false;
+        const size_t got = chunk - static_cast<size_t>(resid);
+        if (got == 0u) return false;
+        done += got;
+    }
+    return true;
+}
+
+// Dynamically resolve _pmap_find_phys and _kernel_pmap from /System/Library/Kernels/kernel
+// using dual __TEXT anchors (&current_proc, &vn_getpath) plus __DATA anchor (&kernel_task)
+// and a live self-check on &gMeta. Eliminates hard-linked com.apple.kpi.unsupported imports.
+bool resolve_pmap_symbols_locked() {
+    vfs_context_t ctx = vfs_context_current();
+    if (!ctx) return false;
+
+    vnode_t vp = nullptr;
+    if (vnode_open(kKernelDiskPath, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0 || !vp) {
+        IORES_LOG("pmap dynamic resolve: failed to open %s", kKernelDiskPath);
+        return false;
+    }
+
+    struct vnode_attr va {};
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    if (vnode_getattr(vp, &va, ctx) != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size) ||
+        va.va_data_size < 64ull || va.va_data_size > garnet_webkit::kMaxKernelFileBytes) {
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+    const uint64_t fileSize = va.va_data_size;
+    const size_t hdrLen = (fileSize < kKernelHdrReadBytes)
+                              ? static_cast<size_t>(fileSize)
+                              : kKernelHdrReadBytes;
+    auto *hdrBuf = static_cast<uint8_t *>(IOMalloc(hdrLen));
+    if (!hdrBuf) {
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+
+    garnet_webkit::SymtabLayout lay {};
+    const bool hdrOk = read_exact_vnode(vp, ctx, 0, hdrBuf, hdrLen) &&
+                       garnet_webkit::parse_macho64_symtab(hdrBuf, hdrLen, fileSize, lay);
+    IOFree(hdrBuf, hdrLen);
+    if (!hdrOk) {
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+
+    auto *strtab = static_cast<char *>(IOMalloc(lay.strsize));
+    auto *symBuf = static_cast<uint8_t *>(IOMalloc(kSymScanChunkBytes));
+    if (!strtab || !symBuf) {
+        if (strtab) IOFree(strtab, lay.strsize);
+        if (symBuf) IOFree(symBuf, kSymScanChunkBytes);
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+
+    uint64_t diskCurProc = 0ull, diskVnGetpath = 0ull, diskKTask = 0ull;
+    uint64_t diskPmapFn = 0ull, diskKPmap = 0ull;
+    bool ioOk = read_exact_vnode(vp, ctx, static_cast<off_t>(lay.stroff), strtab, lay.strsize);
+    const size_t totalSymBytes = static_cast<size_t>(lay.nsyms) * 16u;
+    size_t pos = 0u;
+    while (ioOk && pos < totalSymBytes) {
+        size_t chunk = totalSymBytes - pos;
+        if (chunk > kSymScanChunkBytes) chunk = kSymScanChunkBytes;
+        chunk &= ~static_cast<size_t>(15u);
+        if (chunk == 0u) break;
+        if (!read_exact_vnode(vp, ctx, static_cast<off_t>(lay.symoff + pos), symBuf, chunk)) {
+            ioOk = false;
+            break;
+        }
+        const size_t count = chunk / 16u;
+        for (size_t i = 0u; i < count; ++i) {
+            const uint8_t *e = symBuf + i * 16u;
+            const uint8_t nType = e[4];
+            if ((nType & 0xE0u) != 0u || (nType & 0x0Eu) != 0x0Eu) continue;
+            const uint32_t strx = garnet_webkit::read_le32(e);
+            if (strx == 0u || strx >= lay.strsize) continue;
+            const uint64_t val = garnet_webkit::read_le64(e + 8u);
+            if (val == 0ull) continue;
+            if (!diskCurProc && garnet_webkit::cstr_equals_bounded(strtab, lay.strsize, strx, "_current_proc")) {
+                diskCurProc = val;
+            } else if (!diskVnGetpath && garnet_webkit::cstr_equals_bounded(strtab, lay.strsize, strx, "_vn_getpath")) {
+                diskVnGetpath = val;
+            } else if (!diskKTask && garnet_webkit::cstr_equals_bounded(strtab, lay.strsize, strx, "_kernel_task")) {
+                diskKTask = val;
+            } else if (!diskPmapFn && garnet_webkit::cstr_equals_bounded(strtab, lay.strsize, strx, "_pmap_find_phys")) {
+                diskPmapFn = val;
+            } else if (!diskKPmap && garnet_webkit::cstr_equals_bounded(strtab, lay.strsize, strx, "_kernel_pmap")) {
+                diskKPmap = val;
+            }
+        }
+        pos += chunk;
+        if (diskCurProc && diskVnGetpath && diskKTask && diskPmapFn && diskKPmap) break;
+    }
+
+    IOFree(symBuf, kSymScanChunkBytes);
+    IOFree(strtab, lay.strsize);
+    vnode_close(vp, FREAD, ctx);
+
+    if (!ioOk || !diskCurProc || !diskVnGetpath || !diskKTask || !diskPmapFn || !diskKPmap) {
+        IORES_LOG("pmap dynamic resolve: missing kernel symbols");
+        return false;
+    }
+
+    const uint64_t liveCurProc   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&current_proc));
+    const uint64_t liveVnGetpath = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&vn_getpath));
+    const uint64_t liveKTask     = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&kernel_task));
+    const uint64_t textSlide1    = liveCurProc - diskCurProc;
+    const uint64_t textSlide2    = liveVnGetpath - diskVnGetpath;
+    const uint64_t dataSlide     = liveKTask - diskKTask;
+    if (textSlide1 != textSlide2 || (textSlide1 & 0xFFFull) != 0ull || (dataSlide & 0xFFFull) != 0ull) {
+        IORES_LOG("pmap dynamic resolve: KASLR slide mismatch");
+        return false;
+    }
+
+    const uint64_t livePmapFnAddr = diskPmapFn + textSlide1;
+    const uint64_t liveKPmapAddr  = diskKPmap + dataSlide;
+    if (!kptr_ok_u64(livePmapFnAddr) || !kptr_aligned(liveKPmapAddr)) {
+        return false;
+    }
+
+    auto *const pmapPtr = reinterpret_cast<garnet_pmap_t *>(static_cast<uintptr_t>(liveKPmapAddr));
+    const PmapFindPhysFn fn = reinterpret_cast<PmapFindPhysFn>(static_cast<uintptr_t>(livePmapFnAddr));
+    const garnet_pmap_t pmapVal = *pmapPtr;
+    if (!kptr_aligned_ptr(pmapVal) ||
+        fn(pmapVal, static_cast<addr64_t>(reinterpret_cast<uintptr_t>(&gMeta))) == 0u) {
+        IORES_LOG("pmap dynamic resolve: live self-check failed");
+        return false;
+    }
+
+    __atomic_store_n(&gKernelPmapPtr, pmapPtr, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPmapFindPhysFn, fn, __ATOMIC_RELEASE);
+    return true;
+}
+
+// Dynamically resolve __ZNK13IOAccelMemory9getLengthEv from SystemKernelExtensions.kc
+// and verify the unique matching vtable slot across both IOAccelSysMemory and
+// IOAccelVidMemory live vtables (eliminates blind hardcoded vt[36] indirect calls).
+bool resolve_ioaccel_get_length_locked() {
+    if (!gMeta.accel2 || !gMeta.res2) return false;
+    vfs_context_t ctx = vfs_context_current();
+    if (!ctx) return false;
+
+    vnode_t vp = nullptr;
+    if (vnode_open(kSysKcDiskPath, FREAD | O_NOFOLLOW, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx) != 0 || !vp) {
+        IORES_LOG("getLength resolve: failed to open %s", kSysKcDiskPath);
+        return false;
+    }
+
+    struct vnode_attr va {};
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    if (vnode_getattr(vp, &va, ctx) != 0 || !VATTR_IS_SUPPORTED(&va, va_data_size) ||
+        va.va_data_size < 64ull || va.va_data_size > kMaxSysKcFileBytes) {
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+    const uint64_t fileSize = va.va_data_size;
+    const size_t kcHdrLen = (fileSize < kSysKcHdrReadBytes)
+                                ? static_cast<size_t>(fileSize)
+                                : kSysKcHdrReadBytes;
+    auto *kcHdr = static_cast<uint8_t *>(IOMalloc(kcHdrLen));
+    if (!kcHdr) {
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+
+    SysKcSubimageInfo sub {};
+    const bool bundleOk = read_exact_vnode(vp, ctx, 0, kcHdr, kcHdrLen) &&
+                          find_fileset_bundle(kcHdr, kcHdrLen, fileSize, kIOAccelBundleId,
+                                              &sub.vmaddr, &sub.fileoff);
+    IOFree(kcHdr, kcHdrLen);
+    if (!bundleOk) {
+        vnode_close(vp, FREAD, ctx);
+        IORES_LOG("getLength resolve: bundle %s not found in SysKC", kIOAccelBundleId);
+        return false;
+    }
+
+    const uint64_t remBytes = fileSize - sub.fileoff;
+    const size_t subHdrLen = (remBytes < kSubHdrReadBytes)
+                                 ? static_cast<size_t>(remBytes)
+                                 : kSubHdrReadBytes;
+    auto *subHdr = static_cast<uint8_t *>(IOMalloc(subHdrLen));
+    if (!subHdr) {
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+    const bool subOk = read_exact_vnode(vp, ctx, static_cast<off_t>(sub.fileoff), subHdr, subHdrLen) &&
+                       parse_fileset_subimage_symtab(subHdr, subHdrLen, fileSize, sub);
+    IOFree(subHdr, subHdrLen);
+    if (!subOk) {
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+
+    auto *strtab = static_cast<char *>(IOMalloc(sub.strsize));
+    auto *symBuf = static_cast<uint8_t *>(IOMalloc(kSymScanChunkBytes));
+    if (!strtab || !symBuf) {
+        if (strtab) IOFree(strtab, sub.strsize);
+        if (symBuf) IOFree(symBuf, kSymScanChunkBytes);
+        vnode_close(vp, FREAD, ctx);
+        return false;
+    }
+
+    uint64_t diskAccelMeta = 0ull, diskResMeta = 0ull;
+    uint64_t diskSmVt = 0ull, diskVmVt = 0ull;
+    uint64_t diskGetLens[kMaxGetLenCands] {};
+    uint32_t getLenCount = 0u;
+    bool ioOk = read_exact_vnode(vp, ctx, static_cast<off_t>(sub.stroff), strtab, sub.strsize);
+    const size_t totalSymBytes = static_cast<size_t>(sub.nsyms) * 16u;
+    size_t pos = 0u;
+    while (ioOk && pos < totalSymBytes) {
+        size_t chunk = totalSymBytes - pos;
+        if (chunk > kSymScanChunkBytes) chunk = kSymScanChunkBytes;
+        chunk &= ~static_cast<size_t>(15u);
+        if (chunk == 0u) break;
+        if (!read_exact_vnode(vp, ctx, static_cast<off_t>(sub.symoff + pos), symBuf, chunk)) {
+            ioOk = false;
+            break;
+        }
+        const size_t count = chunk / 16u;
+        for (size_t i = 0u; i < count; ++i) {
+            const uint8_t *e = symBuf + i * 16u;
+            const uint8_t nType = e[4];
+            if ((nType & 0xE0u) != 0u || (nType & 0x0Eu) != 0x0Eu) continue;
+            const uint32_t strx = garnet_webkit::read_le32(e);
+            if (strx == 0u || strx >= sub.strsize) continue;
+            const uint64_t val = garnet_webkit::read_le64(e + 8u);
+            if (val == 0ull) continue;
+            if (!diskAccelMeta && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN22IOGraphicsAccelerator210gMetaClassE")) {
+                diskAccelMeta = val;
+            } else if (!diskResMeta && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZN16IOAccelResource210gMetaClassE")) {
+                diskResMeta = val;
+            } else if (!diskSmVt && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZTV16IOAccelSysMemory")) {
+                diskSmVt = val;
+            } else if (!diskVmVt && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZTV16IOAccelVidMemory")) {
+                diskVmVt = val;
+            } else if (garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK13IOAccelMemory9getLengthEv")) {
+                bool dup = false;
+                for (uint32_t j = 0u; j < getLenCount; ++j) {
+                    if (diskGetLens[j] == val) { dup = true; break; }
+                }
+                if (!dup && getLenCount < kMaxGetLenCands) {
+                    diskGetLens[getLenCount++] = val;
+                }
+            }
+        }
+        pos += chunk;
+    }
+
+    IOFree(symBuf, kSymScanChunkBytes);
+    IOFree(strtab, sub.strsize);
+    vnode_close(vp, FREAD, ctx);
+
+    if (!ioOk || !diskAccelMeta || !diskResMeta || !diskSmVt || !diskVmVt || getLenCount == 0u) {
+        IORES_LOG("getLength resolve: missing IOAcceleratorFamily2 symbols (cands=%u)", getLenCount);
+        return false;
+    }
+
+    const uint64_t liveAccelMeta = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gMeta.accel2));
+    const uint64_t liveResMeta   = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gMeta.res2));
+    const uint64_t slide1        = liveAccelMeta - diskAccelMeta;
+    const uint64_t slide2        = liveResMeta - diskResMeta;
+    if (slide1 != slide2 || (slide1 & 0xFFFull) != 0ull) {
+        IORES_LOG("getLength resolve: IOAcceleratorFamily2 slide mismatch");
+        return false;
+    }
+
+    const uint64_t textLo = sub.textVm + slide1;
+    const uint64_t textHi = textLo + sub.textSize;
+    uint64_t liveCands[kMaxGetLenCands] {};
+    uint32_t liveCount = 0u;
+    for (uint32_t i = 0u; i < getLenCount; ++i) {
+        const uint64_t fn = diskGetLens[i] + slide1;
+        if (fn >= textLo && fn < textHi && kptr_ok_u64(fn) && safe_kv_mapped(fn, 8u)) {
+            liveCands[liveCount++] = fn;
+        }
+    }
+    if (liveCount == 0u) return false;
+
+    struct KvReader {
+        bool rd64(uint64_t a, uint64_t *o) const { return o && safe_kv_read(a, o, sizeof(*o)); }
+        bool is_kptr(uint64_t p) const { return kptr_aligned(p) && safe_kv_mapped(p, 8u); }
+    } kvRd {};
+
+    const uint64_t smVtSlot0 = diskSmVt + slide1 + 16ull;
+    const uint64_t vmVtSlot0 = diskVmVt + slide1 + 16ull;
+    uint32_t smSlot = 0u, vmSlot = 0u;
+    uint64_t smFn = 0ull, vmFn = 0ull;
+    const uint32_t smMatches = find_unique_vtable_slot(
+        kvRd, smVtSlot0, kMaxMemVtableSlots, liveCands, liveCount, &smSlot, &smFn);
+    const uint32_t vmMatches = find_unique_vtable_slot(
+        kvRd, vmVtSlot0, kMaxMemVtableSlots, liveCands, liveCount, &vmSlot, &vmFn);
+    if (smMatches != 1u || vmMatches != 1u || smSlot == 0u || smSlot != vmSlot) {
+        IORES_LOG("getLength resolve: vtable verification failed (sm=%u@%u vm=%u@%u)",
+                  smMatches, smSlot, vmMatches, vmSlot);
+        return false;
+    }
+
+    gMeta.memGetLenSlot  = smSlot;
+    gMeta.sysMemGetLenFn = smFn;
+    gMeta.vidMemGetLenFn = vmFn;
+    return true;
+}
+
 const OSMetaClass *lookup_meta(const char *name) {
     const OSSymbol *sym = OSSymbol::withCStringNoCopy(name);
     if (!sym) return nullptr;
@@ -220,39 +619,84 @@ const OSMetaClass *lookup_meta(const char *name) {
     return mc;
 }
 
+// One-shot serialized initialization under gMetaInitLock (strictly OUTSIDE gResRegLock).
+// Fails gProber closed cleanly if dynamic pmap or IOAccelMemory::getLength verification fails.
 bool ensure_meta_cache() {
-    if (__atomic_load_n(&gMeta.inited, __ATOMIC_ACQUIRE) != 0u) {
+    const uint32_t st = __atomic_load_n(&gMeta.inited, __ATOMIC_ACQUIRE);
+    if (st == 1u) {
         return gMeta.sysMem && gMeta.vidMem && gMeta.memDesc &&
-               gMeta.ioSurface && gMeta.res2 && gMeta.accel2;
+               gMeta.ioSurface && gMeta.res2 && gMeta.accel2 &&
+               gMeta.memGetLenSlot != 0u;
     }
-    const OSMetaClass *sm   = lookup_meta("IOAccelSysMemory");
-    const OSMetaClass *vm   = lookup_meta("IOAccelVidMemory");
-    const OSMetaClass *md   = lookup_meta("IOMemoryDescriptor");
-    const OSMetaClass *surf = lookup_meta("IOSurface");
-    const OSMetaClass *r2   = lookup_meta("IOAccelResource2");
-    const OSMetaClass *acc  = lookup_meta("IOGraphicsAccelerator2");
-    if (!sm || !vm || !md || !surf || !r2 || !acc) {
-        return false;
+    if (st == 2u) return false;
+
+    ensure_locks();
+    if (!gMetaInitLock) return false;
+
+    ProbeField failField = ProbeField::kNone;
+    bool ok = false;
+    {
+        ScopedLock mlk(gMetaInitLock);
+        const uint32_t recheck = __atomic_load_n(&gMeta.inited, __ATOMIC_ACQUIRE);
+        if (recheck == 1u) {
+            return gMeta.sysMem && gMeta.vidMem && gMeta.memDesc &&
+                   gMeta.ioSurface && gMeta.res2 && gMeta.accel2 &&
+                   gMeta.memGetLenSlot != 0u;
+        }
+        if (recheck == 2u) return false;
+
+        if (!resolve_pmap_symbols_locked()) {
+            failField = ProbeField::kClassSize;
+            __atomic_store_n(&gMeta.inited, 2u, __ATOMIC_RELEASE);
+        } else {
+            const OSMetaClass *sm   = lookup_meta("IOAccelSysMemory");
+            const OSMetaClass *vm   = lookup_meta("IOAccelVidMemory");
+            const OSMetaClass *md   = lookup_meta("IOMemoryDescriptor");
+            const OSMetaClass *surf = lookup_meta("IOSurface");
+            const OSMetaClass *r2   = lookup_meta("IOAccelResource2");
+            const OSMetaClass *acc  = lookup_meta("IOGraphicsAccelerator2");
+            if (!sm || !vm || !md || !surf || !r2 || !acc) {
+                return false; // Transient early boot before IOAcceleratorFamily2 registers.
+            }
+            gMeta.sysMem    = sm;
+            gMeta.vidMem    = vm;
+            gMeta.memDesc   = md;
+            gMeta.ioSurface = surf;
+            gMeta.res2      = r2;
+            gMeta.accel2    = acc;
+            uint64_t metaVt = 0ull, metaGetFn = 0ull;
+            if (safe_kv_read(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r2)), &metaVt, sizeof(metaVt)) &&
+                kptr_aligned(metaVt) &&
+                safe_kv_read(metaVt + 7ull * 8ull, &metaGetFn, sizeof(metaGetFn)) &&
+                kptr_ok_u64(metaGetFn)) {
+                gMeta.osMetaGetMetaFn = metaGetFn;
+            }
+            gMeta.resSize   = r2->getClassSize();
+            gMeta.vmSize    = vm->getClassSize();
+            gMeta.smSize    = sm->getClassSize();
+            gMeta.surfSize  = surf->getClassSize();
+
+            if (!resolve_ioaccel_get_length_locked()) {
+                failField = ProbeField::kGetLength;
+                __atomic_store_n(&gMeta.inited, 2u, __ATOMIC_RELEASE);
+            } else {
+                __atomic_store_n(&gMeta.inited, 1u, __ATOMIC_RELEASE);
+                ok = true;
+            }
+        }
     }
-    gMeta.sysMem    = sm;
-    gMeta.vidMem    = vm;
-    gMeta.memDesc   = md;
-    gMeta.ioSurface = surf;
-    gMeta.res2      = r2;
-    gMeta.accel2    = acc;
-    uint64_t metaVt = 0ull, metaGetFn = 0ull;
-    if (safe_kv_read(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r2)), &metaVt, sizeof(metaVt)) &&
-        kptr_aligned(metaVt) &&
-        safe_kv_read(metaVt + 7ull * 8ull, &metaGetFn, sizeof(metaGetFn)) &&
-        kptr_ok_u64(metaGetFn)) {
-        gMeta.osMetaGetMetaFn = metaGetFn;
+
+    if (!ok && failField != ProbeField::kNone) {
+        if (gResRegLock) {
+            ScopedLock lk(gResRegLock);
+            (void)gProber.fail(failField, 0u);
+            log_prober_transition(gProber);
+        } else {
+            (void)gProber.fail(failField, 0u);
+            log_prober_transition(gProber);
+        }
     }
-    gMeta.resSize   = r2->getClassSize();
-    gMeta.vmSize    = vm->getClassSize();
-    gMeta.smSize    = sm->getClassSize();
-    gMeta.surfSize  = surf->getClassSize();
-    __atomic_store_n(&gMeta.inited, 1u, __ATOMIC_RELEASE);
-    return true;
+    return ok;
 }
 
 // Every OSMetaClass subclass in XNU, SysKC, AuxKC, and BootKC (including
@@ -274,10 +718,11 @@ bool is_known_metaclass_ptr(uint64_t mcAddr) {
 }
 
 // Fault-free, zero-indirect-call OSMetaClass type check:
-// 1. Validate every accessed page via pmap_find_phys(kernel_pmap, page).
+// 1. Validate every accessed page via dynamically resolved pmap_find_phys(*kernel_pmap, page).
 // 2. Verify Itanium C++ vtable header (offset_to_top==0, rtti==0).
-// 3. Statically decode getMetaClass() x86-64 stub at vt[7] (leaq/movq disp(%rip),%rax)
-//    without ever executing an indirect call through an unvalidated pointer.
+// 3. Statically decode getMetaClass() x86-64 stub at vt[7] (tolerating optional CET endbr64,
+//    1-hop E9 tail-call thunks, and near-page-boundary 8B frameless stubs) without ever
+//    executing an indirect call through an unvalidated pointer.
 // 4. Verify decoded OSMetaClass* vtable matches Apple/Garnet OSMetaClass before walking
 //    the non-virtual OSMetaClass::getSuperClass() chain.
 bool safe_is_meta(uint64_t addr, const OSMetaClass *targetMeta) {
@@ -297,14 +742,26 @@ bool safe_is_meta(uint64_t addr, const OSMetaClass *targetMeta) {
         return false;
     }
 
-    uint8_t stub[16] {};
-    if (!safe_kv_read(getMetaFn, stub, sizeof(stub))) return false;
-
+    uint64_t fnAddr = getMetaFn;
     uint64_t symAddr = 0ull;
     bool isIndirect = false;
-    if (!decode_x86_get_metaclass_stub(getMetaFn, stub, &symAddr, &isIndirect)) {
+    bool decoded = false;
+    for (uint32_t hop = 0u; hop < 2u; ++hop) {
+        uint8_t stub[20] {};
+        const size_t got = read_kv_stub(fnAddr, stub, sizeof(stub));
+        if (got < 5u) return false;
+        uint64_t tailTarget = 0ull;
+        if (decode_x86_get_metaclass_stub(fnAddr, stub, got, &symAddr, &isIndirect, &tailTarget)) {
+            decoded = true;
+            break;
+        }
+        if (hop == 0u && tailTarget != 0ull && kptr_ok_u64(tailTarget)) {
+            fnAddr = tailTarget;
+            continue;
+        }
         return false;
     }
+    if (!decoded) return false;
 
     uint64_t mcAddr = symAddr;
     if (isIndirect) {
@@ -345,33 +802,22 @@ struct KernelMetaReader {
     bool is_accel(uint64_t p) const     { return safe_is_meta(p, gMeta.accel2); }
 };
 
-// Tier 1 virtual getter: IOAccelMemory::getLength() at verified vtable slot 36.
+// Tier 1 virtual getter: IOAccelMemory::getLength() at dynamically verified vtable slot.
 uint64_t ioaccel_mem_get_length(void *memObj) {
-    if (!kptr_aligned_ptr(memObj)) return 0ull;
+    if (!kptr_aligned_ptr(memObj) || gMeta.memGetLenSlot == 0u) return 0ull;
     const uint64_t objAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(memObj));
     uint64_t vtAddr = 0ull;
     uint64_t fnAddr = 0ull;
     if (!safe_kv_read(objAddr, &vtAddr, sizeof(vtAddr)) || !kptr_aligned(vtAddr)) return 0ull;
-    if (!safe_kv_read(vtAddr + 36ull * 8ull, &fnAddr, sizeof(fnAddr)) || !kptr_ok_u64(fnAddr)) {
+    const uint64_t slotAddr = vtAddr + static_cast<uint64_t>(gMeta.memGetLenSlot) * 8ull;
+    if (!safe_kv_read(slotAddr, &fnAddr, sizeof(fnAddr)) || !kptr_ok_u64(fnAddr)) {
+        return 0ull;
+    }
+    if (fnAddr != gMeta.sysMemGetLenFn && fnAddr != gMeta.vidMemGetLenFn) {
         return 0ull;
     }
     using GetLenFn = uint64_t (*)(const void *);
     return reinterpret_cast<GetLenFn>(static_cast<uintptr_t>(fnAddr))(memObj);
-}
-
-void log_prober_transition(const GarnetOffsetProber &p) {
-    if (p.is_failed() && OSCompareAndSwap(0u, 1u, &gFailLogged)) {
-        IORES_LOG("offset prober FAIL-CLOSED: field=%s matches=%u (falling back to legacy SysMem shortcut)",
-                  probe_field_name(p.fail_field), p.fail_matches);
-    } else if (p.is_valid() && OSCompareAndSwap(0u, 1u, &gValidLogged)) {
-        IORES_LOG("offset prober VALID: res_sz=0x%x vm_sz=0x%x sm_sz=0x%x surf_sz=0x%x "
-                  "sysmem=+0x%x vidmem=+0x%x sm_md=+0x%x dc=+0x%x dc_surf=+0x%x vm_res=+0x%x "
-                  "surf_w=+0x%x surf_h=+0x%x surf_bpr=+0x%x surf_id=+0x%x",
-                  p.off.res_size, p.off.vm_size, p.off.sm_size, p.off.surf_size,
-                  p.off.off_res_sysmem, p.off.off_res_vidmem, p.off.off_sm_md,
-                  p.off.off_res_dc, p.off.off_dc_surf, p.off.off_vm_res,
-                  p.off.off_surf_w, p.off.off_surf_h, p.off.off_surf_bpr, p.off.off_surf_id);
-    }
 }
 
 inline void retain_bo(GarnetSharedVramBo *bo) {
@@ -446,6 +892,8 @@ IOReturn ensure_paging_stage_locked(BringupContext &ctx, uint64_t *outStageMc) {
     return kIOReturnSuccess;
 }
 
+void unmap_gart_slice(BringupContext &ctx, uint64_t stageMc, uint32_t nPages);
+
 IOReturn map_md_slice_to_gart(BringupContext &ctx, IOMemoryDescriptor *md,
                               uint64_t mdByteOff, uint64_t byteLen,
                               uint64_t stageMc, uint64_t *pageScratch,
@@ -502,13 +950,22 @@ IOReturn map_md_slice_to_gart(BringupContext &ctx, IOMemoryDescriptor *md,
         WBAR0_64_WC(*ctx.dev, pteByteOff + static_cast<uint64_t>(i) * 8ull, pte);
     }
 
-    ScopedGfxOffGuard gfxGuard(*ctx.dev);
-    if (!gfxGuard.ok()) return gfxGuard.status();
-    ScopedLock tlb(gTlbLock);
-    storeFence();
-    (void)gmc_hdp_flush(*ctx.dev);
-    const IOReturn fl = gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
-    if (fl != kIOReturnSuccess) return fl;
+    IOReturn fl = kIOReturnSuccess;
+    {
+        ScopedGfxOffGuard gfxGuard(*ctx.dev);
+        if (!gfxGuard.ok()) {
+            fl = gfxGuard.status();
+        } else {
+            ScopedLock tlb(gTlbLock);
+            storeFence();
+            (void)gmc_hdp_flush(*ctx.dev);
+            fl = gmc_flush_gpu_tlb_awake(*ctx.dev, ctx.gmc, ctx.gmc.gfxhub, 0u, 0u);
+        }
+    }
+    if (fl != kIOReturnSuccess) {
+        unmap_gart_slice(ctx, stageMc, nPages);
+        return fl;
+    }
 
     *outMappedPages = nPages;
     *outFirstPageOff = pageOff;
@@ -844,7 +1301,7 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
     if (!args || !ret || nargs != 2u || !kptr_aligned_ptr(resSelf)) return 0;
     if (!kptr_aligned(args[0]) || !kptr_aligned(args[1]) || args[0] == args[1]) return 0;
     if (!safe_kv_mapped(args[0], 8u) || !safe_kv_mapped(args[1], 8u)) return 0;
-    if (!is_enabled() || !ensure_meta_cache()) return 0;
+    if (!can_probe() || !ensure_meta_cache()) return 0;
 
     ensure_locks();
     if (!gResRegLock) return 0;
@@ -857,19 +1314,26 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
 
     {
         ScopedLock lk(gResRegLock);
+        // Slot 62 (calculateIOSurfaceDeviceCacheVRAMBytes) runs exclusively on confirmed
+        // IOSurface resources, so 0-match sysmem/deviceCache probes fail closed immediately.
         (void)gProber.probe_resource(rd, resAddr, gMeta.resSize, gMeta.smSize, gMeta.vmSize,
-                                     /*expectVidMem=*/false, /*expectDc=*/false);
+                                     /*expectVidMem=*/false, /*expectDc=*/true, /*expectSysMem=*/true);
         log_prober_transition(gProber);
-        if (gProber.is_failed()) return 0;
+        if (!is_enabled()) return 0; // Passive probe only until kValid.
         extract_res_ptrs_locked(resSelf, &smPtr, &mdPtr, &vmPtr, &surfPtr);
         if (!smPtr || !surfPtr) {
-            // Non-IOSurface resource (e.g. DisplayPipe minimal resource): let legacy handler run.
+            // Non-IOSurface resource: let legacy handler run.
             return 0;
         }
         hasVerifiedGeom = read_surf_geom_locked(surfPtr, &w, &h, &surfBpr);
+        if (GarnetResEntry *e = alloc_or_find_res_locked(resSelf)) {
+            e->sysmem_ptr = smPtr;
+            e->md_ptr     = mdPtr;
+            e->surf_ptr   = surfPtr;
+        }
     }
 
-    // Tier 1 virtual getter: IOAccelMemory::getLength() (slot 36) outside gResRegLock.
+    // Tier 1 virtual getter: dynamically verified IOAccelMemory::getLength() outside gResRegLock.
     const uint64_t smLen = ioaccel_mem_get_length(smPtr);
     if (smLen == 0ull || smLen > kMaxIoAccelBoBytes) return 0;
 
@@ -881,40 +1345,17 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
         allocSize = lay.allocSize;
         vramPitch = lay.vramPitch;
     } else {
-        // Bootstrap before 2nd distinct surface completes IOSurface geometry cross-check:
-        // evaluate validated self-consistent macOS 26.x fields first so allocSize covers
-        // align_up_256(bpr) * height even when args[1] has an unaligned bpr, falling back
-        // to args[1] only when those fields aren't self-consistent.
-        bool bootstrapped = false;
-        if (gMeta.surfSize >= rdna4disp::kSurfBpr + 8u) {
-            const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surfPtr));
-            uint32_t bw = 0u, bh = 0u, bb = 0u;
-            if (rd.rd32(sa + rdna4disp::kSurfW, &bw) &&
-                rd.rd32(sa + rdna4disp::kSurfH, &bh) &&
-                rd.rd32(sa + rdna4disp::kSurfBpr, &bb) &&
-                bw > 0u && bw <= kMaxSurfaceDim &&
-                bh > 0u && bh <= kMaxSurfaceDim &&
-                bb >= bw &&
-                static_cast<uint64_t>(bb) * static_cast<uint64_t>(bh) <= smLen) {
-                const LinearLayout lay = compute_linear_layout(bw, bh, bb, 0u, smLen);
-                if (!lay.ok) return 0;
-                allocSize = lay.allocSize;
-                vramPitch = lay.vramPitch;
-                w = bw;
-                h = bh;
-                surfBpr = bb;
-                bootstrapped = true;
-            }
-        }
-        if (!bootstrapped) {
-            uint64_t inBpr = 0ull;
-            memcpy(&inBpr, reinterpret_cast<const void *>(static_cast<uintptr_t>(args[1])), sizeof(inBpr));
-            if (inBpr != 0ull && inBpr <= 0x10000000ull) {
-                vramPitch = align_up_256(static_cast<uint32_t>(inBpr));
-                allocSize = align_up_page(smLen);
-            } else {
-                return 0;
-            }
+        // Before 2-surface IOSurface geometry cross-verification completes via handle_import,
+        // never read hardcoded IOSurface offsets here: honor non-zero args[1] pitch if passed,
+        // otherwise return 0 so rdna4disp_res62 (with allowShortcut=false) computes sizes
+        // while gResTable already retains surf_ptr for handle_vidmem_alloc.
+        uint64_t inBpr = 0ull;
+        if (safe_kv_read(args[1], &inBpr, sizeof(inBpr)) &&
+            inBpr != 0ull && inBpr <= 0x10000000ull) {
+            vramPitch = align_up_256(static_cast<uint32_t>(inBpr));
+            allocSize = align_up_page(smLen);
+        } else {
+            return 0;
         }
     }
 
@@ -942,7 +1383,7 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
 
 int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
     if (!ret || !kptr_aligned_ptr(vmSelf)) return 0;
-    if (!is_enabled() || !gCtx || !gCtx->dev || !gCtx->gmc.inited) return 0;
+    if (!can_probe() || !gCtx || !gCtx->dev || !gCtx->gmc.inited) return 0;
 
     ensure_locks();
     if (!gResRegLock) return 0;
@@ -959,9 +1400,9 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
     }
 
     // Probe off_vm_res (unique IOAccelResource2* in GarnetVidMemory) and restrict
-    // VRAM takeover strictly to IOSurface-backed resources BEFORE checking length so
-    // DisplayPipe's non-IOSurface 0x40 dummy resource falls through cleanly (return 0)
-    // to garnetmetal::vhook_handle -> *ret = 1ull.
+    // VRAM takeover strictly to IOSurface-backed resources AFTER gProber reaches kValid
+    // so DisplayPipe's non-IOSurface 0x40 resource and initial probe resources fall
+    // through cleanly (return 0) to garnetmetal::vhook_handle -> *ret = 1ull.
     void *resSelf = nullptr;
     bool isIosurfaceRes = false;
     if (ensure_meta_cache()) {
@@ -979,26 +1420,29 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
         log_prober_transition(gProber);
         if (gProber.is_failed()) return 0;
         if (resSelf) {
-            if (GarnetResEntry *re = find_res_locked(resSelf)) {
-                if (re->surf_ptr != nullptr) isIosurfaceRes = true;
-            }
-            if (!isIosurfaceRes) {
+            if (!gProber.off.has_res_vidmem || !gProber.is_valid()) {
                 const uint64_t rAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(resSelf));
                 (void)gProber.probe_resource(rd, rAddr, gMeta.resSize, gMeta.smSize, gMeta.vmSize,
                                              /*expectVidMem=*/false, /*expectDc=*/false);
                 log_prober_transition(gProber);
                 if (gProber.is_failed()) return 0;
+            }
+            if (!is_enabled()) return 0; // Passive probe only until kValid.
+            if (GarnetResEntry *re = find_res_locked(resSelf)) {
+                if (re->surf_ptr != nullptr) isIosurfaceRes = true;
+            }
+            if (!isIosurfaceRes) {
                 void *surfPtr = nullptr;
                 extract_res_ptrs_locked(resSelf, nullptr, nullptr, nullptr, &surfPtr);
                 isIosurfaceRes = (surfPtr != nullptr);
             }
         }
     }
-    if (!isIosurfaceRes) {
+    if (!is_enabled() || !isIosurfaceRes) {
         return 0;
     }
 
-    // Tier 1 virtual getter: IOAccelMemory::getLength() (slot 36).
+    // Tier 1 virtual getter: dynamically verified IOAccelMemory::getLength().
     const uint64_t reqLen = ioaccel_mem_get_length(vmSelf);
     const uint64_t allocBytes = align_up_page(reqLen);
     if (allocBytes == 0ull || allocBytes > kMaxIoAccelBoBytes) {
@@ -1100,8 +1544,7 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
 
     if (!stored) {
         release_bo_internal(bo, false);
-        *ret = 0ull;
-        return 1;
+        return 0;
     }
 
     *ret = 1ull;
@@ -1166,7 +1609,7 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
     (void)args;
     (void)nargs;
     if (ret) *ret = 0ull;
-    if (!is_enabled() || !kptr_aligned_ptr(resSelf) || !ensure_meta_cache()) return 0;
+    if (!can_probe() || !kptr_aligned_ptr(resSelf) || !ensure_meta_cache()) return 0;
 
     ensure_locks();
     if (!gResRegLock) return 0;
@@ -1181,7 +1624,7 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
         (void)gProber.probe_resource(rd, resAddr, gMeta.resSize, gMeta.smSize, gMeta.vmSize,
                                      /*expectVidMem=*/false, /*expectDc=*/false);
         log_prober_transition(gProber);
-        if (gProber.is_failed()) return 0;
+        if (!is_enabled()) return 0; // Passive probe only until kValid.
 
         void *smPtr = nullptr, *mdPtr = nullptr, *vmPtr = nullptr, *surfPtr = nullptr;
         extract_res_ptrs_locked(resSelf, &smPtr, &mdPtr, &vmPtr, &surfPtr);
@@ -1275,7 +1718,8 @@ int handle_res_prepare_complete(void *resSelf, bool isPrepare, uint64_t *ret) {
 int handle_res_pageon(void *resSelf, const uint64_t *args, uint32_t nargs, uint64_t *ret) {
     (void)args;
     (void)nargs;
-    if (!ret || !resSelf || !gResRegLock || !is_enabled()) return 0;
+    // Always service resources already tracked in gResTable even if gProber fails mid-boot.
+    if (!ret || !resSelf || !gResRegLock) return 0;
 
     PagingSnap sn {};
     {
@@ -1311,7 +1755,8 @@ int handle_res_pageon(void *resSelf, const uint64_t *args, uint32_t nargs, uint6
 }
 
 int handle_res_pageoff(void *resSelf, const uint64_t *args, uint32_t nargs, uint64_t *ret) {
-    if (!ret || !resSelf || !gResRegLock || !is_enabled()) return 0;
+    // Always service resources already tracked in gResTable even if gProber fails mid-boot.
+    if (!ret || !resSelf || !gResRegLock) return 0;
 
     bool *outAsyncPending = nullptr;
     if (args && nargs >= 3u && safe_kv_mapped(args[2], 1u)) {
@@ -1421,8 +1866,11 @@ GarnetResEntry *find_owned_res_locked(task_t callerTask, uint32_t iosurfId, uint
 } // namespace
 
 bool is_enabled() {
-    if (!boot_enabled() || n1c_hung()) return false;
-    return gProber.is_usable();
+    return ioaccel_res_active(boot_enabled(), n1c_hung(), gProber.get_state());
+}
+
+bool is_cap_advertised() {
+    return ioaccel_res_cap_advertised(boot_enabled(), n1c_hung(), gProber.get_state());
 }
 
 bool is_prober_valid() {
@@ -1468,11 +1916,12 @@ void shutdown() {
 }
 
 int handle_mm_hook(uint32_t op, void *obj) {
-    if (!is_enabled()) return static_cast<int>(kIOReturnUnsupported);
     if (!kptr_aligned_ptr(obj) || op > GARNET_MM_FREE) {
         return static_cast<int>(kIOReturnBadArgument);
     }
-    // Validate and succeed cleanly without touching RADV's 48-bit Session page tables.
+    // Always validate and succeed cleanly for all resource types (0x40, 0xc0, 0x82,
+    // SysMem), including under garnet-ioaccel-res=0 or prober fail-closed, without
+    // touching RADV's 48-bit Session page tables.
     return static_cast<int>(kIOReturnSuccess);
 }
 
@@ -1534,6 +1983,9 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         return kIOReturnBadArgument;
     }
 
+    // Initialize meta cache strictly OUTSIDE gResRegLock (never nest gMetaInitLock under gResRegLock).
+    const bool metaReady = ensure_meta_cache();
+
     PagingSnap sn {};
     bool needPageon = false;
     bool permDenied = false;
@@ -1549,7 +2001,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         }
 
         // Feed authoritative userspace (width, height, bpr, iosurface_id) into 2-surface prober.
-        if (e->surf_ptr && ensure_meta_cache()) {
+        if (e->surf_ptr && metaReady) {
             KernelMetaReader rd {};
             const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e->surf_ptr));
             (void)gProber.probe_iosurface_geom(rd, sa, gMeta.surfSize, in->width, in->height, in->bpr);
@@ -1678,7 +2130,8 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
         return kIOReturnBadArgument;
     }
-    if (!is_enabled()) {
+    // Always service already-tracked BOs even if gProber latches kFailed mid-boot.
+    if (!boot_enabled() || n1c_hung()) {
         out->status = RDNA4N_IOACCEL_RES_ERR_DISABLED;
         return kIOReturnUnsupported;
     }

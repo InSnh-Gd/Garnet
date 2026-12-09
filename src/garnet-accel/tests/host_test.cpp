@@ -329,8 +329,11 @@ void test_metal_ops_and_asan_short_buffers() {
     // Other small policy helpers.
     check("config_keep", config_keep(true, 0) && !config_keep(true, -1) && !config_keep(false, 0));
     check("factory_allowed", factory_allowed(true, GARNET_FACT_ALL, GARNET_FACT_RESOURCE) &&
+                             factory_allowed(true, 0xFu, GARNET_FACT_MEMORYMAP) &&
+                             !factory_allowed(true, 0xDu, GARNET_FACT_MEMORYMAP) &&
                              !factory_allowed(false, GARNET_FACT_ALL, GARNET_FACT_RESOURCE));
     check("mm_result", mm_result(true, true, 0) && !mm_result(true, true, 1) && !mm_result(true, false, 0));
+    check("GARNET_MM_FREE constant", GARNET_MM_FREE == 3u);
     check("pipe_choice", pipe_choice(true, true) == kPipeOurs &&
                          pipe_choice(true, false) == kPipeFamily &&
                          pipe_choice(false, true) == kPipeFamily);

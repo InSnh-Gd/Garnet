@@ -31,6 +31,7 @@ enum class ProbeField : uint8_t {
     kVmRes      = 7u,
     kSurfGeom   = 8u,
     kSurfId     = 9u,
+    kGetLength  = 10u,
 };
 
 constexpr const char *probe_field_name(ProbeField f) {
@@ -45,6 +46,7 @@ constexpr const char *probe_field_name(ProbeField f) {
     case ProbeField::kVmRes:     return "off_vm_res";
     case ProbeField::kSurfGeom:  return "off_surf_geom";
     case ProbeField::kSurfId:    return "off_surf_id";
+    case ProbeField::kGetLength: return "get_length";
     default:                     return "unknown";
     }
 }
@@ -66,43 +68,254 @@ constexpr uint32_t kDcScanEndOff     = 0x40u; // IOSurfaceDeviceCache inner scan
 constexpr uint32_t kMaxSurfCands     = 32u;
 
 // Pure x86-64 decoder for IOKit getMetaClass() stubs (vtable slot 7).
-// Avoids executing indirect calls on arbitrary candidate pointers during probing:
-//   Pattern A (frame):   55 48 89 e5 48 (8d|8b) 05 <disp32> 5d c3  (13 bytes)
-//   Pattern B (noframe): 48 (8d|8b) 05 <disp32> c3                 (8 bytes)
+// Tolerates an optional 4-byte CET endbr64 prefix (F3 0F 1E FA), 1-hop E9 rel32
+// tail-call thunks, and truncated buffers near page boundaries (>= 8 bytes for
+// frameless stubs). Avoids executing indirect calls on arbitrary candidate
+// pointers during probing:
+//   Pattern A (frame):   [endbr64] 55 48 89 e5 48 (8d|8b) 05 <disp32> 5d c3  (13 [+4] bytes)
+//   Pattern B (noframe): [endbr64] 48 (8d|8b) 05 <disp32> c3                 ( 8 [+4] bytes)
+//   Tail-call thunk:     [endbr64] e9 <disp32>                               ( 5 [+4] bytes)
 // Opcode 0x8d (leaq disp(%rip), %rax) yields the OSMetaClass* address directly
 // (Apple XNU/SysKC/AuxKC); opcode 0x8b (movq disp(%rip), %rax) yields the address
 // of a global pointer holding OSMetaClass* (BootKC late_cls_get_metaclass<C>).
-inline bool decode_x86_get_metaclass_stub(uint64_t fnAddr, const uint8_t code[16],
+// When an E9 tail-call thunk is seen, returns false and sets *outTailJmpTarget
+// (if non-null) to the resolved jump destination so the caller can follow 1 hop.
+inline bool decode_x86_get_metaclass_stub(uint64_t fnAddr, const uint8_t *code, size_t codeLen,
                                           uint64_t *outTargetAddr,
-                                          bool *outIsIndirectLoad) {
-    if (!code || !outTargetAddr || !outIsIndirectLoad || fnAddr == 0ull) return false;
-    *outTargetAddr = 0ull;
-    *outIsIndirectLoad = false;
+                                          bool *outIsIndirectLoad,
+                                          uint64_t *outTailJmpTarget = nullptr) {
+    if (outTargetAddr) *outTargetAddr = 0ull;
+    if (outIsIndirectLoad) *outIsIndirectLoad = false;
+    if (outTailJmpTarget) *outTailJmpTarget = 0ull;
+    if (!code || !outTargetAddr || !outIsIndirectLoad || fnAddr == 0ull || codeLen < 5u) {
+        return false;
+    }
+
+    size_t off = 0u;
+    if (codeLen >= 4u &&
+        code[0] == 0xF3u && code[1] == 0x0Fu && code[2] == 0x1Eu && code[3] == 0xFAu) {
+        off = 4u;
+    }
+    const size_t rem = codeLen - off;
+    const uint8_t *p = code + off;
+    const uint64_t curAddr = fnAddr + static_cast<uint64_t>(off);
+
+    if (rem >= 5u && p[0] == 0xE9u) {
+        if (outTailJmpTarget) {
+            const uint32_t dispU = static_cast<uint32_t>(p[1]) |
+                                   (static_cast<uint32_t>(p[2]) << 8) |
+                                   (static_cast<uint32_t>(p[3]) << 16) |
+                                   (static_cast<uint32_t>(p[4]) << 24);
+            const int64_t dispS = static_cast<int64_t>(static_cast<int32_t>(dispU));
+            *outTailJmpTarget = static_cast<uint64_t>(static_cast<int64_t>(curAddr + 5ull) + dispS);
+        }
+        return false;
+    }
 
     uint32_t opOff = 0u;
     uint32_t ripOff = 0u;
-    if (code[0] == 0x55u && code[1] == 0x48u && code[2] == 0x89u && code[3] == 0xE5u &&
-        code[4] == 0x48u && (code[5] == 0x8Du || code[5] == 0x8Bu) && code[6] == 0x05u &&
-        code[11] == 0x5Du && code[12] == 0xC3u) {
+    if (rem >= 13u &&
+        p[0] == 0x55u && p[1] == 0x48u && p[2] == 0x89u && p[3] == 0xE5u &&
+        p[4] == 0x48u && (p[5] == 0x8Du || p[5] == 0x8Bu) && p[6] == 0x05u &&
+        p[11] == 0x5Du && p[12] == 0xC3u) {
         opOff = 5u;
         ripOff = 11u;
-    } else if (code[0] == 0x48u && (code[1] == 0x8Du || code[1] == 0x8Bu) && code[2] == 0x05u &&
-               code[7] == 0xC3u) {
+    } else if (rem >= 8u &&
+               p[0] == 0x48u && (p[1] == 0x8Du || p[1] == 0x8Bu) && p[2] == 0x05u &&
+               p[7] == 0xC3u) {
         opOff = 1u;
         ripOff = 7u;
     } else {
         return false;
     }
 
-    const uint32_t dispU = static_cast<uint32_t>(code[opOff + 2u]) |
-                           (static_cast<uint32_t>(code[opOff + 3u]) << 8) |
-                           (static_cast<uint32_t>(code[opOff + 4u]) << 16) |
-                           (static_cast<uint32_t>(code[opOff + 5u]) << 24);
+    const uint32_t dispU = static_cast<uint32_t>(p[opOff + 2u]) |
+                           (static_cast<uint32_t>(p[opOff + 3u]) << 8) |
+                           (static_cast<uint32_t>(p[opOff + 4u]) << 16) |
+                           (static_cast<uint32_t>(p[opOff + 5u]) << 24);
     const int64_t dispS = static_cast<int64_t>(static_cast<int32_t>(dispU));
-    const uint64_t rip = fnAddr + static_cast<uint64_t>(ripOff);
+    const uint64_t rip = curAddr + static_cast<uint64_t>(ripOff);
     *outTargetAddr = static_cast<uint64_t>(static_cast<int64_t>(rip) + dispS);
-    *outIsIndirectLoad = (code[opOff] == 0x8Bu);
+    *outIsIndirectLoad = (p[opOff] == 0x8Bu);
     return true;
+}
+
+// Freestanding Mach-O MH_FILESET helpers for SystemKernelExtensions.kc dynamic
+// verification of IOAccelMemory::getLength() without hardcoding a vtable slot.
+constexpr uint64_t kMaxSysKcFileBytes = 1024ull * 1024ull * 1024ull;
+constexpr uint32_t kMaxSysKcNsyms     = 500000u;
+constexpr uint32_t kMaxSysKcStrtab    = 32u * 1024u * 1024u;
+
+inline uint32_t kc_read_le32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline uint64_t kc_read_le64(const uint8_t *p) {
+    return static_cast<uint64_t>(kc_read_le32(p)) |
+           (static_cast<uint64_t>(kc_read_le32(p + 4u)) << 32);
+}
+
+inline bool kc_cstr_eq(const uint8_t *buf, size_t maxLen, const char *target) {
+    if (!buf || !target) return false;
+    size_t i = 0u;
+    while (i < maxLen && target[i] != '\0') {
+        if (buf[i] != static_cast<uint8_t>(target[i])) return false;
+        ++i;
+    }
+    if (target[i] != '\0') return false;
+    return (i == maxLen) || (buf[i] == 0u);
+}
+
+struct SysKcSubimageInfo {
+    uint64_t fileoff  { 0ull };
+    uint64_t vmaddr   { 0ull };
+    uint32_t symoff   { 0u };
+    uint32_t nsyms    { 0u };
+    uint32_t stroff   { 0u };
+    uint32_t strsize  { 0u };
+    uint64_t textVm   { 0ull };
+    uint64_t textSize { 0ull };
+};
+
+inline bool find_fileset_bundle(const uint8_t *hdrBuf, size_t hdrLen,
+                                uint64_t fileSize, const char *bundleId,
+                                uint64_t *outVmaddr, uint64_t *outFileoff) {
+    if (outVmaddr) *outVmaddr = 0ull;
+    if (outFileoff) *outFileoff = 0ull;
+    if (!hdrBuf || !bundleId || hdrLen < 32u || fileSize < 32u || fileSize > kMaxSysKcFileBytes) {
+        return false;
+    }
+    if (kc_read_le32(hdrBuf + 0u) != 0xFEEDFACFu ||
+        kc_read_le32(hdrBuf + 4u) != 0x01000007u ||
+        kc_read_le32(hdrBuf + 12u) != 0xCu) {
+        return false;
+    }
+    const uint32_t ncmds = kc_read_le32(hdrBuf + 16u);
+    const uint32_t sizeofcmds = kc_read_le32(hdrBuf + 20u);
+    if (ncmds == 0u || sizeofcmds < 8u || sizeofcmds > hdrLen - 32u ||
+        32ull + static_cast<uint64_t>(sizeofcmds) > fileSize) {
+        return false;
+    }
+    size_t off = 32u;
+    const size_t end = 32u + static_cast<size_t>(sizeofcmds);
+    for (uint32_t i = 0u; i < ncmds; ++i) {
+        if (off + 8u > end) return false;
+        const uint32_t cmd = kc_read_le32(hdrBuf + off);
+        const uint32_t csz = kc_read_le32(hdrBuf + off + 4u);
+        if (csz < 8u || (csz & 3u) != 0u || csz > end - off) return false;
+        if (cmd == 0x80000035u && csz >= 32u) { // LC_FILESET_ENTRY
+            const uint64_t vmaddr  = kc_read_le64(hdrBuf + off + 8u);
+            const uint64_t fileoff = kc_read_le64(hdrBuf + off + 16u);
+            const uint32_t nameOff = kc_read_le32(hdrBuf + off + 24u);
+            if (nameOff >= 24u && nameOff < csz &&
+                kc_cstr_eq(hdrBuf + off + nameOff, static_cast<size_t>(csz - nameOff), bundleId)) {
+                if (fileoff + 32ull > fileSize) return false;
+                if (outVmaddr) *outVmaddr = vmaddr;
+                if (outFileoff) *outFileoff = fileoff;
+                return true;
+            }
+        }
+        off += static_cast<size_t>(csz);
+    }
+    return false;
+}
+
+inline bool parse_fileset_subimage_symtab(const uint8_t *subHdr, size_t subHdrLen,
+                                          uint64_t fileSize, SysKcSubimageInfo &out) {
+    if (!subHdr || subHdrLen < 32u || fileSize < 32u || fileSize > kMaxSysKcFileBytes) {
+        return false;
+    }
+    if (kc_read_le32(subHdr + 0u) != 0xFEEDFACFu ||
+        kc_read_le32(subHdr + 4u) != 0x01000007u) {
+        return false;
+    }
+    const uint32_t ncmds = kc_read_le32(subHdr + 16u);
+    const uint32_t sizeofcmds = kc_read_le32(subHdr + 20u);
+    if (ncmds == 0u || sizeofcmds < 8u || sizeofcmds > subHdrLen - 32u) return false;
+
+    bool gotSym = false;
+    bool gotText = false;
+    size_t off = 32u;
+    const size_t end = 32u + static_cast<size_t>(sizeofcmds);
+    for (uint32_t i = 0u; i < ncmds; ++i) {
+        if (off + 8u > end) return false;
+        const uint32_t cmd = kc_read_le32(subHdr + off);
+        const uint32_t csz = kc_read_le32(subHdr + off + 4u);
+        if (csz < 8u || (csz & 3u) != 0u || csz > end - off) return false;
+        if (cmd == 0x2u && csz >= 24u) { // LC_SYMTAB
+            const uint32_t symoff  = kc_read_le32(subHdr + off + 8u);
+            const uint32_t nsyms   = kc_read_le32(subHdr + off + 12u);
+            const uint32_t stroff  = kc_read_le32(subHdr + off + 16u);
+            const uint32_t strsize = kc_read_le32(subHdr + off + 20u);
+            if (nsyms == 0u || nsyms > kMaxSysKcNsyms ||
+                strsize == 0u || strsize > kMaxSysKcStrtab) {
+                return false;
+            }
+            const uint64_t symBytes = static_cast<uint64_t>(nsyms) * 16ull;
+            if (static_cast<uint64_t>(symoff) > fileSize ||
+                symBytes > fileSize - static_cast<uint64_t>(symoff) ||
+                static_cast<uint64_t>(stroff) > fileSize ||
+                static_cast<uint64_t>(strsize) > fileSize - static_cast<uint64_t>(stroff)) {
+                return false;
+            }
+            out.symoff  = symoff;
+            out.nsyms   = nsyms;
+            out.stroff  = stroff;
+            out.strsize = strsize;
+            gotSym = true;
+        } else if (cmd == 0x19u && csz >= 72u) { // LC_SEGMENT_64
+            const bool isTextExec = kc_cstr_eq(subHdr + off + 8u, 16u, "__TEXT_EXEC");
+            const bool isText     = kc_cstr_eq(subHdr + off + 8u, 16u, "__TEXT");
+            if (isTextExec || (isText && !gotText)) {
+                const uint64_t vm   = kc_read_le64(subHdr + off + 24u);
+                const uint64_t vmsz = kc_read_le64(subHdr + off + 32u);
+                if (vmsz != 0ull) {
+                    out.textVm   = vm;
+                    out.textSize = vmsz;
+                    gotText = true;
+                }
+            }
+        }
+        off += static_cast<size_t>(csz);
+    }
+    return gotSym && gotText;
+}
+
+// Scan a live Itanium C++ vtable (starting at slot 0 = symbol + 16) for a unique
+// entry matching one of cands[0..candCount-1]. Stops at the NULL vtable terminator.
+template <class R>
+inline uint32_t find_unique_vtable_slot(const R &r, uint64_t vtSlot0, uint32_t maxSlots,
+                                        const uint64_t *cands, uint32_t candCount,
+                                        uint32_t *outSlot, uint64_t *outFn) {
+    if (outSlot) *outSlot = 0u;
+    if (outFn) *outFn = 0ull;
+    if (!cands || candCount == 0u || maxSlots == 0u || !r.is_kptr(vtSlot0)) return 0u;
+    uint32_t matches = 0u;
+    uint32_t hitSlot = 0u;
+    uint64_t hitFn = 0ull;
+    for (uint32_t s = 0u; s < maxSlots; ++s) {
+        uint64_t fn = 0ull;
+        if (!r.rd64(vtSlot0 + static_cast<uint64_t>(s) * 8ull, &fn)) break;
+        if (fn == 0ull) break;
+        for (uint32_t j = 0u; j < candCount; ++j) {
+            if (fn == cands[j]) {
+                ++matches;
+                if (matches == 1u) {
+                    hitSlot = s;
+                    hitFn = fn;
+                }
+                break;
+            }
+        }
+    }
+    if (matches == 1u) {
+        if (outSlot) *outSlot = hitSlot;
+        if (outFn) *outFn = hitFn;
+    }
+    return matches;
 }
 
 struct DiscoveredOffsets {
@@ -208,34 +421,46 @@ struct GarnetOffsetProber {
     SurfGeomCandState geom_cands     {};
     SurfIdCandState   id_cands       {};
 
-    bool is_failed() const { return state == ProbeState::kFailed; }
-    bool is_valid() const  { return state == ProbeState::kValid; }
-    bool is_usable() const { return state != ProbeState::kFailed; }
+    ProbeState get_state() const {
+        return static_cast<ProbeState>(
+            __atomic_load_n(reinterpret_cast<const uint8_t *>(&state), __ATOMIC_ACQUIRE));
+    }
+
+    void set_state(ProbeState s) {
+        __atomic_store_n(reinterpret_cast<uint8_t *>(&state),
+                         static_cast<uint8_t>(s), __ATOMIC_RELEASE);
+    }
+
+    bool is_failed() const { return get_state() == ProbeState::kFailed; }
+    bool is_valid() const  { return get_state() == ProbeState::kValid; }
+    bool is_usable() const { return get_state() != ProbeState::kFailed; }
 
     bool fail(ProbeField field, uint32_t matches) {
-        if (state != ProbeState::kFailed) {
-            state = ProbeState::kFailed;
+        if (get_state() != ProbeState::kFailed) {
             fail_field = field;
             fail_matches = matches;
+            set_state(ProbeState::kFailed);
         }
         return false;
     }
 
     void refresh_state() {
-        if (state == ProbeState::kFailed) return;
+        if (get_state() == ProbeState::kFailed) return;
+        // Core IOAcceleratorFamily2 pointer offsets alone prove safe VRAM takeover
+        // (preventing chicken-and-egg deadlock with handle_import which feeds
+        // secondary 2-surface IOSurface geometry/ID verification).
         const bool ptrsReady = off.has_res_sysmem && off.has_res_vidmem &&
                                off.has_sm_md && off.has_res_dc && off.has_vm_res;
-        const bool surfReady = off.surf_via_getters || off.has_surf_geom;
-        if (ptrsReady && surfReady) {
-            state = ProbeState::kValid;
+        if (ptrsReady) {
+            set_state(ProbeState::kValid);
         } else if (off.has_res_sysmem || off.has_res_vidmem || off.has_sm_md ||
                    off.has_res_dc || off.has_vm_res || geom_cands.obsCount > 0u) {
-            state = ProbeState::kProbing;
+            set_state(ProbeState::kProbing);
         }
     }
 
     void mark_surf_getters_available() {
-        if (state == ProbeState::kFailed) return;
+        if (get_state() == ProbeState::kFailed) return;
         off.surf_via_getters = true;
         off.has_surf_geom = true;
         off.has_surf_id = true;
@@ -279,7 +504,7 @@ struct GarnetOffsetProber {
                         uint32_t smSize, uint32_t vmSize,
                         bool expectVidMem, bool expectDc,
                         bool expectSysMem = false) {
-        if (state == ProbeState::kFailed) return false;
+        if (get_state() == ProbeState::kFailed) return false;
         if (!r.is_kptr(resAddr) || !class_size_sane(resSize) || !class_size_sane(smSize)) {
             return fail(ProbeField::kClassSize, 0u);
         }
@@ -391,7 +616,7 @@ struct GarnetOffsetProber {
     // Scan IOAccelVidMemory for unique IOAccelResource2* back-pointer.
     template <class R>
     bool probe_vidmem(const R &r, uint64_t vmAddr, uint32_t vmSize) {
-        if (state == ProbeState::kFailed) return false;
+        if (get_state() == ProbeState::kFailed) return false;
         if (!r.is_kptr(vmAddr) || !class_size_sane(vmSize)) {
             return fail(ProbeField::kClassSize, 0u);
         }
@@ -429,7 +654,7 @@ struct GarnetOffsetProber {
     template <class R>
     bool probe_iosurface_geom(const R &r, uint64_t surfAddr, uint32_t surfSize,
                               uint32_t width, uint32_t height, uint32_t bpr) {
-        if (state == ProbeState::kFailed) return false;
+        if (get_state() == ProbeState::kFailed) return false;
         if (off.surf_via_getters || off.has_surf_geom) {
             refresh_state();
             return true;
@@ -500,7 +725,7 @@ struct GarnetOffsetProber {
     // Two-surface distinct-ID cross-verification for IOSurfaceID field.
     template <class R>
     bool probe_iosurface_id(const R &r, uint64_t surfAddr, uint32_t surfSize, uint32_t surfId) {
-        if (state == ProbeState::kFailed) return false;
+        if (get_state() == ProbeState::kFailed) return false;
         if (off.surf_via_getters || off.has_surf_id) return true;
         if (!r.is_kptr(surfAddr) || !class_size_sane(surfSize) || surfId == 0u) {
             return fail(ProbeField::kSurfId, 0u);

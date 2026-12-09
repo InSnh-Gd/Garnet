@@ -587,6 +587,8 @@ void test_pure_helpers(Suite &s) {
     s.check(off.abi == GARNET_METAL_ABI && off.dispFlags == 0u,
             "ops_shape(false) clears dispFlags");
 
+    s.check((kNeedFacts & GARNET_FACT_MEMORYMAP) != 0u && kNeedFacts == 0xFu,
+            "kNeedFacts includes GARNET_FACT_MEMORYMAP (0xF)");
     s.check(fact_mask(false, 0x7Fu, kNeedFacts) == 0x7Fu, "fact_mask ignores disp bits when latch off");
     s.check(facts_ok(fact_mask(true, 0u, kNeedFacts)), "fact_mask ORs kNeedFacts when latch on");
     s.check(pci_admit(true, kNeedFacts) && !pci_admit(false, kNeedFacts) && !pci_admit(true, 0u),

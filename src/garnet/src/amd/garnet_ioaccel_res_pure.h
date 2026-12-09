@@ -28,9 +28,22 @@ constexpr bool ioaccel_res_boot_enabled(bool argPresent, uint32_t argVal) {
     return garnetboot::on_unless_zero(argPresent, argVal);
 }
 
-// Active when boot-arg enabled, GPU not hung, and offset prober has not failed closed.
-constexpr bool ioaccel_res_active(bool bootOn, bool gpuHung, ProbeState probeState) {
+// Passive probing runs while boot-arg enabled, GPU not hung, and prober not failed.
+constexpr bool ioaccel_res_can_probe(bool bootOn, bool gpuHung, ProbeState probeState) {
     return bootOn && !gpuHung && probeState != ProbeState::kFailed;
+}
+
+// Advertise RDNA4N_CAP_IOACCEL_RES during kUnprobed/kProbing/kValid (withheld when
+// garnet-ioaccel-res=0, GPU hung, or kFailed) so early daemons like WindowServer
+// that cache GET_INFO once at device init still enter Path A once kValid latches.
+constexpr bool ioaccel_res_cap_advertised(bool bootOn, bool gpuHung, ProbeState probeState) {
+    return ioaccel_res_can_probe(bootOn, gpuHung, probeState);
+}
+
+// Fail-closed activation: VRAM takeover activates ONLY after GarnetOffsetProber
+// proves all core pointer offsets and reaches kValid (never in kUnprobed/kProbing).
+constexpr bool ioaccel_res_active(bool bootOn, bool gpuHung, ProbeState probeState) {
+    return bootOn && !gpuHung && probeState == ProbeState::kValid;
 }
 
 // Gate legacy res62_flow kResShortcutBit behind !ioaccelResActive.

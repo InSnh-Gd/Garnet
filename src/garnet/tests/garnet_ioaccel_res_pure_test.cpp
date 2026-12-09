@@ -20,6 +20,7 @@
 #include "GarnetNativeClient.hpp"
 #include "amd/garnet_ioaccel_offsets_pure.h"
 #include "amd/garnet_ioaccel_res_pure.h"
+#include "amd/native_disp_pure.h"
 #include "amd/native_open_policy_pure.h"
 
 namespace {
@@ -128,10 +129,13 @@ void test_offset_prober_happy_and_shifted() {
     build_standard_layout(*arena, 0x38u, 0x50u, 0x30u, 0x188u, 0x18u, 0x28u,
                           0x78u, 0x7Cu, 0x80u, 0x44u);
 
-    assert(prober->state == ProbeState::kUnprobed);
+    assert(prober->get_state() == ProbeState::kUnprobed);
     assert(prober->probe_resource(*arena, arena->resPtr, 0x200u, 0x80u, 0x80u, true, true));
+    // Missing off_vm_res keeps prober in kProbing (fail-closed until all 5 core pointers verified).
+    assert(prober->get_state() == ProbeState::kProbing);
     assert(prober->probe_vidmem(*arena, arena->vidmemPtr, 0x80u));
-    assert(prober->state == ProbeState::kProbing);
+    // All 5 core IOAcceleratorFamily2 pointer offsets verified -> latches kValid (no deadlock with handle_import).
+    assert(prober->is_valid() && !prober->off.has_surf_geom);
     assert(prober->off.off_res_sysmem == 0x38u);
     assert(prober->off.off_res_vidmem == 0x50u);
     assert(prober->off.off_sm_md == 0x30u);
@@ -139,15 +143,15 @@ void test_offset_prober_happy_and_shifted() {
     assert(prober->off.off_dc_surf == 0x18u);
     assert(prober->off.off_vm_res == 0x28u);
 
-    // Surface 1 leaves prober in kProbing (needs 2nd distinct surface to eliminate decoy +0x18).
+    // Surface 1 leaves has_surf_geom false (needs 2nd distinct surface to eliminate decoy +0x18).
     assert(prober->probe_iosurface_geom(*arena, arena->surfPtr, 0x100u, 1920u, 1080u, 7680u));
-    assert(prober->state == ProbeState::kProbing);
+    assert(prober->is_valid() && !prober->off.has_surf_geom);
     // Duplicate geometry must NOT latch or fail.
     assert(prober->probe_iosurface_geom(*arena, arena->surfPtr, 0x100u, 1920u, 1080u, 7680u));
-    assert(prober->state == ProbeState::kProbing);
-    // Surface 2 has distinct geometry -> intersects to unique offsets and latches kValid.
+    assert(prober->is_valid() && !prober->off.has_surf_geom);
+    // Surface 2 has distinct geometry -> intersects to unique offsets and latches has_surf_geom.
     assert(prober->probe_iosurface_geom(*arena, arena->surf2Ptr, 0x100u, 2560u, 1440u, 10240u));
-    assert(prober->is_valid());
+    assert(prober->is_valid() && prober->off.has_surf_geom);
     assert(prober->off.off_surf_w == 0x78u);
     assert(prober->off.off_surf_h == 0x7Cu);
     assert(prober->off.off_surf_bpr == 0x80u);
@@ -258,49 +262,135 @@ void test_offset_prober_fail_closed() {
     assert(!prober->probe_resource(*arena, arena->resPtr, 0x10u, 0x80u, 0x80u, true, true));
     assert(prober->is_failed() && prober->fail_field == ProbeField::kClassSize);
 
-    // 7. Pure x86-64 getMetaClass() stub decoder (Apple leaq + BootKC movq + garbage rejection).
+    // 7. Pure x86-64 getMetaClass() stub decoder (Apple leaq + BootKC movq + CET endbr64 +
+    //    1-hop E9 tail-call + 8-byte page-boundary frameless + garbage rejection).
     {
         uint64_t target = 0ull;
+        uint64_t tailJmp = 0ull;
         bool indirect = false;
         // Apple XNU/SysKC getMetaClass stub bytes (push rbp; mov rbp,rsp; leaq disp(%rip),%rax; pop rbp; ret)
         const uint8_t appleLea[16] = {
             0x55, 0x48, 0x89, 0xE5, 0x48, 0x8D, 0x05, 0x93, 0x03, 0x06, 0x00, 0x5D, 0xC3, 0x90, 0x55, 0x48
         };
-        assert(decode_x86_get_metaclass_stub(0xFFFFFF8014B8606Aull, appleLea, &target, &indirect));
-        assert(!indirect && target == (0xFFFFFF8014B8606Aull + 11ull + 0x60393ull));
+        assert(decode_x86_get_metaclass_stub(0xFFFFFF8014B8606Aull, appleLea, sizeof(appleLea),
+                                             &target, &indirect, &tailJmp));
+        assert(!indirect && tailJmp == 0ull && target == (0xFFFFFF8014B8606Aull + 11ull + 0x60393ull));
 
         // Exact BootKC late_cls_get_metaclass<0> bytes (push rbp; mov rbp,rsp; movq 0x8f60(%rip),%rax; pop rbp; ret)
         const uint8_t bootkcMov[16] = {
             0x55, 0x48, 0x89, 0xE5, 0x48, 0x8B, 0x05, 0x60, 0x8F, 0x00, 0x00, 0x5D, 0xC3, 0x90, 0x90, 0x90
         };
-        assert(decode_x86_get_metaclass_stub(0xFFFFFF7F9000778Dull, bootkcMov, &target, &indirect));
+        assert(decode_x86_get_metaclass_stub(0xFFFFFF7F9000778Dull, bootkcMov, sizeof(bootkcMov),
+                                             &target, &indirect));
         assert(indirect && target == (0xFFFFFF7F9000778Dull + 11ull + 0x8F60ull));
 
-        // Frameless negative disp32: leaq -0x100(%rip), %rax; ret
-        const uint8_t framelessNeg[16] = {
-            0x48, 0x8D, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xC3, 0, 0, 0, 0, 0, 0, 0, 0
+        // CET endbr64 + framed stub (17 bytes total).
+        const uint8_t cetFramed[20] = {
+            0xF3, 0x0F, 0x1E, 0xFA,
+            0x55, 0x48, 0x89, 0xE5, 0x48, 0x8D, 0x05, 0x20, 0x10, 0x00, 0x00, 0x5D, 0xC3,
+            0x90, 0x90, 0x90
         };
-        assert(decode_x86_get_metaclass_stub(0xFFFFFF8000101000ull, framelessNeg, &target, &indirect));
-        assert(!indirect && target == (0xFFFFFF8000101000ull + 7ull - 0x100ull));
+        assert(decode_x86_get_metaclass_stub(0xFFFFFF8000200000ull, cetFramed, sizeof(cetFramed),
+                                             &target, &indirect));
+        assert(!indirect && target == (0xFFFFFF8000200000ull + 4ull + 11ull + 0x1020ull));
 
-        // Zeroed heap / random data / sentinel must be rejected cleanly.
+        // 8-byte frameless negative disp32 right at an unmapped page boundary (codeLen == 8).
+        const uint8_t framelessNeg[8] = {
+            0x48, 0x8D, 0x05, 0x00, 0xFF, 0xFF, 0xFF, 0xC3
+        };
+        assert(decode_x86_get_metaclass_stub(0xFFFFFF8000101FF8ull, framelessNeg, sizeof(framelessNeg),
+                                             &target, &indirect));
+        assert(!indirect && target == (0xFFFFFF8000101FF8ull + 7ull - 0x100ull));
+
+        // 1-hop E9 rel32 tail-call thunk (both bare and endbr64-prefixed).
+        const uint8_t tailStub[8] = { 0xE9, 0x40, 0x01, 0x00, 0x00, 0x90, 0x90, 0x90 };
+        assert(!decode_x86_get_metaclass_stub(0xFFFFFF8000300000ull, tailStub, sizeof(tailStub),
+                                              &target, &indirect, &tailJmp));
+        assert(tailJmp == (0xFFFFFF8000300000ull + 5ull + 0x140ull));
+
+        const uint8_t cetTailStub[12] = { 0xF3, 0x0F, 0x1E, 0xFA, 0xE9, 0xF0, 0xFF, 0xFF, 0xFF, 0, 0, 0 };
+        assert(!decode_x86_get_metaclass_stub(0xFFFFFF8000300100ull, cetTailStub, sizeof(cetTailStub),
+                                              &target, &indirect, &tailJmp));
+        assert(tailJmp == (0xFFFFFF8000300100ull + 4ull + 5ull - 0x10ull));
+
+        // Zeroed heap / random data / short buffer must be rejected cleanly.
         const uint8_t zeros[16] {};
-        assert(!decode_x86_get_metaclass_stub(0xFFFFFF8000101000ull, zeros, &target, &indirect));
+        assert(!decode_x86_get_metaclass_stub(0xFFFFFF8000101000ull, zeros, sizeof(zeros), &target, &indirect));
+        assert(!decode_x86_get_metaclass_stub(0xFFFFFF8000101000ull, framelessNeg, 4u, &target, &indirect));
         const uint8_t badOp[16] = {
             0x55, 0x48, 0x89, 0xE5, 0x48, 0x89, 0x05, 0x10, 0x00, 0x00, 0x00, 0x5D, 0xC3, 0, 0, 0
         };
-        assert(!decode_x86_get_metaclass_stub(0xFFFFFF8000101000ull, badOp, &target, &indirect));
+        assert(!decode_x86_get_metaclass_stub(0xFFFFFF8000101000ull, badOp, sizeof(badOp), &target, &indirect));
+    }
+
+    // 8. Confirmed IOSurface resource (expectSysMem=true, expectDc=true) fails closed on 0 matches.
+    {
+        *prober = GarnetOffsetProber{};
+        std::memset(arena->mem, 0, sizeof(arena->mem));
+        arena->resPtr = arena->addr(0x0100u);
+        assert(!prober->probe_resource(*arena, arena->resPtr, 0x200u, 0x80u, 0x80u,
+                                       /*expectVidMem=*/false, /*expectDc=*/true, /*expectSysMem=*/true));
+        assert(prober->is_failed() && prober->fail_field == ProbeField::kResSysMem &&
+               prober->fail_matches == 0u);
+    }
+
+    // 9. Dynamic IOAccelMemory::getLength vtable slot finder (unique, missing, ambiguous, NULL-stop).
+    {
+        std::memset(arena->mem, 0, sizeof(arena->mem));
+        const uint32_t vtOff = 0x8000u;
+        const uint64_t vtBase = arena->addr(vtOff);
+        for (uint32_t s = 0u; s < 50u; ++s) {
+            arena->wr64(vtOff + s * 8u, 0xFFFFFF8014B70000ull + s * 0x20ull);
+        }
+        arena->wr64(vtOff + 36u * 8u, 0xFFFFFF8014BBA95Aull);
+        arena->wr64(vtOff + 50u * 8u, 0ull); // NULL vtable terminator.
+        arena->wr64(vtOff + 51u * 8u, 0xFFFFFF8014BBB16Aull); // Beyond NULL must be ignored.
+        const uint64_t cands[2] = { 0xFFFFFF8014BBA95Aull, 0xFFFFFF8014BBB16Aull };
+        uint32_t slot = 0u;
+        uint64_t fn = 0ull;
+        assert(find_unique_vtable_slot(*arena, vtBase, 128u, cands, 2u, &slot, &fn) == 1u);
+        assert(slot == 36u && fn == 0xFFFFFF8014BBA95Aull);
+        // Shifted slot (e.g. slot 38 on a future macOS) is discovered automatically.
+        arena->wr64(vtOff + 36u * 8u, 0xFFFFFF8014B79999ull);
+        arena->wr64(vtOff + 38u * 8u, 0xFFFFFF8014BBB16Aull);
+        assert(find_unique_vtable_slot(*arena, vtBase, 128u, cands, 2u, &slot, &fn) == 1u);
+        assert(slot == 38u && fn == 0xFFFFFF8014BBB16Aull);
+        // Ambiguous (2 matches) fails cleanly with count == 2.
+        arena->wr64(vtOff + 40u * 8u, 0xFFFFFF8014BBA95Aull);
+        assert(find_unique_vtable_slot(*arena, vtBase, 128u, cands, 2u, &slot, &fn) == 2u);
     }
 }
 
 void test_gating_layout_and_placement() {
+    // kNeedFacts MUST include GARNET_FACT_MEMORYMAP so IOAccelResource2::map() succeeds.
+    static_assert((rdna4disp::kNeedFacts & GARNET_FACT_MEMORYMAP) != 0u, "MEMORYMAP required in kNeedFacts");
+    static_assert(rdna4disp::kNeedFacts == 0xFu, "kNeedFacts must be 0xF");
+
     // Default-ON with garnet-ioaccel-res=0 kill-switch.
     assert(ioaccel_res_boot_enabled(false, 0u));
     assert(ioaccel_res_boot_enabled(true, 1u));
     assert(!ioaccel_res_boot_enabled(true, 0u));
 
-    assert(ioaccel_res_active(true, false, ProbeState::kUnprobed));
-    assert(ioaccel_res_active(true, false, ProbeState::kProbing));
+    // Passive probing & GET_INFO RDNA4N_CAP_IOACCEL_RES advertisement run in
+    // kUnprobed/kProbing/kValid (so early WindowServer caches the cap before the first
+    // IOSurface arrives), and stop in kFailed/hung/boot-off.
+    assert(ioaccel_res_can_probe(true, false, ProbeState::kUnprobed));
+    assert(ioaccel_res_can_probe(true, false, ProbeState::kProbing));
+    assert(ioaccel_res_can_probe(true, false, ProbeState::kValid));
+    assert(!ioaccel_res_can_probe(true, false, ProbeState::kFailed));
+    assert(!ioaccel_res_can_probe(false, false, ProbeState::kValid));
+    assert(!ioaccel_res_can_probe(true, true, ProbeState::kValid));
+
+    assert(ioaccel_res_cap_advertised(true, false, ProbeState::kUnprobed));
+    assert(ioaccel_res_cap_advertised(true, false, ProbeState::kProbing));
+    assert(ioaccel_res_cap_advertised(true, false, ProbeState::kValid));
+    assert(!ioaccel_res_cap_advertised(true, false, ProbeState::kFailed));
+    assert(!ioaccel_res_cap_advertised(false, false, ProbeState::kValid));
+    assert(!ioaccel_res_cap_advertised(true, true, ProbeState::kValid));
+
+    // Fail-closed takeover: active ONLY in ProbeState::kValid (never kUnprobed/kProbing).
+    assert(!ioaccel_res_active(true, false, ProbeState::kUnprobed));
+    assert(!ioaccel_res_active(true, false, ProbeState::kProbing));
     assert(ioaccel_res_active(true, false, ProbeState::kValid));
     assert(!ioaccel_res_active(false, false, ProbeState::kValid));
     assert(!ioaccel_res_active(true, true, ProbeState::kValid));
