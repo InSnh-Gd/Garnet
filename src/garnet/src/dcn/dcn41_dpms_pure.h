@@ -130,7 +130,8 @@ inline void build_dmub_transmitter_control(DmubCmd *cmd, uint8_t phyId, uint8_t 
                                            uint8_t modeLaneSet, uint8_t lanes,
                                            uint32_t pixelClockKhz, uint8_t hpdSel1Based,
                                            uint8_t digFeSel, uint8_t connObjId,
-                                           uint8_t hpoInstance = 0u) {
+                                           uint8_t hpoInstance = 0u,
+                                           uint8_t txffeLaneSel = 0u) {
 	if (!cmd) return;
 	for (uint32_t i = 0u; i < 16u; ++i) cmd->dw[i] = 0u;
 	cmd->dw[0] = kDmubHdrXmit;
@@ -143,6 +144,7 @@ inline void build_dmub_transmitter_control(DmubCmd *cmd, uint8_t phyId, uint8_t 
 	             (static_cast<uint32_t>(digFeSel) << 8) |
 	             (static_cast<uint32_t>(connObjId) << 16) |
 	             (static_cast<uint32_t>(hpoInstance) << 24);
+	cmd->dw[4] = static_cast<uint32_t>(txffeLaneSel); // payload[12] = txffe_lane_sel
 }
 
 inline void build_dmub_set_pixel_clock(DmubCmd *cmd, uint32_t pixelClockKhz, uint8_t pllId,
@@ -188,13 +190,17 @@ inline bool build_phy_control_cmd(DmubCmd *cmd, const rdna4aux::ActiveOutput &ou
 
 	if (out.isDp) {
 		const bool isUhbr = rdna4aux::isUhbrRateCode(rateCode) || (out.isHpo && action == 2u);
-		const uint32_t symClkKhz = rdna4aux::linkCodeToRateKbps(rateCode) / 10u;
+		// 128b/132b UHBR uses 32-bit symbols (rate/32 -> symclk_10khz = rate_kbps/320:
+		// 31250 / 42187 / 62500); 8b/10b uses 10-bit symbols (rate/10 -> rate_kbps/100).
+		const uint32_t rawRateKbps = rdna4aux::linkCodeToRateKbps(rateCode);
+		const uint32_t symClkKhz = isUhbr ? (rawRateKbps / 32u) : (rawRateKbps / 10u);
 		uint8_t atomAction = kAtomXmitEnable;
 		uint8_t modeLaneSet = isUhbr ? static_cast<uint8_t>(kDigModeDpMst) : 0u;
 		uint8_t laneCount = lanes;
 		uint32_t pclkKhz = symClkKhz;
 		uint8_t digFeSel = 0u;
 		uint8_t hpoInstance = 0u;
+		uint8_t txffeLaneSel = 0u;
 		const uint8_t connObjId = kConnObjIdDp;
 		if (isUhbr) {
 			hpoInstance = static_cast<uint8_t>(out.isHpo ? (out.hpoLinkEnc & 3u) : (preEmph & 3u));
@@ -207,14 +213,20 @@ inline bool build_phy_control_cmd(DmubCmd *cmd, const rdna4aux::ActiveOutput &ou
 			pclkKhz = 0u;
 		} else if (action == 3u) {
 			atomAction = kAtomXmitSetDrive;
-			modeLaneSet = isUhbr
-			                  ? static_cast<uint8_t>(swing & 0x0fu) // TX FFE preset 0..15
-			                  : static_cast<uint8_t>((swing & 3u) | ((preEmph & 3u) << 3));
+			if (isUhbr) {
+				modeLaneSet = static_cast<uint8_t>(swing & 0x0fu); // TX FFE preset 0..15
+				txffeLaneSel = (lanes >= 1u && lanes <= 4u)
+				                   ? static_cast<uint8_t>((1u << lanes) - 1u)
+				                   : 0u;
+			} else {
+				modeLaneSet = static_cast<uint8_t>((swing & 3u) | ((preEmph & 3u) << 3));
+			}
 		} else {
 			return false;
 		}
 		build_dmub_transmitter_control(cmd, phyId, atomAction, modeLaneSet, laneCount,
-		                               pclkKhz, hpdSel, digFeSel, connObjId, hpoInstance);
+		                               pclkKhz, hpdSel, digFeSel, connObjId, hpoInstance,
+		                               txffeLaneSel);
 		return true;
 	}
 

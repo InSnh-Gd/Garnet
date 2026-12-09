@@ -630,13 +630,14 @@ int main() {
 		       can_hw_dpms(hpoOut, otgCtrlHpo, 1408000u),
 		       "HPO DP (OTG_OUT_MUX=2, isDp=true) is classified as DP and admitted for HW DPMS");
 
-		// UHBR10 / UHBR13.5 / UHBR20 DMUB transmitter control: digmode=5, 0-based hpoInstance, symclk=100k/135k/200k.
+		// UHBR10 / UHBR13.5 / UHBR20 DMUB transmitter control: digmode=5, 0-based hpoInstance,
+		// 128b/132b symbol clock = rate_kbps / 320 (31250 / 42187 / 62500 in 10 kHz units).
 		const uint8_t uhbrCodes[3] = {
 			rdna4aux::kDpLinkRateUhbr10,
 			rdna4aux::kDpLinkRateUhbr13_5,
 			rdna4aux::kDpLinkRateUhbr20,
 		};
-		const uint32_t wantSym[3] = { 100000u, 135000u, 200000u };
+		const uint32_t wantSym[3] = { 31250u, 42187u, 62500u };
 		for (uint32_t i = 0u; i < 3u; ++i) {
 			DmubCmd en {};
 			expect(build_phy_control_cmd(&en, hpoOut, 1u, uhbrCodes[i], 4u, 0u, 0u),
@@ -645,16 +646,41 @@ int main() {
 			       ((en.dw[1] >> 16) & 0xFFu) == 5u && ((en.dw[1] >> 24) & 0xFFu) == 4u &&
 			       en.dw[2] == wantSym[i] &&
 			       ((en.dw[3] >> 16) & 0xFFu) == kConnObjIdDp &&
-			       ((en.dw[3] >> 24) & 0xFFu) == 1u, // 0-based hpoLinkEnc=1
-			       "UHBR DMUB PHY enable encodes phy=1, mode=5, lanes=4, exact symclk, 0-based hpoInstance");
+			       ((en.dw[3] >> 24) & 0xFFu) == 1u && // 0-based hpoLinkEnc=1
+			       en.dw[4] == 0u,
+			       "UHBR DMUB PHY enable encodes phy=1, mode=5, lanes=4, rate/320 symclk, 0-based hpoInstance, zero txffe");
 		}
-		// TX FFE preset (action=3): preset in swing[3:0] (0..15) packed into mode_laneset.
-		DmubCmd ffe {};
-		expect(build_phy_control_cmd(&ffe, hpoOut, 3u, rdna4aux::kDpLinkRateUhbr20, 4u, 9u, 0u),
-		       "UHBR TX FFE drive command builds cleanly");
-		expect(((ffe.dw[1] >> 8) & 0xFFu) == 0x0Bu && ((ffe.dw[1] >> 16) & 0xFFu) == 9u &&
-		       ((ffe.dw[3] >> 24) & 0xFFu) == 1u,
-		       "UHBR TX FFE action=3 packs preset=9 and 0-based hpoInstance=1");
+		// TX FFE preset (action=3): parameterized across lane counts {1,2,4} and rates {UHBR10,13.5,20};
+		// packs preset[3:0] in mode_laneset, rate/320 symclk in dw[2], and lane bitmask in payload[12] (dw[4]).
+		const uint8_t laneCounts[3] = { 1u, 2u, 4u };
+		const uint8_t wantLaneSel[3] = { 0x01u, 0x03u, 0x0fu };
+		for (uint32_t ri = 0u; ri < 3u; ++ri) {
+			for (uint32_t li = 0u; li < 3u; ++li) {
+				const uint8_t preset = static_cast<uint8_t>((ri * 5u + li * 3u + 1u) & 0x0fu);
+				DmubCmd ffe {};
+				expect(build_phy_control_cmd(&ffe, hpoOut, 3u, uhbrCodes[ri], laneCounts[li], preset, 0u),
+				       "UHBR TX FFE drive command builds cleanly");
+				expect(((ffe.dw[1] >> 8) & 0xFFu) == 0x0Bu &&
+				       ((ffe.dw[1] >> 16) & 0xFFu) == preset &&
+				       ((ffe.dw[1] >> 24) & 0xFFu) == laneCounts[li] &&
+				       ffe.dw[2] == wantSym[ri] &&
+				       ((ffe.dw[3] >> 24) & 0xFFu) == 1u &&
+				       (ffe.dw[4] & 0xFFu) == wantLaneSel[li],
+				       "UHBR TX FFE action=3 packs preset, rate/320 symclk, hpoInstance, and txffe_lane_sel");
+			}
+		}
+		// 8b/10b DP rates retain rate_kbps / 100 symbol clock and txffe_lane_sel == 0.
+		const uint8_t dp8bCodes[4] = { 0x06u, 0x0au, 0x14u, 0x1eu };
+		const uint32_t want8bSym[4] = { 16200u, 27000u, 54000u, 81000u };
+		rdna4aux::ActiveOutput dioOut = hpoOut;
+		dioOut.isHpo = false;
+		dioOut.outMux = kOtgOutMuxDio;
+		for (uint32_t i = 0u; i < 4u; ++i) {
+			DmubCmd cmd {};
+			expect(build_phy_control_cmd(&cmd, dioOut, 1u, dp8bCodes[i], 4u, 0u, 0u) &&
+			       cmd.dw[2] == want8bSym[i] && cmd.dw[4] == 0u,
+			       "8b/10b DP PHY enable preserves rate/100 symclk and zero txffe_lane_sel");
+		}
 
 		// HPO DP stream off blanks DP_SYM32_ENC_VID_STREAM_CONTROL and disables PHY cleanly.
 		MockDpms mock;

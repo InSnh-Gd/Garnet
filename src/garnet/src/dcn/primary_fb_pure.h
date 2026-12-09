@@ -402,11 +402,40 @@ inline bool planeFormatForDepth(int32_t depth, PlaneFormatSpec *out) {
 	return false;
 }
 
-// 10-bit ARGB2101010 plane (depth 1) is only valid when the active link delivers >= 10 bpc.
+// 10-bit ARGB2101010 plane (depth 1) is valid on any >= 8-bpc link: DCN 4.1 HUBP/CNVC
+// unpacks 10-10-10-2 into the 12-bit internal pipeline and FMT spatially dithers down to
+// 8 bpc (SPATIAL8) when the wire link trains at 8 bpc. HDR10 still independently requires >= 10 bpc.
 constexpr bool depth_supported_on_link(int32_t depth, uint8_t linkBpc) {
 	if (depth == 0) return true;
-	if (depth == 1) return linkBpc >= 10u;
+	if (depth == 1) return linkBpc >= 8u;
 	return false;
+}
+
+// Allow non-console physical modes on DP or active HDMI 2.1 FRL unless garnet-same-size=1.
+constexpr bool mode_table_same_size_only(bool forceSameSize, bool canDpSwitch, bool canHdmiFrlSwitch) {
+	return forceSameSize || (!canDpSwitch && !canHdmiFrlSwitch);
+}
+
+// Primary FB accelerator-unavailable latch state: boot timeout is recoverable when late
+// GarnetAccel bind promotes to Ready; runtime GPU hang or DisplayPipe disarm stays latched.
+struct AccelLatchState {
+	bool unavailable { false };
+	bool runtimeDegraded { false };
+};
+
+inline bool sync_accel_latch(AccelLatchState *st, bool bootUnavailable,
+                             bool runtimeHung, bool runtimeDispDisarm) {
+	if (!st) return false;
+	const bool prev = st->unavailable;
+	if (runtimeHung || runtimeDispDisarm) {
+		st->runtimeDegraded = true;
+		st->unavailable = true;
+	} else if (bootUnavailable) {
+		st->unavailable = true;
+	} else if (!st->runtimeDegraded) {
+		st->unavailable = false;
+	}
+	return st->unavailable != prev;
 }
 
 // IODetailedTimingInformationV2 color fields matching IOGraphicsTypes.h enums.
@@ -574,6 +603,22 @@ constexpr uint16_t kRangeColorimetrySdrBase =
 	0x0001u /* kIORangeColorimetryNativeRGB (required by CoreDisplay DP SDR/HDR10) */ |
 	0x0002u /* kIORangeColorimetrysRGB */ |
 	0x0080u /* kIORangeColorimetryBT709 (required by CoreDisplay HDMI SDR) */;
+
+// Scale IODisplayTimingRangeV2.maxBandwidth to match the DSC-backed pixel-clock ceiling
+// when DP DSC is statically validated so CoreDisplay does not prune high-refresh DSC timings
+// whose IOFBModes entries carry dscCompressedBitsPerPixel == 0.
+inline uint64_t effectiveMaxBandwidthBps(uint64_t rawBwBps, uint64_t maxPixelClockHz,
+                                         bool dscEffective, uint8_t sinkMaxBpc,
+                                         uint8_t gatedLinkBpcCap) {
+	if (!dscEffective || maxPixelClockHz == 0ULL) return rawBwBps;
+	const uint8_t rawBpc = (sinkMaxBpc < gatedLinkBpcCap) ? sinkMaxBpc : gatedLinkBpcCap;
+	const uint64_t effBpc = (rawBpc >= 12u) ? 12ULL : ((rawBpc >= 10u) ? 10ULL : 8ULL);
+	const uint64_t bpp = effBpc * 3ULL;
+	const uint64_t dscBwBps = (maxPixelClockHz <= UINT64_MAX / bpp)
+	                              ? (maxPixelClockHz * bpp)
+	                              : UINT64_MAX;
+	return (dscBwBps > rawBwBps) ? dscBwBps : rawBwBps;
+}
 
 inline TimingRangeCaps buildTimingRangeCaps(uint8_t sinkMaxBpc, uint8_t linkBpcCap,
                                             const rdna4edidmodes::CtaColorCaps &cta,
@@ -1531,21 +1576,34 @@ inline bool modeInfoForId(const ModeTable &t, int32_t modeId, ModeInfoSummary *o
 
 inline bool pixelSpecForMode(const ModeTable &t, int32_t modeId, int32_t depth,
                              bool isSystemAperture, PixelSpec *out,
-                             bool allow30 = false) {
+                             bool allow30 = false,
+                             bool physicalConsoleOnly = false) {
 	if (!out || !isSystemAperture) return false;
 	if (depth != 0 && !(depth == 1 && allow30)) return false;
 	rdna4edidmodes::DetailedTiming m {};
 	if (!modeForId(t, modeId, &m)) return false;
 
+	uint32_t effWidth = m.width;
+	if (!physicalConsoleOnly) {
+		InstalledMode im {};
+		if (installedModeForId(t, modeId, &im) && im.nominalWidth() > effWidth) {
+			effWidth = im.nominalWidth();
+		}
+	}
+
 	*out = PixelSpec {};
-	const uint32_t minBytes = m.width * 4u;
+	const uint64_t minBytes64 = static_cast<uint64_t>(effWidth) * 4ULL;
+	if (minBytes64 == 0ULL || minBytes64 > UINT32_MAX - 255ULL) return false;
+	const uint32_t minBytes = static_cast<uint32_t>(minBytes64);
 	if (m.width == t.consoleWidth && m.height == t.consoleHeight &&
 	    t.consoleRowBytes >= minBytes) {
 		out->bytesPerRow = t.consoleRowBytes;
 	} else {
 		out->bytesPerRow = (minBytes + 255u) & ~255u;
 	}
-	out->bytesPerPlane = out->bytesPerRow * m.height;
+	const uint64_t planeBytes64 = static_cast<uint64_t>(out->bytesPerRow) * static_cast<uint64_t>(m.height);
+	if (planeBytes64 == 0ULL || planeBytes64 > UINT32_MAX) return false;
+	out->bytesPerPlane = static_cast<uint32_t>(planeBytes64);
 	out->bitsPerPixel = 32u;
 	out->pixelType = 2u;  // kIORGBDirectPixels
 	out->componentCount = 3u;

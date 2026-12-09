@@ -483,10 +483,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
             const uint32_t clearBytes = (clearBytes64 > 0xFFFFFFFFull)
                                             ? 0xFFFFFFFFu
                                             : static_cast<uint32_t>(clearBytes64);
-            clearConsoleVram(clearBytes);
             PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-depth", fMaxDispClkKhz, fMaxDppClkKhz };
             const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
             if (rdna4modeset::programPlaneFormat(hw, otg, static_cast<int32_t>(depth))) {
+                clearConsoleVram(clearBytes);
                 rc = kIOReturnSuccess;
                 RDNA4LOG("primary-fb: programmed OTG%u plane depth=%d (hubpFmt=%u cnvcFmt=%u)",
                          otg, static_cast<int>(depth), pf.hubpFmt, pf.cnvcFmt);
@@ -550,7 +550,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
 
     rdna4fbprimary::PixelSpec targetPx {};
     const bool haveTargetPx = rdna4fbprimary::pixelSpecForMode(
-        fModes, modeId, depth, /*isSystemAperture=*/true, &targetPx, allow30);
+        fModes, modeId, depth, /*isSystemAperture=*/true, &targetPx, allow30,
+        /*physicalConsoleOnly=*/true);
     const uint64_t targetPlaneBytes = haveTargetPx
         ? static_cast<uint64_t>(targetPx.bytesPerRow) * static_cast<uint64_t>(targetPx.activeHeight)
         : 0ull;
@@ -709,9 +710,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     IOReturn rc = kIOReturnUnsupported;
 
     if (fActiveOutput.isDp) {
-        if (needConsoleClear) {
-            clearConsoleVram(clearBytes);
-        }
         // Bracket DP AUX so in-flight DDC/CI yields cleanly during link training & modeset.
         rdna4dcn::ddc_aux_set_modeset_active(lockedAux, true);
 
@@ -790,7 +788,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
 
         const rdna4hdmi::HdmiModePlan plan = rdna4dcn::planHdmiRuntimeMode(
             timing, fHdmiCaps, fScdcProbe, wantBpc, wantHdr, /*dscBppX16=*/0u,
-            /*allowSdrBpcFallback=*/(depth == 0));
+            /*allowSdrBpcFallback=*/!wantHdr);
         if (plan.status != rdna4hdmi::HdmiPlanStatus::Ok ||
             !rdna4fbprimary::depth_supported_on_link(static_cast<int32_t>(depth), plan.bpc)) {
             RDNA4LOG("primary-fb: HDMI plan rejected %ux%u@%u.%03uHz depth=%d wantBpc=%u planBpc=%u hdr=%u (planStatus=%u)",
@@ -805,9 +803,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             RDNA4LOG("primary-fb: HDMI SDR %ux%u@%u.%03uHz fell back %u->%u bpc TMDS",
                      timing.width, timing.height, refreshMilliHz / 1000u, refreshMilliHz % 1000u,
                      static_cast<unsigned>(wantBpc), static_cast<unsigned>(plan.bpc));
-        }
-        if (needConsoleClear) {
-            clearConsoleVram(clearBytes);
         }
 
         rdna4hdmi::HdmiRoute route {};
@@ -860,6 +855,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     }
 
     if (rc == kIOReturnSuccess) {
+        if (needConsoleClear) {
+            clearConsoleVram(clearBytes);
+        }
         if (targetPx.activeWidth != fConsoleW || targetPx.activeHeight != fConsoleH ||
             targetPx.bytesPerRow != fConsoleRow) {
             fConsoleW              = targetPx.activeWidth;

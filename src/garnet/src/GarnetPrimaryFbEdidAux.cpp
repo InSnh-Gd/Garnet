@@ -586,6 +586,13 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
         if (kbps > 0ULL) maxBwBps = kbps * 1000ULL;
     }
     const uint8_t gatedColorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
+    const bool dpDscUsable =
+        isDp && canDpSwitch && fDpcdCaps.valid && fDpcdCaps.dscSupported &&
+        rdna4modeset::validateDscSinkStatic(fDpcdCaps, 8u, 8u * 16u, nullptr, allowOdm);
+    if (dpDscUsable) {
+        maxBwBps = rdna4fbprimary::effectiveMaxBandwidthBps(
+            maxBwBps, maxPclk, /*dscEffective=*/true, sinkBpc, gatedColorCap);
+    }
     const rdna4fbprimary::TimingRangeCaps caps =
         rdna4fbprimary::buildTimingRangeCaps(
             sinkBpc, gatedColorCap, fCtaCaps, maxPclk, maxBwBps, allowHdr10);

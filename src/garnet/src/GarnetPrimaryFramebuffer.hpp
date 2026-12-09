@@ -20,6 +20,7 @@ class GarnetDriver;
 // when GARNET_BOOTKC_LATEBIND=1).
 void     garnet_primary_fb_notify_driver_ready(GarnetDriver *driver);
 void     garnet_primary_fb_notify_accel_unavailable(GarnetDriver *driver);
+void     garnet_primary_fb_notify_accel_available(GarnetDriver *driver);
 void     garnet_primary_fb_notify_sleep(GarnetDriver *driver, bool enteringSleep);
 void     garnet_primary_fb_notify_wake(GarnetDriver *driver);
 void     garnet_primary_fb_on_shutdown(GarnetDriver *driver, uint32_t specifier);
@@ -157,6 +158,7 @@ public:
     // Non-virtual lifecycle & subsystem helpers across the 6 Primary FB TUs.
     void     onDriverReady(GarnetDriver *driver);
     void     onAccelUnavailable(GarnetDriver *driver);
+    void     onAccelAvailable(GarnetDriver *driver);
     void     onSystemSleep(GarnetDriver *driver, bool enteringSleep);
     void     onSystemWake(GarnetDriver *driver);
     void     onSystemShutdown(GarnetDriver *driver, uint32_t specifier);
@@ -356,6 +358,7 @@ private:
     rdna4fbprimary::DesktopMetalGateIn fDesktopMetalGate {};
     bool                        fAccelUnavailable { false };
     bool                        fAccelUnavailNotified { false };
+    bool                        fAccelRuntimeDegraded { false };
     bool                        fAllow30Bit   { false };
     bool                        fHdrAdvOn     { false };
     bool                        fHdr10Gate    { false };

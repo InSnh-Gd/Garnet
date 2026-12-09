@@ -1613,8 +1613,17 @@ int main() {
 			       "pixelSpecForMode resolves scaled InstalledMode");
 			expect_u("scaled pixelSpec activeWidth stays physical 3840", px.activeWidth, 3840u);
 			expect_u("scaled pixelSpec activeHeight stays physical 2160", px.activeHeight, 2160u);
+			const uint32_t effW = (pair[0] > 3840u) ? pair[0] : 3840u;
+			const uint32_t wantRow = ((effW * 4u) + 255u) & ~255u;
+			expect_u("scaled pixelSpec bytesPerRow covers max(physical, nominal) aligned to 256B",
+			         px.bytesPerRow, wantRow);
 			expect(static_cast<uint64_t>(px.bytesPerPlane) <= kMaxFullBarConsoleApertureBytes,
 			       "scaled pixelSpec plane bytes stay within 64 MiB physical aperture");
+			PixelSpec physPx {};
+			expect(pixelSpecForMode(scTbl, static_cast<int32_t>(outSdr.modeId), 1, true, &physPx,
+			                        /*allow30=*/true, /*physicalConsoleOnly=*/true),
+			       "physicalConsoleOnly pixelSpecForMode resolves physical console pitch");
+			expect_u("physicalConsoleOnly bytesPerRow stays physical 3840*4", physPx.bytesPerRow, 3840u * 4u);
 
 			// Paired scaled HDR10 variant (dynamicRange=2) also accepted and marked HDR10.
 			c.modeId = nextId++;
@@ -1877,18 +1886,24 @@ int main() {
 		       "FB does not replay pinned endpoint 2 onto unrelated endpoint 0");
 	}
 
-	// 9. depth_supported_on_link fail-closed invariant for 10-bit depth=1 vs 8-bpc link fallback.
+	// 9. depth_supported_on_link invariant: 10-bit ARGB2101010 plane is supported on >=8-bpc links
+	//    (DCN FMT spatially dithers to 8-bpc wire), rejected on <8-bpc; HDR10 still requires >=10 bpc.
 	{
 		expect(rdna4fbprimary::depth_supported_on_link(0, 6u), "depth 0 valid on 6-bpc link");
 		expect(rdna4fbprimary::depth_supported_on_link(0, 8u), "depth 0 valid on 8-bpc link");
 		expect(rdna4fbprimary::depth_supported_on_link(0, 10u), "depth 0 valid on 10-bpc link");
 		expect(rdna4fbprimary::depth_supported_on_link(0, 12u), "depth 0 valid on 12-bpc link");
 		expect(!rdna4fbprimary::depth_supported_on_link(1, 6u), "depth 1 rejected on 6-bpc link");
-		expect(!rdna4fbprimary::depth_supported_on_link(1, 8u), "depth 1 rejected on 8-bpc link");
+		expect(rdna4fbprimary::depth_supported_on_link(1, 8u), "depth 1 accepted on 8-bpc link via FMT spatial dithering");
 		expect(rdna4fbprimary::depth_supported_on_link(1, 10u), "depth 1 accepted on 10-bpc link");
 		expect(rdna4fbprimary::depth_supported_on_link(1, 12u), "depth 1 accepted on 12-bpc link");
 		expect(!rdna4fbprimary::depth_supported_on_link(-1, 10u), "negative depth rejected");
 		expect(!rdna4fbprimary::depth_supported_on_link(2, 10u), "out-of-range depth rejected");
+		rdna4edidmodes::CtaColorCaps ctaHdr { true, 0x05u, 0x01u, 0x60u, 0x60u, 0x04u };
+		expect(!rdna4fbprimary::hdr10_preconditions_met(true, ctaHdr, 8u, 1, true),
+		       "HDR10 signaling still strictly requires >=10-bpc wire link");
+		expect(rdna4fbprimary::hdr10_preconditions_met(true, ctaHdr, 10u, 1, true),
+		       "HDR10 signaling admitted on 10-bpc wire link");
 	}
 
 	// 10. DisplayID 2.0 Type X high-refresh mode catalog + UHBR TimingRange bandwidth reporting.
@@ -1943,6 +1958,134 @@ int main() {
 		       trUhbr20.supportedBitsPerColorComponent == (0x0002u | 0x0004u) &&
 		       trUhbr20.supportedDynamicRangeModes == (0x0001u | 0x0002u),
 		       "UHBR20 TimingRange exposes 2.5 GHz pixel clock and 10bpc HDR10");
+	}
+
+	// 11. Parameterized DSC maxBandwidth scaling across HBR2/HBR3/UHBR + 8/10/12 bpc.
+	{
+		struct LinkProfile {
+			uint64_t rawBwBps;
+			uint64_t dscMaxPclkHz;
+		};
+		const LinkProfile profiles[] = {
+			{ rdna4aux::payloadKbps8b10b(0x14u, 4u) * 1000ULL, 1720000000ULL }, // HBR2 4L
+			{ rdna4aux::payloadKbps8b10b(0x1eu, 4u) * 1000ULL, 2720000000ULL }, // HBR3 4L
+			{ rdna4aux::payloadKbps128b132b(rdna4aux::kDpLinkRateUhbr10, 4u) * 1000ULL, 2720000000ULL },
+			{ rdna4aux::payloadKbps128b132b(rdna4aux::kDpLinkRateUhbr13_5, 4u) * 1000ULL, 2720000000ULL },
+			{ rdna4aux::payloadKbps128b132b(rdna4aux::kDpLinkRateUhbr20, 4u) * 1000ULL, 2000000000ULL }, // raw > pclk*24
+		};
+		const uint8_t bpcs[] = { 8u, 10u, 12u };
+		for (const auto &lp : profiles) {
+			for (uint8_t sinkBpc : bpcs) {
+				for (uint8_t capBpc : bpcs) {
+					expect(effectiveMaxBandwidthBps(lp.rawBwBps, lp.dscMaxPclkHz, false, sinkBpc, capBpc) == lp.rawBwBps,
+					       "non-DSC keeps raw link bandwidth untouched");
+					const uint8_t effBpc = (sinkBpc < capBpc) ? sinkBpc : capBpc;
+					const uint64_t scaled = effectiveMaxBandwidthBps(lp.rawBwBps, lp.dscMaxPclkHz, true, sinkBpc, capBpc);
+					const uint64_t wantMin = lp.dscMaxPclkHz * static_cast<uint64_t>(effBpc) * 3ULL;
+					expect(scaled >= lp.rawBwBps && scaled >= wantMin,
+					       "DSC effectiveMaxBandwidthBps covers max(rawBw, maxPclk * effBpc * 3)");
+					expect(scaled == ((wantMin > lp.rawBwBps) ? wantMin : lp.rawBwBps),
+					       "DSC effectiveMaxBandwidthBps equals exact bounded ceiling");
+				}
+			}
+		}
+		// HBR3 + DSC + 10 bpc admits high-refresh 4K timings (100/120/144/160/240Hz) when dscBpp == 0.
+		const uint64_t hbr3Raw = rdna4aux::payloadKbps8b10b(0x1eu, 4u) * 1000ULL;
+		const uint64_t hbr3Dsc10 = effectiveMaxBandwidthBps(hbr3Raw, 2720000000ULL, true, 10u, 10u);
+		expect(hbr3Dsc10 >= 1398400000ULL * 30ULL && hbr3Dsc10 >= 2200000000ULL * 30ULL,
+		       "HBR3+DSC 10-bpc maxBandwidth covers 4K@160Hz and 4K@240Hz at 30 bpp");
+	}
+
+	// 12. Upscaled HiDPI rowBytes across 5K base timing (7680x4320 HiDPI on 5120x2880 physical):
+	//     CoreDisplay gets nominal-width rowBytes while physicalConsoleOnly keeps aperture <= 64 MiB.
+	{
+		ModeTable tbl5k {};
+		uint8_t dummyEdid[128] {};
+		buildModeTable(dummyEdid, 0u, 5120u, 2880u, 5120u * 4u, &tbl5k,
+		               2720000000ULL, false, false, true, kMaxFullBarConsoleApertureBytes,
+		               false, /*allowScaledModes=*/true);
+		DetailedTimingValidationCaps vcaps {};
+		vcaps.maxPixelClockHz        = 2720000000ULL;
+		vcaps.maxApertureBytes       = kMaxFullBarConsoleApertureBytes;
+		vcaps.consoleWidth           = 5120u;
+		vcaps.consoleHeight          = 2880u;
+		vcaps.consoleRowBytes        = 5120u * 4u;
+		vcaps.supportedPixelEncoding = 0x0001u;
+		vcaps.supportedBpc           = 0x0006u;
+		vcaps.supportedColorimetry   = kRangeColorimetrySdrBase;
+		vcaps.supportedDynamicRange  = 0x0001u;
+		vcaps.allow30Bit             = true;
+		vcaps.dscSupported           = true;
+		vcaps.allowScaledModes       = true;
+
+		DetailedTimingCandidate c8kOn5k {};
+		c8kOn5k.modeId                = 0x80001200u;
+		c8kOn5k.horizontalScaled      = 7680u;
+		c8kOn5k.verticalScaled        = 4320u;
+		c8kOn5k.pixelClockHz          = 940000000ULL;
+		c8kOn5k.hActive               = 5120u; c8kOn5k.hBlank = 160u; c8kOn5k.hSyncOffset = 48u; c8kOn5k.hSyncWidth = 32u;
+		c8kOn5k.vActive               = 2880u; c8kOn5k.vBlank = 82u;  c8kOn5k.vSyncOffset = 3u;  c8kOn5k.vSyncWidth = 5u;
+		c8kOn5k.hSyncConfig           = 1u;    c8kOn5k.vSyncConfig = 1u;
+		c8kOn5k.numLinks              = 2u;
+		c8kOn5k.pixelEncoding         = 0x0001u;
+		c8kOn5k.bitsPerColorComponent = 0x0004u;
+		c8kOn5k.colorimetry           = 0x0001u;
+		c8kOn5k.dynamicRange          = 0x0001u;
+		InstalledMode im {};
+		expect(validateDetailedTimingCandidate(c8kOn5k, vcaps, &im) && upsertInstalledMode(tbl5k, im),
+		       "7680x4320 HiDPI on 5120x2880 physical timing validates and installs");
+		PixelSpec cdPx {}, physPx {};
+		expect(pixelSpecForMode(tbl5k, static_cast<int32_t>(im.modeId), 1, true, &cdPx, true, false),
+		       "CoreDisplay pixelSpecForMode resolves 7680x4320 on 5K");
+		expect_u("CoreDisplay rowBytes >= 7680*4 (30720)", cdPx.bytesPerRow, 7680u * 4u);
+		expect(pixelSpecForMode(tbl5k, static_cast<int32_t>(im.modeId), 1, true, &physPx, true, true),
+		       "physicalConsoleOnly pixelSpecForMode resolves 5K physical surface");
+		expect_u("physicalConsoleOnly rowBytes stays 5120*4", physPx.bytesPerRow, 5120u * 4u);
+		expect(static_cast<uint64_t>(physPx.bytesPerPlane) <= kMaxFullBarConsoleApertureBytes,
+		       "5K physical plane fits 64 MiB console aperture even when scaled to 7680x4320");
+	}
+
+	// 13. HDMI 2.1 FRL sameSizeOnly policy (all 8 boolean combinations).
+	{
+		for (int f = 0; f <= 1; ++f) {
+			for (int dp = 0; dp <= 1; ++dp) {
+				for (int frl = 0; frl <= 1; ++frl) {
+					const bool got = mode_table_same_size_only(f != 0, dp != 0, frl != 0);
+					const bool want = (f != 0) || (dp == 0 && frl == 0);
+					expect(got == want, "mode_table_same_size_only unlocks DP and active HDMI 2.1 FRL unless forced");
+				}
+			}
+		}
+	}
+
+	// 14. AccelLatchState: boot-timeout fAccelUnavailable recovers cleanly on late GarnetAccel bind,
+	//     while runtime GPU hang or DisplayPipe auto-disarm remains permanently latched.
+	{
+		AccelLatchState st {};
+		expect(!sync_accel_latch(&st, false, false, false) && !st.unavailable && !st.runtimeDegraded,
+		       "healthy boot starts with accel available");
+		expect(sync_accel_latch(&st, true, false, false) && st.unavailable && !st.runtimeDegraded,
+		       "boot HoldTimeout/AccelTimeout sets unavailable without runtimeDegraded");
+		expect(!sync_accel_latch(&st, true, false, false) && st.unavailable,
+		       "repeated bootUnavailable poll is idempotent");
+		expect(sync_accel_latch(&st, false, false, false) && !st.unavailable && !st.runtimeDegraded,
+		       "late GarnetAccel bind clears fAccelUnavailable cleanly");
+
+		// Runtime GPU hang stays latched even after bootUnavailable clears.
+		AccelLatchState hung {};
+		expect(sync_accel_latch(&hung, true, false, false) && hung.unavailable,
+		       "boot timeout followed by runtime hang transitions cleanly");
+		expect(!sync_accel_latch(&hung, true, true, false) && hung.unavailable && hung.runtimeDegraded,
+		       "runtime GPU hang sets runtimeDegraded even when already unavailable from boot timeout");
+		expect(!sync_accel_latch(&hung, false, false, false) && hung.unavailable && hung.runtimeDegraded,
+		       "runtime GPU hang never clears on late accel bind");
+
+		// Runtime DisplayPipe auto-disarm stays permanently latched too.
+		AccelLatchState disarm {};
+		expect(sync_accel_latch(&disarm, false, false, true) && disarm.unavailable && disarm.runtimeDegraded,
+		       "DisplayPipe auto-disarm latches runtimeDegraded");
+		expect(!sync_accel_latch(&disarm, false, false, false) && disarm.unavailable && disarm.runtimeDegraded,
+		       "DisplayPipe auto-disarm never clears");
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

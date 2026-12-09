@@ -87,12 +87,19 @@ const char *gammaScalePropertyKey(IOSelect attribute) {
     }
 }
 
+bool uhbr_boot_arg_allowed() {
+    uint32_t arg = 1u;
+    const bool present = PE_parse_boot_argn("garnet-uhbr", &arg, sizeof(arg));
+    return rdna4uhbr::boot_arg_enabled(present, arg);
+}
+
 uint64_t compute_max_pixel_clock_hz(const rdna4aux::ActiveOutput &activeOut,
                                     const rdna4aux::DpcdCaps &dpcd,
                                     const rdna4hdmiauto::HdmiSinkCaps &hdmiCaps,
                                     uint32_t maxDispClkKhz, uint32_t maxDppClkKhz) {
     const bool canDpSwitch = activeOut.found && activeOut.isDp && activeOut.auxValid && dpcd.valid;
     const bool allowOdm = canDpSwitch && rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
+    const bool allowUhbr = uhbr_boot_arg_allowed();
     uint64_t maxPclk = 600000000ULL;
     if (activeOut.found && !activeOut.isDp) {
         rdna4fbprimary::hdmiNonFrlTimingLimits(
@@ -100,7 +107,7 @@ uint64_t compute_max_pixel_clock_hz(const rdna4aux::ActiveOutput &activeOut,
     }
     if (canDpSwitch) {
         maxPclk = rdna4modeset::maxSupportedPixelClockHz(
-            dpcd, maxDispClkKhz, maxDppClkKhz, true, true, allowOdm);
+            dpcd, maxDispClkKhz, maxDppClkKhz, true, true, allowOdm, allowUhbr);
     } else if (activeOut.found && !activeOut.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
                rdna4dcn::hdmiFrlPhyReady() &&
                hdmiCaps.valid && hdmiCaps.isHdmi && hdmiCaps.hasHfVsdb &&
@@ -254,12 +261,22 @@ bool AMDGarnetPrimaryFramebuffer::desktopMetalBackedLocked() const {
 }
 
 void AMDGarnetPrimaryFramebuffer::syncAccelUnavailableLocked() {
-    if (fAccelUnavailable || (!garnet_boot_accel_unavailable() && !amdgpu::n1c_hung())) {
+    const bool runtimeHung = amdgpu::n1c_hung();
+    const bool runtimeDispDisarm = !runtimeHung && rdna4disp_pipe_adopted() && !rdna4disp_is_armed();
+    rdna4fbprimary::AccelLatchState st { fAccelUnavailable, fAccelRuntimeDegraded };
+    const bool changed = rdna4fbprimary::sync_accel_latch(
+        &st, garnet_boot_accel_unavailable(), runtimeHung, runtimeDispDisarm);
+    fAccelUnavailable = st.unavailable;
+    fAccelRuntimeDegraded = st.runtimeDegraded;
+    if (!changed) {
         return;
     }
-    fAccelUnavailable = true;
-    if (amdgpu::n1c_hung() || !fHdrMetaValid) {
-        fHdrRequested = false;
+    if (fAccelUnavailable) {
+        if (runtimeHung || !fHdrMetaValid) {
+            fHdrRequested = false;
+        }
+    } else {
+        fAccelUnavailNotified = false;
     }
     if (rdna4fbprimary::desktop_metal_accel_allowed(fDesktopMetalGate)) {
         rebuildModeTableLocked();
@@ -632,13 +649,17 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
 
     uint64_t maxPixClkHz = 600000000ULL;
     const bool allowOdm = canDpSwitch && rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
+    const bool allowUhbr = uhbr_boot_arg_allowed();
+    const bool canHdmiFrlSwitch =
+        fActiveOutput.found && !fActiveOutput.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
+        rdna4dcn::hdmiFrlPhyReady() &&
+        fHdmiCaps.valid && fHdmiCaps.isHdmi && fHdmiCaps.hasHfVsdb &&
+        fHdmiCaps.maxFrlRateCode > 0u;
     if (canDpSwitch) {
         maxPixClkHz = rdna4modeset::maxSupportedPixelClockHz(
-            fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, /*allowRetrain=*/true, /*allowDsc=*/true, allowOdm);
-    } else if (fActiveOutput.found && !fActiveOutput.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
-               rdna4dcn::hdmiFrlPhyReady() &&
-               fHdmiCaps.valid && fHdmiCaps.isHdmi && fHdmiCaps.hasHfVsdb &&
-               fHdmiCaps.maxFrlRateCode > 0u) {
+            fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, /*allowRetrain=*/true, /*allowDsc=*/true,
+            allowOdm, allowUhbr);
+    } else if (canHdmiFrlSwitch) {
         const uint8_t maxCode = (fHdmiCaps.maxFrlRateCode <= 6u) ? fHdmiCaps.maxFrlRateCode : 6u;
         const rdna4hdmi::FrlRateSpec spec =
             rdna4hdmi::frl_rate_spec(rdna4hdmi::frl_rate_from_code(maxCode));
@@ -657,9 +678,10 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
     uint32_t sameSizeArg = 0u;
     const bool forceSameSize =
         PE_parse_boot_argn("garnet-same-size", &sameSizeArg, sizeof(sameSizeArg)) && sameSizeArg != 0u;
-    // Allow physical resolution switches on DP whenever the linear surface fits inside fConsoleLen;
-    // keep HDMI and explicit garnet-same-size=1 locked to the boot console dimensions.
-    const bool sameSizeOnly = forceSameSize || !canDpSwitch;
+    // Allow physical resolution switches on DP and active HDMI 2.1 FRL whenever the surface fits fConsoleLen;
+    // keep legacy HDMI TMDS and explicit garnet-same-size=1 locked to the boot console dimensions.
+    const bool sameSizeOnly = rdna4fbprimary::mode_table_same_size_only(
+        forceSameSize, canDpSwitch, canHdmiFrlSwitch);
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
     const bool allow30 = allow30BitLocked();
     const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
@@ -932,6 +954,9 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
     __atomic_fetch_add(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
     IOLockLock(fFbLock);
     const bool bootAllowed = rdna4fbprimary::desktop_metal_accel_allowed(fDesktopMetalGate);
+    if (runtimeDegrade) {
+        fAccelRuntimeDegraded = true;
+    }
     if (!fAccelUnavailNotified) {
         fAccelUnavailNotified = true;
         fAccelUnavailable = true;
@@ -976,6 +1001,49 @@ void AMDGarnetPrimaryFramebuffer::onAccelUnavailable(GarnetDriver *driver) {
                  runtimeHung ? "runtime GPU HUNG latched"
                              : (runtimeDispDisarm ? "DisplayPipe auto-disarmed"
                                                   : "boot sequence finished without armed accelerator"));
+        if (controllerUp && connected) {
+            fireConnectInterrupt();
+        }
+    }
+}
+
+void AMDGarnetPrimaryFramebuffer::onAccelAvailable(GarnetDriver *driver) {
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fFbLock) return;
+    if (fPci && driver && driver->pci() && driver->pci() != fPci) return;
+
+    const bool runtimeHung = amdgpu::n1c_hung();
+    const bool runtimeDispDisarm = !runtimeHung && rdna4disp_pipe_adopted() && !rdna4disp_is_armed();
+    bool shouldPublish = false;
+    bool controllerUp = false;
+    bool connected = false;
+    __atomic_fetch_add(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
+    IOLockLock(fFbLock);
+    rdna4fbprimary::AccelLatchState st { fAccelUnavailable, fAccelRuntimeDegraded };
+    const bool changed = rdna4fbprimary::sync_accel_latch(
+        &st, garnet_boot_accel_unavailable(), runtimeHung, runtimeDispDisarm);
+    fAccelUnavailable = st.unavailable;
+    fAccelRuntimeDegraded = st.runtimeDegraded;
+    if (changed && !fAccelUnavailable) {
+        fAccelUnavailNotified = false;
+        if (rdna4fbprimary::desktop_metal_accel_allowed(fDesktopMetalGate)) {
+            rebuildModeTableLocked();
+            rdna4edidmodes::DetailedTiming tmp {};
+            if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &tmp)) {
+                fCurrentMode = static_cast<IODisplayModeID>(fModes.activeModeId);
+            }
+            publishActiveModeDimsLocked();
+            shouldPublish = true;
+            controllerUp = fControllerUp;
+            connected = fDisplayConnected;
+        }
+    }
+    IOLockUnlock(fFbLock);
+    __atomic_fetch_sub(&fTransitionCount, 1u, __ATOMIC_ACQ_REL);
+
+    if (shouldPublish) {
+        publishTimingRangeProperty();
+        reprogramCursorAfterModeset();
+        RDNA4LOG("primary-fb: late accelerator bind recovered; re-enabling Metal-backed modes, 30-bit FB, and HiDPI scaler");
         if (controllerUp && connected) {
             fireConnectInterrupt();
         }
@@ -1120,7 +1188,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
     }
 
     rdna4fbprimary::PixelSpec px {};
-    const bool pxOk = rdna4fbprimary::pixelSpecForMode(fModes, displayMode, depth, true, &px, allow30);
+    const bool pxOk = rdna4fbprimary::pixelSpecForMode(
+        fModes, displayMode, depth, true, &px, allow30, /*physicalConsoleOnly=*/true);
     const uint64_t planeBytes64 = pxOk
         ? static_cast<uint64_t>(px.bytesPerRow) * static_cast<uint64_t>(px.activeHeight)
         : 0ull;
@@ -1233,6 +1302,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
                     rc = kIOReturnIOError;
                 }
             } else {
+                if (depth == 1 && fLinkBpc < 10u) {
+                    RDNA4LOG("primary-fb: accepted depth=1 on %u-bpc link via FMT spatial dithering",
+                             static_cast<unsigned>(fLinkBpc));
+                }
                 fCurrentMode  = displayMode;
                 fCurrentDepth = depth;
                 publishActiveModeDimsLocked();
@@ -2165,6 +2238,15 @@ void garnet_primary_fb_notify_accel_unavailable(GarnetDriver *driver) {
         driver ? retain_primary_fb_for_driver(driver) : retain_primary_fb();
     if (fb) {
         fb->onAccelUnavailable(driver);
+        fb->release();
+    }
+}
+
+void garnet_primary_fb_notify_accel_available(GarnetDriver *driver) {
+    AMDGarnetPrimaryFramebuffer *fb =
+        driver ? retain_primary_fb_for_driver(driver) : retain_primary_fb();
+    if (fb) {
+        fb->onAccelAvailable(driver);
         fb->release();
     }
 }

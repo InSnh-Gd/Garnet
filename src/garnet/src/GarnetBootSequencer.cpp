@@ -809,6 +809,7 @@ void garnet_boot_on_accel_started(bool ok) {
         if (drv) {
             garnet_accel_link::withdraw_offer(drv);
             publish_status(drv, lateSnap);
+            garnet_primary_fb_notify_accel_available(drv);
             BTLOG("late GarnetAccel bind promoted state=%s", garnetboot::state_token(lateSnap.state));
         }
         if (svc) svc->release();

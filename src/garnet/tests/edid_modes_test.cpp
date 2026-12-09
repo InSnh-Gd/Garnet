@@ -625,6 +625,50 @@ int main() {
 		expect(hasType5, "DisplayID 1.x Type V (0x11) 2560x1440@165Hz in HF-EEODB block 5 parsed");
 	}
 
+	// CTA-861 Video Data Block with >16 SVDs must not truncate trailing high-refresh VICs.
+	{
+		uint8_t edid[256] {};
+		edid[0] = 0x00; edid[1] = 0xFF; edid[2] = 0xFF; edid[3] = 0xFF;
+		edid[4] = 0xFF; edid[5] = 0xFF; edid[6] = 0xFF; edid[7] = 0x00;
+		edid[18] = 1; edid[19] = 4; edid[20] = 0xA5;
+		edid[126] = 1;
+		// Base DTD 0: 3840x2160@60
+		uint8_t *d = edid + 54;
+		d[0] = static_cast<uint8_t>(53325u & 0xFFu); d[1] = static_cast<uint8_t>(53325u >> 8);
+		d[2] = static_cast<uint8_t>(3840u & 0xFFu); d[3] = static_cast<uint8_t>(160u & 0xFFu);
+		d[4] = static_cast<uint8_t>(((3840u >> 8) << 4) | (160u >> 8));
+		d[5] = static_cast<uint8_t>(2160u & 0xFFu); d[6] = static_cast<uint8_t>(62u & 0xFFu);
+		d[7] = static_cast<uint8_t>(((2160u >> 8) << 4) | (62u >> 8));
+		d[8] = 48u; d[9] = 32u; d[10] = static_cast<uint8_t>((3u << 4) | 5u);
+		d[17] = 0x1Au;
+		fix_checksum(edid);
+
+		// 24 distinct CTA SVDs with high-refresh 4K VICs (117 = 4K@100, 118 = 4K@120) placed at slots 22 & 23 (>16).
+		static constexpr uint8_t kVics[24] = {
+			1u, 2u, 3u, 4u, 16u, 17u, 18u, 19u,
+			31u, 32u, 33u, 34u, 60u, 61u, 62u, 63u,
+			64u, 93u, 94u, 95u, 96u, 97u, 117u, 118u
+		};
+		uint8_t *cta = edid + 128;
+		cta[0] = 0x02; cta[1] = 0x03; cta[2] = static_cast<uint8_t>(4u + 1u + sizeof(kVics)); cta[3] = 0x00;
+		cta[4] = static_cast<uint8_t>((2u << 5) | sizeof(kVics));
+		for (size_t i = 0u; i < sizeof(kVics); ++i) cta[5u + i] = kVics[i];
+		fix_checksum(cta);
+
+		rdna4edidmodes::ModeList ml {};
+		(void)rdna4edidmodes::build(edid, sizeof(edid), 3840u, 2160u, 15360u, ml,
+		                            2500000000ULL, /*sameSizeOnly=*/false, /*synthesizeRefreshSteps=*/false);
+		bool has4k100 = false, has4k120 = false;
+		for (size_t i = 0u; i < ml.count; ++i) {
+			const auto &tm = ml.modes[i].timing;
+			const uint32_t hz = (tm.refreshMilliHz() + 500u) / 1000u;
+			if (tm.width == 3840u && tm.height == 2160u && hz == 100u) has4k100 = true;
+			if (tm.width == 3840u && tm.height == 2160u && hz == 120u) has4k120 = true;
+		}
+		expect(has4k100 && has4k120,
+		       "CTA-861 VDB with >16 SVDs preserves trailing 4K@100 (VIC 117) and 4K@120 (VIC 118)");
+	}
+
 	std::printf("edid_modes_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

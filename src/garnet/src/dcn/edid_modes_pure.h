@@ -402,30 +402,40 @@ inline void parseCtaColorCaps(const uint8_t *edid, size_t len, CtaColorCaps *out
     }
 }
 
-inline size_t parseCtaVics(const uint8_t *ext, DetailedTiming *out, size_t maxOut) {
-    if (!ext || !out || maxOut == 0u || ext[0] != 0x02u || !blockChecksumOk(ext)) return 0u;
+template <typename Fn>
+inline void forEachCtaVic(const uint8_t *ext, Fn &&fn) {
+    if (!ext || ext[0] != 0x02u || !blockChecksumOk(ext)) return;
     const size_t dtdStart = ext[2];
-    if (dtdStart <= 4u || dtdStart > BlockSize - 1u) return 0u;
-    size_t count = 0u;
+    if (dtdStart <= 4u || dtdStart > BlockSize - 1u) return;
     size_t pos = 4u;
-    while (pos < dtdStart && count < maxOut) {
+    while (pos < dtdStart) {
         const uint8_t hdr = ext[pos];
         const uint8_t tag = (hdr >> 5) & 0x07u;
         const size_t len = hdr & 0x1Fu;
         if (pos + 1u + len > dtdStart) break;
         if (tag == 2u) { // CTA-861 Video Data Block
-            for (size_t i = 0u; i < len && count < maxOut; ++i) {
+            for (size_t i = 0u; i < len; ++i) {
                 const uint8_t svd = ext[pos + 1u + i];
                 // Short Video Descriptor: 1..64 use bit 7 as native flag; 65..127 and 129..192 use full byte.
                 const uint8_t vic = (svd >= 129u && svd <= 192u) ? (svd & 0x7Fu) : svd;
                 DetailedTiming t{};
                 if (ctaVicTiming(vic, t)) {
-                    out[count++] = t;
+                    if (!fn(t)) return;
                 }
             }
         }
         pos += 1u + len;
     }
+}
+
+inline size_t parseCtaVics(const uint8_t *ext, DetailedTiming *out, size_t maxOut) {
+    if (!out || maxOut == 0u) return 0u;
+    size_t count = 0u;
+    forEachCtaVic(ext, [&](const DetailedTiming &t) -> bool {
+        if (count >= maxOut) return false;
+        out[count++] = t;
+        return count < maxOut;
+    });
     return count;
 }
 
@@ -925,12 +935,11 @@ inline size_t build(const uint8_t *edid, size_t edidBytes, uint32_t fbWidth, uin
                     appendTimingIfBounded(out, ctaTimings[i], fbWidth, fbHeight, rowBytes,
                                           maxClockHz, sameSizeOnly, capToFramebuffer, maxApertureBytes);
                 }
-                DetailedTiming vicTimings[16]{};
-                const size_t nv = parseCtaVics(ext, vicTimings, 16u);
-                for (size_t i = 0u; i < nv; ++i) {
-                    appendTimingIfBounded(out, vicTimings[i], fbWidth, fbHeight, rowBytes,
+                forEachCtaVic(ext, [&](const DetailedTiming &vt) -> bool {
+                    appendTimingIfBounded(out, vt, fbWidth, fbHeight, rowBytes,
                                           maxClockHz, sameSizeOnly, capToFramebuffer, maxApertureBytes);
-                }
+                    return out.count < MaxModes;
+                });
             }
         }
     }

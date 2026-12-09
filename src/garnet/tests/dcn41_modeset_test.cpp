@@ -2302,6 +2302,110 @@ void testDpRefClkCrystalRejectionAndDscGranularThroughput() {
 	assert(mock.deniedWrites == 0u);
 }
 
+void testTenBitDscBeforeEightBitUncompAndLockBudget() {
+	constexpr uint32_t kDispMax = 1900000u;
+	constexpr uint32_t kDppMax  = 1800000u;
+
+	// 1. Parameterized sweep: timings in (rawBw/30, rawBw/24] must select bpc>=10 + DSC
+	//    rather than silently degrading to 8-bpc uncompressed when allowDsc && topBpc >= 10.
+	struct BandCase {
+		uint8_t rateCode;
+		uint32_t width;
+		uint32_t height;
+		uint32_t refreshHz;
+	};
+	const BandCase cases[] = {
+		{ 0x1eu, 3840u, 2160u, 100u }, // ~888 MHz on HBR3 (26.64 Gbps @10bpc > 25.92, 21.31 Gbps @8bpc <= 25.92)
+		{ 0x1eu, 3840u, 2160u, 120u }, // ~1066 MHz on HBR3 (31.98 Gbps @10bpc > 25.92, 25.58 Gbps @8bpc <= 25.92)
+		{ 0x14u, 3840u, 2160u,  75u }, // ~666 MHz on HBR2 (19.98 Gbps @10bpc > 17.28, 15.98 Gbps @8bpc <= 17.28)
+	};
+	for (const auto &c : cases) {
+		auto dpcd = makeMiMonitorDpcd(c.rateCode);
+		dpcd.maxLinkRate = c.rateCode;
+		dpcd.extMaxLinkRate = c.rateCode;
+		dpcd.curLinkBwSet = c.rateCode;
+		const auto t = rdna4edidmodes::makeCvtRb2Timing(c.width, c.height, c.refreshHz, 352000u, 1420000000ULL);
+
+		// 10-bpc sink + allowDsc=true -> prefers 10-bpc + DSC over 8-bpc uncompressed.
+		const auto p10Dsc = rdna4modeset::planMode(t, dpcd, kDispMax, kDppMax, true, true, 10u, 10u);
+		assert(p10Dsc.tier == rdna4modeset::LinkTier::Hbr3_Dsc12 && p10Dsc.useDsc && p10Dsc.bpc == 10u);
+
+		// 12-bpc sink + allowDsc=true -> prefers 12-bpc + DSC over 8-bpc uncompressed.
+		const auto p12Dsc = rdna4modeset::planMode(t, dpcd, kDispMax, kDppMax, true, true, 12u, 12u);
+		assert(p12Dsc.tier == rdna4modeset::LinkTier::Hbr3_Dsc12 && p12Dsc.useDsc && p12Dsc.bpc == 12u);
+
+		// allowDsc=false -> falls back to 8-bpc uncompressed cleanly.
+		const auto pNoDsc = rdna4modeset::planMode(t, dpcd, kDispMax, kDppMax, true, false, 10u, 10u);
+		assert(!pNoDsc.useDsc && pNoDsc.bpc == 8u && pNoDsc.tier != rdna4modeset::LinkTier::Unsupported);
+
+		// 8-bpc cap -> stays 8-bpc uncompressed.
+		const auto p8Cap = rdna4modeset::planMode(t, dpcd, kDispMax, kDppMax, true, true, 10u, 8u);
+		assert(!p8Cap.useDsc && p8Cap.bpc == 8u && p8Cap.tier != rdna4modeset::LinkTier::Unsupported);
+
+		// Sink DSC supporting only 8 bpc (0x02) -> falls back to 8-bpc uncompressed rather than rejecting.
+		auto d8Only = dpcd;
+		d8Only.dscColorDepthCap = 0x02u;
+		const auto pSink8Dsc = rdna4modeset::planMode(t, d8Only, kDispMax, kDppMax, true, true, 10u, 10u);
+		assert(!pSink8Dsc.useDsc && pSink8Dsc.bpc == 8u && pSink8Dsc.tier != rdna4modeset::LinkTier::Unsupported);
+	}
+
+	// 2. Fallback ladder below a UHBR primary also keeps HBR3 10-bpc+DSC before 8-bpc uncompressed,
+	//    and allowUhbr=false strictly excludes UHBR from both maxSupportedPixelClockHz and ladder.
+	{
+		auto dUhbr = makeMiMonitorDpcd(0x1eu);
+		dUhbr.dpcdRev = 0x14u;
+		dUhbr.extCapPresent = 1u;
+		dUhbr.extDpcdRev = 0x14u;
+		dUhbr.extMaxLinkRate = 0x1eu;
+		dUhbr.extMaxLaneCountRaw = 0x84u;
+		dUhbr.extMaxLaneCount = 4u;
+		dUhbr.codingCap = 0x03u;
+		dUhbr.uhbrValid = true;
+		dUhbr.uhbrRates = 0x07u; // UHBR10 + UHBR13.5 + UHBR20
+		const auto t4k100 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 100u, 352000u, 1420000000ULL);
+		const auto ladder = rdna4modeset::buildLinkFallbackLadder(
+			t4k100, dUhbr, kDispMax, kDppMax, true, true, 10u, 10u, false, /*allowUhbr=*/true);
+		assert(ladder.count >= 2u);
+		assert(ladder.rungs[0].useUhbr && !ladder.rungs[0].useDsc && ladder.rungs[0].bpc == 10u);
+		bool foundHbr3TenBitDsc = false;
+		for (size_t i = 1u; i < ladder.count; ++i) {
+			if (!ladder.rungs[i].useUhbr && ladder.rungs[i].targetLinkRate == 0x1eu) {
+				assert(ladder.rungs[i].useDsc && ladder.rungs[i].bpc == 10u);
+				foundHbr3TenBitDsc = true;
+			}
+		}
+		assert(foundHbr3TenBitDsc);
+
+		// allowUhbr=false propagates cleanly to maxSupportedPixelClockHz (non-DSC UHBR20 vs HBR3 ceiling).
+		const uint64_t pclkUhbrOn  = rdna4modeset::maxSupportedPixelClockHz(dUhbr, 1900000u, 1800000u, true, false, false, true);
+		const uint64_t pclkUhbrOff = rdna4modeset::maxSupportedPixelClockHz(dUhbr, 1900000u, 1800000u, true, false, false, false);
+		assert(pclkUhbrOn > 1700000000ULL && pclkUhbrOff < 1200000000ULL);
+		const uint64_t pclkUhbrOdmOn  = rdna4modeset::maxSupportedPixelClockHz(dUhbr, 1900000u, 1800000u, true, false, true, true);
+		const uint64_t pclkUhbrOdmOff = rdna4modeset::maxSupportedPixelClockHz(dUhbr, 1900000u, 1800000u, true, false, true, false);
+		assert(pclkUhbrOdmOn > 2500000000ULL && pclkUhbrOdmOff == pclkUhbrOff);
+		const auto ladderNoUhbr = rdna4modeset::buildLinkFallbackLadder(
+			t4k100, dUhbr, kDispMax, kDppMax, true, true, 10u, 10u, false, /*allowUhbr=*/false);
+		assert(ladderNoUhbr.count >= 1u && !ladderNoUhbr.rungs[0].useUhbr &&
+		       ladderNoUhbr.rungs[0].useDsc && ladderNoUhbr.rungs[0].bpc == 10u);
+	}
+
+	// 3. programPlaneFormat handles transient OTG_MASTER_UPDATE_LOCK contention > 5 ms (e.g. 8 ms)
+	//    without failing, and still fails cleanly when wedged past 25 ms.
+	{
+		MockDcn mock;
+		mock.initLiveMiMonitor4k60();
+		mock.otgLockDelayPolls = 800u; // 8.0 ms at 10 us/poll (> old 5 ms timeout, < 25 ms budget)
+		const auto hw = mock.makeHw();
+		assert(rdna4modeset::programPlaneFormat(hw, 0u, 1));
+		assert(mock.otgLockPollsSeen >= 800u);
+
+		MockDcn stuck;
+		stuck.initLiveMiMonitor4k60();
+		stuck.otgLockStuck = true;
+		assert(!rdna4modeset::programPlaneFormat(stuck.makeHw(), 0u, 1));
+	}
+}
+
 int main() {
 	testPlanModeTiers();
 	testDscParamsAndPps();
@@ -2325,6 +2429,7 @@ int main() {
 	testDscDownsizeWithLiveDetUpdates(true, ResizeFault::HubpCommit);
 	testCrossMappedPlaneSnapshotApplyAndRollback();
 	testDpRefClkCrystalRejectionAndDscGranularThroughput();
+	testTenBitDscBeforeEightBitUncompAndLockBudget();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

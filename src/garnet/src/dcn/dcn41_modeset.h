@@ -761,12 +761,13 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 		ladder.rungs[ladder.count++] = cand;
 	};
 
-	auto buildDscPlanForRate = [&](bool isUhbr, uint8_t rateCode, uint8_t lanes, ModePlan *outPlan) -> bool {
+	auto buildDscPlanForRate = [&](bool isUhbr, uint8_t rateCode, uint8_t lanes, ModePlan *outPlan,
+	                               uint8_t minBpc = 8u) -> bool {
 		if (!allowRetrain || !allowDsc) return false;
 		if (degradedCap && !degradedCap->allows(isUhbr, rateCode)) return false;
 		const bool fec = !isUhbr && ((dpcd.fecCap & 1u) != 0u);
 		for (uint8_t bpc : kBpcOrder) {
-			if (bpc > topBpc) continue;
+			if (bpc > topBpc || bpc < minBpc) continue;
 			const uint32_t maxBpp = static_cast<uint32_t>(bpc) * 3u - 1u;
 			for (uint32_t bpp : kDscBppOrder) {
 				if (bpp > maxBpp) continue;
@@ -810,10 +811,11 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 		return false;
 	};
 
-	auto buildUncompPlanForRate = [&](bool isUhbr, uint8_t rateCode, uint8_t lanes, ModePlan *outPlan) -> bool {
+	auto buildUncompPlanForRate = [&](bool isUhbr, uint8_t rateCode, uint8_t lanes, ModePlan *outPlan,
+	                                  uint8_t minBpc = 8u) -> bool {
 		if (degradedCap && !degradedCap->allows(isUhbr, rateCode)) return false;
 		for (uint8_t bpc : kBpcOrder) {
-			if (bpc > topBpc) continue;
+			if (bpc > topBpc || bpc < minBpc) continue;
 			const uint64_t rawRgbKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, bpc);
 			const bool fits = isUhbr
 			                      ? uhbrLinkFitsBandwidth(rateCode, lanes, rawRgbKbps, 1003ULL, 1000ULL)
@@ -837,129 +839,133 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 	                                ? (uhbrEligible ? rdna4aux::payloadKbps128b132b(curRate, curLanes) : 0ULL)
 	                                : rdna4aux::payloadKbps8b10b(curRate, curLanes);
 
-	// Pass 1a (uncompressed 8b/10b or active current link): preserves 100% existing DP 1.4 behavior.
-	for (uint8_t bpc : kBpcOrder) {
-		if (bpc > topBpc) continue;
-		const uint64_t rawRgbKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, bpc);
-		if (curCapKbps > 0ULL && (!degradedCap || degradedCap->allows(curIsUhbr, curRate)) &&
-		    rawRgbKbps * 1005ULL <= curCapKbps * 1000ULL &&
-		    (!curIsUhbr || rdna4uhbr::computeUhbrPayloadSlots(rawRgbKbps, curRate, curLanes).valid)) {
-			primary = basePlan;
-			primary.tier = curIsUhbr ? uhbrTierForRate(curRate) : LinkTier::Current8bpc;
-			primary.useUhbr = curIsUhbr;
-			primary.bpc = bpc;
-			primary.targetLinkRate = curRate;
-			primary.targetLanes = curLanes;
-			break;
-		}
-		if (allowRetrain && max8bRate > 0u) {
-			uint8_t capRate = max8bRate;
-			if (degradedCap && degradedCap->active) {
-				while (capRate > 0u && !degradedCap->allows(false, capRate)) {
-					capRate = nextLowerDpRate(capRate);
-				}
-			}
-			uint8_t rate = 0u, lanes = 0u;
-			if (capRate > 0u && selectMinDpLink(rawRgbKbps, 1003ULL, 1000ULL, false, capRate, maxLanes, &rate, &lanes)) {
-				primary = basePlan;
-				primary.tier = LinkTier::Hbr3_8bpc;
-				primary.useUhbr = false;
-				primary.bpc = bpc;
-				primary.targetLinkRate = rate;
-				primary.targetLanes = lanes;
-				break;
-			}
-		}
-	}
-
-	// Pass 1b (uncompressed DP 2.0/2.1 UHBR): preferred over DSC when sink advertises UHBR!
-	if (primary.tier == LinkTier::Unsupported && allowRetrain && uhbrEligible) {
+	// Prefer >=10 bpc (uncompressed 8b/10b -> uncompressed UHBR -> DSC) before degrading
+	// to 8-bpc uncompressed so modes between rawBw/30 and rawBw/24 keep 10-bit+DSC.
+	auto pickPrimaryForMinBpc = [&](uint8_t minBpc) {
+		// Pass 1a: uncompressed 8b/10b or active current link.
 		for (uint8_t bpc : kBpcOrder) {
-			if (bpc > topBpc) continue;
+			if (bpc > topBpc || bpc < minBpc) continue;
 			const uint64_t rawRgbKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, bpc);
-			uint8_t rate = 0u, lanes = 0u;
-			if (selectMinUhbrLink(dpcd, rawRgbKbps, 1003ULL, 1000ULL, maxLanes, &rate, &lanes, degradedCap)) {
+			if (curCapKbps > 0ULL && (!degradedCap || degradedCap->allows(curIsUhbr, curRate)) &&
+			    rawRgbKbps * 1005ULL <= curCapKbps * 1000ULL &&
+			    (!curIsUhbr || rdna4uhbr::computeUhbrPayloadSlots(rawRgbKbps, curRate, curLanes).valid)) {
 				primary = basePlan;
-				primary.tier = uhbrTierForRate(rate);
-				primary.useUhbr = true;
+				primary.tier = curIsUhbr ? uhbrTierForRate(curRate) : LinkTier::Current8bpc;
+				primary.useUhbr = curIsUhbr;
 				primary.bpc = bpc;
-				primary.targetLinkRate = rate;
-				primary.targetLanes = lanes;
-				break;
+				primary.targetLinkRate = curRate;
+				primary.targetLanes = curLanes;
+				return;
 			}
-		}
-	}
-
-	// Pass 2 (DSC 1.2a): try 8b/10b+DSC first on non-UHBR sinks; on UHBR sinks try UHBR+DSC if needed or 8b/10b+DSC.
-	if (primary.tier == LinkTier::Unsupported && allowRetrain && allowDsc) {
-		// Try 8b/10b DSC first if not UHBR-capable; on UHBR-capable sinks try lowest sufficient UHBR+DSC first,
-		// falling back to 8b/10b+DSC.
-		if (uhbrEligible) {
-			static constexpr uint8_t kUhbrAsc[3] = {
-				rdna4aux::kDpLinkRateUhbr10,
-				rdna4aux::kDpLinkRateUhbr13_5,
-				rdna4aux::kDpLinkRateUhbr20,
-			};
-			for (uint8_t r : kUhbrAsc) {
-				if (!rdna4aux::dpcdSupportsUhbrRate(dpcd, r)) continue;
-				ModePlan cand {};
-				if (buildDscPlanForRate(true, r, maxLanes, &cand)) {
-					primary = cand;
-					break;
-				}
-			}
-		}
-		if (primary.tier == LinkTier::Unsupported && max8bRate > 0u) {
-			uint8_t capRate = max8bRate;
-			if (degradedCap && degradedCap->active) {
-				while (capRate > 0u && !degradedCap->allows(false, capRate)) {
-					capRate = nextLowerDpRate(capRate);
-				}
-			}
-			for (uint8_t bpc : kBpcOrder) {
-				if (bpc > topBpc) continue;
-				const uint32_t maxBpp = static_cast<uint32_t>(bpc) * 3u - 1u;
-				for (uint32_t bpp : kDscBppOrder) {
-					if (bpp > maxBpp) continue;
-					const uint64_t dscKbps = (t.pixelClockHz * static_cast<uint64_t>(bpp) + 999ULL) / 1000ULL;
-					uint8_t rate = 0u, lanes = 0u;
-					if (capRate == 0u || !selectMinDpLink(dscKbps, 102ULL, 100ULL, true, capRate, maxLanes, &rate, &lanes)) {
-						continue;
+			if (allowRetrain && max8bRate > 0u) {
+				uint8_t capRate = max8bRate;
+				if (degradedCap && degradedCap->active) {
+					while (capRate > 0u && !degradedCap->allows(false, capRate)) {
+						capRate = nextLowerDpRate(capRate);
 					}
-					DscValidatedConfig dscCfg {};
-					bool dscOk = false;
-					bool useOdmHere = needOdm;
-					if (!needOdm) dscOk = validateDscSinkCaps(t, dpcd, bpc, bpp * 16u, &dscCfg, false);
-					if (!dscOk && odmClksOk) {
-						dscOk = validateDscSinkCaps(t, dpcd, bpc, bpp * 16u, &dscCfg, true);
-						if (dscOk) useOdmHere = true;
-					}
-					if (!dscOk) continue;
+				}
+				uint8_t rate = 0u, lanes = 0u;
+				if (capRate > 0u && selectMinDpLink(rawRgbKbps, 1003ULL, 1000ULL, false, capRate, maxLanes, &rate, &lanes)) {
 					primary = basePlan;
-					primary.tier = LinkTier::Hbr3_Dsc12;
+					primary.tier = LinkTier::Hbr3_8bpc;
 					primary.useUhbr = false;
 					primary.bpc = bpc;
 					primary.targetLinkRate = rate;
 					primary.targetLanes = lanes;
-					primary.useDsc = true;
-					primary.useFec = (dpcd.fecCap & 1u) != 0u;
-					primary.useOdmCombine = useOdmHere || (dscCfg.slicesH > 4u);
-					if (primary.useOdmCombine) {
-						primary.needDispClkKhz = needDisp2;
-						primary.needDppClkKhz  = needDpp2;
-					}
-					primary.dscBlockPred = dscCfg.blockPredEnable;
-					primary.dscVersionMinor = dscCfg.dscVersionMinor;
-					primary.dscSlicesH = dscCfg.slicesH;
-					primary.dscSliceHeight = dscCfg.sliceHeight;
-					primary.dscBppX16 = dscCfg.bppX16;
-					primary.dscLineBufDepth = dscCfg.lineBufDepth;
-					break;
+					return;
 				}
-				if (primary.tier != LinkTier::Unsupported) break;
 			}
 		}
-	}
+
+		// Pass 1b: uncompressed DP 2.0/2.1 UHBR (preferred over DSC when sink advertises UHBR).
+		if (allowRetrain && uhbrEligible) {
+			for (uint8_t bpc : kBpcOrder) {
+				if (bpc > topBpc || bpc < minBpc) continue;
+				const uint64_t rawRgbKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, bpc);
+				uint8_t rate = 0u, lanes = 0u;
+				if (selectMinUhbrLink(dpcd, rawRgbKbps, 1003ULL, 1000ULL, maxLanes, &rate, &lanes, degradedCap)) {
+					primary = basePlan;
+					primary.tier = uhbrTierForRate(rate);
+					primary.useUhbr = true;
+					primary.bpc = bpc;
+					primary.targetLinkRate = rate;
+					primary.targetLanes = lanes;
+					return;
+				}
+			}
+		}
+
+		// Pass 2: DSC 1.2a (lowest sufficient UHBR+DSC on UHBR sinks, else 8b/10b+DSC).
+		if (allowRetrain && allowDsc) {
+			if (uhbrEligible) {
+				static constexpr uint8_t kUhbrAsc[3] = {
+					rdna4aux::kDpLinkRateUhbr10,
+					rdna4aux::kDpLinkRateUhbr13_5,
+					rdna4aux::kDpLinkRateUhbr20,
+				};
+				for (uint8_t r : kUhbrAsc) {
+					if (!rdna4aux::dpcdSupportsUhbrRate(dpcd, r)) continue;
+					ModePlan cand {};
+					if (buildDscPlanForRate(true, r, maxLanes, &cand, minBpc)) {
+						primary = cand;
+						return;
+					}
+				}
+			}
+			if (max8bRate > 0u) {
+				uint8_t capRate = max8bRate;
+				if (degradedCap && degradedCap->active) {
+					while (capRate > 0u && !degradedCap->allows(false, capRate)) {
+						capRate = nextLowerDpRate(capRate);
+					}
+				}
+				for (uint8_t bpc : kBpcOrder) {
+					if (bpc > topBpc || bpc < minBpc) continue;
+					const uint32_t maxBpp = static_cast<uint32_t>(bpc) * 3u - 1u;
+					for (uint32_t bpp : kDscBppOrder) {
+						if (bpp > maxBpp) continue;
+						const uint64_t dscKbps = (t.pixelClockHz * static_cast<uint64_t>(bpp) + 999ULL) / 1000ULL;
+						uint8_t rate = 0u, lanes = 0u;
+						if (capRate == 0u || !selectMinDpLink(dscKbps, 102ULL, 100ULL, true, capRate, maxLanes, &rate, &lanes)) {
+							continue;
+						}
+						DscValidatedConfig dscCfg {};
+						bool dscOk = false;
+						bool useOdmHere = needOdm;
+						if (!needOdm) dscOk = validateDscSinkCaps(t, dpcd, bpc, bpp * 16u, &dscCfg, false);
+						if (!dscOk && odmClksOk) {
+							dscOk = validateDscSinkCaps(t, dpcd, bpc, bpp * 16u, &dscCfg, true);
+							if (dscOk) useOdmHere = true;
+						}
+						if (!dscOk) continue;
+						primary = basePlan;
+						primary.tier = LinkTier::Hbr3_Dsc12;
+						primary.useUhbr = false;
+						primary.bpc = bpc;
+						primary.targetLinkRate = rate;
+						primary.targetLanes = lanes;
+						primary.useDsc = true;
+						primary.useFec = (dpcd.fecCap & 1u) != 0u;
+						primary.useOdmCombine = useOdmHere || (dscCfg.slicesH > 4u);
+						if (primary.useOdmCombine) {
+							primary.needDispClkKhz = needDisp2;
+							primary.needDppClkKhz  = needDpp2;
+						}
+						primary.dscBlockPred = dscCfg.blockPredEnable;
+						primary.dscVersionMinor = dscCfg.dscVersionMinor;
+						primary.dscSlicesH = dscCfg.slicesH;
+						primary.dscSliceHeight = dscCfg.sliceHeight;
+						primary.dscBppX16 = dscCfg.bppX16;
+						primary.dscLineBufDepth = dscCfg.lineBufDepth;
+						return;
+					}
+				}
+			}
+		}
+	};
+
+	if (topBpc >= 10u) pickPrimaryForMinBpc(10u);
+	if (primary.tier == LinkTier::Unsupported) pickPrimaryForMinBpc(8u);
 
 	if (primary.tier == LinkTier::Unsupported) return ladder;
 	appendUnique(primary);
@@ -967,6 +973,20 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 
 	// ---- Populate strictly monotonic lower-rate fallback rungs ----
 	const uint32_t primaryKbps = rdna4aux::linkCodeToRateKbps(primary.targetLinkRate);
+	auto appendRateFallback = [&](bool isUhbr, uint8_t r) {
+		ModePlan cand {};
+		if (topBpc >= 10u) {
+			if (buildUncompPlanForRate(isUhbr, r, maxLanes, &cand, 10u) ||
+			    buildDscPlanForRate(isUhbr, r, maxLanes, &cand, 10u)) {
+				appendUnique(cand);
+				return;
+			}
+		}
+		if (buildUncompPlanForRate(isUhbr, r, maxLanes, &cand, 8u) ||
+		    buildDscPlanForRate(isUhbr, r, maxLanes, &cand, 8u)) {
+			appendUnique(cand);
+		}
+	};
 
 	// 1. Lower sink-advertised UHBR rates (descending: UHBR13.5 -> UHBR10), only if starting on UHBR.
 	if (primary.useUhbr && uhbrEligible) {
@@ -978,12 +998,7 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 		for (uint8_t r : kUhbrDesc) {
 			if (!rdna4aux::dpcdSupportsUhbrRate(dpcd, r)) continue;
 			if (rdna4aux::linkCodeToRateKbps(r) >= primaryKbps) continue;
-			ModePlan cand {};
-			if (buildUncompPlanForRate(true, r, maxLanes, &cand)) {
-				appendUnique(cand);
-			} else if (buildDscPlanForRate(true, r, maxLanes, &cand)) {
-				appendUnique(cand);
-			}
+			appendRateFallback(true, r);
 		}
 	}
 
@@ -992,12 +1007,7 @@ __attribute__((noinline)) inline LinkFallbackLadder buildLinkFallbackLadder(cons
 	for (uint8_t r : k8bDesc) {
 		if (r > max8bRate) continue;
 		if (!primary.useUhbr && rdna4aux::linkCodeToRateKbps(r) >= primaryKbps) continue;
-		ModePlan cand {};
-		if (buildUncompPlanForRate(false, r, maxLanes, &cand)) {
-			appendUnique(cand);
-		} else if (buildDscPlanForRate(false, r, maxLanes, &cand)) {
-			appendUnique(cand);
-		}
+		appendRateFallback(false, r);
 	}
 
 	return ladder;
@@ -2141,7 +2151,8 @@ inline bool programPlaneFormat(const Hw &hw, uint32_t otg, int32_t depth) {
 	const uint32_t ob = otg * kSeg2OtgStride;
 	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 1u)) return false;
 	bool lockHeld = false;
-	for (uint32_t us = 0u; us < 5000u; us += 10u) {
+	// Poll >1 full 50/60 Hz frame so transient VUPDATE contention never drops the lock.
+	for (uint32_t us = 0u; us < 25000u; us += 10u) {
 		const uint32_t st = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob);
 		if (st == 0xffffffffu) break;
 		if ((st & kOtgLockStatusMask) == kOtgLockStatusMask) {
@@ -2705,6 +2716,7 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
     DscParams *dscParamsOut) {
 	LinkLadderExecOut eo {};
 	eo.hpoCurrentlyActive = snap.wasHpo;
+	bool dioPhyDisabled = snap.wasHpo;
 	LinkFallbackLadder ladder = buildLinkFallbackLadder(
 	    target, dpcd, maxDispClkKhz, maxDppClkKhz, allowRetrain, allowDsc,
 	    sinkMaxBpc, capBpc, allowOdm, allowUhbr, degradedCap);
@@ -2748,8 +2760,9 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 			} else {
 				eo.linkTrainingAttempted = true;
 				eo.hpoTouched = true;
-				if (!eo.hpoCurrentlyActive && hw.phyControl) {
+				if (!dioPhyDisabled && !eo.hpoCurrentlyActive && hw.phyControl) {
 					(void)hw.phyControl(hw.cookie, 2u, snap.linkRate, snap.lanes, 0u, 0u);
+					dioPhyDisabled = true;
 				}
 				const uint64_t now = hw.nowUs(hw.cookie);
 				uint64_t rungDeadline = now + rdna4uhbr::kDefaultTrainBudgetUs;
@@ -2781,6 +2794,7 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 				eo.hpoCurrentlyActive = false;
 			}
 			const bool reuseLive8b = (rungIdx == 0u) && !forceRetrain && !snap.wasHpo &&
+			                         !dioPhyDisabled &&
 			                         cand.targetLinkRate == snap.linkRate &&
 			                         cand.targetLanes == snap.lanes &&
 			                         cand.useFec == snap.fecWasOn;
@@ -2793,6 +2807,7 @@ __attribute__((noinline)) inline LinkLadderExecOut executeLinkFallbackLadder(
 				}
 				eo.linkTrainingAttempted = true;
 				if (trainDpLink(hw, out, dpcd, cand.targetLinkRate, cand.targetLanes, cand.useFec)) {
+					dioPhyDisabled = false;
 					rebindDigStreamHw(hw, out, link, db, be);
 					eo.linkReady = true;
 				} else {
@@ -3312,7 +3327,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			                     (resizeSnap.otgGlobalCtrl2 & ~kOtgMasterLockSelMask) | (out.otg << kOtgMasterLockSelShift));
 		}
 		const bool locked = hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 1u) &&
-		                    (!resizeActive || waitOtgMask(kSeg2Otg0MasterLock, kOtgLockStatusMask, kOtgLockStatusMask, 5000u));
+		                    (!resizeActive || waitOtgMask(kSeg2Otg0MasterLock, kOtgLockStatusMask, kOtgLockStatusMask, 25000u));
 		restored &= locked;
 		if (locked) {
 			if (!resizeActive) restore(2u, kSeg2HubpReq0Blank0 + hb, snap.hubpBlank0);
@@ -3524,7 +3539,7 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			}
 		}
 		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 1u) ||
-		    (resizeActive && !waitOtgMask(kSeg2Otg0MasterLock, kOtgLockStatusMask, kOtgLockStatusMask, 5000u))) {
+		    (resizeActive && !waitOtgMask(kSeg2Otg0MasterLock, kOtgLockStatusMask, kOtgLockStatusMask, 25000u))) {
 			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 0u);
 			res.status = kLockTimeout;
 			res.failedStage = "pipe-lock";
