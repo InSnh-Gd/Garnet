@@ -532,7 +532,8 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 }
 
 - (void)gmInitCommonStateWithPort:(uint32_t)port {
-    _acceleratorPort = port;
+    _gmAccelPort = port;
+    atomic_init(&_superLazyInited, false);
     _ws = rdna4_is_ws();
     if (port) {
         (void)IORegistryEntryGetRegistryEntryID((io_registry_entry_t)port, &_regId);
@@ -600,7 +601,42 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
     pthread_mutex_destroy(&_mslMu);
 }
 
+static BOOL gm_device_mock_or_test_mode(void) {
+    const char *m = garnet_getenv("RADV_DARWIN_MOCK");
+    if (m && strcmp(m, "0") != 0) return YES;
+    const char *t = garnet_getenv("RDNA4M_TEST_INPROC");
+    if (t && strcmp(t, "0") != 0) return YES;
+    const char *r = garnet_getenv("RDNA4M_TEST_READY");
+    if (r && strcmp(r, "0") != 0) return YES;
+    return NO;
+}
+
+- (uint32_t)gmSuperAcceleratorPort {
+    if ([MTLIOAccelDevice instancesRespondToSelector:@selector(acceleratorPort)]) {
+        struct objc_super sup = { self, [MTLIOAccelDevice class] };
+        return ((uint32_t (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, @selector(acceleratorPort));
+    }
+    return 0u;
+}
+
+- (uint32_t)gmEffectiveAcceleratorPort {
+    uint32_t p = [self gmSuperAcceleratorPort];
+    return p ? p : _gmAccelPort;
+}
+
 - (void)lazyInitialize {
+    /* Invoke -[MTLIOAccelDevice lazyInitialize] once on live accelerator-backed devices so
+     * _sharedRef (IOAccelSharedCreate + dirty ring) initializes natively alongside RADV,
+     * while staying strictly skipped when acceleratorPort == 0 or under mock/unit tests. */
+    if (!atomic_load_explicit(&_superLazyInited, memory_order_acquire) &&
+        !gm_device_mock_or_test_mode() && [self gmSuperAcceleratorPort] != 0u &&
+        [MTLIOAccelDevice instancesRespondToSelector:@selector(lazyInitialize)]) {
+        bool expected = false;
+        if (atomic_compare_exchange_strong_explicit(&_superLazyInited, &expected, true,
+                                                    memory_order_acq_rel, memory_order_relaxed)) {
+            [super lazyInitialize];
+        }
+    }
     if (!_gpuReady) {
         _gpuReady = rdna4_radv_open(NULL);
         if (_gpuReady) {
@@ -658,14 +694,15 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 - (uint64_t)registryID { return _regId; }
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isRemovable { return NO; }
-- (BOOL)isHeadless { return rdna4_headless(_acceleratorPort); }
+- (BOOL)isHeadless { return rdna4_headless([self gmEffectiveAcceleratorPort]); }
 - (BOOL)hasUnifiedMemory { return NO; }
 - (MTLDeviceLocation)location { return MTLDeviceLocationSlot; }
 
 - (NSUInteger)locationNumber {
-    if (!_acceleratorPort) return 0u;
+    const uint32_t port = [self gmEffectiveAcceleratorPort];
+    if (!port) return 0u;
     CFTypeRef prop = IORegistryEntrySearchCFProperty(
-        (io_registry_entry_t)_acceleratorPort, kIOServicePlane, CFSTR("pcidebug"),
+        (io_registry_entry_t)port, kIOServicePlane, CFSTR("pcidebug"),
         kCFAllocatorDefault, kIORegistryIterateParents);
     if (!prop) return 0u;
     uint32_t slot = 0u;
@@ -679,9 +716,10 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 }
 
 - (uint64_t)maxTransferRate {
-    if (_acceleratorPort) {
+    const uint32_t port = [self gmEffectiveAcceleratorPort];
+    if (port) {
         CFTypeRef prop = IORegistryEntrySearchCFProperty(
-            (io_registry_entry_t)_acceleratorPort, kIOServicePlane, CFSTR("IOPCIExpressLinkCapabilities"),
+            (io_registry_entry_t)port, kIOServicePlane, CFSTR("IOPCIExpressLinkCapabilities"),
             kCFAllocatorDefault, kIORegistryIterateParents);
         uint64_t caps = 0ull, rate = 0ull;
         if (prop) {
@@ -871,6 +909,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 
 /* ---- Command Queues ---- */
 - (id<MTLCommandQueue>)newCommandQueue {
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLCommandQueue>)[[RDNA4CommandQueue alloc] initWithDevice:(id<MTLDevice>)self];
 }
@@ -923,6 +962,7 @@ static BOOL rdna4_linked_functions_empty(MTLLinkedFunctions *lf) {
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
                                  iosurface:(IOSurfaceRef)iosurface
                                      plane:(NSUInteger)plane {
+    [self lazyInitialize];
     rdna4_radv_open(NULL);
     return (id<MTLTexture>)[[RDNA4Texture alloc] initWithDevice:self descriptor:desc
                                                       iosurface:iosurface plane:plane];

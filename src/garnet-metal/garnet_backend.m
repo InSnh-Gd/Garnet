@@ -1308,6 +1308,8 @@ static BOOL gm_populate_radv_dispatch_preopen(void *h, gm_vk_dispatch_t *vk) {
     GM_LOAD_SYM(h, radv_import_timeline_syncobj_v1, "radv_darwin_import_timeline_syncobj_v1");
     GM_LOAD_SYM(h, radv_submit_compute_pm4_v1, "radv_darwin_submit_compute_pm4_v1");
     GM_LOAD_SYM(h, radv_wait_seqno_v1, "radv_darwin_wait_seqno_v1");
+    RDNA4R.radvRdna4nCall = (rdna4_darwin_rdna4n_call_fn)dlsym(h, "radv_darwin_rdna4n_call");
+    RDNA4R.radvImportVramBo = (rdna4_darwin_import_vram_bo_fn)dlsym(h, "radv_darwin_import_vram_bo");
     return vk->create_instance != NULL;
 }
 
@@ -1606,6 +1608,65 @@ static void gm_sync_radv_facade_from_core(void) {
     char uuidHex[33];
     gm_hex_encode(d->props.pipelineCacheUUID, VK_UUID_SIZE, uuidHex);
     snprintf(RDNA4R.radvUuid8, sizeof(RDNA4R.radvUuid8), "%.8s", uuidHex);
+
+    /* Startup RADV VK_IMAGE_TILING_LINEAR format capability probe for IOAccelResource2 Path A. */
+    uint32_t linMask = 0u;
+    if (d->ok && d->pd != VK_NULL_HANDLE &&
+        d->vk.get_pd_image_format_properties && d->vk.get_pd_format_properties) {
+        static const struct {
+            VkFormat fmt;
+            uint32_t bit;
+        } kLinearProbeFmts[] = {
+            { VK_FORMAT_B8G8R8A8_UNORM,           GM_IOACCEL_LIN_FMT_BGRA8      },
+            { VK_FORMAT_R8G8B8A8_UNORM,           GM_IOACCEL_LIN_FMT_RGBA8      },
+            { VK_FORMAT_A2R10G10B10_UNORM_PACK32, GM_IOACCEL_LIN_FMT_BGR10A2    },
+            { VK_FORMAT_R16G16B16A16_SFLOAT,      GM_IOACCEL_LIN_FMT_RGBA16F    },
+            { VK_FORMAT_R8_UNORM,                 GM_IOACCEL_LIN_FMT_R8         },
+            { VK_FORMAT_R8G8_UNORM,               GM_IOACCEL_LIN_FMT_RG8        },
+            { VK_FORMAT_B8G8R8A8_SRGB,            GM_IOACCEL_LIN_FMT_BGRA8_SRGB },
+            { VK_FORMAT_R8G8B8A8_SRGB,            GM_IOACCEL_LIN_FMT_RGBA8_SRGB },
+            { VK_FORMAT_A2B10G10R10_UNORM_PACK32, GM_IOACCEL_LIN_FMT_RGB10A2    },
+        };
+        const VkImageUsageFlags probeUsage =
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        const VkFormatFeatureFlags reqFeats =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        for (size_t i = 0u; i < sizeof(kLinearProbeFmts) / sizeof(kLinearProbeFmts[0]); ++i) {
+            VkFormatProperties fp;
+            memset(&fp, 0, sizeof(fp));
+            d->vk.get_pd_format_properties(d->pd, kLinearProbeFmts[i].fmt, &fp);
+            if ((fp.linearTilingFeatures & reqFeats) != reqFeats) continue;
+            VkImageFormatProperties ifp;
+            memset(&ifp, 0, sizeof(ifp));
+            if (d->vk.get_pd_image_format_properties(
+                    d->pd, kLinearProbeFmts[i].fmt, VK_IMAGE_TYPE_2D,
+                    VK_IMAGE_TILING_LINEAR, probeUsage, 0u, &ifp) == VK_SUCCESS) {
+                linMask |= kLinearProbeFmts[i].bit;
+            }
+        }
+    }
+    RDNA4R.ioAccelLinearFmtMask = linMask;
+    RDNA4LOG("ioaccel linear format probe: mask=0x%x importVramBo=%d importTimeline=%d rdna4nCall=%d",
+             linMask, RDNA4R.radvImportVramBo != NULL ? 1 : 0,
+             d->vk.radv_import_timeline_syncobj_v1 != NULL ? 1 : 0,
+             RDNA4R.radvRdna4nCall != NULL ? 1 : 0);
+}
+
+GARNET_INTERNAL BOOL rdna4_ioaccel_linear_fmt_supported(VkFormat vkFmt) {
+    const uint32_t m = RDNA4R.ioAccelLinearFmtMask;
+    switch (vkFmt) {
+    case VK_FORMAT_B8G8R8A8_UNORM:           return (m & GM_IOACCEL_LIN_FMT_BGRA8) != 0u;
+    case VK_FORMAT_R8G8B8A8_UNORM:           return (m & GM_IOACCEL_LIN_FMT_RGBA8) != 0u;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return (m & GM_IOACCEL_LIN_FMT_BGR10A2) != 0u;
+    case VK_FORMAT_R16G16B16A16_SFLOAT:      return (m & GM_IOACCEL_LIN_FMT_RGBA16F) != 0u;
+    case VK_FORMAT_R8_UNORM:                 return (m & GM_IOACCEL_LIN_FMT_R8) != 0u;
+    case VK_FORMAT_R8G8_UNORM:               return (m & GM_IOACCEL_LIN_FMT_RG8) != 0u;
+    case VK_FORMAT_B8G8R8A8_SRGB:            return (m & GM_IOACCEL_LIN_FMT_BGRA8_SRGB) != 0u;
+    case VK_FORMAT_R8G8B8A8_SRGB:            return (m & GM_IOACCEL_LIN_FMT_RGBA8_SRGB) != 0u;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return (m & GM_IOACCEL_LIN_FMT_RGB10A2) != 0u;
+    default:                                 return NO;
+    }
 }
 
 static BOOL gm_alloc_bda_mapped_bo(size_t bytes, VkBuffer *outBuf, VkDeviceMemory *outMem,

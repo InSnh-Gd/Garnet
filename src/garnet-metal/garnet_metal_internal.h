@@ -200,6 +200,113 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
 #include "core/gm_desc_buffer.h"
 #include "core/gm_hotpath_dispatch.h"
 
+/* Pre-merge 'GRNT' ABI 2.2 mirror matching src/garnet/src/GarnetNativeABI.h byte-for-byte.
+ * Skipped automatically once GarnetNativeABI.h defines RDNA4N_CAP_IOACCEL_RES. */
+#ifndef RDNA4N_CAP_IOACCEL_RES
+#define RDNA4N_CAP_IOACCEL_RES                      (1u << 23)
+#define GARNET_CAP_IOACCEL_RES                      RDNA4N_CAP_IOACCEL_RES
+#define RDNA4N_SEL_IOACCEL_RES_IMPORT               59u
+#define RDNA4N_SEL_IOACCEL_RES_SYNC_STATE           60u
+#define RDNA4N_SEL_COUNT_2_2                        61u
+
+#define RDNA4N_IOACCEL_RES_OK                       0u
+#define RDNA4N_IOACCEL_RES_ERR_DISABLED             1u
+#define RDNA4N_IOACCEL_RES_ERR_NOT_FOUND            2u
+#define RDNA4N_IOACCEL_RES_ERR_NOT_PERM             3u
+#define RDNA4N_IOACCEL_RES_ERR_BAD_ARG              4u
+#define RDNA4N_IOACCEL_RES_ERR_NO_MEM               5u
+#define RDNA4N_IOACCEL_RES_ERR_SDMA                 6u
+
+#define RDNA4N_IOACCEL_IMPORT_F_EXPECT_CPU_CONTENTS (1u << 0)
+#define RDNA4N_IOACCEL_IMPORT_F_WRITABLE            (1u << 1)
+
+#define RDNA4N_IOACCEL_SYNC_OP_PUBLISH_WRITE        1u
+#define RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED            2u
+#define RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ           (1u << 0)
+#define RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN             (1u << 1)
+#define RDNA4N_IOACCEL_SYNC_F_PAGEON_DONE           (1u << 0)
+#define RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY             (1u << 1)
+#define RDNA4N_IOACCEL_SYNC_F_VRAM_VALID            (1u << 2)
+
+struct rdna4n_ioaccel_res_import_in {
+    uint32_t iosurface_id;
+    uint32_t ioaccel_resource_id;
+    uint32_t cur_seed;
+    uint32_t flags;
+    uint32_t width;
+    uint32_t height;
+    uint32_t bpr;
+    uint32_t reserved;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_ioaccel_res_import_in) == 32u,
+                     "rdna4n_ioaccel_res_import_in must be 32 B");
+
+struct rdna4n_ioaccel_res_import_out {
+    uint32_t bo_handle;
+    uint32_t vram_pitch;
+    uint64_t bo_size;
+    uint64_t fence_export_token;
+    uint64_t fence_value;
+    uint32_t synced_seed;
+    uint32_t status;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_ioaccel_res_import_out) == 40u,
+                     "rdna4n_ioaccel_res_import_out must be 40 B");
+
+struct rdna4n_ioaccel_res_sync_in {
+    uint32_t op;
+    uint32_t flags;
+    uint32_t iosurface_id;
+    uint32_t ioaccel_resource_id;
+    uint32_t cur_seed;
+    uint32_t syncobj_handle;
+    uint64_t fence_export_token;
+    uint64_t fence_value;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_ioaccel_res_sync_in) == 40u,
+                     "rdna4n_ioaccel_res_sync_in must be 40 B");
+
+struct rdna4n_ioaccel_res_sync_out {
+    uint64_t fence_export_token;
+    uint64_t fence_value;
+    uint32_t synced_seed;
+    uint32_t flags;
+    uint32_t status;
+    uint32_t reserved;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_ioaccel_res_sync_out) == 32u,
+                     "rdna4n_ioaccel_res_sync_out must be 32 B");
+#endif /* RDNA4N_CAP_IOACCEL_RES */
+
+/* RADV Darwin bridge entry points resolved via dlsym in garnet_backend.m. */
+typedef int (*rdna4_darwin_rdna4n_call_fn)(VkDevice device,
+                                           uint32_t sel,
+                                           const uint64_t *sin,
+                                           uint32_t nsin,
+                                           const void *stin,
+                                           size_t stinsz,
+                                           uint64_t *sout,
+                                           uint32_t *nsout,
+                                           void *stout,
+                                           size_t *stoutsz);
+
+typedef VkResult (*rdna4_darwin_import_vram_bo_fn)(VkDevice dev,
+                                                   uint32_t bo_handle,
+                                                   uint64_t bo_size,
+                                                   bool writable,
+                                                   VkDeviceMemory *out_mem);
+
+/* Startup RADV VK_IMAGE_TILING_LINEAR capability probe bits for IOAccelResource2 Path A. */
+#define GM_IOACCEL_LIN_FMT_BGRA8      (1u << 0)
+#define GM_IOACCEL_LIN_FMT_RGBA8      (1u << 1)
+#define GM_IOACCEL_LIN_FMT_BGR10A2    (1u << 2)
+#define GM_IOACCEL_LIN_FMT_RGBA16F    (1u << 3)
+#define GM_IOACCEL_LIN_FMT_R8         (1u << 4)
+#define GM_IOACCEL_LIN_FMT_RG8        (1u << 5)
+#define GM_IOACCEL_LIN_FMT_BGRA8_SRGB (1u << 6)
+#define GM_IOACCEL_LIN_FMT_RGBA8_SRGB (1u << 7)
+#define GM_IOACCEL_LIN_FMT_RGB10A2    (1u << 8)
+
 #include "garnet_devcaps.h"
 #include "garnet_gate.h"
 #include "garnet_xlate_v4.h"
@@ -577,6 +684,9 @@ typedef struct {
     uint32_t              pm4IbSize;
     uint32_t              pm4CtxId;
     gm_pm4_ib_ring_t      pm4IbRing;
+    rdna4_darwin_rdna4n_call_fn    radvRdna4nCall;
+    rdna4_darwin_import_vram_bo_fn radvImportVramBo;
+    uint32_t              ioAccelLinearFmtMask;
     char                  osVersion[64];
     char                  radvUuid8[16];
 } RDNA4RuntimeFacade;
@@ -691,6 +801,7 @@ GARNET_INTERNAL_EXTERN const RDNA4Fmt *rdna4_fmt_ds(NSUInteger pf);
 GARNET_INTERNAL_EXTERN VkFormatFeatureFlags rdna4_fmt_feats(const RDNA4Fmt *f);
 GARNET_INTERNAL_EXTERN VkPrimitiveTopology rdna4_topo(NSUInteger mtlPrim);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_ms_mask(void);
+GARNET_INTERNAL_EXTERN BOOL rdna4_ioaccel_linear_fmt_supported(VkFormat vkFmt);
 
 static inline int rdna4pc_over_cap(size_t bytes, size_t cap) {
     return (cap > 0u && bytes > cap) ? 1 : 0;
@@ -752,6 +863,40 @@ static inline void rdna4pc_derive_key_v3(uint32_t vendor_id, uint32_t device_id,
 @interface _MTLResource : _MTLObjectWithLabel
 @end
 
+@interface MTLIOAccelResource : _MTLResource {
+@protected
+    void *_res;
+}
+- (instancetype)initStandinWithDevice:(id)device;
+- (unsigned int)resourceID;
+- (void *)resourceRef;
+- (uint64_t)gpuAddress;
+@end
+
+@interface MTLIOAccelTexture : MTLIOAccelResource {
+@protected
+    IOSurfaceRef _iosurface;
+    NSUInteger _iosurfacePlane;
+    NSUInteger _width;
+    NSUInteger _height;
+    MTLPixelFormat _pixelFormat;
+    MTLTextureType _textureType;
+    MTLTextureUsage _usage;
+    BOOL _framebufferOnly;
+    BOOL _isDrawable;
+    BOOL _shareable;
+}
+- (instancetype)initWithDevice:(id)device
+                    descriptor:(MTLTextureDescriptor *)descriptor
+                     iosurface:(IOSurfaceRef)iosurface
+                         plane:(NSUInteger)plane
+                         field:(unsigned int)field
+                          args:(void *)args
+                      argsSize:(unsigned long long)argsSize;
+- (id)newSharedTextureHandle;
+- (BOOL)isDrawable;
+@end
+
 @interface _MTLHeap : _MTLObjectWithLabel
 @end
 
@@ -785,6 +930,9 @@ static inline void rdna4pc_derive_key_v3(uint32_t vendor_id, uint32_t device_id,
 
 @interface MTLIOAccelDevice : _MTLDevice
 - (instancetype)initWithAcceleratorPort:(unsigned int)port;
+- (unsigned int)acceleratorPort;
+- (void *)sharedRef;
+- (void)lazyInitialize;
 @end
 
 @class GarnetDevice;
@@ -868,6 +1016,12 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_ios_touch(RDNA4CommandBuffer *cb, RDNA4Texture
                                             BOOL inEnc, BOOL writable, void (^endPass)(void));
 GARNET_INTERNAL_EXTERN void rdna4_ios_usek(RDNA4CommandBuffer *cb, RDNA4Texture *t,
                                            BOOL inEnc, BOOL writable, uint32_t workBits);
+GARNET_INTERNAL_EXTERN BOOL rdna4_ioaccel_res_sync_seed(RDNA4Texture *tex,
+                                                        VkSemaphore *outWaitSem,
+                                                        uint64_t *outWaitVal);
+GARNET_INTERNAL_EXTERN BOOL rdna4_ioaccel_res_publish_write(RDNA4Texture *tex,
+                                                            uint32_t syncobjHandle,
+                                                            uint64_t fenceValue);
 GARNET_INTERNAL_EXTERN VkResult rdna4_create_image_view(const VkImageViewCreateInfo *ci,
                                                         VkImageUsageFlags usage,
                                                         VkImageCreateFlags flags,
@@ -1074,14 +1228,14 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
 - (void)rdna4BumpWriteGen GM_OBJC_DIRECT;
 @end
 
-@interface RDNA4Texture : _MTLResource {
+@interface RDNA4Texture : MTLIOAccelTexture {
 @public
     id _dev;
     NSString *_lbl;
     MTLTextureType _tt;
     MTLPixelFormat _pf;
     const RDNA4Fmt *_fmt;
-    NSUInteger _w, _h, _d, _mips, _arr, _samples, _usage, _sm;
+    NSUInteger _w, _h, _d, _mips, _arr, _samples, _gmUsage, _sm;
     MTLTextureSwizzleChannels _swz;
     MTLResourceOptions _opts;
     BOOL _is1D;
@@ -1123,7 +1277,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     BOOL _bufLinear;
     BOOL _hostReadOnly;
     BOOL _isView;
-    BOOL _framebufferOnly;
+    BOOL _gmFramebufferOnly;
     BOOL _lastWriterWasGfxAttachment;
     BOOL _disp;
     BOOL _dispImgOnly;
@@ -1146,6 +1300,13 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     _Atomic uint64_t _v4ResId;
     uint64_t _heapAllocId;
     BOOL _trackedHeapTex;
+    BOOL _ioAccelSharedVram;
+    uint32_t _ioAccelResId;
+    uint32_t _ioAccelBoHandle;
+    uint32_t _ioAccelPitch;
+    uint64_t _ioAccelBoSize;
+    uint64_t _ioAccelSyncFenceToken;
+    uint64_t _ioAccelSyncFenceVal;
     RDNA4_RES_IVARS
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d heap:(RDNA4Heap *)heap error:(NSError **)err;
@@ -1211,13 +1372,14 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
 - (BOOL)rdna4LastWriterWasGfxAttachment GM_OBJC_DIRECT;
 - (BOOL)rdna4BufLinear;
 - (BOOL)rdna4IsWritableUsage;
+- (BOOL)rdna4IsIOAccelSharedVram;
 - (BOOL)rdna4LinearNeedsInit GM_OBJC_DIRECT;
 - (void)rdna4LinearDidSubmit GM_OBJC_DIRECT;
 @end
 
 static inline BOOL rdna4_texture_shader_writable(RDNA4Texture *texture) {
-    return (texture->_usage & MTLTextureUsageShaderWrite) ||
-           (texture->_usage == MTLTextureUsageUnknown && texture->_hasStorageUsage);
+    return (texture->_gmUsage & MTLTextureUsageShaderWrite) ||
+           (texture->_gmUsage == MTLTextureUsageUnknown && texture->_hasStorageUsage);
 }
 
 @interface RDNA4Heap : _MTLHeap {
@@ -1399,7 +1561,8 @@ enum {
 @interface GarnetDevice : MTLIOAccelDevice {
 @public
     NSString *_name;
-    uint32_t _acceleratorPort;
+    uint32_t _gmAccelPort;
+    _Atomic bool _superLazyInited;
     uint64_t _regId;
     rdna4dc_caps _caps;
     rdna4dc_native_memory _nativeMemory;
