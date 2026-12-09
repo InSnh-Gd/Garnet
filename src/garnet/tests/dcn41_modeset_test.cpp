@@ -2142,6 +2142,115 @@ __attribute__((noinline)) void testDscDownsizeWithLiveDetUpdates(bool odm, Resiz
 
 }  // namespace
 
+void testCrossMappedPlaneSnapshotApplyAndRollback() {
+	constexpr uint32_t kDispMax = 1900000u;
+	constexpr uint32_t kDppMax  = 1800000u;
+
+	// 1. Cross-mapped OTG2 -> HUBP1: captureSnapshot, resizeActive applyMode (depth=1), and
+	//    post-commit rollback must target HUBP1/CNVC1 and leave HUBP2/CNVC2 untouched.
+	{
+		MockDcn mock;
+		mock.otg = 2u;
+		mock.initLiveMiMonitor4k60();
+		auto out = makeOut();
+		out.otg = 2u;
+		const auto dpcd = makeMiMonitorDpcd(0x14u);
+
+		const uint32_t hb1 = 1u * rdna4modeset::kSeg2HubpStride;
+		const uint32_t cb1 = 1u * rdna4modeset::kSeg2CnvcStride;
+		const uint32_t hb2 = 2u * rdna4modeset::kSeg2HubpStride;
+		const uint32_t cb2 = 2u * rdna4modeset::kSeg2CnvcStride;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb1] = 0x00000032u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb1] = 8u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb1] = 8u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb1] = 0x100u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb1] = 0x11223344u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2HubpReq0Blank0 + hb1] = 0x00200040u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb2] = 0x08u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb2] = 0x08u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel + 2u * rdna4modeset::kSeg2OdmStride] = 0xFFF10000u;
+
+		rdna4modeset::Snapshot snap {};
+		assert(rdna4modeset::captureSnapshot(mock.makeHw(), out, dpcd, &snap));
+		assert(snap.planePipeCount == 1u && snap.planeSnaps[0].pipe == 1u);
+		assert(snap.planeSnaps[0].hubpSurfCfg == 8u && snap.planeSnaps[0].cnvcPixFmt == 8u);
+		assert(snap.planeSnaps[0].cnvcAlpha2BitLut == 0x11223344u);
+		assert(snap.hubpBlank0 == 0x00200040u);
+
+		// Resize-active modeset with planeDepth=1 must update HUBP1/CNVC1 (not HUBP2/CNVC2).
+		const auto t10 = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 60u);
+		rdna4modeset::ModeGeometry geom {};
+		geom.pitchPixels = 2560u;
+		geom.enableResize = true;
+		geom.allowOdmCombine = false;
+		const auto arOk = rdna4modeset::applyMode(
+		    mock.makeHw(), out, dpcd, t10, kDispMax, kDppMax,
+		    /*allowRetrain=*/true, /*allowDsc=*/true, /*forceRetrain=*/false,
+		    /*sinkMaxBpc=*/10u, /*capBpc=*/10u, /*planeDepth=*/1, &geom);
+		assert(arOk.status == rdna4modeset::kOk);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb1] & 0x7fu) == 10u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb1] & 0x17fu) == 10u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb1] == 0xffaa5500u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb2] & 0x7fu) == 8u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb2] & 0x17fu) == 8u);
+
+		// Rollback on post-commit underflow restores HUBP1/CNVC1 back to 10-bit (pre-switch state).
+		mock.injectUnderflow = true;
+		const auto arFail = rdna4modeset::applyMode(
+		    mock.makeHw(), out, dpcd, t10, kDispMax, kDppMax,
+		    /*allowRetrain=*/true, /*allowDsc=*/true, /*forceRetrain=*/false,
+		    /*sinkMaxBpc=*/10u, /*capBpc=*/10u, /*planeDepth=*/0, nullptr);
+		assert(arFail.status != rdna4modeset::kOk && arFail.rolledBack);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb1] & 0x7fu) == 10u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb1] & 0x17fu) == 10u);
+		assert(mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb1] == 0xffaa5500u);
+		assert(mock.deniedWrites == 0u);
+	}
+
+	// 2. 2:1 ODM combine (OTG0 -> HUBP0 + HUBP3): captureSnapshot and rollback must preserve
+	//    BOTH primary and partner plane format registers atomically.
+	{
+		MockDcn mock;
+		mock.otg = 0u;
+		mock.initLiveMiMonitor4k60();
+		const auto out = makeOut();
+		const auto dpcd = makeMiMonitorDpcd(0x14u);
+
+		const uint32_t hb0 = 0u;
+		const uint32_t cb0 = 0u;
+		const uint32_t hb3 = 3u * rdna4modeset::kSeg2HubpStride;
+		const uint32_t cb3 = 3u * rdna4modeset::kSeg2CnvcStride;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2HubpRet0Control + hb3] = 0x00000032u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb0] = 10u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb0] = 10u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb0] = 0x100u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb0] = 0xffaa5500u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb3] = 10u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb3] = 10u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0FmtCntl + cb3] = 0x100u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0Alpha2BitLut + cb3] = 0xffaa5500u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2OptcDataSrcSel] = 0xFF300001u;
+
+		rdna4modeset::Snapshot snap {};
+		assert(rdna4modeset::captureSnapshot(mock.makeHw(), out, dpcd, &snap));
+		assert(snap.planePipeCount == 2u &&
+		       snap.planeSnaps[0].pipe == 0u && snap.planeSnaps[1].pipe == 3u);
+
+		const auto t8 = rdna4edidmodes::makeCvtRb2Timing(3840u, 2160u, 60u);
+		mock.injectUnderflow = true;
+		const auto arFail = rdna4modeset::applyMode(
+		    mock.makeHw(), out, dpcd, t8, kDispMax, kDppMax,
+		    /*allowRetrain=*/true, /*allowDsc=*/true, /*forceRetrain=*/false,
+		    /*sinkMaxBpc=*/10u, /*capBpc=*/10u, /*planeDepth=*/0, nullptr);
+		assert(arFail.status != rdna4modeset::kOk && arFail.rolledBack);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb0] & 0x7fu) == 10u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb0] & 0x17fu) == 10u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Hubp0SurfConfig + hb3] & 0x7fu) == 10u);
+		assert((mock.regs[kSeg2 + rdna4modeset::kSeg2Cnvc0PixFmt + cb3] & 0x17fu) == 10u);
+		assert(mock.deniedWrites == 0u);
+	}
+}
+
 int main() {
 	testPlanModeTiers();
 	testDscParamsAndPps();
@@ -2163,6 +2272,7 @@ int main() {
 	testDscDownsizeWithLiveDetUpdates(false, ResizeFault::HubpCommit);
 	testDscDownsizeWithLiveDetUpdates(true, ResizeFault::None);
 	testDscDownsizeWithLiveDetUpdates(true, ResizeFault::HubpCommit);
+	testCrossMappedPlaneSnapshotApplyAndRollback();
 	printf("dcn41_modeset_test: ALL PASS\n");
 	return 0;
 }

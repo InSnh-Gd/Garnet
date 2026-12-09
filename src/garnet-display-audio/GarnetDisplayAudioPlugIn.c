@@ -10,6 +10,7 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/graphics/IOGraphicsLib.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include <IOKit/i2c/IOI2CInterface.h>
@@ -80,15 +81,29 @@ static struct garnet_hda_connection g_hda = {
 	.active_slot = -1,
 };
 
+struct garnet_fb_watch {
+	uint64_t reg_id;
+	io_object_t notification;
+};
+
 static dispatch_queue_t g_ddc_queue = NULL;
 static dispatch_queue_t g_notify_queue = NULL;
 static dispatch_source_t g_ddc_timer = NULL;
+static dispatch_source_t g_refresh_timer = NULL;
+static struct garnet_audio_modeset_recheck g_modeset_recheck;
+static struct garnet_fb_watch g_fb_watches[GARNET_AUDIO_MAX_DISPLAYS];
+static size_t g_fb_watch_count = 0u;
 static IONotificationPortRef g_notify_port = NULL;
 static io_iterator_t g_matched_iter = IO_OBJECT_NULL;
 static io_iterator_t g_terminated_iter = IO_OBJECT_NULL;
 static io_iterator_t g_hda_matched_iter = IO_OBJECT_NULL;
 static io_iterator_t g_hda_terminated_iter = IO_OBJECT_NULL;
+static io_iterator_t g_fb_matched_iter = IO_OBJECT_NULL;
+static io_iterator_t g_fb_terminated_iter = IO_OBJECT_NULL;
 static mach_timebase_info_data_t g_timebase = { 1u, 1u };
+
+static void schedule_refresh_on_ddc_queue(uint32_t delay_ms);
+static void ensure_fb_interest_watch(io_service_t fb);
 
 static uint64_t monotonic_now_ms(void) {
 	const uint64_t ticks = mach_absolute_time();
@@ -399,12 +414,14 @@ static io_registry_entry_t find_ancestor_framebuffer(io_service_t display_servic
 	return IO_OBJECT_NULL;
 }
 
-static void populate_framebuffer_metadata(io_service_t display_service,
-                                          struct garnet_audio_display_desc *desc) {
+static enum garnet_audio_fb_state
+populate_framebuffer_metadata(io_service_t display_service,
+                              struct garnet_audio_display_desc *desc) {
 	io_registry_entry_t fb = find_ancestor_framebuffer(display_service);
 	if (fb == IO_OBJECT_NULL) {
-		return;
+		return GARNET_AUDIO_FB_STATE_INACTIVE;
 	}
+	ensure_fb_interest_watch(fb);
 
 	CFTypeRef ep_ref = IORegistryEntryCreateCFProperty(fb, CFSTR("Garnet,AudioEndpoint"),
 	                                                   kCFAllocatorDefault, kNilOptions);
@@ -445,7 +462,7 @@ static void populate_framebuffer_metadata(io_service_t display_service,
 
 	CFTypeRef state_ref = IORegistryEntryCreateCFProperty(fb, CFSTR("Garnet,AudioState"),
 	                                                      kCFAllocatorDefault, kNilOptions);
-	bool sink_ready = false;
+	enum garnet_audio_fb_state fb_state = GARNET_AUDIO_FB_STATE_INACTIVE;
 	if (state_ref != NULL) {
 		if (CFGetTypeID(state_ref) == CFStringGetTypeID()) {
 			char buf[128];
@@ -456,13 +473,12 @@ static void populate_framebuffer_metadata(io_service_t display_service,
 				} else if (strstr(buf, "(HDMI ") != NULL) {
 					desc->transport = GARNET_AUDIO_TRANSPORT_HDMI;
 				}
-				sink_ready = (strncmp(buf, "active (", 8u) == 0 ||
-				              strncmp(buf, "ready (", 7u) == 0);
+				fb_state = garnet_audio_classify_fb_state(buf);
 			}
 		}
 		CFRelease(state_ref);
 	}
-	if (!sink_ready) {
+	if (fb_state != GARNET_AUDIO_FB_STATE_READY) {
 		desc->max_channels = 0u;
 	}
 
@@ -483,6 +499,7 @@ static void populate_framebuffer_metadata(io_service_t display_service,
 	}
 
 	IOObjectRelease(fb);
+	return fb_state;
 }
 
 struct display_name_ctx {
@@ -535,8 +552,7 @@ static bool cf_data_read_le32(CFTypeRef ref, uint32_t *out_val) {
 	return true;
 }
 
-static bool is_garnet_display_service(io_service_t display_service) {
-	io_registry_entry_t fb = find_ancestor_framebuffer(display_service);
+static bool is_garnet_framebuffer_service(io_registry_entry_t fb) {
 	if (fb == IO_OBJECT_NULL) {
 		return false;
 	}
@@ -545,13 +561,13 @@ static bool is_garnet_display_service(io_service_t display_service) {
 	memset(cls_name, 0, sizeof(cls_name));
 	if (IOObjectGetClass(fb, cls_name) == KERN_SUCCESS &&
 	    garnet_audio_is_garnet_framebuffer_class(cls_name)) {
-		IOObjectRelease(fb);
 		return true;
 	}
 
-	/* Fallback: accept displays whose ancestor IOPCIDevice is an AMD RDNA4 GPU (0x1002). */
+	/* Fallback: accept framebuffers whose ancestor IOPCIDevice is an AMD RDNA4 GPU (0x1002). */
 	bool matched = false;
 	io_registry_entry_t cur = fb;
+	IOObjectRetain(cur);
 	for (uint32_t depth = 0u; depth < 6u; ++depth) {
 		io_registry_entry_t parent = IO_OBJECT_NULL;
 		if (IORegistryEntryGetParentEntry(cur, kIOServicePlane, &parent) != KERN_SUCCESS ||
@@ -583,11 +599,25 @@ static bool is_garnet_display_service(io_service_t display_service) {
 	return matched;
 }
 
+static bool is_garnet_display_service(io_service_t display_service) {
+	io_registry_entry_t fb = find_ancestor_framebuffer(display_service);
+	if (fb == IO_OBJECT_NULL) {
+		return false;
+	}
+	const bool matched = is_garnet_framebuffer_service(fb);
+	IOObjectRelease(fb);
+	return matched;
+}
+
 static bool read_ddcci_vcp_via_i2c(io_service_t display_service, uint8_t vcp_code,
                                    uint16_t *out_cur, uint16_t *out_max);
 
 static size_t discover_eligible_displays(struct garnet_audio_display_desc *out_descs,
-                                         size_t max_descs, bool allow_ddc_probe) {
+                                         size_t max_descs, bool allow_ddc_probe,
+                                         bool *out_saw_transient_modeset) {
+	if (out_saw_transient_modeset != NULL) {
+		*out_saw_transient_modeset = false;
+	}
 	size_t found = 0u;
 	io_iterator_t iter = IO_OBJECT_NULL;
 	CFMutableDictionaryRef match = IOServiceMatching("AppleDisplay");
@@ -637,7 +667,11 @@ static size_t discover_eligible_displays(struct garnet_audio_display_desc *out_d
 		d->nominal_sample_rate = GARNET_AUDIO_DEFAULT_RATE_HZ;
 		d->max_channels = GARNET_AUDIO_MIN_CHANNELS;
 		extract_display_name(svc, d->name, sizeof(d->name));
-		populate_framebuffer_metadata(svc, d);
+		const enum garnet_audio_fb_state fb_state = populate_framebuffer_metadata(svc, d);
+		if (fb_state == GARNET_AUDIO_FB_STATE_TRANSIENT_MODESET &&
+		    d->hda_endpoint_id != UINT32_MAX && out_saw_transient_modeset != NULL) {
+			*out_saw_transient_modeset = true;
+		}
 
 		if (has_vcp_vol) {
 			d->supports_speaker_volume = true;
@@ -862,13 +896,14 @@ static void refresh_displays_on_ddc_queue(bool notify) {
 
 	struct garnet_audio_display_desc descs[GARNET_AUDIO_MAX_DISPLAYS];
 	size_t count = 0u;
+	bool saw_transient_modeset = false;
 	if (!policy.opt_out) {
 		pthread_mutex_lock(&g_hda_lock);
 		const bool hda_ok = garnet_hda_connect();
 		pthread_mutex_unlock(&g_hda_lock);
 		if (hda_ok) {
 			count = discover_eligible_displays(descs, GARNET_AUDIO_MAX_DISPLAYS,
-			                                   !policy.ddc_disabled);
+			                                   !policy.ddc_disabled, &saw_transient_modeset);
 		}
 	}
 
@@ -922,6 +957,12 @@ static void refresh_displays_on_ddc_queue(bool notify) {
 	}
 	pthread_mutex_unlock(&g_hda_lock);
 
+	uint32_t retry_delay_ms = 0u;
+	if (garnet_audio_modeset_recheck_next(&g_modeset_recheck, saw_transient_modeset,
+	                                      &retry_delay_ms)) {
+		schedule_refresh_on_ddc_queue(retry_delay_ms);
+	}
+
 	if (!notify) {
 		return;
 	}
@@ -945,12 +986,122 @@ static void refresh_displays_on_ddc_queue(bool notify) {
 	}
 }
 
+static void refresh_timer_fire(void *ctx) {
+	(void)ctx;
+	refresh_displays_on_ddc_queue(true);
+}
+
+static void schedule_refresh_on_ddc_queue(uint32_t delay_ms) {
+	if (g_refresh_timer == NULL) {
+		return;
+	}
+	const dispatch_time_t when =
+	    dispatch_time(DISPATCH_TIME_NOW, (int64_t)((uint64_t)delay_ms * NSEC_PER_MSEC));
+	dispatch_source_set_timer(g_refresh_timer, when, DISPATCH_TIME_FOREVER, 5ull * NSEC_PER_MSEC);
+}
+
+static void remove_fb_interest_watch(uint64_t reg_id) {
+	for (size_t i = 0u; i < g_fb_watch_count; ++i) {
+		if (g_fb_watches[i].reg_id == reg_id) {
+			if (g_fb_watches[i].notification != IO_OBJECT_NULL) {
+				IOObjectRelease(g_fb_watches[i].notification);
+			}
+			for (size_t j = i + 1u; j < g_fb_watch_count; ++j) {
+				g_fb_watches[j - 1u] = g_fb_watches[j];
+			}
+			g_fb_watch_count--;
+			memset(&g_fb_watches[g_fb_watch_count], 0, sizeof(g_fb_watches[g_fb_watch_count]));
+			return;
+		}
+	}
+}
+
+static void clear_all_fb_interest_watches(void) {
+	for (size_t i = 0u; i < g_fb_watch_count; ++i) {
+		if (g_fb_watches[i].notification != IO_OBJECT_NULL) {
+			IOObjectRelease(g_fb_watches[i].notification);
+		}
+	}
+	memset(g_fb_watches, 0, sizeof(g_fb_watches));
+	g_fb_watch_count = 0u;
+}
+
+static void fb_interest_callback(void *refcon, io_service_t service, uint32_t message_type,
+                                 void *message_argument) {
+	(void)service;
+	(void)message_argument;
+	const uint64_t reg_id = (uint64_t)(uintptr_t)refcon;
+	if (message_type == kIOMessageServiceIsTerminated) {
+		remove_fb_interest_watch(reg_id);
+		garnet_audio_modeset_recheck_reset(&g_modeset_recheck);
+		schedule_refresh_on_ddc_queue(0u);
+		return;
+	}
+	if (message_type == kIOMessageServicePropertyChange) {
+		garnet_audio_modeset_recheck_reset(&g_modeset_recheck);
+		schedule_refresh_on_ddc_queue(25u);
+	}
+}
+
+static void ensure_fb_interest_watch(io_service_t fb) {
+	if (fb == IO_OBJECT_NULL || g_notify_port == NULL) {
+		return;
+	}
+	uint64_t reg_id = 0u;
+	if (IORegistryEntryGetRegistryEntryID(fb, &reg_id) != KERN_SUCCESS || reg_id == 0u) {
+		return;
+	}
+	for (size_t i = 0u; i < g_fb_watch_count; ++i) {
+		if (g_fb_watches[i].reg_id == reg_id) {
+			return;
+		}
+	}
+	if (g_fb_watch_count >= GARNET_AUDIO_MAX_DISPLAYS) {
+		return;
+	}
+	io_object_t notif = IO_OBJECT_NULL;
+	if (IOServiceAddInterestNotification(g_notify_port, fb, kIOGeneralInterest,
+	                                     fb_interest_callback, (void *)(uintptr_t)reg_id,
+	                                     &notif) == KERN_SUCCESS &&
+	    notif != IO_OBJECT_NULL) {
+		g_fb_watches[g_fb_watch_count].reg_id = reg_id;
+		g_fb_watches[g_fb_watch_count].notification = notif;
+		g_fb_watch_count++;
+	}
+}
+
+static void fb_notification_callback(void *refcon, io_iterator_t iterator) {
+	(void)refcon;
+	bool saw_garnet_fb = false;
+	io_object_t obj = IO_OBJECT_NULL;
+	while ((obj = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
+		if (iterator == g_fb_matched_iter) {
+			if (is_garnet_framebuffer_service(obj)) {
+				ensure_fb_interest_watch(obj);
+				saw_garnet_fb = true;
+			}
+		} else if (iterator == g_fb_terminated_iter) {
+			uint64_t reg_id = 0u;
+			if (IORegistryEntryGetRegistryEntryID(obj, &reg_id) == KERN_SUCCESS && reg_id != 0u) {
+				remove_fb_interest_watch(reg_id);
+			}
+			saw_garnet_fb = true;
+		}
+		IOObjectRelease(obj);
+	}
+	if (saw_garnet_fb) {
+		garnet_audio_modeset_recheck_reset(&g_modeset_recheck);
+		schedule_refresh_on_ddc_queue(25u);
+	}
+}
+
 static void hpd_notification_callback(void *refcon, io_iterator_t iterator) {
 	(void)refcon;
 	io_object_t obj = IO_OBJECT_NULL;
 	while ((obj = IOIteratorNext(iterator)) != IO_OBJECT_NULL) {
 		IOObjectRelease(obj);
 	}
+	garnet_audio_modeset_recheck_reset(&g_modeset_recheck);
 	refresh_displays_on_ddc_queue(true);
 }
 
@@ -965,6 +1116,7 @@ static void hda_notification_callback(void *refcon, io_iterator_t iterator) {
 		garnet_hda_disconnect();
 		pthread_mutex_unlock(&g_hda_lock);
 	}
+	garnet_audio_modeset_recheck_reset(&g_modeset_recheck);
 	refresh_displays_on_ddc_queue(true);
 }
 
@@ -1023,6 +1175,49 @@ static ULONG GarnetAudio_AddRef(void *inDriver) {
 	return atomic_fetch_add_explicit(&g_ref_count, 1u, memory_order_relaxed) + 1u;
 }
 
+static void teardown_notifications_on_ddc_queue(void) {
+	if (g_refresh_timer != NULL) {
+		dispatch_source_cancel(g_refresh_timer);
+		dispatch_release(g_refresh_timer);
+		g_refresh_timer = NULL;
+	}
+	if (g_ddc_timer != NULL) {
+		dispatch_source_cancel(g_ddc_timer);
+		dispatch_release(g_ddc_timer);
+		g_ddc_timer = NULL;
+	}
+	clear_all_fb_interest_watches();
+	if (g_fb_matched_iter != IO_OBJECT_NULL) {
+		IOObjectRelease(g_fb_matched_iter);
+		g_fb_matched_iter = IO_OBJECT_NULL;
+	}
+	if (g_fb_terminated_iter != IO_OBJECT_NULL) {
+		IOObjectRelease(g_fb_terminated_iter);
+		g_fb_terminated_iter = IO_OBJECT_NULL;
+	}
+	if (g_matched_iter != IO_OBJECT_NULL) {
+		IOObjectRelease(g_matched_iter);
+		g_matched_iter = IO_OBJECT_NULL;
+	}
+	if (g_terminated_iter != IO_OBJECT_NULL) {
+		IOObjectRelease(g_terminated_iter);
+		g_terminated_iter = IO_OBJECT_NULL;
+	}
+	if (g_hda_matched_iter != IO_OBJECT_NULL) {
+		IOObjectRelease(g_hda_matched_iter);
+		g_hda_matched_iter = IO_OBJECT_NULL;
+	}
+	if (g_hda_terminated_iter != IO_OBJECT_NULL) {
+		IOObjectRelease(g_hda_terminated_iter);
+		g_hda_terminated_iter = IO_OBJECT_NULL;
+	}
+	if (g_notify_port != NULL) {
+		IONotificationPortDestroy(g_notify_port);
+		g_notify_port = NULL;
+	}
+	garnet_audio_modeset_recheck_reset(&g_modeset_recheck);
+}
+
 static ULONG GarnetAudio_Release(void *inDriver) {
 	(void)inDriver;
 	uint32_t prev = atomic_load_explicit(&g_ref_count, memory_order_relaxed);
@@ -1031,6 +1226,11 @@ static ULONG GarnetAudio_Release(void *inDriver) {
 		                                          memory_order_acq_rel, memory_order_relaxed)) {
 			const uint32_t next = prev - 1u;
 			if (next == 0u) {
+				if (g_ddc_queue != NULL) {
+					dispatch_sync(g_ddc_queue, ^{
+						teardown_notifications_on_ddc_queue();
+					});
+				}
 				pthread_mutex_lock(&g_hda_lock);
 				garnet_hda_disconnect();
 				pthread_mutex_unlock(&g_hda_lock);
@@ -1046,6 +1246,7 @@ static OSStatus GarnetAudio_Initialize(AudioServerPlugInDriverRef inDriver,
 	(void)inDriver;
 	g_host = inHost;
 	mach_timebase_info(&g_timebase);
+	garnet_audio_modeset_recheck_reset(&g_modeset_recheck);
 
 	struct garnet_audio_policy policy;
 	load_policy_from_system(&policy);
@@ -1065,53 +1266,82 @@ static OSStatus GarnetAudio_Initialize(AudioServerPlugInDriverRef inDriver,
 			dispatch_source_set_timer(g_ddc_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0u);
 			dispatch_resume(g_ddc_timer);
 		}
-
-		g_notify_port = IONotificationPortCreate(kIOMainPortDefault);
-		if (g_notify_port != NULL) {
-			IONotificationPortSetDispatchQueue(g_notify_port, g_ddc_queue);
-			CFMutableDictionaryRef match_add = IOServiceMatching("AppleDisplay");
-			if (match_add != NULL &&
-			    IOServiceAddMatchingNotification(g_notify_port, kIOMatchedNotification, match_add,
-			                                     hpd_notification_callback, NULL,
-			                                     &g_matched_iter) == KERN_SUCCESS) {
-				io_object_t obj = IO_OBJECT_NULL;
-				while ((obj = IOIteratorNext(g_matched_iter)) != IO_OBJECT_NULL) {
-					IOObjectRelease(obj);
-				}
-			}
-			CFMutableDictionaryRef match_rem = IOServiceMatching("AppleDisplay");
-			if (match_rem != NULL &&
-			    IOServiceAddMatchingNotification(g_notify_port, kIOTerminatedNotification,
-			                                     match_rem, hpd_notification_callback, NULL,
-			                                     &g_terminated_iter) == KERN_SUCCESS) {
-				io_object_t obj = IO_OBJECT_NULL;
-				while ((obj = IOIteratorNext(g_terminated_iter)) != IO_OBJECT_NULL) {
-					IOObjectRelease(obj);
-				}
-			}
-			CFMutableDictionaryRef match_hda_add = IOServiceMatching("GarnetHDAU");
-			if (match_hda_add != NULL &&
-			    IOServiceAddMatchingNotification(g_notify_port, kIOMatchedNotification,
-			                                     match_hda_add, hda_notification_callback,
-			                                     NULL, &g_hda_matched_iter) == KERN_SUCCESS) {
-				io_object_t obj = IO_OBJECT_NULL;
-				while ((obj = IOIteratorNext(g_hda_matched_iter)) != IO_OBJECT_NULL) {
-					IOObjectRelease(obj);
-				}
-			}
-			CFMutableDictionaryRef match_hda_rem = IOServiceMatching("GarnetHDAU");
-			if (match_hda_rem != NULL &&
-			    IOServiceAddMatchingNotification(g_notify_port, kIOTerminatedNotification,
-			                                     match_hda_rem, hda_notification_callback,
-			                                     NULL, &g_hda_terminated_iter) == KERN_SUCCESS) {
-				io_object_t obj = IO_OBJECT_NULL;
-				while ((obj = IOIteratorNext(g_hda_terminated_iter)) != IO_OBJECT_NULL) {
-					IOObjectRelease(obj);
-				}
-			}
+		g_refresh_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0u, 0u, g_ddc_queue);
+		if (g_refresh_timer != NULL) {
+			dispatch_source_set_event_handler_f(g_refresh_timer, refresh_timer_fire);
+			dispatch_source_set_timer(g_refresh_timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER,
+			                          0u);
+			dispatch_resume(g_refresh_timer);
 		}
 
 		dispatch_sync(g_ddc_queue, ^{
+			g_notify_port = IONotificationPortCreate(kIOMainPortDefault);
+			if (g_notify_port != NULL) {
+				IONotificationPortSetDispatchQueue(g_notify_port, g_ddc_queue);
+				CFMutableDictionaryRef match_fb_add = IOServiceMatching("IOFramebuffer");
+				if (match_fb_add != NULL &&
+				    IOServiceAddMatchingNotification(g_notify_port, kIOMatchedNotification,
+				                                     match_fb_add, fb_notification_callback, NULL,
+				                                     &g_fb_matched_iter) == KERN_SUCCESS) {
+					io_object_t obj = IO_OBJECT_NULL;
+					while ((obj = IOIteratorNext(g_fb_matched_iter)) != IO_OBJECT_NULL) {
+						if (is_garnet_framebuffer_service(obj)) {
+							ensure_fb_interest_watch(obj);
+						}
+						IOObjectRelease(obj);
+					}
+				}
+				CFMutableDictionaryRef match_fb_rem = IOServiceMatching("IOFramebuffer");
+				if (match_fb_rem != NULL &&
+				    IOServiceAddMatchingNotification(g_notify_port, kIOTerminatedNotification,
+				                                     match_fb_rem, fb_notification_callback, NULL,
+				                                     &g_fb_terminated_iter) == KERN_SUCCESS) {
+					io_object_t obj = IO_OBJECT_NULL;
+					while ((obj = IOIteratorNext(g_fb_terminated_iter)) != IO_OBJECT_NULL) {
+						IOObjectRelease(obj);
+					}
+				}
+				CFMutableDictionaryRef match_add = IOServiceMatching("AppleDisplay");
+				if (match_add != NULL &&
+				    IOServiceAddMatchingNotification(g_notify_port, kIOMatchedNotification,
+				                                     match_add, hpd_notification_callback, NULL,
+				                                     &g_matched_iter) == KERN_SUCCESS) {
+					io_object_t obj = IO_OBJECT_NULL;
+					while ((obj = IOIteratorNext(g_matched_iter)) != IO_OBJECT_NULL) {
+						IOObjectRelease(obj);
+					}
+				}
+				CFMutableDictionaryRef match_rem = IOServiceMatching("AppleDisplay");
+				if (match_rem != NULL &&
+				    IOServiceAddMatchingNotification(g_notify_port, kIOTerminatedNotification,
+				                                     match_rem, hpd_notification_callback, NULL,
+				                                     &g_terminated_iter) == KERN_SUCCESS) {
+					io_object_t obj = IO_OBJECT_NULL;
+					while ((obj = IOIteratorNext(g_terminated_iter)) != IO_OBJECT_NULL) {
+						IOObjectRelease(obj);
+					}
+				}
+				CFMutableDictionaryRef match_hda_add = IOServiceMatching("GarnetHDAU");
+				if (match_hda_add != NULL &&
+				    IOServiceAddMatchingNotification(g_notify_port, kIOMatchedNotification,
+				                                     match_hda_add, hda_notification_callback,
+				                                     NULL, &g_hda_matched_iter) == KERN_SUCCESS) {
+					io_object_t obj = IO_OBJECT_NULL;
+					while ((obj = IOIteratorNext(g_hda_matched_iter)) != IO_OBJECT_NULL) {
+						IOObjectRelease(obj);
+					}
+				}
+				CFMutableDictionaryRef match_hda_rem = IOServiceMatching("GarnetHDAU");
+				if (match_hda_rem != NULL &&
+				    IOServiceAddMatchingNotification(g_notify_port, kIOTerminatedNotification,
+				                                     match_hda_rem, hda_notification_callback,
+				                                     NULL, &g_hda_terminated_iter) == KERN_SUCCESS) {
+					io_object_t obj = IO_OBJECT_NULL;
+					while ((obj = IOIteratorNext(g_hda_terminated_iter)) != IO_OBJECT_NULL) {
+						IOObjectRelease(obj);
+					}
+				}
+			}
 			refresh_displays_on_ddc_queue(false);
 		});
 	}

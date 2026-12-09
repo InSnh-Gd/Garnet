@@ -78,6 +78,7 @@ struct HeadSlot {
     rdna4ddc::BootPolicy policy {};
     uint64_t interfaceId = 0u;
     uint32_t paramsSignature = 0u;
+    uint64_t nextProbeRetryMs = 0u;
     bool attached = false;
     bool paramsPublished = false;
     bool probePending = false;
@@ -334,6 +335,59 @@ void remove_capability_tag(IOService *target) {
     }
 }
 
+void strip_managed_ddc_params(IOService *target) {
+    if (!target) return;
+    const OSSymbol *paramsKey = display_key_parameters();
+    if (!paramsKey) return;
+    OSObject *existingObj = target->copyProperty(paramsKey);
+    OSDictionary *existingDict = OSDynamicCast(OSDictionary, existingObj);
+    if (!existingDict) {
+        if (existingObj) existingObj->release();
+        return;
+    }
+
+    const unsigned int cap = existingDict->getCount();
+    OSDictionary *fresh = OSDictionary::withCapacity(cap > 0u ? cap : 1u);
+    if (!fresh) {
+        existingObj->release();
+        return;
+    }
+
+    bool removedAny = false;
+    bool copiedOk = false;
+    if (OSCollectionIterator *it = OSCollectionIterator::withCollection(existingDict)) {
+        for (uint32_t attempt = 0u; attempt < 3u; ++attempt) {
+            if (attempt > 0u) {
+                fresh->flushCollection();
+                removedAny = false;
+                it->reset();
+            }
+            while (OSObject *keyObj = it->getNextObject()) {
+                const OSSymbol *k = OSDynamicCast(OSSymbol, keyObj);
+                if (!k) continue;
+                if (is_managed_ddc_param_symbol(k)) {
+                    removedAny = true;
+                    continue;
+                }
+                if (OSObject *val = existingDict->getObject(k)) {
+                    (void)fresh->setObject(k, val);
+                }
+            }
+            if (it->isValid()) {
+                copiedOk = true;
+                break;
+            }
+        }
+        it->release();
+    }
+
+    if (copiedOk && removedAny) {
+        (void)target->setProperty(paramsKey, fresh);
+    }
+    fresh->release();
+    existingObj->release();
+}
+
 void publish_params_to_display(HeadSlot &h, bool includeCapabilityTag = true) {
     IOLock *lk = ensure_head_lock(h);
     if (!lk) return;
@@ -370,6 +424,7 @@ void publish_params_to_display(HeadSlot &h, bool includeCapabilityTag = true) {
     if (!snap.hasAny) {
         if (clearStaleEdm) {
             remove_capability_tag(disp);
+            strip_managed_ddc_params(disp);
         }
         disp->release();
         return;
@@ -426,9 +481,19 @@ bool run_hardware_probe(uint32_t headIndex, HeadSlot &h) {
     IOLock *lk = ensure_head_lock(h);
     if (!lk) return false;
 
+    const uint64_t entryMs = ddc_now_ms();
     IOLockLock(lk);
     const rdna4dcn::DdcBusTarget bus = h.bus;
-    const bool breakerAllows = h.ddc.breaker.allows_io(ddc_now_ms());
+    const bool breakerAllows = h.ddc.breaker.allows_io(entryMs);
+    if (!breakerAllows && !h.quiesce.is_stopping()) {
+        uint32_t retryDelayMs = 0u;
+        const bool verifiedNow = h.ddc.has_any_verified_param();
+        if (h.ddc.record_probe_outcome(verifiedNow, /*transientPreempt=*/true, entryMs, &retryDelayMs) &&
+            h.attached && !h.dpmsBlanked && h.policy.ddcParamHandlerEnabled && !h.probePending) {
+            h.probePending = true;
+            h.nextProbeRetryMs = entryMs + retryDelayMs;
+        }
+    }
     IOLockUnlock(lk);
 
     if (!breakerAllows || h.quiesce.is_stopping()) return false;
@@ -443,6 +508,7 @@ bool run_hardware_probe(uint32_t headIndex, HeadSlot &h) {
         { rdna4ddc::kParamSpeakerVolume, rdna4ddc::kVcpSpeakerVolume },
     };
 
+    bool sawTransient = false;
     for (uint32_t i = 0u; i < 3u; ++i) {
         if (h.quiesce.is_stopping()) return false;
         rdna4ddc::VcpReply reply {};
@@ -450,6 +516,10 @@ bool run_hardware_probe(uint32_t headIndex, HeadSlot &h) {
         if (st == rdna4ddc::XferStatus::kBadChecksum && !h.quiesce.is_stopping()) {
             IOSleep(rdna4ddc::kSetVcpSettleMs);
             st = rdna4dcn::ddc_get_vcp(bus, kContinuous[i].vcp, &reply);
+        }
+        if (rdna4ddc::is_transient_probe_status(st)) {
+            sawTransient = true;
+            break;
         }
         const uint64_t nowMs = ddc_now_ms();
         IOLockLock(lk);
@@ -466,18 +536,36 @@ bool run_hardware_probe(uint32_t headIndex, HeadSlot &h) {
 
     if (!h.quiesce.is_stopping()) {
         rdna4ddc::VcpReply reply8D {};
-        const rdna4ddc::XferStatus st8D = rdna4dcn::ddc_get_vcp(bus, rdna4ddc::kVcpAudioMute, &reply8D);
-        const uint64_t nowMs = ddc_now_ms();
-        IOLockLock(lk);
-        if (st8D == rdna4ddc::XferStatus::kOk) {
-            (void)h.ddc.apply_mute_probe(reply8D, nowMs);
-        } else {
-            // Unsupported or missing VCP 0x8D falls back to VCP 0x62 = 0 only if 0x62 verified.
-            rdna4ddc::VcpReply empty {};
-            (void)h.ddc.apply_mute_probe(empty, nowMs);
+        rdna4ddc::XferStatus st8D = rdna4ddc::XferStatus::kNotReady;
+        if (!sawTransient) {
+            st8D = rdna4dcn::ddc_get_vcp(bus, rdna4ddc::kVcpAudioMute, &reply8D);
+            if (rdna4ddc::is_transient_probe_status(st8D)) {
+                sawTransient = true;
+            }
         }
-        h.ddc.probeCompleted = true;
+        const uint64_t nowMs = ddc_now_ms();
+        uint32_t retryDelayMs = 0u;
+        bool retryScheduled = false;
+        uint32_t retryAttempt = 0u;
+        IOLockLock(lk);
+        if (!sawTransient) {
+            if (st8D == rdna4ddc::XferStatus::kOk) {
+                (void)h.ddc.apply_mute_probe(reply8D, nowMs);
+            } else {
+                // Unsupported or missing VCP 0x8D falls back to VCP 0x62 = 0 only if 0x62 verified.
+                rdna4ddc::VcpReply empty {};
+                (void)h.ddc.apply_mute_probe(empty, nowMs);
+            }
+        }
         const bool verified = h.ddc.has_any_verified_param();
+        const bool wantRetry = h.ddc.record_probe_outcome(verified, sawTransient, nowMs, &retryDelayMs);
+        if (wantRetry && h.attached && !h.dpmsBlanked && !h.quiesce.is_stopping() &&
+            h.policy.ddcParamHandlerEnabled && !h.probePending) {
+            h.probePending = true;
+            h.nextProbeRetryMs = nowMs + retryDelayMs;
+            retryScheduled = true;
+            retryAttempt = h.ddc.probeRetryCount;
+        }
         const bool br = h.ddc.ch[rdna4ddc::kParamBrightness].supported;
         const bool ct = h.ddc.ch[rdna4ddc::kParamContrast].supported;
         const bool sv = h.ddc.ch[rdna4ddc::kParamSpeakerVolume].supported;
@@ -488,6 +576,9 @@ bool run_hardware_probe(uint32_t headIndex, HeadSlot &h) {
         if (verified) {
             DDCLOG("head %u probe verified: brightness=%u contrast=%u volume=%u mute=%u(fb62=%u)",
                    headIndex, br ? 1u : 0u, ct ? 1u : 0u, sv ? 1u : 0u, mt ? 1u : 0u, fb62 ? 1u : 0u);
+        } else if (retryScheduled) {
+            DDCLOG("head %u probe deferred (preempt=%u, retry %u/%u in %u ms)",
+                   headIndex, sawTransient ? 1u : 0u, retryAttempt, rdna4ddc::kProbeRetryMax, retryDelayMs);
         } else {
             DDCLOG("head %u probe: no verified DDC/CI VCPs (fail-closed, zero params published)", headIndex);
         }
@@ -534,8 +625,9 @@ void ddc_worker_trampoline(thread_call_param_t p0, thread_call_param_t) {
             break;
         }
         bus = h.bus;
-        if (h.probePending) {
+        if (h.probePending && (h.nextProbeRetryMs == 0u || nowMs >= h.nextProbeRetryMs)) {
             h.probePending = false;
+            h.nextProbeRetryMs = 0u;
             doProbe = true;
         } else if (h.ddc.pop_next_pending_write(nowMs, &pw)) {
             haveWrite = true;
@@ -543,10 +635,17 @@ void ddc_worker_trampoline(thread_call_param_t p0, thread_call_param_t) {
             h.ddc.mark_save_sent(nowMs);
             doSave = true;
         } else {
+            if (h.probePending && h.nextProbeRetryMs > nowMs && h.attached && !h.dpmsBlanked) {
+                const uint64_t waitMs = h.nextProbeRetryMs - nowMs;
+                rearmCommitMs = static_cast<uint32_t>(waitMs > 0xFFFFFFFFULL ? 0xFFFFFFFFu : waitMs);
+            }
             if (h.ddc.commitPending && h.ddc.breaker.allows_io(nowMs)) {
                 const uint64_t targetMs = h.ddc.lastCommitRequestMs + rdna4ddc::kSaveDebounceMs;
                 if (targetMs > nowMs) {
-                    rearmCommitMs = static_cast<uint32_t>(targetMs - nowMs);
+                    const uint32_t commitWait = static_cast<uint32_t>(targetMs - nowMs);
+                    if (rearmCommitMs == 0u || commitWait < rearmCommitMs) {
+                        rearmCommitMs = commitWait;
+                    }
                 }
             }
             // Clear workerActive atomically with the empty-queue check to prevent lost wakeups.
@@ -797,7 +896,9 @@ bool param_handler_set_display(uint32_t headIndex, IOService *display) {
     }
     haveVerified = h.ddc.has_any_verified_param();
     if (!haveVerified) {
+        h.ddc.reset_probe_retries();
         h.probePending = true;
+        h.nextProbeRetryMs = 0u;
     }
     IOLockUnlock(lk);
 
@@ -875,14 +976,10 @@ bool param_handler_do_update(uint32_t headIndex) {
     const uint64_t nowMs = ddc_now_ms();
     bool needRefresh = false;
     IOLockLock(lk);
-    for (uint32_t i = 0u; i < rdna4ddc::kParamCount; ++i) {
-        if (h.ddc.should_refresh_read_cache(static_cast<rdna4ddc::ParamId>(i), nowMs)) {
-            needRefresh = true;
-            break;
-        }
-    }
-    if (needRefresh) {
+    if (h.attached && !h.dpmsBlanked && h.ddc.should_probe_on_update(nowMs)) {
+        needRefresh = true;
         h.probePending = true;
+        h.nextProbeRetryMs = 0u;
     }
     IOLockUnlock(lk);
 
@@ -1062,6 +1159,7 @@ bool garnet_ddc_attach_display(IOService *fb, const GarnetDdcHeadConfig &cfg) {
     h.paramsPublished = false;
     h.dpmsBlanked = false;
     h.probePending = policy.ddcParamHandlerEnabled;
+    h.nextProbeRetryMs = 0u;
     h.fb = fb;
     h.fb->retain();
     __atomic_store_n(&h.workerCall, call, __ATOMIC_RELEASE);
@@ -1163,6 +1261,7 @@ void garnet_ddc_detach_display(uint32_t headIndex) {
     h.attached = false;
     h.dpmsBlanked = false;
     h.probePending = false;
+    h.nextProbeRetryMs = 0u;
     h.paramsPublished = false;
     h.paramsSignature = 0u;
     h.ddc.reset_for_disconnect();
@@ -1194,6 +1293,7 @@ void garnet_ddc_detach_display(uint32_t headIndex) {
     }
     if (disp) {
         remove_capability_tag(disp);
+        strip_managed_ddc_params(disp);
         disp->release();
     }
     if (fb) fb->release();
@@ -1213,6 +1313,7 @@ void garnet_ddc_on_hpd(uint32_t headIndex, bool connected, const GarnetDdcHeadCo
         h.paramsPublished = false;
         h.paramsSignature = 0u;
         h.probePending = false;
+        h.nextProbeRetryMs = 0u;
         if (h.display) {
             disp = h.display;
             disp->retain();
@@ -1220,11 +1321,13 @@ void garnet_ddc_on_hpd(uint32_t headIndex, bool connected, const GarnetDdcHeadCo
         IOLockUnlock(lk);
         if (disp) {
             remove_capability_tag(disp);
+            strip_managed_ddc_params(disp);
             disp->release();
         }
         return;
     }
 
+    const uint64_t nowMs = ddc_now_ms();
     IOLockLock(lk);
     const bool attached = h.attached;
     const bool rearm = attached && !h.dpmsBlanked;
@@ -1240,6 +1343,7 @@ void garnet_ddc_on_hpd(uint32_t headIndex, bool connected, const GarnetDdcHeadCo
         if (rearm) {
             h.ddc.on_hpd_reconnect_or_wake();
             h.probePending = h.policy.ddcParamHandlerEnabled;
+            h.nextProbeRetryMs = h.probePending ? (nowMs + rdna4ddc::kPostWakeSettleMs) : 0u;
         }
     }
     IOLockUnlock(lk);
@@ -1264,13 +1368,17 @@ void garnet_ddc_on_s3_resume(uint32_t headIndex) {
     IOLock *lk = ensure_head_lock(h);
     if (!lk) return;
 
+    const uint64_t nowMs = ddc_now_ms();
     IOLockLock(lk);
     const bool attached = h.attached;
     const bool rearm = attached && !h.dpmsBlanked;
     const bool wantProbe = rearm && h.policy.ddcParamHandlerEnabled;
     if (rearm) {
         h.ddc.on_hpd_reconnect_or_wake();
-        if (wantProbe) h.probePending = true;
+        if (wantProbe) {
+            h.probePending = true;
+            h.nextProbeRetryMs = nowMs + rdna4ddc::kPostWakeSettleMs;
+        }
     }
     IOLockUnlock(lk);
 
@@ -1291,24 +1399,54 @@ void garnet_ddc_on_dpms(uint32_t headIndex, bool blanked) {
     if (blanked) {
         IOLockLock(lk);
         h.dpmsBlanked = true;
+        h.probePending = false;
+        h.nextProbeRetryMs = 0u;
         IOLockUnlock(lk);
         quiesce_head(h);
         return;
     }
 
+    const uint64_t nowMs = ddc_now_ms();
     IOLockLock(lk);
     h.dpmsBlanked = false;
     const bool rearm = h.attached;
     const bool wantProbe = rearm && h.policy.ddcParamHandlerEnabled;
     if (rearm) {
         h.ddc.on_hpd_reconnect_or_wake();
-        if (wantProbe) h.probePending = true;
+        if (wantProbe) {
+            h.probePending = true;
+            h.nextProbeRetryMs = nowMs + rdna4ddc::kPostWakeSettleMs;
+        }
     }
     IOLockUnlock(lk);
 
     if (rearm) {
         h.quiesce.rearm();
         if (wantProbe) schedule_head_worker(h, rdna4ddc::kPostWakeSettleMs);
+    }
+}
+
+void garnet_ddc_on_modeset_complete(uint32_t headIndex) {
+    if (headIndex >= rdna4ddc::kMaxHeads) return;
+    HeadSlot &h = gHeads[headIndex];
+    if (h.quiesce.is_stopping()) return;
+    IOLock *lk = ensure_head_lock(h);
+    if (!lk) return;
+
+    const uint64_t nowMs = ddc_now_ms();
+    bool wantProbe = false;
+    IOLockLock(lk);
+    if (h.attached && !h.dpmsBlanked && !h.quiesce.is_stopping() &&
+        h.policy.ddcParamHandlerEnabled && !h.ddc.has_any_verified_param()) {
+        h.ddc.on_hpd_reconnect_or_wake();
+        h.probePending = true;
+        h.nextProbeRetryMs = nowMs + rdna4ddc::kPostWakeSettleMs;
+        wantProbe = true;
+    }
+    IOLockUnlock(lk);
+
+    if (wantProbe) {
+        schedule_head_worker(h, rdna4ddc::kPostWakeSettleMs);
     }
 }
 

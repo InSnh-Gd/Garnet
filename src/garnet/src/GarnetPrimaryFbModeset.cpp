@@ -25,6 +25,7 @@
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
 #include "dcn/dcn41_modeset.h"
 #include "dcn/GarnetAudioRate.h"
+#include "dcn/GarnetDisplayDdc.hpp"
 #include "dcn/dcn_audio.h"
 #include "dcn/dcn_hdmi_modeset.h"
 #include "dcn/dcn_multihead.h"
@@ -247,6 +248,7 @@ void AMDGarnetPrimaryFramebuffer::syncAudioAndVrrLocked(GarnetDriver *driver,
                     rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
                     (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
                     rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+                    garnet_ddc_on_modeset_complete(0u);
                 } else {
                     RDNA4LOG("primary-fb: VRR apply skipped (AUX%u busy)", auxIdx);
                 }
@@ -688,7 +690,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             }
         }
 
-        const int32_t planeDepth = (depth != fCurrentDepth || depth != 0) ? static_cast<int32_t>(depth) : -1;
+        const int32_t planeDepth = static_cast<int32_t>(depth);
         const rdna4modeset::ApplyResult ar = rdna4modeset::applyMode(
             hw, fActiveOutput, dpcd, timing, fMaxDispClkKhz, fMaxDppClkKhz,
             /*allowRetrain=*/true, /*allowDsc=*/true, forceRetrain,
@@ -741,11 +743,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
 
         const rdna4hdmi::HdmiModePlan plan = rdna4dcn::planHdmiRuntimeMode(
             timing, fHdmiCaps, fScdcProbe, wantBpc, wantHdr, /*dscBppX16=*/0u,
-            /*allowSdrBpcFallback=*/true);
-        if (plan.status != rdna4hdmi::HdmiPlanStatus::Ok) {
-            RDNA4LOG("primary-fb: HDMI plan rejected %ux%u@%u.%03uHz bpc=%u hdr=%u (planStatus=%u)",
+            /*allowSdrBpcFallback=*/(depth == 0));
+        if (plan.status != rdna4hdmi::HdmiPlanStatus::Ok ||
+            !rdna4fbprimary::depth_supported_on_link(static_cast<int32_t>(depth), plan.bpc)) {
+            RDNA4LOG("primary-fb: HDMI plan rejected %ux%u@%u.%03uHz depth=%d wantBpc=%u planBpc=%u hdr=%u (planStatus=%u)",
                      timing.width, timing.height, refreshMilliHz / 1000u, refreshMilliHz % 1000u,
-                     static_cast<unsigned>(wantBpc), wantHdr ? 1u : 0u,
+                     static_cast<int>(depth), static_cast<unsigned>(wantBpc),
+                     static_cast<unsigned>(plan.bpc), wantHdr ? 1u : 0u,
                      static_cast<uint32_t>(plan.status));
             drv->release();
             return kIOReturnUnsupported;
@@ -789,13 +793,20 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             fHdmiPrior.frlRate        = hr.trainedFrlRate;
             fHdmiPrior.scdcPresent    = fHdmiCaps.scdcPresent && fScdcProbe.readable;
 
+            bool planeOk = false;
             rdna4_display_txn pTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
             if (pTxn.ok) {
                 PrimaryHwCookie pCookie { drv, &fActiveOutput, "primaryfb-hdmi-depth", fMaxDispClkKhz, fMaxDppClkKhz };
                 const rdna4modeset::Hw pHw = make_modeset_hw(&pCookie);
-                (void)rdna4modeset::programPlaneFormat(pHw, otg, static_cast<int32_t>(depth));
+                planeOk = rdna4modeset::programPlaneFormat(pHw, otg, static_cast<int32_t>(depth));
             }
-            rc = kIOReturnSuccess;
+            if (!planeOk) {
+                RDNA4LOG("primary-fb: HDMI modeset plane format program failed otg=%u depth=%d",
+                         otg, static_cast<int>(depth));
+                rc = kIOReturnIOError;
+            } else {
+                rc = kIOReturnSuccess;
+            }
         } else {
             rc = kIOReturnIOError;
         }
@@ -838,6 +849,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         }
     }
 
+    garnet_ddc_on_modeset_complete(0u);
     drv->release();
     return rc;
 }

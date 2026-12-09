@@ -84,6 +84,7 @@ void garnet_ddc_on_hpd(uint32_t headIndex, bool connected,
 void garnet_ddc_on_s3_suspend(uint32_t headIndex);
 void garnet_ddc_on_s3_resume(uint32_t headIndex);
 void garnet_ddc_on_dpms(uint32_t headIndex, bool blanked);
+void garnet_ddc_on_modeset_complete(uint32_t headIndex);
 void garnet_ddc_set_hdr_active(uint32_t headIndex, bool hdr10Active);
 IOReturn garnet_ddc_do_i2c_request(uint32_t headIndex, IOI2CRequest *request);
 IOReturn garnet_ddc_late_i2c_start_io(uint32_t headIndex, IOI2CRequest *request);

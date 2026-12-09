@@ -29,6 +29,24 @@ void read_console_exact(uint32_t hubp, ConsoleExactProps *out) {
 	out->vpStart = dcn_rreg(&gDcn, hubp_reg(kOffViewportStart, hubp));
 }
 
+constexpr uint32_t kSeg2Cnvc0PixFmt = 0x0ccfu;
+constexpr uint32_t kSeg2CnvcStride  = 0x016bu;
+
+volatile uint32_t gPipeFmtMismatchLogged = 0u;
+volatile uint32_t gOtgFmtMismatchLogged  = 0u;
+
+uint32_t cnvc_pix_fmt_reg(uint32_t pipe) {
+	return gDcn.seg[2] + kSeg2Cnvc0PixFmt + pipe * kSeg2CnvcStride;
+}
+
+uint32_t resolve_hubps_for_otg(uint32_t otg, uint32_t pipesOut[4]) {
+	if (otg >= DCN41_NUM_PIPES) return 0u;
+	constexpr uint32_t kSeg2Optc0DataSrcSel = 0x1acbu;
+	constexpr uint32_t kSeg2OdmStride       = 0x0010u;
+	const uint32_t srcSel = dcn_rreg(&gDcn, gDcn.seg[2] + kSeg2Optc0DataSrcSel + otg * kSeg2OdmStride);
+	return rdna4scan::resolve_hubps_from_optc_src_sel(otg, srcSel, pipesOut, DCN41_NUM_PIPES);
+}
+
 uint32_t resolve_hubp_for_otg(uint32_t otg) {
 	if (otg >= DCN41_NUM_PIPES) return 0xFFFFFFFFu;
 	constexpr uint32_t kSeg2Optc0DataSrcSel = 0x1acbu;
@@ -124,13 +142,24 @@ static void scan_read_geom_pipe(uint32_t hubp, ScanGeom *geomOut) {
 	const uint32_t vpDim = dcn_rreg(&gDcn, hubp_reg(kOffViewportDim, hubp));
 	const uint32_t pitchReg = dcn_rreg(&gDcn, hubp_reg(kOffSurfPitch, hubp));
 	const uint32_t surfCfg = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig, hubp));
+	const uint32_t cnvcPix = dcn_rreg(&gDcn, cnvc_pix_fmt_reg(hubp));
 	const uint32_t tileCfg = dcn_rreg(&gDcn, hubp_reg(kOffTilingConfig, hubp));
 	const uint32_t surfCtl = dcn_rreg(&gDcn, hubp_reg(kOffSurfControl, hubp));
+
+	const uint32_t agreedFmt = rdna4scan::resolve_pipe_plane_format(surfCfg, cnvcPix);
+	if (agreedFmt == 0u && surfCfg != UINT32_MAX && cnvcPix != UINT32_MAX &&
+	    (surfCfg & 0x7Fu) != (cnvcPix & 0x17Fu) && hubp < DCN41_NUM_PIPES) {
+		const uint32_t bit = 1u << hubp;
+		if ((__atomic_fetch_or(&gPipeFmtMismatchLogged, bit, __ATOMIC_RELAXED) & bit) == 0u) {
+			RDNA4LOG("rdna4scan: HUBP%u/CNVC%u format mismatch hubp=%#x cnvc=%#x (fail-closed)",
+			         hubp, hubp, surfCfg & 0x7Fu, cnvcPix & 0x17Fu);
+		}
+	}
 
 	geomOut->w = vpDim & 0xFFFFu;
 	geomOut->h = (vpDim >> 16) & 0xFFFFu;
 	geomOut->pitchPx = (pitchReg & 0xFFFFu) + 1u;
-	geomOut->fmt = surfCfg & 0x7Fu;
+	geomOut->fmt = agreedFmt;
 	geomOut->sw = (tileCfg == UINT32_MAX) ? UINT32_MAX : (tileCfg & DCN41_HUBP_DCSURF_TILING_CONFIG__SW_MODE_MASK);
 	const uint32_t dccMask = DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__PRIMARY_SURFACE_DCC_EN_MASK |
 	                         DCN41_HUBPREQ_DCSURF_SURFACE_CONTROL__SECONDARY_SURFACE_DCC_EN_MASK;
@@ -521,12 +550,26 @@ uint32_t planeFormatForOtg(uint32_t otg) {
 	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || otg >= DCN41_NUM_PIPES) {
 		return 0u;
 	}
-	const uint32_t hubp = resolve_hubp_for_otg(otg);
-	if (hubp >= DCN41_NUM_PIPES) {
+	uint32_t pipes[4] {};
+	const uint32_t nPipes = resolve_hubps_for_otg(otg, pipes);
+	if (nPipes == 0u) {
 		return 0u;
 	}
-	const uint32_t surfCfg = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig, hubp));
-	return (surfCfg == UINT32_MAX) ? 0u : (surfCfg & 0x7Fu);
+	uint32_t surfCfgs[4] {};
+	uint32_t cnvcPixs[4] {};
+	for (uint32_t i = 0u; i < nPipes; ++i) {
+		surfCfgs[i] = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig, pipes[i]));
+		cnvcPixs[i] = dcn_rreg(&gDcn, cnvc_pix_fmt_reg(pipes[i]));
+	}
+	const uint32_t agreedFmt = rdna4scan::resolve_otg_plane_format(surfCfgs, cnvcPixs, nPipes);
+	if (agreedFmt == 0u) {
+		const uint32_t bit = 1u << otg;
+		if ((__atomic_fetch_or(&gOtgFmtMismatchLogged, bit, __ATOMIC_RELAXED) & bit) == 0u) {
+			RDNA4LOG("rdna4scan: OTG%u plane format mismatch across %u pipe(s) p0=%u hubp=%#x cnvc=%#x (fail-closed)",
+			         otg, nPipes, pipes[0], surfCfgs[0] & 0x7Fu, cnvcPixs[0] & 0x17Fu);
+		}
+	}
+	return agreedFmt;
 }
 
 uint32_t primaryPlaneFormat() {

@@ -264,6 +264,53 @@ bool garnet_audio_is_rdna4_pci_ids(uint32_t vendor_id, uint32_t device_id) {
 	       (device_id >= 0x7590u && device_id <= 0x759Fu);
 }
 
+enum garnet_audio_fb_state garnet_audio_classify_fb_state(const char *state_str) {
+	if (state_str == NULL || state_str[0] == '\0') {
+		return GARNET_AUDIO_FB_STATE_INACTIVE;
+	}
+	if (strncmp(state_str, "active (", 8u) == 0 || strncmp(state_str, "ready (", 7u) == 0) {
+		return GARNET_AUDIO_FB_STATE_READY;
+	}
+	if (strcmp(state_str, "inactive (modeset)") == 0 ||
+	    strncmp(state_str, "inactive (modeset", 17u) == 0) {
+		return GARNET_AUDIO_FB_STATE_TRANSIENT_MODESET;
+	}
+	return GARNET_AUDIO_FB_STATE_INACTIVE;
+}
+
+void garnet_audio_modeset_recheck_reset(struct garnet_audio_modeset_recheck *state) {
+	if (state == NULL) {
+		return;
+	}
+	state->retries_used = 0u;
+	state->pending = false;
+}
+
+bool garnet_audio_modeset_recheck_next(struct garnet_audio_modeset_recheck *state,
+                                       bool saw_transient_modeset, uint32_t *out_delay_ms) {
+	if (out_delay_ms != NULL) {
+		*out_delay_ms = 0u;
+	}
+	if (state == NULL) {
+		return false;
+	}
+	if (!saw_transient_modeset) {
+		state->retries_used = 0u;
+		state->pending = false;
+		return false;
+	}
+	if (state->retries_used >= (uint32_t)GARNET_AUDIO_MODESET_RETRY_MAX) {
+		state->pending = false;
+		return false;
+	}
+	state->retries_used++;
+	state->pending = true;
+	if (out_delay_ms != NULL) {
+		*out_delay_ms = (uint32_t)GARNET_AUDIO_MODESET_RETRY_MS;
+	}
+	return true;
+}
+
 static uint8_t ddcci_xor_checksum(uint8_t seed, const uint8_t *buf, size_t len) {
 	uint8_t chk = seed;
 	for (size_t i = 0u; i < len; ++i) {

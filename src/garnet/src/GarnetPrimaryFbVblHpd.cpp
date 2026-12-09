@@ -554,6 +554,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                 }
                 if (auxHeld) {
                     rdna4dcn::ddc_aux_set_modeset_active(lockedAux, false);
+                    garnet_ddc_on_modeset_complete(0u);
                 }
             } else {
                 // Long HPD reconnect: bracket live EDID AUX read so DDC/CI yields cleanly.
@@ -601,6 +602,7 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
                 }
                 if (auxHeld) {
                     rdna4dcn::ddc_aux_set_modeset_active(lockedAux, false);
+                    garnet_ddc_on_modeset_complete(0u);
                 }
             }
         }

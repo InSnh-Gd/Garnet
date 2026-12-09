@@ -402,6 +402,13 @@ inline bool planeFormatForDepth(int32_t depth, PlaneFormatSpec *out) {
 	return false;
 }
 
+// 10-bit ARGB2101010 plane (depth 1) is only valid when the active link delivers >= 10 bpc.
+constexpr bool depth_supported_on_link(int32_t depth, uint8_t linkBpc) {
+	if (depth == 0) return true;
+	if (depth == 1) return linkBpc >= 10u;
+	return false;
+}
+
 // IODetailedTimingInformationV2 color fields matching IOGraphicsTypes.h enums.
 constexpr TimingColorInfo timingColorInfoForBpc(uint8_t bpc, bool hdrActive = false) {
 	const uint16_t bpcMask = (bpc >= 12u) ? 0x0008u

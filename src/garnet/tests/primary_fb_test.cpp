@@ -1877,6 +1877,20 @@ int main() {
 		       "FB does not replay pinned endpoint 2 onto unrelated endpoint 0");
 	}
 
+	// 9. depth_supported_on_link fail-closed invariant for 10-bit depth=1 vs 8-bpc link fallback.
+	{
+		expect(rdna4fbprimary::depth_supported_on_link(0, 6u), "depth 0 valid on 6-bpc link");
+		expect(rdna4fbprimary::depth_supported_on_link(0, 8u), "depth 0 valid on 8-bpc link");
+		expect(rdna4fbprimary::depth_supported_on_link(0, 10u), "depth 0 valid on 10-bpc link");
+		expect(rdna4fbprimary::depth_supported_on_link(0, 12u), "depth 0 valid on 12-bpc link");
+		expect(!rdna4fbprimary::depth_supported_on_link(1, 6u), "depth 1 rejected on 6-bpc link");
+		expect(!rdna4fbprimary::depth_supported_on_link(1, 8u), "depth 1 rejected on 8-bpc link");
+		expect(rdna4fbprimary::depth_supported_on_link(1, 10u), "depth 1 accepted on 10-bpc link");
+		expect(rdna4fbprimary::depth_supported_on_link(1, 12u), "depth 1 accepted on 12-bpc link");
+		expect(!rdna4fbprimary::depth_supported_on_link(-1, 10u), "negative depth rejected");
+		expect(!rdna4fbprimary::depth_supported_on_link(2, 10u), "out-of-range depth rejected");
+	}
+
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);
 	return gFail ? 1 : 0;
 }

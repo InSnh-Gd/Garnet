@@ -225,6 +225,45 @@ void test_scanout_modechange_status_report() {
     expect(!rdna4scan::dual_same_geom(0u, 2160u, true, 0u, 2160u) &&
            !rdna4scan::dual_same_geom(3840u, 0u, true, 3840u, 0u),
            "zero primary dimensions never trigger dual_same_geom");
+
+    // HUBP/CNVC plane format agreement and ODM multi-pipe consensus fail-closed checks.
+    expect(rdna4scan::resolve_pipe_plane_format(8u, 8u) == rdna4scan::kFmtArgb8888,
+           "matching 8-bit HUBP/CNVC returns ARGB8888");
+    expect(rdna4scan::resolve_pipe_plane_format(0x0000010Au, 0x0000020Au) == rdna4scan::kFmtArgb2101010,
+           "matching 10-bit HUBP/CNVC with upper non-format bits returns ARGB2101010");
+    expect(rdna4scan::resolve_pipe_plane_format(10u, 8u) == 0u,
+           "HUBP=10 vs CNVC=8 fails closed");
+    expect(rdna4scan::resolve_pipe_plane_format(8u, 10u) == 0u,
+           "HUBP=8 vs CNVC=10 fails closed");
+    expect(rdna4scan::resolve_pipe_plane_format(8u, 0x108u) == 0u,
+           "CNVC extended format bit 8 mismatch fails closed");
+    expect(rdna4scan::resolve_pipe_plane_format(0xFFFFFFFFu, 10u) == 0u &&
+           rdna4scan::resolve_pipe_plane_format(10u, 0xFFFFFFFFu) == 0u,
+           "unreadable HUBP or CNVC register fails closed");
+
+    uint32_t pipes[4] {};
+    expect(rdna4scan::resolve_hubps_from_optc_src_sel(1u, 0xfff20000u, pipes) == 1u && pipes[0] == 2u,
+           "cross-mapped OPTC1->HUBP2 resolves single pipe 2");
+    expect(rdna4scan::resolve_hubps_from_optc_src_sel(0u, 0xff310001u, pipes) == 2u &&
+           pipes[0] == 1u && pipes[1] == 3u,
+           "2:1 ODM combine OPTC0->HUBP1+HUBP3 resolves both pipes");
+    expect(rdna4scan::resolve_hubps_from_optc_src_sel(0u, 0xffff0000u, pipes) == 0u,
+           "unmapped OPTC_DATA_SOURCE_SELECT resolves zero pipes");
+
+    const uint32_t odmOkHubp[2] = { 10u, 10u };
+    const uint32_t odmOkCnvc[2] = { 10u, 10u };
+    expect(rdna4scan::resolve_otg_plane_format(odmOkHubp, odmOkCnvc, 2u) == rdna4scan::kFmtArgb2101010,
+           "2:1 ODM pipes agreeing on ARGB2101010 succeed");
+
+    const uint32_t odmPartnerMismatchHubp[2] = { 10u, 8u };
+    const uint32_t odmPartnerMismatchCnvc[2] = { 10u, 8u };
+    expect(rdna4scan::resolve_otg_plane_format(odmPartnerMismatchHubp, odmPartnerMismatchCnvc, 2u) == 0u,
+           "2:1 ODM partner pipe disagreeing with primary pipe fails closed");
+
+    const uint32_t odmPartnerCnvcSkewHubp[2] = { 10u, 10u };
+    const uint32_t odmPartnerCnvcSkewCnvc[2] = { 10u, 8u };
+    expect(rdna4scan::resolve_otg_plane_format(odmPartnerCnvcSkewHubp, odmPartnerCnvcSkewCnvc, 2u) == 0u,
+           "2:1 ODM partner pipe HUBP!=CNVC skew fails closed");
 }
 
 } // namespace

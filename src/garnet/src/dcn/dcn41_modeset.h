@@ -2056,6 +2056,14 @@ inline bool exitHdr10Signaling(const Hw &hw, const rdna4aux::ActiveOutput &out,
 }
 
 // ---- Register snapshot for atomic rollback ----
+struct PlaneFormatSnap {
+	uint32_t pipe;
+	uint32_t hubpSurfCfg;
+	uint32_t cnvcPixFmt;
+	uint32_t cnvcFmtCntl;
+	uint32_t cnvcAlpha2BitLut;
+};
+
 struct Snapshot {
 	bool valid;
 	uint32_t otg, dig, link;
@@ -2070,7 +2078,21 @@ struct Snapshot {
 	uint32_t msa1, msa2, msa3, msa4, pixelFmt, msaColorim, msaMisc, secCntl, vidTiming, vidN, vidM, msaVbidMisc;
 	uint32_t hubpBlank0, fmtBitDepth;
 	uint32_t hubpSurfCfg, cnvcPixFmt, cnvcFmtCntl, cnvcAlpha2BitLut;
+	uint32_t planePipeCount;
+	PlaneFormatSnap planeSnaps[4];
 };
+
+inline PlaneFormatSnap capturePlaneFormatSnap(const Hw &hw, uint32_t pipe) {
+	PlaneFormatSnap ps {};
+	ps.pipe = pipe;
+	const uint32_t hb = pipe * kSeg2HubpStride;
+	const uint32_t cb = pipe * kSeg2CnvcStride;
+	ps.hubpSurfCfg      = hw.rdSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb);
+	ps.cnvcPixFmt       = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb);
+	ps.cnvcFmtCntl      = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb);
+	ps.cnvcAlpha2BitLut = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb);
+	return ps;
+}
 
 inline bool captureSnapshot(const Hw &hw, const rdna4aux::ActiveOutput &out,
                             const rdna4aux::DpcdCaps &dpcd, Snapshot *s) {
@@ -2085,9 +2107,15 @@ inline bool captureSnapshot(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	const uint32_t odmB = out.otg * kSeg2OdmStride;
 	const uint32_t db = out.dig * kSeg2DigStride;
 	const uint32_t be = s->link * kSeg2DigStride;
-	const uint32_t hb = out.otg * kSeg2HubpStride;
-	const uint32_t cb = out.otg * kSeg2CnvcStride;
 	const uint32_t fb = out.otg * kSeg2FmtStride;
+	uint32_t resolvedPipes[4] {};
+	uint32_t nPipes = resolveOtgHubpPipes(hw, out.otg, resolvedPipes);
+	if (nPipes == 0u) {
+		resolvedPipes[0] = out.otg;
+		nPipes = 1u;
+	}
+	const uint32_t primaryPipe = resolvedPipes[0];
+	const uint32_t hb = primaryPipe * kSeg2HubpStride;
 
 	s->dtoPhase   = hw.rdSeg(hw.cookie, 1u, kSeg1DpDto0Phase + out.otg * 4u);
 	s->dtoModulo  = hw.rdSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + out.otg * 4u);
@@ -2134,10 +2162,14 @@ inline bool captureSnapshot(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	s->msaVbidMisc = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0MsaVbidMisc + db);
 	s->hubpBlank0  = hw.rdSeg(hw.cookie, 2u, kSeg2HubpReq0Blank0 + hb);
 	s->fmtBitDepth = hw.rdSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb);
-	s->hubpSurfCfg = hw.rdSeg(hw.cookie, 2u, kSeg2Hubp0SurfConfig + hb);
-	s->cnvcPixFmt  = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0PixFmt + cb);
-	s->cnvcFmtCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0FmtCntl + cb);
-	s->cnvcAlpha2BitLut = hw.rdSeg(hw.cookie, 2u, kSeg2Cnvc0Alpha2BitLut + cb);
+	s->planePipeCount = nPipes;
+	for (uint32_t i = 0u; i < nPipes; ++i) {
+		s->planeSnaps[i] = capturePlaneFormatSnap(hw, resolvedPipes[i]);
+	}
+	s->hubpSurfCfg      = s->planeSnaps[0].hubpSurfCfg;
+	s->cnvcPixFmt       = s->planeSnaps[0].cnvcPixFmt;
+	s->cnvcFmtCntl      = s->planeSnaps[0].cnvcFmtCntl;
+	s->cnvcAlpha2BitLut = s->planeSnaps[0].cnvcAlpha2BitLut;
 	const uint32_t dphy = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0DphyCntl + be);
 	s->dscWasOn = (s->pixelFmt != 0xffffffffu) && ((s->pixelFmt & 1u) != 0u);
 	s->fecWasOn = (dphy != 0xffffffffu) && ((dphy & (1u << 4)) != 0u);
@@ -2338,9 +2370,21 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 	const uint32_t odmB = out.otg * kSeg2OdmStride;
 	const uint32_t db = out.dig * kSeg2DigStride;
 	const uint32_t be = link * kSeg2DigStride;
-	const uint32_t hb = out.otg * kSeg2HubpStride;
-	const uint32_t cb = out.otg * kSeg2CnvcStride;
+	const uint32_t primaryPipe = (snap.planePipeCount > 0u) ? snap.planeSnaps[0].pipe : out.otg;
+	const uint32_t hb = primaryPipe * kSeg2HubpStride;
 	const uint32_t fb = out.otg * kSeg2FmtStride;
+	PlaneFormatSnap partnerPlaneSnap {};
+	bool partnerPlaneSaved = false;
+	if (targetPartner < 4u) {
+		bool inSnap = false;
+		for (uint32_t i = 0u; i < snap.planePipeCount; ++i) {
+			if (snap.planeSnaps[i].pipe == targetPartner) { inSnap = true; break; }
+		}
+		if (!inSnap) {
+			partnerPlaneSnap = capturePlaneFormatSnap(hw, targetPartner);
+			partnerPlaneSaved = true;
+		}
+	}
 	DscEngineSnapshot priorDsc {}, priorPartnerDsc {};
 	uint32_t priorPps[kPpsSlotCount][9] {};
 	uint32_t priorGsp = 0u, priorSec2 = 0u;
@@ -2644,10 +2688,22 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 			if (!resizeActive) restore(2u, kSeg2HubpReq0Blank0 + hb, snap.hubpBlank0);
 			restore(2u, kSeg2Fmt0BitDepthCntl + fb, snap.fmtBitDepth);
 			if (planeDepth >= 0) {
-				restore(2u, kSeg2Hubp0SurfConfig + hb, snap.hubpSurfCfg);
-				restore(2u, kSeg2Cnvc0PixFmt + cb, snap.cnvcPixFmt);
-				restore(2u, kSeg2Cnvc0FmtCntl + cb, snap.cnvcFmtCntl);
-				restore(2u, kSeg2Cnvc0Alpha2BitLut + cb, snap.cnvcAlpha2BitLut);
+				auto restorePlaneSnap = [&](const PlaneFormatSnap &ps) {
+					const uint32_t phb = ps.pipe * kSeg2HubpStride;
+					const uint32_t pcb = ps.pipe * kSeg2CnvcStride;
+					restore(2u, kSeg2Hubp0SurfConfig + phb, ps.hubpSurfCfg);
+					restore(2u, kSeg2Cnvc0PixFmt + pcb, ps.cnvcPixFmt);
+					restore(2u, kSeg2Cnvc0FmtCntl + pcb, ps.cnvcFmtCntl);
+					if (ps.cnvcAlpha2BitLut != UINT32_MAX) {
+						restore(2u, kSeg2Cnvc0Alpha2BitLut + pcb, ps.cnvcAlpha2BitLut);
+					}
+				};
+				for (uint32_t i = 0u; i < snap.planePipeCount; ++i) {
+					restorePlaneSnap(snap.planeSnaps[i]);
+				}
+				if (partnerPlaneSaved) {
+					restorePlaneSnap(partnerPlaneSnap);
+				}
 			}
 			if (resizeActive) {
 				restored &= restoreResizeSnapshotLocked(rio, resizeSnap, topologyTouched);
@@ -2943,15 +2999,11 @@ inline ApplyResult applyMode(const Hw &hw, const rdna4aux::ActiveOutput &out,
 		commitOk &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(activeBpc));
 		bool planeOk = true;
 		if (planeDepth >= 0) {
-			if (resizeActive) {
-				planeOk = programPlaneFormatLocked(hw, out.otg, planeDepth);
-			} else {
-				uint32_t pipes[4] {};
-				const uint32_t nPipes = resolveOtgHubpPipes(hw, out.otg, pipes);
-				planeOk = (nPipes > 0u);
-				for (uint32_t i = 0u; planeOk && i < nPipes; ++i) {
-					planeOk = programPlaneFormatLocked(hw, pipes[i], planeDepth);
-				}
+			uint32_t pipes[4] {};
+			const uint32_t nPipes = resolveOtgHubpPipes(hw, out.otg, pipes);
+			planeOk = (nPipes > 0u);
+			for (uint32_t i = 0u; planeOk && i < nPipes; ++i) {
+				planeOk = programPlaneFormatLocked(hw, pipes[i], planeDepth);
 			}
 		}
 		commitOk &= planeOk;
