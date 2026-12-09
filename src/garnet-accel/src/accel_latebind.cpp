@@ -18,6 +18,7 @@
 
 #include "accel_latebind.hpp"
 #include "accel_latebind_pure.h"
+#include "GarnetPciIds.h"
 #include "garnetaccel_pure.h"
 #include "GarnetDisplayOps.h"
 #include "GarnetMetalOps.h"
@@ -272,7 +273,7 @@ void publish_deferred_accel_personalities() {
         set_accel_dict_str(accDict, "CFBundleIdentifier", "org.garnet.accel") &&
         set_accel_dict_str(accDict, "IOClass", "GarnetAccelerator") &&
         set_accel_dict_str(accDict, "IOMatchCategory", "IOAccelerator") &&
-        set_accel_dict_str(accDict, "IOPCIPrimaryMatch", "0x75501002 0x75511002 0x75901002") &&
+        set_accel_dict_str(accDict, "IOPCIPrimaryMatch", GARNET_IOPCI_PRIMARY_MATCH) &&
         accDict->setObject("IOProbeScore", scoreNum) &&
         accDict->setObject("IOPropertyMatch", propMatch) &&
         set_accel_dict_str(accDict, "IOProviderClass", "IOPCIDevice") &&

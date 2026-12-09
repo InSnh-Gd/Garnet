@@ -12,6 +12,7 @@
 #include "syskc_latebind.hpp"
 #include "syskc_latebind_pure.h"
 #include "GarnetDriver.hpp"
+#include "GarnetPciIds.h"
 #include "GarnetPrimaryFramebuffer.hpp"
 #include "dcn/GarnetDisplayDdc.hpp"
 #include "amd/rdna4_log.h"
@@ -1039,7 +1040,7 @@ void publish_primary_fb_personality(GarnetDriver *driver) {
         set_dict_str(dict, "CFBundleIdentifier", "org.garnet.driver") &&
         set_dict_str(dict, "IOClass", "AMDGarnetPrimaryFramebuffer") &&
         set_dict_str(dict, "IOMatchCategory", "IOFramebuffer") &&
-        set_dict_str(dict, "IOPCIPrimaryMatch", "0x75501002 0x75511002 0x75901002") &&
+        set_dict_str(dict, "IOPCIPrimaryMatch", GARNET_IOPCI_PRIMARY_MATCH) &&
         dict->setObject("IOProbeScore", scoreNum) &&
         set_dict_str(dict, "IOProviderClass", "IOPCIDevice") &&
         set_dict_str(dict, "device_type", "display") &&
