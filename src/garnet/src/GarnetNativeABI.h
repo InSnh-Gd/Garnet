@@ -26,7 +26,7 @@
 #define GARNETN_UC_TYPE           0x47524E54u /* 'GRNT' */
 #define RDNA4N_UC_TYPE            GARNETN_UC_TYPE
 #define GARNET_NATIVE_ABI_VERSION 2u
-#define GARNET_NATIVE_ABI_MINOR   1u
+#define GARNET_NATIVE_ABI_MINOR   2u
 #define RDNA4N_ABI_VERSION        GARNET_NATIVE_ABI_VERSION
 #define RDNA4N_ABI_MINOR          GARNET_NATIVE_ABI_MINOR
 #define RDNA4N_HELLO_F_MINOR      (1u << 8)
@@ -131,7 +131,11 @@ enum {
     /* Admin-gated dual-clock GPU timeline trace ring (ABI 2.1, selectors 57..58) */
     RDNA4N_SEL_TRACE_CTRL          = 57,
     RDNA4N_SEL_TRACE_READ          = 58,
-    RDNA4N_SEL_COUNT_2_1           = 59
+    RDNA4N_SEL_COUNT_2_1           = 59,
+    /* IOAccelResource2 shared VRAM import and sync state (ABI 2.2, selectors 59..60) */
+    RDNA4N_SEL_IOACCEL_RES_IMPORT     = 59,
+    RDNA4N_SEL_IOACCEL_RES_SYNC_STATE = 60,
+    RDNA4N_SEL_COUNT_2_2              = 61
 };
 
 /* ---- Bounded buffer copy/fill payload ---- */
@@ -300,12 +304,14 @@ struct rdna4n_info {
 #define RDNA4N_CAP_VRAM_PRESSURE     (1u << 20)
 #define RDNA4N_CAP_MES_UMQ           (1u << 21)
 #define RDNA4N_CAP_VCN5_MULTI_SUBMIT (1u << 22)
+#define RDNA4N_CAP_IOACCEL_RES       (1u << 23)
 #define GARNET_CAP_SEQNO_RO_PAGE     RDNA4N_CAP_SEQNO_RO_PAGE
 #define GARNET_CAP_TIMELINE_SYNCOBJ  RDNA4N_CAP_TIMELINE_SYNCOBJ
 #define GARNET_CAP_IOSURF_MULTI_CONS RDNA4N_CAP_IOSURF_MULTI_CONS
 #define GARNET_CAP_VRAM_PRESSURE     RDNA4N_CAP_VRAM_PRESSURE
 #define GARNET_CAP_MES_UMQ           RDNA4N_CAP_MES_UMQ
 #define GARNET_CAP_VCN5_MULTI_SUBMIT RDNA4N_CAP_VCN5_MULTI_SUBMIT
+#define GARNET_NATIVE_CAP_IOACCEL_RES RDNA4N_CAP_IOACCEL_RES
 
 /* ---- Async SDMA transfer ring ABI (selectors 40..43) ---- */
 #define RDNA4N_SDMA_MAX_WAIT_DEPS       8u
@@ -950,8 +956,88 @@ struct rdna4n_trace_read_out {
 };
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_trace_read_out) == 4096, "rdna4n_trace_read_out must be 4096 B");
 
+/* ---- IOAccelResource2 shared VRAM import & sync state (ABI 2.2, selectors 59..60) ---- */
+#define RDNA4N_IOACCEL_RES_OK            0u
+#define RDNA4N_IOACCEL_RES_ERR_DISABLED  1u
+#define RDNA4N_IOACCEL_RES_ERR_NOT_FOUND 2u
+#define RDNA4N_IOACCEL_RES_ERR_NOT_PERM  3u
+#define RDNA4N_IOACCEL_RES_ERR_BAD_ARG   4u
+#define RDNA4N_IOACCEL_RES_ERR_NO_MEM    5u
+#define RDNA4N_IOACCEL_RES_ERR_SDMA      6u
+
+#define RDNA4N_IOACCEL_IMPORT_F_EXPECT_CPU_CONTENTS (1u << 0)
+#define RDNA4N_IOACCEL_IMPORT_F_WRITABLE            (1u << 1)
+
+#define RDNA4N_IOACCEL_SYNC_OP_PUBLISH_WRITE 1u
+#define RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED     2u
+
+#define RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ    (1u << 0)
+#define RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN      (1u << 1)
+
+#define RDNA4N_IOACCEL_SYNC_F_PAGEON_DONE    (1u << 0)
+#define RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY      (1u << 1)
+#define RDNA4N_IOACCEL_SYNC_F_VRAM_VALID     (1u << 2)
+
+struct rdna4n_ioaccel_res_import_in {
+    uint32_t iosurface_id;        /*  0 */
+    uint32_t ioaccel_resource_id; /*  4 */
+    uint32_t cur_seed;            /*  8 */
+    uint32_t flags;               /* 12 */
+    uint32_t width;               /* 16 */
+    uint32_t height;              /* 20 */
+    uint32_t bpr;                 /* 24 */
+    uint32_t reserved;            /* 28: must be 0 */
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_ioaccel_res_import_in) == 32,
+                     "rdna4n_ioaccel_res_import_in must be 32 B");
+
+struct rdna4n_ioaccel_res_import_out {
+    uint32_t bo_handle;           /*  0: standard session handle 1..RDNA4N_MAX_BOS-1 */
+    uint32_t vram_pitch;          /*  4: 256B-aligned linear row pitch */
+    uint64_t bo_size;             /*  8: page-aligned VRAM BO size */
+    uint64_t fence_export_token;  /* 16: latest producer timeline token (0 if none) */
+    uint64_t fence_value;         /* 24: latest producer timeline value */
+    uint32_t synced_seed;         /* 32: last IOSurface seed synced into VRAM */
+    uint32_t status;              /* 36: RDNA4N_IOACCEL_RES_* */
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_ioaccel_res_import_out) == 40,
+                     "rdna4n_ioaccel_res_import_out must be 40 B");
+RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_ioaccel_res_import_out, bo_size) == 8,
+                     "ioaccel_res_import_out.bo_size at 8");
+RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_ioaccel_res_import_out, fence_export_token) == 16,
+                     "ioaccel_res_import_out.fence_export_token at 16");
+RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_ioaccel_res_import_out, synced_seed) == 32,
+                     "ioaccel_res_import_out.synced_seed at 32");
+
+struct rdna4n_ioaccel_res_sync_in {
+    uint32_t op;                  /*  0: RDNA4N_IOACCEL_SYNC_OP_* */
+    uint32_t flags;               /*  4: HAS_SYNCOBJ or HAS_TOKEN (not both) */
+    uint32_t iosurface_id;        /*  8 */
+    uint32_t ioaccel_resource_id; /* 12 */
+    uint32_t cur_seed;            /* 16 */
+    uint32_t syncobj_handle;      /* 20: session timeline handle if HAS_SYNCOBJ */
+    uint64_t fence_export_token;  /* 24: exported token if HAS_TOKEN */
+    uint64_t fence_value;         /* 32 */
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_ioaccel_res_sync_in) == 40,
+                     "rdna4n_ioaccel_res_sync_in must be 40 B");
+RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_ioaccel_res_sync_in, fence_export_token) == 24,
+                     "ioaccel_res_sync_in.fence_export_token at 24");
+
+struct rdna4n_ioaccel_res_sync_out {
+    uint64_t fence_export_token;  /*  0 */
+    uint64_t fence_value;         /*  8 */
+    uint32_t synced_seed;         /* 16 */
+    uint32_t flags;               /* 20: PAGEON_DONE | GPU_DIRTY | VRAM_VALID */
+    uint32_t status;              /* 24: RDNA4N_IOACCEL_RES_* */
+    uint32_t reserved;            /* 28: 0 */
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_ioaccel_res_sync_out) == 32,
+                     "rdna4n_ioaccel_res_sync_out must be 32 B");
+
 RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_1_17 == 46, "ABI 1.17 selector count");
 RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_2_0 == 57, "ABI 2.0 selector count");
 RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_2_1 == 59, "ABI 2.1 selector count");
+RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_2_2 == 61, "ABI 2.2 selector count");
 
 #endif /* GARNET_NATIVE_ABI_H */

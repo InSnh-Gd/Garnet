@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Garnet Contributors.
+//
+// Host ASan+UBSan regression tests for IOAccelResource2 / GarnetVidMemory VRAM
+// backing: GarnetOffsetProber (Tier 1/2/3 fail-closed), boot-arg & shortcut
+// gating, linear layout alignment, Full-BAR vs Small-BAR placement, SDMA
+// pageon/pageoff skip & fallback, lock-order verification, refcounted
+// GarnetSharedVramBo lifecycle, and GRNT ABI 2.2 wire contracts.
+
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+
+#define GARNET_NATIVE_WIRE_SPEC_ONLY
+#include "GarnetMetalOps.h"
+#include "GarnetNativeABI.h"
+#include "GarnetNativeClient.hpp"
+#include "amd/garnet_ioaccel_offsets_pure.h"
+#include "amd/garnet_ioaccel_res_pure.h"
+#include "amd/native_open_policy_pure.h"
+
+namespace {
+
+using namespace garnet_ioaccel;
+
+// Synthetic kernel address arena for GarnetOffsetProber tests.
+struct MockArena {
+    static constexpr uint64_t kBase = 0xFFFFFF8010000000ull;
+    static constexpr size_t   kSize = 0x10000u;
+    uint8_t mem[kSize] {};
+
+    uint64_t sysmemPtr { 0ull };
+    uint64_t vidmemPtr { 0ull };
+    uint64_t mdPtr     { 0ull };
+    uint64_t surfPtr   { 0ull };
+    uint64_t surf2Ptr  { 0ull };
+    uint64_t resPtr    { 0ull };
+    uint64_t accelPtr  { 0ull };
+
+    uint64_t addr(uint32_t off) const { return kBase + off; }
+
+    void wr64(uint32_t off, uint64_t v) {
+        assert(off + 8u <= kSize);
+        std::memcpy(mem + off, &v, 8u);
+    }
+    void wr32(uint32_t off, uint32_t v) {
+        assert(off + 4u <= kSize);
+        std::memcpy(mem + off, &v, 4u);
+    }
+
+    bool rd64(uint64_t a, uint64_t *out) const {
+        if (a < kBase || (a - kBase) + 8u > kSize) return false;
+        std::memcpy(out, mem + (a - kBase), 8u);
+        return true;
+    }
+    bool rd32(uint64_t a, uint32_t *out) const {
+        if (a < kBase || (a - kBase) + 4u > kSize) return false;
+        std::memcpy(out, mem + (a - kBase), 4u);
+        return true;
+    }
+    bool is_kptr(uint64_t p) const {
+        return p >= kBase && p < kBase + kSize;
+    }
+    bool is_sysmem(uint64_t p) const    { return p != 0ull && p == sysmemPtr; }
+    bool is_vidmem(uint64_t p) const    { return p != 0ull && p == vidmemPtr; }
+    bool is_md(uint64_t p) const        { return p != 0ull && p == mdPtr; }
+    bool is_iosurface(uint64_t p) const { return p != 0ull && (p == surfPtr || p == surf2Ptr); }
+    bool is_resource2(uint64_t p) const { return p != 0ull && p == resPtr; }
+    bool is_accel(uint64_t p) const     { return p != 0ull && p == accelPtr; }
+};
+
+void build_standard_layout(MockArena &a,
+                           uint32_t offResSm, uint32_t offResVm,
+                           uint32_t offSmMd, uint32_t offResDc,
+                           uint32_t offDcSurf, uint32_t offVmRes,
+                           uint32_t offSurfW, uint32_t offSurfH,
+                           uint32_t offSurfBpr, uint32_t offSurfId) {
+    std::memset(a.mem, 0, sizeof(a.mem));
+    const uint32_t resOff   = 0x0100u;
+    const uint32_t smOff    = 0x1000u;
+    const uint32_t vmOff    = 0x2000u;
+    const uint32_t mdOff    = 0x3000u;
+    const uint32_t dcOff    = 0x4000u;
+    const uint32_t surf1Off = 0x5000u;
+    const uint32_t surf2Off = 0x6000u;
+    const uint32_t accelOff = 0x7000u;
+
+    a.resPtr    = a.addr(resOff);
+    a.sysmemPtr = a.addr(smOff);
+    a.vidmemPtr = a.addr(vmOff);
+    a.mdPtr     = a.addr(mdOff);
+    a.surfPtr   = a.addr(surf1Off);
+    a.surf2Ptr  = a.addr(surf2Off);
+    a.accelPtr  = a.addr(accelOff);
+
+    // Populate decoy accelerator back-pointer + real pointers.
+    a.wr64(resOff + 0x10u, a.accelPtr);
+    a.wr64(resOff + offResSm, a.sysmemPtr);
+    a.wr64(resOff + offResVm, a.vidmemPtr);
+    a.wr64(resOff + offResDc, a.addr(dcOff));
+    a.wr64(smOff + offSmMd, a.mdPtr);
+    a.wr64(dcOff + offDcSurf, a.surfPtr);
+    a.wr64(vmOff + offVmRes, a.resPtr);
+
+    // Surface 1: 1920x1080, bpr=7680, id=42 (plus a decoy 1920 at +0x18).
+    a.wr32(surf1Off + 0x18u, 1920u);
+    a.wr32(surf1Off + offSurfW, 1920u);
+    a.wr32(surf1Off + offSurfH, 1080u);
+    a.wr32(surf1Off + offSurfBpr, 7680u);
+    a.wr32(surf1Off + offSurfId, 42u);
+
+    // Surface 2: distinct geometry 2560x1440, bpr=10240, id=99 (decoy +0x18 differs).
+    a.wr32(surf2Off + 0x18u, 1920u);
+    a.wr32(surf2Off + offSurfW, 2560u);
+    a.wr32(surf2Off + offSurfH, 1440u);
+    a.wr32(surf2Off + offSurfBpr, 10240u);
+    a.wr32(surf2Off + offSurfId, 99u);
+}
+
+void test_offset_prober_happy_and_shifted() {
+    auto arena = std::make_unique<MockArena>();
+    auto prober = std::make_unique<GarnetOffsetProber>();
+
+    // macOS 26.x reference offsets.
+    build_standard_layout(*arena, 0x38u, 0x50u, 0x30u, 0x188u, 0x18u, 0x28u,
+                          0x78u, 0x7Cu, 0x80u, 0x44u);
+
+    assert(prober->state == ProbeState::kUnprobed);
+    assert(prober->probe_resource(*arena, arena->resPtr, 0x200u, 0x80u, 0x80u, true, true));
+    assert(prober->probe_vidmem(*arena, arena->vidmemPtr, 0x80u));
+    assert(prober->state == ProbeState::kProbing);
+    assert(prober->off.off_res_sysmem == 0x38u);
+    assert(prober->off.off_res_vidmem == 0x50u);
+    assert(prober->off.off_sm_md == 0x30u);
+    assert(prober->off.off_res_dc == 0x188u);
+    assert(prober->off.off_dc_surf == 0x18u);
+    assert(prober->off.off_vm_res == 0x28u);
+
+    // Surface 1 leaves prober in kProbing (needs 2nd distinct surface to eliminate decoy +0x18).
+    assert(prober->probe_iosurface_geom(*arena, arena->surfPtr, 0x100u, 1920u, 1080u, 7680u));
+    assert(prober->state == ProbeState::kProbing);
+    // Duplicate geometry must NOT latch or fail.
+    assert(prober->probe_iosurface_geom(*arena, arena->surfPtr, 0x100u, 1920u, 1080u, 7680u));
+    assert(prober->state == ProbeState::kProbing);
+    // Surface 2 has distinct geometry -> intersects to unique offsets and latches kValid.
+    assert(prober->probe_iosurface_geom(*arena, arena->surf2Ptr, 0x100u, 2560u, 1440u, 10240u));
+    assert(prober->is_valid());
+    assert(prober->off.off_surf_w == 0x78u);
+    assert(prober->off.off_surf_h == 0x7Cu);
+    assert(prober->off.off_surf_bpr == 0x80u);
+
+    // Two-surface distinct-ID verification.
+    assert(prober->probe_iosurface_id(*arena, arena->surfPtr, 0x100u, 42u));
+    assert(!prober->off.has_surf_id);
+    assert(prober->probe_iosurface_id(*arena, arena->surfPtr, 0x100u, 42u));
+    assert(!prober->off.has_surf_id);
+    assert(prober->probe_iosurface_id(*arena, arena->surf2Ptr, 0x100u, 99u));
+    assert(prober->off.has_surf_id && prober->off.off_surf_id == 0x44u);
+
+    // Simulated future macOS point update with all offsets shifted by +0x18/+0x20.
+    *prober = GarnetOffsetProber{};
+    build_standard_layout(*arena, 0x58u, 0x70u, 0x48u, 0x1B0u, 0x28u, 0x40u,
+                          0x90u, 0x94u, 0x98u, 0x5Cu);
+    assert(prober->probe_resource(*arena, arena->resPtr, 0x240u, 0xA0u, 0x90u, true, true));
+    assert(prober->probe_vidmem(*arena, arena->vidmemPtr, 0x90u));
+    assert(prober->probe_iosurface_geom(*arena, arena->surfPtr, 0x120u, 1920u, 1080u, 7680u));
+    assert(prober->probe_iosurface_geom(*arena, arena->surf2Ptr, 0x120u, 2560u, 1440u, 10240u));
+    assert(prober->is_valid());
+    assert(prober->off.off_res_sysmem == 0x58u);
+    assert(prober->off.off_res_vidmem == 0x70u);
+    assert(prober->off.off_sm_md == 0x48u);
+    assert(prober->off.off_res_dc == 0x1B0u);
+    assert(prober->off.off_dc_surf == 0x28u);
+    assert(prober->off.off_vm_res == 0x40u);
+    assert(prober->off.off_surf_w == 0x90u && prober->off.off_surf_h == 0x94u &&
+           prober->off.off_surf_bpr == 0x98u);
+
+    // Tier 1 virtual getters bypass IOSurface field scanning cleanly.
+    *prober = GarnetOffsetProber{};
+    assert(prober->probe_resource(*arena, arena->resPtr, 0x240u, 0xA0u, 0x90u, true, true));
+    assert(prober->probe_vidmem(*arena, arena->vidmemPtr, 0x90u));
+    prober->mark_surf_getters_available();
+    assert(prober->is_valid() && prober->off.surf_via_getters);
+}
+
+void test_offset_prober_fail_closed() {
+    auto arena = std::make_unique<MockArena>();
+    auto prober = std::make_unique<GarnetOffsetProber>();
+
+    // 1. Ambiguous (2 matches) off_res_sysmem -> fail closed permanently.
+    build_standard_layout(*arena, 0x38u, 0x50u, 0x30u, 0x188u, 0x18u, 0x28u,
+                          0x78u, 0x7Cu, 0x80u, 0x44u);
+    arena->wr64(0x0100u + 0x40u, arena->sysmemPtr);
+    assert(!prober->probe_resource(*arena, arena->resPtr, 0x200u, 0x80u, 0x80u, true, true));
+    assert(prober->is_failed() && prober->fail_field == ProbeField::kResSysMem && prober->fail_matches == 2u);
+    // Latch is sticky: mark_surf_getters_available cannot revive a failed prober.
+    prober->mark_surf_getters_available();
+    assert(prober->is_failed());
+
+    // 2. Missing (0 matches) off_sm_md -> fail closed when expectSysMem=true, stays probing otherwise.
+    *prober = GarnetOffsetProber{};
+    build_standard_layout(*arena, 0x38u, 0x50u, 0x30u, 0x188u, 0x18u, 0x28u,
+                          0x78u, 0x7Cu, 0x80u, 0x44u);
+    arena->wr64(0x1000u + 0x30u, 0ull);
+    assert(prober->probe_resource(*arena, arena->resPtr, 0x200u, 0x80u, 0x80u, false, false, false));
+    assert(prober->state == ProbeState::kProbing && !prober->off.has_sm_md);
+    assert(!prober->probe_resource(*arena, arena->resPtr, 0x200u, 0x80u, 0x80u, true, true, true));
+    assert(prober->is_failed() && prober->fail_field == ProbeField::kSmMd && prober->fail_matches == 0u);
+
+    // 2b. Non-sysmem/memoryless resource preceding first IOSurface resource must NOT latch kFailed.
+    *prober = GarnetOffsetProber{};
+    build_standard_layout(*arena, 0x38u, 0x50u, 0x30u, 0x188u, 0x18u, 0x28u,
+                          0x78u, 0x7Cu, 0x80u, 0x44u);
+    arena->wr64(0x0100u + 0x38u, 0ull); // No sysmem on first resource.
+    arena->wr64(0x0100u + 0x50u, 0ull); // No vidmem on first resource.
+    arena->wr64(0x0100u + 0x188u, 0ull); // No deviceCache on first resource.
+    assert(prober->probe_resource(*arena, arena->resPtr, 0x200u, 0x80u, 0x80u, false, false));
+    assert(!prober->is_failed() && !prober->off.has_res_sysmem);
+    // Subsequent IOSurface resource completes probing cleanly.
+    build_standard_layout(*arena, 0x38u, 0x50u, 0x30u, 0x188u, 0x18u, 0x28u,
+                          0x78u, 0x7Cu, 0x80u, 0x44u);
+    assert(prober->probe_resource(*arena, arena->resPtr, 0x200u, 0x80u, 0x80u, false, false));
+    assert(prober->probe_vidmem(*arena, arena->vidmemPtr, 0x80u));
+    prober->mark_surf_getters_available();
+    assert(prober->is_valid() && prober->off.off_res_sysmem == 0x38u &&
+           prober->off.off_sm_md == 0x30u && prober->off.off_res_dc == 0x188u);
+
+    // 3. Ambiguous (2 matches) off_dc_surf inside deviceCache -> fail closed.
+    *prober = GarnetOffsetProber{};
+    build_standard_layout(*arena, 0x38u, 0x50u, 0x30u, 0x188u, 0x18u, 0x28u,
+                          0x78u, 0x7Cu, 0x80u, 0x44u);
+    arena->wr64(0x4000u + 0x20u, arena->surf2Ptr);
+    assert(!prober->probe_resource(*arena, arena->resPtr, 0x200u, 0x80u, 0x80u, true, true));
+    assert(prober->is_failed() && prober->fail_field == ProbeField::kDcSurf && prober->fail_matches == 2u);
+
+    // 4. Ambiguous (2 matches) off_vm_res inside IOAccelVidMemory -> fail closed.
+    *prober = GarnetOffsetProber{};
+    build_standard_layout(*arena, 0x38u, 0x50u, 0x30u, 0x188u, 0x18u, 0x28u,
+                          0x78u, 0x7Cu, 0x80u, 0x44u);
+    arena->wr64(0x2000u + 0x38u, arena->resPtr);
+    assert(!prober->probe_vidmem(*arena, arena->vidmemPtr, 0x80u));
+    assert(prober->is_failed() && prober->fail_field == ProbeField::kVmRes && prober->fail_matches == 2u);
+
+    // 5. Ambiguous IOSurface width surviving 2-surface intersection -> fail closed.
+    *prober = GarnetOffsetProber{};
+    build_standard_layout(*arena, 0x38u, 0x50u, 0x30u, 0x188u, 0x18u, 0x28u,
+                          0x78u, 0x7Cu, 0x80u, 0x44u);
+    arena->wr32(0x6000u + 0x18u, 2560u); // Both +0x18 and +0x78 track width on both surfaces!
+    assert(prober->probe_iosurface_geom(*arena, arena->surfPtr, 0x100u, 1920u, 1080u, 7680u));
+    assert(!prober->probe_iosurface_geom(*arena, arena->surf2Ptr, 0x100u, 2560u, 1440u, 10240u));
+    assert(prober->is_failed() && prober->fail_field == ProbeField::kSurfGeom && prober->fail_matches == 2u);
+
+    // 6. Insane class size -> fail closed.
+    *prober = GarnetOffsetProber{};
+    assert(!prober->probe_resource(*arena, arena->resPtr, 0x10u, 0x80u, 0x80u, true, true));
+    assert(prober->is_failed() && prober->fail_field == ProbeField::kClassSize);
+}
+
+void test_gating_layout_and_placement() {
+    // Default-ON with garnet-ioaccel-res=0 kill-switch.
+    assert(ioaccel_res_boot_enabled(false, 0u));
+    assert(ioaccel_res_boot_enabled(true, 1u));
+    assert(!ioaccel_res_boot_enabled(true, 0u));
+
+    assert(ioaccel_res_active(true, false, ProbeState::kUnprobed));
+    assert(ioaccel_res_active(true, false, ProbeState::kProbing));
+    assert(ioaccel_res_active(true, false, ProbeState::kValid));
+    assert(!ioaccel_res_active(false, false, ProbeState::kValid));
+    assert(!ioaccel_res_active(true, true, ProbeState::kValid));
+    assert(!ioaccel_res_active(true, false, ProbeState::kFailed));
+
+    // Legacy res62_flow shortcut is gated off whenever IOAccelResource2 takeover is active.
+    assert(!res62_should_shortcut(true, true));
+    assert(res62_should_shortcut(true, false));
+    assert(!res62_should_shortcut(false, false));
+
+    // Linear layout: 256B-aligned pitch & 4 KiB page-aligned size.
+    const LinearLayout l1 = compute_linear_layout(1920u, 1080u, 1920u * 4u, 4u, 0ull);
+    assert(l1.ok && l1.vramPitch == 7680u && (l1.vramPitch % 256u) == 0u);
+    assert((l1.allocSize % 4096ull) == 0ull && l1.allocSize == align_up_page(7680ull * 1080ull));
+
+    const LinearLayout l2 = compute_linear_layout(100u, 100u, 400u, 4u, 0ull);
+    assert(l2.ok && l2.vramPitch == 512u && l2.allocSize == align_up_page(512ull * 100ull));
+
+    // Invalid dims rejected.
+    assert(!compute_linear_layout(0u, 100u, 400u, 4u, 0ull).ok);
+    assert(!compute_linear_layout(kMaxSurfaceDim + 1u, 100u, 400u, 4u, 0ull).ok);
+
+    // Full-BAR vs Small-BAR placement.
+    const uint64_t bo16m = 16ull << 20;
+    // Full-BAR with plenty of visible headroom -> kVisible.
+    assert(choose_vram_pool(true, false, 512ull << 20, 4096ull << 20, bo16m) == VramPoolChoice::kVisible);
+    // Full-BAR when visible pool is within headroom -> spills to kHigh.
+    assert(choose_vram_pool(true, false, 64ull << 20, 4096ull << 20, bo16m) == VramPoolChoice::kHigh);
+    // Small-BAR non-scanout -> strictly kHigh (never steals BAR0 visible pool!).
+    assert(choose_vram_pool(false, false, 200ull << 20, 4096ull << 20, bo16m) == VramPoolChoice::kHigh);
+    assert(choose_vram_pool(false, false, 200ull << 20, 0ull, bo16m) == VramPoolChoice::kNone);
+    // Scanout -> strictly kVisible.
+    assert(choose_vram_pool(false, true, 64ull << 20, 4096ull << 20, bo16m) == VramPoolChoice::kVisible);
+    assert(choose_vram_pool(false, true, 8ull << 20, 4096ull << 20, bo16m) == VramPoolChoice::kNone);
+
+    // Console high-32 / non-overlap checks.
+    const uint64_t vramBase = 0x8000000000ull;
+    assert(visible_console_hi_ok(vramBase + 0x04000000ull, bo16m, vramBase, 0x04000000ull, 0x80u));
+    // Overlapping console fails.
+    assert(!visible_console_hi_ok(vramBase + 0x03000000ull, bo16m, vramBase, 0x04000000ull, 0x80u));
+    // Misaligned (<256B) fails.
+    assert(!visible_console_hi_ok(vramBase + 0x04000080ull, bo16m, vramBase, 0x04000000ull, 0x80u));
+    // Wrong upper 32 bits fails.
+    assert(!visible_console_hi_ok(vramBase + 0x100000000ull, bo16m, vramBase, 0x04000000ull, 0x80u));
+
+    // getPhysicalSegment (slot 43) rejects !boVis cleanly with phys=0, len=0.
+    uint64_t phys = 0xDEADull, len = 0xBEEFull;
+    assert(!compute_physical_segment(false, 0ull, bo16m, vramBase, 0xC00000000ull,
+                                     256ull << 20, vramBase + 0x10000000ull, &phys, &len));
+    assert(phys == 0ull && len == 0ull);
+    assert(compute_physical_segment(true, 0x1000ull, bo16m, vramBase, 0xC00000000ull,
+                                    256ull << 20, vramBase + 0x04000000ull, &phys, &len));
+    assert(phys == 0xC04001000ull && len == bo16m - 0x1000ull);
+}
+
+void test_paging_and_lock_order() {
+    // Pageoff fast-skip when !gpuDirty.
+    assert(decide_pageoff(false, true, false, true) == PagingAction::kSkipNoOp);
+    assert(decide_pageoff(true, true, false, false) == PagingAction::kSdmaTransfer);
+    assert(decide_pageoff(true, true, true, true) == PagingAction::kBar0Fallback);
+    assert(decide_pageoff(true, true, true, false) == PagingAction::kFailClosed);
+
+    // Pageon fast-skip when vramValid && seed matches.
+    assert(decide_pageon(7u, 7u, true, true, false, false) == PagingAction::kSkipNoOp);
+    assert(decide_pageon(8u, 7u, true, true, false, false) == PagingAction::kSdmaTransfer);
+    assert(decide_pageon(7u, 7u, false, true, false, false) == PagingAction::kSdmaTransfer);
+    assert(decide_pageon(8u, 7u, true, false, false, true) == PagingAction::kBar0Fallback);
+    assert(decide_pageon(8u, 7u, true, false, false, false) == PagingAction::kFailClosed);
+
+    // Bulk linear vs row-by-row stride mismatch transfer plan.
+    const TransferPlan bulk = plan_paging_transfer(7680u, 7680u, 1080u, 8388608ull, 8294400ull);
+    assert(bulk.ok && bulk.bulkLinear && bulk.totalBytes == 8294400ull);
+    const TransferPlan rows = plan_paging_transfer(512u, 400u, 100u, 53248ull, 40000ull);
+    assert(rows.ok && !rows.bulkLinear && rows.rowBytes == 400u && rows.rows == 100u && rows.totalBytes == 40000ull);
+    assert(!plan_paging_transfer(512u, 400u, 100u, 1024ull, 40000ull).ok);
+
+    // Lock-order verifier: valid pageoff sequence.
+    LockOrderChecker lc{};
+    assert(lc.acquire(LockId::kIOSurfaceLock));
+    assert(lc.acquire(LockId::kAccelCacheGate));
+    assert(lc.acquire(LockId::kResRegLock));
+    assert(lc.release(LockId::kResRegLock));
+    assert(lc.check_wire_md_allowed());
+    assert(lc.acquire(LockId::kGfxOffGuard));
+    assert(lc.acquire(LockId::kSdmaLock));
+    assert(lc.release(LockId::kSdmaLock));
+    assert(lc.release(LockId::kGfxOffGuard));
+    assert(lc.release(LockId::kAccelCacheGate));
+    assert(lc.release(LockId::kIOSurfaceLock));
+    assert(!lc.violated && lc.heldMask == 0u);
+
+    // Violation 1: wiring IOMemoryDescriptor under gResRegLock or Rank 1 Session::lock.
+    LockOrderChecker bad1{};
+    assert(bad1.acquire(LockId::kResRegLock));
+    assert(!bad1.check_wire_md_allowed() && bad1.violated);
+
+    LockOrderChecker bad2{};
+    assert(bad2.acquire(LockId::kSessionLock));
+    assert(!bad2.check_wire_md_allowed() && bad2.violated);
+
+    // Violation 2: acquiring Rank 0/1/2/3 under leaf gResRegLock.
+    LockOrderChecker bad3{};
+    assert(bad3.acquire(LockId::kResRegLock));
+    assert(!bad3.acquire(LockId::kVramPoolLock) && bad3.violated);
+
+    // Violation 3: acquiring external IOSurfaceLock under Rank 1 Session::lock.
+    LockOrderChecker bad4{};
+    assert(bad4.acquire(LockId::kSessionLock));
+    assert(!bad4.acquire(LockId::kIOSurfaceLock) && bad4.violated);
+
+    // Violation 4: rank inversion (Rank 3 -> Rank 0).
+    LockOrderChecker bad5{};
+    assert(bad5.acquire(LockId::kSdmaLock));
+    assert(!bad5.acquire(LockId::kGfxOffGuard) && bad5.violated);
+}
+
+void test_refcounted_registry_and_zero_trust() {
+    auto reg = std::make_unique<PureResRegistry>();
+
+    const uint64_t taskA = 0xAAAA0001ull;
+    const uint64_t taskB = 0xBBBB0002ull;
+    const uint64_t vmPtr = 0xFFFFFF8020001000ull;
+    const uint64_t resA  = 0xFFFFFF8020002000ull;
+    const uint64_t resB  = 0xFFFFFF8020003000ull;
+    const uint64_t surf  = 0xFFFFFF8020004000ull;
+    const uint64_t mc    = 0x8004000000ull;
+
+    // 1. GarnetVidMemory allocates shared BO (refcnt=1).
+    const uint32_t bi = reg->alloc_vidmem(vmPtr, mc, 4ull << 20, 7680u, true);
+    assert(bi != 0xFFFFFFFFu && reg->bos[bi].refcnt == 1u);
+
+    // 2. Two processes (App taskA + WindowServer taskB) wrap the same VidMemory.
+    assert(reg->res_initialize(resA, vmPtr, surf, taskA, 0u, 0u));
+    assert(reg->res_initialize(resB, vmPtr, surf, taskB, 0u, 0u));
+    assert(reg->bos[bi].refcnt == 3u);
+
+    // 3. Zero-trust import: taskA binds (iosurfId=101, resId=7); wrong taskC rejected.
+    assert(reg->import_for_task(0xCCCC0003ull, 101u, 7u) == 0xFFFFFFFFu);
+    assert(reg->import_for_task(taskA, 101u, 7u) == bi);
+    assert(reg->bos[bi].refcnt == 4u);
+    // Spoofed iosurface_id against already-bound BO rejected even for taskB.
+    assert(reg->import_for_task(taskB, 999u, 8u) == 0xFFFFFFFFu);
+    // Matching iosurface_id for taskB succeeds.
+    assert(reg->import_for_task(taskB, 101u, 8u) == bi);
+    assert(reg->bos[bi].refcnt == 5u);
+
+    // 4. GarnetVidMemory frees BEFORE session aliases -> VRAM MUST NOT be freed yet!
+    reg->vidmem_dealloc_or_free(vmPtr);
+    assert(reg->bos[bi].inUse && reg->bos[bi].refcnt == 4u && reg->deferredFrees == 0u);
+    reg->res_free(resA);
+    reg->res_free(resB);
+    assert(reg->bos[bi].inUse && reg->bos[bi].refcnt == 2u && reg->deferredFrees == 0u);
+    // Drop taskA session BO handle -> still held by taskB.
+    reg->release_bo(bi);
+    assert(reg->bos[bi].inUse && reg->bos[bi].refcnt == 1u && reg->deferredFrees == 0u);
+    // Drop final taskB session BO handle -> deferred free fires once!
+    reg->release_bo(bi);
+    assert(!reg->bos[bi].inUse && reg->deferredFrees == 1u && reg->lastFreedMc == mc);
+
+    // 5. Hung GPU must not reclaim VRAM on final release.
+    const uint32_t bi2 = reg->alloc_vidmem(vmPtr + 0x100u, mc + 0x1000000ull, 4ull << 20, 7680u, false);
+    assert(bi2 != 0xFFFFFFFFu);
+    reg->vidmem_dealloc_or_free(vmPtr + 0x100u, true);
+    assert(!reg->bos[bi2].inUse && reg->deferredFrees == 1u);
+}
+
+void test_abi_2_2_contracts() {
+    static_assert(GARNET_NATIVE_ABI_MINOR >= 2u, "ABI minor >= 2");
+    static_assert(RDNA4N_SEL_IOACCEL_RES_IMPORT == 59u, "sel 59");
+    static_assert(RDNA4N_SEL_IOACCEL_RES_SYNC_STATE == 60u, "sel 60");
+    static_assert(RDNA4N_SEL_COUNT_2_2 == 61u, "61 selectors");
+    static_assert(RDNA4N_CAP_IOACCEL_RES == (1u << 23), "cap bit 23");
+    static_assert(GARNET_CAP_IOACCEL_RES == (1ull << 6), "ops cap bit 6");
+    static_assert(GARNET_MM_FREE == 3u, "GARNET_MM_FREE == 3");
+
+    // Wire validation for selectors 59 and 60.
+    assert(garnet::native_abi::selector_wire_args_ok(
+        RDNA4N_SEL_IOACCEL_RES_IMPORT, 0u, 0u,
+        sizeof(rdna4n_ioaccel_res_import_in), sizeof(rdna4n_ioaccel_res_import_out), true, true));
+    assert(!garnet::native_abi::selector_wire_args_ok(
+        RDNA4N_SEL_IOACCEL_RES_IMPORT, 1u, 0u,
+        sizeof(rdna4n_ioaccel_res_import_in), sizeof(rdna4n_ioaccel_res_import_out), true, true));
+    assert(garnet::native_abi::selector_wire_args_ok(
+        RDNA4N_SEL_IOACCEL_RES_SYNC_STATE, 0u, 0u,
+        sizeof(rdna4n_ioaccel_res_sync_in), sizeof(rdna4n_ioaccel_res_sync_out), true, true));
+    assert(!garnet::native_abi::selector_wire_args_ok(
+        RDNA4N_SEL_IOACCEL_RES_SYNC_STATE, 0u, 0u,
+        sizeof(rdna4n_ioaccel_res_sync_in) - 4u, sizeof(rdna4n_ioaccel_res_sync_out), true, true));
+
+    // Role permissions: WindowServer and Apps allowed on both routes.
+    using namespace rdna4native::policy;
+    assert(selector_permitted(kRouteAccelerator, false, false, RDNA4N_SEL_IOACCEL_RES_IMPORT, false));
+    assert(selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_IOACCEL_RES_IMPORT, false));
+    assert(selector_permitted(kRouteAccelerator, false, false, RDNA4N_SEL_IOACCEL_RES_SYNC_STATE, false));
+    assert(selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_IOACCEL_RES_SYNC_STATE, false));
+    assert(selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_IOACCEL_RES_IMPORT, false));
+    assert(selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_IOACCEL_RES_SYNC_STATE, false));
+}
+
+} // namespace
+
+int main() {
+    test_offset_prober_happy_and_shifted();
+    test_offset_prober_fail_closed();
+    test_gating_layout_and_placement();
+    test_paging_and_lock_order();
+    test_refcounted_registry_and_zero_trust();
+    test_abi_2_2_contracts();
+    std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
+    return 0;
+}

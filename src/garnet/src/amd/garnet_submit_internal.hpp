@@ -62,6 +62,7 @@
 #include "garnet_telemetry_pure.h"
 #include "garnet_timestamp_pure.h"
 #include "garnet_vcn_device.h"
+#include "garnet_ioaccel_res.hpp"
 #include "iosurface_shadow.hpp"
 #include "mes_umq.hpp"
 #include "native_buffer_pure.h"
@@ -141,6 +142,7 @@ struct Bo {
     uint8_t                 budgeted    { 0u };
     uint8_t                 userMapped  { 0u };
     uint16_t                umqPinCount { 0u };
+    void                   *sharedVramBo { nullptr }; // Non-null when aliasing a refcounted GarnetSharedVramBo
 };
 
 struct DetachedSysMem {
@@ -672,6 +674,8 @@ void     fault_snap(uint32_t *statusLo, uint32_t *statusHi, uint64_t *addr);
 
 // VRAM & BO allocator (garnet_vram_alloc.cpp)
 void     deferred_frees_drain_locked(uint64_t gfxRetired, uint64_t kcqRetired);
+void     vram_reclaim_or_defer(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, uint64_t kcqSeq,
+                               bool needWaitForInv);
 void     bo_detach_sysmem(Bo &b, DetachedSysMem *out);
 void     detached_sys_release(const DetachedSysMem &d, uint32_t mode);
 void     bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMem *detachedOut);

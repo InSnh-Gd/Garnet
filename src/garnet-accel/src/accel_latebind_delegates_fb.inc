@@ -360,6 +360,26 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         return false;
     }
 
+    uint16_t resGetInfoSlot = 0u;
+    if (!resolveSym(kClsMemoryMap, "__ZN16IOAccelMemoryMap4freeEv", 18, outSlots.mmFree) ||
+        !resolveSym(kClsVidMemory, "__ZN16IOAccelVidMemory4freeEv", 18, outSlots.vmFree) ||
+        !resolveSym(kClsResource, "__ZN16IOAccelResource24freeEv", 18, outSlots.resFree) ||
+        !resolveSym(kClsResource, "__ZN16IOAccelResource210initializeEP22IOAccelNewResourceArgsy", 40, outSlots.resInitialize) ||
+        !resolveSym(kClsResource, "__ZN16IOAccelResource27prepareEv", 46, outSlots.resPrepare) ||
+        !resolveSym(kClsResource, "__ZN16IOAccelResource28completeEv", 47, outSlots.resComplete) ||
+        !resolveSym(kClsResource, "__ZN16IOAccelResource215getResourceInfoEP32IOAccelGetResourceInfoReturnDataPj", 53, resGetInfoSlot)) {
+        return false;
+    }
+    // Non-exported pageon (55) and pageoff (57) sit strictly between exported getResourceInfo (53)
+    // and pure rebuildPagingBuffer (58 = ov->resPure[0]); fail closed if that 5-slot bracket drifts.
+    const uint32_t resNSlots = resolvedLayout.classes[kClsResource].nSlots;
+    if (ov->resPure[0] != static_cast<uint16_t>(resGetInfoSlot + 5u) ||
+        static_cast<uint32_t>(resGetInfoSlot + 4u) >= resNSlots) {
+        return false;
+    }
+    outSlots.resPageon  = static_cast<uint16_t>(resGetInfoSlot + 2u);
+    outSlots.resPageoff = static_cast<uint16_t>(resGetInfoSlot + 4u);
+
     // externalMethod / clientClose / clientMemoryForType live in IOUserClient's base
     // slot range (never shifted by leaf tail deltas). Resolve each by symbol across
     // IOUserClient subclasses and fail closed on mismatch under dynamic discovery.
@@ -528,21 +548,29 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
     }
 
     // [5] GarnetMemoryMap
-    if (!add(kClsMemoryMap, ov->mmPure[0], &late_mm_commit) ||
+    if (!add(kClsMemoryMap, outSlots.mmFree, &late_mm_free) ||
+        !add(kClsMemoryMap, ov->mmPure[0], &late_mm_commit) ||
         !add(kClsMemoryMap, ov->mmPure[1], &late_mm_release) ||
         !add(kClsMemoryMap, ov->mmPure[2], &late_mm_update)) {
         return false;
     }
 
     // [6] GarnetVidMemory
-    if (!add(kClsVidMemory, ov->vmPure[0], &late_vidmem_phys_seg) ||
+    if (!add(kClsVidMemory, outSlots.vmFree, &late_vidmem_free) ||
+        !add(kClsVidMemory, ov->vmPure[0], &late_vidmem_phys_seg) ||
         !add(kClsVidMemory, ov->vmPure[1], &late_vidmem_alloc) ||
         !add(kClsVidMemory, ov->vmPure[2], &late_vidmem_dealloc)) {
         return false;
     }
 
     // [7] GarnetResource
-    if (!add(kClsResource, ov->resPure[0], &late_res_rebuild_paging) ||
+    if (!add(kClsResource, outSlots.resFree,       &late_res_free) ||
+        !add(kClsResource, outSlots.resInitialize, &late_res_initialize) ||
+        !add(kClsResource, outSlots.resPrepare,    &late_res_prepare) ||
+        !add(kClsResource, outSlots.resComplete,   &late_res_complete) ||
+        !add(kClsResource, outSlots.resPageon,     &late_res_pageon) ||
+        !add(kClsResource, outSlots.resPageoff,    &late_res_pageoff) ||
+        !add(kClsResource, ov->resPure[0], &late_res_rebuild_paging) ||
         !add(kClsResource, ov->resPure[1], &late_res_level_off) ||
         !add(kClsResource, ov->resPure[2], &late_res_backing_off) ||
         !add(kClsResource, ov->resPure[3], &late_res_calc_iosurf_vram) ||

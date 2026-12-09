@@ -160,8 +160,8 @@ void test_open_and_selector_policy(Suite &s) {
 }
 
 void test_selector_wire_contract_0_to_58(Suite &s) {
-    // Every slot 0..58 must self-identify its exact selector index.
-    for (uint32_t i = 0u; i < RDNA4N_SEL_COUNT_2_1; ++i) {
+    // Every slot 0..60 must self-identify its exact selector index.
+    for (uint32_t i = 0u; i < RDNA4N_SEL_COUNT_2_2; ++i) {
         s.check(kSelectorWireTable[i].selector == i, "wire table index matches selector number");
     }
 
@@ -393,10 +393,24 @@ void test_selector_wire_contract_0_to_58(Suite &s) {
             !selector_wire_args_ok(RDNA4N_SEL_TRACE_READ, 0u, 0u, 0u, 64u, false, true),
             "sel 58 TRACE_READ exact (0,0,0,4096)");
 
-    // Bounds rejection >= 59 (RDNA4N_SEL_COUNT_2_1)
-    s.check(!selector_wire_args_ok(RDNA4N_SEL_COUNT_2_1, 0u, 0u, 0u, 0u, false, false) &&
+    // 59..60: IOAccelResource2 shared VRAM import & sync selectors (ABI 2.2)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_IOACCEL_RES_IMPORT, 0u, 0u,
+                                  sizeof(rdna4n_ioaccel_res_import_in),
+                                  sizeof(rdna4n_ioaccel_res_import_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_IOACCEL_RES_IMPORT, 0u, 0u,
+                                   16u, sizeof(rdna4n_ioaccel_res_import_out), true, true),
+            "sel 59 IOACCEL_RES_IMPORT exact (0,0,32,40)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_IOACCEL_RES_SYNC_STATE, 0u, 0u,
+                                  sizeof(rdna4n_ioaccel_res_sync_in),
+                                  sizeof(rdna4n_ioaccel_res_sync_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_IOACCEL_RES_SYNC_STATE, 0u, 0u,
+                                   16u, sizeof(rdna4n_ioaccel_res_sync_out), true, true),
+            "sel 60 IOACCEL_RES_SYNC_STATE exact (0,0,40,32)");
+
+    // Bounds rejection >= 61 (RDNA4N_SEL_COUNT_2_2)
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_COUNT_2_2, 0u, 0u, 0u, 0u, false, false) &&
             !selector_wire_args_ok(0xFFFFFFFFu, 0u, 0u, 0u, 0u, false, false),
-            "selectors >= 59 rejected");
+            "selectors >= 61 rejected");
 }
 
 void test_kernel_abi_source_pins(Suite &s, const std::string &root) {

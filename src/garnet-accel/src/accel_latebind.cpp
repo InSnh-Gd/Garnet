@@ -131,6 +131,9 @@ struct AccelResolvedSlots {
     uint16_t accelNewUC5, accelNewUC4;
     uint16_t accelNewSharedUC, accelNewDisplayPipe, accelNewStatistics, accelNewCommandQueue;
     uint16_t emInit, emSetStampBase, emEventTimeout, emEnableStampIrq, emDisableStampIrq;
+    uint16_t mmFree;
+    uint16_t vmFree;
+    uint16_t resFree, resInitialize, resPrepare, resComplete, resPageon, resPageoff;
     uint16_t sharedUcExtMethod;
     uint16_t cmdqGetOwningTask, cmdqGetGPUTask, cmdqGetOwningTaskPid, cmdqAffectedByReset, cmdqShouldNoop;
     uint16_t cmdqStart, cmdqProcSegCmd, cmdqParseSegList, cmdqCanSubmit, cmdqPauseSubmit;

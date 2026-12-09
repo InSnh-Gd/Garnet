@@ -83,8 +83,8 @@ constexpr uint32_t kTimelineSubmitStructInMax =
                           2u * RDNA4N_TIMELINE_MAX_DEPS * sizeof(rdna4n_timeline_dep) +
                           RDNA4N_MAX_IBS * sizeof(rdna4n_cs_ib));
 
-// Complete table for selectors 0..58 (RDNA4N_SEL_COUNT_2_1 == 59).
-constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_2_1] = {
+// Complete table for selectors 0..60 (RDNA4N_SEL_COUNT_2_2 == 61).
+constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_2_2] = {
     /*  0 */ make_fixed(RDNA4N_SEL_HELLO, RDNA4N_SEL_HELLO, true, 2u, 4u, 0u, 0u),
     /*  1 */ make_opt_sout(RDNA4N_SEL_QUERYINFO, RDNA4N_SEL_QUERYINFO, true, 0u, 0u, RDNA4N_CHIP_INFO_WORDS, 0u, sizeof(rdna4n_info)),
     /*  2 */ make_readregs(RDNA4N_SEL_READREGS),
@@ -144,6 +144,8 @@ constexpr SelectorWireSpec kSelectorWireTable[RDNA4N_SEL_COUNT_2_1] = {
     /* 56 */ make_fixed(RDNA4N_SEL_UMQ_DESTROY, RDNA4N_SEL_UMQ_DESTROY, true, 1u, 0u, 0u, 0u),
     /* 57 */ make_fixed(RDNA4N_SEL_TRACE_CTRL, RDNA4N_SEL_TRACE_CTRL, true, 0u, 0u, sizeof(rdna4n_trace_ctrl_in), sizeof(rdna4n_trace_ctrl_out)),
     /* 58 */ make_fixed(RDNA4N_SEL_TRACE_READ, RDNA4N_SEL_TRACE_READ, true, 0u, 0u, 0u, sizeof(rdna4n_trace_read_out)),
+    /* 59 */ make_fixed(RDNA4N_SEL_IOACCEL_RES_IMPORT, RDNA4N_SEL_IOACCEL_RES_IMPORT, true, 0u, 0u, sizeof(rdna4n_ioaccel_res_import_in), sizeof(rdna4n_ioaccel_res_import_out)),
+    /* 60 */ make_fixed(RDNA4N_SEL_IOACCEL_RES_SYNC_STATE, RDNA4N_SEL_IOACCEL_RES_SYNC_STATE, true, 0u, 0u, sizeof(rdna4n_ioaccel_res_sync_in), sizeof(rdna4n_ioaccel_res_sync_out)),
 };
 
 constexpr bool selector_wire_args_ok(uint32_t rawSel,
@@ -152,7 +154,7 @@ constexpr bool selector_wire_args_ok(uint32_t rawSel,
                                      bool hasStIn, bool hasStOut,
                                      bool hasScalarOut = true,
                                      uint64_t si1 = 0ull) {
-    if (rawSel >= RDNA4N_SEL_COUNT_2_1) return false;
+    if (rawSel >= RDNA4N_SEL_COUNT_2_2) return false;
     const SelectorWireSpec &sp = kSelectorWireTable[rawSel];
     if (!sp.defined) return false;
     if (sic != sp.scalarIn) return false;

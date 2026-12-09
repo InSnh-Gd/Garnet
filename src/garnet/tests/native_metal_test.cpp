@@ -62,6 +62,16 @@ void test_config_and_open_verdicts(Suite &s) {
             "config_populate writes name pointer and clears pipeUC");
     s.check(config_populate(cfg.data(), kCfgBytes - 1u, name_ptr) == 1, "wrong struct size rejected");
 
+    // Real VRAM & texture RAM propagation preserves discrete GPU flag (bit 21 = 0).
+    const uint64_t vram16g = 16ull << 30;
+    const uint64_t tex12g  = 12ull << 30;
+    s.check(config_populate(cfg.data(), kCfgBytes, name_ptr, vram16g, tex12g) == 0,
+            "config_populate accepts explicit VRAM and texture RAM sizes");
+    s.check(ld_le(cfg.data() + kOffVramRam, 8u) == vram16g &&
+            ld_le(cfg.data() + kOffTexRam, 8u) == tex12g &&
+            (ld_le(cfg.data() + kOffF0, 4u) & (1u << 21)) == 0u,
+            "config_populate reports real VRAM/texRam with discrete bit 21 = 0");
+
     // Stamp page & task window
     s.check(stamp_page_ok(0x200000ull, 0x1000u, 0x1000u) && !stamp_page_ok(0x200004ull, 0x1000u, 0x1000u),
             "stamp page requires 4KiB alignment");

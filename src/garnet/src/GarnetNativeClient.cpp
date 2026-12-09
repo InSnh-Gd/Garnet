@@ -876,6 +876,26 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         return rc;
     }
 
+    case RDNA4N_SEL_IOACCEL_RES_IMPORT: {
+        rdna4n_ioaccel_res_import_in in {};
+        rdna4n_ioaccel_res_import_out out {};
+        memcpy(&in, args->structureInput, sizeof(in));
+        const IOReturn rc = amdgpu::ioaccel_res::handle_import(ref, fTask, &in, &out);
+        memcpy(args->structureOutput, &out, sizeof(out));
+        args->structureOutputSize = sizeof(out);
+        return rc;
+    }
+
+    case RDNA4N_SEL_IOACCEL_RES_SYNC_STATE: {
+        rdna4n_ioaccel_res_sync_in in {};
+        rdna4n_ioaccel_res_sync_out out {};
+        memcpy(&in, args->structureInput, sizeof(in));
+        const IOReturn rc = amdgpu::ioaccel_res::handle_sync_state(ref, fTask, &in, &out);
+        memcpy(args->structureOutput, &out, sizeof(out));
+        args->structureOutputSize = sizeof(out);
+        return rc;
+    }
+
     default:
         return kIOReturnUnsupported;
     }

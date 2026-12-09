@@ -1438,6 +1438,7 @@ void n1c_close(const N1cRef &ref, const char *how) {
 }
 
 void n1c_shutdown() {
+    ioaccel_res::shutdown();
     n1c_utcl2_shutdown();
     if (!gSessionTableLock) return;
     for (uint32_t i = 0u; i < kMaxSessions; ++i) {
@@ -1577,6 +1578,7 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     if (s->seqnoMd != nullptr) infoFlags |= RDNA4N_CAP_SEQNO_RO_PAGE;
     if (gTimelineMgr.isReady()) infoFlags |= RDNA4N_CAP_TIMELINE_SYNCOBJ;
     if (!s->ws && gMesUmq.isReady()) infoFlags |= RDNA4N_CAP_MES_UMQ;
+    if (ioaccel_res::is_enabled()) infoFlags |= RDNA4N_CAP_IOACCEL_RES;
     infoFlags |= RDNA4N_CAP_VRAM_PRESSURE;
     o->flags = infoFlags;
 

@@ -29,7 +29,8 @@ constexpr uint32_t kOpsCaps  = GARNET_CAP_VHOOK |
                                GARNET_CAP_PRE_REGISTER |
                                GARNET_CAP_TELEMETRY |
                                GARNET_CAP_TELEMETRY_V2 |
-                               GARNET_CAP_TELEMETRY_V3;
+                               GARNET_CAP_TELEMETRY_V3 |
+                               GARNET_CAP_IOACCEL_RES;
 
 constexpr uint64_t kKernelMin = 0xFFFFFF8000000000ull;
 
@@ -52,15 +53,17 @@ constexpr uint32_t native_open_verdict(bool typeOk, bool devLive, bool isAccel, 
 // ---- IOAccelConfig layout & atomic population ------------------------------
 constexpr uint32_t kCfgBytes  = 0x90u;
 constexpr uint32_t kOffName   = 0x00u;
-constexpr uint32_t kOffF0     = 0x08u;
-constexpr uint32_t kOffF2     = 0x14u;
-constexpr uint32_t kOffF4     = 0x28u;
-constexpr uint32_t kOffLim30  = 0x30u;
-constexpr uint32_t kOffLim32  = 0x32u;
-constexpr uint32_t kOffPipeUC = 0x47u;
-constexpr uint32_t kOffLim4c  = 0x4cu;
-constexpr uint32_t kOffLim50  = 0x50u;
-constexpr uint32_t kOffLim54  = 0x54u;
+constexpr uint32_t kOffF0       = 0x08u;
+constexpr uint32_t kOffF2       = 0x14u;
+constexpr uint32_t kOffVramRam  = 0x20u;
+constexpr uint32_t kOffF4       = 0x28u;
+constexpr uint32_t kOffLim30    = 0x30u;
+constexpr uint32_t kOffLim32    = 0x32u;
+constexpr uint32_t kOffPipeUC   = 0x47u;
+constexpr uint32_t kOffLim4c    = 0x4cu;
+constexpr uint32_t kOffLim50    = 0x50u;
+constexpr uint32_t kOffLim54    = 0x54u;
+constexpr uint32_t kOffTexRam   = 0x88u;
 
 enum CfgCheck : uint32_t {
     kCfgOk      = 0u,
@@ -127,11 +130,16 @@ inline uint32_t config_check(const uint8_t *buf) {
     return kCfgOk;
 }
 
-inline int config_populate(uint8_t *cfg, uint32_t bytes, uint64_t namePtr) {
+inline int config_populate(uint8_t *cfg, uint32_t bytes, uint64_t namePtr,
+                           uint64_t vramBytes = 0ull, uint64_t textureRamBytes = 0ull) {
     if (cfg == nullptr || bytes != kCfgBytes || namePtr == 0ull) return 1;
     uint8_t work[kCfgBytes];
     for (uint32_t i = 0u; i < kCfgBytes; ++i) work[i] = cfg[i];
     config_fill(work, namePtr);
+    if (vramBytes != 0ull) {
+        st_le(work, kOffVramRam, 8u, vramBytes);
+        st_le(work, kOffTexRam, 8u, textureRamBytes != 0ull ? textureRamBytes : vramBytes);
+    }
     const uint32_t chk = config_check(work);
     if (chk != kCfgOk) return (int)(10u + chk);
     for (uint32_t i = 0u; i < kCfgBytes; ++i) cfg[i] = work[i];
