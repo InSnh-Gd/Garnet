@@ -387,9 +387,26 @@ inline const char *status_name(LateBindStatus st) {
 
 // Bounded deferred retry policy for early BootKC boot before kernelmanagerd
 // finishes indexing SystemKernelExtensions.kc and loading IOGraphicsFamily.
-constexpr uint32_t kDeferredTimeoutMs    = 45000u;
-constexpr uint32_t kRetryPollMs          = 500u;
-constexpr uint32_t kDemandLoadIntervalMs = 2000u;
+constexpr uint32_t kDeferredTimeoutMs     = 45000u;
+constexpr uint32_t kBootFbHoldDeadlineMs  = kDeferredTimeoutMs + 15000u;
+constexpr uint32_t kRetryPollMs           = 500u;
+constexpr uint32_t kDemandLoadIntervalMs  = 2000u;
+
+enum class HoldWatchdogAction : uint8_t {
+    kKeep = 0,
+    kReleaseToIondrv,
+};
+
+// Self-watchdog decision for GarnetBootFramebufferHold: release to IONDRV if the
+// deadline elapsed while the driver is still active and neither published nor released.
+inline HoldWatchdogAction hold_watchdog_decide(bool personalityPublished,
+                                               bool holdReleased,
+                                               bool driverStopping) {
+    if (personalityPublished || holdReleased || driverStopping) {
+        return HoldWatchdogAction::kKeep;
+    }
+    return HoldWatchdogAction::kReleaseToIondrv;
+}
 
 // Only transient boot-order readiness errors may retry; every slide, UUID,
 // class-size, prologue, vtable, and layout mismatch fails closed immediately.

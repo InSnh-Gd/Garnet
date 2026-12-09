@@ -823,6 +823,26 @@ int main() {
             check("overflow fails open to VESA recovery",
                   tr.globalReleased && tr.is_released(0x9999ULL, false));
         }
+
+        // 12. GarnetBootFramebufferHold self-watchdog deadline & truth table
+        {
+            static_assert(kBootFbHoldDeadlineMs > kDeferredTimeoutMs,
+                          "BootFbHold self-watchdog must exceed deferred latebind timeout");
+            check("BootFbHold deadline strictly exceeds deferred latebind timeout",
+                  kBootFbHoldDeadlineMs == kDeferredTimeoutMs + 15000u);
+            check("hold_watchdog_decide releases to IONDRV when unpublished, unreleased, and active",
+                  hold_watchdog_decide(false, false, false) == HoldWatchdogAction::kReleaseToIondrv);
+            check("hold_watchdog_decide keeps when personality already published",
+                  hold_watchdog_decide(true, false, false) == HoldWatchdogAction::kKeep
+                  && hold_watchdog_decide(true, true, false) == HoldWatchdogAction::kKeep
+                  && hold_watchdog_decide(true, false, true) == HoldWatchdogAction::kKeep
+                  && hold_watchdog_decide(true, true, true) == HoldWatchdogAction::kKeep);
+            check("hold_watchdog_decide keeps when hold already released",
+                  hold_watchdog_decide(false, true, false) == HoldWatchdogAction::kKeep
+                  && hold_watchdog_decide(false, true, true) == HoldWatchdogAction::kKeep);
+            check("hold_watchdog_decide keeps when driver is stopping",
+                  hold_watchdog_decide(false, false, true) == HoldWatchdogAction::kKeep);
+        }
     }
 
     printf("syskc_latebind_test: %d passed, %d failed\n", gPass, gFail);
