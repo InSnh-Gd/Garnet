@@ -1,4 +1,5 @@
 #include "fw_loader.h"
+#include "garnet_fw_loader_pure.h"
 #include "amdgpu_ucode_extract.h"
 #include "amdgpu_ucode_psp.h"
 #include "../src/fw/fw_table.h"
@@ -527,6 +528,33 @@ void optional_vcn_payloads() {
     CHECK(fw_loader_prepare(fixture.dev, fixture.psp, fixture.state) == kIOReturnSuccess);
     CHECK(fixture.state.vcnVersion == 0 && loader.get_payload(58, bus, size) == kIOReturnUnsupported);
 }
+
+void fw_status_bringup_gate() {
+    using garnet_fw::FwLoadStatus;
+    using garnet_fw::fw_status_blocks_bringup;
+    const FwLoadStatus allStatuses[] = {
+        FwLoadStatus::NotLoaded,
+        FwLoadStatus::ReadyEmbedded,
+        FwLoadStatus::ReadyExternal,
+        FwLoadStatus::NoChipSelected,
+        FwLoadStatus::ManifestIncomplete,
+        FwLoadStatus::DirMissing,
+        FwLoadStatus::DirBadAttrs,
+        FwLoadStatus::BlobBadPath,
+        FwLoadStatus::BlobMissing,
+        FwLoadStatus::BlobSymlink,
+        FwLoadStatus::BlobBadAttrs,
+        FwLoadStatus::BlobSizeMismatch,
+        FwLoadStatus::BlobAllocFailed,
+        FwLoadStatus::BlobReadFailed,
+        FwLoadStatus::BlobHashMismatch,
+    };
+    for (FwLoadStatus st : allStatuses) {
+        const bool expectedBlock =
+            (st != FwLoadStatus::ReadyEmbedded && st != FwLoadStatus::ReadyExternal);
+        CHECK(fw_status_blocks_bringup(st) == expectedBlock);
+    }
+}
 } // namespace
 
 namespace amdgpu {
@@ -563,6 +591,7 @@ int main(int argc, char **argv) {
         {"navi48_sos_container", navi48_sos_container},
         {"vcn_firmware_header", vcn_firmware_header},
         {"optional_vcn_payloads", optional_vcn_payloads},
+        {"fw_status_bringup_gate", fw_status_bringup_gate},
     };
     unsigned ran = 0;
     for (const Test &test : tests) {

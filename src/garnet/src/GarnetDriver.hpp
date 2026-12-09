@@ -255,6 +255,7 @@ private:
     volatile uint8_t   *vramMapBase   { nullptr };
     bool                bar0WC        { false };
     bool                bar0Verified  { false };
+    bool                firmwareReady { false };
     bool                pspSosAlive   { false };
 
     // Hardware & bringup contexts
