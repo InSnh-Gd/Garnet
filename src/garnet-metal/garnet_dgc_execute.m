@@ -294,7 +294,7 @@ static RDNA4DGCCommandsLayout *rdna4_dgc_get_icl(VkPipelineLayout pl,
 static RDNA4DGCPreprocessBuffer *rdna4_dgc_alloc_preprocess_buffer(VkDeviceSize reqSize,
                                                                    VkDeviceSize reqAlign,
                                                                    uint32_t reqMemTypeBits) {
-    if (!reqSize || !RDNA4R.bufferAddress || !rdna4_vkGetBufferAddress) return nil;
+    if (!reqSize || !RDNA4R.bufferAddress || RDNA4R.coreDev.vk.get_buffer_device_address == NULL) return nil;
     uint64_t wantSize = garnet_dgc_preprocess_scratch_size((uint64_t)reqSize, (uint64_t)reqAlign, 256u);
     if (!wantSize) return nil;
 
@@ -785,7 +785,7 @@ static RDNA4DGCPreprocessBuffer *rdna4_dgc_alloc_preprocess_buffer(VkDeviceSize 
         RDNA4R.vkCmdExecuteGeneratedCommandsEXT(cmd, VK_TRUE, &genInfos[b]);
     }
     if (_dcOn) rdna4dc_enc_reset_bound(&icbSc->dc);
-    _drawDirty = GARNET_DRAW_DIRTY_ALL;
+    gm_draw_dirty_on_subcb_rollover(&_dd);
     _cleanFastOk = NO;
     _vbDirtyMask = ~0u;
     return YES;
@@ -829,11 +829,12 @@ static RDNA4DGCPreprocessBuffer *rdna4_dgc_alloc_preprocess_buffer(VkDeviceSize 
     if (garnet_dgc_compute_eligible(&cin) != GARNET_DGC_ELIGIBLE) return NO;
 
     RDNA4ComputePipelineState *primary = cands[0];
+    if ([primary rdna4ICBUsesV4Slots]) return NO;
     VkPipelineLayout sharedPl = [primary icbLayout];
     VkDescriptorSetLayout sharedDsl = [primary icbDsl];
     if (!sharedPl || !sharedDsl) return NO;
     for (RDNA4ComputePipelineState *P in cands) {
-        if ([P icbLayout] != sharedPl || [P icbDsl] != sharedDsl) return NO;
+        if ([P rdna4ICBUsesV4Slots] || [P icbLayout] != sharedPl || [P icbDsl] != sharedDsl) return NO;
     }
 
     uint32_t pcSize = [primary rdna4IsV4] ? [primary rdna4V4Plan]->push_range_size : [primary pcSize];
@@ -852,7 +853,7 @@ static RDNA4DGCPreprocessBuffer *rdna4_dgc_alloc_preprocess_buffer(VkDeviceSize 
     VkPipeline packPipe = VK_NULL_HANDLE;
     if (!rdna4_icb_get_dgc_packer(YES, &packDsl, &packPl, &packPipe)) return NO;
 
-    /* shortcut: RADV IES requires VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT on ICB compute pipelines, wire when rdna4PrepareICBGPUVariant is re-enabled */
+    /* RADV IES requires VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT on ICB compute pipelines (wire when rdna4PrepareICBGPUVariant is re-enabled). */
     RDNA4DGCExecutionSet *iesObj = rdna4_dgc_get_ies(bucketVkPipe, nb);
     if (!iesObj) return NO;
 

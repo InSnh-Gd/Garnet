@@ -36,6 +36,7 @@ typedef struct {
 } dd_counts_t;
 
 static dd_counts_t g_cnt;
+static float g_blend[4];
 
 static VKAPI_ATTR void VKAPI_CALL rec_viewport(VkCommandBuffer c, uint32_t f, uint32_t n, const VkViewport *v) {
     (void)c; (void)f; (void)n; (void)v; g_cnt.viewport++;
@@ -59,7 +60,9 @@ static VKAPI_ATTR void VKAPI_CALL rec_dbias(VkCommandBuffer c, float a, float b,
     (void)c; (void)a; (void)b; (void)s; g_cnt.depth_bias++;
 }
 static VKAPI_ATTR void VKAPI_CALL rec_blend(VkCommandBuffer c, const float rgba[4]) {
-    (void)c; (void)rgba; g_cnt.blend_const++;
+    (void)c;
+    memcpy(g_blend, rgba, sizeof(g_blend));
+    g_cnt.blend_const++;
 }
 static VKAPI_ATTR void VKAPI_CALL rec_sref(VkCommandBuffer c, VkStencilFaceFlags f, uint32_t r) {
     (void)c; (void)f; (void)r; g_cnt.stencil_ref++;
@@ -136,7 +139,7 @@ static void test_hot_draw_elision_and_invalidation(void) {
 
     VkViewport vp = { 0.0f, 0.0f, 1920.0f, 1080.0f, 0.0f, 1.0f };
     VkRect2D sc   = { { 0, 0 }, { 1920u, 1080u } };
-    float blend[4] = { 1.0f, 0.5f, 0.25f, 1.0f };
+    float blend[4] = { 1.0f, 0.5f, 0.25f, 0.75f };
     gm_depth_stencil_state_t ds;
     memset(&ds, 0, sizeof(ds));
     ds.depth_test_enable = true;
@@ -164,6 +167,7 @@ static void test_hot_draw_elision_and_invalidation(void) {
     assert(g_cnt.viewport == 1u && g_cnt.scissor == 1u);
     assert(g_cnt.cull == 1u && g_cnt.front_face == 1u);
     assert(g_cnt.depth_bias == 1u && g_cnt.blend_const == 1u && g_cnt.stencil_ref == 1u);
+    assert(memcmp(g_blend, blend, sizeof(blend)) == 0);
 
     /* Draws #2..#101 with identical state: ZERO dynamic-state calls & ZERO Set-1 rebinds! */
     dd_counts_t snap = g_cnt;
@@ -212,11 +216,13 @@ static void test_hot_draw_elision_and_invalidation(void) {
     assert(gm_draw_dirty_bind_set1(&dd, &vk, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lay2, set1));
     assert(g_cnt.bind_set1 == 3u);
     assert(gm_draw_dirty_flush(&dd, &vk, &ext, cmd) > 0u);
+    assert(g_cnt.blend_const == 3u && memcmp(g_blend, blend, sizeof(blend)) == 0);
 
     gm_draw_dirty_on_subcb_rollover(&dd);
     assert(gm_draw_dirty_bind_set1(&dd, &vk, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, lay2, set1));
     assert(g_cnt.bind_set1 == 4u);
     assert(gm_draw_dirty_flush(&dd, &vk, &ext, cmd) > 0u);
+    assert(g_cnt.blend_const == 4u && memcmp(g_blend, blend, sizeof(blend)) == 0);
 }
 
 static void test_cached_tex_meta_zero_lock_packing(void) {

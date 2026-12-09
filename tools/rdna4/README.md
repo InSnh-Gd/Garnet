@@ -1,176 +1,104 @@
 # tools/rdna4
 
-Native payload build, verification, installation, and recovery scripts for
-x86_64 macOS 26.x (`25G332` verified baseline). Every name, flag, and path
-below matches the scripts directly.
+Native payload build, verification, installation, and recovery scripts for x86_64 macOS 26.x (`25G332` verified baseline). Every script name, flag, and path below matches the active tree in `tools/rdna4/`.
+
+## Deployment modes
+
+Full SIP (`0x00000000`) BootKC mode (`--mode bootkc`) is the primary recommended installation path. In BootKC mode, `install-native.sh` installs late-binding `Garnet.kext` and `GarnetAccel.kext` from `optional/bootkc/` into `EFI/OC/Kexts/`, stages externalized SHA-256 verified firmware from `firmware/` into `/Library/Application Support/Garnet/firmware/`, leaves `/Library/Extensions/` untouched with zero AuxKC writes, and places `GarnetMetal.bundle` and `GarnetVADriver.bundle` in `/Library/GPUBundles/`.
+
+AuxKC mode (`--mode auxkc`, the script's legacy CLI default when `--mode` is omitted, `SIP 0x0003` with SSV sealed) installs embedded-firmware `Garnet.kext` and `GarnetAccel.kext` into `/Library/Extensions/` and adds both to the Auxiliary Kernel Collection without a `Lilu.kext` dependency while preserving foreign AuxKC extensions.
 
 ## Scripts
 
-- `deploy-common.sh`: sourced by both installers (bash 3.2). Defines standalone Garnet bundle identities
-  (`GARNET_BUNDLE=Garnet.kext` / `org.garnet.driver`, `ACCEL_BUNDLE=GarnetAccel.kext` /
-  `org.garnet.accel`, `METAL_BUNDLE=GarnetMetal.bundle` / `org.garnet.metal`),
-  `DELIVERY_MANIFEST_FORMAT=garnet-delivery-v1`, `RDNA4_ARGS_BASE` (empty — production Garnet
-  features default ON in the kexts), `RDNA4_ARGS_NATIVE` (`amfi=0x80` for ad-hoc payloads; omitted
-  under `AMFIAnchor`), `RDNA4_ARGS_VM` (`garnet-stage=0`); `strip_args` / `profile_args` /
-  `migrate_args` / `legacy_args`; `LEGACY_DAEMONS` (`com.garnet.native
-  com.garnet.native-translate com.navi44.native com.navi44.translate
-  com.navi48.translate com.navi44.desktop-test com.rdna4.translate
-  com.rdna4.native com.rdna4.native-translate`);
-  `legacy_moves` / `legacy_deletes` / `remove_legacy`; `AUX_OURS` (`org.garnet.accel` plus retired
-  managed IDs `com.rdna4.accelprobe com.rdna4.bringup com.hackintosh.RDNA4FB
-  com.navi48.accelprobe org.garnet.driver`) and `rebuild_aux`.
-  `AUX_OURS` names managed components to exclude when preserving foreign Aux KC extensions. The
-  current delivery installs both `Garnet.kext` and `GarnetAccel.kext` into
-  `/Library/Extensions` and adds both to the Aux KC without a `Lilu.kext` dependency.
-  `Garnet.kext` inherits `IOFramebuffer` (`IOGraphicsFamily`), which exists only in
-  `SystemKernelExtensions.kc` on macOS 26.x and cannot be prelinked into OpenCore's `BootKC`.
-  Retired pre-Garnet `RDNA4*`/`Navi48*`
-  artefacts are backup-and-remove only after bundle identity verification. Never run directly.
-- `fetch-deps.sh OUT_DIR`: fetches the commits in [`deps/deps.lock`](../../deps/deps.lock)
-  into `OUT_DIR/mesa` and `OUT_DIR/metal2vulkan`, outside the Garnet checkout. Existing
-  checkouts must match the pins and be clean. `GARNET_MESA_FETCH_URL` and
-  `GARNET_M2V_FETCH_URL` can point to local mirrors.
-- `build-radv.sh [MESA_SRC] OUT_DIR` and `build-xlate.sh [M2V_SRC] OUT_DIR` build the
-  x86_64 dylibs directly from `GARNET_MESA_SRC` and `GARNET_M2V_SRC` (or the given paths).
-  Each writes a `.garnet-rev` sidecar. `GARNET_ALLOW_UNPINNED_DEPS=1` permits a different
-  revision or dirty checkout for local testing and records the actual revision and dirty bit.
-- `radv-guard.sh` and `xlate-guard.sh` check the dylib exports and sidecars.
-  `GARNET_ALLOW_STALE_RADV=1` and `GARNET_ALLOW_STALE_XLATE=1` skip only freshness checks.
-  A library built from an unpinned or dirty checkout still needs the corresponding stale opt-in.
-  `check-dep-abi.py` compares the native ABI and translator declarations with both forks.
-- `build_identity.py`: verifies standalone Garnet/GarnetAccel bundle identities (including
-  rejecting any `Lilu` dependency or legacy token), deterministic local tracked-plus-untracked
-  source snapshots, and the `garnet-delivery-v1` manifest contract. `build-all.sh` invokes it;
-  it uses only Python's standard library and local Git.
-- `build-all.sh OUT_DIR`: builds one matched, signed standalone Garnet payload (`$PWD/payload`,
-  outside the repo). Needs `MKSDK`, `GARNET_LAYOUT_OUT`, `GARNET_KC_WORK` dirs; `CHIPS`
-  (default `navi44`, accepts `navi44`, `navi48`, or unified `'navi48 navi44'`; `RDNA4_RELEASE=1`
-  maps those to `TARGET_SILICON` `navi44`, `navi48`, or `rdna4` and implies
-  `RDNA4_BUILD_PCIBARCOMPAT=1`); `GARNET_RADV_LIB` or `GARNET_MESA_SRC`;
-  `GARNET_XLATE_LIB` or `GARNET_M2V_SRC`; `RDNA4_VK_INC` (default `-I$GARNET_MESA_SRC/include`);
-  `RDNA4_RELEASE` (`0` default dev layout, `1` release payload layout requiring
-  `src/garnet/firmware/LICENSE.amdgpu` or `RDNA4_AMD_FIRMWARE_LICENSE`); optional
-  `GARNET_VT_LIB` (prebuilt thin x86_64 `libgarnetvt.dylib`; when unset under `RDNA4_RELEASE=1` or
-  `GARNET_BUILD_VT=1`, auto-built from `src/garnet-vt/` if Vulkan headers are available unless
-  `GARNET_BUILD_VT=0`), `GARNET_FFX_SDK` + `GARNET_FSR3_SHADERS` (built-in FSR 3.1 shaders and
-  host bridge, recorded as `BUILD_METAL_FSR3=builtin-hlsl` in `MANIFEST.txt`),
-  `RDNA4_RECOVER_EFI` (prebuilt x86_64 `GarnetRecover.efi`), `GARNET_SIGN_CA_DIR`, and
-  `GARNET_AMFIANCHOR_KEXT` (dual-track `AMFIAnchor` code-signing CA path).
-  `GARNET_KC_WORK` is the directory holding `kc/` and `kexts/` carved from the target OS, used by the
-  accel trampoline generator. Verifies bundle ids, rejects `Lilu` dependencies and legacy tokens
-  (`Navi48Bringup|Navi48Metal|RDNA4Bringup|RDNA4Accel|RDNA4Metal|com.navi48|n48m`),
-  and writes `MANIFEST.txt` plus `SHA256SUMS` starting with the `garnet-delivery-v1` installer
-  contract plus machine-readable input/output identity keys (`SOURCE_IDENTITY_SHA256`,
-  `INPUT_IDENTITIES_SHA256`, `REPOSITORY_DIFF_SHA256` / `REPOSITORY_STATUS_SHA256`,
-  `OUTPUT_Garnet_*`, `OUTPUT_GarnetAccel_*`, `OUTPUT_METAL_*`, `OUTPUT_TOOL_*`) and local-source
-  snapshots (`LOCAL-SOURCE-MANIFEST.txt`). The manifest records the lockfile digest and dylib
-  revisions. A non-empty source `spvcache` with paired `.spv`/`.meta.json`
-  files is mandatory, and the extracted bundle must contain the same counts. Never installs or
-  loads anything.
-- `build-native-tools.sh OUT_DIR`: builds the signed x86_64 userspace tools
-  (`native-bundle-check`, `mtlprobe-direct`,
-  `garnettest`) without writing into the repo.
-- `install-native.sh [--check] [--vm-load-only] ESP_MOUNT`: installs a standalone
-  `build-all.sh` payload. `--check` prints `PREFLIGHT PASS`, `BOOT_ARGS`,
-  `LEGACY_BOOT_ARGS_DROPPED` and `LEGACY_REMOVE` lines and changes nothing.
-  Both `Garnet.kext` (`org.garnet.driver`) and `GarnetAccel.kext` (`org.garnet.accel`) install into
-  `/Library/Extensions` and join the Aux KC without requiring `Lilu.kext`, while any retired
-  ESP copy of `Garnet.kext` is removed from `EFI/OC/Kexts/` and `Kernel.Add`. Foreign Aux KC
-  extensions are preserved. The installer copies `/Library/GPUBundles/GarnetMetal.bundle` and
-  `garnettest`/tools,
-  refuses to overwrite mismatched same-name bundles, backs up and retires legacy
-  `RDNA4*`/`Navi48*` components (plus retired `com.garnet.native`, `activate-native.sh`, and
-  `publish-metal`) after verifying their identities, sets
-  `boot-args` and `csr-active-config` (`AwAAAA==` = 0x0003, SSV sealed), and keeps both in `NVRAM.Delete`.
-  Shader translation runs in-process via `libgarnetxlate.dylib` (retired
-  `com.garnet.native-translate` daemons and sockets are unloaded and removed on install/upgrade);
-  GPU acceleration comes up directly via IOKit without a boot-activation LaunchDaemon. `--vm-load-only` is preflight-only
-  in a VM (refuses bare metal); use `garnetctl verify --vm-load-only` for VM load verification.
-- `uninstall-native.sh [--check] [--legacy-only] ESP_MOUNT`: removes the install
-  (everything into `/Library/Application Support/Garnet/backups/uninstall.*`; removes any
-  `/Library/Extensions/Garnet*.kext` and residual ESP `Garnet.kext`). `--legacy-only` removes
-  only retired artefacts (`Navi48*`/`RDNA4*`) and migrates legacy boot-args to
-  `garnet-*`, preserving standalone Garnet.
-- `make-signing-ca.sh CA_DIR`: generates an out-of-repo local code-signing CA for optional
-  `AMFIAnchor` signing (`GARNET_SIGN_CA_DIR`).
-- `make_anchor_injector.py`: builds and verifies codeless Schema-1 `GarnetAnchorInjector.kext`
-  (`org.garnet.code-signing`) from the signing CA certificate.
-- `sign-with-anchor.sh`: signs userspace Mach-O binaries with the local CA via `rcodesign`.
-- `recover-uninstall.sh` / `com.garnet.recovery.plist`: self-contained boot recovery LaunchDaemon
-  triggered by `GarnetRecover.efi` `[2] Safe Boot & Uninstall Garnet` via UEFI NVRAM. It clears all
-  recovery keys first, consumes `GarnetRecoverEspStatus` to report `esp_modified=yes|no`, uninstalls
-  Garnet, writes `/Library/Logs/Garnet/recovery-complete.txt`, and leaves the system on the safe
-  desktop without rebooting. Before uninstall or watchdog checks it syncs `proc:` entries from
-  `app-denylist.txt` (or `default-app-denylist.txt`) into the kernel via `garnettest`. On ordinary
-  boots it disarms `GarnetBootWatchdog` only after `org.garnet.driver`, `org.garnet.accel` (attached
-  directly to `IOPCIDevice` with `Garnet,BootState` in `ARMED`/`READY_HEADLESS`), and `WindowServer`
-  remain healthy through a 15-second dwell; parked boots and hung desktops keep the counter.
-- `Garnet.kext` arms `GarnetBootWatchdog` before any GPU hardware touch. Two incomplete boots
-  auto-park the third boot without claiming the PCI device. `garnetctl watchdog reset` (or the
-  Garnet.app parked banner) clears the counter and requires no ESP access; `garnet-watchdog=0`
-  bypasses counting. `GarnetRecover.efi` `[2]` restores a validated
-  `config.plist.garnet-pre-garnet` on its own booted ESP after saving
-  `config.plist.garnet-before-recover`; a missing or invalid baseline leaves the ESP untouched
-  and falls back to `garnetctl restore-oc --strip-only`.
-- `garnetctl verify [--vm-load-only]`: runs `native-bundle-check`, verifies IORegistry boot state
-  (`Garnet,BootState`, direct-PCI `GarnetAccelerator`, `GarnetAGDC`, `Garnet,DisplayActive`), and
-  executes `mtlprobe-direct selfcheck` (`compute`, `quad`, `sysdraw`, `windowserver-lut`) in one
-  process.
-- `collect-app-diagnostics.sh [OUT_DIR]`: macOS-only collector that gathers the last 60 minutes of
-  unified logs for desktop apps (`Discord`, `Spotlight`, `Weather`, `coreaudiod`, `ReportCrash`,
-  `GarnetMetal`, and kernel `Garnet:` entries), recent crash reports, and installed payload metadata
-  into a `.tar.gz` archive on the Desktop (or `OUT_DIR`).
+### Core payload and dependency builders
+
+- `fetch-deps.sh OUT_DIR`: fetches the `MESA_COMMIT` and `M2V_COMMIT` pins from [`deps/deps.lock`](../../deps/deps.lock) into `OUT_DIR/mesa` and `OUT_DIR/metal2vulkan`, outside the Garnet checkout. Existing checkouts must match the pins and be clean. `GARNET_MESA_FETCH_URL` and `GARNET_M2V_FETCH_URL` can point to local mirrors.
+- `dep-common.sh`: shared shell helper sourced by `fetch-deps.sh`, `build-radv.sh`, `build-xlate.sh`, `radv-guard.sh`, and `xlate-guard.sh`. Loads `deps/deps.lock`, validates checkout paths outside the repo, and rejects retired `RDNA4_*` dependency variables.
+- `opt-metrics.sh`: shared Bash 3.2/zsh helper sourced by userspace build scripts (`build-radv.sh`, `build-xlate.sh`, `build-native-tools.sh`, and `src/garnet-metal/build.sh`) to apply `x86-64-v3` and ThinLTO defaults or `GARNET_OPT_BASELINE=1` overrides.
+- `build-radv.sh [MESA_SRC] OUT_DIR` and `build-xlate.sh [M2V_SRC] OUT_DIR`: build the x86_64 `libvulkan_radeon.dylib` and `libgarnetxlate.dylib` dylibs from `GARNET_MESA_SRC` and `GARNET_M2V_SRC` (or the given paths), writing a `.garnet-rev` sidecar for each. `GARNET_ALLOW_UNPINNED_DEPS=1` permits a different revision or dirty checkout for local testing and records the actual revision and dirty bit.
+- `train-pgo-xlate.sh [--profdata-only] [--dry-run] [M2V_SRC] OUT_DIR [CORPUS_DIR]`: offline zero-GPU PGO training driver for `libgarnetxlate.dylib` using rustc's sysroot `llvm-profdata`; generated `.profraw` and `.profdata` stay under `OUT_DIR`.
+- `radv-guard.sh` and `xlate-guard.sh`: verify dylib exports and `.garnet-rev` sidecars against `deps/deps.lock`. `GARNET_ALLOW_STALE_RADV=1` and `GARNET_ALLOW_STALE_XLATE=1` skip freshness checks only; unpinned or dirty builds still require the matching opt-in.
+- `check-dep-abi.py`: compares the native `'GRNT'` ABI and translator declarations against both fork checkouts.
+- `check-objc-direct.py`: offline static guard verifying that `GM_OBJC_DIRECT` / `objc_direct` methods never appear inside `@protocol` declarations or match `@selector(...)` / `sel_registerName` / `NSSelectorFromString` lookups.
+- `check-objc-selectors.py`: offline static completeness check verifying that unguarded Garnet-internal Objective-C selectors declared or called in `src/garnet-metal/` have matching `@implementation` definitions.
+- `build_identity.py`: enforces standalone `Garnet`/`GarnetAccel` bundle identities (rejecting any `Lilu` dependency or retired pre-Garnet token), deterministic local source snapshots, release payload verification, and the `garnet-delivery-v1` manifest contract. Uses only Python's standard library and local Git.
+- `build-all.sh OUT_DIR`: builds one matched, signed standalone Garnet payload (`OUT_DIR/payload`, outside the repo). Requires `MKSDK`, `GARNET_LAYOUT_OUT`, and `GARNET_KC_WORK` (holding target `kc/` and carved `kexts/`), plus `GARNET_RADV_LIB` or `GARNET_MESA_SRC`, `GARNET_XLATE_LIB` or `GARNET_M2V_SRC`, and `RDNA4_VK_INC` (default `-I$GARNET_MESA_SRC/include`). `CHIPS` defaults to `navi44` and accepts `navi44`, `navi48`, or unified `'navi48 navi44'` (`RDNA4_RELEASE=1` maps those to `TARGET_SILICON` `navi44`, `navi48`, or `rdna4` and implies `RDNA4_BUILD_PCIBARCOMPAT=1`). Set `GARNET_BUILD_BOOTKC=1` with `GARNET_SIGN_CA_DIR` to build Full SIP BootKC late-bind kexts (`GARNET_BOOTKC_LATEBIND=1`, `GARNET_EMBED_FW=0`) under `optional/bootkc/` and stage SHA-256 verified blobs under `firmware/`. Default-ON payload component switches are `GARNET_BUILD_MEDIA_EXT=1` (stages sibling `OUT_DIR/GarnetVideoDecoder.appex` whenever `RDNA4_RELEASE=1` or `src/garnet-media-ext/Makefile` and Vulkan headers are present), `GARNET_BUILD_DISPLAY_AUDIO=1`, `GARNET_BUILD_AFMF=1`, and `GARNET_BUILD_GARNETCTL=1` (set any to `=0` to skip). Optional inputs include `GARNET_VT_LIB` (auto-built under `RDNA4_RELEASE=1` or `GARNET_BUILD_VT=1` unless `GARNET_BUILD_VT=0`), `GARNET_FFX_SDK` + `GARNET_FSR3_SHADERS` (built-in FSR 3.1.6 recorded as `BUILD_METAL_FSR3=builtin-hlsl`), `RDNA4_RECOVER_EFI`, `GARNET_SIGN_CA_DIR`, and `GARNET_AMFIANCHOR_KEXT`. A non-empty source `spvcache` with paired `.spv`/`.meta.json` files is mandatory, and the extracted bundle must contain the same counts. Writes `MANIFEST.txt`, `LOCAL-SOURCE-MANIFEST.txt`, and `SHA256SUMS`, and never installs or loads anything.
+- `build-native-tools.sh OUT_DIR`: builds the signed x86_64 userspace tools (`native-bundle-check`, `mtlprobe-direct`, `garnettest`, `coreml-check`) without writing into the repo. Set `GARNET_SIGN_CA_DIR` to CA-sign the built tools with `sign-with-anchor.sh`.
+- `build-release-dmg.sh <release_payload_dir> <out_dir> [version] [media_ext_appex]`: packages `Garnet.app` (embedding `GarnetVideoDecoder.appex` under `Contents/PlugIns/` when present), `garnetctl`, and the verified release payload into a compressed macOS `.dmg` and companion `.zip`. Supports `GARNET_DMG_FORMAT` (`ULMO`, `ULFO`, `UDZO`) and CA signing via `SIGN=1 GARNET_SIGN_CA_DIR=...`.
+- `build-vulkan-loader.sh [VULKAN_LOADER_SRC] OUT_DIR`: builds thin x86_64 Khronos `libvulkan.1.dylib` from the `deps/deps.lock` pin and generates the Mach-O re-export bridge `libMoltenVK.dylib` (`--bridge-only LIBVULKAN_DYLIB OUT_DIR` rebuilds only the bridge).
+- `build-zink-gl.sh`: builds thin x86_64 macOS OpenGL 4.6 / GLES 3.2 Zink runtime libraries and `garnet-gl-test` against Mesa and pinned GLFW (`optional/gl/`).
+- `build-wine-wgl-zink.sh`: MinGW-w64 x86_64 cross-build and PE32+ verification script for Windows Mesa WGL Zink (`opengl32.dll` and `libgallium_wgl.dll`, staged under `optional/gl/win64/` for Wine and CrossOver bottles).
+- `curate-ws-spvcache.sh`: maintainer curation helper for pairing `.spv` payloads with tracked `.meta.json` sidecars under `src/garnet-metal/spvcache/`.
+
+### Installation, signing, and recovery
+
+- `deploy-common.sh`: Bash 3.2 library sourced by `install-native.sh` and `uninstall-native.sh` (never run directly). Defines standalone Garnet bundle identities (`GARNET_BUNDLE=Garnet.kext` / `org.garnet.driver`, `ACCEL_BUNDLE=GarnetAccel.kext` / `org.garnet.accel`, `METAL_BUNDLE=GarnetMetal.bundle` / `org.garnet.metal`), `DELIVERY_MANIFEST_FORMAT=garnet-delivery-v1`, `RDNA4_ARGS_BASE` (empty because production Garnet features — including `garnet-vrr`, `garnet-pat-wc`, `garnet-pcie-atomic`, `garnet-jpeg`, `garnet-mst`, `garnet-dmcub-fw`, `garnet-dual-display`, and `garnet-mes-umq` — default ON in the kexts with `=0` kill-switches, while `garnet-subvp` and `garnet-gfxoff` remain opt-in), `RDNA4_ARGS_NATIVE` (`amfi=0x80` for ad-hoc payloads; omitted under `AMFIAnchor`), `RDNA4_ARGS_VM` (`garnet-stage=0`), `LEGACY_DAEMONS`, `AUX_OURS`, and `rebuild_aux`.
+- `install-native.sh [--check] [--mode auxkc|bootkc] [--vm-load-only] [--reset-boot-args] ESP_MOUNT`: installs a matched `build-all.sh` payload. `--check` prints `PREFLIGHT PASS`, `BOOT_ARGS`, `LEGACY_BOOT_ARGS_DROPPED`, and `LEGACY_REMOVE` lines without modifying the host. With `--mode bootkc` (recommended), late-bind kexts from `optional/bootkc/` install into `EFI/OC/Kexts/`, externalized firmware from `firmware/` installs into `/Library/Application Support/Garnet/firmware/`, `csr-active-config` is set to `AAAAAA==` (`0x00000000`), and no AuxKC is touched. With `--mode auxkc`, `Garnet.kext` and `GarnetAccel.kext` install into `/Library/Extensions/` and join the AuxKC (`csr-active-config` `AwAAAA==` = `0x0003`) while any retired ESP `Garnet.kext` is removed and foreign AuxKC extensions stay intact. In both modes, the installer deploys `/Library/GPUBundles/GarnetMetal.bundle`, `garnettest`, optional `GarnetVADriver.bundle`, `GarnetDisplayAudio.driver`, and `optional/gl/`, refuses to overwrite mismatched same-name bundles, backs up and retires legacy `RDNA4*`/`Navi48*` and `com.garnet.native-translate` daemon artifacts, and keeps `boot-args` and `csr-active-config` in `NVRAM.Delete`. `--vm-load-only` is preflight-only in a VM and refuses bare metal.
+- `uninstall-native.sh [--check] [--legacy-only] ESP_MOUNT`: backs up and removes the Garnet install into `/Library/Application Support/Garnet/backups/uninstall.*`, cleaning `/Library/Extensions/Garnet*.kext` and ESP `Garnet*.kext` entries while preserving foreign extensions. `--legacy-only` removes retired `Navi48*`/`RDNA4*` artifacts and migrates legacy boot-args to `garnet-*` without removing Garnet.
+- `make-signing-ca.sh CA_DIR [CN_PREFIX]`: creates an out-of-repo local code-signing CA (`GARNET_SIGN_CA_DIR`) for `AMFIAnchor` signing.
+- `make_anchor_injector.py`: builds and validates codeless Schema-1 `GarnetAnchorInjector.kext` (`org.garnet.code-signing`) containing only the public CA SPKI and 20-byte SKID (rejecting any private key material).
+- `sign-with-anchor.sh [--entitlements PLIST] CA_DIR TARGET_PATH`: signs Mach-O binaries, `.bundle`, or `.appex` trees with the local CA via `rcodesign`.
+- `recover-uninstall.sh` and `com.garnet.recovery.plist`: boot recovery LaunchDaemon triggered by `GarnetRecover.efi` option `[2] Safe Boot & Uninstall Garnet` via UEFI NVRAM. Clears recovery keys first, consumes `GarnetRecoverEspStatus` to log `esp_modified=yes|no`, uninstalls Garnet, writes `/Library/Logs/Garnet/recovery-complete.txt`, and leaves the desktop in safe mode without auto-rebooting. On normal boots it syncs `proc:` entries from `app-denylist.txt` (or `default-app-denylist.txt`) into the kernel via `garnettest` and disarms `GarnetBootWatchdog` only after `org.garnet.driver`, direct-PCI `org.garnet.accel` (`Garnet,BootState` in `ARMED` or `READY_HEADLESS`), and `WindowServer` remain healthy for 15 seconds. `Garnet.kext` arms `GarnetBootWatchdog` before touching GPU hardware; two incomplete boots auto-park the third boot until cleared with `garnetctl watchdog reset` or bypassed via `garnet-watchdog=0`.
+
+### Diagnostics, runtime wrappers, and benchmarks
+
+- `radv-app.sh [--icd PATH] [--print-env] [--no-dyld] [--] COMMAND [ARGS...]`: launches an application with Garnet's Vulkan ICD environment variables (`VK_DRIVER_FILES`, `VK_ICD_FILENAMES`, and loader path).
+- `collect-installed.sh`: read-only Bash 3.2 collector capturing installed kext, bundle, IORegistry, and log state (works before Aqua login).
+- `collect-app-diagnostics.sh [OUT_DIR]`: macOS-only collector archiving the last 60 minutes of unified logs (`Discord`, `Spotlight`, `Weather`, `coreaudiod`, `ReportCrash`, `GarnetMetal`, and kernel `Garnet:` messages), recent crash reports, and installed payload metadata into a `.tar.gz` archive on the Desktop or in `OUT_DIR`.
+- `bootkc-sip-experiment.sh`: read-only preflight and live verification helper for SIP `0x0003` AuxKC and Full SIP `0x00000000` BootKC setups (Bash 3.2 compatible; never modifies the ESP or loads kexts).
+- `bench-perf.sh` and `bench-compute.sh`: serialized remote-target orchestrators for multi-refresh display/SMU power baselines and RDNA 4 compute benchmarks, running in isolated target scratch directories and restoring display refresh and compute profile state on exit.
+- `garnetctl verify [--vm-load-only]` (installed with `Garnet.app`): runs `native-bundle-check`, verifies IORegistry boot state (`Garnet,BootState`, direct-PCI `GarnetAccelerator`, `GarnetAGDC`, `Garnet,DisplayActive`), and executes `mtlprobe-direct selfcheck` (`compute`, `quad`, `sysdraw`, `windowserver-lut`) in one process.
 
 ## Payload layout (`build-all.sh` output)
 
-`Garnet.kext`, `GarnetAccel.kext`, `GarnetMetal.bundle.tar`,
-`native-bundle-check`, `mtlprobe-direct`,
-`garnettest`, `install-native.sh`, `uninstall-native.sh`, `deploy-common.sh`,
-`collect-installed.sh`, `recover-uninstall.sh`,
-`com.garnet.recovery.plist`,
-optional `optional/GarnetRecover.efi` and `optional/GarnetAnchorInjector.kext`,
-`LOCAL-SOURCE-MANIFEST.txt`, `MANIFEST.txt`, `SHA256SUMS`.
+Standard payload contents under `OUT_DIR/payload/`:
 
-The Metal bundle carries `libvulkan_radeon.dylib`, `libgarnetxlate.dylib`, and (when supplied via
-`GARNET_VT_LIB` or built automatically) `Contents/MacOS/libgarnetvt.dylib`; the default dev build
-(`RDNA4_RELEASE=0`) does not supply a Vulkan loader, `vulkaninfo`, or an ICD JSON manifest.
+`Garnet.kext`, `GarnetAccel.kext`, `GarnetMetal.bundle.tar`, `native-bundle-check`, `mtlprobe-direct`, `garnettest`, `install-native.sh`, `uninstall-native.sh`, `deploy-common.sh`, `collect-installed.sh`, `recover-uninstall.sh`, `com.garnet.recovery.plist`, optional `optional/GarnetRecover.efi`, `optional/GarnetAnchorInjector.kext`, `optional/GarnetDisplayAudio.driver`, `optional/GarnetVADriver.bundle`, `optional/bootkc/`, `optional/gl/`, `optional/opencl/`, `optional/afmf/`, and `firmware/` (BootKC externalized firmware plus `manifest.sha256`), plus sibling `OUT_DIR/GarnetVideoDecoder.appex` (embedded into `Garnet.app/Contents/PlugIns/` by `build-release-dmg.sh`), `LOCAL-SOURCE-MANIFEST.txt`, `MANIFEST.txt`, and `SHA256SUMS`.
+
+`GarnetMetal.bundle` carries `libvulkan_radeon.dylib`, `libgarnetxlate.dylib`, and (when supplied via `GARNET_VT_LIB` or built automatically) `Contents/MacOS/libgarnetvt.dylib`. The default dev build (`RDNA4_RELEASE=0`) omits the Vulkan loader, `vulkaninfo`, and ICD JSON manifest.
 
 ### Release payload layout (`RDNA4_RELEASE=1 build-all.sh OUT_DIR`)
 
-Adds release provenance and layout selection assets while placing `GarnetAccel.kext` under a single
-variant path (`SHA256SUMS` covers 100% of payload files and `build_identity.py verify-release-payload`
-enforces completeness):
+Release mode adds provenance and layout-variant selection assets while covering 100% of payload files in `SHA256SUMS` (enforced by `build_identity.py verify-release-payload`):
 
-- `Garnet.kext` (embedded firmware for `CHIPS=navi44`, `CHIPS=navi48`, or unified
-  `CHIPS="navi48 navi44"`) + `LICENSE.amdgpu`
-- `GarnetMetal.bundle.tar` (bundles `Contents/MacOS/libgarnetvt.dylib` automatically when Vulkan
-  headers are available unless `GARNET_BUILD_VT=0` is set, and optional built-in FSR 3.1 when
-  `GARNET_FFX_SDK` and `GARNET_FSR3_SHADERS` are set)
-- `variants/index.json` (`garnet-accel-variants-v2`, `metalAbi: 4`), top-level `layout-fingerprint.json`, and
-  `variants/<shortId>/{GarnetAccel.kext,layout-fingerprint.json}`
-- `optional/GarnetPCIBarCompat.kext` (users install into OpenCore `EFI/OC/Kexts/` for Full-BAR (8/16 GiB))
-- `optional/vulkan/radeon_icd.x86_64.json` and `optional/vulkan/radv-app.sh` (optional, default OFF)
-- `default-app-denylist.txt` (template initialized to `/Library/Application Support/Garnet/native/app-denylist.txt`)
-- `MANIFEST.txt` includes `RELEASE_MODE=1`, `TARGET_SILICON` (`navi44`, `navi48`, or `rdna4`),
-  `TARGET_PCI_IDS` (`1002:7590`, `1002:7550`, or `1002:7590,1002:7550`), `DEFAULT_LAYOUT_ID=<sha256>`,
-  and `AMD_FIRMWARE_LICENSE=LICENSE.amdgpu`.
+- `Garnet.kext` (embedded firmware for `CHIPS=navi44`, `CHIPS=navi48`, or unified `CHIPS="navi48 navi44"`) plus `LICENSE.amdgpu`.
+- `GarnetMetal.bundle.tar` (bundles `Contents/MacOS/libgarnetvt.dylib` automatically when Vulkan headers are available unless `GARNET_BUILD_VT=0` is set, plus optional built-in FSR 3.1.6 when `GARNET_FFX_SDK` and `GARNET_FSR3_SHADERS` are set).
+- `variants/index.json` (`garnet-accel-variants-v2`, `metalAbi: 4` minimum floor, 15-class `IOAcceleratorFamily2` fingerprints), top-level `layout-fingerprint.json`, and `variants/<shortId>/{GarnetAccel.kext,layout-fingerprint.json}`.
+- `optional/bootkc/{Garnet.kext,GarnetAccel.kext}` and `firmware/{*.bin,manifest.sha256}` when `GARNET_BUILD_BOOTKC=1` is set (Full SIP `0x00000000` BootKC late-bind kexts with externalized firmware).
+- `optional/GarnetPCIBarCompat.kext` (installed into OpenCore `EFI/OC/Kexts/` for Full-BAR `8 / 16 / 32 GiB` VRAM apertures).
+- `optional/GarnetDisplayAudio.driver` (DP/HDMI CoreAudio HAL plug-in).
+- `optional/GarnetVADriver.bundle` (legacy AppleGVA H.264/HEVC bridge, default ON unless `garnet-gva=0`).
+- `optional/gl/` (optional Zink OpenGL-on-Vulkan runtime libraries, `garnet-gl-test`, and optional `win64/` Wine WGL DLLs).
+- `optional/opencl/` and `optional/afmf/` (optional OpenCL 3.0 ICD and Vulkan AFMF layer).
+- `optional/vulkan/radeon_icd.x86_64.json` and `optional/vulkan/radv-app.sh` (optional, default OFF).
+- Sibling `OUT_DIR/GarnetVideoDecoder.appex` (system-wide AV1/VP9 MediaExtension embedded into `Garnet.app`).
+- `default-app-denylist.txt` (template initialized to `/Library/Application Support/Garnet/native/app-denylist.txt`).
+- `MANIFEST.txt` fields `RELEASE_MODE=1`, `TARGET_SILICON` (`navi44`, `navi48`, or `rdna4`), `TARGET_PCI_IDS` (`1002:7590`, `1002:7550,1002:7551`, or `1002:7590,1002:7550,1002:7551`), `DEFAULT_LAYOUT_ID=<sha256>`, and `AMD_FIRMWARE_LICENSE=LICENSE.amdgpu`.
+
+## CoreML validation
+
+`build-native-tools.sh` also produces `coreml-check`. It compiles
+`tools/rdna4/models/coreml-conv.mlmodel` at runtime and runs the same two-layer
+convolution under `.cpuOnly`, `.cpuAndGPU`, and `.all`, comparing every round
+with the CPU result (max absolute difference `5e-3`, matching top-1):
+
+```sh
+coreml-check tools/rdna4/models/coreml-conv.mlmodel --rounds 20
+```
+
+Run it once in the default configuration and once with `GARNET_METAL4=1` in the
+environment. The first line reports the Metal device name and whether Metal 4
+was requested; the command fails on a shape, non-finite value, or numeric
+mismatch, and on a top-1 mismatch when the CPU result has a decisive margin.
+`COREML_CHECK_CHANNELS` overrides the input channel count for diagnostic models.
+`tools/rdna4/models/make-conv-model.py` regenerates the fixture and prints its
+SHA-256; it needs `coremltools` and is not part of the build.
 
 ## Build identity and recovery tests
 
-`python3 tools/rdna4/tests/build-identity-test.py -v`,
-`python3 tools/rdna4/tests/anchor-injector-test.py -v`, and
-`bash tools/rdna4/tests/recover-uninstall-test.sh` use local Git, plist, CA, and
-object fixtures to verify standalone `Garnet`/`GarnetAccel` identity rules, `Lilu`-dependency
-and legacy-token rejection, `GarnetAnchorInjector.kext` generation, recovery uninstall behavior,
-ESP status reporting, watchdog disarm/preserve behavior,
-the `garnet-delivery-v1` manifest contract, and local-source detection of dirty/untracked inputs
-while ignoring build outputs. The tests do not build or load a kext.
+Offline tests under `tools/rdna4/tests/` (including `build-identity-test.py`, `anchor-injector-test.py`, `check-dep-abi-test.py`, `check-objc-direct-test.py`, `check-objc-selectors-test.py`, `fetch-deps-test.sh`, `install-native-test.sh`, `recover-uninstall-test.sh`, `collect-installed-test.sh`, `radv-app-test.sh`, `radv-guard-test.sh`, `xlate-guard-test.sh`, `build-opt-flags-test.sh`, `bench-compute-test.sh`, and `wine-wgl-zink-test.sh`) use local Git, plist, CA, and object fixtures to verify bundle identity rules, `Lilu`-dependency and legacy-token rejection, `GarnetAnchorInjector.kext` generation, recovery uninstall behavior, ESP status reporting, watchdog disarm/preserve behavior, and the `garnet-delivery-v1` manifest contract without building or loading a kext.
 
 ## Safety
 
-- Installers need root, a supported x86_64 macOS 26.x build, and a verified payload
-  (`shasum -a 256 -c SHA256SUMS`); they touch the ESP `config.plist` only after
-  copying `config-before.plist` into the backup, and roll the EFI, Aux KC and files
-  back on failure.
-- Never run in a VM except `--check` / `--vm-load-only` (`--vm-load-only` refuses
-  bare metal). Reboot afterwards; a kext is never loaded by the installer.
+- Installers require root, a supported x86_64 macOS 15.x or 26.x build, and a verified payload (`shasum -a 256 -c SHA256SUMS`). They modify the ESP `config.plist` only after copying `config-before.plist` into the backup directory and roll back EFI, AuxKC, and file changes on failure.
+- Never run actual installation inside a VM; use `--check` or `--vm-load-only` (`--vm-load-only` refuses bare metal). Reboot after installation because the installer never loads a kext live.

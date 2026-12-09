@@ -19,7 +19,7 @@ Fixed console and firmware carve-outs are deducted before pool sizing and are
 not subtracted again during budgeting. A mapped PCIe BAR is never counted as
 extra VRAM. Active application memory and quarantined allocations remain
 accounted until their backing is safe to free. Growing WindowServer occupancy
-affects new admission, not the validity of existing resources.
+reduces headroom for new admission while leaving existing resources valid.
 
 ## Discovery before opening RADV
 
@@ -29,12 +29,12 @@ unsigned integer fields: `version`, `physical`, `pool`, `visible`,
 `applicationBudget`, `maxBuffer`, and additive `compositeMaxBuffer` (ignored by
 older bundles). `applicationBudget` is a static upper bound reflecting the same
 internal/PT and WindowServer reserves as admission assuming zero current
-WindowServer use — it is not a free-memory guarantee. Live `QueryInfo` becomes
+WindowServer use; it is not a free-memory guarantee. Live `QueryInfo` becomes
 authoritative once a native session opens.
 
 `GarnetMetal` reads this dictionary once during device initialization so
 capability queries never open RADV or touch GPU hardware. Unknown versions,
-missing/invalid fields, negative/floating values, or inconsistent capacities
+missing or invalid fields, negative or floating values, or inconsistent capacities
 fall back to conservative defaults; a valid zero allowance stays zero. After
 RADV opens, measured backend limits supersede the static snapshot. Logical
 buffer length stays independent of current free allowance: exhausting budget
@@ -65,8 +65,8 @@ GTT BOs and host imports share the same host-system ledger.
 
 `QueryInfo`'s `gtt_cap`, `gtt_used`, and `gtt_max_bo` fields describe ordinary
 GTT BOs (512 MiB per session, 64 MiB per BO) and do not include external host
-imports. The shared host-system ledger accounts for both classes — including
-pending imports and quarantined pins — when admitting new allocations.
+imports. The shared host-system ledger accounts for both classes, including
+pending imports and quarantined pins, when admitting new allocations.
 
 Admission reserves pending bytes under the shared allocator lock before
 `prepare()` pins pages, releases the lock during `prepare()`, and promotes
@@ -75,14 +75,39 @@ pinned descriptors before returning the reservation. Normal retirement frees
 held bytes, while `HUNG`/quarantine retains both pinned pages and accounting
 until reboot.
 
+### Full-BAR Shared buffer VRAM residency (`GARNET_SHARED_VRAM`)
+
+On Full-BAR hosts, `GARNET_SHARED_VRAM` defaults to `auto`. In `auto` mode,
+non-`WindowServer` `MTLStorageModeShared` buffers and heaps at or above
+`1536 KiB` (1.5 MiB) are placed in CPU-visible BAR0 VRAM up to a 90% VRAM
+budget, with automatic bidirectional GTT <-> VRAM spill when VRAM headroom runs
+low. Small-BAR hosts and `WindowServer` always keep Shared allocations off BAR0
+VRAM.
+
+`GARNET_SHARED_VRAM=1` forces BAR0 VRAM placement first for eligible Shared
+allocations on Full-BAR hosts regardless of the `1536 KiB` threshold.
+`GARNET_SHARED_VRAM=0` acts as a hard kill-switch that forces all Shared
+allocations onto host GTT with no BAR0 spill. Unrecognized non-empty values fail
+closed to `0`.
+
+### Host-cached readback and staging (`RDNA4_OPT_HOST_CACHED`)
+
+Write-combined BAR0 mappings penalize CPU reads. Internal IOSurface readback,
+staging, ICB, counter, and log-ring buffers therefore set the internal
+`RDNA4_OPT_HOST_CACHED` option (bit 25 in `garnet_metal_internal.h`), which
+keeps those allocations in host-cached GTT even when `GARNET_SHARED_VRAM` is
+`auto` or `1`. This avoids write-combined BAR0 CPU readback stalls during
+GPU-to-CPU texture and surface transfers.
+
 ## Verification
 
-- **Kernel memory & host-budget tests**: `make -C src/garnet/tests all` (covers
-  `native_g2_test`, `native_g4_test`, `native_hostimport_test`, and
-  `native_sysmem_budget_test` under ASan/UBSan).
-- **Mesa RADV budget/runtime tests**:
-  `bash tests/radv/test-gfx1200-runtime.sh "$GARNET_MESA_SRC"` (covers
-  memory queries, shared headroom distribution, and live pool/budget checks).
-- **Metal device-caps & identity fixtures**: `make -C src/garnet-metal/tests host`
-  (`test-host-runtime.c`) and macOS `run-metal-test.sh --iokit test-device-identity "$OUT"`
-  verifying static `MemoryCaps` parsing without opening RADV.
+- Kernel memory and host-budget tests: run `make -C src/garnet/tests all`, which
+  exercises `native_g2_test`, `native_g4_test`, `native_hostimport_test`, and
+  `native_sysmem_budget_test` under ASan/UBSan.
+- Mesa RADV budget and runtime tests: run
+  `bash tests/radv/test-gfx1200-runtime.sh "$GARNET_MESA_SRC"` to check memory
+  queries, shared headroom distribution, and live pool/budget accounting.
+- Metal device-caps and identity fixtures: run `make -C src/garnet-metal/tests host`
+  (`test-host-runtime.c`) and macOS
+  `run-metal-test.sh --iokit test-device-identity "$OUT"` to verify static
+  `MemoryCaps` parsing without opening RADV.

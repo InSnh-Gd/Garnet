@@ -109,6 +109,59 @@ void test_ro_build_and_live_raster(Suite &s) {
     s.check(surf.primary == 0x8000100000ull && surf.earliest == 0x8000100000ull &&
             surf.vp_w == 1920u && surf.vp_h == 1080u && surf.pitch_px == 1920u && surf.frame_count == 777u,
             "HUBP0 geometry, address, and frame count decoded accurately");
+
+    // 4. Non-zero lit OTG2 identity (HUBP2) and cross-mapped (OTG2 -> HUBP1) scan-surface readback.
+    {
+        FakeDcnRegs hw2;
+        rdna4lr_ro ro2{};
+        s.check(rdna4lr_ro_build(&ro2, &hw2, FakeDcnRegs::rd_cb, FakeDcnRegs::kSegs, 0x40000u) == 1u,
+                "ro2 build succeeds");
+        hw2.set(2u, DCN41_OTG_OTG_CONTROL(2), DCN41_OTG_OTG_CONTROL__OTG_MASTER_EN_MASK);
+        hw2.set(2u, DCN41_OTG_OTG_H_TOTAL(2), 2719u);
+        hw2.set(2u, DCN41_OTG_OTG_V_TOTAL(2), 1480u);
+        hw2.set(2u, 0x1b2bu + 2u * 0x80u, 2640u | (80u << 16));
+        hw2.set(2u, 0x1b38u + 2u * 0x80u, 1470u | (30u << 16));
+        hw2.set(2u, DCN41_OTG_OTG_STATUS_FRAME_COUNT(2), 912u);
+
+        const uint32_t hb2 = 2u * RDNA4LR_HUBP_STRIDE;
+        hw2.set(2u, DCN41_HUBPREQ_DCSURF_FLIP_CONTROL(2),
+                DCN41_HUBPREQ_DCSURF_FLIP_CONTROL__SURFACE_FLIP_PENDING_MASK);
+        hw2.set(2u, DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE(2), 0x00200000u);
+        hw2.set(2u, DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE_HIGH(2), 0x81u);
+        hw2.set(2u, DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(2), 0x00200000u);
+        hw2.set(2u, DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH(2), 0x81u);
+        hw2.set(2u, RDNA4LR_OFF_SURF_CONFIG + hb2, 10u);
+        hw2.set(2u, RDNA4LR_OFF_TILING_CONFIG + hb2, 0u);
+        hw2.set(2u, RDNA4LR_OFF_VIEWPORT_DIM + hb2, 2560u | (1440u << 16));
+        hw2.set(2u, RDNA4LR_OFF_SURF_PITCH + hb2, 2559u);
+        hw2.set(2u, RDNA4LR_OFF_VIEWPORT_START + hb2, 0u);
+
+        rdna4_sf_dcn s2{};
+        s.check(rdna4lr_scan_surface(&ro2, &s2) == 1u && s2.dcn_ok == 1u && s2.lit_otg == 2u,
+                "rdna4lr_scan_surface reads non-zero OTG2 identity HUBP2");
+        s.check(s2.primary == 0x8100200000ull && s2.fmt == 10u && s2.pending == 1u &&
+                s2.vp_w == 2560u && s2.vp_h == 1440u && s2.pitch_px == 2560u && s2.frame_count == 912u,
+                "OTG2/HUBP2 geometry, format, pending flag, and frame count decoded accurately");
+
+        // Cross-map OTG2 -> HUBP1 via ODM2_OPTC_DATA_SOURCE_SELECT.
+        const uint32_t hb1 = 1u * RDNA4LR_HUBP_STRIDE;
+        hw2.set(2u, RDNA4LR_OFF_OPTC0_DATA_SRC_SEL + 2u * RDNA4LR_ODM_STRIDE, 0xFFF10000u);
+        hw2.set(2u, DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(1), 0x00300000u);
+        hw2.set(2u, DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH(1), 0x82u);
+        hw2.set(2u, DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE(1), 0x00300000u);
+        hw2.set(2u, DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE_HIGH(1), 0x82u);
+        hw2.set(2u, RDNA4LR_OFF_SURF_CONFIG + hb1, 8u);
+        hw2.set(2u, RDNA4LR_OFF_VIEWPORT_DIM + hb1, 3840u | (2160u << 16));
+        hw2.set(2u, RDNA4LR_OFF_SURF_PITCH + hb1, 3839u);
+
+        rdna4_sf_dcn sCross{};
+        s.check(rdna4lr_scan_surface(&ro2, &sCross) == 1u && sCross.dcn_ok == 1u && sCross.lit_otg == 2u,
+                "rdna4lr_scan_surface follows OTG2 -> HUBP1 cross-map");
+        s.check(sCross.primary == 0x8200300000ull && sCross.fmt == 8u &&
+                sCross.vp_w == 3840u && sCross.vp_h == 2160u && sCross.pitch_px == 3840u &&
+                sCross.frame_count == 912u,
+                "cross-mapped HUBP1 surface decoded with OTG2 frame count");
+    }
 }
 
 }  // namespace

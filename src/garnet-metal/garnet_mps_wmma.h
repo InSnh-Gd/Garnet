@@ -622,18 +622,18 @@ static inline int garnet_mps_wmma_match_spv(
     uint8_t epilogue = GARNET_MPS_EPI_NONE;
     if (sig_kind == 1) {
         if ((b26_mask & GMPS_B26_12) == 0u || b23_mask != 0u) return 0;
-        if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || fmul_count > 2u) return 0;
+        if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || fmul_count != 1u) return 0;
         epilogue = GARNET_MPS_EPI_NONE;
     } else if (sig_kind == 2) {
         const uint32_t req23 = GMPS_B23_192 | GMPS_B23_272 | GMPS_B23_276 | GMPS_B23_280;
         if (b23_mask != req23) return 0;
-        if (ext_mask == 0u && (fconst_flags & ~(1u << 0)) == 0u && fmul_count <= 2u) {
+        if (ext_mask == 0u && (fconst_flags & ~(1u << 0)) == 0u && fmul_count == 1u) {
             epilogue = GARNET_MPS_EPI_BIAS;
-        } else if (ext_mask == GMPS_EXT_RELU && (fconst_flags & ~(1u << 0)) == 0u && fmul_count <= 2u) {
+        } else if (ext_mask == GMPS_EXT_RELU && (fconst_flags & ~(1u << 0)) == 0u && fmul_count == 1u) {
             epilogue = GARNET_MPS_EPI_BIAS_RELU;
         } else if (ext_mask == GMPS_EXT_CLAMP &&
                    (fconst_flags & ~((1u << 0) | (1u << 1))) == 0u &&
-                   (fconst_flags & (1u << 1)) != 0u && fmul_count <= 2u) {
+                   (fconst_flags & (1u << 1)) != 0u && fmul_count == 1u) {
             epilogue = GARNET_MPS_EPI_BIAS_RELU6;
         } else if (ext_mask == (GMPS_EXT_MIN | GMPS_EXT_TANH) &&
                    (fconst_flags & ~((1u << 0) | (1u << 2) | (1u << 3))) == 0u &&
@@ -647,13 +647,13 @@ static inline int garnet_mps_wmma_match_spv(
         const uint32_t req23 = GMPS_B23_192 | GMPS_B23_272 | GMPS_B23_276 | GMPS_B23_280 |
                                GMPS_B23_352 | GMPS_B23_356 | GMPS_B23_360;
         if (b23_mask != req23) return 0;
-        if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || fmul_count > 2u) return 0;
+        if (ext_mask != 0u || (fconst_flags & ~(1u << 0)) != 0u || fmul_count != 1u) return 0;
         epilogue = GARNET_MPS_EPI_BIAS_RESIDUAL;
     } else if (sig_kind == 4) {
         const uint32_t req23 = GMPS_B23_32 | GMPS_B23_36 | GMPS_B23_40 |
                                GMPS_B23_192 | GMPS_B23_272 | GMPS_B23_276 | GMPS_B23_280;
         if (b23_mask != req23) return 0;
-        if (ext_mask != GMPS_EXT_RELU || (fconst_flags & ~(1u << 0)) != 0u || fmul_count > 2u) return 0;
+        if (ext_mask != GMPS_EXT_RELU || (fconst_flags & ~(1u << 0)) != 0u || fmul_count != 1u) return 0;
         epilogue = GARNET_MPS_EPI_BIAS_RELU_RES;
     } else {
         return 0;

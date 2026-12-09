@@ -61,14 +61,16 @@ kern_return_t doorbell_init(DeviceContext &dev, DoorbellState &db) {
         idx.sdma_engine[2]      = 0x114u;
         idx.sdma_engine[3]      = 0x11Eu;
         idx.sdma_doorbell_range = 20u;
-        idx.mes_aggregated[0]   = 0x140u;
-        idx.mes_aggregated[1]   = 0x142u;
-        idx.mes_aggregated[2]   = 0x144u;
-        idx.mes_aggregated[3]   = 0x146u;
-        idx.mes_aggregated[4]   = 0x148u;
+        // Place MES aggregated doorbells in unused kernel Page-0 DWORDs above VCN/VPE
+        // so they never overlap CP_RB_DOORBELL_RANGE [0x458..0x7F8].
+        idx.mes_aggregated[0]   = 0x340u;
+        idx.mes_aggregated[1]   = 0x342u;
+        idx.mes_aggregated[2]   = 0x344u;
+        idx.mes_aggregated[3]   = 0x346u;
+        idx.mes_aggregated[4]   = 0x348u;
         idx.ih                  = 0x178u;
         idx.vcn_ring0_1         = 0x188u;
-        idx.max_assignment      = 0x190u << 1;
+        idx.max_assignment      = 0x349u;
     }
 
     const uint64_t requiredBytes = (static_cast<uint64_t>(idx.max_assignment) + 2ull) * 4ull;

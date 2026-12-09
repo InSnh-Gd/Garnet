@@ -1,4 +1,4 @@
-// Host ASan+UBSan unit test for garnet_vkpool.h (Stage 2B).
+// Host ASan+UBSan unit test for garnet_vkpool.h.
 #include "garnet_vkpool.h"
 
 #include <stdio.h>

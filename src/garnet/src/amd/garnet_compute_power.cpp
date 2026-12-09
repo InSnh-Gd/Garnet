@@ -103,7 +103,7 @@ kern_return_t cpw_apply_locked(const DeviceContext &dev, const rdna4cpw::Plan &p
 	return err;
 }
 
-bool cpw_eval_locked(uint64_t nowNs, bool ringBusy, kern_return_t *outErr) {
+bool cpw_eval_locked(uint64_t nowNs, bool ringBusy, uint32_t gfxActivityPct, kern_return_t *outErr) {
 	if (outErr) *outErr = kIOReturnSuccess;
 	if (!cpw_gate_ok(gCpwDev, gCpwSmu)) return false;
 
@@ -119,7 +119,12 @@ bool cpw_eval_locked(uint64_t nowNs, bool ringBusy, kern_return_t *outErr) {
 	if (gCpwState.mode == rdna4cpw::Mode::ForceOff) {
 		rdna4cpw::reset_gfx_window(gCpwState);
 	} else {
-		rdna4cpw::observe_gfx(gCpwState, nowNs, firstGfxNs, gfxSubmits, ringBusy);
+		// ringBusy reflects explicit compute queues only (KCQ / MES compute UMQ),
+		// never WindowServer GFX frames; keep active compute queues ramped immediately.
+		if (ringBusy && nowNs > gCpwState.lastKcqNs) {
+			gCpwState.lastKcqNs = nowNs;
+		}
+		rdna4cpw::observe_gfx(gCpwState, nowNs, firstGfxNs, gfxSubmits, ringBusy, gfxActivityPct);
 	}
 
 	const bool want = rdna4cpw::want_active(
@@ -138,7 +143,8 @@ bool cpw_eval_locked(uint64_t nowNs, bool ringBusy, kern_return_t *outErr) {
 }  // namespace
 
 void compute_power_init(DeviceContext &dev, SMUContext &smu,
-                        IdleDpmBusyFn kcqBusyFn, void *kcqBusyCtx) {
+                        IdleDpmBusyFn kcqBusyFn, void *kcqBusyCtx,
+                        rdna4cpw::Mode initialMode) {
 	SmuSeq seq;
 	if (!seq.held) return;
 
@@ -149,6 +155,7 @@ void compute_power_init(DeviceContext &dev, SMUContext &smu,
 	gCpwKcqBusyFn  = kcqBusyFn;
 	gCpwKcqBusyCtx = kcqBusyCtx;
 	gCpwState      = rdna4cpw::State{};
+	gCpwState.mode     = initialMode;
 	gCpwState.videoReq = prevVideoReq;
 	gCpwState.applied  = (prevApplied != 0u) ? prevApplied : rdna4cpw::kWorkloadDefault;
 	gCpwFailedMask = 0u;
@@ -166,8 +173,9 @@ void compute_power_init(DeviceContext &dev, SMUContext &smu,
 		if (r == kIOReturnSuccess && (runningLow & rdna4cpw::kDsGfxclkMask) != 0u) {
 			gCpwState.ds = rdna4cpw::DsState::Enabled;
 		}
-		SMU_LOG("compute-power: init runningLow=0x%x ds=%u",
-		        runningLow, static_cast<uint32_t>(gCpwState.ds));
+		SMU_LOG("compute-power: init runningLow=0x%x ds=%u mode=%u",
+		        runningLow, static_cast<uint32_t>(gCpwState.ds),
+		        static_cast<uint32_t>(gCpwState.mode));
 	}
 	cpw_publish_locked();
 }
@@ -203,11 +211,12 @@ void compute_power_note_kcq_submit(bool directCompute) {
 	}
 }
 
-void compute_power_tick(uint64_t nowNs) {
+void compute_power_tick(uint64_t nowNs, uint32_t gfxActivityPct, bool knownComputeBusy) {
 	SmuSeq seq;
 	if (!seq.held) return;
-	const bool kcqBusy = (gCpwKcqBusyFn != nullptr) && gCpwKcqBusyFn(gCpwKcqBusyCtx);
-	(void)cpw_eval_locked(nowNs, kcqBusy, nullptr);
+	const bool kcqBusy = knownComputeBusy ||
+	                     ((gCpwKcqBusyFn != nullptr) && gCpwKcqBusyFn(gCpwKcqBusyCtx));
+	(void)cpw_eval_locked(nowNs, kcqBusy, gfxActivityPct, nullptr);
 }
 
 kern_return_t compute_power_send_video_mask(const DeviceContext &dev, uint32_t mask) {
@@ -250,7 +259,8 @@ kern_return_t compute_power_set_mode(const DeviceContext &dev, rdna4cpw::Mode mo
 		gCpwState.mode = mode;
 		gCpwFailedMask = 0u;
 		const bool kcqBusy = (gCpwKcqBusyFn != nullptr) && gCpwKcqBusyFn(gCpwKcqBusyCtx);
-		needPoll = cpw_eval_locked(cpw_now_ns(), kcqBusy, &err);
+		needPoll = cpw_eval_locked(cpw_now_ns(), kcqBusy,
+		                           smu_idle_dpm_cached_gfx_activity_pct(), &err);
 		if (outApplied) *outApplied = gCpwState.applied;
 	}
 	if (needPoll) smu_idle_dpm_arm_poll();
@@ -312,14 +322,6 @@ bool compute_power_needs_poll() {
 	}
 	return __atomic_load_n(&gCpwLastKcqNs, __ATOMIC_SEQ_CST) >
 	       __atomic_load_n(&gCpwSnapLastKcqNs, __ATOMIC_ACQUIRE);
-}
-
-void compute_power_snapshot(ComputePowerSnapshot *out) {
-	if (out == nullptr) return;
-	out->workloadApplied = __atomic_load_n(&gCpwSnapApplied, __ATOMIC_ACQUIRE);
-	out->mode            = __atomic_load_n(&gCpwSnapMode, __ATOMIC_ACQUIRE);
-	out->active          = __atomic_load_n(&gCpwSnapActive, __ATOMIC_ACQUIRE);
-	out->dsState         = __atomic_load_n(&gCpwSnapDs, __ATOMIC_ACQUIRE);
 }
 
 }  // namespace amdgpu

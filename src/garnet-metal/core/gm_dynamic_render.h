@@ -121,6 +121,7 @@ typedef enum {
     GM_LAYOUT_USE_TRANSFER_SRC    = 6,
     GM_LAYOUT_USE_TRANSFER_DST    = 7,
     GM_LAYOUT_USE_PRESENT         = 8,
+    GM_LAYOUT_USE_HOST_WRITE      = 9,
 } gm_layout_use_t;
 
 typedef struct {
@@ -190,6 +191,9 @@ void gm_dr_tracker_init(gm_image_layout_tracker_t *tr,
                         VkImage image,
                         VkImageAspectFlags aspect_mask,
                         bool unified_enabled);
+void gm_dr_tracker_note_use(gm_image_layout_tracker_t *tr,
+                            VkImageLayout current_layout,
+                            gm_layout_use_t use);
 bool gm_dr_needs_memory_barrier(const gm_image_layout_tracker_t *tr,
                                 gm_layout_use_t next_use);
 bool gm_dr_plan_layout_transition(gm_image_layout_tracker_t *tr,

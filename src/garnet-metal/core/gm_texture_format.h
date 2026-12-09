@@ -151,14 +151,19 @@ typedef struct {
     uint64_t bytes_per_row;
     uint64_t offset;
     uint64_t total_bytes;
+    uint32_t bytes_per_element;
+    uint32_t texture_width;
+    uint32_t texture_height;
 } gm_plane_geom_t;
 
 /* Format lookup and classification. */
 const gm_fmt_info_t *gm_fmt_lookup(uint32_t mtl_pixel_format);
+const gm_fmt_info_t *gm_fmt_image_lookup(uint32_t mtl_pixel_format, bool native_a8, bool pixel_format_view);
+const gm_fmt_info_t *gm_fmt_color_view_lookup(uint32_t base_fmt, VkFormat base_vk_fmt,
+                                            uint32_t view_fmt);
 bool                 gm_fmt_is_depth(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_stencil(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_depth_stencil(uint32_t mtl_pixel_format);
-bool                 gm_fmt_is_integer(uint32_t mtl_pixel_format);
 bool                 gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt);
 
 /* Integer render target clear saturation & color write-mask mapping. */
@@ -189,6 +194,7 @@ bool     gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
 
 /* Plane geometry overflow & bounds validation. */
 bool     gm_plane_validate(const gm_plane_geom_t *g, uint32_t bpp, uint64_t *req_bytes_out);
+void     gm_plane_copy_rows(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows);
 
 /* Image layout transition barrier masks (supports VK_KHR_unified_image_layouts). */
 gm_layout_barrier_t gm_tex_layout_barrier(VkImageLayout old_layout, VkImageLayout new_layout,

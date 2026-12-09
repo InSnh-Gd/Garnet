@@ -31,18 +31,6 @@ bool garnet_vt_reorder_init(struct garnet_vt_reorder_queue *q, uint32_t fourcc, 
     return true;
 }
 
-void garnet_vt_reorder_reset(struct garnet_vt_reorder_queue *q) {
-    if (!q) return;
-    const uint32_t codec = q->codec;
-    const uint32_t maxB = q->maxBFrames;
-    const bool enabled = q->enabled;
-    *q = (struct garnet_vt_reorder_queue){
-        .codec = codec,
-        .maxBFrames = maxB,
-        .enabled = enabled,
-    };
-}
-
 int garnet_vt_timestamp_compare(struct garnet_vt_timestamp a, struct garnet_vt_timestamp b) {
     if (a.timescale <= 0 || b.timescale <= 0) return 0;
     const __int128 lhs = (__int128)a.value * (__int128)b.timescale;
@@ -196,7 +184,7 @@ static void emit_minigop(struct garnet_vt_reorder_queue *q,
         const uint32_t leafFrameNum = bFrameNum + 1u;
         q->nextFrameNum = leafFrameNum;
 
-        /* Left leaf B (Tid=2, slot=3) predicts from (L0=prevAnchor, L1=midRefSlot 2). */
+        /* Left leaf B (Tid=2, slot=3) predicts from (L0=prevAnchor, L1=midRefSlot 2) and retains currAnchor in RPS. */
         struct garnet_vt_reorder_job *leftJob = &jobs[(*jobCount)++];
         *leftJob = (struct garnet_vt_reorder_job){
             .input = bFrames[0],
@@ -206,6 +194,8 @@ static void emit_minigop(struct garnet_vt_reorder_queue *q,
             .setupSlot = 3u,
             .l0Slot = (int8_t)l0,
             .l1Slot = 2,
+            .hasKeepPosRef = true,
+            .keepPosRefSlot = setupAnchor,
             .temporalId = 2u,
             .displayOrder = baseDisplay,
             .h264FrameNum = leafFrameNum,

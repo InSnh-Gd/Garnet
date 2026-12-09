@@ -1,5 +1,10 @@
 #include "amdgpu_cp.h"
+#include "amdgpu_doorbell.h"
 #include "amdgpu_mes.h"
+#include "amdgpu_smu.h"
+#include "garnet_native_boot_pure.h"
+#include "mes_umq_pure.h"
+#include "rdna4_vmid_pool.h"
 #include <array>
 #include <cstddef>
 #include <cstdio>
@@ -11,6 +16,8 @@
 namespace {
 amdgpu::MESAddQueueInput gLastAddQueue {};
 unsigned gAddQueueCalls = 0u;
+unsigned gDelayCalls = 0u;
+kern_return_t gFakeGfxOffStatus = kIOReturnSuccess;
 }
 
 namespace amdgpu {
@@ -20,13 +27,18 @@ kern_return_t sysmem_alloc(SysMem &, uint64_t, uint64_t) { return kIOReturnUnsup
 kern_return_t gmc_bind_existing(DeviceContext &, GMCContext &, uint64_t, uint64_t, uint64_t *) {
     return kIOReturnUnsupported;
 }
-kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAddQueueInput &in) {
+kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAddQueueInput &in, bool) {
     gLastAddQueue = in;
     ++gAddQueueCalls;
     return kIOReturnSuccess;
 }
+ScopedGfxOffGuard::ScopedGfxOffGuard(const DeviceContext &dev, bool active)
+    : dev_(active ? &dev : nullptr), acquired_(false), status_(active ? gFakeGfxOffStatus : kIOReturnSuccess) {}
+ScopedGfxOffGuard::~ScopedGfxOffGuard() { (void)dev_; (void)acquired_; }
 #define MES_LOG(...) ((void)0)
+#define IODelay(us) ((void)(us), ++gDelayCalls)
 #include "mes_resources_actual.inc"
+#undef IODelay
 #undef MES_LOG
 }
 
@@ -89,18 +101,22 @@ static unsigned verify_mes_init_order() {
         std::printf("FAIL: mes_init_full not found\n");
         return 1;
     }
-    const size_t p_kiq_q = src.find("mes_queue_init(dev, mes, MESPipe::KIQ)", fn);
-    const size_t p_sch_q = src.find("mes_queue_init(dev, mes, MESPipe::Sched)", fn);
-    const size_t p_rsrc  = src.find("mes_set_hw_resources(", fn);
-    const size_t p_rsrc1 = src.find("mes_set_hw_resources_1(", fn);
-    const size_t p_agg   = src.find("mes_init_aggregated_doorbell(", fn);
-    const size_t p_query = src.find("mes_query_sched_status(", fn);
-    if (p_kiq_q == std::string::npos || p_sch_q == std::string::npos ||
+    const size_t p_kiq_q     = src.find("mes_queue_init(dev, mes, MESPipe::KIQ)", fn);
+    const size_t p_kiq_rsrc  = src.find("mes_set_hw_resources(dev, mes, gmc, kiqIn, MESPipe::KIQ)", fn);
+    const size_t p_kiq_rsrc1 = src.find("mes_set_hw_resources_1(dev, mes, gmc, MESPipe::KIQ)", fn);
+    const size_t p_sch_q     = src.find("mes_queue_init(dev, mes, MESPipe::Sched)", fn);
+    const size_t p_rsrc      = src.find("mes_set_hw_resources(dev, mes, gmc, in, MESPipe::Sched)", fn);
+    const size_t p_rsrc1     = src.find("mes_set_hw_resources_1(dev, mes, gmc, MESPipe::Sched)", fn);
+    const size_t p_agg       = src.find("mes_init_aggregated_doorbell(", fn);
+    const size_t p_query     = src.find("mes_query_sched_status(", fn);
+    if (p_kiq_q == std::string::npos || p_kiq_rsrc == std::string::npos ||
+        p_kiq_rsrc1 == std::string::npos || p_sch_q == std::string::npos ||
         p_rsrc == std::string::npos || p_rsrc1 == std::string::npos ||
         p_agg == std::string::npos || p_query == std::string::npos ||
-        !(p_kiq_q < p_sch_q && p_sch_q < p_rsrc && p_rsrc < p_rsrc1 && p_rsrc1 < p_agg && p_agg < p_query)) {
+        !(p_kiq_q < p_kiq_rsrc && p_kiq_rsrc < p_kiq_rsrc1 && p_kiq_rsrc1 < p_sch_q &&
+          p_sch_q < p_rsrc && p_rsrc < p_rsrc1 && p_rsrc1 < p_agg && p_agg < p_query)) {
         ++fail;
-        std::printf("FAIL: mes_init_full order must be KIQ init -> SCHED init -> set_hw_resources -> set_hw_resources_1 -> init_aggregated_doorbell -> query_sched_status\n");
+        std::printf("FAIL: mes_init_full order must be KIQ init -> KIQ resources -> SCHED init -> SCHED resources -> init_aggregated_doorbell -> query_sched_status\n");
     }
     if (src.find("ComputeMqdOff::header") == std::string::npos ||
         src.find("kMESQueueType_SCHQ") == std::string::npos) {
@@ -183,13 +199,174 @@ static unsigned verify_kcq_add_queue_mqd_mc() {
     return fail;
 }
 
+static unsigned verify_mes_enable_startup_hardening() {
+    using namespace amdgpu;
+    unsigned fail = 0;
+
+    if (MESRegs::CP_MES_INSTR_PNTR.offset != 0x2813u || MESRegs::CP_MES_INSTR_PNTR.baseIndex != 1u) {
+        ++fail;
+        std::printf("FAIL: CP_MES_INSTR_PNTR offset mismatch\n");
+    }
+    if (mes_instr_pntr_running(0u) || mes_instr_pntr_running(1u) ||
+        mes_instr_pntr_running(0xFFFFFFFFu) || !mes_instr_pntr_running(2u)) {
+        ++fail;
+        std::printf("FAIL: mes_instr_pntr_running boundary check failed\n");
+    }
+
+    std::array<uint32_t, 0x8000> regs {};
+    DeviceContext dev {};
+    dev.ip.setBase(IPBlock::GC, 0, 0x0100u);
+    dev.ip.setBase(IPBlock::GC, 1, 0x2000u);
+    dev.rmmio = regs.data();
+    dev.rmmioSize = regs.size() * sizeof(uint32_t);
+
+    const uint32_t cntlReg = 0x2000u + MESRegs::CP_MES_CNTL.offset;
+    const uint32_t pcReg   = 0x2000u + MESRegs::CP_MES_INSTR_PNTR.offset;
+
+    auto makeMes = []() {
+        MESContext m {};
+        m.pipe[0].inited = true;
+        m.pipe[0].uc_start_addr = 0x100000ull;
+        m.pipe[1].inited = true;
+        m.pipe[1].uc_start_addr = 0x200000ull;
+        return m;
+    };
+
+    // 1. Healthy startup: CP_MES_INSTR_PNTR > 1 succeeds on attempt 1 and enables both pipes.
+    gFakeGfxOffStatus = kIOReturnSuccess;
+    gDelayCalls = 0u;
+    regs.fill(0u);
+    regs[pcReg] = 0x42u;
+    MESContext mes = makeMes();
+    if (mes_enable(dev, mes, true) != kIOReturnSuccess || !mes.pipe[0].enabled || !mes.pipe[1].enabled ||
+        gDelayCalls != 1u) {
+        ++fail;
+        std::printf("FAIL: healthy mes_enable should succeed on first attempt\n");
+    }
+
+    // 2. Stalled PC (<= 1): retries bounded 3 attempts, then fails closed halted with pipes disabled.
+    gDelayCalls = 0u;
+    regs.fill(0u);
+    regs[pcReg] = 1u;
+    mes = makeMes();
+    if (mes_enable(dev, mes, true) != kIOReturnTimeout || mes.pipe[0].enabled || mes.pipe[1].enabled ||
+        (regs[cntlReg] & CP_MES_CNTL__MES_HALT_MASK) == 0u ||
+        (regs[cntlReg] & (CP_MES_CNTL__MES_PIPE0_ACTIVE_MASK | CP_MES_CNTL__MES_PIPE1_ACTIVE_MASK)) != 0u ||
+        gDelayCalls != kMES_EnableMaxAttempts * 21u) {
+        ++fail;
+        std::printf("FAIL: stalled mes_enable must retry 3 attempts and leave MES halted\n");
+    }
+
+    // 3. Dead MMIO (0xFFFFFFFF) must NOT pass > 1 check and must fail closed halted.
+    regs.fill(0u);
+    regs[pcReg] = 0xFFFFFFFFu;
+    mes = makeMes();
+    if (mes_enable(dev, mes, true) != kIOReturnTimeout || mes.pipe[0].enabled || mes.pipe[1].enabled) {
+        ++fail;
+        std::printf("FAIL: 0xFFFFFFFF CP_MES_INSTR_PNTR must fail closed\n");
+    }
+
+    // 4. Failed ScopedGfxOffGuard fails closed with zero MMIO writes.
+    gFakeGfxOffStatus = kIOReturnNotReady;
+    regs.fill(0u);
+    regs[pcReg] = 0x42u;
+    mes = makeMes();
+    if (mes_enable(dev, mes, true) != kIOReturnNotReady || regs[cntlReg] != 0u ||
+        mes.pipe[0].enabled || mes.pipe[1].enabled) {
+        ++fail;
+        std::printf("FAIL: mes_enable must fail closed when ScopedGfxOffGuard fails\n");
+    }
+    gFakeGfxOffStatus = kIOReturnSuccess;
+    return fail;
+}
+
+static unsigned verify_cp_doorbell_ranges_disjoint_page0() {
+    using namespace amdgpu;
+    unsigned fail = 0;
+
+    std::array<uint32_t, 0x4000> regs {};
+    uint8_t dummyBar2[4096] {};
+    CPContext cp {};
+    cp.doorbell_index = 0x116u;
+
+    auto runCase = [&](uint64_t bar2Size, bool legacy,
+                       uint32_t wantRbLo, uint32_t wantRbHi,
+                       uint32_t wantMecLo, uint32_t wantMecHi,
+                       uint32_t wantKernelDbs,
+                       const char *label) {
+        regs.fill(0u);
+        DeviceContext dev {};
+        dev.ip.setBase(IPBlock::GC, 0, 0x0100u);
+        dev.rmmio = regs.data();
+        dev.rmmioSize = regs.size() * sizeof(uint32_t);
+        dev.bar2 = dummyBar2;
+        dev.bar2Phys = 0x100000000ull;
+        dev.bar2Size = bar2Size;
+
+        DoorbellState db {};
+        db.index.legacy_map = legacy;
+        if (doorbell_init(dev, db) != kIOReturnSuccess) {
+            ++fail;
+            std::printf("FAIL %s: doorbell_init failed\n", label);
+            return;
+        }
+        // Kernel doorbells must remain strictly bounded inside BAR2 Page 0 (<= 1024 dwords).
+        if (db.num_kernel_doorbells != wantKernelDbs || db.num_kernel_doorbells > 1024u) {
+            ++fail;
+            std::printf("FAIL %s: num_kernel_doorbells=%u want=%u\n",
+                        label, db.num_kernel_doorbells, wantKernelDbs);
+        }
+        if (cp_set_doorbell_range(dev, cp, dev.doorbell.index.kiq, dev.doorbell.index.userqueue_end) != kIOReturnSuccess) {
+            ++fail;
+            std::printf("FAIL %s: cp_set_doorbell_range failed\n", label);
+            return;
+        }
+        const uint32_t rbLo  = regs[0x0100u + CPRegs::CP_RB_DOORBELL_RANGE_LOWER.offset];
+        const uint32_t rbHi  = regs[0x0100u + CPRegs::CP_RB_DOORBELL_RANGE_UPPER.offset];
+        const uint32_t mecLo = regs[0x0100u + CPRegs::CP_MEC_DOORBELL_RANGE_LOWER.offset];
+        const uint32_t mecHi = regs[0x0100u + CPRegs::CP_MEC_DOORBELL_RANGE_UPPER.offset];
+        if (rbLo != wantRbLo || rbHi != wantRbHi || mecLo != wantMecLo || mecHi != wantMecHi) {
+            ++fail;
+            std::printf("FAIL %s: rb=[%#x..%#x] want=[%#x..%#x], mec=[%#x..%#x] want=[%#x..%#x]\n",
+                        label, rbLo, rbHi, wantRbLo, wantRbHi, mecLo, mecHi, wantMecLo, wantMecHi);
+        }
+        if (!legacy) {
+            if (rbLo <= mecHi || rbHi >= ((dev.doorbell.index.sdma_engine[0] * 2u) << 2)) {
+                ++fail;
+                std::printf("FAIL %s: CP ranges overlap MEC or SDMA\n", label);
+            }
+            for (uint32_t k = 0; k < 5u; ++k) {
+                const uint32_t aggByte = dev.doorbell.index.mes_aggregated[k] << 2;
+                if (aggByte < 0xD00u || aggByte >= 0x1000u ||
+                    (aggByte >= rbLo && aggByte <= rbHi) ||
+                    (aggByte >= mecLo && aggByte <= mecHi)) {
+                    ++fail;
+                    std::printf("FAIL %s: mes_aggregated[%u]=%#x overlaps CP or leaves Page 0\n",
+                                label, k, aggByte);
+                }
+            }
+        }
+    };
+
+    // Across every BAR2 size (4 KiB..1 GiB), CP_MEC and CP_RB stay strictly disjoint on Page 0
+    // matching Linux gfx_v12_0.c, while MES aggregated doorbells sit at 0xD00..0xD20 outside CP.
+    runCase(2ull << 20, false, 0x458u, 0x7F8u, 0x000u, 0x450u, 0x34Au, "2MiB soc24");
+    runCase(2ull << 20, true, cp.doorbell_index << 2, 0x7F8u, 0x000u, 0x450u, (0x190u << 1) + 1u, "2MiB legacy");
+    runCase(16ull * 1024ull, false, 0x458u, 0x7F8u, 0x000u, 0x450u, 0x34Au, "16KiB soc24");
+    runCase(4096ull, false, 0x458u, 0x7F8u, 0x000u, 0x450u, 0x34Au, "4KiB page0-only");
+    runCase(1ull << 30, false, 0x458u, 0x7F8u, 0x000u, 0x450u, 0x34Au, "1GiB soc24");
+    return fail;
+}
+
 int main() {
     const auto resources = amdgpu::queue_resources();
-    unsigned failures = verify_wire_layouts() + verify_mes_init_order() + verify_kcq_add_queue_mqd_mc();
+    unsigned failures = verify_wire_layouts() + verify_mes_init_order() +
+                        verify_kcq_add_queue_mqd_mc() + verify_mes_enable_startup_hardening() +
+                        verify_cp_doorbell_ranges_disjoint_page0();
     // GC 12.0.0 and 12.0.1: two MEC pipes, four queues per pipe.
-    // Reserve queues 0/1 for kernel queues, including our pipe0/queue0.
+    // Reserve queue 0 per pipe (pipe 0 queue 0 hosts KCQ), matching Linux amdgpu_mes_get_hqd_mask(2, 4, 1).
     for (unsigned pipe = 0; pipe < 8; ++pipe) {
-        const unsigned expected = pipe < 2 ? 0xcu : 0u;
+        const unsigned expected = pipe < 2 ? 0xeu : 0u;
         if (resources.compute_hqd_mask[pipe] != expected) {
             ++failures;
             std::printf("FAIL pipe%u mask=%#x expected=%#x\n", pipe,
@@ -199,6 +376,21 @@ int main() {
     if (resources.gfx_hqd_mask[0] != 0xfe || resources.gfx_hqd_mask[1] != 0 ||
         resources.vmid_mask_gfxhub != 0xfe || resources.vmid_mask_mmhub != 0xfe)
         ++failures;
+
+    // Symmetric disjoint VMID split: GFXHUB app pool (9..15), WS (8), MES (1..7), Kernel (0).
+    const uint32_t gfxPoolMask = rdna4vmid::usable_mask(rdna4vmid::kGfxhubReserved);
+    const uint32_t mmPoolMask  = rdna4vmid::usable_mask(rdna4vmid::kMmhubReserved);
+    const uint32_t wsBit       = 1u << rdna4native::kNativeVmid;
+    if (gfxPoolMask != 0xFE00u ||
+        (gfxPoolMask & resources.vmid_mask_gfxhub) != 0u ||
+        (gfxPoolMask & wsBit) != 0u ||
+        (resources.vmid_mask_gfxhub & wsBit) != 0u ||
+        (mmPoolMask & resources.vmid_mask_mmhub) != 0u) {
+        ++failures;
+        std::printf("FAIL: VMID split overlap (gfxPool=%#x mesGfx=%#x ws=%#x mmPool=%#x mesMm=%#x)\n",
+                    gfxPoolMask, resources.vmid_mask_gfxhub, wsBit, mmPoolMask, resources.vmid_mask_mmhub);
+    }
+
     std::printf("MES resources & wire layouts: %u failed; production mask, no hardware access\n", failures);
     return failures ? 1 : 0;
 }

@@ -17,7 +17,7 @@
 #define RDNA4_LOGSTATE_POOL_SIZE_LIMIT    (16u * 1024u * 1024u)
 #define RDNA4_LOGSTATE_OSLOG_CACHE_LIMIT  32u
 
-static NSError *rdna4_logstate_make_error(uint32_t code, NSString *message) {
+static NSError * _Nonnull rdna4_logstate_make_error(uint32_t code, NSString * _Nullable message) {
     NSString *domain = @"MTLLogStateErrorDomain";
 #if __has_include(<Metal/MTLLogState.h>)
     if (@available(macOS 15.0, *)) {
@@ -70,22 +70,22 @@ static os_log_type_t rdna4_logstate_to_os_log_type(uint32_t level) {
 @end
 
 typedef struct {
-    __unsafe_unretained RDNA4LogState *state;
-    __unsafe_unretained NSArray *handlers;
+    __unsafe_unretained RDNA4LogState * _Nullable state;
+    __unsafe_unretained NSArray * _Nullable handlers;
 } RDNA4LogEmitCtx;
 
 typedef void (^RDNA4LogHandlerBlock)(NSString * _Nullable, NSString * _Nullable, NSInteger, NSString * _Nonnull);
 
 @interface RDNA4LogState ()
-- (os_log_t)rdna4OSLogForSubsystem:(const char *)sub category:(const char *)cat;
+- (nonnull os_log_t)rdna4OSLogForSubsystem:(nullable const char *)sub category:(nullable const char *)cat;
 @end
 
 static void rdna4_logstate_emit_callback(
-    const char *subsystem,
-    const char *category,
+    const char * _Nullable subsystem,
+    const char * _Nullable category,
     uint32_t level,
-    const char *message,
-    void *ctx)
+    const char * _Nullable message,
+    void * _Nullable ctx)
 {
     const RDNA4LogEmitCtx *ec = (const RDNA4LogEmitCtx *)ctx;
     if (!ec || !message) return;
@@ -158,7 +158,7 @@ static void rdna4_logstate_emit_callback(
     NSError *bufErr = nil;
     RDNA4Buffer *ring = [[RDNA4Buffer alloc] initWithDevice:device
                                                      length:(NSUInteger)plan.alloc_bytes
-                                                    options:MTLResourceStorageModeShared
+                                                    options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                                                       error:&bufErr];
     if (!ring || ![ring contents] || ![ring gpuAddress]) {
         if (error) *error = rdna4_logstate_make_error(RDNA4_LOGSTATE_ERR_INVALID_SIZE,
@@ -221,7 +221,7 @@ static void rdna4_logstate_emit_callback(
 }
 #endif
 
-- (os_log_t)rdna4OSLogForSubsystem:(const char *)sub category:(const char *)cat {
+- (nonnull os_log_t)rdna4OSLogForSubsystem:(nullable const char *)sub category:(nullable const char *)cat {
     if (!sub && !cat) return OS_LOG_DEFAULT;
     const char *s = sub ? sub : "org.garnet.metal";
     const char *c = cat ? cat : "shader";
@@ -270,7 +270,7 @@ static void rdna4_logstate_emit_callback(
     if (needAlloc) {
         RDNA4Buffer *extra = [[RDNA4Buffer alloc] initWithDevice:_dev
                                                           length:(NSUInteger)_allocBytes
-                                                         options:MTLResourceStorageModeShared
+                                                         options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                                                            error:NULL];
         if (extra && [extra contents] && [extra gpuAddress] &&
             rdna4_logstate_ring_init([extra contents], (size_t)_allocBytes, _capacity, _minLevel, 0u)) {

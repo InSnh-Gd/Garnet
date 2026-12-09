@@ -16,6 +16,7 @@
 static void test_desc_buffer_alloc_write_and_bind(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    /* Default-ON for non-WS without setting GARNET_DESC_BUFFER=1. */
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -100,6 +101,7 @@ static void test_desc_buffer_alloc_write_and_bind(void) {
 static void test_ring_wraparound_protection_and_stress(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -219,6 +221,7 @@ static void test_automatic_legacy_fallbacks(void) {
     {
         mock_vk_state_t mv;
         mock_vk_init(&mv);
+        mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
         gm_vk_dispatch_t vk;
         gm_platform_ops_t plat;
         mock_vk_fill_dispatch(&vk);
@@ -238,10 +241,319 @@ static void test_automatic_legacy_fallbacks(void) {
     }
 }
 
+static void test_smp_ring_classification_combined_and_addr32_hi(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_desc_buf_mgr_t mgr;
+    assert(gm_db_mgr_init(&mgr, &dev, 8192u, 2048u) == VK_SUCCESS);
+    assert(mgr.smp_ring_allows_resources);
+
+    /* Classify resource-only, sampler-only, combined, and unsupported sets. */
+    const uint32_t res_types[2] = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE };
+    const uint32_t smp_types[1] = { VK_DESCRIPTOR_TYPE_SAMPLER };
+    const uint32_t mix_types[3] = {
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        VK_DESCRIPTOR_TYPE_SAMPLER,
+    };
+    const uint32_t cis_types[1] = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER };
+    const uint32_t as_types[2]  = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR };
+    const uint32_t txl_types[2] = { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER };
+
+    assert(gm_db_classify_set_types(&mgr, res_types, 2u, false) == GM_DB_SET_RESOURCE_ONLY);
+    assert(gm_db_classify_set_types(&mgr, smp_types, 1u, false) == GM_DB_SET_SAMPLER_ONLY);
+    assert(gm_db_classify_set_types(&mgr, mix_types, 3u, false) == GM_DB_SET_COMBINED);
+    assert(gm_db_classify_set_types(&mgr, cis_types, 1u, false) == GM_DB_SET_COMBINED);
+    assert(gm_db_classify_set_types(&mgr, res_types, 2u, true)  == GM_DB_SET_NONE);
+    assert(gm_db_classify_set_types(&mgr, as_types,  2u, false) == GM_DB_SET_NONE);
+    assert(gm_db_classify_set_types(&mgr, txl_types, 2u, false) == GM_DB_SET_RESOURCE_ONLY);
+
+    /* Uniform and storage texel buffers emit descriptors directly via vkGetDescriptorEXT. */
+    gm_db_slice_t txl_slice;
+    assert(gm_db_alloc_resource_slice(&mgr, 64u, &txl_slice));
+    assert(gm_db_write_buffer_desc(&mgr, &txl_slice, 0u, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                                   UINT64_C(0x100040000), 256u, VK_FORMAT_R32G32B32A32_SFLOAT));
+    assert(gm_db_write_buffer_desc(&mgr, &txl_slice, 16u, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                                   UINT64_C(0x100050000), 512u, VK_FORMAT_R32G32B32A32_SFLOAT));
+    assert(txl_slice.cpu_ptr[0] == (uint8_t)VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+    assert(txl_slice.cpu_ptr[16] == (uint8_t)VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+
+    /* Combined slice in smp_ring (index 1) supports buffers, images, samplers, and combined image-samplers. */
+    gm_db_slice_t cslice;
+    assert(gm_db_alloc_combined_slice(&mgr, 192u, &cslice));
+    assert(cslice.is_sampler && cslice.allows_resources);
+    assert(cslice.gpu_va == mgr.smp_ring.gpu_va);
+
+    assert(gm_db_write_buffer_desc(&mgr, &cslice, 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                   UINT64_C(0x100020000), 1024u, VK_FORMAT_UNDEFINED));
+    assert(gm_db_write_image_desc(&mgr, &cslice, 32u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                  (VkImageView)(uintptr_t)0x5555u,
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_NULL_HANDLE));
+    assert(gm_db_write_sampler_desc(&mgr, &cslice, 64u, (VkSampler)(uintptr_t)0x6666u));
+    assert(gm_db_write_image_desc(&mgr, &cslice, 96u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                  (VkImageView)(uintptr_t)0x5555u,
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  (VkSampler)(uintptr_t)0x6666u));
+    assert(cslice.cpu_ptr[96] == (uint8_t)VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+
+    /* Bind rings must advertise RESOURCE + SAMPLER usage on index 1 when combined sets are allowed. */
+    VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0xC410u;
+    assert(gm_db_cmd_bind_rings(&mgr, cmd));
+    assert((mv.last_desc_buf_usages[0] & VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT) != 0u);
+    assert((mv.last_desc_buf_usages[1] & VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT) != 0u);
+    assert((mv.last_desc_buf_usages[1] & VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT) != 0u);
+
+    /* PM4 address32_hi guard: match succeeds, mismatch and 4 GiB boundary crossing fail closed. */
+    const uint32_t hi = (uint32_t)(cslice.gpu_va >> 32);
+    assert(gm_db_slice_va_matches_hi(&cslice, hi));
+    assert(!gm_db_slice_va_matches_hi(&cslice, hi ^ 1u));
+    gm_db_slice_t wrap = cslice;
+    wrap.gpu_va = ((uint64_t)hi << 32) | 0xFFFFFFC0ull;
+    wrap.size = 128u;
+    assert(!gm_db_slice_va_matches_hi(&wrap, hi));
+
+    /* End-frame coalescing beyond GM_DB_MAX_FRAMES_IN_FLIGHT must not leak frame_bytes_accum. */
+    for (uint32_t f = 1u; f <= GM_DB_MAX_FRAMES_IN_FLIGHT + 4u; ++f) {
+        gm_db_slice_t extra;
+        assert(gm_db_alloc_resource_slice(&mgr, 64u, &extra));
+        assert(gm_db_end_frame(&mgr, 100ull + f));
+    }
+    gm_db_reclaim(&mgr, 200ull);
+    assert(mgr.res_ring.in_use == 0u && mgr.res_ring.mark_count == 0u && mgr.res_ring.frame_bytes_accum == 0u);
+
+    gm_db_mgr_destroy(&mgr);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static void test_multicb_concurrent_recording_pin_safety(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* WindowServer MUST stay disabled even if GARNET_DESC_BUFFER=1 is set. */
+    {
+        mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
+        gm_vk_device_t ws;
+        assert(gm_vk_device_open(&ws, &vk, &plat, true) == VK_SUCCESS);
+        assert(!gm_db_is_enabled(&ws));
+        gm_desc_buf_mgr_t wmgr;
+        assert(gm_db_mgr_init(&wmgr, &ws, 512u, 256u) == VK_SUCCESS);
+        assert(wmgr.mode == GM_DB_MODE_LEGACY_FALLBACK);
+        assert(gm_db_begin_recording(&wmgr) == 0ull);
+        gm_db_mgr_destroy(&wmgr);
+        gm_vk_device_close(&ws);
+        assert(mock_vk_assert_no_leaks(&mv));
+    }
+
+    mock_vk_destroy(&mv);
+    mock_vk_init(&mv);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(gm_db_is_enabled(&dev));
+
+    gm_desc_buf_mgr_t mgr;
+    assert(gm_db_mgr_init(&mgr, &dev, 512u, 256u) == VK_SUCCESS);
+
+    /* 1. Out-of-order commit & early reclaim hazard:
+     * CB1 begins & allocates [0..256), stays unsubmitted while CB2 allocates [256..512),
+     * commits serial=1, and retires on GPU. Ring MUST NOT reclaim CB1's [0..256)! */
+    uint64_t cb1 = gm_db_begin_recording(&mgr);
+    assert(cb1 != 0ull);
+    gm_db_slice_t s_cb1;
+    assert(gm_db_alloc_resource_slice(&mgr, 256u, &s_cb1));
+    assert(s_cb1.offset == 0u && s_cb1.size == 256u);
+    memset(s_cb1.cpu_ptr, 0xA1, 256u);
+
+    uint64_t cb2 = gm_db_begin_recording(&mgr);
+    assert(cb2 != 0ull && cb2 != cb1);
+    gm_db_slice_t s_cb2;
+    assert(gm_db_alloc_resource_slice(&mgr, 256u, &s_cb2));
+    assert(s_cb2.offset == 256u && s_cb2.size == 256u);
+    assert(gm_db_commit_recording(&mgr, cb2, 1ull));
+
+    /* CB2 retires on GPU while CB1 is still recording: reclaim MUST stall at CB1's pin! */
+    gm_db_reclaim(&mgr, 1ull);
+    assert(mgr.res_ring.in_use == 512u);
+    assert(mgr.res_ring.recorder_pin_stalls >= 1u);
+
+    /* CB3 attempting to allocate on the full ring MUST fail closed to legacy fallback
+     * rather than overwriting CB1's unsubmitted descriptor bytes! */
+    gm_db_slice_t s_cb3;
+    assert(!gm_db_alloc_resource_slice(&mgr, 64u, &s_cb3));
+    assert(gm_db_select_draw_path(&mgr, false) == GM_DB_MODE_LEGACY_FALLBACK);
+    for (size_t i = 0u; i < 256u; ++i) assert(s_cb1.cpu_ptr[i] == 0xA1u);
+
+    /* Now CB1 commits with serial=2: serial=1 reclaim STILL must NOT free CB1's slice! */
+    assert(gm_db_commit_recording(&mgr, cb1, 2ull));
+    gm_db_reclaim(&mgr, 1ull);
+    assert(mgr.res_ring.in_use == 512u);
+    assert(!gm_db_alloc_resource_slice(&mgr, 64u, &s_cb3));
+
+    /* Once GPU retires serial=2, all 512B reclaim cleanly and CB3 succeeds! */
+    gm_db_reclaim(&mgr, 2ull);
+    assert(mgr.res_ring.in_use == 0u);
+    assert(mgr.res_ring.head == mgr.res_ring.tail);
+    assert(gm_db_alloc_resource_slice(&mgr, 64u, &s_cb3));
+    assert(gm_db_end_frame(&mgr, 3ull));
+    gm_db_reclaim(&mgr, 3ull);
+    assert(mgr.res_ring.in_use == 0u);
+
+    /* 2. Aborted recorder with concurrent in-flight CB must not leak or prematurely free. */
+    uint64_t ab1 = gm_db_begin_recording(&mgr);
+    gm_db_slice_t a1, a2, a3;
+    assert(gm_db_alloc_resource_slice(&mgr, 128u, &a1));
+    uint64_t ab2 = gm_db_begin_recording(&mgr);
+    assert(gm_db_alloc_resource_slice(&mgr, 128u, &a2));
+    assert(gm_db_commit_recording(&mgr, ab2, 10ull));
+    assert(gm_db_alloc_resource_slice(&mgr, 128u, &a3));
+    gm_db_abort_recording(&mgr, ab1);
+    assert(mgr.res_ring.in_use == 384u);
+    gm_db_reclaim(&mgr, 10ull);
+    assert(mgr.res_ring.in_use == 0u && mgr.res_ring.mark_count == 0u);
+
+    /* Immediate reclaim on abort when no GPU marks are in flight. */
+    uint64_t solo = gm_db_begin_recording(&mgr);
+    assert(gm_db_alloc_resource_slice(&mgr, 128u, &a1));
+    assert(mgr.res_ring.in_use == 128u);
+    gm_db_abort_recording(&mgr, solo);
+    assert(mgr.res_ring.in_use == 0u);
+
+    /* 3. Overflow > GM_DB_MAX_ACTIVE_RECORDERS (70 concurrent CBs) preserves pin safety & full reclaim. */
+    uint64_t toks[GM_DB_MAX_ACTIVE_RECORDERS + 6u];
+    const uint32_t ntoks = GM_DB_MAX_ACTIVE_RECORDERS + 6u;
+    for (uint32_t i = 0u; i < ntoks; ++i) {
+        toks[i] = gm_db_begin_recording(&mgr);
+        assert(toks[i] != 0ull);
+    }
+    assert(mgr.active_recorder_count == GM_DB_MAX_ACTIVE_RECORDERS);
+    assert(mgr.overflow_recorder_count == 6u);
+    assert(gm_db_alloc_resource_slice(&mgr, 192u, &a1));
+    assert(gm_db_commit_recording(&mgr, toks[0], 20ull));
+    gm_db_reclaim(&mgr, 20ull);
+    assert(mgr.res_ring.in_use == 192u); /* Still pinned by remaining recorders including overflow */
+    for (uint32_t i = 1u; i < ntoks; ++i) {
+        gm_db_abort_recording(&mgr, toks[i]);
+    }
+    assert(mgr.active_recorder_count == 0u && mgr.overflow_recorder_count == 0u);
+    assert(mgr.res_ring.in_use == 0u);
+    assert(mgr.res_ring.head == (mgr.res_ring.tail + mgr.res_ring.in_use) % mgr.res_ring.capacity);
+
+    gm_db_mgr_destroy(&mgr);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static void test_pipelined_multiframe_metal4_commit_reclaim(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    /* Small 1024B ring: triple-buffered pipelined Metal 4 frames (each allocating 256B)
+     * MUST commit serials on publish and reclaim on GPU retirement without exhausting ring
+     * even though Frame N+1 and N+2 begin recording before Frame N retires! */
+    gm_desc_buf_mgr_t mgr;
+    assert(gm_db_mgr_init(&mgr, &dev, 1024u, 512u) == VK_SUCCESS);
+    assert(mgr.mode == GM_DB_MODE_DESCRIPTOR_BUFFER);
+
+    uint64_t pending_ser[3] = { 0ull, 0ull, 0ull };
+    uint32_t inflight = 0u;
+    uint64_t next_ser = 1ull;
+
+    for (uint32_t frame = 0u; frame < 48u; ++frame) {
+        /* If 2 frames already in-flight, retire oldest only AFTER Frame N begins recording
+         * (simulates double/triple-buffered Metal 4 where another recorder is ALWAYS active). */
+        uint64_t tok = gm_db_begin_recording(&mgr);
+        assert(tok != 0ull);
+
+        if (inflight == 2u) {
+            gm_db_reclaim(&mgr, pending_ser[0]);
+            pending_ser[0] = pending_ser[1];
+            inflight = 1u;
+        }
+
+        gm_db_slice_t sl;
+        assert(gm_db_alloc_resource_slice(&mgr, 256u, &sl));
+        memset(sl.cpu_ptr, (int)(frame & 0xFFu), 256u);
+
+        uint64_t ser = next_ser++;
+        assert(gm_db_commit_recording(&mgr, tok, ser));
+        pending_ser[inflight++] = ser;
+    }
+
+    for (uint32_t i = 0u; i < inflight; ++i) {
+        gm_db_reclaim(&mgr, pending_ser[i]);
+    }
+    assert(mgr.active_recorder_count == 0u);
+    assert(mgr.res_ring.in_use == 0u);
+    assert(mgr.res_ring.mark_count == 0u);
+    assert(mgr.res_ring.total_allocated == 48ull * 256ull);
+    assert(mgr.res_ring.total_reclaimed == 48ull * 256ull);
+
+    gm_db_mgr_destroy(&mgr);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static void test_default_smp_ring_sizing_and_clamp(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_desc_buf_mgr_t mgr;
+    assert(gm_db_mgr_init(&mgr, &dev, 0u, 0u) == VK_SUCCESS);
+    assert(GM_DB_DEFAULT_SMP_RING_BYTES >= (4u * 1024u * 1024u));
+    const VkDeviceSize want_smp =
+        (dev.desc_buf_props.maxSamplerDescriptorBufferRange > 0u &&
+         dev.desc_buf_props.maxSamplerDescriptorBufferRange < GM_DB_DEFAULT_SMP_RING_BYTES)
+            ? dev.desc_buf_props.maxSamplerDescriptorBufferRange
+            : GM_DB_DEFAULT_SMP_RING_BYTES;
+    assert(mgr.smp_ring.capacity <= want_smp && mgr.smp_ring.capacity > 0u);
+    assert(mgr.res_ring.capacity == GM_DB_DEFAULT_RES_RING_BYTES);
+
+    gm_db_mgr_destroy(&mgr);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_desc_buffer_alloc_write_and_bind();
     test_ring_wraparound_protection_and_stress();
     test_automatic_legacy_fallbacks();
+    test_smp_ring_classification_combined_and_addr32_hi();
+    test_multicb_concurrent_recording_pin_safety();
+    test_pipelined_multiframe_metal4_commit_reclaim();
+    test_default_smp_ring_sizing_and_clamp();
     puts("PASS test-core-desc-buffer");
     return 0;
 }

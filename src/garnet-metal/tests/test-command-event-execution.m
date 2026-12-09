@@ -5,6 +5,10 @@
 #include <stdatomic.h>
 #include <unistd.h>
 
+@interface NSObject (CompletionQueueFixture)
+- (void)setCompletionQueue:(dispatch_queue_t)queue;
+@end
+
 enum { bytes = 1280, guard = 256, payload = 768 };
 
 @interface EventCompletion : NSObject {
@@ -62,6 +66,139 @@ static void copy(id<MTLCommandBuffer> command, id<MTLBuffer> src, id<MTLBuffer> 
     [encoder endEncoding];
 }
 
+static BOOL surfacePattern(IOSurfaceRef surface, uint8_t value) {
+    require(IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess, "surface read lock");
+    const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+    BOOL matches = base != NULL;
+    for (NSUInteger i = 0; i < 2048 && matches; ++i) matches = base[i] == value;
+    require(IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess, "surface read unlock");
+    return matches;
+}
+
+static void queuedSurfacePublication(id<MTLDevice> device) {
+    NSDictionary *properties = @{ (id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @8,
+        (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @256,
+        (id)kIOSurfaceAllocSize: @4096, (id)kIOSurfacePixelFormat: @0x42475241 };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    require(surface != NULL, "queued publication surface");
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:64 height:8 mipmapped:NO];
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    require(texture && [(id)queue respondsToSelector:@selector(setCompletionQueue:)], "queued publication resources");
+    dispatch_queue_t retirement = dispatch_queue_create("garnet.test.retirement", DISPATCH_QUEUE_SERIAL);
+    static char queueKey;
+    dispatch_queue_set_specific(retirement, &queueKey, &queueKey, NULL);
+    [(id)queue setCompletionQueue:retirement];
+
+    id<MTLCommandBuffer> first = [queue commandBuffer], second = [queue commandBuffer];
+    require(first && second, "queued publication command resources");
+    __block unsigned visible = 0u;
+    NSArray *commands = @[ first, second ];
+    const uint8_t frames[] = {0x39, 0x9d};
+    for (NSUInteger i = 0; i < 2; ++i) {
+        id<MTLCommandBuffer> command = commands[i];
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = texture;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        const uint8_t pixel = frames[i];
+        const double v = pixel / 255.0;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(v, v, v, v);
+        id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
+        require(encoder != nil, "queued publication clear encoder");
+        [encoder endEncoding];
+        [command addScheduledHandler:^(id<MTLCommandBuffer> cb) {
+            [cb waitUntilScheduled];
+            if (surfacePattern(surface, pixel)) visible |= 1u << i;
+        }];
+    }
+    dispatch_semaphore_t finishSecond = dispatch_semaphore_create(0);
+    [second addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+        (void)cb;
+        require(dispatch_get_specific(&queueKey) == &queueKey, "completion handler queue");
+        require(!dispatch_semaphore_wait(finishSecond, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)),
+                "scheduled wait must return before completed handlers finish");
+    }];
+    EventCompletion *firstDone = observe(first), *secondDone = observe(second);
+    id<MTLCommandBuffer> marker = [[device newCommandQueue] commandBuffer];
+    id<MTLBuffer> sentinel = [device newBufferWithLength:guard + payload options:MTLResourceStorageModeShared];
+    require(marker && sentinel.contents, "queued publication marker resources");
+    fill(marker, sentinel, 0x21);
+    // The marker retires on a different Metal queue after both graphics submissions execute.
+    dispatch_suspend(retirement);
+    [first commit];
+    [second commit];
+    [marker commit];
+    [marker waitUntilCompleted];
+    dispatch_semaphore_t handedOff = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [second waitUntilScheduled];
+        dispatch_semaphore_signal(handedOff);
+    });
+    require(!dispatch_semaphore_wait(handedOff, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)),
+            "IOSurface handoff blocked on client completion queue");
+    require((visible & 2u) != 0u && surfacePattern(surface, 0x9d), "second handoff did not see its own frame");
+    dispatch_resume(retirement);
+    dispatch_semaphore_signal(finishSecond);
+    require(marker.status == MTLCommandBufferStatusCompleted && pattern(sentinel, guard, payload, 0x21),
+            "GPU executed the queued frames before CPU retirement");
+    await(firstDone);
+    await(secondDone);
+    require((visible & 1u) != 0u, "first scheduled handler did not see its own frame");
+    CFRelease(surface);
+    puts("EVENT_EXECUTION_CASE_PASS iosurface_queued_publication");
+}
+
+static void surfacePublication(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    NSDictionary *properties = @{ (id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @8,
+        (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @256,
+        (id)kIOSurfaceAllocSize: @4096, (id)kIOSurfacePixelFormat: @0x42475241 };
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    require(surface != NULL, "publication surface creation");
+    require(IOSurfaceLock(surface, 0, NULL) == kIOReturnSuccess, "publication surface initialization lock");
+    memset(IOSurfaceGetBaseAddress(surface), 0x71, 2048);
+    IOSurfaceUnlock(surface, 0, NULL);
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        width:64 height:8 mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+    id<MTLTexture> view = [texture newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+    id<MTLBuffer> source = [device newBufferWithLength:2048 options:MTLResourceStorageModeShared];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    require(view && source.contents && event, "publication resources");
+    memset(source.contents, 0x53, 2048);
+
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    [command encodeSignalEvent:event value:1];
+    [command encodeWaitForEvent:event value:2];
+    id<MTLBlitCommandEncoder> encoder = [command blitCommandEncoder];
+    require(encoder != nil, "publication blit encoder");
+    [encoder copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:2048
+                 sourceSize:MTLSizeMake(64, 8, 1) toTexture:view destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [encoder endEncoding];
+    dispatch_semaphore_t observed = dispatch_semaphore_create(0);
+    MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] init];
+    __block BOOL untouched = NO;
+    [event notifyListener:listener atValue:1 block:^(id<MTLSharedEvent> shared, uint64_t value) {
+        (void)value;
+        untouched = surfacePattern(surface, 0x71);
+        shared.signaledValue = 2;
+        dispatch_semaphore_signal(observed);
+    }];
+    EventCompletion *done = observe(command);
+    [command commit];
+    require(!dispatch_semaphore_wait(observed, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), "publication event notification");
+    await(done);
+    require(untouched, "early signal published a surface written only in a later segment");
+    require(surfacePattern(surface, 0x53), "later view write was not published at completion");
+    CFRelease(surface);
+    puts("EVENT_EXECUTION_CASE_PASS iosurface_publication_at_segment_boundary");
+}
+
 static void surfaceHandshake(id<MTLDevice> device, id<MTLCommandQueue> queue, BOOL readAgain) {
     NSDictionary *properties = @{ (id)kIOSurfaceWidth: @64, (id)kIOSurfaceHeight: @8,
         (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @256,
@@ -73,12 +210,30 @@ static void surfaceHandshake(id<MTLDevice> device, id<MTLCommandQueue> queue, BO
     descriptor.storageMode = MTLStorageModeShared;
     descriptor.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     id<MTLTexture> texture = [device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
+    id<MTLTexture> consumer = [device newTextureWithDescriptor:descriptor iosurface:surface plane:0];
     id<MTLBuffer> src = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
     id<MTLBuffer> dst = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
-    require(texture && src.contents && dst.contents, "IOSurface handshake resources");
+    require(texture && consumer && src.contents && dst.contents, "IOSurface handshake resources");
     memset(src.contents, 0x24, 4096); memset(dst.contents, 0x5e, 4096);
     id<MTLSharedEvent> event = [device newSharedEvent];
     require(event != nil, "IOSurface shared event");
+    id<MTLBuffer> aliasBytes = nil;
+    EventCompletion *aliasDone = nil;
+    if (readAgain) {
+        aliasBytes = [device newBufferWithLength:2048 options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> other = [[device newCommandQueue] commandBuffer];
+        [other encodeWaitForEvent:event value:2];
+        /* First use on the consumer queue is beyond a second segment boundary. */
+        [other encodeSignalEvent:[device newEvent] value:1];
+        id<MTLBlitCommandEncoder> blit = [other blitCommandEncoder];
+        require(aliasBytes.contents && blit, "cross-queue IOSurface consumer");
+        [blit copyFromTexture:consumer sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+            sourceSize:MTLSizeMake(64, 8, 1) toBuffer:aliasBytes destinationOffset:0
+            destinationBytesPerRow:256 destinationBytesPerImage:2048];
+        [blit endEncoding];
+        aliasDone = observe(other);
+        [other commit];
+    }
     MTLSharedEventListener *listener = [[MTLSharedEventListener alloc]
         initWithDispatchQueue:dispatch_queue_create("rdna4.event.surface", DISPATCH_QUEUE_SERIAL)];
     __block BOOL sawGPU = NO;
@@ -113,6 +268,10 @@ static void surfaceHandshake(id<MTLDevice> device, id<MTLCommandQueue> queue, BO
     [command commit]; await(done);
     require(sawGPU, "IOSurface CPU notification sees writes at the signal position");
     if (readAgain) require(pattern(dst, 256, 2048, 0x82), "later segment uploads CPU changes to the same IOSurface");
+    if (aliasDone) {
+        await(aliasDone);
+        require(pattern(aliasBytes, 0, 2048, 0x82), "consumer-first IOSurface alias sees the new frame");
+    }
     require(IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess, "final IOSurface CPU lock");
     const uint8_t *base = IOSurfaceGetBaseAddress(surface);
     BOOL preserved = base != NULL;
@@ -130,6 +289,7 @@ static void run(id<MTLDevice> device) {
     id<MTLBuffer> dst = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     id<MTLBuffer> tail = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     require(q1 && q2 && src.contents && dst.contents && tail.contents, "shared resources");
+    surfacePublication(device, q1);
     memset(src.contents, 0xa5, bytes); memset(dst.contents, 0x5a, bytes); memset(tail.contents, 0x6b, bytes);
 
     id<MTLSharedEvent> shared = [device newSharedEvent];
@@ -174,6 +334,9 @@ static void run(id<MTLDevice> device) {
     [consumer encodeWaitForEvent:ready value:1]; copy(consumer, src, dst);
     EventCompletion *consumerDone = observe(consumer);
     [consumer commit];
+    require(consumer.status >= MTLCommandBufferStatusCommitted &&
+            consumer.status < MTLCommandBufferStatusError,
+            "commit is visible while the consumer is waiting for its producer");
     id<MTLCommandBuffer> producer = [q1 commandBuffer];
     fill(producer, src, 0xc3);
     [producer encodeSignalEvent:ready value:1];
@@ -201,7 +364,8 @@ static void run(id<MTLDevice> device) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        if (argc != 2) return 2;
+        if (argc != 2 && (argc != 3 || (strcmp(argv[2], "--iosurface-publication") &&
+                                        strcmp(argv[2], "--iosurface-queued-publication")))) return 2;
         setvbuf(stdout, NULL, _IONBF, 0);
         id<MTLDevice> device;
         if (!strcmp(argv[1], "--reference")) device = MTLCreateSystemDefaultDevice();
@@ -213,7 +377,14 @@ int main(int argc, const char *argv[]) {
             device = [[objc_getClass("GarnetDevice") alloc] init];
         }
         require(device != nil, "device creation");
-        run(device);
+        if (argc == 3 && !strcmp(argv[2], "--iosurface-queued-publication")) {
+            queuedSurfacePublication(device);
+        } else if (argc == 3) {
+            surfacePublication(device, [device newCommandQueue]);
+        } else {
+            run(device);
+            if (strcmp(argv[1], "--reference")) queuedSurfacePublication(device);
+        }
         _exit(0);
     }
 }

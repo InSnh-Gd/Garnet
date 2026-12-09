@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// MES 12.1 User-Mode Queue (UMQ) manager with per-session exclusive 4 KiB
-// BAR2 doorbell pages (pageIdx >= 1). BAR2 Page 0 is strictly never mapped.
+// MES 12.1 User-Mode Queue (UMQ) manager: multi-queue per session (up to 2
+// queues sharing one exclusive BAR2 Page >= 1 and one process_context_addr),
+// VMID-0 GART wptr/rptr mappings, and zero-MMIO sysmem busy inspection.
 
 #include "mes_umq.hpp"
 #include "amdgpu_log.h"
 
 #ifdef KERNEL
+#include "amdgpu_smu.h"
 #include <IOKit/IOLib.h>
 #include <string.h>
 #else
@@ -39,6 +41,87 @@ uint32_t mes_queue_type_for(uint32_t abiType) {
     return (abiType == RDNA4N_UMQ_TYPE_COMPUTE) ? kMESQueueType_COMPUTE : kMESQueueType_GFX;
 }
 
+bool control_backing_valid(const UmqControlBacking &ctrl) {
+    if (ctrl.wptrPhysPage == 0ull || (ctrl.wptrPhysPage & (GARNET_UMQ_PAGE_BYTES - 1ull)) != 0ull) {
+        return false;
+    }
+    if (ctrl.rptrPhysPage == 0ull || (ctrl.rptrPhysPage & (GARNET_UMQ_PAGE_BYTES - 1ull)) != 0ull) {
+        return false;
+    }
+    if ((ctrl.wptrPageOff & 7u) != 0u || ctrl.wptrPageOff > GARNET_UMQ_PAGE_BYTES - 8u) {
+        return false;
+    }
+    if ((ctrl.rptrPageOff & 7u) != 0u || ctrl.rptrPageOff > GARNET_UMQ_PAGE_BYTES - 8u) {
+        return false;
+    }
+    return ctrl.rptrCpu != nullptr && ctrl.wptrCpu != nullptr;
+}
+
+struct ScopedUmqLock {
+    IOLock *l { nullptr };
+    explicit ScopedUmqLock(IOLock *lk) : l(lk) { if (l) IOLockLock(l); }
+    ~ScopedUmqLock() { if (l) IOLockUnlock(l); }
+    ScopedUmqLock(const ScopedUmqLock &) = delete;
+    ScopedUmqLock &operator=(const ScopedUmqLock &) = delete;
+};
+
+// Scoped GFXOFF guard for MES 12.1 UMQ control-plane RPCs (ADD/RESET/REMOVE_QUEUE).
+// Upstream Linux GFX12 (torvalds/linux drivers/gpu/drm/amd/amdgpu/mes_userqueue.c,
+// amdgpu_userq.c, amdgpu_amdkfd.c:768-786, gfx_v12_0.c) does NOT hold DisallowGfxOff
+// across mapped user-mode queue lifetimes: GFX12 RLC + NBIF 6.3.1 + MES 12.1 natively
+// exit GFXOFF on BAR2 doorbell writes, so only kernel control-plane MES/GC accesses
+// need a scoped guard while idle mapped UMQs allow autonomous GFXOFF entry.
+#ifdef KERNEL
+struct ScopedUmqGfxOff {
+    const MesUmqHwOps &ops;
+    ScopedGfxOffGuard  kernelGuard;
+    kern_return_t      status   { kIOReturnSuccess };
+    bool               hookHeld { false };
+
+    ScopedUmqGfxOff(const MesUmqHwOps &hwOps, const DeviceContext &dev)
+        : ops(hwOps), kernelGuard(dev, /*active=*/hwOps.gfxOffCtrl == nullptr) {
+        if (ops.gfxOffCtrl) {
+            status   = ops.gfxOffCtrl(ops.ctx, /*allow=*/false);
+            hookHeld = (status == kIOReturnSuccess);
+        } else {
+            status = kernelGuard.status();
+        }
+    }
+    ~ScopedUmqGfxOff() {
+        if (hookHeld && ops.gfxOffCtrl) {
+            (void)ops.gfxOffCtrl(ops.ctx, /*allow=*/true);
+        }
+    }
+    bool ok() const { return status == kIOReturnSuccess; }
+    bool kernelOwnsGfxOff() const { return ops.gfxOffCtrl == nullptr && ok(); }
+    ScopedUmqGfxOff(const ScopedUmqGfxOff &) = delete;
+    ScopedUmqGfxOff &operator=(const ScopedUmqGfxOff &) = delete;
+};
+#else
+struct ScopedUmqGfxOff {
+    const MesUmqHwOps &ops;
+    kern_return_t      status   { kIOReturnSuccess };
+    bool               hookHeld { false };
+
+    ScopedUmqGfxOff(const MesUmqHwOps &hwOps, const DeviceContext &)
+        : ops(hwOps) {
+        if (ops.gfxOffCtrl) {
+            status   = ops.gfxOffCtrl(ops.ctx, /*allow=*/false);
+            hookHeld = (status == kIOReturnSuccess);
+        }
+    }
+    ~ScopedUmqGfxOff() {
+        if (hookHeld && ops.gfxOffCtrl) {
+            (void)ops.gfxOffCtrl(ops.ctx, /*allow=*/true);
+        }
+    }
+    bool ok() const { return status == kIOReturnSuccess; }
+    bool kernelOwnsGfxOff() const { return false; }
+    ScopedUmqGfxOff(const ScopedUmqGfxOff &) = delete;
+    ScopedUmqGfxOff &operator=(const ScopedUmqGfxOff &) = delete;
+};
+#endif
+
 } // namespace
 
 kern_return_t MesUmqManager::init(const DeviceContext &dev, const MESContext &mes) {
@@ -49,47 +132,101 @@ kern_return_t MesUmqManager::init(const DeviceContext &dev, const MESContext &me
     if (garnet_umq_max_pages_for_bar2(dev.bar2Size) == 0u) {
         return kIOReturnUnsupported;
     }
+    if (gartHooks_.baseMc == 0ull || !gartHooks_.mapPage || !gartHooks_.unmapPage) {
+        return kIOReturnNotReady;
+    }
+    opLock_ = IOLockAlloc();
+    if (!opLock_) return kIOReturnNoMemory;
     lock_ = IOLockAlloc();
-    if (!lock_) return kIOReturnNoMemory;
+    if (!lock_) {
+        IOLockFree(opLock_);
+        opLock_ = nullptr;
+        return kIOReturnNoMemory;
+    }
 
     bar2Size_ = dev.bar2Size;
     garnet_umq_table_init(&table_, bar2Size_);
-    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_SLOTS; ++i) {
-        backing_[i]    = UmqSlotBacking{};
-        savedMesIn_[i] = MESAddQueueInput{};
+    for (uint32_t s = 0u; s < GARNET_UMQ_MAX_SESSIONS; ++s) {
+        sessionBacking_[s]     = UmqSessionBacking{};
+        leakedSessionToken_[s] = 0ull;
+        evictedPasid_[s]       = 0u;
     }
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
+        queueBacking_[i] = UmqQueueBacking{};
+        savedMesIn_[i]   = MESAddQueueInput{};
+    }
+    syncActiveCountLocked();
     inited_ = true;
     return kIOReturnSuccess;
 }
 
 void MesUmqManager::shutdown(const DeviceContext &dev, GMCContext &gmc, MESContext &mes) {
-    if (!inited_ || !lock_) return;
+    if (!inited_ || !lock_ || !opLock_) return;
+    IOLockLock(opLock_);
     IOLockLock(lock_);
     const bool retain = table_.quarantined;
-    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_SLOTS; ++i) {
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
         if (!table_.slots[i].active) continue;
-        const uint32_t qType = mes_queue_type_for(table_.slots[i].queue_type);
-        const uint32_t dbOff = table_.slots[i].doorbell_dword_offset;
-        const bool wasMapped = table_.slots[i].hw_mapped;
-        UmqSlotBacking b = backing_[i];
-        backing_[i]    = UmqSlotBacking{};
-        savedMesIn_[i] = MESAddQueueInput{};
-        garnet_umq_release_slot(&table_, i);
+        const uint32_t sessSlot = table_.slots[i].session_slot;
+        const uint32_t qType    = mes_queue_type_for(table_.slots[i].queue_type);
+        const uint32_t dbOff    = table_.slots[i].doorbell_dword_offset;
+        const uint64_t gangCtx  = table_.slots[i].gang_ctx_gpu_va;
+        const bool wasMapped    = table_.slots[i].hw_mapped;
+        UmqQueueBacking qb      = queueBacking_[i];
+        table_.slots[i].hw_mapped = false;
+        queueBacking_[i]        = UmqQueueBacking{};
+        savedMesIn_[i]          = MESAddQueueInput{};
         IOLockUnlock(lock_);
 
         bool keepDma = retain;
         if (wasMapped && !retain) {
-            if (callRemoveQueue(dev, mes, qType, dbOff) != kIOReturnSuccess) {
+            ScopedUmqGfxOff gfxGuard(hwOps_, dev);
+            if (!gfxGuard.ok() ||
+                callRemoveQueue(dev, mes, qType, dbOff, gangCtx, 0u,
+                                gfxGuard.kernelOwnsGfxOff()) != kIOReturnSuccess) {
                 keepDma = true;
             }
         }
-        freeBacking(gmc, b, keepDma);
+        if (qb.gartMapped) {
+            unmapQueueGartPages(qb.wptrGartPageMc, qb.rptrGartPageMc, keepDma);
+        }
+        if (qb.allocated) {
+            freeVram(gmc, qb.mqdGang, keepDma);
+        }
+
+        VRAMAllocation procToFree {};
+        bool retainProc = keepDma;
+        IOLockLock(lock_);
+        if (keepDma) {
+            garnet_umq_tombstone_slot(&table_, i);
+        }
+        garnet_umq_release_slot(&table_, i);
+        syncActiveCountLocked();
+        releaseSessionProcCtxLocked(sessSlot, keepDma, &procToFree, &retainProc);
+        IOLockUnlock(lock_);
+        freeVram(gmc, procToFree, retainProc);
         IOLockLock(lock_);
     }
+
+    // Drain any orphaned session procCtx backing (defensive cleanup).
+    for (uint32_t s = 0u; s < GARNET_UMQ_MAX_SESSIONS; ++s) {
+        if (!sessionBacking_[s].allocated) continue;
+        const VRAMAllocation procToFree = sessionBacking_[s].procCtx;
+        const bool retainProc = retain || sessionBacking_[s].retainOnRelease;
+        sessionBacking_[s] = UmqSessionBacking{};
+        IOLockUnlock(lock_);
+        freeVram(gmc, procToFree, retainProc);
+        IOLockLock(lock_);
+    }
+
     inited_ = false;
+    syncActiveCountLocked();
     IOLockUnlock(lock_);
+    IOLockUnlock(opLock_);
     IOLockFree(lock_);
     lock_ = nullptr;
+    IOLockFree(opLock_);
+    opLock_ = nullptr;
 }
 
 bool MesUmqManager::isReady() const {
@@ -101,57 +238,273 @@ bool MesUmqManager::isQuarantined() const {
 }
 
 uint32_t MesUmqManager::activeCount() const {
-    return table_.active_count;
+    return __atomic_load_n(&activeCountAtomic_, __ATOMIC_ACQUIRE);
+}
+
+bool MesUmqManager::hasQueue(uint64_t sessionToken, uint32_t queueId) const {
+    if (!inited_ || !lock_ || sessionToken == 0ull || queueId == 0u) return false;
+    IOLockLock(lock_);
+    const bool found = (garnet_umq_find_by_id(&table_, sessionToken, queueId) != GARNET_UMQ_SLOT_NONE);
+    IOLockUnlock(lock_);
+    return found;
+}
+
+bool MesUmqManager::sessionHasLeakedQueue(uint64_t sessionToken) const {
+    if (!inited_ || !lock_ || sessionToken == 0ull) return false;
+    IOLockLock(lock_);
+    bool leaked = false;
+    for (uint32_t s = 0u; s < GARNET_UMQ_MAX_SESSIONS; ++s) {
+        if (leakedSessionToken_[s] == sessionToken) {
+            leaked = true;
+            break;
+        }
+    }
+    IOLockUnlock(lock_);
+    return leaked;
+}
+
+bool MesUmqManager::findSessionByPasid(uint16_t pasid,
+                                       uint32_t *outSessionSlot,
+                                       uint64_t *outSessionToken,
+                                       bool *outAlreadyEvicted) const {
+    if (outSessionSlot)    *outSessionSlot    = GARNET_UMQ_SLOT_NONE;
+    if (outSessionToken)   *outSessionToken   = 0ull;
+    if (outAlreadyEvicted) *outAlreadyEvicted = false;
+    if (!inited_ || !lock_ || pasid == 0u) return false;
+    IOLockLock(lock_);
+    const uint32_t gslot = garnet_umq_find_by_pasid(&table_, pasid);
+    if (gslot != GARNET_UMQ_SLOT_NONE) {
+        if (outSessionSlot)  *outSessionSlot  = table_.slots[gslot].session_slot;
+        if (outSessionToken) *outSessionToken = table_.slots[gslot].session_token;
+        IOLockUnlock(lock_);
+        return true;
+    }
+    const uint32_t slot = static_cast<uint32_t>(pasid & 0x3Fu);
+    if (slot < GARNET_UMQ_MAX_SESSIONS && evictedPasid_[slot] == pasid) {
+        if (outSessionSlot)    *outSessionSlot    = slot;
+        if (outAlreadyEvicted) *outAlreadyEvicted = true;
+        IOLockUnlock(lock_);
+        return true;
+    }
+    IOLockUnlock(lock_);
+    return false;
+}
+
+bool MesUmqManager::anyQueueBusy(bool consumeProgress) {
+    if (!inited_ || !lock_ || activeCount() == 0u) return false;
+    IOLockLock(lock_);
+    if (table_.quarantined || table_.s3_quiesced || table_.active_count == 0u) {
+        IOLockUnlock(lock_);
+        return false;
+    }
+    sysmem_rmb();
+    bool busy = false;
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
+        const GarnetUmqEntry &e = table_.slots[i];
+        if (!e.active || !e.hw_mapped) continue;
+        UmqQueueBacking &b = queueBacking_[i];
+        if (!b.rptrCpu || !b.wptrCpu) continue;
+        const uint32_t rptr = *b.rptrCpu;
+        const uint64_t wptr = *b.wptrCpu;
+        bool moved = false;
+        if (garnet_umq_ring_busy(rptr, wptr, e.ring_size_bytes, b.lastObservedWptr, &moved)) {
+            busy = true;
+        }
+        if (moved && consumeProgress) {
+            b.lastObservedWptr = wptr;
+        }
+    }
+    IOLockUnlock(lock_);
+    return busy;
+}
+
+bool MesUmqManager::anyComputeQueueBusy(bool consumeProgress) {
+    if (!inited_ || !lock_ || activeCount() == 0u) return false;
+    IOLockLock(lock_);
+    if (table_.quarantined || table_.s3_quiesced || table_.active_count == 0u) {
+        IOLockUnlock(lock_);
+        return false;
+    }
+    sysmem_rmb();
+    bool busy = false;
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
+        const GarnetUmqEntry &e = table_.slots[i];
+        if (!e.active || !e.hw_mapped || e.queue_type != RDNA4N_UMQ_TYPE_COMPUTE) continue;
+        UmqQueueBacking &b = queueBacking_[i];
+        if (!b.rptrCpu || !b.wptrCpu) continue;
+        const uint32_t rptr = *b.rptrCpu;
+        const uint64_t wptr = *b.wptrCpu;
+        bool moved = false;
+        if (garnet_umq_ring_busy(rptr, wptr, e.ring_size_bytes, b.lastObservedComputeWptr, &moved)) {
+            busy = true;
+        }
+        if (moved && consumeProgress) {
+            b.lastObservedComputeWptr = wptr;
+        }
+    }
+    IOLockUnlock(lock_);
+    return busy;
+}
+
+bool MesUmqManager::anyQueueBusyForGfxOff(bool consumeProgress) {
+    if (!inited_ || !lock_ || activeCount() == 0u) return false;
+    IOLockLock(lock_);
+    if (table_.quarantined || table_.s3_quiesced || table_.active_count == 0u) {
+        IOLockUnlock(lock_);
+        return false;
+    }
+    sysmem_rmb();
+    bool busy = false;
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
+        const GarnetUmqEntry &e = table_.slots[i];
+        if (!e.active || !e.hw_mapped) continue;
+        UmqQueueBacking &b = queueBacking_[i];
+        if (!b.rptrCpu || !b.wptrCpu) continue;
+        const uint32_t rptr = *b.rptrCpu;
+        const uint64_t wptr = *b.wptrCpu;
+        bool moved = false;
+        if (garnet_umq_ring_busy(rptr, wptr, e.ring_size_bytes, b.lastObservedGfxOffWptr, &moved)) {
+            busy = true;
+        }
+        if (moved && consumeProgress) {
+            b.lastObservedGfxOffWptr = wptr;
+        }
+    }
+    IOLockUnlock(lock_);
+    return busy;
+}
+
+void MesUmqManager::syncActiveCountLocked() {
+    __atomic_store_n(&activeCountAtomic_, table_.active_count, __ATOMIC_RELEASE);
 }
 
 kern_return_t MesUmqManager::callAddQueue(const DeviceContext &dev, MESContext &mes,
-                                          const MESAddQueueInput &in) {
+                                          const MESAddQueueInput &in,
+                                          bool callerHoldsGfxOff) {
     if (hwOps_.addQueue) {
         return hwOps_.addQueue(hwOps_.ctx, in);
     }
-    return mes_add_hw_queue(dev, mes, in);
+    return mes_add_hw_queue(dev, mes, in, callerHoldsGfxOff);
+}
+
+kern_return_t MesUmqManager::callResetQueue(const DeviceContext &dev, MESContext &mes,
+                                            uint32_t queueType, uint32_t doorbellOffset,
+                                            uint64_t gangContextAddr,
+                                            bool callerHoldsGfxOff) {
+    if (hwOps_.resetQueue) {
+        return hwOps_.resetQueue(hwOps_.ctx, queueType, doorbellOffset, gangContextAddr);
+    }
+    if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
+    MES_ResetQueue pkt{};
+    pkt.header.u32All     = mes_api_header(kMES_API_TYPE_SCHEDULER, MESSchOp::RESET,
+                                           kMES_API_FRAME_DWORDS);
+    pkt.flags             = kResetFlag_reset_queue_only;
+    pkt.gang_context_addr = gangContextAddr;
+    pkt.doorbell_offset   = doorbellOffset;
+    pkt.queue_type        = queueType;
+    return mes_submit_pkt(dev, mes, MESPipe::Sched,
+                          reinterpret_cast<const uint32_t *>(&pkt),
+                          offsetof(MES_ResetQueue, api_status) / 4u,
+                          2000000u, callerHoldsGfxOff);
 }
 
 kern_return_t MesUmqManager::callRemoveQueue(const DeviceContext &dev, MESContext &mes,
-                                             uint32_t queueType, uint32_t doorbellOffset) {
+                                             uint32_t queueType, uint32_t doorbellOffset,
+                                             uint64_t gangContextAddr, uint32_t flags,
+                                             bool callerHoldsGfxOff) {
     if (hwOps_.removeQueue) {
-        return hwOps_.removeQueue(hwOps_.ctx, queueType, 0u, 0u, doorbellOffset, 0u);
+        return hwOps_.removeQueue(hwOps_.ctx, queueType, 0u, 0u, doorbellOffset, gangContextAddr, flags);
     }
-    return mes_remove_hw_queue_flags(dev, mes, queueType, 0u, 0u, doorbellOffset, 0u);
+    if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
+    MES_RemoveQueue pkt{};
+    pkt.header.u32All     = mes_api_header(kMES_API_TYPE_SCHEDULER, MESSchOp::REMOVE_QUEUE,
+                                           kMES_API_FRAME_DWORDS);
+    pkt.doorbell_offset   = doorbellOffset;
+    pkt.gang_context_addr = gangContextAddr;
+    pkt.flags             = flags;
+    pkt.pipe_id           = 0u;
+    pkt.queue_id          = 0u;
+    pkt.queue_type        = queueType;
+    return mes_submit_pkt(dev, mes, MESPipe::Sched,
+                          reinterpret_cast<const uint32_t *>(&pkt),
+                          offsetof(MES_RemoveQueue, api_status) / 4u,
+                          1000000u, callerHoldsGfxOff);
 }
 
-bool MesUmqManager::allocBacking(const DeviceContext &dev, GMCContext &gmc, UmqSlotBacking &b) {
-    b = UmqSlotBacking{};
+kern_return_t MesUmqManager::mapQueueGartPages(uint32_t globalSlot, uint64_t wptrPhys,
+                                               uint64_t rptrPhys, uint64_t *outWptrPageMc,
+                                               uint64_t *outRptrPageMc) {
+    if (outWptrPageMc) *outWptrPageMc = 0ull;
+    if (outRptrPageMc) *outRptrPageMc = 0ull;
+    if (globalSlot >= GARNET_UMQ_MAX_QUEUES || gartHooks_.baseMc == 0ull ||
+        !gartHooks_.mapPage || !gartHooks_.unmapPage) {
+        return kIOReturnNotReady;
+    }
+    const uint64_t wptrPageMc =
+        gartHooks_.baseMc +
+        static_cast<uint64_t>(globalSlot * kGartPagesPerQueue + 0u) * GARNET_UMQ_PAGE_BYTES;
+    const uint64_t rptrPageMc =
+        gartHooks_.baseMc +
+        static_cast<uint64_t>(globalSlot * kGartPagesPerQueue + 1u) * GARNET_UMQ_PAGE_BYTES;
+    const kern_return_t wkr = gartHooks_.mapPage(gartHooks_.ctx, wptrPageMc, wptrPhys);
+    if (wkr != kIOReturnSuccess) return wkr;
+    const kern_return_t rkr = gartHooks_.mapPage(gartHooks_.ctx, rptrPageMc, rptrPhys);
+    if (rkr != kIOReturnSuccess) {
+        gartHooks_.unmapPage(gartHooks_.ctx, wptrPageMc);
+        return rkr;
+    }
+    if (outWptrPageMc) *outWptrPageMc = wptrPageMc;
+    if (outRptrPageMc) *outRptrPageMc = rptrPageMc;
+    return kIOReturnSuccess;
+}
+
+void MesUmqManager::unmapQueueGartPages(uint64_t wptrPageMc, uint64_t rptrPageMc, bool retain) {
+    if (retain || !gartHooks_.unmapPage) return;
+    if (wptrPageMc != 0ull) gartHooks_.unmapPage(gartHooks_.ctx, wptrPageMc);
+    if (rptrPageMc != 0ull) gartHooks_.unmapPage(gartHooks_.ctx, rptrPageMc);
+}
+
+bool MesUmqManager::allocVramZeroed(const DeviceContext &dev, GMCContext &gmc, uint64_t bytes,
+                                    VRAMAllocation *outAlloc) {
+    if (!outAlloc) return false;
+    *outAlloc = VRAMAllocation{};
     if (!gmc.vram_alloc.is_inited()) return false;
     if (vramHooks_.lock) vramHooks_.lock(vramHooks_.ctx);
-    const bool ok = gmc.vram_alloc.alloc(kUmqBackingBytes, 4096ull, &b.mqd);
+    const bool ok = gmc.vram_alloc.alloc(bytes, GARNET_UMQ_PAGE_BYTES, outAlloc);
     if (vramHooks_.unlock) vramHooks_.unlock(vramHooks_.ctx);
     if (!ok) return false;
-    const uint64_t off = b.mqd.gpu_va - gmc.vram_start;
-    if (dev.bar0 && bar0_range_ok(dev, off, kUmqBackingBytes)) {
-        bar0_memset_vram(dev, off, 0u, kUmqBackingBytes);
-        storeFence();
-        (void)gmc_hdp_flush(dev);
-    }
-    b.allocated = true;
+    zeroVramRange(dev, gmc, *outAlloc, bytes);
     return true;
 }
 
+void MesUmqManager::zeroVramRange(const DeviceContext &dev, const GMCContext &gmc,
+                                  const VRAMAllocation &a, uint64_t bytes) {
+    if (a.size < bytes || a.gpu_va < gmc.vram_start) return;
+    const uint64_t off = a.gpu_va - gmc.vram_start;
+    if (dev.bar0 && bar0_range_ok(dev, off, bytes)) {
+        bar0_memset_vram(dev, off, 0u, bytes);
+        storeFence();
+        (void)gmc_hdp_flush(dev);
+    }
+}
+
 void MesUmqManager::populateMqdVramLocked(const DeviceContext &dev, const GMCContext &gmc,
-                                          const GarnetUmqEntry &entry, const UmqSlotBacking &b) {
-    if (!b.allocated || b.mqd.size < kUmqBackingBytes) return;
+                                          const GarnetUmqEntry &entry, const UmqQueueBacking &b) {
+    if (!b.allocated || b.mqdGang.size < kQueueVramBytes || b.mqdGang.gpu_va < gmc.vram_start) {
+        return;
+    }
     if (entry.queue_type == RDNA4N_UMQ_TYPE_COMPUTE) {
         garnet_umq_build_gfx12_compute_mqd(
-            mqdScratch_, b.mqd.gpu_va, entry.ring_gpu_va, entry.ring_size_bytes,
+            mqdScratch_, b.mqdGang.gpu_va, entry.ring_gpu_va, entry.ring_size_bytes,
             entry.rptr_gpu_va, entry.wptr_gpu_va, entry.eop_gpu_va,
             entry.doorbell_dword_offset);
     } else {
         garnet_umq_build_gfx12_gfx_mqd(
-            mqdScratch_, b.mqd.gpu_va, entry.ring_gpu_va, entry.ring_size_bytes,
+            mqdScratch_, b.mqdGang.gpu_va, entry.ring_gpu_va, entry.ring_size_bytes,
             entry.rptr_gpu_va, entry.wptr_gpu_va, entry.eop_gpu_va,
             entry.doorbell_dword_offset);
     }
-    const uint64_t off = b.mqd.gpu_va - gmc.vram_start;
+    const uint64_t off = b.mqdGang.gpu_va - gmc.vram_start;
     if (dev.bar0 && bar0_range_ok(dev, off, GARNET_UMQ_PAGE_BYTES)) {
         bar0_memcpy_to_vram(dev, off, mqdScratch_, GARNET_UMQ_PAGE_BYTES);
         storeFence();
@@ -159,14 +512,27 @@ void MesUmqManager::populateMqdVramLocked(const DeviceContext &dev, const GMCCon
     }
 }
 
-void MesUmqManager::freeBacking(GMCContext &gmc, UmqSlotBacking &b, bool retain) {
-    if (!b.allocated) return;
-    if (!retain && gmc.vram_alloc.is_inited()) {
-        if (vramHooks_.lock) vramHooks_.lock(vramHooks_.ctx);
-        gmc.vram_alloc.free(b.mqd);
-        if (vramHooks_.unlock) vramHooks_.unlock(vramHooks_.ctx);
+void MesUmqManager::freeVram(GMCContext &gmc, const VRAMAllocation &a, bool retain) {
+    if (a.size == 0ull || retain || !gmc.vram_alloc.is_inited()) return;
+    if (vramHooks_.lock) vramHooks_.lock(vramHooks_.ctx);
+    gmc.vram_alloc.free(a);
+    if (vramHooks_.unlock) vramHooks_.unlock(vramHooks_.ctx);
+}
+
+void MesUmqManager::releaseSessionProcCtxLocked(uint32_t sessionSlot, bool retain,
+                                                VRAMAllocation *outFreeAlloc, bool *outRetain) {
+    if (outFreeAlloc) *outFreeAlloc = VRAMAllocation{};
+    if (outRetain)    *outRetain    = retain;
+    if (sessionSlot >= GARNET_UMQ_MAX_SESSIONS) return;
+    UmqSessionBacking &sb = sessionBacking_[sessionSlot];
+    if (!sb.allocated) return;
+    if (retain) sb.retainOnRelease = true;
+    if (sb.refCount > 0u) sb.refCount--;
+    if (sb.refCount == 0u) {
+        if (outFreeAlloc) *outFreeAlloc = sb.procCtx;
+        if (outRetain)    *outRetain    = sb.retainOnRelease || retain;
+        sb = UmqSessionBacking{};
     }
-    b = UmqSlotBacking{};
 }
 
 kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
@@ -177,66 +543,193 @@ kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
                                          uint32_t processId,
                                          uint64_t rootPa,
                                          const rdna4n_umq_create_in &in,
+                                         const UmqControlBacking &ctrl,
                                          rdna4n_umq_create_out *out) {
     if (!out) return kIOReturnBadArgument;
     memset(out, 0, sizeof(*out));
-    if (!inited_ || !lock_) {
+    if (!inited_ || !lock_ || !opLock_ || gartHooks_.baseMc == 0ull ||
+        !gartHooks_.mapPage || !gartHooks_.unmapPage) {
         out->status = GARNET_UMQ_ERR_NOT_READY;
         return kIOReturnNotReady;
     }
-    if (rootPa == 0ull || (rootPa & 0xFFFull) != 0ull) {
+    if (rootPa == 0ull || (rootPa & 0xFFFull) != 0ull || !control_backing_valid(ctrl)) {
         out->status = GARNET_UMQ_ERR_BAD_ARG;
         return kIOReturnBadArgument;
     }
 
-    uint32_t slot = GARNET_UMQ_SLOT_NONE;
-    uint32_t qid = 0u, pageIdx = 0u, dbDw = 0u;
+    ScopedUmqLock opGuard(opLock_);
+    if (!inited_ || !lock_) {
+        out->status = GARNET_UMQ_ERR_NOT_READY;
+        return kIOReturnNotReady;
+    }
+
+    uint32_t gslot = GARNET_UMQ_SLOT_NONE;
+    uint32_t qid = 0u, pageIdx = 0u, inPageOff = 0u, dbDw = 0u;
     uint64_t dbByte = 0ull;
+    uint64_t procCtxVa = 0ull;
+    bool needProcCtxAlloc = false;
+    bool procCtxRefHeld = false;
 
     IOLockLock(lock_);
-    const uint32_t rrc = garnet_umq_reserve(&table_, sessionSlot, sessionToken, &in, &slot);
+    const uint32_t rrc = garnet_umq_reserve(&table_, sessionSlot, sessionToken, &in, &gslot);
     if (rrc != GARNET_UMQ_OK) {
         IOLockUnlock(lock_);
         out->status = rrc;
         return pure_rc_to_kr(rrc);
     }
-    qid     = table_.slots[slot].queue_id;
-    pageIdx = table_.slots[slot].page_idx;
-    dbDw    = table_.slots[slot].doorbell_dword_offset;
-    dbByte  = table_.slots[slot].doorbell_byte_offset;
+    UmqSessionBacking &sb = sessionBacking_[sessionSlot];
+    if (sb.allocated) {
+        if (sb.sessionToken != sessionToken) {
+            garnet_umq_release_slot(&table_, gslot);
+            syncActiveCountLocked();
+            IOLockUnlock(lock_);
+            out->status = GARNET_UMQ_ERR_BUSY;
+            return kUmqKrBusy;
+        }
+        sb.refCount++;
+        procCtxVa = sb.procCtx.gpu_va;
+        procCtxRefHeld = true;
+    } else {
+        needProcCtxAlloc = true;
+    }
+    syncActiveCountLocked();
+    qid       = table_.slots[gslot].queue_id;
+    pageIdx   = table_.slots[gslot].page_idx;
+    inPageOff = table_.slots[gslot].doorbell_in_page_offset;
+    dbDw      = table_.slots[gslot].doorbell_dword_offset;
+    dbByte    = table_.slots[gslot].doorbell_byte_offset;
     IOLockUnlock(lock_);
 
-    // Allocate 12 KiB VRAM backing (MQD + process_ctx + gang_ctx) outside manager lock.
-    UmqSlotBacking b {};
-    if (!allocBacking(dev, gmc, b)) {
+    auto rollbackSlotAndProcCtx = [&](bool retainProc) {
+        VRAMAllocation procToFree {};
+        bool doRetain = retainProc;
         IOLockLock(lock_);
-        if (table_.slots[slot].active && table_.slots[slot].queue_id == qid) {
-            garnet_umq_release_slot(&table_, slot);
+        if (retainProc) {
+            garnet_umq_tombstone_slot(&table_, gslot);
+            if (sessionSlot < GARNET_UMQ_MAX_SESSIONS) {
+                leakedSessionToken_[sessionSlot] = sessionToken;
+            }
+        }
+        if (table_.slots[gslot].active && table_.slots[gslot].queue_id == qid) {
+            garnet_umq_release_slot(&table_, gslot);
+            syncActiveCountLocked();
+        }
+        if (procCtxRefHeld) {
+            releaseSessionProcCtxLocked(sessionSlot, retainProc, &procToFree, &doRetain);
+            procCtxRefHeld = false;
         }
         IOLockUnlock(lock_);
+        freeVram(gmc, procToFree, doRetain);
+    };
+
+    // Allocate per-queue 8 KiB VRAM backing (MQD + gang_ctx) outside manager lock.
+    UmqQueueBacking qb {};
+    if (!allocVramZeroed(dev, gmc, kQueueVramBytes, &qb.mqdGang)) {
+        rollbackSlotAndProcCtx(/*retainProc=*/false);
         out->status = GARNET_UMQ_ERR_NO_MEMORY;
         return kIOReturnNoMemory;
     }
+    qb.allocated = true;
 
-    const uint64_t mqdVa     = b.mqd.gpu_va;
-    const uint64_t procCtxVa = mqdVa + 4096ull;
-    const uint64_t gangCtxVa = mqdVa + 8192ull;
-
-    // Populate the real GFX12 GFX/Compute MQD page in VRAM before MES_ADD_QUEUE.
-    IOLockLock(lock_);
-    if (!table_.slots[slot].active || table_.slots[slot].queue_id != qid || table_.quarantined) {
+    // Allocate shared 4 KiB session process_context_addr on first queue (race-safe).
+    if (needProcCtxAlloc) {
+        VRAMAllocation tmpProc {};
+        if (!allocVramZeroed(dev, gmc, kProcCtxVramBytes, &tmpProc)) {
+            freeVram(gmc, qb.mqdGang, /*retain=*/false);
+            rollbackSlotAndProcCtx(/*retainProc=*/false);
+            out->status = GARNET_UMQ_ERR_NO_MEMORY;
+            return kIOReturnNoMemory;
+        }
+        bool freeUnusedTmp = false;
+        bool aborted = false;
+        bool quiesced = false;
+        IOLockLock(lock_);
+        if (!table_.slots[gslot].active || table_.slots[gslot].queue_id != qid ||
+            table_.quarantined || table_.s3_quiesced) {
+            aborted = true;
+            quiesced = !table_.quarantined && table_.s3_quiesced;
+        } else if (sessionBacking_[sessionSlot].allocated) {
+            if (sessionBacking_[sessionSlot].sessionToken == sessionToken) {
+                sessionBacking_[sessionSlot].refCount++;
+                procCtxVa = sessionBacking_[sessionSlot].procCtx.gpu_va;
+                procCtxRefHeld = true;
+                freeUnusedTmp = true;
+            } else {
+                aborted = true;
+            }
+        } else {
+            sessionBacking_[sessionSlot].procCtx         = tmpProc;
+            sessionBacking_[sessionSlot].sessionToken    = sessionToken;
+            sessionBacking_[sessionSlot].refCount        = 1u;
+            sessionBacking_[sessionSlot].allocated       = true;
+            sessionBacking_[sessionSlot].retainOnRelease = false;
+            procCtxVa = tmpProc.gpu_va;
+            procCtxRefHeld = true;
+        }
         IOLockUnlock(lock_);
-        freeBacking(gmc, b, /*retain=*/false);
-        out->status = GARNET_UMQ_ERR_ABORTED;
-        return kUmqKrAborted;
+        if (aborted) {
+            freeVram(gmc, tmpProc, /*retain=*/false);
+            freeVram(gmc, qb.mqdGang, /*retain=*/false);
+            rollbackSlotAndProcCtx(/*retainProc=*/false);
+            out->status = quiesced ? GARNET_UMQ_ERR_NOT_READY : GARNET_UMQ_ERR_ABORTED;
+            return quiesced ? kIOReturnNotReady : kUmqKrAborted;
+        }
+        if (freeUnusedTmp) {
+            freeVram(gmc, tmpProc, /*retain=*/false);
+        }
     }
-    populateMqdVramLocked(dev, gmc, table_.slots[slot], b);
+
+    // Map pinned sysmem wptr and rptr pages into dedicated VMID-0 GART slots for MES 12.1.
+    const kern_return_t gartKr = mapQueueGartPages(
+        gslot, ctrl.wptrPhysPage, ctrl.rptrPhysPage, &qb.wptrGartPageMc, &qb.rptrGartPageMc);
+    if (gartKr != kIOReturnSuccess) {
+        freeVram(gmc, qb.mqdGang, /*retain=*/false);
+        rollbackSlotAndProcCtx(/*retainProc=*/false);
+        out->status = static_cast<uint32_t>(gartKr);
+        return gartKr;
+    }
+    qb.wptrPhysPage = ctrl.wptrPhysPage;
+    qb.wptrPageOff  = ctrl.wptrPageOff;
+    qb.rptrPhysPage = ctrl.rptrPhysPage;
+    qb.rptrPageOff  = ctrl.rptrPageOff;
+    qb.gartMapped   = true;
+    qb.rptrCpu      = ctrl.rptrCpu;
+    qb.wptrCpu      = ctrl.wptrCpu;
+
+    const uint64_t mqdVa      = qb.mqdGang.gpu_va;
+    const uint64_t gangCtxVa  = mqdVa + GARNET_UMQ_PAGE_BYTES;
+    const uint64_t wptrGartMc = qb.wptrGartPageMc + ctrl.wptrPageOff;
+    const uint64_t rptrGartMc = qb.rptrGartPageMc + ctrl.rptrPageOff;
+
+    const uint16_t mesPasid =
+        (processId != 0u && processId <= 0xFFFFu)
+            ? static_cast<uint16_t>(processId)
+            : garnet_umq_session_pasid(sessionSlot, static_cast<uint32_t>(sessionToken & 0xFFFFFFFFull));
+
+    // Populate the GFX12 GFX/Compute MQD page in VRAM and publish PASID before MES_ADD_QUEUE
+    // so an immediate UTCL2 fault on the newly mapped queue resolves back to this session.
+    IOLockLock(lock_);
+    if (!table_.slots[gslot].active || table_.slots[gslot].queue_id != qid ||
+        table_.quarantined || table_.s3_quiesced) {
+        const bool quiesced = !table_.quarantined && table_.s3_quiesced;
+        IOLockUnlock(lock_);
+        unmapQueueGartPages(qb.wptrGartPageMc, qb.rptrGartPageMc, /*retain=*/false);
+        freeVram(gmc, qb.mqdGang, /*retain=*/false);
+        rollbackSlotAndProcCtx(/*retainProc=*/false);
+        out->status = quiesced ? GARNET_UMQ_ERR_NOT_READY : GARNET_UMQ_ERR_ABORTED;
+        return quiesced ? kIOReturnNotReady : kUmqKrAborted;
+    }
+    table_.slots[gslot].process_id = mesPasid;
+    if (sessionSlot < GARNET_UMQ_MAX_SESSIONS && evictedPasid_[sessionSlot] != 0u) {
+        evictedPasid_[sessionSlot] = 0u;
+    }
+    populateMqdVramLocked(dev, gmc, table_.slots[gslot], qb);
     IOLockUnlock(lock_);
 
     MESAddQueueInput mesIn {};
-    mesIn.process_id                 = processId ? processId : (sessionSlot + 1u);
+    mesIn.process_id                 = mesPasid;
     mesIn.mqd_addr                   = mqdVa;
-    mesIn.wptr_addr                  = in.wptr_gpu_va;
+    mesIn.wptr_addr                  = wptrGartMc; // VMID-0 GART MC (never user-VMID VA)
     mesIn.doorbell_offset            = dbDw;
     mesIn.queue_type                 = mes_queue_type_for(in.queue_type);
     mesIn.pipe_id                    = 0u;
@@ -245,7 +738,8 @@ kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
     mesIn.gang_global_priority_level = 2u; // Normal
     mesIn.gang_context_addr          = gangCtxVa;
     mesIn.process_context_addr       = procCtxVa;
-    mesIn.page_table_base_addr       = rootPa;
+    // MES firmware writes page_table_base_addr directly into GCVM CONTEXTn_PAGE_TABLE_BASE_ADDR.
+    mesIn.page_table_base_addr       = rootPa | PTEFlags::VALID;
     mesIn.flags                      = 0u; // Native UMQ (NOT map_legacy_kq)
     mesIn.process_va_start           = 0ull;
     mesIn.process_va_end             = GARNET_UMQ_PROCESS_VA_END_PFN;
@@ -253,42 +747,126 @@ kern_return_t MesUmqManager::createQueue(const DeviceContext &dev,
     mesIn.gang_quantum               = GARNET_UMQ_GANG_QUANTUM_US;
     mesIn.vm_context_cntl            = GARNET_UMQ_VM_CONTEXT_CNTL;
 
-    const kern_return_t mkr = callAddQueue(dev, mes, mesIn);
-    if (mkr != kIOReturnSuccess) {
-        freeBacking(gmc, b, /*retain=*/false);
-        IOLockLock(lock_);
-        if (table_.slots[slot].active && table_.slots[slot].queue_id == qid) {
-            garnet_umq_release_slot(&table_, slot);
+    // Bracket only the MES_ADD_QUEUE control-plane RPC (and any concurrent-abort
+    // MES_REMOVE_QUEUE rollback) with a scoped GFXOFF guard so idle mapped UMQs
+    // release GFXOFF refcount back to 0 and let GFX12 enter GFXOFF cleanly.
+    kern_return_t mkr = kIOReturnSuccess;
+    bool gfxGuardFailed = false;
+    bool aborted = false;
+    bool quiesced = false;
+    bool keepDma = false;
+    {
+        ScopedUmqGfxOff gfxGuard(hwOps_, dev);
+        if (!gfxGuard.ok()) {
+            gfxGuardFailed = true;
+            mkr = gfxGuard.status;
+        } else {
+            const bool ownsGfxOff = gfxGuard.kernelOwnsGfxOff();
+            mkr = callAddQueue(dev, mes, mesIn, ownsGfxOff);
+            if (mkr == kIOReturnSuccess) {
+                sysmem_rmb();
+                qb.lastObservedWptr       = *ctrl.wptrCpu;
+                qb.lastObservedGfxOffWptr = qb.lastObservedWptr;
+
+                IOLockLock(lock_);
+                if (!table_.slots[gslot].active || table_.slots[gslot].queue_id != qid ||
+                    table_.quarantined || table_.s3_quiesced) {
+                    aborted  = true;
+                    quiesced = !table_.quarantined && table_.s3_quiesced;
+                    IOLockUnlock(lock_);
+                    keepDma = (callRemoveQueue(dev, mes, mesIn.queue_type, dbDw, gangCtxVa,
+                                               0u, ownsGfxOff) != kIOReturnSuccess);
+                } else {
+                    table_.slots[gslot].hw_mapped       = true;
+                    table_.slots[gslot].wptr_gart_mc    = wptrGartMc;
+                    table_.slots[gslot].rptr_gart_mc    = rptrGartMc;
+                    table_.slots[gslot].mqd_gpu_va      = mqdVa;
+                    table_.slots[gslot].proc_ctx_gpu_va = procCtxVa;
+                    table_.slots[gslot].gang_ctx_gpu_va = gangCtxVa;
+                    queueBacking_[gslot]                = qb;
+                    savedMesIn_[gslot]                  = mesIn;
+                    IOLockUnlock(lock_);
+                }
+            }
         }
-        IOLockUnlock(lock_);
-        out->status = static_cast<uint32_t>(mkr);
+    }
+    if (mkr != kIOReturnSuccess) {
+        unmapQueueGartPages(qb.wptrGartPageMc, qb.rptrGartPageMc, /*retain=*/false);
+        freeVram(gmc, qb.mqdGang, /*retain=*/false);
+        rollbackSlotAndProcCtx(/*retainProc=*/false);
+        out->status = gfxGuardFailed ? GARNET_UMQ_ERR_ABORTED : static_cast<uint32_t>(mkr);
         return mkr;
     }
-
-    IOLockLock(lock_);
-    if (!table_.slots[slot].active || table_.slots[slot].queue_id != qid || table_.quarantined) {
-        IOLockUnlock(lock_);
-        const bool keepDma = (callRemoveQueue(dev, mes, mesIn.queue_type, dbDw) != kIOReturnSuccess);
-        freeBacking(gmc, b, keepDma);
-        out->status = GARNET_UMQ_ERR_ABORTED;
-        return kUmqKrAborted;
+    if (aborted) {
+        unmapQueueGartPages(qb.wptrGartPageMc, qb.rptrGartPageMc, keepDma);
+        freeVram(gmc, qb.mqdGang, keepDma);
+        rollbackSlotAndProcCtx(keepDma);
+        out->status = quiesced ? GARNET_UMQ_ERR_NOT_READY : GARNET_UMQ_ERR_ABORTED;
+        return quiesced ? kIOReturnNotReady : kUmqKrAborted;
     }
-    table_.slots[slot].hw_mapped       = true;
-    table_.slots[slot].mqd_gpu_va      = mqdVa;
-    table_.slots[slot].proc_ctx_gpu_va = procCtxVa;
-    table_.slots[slot].gang_ctx_gpu_va = gangCtxVa;
-    backing_[slot]                     = b;
-    savedMesIn_[slot]                  = mesIn;
-    IOLockUnlock(lock_);
 
     out->queue_id                  = qid;
     out->status                    = GARNET_UMQ_OK;
     out->doorbell_page_index       = pageIdx;
     out->doorbell_dword_offset     = dbDw;
     out->doorbell_bar2_byte_offset = dbByte;
-    out->doorbell_in_page_offset   = 0u;
+    out->doorbell_in_page_offset   = inPageOff;
     out->map_handle                = RDNA4N_MEM_UMQ_DOORBELL_PAGE;
     return kIOReturnSuccess;
+}
+
+kern_return_t MesUmqManager::drainAndUnmapQueue(const DeviceContext &dev,
+                                                MESContext &mes,
+                                                uint32_t qType,
+                                                uint32_t dbOff,
+                                                uint64_t gangCtx,
+                                                uint32_t ringSizeBytes,
+                                                const UmqQueueBacking &qb,
+                                                bool resetBeforeRemove) {
+    bool drained = true;
+    if (!resetBeforeRemove && qb.rptrCpu && qb.wptrCpu && ringSizeBytes >= GARNET_UMQ_MIN_RING_BYTES) {
+        drained = false;
+        uint64_t lastW = qb.lastObservedWptr;
+#ifdef KERNEL
+        constexpr uint32_t kFastIters  = 100u; // 2 ms @ 20 us
+        constexpr uint32_t kTotalIters = 198u; // + 98 ms @ 1 ms = 100 ms cap
+#else
+        constexpr uint32_t kFastIters  = 2u;
+        constexpr uint32_t kTotalIters = 2u;
+#endif
+        for (uint32_t iter = 0u; iter < kTotalIters; ++iter) {
+            if (dev.graphicsPowerQuarantined()) break;
+            sysmem_rmb();
+            const uint32_t rptr = *qb.rptrCpu;
+            const uint64_t wptr = *qb.wptrCpu;
+            bool moved = false;
+            if (!garnet_umq_ring_busy(rptr, wptr, ringSizeBytes, lastW, &moved)) {
+                drained = true;
+                break;
+            }
+            if (moved) lastW = wptr;
+#ifdef KERNEL
+            if (iter < kFastIters) IODelay(20);
+            else                   IOSleep(1);
+#else
+            (void)kFastIters;
+#endif
+        }
+    }
+
+    ScopedUmqGfxOff gfxGuard(hwOps_, dev);
+    if (!gfxGuard.ok()) return gfxGuard.status;
+    const bool ownsGfxOff = gfxGuard.kernelOwnsGfxOff();
+
+    if (!resetBeforeRemove && drained) {
+        if (callRemoveQueue(dev, mes, qType, dbOff, gangCtx, 0u, ownsGfxOff) == kIOReturnSuccess) {
+            return kIOReturnSuccess;
+        }
+    }
+    const kern_return_t resetKr = callResetQueue(dev, mes, qType, dbOff, gangCtx, ownsGfxOff);
+    if (resetKr != kIOReturnSuccess) return resetKr;
+    const uint32_t rmFlags = mes_remove_umq_after_reset_flags(true, mes.sched_version);
+    return callRemoveQueue(dev, mes, qType, dbOff, gangCtx, rmFlags, ownsGfxOff);
 }
 
 kern_return_t MesUmqManager::destroyQueue(const DeviceContext &dev,
@@ -296,30 +874,62 @@ kern_return_t MesUmqManager::destroyQueue(const DeviceContext &dev,
                                           MESContext &mes,
                                           uint64_t sessionToken,
                                           uint32_t queueId) {
+    if (!inited_ || !lock_ || !opLock_) return kIOReturnNotReady;
+    ScopedUmqLock opGuard(opLock_);
     if (!inited_ || !lock_) return kIOReturnNotReady;
+
     IOLockLock(lock_);
-    const uint32_t slot = garnet_umq_find_by_id(&table_, sessionToken, queueId);
-    if (slot == GARNET_UMQ_SLOT_NONE) {
+    const uint32_t gslot = garnet_umq_find_by_id(&table_, sessionToken, queueId);
+    if (gslot == GARNET_UMQ_SLOT_NONE) {
         IOLockUnlock(lock_);
         return kIOReturnNotFound;
     }
-    const uint32_t qType = mes_queue_type_for(table_.slots[slot].queue_type);
-    const uint32_t dbOff = table_.slots[slot].doorbell_dword_offset;
-    const bool wasMapped = table_.slots[slot].hw_mapped;
-    const bool hung      = table_.quarantined;
-    UmqSlotBacking b     = backing_[slot];
-    backing_[slot]       = UmqSlotBacking{};
-    savedMesIn_[slot]    = MESAddQueueInput{};
-    garnet_umq_release_slot(&table_, slot);
+    const uint32_t sessSlot  = table_.slots[gslot].session_slot;
+    const uint16_t slotPasid = table_.slots[gslot].process_id;
+    const uint32_t qType     = mes_queue_type_for(table_.slots[gslot].queue_type);
+    const uint32_t dbOff     = table_.slots[gslot].doorbell_dword_offset;
+    const uint64_t gangCtx   = table_.slots[gslot].gang_ctx_gpu_va;
+    const uint32_t ringBytes = table_.slots[gslot].ring_size_bytes;
+    const bool wasMapped     = table_.slots[gslot].hw_mapped;
+    const bool hung          = table_.quarantined;
+    UmqQueueBacking qb       = queueBacking_[gslot];
+    table_.slots[gslot].hw_mapped = false;
+    queueBacking_[gslot]    = UmqQueueBacking{};
+    savedMesIn_[gslot]      = MESAddQueueInput{};
     IOLockUnlock(lock_);
 
     bool keepDma = hung;
     kern_return_t rkr = kIOReturnSuccess;
     if (wasMapped && !hung) {
-        rkr = callRemoveQueue(dev, mes, qType, dbOff);
+        rkr = drainAndUnmapQueue(dev, mes, qType, dbOff, gangCtx, ringBytes, qb,
+                                 /*resetBeforeRemove=*/false);
         if (rkr != kIOReturnSuccess) keepDma = true;
     }
-    freeBacking(gmc, b, keepDma);
+    if (qb.gartMapped) {
+        unmapQueueGartPages(qb.wptrGartPageMc, qb.rptrGartPageMc, keepDma);
+    }
+    if (qb.allocated) {
+        freeVram(gmc, qb.mqdGang, keepDma);
+    }
+
+    VRAMAllocation procToFree {};
+    bool retainProc = keepDma;
+    IOLockLock(lock_);
+    if (keepDma) {
+        garnet_umq_tombstone_slot(&table_, gslot);
+        if (sessSlot < GARNET_UMQ_MAX_SESSIONS) {
+            leakedSessionToken_[sessSlot] = sessionToken;
+        }
+    }
+    garnet_umq_release_slot(&table_, gslot);
+    if (!keepDma && wasMapped && slotPasid != 0u && sessSlot < GARNET_UMQ_MAX_SESSIONS &&
+        garnet_umq_session_active_count(&table_, sessionToken) == 0u) {
+        evictedPasid_[sessSlot] = slotPasid;
+    }
+    syncActiveCountLocked();
+    releaseSessionProcCtxLocked(sessSlot, keepDma, &procToFree, &retainProc);
+    IOLockUnlock(lock_);
+    freeVram(gmc, procToFree, retainProc);
     return rkr;
 }
 
@@ -336,12 +946,16 @@ kern_return_t MesUmqManager::lookupSessionDoorbellPage(uint64_t sessionToken,
         IOLockUnlock(lock_);
         return kUmqKrAborted;
     }
-    const uint32_t slot = garnet_umq_find_by_session(&table_, sessionToken);
-    if (slot == GARNET_UMQ_SLOT_NONE || !table_.slots[slot].hw_mapped) {
+    if (table_.s3_quiesced) {
+        IOLockUnlock(lock_);
+        return kIOReturnNotReady;
+    }
+    const uint32_t gslot = garnet_umq_find_mapped_by_session(&table_, sessionToken);
+    if (gslot == GARNET_UMQ_SLOT_NONE) {
         IOLockUnlock(lock_);
         return kUmqKrNotPermitted;
     }
-    const uint64_t byteOff = table_.slots[slot].doorbell_byte_offset;
+    const uint64_t byteOff = table_.slots[gslot].doorbell_byte_offset;
     const uint64_t b2Size  = table_.bar2_size;
     IOLockUnlock(lock_);
 
@@ -357,89 +971,191 @@ bool MesUmqManager::releaseSession(const DeviceContext &dev,
                                    GMCContext &gmc,
                                    MESContext &mes,
                                    uint64_t sessionToken,
-                                   bool forceLeak) {
-    if (!inited_ || !lock_ || sessionToken == 0ull) return true;
-    IOLockLock(lock_);
-    const uint32_t slot = garnet_umq_find_by_session(&table_, sessionToken);
-    if (slot == GARNET_UMQ_SLOT_NONE) {
-        IOLockUnlock(lock_);
-        return true;
-    }
-    const uint32_t qType = mes_queue_type_for(table_.slots[slot].queue_type);
-    const uint32_t dbOff = table_.slots[slot].doorbell_dword_offset;
-    const bool wasMapped = table_.slots[slot].hw_mapped;
-    const bool hung      = table_.quarantined || forceLeak;
-    UmqSlotBacking b     = backing_[slot];
-    backing_[slot]       = UmqSlotBacking{};
-    savedMesIn_[slot]    = MESAddQueueInput{};
-    garnet_umq_release_slot(&table_, slot);
-    IOLockUnlock(lock_);
+                                   bool forceLeak,
+                                   bool preserveLeakRecord,
+                                   bool resetBeforeRemove) {
+    if (!inited_ || !lock_ || !opLock_ || sessionToken == 0ull) return true;
+    ScopedUmqLock opGuard(opLock_);
+    if (!inited_ || !lock_) return true;
 
-    bool keepDma = hung;
-    if (wasMapped && !hung) {
-        if (callRemoveQueue(dev, mes, qType, dbOff) != kIOReturnSuccess) {
-            keepDma = true;
+    bool allClean = true;
+    for (;;) {
+        IOLockLock(lock_);
+        const uint32_t gslot = garnet_umq_find_by_session(&table_, sessionToken);
+        if (gslot == GARNET_UMQ_SLOT_NONE) {
+            IOLockUnlock(lock_);
+            break;
+        }
+        const uint32_t sessSlot  = table_.slots[gslot].session_slot;
+        const uint16_t slotPasid = table_.slots[gslot].process_id;
+        const uint32_t qType     = mes_queue_type_for(table_.slots[gslot].queue_type);
+        const uint32_t dbOff     = table_.slots[gslot].doorbell_dword_offset;
+        const uint64_t gangCtx   = table_.slots[gslot].gang_ctx_gpu_va;
+        const uint32_t ringBytes = table_.slots[gslot].ring_size_bytes;
+        const bool wasMapped     = table_.slots[gslot].hw_mapped;
+        const bool hung          = table_.quarantined || forceLeak;
+        UmqQueueBacking qb       = queueBacking_[gslot];
+        table_.slots[gslot].hw_mapped = false;
+        queueBacking_[gslot]    = UmqQueueBacking{};
+        savedMesIn_[gslot]      = MESAddQueueInput{};
+        IOLockUnlock(lock_);
+
+        bool keepDma = hung;
+        if (wasMapped && !hung) {
+            if (drainAndUnmapQueue(dev, mes, qType, dbOff, gangCtx, ringBytes, qb,
+                                   resetBeforeRemove) != kIOReturnSuccess) {
+                keepDma = true;
+            }
+        }
+        if (qb.gartMapped) {
+            unmapQueueGartPages(qb.wptrGartPageMc, qb.rptrGartPageMc, keepDma);
+        }
+        if (qb.allocated) {
+            freeVram(gmc, qb.mqdGang, keepDma);
+        }
+        if (keepDma) allClean = false;
+
+        VRAMAllocation procToFree {};
+        bool retainProc = keepDma;
+        IOLockLock(lock_);
+        if (keepDma) {
+            garnet_umq_tombstone_slot(&table_, gslot);
+            if (preserveLeakRecord && sessSlot < GARNET_UMQ_MAX_SESSIONS) {
+                leakedSessionToken_[sessSlot] = sessionToken;
+            }
+        } else if (wasMapped && slotPasid != 0u && sessSlot < GARNET_UMQ_MAX_SESSIONS) {
+            evictedPasid_[sessSlot] = slotPasid;
+        }
+        garnet_umq_release_slot(&table_, gslot);
+        syncActiveCountLocked();
+        releaseSessionProcCtxLocked(sessSlot, keepDma, &procToFree, &retainProc);
+        IOLockUnlock(lock_);
+        freeVram(gmc, procToFree, retainProc);
+    }
+    IOLockLock(lock_);
+    for (uint32_t s = 0u; s < GARNET_UMQ_MAX_SESSIONS; ++s) {
+        if (leakedSessionToken_[s] == sessionToken) {
+            if (!preserveLeakRecord) {
+                leakedSessionToken_[s] = 0ull;
+            }
+            allClean = false;
         }
     }
-    freeBacking(gmc, b, keepDma);
-    return !keepDma;
+    IOLockUnlock(lock_);
+    return allClean;
 }
 
 void MesUmqManager::s3Quiesce(const DeviceContext &dev, MESContext &mes) {
+    if (!inited_ || !lock_ || !opLock_) return;
+    ScopedUmqLock opGuard(opLock_);
     if (!inited_ || !lock_) return;
+
     IOLockLock(lock_);
     table_.s3_quiesced = true;
-    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_SLOTS; ++i) {
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
         if (!table_.slots[i].active || !table_.slots[i].hw_mapped) continue;
-        const uint32_t qType = mes_queue_type_for(table_.slots[i].queue_type);
-        const uint32_t dbOff = table_.slots[i].doorbell_dword_offset;
+        const uint32_t qType     = mes_queue_type_for(table_.slots[i].queue_type);
+        const uint32_t dbOff     = table_.slots[i].doorbell_dword_offset;
+        const uint64_t gangCtx   = table_.slots[i].gang_ctx_gpu_va;
+        const uint32_t ringBytes = table_.slots[i].ring_size_bytes;
+        const UmqQueueBacking qb = queueBacking_[i];
         table_.slots[i].hw_mapped = false;
         IOLockUnlock(lock_);
-        (void)callRemoveQueue(dev, mes, qType, dbOff);
+        (void)drainAndUnmapQueue(dev, mes, qType, dbOff, gangCtx, ringBytes, qb,
+                                 /*resetBeforeRemove=*/false);
         IOLockLock(lock_);
     }
     IOLockUnlock(lock_);
 }
 
 void MesUmqManager::s3Resume(const DeviceContext &dev, GMCContext &gmc, MESContext &mes) {
+    if (!inited_ || !lock_ || !opLock_) return;
+    ScopedUmqLock opGuard(opLock_);
     if (!inited_ || !lock_) return;
+
     IOLockLock(lock_);
     if (table_.quarantined) {
         IOLockUnlock(lock_);
         return;
     }
-    table_.s3_quiesced = false;
-    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_SLOTS; ++i) {
+
+    // Keep table_.s3_quiesced = true across the entire resume loop so no reader or
+    // concurrent caller observes half-restored state until every queue finishes resuming.
+    for (uint32_t s = 0u; s < GARNET_UMQ_MAX_SESSIONS; ++s) {
+        if (!sessionBacking_[s].allocated || sessionBacking_[s].retainOnRelease) continue;
+        zeroVramRange(dev, gmc, sessionBacking_[s].procCtx, kProcCtxVramBytes);
+    }
+
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
         if (!table_.slots[i].active || table_.slots[i].hw_mapped) continue;
-        const uint32_t qid = table_.slots[i].queue_id;
+        const uint32_t qid      = table_.slots[i].queue_id;
+        const uint32_t sessSlot = table_.slots[i].session_slot;
+        const uint64_t sessTok  = table_.slots[i].session_token;
         const MESAddQueueInput mesIn = savedMesIn_[i];
-        populateMqdVramLocked(dev, gmc, table_.slots[i], backing_[i]);
+        const UmqQueueBacking qbSnap = queueBacking_[i];
+        if (qbSnap.allocated && qbSnap.mqdGang.size >= kQueueVramBytes) {
+            VRAMAllocation gangOnly = qbSnap.mqdGang;
+            gangOnly.gpu_va += GARNET_UMQ_PAGE_BYTES;
+            gangOnly.size   -= GARNET_UMQ_PAGE_BYTES;
+            zeroVramRange(dev, gmc, gangOnly, GARNET_UMQ_PAGE_BYTES);
+            populateMqdVramLocked(dev, gmc, table_.slots[i], qbSnap);
+        }
         IOLockUnlock(lock_);
 
-        const kern_return_t mkr = callAddQueue(dev, mes, mesIn);
+        uint64_t remapWptrMc = 0ull, remapRptrMc = 0ull;
+        kern_return_t mkr = mapQueueGartPages(
+            i, qbSnap.wptrPhysPage, qbSnap.rptrPhysPage, &remapWptrMc, &remapRptrMc);
+        if (mkr == kIOReturnSuccess) {
+            ScopedUmqGfxOff gfxGuard(hwOps_, dev);
+            mkr = gfxGuard.ok()
+                ? callAddQueue(dev, mes, mesIn, gfxGuard.kernelOwnsGfxOff())
+                : gfxGuard.status;
+        }
 
         IOLockLock(lock_);
-        if (!table_.slots[i].active || table_.slots[i].queue_id != qid) {
-            // Closed concurrently during resume: remove if we re-added it.
-            if (mkr == kIOReturnSuccess) {
-                IOLockUnlock(lock_);
-                (void)callRemoveQueue(dev, mes, mesIn.queue_type, mesIn.doorbell_offset);
-                IOLockLock(lock_);
+        if (mkr == kIOReturnSuccess && !table_.quarantined &&
+            table_.slots[i].active && table_.slots[i].queue_id == qid) {
+            table_.slots[i].hw_mapped       = true;
+            queueBacking_[i].wptrGartPageMc = remapWptrMc;
+            queueBacking_[i].rptrGartPageMc = remapRptrMc;
+            queueBacking_[i].gartMapped     = true;
+            if (queueBacking_[i].wptrCpu) {
+                sysmem_rmb();
+                queueBacking_[i].lastObservedWptr       = *queueBacking_[i].wptrCpu;
+                queueBacking_[i].lastObservedGfxOffWptr = queueBacking_[i].lastObservedWptr;
             }
-            continue;
-        }
-        if (mkr == kIOReturnSuccess && !table_.quarantined) {
-            table_.slots[i].hw_mapped = true;
         } else {
-            // Re-add failed: cleanly release the slot so the session is never permanently wedged.
-            UmqSlotBacking b = backing_[i];
-            backing_[i]    = UmqSlotBacking{};
-            savedMesIn_[i] = MESAddQueueInput{};
+            // Re-add failed (or quarantined mid-resume): release slot; tombstone & retain DMA if MES mapped it.
+            const bool keepDma = (mkr == kIOReturnSuccess);
+            UmqQueueBacking qb = queueBacking_[i];
+            queueBacking_[i]   = UmqQueueBacking{};
+            savedMesIn_[i]     = MESAddQueueInput{};
+            if (keepDma) {
+                garnet_umq_tombstone_slot(&table_, i);
+                if (sessSlot < GARNET_UMQ_MAX_SESSIONS) {
+                    leakedSessionToken_[sessSlot] = sessTok;
+                }
+            }
             garnet_umq_release_slot(&table_, i);
+            syncActiveCountLocked();
+            VRAMAllocation procToFree {};
+            bool retainProc = keepDma;
+            releaseSessionProcCtxLocked(sessSlot, keepDma, &procToFree, &retainProc);
             IOLockUnlock(lock_);
-            freeBacking(gmc, b, /*retain=*/false);
+            if (qb.gartMapped || remapWptrMc != 0ull || remapRptrMc != 0ull) {
+                const uint64_t umW = remapWptrMc ? remapWptrMc : qb.wptrGartPageMc;
+                const uint64_t umR = remapRptrMc ? remapRptrMc : qb.rptrGartPageMc;
+                unmapQueueGartPages(umW, umR, keepDma);
+            }
+            if (qb.allocated) {
+                freeVram(gmc, qb.mqdGang, keepDma);
+            }
+            freeVram(gmc, procToFree, retainProc);
             IOLockLock(lock_);
         }
+    }
+    if (!table_.quarantined) {
+        table_.s3_quiesced = false;
     }
     IOLockUnlock(lock_);
 }

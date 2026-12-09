@@ -1,69 +1,46 @@
-# GarnetAccel (`org.garnet.accel`) Installation Notes
+# `GarnetAccel` (`org.garnet.accel`) installation notes (v0.2.5)
 
-Never overwrite a running Auxiliary Kernel Extension bundle in `/Library/Extensions/` while loaded; bump to the new versioned directory, remove superseded auxiliary kext bundles if present, rebuild the Aux KC, and load explicitly:
+`GarnetAccel.kext` (`org.garnet.accel`, version `0.2.5`) attaches `GarnetAccelerator` directly to the GPU's `IOPCIDevice` via `IOPropertyMatch` (`Garnet,AccelLink`), exposes the `'GRNT'` native user client (ABI `2.1`), and pairs with `Garnet.kext` (`org.garnet.driver`) and `/Library/GPUBundles/GarnetMetal.bundle`.
+
+Never overwrite a running Auxiliary Kernel Extension bundle in `/Library/Extensions/` while it is loaded. In AuxKC mode, replace the bundle cleanly, remove any superseded auxiliary kext bundle, rebuild only the AuxKC, and verify before rebooting:
 
 NEVER `kmutil install --update-all`
 
-## 0.0.8 (native error preservation at IOService 5-arg newUserClient; direct IOPCIDevice link)
+Use `Garnet.app` or `tools/rdna4/install-native.sh` for normal installation; the steps below document the underlying manual layout for `v0.2.5`.
 
-1. Remove any previous `GarnetAccel*.kext` from `/Library/Extensions/` once rebooted safely, and stage `build/GarnetAccel.kext` as `/Library/Extensions/GarnetAccel.kext`.
-2. Verify ownership (`root:wheel`), `755` permissions, `xattr -cr`, and run `verify.sh` after boot (`GarnetDriver` offers `Garnet,AccelLink` directly on `IOPCIDevice`).
+## Full SIP (`0x00000000`) BootKC mode (recommended)
 
-## 0.0.7 (M6 Stage 1a: multi-display framebuffer latch `garnet-m6=1`)
+Full SIP BootKC mode injects late-binding builds of `Garnet.kext` and `GarnetAccel.kext` directly from OpenCore `EFI/OC/Kexts/` with zero `/Library/Extensions/` kexts and no AuxKC.
 
-1. Back up the pre-install Aux KC to `backup/auxkc-pre-0.0.7` before modifying `/Library/Extensions/`.
-2. Move `/Library/Extensions/GarnetAccel-0.0.6.kext` out of `/Library/Extensions/` and install the new build at `/Library/Extensions/GarnetAccel-0.0.7.kext`:
-   - `sudo cp -R build/GarnetAccel.kext /Library/Extensions/GarnetAccel-0.0.7.kext && sudo chown -R root:wheel /Library/Extensions/GarnetAccel-0.0.7.kext`
-   - `sudo chmod -R go-w /Library/Extensions/GarnetAccel-0.0.7.kext`
-   - `sudo xattr -cr /Library/Extensions/GarnetAccel-0.0.7.kext`
-3. Rebuild the Aux KC (Step 4b): approve System Settings Privacy & Security if prompted (`org.garnet.accel` is preserved), NEVER `kmutil install --update-all`.
-4. Boot with `stage17-native-1440-metal-disp-amfi-m6.plist` (`garnet-m6=1`), then load and activate in order:
-   - `sudo kmutil load -p /Library/Extensions/GarnetAccel-0.0.7.kext`
-   - `accel fbpublish 2`
-   - `accel pipeadopt`
-   - `accel pipeagdc 1`
-   - `accel m6stat`
-5. Verify `/Library/Extensions/GarnetAccel-0.0.7.kext` via `verify.sh` (`org.garnet.driver` boot-loaded from ESP, auxiliary kext loaded).
+1. Build or obtain the late-binding BootKC kexts (`GARNET_BOOTKC_LATEBIND=1` for `src/garnet-accel`, `GARNET_BOOTKC_LATEBIND=1 GARNET_EMBED_FW=0` for `src/garnet`), staged under `optional/bootkc/` in a `GARNET_BUILD_BOOTKC=1` release payload alongside externalized SHA-256 firmware under `firmware/`.
+2. Run the matched installer in BootKC mode:
 
-    Kill switch at any time: boot-arg `garnet-aux=0` (both framebuffers refuse to start). With garnet-m6=1 they START only when the routing guard is active.
+   ```sh
+   sudo bash tools/rdna4/install-native.sh --mode bootkc /Volumes/EFI
+   ```
 
-## 0.0.6 (Run B: Monitor A display index 2 personality + ABI 2 snapshot)
+   This copies `optional/bootkc/Garnet.kext` and `optional/bootkc/GarnetAccel.kext` into `EFI/OC/Kexts/`, stages `/Library/Application Support/Garnet/firmware/`, installs `/Library/GPUBundles/GarnetMetal.bundle`, sets `csr-active-config` to `AAAAAA==` (`0x00000000`), and leaves `/Library/Extensions/` untouched.
+3. Reboot, then verify IORegistry attachment (`GarnetAccelerator` on `IOPCIDevice`) and self-checks with `garnetctl verify`.
 
-1. Back up the pre-install Aux KC to `backup/auxkc-pre-0.0.6`.
-2. Install to `/Library/Extensions/GarnetAccel-0.0.6.kext`:
-   - `sudo cp -R build/GarnetAccel.kext /Library/Extensions/GarnetAccel-0.0.6.kext && sudo chown -R root:wheel /Library/Extensions/GarnetAccel-0.0.6.kext`
-   - `sudo chmod -R go-w /Library/Extensions/GarnetAccel-0.0.6.kext`
-   - `sudo xattr -cr /Library/Extensions/GarnetAccel-0.0.6.kext`
-3. Rebuild the Aux KC (Step 4b); NEVER `kmutil install --update-all`.
-4. Load the new kext:
-   - `sudo kmutil load -p /Library/Extensions/GarnetAccel-0.0.6.kext`
-5. Run B display activation order for Monitor B (`2`) and Monitor A (`1`):
-   - `fbhold 2`
-   - `fbhold 1`
-   - `fbpublish 2`
-   - `fbpublish 1`
-   - `sudo killall -9 WindowServer`
-6. Inspect `/Library/Extensions/GarnetAccel-0.0.6.kext` registration in IORegistry (`GarnetFramebuffer` on `GarnetDisplayNub` index 1 and 2).
+## AuxKC mode (`SIP 0x0003`)
 
-    Kill switch at any time: boot-arg `garnet-aux=0` (both framebuffers refuse to start). The framebuffers also refuse to start with boot-arg garnet-metal-ws present.
+AuxKC mode installs `Garnet.kext` (with embedded firmware) and `GarnetAccel.kext` into `/Library/Extensions/` with SSV sealed (`csr-active-config` `AwAAAA==` = `0x0003`) and links them into the Auxiliary Kernel Collection without a `Lilu.kext` dependency.
 
-## 0.0.5 (G6: accelerator `'GRNT'` native user client route)
+1. Confirm `GarnetAccel.kext` matches the target macOS build's `IOAcceleratorFamily2` layout fingerprint (`variants/index.json`, 15-class check via `tools/ioaccel-layout/`).
+2. Remove any superseded `GarnetAccel*.kext` from `/Library/Extensions/` after booting safely (or via `tools/rdna4/uninstall-native.sh`), then stage `GarnetAccel.kext` at `/Library/Extensions/GarnetAccel.kext`:
 
-1. Back up the pre-install Aux KC to `backup/auxkc-pre-0.0.5`.
-2. Install to `/Library/Extensions/GarnetAccel-0.0.5.kext`:
-   - `sudo cp -R build/GarnetAccel.kext /Library/Extensions/GarnetAccel-0.0.5.kext && sudo chown -R root:wheel /Library/Extensions/GarnetAccel-0.0.5.kext`
-   - `sudo chmod -R go-w /Library/Extensions/GarnetAccel-0.0.5.kext`
-   - `sudo xattr -cr /Library/Extensions/GarnetAccel-0.0.5.kext`
-3. Rebuild the Aux KC (Step 4b); NEVER `kmutil install --update-all`.
-4. Load and verify the new kext:
-   - `sudo kmutil load -p /Library/Extensions/GarnetAccel-0.0.5.kext`
-   - Verify `/Library/Extensions/GarnetAccel-0.0.5.kext` via `verify.sh` and confirm sandboxed clients open `'GRNT'` on `GarnetAccelerator`.
+   ```sh
+   sudo cp -R build/GarnetAccel.kext /Library/Extensions/GarnetAccel.kext
+   sudo chown -R root:wheel /Library/Extensions/GarnetAccel.kext
+   sudo chmod -R go-w /Library/Extensions/GarnetAccel.kext
+   sudo xattr -cr /Library/Extensions/GarnetAccel.kext
+   ```
 
-    Kill switch at any time: boot-arg `garnet-aux=0` (a 'GRNT' open on the accelerator then returns kIOReturnUnsupported).
+3. Rebuild the AuxKC via `garnetctl rebuild-aux` or `tools/rdna4/install-native.sh --mode auxkc /Volumes/EFI` (approve System Settings Privacy & Security if prompted; foreign AuxKC extensions are preserved). NEVER `kmutil install --update-all`.
+4. Reboot and verify with `garnetctl verify` (`org.garnet.driver` and `org.garnet.accel` loaded, `GarnetAccelerator` linked directly on `IOPCIDevice`, and sandboxed clients able to open `'GRNT'`).
 
-## 0.0.4 (M5: Monitor B secondary `IOFramebuffer` on `GarnetDisplayNub`)
+## Kill switch and recovery
 
-1. Install at the NEW Aux KC path `/Library/Extensions/GarnetAccel-0.0.4.kext` (`0.0.4`, reusing approved bundle identifier `org.garnet.accel`).
-2. Rebuild only the Aux KC collection for `/Library/Extensions/GarnetAccel-0.0.4.kext`:
-   NEVER `kmutil install --update-all` (see step 4b).
-3. Load with `sudo kmutil load -p /Library/Extensions/GarnetAccel-0.0.4.kext`.
+- Boot argument `garnet-aux=0` prevents `GarnetAccel` services from starting (returning `kIOReturnUnsupported` for `'GRNT'` opens on the accelerator).
+- Boot argument `garnet=0` disables the entire Garnet stack without modifying disk files.
+- If a bad build prevents desktop login, `GarnetBootWatchdog` auto-parks after two incomplete boots, or you can boot `GarnetRecover.efi` from the OpenCore picker (`[1]` one-shot safe boot, `[2]` safe boot and uninstall).

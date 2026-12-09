@@ -89,7 +89,13 @@ static NSData *reflectionReply(id compiler, id function, NSUInteger options,
         fail(@"reflection compiler callback deadline");
     if (status) *status = code;
     if (message) *message = failure;
-    if (!reply) fail(@"reflection compiler returned a null dispatch object");
+    const BOOL wantStitch = ((options & 0x20000000u) != 0u) ||
+        ([function respondsToSelector:@selector(functionType)] &&
+         [(id<MTLFunction>)function functionType] == MTLFunctionTypeVisible);
+    if (!reply) {
+        if (wantStitch) fail(@"stitching reflection compiler returned a null dispatch object");
+        return nil;
+    }
     const void *bytes = NULL;
     size_t length = 0;
     dispatch_data_t mapped = dispatch_data_create_map(reply, &bytes, &length);
@@ -300,8 +306,13 @@ int main(int argc, const char *argv[]) {
             for (NSUInteger n = 0; n < 2; ++n) {
                 NSData *missing = reflectionReply(compiler, n ? [NSObject new] : nil,
                     n ? 0x20000000u : 0, &replyStatus, &replyError);
-                if (!replyStatus || ![missing isEqualToData:visibleDefault] || !replyError.length)
-                    fail(@"missing reflection data did not return a valid zero-record error container");
+                if (n == 0) {
+                    if (!replyStatus || missing != nil || !replyError.length)
+                        fail(@"non-stitching missing reflection data must return nil instead of MTLPSBIN");
+                } else {
+                    if (!replyStatus || ![missing isEqualToData:visibleDefault] || !replyError.length)
+                        fail(@"missing stitching reflection data did not return a valid zero-record error container");
+                }
             }
             [compiler reflectionWithFunction:visible options:0 sync:YES binaryArchives:nil completionHandler:nil];
             [compiler reflectionWithFunction:malformed options:0x20000000u sync:YES pipelineLibrary:nil completionHandler:nil];

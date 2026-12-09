@@ -49,7 +49,7 @@ struct MockDet {
 		stallDet2 = false;
 		injectUnderflow = false;
 		maxLiveCrbSum = 0u;
-		// Live RX 9060 XT boot readings:
+		// Reference Navi 44 boot readings:
 		regs[kSeg2 + rdna4det::kSeg2Otg0Control] = 0x00010001u;
 		regs[kSeg2 + rdna4det::kSeg2Otg0Control + 1u * rdna4det::kSeg2OtgStride] = 0u;
 		regs[kSeg2 + rdna4det::kSeg2Otg0Control + 2u * rdna4det::kSeg2OtgStride] = 0u;
@@ -125,7 +125,7 @@ struct MockDet {
 int main() {
 	using namespace rdna4det;
 
-	// 1. Live RX 9060 XT boot state expands DET0 3 -> 9 (576 KiB), shrinking DET1..3 first.
+	// 1. Reference Navi 44 boot state expands DET0 3 -> 9 (576 KiB), shrinking DET1..3 first.
 	{
 		MockDet m;
 		m.initLiveRx9060Xt();
@@ -406,6 +406,299 @@ int main() {
 		m.invalidRead = kSeg2WmUrgA;
 		expect(!force_wm_propagate_to_pipes(m.makeHw()) && m.writeOrder.empty(),
 		       "unreadable DATA_URGENCY_WATERMARK_A fails closed");
+	}
+
+	// 10. Single-pipe 21-seg CRB and 2-pipe ODM DET split/teardown transitions.
+	{
+		for (uint32_t pipe = 0u; pipe < kNumPipes; ++pipe) {
+			const auto sp = plan_single_pipe_crb(pipe, 5u);
+			expect(sp.status == kOk && sp.compbufSegs == 5u && sp.detSegs[pipe] == 16u,
+			       "plan_single_pipe_crb allocates 16 DET + 5 COMPBUF = 21 segs on any pipe");
+			const uint32_t partner = (pipe + 1u) % kNumPipes;
+			const auto odm = plan_odm_split_crb(pipe, partner, 5u);
+			expect(odm.status == kOk && odm.compbufSegs == 5u &&
+			       odm.detSegs[pipe] == 8u && odm.detSegs[partner] == 8u,
+			       "plan_odm_split_crb splits remaining 16 segs symmetrically (8+8)");
+		}
+		expect(plan_single_pipe_crb(0u, 5u, 17u).status == kSkippedBudget,
+		       "plan_single_pipe_crb rejects target > 21 - compbuf");
+		expect(plan_odm_split_crb(1u, 1u, 5u).status == kSkippedBudget,
+		       "plan_odm_split_crb rejects identical primary/partner pipes");
+		expect(plan_odm_split_crb(0u, 1u, 5u, 9u, 8u).status == kSkippedBudget,
+		       "plan_odm_split_crb rejects primary+partner+compbuf > 21");
+
+		// Live 1-pipe (16+5=21) -> 2-pipe ODM (8+8+5=21) -> 1-pipe (16+5=21) shrink-before-grow proof.
+		MockDet m;
+		m.initLiveRx9060Xt();
+		const auto singlePlan = plan_single_pipe_crb(2u, 5u);
+		const auto odmPlan    = plan_odm_split_crb(2u, 3u, 5u);
+		expect(program_multi_pipe_det(m.makeHw(), singlePlan) == kOk,
+		       "initial 1-pipe 21-seg commit on pipe 2 succeeds");
+		expect(m.maxLiveCrbSum <= kHardwareCrbBudgetSegs,
+		       "initial 1-pipe commit stays <= 21 CRB segments");
+
+		m.writeOrder.clear();
+		m.maxLiveCrbSum = 0u;
+		expect(program_multi_pipe_det(m.makeHw(), odmPlan) == kOk,
+		       "1-pipe -> 2-pipe ODM DET split (pipe 2 + pipe 3) commits cleanly");
+		expect(m.writeOrder.size() == 2u &&
+		       m.writeOrder[0] == kSeg2Det0Ctrl + 2u &&
+		       m.writeOrder[1] == kSeg2Det0Ctrl + 3u,
+		       "ODM enter shrinks pipe 2 (16->8) BEFORE growing pipe 3 (0->8)");
+		expect(m.maxLiveCrbSum <= kHardwareCrbBudgetSegs && m.deniedWrites == 0u,
+		       "ODM enter never exceeds 21 CRB segments");
+
+		m.writeOrder.clear();
+		m.maxLiveCrbSum = 0u;
+		expect(program_multi_pipe_det(m.makeHw(), singlePlan) == kOk,
+		       "2-pipe ODM -> 1-pipe DET teardown commits cleanly");
+		expect(m.writeOrder.size() == 2u &&
+		       m.writeOrder[0] == kSeg2Det0Ctrl + 3u &&
+		       m.writeOrder[1] == kSeg2Det0Ctrl + 2u,
+		       "ODM exit shrinks partner pipe 3 (8->0) BEFORE growing pipe 2 (8->16)");
+		expect(m.maxLiveCrbSum <= kHardwareCrbBudgetSegs && m.deniedWrites == 0u,
+		       "ODM exit never exceeds 21 CRB segments");
+	}
+
+	// 11. Inactive secondary pipe DET programming (Phase 0 & Phase 1), 2:1 ODM partner pipe
+	//     detection, 60 Hz delayed active shrink (25 ms within 50 ms budget), and DetDiag.
+	{
+		struct DualDisplayMock {
+			std::unordered_map<uint32_t, uint32_t> regs;
+			uint32_t elapsedUs = 0u;
+			uint32_t delayCalls = 0u;
+			uint32_t pendingPipe = UINT32_MAX;
+			uint32_t pendingTarget = 0u;
+			uint32_t latchAtUs = 0u;
+			bool inactiveKeepsZeroCur = true;
+
+			void init() {
+				regs.clear();
+				elapsedUs = 0u;
+				delayCalls = 0u;
+				pendingPipe = UINT32_MAX;
+				pendingTarget = 0u;
+				latchAtUs = 0u;
+				inactiveKeepsZeroCur = true;
+				regs[kSeg2Otg0Control + 0u * kSeg2OtgStride] = kOtgActiveMask;
+				regs[kSeg2Otg0Control + 1u * kSeg2OtgStride] = 0u;
+				regs[kSeg2Otg0Control + 2u * kSeg2OtgStride] = 0u;
+				regs[kSeg2Otg0Control + 3u * kSeg2OtgStride] = 0u;
+				regs[kSeg2Optc0DataSrcSel + 0u * kSeg2OdmStride] = 0u;
+				regs[kSeg2CompbufCtrl] = 0x00040505u;
+				regs[kSeg2Det0Ctrl + 0u] = 0x00001010u; // active primary 16 segs
+				regs[kSeg2Det0Ctrl + 1u] = 0x00000000u; // cold-off secondary
+				regs[kSeg2Det0Ctrl + 2u] = 0x00000000u;
+				regs[kSeg2Det0Ctrl + 3u] = 0x00000000u;
+			}
+
+			uint32_t rd(uint32_t off) {
+				if (pendingPipe < kNumPipes && off == kSeg2Det0Ctrl + pendingPipe &&
+				    elapsedUs >= latchAtUs) {
+					regs[off] = (pendingTarget << kDetCurShift) | pendingTarget;
+					pendingPipe = UINT32_MAX;
+				}
+				auto it = regs.find(off);
+				return (it != regs.end()) ? it->second : 0u;
+			}
+
+			bool wr(uint32_t off, uint32_t val) {
+				if (off == kSeg2CompbufCtrl) {
+					const uint32_t req = val & kDetSizeMask;
+					const uint32_t st = regs[off] & 0x80040000u;
+					regs[off] = st | (val & 0x0001001fu) | (req << kDetCurShift);
+					return true;
+				}
+				if (off >= kSeg2Det0Ctrl && off < kSeg2Det0Ctrl + kNumPipes) {
+					const uint32_t pipe = off - kSeg2Det0Ctrl;
+					const uint32_t req = val & kDetSizeMask;
+					const bool otgOn = (regs[kSeg2Otg0Control + pipe * kSeg2OtgStride] & kOtgActiveMask) != 0u;
+					if (pipe == pendingPipe) {
+						// Active pipe shrink latches only after latchAtUs (simulating 60 Hz VUPDATE).
+						regs[off] = (regs[off] & kDetCurMask) | req;
+						pendingTarget = req;
+						return true;
+					}
+					if (!otgOn && inactiveKeepsZeroCur) {
+						// Real DCN 4.01 silicon: inactive pipe accepts SIZE while SIZE_CURRENT stays 0.
+						regs[off] = req;
+						return true;
+					}
+					regs[off] = (req << kDetCurShift) | req;
+					return true;
+				}
+				regs[off] = val;
+				return true;
+			}
+
+			Hw hw() {
+				return Hw {
+					this,
+					[](void *c, uint32_t off) -> uint32_t { return static_cast<DualDisplayMock *>(c)->rd(off); },
+					[](void *c, uint32_t off, uint32_t val) -> bool { return static_cast<DualDisplayMock *>(c)->wr(off, val); },
+					[](void *c, uint32_t us) {
+						auto *m = static_cast<DualDisplayMock *>(c);
+						m->elapsedUs += us;
+						++m->delayCalls;
+					},
+				};
+			}
+		};
+
+		// (a1) Phase-1 grow on inactive secondary pipe (0 -> 6) with DET1_SIZE_CURRENT staying 0,
+		//      combined with 60 Hz active primary shrink (16 -> 10) latching at 25 ms.
+		{
+			DualDisplayMock dm;
+			dm.init();
+			dm.pendingPipe = 0u;
+			dm.latchAtUs = 25000u; // 25 ms (> old 20 ms limit, within new 50 ms budget)
+			const auto dualPlan = plan_crb_distribution(0x3u, 5u, { 10u, 6u, 0u, 0u });
+			DetDiag diag {};
+			expect(program_multi_pipe_det(dm.hw(), dualPlan, kDetPollBudgetUs, &diag) == kOk,
+			       "60 Hz primary shrink at 25 ms + inactive secondary grow (0->6, cur==0) succeeds");
+			expect(dm.regs[kSeg2Det0Ctrl + 0u] == 0x00000A0Au &&
+			       dm.regs[kSeg2Det0Ctrl + 1u] == 0x00000006u,
+			       "primary DET0 latched 0xA0A and inactive secondary DET1 accepted 0x0006");
+			expect(dm.delayCalls < 200u, "adaptive 10 us -> 1000 us stepping avoids 2500 busy-spin ticks");
+		}
+
+		// (a2) Phase-0 inactive secondary pipe: UEFI 0x0003 -> target=3 and 0x0008 -> target=6.
+		{
+			DualDisplayMock dm;
+			dm.init();
+			dm.regs[kSeg2Det0Ctrl + 0u] = 0x00000909u;
+			dm.regs[kSeg2Det0Ctrl + 1u] = 0x00000003u; // UEFI inactive size=3, cur=0
+			const auto keep3 = plan_crb_distribution(0x3u, 5u, { 13u, 3u, 0u, 0u });
+			expect(program_multi_pipe_det(dm.hw(), keep3) == kOk &&
+			       dm.regs[kSeg2Det0Ctrl + 1u] == 0x00000003u,
+			       "Phase-0 inactive pipe 0x0003 -> target=3 succeeds without timeout");
+
+			dm.init();
+			dm.regs[kSeg2Det0Ctrl + 0u] = 0x00000808u;
+			dm.regs[kSeg2Det0Ctrl + 1u] = 0x00000008u; // inactive size=8, cur=0 -> shrink to 6
+			const auto shrink6 = plan_crb_distribution(0x3u, 5u, { 10u, 6u, 0u, 0u });
+			expect(program_multi_pipe_det(dm.hw(), shrink6) == kOk &&
+			       dm.regs[kSeg2Det0Ctrl + 1u] == 0x00000006u,
+			       "Phase-0 inactive pipe 0x0008 -> target=6 succeeds with cur=0 <= target");
+		}
+
+		// (b) 2:1 ODM partner pipe: OTG1==0, ODM0_OPTC_DATA_SOURCE_SELECT routes pipe 1 ->
+		//     pipe 1 MUST be treated as active and fail closed if DET1_SIZE_CURRENT stalls at 0!
+		{
+			DualDisplayMock dm;
+			dm.init();
+			dm.regs[kSeg2Optc0DataSrcSel + 0u * kSeg2OdmStride] = 1u | (0u << 16u) | (1u << 20u);
+			const auto odmPlan = plan_odm_split_crb(0u, 1u, 5u);
+			DetDiag diag {};
+			expect(program_multi_pipe_det(dm.hw(), odmPlan, kDetPollBudgetUs, &diag) == kPollTimeout,
+			       "2:1 ODM partner pipe (OTG1=0) is treated as active and fails closed when DET1_CUR stalls");
+			expect(diag.failedBlock == 1u && diag.growPhase && diag.targetSegs == 8u &&
+			       diag.rawBefore == 0u && diag.rawAfter == 8u && diag.otgCtrl == 0u &&
+			       diag.compbufAfter == 0x00040505u,
+			       "DetDiag captures exact ODM partner failure block, phase, target, raw regs, and otgCtrl");
+		}
+
+		// (c) Stalled inactive target=0 shrink (cur=3 > target=0) still fails closed before grow
+		//     and populates DetDiag accurately.
+		{
+			MockDet m;
+			m.initLiveRx9060Xt();
+			m.stallDet2 = true;
+			const auto single21 = plan_crb_distribution(0x1u, 5u, { 16u, 0u, 0u, 0u });
+			DetDiag diag {};
+			expect(program_multi_pipe_det(m.makeHw(), single21, kDetPollBudgetUs, &diag) == kPollTimeout,
+			       "stalled inactive DET2 target=0 (cur=3) fails closed with kPollTimeout");
+			expect(diag.failedBlock == 2u && !diag.growPhase && diag.targetSegs == 0u &&
+			       diag.rawBefore == 0x00000003u && diag.rawAfter == 0x00000300u &&
+			       diag.otgCtrl == 0u,
+			       "DetDiag records exact shrink-phase failure metadata on stalled DET2");
+		}
+
+		// (d) expand_single_pipe_det respects cross-mapped HUBP != OTG and refuses 2:1 ODM combine.
+		{
+			MockDet m;
+			m.initLiveRx9060Xt();
+			for (uint32_t p = 0u; p < kNumPipes; ++p) {
+				m.regs[kSeg2 + kSeg2Otg0Control + p * kSeg2OtgStride] = (p == 2u) ? 0x00010001u : 0u;
+				m.regs[kSeg2 + kSeg2Det0Ctrl + p] = (p == 1u) ? 0x00000303u : 0x00000003u;
+			}
+			// OTG2 fed by HUBP1 -> must grow DET1 to 9 and shrink DET0/2/3 to 0.
+			m.regs[kSeg2 + kSeg2Optc0DataSrcSel + 2u * kSeg2OdmStride] = 0xFFF10000u;
+			const auto rCross = expand_single_pipe_det(m.makeHw(), 2u);
+			expect(rCross.status == kOk && rCross.det0Before == 3u && rCross.det0After == 9u &&
+			       m.regs[kSeg2 + kSeg2Det0Ctrl + 1u] == 0x00000909u &&
+			       m.regs[kSeg2 + kSeg2Det0Ctrl + 2u] == 0u,
+			       "expand_single_pipe_det grows cross-mapped DET1 instead of OTG2's index");
+
+			// 2:1 ODM combine active on OTG0 -> must skip untouched (never zero ODM partner DET1).
+			MockDet odm;
+			odm.initLiveRx9060Xt();
+			odm.regs[kSeg2 + kSeg2Optc0DataSrcSel] = 1u | (0u << 16u) | (1u << 20u);
+			const auto rOdm = expand_single_pipe_det(odm.makeHw(), 0u);
+			expect(rOdm.status == kSkippedMultiPipe && odm.writeOrder.empty(),
+			       "expand_single_pipe_det refuses active 2:1 ODM combine without touching partner DET");
+		}
+
+		// (e) program_multi_pipe_det recognizes cross-mapped single-pipe OTG2 -> HUBP1 as active on pipe 1.
+		{
+			DualDisplayMock dm;
+			dm.init();
+			dm.regs[kSeg2Otg0Control + 0u * kSeg2OtgStride] = 0u;
+			dm.regs[kSeg2Otg0Control + 2u * kSeg2OtgStride] = 0x00010001u;
+			dm.regs[kSeg2Optc0DataSrcSel + 2u * kSeg2OdmStride] = 0xFFF10000u; // OTG2 -> HUBP1
+			dm.regs[kSeg2Det0Ctrl + 0u] = 0u;
+			dm.regs[kSeg2Det0Ctrl + 1u] = 0x00000303u;
+			dm.regs[kSeg2Det0Ctrl + 2u] = 0u;
+			// Grow DET1 to 10 while DET1_SIZE_CURRENT stalls at 3 (DualDisplayMock does not commit pipe 1).
+			const auto planCross = plan_crb_distribution(0x2u, 5u, { 0u, 10u, 0u, 0u });
+			DetDiag diag {};
+			expect(program_multi_pipe_det(dm.hw(), planCross, kDetPollBudgetUs, &diag) == kPollTimeout &&
+			       diag.failedBlock == 1u && diag.growPhase,
+			       "cross-mapped single-pipe HUBP1 (OTG2 lit, OTG1 off) is strictly polled as active");
+		}
+
+		// (f) expand_single_pipe_det clears leaked inactive DET1 even when DET0 >= targetSegs (e.g. 17 >= 9),
+		//     and zero_inactive_pipe_det safely rolls back an inactive pipe while refusing live/ODM pipes.
+		{
+			MockDet m;
+			m.initLiveRx9060Xt();
+			m.regs[kSeg2 + kSeg2Det0Ctrl + 0u] = 0x00001111u; // DET0 = 17 (>= 9)
+			m.regs[kSeg2 + kSeg2Det0Ctrl + 1u] = 0x00000303u; // leaked DET1 = 3
+			m.regs[kSeg2 + kSeg2Det0Ctrl + 2u] = 0u;
+			m.regs[kSeg2 + kSeg2Det0Ctrl + 3u] = 0u;
+			const auto rLeak = expand_single_pipe_det(m.makeHw(), 0u, kTargetDet0Segs);
+			expect(rLeak.status == kOk && rLeak.det0Before == 17u && rLeak.det0After == 17u &&
+			       m.regs[kSeg2 + kSeg2Det0Ctrl + 0u] == 0x00001111u &&
+			       m.regs[kSeg2 + kSeg2Det0Ctrl + 1u] == 0u &&
+			       m.writeOrder.size() == 1u && m.writeOrder[0] == kSeg2Det0Ctrl + 1u &&
+			       m.deniedWrites == 0u,
+			       "expand_single_pipe_det clears leaked inactive DET1 while preserving DET0=17");
+
+			m.writeOrder.clear();
+			const auto rClean = expand_single_pipe_det(m.makeHw(), 0u, kTargetDet0Segs);
+			expect(rClean.status == kAlreadyExpanded && m.writeOrder.empty(),
+			       "subsequent expand_single_pipe_det is a zero-write no-op once inactive DETs are 0");
+
+			// Direct zero_inactive_pipe_det rollback on inactive pipe 1.
+			m.regs[kSeg2 + kSeg2Det0Ctrl + 1u] = 0x00000303u;
+			m.writeOrder.clear();
+			expect(zero_inactive_pipe_det(m.makeHw(), 1u) == kOk &&
+			       m.regs[kSeg2 + kSeg2Det0Ctrl + 1u] == 0u && m.writeOrder.size() == 1u &&
+			       m.deniedWrites == 0u,
+			       "zero_inactive_pipe_det zeroes leaked DET1 cleanly");
+			m.writeOrder.clear();
+			expect(zero_inactive_pipe_det(m.makeHw(), 1u) == kOk && m.writeOrder.empty(),
+			       "zero_inactive_pipe_det is a zero-write no-op when pipe DET is already 0");
+
+			// Refuses live primary pipe 0 and live 2:1 ODM partner pipe 1.
+			expect(zero_inactive_pipe_det(m.makeHw(), 0u) == kSkippedMultiPipe,
+			       "zero_inactive_pipe_det refuses active primary pipe 0");
+			m.regs[kSeg2 + kSeg2Optc0DataSrcSel] = 1u | (0u << 16u) | (1u << 20u);
+			expect(zero_inactive_pipe_det(m.makeHw(), 1u) == kSkippedMultiPipe,
+			       "zero_inactive_pipe_det refuses active 2:1 ODM combine partner pipe 1");
+			expect(zero_inactive_pipe_det(m.makeHw(), kNumPipes) == kIoError,
+			       "zero_inactive_pipe_det rejects out-of-range pipe index");
+		}
 	}
 
 	std::printf("dcn41_det_test: %d checks, %d failed\n", gChecks, gFail);

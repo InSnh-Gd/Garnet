@@ -105,6 +105,8 @@ typedef struct {
 void     gm_sampler_mgr_init(gm_sampler_mgr_t *mgr, gm_vk_device_t *vkd, uint32_t max_budget);
 void     gm_sampler_mgr_destroy(gm_sampler_mgr_t *mgr);
 bool     gm_sampler_key_valid(const gm_sampler_key_t *k);
+bool     gm_sampler_lod_clamp_is_noop(const gm_sampler_key_t *k, float lod_min, float lod_max);
+VkSamplerCreateInfo gm_sampler_fallback_ci(void);
 VkResult gm_sampler_acquire(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k, VkSampler *out);
 VkResult gm_sampler_acquire_ci(gm_sampler_mgr_t *mgr, const VkSamplerCreateInfo *ci, VkSampler *out);
 void     gm_sampler_release(gm_sampler_mgr_t *mgr, VkSampler sampler);
@@ -113,13 +115,20 @@ void gm_depth_stencil_build(uint32_t depth_compare_fn, bool depth_write,
                             const gm_stencil_desc_t *front,
                             const gm_stencil_desc_t *back,
                             gm_depth_stencil_state_t *out);
+bool gm_depth_stencil_reads_depth(const gm_depth_stencil_state_t *st);
+bool gm_depth_stencil_writes_depth(const gm_depth_stencil_state_t *st);
+bool gm_depth_stencil_reads_stencil(const gm_depth_stencil_state_t *st);
+bool gm_depth_stencil_writes_stencil(const gm_depth_stencil_state_t *st);
 
 void gm_residency_init(gm_residency_snapshot_t *rs);
 void gm_residency_destroy(gm_residency_snapshot_t *rs);
+bool gm_residency_reserve(gm_residency_snapshot_t *rs, uint32_t capacity);
 bool gm_residency_add_typed(gm_residency_snapshot_t *rs, uintptr_t alloc_id, gm_res_alloc_kind_t kind);
-bool gm_residency_add(gm_residency_snapshot_t *rs, uintptr_t alloc_id);
+bool gm_residency_add_typed_unique(gm_residency_snapshot_t *rs, uintptr_t alloc_id, gm_res_alloc_kind_t kind);
 bool gm_residency_remove(gm_residency_snapshot_t *rs, uintptr_t alloc_id);
 bool gm_residency_needs_per_dispatch_scan(const gm_residency_snapshot_t *rs);
+bool gm_residency_needs_per_dispatch_scan_ex(const gm_residency_snapshot_t *rs,
+                                             bool any_heap_has_textures);
 bool gm_residency_list_needs_per_dispatch_scan(const gm_residency_snapshot_t *const *sets,
                                                uint32_t set_count);
 void gm_residency_attach_to_cb(const gm_residency_snapshot_t *rs, gm_cb_state_t *cb);

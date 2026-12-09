@@ -520,6 +520,137 @@ static void test_bicubic_int_channels_set0_push_retire_and_int_sampler(void) {
     assert(sci.borderColor == VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
 }
 
+static char *build_push_heavy_meta_json(uint32_t totalPushCount, size_t *outLen) {
+    /* First 6 fields mirror the 128-texture Winograd MPS compute kernel layout:
+     * 1 ARG_TABLE_ADDR + 1 DISPATCH_REGION + 3 SLOT_BIND_OFFSET + 1 CONSTEXPR_SAMPLER,
+     * followed by texture SLOT_GUEST_BASE entries spilled into the argument table. */
+    const size_t cap = (size_t)totalPushCount * 128u + 1024u;
+    char *buf = (char *)malloc(cap);
+    assert(buf != NULL);
+    const uint32_t argTableEntries = totalPushCount > 6u ? (totalPushCount - 6u) : 0u;
+    const uint32_t argTableSize = argTableEntries * 8u;
+    int pos = snprintf(
+        buf, cap,
+        "{"
+        "\"abi_version\":4,"
+        "\"bind_plan\":{"
+        "  \"push_window\":256,"
+        "  \"push_range_offset\":0,"
+        "  \"push_range_size\":64,"
+        "  \"push_stage_mask\":32,"
+        "  \"uses_bindless_heap\":1,"
+        "  \"binds_kernel_buffers\":0,"
+        "  \"private_arena_slot_bytes\":0,"
+        "  \"needs_zero_address\":0,"
+        "  \"set0\":[],"
+        "  \"constexpr_samplers\":[],"
+        "  \"stages\":[{"
+        "    \"stage\":2,\"vk_stage\":32,\"entry\":\"conv_128tex\",\"required_subgroup_size\":32,"
+        "    \"argument_table_size\":%u,\"has_tail_word\":1,\"tail_word\":60,\"push_offset\":0,\"push_size\":64,"
+        "    \"spec\":[],"
+        "    \"push\":[",
+        argTableSize);
+    assert(pos > 0 && (size_t)pos < cap);
+
+    for (uint32_t i = 0u; i < totalPushCount; ++i) {
+        uint32_t kind = RDNA4X_V4_PF_SLOT_GUEST_BASE;
+        uint32_t sclass = RDNA4X_V4_SLOT_TEXTURE;
+        uint32_t sidx = 0u;
+        uint32_t inArg = 1u;
+        uint32_t off = 0u;
+        uint32_t sz = 8u;
+        if (i == 0u) {
+            kind = RDNA4X_V4_PF_ARG_TABLE_ADDR; sclass = 0u; sidx = 0u; inArg = 0u; off = 0u; sz = 8u;
+        } else if (i == 1u) {
+            kind = RDNA4X_V4_PF_DISPATCH_REGION; sclass = 0u; sidx = 0u; inArg = 0u; off = 8u; sz = 32u;
+        } else if (i >= 2u && i <= 4u) {
+            kind = RDNA4X_V4_PF_SLOT_BIND_OFFSET; sclass = RDNA4X_V4_SLOT_BUFFER; sidx = i - 2u; inArg = 0u; off = 40u + (i - 2u) * 4u; sz = 4u;
+        } else if (i == 5u) {
+            kind = RDNA4X_V4_PF_CONSTEXPR_SAMPLER; sclass = RDNA4X_V4_SLOT_SAMPLER; sidx = 0u; inArg = 0u; off = 52u; sz = 4u;
+        } else {
+            sidx = (i - 6u) % 128u;
+            off = (i - 6u) * 8u;
+        }
+        int n = snprintf(
+            buf + pos, cap - (size_t)pos,
+            "%s{\"kind\":%u,\"slot_stage\":2,\"slot_class\":%u,\"slot_index\":%u,\"in_arg_table\":%u,\"offset\":%u,\"size\":%u}",
+            (i > 0u) ? "," : "", kind, sclass, sidx, inArg, off, sz);
+        assert(n > 0 && (size_t)n < cap - (size_t)pos);
+        pos += n;
+    }
+
+    int tail = snprintf(buf + pos, cap - (size_t)pos, "]}],\"vertex_bindings\":[],\"vertex_attributes\":[]}}");
+    assert(tail > 0 && (size_t)tail < cap - (size_t)pos);
+    pos += tail;
+    if (outLen) *outLen = (size_t)pos;
+    return buf;
+}
+
+static void test_128_texture_mps_push_fields_and_limit(void) {
+    assert(RDNA4X_V4_MAX_PUSH_FIELDS == 256u);
+
+    /* 1. 134-push-field kernel (128 textures + arg_table + dispatch_region + 3 bind_offsets + 1 constexpr_sampler). */
+    size_t len134 = 0u;
+    char *json134 = build_push_heavy_meta_json(134u, &len134);
+    rdna4x_v4_bind_plan_t *plan = (rdna4x_v4_bind_plan_t *)calloc(1u, sizeof(*plan));
+    assert(plan != NULL);
+    char err[256] = "";
+    assert(rdna4x_v4_bind_plan_parse(json134, len134, plan, err, sizeof err) == 0);
+    assert(rdna4x_v4_meta_is_compatible(json134, len134, 0) == 1);
+
+    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
+    assert(sp != NULL && sp->npush == 134u && sp->argument_table_size == 1024u);
+
+    rdna4x_v4_stage_inputs_t *in = (rdna4x_v4_stage_inputs_t *)calloc(1u, sizeof(*in));
+    assert(in != NULL);
+    in->arg_table_addr = UINT64_C(0x500000000);
+    in->buf_desc_residual[0] = 16u;
+    in->buf_desc_residual[1] = 32u;
+    in->buf_desc_residual[2] = 48u;
+    in->constexpr_samp_idx[0] = 5u;
+    const uint32_t fg[3] = { 0u, 0u, 0u }, loc[3] = { 8u, 8u, 1u }, grid[3] = { 64u, 64u, 1u };
+    assert(rdna4x_v4_pack_dispatch_region(in->dispatch_region, fg, loc, grid, 0u) == 0);
+    for (uint32_t t = 0u; t < 128u; ++t) {
+        in->tex_res_id[t] = rdna4x_v4_encode_resource_id(t + 1u, 0xCAFE0000u | t);
+    }
+
+    uint8_t pushBuf[256];
+    uint8_t argBuf[1024];
+    memset(pushBuf, 0xFF, sizeof pushBuf);
+    memset(argBuf, 0xAA, sizeof argBuf);
+    assert(rdna4x_v4_pack_stage_push(sp, in, pushBuf, sizeof pushBuf, argBuf, sizeof argBuf) == 0);
+
+    uint64_t u64 = 0ull;
+    uint32_t u32 = 0u;
+    memcpy(&u64, pushBuf + 0, 8u);  assert(u64 == in->arg_table_addr);
+    memcpy(&u32, pushBuf + 40, 4u); assert(u32 == 16u);
+    memcpy(&u32, pushBuf + 44, 4u); assert(u32 == 32u);
+    memcpy(&u32, pushBuf + 48, 4u); assert(u32 == 48u);
+    memcpy(&u32, pushBuf + 52, 4u); assert(u32 == 5u);
+    memcpy(&u32, pushBuf + 60, 4u); assert(u32 == 0u);
+    for (uint32_t t = 0u; t < 128u; ++t) {
+        memcpy(&u64, argBuf + t * 8u, 8u);
+        assert(u64 == in->tex_res_id[t]);
+    }
+    free(in);
+    free(json134);
+
+    /* 2. Exact upper bound (256 push fields) succeeds cleanly. */
+    size_t len256 = 0u;
+    char *json256 = build_push_heavy_meta_json(RDNA4X_V4_MAX_PUSH_FIELDS, &len256);
+    assert(rdna4x_v4_bind_plan_parse(json256, len256, plan, err, sizeof err) == 0);
+    assert(rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL)->npush == RDNA4X_V4_MAX_PUSH_FIELDS);
+    free(json256);
+
+    /* 3. Overflow boundary (257 push fields) fails closed cleanly. */
+    size_t len257 = 0u;
+    char *json257 = build_push_heavy_meta_json(RDNA4X_V4_MAX_PUSH_FIELDS + 1u, &len257);
+    assert(rdna4x_v4_bind_plan_parse(json257, len257, plan, err, sizeof err) != 0);
+    assert(rdna4x_v4_meta_is_compatible(json257, len257, 0) == 0);
+    free(json257);
+    free(plan);
+}
+
 int main(void) {
     test_bind_plan_parse_and_pack_compute();
     test_heap_caps_and_slot_allocator();
@@ -527,6 +658,7 @@ int main(void) {
     test_subgroup_mlas_rt_sidecar_and_vertex_cache();
     test_arg_table_inline_bump_allocator();
     test_bicubic_int_channels_set0_push_retire_and_int_sampler();
+    test_128_texture_mps_push_fields_and_limit();
     puts("test-xlate-v4-bind: PASS");
     return 0;
 }

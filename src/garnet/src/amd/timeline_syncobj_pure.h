@@ -73,15 +73,15 @@ enum GarnetTimelineWaiterState {
 #define GARNET_PM4_RELEASE_MEM64_DW  8u
 
 /*
- * Builds a 9-dword PACKET3_WAIT_REG_MEM64 (opcode 0x5C, ME engine, memory space,
+ * Builds a 9-dword PACKET3_WAIT_REG_MEM64 (opcode 0x93, ME engine, memory space,
  * GE_EQUAL = 5) for an already-submitted bounded-DAG GPU timeline WB slot.
  */
 static inline uint32_t garnet_pm4_wait_reg_mem64(uint32_t out[GARNET_PM4_WAIT_REG_MEM64_DW],
                                                  uint64_t wb_gpu_addr,
                                                  uint64_t target_value) {
     if (!out || wb_gpu_addr == 0ull || (wb_gpu_addr & 7ull) != 0ull) return 0u;
-    /* Type 3 (3<<30), count-1 = 7 (7<<16), opcode = 0x5C (0x5C<<8). */
-    out[0] = (3u << 30) | (7u << 16) | (0x5Cu << 8);
+    /* Type 3 (3<<30), count-1 = 7 (7<<16), opcode = 0x93 (0x93<<8). */
+    out[0] = (3u << 30) | (7u << 16) | (0x93u << 8);
     /* MEM_SPACE=1 (bit 4) | FUNCTION=5 GE_EQUAL (bits 2:0) | ENGINE=0 ME (bit 8). */
     out[1] = (1u << 4) | 5u;
     out[2] = (uint32_t)(wb_gpu_addr & 0xFFFFFFF8ull);
@@ -97,6 +97,9 @@ static inline uint32_t garnet_pm4_wait_reg_mem64(uint32_t out[GARNET_PM4_WAIT_RE
 /*
  * Builds an 8-dword PACKET3_RELEASE_MEM (opcode 0x49, 64-bit write, GL2 WB+seq,
  * cache flush+inv TS) updating a timeline WB slot and optionally raising EOP IRQ.
+ * Matches Linux gfx_v12_0_ring_emit_fence (writeback only; cache invalidations
+ * belong exclusively in ACQUIRE_MEM before IB execution so asynchronous EOP
+ * retirement never invalidates live sibling-ring caches).
  */
 static inline uint32_t garnet_pm4_release_mem64(uint32_t out[GARNET_PM4_RELEASE_MEM64_DW],
                                                 uint64_t wb_gpu_addr,
@@ -104,7 +107,8 @@ static inline uint32_t garnet_pm4_release_mem64(uint32_t out[GARNET_PM4_RELEASE_
                                                 bool interrupt) {
     if (!out || wb_gpu_addr == 0ull || (wb_gpu_addr & 7ull) != 0ull) return 0u;
     out[0] = (3u << 30) | (6u << 16) | (0x49u << 8);
-    /* CACHE_FLUSH_AND_INV_TS(0x14) | EVENT_INDEX(5) | GL2_WB(1<<21) | GCR_SEQ(1<<22) | CACHE_POLICY_BYPASS(3<<25). */
+    /* CACHE_FLUSH_AND_INV_TS(0x14) | EVENT_INDEX(5) | GCR_GL2_WB(1<<21) |
+     * GCR_SEQ(1<<22) | CACHE_POLICY_BYPASS(3<<25). */
     out[1] = 0x14u | (5u << 8) | (1u << 21) | (1u << 22) | (3u << 25);
     /* DATA_SEL=2 (64-bit) | INT_SEL=(2 if interrupt else 0). */
     out[2] = (2u << 29) | ((interrupt ? 2u : 0u) << 24);
@@ -114,6 +118,91 @@ static inline uint32_t garnet_pm4_release_mem64(uint32_t out[GARNET_PM4_RELEASE_
     out[6] = (uint32_t)(signal_value >> 32);
     out[7] = 0u;
     return GARNET_PM4_RELEASE_MEM64_DW;
+}
+
+/*
+ * Builds a GFX12-clean ACQUIRE_MEM full-range cache sync (matching Mesa ac_barrier.c /
+ * ac_shadowed_regs.c for GFX12: GLI_INV | GLK_INV | GLV_INV | GL2_INV | GL2_WB | SEQ_FORWARD
+ * = 0x0001C181, omitting deprecated GFX10/11 GL1_INV and GLM_WB/GLM_INV bits).
+ * On KGQ (is_compute=false), appends PACKET3_PFP_SYNC_ME (2 dwords) so PFP waits for ME's
+ * WAIT_REG_MEM64 and ACQUIRE_MEM to finish before fetching/executing subsequent IBs.
+ */
+#define GARNET_PM4_ACQUIRE_SYNC_COMPUTE_DW 8u
+#define GARNET_PM4_ACQUIRE_SYNC_GFX_DW     10u
+#define GARNET_PM4_GFX12_GCR_CNTL          0x0001C181u
+
+static inline uint32_t garnet_pm4_acquire_mem_sync(uint32_t *out, uint32_t cap, bool is_compute) {
+    const uint32_t need = is_compute ? GARNET_PM4_ACQUIRE_SYNC_COMPUTE_DW : GARNET_PM4_ACQUIRE_SYNC_GFX_DW;
+    if (!out || cap < need) return 0u;
+    out[0] = 0xC0065800u; /* PACKET3(PACKET3_ACQUIRE_MEM, 6) */
+    out[1] = 0u;          /* ENGINE_SEL = ME (0) */
+    out[2] = 0xFFFFFFFFu; /* COHER_SIZE */
+    out[3] = is_compute ? 0x000000FFu : 0x00FFFFFFu; /* COHER_SIZE_HI (MEC [7:0], ME [23:0]) */
+    out[4] = 0u;          /* COHER_BASE_LO */
+    out[5] = 0u;          /* COHER_BASE_HI */
+    out[6] = 10u;         /* POLL_INTERVAL */
+    out[7] = GARNET_PM4_GFX12_GCR_CNTL; /* SEQ_FORWARD|GL2_WB|GL2_INV|GLV_INV|GLK_INV|GLI_INV */
+    if (!is_compute) {
+        out[8] = 0xC0004200u; /* PACKET3(PACKET3_PFP_SYNC_ME, 0) */
+        out[9] = 0u;
+    }
+    return need;
+}
+
+#define GARNET_PM4_CS_PARTIAL_FLUSH_DW 2u
+
+static inline uint32_t garnet_pm4_cs_partial_flush(uint32_t out[GARNET_PM4_CS_PARTIAL_FLUSH_DW]) {
+    if (!out) return 0u;
+    out[0] = (3u << 30) | (0u << 16) | (0x46u << 8); /* 0xC0004600: PACKET3(EVENT_WRITE, 0) */
+    out[1] = 7u | (4u << 8);                         /* 0x00000407: CS_PARTIAL_FLUSH | EVENT_INDEX=4 */
+    return GARNET_PM4_CS_PARTIAL_FLUSH_DW;
+}
+
+/*
+ * Back-to-back KCQ submits from the same session and non-zero VMID with no external
+ * timeline waits and no prior timeline signals drain compute waves on-chip via
+ * EVENT_WRITE(CS_PARTIAL_FLUSH) before GFX12 ACQUIRE_MEM, avoiding PCIe fence-poll stalls.
+ * Cross-session, cross-VMID, wait/signal-bearing, and post-recovery submits keep full
+ * WAIT_REG_MEM64(seqAddr, prevEmitted) EOP isolation.
+ */
+static inline bool garnet_kcq_can_use_onchip_pipe_sync(uint64_t prev_emitted,
+                                                       uint64_t retired,
+                                                       uint32_t prev_session_id,
+                                                       uint32_t cur_session_id,
+                                                       uint32_t prev_vmid,
+                                                       uint32_t cur_vmid,
+                                                       uint32_t n_waits,
+                                                       uint32_t prev_n_sigs) {
+    return prev_emitted > retired &&
+           n_waits == 0u &&
+           prev_n_sigs == 0u &&
+           prev_session_id != 0u &&
+           prev_vmid != 0u &&
+           prev_session_id == cur_session_id &&
+           prev_vmid == cur_vmid;
+}
+
+static inline uint32_t garnet_kcq_emit_pipeline_sync(uint32_t *out,
+                                                     uint32_t cap,
+                                                     uint64_t seq_addr,
+                                                     uint64_t prev_emitted,
+                                                     uint64_t retired,
+                                                     uint32_t prev_session_id,
+                                                     uint32_t cur_session_id,
+                                                     uint32_t prev_vmid,
+                                                     uint32_t cur_vmid,
+                                                     uint32_t n_waits,
+                                                     uint32_t prev_n_sigs) {
+    if (prev_emitted <= retired) return 0u;
+    if (garnet_kcq_can_use_onchip_pipe_sync(prev_emitted, retired,
+                                            prev_session_id, cur_session_id,
+                                            prev_vmid, cur_vmid,
+                                            n_waits, prev_n_sigs)) {
+        if (!out || cap < GARNET_PM4_CS_PARTIAL_FLUSH_DW) return 0u;
+        return garnet_pm4_cs_partial_flush(out);
+    }
+    if (!out || cap < GARNET_PM4_WAIT_REG_MEM64_DW) return 0u;
+    return garnet_pm4_wait_reg_mem64(out, seq_addr, prev_emitted);
 }
 
 /* ---- Pure timeline syncobj slab ---- */
@@ -132,6 +221,7 @@ struct GarnetTimelineObj {
     uint64_t signaled_value;
     uint64_t pending_gpu_value;
     uint64_t pending_gpu_seqno;
+    uint32_t pending_ring_kind; /* 0 = GFX (KGQ), 1 = Compute (KCQ) */
     uint64_t export_token;
 };
 
@@ -181,6 +271,7 @@ static inline void garnet_timeline_slab_init(struct GarnetTimelineSlab *s, uint6
         s->objs[i].signaled_value    = 0ull;
         s->objs[i].pending_gpu_value = 0ull;
         s->objs[i].pending_gpu_seqno = 0ull;
+        s->objs[i].pending_ring_kind = 0u;
         s->objs[i].export_token      = 0ull;
     }
     for (uint32_t i = 0u; i < GARNET_TIMELINE_MAX_GLOBAL * 2u; ++i) {
@@ -316,6 +407,7 @@ static inline void garnet_timeline_clear_obj(struct GarnetTimelineSlab *s, uint3
     o->signaled_value    = 0ull;
     o->pending_gpu_value = 0ull;
     o->pending_gpu_seqno = 0ull;
+    o->pending_ring_kind = 0u;
     o->export_token      = 0ull;
     if (s->active_objs > 0u) s->active_objs--;
 }

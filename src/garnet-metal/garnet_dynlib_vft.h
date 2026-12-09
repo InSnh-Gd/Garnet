@@ -1,5 +1,5 @@
 // garnet_dynlib_vft.h: pure-C Metal 3 dynamic library ('.grdl') codec, visible function table
-// (0074) buffer encoder, reflection JSON parser, Stage 2 link cache key, and Footnote 10 checker.
+// buffer encoder, reflection JSON parser, dynamic-library link cache key, and Footnote 10 checker.
 // No Metal, no Foundation, no Vulkan — shared by GarnetDevice.m and Linux/macOS host C tests.
 #ifndef RDNA4_DYNLIB_VFT_H
 #define RDNA4_DYNLIB_VFT_H
@@ -511,7 +511,10 @@ static inline rdna4dl_status_t rdna4dl_write_file_atomic(const rdna4dl_container
         written += (size_t)w;
     }
     free(buf);
-    if (!fail && fsync(fd) != 0) fail = errno;
+    if (!fail && fsync(fd) != 0) {
+        int sync_err = errno;
+        if (sync_err != EPERM && sync_err != EACCES && sync_err != ENOTSUP) fail = sync_err;
+    }
     if (!fail && fchmod(fd, 0644) != 0) fail = errno;
     if (close(fd) != 0 && !fail) fail = errno;
     if (!fail && rename(tmp, path) != 0) fail = errno;
@@ -586,7 +589,7 @@ static inline rdna4dl_status_t rdna4dl_read_file(const char *path, rdna4dl_conta
 }
 
 // =================================================================================================
-// 2. Pure-C Stage 2 SHA-256 link cache key (deps + dynlibs + visible functions)
+// 2. Pure-C SHA-256 dynamic-library link cache key (deps + dynlibs + visible functions)
 // =================================================================================================
 
 typedef struct {
@@ -880,7 +883,7 @@ static inline int rdna4dl_key_item_cmp(const void *a, const void *b) {
     return cmp ? cmp : strcmp(x->sha, y->sha);
 }
 
-// Order-independent, deduplicated Stage 2 translation cache key covering entry + deps + dynlibs + visible_fns.
+// Order-independent, deduplicated dynamic-library translation cache key covering entry + deps + dynlibs + visible_fns.
 static inline int rdna4dl_stage2_link_sha(
     char out[65],
     const char *entry_sha,

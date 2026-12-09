@@ -146,16 +146,22 @@ static void test_swizzle(void) {
           !rdna4swz_check(bgra, 0, 0, 0, &why) &&
           !rdna4swz_check(bgra, RDNA4SWZ_USE_READ, RDNA4SWZ_FMT_TEXEL, 0, &why),
           "refused");
-    CHECK("swz view non-id allowed on RT|ShaderRead parent, refused on ShaderWrite or RT-only",
+    CHECK("swz view non-id allowed on RT|ShaderRead and ShaderWrite|ShaderRead parent, refused without ShaderRead",
           rdna4swz_check(bgra, RDNA4SWZ_USE_READ | RDNA4SWZ_USE_RT | RDNA4SWZ_USE_PFV, 0, 1, &why) &&
+          rdna4swz_check(bgra, RDNA4SWZ_USE_READ | RDNA4SWZ_USE_WRITE, 0, 1, &why) &&
+          rdna4swz_check(bgra, RDNA4SWZ_USE_READ | RDNA4SWZ_USE_WRITE | RDNA4SWZ_USE_RT, 0, 1, &why) &&
           !rdna4swz_check(bgra, RDNA4SWZ_USE_RT, 0, 1, &why) &&
-          !rdna4swz_check(bgra, RDNA4SWZ_USE_READ | RDNA4SWZ_USE_WRITE, 0, 1, &why) &&
           !rdna4swz_check(bgra, RDNA4SWZ_USE_WRITE, 0, 1, &why) &&
           !rdna4swz_check(bgra, 0, 0, 1, &why),
           "view rules enforced");
     CHECK("swz check refuses bad enum even on view",
           !rdna4swz_check((rdna4swz_t){ 2, 3, 4, 6 }, RDNA4SWZ_USE_READ, 0, 1, &why) && why != NULL,
           "why=%s", why ? why : "");
+    const rdna4swz_t invalid[] = {{6, 3, 4, 5}, {2, 6, 4, 5}, {2, 3, 255, 5}, {2, 3, 4, 6}};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        CHECK("invalid descriptor channel", !rdna4swz_check(invalid[i], RDNA4SWZ_USE_READ, 0, 0, NULL),
+              "channel=%zu", i);
+    }
 }
 
 static void test_placement_heap(void) {

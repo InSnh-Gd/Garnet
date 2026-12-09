@@ -54,10 +54,17 @@ struct DeviceContext {
     bool                 psoCAlive     { false };
     bool                 smuOnline     { false };
     mutable bool         smuMessagePending { false };
+    mutable bool         smuUclkUnpinned   { false };
     uint32_t             smuDriverIfVersion { 0 };
+    mutable uint32_t     smuMetricsIfVersion { 0 };
+    mutable uint64_t     smuDriverDramAddrMc { 0 };
     bool                 gmcReady      { false };
     bool                 doorbell_works { false };
     bool                 gfxoffPowerQuarantined { false };
+    mutable bool         gfxoffHwAllowed { false };
+    mutable bool         gfxoffFaulted   { false };
+    mutable bool         gfxoffGuardNeeded { true };
+    mutable uint64_t     gfxoffFastState   { 0ull };
 
     DoorbellState        doorbell      {};
 
@@ -71,6 +78,20 @@ struct DeviceContext {
 
     bool graphicsPowerQuarantined() const {
         return __atomic_load_n(&gfxoffPowerQuarantined, __ATOMIC_ACQUIRE);
+    }
+
+    // Lock-free check that GC is awake and safe for MMIO when caller holds an outer ScopedGfxOffGuard.
+    bool gfxoffAwakeForMmio() const {
+        return !graphicsPowerQuarantined() &&
+               !__atomic_load_n(&gfxoffFaulted, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&gfxoffHwAllowed, __ATOMIC_ACQUIRE);
+    }
+
+    // Teardown-only awake check after WillSleep/Shutdown sets gfxoffPowerQuarantined and
+    // gfx_off_teardown() confirms DisallowGfxOff succeeded while MP1 is still live.
+    bool gfxoffHwAwakeForTeardown() const {
+        return !__atomic_load_n(&gfxoffFaulted, __ATOMIC_ACQUIRE) &&
+               !__atomic_load_n(&gfxoffHwAllowed, __ATOMIC_ACQUIRE);
     }
 };
 
@@ -189,12 +210,9 @@ static inline void bar0_memcpy_to_vram(const DeviceContext &ctx, uint64_t vramBy
         *reinterpret_cast<volatile uint32_t *>(ctx.bar0 + vramByteOffset + off) = v;
         off += 4ull;
     }
-    if (off < sizeBytes) {
-        uint32_t v = 0;
-        memcpy(&v, bytes + off, static_cast<size_t>(sizeBytes - off));
-        if (vramByteOffset + off + 4ull <= bound) {
-            *reinterpret_cast<volatile uint32_t *>(ctx.bar0 + vramByteOffset + off) = v;
-        }
+    while (off < sizeBytes) {
+        ctx.bar0[vramByteOffset + off] = bytes[off];
+        ++off;
     }
     storeFence();
 }
@@ -359,6 +377,28 @@ static inline void amdgpu_hdp_flush(const DeviceContext &ctx) {
     const uint32_t flushDword = amdgpu_hdp_resolve_flush_dword(ctx);
     if (flushDword != 0u) {
         WREG32(ctx, flushDword, 0u);
+    }
+    (void)RREG32(ctx, BootstrapRegs::RCC_CONFIG_MEMSIZE);
+}
+
+// HDP 7.0 delegates read-cache invalidation to NBIF 6.3.1 (NBIO BASE_IDX 2):
+// BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL (0x00FA), with fallback
+// to the remapped combined flush+invalidate register if NBIO seg2 is unresolved.
+static inline uint32_t amdgpu_hdp_resolve_invalidate_dword(const DeviceContext &ctx) {
+    if (ctx.ip.isResolved(IPBlock::NBIO, 2)) {
+        const uint32_t dword = SOC15_REG_OFFSET_BIDX(
+            ctx, IPBlock::NBIO, 2, NBIORegs::BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL);
+        if (dword != 0u && static_cast<uint64_t>(dword) * 4ull + 4ull <= ctx.rmmioSize) {
+            return dword;
+        }
+    }
+    return amdgpu_hdp_resolve_flush_dword(ctx);
+}
+
+static inline void amdgpu_hdp_invalidate(const DeviceContext &ctx) {
+    const uint32_t invDword = amdgpu_hdp_resolve_invalidate_dword(ctx);
+    if (invDword != 0u) {
+        WREG32(ctx, invDword, 0u);
     }
     (void)RREG32(ctx, BootstrapRegs::RCC_CONFIG_MEMSIZE);
 }

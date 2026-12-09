@@ -92,6 +92,7 @@ enum garnet_avd_chain_func {
 
 /* Verified macOS 26.7.2 codecParams offsets (AMDRadeonVADriver2). */
 #define GARNET_AVD_H264_DEC_PIC_PARAMS_OFF    0x260u
+#define GARNET_AVD_H264_DEC_PPS_OFF           0x268u
 #define GARNET_AVD_H264_PIC_WIDTH_MBS_OFF     0x828u
 #define GARNET_AVD_H264_PIC_HEIGHT_MBS_OFF    0x82cu
 #define GARNET_AVD_H264_PIC_FRAME_MBS_OFF     0x830u
@@ -112,7 +113,7 @@ enum garnet_avd_chain_func {
 #define GARNET_AVD_HEVC_PIC_HEIGHT_OFF        0xe14u
 #define GARNET_AVD_HEVC_PIC_BITDEPTH_LUMA_OFF 0xe2cu
 #define GARNET_AVD_HEVC_PIC_BITDEPTH_CHR_OFF  0xe30u
-#define GARNET_AVD_HEVC_DEC_DPB_PARAMS_OFF    0x020u
+#define GARNET_AVD_HEVC_DEC_PPS_OFF           0x020u
 #define GARNET_AVD_HEVC_DEC_SLICE_COUNT_OFF   0x028u
 #define GARNET_AVD_HEVC_DEC_SLICES_PTR_OFF    0x030u
 #define GARNET_AVD_HEVC_SLICE_STRIDE          0x328u

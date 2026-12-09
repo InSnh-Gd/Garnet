@@ -1,4 +1,5 @@
 #include "garnet_telemetry_pure.h"
+#include "amdgpu_vram.h"
 #include <atomic>
 #include <cstdio>
 #include <cstdint>
@@ -161,23 +162,12 @@ static void test_seqlock_concurrency() {
 
     // Concurrent multi-thread writer + readers: every observed snapshot must be internally coherent.
     std::atomic<bool> stop { false };
+    std::atomic<uint32_t> readersReady { 0 };
     std::atomic<uint64_t> readsOk { 0 };
     std::atomic<uint64_t> torn { 0 };
 
-    std::thread writer([&]() {
-        for (uint32_t i = 1u; i <= 40000u; ++i) {
-            GarnetTelemetryV2 s {};
-            s.valid_mask = GARNET_TELEM2_DEVICE_UTIL | GARNET_TELEM2_CORE_CLOCK | GARNET_TELEM2_TEMP;
-            s.device_util_pct = i % 101u;
-            s.core_clock_mhz = 1000u + (i % 2000u);
-            s.temp_c = 30 + static_cast<int32_t>(i % 70u);
-            s.fan_rpm = i; // correlation tag
-            cache_write(cache, static_cast<uint64_t>(i) * 1000ull, s);
-        }
-        stop.store(true, std::memory_order_release);
-    });
-
     auto readerFn = [&]() {
+        readersReady.fetch_add(1u, std::memory_order_release);
         while (!stop.load(std::memory_order_acquire)) {
             bool h = false;
             uint64_t t = 0ull;
@@ -198,6 +188,23 @@ static void test_seqlock_concurrency() {
 
     std::thread r1(readerFn);
     std::thread r2(readerFn);
+    while (readersReady.load(std::memory_order_acquire) < 2u) {
+        std::this_thread::yield();
+    }
+
+    std::thread writer([&]() {
+        for (uint32_t i = 1u; i <= 40000u; ++i) {
+            GarnetTelemetryV2 s {};
+            s.valid_mask = GARNET_TELEM2_DEVICE_UTIL | GARNET_TELEM2_CORE_CLOCK | GARNET_TELEM2_TEMP;
+            s.device_util_pct = i % 101u;
+            s.core_clock_mhz = 1000u + (i % 2000u);
+            s.temp_c = 30 + static_cast<int32_t>(i % 70u);
+            s.fan_rpm = i; // correlation tag
+            cache_write(cache, static_cast<uint64_t>(i) * 1000ull, s);
+        }
+        stop.store(true, std::memory_order_release);
+    });
+
     writer.join();
     r1.join();
     r2.join();
@@ -285,11 +292,102 @@ static void test_per_session_gpu_time_accounting() {
     expect_u("vcn backward clock clamps to 0", vcn_elapsed_ns(3000ull, 2750ull), 0ull);
 }
 
+static void test_telemetry_v3_and_vram_largest_free_span() {
+    using namespace garnet_telem;
+
+    // 1. decode_smu_sample_v3 fails closed on unverified layout or implausible values.
+    SmuTelemetryV3Input in {};
+    in.layoutVerified = false;
+    in.valuesPlausible = true;
+    in.hotspotTempC = 72;
+    GarnetTelemetryV3 v3 {};
+    expect(!decode_smu_sample_v3(in, &v3) && v3.valid_mask == 0u,
+           "v3 unverified layout fails closed");
+
+    // 2. Unpopulated 0 C sensors are omitted while populated sensors & clocks decode cleanly.
+    in.layoutVerified = true;
+    in.valuesPlausible = true;
+    in.hotspotTempC = 0;   // unpopulated
+    in.vramTempC = 64;
+    in.vrTempC = 0;        // unpopulated
+    in.socketPowerW = 185u;
+    in.vcnActivityPct = 25u;
+    in.uclkActivityPct = 40u;
+    in.fclkMhz = 2100u;
+    in.socclkMhz = 1200u;
+    in.dclkMhz = 1600u;
+    in.vclkMhz = 1900u;
+    in.pcieGen = 5u;
+    in.pcieWidth = 16u;
+    expect(decode_smu_sample_v3(in, &v3), "v3 valid sample decodes");
+    expect((v3.valid_mask & GARNET_TELEM3_HOTSPOT_TEMP) == 0u, "v3 0 C hotspot sensor filtered");
+    expect((v3.valid_mask & GARNET_TELEM3_VR_TEMP) == 0u, "v3 0 C VR sensor filtered");
+    expect((v3.valid_mask & GARNET_TELEM3_VRAM_TEMP) != 0u && v3.vram_temp_c == 64,
+           "v3 populated VRAM temp retained");
+    expect_u("v3 socket power", v3.socket_power_w, 185u);
+    expect_u("v3 pcie gen", v3.pcie_gen, 5u);
+    expect_u("v3 pcie width", v3.pcie_width, 16u);
+
+    // 3. apply_vram_largest_free sets largest contiguous free span and slab free bytes.
+    apply_vram_largest_free(&v3, true, 512ull << 20, 128ull << 20);
+    expect((v3.valid_mask & GARNET_TELEM3_VRAM_LARGEST_FREE) != 0u, "v3 largest-free valid bit set");
+    expect_u("v3 largest free bytes", v3.vram_largest_free_bytes, 512ull << 20);
+    expect_u("v3 slab free bytes", v3.slab_free_bytes, 128ull << 20);
+
+    // 4. Lock-free O(1) VRAMBumpAllocator::largest_free_span() across init/alloc/alloc_at/free/reset/destroy.
+    amdgpu::VRAMBumpAllocator alloc;
+    expect(!alloc.is_inited() && alloc.largest_free_span() == 0ull, "uninited allocator has 0 largest_free_span");
+
+    constexpr uint64_t kBase = 0x100000000ull;
+    constexpr uint64_t kTotal = 8ull << 20; // 8 MiB
+    alloc.init(kBase, kTotal);
+    expect(alloc.is_inited(), "allocator initialized");
+    expect_u("full span after init", alloc.largest_free_span(), kTotal);
+    expect_u("bytes_free after init", alloc.bytes_free(), kTotal);
+
+    amdgpu::VRAMAllocation a1{}, a2{}, a3{}, a4{};
+    expect(alloc.alloc(2ull << 20, 65536ull, &a1), "alloc 2 MiB a1");
+    expect_u("span after 2 MiB alloc", alloc.largest_free_span(), 6ull << 20);
+    expect(alloc.alloc(2ull << 20, 65536ull, &a2), "alloc 2 MiB a2");
+    expect_u("span after 4 MiB alloc", alloc.largest_free_span(), 4ull << 20);
+
+    // Explicit alloc_at in middle of remaining 4 MiB fragments it into [1 MiB, 1 MiB alloc, 2 MiB].
+    expect(alloc.alloc_at(kBase + (5ull << 20), 1ull << 20, &a3), "alloc_at 1 MiB in remaining tail");
+    expect_u("span after middle alloc_at", alloc.largest_free_span(), 2ull << 20);
+
+    // Allocating from a smaller span (1 MiB) leaves the 2 MiB largest span intact.
+    expect(alloc.alloc(1ull << 20, 65536ull, &a4), "alloc 1 MiB into fragmented hole");
+    expect_u("span stays 2 MiB", alloc.largest_free_span(), 2ull << 20);
+
+    // Freeing a1+a2 coalesces into 4 MiB, overtaking 2 MiB in O(1).
+    alloc.free(a1);
+    expect_u("span after freeing a1", alloc.largest_free_span(), 2ull << 20);
+    alloc.free(a2);
+    expect_u("span after coalescing a1+a2", alloc.largest_free_span(), 4ull << 20);
+    // Freeing a4+a3 coalesces everything back to full 8 MiB.
+    alloc.free(a4);
+    expect_u("span after coalescing a1+a2+a4", alloc.largest_free_span(), 5ull << 20);
+    alloc.free(a3);
+    expect_u("full 8 MiB span restored after full coalesce", alloc.largest_free_span(), kTotal);
+    expect_u("bytes_used == 0 after full free", alloc.bytes_used(), 0ull);
+
+    expect(alloc.alloc(3ull << 20, 65536ull, &a1), "alloc before reset");
+    expect_u("span 5 MiB before reset", alloc.largest_free_span(), 5ull << 20);
+    alloc.reset();
+    expect_u("reset restores full 8 MiB span", alloc.largest_free_span(), kTotal);
+    expect_u("reset clears bytes_used", alloc.bytes_used(), 0ull);
+
+    alloc.destroy();
+    expect(!alloc.is_inited() && alloc.largest_free_span() == 0ull && alloc.bytes_used() == 0ull,
+           "destroy clears inited, largest_free_span, and bytes_used");
+}
+
 int main() {
     test_smu_decode_and_fallbacks();
     test_demand_refresh_and_s3_quiesce();
     test_seqlock_concurrency();
     test_per_session_gpu_time_accounting();
+    test_telemetry_v3_and_vram_largest_free_span();
     std::printf("garnet_telemetry_test: %u checks, %u failed\n", gRun, gFail);
     return gFail ? 1 : 0;
 }

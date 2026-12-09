@@ -105,7 +105,7 @@ int main(int argc, char **argv) {
     assert(garnet_fx_provider_load(&host, &loaded));
     assert(loaded.ops.abi_version == GARNET_FX_PROVIDER_ABI_VERSION_2);
     assert(loaded.ops.struct_size == sizeof(garnet_fx_provider_t));
-    assert(loaded.ops.provider_name && strcmp(loaded.ops.provider_name, "cleanroom-fixture-v2") == 0);
+    assert(loaded.ops.provider_name && strcmp(loaded.ops.provider_name, "garnet-fixture-v2") == 0);
     assert((loaded.ops.provider_capabilities & GARNET_FX_PROV_CAP_PAIRED_SCALER) != 0);
     assert(!loaded.ops.create_denoised_upscaler);
     assert(!garnet_fx_provider_load(&host, &loaded));

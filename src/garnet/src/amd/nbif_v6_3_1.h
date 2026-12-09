@@ -28,6 +28,24 @@
 #define regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL               0x00f5u
 #define regBIF_BX_PF0_DOORBELL_SELFRING_GPA_APER_CNTL_BASE_IDX      2u
 
+#define regBIF_BX_PF0_HDP_REG_COHERENCY_FLUSH_CNTL                  0x00f6u
+#define regBIF_BX_PF0_HDP_REG_COHERENCY_FLUSH_CNTL_BASE_IDX         2u
+
+#define regBIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL                  0x00f7u
+#define regBIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_CNTL_BASE_IDX         2u
+
+#define regBIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_ONLY_CNTL             0x00f9u
+#define regBIF_BX_PF0_HDP_MEM_COHERENCY_FLUSH_ONLY_CNTL_BASE_IDX    2u
+
+#define regBIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL          0x00fau
+#define regBIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL_BASE_IDX 2u
+
+#define regBIF_BX_PF0_GPU_HDP_FLUSH_REQ                             0x0106u
+#define regBIF_BX_PF0_GPU_HDP_FLUSH_REQ_BASE_IDX                    2u
+
+#define regBIF_BX_PF0_GPU_HDP_FLUSH_DONE                            0x0107u
+#define regBIF_BX_PF0_GPU_HDP_FLUSH_DONE_BASE_IDX                   2u
+
 #define regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL                         0x012du
 #define regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL_BASE_IDX                2u
 
@@ -176,7 +194,6 @@ kern_return_t nbif_v6_3_1_sdma_doorbell_range(DeviceContext &dev, int instance,
 kern_return_t nbif_v6_3_1_vcn_doorbell_range(DeviceContext &dev, uint32_t instance,
                                              bool useDoorbell);
 kern_return_t nbif_v6_3_1_remap_hdp_registers(DeviceContext &dev);
-uint32_t      nbif_v6_3_1_read_hdp_remap(DeviceContext &dev);
 kern_return_t nbif_v6_3_1_init_registers(DeviceContext &dev);
 kern_return_t nbif_v6_3_1_doorbell_path_init(DeviceContext &dev, uint64_t bar2Phys);
 

@@ -10,6 +10,12 @@ static bool gm_mgr_env_zero(const gm_vk_device_t *vkd, const char *key) {
     return v && strcmp(v, "0") == 0;
 }
 
+static bool gm_mgr_env_one(const gm_vk_device_t *vkd, const char *key) {
+    const char *v = (vkd && vkd->plat.getenv_fn)
+        ? vkd->plat.getenv_fn(vkd->plat.ctx, key) : getenv(key);
+    return v && strcmp(v, "1") == 0;
+}
+
 static VkBufferUsageFlags gm_full_managed_usage(const gm_vk_device_t *vkd) {
     VkBufferUsageFlags u =
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -62,10 +68,38 @@ void gm_managed_mgr_init(gm_managed_mgr_t *mgr,
     mgr->pool = pool;
     mgr->working_set_bytes = working_set_bytes;
     gm_mutex_init(&mgr->mu, GM_LOCK_RANK_POOL, "managed_dirty_mu");
+    pthread_mutex_init(&mgr->submit_mu, NULL);
     atomic_init(&mgr->any_dirty_count, 0u);
+    atomic_init(&mgr->managed_upload, 0ull);
+    atomic_init(&mgr->managed_completed_seq, 0ull);
+    atomic_init(&mgr->prep_active, 0u);
+
+    if (vkd && vkd->feats.timeline_semaphore && vkd->vk.create_semaphore) {
+        VkSemaphoreTypeCreateInfo tci = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+            .initialValue = 0ull,
+        };
+        VkSemaphoreCreateInfo sci = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            .pNext = &tci,
+        };
+        VkSemaphore sem = VK_NULL_HANDLE;
+        if (vkd->vk.create_semaphore(vkd->dev, &sci, NULL, &sem) == VK_SUCCESS) {
+            mgr->managed_timeline = sem;
+            if (vkd->vk.radv_export_timeline_syncobj_v1) {
+                uint32_t kh = 0u;
+                if (vkd->vk.radv_export_timeline_syncobj_v1(vkd->dev, sem, &kh) == 0 && kh != 0u) {
+                    mgr->managed_tl_khandle = kh;
+                }
+            }
+        }
+    }
 
     mgr->dualcopy_enabled = !gm_mgr_env_zero(vkd, "GARNET_MANAGED_DUALCOPY");
-    mgr->adaptive_enabled = !gm_mgr_env_zero(vkd, "GARNET_MANAGED_ADAPTIVE");
+    /* Eager dual-copy VRAM allocation is default ON for >= 64 KiB Managed buffers;
+     * adaptive lazy promotion is opt-in via GARNET_MANAGED_ADAPTIVE=1. */
+    mgr->adaptive_enabled = gm_mgr_env_one(vkd, "GARNET_MANAGED_ADAPTIVE");
 
     int vram_only = -1, vram_vis = -1, gtt = -1;
     if (vkd) {
@@ -95,6 +129,11 @@ void gm_managed_mgr_init(gm_managed_mgr_t *mgr,
 
 void gm_managed_mgr_destroy(gm_managed_mgr_t *mgr) {
     if (!mgr) return;
+    if (mgr->managed_timeline != VK_NULL_HANDLE && mgr->vkd && mgr->vkd->vk.destroy_semaphore) {
+        mgr->vkd->vk.destroy_semaphore(mgr->vkd->dev, mgr->managed_timeline, NULL);
+        mgr->managed_timeline = VK_NULL_HANDLE;
+    }
+    pthread_mutex_destroy(&mgr->submit_mu);
     gm_mutex_destroy(&mgr->mu);
     memset(mgr, 0, sizeof(*mgr));
 }
@@ -127,11 +166,15 @@ static VkResult gm_create_vk_buf_bound(gm_vk_device_t *vkd,
                                        VkBuffer *out_buf,
                                        gm_mem_alloc_t *out_mem,
                                        VkDeviceAddress *out_va) {
+    const uint32_t qfis[2] = { vkd->gfx_qfi, vkd->compute_qfi };
+    const bool concurrent_q = (vkd->async_compute_on && vkd->gfx_qfi != vkd->compute_qfi);
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = length,
         .usage = gm_full_managed_usage(vkd),
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .sharingMode = concurrent_q ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = concurrent_q ? 2u : 0u,
+        .pQueueFamilyIndices = concurrent_q ? qfis : NULL,
     };
     VkBuffer buf = VK_NULL_HANDLE;
     VkResult r = vkd->vk.create_buffer(vkd->dev, &bci, NULL, &buf);
@@ -145,8 +188,9 @@ static VkResult gm_create_vk_buf_bound(gm_vk_device_t *vkd,
         vkd->vk.get_buffer_memory_requirements(vkd->dev, buf, &mr);
 
     gm_mem_alloc_t mem;
+    const bool allow_suballoc = (length <= GM_POOL_SUBALLOC_MAX_BYTES);
     r = gm_memory_pool_alloc(pool, (uint32_t)mem_type, mr.size, mr.alignment,
-                             map_host, zero_fill, false, &mem);
+                             map_host, zero_fill, allow_suballoc, &mem);
     if (r != VK_SUCCESS) {
         if (vkd->vk.destroy_buffer) vkd->vk.destroy_buffer(vkd->dev, buf, NULL);
         return r;
@@ -187,6 +231,7 @@ VkResult gm_managed_buf_create(gm_managed_mgr_t *mgr,
     out->init_bytes = has_init_bytes;
     atomic_init(&out->bda_pinned, false);
     atomic_init(&out->bda_pin_state, 0u);
+    atomic_init(&out->encode_refs, 0u);
     atomic_init(&out->backing_gen, 1u);
     atomic_init(&out->gpu_touches, 0u);
     atomic_init(&out->touches_since_modify, 0u);
@@ -195,32 +240,53 @@ VkResult gm_managed_buf_create(gm_managed_mgr_t *mgr,
     atomic_init(&out->last_use_serial, 0ull);
     atomic_init(&out->last_use_ns, 0ull);
 
-    /* Always start with a full-usage cached-GTT shadow so contents pointer is immutable. */
+    /* Prefer cached-GTT shadow so contents pointer is immutable; on Full-BAR GTT OOM,
+     * fall back to a single-copy host-visible BAR0 VRAM buffer rather than returning nil. */
+    bool bar0_single_copy = false;
     VkResult r = gm_create_vk_buf_bound(mgr->vkd, mgr->pool, length, mgr->gtt_mt,
                                         true, !has_init_bytes,
                                         &out->shadow_buf, &out->shadow_mem, &out->shadow_va);
+    if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+        mgr->vkd->bar.full_bar &&
+        mgr->vkd->bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF &&
+        mgr->vram_primary_mt >= 0 &&
+        mgr->vram_primary_mt != mgr->gtt_mt &&
+        (uint32_t)mgr->vram_primary_mt < mgr->vkd->mem_props.memoryTypeCount) {
+        const VkMemoryPropertyFlags need =
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if ((mgr->vkd->mem_props.memoryTypes[mgr->vram_primary_mt].propertyFlags & need) == need) {
+            r = gm_create_vk_buf_bound(mgr->vkd, mgr->pool, length, mgr->vram_primary_mt,
+                                       true, !has_init_bytes,
+                                       &out->shadow_buf, &out->shadow_mem, &out->shadow_va);
+            if (r == VK_SUCCESS) bar0_single_copy = true;
+        }
+    }
     if (r != VK_SUCCESS) return r;
 
+    out->vram_single_copy = bar0_single_copy;
     out->contents = out->shadow_mem.mapped;
-    if (has_init_bytes && init_data && out->contents)
+    if (has_init_bytes && init_data && out->contents) {
         memcpy(out->contents, init_data, (size_t)length);
+        if (bar0_single_copy) gm_wc_sfence();
+    }
 
     out->active_buf = out->shadow_buf;
     out->active_va  = out->shadow_va;
 
     gm_mutex_lock(&mgr->mu);
+    if (bar0_single_copy) mgr->vram_single_copy_fallbacks++;
     gm_mgr_list_push(mgr, out);
     gm_mutex_unlock(&mgr->mu);
 
-    /* When adaptive lazy promotion is disabled (GARNET_MANAGED_ADAPTIVE=0), promote eagerly. */
-    if (mgr->dualcopy_enabled && !mgr->adaptive_enabled &&
+    /* Default eager dual-copy VRAM allocation for >= GM_MANAGED_MIN_BYTES (64 KiB) within headroom. */
+    if (!bar0_single_copy && mgr->dualcopy_enabled && !mgr->adaptive_enabled &&
         length >= GM_MANAGED_MIN_BYTES && mgr->vram_primary_mt >= 0 &&
         mgr->vram_primary_mt != mgr->gtt_mt) {
         uint64_t now_ns = mgr->vkd->plat.now_ns_fn
             ? mgr->vkd->plat.now_ns_fn(mgr->vkd->plat.ctx) : gm_posix_now_ns(NULL);
-        if (gm_managed_promote_vram(mgr, out, now_ns) == VK_SUCCESS && has_init_bytes) {
-            (void)gm_managed_did_modify_range(mgr, out, 0ull, length);
-        }
+        (void)gm_managed_promote_vram(mgr, out, now_ns);
     }
     return VK_SUCCESS;
 }
@@ -229,8 +295,8 @@ void gm_managed_buf_destroy(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf, uint64
     if (!mgr || !buf) return;
     gm_mutex_lock(&mgr->mu);
     buf->destroying = true;
-    /* Wait for any concurrent gm_managed_sweep_demote() on this buffer to finish before freeing. */
-    while (buf->demoting) {
+    /* Wait for any concurrent promotion or demotion on this buffer to finish before freeing. */
+    while (buf->demoting || buf->promoting) {
         gm_mutex_unlock(&mgr->mu);
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000L };
         nanosleep(&ts, NULL);
@@ -244,20 +310,23 @@ void gm_managed_buf_destroy(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf, uint64
     gm_mutex_unlock(&mgr->mu);
 
     if (buf->managed_dual && buf->vram_buf != VK_NULL_HANDLE) {
-        gm_memory_pool_account_logical(mgr->pool, -(int64_t)buf->vram_mem.size);
-        gm_memory_pool_defer_buffer(mgr->pool, buf->vram_buf, buf->vram_mem.mem,
-                                    buf->vram_mem.size, buf->vram_mem.mem_type,
-                                    buf->vram_mem.is_device_local, retire_serial);
+        if (buf->vram_mem.pooled) {
+            gm_memory_pool_defer_buffer(mgr->pool, buf->vram_buf, VK_NULL_HANDLE, 0ull, 0u, false, retire_serial);
+            gm_memory_pool_free(mgr->pool, &buf->vram_mem, retire_serial);
+        } else {
+            gm_memory_pool_account_logical(mgr->pool, -(int64_t)buf->vram_mem.size);
+            gm_memory_pool_defer_buffer(mgr->pool, buf->vram_buf, buf->vram_mem.mem,
+                                        buf->vram_mem.size, buf->vram_mem.mem_type,
+                                        buf->vram_mem.is_device_local, retire_serial);
+        }
         buf->vram_buf = VK_NULL_HANDLE;
         memset(&buf->vram_mem, 0, sizeof(buf->vram_mem));
     }
     if (buf->shadow_buf != VK_NULL_HANDLE) {
-        if (buf->shadow_mem.mapped && mgr->vkd && mgr->vkd->vk.unmap_memory)
-            mgr->vkd->vk.unmap_memory(mgr->vkd->dev, buf->shadow_mem.mem);
-        gm_memory_pool_account_logical(mgr->pool, -(int64_t)buf->shadow_mem.size);
-        gm_memory_pool_defer_buffer(mgr->pool, buf->shadow_buf, buf->shadow_mem.mem,
-                                    buf->shadow_mem.size, buf->shadow_mem.mem_type,
-                                    buf->shadow_mem.is_device_local, retire_serial);
+        /* Route GTT shadow memory through gm_memory_pool_free so 256 KiB Managed buffers recycle
+         * without kernel GTT BO churn and pooled slab memory is never prematurely unmapped/freed. */
+        gm_memory_pool_defer_buffer(mgr->pool, buf->shadow_buf, VK_NULL_HANDLE, 0ull, 0u, false, retire_serial);
+        gm_memory_pool_free(mgr->pool, &buf->shadow_mem, retire_serial);
         buf->shadow_buf = VK_NULL_HANDLE;
         memset(&buf->shadow_mem, 0, sizeof(buf->shadow_mem));
     }
@@ -295,11 +364,23 @@ VkDeviceAddress gm_managed_pin_bda(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
     uint8_t expected = GM_BDA_UNPINNED;
     if (atomic_compare_exchange_strong_explicit(&buf->bda_pin_state, &expected, GM_BDA_PINNING,
                                                 memory_order_acq_rel, memory_order_acquire)) {
+        /* Wait for any in-flight demotion to settle before freezing GPU VA forever.
+         * Fast-path: non-dualcopy or sub-threshold buffers never promote/demote. */
+        if (mgr && mgr->dualcopy_enabled && buf->length >= GM_MANAGED_MIN_BYTES) {
+            for (;;) {
+                gm_mutex_lock(&mgr->mu);
+                bool busy = buf->demoting || buf->promoting;
+                gm_mutex_unlock(&mgr->mu);
+                if (!busy) break;
+                struct timespec ts = { .tv_sec = 0, .tv_nsec = 10000L };
+                nanosleep(&ts, NULL);
+            }
+        }
         /* Exclusive winner: perform one-time placement decision before freezing GPU VA forever.
-         * Other threads observe PINNING and wait for PINNED so they never see stale shadow_va
-         * or race a double promotion. */
-        if (mgr && mgr->dualcopy_enabled && !buf->managed_dual && !buf->in_encode_segment &&
-            buf->length >= GM_MANAGED_MIN_BYTES && !buf->init_bytes && !buf->host_modified) {
+         * Promote to VRAM even when init_bytes || host_modified (gm_managed_promote_vram_ex
+         * queues the initial shadow -> vram upload) so initialized BDA buffers never trap in GTT. */
+        if (mgr && mgr->dualcopy_enabled && !buf->managed_dual && !buf->vram_single_copy &&
+            !buf->in_encode_segment && buf->length >= GM_MANAGED_MIN_BYTES) {
             uint64_t now_ns = (mgr->vkd && mgr->vkd->plat.now_ns_fn)
                 ? mgr->vkd->plat.now_ns_fn(mgr->vkd->plat.ctx) : gm_posix_now_ns(NULL);
             (void)gm_managed_promote_vram_ex(mgr, buf, now_ns, true);
@@ -321,11 +402,15 @@ bool gm_managed_did_modify_range(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
     if (!mgr || !buf || length == 0ull || offset >= buf->length) return false;
     if (length > buf->length - offset) length = buf->length - offset;
 
-    buf->host_modified = true;
     atomic_store_explicit(&buf->touches_since_modify, 0u, memory_order_release);
-    if (!buf->managed_dual) return true;
-
     gm_mutex_lock(&mgr->mu);
+    buf->host_modified = true;
+    if (!buf->managed_dual) {
+        bool wc_flush = buf->vram_single_copy || buf->shadow_mem.is_device_local;
+        gm_mutex_unlock(&mgr->mu);
+        if (wc_flush) gm_wc_sfence();
+        return true;
+    }
     const bool was_empty = (buf->dirty.count == 0u);
     int transitioned = garnet_managed_dirty_add(&buf->dirty, buf->length, offset, length);
     if (transitioned && was_empty && buf->dirty.count > 0u) {
@@ -339,31 +424,51 @@ bool gm_managed_did_modify_range(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
 static VkResult gm_managed_promote_vram_ex(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
                                            uint64_t now_ns, bool allow_pinning_state) {
     if (!mgr || !buf || !mgr->vkd || !mgr->pool) return VK_ERROR_INITIALIZATION_FAILED;
-    if (!mgr->dualcopy_enabled || buf->managed_dual) return VK_SUCCESS;
-    /* Pre-encode boundary and BDA-pinning invariants. */
-    if (buf->in_encode_segment) return VK_ERROR_NOT_PERMITTED_KHR;
-    if (!allow_pinning_state) {
-        if (gm_managed_is_pinned(buf)) return VK_ERROR_NOT_PERMITTED_KHR;
-    } else if (atomic_load_explicit(&buf->bda_pinned, memory_order_acquire)) {
-        return VK_ERROR_NOT_PERMITTED_KHR;
-    }
-    if (buf->is_heap || buf->is_imported || buf->length < GM_MANAGED_MIN_BYTES)
+    if (buf->is_heap || buf->is_imported || buf->vram_single_copy || buf->length < GM_MANAGED_MIN_BYTES)
         return VK_ERROR_FEATURE_NOT_PRESENT;
     if (mgr->vram_primary_mt < 0 || mgr->vram_primary_mt == mgr->gtt_mt)
         return VK_ERROR_FEATURE_NOT_PRESENT;
 
+    gm_mutex_lock(&mgr->mu);
+    if (!mgr->dualcopy_enabled || buf->managed_dual) {
+        gm_mutex_unlock(&mgr->mu);
+        return VK_SUCCESS;
+    }
+    /* Pre-encode boundary, concurrent transition, and BDA-pinning invariants. */
+    if (buf->promoting || buf->demoting || buf->destroying ||
+        buf->in_encode_segment || atomic_load_explicit(&buf->encode_refs, memory_order_acquire) > 0u) {
+        gm_mutex_unlock(&mgr->mu);
+        return VK_ERROR_NOT_PERMITTED_KHR;
+    }
+    if (!allow_pinning_state) {
+        if (gm_managed_is_pinned(buf)) {
+            gm_mutex_unlock(&mgr->mu);
+            return VK_ERROR_NOT_PERMITTED_KHR;
+        }
+    } else if (atomic_load_explicit(&buf->bda_pinned, memory_order_acquire)) {
+        gm_mutex_unlock(&mgr->mu);
+        return VK_ERROR_NOT_PERMITTED_KHR;
+    }
+
     /* Anti-thrash cooldown after demotion. */
     if (buf->last_demote_ns != 0ull && now_ns >= buf->last_demote_ns &&
         (now_ns - buf->last_demote_ns) < GM_MANAGED_REPROMOTE_COOL_NS) {
+        gm_mutex_unlock(&mgr->mu);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
 
     const uint64_t cap = gm_managed_headroom_cap(mgr);
-    if (cap == 0ull || buf->length > cap) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (cap == 0ull || buf->length > cap) {
+        gm_mutex_unlock(&mgr->mu);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    buf->promoting = true;
+    gm_mutex_unlock(&mgr->mu);
 
-    /* Allocate only the DEVICE_LOCAL VRAM half; keep existing GTT shadow & contents untouched! */
+    /* Allocate only the DEVICE_LOCAL VRAM half outside mgr->mu (both mgr->mu and pool_mu are Rank 5). */
     VkBuffer vbuf = VK_NULL_HANDLE;
     gm_mem_alloc_t vmem;
+    memset(&vmem, 0, sizeof(vmem));
     VkDeviceAddress vva = 0ull;
     VkResult r = gm_create_vk_buf_bound(mgr->vkd, mgr->pool, buf->length, mgr->vram_primary_mt,
                                         false, false, &vbuf, &vmem, &vva);
@@ -371,7 +476,27 @@ static VkResult gm_managed_promote_vram_ex(gm_managed_mgr_t *mgr, gm_managed_buf
         r = gm_create_vk_buf_bound(mgr->vkd, mgr->pool, buf->length, mgr->vram_fallback_mt,
                                    false, false, &vbuf, &vmem, &vva);
     }
-    if (r != VK_SUCCESS) return r;
+    if (r != VK_SUCCESS) {
+        gm_mutex_lock(&mgr->mu);
+        buf->promoting = false;
+        gm_mutex_unlock(&mgr->mu);
+        return r;
+    }
+
+    gm_mutex_lock(&mgr->mu);
+    bool aborted = (buf->destroying || buf->demoting || buf->managed_dual ||
+                    buf->in_encode_segment ||
+                    atomic_load_explicit(&buf->encode_refs, memory_order_acquire) > 0u ||
+                    (!allow_pinning_state && gm_managed_is_pinned(buf)) ||
+                    (allow_pinning_state && atomic_load_explicit(&buf->bda_pinned, memory_order_acquire)));
+    if (aborted) {
+        buf->promoting = false;
+        gm_mutex_unlock(&mgr->mu);
+        if (mgr->vkd->vk.destroy_buffer)
+            mgr->vkd->vk.destroy_buffer(mgr->vkd->dev, vbuf, NULL);
+        gm_memory_pool_free(mgr->pool, &vmem, 0ull);
+        return VK_ERROR_NOT_PERMITTED_KHR;
+    }
 
     buf->vram_buf = vbuf;
     buf->vram_mem = vmem;
@@ -379,14 +504,22 @@ static VkResult gm_managed_promote_vram_ex(gm_managed_mgr_t *mgr, gm_managed_buf
     buf->active_buf = vbuf;
     buf->active_va  = vva;
     buf->managed_dual = true;
+    buf->promoting = false;
     atomic_fetch_add_explicit(&buf->backing_gen, 1u, memory_order_acq_rel);
     atomic_store_explicit(&buf->last_use_ns, now_ns, memory_order_release);
     mgr->promotions_total++;
 
-    /* If host wrote bytes before promotion, queue full shadow -> vram upload range. */
-    if (buf->init_bytes || buf->host_modified) {
-        (void)gm_managed_did_modify_range(mgr, buf, 0ull, buf->length);
+    /* Queue full shadow -> vram upload when host/GPU wrote shadow_buf or when vram_mem was
+     * recycled from the VRAM pool (so untouched sub-ranges inherit zeroed shadow contents). */
+    if (buf->init_bytes || buf->host_modified || buf->shadow_gpu_written || vmem.reused) {
+        const bool was_empty = (buf->dirty.count == 0u);
+        int transitioned = garnet_managed_dirty_add(&buf->dirty, buf->length, 0ull, buf->length);
+        if (transitioned && was_empty && buf->dirty.count > 0u) {
+            atomic_fetch_add_explicit(&mgr->any_dirty_count, 1u, memory_order_acq_rel);
+        }
+        buf->shadow_gpu_written = false;
     }
+    gm_mutex_unlock(&mgr->mu);
     return VK_SUCCESS;
 }
 
@@ -406,17 +539,24 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
     if (is_gpu_write && buf->managed_dual)
         buf->vram_dirty_for_host = true;
 
-    if (!mgr->dualcopy_enabled || buf->managed_dual || buf->in_encode_segment || buf->write_then_sync_demoted)
+    if (!mgr->dualcopy_enabled || buf->managed_dual || buf->vram_single_copy ||
+        buf->in_encode_segment ||
+        atomic_load_explicit(&buf->encode_refs, memory_order_acquire) > 0u ||
+        buf->write_then_sync_demoted) {
+        if (is_gpu_write && !buf->managed_dual) buf->shadow_gpu_written = true;
         return GM_PROMOTE_NONE;
-    if (gm_managed_is_pinned(buf))
+    }
+    if (gm_managed_is_pinned(buf) || buf->length < GM_MANAGED_MIN_BYTES) {
+        if (is_gpu_write) buf->shadow_gpu_written = true;
         return GM_PROMOTE_NONE;
-    if (buf->length < GM_MANAGED_MIN_BYTES) return GM_PROMOTE_NONE;
+    }
 
     /* Above 70% low watermark after a demotion, require >= 4 touches before re-promoting. */
     if (buf->last_demote_ns != 0ull) {
         uint64_t vram = atomic_load_explicit(&mgr->pool->vram_alloc_total, memory_order_acquire);
         if (vram > gm_managed_low_watermark(mgr->working_set_bytes) &&
             touches < GM_MANAGED_HIGH_PRESS_TOUCHES) {
+            if (is_gpu_write) buf->shadow_gpu_written = true;
             return GM_PROMOTE_NONE;
         }
     }
@@ -426,56 +566,91 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
         reason = GM_PROMOTE_EAGER;
     } else if (is_optimal_tex_wrap) {
         reason = GM_PROMOTE_OPTIMAL_TEX_WRAP;
-    } else if (!buf->init_bytes && !buf->host_modified) {
+    } else if (!buf->init_bytes && !buf->host_modified && !buf->shadow_gpu_written) {
         reason = GM_PROMOTE_CLEAN_ZERO_DMA;
     } else if (since_mod >= 2u || is_gpu_write) {
         reason = GM_PROMOTE_MULTI_OR_WRITE;
     }
 
-    if (reason == GM_PROMOTE_NONE) return GM_PROMOTE_NONE;
+    if (reason == GM_PROMOTE_NONE) {
+        if (is_gpu_write) buf->shadow_gpu_written = true;
+        return GM_PROMOTE_NONE;
+    }
     if (gm_managed_promote_vram(mgr, buf, now_ns) == VK_SUCCESS) {
         if (is_gpu_write) buf->vram_dirty_for_host = true;
         return reason;
     }
+    if (is_gpu_write) buf->shadow_gpu_written = true;
     return GM_PROMOTE_NONE;
 }
 
 bool gm_managed_note_write_then_sync(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
                                      uint64_t retire_serial, uint64_t now_ns) {
     if (!mgr || !buf) return false;
-    uint32_t c = atomic_fetch_add_explicit(&buf->write_then_sync_count, 1u, memory_order_acq_rel) + 1u;
-    if (c < 2u) return false;
-    buf->write_then_sync_demoted = true;
-    if (buf->managed_dual && !buf->in_encode_segment && !gm_managed_is_pinned(buf)) {
-        buf->vram_dirty_for_host = false; /* Caller just synced VRAM -> shadow. */
-        return gm_managed_demote_to_gtt(mgr, buf, retire_serial, now_ns, NULL, NULL) == VK_SUCCESS;
-    }
+    (void)retire_serial;
+    (void)now_ns;
+    (void)atomic_fetch_add_explicit(&buf->write_then_sync_count, 1u, memory_order_acq_rel);
+    /* Do NOT clear vram_dirty_for_host here: a newer CB may have already encoded a GPU write
+     * and set vram_dirty_for_host = true before this earlier CB retired. */
     return false;
 }
 
-VkResult gm_managed_demote_to_gtt(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
-                                  uint64_t retire_serial, uint64_t now_ns,
-                                  gm_managed_sync_copy_fn sync_fn, void *sync_ctx) {
-    if (!mgr || !buf || !buf->managed_dual) return VK_SUCCESS;
-    if (buf->in_encode_segment) return VK_ERROR_NOT_PERMITTED_KHR;
-    if (gm_managed_is_pinned(buf)) {
-        mgr->demotions_skipped_pinned++;
+static VkResult gm_managed_demote_to_gtt_ex(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
+                                            uint64_t retire_serial, uint64_t now_ns,
+                                            gm_managed_sync_copy_fn sync_fn, void *sync_ctx,
+                                            bool caller_holds_demoting) {
+    if (!mgr || !buf) return VK_SUCCESS;
+    gm_mutex_lock(&mgr->mu);
+    if (!buf->managed_dual) {
+        gm_mutex_unlock(&mgr->mu);
+        return VK_SUCCESS;
+    }
+    if ((!caller_holds_demoting && buf->demoting) || buf->promoting || buf->destroying ||
+        buf->in_encode_segment || atomic_load_explicit(&buf->encode_refs, memory_order_acquire) > 0u ||
+        buf->dirty.count > 0u) {
+        gm_mutex_unlock(&mgr->mu);
         return VK_ERROR_NOT_PERMITTED_KHR;
     }
-
-    /* If GPU wrote to VRAM and host hasn't synced, run Pass-2 sync copy first. */
+    if (gm_managed_is_pinned(buf)) {
+        mgr->demotions_skipped_pinned++;
+        gm_mutex_unlock(&mgr->mu);
+        return VK_ERROR_NOT_PERMITTED_KHR;
+    }
     bool was_dirty = buf->vram_dirty_for_host;
+    if (was_dirty && !sync_fn) {
+        gm_mutex_unlock(&mgr->mu);
+        return VK_ERROR_NOT_PERMITTED_KHR;
+    }
+    if (!caller_holds_demoting) buf->demoting = true;
+    gm_mutex_unlock(&mgr->mu);
+
+    /* If GPU wrote to VRAM and host hasn't synced, run Pass-2 sync copy first (outside mgr->mu). */
     if (was_dirty) {
-        if (!sync_fn) return VK_ERROR_NOT_PERMITTED_KHR;
         VkResult sr = sync_fn(sync_ctx, buf);
-        if (sr != VK_SUCCESS) return sr;
-        buf->vram_dirty_for_host = false;
+        if (sr != VK_SUCCESS) {
+            if (!caller_holds_demoting) {
+                gm_mutex_lock(&mgr->mu);
+                buf->demoting = false;
+                gm_mutex_unlock(&mgr->mu);
+            }
+            return sr;
+        }
+    }
+
+    gm_mutex_lock(&mgr->mu);
+    if (!buf->managed_dual || buf->destroying || buf->promoting ||
+        buf->in_encode_segment || atomic_load_explicit(&buf->encode_refs, memory_order_acquire) > 0u ||
+        buf->dirty.count > 0u || gm_managed_is_pinned(buf)) {
+        if (!caller_holds_demoting) buf->demoting = false;
+        gm_mutex_unlock(&mgr->mu);
+        return VK_ERROR_NOT_PERMITTED_KHR;
     }
 
     /* Zero-allocation swap back to existing full-usage GTT shadow. */
     VkBuffer old_vram_buf = buf->vram_buf;
     gm_mem_alloc_t old_vram_mem = buf->vram_mem;
 
+    if (was_dirty) buf->vram_dirty_for_host = false;
     buf->active_buf = buf->shadow_buf;
     buf->active_va  = buf->shadow_va;
     buf->vram_buf   = VK_NULL_HANDLE;
@@ -485,21 +660,27 @@ VkResult gm_managed_demote_to_gtt(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
     buf->last_demote_ns = now_ns;
     atomic_store_explicit(&buf->gpu_touches, 0u, memory_order_release);
     atomic_fetch_add_explicit(&buf->backing_gen, 1u, memory_order_acq_rel);
-
-    gm_mutex_lock(&mgr->mu);
-    if (buf->dirty.count > 0u) {
-        buf->dirty.count = 0u;
-        atomic_fetch_sub_explicit(&mgr->any_dirty_count, 1u, memory_order_acq_rel);
-    }
-    gm_mutex_unlock(&mgr->mu);
-
-    gm_memory_pool_account_logical(mgr->pool, -(int64_t)old_vram_mem.size);
-    gm_memory_pool_defer_buffer(mgr->pool, old_vram_buf, old_vram_mem.mem,
-                                old_vram_mem.size, old_vram_mem.mem_type,
-                                old_vram_mem.is_device_local, retire_serial);
     if (was_dirty) mgr->demotions_dirty_sync++;
     else mgr->demotions_clean++;
+    if (!caller_holds_demoting) buf->demoting = false;
+    gm_mutex_unlock(&mgr->mu);
+
+    if (old_vram_mem.pooled) {
+        gm_memory_pool_defer_buffer(mgr->pool, old_vram_buf, VK_NULL_HANDLE, 0ull, 0u, false, retire_serial);
+        gm_memory_pool_free(mgr->pool, &old_vram_mem, retire_serial);
+    } else {
+        gm_memory_pool_account_logical(mgr->pool, -(int64_t)old_vram_mem.size);
+        gm_memory_pool_defer_buffer(mgr->pool, old_vram_buf, old_vram_mem.mem,
+                                    old_vram_mem.size, old_vram_mem.mem_type,
+                                    old_vram_mem.is_device_local, retire_serial);
+    }
     return VK_SUCCESS;
+}
+
+VkResult gm_managed_demote_to_gtt(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,
+                                  uint64_t retire_serial, uint64_t now_ns,
+                                  gm_managed_sync_copy_fn sync_fn, void *sync_ctx) {
+    return gm_managed_demote_to_gtt_ex(mgr, buf, retire_serial, now_ns, sync_fn, sync_ctx, false);
 }
 
 uint32_t gm_managed_sweep_demote(gm_managed_mgr_t *mgr,
@@ -528,7 +709,9 @@ uint32_t gm_managed_sweep_demote(gm_managed_mgr_t *mgr,
 
             gm_mutex_lock(&mgr->mu);
             for (gm_managed_buf_t *b = mgr->head; b != NULL; b = b->next) {
-                if (!b->managed_dual || b->in_encode_segment || b->demoting || b->destroying) continue;
+                if (!b->managed_dual || b->in_encode_segment ||
+                    atomic_load_explicit(&b->encode_refs, memory_order_acquire) > 0u ||
+                    b->promoting || b->demoting || b->destroying || b->dirty.count > 0u) continue;
                 if (gm_managed_is_pinned(b)) {
                     if (pass == 0) mgr->demotions_skipped_pinned++;
                     continue;
@@ -553,8 +736,8 @@ uint32_t gm_managed_sweep_demote(gm_managed_mgr_t *mgr,
             gm_mutex_unlock(&mgr->mu);
 
             if (!victim) break;
-            VkResult dr = gm_managed_demote_to_gtt(mgr, victim, completed_serial, now_ns,
-                                                   sync_fn, sync_ctx);
+            VkResult dr = gm_managed_demote_to_gtt_ex(mgr, victim, completed_serial, now_ns,
+                                                      sync_fn, sync_ctx, true);
             gm_mutex_lock(&mgr->mu);
             victim->demoting = false;
             gm_mutex_unlock(&mgr->mu);

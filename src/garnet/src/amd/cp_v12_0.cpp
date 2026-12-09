@@ -11,7 +11,9 @@
 #include "amdgpu_cp.h"
 #include "amdgpu_gmc.h"
 #include "amdgpu_log.h"
+#include "amdgpu_smu.h"
 #include "amdgpu_ucode_psp.h"
+#include "mes_umq_pure.h"
 #include "../fw/fw_table.h"
 
 #define CP_LOG(fmt, ...) AMDGPU_LOG("cp", fmt, ##__VA_ARGS__)
@@ -461,16 +463,23 @@ kern_return_t cp_submit_write_data_test(DeviceContext &dev, GMCContext &gmc,
     }
     uint32_t fence = 0;
     const kern_return_t r = cp_submit_eop_test(dev, cp, timeout_us, &fence);
+    if (r == kIOReturnSuccess) {
+        amdgpu_hdp_invalidate(dev);
+    }
     const uint32_t got = RBAR0_32(dev, off);
     gmc.vram_alloc.free(slot);
     if (r != kIOReturnSuccess) return r;
     return (got == kMagic) ? kIOReturnSuccess : kIOReturnIOError;
 }
 
-kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t timeout_us) {
+kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t timeout_us,
+                           bool callerHoldsGfxOff) {
     if (!cp.inited || !dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) {
         return kIOReturnNotReady;
     }
+    ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+    if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) return kIOReturnNotReady;
     const uint32_t scratch = cp_reg(dev, CPRegs::SCRATCH_REG0);
     if (scratch < kPM4UconfigStart || scratch >= kPM4UconfigEnd) return kIOReturnBadArgument;
 
@@ -504,6 +513,7 @@ kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t tim
 
 kern_return_t cp_enable(const DeviceContext &dev, bool enable) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
+    if (!dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
     const uint32_t reg = cp_reg(dev, CPRegs::CP_ME_CNTL);
     uint32_t tmp = RREG32(dev, reg);
     if (tmp == UINT32_MAX) return kIOReturnNotAttached;
@@ -524,6 +534,7 @@ kern_return_t cp_enable(const DeviceContext &dev, bool enable) {
 
 kern_return_t cp_compute_enable(const DeviceContext &dev, bool enable) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
+    if (!dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
     const uint32_t reg = cp_reg(dev, CPRegs::CP_MEC_RS64_CNTL);
     uint32_t data = RREG32(dev, reg);
     if (data == UINT32_MAX) return kIOReturnNotAttached;
@@ -545,15 +556,27 @@ kern_return_t cp_compute_enable(const DeviceContext &dev, bool enable) {
 kern_return_t cp_set_doorbell_range(const DeviceContext &dev, const CPContext &cp,
                                     uint32_t mec_first_doorbell, uint32_t mec_last_doorbell) {
     if (!dev.ip.isResolved(IPBlock::GC)) return kIOReturnNotReady;
-    WREG32(dev, cp_reg(dev, CPRegs::CP_RB_DOORBELL_RANGE_LOWER), cp.doorbell_index << 2);
-    WREG32(dev, cp_reg(dev, CPRegs::CP_RB_DOORBELL_RANGE_UPPER), (cp.doorbell_index + 2u) << 2);
-    WREG32(dev, cp_reg(dev, CPRegs::CP_MEC_DOORBELL_RANGE_LOWER), (mec_first_doorbell * 2u) << 2);
-    WREG32(dev, cp_reg(dev, CPRegs::CP_MEC_DOORBELL_RANGE_UPPER), (mec_last_doorbell * 2u) << 2);
+    // Keep GFX and MEC ranges strictly disjoint on BAR2 Page 0 (matching Linux gfx_v12_0.c);
+    // overlapping ranges latch CP_CPF_STATUS / GRBM_STATUS busy at 100%, while active MES
+    // Page >= 1 UMQ HQDs match exact 26-bit DOORBELL_OFFSET directly via NBIF S2A wildcard.
+    const uint32_t gfxLow  = (dev.doorbell.index.gfx_ring0
+                                  ? ((dev.doorbell.index.gfx_ring0 * 2u) << 2)
+                                  : (cp.doorbell_index << 2)) & GARNET_UMQ_CP_DOORBELL_REG_MASK;
+    const uint32_t gfxHigh = ((dev.doorbell.index.gfx_userqueue_end * 2u) << 2) &
+                             GARNET_UMQ_CP_DOORBELL_REG_MASK;
+    const uint32_t mecLow  = ((mec_first_doorbell * 2u) << 2) & GARNET_UMQ_CP_DOORBELL_REG_MASK;
+    const uint32_t mecHigh = ((mec_last_doorbell * 2u) << 2) & GARNET_UMQ_CP_DOORBELL_REG_MASK;
+
+    WREG32(dev, cp_reg(dev, CPRegs::CP_RB_DOORBELL_RANGE_LOWER), gfxLow);
+    WREG32(dev, cp_reg(dev, CPRegs::CP_RB_DOORBELL_RANGE_UPPER), gfxHigh);
+    WREG32(dev, cp_reg(dev, CPRegs::CP_MEC_DOORBELL_RANGE_LOWER), mecLow);
+    WREG32(dev, cp_reg(dev, CPRegs::CP_MEC_DOORBELL_RANGE_UPPER), mecHigh);
     return kIOReturnSuccess;
 }
 
 void cp_set_eop_interrupt(const DeviceContext &dev, bool enable) {
     if (!dev.ip.isResolved(IPBlock::GC)) return;
+    if (!dev.gfxoffHwAwakeForTeardown()) return;
     const uint32_t reg = cp_reg(dev, CPRegs::CP_INT_CNTL_RING0);
     uint32_t v = RREG32(dev, reg);
     constexpr uint32_t kRing0Bits =
@@ -603,7 +626,8 @@ kern_return_t cp_gfx_mqd_init(const DeviceContext &dev, CPContext &cp) {
     return kIOReturnSuccess;
 }
 
-kern_return_t cp_map_gfx_kgq_mes(const DeviceContext &dev, CPContext &cp, MESContext &mes) {
+kern_return_t cp_map_gfx_kgq_mes(const DeviceContext &dev, CPContext &cp, MESContext &mes,
+                                 bool callerHoldsGfxOff) {
     if (!cp.inited || cp.mqd_bus == 0u) return kIOReturnNotReady;
     if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
 
@@ -616,29 +640,18 @@ kern_return_t cp_map_gfx_kgq_mes(const DeviceContext &dev, CPContext &cp, MESCon
     in.queue_id        = 0u;
     in.flags           = kAddQueueFlag_map_legacy_kq;
 
-    const kern_return_t r = mes_add_hw_queue(dev, mes, in);
+    const kern_return_t r = mes_add_hw_queue(dev, mes, in, callerHoldsGfxOff);
     if (r != kIOReturnSuccess) return r;
 
     if (dev.ip.isResolved(IPBlock::GC)) {
+        ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff);
+        if (!gfxGuard.ok()) return gfxGuard.status();
+        if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) return kIOReturnNotReady;
         WREG32(dev, cp_reg(dev, CPRegs::CP_MAX_CONTEXT), 7u);
         WREG32(dev, cp_reg(dev, CPRegs::CP_DEVICE_ID), 1u);
     }
     cp.kgq_mapped = true;
     return kIOReturnSuccess;
-}
-
-void cp_dump_gfx_hqd(const DeviceContext &dev, const CPContext &cp) {
-    if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return;
-    CP_LOG("hqd: active=%#x mapped=%#x vmid=%#x rptr=%#x wptr=%#x:%08x sw=%#llx stat=%#x me=%#x",
-           RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_ACTIVE)),
-           RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_MAPPED)),
-           RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_VMID)),
-           RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_RPTR)),
-           RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_WPTR_HI)),
-           RREG32(dev, cp_reg(dev, CPRegs::CP_GFX_HQD_WPTR)),
-           (unsigned long long)cp.wptr,
-           RREG32(dev, cp_reg(dev, CPRegs::CP_STAT)),
-           RREG32(dev, cp_reg(dev, CPRegs::CP_ME_CNTL)));
 }
 
 uint64_t cp_rs64_start_pc(FwId id) {
@@ -680,9 +693,9 @@ kern_return_t cp_init_full(DeviceContext &dev, GMCContext &gmc, CPContext &cp, b
     if (r != kIOReturnSuccess) return r;
     cp_configure_rs64_pcs(dev, cp);
 
-    const uint32_t mecFirst = dev.doorbell.index.mec_ring0 ? dev.doorbell.index.mec_ring0 : 0x10u;
-    const uint32_t mecLast  = dev.doorbell.index.mes_ring1 ? (dev.doorbell.index.mes_ring1 + 0x40u) : 0x100u;
-    r = cp_set_doorbell_range(dev, cp, mecFirst, mecLast);
+    r = cp_set_doorbell_range(dev, cp,
+                              dev.doorbell.index.kiq,
+                              dev.doorbell.index.userqueue_end);
     if (r != kIOReturnSuccess) return r;
 
     cp.legacy_rb = legacyRb;
@@ -792,7 +805,6 @@ void cp_compute_queue_release(GMCContext &gmc, ComputeQueue &cq) {
 }
 
 kern_return_t cp_compute_mqd_init(const DeviceContext &dev, ComputeQueue &cq) {
-    (void)dev;
     if (!cq.inited || !cq.mqd_cpu || cq.mqd_mc == 0u || cq.ring_bus == 0u) return kIOReturnNotReady;
 
     const uint64_t mqdAddr  = cq.mqd_mc;
@@ -843,9 +855,12 @@ kern_return_t cp_compute_mqd_init(const DeviceContext &dev, ComputeQueue &cq) {
     mqd[ComputeMqdOff::cp_hqd_ib_control]              = 0x00300000u;
     mqd[ComputeMqdOff::cp_mqd_base_addr_lo]            = mqdLo;
     mqd[ComputeMqdOff::cp_mqd_base_addr_hi]            = mqdHi;
-    mqd[ComputeMqdOff::cp_hqd_active]                  = 1u;
+    // MES activates mapped compute queues via ADD_QUEUE; MQD leaves cp_hqd_active cleared.
+    mqd[ComputeMqdOff::cp_hqd_active]                  = 0u;
     mqd[ComputeMqdOff::cp_hqd_vmid]                    = 0u;
     mqd[ComputeMqdOff::cp_hqd_persistent_state]        = persist;
+    // QUANTUM_EN=1 (bit 0) | QUANTUM_SCALE=1 (bit 4) | QUANTUM_DURATION=1 (bit 8).
+    mqd[ComputeMqdOff::cp_hqd_quantum]                 = 0x00000111u;
     mqd[ComputeMqdOff::cp_hqd_pq_base_lo]              = pqLo;
     mqd[ComputeMqdOff::cp_hqd_pq_base_hi]              = pqHi;
     mqd[ComputeMqdOff::cp_hqd_pq_rptr_report_addr_lo]  = rptrLo;
@@ -862,6 +877,7 @@ kern_return_t cp_compute_mqd_init(const DeviceContext &dev, ComputeQueue &cq) {
     mqd[ComputeMqdOff::cp_hqd_pq_wptr_hi]              = 0u;
     mqd[ComputeMqdOff::reserved_184]                   = 1u << 15;
     sysmem_wmb();
+    amdgpu_hdp_flush(dev);
     return kIOReturnSuccess;
 }
 
@@ -874,7 +890,8 @@ kern_return_t cp_compute_mqd_publish(const DeviceContext &dev, const ComputeQueu
     return kIOReturnSuccess;
 }
 
-kern_return_t cp_compute_queue_map_mes(const DeviceContext &dev, ComputeQueue &cq, MESContext &mes) {
+kern_return_t cp_compute_queue_map_mes(const DeviceContext &dev, ComputeQueue &cq, MESContext &mes,
+                                       bool callerHoldsGfxOff) {
     if (!cq.inited || cq.mqd_mc == 0u) return kIOReturnNotReady;
     if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
 
@@ -887,7 +904,7 @@ kern_return_t cp_compute_queue_map_mes(const DeviceContext &dev, ComputeQueue &c
     in.queue_id        = cq.queue;
     in.flags           = kAddQueueFlag_map_legacy_kq;
 
-    const kern_return_t r = mes_add_hw_queue(dev, mes, in);
+    const kern_return_t r = mes_add_hw_queue(dev, mes, in, callerHoldsGfxOff);
     if (r == kIOReturnSuccess) cq.mapped = true;
     return r;
 }

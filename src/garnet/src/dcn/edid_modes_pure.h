@@ -105,21 +105,32 @@ inline bool baseBlockValid(const uint8_t *base) {
     return blockChecksumOk(base);
 }
 
-// EDID 1.4 byte 20 (Video Input Definition): bit 7 = digital, bits [6:4] = color bit depth
-// (1->6, 2->8, 3->10, 4->12, 5->14, 6->16; analog / undefined / reserved -> 8 bpc).
-inline uint8_t edidMaxBpc(const uint8_t *edid, size_t len) {
-    if (!edid || len < BlockSize || !baseBlockValid(edid)) return 8u;
-    const uint8_t input = edid[20];
-    if ((input & 0x80u) == 0u) return 8u;
-    switch ((input >> 4) & 0x07u) {
-        case 1u: return 6u;
-        case 2u: return 8u;
-        case 3u: return 10u;
-        case 4u: return 12u;
-        case 5u: return 14u;
-        case 6u: return 16u;
-        default: return 8u;
+// EDID 1.4 physical screen dimensions in millimeters: prefer the first DTD's exact
+// 12-bit mm size (bytes 12..14) when plausible, falling back to base-block cm (bytes 21..22).
+inline bool edidPhysicalSizeMm(const uint8_t *edid, size_t len,
+                               uint16_t *outWidthMm, uint16_t *outHeightMm) {
+    if (outWidthMm) *outWidthMm = 0u;
+    if (outHeightMm) *outHeightMm = 0u;
+    if (!edid || len < BlockSize || !baseBlockValid(edid)) return false;
+
+    for (size_t i = 0u; i < 4u; ++i) {
+        const uint8_t *d = edid + 54u + i * 18u;
+        if (d[0] == 0u && d[1] == 0u) continue;
+        const uint32_t wMm = static_cast<uint32_t>(d[12]) | ((static_cast<uint32_t>(d[14] & 0xF0u)) << 4);
+        const uint32_t hMm = static_cast<uint32_t>(d[13]) | ((static_cast<uint32_t>(d[14] & 0x0Fu)) << 8);
+        if (wMm >= 100u && wMm <= 3000u && hMm >= 60u && hMm <= 2000u) {
+            if (outWidthMm) *outWidthMm = static_cast<uint16_t>(wMm);
+            if (outHeightMm) *outHeightMm = static_cast<uint16_t>(hMm);
+            return true;
+        }
     }
+
+    if (edid[21] > 0u && edid[22] > 0u) {
+        if (outWidthMm) *outWidthMm = static_cast<uint16_t>(static_cast<uint32_t>(edid[21]) * 10u);
+        if (outHeightMm) *outHeightMm = static_cast<uint16_t>(static_cast<uint32_t>(edid[22]) * 10u);
+        return true;
+    }
+    return false;
 }
 
 inline size_t readExtensions(const uint8_t *edid, size_t bytes, size_t *outBlockIndices = nullptr) {
@@ -137,6 +148,53 @@ inline size_t readExtensions(const uint8_t *edid, size_t bytes, size_t *outBlock
         ++validCount;
     }
     return validCount;
+}
+
+// EDID 1.4 byte 20 (Video Input Definition): bit 7 = digital, bits [6:4] = color bit depth
+// (1->6, 2->8, 3->10, 4->12, 5->14, 6->16; analog / undefined / reserved -> 8 bpc).
+// For digital sinks that omit byte 20 depth (EDID 1.3 / many HDMI displays) or advertise higher
+// Deep Color in CTA-861 HDMI 1.4 VSDB (OUI 0x000C03 byte 6 DC_30bit/DC_36bit/DC_48bit),
+// take the maximum supported RGB deep-color depth.
+inline uint8_t edidMaxBpc(const uint8_t *edid, size_t len) {
+    if (!edid || len < BlockSize || !baseBlockValid(edid)) return 8u;
+    const uint8_t input = edid[20];
+    if ((input & 0x80u) == 0u) return 8u;
+    uint8_t baseBpc = 8u;
+    switch ((input >> 4) & 0x07u) {
+        case 1u: baseBpc = 6u; break;
+        case 2u: baseBpc = 8u; break;
+        case 3u: baseBpc = 10u; break;
+        case 4u: baseBpc = 12u; break;
+        case 5u: baseBpc = 14u; break;
+        case 6u: baseBpc = 16u; break;
+        default: baseBpc = 8u; break;
+    }
+    uint8_t hdmiVsdbBpc = 0u;
+    size_t blockIndices[MaxBlocks] {};
+    const size_t validBlocks = readExtensions(edid, len, blockIndices);
+    for (size_t b = 1u; b < validBlocks; ++b) {
+        const uint8_t *ext = edid + blockIndices[b] * BlockSize;
+        if (ext[0] != 0x02u) continue;
+        const size_t dtdStart = ext[2];
+        if (dtdStart <= 4u || dtdStart > BlockSize - 1u) continue;
+        size_t pos = 4u;
+        while (pos < dtdStart) {
+            const uint8_t hdr = ext[pos];
+            const uint8_t tag = static_cast<uint8_t>((hdr >> 5) & 0x07u);
+            const size_t dbLen = static_cast<size_t>(hdr & 0x1Fu);
+            if (pos + 1u + dbLen > dtdStart) break;
+            if (tag == 3u && dbLen >= 6u && readLe24(ext + pos + 1u) == 0x000C03u) {
+                const uint8_t dcFlags = ext[pos + 6u];
+                uint8_t dcBpc = 0u;
+                if ((dcFlags & 0x40u) != 0u) dcBpc = 16u;      // DC_48bit
+                else if ((dcFlags & 0x20u) != 0u) dcBpc = 12u; // DC_36bit
+                else if ((dcFlags & 0x10u) != 0u) dcBpc = 10u; // DC_30bit
+                if (dcBpc > hdmiVsdbBpc) hdmiVsdbBpc = dcBpc;
+            }
+            pos += 1u + dbLen;
+        }
+    }
+    return (hdmiVsdbBpc > baseBpc) ? hdmiVsdbBpc : baseBpc;
 }
 
 inline bool parseDtd(const uint8_t *d, bool preferred, DetailedTiming &out) {
@@ -194,10 +252,13 @@ inline size_t parseBaseBlock(const uint8_t *base, DetailedTiming *out, size_t ma
                 if (d[4] & 0x04u) minH += 255u;
                 if (d[4] & 0x08u) maxH += 255u;
                 if (minV > 0u && maxV >= minV) {
+                    // 0xFD with d[7]==d[8]==0xFF and no +255 kHz offset bits is an 8-bit
+                    // saturation sentinel on 4K@160+ displays; defer ceiling to maxPixelClockHz.
+                    const bool hSaturated = ((d[4] & 0x0Cu) == 0u) && d[7] == 0xFFu && d[8] == 0xFFu;
                     outLimits->minRefreshMilliHz = minV * 1000u;
                     outLimits->maxRefreshMilliHz = maxV * 1000u;
-                    outLimits->minHHz = minH * 1000u;
-                    outLimits->maxHHz = maxH * 1000u;
+                    outLimits->minHHz = hSaturated ? 0u : (minH * 1000u);
+                    outLimits->maxHHz = hSaturated ? 0u : (maxH * 1000u);
                     outLimits->maxPixelClockHz = static_cast<uint64_t>(d[9]) * 10000000ULL;
                     outLimits->valid = true;
                 }
@@ -425,8 +486,9 @@ inline size_t parseDisplayIdBlock(const uint8_t *ext, DetailedTiming *out, size_
         const size_t body = pos + 3u;
 
         if (tag == wantTag) {
-            // DisplayID 2.0 Type VII rev 0/1/2 share the identical 20-byte timing layout.
-            const uint8_t maxRev = (version >= 0x20u) ? 2u : 0u;
+            // DisplayID 1.2/1.3 Type I rev 0/1 and DisplayID 2.0 Type VII rev 0/1/2
+            // share the identical 20-byte detailed timing layout.
+            const uint8_t maxRev = (version >= 0x20u) ? 2u : 1u;
             if ((rev & 0x07u) > maxRev || bytes == 0u || (bytes % 20u) != 0u) return 0u;
             for (size_t off = 0u; off < bytes && count < maxOut && count < MaxDisplayIdTimings; off += 20u) {
                 const uint8_t *e = ext + body + off;

@@ -35,7 +35,9 @@ constexpr uint32_t kAborted       = 0xe00002ebu;
 constexpr uint32_t kNotFound      = 0xe00002f0u;
 
 // Engine limits and geometry constants.
-constexpr uint64_t kVaFirst           = 0x10000ull;
+// Low kernel-reserved VA window [0x0000..0x3FFFF]: null guard (0x0000),
+// buffer-op IB (0x1000), and 4-slot VCN5 sealed IB staging arena (0x2000..0x39FFF).
+constexpr uint64_t kVaFirst           = 0x40000ull;
 constexpr uint64_t kMaxBoBytes        = 32ull << 30;
 constexpr uint64_t kMaxBoAlign        = 2ull << 20;
 
@@ -103,8 +105,63 @@ constexpr uint32_t kMaxMaps           = 16384u;
 constexpr uint64_t kHangNs            = 2000000000ull;
 constexpr uint64_t kWaitCapNs         = RDNA4N_WAIT_CAP_NS;
 constexpr uint32_t kRingSlackDwords   = 16u;
-constexpr uint32_t kWbOffsetNativeSeq = 0x0C0u;
+constexpr uint32_t kWbOffsetNativeSeq  = 0x0C0u;
 constexpr uint32_t kWbOffsetComputeSeq = 0x0C8u;
+
+enum HdpInvRing : uint32_t {
+    kHdpRingGfx   = 0u,
+    kHdpRingKcq   = 1u,
+    kHdpRingSdma  = 2u,
+    kHdpRingVcn   = 3u,
+    kHdpRingCount = 4u,
+};
+
+// Deduplicates host-CPU NBIF 6.3.1 HDP 7.0 read-cache invalidation across IRQ handlers,
+// RO seqno page publishers, and wait paths. Callers MUST invoke mark_invalidated*()
+// strictly AFTER amdgpu_hdp_invalidate() finishes so concurrent waiters establish a
+// release->acquire happens-before edge over the completed MMIO invalidation barrier.
+struct HdpInvTracker {
+    uint64_t covered[kHdpRingCount] {};
+
+    void reset() {
+        for (uint32_t i = 0u; i < kHdpRingCount; ++i) {
+            __atomic_store_n(&covered[i], 0ull, __ATOMIC_RELEASE);
+        }
+    }
+
+    bool needs_invalidate(uint32_t ring, uint64_t retired) const {
+        if (ring >= kHdpRingCount || retired == 0ull) return false;
+        return retired > __atomic_load_n(&covered[ring], __ATOMIC_ACQUIRE);
+    }
+
+    bool needs_invalidate_any(uint64_t gfxRet, uint64_t kcqRet,
+                              uint64_t sdmaRet, uint64_t vcnRet) const {
+        return needs_invalidate(kHdpRingGfx, gfxRet) ||
+               needs_invalidate(kHdpRingKcq, kcqRet) ||
+               needs_invalidate(kHdpRingSdma, sdmaRet) ||
+               needs_invalidate(kHdpRingVcn, vcnRet);
+    }
+
+    void mark_invalidated(uint32_t ring, uint64_t retired) {
+        if (ring >= kHdpRingCount || retired == 0ull) return;
+        uint64_t cur = __atomic_load_n(&covered[ring], __ATOMIC_RELAXED);
+        while (retired > cur) {
+            if (__atomic_compare_exchange_n(&covered[ring], &cur, retired,
+                                            /*weak=*/true, __ATOMIC_RELEASE,
+                                            __ATOMIC_RELAXED)) {
+                break;
+            }
+        }
+    }
+
+    void mark_invalidated_all(uint64_t gfxRet, uint64_t kcqRet,
+                              uint64_t sdmaRet, uint64_t vcnRet) {
+        mark_invalidated(kHdpRingGfx, gfxRet);
+        mark_invalidated(kHdpRingKcq, kcqRet);
+        mark_invalidated(kHdpRingSdma, sdmaRet);
+        mark_invalidated(kHdpRingVcn, vcnRet);
+    }
+};
 constexpr uint64_t kHuge2mBytes       = 2ull << 20;
 constexpr uint64_t kHuge2mPages       = kHuge2mBytes / kPage;
 constexpr uint32_t kIbNeedFlags       = RDNA4N_VM_PAGE_READABLE | RDNA4N_VM_PAGE_EXECUTABLE;
@@ -186,7 +243,8 @@ struct GttLimits {
 };
 
 constexpr GttLimits gtt_limits(uint64_t physMemBytes, bool ws) {
-    if (ws || physMemBytes == 0ull) return GttLimits{ kGttCapLegacy, kGttMaxBoLegacy };
+    (void)ws;
+    if (physMemBytes == 0ull) return GttLimits{ kGttCapLegacy, kGttMaxBoLegacy };
     const uint64_t eff = physMemBytes > kGttHostReserve ? (physMemBytes - kGttHostReserve) : 0ull;
     uint64_t cap = (eff / 4ull) & ~(kHuge2mBytes - 1ull);
     if (cap < kGttCapLegacy) cap = eff >= kGttCapLegacy ? kGttCapLegacy : (eff & ~(kHuge2mBytes - 1ull));
@@ -1465,7 +1523,7 @@ inline void hang_note(Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowN
 }
 
 constexpr bool hang_expired(const Hang &h, uint64_t retired, uint64_t emitted, uint64_t nowNs) {
-    if (h.hung || retired >= emitted) return false;
+    if (h.hung || h.tProgress == 0ull || retired >= emitted) return false;
     return nowNs >= h.tProgress && (nowNs - h.tProgress) >= kHangNs;
 }
 
@@ -1476,7 +1534,7 @@ inline bool hang_detect(Hang &h, uint64_t retired, uint64_t emitted, uint64_t no
         h.tProgress   = nowNs;
         return false;
     }
-    if (retired > h.lastRetired) {
+    if (h.tProgress == 0ull || retired > h.lastRetired) {
         h.lastRetired = retired;
         h.tProgress   = nowNs;
         return false;

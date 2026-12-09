@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "garnet_boot_default_pure.h"
+
 namespace amdgpu {
 
 // PCIe Capability (ID 0x10) registers and AtomicOps bit definitions (PCIe Base Spec 7.5.3).
@@ -70,7 +72,7 @@ constexpr uint8_t garnet_pcie_port_type(uint16_t pcieCap) {
 }
 
 constexpr bool garnet_pcie_atomic_boot_enabled(bool present, uint32_t value) {
-    return present && value == 1u;
+    return garnetboot::on_unless_zero(present, value);
 }
 
 inline bool garnet_pcie_hop_v2_valid(const PcieAtomicHop &h) {

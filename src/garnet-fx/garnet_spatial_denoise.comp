@@ -1,0 +1,180 @@
+/*
+ * MIT License
+ *
+ * Albedo-demodulated edge-stopping 5x5 spatial denoiser pass for Garnet MetalFX
+ * temporal denoised scaler (optional GARNET_DENOISE_QUALITY=spatial pre-pass
+ * feeding into temporal pre-blend and MIT FSR 3.1.6 upscaler).
+ *
+ * Reproducible SPIR-V compilation:
+ *   glslangValidator -V --target-env vulkan1.3 garnet_spatial_denoise.comp -o /tmp/garnet_spatial_denoise.raw.spv
+ *   spirv-opt --strip-debug -Os /tmp/garnet_spatial_denoise.raw.spv -o /tmp/garnet_spatial_denoise.spv
+ *   spirv-val --target-env vulkan1.3 /tmp/garnet_spatial_denoise.spv
+ */
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const uint SFLAG_REVERSED_DEPTH      = 1u << 0;
+const uint SFLAG_HAS_DIFFUSE_ALBEDO  = 1u << 1;
+const uint SFLAG_HAS_SPECULAR_ALBEDO = 1u << 2;
+const uint SFLAG_HAS_NORMAL          = 1u << 3;
+const uint SFLAG_NORMAL_UNORM        = 1u << 4;
+const uint SFLAG_HAS_ROUGHNESS       = 1u << 5;
+const uint SFLAG_HAS_HIT_DIST        = 1u << 6;
+const uint SFLAG_HAS_MASK            = 1u << 7;
+const uint SFLAG_HAS_TRANSPARENCY    = 1u << 8;
+const uint SFLAG_HAS_PERSPECTIVE     = 1u << 9;
+
+layout(set = 0, binding = 0, std140) uniform SpatialDenoiseParams {
+    uvec2 render_size;
+    uint  flags;
+    float pre_exposure;
+    float depth_sigma;
+    float normal_power;
+    float luma_sigma;
+    float roughness_sigma;
+    float albedo_epsilon;
+    float pad0;
+    float pad1;
+    float pad2;
+    mat4  view_to_clip;
+} params;
+
+layout(set = 0, binding = 1) uniform texture2D u_color;
+layout(set = 0, binding = 2) uniform texture2D u_depth;
+layout(set = 0, binding = 3) uniform texture2D u_diffuse_albedo;
+layout(set = 0, binding = 4) uniform texture2D u_specular_albedo;
+layout(set = 0, binding = 5) uniform texture2D u_normal;
+layout(set = 0, binding = 6) uniform texture2D u_roughness;
+layout(set = 0, binding = 7) uniform texture2D u_hit_dist;
+layout(set = 0, binding = 8) uniform texture2D u_denoise_mask;
+layout(set = 0, binding = 9) uniform texture2D u_transparency_overlay;
+layout(set = 0, binding = 10, rgba16f) writeonly uniform image2D u_out_color;
+
+float linear_depth(float d, uint flags) {
+    if ((flags & SFLAG_HAS_PERSPECTIVE) == 0u) return d;
+    float denom = d * params.view_to_clip[2][3] - params.view_to_clip[2][2];
+    float safe_denom = (denom >= 0.0) ? max(denom, 1.0e-6) : min(denom, -1.0e-6);
+    return (params.view_to_clip[3][2] - d * params.view_to_clip[3][3]) / safe_denom;
+}
+
+bool is_sky(float d, uint flags) {
+    return ((flags & SFLAG_REVERSED_DEPTH) != 0u) ? (d <= 1.0e-6) : (d >= 1.0 - 1.0e-6);
+}
+
+vec3 fetch_albedo(ivec2 coord, uint flags) {
+    bool has_diff = (flags & SFLAG_HAS_DIFFUSE_ALBEDO) != 0u;
+    bool has_spec = (flags & SFLAG_HAS_SPECULAR_ALBEDO) != 0u;
+    if (!has_diff && !has_spec) return vec3(1.0);
+    vec3 a = vec3(0.0);
+    if (has_diff) a += clamp(texelFetch(u_diffuse_albedo, coord, 0).rgb, vec3(0.0), vec3(65504.0));
+    if (has_spec) a += clamp(texelFetch(u_specular_albedo, coord, 0).rgb, vec3(0.0), vec3(65504.0));
+    return max(a, vec3(params.albedo_epsilon));
+}
+
+vec3 fetch_normal(ivec2 coord, uint flags) {
+    if ((flags & SFLAG_HAS_NORMAL) == 0u) return vec3(0.0);
+    vec3 n = texelFetch(u_normal, coord, 0).xyz;
+    if ((flags & SFLAG_NORMAL_UNORM) != 0u) n = n * 2.0 - 1.0;
+    float l = length(n);
+    return (l > 1.0e-4) ? (n / max(l, 1.0e-4)) : vec3(0.0);
+}
+
+float luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 rsize = ivec2(params.render_size);
+    if (any(greaterThanEqual(gid, rsize))) return;
+
+    vec4 cur_sample = texelFetch(u_color, gid, 0);
+    vec3 cur_rgb = clamp(cur_sample.rgb, vec3(0.0), vec3(65504.0));
+    uint flags = params.flags;
+
+    float mask_val = ((flags & SFLAG_HAS_MASK) != 0u)
+        ? clamp(texelFetch(u_denoise_mask, gid, 0).r, 0.0, 1.0) : 0.0;
+    float overlay_alpha = ((flags & SFLAG_HAS_TRANSPARENCY) != 0u)
+        ? clamp(texelFetch(u_transparency_overlay, gid, 0).a, 0.0, 1.0) : 0.0;
+    float strength = (1.0 - mask_val) * (1.0 - overlay_alpha);
+
+    float c_depth = clamp(texelFetch(u_depth, gid, 0).r, 0.0, 1.0);
+    if (strength <= 1.0e-4 || is_sky(c_depth, flags)) {
+        imageStore(u_out_color, gid, vec4(cur_rgb, cur_sample.a));
+        return;
+    }
+
+    vec3 c_albedo = fetch_albedo(gid, flags);
+    vec3 c_demod = cur_rgb / c_albedo;
+    float c_luma = luminance(c_demod);
+    float c_z = linear_depth(c_depth, flags);
+    vec3 c_normal = fetch_normal(gid, flags);
+    bool c_has_n = (flags & SFLAG_HAS_NORMAL) != 0u && length(c_normal) > 1.0e-4;
+    float c_rough = ((flags & SFLAG_HAS_ROUGHNESS) != 0u)
+        ? clamp(texelFetch(u_roughness, gid, 0).r, 0.0, 1.0) : 0.5;
+    float c_hit = ((flags & SFLAG_HAS_HIT_DIST) != 0u)
+        ? max(texelFetch(u_hit_dist, gid, 0).r, 0.0) : 1.0;
+
+    const float k1d[5] = float[5](0.0625, 0.25, 0.375, 0.25, 0.0625);
+    float depth_sig = max(params.depth_sigma, 1.0e-4);
+    float luma_sig = max(params.luma_sigma * max(c_luma, 0.05), 1.0e-4);
+    float rough_sig = max(params.roughness_sigma, 1.0e-3);
+
+    vec3 acc = vec3(0.0);
+    float acc_w = 0.0;
+
+    for (int dy = -2; dy <= 2; ++dy) {
+        float wy = k1d[dy + 2];
+        for (int dx = -2; dx <= 2; ++dx) {
+            float w = wy * k1d[dx + 2];
+            ivec2 tc = clamp(gid + ivec2(dx, dy), ivec2(0), rsize - 1);
+
+            float t_depth = clamp(texelFetch(u_depth, tc, 0).r, 0.0, 1.0);
+            if (is_sky(t_depth, flags)) continue;
+
+            float t_z = linear_depth(t_depth, flags);
+            float rel_z = abs(c_z - t_z) / max(max(abs(c_z), abs(t_z)), 1.0e-4);
+            w *= exp(-rel_z / depth_sig);
+
+            if (c_has_n) {
+                vec3 t_normal = fetch_normal(tc, flags);
+                if (length(t_normal) > 1.0e-4) {
+                    w *= pow(max(dot(c_normal, t_normal), 0.0), params.normal_power);
+                }
+            }
+
+            if ((flags & SFLAG_HAS_ROUGHNESS) != 0u) {
+                float t_rough = clamp(texelFetch(u_roughness, tc, 0).r, 0.0, 1.0);
+                w *= exp(-abs(c_rough - t_rough) / rough_sig);
+            }
+
+            if ((flags & SFLAG_HAS_HIT_DIST) != 0u) {
+                float t_hit = max(texelFetch(u_hit_dist, tc, 0).r, 0.0);
+                float hit_scale = max(max(c_hit, t_hit), 0.25);
+                w *= exp(-abs(c_hit - t_hit) / hit_scale);
+                /* Tighten footprint on sharp contact reflections (short hit distance). */
+                float r2 = float(dx * dx + dy * dy);
+                if (c_hit < 0.5 && r2 > 0.0) {
+                    float contact_tighten = mix(0.35, 1.0, clamp(c_hit * 2.0, 0.0, 1.0));
+                    w *= exp(-r2 * (1.0 - contact_tighten));
+                }
+            }
+
+            vec3 t_rgb = clamp(texelFetch(u_color, tc, 0).rgb, vec3(0.0), vec3(65504.0));
+            vec3 t_albedo = fetch_albedo(tc, flags);
+            vec3 t_demod = t_rgb / t_albedo;
+            float t_luma = luminance(t_demod);
+            w *= exp(-abs(c_luma - t_luma) / luma_sig);
+
+            acc += t_demod * w;
+            acc_w += w;
+        }
+    }
+
+    vec3 filtered_demod = (acc_w > 1.0e-6) ? (acc / acc_w) : c_demod;
+    vec3 filtered_rgb = clamp(filtered_demod * c_albedo, vec3(0.0), vec3(65504.0));
+    vec3 out_rgb = mix(cur_rgb, filtered_rgb, strength);
+    imageStore(u_out_color, gid, vec4(out_rgb, cur_sample.a));
+}

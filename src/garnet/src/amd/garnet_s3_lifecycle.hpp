@@ -14,6 +14,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 
 #include "amdgpu_init.h"
+#include "garnet_pci_util.hpp"
 #include "garnet_pcie_atomic_pure.h"
 #include "garnet_s3_driver_pure.h"
 

@@ -1,5 +1,5 @@
 /*
- * test-depth.c - Clean-room C11 behavioral tests for gm_texture_format depth,
+ * test-depth.c - C11 behavioral tests for gm_texture_format depth,
  * stencil, MSAA sample validation, compare ops, stencil ops, and store actions.
  */
 #include "core/gm_texture_format.h"
@@ -15,10 +15,18 @@ int main(void) {
     assert(gm_fmt_is_depth(260u) && gm_fmt_is_stencil(260u) && gm_fmt_is_depth_stencil(260u)); /* D32F_S8 */
     assert(!gm_fmt_is_depth_stencil(80u)); /* BGRA8Unorm */
 
+    /* RDNA4/RADV has no hardware VK_FORMAT_D24_UNORM_S8_UINT. */
+    assert(gm_fmt_lookup(GM_PF_Depth24Unorm_Stencil8) == NULL);
+
     const gm_fmt_info_t *d32s8 = gm_fmt_lookup(260u);
     assert(d32s8 != NULL);
     assert(d32s8->barrier_aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
     assert(d32s8->view_aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
+    /* Single-aspect copy mask required by VUID-VkBufferImageCopy-aspectMask-00212. */
+    assert(d32s8->copy_aspect == VK_IMAGE_ASPECT_DEPTH_BIT);
+    /* X32_Stencil8 (261) stencil-sampling views are permitted on Depth32Float_Stencil8. */
+    assert(gm_fmt_view_compatible(GM_PF_Depth32Float_Stencil8, 261u));
+    assert(!gm_fmt_view_compatible(GM_PF_Depth32Float_Stencil8, GM_PF_Depth32Float));
 
     /* Compare & stencil enum conversions. */
     assert(gm_depth_compare_op(0u) == VK_COMPARE_OP_NEVER);

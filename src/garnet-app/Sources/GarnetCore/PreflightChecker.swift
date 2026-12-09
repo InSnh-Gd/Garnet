@@ -21,6 +21,7 @@ public struct PreflightCheckItem: Codable, Equatable, Sendable {
 public struct PreflightReport: Codable, Equatable, Sendable {
     public let overallStatus: PreflightStatus
     public let canInstall: Bool
+    public let amfiReady: Bool
     public let requiresExperimentalNavi48Ack: Bool
     public let macOSProductVersion: String
     public let macOSBuildVersion: String
@@ -40,7 +41,7 @@ public struct PreflightReport: Codable, Equatable, Sendable {
 
 public enum PreflightChecker {
     public static let macOSUpdateWarning =
-        "Before installing any macOS Software Update (including minor/point updates), disable Garnet (garnet=0) or uninstall it first. System updates rebuild the Kernel Collection and can invalidate GarnetAccel's 14-class layout fingerprint and IOPCIFamily UUID until a matching variant is verified."
+        "Before installing any macOS Software Update (including minor/point updates), disable Garnet (garnet=0) or uninstall it first. System updates rebuild the Kernel Collection and can invalidate GarnetAccel's 15-class layout fingerprint and IOPCIFamily UUID until a matching variant is verified."
 
     public static func run(env: HostEnvironment, payloadURL: URL, installMode: OpenCoreInstallMode = .auxkc) -> PreflightReport {
         let manifestKV = (try? PayloadVerifier.parseKVFile(at: payloadURL.appendingPathComponent("MANIFEST.txt"))) ?? [:]
@@ -55,13 +56,13 @@ public enum PreflightChecker {
 
         let ver = env.readProductVersion()
         let build = env.readBuildVersion()
-        let osOk = HostEnvironment.isMacOS26Version(ver)
+        let osOk = HostEnvironment.isSupportedMacOSVersion(ver)
         if !osOk { hardFailed = true }
         checks.append(PreflightCheckItem(
             name: "macOS Version",
             passed: osOk,
             level: osOk ? "PASS" : "ERROR",
-            detail: osOk ? "macOS \(ver) (\(build))" : "Requires macOS 26.x, found '\(ver)' (\(build))"
+            detail: osOk ? "macOS \(ver) (\(build))" : "Requires macOS 15.x or 26.x, found '\(ver)' (\(build))"
         ))
 
         let arch = env.readArch()
@@ -105,13 +106,14 @@ public enum PreflightChecker {
         let hasNavi44 = gpus.contains(where: { $0.isNavi44 })
         let hasNavi48 = gpus.contains(where: { $0.isNavi48 })
         let hasNavi48Kicker = gpus.contains(where: { $0.isNavi48Kicker })
-        let hasSupportedNavi48 = gpus.contains(where: { $0.isSupportedNavi48 })
+        let verifiedNavi48GPU = gpus.first(where: { $0.isVerifiedNavi48 })
+        let hasExperimentalNavi48 = gpus.contains(where: { $0.isExperimentalNavi48 })
         let detectedStr = gpus.isEmpty ? "none" : gpus.map { "\($0.model) [\($0.pciIDString)]" }.joined(separator: ", ")
 
         let gpuOk: Bool
         let gpuLevel: String
         let gpuDetail: String
-        var requiresExperimentalNavi48Ack = targetSilicon == "navi48"
+        var requiresExperimentalNavi48Ack = false
         switch targetSilicon {
         case "rdna4":
             if hasNavi48Kicker {
@@ -122,7 +124,12 @@ public enum PreflightChecker {
                 gpuOk = false
                 gpuLevel = "ERROR"
                 gpuDetail = "Multiple RDNA 4 GPUs detected (\(rdna4GPUs.count): \(detectedStr)); Garnet supports only a single RDNA 4 GPU per host — remove or disable the extra RDNA 4 GPU before installing"
-            } else if hasSupportedNavi48 {
+            } else if let gpu = verifiedNavi48GPU {
+                gpuOk = true
+                gpuLevel = "PASS"
+                let skuLabel = gpu.verifiedNavi48DisplayName ?? "1002:7550"
+                gpuDetail = "Verified Navi 48 \(skuLabel) (\(detectedStr))"
+            } else if hasExperimentalNavi48 {
                 gpuOk = true
                 gpuLevel = "WARN"
                 gpuDetail = "Experimental Navi 48 (\(detectedStr)). Physical testing is pending."
@@ -163,10 +170,16 @@ public enum PreflightChecker {
                 gpuOk = false
                 gpuLevel = "ERROR"
                 gpuDetail = "Multiple RDNA 4 GPUs detected (\(rdna4GPUs.count): \(detectedStr)); Garnet supports only a single RDNA 4 GPU per host — remove or disable the extra RDNA 4 GPU before installing"
-            } else if hasSupportedNavi48 && !hasNavi44 {
+            } else if let gpu = verifiedNavi48GPU, !hasNavi44 {
+                gpuOk = true
+                gpuLevel = "PASS"
+                let skuLabel = gpu.verifiedNavi48DisplayName ?? "1002:7550"
+                gpuDetail = "Verified Navi 48 \(skuLabel) present (\(detectedStr))"
+            } else if hasExperimentalNavi48 && !hasNavi44 {
                 gpuOk = true
                 gpuLevel = "WARN"
-                gpuDetail = "EXPERIMENTAL Navi 48 GPU detected (\(detectedStr)); 1002:7550 / 1002:7551 physical hardware validation is pending — explicit confirmation required before install"
+                gpuDetail = "EXPERIMENTAL Navi 48 GPU detected (\(detectedStr)); physical hardware validation is pending — explicit confirmation required before install"
+                requiresExperimentalNavi48Ack = true
             } else if hasNavi44 {
                 gpuOk = false
                 gpuLevel = "ERROR"
@@ -271,13 +284,24 @@ public enum PreflightChecker {
             }
         }
 
-        // SIP gate (can be resolved by user via OpenCore reboot)
+        // SIP gate: AuxKC requires both Kext Signing & Filesystem Protections disabled (0x0003);
+        // BootKC skips AuxKC but still writes /Library/GPUBundles (SF_RESTRICTED), which requires
+        // Filesystem Protections disabled (0x0002 or 0x0003) during install/upgrade/uninstall.
         let sip = env.readSIPStatus()
+        let sipPassed = isBootKC ? sip.filesystemProtectionsDisabled : sip.readyForAuxKC
+        let sipDetail: String
+        if isBootKC {
+            sipDetail = sip.filesystemProtectionsDisabled
+                ? "Filesystem Protections disabled (\(sip.detail)); /Library/GPUBundles is writable for BootKC install/upgrade, and you may re-lock SIP to 0x00000000 after configuring EFI/OC."
+                : "Full SIP protects /Library/GPUBundles (SF_RESTRICTED). Temporarily disable Filesystem Protections (csr-active-config 0x0002 or 0x0003) before installing, upgrading, or uninstalling GarnetMetal.bundle, then re-lock SIP to 0x00000000 for daily BootKC use (\(sip.detail))."
+        } else {
+            sipDetail = sip.detail
+        }
         checks.append(PreflightCheckItem(
             name: "SIP / AuxKC Policy",
-            passed: sip.readyForAuxKC,
-            level: sip.readyForAuxKC ? "PASS" : "WARN",
-            detail: sip.detail
+            passed: sipPassed,
+            level: sipPassed ? "PASS" : "WARN",
+            detail: sipDetail
         ))
 
         // AMFI / Trust-Anchor readiness (advisory; resolved via OpenCore config + reboot)
@@ -291,12 +315,12 @@ public enum PreflightChecker {
             } else if amfi.amfiDisabledByBootArg {
                 amfiDetail = "Fallback amfi=0x80 active; use OpenCore Assistant (AMFIAnchor mode) to re-enable AMFI"
             } else {
-                amfiDetail = "Payload supports AMFIAnchor (org.garnet.code-signing), but neither AMFIAnchor nor amfi=0x80 is active; configure OpenCore and reboot"
+                amfiDetail = "Payload supports AMFIAnchor (org.garnet.code-signing), but neither AMFIAnchor nor amfi=0x80 is active (AMFIPass.kext alone does not replace AMFIAnchor or amfi=0x80 for loading GarnetMetal.bundle); configure OpenCore Assistant before rebooting or macOS will boot to a grey screen with cursor only"
             }
         } else if amfi.amfiDisabledByBootArg {
             amfiDetail = "Ad-hoc payload with legacy amfi=0x80 active"
         } else {
-            amfiDetail = "Ad-hoc payload requires amfi=0x80 in OpenCore boot-args (or rebuild with GARNET_SIGN_CA_DIR for AMFIAnchor)"
+            amfiDetail = "Ad-hoc payload requires amfi=0x80 in OpenCore boot-args before rebooting or macOS will boot to a grey screen with cursor only (AMFIPass.kext alone does not replace AMFIAnchor or amfi=0x80 for loading GarnetMetal.bundle; or rebuild with GARNET_SIGN_CA_DIR for AMFIAnchor)"
         }
         checks.append(PreflightCheckItem(
             name: "AMFI / Trust Anchor",
@@ -324,10 +348,43 @@ public enum PreflightChecker {
             detail: bootArgsDetail
         ))
 
+        // Boot watchdog state (advisory: warns loudly when NVRAM counter is parked >= 2)
+        let wdKey = DiagnosticsManager.bootWatchdogNVRAMKey
+        let wdRes = env.runner.run("/usr/sbin/nvram", [wdKey])
+        let wdRaw = (wdRes.exitCode == 0) ? DiagnosticsManager.nvramValue(from: wdRes.stdout, key: wdKey) : nil
+        let wdCount = BootWatchdogStatus.parseFailCount(wdRaw)
+        let wdBypassed = currentBootTokens.contains("garnet-watchdog=0")
+        let wdPassed: Bool
+        let wdLevel: String
+        let wdDetail: String
+        if wdBypassed {
+            wdPassed = true
+            wdLevel = "PASS"
+            wdDetail = "Bypassed by garnet-watchdog=0 (NVRAM GarnetBootWatchdog=\(wdCount))"
+        } else if wdCount >= 2 {
+            wdPassed = false
+            wdLevel = "WARN"
+            wdDetail = "Boot watchdog is parked in NVRAM (GarnetBootWatchdog=\(wdCount)); Garnet will remain paused until cleared. Click Reset Watchdog & Re-enable, run sudo garnetctl watchdog reset, or reinstall Garnet before rebooting."
+        } else if wdCount == 1 {
+            wdPassed = true
+            wdLevel = "PASS"
+            wdDetail = "Armed for next boot (GarnetBootWatchdog=1)"
+        } else {
+            wdPassed = true
+            wdLevel = "PASS"
+            wdDetail = "Standby (zero-wear NVRAM mode; no parked failure count)"
+        }
+        checks.append(PreflightCheckItem(
+            name: "Boot Watchdog",
+            passed: wdPassed,
+            level: wdLevel,
+            detail: wdDetail
+        ))
+
         let overall: PreflightStatus
         if hardFailed || (!isBootKC && !sysKCOk) {
             overall = .blocked
-        } else if !isBootKC && !sip.readyForAuxKC {
+        } else if isBootKC ? !sip.filesystemProtectionsDisabled : !sip.readyForAuxKC {
             overall = .sipSetupRequired
         } else {
             overall = .ready
@@ -336,6 +393,7 @@ public enum PreflightChecker {
         return PreflightReport(
             overallStatus: overall,
             canInstall: overall == .ready,
+            amfiReady: amfiReady,
             requiresExperimentalNavi48Ack: requiresExperimentalNavi48Ack,
             macOSProductVersion: ver,
             macOSBuildVersion: build,

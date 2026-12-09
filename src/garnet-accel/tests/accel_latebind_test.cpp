@@ -307,7 +307,9 @@ int main() {
                 ovrF[c][0] = Fixture14::kOwnLo + 0x100u + c * 0x40u;
                 ovrF[c][1] = Fixture14::kOwnLo + 0x110u + c * 0x40u;
                 ovrF[c][2] = Fixture14::kOwnLo + 0x120u + c * 0x40u;
-                bDyn[c].liveClassSize = kAccel15ClassSpecs[c].expectedParentSize + 8u;
+                bDyn[c].liveClassSize = (c == 0u)
+                    ? kIOGraphicsAccel2VerifiedParentSize
+                    : (kAccel15ClassSpecs[c].expectedParentSize + 8u);
                 bDyn[c].liveVtWithHdr = famDyn[c].data();
                 bDyn[c].c2Addr = tLo + 0x2000ULL + c * 0x40ULL;
                 memcpy(bDyn[c].c2Prologue, goodPrologue, 4u);
@@ -385,7 +387,179 @@ int main() {
                                                  kSlide, famDyn[11].data(),
                                                  dynRes.classes[11].nSlots,
                                                  "__ZN18IOAccelDisplayPipe7missingEv", foundSlot));
+
+            // Dynamic discovery MUST fail closed on missing symbol (never fall back to verified slot).
+            uint16_t checkedSlot = 0xFFFFu;
+            check("resolve_vtable_slot_checked fails closed on missing symbol under dynamic discovery",
+                  !resolve_vtable_slot_checked(nlist.data(), 1u, strtab.data(),
+                                               static_cast<uint32_t>(strtab.size()),
+                                               kSlide, famDyn[11].data(),
+                                               dynRes.classes[11].nSlots,
+                                               "__ZN18IOAccelDisplayPipe7missingEv",
+                                               /*fromDynamicDiscovery=*/true,
+                                               /*verifiedFallbackSlot=*/277, checkedSlot));
+            check("resolve_vtable_slot_checked permits verified fallback only on verified builds",
+                  resolve_vtable_slot_checked(nlist.data(), 1u, strtab.data(),
+                                              static_cast<uint32_t>(strtab.size()),
+                                              kSlide, famDyn[11].data(),
+                                              dynRes.classes[11].nSlots,
+                                              "__ZN18IOAccelDisplayPipe7missingEv",
+                                              /*fromDynamicDiscovery=*/false,
+                                              /*verifiedFallbackSlot=*/277, checkedSlot)
+                  && checkedSlot == 277u);
+
+            // Dynamic discovery MUST fail closed when IOGraphicsAccelerator2 (+0xc88) class size drifts.
+            bDyn[0].liveClassSize = kIOGraphicsAccel2VerifiedParentSize + 8u;
+            AccelResolvedLayout driftRes {};
+            check("planted negative: dynamic discovery rejects IOGraphicsAccelerator2 size drift",
+                  resolve_15_class_layout(bDyn, /*allowDynamic=*/true, driftRes) ==
+                      AccelLateBindVerdict::kClassSizeMismatch
+                  && !driftRes.valid);
+            bDyn[0].liveClassSize = kIOGraphicsAccel2VerifiedParentSize;
         }
+    }
+
+    // 7. Deferred BootKC retry policy for GarnetAccel.kext
+    {
+        check("only kSymbolResolutionFailed and kSysKcIoFailed are retryable",
+              is_retryable_verdict(AccelLateBindVerdict::kSymbolResolutionFailed)
+              && is_retryable_verdict(AccelLateBindVerdict::kSysKcIoFailed)
+              && !is_retryable_verdict(AccelLateBindVerdict::kSlideMismatch)
+              && !is_retryable_verdict(AccelLateBindVerdict::kUuidMismatch)
+              && !is_retryable_verdict(AccelLateBindVerdict::kGateCompareFailed)
+              && !is_retryable_verdict(AccelLateBindVerdict::kLayoutUnverified));
+
+        const AccelRetryDecision r0 = evaluate_retry_step(AccelLateBindVerdict::kSymbolResolutionFailed, 500u, 0u, false);
+        check("early missing parent class defers with waiting-syskc",
+              r0.action == AccelRetryAction::kRetry
+              && r0.terminalVerdict == AccelLateBindVerdict::kWaitingSysKC
+              && r0.sleepMs == kRetryPollMs && !r0.requestDemandLoad);
+
+        const AccelRetryDecision rGfx = evaluate_retry_step(AccelLateBindVerdict::kSymbolResolutionFailed, 17000u, 16500u, true);
+        check("IOGraphicsFamily arrival triggers immediate demand-load",
+              rGfx.action == AccelRetryAction::kRetry && rGfx.requestDemandLoad);
+
+        const AccelRetryDecision rOk = evaluate_retry_step(AccelLateBindVerdict::kOk, 17500u, 17000u, false);
+        check("retry succeeds cleanly once families are resident",
+              rOk.action == AccelRetryAction::kDone && rOk.terminalVerdict == AccelLateBindVerdict::kOk);
+
+        const AccelRetryDecision rGate = evaluate_retry_step(AccelLateBindVerdict::kGateCompareFailed, 1000u, 0u, false);
+        check("gate_compare failure fails closed immediately without retry",
+              rGate.action == AccelRetryAction::kFailClosed
+              && rGate.terminalVerdict == AccelLateBindVerdict::kGateCompareFailed);
+
+        const AccelRetryDecision rTo = evaluate_retry_step(AccelLateBindVerdict::kSymbolResolutionFailed, kDeferredTimeoutMs, 44000u, false);
+        check("bounded 45 s timeout fails closed with kTimedOut",
+              rTo.action == AccelRetryAction::kTimeout
+              && rTo.terminalVerdict == AccelLateBindVerdict::kTimedOut
+              && strcmp(verdict_name(rTo.terminalVerdict), "timeout") == 0);
+    }
+
+    // 8. Pure-virtual slot discovery & full 51-pure-slot runtime delegation gate
+    {
+        constexpr uintptr_t kPureVirt = static_cast<uintptr_t>(0xFFFFFF8000210000ULL);
+        Fixture14 fx;
+        std::vector<uint16_t> ovrS[kAccelClassCount];
+        std::vector<uintptr_t> ovrF[kAccelClassCount];
+
+        for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
+            const uint32_t pureN = kAccel15ClassSpecs[c].expectedPureSlots;
+            ovrS[c] = { 0u, 1u, 7u };
+            ovrF[c] = {
+                Fixture14::kOwnLo + 0x100u + c * 0x400u,
+                Fixture14::kOwnLo + 0x110u + c * 0x400u,
+                Fixture14::kOwnLo + 0x120u + c * 0x400u,
+            };
+            for (uint32_t p = 0u; p < pureN; ++p) {
+                const uint16_t ps = static_cast<uint16_t>(35u + p);
+                fx.famVt[c][kVtableHeaderPtrs + ps] = kPureVirt;
+                ovrS[c].push_back(ps);
+                ovrF[c].push_back(Fixture14::kOwnLo + 0x200u + c * 0x400u + p * 8u);
+            }
+            fx.bindings[c].overrideSlots = ovrS[c].data();
+            fx.bindings[c].overrideFns   = ovrF[c].data();
+            fx.bindings[c].numOverrides  = static_cast<uint32_t>(ovrS[c].size());
+        }
+
+        uintptr_t foundPure = 0u;
+        check("find_unique_pure_virtual_addr locates ___cxa_pure_virtual from IOGraphicsAccelerator2",
+              find_unique_pure_virtual_addr(fx.bindings[0].liveVtWithHdr,
+                                            kAccel15ClassSpecs[0].expectedNSlots,
+                                            Fixture14::kAccTextLo, Fixture14::kAccTextHi,
+                                            kAccel15ClassSpecs[0].expectedPureSlots,
+                                            foundPure) && foundPure == kPureVirt);
+
+        uint16_t accPureSlots[17] {};
+        uint32_t accPureCount = 0u;
+        check("discover_pure_virtual_slots enumerates all 17 IOGraphicsAccelerator2 pure slots",
+              discover_pure_virtual_slots(fx.bindings[0].liveVtWithHdr,
+                                          kAccel15ClassSpecs[0].expectedNSlots,
+                                          foundPure, accPureSlots, 17u, accPureCount)
+              && accPureCount == 17u && accPureSlots[0] == 35u && accPureSlots[16] == 51u);
+
+        const AccelLateBindReport repOk = verify_and_synthesize_all_15_classes(
+            true, true,
+            Fixture14::kAccTextLo, Fixture14::kAccTextHi,
+            Fixture14::kGfxTextLo, Fixture14::kGfxTextHi,
+            fx.initCfg, fx.taskInit, fx.bindings,
+            Fixture14::kOwnLo, Fixture14::kOwnHi,
+            foundPure);
+        check("15-class delegation with all 51 pure virtuals overridden passes gate",
+              repOk.verdict == AccelLateBindVerdict::kOk && repOk.readyToRegister);
+
+        // Planted negative: drop last pure override on GarnetFramebuffer (class 14)
+        fx.bindings[14].numOverrides -= 1u;
+        const AccelLateBindReport repUnpatched = verify_and_synthesize_all_15_classes(
+            true, true,
+            Fixture14::kAccTextLo, Fixture14::kAccTextHi,
+            Fixture14::kGfxTextLo, Fixture14::kGfxTextHi,
+            fx.initCfg, fx.taskInit, fx.bindings,
+            Fixture14::kOwnLo, Fixture14::kOwnHi,
+            foundPure);
+        check("planted negative: unpatched pure-virtual slot fails closed with kVtablePureMismatch",
+              repUnpatched.verdict == AccelLateBindVerdict::kVtablePureMismatch
+              && repUnpatched.failingClassIdx == 14u && !repUnpatched.readyToRegister);
+        fx.bindings[14].numOverrides += 1u;
+
+        // Planted negative: extra pure virtual in parent vtable fails closed
+        fx.famVt[2][kVtableHeaderPtrs + 20u] = kPureVirt; // GarnetTask expects 0 pure virtuals
+        const AccelLateBindReport repExtraPure = verify_and_synthesize_all_15_classes(
+            true, true,
+            Fixture14::kAccTextLo, Fixture14::kAccTextHi,
+            Fixture14::kGfxTextLo, Fixture14::kGfxTextHi,
+            fx.initCfg, fx.taskInit, fx.bindings,
+            Fixture14::kOwnLo, Fixture14::kOwnHi,
+            foundPure);
+        check("planted negative: unexpected parent pure-virtual count fails closed",
+              repExtraPure.verdict == AccelLateBindVerdict::kVtablePureMismatch
+              && repExtraPure.failingClassIdx == 2u && !repExtraPure.readyToRegister);
+        fx.famVt[2][kVtableHeaderPtrs + 20u] = static_cast<uintptr_t>(Fixture14::kAccTextLo + 0x8888ULL);
+
+        // Planted negative: duplicate override slot rejected
+        ovrS[2].push_back(7u);
+        ovrF[2].push_back(Fixture14::kOwnLo + 0x999u);
+        fx.bindings[2].overrideSlots = ovrS[2].data();
+        fx.bindings[2].overrideFns   = ovrF[2].data();
+        fx.bindings[2].numOverrides  = static_cast<uint32_t>(ovrS[2].size());
+        const AccelLateBindReport repDup = verify_and_synthesize_all_15_classes(
+            true, true,
+            Fixture14::kAccTextLo, Fixture14::kAccTextHi,
+            Fixture14::kGfxTextLo, Fixture14::kGfxTextHi,
+            fx.initCfg, fx.taskInit, fx.bindings,
+            Fixture14::kOwnLo, Fixture14::kOwnHi,
+            foundPure);
+        check("planted negative: duplicate override slot fails closed",
+              repDup.verdict == AccelLateBindVerdict::kGateCompareFailed
+              && repDup.failingClassIdx == 2u && repDup.failingSlot == 7u && !repDup.readyToRegister);
+
+        uint64_t zbSlide = 0ULL;
+        check("zero-based KC VM offsets compute page-aligned dual-anchor slide cleanly",
+              is_valid_syskc_disk_addr(0x14B65000ULL)
+              && !is_valid_syskc_disk_addr(0ULL)
+              && verify_dual_anchor_slide(0xFFFFFF7F94D23040ULL, 0x14D23040ULL,
+                                          0xFFFFFF7F94BE65F0ULL, 0x14BE65F0ULL,
+                                          zbSlide)
+              && zbSlide == 0xFFFFFF7F80000000ULL);
     }
 
     printf("accel_latebind_test: %d passed, %d failed\n", gPass, gFail);

@@ -1,11 +1,15 @@
 CC := clang
 SHELL := $(shell command -v bash)
 BUILD ?= build
+VK_INCLUDE ?=
 UNAME_S := $(shell uname -s)
+SIGN_ID ?= -
+GARNET_SIGN_CA_DIR ?=
 GARNET_OPT_BASELINE ?= 0
 
-CFLAGS_COMMON := -std=c11 -Wall -Wextra -Werror -O2 -fPIC -fvisibility=hidden
-CFLAGS_TEST := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
+VK_INC_FLAG := $(if $(strip $(VK_INCLUDE)),-I"$(VK_INCLUDE)",)
+CFLAGS_COMMON := $(VK_INC_FLAG) -std=c11 -Wall -Wextra -Werror -O2 -fPIC -fvisibility=hidden
+CFLAGS_TEST := $(VK_INC_FLAG) -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 
 ifeq ($(UNAME_S),Darwin)
 LIB_EXT := dylib
@@ -16,9 +20,10 @@ else
 OPT_CFLAGS := -march=x86-64-v3 -flto=thin
 OPT_LDFLAGS := -flto=thin -Wl,-cache_path_lto,$(BUILD)/.lto-cache
 endif
-CFLAGS_COMMON += $(OPT_CFLAGS)
+CFLAGS_COMMON += -arch x86_64 -mmacosx-version-min=14.0 $(OPT_CFLAGS)
+LDFLAGS += -arch x86_64 -mmacosx-version-min=14.0
 SHARED_FLAGS := -dynamiclib $(OPT_LDFLAGS) -install_name @rpath/libgarnet_afmf_layer.dylib
-STAGE_LIB_PATH ?= /Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_afmf_layer.dylib
+STAGE_LIB_PATH ?= /usr/local/lib/libgarnet_afmf_layer.dylib
 LDLIBS := -lpthread
 else
 LIB_EXT := so
@@ -43,6 +48,15 @@ layer: $(LAYER_LIB)
 
 $(LAYER_LIB): garnet_afmf_layer.c garnet_afmf_layer.h garnet_afmf_policy_pure.h garnet_afmf_shaders.h ../garnet-fx/garnet_mlfg.h ../garnet-fx/garnet_fx_config_pure.h ../garnet-fx/garnet_plugin_host.h ../garnet-fx/garnet_plugin_host.c | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS_COMMON) $(SHARED_FLAGS) $< ../garnet-fx/garnet_plugin_host.c $(LDFLAGS) $(LDLIBS) -o $@
+ifeq ($(UNAME_S),Darwin)
+	xattr -cr "$@" 2>/dev/null || true
+	if [ -n "$(GARNET_SIGN_CA_DIR)" ]; then \
+		bash ../../tools/rdna4/sign-with-anchor.sh "$(GARNET_SIGN_CA_DIR)" "$@"; \
+	else \
+		codesign --force --sign "$(SIGN_ID)" "$@"; \
+	fi
+	codesign --verify --strict "$@"
+endif
 
 manifest: $(LAYER_JSON)
 

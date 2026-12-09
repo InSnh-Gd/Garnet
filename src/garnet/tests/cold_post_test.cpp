@@ -560,6 +560,100 @@ void test_asic_init_bounds_hazard_and_step_cap() {
     }
 }
 
+void test_scratch7_and_smuio_nbif_configs() {
+    using namespace amdgpu;
+
+    // 1. BIOS_SCRATCH_7 resolution matches NBIF firmware_info / base[1] / 0x0053 fallback (never 0x35C7).
+    VbiosInfo fwi {};
+    fwi.biosScratch0Dword = 0x004Cu;
+    expect_u64("scratch7 from firmware_info 0x004C", vbios_resolve_scratch7_dword(&fwi, 0u), 0x0053u);
+    expect_u64("scratch7 from NBIF base[1]=0x14", vbios_resolve_scratch7_dword(nullptr, 0x0014u), 0x0053u);
+    expect_u64("scratch7 fallback without discovery", vbios_resolve_scratch7_dword(nullptr, 0u), kBiosScratch7AbsFallback);
+
+    // 2. SMUIO SPI flash fallback on NBIF 6.3.1 (Navi 44/48) with non-zero ROM offset and real subVendor/subDevice.
+    const VbiosPciIdentity pci { 3u, 0u, 0u, 0x1002u, 0x7550u, 0x148Cu, 0x2433u };
+    const auto rom = build_cold_post_rom(pci.vendor, pci.device, pci.subVendor, pci.subDevice,
+                                         make_rdna4_asic_init_code());
+    {
+        MockColdPostEnv env {};
+        env.smuioRomBaseBytes = 2u << 17; // 256 KiB SPI offset
+        env.smuioFlash.assign(env.smuioRomBaseBytes + rom.size(), 0xFFu);
+        std::memcpy(env.smuioFlash.data() + env.smuioRomBaseBytes, rom.data(), rom.size());
+
+        const SmuioRomConfig nbif631 { 0x1000u, 0x2000u, 6u, 3u, 1u };
+        const SmuioRomOps smuioOps = env.smuio_ops();
+        ColdPostPlan plan {};
+        plan.earlyOps = env.early_ops();
+        plan.vbiosSources.smuioOps = &smuioOps;
+        plan.vbiosSources.smuioCfg = &nbif631;
+        plan.atomOps = env.atom_ops();
+        plan.pciId = pci;
+        plan.probeCtx = &env;
+        plan.read_reg32 = [](void *c, uint32_t r) -> uint32_t {
+            return static_cast<MockColdPostEnv *>(c)->regs[r];
+        };
+        plan.optInColdPost = true;
+
+        AtomVm vm {};
+        std::vector<uint8_t> romBuf(kVbiosMaxBytes);
+        const auto rep = cold_post_run(plan, vm, romBuf.data(), romBuf.size());
+        expect(rep.status == ColdPostStatus::ColdPosted &&
+               rep.vbiosSource == VbiosSource::SmuioMmio &&
+               rep.scratch7Dword == 0x0053u &&
+               (rep.scratch7Post & kAtomS7AsicInitCompleteMask) != 0u,
+               "NBIF 6.3.1 SmuioRomConfig enables SPI flash cold-POST fallback with offset and subIDs");
+    }
+
+    // 3. NBIF 6.3.1 with missing base[5] (0) fails closed instead of reading arbitrary SMN address.
+    {
+        MockColdPostEnv env {};
+        env.smuioFlash = rom;
+        const SmuioRomConfig badBase5 { 0x1000u, 0u, 6u, 3u, 1u };
+        const SmuioRomOps smuioOps = env.smuio_ops();
+        ColdPostPlan plan {};
+        plan.earlyOps = env.early_ops();
+        plan.vbiosSources.smuioOps = &smuioOps;
+        plan.vbiosSources.smuioCfg = &badBase5;
+        plan.atomOps = env.atom_ops();
+        plan.pciId = pci;
+        plan.probeCtx = &env;
+        plan.read_reg32 = [](void *c, uint32_t r) -> uint32_t {
+            return static_cast<MockColdPostEnv *>(c)->regs[r];
+        };
+        plan.optInColdPost = true;
+
+        AtomVm vm {};
+        std::vector<uint8_t> romBuf(kVbiosMaxBytes);
+        const auto rep = cold_post_run(plan, vm, romBuf.data(), romBuf.size());
+        expect(rep.status == ColdPostStatus::VbiosAcquireFailed,
+               "NBIF 6.3.1 SmuioRomConfig without valid base[5] fails closed");
+    }
+
+    // 4. Null SmuioRomConfig cleanly disables SMUIO fallback when VFCT and Expansion ROM are absent.
+    {
+        MockColdPostEnv env {};
+        env.smuioFlash = rom;
+        const SmuioRomOps smuioOps = env.smuio_ops();
+        ColdPostPlan plan {};
+        plan.earlyOps = env.early_ops();
+        plan.vbiosSources.smuioOps = &smuioOps;
+        plan.vbiosSources.smuioCfg = nullptr;
+        plan.atomOps = env.atom_ops();
+        plan.pciId = pci;
+        plan.probeCtx = &env;
+        plan.read_reg32 = [](void *c, uint32_t r) -> uint32_t {
+            return static_cast<MockColdPostEnv *>(c)->regs[r];
+        };
+        plan.optInColdPost = true;
+
+        AtomVm vm {};
+        std::vector<uint8_t> romBuf(kVbiosMaxBytes);
+        const auto rep = cold_post_run(plan, vm, romBuf.data(), romBuf.size());
+        expect(rep.status == ColdPostStatus::VbiosAcquireFailed,
+               "nullptr SmuioRomConfig cleanly skips SMUIO flash acquisition");
+    }
+}
+
 void test_kernel_cold_post_contracts(const std::string &root) {
     const std::string cp     = slurp(root + "/src/garnet/src/amd/cold_post.cpp");
     const std::string stages = slurp(root + "/src/garnet/src/GarnetDriverStages.cpp");
@@ -583,6 +677,7 @@ int main(int argc, char **argv) {
     test_opt_in_and_need_post_truth_table();
     test_early_ready_poll_and_vbios_waterfall();
     test_asic_init_bounds_hazard_and_step_cap();
+    test_scratch7_and_smuio_nbif_configs();
     if (argc > 1) test_kernel_cold_post_contracts(argv[1]);
 
     if (gFail != 0) {

@@ -54,7 +54,7 @@ kern_return_t gmc_bind_existing(DeviceContext &, GMCContext &, uint64_t, uint64_
     gNextGartMc += ((size + 0xFFFFull) & ~0xFFFFull);
     return kIOReturnSuccess;
 }
-kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAddQueueInput &) {
+kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAddQueueInput &, bool) {
     return kIOReturnSuccess;
 }
 }

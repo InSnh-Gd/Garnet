@@ -51,6 +51,12 @@ constexpr bool display_boot_enabled(bool dispLatchedOn, bool hasConsoleFb) {
     return dispLatchedOn && hasConsoleFb;
 }
 
+// Explicit pre-boot M6 override (`garnet-m6=1`); decoupled from default-ON
+// `garnet-dual-display` so stale pre-boot DisplayNub checks stay intact.
+constexpr bool m6_preboot_override(bool m6Present, uint32_t m6Val) {
+    return m6Present && m6Val == 1u;
+}
+
 enum class State : uint8_t {
     Idle = 0,
     Holding,
@@ -100,11 +106,21 @@ constexpr Reason precheck(const Pre &p) {
     return Reason::None;
 }
 
-constexpr uint32_t kHoldCapMs       = 15000u;
-constexpr uint32_t kFbWaitMs        = 5000u;
-constexpr uint32_t kWranglerWaitMs  = 3000u;
-constexpr uint32_t kAccelWaitMs     = 2000u;
-constexpr uint32_t kAccelLoadWaitMs = 3000u;
+constexpr uint32_t kHoldCapMs             = 15000u;
+constexpr uint32_t kBootKcHoldCapMs       = 50000u;
+constexpr uint32_t kFbWaitMs              = 5000u;
+constexpr uint32_t kWranglerWaitMs        = 3000u;
+constexpr uint32_t kAccelWaitMs           = 2000u;
+constexpr uint32_t kAccelLoadWaitMs       = 3000u;
+constexpr uint32_t kBootKcAccelLoadWaitMs = 45000u;
+
+constexpr uint32_t hold_cap_ms(bool bootKcLateBind) {
+    return bootKcLateBind ? kBootKcHoldCapMs : kHoldCapMs;
+}
+
+constexpr uint32_t accel_load_wait_ms(bool bootKcLateBind) {
+    return bootKcLateBind ? kBootKcAccelLoadWaitMs : kAccelLoadWaitMs;
+}
 
 constexpr bool link_admits(State s, bool holdHeld) {
     return s == State::Linking && holdHeld;
@@ -114,10 +130,14 @@ constexpr State terminal_ready_state(bool dispOn) {
     return dispOn ? State::Armed : State::ReadyHeadless;
 }
 
-// Overflow-safe check against the 15 s hold cap.
+// Overflow-safe check against a hold cap (15 s AuxKC, 50 s BootKC late-bind).
+constexpr bool step_fits_cap(uint64_t elapsedMs, uint32_t stepMs, uint32_t capMs) {
+    return elapsedMs <= static_cast<uint64_t>(capMs) &&
+           static_cast<uint64_t>(stepMs) <= static_cast<uint64_t>(capMs) - elapsedMs;
+}
+
 constexpr bool step_fits(uint64_t elapsedMs, uint32_t stepMs) {
-    return elapsedMs <= static_cast<uint64_t>(kHoldCapMs) &&
-           static_cast<uint64_t>(stepMs) <= static_cast<uint64_t>(kHoldCapMs) - elapsedMs;
+    return step_fits_cap(elapsedMs, stepMs, kHoldCapMs);
 }
 
 constexpr const char *state_token(State s) {

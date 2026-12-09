@@ -111,7 +111,7 @@ typedef struct {
 } CertCtx;
 
 API_AVAILABLE(macos(26.0))
-static void cert_commit_and_wait(CertCtx *ctx, id<MTL4CommandBuffer> *cmds, NSUInteger count) {
+static void cert_commit_and_wait(CertCtx *ctx, const id<MTL4CommandBuffer> *cmds, NSUInteger count) {
     MTL4CommitOptions *opts = [MTL4CommitOptions new];
     dispatch_semaphore_t fbSem = dispatch_semaphore_create(0);
     __block NSError *fbErr = nil;
@@ -534,7 +534,7 @@ static void test_archive_and_serializer(CertCtx *ctx) {
     serDesc.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureDescriptors |
                             MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
     id<MTL4PipelineDataSetSerializer> serializer =
-        [ctx->device newPipelineDataSetSerializerWithDescriptor:serDesc error:&err];
+        [ctx->device newPipelineDataSetSerializerWithDescriptor:serDesc];
     require_ok(serializer != nil, "newPipelineDataSetSerializerWithDescriptor failed");
 
     MTL4CompilerDescriptor *compDesc = [MTL4CompilerDescriptor new];
@@ -732,7 +732,8 @@ static void test_compiler_linking_stitching_specialization(CertCtx *ctx) {
 
         id<MTLFunctionHandle> hVis = [dynPso functionHandleWithBinaryFunction:binVis];
         id<MTLFunctionHandle> hStitch = [dynPso functionHandleWithBinaryFunction:binStitched];
-        require_ok(hVis && hStitch, "functionHandleWithBinaryFunction: returned nil");
+        require_ok(hVis != nil, "functionHandleWithBinaryFunction: cert_bias.bin returned nil");
+        require_ok(hStitch != nil, "functionHandleWithBinaryFunction: cert_stitched.bin returned nil");
 
         MTLVisibleFunctionTableDescriptor *vftDesc = [MTLVisibleFunctionTableDescriptor new];
         vftDesc.functionCount = 2;

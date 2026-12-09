@@ -4,6 +4,7 @@
  * persistent worker-pool + 64-slot coalescer coordinator.
  */
 #include "gm_shader_xlate.h"
+#include "../garnet_xlate_v4_bind.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -33,6 +34,209 @@ static int gm_spv_ensure_struct_arrays(gm_spv_id_t *slot, uint32_t n) {
     return 0;
 }
 
+/* Preserve the logical alpha for blending and alpha-to-coverage. R8 stores lane zero. */
+bool gm_spv_alpha_to_red(const uint32_t *words, size_t *count, uint32_t attachment_mask, uint32_t **patched) {
+    gm_spv_mod_t mod;
+    *patched = NULL;
+    if (gm_spv_parse(words, *count, &mod, NULL, 0) != 0) return false;
+    struct { uint32_t var, type; } outputs[16];
+    size_t n = 0;
+    bool ok = mod.has_ep && mod.ep_model == 4;
+    for (uint32_t id = 1; ok && id < mod.bound; id++) {
+        const gm_spv_id_t *var = &mod.id[id];
+        if (var->op != 59 || var->sc != 3 || var->loc < 0 || var->loc >= 8 ||
+            !(attachment_mask & (1u << var->loc))) continue;
+        const uint32_t type = var->elem < mod.bound ? mod.id[var->elem].elem : mod.bound;
+        ok = type < mod.bound && mod.id[type].op == 23 && mod.id[type].n == 4 && n < 16;
+        if (ok) {
+            outputs[n].var = id;
+            outputs[n++].type = type;
+        }
+    }
+    const uint32_t entry = mod.ep_id;
+    uint32_t next = mod.bound;
+    gm_spv_free(&mod);
+    if (!ok || !n) return ok;
+
+    bool in_entry = false;
+    size_t returns = 0;
+    for (size_t pos = 5; pos < *count; pos += words[pos] >> 16) {
+        const unsigned op = words[pos] & 0xffffu;
+        if (op == 54) in_entry = (words[pos] >> 16) >= 5 && words[pos + 2] == entry;
+        if (op == 253 && in_entry) returns++;
+    }
+    if (!returns) return true;
+    if (returns > (GM_SPV_MAX_ID_BOUND - next) / (2 * n) ||
+        returns > (SIZE_MAX / sizeof(uint32_t) - *count) / (16 * n)) return false;
+    uint32_t *out = malloc((*count + returns * 16 * n) * sizeof(*out));
+    if (!out) return false;
+    memcpy(out, words, 5 * sizeof(*out));
+    size_t used = 5;
+    for (size_t pos = 5; pos < *count; pos += words[pos] >> 16) {
+        const unsigned op = words[pos] & 0xffffu, width = words[pos] >> 16;
+        if (op == 54) in_entry = width >= 5 && words[pos + 2] == entry;
+        if (op == 253 && in_entry) {
+            for (size_t i = 0; i < n; i++) {
+                const uint32_t var = outputs[i].var, type = outputs[i].type;
+                const uint32_t value = next++, swizzled = next++;
+                const uint32_t export_words[] = {
+                    (4u << 16) | 61, type, value, var,                     /* OpLoad */
+                    (9u << 16) | 79, type, swizzled, value, value, 3, 1, 2, 3, /* OpVectorShuffle */
+                    (3u << 16) | 62, var, swizzled,                        /* OpStore */
+                };
+                memcpy(out + used, export_words, sizeof(export_words));
+                used += sizeof(export_words) / sizeof(*out);
+            }
+        }
+        memcpy(out + used, words + pos, width * sizeof(*out));
+        used += width;
+    }
+    out[3] = next;
+    *patched = out;
+    *count = used;
+    return true;
+}
+
+/* The ABI indexes all storage images through one descriptor array. Its parallel
+ * format table follows the same index, including indirect handles and mip runs. */
+bool gm_spv_storage_alpha(const uint32_t *words, size_t *count, uint32_t **patched) {
+    *patched = NULL;
+    if (*count < 5 || *count > GM_XLATE_MAX_SPV / 4 || words[0] != GM_SPV_MAGIC) return false;
+    size_t entries = 0, accesses = 0, annotations = 0, functions = 0;
+    for (size_t pos = 5; pos < *count;) {
+        uint32_t op = words[pos] & 0xffff, wc = words[pos] >> 16;
+        if (!wc || wc > *count - pos) return false;
+        if (op == 15) entries++;
+        if (op == 98 || op == 99) accesses++;
+        if (!annotations && op >= 19 && op <= 39) annotations = pos;
+        if (!functions && op == 54) functions = pos;
+        pos += wc;
+    }
+    if (!accesses) return true;
+    gm_spv_mod_t m;
+    if (!annotations || !functions || gm_spv_parse(words, *count, &m, NULL, 0)) return false;
+    uint32_t uint_type = 0, bool_type = 0, bool_vec = 0, vec_type = 0;
+    bool heap = false;
+    for (uint32_t id = 1; id < m.bound; id++) {
+        const gm_spv_id_t *v = &m.id[id];
+        if (v->op == 21 && v->width == 32 && !v->signedness) uint_type = id;
+        if (v->op == 20) bool_type = id;
+        if (v->op == 23 && v->n == 4 && v->elem < m.bound && m.id[v->elem].op == 20) bool_vec = id;
+        if (v->op == 23 && v->n == 4 && v->elem < m.bound && m.id[v->elem].op == 22 &&
+            m.id[v->elem].width == 32) vec_type = id;
+        if (v->op == 59 && v->set == 1 && v->binding == RDNA4X_V4_HEAP_BINDING_STORAGE_IMAGES) heap = true;
+    }
+    if (!heap || !vec_type) { gm_spv_free(&m); return true; }
+    uint32_t next = m.bound;
+    size_t cap = *count + entries + 64 + accesses * 40;
+    uint32_t *out = NULL, *index = NULL;
+    bool ok = false;
+    if (!uint_type || next > GM_SPV_MAX_ID_BOUND - 16 || accesses > (GM_SPV_MAX_ID_BOUND - next - 16) / 8) goto done;
+    out = malloc(cap * sizeof(*out));
+    index = calloc(next, sizeof(*index));
+    if (!out || !index) goto done;
+    bool add_bool = !bool_type;
+    if (add_bool) bool_type = next++;
+    bool add_bool_vec = !bool_vec && words[1] < 0x10400;
+    if (add_bool_vec) bool_vec = next++;
+    uint32_t array = next++, block = next++, block_ptr = next++, word_ptr = next++, table = next++;
+    uint32_t zero = next++, zeros = next++;
+    size_t used = 5, changed = 0;
+    memcpy(out, words, 5 * sizeof(*out));
+#define EMIT(op, ...) do { const uint32_t args[] = {__VA_ARGS__}; \
+    out[used++] = (uint32_t)((1 + sizeof(args)/sizeof(*args)) << 16) | (op); \
+    memcpy(out + used, args, sizeof(args)); used += sizeof(args)/sizeof(*args); } while (0)
+    for (size_t pos = 5; pos < *count;) {
+        const uint32_t *i = words + pos;
+        uint32_t wc = i[0] >> 16, op = i[0] & 0xffff;
+        if (pos == annotations) {
+            EMIT(71, array, 6, 4);                    /* ArrayStride */
+            EMIT(72, block, 0, 35, 0);                /* Offset */
+            EMIT(72, block, 0, 24);                   /* NonWritable */
+            EMIT(71, block, 2);                       /* Block */
+            EMIT(71, table, 34, 1);                   /* DescriptorSet */
+            EMIT(71, table, 33, GM_A8_FORMAT_BINDING);
+        }
+        if (pos == functions) {
+            if (add_bool) EMIT(20, bool_type);
+            if (add_bool_vec) EMIT(23, bool_vec, bool_type, 4);
+            EMIT(29, array, uint_type);               /* OpTypeRuntimeArray */
+            EMIT(30, block, array);
+            EMIT(32, block_ptr, 12, block);           /* StorageBuffer */
+            EMIT(32, word_ptr, 12, uint_type);
+            EMIT(59, block_ptr, table, 12);
+            EMIT(43, uint_type, zero, 0);
+            EMIT(46, vec_type, zeros);                /* OpConstantNull */
+        }
+        if (op == 15 && words[1] >= 0x10400) {
+            if (wc == UINT16_MAX) goto done;
+            memcpy(out + used, i, wc * sizeof(*out));
+            out[used] += 1u << 16;
+            used += wc;
+            out[used++] = table;
+        } else {
+            if ((op == 65 || op == 66) && wc == 5 && i[2] < m.bound && i[3] < m.bound && i[4] < m.bound &&
+                m.id[i[3]].set == 1 && m.id[i[3]].binding == RDNA4X_V4_HEAP_BINDING_STORAGE_IMAGES)
+                index[i[2]] = i[4];
+            if (op == 61 && wc >= 4 && i[1] < m.bound && i[2] < m.bound && i[3] < m.bound) {
+                const gm_spv_id_t *image = &m.id[i[1]];
+                if (image->op == 25 && image->sampled == 2 && image->elem == m.id[vec_type].elem)
+                    index[i[2]] = index[i[3]];
+            }
+            if (op == 83 && wc == 4 && i[2] < m.bound && i[3] < m.bound) index[i[2]] = index[i[3]];
+            bool read = op == 98;
+            uint32_t image = read && wc >= 5 ? i[3] : op == 99 && wc >= 4 ? i[1] : 0;
+            if (image && image < m.bound && index[image]) {
+                uint32_t ptr = next++, flag = next++, cond = next++, converted = next++;
+                EMIT(65, word_ptr, ptr, table, zero, index[image]);
+                EMIT(61, uint_type, flag, ptr);
+                EMIT(171, bool_type, cond, flag, zero); /* OpINotEqual */
+                uint32_t raw = read ? next++ : i[3];
+                if (read) {
+                    if (i[1] != vec_type) goto done;
+                    memcpy(out + used, i, wc * sizeof(*out));
+                    out[used + 2] = raw;
+                    used += wc;
+                    EMIT(79, vec_type, converted, zeros, raw, 0, 0, 0, 4);
+                } else {
+                    EMIT(79, vec_type, converted, raw, raw, 3, 1, 2, 3);
+                }
+                uint32_t value = read ? i[2] : next++;
+                /* SPIR-V before 1.4 requires a vector condition for a vector result. */
+                if (words[1] < 0x10400) {
+                    uint32_t pred = next++;
+                    EMIT(80, bool_vec, pred, cond, cond, cond, cond);
+                    cond = pred;
+                }
+                EMIT(169, vec_type, value, cond, converted, raw);
+                if (!read) {
+                    memcpy(out + used, i, wc * sizeof(*out));
+                    out[used + 3] = value;
+                    used += wc;
+                }
+                changed++;
+            } else {
+                memcpy(out + used, i, wc * sizeof(*out));
+                used += wc;
+            }
+        }
+        pos += wc;
+    }
+#undef EMIT
+    if (changed) {
+        out[3] = next;
+        *count = used;
+        *patched = out;
+        out = NULL;
+    }
+    ok = true;
+done:
+    free(index);
+    free(out);
+    gm_spv_free(&m);
+    return ok;
+}
+
 void gm_spv_free(gm_spv_mod_t *mod) {
     if (!mod) return;
     if (mod->id) {
@@ -40,6 +244,7 @@ void gm_spv_free(gm_spv_mod_t *mod) {
             free(mod->id[i].mem);
             free(mod->id[i].moff);
             free(mod->id[i].mstride);
+            free(mod->id[i].mnonwritable);
         }
         free(mod->id);
     }
@@ -91,6 +296,9 @@ int gm_spv_parse(const uint32_t *words, size_t count, gm_spv_mod_t *mod,
         pos += wc;
 
         switch (op) {
+        case 14u: /* OpMemoryModel, Logical addressing */
+            mod->logical_addressing = wc == 3u && ins[1] == 0u;
+            break;
         case 17u: /* OpCapability */
             if (wc >= 2u) {
                 uint32_t cap = ins[1];
@@ -109,8 +317,9 @@ int gm_spv_parse(const uint32_t *words, size_t count, gm_spv_mod_t *mod,
         case 10u: /* OpExtension */
             if (wc >= 2u) {
                 const char *ext = (const char *)&ins[1];
-                if (strstr(ext, "multi_level_acceleration_structure") != NULL ||
-                    strstr(ext, "AMDX_shader_enqueue") != NULL)
+                if (memchr(ext, '\0', (wc - 1u) * sizeof(*ins)) &&
+                    (strstr(ext, "multi_level_acceleration_structure") != NULL ||
+                     strstr(ext, "AMDX_shader_enqueue") != NULL))
                     mod->uses_mlas = 1;
             }
             break;
@@ -255,6 +464,10 @@ int gm_spv_parse(const uint32_t *words, size_t count, gm_spv_mod_t *mod,
             if (m_idx < t->n && t->moff && t->mstride) {
                 if (dec == 35u && wc >= 5u) t->moff[m_idx] = ins[4]; /* Offset */
                 else if (dec == 7u && wc >= 5u) t->mstride[m_idx] = ins[4]; /* MatrixStride */
+                else if (dec == 24u && wc == 4u) { /* NonWritable */
+                    if (!t->mnonwritable) t->mnonwritable = calloc(t->n, 1u);
+                    if (t->mnonwritable) t->mnonwritable[m_idx] = 1u;
+                }
             }
         }
     }
@@ -337,14 +550,58 @@ int gm_spv_reflect(const gm_spv_mod_t *mod, uint32_t stage_slot, gm_spv_refl_t *
         }
 
         gm_spv_bind_t *b = &out->bind[v->set][v->binding];
+        bool readonly = v->nonwritable != 0u;
+        if (dtype == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || dtype == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+            const bool uniform = v->sc == 2u && t->block == 1u;
+            const bool storage = (v->sc == 12u && t->block == 1u) || (v->sc == 2u && t->block == 2u);
+            if (!readonly && storage && t->mnonwritable) {
+                readonly = true;
+                for (uint32_t m = 0u; m < t->n; ++m) readonly &= t->mnonwritable[m] != 0u;
+            }
+            readonly = ptr->sc == v->sc && t->op == 30u && (uniform || (storage && readonly));
+        }
+        // Aliased descriptors must agree before the binding proves read-only.
+        b->writable = !readonly || (b->used && (b->writable || b->type != dtype || b->count != arr_count));
         b->used = 1u;
         b->runtime = is_runtime;
         b->count = arr_count;
         b->type = dtype;
-        b->writable = v->nonwritable ? 0u : 1u;
         b->nonuniform = v->nonuniform;
     }
     return 0;
+}
+
+uint32_t gm_spv_readonly_compute_slots(const uint32_t *words, size_t bytes,
+                                      const rdna4x_v4_bind_plan_t *plan) {
+    const rdna4x_v4_stage_plan_t *stage = rdna4x_v4_find_stage(plan, RDNA4X_V4_STAGE_KERNEL);
+    if (!stage || stage->argument_table_size || plan->uses_bindless_heap || bytes % sizeof(*words)) return 0u;
+
+    gm_spv_mod_t mod;
+    if (gm_spv_parse(words, bytes / sizeof(*words), &mod, NULL, 0u) != 0) return 0u;
+    // Physical addresses can reach a buffer without going through its descriptor.
+    gm_spv_refl_t *refl = mod.logical_addressing ? malloc(sizeof(*refl)) : NULL;
+    uint32_t readonly = 0u, unknown = 0u;
+    if (refl && gm_spv_reflect(&mod, 0u, refl) == 0) {
+        for (uint32_t i = 0u; i < plan->nset0; ++i) {
+            const rdna4x_v4_set0_binding_t *entry = &plan->set0[i];
+            if (entry->source_kind != RDNA4X_V4_SET0_SRC_BUFFER || entry->slot_index >= 31u) continue;
+            const gm_spv_bind_t *binding = entry->binding < GM_SPV_MAXBIND
+                ? &refl->bind[0][entry->binding] : NULL;
+            const uint32_t bit = 1u << entry->slot_index;
+            if (entry->slot_stage == RDNA4X_V4_STAGE_KERNEL && entry->count == 1u &&
+                binding && binding->used && !binding->runtime && binding->count == 1u && !binding->writable &&
+                binding->type == entry->vk_type &&
+                (binding->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                 binding->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)) {
+                readonly |= bit;
+            } else {
+                unknown |= bit;
+            }
+        }
+    }
+    free(refl);
+    gm_spv_free(&mod);
+    return readonly & ~unknown;
 }
 
 /* ---- Tier-2 In-Memory Shader Cache ---- */
@@ -620,7 +877,10 @@ int gm_xlate_store_cache_entry(const char *dir, gm_xlate_memcache_t *mc,
     if (disk_rc == 0) {
         disk_rc = gm_xlate_write_atomic_ex(spv_path, spv, spv_len, fsync_fn, fsync_ctx);
     }
-    if (disk_rc == 0) return 0;
+    if (disk_rc == 0) {
+        if (mc) (void)gm_xlate_memcache_put(mc, sha, spv, spv_len, meta, meta_len);
+        return 0;
+    }
 
     if (mc) {
         int mr = gm_xlate_memcache_put(mc, sha, spv, spv_len, meta, meta_len);
@@ -1039,16 +1299,16 @@ int gm_shader_xlate_ctx_init(gm_shader_xlate_ctx_t *ctx, long ncpu, size_t stack
                              bool hide_bundle_spv) {
     if (!ctx) return -EINVAL;
     memset(ctx, 0, sizeof(*ctx));
-    uint32_t workers = garnet_xlate_pool_worker_count(ncpu);
-    if (garnet_xlate_pool_init(&ctx->pool, workers, stack_bytes) != 0)
-        return -ENOMEM;
-    ctx->pool_ready = true;
     garnet_xlate_inflight_init(&ctx->inflight);
     gm_xlate_memcache_init(&ctx->memcache, GM_XLATE_MEMCACHE_CAP);
     (void)gm_xlate_modpool_init(&ctx->modpool, GM_XLATE_MODPOOL_DEFAULT_CAP);
     ctx->hide_bundle_spv = hide_bundle_spv;
     if (disk_dir) snprintf(ctx->disk_dir, sizeof(ctx->disk_dir), "%s", disk_dir);
     if (bundle_seed_dir) snprintf(ctx->bundle_seed_dir, sizeof(ctx->bundle_seed_dir), "%s", bundle_seed_dir);
+    uint32_t workers = garnet_xlate_pool_worker_count(ncpu);
+    if (garnet_xlate_pool_init(&ctx->pool, workers, stack_bytes) != 0)
+        return -ENOMEM;
+    ctx->pool_ready = true;
     return 0;
 }
 

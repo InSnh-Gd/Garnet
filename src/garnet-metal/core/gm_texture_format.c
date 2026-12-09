@@ -11,6 +11,11 @@
 #define GM_ASP_S  VK_IMAGE_ASPECT_STENCIL_BIT
 #define GM_ASP_DS (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
 
+static const gm_fmt_info_t k_fmt_a8_native = {
+    GM_PF_A8Unorm, VK_FORMAT_A8_UNORM_KHR, VK_FORMAT_UNDEFINED, VK_FORMAT_A8_UNORM_KHR,
+    1, 1, 1, 8, GM_FMT_KIND_UNORM, false, GM_ASP_C, GM_ASP_C, GM_ASP_C,
+};
+
 static const gm_fmt_info_t k_fmt_table[] = {
     { GM_PF_A8Unorm,               VK_FORMAT_R8_UNORM,                 VK_FORMAT_UNDEFINED,         VK_FORMAT_R8_UNORM,            1, 1, 1,  8, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
     { GM_PF_R8Unorm,               VK_FORMAT_R8_UNORM,                 VK_FORMAT_R8_SRGB,           VK_FORMAT_R8_UNORM,            1, 1, 1,  8, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
@@ -76,8 +81,7 @@ static const gm_fmt_info_t k_fmt_table[] = {
     { GM_PF_Depth16Unorm,          VK_FORMAT_D16_UNORM,                VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           2, 1, 1, 16, GM_FMT_KIND_DEPTH,   false, GM_ASP_D,  GM_ASP_D,  GM_ASP_D  },
     { GM_PF_Depth32Float,          VK_FORMAT_D32_SFLOAT,               VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           4, 1, 1, 32, GM_FMT_KIND_DEPTH,   false, GM_ASP_D,  GM_ASP_D,  GM_ASP_D  },
     { GM_PF_Stencil8,              VK_FORMAT_S8_UINT,                  VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           1, 1, 1,  8, GM_FMT_KIND_STENCIL, false, GM_ASP_S,  GM_ASP_S,  GM_ASP_S  },
-    { GM_PF_Depth24Unorm_Stencil8, VK_FORMAT_D24_UNORM_S8_UINT,        VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           4, 1, 2, 24, GM_FMT_KIND_DS,      false, GM_ASP_D,  GM_ASP_DS, GM_ASP_DS },
-    { GM_PF_Depth32Float_Stencil8, VK_FORMAT_D32_SFLOAT_S8_UINT,       VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           8, 1, 2, 32, GM_FMT_KIND_DS,      false, GM_ASP_D,  GM_ASP_DS, GM_ASP_DS },
+    { GM_PF_Depth32Float_Stencil8, VK_FORMAT_D32_SFLOAT_S8_UINT,       VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           8, 1, 2, 32, GM_FMT_KIND_DS,      false, GM_ASP_D,  GM_ASP_DS, GM_ASP_D  },
 };
 
 const gm_fmt_info_t *gm_fmt_lookup(uint32_t mtl_pixel_format) {
@@ -85,6 +89,21 @@ const gm_fmt_info_t *gm_fmt_lookup(uint32_t mtl_pixel_format) {
         if (k_fmt_table[i].mtl_fmt == mtl_pixel_format) return &k_fmt_table[i];
     }
     return NULL;
+}
+
+const gm_fmt_info_t *gm_fmt_image_lookup(uint32_t mtl_pixel_format, bool native_a8, bool pixel_format_view) {
+    /* Native A8 is in Vulkan's separate 8-bit alpha view class. */
+    if (mtl_pixel_format == GM_PF_A8Unorm && native_a8 && !pixel_format_view)
+        return &k_fmt_a8_native;
+    return gm_fmt_lookup(mtl_pixel_format);
+}
+
+const gm_fmt_info_t *gm_fmt_color_view_lookup(uint32_t base_fmt, VkFormat base_vk_fmt,
+                                            uint32_t view_fmt) {
+    if (!gm_fmt_view_compatible(base_fmt, view_fmt)) return NULL;
+    if (base_vk_fmt == VK_FORMAT_A8_UNORM_KHR)
+        return view_fmt == GM_PF_A8Unorm ? &k_fmt_a8_native : NULL;
+    return gm_fmt_lookup(view_fmt);
 }
 
 bool gm_fmt_is_depth(uint32_t mtl_pixel_format) {
@@ -101,12 +120,8 @@ bool gm_fmt_is_depth_stencil(uint32_t mtl_pixel_format) {
     return gm_fmt_is_depth(mtl_pixel_format) || gm_fmt_is_stencil(mtl_pixel_format);
 }
 
-bool gm_fmt_is_integer(uint32_t mtl_pixel_format) {
-    const gm_fmt_info_t *f = gm_fmt_lookup(mtl_pixel_format);
-    return f && (f->kind == GM_FMT_KIND_UINT || f->kind == GM_FMT_KIND_SINT);
-}
-
 bool gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt) {
+    if (base_fmt == GM_PF_Depth32Float_Stencil8 && view_fmt == 261u) return true;
     if (base_fmt == view_fmt) return gm_fmt_lookup(base_fmt) != NULL;
     const gm_fmt_info_t *a = gm_fmt_lookup(base_fmt);
     const gm_fmt_info_t *b = gm_fmt_lookup(view_fmt);
@@ -324,15 +339,26 @@ bool gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
     return true;
 }
 
+void gm_plane_copy_rows(uint8_t *dst, const uint8_t *src, size_t width_bytes, size_t pitch, size_t rows) {
+    if (width_bytes == pitch) {
+        memcpy(dst, src, pitch * rows);
+        return;
+    }
+    for (size_t y = 0; y < rows; ++y) memcpy(dst + pitch * y, src + pitch * y, width_bytes);
+}
+
 bool gm_plane_validate(const gm_plane_geom_t *g, uint32_t bpp, uint64_t *req_bytes_out) {
-    if (!g || bpp == 0u || g->width == 0u || g->height == 0u || g->bytes_per_row == 0ull)
+    if (!g || bpp == 0u || g->bytes_per_element != bpp ||
+        g->texture_width == 0u || g->texture_width > g->width ||
+        g->texture_height == 0u || g->texture_height > g->height)
         return false;
     uint64_t min_row = (uint64_t)g->width * (uint64_t)bpp;
-    if (g->bytes_per_row < min_row) return false;
+    if (g->bytes_per_row < min_row || g->bytes_per_row % bpp != 0u ||
+        g->bytes_per_row / bpp > UINT32_MAX || g->offset % bpp != 0u) return false;
     if ((uint64_t)g->height > UINT64_MAX / g->bytes_per_row) return false;
     uint64_t span = (uint64_t)g->height * g->bytes_per_row;
     if (g->offset > g->total_bytes || span > g->total_bytes - g->offset) return false;
-    if (req_bytes_out) *req_bytes_out = span;
+    if (req_bytes_out) *req_bytes_out = (uint64_t)g->texture_height * g->bytes_per_row;
     return true;
 }
 
@@ -379,10 +405,16 @@ gm_layout_barrier_t gm_tex_layout_barrier(VkImageLayout old_layout, VkImageLayou
     memset(&b, 0, sizeof(b));
     if (unified_layouts && old_layout == VK_IMAGE_LAYOUT_GENERAL && new_layout == VK_IMAGE_LAYOUT_GENERAL) {
         b.src_stage  = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         b.src_access = VK_ACCESS_MEMORY_WRITE_BIT;
         b.dst_stage  = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
         b.dst_access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
         return b;
     }

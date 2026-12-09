@@ -6,6 +6,7 @@
  * fallback, Tier-2 memcache eviction, and WindowServer hot-swap state machine.
  */
 #include "core/gm_shader_xlate.h"
+#include "garnet_xlate_v4_bind.h"
 
 #include <assert.h>
 #include <pthread.h>
@@ -120,6 +121,45 @@ static void test_spv_reflection_and_caps(void) {
     assert(gm_spv_parse(bad, 5u, &mod, why, sizeof(why)) < 0);
     uint32_t huge_bound[5] = { GM_SPV_MAGIC, 0x00010500u, 0u, GM_SPV_MAX_ID_BOUND + 1u, 0u };
     assert(gm_spv_parse(huge_bound, 5u, &mod, why, sizeof(why)) < 0);
+}
+
+static void test_compute_readonly_buffer_slots(void) {
+    uint32_t words[] = {
+        GM_SPV_MAGIC, 0x00010500u, 0u, 10u, 0u,
+        (3u << 16) | 14u, 0u, 1u,             /* Logical GLSL450 */
+        (4u << 16) | 71u, 5u, 34u, 0u,        /* %5 set 0 binding 1 */
+        (4u << 16) | 71u, 5u, 33u, 1u,
+        (4u << 16) | 71u, 8u, 34u, 0u,        /* %8 set 0 binding 2 */
+        (4u << 16) | 71u, 8u, 33u, 2u,
+        (3u << 16) | 71u, 3u, 2u,             /* %3 Block */
+        (3u << 16) | 71u, 6u, 2u,             /* %6 Block */
+        (4u << 16) | 72u, 3u, 0u, 24u,        /* only member of %3 is NonWritable */
+        (4u << 16) | 72u, 6u, 0u, 24u,        /* first of two members of %6 is NonWritable */
+        (4u << 16) | 21u, 2u, 32u, 0u,
+        (3u << 16) | 30u, 3u, 2u,
+        (4u << 16) | 30u, 6u, 2u, 2u,
+        (4u << 16) | 32u, 4u, 12u, 3u,
+        (4u << 16) | 32u, 7u, 12u, 6u,
+        (4u << 16) | 59u, 4u, 5u, 12u,
+        (4u << 16) | 59u, 7u, 8u, 12u,
+    };
+    rdna4x_v4_bind_plan_t plan = {
+        .set0 = {
+            { .binding = 1u, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .count = 1u,
+              .source_kind = RDNA4X_V4_SET0_SRC_BUFFER, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 3u },
+            { .binding = 2u, .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .count = 1u,
+              .source_kind = RDNA4X_V4_SET0_SRC_BUFFER, .slot_stage = RDNA4X_V4_STAGE_KERNEL, .slot_index = 4u },
+        },
+        .nset0 = 2u,
+        .stages = {{ .stage = RDNA4X_V4_STAGE_KERNEL }}, .nstages = 1u,
+    };
+    assert(gm_spv_readonly_compute_slots(words, sizeof(words), &plan) == (1u << 3));
+
+    plan.set0[1].slot_index = 3u; /* A writable binding aliases the read-only slot. */
+    assert(gm_spv_readonly_compute_slots(words, sizeof(words), &plan) == 0u);
+    plan.set0[1].slot_index = 4u;
+    words[6] = 5348u; /* PhysicalStorageBuffer64 can address the same resource indirectly. */
+    assert(gm_spv_readonly_compute_slots(words, sizeof(words), &plan) == 0u);
 }
 
 #ifdef __APPLE__
@@ -591,7 +631,93 @@ static void test_safari_fsync_atomic_cache_and_ro_fallback(void) {
     (void)rc;
 }
 
-int main(void) {
+static void test_alpha_attachment_export(void) {
+    const uint32_t shader[] = {
+        GM_SPV_MAGIC, 0x10000, 0, 13, 0,
+        (2u<<16)|17, 1, (3u<<16)|14, 0, 1,
+        (7u<<16)|15, 4, 9, 0x6e69616d, 0, 6, 7,
+        (3u<<16)|16, 9, 7,
+        (4u<<16)|71, 6, 30, 0, (4u<<16)|71, 7, 30, 1,
+        (2u<<16)|19, 1, (3u<<16)|33, 2, 1, (3u<<16)|22, 3, 32,
+        (4u<<16)|23, 4, 3, 4, (4u<<16)|32, 5, 3, 4,
+        (4u<<16)|59, 5, 6, 3, (4u<<16)|59, 5, 7, 3,
+        (3u<<16)|46, 4, 8,
+        (5u<<16)|54, 1, 9, 0, 2, (2u<<16)|248, 10,
+        (3u<<16)|62, 6, 8, (3u<<16)|62, 7, 8, (1u<<16)|253, (1u<<16)|56,
+    };
+    size_t count = sizeof(shader) / sizeof(*shader);
+    uint32_t *patched = NULL;
+    assert(gm_spv_alpha_to_red(shader, &count, 2, &patched));
+    assert(patched && count == sizeof(shader) / sizeof(*shader) + 16);
+    const uint32_t *export = patched + count - 18;
+    assert(export[0] == ((4u<<16)|61) && export[3] == 7);
+    assert(export[4] == ((9u<<16)|79) && export[9] == 3 && export[12] == 3);
+    assert(export[13] == ((3u<<16)|62) && export[14] == 7 && export[15] == export[6]);
+    free(patched);
+}
+
+static void test_storage_alpha(const char *dump_path) {
+    /* Read descriptor zero and store that value to descriptor one of the same array. */
+    const uint32_t shader[] = {
+        GM_SPV_MAGIC, 0x10300, 0, 23, 0,
+        (2u<<16)|17, 1, (2u<<16)|17, 49,  /* Shader, StorageImageExtendedFormats */
+        (3u<<16)|14, 0, 1, (5u<<16)|15, 5, 15, 0x6e69616d, 0,
+        (6u<<16)|16, 15, 17, 1, 1, 1,
+        (4u<<16)|71, 14, 34, 1, (4u<<16)|71, 14, 33, 1,
+        (2u<<16)|19, 1, (3u<<16)|33, 2, 1,
+        (3u<<16)|22, 3, 32, (4u<<16)|23, 4, 3, 4,
+        (4u<<16)|21, 5, 32, 0, (4u<<16)|23, 6, 5, 2,
+        (4u<<16)|43, 5, 7, 0, (4u<<16)|43, 5, 8, 1, (4u<<16)|43, 5, 9, 2,
+        (9u<<16)|25, 10, 3, 1, 0, 0, 0, 2, 15, /* R8 */
+        (4u<<16)|28, 11, 10, 9, (4u<<16)|32, 12, 0, 11, (4u<<16)|32, 13, 0, 10,
+        (4u<<16)|59, 12, 14, 0, (3u<<16)|46, 6, 17,
+        (5u<<16)|54, 1, 15, 0, 2, (2u<<16)|248, 16,
+        (5u<<16)|65, 13, 18, 14, 7, (4u<<16)|61, 10, 19, 18,
+        (5u<<16)|65, 13, 20, 14, 8, (4u<<16)|61, 10, 21, 20,
+        (5u<<16)|98, 4, 22, 19, 17, (4u<<16)|99, 21, 17, 22,
+        (1u<<16)|253, (1u<<16)|56,
+    };
+    size_t count = sizeof(shader) / sizeof(*shader);
+    uint32_t *out = NULL;
+    assert(gm_spv_storage_alpha(shader, &count, &out) && out);
+    uint32_t raw_read = 0, selected = 0, table = 0, zero_vector = 0, shuffled = 0;
+    unsigned reads = 0, writes = 0, lookups = 0;
+    for (size_t pos = 5; pos < count; pos += out[pos] >> 16) {
+        const uint32_t *i = out + pos;
+        switch (i[0] & 0xffff) {
+        case 71: if (i[2] == 33 && i[3] == GM_A8_FORMAT_BINDING) table = i[1]; break;
+        case 46: if (i[1] == 4) zero_vector = i[2]; break;
+        case 65:
+            if (i[3] == table) assert(i[5] == (lookups++ ? 8u : 7u));
+            break;
+        case 98: raw_read = i[2]; reads++; break;
+        case 79:
+            if (i[3] == zero_vector) {
+                assert(i[4] == raw_read && i[5] == 0 && i[6] == 0 && i[7] == 0 && i[8] == 4);
+            } else {
+                assert(i[3] == 22 && i[5] == 3);
+            }
+            shuffled = i[2];
+            break;
+        case 169:
+            assert(i[4] == shuffled && i[5] == (i[2] == 22 ? raw_read : 22));
+            selected = i[2];
+            break;
+        case 99: assert(i[1] == 21 && i[3] == selected && selected != 22); writes++; break;
+        }
+    }
+    assert(reads == 1 && writes == 1 && lookups == 2 && table && zero_vector);
+    if (dump_path) {
+        FILE *file = fopen(dump_path, "wb");
+        assert(file && fwrite(out, sizeof(*out), count, file) == count && fclose(file) == 0);
+    }
+    free(out);
+}
+
+int main(int argc, char **argv) {
+    test_storage_alpha(argc == 2 ? argv[1] : NULL);
+    test_alpha_attachment_export();
+    test_compute_readonly_buffer_slots();
     test_coalescer_16_threads_and_65th_failopen();
     test_worker_pool_clean_shutdown();
     test_spv_reflection_and_caps();

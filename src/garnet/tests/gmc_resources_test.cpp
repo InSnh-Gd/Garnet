@@ -1,5 +1,6 @@
 #include "amdgpu_gmc.h"
 #include "amdgpu_field_defs.h"
+#include "garnet_native_boot_pure.h"
 #include "rebar_pure.h"
 #include <cstdio>
 #include <map>
@@ -76,14 +77,29 @@ int main() {
         expect(cleared, "default scratch page is zeroed");
         HubContext hub {};
         hub.ip = IPBlock::GC;
+        hub.vm_mc_vm_agp_base = 10;
+        hub.vm_mc_vm_agp_bot  = 11;
+        hub.vm_mc_vm_agp_top  = 12;
         hub.vm_system_aperture_default_addr_lo = 20;
         hub.vm_system_aperture_default_addr_hi = 21;
+        hub.vm_l2_protection_fault_cntl2 = 22;
+        gmc->agp_start = 0xFFFFFFFFFFFFull;
+        gmc->agp_end   = 0ull;
+        registers.clear();
+        registers[10] = 0x1234u;
+        registers[11] = 0u;
+        registers[12] = 0xFFFFu;
+        registers[22] = 0u;
         hub_init_system_aperture_regs(dev, *gmc, hub, false);
         const uint64_t programmed = (uint64_t(registers[21]) << 44) |
                                     (uint64_t(registers[20]) << 12);
         expect(programmed == scratch - gmc->vram_start + gmc->vram_base_offset &&
                programmed < gmc->vram_base_offset + gmc->real_vram_size,
                "default register encodes an in-range VRAM address without wrap");
+        expect(registers[10] == 0u && registers[11] == 0x00FFFFFFu && registers[12] == 0u,
+               "AGP aperture registers disable AGP window");
+        expect((registers[22] & MMVM_L2_PROTECTION_FAULT_CNTL2__ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY_MASK) != 0u,
+               "PFCNTL2 enables ACTIVE_PAGE_MIGRATION_PTE_READ_RETRY");
         expect(gmc_alloc_resources(dev, *gmc) == kIOReturnSuccess && dma_allocations == 1,
                "repeat allocation keeps one dummy DMA page");
         gmc_release_resources(*gmc);
@@ -138,6 +154,19 @@ int main() {
                gmc_pdb0_compute_geometry(12u, 0x8000000000ull, 0ull,
                                          0x8200000000ull, 256ull << 20, 512u, geom) == kIOReturnUnsupported,
                "wrong block_size / vram_start / gart_size / zero vram are refused");
+    }
+    // S1b intentional fault-leg safety gate: refuse when CRASH_ON_* or CP halt-on-fault is active.
+    {
+        expect(!rdna4native::fault_leg_allowed(0x00000001u, 0x20400400u),
+               "CP_DEBUG with CPG_UTCL1_ERROR_HALT_DISABLE clear refuses S1b fault leg");
+        expect(rdna4native::fault_leg_allowed(0x00000001u, 0x20408400u),
+               "clean L2 fault cntl + CPG_UTCL1_ERROR_HALT_DISABLE set allows S1b fault leg");
+        expect(!rdna4native::fault_leg_allowed(0x40000001u, 0x20408400u) &&
+               !rdna4native::fault_leg_allowed(0x80000001u, 0x20408400u),
+               "CRASH_ON_NO_RETRY_FAULT or CRASH_ON_RETRY_FAULT refuses S1b fault leg");
+        expect(!rdna4native::fault_leg_allowed(0xFFFFFFFFu, 0x20408400u) &&
+               !rdna4native::fault_leg_allowed(0x00000001u, 0xFFFFFFFFu),
+               "MMIO 0xFFFFFFFF read refuses S1b fault leg");
     }
     std::printf("GMC resources: %u failed; production allocation/register code\n", failures);
     return failures ? 1 : 0;

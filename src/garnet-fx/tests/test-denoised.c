@@ -2,6 +2,7 @@
 
 #include "garnet_fx_denoised.h"
 #include "garnet_fx_loader.h"
+#include "garnet_spatial_denoise_spv.h"
 #include "garnet_temporal_denoise_spv.h"
 
 #include <assert.h>
@@ -16,6 +17,12 @@ _Static_assert(offsetof(garnet_fx_temporal_denoise_ubo_t, flags) == 24u, "flags 
 _Static_assert(offsetof(garnet_fx_temporal_denoise_ubo_t, motion_scale) == 32u, "motion_scale offset mismatch");
 _Static_assert(offsetof(garnet_fx_temporal_denoise_ubo_t, view_to_clip) == 64u, "view_to_clip offset mismatch");
 _Static_assert(offsetof(garnet_fx_temporal_denoise_ubo_t, world_to_view) == 128u, "world_to_view offset mismatch");
+
+_Static_assert(sizeof(garnet_fx_spatial_denoise_ubo_t) == 112u, "spatial std140 UBO size mismatch");
+_Static_assert(offsetof(garnet_fx_spatial_denoise_ubo_t, flags) == 8u, "spatial flags offset mismatch");
+_Static_assert(offsetof(garnet_fx_spatial_denoise_ubo_t, depth_sigma) == 16u, "spatial depth_sigma offset mismatch");
+_Static_assert(offsetof(garnet_fx_spatial_denoise_ubo_t, albedo_epsilon) == 32u, "spatial albedo_epsilon offset mismatch");
+_Static_assert(offsetof(garnet_fx_spatial_denoise_ubo_t, view_to_clip) == 48u, "spatial view_to_clip offset mismatch");
 
 static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL stub_gipa(VkInstance instance, const char *name) {
     (void)instance;
@@ -249,7 +256,7 @@ static void test_descriptor_validation(void) {
     assert(!garnet_fx_denoised_validate_desc(&desc, 16384u, false));
 }
 
-static void test_spv_header_invariants(const char *dump_path) {
+static void test_spv_header_invariants(const char *dump_path, const char *spatial_dump_path) {
     assert(garnet_temporal_denoise_spv_bytes > 0u);
     assert(garnet_temporal_denoise_spv_bytes < 8192u);
     assert((garnet_temporal_denoise_spv_bytes % 4u) == 0u);
@@ -265,6 +272,23 @@ static void test_spv_header_invariants(const char *dump_path) {
         assert(f != NULL);
         assert(fwrite(garnet_temporal_denoise_spv, 1u, garnet_temporal_denoise_spv_bytes, f) ==
                garnet_temporal_denoise_spv_bytes);
+        assert(fclose(f) == 0);
+    }
+
+    assert(garnet_spatial_denoise_spv_bytes > 0u);
+    assert(garnet_spatial_denoise_spv_bytes < 16384u);
+    assert((garnet_spatial_denoise_spv_bytes % 4u) == 0u);
+    assert(garnet_spatial_denoise_spv_bytes == sizeof(garnet_spatial_denoise_spv));
+    assert(garnet_spatial_denoise_spv[0] == 0x07230203u);
+    assert(garnet_spatial_denoise_spv[1] >= 0x00010300u);
+    assert(garnet_spatial_denoise_spv[3] > 0u);
+    assert(garnet_spatial_denoise_spv[4] == 0u);
+
+    if (spatial_dump_path && spatial_dump_path[0]) {
+        FILE *f = fopen(spatial_dump_path, "wb");
+        assert(f != NULL);
+        assert(fwrite(garnet_spatial_denoise_spv, 1u, garnet_spatial_denoise_spv_bytes, f) ==
+               garnet_spatial_denoise_spv_bytes);
         assert(fclose(f) == 0);
     }
 }
@@ -378,13 +402,95 @@ static void test_temporal_denoise_math_oracle(void) {
     assert(near_f(clamped[2], 0.75f, 1.0e-5f));
 }
 
+static void test_spatial_denoise_quality_and_math_oracle(void) {
+    /* GARNET_DENOISE_QUALITY env parser: default temporal, explicit spatial, unknown fail-safe. */
+    assert(garnet_fx_denoised_parse_quality(NULL) == GARNET_FX_DENOISE_QUALITY_TEMPORAL);
+    assert(garnet_fx_denoised_parse_quality("") == GARNET_FX_DENOISE_QUALITY_TEMPORAL);
+    assert(garnet_fx_denoised_parse_quality("temporal") == GARNET_FX_DENOISE_QUALITY_TEMPORAL);
+    assert(garnet_fx_denoised_parse_quality("spatial") == GARNET_FX_DENOISE_QUALITY_SPATIAL);
+    assert(garnet_fx_denoised_parse_quality("bogus") == GARNET_FX_DENOISE_QUALITY_TEMPORAL);
+
+    const float proj_rev_z[16] = {
+        1.0f, 0.0f, 0.0f,  0.0f,
+        0.0f, 1.0f, 0.0f,  0.0f,
+        0.0f, 0.0f, 0.0f, -1.0f,
+        0.0f, 0.0f, 0.1f,  0.0f,
+    };
+    garnet_fx_spatial_denoise_ubo_t subo;
+    garnet_fx_spatial_denoise_fill_ubo(&subo, (VkExtent2D){1280, 720}, 1.0f, proj_rev_z, true,
+                                       true, true, true, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                       true, true, true, true);
+    assert((subo.flags & GARNET_FX_SPATIAL_FLAG_REVERSED_DEPTH) != 0u);
+    assert((subo.flags & GARNET_FX_SPATIAL_FLAG_HAS_DIFFUSE_ALBEDO) != 0u);
+    assert((subo.flags & GARNET_FX_SPATIAL_FLAG_HAS_SPECULAR_ALBEDO) != 0u);
+    assert((subo.flags & GARNET_FX_SPATIAL_FLAG_HAS_NORMAL) != 0u);
+    assert((subo.flags & GARNET_FX_SPATIAL_FLAG_NORMAL_UNORM) == 0u);
+    assert((subo.flags & GARNET_FX_SPATIAL_FLAG_HAS_ROUGHNESS) != 0u);
+    assert((subo.flags & GARNET_FX_SPATIAL_FLAG_HAS_HIT_DIST) != 0u);
+    assert((subo.flags & GARNET_FX_SPATIAL_FLAG_HAS_MASK) != 0u);
+    assert((subo.flags & GARNET_FX_SPATIAL_FLAG_HAS_TRANSPARENCY) != 0u);
+    assert((subo.flags & GARNET_FX_SPATIAL_FLAG_HAS_PERSPECTIVE) != 0u);
+
+    /* Albedo demodulation + remodulation round-trip preserves high-frequency albedo texture
+     * under shared noisy irradiance and clamps zero albedo safely with epsilon. */
+    const float diff_a[3] = {0.8f, 0.2f, 0.0f};
+    const float spec_a[3] = {0.04f, 0.04f, 0.0f};
+    float eff_a[3] = {0};
+    garnet_fx_spatial_effective_albedo(diff_a, true, spec_a, true, subo.albedo_epsilon, eff_a);
+    assert(near_f(eff_a[0], 0.84f, 1.0e-5f));
+    assert(near_f(eff_a[1], 0.24f, 1.0e-5f));
+    assert(near_f(eff_a[2], subo.albedo_epsilon, 1.0e-6f));
+
+    const float irrad[3] = {2.0f, 2.0f, 2.0f};
+    const float color[3] = {irrad[0] * eff_a[0], irrad[1] * eff_a[1], irrad[2] * eff_a[2]};
+    float demod[3] = {0}, remod[3] = {0};
+    garnet_fx_spatial_demodulate(color, eff_a, demod);
+    assert(near_f(demod[0], 2.0f, 1.0e-4f) && near_f(demod[1], 2.0f, 1.0e-4f) && near_f(demod[2], 2.0f, 1.0e-4f));
+    garnet_fx_spatial_remodulate(demod, eff_a, remod);
+    assert(near_f(remod[0], color[0], 1.0e-4f) && near_f(remod[1], color[1], 1.0e-4f));
+
+    /* Missing both albedos falls back to unit albedo (identity demod/remod). */
+    float unit_a[3] = {0};
+    garnet_fx_spatial_effective_albedo(NULL, false, NULL, false, subo.albedo_epsilon, unit_a);
+    assert(near_f(unit_a[0], 1.0f, 1.0e-6f) && near_f(unit_a[1], 1.0f, 1.0e-6f) && near_f(unit_a[2], 1.0f, 1.0e-6f));
+
+    /* Edge-stopping bilateral weights: matching pixel = 1.0, sharp cuts collapse toward 0. */
+    const float n0[3] = {0.0f, 0.0f, 1.0f};
+    const float n_perp[3] = {1.0f, 0.0f, 0.0f};
+    float w_same = garnet_fx_spatial_edge_weight(&subo, 1, 0, 0.01f, 0.01f, n0, n0, 1.0f, 1.0f, 0.4f, 0.4f, 2.0f, 2.0f);
+    assert(near_f(w_same, 1.0f, 1.0e-5f));
+
+    /* Depth jump, sky tap, perpendicular normal, roughness jump, and hit-dist contact tightening. */
+    float w_depth = garnet_fx_spatial_edge_weight(&subo, 1, 0, 0.01f, 0.005f, n0, n0, 1.0f, 1.0f, 0.4f, 0.4f, 2.0f, 2.0f);
+    float w_sky   = garnet_fx_spatial_edge_weight(&subo, 1, 0, 0.01f, 0.0f,   n0, n0, 1.0f, 1.0f, 0.4f, 0.4f, 2.0f, 2.0f);
+    float w_norm  = garnet_fx_spatial_edge_weight(&subo, 1, 0, 0.01f, 0.01f,  n0, n_perp, 1.0f, 1.0f, 0.4f, 0.4f, 2.0f, 2.0f);
+    float w_rough = garnet_fx_spatial_edge_weight(&subo, 1, 0, 0.01f, 0.01f,  n0, n0, 1.0f, 1.0f, 0.05f, 0.85f, 2.0f, 2.0f);
+    float w_hit_far     = garnet_fx_spatial_edge_weight(&subo, 2, 0, 0.01f, 0.01f, n0, n0, 1.0f, 1.0f, 0.2f, 0.2f, 4.0f, 4.0f);
+    float w_hit_contact = garnet_fx_spatial_edge_weight(&subo, 2, 0, 0.01f, 0.01f, n0, n0, 1.0f, 1.0f, 0.2f, 0.2f, 0.05f, 0.05f);
+    float w_luma  = garnet_fx_spatial_edge_weight(&subo, 1, 0, 0.01f, 0.01f,  n0, n0, 1.0f, 4.0f, 0.4f, 0.4f, 2.0f, 2.0f);
+    assert(w_depth < 1.0e-3f);
+    assert(near_f(w_sky, 0.0f, 1.0e-6f));
+    assert(near_f(w_norm, 0.0f, 1.0e-6f));
+    assert(w_rough < 0.01f);
+    assert(w_hit_contact < w_hit_far * 0.2f);
+    assert(w_luma < 0.05f);
+
+    /* Mask & transparency overlay alpha protection bypasses spatial filtering cleanly. */
+    assert(near_f(garnet_fx_spatial_effective_strength(&subo, 0.0f, 0.0f), 1.0f, 1.0e-6f));
+    assert(near_f(garnet_fx_spatial_effective_strength(&subo, 0.5f, 0.0f), 0.5f, 1.0e-6f));
+    assert(near_f(garnet_fx_spatial_effective_strength(&subo, 1.0f, 0.0f), 0.0f, 1.0e-6f));
+    assert(near_f(garnet_fx_spatial_effective_strength(&subo, 0.0f, 1.0f), 0.0f, 1.0e-6f));
+    assert(near_f(garnet_fx_spatial_effective_strength(&subo, 0.5f, 0.5f), 0.25f, 1.0e-6f));
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 2 || argc == 3);
+    assert(argc >= 2 && argc <= 4);
     test_priority_negotiation();
     test_provider_passthrough(argv[1]);
     test_descriptor_validation();
-    test_spv_header_invariants(argc == 3 ? argv[2] : NULL);
+    test_spv_header_invariants(argc >= 3 ? argv[2] : NULL, argc >= 4 ? argv[3] : NULL);
     test_temporal_denoise_math_oracle();
-    puts("MetalFX denoised routing, provider passthrough, SPIR-V header, validation, and math oracle passed");
+    test_spatial_denoise_quality_and_math_oracle();
+    puts("MetalFX denoised routing, provider passthrough, temporal+spatial SPIR-V headers, validation, and math oracles passed");
     return 0;
 }

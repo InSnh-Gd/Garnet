@@ -1,5 +1,5 @@
 /*
- * test-gate.c - Clean-room C11 behavioral tests for gm_gate_policy:
+ * test-gate.c - C11 behavioral tests for gm_gate_policy:
  * process classification, root UID decline unless GARNET_ALLOW=1, Seatbelt
  * latch, denylist & kill-file primary + legacy fallback, WindowServer M4EX06
  * lock-out, MetalFX/FG routing, Vulkan 1.4 request gating, and 'GRNT' probe.
@@ -131,8 +131,25 @@ static void test_seatbelt_latch_and_ws_m4ex06_lockout(void) {
     /* WindowServer M4EX06 lock-out: Metal4 (5002)=0, MetalFX=0, vk14=0. */
     assert(!gm_gate_supports_family(GM_PROC_WS, 5002u, "1"));
     assert(gm_gate_supports_family(GM_PROC_OTHER, 5002u, "1"));
+    assert(gm_gate_supports_family(GM_PROC_OTHER, 5002u, NULL));
+    assert(!gm_gate_supports_family(GM_PROC_OTHER, 5002u, "0"));
     assert(gm_gate_supports_family(GM_PROC_WS, 5001u, "1")); /* Metal3 stays supported */
+    assert(gm_gate_supports_family(GM_PROC_OTHER, 5001u, "0"));
+    /* Mac1/Mac2, Common1..3, and MacCatalyst1..2 are supported for both WS and apps. */
+    assert(gm_gate_supports_family(GM_PROC_WS, 2001u, NULL));
+    assert(gm_gate_supports_family(GM_PROC_OTHER, 2001u, NULL));
+    assert(gm_gate_supports_family(GM_PROC_WS, 2002u, NULL));
+    assert(gm_gate_supports_family(GM_PROC_OTHER, 2002u, NULL));
+    assert(gm_gate_supports_family(GM_PROC_WS, 3001u, NULL));
+    assert(gm_gate_supports_family(GM_PROC_OTHER, 3002u, NULL));
+    assert(gm_gate_supports_family(GM_PROC_OTHER, 3003u, NULL));
+    assert(gm_gate_supports_family(GM_PROC_WS, 4001u, NULL));
+    assert(gm_gate_supports_family(GM_PROC_OTHER, 4001u, NULL));
+    assert(gm_gate_supports_family(GM_PROC_WS, 4002u, NULL));
+    assert(gm_gate_supports_family(GM_PROC_OTHER, 4002u, NULL));
     assert(!gm_gate_supports_family(GM_PROC_OTHER, 1001u, "1")); /* Never Apple1..10 (M4EX05) */
+    assert(!gm_gate_supports_family(GM_PROC_OTHER, 1010u, "1"));
+    assert(!gm_gate_supports_family(GM_PROC_OTHER, 9999u, "1"));
     assert(gm_gate_metalfx_route(true, "fsr4", "1") == GM_METALFX_OFF);
     assert(gm_gate_metalfx_route(false, "fsr4", "1") == GM_METALFX_FSR4);
     assert(gm_gate_vulkan14_requests(true, "fsr4", "1", "1") == 0u);

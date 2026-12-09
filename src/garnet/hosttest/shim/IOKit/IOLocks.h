@@ -16,4 +16,5 @@ static inline void IOLockFree(IOLock *lock) {
     delete lock;
 }
 static inline void IOLockLock(IOLock *lock) { pthread_mutex_lock(&lock->mutex); }
+static inline bool IOLockTryLock(IOLock *lock) { return pthread_mutex_trylock(&lock->mutex) == 0; }
 static inline void IOLockUnlock(IOLock *lock) { pthread_mutex_unlock(&lock->mutex); }

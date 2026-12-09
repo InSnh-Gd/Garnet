@@ -160,9 +160,11 @@ kern_return_t bringup_ip_discovery(BringupContext &ctx);
 kern_return_t bringup_to(BringupContext &ctx, BringupStage target);
 kern_return_t bringup_teardown(BringupContext &ctx);
 
-// Non-destructive S3 / Runtime PM hardware suspend & resume (preserves DMA/VRAM arenas).
+// Non-destructive S3 / Runtime PM / S5 hardware suspend & resume (preserves DMA/VRAM arenas).
 void          bringup_s3_free_saved_gart(BringupContext &ctx);
-kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload);
+kern_return_t bringup_hw_suspend(BringupContext &ctx, bool sendPrepareUnload,
+                                 bool saveGartPt = true, bool bestEffort = false,
+                                 bool smuFaulted = false);
 kern_return_t bringup_hw_resume(BringupContext &ctx, BringupStage target, bool skipPspStages);
 
 // Compute telemetry counters exposed by garnet_ring_submit.cpp for GarnetUserClient.

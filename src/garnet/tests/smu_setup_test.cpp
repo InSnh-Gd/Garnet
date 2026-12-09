@@ -91,13 +91,20 @@ int main() {
         fine_uclk = unsupported;
         high_written = false;
         messages.clear();
+        dev.smuDriverDramAddrMc = 0x8002e00000ull;
         expect(amdgpu::smu_smc_hw_setup(dev, 0x8002e00000) == kIOReturnSuccess,
                "setup completes with explicit feature-mask fallback");
+        expect(dev.smuDriverDramAddrMc == 0ull,
+               "smu_smc_hw_setup invalidates cached metrics DRAM address across setup");
         size_t hi = messages.size(), lo = messages.size();
         size_t enable_idx = messages.size(), gfx_max_idx = messages.size(), gfx_min_idx = messages.size();
+        unsigned dram_hi = 0, dram_lo = 0, dc_btc = 0;
         unsigned ac = 0, enable = 0, hard_uclk = 0, hard_fclk = 0, gfx_unclamp_max = 0, gfx_unclamp_min = 0;
         for (size_t i = 0; i < messages.size(); ++i) {
             const auto &m = messages[i];
+            if (m.id == amdgpu::PPSMC::SetDriverDramAddrHigh && m.param == 0x80u) ++dram_hi;
+            if (m.id == amdgpu::PPSMC::SetDriverDramAddrLow && m.param == 0x02e00000u) ++dram_lo;
+            if (m.id == amdgpu::PPSMC::RunDcBtc) ++dc_btc;
             if (m.id == amdgpu::PPSMC::NotifyPowerSource) {
                 ++ac;
                 expect(m.param == 0, "SMU 14 AC power source is zero, not DC");
@@ -120,6 +127,8 @@ int main() {
                 if ((m.param >> 16) == amdgpu::PPCLK::FCLK) ++hard_fclk;
             }
         }
+        expect(dram_hi == 1 && dram_lo == 1 && dc_btc == 1,
+               "driver DRAM address and RunDcBtc are sent during smc_hw_setup");
         expect(ac == 1 && enable == 1, "power source and master enable sent once");
         expect(hi < messages.size(), "high feature word is sent");
         if (unsupported)
@@ -153,8 +162,20 @@ int main() {
            messages.front().id == amdgpu::PPSMC::SetSoftMinByFreq,
            "a failed soft-floor clear leaves the hard floor untouched");
     reject_softmin = false;
-    expect(amdgpu::smu_pin_uclk_top(dev, &pinnedMhz) == kIOReturnSuccess && pinnedMhz == 1258u,
-           "a confirmed hard floor reports the queried top level");
+    expect(amdgpu::smu_pin_uclk_top(dev, &pinnedMhz) == kIOReturnSuccess && pinnedMhz == 1258u &&
+           !amdgpu::smu_uclk_is_unpinned(dev),
+           "a confirmed hard floor reports the queried top level and marks UCLK pinned");
+    expect(amdgpu::smu_set_uclk_hard_min(dev, 0u) == kIOReturnSuccess &&
+           amdgpu::smu_uclk_is_unpinned(dev),
+           "smu_set_uclk_hard_min(0) marks UCLK unpinned");
+    expect(amdgpu::smu_pin_uclk_top(dev, &pinnedMhz) == kIOReturnSuccess &&
+           !amdgpu::smu_uclk_is_unpinned(dev),
+           "smu_pin_uclk_top clears smuUclkUnpinned");
+    expect(amdgpu::smu_set_uclk_hard_min(dev, 0u) == kIOReturnSuccess &&
+           amdgpu::smu_uclk_is_unpinned(dev) &&
+           amdgpu::smu_set_uclk_hard_min(dev, 1258u) == kIOReturnSuccess &&
+           !amdgpu::smu_uclk_is_unpinned(dev),
+           "non-zero smu_set_uclk_hard_min clears smuUclkUnpinned");
 
     // Out-of-range frequency is skipped safely without sending a bogus UCLK floor,
     // while boot GFXCLK soft-limit unclamp still runs unconditionally.
@@ -288,6 +309,28 @@ int main() {
     fb.AverageGfxclkFrequencyPreDs = 0u;
     expect(amdgpu::smu_effective_gfxclk_mhz(fb) == 1000u,
            "zero PreDs and PostDs falls back to CurrClock[GFXCLK]");
+
+    // Effective VCN0 DCLK/VCLK prefer average frequency over DPG/deep-sleep CurrClock 25 MHz.
+    amdgpu::SmuMetrics vcnClk = active;
+    vcnClk.CurrClock[amdgpu::SMUClk::DCLK_0] = 25u;
+    vcnClk.CurrClock[amdgpu::SMUClk::VCLK_0] = 25u;
+    vcnClk.AverageDclk0Frequency = 1600u;
+    vcnClk.AverageVclk0Frequency = 1920u;
+    expect(amdgpu::smu_effective_dclk0_mhz(vcnClk) == 1600u &&
+           amdgpu::smu_effective_vclk0_mhz(vcnClk) == 1920u,
+           "VCN0 clock helpers prefer AverageDclk0/Vclk0Frequency over 25 MHz CurrClock");
+    vcnClk.AverageDclk0Frequency = 0u;
+    vcnClk.AverageVclk0Frequency = 0u;
+    vcnClk.MovingAverageDclk0Frequency = 1400u;
+    vcnClk.MovingAverageVclk0Frequency = 1700u;
+    expect(amdgpu::smu_effective_dclk0_mhz(vcnClk) == 1400u &&
+           amdgpu::smu_effective_vclk0_mhz(vcnClk) == 1700u,
+           "VCN0 clock helpers fall back to MovingAverage when Average is 0");
+    vcnClk.MovingAverageDclk0Frequency = 0u;
+    vcnClk.MovingAverageVclk0Frequency = 0u;
+    expect(amdgpu::smu_effective_dclk0_mhz(vcnClk) == 25u &&
+           amdgpu::smu_effective_vclk0_mhz(vcnClk) == 25u,
+           "VCN0 clock helpers fall back to CurrClock when averages are 0");
 
     // Plausibility rejects corrupted/shifted fields.
     amdgpu::SmuMetrics badClk = active;

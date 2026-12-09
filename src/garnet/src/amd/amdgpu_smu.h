@@ -108,12 +108,16 @@ namespace SMUTable {
     constexpr uint32_t DRIVER_INFO            = 10;
 }
 
+constexpr uint64_t kSMUDriverTableVRAMOffset = 0x0E00000ull; // +14 MiB inside our VRAM region
+constexpr uint64_t kSMUDriverTableSize       = 0x10000ull;   // 64 KiB PMFW driver table
+
 namespace SMUPowerState {
-    constexpr uint32_t Auto = 0u;
-    constexpr uint32_t Low  = 1u;
-    constexpr uint32_t Mid  = 2u;
-    constexpr uint32_t High = 3u;
-    constexpr uint32_t Peak = 4u;
+    constexpr uint32_t Auto    = 0u;
+    constexpr uint32_t Low     = 1u;
+    constexpr uint32_t Nominal = 2u;
+    constexpr uint32_t Mid     = Nominal;
+    constexpr uint32_t High    = 3u;
+    constexpr uint32_t Peak    = 4u;
 }
 
 struct SmuMetrics {
@@ -210,6 +214,18 @@ constexpr uint32_t smu_effective_gfxclk_mhz(const SmuMetrics &m) {
     return m.CurrClock[SMUClk::GFXCLK];
 }
 
+constexpr uint32_t smu_effective_dclk0_mhz(const SmuMetrics &m) {
+    if (m.AverageDclk0Frequency != 0u) return m.AverageDclk0Frequency;
+    if (m.MovingAverageDclk0Frequency != 0u) return m.MovingAverageDclk0Frequency;
+    return m.CurrClock[SMUClk::DCLK_0];
+}
+
+constexpr uint32_t smu_effective_vclk0_mhz(const SmuMetrics &m) {
+    if (m.AverageVclk0Frequency != 0u) return m.AverageVclk0Frequency;
+    if (m.MovingAverageVclk0Frequency != 0u) return m.MovingAverageVclk0Frequency;
+    return m.CurrClock[SMUClk::VCLK_0];
+}
+
 constexpr bool smu_metrics_plausible(const SmuMetrics &m) {
     const uint32_t gfx = smu_effective_gfxclk_mhz(m);
     if (gfx > 4500u) return false;
@@ -225,6 +241,7 @@ constexpr bool smu_metrics_plausible(const SmuMetrics &m) {
 
 // ---- Shared recursive SMU mailbox lock (serializes PPSMC and DALSMC) ----
 bool smu_lock_enter();
+bool smu_lock_try_enter();
 void smu_lock_exit();
 
 struct SmuSeq {
@@ -271,7 +288,6 @@ struct SMUContext {
 };
 
 // ---- Core PPSMC mailbox & bringup (smu_v14_0.cpp) ----
-bool          smu_is_alive(const DeviceContext &dev);
 kern_return_t smu_send_msg_with_param(const DeviceContext &dev, uint32_t msg,
                                       uint32_t param, uint32_t *readArg = nullptr);
 kern_return_t smu_send_msg(const DeviceContext &dev, uint32_t msg);
@@ -286,12 +302,14 @@ kern_return_t smu_teardown_unclamp_gfxclk(const DeviceContext &dev, SMUContext &
 
 kern_return_t smu_set_uclk_hard_min(const DeviceContext &dev, uint32_t mhz);
 kern_return_t smu_pin_uclk_top(const DeviceContext &dev, uint32_t *outMhz = nullptr);
+inline bool   smu_uclk_is_unpinned(const DeviceContext &dev) {
+    return __atomic_load_n(&dev.smuUclkUnpinned, __ATOMIC_ACQUIRE);
+}
 bool          smu_display_wake_pin_allowed(const SMUContext &smu);
 kern_return_t smu_repin_uclk_after_wake(const DeviceContext &dev, SMUContext &smu,
                                         uint32_t expectedSmuVersion);
 
-kern_return_t smu_hw_init(const DeviceContext &dev, SMUContext &smu, uint64_t driverTableMc = 0);
-void          smu_hw_fini(const DeviceContext &dev, SMUContext &smu);
+kern_return_t smu_hw_init(DeviceContext &dev, SMUContext &smu, uint64_t driverTableMc = 0);
 
 // ---- S3 / Mode-1 Reset / Runtime PM BACO-BAMACO (smu_v14_0.cpp) ----
 kern_return_t smu_prepare_mp1_for_unload(const DeviceContext &dev);
@@ -311,29 +329,61 @@ kern_return_t smu_set_external_client_df_cstate_allow(const DeviceContext &dev, 
 kern_return_t smu_read_metrics(const DeviceContext &dev, SmuMetricsResult *out);
 void          smu_log_metrics(const SmuMetricsResult &res);
 
-// GFXOFF refcounted guard & power-event lifecycle.
+// GFXOFF refcounted guard, slow-AllowGfxOff circuit breaker telemetry, and power-event lifecycle.
+struct GfxOffTelemetry {
+    bool        hwEnabled        = false;
+    bool        hwDisallowed     = true;
+    bool        faulted          = false;
+    bool        lateDisabled     = false;
+    bool        pendingAllow     = false;
+    uint32_t    disallowCount    = 0;
+    uint32_t    disallowOps      = 0;
+    uint32_t    allowOps         = 0;
+    uint32_t    idleTimerArms    = 0;
+    uint32_t    idleTimerCancels = 0;
+    uint32_t    underflowCount   = 0;
+    uint32_t    faultCount       = 0;
+    uint32_t    lateAllowCount   = 0;
+    uint64_t    maxAllowUs       = 0;
+    const char *disabledReason   = "none";
+};
+using GfxOffTelemetryFn = void (*)(void *ctx, const GfxOffTelemetry &snap);
+using GfxOffBusyFn      = bool (*)(void *ctx);
+using GfxOffPreAllowFn  = bool (*)(void *ctx);
+
 kern_return_t gfx_off_boot_init(const DeviceContext &dev, SMUContext &smu,
                                 bool bootArgPresent, uint32_t bootArgValue,
-                                bool *outArmed = nullptr);
+                                bool *outArmed = nullptr, bool allowArm = true);
 kern_return_t gfx_off_ctrl(const DeviceContext &dev, SMUContext &smu, bool allow);
+kern_return_t gfx_off_try_disallow_nonblocking(const DeviceContext &dev, SMUContext &smu);
 kern_return_t gfx_off_teardown(const DeviceContext &dev, SMUContext &smu);
 kern_return_t gfx_off_power_event(DeviceContext &dev, SMUContext &smu, GfxOffPowerEvent ev);
 void          gfx_off_s3_reset(DeviceContext &dev, SMUContext &smu);
+void          gfxoff_sync_dev_state_locked(const DeviceContext &dev, const SMUContext &smu);
+kern_return_t gfx_off_idle_timer_tick(const DeviceContext &dev, SMUContext &smu,
+                                      uint64_t nowNs, uint32_t *rearmMsOut = nullptr);
+void          gfx_off_set_telemetry_cb(GfxOffTelemetryFn fn, void *ctx);
+void          gfx_off_set_transition_cb(GfxOffTelemetryFn fn, void *ctx);
+void          gfx_off_set_activity_hooks(GfxOffBusyFn busyFn, void *busyCtx,
+                                         GfxOffPreAllowFn preAllowFn, void *preAllowCtx);
+bool          gfx_off_telemetry_snapshot(const SMUContext &smu, GfxOffTelemetry *out);
 SMUContext   *gfx_off_active_context();
 
 class ScopedGfxOffGuard {
 public:
-    explicit ScopedGfxOffGuard(const DeviceContext &dev);
+    explicit ScopedGfxOffGuard(const DeviceContext &dev, bool active = true);
     ~ScopedGfxOffGuard();
     ScopedGfxOffGuard(const ScopedGfxOffGuard &) = delete;
     ScopedGfxOffGuard &operator=(const ScopedGfxOffGuard &) = delete;
     bool          ok() const { return status_ == kIOReturnSuccess; }
+    bool          fastPath() const { return fastAcquired_; }
     kern_return_t status() const { return status_; }
 
 private:
-    const DeviceContext *dev_      = nullptr;
-    bool                 acquired_ = false;
-    kern_return_t        status_   = kIOReturnSuccess;
+    const DeviceContext *dev_          = nullptr;
+    bool                 acquired_     = false;
+    bool                 fastAcquired_ = false;
+    kern_return_t        status_       = kIOReturnSuccess;
 };
 
 // Activity-driven SMU idle-DPM governor.
@@ -342,17 +392,21 @@ void smu_idle_dpm_start(DeviceContext &dev, SMUContext &smu,
                         IdleDpmBusyFn hwBusyFn, void *hwBusyCtx,
                         IdleDpmBusyFn kcqBusyFn = nullptr, void *kcqBusyCtx = nullptr);
 void smu_idle_dpm_stop(bool unclampGfxclk = true);
-void smu_idle_dpm_note_activity(bool canBlock = true, bool heavy = false);
-void smu_idle_dpm_manual_override(uint32_t state);
+void smu_idle_dpm_note_activity(bool canBlock, bool heavy = false);
+void smu_idle_dpm_note_activity(bool canBlock, bool heavy, bool wsSession);
 bool smu_idle_dpm_is_low();
+uint32_t smu_idle_dpm_cached_gfx_activity_pct();
 void smu_idle_dpm_kick_async(bool immediate);
 void smu_idle_dpm_arm_poll();
 
 // Async compute-power workload manager (implemented in garnet_compute_power.cpp).
 void          compute_power_init(DeviceContext &dev, SMUContext &smu,
-                                 IdleDpmBusyFn kcqBusyFn, void *kcqBusyCtx);
+                                 IdleDpmBusyFn kcqBusyFn, void *kcqBusyCtx,
+                                 rdna4cpw::Mode initialMode = rdna4cpw::Mode::Auto);
 void          compute_power_note_kcq_submit(bool directCompute);
-void          compute_power_tick(uint64_t nowNs);
+void          compute_power_tick(uint64_t nowNs,
+                                 uint32_t gfxActivityPct = rdna4cpw::kGfxActivityUnknownPct,
+                                 bool knownComputeBusy = false);
 kern_return_t compute_power_send_video_mask(const DeviceContext &dev, uint32_t mask);
 kern_return_t compute_power_set_mode(const DeviceContext &dev, rdna4cpw::Mode mode,
                                      uint32_t *outApplied = nullptr);
@@ -360,11 +414,13 @@ void          compute_power_on_resume();
 void          compute_power_stop(bool detach);
 bool          compute_power_needs_immediate_tick();
 bool          compute_power_needs_poll();
-void          compute_power_snapshot(ComputePowerSnapshot *out);
 
-// Internal pending-reply helper shared with smu_v14_0_power.cpp.
+// Internal pending-reply and metrics-cache helpers shared with smu_v14_0_power.cpp.
 kern_return_t smu_drain_pending_reply_locked(const DeviceContext &dev);
-bool          smu_has_pending_reply();
 void         *smu_driver_table_cpu(const DeviceContext &dev, size_t *outSize);
+inline void   smu_invalidate_metrics_cache(const DeviceContext &dev) {
+    __atomic_store_n(&dev.smuMetricsIfVersion, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.smuDriverDramAddrMc, 0ull, __ATOMIC_RELEASE);
+}
 
 } // namespace amdgpu

@@ -7,6 +7,7 @@ BUILD ?= $(or $(TMPDIR),/tmp)/garnet-opencl
 VK_INCLUDE ?=
 INSTALL_NAME ?= /usr/local/lib/libgarnetopencl.dylib
 SIGN_ID ?= -
+GARNET_SIGN_CA_DIR ?=
 GARNET_OPT_BASELINE ?= 0
 
 SRCS := \
@@ -35,7 +36,7 @@ ifeq ($(GARNET_OPT_BASELINE),1)
 OPT_FLAGS :=
 OPT_LINK :=
 else
-OPT_FLAGS := -march=x86-64-v3 -flto=thin
+OPT_FLAGS := -march=x86-64-v3 -flto=thin -fno-math-errno -fno-trapping-math
 OPT_LINK := -flto=thin -Wl,-cache_path_lto,$(BUILD)/.lto-cache
 endif
 TARGET_FLAGS := -target $(TARGET) $(OPT_FLAGS)
@@ -59,7 +60,13 @@ $(LIB_OUT): $(SRCS) $(HEADERS) garnet.icd Makefile | $(BUILD)
 	$(CC) $(TARGET_FLAGS) $(COMMON_FLAGS) $(SRCS) $(LDFLAGS) $(LINK_FLAGS) -o "$@"
 	cp garnet.icd "$(BUILD)/garnet.icd"
 ifeq ($(UNAME_S),Darwin)
-	codesign --force --sign "$(SIGN_ID)" "$@"
+	xattr -cr "$@" 2>/dev/null || true
+	if [ -n "$(GARNET_SIGN_CA_DIR)" ]; then \
+		bash ../../tools/rdna4/sign-with-anchor.sh "$(GARNET_SIGN_CA_DIR)" "$@"; \
+	else \
+		codesign --force --sign "$(SIGN_ID)" "$@"; \
+	fi
+	codesign --verify --strict "$@"
 endif
 
 test:

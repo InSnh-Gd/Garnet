@@ -21,7 +21,7 @@ static bool gm_dr_env_eq1(const gm_vk_device_t *vkd, const char *key) {
 }
 
 bool gm_dr_is_enabled(const gm_vk_device_t *vkd) {
-    if (!vkd || !vkd->ok) return false;
+    if (!vkd || !vkd->ok || vkd->is_ws) return false;
     if (!vkd->feats.dynamic_rendering) return false;
     if (!vkd->vk.cmd_begin_rendering || !vkd->vk.cmd_end_rendering) return false;
     if (gm_dr_env_disabled(vkd, "GARNET_DYNAMIC_RENDERING")) return false;
@@ -31,7 +31,8 @@ bool gm_dr_is_enabled(const gm_vk_device_t *vkd) {
 bool gm_dr_unified_layouts_enabled(const gm_vk_device_t *vkd) {
     if (!vkd || !vkd->ok) return false;
     if (!vkd->feats.unified_image_layouts) return false;
-    if (gm_dr_env_eq1(vkd, "GARNET_NO_UNIFIED_LAYOUT")) return false;
+    if (!gm_dr_env_eq1(vkd, "GARNET_UNIFIED_LAYOUT") ||
+        gm_dr_env_eq1(vkd, "GARNET_NO_UNIFIED_LAYOUT")) return false;
     return true;
 }
 
@@ -67,6 +68,7 @@ static VkAttachmentStoreOp gm_dr_store_op(gm_mtl_store_action_t act,
     if (wants_resolve) *wants_resolve = false;
     switch (act) {
     case GM_MTL_STORE_STORE:
+    case GM_MTL_STORE_UNKNOWN:
     case GM_MTL_STORE_CUSTOM_SAMPLE_DEPTH:
         if (memoryless) {
             if (pruned_stores) (*pruned_stores)++;
@@ -85,7 +87,6 @@ static VkAttachmentStoreOp gm_dr_store_op(gm_mtl_store_action_t act,
         }
         return VK_ATTACHMENT_STORE_OP_STORE;
     case GM_MTL_STORE_DONT_CARE:
-    case GM_MTL_STORE_UNKNOWN:
     default:
         if (pruned_stores) (*pruned_stores)++;
         return VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -308,13 +309,15 @@ static void gm_dr_stage_access_for_use(gm_layout_use_t use,
         *is_write = false;
         break;
     case GM_LAYOUT_USE_SHADER_READ:
-        *stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+        *stage = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         *access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
         *is_write = false;
         break;
     case GM_LAYOUT_USE_STORAGE:
-        *stage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+        *stage = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+                 VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
         *access = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
         *is_write = true;
@@ -327,6 +330,11 @@ static void gm_dr_stage_access_for_use(gm_layout_use_t use,
     case GM_LAYOUT_USE_TRANSFER_DST:
         *stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         *access = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        *is_write = true;
+        break;
+    case GM_LAYOUT_USE_HOST_WRITE:
+        *stage = VK_PIPELINE_STAGE_2_HOST_BIT;
+        *access = VK_ACCESS_2_HOST_WRITE_BIT;
         *is_write = true;
         break;
     case GM_LAYOUT_USE_PRESENT:
@@ -356,6 +364,20 @@ void gm_dr_tracker_init(gm_image_layout_tracker_t *tr,
     tr->last_access = 0u;
     tr->last_use = GM_LAYOUT_USE_UNDEFINED;
     tr->unified_enabled = unified_enabled;
+}
+
+void gm_dr_tracker_note_use(gm_image_layout_tracker_t *tr,
+                            VkImageLayout current_layout,
+                            gm_layout_use_t use) {
+    if (!tr) return;
+    VkPipelineStageFlags2 st = 0u;
+    VkAccessFlags2 acc = 0u;
+    bool is_w = false;
+    gm_dr_stage_access_for_use(use, &st, &acc, &is_w);
+    tr->current_layout = current_layout;
+    tr->last_use = use;
+    tr->last_stage = st;
+    tr->last_access = acc;
 }
 
 bool gm_dr_needs_memory_barrier(const gm_image_layout_tracker_t *tr,
@@ -402,11 +424,23 @@ bool gm_dr_plan_layout_transition(gm_image_layout_tracker_t *tr,
         return false;
     }
 
+    VkPipelineStageFlags2 src_stage = tr->last_stage ? tr->last_stage : prev_stage;
+    VkAccessFlags2 src_access = prev_write ? (tr->last_access ? tr->last_access : prev_access) : 0u;
+    if (prev_write) {
+        src_stage |= prev_stage;
+        src_access |= prev_access;
+    } else if (force_exec_barrier && tr->current_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+        /* External write (e.g. host/render/compute) without an intervening tracker update:
+         * flush all writers so CB/DB/DCC/L2/host writes are visible to dst_stage. */
+        src_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+        src_access = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+    }
+
     memset(out_barrier, 0, sizeof(*out_barrier));
     out_barrier->sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
     out_barrier->pNext = NULL;
-    out_barrier->srcStageMask = tr->last_stage;
-    out_barrier->srcAccessMask = prev_write ? tr->last_access : 0u;
+    out_barrier->srcStageMask = src_stage;
+    out_barrier->srcAccessMask = src_access;
     out_barrier->dstStageMask = dst_stage;
     out_barrier->dstAccessMask = dst_access;
     out_barrier->oldLayout = tr->current_layout;

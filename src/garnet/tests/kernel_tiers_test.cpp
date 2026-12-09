@@ -11,6 +11,7 @@
 
 #include "GarnetNativeABI.h"
 #include "amd/cp_pm4_gfx12.h"
+#include "amd/garnet_boot_default_pure.h"
 #include "amd/garnet_vcn_queue_pure.h"
 #include "amd/iosurface_shadow.hpp"
 #include "amd/mes_umq.hpp"
@@ -19,6 +20,7 @@
 #include "amd/vram_pressure_pure.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -78,12 +80,17 @@ kern_return_t gmc_bind_existing(DeviceContext &dev, GMCContext &gmc, uint64_t bu
 
 kern_return_t gmc_hdp_flush(const DeviceContext &) { return kIOReturnSuccess; }
 
-kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAddQueueInput &) {
+kern_return_t mes_add_hw_queue(const DeviceContext &, MESContext &, const MESAddQueueInput &, bool) {
+    return kIOReturnUnsupported;
+}
+
+kern_return_t mes_submit_pkt(const DeviceContext &, MESContext &, MESPipe,
+                             const uint32_t *, uint32_t, uint64_t, bool, bool) {
     return kIOReturnUnsupported;
 }
 
 kern_return_t mes_remove_hw_queue_flags(const DeviceContext &, MESContext &,
-                                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+                                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, bool) {
     return kIOReturnUnsupported;
 }
 } // namespace amdgpu
@@ -171,6 +178,24 @@ static void test_ro_seqno_page_and_bar2_refusal() {
     garnet_seqno_page_publish(&pageB, &snapA);
     check(pageB.update_epoch == 0ull && pageB.gfx_retired == 0ull,
           "mismatched session_id snapshot refused without mutating target page");
+
+    // Shadow state is published strictly on opted-in WS pages and never regresses to older gen.
+    check((pageA.flags & RDNA4N_SEQNO_PAGE_F_SHADOW_STATE) == 0u && pageA.shadow_state == 0ull,
+          "non-WS seqno page keeps shadow_state isolated at zero");
+    GarnetSessionSeqnoSnapshot snapWs{};
+    snapWs.session_id = 22u;
+    snapWs.publish_shadow_state = true;
+    snapWs.shadow_state = garnet_seqno_page_pack_shadow_state(5ull, 3u);
+    garnet_seqno_page_publish(&pageB, &snapWs);
+    check((pageB.flags & RDNA4N_SEQNO_PAGE_F_SHADOW_STATE) != 0u &&
+          (pageB.shadow_state >> 16) == 5ull && (pageB.shadow_state & 0xFFFFu) == 3u,
+          "WS seqno page publishes packed shadow generation and active count");
+    garnet_seqno_page_publish_shadow_state(&pageB, garnet_seqno_page_pack_shadow_state(4ull, 0u));
+    check((pageB.shadow_state >> 16) == 5ull && (pageB.shadow_state & 0xFFFFu) == 3u,
+          "stale lower-generation shadow_state cannot overwrite newer WS snapshot");
+    garnet_seqno_page_publish_shadow_state(&pageB, garnet_seqno_page_pack_shadow_state(6ull, 0u));
+    check((pageB.shadow_state >> 16) == 6ull && (pageB.shadow_state & 0xFFFFu) == 0u,
+          "higher-generation shadow_state advances monotonically");
 }
 
 // ---- 2. Timeline Syncobj, HoL-DoS SW Queue, Mach Coalescing & Drain --------
@@ -192,6 +217,11 @@ struct MachDelivery {
 };
 
 struct TimelineTestHarness {
+    static constexpr uint32_t kNbioSeg2Base = 0x100u;
+    static constexpr uint32_t kHdpInvReg =
+        kNbioSeg2Base + NBIORegs::BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL;
+
+    std::vector<uint32_t> regs;
     DeviceContext dev{};
     GMCContext gmc{};
     TimelineSyncobjManager mgr{};
@@ -209,6 +239,10 @@ struct TimelineTestHarness {
     std::atomic<bool> allowDeliverExit{ false };
 
     void setup() {
+        regs.assign(0x2000u, 0xDEADBEEFu);
+        dev.rmmio = regs.data();
+        dev.rmmioSize = regs.size() * sizeof(uint32_t);
+        dev.ip.setBase(IPBlock::NBIO, 2, kNbioSeg2Base);
         gmc.inited = true;
         gmc.gart_start = 0x10000000ull;
         gmc.gart_size = 64u * kAMDGPUGPUPageSize;
@@ -240,6 +274,9 @@ struct TimelineTestHarness {
             std::lock_guard<std::mutex> lk(h->mu);
             seq = h->nextSeq++;
             h->jobs.push_back(rec);
+        }
+        if (job.num_ibs > 0u && job.ibs[0].ip_type == RDNA4N_HW_IP_COMPUTE) {
+            seq |= RDNA4N_SEQ_RING_COMPUTE;
         }
         if (outSeqno) *outSeqno = seq;
         return kIOReturnSuccess;
@@ -303,22 +340,92 @@ struct TimelineTestHarness {
 };
 
 static void test_timeline_monotonic_export_hol_dos_and_pm4() {
-    // Verify PM4 64-bit WAIT_REG_MEM64 and RELEASE_MEM builders directly.
+    // Verify PM4 64-bit WAIT_REG_MEM64 (opcode 0x93) and RELEASE_MEM builders directly.
     uint32_t waitPkt[GARNET_PM4_WAIT_REG_MEM64_DW]{};
-    check(garnet_pm4_wait_reg_mem64(waitPkt, 0x123456789ABCDEF0ull, 0x0000000200000042ull) == GARNET_PM4_WAIT_REG_MEM64_DW &&
-          waitPkt[0] == ((3u << 30) | (7u << 16) | (kP3_WAIT_REG_MEM64 << 8)) &&
+    check(kP3_WAIT_REG_MEM64 == 0x93u &&
+          garnet_pm4_wait_reg_mem64(waitPkt, 0x123456789ABCDEF0ull, 0x0000000200000042ull) == GARNET_PM4_WAIT_REG_MEM64_DW &&
+          waitPkt[0] == ((3u << 30) | (7u << 16) | (0x93u << 8)) &&
           waitPkt[1] == (5u | (1u << 4)) &&
           waitPkt[2] == 0x9ABCDEF0u && waitPkt[3] == 0x12345678u &&
           waitPkt[4] == 0x00000042u && waitPkt[5] == 0x00000002u &&
           waitPkt[6] == 0xFFFFFFFFu && waitPkt[7] == 0xFFFFFFFFu && waitPkt[8] == 0x0000000Au,
-          "PM4 WAIT_REG_MEM64 encodes 64-bit GEQ memory poll accurately");
+          "PM4 WAIT_REG_MEM64 (0x93) encodes 64-bit GEQ memory poll accurately");
 
     uint32_t relPkt[GARNET_PM4_RELEASE_MEM64_DW]{};
+    const uint32_t expectDw1 = 0x14u | (5u << 8) | (1u << 21) | (1u << 22) | (3u << 25);
     check(garnet_pm4_release_mem64(relPkt, 0x123456789ABCDEF0ull, 0x0000000300000099ull, true) == GARNET_PM4_RELEASE_MEM64_DW &&
           relPkt[0] == ((3u << 30) | (6u << 16) | (0x49u << 8)) &&
+          relPkt[1] == expectDw1 &&
           relPkt[3] == 0x9ABCDEF0u && relPkt[4] == 0x12345678u &&
           relPkt[5] == 0x00000099u && relPkt[6] == 0x00000003u,
-          "PM4 RELEASE_MEM encodes 64-bit EOP WB write + interrupt accurately");
+          "PM4 RELEASE_MEM encodes 64-bit EOP WB write + GL2_WB + interrupt accurately");
+
+    uint32_t acqComp[GARNET_PM4_ACQUIRE_SYNC_COMPUTE_DW]{};
+    uint32_t acqGfx[GARNET_PM4_ACQUIRE_SYNC_GFX_DW]{};
+    check(garnet_pm4_acquire_mem_sync(acqComp, GARNET_PM4_ACQUIRE_SYNC_COMPUTE_DW, true) == GARNET_PM4_ACQUIRE_SYNC_COMPUTE_DW &&
+          acqComp[0] == 0xC0065800u && acqComp[3] == 0x000000FFu &&
+          acqComp[7] == GARNET_PM4_GFX12_GCR_CNTL && acqComp[7] == 0x0001C181u &&
+          (acqComp[7] & ((1u << 9) | (1u << 5) | (1u << 4))) == 0u &&
+          garnet_pm4_acquire_mem_sync(acqGfx, GARNET_PM4_ACQUIRE_SYNC_GFX_DW, false) == GARNET_PM4_ACQUIRE_SYNC_GFX_DW &&
+          acqGfx[0] == 0xC0065800u && acqGfx[3] == 0x00FFFFFFu && acqGfx[7] == 0x0001C181u &&
+          acqGfx[8] == 0xC0004200u && acqGfx[9] == 0u,
+          "PM4 ACQUIRE_MEM encodes GFX12-clean GCR_CNTL 0x0001C181 (no GL1/GLM bits) on MEC and appends PFP_SYNC_ME on KGQ");
+
+    uint32_t csFlush[GARNET_PM4_CS_PARTIAL_FLUSH_DW]{};
+    check(garnet_pm4_cs_partial_flush(nullptr) == 0u &&
+          garnet_pm4_cs_partial_flush(csFlush) == GARNET_PM4_CS_PARTIAL_FLUSH_DW &&
+          csFlush[0] == 0xC0004600u && csFlush[1] == 0x00000407u,
+          "PM4 EVENT_WRITE(CS_PARTIAL_FLUSH) encodes {0xC0004600, 0x00000407}");
+
+    check(garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 42u, 3u, 3u, 0u, 0u) &&
+          !garnet_kcq_can_use_onchip_pipe_sync(9ull, 9ull, 42u, 42u, 3u, 3u, 0u, 0u) &&
+          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 42u, 3u, 3u, 1u, 0u) &&
+          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 42u, 3u, 3u, 0u, 1u) &&
+          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 0u, 0u, 3u, 3u, 0u, 0u) &&
+          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 42u, 0u, 0u, 0u, 0u) &&
+          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 43u, 3u, 3u, 0u, 0u) &&
+          !garnet_kcq_can_use_onchip_pipe_sync(10ull, 9ull, 42u, 42u, 3u, 4u, 0u, 0u),
+          "KCQ on-chip CS_PARTIAL_FLUSH allowed ONLY for consecutive same-session same-VMID nWaits==0 prevNSigs==0 submits");
+
+    uint32_t pipeSync[GARNET_PM4_WAIT_REG_MEM64_DW]{};
+    check(garnet_kcq_emit_pipeline_sync(pipeSync, GARNET_PM4_WAIT_REG_MEM64_DW, 0x00001234567890C8ull,
+                                        9ull, 9ull, 42u, 42u, 3u, 3u, 0u, 0u) == 0u &&
+          garnet_kcq_emit_pipeline_sync(pipeSync, GARNET_PM4_CS_PARTIAL_FLUSH_DW, 0x00001234567890C8ull,
+                                        10ull, 9ull, 42u, 42u, 3u, 3u, 0u, 0u) == GARNET_PM4_CS_PARTIAL_FLUSH_DW &&
+          pipeSync[0] == 0xC0004600u && pipeSync[1] == 0x00000407u &&
+          garnet_kcq_emit_pipeline_sync(pipeSync, GARNET_PM4_WAIT_REG_MEM64_DW - 1u, 0x00001234567890C8ull,
+                                        10ull, 9ull, 42u, 43u, 3u, 3u, 0u, 0u) == 0u &&
+          garnet_kcq_emit_pipeline_sync(pipeSync, GARNET_PM4_WAIT_REG_MEM64_DW, 0x00001234567890C8ull,
+                                        10ull, 9ull, 42u, 42u, 3u, 3u, 0u, 1u) == GARNET_PM4_WAIT_REG_MEM64_DW &&
+          pipeSync[0] == ((3u << 30) | (7u << 16) | (0x93u << 8)) &&
+          pipeSync[1] == ((1u << 4) | 5u) &&
+          pipeSync[2] == 0x567890C8u && pipeSync[3] == 0x00001234u &&
+          pipeSync[4] == 10u && pipeSync[5] == 0u,
+          "KCQ pipeline sync emits on-chip CS_PARTIAL_FLUSH for pipelined bursts and WAIT_REG_MEM64 on signal/session/VMID boundaries");
+
+    // Verify lock-free host-CPU HDP 7.0 invalidation deduplication tracker.
+    {
+        rdna4native::s1c::HdpInvTracker trk{};
+        check(!trk.needs_invalidate(rdna4native::s1c::kHdpRingGfx, 0ull) &&
+              !trk.needs_invalidate(rdna4native::s1c::kHdpRingCount, 5ull) &&
+              !trk.needs_invalidate_any(0ull, 0ull, 0ull, 0ull),
+              "HdpInvTracker ignores zero retired seqnos and out-of-range ring indices");
+        check(trk.needs_invalidate(rdna4native::s1c::kHdpRingKcq, 7ull) &&
+              trk.needs_invalidate_any(0ull, 7ull, 0ull, 0ull),
+              "HdpInvTracker requests invalidation for newly retired KCQ seqno");
+        trk.mark_invalidated(rdna4native::s1c::kHdpRingKcq, 7ull);
+        check(!trk.needs_invalidate(rdna4native::s1c::kHdpRingKcq, 7ull) &&
+              !trk.needs_invalidate(rdna4native::s1c::kHdpRingKcq, 5ull) &&
+              trk.needs_invalidate(rdna4native::s1c::kHdpRingKcq, 8ull),
+              "HdpInvTracker deduplicates covered seqnos and triggers again on newer completions");
+        trk.mark_invalidated_all(3ull, 9ull, 4ull, 2ull);
+        check(!trk.needs_invalidate_any(3ull, 9ull, 4ull, 2ull) &&
+              trk.needs_invalidate_any(3ull, 9ull, 5ull, 2ull),
+              "HdpInvTracker batch mark covers all four rings atomically");
+        trk.reset();
+        check(trk.needs_invalidate(rdna4native::s1c::kHdpRingGfx, 1ull),
+              "HdpInvTracker reset clears all watermarks");
+    }
 
     TimelineTestHarness h;
     h.setup();
@@ -336,9 +443,11 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
           "session A creates timeline with initial value 10");
 
     uint64_t curVal = 0ull, curFlags = 0ull;
+    h.regs[TimelineTestHarness::kHdpInvReg] = 0xDEADBEEFu;
     check(h.mgr.query(kSessA, coutA.handle, &curVal, &curFlags) == kIOReturnSuccess &&
-          curVal == 10ull && curFlags == 0ull,
-          "query returns initial value 10");
+          curVal == 10ull && curFlags == 0ull &&
+          h.regs[TimelineTestHarness::kHdpInvReg] == 0xDEADBEEFu,
+          "unchanged query returns initial value 10 without spurious HDP MMIO");
 
     // Monotonicity: regression refused; equal value is idempotent; higher value advances.
     uint64_t newVal = 0ull;
@@ -349,10 +458,17 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
     check(h.mgr.signalCpu(kSessA, coutA.handle, 20ull, &newVal) == kIOReturnSuccess && newVal == 20ull,
           "CPU signal advance (20 > 10) succeeds");
 
-    // Simulate GPU WB advancement to 35 on slot 0 -> query observes 35 and rejects CPU signal <= 35.
+    // Simulate GPU WB advancement to 35 on slot 0 -> query observes 35, triggers CPU HDP invalidate once,
+    // and rejects subsequent CPU signal <= 35.
     *h.mgr.wbCpuPtrOfSlot(0u) = 35ull;
-    check(h.mgr.query(kSessA, coutA.handle, &curVal, &curFlags) == kIOReturnSuccess && curVal == 35ull,
-          "query synchronizes 64-bit GPU WB slot advancement to 35");
+    h.regs[TimelineTestHarness::kHdpInvReg] = 0xCAFEBABEu;
+    check(h.mgr.query(kSessA, coutA.handle, &curVal, &curFlags) == kIOReturnSuccess &&
+          curVal == 35ull && h.regs[TimelineTestHarness::kHdpInvReg] == 0u,
+          "query synchronizes 64-bit GPU WB slot advancement to 35 and invalidates HDP 0x00FA");
+    h.regs[TimelineTestHarness::kHdpInvReg] = 0x12345678u;
+    check(h.mgr.query(kSessA, coutA.handle, &curVal, &curFlags) == kIOReturnSuccess &&
+          curVal == 35ull && h.regs[TimelineTestHarness::kHdpInvReg] == 0x12345678u,
+          "repeated query on already-observed GPU WB value emits zero HDP MMIO");
     check(h.mgr.signalCpu(kSessA, coutA.handle, 30ull, &newVal) == kIOReturnBadArgument,
           "CPU signal below GPU WB value (30 < 35) refused");
 
@@ -369,6 +485,12 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
     check(h.mgr.importHandle(kSessB, 501u, false, token, &importedH, &importedV) == kIOReturnSuccess &&
           importedH != 0u && importedV == 35ull,
           "same-UID session B imports timeline and sees value 35");
+    constexpr uint64_t kSessWs = 0x8800ull;
+    uint32_t wsImportedH = 0u;
+    uint64_t wsImportedV = 0ull;
+    check(h.mgr.importHandle(kSessWs, 88u, true, token, &wsImportedH, &wsImportedV) == kIOReturnSuccess &&
+          wsImportedH != 0u && wsImportedV == 35ull,
+          "WindowServer bringup session (uid 88, isWsOrAdmin=true) imports cross-UID producer timeline");
 
     // 3. HoL-DoS Prevention: Session A submits waiting on unsignaled future CPU value (100).
     //    MUST NOT emit GPU WAIT_REG_MEM64 onto shared ring; MUST defer in SW queue!
@@ -802,41 +924,139 @@ static void test_timeline_retiring_wb_slot_and_async_non_reentrancy() {
     h.teardown();
 }
 
-// ---- 6. MES 12.1 UMQ Exclusive Per-Session BAR2 Doorbell Pages (Page >= 1) --
+// ---- 6. MES 12.1 UMQ Multi-Queue, Exclusive BAR2 Pages, GART wptr, Idle-DPM --
+struct FakeUmqResetCall {
+    uint32_t queueType;
+    uint32_t doorbellOffset;
+    uint64_t gangContextAddr;
+};
+
 struct FakeUmqRemoveCall {
     uint32_t queueType;
     uint32_t pipeId;
     uint32_t queueId;
     uint32_t doorbellOffset;
+    uint64_t gangContextAddr;
     uint32_t flags;
 };
 
 struct FakeUmqHw {
-    uint32_t addCalls    { 0u };
-    uint32_t removeCalls { 0u };
+    std::mutex mtx;
+    uint32_t addCalls            { 0u };
+    uint32_t resetCalls          { 0u };
+    uint32_t removeCalls         { 0u };
+    uint32_t unguardedMesCalls   { 0u };
+    uint32_t gfxOffDisallowCalls { 0u };
+    uint32_t gfxOffAllowCalls    { 0u };
+    uint32_t gfxOffUnderflows    { 0u };
+    int32_t  gfxOffDisallowDepth { 0 };
     kern_return_t nextAddRc    { kIOReturnSuccess };
+    kern_return_t nextResetRc  { kIOReturnSuccess };
     kern_return_t nextRemoveRc { kIOReturnSuccess };
+    kern_return_t nextGfxOffRc { kIOReturnSuccess };
+    uint32_t failRemoveAfter   { 0xFFFFFFFFu };
+    void (*onAddHook)(void *)  { nullptr };
+    void *onAddHookCtx         { nullptr };
     std::vector<MESAddQueueInput>  adds;
+    std::vector<FakeUmqResetCall>  resets;
     std::vector<FakeUmqRemoveCall> removes;
 
     static kern_return_t addQueue(void *ctx, const MESAddQueueInput &in) {
         auto *self = static_cast<FakeUmqHw *>(ctx);
-        self->addCalls++;
-        self->adds.push_back(in);
-        return self->nextAddRc;
+        void (*hook)(void *) = nullptr;
+        void *hookCtx = nullptr;
+        kern_return_t rc = kIOReturnSuccess;
+        {
+            std::lock_guard<std::mutex> lk(self->mtx);
+            if (self->gfxOffDisallowDepth <= 0) self->unguardedMesCalls++;
+            self->addCalls++;
+            self->adds.push_back(in);
+            hook = self->onAddHook;
+            hookCtx = self->onAddHookCtx;
+            rc = self->nextAddRc;
+        }
+        if (hook) hook(hookCtx);
+        return rc;
+    }
+    static kern_return_t resetQueue(void *ctx, uint32_t queueType, uint32_t doorbellOffset,
+                                    uint64_t gangContextAddr) {
+        auto *self = static_cast<FakeUmqHw *>(ctx);
+        std::lock_guard<std::mutex> lk(self->mtx);
+        if (self->gfxOffDisallowDepth <= 0) self->unguardedMesCalls++;
+        self->resetCalls++;
+        self->resets.push_back(FakeUmqResetCall{ queueType, doorbellOffset, gangContextAddr });
+        return self->nextResetRc;
     }
     static kern_return_t removeQueue(void *ctx, uint32_t queueType, uint32_t pipeId,
                                      uint32_t queueId, uint32_t doorbellOffset,
-                                     uint32_t flags) {
+                                     uint64_t gangContextAddr, uint32_t flags) {
         auto *self = static_cast<FakeUmqHw *>(ctx);
+        std::lock_guard<std::mutex> lk(self->mtx);
+        if (self->gfxOffDisallowDepth <= 0) self->unguardedMesCalls++;
         self->removeCalls++;
-        self->removes.push_back(FakeUmqRemoveCall{ queueType, pipeId, queueId, doorbellOffset, flags });
+        self->removes.push_back(
+            FakeUmqRemoveCall{ queueType, pipeId, queueId, doorbellOffset, gangContextAddr, flags });
+        if (self->failRemoveAfter != 0xFFFFFFFFu) {
+            if (self->failRemoveAfter == 0u) return kIOReturnTimeout;
+            self->failRemoveAfter--;
+        }
         return self->nextRemoveRc;
+    }
+    static kern_return_t gfxOffCtrl(void *ctx, bool allow) {
+        auto *self = static_cast<FakeUmqHw *>(ctx);
+        std::lock_guard<std::mutex> lk(self->mtx);
+        if (!allow && self->nextGfxOffRc != kIOReturnSuccess) {
+            return self->nextGfxOffRc;
+        }
+        if (allow) {
+            self->gfxOffAllowCalls++;
+            self->gfxOffDisallowDepth--;
+            if (self->gfxOffDisallowDepth < 0) self->gfxOffUnderflows++;
+        } else {
+            self->gfxOffDisallowCalls++;
+            self->gfxOffDisallowDepth++;
+        }
+        return kIOReturnSuccess;
+    }
+};
+
+struct FakeUmqGart {
+    static constexpr uint64_t kBaseMc = 0x0000001000000000ull;
+    std::mutex mtx;
+    std::unordered_map<uint64_t, uint64_t> mapped;
+    uint32_t mapCalls   { 0u };
+    uint32_t unmapCalls { 0u };
+    uint32_t failMapAfter { 0xFFFFFFFFu };
+
+    static kern_return_t mapPage(void *ctx, uint64_t gartPageMc, uint64_t physPage) {
+        auto *self = static_cast<FakeUmqGart *>(ctx);
+        std::lock_guard<std::mutex> lk(self->mtx);
+        self->mapCalls++;
+        if (self->failMapAfter != 0xFFFFFFFFu) {
+            if (self->failMapAfter == 0u) return kIOReturnNoSpace;
+            self->failMapAfter--;
+        }
+        if (gartPageMc < kBaseMc || gartPageMc >= kBaseMc + MesUmqManager::kTotalGartBytes ||
+            (gartPageMc & 0xFFFull) != 0ull || (physPage & 0xFFFull) != 0ull || physPage == 0ull) {
+            return kIOReturnBadArgument;
+        }
+        self->mapped[gartPageMc] = physPage;
+        return kIOReturnSuccess;
+    }
+
+    static void unmapPage(void *ctx, uint64_t gartPageMc) {
+        auto *self = static_cast<FakeUmqGart *>(ctx);
+        std::lock_guard<std::mutex> lk(self->mtx);
+        self->unmapCalls++;
+        self->mapped.erase(gartPageMc);
     }
 };
 
 static void test_mes_umq_exclusive_doorbell_pages() {
-    // 1. Pure security guards: BAR2 Page 0 MUST ALWAYS be rejected!
+    // 1. Pure security guards, multi-queue doorbell offsets, and default-ON boot-arg policy.
+    check(garnetboot::on_unless_zero(false, 1u) && garnetboot::on_unless_zero(true, 1u) &&
+          !garnetboot::on_unless_zero(true, 0u),
+          "garnet-mes-umq defaults ON when absent or nonzero, and honors explicit =0 kill-switch");
     check(!garnet_umq_bar2_subrange_safe(0ull, 4096ull, 2ull << 20),
           "UMQ BAR2 Page 0 (0x0000..0x0FFF) strictly forbidden");
     check(!garnet_umq_bar2_subrange_safe(0x0FFCu, 4096ull, 2ull << 20),
@@ -852,7 +1072,41 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     check(garnet_mem_map_classify(RDNA4N_MEM_BAR2_DOORBELL_DENY, RDNA4N_MAX_BOS) == GARNET_MEM_ACTION_REFUSE_BAR2,
           "legacy BAR2 Page 0 deny selector remains fail-closed");
 
-    // 2. Full MesUmqManager lifecycle with mock MES 12.1 ops and real VRAMAllocator.
+    {
+        uint32_t p0 = 0u, in0 = 0u, dw0 = 0u, p1 = 0u, in1 = 0u, dw1 = 0u;
+        uint64_t b0 = 0ull, b1 = 0ull;
+        check(garnet_umq_doorbell_for_queue(0u, 0u, RDNA4N_UMQ_TYPE_GFX, 2ull << 20, &p0, &b0, &in0, &dw0) &&
+              garnet_umq_doorbell_for_queue(0u, 1u, RDNA4N_UMQ_TYPE_COMPUTE, 2ull << 20, &p1, &b1, &in1, &dw1) &&
+              p0 == 1u && p1 == 1u && b0 == 0x1000ull && b1 == 0x1000ull &&
+              in0 == GARNET_UMQ_GFX_DB_PAGE_BASE && in0 >= 0x458u && in0 <= 0x7F8u &&
+              in1 == 64u && in1 <= 0x450u &&
+              dw0 == 0x520u && dw1 == 0x410u &&
+              !garnet_umq_doorbell_for_queue(0u, 2u, RDNA4N_UMQ_TYPE_GFX, 2ull << 20, &p0, &b0, &in0, &dw0) &&
+              !garnet_umq_doorbell_for_queue(0u, 0u, 99u, 2ull << 20, &p0, &b0, &in0, &dw0),
+              "session slot 0 dual queues share BAR2 Page 1 in disjoint GFX (0x480) and Compute (0x040) CP ranges");
+    }
+
+    // Wraparound-safe pure ring-busy checks (zero GC MMIO).
+    {
+        bool moved = false;
+        check(!garnet_umq_ring_busy(0u, 0ull, 65536u, 0ull, &moved) && !moved,
+              "idle UMQ (rptr==wptr==last) reports not busy");
+        check(garnet_umq_ring_busy(0u, 32ull, 65536u, 0ull, &moved) && moved,
+              "in-flight UMQ (rptr=0, wptr=32) reports busy and moved");
+        check(garnet_umq_ring_busy(32u, 32ull, 65536u, 0ull, &moved) && moved,
+              "completed-between-polls UMQ reports busy once on wptr movement");
+        check(!garnet_umq_ring_busy(32u, 32ull, 65536u, 32ull, &moved) && !moved,
+              "settled UMQ (rptr=32, wptr=32, last=32) reports idle");
+        // Wraparound across 64 KiB ring (16384 dwords): rptr wraps to 0 while monotonic wptr == 16384.
+        check(!garnet_umq_ring_busy(0u, 16384ull, 65536u, 16384ull, &moved) && !moved,
+              "wrapped 64-bit wptr matching 32-bit rptr modulo ring dwords reports idle");
+        check(!garnet_umq_ring_busy(16380u, 16384ull, 65536u, 16384ull, &moved) && !moved,
+              "sub-block remainder (< 8 dwords) without wptr motion does not permanently wedge busy");
+        check(garnet_umq_ring_busy(16376u, 16384ull, 65536u, 16384ull, &moved) && !moved,
+              "full unconsumed writeback block (>= 8 dwords) across wrap boundary keeps UMQ busy");
+    }
+
+    // 2. Full MesUmqManager multi-queue lifecycle with mock MES ops, VMID-0 GART hooks, and VRAMAllocator.
     std::vector<uint8_t> fakeBar0(16u << 20, 0u);
     DeviceContext dev{};
     dev.bar0 = fakeBar0.data();
@@ -870,206 +1124,758 @@ static void test_mes_umq_exclusive_doorbell_pages() {
     MesUmqHwOps ops{};
     ops.ctx         = &hw;
     ops.addQueue    = &FakeUmqHw::addQueue;
+    ops.resetQueue  = &FakeUmqHw::resetQueue;
     ops.removeQueue = &FakeUmqHw::removeQueue;
+    ops.gfxOffCtrl  = &FakeUmqHw::gfxOffCtrl;
+
+    FakeUmqGart gart{};
+    MesUmqGartHooks gartHooks{};
+    gartHooks.ctx       = &gart;
+    gartHooks.mapPage   = &FakeUmqGart::mapPage;
+    gartHooks.unmapPage = &FakeUmqGart::unmapPage;
+    gartHooks.baseMc    = FakeUmqGart::kBaseMc;
+
+    // Missing GART hooks must refuse init fail-closed!
+    {
+        MesUmqManager noGartMgr;
+        noGartMgr.setHwOps(ops);
+        check(noGartMgr.init(dev, mes) == kIOReturnNotReady && !noGartMgr.isReady(),
+              "MesUmqManager refuses init fail-closed without VMID-0 GART hooks");
+    }
 
     MesUmqManager mgr;
     mgr.setHwOps(ops);
+    mgr.setGartHooks(gartHooks);
     check(mgr.init(dev, mes) == kIOReturnSuccess && mgr.isReady(),
-          "MesUmqManager initializes cleanly with 2 MiB BAR2");
+          "MesUmqManager initializes cleanly with 2 MiB BAR2 and VMID-0 GART window");
 
     // Session without an active UMQ cannot map BAR2 doorbell page!
     uint64_t dbOff = 0ull, dbLen = 0ull;
     check(mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) != kIOReturnSuccess,
           "session without active UMQ denied BAR2 doorbell mapping");
 
-    // Session 0 (slot 0) creates a GFX UMQ -> gets exclusive Page 1 (0x1000, dword 0x400).
-    rdna4n_umq_create_in in0{};
-    in0.abi              = GARNET_NATIVE_ABI_VERSION;
-    in0.queue_type       = RDNA4N_UMQ_TYPE_GFX;
-    in0.ring_size_bytes  = 65536u;
-    in0.ring_gpu_va      = 0x20000000ull;
-    in0.rptr_gpu_va      = 0x20020000ull;
-    in0.wptr_gpu_va      = 0x20020100ull;
-    in0.eop_gpu_va       = 0x20040000ull;
-    rdna4n_umq_create_out out0{};
-    // Stale ABI version rejected fail-closed.
+    // Simulated pinned GTT sysmem control pages for queues (rptr @ +0, wptr @ +64 or separate offsets).
+    volatile uint32_t rptr0a = 0u, rptr0b = 0u, rptr1a = 0u;
+    volatile uint64_t wptr0a = 0ull, wptr0b = 0ull, wptr1a = 0ull;
+    auto makeCtrl = [](uint64_t physPage, uint32_t rOff, uint32_t wOff,
+                       const volatile uint32_t *rCpu, const volatile uint64_t *wCpu) {
+        UmqControlBacking c{};
+        c.rptrPhysPage = physPage;
+        c.rptrPageOff  = rOff;
+        c.wptrPhysPage = physPage;
+        c.wptrPageOff  = wOff;
+        c.rptrCpu      = rCpu;
+        c.wptrCpu      = wCpu;
+        return c;
+    };
+    const UmqControlBacking ctrl0a = makeCtrl(0x41000000ull, 0u, 64u, &rptr0a, &wptr0a);
+    const UmqControlBacking ctrl0b = makeCtrl(0x41001000ull, 0u, 64u, &rptr0b, &wptr0b);
+    const UmqControlBacking ctrl1a = makeCtrl(0x42000000ull, 0u, 128u, &rptr1a, &wptr1a);
+
+    // Session 0 (slot 0) creates Queue 0 (GFX) -> exclusive BAR2 Page 1, in_page_off=0, dword 0x400.
+    rdna4n_umq_create_in in0a{};
+    in0a.abi              = GARNET_NATIVE_ABI_VERSION;
+    in0a.queue_type       = RDNA4N_UMQ_TYPE_GFX;
+    in0a.ring_size_bytes  = 65536u;
+    in0a.ring_gpu_va      = 0x20000000ull;
+    in0a.rptr_gpu_va      = 0x20020000ull;
+    in0a.wptr_gpu_va      = 0x20020040ull;
+    in0a.eop_gpu_va       = 0x20040000ull;
+    rdna4n_umq_create_out out0a{};
+
+    // Stale ABI version and malformed control backing rejected fail-closed.
     {
-        rdna4n_umq_create_in staleIn = in0;
+        rdna4n_umq_create_in staleIn = in0a;
         staleIn.abi = GARNET_NATIVE_ABI_VERSION - 1u;
-        check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, staleIn, &out0) == kIOReturnUnsupported,
+        check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, staleIn, ctrl0a, &out0a) == kIOReturnUnsupported,
               "UMQ rejects stale ABI version fail-closed");
+
+        UmqControlBacking badCtrl = ctrl0a;
+        badCtrl.wptrPhysPage = 0x41000004ull; // misaligned phys page
+        check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0a, badCtrl, &out0a) == kIOReturnBadArgument,
+              "UMQ rejects misaligned wptr physical page fail-closed");
+
+        badCtrl = ctrl0a;
+        badCtrl.wptrPageOff = 4u; // not 8B-aligned
+        check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0a, badCtrl, &out0a) == kIOReturnBadArgument,
+              "UMQ rejects non-8B-aligned wptr page offset fail-closed");
+
+        badCtrl = ctrl0a;
+        badCtrl.wptrCpu = nullptr;
+        check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0a, badCtrl, &out0a) == kIOReturnBadArgument,
+              "UMQ rejects null CPU control pointer fail-closed");
     }
-    check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0, &out0) == kIOReturnSuccess,
-          "session 0 creates GFX MES UMQ");
-    check(out0.queue_id != 0u &&
-          out0.doorbell_page_index == 1u &&
-          out0.doorbell_bar2_byte_offset == 0x1000ull &&
-          out0.doorbell_dword_offset == 0x400u &&
-          out0.map_handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE,
-          "session 0 receives exclusive BAR2 Page 1 (0x1000, dword 0x400)");
+
+    // GART mapPage failure rolls back slot, procCtx, MQD VRAM, and partial GART mapping cleanly.
+    {
+        gart.failMapAfter = 1u; // wptr page succeeds, rptr page fails -> wptr page must be unmapped!
+        rdna4n_umq_create_out failOut{};
+        check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0a, ctrl0a, &failOut) == kIOReturnNoSpace &&
+              mgr.activeCount() == 0u &&
+              gart.mapped.empty() &&
+              gmc.vram_alloc.bytes_free() == initialFreeVram,
+              "partial VMID-0 GART map failure rolls back GART slot, procCtx, and MQD VRAM cleanly");
+        gart.failMapAfter = 0xFFFFFFFFu;
+    }
+
+    check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0a, ctrl0a, &out0a) == kIOReturnSuccess,
+          "session 0 creates GFX MES UMQ (subslot 0)");
+    check(hw.gfxOffDisallowDepth == 0 && hw.unguardedMesCalls == 0u &&
+          hw.gfxOffDisallowCalls == 1u && hw.gfxOffAllowCalls == 1u && mgr.activeCount() == 1u,
+          "GFX UMQ scopes GFXOFF guard around MES_ADD_QUEUE and releases depth back to 0 while mapped");
+    check(out0a.queue_id != 0u &&
+          out0a.doorbell_page_index == 1u &&
+          out0a.doorbell_bar2_byte_offset == 0x1000ull &&
+          out0a.doorbell_in_page_offset == GARNET_UMQ_GFX_DB_PAGE_BASE &&
+          out0a.doorbell_dword_offset == 0x520u &&
+          out0a.map_handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE,
+          "session 0 GFX queue receives Page 1 inside CP_RB range (0x1000, in_page_off=0x480, dword 0x520)");
+    const uint64_t expectedWptrGart0a = FakeUmqGart::kBaseMc + 0ull + ctrl0a.wptrPageOff;
     check(hw.addCalls == 1u &&
           hw.adds[0].queue_type == kMESQueueType_GFX &&
-          hw.adds[0].doorbell_offset == 0x400u &&
-          hw.adds[0].page_table_base_addr == 0x111100000ull &&
+          hw.adds[0].wptr_addr == expectedWptrGart0a &&
+          hw.adds[0].wptr_addr != in0a.wptr_gpu_va &&
+          hw.adds[0].doorbell_offset == 0x520u &&
+          hw.adds[0].page_table_base_addr == (0x111100000ull | PTEFlags::VALID) &&
           hw.adds[0].flags == 0u &&
           hw.adds[0].process_va_start == 0ull &&
           hw.adds[0].process_va_end == GARNET_UMQ_PROCESS_VA_END_PFN &&
           hw.adds[0].process_quantum == GARNET_UMQ_PROCESS_QUANTUM_US &&
           hw.adds[0].gang_quantum == GARNET_UMQ_GANG_QUANTUM_US &&
-          hw.adds[0].vm_context_cntl == GARNET_UMQ_VM_CONTEXT_CNTL,
-          "MES_ADD_QUEUE invoked with exact Page 1 doorbell offset, root PA, VM range, quantums, and flags=0");
-    // Verify real non-zero GFX12 GFX MQD written into VRAM backing!
+          hw.adds[0].vm_context_cntl == GARNET_UMQ_VM_CONTEXT_CNTL &&
+          gart.mapped.size() == 2u &&
+          gart.mapped[FakeUmqGart::kBaseMc] == ctrl0a.wptrPhysPage &&
+          gart.mapped[FakeUmqGart::kBaseMc + 4096ull] == ctrl0a.rptrPhysPage,
+          "MES_ADD_QUEUE receives VMID-0 GART wptr_addr (never user-VMID VA) and exact Page 1 metadata");
+
+    // Verify real non-zero GFX12 GFX MQD written into VRAM backing with shadow_base forced to 0
+    // and user-VMID rptr/wptr VAs preserved in MQD fields.
     {
         const uint64_t mqdOff = hw.adds[0].mqd_addr - gmc.vram_start;
         uint32_t mqd[1024]{};
         std::memcpy(mqd, fakeBar0.data() + mqdOff, sizeof(mqd));
-        check(mqd[128] == static_cast<uint32_t>(hw.adds[0].mqd_addr & 0xFFFFFFFFull) &&
+        check(mqd[0] == 0u && mqd[1] == 0u &&
+              mqd[128] == static_cast<uint32_t>(hw.adds[0].mqd_addr & 0xFFFFFFFFull) &&
               mqd[130] == 1u &&
-              mqd[136] == static_cast<uint32_t>(in0.ring_gpu_va >> 8) &&
-              mqd[139] == static_cast<uint32_t>(in0.rptr_gpu_va & 0xFFFFFFFCull) &&
-              mqd[141] == static_cast<uint32_t>(in0.wptr_gpu_va & 0xFFFFFFFCull) &&
-              mqd[143] == (0x40000000u | (0x400u << 2)) &&
+              mqd[136] == static_cast<uint32_t>(in0a.ring_gpu_va >> 8) &&
+              mqd[139] == static_cast<uint32_t>(in0a.rptr_gpu_va & 0xFFFFFFFCull) &&
+              mqd[141] == static_cast<uint32_t>(in0a.wptr_gpu_va & 0xFFFFFFFCull) &&
+              mqd[143] == (0x40000000u | (0x520u << 2)) &&
               (mqd[145] & 0x00008000u) != 0u && /* CP_GFX_HQD_CNTL.RB_NON_PRIV = 1 */
+              ((mqd[145] >> 8) & 0x3Fu) == GARNET_UMQ_RPTR_BLOCK_SHIFT &&
               mqd[162] == 0x100u,
-              "GFX UMQ populates unprivileged GFX12 GFX MQD (RB_NON_PRIV=1) ring/rptr/wptr/doorbell/cntl in VRAM");
+              "GFX UMQ populates unprivileged GFX12 GFX MQD (RB_NON_PRIV=1, 8-dw rptr block, shadow_base=0) in VRAM");
+
+        uint32_t directMqd[1024]{};
+        garnet_umq_build_gfx12_gfx_mqd(directMqd, hw.adds[0].mqd_addr, in0a.ring_gpu_va,
+                                       in0a.ring_size_bytes, in0a.rptr_gpu_va, in0a.wptr_gpu_va,
+                                       0x0000123456789000ull, 0x520u);
+        check(directMqd[0] == 0u && directMqd[1] == 0u,
+              "GFX UMQ forces shadow_base_lo=0 and shadow_base_hi=0 even for 64-bit non-zero csa_va");
     }
+
+    // Session 0 (SAME session!) creates Queue 1 (Compute) -> shares BAR2 Page 1 at offset 64 (dword 0x410)
+    // AND shares the EXACT SAME process_context_addr while getting a distinct gang_context_addr & MQD!
+    rdna4n_umq_create_in in0b{};
+    in0b.abi              = GARNET_NATIVE_ABI_VERSION;
+    in0b.queue_type       = RDNA4N_UMQ_TYPE_COMPUTE;
+    in0b.ring_size_bytes  = 65536u;
+    in0b.ring_gpu_va      = 0x21000000ull;
+    in0b.rptr_gpu_va      = 0x21020000ull;
+    in0b.wptr_gpu_va      = 0x21020040ull;
+    in0b.eop_gpu_va       = 0x21040000ull;
+    rdna4n_umq_create_out out0b{};
+    check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0b, ctrl0b, &out0b) == kIOReturnSuccess,
+          "session 0 creates second (Compute) MES UMQ in the same session");
+    check(out0b.queue_id != 0u && out0b.queue_id != out0a.queue_id &&
+          out0b.doorbell_page_index == 1u &&
+          out0b.doorbell_bar2_byte_offset == 0x1000ull &&
+          out0b.doorbell_in_page_offset == 64u &&
+          out0b.doorbell_dword_offset == 0x410u &&
+          out0b.map_handle == RDNA4N_MEM_UMQ_DOORBELL_PAGE,
+          "session 0 second queue shares BAR2 Page 1 at offset 64 (dword 0x410)");
+    const uint64_t expectedWptrGart0b = FakeUmqGart::kBaseMc + (2ull * 4096ull) + ctrl0b.wptrPageOff;
+    check(hw.addCalls == 2u &&
+          hw.adds[1].queue_type == kMESQueueType_COMPUTE &&
+          hw.adds[1].doorbell_offset == 0x410u &&
+          hw.adds[1].wptr_addr == expectedWptrGart0b &&
+          hw.adds[1].process_context_addr == hw.adds[0].process_context_addr &&
+          hw.adds[1].gang_context_addr != hw.adds[0].gang_context_addr &&
+          hw.adds[1].mqd_addr != hw.adds[0].mqd_addr &&
+          gart.mapped.size() == 4u,
+          "dual queues in session 0 share one process_context_addr with distinct gang_ctx, MQD, and GART slots");
     check(mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) == kIOReturnSuccess &&
           dbOff == 0x1000ull && dbLen == 4096ull,
-          "session 0 BAR2 lookup returns strictly [0x1000, +4096)");
+          "session 0 BAR2 lookup returns strictly [0x1000, +4096) for multi-queue session");
 
-    // Session 1 (slot 1) creates a Compute UMQ -> gets exclusive Page 2 (0x2000, dword 0x800), zero overlap!
-    // Compute UMQ without eop_gpu_va MUST be rejected.
+    // 3rd UMQ on Session 0 MUST fail closed with BUSY without leaking VRAM or GART!
     {
-        rdna4n_umq_create_in noEop = in0;
-        noEop.queue_type = RDNA4N_UMQ_TYPE_COMPUTE;
+        const uint64_t freeBefore3rd = gmc.vram_alloc.bytes_free();
+        rdna4n_umq_create_out out0c{};
+        check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0a, ctrl0a, &out0c) == kUmqKrBusy &&
+              mgr.activeCount() == 2u &&
+              gmc.vram_alloc.bytes_free() == freeBefore3rd &&
+              gart.mapped.size() == 4u,
+              "3rd UMQ in same session rejected with BUSY and zero VRAM/GART leak");
+    }
+
+    // Verify zero-MMIO anyQueueBusy() for IdleDpmGovernor across both queues in Session 0!
+    check(!mgr.anyQueueBusy(),
+          "anyQueueBusy returns false when active UMQs are idle (rptr==wptr==0), enabling GFXCLK Low");
+    wptr0b = 32ull; // Compute queue 1 submits 32 dwords while GFX queue 0 stays idle
+    check(mgr.anyQueueBusy(),
+          "anyQueueBusy returns true when any active UMQ has unconsumed dwords (rptr=0, wptr=32)");
+    rptr0b = 32u; // GPU retires all 32 dwords; wptr hasn't changed since last poll
+    check(!mgr.anyQueueBusy(),
+          "anyQueueBusy returns false immediately once rptr catches up to wptr");
+    // Completed-between-polls case: wptr and rptr both advance to 64 before next poll.
+    wptr0a = 64ull;
+    rptr0a = 64u;
+    check(mgr.anyQueueBusy(/*consumeProgress=*/false),
+          "anyQueueBusy(consumeProgress=false) peeks wptr movement without consuming it");
+    check(mgr.anyQueueBusy(/*consumeProgress=*/true),
+          "anyQueueBusy(consumeProgress=true) still sees movement after non-consuming peek");
+    check(!mgr.anyQueueBusy(),
+          "anyQueueBusy returns false on subsequent poll when wptr stops advancing");
+    // Wraparound test on 64 KiB ring (16384 dwords): rptr wraps to 0, wptr monotonic 16384.
+    wptr0a = 16384ull;
+    rptr0a = 0u;
+    check(mgr.anyQueueBusy(),
+          "anyQueueBusy observes wptr advance to wrap boundary");
+    check(!mgr.anyQueueBusy(),
+          "anyQueueBusy returns false after wrap boundary settles (does not stick busy)");
+
+    // Verify anyComputeQueueBusy() tracks COMPUTE UMQs independently of anyQueueBusy() and ignores GFX UMQs.
+    check(mgr.anyComputeQueueBusy(),
+          "anyComputeQueueBusy still sees prior Compute UMQ progress after anyQueueBusy consumed its watermark");
+    check(!mgr.anyComputeQueueBusy(),
+          "anyComputeQueueBusy returns false once Compute UMQ is idle and observed");
+    wptr0a = 16384ull + 64ull; // Unconsumed GFX UMQ dwords + advancing GFX wptr
+    check(!mgr.anyComputeQueueBusy(),
+          "anyComputeQueueBusy ignores busy GFX UMQ (rptr=0, wptr=+64)");
+    check(mgr.anyQueueBusy(),
+          "anyQueueBusy still observes busy GFX UMQ");
+    rptr0a = 64u;
+    check(!mgr.anyQueueBusy(),
+          "GFX UMQ settles after rptr catches up");
+    wptr0b = 64ull;
+    rptr0b = 64u;
+    check(mgr.anyQueueBusy(),
+          "anyQueueBusy observes completed Compute UMQ burst");
+    check(mgr.anyComputeQueueBusy(/*consumeProgress=*/false),
+          "anyComputeQueueBusy(false) peeks Compute UMQ progress independently of anyQueueBusy");
+    check(mgr.anyComputeQueueBusy(/*consumeProgress=*/true),
+          "anyComputeQueueBusy(true) consumes Compute UMQ progress");
+    check(!mgr.anyComputeQueueBusy(),
+          "anyComputeQueueBusy settles to false once Compute UMQ stops advancing");
+
+    // Verify anyQueueBusyForGfxOff() tracks UMQ wptr independently of anyQueueBusy() and anyComputeQueueBusy()
+    // so 250 ms IdleDPM polls never steal wptr movement from the 1000 ms GFXOFF idle check!
+    check(mgr.anyQueueBusyForGfxOff(/*consumeProgress=*/false),
+          "anyQueueBusyForGfxOff(false) still sees prior GFX/Compute UMQ movement after anyQueueBusy consumed its watermark");
+    check(mgr.anyQueueBusyForGfxOff(/*consumeProgress=*/true),
+          "anyQueueBusyForGfxOff(true) observes movement and advances its own watermark");
+    check(!mgr.anyQueueBusyForGfxOff(),
+          "anyQueueBusyForGfxOff settles to false once UMQs stop advancing (allowing GFXOFF entry)");
+    wptr0a = 16384ull + 128ull;
+    rptr0a = 128u;
+    check(mgr.anyQueueBusy(),
+          "IdleDPM anyQueueBusy consumes quick completed GFX UMQ burst");
+    check(!mgr.anyQueueBusy(),
+          "IdleDPM anyQueueBusy settles immediately after consuming burst");
+    check(mgr.anyQueueBusyForGfxOff(/*consumeProgress=*/true),
+          "GFXOFF anyQueueBusyForGfxOff STILL observes quick UMQ burst even after IdleDPM consumed its watermark");
+    check(!mgr.anyQueueBusyForGfxOff(),
+          "GFXOFF anyQueueBusyForGfxOff returns false on next quiet check");
+
+    // Session 1 (slot 1) creates a Compute UMQ -> gets exclusive Page 2 (0x2000, offset 0, dword 0x800),
+    // distinct process_context_addr from Session 0!
+    {
+        rdna4n_umq_create_in noEop = in0b;
         noEop.eop_gpu_va = 0ull;
         rdna4n_umq_create_out tmpOut{};
-        check(mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, noEop, &tmpOut) == kIOReturnBadArgument,
+        check(mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, noEop, ctrl1a, &tmpOut) == kIOReturnBadArgument,
               "Compute UMQ requires non-zero 4 KiB-aligned eop_gpu_va");
     }
-    rdna4n_umq_create_in in1 = in0;
-    in1.queue_type = RDNA4N_UMQ_TYPE_COMPUTE;
+    rdna4n_umq_create_in in1 = in0b;
     rdna4n_umq_create_out out1{};
-    check(mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, in1, &out1) == kIOReturnSuccess,
+    check(mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, in1, ctrl1a, &out1) == kIOReturnSuccess,
           "session 1 creates Compute MES UMQ");
     check(out1.doorbell_page_index == 2u &&
           out1.doorbell_bar2_byte_offset == 0x2000ull &&
+          out1.doorbell_in_page_offset == 0u &&
           out1.doorbell_dword_offset == 0x800u &&
-          out1.doorbell_bar2_byte_offset != out0.doorbell_bar2_byte_offset,
-          "session 1 receives non-overlapping exclusive BAR2 Page 2 (0x2000, dword 0x800)");
-    check(hw.addCalls == 2u &&
-          hw.adds[1].queue_type == kMESQueueType_COMPUTE &&
-          hw.adds[1].doorbell_offset == 0x800u &&
-          hw.adds[1].vm_context_cntl == GARNET_UMQ_VM_CONTEXT_CNTL,
-          "MES_ADD_QUEUE invoked for Compute queue on Page 2 with VM context cntl");
+          out1.doorbell_bar2_byte_offset != out0a.doorbell_bar2_byte_offset,
+          "session 1 receives non-overlapping exclusive BAR2 Page 2 (0x2000, offset 0, dword 0x800)");
+    check(hw.addCalls == 3u &&
+          hw.adds[2].queue_type == kMESQueueType_COMPUTE &&
+          hw.adds[2].doorbell_offset == 0x800u &&
+          hw.adds[2].process_context_addr != hw.adds[0].process_context_addr &&
+          hw.adds[2].wptr_addr == (FakeUmqGart::kBaseMc + (4ull * 4096ull) + ctrl1a.wptrPageOff) &&
+          hw.adds[2].vm_context_cntl == GARNET_UMQ_VM_CONTEXT_CNTL &&
+          gart.mapped.size() == 6u,
+          "session 1 gets isolated process_context_addr, BAR2 Page 2, and VMID-0 GART slot");
     // Verify real GFX12 unprivileged Compute MQD (PRIV_STATE=0, KMD_QUEUE=0, non-zero EOP/ring/doorbell)!
     {
-        const uint64_t mqdOff = hw.adds[1].mqd_addr - gmc.vram_start;
+        const uint64_t mqdOff = hw.adds[2].mqd_addr - gmc.vram_start;
         uint32_t mqd[1024]{};
         std::memcpy(mqd, fakeBar0.data() + mqdOff, sizeof(mqd));
         check(mqd[0] == 0xC0310800u &&
-              mqd[130] == 1u &&
+              mqd[130] == 0u &&
+              mqd[135] == 0x00000111u &&
               mqd[136] == static_cast<uint32_t>(in1.ring_gpu_va >> 8) &&
               mqd[139] == static_cast<uint32_t>(in1.rptr_gpu_va & 0xFFFFFFFCull) &&
               mqd[141] == static_cast<uint32_t>(in1.wptr_gpu_va & 0xFFFFFFF8ull) &&
               mqd[143] == (0x40000000u | (0x800u << 2)) &&
               (mqd[145] & (3u << 30)) == 0u && /* PRIV_STATE=0, KMD_QUEUE=0 */
+              ((mqd[145] >> 8) & 0x3Fu) == GARNET_UMQ_RPTR_BLOCK_SHIFT &&
               mqd[165] == static_cast<uint32_t>(in1.eop_gpu_va >> 8) &&
               mqd[167] != 0u && mqd[184] == (1u << 15),
-              "Compute UMQ populates unprivileged GFX12 Compute MQD with ring/rptr/wptr/eop/doorbell");
+              "Compute UMQ populates unprivileged GFX12 Compute MQD with 8-dw rptr block and ring/rptr/wptr/eop/doorbell");
     }
 
-    // Verify BO/VA pin-overlap guard protects ring/rptr/wptr/eop against VA_UNMAP/VA_CLEAR/VA_REPLACE.
+    // Multi-queue BO/VA pin-array protection: destroying queue 0 leaves queue 1's pins protecting its VAs!
     {
-        GarnetUmqVaPinSet pins{};
-        pins.active = true;
-        pins.queue_id = out0.queue_id;
-        pins.count = 4u;
-        pins.bo_handles[0] = 1u; pins.va_starts[0] = in0.ring_gpu_va; pins.va_sizes[0] = in0.ring_size_bytes;
-        pins.bo_handles[1] = 2u; pins.va_starts[1] = in0.rptr_gpu_va; pins.va_sizes[1] = 8ull;
-        pins.bo_handles[2] = 2u; pins.va_starts[2] = in0.wptr_gpu_va; pins.va_sizes[2] = 8ull;
-        pins.bo_handles[3] = 3u; pins.va_starts[3] = in0.eop_gpu_va;  pins.va_sizes[3] = 4096ull;
-        check(garnet_umq_pins_overlap_range(&pins, in0.ring_gpu_va + 4096ull, 4096ull),
-              "VA unmap overlapping pinned UMQ ring detected");
-        check(garnet_umq_pins_overlap_range(&pins, in0.rptr_gpu_va, 4096ull),
-              "VA unmap overlapping pinned UMQ rptr/wptr detected");
-        check(garnet_umq_pins_overlap_range(&pins, in0.eop_gpu_va, 4096ull),
-              "VA unmap overlapping pinned UMQ EOP detected");
-        check(!garnet_umq_pins_overlap_range(&pins, 0x30000000ull, 65536ull),
-              "disjoint VA unmap permitted while UMQ pins are active");
+        GarnetUmqVaPinSet pinArr[GARNET_UMQ_MAX_QUEUES_PER_SESSION]{};
+        check(!garnet_umq_pin_array_any_active(pinArr, GARNET_UMQ_MAX_QUEUES_PER_SESSION),
+              "empty pin array reports inactive");
+        pinArr[0].active = true;
+        pinArr[0].queue_id = out0a.queue_id;
+        pinArr[0].count = 3u;
+        pinArr[0].bo_handles[0] = 1u; pinArr[0].va_starts[0] = in0a.ring_gpu_va; pinArr[0].va_sizes[0] = in0a.ring_size_bytes;
+        pinArr[0].bo_handles[1] = 2u; pinArr[0].va_starts[1] = in0a.rptr_gpu_va; pinArr[0].va_sizes[1] = 8ull;
+        pinArr[0].bo_handles[2] = 2u; pinArr[0].va_starts[2] = in0a.wptr_gpu_va; pinArr[0].va_sizes[2] = 8ull;
+        pinArr[1].active = true;
+        pinArr[1].queue_id = out0b.queue_id;
+        pinArr[1].count = 4u;
+        pinArr[1].bo_handles[0] = 3u; pinArr[1].va_starts[0] = in0b.ring_gpu_va; pinArr[1].va_sizes[0] = in0b.ring_size_bytes;
+        pinArr[1].bo_handles[1] = 2u; pinArr[1].va_starts[1] = in0b.rptr_gpu_va; pinArr[1].va_sizes[1] = 8ull;
+        pinArr[1].bo_handles[2] = 2u; pinArr[1].va_starts[2] = in0b.wptr_gpu_va; pinArr[1].va_sizes[2] = 8ull;
+        pinArr[1].bo_handles[3] = 4u; pinArr[1].va_starts[3] = in0b.eop_gpu_va;  pinArr[1].va_sizes[3] = 4096ull;
+        check(garnet_umq_pin_array_any_active(pinArr, GARNET_UMQ_MAX_QUEUES_PER_SESSION) &&
+              garnet_umq_pin_array_overlaps_range(pinArr, GARNET_UMQ_MAX_QUEUES_PER_SESSION, in0a.ring_gpu_va + 4096ull, 4096ull) &&
+              garnet_umq_pin_array_overlaps_range(pinArr, GARNET_UMQ_MAX_QUEUES_PER_SESSION, in0b.eop_gpu_va, 4096ull) &&
+              !garnet_umq_pin_array_overlaps_range(pinArr, GARNET_UMQ_MAX_QUEUES_PER_SESSION, 0x30000000ull, 65536ull),
+              "multi-queue pin array protects ring/rptr/wptr/eop across all active queues");
+        pinArr[0] = GarnetUmqVaPinSet{};
+        check(garnet_umq_pin_array_any_active(pinArr, GARNET_UMQ_MAX_QUEUES_PER_SESSION) &&
+              !garnet_umq_pin_array_overlaps_range(pinArr, GARNET_UMQ_MAX_QUEUES_PER_SESSION, in0a.ring_gpu_va, 4096ull) &&
+              garnet_umq_pin_array_overlaps_range(pinArr, GARNET_UMQ_MAX_QUEUES_PER_SESSION, in0b.ring_gpu_va, 4096ull),
+              "releasing queue 0 pin slot preserves queue 1 pin protection");
     }
 
     // Cross-session destroy MUST fail!
-    check(mgr.destroyQueue(dev, gmc, mes, 0x9002ull, out0.queue_id) == kIOReturnNotFound,
+    check(mgr.destroyQueue(dev, gmc, mes, 0x9002ull, out0a.queue_id) == kIOReturnNotFound,
           "session 1 cannot destroy session 0's UMQ");
 
-    // Bad ring size / kernel-half VA rejected fail-closed.
-    rdna4n_umq_create_in badIn = in0;
-    badIn.ring_size_bytes = 12345u;
-    rdna4n_umq_create_out badOut{};
-    check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, badIn, &badOut) == kIOReturnBadArgument,
-          "UMQ rejects non-power-of-two ring size");
-    badIn = in0;
-    badIn.ring_gpu_va = 0xFFFF800000000000ull;
-    check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, badIn, &badOut) == kIOReturnBadArgument,
-          "UMQ rejects non-canonical kernel-half ring VA");
+    // Destroying Queue 0 of Session 0 keeps shared procCtx alive, keeps Page 1 lookup valid,
+    // unmaps ONLY Queue 0's GART pages, and passes exact gang_context_addr to MES_REMOVE_QUEUE!
+    const uint64_t kUnitVram = VRAMBumpAllocator::kMinAlign;
+    const uint64_t expectedGang0a = hw.adds[0].gang_context_addr;
+    const uint64_t freeBeforeDestroy0a = gmc.vram_alloc.bytes_free();
+    check(mgr.destroyQueue(dev, gmc, mes, 0x9001ull, out0a.queue_id) == kIOReturnSuccess &&
+          mgr.activeCount() == 2u &&
+          hw.removes.back().doorbellOffset == 0x520u &&
+          hw.removes.back().gangContextAddr == expectedGang0a &&
+          gart.mapped.size() == 4u &&
+          gart.mapped.count(FakeUmqGart::kBaseMc) == 0u &&
+          (gmc.vram_alloc.bytes_free() - freeBeforeDestroy0a) == kUnitVram &&
+          mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) == kIOReturnSuccess &&
+          dbOff == 0x1000ull,
+          "destroying 1st of 2 session queues frees 1 VRAM chunk (MQD+gang), unmaps its GART pages, and retains shared procCtx + BAR2 page");
 
-    // S3 quiesce & resume: unmaps active queues on quiesce, re-writes MQD & re-adds on resume!
+    // Re-creating Queue 0 (GFX) in Session 0 reuses freed subslot 0 (in_page_off=0x480, dword 0x520) and same procCtx!
+    check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0a, ctrl0a, &out0a) == kIOReturnSuccess &&
+          out0a.doorbell_in_page_offset == GARNET_UMQ_GFX_DB_PAGE_BASE &&
+          out0a.doorbell_dword_offset == 0x520u &&
+          hw.adds.back().process_context_addr == hw.adds[1].process_context_addr &&
+          gart.mapped.size() == 6u,
+          "re-creating UMQ in session 0 reuses freed subslot 0 and existing shared process_context_addr");
+
+    // Bad ring size / kernel-half VA rejected fail-closed.
+    {
+        rdna4n_umq_create_in badIn = in0a;
+        badIn.ring_size_bytes = 12345u;
+        rdna4n_umq_create_out badOut{};
+        check(mgr.createQueue(dev, gmc, mes, 2u, 0x9003ull, 1003u, 0x333300000ull, badIn, ctrl0a, &badOut) == kIOReturnBadArgument,
+              "UMQ rejects non-power-of-two ring size");
+        badIn = in0a;
+        badIn.ring_gpu_va = 0xFFFF800000000000ull;
+        check(mgr.createQueue(dev, gmc, mes, 2u, 0x9003ull, 1003u, 0x333300000ull, badIn, ctrl0a, &badOut) == kIOReturnBadArgument,
+              "UMQ rejects non-canonical kernel-half ring VA");
+    }
+
+    // S3 quiesce & resume across 3 active queues (2 in Session 0 + 1 in Session 1):
+    // unmaps all 3, wipes VRAM + GART map, then s3Resume remaps GART, repopulates MQDs, and re-adds all 3!
     const uint32_t addsBeforeS3 = hw.addCalls;
     const uint32_t remsBeforeS3 = hw.removeCalls;
     mgr.s3Quiesce(dev, mes);
-    check(hw.removeCalls == remsBeforeS3 + 2u &&
+    check(hw.removeCalls == remsBeforeS3 + 3u &&
+          hw.gfxOffDisallowDepth == 0 && hw.unguardedMesCalls == 0u &&
+          !mgr.anyQueueBusy() && !mgr.anyQueueBusyForGfxOff() &&
           mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) != kIOReturnSuccess,
-          "s3Quiesce unmaps active UMQs and blocks BAR2 lookup while suspended");
-    // Simulate VRAM wipe across S3 to prove s3Resume repopulates GFX12 MQD before MES_ADD_QUEUE.
+          "s3Quiesce guards MES_REMOVE_QUEUE, unmaps all 3 active UMQs, leaves GFXOFF depth=0, and blocks BAR2 lookup");
     std::memset(fakeBar0.data(), 0, fakeBar0.size());
+    gart.mapped.clear(); // Simulate GART wipe across S3
     mgr.s3Resume(dev, gmc, mes);
-    check(hw.addCalls == addsBeforeS3 + 2u &&
+    check(hw.addCalls == addsBeforeS3 + 3u &&
+          hw.gfxOffDisallowDepth == 0 && hw.unguardedMesCalls == 0u &&
+          gart.mapped.size() == 6u &&
           mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) == kIOReturnSuccess &&
           mgr.lookupSessionDoorbellPage(0x9002ull, &dbOff, &dbLen) == kIOReturnSuccess,
-          "s3Resume re-adds active UMQs and restores BAR2 lookup cleanly");
+          "s3Resume remaps VMID-0 GART pages, guards MES_ADD_QUEUE, leaves GFXOFF depth=0 while mapped, and restores BAR2 lookup");
     {
-        const uint64_t mqdOff = hw.adds[0].mqd_addr - gmc.vram_start;
+        const uint64_t mqdOff = hw.adds[addsBeforeS3].mqd_addr - gmc.vram_start;
         uint32_t mqdActive = 0u;
         std::memcpy(&mqdActive, fakeBar0.data() + mqdOff + 130u * 4u, sizeof(mqdActive));
         check(mqdActive == 1u, "s3Resume repopulates wiped MQD VRAM before re-submitting MES_ADD_QUEUE");
     }
 
-    // S3 resume failure releases slot cleanly so session is never permanently wedged!
+    // S3 resume failure releases ALL slots, GART mappings, MQD+gang, and shared procCtx back to initialFreeVram!
     mgr.s3Quiesce(dev, mes);
     hw.nextAddRc = kIOReturnTimeout;
     mgr.s3Resume(dev, gmc, mes);
     hw.nextAddRc = kIOReturnSuccess;
-    check(mgr.activeCount() == 0u && gmc.vram_alloc.bytes_free() == initialFreeVram,
-          "failed s3Resume releases stale UMQ slots and frees VRAM instead of wedging sessions");
+    check(mgr.activeCount() == 0u && hw.gfxOffDisallowDepth == 0 &&
+          gart.mapped.empty() &&
+          gmc.vram_alloc.bytes_free() == initialFreeVram,
+          "failed s3Resume releases stale UMQ slots, GART mappings, GFXOFF holds, and all VRAM (including shared procCtx)");
 
-    // Re-create session 0 (clean close) and session 1 (failed MES_REMOVE_QUEUE -> mustLeak = true!).
-    check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0, &out0) == kIOReturnSuccess &&
-          mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, in1, &out1) == kIOReturnSuccess,
-          "sessions recover cleanly after failed S3 resume and create fresh UMQs");
+    // Failed GFXOFF disallow refuses UMQ creation fail-closed without calling MES_ADD_QUEUE or leaking GART/VRAM.
+    {
+        const uint32_t addsBeforeFail = hw.addCalls;
+        hw.nextGfxOffRc = kIOReturnNotReady;
+        rdna4n_umq_create_out gfxFailOut{};
+        check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0a, ctrl0a, &gfxFailOut) == kIOReturnNotReady &&
+              hw.addCalls == addsBeforeFail &&
+              hw.gfxOffDisallowDepth == 0 &&
+              mgr.activeCount() == 0u &&
+              gart.mapped.empty() &&
+              gmc.vram_alloc.bytes_free() == initialFreeVram,
+              "UMQ creation fails closed if GFXOFF cannot be disallowed");
+        hw.nextGfxOffRc = kIOReturnSuccess;
+    }
 
+    // Re-create 2 queues in Session 0 (clean close) and 2 queues in Session 1 (partial MES_REMOVE_QUEUE failure!).
+    rdna4n_umq_create_out out1b{};
+    check(mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0a, ctrl0a, &out0a) == kIOReturnSuccess &&
+          mgr.createQueue(dev, gmc, mes, 0u, 0x9001ull, 1001u, 0x111100000ull, in0b, ctrl0b, &out0b) == kIOReturnSuccess &&
+          mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, in0a, ctrl1a, &out1) == kIOReturnSuccess &&
+          mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, in1, ctrl1a, &out1b) == kIOReturnSuccess &&
+          hw.gfxOffDisallowDepth == 0 && hw.unguardedMesCalls == 0u &&
+          mgr.activeCount() == 4u && gart.mapped.size() == 8u,
+          "two dual-queue sessions create cleanly with GFXOFF depth=0 and zero unguarded MES calls");
+
+    // Clean releaseSession on dual-queue Session 0 removes BOTH queues, frees both MQD+gang AND shared procCtx (3 VRAM chunks total)!
+    const uint64_t freeBeforeClose0 = gmc.vram_alloc.bytes_free();
     const uint32_t remsBeforeClose0 = hw.removeCalls;
     check(mgr.releaseSession(dev, gmc, mes, 0x9001ull) == true,
-          "clean releaseSession returns true (no mustLeak)");
-    check(hw.removeCalls == remsBeforeClose0 + 1u &&
-          hw.removes.back().doorbellOffset == 0x400u &&
-          hw.removes.back().flags == 0u,
-          "releaseSession invokes MES_REMOVE_QUEUE (flags=0)");
-    check(mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) != kIOReturnSuccess,
-          "session 0 BAR2 mapping revoked after releaseSession");
-    check(mgr.lookupSessionDoorbellPage(0x9002ull, &dbOff, &dbLen) == kIOReturnSuccess &&
+          "clean multi-queue releaseSession returns true (no mustLeak)");
+    check(hw.gfxOffDisallowDepth == 0 && hw.unguardedMesCalls == 0u && mgr.activeCount() == 2u &&
+          hw.removeCalls == remsBeforeClose0 + 2u &&
+          gart.mapped.size() == 4u &&
+          (gmc.vram_alloc.bytes_free() - freeBeforeClose0) == (3ull * kUnitVram),
+          "clean multi-queue releaseSession removes both queues under scoped GFXOFF guard, unmaps 4 GART pages, and frees 2xMQD+gang + shared procCtx");
+    check(mgr.lookupSessionDoorbellPage(0x9001ull, &dbOff, &dbLen) != kIOReturnSuccess &&
+          mgr.lookupSessionDoorbellPage(0x9002ull, &dbOff, &dbLen) == kIOReturnSuccess &&
           dbOff == 0x2000ull,
-          "session 1 remains completely unaffected by session 0 teardown");
+          "session 0 BAR2 mapping revoked while session 1 remains completely unaffected");
 
-    // Failed MES_REMOVE_QUEUE on session 1 MUST return false (propagating mustLeak) and retain MQD VRAM!
-    const uint64_t freeBeforeLeak = gmc.vram_alloc.bytes_free();
-    hw.nextRemoveRc = kIOReturnTimeout;
+    // Partial-failure releaseSession on dual-queue Session 1: 1st remove succeeds, 2nd fails ->
+    // returns false (mustLeak=true), frees 1st queue's MQD+gang, and RETAINS 2nd queue's MQD+gang + shared procCtx + 2 GART pages!
+    const uint64_t freeBeforePartialLeak = gmc.vram_alloc.bytes_free();
+    hw.failRemoveAfter = 1u;
     check(mgr.releaseSession(dev, gmc, mes, 0x9002ull) == false &&
-          gmc.vram_alloc.bytes_free() == freeBeforeLeak,
-          "failed MES_REMOVE_QUEUE returns false (mustLeak=true) and retains MQD VRAM backing");
-    hw.nextRemoveRc = kIOReturnSuccess;
+          mgr.activeCount() == 0u &&
+          hw.gfxOffDisallowDepth == 0 &&
+          (gmc.vram_alloc.bytes_free() - freeBeforePartialLeak) == kUnitVram &&
+          gart.mapped.size() == 2u,
+          "partial MES_REMOVE_QUEUE failure returns false (mustLeak=true) and retains failed queue MQD, GART, and shared procCtx");
+    hw.failRemoveAfter = 0xFFFFFFFFu;
+
+    // Failed explicit destroyQueue() MUST poison session so subsequent releaseSession() STILL returns false (mustLeak=true),
+    // AND permanently tombstone leaked slots/BAR2 pages (slots 1 and 2) while keeping unaffected slots usable!
+    {
+        rdna4n_umq_create_out leakOut{};
+        check(mgr.createQueue(dev, gmc, mes, 2u, 0x9003ull, 1003u, 0x333300000ull, in0a, ctrl0a, &leakOut) == kIOReturnSuccess &&
+              mgr.hasQueue(0x9003ull, leakOut.queue_id) &&
+              !mgr.sessionHasLeakedQueue(0x9003ull),
+              "session 2 creates UMQ and hasQueue=true / sessionHasLeakedQueue=false");
+        const uint64_t freeBeforeFailDestroy = gmc.vram_alloc.bytes_free();
+        hw.nextRemoveRc = kIOReturnTimeout;
+        check(mgr.destroyQueue(dev, gmc, mes, 0x9003ull, leakOut.queue_id) == kIOReturnTimeout &&
+              !mgr.hasQueue(0x9003ull, leakOut.queue_id) &&
+              mgr.sessionHasLeakedQueue(0x9003ull) &&
+              gmc.vram_alloc.bytes_free() == freeBeforeFailDestroy,
+              "failed destroyQueue retains MQD+gang and procCtx VRAM and marks sessionHasLeakedQueue=true");
+        hw.nextRemoveRc = kIOReturnSuccess;
+        check(mgr.releaseSession(dev, gmc, mes, 0x9003ull) == false &&
+              !mgr.sessionHasLeakedQueue(0x9003ull),
+              "releaseSession after failed destroyQueue still returns false so n1c_close sets mustLeak=true");
+        check(mgr.releaseSession(dev, gmc, mes, 0x9003ull) == true,
+              "leaked session token clears cleanly after releaseSession consumes it");
+
+        // Permanently tombstoned slots (slot 1 from partial releaseSession leak; slot 2 from failed destroyQueue)
+        // MUST refuse reuse by BOTH the old session and any brand-new session reusing those slots!
+        const size_t gartBeforeTombstoneRetry = gart.mapped.size();
+        rdna4n_umq_create_out tombOut{};
+        check(mgr.createQueue(dev, gmc, mes, 1u, 0x9002ull, 1002u, 0x222200000ull, in0a, ctrl1a, &tombOut) == kUmqKrAborted &&
+              mgr.createQueue(dev, gmc, mes, 1u, 0x9099ull, 1099u, 0x999900000ull, in0a, ctrl1a, &tombOut) == kUmqKrAborted &&
+              mgr.createQueue(dev, gmc, mes, 2u, 0x9098ull, 1098u, 0x888800000ull, in0a, ctrl0a, &tombOut) == kUmqKrAborted &&
+              gart.mapped.size() == gartBeforeTombstoneRetry,
+              "tombstoned slots 1 and 2 permanently refuse reuse (preserving leaked GART PTEs and BAR2 pages)");
+    }
+
+    // Per-session 16-bit PASID helper + PASID lookup + async fault-isolation preserveLeakRecord semantics.
+    {
+        const uint16_t pZeroGen = garnet_umq_session_pasid(0u, 0u);
+        const uint16_t pBigIdA  = garnet_umq_session_pasid(5u, 70001u);
+        const uint16_t pBigIdB  = garnet_umq_session_pasid(6u, 70001u);
+        check(pZeroGen != 0u && pBigIdA != 0u && pBigIdB != 0u && pBigIdA != pBigIdB &&
+              (pBigIdA & 0x3Fu) == 5u && (pBigIdB & 0x3Fu) == 6u,
+              "garnet_umq_session_pasid produces unique non-zero 16-bit PASIDs even for session_id > 65535");
+
+        // Clean async fault eviction on slot 5: evictedPasid_ absorbs stale IH burst packets and clears on slot reuse.
+        rdna4n_umq_create_out cleanOut{};
+        const uint16_t pasid5 = garnet_umq_session_pasid(5u, 55u);
+        check(mgr.createQueue(dev, gmc, mes, 5u, 0x9005ull, pasid5, 0x555500000ull, in0a, ctrl0a, &cleanOut) == kIOReturnSuccess &&
+              hw.adds.back().process_id == pasid5,
+              "UMQ records 16-bit session PASID on MES_ADD_QUEUE");
+
+        uint32_t foundSlot = 0xFFFFFFFFu;
+        uint64_t foundTok  = 0ull;
+        bool evicted = true;
+        check(mgr.findSessionByPasid(pasid5, &foundSlot, &foundTok, &evicted) &&
+              foundSlot == 5u && foundTok == 0x9005ull && !evicted &&
+              !mgr.findSessionByPasid(0u, &foundSlot, &foundTok, &evicted),
+              "findSessionByPasid resolves active UMQ owner and rejects PASID 0");
+
+        check(mes_remove_umq_after_reset_flags(true, kMES_RemoveAfterResetMinVersion) == kRemoveQueueFlag_remove_after_reset &&
+              mes_remove_umq_after_reset_flags(true, kMES_RemoveAfterResetMinVersion - 1u) == 0u &&
+              mes_remove_umq_after_reset_flags(false, kMES_RemoveAfterResetMinVersion) == 0u,
+              "mes_remove_umq_after_reset_flags gates remove_after_reset on firmware version without unmap_legacy_queue");
+
+        // Clean async fault eviction with resetBeforeRemove=true: calls MES_RESET_QUEUE first,
+        // then MES_REMOVE_QUEUE with kRemoveQueueFlag_remove_after_reset on supported firmware.
+        mes.sched_version = kMES_RemoveAfterResetMinVersion;
+        const uint32_t resetsBefore = hw.resetCalls;
+        check(mgr.releaseSession(dev, gmc, mes, 0x9005ull, /*forceLeak=*/false,
+                                 /*preserveLeakRecord=*/true, /*resetBeforeRemove=*/true) == true &&
+              !mgr.sessionHasLeakedQueue(0x9005ull) &&
+              hw.resetCalls == resetsBefore + 1u &&
+              !hw.removes.empty() && hw.removes.back().flags == kRemoveQueueFlag_remove_after_reset,
+              "clean async fault eviction resets UMQ before remove_after_reset and leaves no leak record");
+        mes.sched_version = 0u;
+        check(mgr.findSessionByPasid(pasid5, &foundSlot, &foundTok, &evicted) &&
+              foundSlot == 5u && evicted,
+              "findSessionByPasid identifies stale IH burst packets for already-evicted PASID");
+
+        // Reusing slot 5 with a new dual-queue session clears evictedPasid_ for old pasid5.
+        // Destroying 1st of 2 queues keeps pasid5New active; destroying last queue arms evictedPasid_.
+        rdna4n_umq_create_out cleanOutB{};
+        const uint16_t pasid5New = garnet_umq_session_pasid(5u, 56u);
+        check(mgr.createQueue(dev, gmc, mes, 5u, 0x9056ull, pasid5New, 0x555600000ull, in0a, ctrl0a, &cleanOut) == kIOReturnSuccess &&
+              mgr.createQueue(dev, gmc, mes, 5u, 0x9056ull, pasid5New, 0x555600000ull, in0b, ctrl0b, &cleanOutB) == kIOReturnSuccess &&
+              !mgr.findSessionByPasid(pasid5, &foundSlot, &foundTok, &evicted) &&
+              mgr.findSessionByPasid(pasid5New, &foundSlot, &foundTok, &evicted) &&
+              foundSlot == 5u && foundTok == 0x9056ull && !evicted,
+              "new dual-queue session on slot 5 clears prior evictedPasid_ and binds new PASID");
+        check(mgr.destroyQueue(dev, gmc, mes, 0x9056ull, cleanOut.queue_id) == kIOReturnSuccess &&
+              mgr.findSessionByPasid(pasid5New, &foundSlot, &foundTok, &evicted) &&
+              foundSlot == 5u && foundTok == 0x9056ull && !evicted,
+              "destroying 1st of 2 queues keeps PASID active (not marked evicted)");
+        check(mgr.destroyQueue(dev, gmc, mes, 0x9056ull, cleanOutB.queue_id) == kIOReturnSuccess &&
+              mgr.findSessionByPasid(pasid5New, &foundSlot, &foundTok, &evicted) &&
+              foundSlot == 5u && evicted,
+              "destroying last queue of session arms evictedPasid_ to absorb draining IH faults");
+
+        // Normal n1c_close releaseSession (preserveLeakRecord=false) ALSO arms evictedPasid_ on clean removal.
+        const uint16_t pasid5Close = garnet_umq_session_pasid(5u, 57u);
+        check(mgr.createQueue(dev, gmc, mes, 5u, 0x9057ull, pasid5Close, 0x555700000ull, in0a, ctrl0a, &cleanOut) == kIOReturnSuccess &&
+              mgr.releaseSession(dev, gmc, mes, 0x9057ull) == true &&
+              mgr.findSessionByPasid(pasid5Close, &foundSlot, &foundTok, &evicted) &&
+              foundSlot == 5u && evicted,
+              "clean n1c_close releaseSession arms evictedPasid_ to absorb draining IH faults");
+
+        // Failed async fault eviction on slot 6: preserveLeakRecord=true retains leakedSessionToken_ for n1c_close()
+        // and MUST NOT arm evictedPasid_ because MES_REMOVE_QUEUE failed (queue still mapped in hardware).
+        rdna4n_umq_create_out leakIsoOut{};
+        const uint16_t pasid6 = garnet_umq_session_pasid(6u, 66u);
+        check(mgr.createQueue(dev, gmc, mes, 6u, 0x9006ull, pasid6, 0x666600000ull, in0a, ctrl0a, &leakIsoOut) == kIOReturnSuccess,
+              "slot 6 UMQ creates cleanly for failed eviction test");
+        hw.nextRemoveRc = kIOReturnTimeout;
+        check(mgr.releaseSession(dev, gmc, mes, 0x9006ull, /*forceLeak=*/false, /*preserveLeakRecord=*/true) == false &&
+              mgr.sessionHasLeakedQueue(0x9006ull),
+              "failed async fault eviction with preserveLeakRecord=true retains leak record for n1c_close");
+        hw.nextRemoveRc = kIOReturnSuccess;
+        check(!mgr.findSessionByPasid(pasid6, &foundSlot, &foundTok, &evicted),
+              "failed MES_REMOVE_QUEUE does NOT arm evictedPasid_ (fail-closed on un-removed queue)");
+        check(mgr.releaseSession(dev, gmc, mes, 0x9006ull) == false &&
+              !mgr.sessionHasLeakedQueue(0x9006ull),
+              "subsequent n1c_close releaseSession still observes mustLeak=true and clears leak record");
+
+        // Failed MES_RESET_QUEUE during resetBeforeRemove=true on slot 7 MUST fail closed:
+        // skip MES_REMOVE_QUEUE, retain leak record for n1c_close, and NOT arm evictedPasid_.
+        rdna4n_umq_create_out resetFailOut{};
+        const uint16_t pasid7 = garnet_umq_session_pasid(7u, 77u);
+        check(mgr.createQueue(dev, gmc, mes, 7u, 0x9007ull, pasid7, 0x777700000ull, in0a, ctrl0a, &resetFailOut) == kIOReturnSuccess,
+              "slot 7 UMQ creates cleanly for reset-timeout eviction test");
+        const uint32_t remBeforeResetFail = hw.removeCalls;
+        hw.nextResetRc = kIOReturnTimeout;
+        check(mgr.releaseSession(dev, gmc, mes, 0x9007ull, /*forceLeak=*/false,
+                                 /*preserveLeakRecord=*/true, /*resetBeforeRemove=*/true) == false &&
+              hw.removeCalls == remBeforeResetFail &&
+              mgr.sessionHasLeakedQueue(0x9007ull) &&
+              !mgr.findSessionByPasid(pasid7, &foundSlot, &foundTok, &evicted),
+              "failed MES_RESET_QUEUE skips remove, preserves leak record, and does not arm evictedPasid_");
+        hw.nextResetRc = kIOReturnSuccess;
+
+        // Drain-timeout fallback on normal releaseSession (resetBeforeRemove=false):
+        // stuck ring (rptr=0, wptr=64) triggers MES_RESET_QUEUE + MES_REMOVE_QUEUE(remove_after_reset)
+        // and recovers cleanly without leaking the slot.
+        uint32_t stuckRptr = 0u;
+        uint64_t stuckWptr = 64ull;
+        UmqControlBacking stuckCtrl = ctrl0a;
+        stuckCtrl.rptrCpu = &stuckRptr;
+        stuckCtrl.wptrCpu = &stuckWptr;
+        rdna4n_umq_create_out stuckOut{};
+        const uint16_t pasid8 = garnet_umq_session_pasid(8u, 88u);
+        mes.sched_version = kMES_RemoveAfterResetMinVersion;
+        const uint32_t resetsBeforeStuck = hw.resetCalls;
+        check(mgr.createQueue(dev, gmc, mes, 8u, 0x9008ull, pasid8, 0x888800000ull, in0a, stuckCtrl, &stuckOut) == kIOReturnSuccess &&
+              mgr.releaseSession(dev, gmc, mes, 0x9008ull, /*forceLeak=*/false,
+                                 /*preserveLeakRecord=*/false, /*resetBeforeRemove=*/false) == true &&
+              hw.resetCalls == resetsBeforeStuck + 1u &&
+              !hw.removes.empty() && hw.removes.back().flags == kRemoveQueueFlag_remove_after_reset &&
+              !mgr.sessionHasLeakedQueue(0x9008ull),
+              "undrained UMQ falls back to MES_RESET_QUEUE + remove_after_reset and recovers cleanly");
+        mes.sched_version = 0u;
+        check(mgr.releaseSession(dev, gmc, mes, 0x9007ull) == false &&
+              !mgr.sessionHasLeakedQueue(0x9007ull),
+              "n1c_close releaseSession after failed MES_RESET_QUEUE observes mustLeak=true and clears leak record");
+    }
+
+    // Unaffected slot 3 & slot 4 remain usable AND survive concurrent s3Resume vs createQueue & releaseSession!
+    {
+        rdna4n_umq_create_out out3{};
+        check(mgr.createQueue(dev, gmc, mes, 3u, 0x9004ull, 1004u, 0x444400000ull, in0a, ctrl0a, &out3) == kIOReturnSuccess &&
+              out3.doorbell_page_index == 4u &&
+              mgr.hasQueue(0x9004ull, out3.queue_id),
+              "unaffected slot 3 remains fully usable after tombstoning slots 1 and 2");
+
+        // Pause s3Resume inside callAddQueue while concurrent threads invoke createQueue(slot 4)
+        // and releaseSession(slot 3): opLock_ must serialize both without corrupting s3Resume,
+        // and table_.s3_quiesced must stay true throughout the resume loop!
+        mgr.s3Quiesce(dev, mes);
+        struct ResumeBarrier {
+            std::mutex mtx;
+            std::condition_variable cv;
+            bool inAdd { false };
+            bool go    { false };
+            bool readyDuringAdd { true };
+            bool dbLookupOkDuringAdd { true };
+            MesUmqManager *mgr { nullptr };
+        } barrier;
+        barrier.mgr = &mgr;
+
+        hw.onAddHookCtx = &barrier;
+        hw.onAddHook = [](void *ctx) {
+            auto *b = static_cast<ResumeBarrier *>(ctx);
+            uint64_t off = 0ull, len = 0ull;
+            b->readyDuringAdd = b->mgr->isReady();
+            b->dbLookupOkDuringAdd =
+                (b->mgr->lookupSessionDoorbellPage(0x9004ull, &off, &len) == kIOReturnSuccess);
+            {
+                std::lock_guard<std::mutex> lk(b->mtx);
+                b->inAdd = true;
+            }
+            b->cv.notify_all();
+            std::unique_lock<std::mutex> lk(b->mtx);
+            b->cv.wait(lk, [&]() { return b->go; });
+        };
+
+        std::thread resumeThr([&]() { mgr.s3Resume(dev, gmc, mes); });
+        {
+            std::unique_lock<std::mutex> lk(barrier.mtx);
+            barrier.cv.wait(lk, [&]() { return barrier.inAdd; });
+        }
+
+        // Launch concurrent createQueue (slot 4) and releaseSession (slot 3) while s3Resume is blocked mid-loop!
+        std::atomic<bool> createFinishedDuringResume { false };
+        std::atomic<bool> releaseFinishedDuringResume { false };
+        kern_return_t createRc = kIOReturnError;
+        rdna4n_umq_create_out out4{};
+        bool rel3Clean = false;
+
+        std::thread createThr([&]() {
+            createRc = mgr.createQueue(dev, gmc, mes, 4u, 0x9005ull, 1005u, 0x555500000ull, in0b, ctrl0b, &out4);
+            std::lock_guard<std::mutex> lk(barrier.mtx);
+            if (!barrier.go) createFinishedDuringResume.store(true);
+        });
+        std::thread releaseThr([&]() {
+            rel3Clean = mgr.releaseSession(dev, gmc, mes, 0x9004ull);
+            std::lock_guard<std::mutex> lk(barrier.mtx);
+            if (!barrier.go) releaseFinishedDuringResume.store(true);
+        });
+
+        // Give the concurrent threads a brief moment to contend on opLock_, then clear hook & release resume.
+        for (int spin = 0; spin < 200; ++spin) std::this_thread::yield();
+        {
+            std::lock_guard<std::mutex> lk(hw.mtx);
+            hw.onAddHook = nullptr;
+            hw.onAddHookCtx = nullptr;
+        }
+        {
+            std::lock_guard<std::mutex> lk(barrier.mtx);
+            barrier.go = true;
+        }
+        barrier.cv.notify_all();
+
+        resumeThr.join();
+        createThr.join();
+        releaseThr.join();
+
+        check(!barrier.readyDuringAdd && !barrier.dbLookupOkDuringAdd,
+              "s3Resume keeps s3_quiesced=true throughout resume loop (isReady and BAR2 lookup stay blocked)");
+        check(!createFinishedDuringResume.load() && !releaseFinishedDuringResume.load(),
+              "concurrent createQueue and releaseSession wait cleanly until s3Resume completes");
+        check(createRc == kIOReturnSuccess && mgr.hasQueue(0x9005ull, out4.queue_id) &&
+              rel3Clean && !mgr.hasQueue(0x9004ull, out3.queue_id),
+              "post-s3Resume createQueue(slot 4) succeeds and releaseSession(slot 3) cleanly unmaps resumed queue");
+        check(mgr.destroyQueue(dev, gmc, mes, 0x9005ull, out4.queue_id) == kIOReturnSuccess &&
+              !mgr.hasQueue(0x9005ull, out4.queue_id) &&
+              mgr.activeCount() == 0u,
+              "slot 4 queue destroys cleanly leaving activeCount=0");
+
+        // Failed GFXOFF wake during destroyQueue MUST fail closed without sending an unguarded
+        // MES_REMOVE_QUEUE/MES_RESET_QUEUE, retain DMA & tombstone slot 9, and avoid underflow.
+        rdna4n_umq_create_out gfxDestroyFailOut{};
+        check(mgr.createQueue(dev, gmc, mes, 9u, 0x9009ull, 1009u, 0x999900000ull, in0a, ctrl0a, &gfxDestroyFailOut) == kIOReturnSuccess,
+              "slot 9 UMQ creates cleanly for destroyQueue GFXOFF fail-closed test");
+        const uint32_t remsBeforeGfxFail = hw.removeCalls;
+        const uint32_t resetsBeforeGfxFail = hw.resetCalls;
+        hw.nextGfxOffRc = kIOReturnNotReady;
+        check(mgr.destroyQueue(dev, gmc, mes, 0x9009ull, gfxDestroyFailOut.queue_id) == kIOReturnNotReady &&
+              hw.removeCalls == remsBeforeGfxFail &&
+              hw.resetCalls == resetsBeforeGfxFail &&
+              mgr.sessionHasLeakedQueue(0x9009ull) &&
+              hw.gfxOffDisallowDepth == 0 &&
+              hw.unguardedMesCalls == 0u &&
+              hw.gfxOffUnderflows == 0u,
+              "destroyQueue fails closed if GFXOFF wake fails (zero unguarded MES RPCs, DMA retained/tombstoned)");
+        hw.nextGfxOffRc = kIOReturnSuccess;
+        check(mgr.releaseSession(dev, gmc, mes, 0x9009ull) == false &&
+              !mgr.sessionHasLeakedQueue(0x9009ull),
+              "releaseSession observes mustLeak=true after GFXOFF-blocked destroyQueue");
+    }
 
     mgr.shutdown(dev, gmc, mes);
+    check(hw.unguardedMesCalls == 0u &&
+          hw.gfxOffUnderflows == 0u &&
+          hw.gfxOffDisallowDepth == 0 &&
+          hw.gfxOffDisallowCalls == hw.gfxOffAllowCalls &&
+          hw.gfxOffDisallowCalls > 0u,
+          "every MES UMQ control-plane RPC ran under balanced scoped GFXOFF guard with zero leaks or underflows");
     gmc.vram_alloc.destroy();
 }
 
@@ -1182,10 +1988,60 @@ static void test_vcn5_multi_concurrent_queue_and_quarantine() {
           "owner quarantine clears cleanly on session release");
 }
 
+void test_timeline_ring_reset_completion() {
+    TimelineTestHarness h;
+    h.setup();
+
+    constexpr uint64_t kSessWs = 0x5001ull;
+    rdna4n_timeline_create_out gfxTl{}, kcqTl{};
+    check(h.mgr.create(kSessWs, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &gfxTl) == kIOReturnSuccess &&
+          h.mgr.create(kSessWs, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &kcqTl) == kIOReturnSuccess,
+          "create GFX and KCQ timelines for ring-reset completion test");
+
+    auto gfxPayload = h.buildSubmitPayload(1u, {}, { rdna4n_timeline_dep{ gfxTl.handle, 0u, 7ull } });
+    auto kcqPayload = h.buildSubmitPayload(1u, {}, { rdna4n_timeline_dep{ kcqTl.handle, 0u, 9ull } });
+    // Mark the second payload's IB as RDNA4N_HW_IP_COMPUTE so it targets ringKind=1 (KCQ).
+    auto *kcqHdr = reinterpret_cast<rdna4n_cs_timeline_in *>(kcqPayload.data());
+    auto *kcqIb  = reinterpret_cast<rdna4n_cs_ib *>(
+        kcqPayload.data() + sizeof(rdna4n_cs_timeline_in) +
+        (kcqHdr->num_waits + kcqHdr->num_signals) * sizeof(rdna4n_timeline_dep));
+    kcqIb->ip_type = RDNA4N_HW_IP_COMPUTE;
+
+    rdna4n_cs_timeline_out outGfx{}, outKcq{};
+    check(h.mgr.submitTimeline(kSessWs, gfxPayload.data(), static_cast<uint32_t>(gfxPayload.size()), &outGfx) == kIOReturnSuccess &&
+          h.mgr.submitTimeline(kSessWs, kcqPayload.data(), static_cast<uint32_t>(kcqPayload.size()), &outKcq) == kIOReturnSuccess,
+          "submit in-flight GFX and KCQ timeline signals");
+
+    uint64_t ref[8]{ 0xCC01ull, 0x1000ull, 0x3001ull, 0, 0, 0, 0, 0 };
+    bool already = false;
+    check(h.mgr.registerAsyncWait(kSessWs, gfxTl.handle, 7ull, 0ull, 0xCC01ull, 0x1000ull, 0x3001ull, ref, &already) == kIOReturnSuccess &&
+          !already,
+          "arm async waiter on in-flight GFX timeline signal");
+
+    // Simulate g2_recover wiping GFX ring up to outGfx.seqno: GFX timeline completes and wakes waiter,
+    // while unrelated KCQ timeline remains pending until kcq_recover runs.
+    h.mgr.completeOnRingReset(/*ringKind=*/0u, outGfx.seqno);
+    uint64_t gv = 0ull, gf = 0ull, kv = 0ull, kf = 0ull;
+    check(h.mgr.query(kSessWs, gfxTl.handle, &gv, &gf) == kIOReturnSuccess && gv == 7ull &&
+          h.deliveries.size() == 1u && h.deliveries[0].value == 7ull,
+          "GFX ring reset advances wiped GFX timeline WB slot and wakes waiter");
+    check(h.mgr.query(kSessWs, kcqTl.handle, &kv, &kf) == kIOReturnSuccess && kv == 0ull,
+          "GFX ring reset does not prematurely complete KCQ timeline");
+
+    check(rdna4native::s1c::seq_is_compute(outKcq.seqno),
+          "KCQ dispatch returns a ring-tagged seqno");
+    h.mgr.completeOnRingReset(/*ringKind=*/1u, rdna4native::s1c::seq_raw(outKcq.seqno));
+    check(h.mgr.query(kSessWs, kcqTl.handle, &kv, &kf) == kIOReturnSuccess && kv == 9ull,
+          "tagged KCQ seqno completes against a raw ring-reset seqno");
+
+    h.teardown();
+}
+
 int main() {
     test_ro_seqno_page_and_bar2_refusal();
     test_timeline_monotonic_export_hol_dos_and_pm4();
     test_mach_coalescing_and_concurrent_client_close_drain();
+    test_timeline_ring_reset_completion();
     test_iosurface_shadow_timeline_fence_e2e();
     test_vram_pressure_watermarks_all_skus();
     test_timeline_retiring_wb_slot_and_async_non_reentrancy();

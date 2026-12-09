@@ -1,5 +1,5 @@
 /*
- * garnet_pool.h - Clean-room compatibility shim delegating to core/gm_memory_pool.h.
+ * garnet_pool.h - Compatibility shim delegating to core/gm_memory_pool.h.
  */
 #ifndef GARNET_POOL_H
 #define GARNET_POOL_H

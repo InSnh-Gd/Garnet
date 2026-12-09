@@ -647,10 +647,10 @@ static void test_source_pins(void) {
                   strstr(heaps, "rdna4hb_finalized_retired") != NULL &&
                   strstr(heaps, "rdna4ConsumeHandleOpen") != NULL,
               "eviction helpers missing in garnet_heaps.m");
-        CHECK("garnet_heaps.m drains weak-table autoreleases outside @synchronized (self)",
+        CHECK("garnet_heaps.m drains weak-table autoreleases outside _membersMu",
               strstr(heaps, "- (void)rdna4TrackResource:(id)resource") != NULL &&
-                  strstr(heaps, "@autoreleasepool {\n        @synchronized (self) {\n            [_members addObject:resource];") != NULL &&
-                  strstr(heaps, "@autoreleasepool {\n        @synchronized (self) {\n            snapshot = _members.allObjects;") != NULL,
+                  strstr(heaps, "@autoreleasepool {\n        {\n            GM_FAST_MUTEX_GUARD(_gm_heap_lock, &_membersMu);\n            [_members addObject:resource];") != NULL &&
+                  strstr(heaps, "@autoreleasepool {\n        {\n            GM_FAST_MUTEX_GUARD(_gm_heap_lock, &_membersMu);\n            snapshot = _members.allObjects;") != NULL,
               "weak NSHashTable autorelease drain missing in garnet_heaps.m");
         CHECK("garnet_heaps.m gates NO_SPACE pipelining on MTLHazardTrackingModeTracked",
               strstr(heaps, "rdna4hb_should_recover_space(action, _hz == (unsigned)MTLHazardTrackingModeTracked ? 1 : 0)") != NULL &&

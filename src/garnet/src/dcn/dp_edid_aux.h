@@ -110,6 +110,7 @@ struct DpcdCaps {
 	bool uhbrValid;
 	uint8_t uhbrRates;          // 0x2215: bit0=UHBR10, bit1=UHBR20, bit2=UHBR13.5
 	uint8_t dprxFeature;        // 0x2210: bit3=VSC_SDP_EXTENSION_FOR_COLORIMETRY_SUPPORTED
+	bool adaptiveSyncSdpSupported; // 0x2214: bit0=ADAPTIVE_SYNC_SDP_SUPPORTED (DP 2.0)
 	uint8_t extMaxLinkRate;     // 0x2201
 	uint8_t extMaxLaneCount;    // 0x2202 & 0x1f
 };
@@ -825,11 +826,14 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 		out->dscMinBppInc = dsc[15];
 	}
 
+	uint8_t effectiveRev = out->dpcdRev;
 	if (out->extCapPresent) {
 		uint8_t ext[16] {};
 		if (readDpcdBytes(s, 0x2200u, ext, 16u)) {
+			if (ext[0] > effectiveRev) effectiveRev = ext[0];
 			out->extMaxLinkRate = ext[1];
 			out->extMaxLaneCount = ext[2] & 0x1fu;
+			if ((ext[7] & 0x40u) != 0u) out->msaTimingParIgnore = true;
 		}
 		uint8_t feat = 0u;
 		if (readDpcdBytes(s, 0x2210u, &feat, 1u)) {
@@ -839,6 +843,12 @@ inline uint32_t readDpcdCaps(const Io &io, uint32_t auxInst, uint32_t hpdIdx, Dp
 		if (readDpcdBytes(s, 0x2215u, &uhbr, 1u)) {
 			out->uhbrValid = true;
 			out->uhbrRates = uhbr;
+		}
+	}
+	if (effectiveRev >= 0x13u) {
+		uint8_t featCont1 = 0u;
+		if (readDpcdBytes(s, 0x2214u, &featCont1, 1u)) {
+			out->adaptiveSyncSdpSupported = (featCont1 & 0x01u) != 0u;
 		}
 	}
 

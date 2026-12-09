@@ -1,6 +1,9 @@
 #include "garnet_fsr3_backend.h"
 #include "garnet_fx_denoised.h"
+#include "garnet_spatial_denoise_spv.h"
 #include "garnet_temporal_denoise_spv.h"
+
+#include <cstdlib>
 
 #include <upscalers/fsr3/include/ffx_fsr3upscaler.h>
 
@@ -118,22 +121,31 @@ struct garnet_fsr3_denoised_upscaler {
 #undef DECLARE_PROC
     denoise_image history[2]{};
     denoise_image geom[2]{};
+    denoise_image spatial_out{};
     VkSampler linear_sampler{};
     VkDescriptorSetLayout set_layout{};
     VkPipelineLayout pipeline_layout{};
     VkPipeline pipeline{};
+    VkDescriptorSetLayout spatial_set_layout{};
+    VkPipelineLayout spatial_pipeline_layout{};
+    VkPipeline spatial_pipeline{};
     garnet_fsr3_upscaler *upscaler{};
     uint32_t parity = 0u;
+    garnet_fx_denoise_quality_t quality = GARNET_FX_DENOISE_QUALITY_TEMPORAL;
     bool images_initialized = false;
     bool has_history = false;
     VkExtent2D prev_render_size{};
 
     ~garnet_fsr3_denoised_upscaler() {
         garnet_fsr3_upscaler_destroy(upscaler);
+        if (spatial_pipeline && vkDestroyPipeline) vkDestroyPipeline(device, spatial_pipeline, nullptr);
+        if (spatial_pipeline_layout && vkDestroyPipelineLayout) vkDestroyPipelineLayout(device, spatial_pipeline_layout, nullptr);
+        if (spatial_set_layout && vkDestroyDescriptorSetLayout) vkDestroyDescriptorSetLayout(device, spatial_set_layout, nullptr);
         if (pipeline && vkDestroyPipeline) vkDestroyPipeline(device, pipeline, nullptr);
         if (pipeline_layout && vkDestroyPipelineLayout) vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
         if (set_layout && vkDestroyDescriptorSetLayout) vkDestroyDescriptorSetLayout(device, set_layout, nullptr);
         if (linear_sampler && vkDestroySampler) vkDestroySampler(device, linear_sampler, nullptr);
+        release_image(spatial_out);
         for (int i = 0; i < 2; ++i) {
             release_image(history[i]);
             release_image(geom[i]);
@@ -297,6 +309,55 @@ garnet_fsr3_denoised_upscaler *garnet_fsr3_denoised_create(const garnet_fx_vk_ho
     effect->vkDestroyShaderModule(effect->device, module, nullptr);
     if (pipe_res != VK_SUCCESS) return nullptr;
 
+    effect->quality = garnet_fx_denoised_parse_quality(std::getenv("GARNET_DENOISE_QUALITY"));
+    if (effect->quality == GARNET_FX_DENOISE_QUALITY_SPATIAL) {
+        if (effect->create_image(VK_FORMAT_R16G16B16A16_SFLOAT, descriptor->max_render, effect->spatial_out) != VK_SUCCESS)
+            return nullptr;
+        static constexpr VkDescriptorSetLayoutBinding sbindings[11] = {
+            {0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {4u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {5u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {6u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {7u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {8u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {9u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {10u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        };
+        VkDescriptorSetLayoutCreateInfo sdsl{};
+        sdsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        sdsl.bindingCount = 11u;
+        sdsl.pBindings = sbindings;
+        if (effect->vkCreateDescriptorSetLayout(effect->device, &sdsl, nullptr, &effect->spatial_set_layout) != VK_SUCCESS)
+            return nullptr;
+        VkPipelineLayoutCreateInfo spl{};
+        spl.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        spl.setLayoutCount = 1u;
+        spl.pSetLayouts = &effect->spatial_set_layout;
+        if (effect->vkCreatePipelineLayout(effect->device, &spl, nullptr, &effect->spatial_pipeline_layout) != VK_SUCCESS)
+            return nullptr;
+        VkShaderModuleCreateInfo ssm{};
+        ssm.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        ssm.codeSize = garnet_spatial_denoise_spv_bytes;
+        ssm.pCode = garnet_spatial_denoise_spv;
+        VkShaderModule smod = VK_NULL_HANDLE;
+        if (effect->vkCreateShaderModule(effect->device, &ssm, nullptr, &smod) != VK_SUCCESS)
+            return nullptr;
+        VkComputePipelineCreateInfo spipe{};
+        spipe.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        spipe.layout = effect->spatial_pipeline_layout;
+        spipe.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        spipe.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        spipe.stage.module = smod;
+        spipe.stage.pName = "main";
+        const VkResult sp_res = effect->vkCreateComputePipelines(
+            effect->device, VK_NULL_HANDLE, 1u, &spipe, nullptr, &effect->spatial_pipeline);
+        effect->vkDestroyShaderModule(effect->device, smod, nullptr);
+        if (sp_res != VK_SUCCESS) return nullptr;
+    }
+
     effect->upscaler = garnet_fsr3_upscaler_create(host, source, descriptor);
     if (!effect->upscaler) return nullptr;
     return effect.release();
@@ -346,14 +407,16 @@ VkResult garnet_fsr3_denoised_encode(garnet_fsr3_denoised_upscaler *effect,
     if (!set) return VK_ERROR_OUT_OF_POOL_MEMORY;
 
     if (!effect->images_initialized) {
-        VkImageMemoryBarrier barriers[4]{};
-        VkImage targets[4] = {
+        VkImageMemoryBarrier barriers[5]{};
+        VkImage targets[5] = {
             effect->history[0].image.image,
             effect->history[1].image.image,
             effect->geom[0].image.image,
             effect->geom[1].image.image,
+            effect->spatial_out.image.image,
         };
-        for (int i = 0; i < 4; ++i) {
+        const uint32_t target_count = effect->spatial_out.image.image ? 5u : 4u;
+        for (uint32_t i = 0; i < target_count; ++i) {
             barriers[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             barriers[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             barriers[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -364,12 +427,85 @@ VkResult garnet_fsr3_denoised_encode(garnet_fsr3_denoised_upscaler *effect,
             barriers[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
         }
         effect->vkCmdPipelineBarrier(recording->command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 4u, barriers);
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, target_count, barriers);
         for (int i = 0; i < 2; ++i) {
             effect->history[i].image.layout = VK_IMAGE_LAYOUT_GENERAL;
             effect->geom[i].image.layout = VK_IMAGE_LAYOUT_GENERAL;
         }
+        if (effect->spatial_out.image.image) effect->spatial_out.image.layout = VK_IMAGE_LAYOUT_GENERAL;
         effect->images_initialized = true;
+    }
+
+    const uint32_t gx = (frame.render_size.width + 7u) / 8u;
+    const uint32_t gy = (frame.render_size.height + 7u) / 8u;
+
+    const garnet_fx_image_t *temporal_color_src = &frame.color;
+    if (effect->quality == GARNET_FX_DENOISE_QUALITY_SPATIAL && effect->spatial_pipeline) {
+        const bool has_diff = denoise->diffuse_albedo.image && denoise->diffuse_albedo.view &&
+                              garnet_fsr3_image_covers(denoise->diffuse_albedo, frame.render_size);
+        const bool has_spec = denoise->specular_albedo.image && denoise->specular_albedo.view &&
+                              garnet_fsr3_image_covers(denoise->specular_albedo, frame.render_size);
+        const bool has_rough = denoise->roughness.image && denoise->roughness.view &&
+                               garnet_fsr3_image_covers(denoise->roughness, frame.render_size);
+        const bool has_hit = denoise->specular_hit_distance.image && denoise->specular_hit_distance.view &&
+                             garnet_fsr3_image_covers(denoise->specular_hit_distance, frame.render_size);
+        const bool has_ovl = denoise->transparency_overlay.image && denoise->transparency_overlay.view &&
+                             garnet_fsr3_image_covers(denoise->transparency_overlay, frame.render_size);
+
+        garnet_fx_spatial_denoise_ubo_t subo{};
+        garnet_fx_spatial_denoise_fill_ubo(&subo, frame.render_size, pre_exposure, denoise->view_to_clip,
+                                           denoise->reversed_depth, has_diff, has_spec,
+                                           has_normal, has_normal ? denoise->normal.format : VK_FORMAT_UNDEFINED,
+                                           has_rough, has_hit, has_mask, has_ovl);
+        VkDescriptorBufferInfo subo_info{};
+        res = recording->upload(recording->context, &subo, sizeof(subo), &subo_info);
+        if (res != VK_SUCCESS) return res;
+        VkDescriptorSet sset = recording->allocate_set(recording->context, effect->spatial_set_layout);
+        if (!sset) return VK_ERROR_OUT_OF_POOL_MEMORY;
+
+        const garnet_fx_image_t &diff_img  = has_diff  ? denoise->diffuse_albedo : frame.color;
+        const garnet_fx_image_t &spec_img  = has_spec  ? denoise->specular_albedo : frame.color;
+        const garnet_fx_image_t &snorm_img = has_normal ? denoise->normal : effect->geom[read_idx].image;
+        const garnet_fx_image_t &rough_img = has_rough ? denoise->roughness : frame.depth;
+        const garnet_fx_image_t &hit_img   = has_hit   ? denoise->specular_hit_distance : frame.depth;
+        const garnet_fx_image_t &smask_img = has_mask  ? denoise->denoise_strength_mask : frame.depth;
+        const garnet_fx_image_t &ovl_img   = has_ovl   ? denoise->transparency_overlay : frame.color;
+
+        VkDescriptorImageInfo simg[10]{
+            {VK_NULL_HANDLE, frame.color.view, frame.color.layout},
+            {VK_NULL_HANDLE, frame.depth.view, frame.depth.layout},
+            {VK_NULL_HANDLE, diff_img.view, diff_img.layout},
+            {VK_NULL_HANDLE, spec_img.view, spec_img.layout},
+            {VK_NULL_HANDLE, snorm_img.view, snorm_img.layout},
+            {VK_NULL_HANDLE, rough_img.view, rough_img.layout},
+            {VK_NULL_HANDLE, hit_img.view, hit_img.layout},
+            {VK_NULL_HANDLE, smask_img.view, smask_img.layout},
+            {VK_NULL_HANDLE, ovl_img.view, ovl_img.layout},
+            {VK_NULL_HANDLE, effect->spatial_out.image.view, VK_IMAGE_LAYOUT_GENERAL},
+        };
+        VkWriteDescriptorSet swrites[11]{};
+        swrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sset, 0u, 0u, 1u,
+                      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &subo_info, nullptr};
+        for (uint32_t i = 1u; i <= 9u; ++i) {
+            swrites[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sset, i, 0u, 1u,
+                          VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &simg[i - 1u], nullptr, nullptr};
+        }
+        swrites[10] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, sset, 10u, 0u, 1u,
+                       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &simg[9], nullptr, nullptr};
+        effect->vkUpdateDescriptorSets(effect->device, 11u, swrites, 0u, nullptr);
+
+        effect->vkCmdBindPipeline(recording->command, VK_PIPELINE_BIND_POINT_COMPUTE, effect->spatial_pipeline);
+        effect->vkCmdBindDescriptorSets(recording->command, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                        effect->spatial_pipeline_layout, 0u, 1u, &sset, 0u, nullptr);
+        effect->vkCmdDispatch(recording->command, gx, gy, 1u);
+
+        VkMemoryBarrier sbar{};
+        sbar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        sbar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        sbar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        effect->vkCmdPipelineBarrier(recording->command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1u, &sbar, 0, nullptr, 0, nullptr);
+        temporal_color_src = &effect->spatial_out.image;
     }
 
     const garnet_fx_image_t &normal_img = has_normal ? denoise->normal : effect->geom[read_idx].image;
@@ -377,7 +513,7 @@ VkResult garnet_fsr3_denoised_encode(garnet_fsr3_denoised_upscaler *effect,
 
     VkDescriptorImageInfo img_info[10]{};
     img_info[0] = {effect->linear_sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-    img_info[1] = {VK_NULL_HANDLE, frame.color.view, frame.color.layout};
+    img_info[1] = {VK_NULL_HANDLE, temporal_color_src->view, temporal_color_src->layout};
     img_info[2] = {VK_NULL_HANDLE, effect->history[read_idx].image.view, VK_IMAGE_LAYOUT_GENERAL};
     img_info[3] = {VK_NULL_HANDLE, frame.depth.view, frame.depth.layout};
     img_info[4] = {VK_NULL_HANDLE, frame.motion.view, frame.motion.layout};
@@ -405,8 +541,6 @@ VkResult garnet_fsr3_denoised_encode(garnet_fsr3_denoised_upscaler *effect,
     effect->vkCmdBindPipeline(recording->command, VK_PIPELINE_BIND_POINT_COMPUTE, effect->pipeline);
     effect->vkCmdBindDescriptorSets(recording->command, VK_PIPELINE_BIND_POINT_COMPUTE, effect->pipeline_layout,
                                     0u, 1u, &set, 0u, nullptr);
-    const uint32_t gx = (frame.render_size.width + 7u) / 8u;
-    const uint32_t gy = (frame.render_size.height + 7u) / 8u;
     effect->vkCmdDispatch(recording->command, gx, gy, 1u);
 
     VkMemoryBarrier barrier{};

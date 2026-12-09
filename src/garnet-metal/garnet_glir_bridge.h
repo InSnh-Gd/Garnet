@@ -438,4 +438,36 @@ static inline garnet_glir_tex_type_t garnet_glir_parse_tex_type(const char *s) {
     return GARNET_GLIR_TEX_2D;
 }
 
+/* OpenCL-on-Metal (openCLModeEnabled) hidden buffer layout matching libgarnetxlate OPENCL_MODE. */
+#define GARNET_OPENCL_HIDDEN_BUF_COUNT 3u
+
+typedef struct {
+    const char             *name;
+    garnet_glir_access_t    access;
+    uint32_t                index;
+    garnet_glir_data_type_t data_type;
+    uint32_t                align;
+    uint32_t                data_size;
+} garnet_opencl_hidden_buf_t;
+
+static inline const garnet_opencl_hidden_buf_t *garnet_opencl_hidden_bufs(size_t *count_out) {
+    static const garnet_opencl_hidden_buf_t k_bufs[GARNET_OPENCL_HIDDEN_BUF_COUNT] = {
+        { "__global_offset_and_num_dims",  GARNET_GLIR_ACCESS_READ,       0u, GARNET_GLIR_DTYPE_UINT, 4u, 4u },
+        { "__printf_buffer",               GARNET_GLIR_ACCESS_READ_WRITE, 1u, GARNET_GLIR_DTYPE_CHAR, 1u, 1u },
+        { "__image_order_data_type_table", GARNET_GLIR_ACCESS_READ,       2u, GARNET_GLIR_DTYPE_UINT, 4u, 4u },
+    };
+    if (count_out) *count_out = GARNET_OPENCL_HIDDEN_BUF_COUNT;
+    return k_bufs;
+}
+
+/* Shifts only user buffer argument indices by +3 in OpenCL mode; threadgroup memory,
+ * textures, and samplers keep their unshifted binding indices. */
+static inline uint32_t garnet_opencl_map_arg_index(garnet_glir_arg_kind_t kind,
+                                                   uint32_t raw_index,
+                                                   int opencl_mode) {
+    if (!opencl_mode || kind != GARNET_GLIR_ARG_BUFFER) return raw_index;
+    if (raw_index > UINT32_MAX - GARNET_OPENCL_HIDDEN_BUF_COUNT) return raw_index;
+    return raw_index + GARNET_OPENCL_HIDDEN_BUF_COUNT;
+}
+
 #endif /* GARNET_GLIR_BRIDGE_H */

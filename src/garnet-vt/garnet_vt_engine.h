@@ -39,6 +39,7 @@ struct garnet_vt_decode_config {
     size_t ppsCount;
     struct garnet_vt_surface_ops surfaceOps;
     uint64_t frameBudgetNs;           /* optional stream 1/fps in ns (0 = default) */
+    bool requireVulkan;
 };
 
 struct garnet_vt_decode_submit {

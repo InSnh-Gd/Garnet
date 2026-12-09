@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "dcn41_ddc_ci_pure.h"
+#include "garnet_display_lease.h"
 
 namespace rdna4dcn {
 
@@ -27,7 +28,22 @@ void ddc_transport_shutdown();
 // Modeset and HPD paths bracket AUX traffic with active=true/false so in-flight
 // DP AUX DDC/CI yields immediately without delaying link training or hotplug.
 void ddc_aux_set_modeset_active(uint8_t auxInst, bool active);
-bool ddc_aux_is_modeset_active(uint8_t auxInst);
+void ddc_aux_set_dpms_blanked(uint8_t auxInst, bool blanked);
+
+class ScopedAuxExclusive {
+public:
+    explicit ScopedAuxExclusive(uint8_t auxInst);
+    ~ScopedAuxExclusive();
+    bool held() const { return held_; }
+
+    ScopedAuxExclusive(const ScopedAuxExclusive &) = delete;
+    ScopedAuxExclusive &operator=(const ScopedAuxExclusive &) = delete;
+
+private:
+    GarnetExclusiveDisplayTxn lease_;
+    void *lock_ { nullptr };
+    bool held_ { false };
+};
 
 rdna4ddc::TransportResult ddc_execute_xfer(const DdcBusTarget &target,
                                            const rdna4ddc::TransportReq &req);

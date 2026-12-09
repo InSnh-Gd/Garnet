@@ -107,14 +107,15 @@ __attribute__((unused)) static BOOL rdna4_rt_runtime_translator_stage3_ready(voi
 // supportsRaytracing before newCommandQueue succeed with radv_open=0), while post-open reflects
 // probed GFX12 Vulkan capabilities and always keeps stage3Ok gating.
 GARNET_INTERNAL BOOL rdna4_rt_curves_enabled(void) {
-    if (!rdna4_allow()) return NO;
-    const char *v = garnet_getenv("GARNET_RT_CURVES", NULL);
-    return (v && v[0] && v[0] != '0') ? YES : NO;
+    return garnet_radv_v021_rt_curves_enabled(
+        (rdna4_is_ws() || RDNA4R.coreDev.is_ws) ? 1 : 0,
+        rdna4_allow() ? 1 : 0,
+        garnet_getenv("GARNET_RT_CURVES")) ? YES : NO;
 }
 
 GARNET_INTERNAL BOOL rdna4_rt_motion_enabled(void) {
     if (rdna4_is_ws()) return NO;
-    const char *v = garnet_getenv("GARNET_RT_MOTION", NULL);
+    const char *v = garnet_getenv("GARNET_RT_MOTION");
     if (v && v[0] == '0' && v[1] == '\0') return NO;
     return YES;
 }
@@ -415,7 +416,7 @@ RDNA4_DNR(RDNA4IntersectionFunctionTable)
     } else if (st == RDNA4RTR_ERR_UNSUPPORTED) {
         // Safe handle_id = 0 has been encoded; sync so GPU never reads stale handles.
         (void)[self rdna4SyncBackingLocked];
-        RDNA4_ONCE("RDNA4IntersectionFunctionTable: curve intersection functions disabled (set GARNET_RT_CURVES=1; encoded safe null handle)");
+        RDNA4_ONCE("RDNA4IntersectionFunctionTable: curve intersection functions disabled (GARNET_RT_CURVES=0 or WindowServer; encoded safe null handle)");
     } else {
         RDNA4LOG_WARN("RDNA4IntersectionFunctionTable setOpaqueCurveIntersectionFunctionWithSignature:0x%lx withRange:[%lu,+%lu) rejected: %s",
                       (unsigned long)signature, (unsigned long)range.location, (unsigned long)range.length, rdna4rtr_status_str(st));

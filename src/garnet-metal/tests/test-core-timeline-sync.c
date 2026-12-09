@@ -105,14 +105,16 @@ static int fake_call(void *ctx, uint32_t sel,
     }
     case RDNA4N_SEL_UMQ_CREATE: {
         assert(stinsz == sizeof(struct rdna4n_umq_create_in));
+        const struct rdna4n_umq_create_in *uin = (const struct rdna4n_umq_create_in *)stin;
         uint32_t pidx = f->umq_reply_page_idx;
+        uint32_t in_page = (uin->queue_type == RDNA4N_UMQ_TYPE_GFX) ? 0x480u : 0u;
         struct rdna4n_umq_create_out out = {
             .queue_id = 3u,
             .status = 0u,
             .doorbell_page_index = pidx,
-            .doorbell_dword_offset = pidx * 1024u,
+            .doorbell_dword_offset = pidx * 1024u + (in_page >> 2),
             .doorbell_bar2_byte_offset = (uint64_t)pidx * 4096ull,
-            .doorbell_in_page_offset = 0u,
+            .doorbell_in_page_offset = in_page,
             .map_handle = f->umq_reply_map_handle,
         };
         memcpy(stout, &out, sizeof(out));
@@ -270,8 +272,19 @@ static void test_seqno_ro_page_and_bar2_deny(void) {
 
     bool hung = false, poisoned = false;
     assert(!gm_seqno_page_is_faulted(&sp, &hung, &poisoned));
+    f.seqno_page.flags = RDNA4N_SEQNO_PAGE_F_POISONED;
+    assert(gm_seqno_page_is_faulted(&sp, &hung, &poisoned) && !hung && poisoned);
     f.seqno_page.flags = RDNA4N_SEQNO_PAGE_F_HUNG;
     assert(gm_seqno_page_is_faulted(&sp, &hung, &poisoned) && hung && !poisoned);
+
+    uint32_t sh_cnt = 99u;
+    uint64_t sh_gen = 99ull;
+    assert(!gm_seqno_page_shadow_state(&sp, &sh_cnt, &sh_gen) && sh_cnt == 0u && sh_gen == 0ull);
+    f.seqno_page.shadow_state = (7ull << 16) | 2ull;
+    f.seqno_page.flags = RDNA4N_SEQNO_PAGE_F_SHADOW_STATE;
+    assert(gm_seqno_page_shadow_state(&sp, &sh_cnt, &sh_gen) && sh_cnt == 2u && sh_gen == 7ull);
+    f.seqno_page.shadow_state = (8ull << 16) | 0ull;
+    assert(gm_seqno_page_shadow_state(&sp, &sh_cnt, &sh_gen) && sh_cnt == 0u && sh_gen == 8ull);
 
     gm_seqno_page_detach(&sp);
     assert(f.unmap_calls == 2u);

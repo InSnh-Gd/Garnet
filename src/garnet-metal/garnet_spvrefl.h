@@ -1,5 +1,5 @@
 /*
- * garnet_spvrefl.h - Clean-room compatibility shim delegating to core/gm_shader_xlate.h.
+ * garnet_spvrefl.h - Compatibility shim delegating to core/gm_shader_xlate.h.
  */
 #ifndef GARNET_SPVREFL_H
 #define GARNET_SPVREFL_H

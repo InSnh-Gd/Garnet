@@ -44,6 +44,10 @@ typedef struct {
     garnet_fx_image_t normal;
     garnet_fx_image_t denoise_strength_mask;
     garnet_fx_image_t transparency_overlay;
+    garnet_fx_image_t diffuse_albedo;
+    garnet_fx_image_t specular_albedo;
+    garnet_fx_image_t roughness;
+    garnet_fx_image_t specular_hit_distance;
     float view_to_clip[16];
     float world_to_view[16];
     bool reversed_depth;

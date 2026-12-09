@@ -92,7 +92,7 @@ constexpr bool start_provider_ok(Route route, bool isOwner, bool isAccel) {
 
 constexpr bool selector_allowed_for_windowserver(uint32_t sel) {
     return sel <= 14u || (sel >= 21u && sel <= 32u) || sel == 39u ||
-           (sel >= RDNA4N_SEL_SDMA_RING_ALLOC && sel <= RDNA4N_SEL_UMQ_DESTROY);
+           (sel >= RDNA4N_SEL_SDMA_RING_ALLOC && sel <= RDNA4N_SEL_SUBMIT_TIMELINE);
 }
 
 constexpr bool selector_allowed(bool admin, uint32_t sel) {
@@ -126,7 +126,7 @@ constexpr bool route_selector_ok(Route route, uint32_t sel, bool videoHelper = f
 constexpr bool selector_permitted(Route route, bool admin, bool app, uint32_t sel, bool videoHelper = false) {
     if (!route_selector_ok(route, sel, videoHelper)) return false;
     if (route == kRouteAccelerator) return true;
-    return selector_allowed(admin, sel) && (!app || selector_allowed_for_app(sel, videoHelper));
+    return app ? selector_allowed_for_app(sel, videoHelper) : selector_allowed(admin, sel);
 }
 
 constexpr bool str_eq(const char *a, const char *b) {
@@ -155,11 +155,18 @@ constexpr bool import_caller_ok(const void *curTask, const void *ownerTask) {
     return curTask != nullptr && ownerTask != nullptr && curTask == ownerTask;
 }
 
-constexpr uint32_t kActKillSwitch = 111u;
-constexpr uint32_t kActVcnControl = 116u;
+constexpr uint32_t kActKillSwitch  = 115u;
+constexpr uint64_t kKillSwitchOff  = 0ull;
+constexpr uint64_t kKillSwitchOn   = 1ull;
+constexpr uint64_t kKillSwitchQuery = 2ull;
+constexpr uint32_t kActVcnControl  = 116u;
 
 constexpr bool killswitch_is_action(uint32_t action) {
     return action == kActKillSwitch;
+}
+
+constexpr bool killswitch_arg_ok(uint64_t arg) {
+    return arg <= kKillSwitchQuery;
 }
 
 constexpr bool vcn_control_is_action(uint32_t action) {

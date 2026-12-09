@@ -333,11 +333,38 @@ static void test_coreml_mps_wmma_hook_and_batch_guard(void) {
     assert(gm_wmma_plan_dispatch(&mgr, &pso.wmma, &req, &plan));
     assert(plan.use_bdirect && plan.fp32_mode == GM_FP32_MODE_BF16SPLIT);
 
-    /* GARNET_MPS_WMMA=0 kill-switch & WindowServer exclusion. */
+    /* GARNET_MPS_WMMA=0 kill-switch & WindowServer exclusion (must also kill conv_fp32_mode). */
     gm_wmma_policy_t kill_pol = gm_wmma_parse_policy(false, "0", "fp16");
-    assert(!kill_pol.enabled);
+    assert(!kill_pol.enabled && kill_pol.conv_fp32_mode == GARNET_MPS_WMMA_OFF);
+    gm_wmma_policy_t kill_split = gm_wmma_parse_policy(false, "off", "bf16split");
+    assert(!kill_split.enabled && kill_split.conv_fp32_mode == GARNET_MPS_WMMA_OFF);
     gm_wmma_policy_t ws_pol = gm_wmma_parse_policy(true, "1", "fp16");
-    assert(!ws_pol.enabled && ws_pol.is_ws);
+    assert(!ws_pol.enabled && ws_pol.is_ws && ws_pol.conv_fp32_mode == GARNET_MPS_WMMA_OFF);
+
+    /* Fail-closed guards: missing dedicated WMMA pipeline, missing coop-matrix cap, read-only D. */
+    assert(gm_wmma_classify_kernel("f16MatrixMultiplyNN", NULL, NULL, 0u, &pso.wmma));
+    params.lda_bytes = 512u; params.ldb_bytes = 512u; params.ldc_bytes = 512u; params.ldd_bytes = 512u;
+    req.batch = 1u;
+    assert(!gm_wmma_dispatch_hook(&mgr, &pso, &req, (VkCommandBuffer)1,
+                                  VK_NULL_HANDLE, (VkPipelineLayout)0x7002, &plan));
+    req.d_read_only = true;
+    assert(!gm_wmma_dispatch_hook(&mgr, &pso, &req, (VkCommandBuffer)1,
+                                  (VkPipeline)0x7001, (VkPipelineLayout)0x7002, &plan));
+    req.d_read_only = false;
+    vkd.feats.cooperative_matrix = false;
+    assert(!gm_wmma_plan_dispatch(&mgr, &pso.wmma, &req, &plan));
+    vkd.feats.cooperative_matrix = true;
+
+    /* Classifier: FP16 NHWC Conv2D detected via SPIR-V Float16, non-WMMA rejected cleanly. */
+    const uint32_t spv_f16[] = {
+        0x07230203u, 0x00010500u, 0u, 16u, 0u,
+        (3u << 16u) | 22u, 1u, 16u, /* OpTypeFloat %1 16 */
+    };
+    assert(gm_wmma_classify_kernel(GARNET_MPS_WMMA_KERNEL_NAME, NULL, spv_f16,
+                                   sizeof(spv_f16) / sizeof(spv_f16[0]), &km));
+    assert(km.eligible && km.op_kind == GM_WMMA_OP_CONV_NHWC_FP16);
+    assert(!gm_wmma_classify_kernel("arbitrary_user_compute_kernel", NULL, NULL, 0u, &km));
+    assert(!km.eligible && km.op_kind == GM_WMMA_OP_NONE);
 
     gm_pipeline_mgr_destroy(&mgr);
     gm_vk_device_close(&vkd);

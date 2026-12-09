@@ -34,8 +34,28 @@ inline bool m6_on(bool present, uint32_t value) {
     return present && value == 1u;
 }
 
+inline bool dual_display_enabled(bool present, uint32_t value) {
+    return !present || value != 0u;
+}
+
 inline bool fb_metal_ws_blocks(bool metalWsPresent, bool m6On) {
     return metalWsPresent && !m6On;
+}
+
+// Secondary GarnetFramebuffer boot-arg gate:
+// - garnet-dual-display=0 disables secondary FB unless legacy garnet-m6=1 is set.
+// - Explicit garnet-metal-ws=1 blocks secondary FB unless explicit garnet-m6=1 or
+//   explicit garnet-dual-display=1 is also passed (default-ON absent garnet-dual-display
+//   does NOT neutralize explicit garnet-metal-ws=1).
+inline bool fb_secondary_blocked(bool dualPresent, uint32_t dualVal,
+                                 bool mwsPresent, uint32_t mwsVal,
+                                 bool m6Present, uint32_t m6Val) {
+    const bool m6Explicit = m6_on(m6Present, m6Val);
+    if (!dual_display_enabled(dualPresent, dualVal) && !m6Explicit) {
+        return true;
+    }
+    const bool explicitDualOverride = m6Explicit || (dualPresent && dualVal == 1u);
+    return fb_metal_ws_blocks(mwsPresent && metal_ws_on(mwsPresent, mwsVal), explicitDualOverride);
 }
 
 // ---- GarnetMetalOps validation and capability routing ----
@@ -125,6 +145,14 @@ inline bool telemetry_v2_enabled(const GarnetMetalOps *ops) {
            ops->size >= GARNET_METAL_OPS_V6 &&
            cap_has(ops, GARNET_CAP_TELEMETRY_V2) &&
            ops->get_telemetry_v2 != nullptr;
+}
+
+inline bool telemetry_v3_enabled(const GarnetMetalOps *ops) {
+    return ops != nullptr &&
+           ops->abi >= 7u &&
+           ops->size >= GARNET_METAL_OPS_V7 &&
+           cap_has(ops, GARNET_CAP_TELEMETRY_V3) &&
+           ops->get_telemetry_v3 != nullptr;
 }
 
 inline bool submitter_enabled(const GarnetMetalOps *ops) {

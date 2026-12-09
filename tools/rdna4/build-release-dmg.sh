@@ -4,6 +4,9 @@
 #   bash tools/rdna4/build-release-dmg.sh <release_payload_dir> <out_dir> [version] [media_ext_appex]
 # Optional env:
 #   GARNET_DMG_FORMAT  hdiutil read-only image format: ULMO (default, LZMA), ULFO (LZFSE), or UDZO (zlib)
+#   SIGN               Set SIGN=1 with GARNET_SIGN_CA_DIR to CA-sign garnetctl and Garnet.app via rcodesign
+#   GARNET_SIGN_CA_DIR Local Root CA directory for AMFIAnchor signing (falls back to SIGN_IDENTITY / ad-hoc when unset)
+#   SIGN_IDENTITY      Fallback codesign identity when GARNET_SIGN_CA_DIR is unset (default: -)
 set -euo pipefail
 umask 022
 
@@ -43,20 +46,20 @@ case "$TARGET_SILICON" in
     navi44)
         SILICON_TAG="Navi44"
         QUICKSTART_HEADER="Garnet ${VERSION} for Navi 44"
-        SUPPORTED_GPU_EN="RX 9060 XT (1002:7590) on bare-metal x86_64 macOS 26.x. Physical testing is complete for the 16 GB model and pending for the 8 GB model."
-        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机，显卡为 RX 9060 XT（1002:7590）。16 GB 版已通过实机验证，8 GB 版待验证。'
+        SUPPORTED_GPU_EN="RX 9060 XT 8 GB and 16 GB (1002:7590) are formally supported on bare-metal x86_64 macOS 26.x. RX 9060 (1002:7590 rev 0xC7) remains experimental pending hardware testing."
+        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机：RX 9060 XT 8 GB / 16 GB（1002:7590）已正式支持；RX 9060（1002:7590 rev 0xC7）仍为实验性支持，尚未实机验证。'
         ;;
     navi48)
         SILICON_TAG="Navi48"
-        QUICKSTART_HEADER="Garnet ${VERSION} for Navi 48 (experimental)"
-        SUPPORTED_GPU_EN="RX 9070 XT, RX 9070, RX 9070 GRE (1002:7550) and Radeon AI PRO R9700 (1002:7551) on bare-metal x86_64 macOS 26.x. Hardware testing is pending. Enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
-        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机，显卡为 RX 9070 XT、RX 9070、RX 9070 GRE（1002:7550）或 Radeon AI PRO R9700（1002:7551）。实机验证尚未完成。安装时请在 Garnet.app 中启用实验性支持，或给 garnetctl install 加上 --experimental-navi48。'
+        QUICKSTART_HEADER="Garnet ${VERSION} for Navi 48"
+        SUPPORTED_GPU_EN="RX 9070 XT (1002:7550 rev 0xC0) and RX 9070 GRE (1002:7550 rev 0xC2) are formally supported on bare-metal x86_64 macOS 26.x. RX 9070 (rev 0xC3) and non-kicker Radeon AI PRO R9700 / R9700S (1002:7551 rev 0xC0/0xC1) remain experimental pending hardware testing; on those cards, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
+        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机：RX 9070 XT（1002:7550 rev 0xC0）与 RX 9070 GRE（1002:7550 rev 0xC2）已正式支持；RX 9070（rev 0xC3）与非 kicker 版 Radeon AI PRO R9700 / R9700S（1002:7551 rev 0xC0/0xC1）仍为实验性支持，安装时请在 Garnet.app 中开启实验性 Navi 48 支持或给 garnetctl install 加上 --experimental-navi48。'
         ;;
     rdna4)
         SILICON_TAG="RDNA4"
         QUICKSTART_HEADER="Garnet ${VERSION} for RDNA 4"
-        SUPPORTED_GPU_EN="RX 9060 XT (1002:7590) on bare-metal x86_64 macOS 26.x. RX 9070 XT, RX 9070, RX 9070 GRE (1002:7550) and Radeon AI PRO R9700 (1002:7551) are experimental pending hardware testing. On those cards, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
-        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机，显卡为 RX 9060 XT（1002:7590）。RX 9070 XT、RX 9070、RX 9070 GRE（1002:7550）和 Radeon AI PRO R9700（1002:7551）尚未完成实机验证。安装时请在 Garnet.app 中启用实验性支持，或给 garnetctl install 加上 --experimental-navi48。'
+        SUPPORTED_GPU_EN="RX 9060 XT 8 GB / 16 GB (1002:7590), RX 9070 XT (1002:7550 rev 0xC0), and RX 9070 GRE (1002:7550 rev 0xC2) are formally supported on bare-metal x86_64 macOS 26.x. RX 9060 (1002:7590 rev 0xC7), RX 9070 (1002:7550 rev 0xC3), and non-kicker Radeon AI PRO R9700 / R9700S (1002:7551 rev 0xC0/0xC1) remain experimental pending hardware testing; on unverified Navi 48 cards, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48 to garnetctl install."
+        SUPPORTED_GPU_ZH='- 适用于运行 macOS 26.x 的 x86_64 物理机：RX 9060 XT 8 GB / 16 GB（1002:7590）、RX 9070 XT（1002:7550 rev 0xC0）与 RX 9070 GRE（1002:7550 rev 0xC2）已正式支持；RX 9060（1002:7590 rev 0xC7）、RX 9070（1002:7550 rev 0xC3）与非 kicker 版 Radeon AI PRO R9700 / R9700S（1002:7551 rev 0xC0/0xC1）仍为实验性支持；使用未实机验证的 Navi 48 显卡时，请在 Garnet.app 中开启实验性 Navi 48 支持或给 garnetctl install 加上 --experimental-navi48。'
         ;;
     *)
         echo "build-release-dmg.sh: unsupported TARGET_SILICON in $MANIFEST: $TARGET_SILICON" >&2
@@ -97,20 +100,147 @@ elif [ ! -L "$PAYLOAD_DIR/optional/GarnetVideoDecoder.appex" ] && [ -d "$PAYLOAD
     MEDIA_EXT_SRC="$PAYLOAD_DIR/optional/GarnetVideoDecoder.appex"
     echo "build-release-dmg: WARNING: embedding legacy in-payload MediaExtension ($MEDIA_EXT_SRC); rebuild payload with build-all.sh to avoid duplicating libvulkan_radeon.dylib inside Payload/." >&2
 fi
+if [ -z "$MEDIA_EXT_SRC" ] && [ "$(awk -F= '$1=="BUILD_MEDIA_EXT"{print $2; exit}' "$MANIFEST")" = "1" ]; then
+    echo "build-release-dmg.sh: payload MANIFEST.txt has BUILD_MEDIA_EXT=1 but GarnetVideoDecoder.appex was not found at $PAYLOAD_DIR/../GarnetVideoDecoder.appex; pass [media_ext_appex] or set GARNET_MEDIA_EXT_SRC" >&2
+    exit 1
+fi
+
+if [ "${SIGN:-0}" = "1" ] && [ -z "${GARNET_SIGN_CA_DIR:-}" ]; then
+    echo "build-release-dmg.sh: SIGN=1 requires GARNET_SIGN_CA_DIR pointing to Garnet Local Root CA material" >&2
+    exit 1
+fi
+if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+    [ -d "$GARNET_SIGN_CA_DIR" ] || { echo "build-release-dmg.sh: GARNET_SIGN_CA_DIR not found: $GARNET_SIGN_CA_DIR" >&2; exit 1; }
+    GARNET_SIGN_CA_DIR=$(cd "$GARNET_SIGN_CA_DIR" && pwd -P)
+    for ca_item in leaf.key.pem leaf.cert.pem intermediate.cert.pem root.cert.pem; do
+        [ -f "$GARNET_SIGN_CA_DIR/$ca_item" ] && [ ! -L "$GARNET_SIGN_CA_DIR/$ca_item" ] \
+            || { echo "build-release-dmg.sh: missing CA signing file: $GARNET_SIGN_CA_DIR/$ca_item" >&2; exit 1; }
+    done
+    command -v "${RCODESIGN:-rcodesign}" >/dev/null 2>&1 \
+        || { echo "build-release-dmg.sh: GARNET_SIGN_CA_DIR requires ${RCODESIGN:-rcodesign}" >&2; exit 1; }
+elif [ "$(awk -F= '$1=="TRUST_ANCHOR_ENABLED"{print $2; exit}' "$MANIFEST")" = "1" ]; then
+    echo "build-release-dmg: WARNING: payload has TRUST_ANCHOR_ENABLED=1 but GARNET_SIGN_CA_DIR is unset; Garnet.app and garnetctl will be ad-hoc signed." >&2
+fi
 
 APP_BUILD="$STAGE/app-build"
 echo "build-release-dmg: building x86_64 Garnet.app + garnetctl (with embedded release payload)..."
 make -C "$REPO_ROOT/src/garnet-app" clean all \
     GARNET_EMBED_PAYLOAD="$PAYLOAD_DIR" \
     GARNET_EMBED_MEDIA_EXT="$MEDIA_EXT_SRC" \
+    GARNET_SIGN_CA_DIR="${GARNET_SIGN_CA_DIR:-}" \
+    SIGN_IDENTITY="${SIGN_IDENTITY:-${SIGN_ID:--}}" \
+    RCODESIGN="${RCODESIGN:-rcodesign}" \
     BUILD="$APP_BUILD"
+
+verify_ca_signed_target() {
+    local target=$1 codesign_bin=${CODESIGN:-codesign} rcodesign_bin=${RCODESIGN:-rcodesign}
+    local info bin dylib dylib_dir executable_found=0
+    [ -e "$target" ] && [ ! -L "$target" ] \
+        || { echo "build-release-dmg: CA-signed target missing or symlink: $target" >&2; return 1; }
+    info=$("$codesign_bin" -dvv "$target" 2>&1) \
+        || { echo "build-release-dmg: codesign -dvv failed on $target" >&2; return 1; }
+    if printf '%s\n' "$info" | grep -q 'Signature=adhoc'; then
+        echo "build-release-dmg: $target remained ad-hoc signed despite GARNET_SIGN_CA_DIR" >&2
+        return 1
+    fi
+    if ! printf '%s\n' "$info" | grep -q '^Authority='; then
+        echo "build-release-dmg: $target missing CA Authority= chain" >&2
+        return 1
+    fi
+    if [ -d "$target" ]; then
+        for bin in "$target"/Contents/MacOS/*; do
+            [ -f "$bin" ] && [ ! -L "$bin" ] || continue
+            "$rcodesign_bin" verify "$bin" >/dev/null \
+                || { echo "build-release-dmg: rcodesign verify failed on $bin" >&2; return 1; }
+            if [[ "$bin" == *.dylib ]]; then
+                info=$("$codesign_bin" -dvv "$bin" 2>&1) \
+                    || { echo "build-release-dmg: codesign -dvv failed on $bin" >&2; return 1; }
+                if printf '%s\n' "$info" | grep -q 'Signature=adhoc'; then
+                    echo "build-release-dmg: $bin remained ad-hoc signed despite GARNET_SIGN_CA_DIR" >&2
+                    return 1
+                fi
+                printf '%s\n' "$info" | grep -q '^Authority=' \
+                    || { echo "build-release-dmg: $bin missing CA Authority= chain" >&2; return 1; }
+            else
+                executable_found=1
+            fi
+        done
+        [ "$executable_found" = 1 ] \
+            || { echo "build-release-dmg: CA-signed bundle missing executable: $target" >&2; return 1; }
+        for dylib_dir in "$target/Contents/Resources" "$target/Contents/Frameworks"; do
+            [ -d "$dylib_dir" ] || continue
+            while IFS= read -r -d '' dylib; do
+                "$rcodesign_bin" verify "$dylib" >/dev/null \
+                    || { echo "build-release-dmg: rcodesign verify failed on $dylib" >&2; return 1; }
+                info=$("$codesign_bin" -dvv "$dylib" 2>&1) \
+                    || { echo "build-release-dmg: codesign -dvv failed on $dylib" >&2; return 1; }
+                if printf '%s\n' "$info" | grep -q 'Signature=adhoc'; then
+                    echo "build-release-dmg: $dylib remained ad-hoc signed despite GARNET_SIGN_CA_DIR" >&2
+                    return 1
+                fi
+                printf '%s\n' "$info" | grep -q '^Authority=' \
+                    || { echo "build-release-dmg: $dylib missing CA Authority= chain" >&2; return 1; }
+            done < <(LC_ALL=C find "$dylib_dir" -maxdepth 2 -type f -name '*.dylib' -print0)
+        done
+    else
+        "$rcodesign_bin" verify "$target" >/dev/null \
+            || { echo "build-release-dmg: rcodesign verify failed on $target" >&2; return 1; }
+    fi
+}
 
 codesign --verify --deep --strict "$APP_BUILD/Garnet.app"
 codesign --verify --strict "$APP_BUILD/Garnet.app/Contents/Resources/garnetctl"
+if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+    verify_ca_signed_target "$APP_BUILD/Garnet.app"
+    verify_ca_signed_target "$APP_BUILD/Garnet.app/Contents/Resources/garnetctl"
+fi
 if [ -n "$MEDIA_EXT_SRC" ]; then
     EMBEDDED_APPEX="$APP_BUILD/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex"
     [ -d "$EMBEDDED_APPEX" ] || { echo "build-release-dmg: embedded GarnetVideoDecoder.appex missing after app build" >&2; exit 1; }
-    codesign --verify --strict "$EMBEDDED_APPEX"
+    codesign --verify --deep --strict "$EMBEDDED_APPEX"
+    APPEX_ENT=$(codesign -d --entitlements :- "$EMBEDDED_APPEX" 2>/dev/null) \
+        || { echo "build-release-dmg: failed to inspect entitlements on embedded GarnetVideoDecoder.appex" >&2; exit 1; }
+    printf '%s\n' "$APPEX_ENT" | grep -q 'com.apple.security.app-sandbox' \
+        || { echo "build-release-dmg: embedded GarnetVideoDecoder.appex missing com.apple.security.app-sandbox entitlement" >&2; exit 1; }
+    printf '%s\n' "$APPEX_ENT" | grep -q 'com.apple.developer.mediaextension.videodecoder' \
+        || { echo "build-release-dmg: embedded GarnetVideoDecoder.appex missing com.apple.developer.mediaextension.videodecoder entitlement" >&2; exit 1; }
+    if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        verify_ca_signed_target "$EMBEDDED_APPEX"
+    fi
+fi
+if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+    EMBEDDED_PAYLOAD="$APP_BUILD/Garnet.app/Contents/Resources/Payload"
+    for shipped_bin in \
+        "$EMBEDDED_PAYLOAD/garnetctl" \
+        "$EMBEDDED_PAYLOAD/native-bundle-check" \
+        "$EMBEDDED_PAYLOAD/mtlprobe-direct" \
+        "$EMBEDDED_PAYLOAD/garnettest" \
+        "$EMBEDDED_PAYLOAD/coreml-check" \
+        "$EMBEDDED_PAYLOAD/optional/opencl/libgarnetopencl.dylib" \
+        "$EMBEDDED_PAYLOAD/optional/afmf/libgarnet_afmf_layer.dylib" \
+        "$EMBEDDED_PAYLOAD/optional/vulkan/libvulkan.1.dylib" \
+        "$EMBEDDED_PAYLOAD/optional/vulkan/garnet-mvk-bridge/libMoltenVK.dylib" \
+        "$EMBEDDED_PAYLOAD/optional/gl/garnet-gl-test"; do
+        [ -f "$shipped_bin" ] && [ ! -L "$shipped_bin" ] || continue
+        verify_ca_signed_target "$shipped_bin"
+    done
+    if [ -d "$EMBEDDED_PAYLOAD/optional/gl" ]; then
+        while IFS= read -r -d '' gl_dylib; do
+            verify_ca_signed_target "$gl_dylib"
+        done < <(LC_ALL=C find "$EMBEDDED_PAYLOAD/optional/gl" -maxdepth 1 -type f -name '*.dylib' -print0)
+    fi
+    for shipped_bundle in \
+        "$EMBEDDED_PAYLOAD/optional/GarnetDisplayAudio.driver" \
+        "$EMBEDDED_PAYLOAD/optional/GarnetVADriver.bundle"; do
+        [ -d "$shipped_bundle" ] && [ ! -L "$shipped_bundle" ] || continue
+        verify_ca_signed_target "$shipped_bundle"
+    done
+    if [ -f "$EMBEDDED_PAYLOAD/GarnetMetal.bundle.tar" ]; then
+        METAL_AUDIT="$STAGE/ca-audit-metal"
+        mkdir -p "$METAL_AUDIT"
+        tar -xf "$EMBEDDED_PAYLOAD/GarnetMetal.bundle.tar" -C "$METAL_AUDIT"
+        verify_ca_signed_target "$METAL_AUDIT/GarnetMetal.bundle"
+    fi
 fi
 (cd "$APP_BUILD/Garnet.app/Contents/Resources/Payload" && shasum -a 256 -c SHA256SUMS >/dev/null) \
     || { echo "build-release-dmg: embedded Payload SHA256SUMS verification failed after app signing" >&2; exit 1; }
@@ -136,7 +266,7 @@ ${QUICKSTART_HEADER}
    IMPORTANT - macOS Software Update Warning:
    - Before installing any macOS Software Update (including minor/point updates), disable
      Garnet (boot-arg garnet=0) or uninstall it first. macOS updates rebuild the Kernel
-     Collection and can invalidate GarnetAccel's 14-class layout fingerprint and
+     Collection and can invalidate GarnetAccel's 15-class layout fingerprint and
      IOPCIFamily UUID until a matching layout variant is verified.
 
 2. Gatekeeper Launch (Ad-Hoc Signed App)
@@ -147,14 +277,17 @@ ${QUICKSTART_HEADER}
 3. Install Modes & Strict Kext Separation (DO NOT mix AuxKC and BootKC kexts!)
    - Default Mode — AuxKC (SSV-Sealed, SIP 0x0003 / <03000000>):
        * OpenCore EFI/OC/Kexts/: GarnetPCIBarCompat.kext (enabled for Full-BAR 8/16/32 GiB; disable/omit in 256 MiB Small-BAR),
+         optional SMCGarnetGPU.kext (placed after VirtualSMC.kext in order Lilu.kext -> VirtualSMC.kext -> SMCGarnetGPU.kext;
+         auto-enabled only when both Lilu.kext and VirtualSMC.kext are enabled, otherwise staged with Enabled=false),
          and in AMFIAnchor mode (auto-selected when CA-signed payload + Lilu.kext are present, no amfi=0x80):
          Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext (all before AMFIPass.kext if used).
-       * macOS /Library/Extensions/ (AuxKC): ONLY Garnet.kext + GarnetAccel.kext (NEVER place AuxKC builds in EFI/OC/Kexts/).
+       * macOS /Library/Extensions/ (AuxKC): ONLY Garnet.kext + GarnetHDAU.kext + GarnetAccel.kext (NEVER place AuxKC builds in EFI/OC/Kexts/).
        * Post-update AuxKC recovery: run sudo garnetctl rebuild-aux (or "Rebuild AuxKC..." in Garnet.app) after macOS 26.x point updates.
    - Full SIP Mode — BootKC (SIP 0x00000000 / <00000000>, SSV Sealed, zero AuxKC):
-       * OpenCore EFI/OC/Kexts/ (exact load order): Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext -> (user kexts) ->
-         GarnetPCIBarCompat.kext (Full-BAR only) -> Garnet.kext -> GarnetAccel.kext (MinKernel=24.0.0, MaxKernel=25.99.99).
-         Requires late-binding kext bundles carrying GarnetBootKCLateBind=true (no IOGraphicsFamily / IOAcceleratorFamily2 links).
+       * OpenCore EFI/OC/Kexts/ (exact load order): Lilu.kext -> AMFIAnchor.kext -> GarnetAnchorInjector.kext -> (user kexts;
+         Lilu.kext -> VirtualSMC.kext -> SMCGarnetGPU.kext if SMC plugin is used) ->
+         GarnetPCIBarCompat.kext (Full-BAR only) -> Garnet.kext -> GarnetHDAU.kext -> GarnetAccel.kext (MinKernel=24.0.0, MaxKernel=25.99.99).
+         Requires late-binding kext bundles carrying GarnetBootKCLateBind=true (no IOGraphicsFamily / IOAcceleratorFamily2 / Lilu links).
        * macOS Data volume only: GarnetMetal.bundle, externalized firmware under /Library/Application Support/Garnet/firmware/,
          native tools/LaunchDaemons, and optional Vulkan ICD. Never modifies /Library/Extensions/ or AuxiliaryKernelExtensions.kc.
    - OpenCore EFI/OC/Tools/: GarnetRecover.efi (registered in Misc -> Tools with FullNvramAccess=true, RealPath=true, TextMode=true; [1] writes zero ESP files, [2] restores validated pre-Garnet baseline on the booted ESP before uninstall).
@@ -171,9 +304,10 @@ ${QUICKSTART_HEADER}
    c) In AuxKC mode, if Preflight showed "SIP SETUP NEEDED", reboot once so csr-active-config = <03000000> takes effect.
       (In Full SIP BootKC mode, Data-volume install runs directly under 0x00000000; if upgrading from an older AuxKC install,
       remove /Library/Extensions/Garnet*.kext while 0x0003 is still active before switching to 0x00000000.)
-   d) Click "Install / Upgrade Driver..." (Vulkan ICD stays OFF by default unless checked; upgrades from v0.1.0 automatically migrate app-denylist.txt to /Library/Application Support/Garnet/native and clean up legacy runtime files), then reboot.
-   e) If GarnetVideoDecoder.appex is embedded in Garnet.app, launch /Applications/Garnet.app once and enable it in
-      System Settings -> General -> Login Items & Extensions -> Media Extensions for system-wide AV1/VP9 hardware decode.
+   d) Click "Install / Upgrade Driver..." (Vulkan ICD is enabled by default and can be unchecked; upgrades from v0.1.0 automatically migrate app-denylist.txt to /Library/Application Support/Garnet/native and clean up legacy runtime files), then reboot.
+   e) AV1/VP9 Hardware Decode (MediaExtension): Garnet.app embeds GarnetVideoDecoder.appex and registers it with macOS automatically on launch and install.
+      Because macOS leaves third-party MediaExtensions off by default under SIP, enable Garnet Video Decoder once in
+      System Settings -> General -> Login Items & Extensions -> Media Extensions (or click "Open Login Items & Extensions..." inside Garnet.app).
 
 5. Emergency Recovery, Boot Watchdog, Kill-Switches & VideoToolbox Helper
    - Automatic boot watchdog:
@@ -195,7 +329,8 @@ ${QUICKSTART_HEADER}
        garnet-vt=0            Disable kernel VideoToolbox VCN routing (default ON)
        garnet-gva=0           Disable AppleGVA IORegistry advertisement and VT/replayd MACF allowlist for GarnetVADriver.bundle (default ON)
        garnet-s3=1 / =0       Opt-in ACPI S3 deep sleep (default OFF; default prevents idle sleep and S3)
-       garnet-dual-display=1  Opt-in experimental automatic DP + HDMI dual display
+       garnet-dual-display=0  Disable automatic DP + HDMI dual display (default ON)
+       garnet-mes-umq=0       Disable MES 12.1 user-mode queues and fall back to KCQ (default ON)
    - Optional VideoToolbox bridge launcher (when libgarnetvt.dylib is bundled):
        /Applications/Garnet.app/Contents/Resources/garnetctl vt-run -- <command> [args...]
 
@@ -214,17 +349,17 @@ ${QUICKSTART_HEADER}
 快速安装提示（简体中文）
 ${SUPPORTED_GPU_ZH}
 - 在主板 BIOS 中开启 Above 4G Decoding 和 Re-Size BAR，关闭 CSM。
-- 重要提示（macOS 系统更新警告）：在安装任何 macOS 系统更新（包括小版本更新）之前，请先通过启动参数 garnet=0 禁用 Garnet 或先卸载驱动。系统更新会重建 Kernel Collection，可能导致 GarnetAccel 的 14 类布局指纹与 IOPCIFamily UUID 失效，需等待对应版本变体验证后再重新启用。
+- 重要提示（macOS 系统更新警告）：在安装任何 macOS 系统更新（包括小版本更新）之前，请先通过启动参数 garnet=0 禁用 Garnet 或先卸载驱动。系统更新会重建 Kernel Collection，可能导致 GarnetAccel 的 15 类布局指纹与 IOPCIFamily UUID 失效，需等待对应版本变体验证后再重新启用。
 - 首次打开如遇 Gatekeeper 提示，执行：xattr -dr com.apple.quarantine /Applications/Garnet.app 或右键“打开”。
 - 安装模式与严格路径区分：
-  * 默认 AuxKC 模式（SIP 0x0003 / <03000000>，保持 SSV 密封）：EFI/OC/Kexts/ 仅放 GarnetPCIBarCompat.kext（Full-BAR 启用）及信任锚模式下的 Lilu -> AMFIAnchor -> GarnetAnchorInjector.kext；Garnet.kext 与 GarnetAccel.kext 仅由 Garnet.app 装入 /Library/Extensions/ 并重建 AuxKC，切勿将 AuxKC 版 kext 放入 EFI。小版本更新后可用 sudo garnetctl rebuild-aux 一键重建 AuxKC。
-  * 完整 SIP BootKC 模式（SIP 0x00000000 / <00000000>，零 AuxKC）：使用带 GarnetBootKCLateBind=true 的延迟绑定 Garnet.kext 与 GarnetAccel.kext，按 Lilu -> AMFIAnchor -> GarnetAnchorInjector -> 用户 kext -> GarnetPCIBarCompat -> Garnet -> GarnetAccel 顺序放入 EFI/OC/Kexts/，数据卷仅写入 GarnetMetal.bundle、外置固件（/Library/Application Support/Garnet/firmware/）与工具，不修改 /Library/Extensions/。
+  * 默认 AuxKC 模式（SIP 0x0003 / <03000000>，保持 SSV 密封）：EFI/OC/Kexts/ 放 GarnetPCIBarCompat.kext（Full-BAR 启用）、信任锚模式下的 Lilu -> AMFIAnchor -> GarnetAnchorInjector.kext，以及可选的 SMCGarnetGPU.kext（顺序 Lilu -> VirtualSMC -> SMCGarnetGPU，仅在 Lilu 与 VirtualSMC 均启用时自动启用，否则 Enabled=false）；Garnet.kext、GarnetHDAU.kext 与 GarnetAccel.kext 仅由 Garnet.app 装入 /Library/Extensions/ 并重建 AuxKC，切勿将 AuxKC 版 kext 放入 EFI。小版本更新后可用 sudo garnetctl rebuild-aux 一键重建 AuxKC。
+  * 完整 SIP BootKC 模式（SIP 0x00000000 / <00000000>，零 AuxKC）：使用带 GarnetBootKCLateBind=true 的延迟绑定 Garnet.kext、GarnetHDAU.kext 与 GarnetAccel.kext，按 Lilu -> AMFIAnchor -> GarnetAnchorInjector -> 用户 kext（可选 Lilu -> VirtualSMC -> SMCGarnetGPU）-> GarnetPCIBarCompat -> Garnet -> GarnetHDAU -> GarnetAccel 顺序放入 EFI/OC/Kexts/，数据卷仅写入 GarnetMetal.bundle、外置固件（/Library/Application Support/Garnet/firmware/）与工具，不修改 /Library/Extensions/。
   * GarnetRecover.efi 放 EFI/OC/Tools/。
 - 手动挂载 EFI 分区后，在“OpenCore Assistant”选择对应模式点击“Configure OpenCore...”即可自动保存首次基线备份并更新 config.plist（检测到 Lilu.kext 且载荷带 CA 签名时默认启用无 amfi=0x80 的 AMFIAnchor 模式，保留 Legacy amfi=0x80 回退），程序绝不自动挂载 ESP。
-- 若镜像内的 Garnet.app 已内嵌 GarnetVideoDecoder.appex，拖入 /Applications 后打开一次应用，并在“系统设置 -> 通用 -> 登录项与扩展 -> 媒体扩展”中启用即可获得系统级 AV1/VP9 硬件解码。
+- AV1/VP9 硬件解码（MediaExtension）：Garnet.app 默认内嵌 GarnetVideoDecoder.appex，并在启动和安装后自动向 macOS 注册。由于 macOS 在 SIP 下默认关闭第三方媒体扩展，请将 Garnet.app 拖入 /Applications 打开一次，并在“系统设置 -> 通用 -> 登录项与扩展 -> 媒体扩展”中启用 Garnet Video Decoder（或直接在 Garnet.app 内点击“Open Login Items & Extensions...”）。
 - 应急恢复与看门狗：连续两次启动未完成时，第三次启动会自动停用加速进入安全桌面，可在“Status & Denylist”点击重置或执行 sudo garnetctl watchdog reset 后重启；
   也可在 OpenCore 启动菜单选择“Garnet: Safe Boot & Recovery”：[1] 单次安全启动（仅写 NVRAM，保留 Full-BAR 兼容，不改 ESP），[2] 安全启动并卸载（在启动 ESP 校验后恢复基线并先备份，再卸载系统盘文件）。
-- 常用启动参数开关：garnet=0、garnet-aux=0、garnet-rebar-compat=0、garnet-watchdog=0、garnet-apps-allowlist=1、garnet-apps=0、garnet-vcn=0、garnet-vcn-dpg=0、garnet-vt=0、garnet-gva=0、garnet-s3=1、garnet-dual-display=1；若载荷包含 libgarnetvt.dylib，可通过 garnetctl vt-run -- <command> 启用 VideoToolbox 桥接。
+- 常用启动参数开关：garnet=0、garnet-aux=0、garnet-rebar-compat=0、garnet-watchdog=0、garnet-apps-allowlist=1、garnet-apps=0、garnet-vcn=0、garnet-vcn-dpg=0、garnet-vt=0、garnet-gva=0、garnet-s3=1、garnet-dual-display=0、garnet-mes-umq=0；若载荷包含 libgarnetvt.dylib，可通过 garnetctl vt-run -- <command> 启用 VideoToolbox 桥接。
 - 许可证与 LGPL-3.0 第 4 条声明：Garnet 主体采用 MIT 许可（见 LICENSE），AMD 固件见 LICENSE.amdgpu，第三方声明见 THIRD-PARTY-LICENSES.txt。GarnetMetal.bundle 动态加载基于 LGPL-3.0-or-later 许可的 libgarnetxlate.dylib，本镜像随附完整 LICENSE-LGPL-3.0 与 LICENSE-GPL-3.0 文本；对应源码位于 https://github.com/InSnh-Gd/metal2vulkan（garnet-v02 分支，具体提交记录于 deps/deps.lock 与 MANIFEST.txt），可按 LGPL-3.0 §4(d)(1) 自行编译并替换接口兼容版本。
 EOF
 

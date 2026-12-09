@@ -8,55 +8,86 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "amd/garnet_boot_default_pure.h"
 #include "dcn41_modeset.h"
 #include "dp_edid_aux.h"
 #include "edid_modes_pure.h"
 
 namespace rdna4vrr {
 
-// ---- Opt-in boot-arg policy (`garnet-vrr=1`, default OFF) ----
+// ---- Default-ON boot-arg policy (`garnet-vrr`, explicit `=0` disables) ----
 inline bool boot_arg_enabled(bool present, uint32_t value) {
-	return present && value != 0u;
+	return garnetboot::on_unless_zero(present, value);
 }
 
 // ---- DCN 4.01 OTG / VPG / DP / HDMI VRR register offsets (DMU segment 2, dcn_4_1_0_offset.h) ----
-constexpr uint32_t kMaxOtgInstances         = 4u;
-constexpr uint32_t kMaxDigInstances         = 4u;
-constexpr uint32_t kSeg2OtgStride           = rdna4modeset::kSeg2OtgStride;     // 0x0080u
-constexpr uint32_t kSeg2DigStride           = rdna4modeset::kSeg2DigStride;     // 0x0124u
-constexpr uint32_t kSeg2Otg0VTotal          = rdna4modeset::kSeg2Otg0VTotal;    // 0x1b2fu
-constexpr uint32_t kSeg2Otg0VTotalMin       = rdna4modeset::kSeg2Otg0VTotalMin; // 0x1b30u
-constexpr uint32_t kSeg2Otg0VTotalMax       = rdna4modeset::kSeg2Otg0VTotalMax; // 0x1b31u
-constexpr uint32_t kSeg2Otg0VTotalControl   = 0x1b33u; // OTG0_OTG_V_TOTAL_CONTROL (abs 0x4ff3)
-constexpr uint32_t kSeg2Dp0SecCntl          = rdna4modeset::kSeg2Dp0SecCntl;    // 0x2141u
-constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl0 = 0x20a5u; // DIG0_HDMI_GENERIC_PACKET_CONTROL0 (GSP4)
+constexpr uint32_t kMaxOtgInstances          = 4u;
+constexpr uint32_t kMaxDigInstances          = 4u;
+constexpr uint32_t kSeg2OtgStride            = rdna4modeset::kSeg2OtgStride;     // 0x0080u
+constexpr uint32_t kSeg2DigStride            = rdna4modeset::kSeg2DigStride;     // 0x0124u
+constexpr uint32_t kSeg2Otg0VTotal           = rdna4modeset::kSeg2Otg0VTotal;    // 0x1b2fu
+constexpr uint32_t kSeg2Otg0VTotalMin        = rdna4modeset::kSeg2Otg0VTotalMin; // 0x1b30u
+constexpr uint32_t kSeg2Otg0VTotalMax        = rdna4modeset::kSeg2Otg0VTotalMax; // 0x1b31u
+constexpr uint32_t kSeg2Otg0VTotalControl    = 0x1b33u; // OTG0_OTG_V_TOTAL_CONTROL (abs 0x4ff3)
+constexpr uint32_t kSeg2Otg0TrigaCntl        = 0x1b3bu; // OTG0_OTG_TRIGA_CNTL (abs 0x4ffb)
+constexpr uint32_t kSeg2Otg0TrigaManualTrig  = 0x1b3cu; // OTG0_OTG_TRIGA_MANUAL_TRIG (abs 0x4ffc)
+constexpr uint32_t kSeg2Otg0MasterLock       = rdna4modeset::kSeg2Otg0MasterLock; // 0x1b89u
+constexpr uint32_t kSeg2Otg0GlobalCtrl2      = 0x1b90u; // OTG0_OTG_GLOBAL_CONTROL2 (abs 0x5050)
+constexpr uint32_t kSeg2Otg0ManualFlowControl = 0x1b94u; // OTG0_OTG_MANUAL_FLOW_CONTROL (abs 0x5054)
+constexpr uint32_t kSeg2Dp0SecCntl           = rdna4modeset::kSeg2Dp0SecCntl;    // 0x2141u
+constexpr uint32_t kSeg2Dp0SecCntl1          = 0x2142u; // DP0_DP_SEC_CNTL1 (abs 0x5602)
+constexpr uint32_t kSeg2Dp0SecCntl5          = 0x216cu; // DP0_DP_SEC_CNTL5 (abs 0x562c)
+constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl0  = 0x20a5u; // DIG0_HDMI_GENERIC_PACKET_CONTROL0 (GSP4)
+constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl3  = 0x20abu; // DIG0_HDMI_GENERIC_PACKET_CONTROL3 (GSP4 line)
 
 // OTG_V_TOTAL_MIN / OTG_V_TOTAL_MAX hardware field width (15-bit, 0-based count: max 32767 -> 32768 lines).
-constexpr uint32_t kOtgVTotalRegMask        = 0x00007fffu;
-constexpr uint32_t kOtgVTotalMaxLines       = 32768u;
+constexpr uint32_t kOtgVTotalRegMask         = 0x00007fffu;
+constexpr uint32_t kOtgVTotalMaxLines        = 32768u;
 
 // OTG_V_TOTAL_CONTROL bitfields (dcn_4_1_0_sh_mask.h).
-constexpr uint32_t kOtgVTotalMinSel         = (1u << 0);  // OTG_V_TOTAL_MIN_SEL [0]
-constexpr uint32_t kOtgVTotalMaxSel         = (1u << 1);  // OTG_V_TOTAL_MAX_SEL [1]
-constexpr uint32_t kOtgForceLockOnEvent     = (1u << 4);  // OTG_FORCE_LOCK_ON_EVENT [4]
-constexpr uint32_t kOtgSetVTotalMinMaskBits = 0xffff0000u; // OTG_SET_V_TOTAL_MIN_MASK [31:16]
-constexpr uint32_t kOtgVrrCtrlManagedMask   = kOtgVTotalMinSel | kOtgVTotalMaxSel |
-                                              kOtgForceLockOnEvent | kOtgSetVTotalMinMaskBits;
+// On DCN 4.0.1, OTG_SET_V_TOTAL_MIN_MASK is always enabled; bit 17 ((1 << 1) << 16) selects TRIGA.
+constexpr uint32_t kOtgVTotalMinSel          = (1u << 0);  // OTG_V_TOTAL_MIN_SEL [0]
+constexpr uint32_t kOtgVTotalMaxSel          = (1u << 1);  // OTG_V_TOTAL_MAX_SEL [1]
+constexpr uint32_t kOtgForceLockOnEvent      = (1u << 4);  // OTG_FORCE_LOCK_ON_EVENT [4]
+constexpr uint32_t kOtgSetVTotalMinMaskBits  = 0xffff0000u; // OTG_SET_V_TOTAL_MIN_MASK [31:16]
+constexpr uint32_t kOtgSetVTotalMinMaskTrigA = (1u << 1) << 16; // 0x00020000u (TRIGA event)
+constexpr uint32_t kOtgVrrCtrlManagedMask    = kOtgVTotalMinSel | kOtgVTotalMaxSel |
+                                               kOtgForceLockOnEvent | kOtgSetVTotalMinMaskBits;
 
-// VPG slots allocated to VRR (disjoint from HDR10 slots 0 & 3 and DSC PPS slots 11..14).
-constexpr uint32_t kVpgSlotFreeSyncSpd      = 4u;
-constexpr uint32_t kVpgSlotDpAdaptiveSync   = 5u;
+// OTG_TRIGA_CNTL, OTG_GLOBAL_CONTROL2, and OTG_MASTER_UPDATE_LOCK bitfields (dcn_4_1_0_sh_mask.h).
+constexpr uint32_t kOtgTrigaSourceManual             = 22u;         // OTG_TRIGA_SOURCE_SELECT [4:0] = 22
+constexpr uint32_t kOtgTrigaPipeShift                = 5u;          // OTG_TRIGA_SOURCE_PIPE_SELECT [7:5]
+constexpr uint32_t kOtgTrigaRisingEdge               = (1u << 16);  // OTG_TRIGA_RISING_EDGE_DETECT_CNTL [17:16] = 1
+constexpr uint32_t kOtgTrigaClear                    = (1u << 31);  // OTG_TRIGA_CLEAR [31] = 1
+constexpr uint32_t kOtgMasterLockStatusMask          = (1u << 8);   // UPDATE_LOCK_STATUS [8]
+constexpr uint32_t kOtgGlobalCtrl2ManualFlowSelShift = 16u;         // MANUAL_FLOW_CONTROL_SEL [18:16]
+constexpr uint32_t kOtgGlobalCtrl2ManualFlowSelMask  = (7u << 16);  // 0x00070000u
 
-// DP_SEC_CNTL bits for VPG slots 4 & 5 (dcn_4_1_0_sh_mask.h).
-constexpr uint32_t kDpSecStreamEnable       = rdna4modeset::kDpSecStreamEnable; // bit 0
-constexpr uint32_t kDpSecGsp4Enable         = (1u << 24); // DP_SEC_GSP4_ENABLE [24] (VPG slot 4)
-constexpr uint32_t kDpSecGsp5Enable         = (1u << 25); // DP_SEC_GSP5_ENABLE [25] (VPG slot 5)
-constexpr uint32_t kDpSecVrrBitsMask        = kDpSecGsp4Enable | kDpSecGsp5Enable;
+// VPG slots allocated to VRR (disjoint from HDR10 slots 0 & 3, DSC PPS slots 11..14,
+// and reserved DP Send Immediate slot 4).
+constexpr uint32_t kVpgSlotDpFreeSyncSpd     = 2u; // DP AMD FreeSync SPD (GSP2)
+constexpr uint32_t kVpgSlotHdmiFreeSyncSpd   = 4u; // HDMI FreeSync SPD (GENERIC4)
+constexpr uint32_t kVpgSlotDpAdaptiveSync    = 5u; // DP 2.0 Adaptive-Sync SDP (GSP5)
 
-// DIG_HDMI_GENERIC_PACKET_CONTROL0 bits for VPG generic packet 4 (dcn_4_1_0_sh_mask.h).
-constexpr uint32_t kHdmiGeneric4Send        = (1u << 16); // HDMI_GENERIC4_SEND [16]
-constexpr uint32_t kHdmiGeneric4Cont        = (1u << 17); // HDMI_GENERIC4_CONT [17]
-constexpr uint32_t kHdmiGeneric4Mask        = kHdmiGeneric4Send | kHdmiGeneric4Cont;
+// DP_SEC_CNTL / DP_SEC_CNTL1 / DP_SEC_CNTL5 bits (dcn_4_1_0_sh_mask.h).
+constexpr uint32_t kDpSecStreamEnable        = rdna4modeset::kDpSecStreamEnable; // bit 0
+constexpr uint32_t kDpSecGsp2Enable          = (1u << 22); // DP_SEC_GSP2_ENABLE [22] (VPG slot 2)
+constexpr uint32_t kDpSecGsp5Enable          = (1u << 25); // DP_SEC_GSP5_ENABLE [25] (VPG slot 5)
+constexpr uint32_t kDpSecVrrBitsMask         = kDpSecGsp2Enable | kDpSecGsp5Enable;
+constexpr uint32_t kDpSecCntl1Gsp5LineRef    = (1u << 13); // DP_SEC_GSP5_LINE_REFERENCE [13] (1=REFER_TO_OTG_SOF)
+constexpr uint32_t kDpSecCntl5Gsp5LineNumMask = 0x0000ffffu; // DP_SEC_GSP5_LINE_NUM [15:0]
+constexpr uint32_t kDpSecGsp5LineNum         = 2u;
+
+// DIG_HDMI_GENERIC_PACKET_CONTROL0 / CONTROL3 bits for VPG generic packet 4 (dcn_4_1_0_sh_mask.h).
+constexpr uint32_t kHdmiGeneric4Send         = (1u << 16); // HDMI_GENERIC4_SEND [16]
+constexpr uint32_t kHdmiGeneric4Cont         = (1u << 17); // HDMI_GENERIC4_CONT [17]
+constexpr uint32_t kHdmiGeneric4Mask         = kHdmiGeneric4Send | kHdmiGeneric4Cont;
+constexpr uint32_t kHdmiGeneric4LineMask     = 0x0000ffffu; // HDMI_GENERIC4_LINE [15:0]
+constexpr uint32_t kHdmiGeneric4LineNum      = 2u;
+
+// DPCD 0x00107 (DOWNSPREAD_CTRL) Adaptive-Sync MSA timing ignore bit.
+constexpr uint32_t kDpcdDownspreadCtrl       = 0x0107u;
+constexpr uint8_t  kDpcdIgnoreMsaTimingParam = 0x80u; // bit 7: IGNORE_MSA_TIMING_PARAM
 
 // Sanity bounds for EDID VRR range validation (Hz).
 constexpr uint32_t kVrrMinSaneHz            = 20u;
@@ -81,7 +112,8 @@ struct VrrCaps {
 	uint8_t amdVsdbFlags;
 	bool hasHdmiForumVrr;
 	bool hasContinuousFreq;
-	bool dpAdaptiveSyncCapable; // DPCD 0x0007 bit 6 (MSA_TIMING_PAR_IGNORE_EN)
+	bool dpAdaptiveSyncCapable;    // DPCD 0x0007 bit 6 (MSA_TIMING_PAR_IGNORE_EN)
+	bool dpAdaptiveSyncSdpSupported; // DPCD 0x2214 bit 0 (ADAPTIVE_SYNC_SDP_SUPPORTED)
 };
 
 struct VrrTimingBounds {
@@ -114,9 +146,13 @@ inline const char *sourceName(VrrSource src) {
 }
 
 // Parse EDID base block 0xFD Display Range Limits, CTA-861 AMD FreeSync VSDB (OUI 0x00001A),
-// and CTA-861 HDMI Forum VSDB (OUI 0xC45DD8). Fails closed on null, truncated, or corrupt EDID.
+// and CTA-861 HDMI Forum VSDB (OUI 0xC45DD8). On DisplayPort outputs (`isDpOutput == true`),
+// VESA DP Adaptive-Sync requires DPCD 0x0007[6] (`dpcdMsaTimingParIgnore == true`) even when
+// an AMD FreeSync VSDB is present. Fails closed on null, truncated, or corrupt EDID.
 inline bool parseEdidVrrCaps(const uint8_t *edid, size_t len, VrrCaps *out,
-                             bool dpcdMsaTimingParIgnore = false) {
+                             bool dpcdMsaTimingParIgnore = false,
+                             bool dpcdAdaptiveSyncSdp = false,
+                             bool isDpOutput = false) {
 	if (!out) return false;
 	*out = VrrCaps {};
 	if (!edid || len < rdna4edidmodes::BlockSize || !rdna4edidmodes::baseBlockValid(edid)) {
@@ -124,6 +160,7 @@ inline bool parseEdidVrrCaps(const uint8_t *edid, size_t len, VrrCaps *out,
 	}
 	out->valid = true;
 	out->dpAdaptiveSyncCapable = dpcdMsaTimingParIgnore;
+	out->dpAdaptiveSyncSdpSupported = dpcdMsaTimingParIgnore && dpcdAdaptiveSyncSdp;
 	// EDID 1.4 Feature Support byte 24 bit 0 indicates continuous frequency display.
 	out->hasContinuousFreq = (edid[24] & 0x01u) != 0u;
 
@@ -190,22 +227,25 @@ inline bool parseEdidVrrCaps(const uint8_t *edid, size_t len, VrrCaps *out,
 	}
 
 	// Prioritize explicit VRR VSDBs over generic EDID 0xFD range limits.
-	if (out->hasAmdVsdb) {
-		out->supported = true;
-		out->source = VrrSource::AmdFreeSyncVsdb;
-		out->vMinHz = amdMinHz;
-		out->vMaxHz = amdMaxHz;
-	} else if (out->hasHdmiForumVrr) {
-		out->supported = true;
-		out->source = VrrSource::HdmiForumVsdb;
-		out->vMinHz = hfMinHz;
-		out->vMaxHz = hfMaxHz;
-	} else if (rangeMinHz > 0u && rangeMaxHz > 0u &&
-	           (out->hasContinuousFreq || out->dpAdaptiveSyncCapable)) {
-		out->supported = true;
-		out->source = VrrSource::EdidRangeLimits;
-		out->vMinHz = rangeMinHz;
-		out->vMaxHz = rangeMaxHz;
+	// On DisplayPort, fail closed unless the sink advertises DPCD 0x0007[6] (MSA_TIMING_PAR_IGNORE_EN).
+	if (!isDpOutput || out->dpAdaptiveSyncCapable) {
+		if (out->hasAmdVsdb) {
+			out->supported = true;
+			out->source = VrrSource::AmdFreeSyncVsdb;
+			out->vMinHz = amdMinHz;
+			out->vMaxHz = amdMaxHz;
+		} else if (!isDpOutput && out->hasHdmiForumVrr) {
+			out->supported = true;
+			out->source = VrrSource::HdmiForumVsdb;
+			out->vMinHz = hfMinHz;
+			out->vMaxHz = hfMaxHz;
+		} else if (rangeMinHz > 0u && rangeMaxHz > 0u &&
+		           (out->dpAdaptiveSyncCapable || (!isDpOutput && out->hasContinuousFreq))) {
+			out->supported = true;
+			out->source = VrrSource::EdidRangeLimits;
+			out->vMinHz = rangeMinHz;
+			out->vMaxHz = rangeMaxHz;
+		}
 	}
 
 	return true;
@@ -268,27 +308,30 @@ inline VrrTimingBounds computeVrrTimingBounds(const rdna4edidmodes::DetailedTimi
 	return out;
 }
 
-// Pack 36-byte DP 1.4a / DP 2.0 Adaptive-Sync SDP (HB1 = 0x22, rev 2).
+// Pack 36-byte VESA DP 2.0 Adaptive-Sync SDP rev 2 (VPG slot 5, gated on DPCD 0x2214[0]).
+// Matches VESA DP 2.0 Table 2-126 / AMD DC mod_build_adaptive_sync_infopacket_v2:
+//   HB0=0x00, HB1=0x22 (DP_SDP_ADAPTIVE_SYNC), HB2=0x02 (rev 2), HB3=0x09 (length code 9)
+//   DB0=operation mode (0x01=AVT, 0x00=FAVT),
+//   DB1=vTotalMin LSB, DB2=vTotalMin MSB, DB3..DB6=0 (no duration inc/dec).
 inline void packDpAdaptiveSyncSdp(const VrrTimingBounds &bounds, bool enabled, uint8_t out[36]) {
 	if (!out) return;
 	memset(out, 0, 36u);
 	out[0] = 0x00u; // HB0: SDP ID
 	out[1] = 0x22u; // HB1: DP_SDP_ADAPTIVE_SYNC
-	out[2] = 0x02u; // HB2: Revision 2 (Adaptive-Sync SDP with target RR / operation mode)
-	out[3] = 0x08u; // HB3: Payload length encoding (8 bytes DB0..DB7)
+	out[2] = 0x02u; // HB2: Adaptive-Sync SDP revision 2 (AS_SDP_VER_2)
+	out[3] = 0x09u; // HB3: VESA DP 2.0 AS-SDP length field (AS_DP_SDP_LENGTH = 9)
 	const uint32_t vmin = bounds.valid ? bounds.vTotalMin : 0u;
-	const uint32_t targetRr = bounds.valid ? bounds.effectiveMaxHz : 0u;
-	out[4] = static_cast<uint8_t>(vmin & 0xffu);        // DB0: Min vTotal LSB
-	out[5] = static_cast<uint8_t>((vmin >> 8) & 0xffu); // DB1: Min vTotal MSB
-	out[6] = static_cast<uint8_t>(targetRr & 0xffu);    // DB2: Target RR LSB
-	out[7] = static_cast<uint8_t>(((targetRr >> 8) & 0x03u) | (enabled ? (1u << 2) : 0u)); // DB3: RR MSB | mode
-	out[8] = bounds.valid ? static_cast<uint8_t>(bounds.effectiveMinHz & 0xffu) : 0u; // DB4: Min RR hint
-	out[9] = enabled ? 0x01u : 0x00u;                   // DB5: Operation mode (1=Adaptive-Sync active, 0=fixed)
+	out[4] = enabled ? 0x01u : 0x00u;                   // DB0: 0x01 = AVT, 0x00 = FAVT
+	out[5] = static_cast<uint8_t>(vmin & 0xffu);        // DB1: Target/Min vTotal LSB
+	out[6] = static_cast<uint8_t>((vmin >> 8) & 0xffu); // DB2: Target/Min vTotal MSB
 }
 
-// Pack 36-byte DP AMD FreeSync SPD InfoFrame SDP (VPG slot 4) or 31-byte HDMI SPD InfoFrame.
-// AMD FreeSync SPD payload: IEEE OUI 0x00001A, flags (bit0=supported, bit1=enabled, bit2=active),
-// minRefreshHz, maxRefreshHz.
+// Pack 36-byte DP AMD FreeSync SPD InfoFrame SDP (VPG slot 2, SDP 1.2 v1).
+// Matches AMD DC freesync.c v1 packet layout:
+//   HB0=0x00, HB1=0x83 (SPD InfoFrame), HB2=0x1B (27 payload bytes), HB3=0x04 (SDP 1.2 v1)
+//   DB0=2's-complement checksum over HB0..HB3 + DB1..DB27,
+//   DB1..DB3=AMD IEEE OUI 0x00001A (1A, 00, 00), DB4..DB5=0,
+//   DB6=flags (bit0=supported, bit1=enabled, bit2=active), DB7=minHz, DB8=maxHz.
 inline void packFreeSyncSpdSdp(const VrrTimingBounds &bounds, bool supported, bool enabled,
                                bool active, uint8_t out[36]) {
 	if (!out) return;
@@ -296,24 +339,31 @@ inline void packFreeSyncSpdSdp(const VrrTimingBounds &bounds, bool supported, bo
 	const uint8_t flags = (supported ? 0x01u : 0x00u) |
 	                      (enabled   ? 0x02u : 0x00u) |
 	                      (active    ? 0x04u : 0x00u);
-	const uint8_t minHz = bounds.valid ? static_cast<uint8_t>(bounds.effectiveMinHz & 0xffu) : 0u;
-	const uint8_t maxHz = bounds.valid ? static_cast<uint8_t>(bounds.effectiveMaxHz & 0xffu) : 0u;
+	const uint8_t minHz = bounds.valid
+	    ? static_cast<uint8_t>((bounds.effectiveMinHz > 255u) ? 255u : bounds.effectiveMinHz)
+	    : 0u;
+	const uint8_t maxHz = bounds.valid
+	    ? static_cast<uint8_t>((bounds.effectiveMaxHz > 255u) ? 255u : bounds.effectiveMaxHz)
+	    : 0u;
 
-	out[0] = 0x00u; // HB0: SDP ID
-	out[1] = 0x83u; // HB1: SPD InfoFrame SDP (0x80 | 0x03)
-	out[2] = 0x1bu; // HB2: DP InfoFrame payload length
-	out[3] = 0x44u; // HB3: DP 1.4 version (0x11 << 2)
-	// DB0 = InfoFrame version (1), DB1 = payload length (9), DB2..4 = AMD OUI 0x00001A
-	out[4]  = 0x01u;
-	out[5]  = 0x09u;
-	out[6]  = 0x1au;
-	out[7]  = 0x00u;
-	out[8]  = 0x00u;
-	out[9]  = 0x00u; // Reserved
-	out[10] = 0x00u; // Reserved
-	out[11] = flags; // FreeSync supported / enabled / active
-	out[12] = minHz;
-	out[13] = maxHz;
+	out[0]  = 0x00u; // HB0: SDP ID
+	out[1]  = 0x83u; // HB1: SPD InfoFrame SDP (0x80 | 0x03)
+	out[2]  = 0x1bu; // HB2: Payload size (27 bytes)
+	out[3]  = 0x04u; // HB3: SDP 1.2 / InfoFrame version 1 (0x01 << 2)
+	// out[4] = DB0 checksum (computed below)
+	out[5]  = 0x1au; // DB1: AMD IEEE OUI LSB
+	out[6]  = 0x00u; // DB2: AMD IEEE OUI mid
+	out[7]  = 0x00u; // DB3: AMD IEEE OUI MSB
+	out[8]  = 0x00u; // DB4: Reserved
+	out[9]  = 0x00u; // DB5: Reserved
+	out[10] = flags; // DB6: FreeSync supported / enabled / active
+	out[11] = minHz; // DB7: Minimum refresh rate (Hz)
+	out[12] = maxHz; // DB8: Maximum refresh rate (Hz)
+
+	uint32_t sum = 0u;
+	for (size_t i = 0u; i < 4u; ++i) sum += out[i];
+	for (size_t i = 5u; i < 32u; ++i) sum += out[i];
+	out[4] = static_cast<uint8_t>((256u - (sum & 0xffu)) & 0xffu);
 }
 
 inline void packHdmiFreeSyncSpd(const VrrTimingBounds &bounds, bool supported, bool enabled,
@@ -323,8 +373,12 @@ inline void packHdmiFreeSyncSpd(const VrrTimingBounds &bounds, bool supported, b
 	const uint8_t flags = (supported ? 0x01u : 0x00u) |
 	                      (enabled   ? 0x02u : 0x00u) |
 	                      (active    ? 0x04u : 0x00u);
-	const uint8_t minHz = bounds.valid ? static_cast<uint8_t>(bounds.effectiveMinHz & 0xffu) : 0u;
-	const uint8_t maxHz = bounds.valid ? static_cast<uint8_t>(bounds.effectiveMaxHz & 0xffu) : 0u;
+	const uint8_t minHz = bounds.valid
+	    ? static_cast<uint8_t>((bounds.effectiveMinHz > 255u) ? 255u : bounds.effectiveMinHz)
+	    : 0u;
+	const uint8_t maxHz = bounds.valid
+	    ? static_cast<uint8_t>((bounds.effectiveMaxHz > 255u) ? 255u : bounds.effectiveMaxHz)
+	    : 0u;
 
 	// HDMI Generic Packet format for VPG SRAM (HB0..HB2 + padding byte, then PB0=checksum + PB1..PB9).
 	out[0] = 0x83u; // HB0: SPD InfoFrame type
@@ -346,24 +400,120 @@ inline void packHdmiFreeSyncSpd(const VrrTimingBounds &bounds, bool supported, b
 	out[4] = static_cast<uint8_t>((256u - (sum & 0xffu)) & 0xffu);
 }
 
+// Verify live OTG_V_TOTAL register matches expected active timing before arming VRR.
+// Fails closed if OTG is unreachable or running a different boot/firmware mode.
+inline bool liveOtgVTotalMatches(const rdna4modeset::Hw &hw, uint32_t otg, uint32_t expectedVTotal) {
+	if (!hw.rdSeg || otg >= kMaxOtgInstances ||
+	    expectedVTotal < 2u || expectedVTotal > kOtgVTotalMaxLines) {
+		return false;
+	}
+	const uint32_t raw = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotal + otg * kSeg2OtgStride);
+	if (raw == 0xffffffffu) return false;
+	const uint32_t liveVTotal = (raw & kOtgVTotalRegMask) + 1u;
+	return liveVTotal == expectedVTotal;
+}
+
+// Read-modify-write DPCD 0x0107 (DOWNSPREAD_CTRL) bit 7 (IGNORE_MSA_TIMING_PARAM),
+// preserving bits [6:0] (such as SPREAD_AMP). Returns prior byte in *prevOut if non-null.
+inline bool setDpcdIgnoreMsaTimingParam(const rdna4modeset::Hw &hw,
+                                        const rdna4aux::ActiveOutput &out,
+                                        bool enable,
+                                        uint8_t *prevOut = nullptr) {
+	if (!out.found || !out.isDp || !out.auxValid || !hw.auxIo.read || !hw.auxIo.write) {
+		return false;
+	}
+	uint8_t cur = 0u;
+	if (!rdna4aux::dpcdRead(hw.auxIo, out.aux, out.hpd, kDpcdDownspreadCtrl, &cur, 1u)) {
+		return false;
+	}
+	if (prevOut) *prevOut = cur;
+	const uint8_t next = enable
+	    ? static_cast<uint8_t>(cur | kDpcdIgnoreMsaTimingParam)
+	    : static_cast<uint8_t>(cur & static_cast<uint8_t>(~kDpcdIgnoreMsaTimingParam));
+	if (next == cur) return true;
+	return rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd, kDpcdDownspreadCtrl, &next, 1u);
+}
+
+// Acquire OTG_MASTER_UPDATE_LOCK and poll UPDATE_LOCK_STATUS (bit 8).
+// When requireAck is true, unlocks and returns false on timeout (fail-closed for enable).
+inline bool otgMasterLock(const rdna4modeset::Hw &hw, uint32_t otg, bool requireAck, uint32_t maxPolls) {
+	if (!hw.rdSeg || !hw.wrSeg || otg >= kMaxOtgInstances) return false;
+	const uint32_t reg = kSeg2Otg0MasterLock + otg * kSeg2OtgStride;
+	if (!hw.wrSeg(hw.cookie, 2u, reg, 1u)) return false;
+	bool acked = false;
+	const uint32_t stepUs = requireAck ? 10u : 1u;
+	for (uint32_t i = 0u; i < maxPolls; ++i) {
+		const uint32_t st = hw.rdSeg(hw.cookie, 2u, reg);
+		if (st == 0xffffffffu) break;
+		if ((st & kOtgMasterLockStatusMask) == kOtgMasterLockStatusMask) {
+			acked = true;
+			break;
+		}
+		if (hw.delayUs) hw.delayUs(hw.cookie, stepUs);
+	}
+	if (requireAck && !acked) {
+		(void)hw.wrSeg(hw.cookie, 2u, reg, 0u);
+		return false;
+	}
+	return true;
+}
+
+// Safely update OTG_V_TOTAL_MIN and OTG_V_TOTAL_MAX to the same ACTIVE_FIXED target
+// under OTG_MASTER_UPDATE_LOCK while maintaining MIN <= MAX at every register write:
+//   - Increasing (targetReg >= prevReg): write MAX first, then MIN.
+//   - Decreasing (targetReg <  prevReg): write MIN first, then MAX.
+inline bool updateVrrFixedTargetVTotal(const rdna4modeset::Hw &hw, uint32_t otg,
+                                       uint32_t prevReg, uint32_t targetReg) {
+	if (!hw.rdSeg || !hw.wrSeg || otg >= kMaxOtgInstances) return false;
+	const uint32_t ob = otg * kSeg2OtgStride;
+	const uint32_t tgt = targetReg & kOtgVTotalRegMask;
+	const uint32_t prev = prevReg & kOtgVTotalRegMask;
+	if (tgt == 0u) return false;
+
+	if (!otgMasterLock(hw, otg, /*requireAck=*/false, /*maxPolls=*/10u)) return false;
+
+	bool ok = true;
+	if (tgt >= prev) {
+		ok = hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob, tgt) && ok;
+		ok = hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, tgt) && ok;
+	} else {
+		ok = hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, tgt) && ok;
+		ok = hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob, tgt) && ok;
+	}
+	ok = hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 0u) && ok;
+	return ok;
+}
+
 struct VrrHwResult {
 	bool ok;
 	bool otgProgrammed;
 	bool sdpUploaded;
+	bool dpcdMsaIgnored;
 	uint32_t otg;
 	uint32_t dig;
 };
 
-// Program DCN 4.01 VPG Adaptive-Sync / FreeSync packets first, then OTG VRR timing bounds.
-// Uploads VPG packets before enabling OTG DRR and rolls back OTG state on any mid-sequence failure
-// so a partial failure never leaves live OTG DRR enabled.
+// Program DCN 4.01 VRR hardware safely:
+//   1. Validate sink capabilities (DP requires DPCD 0x0007[6] and live AUX).
+//   2. Upload spec-exact VPG packets first (DP FreeSync SPD -> GSP2 only if AMD VSDB;
+//      DP 2.0 Adaptive-Sync SDP -> GSP5 only if DPCD 0x2214[0]; HDMI SPD -> slot 4).
+//   3. On DP, RMW DPCD 0x0107[7] = 1 (IGNORE_MSA_TIMING_PARAM) BEFORE touching OTG DRR.
+//   4. Under OTG_MASTER_UPDATE_LOCK, initialize ACTIVE_FIXED bounds (MAX = MIN = vTotalMinReg,
+//      writing MAX strictly before MIN), configure OTG_GLOBAL_CONTROL2.MANUAL_FLOW_CONTROL_SEL,
+//      OTG_TRIGA_CNTL (SOURCE_SELECT=22), and OTG_V_TOTAL_CONTROL (SET_V_TOTAL_MIN_MASK=TRIGA).
+//   5. Enable secondary packet transmission (DP GSP2/GSP5 + CNTL1/CNTL5 line config; HDMI
+//      CONTROL3 line=2 + CONTROL0 SEND|CONT). Roll back OTG and DPCD on any mid-sequence failure.
 inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
                                         const rdna4aux::ActiveOutput &out,
+                                        const VrrCaps &caps,
                                         const VrrTimingBounds &bounds,
                                         bool forceLockOnEvent = false) {
 	VrrHwResult res {};
-	if (!hw.rdSeg || !hw.wrSeg || !out.found || !bounds.valid ||
+	if (!hw.rdSeg || !hw.wrSeg || !out.found || !caps.valid || !caps.supported || !bounds.valid ||
 	    out.otg >= kMaxOtgInstances || out.dig >= kMaxDigInstances) {
+		return res;
+	}
+	if (out.isDp && (!caps.dpAdaptiveSyncCapable || !out.auxValid || !hw.auxIo.read || !hw.auxIo.write)) {
 		return res;
 	}
 	res.otg = out.otg;
@@ -371,67 +521,169 @@ inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
 
 	const uint32_t ob = out.otg * kSeg2OtgStride;
 	const uint32_t db = out.dig * kSeg2DigStride;
+	const bool sendDpFreeSync = out.isDp && caps.hasAmdVsdb;
+	const bool sendDpAsSdp = out.isDp && caps.dpAdaptiveSyncSdpSupported;
 
-	// 1. Upload VRR packets via VPG SRAM wake + conflict-checked write (slots 4 & 5) FIRST,
-	// before modifying any OTG timing registers.
+	// 1. Upload VRR packets via VPG SRAM wake + conflict-checked write FIRST,
+	// before modifying DPCD or any OTG timing registers.
 	if (out.isDp) {
-		uint8_t fsPkt[36] {};
-		uint8_t asPkt[36] {};
-		packFreeSyncSpdSdp(bounds, /*supported=*/true, /*enabled=*/true, /*active=*/true, fsPkt);
-		packDpAdaptiveSyncSdp(bounds, /*enabled=*/true, asPkt);
-
-		if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotFreeSyncSpd, fsPkt)) return res;
-		if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotDpAdaptiveSync, asPkt)) return res;
+		if (sendDpFreeSync) {
+			uint8_t fsPkt[36] {};
+			packFreeSyncSpdSdp(bounds, /*supported=*/true, /*enabled=*/true, /*active=*/true, fsPkt);
+			if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotDpFreeSyncSpd, fsPkt)) {
+				return res;
+			}
+			res.sdpUploaded = true;
+		}
+		if (sendDpAsSdp) {
+			uint8_t asPkt[36] {};
+			packDpAdaptiveSyncSdp(bounds, /*enabled=*/true, asPkt);
+			if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotDpAdaptiveSync, asPkt)) {
+				return res;
+			}
+			res.sdpUploaded = true;
+		}
 	} else {
 		uint8_t hdmiFs[36] {};
 		packHdmiFreeSyncSpd(bounds, /*supported=*/true, /*enabled=*/true, /*active=*/true, hdmiFs);
-		if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotFreeSyncSpd, hdmiFs)) return res;
-	}
-	res.sdpUploaded = true;
-
-	// 2. Snapshot prior OTG registers for rollback, then program OTG_V_TOTAL_MIN / MAX / CONTROL.
-	const uint32_t prevMin  = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob);
-	const uint32_t prevMax  = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob);
-	const uint32_t ctrlPrev = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotalControl + ob);
-	if (prevMin == 0xffffffffu || prevMax == 0xffffffffu || ctrlPrev == 0xffffffffu) return res;
-
-	auto rollbackOtg = [&]() {
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalControl + ob, ctrlPrev);
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, prevMin);
-		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob, prevMax);
-	};
-
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, bounds.vTotalMinReg)) {
-		rollbackOtg();
-		return res;
-	}
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob, bounds.vTotalMaxReg)) {
-		rollbackOtg();
-		return res;
-	}
-	const uint32_t ctrlNext = (ctrlPrev & ~kOtgVrrCtrlManagedMask) |
-	                          kOtgVTotalMinSel | kOtgVTotalMaxSel |
-	                          (forceLockOnEvent ? kOtgForceLockOnEvent : 0u);
-	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalControl + ob, ctrlNext)) {
-		rollbackOtg();
-		return res;
-	}
-
-	// 3. Enable VRR packet transmission in DP_SEC_CNTL (GSP4/GSP5) or HDMI_GENERIC_PACKET_CONTROL0 (GSP4).
-	if (out.isDp) {
-		const uint32_t secPrev = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db);
-		if (secPrev == 0xffffffffu ||
-		    !hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db,
-		              secPrev | kDpSecStreamEnable | kDpSecGsp4Enable | kDpSecGsp5Enable)) {
-			rollbackOtg();
+		if (!rdna4modeset::uploadVpgGenericPacket(hw, out.dig, kVpgSlotHdmiFreeSyncSpd, hdmiFs)) {
 			return res;
 		}
+		res.sdpUploaded = true;
+	}
+
+	// 2. Snapshot prior OTG registers for rollback BEFORE touching DPCD or OTG.
+	const uint32_t prevMin   = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob);
+	const uint32_t prevMax   = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob);
+	const uint32_t ctrlPrev  = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotalControl + ob);
+	const uint32_t trigaPrev = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0TrigaCntl + ob);
+	const uint32_t glob2Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0GlobalCtrl2 + ob);
+	if (prevMin == 0xffffffffu || prevMax == 0xffffffffu || ctrlPrev == 0xffffffffu ||
+	    trigaPrev == 0xffffffffu || glob2Prev == 0xffffffffu) {
+		return res;
+	}
+
+	// 3. On DP, enable sink IGNORE_MSA_TIMING_PARAM (DPCD 0x0107[7]) BEFORE touching OTG DRR.
+	uint8_t prevDownspread = 0u;
+	bool dpcdTouched = false;
+	if (out.isDp) {
+		if (!setDpcdIgnoreMsaTimingParam(hw, out, /*enable=*/true, &prevDownspread)) {
+			return res;
+		}
+		dpcdTouched = ((prevDownspread & kDpcdIgnoreMsaTimingParam) == 0u);
+		res.dpcdMsaIgnored = true;
+	}
+
+	auto rollbackAll = [&](bool lockAlreadyHeld) {
+		if (!lockAlreadyHeld) {
+			(void)otgMasterLock(hw, out.otg, /*requireAck=*/false, /*maxPolls=*/10u);
+		}
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalControl + ob, ctrlPrev);
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob, prevMax);
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, prevMin);
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0TrigaCntl + ob, trigaPrev);
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0GlobalCtrl2 + ob, glob2Prev);
+		(void)hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 0u);
+		if (dpcdTouched) {
+			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd,
+			                          kDpcdDownspreadCtrl, &prevDownspread, 1u);
+		}
+		res.dpcdMsaIgnored = false;
+	};
+
+	// 4. Program OTG DRR under OTG_MASTER_UPDATE_LOCK.
+	// Initialize ACTIVE_FIXED (MAX = MIN = vTotalMinReg) so idle desktop keeps nominal refresh,
+	// writing MAX strictly before MIN and enabling TRIGA mask bit 17 on DCN 4.0.1.
+	if (!otgMasterLock(hw, out.otg, /*requireAck=*/true, /*maxPolls=*/500u)) {
+		if (dpcdTouched) {
+			(void)rdna4aux::dpcdWrite(hw.auxIo, out.aux, out.hpd,
+			                          kDpcdDownspreadCtrl, &prevDownspread, 1u);
+		}
+		res.dpcdMsaIgnored = false;
+		return res;
+	}
+
+	const uint32_t glob2Next = (glob2Prev & ~kOtgGlobalCtrl2ManualFlowSelMask) |
+	                           ((out.otg & 7u) << kOtgGlobalCtrl2ManualFlowSelShift);
+	const uint32_t trigaNext = kOtgTrigaSourceManual |
+	                           ((out.otg & 7u) << kOtgTrigaPipeShift) |
+	                           kOtgTrigaRisingEdge |
+	                           kOtgTrigaClear;
+	const uint32_t ctrlNext  = (ctrlPrev & ~kOtgVrrCtrlManagedMask) |
+	                           kOtgVTotalMinSel | kOtgVTotalMaxSel |
+	                           kOtgSetVTotalMinMaskTrigA |
+	                           (forceLockOnEvent ? kOtgForceLockOnEvent : 0u);
+
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob, bounds.vTotalMinReg) ||
+	    !hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, bounds.vTotalMinReg) ||
+	    !hw.wrSeg(hw.cookie, 2u, kSeg2Otg0GlobalCtrl2 + ob, glob2Next) ||
+	    !hw.wrSeg(hw.cookie, 2u, kSeg2Otg0TrigaCntl + ob, trigaNext) ||
+	    !hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalControl + ob, ctrlNext)) {
+		rollbackAll(/*lockAlreadyHeld=*/true);
+		return res;
+	}
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 0u)) {
+		rollbackAll(/*lockAlreadyHeld=*/false);
+		return res;
+	}
+
+	// 5. Enable VRR packet transmission in DP_SEC_CNTL (GSP2/GSP5) or HDMI CONTROL3/CONTROL0.
+	if (out.isDp) {
+		uint32_t sec1Prev = 0u;
+		uint32_t sec5Prev = 0u;
+		bool wroteSec1 = false;
+		bool wroteSec5 = false;
+		auto rollbackDpSec = [&]() {
+			if (wroteSec5) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl5 + db, sec5Prev);
+			if (wroteSec1) (void)hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl1 + db, sec1Prev);
+			rollbackAll(/*lockAlreadyHeld=*/false);
+		};
+		if (sendDpAsSdp) {
+			sec1Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl1 + db);
+			sec5Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl5 + db);
+			if (sec1Prev == 0xffffffffu || sec5Prev == 0xffffffffu) {
+				rollbackDpSec();
+				return res;
+			}
+			if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl1 + db, sec1Prev | kDpSecCntl1Gsp5LineRef)) {
+				rollbackDpSec();
+				return res;
+			}
+			wroteSec1 = true;
+			const uint32_t sec5Next = (sec5Prev & ~kDpSecCntl5Gsp5LineNumMask) | kDpSecGsp5LineNum;
+			if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl5 + db, sec5Next)) {
+				rollbackDpSec();
+				return res;
+			}
+			wroteSec5 = true;
+		}
+		if (sendDpFreeSync || sendDpAsSdp) {
+			const uint32_t secPrev = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db);
+			const uint32_t secNext = (secPrev & ~kDpSecVrrBitsMask) | kDpSecStreamEnable |
+			                         (sendDpFreeSync ? kDpSecGsp2Enable : 0u) |
+			                         (sendDpAsSdp ? kDpSecGsp5Enable : 0u);
+			if (secPrev == 0xffffffffu ||
+			    !hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db, secNext)) {
+				rollbackDpSec();
+				return res;
+			}
+		}
 	} else {
+		const uint32_t gen3Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db);
 		const uint32_t gen0Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db);
-		if (gen0Prev == 0xffffffffu ||
-		    !hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db,
+		if (gen3Prev == 0xffffffffu || gen0Prev == 0xffffffffu) {
+			rollbackAll(/*lockAlreadyHeld=*/false);
+			return res;
+		}
+		const uint32_t gen3Next = (gen3Prev & ~kHdmiGeneric4LineMask) | kHdmiGeneric4LineNum;
+		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db, gen3Next)) {
+			rollbackAll(/*lockAlreadyHeld=*/false);
+			return res;
+		}
+		if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db,
 		              gen0Prev | kHdmiGeneric4Send | kHdmiGeneric4Cont)) {
-			rollbackOtg();
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db, gen3Prev);
+			rollbackAll(/*lockAlreadyHeld=*/false);
 			return res;
 		}
 	}
@@ -442,8 +694,10 @@ inline VrrHwResult configureVrrHardware(const rdna4modeset::Hw &hw,
 }
 
 // Cleanly disable VRR on modeset, DPMS off, sleep, or driver stop:
-// restores fixed OTG_V_TOTAL_MIN/MAX = nominal VTotal - 1, clears OTG_V_TOTAL_CONTROL DRR bits,
-// and clears VRR packet enable bits without disturbing DSC PPS, HDR10, or Audio secondary packets.
+//   1. Under OTG_MASTER_UPDATE_LOCK, clear OTG_V_TOTAL_CONTROL DRR bits, restore fixed
+//      OTG_V_TOTAL_MAX / OTG_V_TOTAL_MIN = nominal VTotal - 1 (MAX before MIN), and clear TRIGA.
+//   2. Disable VRR packet transmission without disturbing DSC PPS, HDR10, or Audio packets.
+//   3. On DP, strictly AFTER OTG DRR disable, clear DPCD 0x0107[7] (IGNORE_MSA_TIMING_PARAM).
 inline bool disableVrrHardware(const rdna4modeset::Hw &hw,
                                const rdna4aux::ActiveOutput &out,
                                uint32_t nominalVTotal) {
@@ -464,15 +718,20 @@ inline bool disableVrrHardware(const rdna4modeset::Hw &hw,
 		if (curVt != 0xffffffffu) fixedReg = curVt & kOtgVTotalRegMask;
 	}
 
-	// 1. Clear OTG DRR selectors first, then restore fixed V_TOTAL_MIN / V_TOTAL_MAX.
+	// 1. Disable OTG DRR under best-effort OTG_MASTER_UPDATE_LOCK, writing MAX before MIN.
+	const bool locked = otgMasterLock(hw, out.otg, /*requireAck=*/false, /*maxPolls=*/10u);
 	const uint32_t ctrlPrev = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0VTotalControl + ob);
 	if (ctrlPrev != 0xffffffffu) {
 		ok = hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalControl + ob,
 		              ctrlPrev & ~kOtgVrrCtrlManagedMask) && ok;
 	}
 	if (fixedReg > 0u) {
-		ok = hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, fixedReg) && ok;
 		ok = hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob, fixedReg) && ok;
+		ok = hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, fixedReg) && ok;
+	}
+	ok = hw.wrSeg(hw.cookie, 2u, kSeg2Otg0TrigaCntl + ob, 0u) && ok;
+	if (locked) {
+		ok = hw.wrSeg(hw.cookie, 2u, kSeg2Otg0MasterLock + ob, 0u) && ok;
 	}
 
 	// 2. Disable VRR packet transmission without touching DP_SEC_STREAM_ENABLE / HDR / Audio / DSC.
@@ -481,11 +740,30 @@ inline bool disableVrrHardware(const rdna4modeset::Hw &hw,
 		if (secPrev != 0xffffffffu) {
 			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl + db, secPrev & ~kDpSecVrrBitsMask) && ok;
 		}
+		const uint32_t sec1Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl1 + db);
+		if (sec1Prev != 0xffffffffu && (sec1Prev & kDpSecCntl1Gsp5LineRef) != 0u) {
+			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl1 + db,
+			              sec1Prev & ~kDpSecCntl1Gsp5LineRef) && ok;
+		}
+		const uint32_t sec5Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0SecCntl5 + db);
+		if (sec5Prev != 0xffffffffu && (sec5Prev & kDpSecCntl5Gsp5LineNumMask) != 0u) {
+			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dp0SecCntl5 + db,
+			              sec5Prev & ~kDpSecCntl5Gsp5LineNumMask) && ok;
+		}
+		// 3. Strictly AFTER OTG DRR disable, clear sink IGNORE_MSA_TIMING_PARAM (DPCD 0x0107[7]).
+		if (out.auxValid && hw.auxIo.read && hw.auxIo.write) {
+			ok = setDpcdIgnoreMsaTimingParam(hw, out, /*enable=*/false) && ok;
+		}
 	} else {
 		const uint32_t gen0Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db);
 		if (gen0Prev != 0xffffffffu) {
 			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db,
 			              gen0Prev & ~kHdmiGeneric4Mask) && ok;
+		}
+		const uint32_t gen3Prev = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db);
+		if (gen3Prev != 0xffffffffu) {
+			ok = hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl3 + db,
+			              gen3Prev & ~kHdmiGeneric4LineMask) && ok;
 		}
 	}
 	return ok;

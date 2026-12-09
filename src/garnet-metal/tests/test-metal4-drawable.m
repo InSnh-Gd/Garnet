@@ -116,6 +116,9 @@ static void verify_drawable_presentation(id<MTLDevice> device) API_AVAILABLE(mac
     qDesc.feedbackQueue = feedbackQ;
     NSError *error = nil;
     id<MTL4CommandQueue> queue = [device newMTL4CommandQueueWithDescriptor:qDesc error:&error];
+    // macOS 26 Metal.framework declares feedbackQueue as assign (no retain in setter) yet
+    // releases it in MTL4CommandQueueDescriptorInternal::dealloc; clear before qDesc drops.
+    qDesc.feedbackQueue = nil;
     require(queue != nil && !error, "newMTL4CommandQueueWithDescriptor:error: failed");
 
     BOOL nilWaitRejected = NO;
@@ -150,6 +153,7 @@ static void verify_drawable_presentation(id<MTLDevice> device) API_AVAILABLE(mac
                                                    styleMask:NSWindowStyleMaskTitled
                                                      backing:NSBackingStoreBuffered
                                                        defer:NO];
+    window.releasedWhenClosed = NO;
     window.title = @"Metal 4 Drawable Sync Test";
     CAMetalLayer *layer = [CAMetalLayer layer];
     layer.device = device;
@@ -215,6 +219,7 @@ static void verify_drawable_presentation(id<MTLDevice> device) API_AVAILABLE(mac
 }
 
 int main(int argc, const char **argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
         if (argc > 2) {
             fputs("Usage: test-metal4-drawable [/path/to/GarnetMetal.bundle]\n", stderr);

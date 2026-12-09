@@ -1260,14 +1260,14 @@ static inline int rdna4sp_plan_prepare(rdna4sp_bind_plan *pl, rdna4sp_texture_st
         return RDNA4SP_ERR_INVALID_ARG;
     }
 
-    // Phase 1: validate every region before mutating anything.
+    // Validate every region before mutating anything.
     for (size_t i = 0; i < num_regions; i++) {
         int rc = rdna4sp_validate_update_region(t, mode, &regions[i], mip_levels[i], slices[i],
                                                 NULL, NULL, why);
         if (rc != RDNA4SP_OK) return rc;
     }
 
-    // Phase 2: plan binds & record rollback journal.
+    // Plan binds and record rollback journal.
     pl->prev_mapped_count = t->mapped_tile_count;
     pl->active = 1;
 

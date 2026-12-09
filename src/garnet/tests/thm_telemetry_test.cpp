@@ -94,6 +94,38 @@ int main(int argc, char **argv) {
     expect_u("tach 500,000 -> 3000 RPM", rpm, 3000u);
     expect(!decode_fan_rpm(100u, &rpm), "implausibly high RPM (>25000) rejected");
 
+    // SMU-first fan RPM resolution (prefers SMU METRICS_CURR_FANSPEED when valid & non-zero)
+    {
+        bool usedSmu = false;
+        rpm = 0u;
+        expect(resolve_fan_rpm(true, 1820u, 1000000u, &rpm, &usedSmu),
+               "SMU non-zero RPM resolves");
+        expect_u("SMU non-zero RPM overrides tach", rpm, 1820u);
+        expect(usedSmu, "SMU non-zero RPM reports usedSmu=true");
+
+        expect(resolve_fan_rpm(true, 2100u, 0xFFFFFFFFu, &rpm, &usedSmu) && rpm == 2100u && usedSmu,
+               "SMU non-zero RPM succeeds even when tach MMIO is invalid");
+
+        // When SMU reports 0 (either zero-RPM or unpopulated), fall back to valid tach reading
+        expect(resolve_fan_rpm(true, 0u, 1000000u, &rpm, &usedSmu) && rpm == 1500u && !usedSmu,
+               "SMU 0 RPM falls back to non-zero tach reading");
+        expect(resolve_fan_rpm(true, 0u, 0u, &rpm, &usedSmu) && rpm == 0u && !usedSmu,
+               "SMU 0 RPM + tach 0 reports 0 RPM");
+        expect(resolve_fan_rpm(true, 0u, 0xFFFFFFFFu, &rpm, &usedSmu) && rpm == 0u && usedSmu,
+               "SMU valid 0 RPM preserved when tach MMIO is unavailable");
+
+        // SMU invalid / out-of-range falls back cleanly to crystal tach
+        expect(resolve_fan_rpm(false, 1820u, 1000000u, &rpm, &usedSmu) && rpm == 1500u && !usedSmu,
+               "SMU invalid falls back to crystal tach");
+        expect(resolve_fan_rpm(true, kMaxPlausibleRpm + 1u, 500000u, &rpm, &usedSmu) &&
+                   rpm == 3000u && !usedSmu,
+               "implausible SMU RPM falls back to crystal tach");
+        expect(!resolve_fan_rpm(false, 0u, 0xFFFFFFFFu, &rpm, &usedSmu),
+               "both SMU invalid and tach invalid fails closed");
+        expect(!resolve_fan_rpm(true, 1500u, 1000000u, nullptr, &usedSmu),
+               "null outRpm fails closed");
+    }
+
     // >= 2 s rate-limited cache freshness
     expect(!cache_fresh(false, 1000ull, 1500ull), "no prior sample -> not fresh");
     expect(cache_fresh(true, 1000ull, 1000ull), "same timestamp -> fresh");

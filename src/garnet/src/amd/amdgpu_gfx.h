@@ -329,9 +329,5 @@ kern_return_t gfx_get_cu_info(const DeviceContext &dev, GFXConfig &cfg);
 kern_return_t gfx_init_compute_vmid(const DeviceContext &dev);
 kern_return_t gfx_constants_init(const DeviceContext &dev, GFXConfig &cfg);
 kern_return_t gfx_constants_init(const DeviceContext &dev);
-kern_return_t gfx_get_spec(const DeviceContext &dev, const GFXConfig &cfg, GFXSpecSnapshot &out);
-void          gfx_read_sq_busy(const DeviceContext &dev, uint64_t &busy, uint64_t &total);
-kern_return_t gfx_build_compute_mqd(uint32_t *mqd_cpu, const GFXMqdProps &p);
-kern_return_t gfx_build_gfx_mqd(uint32_t *mqd_cpu, const GFXMqdProps &p);
 
 } // namespace amdgpu

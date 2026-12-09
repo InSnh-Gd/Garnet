@@ -1,5 +1,5 @@
 /*
- * garnet_gate.h - Clean-room compatibility shim delegating to core/gm_gate_policy.h.
+ * garnet_gate.h - Compatibility shim delegating to core/gm_gate_policy.h.
  */
 #ifndef GARNET_GATE_H
 #define GARNET_GATE_H

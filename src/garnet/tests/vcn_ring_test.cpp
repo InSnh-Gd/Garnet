@@ -1,11 +1,14 @@
 #include "garnet_vcn_ring.h"
 #include "garnet_vcn_control_pure.h"
+#include "garnet_vcn_pstate_guard_pure.h"
 #include "native_open_policy_pure.h"
-#include "GarnetNativeABI.h"
 #include "GarnetNativeABI.h"
 
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 using namespace amdgpu::vcn5;
 
@@ -705,49 +708,58 @@ static bool test_vcn_control_and_prefix_switches() {
                 "VCN perf hints idle on init emit no SMU traffic");
     ok &= check(garnet_vcn_perf_hint_active_dclk_mhz(0u) == GARNET_VCN_DCLK0_FALLBACK_MHZ &&
                 garnet_vcn_perf_hint_active_dclk_mhz(1600u) == 1600u &&
-                garnet_vcn_perf_hint_active_dclk_mhz(2600u) == GARNET_VCN_DCLK0_MAX_CAP_MHZ,
-                "VCN active DCLK0 floor uses queried DPM max capped at 2000 MHz with 1000 MHz fallback");
+                garnet_vcn_perf_hint_active_dclk_mhz(2600u) == GARNET_VCN_DCLK0_MAX_CAP_MHZ &&
+                garnet_vcn_perf_hint_active_vclk_mhz(0u) == GARNET_VCN_VCLK0_FALLBACK_MHZ &&
+                garnet_vcn_perf_hint_active_vclk_mhz(1900u) == 1900u &&
+                garnet_vcn_perf_hint_active_vclk_mhz(3000u) == GARNET_VCN_VCLK0_MAX_CAP_MHZ,
+                "VCN active DCLK0/VCLK0 floors use queried DPM max capped cleanly with fallback");
     ph.queried_dclk0_mhz = 1600u;
+    ph.queried_vclk0_mhz = 1900u;
     phAct = garnet_vcn_perf_hint_plan(&ph, 1, 0, 0);
     ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 0u &&
-                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 1600u,
-                "VCN power-up disallows DF C-state (0x3B=0) and raises DCLK0 soft-min");
+                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 1600u &&
+                phAct.send_vclk0_min == 1u && phAct.vclk0_min_mhz == 1900u,
+                "VCN power-up disallows DF C-state (0x3B=0) and raises DCLK0/VCLK0 soft-min");
     // Failed power-up send stays dirty & conservatively marks disallowed so teardown still restores 1
-    garnet_vcn_perf_hint_commit(&ph, phAct, 0, 1);
-    ok &= check(ph.df_cstate_disallowed == 1u && ph.dirty == 1u && ph.applied_dclk0_mhz == 1600u,
+    garnet_vcn_perf_hint_commit_v2(&ph, phAct, 0, 1, 1);
+    ok &= check(ph.df_cstate_disallowed == 1u && ph.dirty == 1u &&
+                ph.applied_dclk0_mhz == 1600u && ph.applied_vclk0_mhz == 1900u,
                 "failed DF C-state disallow conservatively tracks active so teardown restores allow=1");
     phAct = garnet_vcn_perf_hint_plan(&ph, 1, 0, 0);
     ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 0u,
                 "dirty DF C-state retries while VCN remains active");
-    garnet_vcn_perf_hint_commit(&ph, phAct, 1, 1);
+    garnet_vcn_perf_hint_commit_v2(&ph, phAct, 1, 1, 1);
     phAct = garnet_vcn_perf_hint_plan(&ph, 1, 0, 0);
-    ok &= check(!phAct.send_df_cstate && !phAct.send_dclk0_min,
+    ok &= check(!phAct.send_df_cstate && !phAct.send_dclk0_min && !phAct.send_vclk0_min,
                 "applied VCN perf hints are idempotent while instances stay active");
-    // Power-down restores DF C-state allow=1 and releases DCLK0 soft-min=0
+    // Power-down restores DF C-state allow=1 and releases DCLK0/VCLK0 soft-min=0
     phAct = garnet_vcn_perf_hint_plan(&ph, 0, 0, 0);
     ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 1u &&
-                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u,
-                "VCN power-down restores DF C-state allow=1 and releases DCLK0 soft-min");
-    garnet_vcn_perf_hint_commit(&ph, phAct, 1, 1);
+                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u &&
+                phAct.send_vclk0_min == 1u && phAct.vclk0_min_mhz == 0u,
+                "VCN power-down restores DF C-state allow=1 and releases DCLK0/VCLK0 soft-min");
+    garnet_vcn_perf_hint_commit_v2(&ph, phAct, 1, 1, 1);
     phAct = garnet_vcn_perf_hint_plan(&ph, 0, 0, 0);
-    ok &= check(!phAct.send_df_cstate && !phAct.send_dclk0_min &&
-                ph.df_cstate_disallowed == 0u && ph.applied_dclk0_mhz == 0u,
+    ok &= check(!phAct.send_df_cstate && !phAct.send_dclk0_min && !phAct.send_vclk0_min &&
+                ph.df_cstate_disallowed == 0u && ph.applied_dclk0_mhz == 0u && ph.applied_vclk0_mhz == 0u,
                 "restored VCN perf hints are idempotent while idle");
-    // Unconditional teardown/error restore ALWAYS sends 0x3B(1) + DCLK0(0), even if active or already idle
+    // Unconditional teardown/error restore ALWAYS sends 0x3B(1) + DCLK0(0) + VCLK0(0)
     phAct = garnet_vcn_perf_hint_plan(&ph, 1, 0, 1);
     ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 1u &&
-                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u,
-                "teardown/error forceRestore unconditionally restores DF C-state allow=1 and DCLK0=0");
+                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u &&
+                phAct.send_vclk0_min == 1u && phAct.vclk0_min_mhz == 0u,
+                "teardown/error forceRestore unconditionally restores DF C-state allow=1 and DCLK0/VCLK0=0");
     // Suspended VCN forces restore even when powerUnconfirmed is still set
-    garnet_vcn_perf_hint_commit(&ph, garnet_vcn_perf_hint_plan(&ph, 1, 0, 0), 1, 1);
+    garnet_vcn_perf_hint_commit_v2(&ph, garnet_vcn_perf_hint_plan(&ph, 1, 0, 0), 1, 1, 1);
     phAct = garnet_vcn_perf_hint_plan(&ph, 1, 1, 0);
     ok &= check(phAct.send_df_cstate == 1u && phAct.df_cstate_allow == 1u &&
-                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u,
-                "suspended VCN forces DF C-state allow=1 and DCLK0=0");
-    // S3 resume invalidates cached DCLK0 query and marks dirty when previously active
+                phAct.send_dclk0_min == 1u && phAct.dclk0_min_mhz == 0u &&
+                phAct.send_vclk0_min == 1u && phAct.vclk0_min_mhz == 0u,
+                "suspended VCN forces DF C-state allow=1 and DCLK0/VCLK0=0");
+    // S3 resume invalidates cached DCLK0/VCLK0 queries and marks dirty when previously active
     garnet_vcn_perf_hint_on_resume(&ph);
-    ok &= check(ph.queried_dclk0_mhz == 0u && ph.dirty == 1u,
-                "S3 resume resets cached DCLK0 DPM query and marks perf hints dirty");
+    ok &= check(ph.queried_dclk0_mhz == 0u && ph.queried_vclk0_mhz == 0u && ph.dirty == 1u,
+                "S3 resume resets cached DCLK0/VCLK0 DPM queries and marks perf hints dirty");
 
     return ok;
 }
@@ -1221,6 +1233,482 @@ static bool test_encode_frame() {
     return ok;
 }
 
+static bool test_vcn_powerup_short_vblank_guard() {
+    struct MockDcn {
+        std::unordered_map<uint32_t, uint32_t> seg1;
+        std::unordered_map<uint32_t, uint32_t> seg2;
+        std::vector<std::string> events;
+        uint32_t pinCalls = 0u;
+        uint32_t unpinCalls = 0u;
+        bool pinOk = true;
+        bool uclkUnpinned = false;
+        bool unpinOk = true;
+
+        void setOtgDto(uint32_t pipe, bool enabled, uint32_t hTotal, uint32_t vActive,
+                       uint32_t vTotal, uint64_t pixClkHz, uint32_t refClkHz = 720000000u) {
+            const uint32_t st = pipe * kSeg2OtgStride;
+            seg2[kSeg2Otg0Control + st] = enabled ? kOtgMasterEnMask : 0u;
+            seg2[kSeg2Otg0HTotal + st] = hTotal - 1u;
+            seg2[kSeg2Otg0VTotal + st] = vTotal - 1u;
+            constexpr uint32_t vBlankEnd = 16u;
+            const uint32_t vBlankStart = vBlankEnd + vActive;
+            seg2[kSeg2Otg0VBlankSE + st] = (vBlankEnd << 16) | vBlankStart;
+
+            if (pixClkHz > 0ull) {
+                const uint32_t intPart = static_cast<uint32_t>(pixClkHz / refClkHz);
+                const uint32_t phase = static_cast<uint32_t>(pixClkHz % refClkHz);
+                const uint32_t shift = pipe * 5u + 1u;
+                seg1[kSeg1Otg0PixRateCntl + pipe * kSeg1OtgPixStride] = kDpDtoActiveMask;
+                seg1[kSeg1OtgPixRateDiv] = (seg1[kSeg1OtgPixRateDiv] & ~(0xFu << shift)) | ((intPart & 0xFu) << shift);
+                seg1[kSeg1DpDto0Phase + pipe * kSeg1OtgPixStride] = phase;
+                seg1[kSeg1DpDto0Modulo + pipe * kSeg1OtgPixStride] = refClkHz;
+            }
+        }
+
+        PstateGuardHw hw() {
+            PstateGuardHw h {};
+            h.ctx = this;
+            h.readSeg1 = [](void *c, uint32_t off) -> uint32_t {
+                const auto &m = static_cast<MockDcn *>(c)->seg1;
+                const auto it = m.find(off);
+                return (it != m.end()) ? it->second : 0u;
+            };
+            h.readSeg2 = [](void *c, uint32_t off) -> uint32_t {
+                const auto &m = static_cast<MockDcn *>(c)->seg2;
+                const auto it = m.find(off);
+                return (it != m.end()) ? it->second : 0u;
+            };
+            h.writeSeg2 = [](void *c, uint32_t off, uint32_t val) -> bool {
+                auto *d = static_cast<MockDcn *>(c);
+                d->seg2[off] = val;
+                if (off == kSeg2DramStateCntl) {
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "wr:%08x", val);
+                    d->events.push_back(buf);
+                }
+                return true;
+            };
+            h.pinUclkTop = [](void *c) -> bool {
+                auto *d = static_cast<MockDcn *>(c);
+                ++d->pinCalls;
+                d->events.push_back("pin");
+                if (d->pinOk) d->uclkUnpinned = false;
+                return d->pinOk;
+            };
+            h.isUclkUnpinned = [](void *c) -> bool {
+                return static_cast<MockDcn *>(c)->uclkUnpinned;
+            };
+            h.unpinUclk = [](void *c) -> bool {
+                auto *d = static_cast<MockDcn *>(c);
+                ++d->unpinCalls;
+                d->events.push_back("unpin");
+                if (d->unpinOk) d->uclkUnpinned = true;
+                return d->unpinOk;
+            };
+            return h;
+        }
+    };
+
+    bool ok = true;
+
+    // 1. Register bit transforms: disallow sets bits 5:4 = 10, allow sets bits 5:4 = 11, preserving other bits.
+    ok &= check(dram_state_force_disallow(0x00000000u) == 0x00000020u &&
+                dram_state_force_disallow(0x00000030u) == 0x00000020u &&
+                dram_state_force_disallow(0xABCD0013u) == 0xABCD0023u &&
+                dram_state_force_allow(0x00000000u) == 0x00000030u &&
+                dram_state_force_allow(0x00000020u) == 0x00000030u &&
+                dram_state_force_allow(0xABCD0003u) == 0xABCD0033u,
+                "dram_state_force_disallow / dram_state_force_allow toggle bits 5:4 and preserve unrelated bits");
+
+    // 2. Headless / all OTGs inactive: guard does not pin UCLK or touch DCHUBBUB_ARB_DRAM_STATE_CNTL.
+    {
+        MockDcn dcn;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000003u;
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(!g.engaged() && !g.uclkPinAttempted() && dcn.pinCalls == 0u && dcn.events.empty(),
+                        "headless / inactive OTGs skip short-vblank PowerUpVcn guard");
+        }
+        ok &= check(dcn.seg2[kSeg2DramStateCntl] == 0x00000003u,
+                    "headless skip leaves DCHUBBUB_ARB_DRAM_STATE_CNTL untouched");
+    }
+
+    // 3. Long-vblank active display (1920x1080@60Hz -> 666 us >= 350 us): guard does not engage.
+    {
+        MockDcn dcn;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000000u;
+        dcn.setOtgDto(1u, true, 2200u, 1080u, 1125u, 148500000ull);
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(!g.engaged() && g.probe().activePipeMask == (1u << 1) &&
+                        !g.probe().shortVblank && dcn.pinCalls == 0u && dcn.events.empty(),
+                        "long-vblank active OTG does not engage PowerUpVcn guard or pin UCLK");
+        }
+    }
+
+    // 4. Multi-pipe scan: OTG0 long-vblank, OTG2 short-vblank (2560x1440@240Hz -> ~166 us < 350 us).
+    //    Verifies UCLK pin fires first, then DRAM_STATE_CNTL is forced ALLOW (bits 5:4 = 11) and
+    //    unconditionally restored on scope exit (never force-disallow, which deadlocks SMU 14.0.x PMFW).
+    {
+        MockDcn dcn;
+        constexpr uint32_t kOrigReg = 0x00000013u; // FORCE_VALUE=1, FORCE_ENABLE=0, SR bits [1:0]=3
+        constexpr uint32_t kAllowReg = 0x00000033u; // FORCE_ENABLE=1, FORCE_VALUE=1, SR bits [1:0]=3
+        dcn.seg2[kSeg2DramStateCntl] = kOrigReg;
+        dcn.setOtgDto(0u, true, 2200u, 1080u, 1125u, 148500000ull);
+        dcn.setOtgDto(2u, true, 2640u, 1440u, 1500u, 950000000ull);
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.uclkPinAttempted() && g.uclkPinned() && g.regModified() &&
+                        g.probe().activePipeMask == ((1u << 0) | (1u << 2)) &&
+                        g.probe().triggerPipe == 2u && g.probe().minVblankUs < 350u &&
+                        dcn.seg2[kSeg2DramStateCntl] == kAllowReg,
+                        "short-vblank on non-zero OTG pins UCLK then forces DRAM_STATE_CNTL ALLOW");
+            dcn.events.push_back("powerup_fail");
+        }
+        ok &= check(dcn.seg2[kSeg2DramStateCntl] == kOrigReg &&
+                    dcn.events.size() == 4u &&
+                    dcn.events[0] == "pin" &&
+                    dcn.events[1] == "wr:00000033" &&
+                    dcn.events[2] == "powerup_fail" &&
+                    dcn.events[3] == "wr:00000013",
+                    "RAII guard pins UCLK -> forces ALLOW -> restores orig unconditionally");
+    }
+
+    // 4b. Fail-closed: if pinUclkTop fails, guard must NOT force ALLOW_PSTATE_CHANGE=1.
+    {
+        MockDcn dcn;
+        dcn.pinOk = false;
+        constexpr uint32_t kOrigReg = 0x20001002u;
+        dcn.seg2[kSeg2DramStateCntl] = kOrigReg;
+        dcn.setOtgDto(0u, true, 4000u, 2160u, 2222u, 1408000000ull);
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.uclkPinAttempted() && !g.uclkPinned() && !g.regModified() &&
+                        dcn.seg2[kSeg2DramStateCntl] == kOrigReg,
+                        "short-vblank guard fails closed (no DRAM_STATE_CNTL write) when UCLK pin fails");
+        }
+        ok &= check(dcn.seg2[kSeg2DramStateCntl] == kOrigReg && dcn.events.size() == 1u &&
+                    dcn.events[0] == "pin",
+                    "failed UCLK pin emits no register writes on entry or exit");
+    }
+
+    // 5. Non-DTO (HDMI PHYPLL) active pipe using HUBPREQ_REF_FREQ_TO_PIX_FREQ fallback + custom HW watermark.
+    {
+        MockDcn dcn;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000030u; // already force-allow -> no-op write
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz; // 450 us HW watermark > 350 us floor
+        dcn.setOtgDto(3u, true, 3920u, 2160u, 2222u, 0ull); // DP DTO inactive
+        // 50 MHz / 600 MHz * 2^19 = 43690 -> vblank = (62*3920*1e6)/600e6 = 405 us (< 450 us HW WM!)
+        dcn.seg2[kSeg2HubpReq0RefPix + 3u * kSeg2HubpStride] = 43690u;
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.probe().triggerPipe == 3u &&
+                        g.probe().watermarkUs == 450u && !g.regModified() &&
+                        dcn.seg2[kSeg2DramStateCntl] == 0x00000030u,
+                        "HUBPREQ ref-to-pix fallback and HW UCLK watermark (>350 us) engage UCLK-pin guard on OTG3");
+            g.restore();
+            ok &= check(dcn.seg2[kSeg2DramStateCntl] == 0x00000030u,
+                        "explicit restore() leaves already-allow DRAM_STATE_CNTL untouched and is idempotent");
+        }
+        ok &= check(dcn.events.size() == 1u && dcn.events[0] == "pin",
+                    "destructor after explicit restore() does not emit any register write");
+    }
+
+    // 6. UCLK unpin leak fix: single non-VRR 350..407 us pipe (e.g. 405 us < 450 us HW WM)
+    //    that was unpinned before VCN power-up -> restores DRAM_STATE_CNTL FIRST, then unpins UCLK.
+    {
+        MockDcn dcn;
+        constexpr uint32_t kOrigReg = 0x00000013u;
+        dcn.uclkUnpinned = true;
+        dcn.seg2[kSeg2DramStateCntl] = kOrigReg;
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull); // vblank = 405 us (>= 350 us, < 450 us)
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.uclkPinned() && g.uclkPinnedByGuard() && !dcn.uclkUnpinned &&
+                        !g.probe().anyVrrActive && g.probe().minVblankUs >= rdna4pwr::kUclkUnpinMinVblankUs,
+                        "350..407 us single non-VRR pipe records uclkPinnedByGuard=true");
+            dcn.events.push_back("vcn_msg");
+            g.restore();
+            ok &= check(g.uclkUnpinAttempted() && g.uclkUnpinned() && dcn.uclkUnpinned &&
+                        dcn.unpinCalls == 1u,
+                        "restore() unpins UCLK when guard pinned it on single non-VRR >= 350 us pipe");
+            // Explicit second restore() and destructor must be idempotent.
+            g.restore();
+        }
+        ok &= check(dcn.unpinCalls == 1u &&
+                    dcn.events.size() == 5u &&
+                    dcn.events[0] == "pin" &&
+                    dcn.events[1] == "wr:00000033" &&
+                    dcn.events[2] == "vcn_msg" &&
+                    dcn.events[3] == "wr:00000013" &&
+                    dcn.events[4] == "unpin",
+                    "restore() restores DRAM_STATE_CNTL before unpinning UCLK and is idempotent");
+    }
+
+    // 7. VRR active on a 350..407 us pipe must NOT unpin UCLK on restore.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = true;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull);
+        dcn.seg2[kSeg2Otg0VTotalCtrl] = kOtgVrrActiveMask;
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.uclkPinnedByGuard() && g.probe().anyVrrActive,
+                        "VRR OTG_V_TOTAL_CONTROL sets probe.anyVrrActive");
+        }
+        ok &= check(dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
+                    "VRR-active pipe never unpins UCLK on restore");
+    }
+
+    // 7b. Failed MMIO read (0xFFFFFFFF) of OTG_V_TOTAL_CONTROL fails closed as VRR-active and blocks unpin.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = true;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull);
+        dcn.seg2[kSeg2Otg0VTotalCtrl] = 0xFFFFFFFFu;
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.uclkPinnedByGuard() && g.probe().anyVrrActive,
+                        "0xFFFFFFFF OTG_V_TOTAL_CONTROL read fails closed as anyVrrActive=true");
+        }
+        ok &= check(dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
+                    "failed OTG_V_TOTAL_CONTROL read never unpins UCLK on restore");
+    }
+
+    // 8. Sub-350 us short-vblank pipe (even if isUclkUnpinned returned true) must NOT unpin UCLK.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = true;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
+        dcn.setOtgDto(0u, true, 2640u, 1440u, 1500u, 950000000ull); // ~166 us < 350 us
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.probe().minVblankUs < rdna4pwr::kUclkUnpinMinVblankUs,
+                        "sub-350 us pipe engages guard");
+        }
+        ok &= check(dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
+                    "sub-350 us pipe never unpins UCLK on restore");
+    }
+
+    // 9. Multi-pipe active displays (even with >= 350 us vblank) must NOT unpin UCLK on restore.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = true;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull);
+        dcn.setOtgDto(1u, true, 3920u, 2160u, 2222u, 600000000ull);
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.probe().activePipeMask == 0x3u,
+                        "multi-pipe 405 us display engages guard");
+        }
+        ok &= check(dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
+                    "multi-pipe display never unpins UCLK on restore");
+    }
+
+    // 10. Pipe where UCLK was already pinned before guard entry must NOT unpin UCLK on restore.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = false;
+        dcn.seg2[kSeg2DramStateCntl] = 0x00000013u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull);
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && g.uclkPinned() && !g.uclkPinnedByGuard(),
+                        "already-pinned UCLK sets uclkPinnedByGuard=false");
+        }
+        ok &= check(dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
+                    "already-pinned UCLK is never unpinned on restore");
+    }
+
+    // 11. PrimaryFb already pinned UCLK + set 0x30 (0x20001032): ScopedPowerUpPstateGuard must
+    //     preserve 0x30 untouched on enter & restore and never unpin UCLK.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = false;
+        dcn.seg2[kSeg2DramStateCntl] = 0x20001032u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 408u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 4000u, 2160u, 2220u, 1480000000ull); // short vblank (~162 us < 408 us)
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && !g.regModified() && g.savedReg() == 0x20001032u &&
+                        g.guardedReg() == 0x20001032u &&
+                        dcn.events.size() == 1u && dcn.events[0] == "pin",
+                        "ScopedPowerUpPstateGuard preserves already-forced 0x30 without writing");
+        }
+        ok &= check(dcn.seg2[kSeg2DramStateCntl] == 0x20001032u &&
+                    dcn.events.size() == 1u && dcn.events[0] == "pin" &&
+                    dcn.unpinCalls == 0u && !dcn.uclkUnpinned,
+                    "ScopedPowerUpPstateGuard::restore() keeps PrimaryFb 0x30 and pinned UCLK intact");
+    }
+
+    // 12. Even if isUclkUnpinned erroneously reports true while 0x30 is already forced on a
+    //     350..408 us pipe, ScopedPowerUpPstateGuard::restore() refuses to unpin UCLK.
+    {
+        MockDcn dcn;
+        dcn.uclkUnpinned = true;
+        dcn.seg2[kSeg2DramStateCntl] = 0x20001032u;
+        dcn.seg2[kSeg2UclkPstateWmA] = 450u * kDchubRefclkMhz;
+        dcn.setOtgDto(0u, true, 3920u, 2160u, 2222u, 600000000ull); // ~405 us (>= 350, < 450)
+        {
+            ScopedPowerUpPstateGuard g(dcn.hw());
+            ok &= check(g.engaged() && !g.regModified(), "pre-forced 0x30 skips register write");
+        }
+        ok &= check(dcn.seg2[kSeg2DramStateCntl] == 0x20001032u && dcn.unpinCalls == 0u,
+                    "ScopedPowerUpPstateGuard::restore() never unpins UCLK while 0x30 stays forced");
+    }
+
+    // 13. PrimaryFb ordering invariant: pin UCLK -> set 0x30 on short-vblank;
+    //     clear 0x30 -> unpin UCLK on long-vblank/DPMS/S3; fail closed on pin or MMIO failure.
+    {
+        struct OrderTrace {
+            uint32_t dramReg { 0x20001002u };
+            bool pinOk { true };
+            bool unpinOk { true };
+            bool writeOk { true };
+            std::vector<uint32_t> events {}; // 1=pin, 2=dal(0), 3=wr(force), 4=wr(clear), 5=dal(1), 6=unpin
+        } tr;
+        PrimaryUclkPstateOps ops {};
+        ops.ctx = &tr;
+        ops.pinUclkTop = [](void *c) -> bool {
+            auto *t = static_cast<OrderTrace *>(c);
+            t->events.push_back(1u);
+            return t->pinOk;
+        };
+        ops.unpinUclk = [](void *c) -> bool {
+            auto *t = static_cast<OrderTrace *>(c);
+            t->events.push_back(6u);
+            return t->unpinOk;
+        };
+        ops.setDalPstateAllow = [](void *c, bool allow) {
+            auto *t = static_cast<OrderTrace *>(c);
+            t->events.push_back(allow ? 5u : 2u);
+        };
+        ops.readDramState = [](void *c) -> uint32_t {
+            return static_cast<OrderTrace *>(c)->dramReg;
+        };
+        ops.writeDramState = [](void *c, uint32_t val) -> bool {
+            auto *t = static_cast<OrderTrace *>(c);
+            if (!t->writeOk) return false;
+            t->events.push_back(dram_state_is_force_allow(val) ? 3u : 4u);
+            t->dramReg = val;
+            return true;
+        };
+
+        // Failed pin must NEVER write 0x30 to DCHUBBUB_ARB_DRAM_STATE_CNTL.
+        tr.pinOk = false;
+        ok &= check(!pin_uclk_and_force_pstate_allow(ops, false) &&
+                    tr.dramReg == 0x20001002u && tr.events.size() == 1u && tr.events[0] == 1u,
+                    "failed UCLK pin never forces 0x30 on DRAM_STATE_CNTL");
+
+        // Confirmed pin sets 0x30 strictly AFTER pinUclkTop succeeds.
+        tr.pinOk = true;
+        tr.events.clear();
+        uint32_t before = 0u, after = 0u;
+        ok &= check(pin_uclk_and_force_pstate_allow(ops, false, &before, &after) &&
+                    before == 0x20001002u && after == 0x20001032u && tr.dramReg == 0x20001032u &&
+                    tr.events.size() == 3u && tr.events[0] == 1u && tr.events[1] == 2u && tr.events[2] == 3u,
+                    "short-vblank pin enforces exact order: pinUclkTop -> DALSMC(0) -> 0x39bc |= 0x30");
+
+        // Failed clear (write error or 0xFFFFFFFF read) fails closed and NEVER calls unpinUclk.
+        tr.writeOk = false;
+        tr.events.clear();
+        ok &= check(!clear_pstate_force_and_unpin_uclk(ops) && tr.dramReg == 0x20001032u &&
+                    tr.events.empty(),
+                    "failed 0x30 clear refuses to unpin UCLK (fail-closed)");
+        tr.writeOk = true;
+        tr.dramReg = 0xFFFFFFFFu;
+        ok &= check(!clear_pstate_force_and_unpin_uclk(ops) && tr.events.empty(),
+                    "0xFFFFFFFF DRAM_STATE_CNTL read refuses to unpin UCLK (fail-closed)");
+
+        // Long-vblank / DPMS unpin clears 0x30 strictly BEFORE DALSMC(1) and unpinUclk.
+        tr.dramReg = 0x20001032u;
+        tr.events.clear();
+        ok &= check(clear_pstate_force_and_unpin_uclk(ops, &before, &after) &&
+                    before == 0x20001032u && after == 0x20001002u && tr.dramReg == 0x20001002u &&
+                    tr.events.size() == 3u && tr.events[0] == 4u && tr.events[1] == 5u && tr.events[2] == 6u,
+                    "unpin enforces exact order: 0x39bc &= ~0x30 -> DALSMC(1) -> unpinUclk");
+
+        // S3 suspend clears 0x30 without unpinning UCLK.
+        tr.dramReg = 0x20001032u;
+        tr.events.clear();
+        ok &= check(clear_pstate_force_allow(ops, &before, &after) &&
+                    before == 0x20001032u && after == 0x20001002u && tr.dramReg == 0x20001002u &&
+                    tr.events.size() == 1u && tr.events[0] == 4u,
+                    "S3 suspend clears 0x30 cleanly without unpinning UCLK");
+    }
+
+    return ok;
+}
+
+bool test_vcn_ib_ring_buffer() {
+    bool ok = true;
+    garnet_vcn_ib_ring_t ring {};
+    garnet_vcn_ib_ring_reset(&ring);
+
+    // 4-slot VA layout sits strictly below kVaFirst (0x40000) with zero overlap.
+    constexpr uint64_t kBaseVa = 0x2000ull;
+    constexpr uint32_t kArenaPages = 14u;
+    constexpr uint64_t kPageSz = 4096ull;
+    for (uint32_t s = 0u; s < GARNET_VCN_IB_SLOTS; ++s) {
+        const uint64_t va = garnet_vcn_ib_slot_base_va(kBaseVa, s, kArenaPages, kPageSz);
+        ok &= check(va == kBaseVa + static_cast<uint64_t>(s) * kArenaPages * kPageSz &&
+                    va + static_cast<uint64_t>(kArenaPages) * kPageSz <= 0x40000ull,
+                    "4-slot VCN sealed IB VA window is disjoint and below kVaFirst");
+    }
+
+    // 4 back-to-back submits fill slots 0..3 with zero blocking even while retired=0.
+    for (uint32_t i = 0u; i < GARNET_VCN_IB_SLOTS; ++i) {
+        uint64_t waitSeq = 999ull;
+        const uint32_t slot = garnet_vcn_ib_ring_acquire(&ring, /*retired_seq=*/0ull, &waitSeq);
+        ok &= check(slot == i && waitSeq == 0ull,
+                    "initial 4 pipelined submits acquire slots 0..3 without waiting");
+        garnet_vcn_ib_ring_commit(&ring, slot, static_cast<uint64_t>(i + 10u));
+    }
+
+    // 5th submit wraps to slot 0: waits ONLY on slot 0's seq (10), not latest seq (13).
+    {
+        uint64_t waitSeq = 0ull;
+        const uint32_t slot = garnet_vcn_ib_ring_acquire(&ring, /*retired_seq=*/9ull, &waitSeq);
+        ok &= check(slot == 0u && waitSeq == 10ull,
+                    "wraparound onto busy slot 0 requests wait on slot 0's seq (10)");
+    }
+
+    // Failed submit (without commit) does not advance next_slot.
+    {
+        uint64_t waitSeq = 999ull;
+        const uint32_t slot = garnet_vcn_ib_ring_acquire(&ring, /*retired_seq=*/10ull, &waitSeq);
+        ok &= check(slot == 0u && waitSeq == 0ull,
+                    "retired slot 0 reuses cleanly with zero wait and stable cursor");
+        garnet_vcn_ib_ring_commit(&ring, slot, 14ull);
+    }
+
+    // Next submit moves to slot 1: still in flight (seq 11 > retired 10) -> waits on 11.
+    {
+        uint64_t waitSeq = 0ull;
+        const uint32_t slot = garnet_vcn_ib_ring_acquire(&ring, /*retired_seq=*/10ull, &waitSeq);
+        ok &= check(slot == 1u && waitSeq == 11ull,
+                    "slot 1 still in flight waits on seq 11 while slot 0 holds seq 14");
+    }
+
+    // Reset (session close / S3 restore) clears all 4 slots and resets cursor to 0.
+    garnet_vcn_ib_ring_reset(&ring);
+    {
+        uint64_t waitSeq = 999ull;
+        const uint32_t slot = garnet_vcn_ib_ring_acquire(&ring, 0ull, &waitSeq);
+        ok &= check(slot == 0u && waitSeq == 0ull && ring.slot_seq[0] == 0ull && ring.slot_seq[3] == 0ull,
+                    "reset clears all 4 VCN IB ring slots");
+    }
+    return ok;
+}
+
 int main() {
     uint32_t packet[64] {};
     RingPackets stream(packet, 64);
@@ -1480,5 +1968,7 @@ int main() {
     ok &= test_encode_frame();
     ok &= test_decode_frame();
     ok &= test_vcn_control_and_prefix_switches();
+    ok &= test_vcn_powerup_short_vblank_guard();
+    ok &= test_vcn_ib_ring_buffer();
     return ok ? 0 : 1;
 }

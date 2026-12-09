@@ -20,13 +20,16 @@ enum {
     RDNA4LR_FAILED = 2u,
 };
 
-// Instance-0 HUBP/HUBPREQ register offsets inside BASE_IDX 2 (DMU seg2).
+// Instance-0 HUBP/HUBPREQ and ODM register offsets inside BASE_IDX 2 (DMU seg2).
 enum : uint32_t {
     RDNA4LR_OFF_SURF_CONFIG = 0x05e5u,
     RDNA4LR_OFF_TILING_CONFIG = 0x05e7u,
     RDNA4LR_OFF_VIEWPORT_START = 0x05e9u,
     RDNA4LR_OFF_VIEWPORT_DIM = 0x05ebu,
     RDNA4LR_OFF_SURF_PITCH = 0x0607u,
+    RDNA4LR_HUBP_STRIDE = 0x00dcu,
+    RDNA4LR_OFF_OPTC0_DATA_SRC_SEL = 0x1acbu,
+    RDNA4LR_ODM_STRIDE = 0x0010u,
 };
 
 typedef struct {
@@ -304,10 +307,26 @@ static inline uint32_t rdna4lr_scan_surface(rdna4lr_ro *ctx, rdna4_sf_dcn *out) 
         }
     }
 
-    if (out->lit_otg != 0u) {
+    if (out->lit_otg >= DCN41_NUM_PIPES) {
         out->dcn_ok = 1u;
         return 1u;
     }
+
+    // Resolve the HUBP instance feeding lit_otg via ODM<lit_otg>_OPTC_DATA_SOURCE_SELECT.
+    uint32_t srcSel = 0u;
+    if (!rdna4lr_rd2(ctx, RDNA4LR_OFF_OPTC0_DATA_SRC_SEL + out->lit_otg * RDNA4LR_ODM_STRIDE, &srcSel)) {
+        return 0u;
+    }
+    uint32_t hubp = out->lit_otg;
+    if (srcSel != 0u && srcSel != 0xFFFFFFFFu) {
+        const uint32_t seg0 = (srcSel >> 16) & 0x0Fu;
+        if (seg0 >= DCN41_NUM_PIPES) {
+            out->dcn_ok = 1u;
+            return 1u;
+        }
+        hubp = seg0;
+    }
+    const uint32_t hubpOff = hubp * RDNA4LR_HUBP_STRIDE;
 
     uint32_t flipCtl = 0u;
     uint32_t earliestLo = 0u;
@@ -322,17 +341,17 @@ static inline uint32_t rdna4lr_scan_surface(rdna4lr_ro *ctx, rdna4_sf_dcn *out) 
     uint32_t frameCnt = 0u;
 
     const bool allRead =
-        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_FLIP_CONTROL(0), &flipCtl) &&
-        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE(0), &earliestLo) &&
-        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE_HIGH(0), &earliestHi) &&
-        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(0), &primaryLo) &&
-        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH(0), &primaryHi) &&
-        rdna4lr_rd2(ctx, RDNA4LR_OFF_SURF_CONFIG, &surfCfg) &&
-        rdna4lr_rd2(ctx, RDNA4LR_OFF_TILING_CONFIG, &tileCfg) &&
-        rdna4lr_rd2(ctx, RDNA4LR_OFF_VIEWPORT_DIM, &vpDim) &&
-        rdna4lr_rd2(ctx, RDNA4LR_OFF_SURF_PITCH, &surfPitch) &&
-        rdna4lr_rd2(ctx, RDNA4LR_OFF_VIEWPORT_START, &vpStart) &&
-        (dcn41_otg_get_frame_count(hw, 0u, &frameCnt) == DCN41_OK);
+        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_FLIP_CONTROL(hubp), &flipCtl) &&
+        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE(hubp), &earliestLo) &&
+        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_SURFACE_EARLIEST_INUSE_HIGH(hubp), &earliestHi) &&
+        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS(hubp), &primaryLo) &&
+        rdna4lr_rd2(ctx, DCN41_HUBPREQ_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH(hubp), &primaryHi) &&
+        rdna4lr_rd2(ctx, RDNA4LR_OFF_SURF_CONFIG + hubpOff, &surfCfg) &&
+        rdna4lr_rd2(ctx, RDNA4LR_OFF_TILING_CONFIG + hubpOff, &tileCfg) &&
+        rdna4lr_rd2(ctx, RDNA4LR_OFF_VIEWPORT_DIM + hubpOff, &vpDim) &&
+        rdna4lr_rd2(ctx, RDNA4LR_OFF_SURF_PITCH + hubpOff, &surfPitch) &&
+        rdna4lr_rd2(ctx, RDNA4LR_OFF_VIEWPORT_START + hubpOff, &vpStart) &&
+        (dcn41_otg_get_frame_count(hw, out->lit_otg, &frameCnt) == DCN41_OK);
 
     if (!allRead) {
         return 0u;

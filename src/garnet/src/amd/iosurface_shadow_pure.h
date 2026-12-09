@@ -120,21 +120,38 @@ GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_in, alloc_
 GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_in, reserved) == 40u,
                             "bind_in.reserved at 40");
 
+#define GARNET_SHADOW_BIND_OUT_V1_BYTES 32u
+
 struct garnet_iosurf_shadow_bind_out {
-    uint32_t bo_handle;     /* 0: session-scoped BO handle for shadow VRAM backing */
-    uint32_t status;        /* 4: 0 on success, canonical GARNET_SHADOW_ERR_* on failure */
-    uint64_t shadow_seed;   /* 8: current monotonic shadow seed (>= 1 when active) */
-    uint64_t bo_size;       /* 16: aligned VRAM BO size in bytes */
-    uint64_t generation;    /* 24: monotonic generation (bumped on refault/resize/S3) */
+    uint32_t bo_handle;            /* 0: session-scoped BO handle for shadow VRAM backing */
+    uint32_t status;               /* 4: 0 on success, canonical GARNET_SHADOW_ERR_* on failure */
+    uint64_t shadow_seed;          /* 8: current monotonic global shadow seed (>= 1 when active) */
+    uint64_t bo_size;              /* 16: aligned VRAM BO size in bytes */
+    uint64_t generation;           /* 24: monotonic generation (bumped on refault/resize/S3) */
+    uint64_t fence_export_token;   /* 32: kernel timeline syncobj export token (0 if none) */
+    uint64_t fence_timeline_value; /* 40: timeline value signaled by producer copy (0 if none) */
+    uint64_t last_submit_ns;       /* 48: host monotonic timestamp of last producer seed */
+    uint32_t pitch_bytes;          /* 56: canonical 256B-aligned linear row pitch in bytes */
+    uint32_t dram_coherent;        /* 60: 1 if host IOSurface DRAM already mirrors VRAM */
 };
-GARNET_SHADOW_STATIC_ASSERT(sizeof(struct garnet_iosurf_shadow_bind_out) == 32u,
-                            "garnet_iosurf_shadow_bind_out must be 32 B");
+GARNET_SHADOW_STATIC_ASSERT(sizeof(struct garnet_iosurf_shadow_bind_out) == 64u,
+                            "garnet_iosurf_shadow_bind_out must be 64 B");
 GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_out, shadow_seed) == 8u,
                             "bind_out.shadow_seed at 8");
 GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_out, bo_size) == 16u,
                             "bind_out.bo_size at 16");
 GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_out, generation) == 24u,
                             "bind_out.generation at 24");
+GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_out, fence_export_token) == 32u,
+                            "bind_out.fence_export_token at 32");
+GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_out, fence_timeline_value) == 40u,
+                            "bind_out.fence_timeline_value at 40");
+GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_out, last_submit_ns) == 48u,
+                            "bind_out.last_submit_ns at 48");
+GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_out, pitch_bytes) == 56u,
+                            "bind_out.pitch_bytes at 56");
+GARNET_SHADOW_STATIC_ASSERT(offsetof(struct garnet_iosurf_shadow_bind_out, dram_coherent) == 60u,
+                            "bind_out.dram_coherent at 60");
 
 struct garnet_iosurf_shadow_seed_in {
     uint32_t iosurface_id;   /* 0: non-zero IOSurfaceID */
@@ -327,8 +344,14 @@ static inline uint32_t garnet_shadow_validate_bind_in(const struct garnet_iosurf
         }
         const uint32_t rrc = garnet_shadow_validate_host_range(in->host_va, in->alloc_size);
         if (rrc != GARNET_SHADOW_OK) return rrc;
-        /* Overflow-safe check: pitch_bytes * height <= alloc_size. */
-        if ((uint64_t)in->pitch_bytes > (in->alloc_size / (uint64_t)in->height)) {
+        if (in->pitch_bytes < in->width) {
+            return GARNET_SHADOW_ERR_BAD_ARG;
+        }
+        /* Allow 256B-aligned linear VRAM stride over 64B-aligned host IOSurface backing
+         * while bounding VRAM amplification to at most 256 B per row and 256 MiB total. */
+        const uint64_t linear_bytes = (uint64_t)in->pitch_bytes * (uint64_t)in->height;
+        const uint64_t max_linear = in->alloc_size + 256ull * (uint64_t)in->height;
+        if (linear_bytes > GARNET_SHADOW_MAX_BYTES || linear_bytes > max_linear) {
             return GARNET_SHADOW_ERR_BAD_ARG;
         }
     } else if (action == GARNET_SHADOW_F_CONSUMER) {
@@ -438,6 +461,7 @@ struct GarnetShadowTable {
     uint32_t next_bo_handle;
     uint64_t lru_clock;
     uint64_t generation;
+    uint64_t next_seed;
     uint64_t total_evictions;
     uint64_t total_refusals_headroom;
     uint64_t total_refusals_perm;
@@ -453,6 +477,7 @@ static inline void garnet_shadow_table_init(struct GarnetShadowTable *t, bool fu
     t->next_bo_handle          = 0x40000001u;
     t->lru_clock               = 0ull;
     t->generation              = 1ull;
+    t->next_seed               = 0ull;
     t->total_evictions         = 0ull;
     t->total_refusals_headroom = 0ull;
     t->total_refusals_perm     = 0ull;
@@ -492,6 +517,12 @@ static inline uint32_t garnet_shadow_alloc_handle(struct GarnetShadowTable *t) {
         t->next_bo_handle = 0x40000001u;
     }
     return h;
+}
+
+static inline uint64_t garnet_shadow_next_seed(struct GarnetShadowTable *t) {
+    if (!t) return 1ull;
+    if (++t->next_seed == 0ull) t->next_seed = 1ull;
+    return t->next_seed;
 }
 
 static inline uint32_t garnet_shadow_find_by_iosurface(const struct GarnetShadowTable *t,

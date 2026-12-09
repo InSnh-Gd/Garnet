@@ -34,6 +34,13 @@
     BOOL useStage2;
     BOOL useStage3;
     BOOL requireStage2;
+    BOOL openCLMode;
+    BOOL hasStageInput;
+    uint32_t stageInputLayoutCount;
+    uint32_t stageInputAttrCount;
+    uint32_t stageInputReserved;
+    rdna4x_v4_vertex_buffer_layout_t stageInputLayouts[RDNA4X_V4_MAX_VERTEX_LAYOUTS];
+    rdna4x_v4_vertex_attribute_t stageInputAttrs[RDNA4X_V4_MAX_VERTEX_ATTRIBUTES];
     NSError *linkageError;
 }
 @end
@@ -186,7 +193,7 @@
 - (NSUInteger)heapOffset;
 - (BOOL)isAliasable;
 - (void)makeAliasable;
-- (NSUInteger)setPurgeableState:(NSUInteger)st;
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)st;
 - (BOOL)isPurgeable;
 - (int)setOwnerWithIdentity:(uint32_t)o;
 - (BOOL)doesAliasResource:(id)o;

@@ -323,7 +323,8 @@ kern_return_t cp_submit_eop_test(const DeviceContext &dev, CPContext &cp,
                                  uint64_t timeout_us, uint32_t *outFence);
 kern_return_t cp_submit_write_data_test(DeviceContext &dev, GMCContext &gmc,
                                         CPContext &cp, uint64_t timeout_us);
-kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t timeout_us);
+kern_return_t cp_ring_test(const DeviceContext &dev, CPContext &cp, uint64_t timeout_us,
+                           bool callerHoldsGfxOff = false);
 
 kern_return_t cp_enable(const DeviceContext &dev, bool enable);
 kern_return_t cp_compute_enable(const DeviceContext &dev, bool enable);
@@ -332,8 +333,8 @@ kern_return_t cp_set_doorbell_range(const DeviceContext &dev, const CPContext &c
 void cp_set_eop_interrupt(const DeviceContext &dev, bool enable);
 
 kern_return_t cp_gfx_mqd_init(const DeviceContext &dev, CPContext &cp);
-kern_return_t cp_map_gfx_kgq_mes(const DeviceContext &dev, CPContext &cp, MESContext &mes);
-void cp_dump_gfx_hqd(const DeviceContext &dev, const CPContext &cp);
+kern_return_t cp_map_gfx_kgq_mes(const DeviceContext &dev, CPContext &cp, MESContext &mes,
+                                 bool callerHoldsGfxOff = false);
 
 kern_return_t cp_init_full(DeviceContext &dev, GMCContext &gmc, CPContext &cp,
                            bool legacyRb = false);
@@ -344,7 +345,8 @@ kern_return_t cp_compute_queue_alloc(DeviceContext &dev, GMCContext &gmc,
 void cp_compute_queue_release(GMCContext &gmc, ComputeQueue &cq);
 kern_return_t cp_compute_mqd_init(const DeviceContext &dev, ComputeQueue &cq);
 kern_return_t cp_compute_mqd_publish(const DeviceContext &dev, const ComputeQueue &cq);
-kern_return_t cp_compute_queue_map_mes(const DeviceContext &dev, ComputeQueue &cq, MESContext &mes);
+kern_return_t cp_compute_queue_map_mes(const DeviceContext &dev, ComputeQueue &cq, MESContext &mes,
+                                       bool callerHoldsGfxOff = false);
 kern_return_t cp_compute_queue_test(const DeviceContext &dev, ComputeQueue &cq, uint64_t timeout_us);
 
 } // namespace amdgpu

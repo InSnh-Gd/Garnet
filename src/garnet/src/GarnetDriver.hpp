@@ -38,7 +38,8 @@ struct rdna4_display_txn {
     uint64_t token { 0u };
     bool     ok    { false };
     explicit rdna4_display_txn(uint32_t kind, uint64_t fbEntryID = 0) {
-        ok = rdna4displaytxn::begin(kind, fbEntryID, &token);
+        if (rdna4displaytxn::covers(kind, fbEntryID)) ok = true;
+        else ok = rdna4displaytxn::begin(kind, fbEntryID, &token);
     }
     void release() {
         if (ok && token != 0u) rdna4displaytxn::end(token);
@@ -54,7 +55,8 @@ struct rdna4_display_fast_txn {
     uint64_t token { 0u };
     bool     ok    { false };
     explicit rdna4_display_fast_txn(bool ackPriority, uint64_t fbEntryID = 0) {
-        ok = rdna4displaytxn::begin_fast(ackPriority, &token, fbEntryID);
+        if (rdna4displaytxn::covers(rdna4peer::kLeaseLocalFast, fbEntryID)) ok = true;
+        else ok = rdna4displaytxn::begin_fast(ackPriority, &token, fbEntryID);
     }
     void release() {
         if (ok && token != 0u) rdna4displaytxn::end(token);
@@ -87,6 +89,7 @@ public:
     IOReturn   setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
     IOReturn   powerStateWillChangeTo(IOPMPowerFlags capabilities, unsigned long stateNumber,
                                       IOService *whatDevice) APPLE_KEXT_OVERRIDE;
+    void       systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
 
     // Core hardware/context accessors
     amdgpu::DeviceContext  *deviceContext() { return &devCtx; }
@@ -102,6 +105,7 @@ public:
     bool                    hasConsoleFramebuffer() const { return bootFbPhys != 0ull && bootFbWidth != 0u && bootFbHeight != 0u; }
 
     bool consoleGeometry(uint64_t *off, uint64_t *len, uint32_t *w, uint32_t *h, uint32_t *row) const;
+    bool updateConsoleGeometry(uint32_t w, uint32_t h, uint32_t rowBytes);
     bool validatedVfctRom(const uint8_t **outData, uint32_t *outSize) const;
     bool validatedAtomBoard(rdna4atom::Board *out) const;
 
@@ -141,14 +145,20 @@ public:
     bool     s3OptInEnabled() const { return s3OptIn; }
     bool     s3SuspendedOrQuarantined() const;
     IOReturn ensureAwakeForDisplay();
+    void     quiesceForEarlyShutdown();
+    bool     mmioAccessibleForShutdown() const;
     bool     registerFramebufferPowerChild(IOService *fb);
     void     publishInterruptCounters();
+    void     publishGfxOffProperties();
 
     // BAR5 MMIO helpers (GarnetDriverBarRebar.cpp)
     uint32_t mmioRead32(uint32_t regDw) const;
     void     mmioWrite32(uint32_t regDw, uint32_t val) const;
     bool     vramReadMM(uint64_t vramOffset, uint32_t *dst, uint32_t dwords);
     bool     vramWriteMM(uint64_t vramOffset, const uint32_t *src, uint32_t dwords);
+    bool     vramWrite(uint64_t vramOffset, const void *src, size_t len);
+    bool     consoleWrite(uint64_t consoleOff, const void *src, size_t len);
+    bool     bar0WriteCombined() const { return bar0WC; }
     bool     hasVerifiedBar0() const { return bar0Verified && vramMapBase != nullptr && bar0Limit != 0ull; }
     volatile uint8_t *bar0Base() const { return vramMapBase; }
 
@@ -182,6 +192,7 @@ public:
     uint32_t            bootFbHeight   { 0u };
     uint32_t            bootFbRowBytes { 0u };
     uint32_t            bootFbDepth    { 0u };
+    volatile uint32_t   bootFbSeq      { 0u };
 
     // Display peer state (accessed directly by untouched GarnetDisplayGate.cpp)
     rdna4peer::Grant       displayGrant                 {};
@@ -235,6 +246,10 @@ private:
     IOReturn performS3Suspend();
     IOReturn performS3Resume();
 
+    // SMC bridge lifecycle (GarnetDriverCore.cpp)
+    void     smcOpsActivate();
+    void     smcOpsQuiesceAndDrain();
+
     // PCI mappings
     IOMemoryMap        *bar5Map       { nullptr };
     IOMemoryMap        *bar2Map       { nullptr };
@@ -242,6 +257,7 @@ private:
     volatile uint32_t  *mmioBase      { nullptr };
     volatile uint32_t  *doorbellBase  { nullptr };
     volatile uint8_t   *vramMapBase   { nullptr };
+    bool                bar0WC        { false };
     bool                bar0Verified  { false };
     bool                pspSosAlive   { false };
 
@@ -281,6 +297,7 @@ private:
     uint64_t                irqVcn         { 0ull };
     uint64_t                irqOther       { 0ull };
     uint32_t                irqFaultLogs   { 0u };
+    uint64_t                irqPublishLastNs { 0ull };
 
     // Lockless cached thermal telemetry (ABI 5, >= 2 s rate limit)
     uint32_t telemThmBaseDw   { 0u };
@@ -299,10 +316,14 @@ private:
     IOLock                      *pmLock       { nullptr };
     IONotifier                  *sleepNotifier { nullptr };
     garnet_s3::S3StateMachine    s3Machine    {};
+    amdgpu::BringupStage         s3SavedStage { amdgpu::BringupStage::None };
     garnets3::PciConfigSnapshot  s3PciSnap    {};
     amdgpu::RuntimePmController  runPm        {};
     bool                         primaryActive { true };
     bool                         isStopping   { false };
+    volatile uint32_t            earlyShutdownDone       { 0u };
+    volatile uint32_t            s5Quiesced              { 0u };
+    bool                         s5PreExistingPowerFault { false };
 };
 
 #endif /* GarnetDriver_hpp */

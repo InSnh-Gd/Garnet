@@ -69,17 +69,20 @@ public:
     // the SDR snapshot; leaving HDR10 restores the preserved SDR LUT/CSC if valid.
     dcn41_gamma_status_t setHdr10Active(uint32_t pipe, bool hdr10Active);
 
+    // HPD reconnect: force MPCC_OGAM/CM_POST_CSC to BYPASS, then re-apply the last
+    // non-black SDR LUT/CSC when available. HDR10 lock is preserved and an all-zero
+    // fade-to-black table is never replayed.
+    dcn41_gamma_status_t resetForHpdReconnect(uint32_t pipe);
+
     // S3 suspend / resume lifecycle: quiesce blocks MMIO without discarding snapshots;
-    // restorePipeAfterResume replays the last valid SDR LUT/CSC onto the inactive bank.
+    // restorePipeAfterResume replays the last valid non-black SDR LUT/CSC and otherwise
+    // leaves the pipe in BYPASS.
     void quiesceForS3(uint32_t pipe);
     void quiesceAllForS3();
     dcn41_gamma_status_t restorePipeAfterResume(uint32_t pipe);
 
     // Read a snapshot of pipe state (metadata + counters + active bank).
     bool getPipeState(uint32_t pipe, dcn41_gamma_pipe_state_t *outState) const;
-
-    // Reset all software pipe snapshots (for clean test or unload teardown).
-    void resetState();
 
 private:
     void lock() const;

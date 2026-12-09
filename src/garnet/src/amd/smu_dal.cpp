@@ -78,7 +78,7 @@ bool read_display_clocks(const DeviceContext &dev, Decoded *out) {
 
 uint32_t read_boot_level_arg() {
     uint32_t val = 0u;
-    if (!PE_parse_boot_argn("garnet-dalsmc", &val, sizeof(val))) return 0u;
+    if (!PE_parse_boot_argn("garnet-dalsmc", &val, sizeof(val))) return 4u;
     return (val >= 1u && val <= 4u) ? val : 0u;
 }
 
@@ -330,15 +330,180 @@ bool read_snapshot_refs(const DeviceContext &dev, uint32_t dchubTimerReg,
     return true;
 }
 
+kern_return_t probe_clk_max_mhz_locked(const DeviceContext &dev, uint32_t clkId,
+                                       uint64_t deadlineUs, uint32_t *maxMhzOut) {
+    if (!maxMhzOut || (clkId != kClkDispclk && clkId != kClkDppclk)) {
+        return kIOReturnBadArgument;
+    }
+    *maxMhzOut = 0u;
+
+    DalMsg cm {};
+    const kern_return_t crc = raw_send_locked(
+        dev, kMsgGetDpmFreqByIndex, (clkId << 16) | kIndexAll, deadlineUs, cm);
+    if (crc != kIOReturnSuccess) {
+        return crc;
+    }
+    const uint32_t count = level_count(cm.arg);
+    if (count == 0u || count > kDpmMaxLevels) {
+        return kIOReturnError;
+    }
+    uint32_t maxMhz = 0u;
+    for (uint32_t idx = 0u; idx < count; ++idx) {
+        DalMsg lm {};
+        const kern_return_t lrc = raw_send_locked(
+            dev, kMsgGetDpmFreqByIndex, (clkId << 16) | idx, deadlineUs, lm);
+        if (lrc != kIOReturnSuccess) {
+            return lrc;
+        }
+        const uint32_t mhz = level_mhz(lm.arg);
+        if (mhz > maxMhz) maxMhz = mhz;
+    }
+    if (maxMhz == 0u || maxMhz > 10000u) {
+        return kIOReturnError;
+    }
+    if (clkId == kClkDispclk) gMaxDisp = maxMhz;
+    else if (clkId == kClkDppclk) gMaxDpp = maxMhz;
+    if (gMaxDisp > 0u && gMaxDpp > 0u) gE1bDone = true;
+    *maxMhzOut = maxMhz;
+    return kIOReturnSuccess;
+}
+
 } // namespace
 
 uint32_t dal_gated_level() {
-    if (!native_gate_ready()) return 0u;
     return read_boot_level_arg();
 }
 
 bool dal_busy() {
     return __atomic_load_n(&gOwner, __ATOMIC_ACQUIRE) == kOwnerDal;
+}
+
+bool smu_dal_clocks_enabled() {
+    return read_boot_level_arg() >= 4u;
+}
+
+kern_return_t smu_dal_query_clock_max_khz(const DeviceContext &dev, uint32_t clkId,
+                                          uint32_t *maxKhzOut) {
+    if (!maxKhzOut || (clkId != kClkDispclk && clkId != kClkDppclk)) {
+        return kIOReturnBadArgument;
+    }
+    *maxKhzOut = 0u;
+    if (ml_at_interrupt_context()) return kIOReturnNotPermitted;
+    if (!dev.smuOnline) return kIOReturnNotReady;
+
+    uint32_t argReg = 0u, respReg = 0u, msgReg = 0u;
+    resolve_mailbox_regs(dev, argReg, respReg, msgReg);
+    if (!reg_mapped(dev, argReg) || !reg_mapped(dev, respReg) || !reg_mapped(dev, msgReg)) {
+        return kIOReturnNoDevice;
+    }
+
+    SmuSeq seq;
+    if (!seq.held) return kIOReturnNoResources;
+
+    uint32_t maxMhz = 0u;
+    const uint64_t deadlineUs = now_us() + kSnapshotDeadlineUs;
+    const kern_return_t rc = probe_clk_max_mhz_locked(dev, clkId, deadlineUs, &maxMhz);
+    if (rc == kIOReturnSuccess) {
+        *maxKhzOut = maxMhz * 1000u;
+    }
+    return rc;
+}
+
+kern_return_t smu_dal_set_display_clocks(const DeviceContext &dev,
+                                         uint32_t dispClkKhz, uint32_t dppClkKhz,
+                                         uint32_t maxDispKhz, uint32_t maxDppKhz,
+                                         Decoded *afterOut) {
+    if (afterOut) *afterOut = Decoded {};
+    if (dispClkKhz == 0u || dppClkKhz == 0u) return kIOReturnBadArgument;
+    if (ml_at_interrupt_context()) return kIOReturnNotPermitted;
+    if (!dev.smuOnline) return kIOReturnNotReady;
+
+    if (!smu_dal_clocks_enabled()) {
+        Decoded cur {};
+        if (read_display_clocks(dev, &cur) && cur.dispKhz >= dispClkKhz && cur.dppKhz >= dppClkKhz) {
+            if (afterOut) *afterOut = cur;
+            return kIOReturnSuccess;
+        }
+        DAL_LOG("set_clocks: refused (garnet-dalsmc=0) req disp=%u dpp=%u kHz", dispClkKhz, dppClkKhz);
+        return kIOReturnNotPermitted;
+    }
+    if (__atomic_load_n(&gLatched, __ATOMIC_ACQUIRE) != 0u) {
+        return kIOReturnNotReady;
+    }
+
+    uint32_t argReg = 0u, respReg = 0u, msgReg = 0u;
+    resolve_mailbox_regs(dev, argReg, respReg, msgReg);
+    if (!reg_mapped(dev, argReg) || !reg_mapped(dev, respReg) || !reg_mapped(dev, msgReg)) {
+        return kIOReturnNoDevice;
+    }
+
+    SmuSeq seq;
+    if (!seq.held) return kIOReturnNoResources;
+
+    const uint64_t deadlineUs = now_us() + kHardminPollUs;
+    uint32_t capDispMhz = maxDispKhz / 1000u;
+    uint32_t capDppMhz  = maxDppKhz / 1000u;
+    if (capDispMhz == 0u) capDispMhz = gMaxDisp;
+    if (capDppMhz == 0u)  capDppMhz  = gMaxDpp;
+    if (capDispMhz == 0u) {
+        const kern_return_t qrc = probe_clk_max_mhz_locked(dev, kClkDispclk, deadlineUs, &capDispMhz);
+        if (qrc != kIOReturnSuccess) return qrc;
+    }
+    if (capDppMhz == 0u) {
+        const kern_return_t qrc = probe_clk_max_mhz_locked(dev, kClkDppclk, deadlineUs, &capDppMhz);
+        if (qrc != kIOReturnSuccess) return qrc;
+    }
+
+    uint32_t dispMhz = (dispClkKhz + 999u) / 1000u;
+    uint32_t dppMhz  = (dppClkKhz + 999u) / 1000u;
+    if (dispMhz < 100u) dispMhz = 100u;
+    if (dppMhz < 100u)  dppMhz  = 100u;
+    if ((capDispMhz > 0u && dispMhz > capDispMhz) || (capDppMhz > 0u && dppMhz > capDppMhz)) {
+        DAL_LOG("set_clocks: req disp=%u/%u dpp=%u/%u MHz exceeds DPM cap",
+                dispMhz, capDispMhz, dppMhz, capDppMhz);
+        return kIOReturnUnsupported;
+    }
+
+    // DCN 4.01 clk_mgr order: raise DISPCLK (clk 6) before DPPCLK (clk 7).
+    const uint32_t clks[2] = { kClkDispclk, kClkDppclk };
+    const uint32_t reqMhz[2] = { dispMhz, dppMhz };
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        DalMsg m {};
+        const kern_return_t rc = raw_send_locked(
+            dev, kMsgSetHardMinByFreq, param_hardmin(clks[i], reqMhz[i]), deadlineUs, m);
+        if (rc == kIOReturnTimeout) {
+            __atomic_store_n(&gLatched, 1u, __ATOMIC_RELEASE);
+            DAL_LOG("set_clocks: mailbox timeout clk=%u mhz=%u", clks[i], reqMhz[i]);
+            return rc;
+        }
+        if (rc != kIOReturnSuccess) {
+            DAL_LOG("set_clocks: DALSMC rejected clk=%u mhz=%u resp=0x%x (%s)",
+                    clks[i], reqMhz[i], m.resp, resp_name(m.resp));
+            return rc;
+        }
+    }
+
+    const uint32_t wantMask = (1u << kClkDispclk) | (1u << kClkDppclk);
+    const uint64_t pollStart = now_us();
+    constexpr uint64_t kSetClocksPollUs = 200000ull;
+    while (now_us() - pollStart < kSetClocksPollUs) {
+        DalMsg pm {};
+        const kern_return_t prc = raw_send_locked(dev, kMsgReturnHardMinStatus, 0u, deadlineUs, pm);
+        if (prc == kIOReturnTimeout) {
+            __atomic_store_n(&gLatched, 1u, __ATOMIC_RELEASE);
+            return prc;
+        }
+        if (prc != kIOReturnSuccess) break;
+        if ((pm.arg & wantMask) == wantMask) break;
+        IOSleep(2u);
+    }
+
+    Decoded after {};
+    (void)read_display_clocks(dev, &after);
+    if (afterOut) *afterOut = after;
+    DAL_LOG("set_clocks: disp=%u dpp=%u MHz -> actual disp=%u dpp=%u kHz",
+            dispMhz, dppMhz, after.dispKhz, after.dppKhz);
+    return kIOReturnSuccess;
 }
 
 kern_return_t smu_dal_send(const DeviceContext &dev, uint32_t msg, uint32_t param, DalMsg *out) {
@@ -793,6 +958,11 @@ uint32_t dal_hold_state() {
 
 uint32_t dal_hold_raise(const DeviceContext &dev, uint32_t needDispKhz, uint32_t needDppKhz,
                         HoldRep *rep, Decoded *after) {
+    if (!gE1bDone && dal_gated_level() >= 4u && dev.smuOnline && !ml_at_interrupt_context()) {
+        uint32_t dMax = 0u, pMax = 0u;
+        (void)smu_dal_query_clock_max_khz(dev, kClkDispclk, &dMax);
+        (void)smu_dal_query_clock_max_khz(dev, kClkDppclk, &pMax);
+    }
     gHold.owner = &gOwner;
     HoldBridgeCtx ctx { &dev };
     const HoldIo io {
@@ -823,10 +993,6 @@ kern_return_t smu_dal_query_clock_snapshot(const DeviceContext &dev,
                                            ClockSnapshot &out) {
     out = ClockSnapshot {};
 
-    uint32_t optIn = 0u;
-    if (!PE_parse_boot_argn("garnet-dmcub-fw", &optIn, sizeof(optIn)) || optIn != 1u) {
-        return kIOReturnNotPermitted;
-    }
     if (ml_at_interrupt_context()) {
         return kIOReturnNotPermitted;
     }
@@ -1013,12 +1179,13 @@ kern_return_t smu_dal_disarm_fams2_subvp(const DeviceContext &dev, bool hadCab) 
         return kIOReturnNoResources;
     }
 
-    const uint32_t msgs[3] = {
+    const uint32_t msgs[4] = {
         kMsgSetAlwaysWaitDmcubResp,
         kMsgIndicateDrrStatus,
+        kMsgSetUclkPstateAllow,
         kMsgSetCabForUclkPstate
     };
-    const uint32_t count = hadCab ? 3u : 2u;
+    const uint32_t count = hadCab ? 4u : 3u;
     kern_return_t firstErr = kIOReturnSuccess;
     for (uint32_t i = 0u; i < count; ++i) {
         DalMsg m {};
@@ -1029,6 +1196,35 @@ kern_return_t smu_dal_disarm_fams2_subvp(const DeviceContext &dev, bool hadCab) 
         }
     }
     return firstErr;
+}
+
+kern_return_t smu_dal_set_uclk_pstate_allow(const DeviceContext &dev, bool allow) {
+    if (ml_at_interrupt_context()) {
+        return kIOReturnNotPermitted;
+    }
+    if (!dev.smuOnline) {
+        return kIOReturnNotReady;
+    }
+
+    uint32_t argReg = 0u, respReg = 0u, msgReg = 0u;
+    resolve_mailbox_regs(dev, argReg, respReg, msgReg);
+    if (!reg_mapped(dev, argReg) || !reg_mapped(dev, respReg) || !reg_mapped(dev, msgReg)) {
+        return kIOReturnNoDevice;
+    }
+
+    SmuSeq seq;
+    if (!seq.held) {
+        return kIOReturnNoResources;
+    }
+
+    DalMsg m {};
+    const kern_return_t rc = raw_send_locked(dev, kMsgSetUclkPstateAllow, allow ? 1u : 0u, 0ull, m);
+    if (rc != kIOReturnSuccess) {
+        DAL_LOG("set_uclk_pstate_allow(%u) failed rc=0x%x resp=0x%x (%s) preResp=0x%x refuse=%u",
+                allow ? 1u : 0u, static_cast<unsigned>(rc), m.resp, resp_name(m.resp),
+                m.preResp, m.refuse);
+    }
+    return rc;
 }
 
 } // namespace amdgpu

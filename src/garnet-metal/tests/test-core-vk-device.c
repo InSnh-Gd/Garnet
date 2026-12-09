@@ -14,17 +14,29 @@
 #include "mock_vk_device.h"
 #include "core/gm_vk_device.h"
 
+static const char *g_last_service_class = NULL;
+static uint32_t g_service_class_calls = 0u;
+static void test_record_service_class(const char *cls) {
+    g_last_service_class = cls;
+    g_service_class_calls++;
+}
+
 static void test_feature_negotiation_and_ws_isolation(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
+    vk.radv_set_service_class = test_record_service_class;
     mock_vk_fill_platform(&mv, &plat);
 
-    /* Ordinary app: Vulkan 1.4 + all 4 mandatory FSR 4.1 parity features enabled. */
+    /* Ordinary app: Vulkan 1.4 + all 4 mandatory FSR 4.1 parity features enabled, GarnetAccelerator route. */
+    g_last_service_class = NULL;
+    g_service_class_calls = 0u;
     gm_vk_device_t dev;
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(g_service_class_calls == 1u && g_last_service_class != NULL &&
+           strcmp(g_last_service_class, "GarnetAccelerator") == 0);
     assert(dev.ok);
     assert(dev.vulkan14_paths != 0u);
     assert(dev.feats.vulkan_memory_model && dev.feats.vulkan_memory_model_device_scope);
@@ -33,18 +45,77 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     assert(dev.feats.compute_derivatives_quads && dev.feats.compute_derivatives_linear);
     assert(dev.feats.pipeline_cache_control);
     assert(dev.feats.cooperative_matrix && dev.feats.garnet_swmmac);
+    assert(dev.feats.cooperative_matrix_maintenance1);
+    assert(dev.feats.shader_bfloat16 && dev.feats.shader_bfloat16_dot_product);
+    assert(mv.last_cm_maint1_enabled == 1u && mv.last_bf16_dot_enabled == 1u);
     assert(dev.async_compute_on && dev.compute_qfi != dev.gfx_qfi);
     assert(dev.bar.full_bar && dev.bar.vram_surf_cap == (2048ull << 20));
+    /* Default-ON non-WS paths: HIC (Full-BAR), DescBuf, ShaderObj, full EDS3 + VUID-086xx procs. */
+    assert(!dev.is_ws);
+    assert(dev.feats.host_image_copy);
+    assert(dev.feats.descriptor_buffer);
+    assert(dev.feats.shader_object);
+    assert(dev.feats.extended_dynamic_state3);
+    assert(dev.feats.eds3_sample_locations_enable);
+    assert(dev.feats.depth_bounds);
+    assert(dev.cmd_set_depth_bounds_test_enable != NULL);
+    assert(dev.cmd_set_line_width != NULL);
+    assert(dev.cmd_set_sample_locations_enable != NULL);
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));
 
-    /* WindowServer M4EX06: vulkan14_paths == 0, cooperative_matrix & swmmac disabled. */
+    /* WindowServer M4EX06: vulkan14_paths == 0, cooperative_matrix & swmmac disabled,
+     * HIC / DescBuf / ShaderObj / full-EDS3 strictly OFF even if env overrides are set,
+     * while preserving legacy EDS3 polygon-mode & depth-clamp and Mesa's GarnetDriver route. */
+    mock_vk_set_env(&mv, "GARNET_HIC", "1");
+    mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "1");
+    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "1");
+    g_last_service_class = NULL;
+    g_service_class_calls = 0u;
     gm_vk_device_t ws;
     assert(gm_vk_device_open(&ws, &vk, &plat, true) == VK_SUCCESS);
+    assert(ws.is_ws);
+    assert(g_service_class_calls == 0u && g_last_service_class == NULL);
     assert(ws.vulkan14_paths == 0u);
-    assert(!ws.feats.cooperative_matrix && !ws.feats.garnet_swmmac);
+    assert(!ws.feats.cooperative_matrix && !ws.feats.cooperative_matrix_maintenance1 && !ws.feats.garnet_swmmac);
+    assert(!ws.feats.shader_bfloat16 && !ws.feats.shader_bfloat16_dot_product);
+    assert(mv.last_cm_maint1_enabled == 0u && mv.last_bf16_dot_enabled == 0u);
     assert(!ws.feats.mesh_shader && !ws.feats.accel_struct);
+    assert(!ws.feats.host_image_copy);
+    assert(!ws.feats.descriptor_buffer);
+    assert(!ws.feats.shader_object);
+    assert(!ws.feats.extended_dynamic_state3);
+    assert(!ws.feats.eds3_sample_locations_enable);
+    assert(ws.feats.eds3_polygon_mode && ws.feats.eds3_depth_clamp_enable);
     gm_vk_device_close(&ws);
+    assert(mock_vk_assert_no_leaks(&mv));
+
+    /* Small-BAR non-WS host must fail closed on HIC even with default/explicit env. */
+    mv.bar0_bytes = 256ull << 20;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.bar.full_bar && !dev.feats.host_image_copy);
+    gm_vk_device_close(&dev);
+    mv.bar0_bytes = 16ull << 30;
+    assert(mock_vk_assert_no_leaks(&mv));
+
+    /* Explicit =0 / GARNET_NO_HIC=1 kill-switches disable HIC, DescBuf, ShaderObj, full EDS3. */
+    mock_vk_set_env(&mv, "GARNET_HIC", "0");
+    mock_vk_set_env(&mv, "GARNET_DESC_BUFFER", "0");
+    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "0");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.feats.host_image_copy);
+    assert(!dev.feats.descriptor_buffer);
+    assert(!dev.feats.shader_object);
+    assert(!dev.feats.extended_dynamic_state3);
+    assert(dev.feats.eds3_polygon_mode && dev.feats.eds3_depth_clamp_enable);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+
+    mock_vk_set_env(&mv, "GARNET_HIC", "1");
+    mock_vk_set_env(&mv, "GARNET_NO_HIC", "1");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.feats.host_image_copy);
+    gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));
 
     /* Small-BAR fails closed to 512 MiB cap and refuses shared_vram_opt_in. */
@@ -256,11 +327,241 @@ static void test_v021_features_subgroups_and_multiheap_vram(void) {
     mock_vk_destroy(&mv);
 }
 
+static bool mock_enabled_ext(const mock_vk_state_t *mv, const char *name) {
+    for (uint32_t i = 0u; i < mv->last_enabled_ext_count; ++i) {
+        if (strcmp(mv->last_enabled_exts[i], name) == 0) return true;
+    }
+    return false;
+}
+
+static void test_restored_extensions_and_spec_dependencies(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* Full device open enables mandatory deps + all 12 restored extensions with no duplicates. */
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    static const char *const k_required[] = {
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
+        VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
+        VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME,
+        VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME,
+        VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME,
+        VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME,
+        VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
+        VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
+        VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
+        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+        VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME,
+        VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
+        VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
+    };
+    for (size_t i = 0u; i < sizeof(k_required) / sizeof(k_required[0]); ++i) {
+        assert(mock_enabled_ext(&mv, k_required[i]));
+    }
+    for (uint32_t i = 0u; i < mv.last_enabled_ext_count; ++i) {
+        for (uint32_t j = i + 1u; j < mv.last_enabled_ext_count; ++j) {
+            assert(strcmp(mv.last_enabled_exts[i], mv.last_enabled_exts[j]) != 0);
+        }
+    }
+    assert(dev.feats.deferred_host_ops && dev.feats.pipeline_library);
+    assert(dev.feats.zero_init_workgroup_memory && dev.feats.shader_int16);
+    assert(dev.feats.robust_buffer_access2 && dev.feats.robust_image_access2);
+    assert(dev.feats.pipeline_robustness && dev.feats.shader_split_barrier);
+    assert(dev.feats.atomic_float && dev.feats.atomic_float2);
+    assert(dev.feats.atomic_int64_buffer && dev.feats.atomic_int64_shared);
+    assert(dev.feats.frag_interlock && dev.feats.ordered_color_access);
+    assert(dev.feats.ray_tracing_position_fetch && dev.feats.multi_level_ray_tracing);
+    assert(dev.feats.dgc && dev.feats.dgc_compute_ies && dev.dgc_props.maxIndirectSequenceCount == 65536u);
+    assert(dev.feats.gpu_argument_tables && dev.max_per_set_descriptors == 1000000u);
+    assert(dev.feats.tessellation && dev.feats.dual_src_blend && dev.feats.multi_draw_indirect);
+    assert(dev.feats.maintenance5 && dev.feats.a8_unorm_native);
+    gm_vk_device_close(&dev);
+
+    /* Without VK_FORMAT_A8_UNORM_KHR optimal storage support, a8_unorm_native must stay false. */
+    mv.omit_a8_storage = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.maintenance5 && !dev.feats.a8_unorm_native);
+    gm_vk_device_close(&dev);
+    mv.omit_a8_storage = false;
+
+    /* Omitting VK_KHR_deferred_host_operations must gate off accel_struct and ray tracing. */
+    mv.omit_deferred_host_ops = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.feats.deferred_host_ops && !dev.feats.accel_struct);
+    assert(!dev.feats.ray_query && !dev.feats.ray_tracing_pipeline);
+    assert(!mock_enabled_ext(&mv, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+    mv.omit_deferred_host_ops = false;
+
+    /* Omitting VK_KHR_pipeline_library must gate off GPL and ray_tracing_pipeline. */
+    mv.omit_pipeline_library = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.feats.pipeline_library && !dev.feats.gpl && !dev.feats.ray_tracing_pipeline);
+    assert(!mock_enabled_ext(&mv, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME));
+    assert(!mock_enabled_ext(&mv, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+    mv.omit_pipeline_library = false;
+
+    /* Omitting VK_EXT_cooperative_matrix_maintenance1 or shaderBFloat16DotProduct falls back cleanly. */
+    mv.omit_coop_matrix_maint1 = true;
+    mv.omit_bf16_dot_product = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.cooperative_matrix && !dev.feats.cooperative_matrix_maintenance1);
+    assert(dev.feats.shader_bfloat16 && !dev.feats.shader_bfloat16_dot_product);
+    assert(mv.last_cm_maint1_enabled == 0u && mv.last_bf16_dot_enabled == 0u);
+    assert(!mock_enabled_ext(&mv, VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+    mv.omit_coop_matrix_maint1 = false;
+    mv.omit_bf16_dot_product = false;
+
+    /* WindowServer and GARNET_NO_ASYNC_COMPUTE=1 must disable async_compute_on and pin compute_qfi == gfx_qfi. */
+    assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);
+    assert(!dev.async_compute_on && dev.compute_qfi == dev.gfx_qfi);
+    gm_vk_device_close(&dev);
+
+    mock_vk_set_env(&mv, "GARNET_NO_ASYNC_COMPUTE", "1");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.async_compute_on && dev.compute_qfi == dev.gfx_qfi);
+    gm_vk_device_close(&dev);
+
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static void test_bar0_sample_resolution_prefers_rebar_property(void) {
+    uint64_t bar0 = 0ull, vram = 0ull;
+
+    /* GarnetAccelerator (lacking ReBAR,BAR0,CurrentMB, reporting reserve-adjusted MemoryCaps.visible
+     * < physical) followed by GarnetDriver (publishing ReBAR,BAR0,CurrentMB = 16384 MiB):
+     * explicit ReBAR,BAR0,CurrentMB must win so Full-BAR & GM_SHARED_VRAM_AUTO stay enabled. */
+    const gm_bar0_probe_sample_t accel_first[2] = {
+        { .rebar_bar0_bytes = 0ull, .vram_total_bytes = 0ull,
+          .caps_visible = 15384ull << 20, .caps_physical = 16304ull << 20 },
+        { .rebar_bar0_bytes = 16384ull << 20, .vram_total_bytes = 16384ull << 20,
+          .caps_visible = 0ull, .caps_physical = 0ull },
+    };
+    assert(gm_vk_resolve_bar0_samples(accel_first, 2u, &bar0, &vram));
+    assert(bar0 == (16384ull << 20) && vram == (16384ull << 20));
+    gm_bar_policy_t fb = gm_vk_derive_bar_policy(bar0, vram, false);
+    assert(fb.full_bar && fb.shared_vram_mode == GM_SHARED_VRAM_AUTO);
+
+    /* GarnetDriver first with ReBAR,BAR0,CurrentMB and MemoryCaps.physical fallback. */
+    const gm_bar0_probe_sample_t drv_first[1] = {
+        { .rebar_bar0_bytes = 16384ull << 20, .vram_total_bytes = 0ull,
+          .caps_visible = 15384ull << 20, .caps_physical = 16304ull << 20 },
+    };
+    assert(gm_vk_resolve_bar0_samples(drv_first, 1u, &bar0, &vram));
+    assert(bar0 == (16384ull << 20) && vram == (16304ull << 20));
+    fb = gm_vk_derive_bar_policy(bar0, vram, false);
+    assert(fb.full_bar && fb.shared_vram_mode == GM_SHARED_VRAM_AUTO);
+
+    /* Reserve-adjusted caps_visible < caps_physical alone (no ReBAR property) still fails closed. */
+    const gm_bar0_probe_sample_t caps_only[1] = {
+        { .rebar_bar0_bytes = 0ull, .vram_total_bytes = 0ull,
+          .caps_visible = 15384ull << 20, .caps_physical = 16304ull << 20 },
+    };
+    assert(gm_vk_resolve_bar0_samples(caps_only, 1u, &bar0, &vram));
+    assert(bar0 == (15384ull << 20) && vram == (16304ull << 20));
+    gm_bar_policy_t sb = gm_vk_derive_bar_policy(bar0, vram, true);
+    assert(!sb.full_bar && sb.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF && !sb.shared_vram_opt_in);
+
+    /* True Small-BAR (256 MiB ReBAR) fails closed regardless of service order. */
+    const gm_bar0_probe_sample_t small_bar[1] = {
+        { .rebar_bar0_bytes = 256ull << 20, .vram_total_bytes = 16384ull << 20,
+          .caps_visible = 256ull << 20, .caps_physical = 16304ull << 20 },
+    };
+    assert(gm_vk_resolve_bar0_samples(small_bar, 1u, &bar0, &vram));
+    sb = gm_vk_derive_bar_policy(bar0, vram, true);
+    assert(!sb.full_bar && sb.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF);
+
+    assert(!gm_vk_resolve_bar0_samples(NULL, 0u, &bar0, &vram));
+}
+
+static void test_hic_host_write_gl2_sync_tracking(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.host_image_copy && dev.feats.synchronization2);
+
+    VkCommandBuffer gfx_cb1 = (VkCommandBuffer)(uintptr_t)0xC001u;
+    VkCommandBuffer gfx_cb2 = (VkCommandBuffer)(uintptr_t)0xC002u;
+    VkCommandBuffer cmp_cb1 = (VkCommandBuffer)(uintptr_t)0xC003u;
+    uint64_t gen = 0ull;
+
+    /* 1. Fast path: zero barriers when no HIC host writes have occurred. */
+    assert(!gm_vk_cmd_sync_hic_host_writes(&dev, gfx_cb1, false, &gen));
+    assert(gen == 0ull && mv.barrier2_calls == 0u && mv.barrier_calls == 0u);
+
+    /* 2. Note HIC BAR0 host write -> graphics CB1 emits global HOST|TRANSFER -> ALL_COMMANDS barrier2. */
+    assert(gm_vk_note_hic_host_write(&dev) == 1ull);
+    assert(gm_vk_cmd_sync_hic_host_writes(&dev, gfx_cb1, false, &gen));
+    assert(gen == 1ull && mv.barrier2_calls == 1u && mv.last_barrier2_mem_count == 1u);
+    assert((mv.last_barrier2_src_stage & (VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT)) ==
+           (VK_PIPELINE_STAGE_2_HOST_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT));
+    assert((mv.last_barrier2_src_access & (VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT)) ==
+           (VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT));
+    assert(mv.last_barrier2_dst_stage == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+
+    /* 3. Before CB1 completes on GPU, concurrent graphics CB2 MUST still emit its own barrier! */
+    uint64_t gen2 = 0ull;
+    assert(gm_vk_cmd_sync_hic_host_writes(&dev, gfx_cb2, false, &gen2));
+    assert(gen2 == 1ull && mv.barrier2_calls == 2u);
+
+    /* 4. Compute queue CB emits strictly compute/transfer-legal stages and tracks completion independently. */
+    uint64_t cmp_gen = 0ull;
+    assert(gm_vk_cmd_sync_hic_host_writes(&dev, cmp_cb1, true, &cmp_gen));
+    assert(cmp_gen == 1ull && mv.barrier2_calls == 3u);
+    assert(mv.last_barrier2_dst_stage == (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT));
+
+    /* Completing compute sync MUST NOT suppress graphics queue sync (per-queue L0 isolation). */
+    gm_vk_complete_hic_host_sync(&dev, true, cmp_gen);
+    assert(!gm_vk_cmd_sync_hic_host_writes(&dev, cmp_cb1, true, &cmp_gen));
+    assert(mv.barrier2_calls == 3u);
+    assert(gm_vk_cmd_sync_hic_host_writes(&dev, gfx_cb2, false, &gen2));
+    assert(mv.barrier2_calls == 4u);
+
+    /* Completing graphics sync suppresses redundant graphics barriers until next HIC host write. */
+    gm_vk_complete_hic_host_sync(&dev, false, gen);
+    assert(!gm_vk_cmd_sync_hic_host_writes(&dev, gfx_cb2, false, &gen2));
+    assert(mv.barrier2_calls == 4u);
+
+    /* 5. Subsequent HIC write + fallback to vkCmdPipelineBarrier when sync2 proc is absent. */
+    assert(gm_vk_note_hic_host_write(&dev) == 2ull);
+    PFN_vkCmdPipelineBarrier2 saved_b2 = dev.vk.cmd_pipeline_barrier2;
+    dev.vk.cmd_pipeline_barrier2 = NULL;
+    assert(gm_vk_cmd_sync_hic_host_writes(&dev, gfx_cb1, false, &gen));
+    assert(gen == 2ull && mv.barrier_calls == 1u);
+    assert(mv.last_barrier_dst_stage == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    assert(gm_vk_cmd_sync_hic_host_writes(&dev, cmp_cb1, true, &cmp_gen));
+    assert(cmp_gen == 2ull && mv.barrier_calls == 2u);
+    assert(mv.last_barrier_dst_stage == (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT));
+    dev.vk.cmd_pipeline_barrier2 = saved_b2;
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_feature_negotiation_and_ws_isolation();
     test_pipecache_seatbelt_fsync_and_quarantine();
     test_three_stage_icd_proc_resolution();
     test_v021_features_subgroups_and_multiheap_vram();
+    test_restored_extensions_and_spec_dependencies();
+    test_bar0_sample_resolution_prefers_rebar_property();
+    test_hic_host_write_gl2_sync_tracking();
     puts("PASS test-core-vk-device");
     return 0;
 }

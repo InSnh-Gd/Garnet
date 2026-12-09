@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// primary_vbl_test.cpp: Clean-room behavioral and production-source verification
+// primary_vbl_test.cpp: Behavioral and production-source verification
 // for AMDGarnetPrimaryFramebuffer VBL IRQ/timer handover, UCLK/FAMS2/DET0 policy,
 // S3/wake transition guards, and lock-free DDC/CI facade call discipline.
 
+#include "GarnetNativeABI.h"
 #include "dcn/dcn41_vbl_irq_pure.h"
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_dpms_pure.h"
@@ -13,6 +14,7 @@
 #include "dcn/primary_fb_pure.h"
 #include "dcn/scanout_pure.h"
 #include "amd/garnet_power_policy_pure.h"
+#include "amd/native_disp_pure.h"
 #include "amd/rdna4_sleep_pure.h"
 #include "garnet_version_check.h"
 
@@ -117,11 +119,11 @@ void test_production_fb_and_ddc_contracts(const std::string &garnetDir) {
     expect(fbAll.find("garnet_ddc_do_i2c_request(") != std::string::npos,
            "PrimaryFb calls garnet_ddc_do_i2c_request");
 
-    // 3. Retired GarnetDisplayNub is completely gone from PrimaryFb and Driver.
+    // 3. Secondary-only GarnetDisplayNub is not referenced by PrimaryFb or Driver.
     expect(fbAll.find("GarnetDisplayNub") == std::string::npos,
-           "PrimaryFb has zero references to retired GarnetDisplayNub");
+           "PrimaryFb has zero references to secondary-only GarnetDisplayNub");
     expect(drvAll.find("GarnetDisplayNub") == std::string::npos,
-           "GarnetDriver has zero references to retired GarnetDisplayNub");
+           "GarnetDriver has zero references to secondary-only GarnetDisplayNub");
 
     // 4. GarnetDriverPmS3 calls primary FB system-transition hooks and quiesces thermal telemetry.
     expect(drvAll.find("garnet_primary_fb_block_system_transitions(") != std::string::npos &&
@@ -132,18 +134,97 @@ void test_production_fb_and_ddc_contracts(const std::string &garnetDir) {
     expect(drvAll.find("quiesceThermalTelemetry()") != std::string::npos,
            "GarnetDriver PM/S3 quiesces thermal telemetry before sleep/shutdown");
 
-    // 5. K-P1-4 pure HUBP resolution & session ownership helpers.
+    // 5. OPTC-to-HUBP cross-mapping resolution and scanout session ownership guards.
     expect(rdna4scan::resolve_hubp_from_optc_src_sel(2u, 0u) == 2u,
-           "K-P1-4: unprogrammed OPTC_DATA_SOURCE_SELECT falls back 1:1 to otg");
+           "unprogrammed OPTC_DATA_SOURCE_SELECT falls back 1:1 to otg");
     expect(rdna4scan::resolve_hubp_from_optc_src_sel(2u, 0xFFF10000u) == 1u,
-           "K-P1-4: OPTC_DATA_SOURCE_SELECT resolves cross-mapped HUBP1 on OTG2");
+           "OPTC_DATA_SOURCE_SELECT resolves cross-mapped HUBP1 on OTG2");
     expect(rdna4scan::resolve_hubp_from_optc_src_sel(2u, 0xFFFF0000u) == 0xFFFFFFFFu,
-           "K-P1-4: disconnected OPTC_SEG0_SRC_SEL (0xF) rejected");
+           "disconnected OPTC_SEG0_SRC_SEL (0xF) rejected");
     expect(rdna4scan::resolve_hubp_from_optc_src_sel(4u, 0u) == 0xFFFFFFFFu,
-           "K-P1-4: out-of-range OTG rejected");
-    expect(rdna4scan::scan_session_authorized(7u, 7u), "K-P1-4: matching owner session authorized");
-    expect(!rdna4scan::scan_session_authorized(7u, 8u), "K-P1-4: foreign session denied");
-    expect(rdna4scan::scan_session_authorized(7u, 0u), "K-P1-4: kernel/legacy sessionId=0 allowed");
+           "out-of-range OTG rejected");
+    expect(rdna4scan::scan_session_authorized(7u, 7u), "matching owner session authorized");
+    expect(!rdna4scan::scan_session_authorized(7u, 8u), "foreign session denied");
+    expect(rdna4scan::scan_session_authorized(7u, 0u), "kernel/legacy sessionId=0 allowed");
+}
+
+void test_scanout_modechange_status_report() {
+    auto eval = [](bool acq, bool rest, bool mcRest, bool mcRel, bool storm, bool want) {
+        return rdna4scan::status_report_state(
+            acq, rest, mcRest, mcRel, storm, want,
+            RDNA4N_SCANST_RESTORING, RDNA4N_SCANST_STORM,
+            RDNA4N_SCANST_WANT_RESTORE, RDNA4N_SCANST_MODE_CHANGE);
+    };
+
+    // Steady-state active scanout.
+    auto r = eval(true, false, false, false, false, false);
+    expect(r.acquired == 1u && r.flags == 0u,
+           "steady active scanout reports acquired=1 flags=0");
+
+    // In-flight mode-change restore must report MODE_CHANGE without RESTORING
+    // so clients rebind after modeset instead of failing closed.
+    r = eval(true, true, true, false, false, false);
+    expect(r.acquired == 0u && r.flags == RDNA4N_SCANST_MODE_CHANGE &&
+           (r.flags & RDNA4N_SCANST_RESTORING) == 0u,
+           "in-flight mode-change restore reports acquired=0 MODE_CHANGE without RESTORING");
+
+    // Completed verified mode-change restore keeps reporting MODE_CHANGE.
+    r = eval(false, false, false, true, false, false);
+    expect(r.acquired == 0u && r.flags == RDNA4N_SCANST_MODE_CHANGE,
+           "verified mode-change release reports acquired=0 MODE_CHANGE");
+
+    // Failed mode-change verification clears modeChangeRelease -> fail closed.
+    r = eval(false, false, false, false, false, false);
+    expect(r.acquired == 0u && r.flags == 0u,
+           "unverified mode-change release fails closed with acquired=0 flags=0");
+
+    // IRQ storm or fault-queued restore during mode-change restore stays fail-closed.
+    r = eval(true, true, true, false, true, true);
+    expect(r.acquired == 1u &&
+           (r.flags & (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_STORM | RDNA4N_SCANST_WANT_RESTORE)) ==
+               (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_STORM | RDNA4N_SCANST_WANT_RESTORE) &&
+           (r.flags & RDNA4N_SCANST_MODE_CHANGE) == 0u,
+           "storm during mode-change restore fails closed with RESTORING|STORM|WANT_RESTORE");
+
+    r = eval(true, true, true, false, false, true);
+    expect(r.acquired == 1u &&
+           (r.flags & (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_WANT_RESTORE)) ==
+               (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_WANT_RESTORE) &&
+           (r.flags & RDNA4N_SCANST_MODE_CHANGE) == 0u,
+           "fault wantRestore during mode-change restore fails closed");
+
+    // Non-mode-change restore (watchdog / BO teardown / release) stays fail-closed.
+    r = eval(true, true, false, false, false, false);
+    expect(r.acquired == 1u && r.flags == RDNA4N_SCANST_RESTORING,
+           "non-mode-change restore reports acquired=1 RESTORING");
+
+    // ABI contract for RDNA4N_SCANQ_DUAL_SAME_GEOM / RDNA4N_SCANQ_DUAL_ACTIVE and dual_same_geom().
+    static_assert(RDNA4N_SCANQ_DUAL_SAME_GEOM == (1u << 9),
+                  "RDNA4N_SCANQ_DUAL_SAME_GEOM must be bit 9");
+    static_assert(RDNA4N_SCANQ_DUAL_ACTIVE == (1u << 10),
+                  "RDNA4N_SCANQ_DUAL_ACTIVE must be bit 10");
+    static_assert((RDNA4N_SCANQ_DUAL_ACTIVE & RDNA4N_SCANQ_DUAL_SAME_GEOM) == 0u,
+                  "RDNA4N_SCANQ_DUAL_ACTIVE and RDNA4N_SCANQ_DUAL_SAME_GEOM must be distinct bits");
+    static_assert(sizeof(struct rdna4n_scan_query) == 96u,
+                  "rdna4n_scan_query wire ABI size must stay 96 bytes");
+    static_assert(rdna4fbprimary::kDisplayPipeScratchRowBytes == rdna4disp::kScratchBytes,
+                  "Small-BAR scaled row limit must match DisplayPipe kScratchBytes");
+
+    expect(!rdna4scan::dual_same_geom(3840u, 2160u, false, 3840u, 2160u),
+           "inactive secondary display never triggers dual_same_geom");
+    expect(!rdna4scan::dual_same_geom(3840u, 2160u, true, 2560u, 1440u),
+           "active secondary display with distinct geometry does not trigger dual_same_geom");
+    expect(!rdna4scan::dual_same_geom(3840u, 2160u, true, 3840u, 1600u),
+           "width-only match does not trigger dual_same_geom");
+    expect(!rdna4scan::dual_same_geom(3840u, 2160u, true, 2560u, 2160u),
+           "height-only match does not trigger dual_same_geom");
+    expect(rdna4scan::dual_same_geom(3840u, 2160u, true, 3840u, 2160u),
+           "active secondary 4K display matching Display 0 triggers dual_same_geom");
+    expect(rdna4scan::dual_same_geom(1920u, 1080u, true, 1920u, 1080u),
+           "active secondary 1080p display matching Display 0 triggers dual_same_geom");
+    expect(!rdna4scan::dual_same_geom(0u, 2160u, true, 0u, 2160u) &&
+           !rdna4scan::dual_same_geom(3840u, 0u, true, 3840u, 0u),
+           "zero primary dimensions never trigger dual_same_geom");
 }
 
 } // namespace
@@ -153,6 +234,7 @@ int main(int argc, char **argv) {
     test_vbl_timer_and_storm_guard();
     test_uclk_and_fams2_policy();
     test_production_fb_and_ddc_contracts(garnetDir);
+    test_scanout_modechange_status_report();
     std::printf("primary_vbl_test: %d checks, %d failed\n", gChecks, gFail);
     return gFail == 0 ? 0 : 1;
 }

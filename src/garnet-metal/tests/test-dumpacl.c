@@ -1,5 +1,5 @@
 /*
- * test-dumpacl.c - Clean-room C11 behavioral tests for gm_dumpacl_prepare_dir
+ * test-dumpacl.c - C11 behavioral tests for gm_dumpacl_prepare_dir
  * (replaces legacy test-dumpacl.c + test-dumpdir.sh without shelling out):
  * verifies owner check, O_NOFOLLOW symlink refusal, permission clamping, and
  * non-root safety inside an isolated temp directory.

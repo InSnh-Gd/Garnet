@@ -1,4 +1,4 @@
-/* garnet_drawcache.h - Clean-room compatibility shim delegating to core/gm_binding_encode.h. */
+/* garnet_drawcache.h - Compatibility shim delegating to core/gm_binding_encode.h. */
 #ifndef GARNET_DRAWCACHE_H
 #define GARNET_DRAWCACHE_H
 

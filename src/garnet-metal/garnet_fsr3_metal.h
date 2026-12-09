@@ -5,6 +5,11 @@
 #include "../garnet-fx/garnet_fx_config_pure.h"
 
 @class RDNA4CommandBuffer;
+@class RDNA4Texture;
+
+@interface RDNA4Texture (GarnetFXImageBridge)
+- (BOOL)rdna4FXImage:(garnet_fx_image_t *)image writable:(BOOL)writable;
+@end
 
 typedef struct {
     __unsafe_unretained id<MTLTexture> texture;

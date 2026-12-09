@@ -14,7 +14,7 @@ extern "C" {
 /* Color-only AFMF / Multi-Frame Generation backend vtable.
  * Delegates to an external ABI v2 provider advertising GARNET_FX_PROV_CAP_COLOR_ONLY_FG
  * (via GARNET_AFMF_PROVIDER_PATH, then GARNET_FSR4_PROVIDER_PATH) when present, falling
- * through cleanly to built-in clean-room WMMA ML-FG. Returns NULL / error if neither is
+ * through cleanly to built-in WMMA ML-FG. Returns NULL / error if neither is
  * available so callers fall back to analytical optical flow. */
 typedef struct garnet_afmf_ml_backend {
     void *(*create)(const garnet_fx_vk_host_t *host,

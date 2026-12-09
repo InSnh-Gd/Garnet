@@ -1,4 +1,4 @@
-/* garnet_ledger.h - Clean-room compatibility shim delegating to core/gm_surface_display.h. */
+/* garnet_ledger.h - Compatibility shim delegating to core/gm_surface_display.h. */
 #ifndef GARNET_LEDGER_H
 #define GARNET_LEDGER_H
 #include "core/gm_surface_display.h"

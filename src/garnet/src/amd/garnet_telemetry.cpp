@@ -44,12 +44,15 @@ bool ensure_telem_lock() {
 }
 
 garnet_telem::TelemetryV2Cache gTelemCache {};
+garnet_telem::TelemetryV3Cache gTelemCacheV3 {};
 
-uint32_t gMemVramKnown { 0u };
-uint64_t gMemRealVram  { 0ull };
-uint64_t gMemPoolFree  { 0ull };
-uint64_t gMemPoolUsed  { 0ull };
-uint64_t gMemSysUsed   { 0ull };
+uint32_t gMemVramKnown   { 0u };
+uint64_t gMemRealVram    { 0ull };
+uint64_t gMemPoolFree    { 0ull };
+uint64_t gMemPoolUsed    { 0ull };
+uint64_t gMemLargestFree { 0ull };
+uint64_t gMemSlabFree    { 0ull };
+uint64_t gMemSysUsed     { 0ull };
 
 inline uint64_t telem_now_ns() {
 	uint64_t t = 0ull, ns = 0ull;
@@ -101,15 +104,37 @@ void telemetry_refresh_cb(thread_call_param_t, thread_call_param_t) {
 						in.fanRpm           = smuRes.metrics.AvgFanRpm;
 						in.fanPwmPct        = smuRes.metrics.AvgFanPwm;
 						(void)garnet_telem::decode_smu_sample(in, &snap);
+							garnet_telem::SmuTelemetryV3Input in3 {};
+							in3.layoutVerified  = smuRes.layout_verified;
+							in3.valuesPlausible = smuRes.values_plausible;
+							in3.hotspotTempC    = static_cast<int32_t>(smuRes.metrics.AvgTemperature[SMUTemp::HOTSPOT]);
+							in3.vramTempC       = static_cast<int32_t>(smuRes.metrics.AvgTemperature[SMUTemp::MEM]);
+							in3.vrTempC         = static_cast<int32_t>(smuRes.metrics.AvgTemperature[SMUTemp::VR_GFX]);
+							in3.socketPowerW    = smuRes.metrics.AverageSocketPower;
+							in3.vcnActivityPct  = smuRes.metrics.AverageVcn0ActivityPercentage;
+							in3.uclkActivityPct = smuRes.metrics.AverageUclkActivity;
+							in3.fclkMhz         = smuRes.metrics.CurrClock[SMUClk::FCLK];
+							in3.socclkMhz       = smuRes.metrics.CurrClock[SMUClk::SOCCLK];
+							in3.dclkMhz         = smu_effective_dclk0_mhz(smuRes.metrics);
+							in3.vclkMhz         = smu_effective_vclk0_mhz(smuRes.metrics);
+							in3.pcieGen         = smuRes.metrics.PcieRate;
+							in3.pcieWidth       = smuRes.metrics.PcieWidth;
+							GarnetTelemetryV3 snap3 {};
+							if (garnet_telem::decode_smu_sample_v3(in3, &snap3)) {
+								garnet_telem::cache_write_v3(gTelemCacheV3, snap3);
+							}
 					}
 				}
 			}
 
-			// Multi-SKU fallback: read THM MMIO only when IP discovery resolved IPBlock::THM.
+			// Multi-SKU fallback: read THM MMIO only when IP discovery resolved IPBlock::THM
+			// and SMU metrics did not already provide both temperature and a non-zero fan RPM.
 			const uint32_t thmBase = __atomic_load_n(&gTelemThmBaseDword, __ATOMIC_ACQUIRE);
 			const uint64_t mmioSz = __atomic_load_n(&gTelemRmmioSize, __ATOMIC_ACQUIRE);
-			if (((snap.valid_mask & (GARNET_TELEM2_TEMP | GARNET_TELEM2_FAN_RPM)) !=
-			     (GARNET_TELEM2_TEMP | GARNET_TELEM2_FAN_RPM)) &&
+			const bool smuHasTemp = (snap.valid_mask & GARNET_TELEM2_TEMP) != 0u;
+			const bool smuHasFan  = (snap.valid_mask & GARNET_TELEM2_FAN_RPM) != 0u;
+			const bool needThmFallback = !smuHasTemp || !smuHasFan || snap.fan_rpm == 0u;
+			if (needThmFallback &&
 			    thmBase != 0u && dev->rmmio != nullptr &&
 			    !dev->graphicsPowerQuarantined() &&
 			    __atomic_load_n(&gTelemReady, __ATOMIC_SEQ_CST) != 0u) {
@@ -121,7 +146,10 @@ void telemetry_refresh_cb(thread_call_param_t, thread_call_param_t) {
 					int32_t t = 0;
 					uint32_t f = 0u;
 					const bool tOk = garnetthm::decode_temp_c(rawT, &t);
-					const bool fOk = garnetthm::decode_fan_rpm(rawF, &f);
+					const bool fOk = garnetthm::resolve_fan_rpm(smuHasFan, snap.fan_rpm, rawF, &f);
+					if (smuHasFan && fOk) {
+						snap.fan_rpm = f;
+					}
 					garnet_telem::apply_thm_fallback(&snap, tOk, t, fOk, f);
 				}
 			}
@@ -223,15 +251,22 @@ void telemetry_v2_sync_vram(const BringupContext *ctx) {
 	if (ctx == nullptr || ctx->gmc.real_vram_size == 0ull) return;
 	uint64_t poolFree = 0ull;
 	uint64_t poolUsed = 0ull;
+	uint64_t largestFree = 0ull;
 	if (ctx->gmc.vram_alloc.is_inited()) {
 		poolFree += ctx->gmc.vram_alloc.bytes_free();
 		poolUsed += ctx->gmc.vram_alloc.bytes_used();
+		const uint64_t span = ctx->gmc.vram_alloc.largest_free_span();
+		if (span > largestFree) largestFree = span;
 	}
 	if (ctx->gmc.vram_alloc_hi.is_inited()) {
 		poolFree += ctx->gmc.vram_alloc_hi.bytes_free();
 		poolUsed += ctx->gmc.vram_alloc_hi.bytes_used();
+		const uint64_t span = ctx->gmc.vram_alloc_hi.largest_free_span();
+		if (span > largestFree) largestFree = span;
 	}
-	telemetry_v2_update_vram(ctx->gmc.real_vram_size, poolFree, poolUsed);
+	const uint64_t slabFree = __atomic_load_n(&gMemSlabFree, __ATOMIC_RELAXED);
+	telemetry_v2_update_vram(ctx->gmc.real_vram_size, poolFree + slabFree, poolUsed);
+	__atomic_store_n(&gMemLargestFree, largestFree, __ATOMIC_RELAXED);
 }
 
 void telemetry_v2_add_sys(uint64_t bytes) {
@@ -290,6 +325,25 @@ int32_t telemetry_v2_read(GarnetTelemetryV2 *out) {
 		}
 	}
 
+	return (out->valid_mask != 0u || (ready && !hung))
+	    ? static_cast<int32_t>(kIOReturnSuccess)
+	    : static_cast<int32_t>(kIOReturnNotReady);
+}
+
+int32_t telemetry_v3_read(GarnetTelemetryV3 *out) {
+	if (out == nullptr) return static_cast<int32_t>(kIOReturnBadArgument);
+	*out = GarnetTelemetryV3 {};
+	const bool ready = __atomic_load_n(&gTelemReady, __ATOMIC_ACQUIRE) != 0u;
+	const bool hung = n1c_hung();
+	bool hasSample = false;
+	GarnetTelemetryV3 snap {};
+	if (garnet_telem::cache_read_v3(gTelemCacheV3, &hasSample, &snap) && hasSample) {
+		*out = snap;
+	}
+	const bool vramKnown = __atomic_load_n(&gMemVramKnown, __ATOMIC_ACQUIRE) != 0u;
+	const uint64_t largestFree = __atomic_load_n(&gMemLargestFree, __ATOMIC_RELAXED);
+	const uint64_t slabFree = __atomic_load_n(&gMemSlabFree, __ATOMIC_RELAXED);
+	garnet_telem::apply_vram_largest_free(out, vramKnown, largestFree, slabFree);
 	return (out->valid_mask != 0u || (ready && !hung))
 	    ? static_cast<int32_t>(kIOReturnSuccess)
 	    : static_cast<int32_t>(kIOReturnNotReady);

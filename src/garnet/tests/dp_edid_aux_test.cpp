@@ -68,7 +68,9 @@ struct FakeAuxHw {
 	uint8_t dpcd100[16] {};
 	uint8_t dpcd202[6] {};
 	uint8_t dpcd2200[16] {};
+	uint8_t dpcd2214 = 0u;
 	uint8_t dpcd2215 = 0u;
+	bool nackDpcd2214 = false;
 
 	uint64_t timeUs = 1000u;
 
@@ -94,6 +96,13 @@ struct FakeAuxHw {
 		}
 
 		if (cmd == 0x90u) { // Native DPCD read
+			if (nackDpcd2214 && addr == 0x2214u) {
+				rxBuf[0] = 0x10u; // AUX_NACK
+				rxLen = 1u;
+				rxPos = 0u;
+				auxSwStat[inst] = 1u | (rxLen << 24);
+				return;
+			}
 			rxBuf[0] = 0x00u; // AUX_ACK
 			for (uint8_t i = 0u; i < len; ++i) {
 				const uint32_t a = addr + i;
@@ -103,6 +112,7 @@ struct FakeAuxHw {
 				else if (a >= 0x100u && a < 0x110u) v = dpcd100[a - 0x100u];
 				else if (a >= 0x202u && a < 0x208u) v = dpcd202[a - 0x202u];
 				else if (a >= 0x2200u && a < 0x2210u) v = dpcd2200[a - 0x2200u];
+				else if (a == 0x2214u) v = dpcd2214;
 				else if (a == 0x2215u) v = dpcd2215;
 				rxBuf[1u + i] = v;
 			}
@@ -395,8 +405,53 @@ int main() {
 	expect_u("DSC max slice width", rdna4aux::dscMaxSliceWidthPx(dpcd.dscMaxSliceWidth), 2560u);
 	expect_u("DSC bpp increment x16", rdna4aux::dscBppIncrementX16(dpcd.dscMinBppInc), 1u);
 	expect(dpcd.uhbrValid && dpcd.uhbrRates == 0x05u, "UHBR10+13.5 decoded");
+	expect(!dpcd.adaptiveSyncSdpSupported, "DPCD 0x2214[0] == 0 -> Adaptive-Sync SDP unsupported");
 	expect_u("HBR2 4-lane payload kbps", rdna4aux::payloadKbps8b10b(0x14u, 4u), 17280000ULL);
 	expect_u("HBR3 4-lane payload kbps", rdna4aux::payloadKbps8b10b(0x1eu, 4u), 25920000ULL);
+
+	// 6a. DPCD 0x2214[0] (DP 2.0 Adaptive-Sync SDP support) gating across DPCD revisions & NACK.
+	{
+		hw.dpcd2214 = 0x01u;
+		rdna4aux::DpcdCaps c20 {};
+		expect_u("DPCD rev 1.4 reads 0x2214[0]=1", rdna4aux::readDpcdCaps(io, out.aux, out.hpd, &c20), rdna4aux::kOk);
+		expect(c20.adaptiveSyncSdpSupported, "DPCD 0x2214[0]=1 sets adaptiveSyncSdpSupported");
+
+		// NACK on 0x2214 fails closed without failing readDpcdCaps.
+		hw.nackDpcd2214 = true;
+		rdna4aux::DpcdCaps cNack {};
+		expect_u("DPCD 0x2214 NACK still succeeds readDpcdCaps", rdna4aux::readDpcdCaps(io, out.aux, out.hpd, &cNack), rdna4aux::kOk);
+		expect(!cNack.adaptiveSyncSdpSupported, "DPCD 0x2214 NACK fails closed to false");
+		hw.nackDpcd2214 = false;
+
+		// DP 1.2 sink without extended caps must not set adaptiveSyncSdpSupported.
+		const uint8_t savedRev = hw.dpcd00[0];
+		const uint8_t savedExtFlag = hw.dpcd00[14];
+		const uint8_t savedExtRev = hw.dpcd2200[0];
+		hw.dpcd00[0] = 0x12u;
+		hw.dpcd00[14] = 0x00u;
+		rdna4aux::DpcdCaps c12 {};
+		expect_u("DPCD rev 1.2 skips 0x2214", rdna4aux::readDpcdCaps(io, out.aux, out.hpd, &c12), rdna4aux::kOk);
+		expect(!c12.adaptiveSyncSdpSupported, "DP 1.2 without ext caps -> adaptiveSyncSdpSupported=false");
+
+		// DP 1.2 base rev with extended rev 1.4 in 0x2200 reads 0x2214 and merges 0x2207[6].
+		hw.dpcd00[14] = 0x80u;
+		hw.dpcd2200[0] = 0x14u;
+		hw.dpcd00[7] = 0x00u;
+		hw.dpcd2200[7] = 0x40u;
+		rdna4aux::DpcdCaps cExt14 {};
+		expect_u("DPCD ext rev 1.4 reads 0x2214", rdna4aux::readDpcdCaps(io, out.aux, out.hpd, &cExt14), rdna4aux::kOk);
+		expect(cExt14.adaptiveSyncSdpSupported, "DPCD ext rev 1.4 reads 0x2214[0]=1");
+		expect(cExt14.msaTimingParIgnore, "DPCD ext 0x2207[6]=1 sets msaTimingParIgnore");
+		hw.dpcd2200[7] = 0x00u;
+		rdna4aux::DpcdCaps cNoMsa {};
+		expect_u("DPCD 0x0007[6]=0 & 0x2207[6]=0 succeeds", rdna4aux::readDpcdCaps(io, out.aux, out.hpd, &cNoMsa), rdna4aux::kOk);
+		expect(!cNoMsa.msaTimingParIgnore, "both 0x0007[6] and 0x2207[6] clear -> msaTimingParIgnore=false");
+
+		hw.dpcd00[0] = savedRev;
+		hw.dpcd00[14] = savedExtFlag;
+		hw.dpcd2200[0] = savedExtRev;
+		hw.dpcd2214 = 0u;
+	}
 
 	// 6b. Exhaustive DPCD 0x0062..0x006F decoder boundary checks (DP 1.4 / DSC 1.2a).
 	static constexpr uint32_t kExpectedLb[16] = {

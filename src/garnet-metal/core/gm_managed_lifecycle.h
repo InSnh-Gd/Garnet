@@ -64,10 +64,14 @@ typedef struct gm_managed_buf {
     VkDeviceAddress          active_va;
 
     bool                     managed_dual;
+    bool                     vram_single_copy;
     bool                     init_bytes;
     bool                     host_modified;
+    bool                     shadow_gpu_written;
     bool                     vram_dirty_for_host;
     bool                     in_encode_segment;
+    _Atomic uint32_t         encode_refs;
+    bool                     promoting;
     bool                     demoting;
     bool                     destroying;
 
@@ -99,12 +103,20 @@ typedef struct {
     int                      gtt_mt;
 
     bool                     dualcopy_enabled;  /* GARNET_MANAGED_DUALCOPY != 0 */
-    bool                     adaptive_enabled;  /* GARNET_MANAGED_ADAPTIVE != 0 */
+    bool                     adaptive_enabled;  /* GARNET_MANAGED_ADAPTIVE == 1 (opt-in) */
 
     gm_managed_buf_t        *head;
     gm_managed_buf_t        *tail;
     uint32_t                 buf_count;
     _Atomic uint32_t         any_dirty_count;
+
+    /* Device-global Managed upload timeline & drain/submit serialization. */
+    VkSemaphore              managed_timeline;
+    uint32_t                 managed_tl_khandle; /* Kernel timeline syncobj handle (0 if unavailable) */
+    _Atomic uint64_t         managed_upload; /* Timeline value in bits 63:1, compute queue in bit 0. */
+    _Atomic uint64_t         managed_completed_seq;
+    _Atomic uint32_t         prep_active;
+    pthread_mutex_t          submit_mu;
 
     /* Statistics for verification & telemetry. */
     uint64_t                 promotions_total;
@@ -112,6 +124,7 @@ typedef struct {
     uint64_t                 demotions_dirty_sync;
     uint64_t                 demotions_skipped_pinned;
     uint64_t                 demotions_skipped_inflight;
+    uint64_t                 vram_single_copy_fallbacks;
 } gm_managed_mgr_t;
 
 /* Callback invoked during Pass-2 demotion to record & complete vram->shadow sync copy. */

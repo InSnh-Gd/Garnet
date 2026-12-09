@@ -9,6 +9,7 @@
 #include "dcn41_i2c_aux_xfer.hpp"
 #include "dcn41_ddc_pad_pure.h"
 #include "dcn_internal.hpp"
+#include "amd/native_disp.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -19,6 +20,7 @@ namespace {
 IOLock *gDcnI2cLock = nullptr;
 IOLock *gDcnAuxLock[rdna4ddc::kMaxAuxInsts] = {};
 volatile uint32_t gAuxModesetActive[rdna4ddc::kMaxAuxInsts] = {};
+volatile uint32_t gAuxDpmsBlanked[rdna4ddc::kMaxAuxInsts] = {};
 volatile uint32_t gTransportShuttingDown = 0u;
 
 IOLock *ensure_lock(IOLock **slot) {
@@ -64,25 +66,60 @@ bool hw_wr_seg2(uint32_t off, uint32_t val, const char *tag) {
     return true;
 }
 
+bool acquire_ddc_fast_lease(uint64_t *tokenOut) {
+    if (!tokenOut) return false;
+    *tokenOut = 0u;
+    if (rdna4displaytxn::covers(rdna4peer::kLeaseLocalFast, 0u)) {
+        return true;
+    }
+    for (uint32_t attempt = 0u; attempt < 10u; ++attempt) {
+        if (__atomic_load_n(&gTransportShuttingDown, __ATOMIC_ACQUIRE) != 0u ||
+            !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) {
+            return false;
+        }
+        if (rdna4displaytxn::begin_fast(false, tokenOut, 0u)) {
+            return true;
+        }
+        if (attempt + 1u < 10u) IODelay(200);
+    }
+    return false;
+}
+
 struct DcI2cKernelCookie {
-    IOLock *lock = nullptr;
+    IOLock  *lock = nullptr;
+    uint64_t txnToken = 0u;
+    bool     locked = false;
+    bool     txnHeld = false;
 };
 
 void i2c_cb_lock(void *c) {
     auto *k = static_cast<DcI2cKernelCookie *>(c);
-    if (k && k->lock) IOLockLock(k->lock);
+    if (!k) return;
+    if (k->lock) IOLockLock(k->lock);
+    k->locked = true;
+    k->txnToken = 0u;
+    k->txnHeld = acquire_ddc_fast_lease(&k->txnToken);
 }
 
 void i2c_cb_unlock(void *c) {
     auto *k = static_cast<DcI2cKernelCookie *>(c);
-    if (k && k->lock) IOLockUnlock(k->lock);
+    if (!k) return;
+    if (k->txnToken != 0u) {
+        rdna4displaytxn::end(k->txnToken);
+        k->txnToken = 0u;
+    }
+    k->txnHeld = false;
+    k->locked = false;
+    if (k->lock) IOLockUnlock(k->lock);
 }
 
 uint32_t i2c_cb_rd(void *, uint32_t baseIdx, uint32_t off) {
     return hw_rd_seg(baseIdx, off);
 }
 
-bool i2c_cb_wr2(void *, uint32_t off, uint32_t val) {
+bool i2c_cb_wr2(void *c, uint32_t off, uint32_t val) {
+    const auto *k = static_cast<const DcI2cKernelCookie *>(c);
+    if (!k || !k->txnHeld) return false;
     return hw_wr_seg2(off, val, "ddc-i2c");
 }
 
@@ -99,7 +136,9 @@ void common_cb_sleep_ms(void *, uint32_t ms) {
     if (ms > 0u) IOSleep(ms);
 }
 
-bool i2c_cb_preempted(void *) {
+bool i2c_cb_preempted(void *c) {
+    const auto *k = static_cast<const DcI2cKernelCookie *>(c);
+    if (!k || (k->locked && !k->txnHeld)) return true;
     return __atomic_load_n(&gTransportShuttingDown, __ATOMIC_ACQUIRE) != 0u ||
            !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE);
 }
@@ -122,31 +161,51 @@ void ensure_hdmi_pad_i2c_mode(IOLock *i2cLock, uint8_t ddcLine) {
     IOLockLock(i2cLock);
     bool isAux = false;
     if (rdna4ddcpad::is_ddc_pad_aux(padHw, ddcLine, &isAux) && isAux) {
-        (void)rdna4ddcpad::set_ddc_pad_mode(padHw, ddcLine, true);
+        uint64_t tok = 0u;
+        if (acquire_ddc_fast_lease(&tok)) {
+            (void)rdna4ddcpad::set_ddc_pad_mode(padHw, ddcLine, true);
+            if (tok != 0u) rdna4displaytxn::end(tok);
+        }
     }
     IOLockUnlock(i2cLock);
 }
 
 struct DpAuxKernelCookie {
-    IOLock *lock = nullptr;
-    uint8_t auxInst = 0u;
+    IOLock  *lock = nullptr;
+    uint8_t  auxInst = 0u;
+    uint64_t txnToken = 0u;
+    bool     locked = false;
+    bool     txnHeld = false;
 };
 
 void aux_cb_lock(void *c) {
     auto *k = static_cast<DpAuxKernelCookie *>(c);
-    if (k && k->lock) IOLockLock(k->lock);
+    if (!k) return;
+    if (k->lock) IOLockLock(k->lock);
+    k->locked = true;
+    k->txnToken = 0u;
+    k->txnHeld = acquire_ddc_fast_lease(&k->txnToken);
 }
 
 void aux_cb_unlock(void *c) {
     auto *k = static_cast<DpAuxKernelCookie *>(c);
-    if (k && k->lock) IOLockUnlock(k->lock);
+    if (!k) return;
+    if (k->txnToken != 0u) {
+        rdna4displaytxn::end(k->txnToken);
+        k->txnToken = 0u;
+    }
+    k->txnHeld = false;
+    k->locked = false;
+    if (k->lock) IOLockUnlock(k->lock);
 }
 
 uint32_t aux_cb_rd_seg2(void *, uint32_t off) {
     return hw_rd_seg(2u, off);
 }
 
-bool aux_cb_wr_seg2(void *, uint32_t off, uint32_t val) {
+bool aux_cb_wr_seg2(void *c, uint32_t off, uint32_t val) {
+    const auto *k = static_cast<const DpAuxKernelCookie *>(c);
+    if (!k || !k->txnHeld) return false;
     // Restrict writes strictly to the allowlisted DP_AUX0..3 register window.
     if (off < rdna4ddc::kSeg2AuxBase0 ||
         off >= rdna4ddc::kSeg2AuxBase0 + rdna4ddc::kMaxAuxInsts * rdna4ddc::kSeg2AuxStride) {
@@ -157,12 +216,17 @@ bool aux_cb_wr_seg2(void *, uint32_t off, uint32_t val) {
 
 bool aux_cb_preempted(void *c) {
     const auto *k = static_cast<const DpAuxKernelCookie *>(c);
+    if (!k || (k->locked && !k->txnHeld)) return true;
     if (__atomic_load_n(&gTransportShuttingDown, __ATOMIC_ACQUIRE) != 0u ||
         !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) {
         return true;
     }
-    if (!k || k->auxInst >= rdna4ddc::kMaxAuxInsts) return true;
-    return __atomic_load_n(&gAuxModesetActive[k->auxInst], __ATOMIC_ACQUIRE) != 0u;
+    if (k->auxInst >= rdna4ddc::kMaxAuxInsts) return true;
+    const bool modesetActive =
+        __atomic_load_n(&gAuxModesetActive[k->auxInst], __ATOMIC_ACQUIRE) != 0u;
+    const bool dpmsBlanked =
+        __atomic_load_n(&gAuxDpmsBlanked[k->auxInst], __ATOMIC_ACQUIRE) != 0u;
+    return rdna4ddc::aux_bus_gated(modesetActive, dpmsBlanked);
 }
 
 }  // namespace
@@ -173,6 +237,7 @@ void ddc_transport_init() {
     for (uint32_t i = 0u; i < rdna4ddc::kMaxAuxInsts; ++i) {
         (void)ensure_lock(&gDcnAuxLock[i]);
         __atomic_store_n(&gAuxModesetActive[i], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gAuxDpmsBlanked[i], 0u, __ATOMIC_RELEASE);
     }
 }
 
@@ -180,6 +245,7 @@ void ddc_transport_shutdown() {
     __atomic_store_n(&gTransportShuttingDown, 1u, __ATOMIC_RELEASE);
     for (uint32_t i = 0u; i < rdna4ddc::kMaxAuxInsts; ++i) {
         __atomic_store_n(&gAuxModesetActive[i], 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gAuxDpmsBlanked[i], 1u, __ATOMIC_RELEASE);
     }
     // Keep allocated IOLocks intact across shutdown so any racing waiter cannot UAF.
 }
@@ -189,9 +255,23 @@ void ddc_aux_set_modeset_active(uint8_t auxInst, bool active) {
     __atomic_store_n(&gAuxModesetActive[auxInst], active ? 1u : 0u, __ATOMIC_RELEASE);
 }
 
-bool ddc_aux_is_modeset_active(uint8_t auxInst) {
-    if (auxInst >= rdna4ddc::kMaxAuxInsts) return true;
-    return __atomic_load_n(&gAuxModesetActive[auxInst], __ATOMIC_ACQUIRE) != 0u;
+void ddc_aux_set_dpms_blanked(uint8_t auxInst, bool blanked) {
+    if (auxInst >= rdna4ddc::kMaxAuxInsts) return;
+    __atomic_store_n(&gAuxDpmsBlanked[auxInst], blanked ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+ScopedAuxExclusive::ScopedAuxExclusive(uint8_t auxInst)
+    : lease_(rdna4peer::kLeaseLocalDisplay) {
+    if (!lease_.ok || auxInst >= rdna4ddc::kMaxAuxInsts) return;
+    IOLock *lock = ensure_lock(&gDcnAuxLock[auxInst]);
+    if (!lock) return;
+    IOLockLock(lock);
+    lock_ = lock;
+    held_ = true;
+}
+
+ScopedAuxExclusive::~ScopedAuxExclusive() {
+    if (lock_) IOLockUnlock(static_cast<IOLock *>(lock_));
 }
 
 rdna4ddc::TransportResult ddc_execute_xfer(const DdcBusTarget &target,

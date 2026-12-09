@@ -9,8 +9,6 @@
 
 class GarnetDriver;
 struct dcn41_dmub_cmd;
-struct rdna4_sf_dcn;
-struct rdna4n_mode_result;
 struct rdna4n_scan_query;
 struct rdna4n_scan_status;
 
@@ -47,7 +45,6 @@ uint32_t liveRaster(uint32_t *hActiveOut,
                     uint32_t *vFrontOut,
                     uint32_t *vSyncOut,
                     uint64_t *pixelClkHzOut);
-uint32_t roScanSurface(rdna4_sf_dcn *surfaceOut);
 
 // DisplayPort topology snapshot and link bandwidth preflight.
 uint32_t dpBoundSnapshot(uint32_t dpInst,
@@ -69,20 +66,29 @@ uint32_t dpPreflight(uint32_t observedOtg,
 
 // Diagnostic control verbs (allowlist-enforced).
 uint32_t state(uint64_t verbArg, uint64_t *replyOut, unsigned replyCap);
-uint32_t vbl(uint64_t verbArg, uint64_t *replyOut, unsigned replyCap);
-uint32_t flip(uint64_t verbArg, uint64_t *replyOut, unsigned replyCap);
-uint32_t mode(uint64_t verbArg, uint64_t *replyOut, unsigned replyCap);
 
 // Primary framebuffer VBLANK and HPD interrupt controls.
+struct HealedHpdEvent {
+    uint8_t pin { 0u };
+    bool    isShortPulse { false };
+    bool    senseHigh { false };
+};
+
+struct HealedHpdBatch {
+    HealedHpdEvent events[4] {};
+    uint32_t       count { 0u };
+};
+
 bool primaryVblIrqSet(GarnetDriver *drv, uint32_t pipeIdx, bool enable);
-bool primaryVblIrqActive();
 void primaryVblRecoverAckIfNeeded(uint32_t pipeIdx);
 void primaryVblShutdown();
 bool vupdateHealNeeded();
-uint32_t healLatchedVupdateBeforeRelease();
+uint32_t healLatchedVupdateBeforeRelease(HealedHpdBatch *hpdOut = nullptr);
+void dispatchHealedHpdEvents(const HealedHpdBatch &batch);
 
 bool primaryHpdIrqSet(GarnetDriver *drv, uint32_t hpdPin, bool enable);
 void primaryHpdRecoverAck(uint32_t hpdPin);
+void primaryHpdRecoverAckAll();
 void primaryHpdShutdown();
 
 // DAL DMUB firmware handoff, FAMS2 routing, and clock snapshot bridge.
@@ -101,20 +107,6 @@ int dcn_dal_dmub_submit_batch(const struct dcn41_dmub_cmd *cmdList,
                               uint32_t cmdCount,
                               uint32_t waitUs,
                               struct dcn41_dmub_cmd *replyOut = nullptr);
-
-// Bound HUBP0 flip-mode and OTG0 CRC helpers.
-uint32_t fmArmed();
-uint32_t fmTestFlipHeld();
-int fmHubpGeom(uint32_t *vpWidth, uint32_t *vpHeight, uint32_t *pitchPixels, uint32_t *pixFmt, uint32_t *tilingMode);
-int fmReadFront(uint32_t *pendingOut, uint64_t *earliestMcOut);
-int fmReadPrimary(uint64_t *primaryMcOut);
-int fmFlip(uint64_t targetMc, const char *auditTag);
-int fmSetExact(uint64_t addrA, uint64_t addrB, uint32_t addrCount);
-int fmFrameCount(uint32_t *frameOut);
-uint64_t fmAllowCounts(uint64_t *refusedCountOut);
-int fmCrcBegin();
-int fmCrcRead(uint32_t waitFrames, uint32_t *rgOut, uint32_t *bOut);
-void fmCrcEnd();
 
 // Native scanout session lifecycle and surface presentation.
 uint32_t scanQuery(struct rdna4n_scan_query *queryOut);
@@ -153,6 +145,29 @@ void scanShutdown();
 bool modeTrialBusy();
 uint32_t scanGeneration();
 bool scanActive();
+uint32_t planeFormatForOtg(uint32_t otg);
+uint32_t primaryPlaneFormat();
+void displayTransitionBegin();
+void displayTransitionEnd();
+bool displayTransitionBusy();
+
+struct ScopedDisplayTransition {
+    bool active { false };
+    ScopedDisplayTransition() {
+        displayTransitionBegin();
+        active = true;
+    }
+    void release() {
+        if (active) {
+            displayTransitionEnd();
+            active = false;
+        }
+    }
+    ~ScopedDisplayTransition() { release(); }
+    ScopedDisplayTransition(const ScopedDisplayTransition &) = delete;
+    ScopedDisplayTransition &operator=(const ScopedDisplayTransition &) = delete;
+};
+
 bool vblSample(uint64_t *periodNsOut, uint64_t *delayNsOut, uint64_t *nowAbsOut);
 void scanEscape(const char *reason);
 void scanEscapeModeChange(const char *reason);
@@ -180,7 +195,7 @@ bool scdcProbeLine(GarnetDriver *drv, uint32_t lineIdx, uint8_t *sinkVerOut);
 
 bool dualDisplayLatchedOn();
 void autoBringupSecondary(GarnetDriver *drv);
-void autoSecondaryOnHpd(GarnetDriver *drv, uint32_t hpdPin, bool senseActive);
+void autoSecondaryOnHpd(GarnetDriver *drv, uint32_t hpdPin, bool senseActive, bool isShortPulse);
 void autoSecondarySuspendForS3(GarnetDriver *drv);
 void autoSecondaryResumeFromS3(GarnetDriver *drv);
 bool autoSecondaryIsActive();

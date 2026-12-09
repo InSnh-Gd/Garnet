@@ -9,13 +9,21 @@ constexpr uint32_t kCursorMaxDim = 128u;
 constexpr uint32_t kCursorPitch = 128u;
 constexpr uint32_t kCursorPixels = 16384u;
 constexpr uint32_t kCursorSlotBytes = 65536u;
+constexpr uint32_t kCursorNumBuffers = 2u;
+constexpr uint32_t kCursorTotalBytes = kCursorSlotBytes * kCursorNumBuffers;
 constexpr uint32_t kCursorSlotAlign = 65536u;
+constexpr uint32_t kOtgUpdateLockStatusBit = (1u << 8); // OTG_MASTER_UPDATE_LOCK.UPDATE_LOCK_STATUS[8]
+constexpr uint32_t kOtgLockPollIters = 64u;
+constexpr uint32_t kOtgLockPollDelayUs = 10u;
 constexpr uint32_t kCursorMaxPipes = 4u;
 constexpr uint32_t kCursorSramBytes = 16384u;
 constexpr uint32_t kMallBlockBytes = 65536u;
 constexpr uint32_t kMallUseForCursorBit = 0x4u;
 constexpr uint32_t kCursorSettingsDefault = 0x300u;
 constexpr uint32_t kFp16One = 0x3c00u;
+constexpr uint32_t kCmControlBypassBit = 0x1u;
+constexpr uint32_t kCmHdrMultMask = 0x7ffffu;
+constexpr uint32_t kCmHdrMultOne = 0x1f000u;
 
 constexpr uint32_t kSeg2HubpStride = 0xdcu;
 constexpr uint32_t kSeg2DppStride = 0x16bu;
@@ -35,6 +43,13 @@ constexpr uint32_t kSeg2DppCursorCmControl = 0x0cf1u;
 constexpr uint32_t kSeg2DppCursorCmScaleGY = 0x0cf4u;
 constexpr uint32_t kSeg2DppCursorCmScaleRB = 0x0cf5u;
 constexpr uint32_t kSeg2DppCursorCmMatrix = 0x0cf6u;
+constexpr uint32_t kSeg2DppCmControl = 0x0d67u;
+constexpr uint32_t kSeg2DppCmPostCscControl = 0x0d68u;
+constexpr uint32_t kSeg2DppCmBiasCrR = 0x0d75u;
+constexpr uint32_t kSeg2DppCmBiasYgCbB = 0x0d76u;
+constexpr uint32_t kSeg2DppCmGamcorControl = 0x0d77u;
+constexpr uint32_t kSeg2DppCmHdrMultCoef = 0x0dc1u;
+constexpr uint32_t kSeg2DppCmDealpha = 0x0dc5u;
 constexpr uint32_t kSeg2OtgMasterUpdateLock = 0x1b89u;
 
 struct CursorSlotPlan { uint64_t slotOffset = 0, physAddr = 0, mcAddr = 0; uint32_t sizeBytes = 0; };
@@ -55,7 +70,18 @@ struct CursorHw {
     void *cookie = nullptr;
     uint32_t (*rdSeg2)(void *, uint32_t) = nullptr;
     bool (*wrSeg2)(void *, uint32_t, uint32_t) = nullptr;
+    void (*delayUs)(void *, uint32_t) = nullptr;
 };
+
+constexpr uint8_t cursor_next_slot(uint8_t activeSlot, uint32_t totalBytes) {
+    return (totalBytes >= kCursorTotalBytes) ? static_cast<uint8_t>((activeSlot ^ 1u) & 1u) : 0u;
+}
+constexpr uint64_t cursor_slot_byte_offset(uint8_t slot) {
+    return static_cast<uint64_t>(slot & 1u) * kCursorSlotBytes;
+}
+constexpr uint64_t cursor_slot_mc_addr(uint64_t baseMcAddr, uint8_t slot, uint32_t totalBytes) {
+    return baseMcAddr + ((totalBytes >= kCursorTotalBytes) ? cursor_slot_byte_offset(slot) : 0ull);
+}
 
 constexpr uint32_t cursor_pitch_for_width(uint32_t width) { return width >= 1u && width <= 64u ? 64u : 128u; }
 constexpr uint32_t mall_cursor_bytes(bool enabled, uint32_t width, uint32_t height) {
@@ -112,6 +138,181 @@ inline void pack_cursor_128x128(const uint32_t *src, uint32_t srcW, uint32_t src
     pack_cursor_with_pitch(src, srcW, srcH, kCursorPitch, dst);
 }
 
+constexpr uint64_t cursor_clamp_u16(uint32_t v) {
+    return v > 0xffffu ? 0xffffull : static_cast<uint64_t>(v);
+}
+constexpr uint64_t pack_cursor_mode_dims(uint32_t timingW, uint32_t timingH,
+                                         uint32_t scaledW, uint32_t scaledH) {
+    return cursor_clamp_u16(timingW) | (cursor_clamp_u16(timingH) << 16) |
+           (cursor_clamp_u16(scaledW) << 32) | (cursor_clamp_u16(scaledH) << 48);
+}
+inline void unpack_cursor_mode_dims(uint64_t packed, uint32_t *timingW, uint32_t *timingH,
+                                    uint32_t *scaledW, uint32_t *scaledH) {
+    if (timingW) *timingW = static_cast<uint32_t>(packed & 0xffffu);
+    if (timingH) *timingH = static_cast<uint32_t>((packed >> 16) & 0xffffu);
+    if (scaledW) *scaledW = static_cast<uint32_t>((packed >> 32) & 0xffffu);
+    if (scaledH) *scaledH = static_cast<uint32_t>((packed >> 48) & 0xffffu);
+}
+
+inline uint64_t cursor_scale_round_u64(uint32_t v, uint32_t num, uint32_t den) {
+    if (den == 0u || num == den) return static_cast<uint64_t>(v);
+    return (static_cast<uint64_t>(v) * static_cast<uint64_t>(num) + static_cast<uint64_t>(den >> 1)) /
+           static_cast<uint64_t>(den);
+}
+
+inline int64_t cursor_scale_round_i64(int64_t v, uint32_t num, uint32_t den) {
+    if (den == 0u || num == den) return v;
+    const bool neg = v < 0;
+    const uint64_t mag = neg ? (static_cast<uint64_t>(-(v + 1)) + 1ull) : static_cast<uint64_t>(v);
+    const uint64_t q = mag / den;
+    const uint64_t r = mag % den;
+    const uint64_t remScaled = (r * static_cast<uint64_t>(num) + static_cast<uint64_t>(den >> 1)) / den;
+    if (num != 0u && q > (static_cast<uint64_t>(INT64_MAX) - remScaled) / num) {
+        return neg ? INT64_MIN : INT64_MAX;
+    }
+    const uint64_t res = q * static_cast<uint64_t>(num) + remScaled;
+    if (res > static_cast<uint64_t>(INT64_MAX)) return neg ? INT64_MIN : INT64_MAX;
+    return neg ? -static_cast<int64_t>(res) : static_cast<int64_t>(res);
+}
+
+inline void scale_cursor_dims(uint32_t rawW, uint32_t rawH, uint32_t rawHotX, uint32_t rawHotY,
+                              uint32_t scaledW, uint32_t scaledH, uint32_t timingW, uint32_t timingH,
+                              uint32_t *outW, uint32_t *outH, uint32_t *outHotX, uint32_t *outHotY) {
+    uint32_t w = rawW < 1u ? 1u : (rawW > kCursorMaxDim ? kCursorMaxDim : rawW);
+    uint32_t h = rawH < 1u ? 1u : (rawH > kCursorMaxDim ? kCursorMaxDim : rawH);
+    uint32_t hx = rawHotX;
+    uint32_t hy = rawHotY;
+    if (scaledW != 0u && scaledH != 0u && timingW != 0u && timingH != 0u &&
+        (scaledW != timingW || scaledH != timingH)) {
+        const uint64_t sw = cursor_scale_round_u64(w, timingW, scaledW);
+        const uint64_t sh = cursor_scale_round_u64(h, timingH, scaledH);
+        const uint32_t dstW = sw < 1ull ? 1u : (sw > kCursorMaxDim ? kCursorMaxDim : static_cast<uint32_t>(sw));
+        const uint32_t dstH = sh < 1ull ? 1u : (sh > kCursorMaxDim ? kCursorMaxDim : static_cast<uint32_t>(sh));
+        // Map hotspot through actual resampled bitmap ratio so clamping dstW/dstH to kCursorMaxDim
+        // keeps the hotspot aligned with the drawn tip pixel.
+        const uint64_t shx = cursor_scale_round_u64(rawHotX, dstW, w);
+        const uint64_t shy = cursor_scale_round_u64(rawHotY, dstH, h);
+        w = dstW;
+        h = dstH;
+        hx = shx > static_cast<uint64_t>(w - 1u) ? (w - 1u) : static_cast<uint32_t>(shx);
+        hy = shy > static_cast<uint64_t>(h - 1u) ? (h - 1u) : static_cast<uint32_t>(shy);
+    } else {
+        if (hx >= w) hx = w - 1u;
+        if (hy >= h) hy = h - 1u;
+    }
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+    if (outHotX) *outHotX = hx;
+    if (outHotY) *outHotY = hy;
+}
+
+inline void scale_cursor_position(int32_t x, int32_t y,
+                                  uint32_t rawHotX, uint32_t rawHotY,
+                                  uint32_t outHotX, uint32_t outHotY,
+                                  uint32_t scaledW, uint32_t scaledH,
+                                  uint32_t timingW, uint32_t timingH,
+                                  int32_t *outX, int32_t *outY) {
+    int32_t px = x;
+    int32_t py = y;
+    if (scaledW != 0u && scaledH != 0u && timingW != 0u && timingH != 0u &&
+        (scaledW != timingW || scaledH != timingH)) {
+        const int64_t tipX = static_cast<int64_t>(x) + static_cast<int64_t>(rawHotX);
+        const int64_t tipY = static_cast<int64_t>(y) + static_cast<int64_t>(rawHotY);
+        int64_t physTipX = cursor_scale_round_i64(tipX, timingW, scaledW);
+        int64_t physTipY = cursor_scale_round_i64(tipY, timingH, scaledH);
+        // Keep in-bounds backing tips [0, scaled - 1] inside physical raster [0, timing - 1]
+        // when scaled >= 2 * timing (where tip = scaled - 1 rounds to timing).
+        if (tipX >= 0 && tipX < static_cast<int64_t>(scaledW) &&
+            physTipX >= static_cast<int64_t>(timingW)) {
+            physTipX = static_cast<int64_t>(timingW - 1u);
+        }
+        if (tipY >= 0 && tipY < static_cast<int64_t>(scaledH) &&
+            physTipY >= static_cast<int64_t>(timingH)) {
+            physTipY = static_cast<int64_t>(timingH - 1u);
+        }
+        const int64_t physX = physTipX - static_cast<int64_t>(outHotX);
+        const int64_t physY = physTipY - static_cast<int64_t>(outHotY);
+        px = physX < INT32_MIN ? INT32_MIN : (physX > INT32_MAX ? INT32_MAX : static_cast<int32_t>(physX));
+        py = physY < INT32_MIN ? INT32_MIN : (physY > INT32_MAX ? INT32_MAX : static_cast<int32_t>(physY));
+    }
+    if (outX) *outX = px;
+    if (outY) *outY = py;
+}
+
+inline void scale_and_pack_cursor_surface(const uint32_t *src, uint32_t srcW, uint32_t srcH,
+                                          uint32_t dstW, uint32_t dstH, uint32_t *dst) {
+    if (!dst) return;
+    if (srcW == dstW && srcH == dstH) {
+        pack_cursor_surface(src, srcW, srcH, dst);
+        return;
+    }
+    for (uint32_t i = 0u; i < kCursorPixels; ++i) dst[i] = 0u;
+    if (!src || !srcW || !srcH || !dstW || !dstH ||
+        srcW > kCursorMaxDim || srcH > kCursorMaxDim ||
+        dstW > kCursorMaxDim || dstH > kCursorMaxDim) {
+        return;
+    }
+    const uint32_t pitch = cursor_pitch_for_width(dstW);
+    const int64_t denX = static_cast<int64_t>(2u * dstW);
+    const int64_t denY = static_cast<int64_t>(2u * dstH);
+    const int64_t maxFpX = static_cast<int64_t>(srcW - 1u) * 256ll;
+    const int64_t maxFpY = static_cast<int64_t>(srcH - 1u) * 256ll;
+    for (uint32_t dy = 0u; dy < dstH; ++dy) {
+        const int64_t numY = static_cast<int64_t>(2u * dy + 1u) * static_cast<int64_t>(srcH) -
+                             static_cast<int64_t>(dstH);
+        uint32_t sy0 = 0u, sy1 = 0u, fy = 0u;
+        if (numY > 0 && srcH > 1u) {
+            const int64_t fpY = (numY * 256ll + (denY >> 1)) / denY;
+            if (fpY >= maxFpY) {
+                sy0 = srcH - 1u;
+                sy1 = srcH - 1u;
+            } else {
+                sy0 = static_cast<uint32_t>(fpY >> 8);
+                sy1 = sy0 + 1u;
+                fy = static_cast<uint32_t>(fpY & 0xff);
+            }
+        }
+        const uint32_t wy0 = 256u - fy;
+        const uint32_t wy1 = fy;
+        for (uint32_t dx = 0u; dx < dstW; ++dx) {
+            const int64_t numX = static_cast<int64_t>(2u * dx + 1u) * static_cast<int64_t>(srcW) -
+                                 static_cast<int64_t>(dstW);
+            uint32_t sx0 = 0u, sx1 = 0u, fx = 0u;
+            if (numX > 0 && srcW > 1u) {
+                const int64_t fpX = (numX * 256ll + (denX >> 1)) / denX;
+                if (fpX >= maxFpX) {
+                    sx0 = srcW - 1u;
+                    sx1 = srcW - 1u;
+                } else {
+                    sx0 = static_cast<uint32_t>(fpX >> 8);
+                    sx1 = sx0 + 1u;
+                    fx = static_cast<uint32_t>(fpX & 0xff);
+                }
+            }
+            const uint32_t wx0 = 256u - fx;
+            const uint32_t wx1 = fx;
+            // Premultiply before bilinear blend so translucent edges never pick up dark RGB halos.
+            const uint32_t p00 = premultiply_argb(src[sy0 * srcW + sx0]);
+            const uint32_t p10 = premultiply_argb(src[sy0 * srcW + sx1]);
+            const uint32_t p01 = premultiply_argb(src[sy1 * srcW + sx0]);
+            const uint32_t p11 = premultiply_argb(src[sy1 * srcW + sx1]);
+            const uint32_t w00 = wx0 * wy0;
+            const uint32_t w10 = wx1 * wy0;
+            const uint32_t w01 = wx0 * wy1;
+            const uint32_t w11 = wx1 * wy1;
+            const uint32_t a = (((p00 >> 24) & 0xffu) * w00 + ((p10 >> 24) & 0xffu) * w10 +
+                                ((p01 >> 24) & 0xffu) * w01 + ((p11 >> 24) & 0xffu) * w11 + 32768u) >> 16;
+            const uint32_t r = (((p00 >> 16) & 0xffu) * w00 + ((p10 >> 16) & 0xffu) * w10 +
+                                ((p01 >> 16) & 0xffu) * w01 + ((p11 >> 16) & 0xffu) * w11 + 32768u) >> 16;
+            const uint32_t g = (((p00 >> 8) & 0xffu) * w00 + ((p10 >> 8) & 0xffu) * w10 +
+                                ((p01 >> 8) & 0xffu) * w01 + ((p11 >> 8) & 0xffu) * w11 + 32768u) >> 16;
+            const uint32_t b = ((p00 & 0xffu) * w00 + (p10 & 0xffu) * w10 +
+                                (p01 & 0xffu) * w01 + (p11 & 0xffu) * w11 + 32768u) >> 16;
+            dst[dy * pitch + dx] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
 inline bool plan_cursor_slot(uint64_t bar0Phys, uint64_t bar0Size, uint64_t consolePhys,
                              uint64_t consoleLen, uint64_t hubpPrimaryMc, CursorSlotPlan *out) {
     if (!out) return false;
@@ -131,10 +332,13 @@ inline bool plan_cursor_slot(uint64_t bar0Phys, uint64_t bar0Size, uint64_t cons
     const uint64_t phys = bar0Phys + slotOffset;
     const uint64_t mc = hubpPrimaryMc - consoleOff + slotOffset;
     if (phys > max - kCursorSlotBytes || mc > max - kCursorSlotBytes) return false;
+    const bool fitDouble = (kCursorTotalBytes <= bar0Size - slotOffset) &&
+                           (phys <= max - kCursorTotalBytes) &&
+                           (mc <= max - kCursorTotalBytes);
     out->slotOffset = slotOffset;
     out->physAddr = phys;
     out->mcAddr = mc;
-    out->sizeBytes = kCursorSlotBytes;
+    out->sizeBytes = fitDouble ? kCursorTotalBytes : kCursorSlotBytes;
     return true;
 }
 
@@ -160,6 +364,42 @@ inline bool clear_cursor_mall(const CursorHw &hw, uint32_t pipe) {
     if (value == UINT32_MAX) return false;
     return !(value & kMallUseForCursorBit) || hw.wrSeg2(hw.cookie, reg, value & ~kMallUseForCursorBit);
 }
+// On DCN 4.01, cursor composition (CM_CUR0) lives inside the DPP Color Management
+// block; leaving CM_CONTROL.CM_BYPASS = 1 (UEFI GOP / reset default) bypasses CM_CUR0
+// and makes the cursor invisible. When CM_BYPASS is set, initialize CM sub-blocks to
+// identity before clearing CM_BYPASS last (under the caller's OTG update lock). When
+// CM_BYPASS is already 0, leave CM registers untouched to preserve CM_POST_CSC state.
+inline bool ensure_cursor_cm_enabled(const CursorHw &hw, uint32_t pipe) {
+    const uint32_t cmCtlReg = dpp_reg(pipe, kSeg2DppCmControl);
+    const uint32_t cmCtl = hw.rdSeg2(hw.cookie, cmCtlReg);
+    if (cmCtl == UINT32_MAX) return false;
+    if (!(cmCtl & kCmControlBypassBit)) return true;
+    const uint32_t hdrReg = dpp_reg(pipe, kSeg2DppCmHdrMultCoef);
+    const uint32_t hdrVal = hw.rdSeg2(hw.cookie, hdrReg);
+    if (hdrVal == UINT32_MAX) return false;
+    const uint32_t regs[] = {
+        dpp_reg(pipe, kSeg2DppCmPostCscControl),
+        dpp_reg(pipe, kSeg2DppCmBiasCrR),
+        dpp_reg(pipe, kSeg2DppCmBiasYgCbB),
+        dpp_reg(pipe, kSeg2DppCmDealpha),
+        dpp_reg(pipe, kSeg2DppCmGamcorControl),
+        hdrReg,
+        cmCtlReg,
+    };
+    const uint32_t vals[] = {
+        0u,
+        0u,
+        0u,
+        0u,
+        0u,
+        (hdrVal & ~kCmHdrMultMask) | kCmHdrMultOne,
+        cmCtl & ~kCmControlBypassBit,
+    };
+    for (uint32_t i = 0u; i < sizeof(regs) / sizeof(regs[0]); ++i) {
+        if (!hw.wrSeg2(hw.cookie, regs[i], vals[i])) return false;
+    }
+    return true;
+}
 inline bool cursor_write_visibility(const CursorHw &hw, uint32_t pipe, bool enabled, uint32_t width = kCursorMaxDim) {
     const bool hubpOk = hw.wrSeg2(hw.cookie, hubp_reg(pipe, kSeg2HubpCursorControl), cursor_control_word(enabled, width));
     const bool dppOk = hw.wrSeg2(hw.cookie, dpp_reg(pipe, kSeg2DppCursorCmControl), cursor_cm_control_word(enabled));
@@ -171,12 +411,28 @@ inline bool cursor_set_visibility(const CursorHw &hw, uint32_t pipe, bool enable
     return cursor_write_visibility(hw, pipe, enabled, width) && mallOk;
 }
 
+inline bool lock_otg_master_update(const CursorHw &hw, uint32_t lockReg) {
+    if (!hw.wrSeg2(hw.cookie, lockReg, 1u)) return false;
+    if (hw.rdSeg2) {
+        for (uint32_t i = 0u; i < kOtgLockPollIters; ++i) {
+            const uint32_t st = hw.rdSeg2(hw.cookie, lockReg);
+            if (st == UINT32_MAX) {
+                (void)hw.wrSeg2(hw.cookie, lockReg, 0u);
+                return false;
+            }
+            if ((st & kOtgUpdateLockStatusBit) != 0u) break;
+            if (hw.delayUs) hw.delayUs(hw.cookie, kOtgLockPollDelayUs);
+        }
+    }
+    return true;
+}
+
 inline bool program_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg) {
     const uint32_t hubp = cursor_hubp_pipe(cfg);
     if (cfg.pipe >= kCursorMaxPipes || hubp >= kCursorMaxPipes || cfg.width < 1u || cfg.width > kCursorMaxDim ||
         cfg.height < 1u || cfg.height > kCursorMaxDim || !cfg.mcAddr || !hw.rdSeg2 || !hw.wrSeg2) return false;
     const uint32_t lock = otg_reg(cfg.pipe, kSeg2OtgMasterUpdateLock);
-    if (!hw.wrSeg2(hw.cookie, lock, 1u)) return false;
+    if (!lock_otg_master_update(hw, lock)) return false;
     bool ok = clear_cursor_mall(hw, hubp);
     const uint32_t addr = hubp_reg(hubp, kSeg2HubpCursorAddr);
     const uint32_t settings = hubp_reg(hubp, kSeg2HubpCursorSettings);
@@ -186,10 +442,13 @@ inline bool program_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cf
     const uint32_t regs[] = { settings, addr, addr + 1u, size,
         hubp_reg(hubp, kSeg2HubpCursorPosition), hubp_reg(hubp, kSeg2HubpCursorHotSpot),
         hubp_reg(hubp, kSeg2HubpCursorDstOffset) };
+    // DCN 4.01 CURSOR_SIZE uses 1-based 9-bit width/height (dcn32_hubp.c hubp32_cursor_set_attributes).
     const uint32_t vals[] = { kCursorSettingsDefault, (uint32_t)cfg.mcAddr, (uint32_t)(cfg.mcAddr >> 32) & 0xffffu,
-        (cfg.height - 1u) | ((cfg.width - 1u) << 16), pos.posReg, pos.hotReg, pos.dstOffset };
+        (cfg.height & 0x1ffu) | ((cfg.width & 0x1ffu) << 16), pos.posReg, pos.hotReg, pos.dstOffset };
     for (uint32_t i = 0; ok && i < sizeof(regs) / sizeof(regs[0]); ++i)
         ok = hw.wrSeg2(hw.cookie, regs[i], vals[i]);
+    if (cfg.enabled && ok)
+        ok = ensure_cursor_cm_enabled(hw, hubp);
     if (cfg.enabled && ok)
         ok = hw.wrSeg2(hw.cookie, hubp_reg(hubp, kSeg2HubpCursorControl), cursor_control_word(true, cfg.width));
     if (ok)
@@ -209,8 +468,11 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
     const uint32_t hubp = cursor_hubp_pipe(cfg);
     if (cfg.pipe >= kCursorMaxPipes || hubp >= kCursorMaxPipes || cfg.width < 1u || cfg.width > kCursorMaxDim ||
         cfg.height < 1u || cfg.height > kCursorMaxDim || !hw.wrSeg2 || (visibilityChanged && !hw.rdSeg2)) return false;
+    // Bracket CUR_POS / CUR_HOT / CUR_DST_OFF (and any visibility change) inside
+    // OTG_MASTER_UPDATE_LOCK with UPDATE_LOCK_STATUS polling so high-refresh VUPDATE
+    // never latches torn position vs hotspot coordinates across scanlines.
     const uint32_t lock = otg_reg(cfg.pipe, kSeg2OtgMasterUpdateLock);
-    if (!hw.wrSeg2(hw.cookie, lock, 1u)) return false;
+    if (!lock_otg_master_update(hw, lock)) return false;
     bool ok = true;
     if (visibilityChanged) ok = clear_cursor_mall(hw, hubp);
     EncodedPos pos {};
@@ -220,8 +482,13 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
     const uint32_t vals[] = { pos.posReg, pos.hotReg, pos.dstOffset };
     for (uint32_t i = 0; ok && i < 3u; ++i) ok = hw.wrSeg2(hw.cookie, regs[i], vals[i]);
     if (visibilityChanged) {
-        if (cfg.enabled && ok)
-            ok = cursor_write_visibility(hw, hubp, true, cfg.width) && ok;
+        if (cfg.enabled && ok) {
+            ok = ensure_cursor_cm_enabled(hw, hubp);
+            if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmScaleGY), kFp16One);
+            if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmScaleRB), kFp16One);
+            if (ok) ok = hw.wrSeg2(hw.cookie, dpp_reg(hubp, kSeg2DppCursorCmMatrix), 0u);
+            if (ok) ok = cursor_write_visibility(hw, hubp, true, cfg.width);
+        }
         if (!cfg.enabled) ok = cursor_write_visibility(hw, hubp, false, cfg.width) && ok;
     }
     const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
@@ -231,7 +498,7 @@ inline bool move_cursor_plane(const CursorHw &hw, const CursorPlaneConfig &cfg, 
 inline bool disable_cursor_plane(const CursorHw &hw, uint32_t pipe) {
     if (pipe >= kCursorMaxPipes || !hw.rdSeg2 || !hw.wrSeg2) return false;
     const uint32_t lock = otg_reg(pipe, kSeg2OtgMasterUpdateLock);
-    if (!hw.wrSeg2(hw.cookie, lock, 1u)) return false;
+    if (!lock_otg_master_update(hw, lock)) return false;
     const bool ok = cursor_set_visibility(hw, pipe, false);
     const bool unlockOk = hw.wrSeg2(hw.cookie, lock, 0u);
     return ok && unlockOk;

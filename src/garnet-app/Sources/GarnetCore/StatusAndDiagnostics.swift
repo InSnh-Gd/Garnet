@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public enum SmuTelemetryState: String, Codable, Equatable, Sendable {
     case verified
@@ -56,6 +61,187 @@ public struct PowerFeatureStatus: Codable, Equatable, Sendable {
         case let s? where s.hasPrefix("fallback:"): return "Fallback"
         default: return "Off"
         }
+    }
+}
+
+public struct S3Telemetry: Equatable, Sendable {
+    public let optIn: Bool?
+    public let state: String?
+    public let status: String?
+
+    public init(optIn: Bool? = nil, state: String? = nil, status: String? = nil) {
+        self.optIn = optIn
+        self.state = state
+        self.status = status
+    }
+
+    public var isAvailable: Bool {
+        optIn != nil || state != nil || status != nil
+    }
+
+    public var isQuarantined: Bool {
+        let st = state?.lowercased() ?? ""
+        let raw = status?.lowercased() ?? ""
+        return st == "wake-quarantined" || raw.contains("quarantined")
+    }
+
+    public var isRefused: Bool {
+        let raw = status?.lowercased() ?? ""
+        return raw.hasPrefix("refused") || raw.hasPrefix("vetoed")
+    }
+
+    public var badge: String {
+        if isQuarantined { return "Quarantined" }
+        if isRefused { return "Refused" }
+        switch state?.lowercased() {
+        case "suspending", "evicted", "suspended": return "Sleeping"
+        case "waking", "rebar-checked", "restored": return "Waking"
+        default: break
+        }
+        switch status?.lowercased() {
+        case "ok", "enabled": return "Active"
+        case let s? where s.hasPrefix("armed"): return "Active"
+        case "disabled": return "Off"
+        default:
+            if optIn == true { return "Active" }
+            if optIn == false { return "Off" }
+            if state != nil { return "Active" }
+            return "Unavailable"
+        }
+    }
+
+    public var summary: String {
+        guard isAvailable else { return "Unavailable" }
+        var parts: [String] = []
+        if let state, !state.isEmpty {
+            parts.append("state=\(state)")
+        }
+        if let status, !status.isEmpty {
+            parts.append(status)
+        } else if let optIn {
+            parts.append(optIn ? "enabled" : "disabled")
+        }
+        return parts.isEmpty ? badge : parts.joined(separator: " | ")
+    }
+}
+
+public struct RunPmTelemetry: Equatable, Sendable {
+    public let raw: String?
+    public let detail: String?
+    public let mode: String?
+    public let caps: String?
+    public let enters: Int?
+    public let wakes: Int?
+    public let audioPresent: Bool?
+    public let audioInD3: Bool?
+
+    public init(
+        raw: String? = nil,
+        detail: String? = nil,
+        mode: String? = nil,
+        caps: String? = nil,
+        enters: Int? = nil,
+        wakes: Int? = nil,
+        audioPresent: Bool? = nil,
+        audioInD3: Bool? = nil
+    ) {
+        self.raw = raw
+        self.detail = detail
+        self.mode = mode
+        self.caps = caps
+        self.enters = enters
+        self.wakes = wakes
+        self.audioPresent = audioPresent
+        self.audioInD3 = audioInD3
+    }
+
+    public static func parse(_ raw: String?) -> RunPmTelemetry {
+        guard let raw else { return RunPmTelemetry() }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return RunPmTelemetry() }
+        guard let marker = trimmed.range(of: ":mode=") else {
+            return RunPmTelemetry(raw: trimmed, detail: trimmed)
+        }
+        let detail = String(trimmed[..<marker.lowerBound])
+        let kvSlice = "mode=" + String(trimmed[marker.upperBound...])
+        var mode: String?
+        var caps: String?
+        var enters: Int?
+        var wakes: Int?
+        var audioPresent: Bool?
+        var audioInD3: Bool?
+        for token in kvSlice.split(separator: ",") {
+            let parts = token.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let key = String(parts[0])
+            let val = String(parts[1])
+            switch key {
+            case "mode": mode = val
+            case "caps": caps = val
+            case "enters": enters = Int(val)
+            case "wakes": wakes = Int(val)
+            case "audio": audioPresent = (val == "1")
+            case "audio_d3": audioInD3 = (val == "1")
+            default: break
+            }
+        }
+        return RunPmTelemetry(
+            raw: trimmed,
+            detail: detail,
+            mode: mode,
+            caps: caps,
+            enters: enters,
+            wakes: wakes,
+            audioPresent: audioPresent,
+            audioInD3: audioInD3
+        )
+    }
+
+    public var isAvailable: Bool {
+        raw != nil
+    }
+
+    public var isQuarantined: Bool {
+        (detail ?? "").lowercased().hasPrefix("quarantined")
+    }
+
+    public var badge: String {
+        guard let detail else { return "Unavailable" }
+        let d = detail.lowercased()
+        if d.hasPrefix("quarantined") { return "Quarantined" }
+        if d.hasPrefix("refused") || d.hasPrefix("unsupported") { return "Refused" }
+        if d.hasPrefix("suspended") { return "Suspended" }
+        if d == "disabled" { return "Off" }
+        if d == "armed" || d == "active" { return "Active" }
+        if d.contains("blocker=") || d.contains("active-display") || d.contains("audio-active")
+            || d.contains("open-client") || d.contains("bar0-mmap") || d.contains("idle-hysteresis") {
+            return "Blocked"
+        }
+        return "Active"
+    }
+
+    public var summary: String {
+        guard let raw else { return "Unavailable" }
+        guard let mode else { return raw }
+        var parts: [String] = []
+        if let detail, !detail.isEmpty {
+            parts.append(detail)
+        }
+        parts.append("mode=\(mode)")
+        if let enters, let wakes {
+            parts.append("cycles=\(enters)/\(wakes)")
+        }
+        if let audioPresent {
+            if audioPresent {
+                parts.append("audio=\(audioInD3 == true ? "D3" : "D0")")
+            } else {
+                parts.append("audio=none")
+            }
+        }
+        if let caps, !caps.isEmpty {
+            parts.append("caps=\(caps)")
+        }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -200,48 +386,121 @@ public struct BootWatchdogStatus: Codable, Equatable, Sendable {
     }
 }
 
+public enum MediaExtensionState: String, Codable, Equatable, Sendable {
+    case enabled
+    case disabled
+    case registeredNotEnabled
+    case embeddedNotRegistered
+    case notEmbedded
+}
+
 public struct MediaExtensionStatus: Codable, Equatable, Sendable {
     public let embedded: Bool
     public let registered: Bool
     public let enabled: Bool
+    public let explicitlyDisabled: Bool
     public let bundlePath: String?
 
     public init(
         embedded: Bool = false,
         registered: Bool = false,
         enabled: Bool = false,
+        explicitlyDisabled: Bool = false,
         bundlePath: String? = nil
     ) {
         self.embedded = embedded
         self.registered = registered
         self.enabled = enabled
+        self.explicitlyDisabled = explicitlyDisabled
         self.bundlePath = bundlePath
     }
 
-    public var summary: String {
-        if enabled {
-            return "Enabled (AV1/VP9 via MediaExtension)"
-        }
-        if registered {
-            return "Registered — enable in \(GarnetPaths.mediaExtensionSettingsPath)"
-        }
-        if embedded {
-            return "Embedded — launch Garnet.app from /Applications and enable in \(GarnetPaths.mediaExtensionSettingsPath)"
-        }
-        return "Not embedded"
+    enum CodingKeys: String, CodingKey {
+        case embedded
+        case registered
+        case enabled
+        case explicitlyDisabled
+        case bundlePath
     }
 
-    public static func parsePluginkitOutput(_ stdout: String) -> (registered: Bool, enabled: Bool) {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.embedded = try c.decode(Bool.self, forKey: .embedded)
+        self.registered = try c.decode(Bool.self, forKey: .registered)
+        self.enabled = try c.decode(Bool.self, forKey: .enabled)
+        self.explicitlyDisabled = try c.decodeIfPresent(Bool.self, forKey: .explicitlyDisabled) ?? false
+        self.bundlePath = try c.decodeIfPresent(String.self, forKey: .bundlePath)
+    }
+
+    public var state: MediaExtensionState {
+        if enabled {
+            return .enabled
+        }
+        if registered {
+            return explicitlyDisabled ? .disabled : .registeredNotEnabled
+        }
+        if embedded {
+            return .embeddedNotRegistered
+        }
+        return .notEmbedded
+    }
+
+    public var needsUserAction: Bool {
+        !enabled && (registered || embedded)
+    }
+
+    public var summary: String {
+        switch state {
+        case .enabled:
+            return "Enabled (AV1/VP9 via MediaExtension)"
+        case .disabled:
+            return "Disabled — enable in \(GarnetPaths.mediaExtensionSettingsPath)"
+        case .registeredNotEnabled:
+            return "Registered — enable in \(GarnetPaths.mediaExtensionSettingsPath)"
+        case .embeddedNotRegistered:
+            return "Embedded — launch Garnet.app from /Applications and enable in \(GarnetPaths.mediaExtensionSettingsPath)"
+        case .notEmbedded:
+            return "Not embedded"
+        }
+    }
+
+    public var actionGuidance: String? {
+        switch state {
+        case .enabled, .notEmbedded:
+            return nil
+        case .disabled:
+            return "Garnet Video Decoder is disabled in macOS Login Items & Extensions, so VideoToolbox AV1/VP9 hardware decode is unavailable. macOS requires explicit approval under SIP: open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
+        case .registeredNotEnabled:
+            return "macOS keeps third-party MediaExtensions off by default under SIP until approved once. Open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on for system-wide AV1/VP9 hardware decode."
+        case .embeddedNotRegistered:
+            return "Garnet Video Decoder is embedded in Garnet.app but not yet registered with macOS. Copy Garnet.app into /Applications and open it once, then open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
+        }
+    }
+
+    public static func parsePluginkitDetails(_ stdout: String) -> (registered: Bool, enabled: Bool, explicitlyDisabled: Bool) {
+        var found = false
+        var anyEnabled = false
+        var anyDisabled = false
         for rawLine in stdout.components(separatedBy: .newlines) {
             let lower = rawLine.lowercased()
             guard lower.contains(GarnetPaths.mediaExtensionBundleID)
                 || lower.contains("garnetvideodecoder.appex") else {
                 continue
             }
+            found = true
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (true, trimmed.hasPrefix("+"))
+            if trimmed.hasPrefix("+") {
+                anyEnabled = true
+            } else if trimmed.hasPrefix("-") || trimmed.hasPrefix("!") {
+                anyDisabled = true
+            }
         }
-        return (false, false)
+        return (found, anyEnabled, found && !anyEnabled && anyDisabled)
+    }
+
+    public static func parsePluginkitOutput(_ stdout: String) -> (registered: Bool, enabled: Bool) {
+        let parsed = parsePluginkitDetails(stdout)
+        return (parsed.registered, parsed.enabled)
     }
 
     /// Parses `SELECT userElection FROM Election` / `LegacyElection` output from macOS
@@ -271,10 +530,45 @@ public struct MediaExtensionStatus: Codable, Equatable, Sendable {
     }
 }
 
+public struct MediaExtensionRegistrationResult: Codable, Equatable, Sendable {
+    public let attempted: Bool
+    public let lsregisterSucceeded: Bool
+    public let pluginkitAddSucceeded: Bool
+    public let pluginkitUseAttempted: Bool
+    public let pluginkitUseSucceeded: Bool
+    public let appBundlePath: String?
+    public let status: MediaExtensionStatus
+    public let message: String
+
+    public init(
+        attempted: Bool,
+        lsregisterSucceeded: Bool,
+        pluginkitAddSucceeded: Bool,
+        pluginkitUseAttempted: Bool,
+        pluginkitUseSucceeded: Bool,
+        appBundlePath: String?,
+        status: MediaExtensionStatus,
+        message: String
+    ) {
+        self.attempted = attempted
+        self.lsregisterSucceeded = lsregisterSucceeded
+        self.pluginkitAddSucceeded = pluginkitAddSucceeded
+        self.pluginkitUseAttempted = pluginkitUseAttempted
+        self.pluginkitUseSucceeded = pluginkitUseSucceeded
+        self.appBundlePath = appBundlePath
+        self.status = status
+        self.message = message
+    }
+}
+
 public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let driverLoaded: Bool
+    public let driverAttached: Bool
+    public let hdauLoaded: Bool
+    public let hdauState: String?
     public let accelLoaded: Bool
     public let pciBarCompatLoaded: Bool
+    public let smcLoaded: Bool
     public let bar0CurrentMB: Int?
     public let displayPrimaryStatus: String?
     public let bootState: String?
@@ -282,6 +576,9 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let bootTimings: String?
     public let installedManifestPath: String?
     public let installedVersion: String?
+    public let installedRepository: String?
+    public let installedBuildUTC: String?
+    public let installedAmfiAnchorBundled: Bool?
     public let vulkanInstalled: Bool
     public let videoToolboxBridgeInstalled: Bool
     public let vaDriverInstalled: Bool
@@ -305,23 +602,88 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let recoveryCompleteNotice: String?
     public let powerFeatures: PowerFeatureStatus
     public let dualDisplay: DualDisplayStatus
+    public let s3OptIn: Bool?
+    public let s3State: String?
     public let s3Status: String?
     public let runPmStatus: String?
     public let patStatus: String?
     public let thermalStatus: String?
+    public let fanStatus: GarnetFanSnapshot?
     public let bootWatchdog: BootWatchdogStatus
+
+    public var s3Telemetry: S3Telemetry {
+        S3Telemetry(optIn: s3OptIn, state: s3State, status: s3Status)
+    }
+
+    public var runPmTelemetry: RunPmTelemetry {
+        RunPmTelemetry.parse(runPmStatus)
+    }
+}
+
+public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
+    public let metalBundlePresent: Bool
+    public let vaDriverPresent: Bool
+    public let installedVersion: String?
+    public let payloadVersion: String?
+    public let installedBuildUTC: String?
+    public let payloadBuildUTC: String?
+    public let matchesCurrentPayload: Bool
+
+    public var anyProtectedBundlePresent: Bool {
+        metalBundlePresent || vaDriverPresent
+    }
+
+    public init(
+        metalBundlePresent: Bool,
+        vaDriverPresent: Bool = false,
+        installedVersion: String? = nil,
+        payloadVersion: String? = nil,
+        installedBuildUTC: String? = nil,
+        payloadBuildUTC: String? = nil,
+        matchesCurrentPayload: Bool
+    ) {
+        self.metalBundlePresent = metalBundlePresent
+        self.vaDriverPresent = vaDriverPresent
+        self.installedVersion = installedVersion
+        self.payloadVersion = payloadVersion
+        self.installedBuildUTC = installedBuildUTC
+        self.payloadBuildUTC = payloadBuildUTC
+        self.matchesCurrentPayload = matchesCurrentPayload
+    }
 }
 
 public enum DiagnosticsManager {
     public static let bootWatchdogNVRAMKey =
         "6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog"
+    public static let recoverActionNVRAMKey =
+        "6E727447-6172-4E65-9452-65636F766572:GarnetRecoverAction"
+    public static let recoverEspStatusNVRAMKey =
+        "6E727447-6172-4E65-9452-65636F766572:GarnetRecoverEspStatus"
+
+    public static let kernelLogs15mPredicate =
+        "process == \"kernel\" AND subsystem != \"com.apple.sandbox.reporting\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\")"
+
+    public static let bootHistory24hPredicate =
+        "(process == \"kernel\" AND subsystem != \"com.apple.sandbox.reporting\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"lilu\" OR eventMessage CONTAINS[c] \"displaypipe\")) OR process == \"amfid\" OR (process == \"WindowServer\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"metal\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"signature\"))"
 
     public static func collectStatus(env: HostEnvironment, appBundleURL: URL? = nil) -> RuntimeStatusReport {
         let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
         let tokens = Set(km.split(whereSeparator: { $0.isWhitespace }).map(String.init))
         let drvLoaded = tokens.contains("org.garnet.driver")
+        let hdauLoaded = tokens.contains("org.garnet.hdau")
         let accLoaded = tokens.contains("org.garnet.accel")
         let barCompatLoaded = tokens.contains("org.garnet.pcibarcompat")
+        let smcLoaded = tokens.contains("org.garnet.smc")
+
+        let hdauIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetHDAU", "-d", "2"]).stdout
+        var hdauState: String?
+        for rawLine in hdauIoreg.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.contains("\"Garnet,HDAUState\""), let s = stringValue(from: line) {
+                hdauState = s
+                break
+            }
+        }
 
         let drvIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"]).stdout
         var bar0MB: Int?
@@ -340,6 +702,8 @@ public enum DiagnosticsManager {
         var pwrSubVP: String?
         var pwrWatchdog: String?
         var pwrWatchdogFailCount: Int?
+        var s3OptIn: Bool?
+        var s3State: String?
         var s3Status: String?
         var runPmStatus: String?
         var patStatus: String?
@@ -383,6 +747,10 @@ public enum DiagnosticsManager {
                 pwrWatchdogFailCount = v
             } else if line.contains("\"Garnet,Watchdog\""), let s = stringValue(from: line) {
                 pwrWatchdog = s
+            } else if line.contains("\"Garnet,S3OptIn\""), let b = boolValue(from: line) {
+                s3OptIn = b
+            } else if line.contains("\"Garnet,S3State\""), let s = stringValue(from: line) {
+                s3State = s
             } else if line.contains("\"Garnet,S3Status\""), let s = stringValue(from: line) {
                 s3Status = s
             } else if line.contains("\"Garnet,RunPmStatus\""), let s = stringValue(from: line) {
@@ -422,10 +790,26 @@ public enum DiagnosticsManager {
         let manifestURL = FileManager.default.fileExists(atPath: primaryManifestURL.path) ? primaryManifestURL : legacyManifestURL
         var manifestPath: String?
         var instVer: String?
+        var instRepo: String?
+        var instBuildUTC: String?
+        var instAmfiAnchorBundled: Bool?
         if FileManager.default.fileExists(atPath: manifestURL.path),
            let kv = try? PayloadVerifier.parseKVFile(at: manifestURL) {
             manifestPath = manifestURL.path
             instVer = kv["GARNET_VERSION"]
+            if let repo = kv["REPOSITORY"]?.trimmingCharacters(in: .whitespacesAndNewlines), !repo.isEmpty {
+                instRepo = repo
+            }
+            if let buildUTC = kv["BUILD_UTC"]?.trimmingCharacters(in: .whitespacesAndNewlines), !buildUTC.isEmpty {
+                instBuildUTC = buildUTC
+            }
+            if let bundledRaw = kv["AMFIANCHOR_BUNDLED"]?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                if bundledRaw == "1" {
+                    instAmfiAnchorBundled = true
+                } else if bundledRaw == "0" {
+                    instAmfiAnchorBundled = false
+                }
+            }
         }
 
         let vulkanURL = env.url(forSystemPath: GarnetPaths.vulkanICDPath)
@@ -524,10 +908,18 @@ public enum DiagnosticsManager {
             bypassed: watchdogBypassed
         )
 
+        let accelIoregForFan = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "2"]).stdout
+        let parsedFan = GarnetFanControl.parseIoregFanSnapshot(driverIoreg: drvIoreg, accelIoreg: accelIoregForFan)
+        let fanStatus: GarnetFanSnapshot? = parsedFan.available ? parsedFan : nil
+
         return RuntimeStatusReport(
             driverLoaded: drvLoaded,
+            driverAttached: drvAttached,
+            hdauLoaded: hdauLoaded,
+            hdauState: hdauState,
             accelLoaded: accLoaded,
             pciBarCompatLoaded: barCompatLoaded,
+            smcLoaded: smcLoaded,
             bar0CurrentMB: bar0MB,
             displayPrimaryStatus: dispStatus,
             bootState: bootState,
@@ -535,6 +927,9 @@ public enum DiagnosticsManager {
             bootTimings: bootTimings,
             installedManifestPath: manifestPath,
             installedVersion: instVer,
+            installedRepository: instRepo,
+            installedBuildUTC: instBuildUTC,
+            installedAmfiAnchorBundled: instAmfiAnchorBundled,
             vulkanInstalled: vulkanInstalled,
             videoToolboxBridgeInstalled: videoToolboxBridgeInstalled,
             vaDriverInstalled: hardwareVideoStatus.vaDriverInstalled,
@@ -563,46 +958,222 @@ public enum DiagnosticsManager {
                 mode: dualDisplayMode,
                 reason: dualDisplayReason
             ),
+            s3OptIn: s3OptIn,
+            s3State: s3State,
             s3Status: s3Status,
             runPmStatus: runPmStatus,
             patStatus: patStatus,
             thermalStatus: thermalStatus,
+            fanStatus: fanStatus,
             bootWatchdog: watchdogStatus
         )
+    }
+
+    private static func resolveEmbeddedMediaExtension(
+        env: HostEnvironment,
+        appBundleURL: URL? = nil
+    ) -> (appURL: URL, appexURL: URL)? {
+        var candidateAppBundles: [URL] = []
+        if let explicitApp = appBundleURL {
+            candidateAppBundles.append(explicitApp)
+        } else if env.sysRoot.path == "/" {
+            let mainBundleURL = Bundle.main.bundleURL
+            if mainBundleURL.pathExtension == "app" {
+                candidateAppBundles.append(mainBundleURL)
+            } else if let arg0 = CommandLine.arguments.first, !arg0.isEmpty {
+                var cur = URL(fileURLWithPath: arg0)
+                    .standardizedFileURL
+                    .resolvingSymlinksInPath()
+                    .deletingLastPathComponent()
+                while cur.path != "/" && !cur.path.isEmpty {
+                    if cur.pathExtension == "app" {
+                        candidateAppBundles.append(cur)
+                        break
+                    }
+                    let parent = cur.deletingLastPathComponent()
+                    if parent.path == cur.path { break }
+                    cur = parent
+                }
+            }
+        }
+        let installedAppURL = env.url(forSystemPath: GarnetPaths.appInstallPath)
+        if !candidateAppBundles.contains(where: { $0.standardizedFileURL.path == installedAppURL.standardizedFileURL.path }) {
+            candidateAppBundles.append(installedAppURL)
+        }
+
+        for appURL in candidateAppBundles {
+            var appStat = stat()
+            guard lstat(appURL.path, &appStat) == 0,
+                  (appStat.st_mode & S_IFMT) == S_IFDIR else {
+                continue
+            }
+            let extURL = appURL.appendingPathComponent(GarnetPaths.mediaExtensionBundleRelPath)
+            var extStat = stat()
+            if lstat(extURL.path, &extStat) == 0 && (extStat.st_mode & S_IFMT) == S_IFDIR {
+                return (appURL, extURL)
+            }
+        }
+        return nil
+    }
+
+    private static func runUserSessionTool(
+        _ executable: String,
+        arguments: [String],
+        env: HostEnvironment,
+        allowDirectFallbackWhenRoot: Bool
+    ) -> CommandResult {
+        if env.sysRoot.path == "/" && env.effectiveUID == 0 {
+            if let guiUID = VulkanRoutingManager.activeConsoleUID(env: env) {
+                let res = env.runner.run(
+                    "/bin/launchctl",
+                    ["asuser", "\(guiUID)", "/usr/bin/sudo", "-n", "-u", "#\(guiUID)", "--", executable] + arguments
+                )
+                if res.exitCode == 0 || !allowDirectFallbackWhenRoot {
+                    return res
+                }
+            } else if !allowDirectFallbackWhenRoot {
+                return CommandResult(exitCode: 1, stdout: "", stderr: "no active GUI user session")
+            }
+        }
+        return env.runner.run(executable, arguments)
     }
 
     public static func collectMediaExtensionStatus(
         env: HostEnvironment,
         appBundleURL: URL? = nil
     ) -> MediaExtensionStatus {
-        var candidateAppBundles: [URL] = []
-        if let explicitApp = appBundleURL {
-            candidateAppBundles.append(explicitApp)
-        } else if env.sysRoot.path == "/" {
-            candidateAppBundles.append(Bundle.main.bundleURL)
+        let embedded = resolveEmbeddedMediaExtension(env: env, appBundleURL: appBundleURL)
+        let pkOut = runUserSessionTool(
+            "/usr/bin/pluginkit",
+            arguments: ["-m", "-p", GarnetPaths.mediaExtensionPointID, "-v"],
+            env: env,
+            allowDirectFallbackWhenRoot: true
+        ).stdout
+        var pkParsed = MediaExtensionStatus.parsePluginkitDetails(pkOut)
+        if !pkParsed.registered {
+            let pkByIdOut = runUserSessionTool(
+                "/usr/bin/pluginkit",
+                arguments: ["-m", "-v", "-i", GarnetPaths.mediaExtensionBundleID],
+                env: env,
+                allowDirectFallbackWhenRoot: true
+            ).stdout
+            pkParsed = MediaExtensionStatus.parsePluginkitDetails(pkByIdOut)
         }
-        candidateAppBundles.append(env.url(forSystemPath: GarnetPaths.appInstallPath))
-
-        var embeddedMediaExtPath: String?
-        for appURL in candidateAppBundles {
-            let extURL = appURL.appendingPathComponent(GarnetPaths.mediaExtensionBundleRelPath)
-            var extStat = stat()
-            if lstat(extURL.path, &extStat) == 0 && (extStat.st_mode & S_IFMT) == S_IFDIR {
-                embeddedMediaExtPath = extURL.path
-                break
-            }
-        }
-        let pkOut = env.runner.run("/usr/bin/pluginkit", ["-m", "-p", GarnetPaths.mediaExtensionPointID, "-v"]).stdout
-        let pkParsed = MediaExtensionStatus.parsePluginkitOutput(pkOut)
         let electionEnabled = pkParsed.registered ? readLaunchServicesMediaExtensionElection(env: env) : nil
         let mediaExtEnabled = pkParsed.registered
             ? MediaExtensionStatus.resolveEnabled(pluginkitEnabled: pkParsed.enabled, electionEnabled: electionEnabled)
             : false
+        let mediaExtDisabled = pkParsed.registered && !mediaExtEnabled
+            && (electionEnabled == false || pkParsed.explicitlyDisabled)
         return MediaExtensionStatus(
-            embedded: embeddedMediaExtPath != nil,
+            embedded: embedded != nil,
             registered: pkParsed.registered,
             enabled: mediaExtEnabled,
-            bundlePath: embeddedMediaExtPath
+            explicitlyDisabled: mediaExtDisabled,
+            bundlePath: embedded?.appexURL.path
+        )
+    }
+
+    /// Registers an embedded GarnetVideoDecoder.appex with LaunchServices and PlugInKit
+    /// (and optionally attempts best-effort activation via pluginkit -e use), then re-queries status.
+    /// Non-fatal under macOS 26 SIP where System Settings GUI approval is required.
+    public static func registerMediaExtension(
+        env: HostEnvironment,
+        appBundleURL: URL? = nil,
+        forceRegister: Bool = false,
+        attemptEnable: Bool = false,
+        overrideExplicitDisable: Bool = false
+    ) -> MediaExtensionRegistrationResult {
+        let before = collectMediaExtensionStatus(env: env, appBundleURL: appBundleURL)
+        guard let embedded = resolveEmbeddedMediaExtension(env: env, appBundleURL: appBundleURL) else {
+            return MediaExtensionRegistrationResult(
+                attempted: false,
+                lsregisterSucceeded: false,
+                pluginkitAddSucceeded: false,
+                pluginkitUseAttempted: false,
+                pluginkitUseSucceeded: false,
+                appBundlePath: nil,
+                status: before,
+                message: "GarnetVideoDecoder.appex is not embedded in Garnet.app."
+            )
+        }
+
+        if before.enabled && !forceRegister {
+            return MediaExtensionRegistrationResult(
+                attempted: false,
+                lsregisterSucceeded: false,
+                pluginkitAddSucceeded: false,
+                pluginkitUseAttempted: false,
+                pluginkitUseSucceeded: false,
+                appBundlePath: embedded.appURL.path,
+                status: before,
+                message: "Garnet Video Decoder is registered and enabled for system-wide AV1/VP9 hardware decode."
+            )
+        }
+
+        if before.registered && !forceRegister {
+            return MediaExtensionRegistrationResult(
+                attempted: false,
+                lsregisterSucceeded: false,
+                pluginkitAddSucceeded: false,
+                pluginkitUseAttempted: false,
+                pluginkitUseSucceeded: false,
+                appBundlePath: embedded.appURL.path,
+                status: before,
+                message: before.actionGuidance ?? before.summary
+            )
+        }
+
+        let lsRes = runUserSessionTool(
+            GarnetPaths.lsregisterPath,
+            arguments: ["-f", embedded.appURL.path],
+            env: env,
+            allowDirectFallbackWhenRoot: false
+        )
+        let pkAddRes = runUserSessionTool(
+            "/usr/bin/pluginkit",
+            arguments: ["-a", embedded.appexURL.path],
+            env: env,
+            allowDirectFallbackWhenRoot: false
+        )
+
+        var pkUseAttempted = false
+        var pkUseSucceeded = false
+        if attemptEnable && !before.enabled && (!before.explicitlyDisabled || overrideExplicitDisable) {
+            pkUseAttempted = true
+            let pkUseRes = runUserSessionTool(
+                "/usr/bin/pluginkit",
+                arguments: ["-e", "use", "-i", GarnetPaths.mediaExtensionBundleID],
+                env: env,
+                allowDirectFallbackWhenRoot: false
+            )
+            pkUseSucceeded = (pkUseRes.exitCode == 0)
+        }
+
+        let after = collectMediaExtensionStatus(env: env, appBundleURL: appBundleURL)
+        let message: String
+        switch after.state {
+        case .enabled:
+            message = "Garnet Video Decoder is registered and enabled for system-wide AV1/VP9 hardware decode."
+        case .disabled:
+            message = "Garnet Video Decoder is registered, but disabled in macOS settings. Open \(GarnetPaths.mediaExtensionSettingsPath) and toggle Garnet Video Decoder on."
+        case .registeredNotEnabled:
+            message = "Registered Garnet Video Decoder with macOS. macOS requires a one-time toggle under SIP: open \(GarnetPaths.mediaExtensionSettingsPath) and enable Garnet Video Decoder."
+        case .embeddedNotRegistered:
+            message = "Attempted to register \(embedded.appURL.path) with LaunchServices, but macOS has not listed Garnet Video Decoder yet. Move Garnet.app into /Applications, open it once, then check \(GarnetPaths.mediaExtensionSettingsPath)."
+        case .notEmbedded:
+            message = "GarnetVideoDecoder.appex is not embedded in Garnet.app."
+        }
+
+        return MediaExtensionRegistrationResult(
+            attempted: true,
+            lsregisterSucceeded: lsRes.exitCode == 0,
+            pluginkitAddSucceeded: pkAddRes.exitCode == 0,
+            pluginkitUseAttempted: pkUseAttempted,
+            pluginkitUseSucceeded: pkUseSucceeded,
+            appBundlePath: embedded.appURL.path,
+            status: after,
+            message: message
         )
     }
 
@@ -759,6 +1330,12 @@ public enum DiagnosticsManager {
             let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
             text = regex.stringByReplacingMatches(in: text, range: fullRange, withTemplate: "/Users/<USER>")
         }
+        // Also redact JSON-escaped \/Users\/<name> segments (e.g., .ips diagnostic headers).
+        if let escapedRegex = try? NSRegularExpression(pattern: #"\\/Users\\/(?!Shared(?:\\/|$|\s|"|')|<USER>(?:\\/|$|\s|"|'))[^/\\\s"'<>]+"#) {
+            let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+            let replacement = NSRegularExpression.escapedTemplate(for: #"\/Users\/<USER>"#)
+            text = escapedRegex.stringByReplacingMatches(in: text, range: fullRange, withTemplate: replacement)
+        }
         // Mask Mac serial / MLB / hardware UUID lines if present
         let outLines = text.components(separatedBy: .newlines).map { line -> String in
             let lower = line.trimmingCharacters(in: .whitespaces).lowercased()
@@ -795,6 +1372,145 @@ public enum DiagnosticsManager {
         }
         let text = String(decoding: data, as: UTF8.self)
         return truncated ? "[truncated to last \(maxBytes) bytes]\n\(text)" : text
+    }
+
+    private static func readRegularFileHead(at url: URL, maxBytes: Int) -> String? {
+        guard maxBytes > 0 else { return "" }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        var data = Data()
+        var buf = [UInt8](repeating: 0, count: min(maxBytes, 4096))
+        while data.count < maxBytes {
+            let remaining = min(buf.count, maxBytes - data.count)
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return read(fd, base, remaining)
+            }
+            if n > 0 {
+                data.append(contentsOf: buf[0..<n])
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+        let text = String(decoding: data, as: UTF8.self)
+        return st.st_size > Int64(maxBytes) ? "\(text)\n[truncated to first \(maxBytes) bytes]" : text
+    }
+
+    private static func isRelevantDiagnosticReportName(_ name: String) -> Bool {
+        guard !name.isEmpty && !name.hasPrefix(".") else { return false }
+        return name.hasPrefix("WindowServer")
+            || name.hasPrefix("panic-")
+            || name.hasPrefix("Garnet")
+            || name.hasPrefix("garnet")
+    }
+
+    private static func sanitizeDiagnosticHeader(_ raw: String) -> String {
+        var text = sanitizeText(raw)
+        if let keyRegex = try? NSRegularExpression(pattern: ##"("(?:crashReporterKey|deviceId)"\s*:\s*")[^"]*""##) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = keyRegex.stringByReplacingMatches(in: text, range: range, withTemplate: ##"$1[REDACTED]""##)
+        }
+        if let anonRegex = try? NSRegularExpression(pattern: #"(?i)(Anonymous\s+UUID\s*:\s*)\S+"#) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = anonRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1[REDACTED]")
+        }
+        return text
+    }
+
+    public static func collectDiagnosticReportsSummary(
+        env: HostEnvironment,
+        maxListed: Int = 20,
+        maxHeaders: Int = 10,
+        maxHeaderLines: Int = 20,
+        maxHeaderBytes: Int = 2048
+    ) -> String {
+        let reportsDir = env.url(forSystemPath: "/Library/Logs/DiagnosticReports")
+        var dirStat = stat()
+        guard lstat(reportsDir.path, &dirStat) == 0,
+              (dirStat.st_mode & S_IFMT) == S_IFDIR,
+              let names = try? FileManager.default.contentsOfDirectory(atPath: reportsDir.path) else {
+            return "=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ===\n(directory absent or unreadable)\n"
+        }
+
+        struct ReportEntry {
+            let name: String
+            let url: URL
+            let size: Int64
+            let mtimeSec: Int64
+            let mtimeNsec: Int64
+        }
+
+        var entries: [ReportEntry] = []
+        for name in names where isRelevantDiagnosticReportName(name) {
+            let fileURL = reportsDir.appendingPathComponent(name)
+            var st = stat()
+            guard lstat(fileURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                continue
+            }
+            #if canImport(Darwin)
+            let mtimeSec = Int64(st.st_mtimespec.tv_sec)
+            let mtimeNsec = Int64(st.st_mtimespec.tv_nsec)
+            #else
+            let mtimeSec = Int64(st.st_mtim.tv_sec)
+            let mtimeNsec = Int64(st.st_mtim.tv_nsec)
+            #endif
+            entries.append(ReportEntry(
+                name: name,
+                url: fileURL,
+                size: Int64(st.st_size),
+                mtimeSec: mtimeSec,
+                mtimeNsec: mtimeNsec
+            ))
+        }
+
+        entries.sort { a, b in
+            if a.mtimeSec != b.mtimeSec { return a.mtimeSec > b.mtimeSec }
+            if a.mtimeNsec != b.mtimeNsec { return a.mtimeNsec > b.mtimeNsec }
+            return a.name < b.name
+        }
+
+        var lines: [String] = [
+            "=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ==="
+        ]
+        if entries.isEmpty {
+            lines.append("(none found)")
+            return lines.joined(separator: "\n") + "\n"
+        }
+
+        let utcFmt = ISO8601DateFormatter()
+        let listed = entries.prefix(max(0, maxListed))
+        lines.append("matched=\(entries.count) listed=\(listed.count)")
+        for entry in listed {
+            let ts = utcFmt.string(from: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)))
+            lines.append("\(ts)  size=\(entry.size)  \(entry.name)")
+        }
+
+        let headerCount = max(0, maxHeaders)
+        let lineLimit = max(1, maxHeaderLines)
+        for entry in entries.prefix(headerCount) {
+            let ts = utcFmt.string(from: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)))
+            lines.append("")
+            lines.append("--- \(entry.name) (\(ts), size=\(entry.size)) ---")
+            if let headRaw = readRegularFileHead(at: entry.url, maxBytes: maxHeaderBytes) {
+                let headLines = headRaw.components(separatedBy: .newlines).prefix(lineLimit)
+                let cleaned = sanitizeDiagnosticHeader(headLines.joined(separator: "\n"))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                lines.append(cleaned.isEmpty ? "(empty)" : cleaned)
+            } else {
+                lines.append("(unreadable)")
+            }
+        }
+
+        return sanitizeText(lines.joined(separator: "\n") + "\n")
     }
 
     private static func truncateUTF8Tail(_ text: String, maxBytes: Int) -> String {
@@ -841,6 +1557,76 @@ public enum DiagnosticsManager {
         return "\(absPath): \(ftype) mode=\(modeHex) size=\(st.st_size)"
     }
 
+    public static func inspectInstalledGPUBundleState(
+        env: HostEnvironment,
+        payloadURL: URL? = nil
+    ) -> InstalledGPUBundleState {
+        let fm = FileManager.default
+        let metalURL = env.url(forSystemPath: "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle")
+        let vaURL = env.url(forSystemPath: GarnetPaths.vaDriverBundlePath)
+        let metalPresent = fm.fileExists(atPath: metalURL.path)
+        let vaPresent = fm.fileExists(atPath: vaURL.path)
+
+        let primaryManifestURL = env.url(forSystemPath: GarnetPaths.manifestPath)
+        let legacyManifestURL = env.url(forSystemPath: GarnetPaths.legacyManifestPath)
+        let installedManifestURL = fm.fileExists(atPath: primaryManifestURL.path) ? primaryManifestURL : legacyManifestURL
+        let installedKV = fm.fileExists(atPath: installedManifestURL.path)
+            ? ((try? PayloadVerifier.parseKVFile(at: installedManifestURL)) ?? [:])
+            : [:]
+        let installedVersion = installedKV["GARNET_VERSION"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let installedBuildUTC = installedKV["BUILD_UTC"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let payloadKV: [String: String]
+        if let payloadURL {
+            let pManifest = payloadURL.appendingPathComponent("MANIFEST.txt")
+            payloadKV = fm.fileExists(atPath: pManifest.path)
+                ? ((try? PayloadVerifier.parseKVFile(at: pManifest)) ?? [:])
+                : [:]
+        } else {
+            payloadKV = [:]
+        }
+        let payloadVersion = payloadKV["GARNET_VERSION"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payloadBuildUTC = payloadKV["BUILD_UTC"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let versionMatches: Bool
+        if let pVer = payloadVersion, !pVer.isEmpty {
+            if installedVersion != pVer {
+                versionMatches = false
+            } else if let pUTC = payloadBuildUTC, !pUTC.isEmpty,
+                      let iUTC = installedBuildUTC, !iUTC.isEmpty {
+                versionMatches = (iUTC == pUTC)
+            } else {
+                versionMatches = true
+            }
+        } else {
+            versionMatches = metalPresent
+        }
+
+        return InstalledGPUBundleState(
+            metalBundlePresent: metalPresent,
+            vaDriverPresent: vaPresent,
+            installedVersion: installedVersion?.isEmpty == true ? nil : installedVersion,
+            payloadVersion: payloadVersion?.isEmpty == true ? nil : payloadVersion,
+            installedBuildUTC: installedBuildUTC?.isEmpty == true ? nil : installedBuildUTC,
+            payloadBuildUTC: payloadBuildUTC?.isEmpty == true ? nil : payloadBuildUTC,
+            matchesCurrentPayload: metalPresent && versionMatches
+        )
+    }
+
+    public static func inferredInstallMode(
+        env: HostEnvironment,
+        status: RuntimeStatusReport? = nil
+    ) -> OpenCoreInstallMode {
+        let sipReady = status?.sipReadyForAuxKC ?? env.readSIPStatus().readyForAuxKC
+        let drvLoaded = status?.driverLoaded ?? false
+        let leGarnetPath = env.url(forSystemPath: "\(GarnetPaths.extensionsDir)/Garnet.kext").path
+        let hasLEGarnet = FileManager.default.fileExists(atPath: leGarnetPath)
+        if !sipReady && (drvLoaded || !hasLEGarnet) {
+            return .bootkc
+        }
+        return .auxkc
+    }
+
     public static func exportSanitizedDiagnostics(
         toArchive archiveURL: URL,
         env: HostEnvironment,
@@ -871,9 +1657,10 @@ public enum DiagnosticsManager {
         summaryLines.append("artifact.status.json=written")
 
         if let pURL = payloadURL {
-            let preflight = PreflightChecker.run(env: env, payloadURL: pURL)
+            let inferredMode = inferredInstallMode(env: env, status: status)
+            let preflight = PreflightChecker.run(env: env, payloadURL: pURL, installMode: inferredMode)
             try enc.encode(preflight).write(to: stageDir.appendingPathComponent("preflight.json"))
-            summaryLines.append("artifact.preflight.json=written")
+            summaryLines.append("artifact.preflight.json=written(mode=\(inferredMode.rawValue))")
         } else {
             summaryLines.append("artifact.preflight.json=skipped(no_payload)")
         }
@@ -884,25 +1671,40 @@ public enum DiagnosticsManager {
         let pciRaw = env.runner.run("/usr/sbin/ioreg", ["-rc", "IOPCIDevice", "-d", "1", "-l"]).stdout
         writeText("ioreg-pci.txt", pciRaw)
 
+        let accelIoregRes = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "3", "-l"])
         let accelDispParts = [
-            ("ioreg -rc GarnetAccelerator -d 3", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "3"])),
+            ("ioreg -rc GarnetAccelerator -d 3 -l", accelIoregRes),
             ("ioreg -rc AMDGarnetPrimaryFramebuffer -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "AMDGarnetPrimaryFramebuffer", "-d", "2"])),
             ("ioreg -rc GarnetDisplayNub -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDisplayNub", "-d", "2"])),
             ("ioreg -rc GarnetFramebuffer -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetFramebuffer", "-d", "2"])),
+            ("ioreg -rc GarnetHDAU -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetHDAU", "-d", "2"])),
+            ("ioreg -rc GarnetBootFramebufferHold -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetBootFramebufferHold", "-d", "2"])),
             ("ioreg -rc GarnetPCIBarCompat -d 1", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetPCIBarCompat", "-d", "1"]))
         ].map { formatCommandDump(title: $0.0, result: $0.1) }
         writeText("ioreg-accel-display.txt", accelDispParts.joined(separator: "\n"))
 
+        let nativeClientIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "IOAccelGarnetNativeClient", "-d", "1"]).stdout
+        let driverUserClientIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetUserClient", "-d", "1"]).stdout
+        let gpuClients = parseGPUUserClients(fromIoregOutputs: [
+            accelIoregRes.stdout,
+            nativeClientIoreg,
+            driverUserClientIoreg,
+            ioregRaw
+        ])
+
         let amfiRaw = env.runner.run("/usr/sbin/ioreg", ["-r", "-c", "AMFIAnchor", "-l"]).stdout
         try sanitizeText(amfiRaw).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("ioreg-amfianchor.txt"))
 
+        let logTailLimit = 256 * 1024
         for (srcAbs, dstName) in [
             (GarnetPaths.recoveryLogPath, "recovery.log"),
             (GarnetPaths.recoveryCompletePath, "recovery-complete.txt")
         ] {
             let u = env.url(forSystemPath: srcAbs)
-            if let text = try? String(contentsOf: u, encoding: .utf8) {
-                try sanitizeText(text).data(using: .utf8)?.write(to: stageDir.appendingPathComponent(dstName))
+            if let text = readRegularFileTail(at: u, maxBytes: logTailLimit) {
+                writeText(dstName, text)
+            } else {
+                summaryLines.append("artifact.\(dstName)=absent_or_nonregular(\(srcAbs))")
             }
         }
 
@@ -919,6 +1721,14 @@ public enum DiagnosticsManager {
         ].map { formatCommandDump(title: $0.0, result: $0.1) }
         writeText("system-info.txt", sysInfoParts.joined(separator: "\n"))
 
+        if env.effectiveUID == 0 {
+            let dmesgRes = env.runner.run("/sbin/dmesg", [])
+            let dmesgBody = truncateUTF8Tail(formatCommandDump(title: "dmesg", result: dmesgRes), maxBytes: 512 * 1024)
+            writeText("dmesg.txt", dmesgBody)
+        } else {
+            summaryLines.append("artifact.dmesg.txt=skipped(uid=\(env.effectiveUID))")
+        }
+
         let activationPaths = [
             GarnetPaths.profilePath,
             GarnetPaths.legacyProfilePath,
@@ -930,6 +1740,9 @@ public enum DiagnosticsManager {
             GarnetPaths.videoToolboxBridgePath,
             "\(GarnetPaths.appInstallPath)/\(GarnetPaths.mediaExtensionBundleRelPath)",
             "\(GarnetPaths.launchDaemonsDir)/com.garnet.native-translate.plist",
+            GarnetPaths.recoveryDaemonPath,
+            GarnetPaths.firmwareDir,
+            GarnetPaths.firmwareManifestPath,
             GarnetPaths.nativeSupportDir,
             GarnetPaths.legacyNativeSupportDir,
             GarnetPaths.auxKCPath
@@ -937,12 +1750,13 @@ public enum DiagnosticsManager {
         writeText("activation-state.txt", activationPaths.map { describeSystemPath($0, env: env) }.joined(separator: "\n") + "\n")
 
         let logFiles: [(name: String, path: String)] = [
+            ("recovery.stdout", "\(GarnetPaths.logsDir)/recovery.stdout"),
+            ("recovery.stderr", "\(GarnetPaths.logsDir)/recovery.stderr"),
             ("translate.stdout", "\(GarnetPaths.translateLogsDir)/translate.stdout"),
             ("translate.stderr", "\(GarnetPaths.translateLogsDir)/translate.stderr"),
             ("legacy-translate.stdout", "\(GarnetPaths.legacyTranslateLogsDir)/translate.stdout"),
             ("legacy-translate.stderr", "\(GarnetPaths.legacyTranslateLogsDir)/translate.stderr")
         ]
-        let logTailLimit = 256 * 1024
         for lf in logFiles {
             let u = env.url(forSystemPath: lf.path)
             if let text = readRegularFileTail(at: u, maxBytes: logTailLimit) {
@@ -952,35 +1766,31 @@ public enum DiagnosticsManager {
             }
         }
 
+        let nvramParts = [
+            bootWatchdogNVRAMKey,
+            recoverActionNVRAMKey,
+            recoverEspStatusNVRAMKey
+        ].map { key in
+            formatCommandDump(
+                title: "nvram \(key)",
+                result: env.runner.run("/usr/sbin/nvram", [key])
+            )
+        }
+        writeText("garnet-nvram.txt", nvramParts.joined(separator: "\n"))
+
+        writeText("diagnostic-reports.txt", collectDiagnosticReportsSummary(env: env))
+
         let launchXlate = env.runner.run("/bin/launchctl", ["print", "system/com.garnet.native-translate"])
         writeText("launchctl-com.garnet.native-translate.txt", formatCommandDump(title: "launchctl print system/com.garnet.native-translate", result: launchXlate))
 
         let displaysRes = env.runner.run("/usr/sbin/system_profiler", ["SPDisplaysDataType", "-timeout", "15"])
         writeText("displays.txt", formatCommandDump(title: "system_profiler SPDisplaysDataType -timeout 15", result: displaysRes))
 
-        let psRes = env.runner.run("/bin/ps", ["-axo", "pid,ppid,uid,stat,etime,comm"])
-        let psLines = psRes.stdout.components(separatedBy: .newlines)
-        var filteredPS: [String] = []
-        for (idx, line) in psLines.enumerated() where !line.isEmpty {
-            if idx == 0 {
-                filteredPS.append(line)
-                continue
-            }
-            let lower = line.lowercased()
-            if lower.contains("windowserver")
-                || lower.contains("native-translate")
-                || lower.contains("garnet")
-                || lower.contains("loginwindow") {
-                filteredPS.append(line)
-            }
-        }
-        var psOut = "=== ps filtered (exit=\(psRes.exitCode)) ===\n" + filteredPS.joined(separator: "\n") + "\n"
-        if !psRes.stderr.isEmpty {
-            psOut += "--- stderr ---\n\(psRes.stderr)"
-        }
+        let psRes = env.runner.run("/bin/ps", ["-axww", "-o", "pid,ppid,pcpu,pmem,etime,comm"])
+        let psOut = formatProcessesReport(psResult: psRes, gpuClients: gpuClients)
         writeText("processes.txt", psOut)
 
-        let logShow = env.runner.run("/usr/bin/log", ["show", "--last", "15m", "--predicate", "eventMessage CONTAINS 'garnet' OR eventMessage CONTAINS 'Garnet' OR eventMessage CONTAINS 'RDNA4'"]).stdout
+        let logShow = env.runner.run("/usr/bin/log", ["show", "--last", "15m", "--predicate", kernelLogs15mPredicate]).stdout
         writeText("kernel-logs-15m.txt", logShow)
 
         let unifiedRes = env.runner.run("/usr/bin/log", [
@@ -989,6 +1799,13 @@ public enum DiagnosticsManager {
         ])
         let unifiedBody = truncateUTF8Tail(formatCommandDump(title: "log show --last 30m", result: unifiedRes), maxBytes: 2 * 1024 * 1024)
         writeText("unified-logs-30m.txt", unifiedBody)
+
+        let bootHistoryRes = env.runner.run("/usr/bin/log", [
+            "show", "--last", "24h", "--style", "compact", "--info", "--predicate",
+            bootHistory24hPredicate
+        ])
+        let bootHistoryBody = truncateUTF8Tail(formatCommandDump(title: "log show --last 24h", result: bootHistoryRes), maxBytes: 1024 * 1024)
+        writeText("boot-history-24h.txt", bootHistoryBody)
 
         let primaryTest = env.url(forSystemPath: GarnetPaths.garnetTestPath)
         let legacyTest = env.url(forSystemPath: GarnetPaths.legacyGarnetTestPath)
@@ -1041,6 +1858,279 @@ public enum DiagnosticsManager {
         return archiveURL
     }
 
+    public static func processBasename(from comm: String) -> String {
+        let trimmed = comm.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "<unknown>" }
+        if let last = trimmed.split(separator: "/").last, !last.isEmpty {
+            return String(last)
+        }
+        return trimmed
+    }
+
+    public static func parseGPUUserClients(fromIoregOutputs outputs: [String]) -> [Int: GPUUserClientInfo] {
+        var seenObjectKeys = Set<String>()
+        var creatorByPid: [Int: String] = [:]
+        var classesByPid: [Int: [String: Int]] = [:]
+
+        for output in outputs {
+            var currentClass = "IOUserClient"
+            var currentObjectID: String?
+            for rawLine in output.components(separatedBy: .newlines) {
+                if rawLine.contains("+-o "), let classRange = rawLine.range(of: "<class ") {
+                    let afterClass = rawLine[classRange.upperBound...]
+                    let classEnd = afterClass.firstIndex(where: { $0 == "," || $0 == ">" }) ?? afterClass.endIndex
+                    let parsedClass = String(afterClass[..<classEnd]).trimmingCharacters(in: .whitespaces)
+                    currentClass = parsedClass.isEmpty ? "IOUserClient" : parsedClass
+                    if let idRange = afterClass.range(of: ", id ") {
+                        let afterID = afterClass[idRange.upperBound...]
+                        let idEnd = afterID.firstIndex(where: { $0 == "," || $0 == ">" }) ?? afterID.endIndex
+                        let parsedID = String(afterID[..<idEnd]).trimmingCharacters(in: .whitespaces)
+                        currentObjectID = parsedID.isEmpty ? nil : parsedID
+                    } else {
+                        currentObjectID = nil
+                    }
+                    continue
+                }
+
+                guard rawLine.contains("\"IOUserClientCreator\""),
+                      let rawCreator = stringValue(from: rawLine) else {
+                    continue
+                }
+                let trimmed = rawCreator.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.lowercased().hasPrefix("pid ") else { continue }
+                let afterPid = trimmed.dropFirst(4).drop(while: { $0.isWhitespace })
+                let digits = afterPid.prefix(while: { $0.isASCII && $0.isNumber })
+                guard let pid = Int(digits), pid > 0 else { continue }
+
+                var creatorName = ""
+                if let comma = afterPid.firstIndex(of: ",") {
+                    let rawName = String(afterPid[afterPid.index(after: comma)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    creatorName = rawName.contains("/") ? processBasename(from: rawName) : rawName
+                }
+
+                if let objID = currentObjectID {
+                    let key = "\(objID)|\(pid)|\(currentClass)"
+                    if !seenObjectKeys.insert(key).inserted {
+                        continue
+                    }
+                }
+
+                if creatorByPid[pid]?.isEmpty ?? true, !creatorName.isEmpty {
+                    creatorByPid[pid] = creatorName
+                } else if creatorByPid[pid] == nil {
+                    creatorByPid[pid] = ""
+                }
+                classesByPid[pid, default: [:]][currentClass, default: 0] += 1
+            }
+        }
+
+        var result: [Int: GPUUserClientInfo] = [:]
+        for (pid, counts) in classesByPid {
+            result[pid] = GPUUserClientInfo(
+                pid: pid,
+                creatorName: creatorByPid[pid] ?? "",
+                clientClassCounts: counts
+            )
+        }
+        return result
+    }
+
+    public static func parsePSOutput(_ stdout: String) -> [ProcessSnapshotEntry] {
+        var entries: [ProcessSnapshotEntry] = []
+        for rawLine in stdout.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            guard let (fields, comm) = splitLeadingFields(trimmed, count: 5) else { continue }
+            guard let pid = Int(fields[0]), pid > 0,
+                  let ppid = Int(fields[1]), ppid >= 0 else {
+                continue
+            }
+            let cpuStr = fields[2].replacingOccurrences(of: ",", with: ".")
+            let memStr = fields[3].replacingOccurrences(of: ",", with: ".")
+            guard let cpu = Double(cpuStr), cpu.isFinite,
+                  let mem = Double(memStr), mem.isFinite else {
+                continue
+            }
+            entries.append(ProcessSnapshotEntry(
+                pid: pid,
+                ppid: ppid,
+                cpuPercent: cpu,
+                memPercent: mem,
+                etime: fields[4],
+                rawComm: comm
+            ))
+        }
+        return entries
+    }
+
+    public static func formatProcessesReport(
+        psResult: CommandResult,
+        gpuClients: [Int: GPUUserClientInfo],
+        maxTopCpu: Int = 25,
+        maxGuiProcesses: Int = 50
+    ) -> String {
+        let entries = parsePSOutput(psResult.stdout)
+        var byPid: [Int: ProcessSnapshotEntry] = [:]
+        for entry in entries where byPid[entry.pid] == nil {
+            byPid[entry.pid] = entry
+        }
+
+        var lines: [String] = []
+        lines.append("=== active GPU user clients from ioreg ===")
+        if gpuClients.isEmpty {
+            lines.append("(none detected)")
+        } else {
+            lines.append(
+                "\(padLeft("PID", to: 7))  \(padLeft("CLIENTS", to: 7))  \(padLeft("%CPU", to: 6))  \(padLeft("%MEM", to: 5))  \(padLeft("ETIME", to: 11))  \(padRight("COMM", to: 26))  CLASSES"
+            )
+            let sortedClients = gpuClients.values.sorted { a, b in
+                if a.totalClients != b.totalClients { return a.totalClients > b.totalClients }
+                return a.pid < b.pid
+            }
+            for client in sortedClients {
+                let psEntry = byPid[client.pid]
+                let commLabel: String
+                if let psEntry {
+                    commLabel = psEntry.basename
+                } else if !client.creatorName.isEmpty {
+                    commLabel = "\(client.creatorName) (exited)"
+                } else {
+                    commLabel = "<exited>"
+                }
+                let cpuLabel = psEntry.map { formatOneDecimal($0.cpuPercent) } ?? "-"
+                let memLabel = psEntry.map { formatOneDecimal($0.memPercent) } ?? "-"
+                let etimeLabel = psEntry?.etime ?? "-"
+                let classSummary = client.clientClassCounts.keys.sorted().map { cls in
+                    "\(cls)(\(client.clientClassCounts[cls] ?? 0))"
+                }.joined(separator: ", ")
+                lines.append(
+                    "\(padLeft(String(client.pid), to: 7))  \(padLeft(String(client.totalClients), to: 7))  \(padLeft(cpuLabel, to: 6))  \(padLeft(memLabel, to: 5))  \(padLeft(etimeLabel, to: 11))  \(padRight(commLabel, to: 26))  \(classSummary)"
+                )
+            }
+        }
+
+        func isCore(_ entry: ProcessSnapshotEntry) -> Bool {
+            let baseLower = entry.basename.lowercased()
+            let rawLower = entry.rawComm.lowercased()
+            return baseLower.contains("windowserver")
+                || baseLower.contains("native-translate")
+                || baseLower.contains("garnet")
+                || baseLower.contains("loginwindow")
+                || rawLower.contains("native-translate")
+                || rawLower.contains("garnet")
+        }
+
+        func isGui(_ entry: ProcessSnapshotEntry) -> Bool {
+            entry.rawComm.contains(".app/Contents/MacOS/")
+                || entry.rawComm.contains(".appex/Contents/MacOS/")
+        }
+
+        let topCpuPids = Set(
+            entries
+                .filter { $0.cpuPercent > 0.0 }
+                .sorted { a, b in
+                    if abs(a.cpuPercent - b.cpuPercent) > 0.001 { return a.cpuPercent > b.cpuPercent }
+                    if abs(a.memPercent - b.memPercent) > 0.001 { return a.memPercent > b.memPercent }
+                    return a.pid < b.pid
+                }
+                .prefix(max(0, maxTopCpu))
+                .map(\.pid)
+        )
+
+        let selectedGuiPids = Set(
+            entries
+                .filter { isGui($0) }
+                .sorted { a, b in
+                    let aGpu = gpuClients[a.pid] != nil ? 0 : 1
+                    let bGpu = gpuClients[b.pid] != nil ? 0 : 1
+                    if aGpu != bGpu { return aGpu < bGpu }
+                    if abs(a.cpuPercent - b.cpuPercent) > 0.001 { return a.cpuPercent > b.cpuPercent }
+                    if abs(a.memPercent - b.memPercent) > 0.001 { return a.memPercent > b.memPercent }
+                    return a.pid < b.pid
+                }
+                .prefix(max(0, maxGuiProcesses))
+                .map(\.pid)
+        )
+
+        var seenPids = Set<Int>()
+        let selectedEntries = entries.filter { entry in
+            guard seenPids.insert(entry.pid).inserted else { return false }
+            return isCore(entry)
+                || gpuClients[entry.pid] != nil
+                || topCpuPids.contains(entry.pid)
+                || selectedGuiPids.contains(entry.pid)
+        }.sorted { a, b in
+            if abs(a.cpuPercent - b.cpuPercent) > 0.001 { return a.cpuPercent > b.cpuPercent }
+            let aPri = (gpuClients[a.pid] != nil || isCore(a)) ? 0 : 1
+            let bPri = (gpuClients[b.pid] != nil || isCore(b)) ? 0 : 1
+            if aPri != bPri { return aPri < bPri }
+            if abs(a.memPercent - b.memPercent) > 0.001 { return a.memPercent > b.memPercent }
+            return a.pid < b.pid
+        }
+
+        lines.append("")
+        lines.append("=== processes (core + GPU clients + top CPU + active GUI; exit=\(psResult.exitCode)) ===")
+        if selectedEntries.isEmpty {
+            lines.append("(no matching processes)")
+        } else {
+            lines.append(
+                "\(padLeft("PID", to: 7))  \(padLeft("PPID", to: 7))  \(padLeft("%CPU", to: 6))  \(padLeft("%MEM", to: 5))  \(padLeft("ETIME", to: 11))  \(padRight("ROLES", to: 24))  COMM"
+            )
+            for entry in selectedEntries {
+                var roles: [String] = []
+                if isCore(entry) { roles.append("core") }
+                if gpuClients[entry.pid] != nil { roles.append("gpu-client") }
+                if topCpuPids.contains(entry.pid) { roles.append("top-cpu") }
+                if isGui(entry) { roles.append("gui") }
+                lines.append(
+                    "\(padLeft(String(entry.pid), to: 7))  \(padLeft(String(entry.ppid), to: 7))  \(padLeft(formatOneDecimal(entry.cpuPercent), to: 6))  \(padLeft(formatOneDecimal(entry.memPercent), to: 5))  \(padLeft(entry.etime, to: 11))  \(padRight(roles.joined(separator: ","), to: 24))  \(entry.basename)"
+                )
+            }
+        }
+
+        var out = lines.joined(separator: "\n") + "\n"
+        if !psResult.stderr.isEmpty {
+            out += "--- stderr ---\n\(psResult.stderr)"
+        }
+        return out
+    }
+
+    private static func splitLeadingFields(_ line: String, count: Int) -> (fields: [String], remainder: String)? {
+        var fields: [String] = []
+        fields.reserveCapacity(count)
+        var idx = line.startIndex
+        let end = line.endIndex
+        for _ in 0..<count {
+            while idx < end && line[idx].isWhitespace {
+                idx = line.index(after: idx)
+            }
+            guard idx < end else { return nil }
+            let start = idx
+            while idx < end && !line[idx].isWhitespace {
+                idx = line.index(after: idx)
+            }
+            fields.append(String(line[start..<idx]))
+        }
+        while idx < end && line[idx].isWhitespace {
+            idx = line.index(after: idx)
+        }
+        let remainder = String(line[idx..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remainder.isEmpty else { return nil }
+        return (fields, remainder)
+    }
+
+    private static func formatOneDecimal(_ value: Double) -> String {
+        String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
+
+    private static func padLeft(_ text: String, to width: Int) -> String {
+        text.count >= width ? text : String(repeating: " ", count: width - text.count) + text
+    }
+
+    private static func padRight(_ text: String, to width: Int) -> String {
+        text.count >= width ? text : text + String(repeating: " ", count: width - text.count)
+    }
+
     private static func intValue(from line: String) -> Int? {
         guard let eq = line.range(of: "=") else { return nil }
         return Int(line[eq.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1062,6 +2152,50 @@ public enum DiagnosticsManager {
             rhs = String(rhs.dropFirst().dropLast())
         }
         return rhs
+    }
+}
+
+public struct GPUUserClientInfo: Equatable, Sendable {
+    public let pid: Int
+    public let creatorName: String
+    public let clientClassCounts: [String: Int]
+
+    public var totalClients: Int {
+        clientClassCounts.values.reduce(0, +)
+    }
+
+    public init(pid: Int, creatorName: String, clientClassCounts: [String: Int]) {
+        self.pid = pid
+        self.creatorName = creatorName
+        self.clientClassCounts = clientClassCounts
+    }
+}
+
+public struct ProcessSnapshotEntry: Equatable, Sendable {
+    public let pid: Int
+    public let ppid: Int
+    public let cpuPercent: Double
+    public let memPercent: Double
+    public let etime: String
+    public let rawComm: String
+    public let basename: String
+
+    public init(
+        pid: Int,
+        ppid: Int,
+        cpuPercent: Double,
+        memPercent: Double,
+        etime: String,
+        rawComm: String,
+        basename: String? = nil
+    ) {
+        self.pid = pid
+        self.ppid = ppid
+        self.cpuPercent = cpuPercent
+        self.memPercent = memPercent
+        self.etime = etime
+        self.rawComm = rawComm
+        self.basename = basename ?? DiagnosticsManager.processBasename(from: rawComm)
     }
 }
 

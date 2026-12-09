@@ -22,6 +22,7 @@
 #include <libkern/c++/OSSymbol.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
+#include <sys/proc.h>
 
 #include "GarnetDisplayOps.h"
 #include "GarnetMetalOps.h"
@@ -299,13 +300,15 @@ public:
 private:
     void *acquireTokenForCall() const;
     void  releaseTokenForCall() const;
-    void  closeSessionOnce();
+    bool  closeSessionOnce();
     void  releaseTokenOnce();
 
     task_t                  fTask             { nullptr };
+    uint64_t                fOwningPid        { 0u };
     void                   *fToken            { nullptr };
     volatile SInt32         fOpened           { 0 };
     volatile SInt32         fReleasing        { 0 };
+    volatile SInt32         fAffectedByReset  { 0 };
     mutable volatile SInt32 fInFlight         { 0 };
     OSNumber               *fLastSubmittedNum { nullptr };
     OSNumber               *fAccumGpuTimeNum  { nullptr };
@@ -584,6 +587,37 @@ extern "C" void garnet_stats_write_perf(GarnetStatistics *self, OSDictionary *di
                 garnet_dict_set_u64(dict, "inUseSysMemoryBytes", t.sys_used_bytes);
             }
         }
+        if (garnetaccel::telemetry_v3_enabled(gOps)) {
+            GarnetTelemetryV3 t3 {};
+            if (gOps->get_telemetry_v3(gCtx, &t3) == 0 && t3.valid_mask != 0u) {
+                if (t3.valid_mask & GARNET_TELEM3_HOTSPOT_TEMP)
+                    garnet_dict_set_u64(dict, "Hotspot Temperature(C)", static_cast<uint64_t>(static_cast<int64_t>(t3.hotspot_temp_c)));
+                if (t3.valid_mask & GARNET_TELEM3_VRAM_TEMP)
+                    garnet_dict_set_u64(dict, "VRAM Temperature(C)", static_cast<uint64_t>(static_cast<int64_t>(t3.vram_temp_c)));
+                if (t3.valid_mask & GARNET_TELEM3_VR_TEMP)
+                    garnet_dict_set_u64(dict, "VR Temperature(C)", static_cast<uint64_t>(static_cast<int64_t>(t3.vr_temp_c)));
+                if (t3.valid_mask & GARNET_TELEM3_SOCKET_POWER)
+                    garnet_dict_set_u64(dict, "Socket Power(W)", t3.socket_power_w);
+                if (t3.valid_mask & GARNET_TELEM3_VCN_ACTIVITY)
+                    garnet_dict_set_u64(dict, "VCN Activity(%)", t3.vcn_activity_pct);
+                if (t3.valid_mask & GARNET_TELEM3_UCLK_ACTIVITY)
+                    garnet_dict_set_u64(dict, "UCLK Activity(%)", t3.uclk_activity_pct);
+                if (t3.valid_mask & GARNET_TELEM3_FCLK)
+                    garnet_dict_set_u64(dict, "FCLK(MHz)", t3.fclk_mhz);
+                if (t3.valid_mask & GARNET_TELEM3_SOCCLK)
+                    garnet_dict_set_u64(dict, "SOCCLK(MHz)", t3.socclk_mhz);
+                if (t3.valid_mask & GARNET_TELEM3_DCLK)
+                    garnet_dict_set_u64(dict, "DCLK(MHz)", t3.dclk_mhz);
+                if (t3.valid_mask & GARNET_TELEM3_VCLK)
+                    garnet_dict_set_u64(dict, "VCLK(MHz)", t3.vclk_mhz);
+                if (t3.valid_mask & GARNET_TELEM3_PCIE_LINK) {
+                    garnet_dict_set_u64(dict, "PCIe Gen", t3.pcie_gen);
+                    garnet_dict_set_u64(dict, "PCIe Width", t3.pcie_width);
+                }
+                if (t3.valid_mask & GARNET_TELEM3_VRAM_LARGEST_FREE)
+                    garnet_dict_set_u64(dict, "vramLargestFreeBytes", t3.vram_largest_free_bytes);
+            }
+        }
         return;
     }
 
@@ -641,7 +675,7 @@ IOService *GarnetAccelerator::probe(IOService *provider, SInt32 *score) {
     gOps = ops;
     garnet_trace(GARNET_TR_PROBE_OK, static_cast<uint64_t>(ops->abi),
                  static_cast<uint64_t>(ops->kext_build));
-    return IOGraphicsAccelerator2::probe(provider, score);
+    return IOService::probe(provider, score);
 }
 
 bool GarnetAccelerator::start(IOService *provider) {
@@ -653,7 +687,10 @@ bool GarnetAccelerator::start(IOService *provider) {
     }
 
     const bool familyOk = IOGraphicsAccelerator2::start(provider);
-    if (!familyOk) return false;
+    if (!familyOk) {
+        garnet_trace(GARNET_TR_STARTED, 0u, reinterpret_cast<uintptr_t>(this));
+        return false;
+    }
 
     const int32_t preRc = gOps->pre_register(gCtx, this);
     garnet_trace(GARNET_TR_PRE_REGISTER, static_cast<uint64_t>(static_cast<uint32_t>(preRc)),
@@ -662,9 +699,11 @@ bool GarnetAccelerator::start(IOService *provider) {
     const garnetaccel::StartPlan plan = garnetaccel::start_plan(familyOk, preRc);
     if (plan.unwindFamily) {
         IOGraphicsAccelerator2::stop(provider);
+        garnet_trace(GARNET_TR_STARTED, 0u, reinterpret_cast<uintptr_t>(this));
         return false;
     }
     if (!plan.registerService) {
+        garnet_trace(GARNET_TR_STARTED, 0u, reinterpret_cast<uintptr_t>(this));
         return false;
     }
 
@@ -677,7 +716,7 @@ bool GarnetAccelerator::start(IOService *provider) {
     }
 
     registerService();
-    garnet_trace(GARNET_TR_STARTED, reinterpret_cast<uintptr_t>(this), 0u);
+    garnet_trace(GARNET_TR_STARTED, 1u, reinterpret_cast<uintptr_t>(this));
     return true;
 }
 
@@ -706,6 +745,14 @@ bool GarnetAccelerator::configureDevice(IOPCIDevice *pci) {
     fStampVA = gOps->stamp_va(ctx);
     garnet_trace(GARNET_TR_DEVICE_OPEN, reinterpret_cast<uintptr_t>(ctx),
                  reinterpret_cast<uintptr_t>(fStampVA));
+    if (!fStampMD || !fStampVA) {
+        gOps->device_close(ctx);
+        fCtx = nullptr;
+        if (gCtx == ctx) gCtx = nullptr;
+        fStampMD = nullptr;
+        fStampVA = nullptr;
+        return false;
+    }
     return true;
 }
 
@@ -1003,6 +1050,8 @@ IOReturn IOAccelGarnetSubmitter::openForAccelerator(GarnetAccelerator *accel,
     }
 
     sub->fTask = owningTask;
+    const int pid = proc_selfpid();
+    sub->fOwningPid = (pid > 0) ? static_cast<uint64_t>(pid) : 0u;
     __atomic_store_n(&sub->fToken, token, __ATOMIC_RELEASE);
     __atomic_store_n(&sub->fOpened, 1, __ATOMIC_RELEASE);
 
@@ -1043,19 +1092,21 @@ void IOAccelGarnetSubmitter::releaseTokenForCall() const {
     __atomic_fetch_sub(&fInFlight, 1, __ATOMIC_ACQ_REL);
 }
 
-void IOAccelGarnetSubmitter::closeSessionOnce() {
-    if (OSCompareAndSwap(1, 0, &fOpened)) {
-        // Keep token alive during session close; fInFlight prevents releaseTokenOnce()
-        // from freeing the underlying IOAccelGarnetNativeClient concurrently.
-        __atomic_fetch_add(&fInFlight, 1, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&fReleasing, __ATOMIC_SEQ_CST) == 0) {
-            void *tok = __atomic_load_n(&fToken, __ATOMIC_ACQUIRE);
-            if (tok && gOps && gCtx && garnetaccel::submitter_enabled(gOps)) {
-                gOps->submitter_close(gCtx, tok, GARNET_SUBMITTER_CLOSE_SESSION);
-            }
-        }
-        __atomic_fetch_sub(&fInFlight, 1, __ATOMIC_ACQ_REL);
+bool IOAccelGarnetSubmitter::closeSessionOnce() {
+    if (!OSCompareAndSwap(1, 0, &fOpened)) {
+        return false;
     }
+    // Keep token alive during session close; fInFlight prevents releaseTokenOnce()
+    // from freeing the underlying IOAccelGarnetNativeClient concurrently.
+    __atomic_fetch_add(&fInFlight, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&fReleasing, __ATOMIC_SEQ_CST) == 0) {
+        void *tok = __atomic_load_n(&fToken, __ATOMIC_ACQUIRE);
+        if (tok && gOps && gCtx && garnetaccel::submitter_enabled(gOps)) {
+            gOps->submitter_close(gCtx, tok, GARNET_SUBMITTER_CLOSE_SESSION);
+        }
+    }
+    __atomic_fetch_sub(&fInFlight, 1, __ATOMIC_ACQ_REL);
+    return true;
 }
 
 void IOAccelGarnetSubmitter::releaseTokenOnce() {
@@ -1145,8 +1196,9 @@ IOReturn IOAccelGarnetSubmitter::clientMemoryForType(UInt32 type, IOOptionBits *
 }
 
 IOReturn IOAccelGarnetSubmitter::clientClose() {
-    closeSessionOnce();
-    terminate();
+    if (closeSessionOnce()) {
+        terminate();
+    }
     return kIOReturnSuccess;
 }
 
@@ -1173,11 +1225,11 @@ uint64_t IOAccelGarnetSubmitter::getGPUTask() const {
 }
 
 uint64_t IOAccelGarnetSubmitter::getOwningTaskPid() const {
-    return 0u;
+    return fOwningPid;
 }
 
 uint64_t IOAccelGarnetSubmitter::affectedByHardwareReset(bool, unsigned int) {
-    return 0u;
+    return __atomic_load_n(&fAffectedByReset, __ATOMIC_ACQUIRE) ? 1u : 0u;
 }
 
 uint64_t IOAccelGarnetSubmitter::shouldHardwareCommandNooped() {

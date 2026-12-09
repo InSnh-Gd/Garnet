@@ -1,5 +1,5 @@
 /*
- * garnet_dispflip.h - Clean-room compatibility shim delegating to core/gm_surface_display.h.
+ * garnet_dispflip.h - Compatibility shim delegating to core/gm_surface_display.h.
  */
 #ifndef GARNET_DISPFLIP_H
 #define GARNET_DISPFLIP_H
@@ -17,6 +17,9 @@
 #define RDNA4DF_W_DRAW_FINAL        (1u << 3)
 #define RDNA4DF_W_PASS              (1u << 4)
 #define RDNA4DF_W_SHADER_FALLBACK   (1u << 5)
+#define RDNA4DF_W_DRAW_OTHER        (1u << 6)
+#define RDNA4DF_W_DRAW_FILL         (1u << 7)
+#define RDNA4DF_W_BLIT              (1u << 8)
 #define RDNA4DF_INCOMPLETE_MAX_NS   UINT64_C(16000000)
 #define RDNA4DF_INCOMPLETE_QUIET_NS UINT64_C(4000000)
 
@@ -74,6 +77,52 @@ static inline void rdna4df_activate(rdna4df_t *st, int active) {
     if (!st) return;
     st->state = active ? RDNA4DF_ACTIVE : RDNA4DF_OFF;
     st->core.active = active != 0;
+}
+
+/* Classify a render draw's display write bits by fragment function name. */
+static inline uint32_t rdna4df_draw_bits(const char *fragment_name) {
+    if (fragment_name && strstr(fragment_name, "GPUPass") != NULL) {
+        return RDNA4DF_W_DRAW_FINAL;
+    }
+    if (fragment_name && strstr(fragment_name, "ColorFill") != NULL) {
+        return RDNA4DF_W_DRAW_OTHER | RDNA4DF_W_DRAW_FILL;
+    }
+    return RDNA4DF_W_DRAW_OTHER | RDNA4DF_W_DRAW_COMP;
+}
+
+/* Present only final GPUPass draws or composite draws on surfaces previously
+ * targeted by GPUPass; skip clear-only, ColorFill, pass-nodraw, blit, compute,
+ * and shader-fallback passes so recycled swapchain surfaces never flash stale frames. */
+static inline int rdna4df_should_present(uint32_t mask, int presentall, int is_scan_surf) {
+    if (mask & RDNA4DF_W_SHADER_FALLBACK) return 0;
+    if (presentall) return 1;
+    if (mask & RDNA4DF_W_DRAW_FINAL) return 1;
+    if (is_scan_surf && (mask & RDNA4DF_W_DRAW_COMP)) return 1;
+    return 0;
+}
+
+static inline uint64_t rdna4df_hold_cap_ns(uint32_t refresh_mhz, uint64_t default_cap_ns) {
+    uint64_t h = default_cap_ns ? default_cap_ns : GM_DF_HOLD_WINDOW_NS;
+    if (refresh_mhz > 0u) {
+        uint64_t half = (UINT64_C(1000000000000) / (uint64_t)refresh_mhz) / 2ull;
+        if (half < UINT64_C(1000000)) half = UINT64_C(1000000);
+        if (h > half) h = half;
+    }
+    return h;
+}
+
+static inline uint64_t rdna4df_retry_delay_ns(uint32_t refresh_mhz) {
+    if (refresh_mhz == 0u) return UINT64_C(16000000);
+    uint64_t period = UINT64_C(1000000000000) / (uint64_t)refresh_mhz;
+    if (period < UINT64_C(2000000)) period = UINT64_C(2000000);
+    if (period > UINT64_C(16000000)) period = UINT64_C(16000000);
+    return period;
+}
+
+static inline uint64_t rdna4df_hold_wait_ns(uint64_t commit_ns, uint64_t now_ns, uint64_t cap_ns) {
+    if (commit_ns == 0ull || cap_ns == 0ull || now_ns >= commit_ns + cap_ns) return 0ull;
+    uint64_t rem = (commit_ns + cap_ns) - now_ns;
+    return rem > cap_ns ? cap_ns : rem;
 }
 
 #endif /* GARNET_DISPFLIP_H */

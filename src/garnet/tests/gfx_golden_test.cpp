@@ -255,6 +255,35 @@ void address_layout_is_not_physical_geometry() {
                "address layout is not incorrectly compared with physical geometry");
 }
 
+void vmid_sh_mem_bases() {
+    auto dev = fixture(0x01012345);
+    amdgpu::GFXConfig cfg {};
+    expect(amdgpu::gfx_constants_init(dev, cfg) == kIOReturnSuccess && cfg.inited,
+           "GFXInit programs per-VMID SH_MEM_BASES");
+    const uint32_t grbmGfxCntl = SOC15_REG_OFFSET_BIDX(dev, amdgpu::IPBlock::GC,
+        amdgpu::GFXRegBaseIdx::GRBM_GFX_CNTL, amdgpu::GFXRegs::GRBM_GFX_CNTL);
+    const uint32_t shBaseReg = SOC15_REG_OFFSET_BIDX(dev, amdgpu::IPBlock::GC,
+        amdgpu::GFXRegBaseIdx::SH_MEM_BASES, amdgpu::GFXRegs::SH_MEM_BASES);
+    uint32_t curVmid = 0u;
+    uint32_t vmidBases[16] {};
+    bool vmidWroteBases[16] {};
+    for (const auto &a : trace) {
+        if (a.op != 'W') continue;
+        if (a.reg == grbmGfxCntl) {
+            curVmid = (a.value & GRBM_GFX_CNTL__VMID_MASK) >> GRBM_GFX_CNTL__VMID__SHIFT;
+        } else if (a.reg == shBaseReg && curVmid < 16u) {
+            vmidWroteBases[curVmid] = true;
+            vmidBases[curVmid] = a.value;
+        }
+    }
+    expect(!vmidWroteBases[0], "VMID 0 does not overwrite SH_MEM_BASES");
+    for (uint32_t v = 1u; v < 16u; ++v) {
+        expect(vmidWroteBases[v] && vmidBases[v] == 0x00010002u,
+               "VMIDs 1..15 program SH_MEM_BASES=0x00010002 (SHARED=0x1, PRIVATE=0x2)");
+    }
+    expect(registers[grbmGfxCntl] == 0u, "GRBM_GFX_CNTL deselected after VMID setup");
+}
+
 int main() {
     revision_zero();
     later_revisions();
@@ -265,6 +294,7 @@ int main() {
     chip_fallback_geometry();
     no_chip_no_geometry();
     address_layout_is_not_physical_geometry();
+    vmid_sh_mem_bases();
     std::printf("gfx golden: %u failed; simulated MMIO only\n", failures);
     return failures ? 1 : 0;
 }

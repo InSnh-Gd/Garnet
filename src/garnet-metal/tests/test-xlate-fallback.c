@@ -1,5 +1,5 @@
 /*
- * test-xlate-fallback.c - Clean-room C11 behavioral tests for gm_shader_xlate:
+ * test-xlate-fallback.c - C11 behavioral tests for gm_shader_xlate:
  * SHA/key validation, O_NOFOLLOW atomic disk write, directory selection and
  * Seatbelt :mem: fallback, bounded LRU directory trim, meta compatibility, and
  * Tier-2 memcache eviction.

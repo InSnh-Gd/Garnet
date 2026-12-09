@@ -180,7 +180,7 @@ int main() {
     std::vector<uint8_t> b = make_bin(1, 1, n44v1, 19);
     expect(gc_info_parse(b.data(), b.size(), g), "v1 header, gc_info 1.0 parses");
     expect(g.valid && g.fromDiscovery && g.max_shader_engines == 2 && g.max_sh_per_se == 2 && g.max_cu_per_sh == 8 &&
-           g.max_backends_per_se == 4 && g.num_gl2c == 16, "  -> 2 SE x 2 SA x 8 CU, 4 RB/SE, 16 TCC (the 9060 XT of issue #6)");
+           g.max_backends_per_se == 4 && g.num_gl2c == 16, "  -> 2 SE x 2 SA x 8 CU, 4 RB/SE, 16 TCC (RX 9060 XT / Navi 44)");
     b = make_bin(2, 1, n44v1, 19);
     expect(gc_info_parse(b.data(), b.size(), g) && g.max_shader_engines == 2, "v2 header (list @ +16) parses");
     const uint32_t v2[17] = { 4, 8, 2, 4, 32, 1536, 32, 32, 64, 1024, 1, 32, 16, 32, 64, 2, 4 };

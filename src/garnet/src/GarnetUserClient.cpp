@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// GarnetUserClient.cpp: Root-only diagnostic user client (selectors 0..20,
+// GarnetUserClient.cpp: Root-only diagnostic user client (selectors 0..21,
 // per-client VRAM allocation table, legacy refusal when native VM is armed,
 // and strictly read-only 'FBSC'/'FBVR' diagnostic memory mappings).
 
@@ -16,9 +16,13 @@
 #include "garnet_version.h"
 #include "amd/amdgpu_init.h"
 #include "amd/amdgpu_smu.h"
+#include "amd/garnet_fan_control.hpp"
+#include "amd/garnet_vcn_device.h"
 #include "amd/native_s1c.h"
-#include "amd/rdna4_cap.h"
 #include "amd/rdna4_log.h"
+#include "dcn/dcn.hpp"
+#include "dcn/dcn41_hazard_pure.h"
+#include "dcn41_allow.h"
 
 #define super IOUserClient
 
@@ -78,6 +82,7 @@ void GarnetUserClient::releaseAllAllocs() {
 }
 
 IOReturn GarnetUserClient::clientClose(void) {
+    amdgpu::fan_on_client_close(reinterpret_cast<uint64_t>(this));
     releaseAllAllocs();
     terminate();
     return kIOReturnSuccess;
@@ -88,6 +93,7 @@ IOReturn GarnetUserClient::clientDied(void) {
 }
 
 void GarnetUserClient::stop(IOService *provider) {
+    amdgpu::fan_on_client_close(reinterpret_cast<uint64_t>(this));
     releaseAllAllocs();
     super::stop(provider);
 }
@@ -123,6 +129,8 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
     switch (selector) {
     case kRDNA4SelGetInfo: {
         if (args->scalarOutputCount < 6u) return kIOReturnBadArgument;
+        fDriver->publishInterruptCounters();
+        fDriver->publishGfxOffProperties();
         args->scalarOutput[0] = RDNA4_UC_ABI_VERSION;
         args->scalarOutput[1] = GARNET_KEXT_BUILD;
         args->scalarOutput[2] = static_cast<uint64_t>(fDriver->vramMB) << 20;
@@ -182,6 +190,8 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
         }
         const uint64_t off = args->scalarInput[0];
         if ((off & 3ull) != 0ull) return kIOReturnBadArgument;
+        amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
+        if (!gfxOffGuard.ok()) return gfxOffGuard.status();
         const bool ok = fDriver->vramReadMM(off, static_cast<uint32_t *>(args->structureOutput),
                                             static_cast<uint32_t>(args->structureOutputSize >> 2));
         return ok ? kIOReturnSuccess : kIOReturnIOError;
@@ -189,7 +199,21 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
 
     case kRDNA4SelReadReg: {
         if (args->scalarInputCount < 1u || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
-        args->scalarOutput[0] = fDriver->mmioRead32(static_cast<uint32_t>(args->scalarInput[0]));
+        const uint64_t reg = args->scalarInput[0];
+        const uint32_t bar5Dwords = static_cast<uint32_t>(fDriver->bar5Size >> 2);
+        if (reg > 0xFFFFFFFFull || bar5Dwords == 0u || reg >= bar5Dwords) {
+            return kIOReturnBadArgument;
+        }
+        const uint32_t reg32 = static_cast<uint32_t>(reg);
+        if (reg32 == rdna4dcn_hazard::kAbsOdmMemPwrCtrl2 ||
+            (dev->ip.isResolved(amdgpu::IPBlock::DMU, 2) &&
+             reg32 == dev->ip.getBase(amdgpu::IPBlock::DMU, 2) + rdna4dcn_hazard::kSeg2OdmMemPwrCtrl2) ||
+            dcn41_allow_classify(reg32, bar5Dwords, nullptr, nullptr) == DCN41_ALLOW_INDIRECT) {
+            return kIOReturnNotPermitted;
+        }
+        amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
+        if (!gfxOffGuard.ok()) return gfxOffGuard.status();
+        args->scalarOutput[0] = fDriver->mmioRead32(reg32);
         return kIOReturnSuccess;
     }
 
@@ -213,6 +237,41 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
         return kIOReturnSuccess;
     }
 
+    case kRDNA4SelReadConfig: {
+        if (args->scalarInputCount < 1u || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
+        const uint64_t off = args->scalarInput[0];
+        if ((off & 3ull) != 0ull || off >= 4096ull) return kIOReturnBadArgument;
+        IOPCIDevice *pci = fDriver->pci();
+        if (!pci) return kIOReturnNotReady;
+        const uint32_t off32 = static_cast<uint32_t>(off);
+        args->scalarOutput[0] = (off32 >= 0x100u)
+                                    ? pci->extendedConfigRead32(off32)
+                                    : pci->configRead32(static_cast<UInt8>(off32));
+        return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelGetState: {
+        if (args->scalarOutputCount < 6u) return kIOReturnBadArgument;
+        fDriver->publishInterruptCounters();
+        fDriver->publishGfxOffProperties();
+        uint64_t flags = 0ull;
+        if (dev->smuOnline)                       flags |= (1ull << 0);
+        if (ctx->kgqMapped)                       flags |= (1ull << 1);
+        if (ctx->kcqMapped)                       flags |= (1ull << 2);
+        if (fDriver->interruptsArmed())           flags |= (1ull << 3);
+        if (amdgpu::n1c_hung())                   flags |= (1ull << 4);
+        if (fDriver->s3SuspendedOrQuarantined())  flags |= (1ull << 5);
+        if (fDriver->hasVerifiedBar0())           flags |= (1ull << 6);
+        if (ctx->gfxOffAllowed)                   flags |= (1ull << 7);
+        args->scalarOutput[0] = static_cast<uint64_t>(ctx->reached);
+        args->scalarOutput[1] = static_cast<uint64_t>(ctx->failedAt);
+        args->scalarOutput[2] = static_cast<uint64_t>(static_cast<uint32_t>(ctx->lastResult));
+        args->scalarOutput[3] = flags;
+        args->scalarOutput[4] = static_cast<uint64_t>(ctx->smuVersion);
+        args->scalarOutput[5] = static_cast<uint64_t>(fDriver->gpuInstanceIndex());
+        return kIOReturnSuccess;
+    }
+
     case kRDNA4SelAccelExperiment: {
         if (args->scalarInputCount < 2u || args->scalarOutputCount == 0u) return kIOReturnBadArgument;
         return fDriver->accelExperiment(static_cast<uint32_t>(args->scalarInput[0]),
@@ -221,8 +280,144 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
                                         args->scalarOutputCount);
     }
 
+    case kRDNA4SelReadDcnReg: {
+        if (args->scalarInputCount < 1u || args->scalarOutputCount < 1u) return kIOReturnBadArgument;
+        const uint64_t reg = args->scalarInput[0];
+        const uint32_t bar5Dwords = static_cast<uint32_t>(fDriver->bar5Size >> 2);
+        if (reg > 0xFFFFFFFFull || bar5Dwords == 0u || reg >= bar5Dwords) {
+            return kIOReturnBadArgument;
+        }
+        // Fail closed against indirect SMN windows and known Navi 44 bus-freeze registers.
+        if (dcn41_allow_classify(static_cast<uint32_t>(reg), bar5Dwords, nullptr, nullptr) !=
+            DCN41_ALLOW_OK) {
+            return kIOReturnNotPermitted;
+        }
+        amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
+        if (!gfxOffGuard.ok()) return gfxOffGuard.status();
+        args->scalarOutput[0] = fDriver->mmioRead32(static_cast<uint32_t>(reg));
+        return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelGetBootSnapshot: {
+        if (args->scalarOutputCount < 6u) return kIOReturnBadArgument;
+        uint64_t conOff = 0ull, conLen = 0ull;
+        uint32_t conW = fDriver->bootFbWidth;
+        uint32_t conH = fDriver->bootFbHeight;
+        uint32_t conRow = fDriver->bootFbRowBytes;
+        (void)fDriver->consoleGeometry(&conOff, &conLen, &conW, &conH, &conRow);
+        args->scalarOutput[0] = fDriver->bootFbPhys;
+        args->scalarOutput[1] = (conLen != 0ull) ? conLen : fDriver->bootFbSize;
+        args->scalarOutput[2] = (static_cast<uint64_t>(conW) << 32) | static_cast<uint64_t>(conH);
+        args->scalarOutput[3] = (static_cast<uint64_t>(conRow) << 32) | static_cast<uint64_t>(fDriver->bootFbDepth);
+        args->scalarOutput[4] = fDriver->bar0Phys;
+        args->scalarOutput[5] = fDriver->bar0Limit;
+        if (args->scalarOutputCount >= 7u) args->scalarOutput[6] = fDriver->bar0Size;
+        if (args->scalarOutputCount >= 8u) args->scalarOutput[7] = static_cast<uint64_t>(ctx->reached);
+        return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelGetTelemetry: {
+        if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4Metrics)) {
+            return kIOReturnBadArgument;
+        }
+        amdgpu::SmuMetricsResult res {};
+        kern_return_t r = kIOReturnNoResources;
+        {
+            amdgpu::SmuSeq smuSeq;
+            if (!smuSeq.held) return kIOReturnNoResources;
+            r = amdgpu::smu_read_metrics(*dev, &res);
+        }
+        if (r != kIOReturnSuccess) return r;
+        amdgpu::smu_log_metrics(res);
+        if (res.if_version != 0u) {
+            fDriver->setProperty("SMU,DriverIfVersion", static_cast<uint64_t>(res.if_version), 32);
+            fDriver->setProperty("SMU,MetricsLayoutVerified", res.layout_verified);
+            fDriver->setProperty("SMU,MetricsValuesPlausible", res.values_plausible);
+        }
+        const amdgpu::SmuMetrics &m = res.metrics;
+        RDNA4Metrics out {};
+        out.gfxclk_mhz       = amdgpu::smu_effective_gfxclk_mhz(m);
+        out.socclk_mhz       = m.CurrClock[amdgpu::SMUClk::SOCCLK];
+        out.uclk_mhz         = m.CurrClock[amdgpu::SMUClk::UCLK];
+        out.fclk_mhz         = m.CurrClock[amdgpu::SMUClk::FCLK];
+        out.temp_edge_c      = m.AvgTemperature[amdgpu::SMUTemp::EDGE];
+        out.temp_hotspot_c   = m.AvgTemperature[amdgpu::SMUTemp::HOTSPOT];
+        out.temp_mem_c       = m.AvgTemperature[amdgpu::SMUTemp::MEM];
+        out.socket_power_w   = m.AverageSocketPower;
+        out.board_power_w    = m.AverageTotalBoardPower;
+        out.gfx_activity_pct = m.AverageGfxActivity;
+        out.mem_activity_pct = m.AverageUclkActivity;
+        out.fan_rpm          = m.AvgFanRpm;
+        out.fan_pwm_pct      = m.AvgFanPwm;
+        out.pcie_gen         = m.PcieRate;
+        out.pcie_width       = m.PcieWidth;
+        out.metrics_counter  = m.MetricsCounter;
+        out.if_version       = res.if_version;
+        out.layout_verified  = res.layout_verified ? 1u : 0u;
+        out.values_plausible = res.values_plausible ? 1u : 0u;
+        memcpy(args->structureOutput, &out, sizeof(out));
+        args->structureOutputSize = sizeof(out);
+        return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelGetVramStats: {
+        if (args->scalarOutputCount < 6u) return kIOReturnBadArgument;
+        if (!ctx->gmc.vram_alloc.is_inited()) return kIOReturnNotReady;
+        uint64_t visFree = 0ull, hiFree = 0ull;
+        amdgpu::n1c_vram_free_bytes_excl(*ctx, &visFree, &hiFree);
+        args->scalarOutput[0] = ctx->gmc.real_vram_size;
+        args->scalarOutput[1] = ctx->gmc.visible_vram_size;
+        args->scalarOutput[2] = ctx->gmc.vram_alloc.size();
+        args->scalarOutput[3] = visFree;
+        args->scalarOutput[4] = ctx->gmc.vram_alloc_hi.size();
+        args->scalarOutput[5] = hiFree;
+        if (args->scalarOutputCount >= 7u) args->scalarOutput[6] = fDriver->bar0Limit;
+        if (args->scalarOutputCount >= 8u) {
+            args->scalarOutput[7] = (static_cast<uint64_t>(fDriver->rebarMask) << 32) |
+                                    ((static_cast<uint64_t>(fDriver->rebarCurMB) & 0xFFFFFFull) << 8) |
+                                    (fDriver->rebarFound ? 1ull : 0ull);
+        }
+        return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelGetDisplayInfo: {
+        if (args->scalarOutputCount < 6u) return kIOReturnBadArgument;
+        rdna4peer::Snapshot snap {};
+        const bool hasSnap = fDriver->snapshotDisplayState(&snap);
+        uint32_t hAct = 0u, vAct = 0u, hTot = 0u, vTot = 0u;
+        uint64_t pclkHz = 0ull;
+        uint32_t lr = 1u;
+        {
+            amdgpu::ScopedGfxOffGuard gfxOffGuard(*dev);
+            if (!gfxOffGuard.ok()) return gfxOffGuard.status();
+            lr = rdna4dcn::liveRaster(&hAct, &vAct, &hTot, &vTot,
+                                      nullptr, nullptr, nullptr, nullptr, &pclkHz);
+        }
+        if (lr != 0u) {
+            (void)fDriver->consoleGeometry(nullptr, nullptr, &hAct, &vAct, nullptr);
+        }
+        uint64_t flags = 0ull;
+        if (rdna4dcn::scanActive())             flags |= (1ull << 0);
+        if (rdna4dcn::dcn_dal_dmub_active())    flags |= (1ull << 1);
+        if (rdna4dcn::dcn_dal_dmub_faulted())   flags |= (1ull << 2);
+        if (fDriver->displayPeerActive())       flags |= (1ull << 3);
+        if (lr == 0u)                           flags |= (1ull << 4);
+        if (hasSnap)                            flags |= (1ull << 5);
+        args->scalarOutput[0] = hasSnap ? static_cast<uint64_t>(snap.state) : 0ull;
+        args->scalarOutput[1] = (static_cast<uint64_t>(hAct) << 32) | static_cast<uint64_t>(vAct);
+        args->scalarOutput[2] = (static_cast<uint64_t>(hTot) << 32) | static_cast<uint64_t>(vTot);
+        args->scalarOutput[3] = pclkHz;
+        args->scalarOutput[4] = static_cast<uint64_t>(rdna4dcn::scanGeneration());
+        args->scalarOutput[5] = flags;
+        return kIOReturnSuccess;
+    }
+
     case kRDNA4SelGetComputeTelemetry: {
         if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4ComputeTelemetry)) {
+            return kIOReturnBadArgument;
+        }
+        const uint64_t inFlags = (args->scalarInputCount >= 1u) ? args->scalarInput[0] : 0ull;
+        if ((inFlags & ~static_cast<uint64_t>(kRDNA4TelemetryFlagPmfw)) != 0ull) {
             return kIOReturnBadArgument;
         }
         RDNA4ComputeTelemetry t {};
@@ -233,9 +428,131 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
         amdgpu::n1c_compute_telemetry_detail(&t.kcq_waits, &t.kcq_timeouts,
                                              &t.kcq_recoveries, &t.kcq_recovery_fails,
                                              &t.gfx_emitted, &t.gfx_retired);
+        t.vcn_submits = __atomic_load_n(&ctx->vcn.userEmitted, __ATOMIC_ACQUIRE);
+
+        if ((inFlags & kRDNA4TelemetryFlagPmfw) != 0ull && dev->smuOnline) {
+            amdgpu::SmuMetricsResult res {};
+            amdgpu::SmuSeq smuSeq;
+            if (smuSeq.held && amdgpu::smu_read_metrics(*dev, &res) == kIOReturnSuccess) {
+                const amdgpu::SmuMetrics &m = res.metrics;
+                uint32_t tmask = 0u;
+                for (uint32_t i = 0u; i < amdgpu::kSMUThrottlerCount; ++i) {
+                    if (m.ThrottlingPercentage[i] != 0u) tmask |= (1u << i);
+                }
+                t.flags |= kRDNA4TelemetryFlagPmfwValid;
+                t.reserved[0] =
+                    (static_cast<uint64_t>(amdgpu::smu_effective_gfxclk_mhz(m)) & 0xFFFFull) |
+                    ((static_cast<uint64_t>(m.CurrClock[amdgpu::SMUClk::UCLK]) & 0xFFFFull) << 16) |
+                    ((static_cast<uint64_t>(m.CurrClock[amdgpu::SMUClk::FCLK]) & 0xFFFFull) << 32) |
+                    ((static_cast<uint64_t>(m.CurrClock[amdgpu::SMUClk::SOCCLK]) & 0xFFFFull) << 48);
+                t.reserved[1] =
+                    (static_cast<uint64_t>(m.AverageSocketPower) & 0xFFFFull) |
+                    ((static_cast<uint64_t>(m.AverageTotalBoardPower) & 0xFFFFull) << 16) |
+                    ((static_cast<uint64_t>(m.AvgTemperature[amdgpu::SMUTemp::HOTSPOT]) & 0xFFFFull) << 32) |
+                    ((static_cast<uint64_t>(m.AvgTemperature[amdgpu::SMUTemp::MEM]) & 0xFFFFull) << 48);
+                t.reserved[2] =
+                    (static_cast<uint64_t>(m.AverageGfxActivity) & 0xFFFFull) |
+                    ((static_cast<uint64_t>(m.AverageUclkActivity) & 0xFFFFull) << 16) |
+                    (static_cast<uint64_t>(tmask) << 32);
+            }
+        }
+
+        uint64_t ticks = 0ull, ns = 0ull;
+        clock_get_uptime(&ticks);
+        absolutetime_to_nanoseconds(ticks, &ns);
+        t.reserved[3] = ns;
+
         memcpy(args->structureOutput, &t, sizeof(t));
         args->structureOutputSize = sizeof(t);
         return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelGetS3Stats: {
+        if (args->scalarOutputCount < 4u) return kIOReturnBadArgument;
+        uint64_t flags = 0ull;
+        if (fDriver->s3OptInEnabled())           flags |= (1ull << 0);
+        if (fDriver->s3SuspendedOrQuarantined()) flags |= (1ull << 1);
+        if (ctx->hwSuspended)                    flags |= (1ull << 2);
+        if (ctx->gfxOffSleepObserved)            flags |= (1ull << 3);
+        if (ctx->gfxOffAllowed)                  flags |= (1ull << 4);
+        if (amdgpu::smu_idle_dpm_is_low())       flags |= (1ull << 5);
+        if (ctx->idleDpmEnabled)                 flags |= (1ull << 6);
+        if (ctx->idleClamp)                      flags |= (1ull << 7);
+        args->scalarOutput[0] = flags;
+        args->scalarOutput[1] = static_cast<uint64_t>(
+            __atomic_load_n(&ctx->smu.idleDpm.boostCount, __ATOMIC_RELAXED));
+        args->scalarOutput[2] = static_cast<uint64_t>(
+            __atomic_load_n(&ctx->smu.idleDpm.idleDropCount, __ATOMIC_RELAXED));
+        args->scalarOutput[3] = ctx->s3SavedGartPtSize;
+        return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelGetVcnStats: {
+        if (args->scalarOutputCount < 6u) return kIOReturnBadArgument;
+        uint64_t flags = 0ull;
+        if (ctx->vcn.instances[0].ringEnabled) flags |= (1ull << 0);
+        if (ctx->vcn.instances[0].dpgEnabled)  flags |= (1ull << 1);
+        if (ctx->vcn.instances[1].ringEnabled) flags |= (1ull << 2);
+        if (ctx->vcn.instances[1].dpgEnabled)  flags |= (1ull << 3);
+        if (ctx->vcn.suspended)                flags |= (1ull << 4);
+        if (amdgpu::vcn5::vt_enabled())        flags |= (1ull << 5);
+        if (amdgpu::vcn5::jpeg_enabled())      flags |= (1ull << 6);
+        args->scalarOutput[0] = static_cast<uint64_t>(amdgpu::vcn5::submit_mask(*ctx));
+        args->scalarOutput[1] = __atomic_load_n(&ctx->vcn.userEmitted, __ATOMIC_ACQUIRE);
+        args->scalarOutput[2] = __atomic_load_n(&ctx->vcn.userRetired, __ATOMIC_ACQUIRE);
+        args->scalarOutput[3] = static_cast<uint64_t>(ctx->vcn.probeStatus);
+        args->scalarOutput[4] = flags;
+        args->scalarOutput[5] = ctx->vcn.workloadSetCount;
+        if (args->scalarOutputCount >= 7u) args->scalarOutput[6] = ctx->vcn.workloadErrCount;
+        if (args->scalarOutputCount >= 8u) args->scalarOutput[7] = ctx->vcn.cntlRepairCount;
+        return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelComputeProfile: {
+        if (args->scalarInputCount < 1u) return kIOReturnBadArgument;
+        const uint64_t modeRaw = args->scalarInput[0];
+        if (modeRaw > static_cast<uint64_t>(rdna4cpw::Mode::ForceOff)) {
+            return kIOReturnBadArgument;
+        }
+        uint32_t applied = 0u;
+        const IOReturn kr = amdgpu::compute_power_set_mode(
+            *dev, static_cast<rdna4cpw::Mode>(modeRaw), &applied);
+        if (args->scalarOutputCount >= 1u) args->scalarOutput[0] = applied;
+        return kr;
+    }
+
+    case kRDNA4SelFanGet: {
+        if (!args->structureOutput || args->structureOutputSize < sizeof(RDNA4FanState)) {
+            return kIOReturnBadArgument;
+        }
+        RDNA4FanState st {};
+        const IOReturn kr = amdgpu::fan_get_state(&st);
+        if (kr != kIOReturnSuccess) return kr;
+        memcpy(args->structureOutput, &st, sizeof(st));
+        args->structureOutputSize = sizeof(st);
+        return kIOReturnSuccess;
+    }
+
+    case kRDNA4SelFanSet: {
+        if (!args->structureInput || args->structureInputSize < sizeof(RDNA4FanRequest)) {
+            return kIOReturnBadArgument;
+        }
+        RDNA4FanRequest req {};
+        memcpy(&req, args->structureInput, sizeof(req));
+        const uint32_t src = ((req.flags & RDNA4_FAN_FLAG_SOURCE_APP) != 0u)
+            ? GARNET_FAN_SRC_APP
+            : GARNET_FAN_SRC_CLI;
+        const IOReturn kr = amdgpu::fan_set_request(
+            req, src, reinterpret_cast<uint64_t>(this));
+        if (kr == kIOReturnSuccess && args->structureOutput &&
+            args->structureOutputSize >= sizeof(RDNA4FanState)) {
+            RDNA4FanState st {};
+            if (amdgpu::fan_get_state(&st) == kIOReturnSuccess) {
+                memcpy(args->structureOutput, &st, sizeof(st));
+                args->structureOutputSize = sizeof(st);
+            }
+        }
+        return kr;
     }
 
     case kRDNA4SelSubmitIB:
@@ -252,30 +569,21 @@ IOReturn GarnetUserClient::clientMemoryForType(UInt32 type, IOOptionBits *option
                                                IOMemoryDescriptor **memory) {
     if (!memory || !fDriver) return kIOReturnBadArgument;
     *memory = nullptr;
-    if (options) *options = kIOMapReadOnly;
+    if (type != kMemFBScanout && type != kMemFBVram) return kIOReturnUnsupported;
+    if (!options) return kIOReturnNotPermitted;
+    *options |= kIOMapReadOnly;
 
-    if (type == kMemFBScanout) {
-        uint64_t off = 0ull, len = 0ull;
-        if (!fDriver->consoleGeometry(&off, &len, nullptr, nullptr, nullptr)) {
-            return kIOReturnNotReady;
-        }
-        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
-            static_cast<IOPhysicalAddress>(fDriver->bar0Phys + off),
-            static_cast<IOByteCount>(len), kIODirectionIn);
-        if (!md) return kIOReturnNoMemory;
-        *memory = md;
-        return kIOReturnSuccess;
+    // Both legacy types expose only the bounded scanout surface, never raw full BAR0.
+    if (fDriver->bar0Phys == 0ull || fDriver->bar0Limit == 0ull) return kIOReturnNotReady;
+    uint64_t off = 0ull, len = 0ull;
+    if (!fDriver->consoleGeometry(&off, &len, nullptr, nullptr, nullptr) ||
+        len == 0ull || off > fDriver->bar0Limit || len > fDriver->bar0Limit - off) {
+        return kIOReturnNotReady;
     }
-
-    if (type == kMemFBVram) {
-        if (fDriver->bar0Phys == 0ull || fDriver->bar0Limit == 0ull) return kIOReturnNotReady;
-        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
-            static_cast<IOPhysicalAddress>(fDriver->bar0Phys),
-            static_cast<IOByteCount>(fDriver->bar0Limit), kIODirectionIn);
-        if (!md) return kIOReturnNoMemory;
-        *memory = md;
-        return kIOReturnSuccess;
-    }
-
-    return kIOReturnUnsupported;
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+        static_cast<IOPhysicalAddress>(fDriver->bar0Phys + off),
+        static_cast<IOByteCount>(len), kIODirectionIn);
+    if (!md) return kIOReturnNoMemory;
+    *memory = md;
+    return kIOReturnSuccess;
 }

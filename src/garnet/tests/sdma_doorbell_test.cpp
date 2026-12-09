@@ -1,5 +1,7 @@
+#include "amdgpu_ih.h"
 #include "amdgpu_sdma.h"
 #include "amdgpu_gmc.h"
+#include "amdgpu_smu.h"
 #include "nbif_v6_3_1.h"
 
 #include <array>
@@ -11,6 +13,12 @@ namespace amdgpu {
 void rdna4_logf(const char *, ...) {}
 void sysmem_free(SysMem &) {}
 void smu_idle_dpm_note_activity(bool, bool) {}
+ScopedGfxOffGuard::ScopedGfxOffGuard(const DeviceContext &dev, bool active)
+    : dev_(active ? &dev : nullptr), acquired_(active), status_(kIOReturnSuccess) {}
+ScopedGfxOffGuard::~ScopedGfxOffGuard() {
+    (void)dev_;
+    (void)acquired_;
+}
 }
 
 static int failures;
@@ -33,7 +41,7 @@ int main() {
     constexpr uint32_t flushRegister = 0x0fe0u;
     registers[0x100u + NBIORegs::BIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL] = flushRegister * 4u;
     untouched = registers;
-    std::array<uint32_t, 16> ring{};
+    std::array<uint32_t, 64> ring{};
     std::array<uint32_t, kSDMAWBPageBytes / sizeof(uint32_t)> wb{};
     alignas(uint64_t) std::array<uint8_t, 32> bar2{};
     dev.rmmio = registers.data();
@@ -71,7 +79,7 @@ int main() {
     constexpr unsigned wptrLo = kSDMAWBWptrOffset / sizeof(uint32_t);
     constexpr unsigned externalWptrLo = kSDMAWBExtWptrOffset / sizeof(uint32_t);
 
-    check(sdma_ring_write(dev, instance, packet, 2) == 0 && instance.wptr == 19 && ring[3] == 0,
+    check(sdma_ring_write(dev, instance, packet, 2) == 0 && instance.wptr == 19 && ring[19] == 0,
           "unmapped BAR2 refuses Queue0 packet staging without advancing its write pointer");
     check(sdma_kick_doorbell(dev, instance) != kIOReturnSuccess && wb[wptrLo] == 0 && registers == untouched,
           "unmapped BAR2 refuses Queue0 kick without publishing writeback or touching GC");
@@ -91,7 +99,7 @@ int main() {
     instance.doorbell_index = 6;
     instance.wptr = 0x40000013ULL;
     registers = untouched;
-    check(sdma_ring_write(dev, instance, packet, 2) == 2 && instance.wptr == 0x40000015ULL && ring[3] == 0x1248u,
+    check(sdma_ring_write(dev, instance, packet, 2) == 2 && instance.wptr == 0x40000015ULL && ring[19] == 0x1248u,
           "operational BAR2 permits Queue0 packet staging");
     registers = untouched;
     uint64_t doorbell = 0;
@@ -130,6 +138,11 @@ int main() {
     timed.wptr = 0;
     const auto timedOut = sdma_copy_linear_test(dev, timed, 0x10000u, 0x14000u, 4, 0);
     check(timedOut == kIOReturnTimeout, "a kicked copy without a writeback fence times out");
+    const uint32_t copyHdr = SDMA_PKT_HEADER_OP(SDMA_OP_COPY) |
+                             SDMA_PKT_HEADER_SUB_OP(SDMA_SUBOP_COPY_LINEAR) |
+                             SDMA_PKT_HEADER_CPV(1);
+    check(ring[0] == copyHdr && ring[1] == 3u && ring[11] == 0xDEC0FFEEu && timed.wptr == 12u,
+          "Queue0 linear copy stages lean 12-DW copy+fence without in-ring HDP stalls");
     check(!sdma_doorbells_proven(dev, sdma) && sdma_ring_write(dev, timed, packet, 2) == 0,
           "a missing fence revokes admission and prevents reuse of the ring");
 
@@ -354,6 +367,76 @@ int main() {
                       registers[NBIORegs::BIF_BX1_PCIE_DATA2] != 0u,
                   "NBIO 7.11.4 routes SDMA S2A entry 2 to BASE_IDX 3 _nbif_4_10 offset");
         }
+    }
+
+    // IH v7.0 keeps IH_DOORBELL_RPTR disabled (NBIO ih_doorbell_range is not routed) and
+    // commits batched ih_drain() RPTR via BAR5 IH_RB_RPTR MMIO so RPTR_REARM stays reliable.
+    {
+        DeviceContext ihDev{};
+        ihDev.ip.setBase(IPBlock::OSSSYS, 0, 0x200u);
+        std::array<uint32_t, 0x1000> ihRegs{};
+        alignas(uint64_t) std::array<uint8_t, 0x2000> ihBar2{};
+        ihDev.rmmio = ihRegs.data();
+        ihDev.rmmioSize = ihRegs.size() * sizeof(uint32_t);
+        ihDev.bar2 = ihBar2.data();
+        ihDev.bar2Size = ihBar2.size();
+        ihDev.doorbell.index.ih = 0x178u;
+        ihDev.doorbell.num_kernel_doorbells = 0x321u;
+
+        std::array<uint32_t, 64> ihRing{};
+        std::array<uint32_t, 4> ihShadow{};
+        IHContext ih{};
+        ih.inited = true;
+        ih.enabled = true;
+        ih.enable_cpu_intr = true;
+        ih.ring_bus = 0x100000ull;
+        ih.ring_cpu = ihRing.data();
+        ih.wptr_shadow_bus = 0x200000ull;
+        ih.wptr_shadow_cpu = ihShadow.data();
+        ih.ring_size_bytes = static_cast<uint32_t>(ihRing.size() * sizeof(uint32_t));
+        ih.ring_size_dwords = static_cast<uint32_t>(ihRing.size());
+        ih.ptr_mask = ih.ring_size_bytes - 1u;
+
+        const uint32_t dbReg = 0x200u + IHRegs::IH_DOORBELL_RPTR;
+        const uint32_t rptrReg = 0x200u + IHRegs::IH_RB_RPTR;
+        ihRegs[dbReg] = 0x12345678u;
+        check(ih_enable_ring(ihDev, ih) == kIOReturnSuccess, "ih_enable_ring succeeds with BAR2 mapped");
+        check(ihRegs[dbReg] == 0u,
+              "IH_DOORBELL_RPTR stays disabled so RPTR_REARM uses MMIO IH_RB_RPTR");
+
+        // Stage 3 IV entries and verify batched ih_drain commits RPTR once via BAR5 MMIO.
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            ihRing[i * 8u] = 0x0Au | ((181u + i) << 8);
+        }
+        ihShadow[0] = 3u * kIHEntryBytes;
+        ihRegs[rptrReg] = 0xDEADBEEFu;
+        uint32_t seenCount = 0u;
+        uint32_t srcSum = 0u;
+        struct DrainCtx { uint32_t *cnt; uint32_t *sum; } dctx { &seenCount, &srcSum };
+        const uint32_t drained = ih_drain(
+            ihDev, ih,
+            [](const IHEntry &e, void *u) {
+                auto *c = static_cast<DrainCtx *>(u);
+                ++(*c->cnt);
+                *c->sum += e.src_id;
+            },
+            &dctx);
+        const uint32_t dbVal = *reinterpret_cast<const uint32_t *>(ihBar2.data() + ((0x178u << 1) * 4u));
+        check(drained == 3u && seenCount == 3u && srcSum == (181u + 182u + 183u) &&
+                  ih.rptr == 3u * kIHEntryBytes && ihRegs[rptrReg] == 3u * kIHEntryBytes &&
+                  dbVal == 0u,
+              "batched ih_drain dispatches all 3 IVs and commits RPTR via BAR5 MMIO without unrouted BAR2 doorbell");
+
+        // Unmapped BAR2 behaves identically.
+        ihDev.bar2 = nullptr;
+        ihDev.bar2Size = 0u;
+        check(ih_enable_ring(ihDev, ih) == kIOReturnSuccess && ihRegs[dbReg] == 0u,
+              "ih_enable_ring keeps IH_DOORBELL_RPTR disabled when BAR2 is unmapped");
+        ihRing[0] = 0x0Au | (181u << 8);
+        ihShadow[0] = kIHEntryBytes;
+        const uint32_t drainedMmio = ih_drain(ihDev, ih, nullptr, nullptr);
+        check(drainedMmio == 1u && ihRegs[rptrReg] == kIHEntryBytes,
+              "ih_drain commits BAR5 IH_RB_RPTR when BAR2 is unmapped");
     }
 
     std::printf("sdma_doorbell_test: %d/%d checks passed\n", checks - failures, checks);

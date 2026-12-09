@@ -3,12 +3,13 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "amd/garnet_boot_default_pure.h"
 #include "../../../dcn41/dcn41_dmub.h"
 
 namespace rdna4dmub {
 
 inline bool dmcub_fw_opt_in(bool present, uint32_t arg) {
-    return present && arg == 1u;
+    return garnetboot::on_unless_zero(present, arg);
 }
 
 constexpr uint32_t kDmubStackSize       = 0x20000u;

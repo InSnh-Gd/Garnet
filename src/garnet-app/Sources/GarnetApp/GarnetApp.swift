@@ -23,7 +23,7 @@ final class GarnetAppDelegate: NSObject, NSApplicationDelegate, NSToolbarDelegat
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMainMenu()
         showMainWindow()
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         model.refreshAll()
     }
 
@@ -208,6 +208,10 @@ final class GarnetAppModel: ObservableObject {
     @Published var runtimeStatus: RuntimeStatusReport?
     @Published var videoSelfcheckReport: HardwareVideoSelfcheckReport?
     @Published var isRunningVideoSelfcheck: Bool = false
+    @Published var mediaExtensionActionMessage: String = ""
+    @Published var mediaExtensionActionFailed: Bool = false
+    @Published var isRegisteringMediaExtension: Bool = false
+    @Published var showPostInstallMediaExtCard: Bool = false
     @Published var denylistEntries: [DenylistEntry] = []
     @Published var appProfiles: [AppPerformanceProfile] = []
     @Published var appProfileMessage: String = ""
@@ -240,12 +244,14 @@ final class GarnetAppModel: ObservableObject {
     @Published var pendingQuarantineInspection: FXPluginStaticInspection?
     @Published var pendingQuarantineSourceURL: URL?
 
-    @Published var installVulkanICD: Bool = false
+    @Published var installVulkanICD: Bool = true
     @Published var selectedInstallMode: OpenCoreInstallMode = .auxkc
-    var useBootKCExperimental: Bool {
-        get { selectedInstallMode == .bootkc }
-        set { selectedInstallMode = newValue ? .bootkc : .auxkc }
-    }
+    @Published var installedBundleState: InstalledGPUBundleState?
+    @Published var keepFsSipUnlockedInBootKC: Bool = false
+    private var keepFsSipEditedByUser: Bool = false
+    @Published var justCompletedBootKCInstall: Bool = false
+    @Published var sipActionMessage: String = ""
+    @Published var sipActionFailed: Bool = false
     @Published var allowExperimentalNavi48: Bool = false
     @Published var removeDenylistOnUninstall: Bool = false
     @Published var isBusy: Bool = false
@@ -325,24 +331,46 @@ final class GarnetAppModel: ObservableObject {
         return nil
     }
 
+    func refreshPreflight() {
+        let currentEnv = env
+        let pURL = payloadURL
+        let installMode = selectedInstallMode
+        Task { [weak self] in
+            let pf: PreflightReport? = await Task.detached {
+                guard let u = pURL else { return nil }
+                return PreflightChecker.run(env: currentEnv, payloadURL: u, installMode: installMode)
+            }.value
+            guard let self, self.selectedInstallMode == installMode else { return }
+            self.preflight = pf
+        }
+    }
+
     func refreshAll() {
         let currentEnv = env
         let pURL = payloadURL
+        let installMode = selectedInstallMode
         Task { [weak self] in
-            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
+            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, bState: InstalledGPUBundleState, meReg: MediaExtensionRegistrationResult, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
                 var vInfo: VerifiedPayloadInfo?
                 var pErr: String?
                 var pf: PreflightReport?
                 if let u = pURL {
                     do {
                         vInfo = try PayloadVerifier.verify(payloadURL: u, runner: currentEnv.runner, verifyCodeSignatures: true)
-                        pf = PreflightChecker.run(env: currentEnv, payloadURL: u)
+                        pf = PreflightChecker.run(env: currentEnv, payloadURL: u, installMode: installMode)
                     } catch {
                         pErr = "\(error)"
                     }
                 } else {
                     pErr = "Embedded driver payload not found in application bundle."
                 }
+                let bState = DiagnosticsManager.inspectInstalledGPUBundleState(env: currentEnv, payloadURL: pURL)
+                let meReg = DiagnosticsManager.registerMediaExtension(
+                    env: currentEnv,
+                    forceRegister: false,
+                    attemptEnable: true,
+                    overrideExplicitDisable: false
+                )
                 let st = DiagnosticsManager.collectStatus(env: currentEnv)
                 let dl = (try? DenylistManager.load(env: currentEnv)) ?? []
                 let ap = (try? AppColdCacheConfig.load()) ?? []
@@ -350,14 +378,29 @@ final class GarnetAppModel: ObservableObject {
                 let gl = OpenGLRoutingManager.collectStatus(env: currentEnv)
                 let fxc = (try? FXPluginManager.loadFXConfig()) ?? FXConfig()
                 let fxp = FXPluginManager.listInstalledPlugins(runner: currentEnv.runner)
-                return (vInfo, pErr, pf, st, dl, ap, vk, gl, fxc, fxp)
+                return (vInfo, pErr, pf, bState, meReg, st, dl, ap, vk, gl, fxc, fxp)
             }.value
 
             guard let self else { return }
             self.verifiedPayload = snap.vInfo
             self.payloadError = snap.pErr
             self.preflight = snap.pf
+            self.installedBundleState = snap.bState
+            if !self.keepFsSipEditedByUser {
+                self.keepFsSipUnlockedInBootKC = OpenCoreValidator.shouldWarnBootKCSelfLockout(
+                    installMode: .bootkc,
+                    bundleState: snap.bState,
+                    sip: snap.pf?.sip
+                )
+            }
             self.runtimeStatus = snap.st
+            if snap.meReg.attempted {
+                self.appendLog("MediaExtension: \(snap.meReg.message)")
+            }
+            if snap.st.mediaExtension.enabled && self.mediaExtensionActionFailed {
+                self.mediaExtensionActionFailed = false
+                self.mediaExtensionActionMessage = ""
+            }
             self.videoSelfcheckReport = nil
             self.denylistEntries = snap.dl
             self.appProfiles = snap.ap
@@ -505,7 +548,7 @@ final class GarnetAppModel: ObservableObject {
     }
 
     var requiresExperimentalNavi48Ack: Bool {
-        preflight?.requiresExperimentalNavi48Ack ?? (verifiedPayload?.targetSilicon == "navi48")
+        preflight?.requiresExperimentalNavi48Ack ?? false
     }
 
     func runInstall(dryRun: Bool) {
@@ -515,15 +558,79 @@ final class GarnetAppModel: ObservableObject {
         }
         let needsNavi48Ack = requiresExperimentalNavi48Ack
         if needsNavi48Ack && !allowExperimentalNavi48 {
-            appendLog("ERROR: Experimental Navi 48 (1002:7550 / 1002:7551) confirmation required before running install.")
+            appendLog("ERROR: Experimental Navi 48 (non-0xC0/0xC2 1002:7550 / non-kicker 1002:7551) confirmation required before running install.")
             return
         }
         var args = ["install", "--payload", pURL.path]
         if selectedInstallMode == .bootkc { args.append(contentsOf: ["--mode", OpenCoreInstallMode.bootkc.rawValue]) }
-        if installVulkanICD { args.append("--with-vulkan") }
+        args.append(installVulkanICD ? "--with-vulkan" : "--without-vulkan")
         if needsNavi48Ack { args.append("--experimental-navi48") }
         if dryRun { args.append("--dry-run") }
-        runCLI(args: args, requiresAdmin: !dryRun, title: dryRun ? "Install Dry-Run" : "Install / Upgrade Driver")
+        if dryRun {
+            runCLI(args: args, requiresAdmin: false, title: "Install Dry-Run")
+        } else {
+            let wasBootKC = (selectedInstallMode == .bootkc)
+            runCLI(args: args, requiresAdmin: true, title: "Install / Upgrade Driver") { [weak self] in
+                if wasBootKC {
+                    self?.justCompletedBootKCInstall = true
+                }
+                self?.handlePostInstallMediaExtension()
+            }
+        }
+    }
+
+    func openMediaExtensionSettings() {
+        if let url = URL(string: GarnetPaths.mediaExtensionSettingsURL) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func registerMediaExtension() {
+        guard !isRegisteringMediaExtension else { return }
+        isRegisteringMediaExtension = true
+        mediaExtensionActionFailed = false
+        mediaExtensionActionMessage = "Registering Garnet Video Decoder with macOS..."
+        let currentEnv = env
+        Task { [weak self] in
+            let reg = await Task.detached {
+                DiagnosticsManager.registerMediaExtension(
+                    env: currentEnv,
+                    forceRegister: true,
+                    attemptEnable: true,
+                    overrideExplicitDisable: true
+                )
+            }.value
+            guard let self else { return }
+            self.isRegisteringMediaExtension = false
+            self.mediaExtensionActionFailed = !reg.status.enabled
+            self.mediaExtensionActionMessage = reg.message
+            self.appendLog("MediaExtension: \(reg.message)")
+            self.refreshAll()
+        }
+    }
+
+    private func handlePostInstallMediaExtension() {
+        let currentEnv = env
+        isRegisteringMediaExtension = true
+        Task { [weak self] in
+            let reg = await Task.detached {
+                DiagnosticsManager.registerMediaExtension(
+                    env: currentEnv,
+                    forceRegister: true,
+                    attemptEnable: true,
+                    overrideExplicitDisable: false
+                )
+            }.value
+            guard let self else { return }
+            self.isRegisteringMediaExtension = false
+            if reg.status.embedded {
+                self.showPostInstallMediaExtCard = true
+                self.mediaExtensionActionFailed = !reg.status.enabled
+                self.mediaExtensionActionMessage = reg.message
+                self.appendLog("MediaExtension: \(reg.message)")
+            }
+            self.refreshAll()
+        }
     }
 
     func runUninstall(dryRun: Bool) {
@@ -1084,6 +1191,28 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
+    func markKeepFsSipEditedByUser() {
+        keepFsSipEditedByUser = true
+    }
+
+    func setOpenCoreBootKCSipFsMode(unlockFs: Bool, at url: URL) {
+        sipActionFailed = false
+        do {
+            let res = try OpenCoreValidator.setBootKCSipFsMode(targetURL: url, unlockFs: unlockFs)
+            activeOpenCoreConfigURL = URL(fileURLWithPath: res.configPath)
+            sipActionFailed = false
+            sipActionMessage = res.message
+            if !unlockFs {
+                justCompletedBootKCInstall = false
+            }
+            appendLog(res.message)
+        } catch {
+            sipActionFailed = true
+            sipActionMessage = "Failed to update OpenCore SIP setting: \(error)"
+            appendLog("ERROR [SIP]: \(error)")
+        }
+    }
+
     func configureOpenCore(at url: URL) {
         ocError = nil
         ocConfigureResult = nil
@@ -1097,13 +1226,15 @@ final class GarnetAppModel: ObservableObject {
                 powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? powerOptions
             }
             let effectivePower = powerOptions.resolved()
+            let keepFsUnlocked = (selectedInstallMode == .bootkc) && keepFsSipUnlockedInBootKC
             let result = try OpenCoreValidator.configure(
                 targetURL: url,
                 mode: selectedOCMode,
                 amfiMode: selectedAMFIMode,
                 payloadURL: payloadURL,
                 powerOptions: effectivePower,
-                installMode: selectedInstallMode
+                installMode: selectedInstallMode,
+                keepFsSipUnlockedForInstall: keepFsUnlocked
             )
             powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? effectivePower
             powerOptionsInitializedFromConfig = true
@@ -1162,9 +1293,9 @@ final class GarnetAppModel: ObservableObject {
             experimentalDualDisplayEnabled = res.enabled
             dualDisplayToggleResult = res
             ocReport = res.report
-            appendLog("Dual Display (DP + HDMI) \(res.enabled ? "enabled" : "disabled") in \(res.configPath) (reboot required)")
+            appendLog("Dual Display (DP / HDMI) \(res.enabled ? "enabled" : "disabled") in \(res.configPath) (reboot required)")
         } catch {
-            dualDisplayToggleError = "Failed to update experimental dual-display setting: \(error)"
+            dualDisplayToggleError = "Failed to update dual-display setting: \(error)"
             appendLog("ERROR [Dual Display]: \(error)")
         }
     }
@@ -1371,7 +1502,26 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
-    private func runCLI(args: [String], requiresAdmin: Bool, title: String) {
+    func setFanSpeed(pct: Int) {
+        let args = GarnetFanControl.buildCLIArgsForSet(pct: pct)
+        runCLI(args: args, requiresAdmin: true, title: "Fan Speed (\(pct)%)") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
+    func resetFanAuto() {
+        let args = GarnetFanControl.buildCLIArgsForAuto()
+        runCLI(args: args, requiresAdmin: true, title: "Restore Auto Fan") { [weak self] in
+            self?.refreshAll()
+        }
+    }
+
+    private func runCLI(
+        args: [String],
+        requiresAdmin: Bool,
+        title: String,
+        onSuccess: (@MainActor () -> Void)? = nil
+    ) {
         guard let cliURL = Self.locateBundledCLI() else {
             appendLog("ERROR [\(title)]: Bundled garnetctl executable not found.")
             return
@@ -1400,7 +1550,11 @@ final class GarnetAppModel: ObservableObject {
                 self.appendLog("stderr: \(res.stderr.trimmingCharacters(in: .newlines))")
             }
             self.appendLog("\(title) exited with code \(res.exitCode).")
-            self.refreshAll()
+            if res.exitCode == 0, let onSuccess {
+                onSuccess()
+            } else {
+                self.refreshAll()
+            }
         }
     }
 

@@ -11,6 +11,13 @@ namespace amdgpu {
 
 namespace {
 
+// Guarded strictly by gKcqRingLock; tracks last successfully queued KCQ submit
+// to allow on-chip CS_PARTIAL_FLUSH for consecutive same-session/same-VMID submits
+// with zero external timeline waits and zero prior timeline signals.
+uint32_t gKcqLastSessionId = 0u;
+uint32_t gKcqLastVmid      = 0u;
+uint32_t gKcqLastNSigs     = 0u;
+
 uint32_t kcq_ring_write_locked(ComputeQueue &cq, const uint32_t *src, uint32_t dwords) {
     uint32_t *ring = static_cast<uint32_t *>(cq.ring_cpu);
     const uint32_t mask = cq.ring_ptr_mask;
@@ -18,27 +25,42 @@ uint32_t kcq_ring_write_locked(ComputeQueue &cq, const uint32_t *src, uint32_t d
         ring[static_cast<uint32_t>(cq.wptr) & mask] = src[i];
         ++cq.wptr;
     }
-    sysmem_wmb();
-    if (cq.wb_cpu) {
-        *reinterpret_cast<volatile uint64_t *>(
-            static_cast<uint8_t *>(cq.wb_cpu) + kCPWBOffsetWptr) = cq.wptr;
-        sysmem_wmb();
-    }
     return dwords;
 }
 
 } // namespace
 
+// Caller holds ScopedGfxOffGuard OUTSIDE gKcqRingLock.
 IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n) {
-    if (!gCtx || !gCtx->dev || !gCtx->kcq.inited || !gCtx->kcq.mapped || !dw || n == 0u || n > 512u) {
+    if (!gCtx || !gCtx->dev || !gCtx->kcq.inited || !gCtx->kcq.mapped || !gCtx->kcq.ring_cpu ||
+        !dw || n == 0u || n > 512u) {
         return kIOReturnNotReady;
     }
     auto &cq = gCtx->kcq;
-    const uint32_t rptr = cq.rptr_cpu ? *cq.rptr_cpu : 0u;
-    const uint32_t freeDw = ring_free64(rptr, cq.wptr, cq.ring_ptr_mask);
-    if (!ring_has_space(freeDw, n)) return kIOReturnBusy;
+    auto &dev = *gCtx->dev;
+    if (!dev.gfxoffAwakeForMmio()) return kIOReturnNotReady;
+    const uint64_t dbOff = static_cast<uint64_t>(cq.doorbell_index) * kCPDoorbellStride;
+    if (dev.bar2 == nullptr || dbOff > dev.bar2Size || 8ull > dev.bar2Size - dbOff) {
+        return (dev.bar2 == nullptr) ? kIOReturnNotReady : kIOReturnBadArgument;
+    }
 
-    if (n1c_irq_wait_enabled(gCtx) && rdna4native::irqwait::has_trailing_release_mem(dw, n)) {
+    const bool irqOn = n1c_irq_wait_enabled(gCtx);
+    const uint64_t t0 = n1c_now_ns();
+    for (;;) {
+        const uint64_t ep = n1c_irq_epoch();
+        sysmem_rmb();
+        const uint32_t rptr = cq.rptr_cpu ? (*cq.rptr_cpu & cq.ring_ptr_mask) : 0u;
+        const uint32_t freeDw = ring_free64(rptr, cq.wptr, cq.ring_ptr_mask);
+        const uint64_t emCheck = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
+        if (ring_has_space(freeDw, n) || kcq_seq_read() >= emCheck) break;
+        if (dev.graphicsPowerQuarantined()) return kIOReturnNotReady;
+        const uint64_t el = n1c_now_ns() - t0;
+        if (el >= kWaitCapNs) return kIOReturnBusy;
+        n1c_irq_relax(irqOn, el, kWaitCapNs - el, ep);
+    }
+
+    // Write all packet dwords first (with EOP IRQ bit set in-place) before publishing WPTR.
+    if (irqOn && rdna4native::irqwait::has_trailing_release_mem(dw, n)) {
         if (n > 8u) (void)kcq_ring_write_locked(cq, dw, n - 8u);
         uint32_t tail[8];
         memcpy(tail, dw + (n - 8u), sizeof(tail));
@@ -47,7 +69,22 @@ IOReturn kcq_ring_put_locked(const uint32_t *dw, uint32_t n) {
     } else {
         (void)kcq_ring_write_locked(cq, dw, n);
     }
-    WDOORBELL64(*gCtx->dev, static_cast<uint64_t>(cq.doorbell_index) * kCPDoorbellStride, cq.wptr);
+
+    // Pad WPTR to 8-dword fetch alignment for GFX12 MEC before publishing WB and ringing doorbell.
+    uint32_t *ring = static_cast<uint32_t *>(cq.ring_cpu);
+    while ((cq.wptr & 7ull) != 0ull) {
+        ring[static_cast<uint32_t>(cq.wptr) & cq.ring_ptr_mask] = cp_p3_nop1();
+        ++cq.wptr;
+    }
+    sysmem_wmb();
+    if (cq.wb_cpu) {
+        *reinterpret_cast<volatile uint64_t *>(
+            static_cast<uint8_t *>(cq.wb_cpu) + kCPWBOffsetWptr) = cq.wptr;
+        sysmem_wmb();
+    }
+    amdgpu_hdp_flush(dev);
+    WDOORBELL64(dev, dbOff, cq.wptr);
+    (void)RDOORBELL32(dev, dbOff);
     return kIOReturnSuccess;
 }
 
@@ -61,68 +98,106 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
     if (nWaits > RDNA4N_TIMELINE_MAX_DEPS || nSigs > RDNA4N_TIMELINE_MAX_DEPS) return kIOReturnBadArgument;
     if ((nWaits > 0u && !waits) || (nSigs > 0u && !sigs)) return kIOReturnBadArgument;
 
-    uint32_t pkt[448];
+    constexpr uint32_t kKcqPktCap = 448u;
+    uint32_t pkt[kKcqPktCap];
     const uint64_t seqAddr = gCtx->kcq.wb_bus + kWbOffsetComputeSeq;
     if ((seqAddr & 7ull) != 0ull) return kIOReturnBadArgument;
     if (hasFence && (fenceAddr & 7ull) != 0ull) return kIOReturnBadArgument;
 
+    uint64_t nextRaw = 0ull;
+    uint64_t taggedSeq = 0ull;
     // Independent sibling lock gKcqRingLock: executes in parallel with GFX gRingLock!
-    ScopedLock rl(gKcqRingLock);
-    if (__atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
-        return kIOReturnAborted;
+    // Acquire ScopedGfxOffGuard BEFORE gKcqRingLock so DisallowGfxOff never runs under ring lock.
+    {
+        ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+        if (!gfxGuard.ok()) return gfxGuard.status();
+        ScopedLock rl(gKcqRingLock);
+        if (__atomic_load_n(&s->faulted, __ATOMIC_ACQUIRE) || __atomic_load_n(&s->poisoned, __ATOMIC_ACQUIRE)) {
+            return kIOReturnAborted;
+        }
+        const uint64_t retired = kcq_seq_read();
+        const uint64_t prevEmitted = __atomic_load_n(&gKcqEmitted, __ATOMIC_RELAXED);
+        nextRaw = prevEmitted + 1ull;
+        taggedSeq = seq_with_ring(nextRaw, true);
+
+        uint32_t k = 0u;
+        // MEC MQD sets UNORD_DISPATCH=1 (required on GFX12 to avoid mixed GFX/compute lockups):
+        // drain prior compute waves before GFX12 ACQUIRE_MEM via on-chip CS_PARTIAL_FLUSH for
+        // back-to-back same-session/same-VMID submits without external waits or prior timeline
+        // signals; keep full WAIT_REG_MEM64(seqAddr, prevEmitted) on all other boundaries.
+        if (prevEmitted > retired) {
+            const uint32_t pn = garnet_kcq_emit_pipeline_sync(
+                pkt + k, kKcqPktCap - k, seqAddr, prevEmitted, retired,
+                gKcqLastSessionId, s->id, gKcqLastVmid, vmid, nWaits, gKcqLastNSigs);
+            if (pn == 0u) return kIOReturnBadArgument;
+            k += pn;
+        }
+        for (uint32_t i = 0u; i < nWaits; ++i) {
+            if (k + GARNET_PM4_WAIT_REG_MEM64_DW > kKcqPktCap) return kIOReturnBadArgument;
+            const uint32_t wn = garnet_pm4_wait_reg_mem64(pkt + k, waits[i].wb_gpu_addr, waits[i].value);
+            if (wn == 0u) return kIOReturnBadArgument;
+            k += wn;
+        }
+        // Unconditionally invalidate GFX12 GL2/GLV/GLK/GLI before IB execution so MEC sees
+        // prior GFX/host/CPU-synced writes even when timeline waits were already satisfied (nWaits==0).
+        {
+            const uint32_t an = garnet_pm4_acquire_mem_sync(pkt + k, kKcqPktCap - k, true);
+            if (an == 0u) return kIOReturnBadArgument;
+            k += an;
+        }
+
+        for (uint32_t i = 0u; i < nIbs; ++i) {
+            if (k + 4u > kKcqPktCap) return kIOReturnBadArgument;
+            pkt[k++] = cp_p3(kP3_INDIRECT_BUFFER, 2u);
+            pkt[k++] = static_cast<uint32_t>(ibVa[i] & 0xFFFFFFFFull);
+            pkt[k++] = static_cast<uint32_t>(ibVa[i] >> 32);
+            pkt[k++] = kP3_INDIRECT_BUFFER_VALID | (ibBytes[i] >> 2) | (vmid << 24);
+        }
+
+        if (hasFence) {
+            if (k + GARNET_PM4_RELEASE_MEM64_DW > kKcqPktCap) return kIOReturnBadArgument;
+            k += garnet_pm4_release_mem64(pkt + k, fenceAddr, taggedSeq, false);
+        }
+
+        for (uint32_t i = 0u; i < nSigs; ++i) {
+            if (k + GARNET_PM4_RELEASE_MEM64_DW > kKcqPktCap) return kIOReturnBadArgument;
+            const uint32_t sn = garnet_pm4_release_mem64(pkt + k, sigs[i].wb_gpu_addr, sigs[i].value, false);
+            if (sn == 0u) return kIOReturnBadArgument;
+            k += sn;
+        }
+
+        if (k + GARNET_PM4_RELEASE_MEM64_DW > kKcqPktCap) return kIOReturnBadArgument;
+        k += garnet_pm4_release_mem64(pkt + k, seqAddr, nextRaw, false);
+
+        const IOReturn prc = kcq_ring_put_locked(pkt, k);
+        if (prc != kIOReturnSuccess) return prc;
+
+        gKcqLastSessionId = s->id;
+        gKcqLastVmid      = vmid;
+        gKcqLastNSigs     = nSigs;
+        // Kick gKcqHang and record owner BEFORE publishing gKcqEmitted so a concurrent
+        // hang_poll() on cold start or post-idle never sees nextRaw with stale tProgress.
+        const uint64_t kickNs = n1c_now_ns();
+        rdna4native::g2::owner_note(gKcqOwners, nextRaw, static_cast<uint8_t>(s->slot), s->id,
+                                    0ull, static_cast<uint8_t>(vmid), kickNs);
+        ring_note_submit_stamp(taggedSeq, s->slot, kickNs);
+        {
+            ScopedLock hl(gHangLock);
+            hang_kick(gKcqHang, retired, nextRaw - 1ull, kickNs);
+        }
+        __atomic_store_n(&gKcqEmitted, nextRaw, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&gKcqSubmitCount, 1ull, __ATOMIC_RELAXED);
     }
-    const uint64_t retired = kcq_seq_read();
-    const uint64_t nowNs = n1c_now_ns();
-    const uint64_t nextRaw = __atomic_load_n(&gKcqEmitted, __ATOMIC_RELAXED) + 1ull;
-    const uint64_t taggedSeq = seq_with_ring(nextRaw, true);
 
-    uint32_t k = 0u;
-    for (uint32_t i = 0u; i < nWaits; ++i) {
-        if (k + GARNET_PM4_WAIT_REG_MEM64_DW > 448u) return kIOReturnBadArgument;
-        const uint32_t wn = garnet_pm4_wait_reg_mem64(pkt + k, waits[i].wb_gpu_addr, waits[i].value);
-        if (wn == 0u) return kIOReturnBadArgument;
-        k += wn;
-    }
-
-    for (uint32_t i = 0u; i < nIbs; ++i) {
-        if (k + 4u > 448u) return kIOReturnBadArgument;
-        pkt[k++] = cp_p3(kP3_INDIRECT_BUFFER, 2u);
-        pkt[k++] = static_cast<uint32_t>(ibVa[i] & 0xFFFFFFFFull);
-        pkt[k++] = static_cast<uint32_t>(ibVa[i] >> 32);
-        pkt[k++] = kP3_INDIRECT_BUFFER_VALID | (ibBytes[i] >> 2) | (vmid << 24);
-    }
-
-    if (hasFence) {
-        if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
-        k += garnet_pm4_release_mem64(pkt + k, fenceAddr, taggedSeq, false);
-    }
-
-    for (uint32_t i = 0u; i < nSigs; ++i) {
-        if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
-        const uint32_t sn = garnet_pm4_release_mem64(pkt + k, sigs[i].wb_gpu_addr, sigs[i].value, false);
-        if (sn == 0u) return kIOReturnBadArgument;
-        k += sn;
-    }
-
-    if (k + GARNET_PM4_RELEASE_MEM64_DW > 448u) return kIOReturnBadArgument;
-    k += garnet_pm4_release_mem64(pkt + k, seqAddr, nextRaw, false);
-
-    const IOReturn prc = kcq_ring_put_locked(pkt, k);
-    if (prc != kIOReturnSuccess) return prc;
-
-    __atomic_store_n(&gKcqEmitted, nextRaw, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&gKcqSubmitCount, 1ull, __ATOMIC_RELAXED);
-    rdna4native::g2::owner_note(gKcqOwners, nextRaw, static_cast<uint8_t>(s->slot), s->id,
-                                0ull, static_cast<uint8_t>(vmid), nowNs);
-    ring_note_submit_stamp(taggedSeq, s->slot, nowNs);
+    // Acquire gVmidLock ONLY after releasing gKcqRingLock (canonical order: gVmidLock -> gKcqRingLock).
     if (!s->ws) {
         ScopedLock vl(gVmidLock);
-        gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainCompute, nextRaw);
+        if (gVmidPool.ownerOf(vmid) == reinterpret_cast<uintptr_t>(s)) {
+            gVmidPool.noteSubmit(vmid, rdna4vmid::kDomainCompute, nextRaw);
+        }
     }
-    {
-        ScopedLock hl(gHangLock);
-        hang_kick(gKcqHang, retired, nextRaw - 1ull, nowNs);
-    }
+
+    smu_idle_dpm_note_activity(/*canBlock=*/false, /*heavy=*/true);
 
     uint64_t nowAbs = 0ull;
     clock_get_uptime(&nowAbs);
@@ -154,6 +229,7 @@ IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
         account_retired_kcq(retired, nowNs);
 
         if (retired >= rawTarget) {
+            n1c_hdp_invalidate_ring(kHdpRingKcq, retired);
             ScopedLock hl(gHangLock);
             hang_note(gKcqHang, retired, __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE), nowNs);
             return kIOReturnSuccess;
@@ -163,7 +239,9 @@ IOReturn kcq_wait(uint64_t rawTarget, uint64_t timeoutNs, uint64_t *outRetired,
 
         const uint64_t elapsed = (nowNs >= startNs) ? (nowNs - startNs) : 0ull;
         if (elapsed >= capNs) {
-            __atomic_fetch_add(&gKcqTimeoutCount, 1ull, __ATOMIC_RELAXED);
+            if (capNs > 0ull) {
+                __atomic_fetch_add(&gKcqTimeoutCount, 1ull, __ATOMIC_RELAXED);
+            }
             if (capNs >= kHangNs) {
                 return hang_from_wait(1u, kMaxSessions, 0u, "kcq-wait-timeout");
             }
@@ -179,86 +257,176 @@ IOReturn kcq_recover(const char *why, uint32_t suspectSlot, uint32_t suspectId) 
         return kIOReturnAborted;
     }
 
-    ScopedLock rl(gKcqRingLock);
-    ++gKcqResetStat.attempts;
-    const uint64_t emitted = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
-    const uint64_t retired = kcq_seq_read();
+    const bool isDiag = (why != nullptr && strcmp(why, "g1-diag-kcq") == 0);
+
+    uint64_t emitted = 0ull;
     uint32_t guiltySlot = suspectSlot;
     uint32_t guiltyId   = suspectId;
-    if (guiltySlot >= kMaxSessions) {
-        const rdna4native::g2::Guilty g = rdna4native::g2::guilty_of(gKcqOwners, retired, emitted);
-        if (g.known && g.slot != rdna4native::g2::kOwnerKernel && g.slot < kMaxSessions) {
-            guiltySlot = g.slot;
-            guiltyId   = g.sessId;
+    bool guiltyKnown = false;
+    uint64_t priorAttempts = 0ull;
+    {
+        ScopedLock rl(gKcqRingLock);
+        emitted = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
+        const uint64_t retired = kcq_seq_read();
+        if (!isDiag && retired >= emitted) {
+            ScopedLock hl(gHangLock);
+            gKcqHang.hung        = false;
+            gKcqHang.lastRetired = retired;
+            gKcqHang.tProgress   = n1c_now_ns();
+            return kIOReturnSuccess;
+        }
+        priorAttempts = gG2Stat.attempts + gKcqResetStat.attempts;
+        if (guiltySlot < kMaxSessions && guiltyId != 0u) {
+            guiltyKnown = true;
+        } else {
+            const rdna4native::g2::Guilty g = rdna4native::g2::guilty_of(gKcqOwners, retired, emitted);
+            if (g.known && g.slot != rdna4native::g2::kOwnerKernel && g.slot < kMaxSessions) {
+                guiltyKnown = true;
+                guiltySlot  = g.slot;
+                guiltyId    = g.sessId;
+            }
         }
     }
 
-    // Poison guilty session atomically so subsequent submissions from it are refused.
-    if (guiltySlot < kMaxSessions && guiltyId != 0u) {
-        Session *gs = __atomic_load_n(&gSlot[guiltySlot], __ATOMIC_ACQUIRE);
-        if (gs && __atomic_load_n(&gs->id, __ATOMIC_ACQUIRE) == guiltyId) {
+    Session *gs = (guiltyKnown && guiltySlot < kMaxSessions && guiltyId != 0u)
+                      ? __atomic_load_n(&gSlot[guiltySlot], __ATOMIC_ACQUIRE)
+                      : nullptr;
+    const bool isUser = (gs != nullptr && gs->open &&
+                         __atomic_load_n(&gs->id, __ATOMIC_ACQUIRE) == guiltyId);
+    const bool isWs = isUser && gs->ws;
+
+    if (!isDiag) {
+        const uint32_t act = rdna4native::g2::kcq_stall_action_budgeted(
+            gCtx->kcq.mapped, guiltyKnown, guiltySlot, isUser, isWs,
+            mes_timeout_seen(), /*g1Holds=*/false, priorAttempts);
+        if (act != rdna4native::g2::kStallRecover) {
+            AMDGPU_LOG("native", "kcq_recover: latching HUNG (why=%s slot=%u id=%u ws=%u attempts=%llu)",
+                       why ? why : "?", guiltySlot, guiltyId, isWs ? 1u : 0u,
+                       static_cast<unsigned long long>(priorAttempts));
+            hang_announce(why ? why : "kcq-stall-latch");
+            return kIOReturnAborted;
+        }
+    }
+
+    if (isUser && gs->isApp && gs->appKey != 0ull) {
+        n1c_video_strike(gs->appKey);
+    }
+
+    const char *failTag = nullptr;
+    {
+        ScopedGfxOffGuard gfxGuard(*gCtx->dev);
+        if (!gfxGuard.ok()) {
+            ++gKcqResetStat.attempts;
+            __atomic_fetch_add(&gKcqRecoverFailCount, 1ull, __ATOMIC_RELAXED);
+            AMDGPU_LOG("native", "kcq_recover: GFXOFF guard failed (%#x)", gfxGuard.status());
+            hang_announce("kcq-gfxoff-failed");
+            return kIOReturnAborted;
+        }
+
+        // Poison guilty session and park its VMID under gVmidLock BEFORE taking gKcqRingLock.
+        if (isUser) {
             __atomic_store_n(&gs->poisoned, true, __ATOMIC_RELEASE);
             __atomic_store_n(&gs->guilty, true, __ATOMIC_RELEASE);
+            ScopedLock vl(gVmidLock);
+            const uint32_t bv = __atomic_load_n(&gs->boundVmid, __ATOMIC_ACQUIRE);
+            const bool stillOwns = (bv != 0u) &&
+                (gs->ws ? (bv == kNativeVmid)
+                        : (gVmidPool.ownerOf(bv) == reinterpret_cast<uintptr_t>(gs)));
+            if (stillOwns && gParkRootPa != 0ull) {
+                (void)program_root_locked(bv, gParkRootPa);
+            }
+        }
+
+        ScopedLock rl(gKcqRingLock);
+        gKcqLastSessionId = 0u;
+        gKcqLastVmid      = 0u;
+        gKcqLastNSigs     = 0u;
+        ++gKcqResetStat.attempts;
+        emitted = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
+
+        auto &dev = *gCtx->dev;
+        auto &cq  = gCtx->kcq;
+        auto &mes = gCtx->mes;
+
+        // 1. MES RESET + REMOVE_QUEUE (mes_reset_legacy_compute_queue performs both atomically).
+        //    Outer gfxGuard already holds GFXOFF disallowed; pass callerHoldsGfxOff=true so
+        //    MES/CP helpers never nest SmuSeq inside gKcqRingLock.
+        const kern_return_t resetKr = mes_reset_legacy_compute_queue(
+            dev, mes, cq.pipe, cq.queue, cq.doorbell_index, /*callerHoldsGfxOff=*/true);
+        if (resetKr != kIOReturnSuccess) {
+            ++gKcqResetStat.failRemove;
+            __atomic_fetch_add(&gKcqRecoverFailCount, 1ull, __ATOMIC_RELAXED);
+            failTag = "kcq-reset-failed";
+        }
+
+        if (!failTag) {
+            // 2. Refill ring with Type-3 NOPs (never 0x00000000 Type-0 register writes) & advance seqno.
+            cq.mapped = false;
+            gCtx->kcqMapped = false;
+            if (cq.ring_cpu) {
+                auto *ring = static_cast<volatile uint32_t *>(cq.ring_cpu);
+                for (uint32_t i = 0u; i < cq.ring_size_dwords; ++i) {
+                    ring[i] = cp_p3_nop1();
+                }
+                sysmem_wmb();
+            }
+            cq.wptr = 0ull;
+            if (cq.rptr_cpu) *cq.rptr_cpu = 0u;
+            if (cq.wb_cpu) {
+                *reinterpret_cast<volatile uint64_t *>(
+                    static_cast<uint8_t *>(cq.wb_cpu) + kCPWBOffsetWptr) = 0ull;
+            }
+            if (volatile uint64_t *slot = kcq_seq_slot()) {
+                *slot = emitted;
+                sysmem_wmb();
+            }
+            __atomic_store_n(&gKcqRetired, emitted, __ATOMIC_RELEASE);
+
+            // 3. Rebuild MQD, publish to VRAM, and re-map via MES ADD_QUEUE.
+            const kern_return_t mqdKr = cp_compute_mqd_init(dev, cq);
+            const kern_return_t pubKr = (mqdKr == kIOReturnSuccess) ? cp_compute_mqd_publish(dev, cq) : mqdKr;
+            const kern_return_t mapKr = (pubKr == kIOReturnSuccess)
+                ? cp_compute_queue_map_mes(dev, cq, mes, /*callerHoldsGfxOff=*/true)
+                : pubKr;
+            if (mapKr != kIOReturnSuccess) {
+                ++gKcqResetStat.failMap;
+                __atomic_fetch_add(&gKcqRecoverFailCount, 1ull, __ATOMIC_RELAXED);
+                failTag = "kcq-remap-failed";
+            } else {
+                gCtx->kcqMapped = true;
+            }
+        }
+
+        if (!failTag) {
+            // 4. Verify restored queue with a quick fence probe.
+            const kern_return_t probeKr = cp_compute_queue_test(dev, cq, 500000ull);
+            if (probeKr != kIOReturnSuccess) {
+                ++gKcqResetStat.failProbe;
+                __atomic_fetch_add(&gKcqRecoverFailCount, 1ull, __ATOMIC_RELAXED);
+                failTag = "kcq-probe-failed";
+            }
+        }
+
+        if (!failTag) {
+            const uint64_t recNowNs = n1c_now_ns();
+            {
+                ScopedLock hl(gHangLock);
+                gKcqHang.hung        = false;
+                gKcqHang.lastRetired = emitted;
+                gKcqHang.tProgress   = recNowNs;
+            }
+            ++gKcqResetStat.ok;
+            __atomic_fetch_add(&gKcqRecoverCount, 1ull, __ATOMIC_RELAXED);
+            garnet_telem::ring_acct_reset(gKcqAcct, emitted, recNowNs);
         }
     }
 
-    auto &dev = *gCtx->dev;
-    auto &cq  = gCtx->kcq;
-    auto &mes = gCtx->mes;
-
-    // 1. MES RESET legacy compute queue.
-    const kern_return_t resetKr = mes_reset_legacy_compute_queue(
-        dev, mes, cq.pipe, cq.queue, cq.doorbell_index);
-    const uint32_t removeFlags = mes_remove_after_reset_flags(
-        resetKr == kIOReturnSuccess, mes.sched_version);
-
-    // 2. MES REMOVE_QUEUE.
-    const kern_return_t rmKr = mes_remove_hw_queue_flags(
-        dev, mes, kMESQueueType_COMPUTE, cq.pipe, cq.queue, cq.doorbell_index, removeFlags);
-    if (rmKr != kIOReturnSuccess) {
-        ++gKcqResetStat.failRemove;
-        __atomic_fetch_add(&gKcqRecoverFailCount, 1ull, __ATOMIC_RELAXED);
-        hang_announce("kcq-remove-failed");
+    // Release gKcqRingLock BEFORE hang_announce / timeline completion / n1c_irq_notify to avoid AB-BA lock inversion.
+    if (failTag) {
+        hang_announce(failTag);
         return kIOReturnAborted;
     }
-
-    // 3. Scrub ring & advance seqno writeback slot to emitted so waiters unblock cleanly.
-    if (cq.ring_cpu) bzero(cq.ring_cpu, cq.ring_size_dwords * sizeof(uint32_t));
-    cq.wptr = 0ull;
-    if (cq.rptr_cpu) *cq.rptr_cpu = 0u;
-    if (cq.wb_cpu) {
-        *reinterpret_cast<volatile uint64_t *>(
-            static_cast<uint8_t *>(cq.wb_cpu) + kCPWBOffsetWptr) = 0ull;
-    }
-    if (volatile uint64_t *slot = kcq_seq_slot()) {
-        *slot = emitted;
-        sysmem_wmb();
-    }
-    __atomic_store_n(&gKcqRetired, emitted, __ATOMIC_RELEASE);
-
-    // 4. Rebuild MQD, publish to VRAM, and re-map via MES ADD_QUEUE.
-    const kern_return_t mqdKr = cp_compute_mqd_init(dev, cq);
-    const kern_return_t pubKr = (mqdKr == kIOReturnSuccess) ? cp_compute_mqd_publish(dev, cq) : mqdKr;
-    const kern_return_t mapKr = (pubKr == kIOReturnSuccess) ? cp_compute_queue_map_mes(dev, cq, mes) : pubKr;
-    if (mapKr != kIOReturnSuccess) {
-        ++gKcqResetStat.failMap;
-        __atomic_fetch_add(&gKcqRecoverFailCount, 1ull, __ATOMIC_RELAXED);
-        hang_announce("kcq-remap-failed");
-        return kIOReturnAborted;
-    }
-
-    // 5. Verify restored queue with a quick fence probe.
-    const kern_return_t probeKr = cp_compute_queue_test(dev, cq, 500000ull);
-    if (probeKr != kIOReturnSuccess) {
-        ++gKcqResetStat.failProbe;
-        __atomic_fetch_add(&gKcqRecoverFailCount, 1ull, __ATOMIC_RELAXED);
-        hang_announce("kcq-probe-failed");
-        return kIOReturnAborted;
-    }
-
-    ++gKcqResetStat.ok;
-    __atomic_fetch_add(&gKcqRecoverCount, 1ull, __ATOMIC_RELAXED);
-    garnet_telem::ring_acct_reset(gKcqAcct, emitted, n1c_now_ns());
+    gTimelineMgr.completeOnRingReset(/*ringKind=*/1u, emitted);
     n1c_irq_notify();
     AMDGPU_LOG("native", "kcq_recover OK why=%s guiltySlot=%u id=%u", why ? why : "?", guiltySlot, guiltyId);
     return kIOReturnSuccess;

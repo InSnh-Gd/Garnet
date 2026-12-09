@@ -46,6 +46,15 @@
 extern "C" {
 #endif
 
+/* Flush x86_64 write-combining (WC) buffers before cross-core reads or GPU doorbells. */
+static inline void gm_wc_sfence(void) {
+#if defined(__x86_64__) || defined(__amd64__) || defined(_M_X64)
+    __asm__ volatile("sfence" ::: "memory");
+#else
+    atomic_thread_fence(memory_order_release);
+#endif
+}
+
 /* Acyclic lock hierarchy (Ranks 1..5). Lower rank must always be acquired before higher rank. */
 typedef enum {
     GM_LOCK_RANK_NONE     = 0,
@@ -71,10 +80,8 @@ typedef struct {
     uint32_t       depth;
 } gm_lock_tls_t;
 
-static inline gm_lock_tls_t *gm_lock_tls(void) {
-    static _Thread_local gm_lock_tls_t tls;
-    return &tls;
-}
+/* Single per-thread lock-rank stack defined in gm_vk_device.c so all TUs share one stack. */
+gm_lock_tls_t *gm_lock_tls(void);
 
 static inline void gm_mutex_init(gm_mutex_t *m, gm_lock_rank_t rank, const char *name) {
     pthread_mutex_init(&m->mu, NULL);
@@ -86,6 +93,17 @@ static inline void gm_mutex_destroy(gm_mutex_t *m) {
     pthread_mutex_destroy(&m->mu);
 }
 
+/* Compile out acyclic lock-rank stack checks in RDNA4_RELEASE=1 unless
+ * GARNET_LOCK_RANK_CHECK is defined. Outer gm_mutex_t locks still maintain
+ * per-thread depth so gm_memory_pool defers retire callbacks while any ranked
+ * mutex is held; leaf gm_fast_mutex_t skips TLS completely on the release path. */
+#if defined(RDNA4_RELEASE) && RDNA4_RELEASE && !defined(GARNET_LOCK_RANK_CHECK)
+#  define GM_LOCK_RANK_CHECK_ENABLED 0
+#else
+#  define GM_LOCK_RANK_CHECK_ENABLED 1
+#endif
+
+#if GM_LOCK_RANK_CHECK_ENABLED
 static GM_COLD void gm_lock_order_abort(const char *acq_name, gm_lock_rank_t acq_rank,
                                         const char *held_name, gm_lock_rank_t held_rank) {
     fprintf(stderr,
@@ -131,15 +149,43 @@ static inline void gm_lock_rank_pop(gm_lock_rank_t rank) {
         }
     }
 }
+#else
+static inline void gm_lock_rank_enter(gm_lock_rank_t rank, const char *name) {
+    (void)rank;
+    (void)name;
+}
+
+static inline void gm_lock_rank_push(gm_lock_rank_t rank, const char *name) {
+    (void)rank;
+    (void)name;
+}
+
+static inline void gm_lock_rank_pop(gm_lock_rank_t rank) {
+    (void)rank;
+}
+#endif
 
 static inline void gm_mutex_lock(gm_mutex_t *m) {
     gm_lock_rank_enter(m->rank, m->name);
     pthread_mutex_lock(&m->mu);
+#if GM_LOCK_RANK_CHECK_ENABLED
     gm_lock_rank_push(m->rank, m->name);
+#else
+    if (m->rank != GM_LOCK_RANK_NONE) {
+        gm_lock_tls()->depth++;
+    }
+#endif
 }
 
 static inline void gm_mutex_unlock(gm_mutex_t *m) {
+#if GM_LOCK_RANK_CHECK_ENABLED
     gm_lock_rank_pop(m->rank);
+#else
+    if (m->rank != GM_LOCK_RANK_NONE) {
+        gm_lock_tls_t *tls = gm_lock_tls();
+        if (tls->depth > 0u) tls->depth--;
+    }
+#endif
     pthread_mutex_unlock(&m->mu);
 }
 
@@ -158,6 +204,12 @@ typedef struct {
     gm_lock_rank_t  rank;
     const char     *name;
 } gm_fast_mutex_t;
+
+#ifdef __APPLE__
+#  define GM_FAST_MUTEX_STATIC_INIT(r, n) { OS_UNFAIR_LOCK_INIT, (r), (n) }
+#else
+#  define GM_FAST_MUTEX_STATIC_INIT(r, n) { PTHREAD_MUTEX_INITIALIZER, (r), (n) }
+#endif
 
 static inline void gm_fast_mutex_init(gm_fast_mutex_t *m, gm_lock_rank_t rank, const char *name) {
 #ifdef __APPLE__
@@ -196,7 +248,16 @@ static inline GM_HOT void gm_fast_mutex_unlock(gm_fast_mutex_t *m) {
 #endif
 }
 
+static inline void gm_fast_mutex_scope_unlock(gm_fast_mutex_t **mp) {
+    if (mp && *mp) gm_fast_mutex_unlock(*mp);
+}
+
+#define GM_FAST_MUTEX_GUARD(var, mu_ptr) \
+    gm_fast_mutex_t *var __attribute__((cleanup(gm_fast_mutex_scope_unlock), unused)) = (mu_ptr); \
+    if (var) gm_fast_mutex_lock(var)
+
 #ifdef GM_HAS_VULKAN
+#include "gm_radv_darwin_abi.h"
 /* Complete Vulkan dispatch table injected from either libvulkan_radeon or Mock VkDevice. */
 typedef struct gm_vk_dispatch {
     PFN_vkGetInstanceProcAddr                        get_instance_proc_addr;
@@ -209,10 +270,13 @@ typedef struct gm_vk_dispatch {
     PFN_vkGetPhysicalDeviceFeatures                  get_pd_features;
     PFN_vkGetPhysicalDeviceFeatures2                 get_pd_features2;
     PFN_vkGetPhysicalDeviceMemoryProperties          get_pd_memory_properties;
+    PFN_vkGetPhysicalDeviceMemoryProperties2         get_pd_memory_properties2;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties     get_pd_queue_family_properties;
     PFN_vkEnumerateDeviceExtensionProperties         enumerate_device_ext_properties;
     PFN_vkGetPhysicalDeviceFormatProperties          get_pd_format_properties;
+    PFN_vkGetPhysicalDeviceFormatProperties2         get_pd_format_properties2;
     PFN_vkGetPhysicalDeviceImageFormatProperties     get_pd_image_format_properties;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2    get_pd_image_format_properties2;
     PFN_vkCreateDevice                               create_device;
     PFN_vkDestroyDevice                              destroy_device;
     PFN_vkGetDeviceQueue                             get_device_queue;
@@ -262,6 +326,7 @@ typedef struct gm_vk_dispatch {
     PFN_vkCreateComputePipelines                     create_compute_pipelines;
     PFN_vkDestroyPipeline                            destroy_pipeline;
     PFN_vkCreateDescriptorPool                       create_descriptor_pool;
+    PFN_vkResetDescriptorPool                        reset_descriptor_pool;
     PFN_vkDestroyDescriptorPool                      destroy_descriptor_pool;
     PFN_vkAllocateDescriptorSets                     allocate_descriptor_sets;
     PFN_vkUpdateDescriptorSets                       update_descriptor_sets;
@@ -326,6 +391,8 @@ typedef struct gm_vk_dispatch {
     PFN_vkCmdBeginQuery                              cmd_begin_query;
     PFN_vkCmdEndQuery                                cmd_end_query;
     PFN_vkCmdCopyQueryPoolResults                    cmd_copy_query_pool_results;
+    PFN_vkCmdWriteTimestamp                          cmd_write_timestamp;
+    PFN_vkCmdWriteTimestamp2                         cmd_write_timestamp2;
     PFN_vkGetMemoryHostPointerPropertiesEXT          get_mem_host_ptr_props;
     PFN_vkCopyMemoryToImageEXT                       copy_memory_to_image;
     PFN_vkCopyImageToMemoryEXT                       copy_image_to_memory;
@@ -365,6 +432,11 @@ typedef struct gm_vk_dispatch {
     PFN_vkReleaseCapturedPipelineDataKHR             release_captured_pipeline_data;
 #endif
     void (*radv_set_service_class)(const char *service_class);
+    gm_radv_export_compute_pm4_v1_fn       radv_export_compute_pm4_v1;
+    gm_radv_export_timeline_syncobj_v1_fn  radv_export_timeline_syncobj_v1;
+    gm_radv_import_timeline_syncobj_v1_fn  radv_import_timeline_syncobj_v1;
+    gm_radv_submit_compute_pm4_v1_fn       radv_submit_compute_pm4_v1;
+    gm_radv_wait_seqno_v1_fn               radv_wait_seqno_v1;
 } gm_vk_dispatch_t;
 #endif /* GM_HAS_VULKAN */
 

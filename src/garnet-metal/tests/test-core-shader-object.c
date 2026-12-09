@@ -35,6 +35,7 @@ static void cleanup_dir(const char *dir) {
 static void test_per_stage_lifecycle_and_binary_cache(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    /* Default-ON for non-WS without setting GARNET_SHADER_OBJECT=1. */
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -190,6 +191,7 @@ static void test_per_stage_lifecycle_and_binary_cache(void) {
 static void test_lru_eviction_and_eds3_dirty_tracking(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -213,6 +215,7 @@ static void test_lru_eviction_and_eds3_dirty_tracking(void) {
         VkShaderEXT sh = VK_NULL_HANDLE;
         assert(gm_so_get_or_create_stage(&mgr, &d, &sh, NULL) == VK_SUCCESS);
         assert(sh != VK_NULL_HANDLE);
+        gm_so_release_stage(&mgr, sh);
     }
     assert(mgr.evictions == 16u);
     assert(mgr.deferred_retirements == 16u);
@@ -224,6 +227,44 @@ static void test_lru_eviction_and_eds3_dirty_tracking(void) {
     assert(gm_so_mgr_reap(&mgr, 10u) == 16u);
     assert(mgr.reaped_shaders == 16u);
     assert(mock_vk_live_count(&mv, 8u) == GM_SO_CACHE_CAP);
+
+    /* Refcount pin regression: when all GM_SO_CACHE_CAP entries are actively held
+     * (refcnt > 0), LRU eviction MUST refuse to evict them (no UAF on live PSOs). */
+    {
+        gm_so_mgr_t pinned_mgr;
+        gm_so_mgr_init(&pinned_mgr, &dev);
+        VkShaderEXT pinned[GM_SO_CACHE_CAP];
+        for (uint32_t i = 0u; i < GM_SO_CACHE_CAP; ++i) {
+            uint32_t spv[4] = { 0x07230203u, 0x00010500u, 0x10000u + i, i ^ 0xA5A5A5A5u };
+            gm_so_stage_desc_t d = {
+                .stage = GM_SO_STAGE_FRAGMENT,
+                .spirv_words = spv, .spirv_bytes = sizeof(spv),
+                .entry_point = "main", .layout_hash = 0x10000u + i,
+            };
+            assert(gm_so_get_or_create_stage(&pinned_mgr, &d, &pinned[i], NULL) == VK_SUCCESS);
+            assert(pinned[i] != VK_NULL_HANDLE);
+        }
+        uint32_t extra_spv[4] = { 0x07230203u, 0x00010500u, 0x99999u, 0x11111u };
+        gm_so_stage_desc_t extra_d = {
+            .stage = GM_SO_STAGE_FRAGMENT,
+            .spirv_words = extra_spv, .spirv_bytes = sizeof(extra_spv),
+            .entry_point = "main", .layout_hash = 0x99999u,
+        };
+        VkShaderEXT extra_sh = VK_NULL_HANDLE;
+        assert(gm_so_get_or_create_stage(&pinned_mgr, &extra_d, &extra_sh, NULL) == VK_ERROR_OUT_OF_POOL_MEMORY);
+        assert(extra_sh == VK_NULL_HANDLE);
+        assert(pinned_mgr.evictions == 0u);
+        /* Releasing one slot makes it eligible for eviction without touching pinned entries. */
+        gm_so_release_stage(&pinned_mgr, pinned[0]);
+        assert(gm_so_get_or_create_stage(&pinned_mgr, &extra_d, &extra_sh, NULL) == VK_SUCCESS);
+        assert(extra_sh != VK_NULL_HANDLE);
+        assert(pinned_mgr.evictions == 1u);
+        gm_so_release_stage(&pinned_mgr, extra_sh);
+        for (uint32_t i = 1u; i < GM_SO_CACHE_CAP; ++i) {
+            gm_so_release_stage(&pinned_mgr, pinned[i]);
+        }
+        gm_so_mgr_destroy(&pinned_mgr);
+    }
 
     /* Specialization constant collision regression: identical pData bytes with different
      * constantID (or different offset/size) MUST produce distinct keys & VkShaderEXT handles! */
@@ -350,7 +391,6 @@ static void test_shader_object_kill_switch(void) {
     gm_vk_device_t dev;
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
     assert(!dev.feats.shader_object);
-    assert(!dev.feats.extended_dynamic_state3);
     assert(!gm_so_is_enabled(&dev));
     assert(!gm_eds3_is_enabled(&dev));
 
@@ -373,6 +413,127 @@ static void test_shader_object_kill_switch(void) {
     gm_so_mgr_destroy(&mgr);
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));
+
+    /* WindowServer MUST stay disabled even when GARNET_SHADER_OBJECT=1 is set. */
+    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "1");
+    gm_vk_device_t ws;
+    assert(gm_vk_device_open(&ws, &vk, &plat, true) == VK_SUCCESS);
+    assert(!ws.feats.shader_object);
+    assert(!ws.feats.extended_dynamic_state3);
+    assert(!gm_so_is_enabled(&ws));
+    assert(!gm_eds3_is_enabled(&ws));
+    gm_vk_device_close(&ws);
+    assert(mock_vk_assert_no_leaks(&mv));
+
+    /* Missing EDS3 sample_locations_enable feature when VK_EXT_sample_locations is enabled fails closed. */
+    mv.omit_eds3_sample_locations = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.sample_locations && !dev.feats.eds3_sample_locations_enable);
+    assert(!gm_so_is_enabled(&dev));
+    gm_vk_device_close(&dev);
+    mv.omit_eds3_sample_locations = false;
+    assert(mock_vk_assert_no_leaks(&mv));
+
+    mock_vk_destroy(&mv);
+}
+
+static void test_shader_object_vertex_input_translation_and_emit(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_SHADER_OBJECT", "1");
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    /* 1. Format translation spot checks & unsupported format fail-closed. */
+    assert(gm_so_mtl_vertex_format_to_vk(30u) == VK_FORMAT_R32G32B32_SFLOAT);
+    assert(gm_so_mtl_vertex_format_to_vk(9u)  == VK_FORMAT_R8G8B8A8_UNORM);
+    assert(gm_so_mtl_vertex_format_to_vk(25u) == VK_FORMAT_R16G16_SFLOAT);
+    assert(gm_so_mtl_vertex_format_to_vk(41u) == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    assert(gm_so_mtl_vertex_format_to_vk(0u)  == VK_FORMAT_UNDEFINED);
+    assert(gm_so_mtl_vertex_format_to_vk(99u) == VK_FORMAT_UNDEFINED);
+
+    /* 2. Translate per-vertex + per-instance (rate=1) + dynamic stride -> emit vkCmdSetVertexInputEXT. */
+    const garnet_vdiv_caps_t no_vdiv = { 0u, 0u, 1u };
+    const gm_so_vtx_binding_in_t binds[2] = {
+        { .binding = 0u, .buffer_index = 2u, .stride = 32u, .step_function = GARNET_VSTEP_PER_VERTEX, .step_rate = 1u, .dynamic_stride = false },
+        { .binding = 1u, .buffer_index = 5u, .stride = GM_SO_STRIDE_DYNAMIC, .step_function = GARNET_VSTEP_PER_INSTANCE, .step_rate = 1u, .dynamic_stride = true },
+    };
+    const gm_so_vtx_attr_in_t attrs[3] = {
+        { .location = 0u, .binding = 0u, .mtl_format = 30u, .vk_format = VK_FORMAT_UNDEFINED, .offset = 0u },
+        { .location = 1u, .binding = 0u, .mtl_format = 9u,  .vk_format = VK_FORMAT_UNDEFINED, .offset = 12u },
+        { .location = 2u, .binding = 1u, .mtl_format = 0u,  .vk_format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 0u },
+    };
+    gm_so_vertex_input_t vi;
+    assert(gm_so_translate_vertex_input(&dev, binds, 2u, attrs, 3u, &no_vdiv, &vi));
+    assert(vi.binding_count == 2u && vi.attr_count == 3u && vi.has_dynamic_stride);
+    assert(vi.bindings[0].inputRate == VK_VERTEX_INPUT_RATE_VERTEX && vi.bindings[0].divisor == 1u);
+    assert(vi.bindings[1].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE && vi.bindings[1].divisor == 1u);
+
+    VkViewport vp = { 0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f };
+    VkRect2D sc = { { 0, 0 }, { 1280u, 720u } };
+    uint32_t runtime_strides[31] = { 0 };
+    runtime_strides[5] = 64u;
+    VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0xC350u;
+    assert(gm_so_cmd_emit_mandatory_state_ex(&dev, cmd, 1u, &vp, 1u, &sc,
+                                             false, false, VK_SAMPLE_COUNT_1_BIT, 0xFFFFFFFFu,
+                                             false, false, &vi, runtime_strides, 31u));
+    assert(mv.so_vertex_input_calls == 1u);
+    assert(mv.so_depth_bounds_test_enable_calls == 1u && mv.last_so_depth_bounds_test_enable == VK_FALSE);
+    assert(mv.so_line_width_calls == 1u && mv.last_so_line_width == 1.0f);
+    assert(mv.so_sample_locations_enable_calls == 1u && mv.last_so_sample_locations_enable == VK_FALSE);
+    assert(mv.last_so_vtx_binding_count == 2u && mv.last_so_vtx_attr_count == 3u);
+    assert(mv.last_so_vtx_bindings[0].stride == 32u);
+    assert(mv.last_so_vtx_bindings[1].stride == 64u);
+    assert(mv.last_so_vtx_attrs[0].format == VK_FORMAT_R32G32B32_SFLOAT);
+    assert(mv.last_so_vtx_attrs[1].format == VK_FORMAT_R8G8B8A8_UNORM && mv.last_so_vtx_attrs[1].offset == 12u);
+    assert(mv.last_so_vtx_attrs[2].format == VK_FORMAT_R32G32B32A32_SFLOAT && mv.last_so_vtx_attrs[2].binding == 1u);
+
+    /* 3. Divisor != 1 / CONSTANT fail closed without vdiv_caps, succeed with vdiv_caps. */
+    gm_so_vtx_binding_in_t div_bind = {
+        .binding = 0u, .buffer_index = 0u, .stride = 16u,
+        .step_function = GARNET_VSTEP_PER_INSTANCE, .step_rate = 4u, .dynamic_stride = false,
+    };
+    const gm_so_vtx_attr_in_t single_attr = {
+        .location = 0u, .binding = 0u, .mtl_format = 31u, .vk_format = VK_FORMAT_UNDEFINED, .offset = 0u,
+    };
+    assert(!gm_so_translate_vertex_input(&dev, &div_bind, 1u, &single_attr, 1u, &no_vdiv, &vi));
+    const garnet_vdiv_caps_t full_vdiv = { 1u, 1u, 65535u };
+    assert(gm_so_translate_vertex_input(&dev, &div_bind, 1u, &single_attr, 1u, &full_vdiv, &vi));
+    assert(vi.bindings[0].divisor == 4u);
+
+    gm_so_vtx_binding_in_t const_bind = div_bind;
+    const_bind.step_function = GARNET_VSTEP_CONSTANT;
+    const_bind.step_rate = 0u;
+    assert(!gm_so_translate_vertex_input(&dev, &const_bind, 1u, &single_attr, 1u, &no_vdiv, &vi));
+    assert(gm_so_translate_vertex_input(&dev, &const_bind, 1u, &single_attr, 1u, &full_vdiv, &vi));
+    assert(vi.bindings[0].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE && vi.bindings[0].divisor == 0u);
+
+    /* 4. Unsupported step function (PerPatch=3), unsupported format, duplicate binding/location, dangling binding -> fail closed. */
+    gm_so_vtx_binding_in_t patch_bind = div_bind;
+    patch_bind.step_function = 3u;
+    assert(!gm_so_translate_vertex_input(&dev, &patch_bind, 1u, &single_attr, 1u, &full_vdiv, &vi));
+
+    gm_so_vtx_attr_in_t bad_fmt = single_attr;
+    bad_fmt.mtl_format = 999u;
+    assert(!gm_so_translate_vertex_input(&dev, &div_bind, 1u, &bad_fmt, 1u, &full_vdiv, &vi));
+
+    gm_so_vtx_attr_in_t dangling = single_attr;
+    dangling.binding = 7u;
+    assert(!gm_so_translate_vertex_input(&dev, &div_bind, 1u, &dangling, 1u, &full_vdiv, &vi));
+
+    gm_so_vtx_binding_in_t dup_binds[2] = { binds[0], binds[0] };
+    assert(!gm_so_translate_vertex_input(&dev, dup_binds, 2u, &single_attr, 1u, &no_vdiv, &vi));
+
+    gm_so_vtx_attr_in_t dup_attrs[2] = { single_attr, single_attr };
+    assert(!gm_so_translate_vertex_input(&dev, &div_bind, 1u, dup_attrs, 2u, &full_vdiv, &vi));
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
     mock_vk_destroy(&mv);
 }
 
@@ -380,6 +541,7 @@ int main(void) {
     test_per_stage_lifecycle_and_binary_cache();
     test_lru_eviction_and_eds3_dirty_tracking();
     test_shader_object_kill_switch();
+    test_shader_object_vertex_input_translation_and_emit();
     puts("PASS test-core-shader-object");
     return 0;
 }

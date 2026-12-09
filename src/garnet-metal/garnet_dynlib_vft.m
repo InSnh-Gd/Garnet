@@ -10,8 +10,8 @@
 // ---------------------------------------------------------------------------------------------------------------
 // RDNA4DynamicLibrary (Metal 3 MTLDynamicLibrary) and
 // RDNA4FunctionHandle / RDNA4VisibleFunctionTable (Metal 3 MTLVisibleFunctionTable).
-// Backed by '.grdl' container codec (garnet_dynlib_vft.h), garnetxlate Stage 2 FFI (0073/0074),
-// and host-coherent Shared RDNA4Buffer storage matching 0074 (`word[0]=slot_count, word[1+slot]=handle_id`).
+// Backed by '.grdl' container codec (garnet_dynlib_vft.h), garnetxlate dynamic-library/VFT FFI,
+// and host-coherent Shared RDNA4Buffer storage (`word[0]=slot_count, word[1+slot]=handle_id`).
 //
 // GarnetDevice integration notes:
 //   1. GarnetDevice.m:

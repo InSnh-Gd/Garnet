@@ -116,4 +116,141 @@ out=$(GARNET_DRY_RUN=1 GARNET_OPT_BASELINE=1 bash "$repo/tools/rdna4/build-nativ
 grep -Fq 'LTO_MODE=off' <<< "$out"
 ! grep -Fq 'x86-64-v3' <<< "$out"
 
-printf 'BUILD_OPT_FLAGS_TEST PASS (11 cases)\n'
+# 12. GarnetMetal build.sh fails closed if only one of GARNET_FFX_SDK / GARNET_FSR3_SHADERS is set
+if GARNET_DRY_RUN=1 GARNET_FFX_SDK="$work/ffx" GARNET_METAL_OUT="$out_dir/metal" \
+   bash "$repo/src/garnet-metal/build.sh" >"$work/err" 2>&1; then
+    echo "FAIL: GarnetMetal build.sh with only GARNET_FFX_SDK unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -Fq 'GARNET_FSR3_SHADERS' "$work/err"
+
+# 13. GarnetMetal build.sh enables -fno-math-errno -fno-trapping-math unless GARNET_OPT_BASELINE=1
+out=$(GARNET_DRY_RUN=1 GARNET_METAL_OUT="$out_dir/metal" \
+    bash "$repo/src/garnet-metal/build.sh")
+grep -Fq 'MATH_FLAGS=-fno-math-errno -fno-trapping-math' <<< "$out"
+grep -Fq 'PGO_MODE=off' <<< "$out"
+
+out=$(GARNET_DRY_RUN=1 GARNET_OPT_BASELINE=1 GARNET_METAL_OUT="$out_dir/metal" \
+    bash "$repo/src/garnet-metal/build.sh")
+grep -Fq 'MATH_FLAGS=none' <<< "$out"
+grep -Fq 'PGO_MODE=off' <<< "$out"
+
+# 14. GarnetMetal build.sh GARNET_METAL_PGO=generate gates PGO strictly to x86_64 and fails closed without dir
+metal_pgo_dir="$work/metal-pgo"
+mkdir -p "$metal_pgo_dir"
+if GARNET_DRY_RUN=1 GARNET_METAL_PGO=generate GARNET_METAL_OUT="$out_dir/metal" \
+   bash "$repo/src/garnet-metal/build.sh" >"$work/err" 2>&1; then
+    echo "FAIL: GARNET_METAL_PGO=generate without GARNET_METAL_PGO_DIR unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -Fq 'GARNET_METAL_PGO_DIR' "$work/err"
+
+out=$(GARNET_DRY_RUN=1 BUILD_ARM64_SANITY=1 GARNET_METAL_PGO=generate \
+    GARNET_METAL_PGO_DIR="$metal_pgo_dir" GARNET_METAL_OUT="$out_dir/metal" \
+    bash "$repo/src/garnet-metal/build.sh")
+grep -Fq "ARCH=x86_64" <<< "$out"
+grep -Fq "PGO_MODE=generate PGO_COMPILE=-fprofile-instr-generate=$metal_pgo_dir/profraw/metal-%p-%m.profraw PGO_LINK=-fprofile-instr-generate" <<< "$out"
+grep -Fq "ARCH=arm64 BASELINE=0 CORE_OPT=-O3 OBJC_OPT=-O2 DEBUG_INFO=-gline-tables-only MARCH=none LTO_COMPILE=-flto=thin" <<< "$out"
+grep -E '^ARCH=arm64 .*PGO_MODE=off PGO_COMPILE=none PGO_LINK=none' <<< "$out" >/dev/null
+
+# 15. GarnetMetal build.sh GARNET_METAL_PGO=use fails closed on missing profdata, passes when present, disabled in baseline
+if GARNET_DRY_RUN=1 GARNET_METAL_PGO=use GARNET_METAL_PGO_DIR="$metal_pgo_dir" \
+   GARNET_METAL_OUT="$out_dir/metal" \
+   bash "$repo/src/garnet-metal/build.sh" >"$work/err" 2>&1; then
+    echo "FAIL: GARNET_METAL_PGO=use with missing garnet-metal.profdata unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -Fq 'garnet-metal.profdata' "$work/err"
+
+printf 'metal-profdata-stub\n' > "$metal_pgo_dir/garnet-metal.profdata"
+out=$(GARNET_DRY_RUN=1 GARNET_METAL_PGO=use GARNET_METAL_PGO_DIR="$metal_pgo_dir" \
+    GARNET_METAL_OUT="$out_dir/metal" \
+    bash "$repo/src/garnet-metal/build.sh")
+grep -Fq "PGO_MODE=use PGO_COMPILE=-fprofile-instr-use=$metal_pgo_dir/garnet-metal.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date PGO_LINK=none" <<< "$out"
+
+out=$(GARNET_DRY_RUN=1 GARNET_OPT_BASELINE=1 GARNET_METAL_PGO=use GARNET_METAL_PGO_DIR="$metal_pgo_dir" \
+    GARNET_METAL_OUT="$out_dir/metal" \
+    bash "$repo/src/garnet-metal/build.sh")
+grep -Fq 'PGO_MODE=off PGO_COMPILE=none PGO_LINK=none' <<< "$out"
+
+# 16. GarnetMetal build.sh GARNET_METAL_ORDER_FILE fails closed on missing file, passes when valid, disabled in baseline
+if GARNET_DRY_RUN=1 GARNET_METAL_ORDER_FILE="$work/missing.order" \
+   GARNET_METAL_OUT="$out_dir/metal" \
+   bash "$repo/src/garnet-metal/build.sh" >"$work/err" 2>&1; then
+    echo "FAIL: missing GARNET_METAL_ORDER_FILE unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -Fq 'GARNET_METAL_ORDER_FILE' "$work/err"
+
+order_file="$work/metal.order"
+printf '_rdna4_hot_entry\n' > "$order_file"
+out=$(GARNET_DRY_RUN=1 GARNET_METAL_ORDER_FILE="$order_file" GARNET_METAL_OUT="$out_dir/metal" \
+    bash "$repo/src/garnet-metal/build.sh")
+grep -Fq "ORDER_FILE=$order_file" <<< "$out"
+
+out=$(GARNET_DRY_RUN=1 GARNET_OPT_BASELINE=1 GARNET_METAL_ORDER_FILE="$order_file" \
+    GARNET_METAL_OUT="$out_dir/metal" \
+    bash "$repo/src/garnet-metal/build.sh")
+grep -Fq 'ORDER_FILE=none' <<< "$out"
+
+# 17. train-pgo-metal.sh dry-run validates Apple llvm-profdata override and workload options
+fake_profdata="$work/apple-llvm-profdata"
+printf '#!/bin/sh\nexit 0\n' > "$fake_profdata"
+chmod 755 "$fake_profdata"
+out=$(GARNET_APPLE_LLVM_PROFDATA_OVERRIDE="$fake_profdata" \
+    bash "$repo/tools/rdna4/train-pgo-metal.sh" --dry-run --profdata-only --workload-bin /bin/true "$out_dir/metal-train")
+grep -Fq "LLVM_PROFDATA=$fake_profdata" <<< "$out"
+grep -Fq "PROFDATA_OUT=$out_dir/metal-train/pgo/garnet-metal.profdata" <<< "$out"
+grep -Fq 'PROFDATA_ONLY=1' <<< "$out"
+grep -Fq 'WORKLOAD_COUNT=1' <<< "$out"
+
+if GARNET_APPLE_LLVM_PROFDATA_OVERRIDE="$work/no-such-profdata" \
+   bash "$repo/tools/rdna4/train-pgo-metal.sh" --dry-run "$out_dir/metal-train" >"$work/err" 2>&1; then
+    echo "FAIL: train-pgo-metal.sh with missing llvm-profdata override unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -Fq 'not executable' "$work/err"
+
+# 18. build-all.sh --label-self-check verifies PGO/LTO passthrough resolvers
+bash "$repo/tools/rdna4/build-all.sh" --label-self-check >"$work/build-all-check.out"
+grep -Fq 'build-all opt/pgo passthrough self-check passed' "$work/build-all-check.out"
+
+# 19. opt-metrics.sh garnet_opt_run_timed parses BSD time -l stderr without -o, and build-xlate.sh execs env (not a shell fn)
+mock_bsd_time="$work/mock-bsd-time"
+cat > "$mock_bsd_time" <<'EOF'
+#!/bin/sh
+if [ "$1" != "-l" ]; then
+    echo "mock-bsd-time: expected -l" >&2
+    exit 2
+fi
+shift
+case "$1" in
+    -o*)
+        echo "mock-bsd-time: BSD time does not accept -o" >&2
+        exit 2
+        ;;
+esac
+"$@"
+rc=$?
+printf '       104857600  maximum resident set size\n' >&2
+exit "$rc"
+EOF
+chmod 755 "$mock_bsd_time"
+rss_out=$(
+    . "$repo/tools/rdna4/opt-metrics.sh"
+    GARNET_OPT_TIME_BIN="$mock_bsd_time" garnet_opt_run_timed test-rss env true 2>/dev/null
+    printf 'RSS_MIB=%s\n' "$GARNET_OPT_LAST_PEAK_RSS_MIB"
+)
+grep -Fq 'RSS_MIB=100' <<< "$rss_out"
+! grep -Fq 'garnet_opt_run_timed libgarnetxlate.dylib run_cargo_build' "$repo/tools/rdna4/build-xlate.sh"
+grep -Fq 'garnet_opt_run_timed libgarnetxlate.dylib env' "$repo/tools/rdna4/build-xlate.sh"
+
+# 20. GarnetMetal build.sh under zsh with nonexistent GARNET_METAL_PGO_DIR must not clobber $PATH via dep_output
+if command -v zsh >/dev/null 2>&1; then
+    zsh_new_pgo="$work/nonexistent-zsh-pgo/nested"
+    out=$(GARNET_DRY_RUN=1 GARNET_METAL_PGO=generate GARNET_METAL_PGO_DIR="$zsh_new_pgo" \
+        GARNET_METAL_OUT="$out_dir/metal" zsh "$repo/src/garnet-metal/build.sh")
+    grep -Fq "PGO_MODE=generate PGO_COMPILE=-fprofile-instr-generate=$zsh_new_pgo/profraw/metal-%p-%m.profraw PGO_LINK=-fprofile-instr-generate" <<< "$out"
+fi
+
+printf 'BUILD_OPT_FLAGS_TEST PASS (20 cases)\n'

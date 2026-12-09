@@ -53,6 +53,13 @@ static void checkCompute(id<MTLComputePipelineState> pipeline, MTLComputePipelin
         image.textureType != MTLTextureType2D || image.textureDataType != MTLDataTypeFloat || image.access != MTLBindingAccessReadOnly ||
         sampling.access != MTLBindingAccessReadOnly) fail(@"compute resource metadata mismatch");
     checkParams(reflection.bindings, 3);
+    typedef struct { uint64_t bits; } TestReflectionFlags;
+    SEL usageSel = sel_registerName("usageFlags");
+    SEL perfSel = sel_registerName("performanceStatistics");
+    if (![reflection respondsToSelector:usageSel] || ![reflection respondsToSelector:perfSel])
+        fail(@"compute reflection missing usageFlags or performanceStatistics");
+    (void)((TestReflectionFlags (*)(id, SEL))objc_msgSend)(reflection, usageSel);
+    (void)((id (*)(id, SEL))objc_msgSend)(reflection, perfSel);
 }
 
 static void checkRender(id<MTLRenderPipelineState> pipeline, MTLRenderPipelineReflection *reflection, NSError *error, BOOL reference) {
@@ -63,6 +70,11 @@ static void checkRender(id<MTLRenderPipelineState> pipeline, MTLRenderPipelineRe
     id<MTLTextureBinding> image = (id)binding(reflection.fragmentBindings, MTLBindingTypeTexture, 4, @"image");
     binding(reflection.fragmentBindings, MTLBindingTypeSampler, 2, @"sampling");
     if (image.textureType != MTLTextureType2D || image.textureDataType != MTLDataTypeFloat) fail(@"fragment texture metadata mismatch");
+    typedef struct { uint64_t bits; } TestReflectionFlags;
+    SEL usageSel = sel_registerName("usageFlags");
+    if (![reflection respondsToSelector:usageSel])
+        fail(@"render reflection missing usageFlags");
+    (void)((TestReflectionFlags (*)(id, SEL))objc_msgSend)(reflection, usageSel);
 }
 
 static void checkLayouts(id<MTLDevice> device, NSString *directory) {
@@ -254,6 +266,59 @@ int main(int argc, const char *argv[]) {
             puts("REFLECTION_MISSING_DATA_PASS");
         }
         checkLayouts(device, argc == 3 ? @(argv[2]) : nil);
+        /* OpenGL / AppleMetalOpenGLRenderer SPI selectors: texture swizzleKey,
+         * depth-stencil read/write queries, and indirect stage-in region. */
+        {
+            SEL swzSel = sel_registerName("swizzleKey");
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                                                          width:16 height:16 mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+            id<MTLTexture> tex = [device newTextureWithDescriptor:td];
+            if (!tex || ![tex respondsToSelector:swzSel])
+                fail(@"texture missing swizzleKey");
+            uint32_t defKey = ((uint32_t (*)(id, SEL))objc_msgSend)(tex, swzSel);
+            if (defKey != 0x05040302u)
+                fail([NSString stringWithFormat:@"default swizzleKey=0x%08x != 0x05040302", defKey]);
+            MTLTextureSwizzleChannels bgraSwz = MTLTextureSwizzleChannelsMake(
+                MTLTextureSwizzleBlue, MTLTextureSwizzleGreen, MTLTextureSwizzleRed, MTLTextureSwizzleAlpha);
+            id<MTLTexture> view = [tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                         textureType:MTLTextureType2D
+                                                              levels:NSMakeRange(0, 1)
+                                                              slices:NSMakeRange(0, 1)
+                                                             swizzle:bgraSwz];
+            if (!view || ((uint32_t (*)(id, SEL))objc_msgSend)(view, swzSel) != 0x05020304u)
+                fail(@"swizzled texture view swizzleKey mismatch");
+
+            MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+            dsd.depthCompareFunction = MTLCompareFunctionLess;
+            dsd.depthWriteEnabled = YES;
+            MTLStencilDescriptor *st = [MTLStencilDescriptor new];
+            st.stencilCompareFunction = MTLCompareFunctionEqual;
+            st.depthStencilPassOperation = MTLStencilOperationReplace;
+            dsd.frontFaceStencil = st;
+            id<MTLDepthStencilState> dss = [device newDepthStencilStateWithDescriptor:dsd];
+            SEL rdSel = sel_registerName("readsDepth");
+            SEL wdSel = sel_registerName("writesDepth");
+            SEL rsSel = sel_registerName("readsStencil");
+            SEL wsSel = sel_registerName("writesStencil");
+            if (!dss || ![dss respondsToSelector:rdSel] || ![dss respondsToSelector:wdSel] ||
+                ![dss respondsToSelector:rsSel] || ![dss respondsToSelector:wsSel])
+                fail(@"depthStencilState missing SPI read/write selectors");
+            if (!((BOOL (*)(id, SEL))objc_msgSend)(dss, rdSel) ||
+                !((BOOL (*)(id, SEL))objc_msgSend)(dss, wdSel) ||
+                !((BOOL (*)(id, SEL))objc_msgSend)(dss, rsSel) ||
+                !((BOOL (*)(id, SEL))objc_msgSend)(dss, wsSel))
+                fail(@"depthStencilState SPI read/write queries returned unexpected NO");
+
+            id<MTLCommandQueue> q = [device newCommandQueue];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            SEL stageInIndSel = sel_registerName("setStageInRegionWithIndirectBuffer:indirectBufferOffset:");
+            if (!enc || ![enc respondsToSelector:stageInIndSel])
+                fail(@"compute encoder missing setStageInRegionWithIndirectBuffer:indirectBufferOffset:");
+            [enc endEncoding];
+            puts("REFLECTION_GL_SPI_PASS");
+        }
         if (rdna4_audit_submission_count()) fail(@"unexpected GPU submission");
         puts("REFLECTION_PASS no submissions");
         _exit(0);

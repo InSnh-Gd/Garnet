@@ -650,6 +650,11 @@ RDNA4_DNR(RDNA4BinaryArchive)
     }
     RDNA4_LK_SCOPE;
     rdna4x_linkage_compute(descriptor);
+    NSError *lkErr = rdna4_lk_error(descriptor.computeFunction);
+    if (lkErr) {
+        if (error) *error = lkErr;
+        return NO;
+    }
 
     uint8_t keySha[32];
     uint64_t keyU64 = 0;
@@ -1061,42 +1066,6 @@ GARNET_INTERNAL BOOL rdna4_ba_lookup_render(id dev, MTLRenderPipelineDescriptor 
             [NSString stringWithFormat:@"Render pipeline '%@/%@' not found in binaryArchives (MTLPipelineOptionFailOnBinaryArchiveMiss)",
              vn ?: @"?", fn ?: @"(none)"], nil);
         return NO;
-    }
-    return YES;
-}
-
-__attribute__((unused))
-static BOOL rdna4_ba_lookup_function(id dev, id<MTLFunction> fn, MTLFunctionDescriptor *fd,
-                                     NSArray *archives, NSData **spvOut, NSDictionary **metaOut,
-                                     BOOL *hitOut, NSError **err) {
-    if (spvOut) *spvOut = nil;
-    if (metaOut) *metaOut = nil;
-    if (hitOut) *hitOut = NO;
-    if (!fn || !archives.count) return YES;
-
-    uint8_t keySha[32];
-    uint64_t keyU64 = 0;
-    if (!rdna4_ba_function_key(fn, fd, keySha, &keyU64, NULL)) return YES;
-
-    for (id obj in archives) {
-        if (![obj isKindOfClass:[RDNA4BinaryArchive class]]) continue;
-        RDNA4BinaryArchive *ba = (RDNA4BinaryArchive *)obj;
-        if ([ba device] != dev) continue;
-        NSData *spv = nil, *metaRaw = nil;
-        if (![ba rdna4LookupKind:RDNA4BA_KIND_FUNCTION keyU64:keyU64 keySha:keySha
-                            spv0:&spv meta0:&metaRaw spv1:NULL meta1:NULL vkCache:NULL])
-            continue;
-        if (!rdna4ba_spv_header_ok(spv.bytes, spv.length)) {
-            if (err) *err = rdna4_ba_err(MTLBinaryArchiveErrorInvalidFile,
-                @"Corrupt function SPIR-V payload inside binary archive", nil);
-            return NO;
-        }
-        NSDictionary *meta = nil;
-        if (!rdna4_ba_decode_meta(metaRaw, &meta, err)) return NO;
-        if (spvOut) *spvOut = spv;
-        if (metaOut) *metaOut = meta;
-        if (hitOut) *hitOut = YES;
-        return YES;
     }
     return YES;
 }

@@ -201,6 +201,16 @@ inline uint8_t hdmi_deep_color_code(uint8_t bpc) {
 	return 0u;
 }
 
+inline uint8_t decode_hdmi_control_bpc(uint32_t hdmiCtrl) {
+	if (hdmiCtrl == 0xFFFFFFFFu || (hdmiCtrl & kHdmiCtrlDeepColorEnBit) == 0u) return 8u;
+	switch ((hdmiCtrl & kHdmiCtrlDeepColorMask) >> kHdmiCtrlDeepColorShift) {
+		case 1u: return 10u;
+		case 2u: return 12u;
+		case 3u: return 16u;
+		default: return 8u;
+	}
+}
+
 inline uint32_t hdmi_tmds_char_rate_khz(uint32_t pixelClockKhz, uint8_t bpc) {
 	return static_cast<uint32_t>((static_cast<uint64_t>(pixelClockKhz) * static_cast<uint64_t>(bpc) + 7ULL) / 8ULL);
 }
@@ -316,6 +326,24 @@ inline HdmiModePlan plan_hdmi_mode(const rdna4edidmodes::DetailedTiming &timing,
 
 	p.status = HdmiPlanStatus::ExceedsLinkBandwidth;
 	return p;
+}
+
+// Plan an HDMI mode, falling back to 8-bpc TMDS for SDR requests when >8-bpc exceeds
+// TMDS/SCDC link limits (e.g. HDMI 2.0 4K60 or HDMI 1.4 4K30). HDR10 requests stay
+// strictly fail-closed at >=10 bpc.
+inline HdmiModePlan plan_hdmi_mode_with_sdr_fallback(const rdna4edidmodes::DetailedTiming &timing,
+                                                     const rdna4hdmiauto::HdmiSinkCaps &caps,
+                                                     const rdna4hdmiauto::ScdcProbe &scdc,
+                                                     uint8_t bpc,
+                                                     bool hdr10,
+                                                     bool allowFrl,
+                                                     uint16_t dscBppX16 = 0u) {
+	const HdmiModePlan primary = plan_hdmi_mode(timing, caps, scdc, bpc, hdr10, allowFrl, dscBppX16);
+	if (primary.status == HdmiPlanStatus::Ok || hdr10 || bpc <= 8u) {
+		return primary;
+	}
+	const HdmiModePlan sdr8 = plan_hdmi_mode(timing, caps, scdc, 8u, false, allowFrl, dscBppX16);
+	return (sdr8.status == HdmiPlanStatus::Ok) ? sdr8 : primary;
 }
 
 // ---- CTA-861 AVI InfoFrame & HDR10 Static Metadata InfoFrame packers ----
@@ -446,6 +474,8 @@ struct HdmiHw {
 	// action: 0 = disable FRL, 1 = enable FRL at rateCode/ffeLevel, 2 = set LTP pattern per lane.
 	bool (*frlPhyOp)(void *cookie, uint32_t action, uint8_t rateCode, uint8_t ffeLevel,
 	                 const uint8_t laneLtp[4]) { nullptr };
+	// Optional DISPCLK/DPPCLK floor raise callback (must run outside exclusive display lease).
+	bool (*raiseClocks)(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) { nullptr };
 };
 
 inline bool safe_wr(const HdmiHw &hw, uint32_t segIdx, uint32_t off, uint32_t val) {
@@ -720,14 +750,18 @@ inline bool upload_vpg_hdmi_packet(const HdmiHw &hw, uint32_t dig, uint32_t slot
 }
 
 inline bool wait_otg_state(const HdmiHw &hw, uint32_t otgOff, bool wantOn) {
-	for (uint32_t i = 0u; i < kMaxOtgPollIters; ++i) {
+	uint32_t elapsed = 0u;
+	for (;;) {
 		const uint32_t cur = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Otg0Control + otgOff);
 		if (cur == 0xFFFFFFFFu) return false;
 		const bool isOn = (cur & (1u << 16)) != 0u;
 		if (isOn == wantOn) return true;
-		hw.delayUs(hw.cookie, 10u);
+		if (elapsed >= 50000u) return false;
+		// Progressive step releases exclusive display lease once polling exceeds 1 ms.
+		const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
+		hw.delayUs(hw.cookie, step);
+		elapsed += step;
 	}
-	return false;
 }
 
 inline bool program_tmds_dmub_clocks(const HdmiHw &hw, const HdmiRoute &route,
@@ -798,12 +832,17 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
                                          const HdmiPriorLink &prior,
                                          const AviInfoParams &avi,
                                          const rdna4modeset::HdrMeta *hdrMeta = nullptr,
-                                         bool verifyFrames = true) {
+                                         bool verifyFrames = true,
+                                         bool coldStart = false) {
 	HdmiSwitchResult res {};
 	if (!hw.rdSeg || !hw.wrSeg || !hw.delayUs || !hw.nowUs || !hw.dmubSubmit ||
 	    route.otg >= 4u || route.dig >= 4u || route.link >= 4u || route.hpd >= 4u ||
 	    plan.status != HdmiPlanStatus::Ok || plan.transport == HdmiTransport::None) {
 		res.status = HdmiSwitchStatus::InvalidArgs;
+		return res;
+	}
+	if (plan.transport == HdmiTransport::HdmiFrl && !hw.frlPhyOp) {
+		res.status = HdmiSwitchStatus::FrlTrainFailed;
 		return res;
 	}
 
@@ -812,6 +851,66 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	const uint32_t fmtOff = route.otg * rdna4modeset::kSeg2FmtStride;
 	const uint32_t digBase = route.dig * rdna4modeset::kSeg2DigStride;
 	const uint32_t beBase = route.link * rdna4modeset::kSeg2DigStride;
+	const uint32_t oppReg = rdna4hdmiauto::kSeg2OppPipe0Control + route.otg * rdna4hdmiauto::kSeg2OppPipeStride;
+	const uint32_t pgCfgReg = rdna4hdmiauto::kSeg2Domain0PgConfig + route.otg * 2u;
+	const uint32_t pgStatReg = rdna4hdmiauto::kSeg2Domain0PgStatus + route.otg * 2u;
+
+	const uint32_t digMode = (plan.transport == HdmiTransport::HdmiFrl)
+	                             ? rdna4dpms::kDigModeHdmiFrl
+	                             : (plan.transport == HdmiTransport::HdmiTmds)
+	                                   ? rdna4dpms::kDigModeHdmiTmds
+	                                   : rdna4dpms::kDigModeDviTmds;
+
+	// 0. Cold-start pre-bringup: raise DISPCLK/DPPCLK outside display lease and ungate
+	//    DOMAIN<otg>_PG before reading or programming any unlit secondary OTG/OPP registers.
+	if (coldStart) {
+		if (hw.raiseClocks) {
+			const uint32_t needDispKhz = static_cast<uint32_t>(
+			    (static_cast<uint64_t>(plan.pixelClockKhz) * 105ULL + 99ULL) / 100ULL);
+			const uint32_t needDppKhz = static_cast<uint32_t>(
+			    (static_cast<uint64_t>(plan.pixelClockKhz) * 103ULL + 99ULL) / 100ULL);
+			if (!hw.raiseClocks(hw.cookie, needDispKhz, needDppKhz)) {
+				res.status = HdmiSwitchStatus::ClockDmubFailed;
+				return res;
+			}
+		}
+
+		const uint32_t pgStat0 = hw.rdSeg(hw.cookie, 2u, pgStatReg);
+		if (pgStat0 == 0xFFFFFFFFu) {
+			res.status = HdmiSwitchStatus::SnapshotFailed;
+			return res;
+		}
+		if (((pgStat0 >> 30) & 3u) != 0u) {
+			const uint32_t ipReq = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2DcIpReqCntl);
+			const bool toggledIpReq = (ipReq != 0xFFFFFFFFu && (ipReq & 1u) == 0u);
+			if (toggledIpReq) {
+				(void)safe_wr(hw, 2u, rdna4modeset::kSeg2DcIpReqCntl, ipReq | 1u);
+			}
+			const uint32_t pgCfg = hw.rdSeg(hw.cookie, 2u, pgCfgReg);
+			bool domainOn = false;
+			if (pgCfg != 0xFFFFFFFFu && safe_wr(hw, 2u, pgCfgReg, (pgCfg & ~(1u << 8)) | 1u)) {
+				uint32_t elapsed = 0u;
+				for (;;) {
+					const uint32_t st = hw.rdSeg(hw.cookie, 2u, pgStatReg);
+					if (st != 0xFFFFFFFFu && ((st >> 30) & 3u) == 0u) {
+						domainOn = true;
+						break;
+					}
+					if (elapsed >= 10000u) break;
+					const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
+					hw.delayUs(hw.cookie, step);
+					elapsed += step;
+				}
+			}
+			if (toggledIpReq) {
+				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2DcIpReqCntl, 1u, 0u);
+			}
+			if (!domainOn) {
+				res.status = HdmiSwitchStatus::SnapshotFailed;
+				return res;
+			}
+		}
+	}
 
 	// 1. Capture live register snapshot for atomic rollback.
 	HdmiModesetSnapshot snap {};
@@ -856,10 +955,26 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	snap.valid = true;
 
 	rdna4modeset::TimingRegs tr {};
-	if (!rdna4modeset::computeTimingRegs(target, 100000000u, snap.vUpdate, snap.vReady, &tr)) {
+	const uint32_t seedVUpdate = coldStart ? 0u : snap.vUpdate;
+	const uint32_t seedVReady  = coldStart ? 0u : snap.vReady;
+	if (!rdna4modeset::computeTimingRegs(target, 100000000u, seedVUpdate, seedVReady, &tr)) {
 		res.status = HdmiSwitchStatus::InvalidArgs;
 		return res;
 	}
+
+	bool touchedDigBe = false;
+	bool touchedSymClkLink = false;
+	bool addedSymClkLinkBit = false;
+	bool touchedSymClkFe = false;
+	bool touchedScdc = false;
+	bool touchedDmubPhy = false;
+	bool touchedDccg = false;
+	uint32_t addedGate3Mask = 0u;
+	uint32_t addedGate5Bit = 0u;
+	bool touchedOptcClk = false;
+	bool touchedOtgClk = false;
+	bool touchedOpp = false;
+	bool touchedVtg = false;
 
 	auto rollback = [&]() {
 		res.rolledBack = true;
@@ -868,6 +983,70 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FeEnCntl + digBase, 1u, 0u);
 		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff, 1u, 0u);
 		(void)detail::wait_otg_state(hw, otgOff, false);
+
+		if (coldStart) {
+			// Cold-start rollback disables secondary PHY/clocks/DCCG/OPTC/OTG/OPP/VTG
+			// instead of re-enabling a link that was inactive before bringup.
+			if (touchedScdc && hw.scdcWrite) {
+				const uint8_t zero = 0u;
+				(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcTmdsConfig, &zero, 1u);
+				if (plan.transport == HdmiTransport::HdmiFrl) {
+					(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcConfig1, &zero, 1u);
+				}
+			}
+			if (touchedDmubPhy) {
+				if (plan.transport == HdmiTransport::HdmiFrl && hw.frlPhyOp) {
+					uint8_t zeros[4] {};
+					(void)hw.frlPhyOp(hw.cookie, 0u, 0u, 0u, zeros);
+				} else {
+					const uint8_t phyId = static_cast<uint8_t>(route.link);
+					const uint8_t encMode = (plan.transport == HdmiTransport::HdmiTmds)
+					                            ? static_cast<uint8_t>(rdna4dpms::kDigModeHdmiTmds)
+					                            : static_cast<uint8_t>(rdna4dpms::kDigModeDviTmds);
+					rdna4dpms::DmubCmd xmitOff {};
+					rdna4dpms::build_dmub_transmitter_control(
+					    &xmitOff, phyId, rdna4dpms::kAtomXmitDisable, encMode, 4u, 0u,
+					    static_cast<uint8_t>(route.hpd + 1u), 0u, rdna4dpms::kConnObjIdHdmiA, 0u);
+					(void)hw.dmubSubmit(hw.cookie, xmitOff.dw);
+				}
+			}
+			if (touchedVtg) {
+				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Vtg0Control + route.otg, 1u << 31, 0u);
+			}
+			if (touchedOpp) {
+				(void)safe_rmw(hw, 2u, oppReg, 1u, 0u);
+			}
+			if (touchedOtgClk) {
+				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0ClkCtrl + otgOff, 3u, 0u);
+			}
+			if (touchedOptcClk) {
+				(void)safe_wr(hw, 2u, rdna4modeset::kSeg2OptcDataSrcSel + odmOff, 0xFFFF0000u);
+				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2OptcInClkCtrl + odmOff, 3u, 0u);
+			}
+			if (touchedDccg) {
+				if (addedGate5Bit != 0u) {
+					(void)safe_rmw(hw, 1u, rdna4hdmiauto::kSeg1DccgGateDisable5, addedGate5Bit, 0u);
+				}
+				if (addedGate3Mask != 0u) {
+					(void)safe_rmw(hw, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3, addedGate3Mask, 0u);
+				}
+			}
+			(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FeClkCntl + digBase, 0x10u, 0u);
+			(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0StreamMap + route.dig, 7u, 0u);
+			if (touchedDigBe) {
+				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0BeCntl + beBase, 1u << (8u + route.dig), 0u);
+				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0BeEnCntl + beBase, 1u, 0u);
+				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0BeClkCntl + beBase, 0x10u, 0u);
+			}
+			if (touchedSymClkFe) {
+				(void)safe_rmw(hw, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.dig, 0x710u, 0u);
+			}
+			if (touchedSymClkLink && addedSymClkLinkBit) {
+				(void)safe_rmw(hw, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.link, 1u, 0u);
+			}
+			res.activeTransport = HdmiTransport::None;
+			return;
+		}
 
 		// Restore SCDC & previous PHY transport (TMDS or previous FRL rate).
 		if (prior.scdcPresent && hw.scdcWrite) {
@@ -938,6 +1117,37 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 		return res;
 	}
 
+	// 2b. Cold-start DIG BE + SYMCLK setup prior to DMUB clock/PHY enable.
+	if (coldStart) {
+		bool beOk = true;
+		beOk &= safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0BeClkCntl + beBase, 0x17u, 0x10u);
+		beOk &= safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0BeEnCntl + beBase, 1u, 1u);
+		touchedDigBe = true;
+
+		const uint32_t symLinkBefore = hw.rdSeg(hw.cookie, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.link);
+		if (symLinkBefore == 0xFFFFFFFFu) {
+			res.status = HdmiSwitchStatus::ClockDmubFailed;
+			rollback();
+			return res;
+		}
+		addedSymClkLinkBit = (symLinkBefore & 1u) == 0u;
+		beOk &= safe_wr(hw, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.link, symLinkBefore | 1u);
+		touchedSymClkLink = true;
+
+		beOk &= safe_rmw(hw, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.dig,
+		                 0x710u, ((route.link & 7u) << 8) | 0x10u);
+		touchedSymClkFe = true;
+
+		const uint32_t beMask = 0x70000007u | (1u << (8u + route.dig));
+		const uint32_t beVal  = ((route.hpd & 7u) << 28) | (digMode & 7u) | (1u << (8u + route.dig));
+		beOk &= safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0BeCntl + beBase, beMask, beVal);
+		if (!beOk) {
+			res.status = HdmiSwitchStatus::ClockDmubFailed;
+			rollback();
+			return res;
+		}
+	}
+
 	// 3. Reprogram PHY / FRL or TMDS clock (+ SCDC scrambling & 1/40 clock ratio).
 	if (plan.transport == HdmiTransport::HdmiFrl) {
 		// Clear TMDS scrambling/clock-ratio bits before entering FRL.
@@ -948,6 +1158,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 				rollback();
 				return res;
 			}
+			touchedScdc = true;
 		}
 		// Program pixel clock for OTG via DMUB before FRL link training.
 		const uint8_t phyId = static_cast<uint8_t>(route.link);
@@ -963,6 +1174,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 			rollback();
 			return res;
 		}
+		touchedDmubPhy = true;
 		const FrlTrainResult frl = train_hdmi_frl_link(hw, route.ddcLine, plan.frlRate, plan.minFrlRate);
 		res.frlTrainStatus = frl.status;
 		res.trainedFrlRate = frl.trainedRate;
@@ -991,6 +1203,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 						rollback();
 						return res;
 					}
+				} else {
+					touchedScdc = true;
 				}
 			} else if (plan.scrambling) {
 				res.status = HdmiSwitchStatus::ScdcFailed;
@@ -998,6 +1212,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 				return res;
 			}
 		}
+		touchedDmubPhy = true;
 		if (!detail::program_tmds_dmub_clocks(hw, route, plan.pixelClockKhz, plan.bpc,
 		                                      plan.transport == HdmiTransport::HdmiTmds)) {
 			res.status = HdmiSwitchStatus::ClockDmubFailed;
@@ -1006,8 +1221,91 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 		}
 	}
 
-	// 4. Program OTG timing, global sync, VTG, FMT bit depth, and DIG_HDMI_CONTROL.
+	// 3b. Cold-start DCCG pipe clocks, OPTC/OTG clock enable + CLK_ON, OPTC source select, and OPP enable.
+	if (coldStart) {
+		const uint32_t gate3Before = hw.rdSeg(hw.cookie, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3);
+		const uint32_t gate5Before = hw.rdSeg(hw.cookie, 1u, rdna4hdmiauto::kSeg1DccgGateDisable5);
+		if (gate3Before == 0xFFFFFFFFu || gate5Before == 0xFFFFFFFFu) {
+			res.status = HdmiSwitchStatus::ClockDmubFailed;
+			rollback();
+			return res;
+		}
+		const uint32_t gate3Mask = rdna4hdmiauto::dccg_gate_disable3_mask(route.otg);
+		const uint32_t gate5Bit = 1u << route.otg;
+		addedGate3Mask = (~gate3Before) & gate3Mask;
+		addedGate5Bit = (~gate5Before) & gate5Bit;
+
+		bool clkOk = true;
+		clkOk &= safe_wr(hw, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3, gate3Before | gate3Mask);
+		clkOk &= safe_wr(hw, 1u, rdna4hdmiauto::kSeg1DccgGateDisable5, gate5Before | gate5Bit);
+		touchedDccg = true;
+		if (!clkOk) {
+			res.status = HdmiSwitchStatus::ClockDmubFailed;
+			rollback();
+			return res;
+		}
+
+		if (!safe_rmw(hw, 2u, rdna4modeset::kSeg2OptcInClkCtrl + odmOff, 3u, 3u)) {
+			res.status = HdmiSwitchStatus::ClockDmubFailed;
+			rollback();
+			return res;
+		}
+		touchedOptcClk = true;
+		bool optcClkOn = false;
+		for (uint32_t i = 0u; i < 200u; ++i) {
+			const uint32_t r = rd2(rdna4modeset::kSeg2OptcInClkCtrl + odmOff);
+			if (r != 0xFFFFFFFFu && (r & 4u) != 0u) {
+				optcClkOn = true;
+				break;
+			}
+			hw.delayUs(hw.cookie, 10u);
+		}
+		if (!optcClkOn) {
+			res.status = HdmiSwitchStatus::ClockDmubFailed;
+			rollback();
+			return res;
+		}
+
+		if (!safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0ClkCtrl + otgOff, 3u, 3u)) {
+			res.status = HdmiSwitchStatus::ClockDmubFailed;
+			rollback();
+			return res;
+		}
+		touchedOtgClk = true;
+		bool otgClkOn = false;
+		for (uint32_t i = 0u; i < 200u; ++i) {
+			const uint32_t r = rd2(rdna4modeset::kSeg2Otg0ClkCtrl + otgOff);
+			if (r != 0xFFFFFFFFu && (r & (1u << 8)) != 0u) {
+				otgClkOn = true;
+				break;
+			}
+			hw.delayUs(hw.cookie, 10u);
+		}
+		if (!otgClkOn) {
+			res.status = HdmiSwitchStatus::ClockDmubFailed;
+			rollback();
+			return res;
+		}
+
+		bool pipeOk = true;
+		pipeOk &= safe_rmw(hw, 2u, rdna4modeset::kSeg2OptcDataFmt + odmOff, 3u << 4, 0u);
+		pipeOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2OptcBytesPerPx + odmOff, 0u);
+		pipeOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2OptcMemCfg + odmOff, 0u);
+		pipeOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2OptcDataSrcSel + odmOff, 0xFFF00000u | (route.otg << 16));
+		pipeOk &= safe_rmw(hw, 2u, oppReg, 1u, 1u);
+		touchedOpp = true;
+		if (!pipeOk) {
+			res.status = HdmiSwitchStatus::ClockDmubFailed;
+			rollback();
+			return res;
+		}
+	}
+
+	// 4. Program OTG timing, global sync, VTG (with VTG_ENABLE bit 31), FMT bit depth, and DIG_HDMI_CONTROL.
 	bool wrOk = true;
+	if (coldStart) {
+		wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HTimingCntl + otgOff, 0u);
+	}
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HTotal + otgOff, tr.hTotal);
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HBlankSE + otgOff, tr.hBlankSE);
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0HSyncA + otgOff, tr.hSyncA);
@@ -1021,7 +1319,12 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VStartup + otgOff, tr.vStartup);
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VUpdate + otgOff, tr.vUpdate);
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VReady + otgOff, tr.vReady);
-	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Vtg0Control + route.otg, tr.vtgCtrl & 0x7FFF7FFFu);
+	if (coldStart) {
+		wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0PstateReg + otgOff, tr.pstateReg);
+	}
+	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Vtg0Control + route.otg,
+	                (tr.vtgCtrl & 0x7FFF7FFFu) | (1u << 31));
+	touchedVtg = true;
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Fmt0BitDepthCntl + fmtOff,
 	                rdna4modeset::fmtBitDepthControl(plan.bpc));
 
@@ -1047,6 +1350,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	}
 
 	// 5. Upload CTA-861 AVI + HDR10 Static Metadata InfoFrames (HDMI modes only).
+	const bool leavingHdr10 = !coldStart && (plan.transport != HdmiTransport::DviTmds) &&
+	                          !plan.hdr10 && ((snap.hdmiGen0 & kHdmiGen3SendBit) != 0u);
 	if (plan.transport != HdmiTransport::DviTmds) {
 		uint8_t aviPkt[36] {};
 		pack_hdmi_avi_infoframe(avi, aviPkt);
@@ -1057,8 +1362,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 		}
 		res.aviUploaded = true;
 
-		uint32_t gen0 = (snap.hdmiGen0 & ~(kHdmiGen0SendBit | kHdmiGen0ContBit |
-		                                   kHdmiGen3SendBit | kHdmiGen3ContBit)) |
+		const uint32_t baseGen0 = coldStart ? 0u : snap.hdmiGen0;
+		uint32_t gen0 = (baseGen0 & ~(kHdmiGen0SendBit | kHdmiGen0ContBit |
+		                              kHdmiGen3SendBit | kHdmiGen3ContBit)) |
 		                kHdmiGen0SendBit | kHdmiGen0ContBit;
 		if (plan.hdr10) {
 			const rdna4modeset::HdrMeta effectiveMeta =
@@ -1073,13 +1379,18 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 			gen0 |= kHdmiGen3SendBit | kHdmiGen3ContBit;
 			res.hdrInfoUploaded = true;
 		} else {
-			// Emit SDR EOTF=0 packet in slot 3 before clearing GENERIC3_SEND when leaving HDR.
+			// Upload SDR EOTF=0 packet in slot 3. When exiting active HDR10, keep GENERIC3
+			// enabled across >= 2 live frames after OTG unblanks so the sink actually receives
+			// EOTF=0 before disabling slot 3.
 			rdna4modeset::HdrMeta sdrMeta {};
 			sdrMeta.eotf = rdna4modeset::kHdrEotfSdr;
 			sdrMeta.metadataType = 0u;
 			uint8_t sdrPkt[36] {};
 			pack_hdmi_hdr_infoframe(sdrMeta, sdrPkt);
 			(void)detail::upload_vpg_hdmi_packet(hw, route.dig, kVpgSlotHdrSmd, sdrPkt);
+			if (leavingHdr10) {
+				gen0 |= kHdmiGen3SendBit | kHdmiGen3ContBit;
+			}
 		}
 		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiGenPktCtrl0 + digBase, gen0);
 		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiGenPktCtrl1 + digBase, 2u);            // AVI line ref = 2
@@ -1088,23 +1399,34 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	}
 
 	// 6. Enable OTG, reconnect DIG FE/BE/SYMCLK, resync FIFO, clear AVMUTE.
-	const uint32_t digMode = (plan.transport == HdmiTransport::HdmiFrl)
-	                             ? rdna4dpms::kDigModeHdmiFrl
-	                             : (plan.transport == HdmiTransport::HdmiTmds)
-	                                   ? rdna4dpms::kDigModeHdmiTmds
-	                                   : rdna4dpms::kDigModeDviTmds;
+	if (coldStart) {
+		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0BeClkCntl + beBase, 0x17u, 0x10u);
+		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0BeEnCntl + beBase, 1u, 1u);
+		(void)safe_rmw(hw, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.link, 1u, 1u);
+	}
 	(void)safe_rmw(hw, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.dig,
 	               0x710u, ((route.link & 7u) << 8) | 0x10u);
 	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FeCntl + digBase,
 	               0x177u, (route.otg & 7u) | ((route.otg & 7u) << 4) | 0x100u);
 	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0ClockPattern + digBase, 0x3FFu, 0x1Fu);
-	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0BeCntl + beBase,
-	               1u << (8u + route.dig), 1u << (8u + route.dig));
+	if (coldStart) {
+		const uint32_t beMask = 0x70000007u | (1u << (8u + route.dig));
+		const uint32_t beVal  = ((route.hpd & 7u) << 28) | (digMode & 7u) | (1u << (8u + route.dig));
+		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0BeCntl + beBase, beMask, beVal);
+	} else {
+		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0BeCntl + beBase,
+		               1u << (8u + route.dig), 1u << (8u + route.dig));
+	}
 	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FeClkCntl + digBase, 0x17u, (digMode & 7u) | 0x10u);
 	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FeEnCntl + digBase, 1u, 1u);
 	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0StreamMap + route.dig, 7u, route.link & 7u);
 
-	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff, 1u, 1u);
+	if (coldStart) {
+		const uint32_t otgMask = 0x301u | ((plan.transport != HdmiTransport::HdmiFrl) ? (3u << 20) : 0u);
+		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff, otgMask, (2u << 8) | 1u);
+	} else {
+		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff, 1u, 1u);
+	}
 	if (!detail::wait_otg_state(hw, otgOff, true)) {
 		res.status = HdmiSwitchStatus::OtgEnableTimeout;
 		rollback();
@@ -1117,6 +1439,22 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 		return res;
 	}
 	(void)safe_rmw(hw, 2u, kSeg2Dig0HdmiGc + digBase, kHdmiGcAvMuteBit, 0u);
+
+	if (leavingHdr10) {
+		const uint32_t fStart = rd2(rdna4modeset::kSeg2Otg0StatusFrame + otgOff);
+		const uint64_t tStart = hw.nowUs(hw.cookie);
+		if (fStart != 0xFFFFFFFFu) {
+			for (;;) {
+				const uint32_t fNow = rd2(rdna4modeset::kSeg2Otg0StatusFrame + otgOff);
+				if (fNow == 0xFFFFFFFFu || static_cast<uint32_t>(fNow - fStart) >= 2u) break;
+				const uint64_t tNow = hw.nowUs(hw.cookie);
+				if (tNow < tStart || (tNow - tStart) >= 60000ULL) break;
+				hw.delayUs(hw.cookie, 1000u);
+			}
+		}
+		(void)safe_rmw(hw, 2u, kSeg2Dig0HdmiGenPktCtrl0 + digBase,
+		               kHdmiGen3SendBit | kHdmiGen3ContBit, 0u);
+	}
 
 	// 7. Clear transition underflow latch (never touching bit 0 soft reset) and verify live frame rate.
 	uint32_t optcG = rd2(rdna4modeset::kSeg2OptcInGlobal + odmOff);
@@ -1172,6 +1510,62 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	res.activeTransport = plan.transport;
 	res.status = HdmiSwitchStatus::Ok;
 	return res;
+}
+
+// Enter or exit HDMI HDR10 signaling on a live OTG without performing a full link modeset.
+// When exiting HDR10, transmits the SDR EOTF=0 DRM InfoFrame for >= 2 live frames before
+// clearing GENERIC3_SEND/CONT so HDMI sinks cleanly leave PQ HDR mode.
+inline bool sync_hdmi_hdr10_signaling(const rdna4modeset::Hw &hw,
+                                      uint32_t otg,
+                                      uint32_t dig,
+                                      bool wantHdr,
+                                      const rdna4modeset::HdrMeta &hdrMeta) {
+	if (!hw.rdSeg || !hw.wrSeg || otg >= 4u || dig >= 4u) return false;
+	const uint32_t db = dig * rdna4modeset::kSeg2DigStride;
+	const uint32_t ob = otg * rdna4modeset::kSeg2OtgStride;
+
+	rdna4modeset::HdrMeta meta = wantHdr ? hdrMeta : rdna4modeset::HdrMeta {};
+	if (!wantHdr) {
+		meta.eotf = rdna4modeset::kHdrEotfSdr;
+		meta.metadataType = 0u;
+	}
+	uint8_t drmPkt[36] {};
+	pack_hdmi_hdr_infoframe(meta, drmPkt);
+	uint8_t aviPkt[36] {};
+	AviInfoParams avi {};
+	avi.encoding    = HdmiPixelEncoding::Rgb444;
+	avi.colorimetry = wantHdr ? HdmiColorimetry::Bt2020Rgb : HdmiColorimetry::DefaultSrgb;
+	avi.quantRange  = HdmiQuantRange::Full;
+	pack_hdmi_avi_infoframe(avi, aviPkt);
+
+	const bool aviOk = rdna4modeset::uploadVpgGenericPacket(hw, dig, kVpgSlotAvi, aviPkt);
+	const bool drmOk = rdna4modeset::uploadVpgGenericPacket(hw, dig, kVpgSlotHdrSmd, drmPkt);
+	const uint32_t gen0 = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db);
+	if (!aviOk || !drmOk || gen0 == 0xFFFFFFFFu) return false;
+
+	const uint32_t hdrBits = kHdmiGen3SendBit | kHdmiGen3ContBit;
+	const uint32_t aviBits = kHdmiGen0SendBit | kHdmiGen0ContBit;
+	if (wantHdr) {
+		return hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db, gen0 | aviBits | hdrBits);
+	}
+
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db, gen0 | aviBits | hdrBits)) {
+		return false;
+	}
+	if (hw.nowUs && hw.delayUs) {
+		const uint32_t fStart = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Otg0StatusFrame + ob);
+		const uint64_t tStart = hw.nowUs(hw.cookie);
+		if (fStart != 0xFFFFFFFFu) {
+			for (;;) {
+				const uint32_t fNow = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Otg0StatusFrame + ob);
+				if (fNow == 0xFFFFFFFFu || static_cast<uint32_t>(fNow - fStart) >= 2u) break;
+				const uint64_t tNow = hw.nowUs(hw.cookie);
+				if (tNow < tStart || (tNow - tStart) >= 60000ULL) break;
+				hw.delayUs(hw.cookie, 1000u);
+			}
+		}
+	}
+	return hw.wrSeg(hw.cookie, 2u, kSeg2Dig0HdmiGenPktCtrl0 + db, (gen0 | aviBits) & ~hdrBits);
 }
 
 } // namespace rdna4hdmi

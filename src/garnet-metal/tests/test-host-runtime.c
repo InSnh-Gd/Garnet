@@ -1,5 +1,5 @@
 /*
- * test-host-runtime.c - Clean-room C11 behavioral tests spanning runtime
+ * test-host-runtime.c - C11 behavioral tests spanning runtime
  * subsystems: T1 8-bucket latency histogram & VkPipelineCreationFeedback,
  * VkPipelineCache framing/FNV-1a/caps, gm_cblog ring, draw-state & backing_gen
  * dedupe, Render PSO LRU, and Managed VRAM headroom/hysteresis math.

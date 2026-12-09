@@ -331,6 +331,21 @@ static inline bool rdna4mtl4_argument_read(const rdna4mtl4_arguments *table, rdn
     return true;
 }
 
+typedef enum {
+    RDNA4MTL4_FENCE_WAIT_ELIDE = 0,
+    RDNA4MTL4_FENCE_WAIT_ENQUEUE = 1,
+    RDNA4MTL4_FENCE_WAIT_FAIL = 2,
+} rdna4mtl4_fence_wait_decision;
+
+static inline rdna4mtl4_fence_wait_decision rdna4mtl4_fence_wait_action(
+    int checkpoint_state, int pending_state, int failed_state,
+    uint64_t producer_cb_id, uint64_t consumer_cb_id) {
+    if (checkpoint_state == failed_state) return RDNA4MTL4_FENCE_WAIT_FAIL;
+    if (checkpoint_state != pending_state) return RDNA4MTL4_FENCE_WAIT_ELIDE;
+    if (producer_cb_id != 0ull && producer_cb_id == consumer_cb_id) return RDNA4MTL4_FENCE_WAIT_ELIDE;
+    return RDNA4MTL4_FENCE_WAIT_ENQUEUE;
+}
+
 typedef struct {
     size_t wait_offset, wait_count;
     size_t update_offset, update_count;

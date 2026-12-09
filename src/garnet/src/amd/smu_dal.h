@@ -27,6 +27,13 @@ struct DalMsg {
 
 uint32_t      dal_gated_level();
 bool          dal_busy();
+bool          smu_dal_clocks_enabled();
+kern_return_t smu_dal_query_clock_max_khz(const DeviceContext &dev, uint32_t clkId,
+                                          uint32_t *maxKhzOut);
+kern_return_t smu_dal_set_display_clocks(const DeviceContext &dev,
+                                         uint32_t dispClkKhz, uint32_t dppClkKhz,
+                                         uint32_t maxDispKhz = 0u, uint32_t maxDppKhz = 0u,
+                                         rdna4dal::Decoded *afterOut = nullptr);
 kern_return_t smu_dal_send(const DeviceContext &dev, uint32_t msg, uint32_t param, DalMsg *out);
 kern_return_t dal_run_step(const DeviceContext &dev, uint32_t step, rdna4n_dal_result *out);
 
@@ -42,5 +49,6 @@ kern_return_t smu_dal_query_clock_snapshot(const DeviceContext &dev,
 
 kern_return_t smu_dal_arm_fams2_subvp(const DeviceContext &dev, uint32_t cabWays);
 kern_return_t smu_dal_disarm_fams2_subvp(const DeviceContext &dev, bool hadCab);
+kern_return_t smu_dal_set_uclk_pstate_allow(const DeviceContext &dev, bool allow);
 
 } // namespace amdgpu

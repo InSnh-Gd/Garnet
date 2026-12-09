@@ -54,12 +54,22 @@ GARNET_INTERNAL_EXTERN RDNA4VramSurfState RDNA4VS;
 - (BOOL)rdna4Detached;
 @end
 
-GARNET_INTERNAL_EXTERN VkResult rdna4_mem_alloc(uint32_t mt, VkMemoryRequirements mr, BOOL map, BOOL zero, VkBuffer b, VkImage i, RDNA4Mem *m);
+GARNET_INTERNAL_EXTERN VkResult rdna4_mem_alloc(uint32_t mt, VkMemoryRequirements mr, BOOL map, BOOL dedicated, VkBuffer b, VkImage i, RDNA4Mem *m);
+GARNET_INTERNAL_EXTERN uint64_t rdna4_private_fill_align(void);
+GARNET_INTERNAL_EXTERN BOOL rdna4_mem_zero_reused(RDNA4Mem *m);
+GARNET_INTERNAL_EXTERN void rdna4_mem_zero_poll(void);
+GARNET_INTERNAL_EXTERN void rdna4_mem_zero_drain(void);
+/* Returns YES if caller must attach GPU timeline wait (*outSem, *outVal) (and optional *outKhandle).
+ * Sets *needCpuDrainOut = YES if pending fills exist without an exported GPU timeline (fail-closed). */
+GARNET_INTERNAL_EXTERN BOOL rdna4_mem_zero_get_gpu_wait(VkSemaphore *outSem,
+                                                        uint64_t *outVal,
+                                                        uint32_t *outKhandle,
+                                                        BOOL *needCpuDrainOut);
 GARNET_INTERNAL_EXTERN void rdna4_mem_free(RDNA4Mem *m);
 GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire(uint32_t sid, uint32_t w, uint32_t h,
                                                  uint32_t mtlFmt, uint32_t bpr,
                                                  VkImage *imgOut, VkDeviceMemory *memOut);
-GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire_hostptr(uint32_t sid, uint32_t plane,
+GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire_hostptr(IOSurfaceRef surface, uint32_t plane,
                                                          void *hostBase, size_t hostAllocBytes,
                                                          uint32_t w, uint32_t h,
                                                          uint32_t mtlFmt, uint32_t bpr,
@@ -69,6 +79,7 @@ GARNET_INTERNAL_EXTERN void rdna4_linimg_flush(void);
 GARNET_INTERNAL_EXTERN void rdna4_baseless_note(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN void rdna4_vs_wait_flush_done(uint64_t vsId);
 GARNET_INTERNAL_EXTERN void rdna4_vs_put(uint64_t vsId);
+GARNET_INTERNAL_EXTERN void rdna4_shadow_fence_release(uint64_t exportToken);
 GARNET_INTERNAL_EXTERN BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym);
 
 #endif /* GARNET_RESOURCES_INTERNAL_H */

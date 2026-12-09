@@ -1,5 +1,5 @@
 /*
- * test-sparse-metal.c - Clean-room C11 behavioral tests for garnet_sparse.h:
+ * test-sparse-metal.c - C11 behavioral tests for garnet_sparse.h:
  * 64 KiB GFX12 PRT tile shapes, sparse capability gating, page size validation
  * (64 KiB native, 16 KiB fail-closed), and format lookup.
  */

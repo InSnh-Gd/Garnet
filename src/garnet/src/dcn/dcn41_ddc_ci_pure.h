@@ -84,6 +84,10 @@ constexpr int kAuxReplyDefer = 2;
 constexpr int kAuxReplyI2cNack = 4;
 constexpr int kAuxReplyI2cDefer = 8;
 
+constexpr bool aux_bus_gated(bool modesetActive, bool dpmsBlanked) {
+    return modesetActive || dpmsBlanked;
+}
+
 // DCN 4.1 DP_AUX0..3 and HPD0..3 DMU seg2 dword offsets (inside dcn41_allow_ranges.h).
 constexpr uint32_t kSeg2AuxBase0 = 0x16b2u;
 constexpr uint32_t kSeg2AuxStride = 0x1cu;
@@ -279,24 +283,52 @@ inline bool decode_set_vcp_snoop(const uint8_t *buf, size_t len, uint8_t *outVcp
     return true;
 }
 
+inline bool decode_ddc_ci_command(const uint8_t *buf, size_t len, uint8_t *outCommand) {
+    if (!buf || !outCommand || len < 3u || buf[0] != kHostAddrWrite ||
+        (buf[1] & 0x80u) == 0u) {
+        return false;
+    }
+    *outCommand = buf[2];
+    return true;
+}
+
+// Shared per-head pacing for DDC/CI writes with asynchronous sink-side effects.
+struct DdcCiPacing {
+    uint64_t nextDdcAllowedMs = 0u;
+
+    void after_set_vcp(uint64_t nowMs) {
+        nextDdcAllowedMs = nowMs + kSetVcpSettleMs;
+    }
+
+    void after_save(uint64_t nowMs) {
+        nextDdcAllowedMs = nowMs + kSaveSettleMs;
+    }
+
+    uint32_t wait_ms(uint64_t nowMs) const {
+        return (nowMs < nextDdcAllowedMs)
+                   ? static_cast<uint32_t>(nextDdcAllowedMs - nowMs)
+                   : 0u;
+    }
+};
+
 // ---- Boot-Arg Policy ---------------------------------------------------------------------------
 
 struct BootPolicy {
     bool i2cEnabled = true;
     bool ddcParamHandlerEnabled = true;
-    bool edmCapabilityTag = false;
+    bool edmCapabilityTag = true;
 };
 
 // garnet-i2c=0 disables both GarnetI2CInterface and GarnetDisplayParameterHandler.
 // garnet-ddc=0 disables GarnetDisplayParameterHandler while keeping GarnetI2CInterface active.
-// garnet-ddc-edm=0/1 toggles "model(EDM)" in IODisplayCapabilityString.
+// garnet-ddc-edm=0/1 toggles "(model(EDM))" OSData in IODisplayCapabilityString (default ON).
 constexpr BootPolicy compute_boot_policy(bool hasI2cArg, uint32_t i2cVal,
                                          bool hasDdcArg, uint32_t ddcVal,
                                          bool hasEdmArg, uint32_t edmVal) {
     BootPolicy p {};
     p.i2cEnabled = (!hasI2cArg || i2cVal != 0u);
     p.ddcParamHandlerEnabled = p.i2cEnabled && (!hasDdcArg || ddcVal != 0u);
-    p.edmCapabilityTag = (hasEdmArg && edmVal != 0u);
+    p.edmCapabilityTag = p.ddcParamHandlerEnabled && (!hasEdmArg || edmVal != 0u);
     return p;
 }
 
@@ -672,6 +704,7 @@ struct DisplayDdcState {
         else return false;
 
         if (!ch[p].supported) return false;
+        const uint16_t previous = ch[p].cachedValue;
         uint16_t clamped = value;
         if (p == kParamAudioMute) {
             const uint8_t low = static_cast<uint8_t>(value & 0xFFu);
@@ -688,9 +721,102 @@ struct DisplayDdcState {
         ch[p].targetValue = clamped;
         ch[p].lastWriteMs = nowMs;
         if (outUpdated) *outUpdated = p;
-        return true;
+        return clamped != previous;
     }
 };
+
+// ---- IODisplayParameters Snapshot & Non-Destructive Merge --------------------------------------
+
+constexpr char kDisplayParamKeyBrightness[]    = "brightness";
+constexpr char kDisplayParamKeyContrast[]      = "contrast";
+constexpr char kDisplayParamKeySpeakerVolume[] = "speaker-volume";
+constexpr char kDisplayParamKeyAudioMute[]     = "audio-mute-and-screen-blank";
+constexpr char kDisplayParamKeyCommit[]        = "commit";
+
+inline bool ddc_cstr_eq(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (*a != *b) return false;
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+inline const char *param_id_to_key_name(ParamId p) {
+    switch (p) {
+        case kParamBrightness:    return kDisplayParamKeyBrightness;
+        case kParamContrast:      return kDisplayParamKeyContrast;
+        case kParamSpeakerVolume: return kDisplayParamKeySpeakerVolume;
+        case kParamAudioMute:     return kDisplayParamKeyAudioMute;
+        default:                  return nullptr;
+    }
+}
+
+inline bool is_managed_ddc_param_key(const char *keyName) {
+    return ddc_cstr_eq(keyName, kDisplayParamKeyBrightness) ||
+           ddc_cstr_eq(keyName, kDisplayParamKeyContrast) ||
+           ddc_cstr_eq(keyName, kDisplayParamKeySpeakerVolume) ||
+           ddc_cstr_eq(keyName, kDisplayParamKeyAudioMute) ||
+           ddc_cstr_eq(keyName, kDisplayParamKeyCommit);
+}
+
+struct VerifiedParamEntry {
+    ParamId param     = kParamBrightness;
+    bool    supported = false;
+    int32_t minValue  = 0;
+    int32_t maxValue  = 0;
+    int32_t value     = 0;
+};
+
+struct VerifiedParamsSnapshot {
+    VerifiedParamEntry entries[kParamCount] {};
+    uint32_t signature = 0u;
+    bool     hasAny    = false;
+};
+
+inline VerifiedParamsSnapshot snapshot_verified_params(const DisplayDdcState &ddc) {
+    VerifiedParamsSnapshot snap {};
+    uint32_t sig = 2166136261u;
+    for (uint32_t i = 0u; i < kParamCount; ++i) {
+        const auto p = static_cast<ParamId>(i);
+        const VcpChannelState &ch = ddc.ch[i];
+        snap.entries[i].param = p;
+        snap.entries[i].supported = ch.supported;
+        sig = (sig ^ static_cast<uint32_t>(ch.supported)) * 16777619u;
+        if (!ch.supported) continue;
+        snap.hasAny = true;
+        snap.entries[i].minValue = (p == kParamAudioMute) ? static_cast<int32_t>(kAudioMuteOn) : 0;
+        snap.entries[i].maxValue = static_cast<int32_t>(ch.maxValue);
+        snap.entries[i].value    = static_cast<int32_t>(ch.cachedValue);
+        sig = (sig ^ static_cast<uint32_t>(ch.maxValue)) * 16777619u;
+        sig = (sig ^ static_cast<uint32_t>(ch.cachedValue)) * 16777619u;
+    }
+    snap.signature = sig;
+    return snap;
+}
+
+// Populate a fresh private IODisplayParameters dictionary by preserving non-DDC entries
+// (e.g. AppleDisplay bgsc/ggsc/rgsc/vblm/ownr) and recreating only verified DDC entries.
+template <typename PreserveExistingFn, typename SetParamFn, typename SetCommitFn>
+inline bool populate_merged_display_params(const VerifiedParamsSnapshot &snap,
+                                           PreserveExistingFn &&preserveNonDdcExisting,
+                                           SetParamFn &&setVerifiedParam,
+                                           SetCommitFn &&setCommitParam) {
+    if (!snap.hasAny) return false;
+    if (!preserveNonDdcExisting()) return false;
+    bool anyAdded = false;
+    for (uint32_t i = 0u; i < kParamCount; ++i) {
+        const VerifiedParamEntry &e = snap.entries[i];
+        if (!e.supported) continue;
+        if (setVerifiedParam(e)) {
+            anyAdded = true;
+        }
+    }
+    if (!anyAdded) return false;
+    (void)setCommitParam();
+    return true;
+}
 
 // ---- Pure DCN 4.1 Transport Request & Hardware Callbacks ---------------------------------------
 

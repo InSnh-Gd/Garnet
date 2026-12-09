@@ -24,6 +24,7 @@
 #include "GarnetNativeABI.h"
 #include "GarnetNativeClient.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
+#include "GarnetSmcOps.h"
 #include "GarnetUserClient.hpp"
 #include "garnet_version.h"
 #include "syskc_latebind.hpp"
@@ -32,7 +33,10 @@
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_sysmem.h"
 #include "amd/garnet_boot_seq_pure.h"
+#include "amd/garnet_fan_control.hpp"
 #include "amd/garnet_submit_internal.hpp"
+#include "amd/garnet_trace_ring.hpp"
+#include "amd/mes_kern_gfx.hpp"
 #include "amd/garnet_telemetry.hpp"
 #include "amd/gmc_tlb83_pure.h"
 #include "amd/native_disp.h"
@@ -72,6 +76,74 @@ uint32_t      gBootDeadlinePhase    { kBootPhaseIdle };
 uint32_t      gBootDeadlineSec      { kBootDeadlineDefaultSec };
 uint32_t      gBootDeadlineInFlight { 0u };
 uint32_t      gBootDeadlineTripped  { 0u };
+
+// Epoch-gated lockless SMC vtable state. SMCGarnetGPU never retains GarnetDriver;
+// stop() bumps the epoch, clears active, and drains in-flight callbacks to zero.
+struct SmcOpsGate {
+    volatile uint32_t epoch    { 0u };
+    volatile uint32_t active   { 0u };
+    volatile uint32_t inFlight { 0u };
+};
+
+SmcOpsGate gSmcOps {};
+
+bool smc_ops_enter(void *ctx) {
+    __atomic_fetch_add(&gSmcOps.inFlight, 1u, __ATOMIC_SEQ_CST);
+    const bool ok = (__atomic_load_n(&gSmcOps.active, __ATOMIC_SEQ_CST) != 0u) &&
+                    (ctx != nullptr) &&
+                    (reinterpret_cast<uintptr_t>(ctx) ==
+                     static_cast<uintptr_t>(__atomic_load_n(&gSmcOps.epoch, __ATOMIC_SEQ_CST)));
+    if (!ok) {
+        __atomic_fetch_sub(&gSmcOps.inFlight, 1u, __ATOMIC_ACQ_REL);
+        return false;
+    }
+    return true;
+}
+
+void smc_ops_leave() {
+    __atomic_fetch_sub(&gSmcOps.inFlight, 1u, __ATOMIC_ACQ_REL);
+}
+
+int32_t smc_ops_read_telemetry(void *ctx, GarnetTelemetryV2 *v2, GarnetTelemetryV3 *v3) {
+    if (!v2 && !v3) return static_cast<int32_t>(kIOReturnBadArgument);
+    if (!smc_ops_enter(ctx)) return static_cast<int32_t>(kIOReturnNotReady);
+    int32_t r2 = static_cast<int32_t>(kIOReturnNotReady);
+    int32_t r3 = static_cast<int32_t>(kIOReturnNotReady);
+    if (v2) r2 = amdgpu::telemetry_v2_read(v2);
+    if (v3) r3 = amdgpu::telemetry_v3_read(v3);
+    smc_ops_leave();
+    if ((v2 && r2 == static_cast<int32_t>(kIOReturnSuccess)) ||
+        (v3 && r3 == static_cast<int32_t>(kIOReturnSuccess))) {
+        return static_cast<int32_t>(kIOReturnSuccess);
+    }
+    return v2 ? r2 : r3;
+}
+
+int32_t smc_ops_read_fan(void *ctx, GarnetFanState *out) {
+    if (!out) return static_cast<int32_t>(kIOReturnBadArgument);
+    if (!smc_ops_enter(ctx)) return static_cast<int32_t>(kIOReturnNotReady);
+    const int32_t rc = amdgpu::fan_smc_read_state(out);
+    smc_ops_leave();
+    return rc;
+}
+
+int32_t smc_ops_request_fan(void *ctx, uint32_t mode, uint32_t pct, uint32_t source) {
+    if (!smc_ops_enter(ctx)) return static_cast<int32_t>(kIOReturnNotReady);
+    const int32_t rc = amdgpu::fan_smc_request_async(mode, pct, source);
+    smc_ops_leave();
+    return rc;
+}
+
+GarnetSmcOpsV1 gSmcOpsTable {
+    GARNET_SMC_OPS_MAGIC,
+    GARNET_SMC_OPS_VERSION,
+    static_cast<uint32_t>(sizeof(GarnetSmcOpsV1)),
+    0u,
+    nullptr,
+    &smc_ops_read_telemetry,
+    &smc_ops_read_fan,
+    &smc_ops_request_fan,
+};
 
 void ensure_lock_once(IOLock **slot) {
     if (__atomic_load_n(slot, __ATOMIC_ACQUIRE)) return;
@@ -287,12 +359,28 @@ IOService *garnet_driver_pci(void) {
     return pci;
 }
 
-IOService *garnet_driver_service(void) {
-    if (!gInstanceRegistryLock) return nullptr;
-    IOLockLock(gInstanceRegistryLock);
-    GarnetDriver *d = primary_driver_unlocked();
-    IOLockUnlock(gInstanceRegistryLock);
-    return d;
+bool rdna4_console_region(uint64_t *off, uint64_t *len, uint32_t *w, uint32_t *h, uint32_t *rowBytes) {
+    GarnetDriver *d = retain_active_driver();
+    if (!d) return false;
+    const bool ok = d->consoleGeometry(off, len, w, h, rowBytes);
+    d->release();
+    return ok;
+}
+
+bool rdna4_bar0_write_combined(void) {
+    GarnetDriver *d = retain_active_driver();
+    if (!d) return false;
+    const bool ok = d->bar0WriteCombined();
+    d->release();
+    return ok;
+}
+
+bool rdna4_console_write(uint64_t consoleOff, const void *src, size_t len) {
+    GarnetDriver *d = retain_active_driver();
+    if (!d) return false;
+    const bool ok = d->consoleWrite(consoleOff, src, len);
+    d->release();
+    return ok;
 }
 
 IOService *garnet_driver_service_retained(void) {
@@ -399,6 +487,20 @@ bool garnet_park_boot_watchdog_nvram(void) {
     return read_watchdog_nvram_count() >= kWatchdogParkThreshold;
 }
 
+bool garnet_boot_watchdog_is_parked(uint32_t *outCount) {
+    ensure_driver_locks();
+    uint32_t wdArg = 1u;
+    const bool wdBypass = PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
+    if (gWatchdogLock) IOLockLock(gWatchdogLock);
+    const bool wdParked = (__atomic_load_n(&gWatchdogParkedThisBoot, __ATOMIC_ACQUIRE) != 0u);
+    const bool wdArmed = !wdParked && (__atomic_load_n(&gWatchdogArmedThisBoot, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t wdCount = wdParked ? kWatchdogParkThreshold : (wdArmed ? 0u : read_watchdog_nvram_count());
+    if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
+    if (outCount) *outCount = wdCount;
+    if (wdBypass) return false;
+    return wdParked || wdCount >= kWatchdogParkThreshold;
+}
+
 void garnet_boot_deadline_arm(uint32_t phase) {
     ensure_driver_locks();
     uint32_t wdArg = 1u;
@@ -424,7 +526,7 @@ void garnet_boot_deadline_arm(uint32_t phase) {
     if (gBootDeadlineLock) IOLockUnlock(gBootDeadlineLock);
 }
 
-void garnet_boot_deadline_mark(uint32_t phase) {
+static void garnet_boot_deadline_mark(uint32_t phase) {
     __atomic_store_n(&gBootDeadlinePhase, phase, __ATOMIC_RELEASE);
 }
 
@@ -444,16 +546,6 @@ void garnet_boot_deadline_disarm(void) {
     if (gBootDeadlineLock) IOLockUnlock(gBootDeadlineLock);
 }
 
-IOService *garnet_driver_for_index_retained(uint32_t gpuIdx) {
-    if (!gInstanceRegistryLock) return nullptr;
-    IOLockLock(gInstanceRegistryLock);
-    GarnetDriver *d = static_cast<GarnetDriver *>(gGpuRegistry.driverAt(gpuIdx));
-    if (d && d != gReadyDriver) d = nullptr;
-    if (d) d->retain();
-    IOLockUnlock(gInstanceRegistryLock);
-    return d;
-}
-
 IOService *garnet_driver_for_pci_reg_id_retained(uint64_t pciRegId) {
     if (!gInstanceRegistryLock || pciRegId == 0ull) return nullptr;
     IOLockLock(gInstanceRegistryLock);
@@ -462,14 +554,6 @@ IOService *garnet_driver_for_pci_reg_id_retained(uint64_t pciRegId) {
     if (d) d->retain();
     IOLockUnlock(gInstanceRegistryLock);
     return d;
-}
-
-uint32_t garnet_driver_count(void) {
-    if (!gInstanceRegistryLock) return 0u;
-    IOLockLock(gInstanceRegistryLock);
-    const uint32_t count = gGpuRegistry.activeDriverCount();
-    IOLockUnlock(gInstanceRegistryLock);
-    return count;
 }
 
 bool garnet_registry_claim_primary_fb(uint64_t pciRegId, IOService *fb, uint32_t *outIdx) {
@@ -579,22 +663,6 @@ bool garnet_probe_admit_pci(IOPCIDevice *pci, const char *who,
     return true;
 }
 
-uint32_t rdna4_gc_base(void) {
-    GarnetDriver *d = retain_active_driver();
-    if (!d) return 0u;
-    const uint32_t base = d->deviceContext() ? d->deviceContext()->ip.getBase(amdgpu::IPBlock::GC, 0) : 0u;
-    d->release();
-    return base;
-}
-
-uint32_t rdna4_reg_read32(uint32_t reg) {
-    GarnetDriver *d = retain_active_driver();
-    if (!d) return 0xFFFFFFFFu;
-    const uint32_t val = d->mmioRead32(reg);
-    d->release();
-    return val;
-}
-
 bool rdna4_vram_read_mm(uint64_t vramOffset, uint32_t *dst, uint32_t dwords) {
     GarnetDriver *d = retain_active_driver();
     if (!d) return false;
@@ -611,32 +679,25 @@ bool rdna4_vram_write_mm(uint64_t vramOffset, const uint32_t *src, uint32_t dwor
     return ok;
 }
 
-uint32_t rdna4_vram_apple_dest_check(uint64_t off, uint64_t len) {
-    GarnetDriver *d = retain_active_driver();
-    if (!d || len == 0ull || off > ~0ull - len) {
-        if (d) d->release();
-        return 1u;
-    }
-    const uint32_t rc = (d->bar0Limit != 0ull && off + len > d->bar0Limit) ? 2u : 0u;
-    d->release();
-    return rc;
-}
-
-static bool gSdmaDccDefaultDone { false };
+static volatile uint32_t gSdmaDccDefaultDone { 0u };
 static bool gSdmaDccCaptured { false };
 static uint32_t gSdmaDccRestore { 0u };
 static bool gSdma1DccCaptured { false };
 static uint32_t gSdma1DccRestore { 0u };
 
+void rdna4_sdmadcc_reset(void) {
+    __atomic_store_n(&gSdmaDccDefaultDone, 0u, __ATOMIC_RELEASE);
+}
+
 void rdna4_sdmadcc_default(void) {
-    if (gSdmaDccDefaultDone) {
-        RDNA4LOG("sdmadcc: DEFAULT already handled earlier this boot - no second write");
+    if (__atomic_load_n(&gSdmaDccDefaultDone, __ATOMIC_ACQUIRE) != 0u) {
+        RDNA4LOG("sdmadcc: DEFAULT already handled for current hardware epoch - no second write");
         return;
     }
     uint32_t ba = 1u;
     const bool present = PE_parse_boot_argn("garnet-sdmadcc", &ba, sizeof(ba));
     if (!rdna4_sdma_dcc_default_on(present, ba)) {
-        gSdmaDccDefaultDone = true;
+        __atomic_store_n(&gSdmaDccDefaultDone, 1u, __ATOMIC_RELEASE);
         RDNA4LOG("sdmadcc: DEFAULT SKIPPED - garnet-sdmadcc=0");
         return;
     }
@@ -652,30 +713,50 @@ void rdna4_sdmadcc_default(void) {
         RDNA4LOG("sdmadcc: DEFAULT SKIPPED - GC BASE_IDX 0 did not resolve");
         return;
     }
-    const uint32_t gcBase0 = dev.ip.getBase(amdgpu::IPBlock::GC, 0);
-    const uint32_t reg0 = gcBase0 + RDNA4_SDMA0_DCC_CNTL_OFF;
-    const uint32_t before = d->mmioRead32(reg0);
-    if (before != 0xFFFFFFFFu) {
-        if (!gSdmaDccCaptured) {
-            gSdmaDccRestore = before;
-            gSdmaDccCaptured = true;
-        }
-        const uint32_t target = rdna4_sdma_dcc_cleared(before);
-        d->mmioWrite32(reg0, target);
-        gSdmaDccDefaultDone = true;
-        (void)d->mmioRead32(reg0);
-    }
-    if (dev.ip.isResolved(amdgpu::IPBlock::SDMA1)) {
-        const uint32_t reg1 = gcBase0 + RDNA4_SDMA1_DCC_CNTL_OFF;
-        const uint32_t before1 = d->mmioRead32(reg1);
-        if (before1 != 0xFFFFFFFFu) {
-            if (!gSdma1DccCaptured) {
-                gSdma1DccRestore = before1;
-                gSdma1DccCaptured = true;
+    {
+        amdgpu::ScopedGfxOffGuard gfxGuard(dev);
+        if (!gfxGuard.ok()) {
+            RDNA4LOG("sdmadcc: DEFAULT SKIPPED - GFXOFF guard failed (0x%x)", gfxGuard.status());
+        } else {
+            const uint32_t gcBase0 = dev.ip.getBase(amdgpu::IPBlock::GC, 0);
+            const uint32_t reg0 = gcBase0 + RDNA4_SDMA0_DCC_CNTL_OFF;
+            const uint32_t before = d->mmioRead32(reg0);
+            uint32_t sdma0Ok = 0u;
+            if (before != 0xFFFFFFFFu) {
+                if (!gSdmaDccCaptured) {
+                    gSdmaDccRestore = before;
+                    gSdmaDccCaptured = true;
+                }
+                const uint32_t target = rdna4_sdma_dcc_cleared(before);
+                d->mmioWrite32(reg0, target);
+                sdma0Ok = 1u;
+                const uint32_t rb0 = d->mmioRead32(reg0);
+                RDNA4LOG("sdmadcc: DEFAULT SDMA0_DCC_CNTL %#010x -> %#010x (mask %#x), read back %#010x %s",
+                         before, target, (unsigned)RDNA4_DCC_NOPTE_COMP_EN_MASK, rb0,
+                         (rb0 == target) ? "MATCH" : "MISMATCH");
             }
-            const uint32_t target1 = rdna4_sdma_dcc_cleared(before1);
-            d->mmioWrite32(reg1, target1);
-            (void)d->mmioRead32(reg1);
+            const bool hasSdma1 = dev.ip.isResolved(amdgpu::IPBlock::SDMA1);
+            uint32_t sdma1Ok = 0u;
+            if (hasSdma1) {
+                const uint32_t reg1 = gcBase0 + RDNA4_SDMA1_DCC_CNTL_OFF;
+                const uint32_t before1 = d->mmioRead32(reg1);
+                if (before1 != 0xFFFFFFFFu) {
+                    if (!gSdma1DccCaptured) {
+                        gSdma1DccRestore = before1;
+                        gSdma1DccCaptured = true;
+                    }
+                    const uint32_t target1 = rdna4_sdma_dcc_cleared(before1);
+                    d->mmioWrite32(reg1, target1);
+                    sdma1Ok = 1u;
+                    const uint32_t rb1 = d->mmioRead32(reg1);
+                    RDNA4LOG("sdmadcc: DEFAULT SDMA1_DCC_CNTL %#010x -> %#010x (mask %#x), read back %#010x %s",
+                             before1, target1, (unsigned)RDNA4_DCC_NOPTE_COMP_EN_MASK, rb1,
+                             (rb1 == target1) ? "MATCH" : "MISMATCH");
+                }
+            }
+            if (rdna4_sdma_dcc_all_applied(sdma0Ok, hasSdma1 ? 1u : 0u, sdma1Ok) != 0u) {
+                __atomic_store_n(&gSdmaDccDefaultDone, 1u, __ATOMIC_RELEASE);
+            }
         }
     }
     d->release();
@@ -686,6 +767,7 @@ IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return nullptr;
     if (!garnet_probe_admit_pci(pci, "GarnetDriver::probe", &asicInfo, &pciDeviceId, &pciRevId)) {
+        garnet_latebind::release_boot_fb_hold_for_pci(pci, /*triggerRematch=*/true);
         return nullptr;
     }
     pciVendor = 0x1002u;
@@ -695,13 +777,28 @@ IOService *GarnetDriver::probe(IOService *provider, SInt32 *score) {
 
 bool GarnetDriver::start(IOService *provider) {
     if (!super::start(provider)) return false;
+    IOPCIDevice *provPci = OSDynamicCast(IOPCIDevice, provider);
+    auto releaseBootHoldOnFail = [&]() {
+        if (provPci) {
+            garnet_latebind::release_boot_fb_hold_for_pci(provPci, /*triggerRematch=*/true);
+        }
+    };
+    if (provider && provider->getProperty("Garnet,TeardownQuarantined")) {
+        RDNA4LOG("start: refusing quarantined PCI provider — cold reset required");
+        releaseBootHoldOnFail();
+        return false;
+    }
     ensure_driver_locks();
     if (!gInstanceRegistryLock || !gWatchdogLock || !gBootDeadlineLock ||
-        !gVramMmLock || !gMmIndexWindowLock) return false;
+        !gVramMmLock || !gMmIndexWindowLock) {
+        releaseBootHoldOnFail();
+        return false;
+    }
 
-    pciDevice = OSDynamicCast(IOPCIDevice, provider);
+    pciDevice = provPci;
     if (!pciDevice) return false;
     if (!garnet_probe_admit_pci(pciDevice, "GarnetDriver::start", &asicInfo, &pciDeviceId, &pciRevId)) {
+        releaseBootHoldOnFail();
         return false;
     }
     pciVendor = 0x1002u;
@@ -724,6 +821,7 @@ bool GarnetDriver::start(IOService *provider) {
         if (!claimed) {
             RDNA4LOG("start: declining secondary RDNA4 GPU 1002:%04x rev 0x%02x (active GPU gate / duplicate regId=%#llx)",
                      pciDeviceId, pciRevId, static_cast<unsigned long long>(regId));
+            releaseBootHoldOnFail();
             return false;
         }
         gpuIndex = claimedIdx;
@@ -740,6 +838,7 @@ bool GarnetDriver::start(IOService *provider) {
         RDNA4LOG("start: parked by boot watchdog before hardware bring-up");
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
+        releaseBootHoldOnFail();
         return false;
     }
     garnet_boot_deadline_arm(kBootPhaseDriverStart);
@@ -750,6 +849,7 @@ bool GarnetDriver::start(IOService *provider) {
         garnet_boot_deadline_disarm();
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
+        releaseBootHoldOnFail();
         return false;
     }
 
@@ -791,6 +891,7 @@ bool GarnetDriver::start(IOService *provider) {
 
     publishDisplayPeer(rdna4peer::kStateStarting);
 
+    const uint64_t tBootStart = core_now_ns();
     garnet_boot_deadline_mark(kBootPhaseMapBars);
     if (!mapBars()) {
         RDNA4LOG("start: BAR mapping failed");
@@ -798,6 +899,7 @@ bool GarnetDriver::start(IOService *provider) {
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
         garnet_boot_cancel(this);
+        releaseBootHoldOnFail();
         return false;
     }
 
@@ -805,6 +907,7 @@ bool GarnetDriver::start(IOService *provider) {
     latchHostRamTopAndPciBars();
     enablePcieAtomicReq();
     loadVfctAndAtomBoard();
+    const uint64_t tAfterBars = core_now_ns();
 
     garnet_boot_deadline_mark(kBootPhaseIpDiscovery);
     if (!loadIpDiscovery()) {
@@ -814,38 +917,65 @@ bool GarnetDriver::start(IOService *provider) {
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
         garnet_boot_cancel(this);
+        releaseBootHoldOnFail();
         return false;
     }
+    const uint64_t tAfterDisc = core_now_ns();
 
     // Verify BAR0 aperture vs MM_INDEX/MM_DATA BEFORE staging PSP firmware or initializing VRAM pools.
     garnet_boot_deadline_mark(kBootPhaseVerifyBar0);
     bar0Verified = verifyBar0VsMmWindow();
     setProperty("Garnet,ApertureCheck", bar0Verified ? "match" : "mismatch");
     if (!bar0Verified) {
-        RDNA4LOG("start: BAR0 vs MM window verification failed — latching bar0 conflict");
+        RDNA4LOG("start: BAR0 vs MM window verification failed — dropping BAR0 and aborting bringup");
         amdgpu::n1c_latch_bar0_conflict(true);
-    }
-
-    garnet_boot_deadline_mark(kBootPhaseStagePsp);
-    pspSosAlive = stagePSP();
-
-    if (!assembleDeviceContext()) {
-        RDNA4LOG("start: assembleDeviceContext failed");
+        bar0Phys = 0ull;
+        bar0Limit = 0ull;
+        vramBase = 0ull;
         unmapBars();
         garnet_boot_deadline_disarm();
         release_driver_slot(this);
         gpuIndex = garnet_inst::kInvalidGpuIndex;
         garnet_boot_cancel(this);
+        releaseBootHoldOnFail();
+        return false;
+    }
+    const uint64_t tAfterBar0 = core_now_ns();
+
+    // Install WebKit/VT executable-mmap MACF allowlist hook before long hardware
+    // init (PSP/bring-up/DCN) so early com.apple.WebKit.GPU launches never race it.
+    garnet_boot_deadline_mark(kBootPhaseWebkit);
+    garnet_webkit::install(this);
+
+    garnet_boot_deadline_mark(kBootPhaseStagePsp);
+    pspSosAlive = stagePSP();
+    const uint64_t tAfterPsp = core_now_ns();
+
+    if (!assembleDeviceContext()) {
+        RDNA4LOG("start: assembleDeviceContext failed");
+        garnet_webkit::uninstall();
+        unmapBars();
+        garnet_boot_deadline_disarm();
+        release_driver_slot(this);
+        gpuIndex = garnet_inst::kInvalidGpuIndex;
+        garnet_boot_cancel(this);
+        releaseBootHoldOnFail();
         return false;
     }
 
     // Arm MSI interrupts before bringing up IH / CP / MES / VCN.
     (void)setupInterrupts();
 
+    // Register sleep/wake interest BEFORE runStages() so bringup.gfxOffSleepObserved
+    // is observed by apply_cg_and_gfxoff() (prevents garnet-gfxoff=1 staying blocked).
+    garnet_boot_deadline_mark(kBootPhasePmInit);
+    initPowerManagement();
+
     // Run full hardware bring-up ladder and boot VM self-test.
     garnet_boot_deadline_mark(kBootPhaseRunStages);
     runStages();
     publishInterruptCounters();
+    const uint64_t tAfterStages = core_now_ns();
 
     // Initialize lockless ABI 5 thermal telemetry + ABI 6 async SMU/THM telemetry v2.
     telemThmBaseDw = devCtx.ip.isResolved(amdgpu::IPBlock::THM, 0)
@@ -853,23 +983,40 @@ bool GarnetDriver::start(IOService *provider) {
     __atomic_store_n(&telemReady, (telemThmBaseDw != 0u && mmioBase != nullptr) ? 1u : 0u, __ATOMIC_RELEASE);
     amdgpu::telemetry_v2_init(devCtx, bringup.smu, telemThmBaseDw, bar5Size);
     amdgpu::telemetry_v2_sync_vram(&bringup);
+    amdgpu::fan_init(this, devCtx, bringup.smu);
+    smcOpsActivate();
 
     garnet_boot_deadline_mark(kBootPhaseDcnAttach);
     rdna4dcn::attach(this);
 
-    // Publish ready singleton ONLY after hardware bring-up and DCN attach complete
-    // so concurrent AMDGarnetPrimaryFramebuffer::start() never sees half-initialized devCtx.
+    // Mark display peer READY BEFORE exposing gReadyDriver so primary-fb / DDC-AUX
+    // callers observing gReadyDriver immediately see an active display-peer gate.
+    publishDisplayPeer(rdna4peer::kStateReady);
+
+    // Publish ready singleton ONLY after hardware bring-up, DCN attach, and READY peer gate.
     IOLockLock(gInstanceRegistryLock);
     gReadyDriver = this;
     IOLockUnlock(gInstanceRegistryLock);
 
-    // Mark display peer READY and optional DAL DMUB handoff (inert unless garnet-dmcub-fw=1).
-    publishDisplayPeer(rdna4peer::kStateReady);
+    // Run optional DAL DMUB handoff (garnet-dmcub-fw=1) and populate the read-only
+    // PMFW clock snapshot on default boots whenever SMU is online.
     rdna4dcn::handoffDalDmub(this);
+    if (devCtx.smuOnline) {
+        (void)rdna4dcn::dcn_dal_refresh_clock_snapshot(this, nullptr);
+    }
+    const uint64_t tAfterDcn = core_now_ns();
 
-    // Install WebKit/VT executable-mmap MACF allowlist hook before user clients open.
-    garnet_boot_deadline_mark(kBootPhaseWebkit);
-    garnet_webkit::install(this);
+    // Retry WebKit/VT hook once if early BootKC start ran before root VFS mounted.
+    if (OSObject *wkProp = copyProperty("Garnet,WebKitMmapStatus")) {
+        OSString *wkStr = OSDynamicCast(OSString, wkProp);
+        const bool needRetry = (wkStr != nullptr &&
+                                strcmp(wkStr->getCStringNoCopy(), "kernel-open-failed") == 0);
+        wkProp->release();
+        if (needRetry) {
+            garnet_boot_deadline_mark(kBootPhaseWebkit);
+            garnet_webkit::install(this);
+        }
+    }
 
     // Optional BootKC latebind (no-op when GARNET_BOOTKC_LATEBIND=0).
     (void)garnet_latebind::on_driver_ready(this);
@@ -879,16 +1026,30 @@ bool GarnetDriver::start(IOService *provider) {
     garnet_boot_deadline_mark(kBootPhasePmInit);
     initPowerManagement();
 
-    // Hold WindowServer busy right before registerService() until GarnetAccelerator links or caps at 15 s.
-    garnet_boot_hold(this);
-    registerService();
-
+    // Notify primary framebuffer BEFORE registerService() so hardware cursor, live EDID,
+    // and VBL IRQ are armed before WindowServer unblocks.
     garnet_boot_deadline_mark(kBootPhaseFbNotify);
     garnet_primary_fb_notify_driver_ready(this);
 
+    // Hold WindowServer busy right before registerService() until GarnetAccelerator links or caps at 15 s.
+    garnet_boot_hold(this);
+    registerService();
+    const uint64_t tBootDone = core_now_ns();
+
+    auto deltaMs = [](uint64_t a, uint64_t b) -> uint32_t {
+        return (b >= a) ? static_cast<uint32_t>((b - a) / 1000000ull) : 0u;
+    };
     garnet_boot_deadline_disarm();
-    RDNA4LOG("start: ready (build %u, vram %u MiB, stage %s)",
-             GARNET_KEXT_BUILD, vramMB, amdgpu::stage_name(bringup.reached));
+    RDNA4LOG("start: ready (build %u, vram %u MiB, stage %s) boot_ms total=%u bars=%u disc=%u bar0=%u psp=%u stages=%u dcn=%u fb=%u",
+             GARNET_KEXT_BUILD, vramMB, amdgpu::stage_name(bringup.reached),
+             deltaMs(tBootStart, tBootDone),
+             deltaMs(tBootStart, tAfterBars),
+             deltaMs(tAfterBars, tAfterDisc),
+             deltaMs(tAfterDisc, tAfterBar0),
+             deltaMs(tAfterBar0, tAfterPsp),
+             deltaMs(tAfterPsp, tAfterStages),
+             deltaMs(tAfterStages, tAfterDcn),
+             deltaMs(tAfterDcn, tBootDone));
 
     // Launch asynchronous boot sequencer to link GarnetAccelerator.
     garnet_boot_run(this);
@@ -897,6 +1058,7 @@ bool GarnetDriver::start(IOService *provider) {
 
 bool GarnetDriver::willTerminate(IOService *provider, IOOptionBits options) {
     isStopping = true;
+    smcOpsQuiesceAndDrain();
     clear_ready_driver(this);
     force_cancel_boot_deadline();
     garnet_boot_cancel(this);
@@ -906,6 +1068,7 @@ bool GarnetDriver::willTerminate(IOService *provider, IOOptionBits options) {
 
 void GarnetDriver::stop(IOService *provider) {
     isStopping = true;
+    smcOpsQuiesceAndDrain();
     clear_ready_driver(this);
     free_boot_deadline_call();
     garnet_boot_cancel(this);
@@ -915,18 +1078,38 @@ void GarnetDriver::stop(IOService *provider) {
     // teardown skips hardware MMIO register polling that would stall for seconds.
     const bool linkAlive = pciDevice && (pciDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFu);
 
+    if (linkAlive && devCtx.smuOnline && !devCtx.graphicsPowerQuarantined()) {
+        amdgpu::fan_restore_auto();
+    }
+    amdgpu::fan_teardown();
+
     quiesceThermalTelemetry();
     amdgpu::telemetry_v2_teardown();
+    amdgpu::gfx_off_set_telemetry_cb(nullptr, nullptr);
+    amdgpu::gfx_off_set_transition_cb(nullptr, nullptr);
+    amdgpu::gfx_off_set_activity_hooks(nullptr, nullptr, nullptr, nullptr);
+    rdna4_sdmadcc_reset();
     teardownPowerManagement();
+
+    // Disarm FAMS2 and discard any staged S3 eviction buffers before tearing down engines.
+    garnet_primary_fb_disarm_fams2_for_sleep(this);
+    amdgpu::n1c_s3_discard_evicted();
+
+    amdgpu::smu_idle_dpm_stop(/*unclampGfxclk=*/false);
+    if (linkAlive && devCtx.smuOnline && !devCtx.graphicsPowerQuarantined()) {
+        (void)amdgpu::smu_teardown_unclamp_gfxclk(devCtx, bringup.smu);
+    }
 
     // Disarm and drain MSI interrupts BEFORE tearing down n1c, VCN5, or DCN handlers.
     teardownInterrupts();
 
     garnet_accel_link::shutdown(this);
+    amdgpu::mes_kern_gfx_shutdown(bringup);
     amdgpu::n1c_sdma_user_shutdown(bringup);
     amdgpu::n1c_shutdown();
     amdgpu::n1c_timeline_shutdown(bringup);
     amdgpu::n1c_iosurf_shadow_shutdown(bringup);
+    amdgpu::trace_ring_teardown();
     if (linkAlive) {
         (void)amdgpu::vcn5::teardown(bringup);
     }
@@ -936,17 +1119,27 @@ void GarnetDriver::stop(IOService *provider) {
     rdna4dcn::dmubHandoffShutdown();
     rdna4dcn::detach(this);
 
-    (void)waitForDisplayLeasesAndReleasePrimary();
+    const bool leasesDrained = waitForDisplayLeasesAndReleasePrimary();
     publishDisplayPeer(rdna4peer::kStateStopped);
 
     garnet_latebind::on_driver_stop();
     garnet_webkit::uninstall();
 
-    if (linkAlive) {
-        (void)amdgpu::bringup_teardown(bringup);
-        restorePcieAtomicReq();
+    const kern_return_t tdKr = linkAlive
+        ? (leasesDrained ? amdgpu::bringup_teardown(bringup) : kIOReturnBusy)
+        : kIOReturnSuccess;
+    if (leasesDrained && tdKr == kIOReturnSuccess) {
+        if (linkAlive) {
+            restorePcieAtomicReq();
+        }
+        unmapBars();
+    } else {
+        if (provider) provider->setProperty("Garnet,TeardownQuarantined", true);
+        setProperty("Garnet,TeardownQuarantined", true);
+        retain();
+        RDNA4LOG("stop: teardown incomplete (leasesDrained=%u kr=0x%x) — quarantined, retaining BAR mappings",
+                 leasesDrained ? 1u : 0u, (unsigned)tdKr);
     }
-    unmapBars();
 
     release_driver_slot(this);
     gpuIndex = garnet_inst::kInvalidGpuIndex;
@@ -957,6 +1150,7 @@ void GarnetDriver::stop(IOService *provider) {
 void GarnetDriver::free(void) {
     release_driver_slot(this);
     gpuIndex = garnet_inst::kInvalidGpuIndex;
+    amdgpu::fw_release_runtime();
     if (discBuf) {
         IOFree(discBuf, discBufSize);
         discBuf = nullptr;
@@ -1003,11 +1197,37 @@ IOReturn GarnetDriver::newUserClient(task_t owningTask, void *securityID, UInt32
     return kIOReturnUnsupported;
 }
 
+void GarnetDriver::smcOpsActivate() {
+    uint32_t nextEpoch = __atomic_add_fetch(&gSmcOps.epoch, 1u, __ATOMIC_SEQ_CST);
+    if (nextEpoch == 0u) {
+        nextEpoch = __atomic_add_fetch(&gSmcOps.epoch, 1u, __ATOMIC_SEQ_CST);
+    }
+    gSmcOpsTable.ctx = reinterpret_cast<void *>(static_cast<uintptr_t>(nextEpoch));
+    __atomic_store_n(&gSmcOps.active, 1u, __ATOMIC_SEQ_CST);
+}
+
+void GarnetDriver::smcOpsQuiesceAndDrain() {
+    __atomic_store_n(&gSmcOps.active, 0u, __ATOMIC_SEQ_CST);
+    (void)__atomic_add_fetch(&gSmcOps.epoch, 1u, __ATOMIC_SEQ_CST);
+    for (uint32_t ms = 0u; ms < 2000u; ++ms) {
+        if (__atomic_load_n(&gSmcOps.inFlight, __ATOMIC_SEQ_CST) == 0u) break;
+        IOSleep(1);
+    }
+}
+
 IOReturn GarnetDriver::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
                                             void *param1, void *param2, void *param3, void *param4) {
     if (functionName && strcmp(functionName->getCStringNoCopy(), GARNET_METAL_FN_SYMBOL) == 0) {
         if (!param1) return kIOReturnBadArgument;
         *static_cast<const GarnetMetalOps **>(param1) = garnet_accel_link::ops();
+        return kIOReturnSuccess;
+    }
+    if (functionName && strcmp(functionName->getCStringNoCopy(), GARNET_SMC_FN_SYMBOL) == 0) {
+        if (!param1) return kIOReturnBadArgument;
+        if (isStopping || __atomic_load_n(&gSmcOps.active, __ATOMIC_ACQUIRE) == 0u) {
+            return kIOReturnNotReady;
+        }
+        *static_cast<const GarnetSmcOpsV1 **>(param1) = &gSmcOpsTable;
         return kIOReturnSuccess;
     }
     return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
@@ -1017,15 +1237,52 @@ IOReturn GarnetDriver::callPlatformFunction(const OSSymbol *functionName, bool w
 bool GarnetDriver::consoleGeometry(uint64_t *off, uint64_t *len,
                                    uint32_t *w, uint32_t *h, uint32_t *row) const {
     if (bootFbPhys == 0ull || bar0Phys == 0ull || bootFbPhys < bar0Phys) return false;
+    uint32_t curW = 0u, curH = 0u, curRow = 0u;
+    bool coherent = false;
+    for (uint32_t tries = 0u; tries < 64u; ++tries) {
+        const uint32_t s0 = __atomic_load_n(&bootFbSeq, __ATOMIC_ACQUIRE);
+        if ((s0 & 1u) != 0u) continue;
+        curW   = __atomic_load_n(&bootFbWidth, __ATOMIC_RELAXED);
+        curH   = __atomic_load_n(&bootFbHeight, __ATOMIC_RELAXED);
+        curRow = __atomic_load_n(&bootFbRowBytes, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&bootFbSeq, __ATOMIC_RELAXED) == s0) {
+            coherent = true;
+            break;
+        }
+    }
+    if (!coherent || curW == 0u || curH == 0u || curRow == 0u) return false;
     const uint64_t rel = bootFbPhys - bar0Phys;
-    const uint64_t fbBytes = static_cast<uint64_t>(bootFbRowBytes) * static_cast<uint64_t>(bootFbHeight);
-    const uint64_t bytes = bootFbSize >= fbBytes ? bootFbSize : fbBytes;
-    if (bytes == 0ull || rel > bar0Size || bytes > bar0Size - rel) return false;
+    // Exact active pixel surface bytes (rowBytes * height) required by rdna4primary::valid(),
+    // while bootFbSize may include full-BAR linear aperture headroom below vramBase.
+    const uint64_t fbBytes = static_cast<uint64_t>(curRow) * static_cast<uint64_t>(curH);
+    if (fbBytes == 0ull || (bootFbSize != 0ull && fbBytes > bootFbSize)) return false;
+    if (rel > bar0Size || fbBytes > bar0Size - rel) return false;
     if (off) *off = rel;
-    if (len) *len = bytes;
-    if (w)   *w   = bootFbWidth;
-    if (h)   *h   = bootFbHeight;
-    if (row) *row = bootFbRowBytes;
+    if (len) *len = fbBytes;
+    if (w)   *w   = curW;
+    if (h)   *h   = curH;
+    if (row) *row = curRow;
+    return true;
+}
+
+bool GarnetDriver::updateConsoleGeometry(uint32_t newW, uint32_t newH, uint32_t newRow) {
+    if (bootFbPhys == 0ull || bar0Phys == 0ull || bootFbPhys < bar0Phys) return false;
+    if (newW == 0u || newH == 0u || static_cast<uint64_t>(newRow) < static_cast<uint64_t>(newW) * 4ull) {
+        return false;
+    }
+    const uint64_t rel = bootFbPhys - bar0Phys;
+    const uint64_t fbBytes = static_cast<uint64_t>(newRow) * static_cast<uint64_t>(newH);
+    if (fbBytes == 0ull || (bootFbSize != 0ull && fbBytes > bootFbSize)) return false;
+    if (rel > bar0Size || fbBytes > bar0Size - rel) return false;
+    if (vramBase != 0ull && (rel > vramBase || fbBytes > vramBase - rel)) return false;
+
+    const uint32_t seq = __atomic_load_n(&bootFbSeq, __ATOMIC_RELAXED);
+    __atomic_store_n(&bootFbSeq, seq + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&bootFbWidth, newW, __ATOMIC_RELAXED);
+    __atomic_store_n(&bootFbHeight, newH, __ATOMIC_RELAXED);
+    __atomic_store_n(&bootFbRowBytes, newRow, __ATOMIC_RELAXED);
+    __atomic_store_n(&bootFbSeq, seq + 2u, __ATOMIC_RELEASE);
     return true;
 }
 

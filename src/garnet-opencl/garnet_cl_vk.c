@@ -17,6 +17,9 @@
 #ifndef RTLD_LOCAL
 #define RTLD_LOCAL 0
 #endif
+#ifndef RTLD_NODELETE
+#define RTLD_NODELETE 0
+#endif
 
 uint64_t garnet_cl_monotonic_ns(void) {
     struct timespec ts;
@@ -82,7 +85,8 @@ static void *open_vk_icd_library(void) {
         GARNET_CL_PROBE_MAX_CANDIDATES);
 
     for (size_t i = 0u; i < n; ++i) {
-        void *h = dlopen(candidates[i], RTLD_LOCAL | RTLD_NOW);
+        /* Pin Mesa/RADV in-process with RTLD_NODELETE so process exit never unloads its global state. */
+        void *h = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
         if (h) return h;
     }
     return NULL;
@@ -120,8 +124,14 @@ static uint32_t probe_macos_service_clock_mhz(const char *service_name) {
                                                          kCFAllocatorDefault, 0);
         if (perf) {
             if (CFGetTypeID(perf) == CFDictionaryGetTypeID()) {
-                CFTypeRef clk = CFDictionaryGetValue((CFDictionaryRef)perf, CFSTR("Core Clock(MHz)"));
-                mhz = read_cf_u32_clock(clk);
+                CFTypeRef max_clk = CFDictionaryGetValue((CFDictionaryRef)perf, CFSTR("Max Core Clock(MHz)"));
+                mhz = read_cf_u32_clock(max_clk);
+                if (mhz == 0u) {
+                    /* Ignore 0/idle instantaneous clocks (e.g. GFXOFF) so max clock falls back cleanly. */
+                    CFTypeRef clk = CFDictionaryGetValue((CFDictionaryRef)perf, CFSTR("Core Clock(MHz)"));
+                    const uint32_t inst_mhz = read_cf_u32_clock(clk);
+                    if (inst_mhz >= 500u) mhz = inst_mhz;
+                }
             }
             CFRelease(perf);
         }
@@ -567,12 +577,15 @@ bool garnet_vk_init(garnet_vk_instance *vk) {
     if (!vk->icd_handle) return false;
 
     PFN_vkGetInstanceProcAddr gipa =
-        (PFN_vkGetInstanceProcAddr)dlsym(vk->icd_handle, "vk_icdGetInstanceProcAddr");
+        (PFN_vkGetInstanceProcAddr)dlsym(vk->icd_handle, "radv_darwin_internal_get_instance_proc_addr");
+    if (!gipa) {
+        gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk->icd_handle, "vk_icdGetInstanceProcAddr");
+    }
     if (!gipa) {
         gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk->icd_handle, "vkGetInstanceProcAddr");
     }
     if (!gipa) {
-        dlclose(vk->icd_handle);
+        /* Opened with RTLD_NODELETE to keep Mesa/RADV resident; never dlclose. */
         vk->icd_handle = NULL;
         return false;
     }
@@ -580,7 +593,6 @@ bool garnet_vk_init(garnet_vk_instance *vk) {
     vk->disp.get_instance_proc_addr = gipa;
     vk->disp.create_instance = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
     if (!vk->disp.create_instance) {
-        dlclose(vk->icd_handle);
         vk->icd_handle = NULL;
         return false;
     }
@@ -593,9 +605,9 @@ bool garnet_vk_init(garnet_vk_instance *vk) {
         memset(&app, 0, sizeof(app));
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.pApplicationName = "Garnet OpenCL 3.0 ICD";
-        app.applicationVersion = VK_MAKE_VERSION(0, 2, 1);
+        app.applicationVersion = VK_MAKE_VERSION(0, 2, 5);
         app.pEngineName = "Garnet";
-        app.engineVersion = VK_MAKE_VERSION(0, 2, 1);
+        app.engineVersion = VK_MAKE_VERSION(0, 2, 5);
         app.apiVersion = api_versions[i];
 
         VkInstanceCreateInfo ici;
@@ -607,7 +619,6 @@ bool garnet_vk_init(garnet_vk_instance *vk) {
         if (res == VK_SUCCESS) break;
     }
     if (res != VK_SUCCESS || !vk->instance) {
-        dlclose(vk->icd_handle);
         vk->icd_handle = NULL;
         return false;
     }
@@ -679,9 +690,8 @@ void garnet_vk_shutdown(garnet_vk_instance *vk) {
     if (vk->instance && vk->disp.destroy_instance) {
         vk->disp.destroy_instance(vk->instance, NULL);
     }
-    if (vk->icd_handle) {
-        dlclose(vk->icd_handle);
-    }
+    /* Do not dlclose the Vulkan ICD (opened with RTLD_NODELETE to keep Mesa/RADV resident). */
+    vk->icd_handle = NULL;
     memset(vk, 0, sizeof(*vk));
 }
 

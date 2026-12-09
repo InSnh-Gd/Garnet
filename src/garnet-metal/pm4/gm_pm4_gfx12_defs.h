@@ -72,7 +72,10 @@ typedef enum {
     GM_PM4_FB_WS2D_UNSUPPORTED_OP         = 16,
     GM_PM4_FB_IB_CAPACITY_EXCEEDED        = 17,
     GM_PM4_FB_SHARED_QUEUE_FORBIDDEN      = 18,
-    GM_PM4_FB_WS2D_OPT_IN_REQUIRED        = 19
+    GM_PM4_FB_WS2D_OPT_IN_REQUIRED        = 19,
+    GM_PM4_FB_VA_OUTSIDE_ADDR32_HI        = 20,
+    GM_PM4_FB_UNSUPPORTED_USER_SGPR       = 21,
+    GM_PM4_FB_ACO_EXPORT_FAILED           = 22
 } gm_pm4_fallback_reason_t;
 
 /* ---- PM4 Type-3 packet header helpers ---- */
@@ -451,6 +454,9 @@ static inline const char *gm_pm4_fallback_reason_str(gm_pm4_fallback_reason_t re
         case GM_PM4_FB_IB_CAPACITY_EXCEEDED:        return "ib-capacity-exceeded";
         case GM_PM4_FB_SHARED_QUEUE_FORBIDDEN:      return "dedicated-compute-queue-required";
         case GM_PM4_FB_WS2D_OPT_IN_REQUIRED:        return "GARNET_NATIVE_PM4_WS=1-opt-in-required";
+        case GM_PM4_FB_VA_OUTSIDE_ADDR32_HI:        return "va-outside-address32-hi";
+        case GM_PM4_FB_UNSUPPORTED_USER_SGPR:       return "unsupported-aco-user-sgpr";
+        case GM_PM4_FB_ACO_EXPORT_FAILED:           return "aco-compute-pm4-export-failed";
         default:                                    return "unknown";
     }
 }

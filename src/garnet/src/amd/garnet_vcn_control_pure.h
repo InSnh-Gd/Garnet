@@ -41,6 +41,8 @@ extern "C" {
 
 #define GARNET_VCN_DCLK0_FALLBACK_MHZ 1000u
 #define GARNET_VCN_DCLK0_MAX_CAP_MHZ  2000u
+#define GARNET_VCN_VCLK0_FALLBACK_MHZ 1500u
+#define GARNET_VCN_VCLK0_MAX_CAP_MHZ  2500u
 
 #define GARNET_VT_DENY_MAX      64u
 #define GARNET_VT_DENY_PER_PAGE 8u
@@ -202,14 +204,16 @@ static inline uint32_t garnet_vt_boot_default(int present, uint32_t value) {
     return (present && value == 0u) ? 0u : 1u;
 }
 
-/* VCN 5.0 DF C-state allow (SMU 0x3B) and DCLK0 soft-min floor state machine.
+/* VCN 5.0 DF C-state allow (SMU 0x3B) and DCLK0/VCLK0 soft-min floor state machine.
  * Invariant: power-down, error, suspend/quiesce, and teardown always restore
- * DF C-state allow = 1 and release DCLK0 soft-min = 0. */
+ * DF C-state allow = 1 and release DCLK0/VCLK0 soft-min = 0. */
 typedef struct garnet_vcn_perf_hint_state {
     uint8_t  df_cstate_disallowed;
     uint8_t  dirty;
     uint16_t applied_dclk0_mhz;
     uint16_t queried_dclk0_mhz;
+    uint16_t applied_vclk0_mhz;
+    uint16_t queried_vclk0_mhz;
 } garnet_vcn_perf_hint_state_t;
 
 typedef struct garnet_vcn_perf_hint_action {
@@ -217,6 +221,8 @@ typedef struct garnet_vcn_perf_hint_action {
     uint8_t  df_cstate_allow;
     uint8_t  send_dclk0_min;
     uint16_t dclk0_min_mhz;
+    uint8_t  send_vclk0_min;
+    uint16_t vclk0_min_mhz;
 } garnet_vcn_perf_hint_action_t;
 
 static inline void garnet_vcn_perf_hint_init(garnet_vcn_perf_hint_state_t *st) {
@@ -224,6 +230,8 @@ static inline void garnet_vcn_perf_hint_init(garnet_vcn_perf_hint_state_t *st) {
     st->dirty = 0u;
     st->applied_dclk0_mhz = 0u;
     st->queried_dclk0_mhz = 0u;
+    st->applied_vclk0_mhz = 0u;
+    st->queried_vclk0_mhz = 0u;
 }
 
 static inline uint16_t garnet_vcn_perf_hint_active_dclk_mhz(uint32_t queriedMhz) {
@@ -235,6 +243,15 @@ static inline uint16_t garnet_vcn_perf_hint_active_dclk_mhz(uint32_t queriedMhz)
     return (uint16_t)GARNET_VCN_DCLK0_FALLBACK_MHZ;
 }
 
+static inline uint16_t garnet_vcn_perf_hint_active_vclk_mhz(uint32_t queriedMhz) {
+    if (queriedMhz >= 100u && queriedMhz <= 5000u) {
+        return (uint16_t)(queriedMhz > GARNET_VCN_VCLK0_MAX_CAP_MHZ
+                              ? GARNET_VCN_VCLK0_MAX_CAP_MHZ
+                              : queriedMhz);
+    }
+    return (uint16_t)GARNET_VCN_VCLK0_FALLBACK_MHZ;
+}
+
 static inline garnet_vcn_perf_hint_action_t garnet_vcn_perf_hint_plan(
     const garnet_vcn_perf_hint_state_t *st, int anyActive, int suspended, int forceRestore) {
     garnet_vcn_perf_hint_action_t act;
@@ -242,25 +259,32 @@ static inline garnet_vcn_perf_hint_action_t garnet_vcn_perf_hint_plan(
     act.df_cstate_allow = 1u;
     act.send_dclk0_min = 0u;
     act.dclk0_min_mhz = 0u;
+    act.send_vclk0_min = 0u;
+    act.vclk0_min_mhz = 0u;
     const int wantActive = (anyActive && !suspended && !forceRestore) ? 1 : 0;
     if (wantActive) {
         const uint16_t wantDclk = garnet_vcn_perf_hint_active_dclk_mhz(st->queried_dclk0_mhz);
+        const uint16_t wantVclk = garnet_vcn_perf_hint_active_vclk_mhz(st->queried_vclk0_mhz);
         act.df_cstate_allow = 0u;
         act.dclk0_min_mhz = wantDclk;
+        act.vclk0_min_mhz = wantVclk;
         act.send_df_cstate = (st->dirty || !st->df_cstate_disallowed) ? 1u : 0u;
         act.send_dclk0_min = (st->dirty || st->applied_dclk0_mhz != wantDclk) ? 1u : 0u;
+        act.send_vclk0_min = (st->dirty || st->applied_vclk0_mhz != wantVclk) ? 1u : 0u;
     } else {
         act.df_cstate_allow = 1u;
         act.dclk0_min_mhz = 0u;
+        act.vclk0_min_mhz = 0u;
         act.send_df_cstate = (forceRestore || st->dirty || st->df_cstate_disallowed) ? 1u : 0u;
         act.send_dclk0_min = (forceRestore || st->dirty || st->applied_dclk0_mhz != 0u) ? 1u : 0u;
+        act.send_vclk0_min = (forceRestore || st->dirty || st->applied_vclk0_mhz != 0u) ? 1u : 0u;
     }
     return act;
 }
 
-static inline void garnet_vcn_perf_hint_commit(garnet_vcn_perf_hint_state_t *st,
-                                               garnet_vcn_perf_hint_action_t act,
-                                               int dfOk, int dclkOk) {
+static inline void garnet_vcn_perf_hint_commit_v2(garnet_vcn_perf_hint_state_t *st,
+                                                  garnet_vcn_perf_hint_action_t act,
+                                                  int dfOk, int dclkOk, int vclkOk) {
     int anyFail = 0;
     if (act.send_df_cstate) {
         if (dfOk) {
@@ -279,12 +303,27 @@ static inline void garnet_vcn_perf_hint_commit(garnet_vcn_perf_hint_state_t *st,
             anyFail = 1;
         }
     }
+    if (act.send_vclk0_min) {
+        if (vclkOk) {
+            st->applied_vclk0_mhz = act.vclk0_min_mhz;
+        } else {
+            if (act.vclk0_min_mhz != 0u) st->applied_vclk0_mhz = act.vclk0_min_mhz;
+            anyFail = 1;
+        }
+    }
     st->dirty = anyFail ? 1u : 0u;
+}
+
+static inline void garnet_vcn_perf_hint_commit(garnet_vcn_perf_hint_state_t *st,
+                                               garnet_vcn_perf_hint_action_t act,
+                                               int dfOk, int dclkOk) {
+    garnet_vcn_perf_hint_commit_v2(st, act, dfOk, dclkOk, dclkOk);
 }
 
 static inline void garnet_vcn_perf_hint_on_resume(garnet_vcn_perf_hint_state_t *st) {
     st->queried_dclk0_mhz = 0u;
-    if (st->df_cstate_disallowed || st->applied_dclk0_mhz != 0u) {
+    st->queried_vclk0_mhz = 0u;
+    if (st->df_cstate_disallowed || st->applied_dclk0_mhz != 0u || st->applied_vclk0_mhz != 0u) {
         st->dirty = 1u;
     }
 }
@@ -294,6 +333,44 @@ typedef struct garnet_vcn_page_spans {
     uint32_t off[2];
     uint32_t len[2];
 } garnet_vcn_page_spans_t;
+
+enum { GARNET_VCN_IB_SLOTS = 4u };
+
+typedef struct garnet_vcn_ib_ring {
+    uint32_t next_slot;
+    uint64_t slot_seq[GARNET_VCN_IB_SLOTS];
+} garnet_vcn_ib_ring_t;
+
+static inline void garnet_vcn_ib_ring_reset(garnet_vcn_ib_ring_t *r) {
+    if (!r) return;
+    r->next_slot = 0u;
+    for (uint32_t i = 0u; i < GARNET_VCN_IB_SLOTS; ++i) r->slot_seq[i] = 0ull;
+}
+
+/* Select the next sealed IB staging slot and report the prior VCN sequence that
+ * must retire before reuse (0 when the slot is unused or already <= retired_seq). */
+static inline uint32_t garnet_vcn_ib_ring_acquire(
+    const garnet_vcn_ib_ring_t *r, uint64_t retired_seq, uint64_t *wait_seq_out) {
+    const uint32_t slot = r ? (r->next_slot % GARNET_VCN_IB_SLOTS) : 0u;
+    const uint64_t prev = r ? r->slot_seq[slot] : 0ull;
+    if (wait_seq_out) {
+        *wait_seq_out = (prev != 0ull && prev > retired_seq) ? prev : 0ull;
+    }
+    return slot;
+}
+
+static inline void garnet_vcn_ib_ring_commit(
+    garnet_vcn_ib_ring_t *r, uint32_t slot, uint64_t vcn_seq) {
+    if (!r) return;
+    const uint32_t idx = slot % GARNET_VCN_IB_SLOTS;
+    r->slot_seq[idx] = vcn_seq;
+    r->next_slot = (idx + 1u) % GARNET_VCN_IB_SLOTS;
+}
+
+static inline uint64_t garnet_vcn_ib_slot_base_va(
+    uint64_t base_va, uint32_t slot, uint32_t arena_pages, uint64_t page_size) {
+    return base_va + (uint64_t)(slot % GARNET_VCN_IB_SLOTS) * (uint64_t)arena_pages * page_size;
+}
 
 /* Compute exact sub-page byte spans to copy into VRAM for page `pageIdx` given
  * low IB [0, lowBytes) and high descriptor tail [highStart, arenaBytes). */

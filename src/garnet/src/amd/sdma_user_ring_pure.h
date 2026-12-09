@@ -780,7 +780,6 @@ static inline bool garnet_sdma_eval_deps_ready(const struct GarnetSdmaCrossQueue
 #define GARNET_SDMA_OP_TIMESTAMP        13u
 #define GARNET_SDMA_OP_GCR_REQ          17u
 
-#define GARNET_SDMA_POLL_FUNC_EQ        3u
 #define GARNET_SDMA_POLL_FUNC_GE        5u
 #define GARNET_SDMA_POLL_MEM_BIT        (1u << 31)
 

@@ -15,18 +15,33 @@ extern "C" {
 #endif
 
 #define GM_DB_DEFAULT_RES_RING_BYTES (4u * 1024u * 1024u)
-#define GM_DB_DEFAULT_SMP_RING_BYTES (512u * 1024u)
-#define GM_DB_MAX_FRAMES_IN_FLIGHT   16u
+#define GM_DB_DEFAULT_SMP_RING_BYTES (4u * 1024u * 1024u)
+#define GM_DB_MAX_FRAMES_IN_FLIGHT   64u
+#define GM_DB_MAX_ACTIVE_RECORDERS   64u
 
 typedef enum {
     GM_DB_MODE_LEGACY_FALLBACK   = 0,
     GM_DB_MODE_DESCRIPTOR_BUFFER = 1,
 } gm_db_mode_t;
 
+typedef enum {
+    GM_DB_SET_NONE          = 0, /* Ineligible: fall back to push/legacy descriptor sets */
+    GM_DB_SET_RESOURCE_ONLY = 1, /* Resource-only set -> res_ring (buffer index 0) */
+    GM_DB_SET_SAMPLER_ONLY  = 2, /* Sampler-only set -> smp_ring (buffer index 1) */
+    GM_DB_SET_COMBINED      = 3, /* Mixed resources + samplers -> smp_ring (buffer index 1) */
+} gm_db_set_kind_t;
+
 typedef struct {
     uint64_t     serial;
-    VkDeviceSize bytes_used;
+    uint64_t     end_pos; /* Monotonic total_allocated high-water mark */
 } gm_db_frame_mark_t;
+
+typedef struct {
+    uint64_t id;
+    uint64_t res_pin;
+    uint64_t smp_pin;
+    bool     active;
+} gm_db_recorder_t;
 
 typedef struct {
     VkBuffer            buffer;
@@ -39,6 +54,9 @@ typedef struct {
     VkDeviceSize        tail;
     VkDeviceSize        in_use;
     VkDeviceSize        frame_bytes_accum;
+    uint64_t            total_allocated;
+    uint64_t            total_reclaimed;
+    uint64_t            completed_pos;
     bool                is_sampler_ring;
 
     gm_db_frame_mark_t  marks[GM_DB_MAX_FRAMES_IN_FLIGHT];
@@ -50,6 +68,7 @@ typedef struct {
     uint64_t            wrap_count;
     uint64_t            overflow_fallbacks;
     uint64_t            bytes_written;
+    uint64_t            recorder_pin_stalls;
 } gm_db_ring_t;
 
 typedef struct {
@@ -58,6 +77,7 @@ typedef struct {
     uint8_t        *cpu_ptr;
     VkDeviceAddress gpu_va;
     bool            is_sampler;
+    bool            allows_resources;
 } gm_db_slice_t;
 
 typedef struct {
@@ -66,7 +86,17 @@ typedef struct {
     gm_db_mode_t                                  mode;
     gm_db_ring_t                                  res_ring;
     gm_db_ring_t                                  smp_ring;
+    bool                                          smp_ring_allows_resources;
     VkPhysicalDeviceDescriptorBufferPropertiesEXT props;
+
+    /* Active recording-CB pins so concurrent/out-of-order CB submissions never
+     * reclaim or overwrite slices belonging to a still-recording command buffer. */
+    gm_db_recorder_t                              recorders[GM_DB_MAX_ACTIVE_RECORDERS];
+    uint32_t                                      active_recorder_count;
+    uint32_t                                      overflow_recorder_count;
+    uint64_t                                      overflow_res_pin;
+    uint64_t                                      overflow_smp_pin;
+    uint64_t                                      next_recorder_id;
 
     /* Telemetry counters. */
     uint64_t                                      desc_buf_draws;
@@ -90,6 +120,15 @@ void gm_db_mgr_destroy(gm_desc_buf_mgr_t *mgr);
 /* Descriptor byte-size lookup from hardware VkPhysicalDeviceDescriptorBufferPropertiesEXT. */
 size_t gm_db_descriptor_size(const gm_desc_buf_mgr_t *mgr, VkDescriptorType type);
 
+/* Classify a descriptor set's binding types to pick res_ring (0), smp_ring (1), or legacy fallback. */
+gm_db_set_kind_t gm_db_classify_set_types(gm_desc_buf_mgr_t *mgr,
+                                          const uint32_t *vk_types,
+                                          uint32_t count,
+                                          bool uses_bindless_heap);
+
+/* Verify a descriptor slice's entire GPU VA range resides within RADV's 32-bit address32_hi window. */
+bool gm_db_slice_va_matches_hi(const gm_db_slice_t *slice, uint32_t address32_hi);
+
 /* Sub-allocate an offset-aligned descriptor slice from resource or sampler ring.
  * Returns false on ring exhaustion (caller automatically falls back to legacy Set-0/Set-1). */
 bool gm_db_alloc_resource_slice(gm_desc_buf_mgr_t *mgr,
@@ -98,6 +137,15 @@ bool gm_db_alloc_resource_slice(gm_desc_buf_mgr_t *mgr,
 bool gm_db_alloc_sampler_slice(gm_desc_buf_mgr_t *mgr,
                                VkDeviceSize size_bytes,
                                gm_db_slice_t *out_slice);
+bool gm_db_alloc_combined_slice(gm_desc_buf_mgr_t *mgr,
+                                VkDeviceSize size_bytes,
+                                gm_db_slice_t *out_slice);
+
+/* Per-CB recording pin lifecycle: prevents concurrent/out-of-order CB submission
+ * from reclaiming slices belonging to an unsubmitted or still-recording CB. */
+uint64_t gm_db_begin_recording(gm_desc_buf_mgr_t *mgr);
+bool     gm_db_commit_recording(gm_desc_buf_mgr_t *mgr, uint64_t recorder_id, uint64_t submit_serial);
+void     gm_db_abort_recording(gm_desc_buf_mgr_t *mgr, uint64_t recorder_id);
 
 /* Record frame submission watermark and reclaim completed GPU frames. */
 bool gm_db_end_frame(gm_desc_buf_mgr_t *mgr, uint64_t submit_serial);

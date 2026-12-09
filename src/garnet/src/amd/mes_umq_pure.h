@@ -25,19 +25,29 @@
 extern "C" {
 #endif
 
-#define GARNET_UMQ_MAX_SLOTS            64u
-#define GARNET_UMQ_PAGE_BYTES           4096u
-#define GARNET_UMQ_PAGE_DWORDS          1024u /* 0x400 dwords per 4 KiB BAR2 page */
-#define GARNET_UMQ_MIN_PAGE_IDX         1u    /* Page 0 is strictly kernel-private! */
-#define GARNET_UMQ_MIN_RING_BYTES       (16u * 1024u)
-#define GARNET_UMQ_MAX_RING_BYTES       (256u * 1024u)
-#define GARNET_UMQ_USER_VA_MAX          0x0000800000000000ull
-#define GARNET_UMQ_PROCESS_VA_END_PFN   ((1ull << 36) - 1ull) /* 48-bit GFX12 user PFN ceiling */
-#define GARNET_UMQ_PROCESS_QUANTUM_US   100000ull             /* 100 ms default MES process quantum */
-#define GARNET_UMQ_GANG_QUANTUM_US      10000ull              /* 10 ms default MES gang quantum */
-#define GARNET_UMQ_VM_CONTEXT_CNTL      0x00000007u           /* ENABLE=1 | DEPTH=3 (4-level) | BLK=0 | RETRY=0 */
-#define GARNET_UMQ_MAX_PINNED_BOS       4u                    /* ring, rptr, wptr, optional eop */
-#define GARNET_UMQ_SLOT_NONE            0xFFFFFFFFu
+#define GARNET_UMQ_MAX_SESSIONS           64u
+#define GARNET_UMQ_MAX_QUEUES_PER_SESSION 2u
+#define GARNET_UMQ_MAX_SLOTS              GARNET_UMQ_MAX_SESSIONS
+#define GARNET_UMQ_MAX_QUEUES             (GARNET_UMQ_MAX_SESSIONS * GARNET_UMQ_MAX_QUEUES_PER_SESSION)
+#define GARNET_UMQ_PAGE_BYTES             4096u
+#define GARNET_UMQ_PAGE_DWORDS            1024u /* 0x400 dwords per 4 KiB BAR2 page */
+#define GARNET_UMQ_DOORBELL_STRIDE_BYTES  64u   /* 64B cacheline-aligned per-queue offset inside session BAR2 page */
+#define GARNET_UMQ_DOORBELL_STRIDE_DWORDS (GARNET_UMQ_DOORBELL_STRIDE_BYTES / 4u)
+/* Per-4K-page CP engine partitions matching CP_MEC [0x000..0x450] and CP_RB [0x458..0x7F8]. */
+#define GARNET_UMQ_COMPUTE_DB_PAGE_BASE   0x000u
+#define GARNET_UMQ_GFX_DB_PAGE_BASE       0x480u
+#define GARNET_UMQ_MIN_PAGE_IDX           1u    /* Page 0 is strictly kernel-private! */
+#define GARNET_UMQ_CP_DOORBELL_REG_MASK   0x0FFFFFFCu
+#define GARNET_UMQ_CP_DOORBELL_QWORD_MASK 0x0FFFFFF8u
+#define GARNET_UMQ_MIN_RING_BYTES         (16u * 1024u)
+#define GARNET_UMQ_MAX_RING_BYTES         (256u * 1024u)
+#define GARNET_UMQ_USER_VA_MAX            0x0000800000000000ull
+#define GARNET_UMQ_PROCESS_VA_END_PFN     ((1ull << 36) - 1ull) /* 48-bit GFX12 user PFN ceiling */
+#define GARNET_UMQ_PROCESS_QUANTUM_US     100000ull             /* 100 ms default MES process quantum */
+#define GARNET_UMQ_GANG_QUANTUM_US        10000ull              /* 10 ms default MES gang quantum */
+#define GARNET_UMQ_VM_CONTEXT_CNTL        0x00000007u           /* ENABLE=1 | DEPTH=3 (4-level) | BLK=0 | RETRY=0 */
+#define GARNET_UMQ_MAX_PINNED_BOS         4u                    /* ring, rptr, wptr, optional eop */
+#define GARNET_UMQ_SLOT_NONE              0xFFFFFFFFu
 
 enum {
     GARNET_UMQ_OK            = 0u,
@@ -94,6 +104,71 @@ static inline bool garnet_umq_bar2_subrange_safe(uint64_t byte_off,
     if ((byte_off & (GARNET_UMQ_PAGE_BYTES - 1ull)) != 0ull) return false;
     if (byte_off > bar2_size || len > bar2_size - byte_off) return false;
     return true;
+}
+
+/*
+ * Computes the BAR2 doorbell page and 64B-aligned in-page offset for a queue sub-slot
+ * (0..GARNET_UMQ_MAX_QUEUES_PER_SESSION-1) inside `session_slot`'s exclusive BAR2 page >= 1.
+ * GFX queues land inside CP_RB_DOORBELL_RANGE ([0x458..0x7F8]) and Compute queues inside
+ * CP_MEC_DOORBELL_RANGE ([0x000..0x450]) so GFX12 CPF does not misroute GFX rings into MEC.
+ */
+static inline bool garnet_umq_doorbell_for_queue(uint32_t session_slot,
+                                                 uint32_t queue_subslot,
+                                                 uint32_t queue_type,
+                                                 uint64_t bar2_size,
+                                                 uint32_t *out_page_idx,
+                                                 uint64_t *out_page_byte_off,
+                                                 uint32_t *out_in_page_off,
+                                                 uint32_t *out_dword_off) {
+    if (queue_subslot >= GARNET_UMQ_MAX_QUEUES_PER_SESSION) return false;
+    if (queue_type != RDNA4N_UMQ_TYPE_GFX && queue_type != RDNA4N_UMQ_TYPE_COMPUTE) return false;
+    uint32_t page_idx = 0u, base_dw = 0u;
+    uint64_t page_byte_off = 0ull;
+    if (!garnet_umq_page_for_slot(session_slot, bar2_size, &page_idx, &page_byte_off, &base_dw)) {
+        return false;
+    }
+    if (!garnet_umq_bar2_subrange_safe(page_byte_off, GARNET_UMQ_PAGE_BYTES, bar2_size)) {
+        return false;
+    }
+    const uint32_t ip_base = (queue_type == RDNA4N_UMQ_TYPE_GFX)
+                                 ? GARNET_UMQ_GFX_DB_PAGE_BASE
+                                 : GARNET_UMQ_COMPUTE_DB_PAGE_BASE;
+    const uint32_t in_page_off = ip_base + queue_subslot * GARNET_UMQ_DOORBELL_STRIDE_BYTES;
+    if ((in_page_off & 7u) != 0u || in_page_off > GARNET_UMQ_PAGE_BYTES - 8u) return false;
+    if (out_page_idx)      *out_page_idx      = page_idx;
+    if (out_page_byte_off) *out_page_byte_off = page_byte_off;
+    if (out_in_page_off)   *out_in_page_off   = in_page_off;
+    if (out_dword_off)     *out_dword_off     = base_dw + (in_page_off >> 2);
+    return true;
+}
+
+/*
+ * GFX12 MQD rptr writeback block size (shift = 2 -> 2^(2+1) = 8 dwords = 32 bytes),
+ * matching RADV's 8-dword submit alignment so single submits flush rptr to sysmem.
+ */
+enum {
+    GARNET_UMQ_RPTR_BLOCK_SHIFT  = 2u,
+    GARNET_UMQ_RPTR_BLOCK_DWORDS = (1u << (GARNET_UMQ_RPTR_BLOCK_SHIFT + 1u)),
+};
+
+/*
+ * Wraparound-safe UMQ activity check from sysmem writeback pointers (zero GC MMIO):
+ * busy when at least one full rptr-writeback block remains unconsumed or wptr moved.
+ */
+static inline bool garnet_umq_ring_busy(uint32_t rptr_raw,
+                                        uint64_t wptr_raw,
+                                        uint32_t ring_size_bytes,
+                                        uint64_t last_wptr,
+                                        bool *out_moved) {
+    if (out_moved) *out_moved = false;
+    if (ring_size_bytes < GARNET_UMQ_MIN_RING_BYTES || !garnet_umq_is_pow2_u32(ring_size_bytes)) {
+        return false;
+    }
+    const uint32_t mask = (ring_size_bytes >> 2) - 1u;
+    const bool moved = (wptr_raw != last_wptr);
+    if (out_moved) *out_moved = moved;
+    const uint32_t pending = (((uint32_t)wptr_raw) - rptr_raw) & mask;
+    return moved || (pending >= GARNET_UMQ_RPTR_BLOCK_DWORDS);
 }
 
 static inline bool garnet_umq_va_ok(uint64_t va, uint64_t align, uint64_t bytes) {
@@ -155,12 +230,12 @@ static inline void garnet_umq_build_gfx12_gfx_mqd(uint32_t mqd[1024],
     const uint32_t ring_dwords = ring_bytes >> 2;
     const uint32_t log2_dw     = garnet_umq_log2_u32(ring_dwords);
     const uint32_t bufsz       = (log2_dw > 0u) ? (log2_dw - 1u) : 0u;
-    const uint32_t blksz       = (bufsz > 2u) ? (bufsz - 2u) : 0u;
+    const uint32_t blksz       = (bufsz >= GARNET_UMQ_RPTR_BLOCK_SHIFT) ? GARNET_UMQ_RPTR_BLOCK_SHIFT : bufsz;
 
-    if (csa_va != 0ull) {
-        mqd[0] = (uint32_t)(csa_va & 0xFFFFFFFFull);       /* shadow_base_lo */
-        mqd[1] = (uint32_t)(csa_va >> 32);                 /* shadow_base_hi */
-    }
+    /* Force shadow_base=0: GFX12 CSA shadowing hangs without a state-init preamble IB and INHERIT_VMID. */
+    (void)csa_va;
+    mqd[0] = 0u;                                           /* shadow_base_lo */
+    mqd[1] = 0u;                                           /* shadow_base_hi */
     mqd[128] = (uint32_t)(mqd_mc & 0xFFFFFFFFull);         /* cp_mqd_base_addr */
     mqd[129] = (uint32_t)(mqd_mc >> 32);                   /* cp_mqd_base_addr_hi */
     mqd[130] = 1u;                                         /* cp_gfx_hqd_active */
@@ -197,7 +272,7 @@ static inline void garnet_umq_build_gfx12_compute_mqd(uint32_t mqd[1024],
     const uint32_t qsz         = (garnet_umq_log2_u32(ring_dwords) > 0u)
                                      ? (garnet_umq_log2_u32(ring_dwords) - 1u)
                                      : 0u;
-    const uint32_t rptr_blk    = garnet_umq_log2_u32(4096u / 4u) - 1u; /* 9 */
+    const uint32_t rptr_blk    = (qsz >= GARNET_UMQ_RPTR_BLOCK_SHIFT) ? GARNET_UMQ_RPTR_BLOCK_SHIFT : qsz;
     /* Default PQ_CONTROL with UNORD_DISPATCH=1, PRIV_STATE=0, KMD_QUEUE=0, NO_UPDATE_RPTR=0. */
     uint32_t pq_ctrl = 0x00308509u;
     pq_ctrl = (pq_ctrl & ~0x0000003Fu) | (qsz & 0x3Fu);
@@ -222,9 +297,10 @@ static inline void garnet_umq_build_gfx12_compute_mqd(uint32_t mqd[1024],
     mqd[32]  = 7u;                                         /* compute_misc_reserved */
     mqd[128] = (uint32_t)(mqd_mc & 0xFFFFFFFCull);         /* cp_mqd_base_addr_lo */
     mqd[129] = (uint32_t)(mqd_mc >> 32);                   /* cp_mqd_base_addr_hi */
-    mqd[130] = 1u;                                         /* cp_hqd_active */
+    mqd[130] = 0u;                                         /* cp_hqd_active (MES activates via ADD_QUEUE) */
     mqd[131] = 0u;                                         /* cp_hqd_vmid (assigned by MES) */
     mqd[132] = 0x0BE05501u;                                /* cp_hqd_persistent_state */
+    mqd[135] = 0x00000111u;                                /* cp_hqd_quantum (EN=1|SCALE=1|DURATION=1) */
     mqd[136] = (uint32_t)(hqd_base & 0xFFFFFFFFull);       /* cp_hqd_pq_base_lo */
     mqd[137] = (uint32_t)(hqd_base >> 32);                 /* cp_hqd_pq_base_hi */
     mqd[139] = (uint32_t)(rptr_va & 0xFFFFFFFCull);        /* cp_hqd_pq_rptr_report_addr_lo */
@@ -241,7 +317,7 @@ static inline void garnet_umq_build_gfx12_compute_mqd(uint32_t mqd[1024],
     mqd[184] = (1u << 15);                                 /* reserved_184 */
 }
 
-/* Per-session UMQ BO/VA pin set protecting active UMQ mappings against BO_FREE / VA_UNMAP. */
+/* Per-queue UMQ BO/VA pin set protecting active UMQ mappings against BO_FREE / VA_UNMAP. */
 struct GarnetUmqVaPinSet {
     bool     active;
     uint32_t queue_id;
@@ -266,13 +342,52 @@ static inline bool garnet_umq_pins_overlap_range(const struct GarnetUmqVaPinSet 
     return false;
 }
 
+static inline bool garnet_umq_pin_array_overlaps_range(const struct GarnetUmqVaPinSet *pins,
+                                                       uint32_t max_queues,
+                                                       uint64_t va_start,
+                                                       uint64_t va_size) {
+    if (!pins) return false;
+    for (uint32_t q = 0u; q < max_queues; ++q) {
+        if (garnet_umq_pins_overlap_range(&pins[q], va_start, va_size)) return true;
+    }
+    return false;
+}
+
+static inline bool garnet_umq_pin_array_any_active(const struct GarnetUmqVaPinSet *pins,
+                                                   uint32_t max_queues) {
+    if (!pins) return false;
+    for (uint32_t q = 0u; q < max_queues; ++q) {
+        if (pins[q].active) return true;
+    }
+    return false;
+}
+
+static inline uint32_t garnet_umq_global_slot(uint32_t session_slot, uint32_t queue_subslot) {
+    return session_slot * GARNET_UMQ_MAX_QUEUES_PER_SESSION + queue_subslot;
+}
+
+/*
+ * Computes a non-zero 16-bit MES process_id / GFX12 IH PASID uniquely identifying
+ * a session (low 6 bits = session_slot 0..63, high 10 bits = non-zero session_id
+ * generation). Both queues in a session share the same PASID/VMID while UTCL2 IH
+ * fault packets (16-bit PASID) resolve the exact session without PID > 65535 aliasing.
+ */
+static inline uint16_t garnet_umq_session_pasid(uint32_t session_slot, uint32_t session_id) {
+    uint32_t gen = session_id & 0x3FFu;
+    if (gen == 0u) gen = 1u;
+    return (uint16_t)((gen << 6) | (session_slot & 0x3Fu));
+}
+
 struct GarnetUmqEntry {
     bool     active;
     bool     hw_mapped;
+    uint16_t process_id;
     uint32_t queue_id;
     uint32_t session_slot;
+    uint32_t queue_subslot;
     uint32_t queue_type;
     uint32_t page_idx;
+    uint32_t doorbell_in_page_offset;
     uint32_t doorbell_dword_offset;
     uint32_t ring_size_bytes;
     uint64_t session_token;
@@ -281,6 +396,8 @@ struct GarnetUmqEntry {
     uint64_t rptr_gpu_va;
     uint64_t wptr_gpu_va;
     uint64_t eop_gpu_va;
+    uint64_t wptr_gart_mc;
+    uint64_t rptr_gart_mc;
     uint64_t mqd_gpu_va;
     uint64_t proc_ctx_gpu_va;
     uint64_t gang_ctx_gpu_va;
@@ -293,7 +410,9 @@ struct GarnetUmqTable {
     uint32_t              next_queue_id;
     bool                  quarantined;
     bool                  s3_quiesced;
-    struct GarnetUmqEntry slots[GARNET_UMQ_MAX_SLOTS];
+    bool                  session_tombstoned[GARNET_UMQ_MAX_SESSIONS];
+    bool                  slot_tombstoned[GARNET_UMQ_MAX_QUEUES];
+    struct GarnetUmqEntry slots[GARNET_UMQ_MAX_QUEUES];
 };
 
 static inline void garnet_umq_table_init(struct GarnetUmqTable *t, uint64_t bar2_size) {
@@ -305,11 +424,47 @@ static inline void garnet_umq_table_init(struct GarnetUmqTable *t, uint64_t bar2
     t->next_queue_id = 1u;
 }
 
+/*
+ * Permanently tombstones a leaked queue slot and its session's BAR2 doorbell page
+ * after a failed MES_REMOVE_QUEUE so neither its VMID-0 GART PTEs nor its BAR2
+ * doorbell page can ever be reused by a subsequent queue or session.
+ */
+static inline void garnet_umq_tombstone_slot(struct GarnetUmqTable *t, uint32_t gslot) {
+    if (!t || gslot >= GARNET_UMQ_MAX_QUEUES) return;
+    t->slot_tombstoned[gslot] = true;
+    const uint32_t sess_slot = gslot / GARNET_UMQ_MAX_QUEUES_PER_SESSION;
+    if (sess_slot < GARNET_UMQ_MAX_SESSIONS) {
+        t->session_tombstoned[sess_slot] = true;
+    }
+}
+
+static inline uint32_t garnet_umq_session_active_count(const struct GarnetUmqTable *t,
+                                                       uint64_t session_token) {
+    if (!t || session_token == 0ull) return 0u;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
+        if (t->slots[i].active && t->slots[i].session_token == session_token) ++n;
+    }
+    return n;
+}
+
 static inline uint32_t garnet_umq_find_by_session(const struct GarnetUmqTable *t,
                                                   uint64_t session_token) {
     if (!t || session_token == 0ull) return GARNET_UMQ_SLOT_NONE;
-    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_SLOTS; ++i) {
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
         if (t->slots[i].active && t->slots[i].session_token == session_token) return i;
+    }
+    return GARNET_UMQ_SLOT_NONE;
+}
+
+static inline uint32_t garnet_umq_find_mapped_by_session(const struct GarnetUmqTable *t,
+                                                         uint64_t session_token) {
+    if (!t || session_token == 0ull) return GARNET_UMQ_SLOT_NONE;
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
+        if (t->slots[i].active && t->slots[i].hw_mapped &&
+            t->slots[i].session_token == session_token) {
+            return i;
+        }
     }
     return GARNET_UMQ_SLOT_NONE;
 }
@@ -318,7 +473,7 @@ static inline uint32_t garnet_umq_find_by_id(const struct GarnetUmqTable *t,
                                              uint64_t session_token,
                                              uint32_t queue_id) {
     if (!t || session_token == 0ull || queue_id == 0u) return GARNET_UMQ_SLOT_NONE;
-    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_SLOTS; ++i) {
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
         if (t->slots[i].active &&
             t->slots[i].session_token == session_token &&
             t->slots[i].queue_id == queue_id) {
@@ -328,9 +483,22 @@ static inline uint32_t garnet_umq_find_by_id(const struct GarnetUmqTable *t,
     return GARNET_UMQ_SLOT_NONE;
 }
 
+static inline uint32_t garnet_umq_find_by_pasid(const struct GarnetUmqTable *t,
+                                                uint16_t pasid) {
+    if (!t || pasid == 0u) return GARNET_UMQ_SLOT_NONE;
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
+        if (t->slots[i].active && t->slots[i].process_id == pasid) {
+            return i;
+        }
+    }
+    return GARNET_UMQ_SLOT_NONE;
+}
+
 /*
- * Reserves exclusive slot `session_slot` (BAR2 page `1 + session_slot`) for `session_token`.
- * Fails closed if BAR2 has insufficient pages, session already owns a queue, or page overlaps.
+ * Reserves a per-queue slot inside `session_slot`'s exclusive BAR2 page (`1 + session_slot`),
+ * supporting up to GARNET_UMQ_MAX_QUEUES_PER_SESSION (2) active queues per session with
+ * distinct 64B-aligned in-page doorbell offsets. Fails closed if BAR2 lacks pages, another
+ * session owns the slot/page, or the session already reached its queue cap.
  */
 static inline uint32_t garnet_umq_reserve(struct GarnetUmqTable *t,
                                           uint32_t session_slot,
@@ -342,24 +510,49 @@ static inline uint32_t garnet_umq_reserve(struct GarnetUmqTable *t,
     if (t->s3_quiesced) return GARNET_UMQ_ERR_NOT_READY;
     const uint32_t vrc = garnet_umq_validate_create(in);
     if (vrc != GARNET_UMQ_OK) return vrc;
-    if (session_slot >= GARNET_UMQ_MAX_SLOTS) return GARNET_UMQ_ERR_BAD_ARG;
-    if (garnet_umq_find_by_session(t, session_token) != GARNET_UMQ_SLOT_NONE) {
-        return GARNET_UMQ_ERR_BUSY;
-    }
-    if (t->slots[session_slot].active) return GARNET_UMQ_ERR_BUSY;
+    if (session_slot >= GARNET_UMQ_MAX_SESSIONS) return GARNET_UMQ_ERR_BAD_ARG;
+    if (t->session_tombstoned[session_slot]) return GARNET_UMQ_ERR_ABORTED;
 
-    uint32_t page_idx = 0u, dw_off = 0u;
+    /* A session token must stay bound to a single session_slot (one BAR2 page). */
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
+        if (t->slots[i].active &&
+            t->slots[i].session_token == session_token &&
+            t->slots[i].session_slot != session_slot) {
+            return GARNET_UMQ_ERR_BUSY;
+        }
+    }
+
+    uint32_t chosen_sub = GARNET_UMQ_SLOT_NONE;
+    for (uint32_t sub = 0u; sub < GARNET_UMQ_MAX_QUEUES_PER_SESSION; ++sub) {
+        const uint32_t idx = garnet_umq_global_slot(session_slot, sub);
+        if (t->slot_tombstoned[idx]) continue;
+        if (t->slots[idx].active) {
+            if (t->slots[idx].session_token != session_token) {
+                return GARNET_UMQ_ERR_BUSY;
+            }
+        } else if (chosen_sub == GARNET_UMQ_SLOT_NONE) {
+            chosen_sub = sub;
+        }
+    }
+    if (chosen_sub == GARNET_UMQ_SLOT_NONE) return GARNET_UMQ_ERR_BUSY;
+
+    uint32_t page_idx = 0u, in_page_off = 0u, dw_off = 0u;
     uint64_t byte_off = 0ull;
-    if (!garnet_umq_page_for_slot(session_slot, t->bar2_size, &page_idx, &byte_off, &dw_off)) {
+    if (!garnet_umq_doorbell_for_queue(session_slot, chosen_sub, in->queue_type, t->bar2_size,
+                                       &page_idx, &byte_off, &in_page_off, &dw_off)) {
         return GARNET_UMQ_ERR_NO_RES;
     }
     if (!garnet_umq_bar2_subrange_safe(byte_off, GARNET_UMQ_PAGE_BYTES, t->bar2_size)) {
         return GARNET_UMQ_ERR_NOT_PERM;
     }
 
-    /* Defensive check: ensure no other active slot holds this page index. */
-    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_SLOTS; ++i) {
-        if (t->slots[i].active && t->slots[i].page_idx == page_idx) {
+    /* Enforce BAR2 page exclusivity across sessions and doorbell uniqueness across all queues. */
+    for (uint32_t i = 0u; i < GARNET_UMQ_MAX_QUEUES; ++i) {
+        if (!t->slots[i].active) continue;
+        if (t->slots[i].page_idx == page_idx && t->slots[i].session_token != session_token) {
+            return GARNET_UMQ_ERR_BUSY;
+        }
+        if (t->slots[i].doorbell_dword_offset == dw_off) {
             return GARNET_UMQ_ERR_BUSY;
         }
     }
@@ -367,31 +560,36 @@ static inline uint32_t garnet_umq_reserve(struct GarnetUmqTable *t,
     uint32_t qid = t->next_queue_id++;
     if (qid == 0u) qid = t->next_queue_id++;
 
-    struct GarnetUmqEntry *e = &t->slots[session_slot];
-    e->active                = true;
-    e->hw_mapped             = false;
-    e->queue_id              = qid;
-    e->session_slot          = session_slot;
-    e->queue_type            = in->queue_type;
-    e->page_idx              = page_idx;
-    e->doorbell_dword_offset = dw_off;
-    e->ring_size_bytes       = in->ring_size_bytes;
-    e->session_token         = session_token;
-    e->doorbell_byte_offset  = byte_off;
-    e->ring_gpu_va           = in->ring_gpu_va;
-    e->rptr_gpu_va           = in->rptr_gpu_va;
-    e->wptr_gpu_va           = in->wptr_gpu_va;
-    e->eop_gpu_va            = in->eop_gpu_va;
-    e->mqd_gpu_va            = 0ull;
-    e->proc_ctx_gpu_va       = 0ull;
-    e->gang_ctx_gpu_va       = 0ull;
+    const uint32_t gslot = garnet_umq_global_slot(session_slot, chosen_sub);
+    struct GarnetUmqEntry *e = &t->slots[gslot];
+    e->active                  = true;
+    e->hw_mapped               = false;
+    e->queue_id                = qid;
+    e->session_slot            = session_slot;
+    e->queue_subslot           = chosen_sub;
+    e->queue_type              = in->queue_type;
+    e->page_idx                = page_idx;
+    e->doorbell_in_page_offset = in_page_off;
+    e->doorbell_dword_offset   = dw_off;
+    e->ring_size_bytes         = in->ring_size_bytes;
+    e->session_token           = session_token;
+    e->doorbell_byte_offset    = byte_off;
+    e->ring_gpu_va             = in->ring_gpu_va;
+    e->rptr_gpu_va             = in->rptr_gpu_va;
+    e->wptr_gpu_va             = in->wptr_gpu_va;
+    e->eop_gpu_va              = in->eop_gpu_va;
+    e->wptr_gart_mc            = 0ull;
+    e->rptr_gart_mc            = 0ull;
+    e->mqd_gpu_va              = 0ull;
+    e->proc_ctx_gpu_va         = 0ull;
+    e->gang_ctx_gpu_va         = 0ull;
     t->active_count++;
-    if (out_slot) *out_slot = session_slot;
+    if (out_slot) *out_slot = gslot;
     return GARNET_UMQ_OK;
 }
 
 static inline void garnet_umq_release_slot(struct GarnetUmqTable *t, uint32_t slot) {
-    if (!t || slot >= GARNET_UMQ_MAX_SLOTS || !t->slots[slot].active) return;
+    if (!t || slot >= GARNET_UMQ_MAX_QUEUES || !t->slots[slot].active) return;
     struct GarnetUmqEntry *e = &t->slots[slot];
     uint8_t *raw = (uint8_t *)e;
     for (size_t i = 0u; i < sizeof(*e); ++i) raw[i] = 0u;

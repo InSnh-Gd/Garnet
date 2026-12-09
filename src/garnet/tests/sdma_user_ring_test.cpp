@@ -4,6 +4,7 @@
 // Host ASan+UBSan regression suite for User-Space SDMA Transfer Rings & Cross-Queue Async DMA.
 
 #include "sdma_user_ring.hpp"
+#include "amdgpu_smu.h"
 #include "nbif_v6_3_1.h"
 
 #include <cstdio>
@@ -17,6 +18,16 @@ using namespace amdgpu::sdma_user;
 namespace amdgpu {
 void rdna4_logf(const char *, ...) {}
 void smu_idle_dpm_note_activity(bool, bool) {}
+static uint32_t gGfxOffGuardEnterCount = 0u;
+static uint32_t gGfxOffGuardExitCount  = 0u;
+ScopedGfxOffGuard::ScopedGfxOffGuard(const DeviceContext &dev, bool active)
+    : dev_(active ? &dev : nullptr), acquired_(active), status_(kIOReturnSuccess) {
+    if (active) ++gGfxOffGuardEnterCount;
+}
+ScopedGfxOffGuard::~ScopedGfxOffGuard() {
+    (void)dev_;
+    if (acquired_) ++gGfxOffGuardExitCount;
+}
 
 static uint64_t gFakeSysmemBus = 0x200000000ull;
 
@@ -146,6 +157,20 @@ struct TestRig {
 };
 
 static void test_multi_sku_slot_gating() {
+    // Pin exact GC 12.0.0 SDMA QUEUE1/2 MMIO offsets (0x58 dword stride across both instances).
+    check(kSDMA_QUEUE_STRIDE == 0x58u, "SDMA v7.0 queue register stride is 0x58 dwords");
+    check(kSDMARegOffsets_gc_12_0_0.QUEUE0_RB_CNTL + kSDMA_QUEUE_STRIDE == 0x00d8u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_IB_CNTL + kSDMA_QUEUE_STRIDE == 0x00e1u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_DOORBELL + kSDMA_QUEUE_STRIDE == 0x00e7u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_DOORBELL_OFFSET + kSDMA_QUEUE_STRIDE == 0x00e9u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_RB_WPTR_POLL_ADDR_LO + kSDMA_QUEUE_STRIDE == 0x00f0u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_MINOR_PTR_UPDATE + kSDMA_QUEUE_STRIDE == 0x00f3u,
+          "SDMA0 QUEUE1 offsets match gc_12_0_0_offset.h (0x00d8..0x00f3)");
+    check(kSDMARegOffsets_gc_12_0_0.QUEUE0_RB_CNTL + 2u * kSDMA_QUEUE_STRIDE == 0x0130u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_RB_CNTL + kSDMA1_REG_OFFSET + kSDMA_QUEUE_STRIDE == 0x06d8u &&
+          kSDMARegOffsets_gc_12_0_0.QUEUE0_RB_CNTL + kSDMA1_REG_OFFSET + 2u * kSDMA_QUEUE_STRIDE == 0x0730u,
+          "SDMA0 QUEUE2 and SDMA1 QUEUE1/2 offsets match gc_12_0_0_offset.h");
+
     check(garnet_sdma_engine_count_for_sku(0x0c0000u, false) == 1u,
           "Navi 44 (GC 12.0.0) reports 1 SDMA engine");
     check(garnet_sdma_engine_count_for_sku(0x0c0001u, true) == 2u,
@@ -458,13 +483,14 @@ static void test_cross_queue_poll_regmem_wraparound_and_cycles() {
     //   [0..5]   POLL_REGMEM (GFX fence addr, ref=9)
     //   [6..11]  POLL_REGMEM (Compute fence addr, ref=18)
     //   [12..16] GCR_REQ (vmid=4) -> wptr=17
-    //   [17]     NOP alignment pad so INDIRECT tail lands on 8-DW boundary (24)
+    //   [17]     1 alignment NOP so INDIRECT tail lands on 8-DW boundary (24)
     //   [18..23] INDIRECT (va=0x1000000, exact ib_dwords=16, vmid=4)
     //   [24..27] FENCE (user fence 0x30001000, val=1)
     //   [28..31] FENCE (kernel WB fence, val=1)
     //   [32..33] TRAP
     const SdmaSlotRuntime &rt = mgr.slotRuntime(sout.slot_index);
     const uint32_t expectPollHdr = GARNET_SDMA_OP_POLL_REGMEM | (5u << 28) | (1u << 31);
+    const uint32_t expectInvDw  = 0x100u + NBIORegs::BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL;
     check(rig.ringDword(rt, 0) == expectPollHdr &&
           rig.ringDword(rt, 1) == 0xF0001080u &&
           rig.ringDword(rt, 2) == 0u &&
@@ -497,6 +523,20 @@ static void test_cross_queue_poll_regmem_wraparound_and_cycles() {
           "SDMA_OP_TRAP emitted at batch tail");
     check(sout.wptr_bytes == 34ull * 4ull && rig.readDoorbell64(0x202u) == 34ull * 4ull,
           "BAR2 doorbell 0x202 kicked with exact 64-bit WPTR byte offset");
+
+    // Verify MMIO amdgpu_hdp_invalidate() targets NBIF 6.3.1 0x00FA (and falls back cleanly).
+    rig.regs[expectInvDw] = 0xDEADBEEFu;
+    amdgpu_hdp_invalidate(rig.dev);
+    check(rig.regs[expectInvDw] == 0u,
+          "amdgpu_hdp_invalidate writes 0 to NBIF 6.3.1 BIF_BX_PF0_HDP_MEM_COHERENCY_INVALIDATE_ONLY_CNTL");
+    {
+        DeviceContext fallbackDev = rig.dev;
+        fallbackDev.ip.setBase(IPBlock::NBIO, 2, 0xFFFFFFFFu);
+        rig.regs[TestRig::kFlushReg] = 0xCAFEBABEu;
+        amdgpu_hdp_invalidate(fallbackDev);
+        check(rig.regs[TestRig::kFlushReg] == 0u,
+              "amdgpu_hdp_invalidate falls back to cached HDP flush remap when NBIO seg2 unresolved");
+    }
 
     // WaitSeq before fence retires reports busy; once WB fence updates to 1, waitSeq retires!
     bool busy = false;
@@ -701,6 +741,15 @@ static void test_s3_quiesce_resume_and_hang_quarantine() {
     check(mgr.allocUserRing(rig.dev, rig.gmc, 0x777ull, 5u, in, &out2) == kIOReturnNotReady,
           "ring alloc refused while S3-quiesced");
 
+    // Rebinding session VMID during S3 resume (while quiesced) must update all slots of that session.
+    mgr.rebindSessionVmid(0x777ull, 9u);
+    check(mgr.poolState().slots[0].vmid == 9u && mgr.poolState().slots[1].vmid == 9u,
+          "rebindSessionVmid updates session slot VMIDs while S3-quiesced");
+    mgr.rebindSessionVmid(0x888ull, 11u);
+    check(mgr.poolState().slots[0].vmid == 9u && mgr.poolState().slots[1].vmid == 9u,
+          "rebindSessionVmid ignores unrelated session tokens");
+    mgr.rebindSessionVmid(0x777ull, 5u);
+
     // S3 resume re-programs NBIF + ext-queue hardware (both KERNEL_ASYNC: RB_PRIV=1, RB_VMID=0, IB_ENABLE=1).
     check(mgr.s3ResumeReprogram(rig.dev) == kIOReturnSuccess && !mgr.isS3Quiesced(),
           "S3 resume re-programs active SDMA ext-queues and clears quiesce");
@@ -826,6 +875,8 @@ int main() {
     test_cross_queue_poll_regmem_wraparound_and_cycles();
     test_s3_quiesce_resume_and_hang_quarantine();
     test_fixed_gart_slot_reuse_and_dummy_unbind();
+    check(gGfxOffGuardEnterCount > 0u && gGfxOffGuardEnterCount == gGfxOffGuardExitCount,
+          "sdma_ext_queue_program/quiesce symmetrically acquire and release ScopedGfxOffGuard");
 
     std::printf("sdma_user_ring_test: %d/%d checks passed\n", gChecks - gFailures, gChecks);
     return gFailures ? 1 : 0;

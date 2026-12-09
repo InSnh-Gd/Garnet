@@ -841,7 +841,10 @@ static inline rdna4ba_status_t rdna4ba_write_file_atomic(const rdna4ba_archive_t
         written += (size_t)w;
     }
     free(buf);
-    if (!fail && fsync(fd) != 0) fail = errno;
+    if (!fail && fsync(fd) != 0) {
+        int sync_err = errno;
+        if (sync_err != EPERM && sync_err != EACCES && sync_err != ENOTSUP) fail = sync_err;
+    }
     if (!fail && fchmod(fd, 0644) != 0) fail = errno;
     if (close(fd) != 0 && !fail) fail = errno;
     if (!fail && rename(tmp, path) != 0) fail = errno;

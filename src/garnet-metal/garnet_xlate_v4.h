@@ -1,5 +1,5 @@
 /*
- * garnet_xlate_v4.h - Clean-room ABI v4 translator C header & dynamic loader shim.
+ * garnet_xlate_v4.h - ABI v4 translator C header & dynamic loader shim.
  * Synchronized with crates/garnetxlate/garnetxlate.h (ABI v4, SWMMAC bit 38, WMMA_VERSION=2).
  */
 #ifndef GARNET_XLATE_V4_H
@@ -44,7 +44,7 @@
 #define RDNA4X_V4_HEAP_BINDING_STORAGE_TEXEL_BUFS 6u
 #define RDNA4X_V4_HEAP_BINDING_COUNT              7u
 
-/* Feature flags matching GARNETX_V4_FEAT_* (0..38). */
+/* Feature flags matching GARNETX_V4_FEAT_* (0..41). */
 #define RDNA4X_V4_FEAT_BUFFER_DEVICE_ADDRESS         (UINT64_C(1) << 0)
 #define RDNA4X_V4_FEAT_SHADER_INT64                  (UINT64_C(1) << 1)
 #define RDNA4X_V4_FEAT_SHADER_FLOAT16                (UINT64_C(1) << 2)
@@ -85,6 +85,9 @@
 #define RDNA4X_V4_FEAT_SHADER_SPLIT_BARRIER          (UINT64_C(1) << 37)
 #define RDNA4X_V4_FEAT_GARNET_SWMMAC                 (UINT64_C(1) << 38)
 #define RDNA4X_V4_FEAT_INT_DOT_PRODUCT               (UINT64_C(1) << 39)
+/* Bit 40 uses inverted opt-out polarity (0 = StorageImageMultisample enabled, default on RDNA4). */
+#define RDNA4X_V4_FEAT_NO_STORAGE_IMAGE_MULTISAMPLE  (UINT64_C(1) << 40)
+#define RDNA4X_V4_FEAT_DYNAMIC_RENDERING_LOCAL_READ  (UINT64_C(1) << 41)
 
 /* Compile option flags. */
 #define RDNA4X_V4_OPT_OPENCL_MODE        (1u << 0)
@@ -121,6 +124,26 @@ static inline uint32_t rdna4x_v4_apply_fastpath_env(uint32_t opts, const char *e
 #define RDNA4X_V4_MAX_VERTEX_LAYOUTS            31u
 #define RDNA4X_V4_MAX_VERTEX_ATTRIBUTES         31u
 #define RDNA4X_V4_STRIDE_DYNAMIC                0xFFFFFFFFu
+
+/* MTLStepFunction raw values (0..4 match MTLVertexStepFunction; 5..8 are compute stage-in). */
+#define RDNA4X_V4_STEP_CONSTANT                 0u
+#define RDNA4X_V4_STEP_PER_VERTEX               1u
+#define RDNA4X_V4_STEP_PER_INSTANCE             2u
+#define RDNA4X_V4_STEP_PER_PATCH                3u
+#define RDNA4X_V4_STEP_PER_PATCH_CONTROL_POINT  4u
+#define RDNA4X_V4_STEP_THREAD_POS_IN_GRID_X     5u
+#define RDNA4X_V4_STEP_THREAD_POS_IN_GRID_Y     6u
+#define RDNA4X_V4_STEP_THREAD_POS_IN_GRID_X_IDX 7u
+#define RDNA4X_V4_STEP_THREAD_POS_IN_GRID_Y_IDX 8u
+
+/* Compute stageInputDescriptor index metadata packed into rdna4x_v4_vertex_descriptor_t.reserved
+ * (render vertex descriptors keep reserved == 0; non-indexed compute layouts also keep 0):
+ *   bits [0..4] = indexBufferIndex (0..30)
+ *   bit  [8]    = indexType (0 = MTLIndexTypeUInt16, 1 = MTLIndexTypeUInt32). */
+#define RDNA4X_V4_STAGE_IN_INDEX_BUF_MASK       0x1Fu
+#define RDNA4X_V4_STAGE_IN_INDEX_TYPE_SHIFT     8u
+#define RDNA4X_V4_STAGE_IN_INDEX_TYPE_MASK      0x1u
+#define RDNA4X_V4_STAGE_IN_RESERVED_VALID_MASK  0x11Fu
 
 /* Wire-ABI C structs verified by tools/rdna4/check-dep-abi.py. */
 typedef struct {
@@ -399,6 +422,122 @@ static inline int rdna4x_v4_render_cache_sha(char out[65], const char *vsha, con
                                          depth_fmt, stencil_fmt, samples, NULL);
 }
 
+static inline int rdna4x_v4_stage_input_is_indexed_step(uint32_t step_function) {
+    return (step_function == RDNA4X_V4_STEP_THREAD_POS_IN_GRID_X_IDX ||
+            step_function == RDNA4X_V4_STEP_THREAD_POS_IN_GRID_Y_IDX) ? 1 : 0;
+}
+
+static inline int rdna4x_v4_stage_input_pack_index(uint32_t index_type,
+                                                   uint32_t index_buffer_index,
+                                                   int has_indexed_layout,
+                                                   uint32_t *out_reserved) {
+    if (!out_reserved) return -1;
+    if (!has_indexed_layout) {
+        *out_reserved = 0u;
+        return 0;
+    }
+    if (index_type > 1u || index_buffer_index >= RDNA4X_V4_MAX_VERTEX_LAYOUTS) return -1;
+    *out_reserved = (index_type << RDNA4X_V4_STAGE_IN_INDEX_TYPE_SHIFT) |
+                    (index_buffer_index & RDNA4X_V4_STAGE_IN_INDEX_BUF_MASK);
+    return 0;
+}
+
+static inline int rdna4x_v4_stage_input_unpack_index(uint32_t reserved,
+                                                     uint32_t *out_index_type,
+                                                     uint32_t *out_index_buffer_index) {
+    if ((reserved & ~RDNA4X_V4_STAGE_IN_RESERVED_VALID_MASK) != 0u) return -1;
+    const uint32_t buf_idx = reserved & RDNA4X_V4_STAGE_IN_INDEX_BUF_MASK;
+    if (buf_idx >= RDNA4X_V4_MAX_VERTEX_LAYOUTS) return -1;
+    const uint32_t itype = (reserved >> RDNA4X_V4_STAGE_IN_INDEX_TYPE_SHIFT) & RDNA4X_V4_STAGE_IN_INDEX_TYPE_MASK;
+    if (out_index_type) *out_index_type = itype;
+    if (out_index_buffer_index) *out_index_buffer_index = buf_idx;
+    return 0;
+}
+
+static inline int rdna4x_v4_vertex_descriptor_validate(const rdna4x_v4_vertex_descriptor_t *vd,
+                                                       int is_compute) {
+    if (!vd) return 0;
+    if (vd->struct_size != (uint32_t)sizeof(*vd)) return -1;
+    if (vd->layout_count > RDNA4X_V4_MAX_VERTEX_LAYOUTS ||
+        vd->attribute_count > RDNA4X_V4_MAX_VERTEX_ATTRIBUTES) {
+        return -1;
+    }
+    if ((vd->layout_count > 0u && !vd->layouts) ||
+        (vd->attribute_count > 0u && !vd->attributes)) {
+        return -1;
+    }
+    if (!is_compute) {
+        if (vd->reserved != 0u) return -1;
+    } else if (rdna4x_v4_stage_input_unpack_index(vd->reserved, NULL, NULL) != 0) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < vd->layout_count; ++i) {
+        if (vd->layouts[i].buffer_index >= RDNA4X_V4_MAX_VERTEX_LAYOUTS) return -1;
+    }
+    for (uint32_t i = 0u; i < vd->attribute_count; ++i) {
+        if (vd->attributes[i].attribute_index >= RDNA4X_V4_MAX_VERTEX_ATTRIBUTES ||
+            vd->attributes[i].buffer_index >= RDNA4X_V4_MAX_VERTEX_LAYOUTS) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static inline int rdna4x_v4_init_stage_compile_options(rdna4x_v4_compile_options_t *opts,
+                                                       uint32_t flags,
+                                                       const rdna4x_v4_vertex_descriptor_t *stage_input) {
+    if (!opts) return -1;
+    if (stage_input && rdna4x_v4_vertex_descriptor_validate(stage_input, 1) != 0) return -1;
+    const int has_vd = (stage_input && (stage_input->layout_count > 0u || stage_input->attribute_count > 0u)) ? 1 : 0;
+    memset(opts, 0, sizeof(*opts));
+    opts->struct_size = (uint32_t)sizeof(*opts);
+    opts->version = RDNA4X_V4_ABI_VERSION;
+    opts->flags = flags;
+    if (has_vd) opts->vertex_descriptor = stage_input;
+    return 0;
+}
+
+static inline int rdna4x_v4_stage_cache_sha_with_vdesc(char out[65],
+                                                       const char *base_sha,
+                                                       const rdna4x_v4_vertex_descriptor_t *vd) {
+    if (out) out[0] = '\0';
+    if (!out || !base_sha || strlen(base_sha) != 64u) return -1;
+    if (vd && rdna4x_v4_vertex_descriptor_validate(vd, 1) != 0) return -1;
+    if (!vd || (vd->layout_count == 0u && vd->attribute_count == 0u)) {
+        memcpy(out, base_sha, 65u);
+        return 0;
+    }
+    gm_sha256_ctx_t ctx;
+    gm_sha256_init(&ctx);
+    gm_sha256_update(&ctx, "stage-vd-v1", 11u);
+    gm_sha256_update(&ctx, base_sha, 64u);
+    gm_sha256_update(&ctx, &vd->reserved, sizeof(vd->reserved));
+    gm_sha256_update(&ctx, &vd->layout_count, sizeof(vd->layout_count));
+    for (uint32_t i = 0u; i < vd->layout_count; ++i) {
+        const uint32_t lfields[4] = {
+            vd->layouts[i].buffer_index,
+            vd->layouts[i].stride,
+            vd->layouts[i].step_function,
+            vd->layouts[i].step_rate,
+        };
+        gm_sha256_update(&ctx, lfields, sizeof(lfields));
+    }
+    gm_sha256_update(&ctx, &vd->attribute_count, sizeof(vd->attribute_count));
+    for (uint32_t i = 0u; i < vd->attribute_count; ++i) {
+        const uint32_t afields[4] = {
+            vd->attributes[i].attribute_index,
+            vd->attributes[i].format,
+            vd->attributes[i].offset,
+            vd->attributes[i].buffer_index,
+        };
+        gm_sha256_update(&ctx, afields, sizeof(afields));
+    }
+    uint8_t digest[32];
+    gm_sha256_final(&ctx, digest);
+    gm_hex_encode(digest, 32u, out);
+    return 0;
+}
+
 static inline int rdna4x_v4_meta_needs_json_dict(const char *meta, size_t len) {
     return gm_xlate_meta_needs_full_json(meta, len) ? 1 : 0;
 }
@@ -424,12 +563,66 @@ static inline int rdna4x_v4_store_cache_entry(const char *dir, gm_xlate_memcache
     return rc == 0 ? 0 : -1;
 }
 
-static inline int rdna4x_v4_translate_stage_to_cache(
+static inline int rdna4x_v4_copy_translated_output(const uint8_t *spv, size_t spv_len,
+                                                   const uint8_t *meta, size_t meta_len,
+                                                   uint8_t **out_spv, size_t *out_spv_len,
+                                                   uint8_t **out_meta, size_t *out_meta_len,
+                                                   char *err, size_t err_cap) {
+    if (out_spv) *out_spv = NULL;
+    if (out_spv_len) *out_spv_len = 0u;
+    if (out_meta) *out_meta = NULL;
+    if (out_meta_len) *out_meta_len = 0u;
+    if (!spv || spv_len < 20u || (spv_len & 3u) != 0u || spv_len > GM_XLATE_MAX_SPV) {
+        if (err && err_cap) snprintf(err, err_cap, "translator returned invalid SPIR-V size");
+        return -1;
+    }
+    uint32_t magic = 0u;
+    memcpy(&magic, spv, sizeof(magic));
+    if (magic != GM_SPV_MAGIC) {
+        if (err && err_cap) snprintf(err, err_cap, "translator returned invalid SPIR-V magic");
+        return -1;
+    }
+    if (meta_len > GM_XLATE_MAX_META) {
+        if (err && err_cap) snprintf(err, err_cap, "translator returned oversized metadata");
+        return -1;
+    }
+    if (out_spv) {
+        uint8_t *sc = (uint8_t *)malloc(spv_len);
+        if (!sc) {
+            if (err && err_cap) snprintf(err, err_cap, "out of memory copying translated SPIR-V");
+            return -1;
+        }
+        memcpy(sc, spv, spv_len);
+        uint8_t *mc_b = NULL;
+        if (out_meta && meta && meta_len > 0u) {
+            mc_b = (uint8_t *)malloc(meta_len);
+            if (!mc_b) {
+                free(sc);
+                if (err && err_cap) snprintf(err, err_cap, "out of memory copying translated metadata");
+                return -1;
+            }
+            memcpy(mc_b, meta, meta_len);
+        }
+        *out_spv = sc;
+        if (out_spv_len) *out_spv_len = spv_len;
+        if (out_meta) *out_meta = mc_b;
+        if (out_meta_len) *out_meta_len = mc_b ? meta_len : 0u;
+    }
+    return 0;
+}
+
+static inline int rdna4x_v4_translate_stage_to_cache_out(
     const rdna4x_v4_xlib *xl, const char *dir, gm_xlate_memcache_t *mc,
     const char *sha, const uint8_t *air, size_t air_len, const char *entry,
     const rdna4x_v4_linked_t *linked, size_t nlinked,
     const rdna4x_v4_device_profile_t *prof, const rdna4x_v4_compile_options_t *opts,
+    uint8_t **out_spv, size_t *out_spv_len,
+    uint8_t **out_meta, size_t *out_meta_len,
     char *err, size_t err_cap) {
+    if (out_spv) *out_spv = NULL;
+    if (out_spv_len) *out_spv_len = 0u;
+    if (out_meta) *out_meta = NULL;
+    if (out_meta_len) *out_meta_len = 0u;
     if (!xl || !xl->translate_stage || !xl->freep || !air || !air_len || !prof) return -1;
     uint8_t *spv = NULL, *meta = NULL;
     size_t spv_len = 0u, meta_len = 0u;
@@ -437,16 +630,43 @@ static inline int rdna4x_v4_translate_stage_to_cache(
                                  linked, nlinked, prof, opts,
                                  &spv, &spv_len, &meta, &meta_len, err, err_cap);
     if (rc != 0) return rc;
-    int sr = rdna4x_v4_store_cache_entry(dir, mc, sha, spv, spv_len, meta, meta_len, "v4", err, err_cap);
+    int cr = rdna4x_v4_copy_translated_output(spv, spv_len, meta, meta_len,
+                                              out_spv, out_spv_len, out_meta, out_meta_len,
+                                              err, err_cap);
+    int sr = 0;
+    if (cr == 0) {
+        sr = rdna4x_v4_store_cache_entry(dir, mc, sha, spv, spv_len, meta, meta_len, "v4",
+                                         out_spv ? NULL : err, out_spv ? 0u : err_cap);
+    }
     if (spv) xl->freep(spv, spv_len);
     if (meta) xl->freep(meta, meta_len);
-    return sr;
+    if (cr != 0) return cr;
+    /* Direct-output callers already own valid translated bytes even if disk/memcache store failed. */
+    return out_spv ? 0 : sr;
 }
 
-static inline int rdna4x_v4_translate_matmul2d_to_cache(
+static inline int rdna4x_v4_translate_stage_to_cache(
     const rdna4x_v4_xlib *xl, const char *dir, gm_xlate_memcache_t *mc,
     const char *sha, const uint8_t *air, size_t air_len, const char *entry,
-    const rdna4x_v4_device_profile_t *prof, char *err, size_t err_cap) {
+    const rdna4x_v4_linked_t *linked, size_t nlinked,
+    const rdna4x_v4_device_profile_t *prof, const rdna4x_v4_compile_options_t *opts,
+    char *err, size_t err_cap) {
+    return rdna4x_v4_translate_stage_to_cache_out(
+        xl, dir, mc, sha, air, air_len, entry, linked, nlinked, prof, opts,
+        NULL, NULL, NULL, NULL, err, err_cap);
+}
+
+static inline int rdna4x_v4_translate_matmul2d_to_cache_out(
+    const rdna4x_v4_xlib *xl, const char *dir, gm_xlate_memcache_t *mc,
+    const char *sha, const uint8_t *air, size_t air_len, const char *entry,
+    const rdna4x_v4_device_profile_t *prof,
+    uint8_t **out_spv, size_t *out_spv_len,
+    uint8_t **out_meta, size_t *out_meta_len,
+    char *err, size_t err_cap) {
+    if (out_spv) *out_spv = NULL;
+    if (out_spv_len) *out_spv_len = 0u;
+    if (out_meta) *out_meta = NULL;
+    if (out_meta_len) *out_meta_len = 0u;
     if (!xl || !xl->translate_matmul2d || !xl->freep || !air || !air_len || !prof) return -1;
     if ((prof->feature_flags & RDNA4X_V4_FEAT_COOPERATIVE_MATRIX) == 0ull) return -1;
     uint8_t *spv = NULL, *meta = NULL;
@@ -454,10 +674,27 @@ static inline int rdna4x_v4_translate_matmul2d_to_cache(
     int rc = xl->translate_matmul2d(air, air_len, (const uint8_t *)entry, entry ? strlen(entry) : 0u,
                                     prof, &spv, &spv_len, &meta, &meta_len, err, err_cap);
     if (rc != 0) return rc;
-    int sr = rdna4x_v4_store_cache_entry(dir, mc, sha, spv, spv_len, meta, meta_len, "mm2d", err, err_cap);
+    int cr = rdna4x_v4_copy_translated_output(spv, spv_len, meta, meta_len,
+                                              out_spv, out_spv_len, out_meta, out_meta_len,
+                                              err, err_cap);
+    int sr = 0;
+    if (cr == 0) {
+        sr = rdna4x_v4_store_cache_entry(dir, mc, sha, spv, spv_len, meta, meta_len, "mm2d",
+                                         out_spv ? NULL : err, out_spv ? 0u : err_cap);
+    }
     if (spv) xl->freep(spv, spv_len);
     if (meta) xl->freep(meta, meta_len);
-    return sr;
+    if (cr != 0) return cr;
+    return out_spv ? 0 : sr;
+}
+
+static inline int rdna4x_v4_translate_matmul2d_to_cache(
+    const rdna4x_v4_xlib *xl, const char *dir, gm_xlate_memcache_t *mc,
+    const char *sha, const uint8_t *air, size_t air_len, const char *entry,
+    const rdna4x_v4_device_profile_t *prof, char *err, size_t err_cap) {
+    return rdna4x_v4_translate_matmul2d_to_cache_out(
+        xl, dir, mc, sha, air, air_len, entry, prof,
+        NULL, NULL, NULL, NULL, err, err_cap);
 }
 
 #endif /* GARNET_XLATE_V4_H */

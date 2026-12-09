@@ -24,7 +24,10 @@
 #include "amd/garnet_power_policy_pure.h"
 #include "amd/garnet_submit_internal.hpp"
 #include "amd/garnet_vcn_device.h"
+#include "amd/native_disp.h"
 #include "amd/native_s1b.h"
+#include "amd/garnet_trace_ring.hpp"
+#include "amd/mes_kern_gfx.hpp"
 #include "amd/vbios_rom.h"
 
 namespace {
@@ -32,6 +35,37 @@ namespace {
 constexpr uint32_t kDiscReadBytes = 10u * 1024u; // 10 KiB IP discovery table
 constexpr uint64_t kDiscOffsetFromTop = 64ull * 1024ull;
 constexpr uint32_t kMmhubFbLocationBaseDword = 0x0554u;
+
+void publish_gfxoff_ioreg(IOService *svc, const char *statusStr, const amdgpu::GfxOffTelemetry &snap) {
+    if (!svc) return;
+    if (snap.lateDisabled) {
+        svc->setProperty("Garnet,GfxOff", "disabled-late-allow");
+    } else if (snap.faulted) {
+        svc->setProperty("Garnet,GfxOff", "faulted");
+    } else if (statusStr) {
+        svc->setProperty("Garnet,GfxOff", statusStr);
+    }
+    const bool gfxOffActive = snap.hwEnabled && !snap.hwDisallowed && !snap.faulted && !snap.lateDisabled;
+    svc->setProperty("Garnet,GfxOffActive", gfxOffActive);
+    svc->setProperty("Garnet,GfxOffPendingAllow", snap.pendingAllow);
+    svc->setProperty("Garnet,GfxOffRefCount", static_cast<uint64_t>(snap.disallowCount), 32);
+    svc->setProperty("Garnet,GfxOffAllowCount", static_cast<uint64_t>(snap.allowOps), 32);
+    svc->setProperty("Garnet,GfxOffDisallowCount", static_cast<uint64_t>(snap.disallowOps), 32);
+    svc->setProperty("Garnet,GfxOffIdleArms", static_cast<uint64_t>(snap.idleTimerArms), 32);
+    svc->setProperty("Garnet,GfxOffIdleCancels", static_cast<uint64_t>(snap.idleTimerCancels), 32);
+    svc->setProperty("Garnet,GfxOffUnderflowCount", static_cast<uint64_t>(snap.underflowCount), 32);
+    svc->setProperty("Garnet,GfxOffFaultCount", static_cast<uint64_t>(snap.faultCount), 32);
+    svc->setProperty("Garnet,GfxOffLateAllowCount", static_cast<uint64_t>(snap.lateAllowCount), 32);
+    svc->setProperty("Garnet,GfxOffMaxAllowUs", snap.maxAllowUs, 64);
+    svc->setProperty("Garnet,GfxOffDisabledReason", snap.disabledReason ? snap.disabledReason : "none");
+}
+
+void gfxoff_telemetry_ioreg_cb(void *, const amdgpu::GfxOffTelemetry &snap) {
+    if (IOService *svc = garnet_driver_service_retained()) {
+        publish_gfxoff_ioreg(svc, nullptr, snap);
+        svc->release();
+    }
+}
 
 struct DriverHwAccess : rdna4::HwAccess {
     GarnetDriver *drv { nullptr };
@@ -225,6 +259,20 @@ bool GarnetDriver::assembleDeviceContext() {
 bool GarnetDriver::stagePSP() {
     if (!mmioBase || !asicInfo || !disc.isValid()) return false;
 
+    // Ensure external VFS firmware blobs are loaded even when PSP SOS is already live
+    // from warm reboot, so SMU/IMU/RLC/CP/MES/SDMA/VCN/DCN blobs remain available under EMBED_FW=0.
+    const char *fwStatus = nullptr;
+    const char *fwSource = nullptr;
+    const bool fwReady = amdgpu::fw_ensure_loaded(asicInfo, &fwStatus, &fwSource);
+    if (fwStatus) setProperty("Garnet,FirmwareStatus", fwStatus);
+    if (fwSource) setProperty("ASIC,FirmwareSource", fwSource);
+    if (!fwReady) {
+        RDNA4LOG("psp: firmware load failed (status=%s source=%s)",
+                 fwStatus ? fwStatus : "unknown", fwSource ? fwSource : "unknown");
+        setProperty("PSP,Stage", "no-firmware");
+        return false;
+    }
+
     uint32_t c2p81ByteOff = 0u;
     if (disc.regByteOffset(IpDiscovery::HwMp0, 0u, 0u, rdna4::regs::kMp0C2pMsg81, c2p81ByteOff)) {
         const uint32_t sol = mmioRead32(c2p81ByteOff >> 2);
@@ -257,7 +305,15 @@ bool GarnetDriver::stagePSP() {
     return ok;
 }
 
+void GarnetDriver::publishGfxOffProperties() {
+    amdgpu::GfxOffTelemetry snap {};
+    (void)amdgpu::gfx_off_telemetry_snapshot(bringup.smu, &snap);
+    publish_gfxoff_ioreg(this, bringup.gfxOffStatus ? bringup.gfxOffStatus : "off", snap);
+}
+
 void GarnetDriver::runStages() {
+    amdgpu::gfx_off_set_telemetry_cb(&gfxoff_telemetry_ioreg_cb, nullptr);
+    amdgpu::gfx_off_set_transition_cb(&gfxoff_telemetry_ioreg_cb, nullptr);
     bringup.dev = &devCtx;
     bringup.wantInterrupts = (irqArmed != 0u);
 
@@ -292,6 +348,7 @@ void GarnetDriver::runStages() {
     bringup.gmc.pdb0_want      = PE_parse_boot_argn("garnet-pdb0", &pdb0Arg, sizeof(pdb0Arg)) && pdb0Arg != 0u;
 
     IOAccelGarnetNativeClient::latchBootArgs();
+    rdna4disp_latch_boot_args();
     setProperty("Garnet,StageTarget", static_cast<uint64_t>(stageArg), 32);
 
     bringup.adoptProvisioned = pciDevice && pciDevice->getProperty("Garnet,ProvisionedThisBoot") != nullptr;
@@ -310,15 +367,23 @@ void GarnetDriver::runStages() {
     setProperty("Garnet,StageReached", static_cast<uint64_t>(bringup.reached), 32);
     setProperty("Garnet,StageReachedName", amdgpu::stage_name(bringup.reached));
     setProperty("Garnet,StageResult", static_cast<uint64_t>(kr), 32);
-    setProperty("Garnet,GfxOff", bringup.gfxOffStatus ? bringup.gfxOffStatus : "off");
+    publishGfxOffProperties();
     if (kr != kIOReturnSuccess) {
         setProperty("Garnet,StageFailed", amdgpu::stage_name(bringup.failedAt));
     }
     if (bringup.smuOnline) {
         setProperty("SMU,FirmwareVersion", static_cast<uint64_t>(bringup.smuVersion), 32);
+        if (devCtx.smuDriverIfVersion == 0u) {
+            uint32_t ifVer = 0u;
+            if (amdgpu::smu_get_driver_if_version(devCtx, &ifVer) == kIOReturnSuccess) {
+                devCtx.smuDriverIfVersion = ifVer;
+            }
+        }
         if (devCtx.smuDriverIfVersion != 0u) {
             setProperty("SMU,DriverIfVersion", static_cast<uint64_t>(devCtx.smuDriverIfVersion), 32);
-            setProperty("SMU,MetricsLayoutVerified", amdgpu::smu_driver_if_verified(devCtx.smuDriverIfVersion));
+            setProperty("SMU,MetricsLayoutVerified",
+                        amdgpu::smu_driver_if_verified(devCtx.smuDriverIfVersion,
+                                                       amdgpu::smu_version_from_device(devCtx)));
         }
     }
     if (bringup.gfx.num_active_cus != 0u) {
@@ -344,10 +409,19 @@ void GarnetDriver::runStages() {
         rdna4_sdmadcc_default();
         amdgpu::n1c_sdma_user_init(bringup);
         amdgpu::n1c_timeline_init(bringup);
+        amdgpu::trace_ring_init(&bringup);
+        amdgpu::mes_kern_gfx_init(bringup, 0ull);
     }
 
     if (kr == kIOReturnSuccess && bringup.reached >= amdgpu::BringupStage::ComputeDispatch) {
         amdgpu::native_s1b_run(bringup);
+        const amdgpu::NativeS1bState &s1b = amdgpu::native_s1b_state();
+        char s1bBuf[192] {};
+        snprintf(s1bBuf, sizeof(s1bBuf),
+                 "gate=%u ran=%u pos=%u fault=%u failLeg=%u vmid=%u status=0x%x",
+                 s1b.gate, s1b.ran ? 1u : 0u, s1b.positivePass ? 1u : 0u,
+                 s1b.faultPass ? 1u : 0u, s1b.failLeg, s1b.faultVmid, s1b.faultStatus);
+        setProperty("Garnet,NativeS1b", s1bBuf);
     }
 
     // VCN 5.0 boot bringup: default ON unless garnet-vcn=0; DPG dynamic power gating
@@ -376,40 +450,103 @@ bool GarnetDriver::coldReinitAfterS3(bool abortedS3) {
             RDNA4LOG("s3: Mode-1 reset after aborted S3 FAILED — failing closed to quarantine");
             return false;
         }
-        IOSleep(50);
-    }
-    // Check BIOS_SCRATCH_7 (offset 0x35C7 dword) before running cold POST; fail closed on Indeterminate (0xFFFFFFFF).
-    const uint32_t scratch7 = mmioRead32(0x35C7u);
-    if (scratch7 == 0xFFFFFFFFu) {
-        RDNA4LOG("s3-wake: POST status indeterminate (BIOS_SCRATCH_7=0xFFFFFFFF) — failing closed");
-        return false;
-    }
-    if ((scratch7 & 0x200u) == 0u) {
-        amdgpu::ColdPostKernelHw cpHw {};
-        cpHw.rmmio          = mmioBase;
-        cpHw.rmmioSize      = bar5Size;
-        cpHw.mmLock         = gMmIndexWindowLock;
-        cpHw.pci            = pciDevice;
-        cpHw.memsizeByteOff = rdna4::regs::kRccConfigMemsize * 4u;
-        const auto ready = amdgpu::cold_post_wait_early_ready(cpHw);
-        if (!ready.ready) {
-            RDNA4LOG("s3-wake: cold_post_wait_early_ready timed out");
+        rdna4_sdmadcc_reset();
+        garnets3::WakeVerifyResult postMode1Res = garnets3::WakeVerifyResult::Ok;
+        if (!amdgpu::s3_restore_and_verify_pci(pciDevice, s3PciSnap, &postMode1Res)) {
+            RDNA4LOG("s3: post-Mode1 PCI/ReBAR restore FAILED (%s) — failing closed",
+                     garnets3::wake_verify_name(postMode1Res));
             return false;
         }
+    }
+
+    uint32_t memOff = rdna4::regs::kRccConfigMemsize * 4u;
+    uint32_t discMemOff = 0u;
+    if (disc.isValid() &&
+        disc.regByteOffset(IpDiscovery::HwNbif, 0u, 0u, rdna4::regs::kRccConfigMemsize, discMemOff)) {
+        memOff = discMemOff;
+    }
+    amdgpu::ColdPostKernelHw cpHw {};
+    cpHw.rmmio          = mmioBase;
+    cpHw.rmmioSize      = bar5Size;
+    cpHw.mmLock         = gMmIndexWindowLock;
+    cpHw.pci            = pciDevice;
+    cpHw.memsizeByteOff = memOff;
+
+    const auto ready = amdgpu::cold_post_wait_early_ready(cpHw);
+    if (!ready.ready) {
+        RDNA4LOG("s3-wake: cold_post_wait_early_ready timed out");
+        return false;
+    }
+
+    uint32_t nbioBase1 = 0u;
+    IpDiscovery::IpEntry nbifIp {};
+    const bool haveNbif = disc.isValid() && disc.findIp(IpDiscovery::HwNbif, 0u, nbifIp);
+    if (haveNbif && nbifIp.numBases > amdgpu::kNbifBiosScratchBaseIdx) {
+        nbioBase1 = nbifIp.bases[amdgpu::kNbifBiosScratchBaseIdx];
+    }
+
+    amdgpu::VbiosPciIdentity pciId {};
+    pciId.bus      = pciDevice ? static_cast<uint8_t>(pciDevice->getBusNumber()) : 0u;
+    pciId.slot     = pciDevice ? static_cast<uint8_t>(pciDevice->getDeviceNumber()) : 0u;
+    pciId.function = pciDevice ? static_cast<uint8_t>(pciDevice->getFunctionNumber()) : 0u;
+    pciId.vendor   = pciVendor;
+    pciId.device   = pciDeviceId;
+    if (pciDevice) {
+        const uint32_t sub = pciDevice->configRead32(kIOPCIConfigSubSystemVendorID);
+        if (sub != 0xFFFFFFFFu) {
+            pciId.subVendor = static_cast<uint16_t>(sub & 0xFFFFu);
+            pciId.subDevice = static_cast<uint16_t>(sub >> 16);
+        }
+    }
+
+    amdgpu::VbiosInfo vbiosInfo {};
+    const bool haveVbiosInfo = (vfctCopy && vfctSize > 0u) &&
+                               amdgpu::vbios_validate(vfctCopy, vfctSize, &pciId, vbiosInfo);
+    const uint32_t scratch7Dword = amdgpu::vbios_resolve_scratch7_dword(
+        haveVbiosInfo ? &vbiosInfo : nullptr, nbioBase1);
+    const uint32_t scratch7 = mmioRead32(scratch7Dword);
+    const amdgpu::VbiosPostDecision dec = amdgpu::vbios_evaluate_post(
+        amdgpu::VbiosPostProbe{ scratch7, vramMB, /*anyOtgActive=*/false, /*bootFbInBar0=*/false });
+    if (dec == amdgpu::VbiosPostDecision::Indeterminate) {
+        RDNA4LOG("s3-wake: POST status indeterminate (scratch7[0x%x]=0x%08x) — failing closed",
+                 scratch7Dword, scratch7);
+        return false;
+    }
+    if (dec == amdgpu::VbiosPostDecision::NeedsColdPost) {
         const uint8_t *rom = vfctCopy;
         size_t romSize = vfctSize;
         uint8_t *acquiredRom = nullptr;
         uint32_t acquiredSize = 0u;
         if (!rom || romSize == 0u) {
-            amdgpu::VbiosPciIdentity pciId {};
-            pciId.bus      = pciDevice ? static_cast<uint8_t>(pciDevice->getBusNumber()) : 0u;
-            pciId.slot     = pciDevice ? static_cast<uint8_t>(pciDevice->getDeviceNumber()) : 0u;
-            pciId.function = pciDevice ? static_cast<uint8_t>(pciDevice->getFunctionNumber()) : 0u;
-            pciId.vendor   = pciVendor;
-            pciId.device   = pciDeviceId;
+            amdgpu::SmuioRomConfig smuioCfg {};
+            bool haveSmuioCfg = false;
+            if (disc.isValid() && haveNbif) {
+                IpDiscovery::IpEntry smuioIp {};
+                const bool haveSmuio = disc.findIp(amdgpu::kSmuioHwId, 0u, smuioIp) &&
+                                       smuioIp.numBases > 0u &&
+                                       smuioIp.bases[0] != 0u &&
+                                       smuioIp.bases[0] != 0xFFFFFFFFu;
+                if (haveSmuio) {
+                    const bool needBase5 = amdgpu::vbios_nbif_uses_rom_offset(
+                        nbifIp.major, nbifIp.minor, nbifIp.revision);
+                    const bool base5Ok = !needBase5 ||
+                                         (nbifIp.numBases > amdgpu::kNbifRomOffsetCtrlBaseIdx &&
+                                          nbifIp.bases[amdgpu::kNbifRomOffsetCtrlBaseIdx] != 0u &&
+                                          nbifIp.bases[amdgpu::kNbifRomOffsetCtrlBaseIdx] != 0xFFFFFFFFu);
+                    if (base5Ok) {
+                        smuioCfg.smuioBase0 = smuioIp.bases[0];
+                        smuioCfg.nbioBase5  = needBase5 ? nbifIp.bases[amdgpu::kNbifRomOffsetCtrlBaseIdx] : 0u;
+                        smuioCfg.nbioMajor  = nbifIp.major;
+                        smuioCfg.nbioMinor  = nbifIp.minor;
+                        smuioCfg.nbioRev    = nbifIp.revision;
+                        haveSmuioCfg = true;
+                    }
+                }
+            }
             amdgpu::VbiosSource src = amdgpu::VbiosSource::None;
             amdgpu::VbiosInfo info {};
-            if (amdgpu::cold_post_acquire_vbios_kernel(cpHw, pciId, nullptr,
+            if (amdgpu::cold_post_acquire_vbios_kernel(cpHw, pciId,
+                                                       haveSmuioCfg ? &smuioCfg : nullptr,
                                                        &acquiredRom, &acquiredSize, &src, &info)) {
                 rom = acquiredRom;
                 romSize = acquiredSize;

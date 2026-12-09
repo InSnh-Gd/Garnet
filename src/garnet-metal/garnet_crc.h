@@ -1,5 +1,5 @@
 /*
- * garnet_crc.h - Clean-room standalone IEEE 802.3 CRC32 compatibility header.
+ * garnet_crc.h - Standalone IEEE 802.3 CRC32 compatibility header.
  */
 #ifndef GARNET_CRC_H
 #define GARNET_CRC_H

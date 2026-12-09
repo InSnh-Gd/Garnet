@@ -83,8 +83,8 @@ void test_open_and_selector_policy(Suite &s) {
     s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_SCAN_QUERY, false),
             "app blocked from scanout query");
 
-    // ABI 2.0 SDMA, IOSurface shadow, timeline, and MES UMQ selectors for WS and apps
-    for (uint32_t sel = RDNA4N_SEL_SDMA_RING_ALLOC; sel <= RDNA4N_SEL_UMQ_DESTROY; ++sel) {
+    // ABI 2.0 SDMA, IOSurface shadow, and timeline selectors for Admin, WS, and apps
+    for (uint32_t sel = RDNA4N_SEL_SDMA_RING_ALLOC; sel <= RDNA4N_SEL_SUBMIT_TIMELINE; ++sel) {
         s.check(selector_permitted(kRouteBringup, true, false, sel, false),
                 "admin allowed ABI 2.0 selector on bringup route");
         s.check(selector_permitted(kRouteBringup, false, false, sel, false),
@@ -92,9 +92,25 @@ void test_open_and_selector_policy(Suite &s) {
         s.check(selector_permitted(kRouteAccelerator, false, true, sel, false),
                 "app allowed ABI 2.0 selector on accelerator route");
     }
-    s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_UMQ_CREATE, true) &&
-            !selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_UMQ_DESTROY, true),
-            "video helper blocked from MES UMQ creation/destruction");
+    // MES 12.1 UMQ selectors: allowed for Admin and regular Apps (both routes); strictly denied for WindowServer and VideoHelpers
+    for (uint32_t sel = RDNA4N_SEL_UMQ_CREATE; sel <= RDNA4N_SEL_UMQ_DESTROY; ++sel) {
+        s.check(selector_permitted(kRouteBringup, true, false, sel, false),
+                "admin allowed MES UMQ selector on bringup route");
+        s.check(!selector_permitted(kRouteBringup, false, false, sel, false),
+                "WindowServer strictly denied MES UMQ selector on bringup route");
+        s.check(selector_permitted(kRouteBringup, false, true, sel, false),
+                "app allowed MES UMQ selector on bringup route");
+        s.check(!selector_permitted(kRouteBringup, false, true, sel, true),
+                "video helper blocked from MES UMQ on bringup route");
+        s.check(selector_permitted(kRouteAccelerator, false, true, sel, false),
+                "app allowed MES UMQ selector on accelerator route");
+        s.check(!selector_permitted(kRouteAccelerator, false, true, sel, true),
+                "video helper blocked from MES UMQ creation/destruction");
+    }
+    s.check(!selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_READREGS, false) &&
+            !selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_SCAN_QUERY, false) &&
+            !selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_TRACE_CTRL, false),
+            "app on bringup route remains blocked from privileged/display/trace selectors");
     s.check(selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_READREGS, false),
             "WS allowed ReadRegs on bringup route");
     s.check(!selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_DAL_STEP, false),
@@ -120,6 +136,17 @@ void test_open_and_selector_policy(Suite &s) {
     s.check(selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_SDMA_QUERY, true),
             "video helper allowed SDMA query");
 
+    // ABI 2.1 trace ring selectors (57..58): admin-only on kRouteBringup.
+    s.check(selector_permitted(kRouteBringup, true, false, RDNA4N_SEL_TRACE_CTRL, false) &&
+            selector_permitted(kRouteBringup, true, false, RDNA4N_SEL_TRACE_READ, false),
+            "admin on kRouteBringup allowed TRACE_CTRL and TRACE_READ");
+    s.check(!selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_TRACE_CTRL, false) &&
+            !selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_TRACE_READ, false) &&
+            !selector_permitted(kRouteAccelerator, true, false, RDNA4N_SEL_TRACE_CTRL, false) &&
+            !selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_TRACE_CTRL, false) &&
+            !selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_TRACE_READ, true),
+            "WS, accelerator route, apps, and video helpers blocked from TRACE_CTRL/TRACE_READ");
+
     // Canonical selector aliasing
     s.check(canonical_app_selector(RDNA4N_SEL_BOCREATE_APP) == RDNA4N_SEL_BOCREATE &&
             canonical_app_selector(RDNA4N_SEL_BO_IMPORT_HOST_APP) == RDNA4N_SEL_BO_IMPORT_HOST &&
@@ -132,9 +159,9 @@ void test_open_and_selector_policy(Suite &s) {
             !import_caller_ok(nullptr, &task_a), "import_caller_ok enforces exact task match");
 }
 
-void test_selector_wire_contract_0_to_54(Suite &s) {
-    // Every slot 0..54 must self-identify its exact selector index.
-    for (uint32_t i = 0u; i < RDNA4N_SEL_COUNT_2_0; ++i) {
+void test_selector_wire_contract_0_to_58(Suite &s) {
+    // Every slot 0..58 must self-identify its exact selector index.
+    for (uint32_t i = 0u; i < RDNA4N_SEL_COUNT_2_1; ++i) {
         s.check(kSelectorWireTable[i].selector == i, "wire table index matches selector number");
     }
 
@@ -301,9 +328,14 @@ void test_selector_wire_contract_0_to_54(Suite &s) {
 
     // 44..45: Multi-consumer zero-trust IOSurface shared VRAM shadow selectors (ABI 2.0)
     s.check(selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u,
+                                  sizeof(rdna4n_iosurf_shadow_bind_in), kShadowBindOutV1Bytes, true, true) &&
+            selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u,
                                   sizeof(rdna4n_iosurf_shadow_bind_in), sizeof(rdna4n_iosurf_shadow_bind_out), true, true) &&
-            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, 24u, sizeof(rdna4n_iosurf_shadow_bind_out), true, true),
-            "sel 44 IOSURF_SHADOW_BIND exact (0,0,48,32)");
+            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, 24u, sizeof(rdna4n_iosurf_shadow_bind_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), 24u, true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), 48u, true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_BIND, 0u, 0u, sizeof(rdna4n_iosurf_shadow_bind_in), 72u, true, true),
+            "sel 44 IOSURF_SHADOW_BIND accepts 32 B and 64 B output and rejects truncated/oversized outputs");
     s.check(selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_SEED, 0u, 0u,
                                   sizeof(rdna4n_iosurf_shadow_seed_in), sizeof(rdna4n_iosurf_shadow_seed_out), true, true) &&
             !selector_wire_args_ok(RDNA4N_SEL_IOSURF_SHADOW_SEED, 0u, 0u, sizeof(rdna4n_iosurf_shadow_seed_in), 24u, true, true),
@@ -351,10 +383,20 @@ void test_selector_wire_contract_0_to_54(Suite &s) {
             !selector_wire_args_ok(RDNA4N_SEL_UMQ_DESTROY, 0u, 0u, 0u, 0u, false, false),
             "sel 56 UMQ_DESTROY exact (1,0,0,0)");
 
-    // Bounds rejection >= 57
-    s.check(!selector_wire_args_ok(RDNA4N_SEL_COUNT_2_0, 0u, 0u, 0u, 0u, false, false) &&
+    // 57..58: Admin-only GPU timeline trace ring selectors (ABI 2.1)
+    s.check(selector_wire_args_ok(RDNA4N_SEL_TRACE_CTRL, 0u, 0u,
+                                  sizeof(rdna4n_trace_ctrl_in), sizeof(rdna4n_trace_ctrl_out), true, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_TRACE_CTRL, 0u, 0u, 4u, sizeof(rdna4n_trace_ctrl_out), true, true),
+            "sel 57 TRACE_CTRL exact (0,0,8,40)");
+    s.check(selector_wire_args_ok(RDNA4N_SEL_TRACE_READ, 0u, 0u,
+                                  0u, sizeof(rdna4n_trace_read_out), false, true) &&
+            !selector_wire_args_ok(RDNA4N_SEL_TRACE_READ, 0u, 0u, 0u, 64u, false, true),
+            "sel 58 TRACE_READ exact (0,0,0,4096)");
+
+    // Bounds rejection >= 59 (RDNA4N_SEL_COUNT_2_1)
+    s.check(!selector_wire_args_ok(RDNA4N_SEL_COUNT_2_1, 0u, 0u, 0u, 0u, false, false) &&
             !selector_wire_args_ok(0xFFFFFFFFu, 0u, 0u, 0u, 0u, false, false),
-            "selectors >= 57 rejected");
+            "selectors >= 59 rejected");
 }
 
 void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
@@ -367,7 +409,7 @@ void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
             "kernel client and native engine sources readable");
     s.check(nc.find("selector_wire_args_ok(") != std::string::npos,
             "GarnetNativeClient.cpp enforces declarative selector_wire_args_ok table");
-    s.check(nc.find("n1c_ctx(fRef, &in, &out)") != std::string::npos &&
+    s.check(nc.find("n1c_ctx(ref, &in, &out)") != std::string::npos &&
             vm.find("IOReturn n1c_ctx(const N1cRef &ref, const rdna4n_ctx *in, rdna4n_ctx *out)") != std::string::npos,
             "RDNA4N_SEL_CTX returns rdna4n_ctx via structureOutput");
     s.check(vm.find("IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo)") != std::string::npos &&
@@ -378,8 +420,21 @@ void test_kernel_abi_source_pins(Suite &s, const std::string &root) {
             "RDNA4N_SEL_WAITSEQ preserves raw VCN busy boolean in out[0]");
     s.check(vram.find("RDNA4N_PLACED_CPU_MAPPABLE") != std::string::npos &&
             vram.find("RDNA4N_PLACED_HI_POOL") != std::string::npos &&
-            vram.find("if (options) *options |= kIOMapWriteCombineCache;") != std::string::npos,
-            "BO_CREATE placement_flags and VRAM-only WC mapping enforced");
+            vram.find("kIOMapCacheMask") != std::string::npos &&
+            vram.find("kIOMapInhibitCache") != std::string::npos &&
+            vram.find("kIOMapWriteCombineCache") != std::string::npos,
+            "BO_CREATE placement_flags and VRAM-only cache-mode mapping enforced");
+    s.check(vm.find("if (!s->ws && gMesUmq.isReady()) infoFlags |= RDNA4N_CAP_MES_UMQ;") != std::string::npos &&
+            vm.find("garnetboot::on_unless_zero(umqPresent, umqArg)") != std::string::npos &&
+            vm.find("flush_mes_vmids()") != std::string::npos &&
+            vm.find("garnet_umq_pin_array_overlaps_range(") != std::string::npos &&
+            vm.find("gMesUmq.activeCount()") != std::string::npos &&
+            vm.find("gMesUmq.hasQueue(tok, out->queue_id)") != std::string::npos &&
+            vm.find("gMesUmq.sessionHasLeakedQueue(tok)") != std::string::npos,
+            "MES UMQ WS cap denial, default-ON boot switch, MES VMID TLB flush, RunPM activity, pin race guard, and multi-queue pins wired");
+    s.check(gfx.find("gMesUmq.anyQueueBusy()") != std::string::npos &&
+            gfx.find("gMesUmq.activeCount() > 0u") == std::string::npos,
+            "n1c_rings_busy inspects zero-MMIO sysmem UMQ activity instead of unconditional activeCount");
 }
 
 }  // namespace
@@ -388,7 +443,7 @@ int main(int argc, char **argv) {
     const std::string root = (argc > 1 && argv[1] && argv[1][0] != '\0') ? argv[1] : "../../..";
     Suite s;
     test_open_and_selector_policy(s);
-    test_selector_wire_contract_0_to_54(s);
+    test_selector_wire_contract_0_to_58(s);
     test_kernel_abi_source_pins(s, root);
     std::printf("native_ws_open_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;

@@ -21,6 +21,7 @@ VT_DIR := ../garnet-vt
 VT_SRCS := $(wildcard $(VT_DIR)/*.c)
 
 HEADERS := \
+	garnet_va_gva_parameters.h ../garnet-vt/garnet_vt_rbsp_writer.h \
 	garnet_va_gva_abi.h \
 	garnet_va_gva_bridge.h \
 	../garnet-media-ext/garnet_gva_guard_pure.h \
@@ -35,7 +36,7 @@ BASE_FLAGS := -target $(TARGET) $(CPPFLAGS) -I. -I../garnet-media-ext -I../garne
 	-std=c11 -O2 $(OPT_CFLAGS) -Wall -Wextra -Werror -fvisibility=hidden
 
 ifneq ($(strip $(VK_INCLUDE)),)
-BUILD_SRCS := garnet_va_gva_bridge.c garnet_va_gva_vt.c $(VT_SRCS)
+BUILD_SRCS := garnet_va_gva_bridge.c garnet_va_gva_vt.c garnet_va_gva_parameters.c $(VT_SRCS)
 EXTRA_FLAGS := -DGARNET_VA_GVA_WITH_VT=1 -I$(VT_DIR) -I"$(VK_INCLUDE)"
 EXTRA_FRAMEWORKS := -framework CoreMedia -framework CoreVideo -framework IOSurface -framework VideoToolbox
 else

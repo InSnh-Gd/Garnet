@@ -132,7 +132,7 @@ static inline bool garnet_gva_abi_ready(const struct garnet_gva_probe_state *st,
 /* Decide what Garnet.kext pre_register() may publish on GarnetAccelerator.
  * Never advertise IOGVA* keys unless VCN5 is active, the user opted in via garnet-gva=1,
  * and the companion GarnetVADriver.bundle passed ABI verification.
- * IOGVAXDecode (VP9 via AppleGVAVPXDecoder) remains OFF by default so VP9 stays clean-room
+ * IOGVAXDecode (VP9 via AppleGVAVPXDecoder) remains OFF by default so VP9 stays
  * on MediaExtension + in-process WebKit.GPU unless explicitly requested. */
 static inline struct garnet_gva_registry_plan garnet_gva_registry_policy(
     bool vcnReady, bool gvaBootArgOn, bool bundleAbiVerified,

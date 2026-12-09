@@ -29,7 +29,10 @@ TESTS += $(BUILD)/garnet_irq_wait_test
 TESTS += $(BUILD)/dcn41_vbl_irq_test
 TESTS += $(BUILD)/dcn41_dpms_test
 TESTS += $(BUILD)/dcn_hdmi_auto_test
+TESTS += $(BUILD)/dcn_secondary_plane_test
+TESTS += $(BUILD)/binding_rom_test
 TESTS += $(BUILD)/dcn_odm_mst_test
+TESTS += $(BUILD)/dcn_multi_display_sim_test
 TESTS += $(BUILD)/dcn_hdmi_modeset_test
 TESTS += $(BUILD)/garnet_s3_pm_test
 TESTS += $(BUILD)/garnet_baco_test
@@ -56,6 +59,7 @@ TESTS += $(BUILD)/dcn41_fams2_runtime_test
 TESTS += $(BUILD)/vbios_rom_test
 TESTS += $(BUILD)/atom_exec_test
 TESTS += $(BUILD)/garnet_timestamp_test
+TESTS += $(BUILD)/garnet_trace_ring_test
 TESTS += $(BUILD)/dcn_audio_test
 TESTS += $(BUILD)/dcn_vrr_test
 TESTS += $(BUILD)/fw_vfs_loader_test
@@ -64,9 +68,14 @@ TESTS += $(BUILD)/dcn41_gamma_test
 TESTS += $(BUILD)/sdma_user_ring_test
 TESTS += $(BUILD)/iosurface_shadow_test
 TESTS += $(BUILD)/kernel_tiers_test
+TESTS += $(BUILD)/native_disp_test
 TESTS += $(BUILD)/utcl2_fault_test
 TESTS += $(BUILD)/vrr_pacing_test
 TESTS += $(BUILD)/garnet_instance_table_test
+TESTS += $(BUILD)/native_agdc_test
+TESTS += $(BUILD)/mes_kern_gfx_test
+TESTS += $(BUILD)/smu14_od_layout_test
+TESTS += $(BUILD)/garnet_fan_control_test
 HOST_ARCH := $(shell uname -m)
 DML21_DIR := $(SRC)/dcn/dml21
 include $(DML21_DIR)/sources.mk
@@ -82,7 +91,7 @@ DML21_SF_OBJS := $(patsubst $(DML21_DIR)/src/%.c,$(BUILD)/dml21-sf/%.o,$(DML21_C
 SOFTFLOAT_HOST_OBJS := $(patsubst $(SOFTFLOAT_DIR)/%.c,$(BUILD)/softfloat/%.o,$(SOFTFLOAT_C_SRCS))
 endif
 PRT_SPARSE_TEST := $(BUILD)/native_prt_sparse_test
-EXTENDED_NOARG_TESTS := $(BUILD)/test_gfx12_descriptors $(BUILD)/scanout_copy_test \
+EXTENDED_NOARG_TESTS := $(BUILD)/test_gfx12_descriptors \
   $(BUILD)/sdma_gcr_test $(BUILD)/sdma_dcc_test $(BUILD)/native_buffer_test \
   $(BUILD)/gfx_ramtop_test
 EXTENDED_ROOT_TESTS := $(BUILD)/native_s1c_test $(BUILD)/native_hostimport_test \
@@ -127,7 +136,7 @@ $(BUILD)/ipdiscovery_test: ipdiscovery_test.cpp $(SRC)/ipdiscovery.cpp $(SRC)/ip
 $(BUILD)/vcn_dpg_test: vcn_dpg_test.cpp $(SRC)/amd/vcn_v5_0_0.cpp $(SRC)/amd/vcn_v5_0_0.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
-$(BUILD)/vcn_ring_test: vcn_ring_test.cpp $(SRC)/amd/garnet_vcn_ring.cpp $(SRC)/amd/garnet_vcn_ring.h $(SRC)/amd/garnet_vcn_control_pure.h $(SRC)/amd/native_open_policy_pure.h $(SRC)/GarnetNativeABI.h $(SRC)/amd/amdgpu_field_defs.h $(SRC)/amd/garnet_native_boot_pure.h $(SRC)/amd/vcn_v5_0_0.h | $(BUILD)
+$(BUILD)/vcn_ring_test: vcn_ring_test.cpp $(SRC)/amd/garnet_vcn_ring.cpp $(SRC)/amd/garnet_vcn_ring.h $(SRC)/amd/garnet_vcn_control_pure.h $(SRC)/amd/garnet_vcn_pstate_guard_pure.h $(SRC)/amd/garnet_power_policy_pure.h $(SRC)/amd/native_open_policy_pure.h $(SRC)/GarnetNativeABI.h $(SRC)/amd/amdgpu_field_defs.h $(SRC)/amd/garnet_native_boot_pure.h $(SRC)/amd/vcn_v5_0_0.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
 $(BUILD)/jpeg5_ring_test: jpeg5_ring_test.cpp $(SRC)/vcn/garnet_jpeg_v5.cpp $(SRC)/vcn/garnet_jpeg_v5.h $(SRC)/vcn/garnet_jpeg_v5_pure.h $(SRC)/amd/garnet_vcn_ring.h ../../garnet-vt/garnet_vt_jpeg_pure.h | $(BUILD)
@@ -217,10 +226,10 @@ $(BUILD)/edid_modes_test: edid_modes_test.cpp $(SRC)/dcn/edid_modes_pure.h | $(B
 $(BUILD)/dp_edid_aux_test: dp_edid_aux_test.cpp $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) dp_edid_aux_test.cpp -o $@
 
-$(BUILD)/dcn41_modeset_test: dcn41_modeset_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+$(BUILD)/dcn41_modeset_test: dcn41_modeset_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_modeset_resize_pure.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_hazard_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn41_modeset_test.cpp -o $@
 
-$(BUILD)/dcn_dsc_hdr_test: dcn_dsc_hdr_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+$(BUILD)/dcn_dsc_hdr_test: dcn_dsc_hdr_test.cpp $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dcn41_modeset_resize_pure.h $(SRC)/dcn/dcn41_modeset_wait_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_hazard_pure.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_dsc_hdr_test.cpp -o $@
 
 $(BUILD)/dcn41_cursor_test: dcn41_cursor_test.cpp $(SRC)/dcn/dcn41_cursor_pure.h ../../dcn41/dcn41_allow.h ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_regs.h | $(BUILD)
@@ -262,21 +271,21 @@ $(BUILD)/garnet_gfxoff_guard_test: garnet_gfxoff_guard_test.cpp $(SRC)/amd/garne
 $(BUILD)/garnet_boot_watchdog_test: garnet_boot_watchdog_test.cpp $(SRC)/amd/garnet_boot_watchdog_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_boot_watchdog_test.cpp -o $@
 
-$(BUILD)/garnet_kcq_reset_test: garnet_kcq_reset_test.cpp $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/garnet_hang_recovery_pure.h | $(BUILD)
+$(BUILD)/garnet_kcq_reset_test: garnet_kcq_reset_test.cpp $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/garnet_hang_recovery_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DkIOReturnInternalError=kIOReturnError -DkIOReturnNotAttached=kIOReturnNotReady -ffunction-sections -fdata-sections $< $(SRC)/amd/cp_v12_0.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
 
 $(BUILD)/garnet_pcie_atomic_test: garnet_pcie_atomic_test.cpp $(SRC)/amd/garnet_pcie_atomic_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_pcie_atomic_test.cpp -o $@
 
-$(BUILD)/sdma_doorbell_test: sdma_doorbell_test.cpp $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp $(SRC)/amd/nbif_v6_3_1.h $(SRC)/amd/amdgpu_sdma.h $(SRC)/amd/amdgpu_regs.h $(SRC)/amd/garnet_gfxoff_pure.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffunction-sections -fdata-sections $< $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
+$(BUILD)/sdma_doorbell_test: sdma_doorbell_test.cpp $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/ih_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp $(SRC)/amd/nbif_v6_3_1.h $(SRC)/amd/amdgpu_sdma.h $(SRC)/amd/amdgpu_ih.h $(SRC)/amd/amdgpu_regs.h $(SRC)/amd/garnet_gfxoff_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -ffunction-sections -fdata-sections $< $(SRC)/amd/sdma_v7_0.cpp $(SRC)/amd/ih_v7_0.cpp $(SRC)/amd/nbif_v6_3_1.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
 
 $(BUILD)/dcn41_dmub_boot_test: dcn41_dmub_boot_test.cpp $(SRC)/dcn/dcn41_dmub_boot_pure.h $(SRC)/amd/amdgpu_ucode_extract.cpp $(SRC)/amd/amdgpu_ucode_extract.h $(SRC)/amd/amdgpu_ucode_psp.h ../../dcn41/dcn41_dmub.h ../../dcn41/dcn41_dmub.c ../../dcn41/dcn41_core.c ../../dcn41/dcn41_allow_ranges.h ../../dcn41/dcn41_regs.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) dcn41_dmub_boot_test.cpp $(SRC)/amd/amdgpu_ucode_extract.cpp -x c++ ../../dcn41/dcn41_dmub.c ../../dcn41/dcn41_core.c -o $@
-$(BUILD)/primary_fb_test: primary_fb_test.cpp $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h $(SRC)/dcn/display_state_pure.h $(SRC)/amd/rebar_pure.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) primary_fb_test.cpp -o $@
+$(BUILD)/primary_fb_test: primary_fb_test.cpp $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/dcn_audio_pure.h $(SRC)/dcn/edid_modes_pure.h $(SRC)/dcn/display_state_pure.h $(SRC)/amd/rebar_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) primary_fb_test.cpp -o $@
 
-$(BUILD)/primary_vbl_test: primary_vbl_test.cpp garnet_version_check.h $(PRIMARY_FB_SRCS) $(DRIVER_SRCS) $(SRC)/dcn/dcn41_fams2_runtime_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h | $(BUILD)
+$(BUILD)/primary_vbl_test: primary_vbl_test.cpp garnet_version_check.h $(PRIMARY_FB_SRCS) $(DRIVER_SRCS) $(SRC)/GarnetNativeABI.h $(SRC)/amd/native_disp_pure.h $(SRC)/dcn/scanout_pure.h $(SRC)/dcn/dcn41_fams2_runtime_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/primary_fb_pure.h $(SRC)/dcn/edid_modes_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -pthread primary_vbl_test.cpp -o $@
 
 DCN_IRQ_INC := $(BUILD)/dcn_irq_actual.inc
@@ -292,10 +301,11 @@ $(DCN_TXN_INC): $(SRC)/dcn/dcn_scanout_mt.cpp Makefile | $(BUILD)
 	a=mt.index("static bool scan_poll_locked("); b=mt.index("\n// The interrupt path", a); assert "dcn41_irq_ack" not in mt[a:b], "scan_poll_locked must stay read-only (called by unleased scanStatus)"; \
 	a=mt.index("uint32_t scanBoGone("); b=mt.index("\nbool modeTrialBusy()", a); p1=mt[a:b]; \
 	a=mt.index("static void scan_watchdog_loop("); b=mt.index("uint32_t scanGeneration(", a); p1a=mt[a:b]; \
+	a=mt.index("void scanEscapeModeChange("); b=mt.index("\nvoid scanLogState()", a); p1b=mt[a:b]; \
 	a=mt.index("static void scan_shutdown_under_txn()"); b=mt.index("\n}  // namespace rdna4dcn", a); p2=mt[a:b]; \
-	Path(sys.argv[2]).write_text("\n\n".join((p1,p1a,p2)))' "$(SRC)/dcn/dcn_scanout_mt.cpp" "$@"
+	Path(sys.argv[2]).write_text("\n\n".join((p1,p1a,p1b,p2)))' "$(SRC)/dcn/dcn_scanout_mt.cpp" "$@"
 
-$(BUILD)/dcn_txn_boundary_test: dcn_txn_boundary_test.cpp $(DCN_TXN_INC) | $(BUILD)
+$(BUILD)/dcn_txn_boundary_test: dcn_txn_boundary_test.cpp $(DCN_TXN_INC) $(SRC)/dcn/garnet_display_lease.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) dcn_txn_boundary_test.cpp -o $@
 
 $(TLB83_TEST): gfx_tlb83_test.cpp $(TLB83_PINNED_SOURCES) | $(BUILD)
@@ -335,8 +345,8 @@ init-gart: $(BUILD)/init_gart_test
 $(BUILD)/mes_resources_actual.inc: test-mes-production.py $(SRC)/amd/mes_v12_1.cpp | $(BUILD)
 	python3 $< "$@" "$(SRC)/amd/mes_v12_1.cpp"
 
-$(BUILD)/mes_resources_test: mes_resources_test.cpp $(BUILD)/mes_resources_actual.inc $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h | $(BUILD)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) -DkIOReturnInternalError=kIOReturnError -DkIOReturnNotAttached=kIOReturnNotReady -ffunction-sections -fdata-sections $< $(SRC)/amd/cp_v12_0.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
+$(BUILD)/mes_resources_test: mes_resources_test.cpp $(BUILD)/mes_resources_actual.inc $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_doorbell.cpp $(SRC)/amd/amdgpu_doorbell.h $(SRC)/amd/amdgpu_cp.h $(SRC)/amd/amdgpu_mes.h $(SRC)/amd/amdgpu_smu.h $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/rdna4_vmid_pool.h $(SRC)/amd/garnet_native_boot_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -I$(BUILD) -DkIOReturnInternalError=kIOReturnError -DkIOReturnNotAttached=kIOReturnNotReady -ffunction-sections -fdata-sections $< $(SRC)/amd/cp_v12_0.cpp $(SRC)/amd/amdgpu_doorbell.cpp -Xlinker $(if $(filter Darwin,$(shell uname -s)),-dead_strip,--gc-sections) -o $@
 
 mes-resources: $(BUILD)/mes_resources_test
 	$<
@@ -382,9 +392,6 @@ prt-sparse: $(PRT_SPARSE_TEST)
 $(BUILD)/test_gfx12_descriptors: test_gfx12_descriptors.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/scanout_copy_test: scanout_copy_test.cpp | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) $< -o $@
-
 $(BUILD)/sdma_gcr_test: sdma_gcr_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
@@ -393,9 +400,6 @@ $(BUILD)/sdma_dcc_test: sdma_dcc_test.cpp | $(BUILD)
 
 $(BUILD)/native_buffer_test: native_buffer_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
-
-$(BUILD)/gfx_flipmode_test: gfx_flipmode_test.cpp | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) $< -o $@
 
 $(BUILD)/gfx_ramtop_test: gfx_ramtop_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) $< -o $@
@@ -430,7 +434,7 @@ $(BUILD)/pat_diag_test: pat_diag_test.cpp $(SRC)/amd/pat_diag_pure.h | $(BUILD)
 $(BUILD)/thm_telemetry_test: thm_telemetry_test.cpp $(SRC)/amd/thm_telemetry_pure.h $(SRC)/amd/amdgpu_ip.h $(SRC)/GarnetMetalOps.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/garnet_telemetry_test: garnet_telemetry_test.cpp $(SRC)/amd/garnet_telemetry_pure.h $(SRC)/amd/thm_telemetry_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/GarnetMetalOps.h | $(BUILD)
+$(BUILD)/garnet_telemetry_test: garnet_telemetry_test.cpp $(SRC)/amd/garnet_telemetry_pure.h $(SRC)/amd/thm_telemetry_pure.h $(SRC)/amd/garnet_multisession_pure.h $(SRC)/amd/amdgpu_vram.h $(SRC)/GarnetMetalOps.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
 
 $(BUILD)/garnet_boot_seq_test: garnet_boot_seq_test.cpp $(SRC)/amd/garnet_boot_seq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/garnet_boot_watchdog_pure.h $(SRC)/amd/native_disp_pure.h | $(BUILD)
@@ -442,14 +446,11 @@ $(BUILD)/native_s1c_test: native_s1c_test.cpp $(SRC)/amd/garnet_submit_pure.h $(
 $(BUILD)/native_hostimport_test: native_hostimport_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/native_agdc_test: native_agdc_test.cpp | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) $< -o $@
+$(BUILD)/native_agdc_test: native_agdc_test.cpp $(SRC)/amd/native_agdc_pure.h $(SRC)/amd/native_agdc_flow.h $(SRC)/dcn/agdc_types.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/native_ws_open_test: native_ws_open_test.cpp $(SRC)/GarnetNativeClient.hpp $(SRC)/GarnetNativeABI.h $(SRC)/amd/native_open_policy_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
-
-$(BUILD)/fbname_scan_test: fbname_scan_test.cpp | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) $< -o $@
 
 $(BUILD)/bootargs_alias_test: bootargs_alias_test.cpp | $(BUILD)
 	$(CXX) -DKERNEL -Ibootargs_stub -include $(SRC)/GarnetBootArgs.h $(CXXFLAGS) $< -o $@
@@ -460,12 +461,6 @@ $(BUILD)/native_dmubcmd_test: native_dmubcmd_test.cpp ../../dcn41/dcn41_allow.c 
 $(BUILD)/native_dispread_test: native_dispread_test.cpp ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_dmub.c ../../dcn41/dcn41_core.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) $< -x c++ ../../dcn41/dcn41_allow.c ../../dcn41/dcn41_dmub.c ../../dcn41/dcn41_core.c -o $@
 
-$(BUILD)/native_scanx_test: native_scanx_test.cpp | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) $< -o $@
-
-$(BUILD)/native_disp2_test: native_disp2_test.cpp ../../dcn41/dcn41_allow.c | $(BUILD)
-	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) $< -x c++ ../../dcn41/dcn41_allow.c -o $@
-
 $(BUILD)/garnet_s3_kernel_test: garnet_s3_kernel_test.cpp $(SRC)/amd/garnet_s3_driver_pure.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
 
@@ -475,11 +470,20 @@ $(BUILD)/s3_baco_test: s3_baco_test.cpp $(SRC)/amd/garnet_s3_driver_pure.h $(SRC
 $(BUILD)/cold_post_test: cold_post_test.cpp $(SRC)/amd/cold_post.cpp $(SRC)/amd/cold_post.h $(SRC)/amd/cold_post_pure.h $(SRC)/amd/atom_exec.cpp $(SRC)/amd/atom_exec.h $(SRC)/amd/vbios_rom.cpp $(SRC)/amd/vbios_rom.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) -o $@
 
-$(BUILD)/dcn_hdmi_auto_test: dcn_hdmi_auto_test.cpp $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+$(BUILD)/dcn_hdmi_auto_test: dcn_hdmi_auto_test.cpp $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_atom_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_hdmi_auto_test.cpp -o $@
+
+$(BUILD)/dcn_secondary_plane_test: dcn_secondary_plane_test.cpp $(SRC)/dcn/dcn_secondary_plane_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_hazard_pure.h $(SRC)/dcn/dcn41_modeset.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_secondary_plane_test.cpp -o $@
+
+$(BUILD)/binding_rom_test: $(SRC)/dcn/tests/binding_rom_test.cpp $(SRC)/dcn/dcn41_atom_pure.h $(SRC)/dcn/dp_binding.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn $(CXXFLAGS) $(SRC)/dcn/tests/binding_rom_test.cpp -o $@
 
 $(BUILD)/dcn_odm_mst_test: dcn_odm_mst_test.cpp $(SRC)/dcn/dcn_odm_mst_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_mall_pure.h $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_asic.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_odm_mst_test.cpp $(SRC)/amd/amdgpu_asic.cpp -o $@
+
+$(BUILD)/dcn_multi_display_sim_test: dcn_multi_display_sim_test.cpp dml21-oracle/fixture.h $(SRC)/dcn/dcn41_dml21_bridge.cpp $(SRC)/dcn/dcn41_dml21_bridge.h $(SRC)/dcn/dcn_odm_mst_pure.h $(SRC)/dcn/dcn41_det_pure.h $(SRC)/dcn/dcn41_mall_pure.h $(SRC)/dcn/dcn_secondary_plane_pure.h $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/amd/amdgpu_asic.cpp $(SRC)/amd/amdgpu_asic.h ../../dcn41/dcn41_allow_ranges.h $(BUILD)/dml21-adapter.o $(DML21_OBJS) | $(BUILD)
+	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@
 
 $(BUILD)/dcn_hdmi_modeset_test: dcn_hdmi_modeset_test.cpp $(SRC)/dcn/dcn_hdmi_modeset_pure.h $(SRC)/dcn/dcn41_hdmi_auto_pure.h $(SRC)/dcn/dcn41_dpms_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) dcn_hdmi_modeset_test.cpp -o $@
@@ -492,6 +496,9 @@ $(BUILD)/garnet_baco_test: garnet_baco_test.cpp $(SRC)/amd/garnet_baco_pure.h | 
 
 $(BUILD)/garnet_timestamp_test: garnet_timestamp_test.cpp $(SRC)/amd/garnet_timestamp_pure.h $(SRC)/amd/amdgpu_ip.h $(SRC)/GarnetNativeABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/garnet_trace_ring_test: garnet_trace_ring_test.cpp $(SRC)/amd/garnet_trace_ring_pure.h $(SRC)/GarnetNativeABI.h $(SRC)/GarnetNativeClient.hpp | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread $< -o $@
 
 $(BUILD)/dcn_audio_test: dcn_audio_test.cpp $(SRC)/dcn/dcn_audio_pure.h $(SRC)/dcn/dcn41_modeset.h $(SRC)/dcn/dp_edid_aux.h $(SRC)/dcn/edid_modes_pure.h ../../dcn41/dcn41_allow_ranges.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I../../dcn41 $(CXXFLAGS) -Wframe-larger-than=2048 dcn_audio_test.cpp -o $@
@@ -511,8 +518,11 @@ $(BUILD)/sdma_user_ring_test: sdma_user_ring_test.cpp $(SRC)/amd/sdma_user_ring.
 $(BUILD)/iosurface_shadow_test: iosurface_shadow_test.cpp $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/iosurface_shadow.hpp $(SRC)/amd/iosurface_shadow_pure.h $(SRC)/amd/native_hostimport_pure.h $(SRC)/amd/rebar_pure.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
 	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread iosurface_shadow_test.cpp $(SRC)/amd/iosurface_shadow.cpp -o $@
 
-$(BUILD)/kernel_tiers_test: kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/timeline_syncobj.hpp $(SRC)/amd/timeline_syncobj_pure.h $(SRC)/amd/session_seqno_page_pure.h $(SRC)/amd/vram_pressure_pure.h $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/iosurface_shadow.hpp $(SRC)/amd/iosurface_shadow_pure.h $(SRC)/amd/mes_umq.cpp $(SRC)/amd/mes_umq.hpp $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_vcn_queue_pure.h $(SRC)/amd/cp_pm4_gfx12.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
+$(BUILD)/kernel_tiers_test: kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/timeline_syncobj.hpp $(SRC)/amd/timeline_syncobj_pure.h $(SRC)/amd/session_seqno_page_pure.h $(SRC)/amd/vram_pressure_pure.h $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/iosurface_shadow.hpp $(SRC)/amd/iosurface_shadow_pure.h $(SRC)/amd/mes_umq.cpp $(SRC)/amd/mes_umq.hpp $(SRC)/amd/mes_umq_pure.h $(SRC)/amd/garnet_boot_default_pure.h $(SRC)/amd/garnet_vcn_queue_pure.h $(SRC)/amd/cp_pm4_gfx12.h $(SRC)/GarnetNativeABI.h $(wildcard dalshim/*/*.h) | $(BUILD)
 	$(CXX) -Idalshim $(CPPFLAGS) $(CXXFLAGS) -pthread kernel_tiers_test.cpp $(SRC)/amd/timeline_syncobj.cpp $(SRC)/amd/iosurface_shadow.cpp $(SRC)/amd/mes_umq.cpp -o $@
+
+$(BUILD)/native_disp_test: native_disp_test.cpp $(SRC)/amd/native_disp_pure.h $(SRC)/amd/native_disp_flow.h $(SRC)/GarnetMetalOps.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/utcl2_fault_test: utcl2_fault_test.cpp $(SRC)/amd/utcl2_fault_pure.h $(SRC)/amd/rdna4_vmid_pool.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) utcl2_fault_test.cpp -o $@
@@ -522,6 +532,15 @@ $(BUILD)/vrr_pacing_test: vrr_pacing_test.cpp $(SRC)/dcn/vrr_pacing_pure.h | $(B
 
 $(BUILD)/garnet_instance_table_test: garnet_instance_table_test.cpp $(SRC)/amd/garnet_instance_table.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) garnet_instance_table_test.cpp -o $@
+
+$(BUILD)/mes_kern_gfx_test: mes_kern_gfx_test.cpp $(SRC)/amd/mes_kern_gfx_pure.h $(SRC)/amd/garnet_gfxoff_pure.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) mes_kern_gfx_test.cpp -o $@
+
+$(BUILD)/smu14_od_layout_test: smu14_od_layout_test.cpp $(SRC)/amd/smu14_od_pure.h $(SRC)/GarnetSmcOps.h $(SRC)/GarnetMetalOps.h $(SRC)/GarnetUserClientABI.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) smu14_od_layout_test.cpp -o $@
+
+$(BUILD)/garnet_fan_control_test: garnet_fan_control_test.cpp $(SRC)/amd/garnet_fan_control_pure.h $(SRC)/amd/smu14_od_pure.h $(SRC)/GarnetSmcOps.h $(SRC)/GarnetMetalOps.h $(SRC)/GarnetUserClientABI.h | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -pthread garnet_fan_control_test.cpp -o $@
 
 $(LIVERASTER_TEST): dcn_liveraster_test.cpp ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c | $(BUILD)
 	$(CXX) $(CPPFLAGS) -I$(SRC)/dcn -I../../dcn41 $(CXXFLAGS) -x c++ $< ../../dcn41/dcn41_core.c ../../dcn41/dcn41_otg.c -o $@

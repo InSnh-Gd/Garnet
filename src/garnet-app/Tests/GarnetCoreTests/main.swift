@@ -98,6 +98,25 @@ struct GarnetCoreTestsRunner {
         try plist.write(to: dir.appendingPathComponent("Contents/Info.plist"), atomically: true, encoding: .utf8)
     }
 
+    private static func writeDummyLiluKext(at dir: URL, shortVersion: String? = "1.7.2") throws {
+        let fm = FileManager.default
+        let macosDir = dir.appendingPathComponent("Contents/MacOS")
+        try fm.createDirectory(at: macosDir, withIntermediateDirectories: true)
+        try Data("lilu-fixture".utf8).write(to: macosDir.appendingPathComponent("Lilu"))
+        let plistURL = dir.appendingPathComponent("Contents/Info.plist")
+        if let ver = shortVersion {
+            let plist: [String: Any] = [
+                "CFBundleIdentifier": "as.vit9696.Lilu",
+                "CFBundleExecutable": "Lilu",
+                "CFBundleShortVersionString": ver,
+                "CFBundleVersion": ver
+            ]
+            try writePlist(plist, to: plistURL)
+        } else if fm.fileExists(atPath: plistURL.path) {
+            try fm.removeItem(at: plistURL)
+        }
+    }
+
     // MARK: - Little-Endian Binary Builders for Synthetic Mach-O / KC Tests
 
     private static func appendLE32(_ d: inout Data, _ v: UInt32) {
@@ -716,6 +735,10 @@ struct GarnetCoreTestsRunner {
         var pciTreeIoreg = "+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n"
         var agdcIoreg = "+-o GarnetAGDC  <class AppleGraphicsDeviceControl, id 0x100000102>\n"
         var accelIoreg = "+-o GarnetAccelerator  <class GarnetAccelerator>\n  \"Garnet,DisplayActive\" = 1\n"
+        var nativeClientIoreg = ""
+        var driverUserClientIoreg = ""
+        var psStdout: String?
+        var psByPid: [String: String] = [:]
         var bootArgsSysctl = "amfi=0x80\n"
         var bundleCheckExit: Int32 = 0
         var kmutilLoadExit: Int32 = 0
@@ -724,13 +747,27 @@ struct GarnetCoreTestsRunner {
         var garnetTestMetricsStdout = "clocks  gfx 3200 MHz  soc 1200 MHz  mem 1250 MHz  fclk 1800 MHz\n"
         var pciCompatIoreg = "\"GarnetPCIBarCompat,MatchMode\" = \"exact-uuid\"\n\"GarnetPCIBarCompat,IOPCIFamilyUUID\" = \"227771C6-ADC2-30C7-8408-263F723CF81C\""
         var amfiAnchorIoreg = ""
-        var kmutilLoaded = "org.garnet.driver\norg.garnet.accel\norg.garnet.pcibarcompat"
+        var kmutilLoaded = "org.garnet.driver\norg.garnet.hdau\norg.garnet.accel\norg.garnet.pcibarcompat\norg.garnet.smc"
         var foreignAuxKexts: [(bundleID: String, bundlePath: String)] = []
         var failKmutilCreate = false
         var failGarnetTest = false
         var nvramWatchdogValue: String?
+        var nvramRecoverActionValue: String?
+        var nvramRecoverEspStatusValue: String?
         var nvramDeleteNoop = false
+        var nvramWriteFail = false
+        var nvramWriteNoop = false
+        var hdauIoreg = "+-o GarnetHDAU  <class GarnetHDAU>\n  {\n    \"Garnet,HDAUState\" = \"ready\"\n  }\n"
+        var bootFbHoldIoreg = "+-o GarnetBootFramebufferHold  <class GarnetBootFramebufferHold>\n"
+        var dmesgStdout = "Garnet: early boot msgbuf for /Users/alice/test\n"
+        var logBootHistory24hStdout: String?
         var pluginkitStdout = ""
+        var pluginkitByIdStdout = ""
+        var lsregisterExitCode: Int32 = 0
+        var pluginkitAddExitCode: Int32 = 0
+        var pluginkitUseExitCode: Int32 = 0
+        var pluginkitStdoutAfterRegister: String?
+        var pluginkitStdoutAfterUse: String?
         var sqliteElectionStdout = ""
         var sqliteLegacyElectionStdout = ""
         var sqliteElectionByPath: [String: String] = [:]
@@ -753,18 +790,54 @@ struct GarnetCoreTestsRunner {
             if executable == "/usr/sbin/nvram" {
                 if arguments.first == "-d" {
                     if !nvramDeleteNoop {
-                        nvramWatchdogValue = nil
+                        let key = arguments.count > 1 ? arguments[1] : DiagnosticsManager.bootWatchdogNVRAMKey
+                        if key == DiagnosticsManager.bootWatchdogNVRAMKey {
+                            nvramWatchdogValue = nil
+                        } else if key == DiagnosticsManager.recoverActionNVRAMKey {
+                            nvramRecoverActionValue = nil
+                        } else if key == DiagnosticsManager.recoverEspStatusNVRAMKey {
+                            nvramRecoverEspStatusValue = nil
+                        }
                     }
                     return CommandResult(exitCode: 0, stdout: "", stderr: "")
                 }
-                if let value = nvramWatchdogValue {
-                    return CommandResult(
-                        exitCode: 0,
-                        stdout: "\(DiagnosticsManager.bootWatchdogNVRAMKey)\t\(value)\n",
-                        stderr: ""
-                    )
+                if let first = arguments.first, let eqIdx = first.firstIndex(of: "=") {
+                    if nvramWriteFail {
+                        return CommandResult(exitCode: 1, stdout: "", stderr: "nvram: write unsupported")
+                    }
+                    if !nvramWriteNoop {
+                        let key = String(first[..<eqIdx])
+                        let val = String(first[first.index(after: eqIdx)...])
+                        if key == DiagnosticsManager.bootWatchdogNVRAMKey {
+                            nvramWatchdogValue = val
+                        } else if key == DiagnosticsManager.recoverActionNVRAMKey {
+                            nvramRecoverActionValue = val
+                        } else if key == DiagnosticsManager.recoverEspStatusNVRAMKey {
+                            nvramRecoverEspStatusValue = val
+                        }
+                    }
+                    return CommandResult(exitCode: 0, stdout: "", stderr: "")
                 }
-                return CommandResult(exitCode: 1, stdout: "", stderr: "")
+                if let key = arguments.first {
+                    let value: String?
+                    if key == DiagnosticsManager.bootWatchdogNVRAMKey {
+                        value = nvramWatchdogValue
+                    } else if key == DiagnosticsManager.recoverActionNVRAMKey {
+                        value = nvramRecoverActionValue
+                    } else if key == DiagnosticsManager.recoverEspStatusNVRAMKey {
+                        value = nvramRecoverEspStatusValue
+                    } else {
+                        value = nil
+                    }
+                    if let value {
+                        return CommandResult(
+                            exitCode: 0,
+                            stdout: "\(key)\t\(value)\n",
+                            stderr: ""
+                        )
+                    }
+                }
+                return CommandResult(exitCode: 1, stdout: "", stderr: "nvram: Error getting variable")
             }
             if executable == "/usr/bin/uname" {
                 return CommandResult(exitCode: 0, stdout: arch, stderr: "")
@@ -808,8 +881,15 @@ struct GarnetCoreTestsRunner {
                 if arguments.contains("GarnetPCIBarCompat") { return CommandResult(exitCode: 0, stdout: pciCompatIoreg, stderr: "") }
                 if arguments.contains("GarnetAGDC") { return CommandResult(exitCode: 0, stdout: agdcIoreg, stderr: "") }
                 if arguments.contains("GarnetAccelerator") { return CommandResult(exitCode: 0, stdout: accelIoreg, stderr: "") }
+                if arguments.contains("IOAccelGarnetNativeClient") { return CommandResult(exitCode: 0, stdout: nativeClientIoreg, stderr: "") }
+                if arguments.contains("GarnetUserClient") { return CommandResult(exitCode: 0, stdout: driverUserClientIoreg, stderr: "") }
                 if arguments.contains("AMDGarnetPrimaryFramebuffer") { return CommandResult(exitCode: 0, stdout: "+-o AMDGarnetPrimaryFramebuffer\n", stderr: "") }
+                if arguments.contains("GarnetHDAU") { return CommandResult(exitCode: 0, stdout: hdauIoreg, stderr: "") }
+                if arguments.contains("GarnetBootFramebufferHold") { return CommandResult(exitCode: 0, stdout: bootFbHoldIoreg, stderr: "") }
                 if arguments.contains("AMFIAnchor") { return CommandResult(exitCode: 0, stdout: amfiAnchorIoreg, stderr: "") }
+            }
+            if executable == "/sbin/dmesg" {
+                return CommandResult(exitCode: 0, stdout: dmesgStdout, stderr: "")
             }
             if executable.hasSuffix("native-bundle-check") {
                 return CommandResult(exitCode: bundleCheckExit, stdout: bundleCheckExit == 0 ? "ok\n" : "", stderr: bundleCheckExit == 0 ? "" : "bundle check failed")
@@ -824,7 +904,28 @@ struct GarnetCoreTestsRunner {
                 return CommandResult(exitCode: 0, stdout: "Graphics/Displays:\n  AMD Radeon RX 9060 XT:\n    Metal Support: Metal 3\n    Hardware UUID: 11111111-2222-3333-4444-555555555555\n", stderr: "")
             }
             if executable == "/bin/ps" {
-                return CommandResult(exitCode: 0, stdout: "  PID  PPID   UID STAT      ETIME COMM\n  123     1    88 Ss     01:00 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n  456     1     0 S      01:00 /usr/sbin/unrelated\n", stderr: "")
+                if let pIdx = arguments.firstIndex(of: "-p"), pIdx + 1 < arguments.count {
+                    let pidKey = arguments[pIdx + 1]
+                    if let comm = psByPid[pidKey] {
+                        return CommandResult(exitCode: 0, stdout: comm + "\n", stderr: "")
+                    }
+                    return CommandResult(exitCode: 1, stdout: "", stderr: "")
+                }
+                if let psStdout {
+                    return CommandResult(exitCode: 0, stdout: psStdout, stderr: "")
+                }
+                if arguments.contains("pid=,comm=") {
+                    return CommandResult(
+                        exitCode: 0,
+                        stdout: "  123 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n  456 /usr/sbin/unrelated\n",
+                        stderr: ""
+                    )
+                }
+                return CommandResult(
+                    exitCode: 0,
+                    stdout: "  PID  PPID  %CPU %MEM      ETIME COMM\n  123     1   2.5  1.2      01:00 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n  456     1   0.0  0.1      01:00 /usr/sbin/unrelated\n",
+                    stderr: ""
+                )
             }
             if executable.hasSuffix("garnettest") {
                 if failGarnetTest { return CommandResult(exitCode: 1, stdout: "", stderr: "mock fail") }
@@ -880,10 +981,32 @@ struct GarnetCoreTestsRunner {
                 }
             }
             if executable == "/usr/bin/log" {
+                if arguments.contains("24h"), let hist = logBootHistory24hStdout {
+                    return CommandResult(exitCode: 0, stdout: hist, stderr: "")
+                }
                 return CommandResult(exitCode: 0, stdout: "2026-11-23 Garnet: init ok for /Users/\(NSUserName())\n", stderr: "")
             }
+            if executable == GarnetPaths.lsregisterPath {
+                if lsregisterExitCode == 0, let after = pluginkitStdoutAfterRegister {
+                    pluginkitStdout = after
+                }
+                return CommandResult(exitCode: lsregisterExitCode, stdout: "", stderr: "")
+            }
             if executable == "/usr/bin/pluginkit" {
-                return CommandResult(exitCode: 0, stdout: pluginkitStdout, stderr: "")
+                if arguments.first == "-a" {
+                    if pluginkitAddExitCode == 0, let after = pluginkitStdoutAfterRegister {
+                        pluginkitStdout = after
+                    }
+                    return CommandResult(exitCode: pluginkitAddExitCode, stdout: "", stderr: "")
+                }
+                if arguments.first == "-e" {
+                    if pluginkitUseExitCode == 0, let after = pluginkitStdoutAfterUse {
+                        pluginkitStdout = after
+                    }
+                    return CommandResult(exitCode: pluginkitUseExitCode, stdout: "", stderr: "")
+                }
+                let out = arguments.contains("-i") ? pluginkitByIdStdout : pluginkitStdout
+                return CommandResult(exitCode: 0, stdout: out, stderr: "")
             }
             if executable == "/usr/bin/sqlite3" {
                 guard arguments.count >= 3, arguments[0] == "-readonly" else {
@@ -1144,9 +1267,11 @@ struct GarnetCoreTestsRunner {
         """
         check("SystemEnv decodes hex OSData model", env.readPCIGPUs().first?.model == "AMD Radeon RX 9060 XT")
 
-        // Blocked: macOS 15.x, arm64, VM
+        // macOS 14.x blocked; macOS 15.x accepted alongside 26.x
+        mock.productVersion = "14.7.1"
+        check("Preflight blocks macOS 14", PreflightChecker.run(env: env, payloadURL: fix.payloadDir).overallStatus == .blocked)
         mock.productVersion = "15.7.1"
-        check("Preflight blocks macOS 15", PreflightChecker.run(env: env, payloadURL: fix.payloadDir).overallStatus == .blocked)
+        check("Preflight accepts macOS 15", PreflightChecker.run(env: env, payloadURL: fix.payloadDir).checks.first(where: { $0.name == "macOS Version" })?.passed == true)
         mock.productVersion = "26.8.0"
 
         mock.arch = "arm64"
@@ -1371,6 +1496,7 @@ struct GarnetCoreTestsRunner {
         let bootArgReadyCheck = amfiArrRep.checks.first(where: { $0.name == "Boot-Arg Readiness" })
         check("Preflight detects live AMFIAnchor (array shape) without amfi=0x80 and passes Boot-Arg Readiness",
               amfiArrRep.amfi.garnetAnchorLoaded && !amfiArrRep.amfi.amfiDisabledByBootArg
+              && amfiArrRep.amfiReady
               && (amfiArrCheck?.passed == true) && (bootArgReadyCheck?.passed == true))
 
         mock.optionsIoreg = "\"csr-active-config\" = <03080000>\n\"boot-args\" = \"garnet-metal=0\""
@@ -1393,13 +1519,27 @@ struct GarnetCoreTestsRunner {
           }
         """
         let amfiDictRep = PreflightChecker.run(env: env, payloadURL: anchorPayload)
-        check("Preflight detects live AMFIAnchor (dict shape)", amfiDictRep.amfi.garnetAnchorLoaded && amfiDictRep.amfi.installStatus == 1)
+        check("Preflight detects live AMFIAnchor (dict shape)", amfiDictRep.amfi.garnetAnchorLoaded && amfiDictRep.amfi.installStatus == 1 && amfiDictRep.amfiReady)
 
         mock.amfiAnchorIoreg = ""
         let amfiMissingRep = PreflightChecker.run(env: env, payloadURL: anchorPayload)
         let amfiMissingCheck = amfiMissingRep.checks.first(where: { $0.name == "AMFI / Trust Anchor" })
-        check("Preflight warns when neither AMFIAnchor nor amfi=0x80 is active",
-              !amfiMissingRep.amfi.garnetAnchorLoaded && (amfiMissingCheck?.passed == false) && (amfiMissingCheck?.level == "WARN"))
+        let amfiAdhocMissingRep = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
+        let amfiAdhocMissingCheck = amfiAdhocMissingRep.checks.first(where: { $0.name == "AMFI / Trust Anchor" })
+        check("Preflight warns when neither AMFIAnchor nor amfi=0x80 is active while keeping install allowed and amfiReady=false",
+              !amfiMissingRep.amfi.garnetAnchorLoaded
+              && !amfiMissingRep.amfiReady
+              && amfiMissingRep.overallStatus == .ready
+              && amfiMissingRep.canInstall
+              && (amfiMissingCheck?.passed == false)
+              && (amfiMissingCheck?.level == "WARN")
+              && (amfiMissingCheck?.detail.contains("AMFIPass.kext") ?? false)
+              && (amfiMissingCheck?.detail.contains("GarnetMetal.bundle") ?? false)
+              && !(amfiMissingCheck?.detail.contains("`") ?? true)
+              && (amfiAdhocMissingCheck?.passed == false)
+              && (amfiAdhocMissingCheck?.detail.contains("AMFIPass.kext") ?? false)
+              && (amfiAdhocMissingCheck?.detail.contains("GarnetMetal.bundle") ?? false)
+              && !(amfiAdhocMissingCheck?.detail.contains("`") ?? true))
 
         let badHashDir = tempRoot.appendingPathComponent("pv-tamper")
         try FileManager.default.copyItem(at: fix.payloadDir, to: badHashDir)
@@ -1525,11 +1665,87 @@ struct GarnetCoreTestsRunner {
               && n44MissingDetail.contains("No Navi 44 GPU (1002:7590) found")
               && !n44MissingDetail.contains("RX 9060 XT"))
 
-        // Navi 48 payload against RX 9070 XT (0x7550) -> ready + GPU WARN + requiresExperimentalNavi48Ack
+        // PCIGPUInfo verified vs experimental Navi 48 classification (fail-closed when revision-id is nil)
+        let rx9070xtInfo = PCIGPUInfo(
+            vendorID: 0x1002, deviceID: 0x7550, revisionID: 0xC0,
+            classCode: 0x030000, model: "AMD Radeon RX 9070 XT", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
+        )
+        let rx9070greInfo = PCIGPUInfo(
+            vendorID: 0x1002, deviceID: 0x7550, revisionID: 0xC2,
+            classCode: 0x030000, model: "AMD Radeon RX 9070 GRE", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
+        )
+        let rx9060xt8gInfo = PCIGPUInfo(
+            vendorID: 0x1002, deviceID: 0x7590, revisionID: 0xC0,
+            classCode: 0x030000, model: "AMD Radeon RX 9060 XT", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 8 * 1024 * 1024 * 1024
+        )
+        let rx9070Info = PCIGPUInfo(
+            vendorID: 0x1002, deviceID: 0x7550, revisionID: 0xC3,
+            classCode: 0x030000, model: "AMD Radeon RX 9070", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
+        )
+        let rx9070NoRevInfo = PCIGPUInfo(
+            vendorID: 0x1002, deviceID: 0x7550, revisionID: nil,
+            classCode: 0x030000, model: "AMD Radeon RX 9070 Series", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
+        )
+        let r9700Info = PCIGPUInfo(
+            vendorID: 0x1002, deviceID: 0x7551, revisionID: 0xC0,
+            classCode: 0x030000, model: "AMD Radeon AI PRO R9700", hasAssignedAddresses: true, maxAssignedBarSizeBytes: 0
+        )
+        check("PCIGPUInfo classifies 1002:7550 rev 0xC0/0xC2 as verified Navi 48, 1002:7590 as non-experimental Navi 44, and non-0xC0/0xC2/nil/R9700 as experimental",
+              rx9070xtInfo.isVerifiedNavi48 && !rx9070xtInfo.isExperimentalNavi48 && rx9070xtInfo.isSupportedNavi48
+              && rx9070xtInfo.verifiedNavi48DisplayName == "RX 9070 XT (1002:7550 rev 0xC0)"
+              && rx9070greInfo.isVerifiedNavi48 && !rx9070greInfo.isExperimentalNavi48 && rx9070greInfo.isSupportedNavi48
+              && rx9070greInfo.verifiedNavi48DisplayName == "RX 9070 GRE (1002:7550 rev 0xC2)"
+              && rx9060xt8gInfo.isNavi44 && !rx9060xt8gInfo.isExperimentalNavi48
+              && !rx9070Info.isVerifiedNavi48 && rx9070Info.isExperimentalNavi48 && rx9070Info.isSupportedNavi48
+              && !rx9070NoRevInfo.isVerifiedNavi48 && rx9070NoRevInfo.isExperimentalNavi48 && rx9070NoRevInfo.isSupportedNavi48
+              && !r9700Info.isVerifiedNavi48 && r9700Info.isExperimentalNavi48 && r9700Info.isSupportedNavi48)
+
+        // Navi 48 payload against verified RX 9070 XT (0x7550 rev 0xC0) -> ready + GPU PASS + no experimental ack
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"revision-id\" = <c0000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 XT\""
+        let n48VerifiedXT = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        let n48VerifiedXTGpuCheck = n48VerifiedXT.checks.first(where: { $0.name == "GPU Hardware" })
+        check("Preflight passes Navi 48 payload on verified 1002:7550 rev 0xC0 with PASS and no experimental ack",
+              n48VerifiedXT.overallStatus == .ready && n48VerifiedXT.canInstall && !n48VerifiedXT.requiresExperimentalNavi48Ack
+              && n48VerifiedXTGpuCheck?.passed == true && n48VerifiedXTGpuCheck?.level == "PASS"
+              && n48VerifiedXTGpuCheck?.detail.contains("RX 9070 XT (1002:7550 rev 0xC0)") == true)
+
+        // Navi 48 payload against verified RX 9070 GRE (0x7550 rev 0xC2, both 4-byte and 1-byte ioreg revision-id) -> ready + GPU PASS + no experimental ack
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"revision-id\" = <c2000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 GRE\""
+        let n48VerifiedGRE = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        let n48VerifiedGREGpuCheck = n48VerifiedGRE.checks.first(where: { $0.name == "GPU Hardware" })
+        check("Preflight passes Navi 48 payload on verified 1002:7550 rev 0xC2 (RX 9070 GRE) with PASS and no experimental ack",
+              n48VerifiedGRE.overallStatus == .ready && n48VerifiedGRE.canInstall && !n48VerifiedGRE.requiresExperimentalNavi48Ack
+              && n48VerifiedGREGpuCheck?.passed == true && n48VerifiedGREGpuCheck?.level == "PASS"
+              && n48VerifiedGREGpuCheck?.detail.contains("RX 9070 GRE (1002:7550 rev 0xC2)") == true)
+
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"revision-id\" = <c2>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 GRE\""
+        let n48VerifiedGREShortRev = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        let n48VerifiedGREShortRevCheck = n48VerifiedGREShortRev.checks.first(where: { $0.name == "GPU Hardware" })
+        check("Preflight parses 1-byte revision-id <c2> for RX 9070 GRE with PASS and no experimental ack",
+              n48VerifiedGREShortRev.overallStatus == .ready && n48VerifiedGREShortRev.canInstall && !n48VerifiedGREShortRev.requiresExperimentalNavi48Ack
+              && n48VerifiedGREShortRevCheck?.passed == true && n48VerifiedGREShortRevCheck?.level == "PASS")
+
+        // Navi 44 payload against RX 9060 XT 8 GB (1002:7590 rev 0xC0) -> ready + GPU PASS + no experimental ack
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <90750000>\n\"revision-id\" = <c0000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9060 XT\""
+        let n44Verified9060XT = PreflightChecker.run(env: env, payloadURL: fix.payloadDir)
+        let n44Verified9060XTCheck = n44Verified9060XT.checks.first(where: { $0.name == "GPU Hardware" })
+        check("Preflight passes Navi 44 payload on RX 9060 XT (1002:7590 rev 0xC0) with PASS and no experimental ack",
+              n44Verified9060XT.overallStatus == .ready && n44Verified9060XT.canInstall && !n44Verified9060XT.requiresExperimentalNavi48Ack
+              && n44Verified9060XTCheck?.passed == true && n44Verified9060XTCheck?.level == "PASS")
+
+        // Navi 48 payload against RX 9070 (0x7550 rev 0xC3) -> ready + GPU WARN + requiresExperimentalNavi48Ack
+        mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"revision-id\" = <c3000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070\""
+        let n48Exp9070 = PreflightChecker.run(env: env, payloadURL: n48FullDir)
+        let n48Exp9070Check = n48Exp9070.checks.first(where: { $0.name == "GPU Hardware" })
+        check("Preflight passes Navi 48 payload on experimental 1002:7550 rev 0xC3 with WARN and ack flag",
+              n48Exp9070.overallStatus == .ready && n48Exp9070.canInstall && n48Exp9070.requiresExperimentalNavi48Ack
+              && n48Exp9070Check?.passed == true && n48Exp9070Check?.level == "WARN")
+
+        // Navi 48 payload against 0x7550 with missing revision-id -> fail closed to GPU WARN + requiresExperimentalNavi48Ack
         mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 XT\""
         let n48Ready = PreflightChecker.run(env: env, payloadURL: n48FullDir)
         let n48GpuCheck = n48Ready.checks.first(where: { $0.name == "GPU Hardware" })
-        check("Preflight passes Navi 48 payload on 1002:7550 with WARN and ack flag",
+        check("Preflight fails closed on Navi 48 payload for 1002:7550 with nil revision-id (WARN + ack flag)",
               n48Ready.overallStatus == .ready && n48Ready.canInstall && n48Ready.requiresExperimentalNavi48Ack
               && n48GpuCheck?.passed == true && n48GpuCheck?.level == "WARN")
         mock.pciGPUsIoreg = """
@@ -1859,7 +2075,9 @@ struct GarnetCoreTestsRunner {
             "garnet-dpms=0", "garnet-irq-wait=0", "garnet-vbl-irq=0", "garnet-gfx-cg=0",
             "garnet-det0=0", "garnet-synth-modes=0", "garnet-dcc=0", "garnet-async-compute=0",
             "garnet-watchdog=0", "garnet-webkitgpu=0", "garnet-hpd-recover=0",
-            "garnet-idle-dpm=0", "garnet-uclk-pin=1"
+            "garnet-idle-dpm=0", "garnet-uclk-pin=1",
+            "garnet-vrr=0", "garnet-pat-wc=0", "garnet-jpeg=0", "garnet-mst=0",
+            "garnet-dmcub-fw=0", "garnet-dual-display=0", "garnet-mes-umq=0", "garnet-dmubcmd=0"
         ]
         var seededRoot = reconfRoot
         if var nv = seededRoot["NVRAM"] as? [String: Any],
@@ -1879,6 +2097,14 @@ struct GarnetCoreTestsRunner {
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-synth-modes]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dpms]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-pcie-atomic]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-vrr]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-pat-wc]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-jpeg]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-mst]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dmcub-fw]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-mes-umq]" })
+              && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dmubcmd]" })
               && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-gva]" })
               && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-cold-post]" }))
         if var nv = seededRoot["NVRAM"] as? [String: Any],
@@ -1957,8 +2183,8 @@ struct GarnetCoreTestsRunner {
         let autoLegacyRes = try OpenCoreValidator.configure(targetURL: efiAnchor, mode: .full, amfiMode: nil, payloadURL: payloadDir)
         check("OC configure auto-mode selects legacy when Lilu.kext absent", autoLegacyRes.amfiMode == .legacy && autoLegacyRes.report.valid)
 
-        // Place Lilu.kext in EFI/OC/Kexts/ and configure in anchor mode (auto-detects .anchor)
-        try fm.createDirectory(at: ocAnchorDir.appendingPathComponent("Kexts/Lilu.kext/Contents/MacOS"), withIntermediateDirectories: true)
+        // Place Lilu.kext (>= 1.7.2) in EFI/OC/Kexts/ and configure in anchor mode (auto-detects .anchor)
+        try writeDummyLiluKext(at: ocAnchorDir.appendingPathComponent("Kexts/Lilu.kext"), shortVersion: "1.7.2")
         let anchorRes = try OpenCoreValidator.configure(targetURL: efiAnchor, mode: .full, amfiMode: nil, payloadURL: payloadDir)
         let anchorRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgAnchorURL), options: [], format: nil) as? [String: Any] ?? [:]
         let anchorAdd = ((anchorRoot["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []
@@ -2041,7 +2267,15 @@ struct GarnetCoreTestsRunner {
         try Data("retired-act\n".utf8).write(to: sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/activate-native.sh"))
         try Data("retired-pub\n".utf8).write(to: sysRoot.appendingPathComponent("Library/Application Support/Garnet/native/publish-metal"))
 
-        // Real sandbox install (Vulkan OFF by default, with self-contained garnetctl binary)
+        let defaultInstallOpts = InstallOptions()
+        check("InstallOptions defaults installVulkanICD to true", defaultInstallOpts.installVulkanICD)
+        check("InstallOptions.resolveInstallVulkanICD defaults true, honors --without-vulkan, accepts --with-vulkan, rejects conflict",
+              InstallOptions.resolveInstallVulkanICD(withVulkan: false, withoutVulkan: false) == true
+              && InstallOptions.resolveInstallVulkanICD(withVulkan: true, withoutVulkan: false) == true
+              && InstallOptions.resolveInstallVulkanICD(withVulkan: false, withoutVulkan: true) == false
+              && InstallOptions.resolveInstallVulkanICD(withVulkan: true, withoutVulkan: true) == nil)
+
+        // Real sandbox install (explicitly disabling Vulkan ICD, with self-contained garnetctl binary)
         let mockSelfCLI = tempRoot.appendingPathComponent("garnetctl")
         try Data("#!/bin/sh\nexit 0\n".utf8).write(to: mockSelfCLI)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockSelfCLI.path)
@@ -2067,7 +2301,7 @@ struct GarnetCoreTestsRunner {
               && instRes.message.contains("cleared 3 macOS icon cache"))
         check("Garnet.kext & GarnetAccel.kext installed", fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext/Contents/Info.plist").path) && fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/GarnetAccel.kext/Contents/Info.plist").path))
         check("GarnetPCIBarCompat.kext NEVER placed in /Library/Extensions", !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/GarnetPCIBarCompat.kext").path))
-        check("Vulkan ICD omitted by default", !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path))
+        check("Vulkan ICD omitted when installVulkanICD=false", !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path))
         check("GarnetMetal.bundle extracted", fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib").path))
         check("Installer enforces go-w,a+rX (o+r) permissions on GarnetMetal.bundle and kexts",
               mock.calls.contains(where: {
@@ -2278,7 +2512,8 @@ struct GarnetCoreTestsRunner {
             "capture-summary.txt", "system-info.txt", "activation-state.txt",
             "translate.stderr", "launchctl-com.garnet.native-translate.txt",
             "ioreg-accel-display.txt", "displays.txt", "processes.txt",
-            "unified-logs-30m.txt", "app-action-log.txt"
+            "kernel-logs-15m.txt", "unified-logs-30m.txt", "boot-history-24h.txt",
+            "garnet-nvram.txt", "diagnostic-reports.txt", "app-action-log.txt"
         ]
         let allDiagFilesPresent = expectedDiagFiles.allSatisfy { fm.fileExists(atPath: diagExtract.appendingPathComponent($0).path) }
         let noRetiredDiagFiles = !fm.fileExists(atPath: diagExtract.appendingPathComponent("native-activation.stdout").path)
@@ -2656,22 +2891,29 @@ struct GarnetCoreTestsRunner {
               && killText.contains("garnet-webkitgpu=0")
               && killText.contains("garnet-hpd-recover=0")
               && killText.contains("garnet-idle-dpm=0")
+              && killText.contains("garnet-gfxoff=1")
               && killText.contains("garnet-gfxoff=0")
               && killText.contains("garnet-dmcub-fw=0")
               && killText.contains("garnet-fams2=0")
+              && killText.contains("garnet-subvp=1")
               && killText.contains("garnet-mall=0")
               && killText.contains("garnet-vcn=0")
               && killText.contains("garnet-vcn-dpg=0")
+              && killText.contains("garnet-jpeg=0")
+              && killText.contains("garnet-mes-umq=0")
               && killText.contains("garnet-s3=1")
               && killText.contains("garnet-runpm=1")
-              && killText.contains("garnet-pat-wc=1")
+              && killText.contains("garnet-pat-wc=0")
               && killText.contains("garnet-linkbpc=")
               && killText.contains("garnet-fb30=")
               && killText.contains("garnet-hdradv=")
               && killText.contains("garnet-hdr10=")
               && killText.contains("garnet-audio=1")
-              && killText.contains("garnet-vrr=1")
+              && killText.contains("garnet-vrr=0")
+              && killText.contains("garnet-mst=0")
               && killText.contains("garnet-hdmi-frl=1")
+              && killText.contains("garnet-dual-display=0")
+              && killText.contains("garnet-dmubcmd=0")
               && killText.contains("garnet-watchdog=0")
               && killText.contains("garnetctl watchdog reset")
               && killText.contains("config.plist.garnet-pre-garnet"))
@@ -2727,6 +2969,36 @@ struct GarnetCoreTestsRunner {
         )
         check("Navi 48 dry-run and sandbox install succeed with allowExperimentalNavi48", okN48Dry.dryRun && okN48Exec.executed)
 
+        // Verified RX 9070 XT (1002:7550 rev 0xC0) succeeds on navi48 payload WITHOUT allowExperimentalNavi48
+        n48Mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"revision-id\" = <c0000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 XT\""
+        let ok9070XTDry = try SystemDiskInstaller.install(
+            payloadURL: n48InstFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true, allowExperimentalNavi48: false),
+            env: n48Env
+        )
+        let ok9070XTExec = try SystemDiskInstaller.install(
+            payloadURL: n48InstFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, allowExperimentalNavi48: false),
+            env: n48Env
+        )
+        check("Verified RX 9070 XT (1002:7550 rev 0xC0) installs on navi48 payload without experimental ack",
+              ok9070XTDry.dryRun && ok9070XTExec.executed)
+
+        // Verified RX 9070 GRE (1002:7550 rev 0xC2) succeeds on navi48 payload WITHOUT allowExperimentalNavi48
+        n48Mock.pciGPUsIoreg = "\"vendor-id\" = <02100000>\n\"device-id\" = <50750000>\n\"revision-id\" = <c2000000>\n\"class-code\" = <00000300>\n\"model\" = \"AMD Radeon RX 9070 GRE\""
+        let ok9070GREDry = try SystemDiskInstaller.install(
+            payloadURL: n48InstFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true, allowExperimentalNavi48: false),
+            env: n48Env
+        )
+        let ok9070GREExec = try SystemDiskInstaller.install(
+            payloadURL: n48InstFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, allowExperimentalNavi48: false),
+            env: n48Env
+        )
+        check("Verified RX 9070 GRE (1002:7550 rev 0xC2) installs on navi48 payload without experimental ack",
+              ok9070GREDry.dryRun && ok9070GREExec.executed)
+
         let unifiedManifest = n48ManifestInst
             .replacingOccurrences(of: "TARGET_SILICON=navi48", with: "TARGET_SILICON=rdna4")
             .replacingOccurrences(of: "TARGET_PCI_IDS=1002:7550,1002:7551", with: "TARGET_PCI_IDS=1002:7590,1002:7550,1002:7551")
@@ -2742,14 +3014,26 @@ struct GarnetCoreTestsRunner {
         }
         let unifiedCases: [(label: String, ioreg: String, level: String, needsAck: Bool)] = [
             ("single-n44", gpu("90750000"), "PASS", false),
+            ("single-n44-9060xt-c0", gpu("90750000", rev: "c0000000"), "PASS", false),
             ("n44+amd-igpu", [gpu("90750000"), gpu("4e160000")].joined(separator: "\n"), "PASS", false),
             ("n44+intel-igpu", [gpu("90750000"), gpu("80460000", vendor: "86800000")].joined(separator: "\n"), "PASS", false),
-            ("single-n48-9070", gpu("50750000"), "WARN", true),
-            ("n48-9070+amd-igpu", [gpu("50750000"), gpu("4e160000")].joined(separator: "\n"), "WARN", true),
+            ("single-n48-9070xt-c0", gpu("50750000", rev: "c0000000"), "PASS", false),
+            ("n48-9070xt-c0+amd-igpu", [gpu("50750000", rev: "c0000000"), gpu("4e160000")].joined(separator: "\n"), "PASS", false),
+            ("single-n48-9070gre-c2", gpu("50750000", rev: "c2000000"), "PASS", false),
+            ("single-n48-9070gre-c2-shortrev", gpu("50750000", rev: "c2"), "PASS", false),
+            ("n48-9070gre-c2+amd-igpu", [gpu("50750000", rev: "c2000000"), gpu("4e160000")].joined(separator: "\n"), "PASS", false),
+            ("single-n48-9070-c3", gpu("50750000", rev: "c3000000"), "WARN", true),
+            ("single-n48-9070-norev", gpu("50750000"), "WARN", true),
+            ("n48-9070-norev+amd-igpu", [gpu("50750000"), gpu("4e160000")].joined(separator: "\n"), "WARN", true),
             ("single-n48-r9700-c0", gpu("51750000", rev: "c0000000"), "WARN", true),
             ("single-n48-r9600d-kicker-c8", gpu("51750000", rev: "c8000000"), "ERROR", false),
+            ("single-n48-7551-norev", gpu("51750000"), "ERROR", false),
             ("dual-n44", [gpu("90750000"), gpu("90750000")].joined(separator: "\n"), "ERROR", false),
+            ("dual-n48-9070xt-c0", [gpu("50750000", rev: "c0000000"), gpu("50750000", rev: "c0000000")].joined(separator: "\n"), "ERROR", false),
+            ("dual-n48-9070gre-c2", [gpu("50750000", rev: "c2000000"), gpu("50750000", rev: "c2000000")].joined(separator: "\n"), "ERROR", false),
             ("dual-n48", [gpu("50750000"), gpu("50750000")].joined(separator: "\n"), "ERROR", false),
+            ("mixed-n44-n48-9070xt-c0", [gpu("90750000"), gpu("50750000", rev: "c0000000")].joined(separator: "\n"), "ERROR", false),
+            ("mixed-n44-n48-9070gre-c2", [gpu("90750000"), gpu("50750000", rev: "c2000000")].joined(separator: "\n"), "ERROR", false),
             ("mixed-n44-n48", [gpu("90750000"), gpu("50750000")].joined(separator: "\n"), "ERROR", false),
             ("mixed-n44-r9700", [gpu("90750000"), gpu("51750000", rev: "c0000000")].joined(separator: "\n"), "ERROR", false),
             ("non-rdna4-only", gpu("80740000"), "ERROR", false),
@@ -2757,18 +3041,32 @@ struct GarnetCoreTestsRunner {
         for tc in unifiedCases {
             n48Mock.pciGPUsIoreg = tc.ioreg
             let report = PreflightChecker.run(env: n48Env, payloadURL: n48InstFix.payloadDir)
+            let gpuItem = report.checks.first(where: { $0.name == "GPU Hardware" })
             check("Unified GPU preflight \(tc.label) reports \(tc.level)",
-                  report.checks.first(where: { $0.name == "GPU Hardware" })?.level == tc.level
+                  gpuItem?.level == tc.level
                   && report.canInstall == (tc.level != "ERROR") && report.requiresExperimentalNavi48Ack == tc.needsAck)
+            if tc.label == "single-n48-9070gre-c2" {
+                check("Unified GPU preflight detail identifies RX 9070 GRE rev 0xC2",
+                      gpuItem?.detail.contains("RX 9070 GRE (1002:7550 rev 0xC2)") == true)
+            } else if tc.label == "single-n48-9070xt-c0" {
+                check("Unified GPU preflight detail identifies RX 9070 XT rev 0xC0",
+                      gpuItem?.detail.contains("RX 9070 XT (1002:7550 rev 0xC0)") == true)
+            }
         }
 
         let installCases: [(label: String, ioreg: String, ack: Bool, allowed: Bool)] = [
             ("90750000", gpu("90750000"), false, true),
-            ("50750000", gpu("50750000"), false, false),
-            ("50750000", gpu("50750000"), true, true),
+            ("90750000-c0", gpu("90750000", rev: "c0000000"), false, true),
+            ("50750000-c0", gpu("50750000", rev: "c0000000"), false, true),
+            ("50750000-c2", gpu("50750000", rev: "c2000000"), false, true),
+            ("50750000-c3", gpu("50750000", rev: "c3000000"), false, false),
+            ("50750000-c3", gpu("50750000", rev: "c3000000"), true, true),
+            ("50750000-norev", gpu("50750000"), false, false),
+            ("50750000-norev", gpu("50750000"), true, true),
             ("51750000-c0", gpu("51750000", rev: "c0000000"), false, false),
             ("51750000-c0", gpu("51750000", rev: "c0000000"), true, true),
             ("51750000-c8-kicker", gpu("51750000", rev: "c8000000"), true, false),
+            ("51750000-norev", gpu("51750000"), true, false),
         ]
         for ic in installCases {
             n48Mock.pciGPUsIoreg = ic.ioreg
@@ -2781,18 +3079,159 @@ struct GarnetCoreTestsRunner {
                         env: n48Env
                     )
                     check("Unified install \(ic.label) ack=\(ic.ack) dryRun=\(dryRun)", ic.allowed && result.executed == !dryRun)
-                } catch SystemInstallError.preflightFailed {
-                    check("Unified install \(ic.label) ack=\(ic.ack) dryRun=\(dryRun) blocked", !ic.allowed)
+                } catch SystemInstallError.preflightFailed(let msg) {
+                    let expectedCopyOk = (ic.label != "50750000-c3" || ic.ack || msg.contains("non-0xC0/0xC2"))
+                    check("Unified install \(ic.label) ack=\(ic.ack) dryRun=\(dryRun) blocked", !ic.allowed && expectedCopyOk)
                 }
             }
         }
+
+        // AFMF optional/afmf delivery + hoisted /usr/local symlink guards + default installVulkanICD=true
+        let afmfRoot = tempRoot.appendingPathComponent("sysroot-afmf-delivery")
+        try fm.createDirectory(at: afmfRoot, withIntermediateDirectories: true)
+        let afmfFix = try buildSyntheticKCsAndPayload(root: afmfRoot, iopciData: iopci)
+        let afmfPayloadDir = afmfFix.payloadDir.appendingPathComponent("optional/afmf")
+        try fm.createDirectory(at: afmfPayloadDir, withIntermediateDirectories: true)
+        let afmfDylibBytes = Data("afmf-dylib-v1\n".utf8)
+        let afmfValidManifest = """
+        {
+          "file_format_version": "1.2.0",
+          "layer": {
+            "name": "VK_LAYER_GARNET_afmf",
+            "type": "GLOBAL",
+            "library_path": "/usr/local/lib/libgarnet_afmf_layer.dylib",
+            "api_version": "1.4.304",
+            "implementation_version": "1",
+            "disable_environment": {
+              "GARNET_AFMF": "0"
+            }
+          }
+        }
+        """
+        try afmfDylibBytes.write(to: afmfPayloadDir.appendingPathComponent("libgarnet_afmf_layer.dylib"))
+        try Data(afmfValidManifest.utf8).write(to: afmfPayloadDir.appendingPathComponent("garnet_afmf_layer.json"))
+        try regenerateSHA256SUMS(at: afmfFix.payloadDir)
+
+        let afmfMock = MockCommandRunner()
+        let afmfEnv = HostEnvironment(sysRoot: afmfRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: afmfMock, effectiveUID: 501)
+
+        // 1. Even with installVulkanICD=false, hoisted /usr/local/share/vulkan/implicit_layer.d symlink check fails closed
+        let afmfOutside = tempRoot.appendingPathComponent("afmf-outside-dir")
+        try fm.createDirectory(at: afmfOutside, withIntermediateDirectories: true)
+        let afmfVulkanShare = afmfRoot.appendingPathComponent("usr/local/share/vulkan")
+        try fm.createDirectory(at: afmfVulkanShare, withIntermediateDirectories: true)
+        let afmfImplicitLink = afmfVulkanShare.appendingPathComponent("implicit_layer.d")
+        try fm.createSymbolicLink(at: afmfImplicitLink, withDestinationURL: afmfOutside)
+        var refusedAFMFDirSymlink = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: afmfFix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+                env: afmfEnv
+            )
+        } catch SystemInstallError.symlinkRefused {
+            refusedAFMFDirSymlink = true
+        }
+        check("Installer refuses symlinked /usr/local/share/vulkan/implicit_layer.d even when installVulkanICD=false", refusedAFMFDirSymlink)
+        try fm.removeItem(at: afmfImplicitLink)
+
+        // 2. With installVulkanICD=false, optional/afmf is STILL planned and installed atomically (0755/0644) and codesign-verified
+        let afmfDry = try SystemDiskInstaller.install(
+            payloadURL: afmfFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: true, allowNonRootSandbox: true),
+            env: afmfEnv
+        )
+        check("Dry-run plans AFMF paths even when installVulkanICD=false and invokes strict codesign verify",
+              !afmfDry.vulkanICDInstalled
+              && afmfDry.plannedPaths.contains(SystemDiskInstaller.afmfDylibPath)
+              && afmfDry.plannedPaths.contains(SystemDiskInstaller.afmfLayerManifestPath)
+              && afmfMock.calls.contains(where: { $0.exe == "/usr/bin/codesign" && $0.args.contains("--strict") && $0.args.last?.hasSuffix("optional/afmf/libgarnet_afmf_layer.dylib") == true }))
+
+        let afmfNoVkInst = try SystemDiskInstaller.install(
+            payloadURL: afmfFix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: afmfEnv
+        )
+        let installedAFMFLib = afmfRoot.appendingPathComponent("usr/local/lib/libgarnet_afmf_layer.dylib")
+        let installedAFMFJson = afmfRoot.appendingPathComponent("usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json")
+        let afmfLibMode = (try? fm.attributesOfItem(atPath: installedAFMFLib.path)[.posixPermissions] as? Int) ?? 0
+        let afmfJsonMode = (try? fm.attributesOfItem(atPath: installedAFMFJson.path)[.posixPermissions] as? Int) ?? 0
+        check("AFMF installs with 0755/0644 when installVulkanICD=false while Vulkan ICD stays omitted",
+              afmfNoVkInst.executed
+              && !afmfNoVkInst.vulkanICDInstalled
+              && !fm.fileExists(atPath: afmfRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path)
+              && (try? Data(contentsOf: installedAFMFLib)) == afmfDylibBytes
+              && (try? String(contentsOf: installedAFMFJson, encoding: .utf8)) == afmfValidManifest
+              && (afmfLibMode & 0o777) == 0o755
+              && (afmfJsonMode & 0o777) == 0o644)
+
+        // 3. Rollback on kmutil failure restores previous AFMF dylib bytes
+        try Data("afmf-dylib-v2\n".utf8).write(to: afmfPayloadDir.appendingPathComponent("libgarnet_afmf_layer.dylib"))
+        try regenerateSHA256SUMS(at: afmfFix.payloadDir)
+        afmfMock.failKmutilCreate = true
+        var afmfRolledBack = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: afmfFix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+                env: afmfEnv
+            )
+        } catch SystemInstallError.kmutilFailed {
+            afmfRolledBack = true
+        }
+        afmfMock.failKmutilCreate = false
+        check("AFMF upgrade rollback restores previous dylib on kmutil failure",
+              afmfRolledBack && (try? Data(contentsOf: installedAFMFLib)) == afmfDylibBytes)
+
+        // 4. Default InstallOptions installs BOTH Vulkan ICD (default true) and AFMF; uninstall removes both
+        let defaultInstRes = try SystemDiskInstaller.install(
+            payloadURL: afmfFix.payloadDir,
+            options: InstallOptions(dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true),
+            env: afmfEnv
+        )
+        check("Default InstallOptions installs both Vulkan ICD and AFMF layer",
+              defaultInstRes.executed
+              && defaultInstRes.vulkanICDInstalled
+              && fm.fileExists(atPath: afmfRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path)
+              && fm.fileExists(atPath: installedAFMFLib.path)
+              && fm.fileExists(atPath: installedAFMFJson.path))
+
+        let afmfUninst = try SystemDiskInstaller.uninstall(
+            options: UninstallOptions(removeDenylist: true, dryRun: false, allowNonRootSandbox: true),
+            env: afmfEnv
+        )
+        check("Uninstall removes both installed AFMF files and Vulkan ICD",
+              afmfUninst.executed
+              && !fm.fileExists(atPath: installedAFMFLib.path)
+              && !fm.fileExists(atPath: installedAFMFJson.path)
+              && !fm.fileExists(atPath: afmfRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path))
+
+        // 5. Invalid AFMF manifest (wrong library_path) fails closed before touching disk
+        let badAFMFManifest = afmfValidManifest.replacingOccurrences(
+            of: "/usr/local/lib/libgarnet_afmf_layer.dylib",
+            with: "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_afmf_layer.dylib"
+        )
+        try Data(badAFMFManifest.utf8).write(to: afmfPayloadDir.appendingPathComponent("garnet_afmf_layer.json"))
+        try regenerateSHA256SUMS(at: afmfFix.payloadDir)
+        var rejectedBadAFMF = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: afmfFix.payloadDir,
+                options: InstallOptions(dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true),
+                env: afmfEnv
+            )
+        } catch SystemInstallError.payloadInvalid {
+            rejectedBadAFMF = true
+        }
+        check("Installer rejects optional/afmf manifest with wrong library_path", rejectedBadAFMF)
     }
 
     static func runPowerFeatureTests(tempRoot: URL) throws {
-        // 1. PowerFeatureOptions default is all OFF
+        // 1. PowerFeatureOptions defaults: displayPowerFirmware ON, opt-ins (gfxoff, subvp, s3, runpm) OFF, zero boot-arg tokens
         let defaults = OpenCoreValidator.PowerFeatureOptions()
-        check("PowerFeatureOptions defaults all false",
-              !defaults.idleGpuSleep && !defaults.displayPowerFirmware && !defaults.highRefreshMemorySaving)
+        check("PowerFeatureOptions defaults: dmcub-fw ON, opt-ins OFF",
+              !defaults.idleGpuSleep && defaults.displayPowerFirmware && !defaults.highRefreshMemorySaving
+              && !defaults.acpiS3Sleep && !defaults.runtimePM)
         check("PowerFeatureOptions defaults produce no boot-arg tokens",
               defaults.bootArgTokens.isEmpty)
 
@@ -2802,32 +3241,40 @@ struct GarnetCoreTestsRunner {
         check("PowerFeatureOptions.from reads dmcub-fw", parsed.displayPowerFirmware)
         check("PowerFeatureOptions.from reads subvp", parsed.highRefreshMemorySaving)
 
-        // 3. Absent power tokens parse as OFF
-        let parsedOff = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet=1 garnet-stage=17")
-        check("PowerFeatureOptions.from absent tokens are false",
-              !parsedOff.idleGpuSleep && !parsedOff.displayPowerFirmware && !parsedOff.highRefreshMemorySaving)
+        // 3. Absent power tokens parse as default-ON dmcub-fw and opt-ins OFF; explicit =0 disables dmcub-fw
+        let parsedDefault = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet=1 garnet-stage=17")
+        check("PowerFeatureOptions.from absent tokens leave dmcub-fw ON and opt-ins OFF",
+              !parsedDefault.idleGpuSleep && parsedDefault.displayPowerFirmware && !parsedDefault.highRefreshMemorySaving)
+        let parsedDmubOff = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: "garnet=1 garnet-dmcub-fw=0")
+        check("PowerFeatureOptions.from honors garnet-dmcub-fw=0 kill-switch",
+              !parsedDmubOff.displayPowerFirmware && !parsedDmubOff.highRefreshMemorySaving)
 
-        // 4. Enabling highRefreshMemorySaving auto-enables displayPowerFirmware
-        var opts = OpenCoreValidator.PowerFeatureOptions(highRefreshMemorySaving: true)
+        // 4. Enabling highRefreshMemorySaving auto-enables displayPowerFirmware (without emitting redundant =1)
+        var opts = OpenCoreValidator.PowerFeatureOptions(displayPowerFirmware: false, highRefreshMemorySaving: true)
         let resolved = opts.resolved()
         check("PowerFeatureOptions resolved: subvp enables dmcub-fw", resolved.displayPowerFirmware && resolved.highRefreshMemorySaving)
         let tokens = resolved.bootArgTokens
-        check("PowerFeatureOptions resolved tokens contain dmcub-fw+subvp+subvp-stage",
-              tokens.contains("garnet-dmcub-fw=1") && tokens.contains("garnet-subvp=1") && tokens.contains("garnet-subvp-stage=4"))
+        check("PowerFeatureOptions resolved tokens emit subvp+subvp-stage without redundant dmcub-fw=1",
+              !tokens.contains("garnet-dmcub-fw=1") && !tokens.contains("garnet-dmcub-fw=0")
+              && tokens.contains("garnet-subvp=1") && tokens.contains("garnet-subvp-stage=4"))
 
-        // 5. Disabling displayPowerFirmware also disables highRefreshMemorySaving
+        // 5. Disabling displayPowerFirmware writes garnet-dmcub-fw=0 when subvp is off
         opts = OpenCoreValidator.PowerFeatureOptions(displayPowerFirmware: false, highRefreshMemorySaving: true)
         let r2 = opts.resolved()
         check("PowerFeatureOptions resolved: subvp forces dmcub-fw on", r2.displayPowerFirmware)
         let r3 = OpenCoreValidator.PowerFeatureOptions(displayPowerFirmware: false, highRefreshMemorySaving: false).resolved()
-        check("PowerFeatureOptions resolved: no subvp keeps dmcub-fw off", !r3.displayPowerFirmware && !r3.highRefreshMemorySaving)
+        check("PowerFeatureOptions resolved: disabling dmcub-fw emits garnet-dmcub-fw=0",
+              !r3.displayPowerFirmware && !r3.highRefreshMemorySaving && r3.bootArgTokens == ["garnet-dmcub-fw=0"])
 
-        // 6. Toggle on/off round-trips through boot-args
+        // 6. Toggle on/off round-trips through boot-args (both default-ON and disabled dmcub-fw)
         let allOn = OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true, displayPowerFirmware: true, highRefreshMemorySaving: true)
         let allOnTokens = allOn.resolved().bootArgTokens
         let roundTrip = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: allOnTokens.joined(separator: " "))
         check("PowerFeatureOptions round-trips through boot-args",
               roundTrip.idleGpuSleep && roundTrip.displayPowerFirmware && roundTrip.highRefreshMemorySaving)
+        let dmubOffRoundTrip = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: r3.bootArgTokens.joined(separator: " "))
+        check("PowerFeatureOptions round-trips disabled dmcub-fw through garnet-dmcub-fw=0",
+              !dmubOffRoundTrip.displayPowerFirmware && !dmubOffRoundTrip.highRefreshMemorySaving)
 
         // 7. Only gfxoff toggle
         let gfxOnly = OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true)
@@ -2918,25 +3365,26 @@ struct GarnetCoreTestsRunner {
             return Set(s.split(whereSeparator: { $0.isWhitespace }).map(String.init))
         }
 
-        // 11a. Default-OFF leaves power args absent while preserving unrelated args
+        // 11a. Default options leave all power args absent (dmcub-fw is default ON, opt-ins OFF) while preserving unrelated args
         let resOff = try OpenCoreValidator.configure(targetURL: rtConfigURL, mode: .modeSmall, payloadURL: nil)
         let argsOff = try readBootArgs(rtConfigURL)
-        check("OC configure default-OFF leaves power args absent and keeps keepsyms=1",
+        check("OC configure defaults leave power args absent and keep keepsyms=1",
               resOff.report.valid
               && argsOff.contains("keepsyms=1") && argsOff.contains("alcid=11")
               && !argsOff.contains(where: { $0.hasPrefix("garnet-gfxoff=") || $0.hasPrefix("garnet-dmcub-fw=") || $0.hasPrefix("garnet-subvp=") || $0.hasPrefix("garnet-subvp-stage=") }))
         let readOff = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
-        check("OC readPowerOptions returns all false after default-OFF configure",
+        check("OC readPowerOptions returns default PowerFeatureOptions after default configure",
               readOff == OpenCoreValidator.PowerFeatureOptions())
 
-        // 11b. Enabling gfxoff + subvp + s3 + runpm auto-enables dmcub-fw and writes all tokens while preserving keepsyms=1
+        // 11b. Enabling gfxoff + subvp + s3 + runpm auto-enables dmcub-fw (no redundant =1) and writes opt-in tokens
         let enableOpts = OpenCoreValidator.PowerFeatureOptions(idleGpuSleep: true, displayPowerFirmware: false, highRefreshMemorySaving: true, acpiS3Sleep: true, runtimePM: true)
         let resOn = try OpenCoreValidator.configure(targetURL: rtConfigURL, mode: .modeSmall, payloadURL: nil, powerOptions: enableOpts)
         let argsOn = try readBootArgs(rtConfigURL)
-        check("OC configure with power options writes tokens and preserves unrelated args",
+        check("OC configure with power options writes opt-in tokens without redundant dmcub-fw=1",
               resOn.report.valid
               && argsOn.contains("keepsyms=1") && argsOn.contains("alcid=11")
-              && argsOn.contains("garnet-gfxoff=1") && argsOn.contains("garnet-dmcub-fw=1")
+              && argsOn.contains("garnet-gfxoff=1")
+              && !argsOn.contains("garnet-dmcub-fw=1") && !argsOn.contains("garnet-dmcub-fw=0")
               && argsOn.contains("garnet-subvp=1") && argsOn.contains("garnet-subvp-stage=4")
               && argsOn.contains("garnet-s3=1") && argsOn.contains("garnet-runpm=1"))
         let readOn = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
@@ -2944,17 +3392,25 @@ struct GarnetCoreTestsRunner {
               readOn.idleGpuSleep && readOn.displayPowerFirmware && readOn.highRefreshMemorySaving
               && readOn.acpiS3Sleep && readOn.runtimePM)
 
-        // 11c. Re-configuring with toggles OFF strips all power tokens while keeping keepsyms=1
+        // 11b2. Disabling displayPowerFirmware explicitly writes garnet-dmcub-fw=0
+        let disableDmubOpts = OpenCoreValidator.PowerFeatureOptions(displayPowerFirmware: false)
+        let resDmubOff = try OpenCoreValidator.configure(targetURL: rtConfigURL, mode: .modeSmall, payloadURL: nil, powerOptions: disableDmubOpts)
+        let argsDmubOff = try readBootArgs(rtConfigURL)
+        let readDmubOff = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
+        check("OC configure disabling displayPowerFirmware writes garnet-dmcub-fw=0 and reads back false",
+              resDmubOff.report.valid && argsDmubOff.contains("garnet-dmcub-fw=0") && !readDmubOff.displayPowerFirmware)
+
+        // 11c. Re-configuring with defaults strips garnet-dmcub-fw=0 and all opt-in tokens while keeping keepsyms=1
         let resReset = try OpenCoreValidator.configure(targetURL: rtConfigURL, mode: .modeSmall, payloadURL: nil, powerOptions: OpenCoreValidator.PowerFeatureOptions())
         let argsReset = try readBootArgs(rtConfigURL)
-        check("OC configure toggling OFF strips power args and keeps keepsyms=1",
+        check("OC configure resetting to defaults strips power args and keeps keepsyms=1",
               resReset.report.valid
               && argsReset.contains("keepsyms=1") && argsReset.contains("alcid=11")
-              && !argsReset.contains("garnet-gfxoff=1") && !argsReset.contains("garnet-dmcub-fw=1")
+              && !argsReset.contains("garnet-gfxoff=1") && !argsReset.contains("garnet-dmcub-fw=1") && !argsReset.contains("garnet-dmcub-fw=0")
               && !argsReset.contains("garnet-subvp=1") && !argsReset.contains("garnet-subvp-stage=4")
               && !argsReset.contains("garnet-s3=1") && !argsReset.contains("garnet-runpm=1"))
         let readReset = try OpenCoreValidator.readPowerOptions(configURL: rtConfigURL)
-        check("OC readPowerOptions returns all false after stripping",
+        check("OC readPowerOptions returns default options after reset",
               readReset == OpenCoreValidator.PowerFeatureOptions())
 
         // 12. S3 / RunPM / PAT-WC / display color boot-arg guidance and strip-only cleanup
@@ -3014,10 +3470,74 @@ struct GarnetCoreTestsRunner {
         diagMock.garnetDriverIoreg = "\"ReBAR,BAR0,CurrentMB\" = 256"
         let olderKextRep = DiagnosticsManager.collectStatus(env: diagEnv)
         check("collectStatus leaves S3/RunPM/PAT/Thermal nil on older kexts without failing",
-              olderKextRep.s3Status == nil
+              olderKextRep.s3OptIn == nil
+              && olderKextRep.s3State == nil
+              && olderKextRep.s3Status == nil
               && olderKextRep.runPmStatus == nil
               && olderKextRep.patStatus == nil
-              && olderKextRep.thermalStatus == nil)
+              && olderKextRep.thermalStatus == nil
+              && !olderKextRep.s3Telemetry.isAvailable
+              && !olderKextRep.runPmTelemetry.isAvailable)
+
+        // 13b. Structured Garnet,S3OptIn / Garnet,S3State / Garnet,S3Status / Garnet,RunPmStatus parsing
+        diagMock.garnetDriverIoreg = """
+            "ReBAR,BAR0,CurrentMB" = 16384
+            "Garnet,S3OptIn" = Yes
+            "Garnet,S3State" = "running"
+            "Garnet,S3Status" = "ok"
+            "Garnet,RunPmStatus" = "armed:mode=bamaco,caps=0x3,enters=4,wakes=4,audio=1,audio_d3=1"
+            """
+        let s3ActiveRep = DiagnosticsManager.collectStatus(env: diagEnv)
+        check("collectStatus parses structured S3OptIn/S3State/S3Status and RunPmStatus (armed BAMACO)",
+              s3ActiveRep.s3OptIn == true
+              && s3ActiveRep.s3State == "running"
+              && s3ActiveRep.s3Status == "ok"
+              && s3ActiveRep.s3Telemetry.isAvailable
+              && s3ActiveRep.s3Telemetry.badge == "Active"
+              && s3ActiveRep.s3Telemetry.summary == "state=running | ok"
+              && !s3ActiveRep.s3Telemetry.isQuarantined
+              && s3ActiveRep.runPmTelemetry.isAvailable
+              && s3ActiveRep.runPmTelemetry.detail == "armed"
+              && s3ActiveRep.runPmTelemetry.mode == "bamaco"
+              && s3ActiveRep.runPmTelemetry.caps == "0x3"
+              && s3ActiveRep.runPmTelemetry.enters == 4
+              && s3ActiveRep.runPmTelemetry.wakes == 4
+              && s3ActiveRep.runPmTelemetry.audioPresent == true
+              && s3ActiveRep.runPmTelemetry.audioInD3 == true
+              && s3ActiveRep.runPmTelemetry.badge == "Active"
+              && s3ActiveRep.runPmTelemetry.summary == "armed, mode=bamaco, cycles=4/4, audio=D3, caps=0x3")
+
+        diagMock.garnetDriverIoreg = """
+            "Garnet,S3OptIn" = Yes
+            "Garnet,S3State" = "wake-quarantined"
+            "Garnet,S3Status" = "quarantined-hw-resume"
+            "Garnet,RunPmStatus" = "quarantined:hw-resume-failed:mode=baco,caps=0x1,enters=1,wakes=0,audio=1,audio_d3=0"
+            """
+        let s3QuarRep = DiagnosticsManager.collectStatus(env: diagEnv)
+        check("collectStatus classifies quarantined S3State and colon-prefixed quarantined RunPmStatus",
+              s3QuarRep.s3State == "wake-quarantined"
+              && s3QuarRep.s3Telemetry.isQuarantined
+              && s3QuarRep.s3Telemetry.badge == "Quarantined"
+              && s3QuarRep.runPmTelemetry.isQuarantined
+              && s3QuarRep.runPmTelemetry.detail == "quarantined:hw-resume-failed"
+              && s3QuarRep.runPmTelemetry.mode == "baco"
+              && s3QuarRep.runPmTelemetry.audioPresent == true
+              && s3QuarRep.runPmTelemetry.audioInD3 == false
+              && s3QuarRep.runPmTelemetry.badge == "Quarantined")
+
+        let s3Refused = S3Telemetry(optIn: true, state: "running", status: "refused-oom-budget")
+        let s3Disabled = S3Telemetry(optIn: false, state: "running", status: "disabled")
+        let runPmBlocked = RunPmTelemetry.parse("audio-active:mode=bamaco,caps=0x3,enters=0,wakes=0,audio=1,audio_d3=0")
+        let runPmSuspended = RunPmTelemetry.parse("suspended-bamaco:mode=bamaco,caps=0x3,enters=2,wakes=1,audio=1,audio_d3=1")
+        let runPmDisabled = RunPmTelemetry.parse("disabled:mode=off,caps=0x0,enters=0,wakes=0,audio=0,audio_d3=0")
+        let runPmLegacy = RunPmTelemetry.parse("BAMACO D0 (blocker=active-display)")
+        check("S3Telemetry and RunPmTelemetry classify refused, disabled, blocked, suspended, and legacy values",
+              s3Refused.isRefused && s3Refused.badge == "Refused"
+              && s3Disabled.badge == "Off"
+              && runPmBlocked.badge == "Blocked" && runPmBlocked.summary == "audio-active, mode=bamaco, cycles=0/0, audio=D0, caps=0x3"
+              && runPmSuspended.badge == "Suspended"
+              && runPmDisabled.badge == "Off" && runPmDisabled.summary == "disabled, mode=off, cycles=0/0, audio=none, caps=0x0"
+              && runPmLegacy.badge == "Blocked" && runPmLegacy.summary == "BAMACO D0 (blocker=active-display)")
 
         // 14. MediaExtension path constant, pluginkit parser, LaunchServices SettingsStore Election, and embedded bundle detection
         check("GarnetPaths.mediaExtensionBundleRelPath matches Contents/PlugIns/GarnetVideoDecoder.appex",
@@ -3197,9 +3717,138 @@ struct GarnetCoreTestsRunner {
         let symRep = DiagnosticsManager.collectStatus(env: symEnv, appBundleURL: symApp)
         check("collectStatus rejects symlinked GarnetVideoDecoder.appex",
               !symRep.mediaExtension.embedded && symRep.mediaExtension.bundlePath == nil)
+
+        // Detailed pluginkit parsing: '-', '!', multi-line stale+enabled precedence, and -i fallback.
+        check("GarnetPaths.mediaExtensionSettingsURL targets Login Items & Extensions",
+              GarnetPaths.mediaExtensionSettingsURL == "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")
+        let pkDetDisabledDash = MediaExtensionStatus.parsePluginkitDetails(
+            "-    org.garnet.app.videodecoder(0.2.5)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        )
+        let pkDetDisabledBang = MediaExtensionStatus.parsePluginkitDetails(
+            "!    org.garnet.app.videodecoder(0.2.5)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        )
+        let pkDetMulti = MediaExtensionStatus.parsePluginkitDetails(
+            "     org.garnet.app.videodecoder(0.2.4)\tUUID-OLD\t/Volumes/Old/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+            + "+    org.garnet.app.videodecoder(0.2.5)\tUUID-NEW\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        )
+        check("MediaExtensionStatus.parsePluginkitDetails classifies disabled ('-'/'!') and multi-entry enabled precedence",
+              pkDetDisabledDash.registered && !pkDetDisabledDash.enabled && pkDetDisabledDash.explicitlyDisabled
+              && pkDetDisabledBang.registered && !pkDetDisabledBang.enabled && pkDetDisabledBang.explicitlyDisabled
+              && pkDetMulti.registered && pkDetMulti.enabled && !pkDetMulti.explicitlyDisabled)
+
+        // Election=2 sets state == .disabled, needsUserAction == true, and plain-text actionGuidance.
+        check("Disabled MediaExtensionStatus surfaces .disabled state and actionable guidance",
+              mac26DisabledRep.mediaExtension.state == .disabled
+              && mac26DisabledRep.mediaExtension.explicitlyDisabled
+              && mac26DisabledRep.mediaExtension.needsUserAction
+              && (mac26DisabledRep.mediaExtension.actionGuidance?.contains("Login Items & Extensions") == true)
+              && !(mac26DisabledRep.mediaExtension.actionGuidance?.contains("`") ?? true)
+              && regNotEnabledRep.mediaExtension.state == .registeredNotEnabled
+              && regNotEnabledRep.mediaExtension.needsUserAction
+              && !mac26EnabledRep.mediaExtension.needsUserAction
+              && mac26EnabledRep.mediaExtension.actionGuidance == nil)
+
+        // Fallback to `pluginkit -m -v -i org.garnet.app.videodecoder` when `-p` output is empty.
+        diagMock.pluginkitStdout = ""
+        diagMock.pluginkitByIdStdout = "-    org.garnet.app.videodecoder(0.2.5)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        diagMock.sqliteElectionStdout = ""
+        diagMock.sqliteLegacyElectionStdout = ""
+        let byIdRep = DiagnosticsManager.collectStatus(env: lsEnv)
+        check("collectStatus falls back to pluginkit -i lookup and detects explicitly disabled extension",
+              byIdRep.mediaExtension.registered
+              && !byIdRep.mediaExtension.enabled
+              && byIdRep.mediaExtension.explicitlyDisabled
+              && byIdRep.mediaExtension.state == .disabled
+              && byIdRep.mediaExtension.needsUserAction)
+        diagMock.pluginkitByIdStdout = ""
+
+        // Backwards-compatible JSON decoding without explicitlyDisabled key.
+        let legacyJson = Data("{\"embedded\":true,\"registered\":true,\"enabled\":false,\"bundlePath\":\"/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\"}".utf8)
+        let decodedLegacy = try JSONDecoder().decode(MediaExtensionStatus.self, from: legacyJson)
+        check("MediaExtensionStatus decodes legacy JSON without explicitlyDisabled",
+              decodedLegacy.embedded && decodedLegacy.registered && !decodedLegacy.enabled
+              && !decodedLegacy.explicitlyDisabled && decodedLegacy.state == .registeredNotEnabled)
+
+        // 15. Proactive LaunchServices / PlugInKit MediaExtension registration helper.
+        // 15a. Embedded & unregistered -> calls lsregister -f, pluginkit -a, and best-effort pluginkit -e use; non-fatal under SIP.
+        let regAppURL = diagSysRoot.appendingPathComponent("Applications/Garnet.app")
+        diagMock.calls.removeAll()
+        diagMock.pluginkitStdout = ""
+        diagMock.pluginkitByIdStdout = ""
+        diagMock.sqliteElectionStdout = ""
+        diagMock.sqliteLegacyElectionStdout = ""
+        diagMock.lsregisterExitCode = 0
+        diagMock.pluginkitAddExitCode = 0
+        diagMock.pluginkitUseExitCode = 1
+        diagMock.pluginkitStdoutAfterRegister = "     org.garnet.app.videodecoder(0.2.5)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        diagMock.pluginkitStdoutAfterUse = nil
+        let sipReg = DiagnosticsManager.registerMediaExtension(
+            env: lsEnv,
+            forceRegister: false,
+            attemptEnable: true,
+            overrideExplicitDisable: false
+        )
+        check("registerMediaExtension registers unregistered appex with lsregister -f and pluginkit -a and stays non-fatal when SIP blocks pluginkit -e use",
+              sipReg.attempted
+              && sipReg.lsregisterSucceeded
+              && sipReg.pluginkitAddSucceeded
+              && sipReg.pluginkitUseAttempted
+              && !sipReg.pluginkitUseSucceeded
+              && sipReg.appBundlePath == regAppURL.path
+              && sipReg.status.registered
+              && !sipReg.status.enabled
+              && sipReg.status.state == .registeredNotEnabled
+              && !sipReg.message.contains("`")
+              && diagMock.calls.contains(where: { $0.exe == GarnetPaths.lsregisterPath && $0.args == ["-f", regAppURL.path] })
+              && diagMock.calls.contains(where: { $0.exe == "/usr/bin/pluginkit" && $0.args == ["-a", extDir.path] })
+              && diagMock.calls.contains(where: { $0.exe == "/usr/bin/pluginkit" && $0.args == ["-e", "use", "-i", GarnetPaths.mediaExtensionBundleID] }))
+
+        // 15b. Already registered with forceRegister=false -> skips redundant lsregister/pluginkit spawns.
+        diagMock.calls.removeAll()
+        let skipReg = DiagnosticsManager.registerMediaExtension(
+            env: lsEnv,
+            forceRegister: false,
+            attemptEnable: true,
+            overrideExplicitDisable: false
+        )
+        check("registerMediaExtension skips redundant spawns when already registered and forceRegister is false",
+              !skipReg.attempted
+              && !diagMock.calls.contains(where: { $0.exe == GarnetPaths.lsregisterPath })
+              && !diagMock.calls.contains(where: { $0.exe == "/usr/bin/pluginkit" && ($0.args.first == "-a" || $0.args.first == "-e") }))
+
+        // 15c. Explicitly disabled extension respects user choice unless overrideExplicitDisable=true.
+        diagMock.calls.removeAll()
+        diagMock.pluginkitStdout = "-    org.garnet.app.videodecoder(0.2.5)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        diagMock.pluginkitUseExitCode = 0
+        diagMock.pluginkitStdoutAfterRegister = nil
+        diagMock.pluginkitStdoutAfterUse = "+    org.garnet.app.videodecoder(0.2.5)\tUUID\t/Applications/Garnet.app/Contents/PlugIns/GarnetVideoDecoder.appex\n"
+        let keepDisabledReg = DiagnosticsManager.registerMediaExtension(
+            env: lsEnv,
+            forceRegister: true,
+            attemptEnable: true,
+            overrideExplicitDisable: false
+        )
+        check("registerMediaExtension refreshes registration without overriding explicit user disable",
+              keepDisabledReg.attempted
+              && !keepDisabledReg.pluginkitUseAttempted
+              && keepDisabledReg.status.state == .disabled)
+
+        let overrideDisabledReg = DiagnosticsManager.registerMediaExtension(
+            env: lsEnv,
+            forceRegister: true,
+            attemptEnable: true,
+            overrideExplicitDisable: true
+        )
+        check("registerMediaExtension attempts pluginkit -e use when user explicitly triggers override",
+              overrideDisabledReg.attempted
+              && overrideDisabledReg.pluginkitUseAttempted
+              && overrideDisabledReg.pluginkitUseSucceeded
+              && overrideDisabledReg.status.enabled)
+        diagMock.pluginkitStdoutAfterRegister = nil
+        diagMock.pluginkitStdoutAfterUse = nil
     }
 
-    static func runOptionalReal25G332Checks() throws {
+    static func runOptionalRealKCChecks() throws {
         let envMap = ProcessInfo.processInfo.environment
         guard let kcDir = envMap["GARNET_REAL_KC_DIR"], !kcDir.isEmpty,
               let payloadPath = envMap["GARNET_TEST_PAYLOAD"], !payloadPath.isEmpty else {
@@ -3209,12 +3858,12 @@ struct GarnetCoreTestsRunner {
         let sysKC = URL(fileURLWithPath: kcDir).appendingPathComponent("SystemKernelExtensions.kc").path
         let payloadURL = URL(fileURLWithPath: payloadPath)
 
-        print("Running real 25G332 KC verification against \(kcDir) & \(payloadPath)...")
+        print("Running real KC verification against \(kcDir) & \(payloadPath)...")
         let match = try MachOKCVerifier.matchVariant(variantsDirPayload: payloadURL, bootKCPath: bootKC, systemKCPath: sysKC)
-        check("Real 25G332 KC layout matches payload variant", match.matched && match.observations.count == 13, detail: match.summary)
+        check("Real KC layout matches payload variant", match.matched && match.observations.count == 13, detail: match.summary)
 
         let barCompat = PCIBarCompatCheck.checkBootKC(path: bootKC)
-        check("Real 25G332 BootKC IOPCIFamily exact-uuid matches", barCompat.compatible && barCompat.mode == .exactUUID && barCompat.entryHdrOffsetHex == "0x3712e", detail: "\(barCompat.status) \(barCompat.iopciFamilyUUID ?? "nil")")
+        check("Real BootKC IOPCIFamily exact-uuid matches", barCompat.compatible && barCompat.mode == .exactUUID && barCompat.entryHdrOffsetHex == "0x3712e", detail: "\(barCompat.status) \(barCompat.iopciFamilyUUID ?? "nil")")
     }
 
     static func runWatchdogTests(tempRoot: URL) {
@@ -3400,26 +4049,28 @@ struct GarnetCoreTestsRunner {
     }
 
     static func runDualDisplayTests(tempRoot: URL) throws {
-        // 1. One-click enable writes garnet-dual-display=1, strips legacy manual tokens, and preserves user args.
+        // 1. Default-ON dual display: absent token reads true; enable strips redundant =1 and legacy manual tokens while preserving user args.
         let ddDir = tempRoot.appendingPathComponent("oc-dual-display/EFI/OC")
         try FileManager.default.createDirectory(at: ddDir, withIntermediateDirectories: true)
         let cfgURL = ddDir.appendingPathComponent("config.plist")
         let initialPlist = makeOCPlist(
-            bootArgs: "-v keepsyms=1 amfi=0x80 alcid=11 garnet-disp2=1 garnet-fb2=1 garnet-m6=1 garnet-m6flip=1 garnet-m6flip1=1 garnet-dmubcmd=1"
+            bootArgs: "-v keepsyms=1 amfi=0x80 alcid=11 garnet-dual-display=1 garnet-disp2=1 garnet-fb2=1 garnet-m6=1 garnet-m6flip=1 garnet-m6flip1=1 garnet-dmubcmd=1"
         )
         try writePlist(initialPlist, to: cfgURL)
 
-        let before = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
-        check("Dual display defaults OFF when garnet-dual-display=1 is absent", !before)
+        let absentURL = ddDir.appendingPathComponent("config-dd-absent.plist")
+        try writePlist(makeOCPlist(bootArgs: "-v keepsyms=1 amfi=0x80"), to: absentURL)
+        let beforeAbsent = try OpenCoreValidator.readExperimentalDualDisplay(configURL: absentURL)
+        check("Dual display defaults ON when garnet-dual-display is absent", beforeAbsent)
 
         let enableRes = try OpenCoreValidator.setExperimentalDualDisplay(targetURL: cfgURL, enabled: true)
         let afterEnable = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
         let enableTokens = Set(enableRes.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
-        check("One-click enable sets garnet-dual-display=1, preserves user args, and strips all 6 legacy tokens",
+        check("One-click enable strips redundant garnet-dual-display=1 and all 6 legacy tokens while preserving user args",
               enableRes.enabled
               && afterEnable
               && FileManager.default.fileExists(atPath: enableRes.backupPath)
-              && enableTokens.contains("garnet-dual-display=1")
+              && !enableTokens.contains(where: { $0.hasPrefix("garnet-dual-display") })
               && enableTokens.contains("keepsyms=1")
               && enableTokens.contains("alcid=11")
               && enableRes.removedLegacyTokens.count == 6
@@ -3427,27 +4078,41 @@ struct GarnetCoreTestsRunner {
                   $0.hasPrefix("garnet-disp2=") || $0.hasPrefix("garnet-fb2=") || $0.hasPrefix("garnet-m6=")
                   || $0.hasPrefix("garnet-m6flip=") || $0.hasPrefix("garnet-m6flip1=") || $0.hasPrefix("garnet-dmubcmd=")
               })
-              && enableRes.report.valid
-              && enableRes.report.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" }))
+              && enableRes.report.valid)
 
-        // 2. One-click disable cleanly removes garnet-dual-display=1 while preserving user args.
+        // 2. One-click disable writes garnet-dual-display=0 while preserving user args and explicit garnet-dmubcmd=0.
+        let dmubOffKeep = OpenCoreValidator.applyDualDisplayBootArgs(to: "-v garnet-dmubcmd=0 garnet-disp2=1", enabled: true)
+        check("applyDualDisplayBootArgs preserves independent garnet-dmubcmd=0 override",
+              dmubOffKeep.bootArgs.contains("garnet-dmubcmd=0") && dmubOffKeep.removedLegacy == ["garnet-disp2=1"])
+
         let disableRes = try OpenCoreValidator.setExperimentalDualDisplay(targetURL: cfgURL, enabled: false)
         let afterDisable = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
         let disableTokens = Set(disableRes.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
-        check("One-click disable removes garnet-dual-display=1 cleanly and preserves user args",
+        check("One-click disable writes garnet-dual-display=0 and preserves user args",
               !disableRes.enabled
               && !afterDisable
-              && !disableTokens.contains(where: { $0.hasPrefix("garnet-dual-display") })
+              && disableTokens.contains("garnet-dual-display=0")
+              && !disableTokens.contains("garnet-dual-display=1")
               && disableTokens.contains("keepsyms=1")
-              && disableTokens.contains("alcid=11"))
+              && disableTokens.contains("alcid=11")
+              && disableRes.report.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" }))
 
-        // 3. OpenCoreValidator.validate flags invalid values and redundant legacy tokens alongside garnet-dual-display=1.
+        // 3. OpenCoreValidator.validate flags invalid values, redundant =1 info, and redundant legacy tokens.
         let warnURL = ddDir.appendingPathComponent("config-dd-warn.plist")
         try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dual-display=1 garnet-disp2=1 garnet-m6=1"), to: warnURL)
         let warnRep = try OpenCoreValidator.validate(configURL: warnURL, mode: .full)
-        check("OC validate warns when legacy manual dual-display args coexist with garnet-dual-display=1",
+        check("OC validate warns when legacy manual dual-display args coexist and marks garnet-dual-display=1 redundant info",
               warnRep.valid
+              && warnRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" })
               && warnRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display-legacy]" }))
+
+        let dmubOverrideURL = ddDir.appendingPathComponent("config-dd-dmuboff.plist")
+        try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dmubcmd=0"), to: dmubOverrideURL)
+        let dmubOverrideRep = try OpenCoreValidator.validate(configURL: dmubOverrideURL, mode: .full)
+        check("OC validate does not warn on independent garnet-dmubcmd=0 as redundant legacy arg",
+              dmubOverrideRep.valid
+              && !dmubOverrideRep.findings.contains(where: { $0.keyPath == "NVRAM.boot-args[garnet-dual-display-legacy]" })
+              && dmubOverrideRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dmubcmd]" }))
 
         let badValURL = ddDir.appendingPathComponent("config-dd-badval.plist")
         try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dual-display=2"), to: badValURL)
@@ -3456,11 +4121,13 @@ struct GarnetCoreTestsRunner {
               badValRep.valid
               && badValRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" }))
 
-        // 4. restore-oc --strip-only removes garnet-dual-display=1 and legacy manual dual-display tokens.
-        _ = try OpenCoreValidator.restore(targetURL: warnURL, stripOnly: true)
-        let dualAfterStrip = try OpenCoreValidator.readExperimentalDualDisplay(configURL: warnURL)
-        check("restore --strip-only strips garnet-dual-display and legacy dual-display tokens",
-              !dualAfterStrip)
+        // 4. restore-oc --strip-only removes garnet-dual-display=* and legacy manual dual-display tokens.
+        _ = try OpenCoreValidator.restore(targetURL: cfgURL, stripOnly: true)
+        let strippedRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let strippedArgs = ((((strippedRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["boot-args"] as? String ?? "")
+        let dualAfterStrip = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
+        check("restore --strip-only strips garnet-dual-display=0 and restores default-ON reading",
+              !strippedArgs.contains("garnet-dual-display") && dualAfterStrip)
 
         // 5. DiagnosticsManager.collectStatus parses Garnet,DualDisplay* IORegistry telemetry cleanly.
         let mock = MockCommandRunner()
@@ -3500,6 +4167,493 @@ struct GarnetCoreTestsRunner {
               absentRep.dualDisplay.enabled == nil
               && absentRep.dualDisplay.state == nil
               && absentRep.dualDisplay.badge == "Off")
+
+        // 6. OpenCoreValidator dual-display copy uses DP / HDMI (not DP + HDMI)
+        let ddWarnFinding = disableRes.report.findings.first(where: { $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" })
+        let ddKillSwitches = OpenCoreValidator.emergencyKillSwitchesText()
+        let ddSampleSnippet = OpenCoreValidator.sampleConfigSnippet(mode: .full)
+        check("OpenCoreValidator dual-display findings and kill-switch copy advertise DP / HDMI",
+              (ddWarnFinding?.message.contains("DP / HDMI") ?? false)
+              && !(ddWarnFinding?.message.contains("DP + HDMI") ?? true)
+              && ddKillSwitches.contains("DP / HDMI")
+              && !ddKillSwitches.contains("DP + HDMI")
+              && !ddSampleSnippet.contains("DP + HDMI"))
+    }
+
+    static func runDiagnosticsProcessAndTraceTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+
+        // 1. IORegistry GPU user client parsing + object-ID deduplication across overlapping dumps.
+        let accelDump = """
+        +-o GarnetAccelerator  <class GarnetAccelerator, id 0x1000004f9, registered, matched, active>
+          | {
+          |   "Garnet,DisplayActive" = Yes
+          | }
+          +-o IOAccelDevice2  <class IOAccelDevice2, id 0x100000801, !registered, !matched, active>
+          |   {
+          |     "IOUserClientCreator" = "pid 204, WindowServer"
+          |   }
+          +-o IOAccelDevice2  <class IOAccelDevice2, id 0x100000802, !registered, !matched, active>
+          |   {
+          |     "IOUserClientCreator" = "pid 901, SampleApp Helpe"
+          |   }
+          +-o IOAccelGarnetNativeClient  <class IOAccelGarnetNativeClient, id 0x100000803, !registered, !matched, active>
+          |   {
+          |     "IOUserClientCreator" = "pid 901, SampleApp Helpe"
+          |   }
+        """
+        let nativeDump = """
+        +-o IOAccelGarnetNativeClient  <class IOAccelGarnetNativeClient, id 0x100000803, !registered, !matched, active>
+          {
+            "IOUserClientCreator" = "pid 901, SampleApp Helpe"
+          }
+        +-o IOAccelGarnetNativeClient  <class IOAccelGarnetNativeClient, id 0x100000804, !registered, !matched, active>
+          {
+            "IOUserClientCreator" = "pid 789, my-metal-tool"
+          }
+        """
+        let driverClientDump = """
+        +-o GarnetUserClient  <class GarnetUserClient, id 0x100000805, !registered, !matched, active>
+          {
+            "IOUserClientCreator" = "pid 9999, exited-tool"
+          }
+        """
+
+        let parsedClients = DiagnosticsManager.parseGPUUserClients(fromIoregOutputs: [
+            accelDump, nativeDump, driverClientDump
+        ])
+        check("parseGPUUserClients deduplicates shared registry IDs and aggregates classes per PID",
+              parsedClients.count == 4
+              && parsedClients[204]?.totalClients == 1
+              && parsedClients[204]?.clientClassCounts["IOAccelDevice2"] == 1
+              && parsedClients[901]?.totalClients == 2
+              && parsedClients[901]?.clientClassCounts["IOAccelDevice2"] == 1
+              && parsedClients[901]?.clientClassCounts["IOAccelGarnetNativeClient"] == 1
+              && parsedClients[789]?.clientClassCounts["IOAccelGarnetNativeClient"] == 1
+              && parsedClients[9999]?.creatorName == "exited-tool")
+
+        // 2. exportSanitizedDiagnostics includes GPU clients, core, top CPU, and active GUI rows without path/arg leaks.
+        let diagRoot = tempRoot.appendingPathComponent("diag-proc-vis")
+        try fm.createDirectory(at: diagRoot, withIntermediateDirectories: true)
+        let mock = MockCommandRunner()
+        mock.accelIoreg = accelDump
+        mock.nativeClientIoreg = nativeDump
+        mock.driverUserClientIoreg = driverClientDump
+        mock.psStdout = """
+          PID  PPID  %CPU %MEM      ETIME COMM
+          204     1   4.5  1.8   01:23:45 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+          456     1   0.0  0.1   01:00:00 /usr/sbin/unrelated
+          789     1   0.0  0.8   00:05:00 /Users/alice/private-folder/my-metal-tool
+          901   871   8.4  2.1   00:15:09 /Applications/SampleApp.app/Contents/Frameworks/SampleApp Helper (GPU).app/Contents/MacOS/SampleApp Helper (GPU)
+          950     1  14.2  0.4   00:02:00 /usr/local/bin/busy-worker
+          960     1   0.0  0.6   00:30:00 /Applications/DesktopViewer.app/Contents/MacOS/DesktopViewer
+        """
+        let env = HostEnvironment(sysRoot: diagRoot, runner: mock, effectiveUID: 501)
+        let archiveURL = diagRoot.appendingPathComponent("proc-diag.tar.gz")
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: archiveURL, env: env)
+        let extractDir = diagRoot.appendingPathComponent("extract")
+        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        let untarRes = runSystemTar(["-xzf", archiveURL.path, "-C", extractDir.path])
+        let psText = (try? String(contentsOf: extractDir.appendingPathComponent("processes.txt"), encoding: .utf8)) ?? ""
+
+        let usedAccelLongFlag = mock.calls.contains {
+            $0.exe == "/usr/sbin/ioreg" && $0.args.contains("GarnetAccelerator") && $0.args.contains("-l")
+        }
+        let usedSafePsCols = mock.calls.contains {
+            $0.exe == "/bin/ps"
+            && $0.args.contains("-axww")
+            && $0.args.contains("pid,ppid,pcpu,pmem,etime,comm")
+            && !$0.args.contains(where: { $0.contains("args") || $0.contains("command") })
+        }
+        check("export-diag processes.txt exposes GPU clients, core, top CPU, and GUI apps without leaking paths/args",
+              untarRes.exitCode == 0
+              && usedAccelLongFlag
+              && usedSafePsCols
+              && psText.contains("WindowServer")
+              && psText.contains("SampleApp Helper (GPU)")
+              && psText.contains("my-metal-tool")
+              && psText.contains("busy-worker")
+              && psText.contains("DesktopViewer")
+              && psText.contains("exited-tool (exited)")
+              && psText.contains("IOAccelDevice2(1)")
+              && psText.contains("IOAccelGarnetNativeClient(1)")
+              && !psText.contains("unrelated")
+              && !psText.contains("/Users/alice")
+              && !psText.contains("private-folder")
+              && !psText.contains("/Applications/SampleApp.app"))
+
+        // 3. GarnetTracePerfetto 64-byte record decode + Perfetto wire verification for pid==0 and non-zero pid.
+        var rawRec = Data()
+        appendLE64(&rawRec, 2_000_000)  // gpu_tsc_ticks
+        appendLE64(&rawRec, 5_000_000)  // host_abs_ns
+        appendLE64(&rawRec, 42)         // seqno
+        appendLE64(&rawRec, 12)         // arg0 (vmid)
+        appendLE64(&rawRec, 2)          // arg1 (nIbs)
+        appendLE32(&rawRec, 1)          // event_type = GFX_SUBMIT
+        appendLE32(&rawRec, 0)          // engine_id
+        appendLE32(&rawRec, 52)         // session_id
+        appendLE32(&rawRec, 901)        // pid
+        appendLE32(&rawRec, 0)          // flags
+        appendLE32(&rawRec, 0)          // reserved
+        let decoded = GarnetTracePerfetto.decodeTraceRecord(Array(rawRec), offset: 0)
+        let truncated = GarnetTracePerfetto.decodeTraceRecord(Array(rawRec.prefix(63)), offset: 0)
+        check("GarnetTracePerfetto decodes 64-byte record with non-zero pid and rejects short buffer",
+              decoded?.seqno == 42
+              && decoded?.sessionId == 52
+              && decoded?.pid == 901
+              && decoded?.eventType == 1
+              && truncated == nil)
+
+        // Minimal protobuf wire scanner for verifying emitted TracePackets.
+        func readVarint(_ bytes: [UInt8], _ pos: inout Int) -> UInt64? {
+            var val: UInt64 = 0
+            var shift: UInt64 = 0
+            while pos < bytes.count {
+                let b = bytes[pos]
+                pos += 1
+                val |= UInt64(b & 0x7F) << shift
+                if (b & 0x80) == 0 { return val }
+                shift += 7
+                if shift >= 64 { return nil }
+            }
+            return nil
+        }
+
+        struct RawProtoField {
+            let field: UInt64
+            let wire: UInt64
+            let varint: UInt64
+            let data: [UInt8]
+        }
+
+        func parseFields(_ bytes: [UInt8]) -> [RawProtoField] {
+            var out: [RawProtoField] = []
+            var pos = 0
+            while pos < bytes.count {
+                guard let tag = readVarint(bytes, &pos) else { break }
+                let field = tag >> 3
+                let wire = tag & 0x7
+                if wire == 0 {
+                    guard let v = readVarint(bytes, &pos) else { break }
+                    out.append(RawProtoField(field: field, wire: wire, varint: v, data: []))
+                } else if wire == 2 {
+                    guard let len = readVarint(bytes, &pos) else { break }
+                    let n = Int(len)
+                    guard n >= 0, pos + n <= bytes.count else { break }
+                    let slice = Array(bytes[pos..<(pos + n)])
+                    pos += n
+                    out.append(RawProtoField(field: field, wire: wire, varint: 0, data: slice))
+                } else {
+                    break
+                }
+            }
+            return out
+        }
+
+        struct DecodedTrackDesc {
+            let uuid: UInt64
+            let name: String?
+        }
+
+        struct DecodedProcDesc {
+            let uuid: UInt64
+            let pid: UInt64
+            let name: String?
+        }
+
+        struct DecodedTraceSummary {
+            var trackDescriptors: [DecodedTrackDesc] = []
+            var processDescriptors: [DecodedProcDesc] = []
+            var eventAnnotations: [[String: String]] = []
+        }
+
+        func decodeTrace(_ data: Data) -> DecodedTraceSummary {
+            var summary = DecodedTraceSummary()
+            for top in parseFields(Array(data)) where top.field == 1 && top.wire == 2 {
+                for pktField in parseFields(top.data) {
+                    if pktField.field == 60 && pktField.wire == 2 {
+                        let tdFields = parseFields(pktField.data)
+                        let uuid = tdFields.first(where: { $0.field == 1 && $0.wire == 0 })?.varint ?? 0
+                        if let procField = tdFields.first(where: { $0.field == 3 && $0.wire == 2 }) {
+                            let pdFields = parseFields(procField.data)
+                            let pid = pdFields.first(where: { $0.field == 1 && $0.wire == 0 })?.varint ?? 0
+                            let pname = pdFields.first(where: { $0.field == 6 && $0.wire == 2 })
+                                .map { String(decoding: $0.data, as: UTF8.self) }
+                            summary.processDescriptors.append(DecodedProcDesc(uuid: uuid, pid: pid, name: pname))
+                        } else {
+                            let tname = tdFields.first(where: { $0.field == 2 && $0.wire == 2 })
+                                .map { String(decoding: $0.data, as: UTF8.self) }
+                            summary.trackDescriptors.append(DecodedTrackDesc(uuid: uuid, name: tname))
+                        }
+                    } else if pktField.field == 11 && pktField.wire == 2 {
+                        var anns: [String: String] = [:]
+                        for evField in parseFields(pktField.data) where evField.field == 4 && evField.wire == 2 {
+                            let daFields = parseFields(evField.data)
+                            guard let nameBytes = daFields.first(where: { $0.field == 10 && $0.wire == 2 })?.data else {
+                                continue
+                            }
+                            let key = String(decoding: nameBytes, as: UTF8.self)
+                            if let u = daFields.first(where: { $0.field == 3 && $0.wire == 0 })?.varint {
+                                anns[key] = String(u)
+                            } else if let s = daFields.first(where: { $0.field == 6 && $0.wire == 2 })?.data {
+                                anns[key] = String(decoding: s, as: UTF8.self)
+                            }
+                        }
+                        summary.eventAnnotations.append(anns)
+                    }
+                }
+            }
+            return summary
+        }
+
+        // 3a. pid == 0 stays backward-compatible (no ProcessDescriptor, no process_name annotation).
+        var legacySession = GarnetTracePerfettoSession(initialProcessNames: [204: "WindowServer"])
+        var legacyOut = Data()
+        let legacyRec = GarnetTraceRecord(seqno: 1, arg0: 8, arg1: 2, eventType: 1, engineId: 0, sessionId: 1, pid: 0)
+        legacySession.emit(record: legacyRec, tsNs: 1_000, dropped: false, into: &legacyOut)
+        let legacyDecoded = decodeTrace(legacyOut)
+        check("GarnetTracePerfetto keeps pid==0 backward-compatible with zero ProcessDescriptors",
+              legacyDecoded.trackDescriptors.count == 1
+              && legacyDecoded.trackDescriptors[0].uuid == 0x1000
+              && legacyDecoded.processDescriptors.isEmpty
+              && legacyDecoded.eventAnnotations.count == 1
+              && legacyDecoded.eventAnnotations[0]["pid"] == "0"
+              && legacyDecoded.eventAnnotations[0]["process_name"] == nil)
+
+        // 3b. Non-zero pid emits deduplicated ProcessDescriptors + process_name annotations + cached dynamic lookup.
+        let traceMock = MockCommandRunner()
+        traceMock.psStdout = "  204 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n"
+        traceMock.psByPid["901"] = "/Applications/SampleApp.app/Contents/Frameworks/SampleApp Helper (GPU).app/Contents/MacOS/SampleApp Helper (GPU)"
+        let initialMap = GarnetTracePerfetto.collectProcessNameMap(runner: traceMock)
+        var activeSession = GarnetTracePerfettoSession(initialProcessNames: initialMap)
+        var activeOut = Data()
+
+        let recWs1 = GarnetTraceRecord(seqno: 10, arg0: 8, arg1: 2, eventType: 1, engineId: 0, sessionId: 1, pid: 204)
+        let recWs2 = GarnetTraceRecord(seqno: 11, arg0: 8, arg1: 2, eventType: 1, engineId: 0, sessionId: 1, pid: 204)
+        let recDyn = GarnetTraceRecord(seqno: 12, arg0: 12, arg1: 3, eventType: 1, engineId: 0, sessionId: 52, pid: 901)
+        let recGone1 = GarnetTraceRecord(seqno: 13, arg0: 13, arg1: 1, eventType: 1, engineId: 0, sessionId: 53, pid: 4242)
+        let recGone2 = GarnetTraceRecord(seqno: 14, arg0: 13, arg1: 1, eventType: 1, engineId: 0, sessionId: 53, pid: 4242)
+
+        activeSession.emit(record: recWs1, tsNs: 10_000, dropped: false, into: &activeOut, runner: traceMock)
+        activeSession.emit(record: recWs2, tsNs: 20_000, dropped: false, into: &activeOut, runner: traceMock)
+        activeSession.emit(record: recDyn, tsNs: 30_000, dropped: false, into: &activeOut, runner: traceMock)
+        activeSession.emit(record: recGone1, tsNs: 40_000, dropped: false, into: &activeOut, runner: traceMock)
+        activeSession.emit(record: recGone2, tsNs: 50_000, dropped: false, into: &activeOut, runner: traceMock)
+
+        let activeDecoded = decodeTrace(activeOut)
+        let goneLookupCount = traceMock.calls.filter { $0.exe == "/bin/ps" && $0.args.contains("4242") }.count
+        check("GarnetTracePerfetto emits ProcessDescriptors, process_name annotations, and caches dynamic lookups",
+              activeDecoded.trackDescriptors.count == 1
+              && activeDecoded.processDescriptors.count == 3
+              && activeDecoded.processDescriptors.contains(where: { $0.pid == 204 && $0.name == "WindowServer" && $0.uuid == GarnetTracePerfetto.processTrackUuid(forPid: 204) })
+              && activeDecoded.processDescriptors.contains(where: { $0.pid == 901 && $0.name == "SampleApp Helper (GPU)" })
+              && activeDecoded.processDescriptors.contains(where: { $0.pid == 4242 && $0.name == "pid-4242" })
+              && activeDecoded.eventAnnotations.count == 5
+              && activeDecoded.eventAnnotations[0]["pid"] == "204"
+              && activeDecoded.eventAnnotations[0]["process_name"] == "WindowServer"
+              && activeDecoded.eventAnnotations[1]["process_name"] == "WindowServer"
+              && activeDecoded.eventAnnotations[2]["pid"] == "901"
+              && activeDecoded.eventAnnotations[2]["process_name"] == "SampleApp Helper (GPU)"
+              && activeDecoded.eventAnnotations[3]["pid"] == "4242"
+              && activeDecoded.eventAnnotations[3]["process_name"] == nil
+              && goneLookupCount == 1)
+    }
+
+    static func runDiagnosticsProvenanceAndRecoveryTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("diag-prov-recovery")
+        let nativeDir = root.appendingPathComponent("Library/Application Support/Garnet/native")
+        let logsDir = root.appendingPathComponent("Library/Logs/Garnet")
+        let reportsDir = root.appendingPathComponent("Library/Logs/DiagnosticReports")
+        try fm.createDirectory(at: nativeDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: reportsDir, withIntermediateDirectories: true)
+
+        let manifestURL = nativeDir.appendingPathComponent("MANIFEST.txt")
+        let mock = MockCommandRunner()
+        let env = HostEnvironment(sysRoot: root, runner: mock, effectiveUID: 501)
+
+        // 1. MANIFEST.txt build provenance parsing (unbundled vs bundled vs legacy manifest) + status.json round-trip
+        let alphaManifest = """
+        FORMAT=garnet-delivery-v1
+        GARNET_VERSION=0.2.5
+        AMFIANCHOR_BUNDLED=0
+        #
+        # Payload and build provenance
+        REPOSITORY=ef9233e
+        BUILD_UTC=2026-12-05T10:45:05Z
+        """
+        try alphaManifest.write(to: manifestURL, atomically: true, encoding: .utf8)
+        let alphaStatus = DiagnosticsManager.collectStatus(env: env)
+        check("collectStatus parses REPOSITORY, BUILD_UTC, and AMFIANCHOR_BUNDLED=0 from installed MANIFEST.txt",
+              alphaStatus.installedVersion == "0.2.5"
+              && alphaStatus.installedRepository == "ef9233e"
+              && alphaStatus.installedBuildUTC == "2026-12-05T10:45:05Z"
+              && alphaStatus.installedAmfiAnchorBundled == false)
+
+        let legacyManifest = """
+        FORMAT=garnet-delivery-v1
+        GARNET_VERSION=0.2.0
+        """
+        try legacyManifest.write(to: manifestURL, atomically: true, encoding: .utf8)
+        let legacyManifestStatus = DiagnosticsManager.collectStatus(env: env)
+        check("collectStatus leaves provenance fields nil on older manifests lacking REPOSITORY/BUILD_UTC/AMFIANCHOR_BUNDLED",
+              legacyManifestStatus.installedVersion == "0.2.0"
+              && legacyManifestStatus.installedRepository == nil
+              && legacyManifestStatus.installedBuildUTC == nil
+              && legacyManifestStatus.installedAmfiAnchorBundled == nil)
+
+        let bundledManifest = """
+        FORMAT=garnet-delivery-v1
+        GARNET_VERSION=0.2.5
+        AMFIANCHOR_BUNDLED=1
+        REPOSITORY=73c3cb7
+        BUILD_UTC=2026-12-08T05:17:00Z
+        """
+        try bundledManifest.write(to: manifestURL, atomically: true, encoding: .utf8)
+        let bundledStatus = DiagnosticsManager.collectStatus(env: env)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let statusData = try enc.encode(bundledStatus)
+        let statusObj = (try JSONSerialization.jsonObject(with: statusData) as? [String: Any]) ?? [:]
+        var strippedObj = statusObj
+        strippedObj.removeValue(forKey: "installedRepository")
+        strippedObj.removeValue(forKey: "installedBuildUTC")
+        strippedObj.removeValue(forKey: "installedAmfiAnchorBundled")
+        let strippedData = try JSONSerialization.data(withJSONObject: strippedObj)
+        let decodedLegacy = try JSONDecoder().decode(RuntimeStatusReport.self, from: strippedData)
+        check("status.json exposes additive provenance fields while staying backward-compatible with older schemas",
+              bundledStatus.installedRepository == "73c3cb7"
+              && bundledStatus.installedBuildUTC == "2026-12-08T05:17:00Z"
+              && bundledStatus.installedAmfiAnchorBundled == true
+              && (statusObj["installedVersion"] as? String) == "0.2.5"
+              && (statusObj["installedRepository"] as? String) == "73c3cb7"
+              && (statusObj["installedBuildUTC"] as? String) == "2026-12-08T05:17:00Z"
+              && (statusObj["installedAmfiAnchorBundled"] as? Bool) == true
+              && decodedLegacy.installedVersion == "0.2.5"
+              && decodedLegacy.installedRepository == nil
+              && decodedLegacy.installedBuildUTC == nil
+              && decodedLegacy.installedAmfiAnchorBundled == nil)
+
+        // 2. Failed-boot diagnostics capture: 24h log history (1 MiB cap + sanitization),
+        //    kernel-logs-15m kernel predicate, recovery stdout/stderr (symlink-safe),
+        //    Garnet NVRAM keys, and sanitized recent DiagnosticReports.
+        try "recovery stdout for /Users/alice/secret\n".write(
+            to: logsDir.appendingPathComponent("recovery.stdout"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let symRecoveryTarget = tempRoot.appendingPathComponent("recovery-symlink-target.txt")
+        try "must-not-follow-symlink\n".write(to: symRecoveryTarget, atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(
+            at: logsDir.appendingPathComponent("recovery.stderr"),
+            withDestinationURL: symRecoveryTarget
+        )
+
+        let wsReport = reportsDir.appendingPathComponent("WindowServer-2026-12-08-120102.ips")
+        let panicReport = reportsDir.appendingPathComponent("panic-full-2026-12-08-115900.ips")
+        let garnetReport = reportsDir.appendingPathComponent("Garnet-2026-12-08-115800.crash")
+        let safariReport = reportsDir.appendingPathComponent("Safari-2026-12-08-120500.ips")
+        let symReport = reportsDir.appendingPathComponent("WindowServer-symlink.ips")
+
+        try #"{"app_name":"WindowServer","bug_type":"309","crashReporterKey":"DEADBEEF-1111-2222-3333-444444444444","procPath":"\/Users\/alice\/MyApp","shared":"\/Users\/Shared\/Garnet"}"#
+            .appending("\nTermination Reason: Namespace CODESIGNING, Code 2\n")
+            .write(to: wsReport, atomically: true, encoding: .utf8)
+        try """
+        panic(cpu 0 caller 0xffffff8000123456): AMFI violation
+        Anonymous UUID: 99999999-AAAA-BBBB-CCCC-DDDDDDDDDDDD
+        Path: /Users/bob/private/tool
+        """.write(to: panicReport, atomically: true, encoding: .utf8)
+        try """
+        Process: Garnet [1184]
+        Exception Type: EXC_BAD_ACCESS
+        """.write(to: garnetReport, atomically: true, encoding: .utf8)
+        try "unrelated safari report\n".write(to: safariReport, atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(at: symReport, withDestinationURL: symRecoveryTarget)
+
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_796_731_262)], ofItemAtPath: wsReport.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_796_731_140)], ofItemAtPath: panicReport.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_796_731_080)], ofItemAtPath: garnetReport.path)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_796_731_500)], ofItemAtPath: safariReport.path)
+
+        mock.nvramWatchdogValue = "2%00"
+        mock.nvramRecoverActionValue = "safe-uninstall%00"
+        mock.nvramRecoverEspStatusValue = nil
+        mock.logBootHistory24hStdout = "EARLY-SENTINEL-LINE\n"
+            + String(repeating: "A", count: 1_150_000)
+            + "\n2026-12-08 AMFIAnchor loaded for /Users/alice/test\n"
+        mock.calls.removeAll()
+
+        let archiveURL = root.appendingPathComponent("recovery-diag.tar.gz")
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: archiveURL, env: env)
+        let extractDir = root.appendingPathComponent("extract")
+        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        let untarRes = runSystemTar(["-xzf", archiveURL.path, "-C", extractDir.path])
+
+        let kernel15mCall = mock.calls.first(where: { $0.exe == "/usr/bin/log" && $0.args.contains("15m") })
+        let boot24hCall = mock.calls.first(where: { $0.exe == "/usr/bin/log" && $0.args.contains("24h") })
+        let boot24hPred = boot24hCall?.args.last ?? ""
+        let bootHistoryText = (try? String(contentsOf: extractDir.appendingPathComponent("boot-history-24h.txt"), encoding: .utf8)) ?? ""
+        let recStdoutText = (try? String(contentsOf: extractDir.appendingPathComponent("recovery.stdout"), encoding: .utf8)) ?? ""
+        let recStderrAbsent = !fm.fileExists(atPath: extractDir.appendingPathComponent("recovery.stderr").path)
+        let nvramText = (try? String(contentsOf: extractDir.appendingPathComponent("garnet-nvram.txt"), encoding: .utf8)) ?? ""
+        let diagReportsText = (try? String(contentsOf: extractDir.appendingPathComponent("diagnostic-reports.txt"), encoding: .utf8)) ?? ""
+        let archivedStatusData = try Data(contentsOf: extractDir.appendingPathComponent("status.json"))
+        let archivedStatus = try JSONDecoder().decode(RuntimeStatusReport.self, from: archivedStatusData)
+
+        check("exportSanitizedDiagnostics captures 24h boot history capped to 1 MiB, kernel-filtered 15m logs, and status.json provenance",
+              untarRes.exitCode == 0
+              && (kernel15mCall?.args.last?.contains("process == \"kernel\"") ?? false)
+              && (boot24hCall?.args.contains("--style") ?? false)
+              && (boot24hCall?.args.contains("compact") ?? false)
+              && (boot24hCall?.args.contains("--info") ?? false)
+              && boot24hPred.contains("process == \"kernel\"")
+              && boot24hPred.contains("displaypipe")
+              && boot24hPred.contains("process == \"amfid\"")
+              && boot24hPred.contains("process == \"WindowServer\"")
+              && boot24hPred.contains("signature")
+              && bootHistoryText.hasPrefix("[truncated to last 1048576 bytes]\n")
+              && !bootHistoryText.contains("EARLY-SENTINEL-LINE")
+              && bootHistoryText.contains("AMFIAnchor loaded for /Users/<USER>/test")
+              && !bootHistoryText.contains("/Users/alice")
+              && bootHistoryText.utf8.count <= (1024 * 1024 + 128)
+              && archivedStatus.installedRepository == "73c3cb7"
+              && archivedStatus.installedBuildUTC == "2026-12-08T05:17:00Z"
+              && archivedStatus.installedAmfiAnchorBundled == true)
+
+        let wsIdx = diagReportsText.range(of: "WindowServer-2026-12-08-120102.ips")?.lowerBound
+        let panicIdx = diagReportsText.range(of: "panic-full-2026-12-08-115900.ips")?.lowerBound
+        let garnetIdx = diagReportsText.range(of: "Garnet-2026-12-08-115800.crash")?.lowerBound
+        let orderedNewestFirst: Bool
+        if let wsIdx, let panicIdx, let garnetIdx {
+            orderedNewestFirst = wsIdx < panicIdx && panicIdx < garnetIdx
+        } else {
+            orderedNewestFirst = false
+        }
+
+        check("exportSanitizedDiagnostics captures recovery logs (symlink-safe), Garnet NVRAM keys, and sanitized DiagnosticReports",
+              recStdoutText.contains("/Users/<USER>/secret")
+              && !recStdoutText.contains("/Users/alice")
+              && recStderrAbsent
+              && nvramText.contains(DiagnosticsManager.bootWatchdogNVRAMKey)
+              && nvramText.contains("2%00")
+              && nvramText.contains(DiagnosticsManager.recoverActionNVRAMKey)
+              && nvramText.contains("safe-uninstall%00")
+              && nvramText.contains(DiagnosticsManager.recoverEspStatusNVRAMKey)
+              && nvramText.contains("exit=1")
+              && orderedNewestFirst
+              && !diagReportsText.contains("Safari-2026-12-08-120500.ips")
+              && !diagReportsText.contains("WindowServer-symlink.ips")
+              && !diagReportsText.contains("must-not-follow-symlink")
+              && diagReportsText.contains("Namespace CODESIGNING")
+              && diagReportsText.contains("panic(cpu 0")
+              && diagReportsText.contains("EXC_BAD_ACCESS")
+              && diagReportsText.contains(#"\/Users\/Shared\/Garnet"#)
+              && diagReportsText.contains(#"\/Users\/<USER>\/MyApp"#)
+              && !diagReportsText.contains("alice")
+              && !diagReportsText.contains("/Users/bob")
+              && !diagReportsText.contains("DEADBEEF-1111-2222-3333-444444444444")
+              && !diagReportsText.contains("99999999-AAAA-BBBB-CCCC-DDDDDDDDDDDD"))
     }
 
     static func runSIP0003AndRebuildAuxTests(tempRoot: URL) throws {
@@ -3520,9 +4674,9 @@ struct GarnetCoreTestsRunner {
         let recNoLilu = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: caPayload, trustAnchorEnabled: true)
         check("AMFIAnchor auto-rec falls back to legacy when Lilu.kext is absent", recNoLilu.mode == .legacy)
 
-        try fm.createDirectory(at: kextsDir.appendingPathComponent("Lilu.kext/Contents"), withIntermediateDirectories: true)
-        let recWithLilu = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: caPayload, trustAnchorEnabled: true)
-        check("AMFIAnchor auto-rec selects .anchor when CA payload + Lilu.kext + AMFIAnchor.kext are present", recWithLilu.mode == .anchor)
+        try writeDummyLiluKext(at: kextsDir.appendingPathComponent("Lilu.kext"), shortVersion: "1.7.2")
+        let recWithLilu = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: caPayload, trustAnchorEnabled: true, hostBuildVersion: "25G332")
+        check("AMFIAnchor auto-rec selects .anchor when CA payload + Lilu.kext >= 1.7.2 + AMFIAnchor.kext are present", recWithLilu.mode == .anchor)
 
         let recAdHoc = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: nil, trustAnchorEnabled: false)
         check("AMFIAnchor auto-rec selects .legacy for ad-hoc payload even when Lilu.kext is present", recAdHoc.mode == .legacy)
@@ -3706,8 +4860,7 @@ struct GarnetCoreTestsRunner {
         let ocDir = root.appendingPathComponent("EFI/OC")
         let kextsDir = ocDir.appendingPathComponent("Kexts")
         try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: kextsDir.appendingPathComponent("Lilu.kext/Contents/MacOS"), withIntermediateDirectories: true)
-        try Data("lilu".utf8).write(to: kextsDir.appendingPathComponent("Lilu.kext/Contents/MacOS/Lilu"))
+        try writeDummyLiluKext(at: kextsDir.appendingPathComponent("Lilu.kext"), shortVersion: "1.7.2")
 
         let cfgURL = ocDir.appendingPathComponent("config.plist")
         try writePlist(makeOCPlist(exts: [("GarnetPCIBarCompat.kext", true), ("Lilu.kext", true), ("VirtualSMC.kext", true)], csrHex: "03000000", bootArgs: "-v keepsyms=1 amfi=0x80"), to: cfgURL)
@@ -3771,10 +4924,12 @@ struct GarnetCoreTestsRunner {
         do { try OpenCoreValidator.verifyBootKCLateBindKext(at: badLiluLinkKext, expectedBundleID: "org.garnet.driver", expectedExecutable: "Garnet") } catch { refusedLiluLink = true }
         check("BootKC gate refuses core kext linking as.vit9696.Lilu", refusedLiluLink)
 
-        // 2. Valid BootKC late-bind Garnet.kext + GarnetAccel.kext pass configure & validate with csr-active-config = 0x00000000
+        // 2. Valid BootKC late-bind Garnet.kext + GarnetHDAU.kext + GarnetAccel.kext pass configure & validate with csr-active-config = 0x00000000
         let gKext = bootkcDir.appendingPathComponent("Garnet.kext")
+        let hKext = bootkcDir.appendingPathComponent("GarnetHDAU.kext")
         let aKext = bootkcDir.appendingPathComponent("GarnetAccel.kext")
         try fm.createDirectory(at: gKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: hKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: aKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
         try writePlist([
             "CFBundleIdentifier": "org.garnet.driver",
@@ -3783,6 +4938,13 @@ struct GarnetCoreTestsRunner {
             "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
         ], to: gKext.appendingPathComponent("Contents/Info.plist"))
         try Data("garnet-bootkc".utf8).write(to: gKext.appendingPathComponent("Contents/MacOS/Garnet"))
+        try writePlist([
+            "CFBundleIdentifier": "org.garnet.hdau",
+            "CFBundleExecutable": "GarnetHDAU",
+            "GarnetBootKCLateBind": true,
+            "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
+        ], to: hKext.appendingPathComponent("Contents/Info.plist"))
+        try Data("hdau-bootkc".utf8).write(to: hKext.appendingPathComponent("Contents/MacOS/GarnetHDAU"))
         try writePlist([
             "CFBundleIdentifier": "org.garnet.accel",
             "CFBundleExecutable": "GarnetAccel",
@@ -3806,8 +4968,9 @@ struct GarnetCoreTestsRunner {
         let enabledEntries = kAdd.filter { ($0["Enabled"] as? Bool) == true }
         let enabledNames = enabledEntries.compactMap { $0["BundlePath"] as? String }
         let garnetEntry = enabledEntries.first { ($0["BundlePath"] as? String) == "Garnet.kext" }
+        let hdauEntry = enabledEntries.first { ($0["BundlePath"] as? String) == "GarnetHDAU.kext" }
         let accelEntry = enabledEntries.first { ($0["BundlePath"] as? String) == "GarnetAccel.kext" }
-        check("BootKC configure stages Garnet + GarnetAccel in exact order with kernel bounds, strips amfi=0x80, and sets csr-active-config = 0x00000000",
+        check("BootKC configure stages Garnet + GarnetHDAU + GarnetAccel in exact order with kernel bounds, strips amfi=0x80, and sets csr-active-config = 0x00000000",
               cfgRes.report.valid
               && cfgRes.installMode == .bootkc
               && cfgRes.bootKCGarnetInstalledPath != nil
@@ -3816,6 +4979,8 @@ struct GarnetCoreTestsRunner {
               && !bootArgsOut.contains("amfi=0x80")
               && (garnetEntry?["MinKernel"] as? String) == "24.0.0"
               && (garnetEntry?["MaxKernel"] as? String) == "25.99.99"
+              && (hdauEntry?["MinKernel"] as? String) == "24.0.0"
+              && (hdauEntry?["MaxKernel"] as? String) == "25.99.99"
               && (accelEntry?["MinKernel"] as? String) == "24.0.0"
               && (accelEntry?["MaxKernel"] as? String) == "25.99.99"
               && enabledNames == [
@@ -3825,6 +4990,7 @@ struct GarnetCoreTestsRunner {
                   "VirtualSMC.kext",
                   "GarnetPCIBarCompat.kext",
                   "Garnet.kext",
+                  "GarnetHDAU.kext",
                   "GarnetAccel.kext"
               ])
 
@@ -3844,11 +5010,12 @@ struct GarnetCoreTestsRunner {
               && afterPowerCSR == Data([0x00, 0x00, 0x00, 0x00])
               && afterPowerKexts == enabledNames)
 
-        // 3. Restore removes verified BootKC Garnet.kext + GarnetAccel.kext while preserving Lilu + AMFIAnchor
+        // 3. Restore removes verified BootKC Garnet.kext + GarnetHDAU.kext + GarnetAccel.kext while preserving Lilu + AMFIAnchor
         let restRes = try OpenCoreValidator.restore(targetURL: cfgURL, stripOnly: true)
-        check("OC restore removes BootKC Garnet.kext & GarnetAccel.kext while preserving Lilu/AMFIAnchor",
+        check("OC restore removes BootKC Garnet.kext, GarnetHDAU.kext & GarnetAccel.kext while preserving Lilu/AMFIAnchor",
               restRes.stripOnly
               && !fm.fileExists(atPath: kextsDir.appendingPathComponent("Garnet.kext").path)
+              && !fm.fileExists(atPath: kextsDir.appendingPathComponent("GarnetHDAU.kext").path)
               && !fm.fileExists(atPath: kextsDir.appendingPathComponent("GarnetAccel.kext").path)
               && fm.fileExists(atPath: kextsDir.appendingPathComponent("Lilu.kext").path)
               && fm.fileExists(atPath: kextsDir.appendingPathComponent("AMFIAnchor.kext").path))
@@ -3867,6 +5034,10 @@ struct GarnetCoreTestsRunner {
         mock.csrutilStatus = "System Integrity Protection status: enabled."
         mock.csrutilAuthRootStatus = "Authenticated Root status: enabled\n"
         let env = HostEnvironment(sysRoot: sysRoot, bootKCPath: "/kcs/BootKernelExtensions.kc", systemKCPath: "/kcs/SystemKernelExtensions.kc", runner: mock, effectiveUID: 501)
+        mock.optionsIoreg = "\"boot-args\" = \"-v\""
+        check("Status reports Full SIP without an NVRAM override",
+              env.readSecurityPosture().sipKextFsState == .fullSIP)
+        mock.optionsIoreg = "\"csr-active-config\" = <00000000>\n\"boot-args\" = \"-v\""
         var refusedMissingFw = false
         do {
             _ = try SystemDiskInstaller.install(
@@ -3905,7 +5076,7 @@ struct GarnetCoreTestsRunner {
             env: env
         )
         let kmCreateCalled = mock.calls.contains { $0.exe == "/usr/bin/kmutil" && $0.args.first == "create" }
-        check("BootKC Data-volume install succeeds under Full SIP 0x00000000, stages firmware, and never touches AuxKC or /Library/Extensions",
+        check("BootKC Data-volume install succeeds on test sysroot, stages firmware, and never touches AuxKC or /Library/Extensions",
               res.executed
               && res.installMode == .bootkc
               && !res.legacyAuxKCKextsDetected
@@ -3916,18 +5087,697 @@ struct GarnetCoreTestsRunner {
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext").path)
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc").path))
 
-        // 4c. Uninstall under Full SIP 0x00000000 removes Data-volume artifacts & firmware without calling kmutil
+        // 4c. Uninstall on test sysroot under Full SIP 0x00000000 removes Data-volume artifacts & firmware without calling kmutil
         mock.calls.removeAll()
         let unRes = try SystemDiskInstaller.uninstall(
             options: UninstallOptions(removeDenylist: true, dryRun: false, allowNonRootSandbox: true),
             env: env
         )
         let kmCalledOnUninstall = mock.calls.contains { $0.exe == "/usr/bin/kmutil" }
-        check("BootKC uninstall under Full SIP 0x00000000 removes firmware & bundles without calling kmutil",
+        check("BootKC uninstall on test sysroot removes firmware & bundles without calling kmutil",
               unRes.executed
               && !kmCalledOnUninstall
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Application Support/Garnet/firmware").path)
               && !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle").path))
+
+        // 4d. Live-root Full SIP (0x00000000) fails closed for BootKC preflight, install, and /Library/GPUBundles uninstall
+        mock.optionsIoreg = "\"csr-active-config\" = <00000000>\n\"boot-args\" = \"-v\""
+        mock.csrutilStatus = "System Integrity Protection status: enabled."
+        let liveFullSIPEnv = HostEnvironment(
+            sysRoot: URL(fileURLWithPath: "/"),
+            bootKCPath: fix.bootKC.path,
+            systemKCPath: fix.sysKC.path,
+            runner: mock,
+            effectiveUID: 0
+        )
+        let fullSipInfo = liveFullSIPEnv.readSIPStatus()
+        let fullSipBootPF = PreflightChecker.run(env: liveFullSIPEnv, payloadURL: fix.payloadDir, installMode: .bootkc)
+        let fullSipBootCheck = fullSipBootPF.checks.first(where: { $0.name == "SIP / AuxKC Policy" })
+        check("BootKC + Full SIP 0x00000000 reports sipSetupRequired and warns about /Library/GPUBundles SF_RESTRICTED",
+              !fullSipInfo.filesystemProtectionsDisabled
+              && !fullSipInfo.readyForAuxKC
+              && fullSipBootPF.overallStatus == .sipSetupRequired
+              && !fullSipBootPF.canInstall
+              && fullSipBootCheck?.passed == false
+              && fullSipBootCheck?.level == "WARN"
+              && (fullSipBootCheck?.detail.contains("SF_RESTRICTED") ?? false)
+              && (fullSipBootCheck?.detail.contains("0x0002") ?? false)
+              && !(fullSipBootCheck?.detail.contains("`") ?? true))
+
+        var liveInstallBlockedMsg = ""
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: fix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: false, installMode: .bootkc),
+                env: liveFullSIPEnv
+            )
+        } catch let err as SystemInstallError {
+            liveInstallBlockedMsg = err.description
+        }
+        check("BootKC live-root install fails closed under Full SIP 0x00000000 with actionable guidance",
+              liveInstallBlockedMsg.contains("/Library/GPUBundles")
+              && liveInstallBlockedMsg.contains("0x0002")
+              && liveInstallBlockedMsg.contains("0x00000000"))
+
+        var liveUninstallBlockedMsg = ""
+        do {
+            try SystemDiskInstaller.checkGPUBundlesSIPWritable(
+                env: liveFullSIPEnv,
+                targetPaths: ["/Library/GPUBundles/GarnetMetal.bundle", "/Library/GPUBundles/GarnetVADriver.bundle"],
+                operation: "uninstall"
+            )
+        } catch let err as SystemInstallError {
+            liveUninstallBlockedMsg = err.description
+        }
+        check("Live-root uninstall fails closed under Full SIP 0x00000000 when /Library/GPUBundles bundles exist",
+              liveUninstallBlockedMsg.contains("SF_RESTRICTED")
+              && liveUninstallBlockedMsg.contains("GarnetMetal.bundle")
+              && liveUninstallBlockedMsg.contains("0x0002")
+              && liveUninstallBlockedMsg.contains("0x0003"))
+
+        var liveUninstallNoGPUBundlesOK = true
+        do {
+            try SystemDiskInstaller.checkGPUBundlesSIPWritable(
+                env: liveFullSIPEnv,
+                targetPaths: ["/Library/Application Support/Garnet/firmware"],
+                operation: "uninstall"
+            )
+        } catch {
+            liveUninstallNoGPUBundlesOK = false
+        }
+        check("Live-root uninstall allows Full SIP when no /Library/GPUBundles targets exist",
+              liveUninstallNoGPUBundlesOK)
+
+        // 4e. FS-only unlock (0x0002) passes BootKC preflight + install, while AuxKC still requires 0x0003
+        mock.optionsIoreg = "\"csr-active-config\" = <02000000>\n\"boot-args\" = \"-v\""
+        mock.csrutilStatus = ""
+        let fs0002Info = env.readSIPStatus()
+        let fs0002BootPF = PreflightChecker.run(env: env, payloadURL: fix.payloadDir, installMode: .bootkc)
+        let fs0002BootCheck = fs0002BootPF.checks.first(where: { $0.name == "SIP / AuxKC Policy" })
+        check("BootKC + FS-only unlock 0x0002 sets filesystemProtectionsDisabled=true and passes preflight",
+              fs0002Info.filesystemProtectionsDisabled
+              && !fs0002Info.kextSigningDisabled
+              && !fs0002Info.readyForAuxKC
+              && fs0002BootPF.overallStatus == .ready
+              && fs0002BootPF.canInstall
+              && fs0002BootCheck?.passed == true
+              && fs0002BootCheck?.level == "PASS"
+              && (fs0002BootCheck?.detail.contains("/Library/GPUBundles") ?? false)
+              && !(fs0002BootCheck?.detail.contains("`") ?? true))
+
+        var live0002GPUBundlesOK = true
+        do {
+            try SystemDiskInstaller.checkGPUBundlesSIPWritable(
+                env: liveFullSIPEnv,
+                targetPaths: ["/Library/GPUBundles/GarnetMetal.bundle"],
+                operation: "uninstall"
+            )
+        } catch {
+            live0002GPUBundlesOK = false
+        }
+        check("Live-root /Library/GPUBundles SIP check allows 0x0002 FS-only unlock", live0002GPUBundlesOK)
+
+        let fs0002BootInstall = try SystemDiskInstaller.install(
+            payloadURL: fix.payloadDir,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkc),
+            env: env
+        )
+        check("BootKC install succeeds under 0x0002 FS-only unlock",
+              fs0002BootInstall.executed && fs0002BootInstall.installMode == .bootkc)
+
+        let fs0002AuxPF = PreflightChecker.run(env: env, payloadURL: fix.payloadDir, installMode: .auxkc)
+        var auxBlockedUnder0002 = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: fix.payloadDir,
+                options: InstallOptions(installVulkanICD: false, dryRun: true, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .auxkc),
+                env: env
+            )
+        } catch {
+            auxBlockedUnder0002 = true
+        }
+        check("AuxKC still requires 0x0003 and blocks install under 0x0002 FS-only unlock",
+              fs0002AuxPF.overallStatus == .sipSetupRequired
+              && !fs0002AuxPF.canInstall
+              && auxBlockedUnder0002)
+
+        // 5. Guided BootKC SIP FS-unlock / Full-SIP re-lock & self-lockout prevention
+        let sipOCDir = root.appendingPathComponent("sip-guided-oc/EFI/OC")
+        let sipKextsDir = sipOCDir.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: sipKextsDir, withIntermediateDirectories: true)
+        try writeDummyLiluKext(at: sipKextsDir.appendingPathComponent("Lilu.kext"), shortVersion: "1.7.2")
+        let sipCfgURL = sipOCDir.appendingPathComponent("config.plist")
+        var sipPlist = makeOCPlist(
+            exts: [("Lilu.kext", true), ("VirtualSMC.kext", true), ("GarnetPCIBarCompat.kext", true)],
+            csrHex: "00000000",
+            bootArgs: "-v keepsyms=1 custom-flag=42"
+        )
+        sipPlist["Misc"] = ["Security": ["SecureBootModel": "j160"]]
+        if var nvram = sipPlist["NVRAM"] as? [String: Any],
+           var nvAdd = nvram["Add"] as? [String: Any],
+           var nvDel = nvram["Delete"] as? [String: Any] {
+            nvAdd["4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14"] = ["UIScale": Data([0x02])]
+            nvDel[OpenCoreValidator.nvramBootGUID] = ["boot-args"]
+            nvram["Add"] = nvAdd
+            nvram["Delete"] = nvDel
+            sipPlist["NVRAM"] = nvram
+        }
+        try writePlist(sipPlist, to: sipCfgURL)
+        let baselineURL = sipOCDir.appendingPathComponent(OpenCoreValidator.baselineBackupFilename)
+        try Data("pre-garnet-baseline-sentinel".utf8).write(to: baselineURL)
+
+        let unlockRes = try OpenCoreValidator.setBootKCSipFsMode(targetURL: sipCfgURL, unlockFs: true)
+        let unlockedRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: sipCfgURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let unlockedNvram = (unlockedRoot["NVRAM"] as? [String: Any]) ?? [:]
+        let unlockedAdd = ((unlockedNvram["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any]) ?? [:]
+        let unlockedDel = ((unlockedNvram["Delete"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String]) ?? []
+        let unlockedOtherGuid = ((unlockedNvram["Add"] as? [String: Any])?["4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14"] as? [String: Any]) ?? [:]
+        let unlockedSecModel = ((unlockedRoot["Misc"] as? [String: Any])?["Security"] as? [String: Any])?["SecureBootModel"] as? String
+        let unlockedKexts = (((unlockedRoot["Kernel"] as? [String: Any])?["Add"] as? [[String: Any]]) ?? []).compactMap { $0["BundlePath"] as? String }
+        check("OpenCoreValidator.setBootKCSipFsMode(unlockFs: true) writes 0x0002, adds NVRAM.Delete, and preserves SecureBootModel, kexts, boot-args, and baseline backup",
+              unlockRes.csrValue == 0x0002
+              && unlockRes.filesystemProtectionsUnlocked
+              && !unlockRes.message.contains("`")
+              && (unlockedAdd["csr-active-config"] as? Data) == Data([0x02, 0x00, 0x00, 0x00])
+              && (unlockedAdd["boot-args"] as? String) == "-v keepsyms=1 custom-flag=42"
+              && unlockedDel.contains("boot-args")
+              && unlockedDel.contains("csr-active-config")
+              && (unlockedOtherGuid["UIScale"] as? Data) == Data([0x02])
+              && unlockedSecModel == "j160"
+              && unlockedKexts == ["Lilu.kext", "VirtualSMC.kext", "GarnetPCIBarCompat.kext"]
+              && (try? Data(contentsOf: baselineURL)) == Data("pre-garnet-baseline-sentinel".utf8)
+              && fm.fileExists(atPath: unlockRes.backupPath)
+              && (try? OpenCoreValidator.readCsrActiveConfig(configURL: sipCfgURL)) == 0x0002)
+
+        let lockRes = try OpenCoreValidator.setBootKCSipFsMode(targetURL: sipCfgURL, unlockFs: false)
+        let lockedRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: sipCfgURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let lockedAdd = (((lockedRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any]) ?? [:]
+        let lockedDel = (((lockedRoot["NVRAM"] as? [String: Any])?["Delete"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String]) ?? []
+        let lockedSecModel = ((lockedRoot["Misc"] as? [String: Any])?["Security"] as? [String: Any])?["SecureBootModel"] as? String
+        check("OpenCoreValidator.setBootKCSipFsMode(unlockFs: false) re-locks Full SIP 0x00000000 and preserves SecureBootModel & NVRAM.Delete",
+              lockRes.csrValue == 0x0000
+              && !lockRes.filesystemProtectionsUnlocked
+              && !lockRes.message.contains("`")
+              && (lockedAdd["csr-active-config"] as? Data) == Data([0x00, 0x00, 0x00, 0x00])
+              && lockedDel.contains("boot-args")
+              && lockedDel.contains("csr-active-config")
+              && lockedSecModel == "j160"
+              && (try? OpenCoreValidator.readCsrActiveConfig(configURL: sipCfgURL)) == 0x0000)
+
+        // BootKC configure with keepFsSipUnlockedForInstall=true writes 0x0002 and stays valid
+        let keepUnlockRes = try OpenCoreValidator.configure(
+            targetURL: sipCfgURL,
+            mode: .full,
+            amfiMode: .anchor,
+            payloadURL: payload,
+            installMode: .bootkc,
+            keepFsSipUnlockedForInstall: true
+        )
+        check("BootKC configure with keepFsSipUnlockedForInstall=true stages kexts with csr-active-config = 0x0002 and passes validation",
+              keepUnlockRes.report.valid
+              && (try? OpenCoreValidator.readCsrActiveConfig(configURL: sipCfgURL)) == 0x0002)
+
+        // Self-lockout detection across missing, outdated, current, and already-locked host states
+        let bundleCheckRoot = root.appendingPathComponent("bundle-state-check")
+        try fm.createDirectory(at: bundleCheckRoot, withIntermediateDirectories: true)
+        let bundleCheckEnv = HostEnvironment(sysRoot: bundleCheckRoot, runner: mock, effectiveUID: 501)
+        let stateMissing = DiagnosticsManager.inspectInstalledGPUBundleState(env: bundleCheckEnv, payloadURL: fix.payloadDir)
+        check("Self-lockout warning triggers when GarnetMetal.bundle is missing on an unlocked host, and not when already on Full SIP or AuxKC",
+              !stateMissing.metalBundlePresent
+              && !stateMissing.matchesCurrentPayload
+              && OpenCoreValidator.shouldWarnBootKCSelfLockout(installMode: .bootkc, bundleState: stateMissing, sip: fs0002Info)
+              && !OpenCoreValidator.shouldWarnBootKCSelfLockout(installMode: .bootkc, bundleState: stateMissing, sip: fullSipInfo)
+              && !OpenCoreValidator.shouldWarnBootKCSelfLockout(installMode: .auxkc, bundleState: stateMissing, sip: fs0002Info))
+
+        // Outdated version installed -> still warns before locking Full SIP
+        let installedMetalDir = bundleCheckEnv.url(forSystemPath: "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle")
+        let installedManifest = bundleCheckEnv.url(forSystemPath: GarnetPaths.manifestPath)
+        try fm.createDirectory(at: installedMetalDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: installedManifest.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("GARNET_VERSION=0.1.9\n".utf8).write(to: installedManifest)
+        let stateOutdated = DiagnosticsManager.inspectInstalledGPUBundleState(env: bundleCheckEnv, payloadURL: fix.payloadDir)
+        check("Self-lockout warning triggers when installed GarnetMetal.bundle version is outdated vs current payload",
+              stateOutdated.metalBundlePresent
+              && stateOutdated.anyProtectedBundlePresent
+              && !stateOutdated.matchesCurrentPayload
+              && OpenCoreValidator.shouldWarnBootKCSelfLockout(installMode: .bootkc, bundleState: stateOutdated, sip: fs0002Info))
+
+        // Matching version installed -> clears self-lockout warning
+        try fm.removeItem(at: installedManifest)
+        try fm.copyItem(at: fix.payloadDir.appendingPathComponent("MANIFEST.txt"), to: installedManifest)
+        let stateCurrent = DiagnosticsManager.inspectInstalledGPUBundleState(env: bundleCheckEnv, payloadURL: fix.payloadDir)
+        check("Self-lockout warning clears once installed GarnetMetal.bundle matches current payload",
+              stateCurrent.metalBundlePresent
+              && stateCurrent.matchesCurrentPayload
+              && !OpenCoreValidator.shouldWarnBootKCSelfLockout(installMode: .bootkc, bundleState: stateCurrent, sip: fs0002Info))
+    }
+
+    static func runAMFIGuardAndWatchdogArmingTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("amfi-lilu-watchdog-tests")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // 1. Semantic version parser & >= 1.7.2 check
+        let v169 = OpenCoreValidator.parseSemanticVersion("1.6.9")
+        let v171 = OpenCoreValidator.parseSemanticVersion("1.7.1")
+        let v172Pre = OpenCoreValidator.parseSemanticVersion("1.7.2-beta1")
+        let v172 = OpenCoreValidator.parseSemanticVersion("1.7.2")
+        let v173 = OpenCoreValidator.parseSemanticVersion("1.7.3")
+        let v1710 = OpenCoreValidator.parseSemanticVersion("1.7.10")
+        let v18 = OpenCoreValidator.parseSemanticVersion("1.8")
+        let v200 = OpenCoreValidator.parseSemanticVersion("2.0.0")
+        let vBad = OpenCoreValidator.parseSemanticVersion("not-a-version")
+        check("Lilu semantic version parser enforces >= 1.7.2 strictly",
+              v169?.meetsMinimumForAMFIAnchor == false
+              && v171?.meetsMinimumForAMFIAnchor == false
+              && v172Pre?.meetsMinimumForAMFIAnchor == false
+              && v172?.meetsMinimumForAMFIAnchor == true
+              && v173?.meetsMinimumForAMFIAnchor == true
+              && v1710?.meetsMinimumForAMFIAnchor == true
+              && v18?.meetsMinimumForAMFIAnchor == true
+              && v200?.meetsMinimumForAMFIAnchor == true
+              && vBad == nil)
+
+        // 2. macOS beta build detection
+        check("OpenCoreValidator.isMacOSBetaBuild distinguishes release vs beta seed builds",
+              !OpenCoreValidator.isMacOSBetaBuild("25G332")
+              && !OpenCoreValidator.isMacOSBetaBuild("25G83")
+              && !OpenCoreValidator.isMacOSBetaBuild(nil)
+              && !OpenCoreValidator.isMacOSBetaBuild("")
+              && OpenCoreValidator.isMacOSBetaBuild("25A5279m")
+              && OpenCoreValidator.isMacOSBetaBuild("25G5042a")
+              && OpenCoreValidator.isMacOSBetaBuild("26.0 Beta 1"))
+
+        // 3. Build EFI + CA payload fixtures
+        let efiDir = root.appendingPathComponent("EFI/OC")
+        let kextsDir = efiDir.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
+        let cfgURL = efiDir.appendingPathComponent("config.plist")
+        try writePlist(
+            makeOCPlist(
+                exts: [("Lilu.kext", true), ("VirtualSMC.kext", true)],
+                csrHex: "03000000",
+                bootArgs: "-v keepsyms=1 amfi=0x80"
+            ),
+            to: cfgURL
+        )
+
+        let payload = root.appendingPathComponent("ca-payload")
+        let compatDir = payload.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/MacOS")
+        let amfiDir = payload.appendingPathComponent("optional/AMFIAnchor.kext/Contents/MacOS")
+        let bootkcDir = payload.appendingPathComponent("optional/bootkc")
+        try fm.createDirectory(at: compatDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: amfiDir, withIntermediateDirectories: true)
+        try writePlist(["CFBundleIdentifier": "org.garnet.pcibarcompat"], to: payload.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/Info.plist"))
+        try Data("compat".utf8).write(to: compatDir.appendingPathComponent("GarnetPCIBarCompat"))
+        try writePlist(["CFBundleIdentifier": "org.b00t0x.AMFIAnchor"], to: payload.appendingPathComponent("optional/AMFIAnchor.kext/Contents/Info.plist"))
+        try Data("amfi".utf8).write(to: amfiDir.appendingPathComponent("AMFIAnchor"))
+        let freshSKID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        try writeDummyAnchorInjector(at: payload.appendingPathComponent("optional/GarnetAnchorInjector.kext"), skidHex: freshSKID)
+
+        let gKext = bootkcDir.appendingPathComponent("Garnet.kext")
+        let aKext = bootkcDir.appendingPathComponent("GarnetAccel.kext")
+        try fm.createDirectory(at: gKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: aKext.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
+        try writePlist([
+            "CFBundleIdentifier": "org.garnet.driver",
+            "CFBundleExecutable": "Garnet",
+            "GarnetBootKCLateBind": true,
+            "OSBundleLibraries": ["com.apple.iokit.IOPCIFamily": "1.0", "com.apple.kpi.iokit": "20.0.0"]
+        ], to: gKext.appendingPathComponent("Contents/Info.plist"))
+        try Data("garnet-bootkc".utf8).write(to: gKext.appendingPathComponent("Contents/MacOS/Garnet"))
+        try writePlist([
+            "CFBundleIdentifier": "org.garnet.accel",
+            "CFBundleExecutable": "GarnetAccel",
+            "GarnetBootKCLateBind": true,
+            "OSBundleLibraries": ["com.apple.kpi.iokit": "20.0.0", "com.apple.kpi.libkern": "20.0.0"]
+        ], to: aKext.appendingPathComponent("Contents/Info.plist"))
+        try Data("accel-bootkc".utf8).write(to: aKext.appendingPathComponent("Contents/MacOS/GarnetAccel"))
+
+        // 4. Lilu missing Info.plist -> recommendedAMFIMode & auto-configure fall back to .legacy (preserve amfi=0x80)
+        let liluURL = kextsDir.appendingPathComponent("Lilu.kext")
+        try writeDummyLiluKext(at: liluURL, shortVersion: nil)
+        let recNoPlist = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: payload, trustAnchorEnabled: true, hostBuildVersion: "25G332")
+        check("recommendedAMFIMode falls back to .legacy when Lilu Info.plist is missing",
+              recNoPlist.mode == .legacy && recNoPlist.reason.contains("1.7.2"))
+
+        // 5. Lilu 1.7.1 -> recommendedAMFIMode & auto-configure fall back to .legacy and DO NOT strip amfi=0x80
+        try writeDummyLiluKext(at: liluURL, shortVersion: "1.7.1")
+        let recOldLilu = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: payload, trustAnchorEnabled: true, hostBuildVersion: "25G332")
+        check("recommendedAMFIMode falls back to .legacy when Lilu.kext is 1.7.1 (< 1.7.2)",
+              recOldLilu.mode == .legacy && recOldLilu.reason.contains("1.7.1") && recOldLilu.reason.contains("1.7.2"))
+
+        let autoOldLiluRes = try OpenCoreValidator.configure(targetURL: cfgURL, mode: .full, amfiMode: nil, payloadURL: payload)
+        let oldLiluRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
+        let oldLiluArgs = ((((oldLiluRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["boot-args"] as? String) ?? ""
+        check("OC configure auto-select keeps .legacy and amfi=0x80 when Lilu.kext is 1.7.1",
+              autoOldLiluRes.amfiMode == .legacy && oldLiluArgs.contains("amfi=0x80"))
+
+        let preOldAnchorSHA = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
+        var failedOldExplicitAnchor = false
+        do {
+            _ = try OpenCoreValidator.configure(targetURL: cfgURL, mode: .full, amfiMode: .anchor, payloadURL: payload)
+        } catch {
+            failedOldExplicitAnchor = true
+        }
+        let postOldAnchorSHA = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
+        check("OC configure explicit .anchor rejects Lilu.kext 1.7.1 without modifying config.plist",
+              failedOldExplicitAnchor && preOldAnchorSHA == postOldAnchorSHA)
+
+        var failedBootKCOldLilu = false
+        do {
+            _ = try OpenCoreValidator.configure(targetURL: cfgURL, mode: .full, amfiMode: nil, payloadURL: payload, installMode: .bootkc)
+        } catch {
+            failedBootKCOldLilu = true
+        }
+        check("OC configure BootKC rejects Lilu.kext 1.7.1 instead of falling back to legacy amfi=0x80",
+              failedBootKCOldLilu)
+
+        // 6. Upgrade Lilu to 1.7.2 -> beta advisory & Full SIP BootKC + legacy rejection
+        try writeDummyLiluKext(at: liluURL, shortVersion: "1.7.2")
+        let recBetaNoArg = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: payload, trustAnchorEnabled: true, hostBuildVersion: "25G5042a")
+        check("recommendedAMFIMode selects .anchor on Lilu 1.7.2 and includes -lilubetaall advisory on macOS beta",
+              recBetaNoArg.mode == .anchor && recBetaNoArg.reason.contains("-lilubetaall"))
+        let recRelease = OpenCoreValidator.recommendedAMFIMode(configURL: cfgURL, payloadURL: payload, trustAnchorEnabled: true, hostBuildVersion: "25G332")
+        check("recommendedAMFIMode omits -lilubetaall advisory on release macOS build",
+              recRelease.mode == .anchor && !recRelease.reason.contains("-lilubetaall"))
+
+        let betaCfgURL = efiDir.appendingPathComponent("config-beta.plist")
+        try writePlist(
+            makeOCPlist(
+                exts: [("Lilu.kext", true), ("VirtualSMC.kext", true)],
+                csrHex: "03000000",
+                bootArgs: "-v keepsyms=1 -lilubetaall"
+            ),
+            to: betaCfgURL
+        )
+        let recBetaWithArg = OpenCoreValidator.recommendedAMFIMode(configURL: betaCfgURL, payloadURL: payload, trustAnchorEnabled: true, hostBuildVersion: "25G5042a")
+        check("recommendedAMFIMode omits -lilubetaall advisory when -lilubetaall is already in boot-args",
+              recBetaWithArg.mode == .anchor && !recBetaWithArg.reason.contains("-lilubetaall"))
+
+        let preBootKCLegacySHA = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
+        var failedBootKCLegacy = false
+        do {
+            _ = try OpenCoreValidator.configure(targetURL: cfgURL, mode: .full, amfiMode: .legacy, payloadURL: payload, installMode: .bootkc)
+        } catch {
+            failedBootKCLegacy = true
+        }
+        let postBootKCLegacySHA = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
+        check("OC configure rejects Full SIP BootKC + legacy amfi=0x80 without modifying config.plist",
+              failedBootKCLegacy && preBootKCLegacySHA == postBootKCLegacySHA)
+
+        let valBootKCLegacy = try OpenCoreValidator.validate(configURL: cfgURL, mode: .full, amfiMode: .legacy, installMode: .bootkc, hostBuildVersion: "25G332")
+        check("OC validate rejects Full SIP BootKC + legacy amfi=0x80 with error",
+              !valBootKCLegacy.valid
+              && valBootKCLegacy.findings.contains { $0.severity == .error && $0.message.contains("amfi=0x80") })
+
+        // 7. Always refresh GarnetAnchorInjector.kext from payload (never reuse stale EFI CA SKID)
+        let staleSKID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let efiInjURL = kextsDir.appendingPathComponent("GarnetAnchorInjector.kext")
+        try writeDummyAnchorInjector(at: efiInjURL, skidHex: staleSKID)
+        let stalePlistBefore = try String(contentsOf: efiInjURL.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
+        let staleB64 = hexToData(staleSKID).base64EncodedString()
+        let freshB64 = hexToData(freshSKID).base64EncodedString()
+
+        let refreshedBootKC = try OpenCoreValidator.configure(targetURL: cfgURL, mode: .full, amfiMode: .anchor, payloadURL: payload, installMode: .bootkc)
+        let freshPlistAfter = try String(contentsOf: efiInjURL.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
+        check("OC configure always refreshes GarnetAnchorInjector.kext from payload, replacing stale CA SKID",
+              refreshedBootKC.report.valid
+              && stalePlistBefore.contains(staleB64)
+              && freshPlistAfter.contains(freshB64)
+              && !freshPlistAfter.contains(staleB64))
+
+        // Validate catches beta missing -lilubetaall as INFO advisory and catches Lilu 1.7.1 on disk as ERROR
+        let valBetaInfo = try OpenCoreValidator.validate(configURL: cfgURL, mode: .full, amfiMode: .anchor, installMode: .bootkc, hostBuildVersion: "25G5042a")
+        check("OC validate emits -lilubetaall advisory on macOS beta without breaking valid status",
+              valBetaInfo.valid
+              && valBetaInfo.findings.contains { $0.severity == .info && $0.message.contains("-lilubetaall") })
+
+        try writeDummyLiluKext(at: liluURL, shortVersion: "1.7.1")
+        let valOldLiluDisk = try OpenCoreValidator.validate(configURL: cfgURL, mode: .full, amfiMode: .anchor, installMode: .bootkc, hostBuildVersion: "25G332")
+        check("OC validate fails when sibling EFI/OC/Kexts/Lilu.kext is 1.7.1 (< 1.7.2)",
+              !valOldLiluDisk.valid
+              && valOldLiluDisk.findings.contains { $0.severity == .error && $0.keyPath == "Kernel.Add[Lilu.kext]" && $0.message.contains("1.7.1") })
+        try writeDummyLiluKext(at: liluURL, shortVersion: "1.7.2")
+
+        // Payload lacking optional/GarnetAnchorInjector.kext refuses stale EFI injector in anchor mode
+        let noInjPayload = root.appendingPathComponent("no-inj-payload")
+        try fm.copyItem(at: payload, to: noInjPayload)
+        try fm.removeItem(at: noInjPayload.appendingPathComponent("optional/GarnetAnchorInjector.kext"))
+        var refusedStaleInj = false
+        do {
+            _ = try OpenCoreValidator.configure(targetURL: cfgURL, mode: .full, amfiMode: .anchor, payloadURL: noInjPayload, installMode: .auxkc)
+        } catch {
+            refusedStaleInj = true
+        }
+        check("OC configure refuses stale EFI GarnetAnchorInjector.kext when payload omits it", refusedStaleInj)
+
+        // 8. One-shot post-install boot watchdog NVRAM arming
+        let wdMock = MockCommandRunner()
+        let realRootEnv = HostEnvironment(sysRoot: URL(fileURLWithPath: "/"), runner: wdMock, effectiveUID: 0)
+        let armOK = SystemDiskInstaller.armPostInstallBootWatchdog(env: realRootEnv)
+        check("SystemDiskInstaller.armPostInstallBootWatchdog writes GarnetBootWatchdog=1 on live root",
+              armOK.armed
+              && armOK.warning == nil
+              && wdMock.nvramWatchdogValue == "1"
+              && wdMock.calls.contains { $0.exe == "/usr/sbin/nvram" && $0.args == ["\(DiagnosticsManager.bootWatchdogNVRAMKey)=1"] })
+
+        wdMock.calls.removeAll()
+        wdMock.nvramWriteFail = true
+        let armFail = SystemDiskInstaller.armPostInstallBootWatchdog(env: realRootEnv)
+        check("SystemDiskInstaller.armPostInstallBootWatchdog returns non-fatal warning when nvram write fails",
+              !armFail.armed && armFail.warning != nil)
+
+        wdMock.calls.removeAll()
+        wdMock.nvramWriteFail = false
+        let sandboxEnv = HostEnvironment(sysRoot: root, runner: wdMock, effectiveUID: 501)
+        let armSandbox = SystemDiskInstaller.armPostInstallBootWatchdog(env: sandboxEnv)
+        check("SystemDiskInstaller.armPostInstallBootWatchdog skips live host NVRAM on test sysroot",
+              !armSandbox.armed
+              && armSandbox.warning != nil
+              && !wdMock.calls.contains { $0.exe == "/usr/sbin/nvram" })
+
+        // 8b. armPostInstallBootWatchdog verifies readback and alerts loudly when parked (>= 2) fails
+        wdMock.calls.removeAll()
+        wdMock.nvramWatchdogValue = "2"
+        wdMock.nvramWriteFail = false
+        wdMock.nvramWriteNoop = false
+        let armUnparkOK = SystemDiskInstaller.armPostInstallBootWatchdog(env: realRootEnv)
+        check("armPostInstallBootWatchdog clears parked count 2 -> 1 and verifies readback",
+              armUnparkOK.armed && armUnparkOK.warning == nil && wdMock.nvramWatchdogValue == "1")
+
+        wdMock.calls.removeAll()
+        wdMock.nvramWatchdogValue = "2"
+        wdMock.nvramWriteFail = true
+        let armParkedWriteFail = SystemDiskInstaller.armPostInstallBootWatchdog(env: realRootEnv)
+        check("armPostInstallBootWatchdog emits ACTION REQUIRED with watchdog reset hint when write fails while parked",
+              !armParkedWriteFail.armed
+              && (armParkedWriteFail.warning?.contains("ACTION REQUIRED") ?? false)
+              && (armParkedWriteFail.warning?.contains("sudo garnetctl watchdog reset") ?? false))
+
+        wdMock.calls.removeAll()
+        wdMock.nvramWatchdogValue = "2"
+        wdMock.nvramWriteFail = false
+        wdMock.nvramWriteNoop = true
+        let armParkedReadbackFail = SystemDiskInstaller.armPostInstallBootWatchdog(env: realRootEnv)
+        check("armPostInstallBootWatchdog catches silent write no-op via readback when parked",
+              !armParkedReadbackFail.armed
+              && (armParkedReadbackFail.warning?.contains("ACTION REQUIRED") ?? false)
+              && (armParkedReadbackFail.warning?.contains("readback returned 2") ?? false)
+              && (armParkedReadbackFail.warning?.contains("sudo garnetctl watchdog reset") ?? false))
+        wdMock.nvramWriteNoop = false
+
+        // 8c. Uninstall clears GarnetBootWatchdog and recovery NVRAM keys on live root only
+        wdMock.calls.removeAll()
+        wdMock.nvramWatchdogValue = "2"
+        wdMock.nvramRecoverActionValue = "uninstall"
+        wdMock.nvramRecoverEspStatusValue = "ok"
+        let clearedLive = SystemDiskInstaller.clearBootWatchdogAndRecoveryNVRAMBestEffort(env: realRootEnv)
+        check("clearBootWatchdogAndRecoveryNVRAMBestEffort clears all 3 keys on live root",
+              clearedLive.count == 3
+              && wdMock.nvramWatchdogValue == nil
+              && wdMock.nvramRecoverActionValue == nil
+              && wdMock.nvramRecoverEspStatusValue == nil)
+
+        wdMock.calls.removeAll()
+        wdMock.nvramWatchdogValue = "2"
+        let clearedSandbox = SystemDiskInstaller.clearBootWatchdogAndRecoveryNVRAMBestEffort(env: sandboxEnv)
+        check("clearBootWatchdogAndRecoveryNVRAMBestEffort never touches host NVRAM on test sysroot",
+              clearedSandbox.isEmpty
+              && wdMock.nvramWatchdogValue == "2"
+              && !wdMock.calls.contains { $0.exe == "/usr/sbin/nvram" })
+    }
+
+    static func runWatchdogHdauAndDiagGapTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("watchdog-hdau-diag-gaps")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // 1. RuntimeStatusReport exposes driverAttached distinct from driverLoaded
+        let mock = MockCommandRunner()
+        let env = HostEnvironment(sysRoot: root, runner: mock, effectiveUID: 501)
+        mock.kmutilLoaded = "org.garnet.driver\norg.garnet.pcibarcompat"
+        mock.garnetDriverIoreg = ""
+        mock.nvramWatchdogValue = "2"
+        let parkedStatus = DiagnosticsManager.collectStatus(env: env)
+        check("collectStatus reports driverLoaded=true, driverAttached=false when kext loaded but GarnetDriver parked",
+              parkedStatus.driverLoaded && !parkedStatus.driverAttached && parkedStatus.bootWatchdog.state == .parked)
+
+        mock.garnetDriverIoreg = "\"Garnet,BootState\" = \"ARMED\"\n\"Garnet,Watchdog\" = \"healthy\""
+        mock.nvramWatchdogValue = nil
+        let attachedStatus = DiagnosticsManager.collectStatus(env: env)
+        check("collectStatus reports driverLoaded=true, driverAttached=true when GarnetDriver is attached",
+              attachedStatus.driverLoaded && attachedStatus.driverAttached && attachedStatus.bootWatchdog.state == .healthy)
+
+        // 2. PCI GPU fallback display names when IOPCIDevice has no model property
+        let noModelCases: [(String, String, String, String)] = [
+            ("02100000", "90750000", "c0000000", "AMD Radeon RX 9060 XT"),
+            ("02100000", "90750000", "c1000000", "AMD Radeon RX 9060 XT LP"),
+            ("02100000", "90750000", "c7000000", "AMD Radeon RX 9060"),
+            ("02100000", "50750000", "c0000000", "AMD Radeon RX 9070 XT"),
+            ("02100000", "50750000", "c2000000", "AMD Radeon RX 9070 GRE"),
+            ("02100000", "50750000", "c3000000", "AMD Radeon RX 9070"),
+            ("02100000", "51750000", "c0000000", "AMD Radeon AI PRO R9700"),
+            ("02100000", "51750000", "c1000000", "AMD Radeon AI PRO R9700S"),
+            ("02100000", "51750000", "c8000000", "AMD Radeon AI PRO R9600D")
+        ]
+        var allFallbackMatched = true
+        for (vHex, dHex, rHex, expectedName) in noModelCases {
+            mock.pciGPUsIoreg = """
+            +-o GFX0@0  <class IOPCIDevice>
+                "vendor-id" = <\(vHex)>
+                "device-id" = <\(dHex)>
+                "revision-id" = <\(rHex)>
+                "class-code" = <00000300>
+            """
+            let parsed = env.readPCIGPUs()
+            if parsed.first?.model != expectedName {
+                allFallbackMatched = false
+            }
+        }
+        check("readPCIGPUs resolves Navi 44 and Navi 48 fallback display names when IOPCIDevice omits model",
+              allFallbackMatched)
+
+        // Restore Navi 44 RX 9060 XT (no model property) for preflight + Full SIP BootKC checks
+        mock.pciGPUsIoreg = """
+        +-o GFX0@0  <class IOPCIDevice>
+            "vendor-id" = <02100000>
+            "device-id" = <90750000>
+            "revision-id" = <c0000000>
+            "class-code" = <00000300>
+            "assigned-addresses" = <00000000 00000000 00000000 00000004 00000000>
+        """
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let fix = try buildSyntheticKCsAndPayload(root: root, iopciData: iopci)
+        let kcEnv = HostEnvironment(
+            sysRoot: root,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: mock,
+            effectiveUID: 501
+        )
+
+        // 3. Full SIP BootKC preflight requires Filesystem Protections unlock (0x0002/0x0003) and warns on parked watchdog
+        mock.csrutilStatus = "System Integrity Protection status: enabled."
+        mock.optionsIoreg = "\"csr-active-config\" = <00000000>\n\"boot-args\" = \"-v\""
+        mock.nvramWatchdogValue = "2"
+        let fullSipBootKCPreflight = PreflightChecker.run(env: kcEnv, payloadURL: fix.payloadDir, installMode: .bootkc)
+        let sipItem = fullSipBootKCPreflight.checks.first(where: { $0.name == "SIP / AuxKC Policy" })
+        let wdItem = fullSipBootKCPreflight.checks.first(where: { $0.name == "Boot Watchdog" })
+        let gpuItem = fullSipBootKCPreflight.checks.first(where: { $0.name == "GPU Hardware" })
+        check("PreflightChecker requires FS unlock under Full SIP 0x00000000 in BootKC mode, resolves RX 9060 XT name, and warns on parked watchdog",
+              fullSipBootKCPreflight.overallStatus == .sipSetupRequired
+              && !fullSipBootKCPreflight.canInstall
+              && sipItem?.passed == false
+              && sipItem?.level == "WARN"
+              && (sipItem?.detail.contains("SF_RESTRICTED") ?? false)
+              && (gpuItem?.detail.contains("AMD Radeon RX 9060 XT") ?? false)
+              && wdItem?.passed == false
+              && wdItem?.level == "WARN"
+              && (wdItem?.detail.contains("garnetctl watchdog reset") ?? false))
+
+        mock.nvramWatchdogValue = nil
+        let standbyPreflight = PreflightChecker.run(env: kcEnv, payloadURL: fix.payloadDir, installMode: .bootkc)
+        let wdStandbyItem = standbyPreflight.checks.first(where: { $0.name == "Boot Watchdog" })
+        check("PreflightChecker reports Boot Watchdog PASS when standby",
+              wdStandbyItem?.passed == true && wdStandbyItem?.level == "PASS")
+
+        // 4. DiagnosticsManager.inferredInstallMode infers .bootkc under Full SIP when /L/E/Garnet.kext is absent
+        check("inferredInstallMode returns .bootkc on Full SIP host without /L/E/Garnet.kext",
+              DiagnosticsManager.inferredInstallMode(env: kcEnv) == .bootkc)
+
+        // 5. Diagnostics export fixes: sandbox filter, dmesg (root vs non-root), firmware/recovery paths, HDAU/Hold ioreg, recovery.log summary, BootKC preflight
+        let rootEnv = HostEnvironment(
+            sysRoot: root,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: mock,
+            effectiveUID: 0
+        )
+        try fm.createDirectory(at: rootEnv.url(forSystemPath: GarnetPaths.firmwareDir), withIntermediateDirectories: true)
+        try "sha256  psp_14_0_2_sos.bin\n".write(
+            to: rootEnv.url(forSystemPath: GarnetPaths.firmwareManifestPath),
+            atomically: true,
+            encoding: .utf8
+        )
+        try fm.createDirectory(at: rootEnv.url(forSystemPath: GarnetPaths.launchDaemonsDir), withIntermediateDirectories: true)
+        try "<plist/>".write(
+            to: rootEnv.url(forSystemPath: GarnetPaths.recoveryDaemonPath),
+            atomically: true,
+            encoding: .utf8
+        )
+        mock.calls.removeAll()
+
+        let statusCheck = DiagnosticsManager.collectStatus(env: rootEnv)
+        check("DiagnosticsManager.collectStatus reports GarnetHDAU, Garnet,HDAUState, and SMCGarnetGPU",
+              statusCheck.hdauLoaded && statusCheck.hdauState == "ready" && statusCheck.smcLoaded)
+
+        let rootArchive = root.appendingPathComponent("root-diag.tar.gz")
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: rootArchive, env: rootEnv, payloadURL: fix.payloadDir)
+        let rootExtract = root.appendingPathComponent("root-extract")
+        try fm.createDirectory(at: rootExtract, withIntermediateDirectories: true)
+        _ = runSystemTar(["-xzf", rootArchive.path, "-C", rootExtract.path])
+
+        let k15Pred = mock.calls.first(where: { $0.exe == "/usr/bin/log" && $0.args.contains("15m") })?.args.last ?? ""
+        let b24Pred = mock.calls.first(where: { $0.exe == "/usr/bin/log" && $0.args.contains("24h") })?.args.last ?? ""
+        let dmesgText = (try? String(contentsOf: rootExtract.appendingPathComponent("dmesg.txt"), encoding: .utf8)) ?? ""
+        let actText = (try? String(contentsOf: rootExtract.appendingPathComponent("activation-state.txt"), encoding: .utf8)) ?? ""
+        let accelDispText = (try? String(contentsOf: rootExtract.appendingPathComponent("ioreg-accel-display.txt"), encoding: .utf8)) ?? ""
+        let summaryText = (try? String(contentsOf: rootExtract.appendingPathComponent("capture-summary.txt"), encoding: .utf8)) ?? ""
+        let exportedPreflight = try JSONDecoder().decode(
+            PreflightReport.self,
+            from: try Data(contentsOf: rootExtract.appendingPathComponent("preflight.json"))
+        )
+
+        check("exportSanitizedDiagnostics filters sandbox.reporting, captures root dmesg, HDAU/Hold ioreg, BootKC activation paths, recovery.log summary, and inferred BootKC preflight",
+              k15Pred.contains("subsystem != \"com.apple.sandbox.reporting\"")
+              && b24Pred.contains("subsystem != \"com.apple.sandbox.reporting\"")
+              && dmesgText.contains("Garnet: early boot msgbuf for /Users/<USER>/test")
+              && !dmesgText.contains("/Users/alice")
+              && actText.contains(GarnetPaths.firmwareDir)
+              && actText.contains(GarnetPaths.firmwareManifestPath)
+              && actText.contains(GarnetPaths.recoveryDaemonPath)
+              && accelDispText.contains("GarnetHDAU")
+              && accelDispText.contains("GarnetBootFramebufferHold")
+              && summaryText.contains("artifact.recovery.log=absent_or_nonregular")
+              && summaryText.contains("artifact.preflight.json=written(mode=bootkc)")
+              && exportedPreflight.overallStatus == .sipSetupRequired
+              && !exportedPreflight.canInstall)
+
+        // Non-root export skips /sbin/dmesg and records skip line
+        mock.calls.removeAll()
+        let userArchive = root.appendingPathComponent("user-diag.tar.gz")
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: userArchive, env: kcEnv)
+        let userExtract = root.appendingPathComponent("user-extract")
+        try fm.createDirectory(at: userExtract, withIntermediateDirectories: true)
+        _ = runSystemTar(["-xzf", userArchive.path, "-C", userExtract.path])
+        let userSummary = (try? String(contentsOf: userExtract.appendingPathComponent("capture-summary.txt"), encoding: .utf8)) ?? ""
+        check("exportSanitizedDiagnostics skips /sbin/dmesg when non-root",
+              !mock.calls.contains(where: { $0.exe == "/sbin/dmesg" })
+              && !fm.fileExists(atPath: userExtract.appendingPathComponent("dmesg.txt").path)
+              && userSummary.contains("artifact.dmesg.txt=skipped(uid=501)"))
     }
 
     static func runProcessCommandRunnerTests() {
@@ -3957,8 +5807,12 @@ struct GarnetCoreTestsRunner {
             try runDenylistInstallerDiagTests(tempRoot: tempRoot)
             try runSIP0003AndRebuildAuxTests(tempRoot: tempRoot)
             try runBootKCFullSIPTests(tempRoot: tempRoot)
+            try runAMFIGuardAndWatchdogArmingTests(tempRoot: tempRoot)
             try runPowerFeatureTests(tempRoot: tempRoot)
             try runDualDisplayTests(tempRoot: tempRoot)
+            try runDiagnosticsProcessAndTraceTests(tempRoot: tempRoot)
+            try runDiagnosticsProvenanceAndRecoveryTests(tempRoot: tempRoot)
+            try runWatchdogHdauAndDiagGapTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)
             try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runHardwareVideoSelfcheckTests(tempRoot: tempRoot) { name, result in check(name, result) }
@@ -3969,7 +5823,8 @@ struct GarnetCoreTestsRunner {
             try runFXPluginManagerTests(tempRoot: tempRoot)
             try runBootKCMigratorTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runChannelReleaseManagerTests(tempRoot: tempRoot) { name, result in check(name, result) }
-            try runOptionalReal25G332Checks()
+            try runFanControlTests(tempRoot: tempRoot) { name, result in check(name, result) }
+            try runOptionalRealKCChecks()
         } catch {
             failed += 1
             fputs("UNCAUGHT TEST EXCEPTION: \(error)\n", stderr)

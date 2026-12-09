@@ -12,6 +12,7 @@
 #include "amdgpu_gmc.h"
 #include "amdgpu_log.h"
 #include "amdgpu_psp.h"
+#include "amdgpu_smu.h"
 
 #define MES_LOG(fmt, ...) AMDGPU_LOG("mes", fmt, ##__VA_ARGS__)
 
@@ -99,7 +100,22 @@ kern_return_t mes_kick_doorbell(const DeviceContext &dev, MESInstance &inst) {
     return kIOReturnSuccess;
 }
 
-void mes_log_queue_state(const DeviceContext &dev, const MESInstance &inst, uint32_t pipe) {
+void mes_log_queue_state(const DeviceContext &dev, const MESInstance &inst, uint32_t pipe,
+                         bool callerHoldsGfxOff = false, bool teardownOwnsGfxOff = false) {
+    ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff && !teardownOwnsGfxOff);
+    if (!gfxGuard.ok()) {
+        MES_LOG("pipe=%u queue state skipped (gfxoff guard %#x)", pipe, gfxGuard.status());
+        return;
+    }
+    if (teardownOwnsGfxOff) {
+        if (!dev.gfxoffHwAwakeForTeardown()) {
+            MES_LOG("pipe=%u queue state skipped (gc not teardown-awake)", pipe);
+            return;
+        }
+    } else if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) {
+        MES_LOG("pipe=%u queue state skipped (gc not awake)", pipe);
+        return;
+    }
     grbm_select(dev, 3u, pipe, 0u, 0u);
     const uint32_t active   = RREG32(dev, mes_reg(dev, MESRegs::CP_HQD_ACTIVE));
     const uint32_t rptr     = RREG32(dev, mes_reg(dev, MESRegs::CP_HQD_PQ_RPTR));
@@ -182,11 +198,15 @@ kern_return_t mes_set_uc_start_addr(MESContext &mes, MESPipe pipe, uint64_t addr
     return kIOReturnSuccess;
 }
 
-kern_return_t mes_enable(const DeviceContext &dev, MESContext &mes, bool enable) {
+kern_return_t mes_enable(const DeviceContext &dev, MESContext &mes, bool enable,
+                         bool teardownOwnsGfxOff) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) {
         MES_LOG("enable: GC IP base unresolved");
         return kIOReturnNotReady;
     }
+    ScopedGfxOffGuard gfxGuard(dev, !teardownOwnsGfxOff);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+    if (teardownOwnsGfxOff && !dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
 
     const uint32_t cntlReg = mes_reg(dev, MESRegs::CP_MES_CNTL);
     if (!enable) {
@@ -198,6 +218,7 @@ kern_return_t mes_enable(const DeviceContext &dev, MESContext &mes, bool enable)
         v = REG_SET_FIELD(v, CP_MES_CNTL, MES_PIPE1_RESET, 1);
         v = REG_SET_FIELD(v, CP_MES_CNTL, MES_HALT, 1);
         WREG32(dev, cntlReg, v);
+        (void)RREG32(dev, cntlReg);
         mes.pipe[0].enabled = false;
         mes.pipe[1].enabled = false;
         return kIOReturnSuccess;
@@ -207,30 +228,67 @@ kern_return_t mes_enable(const DeviceContext &dev, MESContext &mes, bool enable)
         if (!mes.pipe[p].inited || mes.pipe[p].uc_start_addr == 0u) return kIOReturnNotReady;
     }
 
-    for (uint32_t pipe = 0; pipe < kMaxMESPipes; ++pipe) {
-        grbm_select(dev, 3u, pipe, 0u, 0u);
-        uint32_t v = RREG32(dev, cntlReg);
-        if (pipe == 0u) v = REG_SET_FIELD(v, CP_MES_CNTL, MES_PIPE0_RESET, 1);
-        else            v = REG_SET_FIELD(v, CP_MES_CNTL, MES_PIPE1_RESET, 1);
-        WREG32(dev, cntlReg, v);
+    const uint32_t pcReg         = mes_reg(dev, MESRegs::CP_MES_INSTR_PNTR);
+    const uint32_t mscratchLoReg = mes_reg(dev, MESRegs::CP_MES_MSCRATCH_LO);
+    const uint32_t mscratchHiReg = mes_reg(dev, MESRegs::CP_MES_MSCRATCH_HI);
+    for (uint32_t attempt = 0u; attempt < kMES_EnableMaxAttempts; ++attempt) {
+        const kern_return_t hkr = mes_enable(dev, mes, false);
+        if (hkr != kIOReturnSuccess) return hkr;
 
-        const uint64_t addr = mes.pipe[pipe].uc_start_addr >> 2;
-        WREG32(dev, mes_reg(dev, MESRegs::CP_MES_PRGRM_CNTR_START), static_cast<uint32_t>(addr));
-        WREG32(dev, mes_reg(dev, MESRegs::CP_MES_PRGRM_CNTR_START_HI), static_cast<uint32_t>(addr >> 32));
+        for (uint32_t pipe = 0; pipe < kMaxMESPipes; ++pipe) {
+            grbm_select(dev, 3u, pipe, 0u, 0u);
+            WREG32(dev, mscratchLoReg, 0u);
+            WREG32(dev, mscratchHiReg, 0u);
+            uint32_t v = RREG32(dev, cntlReg);
+            if (pipe == 0u) v = REG_SET_FIELD(v, CP_MES_CNTL, MES_PIPE0_RESET, 1);
+            else            v = REG_SET_FIELD(v, CP_MES_CNTL, MES_PIPE1_RESET, 1);
+            WREG32(dev, cntlReg, v);
 
-        v = REG_SET_FIELD(0u, CP_MES_CNTL, MES_PIPE0_ACTIVE, 1);
-        if (pipe != 0u) v = REG_SET_FIELD(v, CP_MES_CNTL, MES_PIPE1_ACTIVE, 1);
-        WREG32(dev, cntlReg, v);
-        mes.pipe[pipe].enabled = true;
+            const uint64_t addr = mes.pipe[pipe].uc_start_addr >> 2;
+            WREG32(dev, mes_reg(dev, MESRegs::CP_MES_PRGRM_CNTR_START), static_cast<uint32_t>(addr));
+            WREG32(dev, mes_reg(dev, MESRegs::CP_MES_PRGRM_CNTR_START_HI), static_cast<uint32_t>(addr >> 32));
+
+            v = REG_SET_FIELD(0u, CP_MES_CNTL, MES_PIPE0_ACTIVE, 1);
+            if (pipe != 0u) v = REG_SET_FIELD(v, CP_MES_CNTL, MES_PIPE1_ACTIVE, 1);
+            WREG32(dev, cntlReg, v);
+        }
+        grbm_select(dev, 0u, 0u, 0u, 0u);
+        IODelay(500);
+
+        uint32_t pc[kMaxMESPipes] = {0u, 0u};
+        bool running = false;
+        for (uint32_t poll = 0u; poll < 20u; ++poll) {
+            for (uint32_t pipe = 0u; pipe < kMaxMESPipes; ++pipe) {
+                grbm_select(dev, 3u, pipe, 0u, 0u);
+                pc[pipe] = RREG32(dev, pcReg);
+            }
+            grbm_select(dev, 0u, 0u, 0u, 0u);
+            if (mes_instr_pntr_running(pc[0]) && mes_instr_pntr_running(pc[1])) {
+                running = true;
+                break;
+            }
+            if (pc[0] == 0xFFFFFFFFu || pc[1] == 0xFFFFFFFFu) break;
+            IODelay(50);
+        }
+        if (running) {
+            mes.pipe[0].enabled = true;
+            mes.pipe[1].enabled = true;
+            MES_LOG("enable: SCHED (pc=%#x) and KIQ (pc=%#x) active (attempt %u/%u)",
+                    pc[0], pc[1], attempt + 1u, kMES_EnableMaxAttempts);
+            return kIOReturnSuccess;
+        }
+        MES_LOG("enable: attempt %u/%u stalled (sched_pc=%#x kiq_pc=%#x)",
+                attempt + 1u, kMES_EnableMaxAttempts, pc[0], pc[1]);
     }
-    grbm_select(dev, 0u, 0u, 0u, 0u);
-    IODelay(500);
-    MES_LOG("enable: SCHED and KIQ active");
-    return kIOReturnSuccess;
+
+    (void)mes_enable(dev, mes, false);
+    return kIOReturnTimeout;
 }
 
 kern_return_t mes_kiq_setting(const DeviceContext &dev, uint32_t me, uint32_t pipe, uint32_t queue) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
+    ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
     const uint32_t reg = mes_reg(dev, MESRegs::RLC_CP_SCHEDULERS);
     uint32_t tmp = RREG32(dev, reg);
     tmp &= 0xffffff00u;
@@ -241,10 +299,13 @@ kern_return_t mes_kiq_setting(const DeviceContext &dev, uint32_t me, uint32_t pi
 
 kern_return_t mes_enable_unmapped_doorbell_handling(const DeviceContext &dev, bool enable) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
+    ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
     const uint32_t reg = mes_reg(dev, MESRegs::CP_UNMAPPED_DOORBELL);
     uint32_t data = RREG32(dev, reg);
     data &= ~CP_UNMAPPED_DOORBELL__PROC_LSB_MASK;
-    data |= 0xdu << CP_UNMAPPED_DOORBELL__PROC_LSB__SHIFT;
+    // Match Garnet's 4 KiB (1-page) per-session BAR2 doorbell stride so adjacent sessions do not alias.
+    data |= 0xcu << CP_UNMAPPED_DOORBELL__PROC_LSB__SHIFT;
     if (enable) data |= (1u << CP_UNMAPPED_DOORBELL__ENABLE__SHIFT);
     else        data &= ~(1u << CP_UNMAPPED_DOORBELL__ENABLE__SHIFT);
     WREG32(dev, reg, data);
@@ -255,6 +316,8 @@ kern_return_t mes_read_sched_version(const DeviceContext &dev, MESContext &mes, 
     const uint32_t p = static_cast<uint32_t>(pipe);
     if (p >= kMaxMESPipes) return kIOReturnBadArgument;
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
+    ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
 
     grbm_select(dev, 3u, p, 0u, 0u);
     const uint32_t v = RREG32(dev, mes_reg(dev, MESRegs::CP_MES_GP3_LO));
@@ -374,6 +437,9 @@ kern_return_t mes_queue_init(const DeviceContext &dev, MESContext &mes, MESPipe 
                               2000000u);
     }
 
+    ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+
     grbm_select(dev, 3u, p, 0u, 0u);
     auto reg = [&](MESRegs::Register r) { return mes_reg(dev, r); };
 
@@ -409,12 +475,21 @@ kern_return_t mes_queue_init(const DeviceContext &dev, MESContext &mes, MESPipe 
 
 kern_return_t mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe pipe,
                              const uint32_t *pkt, uint32_t api_status_off_dw,
-                             uint64_t timeout_us) {
+                             uint64_t timeout_us, bool callerHoldsGfxOff,
+                             bool teardownOwnsGfxOff) {
     const uint32_t p = static_cast<uint32_t>(pipe);
     if (p >= kMaxMESPipes) return kIOReturnBadArgument;
     MESInstance &inst = mes.pipe[p];
     if (!inst.inited || !inst.enabled || !inst.wb_cpu || !inst.ring_cpu) return kIOReturnNotReady;
     if (pkt == nullptr || api_status_off_dw > kMES_API_FRAME_DWORDS - 4u) return kIOReturnBadArgument;
+
+    ScopedGfxOffGuard gfxGuard(dev, !callerHoldsGfxOff && !teardownOwnsGfxOff);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+    if (teardownOwnsGfxOff) {
+        if (!dev.gfxoffHwAwakeForTeardown()) return kIOReturnNotReady;
+    } else if (callerHoldsGfxOff && !dev.gfxoffAwakeForMmio()) {
+        return kIOReturnNotReady;
+    }
 
     auto *wbBytes    = static_cast<uint8_t *>(inst.wb_cpu);
     auto *apiSlot    = reinterpret_cast<volatile uint64_t *>(wbBytes + 0xC0u);
@@ -481,7 +556,7 @@ kern_return_t mes_submit_pkt(const DeviceContext &dev, MESContext &mes, MESPipe 
             p, (unsigned long long)elapsed_us,
             (unsigned long long)*apiSlot, (unsigned long long)*querySlot,
             (unsigned long long)fence_value);
-    mes_log_queue_state(dev, inst, p);
+    mes_log_queue_state(dev, inst, p, callerHoldsGfxOff, teardownOwnsGfxOff);
     return kIOReturnTimeout;
 }
 
@@ -540,7 +615,9 @@ kern_return_t mes_set_hw_resources(DeviceContext &dev, MESContext &mes, GMCConte
               | kSetHwRsrcFlag_enable_reg_active_poll
               | kSetHwRsrcFlag_enable_level_process_quantum_check
               | kSetHwRsrcFlag_unmapped_doorbell_handling_BASIC_PLUS;
-    pkt.oversubscription_timer = mes_oversubscription_timer(mes.sched_version);
+    pkt.oversubscription_timer = (pipe == MESPipe::Sched)
+        ? mes_oversubscription_timer(mes.sched_version)
+        : mes_oversubscription_timer(mes.kiq_version);
 
     return mes_submit_pkt(dev, mes, pipe,
                           reinterpret_cast<const uint32_t *>(&pkt),
@@ -580,6 +657,8 @@ kern_return_t mes_set_hw_resources_1(DeviceContext &dev, MESContext &mes, GMCCon
 
 kern_return_t mes_init_aggregated_doorbell(const DeviceContext &dev, const uint32_t doorbells[5]) {
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
+    ScopedGfxOffGuard gfxGuard(dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
     auto reg = [&](MESRegs::Register r) { return mes_reg(dev, r); };
 
     const MESRegs::Register ctrlRegs[5] = {
@@ -607,7 +686,8 @@ kern_return_t mes_init_aggregated_doorbell(const DeviceContext &dev, const uint3
     return kIOReturnSuccess;
 }
 
-kern_return_t mes_add_hw_queue(const DeviceContext &dev, MESContext &mes, const MESAddQueueInput &in) {
+kern_return_t mes_add_hw_queue(const DeviceContext &dev, MESContext &mes, const MESAddQueueInput &in,
+                               bool callerHoldsGfxOff) {
     if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
     if (!dev.ip.isResolved(IPBlock::GC) || !dev.ip.isResolved(IPBlock::GC, 1)) return kIOReturnNotReady;
 
@@ -636,13 +716,14 @@ kern_return_t mes_add_hw_queue(const DeviceContext &dev, MESContext &mes, const 
     return mes_submit_pkt(dev, mes, MESPipe::Sched,
                           reinterpret_cast<const uint32_t *>(&pkt),
                           offsetof(MES_AddQueue, api_status) / 4u,
-                          2000000u);
+                          2000000u, callerHoldsGfxOff);
 }
 
 kern_return_t mes_remove_hw_queue_flags(const DeviceContext &dev, MESContext &mes,
                                         uint32_t queue_type, uint32_t pipe_id,
                                         uint32_t queue_id, uint32_t doorbell_offset,
-                                        uint32_t flags) {
+                                        uint32_t flags, bool callerHoldsGfxOff,
+                                        bool teardownOwnsGfxOff) {
     if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
 
     MES_RemoveQueue pkt{};
@@ -657,20 +738,22 @@ kern_return_t mes_remove_hw_queue_flags(const DeviceContext &dev, MESContext &me
     return mes_submit_pkt(dev, mes, MESPipe::Sched,
                           reinterpret_cast<const uint32_t *>(&pkt),
                           offsetof(MES_RemoveQueue, api_status) / 4u,
-                          1000000u);
+                          1000000u, callerHoldsGfxOff, teardownOwnsGfxOff);
 }
 
 kern_return_t mes_remove_hw_queue(const DeviceContext &dev, MESContext &mes,
                                   uint32_t queue_type, uint32_t pipe_id,
-                                  uint32_t queue_id, uint32_t doorbell_offset) {
+                                  uint32_t queue_id, uint32_t doorbell_offset,
+                                  bool teardownOwnsGfxOff) {
     return mes_remove_hw_queue_flags(dev, mes, queue_type, pipe_id, queue_id, doorbell_offset,
-                                     kRemoveQueueFlag_unmap_legacy_queue);
+                                     kRemoveQueueFlag_unmap_legacy_queue,
+                                     /*callerHoldsGfxOff=*/false, teardownOwnsGfxOff);
 }
 
 kern_return_t mes_reset_legacy_gfx_queue(const DeviceContext &dev, MESContext &mes,
                                          uint32_t pipe_id, uint32_t queue_id, uint32_t vmid,
                                          uint64_t mqd_mc_addr, uint32_t doorbell_offset,
-                                         uint64_t wptr_addr) {
+                                         uint64_t wptr_addr, bool callerHoldsGfxOff) {
     if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
 
     MES_ResetQueue pkt{};
@@ -689,12 +772,13 @@ kern_return_t mes_reset_legacy_gfx_queue(const DeviceContext &dev, MESContext &m
     return mes_submit_pkt(dev, mes, MESPipe::Sched,
                           reinterpret_cast<const uint32_t *>(&pkt),
                           offsetof(MES_ResetQueue, api_status) / 4u,
-                          /*timeout_us=*/2000000);
+                          /*timeout_us=*/2000000, callerHoldsGfxOff);
 }
 
 kern_return_t mes_reset_legacy_compute_queue(const DeviceContext &dev, MESContext &mes,
                                              uint32_t pipe_id, uint32_t queue_id,
-                                             uint32_t doorbell_offset) {
+                                             uint32_t doorbell_offset,
+                                             bool callerHoldsGfxOff) {
     if (!mes.pipe[0].inited || !mes.pipe[0].enabled) return kIOReturnNotReady;
 
     MES_ResetQueue pkt{};
@@ -703,15 +787,16 @@ kern_return_t mes_reset_legacy_compute_queue(const DeviceContext &dev, MESContex
     const kern_return_t r = mes_submit_pkt(dev, mes, MESPipe::Sched,
                                            reinterpret_cast<const uint32_t *>(&pkt),
                                            offsetof(MES_ResetQueue, api_status) / 4u,
-                                           /*timeout_us=*/2000000);
+                                           /*timeout_us=*/2000000, callerHoldsGfxOff);
     if (r != kIOReturnSuccess) return r;
 
     const uint32_t unmapFlags = mes_remove_after_reset_flags(true, mes.sched_version);
     return mes_remove_hw_queue_flags(dev, mes, kMESQueueType_COMPUTE, pipe_id, queue_id,
-                                     doorbell_offset, unmapFlags);
+                                     doorbell_offset, unmapFlags, callerHoldsGfxOff);
 }
 
-kern_return_t mes_unmap_sched_queue(const DeviceContext &dev, MESContext &mes) {
+kern_return_t mes_unmap_sched_queue(const DeviceContext &dev, MESContext &mes,
+                                    bool teardownOwnsGfxOff) {
     if (!mes.uni_mes_active || !mes.pipe[0].inited || !mes.pipe[0].enabled ||
         !mes.pipe[1].inited || !mes.pipe[1].enabled) {
         return kIOReturnSuccess;
@@ -728,7 +813,8 @@ kern_return_t mes_unmap_sched_queue(const DeviceContext &dev, MESContext &mes) {
     return mes_submit_pkt(dev, mes, MESPipe::KIQ,
                           reinterpret_cast<const uint32_t *>(&pkt),
                           offsetof(MES_RemoveQueue, api_status) / 4u,
-                          /*timeout_us=*/2000000);
+                          /*timeout_us=*/2000000, /*callerHoldsGfxOff=*/false,
+                          teardownOwnsGfxOff);
 }
 
 kern_return_t mes_init_full(DeviceContext &dev, PSPContext &psp,
@@ -755,30 +841,49 @@ kern_return_t mes_init_full(DeviceContext &dev, PSPContext &psp,
     if (r != kIOReturnSuccess) return r;
 
     r = mes_queue_init(dev, mes, MESPipe::KIQ);
-    if (r != kIOReturnSuccess) return r;
+    if (r != kIOReturnSuccess) { (void)mes_enable(dev, mes, false); return r; }
     r = mes_read_sched_version(dev, mes, MESPipe::KIQ);
-    if (r != kIOReturnSuccess) return r;
+    if (r != kIOReturnSuccess) { (void)mes_enable(dev, mes, false); return r; }
+
+    // Configure KIQ resources before mapping SCHED via KIQ ADD_QUEUE(SCHQ).
+    MESSetHwResourcesInput kiqIn{};
+    r = mes_set_hw_resources(dev, mes, gmc, kiqIn, MESPipe::KIQ);
+    if (r != kIOReturnSuccess) {
+        MES_LOG("init_full: KIQ set_hw_resources failed (%#x)", r);
+        (void)mes_enable(dev, mes, false);
+        return r;
+    }
+    if ((mes.kiq_version & kMES_VERSION_MASK) >= kMES_HwResources1MinSchedVersion) {
+        const kern_return_t kr1 = mes_set_hw_resources_1(dev, mes, gmc, MESPipe::KIQ);
+        if (kr1 != kIOReturnSuccess) {
+            MES_LOG("init_full: KIQ set_hw_resources_1 failed (%#x) — continuing", kr1);
+        }
+    }
 
     r = mes_enable_unmapped_doorbell_handling(dev, true);
-    if (r != kIOReturnSuccess) return r;
+    if (r != kIOReturnSuccess) { (void)mes_enable(dev, mes, false); return r; }
     r = mes_queue_init(dev, mes, MESPipe::Sched);
-    if (r != kIOReturnSuccess) return r;
+    if (r != kIOReturnSuccess) { (void)mes_enable(dev, mes, false); return r; }
     r = mes_read_sched_version(dev, mes, MESPipe::Sched);
-    if (r != kIOReturnSuccess) return r;
+    if (r != kIOReturnSuccess) {
+        (void)mes_unmap_sched_queue(dev, mes);
+        (void)mes_enable(dev, mes, false);
+        return r;
+    }
 
     uint32_t doorbells[kMES_PriorityLevels];
     for (uint32_t i = 0; i < kMES_PriorityLevels; ++i) {
         doorbells[i] = (dev.doorbell.index.mes_aggregated[i] != 0u)
                            ? dev.doorbell.index.mes_aggregated[i]
-                           : (kMES_AggregatedDoorbellsBase + i);
+                           : (kMES_AggregatedDoorbellsBase + i * 2u);
     }
 
     MESSetHwResourcesInput in{};
     in.vmid_mask_mmhub  = 0xFE;
     in.vmid_mask_gfxhub = 0xFE;
     // GC 12.0.0 and 12.0.1 expose two MEC pipes with four queues each.
-    // Reserve queues 0..1 for kernel queues (including pipe 0 queue 0 KCQ).
-    for (uint32_t i = 0; i < 8u; ++i) in.compute_hqd_mask[i] = (i < 2u) ? 0xCu : 0u;
+    // Reserve queue 0 per pipe (pipe 0 queue 0 hosts KCQ), matching Linux amdgpu_mes_get_hqd_mask(2, 4, 1).
+    for (uint32_t i = 0; i < 8u; ++i) in.compute_hqd_mask[i] = (i < 2u) ? 0xEu : 0u;
     in.gfx_hqd_mask[0]  = 0xFE;
     in.gfx_hqd_mask[1]  = 0x00;
     in.sdma_hqd_mask[0] = 0x0F;
@@ -790,6 +895,8 @@ kern_return_t mes_init_full(DeviceContext &dev, PSPContext &psp,
     r = mes_set_hw_resources(dev, mes, gmc, in, MESPipe::Sched);
     if (r != kIOReturnSuccess) {
         MES_LOG("init_full: set_hw_resources failed (%#x)", r);
+        (void)mes_unmap_sched_queue(dev, mes);
+        (void)mes_enable(dev, mes, false);
         return r;
     }
 

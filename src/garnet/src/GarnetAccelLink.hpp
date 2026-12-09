@@ -16,10 +16,7 @@ void rematch(GarnetDriver *d);                                    // async remat
 void withdraw_offer(GarnetDriver *d);                             // remove Garnet,AccelLink on pci
 IOService *accelerator();                                         // identity only (native client start check)
 void hung_latched();                                              // sticky Garnet,Ready = 0 on accelerator
-bool set_accel_data(const char *key, const void *b, uint32_t n);
-bool set_accel_number(const char *key, uint64_t v);
 bool ready();                                                     // RDNA4N_INFO_READY
-bool ever_linked();                                               // fbpublish interlock
 void shutdown(GarnetDriver *d);                                   // stop()
 
 } // namespace garnet_accel_link

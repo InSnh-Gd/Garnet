@@ -936,6 +936,7 @@ typedef struct {
     uint64_t min_token;
     uint64_t max_token;
     uint64_t span;
+    uint64_t fingerprint;
     bool use_bitset;
     uint64_t bitset[RDNA4_AS_LIVE_BITSET_SPAN / 64u];
 } rdna4_as_live_table;
@@ -964,7 +965,33 @@ typedef struct {
     uint64_t dirty_chunks_scanned;
     uint64_t clean_chunks_skipped;
     uint64_t coherent_words_scanned;
+    /* Generation-keyed static work result cache (O(matched) hit when unmodified). */
+    bool     cached_work_valid;
+    uint64_t cached_work_gen;
+    uint64_t cached_live_fingerprint;
+    uint64_t cached_work_offset;
+    uint64_t cached_work_stride;
+    uint64_t cached_work_count;
+    uint64_t cached_work_width;
+    uint64_t cached_full_chunks;
+    uint32_t *cached_match_indices;
+    uint32_t cached_match_count;
+    uint32_t cached_match_cap;
+    uint64_t epoch_cache_hits;
+    uint64_t epoch_cache_misses;
 } rdna4_as_inc_cache;
+
+/* Static-buffer argscan epoch caching is sound when all mutations go through
+ * explicit invalidation hooks (host-read-only VM pages, or MTLStorageModeManaged
+ * where Metal mandates didModifyRange:, argument-encoder setters, and GPU write
+ * hazard/completion tracking). Coherent Shared buffers may be written directly
+ * via -contents without didModifyRange: and remain on direct word scanning. */
+static inline bool rdna4_as_buffer_can_use_epoch_cache(uint8_t storage,
+                                                       bool host_read_only,
+                                                       bool has_active_gpu_writer) {
+    if (has_active_gpu_writer) return false;
+    return host_read_only || storage == RDNA4_AS_STORAGE_MANAGED;
+}
 
 static inline int rdna4_as_live_entry_compare(const void *left,
                                               const void *right) {
@@ -988,6 +1015,15 @@ static inline rdna4_as_status rdna4_as_live_table_build(
     table->min_token = entries[0].token;
     table->max_token = entries[count - 1u].token;
     table->span = table->max_token - table->min_token;
+    uint64_t fp = UINT64_C(14695981039346656037) ^ (uint64_t)count;
+    fp *= UINT64_C(1099511628211);
+    for (size_t i = 0; i < count; ++i) {
+        fp ^= entries[i].token;
+        fp *= UINT64_C(1099511628211);
+        fp ^= (uint64_t)entries[i].value_index;
+        fp *= UINT64_C(1099511628211);
+    }
+    table->fingerprint = fp ? fp : 1u;
     if (table->span < RDNA4_AS_LIVE_BITSET_SPAN) {
         table->use_bitset = true;
         for (size_t i = 0; i < count; ++i) {
@@ -1149,6 +1185,7 @@ static inline void rdna4_as_inc_cache_destroy(rdna4_as_inc_cache *cache) {
     }
     free(cache->dirty_bits);
     free(cache->nonempty_bits);
+    free(cache->cached_match_indices);
     memset(cache, 0, sizeof(*cache));
 }
 
@@ -1214,13 +1251,55 @@ static inline void rdna4_as_inc_cache_mark_dirty(rdna4_as_inc_cache *cache,
         uint64_t tail = hi == 63u ? UINT64_MAX : ((UINT64_C(1) << (hi + 1u)) - 1u);
         cache->dirty_bits[w_last] |= tail;
     }
+    cache->cached_work_valid = false;
     cache->generation++;
 }
 
 static inline void rdna4_as_inc_cache_mark_all_dirty(
     rdna4_as_inc_cache *cache) {
     if (!cache || !cache->chunk_count) return;
+    cache->cached_work_valid = false;
     rdna4_as_inc_cache_mark_dirty(cache, 0, cache->buffer_length);
+}
+
+static inline void rdna4_as_inc_cache_record_epoch(rdna4_as_inc_cache *cache,
+                                                   const rdna4_as_work *work,
+                                                   const rdna4_as_live_table *live,
+                                                   uint64_t full_chunks,
+                                                   const rdna4_as_match_set *out) {
+    if (!cache || !work || !live || !out) return;
+    uint32_t count = 0u;
+    for (size_t wi = 0; wi < out->bit_words; ++wi)
+        count += (uint32_t)__builtin_popcountll(out->bits[wi]);
+    if (count > cache->cached_match_cap) {
+        uint32_t next_cap = count < 16u ? 16u : count;
+        uint32_t *grown = (uint32_t *)realloc(
+            cache->cached_match_indices, (size_t)next_cap * sizeof(*grown));
+        if (!grown) {
+            cache->cached_work_valid = false;
+            return;
+        }
+        cache->cached_match_indices = grown;
+        cache->cached_match_cap = next_cap;
+    }
+    uint32_t dst = 0u;
+    for (size_t wi = 0; wi < out->bit_words; ++wi) {
+        uint64_t bits = out->bits[wi];
+        while (bits) {
+            unsigned bit = (unsigned)__builtin_ctzll(bits);
+            cache->cached_match_indices[dst++] = (uint32_t)((wi << 6) + bit);
+            bits &= bits - 1u;
+        }
+    }
+    cache->cached_match_count = dst;
+    cache->cached_work_gen = cache->generation;
+    cache->cached_live_fingerprint = live->fingerprint;
+    cache->cached_work_offset = work->offset;
+    cache->cached_work_stride = work->stride;
+    cache->cached_work_count = work->count;
+    cache->cached_work_width = work->width;
+    cache->cached_full_chunks = full_chunks;
+    cache->cached_work_valid = true;
 }
 
 static inline bool rdna4_as_inc_chunk_push_unique(rdna4_as_inc_chunk *chunk,
@@ -1306,16 +1385,38 @@ static inline rdna4_as_status rdna4_as_inc_cache_scan_work(
         return RDNA4_AS_OVERFLOW;
     if (!live->count) return RDNA4_AS_OK;
 
+    if (!coherent_direct_writes && cache && cache->chunk_count &&
+        byte_len == cache->buffer_length && cache->cached_work_valid &&
+        cache->cached_work_gen == cache->generation &&
+        cache->cached_live_fingerprint == live->fingerprint &&
+        cache->cached_work_offset == work->offset &&
+        cache->cached_work_stride == work->stride &&
+        cache->cached_work_count == work->count &&
+        cache->cached_work_width == work->width) {
+        for (uint32_t i = 0u; i < cache->cached_match_count; ++i)
+            rdna4_as_match_set_add(out, cache->cached_match_indices[i]);
+        cache->clean_chunks_skipped += cache->cached_full_chunks;
+        cache->epoch_cache_hits++;
+        return RDNA4_AS_OK;
+    }
+
     if (coherent_direct_writes || !cache || !cache->chunk_count ||
         byte_len != cache->buffer_length ||
         work->stride != RDNA4_AS_TOKEN_BYTES ||
         (work->offset & (RDNA4_AS_TOKEN_BYTES - 1u)) != 0) {
         st = rdna4_as_scan_strided_words(bytes, byte_len, work, live, out);
-        if (st == RDNA4_AS_OK && cache && coherent_direct_writes)
-            cache->coherent_words_scanned += work->count;
+        if (st == RDNA4_AS_OK && cache) {
+            if (coherent_direct_writes) {
+                cache->coherent_words_scanned += work->count;
+            } else if (cache->chunk_count && byte_len == cache->buffer_length) {
+                cache->epoch_cache_misses++;
+                rdna4_as_inc_cache_record_epoch(cache, work, live, 0u, out);
+            }
+        }
         return st;
     }
 
+    cache->epoch_cache_misses++;
     const uint64_t work_begin = work->offset;
     const uint64_t work_end = work->offset + extent;
     size_t first_chunk = (size_t)(work_begin >> RDNA4_AS_INC_CHUNK_SHIFT);
@@ -1333,7 +1434,10 @@ static inline rdna4_as_status rdna4_as_inc_cache_scan_work(
         st = rdna4_as_scan_dense_words(bytes, byte_len, work_begin, seg_words,
                                        live, out);
         if (st != RDNA4_AS_OK) return st;
-        if (first_chunk == last_chunk) return RDNA4_AS_OK;
+        if (first_chunk == last_chunk) {
+            rdna4_as_inc_cache_record_epoch(cache, work, live, 0u, out);
+            return RDNA4_AS_OK;
+        }
         first_chunk++;
     }
 
@@ -1348,11 +1452,15 @@ static inline rdna4_as_status rdna4_as_inc_cache_scan_work(
         st = rdna4_as_scan_dense_words(bytes, byte_len, last_start, seg_words,
                                        live, out);
         if (st != RDNA4_AS_OK) return st;
-        if (first_chunk == last_chunk) return RDNA4_AS_OK;
+        if (first_chunk == last_chunk) {
+            rdna4_as_inc_cache_record_epoch(cache, work, live, 0u, out);
+            return RDNA4_AS_OK;
+        }
         last_chunk--;
     }
 
     /* Full chunks [first_chunk, last_chunk]: skip clean empty chunks 64 at a time. */
+    uint64_t full_chunks_covered = 0u;
     size_t w_first = first_chunk >> 6;
     size_t w_last = last_chunk >> 6;
     for (size_t wi = w_first; wi <= w_last; ++wi) {
@@ -1361,6 +1469,7 @@ static inline rdna4_as_status rdna4_as_inc_cache_scan_work(
         uint64_t mask = (lo == 0u && hi == 63u) ? UINT64_MAX
             : hi == 63u ? (~UINT64_C(0) << lo)
             : (((UINT64_C(1) << (hi - lo + 1u)) - 1u) << lo);
+        full_chunks_covered += (uint64_t)__builtin_popcountll(mask);
         uint64_t dirty = cache->dirty_bits[wi] & mask;
         uint64_t clean = mask & ~dirty;
         if (clean)
@@ -1395,6 +1504,7 @@ static inline rdna4_as_status rdna4_as_inc_cache_scan_work(
             active &= active - 1u;
         }
     }
+    rdna4_as_inc_cache_record_epoch(cache, work, live, full_chunks_covered, out);
     return RDNA4_AS_OK;
 }
 

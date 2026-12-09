@@ -146,6 +146,13 @@ int main(int argc, char **argv) {
             [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill_u32"] error:&err];
         require(fillPso != nil, [NSString stringWithFormat:@"fillPso: %@", err]);
 
+        // Warm up persistent device-lifetime encoder/ring scratch allocations before baselining.
+        @autoreleasepool {
+            id<MTLBuffer> warmBuf = [dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            require(warmBuf != nil, @"warmup buffer failed");
+            fillBufferGPU(q, fillPso, warmBuf, 0u, 1, @"warmup");
+        }
+
         // 1. Private placement heap: disjoint buffers + texture + view + explicit-offset aliasing.
         NSUInteger baseAlloc = dev.currentAllocatedSize;
         @autoreleasepool {
@@ -278,6 +285,10 @@ int main(int argc, char **argv) {
                         @"overflow offset placement buffer accepted");
                 require([heap newBufferWithLength:bufBytes options:(MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked) offset:0] == nil,
                         @"storage-mode mismatch accepted on placement heap");
+                MTLTextureDescriptor *badTd = [td copy];
+                badTd.storageMode = MTLStorageModeShared;
+                require([heap newTextureWithDescriptor:badTd offset:0] == nil,
+                        @"texture storage-mode mismatch accepted on placement heap");
                 require(heap.usedSize == usedBeforeNeg, @"failed placements mutated heap.usedSize");
 
                 // Automatic heap still refuses offset placements.

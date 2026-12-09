@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "amd/amdgpu_asic.h"
+#include "amd/garnet_boot_default_pure.h"
 #include "amd/garnet_latch_pure.h"
 #include "dcn41_det_pure.h"
 #include "dcn41_dml21_bridge.h"
@@ -81,7 +82,7 @@ constexpr uint32_t kMpcOutMuxRateCtrlDisable  = 0x00004100u;
 constexpr uint32_t kMpcOutMuxOff              = 0x0000400Fu;
 constexpr uint32_t kOppPipeClockEnBit         = 0x00000001u;
 
-// ---- Opt-in boot-arg latches (garnet-odm=1, garnet-mst=1; both default OFF) ----
+// ---- Boot-arg latches (garnet-odm=1 explicit force; garnet-mst default ON, =0 disables) ----
 using rdna4latch::kLatchUnset;
 using rdna4latch::kLatchOff;
 using rdna4latch::kLatchOn;
@@ -92,7 +93,9 @@ inline uint32_t odm_latch_value(bool present, uint32_t value) {
 }
 inline bool odm_latch_is_on(uint32_t latch) { return latch == kLatchOn; }
 
-inline bool mst_boot_enabled(bool present, uint32_t value) { return present && value == 1u; }
+inline bool mst_boot_enabled(bool present, uint32_t value) {
+	return garnetboot::on_unless_zero(present, value);
+}
 inline uint32_t mst_latch_value(bool present, uint32_t value) {
 	return mst_boot_enabled(present, value) ? kLatchOn : kLatchOff;
 }
@@ -189,6 +192,7 @@ struct DisplayRequest {
 	uint32_t dig { kPipeNone };          // Physical DIG/link index 0..3, or kPipeNone for auto
 	uint32_t hpd { 0u };
 	uint32_t preferredOtg { kPipeNone }; // Preferred OTG/pipe (e.g. console primary OTG0)
+	uint32_t preferredPartnerPipe { kPipeNone }; // Optional live 2:1 ODM partner pipe to preserve
 	bool pinnedPrimary { false };        // Keep preferredOtg if valid and free
 	bool isDp { true };
 	bool isMst { false };                // Stream carried over DP MST parent DIG
@@ -213,7 +217,7 @@ struct AllocatorConfig {
 	uint32_t maxDispClkKhz { 0u };       // 0 = skip upper DISPCLK check
 	uint32_t maxDppClkKhz { kSingleDppDefaultMaxClkKhz };
 	bool allowOdmCombine { false };      // Gated by garnet-odm=1 (default OFF)
-	bool allowMst { false };             // Gated by garnet-mst=1 (default OFF)
+	bool allowMst { false };             // Gated by garnet-mst (default ON; garnet-mst=0 disables)
 	uint32_t compbufSegs { kDefaultCompbufSegs };
 	MallProfile mall {};
 };
@@ -260,6 +264,21 @@ struct MultiHeadPlan {
 
 inline uint32_t ceil_div_u32(uint64_t num, uint64_t den) {
 	return den ? static_cast<uint32_t>((num + den - 1ULL) / den) : 0u;
+}
+
+// Resolve a clock ceiling from explicit caller override -> live DPM level table -> fallback.
+inline uint32_t resolve_max_clock_khz(uint32_t explicitKhz,
+                                      const uint32_t *levelsKhz,
+                                      uint32_t levelCount,
+                                      uint32_t fallbackKhz) {
+	if (explicitKhz != 0u) return explicitKhz;
+	uint32_t best = 0u;
+	if (levelsKhz && levelCount > 0u) {
+		for (uint32_t i = 0u; i < levelCount; ++i) {
+			if (levelsKhz[i] > best) best = levelsKhz[i];
+		}
+	}
+	return best ? best : fallbackKhz;
 }
 
 inline uint32_t required_single_dpp_clk_khz(uint32_t pixelClockKhz) {
@@ -376,6 +395,10 @@ inline MultiHeadPlan allocate_pipes(const DisplayRequest requests[kMaxDisplays],
 			return plan;
 		}
 		if (r.preferredOtg != kPipeNone && r.preferredOtg >= kMaxPipes) {
+			plan.status = AllocStatus::InvalidArgs;
+			return plan;
+		}
+		if (r.preferredPartnerPipe != kPipeNone && r.preferredPartnerPipe >= kMaxPipes) {
 			plan.status = AllocStatus::InvalidArgs;
 			return plan;
 		}
@@ -507,9 +530,14 @@ inline MultiHeadPlan allocate_pipes(const DisplayRequest requests[kMaxDisplays],
 		}
 		uint32_t p1 = kPipeNone;
 		if (odm) {
-			// Prefer adjacent pipe (p0 ^ 1) for locality when available.
-			p1 = allocFreePipe((p0 ^ 1u) < kMaxPipes ? (p0 ^ 1u) : kPipeNone);
-			if (p1 == kPipeNone) {
+			// Preserve an explicit live partner pipe when requested; otherwise prefer adjacent (p0 ^ 1).
+			const uint32_t wantPartner =
+			    (r.preferredPartnerPipe < kMaxPipes)
+			        ? r.preferredPartnerPipe
+			        : (((p0 ^ 1u) < kMaxPipes) ? (p0 ^ 1u) : kPipeNone);
+			p1 = allocFreePipe(wantPartner);
+			if (p1 == kPipeNone ||
+			    (r.pinnedPrimary && r.preferredPartnerPipe < kMaxPipes && p1 != r.preferredPartnerPipe)) {
 				plan.status = AllocStatus::InsufficientPipes;
 				return plan;
 			}

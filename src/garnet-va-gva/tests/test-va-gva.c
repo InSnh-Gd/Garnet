@@ -7,8 +7,10 @@
 #include <string.h>
 
 #include "garnet_va_gva_bridge.h"
+#include "garnet_va_gva_parameters.h"
 #include "garnet_vcn5_native.h"
 #include "garnet_vt_h264.h"
+#include "garnet_vt_h265.h"
 #include "amd/garnet_vcn_queue_pure.h"
 
 struct mock_ctx_obj {
@@ -1915,7 +1917,7 @@ static void test_macos26_abi_and_live_roundtrip(void) {
     struct garnet_avd_command ppCmd = {
         .domain = GARNET_AVD_DOMAIN_POSTPROC,
         .functionBit = GARNET_AVD_PP_OUTPUT,
-        .mediaContext = handles[2],
+        .mediaContext = handles[0],
         .codecParams = ppParams,
     };
     struct garnet_avd_command h264Cmd = {
@@ -2947,7 +2949,64 @@ static void test_vcn5_native_primary_and_fallback(void) {
     gva_vcn5_mock_destroy(&gm);
 }
 
+static void test_avc_parsed_parameters(void) {
+    const uint32_t sequence[0x850 / 4] = {
+        [4 / 4] = 100, [0x24 / 4] = 41, [0x28 / 4] = 2, [0x2c / 4] = 1,
+        [0x820 / 4] = 3, [0x828 / 4] = 119, [0x82c / 4] = 67,
+        [0x830 / 4] = 1, [0x83c / 4] = 1, [0x84c / 4] = 4,
+    };
+    const uint32_t picture[0x484 / 4] = { [4 / 4] = 7, [8 / 4] = 2, [0xc / 4] = 1 };
+    const void *command[GARNET_AVD_H264_DEC_PPS_OFF / sizeof(void *) + 1] = {
+        [GARNET_AVD_H264_DEC_PIC_PARAMS_OFF / sizeof(void *)] = sequence,
+        [GARNET_AVD_H264_DEC_PPS_OFF / sizeof(void *)] = picture,
+    };
+    struct garnet_avd_headers headers;
+    assert(garnet_avd_avc_headers(command, 1920, 1080, &headers));
+    struct garnet_vt_h264_parameters decoded;
+    assert(garnet_vt_h264_parameters_init(&decoded, headers.bytes + 4, headers.length[0] - 4,
+        headers.bytes + headers.length[0] + 4, headers.length[1] - 4) == VK_SUCCESS);
+    assert(decoded.sps.profile_idc == STD_VIDEO_H264_PROFILE_IDC_HIGH && decoded.sps.max_num_ref_frames == 3);
+    assert(decoded.sps.pic_width_in_mbs_minus1 == 119 && decoded.sps.frame_crop_bottom_offset == 4);
+    assert(decoded.pps.pic_parameter_set_id == 7 && decoded.pps.seq_parameter_set_id == 2);
+    assert(decoded.pps.flags.entropy_coding_mode_flag);
+}
+
+static void test_hevc_parsed_parameters(void) {
+    uint32_t sequence[(0x8e82 + 3) / 4] = {
+        [0] = 3, [8 / 4] = 1, [0x14 / 4] = 2, [0x40 / 4] = 153,
+        [0xe04 / 4] = 1, [0xe08 / 4] = 1, [0xe10 / 4] = 3840, [0xe14 / 4] = 2160,
+        [0xe2c / 4] = 2, [0xe30 / 4] = 2, [0xe3c / 4] = 4,
+        [0x2a4c / 4] = 1, /* One set with reference pictures at POC -2 and +4. */
+        [0x2b2c / 4] = 1, [0x2b30 / 4] = 1, [0x2b34 / 4] = 2,
+        [0x2b38 / 4] = 1, [0x2b58 / 4] = (uint32_t)-2, [0x2b98 / 4] = 4,
+    };
+    const uint32_t picture[(0x19e5 + 3) / 4] = { [0] = 6, [1] = 1 };
+    const void *command[GARNET_AVD_HEVC_DEC_PPS_OFF / sizeof(void *) + 1] = {
+        [GARNET_AVD_HEVC_DEC_PIC_PARAMS_OFF / sizeof(void *)] = sequence,
+        [GARNET_AVD_HEVC_DEC_PPS_OFF / sizeof(void *)] = picture,
+    };
+    struct garnet_avd_headers headers;
+    assert(garnet_avd_hevc_headers(command, 3840, 2160, 10, &headers));
+    const uint8_t *nals[3];
+    size_t sizes[3], offset = 0;
+    for (unsigned i = 0; i < 3; ++i) {
+        nals[i] = headers.bytes + offset + 4;
+        sizes[i] = headers.length[i] - 4;
+        offset += headers.length[i];
+    }
+    struct garnet_vt_h265_parameters decoded;
+    assert(garnet_vt_h265_parameters_init(&decoded, nals, sizes) == VK_SUCCESS);
+    assert(decoded.sps.pic_width_in_luma_samples == 3840 && decoded.sps.bit_depth_luma_minus8 == 2);
+    assert(decoded.sps.sps_video_parameter_set_id == 3 && decoded.pps.pps_pic_parameter_set_id == 6);
+    assert(decoded.shortTermCount == 1 && decoded.shortTerm[0].used_by_curr_pic_s0_flag == 1);
+    assert(decoded.shortTerm[0].delta_poc_s0_minus1[0] == 1 && decoded.shortTerm[0].delta_poc_s1_minus1[0] == 3);
+    sequence[0x2b34 / 4] = 3;
+    assert(!garnet_avd_hevc_headers(command, 3840, 2160, 10, &headers));
+}
+
 int main(void) {
+    test_avc_parsed_parameters();
+    test_hevc_parsed_parameters();
     test_abi_layouts();
     test_route_policy();
     test_fail_closed_guards();

@@ -1,5 +1,5 @@
 /*
- * garnet_texdesc.h - Clean-room compatibility shim delegating to core/gm_texture_format.h.
+ * garnet_texdesc.h - Compatibility shim delegating to core/gm_texture_format.h.
  */
 #ifndef GARNET_TEXDESC_H
 #define GARNET_TEXDESC_H

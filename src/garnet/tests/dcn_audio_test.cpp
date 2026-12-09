@@ -87,8 +87,8 @@ void buildCtaAudioExt(uint8_t ext[128], bool basicAudio,
 }
 
 void testBootArgGate() {
-	assert(!rdna4audio::boot_arg_enabled(false, 0u));
-	assert(!rdna4audio::boot_arg_enabled(false, 1u));
+	assert(rdna4audio::boot_arg_enabled(false, 0u));
+	assert(rdna4audio::boot_arg_enabled(false, 1u));
 	assert(!rdna4audio::boot_arg_enabled(true, 0u));
 	assert(rdna4audio::boot_arg_enabled(true, 1u));
 	assert(rdna4audio::boot_arg_enabled(true, 2u));
@@ -268,9 +268,12 @@ void testPacketsAndIec60958() {
 
 	uint32_t cs0 = 0u, cs1 = 0u;
 	rdna4audio::buildIec60958Status(48000u, 24u, &cs0, &cs1);
-	assert(((cs0 >> 24) & 0x0fu) == 0x02u && cs1 == 0x0bu);
+	assert(((cs0 >> 24) & 0x0fu) == 0x02u);
+	assert(((cs0 >> 20) & 0x0fu) == 1u);
+	assert(cs1 == (rdna4audio::kAfmt60958ChannelR | 0x0bu));
 	rdna4audio::buildIec60958Status(192000u, 16u, &cs0, &cs1);
-	assert(((cs0 >> 24) & 0x0fu) == 0x0eu && cs1 == 0x02u);
+	assert(((cs0 >> 24) & 0x0fu) == 0x0eu);
+	assert(cs1 == (rdna4audio::kAfmt60958ChannelR | 0x02u));
 }
 
 void testAzaliaAllowlistBoundaries() {
@@ -293,14 +296,42 @@ void testAzaliaAllowlistBoundaries() {
 
 struct MockAudioRegs {
 	std::unordered_map<uint32_t, uint32_t> regs;
+	std::unordered_map<uint32_t, uint32_t> seg1Regs;
+	std::unordered_map<uint32_t, uint32_t> azData[rdna4audio::kMaxAzaliaEndpoints];
+	uint32_t azIndices[rdna4audio::kMaxAzaliaEndpoints] {};
+	std::vector<std::pair<uint32_t, uint32_t>> seg1Writes;
 	std::vector<std::pair<uint32_t, uint32_t>> seg2Writes;
 	std::vector<std::pair<uint32_t, uint32_t>> azWrites;
 	bool denyUnlisted { true };
 };
 
+uint32_t mockRdSeg1(void *c, uint32_t off) {
+	auto *m = static_cast<MockAudioRegs *>(c);
+	auto it = m->seg1Regs.find(off);
+	return (it != m->seg1Regs.end()) ? it->second : 0u;
+}
+
+bool mockWrSeg1(void *c, uint32_t off, uint32_t val) {
+	auto *m = static_cast<MockAudioRegs *>(c);
+	const uint32_t absDw = dcn41_allow_expected_segs[1] + off;
+	if (m->denyUnlisted && !absAllowed(absDw)) return false;
+	m->seg1Regs[off] = val;
+	m->seg1Writes.push_back({ off, val });
+	return true;
+}
+
 uint32_t mockRdSeg2(void *c, uint32_t off) {
 	auto *m = static_cast<MockAudioRegs *>(c);
 	assert(off != rdna4modeset::kSeg2OdmMemPwrCtrl2);
+	if (rdna4audio::isAzaliaEndpointSeg2(off)) {
+		const uint32_t rel = off - rdna4audio::kSeg2AzEp0Index;
+		const uint32_t ep = rel / rdna4audio::kSeg2AzEpStride;
+		if (ep < rdna4audio::kMaxAzaliaEndpoints &&
+		    (rel % rdna4audio::kSeg2AzEpStride) == 1u) {
+			auto it = m->azData[ep].find(m->azIndices[ep]);
+			return (it != m->azData[ep].end()) ? it->second : 0u;
+		}
+	}
 	auto it = m->regs.find(off);
 	return (it != m->regs.end()) ? it->second : 0u;
 }
@@ -324,6 +355,15 @@ bool mockWrAzalia(void *c, uint32_t off, uint32_t val) {
 	}
 	for (uint32_t i = 0u; i < DCN41_DENY_BLOCK_COUNT; ++i) {
 		assert(!(absDw >= dcn41_deny_blocks[i].abs_lo && absDw <= dcn41_deny_blocks[i].abs_hi));
+	}
+	const uint32_t rel = off - rdna4audio::kSeg2AzEp0Index;
+	const uint32_t ep = rel / rdna4audio::kSeg2AzEpStride;
+	if (ep < rdna4audio::kMaxAzaliaEndpoints) {
+		if ((rel % rdna4audio::kSeg2AzEpStride) == 0u) {
+			m->azIndices[ep] = val;
+		} else {
+			m->azData[ep][m->azIndices[ep]] = val;
+		}
 	}
 	m->regs[off] = val;
 	m->azWrites.push_back({ off, val });
@@ -363,6 +403,11 @@ void testHardwareProgramAndTeardownMatrix() {
 			mock.regs[rdna4audio::kSeg2Dig0HdmiAudPktCtrl + db] = 0x00aa0000u;
 			// Pre-populate HDMI_ACR_SELECT non-zero to verify auto-select clears bits [5:4].
 			mock.regs[rdna4audio::kSeg2Dig0HdmiAcrPktCtrl + db] = 0x00000010u;
+			mock.regs[rdna4audio::kSeg2Afmt0PktCtrl2 + db] = 0x10000001u;
+			mock.regs[rdna4audio::kSeg2Afmt0MemPwr + db] = 0x00000130u;
+			mock.azData[dig][rdna4audio::kAzIxHotPlugCtrl] =
+			    rdna4audio::kAzHotPlugClockOnState;
+			mock.seg1Regs[rdna4audio::kSeg1AudioDtoSource] = 0x10000030u;
 
 			rdna4aux::ActiveOutput out {};
 			out.found = true;
@@ -371,26 +416,62 @@ void testHardwareProgramAndTeardownMatrix() {
 			out.dig = dig;
 			out.link = dig;
 
-			const rdna4audio::AudioHw hw { &mock, mockRdSeg2, mockWrSeg2, mockWrAzalia };
+			const rdna4audio::AudioHw hw {
+				&mock, mockRdSeg1, mockWrSeg1, mockRdSeg2, mockWrSeg2,
+				mockWrAzalia, 600000u
+			};
 			const uint64_t pclk = isDp ? 1408000000ULL : 594000000ULL;
 			const auto res = rdna4audio::configureDisplayAudio(hw, out, caps, pclk, 0x1eu);
 			assert(res.ok);
 			assert(res.azaliaProgrammed && res.afmtProgrammed && res.transportProgrammed);
 			assert(res.dig == dig && res.endpoint == dig && res.sampleRateHz == 48000u);
-			assert(!mock.seg2Writes.empty() && mock.azWrites.size() == 6u);
+			assert(!mock.seg2Writes.empty() && mock.azWrites.size() == 37u);
+
+			// DCCG wall clock: source first, then module and phase.
+			const uint32_t dtoSource = isDp ? 0x10000010u : (0x10000000u | dig);
+			const uint32_t dtoModule = isDp ? 6000000u : 5940000u;
+			assert(mock.seg1Writes.size() == 3u);
+			assert(mock.seg1Writes[0].first == rdna4audio::kSeg1AudioDtoSource &&
+			       mock.seg1Writes[0].second == dtoSource);
+			assert(mock.seg1Writes[1].first ==
+			       (isDp ? rdna4audio::kSeg1AudioDto1Module : rdna4audio::kSeg1AudioDto0Module) &&
+			       mock.seg1Writes[1].second == dtoModule);
+			assert(mock.seg1Writes[2].first ==
+			       (isDp ? rdna4audio::kSeg1AudioDto1Phase : rdna4audio::kSeg1AudioDto0Phase) &&
+			       mock.seg1Writes[2].second == rdna4audio::kAudioDtoPhase100Hz);
 
 			// Verify exact Azalia indirect index/data pairs (NO bogus bit-8 shift!).
 			const uint32_t azIdxReg = rdna4audio::azaliaEpIndexReg(dig);
 			const uint32_t azDatReg = rdna4audio::azaliaEpDataReg(dig);
-			assert(mock.azWrites[0].first == azIdxReg && mock.azWrites[0].second == 0x0025u);
-			assert(mock.azWrites[1].first == azDatReg && mock.azWrites[1].second == 0x01u);
-			assert(mock.azWrites[2].first == azIdxReg && mock.azWrites[2].second == 0x0028u);
-			assert(mock.azWrites[4].first == azIdxReg && mock.azWrites[4].second == 0x0054u);
-			assert(mock.azWrites[5].first == azDatReg && mock.azWrites[5].second == 0x80000001u);
+			const uint32_t conn = isDp ? rdna4audio::kAzSpeakerDpConnection
+			                           : rdna4audio::kAzSpeakerHdmiConnection;
+			assert(mock.azWrites[0].first == azIdxReg && mock.azWrites[0].second == 0x0054u);
+			assert(mock.azWrites[1].first == azIdxReg && mock.azWrites[1].second == 0x0054u);
+			assert(mock.azWrites[2].first == azDatReg &&
+			       mock.azWrites[2].second ==
+			           (rdna4audio::kAzHotPlugClockOnState |
+			            rdna4audio::kAzHotPlugClockGatingDis));
+			assert(mock.azWrites[3].first == azIdxReg && mock.azWrites[3].second == 0x0025u);
+			assert(mock.azWrites[4].first == azIdxReg && mock.azWrites[4].second == 0x0025u);
+			assert(mock.azWrites[5].first == azDatReg && mock.azWrites[5].second == (1u | conn));
+			assert(mock.azWrites[6].first == azIdxReg && mock.azWrites[6].second == 0x0028u);
+			assert(mock.azWrites[7].first == azDatReg && mock.azWrites[7].second == 0x07070701u);
+			assert(mock.azWrites[8].second == 0x0029u && mock.azWrites[9].second == 0u);
+			assert(mock.azWrites[34].first == azIdxReg && mock.azWrites[34].second == 0x0054u);
+			assert(mock.azWrites[35].first == azIdxReg && mock.azWrites[35].second == 0x0054u);
+			assert(mock.azWrites[36].first == azDatReg &&
+			       mock.azWrites[36].second ==
+			           (rdna4audio::kAzHotPlugClockOnState |
+			            rdna4audio::kAzHotPlugAudioEnabled));
 
 			// Verify DIG_AFMT_CNTL clock bit, AFMT source binding, and AFMT_AUDIO_INFO_UPDATE bit 7.
 			assert((mock.regs[rdna4audio::kSeg2Dig0AfmtCntl + db] & rdna4audio::kDigAfmtAudioClockEn) != 0u);
 			assert((mock.regs[rdna4audio::kSeg2Afmt0SrcCtrl + db] & rdna4audio::kAfmtAudioSrcSelectMask) == dig);
+			assert(mock.regs[rdna4audio::kSeg2Afmt0MemPwr + db] == 0x00000101u);
+			assert((mock.regs[rdna4audio::kSeg2Afmt0PktCtrl2 + db] & 0x10000001u) == 0u);
+			assert(((mock.regs[rdna4audio::kSeg2Afmt0PktCtrl2 + db] >> 8) & 0xffu) == 0x03u);
+			assert(mock.regs[rdna4audio::kSeg2Afmt0Iec60958_0 + db] == 0x02100004u);
+			assert(mock.regs[rdna4audio::kSeg2Afmt0Iec60958_1 + db] == 0x00200002u);
 			assert((mock.regs[rdna4audio::kSeg2Afmt0PktCtrl + db] & rdna4audio::kAfmtAudioSampleSend) != 0u);
 			assert((mock.regs[rdna4audio::kSeg2Afmt0InfoCtrl0 + db] & 0x00000080u) == 0x00000080u);
 			assert((mock.regs[rdna4audio::kSeg2Afmt0InfoCtrl0 + db] & 0x00000002u) == 0u);
@@ -432,6 +513,75 @@ void testHardwareProgramAndTeardownMatrix() {
 			}
 		}
 	}
+
+	// Verify 4-channel override enables all 4 channels (0x0f << 8) and 16-bit IEC 60958 word length.
+	{
+		MockAudioRegs mock {};
+		rdna4aux::ActiveOutput out {};
+		out.found = true;
+		out.isDp = true;
+		out.otg = 1u;
+		out.dig = 1u;
+		out.link = 1u;
+		const uint32_t db = 1u * rdna4audio::kSeg2DigStride;
+		const rdna4audio::AudioHw hw {
+			&mock, mockRdSeg1, mockWrSeg1, mockRdSeg2, mockWrSeg2,
+			mockWrAzalia, 600000u
+		};
+		rdna4audio::AudioConfig cfg4 {};
+		cfg4.sampleRateHz = 96000u;
+		cfg4.channels = 4u;
+		cfg4.bitsPerSample = 16u;
+		cfg4.speakerAlloc = 0x07u;
+		cfg4.endpoint = 1u;
+		const auto r4 = rdna4audio::configureDisplayAudio(hw, out, caps, 594000000ULL, 0x1eu, &cfg4);
+		assert(r4.ok && r4.sampleRateHz == 96000u);
+		assert(((mock.regs[rdna4audio::kSeg2Afmt0PktCtrl2 + db] >> 8) & 0xffu) == 0x0fu);
+		assert(mock.regs[rdna4audio::kSeg2Afmt0Iec60958_1 + db] == 0x00200002u);
+	}
+}
+
+void testAudioRateCacheAndReplay() {
+	rdna4audio::EdidAudioCaps caps {};
+	caps.valid = true;
+	caps.audioSupported = true;
+	caps.maxChannels = 6u;
+	caps.lpcmRateMask = rdna4audio::kRateBit44k1 | rdna4audio::kRateBit48k | rdna4audio::kRateBit96k;
+
+	rdna4audio::AudioRateCache cache {};
+	uint32_t ep = 99u;
+	assert(!rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 1u, &ep));
+
+	// Wildcard endpoint follows active endpoint across modeset/HPD.
+	assert(rdna4audio::recordAudioRateRequest(cache, 96000u, 2u, 0xFFFFFFFFu));
+	assert(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 0u, &ep) && ep == 0u);
+	assert(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 2u, &ep) && ep == 2u);
+
+	// Gate off, output absent, or unsupported sink suppresses replay without clearing cache.
+	assert(!rdna4audio::shouldReplayAudioRate(cache, false, true, caps, 2u));
+	assert(!rdna4audio::shouldReplayAudioRate(cache, true, false, caps, 2u));
+	rdna4audio::EdidAudioCaps noAudio = caps;
+	noAudio.audioSupported = false;
+	assert(!rdna4audio::shouldReplayAudioRate(cache, true, true, noAudio, 2u));
+	// Once gate/output/sink return, cached request replays again.
+	assert(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 2u, &ep) && ep == 2u);
+
+	// Explicit endpoint matches only its own endpoint.
+	assert(rdna4audio::recordAudioRateRequest(cache, 44100u, 6u, 1u));
+	assert(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 1u, &ep) && ep == 1u);
+	assert(!rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 2u));
+
+	// Sink downgrade (maxChannels 6 -> 2 or missing rate) declines replay safely.
+	rdna4audio::EdidAudioCaps stereoOnly = caps;
+	stereoOnly.maxChannels = 2u;
+	assert(!rdna4audio::shouldReplayAudioRate(cache, true, true, stereoOnly, 1u));
+
+	// Invalid request must fail closed and leave prior valid cache intact.
+	assert(!rdna4audio::recordAudioRateRequest(cache, 22050u, 2u, 1u));
+	assert(!rdna4audio::recordAudioRateRequest(cache, 48000u, 3u, 1u));
+	assert(!rdna4audio::recordAudioRateRequest(cache, 48000u, 2u, rdna4audio::kMaxAzaliaEndpoints));
+	assert(cache.valid && cache.requestedRateHz == 44100u &&
+	       cache.requestedChannels == 6u && cache.requestedEndpoint == 1u);
 }
 
 }  // namespace
@@ -444,6 +594,7 @@ int main() {
 	testPacketsAndIec60958();
 	testAzaliaAllowlistBoundaries();
 	testHardwareProgramAndTeardownMatrix();
+	testAudioRateCacheAndReplay();
 	printf("dcn_audio_test: ALL PASS\n");
 	return 0;
 }

@@ -1,9 +1,12 @@
 #include "garnet_vcn_device.h"
+#include "garnet_trace_ring.hpp"
 #include "garnet_telemetry_pure.h"
 #include "amdgpu_init.h"
 #include "amdgpu_log.h"
 #include "garnet_native_boot_pure.h"
+#include "garnet_vcn_pstate_guard_pure.h"
 #include "garnet_vcn_ring.h"
+#include "../dcn/dcn41_hazard_pure.h"
 #include "../vcn/garnet_jpeg_v5_pure.h"
 #include "nbif_v6_3_1.h"
 #include "native_s1c.h"
@@ -34,11 +37,11 @@ constexpr uint32_t kLmiCoherency = 0x203100, kLmiClean = 0xf, kUmcClean = 0x240;
 constexpr uint32_t kWaitMs = 100, kIdleMs = 1000;
 constexpr uint64_t kJobTimeoutNs = RDNA4N_WAIT_CAP_NS;
 IOLock *gVideoLock;
-volatile uint32_t gPrefixMode = GARNET_VCN_PREFIX_LEGACY39_ENG17;
+volatile uint32_t gPrefixMode = GARNET_VCN_PREFIX_ZERO_CLEAN;
 volatile uint32_t gWorkloadSwitch = 0u;
 volatile uint32_t gVtEnabled = 1u;
 volatile uint32_t gVtBootLatched = 0u;
-volatile uint32_t gJpegEnabled = 0u;
+volatile uint32_t gJpegEnabled = 1u;
 volatile uint32_t gJpegBootLatched = 0u;
 uint64_t gVtDenySlots[GARNET_VT_DENY_MAX] {};
 volatile uint64_t gVtDenyHits = 0ull;
@@ -61,13 +64,13 @@ void ensure_vt_boot_latched() {
 
 void ensure_jpeg_boot_latched() {
     if (__atomic_load_n(&gJpegBootLatched, __ATOMIC_ACQUIRE) != 0u) return;
-    uint32_t argVal = 0u;
+    uint32_t argVal = 1u;
     const bool present = PE_parse_boot_argn("garnet-jpeg", &argVal, sizeof(argVal));
     const uint32_t defVal = garnet_jpeg_boot_default(present ? 1 : 0, argVal);
     uint32_t expected = 0u;
     if (__atomic_compare_exchange_n(&gJpegBootLatched, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&gJpegEnabled, defVal, __ATOMIC_RELEASE);
-        if (defVal) AMDGPU_LOG("vcn", "garnet-jpeg=1 boot-arg: hardware JPEG 5.0 opt-in enabled");
+        if (!defVal) AMDGPU_LOG("vcn", "garnet-jpeg=0 boot-arg: hardware JPEG 5.0 disabled at boot");
     }
 }
 
@@ -123,6 +126,74 @@ bool static_pg(const DeviceContext &dev, const Device::Instance &instance, bool 
     return !on || update(dev, instance, PowerStatus, 0x103, 2 | kPowerGate);
 }
 
+kern_return_t send_vcn_power_msg(const DeviceContext &dev, uint32_t msg, uint32_t index, const char *label) {
+    SmuSeq smuSeq;
+    const bool dmuReady = smuSeq.held && dev.rmmio != nullptr &&
+                          dev.ip.isResolved(IPBlock::DMU, 1) &&
+                          dev.ip.isResolved(IPBlock::DMU, 2);
+    struct GuardCtx {
+        const DeviceContext *dev;
+        uint32_t seg1Base;
+        uint32_t seg2Base;
+    } guardCtx {
+        &dev,
+        dmuReady ? dev.ip.getBase(IPBlock::DMU, 1) : 0u,
+        dmuReady ? dev.ip.getBase(IPBlock::DMU, 2) : 0u,
+    };
+    PstateGuardHw guardHw {};
+    if (dmuReady) {
+        guardHw.ctx = &guardCtx;
+        guardHw.readSeg1 = [](void *c, uint32_t off) -> uint32_t {
+            const auto *g = static_cast<const GuardCtx *>(c);
+            return RREG32(*g->dev, g->seg1Base + off);
+        };
+        guardHw.readSeg2 = [](void *c, uint32_t off) -> uint32_t {
+            const auto *g = static_cast<const GuardCtx *>(c);
+            return RREG32(*g->dev, g->seg2Base + off);
+        };
+        guardHw.writeSeg2 = [](void *c, uint32_t off, uint32_t val) -> bool {
+            const auto *g = static_cast<const GuardCtx *>(c);
+            const uint32_t absReg = g->seg2Base + off;
+            if (absReg == rdna4dcn_hazard::kAbsOdmMemPwrCtrl2 ||
+                static_cast<uint64_t>(absReg) * 4ull + 4ull > g->dev->rmmioSize) {
+                return false;
+            }
+            WREG32(*g->dev, absReg, val);
+            return true;
+        };
+        if (dev.smuOnline && !dev.graphicsPowerQuarantined()) {
+            guardHw.isUclkUnpinned = [](void *c) -> bool {
+                const auto *g = static_cast<const GuardCtx *>(c);
+                return smu_uclk_is_unpinned(*g->dev);
+            };
+            guardHw.pinUclkTop = [](void *c) -> bool {
+                const auto *g = static_cast<const GuardCtx *>(c);
+                return smu_pin_uclk_top(*g->dev) == kIOReturnSuccess;
+            };
+            guardHw.unpinUclk = [](void *c) -> bool {
+                const auto *g = static_cast<const GuardCtx *>(c);
+                return smu_set_uclk_hard_min(*g->dev, 0u) == kIOReturnSuccess;
+            };
+        }
+    }
+    ScopedPowerUpPstateGuard pstateGuard(guardHw);
+    const kern_return_t result = smu_send_msg_with_param(dev, msg, index << 16, nullptr);
+    pstateGuard.restore();
+    if (pstateGuard.engaged()) {
+        AMDGPU_LOG("vcn", "short-vblank guard on OTG%u (%u us < %u us): uclkPin=%u uclkUnpin=%u dramState=%#x->%#x %s=%#x",
+                   pstateGuard.probe().triggerPipe,
+                   pstateGuard.probe().minVblankUs,
+                   pstateGuard.probe().watermarkUs,
+                   pstateGuard.uclkPinned() ? 1u : 0u,
+                   pstateGuard.uclkUnpinned() ? 1u : 0u,
+                   pstateGuard.savedReg(),
+                   pstateGuard.guardedReg(),
+                   label,
+                   result);
+    }
+    return result;
+}
+
 kern_return_t stop_instance(BringupContext &ctx, uint32_t index, bool recovering = false) {
     auto &instance = ctx.vcn.instances[index];
     constexpr uint32_t ringMask = kRingBytes / sizeof(uint32_t) - 1;
@@ -160,10 +231,11 @@ kern_return_t stop_instance(BringupContext &ctx, uint32_t index, bool recovering
         if (!static_pg(dev, instance, false)) return restoreOnErr(kIOReturnTimeout);
         instance.staticPowered = false;
     }
-    const auto result = smu_send_msg_with_param(dev, PPSMC::PowerDownVcn, index << 16, nullptr);
+    const auto result = send_vcn_power_msg(dev, PPSMC::PowerDownVcn, index, "PowerDownVcn");
     if (result != kIOReturnSuccess) return restoreOnErr(result);
     instance.powerUnconfirmed = false;
     instance.ringEnabled = false;
+    __atomic_fetch_and(&ctx.vcn.activePowerMask, ~(1u << index), __ATOMIC_RELEASE);
     if (!recovering) detach_idle_vmids_for_powerdown(ctx);
     sync_workload_mask(ctx);
     sync_vcn_perf_hints(ctx, false);
@@ -266,7 +338,8 @@ kern_return_t start_instance(BringupContext &ctx, uint32_t index, bool dpg) {
     if (result != kIOReturnSuccess) return result;
     instance.routed = true;
     instance.powerUnconfirmed = true;
-    result = smu_send_msg_with_param(dev, PPSMC::PowerUpVcn, index << 16, nullptr);
+    __atomic_fetch_or(&ctx.vcn.activePowerMask, 1u << index, __ATOMIC_RELEASE);
+    result = send_vcn_power_msg(dev, PPSMC::PowerUpVcn, index, "PowerUpVcn");
     if (result != kIOReturnSuccess) {
         if (!otherActive) sync_vcn_perf_hints(ctx, /*forceRestore=*/true);
         return result;
@@ -357,7 +430,7 @@ kern_return_t probe_fence(BringupContext &ctx, uint32_t index);
 void poll_user(BringupContext &ctx, uint64_t now) {
     auto &video = ctx.vcn;
     if (video.userJobs.active_count == 0u) {
-        video.userRetired = video.userJobs.user_retired;
+        __atomic_store_n(&video.userRetired, video.userJobs.user_retired, __ATOMIC_RELEASE);
         return;
     }
 
@@ -382,6 +455,7 @@ void poll_user(BringupContext &ctx, uint64_t now) {
                     const uint64_t deltaNs = garnet_telem::vcn_elapsed_ns(job.submit_ns, nowNs);
                     if (deltaNs > 0ull) {
                         n1c_credit_session_gpu_time(job.sess_slot, job.sess_id, deltaNs);
+                        trace_ring_emit(RDNA4N_TRACE_EV_VCN_RETIRE, instIdx, job.sess_id, job.owner_pid, job.user_seq, deltaNs, 0ull);
                     }
                 }
             }
@@ -473,7 +547,7 @@ void poll_user(BringupContext &ctx, uint64_t now) {
         if (reset != kIOReturnSuccess) break;
     }
 
-    video.userRetired = video.userJobs.user_retired;
+    __atomic_store_n(&video.userRetired, video.userJobs.user_retired, __ATOMIC_RELEASE);
     if (video.userJobs.active_count == 0u && video.rebindAllAfterDrain) {
         detach_idle_vmids_for_powerdown(ctx);
     }
@@ -627,29 +701,42 @@ void sync_vcn_perf_hints(BringupContext &ctx, bool forceRestore) {
             video.perfHint.queried_dclk0_mhz = static_cast<uint16_t>(GARNET_VCN_DCLK0_FALLBACK_MHZ);
         }
     }
+    if (anyPower && !video.suspended && !forceRestore && video.perfHint.queried_vclk0_mhz == 0u) {
+        uint32_t maxVclkMhz = 0u;
+        if (smu_query_dpm_max_mhz(*ctx.dev, PPCLK::VCLK_0, &maxVclkMhz)) {
+            video.perfHint.queried_vclk0_mhz = static_cast<uint16_t>(maxVclkMhz);
+        } else {
+            video.perfHint.queried_vclk0_mhz = static_cast<uint16_t>(GARNET_VCN_VCLK0_FALLBACK_MHZ);
+        }
+    }
     const auto act = garnet_vcn_perf_hint_plan(&video.perfHint, anyPower ? 1 : 0,
                                                video.suspended ? 1 : 0, forceRestore ? 1 : 0);
-    if (!act.send_df_cstate && !act.send_dclk0_min) return;
+    if (!act.send_df_cstate && !act.send_dclk0_min && !act.send_vclk0_min) return;
     SmuSeq seq;
     if (!seq.held) {
-        garnet_vcn_perf_hint_commit(&video.perfHint, act, 0, 0);
+        garnet_vcn_perf_hint_commit_v2(&video.perfHint, act, 0, 0, 0);
         return;
     }
     kern_return_t dfKr = kIOReturnSuccess;
     kern_return_t dclkKr = kIOReturnSuccess;
+    kern_return_t vclkKr = kIOReturnSuccess;
     if (!act.df_cstate_allow) {
         if (act.send_df_cstate) dfKr = smu_set_external_client_df_cstate_allow(*ctx.dev, false);
         if (act.send_dclk0_min) dclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::DCLK_0, act.dclk0_min_mhz, 0u);
+        if (act.send_vclk0_min) vclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::VCLK_0, act.vclk0_min_mhz, 0u);
     } else {
+        if (act.send_vclk0_min) vclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::VCLK_0, 0u, 0u);
         if (act.send_dclk0_min) dclkKr = smu_set_soft_freq_range(*ctx.dev, PPCLK::DCLK_0, 0u, 0u);
         if (act.send_df_cstate) dfKr = smu_set_external_client_df_cstate_allow(*ctx.dev, true);
     }
-    garnet_vcn_perf_hint_commit(&video.perfHint, act,
-                                dfKr == kIOReturnSuccess ? 1 : 0,
-                                dclkKr == kIOReturnSuccess ? 1 : 0);
-    AMDGPU_LOG("vcn", "perf hints: df_cstate_allow=%u (kr=%#x) dclk0_min=%u MHz (kr=%#x) active=%u force=%u",
+    garnet_vcn_perf_hint_commit_v2(&video.perfHint, act,
+                                   dfKr == kIOReturnSuccess ? 1 : 0,
+                                   dclkKr == kIOReturnSuccess ? 1 : 0,
+                                   vclkKr == kIOReturnSuccess ? 1 : 0);
+    AMDGPU_LOG("vcn", "perf hints: df_cstate_allow=%u (kr=%#x) dclk0_min=%u MHz (kr=%#x) vclk0_min=%u MHz (kr=%#x) active=%u force=%u",
                static_cast<unsigned>(act.df_cstate_allow), dfKr,
                static_cast<unsigned>(act.dclk0_min_mhz), dclkKr,
+               static_cast<unsigned>(act.vclk0_min_mhz), vclkKr,
                anyPower ? 1u : 0u, forceRestore ? 1u : 0u);
 }
 
@@ -753,10 +840,16 @@ uint32_t submit_mask(const BringupContext &ctx) {
     return user_submit_mask(__atomic_load_n(&ctx.vcn.probeStatus, __ATOMIC_ACQUIRE) & 3u, kValidatedUserEngines);
 }
 
+bool is_active(const BringupContext &ctx) {
+    return (__atomic_load_n(&ctx.vcn.userEmitted, __ATOMIC_ACQUIRE) !=
+            __atomic_load_n(&ctx.vcn.userRetired, __ATOMIC_ACQUIRE)) ||
+           (__atomic_load_n(&ctx.vcn.activePowerMask, __ATOMIC_ACQUIRE) != 0u);
+}
+
 kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey, uint64_t root, uint64_t tlbSeq,
                           const UserIb &ib, BatchUsage usage, uint32_t &instanceMask, uint64_t &sequence, uint64_t &fault,
                           uint32_t sessSlot, uint32_t sessId,
-                          const volatile uint32_t *hostIbWords) {
+                          const volatile uint32_t *hostIbWords, uint32_t ownerPid) {
     if (!garnet_vcn_validate_user_ib(ib.va, ib.dwords)) return kIOReturnBadArgument;
     if (hostIbWords != nullptr && !garnet_vcn_validate_rb_cmd_buf(hostIbWords, ib.dwords)) {
         return kIOReturnBadArgument;
@@ -864,6 +957,7 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
         job.vmid            = grant.vmid;
         job.sess_slot       = sessSlot;
         job.sess_id         = sessId;
+        job.owner_pid       = ownerPid;
         job.hw_seq          = instance.emitted;
         job.owner           = owner;
         job.app_key         = appKey;
@@ -873,7 +967,7 @@ kern_return_t submit_user(BringupContext &ctx, uintptr_t owner, uint64_t appKey,
         job.fault_ptr       = &fault;
 
         if (!garnet_vcn_queue_enqueue(&video.userJobs, &job, &sequence)) return kIOReturnBusy;
-        video.userEmitted = video.userJobs.user_emitted;
+        __atomic_store_n(&video.userEmitted, video.userJobs.user_emitted, __ATOMIC_RELEASE);
         if (sessId != 0u) n1c_note_session_submit(sessSlot, sessId, now);
         return kIOReturnSuccess;
     }();
@@ -967,14 +1061,26 @@ kern_return_t boot_probe(BringupContext &ctx, bool dpg) {
     if (!gVideoLock) gVideoLock = IOLockAlloc();
     video.lock = gVideoLock;
     video.workLoop = IOWorkLoop::workLoop();
-    if (!video.lock || !video.workLoop) return kIOReturnNoResources;
+    if (!video.lock || !video.workLoop) {
+        if (video.workLoop) {
+            video.workLoop->release();
+            video.workLoop = nullptr;
+        }
+        return kIOReturnNoResources;
+    }
     video.timer = IOTimerEventSource::timerEventSource(video.workLoop, &idle_timer);
-    if (!video.timer) return kIOReturnNoResources;
+    if (!video.timer) {
+        video.workLoop->release();
+        video.workLoop = nullptr;
+        return kIOReturnNoResources;
+    }
     video.timer->setRefcon(&ctx);
     const auto added = video.workLoop->addEventSource(video.timer);
     if (added != kIOReturnSuccess) {
         video.timer->release();
         video.timer = nullptr;
+        video.workLoop->release();
+        video.workLoop = nullptr;
         return added;
     }
     video.timer->enable();

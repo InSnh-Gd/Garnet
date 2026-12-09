@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public struct InstallOptions: Sendable {
     public let installVulkanICD: Bool
@@ -10,7 +15,7 @@ public struct InstallOptions: Sendable {
     public let installMode: OpenCoreInstallMode
 
     public init(
-        installVulkanICD: Bool = false,
+        installVulkanICD: Bool = true,
         dryRun: Bool = false,
         verifyCodeSignatures: Bool = true,
         allowNonRootSandbox: Bool = false,
@@ -25,6 +30,11 @@ public struct InstallOptions: Sendable {
         self.selfContainedCLIURL = selfContainedCLIURL
         self.allowExperimentalNavi48 = allowExperimentalNavi48
         self.installMode = installMode
+    }
+
+    public static func resolveInstallVulkanICD(withVulkan: Bool, withoutVulkan: Bool) -> Bool? {
+        if withVulkan && withoutVulkan { return nil }
+        return !withoutVulkan
     }
 }
 
@@ -67,6 +77,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
     public let denylistPreservedOnUpgrade: Bool
     public let firmwareStagedCount: Int
     public let legacyAuxKCKextsDetected: Bool
+    public let mediaExtension: MediaExtensionStatus?
     public let backupDirectory: String?
     public let message: String
 
@@ -85,6 +96,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
         denylistPreservedOnUpgrade: Bool,
         firmwareStagedCount: Int = 0,
         legacyAuxKCKextsDetected: Bool = false,
+        mediaExtension: MediaExtensionStatus? = nil,
         backupDirectory: String?,
         message: String
     ) {
@@ -102,6 +114,7 @@ public struct InstallPlanResult: Codable, Equatable, Sendable {
         self.denylistPreservedOnUpgrade = denylistPreservedOnUpgrade
         self.firmwareStagedCount = firmwareStagedCount
         self.legacyAuxKCKextsDetected = legacyAuxKCKextsDetected
+        self.mediaExtension = mediaExtension
         self.backupDirectory = backupDirectory
         self.message = message
     }
@@ -186,6 +199,9 @@ public enum SystemDiskInstaller {
     public static let vulkanICDDir = GarnetPaths.vulkanICDDir
     public static let vulkanICDPath = GarnetPaths.vulkanICDPath
     public static let radvAppBinPath = GarnetPaths.radvAppBinPath
+    public static let afmfPayloadRelDir = "optional/afmf"
+    public static let afmfDylibPath = "\(GarnetPaths.usrLocalLibDir)/libgarnet_afmf_layer.dylib"
+    public static let afmfLayerManifestPath = GarnetPaths.vulkanAFMFLayerPath
 
     private static let legacyDaemonLabels: [String] = [
         "com.garnet.native",
@@ -363,9 +379,30 @@ public enum SystemDiskInstaller {
         return items
     }
 
+    /// Fails closed before mutating /Library/GPUBundles (SF_RESTRICTED) on live "/" when
+    /// SIP Filesystem Protections (CSR_ALLOW_UNRESTRICTED_FS, bit 0x2) are still enabled.
+    /// Test sysroots (env.sysRoot.path != "/") are never blocked by host SIP.
+    public static func checkGPUBundlesSIPWritable(
+        env: HostEnvironment,
+        targetPaths: [String],
+        operation: String,
+        sip: SIPStatusInfo? = nil
+    ) throws {
+        guard env.sysRoot.path == "/" else { return }
+        let protectedTargets = targetPaths.filter { $0 == gpuBundlesDir || $0.hasPrefix("\(gpuBundlesDir)/") }
+        guard !protectedTargets.isEmpty else { return }
+        let effectiveSIP = sip ?? env.readSIPStatus()
+        guard effectiveSIP.filesystemProtectionsDisabled else {
+            let names = protectedTargets.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ")
+            throw SystemInstallError.preflightFailed(
+                "Full SIP protects /Library/GPUBundles (SF_RESTRICTED) and blocks \(operation) of \(names). Temporarily disable Filesystem Protections (csr-active-config 0x0002 or 0x0003, or macOS Recovery) before installing, upgrading, or uninstalling, then re-lock SIP to 0x00000000 for daily BootKC use (\(effectiveSIP.detail))."
+            )
+        }
+    }
+
     public static func install(payloadURL: URL, options: InstallOptions, env: HostEnvironment) throws -> InstallPlanResult {
         let isSandbox = env.sysRoot.path != "/"
-        let useSigVerify = options.verifyCodeSignatures && (!isSandbox || options.verifyCodeSignatures)
+        let useSigVerify = options.verifyCodeSignatures
 
         let verified: VerifiedPayloadInfo
         do {
@@ -385,18 +422,25 @@ public enum SystemDiskInstaller {
             targetSilicon: verified.targetSilicon,
             installMode: options.installMode
         )
-        let preflightReady = isBootKC ? (preflight.overallStatus != .blocked) : preflight.canInstall
+        // On live "/", BootKC still requires Filesystem Protections disabled (0x0002 or 0x0003)
+        // because /Library/GPUBundles is SF_RESTRICTED; test sysroots stay unaffected by host SIP.
+        let preflightReady = (isBootKC && isSandbox)
+            ? (preflight.overallStatus != .blocked)
+            : preflight.canInstall
         if !preflightReady {
-            // Even in sandbox mode, block hardware/OS/layout mismatches; in BootKC mode Full SIP 0x0000 is allowed.
             let reasons = preflight.checks
-                .filter { !$0.passed && !(isBootKC && ($0.name == "SIP / AuxKC Policy" || $0.name == "KernelCollection Layout")) }
+                .filter {
+                    !$0.passed
+                        && !(isBootKC && $0.name == "KernelCollection Layout")
+                        && !(isBootKC && isSandbox && $0.name == "SIP / AuxKC Policy")
+                }
                 .map { "\($0.name): \($0.detail)" }
                 .joined(separator: "; ")
             throw SystemInstallError.preflightFailed(reasons.isEmpty ? "Preflight did not return ready" : reasons)
         }
         if preflight.requiresExperimentalNavi48Ack && !options.allowExperimentalNavi48 {
             throw SystemInstallError.preflightFailed(
-                "For PCI 1002:7550 / 1002:7551, enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48."
+                "For experimental Navi 48 GPUs (non-0xC0/0xC2 1002:7550 or non-kicker 1002:7551), enable experimental Navi 48 support in Garnet.app or pass --experimental-navi48."
             )
         }
         let matchedLayoutId: String
@@ -490,6 +534,61 @@ public enum SystemDiskInstaller {
             try verifyManagedVADriverIdentity(at: vaDriverDstURL)
         }
 
+        let displayAudioSrcURL = payloadRootResolved.appendingPathComponent(GarnetPaths.displayAudioPayloadRelPath)
+        var displayAudioIsDir: ObjCBool = false
+        let hasDisplayAudio = FileManager.default.fileExists(atPath: displayAudioSrcURL.path, isDirectory: &displayAudioIsDir)
+            && displayAudioIsDir.boolValue
+        let displayAudioDstURL = env.url(forSystemPath: GarnetPaths.displayAudioBundlePath)
+        try assertNotSymlink(url: displayAudioDstURL)
+        if hasDisplayAudio {
+            try assertNotSymlink(url: displayAudioSrcURL)
+            try verifyManagedDisplayAudioIdentity(at: displayAudioSrcURL)
+            if useSigVerify {
+                let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", displayAudioSrcURL.path])
+                if cs.exitCode != 0 {
+                    throw SystemInstallError.payloadInvalid("optional/GarnetDisplayAudio.driver code signature failed: \(cs.stderr)")
+                }
+            }
+            if FileManager.default.fileExists(atPath: displayAudioDstURL.path) {
+                try verifyManagedDisplayAudioIdentity(at: displayAudioDstURL)
+            }
+        }
+
+        let payloadAFMFDir = payloadRootResolved.appendingPathComponent(afmfPayloadRelDir)
+        let afmfDylibSrcURL = payloadAFMFDir.appendingPathComponent("libgarnet_afmf_layer.dylib")
+        let afmfManifestSrcURL = payloadAFMFDir.appendingPathComponent("garnet_afmf_layer.json")
+        var afmfEntrySt = stat()
+        var hasAFMF = false
+        if lstat(payloadAFMFDir.path, &afmfEntrySt) == 0 {
+            try assertNotSymlink(url: payloadAFMFDir)
+            guard (afmfEntrySt.st_mode & S_IFMT) == S_IFDIR else {
+                throw SystemInstallError.payloadInvalid("\(afmfPayloadRelDir) must be a directory")
+            }
+            if let enumr = FileManager.default.enumerator(atPath: payloadAFMFDir.path) {
+                while let rel = enumr.nextObject() as? String {
+                    try assertNotSymlink(url: payloadAFMFDir.appendingPathComponent(rel))
+                }
+            }
+            for (srcURL, label) in [
+                (afmfDylibSrcURL, "\(afmfPayloadRelDir)/libgarnet_afmf_layer.dylib"),
+                (afmfManifestSrcURL, "\(afmfPayloadRelDir)/garnet_afmf_layer.json")
+            ] {
+                try assertNotSymlink(url: srcURL)
+                var st = stat()
+                guard lstat(srcURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+                    throw SystemInstallError.payloadInvalid("Missing regular file in payload: \(label)")
+                }
+            }
+            try verifyAFMFManifest(at: afmfManifestSrcURL)
+            if useSigVerify {
+                let cs = env.runner.run("/usr/bin/codesign", ["--verify", "--strict", afmfDylibSrcURL.path])
+                if cs.exitCode != 0 {
+                    throw SystemInstallError.payloadInvalid("\(afmfPayloadRelDir)/libgarnet_afmf_layer.dylib code signature failed: \(cs.stderr)")
+                }
+            }
+            hasAFMF = true
+        }
+
         var planned: [String] = []
         if !isBootKC {
             planned.append("\(extensionsDir)/Garnet.kext")
@@ -504,6 +603,13 @@ public enum SystemDiskInstaller {
         ])
         if hasVADriver {
             planned.append(GarnetPaths.vaDriverBundlePath)
+        }
+        if hasDisplayAudio {
+            planned.append(GarnetPaths.displayAudioBundlePath)
+        }
+        if hasAFMF {
+            planned.append(afmfDylibPath)
+            planned.append(afmfLayerManifestPath)
         }
         for fwName in payloadFwFiles {
             planned.append("\(GarnetPaths.firmwareDir)/\(fwName)")
@@ -620,6 +726,13 @@ public enum SystemDiskInstaller {
             )
         }
 
+        try checkGPUBundlesSIPWritable(
+            env: env,
+            targetPaths: planned,
+            operation: "install/upgrade",
+            sip: preflight.sip
+        )
+
         let fm = FileManager.default
         let payloadRoot = payloadURL.standardizedFileURL.resolvingSymlinksInPath()
 
@@ -629,7 +742,9 @@ public enum SystemDiskInstaller {
             GarnetPaths.supportRoot, nativeSupportDir, GarnetPaths.backupsDir,
             GarnetPaths.logsDir, GarnetPaths.translateLogsDir,
             GarnetPaths.xlateDumpDir, GarnetPaths.spvCacheDir,
-            "/Library/KernelCollections"
+            "/Library/KernelCollections",
+            "/usr/local", GarnetPaths.usrLocalLibDir,
+            "/usr/local/share", "/usr/local/share/vulkan", GarnetPaths.vulkanImplicitLayerDir
         ] {
             try assertNotSymlink(url: env.url(forSystemPath: abs))
         }
@@ -637,8 +752,7 @@ public enum SystemDiskInstaller {
             for abs in [
                 GarnetPaths.vulkanRootDir, vulkanICDDir, GarnetPaths.vulkanLibDir,
                 GarnetPaths.vulkanMvkBridgeDir, GarnetPaths.launchAgentsDir,
-                "/usr/local", "/usr/local/bin", "/usr/local/lib",
-                "/usr/local/share", "/usr/local/share/vulkan", GarnetPaths.usrLocalVulkanICDDir
+                "/usr/local/bin", GarnetPaths.usrLocalVulkanICDDir
             ] {
                 try assertNotSymlink(url: env.url(forSystemPath: abs))
             }
@@ -770,6 +884,13 @@ public enum SystemDiskInstaller {
             if !payloadFwFiles.isEmpty {
                 dirsToCreate.append(GarnetPaths.firmwareDir)
             }
+            if hasDisplayAudio {
+                dirsToCreate.append(GarnetPaths.audioHalDir)
+            }
+            if hasAFMF {
+                dirsToCreate.append(GarnetPaths.usrLocalLibDir)
+                dirsToCreate.append(GarnetPaths.vulkanImplicitLayerDir)
+            }
             for dirAbs in dirsToCreate {
                 try assertNotSymlink(url: env.url(forSystemPath: dirAbs))
                 try fm.createDirectory(at: env.url(forSystemPath: dirAbs), withIntermediateDirectories: true)
@@ -822,6 +943,33 @@ public enum SystemDiskInstaller {
                 try replaceItem(from: vaSrc, to: vaDriverDstURL)
             } else if fm.fileExists(atPath: vaDriverDstURL.path) {
                 try fm.removeItem(at: vaDriverDstURL)
+            }
+            if hasDisplayAudio {
+                try replaceItem(from: displayAudioSrcURL, to: displayAudioDstURL)
+            }
+            if hasAFMF {
+                for dirAbs in [
+                    "/usr/local", GarnetPaths.usrLocalLibDir,
+                    "/usr/local/share", "/usr/local/share/vulkan", GarnetPaths.vulkanImplicitLayerDir
+                ] {
+                    let dirURL = env.url(forSystemPath: dirAbs)
+                    try assertNotSymlink(url: dirURL)
+                    if let attrs = try? fm.attributesOfItem(atPath: dirURL.path),
+                       let perms = attrs[.posixPermissions] as? Int,
+                       (perms & 0o777) == 0o700 {
+                        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dirURL.path)
+                    }
+                }
+                try replaceFileAtomically(
+                    from: afmfDylibSrcURL,
+                    to: env.url(forSystemPath: afmfDylibPath),
+                    posixPermissions: 0o755
+                )
+                try replaceFileAtomically(
+                    from: afmfManifestSrcURL,
+                    to: env.url(forSystemPath: afmfLayerManifestPath),
+                    posixPermissions: 0o644
+                )
             }
 
             // Copy native support tools & metadata
@@ -1011,6 +1159,13 @@ public enum SystemDiskInstaller {
                 if hasVADriver {
                     chownPaths.append(vaDriverDstURL.path)
                 }
+                if hasDisplayAudio {
+                    chownPaths.append(displayAudioDstURL.path)
+                }
+                if hasAFMF {
+                    chownPaths.append(env.url(forSystemPath: afmfDylibPath).path)
+                    chownPaths.append(env.url(forSystemPath: afmfLayerManifestPath).path)
+                }
                 if options.installVulkanICD {
                     chownPaths.append(env.url(forSystemPath: GarnetPaths.vulkanRootDir).path)
                     chownPaths.append(env.url(forSystemPath: GarnetPaths.vulkanEnvAgentPath).path)
@@ -1052,6 +1207,24 @@ public enum SystemDiskInstaller {
                     throw SystemInstallError.transactionFailed("chmod go-w,a+rX \(vaDriverDstURL.path) failed: \(vaChmod.stderr)")
                 }
                 try enforceVADriverPermissions(at: vaDriverDstURL)
+            }
+            if hasDisplayAudio {
+                let audioChmod = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", displayAudioDstURL.path])
+                if audioChmod.exitCode != 0 {
+                    throw SystemInstallError.transactionFailed("chmod go-w,a+rX \(displayAudioDstURL.path) failed: \(audioChmod.stderr)")
+                }
+                try fm.setAttributes(
+                    [.posixPermissions: 0o755],
+                    ofItemAtPath: displayAudioDstURL.appendingPathComponent("Contents/MacOS/\(GarnetPaths.displayAudioExecutableName)").path
+                )
+                try fm.setAttributes(
+                    [.posixPermissions: 0o644],
+                    ofItemAtPath: displayAudioDstURL.appendingPathComponent("Contents/Info.plist").path
+                )
+            }
+            if hasAFMF {
+                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: env.url(forSystemPath: afmfDylibPath).path)
+                try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: env.url(forSystemPath: afmfLayerManifestPath).path)
             }
             try fm.setAttributes([.posixPermissions: 0o1777], ofItemAtPath: env.url(forSystemPath: GarnetPaths.xlateDumpDir).path)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: env.url(forSystemPath: GarnetPaths.spvCacheDir).path)
@@ -1110,6 +1283,21 @@ public enum SystemDiskInstaller {
 
         let clearedIconCaches = clearIconCachesBestEffort(env: env)
         let cacheNote = clearedIconCaches.isEmpty ? "" : "; cleared \(clearedIconCaches.count) macOS icon cache path(s)"
+        let mediaExtReg = DiagnosticsManager.registerMediaExtension(
+            env: env,
+            forceRegister: true,
+            attemptEnable: true,
+            overrideExplicitDisable: false
+        )
+        let watchdogArm = armPostInstallBootWatchdog(env: env)
+        let watchdogNote: String
+        if watchdogArm.armed {
+            watchdogNote = "; armed one-shot boot watchdog (GarnetBootWatchdog=1)"
+        } else if let warn = watchdogArm.warning {
+            watchdogNote = "; warning: \(warn)"
+        } else {
+            watchdogNote = ""
+        }
 
         return InstallPlanResult(
             executed: true,
@@ -1126,10 +1314,11 @@ public enum SystemDiskInstaller {
             denylistPreservedOnUpgrade: willPreserveOrMigrateDenylist,
             firmwareStagedCount: payloadFwFiles.count,
             legacyAuxKCKextsDetected: legacyAuxKCKextsDetected,
+            mediaExtension: mediaExtReg.status,
             backupDirectory: backupDir.path,
             message: isBootKC
-                ? "Installed Garnet \(verified.garnetVersion) Data-volume components and \(payloadFwFiles.count) externalized firmware file(s) (Full SIP BootKC mode; /Library/Extensions, AuxKC & ESP untouched)\(cacheNote). Configure EFI/OC/Kexts/ with garnetctl configure-oc --mode bootkc (or OpenCore Assistant) and reboot.\(legacyAuxAdvisory)"
-                : "Installed Garnet \(verified.garnetVersion) (layout \(matchedShortId)) to system disk & AuxKC\(cacheNote); reboot required to activate. ESP was not modified."
+                ? "Installed Garnet \(verified.garnetVersion) Data-volume components and \(payloadFwFiles.count) externalized firmware file(s) (Full SIP BootKC mode; /Library/Extensions, AuxKC & ESP untouched)\(cacheNote)\(watchdogNote). Configure EFI/OC/Kexts/ with garnetctl configure-oc --mode bootkc (or OpenCore Assistant) and reboot.\(legacyAuxAdvisory)"
+                : "Installed Garnet \(verified.garnetVersion) (layout \(matchedShortId)) to system disk & AuxKC\(cacheNote)\(watchdogNote); reboot required to activate. ESP was not modified."
         )
     }
 
@@ -1157,7 +1346,17 @@ public enum SystemDiskInstaller {
             "\(extensionsDir)/GarnetAccel.kext",
             "\(gpuBundlesDir)/GarnetMetal.bundle",
             GarnetPaths.vaDriverBundlePath,
+            "/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver",
+            "/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudioPlugIn.driver",
+            "/usr/local/lib/libgarnetopencl.dylib",
+            "/etc/OpenCL/vendors/garnet.icd",
+            GarnetPaths.vulkanAFMFLayerPath,
+            "/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json",
+            "/usr/local/lib/libgarnet_afmf_layer.dylib",
+            "/Library/Vulkan/lib/libgarnet_afmf_layer.dylib",
             "\(launchDaemonsDir)/com.garnet.native-translate.plist",
+            "\(launchDaemonsDir)/org.garnet.cache-janitor.plist",
+            "\(GarnetPaths.launchAgentsDir)/org.garnet.cache-janitor.plist",
             GarnetPaths.recoveryDaemonPath,
             GarnetPaths.vulkanEnvAgentPath,
             GarnetPaths.vulkanRoutingConfigPath,
@@ -1244,9 +1443,18 @@ public enum SystemDiskInstaller {
             try assertNotSymlink(url: newDenylistURL)
         }
 
+        try checkGPUBundlesSIPWritable(
+            env: env,
+            targetPaths: existingTargets,
+            operation: "uninstall"
+        )
+
         if !isSandbox {
             for lbl in bootoutLabelsForUninstall(skipRecoveryDaemonBootout: options.skipRecoveryDaemonBootout) {
                 _ = env.runner.run("/bin/launchctl", ["bootout", "system/\(lbl)"])
+            }
+            if let guiUID = activeConsoleUIDForUninstall(env: env) {
+                _ = env.runner.run("/bin/launchctl", ["bootout", "gui/\(guiUID)/\(GarnetPaths.cacheJanitorAgentLabel)"])
             }
         }
 
@@ -1345,13 +1553,16 @@ public enum SystemDiskInstaller {
         }
 
         let clearedIconCaches = clearIconCachesBestEffort(env: env)
+        let clearedNVRAMKeys = clearBootWatchdogAndRecoveryNVRAMBestEffort(env: env)
         let vulkanCleanupActions = VulkanRoutingManager.performUninstallCleanup(env: env, dryRun: false)
         let openglCleanupActions = OpenGLRoutingManager.performUninstallCleanup(env: env, dryRun: false)
+        removeUserCacheJanitorLaunchAgents(env: env)
         let vulkanRootURL = env.url(forSystemPath: GarnetPaths.vulkanRootDir)
         if let remaining = try? fm.contentsOfDirectory(atPath: vulkanRootURL.path), remaining.isEmpty {
             try? fm.removeItem(at: vulkanRootURL)
         }
         let cacheNote = clearedIconCaches.isEmpty ? "" : "; cleared \(clearedIconCaches.count) macOS icon cache path(s)"
+        let nvramNote = clearedNVRAMKeys.isEmpty ? "" : "; cleared \(clearedNVRAMKeys.count) Garnet NVRAM watchdog/recovery key(s)"
         let vkNote = vulkanCleanupActions.isEmpty ? "" : "; cleaned \(vulkanCleanupActions.count) Vulkan routing action(s)"
         let glNote = openglCleanupActions.isEmpty ? "" : "; cleaned \(openglCleanupActions.count) OpenGL 4.6 action(s)"
 
@@ -1363,7 +1574,7 @@ public enum SystemDiskInstaller {
             preservedForeignAuxKexts: foreignKexts,
             auxKCRemoved: auxRemoved,
             backupDirectory: backupDir.path,
-            message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote)\(vkNote)\(glNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
+            message: "Uninstalled Garnet system-disk components (\(foreignKexts.count) foreign AuxKC kext(s) preserved)\(cacheNote)\(nvramNote)\(vkNote)\(glNote); reboot required. Remember to disable GarnetPCIBarCompat.kext / garnet* boot-args in OpenCore if reverting completely."
         )
     }
 
@@ -1549,6 +1760,25 @@ public enum SystemDiskInstaller {
             throw SystemInstallError.transactionFailed("\(error)")
         }
 
+        var watchdogRebuildNote = ""
+        if !isSandbox {
+            let wdKey = DiagnosticsManager.bootWatchdogNVRAMKey
+            let wdRead = env.runner.run("/usr/sbin/nvram", [wdKey])
+            let wdVal = (wdRead.exitCode == 0) ? DiagnosticsManager.nvramValue(from: wdRead.stdout, key: wdKey) : nil
+            let wdCount = BootWatchdogStatus.parseFailCount(wdVal)
+            if wdCount >= 2 {
+                let rearm = armPostInstallBootWatchdog(env: env)
+                if rearm.armed {
+                    diagnostics.append("Reset parked boot watchdog in NVRAM (GarnetBootWatchdog=\(wdCount) -> 1)")
+                    watchdogRebuildNote = "; reset parked boot watchdog (GarnetBootWatchdog=1)"
+                } else {
+                    let warn = rearm.warning ?? "boot watchdog remains parked (GarnetBootWatchdog=\(wdCount)); run sudo garnetctl watchdog reset before rebooting"
+                    diagnostics.append("WARNING: \(warn)")
+                    watchdogRebuildNote = "; WARNING: \(warn)"
+                }
+            }
+        }
+
         return RebuildAuxResult(
             executed: true,
             dryRun: false,
@@ -1558,7 +1788,7 @@ public enum SystemDiskInstaller {
             backupDirectory: backupDir.path,
             auxKCPath: auxKCPath,
             diagnostics: diagnostics,
-            message: "Rebuilt \(auxKCPath) (layout \(layoutRes.matchedShortId ?? "?"), \(foreignKexts.count) foreign AuxKC kext(s) preserved; userspace bundles and ESP untouched). Reboot required to activate."
+            message: "Rebuilt \(auxKCPath) (layout \(layoutRes.matchedShortId ?? "?"), \(foreignKexts.count) foreign AuxKC kext(s) preserved; userspace bundles and ESP untouched)\(watchdogRebuildNote). Reboot required to activate."
         )
     }
 
@@ -1616,6 +1846,68 @@ public enum SystemDiskInstaller {
         let dst = destDir.appendingPathComponent("AMFIAnchor.kext")
         try replaceItem(from: src, to: dst)
         return dst
+    }
+
+    /// Arm the one-shot post-install boot watchdog (GarnetBootWatchdog=1) so the first boot
+    /// after install/upgrade increments 1 -> 2 ("armed"), hard power-cycle auto-parks the next boot,
+    /// an unhealthy desktop triggers a one-shot recovery reboot, and the first healthy desktop clears
+    /// NVRAM back to zero-wear standby (0). Verifies readback so a failed overwrite of a parked
+    /// watchdog (>= 2) surfaces an explicit recovery action instead of failing silently.
+    public static func armPostInstallBootWatchdog(env: HostEnvironment) -> (armed: Bool, warning: String?) {
+        if env.sysRoot.path != "/" {
+            return (false, "skipped one-shot boot watchdog NVRAM arming on test sysroot (\(env.sysRoot.path))")
+        }
+        let key = DiagnosticsManager.bootWatchdogNVRAMKey
+        let beforeRes = env.runner.run("/usr/sbin/nvram", [key])
+        let beforeVal = (beforeRes.exitCode == 0) ? DiagnosticsManager.nvramValue(from: beforeRes.stdout, key: key) : nil
+        let beforeCount = BootWatchdogStatus.parseFailCount(beforeVal)
+
+        let arg = "\(key)=1"
+        let res = env.runner.run("/usr/sbin/nvram", [arg])
+        let afterRes = env.runner.run("/usr/sbin/nvram", [key])
+        let afterVal = (afterRes.exitCode == 0) ? DiagnosticsManager.nvramValue(from: afterRes.stdout, key: key) : nil
+        let afterCount = BootWatchdogStatus.parseFailCount(afterVal)
+
+        if res.exitCode == 0 && afterCount == 1 {
+            return (true, nil)
+        }
+
+        let reason: String
+        if res.exitCode != 0 {
+            let detail = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            reason = detail.isEmpty ? "nvram exited \(res.exitCode)" : detail
+        } else {
+            reason = "readback returned \(afterVal ?? "<empty>") instead of 1"
+        }
+
+        if afterCount >= 2 || beforeCount >= 2 {
+            let parkedCount = afterCount >= 2 ? afterCount : beforeCount
+            return (
+                false,
+                "ACTION REQUIRED: boot watchdog is still PARKED in NVRAM (GarnetBootWatchdog=\(parkedCount)) because arming \(arg) failed (\(reason)). Run sudo garnetctl watchdog reset (or click Reset Watchdog & Re-enable in Garnet.app) before rebooting or Garnet will stay paused."
+            )
+        }
+        return (false, "could not write \(arg) (\(reason))")
+    }
+
+    /// Best-effort deletion of GarnetBootWatchdog and recovery NVRAM keys after live-root uninstall
+    /// commit (matching recover-uninstall.sh). Never touches host NVRAM on test sysroots.
+    @discardableResult
+    public static func clearBootWatchdogAndRecoveryNVRAMBestEffort(env: HostEnvironment) -> [String] {
+        guard env.sysRoot.path == "/" else { return [] }
+        let keys = [
+            DiagnosticsManager.bootWatchdogNVRAMKey,
+            DiagnosticsManager.recoverActionNVRAMKey,
+            DiagnosticsManager.recoverEspStatusNVRAMKey
+        ]
+        var cleared: [String] = []
+        for key in keys {
+            let res = env.runner.run("/usr/sbin/nvram", ["-d", key])
+            if res.exitCode == 0 {
+                cleared.append(key)
+            }
+        }
+        return cleared
     }
 
     /// Best-effort deletion of macOS icon bitmap caches so iconservicesagent and Dock regenerate
@@ -1696,6 +1988,66 @@ public enum SystemDiskInstaller {
         }
     }
 
+    private static func verifyManagedDisplayAudioIdentity(at bundleURL: URL) throws {
+        let plistURL = bundleURL.appendingPathComponent("Contents/Info.plist")
+        let execURL = bundleURL.appendingPathComponent("Contents/MacOS/\(GarnetPaths.displayAudioExecutableName)")
+        try assertNotSymlink(url: bundleURL.appendingPathComponent("Contents"))
+        try assertNotSymlink(url: plistURL)
+        try assertNotSymlink(url: execURL)
+        guard FileManager.default.isExecutableFile(atPath: execURL.path),
+              let data = try? Data(contentsOf: plistURL),
+              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              (dict["CFBundleIdentifier"] as? String) == GarnetPaths.displayAudioBundleID,
+              (dict["CFBundleExecutable"] as? String) == GarnetPaths.displayAudioExecutableName else {
+            throw SystemInstallError.preflightFailed(
+                "Refusing unmanaged bundle at \(bundleURL.path) (expected \(GarnetPaths.displayAudioBundleID))"
+            )
+        }
+    }
+
+    private static func verifyAFMFManifest(at url: URL) throws {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            throw SystemInstallError.payloadInvalid("Cannot read \(afmfPayloadRelDir)/garnet_afmf_layer.json: \(error)")
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let layer = obj["layer"] as? [String: Any],
+              (layer["library_path"] as? String) == afmfDylibPath,
+              (layer["name"] as? String) == "VK_LAYER_GARNET_afmf",
+              let disableEnv = layer["disable_environment"] as? [String: String],
+              disableEnv == ["GARNET_AFMF": "0"] else {
+            throw SystemInstallError.payloadInvalid(
+                "Invalid \(afmfPayloadRelDir)/garnet_afmf_layer.json (expected library_path=\(afmfDylibPath), name=VK_LAYER_GARNET_afmf, disable_environment={\"GARNET_AFMF\":\"0\"})"
+            )
+        }
+    }
+
+    private static func replaceFileAtomically(from src: URL, to dst: URL, posixPermissions: Int) throws {
+        let fm = FileManager.default
+        try assertNotSymlink(url: dst)
+        let parent = dst.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let tmp = parent.appendingPathComponent(".\(dst.lastPathComponent).garnet-next-\(UUID().uuidString)")
+        do {
+            try fm.copyItem(at: src, to: tmp)
+            try fm.setAttributes([.posixPermissions: posixPermissions], ofItemAtPath: tmp.path)
+            try assertNotSymlink(url: dst)
+            if rename(tmp.path, dst.path) != 0 {
+                let code = errno
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(code),
+                    userInfo: [NSLocalizedDescriptionKey: "rename(\(tmp.path) -> \(dst.path)) failed with errno \(code)"]
+                )
+            }
+        } catch {
+            try? fm.removeItem(at: tmp)
+            throw error
+        }
+    }
+
     private static func enforceVADriverPermissions(at bundleURL: URL) throws {
         let fm = FileManager.default
         let dirPaths = [
@@ -1750,6 +2102,62 @@ public enum SystemDiskInstaller {
         }
         try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fm.copyItem(at: src, to: dst)
+    }
+
+    private static func activeConsoleUIDForUninstall(env: HostEnvironment) -> UInt32? {
+        if env.effectiveUID != 0 {
+            return env.effectiveUID
+        }
+        var st = stat()
+        if stat("/dev/console", &st) == 0 && st.st_uid != 0 {
+            return st.st_uid
+        }
+        if let raw = ProcessInfo.processInfo.environment["SUDO_UID"], let uid = UInt32(raw), uid != 0 {
+            return uid
+        }
+        return nil
+    }
+
+    private static func removeUserCacheJanitorLaunchAgents(env: HostEnvironment) {
+        let fm = FileManager.default
+        let isSandbox = env.sysRoot.path != "/"
+        var candidateHomes: [URL] = []
+        let usersDir = env.url(forSystemPath: "/Users")
+        if let names = try? fm.contentsOfDirectory(atPath: usersDir.path) {
+            for name in names.sorted() {
+                candidateHomes.append(usersDir.appendingPathComponent(name))
+            }
+        }
+        if !isSandbox,
+           let guiUID = activeConsoleUIDForUninstall(env: env),
+           let pw = getpwuid(guiUID),
+           let dirPtr = pw.pointee.pw_dir {
+            let homePath = String(cString: dirPtr)
+            if !homePath.isEmpty {
+                let homeURL = URL(fileURLWithPath: homePath)
+                if !candidateHomes.contains(where: { $0.path == homeURL.path }) {
+                    candidateHomes.append(homeURL)
+                }
+            }
+        }
+        for homeURL in candidateHomes {
+            let libURL = homeURL.appendingPathComponent("Library")
+            let agentsURL = libURL.appendingPathComponent("LaunchAgents")
+            let plistURL = agentsURL.appendingPathComponent("\(GarnetPaths.cacheJanitorAgentLabel).plist")
+            var safe = true
+            for comp in [homeURL, libURL, agentsURL, plistURL] {
+                var st = stat()
+                if lstat(comp.path, &st) != 0 || (st.st_mode & S_IFMT) == S_IFLNK {
+                    safe = false
+                    break
+                }
+            }
+            guard safe else { continue }
+            var pst = stat()
+            if lstat(plistURL.path, &pst) == 0 && (pst.st_mode & S_IFMT) == S_IFREG {
+                _ = unlink(plistURL.path)
+            }
+        }
     }
 
     private static func writeDataReplacingItem(_ data: Data, to dst: URL) throws {

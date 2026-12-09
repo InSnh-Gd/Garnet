@@ -112,6 +112,10 @@ typedef struct afmf_device {
     bool has_present_timing;
     bool has_anti_lag;
     uint64_t host_features;
+    uint32_t vk_api_version;
+    uint32_t subgroup_size;
+    uint32_t min_subgroup_size;
+    uint32_t max_subgroup_size;
 
     VkPhysicalDeviceMemoryProperties mem_props;
     uint32_t compute_queue_family;
@@ -201,12 +205,15 @@ typedef struct afmf_device {
 typedef struct afmf_instance {
     void *key;
     VkInstance instance;
+    uint32_t api_version;
     garnet_afmf_policy_decision policy;
     PFN_vkGetInstanceProcAddr next_gipa;
     PFN_vkDestroyInstance next_destroy_instance;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties next_get_queue_props;
     PFN_vkGetPhysicalDeviceMemoryProperties next_get_mem_props;
     PFN_vkGetPhysicalDeviceFormatProperties next_get_format_props;
+    PFN_vkGetPhysicalDeviceProperties next_get_props;
+    PFN_vkGetPhysicalDeviceProperties2 next_get_props2;
     struct afmf_instance *next;
 } afmf_instance_t;
 
@@ -998,6 +1005,10 @@ static bool afmf_init_swapchain_resources(afmf_swapchain_t *sc) {
         ml_host.get_instance_proc_addr = dev->next_gipa;
         ml_host.get_device_proc_addr = dev->next_gdpa;
         ml_host.host_features = dev->host_features;
+        ml_host.vk_api_version = dev->vk_api_version ? dev->vk_api_version : VK_API_VERSION_1_2;
+        ml_host.subgroup_size = dev->subgroup_size ? dev->subgroup_size : 32u;
+        ml_host.min_subgroup_size = dev->min_subgroup_size ? dev->min_subgroup_size : ml_host.subgroup_size;
+        ml_host.max_subgroup_size = dev->max_subgroup_size ? dev->max_subgroup_size : ml_host.subgroup_size;
         sc->ml_ctx = sc->ml_backend->create(&ml_host, sc->extent.width, sc->extent.height, sc->format, 2u);
     }
 
@@ -1716,6 +1727,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_CreateInstance(
 
     inst->key = dispatch_key(*pInstance);
     inst->instance = *pInstance;
+    inst->api_version = (pCreateInfo && pCreateInfo->pApplicationInfo && pCreateInfo->pApplicationInfo->apiVersion)
+                            ? pCreateInfo->pApplicationInfo->apiVersion
+                            : VK_API_VERSION_1_0;
     inst->policy = afmf_evaluate_current_process();
     inst->next_gipa = next_gipa;
     inst->next_destroy_instance = (PFN_vkDestroyInstance)next_gipa(*pInstance, "vkDestroyInstance");
@@ -1726,6 +1740,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_CreateInstance(
             next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties");
         inst->next_get_format_props = (PFN_vkGetPhysicalDeviceFormatProperties)
             next_gipa(*pInstance, "vkGetPhysicalDeviceFormatProperties");
+        inst->next_get_props = (PFN_vkGetPhysicalDeviceProperties)
+            next_gipa(*pInstance, "vkGetPhysicalDeviceProperties");
+        inst->next_get_props2 = (PFN_vkGetPhysicalDeviceProperties2)
+            next_gipa(*pInstance, "vkGetPhysicalDeviceProperties2");
     }
 
     pthread_mutex_lock(&g_lock);
@@ -1820,9 +1838,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_CreateDevice(
     bool inst_active = inst && (inst->policy.mode == GARNET_AFMF_ACTIVE);
     bool inst_strict = inst ? inst->policy.strict : true;
     VkInstance vk_inst = inst ? inst->instance : VK_NULL_HANDLE;
+    uint32_t inst_api_ver = inst ? inst->api_version : VK_API_VERSION_1_0;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties get_queue_props = inst ? inst->next_get_queue_props : NULL;
     PFN_vkGetPhysicalDeviceMemoryProperties get_mem_props = inst ? inst->next_get_mem_props : NULL;
     PFN_vkGetPhysicalDeviceFormatProperties get_format_props = inst ? inst->next_get_format_props : NULL;
+    PFN_vkGetPhysicalDeviceProperties get_props = inst ? inst->next_get_props : NULL;
+    PFN_vkGetPhysicalDeviceProperties2 get_props2 = inst ? inst->next_get_props2 : NULL;
     pthread_mutex_unlock(&g_lock);
 
     PFN_vkCreateDevice next_cd = (PFN_vkCreateDevice)next_gipa(vk_inst, "vkCreateDevice");
@@ -1989,6 +2010,35 @@ static VKAPI_ATTR VkResult VKAPI_CALL afmf_CreateDevice(
     if (has_i8 && has_8bit_storage) feats |= GARNET_FX_HOST_FEAT_SHADER_INT8;
     if (has_subgrp_ctrl && has_full_subgrp) feats |= GARNET_FX_HOST_FEAT_SUBGROUP_SIZE_CONTROL;
     dev->host_features = feats;
+    dev->vk_api_version = inst_api_ver;
+    dev->subgroup_size = 32u;
+    dev->min_subgroup_size = 32u;
+    dev->max_subgroup_size = 32u;
+    if (get_props2 && inst_api_ver >= VK_API_VERSION_1_1) {
+        VkPhysicalDeviceSubgroupSizeControlProperties ssc_props = {0};
+        ssc_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+        VkPhysicalDeviceSubgroupProperties sg_props = {0};
+        sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+        sg_props.pNext = (inst_api_ver >= VK_API_VERSION_1_3 || has_subgrp_ctrl) ? (void *)&ssc_props : NULL;
+        VkPhysicalDeviceProperties2 props2 = {0};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &sg_props;
+        get_props2(physicalDevice, &props2);
+        if (props2.properties.apiVersion != 0u &&
+            (dev->vk_api_version == 0u || props2.properties.apiVersion < dev->vk_api_version)) {
+            dev->vk_api_version = props2.properties.apiVersion;
+        }
+        if (sg_props.subgroupSize > 0u) dev->subgroup_size = sg_props.subgroupSize;
+        dev->min_subgroup_size = ssc_props.minSubgroupSize ? ssc_props.minSubgroupSize : dev->subgroup_size;
+        dev->max_subgroup_size = ssc_props.maxSubgroupSize ? ssc_props.maxSubgroupSize : dev->subgroup_size;
+    } else if (get_props) {
+        VkPhysicalDeviceProperties props = {0};
+        get_props(physicalDevice, &props);
+        if (props.apiVersion != 0u &&
+            (dev->vk_api_version == 0u || props.apiVersion < dev->vk_api_version)) {
+            dev->vk_api_version = props.apiVersion;
+        }
+    }
 
     if (get_mem_props) {
         get_mem_props(physicalDevice, &dev->mem_props);

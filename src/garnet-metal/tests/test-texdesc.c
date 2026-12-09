@@ -1,5 +1,5 @@
 /*
- * test-texdesc.c - Clean-room C11 behavioral tests for gm_texture_format:
+ * test-texdesc.c - C11 behavioral tests for gm_texture_format:
  * texture descriptor bounds, mip caps, MSAA sample validation, pixel format
  * view compatibility classes, view slice/mip bounds, swizzle rules, and
  * linear-over-buffer eligibility.
@@ -62,6 +62,20 @@ int main(int argc, char **argv) {
     assert(gm_fmt_view_compatible(70u, 71u));
     assert(!gm_fmt_view_compatible(80u, 115u)); /* 4B vs 8B */
     assert(!gm_fmt_view_compatible(80u, 252u)); /* Color vs Depth32Float */
+
+    /* Native A8 has a separate Vulkan compatibility class. Mutable Metal A8
+     * must use R8 storage so its one-byte views can share the original image. */
+    const gm_fmt_info_t *a8 = gm_fmt_image_lookup(GM_PF_A8Unorm, true, false);
+    assert(a8 && a8->vk_fmt == VK_FORMAT_A8_UNORM_KHR);
+    assert(!gm_fmt_color_view_lookup(GM_PF_A8Unorm, a8->vk_fmt, GM_PF_R8Unorm));
+    const gm_fmt_info_t *sameView = gm_fmt_color_view_lookup(GM_PF_A8Unorm, a8->vk_fmt, GM_PF_A8Unorm);
+    assert(sameView && sameView->vk_fmt == VK_FORMAT_A8_UNORM_KHR);
+    const gm_fmt_info_t *mutableA8 = gm_fmt_image_lookup(GM_PF_A8Unorm, true, true);
+    assert(mutableA8 && mutableA8->vk_fmt == VK_FORMAT_R8_UNORM);
+    const gm_fmt_info_t *red = gm_fmt_color_view_lookup(GM_PF_A8Unorm, mutableA8->vk_fmt, GM_PF_R8Unorm);
+    assert(red && red->vk_fmt == VK_FORMAT_R8_UNORM);
+    const gm_fmt_info_t *alpha = gm_fmt_color_view_lookup(GM_PF_R8Unorm, red->vk_fmt, GM_PF_A8Unorm);
+    assert(alpha && alpha->vk_fmt == VK_FORMAT_R8_UNORM && alpha->mtl_fmt == GM_PF_A8Unorm);
 
     /* View bounds & restricted usage subset checks. */
     assert(gm_tex_validate_view(&d, 81u, 2u, 2u, 4u, 0u, 1u, 0x01u));

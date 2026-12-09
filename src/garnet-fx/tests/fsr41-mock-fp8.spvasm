@@ -1,4 +1,4 @@
-; Clean-room MIT FSR 4.1.2 RDNA 4 FP8 capability-envelope mock compute shader.
+; Standalone MIT FSR 4.1.2 RDNA 4 FP8 capability-envelope mock compute shader.
 ; Declares the exact Vulkan 1.3/1.4 SPIR-V capabilities exercised by RDNA 4 FP8 providers:
 ;   VulkanMemoryModel + VulkanMemoryModelDeviceScope + VariablePointers +
 ;   Float8CooperativeMatrixEXT + CooperativeMatrixKHR + StorageBuffer8BitAccess +

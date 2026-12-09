@@ -1,9 +1,9 @@
 //
-//  pci_bar_compat_pure.h — pure C++17 logic for GarnetPCIBarCompat.kext.
+//  pci_bar_compat_pure.h — IOPCIFamily structural verification and BAR0 hook logic for GarnetPCIBarCompat.kext.
 //
 //  No kernel headers or allocations; host-tested in tests/pci_bar_compat_test.cpp.
-//  Targets macOS 26.7.2 (25G332) com.apple.iokit.IOPCIFamily v2.9 (726.100.6,
-//  LC_UUID 227771C6-ADC2-30C7-8408-263F723CF81C) with fail-closed validation.
+//  Targets macOS 26.x com.apple.iokit.IOPCIFamily v2.9 via exact-UUID fast path plus
+//  fail-closed structural signature matching across sibling macOS 26.x builds.
 //
 #pragma once
 
@@ -41,7 +41,7 @@ constexpr uint64_t kMinBarAddressDefault[4] = {
     0x100000ULL, 0x100000ULL, 0x400ULL, 0ULL
 };
 
-// Verified 25G332 IOPCIFamily struct offsets (BootKernelExtensions.kc audit).
+// Verified macOS 26.x IOPCIFamily struct offsets (BootKernelExtensions.kc audit).
 constexpr size_t kOffConfiguratorFlags = 0x90u;
 constexpr size_t kOffConfiguratorRoot = 0x98u;
 constexpr size_t kOffEntryParent = 0x00u;
@@ -71,7 +71,7 @@ constexpr uint8_t kExpectedIopciUuid[16] = {
     0x84, 0x08, 0x26, 0x3F, 0x72, 0x3C, 0xF8, 0x1C
 };
 
-// Unique byte signatures in 25G332 IOPCIFamily __TEXT,__text.
+// Unique byte signatures in macOS 26.x IOPCIFamily __TEXT,__text.
 constexpr uint8_t kPrologueSig[28] = {
     0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56,
     0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec,
@@ -107,7 +107,7 @@ constexpr uint64_t kExpectedRead32HdrOff = 0x2F9E0u;
 constexpr uint64_t kExpectedWrite32HdrOff = 0x32B6Au;
 constexpr uint64_t kExpectedRangeInitHdrOff = 0x3EEBFu;
 
-// Function-local instruction & struct-displacement anchors verified against 25G332 BootKC.
+// Function-local instruction & struct-displacement anchors verified against macOS 26.x BootKC.
 // Allows shifted __TEXT,__text offsets in sibling macOS 26.x IOPCIFamily builds while
 // failing closed if IOPCIConfigurator / IOPCIDevice / IOPCIRange struct offsets change.
 constexpr uint8_t kCallCtxRead16[7] = { 0xBA, 0x04, 0x00, 0x00, 0x00, 0x31, 0xC9 };

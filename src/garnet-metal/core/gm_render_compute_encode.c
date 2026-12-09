@@ -157,7 +157,7 @@ bool gm_render_record_draw(gm_vk_device_t *vkd, gm_cb_state_t *cb,
     (void)gm_stage_sync_backing_gen(vert_slots, dc, GM_DIRTY_VSTAGE);
     (void)gm_stage_sync_backing_gen(frag_slots, dc, GM_DIRTY_FSTAGE);
 
-    if (dc && gm_draw_cache_bind_pipeline(dc, pipe) && vkd->vk.cmd_bind_pipeline)
+    if (pipe != VK_NULL_HANDLE && dc && gm_draw_cache_bind_pipeline(dc, pipe) && vkd->vk.cmd_bind_pipeline)
         vkd->vk.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     if (vkd->vk.cmd_draw)
         vkd->vk.cmd_draw(cmd, vertex_count, instance_count, first_vertex, first_instance);
@@ -349,6 +349,8 @@ bool gm_blit_record_tensor_copy(gm_vk_device_t *vkd, gm_cb_state_t *cb, VkComman
         if (outer_iters > 4096ull) return false;
     }
 
+    VkBufferCopy batch[64];
+    uint32_t batch_n = 0u;
     uint32_t emitted = 0u;
     for (uint64_t idx = 0ull; idx < outer_iters; ++idx) {
         uint64_t rem = idx;
@@ -365,10 +367,16 @@ bool gm_blit_record_tensor_copy(gm_vk_device_t *vkd, gm_cb_state_t *cb, VkComman
             gm_cb_fail(cb, -ERANGE);
             return false;
         }
-        VkBufferCopy cp = { .srcOffset = soff, .dstOffset = doff, .size = inner_bytes };
-        if (vkd->vk.cmd_copy_buffer)
-            vkd->vk.cmd_copy_buffer(cmd, src, dst, 1u, &cp);
+        batch[batch_n++] = (VkBufferCopy){ .srcOffset = soff, .dstOffset = doff, .size = inner_bytes };
         emitted++;
+        if (batch_n == 64u) {
+            if (vkd->vk.cmd_copy_buffer)
+                vkd->vk.cmd_copy_buffer(cmd, src, dst, batch_n, batch);
+            batch_n = 0u;
+        }
+    }
+    if (batch_n > 0u && vkd->vk.cmd_copy_buffer) {
+        vkd->vk.cmd_copy_buffer(cmd, src, dst, batch_n, batch);
     }
     cb->segment_work_mask |= GM_SEG_WORK_BLIT;
     if (out_regions) *out_regions = emitted;

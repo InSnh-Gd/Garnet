@@ -95,22 +95,6 @@ uint64_t gm_seqno_page_read_retired(const gm_seqno_page_t *sp, gm_seqno_ring_t r
     }
 }
 
-uint64_t gm_seqno_page_read_emitted(const gm_seqno_page_t *sp, gm_seqno_ring_t ring) {
-    if (!sp || !sp->attached || !sp->page) return 0ull;
-    switch (ring) {
-    case GM_SEQNO_RING_GFX:
-        return __atomic_load_n(&sp->page->gfx_emitted, __ATOMIC_ACQUIRE);
-    case GM_SEQNO_RING_COMPUTE:
-        return __atomic_load_n(&sp->page->compute_emitted, __ATOMIC_ACQUIRE);
-    case GM_SEQNO_RING_SDMA:
-        return __atomic_load_n(&sp->page->sdma_emitted, __ATOMIC_ACQUIRE);
-    case GM_SEQNO_RING_VCN:
-        return __atomic_load_n(&sp->page->vcn_emitted, __ATOMIC_ACQUIRE);
-    default:
-        return 0ull;
-    }
-}
-
 bool gm_seqno_page_is_retired(const gm_seqno_page_t *sp, uint64_t tagged_seqno) {
     if (!sp || !sp->attached || !sp->page || tagged_seqno == RDNA4N_SEQ_LAST) return false;
     gm_seqno_ring_t ring = GM_SEQNO_RING_GFX;
@@ -134,6 +118,21 @@ bool gm_seqno_page_is_faulted(const gm_seqno_page_t *sp, bool *out_hung, bool *o
     if (out_hung) *out_hung = hung;
     if (out_poisoned) *out_poisoned = poisoned;
     return hung || poisoned;
+}
+
+bool gm_seqno_page_shadow_state(const gm_seqno_page_t *sp,
+                                uint32_t *out_active_count,
+                                uint64_t *out_bind_gen) {
+    if (out_active_count) *out_active_count = 0u;
+    if (out_bind_gen) *out_bind_gen = 0ull;
+    if (!sp || !sp->attached || !sp->page) return false;
+    const uint32_t flags = __atomic_load_n(&sp->page->flags, __ATOMIC_ACQUIRE);
+    if ((flags & RDNA4N_SEQNO_PAGE_F_SHADOW_STATE) == 0u) return false;
+    const uint64_t state = __atomic_load_n(&sp->page->shadow_state, __ATOMIC_ACQUIRE);
+    if (state == 0ull) return false;
+    if (out_active_count) *out_active_count = (uint32_t)(state & 0xFFFFu);
+    if (out_bind_gen) *out_bind_gen = (state >> 16);
+    return true;
 }
 
 /* ---- Kernel 64-bit timeline syncobj + IRQ async notify ---- */
@@ -418,11 +417,12 @@ bool gm_umq_validate_create_out(const struct rdna4n_umq_create_out *out) {
     if (out->doorbell_bar2_byte_offset != (uint64_t)out->doorbell_page_index * GM_UMQ_PAGE_BYTES) {
         return false;
     }
-    if (out->doorbell_dword_offset != out->doorbell_page_index * GM_UMQ_PAGE_DWORDS) {
-        return false;
-    }
     if (out->doorbell_in_page_offset >= GM_UMQ_PAGE_BYTES ||
         (out->doorbell_in_page_offset & 7u) != 0u) {
+        return false;
+    }
+    if (out->doorbell_dword_offset !=
+        out->doorbell_page_index * GM_UMQ_PAGE_DWORDS + (out->doorbell_in_page_offset >> 2)) {
         return false;
     }
     return true;

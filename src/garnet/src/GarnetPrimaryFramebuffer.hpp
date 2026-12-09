@@ -19,8 +19,10 @@ class GarnetDriver;
 // Cross-module primary framebuffer lifecycle hooks (stubbed in syskc_latebind.cpp
 // when GARNET_BOOTKC_LATEBIND=1).
 void     garnet_primary_fb_notify_driver_ready(GarnetDriver *driver);
+void     garnet_primary_fb_notify_accel_unavailable(GarnetDriver *driver);
 void     garnet_primary_fb_notify_sleep(GarnetDriver *driver, bool enteringSleep);
 void     garnet_primary_fb_notify_wake(GarnetDriver *driver);
+void     garnet_primary_fb_on_shutdown(GarnetDriver *driver, uint32_t specifier);
 void     garnet_primary_fb_disarm_fams2_for_sleep(GarnetDriver *driver);
 void     garnet_primary_fb_disarm_fams2_for_fault();
 void     garnet_primary_fb_block_system_transitions(bool block);
@@ -33,8 +35,8 @@ void     garnet_primary_fb_notify_vbl(uint32_t otg);
 void     garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
 void     garnet_primary_fb_notify_vbl_for_gpu(uint32_t gpuIdx, uint32_t otg);
 void     garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpd, bool isShortPulse, bool senseHigh);
-
-#if !GARNET_BOOTKC_LATEBIND
+bool     garnet_primary_fb_prepare_for_secondary(GarnetDriver *driver, uint32_t secondarySegs);
+void     garnet_primary_fb_notify_secondary_inactive(GarnetDriver *driver);
 
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -43,8 +45,10 @@ void     garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpd, boo
 #include <IOKit/pci/IOPCIDevice.h>
 
 #include "amd/amdgpu_vram.h"
+#include "amd/garnet_power_policy_pure.h"
 #include "dcn/GarnetDisplayDdc.hpp"
 #include "dcn/dcn41_cursor_pure.h"
+#include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_fams2_runtime.h"
 #include "dcn/dcn41_gamma_hw.hpp"
@@ -59,74 +63,103 @@ void     garnet_primary_fb_notify_hpd_for_gpu(uint32_t gpuIdx, uint32_t hpd, boo
 #include "dcn/dp_edid_aux.h"
 #include "dcn/primary_fb_pure.h"
 
-class AMDGarnetPrimaryFramebuffer : public IOFramebuffer {
+#if GARNET_BOOTKC_LATEBIND
+#define GARNET_FB_BASE_CLASS IOService
+#define GARNET_FB_OVERRIDE
+#else
+#define GARNET_FB_BASE_CLASS IOFramebuffer
+#define GARNET_FB_OVERRIDE APPLE_KEXT_OVERRIDE
+#endif
+
+namespace garnet_primary_fb_internal {
+struct SuperAccess;
+}
+
+class AMDGarnetPrimaryFramebuffer : public GARNET_FB_BASE_CLASS {
+#if !GARNET_BOOTKC_LATEBIND
     OSDeclareDefaultStructors(AMDGarnetPrimaryFramebuffer)
+#else
+public:
+    static constexpr uint32_t kLateParentReserveBytes = 512u;
+    static void *operator new(size_t, void *p) noexcept { return p; }
+    using IOService::operator delete;
+    explicit AMDGarnetPrimaryFramebuffer(const OSMetaClass *meta) : IOService(meta) {}
+private:
+    uint8_t fLateFbParentPad[kLateParentReserveBytes - sizeof(IOService)] {};
+#endif
 
 public:
-    // Exact IOFramebuffer overrides ONLY (zero new virtual methods -> exact 350-slot vtable).
+    friend struct garnet_primary_fb_internal::SuperAccess;
+
+    // Exact IOFramebuffer/IOService overrides only (no new virtual slots).
+    IOReturn message(UInt32 type, IOService *provider, void *argument = NULL) APPLE_KEXT_OVERRIDE;
     IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE;
     bool       start(IOService *provider) APPLE_KEXT_OVERRIDE;
     void       stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     void       free(void) APPLE_KEXT_OVERRIDE;
+    void       systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
 
-    IOReturn        enableController(void) APPLE_KEXT_OVERRIDE;
-    bool            isConsoleDevice(void) APPLE_KEXT_OVERRIDE;
-    const char     *getPixelFormats(void) APPLE_KEXT_OVERRIDE;
-    IOItemCount     getDisplayModeCount(void) APPLE_KEXT_OVERRIDE;
-    IOReturn        getDisplayModes(IODisplayModeID *allDisplayModes) APPLE_KEXT_OVERRIDE;
+    IOReturn        enableController(void) GARNET_FB_OVERRIDE;
+    bool            isConsoleDevice(void) GARNET_FB_OVERRIDE;
+    const char     *getPixelFormats(void) GARNET_FB_OVERRIDE;
+    IOItemCount     getDisplayModeCount(void) GARNET_FB_OVERRIDE;
+    IOReturn        getDisplayModes(IODisplayModeID *allDisplayModes) GARNET_FB_OVERRIDE;
     IOReturn        getInformationForDisplayMode(IODisplayModeID displayMode,
-                                                 IODisplayModeInformation *info) APPLE_KEXT_OVERRIDE;
+                                                 IODisplayModeInformation *info) GARNET_FB_OVERRIDE;
     UInt64          getPixelFormatsForDisplayMode(IODisplayModeID displayMode,
-                                                  IOIndex depth) APPLE_KEXT_OVERRIDE;
+                                                  IOIndex depth) GARNET_FB_OVERRIDE;
     IOReturn        getPixelInformation(IODisplayModeID displayMode, IOIndex depth,
                                         IOPixelAperture aperture,
-                                        IOPixelInformation *pixelInfo) APPLE_KEXT_OVERRIDE;
+                                        IOPixelInformation *pixelInfo) GARNET_FB_OVERRIDE;
     IOReturn        getCurrentDisplayMode(IODisplayModeID *displayMode,
-                                          IOIndex *depth) APPLE_KEXT_OVERRIDE;
+                                          IOIndex *depth) GARNET_FB_OVERRIDE;
     IOReturn        getStartupDisplayMode(IODisplayModeID *displayMode,
-                                          IOIndex *depth) APPLE_KEXT_OVERRIDE;
-    IOReturn        setDisplayMode(IODisplayModeID displayMode, IOIndex depth) APPLE_KEXT_OVERRIDE;
-    IODeviceMemory *getApertureRange(IOPixelAperture aperture) APPLE_KEXT_OVERRIDE;
-    IODeviceMemory *getVRAMRange(void) APPLE_KEXT_OVERRIDE;
+                                          IOIndex *depth) GARNET_FB_OVERRIDE;
+    IOReturn        setDisplayMode(IODisplayModeID displayMode, IOIndex depth) GARNET_FB_OVERRIDE;
+    IODeviceMemory *getApertureRange(IOPixelAperture aperture) GARNET_FB_OVERRIDE;
+    IODeviceMemory *getVRAMRange(void) GARNET_FB_OVERRIDE;
     IOReturn        getTimingInfoForDisplayMode(IODisplayModeID displayMode,
-                                                IOTimingInformation *info) APPLE_KEXT_OVERRIDE;
+                                                IOTimingInformation *info) GARNET_FB_OVERRIDE;
     IOReturn        validateDetailedTiming(void *description,
-                                           IOByteCount descripSize) APPLE_KEXT_OVERRIDE;
-    IOItemCount     getConnectionCount(void) APPLE_KEXT_OVERRIDE;
-    IOReturn        setAttribute(IOSelect attribute, uintptr_t value) APPLE_KEXT_OVERRIDE;
-    IOReturn        getAttribute(IOSelect attribute, uintptr_t *value) APPLE_KEXT_OVERRIDE;
+                                           IOByteCount descripSize) GARNET_FB_OVERRIDE;
+    IOReturn        setDetailedTimings(OSArray *array) GARNET_FB_OVERRIDE;
+    IOItemCount     getConnectionCount(void) GARNET_FB_OVERRIDE;
+    IOReturn        setAttribute(IOSelect attribute, uintptr_t value) GARNET_FB_OVERRIDE;
+    IOReturn        getAttribute(IOSelect attribute, uintptr_t *value) GARNET_FB_OVERRIDE;
     IOReturn        setAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
-                                              uintptr_t value) APPLE_KEXT_OVERRIDE;
+                                              uintptr_t value) GARNET_FB_OVERRIDE;
     IOReturn        getAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
-                                              uintptr_t *value) APPLE_KEXT_OVERRIDE;
-    bool            hasDDCConnect(IOIndex connectIndex) APPLE_KEXT_OVERRIDE;
+                                              uintptr_t *value) GARNET_FB_OVERRIDE;
+    bool            hasDDCConnect(IOIndex connectIndex) GARNET_FB_OVERRIDE;
     IOReturn        getDDCBlock(IOIndex connectIndex, UInt32 blockNumber,
                                 IOSelect blockType, IOOptionBits options,
-                                UInt8 *data, IOByteCount *length) APPLE_KEXT_OVERRIDE;
+                                UInt8 *data, IOByteCount *length) GARNET_FB_OVERRIDE;
     IOReturn        setCLUTWithEntries(IOColorEntry *colors, UInt32 index,
-                                       UInt32 numEntries, IOOptionBits options) APPLE_KEXT_OVERRIDE;
+                                       UInt32 numEntries, IOOptionBits options) GARNET_FB_OVERRIDE;
     IOReturn        setGammaTable(UInt32 channelCount, UInt32 dataCount,
-                                  UInt32 dataWidth, void *data) APPLE_KEXT_OVERRIDE;
+                                  UInt32 dataWidth, void *data) GARNET_FB_OVERRIDE;
     IOReturn        setGammaTable(UInt32 channelCount, UInt32 dataCount,
-                                  UInt32 dataWidth, void *data, bool syncToVBL) APPLE_KEXT_OVERRIDE;
-    IOReturn        setCursorImage(void *cursorImage) APPLE_KEXT_OVERRIDE;
-    IOReturn        setCursorState(SInt32 x, SInt32 y, bool visible) APPLE_KEXT_OVERRIDE;
+                                  UInt32 dataWidth, void *data, bool syncToVBL) GARNET_FB_OVERRIDE;
+    IOReturn        setCursorImage(void *cursorImage) GARNET_FB_OVERRIDE;
+    IOReturn        setCursorState(SInt32 x, SInt32 y, bool visible) GARNET_FB_OVERRIDE;
     IOReturn        setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
     IOReturn        registerForInterruptType(IOSelect interruptType, IOFBInterruptProc proc,
                                              OSObject *target, void *ref,
-                                             void **interruptRef) APPLE_KEXT_OVERRIDE;
+                                             void **interruptRef) GARNET_FB_OVERRIDE;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Woverloaded-virtual"
-    IOReturn        unregisterInterrupt(void *interruptRef) APPLE_KEXT_OVERRIDE;
+    IOReturn        unregisterInterrupt(void *interruptRef) GARNET_FB_OVERRIDE;
 #pragma clang diagnostic pop
-    IOReturn        setInterruptState(void *interruptRef, UInt32 state) APPLE_KEXT_OVERRIDE;
+    IOReturn        setInterruptState(void *interruptRef, UInt32 state) GARNET_FB_OVERRIDE;
     IOReturn        doI2CRequest(UInt32 bus, struct IOI2CBusTiming *timing,
-                                 struct IOI2CRequest *request) APPLE_KEXT_OVERRIDE;
+                                 struct IOI2CRequest *request) GARNET_FB_OVERRIDE;
 
     // Non-virtual lifecycle & subsystem helpers across the 6 Primary FB TUs.
     void     onDriverReady(GarnetDriver *driver);
+    void     onAccelUnavailable(GarnetDriver *driver);
     void     onSystemSleep(GarnetDriver *driver, bool enteringSleep);
     void     onSystemWake(GarnetDriver *driver);
+    void     onSystemShutdown(GarnetDriver *driver, uint32_t specifier);
     void     disarmFams2ForSleep(GarnetDriver *driver);
     void     disarmFams2ForFault();
     void     drainSystemTransitions();
@@ -134,6 +167,8 @@ public:
     bool     hdrState(uint32_t *refWhiteNitsOut) const;
     void     onHardwareVbl(uint32_t otg);
     void     onHardwareHpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
+    bool     prepareForSecondaryDisplay(GarnetDriver *driver, uint32_t secondarySegs);
+    void     onSecondaryDisplayInactive(GarnetDriver *driver);
 
 private:
     struct IrqSlot {
@@ -147,32 +182,69 @@ private:
 
     // Core & peer registration (GarnetPrimaryFbCore.cpp)
     bool                captureBootConsole();
+    bool                canUpgradeLinkBpcLocked() const;
+    bool                desktopMetalBackedLocked() const;
+    bool                allow30BitLocked() const;
+    void                syncAccelUnavailableLocked();
+    void                clearConsoleVram(uint32_t bytes);
     void                rebuildModeTableLocked();
+    void                publishActiveModeDimsLocked();
+    void                publishActiveModeDimsLocked(IODisplayModeID modeId);
+    void                loadActiveModeDims(uint32_t *timingW, uint32_t *timingH,
+                                           uint32_t *scaledW, uint32_t *scaledH) const;
     void                registerPeerWithDriver(GarnetDriver *driver);
     void                unregisterPeerFromDriver();
     GarnetDdcHeadConfig buildDdcHeadConfigLocked() const;
     void                attachDdcUnlocked();
     void                detachDdcUnlocked();
+    void                publishAttrTelemetry();
+    void                syncGammaForDisplayTransition(bool reconnect);
 
     // EDID & AUX/I2C readback (GarnetPrimaryFbEdidAux.cpp)
     bool detectLiveOutputLocked(GarnetDriver *driver, rdna4aux::ActiveOutput *out);
     bool loadProviderEdidLocked();
     bool refreshLiveEdidLocked(GarnetDriver *driver);
+    void queryClockCapsLocked(GarnetDriver *driver);
     void decodeEdidCapsLocked();
+    void publishEdidProperty();
     void publishTimingRangeProperty();
 
     // Modeset, HDR10, Audio, VRR (GarnetPrimaryFbModeset.cpp)
-    IOReturn applyHardwareModeLocked(IODisplayModeID modeId, IOIndex depth, bool forceRetrain = false);
+    IOReturn applyHardwareModeLocked(IODisplayModeID modeId, IOIndex depth,
+                                     bool forceRetrain = false,
+                                     bool deferPostModePolicy = false);
     IOReturn applyPlaneDepthOnlyLocked(IOIndex depth);
     void     syncHdr10SignalingLocked(bool *outHdrChanged, bool *outHdrActive);
-    void     syncAudioAndVrrLocked(GarnetDriver *driver, const rdna4edidmodes::DetailedTiming &timing);
-    void     teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason);
+    void     syncHdrExitTimer();
+    void     teardownHdrExitTimer();
+    void     onHdrExitTimer();
+    static void hdrExitTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
+    void     syncAudioAndVrrLocked(GarnetDriver *driver, const rdna4edidmodes::DetailedTiming &timing,
+                                   bool auxAlreadyHeld = false);
+    void     teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason,
+                                       bool auxAlreadyHeld = false);
+    bool     applyAudioRateLocked(uint32_t rate_hz, uint32_t channels, uint32_t endpoint,
+                                  const rdna4edidmodes::DetailedTiming *overrideTiming = nullptr);
+    void     replayCachedAudioRateLocked(const rdna4edidmodes::DetailedTiming *overrideTiming = nullptr);
 
     // FAMS2, DET, UCLK pin/watchdog, DPMS, idle sleep (GarnetPrimaryFbFams2Pm.cpp)
     void     initForPM();
     void     configureDetForActivePipe(GarnetDriver *driver, uint32_t targetDetSegs = 0u);
+    void     configureDmlFams2AndDetLocked(GarnetDriver *driver,
+                                           const rdna4edidmodes::DetailedTiming *overrideTiming,
+                                           bool dscEnabled);
+    void     optimizeDet0AndUclkLocked(GarnetDriver *driver);
     bool     pinUclkForModesetLocked(GarnetDriver *driver);
-    void     updateUclkPolicyLocked(GarnetDriver *driver);
+    void     updateUclkPolicyLocked(GarnetDriver *driver,
+                                    const rdna4edidmodes::DetailedTiming *overrideTiming = nullptr,
+                                    bool dscEnabled = false);
+    void     syncFams2AtomicsLocked();
+    void     publishSubvpStatusLocked(GarnetDriver *driver, const char *status);
+    rdna4pwr::Fams2ModeProof currentFams2ProofLocked() const;
+    uint32_t currentDetBytesLocked() const;
+    void     resetFams2AfterWakeLocked();
+    void     disarmFams2Locked(GarnetDriver *driver, rdna4fams2rt::DisarmReason reason, bool pinUclk);
+    void     checkSubvpCursorEligibility(GarnetDriver *driver, bool visible, uint32_t w, uint32_t h);
     void     scheduleUclkWatchdogLocked();
     void     syncUclkWatchdog();
     void     teardownUclkWatchdog();
@@ -188,8 +260,12 @@ private:
     void     teardownVblAndHpdTimers();
     void     vblDispatchDrain();
     void     connectDispatchDrain();
+    void     fireConnectInterrupt();
     void     onVblTimer();
     void     onHpdTimer();
+    void     syncHardwareVbl(bool want, GarnetDriver *knownDriver = nullptr);
+    void     syncHardwareHpd(bool want, GarnetDriver *knownDriver = nullptr);
+    void     scheduleVblTimerIfEnabled();
     void     armHardwareVblIfReady(GarnetDriver *driver);
     void     armHardwareHpdIfReady(GarnetDriver *driver);
     static void vblTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
@@ -198,12 +274,24 @@ private:
     // Hardware cursor (GarnetPrimaryFbCursor.cpp)
     bool     initCursorSlot(GarnetDriver *driver);
     void     teardownCursorSlot();
-    void     programCursorHardwareLocked();
+    void     disableCursorLocked(GarnetDriver *driver);
+    void     suspendCursorForDpms(GarnetDriver *driver);
+    void     restoreCursorAfterDpms(GarnetDriver *driver);
+    void     markCursorNeedsProgram();
+    bool     packAndUploadCursorLocked(GarnetDriver *driver,
+                                       uint32_t timingW, uint32_t timingH,
+                                       uint32_t scaledW, uint32_t scaledH);
+    bool     programCursorHardwareLocked(bool moveOnly = false, bool visibilityChanged = false);
     void     reprogramCursorAfterModeset();
 
     // Core IOKit / console / mode state
+    // Lock hierarchy: fFbLock -> fCursorLock -> fVblLock / fHpdLock (never reversed).
+    // IH callbacks (onHardwareVbl / onHardwareHpd) touch ONLY fVblLock / fHpdLock and never sleep.
     IOPCIDevice                *fPci          { nullptr };
     IOLock                     *fFbLock       { nullptr };
+    IOLock                     *fVblLock      { nullptr };
+    IOLock                     *fHpdLock      { nullptr };
+    IOLock                     *fCursorLock   { nullptr };
     uint32_t                    fGpuIndex     { 0xFFFFFFFFu };
     GarnetDriver               *retainOwnerDriver() const;
     uint64_t                    fBar0Phys     { 0ull };
@@ -219,17 +307,22 @@ private:
     bool                        fControllerUp { false };
     bool                        fDriverReady  { false };
     bool                        fOwnsBootConsole { false };
-    bool                        fStopping     { false };
+    volatile uint32_t           fStopping     { 0u };
 
     // Active pipe, connector, EDID, mode table, color/HDR state
     // Always use fVblOtg (never fActiveOtg) for active OTG identity!
-    uint32_t                    fVblOtg       { 0u };
-    uint32_t                    fHpdPin       { 0u };
+    volatile uint32_t           fVblOtg       { 0u };
+    volatile uint32_t           fHpdPin       { 0u };
     uint32_t                    fAuxInst      { 0u };
     uint32_t                    fDdcLine      { 0u };
     bool                        fIsDp         { true };
     bool                        fDisplayConnected { true };
+    volatile uint32_t           fDisplayConnectedAtomic { 1u };
+    volatile uint32_t           fActiveOutputFoundAtomic { 0u };
     bool                        fDpmsBlanked  { false };
+    volatile uint32_t           fDpmsBlankedAtomic { 0u };
+    volatile uint32_t           fSystemSleeping { 0u };
+    volatile uint32_t           fS5Quiesced   { 0u };
     bool                        fDpmsAllowed  { true };
     bool                        fPmRegistered { false };
     bool                        fRegisteredPmChild { false };
@@ -238,6 +331,8 @@ private:
     bool                        fDdcAttached  { false };
     rdna4aux::ActiveOutput      fActiveOutput {};
     rdna4aux::DpcdCaps          fDpcdCaps     {};
+    uint32_t                    fMaxDispClkKhz { 0u };
+    uint32_t                    fMaxDppClkKhz  { 0u };
     rdna4modeset::HdrMeta       fHdrMeta      {};
     rdna4dpms::DpSavedState     fDpmsSavedDp  {};
     rdna4dpms::HdmiSavedState   fDpmsSavedHdmi {};
@@ -249,6 +344,8 @@ private:
     uint8_t                     fTrainedLinkRate { 0x14u };
     uint8_t                     fTrainedLanes    { 4u };
     uint16_t                    fDscBppX16       { 0u };
+    bool                        fDscOn           { false };
+    bool                        fOdmCombined     { false };
 
     uint8_t                     fEdid[512]    {};
     size_t                      fEdidLen      { 0u };
@@ -256,12 +353,17 @@ private:
     uint8_t                     fSinkMaxBpc   { 8u };
     uint8_t                     fLinkBpc      { 8u };
     uint8_t                     fLinkBpcCap   { 10u };
+    rdna4fbprimary::DesktopMetalGateIn fDesktopMetalGate {};
+    bool                        fAccelUnavailable { false };
+    bool                        fAccelUnavailNotified { false };
     bool                        fAllow30Bit   { false };
     bool                        fHdrAdvOn     { false };
     bool                        fHdr10Gate    { false };
     bool                        fHdrRequested { false };
+    bool                        fHdrMetaValid { false };
     bool                        fHdrActive    { false };
     uint32_t                    fHdrRefWhiteNits { 203u };
+    rdna4modeset::HdrExitGsp3DeferState fHdrExitDefer {};
 
     rdna4fbprimary::ModeTable        fModes   {};
     rdna4fbprimary::FbTelemetryState fTelem   {};
@@ -273,38 +375,78 @@ private:
     IOTimerEventSource         *fVblTimer       { nullptr };
     IOTimerEventSource         *fHpdTimer       { nullptr };
     IOTimerEventSource         *fUclkTimer      { nullptr };
+    IOTimerEventSource         *fHdrExitTimer   { nullptr };
     IrqSlot                     fVblSlot        {};
     IrqSlot                     fConnectSlot    {};
     bool                        fHwVblArmed     { false };
     bool                        fHwHpdArmed     { false };
-    uint32_t                    fVblPeriodUs    { 16667u };
+    bool                        fHpdRecoverAllowed { true };
+    volatile uint32_t           fVblPeriodUs    { 16667u };
+    volatile uint32_t           fActivePixClkKhz { 0u };
+    // Packed active physical timing & backing/scaled dims for tear-free lockless cursor reads:
+    // [15:0]=timingW, [31:16]=timingH, [47:32]=scaledW, [63:48]=scaledH (updated under fFbLock).
+    alignas(8) volatile uint64_t fActiveModeDims { 0ull };
     uint64_t                    fLastHwVblNs    { 0ull };
     uint32_t                    fVblInFlight    { 0u };
     uint32_t                    fConnectInFlight { 0u };
     uint32_t                    fHpdPendingSense { 1u };
     bool                        fHpdPendingShort { false };
+    bool                        fHpdSawDisconnect { false };
     rdna4vbl::RateStormGuard    fVblStorm       {};
     rdna4vbl::RateStormGuard    fHpdStorm[rdna4hpd::kMaxHpdPins] {};
 
-    // FAMS2 / UCLK / Idle sleep assertion state
+    // FAMS2 / DET / UCLK / Idle sleep assertion state
+    bool                        fDet0Allowed    { true };
+    bool                        fUclkForcePin   { false };
+    bool                        fFams2Allowed   { true };
+    bool                        fMallAllowed    { false };
+    rdna4pwr::SubvpStage        fSubvpStage     { rdna4pwr::SubvpStage::kOff };
+    bool                        fDet0Expanded   { false };
+    uint64_t                    fModeGeneration { 0ull };
     rdna4fams2rt::RuntimeState  fFams2          {};
+    volatile uint32_t           fFams2Live      { 0u };
+    volatile uint32_t           fSubvpActive    { 0u };
+    enum class UclkFloor : uint8_t { Unmanaged = 0, Pinned = 1, MayBeLowered = 2 };
+    UclkFloor                   fUclkFloor      { UclkFloor::Unmanaged };
     bool                        fUclkPinned     { false };
+    bool                        fUclkUnpinTripped { false };
+    uint64_t                    fUclkWatchGeneration { 0ull };
+    uint8_t                     fUclkRecoveryAttempts { 0u };
     uint64_t                    fIdleSleepAssertion { 0ull };
     uint32_t                    fTransitionCount { 0u };
 
-    // Hardware cursor state
+    // Hardware cursor state (protected by fCursorLock)
     amdgpu::VRAMAllocation      fCursorVram     {};
+    IODeviceMemory             *fCursorSlotMem  { nullptr };
+    IOMemoryMap                *fCursorSlotMap  { nullptr };
+    uint64_t                    fCursorMcAddr   { 0ull };
+    uint32_t                    fCursorSlotTotalBytes { 0u };
+    uint8_t                     fCursorActiveSlot { 0u };
+    uint8_t                     fCursorProgrammedSlot { 0u };
     uint32_t                   *fCursorStage    { nullptr };
+    uint32_t                   *fCursorPacked   { nullptr };
     uint32_t                    fCursorW        { 0u };
     uint32_t                    fCursorH        { 0u };
     uint32_t                    fCursorHotX     { 0u };
     uint32_t                    fCursorHotY     { 0u };
+    uint32_t                    fCursorRawW     { 0u };
+    uint32_t                    fCursorRawH     { 0u };
+    uint32_t                    fCursorRawHotX  { 0u };
+    uint32_t                    fCursorRawHotY  { 0u };
+    uint32_t                    fCursorPackedTimingW { 0u };
+    uint32_t                    fCursorPackedTimingH { 0u };
+    uint32_t                    fCursorPackedScaledW { 0u };
+    uint32_t                    fCursorPackedScaledH { 0u };
     SInt32                      fCursorX        { 0 };
     SInt32                      fCursorY        { 0 };
     bool                        fCursorVisible  { false };
-    bool                        fCursorReady    { false };
+    volatile uint32_t           fCursorReady    { 0u };
+    bool                        fCursorNeedsProgram { false };
+    bool                        fCursorDpmsSuspended { false };
+    bool                        fDpmsSavedCursorVisible { false };
 };
 
-#endif /* !GARNET_BOOTKC_LATEBIND */
+#undef GARNET_FB_BASE_CLASS
+#undef GARNET_FB_OVERRIDE
 
 #endif /* GarnetPrimaryFramebuffer_hpp */

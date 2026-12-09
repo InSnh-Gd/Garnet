@@ -6,7 +6,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "amd/garnet_boot_default_pure.h"
 #include "amd/garnet_latch_pure.h"
+#include "amd/smu_dal_pure.h"
+#include "dcn41_atom_pure.h"
 #include "dcn41_det_pure.h"
 #include "dcn41_dpms_pure.h"
 #include "edid_modes_pure.h"
@@ -21,6 +24,45 @@ constexpr uint32_t kDefaultMaxFailures     = 3u;
 constexpr uint32_t kMinSecondaryDetSegs    = rdna4det::kDisp2DetSegs; // 3 segments (192 KiB)
 constexpr uint32_t kMinPrimaryDetSegs      = rdna4det::kDisp2DetSegs; // Never starve primary below 3 segs
 
+// DCN 4.01 DPREFCLK nominal reference (720 MHz) and plausible range (rejects 100 MHz crystal).
+constexpr uint32_t kDefaultDprefClkHz      = 720000000u;
+constexpr uint32_t kMinPlausibleDprefClkHz = 400000000u;
+constexpr uint32_t kMaxPlausibleDprefClkHz = 1200000000u;
+
+// Cold-start secondary DP DCCG/PG/OPP register offsets (all inside dcn41_allow_ranges.h).
+constexpr uint32_t kSeg1DtbclkPCntl         = 0x0068u; // DTBCLK_P_CNTL (abs 0x0128)
+constexpr uint32_t kSeg1DccgGateDisable5    = 0x0069u; // DCCG_GATE_DISABLE_CNTL5 (abs 0x0129)
+constexpr uint32_t kSeg2DccgGateDisable3    = 0x005au; // DCCG_GATE_DISABLE_CNTL3 (abs 0x351a)
+constexpr uint32_t kSeg2Domain0PgConfig     = 0x0080u; // DOMAIN0_PG_CONFIG (abs 0x3540, stride 2)
+constexpr uint32_t kSeg2Domain0PgStatus     = 0x0081u; // DOMAIN0_PG_STATUS (abs 0x3541, stride 2)
+constexpr uint32_t kSeg2OppPipe0Control     = 0x188cu; // OPP_PIPE0_OPP_PIPE_CONTROL (abs 0x4d4c, stride 0x5a)
+constexpr uint32_t kSeg2OppPipeStride       = 0x005au;
+
+constexpr uint32_t dccg_gate_disable3_mask(uint32_t otg) {
+	return (0x3u << (8u + 2u * otg)) | (0x3u << (20u + 2u * otg));
+}
+
+// Resolve true DCN 4.01 DPREFCLK in Hz from live CLK0 PLL + CLK2 DFS divider, or from an active
+// primary OTG's DP_DTO_MODULO register, falling back to 720 MHz (never 100 MHz crystal).
+inline uint32_t resolve_dpref_clk_hz(uint32_t clk0PllReq,
+                                     uint32_t clk0DpRefDfs,
+                                     uint32_t primaryDtoModulo) {
+	if (clk0PllReq != 0u && clk0PllReq != 0xFFFFFFFFu &&
+	    clk0DpRefDfs != 0xFFFFFFFFu && rdna4dal::dfs_did_ok(clk0DpRefDfs)) {
+		const uint32_t vcoKhz = rdna4dal::vco_khz(clk0PllReq);
+		if (vcoKhz > 0u) {
+			const uint64_t hz = static_cast<uint64_t>(rdna4dal::did_khz(vcoKhz, clk0DpRefDfs)) * 1000ULL;
+			if (hz >= kMinPlausibleDprefClkHz && hz <= kMaxPlausibleDprefClkHz) {
+				return static_cast<uint32_t>(hz);
+			}
+		}
+	}
+	if (primaryDtoModulo >= kMinPlausibleDprefClkHz && primaryDtoModulo <= kMaxPlausibleDprefClkHz) {
+		return primaryDtoModulo;
+	}
+	return kDefaultDprefClkHz;
+}
+
 // IEEE Registration Identifiers in CTA-861 Vendor-Specific Data Blocks (little-endian wire order).
 constexpr uint32_t kIeeeOuiHdmi14    = 0x000C03u;
 constexpr uint32_t kIeeeOuiHdmiForum = 0xC45DD8u;
@@ -31,14 +73,14 @@ constexpr uint32_t kVupdateOffset = 680u;
 constexpr uint32_t kVupdateWidth  = 320u;
 constexpr uint32_t kVreadyOffset  = 300u;
 
-// ---- Unified boot-arg policy (garnet-dual-display=1, default OFF) ----
+// ---- Unified boot-arg policy (garnet-dual-display default ON; =0 disables) ----
 
 using rdna4latch::kLatchUnset;
 using rdna4latch::kLatchOff;
 using rdna4latch::kLatchOn;
 
 inline bool dual_display_boot_enabled(bool present, uint32_t value) {
-	return present && value == 1u;
+	return garnetboot::on_unless_zero(present, value);
 }
 
 inline uint32_t dual_display_latch_value(bool present, uint32_t value) {
@@ -47,6 +89,14 @@ inline uint32_t dual_display_latch_value(bool present, uint32_t value) {
 
 inline bool dual_display_latch_is_on(uint32_t latch) {
 	return latch == kLatchOn;
+}
+
+// Explicit garnet-dmubcmd=0 overrides default-ON garnet-dual-display so users can
+// independently disable DMUB command submission without disabling dual-display.
+inline bool dmub_cmd_effective(bool dmubArgPresent, uint32_t dmubArgVal, bool dualDisplayOn) {
+	if (dmubArgPresent && dmubArgVal == 0u) return false;
+	if (dmubArgPresent && dmubArgVal == 1u) return true;
+	return dualDisplayOn;
 }
 
 struct EffectiveDualFlags {
@@ -61,26 +111,29 @@ struct EffectiveDualFlags {
 	bool suppressSinglePipeFams2 { false };
 };
 
-// When garnet-dual-display=1 is active, imply the full secondary HDMI pipeline
-// without requiring 5 separate manual boot-args. When OFF, preserve exact legacy
-// per-arg behavior so single-display DP boots have zero behavior change.
+// When garnet-dual-display is enabled (default ON unless =0), imply secondary display
+// plumbing without neutralizing pre-boot m6 safety checks or starving single-monitor
+// DET0/FAMS2 before a secondary pipe is actually active. Explicit garnet-dmubcmd=0
+// still disables DMUB commands.
 inline EffectiveDualFlags effective_dual_flags(bool dualDisplayOn,
                                                bool legacyDisp2,
                                                bool legacyFb2,
                                                bool legacyM6,
                                                bool legacyM6Flip,
                                                bool legacyM6Flip1,
-                                               bool legacyDmubCmd) {
+                                               bool legacyDmubCmd,
+                                               bool dmubCmdExplicitOff = false,
+                                               bool secondaryActive = false) {
 	EffectiveDualFlags f {};
 	f.dualDisplay = dualDisplayOn;
 	f.disp2       = dualDisplayOn || legacyDisp2;
 	f.fb2         = dualDisplayOn || legacyFb2;
-	f.m6          = dualDisplayOn || legacyM6;
+	f.m6          = legacyM6;
 	f.m6Flip      = dualDisplayOn || legacyM6Flip;
 	f.m6Flip1     = dualDisplayOn || legacyM6Flip1;
-	f.dmubCmd     = dualDisplayOn || legacyDmubCmd;
-	f.suppressSinglePipeDet0  = f.disp2;
-	f.suppressSinglePipeFams2 = f.disp2;
+	f.dmubCmd     = !dmubCmdExplicitOff && (dualDisplayOn || legacyDmubCmd);
+	f.suppressSinglePipeDet0  = legacyDisp2 || (dualDisplayOn && secondaryActive);
+	f.suppressSinglePipeFams2 = legacyDisp2 || (dualDisplayOn && secondaryActive);
 	return f;
 }
 
@@ -269,6 +322,9 @@ struct HdmiNegotiatedMode {
 	bool needsTmdsScrambling { false };
 	bool frlDowngraded { false };
 	uint32_t matchedAbi2Index { 0u }; // 0=generic, 1=2560x1440@60 ABI2, 2=1920x1080@60 ABI2
+	bool isDp { false };
+	uint8_t dpLinkRate { 0u };        // DPCD BW code (0x06/0x0a/0x14/0x1e) when isDp
+	uint8_t dpLanes { 0u };           // 1, 2, or 4 lanes when isDp
 };
 
 inline uint32_t abi2_index_for_timing(const rdna4edidmodes::DetailedTiming &t) {
@@ -382,6 +438,112 @@ inline HdmiNegotiatedMode probe_and_select_hdmi_mode(const uint8_t *edid,
 	return res;
 }
 
+// Conservative secondary DisplayPort 1.4 8b/10b mode negotiation (8bpc SDR RGB,
+// no DSC/HDR on secondary so primary DP keeps full DSC/HDR headroom).
+inline uint8_t dp_rate_code_for_max_mbps(uint32_t maxLinkRateMbps) {
+	if (maxLinkRateMbps == 0u || maxLinkRateMbps >= 8100u) return 0x1eu; // HBR3 (UHBR capped at DP 1.4 8b/10b)
+	if (maxLinkRateMbps >= 5400u) return 0x14u; // HBR2
+	if (maxLinkRateMbps >= 2700u) return 0x0au; // HBR1
+	return 0x06u; // RBR
+}
+
+inline HdmiNegotiatedMode probe_and_select_dp_mode(const uint8_t *edid,
+                                                   size_t edidBytes,
+                                                   const rdna4aux::DpcdCaps &dpcd,
+                                                   uint32_t maxLinkRateMbps = 0u) {
+	HdmiNegotiatedMode res {};
+	if (!edid || edidBytes < rdna4edidmodes::BlockSize || !rdna4edidmodes::baseBlockValid(edid)) {
+		res.reason = Reason::BadEdid;
+		return res;
+	}
+	if (!dpcd.valid || dpcd.maxLaneCount == 0u || dpcd.maxLinkRate < 0x06u) {
+		res.reason = Reason::NoSafeMode;
+		return res;
+	}
+	const uint8_t lanes = (dpcd.maxLaneCount > 4u) ? 4u : dpcd.maxLaneCount;
+	const uint8_t boardCap = dp_rate_code_for_max_mbps(maxLinkRateMbps);
+	const uint8_t sinkCap = rdna4modeset::clamp8b10bRate(dpcd.maxLinkRate);
+	const uint8_t maxRate = (sinkCap < boardCap) ? sinkCap : boardCap;
+
+	constexpr size_t kScratchCap =
+		(rdna4edidmodes::MaxDisplayIdTimings > 16u) ? rdna4edidmodes::MaxDisplayIdTimings : 16u;
+	rdna4edidmodes::DetailedTiming scratch[kScratchCap] {};
+	size_t candCount = 0u;
+	bool haveBest = false;
+	rdna4edidmodes::DetailedTiming best {};
+	uint64_t bestScore = 0ULL;
+	uint8_t bestRate = 0u;
+
+	auto minRateForTiming = [&](const rdna4edidmodes::DetailedTiming &t) -> uint8_t {
+		const uint64_t reqKbps = rdna4aux::requiredRgbKbps(t.pixelClockHz, 8u);
+		static constexpr uint8_t kRates[4] = { 0x06u, 0x0au, 0x14u, 0x1eu };
+		for (uint8_t r : kRates) {
+			if (r > maxRate) break;
+			if (rdna4modeset::linkFitsBandwidth(r, lanes, reqKbps, 1003ULL, 1000ULL, false)) {
+				return r;
+			}
+		}
+		return 0u;
+	};
+
+	auto considerCand = [&](const rdna4edidmodes::DetailedTiming &t) {
+		if (candCount >= 48u) return;
+		if (t.interlaced || !t.pixelClockHz || !t.width || !t.height || !t.hBlank || !t.vBlank) return;
+		if (t.hSyncOffset + t.hSyncWidth > t.hBlank || t.vSyncOffset + t.vSyncWidth > t.vBlank) return;
+		candCount++;
+		if (t.width < 640u || t.height < 480u || t.width > 7680u || t.height > 4320u) return;
+		const uint32_t mhz = t.refreshMilliHz();
+		if (mhz < 24000u || mhz > 360000u) return;
+		const uint8_t neededRate = minRateForTiming(t);
+		if (neededRate == 0u) return;
+
+		const uint64_t score = mode_rank_score(t, false);
+		if (!haveBest || score > bestScore) {
+			haveBest = true;
+			best = t;
+			bestScore = score;
+			bestRate = neededRate;
+		}
+	};
+
+	const size_t nBase = rdna4edidmodes::parseBaseBlock(edid, scratch, 4u, nullptr);
+	for (size_t i = 0u; i < nBase; ++i) considerCand(scratch[i]);
+
+	size_t blockIndices[rdna4edidmodes::MaxBlocks] {};
+	const size_t validBlocks = rdna4edidmodes::readExtensions(edid, edidBytes, blockIndices);
+	for (size_t b = 1u; b < validBlocks; ++b) {
+		const uint8_t *ext = edid + blockIndices[b] * rdna4edidmodes::BlockSize;
+		if (ext[0] == 0x02u) {
+			const size_t nCta = rdna4edidmodes::parseCtaBlock(ext, scratch, 6u);
+			for (size_t i = 0u; i < nCta; ++i) considerCand(scratch[i]);
+			const size_t nVic = rdna4edidmodes::parseCtaVics(ext, scratch, 16u);
+			for (size_t i = 0u; i < nVic; ++i) considerCand(scratch[i]);
+		} else if (ext[0] == 0x70u) {
+			const size_t nDid = rdna4edidmodes::parseDisplayIdBlock(ext, scratch, rdna4edidmodes::MaxDisplayIdTimings);
+			for (size_t i = 0u; i < nDid; ++i) considerCand(scratch[i]);
+		}
+	}
+
+	if (!haveBest) {
+		res.reason = Reason::NoSafeMode;
+		return res;
+	}
+
+	res.ok = true;
+	res.reason = Reason::Ok;
+	res.timing = best;
+	res.pixelClockKhz = static_cast<uint32_t>((best.pixelClockHz + 500ULL) / 1000ULL);
+	res.bpc = 8u;
+	res.hdrEnabled = false;
+	res.dscEnabled = false;
+	res.isHdmiMode = false;
+	res.isDp = true;
+	res.dpLinkRate = bestRate;
+	res.dpLanes = lanes;
+	res.matchedAbi2Index = abi2_index_for_timing(best);
+	return res;
+}
+
 // ---- Generic DCN 4.1 OTG timing computation & DMUB packet generation ----
 
 struct OtgTimingWords {
@@ -435,13 +597,18 @@ inline bool otg_timing_from_mode(const rdna4edidmodes::DetailedTiming &t, OtgTim
 }
 
 struct SecondaryRoute {
-	uint8_t otg { 0u };
-	uint8_t dig { 0u };
-	uint8_t link { 0u };
-	uint8_t pll { 0u };
-	uint8_t hpd { 0u };
-	uint8_t ddcLine { 0u };
-	uint8_t disp2Inst { 0u }; // 1 = OTG1/DIG2/PHYC, 2 = OTG2/DIG3/PHYD, 0 = generic
+	uint8_t  otg { 0u };
+	uint8_t  dig { 0u };
+	uint8_t  link { 0u };
+	uint8_t  pll { 0u };
+	uint8_t  hpd { 0u };
+	uint8_t  ddcLine { 0u };
+	uint8_t  disp2Inst { 0u }; // 1 = OTG1/DIG2/PHYC, 2 = OTG2/DIG3/PHYD, 0 = generic
+	bool     isDp { false };
+	uint8_t  auxLine { 0u };
+	uint32_t maxLinkRateMbps { 0u };
+	bool     fromAtomBios { false };
+	uint8_t  displayIndex { 1u };
 };
 
 inline bool route_valid(const SecondaryRoute &sec) {
@@ -459,8 +626,7 @@ inline bool route_conflicts_primary(const SecondaryRoute &sec,
 	       sec.link == primaryLink || sec.hpd == primaryHpd;
 }
 
-// Enumerate all non-primary candidate DCN 4.01 ports (DIG/PHY/PLL/HPD/DDC 0..3)
-// paired with free non-primary OTG indices, avoiding any fixed 2-monitor lock-in.
+// Conservative 1:1 fallback route table used only when AtomBIOS DisplayObjectInfo is absent.
 inline uint32_t build_secondary_routes(uint32_t primaryOtg,
                                        uint32_t primaryDig,
                                        uint32_t primaryLink,
@@ -483,6 +649,10 @@ inline uint32_t build_secondary_routes(uint32_t primaryOtg,
 		cand.hpd = static_cast<uint8_t>(port);
 		cand.ddcLine = static_cast<uint8_t>(port);
 		cand.disp2Inst = (port == 3u) ? 2u : ((port == 2u) ? 1u : 0u);
+		cand.isDp = false;
+		cand.auxLine = static_cast<uint8_t>(port);
+		cand.fromAtomBios = false;
+		cand.displayIndex = static_cast<uint8_t>(count + 1u);
 		if (!route_conflicts_primary(cand, primaryOtg, primaryDig, primaryLink, primaryHpd)) {
 			out[count++] = cand;
 		}
@@ -490,19 +660,728 @@ inline uint32_t build_secondary_routes(uint32_t primaryOtg,
 	return count;
 }
 
+// Build candidate secondary DisplayPort & HDMI routes from AtomBIOS DisplayObjectInfo v1.5
+// + gpio_pin_lut v2.1 (handling 2xDP+2xHDMI, 1xDP+2xHDMI, 3xDP+1xHDMI, and non-identity
+// AUX/HPD/PHY board routing), falling back cleanly when no valid ROM topology is present.
+inline uint32_t build_secondary_routes_from_topology(const rdna4atom::DisplayTopology *topo,
+                                                     uint32_t primaryOtg,
+                                                     uint32_t primaryDig,
+                                                     uint32_t primaryLink,
+                                                     uint32_t primaryHpd,
+                                                     SecondaryRoute out[rdna4det::kNumPipes]) {
+	if (!out) return 0u;
+	if (!topo || !topo->valid || topo->count == 0u) {
+		return build_secondary_routes(primaryOtg, primaryDig, primaryLink, primaryHpd, out);
+	}
+	uint8_t freeOtgs[rdna4det::kNumPipes] {};
+	uint32_t nFreeOtgs = 0u;
+	for (uint32_t p = 0u; p < rdna4det::kNumPipes; ++p) {
+		if (p != primaryOtg) freeOtgs[nFreeOtgs++] = static_cast<uint8_t>(p);
+	}
+	uint32_t count = 0u;
+	for (uint8_t i = 0u; i < topo->count && i < rdna4atom::kMaxConnectors && count < nFreeOtgs; ++i) {
+		const rdna4atom::ConnectorInfo &c = topo->connectors[i];
+		const bool isDpConn = (c.kind == rdna4atom::ConnectorKind::DisplayPort ||
+		                       c.kind == rdna4atom::ConnectorKind::UsbC ||
+		                       c.kind == rdna4atom::ConnectorKind::Edp);
+		const bool isHdmiConn = (c.kind == rdna4atom::ConnectorKind::Hdmi ||
+		                         c.kind == rdna4atom::ConnectorKind::Dvi);
+		if (!isDpConn && !isHdmiConn) continue;
+		if (c.dig >= 4u || c.phy >= 4u || c.hpdIndex >= 4u || c.ddcLine >= 6u) continue;
+
+		bool dup = false;
+		for (uint32_t k = 0u; k < count; ++k) {
+			if (out[k].dig == c.dig || out[k].link == c.phy || out[k].hpd == c.hpdIndex) {
+				dup = true;
+				break;
+			}
+		}
+		if (dup) continue;
+
+		SecondaryRoute cand {};
+		cand.otg = freeOtgs[count];
+		cand.dig = c.dig;
+		cand.link = c.phy;
+		cand.pll = c.phy;
+		cand.hpd = c.hpdIndex;
+		cand.ddcLine = c.ddcLine;
+		cand.disp2Inst = (c.phy == 3u) ? 2u : ((c.phy == 2u) ? 1u : 0u);
+		cand.isDp = isDpConn;
+		cand.auxLine = c.ddcLine;
+		cand.maxLinkRateMbps = c.maxLinkRateMbps;
+		cand.fromAtomBios = true;
+		cand.displayIndex = 1u;
+		if (!route_conflicts_primary(cand, primaryOtg, primaryDig, primaryLink, primaryHpd)) {
+			out[count++] = cand;
+		}
+	}
+	return (count > 0u) ? count
+	                    : build_secondary_routes(primaryOtg, primaryDig, primaryLink, primaryHpd, out);
+}
+
+// Enforce DCN 4.01's single HDMI 2.1 FRL encoder limit (max_num_hdmi_frl_outputs = 1)
+// across simultaneous dual-HDMI outputs: if primary already holds FRL, secondary drops to TMDS.
+inline bool allow_secondary_hdmi_frl(rdna4atom::FrlEncoderBudget &budget,
+                                     bool primaryIsHdmiFrl,
+                                     uint8_t primaryDig,
+                                     uint8_t secondaryDig,
+                                     bool frlOptIn) {
+	if (primaryIsHdmiFrl && primaryDig < 4u) {
+		(void)budget.try_acquire(primaryDig);
+	}
+	if (!frlOptIn || secondaryDig >= 4u) return false;
+	return budget.try_acquire(secondaryDig);
+}
+
 inline rdna4aux::ActiveOutput active_output_for_route(const SecondaryRoute &sec, bool isHdmiMode) {
 	rdna4aux::ActiveOutput out {};
 	if (!route_valid(sec)) return out;
 	out.found = true;
-	out.isDp = false;
+	out.isDp = sec.isDp;
 	out.otg = sec.otg;
 	out.dig = sec.dig;
 	out.link = sec.link;
 	out.hpd = sec.hpd;
-	out.digMode = isHdmiMode ? rdna4dpms::kDigModeHdmiTmds : rdna4dpms::kDigModeDviTmds;
-	out.aux = sec.ddcLine;
-	out.auxValid = false;
+	if (sec.isDp) {
+		out.digMode = rdna4dpms::kDigModeDp;
+		out.aux = sec.auxLine;
+		out.auxValid = (sec.auxLine < 6u);
+	} else {
+		out.digMode = isHdmiMode ? rdna4dpms::kDigModeHdmiTmds : rdna4dpms::kDigModeDviTmds;
+		out.aux = sec.ddcLine;
+		out.auxValid = false;
+	}
 	return out;
+}
+
+enum class SecondaryDpFailStage : uint8_t {
+	None = 0u,
+	InvalidArgs,
+	TimingRegs,
+	RaiseClocks,
+	PowerDomainUngate,
+	DigBeInit,
+	DmubEncoderSetup,
+	LinkTrain,
+	DigFeBind,
+	DccgClockEnable,
+	DpDtoProgram,
+	OptcInputClkOn,
+	OtgClkOn,
+	OtgProgram,
+	OtgMasterEnTimeout,
+	DpMsaProgram,
+	SteerFifoReset,
+	DigFifoResetTimeout,
+	VidStreamUnblankTimeout,
+};
+
+inline const char *sec_dp_fail_stage_name(SecondaryDpFailStage st) {
+	switch (st) {
+	case SecondaryDpFailStage::None:                    return "none";
+	case SecondaryDpFailStage::InvalidArgs:             return "invalid-args";
+	case SecondaryDpFailStage::TimingRegs:              return "timing-regs";
+	case SecondaryDpFailStage::RaiseClocks:             return "raise-clocks";
+	case SecondaryDpFailStage::PowerDomainUngate:       return "power-domain-ungate";
+	case SecondaryDpFailStage::DigBeInit:               return "dig-be-init";
+	case SecondaryDpFailStage::DmubEncoderSetup:        return "dmub-encoder-setup";
+	case SecondaryDpFailStage::LinkTrain:               return "link-train";
+	case SecondaryDpFailStage::DigFeBind:               return "dig-fe-bind";
+	case SecondaryDpFailStage::DccgClockEnable:         return "dccg-clock-enable";
+	case SecondaryDpFailStage::DpDtoProgram:            return "dp-dto-program";
+	case SecondaryDpFailStage::OptcInputClkOn:          return "optc-input-clk-on";
+	case SecondaryDpFailStage::OtgClkOn:                return "otg-clk-on";
+	case SecondaryDpFailStage::OtgProgram:              return "otg-program";
+	case SecondaryDpFailStage::OtgMasterEnTimeout:      return "otg-master-en-timeout";
+	case SecondaryDpFailStage::DpMsaProgram:            return "dp-msa-program";
+	case SecondaryDpFailStage::SteerFifoReset:          return "steer-fifo-reset";
+	case SecondaryDpFailStage::DigFifoResetTimeout:     return "dig-fifo-reset-timeout";
+	case SecondaryDpFailStage::VidStreamUnblankTimeout: return "vid-stream-unblank-timeout";
+	default:                                            return "unknown";
+	}
+}
+
+struct SecondaryDpBringupDiag {
+	SecondaryDpFailStage stage { SecondaryDpFailStage::None };
+	uint32_t dprefClkHz { 0u };
+	uint32_t domainPgStatus { 0u };
+	uint32_t dtbclkPCntl { 0u };
+	uint32_t optcInClkCtrl { 0u };
+	uint32_t otgClkCtrl { 0u };
+	uint32_t otgControl { 0u };
+	uint32_t digBeCntl { 0u };
+	uint32_t digFifoCtrl0 { 0u };
+	uint32_t dpVidStreamCntl { 0u };
+	uint8_t  dpcdLane01Status { 0u };
+	uint8_t  dpcdLane23Status { 0u };
+	uint8_t  dpcdLaneAlignStatus { 0u };
+	bool     dpcdStatusValid { false };
+};
+
+// Cold-start a secondary DisplayPort link + OTG + DCCG/DTBCLK_P + DP_DTO + OPP/OPTC + MSA + DIG stream
+// on an unused pipe without touching any primary pipe/DIG/link registers.
+inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
+                                      const SecondaryRoute &sec,
+                                      const rdna4aux::DpcdCaps &dpcd,
+                                      const HdmiNegotiatedMode &mode,
+                                      uint32_t dprefClkHz = kDefaultDprefClkHz,
+                                      uint8_t *trainedRateOut = nullptr,
+                                      SecondaryDpBringupDiag *diagOut = nullptr) {
+	using namespace rdna4modeset;
+	if (diagOut) {
+		*diagOut = SecondaryDpBringupDiag {};
+		diagOut->dprefClkHz = dprefClkHz;
+	}
+	if (!hw.rdSeg || !hw.wrSeg || !hw.phyControl || !hw.delayUs ||
+	    !route_valid(sec) || !sec.isDp || !mode.ok || !mode.isDp ||
+	    mode.dpLinkRate < 0x06u || mode.dpLanes == 0u || mode.dpLanes > 4u || dprefClkHz == 0u) {
+		if (diagOut) diagOut->stage = SecondaryDpFailStage::InvalidArgs;
+		return false;
+	}
+
+	const rdna4aux::ActiveOutput out = active_output_for_route(sec, false);
+	TimingRegs tr {};
+	if (!computeTimingRegs(mode.timing, dprefClkHz, 0u, 0u, &tr)) {
+		if (diagOut) diagOut->stage = SecondaryDpFailStage::TimingRegs;
+		return false;
+	}
+
+	const uint32_t otg = sec.otg;
+	const uint32_t dig = sec.dig;
+	const uint32_t link = sec.link;
+	const uint32_t ob = otg * kSeg2OtgStride;
+	const uint32_t odmB = otg * kSeg2OdmStride;
+	const uint32_t db = dig * kSeg2DigStride;
+	const uint32_t be = link * kSeg2DigStride;
+	const uint32_t fb = otg * kSeg2FmtStride;
+	const uint32_t oppReg = kSeg2OppPipe0Control + otg * kSeg2OppPipeStride;
+	const uint32_t pgCfgReg = kSeg2Domain0PgConfig + otg * 2u;
+	const uint32_t pgStatReg = kSeg2Domain0PgStatus + otg * 2u;
+	const uint32_t divShift = 1u + otg * 5u;
+	const uint32_t divMask = 0x0fu << divShift;
+	const uint32_t dtbShift = 3u * otg;
+	const uint32_t dtbEnBit = 1u << (dtbShift + 2u);
+
+	auto rmw = [&](uint32_t seg, uint32_t off, uint32_t clr, uint32_t set) -> bool {
+		const uint32_t cur = hw.rdSeg(hw.cookie, seg, off);
+		if (cur == 0xffffffffu) return false;
+		return hw.wrSeg(hw.cookie, seg, off, (cur & ~clr) | set);
+	};
+
+	uint8_t trainedRate = mode.dpLinkRate;
+	bool touchedDigBe = false;
+	bool touchedSymClkLink = false;
+	bool addedSymClkLinkBit = false;
+	bool touchedSymClkFe = false;
+	bool touchedPhy = false;
+	bool touchedDigFe = false;
+	bool touchedDccg = false;
+	uint32_t addedGate3Mask = 0u;
+	uint32_t addedGate5Bit = 0u;
+	bool touchedDto = false;
+	uint32_t origPixRateDiv = 0u;
+	bool touchedOptcClk = false;
+	bool touchedOtgClk = false;
+	bool touchedOpp = false;
+	bool touchedOtg = false;
+	bool touchedVtg = false;
+	bool touchedSteer = false;
+	bool touchedDigFifo = false;
+	bool touchedVidStream = false;
+
+	auto captureDiag = [&](SecondaryDpFailStage st) {
+		if (!diagOut) return;
+		diagOut->stage = st;
+		diagOut->dprefClkHz = dprefClkHz;
+		diagOut->domainPgStatus = hw.rdSeg(hw.cookie, 2u, pgStatReg);
+		diagOut->dtbclkPCntl = hw.rdSeg(hw.cookie, 1u, kSeg1DtbclkPCntl);
+		diagOut->optcInClkCtrl = hw.rdSeg(hw.cookie, 2u, kSeg2OptcInClkCtrl + odmB);
+		diagOut->otgClkCtrl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0ClkCtrl + ob);
+		diagOut->otgControl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
+		diagOut->digBeCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0BeCntl + be);
+		diagOut->digFifoCtrl0 = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
+		diagOut->dpVidStreamCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
+		if ((st == SecondaryDpFailStage::LinkTrain ||
+		     st == SecondaryDpFailStage::DigFifoResetTimeout ||
+		     st == SecondaryDpFailStage::VidStreamUnblankTimeout) &&
+		    hw.auxIo.read && out.auxValid) {
+			uint8_t laneSt[3] {};
+			if (rdna4aux::dpcdRead(hw.auxIo, out.aux, out.hpd, 0x0202u, laneSt, 3u)) {
+				diagOut->dpcdLane01Status = laneSt[0];
+				diagOut->dpcdLane23Status = laneSt[1];
+				diagOut->dpcdLaneAlignStatus = laneSt[2];
+				diagOut->dpcdStatusValid = true;
+			}
+		}
+	};
+
+	auto failCleanup = [&](SecondaryDpFailStage st) -> bool {
+		captureDiag(st);
+
+		if (touchedVidStream) {
+			(void)rmw(2u, kSeg2Dp0VidStreamCntl + db, 1u, 0u);
+		}
+		if (touchedDigFifo) {
+			(void)rmw(2u, kSeg2Dig0FifoCtrl0 + db, 3u, 0u);
+		}
+		if (touchedSteer) {
+			(void)rmw(2u, kSeg2Dp0SteerFifo + db, 3u, 0u);
+		}
+		if (touchedOtg) {
+			(void)rmw(2u, kSeg2Otg0Control + ob, 0x301u, 2u << 8);
+			uint32_t elapsed = 0u;
+			for (;;) {
+				const uint32_t oc = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
+				if (oc == 0xffffffffu || (oc & 0x10001u) == 0u) break;
+				if (elapsed >= 35000u) break;
+				const uint32_t step = (elapsed < 1000u) ? 100u : 1000u;
+				hw.delayUs(hw.cookie, step);
+				elapsed += step;
+			}
+		}
+		if (touchedVtg) {
+			(void)rmw(2u, kSeg2Vtg0Control + otg, 1u << 31, 0u);
+		}
+		if (touchedOpp) {
+			(void)rmw(2u, oppReg, 1u, 0u);
+		}
+		if (touchedOtgClk) {
+			(void)rmw(2u, kSeg2Otg0ClkCtrl + ob, 3u, 0u);
+		}
+		if (touchedOptcClk) {
+			(void)hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + odmB, 0xffff0000u);
+			(void)rmw(2u, kSeg2OptcInClkCtrl + odmB, 3u, 0u);
+		}
+		if (touchedDto) {
+			(void)rmw(1u, kSeg1Otg0PixRateCntl + otg * 4u, 0x1090u, 0u);
+			(void)rmw(1u, kSeg1OtgPixRateDiv, divMask, origPixRateDiv & divMask);
+			(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, 0u);
+			(void)hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, 0u);
+		}
+		if (touchedDccg) {
+			(void)rmw(1u, kSeg1DtbclkPCntl, dtbEnBit, 0u);
+			if (addedGate5Bit != 0u) {
+				(void)rmw(1u, kSeg1DccgGateDisable5, addedGate5Bit, 0u);
+			}
+			if (addedGate3Mask != 0u) {
+				(void)rmw(2u, kSeg2DccgGateDisable3, addedGate3Mask, 0u);
+			}
+		}
+		if (touchedDigFe) {
+			(void)rmw(2u, kSeg2Dig0FeEnCntl + db, 1u, 0u);
+			(void)rmw(2u, kSeg2Dig0FeClkCntl + db, 0x10u, 0u);
+			(void)rmw(2u, kSeg2Dig0StreamMap + dig, 0x7u, 0u);
+		}
+		if (touchedDigBe) {
+			(void)rmw(2u, kSeg2Dig0BeCntl + be, 0x100u << dig, 0u);
+			(void)rmw(2u, kSeg2Dig0BeEnCntl + be, 1u, 0u);
+			(void)rmw(2u, kSeg2Dig0BeClkCntl + be, 0x10u, 0u);
+		}
+		if (touchedSymClkFe) {
+			(void)rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, 0u);
+		}
+		if (touchedSymClkLink && addedSymClkLinkBit) {
+			(void)rmw(1u, kSeg1SymClkAClkEn + link, 1u, 0u);
+		}
+		if (touchedPhy) {
+			(void)hw.phyControl(hw.cookie, 2u, trainedRate, mode.dpLanes, 0u, 0u);
+		}
+		return false;
+	};
+
+	// 0. Ensure DISPCLK/DPPCLK floors cover the secondary pixel clock before enabling pipes.
+	if (hw.raiseClocks) {
+		const uint32_t needDispKhz = static_cast<uint32_t>(
+		    (static_cast<uint64_t>(mode.pixelClockKhz) * 105ULL + 99ULL) / 100ULL);
+		const uint32_t needDppKhz = static_cast<uint32_t>(
+		    (static_cast<uint64_t>(mode.pixelClockKhz) * 103ULL + 99ULL) / 100ULL);
+		if (!hw.raiseClocks(hw.cookie, needDispKhz, needDppKhz)) {
+			return failCleanup(SecondaryDpFailStage::RaiseClocks);
+		}
+	}
+
+	// 1. Verify or ungate pipe power domain DOMAIN<otg>_PG before touching OTG/OPP registers.
+	{
+		const uint32_t pgStat0 = hw.rdSeg(hw.cookie, 2u, pgStatReg);
+		if (pgStat0 == 0xffffffffu) {
+			return failCleanup(SecondaryDpFailStage::PowerDomainUngate);
+		}
+		if (((pgStat0 >> 30) & 3u) != 0u) {
+			const uint32_t ipReq = hw.rdSeg(hw.cookie, 2u, kSeg2DcIpReqCntl);
+			const bool toggledIpReq = (ipReq != 0xffffffffu && (ipReq & 1u) == 0u);
+			if (toggledIpReq) {
+				(void)hw.wrSeg(hw.cookie, 2u, kSeg2DcIpReqCntl, ipReq | 1u);
+			}
+			const uint32_t pgCfg = hw.rdSeg(hw.cookie, 2u, pgCfgReg);
+			bool domainOn = false;
+			if (pgCfg != 0xffffffffu && hw.wrSeg(hw.cookie, 2u, pgCfgReg, (pgCfg & ~(1u << 8)) | 1u)) {
+				uint32_t elapsed = 0u;
+				for (;;) {
+					const uint32_t st = hw.rdSeg(hw.cookie, 2u, pgStatReg);
+					if (st != 0xffffffffu && ((st >> 30) & 3u) == 0u) {
+						domainOn = true;
+						break;
+					}
+					if (elapsed >= 10000u) break;
+					const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
+					hw.delayUs(hw.cookie, step);
+					elapsed += step;
+				}
+			}
+			if (toggledIpReq) {
+				(void)rmw(2u, kSeg2DcIpReqCntl, 1u, 0u);
+			}
+			if (!domainOn) {
+				return failCleanup(SecondaryDpFailStage::PowerDomainUngate);
+			}
+		}
+	}
+
+	// 2. Cold-start DIG BE clock/enable, SYMCLK, DIG_BE_CNTL (HPD + DP mode + FE route),
+	//    and DMUB DIG1_ENCODER_CONTROL BEFORE DP link training.
+	{
+		bool ok = true;
+		ok &= rmw(2u, kSeg2Dig0BeClkCntl + be, 0x7u, 0x10u);
+		ok &= rmw(2u, kSeg2Dig0BeEnCntl + be, 0u, 1u);
+		touchedDigBe = true;
+
+		const uint32_t symLinkBefore = hw.rdSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + link);
+		if (symLinkBefore == 0xffffffffu) {
+			return failCleanup(SecondaryDpFailStage::DigBeInit);
+		}
+		addedSymClkLinkBit = (symLinkBefore & 1u) == 0u;
+		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + link, symLinkBefore | 1u);
+		touchedSymClkLink = true;
+
+		ok &= rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, ((link & 7u) << 8) | 0x10u);
+		touchedSymClkFe = true;
+
+		ok &= rmw(2u, kSeg2Dig0BeCntl + be, 0x70000007u, ((sec.hpd & 7u) << 28) | (0x100u << dig));
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::DigBeInit);
+		}
+	}
+
+	if (hw.dmubSubmit) {
+		rdna4dpms::DmubCmd encCmd {};
+		rdna4dpms::build_dmub_encoder_control(&encCmd,
+		                                      static_cast<uint8_t>(dig),
+		                                      rdna4dpms::kAtomEncStreamSetup,
+		                                      static_cast<uint8_t>(rdna4dpms::kDigModeDp),
+		                                      mode.dpLanes,
+		                                      mode.pixelClockKhz,
+		                                      /*bitPerColor=*/0u,
+		                                      /*dpLinkRate270Mhz=*/mode.dpLinkRate);
+		if (!hw.dmubSubmit(hw.cookie, encCmd.dw)) {
+			return failCleanup(SecondaryDpFailStage::DmubEncoderSetup);
+		}
+	}
+
+	// 3. Train secondary DP 1.4 8b/10b link with automatic rate downgrade fallback.
+	const uint64_t reqKbps = rdna4aux::requiredRgbKbps(mode.timing.pixelClockHz, 8u);
+	touchedPhy = true;
+	if (!trainDpLinkWithFallback(hw, out, dpcd, mode.dpLinkRate, mode.dpLanes,
+	                             /*enableFec=*/false, reqKbps, 1003ULL, 1000ULL, &trainedRate)) {
+		return failCleanup(SecondaryDpFailStage::LinkTrain);
+	}
+	if (trainedRateOut) *trainedRateOut = trainedRate;
+
+	if (hw.dmubSubmit && trainedRate != mode.dpLinkRate) {
+		rdna4dpms::DmubCmd encCmd {};
+		rdna4dpms::build_dmub_encoder_control(&encCmd,
+		                                      static_cast<uint8_t>(dig),
+		                                      rdna4dpms::kAtomEncStreamSetup,
+		                                      static_cast<uint8_t>(rdna4dpms::kDigModeDp),
+		                                      mode.dpLanes,
+		                                      mode.pixelClockKhz,
+		                                      /*bitPerColor=*/0u,
+		                                      /*dpLinkRate270Mhz=*/trainedRate);
+		(void)hw.dmubSubmit(hw.cookie, encCmd.dw);
+	}
+
+	// 4. Re-assert DIG BE/SYMCLK routing (in case PHY disable/enable inside link training
+	//    reset BE/SYMCLK fields), then bind DIG FE clocks, enable, stream mapper, and FE->OTG.
+	{
+		bool ok = true;
+		ok &= rmw(2u, kSeg2Dig0BeClkCntl + be, 0x7u, 0x10u);
+		ok &= rmw(2u, kSeg2Dig0BeEnCntl + be, 0u, 1u);
+		ok &= rmw(1u, kSeg1SymClkAClkEn + link, 0u, 1u);
+		ok &= rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, ((link & 7u) << 8) | 0x10u);
+		ok &= rmw(2u, kSeg2Dig0BeCntl + be, 0x70000007u, ((sec.hpd & 7u) << 28) | (0x100u << dig));
+		ok &= rmw(2u, kSeg2Dig0FeClkCntl + db, 0x17u, 0x10u);
+		ok &= rmw(2u, kSeg2Dig0FeEnCntl + db, 0u, 1u);
+		ok &= rmw(2u, kSeg2Dig0StreamMap + dig, 0x7u, link & 0x7u);
+		ok &= rmw(2u, kSeg2Dig0FeCntl + db, 0x7u, otg & 0x7u);
+		touchedDigFe = true;
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::DigFeBind);
+		}
+	}
+
+	// 5. Ungate DCCG pipe clocks, enable DTBCLK_P for this OTG, and program DP_DTO with true DPREFCLK.
+	{
+		const uint32_t gate3Before = hw.rdSeg(hw.cookie, 2u, kSeg2DccgGateDisable3);
+		const uint32_t gate5Before = hw.rdSeg(hw.cookie, 1u, kSeg1DccgGateDisable5);
+		const uint32_t dtbBefore = hw.rdSeg(hw.cookie, 1u, kSeg1DtbclkPCntl);
+		if (gate3Before == 0xffffffffu || gate5Before == 0xffffffffu || dtbBefore == 0xffffffffu) {
+			return failCleanup(SecondaryDpFailStage::DccgClockEnable);
+		}
+		const uint32_t gate3Mask = dccg_gate_disable3_mask(otg);
+		const uint32_t gate5Bit = 1u << otg;
+		addedGate3Mask = (~gate3Before) & gate3Mask;
+		addedGate5Bit = (~gate5Before) & gate5Bit;
+		const uint32_t nextDtb = (dtbBefore & ~(0x3u << dtbShift)) | dtbEnBit;
+
+		bool ok = true;
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2DccgGateDisable3, gate3Before | gate3Mask);
+		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DccgGateDisable5, gate5Before | gate5Bit);
+		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DtbclkPCntl, nextDtb);
+		touchedDccg = true;
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::DccgClockEnable);
+		}
+	}
+
+	{
+		origPixRateDiv = hw.rdSeg(hw.cookie, 1u, kSeg1OtgPixRateDiv);
+		if (origPixRateDiv == 0xffffffffu) {
+			return failCleanup(SecondaryDpFailStage::DpDtoProgram);
+		}
+		bool ok = true;
+		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Phase + otg * 4u, tr.dtoPhase);
+		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1DpDto0Modulo + otg * 4u, tr.dtoModulo);
+		ok &= rmw(1u, kSeg1OtgPixRateDiv, divMask, (tr.dtoInt << divShift) & divMask);
+		ok &= rmw(1u, kSeg1Otg0PixRateCntl + otg * 4u, 0x1093u, 0x1090u);
+		touchedDto = true;
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::DpDtoProgram);
+		}
+	}
+
+	// 6. Enable OPTC/OTG clocks and verify CLK_ON bits, program OPTC/OTG/OPP/VTG/FMT,
+	//    start OTG, and wait for OTG_CURRENT_MASTER_EN_STATE == 1.
+	{
+		if (!rmw(2u, kSeg2OptcInClkCtrl + odmB, 0u, 3u)) {
+			return failCleanup(SecondaryDpFailStage::OptcInputClkOn);
+		}
+		touchedOptcClk = true;
+		bool optcClkOn = false;
+		for (uint32_t i = 0u; i < 200u; ++i) {
+			const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2OptcInClkCtrl + odmB);
+			if (r != 0xffffffffu && (r & 4u) != 0u) {
+				optcClkOn = true;
+				break;
+			}
+			hw.delayUs(hw.cookie, 10u);
+		}
+		if (!optcClkOn) {
+			return failCleanup(SecondaryDpFailStage::OptcInputClkOn);
+		}
+
+		if (!rmw(2u, kSeg2Otg0ClkCtrl + ob, 0u, 3u)) {
+			return failCleanup(SecondaryDpFailStage::OtgClkOn);
+		}
+		touchedOtgClk = true;
+		bool otgClkOn = false;
+		for (uint32_t i = 0u; i < 200u; ++i) {
+			const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0ClkCtrl + ob);
+			if (r != 0xffffffffu && (r & (1u << 8)) != 0u) {
+				otgClkOn = true;
+				break;
+			}
+			hw.delayUs(hw.cookie, 10u);
+		}
+		if (!otgClkOn) {
+			return failCleanup(SecondaryDpFailStage::OtgClkOn);
+		}
+	}
+
+	{
+		bool ok = true;
+		ok &= rmw(2u, kSeg2OptcDataFmt + odmB, 3u << 4, 0u);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2OptcBytesPerPx + odmB, 0u);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2OptcMemCfg + odmB, 0u);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2OptcDataSrcSel + odmB, 0xfff00000u | (otg << 16));
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTimingCntl + ob, 0u);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HTotal + ob, tr.hTotal);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HSyncA + ob, tr.hSyncA);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HBlankSE + ob, tr.hBlankSE);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0HSyncACntl + ob, tr.hSyncACntl);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotal + ob, tr.vTotal);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMin + ob, tr.vTotalMin);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VTotalMax + ob, tr.vTotalMax);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VSyncA + ob, tr.vSyncA);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VBlankSE + ob, tr.vBlankSE);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VSyncACntl + ob, tr.vSyncACntl);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VStartup + ob, tr.vStartup);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VUpdate + ob, tr.vUpdate);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0VReady + ob, tr.vReady);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Otg0PstateReg + ob, tr.pstateReg);
+		ok &= rmw(2u, oppReg, 0u, 1u);
+		touchedOpp = true;
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Vtg0Control + otg, (tr.vtgCtrl & 0x7fff7fffu) | (1u << 31));
+		touchedVtg = true;
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(8u));
+		ok &= rmw(2u, kSeg2Otg0Control + ob, 0x301u | (3u << 20), (2u << 8) | 1u);
+		touchedOtg = true;
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::OtgProgram);
+		}
+
+		bool otgMasterOn = false;
+		uint32_t elapsed = 0u;
+		for (;;) {
+			const uint32_t oc = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
+			if (oc != 0xffffffffu && (oc & (1u << 16)) != 0u) {
+				otgMasterOn = true;
+				break;
+			}
+			if (elapsed >= 50000u) break;
+			const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
+			hw.delayUs(hw.cookie, step);
+			elapsed += step;
+		}
+		if (!otgMasterOn) {
+			return failCleanup(SecondaryDpFailStage::OtgMasterEnTimeout);
+		}
+	}
+
+	// 7. Program DP MSA timing, 8 bpc RGB pixel format, and DP_VID_M/N.
+	const uint32_t pixPerCycle = (mode.timing.pixelClockHz > 4ULL * dprefClkHz) ? 3u
+	                           : (mode.timing.pixelClockHz > 2ULL * dprefClkHz) ? 2u
+	                           : (mode.timing.pixelClockHz > dprefClkHz)        ? 1u
+	                                                                            : 0u;
+	const uint32_t symClkKhz = rdna4aux::linkCodeToRateKbps(trainedRate) / 10u;
+	const uint32_t pixClkKhz = mode.pixelClockKhz;
+	if (!symClkKhz || !pixClkKhz) {
+		return failCleanup(SecondaryDpFailStage::DpMsaProgram);
+	}
+	const uint32_t mVid = static_cast<uint32_t>((0x8000ULL * pixClkKhz) / symClkKhz);
+
+	const uint32_t prevPf = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0PixelFormat + db);
+	const uint32_t prevCol = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0MsaColorim + db);
+	if (prevPf == 0xffffffffu || prevCol == 0xffffffffu) {
+		return failCleanup(SecondaryDpFailStage::DpMsaProgram);
+	}
+
+	{
+		bool ok = true;
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam1 + db, tr.msa1);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam2 + db, tr.msa2);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam3 + db, tr.msa3);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam4 + db, tr.msa4);
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0PixelFormat + db, dpPixelFormatValue(prevPf, 8u, false));
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaColorim + db, dpMsaColorimetryValue(prevCol, 8u));
+		ok &= rmw(2u, kSeg2Dp0VidTiming + db, 1u << 8, 0u);
+		ok &= rmw(2u, kSeg2Dp0VidN + db, 0xffffffu, 0x8000u);
+		ok &= rmw(2u, kSeg2Dp0VidM + db, 0xffffffu, mVid & 0xffffffu);
+		ok &= rmw(2u, kSeg2Dp0VidTiming + db, 0x0000c000u, ((pixPerCycle & 3u) << 14) | (1u << 8));
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::DpMsaProgram);
+		}
+	}
+
+	// 8. Reset steer + DIG FIFO (verifying FIFO reset handshake) and unblank DP video stream.
+	{
+		bool ok = true;
+		ok &= rmw(2u, kSeg2Dp0SteerFifo + db, 0x74u, 2u);
+		touchedSteer = true;
+		hw.delayUs(hw.cookie, 10u);
+		ok &= rmw(2u, kSeg2Dp0SteerFifo + db, 2u, 1u);
+		if (!ok) {
+			return failCleanup(SecondaryDpFailStage::SteerFifoReset);
+		}
+	}
+
+	if (!rmw(2u, kSeg2Dp0VidStreamCntl + db, 0x301u, 0x201u)) {
+		return failCleanup(SecondaryDpFailStage::VidStreamUnblankTimeout);
+	}
+	touchedVidStream = true;
+	hw.delayUs(hw.cookie, 100u);
+
+	const uint32_t dfBase = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
+	if (dfBase == 0xffffffffu) {
+		return failCleanup(SecondaryDpFailStage::DigFifoResetTimeout);
+	}
+	const uint32_t df = (dfBase & ~0x3010037fu) | (7u << 2) | ((pixPerCycle & 3u) << 8);
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, df | 2u)) {
+		return failCleanup(SecondaryDpFailStage::DigFifoResetTimeout);
+	}
+	touchedDigFifo = true;
+	bool resetDoneSet = false;
+	for (uint32_t i = 0u; i < 200u; ++i) {
+		const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
+		if (r != 0xffffffffu && (r & (1u << 20)) != 0u) {
+			resetDoneSet = true;
+			break;
+		}
+		hw.delayUs(hw.cookie, 10u);
+	}
+	if (!hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, df & ~2u)) {
+		return failCleanup(SecondaryDpFailStage::DigFifoResetTimeout);
+	}
+	bool resetDoneClr = false;
+	for (uint32_t i = 0u; i < 200u; ++i) {
+		const uint32_t r = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
+		if (r != 0xffffffffu && (r & (1u << 20)) == 0u) {
+			resetDoneClr = true;
+			break;
+		}
+		hw.delayUs(hw.cookie, 10u);
+	}
+	if (!resetDoneSet || !resetDoneClr ||
+	    !hw.wrSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db, (df & ~2u) | 1u)) {
+		return failCleanup(SecondaryDpFailStage::DigFifoResetTimeout);
+	}
+	hw.delayUs(hw.cookie, 100u);
+
+	if (!rmw(2u, kSeg2Dp0VidStreamCntl + db, 0u, 1u)) {
+		return failCleanup(SecondaryDpFailStage::VidStreamUnblankTimeout);
+	}
+	uint32_t unblankElapsed = 0u;
+	for (;;) {
+		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
+		if (v != 0xffffffffu && (v & 0x10001u) == 0x10001u) {
+			captureDiag(SecondaryDpFailStage::None);
+			return true;
+		}
+		if (unblankElapsed >= 50000u) break;
+		const uint32_t step = (unblankElapsed < 1000u) ? 100u : 1000u;
+		hw.delayUs(hw.cookie, step);
+		unblankElapsed += step;
+	}
+	return failCleanup(SecondaryDpFailStage::VidStreamUnblankTimeout);
+}
+
+enum class SecondaryDpLinkCheck : uint8_t {
+	AuxError = 0u,
+	Healthy,
+	LinkLost,
+};
+
+// Probe DPCD 0x0202..0x0204 on an active secondary DP link after IRQ_HPD short pulse.
+// Distinguishes AUX I/O failure (do not tear down) from actual lane/alignment loss.
+inline SecondaryDpLinkCheck probe_secondary_dp_link_status(const rdna4aux::Io &auxIo,
+                                                           uint32_t auxLine,
+                                                           uint32_t hpd,
+                                                           uint8_t activeLanes,
+                                                           uint8_t laneStOut[3] = nullptr) {
+	uint8_t laneSt[3] {};
+	if (activeLanes == 0u || activeLanes > 4u ||
+	    !rdna4aux::dpcdRead(auxIo, auxLine, hpd, 0x0202u, laneSt, 3u)) {
+		return SecondaryDpLinkCheck::AuxError;
+	}
+	if (laneStOut) {
+		laneStOut[0] = laneSt[0];
+		laneStOut[1] = laneSt[1];
+		laneStOut[2] = laneSt[2];
+	}
+	if ((laneSt[2] & 0x01u) == 0u) return SecondaryDpLinkCheck::LinkLost; // INTERLANE_ALIGN_DONE
+	for (uint8_t l = 0u; l < activeLanes; ++l) {
+		const uint8_t nib = static_cast<uint8_t>((laneSt[l >> 1u] >> ((l & 1u) * 4u)) & 0x0Fu);
+		if ((nib & 0x07u) != 0x07u) return SecondaryDpLinkCheck::LinkLost; // CR_DONE | EQ_DONE | SYMBOL_LOCKED
+	}
+	return SecondaryDpLinkCheck::Healthy;
 }
 
 inline bool build_hdmi_auto_dmub_bringup(const SecondaryRoute &sec,
@@ -619,6 +1498,176 @@ inline bool det0_compatible_for_secondary(uint32_t primaryDetRaw,
 	return (compEff + priCur + secondarySegs) <= rdna4det::kHardwareCrbBudgetSegs;
 }
 
+struct PrimaryPipeTopology {
+	uint32_t primaryPipe { 0u };
+	uint32_t partnerPipe { 0xFFFFFFFFu };
+	bool odmActive { false };
+};
+
+// Decode primary HUBP and optional 2:1 ODM combine partner pipe from ODM<primaryOtg>_OPTC_DATA_SOURCE_SELECT.
+inline PrimaryPipeTopology decode_primary_pipe_topology(uint32_t primaryOtg, uint32_t optcSrcSel) {
+	PrimaryPipeTopology topo {};
+	topo.primaryPipe = primaryOtg;
+	if (primaryOtg >= rdna4det::kNumPipes || optcSrcSel == 0u || optcSrcSel == 0xFFFFFFFFu) {
+		return topo;
+	}
+	const uint32_t segCountMinus1 = optcSrcSel & 3u;
+	const uint32_t seg0 = (optcSrcSel >> 16u) & 0x0Fu;
+	if (seg0 < rdna4det::kNumPipes) {
+		topo.primaryPipe = seg0;
+	}
+	if (segCountMinus1 >= 1u) {
+		const uint32_t seg1 = (optcSrcSel >> 20u) & 0x0Fu;
+		if (seg1 < rdna4det::kNumPipes && seg1 != topo.primaryPipe) {
+			topo.odmActive = true;
+			topo.partnerPipe = seg1;
+		}
+	}
+	return topo;
+}
+
+// Budget-checked CRB coexistence validator that accounts for both primary DET and any live
+// 2:1 ODM combine partner DET so secondary bringup never oversubscribes the 21-segment CRB.
+inline bool primary_det_compatible_for_secondary(uint32_t primaryDetRaw,
+                                                 bool partnerActive,
+                                                 uint32_t partnerDetRaw,
+                                                 uint32_t compbufRaw,
+                                                 uint32_t secondarySegs = kMinSecondaryDetSegs,
+                                                 uint32_t primaryMinSegs = kMinPrimaryDetSegs,
+                                                 uint32_t *priCurOut = nullptr,
+                                                 uint32_t *partnerCurOut = nullptr) {
+	if (priCurOut) *priCurOut = 0u;
+	if (partnerCurOut) *partnerCurOut = 0u;
+	if (primaryDetRaw == 0xFFFFFFFFu || compbufRaw == 0xFFFFFFFFu) return false;
+	if ((compbufRaw & rdna4det::kCompbufCfgErrMask) != 0u) return false;
+	const uint32_t compProg = compbufRaw & rdna4det::kDetSizeMask;
+	const uint32_t compCur  = (compbufRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+	const uint32_t compEff  = (compProg > compCur) ? compProg : compCur;
+	const uint32_t priProg  = primaryDetRaw & rdna4det::kDetSizeMask;
+	const uint32_t priCur   = (primaryDetRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+	if (priProg != priCur || priCur < primaryMinSegs || secondarySegs < kMinSecondaryDetSegs) {
+		return false;
+	}
+	uint32_t partnerCur = 0u;
+	if (partnerActive) {
+		if (partnerDetRaw == 0xFFFFFFFFu) return false;
+		const uint32_t partnerProg = partnerDetRaw & rdna4det::kDetSizeMask;
+		partnerCur = (partnerDetRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+		if (partnerProg != partnerCur || partnerCur < primaryMinSegs) return false;
+	}
+	if ((compEff + priCur + partnerCur + secondarySegs) > rdna4det::kHardwareCrbBudgetSegs) {
+		return false;
+	}
+	if (priCurOut) *priCurOut = priCur;
+	if (partnerCurOut) *partnerCurOut = partnerCur;
+	return true;
+}
+
+struct PrimaryDetShrinkPlan {
+	bool feasible { false };
+	bool needsShrink { false };
+	uint32_t compbufSegs { 0u };
+	uint32_t targetPrimarySegs { 0u };
+	uint32_t targetPartnerSegs { 0u };
+	rdna4det::CrbPlan crbPlan {};
+};
+
+// Compute whether an active primary pipe (single-pipe or 2:1 ODM combine) must shrink
+// its single-monitor expanded DET allocation before secondary bringup so
+// compbuf + primary + partner + secondary fits inside the 21-segment CRB budget.
+inline PrimaryDetShrinkPlan plan_primary_det_shrink_for_secondary(
+    uint32_t primaryPipe,
+    uint32_t primaryDetRaw,
+    bool partnerActive,
+    uint32_t partnerPipe,
+    uint32_t partnerDetRaw,
+    uint32_t compbufRaw,
+    uint32_t secondarySegs = kMinSecondaryDetSegs,
+    uint32_t primaryMinSegs = kMinPrimaryDetSegs) {
+	PrimaryDetShrinkPlan out {};
+	if (primaryPipe >= rdna4det::kNumPipes ||
+	    primaryDetRaw == 0xFFFFFFFFu || compbufRaw == 0xFFFFFFFFu ||
+	    (compbufRaw & rdna4det::kCompbufCfgErrMask) != 0u ||
+	    secondarySegs < kMinSecondaryDetSegs || primaryMinSegs < kMinPrimaryDetSegs) {
+		return out;
+	}
+	if (partnerActive && (partnerPipe >= rdna4det::kNumPipes || partnerPipe == primaryPipe ||
+	                      partnerDetRaw == 0xFFFFFFFFu)) {
+		return out;
+	}
+
+	const uint32_t compProg = compbufRaw & rdna4det::kDetSizeMask;
+	const uint32_t compCur  = (compbufRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+	const uint32_t compEff  = (compProg > compCur) ? compProg : compCur;
+	const uint32_t priProg  = primaryDetRaw & rdna4det::kDetSizeMask;
+	const uint32_t priCur   = (primaryDetRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+	if (priProg != priCur || priCur < primaryMinSegs) return out;
+
+	uint32_t partnerCur = 0u;
+	if (partnerActive) {
+		const uint32_t partnerProg = partnerDetRaw & rdna4det::kDetSizeMask;
+		partnerCur = (partnerDetRaw & rdna4det::kDetCurMask) >> rdna4det::kDetCurShift;
+		if (partnerProg != partnerCur || partnerCur < primaryMinSegs) return out;
+	}
+
+	if (compEff + secondarySegs >= rdna4det::kHardwareCrbBudgetSegs) return out;
+	const uint32_t maxPrimaryTotal = rdna4det::kHardwareCrbBudgetSegs - compEff - secondarySegs;
+
+	out.compbufSegs = compEff;
+	if ((priCur + partnerCur) <= maxPrimaryTotal) {
+		out.feasible = true;
+		out.needsShrink = false;
+		out.targetPrimarySegs = priCur;
+		out.targetPartnerSegs = partnerCur;
+		return out;
+	}
+
+	if (!partnerActive) {
+		if (maxPrimaryTotal < primaryMinSegs) return out;
+		out.targetPrimarySegs = maxPrimaryTotal;
+		out.crbPlan = rdna4det::plan_single_pipe_crb(primaryPipe, compEff, maxPrimaryTotal);
+	} else {
+		const uint32_t half = maxPrimaryTotal / 2u;
+		if (half < primaryMinSegs) return out;
+		out.targetPrimarySegs = half;
+		out.targetPartnerSegs = half;
+		out.crbPlan = rdna4det::plan_odm_split_crb(primaryPipe, partnerPipe, compEff, half, half);
+	}
+	if (out.crbPlan.status != rdna4det::kOk) return out;
+	out.feasible = true;
+	out.needsShrink = true;
+	return out;
+}
+
+// Cleanly disable a secondary OTG after plane teardown (never touching primaryOtg)
+// so single-monitor DET0 expansion sees only the primary OTG active.
+inline bool disable_secondary_otg(const rdna4det::Hw &hw,
+                                  uint32_t secOtg,
+                                  uint32_t primaryOtg,
+                                  uint32_t pollUs = rdna4det::kDetPollBudgetUs) {
+	if (!hw.rdSeg2 || !hw.wrSeg2 || secOtg >= rdna4det::kNumPipes || secOtg == primaryOtg) {
+		return false;
+	}
+	const uint32_t reg = rdna4det::kSeg2Otg0Control + secOtg * rdna4det::kSeg2OtgStride;
+	const uint32_t cur = hw.rdSeg2(hw.cookie, reg);
+	if (cur == 0xFFFFFFFFu) return false;
+	if ((cur & rdna4det::kOtgActiveMask) == 0u) return true;
+
+	const uint32_t next = (cur & ~0x301u) | (2u << 8);
+	if (!hw.wrSeg2(hw.cookie, reg, next)) return false;
+
+	uint32_t elapsed = 0u;
+	for (;;) {
+		const uint32_t v = hw.rdSeg2(hw.cookie, reg);
+		if (v == 0xFFFFFFFFu) return false;
+		if ((v & rdna4det::kOtgActiveMask) == 0u) return true;
+		if (elapsed >= pollUs) return false;
+		const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
+		if (hw.delayUs) hw.delayUs(hw.cookie, step);
+		elapsed += step;
+	}
+}
+
 // ---- Live primary display timing normalization for multi-head planning ----
 struct PrimaryLiveTiming {
 	bool     isDp          { true };
@@ -663,6 +1712,7 @@ enum class HpdAction : uint8_t {
 	None = 0u,
 	ScheduleReprobe,
 	Teardown,
+	CheckLink,
 };
 
 struct DualDisplayStateMachine {
@@ -678,6 +1728,8 @@ struct DualDisplayStateMachine {
 	uint32_t probeGen { 0u };
 	uint32_t consecutiveFailures { 0u };
 	uint32_t maxConsecutiveFailures { kDefaultMaxFailures };
+	uint8_t probingHpd { 0xFFu };
+	uint8_t reprobeHpd { 0xFFu };
 	SecondaryRoute activeRoute {};
 	HdmiNegotiatedMode activeMode {};
 
@@ -686,6 +1738,12 @@ struct DualDisplayStateMachine {
 		enabled = dualDisplayEnabled;
 		state = dualDisplayEnabled ? DualDisplayState::Unplugged : DualDisplayState::Off;
 		reason = dualDisplayEnabled ? Reason::Unplugged : Reason::Disabled;
+	}
+
+	void set_probing_hpd(uint8_t hpd) {
+		if (state == DualDisplayState::Probing) {
+			probingHpd = hpd;
+		}
 	}
 
 	bool begin_boot_probe(bool primaryReady, bool hpdHigh) {
@@ -711,9 +1769,20 @@ struct DualDisplayStateMachine {
 		}
 		++probeGen;
 		reprobePending = false;
+		reprobeHpd = 0xFFu;
+		probingHpd = 0xFFu;
 		state = DualDisplayState::Probing;
 		reason = Reason::Ok;
 		return true;
+	}
+
+	// True only if the probe started at `expectedProbeGen` is still live (no mid-probe
+	// unplug, S3 suspend, or newer probe superseded it).
+	bool can_commit_probe(uint32_t expectedProbeGen) const {
+		return enabled && !s3Suspended &&
+		       state == DualDisplayState::Probing &&
+		       lastHpdHigh &&
+		       probeGen == expectedProbeGen;
 	}
 
 	void complete_probe(const SecondaryRoute &route,
@@ -721,6 +1790,7 @@ struct DualDisplayStateMachine {
 	                    bool hwBringupOk,
 	                    bool nubOk,
 	                    Reason failReason = Reason::Ok) {
+		probingHpd = 0xFFu;
 		if (!enabled) {
 			state = DualDisplayState::Off;
 			reason = Reason::Disabled;
@@ -770,17 +1840,26 @@ struct DualDisplayStateMachine {
 		return false;
 	}
 
-	HpdAction on_hpd_event(bool senseHigh, uint64_t nowMs) {
+	HpdAction on_hpd_event(bool senseHigh, uint64_t nowMs, bool isShortPulse = false) {
 		lastHpdHigh = senseHigh;
 		if (!enabled || s3Suspended) return HpdAction::None;
 
 		if (!senseHigh) {
 			reprobePending = false;
+			reprobeHpd = 0xFFu;
+			probingHpd = 0xFFu;
 			const bool wasLive = (state == DualDisplayState::Active || state == DualDisplayState::DpmsOff);
 			state = DualDisplayState::Unplugged;
 			reason = Reason::Unplugged;
 			consecutiveFailures = 0u;
 			return wasLive ? HpdAction::Teardown : HpdAction::None;
+		}
+
+		// Short pulse (DP IRQ_HPD) with HPD still high never triggers a fresh hotplug
+		// probe from Unplugged/Faulted/Probing/DpmsOff (avoiding spurious retry loops
+		// after PHY disable). While Active, request a lightweight link-status check.
+		if (isShortPulse) {
+			return (state == DualDisplayState::Active) ? HpdAction::CheckLink : HpdAction::None;
 		}
 
 		if (state == DualDisplayState::Active || state == DualDisplayState::Probing) {
@@ -794,16 +1873,59 @@ struct DualDisplayStateMachine {
 		return HpdAction::ScheduleReprobe;
 	}
 
+	// Pin-aware HPD event filter for 3- and 4-port GPUs: ignores disconnect/short-pulse
+	// events on unrelated non-primary ports so an unused port bounce never tears down
+	// live Display 1 or cancels an in-flight probe on another pin.
+	HpdAction on_hpd_event_for_pin(uint32_t hpd,
+	                               bool senseHigh,
+	                               uint64_t nowMs,
+	                               bool isShortPulse = false,
+	                               bool otherNonPrimaryHigh = false) {
+		if (!enabled || s3Suspended) return HpdAction::None;
+
+		if ((state == DualDisplayState::Active || state == DualDisplayState::DpmsOff) &&
+		    route_valid(activeRoute)) {
+			if (hpd != activeRoute.hpd) {
+				return HpdAction::None;
+			}
+		} else if (state == DualDisplayState::Probing) {
+			if (!senseHigh) {
+				if (probingHpd < 4u && hpd != probingHpd) {
+					return HpdAction::None;
+				}
+				if (probingHpd >= 4u && otherNonPrimaryHigh) {
+					return HpdAction::None;
+				}
+			}
+		} else if (reprobePending && !senseHigh) {
+			if (reprobeHpd < 4u && hpd != reprobeHpd) {
+				return HpdAction::None;
+			}
+		}
+
+		const HpdAction act = on_hpd_event(senseHigh, nowMs, isShortPulse);
+		if (act == HpdAction::ScheduleReprobe) {
+			reprobeHpd = (hpd < 4u) ? static_cast<uint8_t>(hpd) : 0xFFu;
+		} else if (!reprobePending) {
+			reprobeHpd = 0xFFu;
+		}
+		return act;
+	}
+
 	bool poll_reprobe_due(uint64_t nowMs) {
 		if (!enabled || s3Suspended || !reprobePending) return false;
 		if (nowMs < reprobeEarliestMs) return false;
 		reprobePending = false;
 		if (!lastHpdHigh) {
+			reprobeHpd = 0xFFu;
+			probingHpd = 0xFFu;
 			state = DualDisplayState::Unplugged;
 			reason = Reason::Unplugged;
 			return false;
 		}
 		++probeGen;
+		probingHpd = reprobeHpd;
+		reprobeHpd = 0xFFu;
 		state = DualDisplayState::Probing;
 		reason = Reason::Ok;
 		return true;
@@ -814,6 +1936,8 @@ struct DualDisplayStateMachine {
 	bool on_s3_suspend() {
 		if (!enabled) return false;
 		reprobePending = false;
+		reprobeHpd = 0xFFu;
+		probingHpd = 0xFFu;
 		s3Suspended = true;
 		wasActiveBeforeS3 = (state == DualDisplayState::Active);
 		if (wasActiveBeforeS3) {

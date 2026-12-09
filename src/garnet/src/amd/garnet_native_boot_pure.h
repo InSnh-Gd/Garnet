@@ -138,6 +138,18 @@ constexpr uint32_t fault_status_vmid(uint32_t statusLo) {
     return (statusLo >> 20) & 0xFu;
 }
 
+// GCVM_L2_PROTECTION_FAULT_CNTL CRASH_ON_* bits (30:31) and
+// CP_DEBUG.CPG_UTCL1_ERROR_HALT_DISABLE (bit 15): never run an intentional
+// VM fault self-test when the CP will halt on a page fault.
+constexpr uint32_t kFaultCntlCrashMask     = 0xC0000000u;
+constexpr uint32_t kCpDebugHaltDisableMask = 0x00008000u;
+
+constexpr bool fault_leg_allowed(uint32_t l2FaultCntl, uint32_t cpDebug) {
+    return l2FaultCntl != 0xFFFFFFFFu && cpDebug != 0xFFFFFFFFu &&
+           (l2FaultCntl & kFaultCntlCrashMask) == 0u &&
+           (cpDebug & kCpDebugHaltDisableMask) != 0u;
+}
+
 // Native-boot gate decision (default ON unless garnet-native=0 disables).
 constexpr uint32_t gate_decide(bool argPresent, uint32_t argVal, bool stageReady) {
     if (argPresent && argVal == 0u) return kGateOff;

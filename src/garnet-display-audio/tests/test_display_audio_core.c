@@ -2,9 +2,11 @@
 // Copyright (c) 2026 Garnet contributors
 
 #include "../garnet_display_audio_core.h"
+#include "../garnet_display_audio_eld_pure.h"
 
 #include <assert.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -374,6 +376,8 @@ static void test_hpd_fail_closed_and_opt_out_policy(void) {
 	/* Boot-arg and env opt-out token parsers. */
 	assert(garnet_audio_parse_boot_args_disabled("debug=0x100 garnet-ddc=0 keepsyms=1"));
 	assert(garnet_audio_parse_boot_args_disabled("garnet-i2c=0"));
+	assert(!garnet_audio_parse_boot_args_disabled("garnet-ddc=0 garnet-ddc=1"));
+	assert(garnet_audio_parse_boot_args_disabled("garnet-ddc=1 garnet-ddc=0"));
 	assert(!garnet_audio_parse_boot_args_disabled("garnet-ddc=1 garnet-ddc=01 xgarnet-ddc=0"));
 	assert(!garnet_audio_parse_boot_args_disabled(NULL));
 
@@ -439,10 +443,21 @@ static void test_hpd_fail_closed_and_opt_out_policy(void) {
 	assert(!core.devices[0].active);
 	assert(core.devices[1].active && core.devices[1].target_vcp == 200u);
 
-	/* Policy opt-out (garnet-ddc=0) immediately hides all proxy devices fail-closed. */
+	/* garnet-ddc=0 / garnet-i2c=0 disables DDC I/O without hiding CoreAudio PCM devices. */
+	struct garnet_audio_policy ddc_off;
+	garnet_audio_policy_default(&ddc_off);
+	ddc_off.ddc_disabled = true;
+	assert(!garnet_audio_core_set_policy(&core, &ddc_off));
+	assert(core.active_count == 1u);
+	assert(garnet_audio_set_volume_scalar(&core, 1u, 0.25f, 1000u, NULL));
+	struct garnet_audio_hw_cmd suppressed_cmd;
+	assert(!garnet_audio_poll_flush(&core, 1u, 5000u, &suppressed_cmd));
+	assert(!core.devices[1].dirty);
+
+	/* Explicit plugin opt-out (GARNET_DISPLAY_AUDIO=0 / pref Disabled) still hides devices fail-closed. */
 	struct garnet_audio_policy opt_out;
 	garnet_audio_policy_default(&opt_out);
-	opt_out.ddc_disabled = true;
+	opt_out.opt_out = true;
 	assert(garnet_audio_core_set_policy(&core, &opt_out));
 	assert(core.active_count == 0u);
 	r = garnet_audio_reconcile_displays(&core, snap, 4u);
@@ -451,64 +466,15 @@ static void test_hpd_fail_closed_and_opt_out_policy(void) {
 	g_tests_passed++;
 }
 
-static void test_rt_ring_and_zero_alloc_invariants(void) {
-	float bad_buf[64];
-	struct garnet_audio_rt_ring ring;
-	/* Non-power-of-two capacity and out-of-range channels must fail closed. */
-	assert(!garnet_audio_rt_ring_init(&ring, bad_buf, 30u, 2u));
-	assert(!garnet_audio_rt_ring_init(&ring, bad_buf, 16u, 1u));
-	assert(!garnet_audio_rt_ring_init(&ring, bad_buf, 16u, 9u));
-	assert(!garnet_audio_rt_ring_init(&ring, NULL, 16u, 2u));
-
-	/* Valid 64-frame stereo ring buffer with pre-allocated stack storage. */
-	float storage[64u * 2u];
-	assert(garnet_audio_rt_ring_init(&ring, storage, 64u, 2u));
-
+static void test_zero_alloc_invariants(void) {
 	struct garnet_audio_core core;
 	garnet_audio_core_init(&core, NULL);
 	struct garnet_audio_display_desc desc = make_desc(0x7007u, "RT Monitor", true, true, 100u, 45u);
 	garnet_audio_reconcile_displays(&core, &desc, 1u);
 
-	float src[48u * 2u];
-	float dst[64u * 2u];
-	for (uint32_t i = 0u; i < 48u * 2u; ++i) {
-		src[i] = (float)(i + 1u) * 0.0025f;
-	}
-
-	/* Enforce zero heap allocations across RT audio I/O and HAL control callbacks. */
+	/* Enforce zero heap allocations across HAL control callbacks. */
 	alloc_trap_begin();
 
-	/* Write 48 frames, read 32, write 48 again to force ring wraparound. */
-	assert(garnet_audio_rt_ring_write(&ring, src, 48u) == 48u);
-	assert(garnet_audio_rt_ring_available_read(&ring) == 48u);
-	assert(garnet_audio_rt_ring_read(&ring, dst, 32u) == 32u);
-	assert(memcmp(dst, src, 32u * 2u * sizeof(float)) == 0);
-
-	/* Second 48-frame write wraps across the 64-frame boundary with bit-exact preservation. */
-	assert(garnet_audio_rt_ring_write(&ring, src, 48u) == 48u);
-	assert(garnet_audio_rt_ring_available_read(&ring) == 64u);
-
-	/* Overrun when ring is full accounts dropped frames without corrupting unread PCM. */
-	assert(garnet_audio_rt_ring_write(&ring, src, 10u) == 0u);
-	assert(atomic_load_explicit(&ring.overruns, memory_order_relaxed) == 10u);
-
-	/* Drain remaining 16 frames from first write + 48 frames from second write. */
-	assert(garnet_audio_rt_ring_read(&ring, dst, 16u) == 16u);
-	assert(memcmp(dst, src + 32u * 2u, 16u * 2u * sizeof(float)) == 0);
-	assert(garnet_audio_rt_ring_read(&ring, dst, 48u) == 48u);
-	assert(memcmp(dst, src, 48u * 2u * sizeof(float)) == 0);
-
-	/* Underrun fills missing frames cleanly with silence (0.0f). */
-	for (uint32_t i = 0u; i < 8u * 2u; ++i) {
-		dst[i] = 1.0f;
-	}
-	assert(garnet_audio_rt_ring_read(&ring, dst, 8u) == 0u);
-	assert(atomic_load_explicit(&ring.underruns, memory_order_relaxed) == 8u);
-	for (uint32_t i = 0u; i < 8u * 2u; ++i) {
-		assert(dst[i] == 0.0f);
-	}
-
-	/* HAL property set/get/poll/complete must also perform zero heap allocations. */
 	struct garnet_audio_hw_cmd cmd;
 	assert(garnet_audio_set_volume_scalar(&core, 0u, 0.72f, 500u, NULL));
 	assert(garnet_audio_set_mute(&core, 0u, true, 505u, NULL));
@@ -596,6 +562,180 @@ static void test_format_change_utf8_truncation_and_gpu_filter(void) {
 	g_tests_passed++;
 }
 
+static size_t build_test_eld_v2(uint8_t *buf, size_t buf_size, const char *monitor_name,
+                                size_t raw_mnl, uint8_t sad_count) {
+	const size_t raw_len = 20u + raw_mnl + (size_t)sad_count * 3u;
+	const size_t aligned_len = (raw_len + 3u) & ~(size_t)3u;
+	assert(aligned_len <= buf_size);
+	memset(buf, 0, aligned_len);
+	buf[0] = (uint8_t)(2u << 3); /* ELD v2 */
+	buf[2] = (uint8_t)((aligned_len - 4u) / 4u);
+	buf[4] = (uint8_t)((3u << 5) | (raw_mnl & 0x1Fu));
+	buf[5] = (uint8_t)(((sad_count & 0x0Fu) << 4) | (1u << 2));
+	buf[7] = 0x01u;
+	if (monitor_name != NULL && raw_mnl > 0u) {
+		memcpy(buf + 20u, monitor_name, raw_mnl);
+	}
+	return aligned_len;
+}
+
+static void test_eld_monitor_name_fallback(void) {
+	uint8_t eld[64];
+	char parsed[GARNET_AUDIO_NAME_MAX];
+
+	/* 1. Valid HDA ELD v2 packet with monitor name + SADs. */
+	const size_t len1 = build_test_eld_v2(eld, sizeof(eld), "LG ULTRAGEAR", 12u, 2u);
+	alloc_trap_begin();
+	assert(garnet_audio_parse_eld_monitor_name(eld, len1, parsed, sizeof(parsed)));
+	assert(strcmp(parsed, "LG ULTRAGEAR") == 0);
+
+	/* 2. Trailing spaces and EDID LF terminator are trimmed cleanly. */
+	const size_t len2 = build_test_eld_v2(eld, sizeof(eld), "  DELL U2723QE\n ", 16u, 1u);
+	assert(garnet_audio_parse_eld_monitor_name(eld, len2, parsed, sizeof(parsed)));
+	assert(strcmp(parsed, "DELL U2723QE") == 0);
+
+	/* 3. Fallback triggers for empty, whitespace, and "Unknown Display", not real names. */
+	assert(garnet_audio_name_needs_eld_fallback(NULL));
+	assert(garnet_audio_name_needs_eld_fallback(""));
+	assert(garnet_audio_name_needs_eld_fallback("   \t\n"));
+	assert(garnet_audio_name_needs_eld_fallback("Unknown Display"));
+	assert(garnet_audio_name_needs_eld_fallback(" Unknown Display "));
+	assert(!garnet_audio_name_needs_eld_fallback("LG ULTRAGEAR"));
+	assert(!garnet_audio_name_needs_eld_fallback("Unknown Display Pro"));
+
+	char desc_name[GARNET_AUDIO_NAME_MAX];
+	snprintf(desc_name, sizeof(desc_name), "%s", "Unknown Display");
+	assert(garnet_audio_apply_eld_name_fallback(desc_name, sizeof(desc_name), eld, len2));
+	assert(strcmp(desc_name, "DELL U2723QE") == 0);
+
+	/* Existing non-fallback display name is preserved untouched. */
+	snprintf(desc_name, sizeof(desc_name), "%s", "Studio Display");
+	assert(!garnet_audio_apply_eld_name_fallback(desc_name, sizeof(desc_name), eld, len2));
+	assert(strcmp(desc_name, "Studio Display") == 0);
+
+	/* Empty display name adopts ELD fallback. */
+	desc_name[0] = '\0';
+	assert(garnet_audio_apply_eld_name_fallback(desc_name, sizeof(desc_name), eld, len2));
+	assert(strcmp(desc_name, "DELL U2723QE") == 0);
+
+	/* 4. Reject malformed/invalid ELD packets cleanly (fail closed). */
+	uint8_t bad[64];
+	const size_t bad_len = build_test_eld_v2(bad, sizeof(bad), "BENQ EX2710", 11u, 1u);
+
+	/* Wrong ELD version (v1 instead of v2). */
+	bad[0] = (uint8_t)(1u << 3);
+	assert(!garnet_audio_parse_eld_monitor_name(bad, bad_len, parsed, sizeof(parsed)));
+	bad[0] = (uint8_t)(2u << 3);
+
+	/* Truncated packet shorter than 20 + MNL. */
+	assert(!garnet_audio_parse_eld_monitor_name(bad, 19u, parsed, sizeof(parsed)));
+	assert(!garnet_audio_parse_eld_monitor_name(bad, 20u + 10u, parsed, sizeof(parsed)));
+
+	/* Baseline_ELD_Len smaller than 20 + MNL. */
+	bad[2] = 5u; /* 4 + 20 = 24 < 31 */
+	assert(!garnet_audio_parse_eld_monitor_name(bad, bad_len, parsed, sizeof(parsed)));
+	bad[2] = (uint8_t)((bad_len - 4u) / 4u);
+
+	/* MNL == 0 or MNL > 16. */
+	bad[4] = (uint8_t)(3u << 5);
+	assert(!garnet_audio_parse_eld_monitor_name(bad, bad_len, parsed, sizeof(parsed)));
+	bad[4] = (uint8_t)((3u << 5) | 17u);
+	assert(!garnet_audio_parse_eld_monitor_name(bad, sizeof(bad), parsed, sizeof(parsed)));
+	bad[4] = (uint8_t)((3u << 5) | 11u);
+
+	/* Non-printable byte in monitor name. */
+	bad[23] = 0x7Fu;
+	assert(!garnet_audio_parse_eld_monitor_name(bad, bad_len, parsed, sizeof(parsed)));
+	bad[23] = (uint8_t)'Q';
+
+	/* Whitespace-only monitor name. */
+	const size_t space_len = build_test_eld_v2(bad, sizeof(bad), "      ", 6u, 0u);
+	assert(!garnet_audio_parse_eld_monitor_name(bad, space_len, parsed, sizeof(parsed)));
+
+	/* Small output buffer truncates cleanly with NUL terminator. */
+	char tiny[5];
+	assert(garnet_audio_parse_eld_monitor_name(eld, len2, tiny, sizeof(tiny)));
+	assert(strcmp(tiny, "DELL") == 0);
+	assert(!garnet_audio_parse_eld_monitor_name(eld, len2, tiny, 1u));
+	assert(!garnet_audio_parse_eld_monitor_name(NULL, len2, parsed, sizeof(parsed)));
+
+	assert(alloc_trap_end() == 0u);
+
+	g_tests_passed++;
+}
+
+static void test_ddcci_vcp_framing_and_reply_decode(void) {
+	alloc_trap_begin();
+
+	uint8_t get62[5];
+	garnet_audio_ddcci_encode_get_vcp(GARNET_AUDIO_VCP_SPEAKER_VOLUME, get62);
+	assert(get62[0] == 0x51u && get62[1] == 0x82u && get62[2] == 0x01u && get62[3] == 0x62u);
+	assert(get62[4] == (uint8_t)(0x6Eu ^ 0x51u ^ 0x82u ^ 0x01u ^ 0x62u));
+
+	uint8_t set62[7];
+	garnet_audio_ddcci_encode_set_vcp(GARNET_AUDIO_VCP_SPEAKER_VOLUME, 75u, set62);
+	assert(set62[0] == 0x51u && set62[1] == 0x84u && set62[2] == 0x03u && set62[3] == 0x62u);
+	assert(set62[4] == 0x00u && set62[5] == 75u);
+	assert(set62[6] == (uint8_t)(0x6Eu ^ 0x51u ^ 0x84u ^ 0x03u ^ 0x62u ^ 0x00u ^ 75u));
+
+	/* Valid VCP 0x62 reply: max=100, cur=75. */
+	uint8_t rep[11] = { 0x6Eu, 0x88u, 0x02u, 0x00u, 0x62u, 0x00u, 0x00u, 0x64u, 0x00u, 0x4Bu, 0x00u };
+	uint8_t chk = 0x50u;
+	for (size_t i = 0u; i < 10u; ++i) {
+		chk ^= rep[i];
+	}
+	rep[10] = chk;
+	uint16_t cur = 0u, maxv = 0u;
+	assert(garnet_audio_ddcci_decode_vcp_reply(rep, sizeof(rep), 0x62u, &cur, &maxv));
+	assert(cur == 75u && maxv == 100u);
+
+	/* Valid VCP 0x8D unmuted reply: max=2, cur=2. */
+	uint8_t rep8d[11] = { 0x6Eu, 0x88u, 0x02u, 0x00u, 0x8Du, 0x01u, 0x00u, 0x02u, 0x00u, 0x02u, 0x00u };
+	chk = 0x50u;
+	for (size_t i = 0u; i < 10u; ++i) {
+		chk ^= rep8d[i];
+	}
+	rep8d[10] = chk;
+	assert(garnet_audio_ddcci_decode_vcp_reply(rep8d, sizeof(rep8d), 0x8Du, &cur, NULL));
+	assert(cur == GARNET_AUDIO_VCP_MUTE_OFF);
+
+	/* Unsupported VCP reply (resultCode=1) must fail closed so mute falls back to 0x62=0. */
+	rep8d[3] = 0x01u;
+	chk = 0x50u;
+	for (size_t i = 0u; i < 10u; ++i) {
+		chk ^= rep8d[i];
+	}
+	rep8d[10] = chk;
+	assert(!garnet_audio_ddcci_decode_vcp_reply(rep8d, sizeof(rep8d), 0x8Du, &cur, NULL));
+
+	/* Bad checksum, mismatched VCP, truncated reply, zero max, and cur > max fail closed. */
+	rep[10] ^= 0x01u;
+	assert(!garnet_audio_ddcci_decode_vcp_reply(rep, sizeof(rep), 0x62u, &cur, &maxv));
+	rep[10] ^= 0x01u;
+	assert(!garnet_audio_ddcci_decode_vcp_reply(rep, sizeof(rep), 0x10u, &cur, &maxv));
+	assert(!garnet_audio_ddcci_decode_vcp_reply(rep, 10u, 0x62u, &cur, &maxv));
+
+	rep[7] = 0x00u; /* max=0 */
+	chk = 0x50u;
+	for (size_t i = 0u; i < 10u; ++i) {
+		chk ^= rep[i];
+	}
+	rep[10] = chk;
+	assert(!garnet_audio_ddcci_decode_vcp_reply(rep, sizeof(rep), 0x62u, &cur, &maxv));
+
+	rep[7] = 0x32u; /* max=50 < cur=75 */
+	chk = 0x50u;
+	for (size_t i = 0u; i < 10u; ++i) {
+		chk ^= rep[i];
+	}
+	rep[10] = chk;
+	assert(!garnet_audio_ddcci_decode_vcp_reply(rep, sizeof(rep), 0x62u, &cur, &maxv));
+	assert(!garnet_audio_ddcci_decode_vcp_reply(NULL, sizeof(rep), 0x62u, &cur, &maxv));
+
+	assert(alloc_trap_end() == 0u);
+	g_tests_passed++;
+}
+
 int main(void) {
 	test_scalar_db_vcp_roundtrip();
 	test_vcp_8d_mute_and_volume_up_unmute();
@@ -604,8 +744,10 @@ int main(void) {
 	test_rapid_coalescing_and_settle_pacing();
 	test_nak_circuit_breaker_and_recovery();
 	test_hpd_fail_closed_and_opt_out_policy();
-	test_rt_ring_and_zero_alloc_invariants();
+	test_zero_alloc_invariants();
 	test_format_change_utf8_truncation_and_gpu_filter();
+	test_eld_monitor_name_fallback();
+	test_ddcci_vcp_framing_and_reply_decode();
 
 	printf("garnet-display-audio: %d/%d test suites passed\n", g_tests_passed, g_tests_passed);
 	return 0;

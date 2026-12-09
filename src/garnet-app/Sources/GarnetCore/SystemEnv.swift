@@ -126,12 +126,62 @@ public struct PCIGPUInfo: Codable, Equatable, Sendable {
         isNavi48RX9070 || (isNavi48R9700 && !isNavi48Kicker)
     }
 
+    public var isVerifiedNavi48: Bool {
+        // RX 9070 XT (1002:7550 rev 0xC0) and RX 9070 GRE (1002:7550 rev 0xC2) are formally supported; missing revision-id fails closed to experimental.
+        guard isNavi48RX9070, let rev = revisionID else { return false }
+        let revByte = rev & 0xFF
+        return revByte == 0xC0 || revByte == 0xC2
+    }
+
+    public var verifiedNavi48DisplayName: String? {
+        guard isNavi48RX9070, let rev = revisionID else { return nil }
+        switch rev & 0xFF {
+        case 0xC0: return "RX 9070 XT (1002:7550 rev 0xC0)"
+        case 0xC2: return "RX 9070 GRE (1002:7550 rev 0xC2)"
+        default: return nil
+        }
+    }
+
+    public var isExperimentalNavi48: Bool {
+        isSupportedNavi48 && !isVerifiedNavi48
+    }
+
     public var isNavi48: Bool {
         isNavi48RX9070 || isNavi48R9700
     }
 
     public var isRDNA4: Bool {
         isNavi44 || isNavi48
+    }
+
+    public static func fallbackDisplayName(vendorID: UInt32, deviceID: UInt32, revisionID: UInt32?) -> String? {
+        guard vendorID == 0x1002 else { return nil }
+        let rev = revisionID.map { $0 & 0xFF }
+        switch deviceID {
+        case 0x7590:
+            switch rev {
+            case 0xC0: return "AMD Radeon RX 9060 XT"
+            case 0xC1: return "AMD Radeon RX 9060 XT LP"
+            case 0xC7: return "AMD Radeon RX 9060"
+            default:   return "AMD Radeon RX 9060 XT"
+            }
+        case 0x7550:
+            switch rev {
+            case 0xC0: return "AMD Radeon RX 9070 XT"
+            case 0xC2: return "AMD Radeon RX 9070 GRE"
+            case 0xC3: return "AMD Radeon RX 9070"
+            default:   return "AMD Radeon RX 9070/XT"
+            }
+        case 0x7551:
+            switch rev {
+            case 0xC0: return "AMD Radeon AI PRO R9700"
+            case 0xC1: return "AMD Radeon AI PRO R9700S"
+            case 0xC8: return "AMD Radeon AI PRO R9600D"
+            default:   return "AMD Radeon AI PRO R9700"
+            }
+        default:
+            return nil
+        }
     }
 }
 
@@ -163,6 +213,10 @@ public struct SIPStatusInfo: Codable, Equatable, Sendable {
         self.authenticatedRootSealed = authenticatedRootSealed
         self.bootArgs = bootArgs
         self.detail = detail
+    }
+
+    public var filesystemProtectionsDisabled: Bool {
+        fsProtectionsDisabled
     }
 }
 
@@ -579,8 +633,12 @@ public struct HostEnvironment: Sendable {
         )
     }
 
+    public static func isSupportedMacOSVersion(_ version: String) -> Bool {
+        version == "15" || version.hasPrefix("15.") || version == "26" || version.hasPrefix("26.")
+    }
+
     public static func isMacOS26Version(_ version: String) -> Bool {
-        version == "26" || version.hasPrefix("26.")
+        isSupportedMacOSVersion(version)
     }
 
     public func readSIPStatus() -> SIPStatusInfo {
@@ -609,11 +667,17 @@ public struct HostEnvironment: Sendable {
             }
         }
 
-        let kextOffByUtil = csrutilOut.contains("Kext Signing: disabled")
-        let fsOffByUtil = csrutilOut.contains("Filesystem Protections: disabled")
-        let csrBitsOk = (csrVal ?? 0) & 0x003 == 0x003
-        let kextOff = kextOffByUtil || csrBitsOk
-        let fsOff = fsOffByUtil || csrBitsOk
+        let trimmedCsrutil = csrutilOut.trimmingCharacters(in: .whitespacesAndNewlines)
+        if csrVal == nil && trimmedCsrutil == "System Integrity Protection status: enabled." {
+            csrVal = 0
+        }
+        let sipFullyDisabledByUtil = trimmedCsrutil == "System Integrity Protection status: disabled."
+        let kextOffByUtil = sipFullyDisabledByUtil || csrutilOut.contains("Kext Signing: disabled")
+        let fsOffByUtil = sipFullyDisabledByUtil || csrutilOut.contains("Filesystem Protections: disabled")
+        let csrKextBit = ((csrVal ?? 0) & 0x001) != 0
+        let csrFsBit = ((csrVal ?? 0) & 0x002) != 0
+        let kextOff = kextOffByUtil || csrKextBit
+        let fsOff = fsOffByUtil || csrFsBit
         let ready = kextOff && fsOff
         let authRootOut = runner.run("/usr/bin/csrutil", ["authenticated-root", "status"]).stdout
         let parsedAR = SecurityPostureInfo.parseAuthenticatedRootOutput(authRootOut)
@@ -627,9 +691,11 @@ public struct HostEnvironment: Sendable {
             authRootSealed = csrVal.map { ($0 & 0x0800) == 0 }
         }
         let detail: String
+        let ssvNote = authRootSealed.map { $0 ? ", SSV sealed" : ", SSV unauthenticated" } ?? ""
         if ready {
-            let ssvNote = authRootSealed.map { $0 ? ", SSV sealed" : ", SSV unauthenticated" } ?? ""
             detail = "Kext Signing & Filesystem Protections disabled (csr-active-config \(csrHex ?? "custom")\(ssvNote))"
+        } else if fsOff {
+            detail = "Filesystem Protections disabled, Kext Signing enabled (csr-active-config \(csrHex ?? "custom")\(ssvNote); AuxKC requires 0x0003)"
         } else {
             detail = "SIP blocks /Library/Extensions & AuxKC rebuild (need OpenCore csr-active-config = 03000000)"
         }
@@ -761,12 +827,15 @@ public struct HostEnvironment: Sendable {
             if let v = curVendor, let d = curDevice, let c = curClass {
                 // PCI display controller base class is 0x03 (little-endian raw dword: byte 2 == 0x03 -> 0x030000..0x03ffff)
                 if (c >> 16) == 0x03 {
+                    let resolvedModel = curModel.isEmpty
+                        ? (PCIGPUInfo.fallbackDisplayName(vendorID: v, deviceID: d, revisionID: curRevision) ?? "Unknown GPU")
+                        : curModel
                     gpus.append(PCIGPUInfo(
                         vendorID: v,
                         deviceID: d,
                         revisionID: curRevision,
                         classCode: c,
-                        model: curModel.isEmpty ? "Unknown GPU" : curModel,
+                        model: resolvedModel,
                         hasAssignedAddresses: curHasAssigned,
                         maxAssignedBarSizeBytes: curMaxBar
                     ))
@@ -791,8 +860,8 @@ public struct HostEnvironment: Sendable {
                 curVendor = val
             } else if trimmed.contains("\"device-id\""), let val = parseLEDWord(from: trimmed) {
                 curDevice = val
-            } else if trimmed.contains("\"revision-id\""), let val = parseLEDWord(from: trimmed) {
-                curRevision = val & 0xFF
+            } else if trimmed.contains("\"revision-id\""), let val = parseLERevisionByte(from: trimmed) {
+                curRevision = val
             } else if trimmed.contains("\"class-code\""), let val = parseLEDWord(from: trimmed) {
                 curClass = val
             } else if trimmed.contains("\"model\""), let eq = trimmed.range(of: "=") {
@@ -846,6 +915,19 @@ public struct HostEnvironment: Sendable {
         }
         guard !bytes.isEmpty, let s = String(bytes: bytes, encoding: .utf8) else { return nil }
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func parseLERevisionByte(from line: String) -> UInt32? {
+        guard let lt = line.firstIndex(of: "<"), let gt = line.firstIndex(of: ">"), lt < gt else {
+            return nil
+        }
+        let hex = String(line[line.index(after: lt)..<gt]).replacingOccurrences(of: " ", with: "")
+        guard (hex.count == 2 || hex.count == 4 || hex.count == 8),
+              UInt32(hex, radix: 16) != nil,
+              let firstByte = UInt32(hex.prefix(2), radix: 16) else {
+            return nil
+        }
+        return firstByte
     }
 
     private func parseLEDWord(from line: String) -> UInt32? {

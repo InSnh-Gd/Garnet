@@ -99,14 +99,14 @@ $(OBJ_DIR)/GarnetAccel.o: src/GarnetAccel.cpp src/garnet_accel_display_impl.inc 
 	@mkdir -p $(OBJ_DIR)
 	$(KEXT_CXX) $(KEXT_CXXFLAGS) -I$(GEN_DIR) -I$(GARNET_LAYOUT_OUT) -c $< -o $@
 
-$(OBJ_DIR)/accel_latebind.o: src/accel_latebind.cpp src/accel_latebind.hpp src/accel_latebind_pure.h src/garnetaccel_pure.h src/GarnetBootArgs.h | check-mksdk
+$(OBJ_DIR)/accel_latebind.o: src/accel_latebind.cpp src/accel_latebind_delegates_accel.inc src/accel_latebind_delegates_fb.inc src/accel_latebind.hpp src/accel_latebind_pure.h src/garnetaccel_pure.h src/GarnetMetalOps.h src/GarnetDisplayOps.h src/GarnetBootArgs.h | check-mksdk
 	@mkdir -p $(OBJ_DIR)
 	$(KEXT_CXX) $(KEXT_CXXFLAGS) -c $< -o $@
 
 $(PLIST): Info.plist
 	@mkdir -p $(dir $@)
 ifeq ($(GARNET_BOOTKC_LATEBIND),1)
-	$(PYTHON) -c 'import plistlib, sys; d = plistlib.load(open(sys.argv[1], "rb")); d["OSBundleRequired"] = "Root"; d["GarnetBootKCLateBind"] = True; libs = d.get("OSBundleLibraries", {}); libs.pop("com.apple.iokit.IOAcceleratorFamily2", None); libs.pop("com.apple.iokit.IOGraphicsFamily", None); libs["com.apple.kpi.bsd"] = "20.0.0"; plistlib.dump(d, open(sys.argv[2], "wb"))' $< $@
+	$(PYTHON) -c 'import plistlib, sys; d = plistlib.load(open(sys.argv[1], "rb")); d["OSBundleRequired"] = "Root"; d["GarnetBootKCLateBind"] = True; d["IOKitPersonalities"] = {}; libs = d.get("OSBundleLibraries", {}); libs.pop("com.apple.iokit.IOAcceleratorFamily2", None); libs.pop("com.apple.iokit.IOGraphicsFamily", None); libs["com.apple.kpi.bsd"] = "20.0.0"; plistlib.dump(d, open(sys.argv[2], "wb"))' $< $@
 else
 	cp $< $@
 endif

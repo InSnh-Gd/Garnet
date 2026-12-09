@@ -92,10 +92,11 @@ rdna4edidmodes::DetailedTiming makeTiming(uint32_t w, uint32_t h, uint32_t hb, u
 }
 
 void testBootArgGate() {
-	assert(!rdna4vrr::boot_arg_enabled(false, 0u));
-	assert(!rdna4vrr::boot_arg_enabled(false, 1u));
+	assert(rdna4vrr::boot_arg_enabled(false, 0u));
+	assert(rdna4vrr::boot_arg_enabled(false, 1u));
 	assert(!rdna4vrr::boot_arg_enabled(true, 0u));
 	assert(rdna4vrr::boot_arg_enabled(true, 1u));
+	assert(rdna4vrr::boot_arg_enabled(true, 2u));
 }
 
 void testMalformedEdidFailClosed() {
@@ -137,25 +138,60 @@ void testEdidVrrSources() {
 	uint8_t edid[256] {};
 	rdna4vrr::VrrCaps caps {};
 
-	// 1. AMD FreeSync VSDB (OUI 0x00001A) v2: 48-160 Hz.
+	// 1. AMD FreeSync VSDB (OUI 0x00001A) v2: 48-160 Hz on DP requires DPCD 0x0007[6].
 	initEdidWithRange(edid, 1u, 48u, 160u, true);
 	const uint8_t amdVsdb[10] = { 0x1au, 0x00u, 0x00u, 0x02u, 0x01u, 48u, 160u, 0u, 0u, 0u };
 	buildCtaVsdbExt(edid + 128u, amdVsdb, sizeof(amdVsdb));
-	assert(rdna4vrr::parseEdidVrrCaps(edid, sizeof(edid), &caps, true));
+
+	// DP without DPCD 0x0007[6] MUST fail closed even with AMD FreeSync VSDB present!
+	assert(rdna4vrr::parseEdidVrrCaps(edid, sizeof(edid), &caps,
+	                                  /*dpcdMsaTimingParIgnore=*/false,
+	                                  /*dpcdAdaptiveSyncSdp=*/false,
+	                                  /*isDpOutput=*/true));
+	assert(caps.valid && !caps.supported && caps.hasAmdVsdb && !caps.dpAdaptiveSyncCapable);
+	assert(!caps.dpAdaptiveSyncSdpSupported);
+
+	// DP 1.4 sink with DPCD 0x0007[6]=1 and DPCD 0x2214[0]=0: supported, NO AS-SDP.
+	assert(rdna4vrr::parseEdidVrrCaps(edid, sizeof(edid), &caps,
+	                                  /*dpcdMsaTimingParIgnore=*/true,
+	                                  /*dpcdAdaptiveSyncSdp=*/false,
+	                                  /*isDpOutput=*/true));
 	assert(caps.supported && caps.hasAmdVsdb && caps.source == rdna4vrr::VrrSource::AmdFreeSyncVsdb);
 	assert(caps.amdVsdbVersion == 2u && caps.vMinHz == 48u && caps.vMaxHz == 160u);
+	assert(caps.dpAdaptiveSyncCapable && !caps.dpAdaptiveSyncSdpSupported);
+
+	// DP 2.0 sink with DPCD 0x0007[6]=1 and DPCD 0x2214[0]=1: supported WITH AS-SDP.
+	assert(rdna4vrr::parseEdidVrrCaps(edid, sizeof(edid), &caps,
+	                                  /*dpcdMsaTimingParIgnore=*/true,
+	                                  /*dpcdAdaptiveSyncSdp=*/true,
+	                                  /*isDpOutput=*/true));
+	assert(caps.supported && caps.dpAdaptiveSyncCapable && caps.dpAdaptiveSyncSdpSupported);
+
+	// HDMI with AMD FreeSync VSDB succeeds without DPCD bits.
+	assert(rdna4vrr::parseEdidVrrCaps(edid, sizeof(edid), &caps, false, false, /*isDpOutput=*/false));
+	assert(caps.supported && caps.hasAmdVsdb && caps.source == rdna4vrr::VrrSource::AmdFreeSyncVsdb);
 
 	// 2. CTA-861 HDMI Forum VSDB (OUI 0xC45DD8): 40-240 Hz (10-bit VRRmax = 240).
 	initEdidWithRange(edid, 1u, 0u, 0u, false);
 	const uint8_t hfVsdb[10] = { 0xd8u, 0x5du, 0xc4u, 0x01u, 0x78u, 0x80u, 0x00u, 0x00u, 40u, 240u };
 	buildCtaVsdbExt(edid + 128u, hfVsdb, sizeof(hfVsdb));
-	assert(rdna4vrr::parseEdidVrrCaps(edid, sizeof(edid), &caps, false));
+	assert(rdna4vrr::parseEdidVrrCaps(edid, sizeof(edid), &caps, false, false, /*isDpOutput=*/false));
 	assert(caps.supported && caps.hasHdmiForumVrr && caps.source == rdna4vrr::VrrSource::HdmiForumVsdb);
 	assert(caps.vMinHz == 40u && caps.vMaxHz == 240u);
 
+	// HDMI Forum VSDB alone on DP (no 0xFD range limits) must not misclassify as HDMI VRR.
+	assert(rdna4vrr::parseEdidVrrCaps(edid, sizeof(edid), &caps, true, false, /*isDpOutput=*/true));
+	assert(caps.valid && !caps.supported);
+
 	// 3. EDID 1.4 0xFD with >255 Hz offset (48-360 Hz continuous frequency display).
 	initEdidWithRange(edid, 0u, 48u, 360u, true);
-	assert(rdna4vrr::parseEdidVrrCaps(edid, 128u, &caps, false));
+	assert(rdna4vrr::parseEdidVrrCaps(edid, 128u, &caps, false, false, /*isDpOutput=*/false));
+	assert(caps.supported && caps.source == rdna4vrr::VrrSource::EdidRangeLimits);
+	assert(caps.vMinHz == 48u && caps.vMaxHz == 360u);
+	// Same 0xFD on DP requires dpcdMsaTimingParIgnore=true.
+	assert(rdna4vrr::parseEdidVrrCaps(edid, 128u, &caps, false, false, /*isDpOutput=*/true));
+	assert(caps.valid && !caps.supported);
+	assert(rdna4vrr::parseEdidVrrCaps(edid, 128u, &caps, true, false, /*isDpOutput=*/true));
 	assert(caps.supported && caps.source == rdna4vrr::VrrSource::EdidRangeLimits);
 	assert(caps.vMinHz == 48u && caps.vMaxHz == 360u);
 }
@@ -226,17 +262,36 @@ void testPackets() {
 	b.vTotalMin = 1525u;
 	b.vTotalMax = 4575u;
 
+	// VESA DP 2.0 Adaptive-Sync SDP rev 2: HB2=0x02, HB3=0x09, DB0=mode, DB1..2=vTotalMin LE, DB3..6=0.
 	uint8_t asPkt[36] {};
 	rdna4vrr::packDpAdaptiveSyncSdp(b, true, asPkt);
-	assert(asPkt[0] == 0x00u && asPkt[1] == 0x22u && asPkt[2] == 0x02u && asPkt[3] == 0x08u);
-	assert((static_cast<uint32_t>(asPkt[4]) | (static_cast<uint32_t>(asPkt[5]) << 8)) == 1525u);
-	assert(asPkt[6] == 144u && (asPkt[7] & (1u << 2)) != 0u && asPkt[9] == 1u);
+	assert(asPkt[0] == 0x00u && asPkt[1] == 0x22u && asPkt[2] == 0x02u && asPkt[3] == 0x09u);
+	assert(asPkt[4] == 0x01u); // DB0 = AVT
+	assert((static_cast<uint32_t>(asPkt[5]) | (static_cast<uint32_t>(asPkt[6]) << 8)) == 1525u);
+	for (size_t i = 7u; i < 36u; ++i) assert(asPkt[i] == 0x00u);
 
+	rdna4vrr::packDpAdaptiveSyncSdp(b, false, asPkt);
+	assert(asPkt[4] == 0x00u); // DB0 = FAVT
+
+	// DP AMD FreeSync SPD (SDP 1.2 v1): HB2=0x1B, HB3=0x04, DB0=checksum, DB1..3=1A 00 00, DB6..8=flags/min/max.
 	uint8_t fsDp[36] {};
 	rdna4vrr::packFreeSyncSpdSdp(b, true, true, true, fsDp);
-	assert(fsDp[0] == 0x00u && fsDp[1] == 0x83u);
-	assert(fsDp[6] == 0x1au && fsDp[7] == 0x00u && fsDp[8] == 0x00u);
-	assert(fsDp[11] == 0x07u && fsDp[12] == 48u && fsDp[13] == 144u);
+	assert(fsDp[0] == 0x00u && fsDp[1] == 0x83u && fsDp[2] == 0x1bu && fsDp[3] == 0x04u);
+	assert(fsDp[5] == 0x1au && fsDp[6] == 0x00u && fsDp[7] == 0x00u);
+	assert(fsDp[8] == 0x00u && fsDp[9] == 0x00u);
+	assert(fsDp[10] == 0x07u && fsDp[11] == 48u && fsDp[12] == 144u);
+	uint32_t dpSum = 0u;
+	for (size_t i = 0u; i < 32u; ++i) dpSum += fsDp[i];
+	assert((dpSum & 0xffu) == 0u);
+
+	// High-refresh >255 Hz must saturate to 255 rather than wrap modulo 256.
+	rdna4vrr::VrrTimingBounds b360 = b;
+	b360.effectiveMaxHz = 360u;
+	rdna4vrr::packFreeSyncSpdSdp(b360, true, true, true, fsDp);
+	assert(fsDp[12] == 255u);
+	dpSum = 0u;
+	for (size_t i = 0u; i < 32u; ++i) dpSum += fsDp[i];
+	assert((dpSum & 0xffu) == 0u);
 
 	uint8_t fsHdmi[36] {};
 	rdna4vrr::packHdmiFreeSyncSpd(b, true, true, true, fsHdmi);
@@ -249,24 +304,165 @@ void testPackets() {
 }
 
 struct MockVrrHw {
+	struct WriteEvent {
+		uint32_t seg2Off; // 0xffffffffu marks a DPCD 0x0107 write event
+		uint32_t val;
+	};
 	std::unordered_map<uint32_t, uint32_t> regs;
-	std::vector<uint32_t> writtenAbs;
+	std::vector<WriteEvent> events;
 	std::vector<uint32_t> vpgDataWords;
 	bool vpgStuckAsleep { false };
+	bool stallMasterLock { false };
 	uint32_t failWriteSeg2Off { 0xffffffffu };
+
+	// Simulated DP AUX controller & DPCD 0x0107 (DOWNSPREAD_CTRL) sink state.
+	uint8_t dpcdDownspread { 0x10u }; // SPREAD_AMP=1, IGNORE_MSA_TIMING_PARAM=0
+	bool failDpcdRead { false };
+	bool failDpcdWrite { false };
+	uint32_t dpcdReadCount { 0u };
+	uint32_t dpcdWriteCount { 0u };
+	uint32_t auxArb[4] {};
+	uint32_t auxSwCntl[4] {};
+	uint32_t auxSwStat[4] {};
+	uint8_t auxTx[24] {};
+	uint32_t auxTxPos { 0u };
+	uint8_t auxRx[24] {};
+	uint32_t auxRxLen { 0u };
+	uint32_t auxRxPos { 0u };
+	uint64_t timeUs { 1000u };
+
+	int findEvent(uint32_t seg2Off, size_t start = 0u) const {
+		for (size_t i = start; i < events.size(); ++i) {
+			if (events[i].seg2Off == seg2Off) return static_cast<int>(i);
+		}
+		return -1;
+	}
+
+	int findEventVal(uint32_t seg2Off, uint32_t val, size_t start = 0u) const {
+		for (size_t i = start; i < events.size(); ++i) {
+			if (events[i].seg2Off == seg2Off && events[i].val == val) return static_cast<int>(i);
+		}
+		return -1;
+	}
+
+	void handleAuxGo(uint32_t inst) {
+		const uint32_t totalBytes = (auxSwCntl[inst] >> 16) & 0x1fu;
+		auxSwCntl[inst] &= ~1u;
+		if (totalBytes < 4u || totalBytes > 20u) {
+			auxSwStat[inst] = 0x1u | 0x400u;
+			return;
+		}
+		const uint8_t cmd = auxTx[0] & 0xf0u;
+		const uint32_t addr = (static_cast<uint32_t>(auxTx[0] & 0x0fu) << 16) |
+		                      (static_cast<uint32_t>(auxTx[1]) << 8) | auxTx[2];
+		const uint8_t len = static_cast<uint8_t>(auxTx[3] + 1u);
+		if (cmd == 0x90u && addr == rdna4vrr::kDpcdDownspreadCtrl && len == 1u) {
+			++dpcdReadCount;
+			if (failDpcdRead) {
+				auxRx[0] = 0x10u; // NACK
+				auxRxLen = 1u;
+			} else {
+				auxRx[0] = 0x00u; // ACK
+				auxRx[1] = dpcdDownspread;
+				auxRxLen = 2u;
+			}
+		} else if (cmd == 0x80u && addr == rdna4vrr::kDpcdDownspreadCtrl && len == 1u) {
+			++dpcdWriteCount;
+			if (failDpcdWrite) {
+				auxRx[0] = 0x10u; // NACK
+				auxRxLen = 1u;
+			} else {
+				dpcdDownspread = auxTx[4];
+				events.push_back(WriteEvent { 0xffffffffu, dpcdDownspread });
+				auxRx[0] = 0x00u; // ACK
+				auxRxLen = 1u;
+			}
+		} else {
+			auxRx[0] = 0x10u;
+			auxRxLen = 1u;
+		}
+		auxRxPos = 0u;
+		auxSwStat[inst] = 1u | (auxRxLen << 24);
+	}
 };
+
+uint32_t mockAuxRd(void *c, uint32_t off) {
+	auto *m = static_cast<MockVrrHw *>(c);
+	for (uint32_t i = 0u; i < 4u; ++i) {
+		if (off == rdna4aux::kHpdStatus0 + i * rdna4aux::kHpdStride) return 0x12u; // connected + sensed
+		const uint32_t base = rdna4aux::auxReg(i, 0u);
+		if (off >= base && off < base + 7u) {
+			const uint32_t r = off - base;
+			if (r == rdna4aux::kAuxRegControl) return 1u | (i << 20);
+			if (r == rdna4aux::kAuxRegSwCntl) return m->auxSwCntl[i];
+			if (r == rdna4aux::kAuxRegArb) return m->auxArb[i];
+			if (r == rdna4aux::kAuxRegSwStat) return m->auxSwStat[i];
+			if (r == rdna4aux::kAuxRegSwData) {
+				if (m->auxRxPos >= m->auxRxLen) return 0u;
+				return static_cast<uint32_t>(m->auxRx[m->auxRxPos++]) << 8;
+			}
+		}
+	}
+	return 0xffffffffu;
+}
+
+bool mockAuxWr(void *c, uint32_t off, uint32_t val) {
+	auto *m = static_cast<MockVrrHw *>(c);
+	const uint32_t absDw = dcn41_allow_expected_segs[2] + off;
+	assert(absAllowed(absDw));
+	for (uint32_t i = 0u; i < 4u; ++i) {
+		const uint32_t base = rdna4aux::auxReg(i, 0u);
+		if (off >= base && off < base + 7u) {
+			const uint32_t r = off - base;
+			if (r == rdna4aux::kAuxRegArb) {
+				if (val & 0x10000u) m->auxArb[i] = 0x10004u;
+				if (val & 0x20000u) m->auxArb[i] = 0x00000u;
+				return true;
+			}
+			if (r == rdna4aux::kAuxRegIntAck) {
+				if (val & 2u) m->auxSwStat[i] &= ~1u;
+				return true;
+			}
+			if (r == rdna4aux::kAuxRegSwCntl) {
+				m->auxSwCntl[i] = val;
+				if (val & 1u) m->handleAuxGo(i);
+				return true;
+			}
+			if (r == rdna4aux::kAuxRegSwData) {
+				if (val & 0x80000000u) {
+					if (val & 1u) m->auxRxPos = 0u;
+					else { m->auxTxPos = 0u; m->auxTx[m->auxTxPos++] = static_cast<uint8_t>(val >> 8); }
+				} else if (m->auxTxPos < sizeof(m->auxTx)) {
+					m->auxTx[m->auxTxPos++] = static_cast<uint8_t>(val >> 8);
+				}
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+uint64_t mockNowUs(void *c) { return static_cast<MockVrrHw *>(c)->timeUs; }
+void mockDelayUs(void *c, uint32_t us) { static_cast<MockVrrHw *>(c)->timeUs += us; }
 
 uint32_t mockRdSeg(void *c, uint32_t segIdx, uint32_t off) {
 	auto *m = static_cast<MockVrrHw *>(c);
 	assert(!rdna4modeset::is_read_hazard_seg(segIdx, off));
 	const uint32_t absDw = dcn41_allow_expected_segs[segIdx] + off;
-	// Simulate VPG SRAM power state bit 8.
 	if (segIdx == 2u) {
 		for (uint32_t d = 0u; d < 4u; ++d) {
 			if (off == rdna4modeset::kSeg2Vpg0MemPwr + d * rdna4modeset::kSeg2DigStride) {
 				if (m->vpgStuckAsleep) return rdna4modeset::kVpgMemPwrState;
 				auto it = m->regs.find(absDw);
 				return (it != m->regs.end()) ? (it->second & ~rdna4modeset::kVpgMemPwrState) : 0u;
+			}
+		}
+		for (uint32_t p = 0u; p < 4u; ++p) {
+			if (off == rdna4vrr::kSeg2Otg0MasterLock + p * rdna4vrr::kSeg2OtgStride) {
+				auto it = m->regs.find(absDw);
+				const uint32_t v = (it != m->regs.end()) ? it->second : 0u;
+				if ((v & 1u) != 0u && !m->stallMasterLock) return v | rdna4vrr::kOtgMasterLockStatusMask;
+				return v & ~rdna4vrr::kOtgMasterLockStatusMask;
 			}
 		}
 	}
@@ -281,8 +477,8 @@ bool mockWrSeg(void *c, uint32_t segIdx, uint32_t off, uint32_t val) {
 	const uint32_t absDw = dcn41_allow_expected_segs[segIdx] + off;
 	assert(absAllowed(absDw));
 	m->regs[absDw] = val;
-	m->writtenAbs.push_back(absDw);
 	if (segIdx == 2u) {
+		m->events.push_back(MockVrrHw::WriteEvent { off, val });
 		for (uint32_t d = 0u; d < 4u; ++d) {
 			if (off == rdna4modeset::kSeg2Vpg0PacketData + d * rdna4modeset::kSeg2DigStride) {
 				m->vpgDataWords.push_back(val);
@@ -292,107 +488,225 @@ bool mockWrSeg(void *c, uint32_t segIdx, uint32_t off, uint32_t val) {
 	return true;
 }
 
-void mockDelayUs(void *, uint32_t) {}
+rdna4modeset::Hw makeMockHw(MockVrrHw *m) {
+	rdna4modeset::Hw hw {};
+	hw.cookie = m;
+	hw.rdSeg = mockRdSeg;
+	hw.wrSeg = mockWrSeg;
+	hw.delayUs = mockDelayUs;
+	hw.auxIo = rdna4aux::Io { m, mockAuxRd, mockAuxWr, mockNowUs, mockDelayUs };
+	return hw;
+}
 
 void testHardwareProgramTeardownAndVpgSafety() {
 	// Pin exact dcn_4_1_0_offset.h & dcn_4_1_0_sh_mask.h register/bitfield constants.
-	static_assert(rdna4vrr::kDpSecGsp4Enable == 0x01000000u, "DP_SEC_GSP4_ENABLE bit 24");
+	static_assert(rdna4vrr::kDpSecGsp2Enable == 0x00400000u, "DP_SEC_GSP2_ENABLE bit 22");
 	static_assert(rdna4vrr::kDpSecGsp5Enable == 0x02000000u, "DP_SEC_GSP5_ENABLE bit 25");
+	static_assert(rdna4vrr::kSeg2Dp0SecCntl1 == 0x2142u, "DP_SEC_CNTL1");
+	static_assert(rdna4vrr::kSeg2Dp0SecCntl5 == 0x216cu, "DP_SEC_CNTL5");
+	static_assert(rdna4vrr::kDpSecCntl1Gsp5LineRef == 0x00002000u, "DP_SEC_GSP5_LINE_REFERENCE bit 13");
 	static_assert(rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 == 0x20a5u, "HDMI_GENERIC_PACKET_CONTROL0");
+	static_assert(rdna4vrr::kSeg2Dig0HdmiGenPktCtrl3 == 0x20abu, "HDMI_GENERIC_PACKET_CONTROL3");
 	static_assert(rdna4vrr::kHdmiGeneric4Send == 0x00010000u, "HDMI_GENERIC4_SEND bit 16");
 	static_assert(rdna4vrr::kHdmiGeneric4Cont == 0x00020000u, "HDMI_GENERIC4_CONT bit 17");
+	static_assert(rdna4vrr::kSeg2Otg0TrigaCntl == 0x1b3bu, "OTG_TRIGA_CNTL");
+	static_assert(rdna4vrr::kSeg2Otg0GlobalCtrl2 == 0x1b90u, "OTG_GLOBAL_CONTROL2");
 	static_assert(rdna4vrr::kOtgForceLockOnEvent == 0x00000010u, "OTG_FORCE_LOCK_ON_EVENT bit 4");
 	static_assert(rdna4vrr::kOtgSetVTotalMinMaskBits == 0xffff0000u, "OTG_SET_V_TOTAL_MIN_MASK [31:16]");
+	static_assert(rdna4vrr::kOtgSetVTotalMinMaskTrigA == 0x00020000u, "OTG_SET_V_TOTAL_MIN_MASK TRIGA bit 17");
 
 	const auto timing = rdna4edidmodes::makeCvtRb2Timing(2560u, 1440u, 144u);
-	rdna4vrr::VrrCaps caps {};
-	caps.valid = true;
-	caps.supported = true;
-	caps.source = rdna4vrr::VrrSource::AmdFreeSyncVsdb;
-	caps.vMinHz = 48u;
-	caps.vMaxHz = 144u;
-	const auto bounds = rdna4vrr::computeVrrTimingBounds(timing, caps);
+	const uint32_t nomVTotal = static_cast<uint32_t>(timing.vTotal());
+	const uint32_t nomVTotalReg = nomVTotal - 1u;
+	rdna4vrr::VrrCaps baseCaps {};
+	baseCaps.valid = true;
+	baseCaps.supported = true;
+	baseCaps.hasAmdVsdb = true;
+	baseCaps.source = rdna4vrr::VrrSource::AmdFreeSyncVsdb;
+	baseCaps.vMinHz = 48u;
+	baseCaps.vMaxHz = 144u;
+	baseCaps.dpAdaptiveSyncCapable = true;
+	const auto bounds = rdna4vrr::computeVrrTimingBounds(timing, baseCaps);
 	assert(bounds.valid);
 
-	// Test every OTG (0..3) paired with a distinct DIG (3 - otg) for both DP and HDMI.
+	// Test every OTG (0..3) paired with a distinct DIG (3 - otg) for:
+	//   mode 0 = HDMI FreeSync, mode 1 = DP 1.4 FreeSync (no AS-SDP), mode 2 = DP 2.0 (FreeSync + AS-SDP).
 	for (uint32_t otg = 0u; otg < 4u; ++otg) {
 		const uint32_t dig = 3u - otg;
-		for (int isDp = 0; isDp <= 1; ++isDp) {
+		for (int mode = 0; mode <= 2; ++mode) {
+			const bool isDp = (mode != 0);
+			const bool hasAsSdp = (mode == 2);
+			rdna4vrr::VrrCaps caps = baseCaps;
+			caps.dpAdaptiveSyncCapable = isDp;
+			caps.dpAdaptiveSyncSdpSupported = hasAsSdp;
+
 			MockVrrHw mock {};
 			const uint32_t ob = otg * rdna4vrr::kSeg2OtgStride;
 			const uint32_t db = dig * rdna4vrr::kSeg2DigStride;
 			const uint32_t base2 = dcn41_allow_expected_segs[2];
-			// Preserve existing HDR10 + Audio + DSC bits in DP_SEC_CNTL.
 			const uint32_t preSec = rdna4modeset::kDpSecStreamEnable |
 			                        (1u << 4) | (1u << 8) | (1u << 12) |
 			                        rdna4modeset::kDpSecGsp0Enable |
 			                        rdna4modeset::kDpSecGsp3Enable;
-			mock.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl + db] = preSec;
-			mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotal + ob] =
-			    (static_cast<uint32_t>(timing.vTotal()) - 1u);
-			// Pre-populate unrelated OTG_V_TOTAL_CONTROL bits (bit 2 MID_REPLACING_MAX_EN, bits [15:5])
-			// plus stale SET_V_TOTAL_MIN_MASK [31:16] to verify exact mask handling.
 			const uint32_t unrelatedOtgBits = 0x00000504u;
+			const uint32_t unrelatedGlob2Bits = (3u << 25) | (1u << 10); // preserve MASTER_UPDATE_LOCK_SEL & GLOBAL_LOCK_EN
+			const uint32_t unrelatedSec1Bits = 0x00000005u;
+			const uint32_t unrelatedSec5Bits = 0x00420000u;
+			const uint32_t unrelatedGen3Bits = 0x00330000u;
+			mock.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl + db] = preSec;
+			mock.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl1 + db] = unrelatedSec1Bits;
+			mock.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl5 + db] = unrelatedSec5Bits;
+			mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl3 + db] = unrelatedGen3Bits;
+			mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotal + ob] = nomVTotalReg;
+			mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] = nomVTotalReg;
+			mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] = nomVTotalReg;
 			mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob] = unrelatedOtgBits | 0x12340000u;
+			mock.regs[base2 + rdna4vrr::kSeg2Otg0GlobalCtrl2 + ob] = unrelatedGlob2Bits | (5u << 16);
 
-			rdna4modeset::Hw hw {};
-			hw.cookie = &mock;
-			hw.rdSeg = mockRdSeg;
-			hw.wrSeg = mockWrSeg;
-			hw.delayUs = mockDelayUs;
-
+			const rdna4modeset::Hw hw = makeMockHw(&mock);
 			rdna4aux::ActiveOutput out {};
 			out.found = true;
-			out.isDp = (isDp != 0);
+			out.isDp = isDp;
 			out.otg = otg;
 			out.dig = dig;
+			out.aux = dig;
+			out.hpd = dig;
+			out.auxValid = isDp;
 
-			const auto r = rdna4vrr::configureVrrHardware(hw, out, bounds);
+			const auto r = rdna4vrr::configureVrrHardware(hw, out, caps, bounds);
 			assert(r.ok && r.otgProgrammed && r.sdpUploaded);
+			assert(r.dpcdMsaIgnored == isDp);
 			assert(r.otg == otg && r.dig == dig);
 
+			// Initial OTG bounds MUST be ACTIVE_FIXED (MAX == MIN == vTotalMinReg), NEVER wide-open vTotalMaxReg!
 			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] == bounds.vTotalMinReg);
-			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] == bounds.vTotalMaxReg);
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] == bounds.vTotalMinReg);
 			const uint32_t ctrl = mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob];
-			assert(ctrl == (unrelatedOtgBits | rdna4vrr::kOtgVTotalMinSel | rdna4vrr::kOtgVTotalMaxSel));
+			assert(ctrl == (unrelatedOtgBits | rdna4vrr::kOtgVTotalMinSel | rdna4vrr::kOtgVTotalMaxSel |
+			                rdna4vrr::kOtgSetVTotalMinMaskTrigA));
 			assert((ctrl & rdna4vrr::kOtgForceLockOnEvent) == 0u);
-			assert((ctrl & 0xffff0000u) == 0u);
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0TrigaCntl + ob] ==
+			       (rdna4vrr::kOtgTrigaSourceManual | (otg << rdna4vrr::kOtgTrigaPipeShift) |
+			        rdna4vrr::kOtgTrigaRisingEdge | rdna4vrr::kOtgTrigaClear));
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0GlobalCtrl2 + ob] ==
+			       (unrelatedGlob2Bits | (otg << rdna4vrr::kOtgGlobalCtrl2ManualFlowSelShift)));
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0MasterLock + ob] == 0u);
+
+			// Verify strict write ordering:
+			//   - On DP: DPCD 0x0107 |= 0x80 strictly BEFORE OTG_MASTER_UPDATE_LOCK=1.
+			//   - OTG_MASTER_UPDATE_LOCK=1 -> OTG_V_TOTAL_MAX -> OTG_V_TOTAL_MIN -> OTG_V_TOTAL_CONTROL -> LOCK=0.
+			const int iLock = mock.findEventVal(rdna4vrr::kSeg2Otg0MasterLock + ob, 1u);
+			const int iMax = mock.findEvent(rdna4vrr::kSeg2Otg0VTotalMax + ob);
+			const int iMin = mock.findEvent(rdna4vrr::kSeg2Otg0VTotalMin + ob);
+			const int iCtrl = mock.findEvent(rdna4vrr::kSeg2Otg0VTotalControl + ob);
+			const int iUnlock = mock.findEventVal(rdna4vrr::kSeg2Otg0MasterLock + ob, 0u, static_cast<size_t>(iLock + 1));
+			assert(iLock >= 0 && iMax > iLock && iMin > iMax && iCtrl > iMin && iUnlock > iCtrl);
 
 			if (isDp) {
-				assert(mock.vpgDataWords.size() == 18u); // 2 VPG packets (slots 4 & 5) * 9 dwords
+				// DPCD 0x0107 bit 7 set while preserving bit 4 (SPREAD_AMP=0x10 -> 0x90) strictly before OTG lock.
+				assert(mock.dpcdDownspread == 0x90u);
+				const int iDpcdEn = mock.findEventVal(0xffffffffu, 0x90u);
+				assert(iDpcdEn >= 0 && iDpcdEn < iLock);
+
 				const uint32_t sec = mock.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl + db];
 				assert((sec & preSec) == preSec);
-				assert((sec & 0x03000000u) == 0x03000000u); // GSP4 (bit 24) & GSP5 (bit 25)
-				assert((sec & 0x0c000000u) == 0u);          // Never touch GSP6/GSP7 (bits 26/27)
-				// Verify VPG immediate update hit slots 4 & 5 ONLY (never slots 0/3/11..14).
+				assert((sec & rdna4vrr::kDpSecGsp2Enable) != 0u); // FreeSync SPD on GSP2 (bit 22)
+				assert((sec & (1u << 24)) == 0u);                // MUST NEVER use reserved GSP4 (bit 24)!
 				const uint32_t imm = mock.regs[base2 + rdna4modeset::kSeg2Vpg0ImmUpdate + db];
-				assert((imm & ((1u << 4) | (1u << 5))) == ((1u << 4) | (1u << 5)));
+				assert((imm & (1u << 2)) != 0u);                 // VPG slot 2 used
+				assert((imm & (1u << 4)) == 0u);                 // VPG slot 4 NEVER used on DP
 				assert((imm & ((1u << 0) | (1u << 3) | (0xfu << 11))) == 0u);
+				if (hasAsSdp) {
+					assert(mock.vpgDataWords.size() == 18u); // slots 2 & 5
+					assert((sec & rdna4vrr::kDpSecGsp5Enable) != 0u);
+					assert((imm & (1u << 5)) != 0u);
+					assert(mock.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl1 + db] ==
+					       (unrelatedSec1Bits | rdna4vrr::kDpSecCntl1Gsp5LineRef));
+					assert(mock.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl5 + db] ==
+					       (unrelatedSec5Bits | rdna4vrr::kDpSecGsp5LineNum));
+				} else {
+					// DP 1.4 sink with DPCD 0x2214[0]==0 MUST NOT touch GSP5, CNTL1, or CNTL5!
+					assert(mock.vpgDataWords.size() == 9u); // slot 2 only
+					assert((sec & rdna4vrr::kDpSecGsp5Enable) == 0u);
+					assert((imm & (1u << 5)) == 0u);
+					assert(mock.findEvent(rdna4vrr::kSeg2Dp0SecCntl1 + db) < 0);
+					assert(mock.findEvent(rdna4vrr::kSeg2Dp0SecCntl5 + db) < 0);
+				}
 			} else {
-				assert(mock.vpgDataWords.size() == 9u); // 1 VPG packet (slot 4) * 9 dwords
+				assert(mock.vpgDataWords.size() == 9u); // HDMI slot 4
+				assert(mock.dpcdWriteCount == 0u);
 				const uint32_t gen0 = mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db];
-				assert((gen0 & 0x00030000u) == 0x00030000u); // HDMI_GENERIC4_SEND/CONT bits 16/17
-				// Must NEVER write HDMI_GENERIC_PACKET_CONTROL2 (0x20aa).
+				const uint32_t gen3 = mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl3 + db];
+				assert((gen0 & 0x00030000u) == 0x00030000u);
+				assert(gen3 == (unrelatedGen3Bits | rdna4vrr::kHdmiGeneric4LineNum));
+				const int iGen3 = mock.findEvent(rdna4vrr::kSeg2Dig0HdmiGenPktCtrl3 + db);
+				const int iGen0 = mock.findEvent(rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db);
+				assert(iGen3 >= 0 && iGen0 > iGen3);
 				assert(mock.regs.find(base2 + 0x20aau + db) == mock.regs.end());
 			}
 
-			// Teardown must restore fixed VTotal, preserve unrelated OTG bits, and preserve preSec bits.
-			assert(rdna4vrr::disableVrrHardware(hw, out, static_cast<uint32_t>(timing.vTotal())));
-			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] ==
-			       static_cast<uint32_t>(timing.vTotal()) - 1u);
-			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] ==
-			       static_cast<uint32_t>(timing.vTotal()) - 1u);
+			// Teardown must restore fixed VTotal, clear DRR/TRIGA/SDPs, and clear DPCD 0x0107[7] AFTER OTG disable.
+			const size_t evBeforeOff = mock.events.size();
+			assert(rdna4vrr::disableVrrHardware(hw, out, nomVTotal));
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] == nomVTotalReg);
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] == nomVTotalReg);
 			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob] == unrelatedOtgBits);
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0TrigaCntl + ob] == 0u);
+			assert(mock.regs[base2 + rdna4vrr::kSeg2Otg0MasterLock + ob] == 0u);
+
+			const int iOffCtrl = mock.findEvent(rdna4vrr::kSeg2Otg0VTotalControl + ob, evBeforeOff);
+			const int iOffMax = mock.findEvent(rdna4vrr::kSeg2Otg0VTotalMax + ob, evBeforeOff);
+			const int iOffMin = mock.findEvent(rdna4vrr::kSeg2Otg0VTotalMin + ob, evBeforeOff);
+			const int iOffUnlock = mock.findEventVal(rdna4vrr::kSeg2Otg0MasterLock + ob, 0u, evBeforeOff);
+			assert(iOffCtrl >= 0 && iOffMax > iOffCtrl && iOffMin > iOffMax && iOffUnlock > iOffMin);
+
 			if (isDp) {
 				assert(mock.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl + db] == preSec);
+				assert(mock.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl1 + db] == unrelatedSec1Bits);
+				assert(mock.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl5 + db] == unrelatedSec5Bits);
+				assert(mock.dpcdDownspread == 0x10u); // bit 7 cleared, SPREAD_AMP bit 4 preserved
+				const int iDpcdDis = mock.findEventVal(0xffffffffu, 0x10u, evBeforeOff);
+				assert(iDpcdDis > iOffUnlock); // DPCD clear STRICTLY AFTER OTG DRR disable!
 			} else {
 				assert((mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl0 + db] &
 				        rdna4vrr::kHdmiGeneric4Mask) == 0u);
+				assert(mock.regs[base2 + rdna4vrr::kSeg2Dig0HdmiGenPktCtrl3 + db] == unrelatedGen3Bits);
 			}
 		}
 	}
 
-	// 1. VPG SRAM stuck asleep must fail closed BEFORE touching any OTG register.
+	// Negative 1: DP sink with dpAdaptiveSyncCapable == false fails closed with ZERO MMIO/AUX writes.
+	{
+		MockVrrHw noMsa {};
+		const rdna4modeset::Hw hw = makeMockHw(&noMsa);
+		rdna4vrr::VrrCaps caps = baseCaps;
+		caps.dpAdaptiveSyncCapable = false;
+		rdna4aux::ActiveOutput out {};
+		out.found = true; out.isDp = true; out.otg = 0u; out.dig = 0u; out.aux = 0u; out.hpd = 0u; out.auxValid = true;
+		const auto r = rdna4vrr::configureVrrHardware(hw, out, caps, bounds);
+		assert(!r.ok && !r.sdpUploaded && !r.otgProgrammed && !r.dpcdMsaIgnored);
+		assert(noMsa.events.empty() && noMsa.dpcdReadCount == 0u && noMsa.dpcdWriteCount == 0u);
+	}
+
+	// Negative 2: DPCD 0x0107 AUX write failure fails closed BEFORE touching any OTG register.
+	{
+		MockVrrHw auxFail {};
+		auxFail.failDpcdWrite = true;
+		const uint32_t base2 = dcn41_allow_expected_segs[2];
+		auxFail.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin] = nomVTotalReg;
+		auxFail.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax] = nomVTotalReg;
+		auxFail.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl] = 0u;
+		const rdna4modeset::Hw hw = makeMockHw(&auxFail);
+		rdna4aux::ActiveOutput out {};
+		out.found = true; out.isDp = true; out.otg = 0u; out.dig = 0u; out.aux = 0u; out.hpd = 0u; out.auxValid = true;
+		const auto r = rdna4vrr::configureVrrHardware(hw, out, baseCaps, bounds);
+		assert(!r.ok && !r.otgProgrammed && !r.dpcdMsaIgnored);
+		assert(auxFail.dpcdWriteCount == 1u && auxFail.dpcdDownspread == 0x10u);
+		assert(auxFail.findEvent(rdna4vrr::kSeg2Otg0MasterLock) < 0);
+		assert(auxFail.findEvent(rdna4vrr::kSeg2Otg0VTotalControl) < 0);
+	}
+
+	// Negative 3: VPG SRAM stuck asleep fails closed BEFORE touching DPCD or OTG.
 	{
 		MockVrrHw stuck {};
 		stuck.vpgStuckAsleep = true;
@@ -401,26 +715,31 @@ void testHardwareProgramTeardownAndVpgSafety() {
 		stuck.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] = 1524u;
 		stuck.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] = 1524u;
 		stuck.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob] = 0u;
-		rdna4modeset::Hw hw {};
-		hw.cookie = &stuck;
-		hw.rdSeg = mockRdSeg;
-		hw.wrSeg = mockWrSeg;
-		hw.delayUs = mockDelayUs;
+		const rdna4modeset::Hw hw = makeMockHw(&stuck);
 		rdna4aux::ActiveOutput out {};
-		out.found = true;
-		out.isDp = true;
-		out.otg = 1u;
-		out.dig = 2u;
-		const auto failRes = rdna4vrr::configureVrrHardware(hw, out, bounds);
-		assert(!failRes.ok && !failRes.sdpUploaded && !failRes.otgProgrammed);
-		assert(stuck.vpgDataWords.empty());
-		// Zero OTG registers modified when VPG wake fails!
+		out.found = true; out.isDp = true; out.otg = 1u; out.dig = 2u; out.aux = 2u; out.hpd = 2u; out.auxValid = true;
+		const auto failRes = rdna4vrr::configureVrrHardware(hw, out, baseCaps, bounds);
+		assert(!failRes.ok && !failRes.sdpUploaded && !failRes.otgProgrammed && !failRes.dpcdMsaIgnored);
+		assert(stuck.vpgDataWords.empty() && stuck.dpcdWriteCount == 0u);
 		assert(stuck.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] == 1524u);
 		assert(stuck.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] == 1524u);
 		assert(stuck.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob] == 0u);
 	}
 
-	// 2. Partial failure when DP_SEC_CNTL write fails must roll back OTG DRR cleanly.
+	// Negative 4: OTG_MASTER_UPDATE_LOCK stall fails closed and rolls back DPCD 0x0107.
+	{
+		MockVrrHw lockStall {};
+		lockStall.stallMasterLock = true;
+		const rdna4modeset::Hw hw = makeMockHw(&lockStall);
+		rdna4aux::ActiveOutput out {};
+		out.found = true; out.isDp = true; out.otg = 0u; out.dig = 0u; out.aux = 0u; out.hpd = 0u; out.auxValid = true;
+		const auto failRes = rdna4vrr::configureVrrHardware(hw, out, baseCaps, bounds);
+		assert(!failRes.ok && !failRes.otgProgrammed && !failRes.dpcdMsaIgnored);
+		assert(lockStall.dpcdDownspread == 0x10u); // rolled back!
+		assert(lockStall.regs[dcn41_allow_expected_segs[2] + rdna4vrr::kSeg2Otg0MasterLock] == 0u);
+	}
+
+	// Negative 5: Partial failure when DP_SEC_CNTL write fails rolls back CNTL1/CNTL5, OTG, AND DPCD 0x0107.
 	{
 		MockVrrHw partial {};
 		const uint32_t base2 = dcn41_allow_expected_segs[2];
@@ -429,22 +748,62 @@ void testHardwareProgramTeardownAndVpgSafety() {
 		partial.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] = 2249u;
 		partial.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] = 2249u;
 		partial.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob] = 0x00000100u;
+		partial.regs[base2 + rdna4vrr::kSeg2Otg0TrigaCntl + ob] = 0u;
+		partial.regs[base2 + rdna4vrr::kSeg2Otg0GlobalCtrl2 + ob] = 0x04000000u;
+		partial.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl1 + db] = 0x00000003u;
+		partial.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl5 + db] = 0x00100000u;
 		partial.failWriteSeg2Off = rdna4vrr::kSeg2Dp0SecCntl + db;
-		rdna4modeset::Hw hw {};
-		hw.cookie = &partial;
-		hw.rdSeg = mockRdSeg;
-		hw.wrSeg = mockWrSeg;
-		hw.delayUs = mockDelayUs;
+		rdna4vrr::VrrCaps dp2Caps = baseCaps;
+		dp2Caps.dpAdaptiveSyncSdpSupported = true;
+		const rdna4modeset::Hw hw = makeMockHw(&partial);
 		rdna4aux::ActiveOutput out {};
-		out.found = true;
-		out.isDp = true;
-		out.otg = 2u;
-		out.dig = 1u;
-		const auto failRes = rdna4vrr::configureVrrHardware(hw, out, bounds);
-		assert(!failRes.ok && !failRes.otgProgrammed);
+		out.found = true; out.isDp = true; out.otg = 2u; out.dig = 1u; out.aux = 1u; out.hpd = 1u; out.auxValid = true;
+		const auto failRes = rdna4vrr::configureVrrHardware(hw, out, dp2Caps, bounds);
+		assert(!failRes.ok && !failRes.otgProgrammed && !failRes.dpcdMsaIgnored);
 		assert(partial.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMin + ob] == 2249u);
 		assert(partial.regs[base2 + rdna4vrr::kSeg2Otg0VTotalMax + ob] == 2249u);
 		assert(partial.regs[base2 + rdna4vrr::kSeg2Otg0VTotalControl + ob] == 0x00000100u);
+		assert(partial.regs[base2 + rdna4vrr::kSeg2Otg0TrigaCntl + ob] == 0u);
+		assert(partial.regs[base2 + rdna4vrr::kSeg2Otg0GlobalCtrl2 + ob] == 0x04000000u);
+		assert(partial.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl1 + db] == 0x00000003u);
+		assert(partial.regs[base2 + rdna4vrr::kSeg2Dp0SecCntl5 + db] == 0x00100000u);
+		assert(partial.dpcdDownspread == 0x10u);
+	}
+}
+
+void testLiveOtgMatchAndSafePacingUpdates() {
+	MockVrrHw mock {};
+	const uint32_t base2 = dcn41_allow_expected_segs[2];
+	const rdna4modeset::Hw hw = makeMockHw(&mock);
+
+	// 1. Live OTG_V_TOTAL match guard (rejects boot firmware 60 Hz 2222 when expected 160 Hz 2200).
+	mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotal] = 2221u; // live 2222 lines
+	assert(rdna4vrr::liveOtgVTotalMatches(hw, 0u, 2222u));
+	assert(!rdna4vrr::liveOtgVTotalMatches(hw, 0u, 2200u));
+	assert(!rdna4vrr::liveOtgVTotalMatches(hw, 4u, 2222u));
+	mock.regs[base2 + rdna4vrr::kSeg2Otg0VTotal] = 0xffffffffu;
+	assert(!rdna4vrr::liveOtgVTotalMatches(hw, 0u, 2222u));
+
+	// 2. updateVrrFixedTargetVTotal: increasing writes MAX before MIN; decreasing writes MIN before MAX.
+	const uint32_t ob = 1u * rdna4vrr::kSeg2OtgStride;
+	mock.events.clear();
+	assert(rdna4vrr::updateVrrFixedTargetVTotal(hw, 1u, 2199u, 3500u));
+	{
+		const int iLock = mock.findEventVal(rdna4vrr::kSeg2Otg0MasterLock + ob, 1u);
+		const int iMax = mock.findEventVal(rdna4vrr::kSeg2Otg0VTotalMax + ob, 3500u);
+		const int iMin = mock.findEventVal(rdna4vrr::kSeg2Otg0VTotalMin + ob, 3500u);
+		const int iUnlock = mock.findEventVal(rdna4vrr::kSeg2Otg0MasterLock + ob, 0u, static_cast<size_t>(iLock + 1));
+		assert(iLock >= 0 && iMax > iLock && iMin > iMax && iUnlock > iMin);
+	}
+
+	mock.events.clear();
+	assert(rdna4vrr::updateVrrFixedTargetVTotal(hw, 1u, 3500u, 2199u));
+	{
+		const int iLock = mock.findEventVal(rdna4vrr::kSeg2Otg0MasterLock + ob, 1u);
+		const int iMin = mock.findEventVal(rdna4vrr::kSeg2Otg0VTotalMin + ob, 2199u);
+		const int iMax = mock.findEventVal(rdna4vrr::kSeg2Otg0VTotalMax + ob, 2199u);
+		const int iUnlock = mock.findEventVal(rdna4vrr::kSeg2Otg0MasterLock + ob, 0u, static_cast<size_t>(iLock + 1));
+		assert(iLock >= 0 && iMin > iLock && iMax > iMin && iUnlock > iMax);
 	}
 }
 
@@ -457,6 +816,7 @@ int main() {
 	testVrrTimingBoundsMatrix();
 	testPackets();
 	testHardwareProgramTeardownAndVpgSafety();
+	testLiveOtgMatchAndSafePacingUpdates();
 	printf("dcn_vrr_test: ALL PASS\n");
 	return 0;
 }

@@ -623,11 +623,13 @@ garnet_plugin_load_status_t garnet_plugin_fg_load(
 
 #if GARNET_PLUGIN_HOST_HAS_VULKAN
 static void garnet_plugin_afmf_detach_borrowed(void *dl_handle);
+static void garnet_plugin_metalfx_detach(const garnet_loaded_fg_plugin_t *loaded);
 #endif
 
 void garnet_plugin_fg_unload(garnet_loaded_fg_plugin_t *loaded) {
     if (!loaded) return;
 #if GARNET_PLUGIN_HOST_HAS_VULKAN
+    garnet_plugin_metalfx_detach(loaded);
     if (loaded->dl_handle) garnet_plugin_afmf_detach_borrowed(loaded->dl_handle);
 #endif
     if (loaded->dl_handle) dlclose(loaded->dl_handle);
@@ -721,9 +723,30 @@ static void fill_vk_borrow_from_fx_host(
     vk_out->matrix_rows            = (const void *)fx_host->matrix_rows;
 }
 
+static void garnet_plugin_metalfx_detach(const garnet_loaded_fg_plugin_t *loaded) {
+    pthread_mutex_lock(&g_afmf_slot_mu);
+    if (g_active_metalfx_plugin == loaded) {
+        g_active_metalfx_plugin = NULL;
+    }
+    pthread_mutex_unlock(&g_afmf_slot_mu);
+}
+
 static void *metalfx_adapter_create(const garnet_fx_vk_host_t *host, const garnet_fx_effect_desc_t *desc) {
+    if (!host || !desc) return NULL;
+    const garnet_framegen_v1_t *vtable = NULL;
+    char resource_dir[sizeof(((garnet_loaded_fg_plugin_t *)0)->resource_dir)];
+    char plugin_id[sizeof(((garnet_loaded_fg_plugin_t *)0)->plugin_id)];
+    resource_dir[0] = '\0';
+    plugin_id[0] = '\0';
+    pthread_mutex_lock(&g_afmf_slot_mu);
     const garnet_loaded_fg_plugin_t *loaded = g_active_metalfx_plugin;
-    if (!loaded || !loaded->vtable || !host || !desc) return NULL;
+    if (loaded && loaded->vtable) {
+        vtable = loaded->vtable;
+        snprintf(resource_dir, sizeof(resource_dir), "%s", loaded->resource_dir);
+        snprintf(plugin_id, sizeof(plugin_id), "%s", loaded->plugin_id);
+    }
+    pthread_mutex_unlock(&g_afmf_slot_mu);
+    if (!vtable) return NULL;
     if (!garnet_fg_owner_acquire(GARNET_FG_OWNER_METALFX)) return NULL;
 
     garnet_vk_device_borrow_v1_t vk_borrow;
@@ -732,7 +755,7 @@ static void *metalfx_adapter_create(const garnet_fx_vk_host_t *host, const garne
         .struct_size = (uint32_t)sizeof(fg_host),
         .backend_kind = GARNET_GPU_BACKEND_VULKAN_1_4,
         .vk = &vk_borrow,
-        .bundle_resource_dir = loaded->resource_dir,
+        .bundle_resource_dir = resource_dir,
         .log_message = (garnet_fg_log_fn)host->log_message,
         .log_context = host->log_context,
     };
@@ -748,7 +771,7 @@ static void *metalfx_adapter_create(const garnet_fx_vk_host_t *host, const garne
     if (desc->paired_upscaler_effect) {
         fg_desc.flags |= GARNET_FG_CREATE_PAIRED_UPSCALER;
         fg_desc.paired_upscaler_handle = desc->paired_upscaler_effect;
-        fg_desc.paired_upscaler_plugin_id = loaded->plugin_id;
+        fg_desc.paired_upscaler_plugin_id = plugin_id;
     }
     fg_desc.input_width          = desc->input_extent.width;
     fg_desc.input_height         = desc->input_extent.height;
@@ -763,7 +786,7 @@ static void *metalfx_adapter_create(const garnet_fx_vk_host_t *host, const garne
     fg_desc.color_transfer       = desc->color_transfer;
     fg_desc.max_generated_frames = 1u;
 
-    void *plug_inst = loaded->vtable->create(&fg_host, &fg_desc);
+    void *plug_inst = vtable->create(&fg_host, &fg_desc);
     if (!plug_inst) {
         garnet_fg_owner_release(GARNET_FG_OWNER_METALFX);
         return NULL;
@@ -771,11 +794,11 @@ static void *metalfx_adapter_create(const garnet_fx_vk_host_t *host, const garne
 
     garnet_fg_adapter_inst_t *inst = (garnet_fg_adapter_inst_t *)calloc(1u, sizeof(*inst));
     if (!inst) {
-        loaded->vtable->destroy(plug_inst);
+        vtable->destroy(plug_inst);
         garnet_fg_owner_release(GARNET_FG_OWNER_METALFX);
         return NULL;
     }
-    inst->vtable = loaded->vtable;
+    inst->vtable = vtable;
     inst->plugin_instance = plug_inst;
     inst->interp_t = 0.5f;
     inst->multiplier = 2u;
@@ -876,7 +899,9 @@ bool garnet_plugin_fg_init_provider(
 ) {
     if (!loaded || !loaded->vtable || !out_provider) return false;
     if (!(loaded->vtable->capabilities & GARNET_FG_CAP_ENGINE_ASSISTED)) return false;
+    pthread_mutex_lock(&g_afmf_slot_mu);
     g_active_metalfx_plugin = loaded;
+    pthread_mutex_unlock(&g_afmf_slot_mu);
     memset(out_provider, 0, sizeof(*out_provider));
     out_provider->abi_version = GARNET_FX_PROVIDER_ABI_VERSION_2;
     out_provider->struct_size = (uint32_t)sizeof(*out_provider);

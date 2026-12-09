@@ -64,9 +64,20 @@ chmod 755 "$WORK/mock-kmutil"
 
 cat > "$WORK/mock-pgrep" <<'EOF'
 #!/usr/bin/env bash
-[ "${MOCK_WINDOWSERVER:-1}" = "1" ]
+if [ "${MOCK_WINDOWSERVER:-1}" = "1" ]; then
+    printf '%s\n' "${MOCK_WS_PIDS:-155}"
+    exit 0
+fi
+exit 1
 EOF
 chmod 755 "$WORK/mock-pgrep"
+
+cat > "$WORK/mock-ps" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${MOCK_WS_STATE:-Ss}"
+EOF
+chmod 755 "$WORK/mock-ps"
+export GARNET_PS_BIN="$WORK/mock-ps"
 
 cat > "$WORK/mock-ioreg" <<'EOF'
 #!/usr/bin/env bash
@@ -77,10 +88,34 @@ case "$*" in
             exit 0
         fi
         ;;
+    *GarnetAccelerator*)
+        if [ -n "${MOCK_IOREG_ACCEL_OUT:-}" ]; then
+            cat "$MOCK_IOREG_ACCEL_OUT"
+            exit 0
+        fi
+        ;;
 esac
 cat "$MOCK_IOREG_OUT"
 EOF
 chmod 755 "$WORK/mock-ioreg"
+
+cat > "$WORK/ioreg-accel-armed-ok.out" <<'EOF'
++-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>
+  {
+    "Garnet,Ready" = 1
+    "Garnet,DisplayActive" = Yes
+    "IOAccelDisplayPipeCapabilities" = {"DisplayPipeSupported"=Yes,"TransactionsSupported"=Yes}
+  }
+  +-o IOAccelGarnetSubmitter  <class IOAccelGarnetSubmitter, id 0x100000201>
+EOF
+
+cat > "$WORK/ioreg-accel-headless-ok.out" <<'EOF'
++-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>
+  {
+    "Garnet,Ready" = 1
+    "Garnet,DisplayActive" = No
+  }
+EOF
 
 cat > "$WORK/mock-garnetctl" <<'EOF'
 #!/usr/bin/env bash
@@ -241,7 +276,7 @@ printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km6.out"
 printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg6.out"
 printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg6-pci.out"
 MOCK_NVRAM_STATE="$STATE6" MOCK_NVRAM_LOG="$WORK/nvram6.log" \
-MOCK_KMUTIL_OUT="$WORK/km6.out" MOCK_IOREG_OUT="$WORK/ioreg6.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg6-pci.out" MOCK_CTL_LOG="$WORK/ctl6.log" \
+MOCK_KMUTIL_OUT="$WORK/km6.out" MOCK_IOREG_OUT="$WORK/ioreg6.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg6-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg-accel-armed-ok.out" MOCK_CTL_LOG="$WORK/ctl6.log" \
 MOCK_WINDOWSERVER=1 \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
@@ -389,7 +424,7 @@ printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km11.out"
 printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg11.out"
 printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  | +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg11-pci.out"
 MOCK_NVRAM_REAL="$WORK/mock-nvram" MOCK_NVRAM_STATE="$STATE11" MOCK_NVRAM_LOG="$WORK/nvram11.log" \
-MOCK_KMUTIL_OUT="$WORK/km11.out" MOCK_IOREG_OUT="$WORK/ioreg11.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg11-pci.out" MOCK_CTL_LOG="$WORK/ctl11.log" \
+MOCK_KMUTIL_OUT="$WORK/km11.out" MOCK_IOREG_OUT="$WORK/ioreg11.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg11-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg-accel-armed-ok.out" MOCK_CTL_LOG="$WORK/ctl11.log" \
 MOCK_GT_LOG="$WORK/gt11.log" MOCK_ORDER_LOG="$WORK/order11.log" MOCK_WINDOWSERVER=1 \
 GARNET_NVRAM_BIN="$WORK/mock-nvram-order" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
@@ -510,7 +545,7 @@ printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km16.out"
 printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "READY_HEADLESS"\n' > "$WORK/ioreg16.out"
 printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg16-pci.out"
 MOCK_NVRAM_STATE="$STATE16" MOCK_NVRAM_LOG="$WORK/nvram16.log" \
-MOCK_KMUTIL_OUT="$WORK/km16.out" MOCK_IOREG_OUT="$WORK/ioreg16.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg16-pci.out" MOCK_CTL_LOG="$WORK/ctl16.log" \
+MOCK_KMUTIL_OUT="$WORK/km16.out" MOCK_IOREG_OUT="$WORK/ioreg16.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg16-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg-accel-headless-ok.out" MOCK_CTL_LOG="$WORK/ctl16.log" \
 MOCK_WINDOWSERVER=1 \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
@@ -666,6 +701,7 @@ printf 'media-appex\n' > "$SYS20/Library/GPUBundles/GarnetMediaExtension.appex/C
 printf 'media-appex2\n' > "$SYS20/Library/Application Support/Garnet/GarnetMediaExtension.appex/Contents/MacOS/GarnetMediaExtension"
 printf '{"layer":"afmf"}\n' > "$SYS20/usr/local/share/vulkan/implicit_layer.d/VkLayer_garnet_afmf.json"
 printf '{"layer":"afmf"}\n' > "$SYS20/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
+printf 'afmf-dylib\n' > "$SYS20/usr/local/lib/libgarnet_afmf_layer.dylib"
 printf 'afmf-dylib\n' > "$SYS20/usr/local/lib/libVkLayer_garnet_afmf.dylib"
 
 PATH="$STUB_BIN20:$PATH" RDNA4_DEPLOY_ROOT="$SYS20" \
@@ -680,11 +716,12 @@ for cleaned in \
     "$SYS20/Library/Application Support/Garnet/GarnetMediaExtension.appex" \
     "$SYS20/usr/local/share/vulkan/implicit_layer.d/VkLayer_garnet_afmf.json" \
     "$SYS20/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" \
+    "$SYS20/usr/local/lib/libgarnet_afmf_layer.dylib" \
     "$SYS20/usr/local/lib/libVkLayer_garnet_afmf.dylib"; do
     [ ! -e "$cleaned" ] && [ ! -L "$cleaned" ] || fail "Case 20 left residual artifact after uninstall: $cleaned"
 done
 
-# Case 21: uninstall-native.sh refuses symlinked OpenCL/Audio cleanup path fail-closed.
+# Case 21: uninstall-native.sh refuses symlinked OpenCL/AFMF cleanup paths fail-closed.
 mkdir -p "$WORK/outside21"
 printf 'keep\n' > "$WORK/outside21/keep.txt"
 ln -s "$WORK/outside21/keep.txt" "$SYS20/usr/local/lib/GarnetOpenCL.dylib"
@@ -694,6 +731,15 @@ RDNA4_PLISTBUDDY="$REPO_ROOT/tools/rdna4/tests/plistbuddy-stub.py" \
     bash "$UNINSTALL_SCRIPT" "$ESP20" >/dev/null 2>&1 || rc=$?
 [ "$rc" -ne 0 ] || fail "Case 21 symlinked GarnetOpenCL.dylib must fail closed"
 [ -f "$WORK/outside21/keep.txt" ] || fail "Case 21 modified symlink target"
+rm -f "$SYS20/usr/local/lib/GarnetOpenCL.dylib"
+ln -s "$WORK/outside21/keep.txt" "$SYS20/usr/local/lib/libgarnet_afmf_layer.dylib"
+rc=0
+PATH="$STUB_BIN20:$PATH" RDNA4_DEPLOY_ROOT="$SYS20" \
+RDNA4_PLISTBUDDY="$REPO_ROOT/tools/rdna4/tests/plistbuddy-stub.py" \
+    bash "$UNINSTALL_SCRIPT" "$ESP20" >/dev/null 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || fail "Case 21 symlinked libgarnet_afmf_layer.dylib must fail closed"
+[ -f "$WORK/outside21/keep.txt" ] || fail "Case 21 modified AFMF symlink target"
+rm -f "$SYS20/usr/local/lib/libgarnet_afmf_layer.dylib"
 
 # Case 22: GARNET_WATCHDOG_AUTO_REBOOT=0 preserves counter=1 without rebooting.
 STATE22="$WORK/state22"
@@ -813,7 +859,7 @@ printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km27.out"
 printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "standby"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg27.out"
 printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg27-pci.out"
 MOCK_NVRAM_STATE="$STATE27" MOCK_NVRAM_LOG="$WORK/nvram27.log" MOCK_REBOOT_LOG="$WORK/reboot27.log" \
-MOCK_KMUTIL_OUT="$WORK/km27.out" MOCK_IOREG_OUT="$WORK/ioreg27.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg27-pci.out" MOCK_CTL_LOG="$WORK/ctl27.log" \
+MOCK_KMUTIL_OUT="$WORK/km27.out" MOCK_IOREG_OUT="$WORK/ioreg27.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg27-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg-accel-armed-ok.out" MOCK_CTL_LOG="$WORK/ctl27.log" \
 MOCK_WINDOWSERVER=1 \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_REBOOT_BIN="$WORK/mock-reboot" \
@@ -858,7 +904,7 @@ printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km29.out"
 printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "READY_HEADLESS"\n' > "$WORK/ioreg29.out"
 printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg29-pci.out"
 MOCK_NVRAM_STATE="$STATE29" MOCK_NVRAM_LOG="$WORK/nvram29.log" MOCK_REBOOT_LOG="$WORK/reboot29.log" \
-MOCK_KMUTIL_OUT="$WORK/km29.out" MOCK_IOREG_OUT="$WORK/ioreg29.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg29-pci.out" MOCK_CTL_LOG="$WORK/ctl29.log" \
+MOCK_KMUTIL_OUT="$WORK/km29.out" MOCK_IOREG_OUT="$WORK/ioreg29.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg29-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg-accel-headless-ok.out" MOCK_CTL_LOG="$WORK/ctl29.log" \
 MOCK_WINDOWSERVER=0 \
 GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
 GARNET_REBOOT_BIN="$WORK/mock-reboot" \
@@ -912,4 +958,372 @@ GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=
 [ "$(cat "$STATE31/$WATCHDOG_KEY")" = '1' ] || fail "Case 31 sysctl boot-arg opt-out changed counter"
 [ ! -s "$WORK/reboot31.log" ] || fail "Case 31 sysctl boot-arg opt-out unexpectedly rebooted"
 
-printf 'PASS recover-uninstall-test (31/31 cases)\n'
+# Case 32: Wedged WindowServer in uninterruptible sleep (U state) under ARMED -> parks watchdog to 2 and reboots.
+STATE32="$WORK/state32"
+LOGS32="$WORK/logs32"
+seed "$STATE32" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram32.log"
+: > "$WORK/reboot32.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km32.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg32.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg32-pci.out"
+MOCK_NVRAM_STATE="$STATE32" MOCK_NVRAM_LOG="$WORK/nvram32.log" MOCK_REBOOT_LOG="$WORK/reboot32.log" \
+MOCK_KMUTIL_OUT="$WORK/km32.out" MOCK_IOREG_OUT="$WORK/ioreg32.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg32-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg-accel-armed-ok.out" MOCK_CTL_LOG="$WORK/ctl32.log" \
+MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Us' \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS32" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE32/$WATCHDOG_KEY")" = '2' ] || fail "Case 32 wedged U-state WindowServer did not park watchdog to 2"
+[ "$(wc -l < "$WORK/reboot32.log" | tr -d ' ')" = '1' ] || fail "Case 32 wedged U-state WindowServer did not trigger one-shot reboot"
+
+# Case 33: Garnet,Ready = 0 on GarnetAccelerator under ARMED -> parks watchdog to 2 and reboots.
+STATE33="$WORK/state33"
+LOGS33="$WORK/logs33"
+seed "$STATE33" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram33.log"
+: > "$WORK/reboot33.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km33.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg33.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg33-pci.out"
+cat > "$WORK/ioreg33-accel.out" <<'EOF'
++-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>
+  {
+    "Garnet,Ready" = 0
+    "Garnet,DisplayActive" = Yes
+    "IOAccelDisplayPipeCapabilities" = {"DisplayPipeSupported"=Yes,"TransactionsSupported"=Yes}
+  }
+  +-o IOAccelGarnetSubmitter  <class IOAccelGarnetSubmitter, id 0x100000201>
+EOF
+MOCK_NVRAM_STATE="$STATE33" MOCK_NVRAM_LOG="$WORK/nvram33.log" MOCK_REBOOT_LOG="$WORK/reboot33.log" \
+MOCK_KMUTIL_OUT="$WORK/km33.out" MOCK_IOREG_OUT="$WORK/ioreg33.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg33-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg33-accel.out" MOCK_CTL_LOG="$WORK/ctl33.log" \
+MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Ss' \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS33" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE33/$WATCHDOG_KEY")" = '2' ] || fail "Case 33 Garnet,Ready=0 did not park watchdog to 2"
+[ "$(wc -l < "$WORK/reboot33.log" | tr -d ' ')" = '1' ] || fail "Case 33 Garnet,Ready=0 did not trigger one-shot reboot"
+
+# Case 34: Hollowed display pipe under ARMED (missing DisplayActive / IOAccelDisplayPipeCapabilities) -> parks to 2 and reboots.
+STATE34="$WORK/state34"
+LOGS34="$WORK/logs34"
+seed "$STATE34" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram34.log"
+: > "$WORK/reboot34.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km34.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg34.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg34-pci.out"
+cat > "$WORK/ioreg34-accel.out" <<'EOF'
++-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>
+  {
+    "Garnet,Ready" = 1
+  }
+  +-o IOAccelGarnetSubmitter  <class IOAccelGarnetSubmitter, id 0x100000201>
+EOF
+MOCK_NVRAM_STATE="$STATE34" MOCK_NVRAM_LOG="$WORK/nvram34.log" MOCK_REBOOT_LOG="$WORK/reboot34.log" \
+MOCK_KMUTIL_OUT="$WORK/km34.out" MOCK_IOREG_OUT="$WORK/ioreg34.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg34-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg34-accel.out" MOCK_CTL_LOG="$WORK/ctl34.log" \
+MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Ss' \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS34" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE34/$WATCHDOG_KEY")" = '2' ] || fail "Case 34 missing display-pipe capabilities did not park watchdog to 2"
+[ "$(wc -l < "$WORK/reboot34.log" | tr -d ' ')" = '1' ] || fail "Case 34 missing display-pipe capabilities did not trigger one-shot reboot"
+
+# Case 35: ARMED with no Metal/DisplayPipe user-client attached under GarnetAccelerator -> parks to 2 and reboots.
+STATE35="$WORK/state35"
+LOGS35="$WORK/logs35"
+seed "$STATE35" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram35.log"
+: > "$WORK/reboot35.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km35.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n' > "$WORK/ioreg35.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg35-pci.out"
+cat > "$WORK/ioreg35-accel.out" <<'EOF'
++-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>
+  {
+    "Garnet,Ready" = 1
+    "Garnet,DisplayActive" = Yes
+    "IOAccelDisplayPipeCapabilities" = {"DisplayPipeSupported"=Yes,"TransactionsSupported"=Yes}
+  }
+EOF
+MOCK_NVRAM_STATE="$STATE35" MOCK_NVRAM_LOG="$WORK/nvram35.log" MOCK_REBOOT_LOG="$WORK/reboot35.log" \
+MOCK_KMUTIL_OUT="$WORK/km35.out" MOCK_IOREG_OUT="$WORK/ioreg35.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg35-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg35-accel.out" MOCK_CTL_LOG="$WORK/ctl35.log" \
+MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Ss' \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS35" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE35/$WATCHDOG_KEY")" = '2' ] || fail "Case 35 missing GPU user-client did not park watchdog to 2"
+[ "$(wc -l < "$WORK/reboot35.log" | tr -d ' ')" = '1' ] || fail "Case 35 missing GPU user-client did not trigger one-shot reboot"
+
+# Case 36: READY_HEADLESS with Garnet,Ready = 0 -> parks to 2 and reboots.
+STATE36="$WORK/state36"
+LOGS36="$WORK/logs36"
+seed "$STATE36" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram36.log"
+: > "$WORK/reboot36.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km36.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "READY_HEADLESS"\n' > "$WORK/ioreg36.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg36-pci.out"
+cat > "$WORK/ioreg36-accel.out" <<'EOF'
++-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>
+  {
+    "Garnet,Ready" = 0
+    "Garnet,DisplayActive" = No
+  }
+EOF
+MOCK_NVRAM_STATE="$STATE36" MOCK_NVRAM_LOG="$WORK/nvram36.log" MOCK_REBOOT_LOG="$WORK/reboot36.log" \
+MOCK_KMUTIL_OUT="$WORK/km36.out" MOCK_IOREG_OUT="$WORK/ioreg36.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg36-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg36-accel.out" MOCK_CTL_LOG="$WORK/ctl36.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS36" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE36/$WATCHDOG_KEY")" = '2' ] || fail "Case 36 headless Garnet,Ready=0 did not park watchdog to 2"
+[ "$(wc -l < "$WORK/reboot36.log" | tr -d ' ')" = '1' ] || fail "Case 36 headless Garnet,Ready=0 did not trigger one-shot reboot"
+
+# Case 37: Idle loginwindow WindowServer (Is state) + IOAccelGarnetNativeClient + AutoDisarmCause="none" under ARMED -> healthy, disarms watchdog.
+STATE37="$WORK/state37"
+LOGS37="$WORK/logs37"
+seed "$STATE37" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram37.log"
+: > "$WORK/reboot37.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km37.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n  "Garnet,AutoDisarmCause" = "none"\n' > "$WORK/ioreg37.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg37-pci.out"
+cat > "$WORK/ioreg37-accel.out" <<'EOF'
++-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>
+  {
+    "Garnet,Ready" = 1
+    "Garnet,DisplayActive" = Yes
+    "IOAccelDisplayPipeCapabilities" = {"TransactionsSupported"=Yes,"DisplayPipeSupported"=Yes}
+  }
+  +-o IOAccelGarnetNativeClient  <class IOAccelGarnetNativeClient, id 0x100000202>
+EOF
+MOCK_NVRAM_STATE="$STATE37" MOCK_NVRAM_LOG="$WORK/nvram37.log" MOCK_REBOOT_LOG="$WORK/reboot37.log" \
+MOCK_KMUTIL_OUT="$WORK/km37.out" MOCK_IOREG_OUT="$WORK/ioreg37.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg37-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg37-accel.out" MOCK_CTL_LOG="$WORK/ctl37.log" \
+MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Is' \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS37" \
+GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+assert_absent "$STATE37/$WATCHDOG_KEY"
+[ ! -s "$WORK/reboot37.log" ] || fail "Case 37 idle loginwindow unexpectedly rebooted"
+
+# Case 38: Metal-dead grey screen with ONLY IOAccelDisplayPipeUserClient2 (no IOAccelGarnetSubmitter/NativeClient) -> parks to 2 and triggers one-shot recovery reboot.
+STATE38="$WORK/state38"
+LOGS38="$WORK/logs38"
+seed "$STATE38" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram38.log"
+: > "$WORK/reboot38.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km38.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n  "Garnet,AutoDisarmCause" = "none"\n' > "$WORK/ioreg38.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg38-pci.out"
+cat > "$WORK/ioreg38-accel.out" <<'EOF'
++-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>
+  {
+    "Garnet,Ready" = 1
+    "Garnet,DisplayActive" = Yes
+    "IOAccelDisplayPipeCapabilities" = {"TransactionsSupported"=Yes,"DisplayPipeSupported"=Yes}
+  }
+  +-o IOAccelDisplayPipeUserClient2  <class IOAccelDisplayPipeUserClient2, id 0x100000202>
+EOF
+MOCK_NVRAM_STATE="$STATE38" MOCK_NVRAM_LOG="$WORK/nvram38.log" MOCK_REBOOT_LOG="$WORK/reboot38.log" \
+MOCK_KMUTIL_OUT="$WORK/km38.out" MOCK_IOREG_OUT="$WORK/ioreg38.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg38-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg38-accel.out" MOCK_CTL_LOG="$WORK/ctl38.log" \
+MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Ss' \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS38" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE38/$WATCHDOG_KEY")" = '2' ] || fail "Case 38 DisplayPipe-only client did not park watchdog to 2"
+[ "$(wc -l < "$WORK/reboot38.log" | tr -d ' ')" = '1' ] || fail "Case 38 DisplayPipe-only client did not trigger one-shot reboot"
+
+# Case 39: GarnetDriver reports non-"none" Garnet,AutoDisarmCause ("ws-close") -> unhealthy even with IOAccelGarnetSubmitter; parks to 2 and reboots.
+STATE39="$WORK/state39"
+LOGS39="$WORK/logs39"
+seed "$STATE39" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram39.log"
+: > "$WORK/reboot39.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km39.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n  "Garnet,AutoDisarmCause" = "ws-close"\n' > "$WORK/ioreg39.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg39-pci.out"
+MOCK_NVRAM_STATE="$STATE39" MOCK_NVRAM_LOG="$WORK/nvram39.log" MOCK_REBOOT_LOG="$WORK/reboot39.log" \
+MOCK_KMUTIL_OUT="$WORK/km39.out" MOCK_IOREG_OUT="$WORK/ioreg39.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg39-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg-accel-armed-ok.out" MOCK_CTL_LOG="$WORK/ctl39.log" \
+MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Ss' \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS39" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE39/$WATCHDOG_KEY")" = '2' ] || fail "Case 39 AutoDisarmCause=ws-close did not park watchdog to 2"
+[ "$(wc -l < "$WORK/reboot39.log" | tr -d ' ')" = '1' ] || fail "Case 39 AutoDisarmCause=ws-close did not trigger one-shot reboot"
+
+# Case 40: GarnetDriver reports empty Garnet,AutoDisarmCause ("") -> unhealthy, parks to 2 and reboots.
+STATE40="$WORK/state40"
+LOGS40="$WORK/logs40"
+seed "$STATE40" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram40.log"
+: > "$WORK/reboot40.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km40.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n  "Garnet,AutoDisarmCause" = ""\n' > "$WORK/ioreg40.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg40-pci.out"
+MOCK_NVRAM_STATE="$STATE40" MOCK_NVRAM_LOG="$WORK/nvram40.log" MOCK_REBOOT_LOG="$WORK/reboot40.log" \
+MOCK_KMUTIL_OUT="$WORK/km40.out" MOCK_IOREG_OUT="$WORK/ioreg40.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg40-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg-accel-armed-ok.out" MOCK_CTL_LOG="$WORK/ctl40.log" \
+MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Ss' \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS40" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE40/$WATCHDOG_KEY")" = '2' ] || fail "Case 40 empty AutoDisarmCause did not park watchdog to 2"
+[ "$(wc -l < "$WORK/reboot40.log" | tr -d ' ')" = '1' ] || fail "Case 40 empty AutoDisarmCause did not trigger one-shot reboot"
+
+# Case 41: Post-install Boot #1 (NVRAM already incremented 1 -> 2, Garnet,Watchdog="armed") with Metal-dead desktop -> STILL triggers one-shot recovery reboot.
+STATE41="$WORK/state41"
+LOGS41="$WORK/logs41"
+seed "$STATE41" "$WATCHDOG_KEY" '2'
+: > "$WORK/nvram41.log"
+: > "$WORK/reboot41.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km41.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n  "Garnet,AutoDisarmCause" = "none"\n' > "$WORK/ioreg41.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg41-pci.out"
+MOCK_NVRAM_STATE="$STATE41" MOCK_NVRAM_LOG="$WORK/nvram41.log" MOCK_REBOOT_LOG="$WORK/reboot41.log" \
+MOCK_KMUTIL_OUT="$WORK/km41.out" MOCK_IOREG_OUT="$WORK/ioreg41.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg41-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg38-accel.out" MOCK_CTL_LOG="$WORK/ctl41.log" \
+MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Ss' \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS41" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE41/$WATCHDOG_KEY")" = '2' ] || fail "Case 41 armed Boot #1 at counter=2 lost parked counter"
+[ "$(wc -l < "$WORK/reboot41.log" | tr -d ' ')" = '1' ] || fail "Case 41 armed Boot #1 at counter=2 did not trigger one-shot recovery reboot"
+grep -Fq 'triggering one-shot safe recovery reboot' "$LOGS41/recovery.log" || fail "Case 41 missing recovery reboot log"
+
+# Case 42: Post-install Boot #1 (NVRAM=2, Garnet,Watchdog="armed") reaching healthy desktop -> clears NVRAM back to zero-wear standby (0).
+STATE42="$WORK/state42"
+LOGS42="$WORK/logs42"
+seed "$STATE42" "$WATCHDOG_KEY" '2'
+: > "$WORK/nvram42.log"
+: > "$WORK/reboot42.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km42.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "armed"\n  "Garnet,BootState" = "ARMED"\n  "Garnet,AutoDisarmCause" = "none"\n' > "$WORK/ioreg42.out"
+printf '+-o GFX0@0  <class IOPCIDevice, id 0x100000100>\n  +-o GarnetAccelerator  <class GarnetAccelerator, id 0x100000101>\n' > "$WORK/ioreg42-pci.out"
+MOCK_NVRAM_STATE="$STATE42" MOCK_NVRAM_LOG="$WORK/nvram42.log" MOCK_REBOOT_LOG="$WORK/reboot42.log" \
+MOCK_KMUTIL_OUT="$WORK/km42.out" MOCK_IOREG_OUT="$WORK/ioreg42.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg42-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg-accel-armed-ok.out" MOCK_CTL_LOG="$WORK/ctl42.log" \
+MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Ss' \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS42" \
+GARNET_WATCHDOG_WAIT_SEC=4 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+assert_absent "$STATE42/$WATCHDOG_KEY"
+[ ! -s "$WORK/reboot42.log" ] || fail "Case 42 healthy Boot #1 unexpectedly rebooted"
+grep -Fq 'Disarmed' "$LOGS42/recovery.log" || fail "Case 42 missing disarm log"
+
+# Case 43: Non-armed boot at counter=2 (Garnet,Watchdog absent or not "armed") -> preserves counter=2 and refuses reboot.
+STATE43="$WORK/state43"
+LOGS43="$WORK/logs43"
+seed "$STATE43" "$WATCHDOG_KEY" '2'
+: > "$WORK/nvram43.log"
+: > "$WORK/reboot43.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km43.out"
+printf '+-o GarnetDriver  <class GarnetDriver>\n  "Garnet,Watchdog" = "parked"\n' > "$WORK/ioreg43.out"
+MOCK_NVRAM_STATE="$STATE43" MOCK_NVRAM_LOG="$WORK/nvram43.log" MOCK_REBOOT_LOG="$WORK/reboot43.log" \
+MOCK_KMUTIL_OUT="$WORK/km43.out" MOCK_IOREG_OUT="$WORK/ioreg43.out" MOCK_CTL_LOG="$WORK/ctl43.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS43" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE43/$WATCHDOG_KEY")" = '2' ] || fail "Case 43 non-armed counter=2 changed counter"
+[ ! -s "$WORK/reboot43.log" ] || fail "Case 43 non-armed counter=2 unexpectedly rebooted"
+grep -Fq 'Watchdog preserved (already parked at 2)' "$LOGS43/recovery.log" || fail "Case 43 missing parked preservation log"
+
+# Case 44: recovery uninstall cleans residual GarnetHDAU.kext and SMCGarnetGPU.kext in both /Library/Extensions and EFI/OC/Kexts.
+SYS44="$WORK/sys44"
+ESP44="$WORK/esp44"
+STATE44="$WORK/state44"
+LOGS44="$WORK/logs44"
+mkdir -p "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/MacOS" \
+         "$SYS44/Library/Extensions/SMCGarnetGPU.kext/Contents/MacOS" \
+         "$ESP44/EFI/OC/Kexts/GarnetHDAU.kext/Contents/MacOS" \
+         "$ESP44/EFI/OC/Kexts/SMCGarnetGPU.kext/Contents/MacOS"
+cat > "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.garnet.hdau</string>
+<key>CFBundleExecutable</key><string>GarnetHDAU</string>
+</dict></plist>
+EOF
+cp "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/Info.plist" "$ESP44/EFI/OC/Kexts/GarnetHDAU.kext/Contents/Info.plist"
+cat > "$SYS44/Library/Extensions/SMCGarnetGPU.kext/Contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.garnet.smc</string>
+<key>CFBundleExecutable</key><string>SMCGarnetGPU</string>
+</dict></plist>
+EOF
+cp "$SYS44/Library/Extensions/SMCGarnetGPU.kext/Contents/Info.plist" "$ESP44/EFI/OC/Kexts/SMCGarnetGPU.kext/Contents/Info.plist"
+printf 'hdau\n' > "$SYS44/Library/Extensions/GarnetHDAU.kext/Contents/MacOS/GarnetHDAU"
+printf 'hdau\n' > "$ESP44/EFI/OC/Kexts/GarnetHDAU.kext/Contents/MacOS/GarnetHDAU"
+printf 'smc\n' > "$SYS44/Library/Extensions/SMCGarnetGPU.kext/Contents/MacOS/SMCGarnetGPU"
+printf 'smc\n' > "$ESP44/EFI/OC/Kexts/SMCGarnetGPU.kext/Contents/MacOS/SMCGarnetGPU"
+seed "$STATE44" "$ACTION_KEY" 'uninstall'
+: > "$WORK/nvram44.log"
+: > "$WORK/ctl44.log"
+: > "$WORK/km44.out"
+: > "$WORK/ioreg44.out"
+MOCK_NVRAM_STATE="$STATE44" MOCK_NVRAM_LOG="$WORK/nvram44.log" \
+MOCK_KMUTIL_OUT="$WORK/km44.out" MOCK_IOREG_OUT="$WORK/ioreg44.out" MOCK_CTL_LOG="$WORK/ctl44.log" \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_PLISTBUDDY_BIN="$REPO_ROOT/tools/rdna4/tests/plistbuddy-stub.py" \
+GARNET_SYSROOT="$SYS44" GARNET_RECOVERY_ESP_MOUNT="$ESP44" \
+GARNET_LOGS_DIR="$LOGS44" \
+    bash "$SCRIPT"
+for cleaned44 in \
+    "$SYS44/Library/Extensions/GarnetHDAU.kext" \
+    "$SYS44/Library/Extensions/SMCGarnetGPU.kext" \
+    "$ESP44/EFI/OC/Kexts/GarnetHDAU.kext" \
+    "$ESP44/EFI/OC/Kexts/SMCGarnetGPU.kext"; do
+    [ ! -e "$cleaned44" ] && [ ! -L "$cleaned44" ] || fail "Case 44 left residual kext after recovery uninstall: $cleaned44"
+done
+
+printf 'PASS recover-uninstall-test (44/44 cases)\n'

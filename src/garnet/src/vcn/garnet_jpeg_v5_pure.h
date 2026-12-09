@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
+#include "amd/garnet_boot_default_pure.h"
 extern "C" {
 #endif
 
@@ -82,9 +83,13 @@ extern "C" {
 #define GARNET_JPEG5_MM_CHROMA_BASE0_0      0x41c1u
 #define GARNET_JPEG5_MM_CHROMAV_BASE0_0     0x41c2u
 
-/* Hardware submission stays opt-in via boot-arg garnet-jpeg=1 (default OFF). */
+/* Hardware submission defaults ON; explicit boot-arg garnet-jpeg=0 disables. */
 static inline uint32_t garnet_jpeg_boot_default(int present, uint32_t value) {
-    return (present && value != 0u) ? 1u : 0u;
+#ifdef __cplusplus
+    return garnetboot::on_unless_zero(present != 0, value) ? 1u : 0u;
+#else
+    return (!present || value != 0u) ? 1u : 0u;
+#endif
 }
 
 static inline int garnet_jpeg_hw_admit(int bootArgOn, int vcnReady, int suspended, int hung) {

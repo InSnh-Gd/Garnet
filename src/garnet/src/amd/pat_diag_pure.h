@@ -4,11 +4,13 @@
 //  Pure integer helpers shared between GarnetDriver and host unit tests.
 //  Reports all 8 PAT entries (PA0..PA7), decodes whether PA6 carries
 //  Write-Combining (0x01), and computes bit-exact PA6=WC replacement for
-//  opt-in garnet-pat-wc=1 restoration.
+//  default-ON garnet-pat-wc restoration (garnet-pat-wc=0 disables).
 //
 #pragma once
 
 #include <stdint.h>
+
+#include "garnet_boot_default_pure.h"
 
 namespace garnetpat {
 
@@ -50,7 +52,7 @@ constexpr bool pa6_wc_active(uint64_t msr) {
 }
 
 constexpr bool pat_wc_opt_in(bool present, uint32_t value) {
-    return present && value == 1u;
+    return garnetboot::on_unless_zero(present, value);
 }
 
 // Replace only PA6 byte [55:48] with architectural WC (0x01); leaves PA0..PA5 and PA7 untouched.

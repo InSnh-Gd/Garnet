@@ -21,11 +21,14 @@ CTL_APP=${GARNET_APP_CTL_BIN:-/Applications/Garnet.app/Contents/Resources/garnet
 LOGS_DIR=${GARNET_LOGS_DIR:-/Library/Logs/Garnet}
 SYSROOT=${GARNET_SYSROOT:-/}
 PGREP_BIN=${GARNET_PGREP_BIN:-/usr/bin/pgrep}
+PS_BIN=${GARNET_PS_BIN:-/bin/ps}
 IOREG_BIN=${GARNET_IOREG_BIN:-/usr/sbin/ioreg}
 PLISTBUDDY_BIN=${GARNET_PLISTBUDDY_BIN:-/usr/libexec/PlistBuddy}
 WATCHDOG_WAIT_SEC=${GARNET_WATCHDOG_WAIT_SEC:-60}
 WATCHDOG_POLL_SEC=${GARNET_WATCHDOG_POLL_SEC:-2}
 WATCHDOG_DWELL_SEC=${GARNET_WATCHDOG_DWELL_SEC:-15}
+WATCHDOG_DWELL_GRACE_POLLS=${GARNET_WATCHDOG_DWELL_GRACE_POLLS:-5}
+WATCHDOG_WS_U_RETRIES=${GARNET_WATCHDOG_WS_U_RETRIES:-3}
 WATCHDOG_AUTO_REBOOT=${GARNET_WATCHDOG_AUTO_REBOOT:-1}
 
 LOG_FILE=""
@@ -79,8 +82,42 @@ driver_attached() {
     [ -n "$ioreg_out" ]
 }
 
+windowserver_responsive() {
+    local ws_pids ws_pid ws_state found=0 try
+    ws_pids=$("$PGREP_BIN" -x WindowServer 2>/dev/null || true)
+    [ -n "$ws_pids" ] || return 1
+    for ws_pid in $ws_pids; do
+        case "$ws_pid" in
+            ''|*[!0-9]*) return 1 ;;
+        esac
+        found=1
+        try=0
+        while :; do
+            ws_state=$("$PS_BIN" -o state= -p "$ws_pid" 2>/dev/null || true)
+            ws_state=$(printf '%s' "$ws_state" | tr -d '[:space:]')
+            # Reject gone, zombie (Z), or stopped (T) immediately; require sustained
+            # uninterruptible sleep (U) across consecutive samples so brief kernel
+            # modeset/IOKit calls do not trigger false watchdog reboots.
+            case "$ws_state" in
+                ''|Z*|T*) return 1 ;;
+                U*)
+                    try=$((try + 1))
+                    if [ "$try" -ge "$WATCHDOG_WS_U_RETRIES" ]; then
+                        return 1
+                    fi
+                    if [ "$WATCHDOG_POLL_SEC" -gt 0 ]; then
+                        sleep 1
+                    fi
+                    ;;
+                *) break ;;
+            esac
+        done
+    done
+    [ "$found" -eq 1 ]
+}
+
 healthy_accelerated_desktop() {
-    local loaded ioreg_out pci_out
+    local loaded ioreg_out pci_out accel_out auto_disarm_cause boot_armed=0
     loaded=$("$KMUTIL_BIN" showloaded --list-only 2>/dev/null || true)
     printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.driver([[:space:]]|$)' || return 1
     printf '%s\n' "$loaded" | grep -Eq '(^|[[:space:]])org\.garnet\.accel([[:space:]]|$)' || return 1
@@ -89,8 +126,25 @@ healthy_accelerated_desktop() {
     if printf '%s\n' "$ioreg_out" | grep -Eq '(STOP LATCHED|Garnet,TeardownQuarantined|Garnet,Hung"? *= *Yes|"Garnet,Watchdog" *= *"bypassed")'; then
         return 1
     fi
+    if printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,AutoDisarmCause"[[:space:]]*='; then
+        auto_disarm_cause=$(printf '%s\n' "$ioreg_out" | awk '
+            /"Garnet,AutoDisarmCause"[[:space:]]*=/ {
+                line = $0
+                sub(/^.*"Garnet,AutoDisarmCause"[[:space:]]*=[[:space:]]*/, "", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                if (line ~ /^".*"$/) {
+                    sub(/^"/, "", line)
+                    sub(/"$/, "", line)
+                }
+                print line
+                exit
+            }
+        ')
+        [ "$auto_disarm_cause" = "none" ] || return 1
+    fi
     if printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,BootState"[[:space:]]*=[[:space:]]*"ARMED"'; then
-        "$PGREP_BIN" -x WindowServer >/dev/null 2>&1 || return 1
+        boot_armed=1
+        windowserver_responsive || return 1
     elif ! printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,BootState"[[:space:]]*=[[:space:]]*"READY_HEADLESS"'; then
         return 1
     fi
@@ -101,6 +155,15 @@ healthy_accelerated_desktop() {
         in_pci && /^  (\| )?\+-o .*<class GarnetAccelerator[,>]/ { ok = 1 }
         END { exit !ok }
     ' || return 1
+    accel_out=$("$IOREG_BIN" -rc GarnetAccelerator -d 3 2>/dev/null || true)
+    [ -n "$accel_out" ] || return 1
+    printf '%s\n' "$accel_out" | grep -Eq '"Garnet,Ready"[[:space:]]*=[[:space:]]*1([^0-9]|$)' || return 1
+    if [ "$boot_armed" -eq 1 ]; then
+        printf '%s\n' "$accel_out" | grep -Eq '"Garnet,DisplayActive"[[:space:]]*=[[:space:]]*(Yes|true|1)([^0-9A-Za-z_]|$)' || return 1
+        printf '%s\n' "$accel_out" | grep -Eq '"IOAccelDisplayPipeCapabilities"' || return 1
+        printf '%s\n' "$accel_out" | grep -Eq '"DisplayPipeSupported"[[:space:]]*=[[:space:]]*(Yes|true|1)([^0-9A-Za-z_]|$)' || return 1
+        printf '%s\n' "$accel_out" | grep -Eq '<class (IOAccelGarnetSubmitter|IOAccelGarnetNativeClient)[,>]' || return 1
+    fi
     return 0
 }
 
@@ -176,6 +239,56 @@ cleanup_residual_vadriver() {
     return 0
 }
 
+cleanup_residual_managed_kext() {
+    local kext_path=$1 expected_id=$2 expected_exec=$3 label=$4
+    local sys_prefix="" plist_path bid exec_name backups_root bak_dir
+    if [ "$SYSROOT" != "/" ]; then
+        sys_prefix="${SYSROOT%/}"
+    fi
+    if [ ! -e "$kext_path" ] && [ ! -L "$kext_path" ]; then
+        return 0
+    fi
+    if [ -L "$kext_path" ] || [ ! -d "$kext_path" ]; then
+        log_line "ERROR: Refusing symbolic-link or non-directory $kext_path during recovery uninstall"
+        return 1
+    fi
+    plist_path="$kext_path/Contents/Info.plist"
+    if [ -L "$kext_path/Contents" ] || [ -L "$plist_path" ] || [ ! -f "$plist_path" ]; then
+        log_line "ERROR: Invalid $label plist at $kext_path"
+        return 1
+    fi
+    bid=$("$PLISTBUDDY_BIN" -c 'Print :CFBundleIdentifier' "$plist_path" 2>/dev/null || true)
+    exec_name=$("$PLISTBUDDY_BIN" -c 'Print :CFBundleExecutable' "$plist_path" 2>/dev/null || true)
+    if [ "$bid" != "$expected_id" ] || [ "$exec_name" != "$expected_exec" ]; then
+        log_line "ERROR: Refusing foreign bundle at $kext_path (CFBundleIdentifier=${bid:-<none>}, CFBundleExecutable=${exec_name:-<none>})"
+        return 1
+    fi
+    backups_root="${sys_prefix}/Library/Application Support/Garnet/backups"
+    if [ -L "${sys_prefix}/Library/Application Support/Garnet" ] || [ -L "$backups_root" ]; then
+        log_line "ERROR: Refusing symbolic-link backups directory: $backups_root"
+        return 1
+    fi
+    mkdir -p "$backups_root"
+    bak_dir=$(mktemp -d "$backups_root/recovery-kext.XXXXXXXX") || return 1
+    mv "$kext_path" "$bak_dir/$(basename "$kext_path")" || return 1
+    log_line "Backed up and removed residual $kext_path -> $bak_dir/$(basename "$kext_path")"
+    return 0
+}
+
+cleanup_residual_hdau_and_smc() {
+    local sys_prefix="" esp_mount="${GARNET_RECOVERY_ESP_MOUNT:-}"
+    if [ "$SYSROOT" != "/" ]; then
+        sys_prefix="${SYSROOT%/}"
+    fi
+    cleanup_residual_managed_kext "${sys_prefix}/Library/Extensions/GarnetHDAU.kext" "org.garnet.hdau" "GarnetHDAU" "GarnetHDAU.kext" || return 1
+    cleanup_residual_managed_kext "${sys_prefix}/Library/Extensions/SMCGarnetGPU.kext" "org.garnet.smc" "SMCGarnetGPU" "SMCGarnetGPU.kext" || return 1
+    if [ -n "$esp_mount" ] && [ ! -L "$esp_mount" ] && [ -d "$esp_mount/EFI/OC/Kexts" ] && [ ! -L "$esp_mount/EFI/OC/Kexts" ]; then
+        cleanup_residual_managed_kext "$esp_mount/EFI/OC/Kexts/GarnetHDAU.kext" "org.garnet.hdau" "GarnetHDAU" "ESP GarnetHDAU.kext" || return 1
+        cleanup_residual_managed_kext "$esp_mount/EFI/OC/Kexts/SMCGarnetGPU.kext" "org.garnet.smc" "SMCGarnetGPU" "ESP SMCGarnetGPU.kext" || return 1
+    fi
+    return 0
+}
+
 run_uninstall_phase() {
     local esp_status
     prepare_logs || exit 1
@@ -222,6 +335,10 @@ run_uninstall_phase() {
         log_line "ERROR: residual GarnetVADriver.bundle cleanup failed"
         exit 1
     fi
+    if ! cleanup_residual_hdau_and_smc; then
+        log_line "ERROR: residual GarnetHDAU/SMCGarnetGPU cleanup failed"
+        exit 1
+    fi
 
     local now esp_modified next_step
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -255,6 +372,12 @@ driver_watchdog_standby() {
     local ioreg_out
     ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
     printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,Watchdog"[[:space:]]*=[[:space:]]*"standby"'
+}
+
+driver_watchdog_armed() {
+    local ioreg_out
+    ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
+    printf '%s\n' "$ioreg_out" | grep -Eq '"Garnet,Watchdog"[[:space:]]*=[[:space:]]*"armed"'
 }
 
 active_boot_args() {
@@ -303,7 +426,7 @@ park_and_recover_reboot() {
         log_line "Watchdog preserved (auto-reboot disabled): $reason"
         return 0
     fi
-    if [ "$cur_wd" -ge 2 ]; then
+    if [ "$cur_wd" -ge 2 ] && ! driver_watchdog_armed; then
         log_line "Watchdog preserved (already parked at $cur_wd): $reason"
         return 0
     fi
@@ -376,7 +499,18 @@ run_watchdog_phase() {
     if [ "$WATCHDOG_DWELL_SEC" -gt 0 ]; then
         sleep "$WATCHDOG_DWELL_SEC"
     fi
-    if ! healthy_accelerated_desktop; then
+    local dwell_ok=0 dwell_try=0
+    while [ "$dwell_try" -lt "$WATCHDOG_DWELL_GRACE_POLLS" ]; do
+        if healthy_accelerated_desktop; then
+            dwell_ok=1
+            break
+        fi
+        dwell_try=$((dwell_try + 1))
+        if [ "$dwell_try" -lt "$WATCHDOG_DWELL_GRACE_POLLS" ] && [ "$WATCHDOG_POLL_SEC" -gt 0 ]; then
+            sleep "$WATCHDOG_POLL_SEC"
+        fi
+    done
+    if [ "$dwell_ok" -ne 1 ]; then
         if [ "$standby" -eq 1 ]; then
             prepare_logs || exit 1
         fi

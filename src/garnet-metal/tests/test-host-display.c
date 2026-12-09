@@ -1,5 +1,5 @@
 /*
- * test-host-display.c - Clean-room C11 behavioral tests for pitch alignment,
+ * test-host-display.c - C11 behavioral tests for pitch alignment,
  * texture transfer bounds, display commit tracking, CRC32 row-sampled diff,
  * and plane geometry overflow/bounds checks.
  */
@@ -50,6 +50,7 @@ int main(void) {
     /* 5. Plane geometry validation & overflow rejection. */
     gm_plane_geom_t pg = {
         .width = 64u, .height = 32u, .bytes_per_row = 256u, .offset = 0u, .total_bytes = 8192u,
+        .bytes_per_element = 4u, .texture_width = 64u, .texture_height = 32u,
     };
     uint64_t req = 0u;
     assert(gm_plane_validate(&pg, 4u, &req) && req == 8192u);
@@ -58,6 +59,25 @@ int main(void) {
     pg.total_bytes = UINT64_MAX;
     pg.width = UINT32_MAX;
     assert(!gm_plane_validate(&pg, 4u, &req));
+
+    pg = (gm_plane_geom_t){
+        .width = 320u, .height = 576u, .bytes_per_row = 1280u,
+        .offset = 4096u, .total_bytes = 4096u + 1280u * 576u,
+        .bytes_per_element = 4u, .texture_width = 308u, .texture_height = 514u,
+    };
+    assert(gm_plane_validate(&pg, 4u, &req) && req == 1280u * 514u);
+    pg.texture_width = 321u;
+    assert(!gm_plane_validate(&pg, 4u, &req));
+    pg.texture_width = 308u;
+    assert(!gm_plane_validate(&pg, 2u, &req));
+
+    const uint8_t surface[] = {1, 2, 3, 0xac, 4, 5, 6, 0xdb};
+    uint8_t staging[sizeof surface];
+    memset(staging, 0xcc, sizeof staging);
+    gm_plane_copy_rows(staging, surface, 3, 4, 2);
+    assert(!memcmp(staging, (uint8_t[]){1, 2, 3, 0xcc, 4, 5, 6, 0xcc}, sizeof staging));
+    gm_plane_copy_rows(staging, surface, 4, 4, 2);
+    assert(!memcmp(staging, surface, sizeof staging));
 
     printf("PASS test-host-display\n");
     return 0;

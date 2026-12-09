@@ -56,7 +56,7 @@
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)off;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d atOffset:(NSUInteger)off;
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)al;
-- (NSUInteger)setPurgeableState:(NSUInteger)st;
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)st;
 - (id)device;
 - (NSString *)label;
 - (void)setLabel:(NSString *)l;
@@ -340,7 +340,7 @@ static const rdna4_sparse_vk_fn_t *rdna4_sparse_vk_fns(void) {
             fns.queueBindSparse = (PFN_vkQueueBindSparse)vkGetDeviceProcAddr(RDNA4R.dev, "vkQueueBindSparse");
             fns.getImageSparseMemReqs = (PFN_vkGetImageSparseMemoryRequirements)vkGetDeviceProcAddr(RDNA4R.dev, "vkGetImageSparseMemoryRequirements");
         }
-        if (rdna4_gipa && RDNA4R.inst) {
+        if (RDNA4R.coreDev.vk.get_instance_proc_addr != NULL && RDNA4R.inst) {
             if (!fns.queueBindSparse)
                 fns.queueBindSparse = (PFN_vkQueueBindSparse)rdna4_gipa(RDNA4R.inst, "vkQueueBindSparse");
             if (!fns.getImageSparseMemReqs)
@@ -678,7 +678,7 @@ RDNA4_DNR(RDNA4SparseHeap)
     (void)alignBytes;
     return [_pool availableBytes];
 }
-- (NSUInteger)setPurgeableState:(NSUInteger)nextState {
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)nextState {
     NSUInteger prev = _purge;
     if (nextState >= 2 && nextState <= 4) _purge = nextState;
     return prev;
@@ -838,15 +838,9 @@ GARNET_INTERNAL __attribute__((unused)) id rdna4_sparse_heap_new(id dev, MTLHeap
         }
     }
 
+    [self gmPopulateDescFields:d heap:nil];
     _dev = dev;
-    _w = d.width;
-    _h = d.height;
-    _pf = d.pixelFormat;
     _fmt = plan.fmt;
-    _usage = d.usage;
-    _layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    _swz = d.swizzle;
-    _opts = ((NSUInteger)d.storageMode << 4) | (NSUInteger)d.cpuCacheMode | ((NSUInteger)d.hazardTrackingMode << 8);
     _is1D = plan.is1D;
     _arr1D = plan.arr1D;
     _layers = plan.td.layersIvar;
@@ -1688,10 +1682,12 @@ static bool rdna4_sparse_buf_bind_push(const VkSparseMemoryBind *bind, void *ctx
     _spPools = [NSMutableSet set];
     pthread_mutex_init(&_spBufMu, NULL);
     _spBufMuInit = YES;
+    rdna4_buf_reg_add(self);
     return self;
 }
 
 - (void)dealloc {
+    rdna4_buf_reg_remove(self);
     if (_spBufMuInit) pthread_mutex_lock(&_spBufMu);
     rdna4mtl4_sparse_buf_destroy(&_spBufState);
     if (_spBufMuInit) {
@@ -1974,7 +1970,7 @@ RDNA4_DNR(RDNA4ResourceStateEncoder)
                 }
                 RDNA4Buffer *stg = [[RDNA4Buffer alloc] initWithDevice:[op->indirectBuf device]
                                                                 length:sizeof(rawArgs)
-                                                               options:MTLResourceStorageModeShared
+                                                               options:MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED
                                                                  error:actionErr];
                 if (!stg || ![stg contents]) {
                     if (actionErr && !*actionErr)

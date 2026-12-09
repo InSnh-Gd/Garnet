@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "mock_vk_device.h"
+#include "core/gm_command_sched.h"
 #include "core/gm_managed_lifecycle.h"
 
 static int g_sync_copy_calls = 0;
@@ -78,6 +79,7 @@ static void test_vram_counter_isolation_and_heap_placement(void) {
 static void test_managed_adaptive_promotion_bda_and_hysteresis(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -138,7 +140,13 @@ static void test_managed_adaptive_promotion_bda_and_hysteresis(void) {
     assert(gm_managed_demote_to_gtt(&mgr, &b1, 0ull, mv.mock_clock_ns, mock_sync_copy, NULL) == VK_ERROR_NOT_PERMITTED_KHR);
     b1.in_encode_segment = false;
 
-    /* 85%/70% Hysteresis sweep: push vram_alloc_total above 85% high watermark. */
+    /* 85%/70% Hysteresis sweep: push vram_alloc_total above 85% high watermark.
+     * Drain b2's initial promotion upload first (simulating the GPU pass that uploaded & wrote b2);
+     * buffers with unflushed host dirty ranges MUST NOT be demoted (prevents overwriting host writes). */
+    assert(b2.dirty.count > 0u);
+    assert(gm_managed_demote_to_gtt(&mgr, &b2, 0ull, mv.mock_clock_ns, mock_sync_copy, NULL) == VK_ERROR_NOT_PERMITTED_KHR);
+    garnet_managed_range_t drained[4];
+    assert(gm_managed_drain_buf_dirty(&mgr, &b2, drained, 4u) > 0u);
     b2.vram_dirty_for_host = true; /* Pass 2 dirty sync candidate */
     atomic_store(&b3.last_use_serial, 99ull); /* In-flight: MUST be skipped when completed=10 */
     uint64_t high_wm = gm_managed_high_watermark(ws8);
@@ -172,6 +180,47 @@ static void test_managed_adaptive_promotion_bda_and_hysteresis(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_managed_background_clean_only_sweep(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+    gm_managed_mgr_t mgr;
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+
+    gm_managed_buf_t b_clean, b_dirty;
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b_clean) == VK_SUCCESS);
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b_dirty) == VK_SUCCESS);
+    assert(gm_managed_promote_vram(&mgr, &b_clean, mv.mock_clock_ns) == VK_SUCCESS);
+    assert(gm_managed_promote_vram(&mgr, &b_dirty, mv.mock_clock_ns) == VK_SUCCESS);
+    b_dirty.vram_dirty_for_host = true;
+
+    /* Below high watermark and non-emergency: no-op. */
+    mv.mock_clock_ns += UINT64_C(300000000);
+    assert(gm_managed_sweep_demote(&mgr, 10ull, mv.mock_clock_ns, false, NULL, NULL) == 0u);
+    assert(b_clean.managed_dual && b_dirty.managed_dual);
+
+    /* Emergency / CRITICAL pressure with NULL sync_fn: demotes clean >=250ms idle buffer only. */
+    assert(gm_managed_sweep_demote(&mgr, 10ull, mv.mock_clock_ns, true, NULL, NULL) == 1u);
+    assert(!b_clean.managed_dual && b_clean.active_buf == b_clean.shadow_buf);
+    assert(b_dirty.managed_dual);
+
+    gm_managed_buf_destroy(&mgr, &b_clean, 0ull);
+    gm_managed_buf_destroy(&mgr, &b_dirty, 0ull);
+    gm_managed_mgr_destroy(&mgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 static void test_managed_killswitches(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
@@ -189,12 +238,31 @@ static void test_managed_killswitches(void) {
     gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
     assert(!mgr.dualcopy_enabled);
 
+    /* 256 KiB Managed buffer suballocates from a GTT slab and reuses the same slab on free. */
     gm_managed_buf_t b;
     assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b) == VK_SUCCESS);
     assert(gm_managed_on_pre_encode_touch(&mgr, &b, true, true, mv.mock_clock_ns) == GM_PROMOTE_NONE);
-    assert(!b.managed_dual);
-
+    assert(!b.managed_dual && b.shadow_mem.pooled);
+    VkDeviceMemory first_slab_mem = b.shadow_mem.mem;
     gm_managed_buf_destroy(&mgr, &b, 0ull);
+
+    gm_managed_buf_t b2;
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b2) == VK_SUCCESS);
+    assert(b2.shadow_mem.pooled && b2.shadow_mem.mem == first_slab_mem && b2.contents != NULL);
+    gm_managed_buf_destroy(&mgr, &b2, 0ull);
+
+    /* 512 KiB Managed buffer (> 256 KiB slab cap) uses standalone GTT memory and recycles cleanly. */
+    gm_managed_buf_t b3;
+    assert(gm_managed_buf_create(&mgr, 512ull << 10, false, NULL, &b3) == VK_SUCCESS);
+    assert(!b3.shadow_mem.pooled);
+    VkDeviceMemory first_shadow_mem = b3.shadow_mem.mem;
+    gm_managed_buf_destroy(&mgr, &b3, 0ull);
+    assert(pool.nrecycled == 1u);
+
+    gm_managed_buf_t b4;
+    assert(gm_managed_buf_create(&mgr, 512ull << 10, false, NULL, &b4) == VK_SUCCESS);
+    assert(b4.shadow_mem.mem == first_shadow_mem && b4.contents != NULL);
+    gm_managed_buf_destroy(&mgr, &b4, 0ull);
     gm_managed_mgr_destroy(&mgr);
     gm_memory_pool_destroy(&pool);
     gm_vk_device_close(&dev);
@@ -276,6 +344,99 @@ static void test_shared_vram_large_buffer_and_oom_fallback(void) {
     assert(!a2.is_device_local && fell_back);
     gm_memory_pool_free(&pool, &a2, 0ull);
 
+    /* Bidirectional OOM spill: GTT primary (<1.5 MiB) spills to BAR0 VRAM when GTT returns OOM. */
+    mv.inject_oom_countdown = 1;
+    gm_mem_alloc_t a_spill;
+    fell_back = false;
+    assert(gm_memory_pool_alloc_shared_buffer_mode(&pool, UINT32_MAX, true, GM_STORAGE_SHARED,
+                                                   (1ull << 20), 4096ull, GM_SHARED_VRAM_AUTO,
+                                                   false, &a_spill, &fell_back) == VK_SUCCESS);
+    assert(a_spill.is_device_local && fell_back);
+    gm_memory_pool_free(&pool, &a_spill, 0ull);
+
+    /* Tiered auto mode on Full-BAR: <1.5 MiB stays GTT, >=1.5 MiB (incl. 2 MiB & in_heap) prefers BAR0 VRAM. */
+    gm_shared_buf_plan_t small_auto = gm_buffer_plan_shared_placement_mode(
+        &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, (1ull << 20), GM_SHARED_VRAM_AUTO);
+    assert(small_auto.strategy == GM_BUF_PLACE_POOL_GTT && small_auto.allow_oom_fallback &&
+           small_auto.vram_host_mem_type >= 0);
+    gm_shared_buf_plan_t two_mib_auto = gm_buffer_plan_shared_placement_mode(
+        &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, (2ull << 20), GM_SHARED_VRAM_AUTO);
+    assert(two_mib_auto.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST && two_mib_auto.allow_oom_fallback);
+    gm_shared_buf_plan_t large_heap_auto = gm_buffer_plan_shared_placement_mode(
+        &dev, 0ull, UINT32_MAX, true, GM_STORAGE_SHARED, (485ull << 20), GM_SHARED_VRAM_AUTO);
+    assert(large_heap_auto.strategy == GM_BUF_PLACE_VRAM_HOST_FIRST && large_heap_auto.allow_oom_fallback);
+
+    /* Hard GARNET_SHARED_VRAM=0 kill-switch (FORCE_OFF): zero BAR0 spill on both buffers and heaps. */
+    gm_shared_buf_plan_t off_plan = gm_buffer_plan_shared_placement_mode(
+        &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, (2ull << 20), GM_SHARED_VRAM_FORCE_OFF);
+    assert(off_plan.strategy == GM_BUF_PLACE_POOL_GTT && !off_plan.allow_oom_fallback &&
+           off_plan.vram_host_mem_type < 0);
+    dev.bar.shared_vram_mode = GM_SHARED_VRAM_FORCE_OFF;
+    gm_heap_placement_t hp_off = gm_heap_plan_placement(&dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 64ull << 20);
+    assert(hp_off.valid && !hp_off.use_device_local_vram && hp_off.fallback_mem_type < 0);
+
+    /* Large Shared MTLHeap prefers BAR0 VRAM in auto mode with GTT fallback, bounded by 90% budget & single_cap. */
+    dev.bar.shared_vram_mode = GM_SHARED_VRAM_AUTO;
+    gm_heap_placement_t hp_large = gm_heap_plan_placement(&dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 64ull << 20);
+    assert(hp_large.valid && hp_large.use_device_local_vram && hp_large.fallback_mem_type >= 0);
+    gm_heap_placement_t hp_small = gm_heap_plan_placement(&dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 1ull << 20);
+    assert(hp_small.valid && !hp_small.use_device_local_vram && hp_small.fallback_mem_type >= 0);
+    gm_heap_placement_t hp_2m = gm_heap_plan_placement(&dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 2ull << 20);
+    assert(hp_2m.valid && hp_2m.use_device_local_vram && hp_2m.fallback_mem_type >= 0);
+    /* Over 90% VRAM budget (16 GiB * 0.9 = 14.4 GiB): neither primary nor fallback targets BAR0 VRAM. */
+    gm_heap_placement_t hp_over_budget = gm_heap_plan_placement_budgeted(
+        &dev, (14ull << 30) + (512ull << 20), GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 64ull << 20);
+    assert(hp_over_budget.valid && !hp_over_budget.use_device_local_vram && hp_over_budget.fallback_mem_type < 0);
+    /* Over single_cap (8 GiB on 16 GiB VRAM): stays GTT with no BAR0 fallback. */
+    gm_heap_placement_t hp_over_cap = gm_heap_plan_placement_budgeted(
+        &dev, 0ull, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 9ull << 30);
+    assert(hp_over_cap.valid && !hp_over_cap.use_device_local_vram && hp_over_cap.fallback_mem_type < 0);
+
+    dev.is_ws = true;
+    gm_shared_buf_plan_t ws_auto = gm_buffer_plan_shared_placement_mode(
+        &dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, (485ull << 20), GM_SHARED_VRAM_AUTO);
+    assert(ws_auto.strategy == GM_BUF_PLACE_HOST_IMPORT_GTT && !ws_auto.allow_oom_fallback);
+    gm_heap_placement_t hp_ws = gm_heap_plan_placement(&dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 64ull << 20);
+    assert(hp_ws.valid && !hp_ws.use_device_local_vram && hp_ws.fallback_mem_type < 0);
+    dev.is_ws = false;
+
+    /* Internal CPU-readback/staging buffers (RDNA4_OPT_HOST_CACHED -> GM_SHARED_VRAM_FORCE_OFF)
+     * must stay strictly in HOST_CACHED GTT even for >= 1536 KiB (e.g. 7860 KiB writeback) under
+     * both AUTO and FORCE_ON device policies, while user >= 1536 KiB Shared buffers still land in
+     * BAR0 VRAM. */
+    {
+        const uint64_t staging_bytes = 7860ull << 10;
+        const gm_shared_vram_mode_t saved_mode = dev.bar.shared_vram_mode;
+        const gm_shared_vram_mode_t dev_modes[2] = { GM_SHARED_VRAM_AUTO, GM_SHARED_VRAM_FORCE_ON };
+        for (size_t mi = 0u; mi < 2u; ++mi) {
+            dev.bar.shared_vram_mode = dev_modes[mi];
+            uint64_t vram_before = atomic_load(&pool.vram_alloc_total);
+            gm_mem_alloc_t stg_alloc;
+            bool stg_fb = false;
+            assert(gm_memory_pool_alloc_shared_buffer_mode(
+                &pool, UINT32_MAX, false, GM_STORAGE_SHARED, staging_bytes, 256ull,
+                GM_SHARED_VRAM_FORCE_OFF, false, &stg_alloc, &stg_fb) == VK_SUCCESS);
+            assert(!stg_alloc.is_device_local && !stg_fb);
+            assert((dev.mem_props.memoryTypes[stg_alloc.mem_type].propertyFlags &
+                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u);
+            assert(atomic_load(&pool.vram_alloc_total) == vram_before);
+
+            gm_mem_alloc_t user_alloc;
+            bool user_fb = false;
+            assert(gm_memory_pool_alloc_shared_buffer_mode(
+                &pool, UINT32_MAX, false, GM_STORAGE_SHARED, staging_bytes, 256ull,
+                dev.bar.shared_vram_mode, false, &user_alloc, &user_fb) == VK_SUCCESS);
+            assert(user_alloc.is_device_local && !user_fb);
+            if (!user_alloc.reused) {
+                assert(atomic_load(&pool.vram_alloc_total) == vram_before + staging_bytes);
+            }
+
+            gm_memory_pool_free(&pool, &user_alloc, 0ull);
+            gm_memory_pool_free(&pool, &stg_alloc, 0ull);
+        }
+        dev.bar.shared_vram_mode = saved_mode;
+    }
+
     /* Small-BAR stays strictly on host-import GTT even with GARNET_SHARED_VRAM=1. */
     dev.bar.full_bar = false;
     gm_shared_buf_plan_t small_plan = gm_buffer_plan_shared_placement(
@@ -284,6 +445,35 @@ static void test_shared_vram_large_buffer_and_oom_fallback(void) {
 
     gm_memory_pool_destroy(&pool);
     gm_vk_device_close(&dev);
+
+    /* Strict GARNET_SHARED_VRAM env parsing: invalid value fails closed, and is_ws clears opt_in. */
+    mock_vk_set_env(&mv, "GARNET_SHARED_VRAM", "off");
+    gm_vk_device_t dev_bad_env;
+    assert(gm_vk_device_open(&dev_bad_env, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev_bad_env.bar.full_bar);
+    assert(dev_bad_env.bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF);
+    assert(!dev_bad_env.bar.shared_vram_opt_in);
+    gm_vk_device_close(&dev_bad_env);
+
+    mock_vk_set_env(&mv, "GARNET_SHARED_VRAM", "1");
+    gm_vk_device_t dev_ws_env;
+    assert(gm_vk_device_open(&dev_ws_env, &vk, &plat, true) == VK_SUCCESS);
+    assert(dev_ws_env.bar.full_bar);
+    /* WindowServer ignores proactive GARNET_SHARED_VRAM=1 (opt_in stays false), keeping
+     * steady-state allocations in HOST_CACHED GTT while allowing BAR0 spill on GTT OOM. */
+    assert(dev_ws_env.bar.shared_vram_mode == GM_SHARED_VRAM_GTT_PREFER_FALLBACK);
+    assert(!dev_ws_env.bar.shared_vram_opt_in);
+    gm_vk_device_close(&dev_ws_env);
+
+    /* Explicit GARNET_SHARED_VRAM=0 kill-switch forces WS strictly fail-closed (no BAR0 spill). */
+    mock_vk_set_env(&mv, "GARNET_SHARED_VRAM", "0");
+    gm_vk_device_t dev_ws_off;
+    assert(gm_vk_device_open(&dev_ws_off, &vk, &plat, true) == VK_SUCCESS);
+    assert(dev_ws_off.bar.full_bar);
+    assert(dev_ws_off.bar.shared_vram_mode == GM_SHARED_VRAM_FORCE_OFF);
+    assert(!dev_ws_off.bar.shared_vram_opt_in);
+    gm_vk_device_close(&dev_ws_off);
+
     assert(mock_vk_assert_no_leaks(&mv));
     mock_vk_destroy(&mv);
 }
@@ -337,6 +527,9 @@ static void test_v021_slab_bda_per_span_defer_zerofill_and_dirty_shift(void) {
     assert(rctx.ran == 0);
     gm_memory_pool_reap(&pool, 100ull, mv.mock_clock_ns);
     assert(rctx.ran == 1);
+    assert(gm_memory_pool_alloc(&pool, 0u, 4096ull, 256ull, false, false, true, &s1) == VK_SUCCESS);
+    assert(s1.slab_idx == slab0 && s1.offset == 0u && s1.reused);
+    gm_memory_pool_free(&pool, &s1, 0ull);
 
     /* 4. Recycled shared buffer with zero_fill=true zeros stale bytes. */
     gm_mem_alloc_t g1, g2;
@@ -445,13 +638,776 @@ static void test_v021_defer_callback_fifo_ordering_on_completed_serial(void) {
     mock_vk_destroy(&mv);
 }
 
+static int g_oom_wait_idle_calls = 0;
+static VKAPI_ATTR VkResult VKAPI_CALL mock_oom_device_wait_idle(VkDevice d) {
+    (void)d;
+    g_oom_wait_idle_calls++;
+    return VK_SUCCESS;
+}
+
+static void test_v021_oom_flush_and_wait_idle_retry(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_bind_current(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    vk.device_wait_idle = mock_oom_device_wait_idle;
+    g_oom_wait_idle_calls = 0;
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+
+    /* 1. Ready recycled block of mismatched size (1 MiB) is flushed on OOM so 10 MiB retry succeeds. */
+    gm_mem_alloc_t r1;
+    assert(gm_memory_pool_alloc(&pool, 0u, 1ull << 20, 4096ull, false, false, false, &r1) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &r1, 0ull);
+    assert(pool.nrecycled == 1u);
+
+    mv.inject_oom_countdown = 1;
+    gm_mem_alloc_t big1;
+    assert(gm_memory_pool_alloc(&pool, 0u, 10ull << 20, 4096ull, false, false, false, &big1) == VK_SUCCESS);
+    assert(pool.nrecycled == 0u && g_oom_wait_idle_calls == 0);
+
+    /* 2. Pending retired block (retire_serial > completed_serial) triggers device_wait_idle + reap + retry. */
+    uint64_t ser = gm_memory_pool_next_serial(&pool);
+    gm_memory_pool_free(&pool, &big1, ser);
+    /* Still recycled or retired; force an 80 MiB block into retired by exceeding 64 MiB recycle cap. */
+    gm_mem_alloc_t big2;
+    assert(gm_memory_pool_alloc(&pool, 0u, 80ull << 20, 4096ull, false, false, false, &big2) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &big2, ser);
+    assert(pool.nretired >= 1u);
+
+    mv.inject_oom_countdown = 1;
+    gm_mem_alloc_t big3;
+    assert(gm_memory_pool_alloc(&pool, 0u, 10ull << 20, 4096ull, false, false, false, &big3) == VK_SUCCESS);
+    assert(g_oom_wait_idle_calls == 1);
+    assert(pool.nretired == 0u && pool.nrecycled == 0u);
+    assert(atomic_load(&pool.completed_serial) >= ser);
+
+    gm_memory_pool_free(&pool, &big3, 0ull);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
+static gm_memory_pool_t *g_destroy_reentry_pool = NULL;
+static PFN_vkDestroyBuffer g_real_mock_destroy_buffer = NULL;
+static int g_destroy_outside_lock_ok = 0;
+
+static VKAPI_ATTR void VKAPI_CALL mock_reentrant_destroy_buffer(
+    VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) {
+    if (g_destroy_reentry_pool) {
+        /* Acquiring pool_mu inside vkDestroyBuffer proves gm_memory_pool released pool_mu first! */
+        gm_mutex_lock(&g_destroy_reentry_pool->pool_mu);
+        g_destroy_outside_lock_ok++;
+        gm_mutex_unlock(&g_destroy_reentry_pool->pool_mu);
+    }
+    if (g_real_mock_destroy_buffer) g_real_mock_destroy_buffer(d, b, a);
+}
+
+static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
+    /* 1. Default eager VRAM allocation (>= 64 KiB) with init_bytes queues initial upload,
+     *    and write-then-sync does NOT permanently demote compute buffers to GTT. */
+    {
+        mock_vk_state_t mv;
+        mock_vk_init(&mv);
+        mock_vk_bind_current(&mv);
+        gm_vk_dispatch_t vk;
+        gm_platform_ops_t plat;
+        mock_vk_fill_dispatch(&vk);
+        g_real_mock_destroy_buffer = vk.destroy_buffer;
+        vk.destroy_buffer = mock_reentrant_destroy_buffer;
+        mock_vk_fill_platform(&mv, &plat);
+
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &dev, 512ull << 20);
+        g_destroy_reentry_pool = &pool;
+        g_destroy_outside_lock_ok = 0;
+
+        gm_managed_mgr_t mgr;
+        gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+        assert(mgr.dualcopy_enabled && !mgr.adaptive_enabled);
+
+        uint8_t *init_data = (uint8_t *)calloc(1u, 128ull << 10);
+        assert(init_data != NULL);
+        memset(init_data, 0x3C, 128ull << 10);
+
+        gm_managed_buf_t eager;
+        assert(gm_managed_buf_create(&mgr, 128ull << 10, true, init_data, &eager) == VK_SUCCESS);
+        assert(eager.managed_dual && eager.vram_buf != VK_NULL_HANDLE);
+        assert(eager.dirty.count == 1u && atomic_load(&mgr.any_dirty_count) == 1u);
+        free(init_data);
+
+        /* Multiple synchronizeResource calls MUST NOT permanently demote compute buffer to GTT. */
+        for (int i = 0; i < 4; ++i) {
+            assert(gm_managed_note_write_then_sync(&mgr, &eager, 0ull, mv.mock_clock_ns) == VK_SUCCESS);
+        }
+        assert(eager.managed_dual && !eager.write_then_sync_demoted);
+
+        /* 192 MiB block fits within GM_POOL_RECYCLE_BLOCK_MAX (256 MiB) and recycles cleanly. */
+        assert(GM_POOL_RECYCLE_BLOCK_MAX == (256ull << 20));
+        gm_mem_alloc_t big1, big2;
+        assert(gm_memory_pool_alloc(&pool, 0u, 192ull << 20, 4096ull, false, false, false, &big1) == VK_SUCCESS);
+        VkDeviceMemory big_mem = big1.mem;
+        gm_memory_pool_free(&pool, &big1, 0ull);
+        assert(pool.nrecycled >= 1u);
+        assert(gm_memory_pool_alloc(&pool, 0u, 192ull << 20, 4096ull, false, false, false, &big2) == VK_SUCCESS);
+        assert(big2.reused);
+        assert(big2.mem == big_mem);
+        gm_memory_pool_free(&pool, &big2, 0ull);
+
+        /* Regression: gm_managed_note_write_then_sync must NOT clear vram_dirty_for_host (Bug 6.3). */
+        eager.vram_dirty_for_host = true;
+        assert(gm_managed_note_write_then_sync(&mgr, &eager, 0ull, mv.mock_clock_ns) == false);
+        assert(eager.vram_dirty_for_host == true);
+
+        /* Regression: out-of-order serial completion must hold completed_serial behind slower active CB. */
+        uint64_t s_slow = gm_memory_pool_next_serial(&pool);
+        uint64_t s_fast = gm_memory_pool_next_serial(&pool);
+        uint64_t before_comp = atomic_load(&pool.completed_serial);
+        gm_memory_pool_complete_serial(&pool, s_fast);
+        assert(atomic_load(&pool.completed_serial) == before_comp);
+        gm_memory_pool_complete_serial(&pool, s_slow);
+        assert(atomic_load(&pool.completed_serial) >= s_fast);
+
+        /* Regression: map_host failure fails closed with VK_ERROR_MEMORY_MAP_FAILED and leaks nothing. */
+        PFN_vkMapMemory saved_map = dev.vk.map_memory;
+        dev.vk.map_memory = NULL;
+        gm_mem_alloc_t bad_map;
+        memset(&bad_map, 0, sizeof(bad_map));
+        assert(gm_memory_pool_alloc(&pool, 2u, 1ull << 20, 4096ull, true, false, false, &bad_map) == VK_ERROR_MEMORY_MAP_FAILED);
+        dev.vk.map_memory = saved_map;
+
+        /* Deferred buffer destroy runs vkDestroyBuffer OUTSIDE pool_mu (re-entrant lock check). */
+        uint64_t ser = gm_memory_pool_next_serial(&pool);
+        gm_managed_buf_destroy(&mgr, &eager, ser);
+        gm_memory_pool_complete_serial(&pool, ser);
+        gm_memory_pool_reap(&pool, ser, mv.mock_clock_ns);
+        assert(g_destroy_outside_lock_ok >= 1);
+
+        g_destroy_reentry_pool = NULL;
+        gm_managed_mgr_destroy(&mgr);
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+        mock_vk_destroy(&mv);
+    }
+
+    /* 2. In opt-in adaptive mode, gm_managed_pin_bda promotes even init_bytes/host_modified buffers. */
+    {
+        mock_vk_state_t mv;
+        mock_vk_init(&mv);
+        mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
+        gm_vk_dispatch_t vk;
+        gm_platform_ops_t plat;
+        mock_vk_fill_dispatch(&vk);
+        mock_vk_fill_platform(&mv, &plat);
+
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &dev, 64ull << 20);
+        gm_managed_mgr_t mgr;
+        gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+        assert(mgr.adaptive_enabled);
+
+        gm_managed_buf_t b;
+        assert(gm_managed_buf_create(&mgr, 128ull << 10, true, NULL, &b) == VK_SUCCESS);
+        assert(!b.managed_dual);
+        assert(gm_managed_did_modify_range(&mgr, &b, 0ull, 4096ull));
+        VkDeviceAddress va = gm_managed_pin_bda(&mgr, &b, GM_BDA_PIN_GPU_ADDRESS);
+        assert(va != 0ull && b.managed_dual && b.dirty.count == 1u);
+
+        gm_managed_buf_destroy(&mgr, &b, 0ull);
+        gm_managed_mgr_destroy(&mgr);
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+        mock_vk_destroy(&mv);
+    }
+
+    /* 3. Zero-initialized Managed buffer promoted onto recycled VRAM queues full [0, length) upload. */
+    {
+        mock_vk_state_t mv;
+        mock_vk_init(&mv);
+        gm_vk_dispatch_t vk;
+        gm_platform_ops_t plat;
+        mock_vk_fill_dispatch(&vk);
+        mock_vk_fill_platform(&mv, &plat);
+
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &dev, 64ull << 20);
+        gm_managed_mgr_t mgr;
+        gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+
+        gm_managed_buf_t b1, b2;
+        assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b1) == VK_SUCCESS);
+        assert(b1.managed_dual && !b1.vram_mem.reused && b1.dirty.count == 0u);
+        gm_managed_buf_destroy(&mgr, &b1, 0ull);
+
+        assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b2) == VK_SUCCESS);
+        assert(b2.managed_dual && b2.vram_mem.reused);
+        assert(b2.dirty.count == 1u && b2.dirty.ranges[0].offset == 0ull &&
+               b2.dirty.ranges[0].length == (128ull << 10));
+
+        gm_managed_buf_destroy(&mgr, &b2, 0ull);
+        gm_managed_mgr_destroy(&mgr);
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+        mock_vk_destroy(&mv);
+    }
+}
+
+static void test_heap_reuse_highwater_and_alias_gate(void) {
+    /* 1. Automatic heap high-water tracks recycled spans across alloc/free/reset. */
+    gm_heap_alloc_t ha;
+    gm_heap_alloc_init(&ha, 1ull << 20);
+    uint64_t off1 = 0, id1 = 0, off2 = 0, id2 = 0, off3 = 0, id3 = 0;
+    bool reused = true;
+
+    assert(gm_heap_alloc_ext_ex(&ha, 64ull << 10, 64ull << 10, 4096ull, &off1, &id1, &reused));
+    assert(off1 == 0ull && !reused && ha.high_water == (64ull << 10));
+
+    assert(gm_heap_alloc_ext_ex(&ha, 64ull << 10, 64ull << 10, 4096ull, &off2, &id2, &reused));
+    assert(off2 == (64ull << 10) && !reused && ha.high_water == (128ull << 10));
+
+    /* Freeing span 1 and reallocating at offset 0 MUST report reused == true (requires zero-fill). */
+    assert(gm_heap_alloc_free(&ha, id1));
+    assert(gm_heap_alloc_ext_ex(&ha, 32ull << 10, 32ull << 10, 4096ull, &off3, &id3, &reused));
+    assert(off3 == 0ull && reused && ha.high_water == (128ull << 10));
+
+    /* Allocating past high_water (offset 128 KiB) is virgin backing (reused == false). */
+    uint64_t off4 = 0, id4 = 0;
+    assert(gm_heap_alloc_ext_ex(&ha, 64ull << 10, 64ull << 10, 4096ull, &off4, &id4, &reused));
+    assert(off4 == (128ull << 10) && !reused && ha.high_water == (192ull << 10));
+
+    /* Resetting high-water after MTLPurgeableStateEmpty backing reallocation clears reuse flag. */
+    assert(gm_heap_alloc_free(&ha, id2));
+    assert(gm_heap_alloc_free(&ha, id3));
+    assert(gm_heap_alloc_free(&ha, id4));
+    gm_heap_alloc_reset_high_water(&ha);
+    assert(ha.high_water == 0ull);
+    assert(gm_heap_alloc_ext_ex(&ha, 64ull << 10, 64ull << 10, 4096ull, &off1, &id1, &reused));
+    assert(off1 == 0ull && !reused);
+    gm_heap_alloc_destroy(&ha);
+
+    /* 2. Heap-level useHeap/useResidencySet alias deferral gate blocks premature reuse. */
+    gm_heap_alias_gate_t gate;
+    gm_heap_alias_gate_init(&gate);
+
+    /* Idle heap: try_defer_locked returns false (caller may release span directly). */
+    assert(!gm_heap_alias_gate_try_defer_locked(&gate, 100ull));
+
+    /* Two CBs acquire useHeap: all 20 makeAliasable spans stay deferred past realloc growth. */
+    gm_heap_alias_gate_acquire(&gate);
+    gm_heap_alias_gate_acquire(&gate);
+    for (uint64_t aid = 1ull; aid <= 20ull; ++aid) {
+        assert(gm_heap_alias_gate_try_defer_locked(&gate, aid));
+    }
+    assert(gate.deferred_count == 20u);
+
+    /* First CB finishes: use_refs drops 2 -> 1, spans MUST remain deferred. */
+    assert(!gm_heap_alias_gate_release_begin(&gate));
+    uint64_t *ids = NULL;
+    size_t count = 0u;
+    assert(!gm_heap_alias_gate_take_deferred_locked(&gate, &ids, &count));
+    assert(ids == NULL && count == 0u);
+
+    /* Second CB finishes (1 -> 0), but a third CB re-acquires before take_deferred -> still protected! */
+    assert(gm_heap_alias_gate_release_begin(&gate));
+    gm_heap_alias_gate_acquire(&gate);
+    assert(!gm_heap_alias_gate_take_deferred_locked(&gate, &ids, &count));
+    assert(ids == NULL && count == 0u);
+
+    /* Third CB finishes (1 -> 0): all 20 deferred alloc IDs drain cleanly in order. */
+    assert(gm_heap_alias_gate_release_begin(&gate));
+    assert(gm_heap_alias_gate_take_deferred_locked(&gate, &ids, &count));
+    assert(ids != NULL && count == 20u);
+    for (size_t i = 0u; i < 20u; ++i) {
+        assert(ids[i] == (uint64_t)(i + 1u));
+    }
+    free(ids);
+    assert(gate.deferred_count == 0u);
+    assert(!gm_heap_alias_gate_try_defer_locked(&gate, 999ull));
+    gm_heap_alias_gate_destroy(&gate);
+}
+
+static void test_heap_subresource_and_placement_validation(void) {
+    /* 1. Subresource type/offset and storage-mode validation (both buffers and textures). */
+    assert(gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, true, false));
+    assert(gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, true, true));
+    assert(gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_SHARED, GM_STORAGE_SHARED, true, false));
+    assert(gm_heap_validate_subresource(GM_HEAP_AUTOMATIC, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, false, false));
+    assert(gm_heap_validate_subresource(GM_HEAP_AUTOMATIC, GM_STORAGE_SHARED, GM_STORAGE_SHARED, false, true));
+
+    /* Storage-mode mismatches rejected on both placement and automatic heaps. */
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_SHARED, true, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_SHARED, true, true));
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_SHARED, GM_STORAGE_PRIVATE, true, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_AUTOMATIC, GM_STORAGE_PRIVATE, GM_STORAGE_SHARED, false, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_AUTOMATIC, GM_STORAGE_SHARED, GM_STORAGE_PRIVATE, false, true));
+
+    /* Offset-vs-heap-type mismatch, Memoryless, and out-of-range enums rejected. */
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, false, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_AUTOMATIC, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, true, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_MEMORYLESS, GM_STORAGE_MEMORYLESS, true, true));
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, GM_STORAGE_MEMORYLESS, true, true));
+    assert(!gm_heap_validate_subresource(2u, GM_STORAGE_PRIVATE, GM_STORAGE_PRIVATE, true, false));
+    assert(!gm_heap_validate_subresource(GM_HEAP_PLACEMENT, 4u, 4u, true, false));
+
+    /* 2. Full resource options: storage, CPU cache, and hazard tracking normalization. */
+    /* Heap hazard Default(0) resolves to Untracked(1); resource Default(0) inherits heap mode. */
+    assert(gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_DEFAULT,
+                                             GM_STORAGE_PRIVATE, 0u, GM_HAZARD_DEFAULT, true, false));
+    assert(gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_DEFAULT,
+                                             GM_STORAGE_PRIVATE, 0u, GM_HAZARD_UNTRACKED, true, false));
+    assert(!gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_DEFAULT,
+                                              GM_STORAGE_PRIVATE, 0u, GM_HAZARD_TRACKED, true, false));
+    assert(gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_TRACKED,
+                                             GM_STORAGE_PRIVATE, 0u, GM_HAZARD_DEFAULT, true, false));
+    assert(gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_TRACKED,
+                                             GM_STORAGE_PRIVATE, 0u, GM_HAZARD_TRACKED, true, false));
+    assert(!gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_TRACKED,
+                                              GM_STORAGE_PRIVATE, 0u, GM_HAZARD_UNTRACKED, true, false));
+    /* Invalid hazard mode (3), CPU cache mismatch, and storage mismatch rejected. */
+    assert(!gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_UNTRACKED,
+                                              GM_STORAGE_PRIVATE, 0u, 3u, true, false));
+    assert(!gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_UNTRACKED,
+                                              GM_STORAGE_PRIVATE, 1u, GM_HAZARD_UNTRACKED, true, false));
+    assert(!gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_UNTRACKED,
+                                              GM_STORAGE_SHARED, 0u, GM_HAZARD_UNTRACKED, true, false));
+    assert(!gm_heap_validate_resource_options(GM_HEAP_PLACEMENT, GM_STORAGE_PRIVATE, 0u, GM_HAZARD_UNTRACKED,
+                                              GM_STORAGE_SHARED, 0u, GM_HAZARD_UNTRACKED, true, true));
+
+    /* 3. Placement range validation: zero-length, alignment, granularity, OOB, overflow. */
+    const uint64_t heap_sz = 65536ull;
+    assert(gm_heap_validate_placement_range(heap_sz, 0ull, 1024ull, 256ull, 1ull));
+    assert(gm_heap_validate_placement_range(heap_sz, 0ull, heap_sz, 256ull, 4096ull));
+    assert(gm_heap_validate_placement_range(heap_sz, heap_sz - 256ull, 256ull, 256ull, 1ull));
+    /* Zero-length placement buffer & zero-sized heap MUST be rejected. */
+    assert(!gm_heap_validate_placement_range(heap_sz, 0ull, 0ull, 256ull, 1ull));
+    assert(!gm_heap_validate_placement_range(0ull, 0ull, 256ull, 256ull, 1ull));
+    /* Misaligned to alignment or bufferImageGranularity, or non-pow2 alignment/granularity. */
+    assert(!gm_heap_validate_placement_range(heap_sz, 1ull, 1024ull, 256ull, 1ull));
+    assert(!gm_heap_validate_placement_range(heap_sz, 1ull, 4096ull, 4096ull, 1ull));
+    assert(!gm_heap_validate_placement_range(heap_sz, 256ull, 1024ull, 256ull, 4096ull));
+    assert(!gm_heap_validate_placement_range(heap_sz, 0ull, 1024ull, 24ull, 1ull));
+    assert(!gm_heap_validate_placement_range(heap_sz, 0ull, 1024ull, 256ull, 3000ull));
+    /* Out-of-bounds and 64-bit wraparound offsets MUST be rejected. */
+    assert(!gm_heap_validate_placement_range(heap_sz, heap_sz, 256ull, 256ull, 1ull));
+    assert(!gm_heap_validate_placement_range(heap_sz, heap_sz - 256ull, 512ull, 256ull, 1ull));
+    assert(!gm_heap_validate_placement_range(heap_sz, UINT64_MAX & ~255ull, 256ull, 256ull, 1ull));
+    assert(!gm_heap_validate_placement_range(UINT64_MAX, UINT64_MAX & ~4095ull, 4096ull, 4096ull, 1ull));
+}
+
+typedef struct {
+    uint32_t calls;
+    bool     should_free;
+} mock_oom_flush_ctx_t;
+
+static bool mock_oom_flush_cb(void *ctx, uint32_t mem_type, bool is_device_local) {
+    (void)mem_type;
+    mock_oom_flush_ctx_t *fc = (mock_oom_flush_ctx_t *)ctx;
+    assert(gm_lock_tls()->depth == 0u);
+    assert(!is_device_local);
+    fc->calls++;
+    return fc->should_free;
+}
+
+static void test_managed_and_host_cached_fullbar_oom_fallback(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* (a) Full-BAR Managed buffer falls back cleanly to single-copy host-visible BAR0 VRAM
+     * on GTT VK_ERROR_OUT_OF_DEVICE_MEMORY; didModifyRange/pin/destroy work without leaks. */
+    {
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        assert(dev.bar.full_bar);
+
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &dev, 64ull << 20);
+
+        gm_managed_mgr_t mgr;
+        gm_managed_mgr_init(&mgr, &dev, &pool, 16ull << 30);
+        assert(mgr.vram_primary_mt >= 0 && mgr.vram_primary_mt != mgr.gtt_mt);
+
+        const uint64_t len = 512ull << 10;
+        uint8_t *init_buf = (uint8_t *)malloc((size_t)len);
+        assert(init_buf != NULL);
+        memset(init_buf, 0x5Au, (size_t)len);
+
+        uint64_t vram_before = atomic_load(&pool.vram_alloc_total);
+        mv.inject_oom_countdown = 1; /* Fail GTT shadow alloc -> fall back to Full-BAR VRAM. */
+        gm_managed_buf_t mb;
+        assert(gm_managed_buf_create(&mgr, len, true, init_buf, &mb) == VK_SUCCESS);
+        assert(mb.vram_single_copy);
+        assert(!mb.managed_dual);
+        assert(mb.shadow_mem.is_device_local);
+        assert(mb.vram_buf == VK_NULL_HANDLE);
+        assert(mb.active_buf == mb.shadow_buf && mb.active_va == mb.shadow_va);
+        assert(mb.contents != NULL && memcmp(mb.contents, init_buf, (size_t)len) == 0);
+        assert(mgr.vram_single_copy_fallbacks == 1ull);
+        assert(atomic_load(&pool.vram_alloc_total) == vram_before + len);
+
+        /* didModifyRange flushes WC without queuing dual-copy dirty ranges; promotion is skipped. */
+        ((uint8_t *)mb.contents)[0] = 0xA5u;
+        assert(gm_managed_did_modify_range(&mgr, &mb, 0ull, 4096ull));
+        assert(mb.dirty.count == 0u);
+        assert(atomic_load(&mgr.any_dirty_count) == 0u);
+        assert(gm_managed_on_pre_encode_touch(&mgr, &mb, true, false, mv.mock_clock_ns) == GM_PROMOTE_NONE);
+        assert(!mb.managed_dual);
+        assert(gm_managed_promote_vram(&mgr, &mb, mv.mock_clock_ns) == VK_ERROR_FEATURE_NOT_PRESENT);
+        assert(gm_managed_pin_bda(&mgr, &mb, GM_BDA_PIN_GPU_ADDRESS) == mb.shadow_va);
+        assert(!mb.managed_dual);
+
+        gm_managed_buf_destroy(&mgr, &mb, 0ull);
+        gm_memory_pool_reap(&pool, 0ull, mv.mock_clock_ns + GM_POOL_IDLE_RELEASE_NS + 1ull);
+        assert(atomic_load(&pool.vram_alloc_total) == vram_before);
+
+        /* Strict GARNET_SHARED_VRAM=0 (GM_SHARED_VRAM_FORCE_OFF) forbids Managed BAR0 fallback. */
+        dev.bar.shared_vram_mode = GM_SHARED_VRAM_FORCE_OFF;
+        mv.inject_oom_countdown = 1;
+        gm_managed_buf_t mb_off;
+        assert(gm_managed_buf_create(&mgr, len, false, NULL, &mb_off) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        assert(mgr.buf_count == 0u);
+        assert(mgr.vram_single_copy_fallbacks == 1ull);
+        dev.bar.shared_vram_mode = GM_SHARED_VRAM_AUTO;
+
+        free(init_buf);
+        gm_managed_mgr_destroy(&mgr);
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+    }
+
+    /* (b) Small-BAR fails closed on Managed GTT OOM without corrupting manager state or leaking. */
+    {
+        mv.bar0_bytes = 256ull << 20;
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        assert(!dev.bar.full_bar);
+
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &dev, 64ull << 20);
+        gm_managed_mgr_t mgr;
+        gm_managed_mgr_init(&mgr, &dev, &pool, 16ull << 30);
+
+        mv.inject_oom_countdown = 1;
+        gm_managed_buf_t mb;
+        assert(gm_managed_buf_create(&mgr, 512ull << 10, false, NULL, &mb) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        assert(mgr.buf_count == 0u);
+        assert(mgr.vram_single_copy_fallbacks == 0ull);
+
+        gm_managed_mgr_destroy(&mgr);
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+        mv.bar0_bytes = 16ull << 30;
+    }
+
+    /* (c) RDNA4_OPT_HOST_CACHED (GM_SHARED_VRAM_GTT_PREFER_FALLBACK): prefers HOST_CACHED GTT
+     * when available, spills to Full-BAR BAR0 VRAM on GTT OOM, and keeps GARNET_SHARED_VRAM=0 strict. */
+    {
+        gm_vk_device_t dev;
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        assert(dev.bar.full_bar);
+
+        gm_memory_pool_t pool;
+        gm_memory_pool_init(&pool, &dev, 0ull);
+
+        const uint64_t stg_bytes = 4ull << 20;
+        gm_mem_alloc_t a_gtt;
+        bool fb = false;
+        uint64_t vram_before = atomic_load(&pool.vram_alloc_total);
+        assert(gm_memory_pool_alloc_shared_buffer_mode(
+            &pool, UINT32_MAX, false, GM_STORAGE_SHARED, stg_bytes, 256ull,
+            GM_SHARED_VRAM_GTT_PREFER_FALLBACK, false, &a_gtt, &fb) == VK_SUCCESS);
+        assert(!a_gtt.is_device_local && !fb);
+        assert((dev.mem_props.memoryTypes[a_gtt.mem_type].propertyFlags &
+                VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u);
+        assert(atomic_load(&pool.vram_alloc_total) == vram_before);
+        gm_memory_pool_free(&pool, &a_gtt, 0ull);
+
+        /* Inject GTT OOM while GTT pool has no recyclable block -> staging buffer spills cleanly
+         * to Full-BAR host-visible VRAM. */
+        gm_memory_pool_reap(&pool, 0ull, mv.mock_clock_ns + GM_POOL_IDLE_RELEASE_NS + 1ull);
+        mv.inject_oom_countdown = 1;
+        gm_mem_alloc_t a_spill;
+        fb = false;
+        assert(gm_memory_pool_alloc_shared_buffer_mode(
+            &pool, UINT32_MAX, false, GM_STORAGE_SHARED, stg_bytes, 256ull,
+            GM_SHARED_VRAM_GTT_PREFER_FALLBACK, false, &a_spill, &fb) == VK_SUCCESS);
+        assert(a_spill.is_device_local && fb && a_spill.mapped != NULL);
+        gm_memory_pool_free(&pool, &a_spill, 0ull);
+        gm_memory_pool_reap(&pool, 0ull, mv.mock_clock_ns + 2ull * (GM_POOL_IDLE_RELEASE_NS + 1ull));
+
+        /* Strict GARNET_SHARED_VRAM=0 kill-switch forbids BAR0 spill even for GTT_PREFER_FALLBACK. */
+        dev.bar.shared_vram_mode = GM_SHARED_VRAM_FORCE_OFF;
+        mv.inject_oom_countdown = 1;
+        gm_mem_alloc_t a_blocked;
+        assert(gm_memory_pool_alloc_shared_buffer_mode(
+            &pool, UINT32_MAX, false, GM_STORAGE_SHARED, stg_bytes, 256ull,
+            GM_SHARED_VRAM_GTT_PREFER_FALLBACK, false, &a_blocked, &fb) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        dev.bar.shared_vram_mode = GM_SHARED_VRAM_AUTO;
+
+        /* Small-BAR also forbids BAR0 spill on GTT OOM. */
+        dev.bar.full_bar = false;
+        mv.inject_oom_countdown = 1;
+        assert(gm_memory_pool_alloc_shared_buffer_mode(
+            &pool, UINT32_MAX, false, GM_STORAGE_SHARED, stg_bytes, 256ull,
+            GM_SHARED_VRAM_GTT_PREFER_FALLBACK, false, &a_blocked, &fb) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        dev.bar.full_bar = true;
+
+        /* Pool GTT OOM invokes registered oom_flush_fn (outside ranked locks) and retries before failing. */
+        mock_oom_flush_ctx_t fctx = { .calls = 0u, .should_free = true };
+        gm_memory_pool_set_oom_flush(&pool, mock_oom_flush_cb, &fctx);
+        mv.inject_oom_countdown = 1;
+        gm_mem_alloc_t a_retry;
+        fb = false;
+        assert(gm_memory_pool_alloc_shared_buffer_mode(
+            &pool, UINT32_MAX, false, GM_STORAGE_SHARED, stg_bytes, 256ull,
+            GM_SHARED_VRAM_GTT_PREFER_FALLBACK, false, &a_retry, &fb) == VK_SUCCESS);
+        assert(fctx.calls == 1u);
+        assert(!a_retry.is_device_local && !fb);
+        gm_memory_pool_free(&pool, &a_retry, 0ull);
+
+        gm_memory_pool_destroy(&pool);
+        gm_vk_device_close(&dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+    }
+
+    /* (d) WindowServer (is_ws == true) on Full-BAR: stays strictly GTT-first for IOSurface staging
+     * (_iosStaging / RDNA4_OPT_HOST_CACHED), Shared buffers, Shared heaps, and Managed buffers,
+     * spills to Full-BAR host-visible BAR0 VRAM ONLY on GTT OOM, and keeps GARNET_SHARED_VRAM=0
+     * and Small-BAR strictly fail-closed. */
+    {
+        mock_vk_set_env(&mv, "GARNET_SHARED_VRAM", "");
+        gm_vk_device_t ws_dev;
+        assert(gm_vk_device_open(&ws_dev, &vk, &plat, true) == VK_SUCCESS);
+        assert(ws_dev.is_ws && ws_dev.bar.full_bar);
+        assert(!ws_dev.bar.shared_vram_opt_in);
+        assert(ws_dev.bar.shared_vram_mode == GM_SHARED_VRAM_GTT_PREFER_FALLBACK);
+
+        gm_memory_pool_t ws_pool;
+        gm_memory_pool_init(&ws_pool, &ws_dev, 0ull);
+        gm_managed_mgr_t ws_mgr;
+        gm_managed_mgr_init(&ws_mgr, &ws_dev, &ws_pool, 16ull << 30);
+
+        /* Steady-state WS staging (4 MiB, >= 1.5 MiB threshold): stays in HOST_CACHED GTT, 0 VRAM. */
+        const uint64_t ios_stg_bytes = 4ull << 20;
+        gm_shared_buf_plan_t ws_plan = gm_buffer_plan_shared_placement_mode(
+            &ws_dev, 0ull, UINT32_MAX, false, GM_STORAGE_SHARED, ios_stg_bytes,
+            ws_dev.bar.shared_vram_mode);
+        assert(ws_plan.strategy != GM_BUF_PLACE_VRAM_HOST_FIRST);
+        assert(ws_plan.allow_oom_fallback && ws_plan.vram_host_mem_type >= 0);
+
+        gm_heap_placement_t ws_hp = gm_heap_plan_placement(
+            &ws_dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 64ull << 20);
+        assert(ws_hp.valid && !ws_hp.use_device_local_vram && ws_hp.fallback_mem_type >= 0);
+
+        gm_mem_alloc_t a_gtt;
+        bool fb = false;
+        uint64_t vram_before = atomic_load(&ws_pool.vram_alloc_total);
+        assert(gm_memory_pool_alloc_shared_buffer_mode(
+            &ws_pool, UINT32_MAX, false, GM_STORAGE_SHARED, ios_stg_bytes, 256ull,
+            ws_dev.bar.shared_vram_mode, false, &a_gtt, &fb) == VK_SUCCESS);
+        assert(!a_gtt.is_device_local && !fb);
+        assert((ws_dev.mem_props.memoryTypes[a_gtt.mem_type].propertyFlags &
+                VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0u);
+        assert(atomic_load(&ws_pool.vram_alloc_total) == vram_before);
+        gm_memory_pool_free(&ws_pool, &a_gtt, 0ull);
+        gm_memory_pool_reap(&ws_pool, 0ull, mv.mock_clock_ns + GM_POOL_IDLE_RELEASE_NS + 1ull);
+
+        /* GTT OOM (e.g. concurrent VCN5 decode exhausting gSysHeldBytes): WS _iosStaging spills
+         * cleanly to Full-BAR host-visible BAR0 VRAM instead of returning nil. */
+        mv.inject_oom_countdown = 1;
+        gm_mem_alloc_t a_spill;
+        fb = false;
+        assert(gm_memory_pool_alloc_shared_buffer_mode(
+            &ws_pool, UINT32_MAX, false, GM_STORAGE_SHARED, ios_stg_bytes, 256ull,
+            ws_dev.bar.shared_vram_mode, false, &a_spill, &fb) == VK_SUCCESS);
+        assert(a_spill.is_device_local && fb && a_spill.mapped != NULL);
+        gm_memory_pool_free(&ws_pool, &a_spill, 0ull);
+        gm_memory_pool_reap(&ws_pool, 0ull, mv.mock_clock_ns + 2ull * (GM_POOL_IDLE_RELEASE_NS + 1ull));
+
+        /* WS Managed buffer on GTT OOM also spills to single-copy Full-BAR BAR0 VRAM. */
+        mv.inject_oom_countdown = 1;
+        gm_managed_buf_t ws_mb;
+        assert(gm_managed_buf_create(&ws_mgr, 512ull << 10, false, NULL, &ws_mb) == VK_SUCCESS);
+        assert(ws_mb.vram_single_copy && ws_mb.contents != NULL && !ws_mb.managed_dual);
+        gm_managed_buf_destroy(&ws_mgr, &ws_mb, 0ull);
+        gm_memory_pool_reap(&ws_pool, 0ull, mv.mock_clock_ns + 3ull * (GM_POOL_IDLE_RELEASE_NS + 1ull));
+
+        /* Strict GARNET_SHARED_VRAM=0 kill-switch forbids WS BAR0 spill on both staging & heap. */
+        ws_dev.bar.shared_vram_mode = GM_SHARED_VRAM_FORCE_OFF;
+        gm_heap_placement_t ws_hp_off = gm_heap_plan_placement(
+            &ws_dev, GM_STORAGE_SHARED, GM_HEAP_AUTOMATIC, 64ull << 20);
+        assert(ws_hp_off.valid && !ws_hp_off.use_device_local_vram && ws_hp_off.fallback_mem_type < 0);
+        mv.inject_oom_countdown = 1;
+        gm_mem_alloc_t a_blocked;
+        assert(gm_memory_pool_alloc_shared_buffer_mode(
+            &ws_pool, UINT32_MAX, false, GM_STORAGE_SHARED, ios_stg_bytes, 256ull,
+            GM_SHARED_VRAM_GTT_PREFER_FALLBACK, false, &a_blocked, &fb) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        ws_dev.bar.shared_vram_mode = GM_SHARED_VRAM_GTT_PREFER_FALLBACK;
+
+        /* Small-BAR also forbids WS BAR0 spill on GTT OOM. */
+        ws_dev.bar.full_bar = false;
+        mv.inject_oom_countdown = 1;
+        assert(gm_memory_pool_alloc_shared_buffer_mode(
+            &ws_pool, UINT32_MAX, false, GM_STORAGE_SHARED, ios_stg_bytes, 256ull,
+            GM_SHARED_VRAM_GTT_PREFER_FALLBACK, false, &a_blocked, &fb) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        ws_dev.bar.full_bar = true;
+
+        gm_managed_mgr_destroy(&ws_mgr);
+        gm_memory_pool_destroy(&ws_pool);
+        gm_vk_device_close(&ws_dev);
+        assert(mock_vk_assert_no_leaks(&mv));
+    }
+
+    mock_vk_destroy(&mv);
+}
+
+typedef struct {
+    gm_managed_mgr_t *mgr;
+    gm_memory_pool_t *pool;
+    uint64_t          now_ns;
+    int               vram_oom_calls;
+} test_vram_oom_ctx_t;
+
+static bool test_vram_oom_flush_cb(void *ctx, uint32_t mem_type, bool is_device_local) {
+    (void)mem_type;
+    test_vram_oom_ctx_t *c = (test_vram_oom_ctx_t *)ctx;
+    if (!c || !is_device_local) return false;
+    c->vram_oom_calls++;
+    uint64_t done = atomic_load_explicit(&c->pool->completed_serial, memory_order_acquire);
+    uint32_t dem = gm_managed_sweep_demote(c->mgr, done, c->now_ns, true, mock_sync_copy, NULL);
+    if (dem > 0u) {
+        gm_memory_pool_reap(c->pool, done, c->now_ns + GM_POOL_IDLE_RELEASE_NS + 1ull);
+    }
+    return dem > 0u;
+}
+
+static void test_v026_managed_6site_bda_stage_narrowing_and_vram_oom(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+    gm_managed_mgr_t mgr;
+    const uint64_t ws8  = 8ull << 30;
+    const uint64_t ws16 = 16ull << 30;
+    gm_managed_mgr_init(&mgr, &dev, &pool, ws8);
+
+    /* Exact 8 GiB & 16 GiB usable VRAM and 85% / 70% hysteresis watermark verification. */
+    assert(gm_managed_usable_vram(ws8) == (6ull << 30));
+    assert(gm_managed_high_watermark(ws8) == (((6ull << 30) / 100ull) * 85ull + (((6ull << 30) % 100ull) * 85ull) / 100ull));
+    assert(gm_managed_low_watermark(ws8) == (((6ull << 30) / 100ull) * 70ull + (((6ull << 30) % 100ull) * 70ull) / 100ull));
+    assert(gm_managed_usable_vram(ws16) == (12ull << 30));
+    assert(gm_managed_high_watermark(ws16) > gm_managed_low_watermark(ws16));
+    assert(gm_managed_low_watermark(ws16) > gm_managed_high_watermark(ws8));
+
+    /* All 6 external persistent BDA capture sites pin bda_pinned and block demotion. */
+    const gm_bda_pin_site_t sites[6] = {
+        GM_BDA_PIN_GPU_ADDRESS,
+        GM_BDA_PIN_ARG_ENCODER,
+        GM_BDA_PIN_MTL4_TENSOR,
+        GM_BDA_PIN_ICB_REF,
+        GM_BDA_PIN_RT_AS_SBT,
+        GM_BDA_PIN_TEXEL_BUFFER,
+    };
+    gm_managed_buf_t bufs[6];
+    for (int i = 0; i < 6; ++i) {
+        assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &bufs[i]) == VK_SUCCESS);
+        VkDeviceAddress va = gm_managed_pin_bda(&mgr, &bufs[i], sites[i]);
+        assert(va != 0ull && atomic_load(&bufs[i].bda_pinned));
+        assert(gm_managed_demote_to_gtt(&mgr, &bufs[i], 0ull, mv.mock_clock_ns, mock_sync_copy, NULL) ==
+               VK_ERROR_NOT_PERMITTED_KHR);
+        gm_managed_buf_destroy(&mgr, &bufs[i], 0ull);
+    }
+
+    /* GFX12 barrier dstStage narrowing vs fail-closed global fallback. */
+    const VkPipelineStageFlags gfxRender =
+        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    assert(gm_managed_upload_dst_stage(false, gfxRender, false) == gfxRender);
+    assert((gm_managed_upload_dst_stage(false, gfxRender, false) &
+            (VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+             VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)) == 0u);
+    assert(gm_managed_upload_dst_stage(false, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, false) ==
+           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    assert(gm_managed_upload_dst_stage(false, VK_PIPELINE_STAGE_TRANSFER_BIT, false) ==
+           VK_PIPELINE_STAGE_TRANSFER_BIT);
+    assert(gm_managed_upload_dst_stage(false, gfxRender, true) == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    assert(gm_managed_upload_dst_stage(false, 0u, false) == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    assert(gm_managed_upload_dst_stage(true, gfxRender, false) ==
+           (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT));
+
+    /* DEVICE_LOCAL hard OOM invokes oom_flush_fn -> emergency 250ms Pass-2 demotion -> retry succeeds. */
+    gm_managed_buf_t b_idle;
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, false, NULL, &b_idle) == VK_SUCCESS);
+    assert(gm_managed_promote_vram(&mgr, &b_idle, mv.mock_clock_ns) == VK_SUCCESS);
+    garnet_managed_range_t drained_idle[4];
+    (void)gm_managed_drain_buf_dirty(&mgr, &b_idle, drained_idle, 4u);
+    b_idle.vram_dirty_for_host = true;
+    mv.mock_clock_ns += UINT64_C(300000000); /* 300 ms >= 250 ms OOM threshold */
+
+    test_vram_oom_ctx_t oom_ctx = { .mgr = &mgr, .pool = &pool, .now_ns = mv.mock_clock_ns, .vram_oom_calls = 0 };
+    gm_memory_pool_set_oom_flush(&pool, test_vram_oom_flush_cb, &oom_ctx);
+    g_sync_copy_calls = 0;
+    mv.inject_oom_countdown = 1; /* Fail first DEVICE_LOCAL alloc once, recover after demotion flush. */
+    gm_mem_alloc_t recovered;
+    assert(gm_memory_pool_alloc(&pool, (uint32_t)mgr.vram_primary_mt, 256ull << 10, 256ull,
+                                false, false, false, &recovered) == VK_SUCCESS);
+    assert(oom_ctx.vram_oom_calls == 1 && g_sync_copy_calls == 1 && !b_idle.managed_dual);
+    gm_memory_pool_set_oom_flush(&pool, NULL, NULL);
+    gm_memory_pool_free(&pool, &recovered, 0ull);
+    gm_managed_buf_destroy(&mgr, &b_idle, 0ull);
+
+    gm_managed_mgr_destroy(&mgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_promotion_bda_and_hysteresis();
+    test_managed_background_clean_only_sweep();
     test_managed_killswitches();
     test_shared_vram_large_buffer_and_oom_fallback();
     test_v021_slab_bda_per_span_defer_zerofill_and_dirty_shift();
     test_v021_defer_callback_fifo_ordering_on_completed_serial();
+    test_v021_oom_flush_and_wait_idle_retry();
+    test_eager_managed_vram_bda_init_sync_and_pool_improvements();
+    test_heap_reuse_highwater_and_alias_gate();
+    test_heap_subresource_and_placement_validation();
+    test_managed_and_host_cached_fullbar_oom_fallback();
+    test_v026_managed_6site_bda_stage_narrowing_and_vram_oom();
     puts("PASS test-core-memory-managed");
     return 0;
 }

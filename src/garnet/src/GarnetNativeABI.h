@@ -26,7 +26,7 @@
 #define GARNETN_UC_TYPE           0x47524E54u /* 'GRNT' */
 #define RDNA4N_UC_TYPE            GARNETN_UC_TYPE
 #define GARNET_NATIVE_ABI_VERSION 2u
-#define GARNET_NATIVE_ABI_MINOR   0u
+#define GARNET_NATIVE_ABI_MINOR   1u
 #define RDNA4N_ABI_VERSION        GARNET_NATIVE_ABI_VERSION
 #define RDNA4N_ABI_MINOR          GARNET_NATIVE_ABI_MINOR
 #define RDNA4N_HELLO_F_MINOR      (1u << 8)
@@ -127,7 +127,11 @@ enum {
     RDNA4N_SEL_SUBMIT_TIMELINE     = 54,
     RDNA4N_SEL_UMQ_CREATE          = 55,
     RDNA4N_SEL_UMQ_DESTROY         = 56,
-    RDNA4N_SEL_COUNT_2_0           = 57
+    RDNA4N_SEL_COUNT_2_0           = 57,
+    /* Admin-gated dual-clock GPU timeline trace ring (ABI 2.1, selectors 57..58) */
+    RDNA4N_SEL_TRACE_CTRL          = 57,
+    RDNA4N_SEL_TRACE_READ          = 58,
+    RDNA4N_SEL_COUNT_2_1           = 59
 };
 
 /* ---- Bounded buffer copy/fill payload ---- */
@@ -381,8 +385,9 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_sdma_submit_out) == 32, "rdna4n_sdma_s
 #define RDNA4N_SEQNO_PAGE_VERSION  1u
 #define RDNA4N_SEQNO_PAGE_BYTES    4096u
 #define RDNA4N_SEQNO_SDMA_SLOTS    4u
-#define RDNA4N_SEQNO_PAGE_F_HUNG     (1u << 0)
-#define RDNA4N_SEQNO_PAGE_F_POISONED (1u << 1)
+#define RDNA4N_SEQNO_PAGE_F_HUNG         (1u << 0)
+#define RDNA4N_SEQNO_PAGE_F_POISONED     (1u << 1)
+#define RDNA4N_SEQNO_PAGE_F_SHADOW_STATE (1u << 2) /* shadow_state valid (WindowServer page only) */
 
 struct rdna4n_session_seqno_page {
     uint32_t magic;
@@ -401,7 +406,8 @@ struct rdna4n_session_seqno_page {
     uint64_t sdma_slot_fence[RDNA4N_SEQNO_SDMA_SLOTS];
     uint64_t update_epoch;
     uint64_t last_irq_ns;
-    uint8_t  reserved[RDNA4N_SEQNO_PAGE_BYTES - 160u];
+    uint64_t shadow_state; /* bits[63:16]=monotonic bind gen, bits[15:0]=active shadow count */
+    uint8_t  reserved[RDNA4N_SEQNO_PAGE_BYTES - 168u];
 };
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_session_seqno_page) == 4096u, "rdna4n_session_seqno_page must be 4 KiB");
 
@@ -430,13 +436,18 @@ struct rdna4n_iosurf_shadow_bind_in {
 RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_iosurf_shadow_bind_in) == 48, "rdna4n_iosurf_shadow_bind_in must be 48 B");
 
 struct rdna4n_iosurf_shadow_bind_out {
-    uint32_t bo_handle;
-    uint32_t status;
-    uint64_t shadow_seed;
-    uint64_t bo_size;
-    uint64_t generation;
+    uint32_t bo_handle;            /* offset  0: per-caller-session shadow BO handle */
+    uint32_t status;               /* offset  4: 0 on success; canonical GARNET_SHADOW_ERR_* on error */
+    uint64_t shadow_seed;          /* offset  8: strictly monotonic global seed */
+    uint64_t bo_size;              /* offset 16: allocated shadow VRAM BO size in bytes */
+    uint64_t generation;           /* offset 24: monotonic global generation */
+    uint64_t fence_export_token;   /* offset 32: kernel timeline syncobj export token (0 if none) */
+    uint64_t fence_timeline_value; /* offset 40: timeline value signaled by producer copy (0 if none) */
+    uint64_t last_submit_ns;       /* offset 48: host monotonic timestamp of last producer seed */
+    uint32_t pitch_bytes;          /* offset 56: canonical 256B-aligned linear row pitch in bytes */
+    uint32_t dram_coherent;        /* offset 60: 1 if host IOSurface DRAM already mirrors VRAM */
 };
-RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_iosurf_shadow_bind_out) == 32, "rdna4n_iosurf_shadow_bind_out must be 32 B");
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_iosurf_shadow_bind_out) == 64, "rdna4n_iosurf_shadow_bind_out must be 64 B");
 
 struct rdna4n_iosurf_shadow_seed_in {
     uint32_t iosurface_id;
@@ -604,8 +615,10 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_video_info) == 64, "rdna4n_video_info 
 #define RDNA4N_SCANQ_DTO_VALID (1u << 4)
 #define RDNA4N_SCANQ_M6        (1u << 5)
 #define RDNA4N_SCANQ_M6FLIP    (1u << 6)
-#define RDNA4N_SCANQ_M6FLIP1   (1u << 7)
-#define RDNA4N_SCANQ_HDR10     (1u << 8)
+#define RDNA4N_SCANQ_M6FLIP1        (1u << 7)
+#define RDNA4N_SCANQ_HDR10          (1u << 8)
+#define RDNA4N_SCANQ_DUAL_SAME_GEOM (1u << 9)
+#define RDNA4N_SCANQ_DUAL_ACTIVE    (1u << 10)
 
 #define RDNA4N_SCANSLOT_PENDING  (1u << 0)
 #define RDNA4N_SCANSLOT_INUSE    (1u << 1)
@@ -866,7 +879,79 @@ RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_info, seq_emitted) == 104, "info.seq
 RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_info, reserved) == 160, "info.reserved");
 RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_scan_query, hdr_ref_white_nits) == 92, "scan_query.hdr_ref_white_nits");
 RDNA4N_STATIC_ASSERT(offsetof(struct rdna4n_mode_result, ext) == 256, "mode_result.ext");
+/* ---- Admin-gated dual-clock GPU timeline trace ring (ABI 2.1) ---- */
+enum {
+    RDNA4N_TRACE_OP_STATUS  = 0u,
+    RDNA4N_TRACE_OP_ENABLE  = 1u,
+    RDNA4N_TRACE_OP_DISABLE = 2u,
+    RDNA4N_TRACE_OP_RESET   = 3u,
+};
+
+enum {
+    RDNA4N_TRACE_EV_CLOCK_SYNC  = 0u,
+    RDNA4N_TRACE_EV_GFX_SUBMIT  = 1u,
+    RDNA4N_TRACE_EV_GFX_RETIRE  = 2u,
+    RDNA4N_TRACE_EV_KCQ_SUBMIT  = 3u,
+    RDNA4N_TRACE_EV_KCQ_RETIRE  = 4u,
+    RDNA4N_TRACE_EV_SDMA_SUBMIT = 5u,
+    RDNA4N_TRACE_EV_SDMA_RETIRE = 6u,
+    RDNA4N_TRACE_EV_VCN_SUBMIT  = 7u,
+    RDNA4N_TRACE_EV_VCN_RETIRE  = 8u,
+    RDNA4N_TRACE_EV_OTG_VBLANK  = 9u,
+    RDNA4N_TRACE_EV_OTG_FLIP    = 10u,
+    RDNA4N_TRACE_EV_GFXOFF      = 11u,
+    RDNA4N_TRACE_EV_DPM         = 12u,
+};
+
+#define RDNA4N_TRACE_RECORD_BYTES   64u
+#define RDNA4N_TRACE_READ_MAX_RECS  63u
+#define RDNA4N_TRACE_TSC_HZ         100000000ull
+
+struct rdna4n_trace_record {
+    uint64_t gpu_tsc_ticks;
+    uint64_t host_abs_ns;
+    uint64_t seqno;
+    uint64_t arg0;
+    uint64_t arg1;
+    uint32_t event_type;
+    uint32_t engine_id;
+    uint32_t session_id;
+    uint32_t pid;
+    uint32_t flags;
+    uint32_t reserved;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_trace_record) == RDNA4N_TRACE_RECORD_BYTES,
+                     "rdna4n_trace_record must be 64 B");
+
+struct rdna4n_trace_ctrl_in {
+    uint32_t op;
+    uint32_t flags;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_trace_ctrl_in) == 8, "rdna4n_trace_ctrl_in must be 8 B");
+
+struct rdna4n_trace_ctrl_out {
+    uint32_t enabled;
+    uint32_t ring_entries;
+    uint64_t dropped_count;
+    uint64_t tsc_hz;
+    uint64_t anchor_gpu_tsc;
+    uint64_t anchor_host_ns;
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_trace_ctrl_out) == 40, "rdna4n_trace_ctrl_out must be 40 B");
+
+struct rdna4n_trace_read_out {
+    uint32_t count;
+    uint32_t flags;
+    uint64_t dropped_count;
+    uint64_t anchor_gpu_tsc;
+    uint64_t anchor_host_ns;
+    uint64_t reserved[4];
+    struct rdna4n_trace_record records[RDNA4N_TRACE_READ_MAX_RECS];
+};
+RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_trace_read_out) == 4096, "rdna4n_trace_read_out must be 4096 B");
+
 RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_1_17 == 46, "ABI 1.17 selector count");
 RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_2_0 == 57, "ABI 2.0 selector count");
+RDNA4N_STATIC_ASSERT(RDNA4N_SEL_COUNT_2_1 == 59, "ABI 2.1 selector count");
 
 #endif /* GARNET_NATIVE_ABI_H */

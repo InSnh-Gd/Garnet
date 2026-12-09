@@ -604,6 +604,255 @@ void testMultiPipeIsolationAndEdgeCases() {
     EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals in edge cases");
 }
 
+void testGammaCapabilityContract() {
+    EXPECT(DCN41_GAMMA_IOFB_HEADER_BYTES == 0u, "IOFramebuffer gamma table has no legacy header");
+    EXPECT(DCN41_GAMMA_IOFB_ENTRY_COUNT == DCN41_GAMMA_PWL_ENTRIES,
+           "published gamma entry count matches hardware PWL knots");
+    EXPECT(DCN41_GAMMA_IOFB_WIDTH_BITS == 16u, "published gamma samples are raw 16-bit");
+    EXPECT(DCN41_GAMMA_IOFB_PIXEL_FLAG == 0x00040000u,
+           "published IOPixelInformation flag matches kFramebufferSupportsGammaCorrection");
+    EXPECT(DCN41_GAMMA_IOFB_ENTRY_COUNT >= DCN41_GAMMA_LUT_MIN_INPUT &&
+               DCN41_GAMMA_IOFB_ENTRY_COUNT <= DCN41_GAMMA_LUT_MAX_INPUT,
+           "published gamma entry count is accepted by the encoder");
+
+    uint16_t table[3u * DCN41_GAMMA_IOFB_ENTRY_COUNT];
+    for (uint32_t c = 0u; c < 3u; ++c) {
+        for (uint32_t i = 0u; i < DCN41_GAMMA_IOFB_ENTRY_COUNT; ++i) {
+            table[c * DCN41_GAMMA_IOFB_ENTRY_COUNT + i] =
+                static_cast<uint16_t>((i * 65535u) / (DCN41_GAMMA_IOFB_ENTRY_COUNT - 1u));
+        }
+    }
+    EXPECT(dcn41_gamma_validate_table(3u, DCN41_GAMMA_IOFB_ENTRY_COUNT,
+                                      DCN41_GAMMA_IOFB_WIDTH_BITS, table) == DCN41_GAMMA_OK,
+           "published IOFB gamma width/count are accepted by setGammaTable");
+
+    dcn41_clut_entry_t clut[DCN41_GAMMA_IOFB_ENTRY_COUNT] = {};
+    EXPECT(DCN41_GAMMA_IOFB_ENTRY_COUNT == DCN41_GAMMA_CLUT_ENTRIES,
+           "published count also matches setCLUTWithEntries");
+    EXPECT(dcn41_gamma_validate_clut(clut, DCN41_GAMMA_IOFB_ENTRY_COUNT) == DCN41_GAMMA_OK,
+           "published count validates as a full CLUT");
+
+    uint16_t black[3u * DCN41_GAMMA_IOFB_ENTRY_COUNT] = {};
+    dcn41_gamma_pwl_t blackPwl {};
+    EXPECT(dcn41_gamma_encode_table(3u, DCN41_GAMMA_IOFB_ENTRY_COUNT,
+                                    DCN41_GAMMA_IOFB_WIDTH_BITS, black, &blackPwl) == DCN41_GAMMA_OK,
+           "all-zero fade table encodes");
+    EXPECT(dcn41_gamma_pwl_is_black(&blackPwl), "all-zero fade table detected as black");
+
+    uint8_t black8[256] = {};
+    dcn41_gamma_pwl_t black8Pwl {};
+    EXPECT(dcn41_gamma_encode_table(1u, 256u, 8u, black8, &black8Pwl) == DCN41_GAMMA_OK,
+           "8-bit all-zero table encodes");
+    EXPECT(dcn41_gamma_pwl_is_black(&black8Pwl), "1-channel 8-bit fade table detected as black");
+
+    std::vector<uint16_t> black10(3u * 1024u, 0u);
+    dcn41_gamma_pwl_t black10Pwl {};
+    EXPECT(dcn41_gamma_encode_table(3u, 1024u, 10u, black10.data(), &black10Pwl) == DCN41_GAMMA_OK,
+           "10-bit all-zero table encodes");
+    EXPECT(dcn41_gamma_pwl_is_black(&black10Pwl), "3-channel 10-bit fade table detected as black");
+    black10[2u * 1024u + 1023u] = 1u;
+    EXPECT(dcn41_gamma_encode_table(3u, 1024u, 10u, black10.data(), &black10Pwl) == DCN41_GAMMA_OK,
+           "near-black table encodes");
+    EXPECT(!dcn41_gamma_pwl_is_black(&black10Pwl),
+           "a single non-zero output sample is not treated as a fade");
+
+    dcn41_gamma_pwl_t identityPwl {};
+    EXPECT(dcn41_gamma_encode_table(3u, DCN41_GAMMA_IOFB_ENTRY_COUNT,
+                                    DCN41_GAMMA_IOFB_WIDTH_BITS, table, &identityPwl) == DCN41_GAMMA_OK,
+           "identity table encodes");
+    EXPECT(!dcn41_gamma_pwl_is_black(&identityPwl), "identity table is not black");
+
+    dcn41_csc_encoded_t blackCsc {};
+    EXPECT(dcn41_csc_is_black(&blackCsc), "all-zero post-CSC matrix detected as black");
+    blackCsc.coeff_s3_13[10] = DCN41_CSC_S3_13_ONE;
+    EXPECT(!dcn41_csc_is_black(&blackCsc), "non-zero post-CSC matrix is not black");
+}
+
+void testBlackFadeNeverRestored() {
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    uint16_t warm[3u * 256u];
+    uint16_t black[3u * 256u] = {};
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint16_t v = static_cast<uint16_t>(i * 257u);
+        warm[0u * 256u + i] = v;
+        warm[1u * 256u + i] = static_cast<uint16_t>((v * 80u) / 100u);
+        warm[2u * 256u + i] = static_cast<uint16_t>((v * 55u) / 100u);
+    }
+
+    const uint32_t ogamCtrlAbs = DCN41_GAMMA_SEG3_BASE +
+                                 dcn41_mpcc_ogam_off(0u, DCN41_MPCC_OGAM_REL_CONTROL);
+    EXPECT(ctl.applyGammaTable(0u, 3u, 256u, 16u, warm) == DCN41_GAMMA_OK,
+           "non-black SDR gamma installed");
+    EXPECT(ctl.applyGammaTable(0u, 3u, 256u, 16u, black) == DCN41_GAMMA_OK,
+           "fade-to-black table is still honored while connected");
+
+    dcn41_gamma_pipe_state_t st {};
+    EXPECT(ctl.getPipeState(0u, &st), "getPipeState after fade to black");
+    EXPECT(st.ogam_black && st.black_fades == 1u, "all-zero fade tracked as black");
+    EXPECT(st.ogam_valid && !st.last_pwl.is_identity,
+           "fade does not overwrite the last non-black SDR snapshot");
+    EXPECT(st.last_pwl.end_cntl1[0] == dcn41_gamma_u16_to_e6m12(65535u),
+           "retained SDR snapshot still ends at white");
+
+    ctl.quiesceForS3(0u);
+    hw.resetHardwareRegs();
+    hw.clearWriteLog();
+    EXPECT(ctl.restorePipeAfterResume(0u) == DCN41_GAMMA_OK,
+           "S3/DPMS resume succeeds without replaying black");
+    EXPECT(ctl.getPipeState(0u, &st), "getPipeState after resume");
+    EXPECT((hw.regs[ogamCtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+           "resume restores the retained non-black SDR LUT");
+    EXPECT(hw.lutRam[0][0][0][255] != 0u && hw.lutRam[0][0][2][255] != 0u,
+           "resume programs non-zero RGB endpoints, never the all-zero fade");
+    EXPECT(!st.ogam_black && st.s3_restores == 1u,
+           "resume clears the fade state and counts the restore");
+
+    // The CLUT path must apply the same rule: an all-zero CLUT is a fade, not a
+    // replacement for the retained SDR snapshot.
+    dcn41_clut_entry_t blackClut[256] = {};
+    EXPECT(ctl.applyClut(0u, blackClut, 256u) == DCN41_GAMMA_OK,
+           "all-zero CLUT fade still reaches hardware");
+    EXPECT(ctl.getPipeState(0u, &st) && st.ogam_black && st.ogam_valid,
+           "all-zero CLUT is tracked without invalidating the SDR snapshot");
+    hw.resetHardwareRegs();
+    EXPECT(ctl.resetForHpdReconnect(0u) == DCN41_GAMMA_OK,
+           "reconnect after an all-zero CLUT succeeds");
+    EXPECT((hw.regs[ogamCtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+           "reconnect after an all-zero CLUT restores the non-black LUT");
+    EXPECT(hw.lutRam[0][0][0][255] != 0u && hw.lutRam[0][0][2][255] != 0u,
+           "CLUT fade recovery never programs an all-zero endpoint");
+    EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals in black-fade recovery");
+}
+
+void testHpdReconnectResetsGamma() {
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    uint16_t warm[3u * 256u];
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        const uint16_t v = static_cast<uint16_t>(i * 257u);
+        warm[0u * 256u + i] = v;
+        warm[1u * 256u + i] = static_cast<uint16_t>((v * 85u) / 100u);
+        warm[2u * 256u + i] = static_cast<uint16_t>((v * 60u) / 100u);
+    }
+
+    dcn41_csc_matrix_q16_t mat = {};
+    mat.coeff[0] = DCN41_CSC_Q16_ONE;
+    mat.coeff[5] = (DCN41_CSC_Q16_ONE * 9) / 10;
+    mat.coeff[10] = (DCN41_CSC_Q16_ONE * 8) / 10;
+
+    EXPECT(ctl.applyGammaTable(1u, 3u, 256u, 16u, warm) == DCN41_GAMMA_OK,
+           "pre-disconnect SDR gamma installed");
+    EXPECT(ctl.applyPostCsc(1u, &mat) == DCN41_GAMMA_OK,
+           "pre-disconnect SDR CSC installed");
+    uint16_t black[3u * 256u] = {};
+    EXPECT(ctl.applyGammaTable(1u, 3u, 256u, 16u, black) == DCN41_GAMMA_OK,
+           "pre-disconnect fade-to-black applied");
+
+    const uint32_t ogamCtrlAbs = DCN41_GAMMA_SEG3_BASE +
+                                 dcn41_mpcc_ogam_off(1u, DCN41_MPCC_OGAM_REL_CONTROL);
+    const uint32_t cscCtrlAbs = DCN41_GAMMA_SEG2_BASE +
+                                dcn41_cm_post_csc_off(1u, DCN41_CM_POST_CSC_REL_CONTROL);
+
+    hw.clearWriteLog();
+    EXPECT(ctl.resetForHpdReconnect(1u) == DCN41_GAMMA_OK, "HPD reconnect reset succeeds");
+    dcn41_gamma_pipe_state_t st {};
+    EXPECT(ctl.getPipeState(1u, &st), "getPipeState after HPD reset");
+    EXPECT((hw.regs[ogamCtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+           "HPD reconnect restores the last non-black SDR LUT");
+    EXPECT(hw.lutRam[1][0][0][255] != 0u && hw.lutRam[1][0][2][255] != 0u,
+           "HPD reconnect never leaves the all-zero fade latched");
+    EXPECT((hw.regs[cscCtrlAbs] & DCN41_CM_POST_CSC_MODE_MASK) != DCN41_CM_POST_CSC_MODE_BYPASS,
+           "HPD reconnect restores the last valid SDR CSC");
+    EXPECT(st.ogam_valid && st.csc_valid && !st.ogam_black,
+           "HPD reconnect keeps valid snapshots and clears the fade state");
+    EXPECT(st.hpd_resets == 1u, "HPD reset counted");
+
+    hw.resetHardwareRegs();
+    hw.clearWriteLog();
+    EXPECT(ctl.restorePipeAfterResume(1u) == DCN41_GAMMA_OK,
+           "post-reconnect resume keeps the valid SDR state");
+    EXPECT((hw.regs[ogamCtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+           "post-reconnect resume re-applies the non-black LUT");
+    EXPECT(hw.lutRam[1][0][2][255] != 0u,
+           "post-reconnect resume never writes an all-zero LUT");
+
+    // HPD while HDR10 is active must keep the PQ lock and still force BYPASS.
+    EXPECT(ctl.applyGammaTable(2u, 3u, 256u, 16u, warm) == DCN41_GAMMA_OK,
+           "HDR pipe SDR snapshot installed");
+    EXPECT(ctl.setHdr10Active(2u, true) == DCN41_GAMMA_OK, "HDR10 active before reconnect");
+    EXPECT(ctl.resetForHpdReconnect(2u) == DCN41_GAMMA_OK, "HPD reset while HDR10 active");
+    EXPECT(ctl.getPipeState(2u, &st) && st.hdr10_active && st.hpd_resets == 1u,
+           "HPD reset preserves HDR10 lock");
+    const uint32_t ogam2CtrlAbs = DCN41_GAMMA_SEG3_BASE +
+                                  dcn41_mpcc_ogam_off(2u, DCN41_MPCC_OGAM_REL_CONTROL);
+    EXPECT(hw.regs[ogam2CtrlAbs] == DCN41_MPCC_OGAM_MODE_BYPASS,
+           "HDR10 reconnect leaves OGAM bypassed");
+    EXPECT(ctl.applyGammaTable(2u, 3u, 256u, 16u, warm) == DCN41_GAMMA_ERR_HDR10_LOCKED,
+           "HDR10 reconnect still refuses SDR gamma writes");
+
+    // Exiting HDR10 restores the retained non-black SDR snapshot.
+    hw.clearWriteLog();
+    EXPECT(ctl.setHdr10Active(2u, false) == DCN41_GAMMA_OK, "leave HDR10 after reconnect");
+    EXPECT((hw.regs[ogam2CtrlAbs] & DCN41_MPCC_OGAM_MODE_MASK) == DCN41_MPCC_OGAM_MODE_RAM,
+           "post-reconnect HDR exit restores the non-black SDR LUT");
+
+    // With no non-black snapshot at all, reconnect must fall back to BYPASS.
+    uint16_t blackOnly[3u * 256u] = {};
+    EXPECT(ctl.applyGammaTable(3u, 3u, 256u, 16u, blackOnly) == DCN41_GAMMA_OK,
+           "black-only pipe starts with a fade");
+    hw.resetHardwareRegs();
+    hw.clearWriteLog();
+    EXPECT(ctl.resetForHpdReconnect(3u) == DCN41_GAMMA_OK,
+           "black-only HPD reset succeeds");
+    const uint32_t ogam3CtrlAbs = DCN41_GAMMA_SEG3_BASE +
+                                  dcn41_mpcc_ogam_off(3u, DCN41_MPCC_OGAM_REL_CONTROL);
+    EXPECT(hw.regs[ogam3CtrlAbs] == DCN41_MPCC_OGAM_MODE_BYPASS,
+           "black-only HPD reset leaves MPCC_OGAM in BYPASS");
+    EXPECT(!hw.lutWritten[3][0][0][0] && !hw.lutWritten[3][1][2][255],
+           "black-only HPD reset performs zero LUT SRAM writes");
+    EXPECT(ctl.getPipeState(3u, &st) && !st.ogam_valid && !st.ogam_black,
+           "black-only HPD reset keeps no restorable black snapshot");
+    EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals across HPD reset");
+}
+
+void testHdrExitNeverRestoresBlack() {
+    MockDcnHw hw;
+    garnet::dcn::DisplayGammaController ctl;
+    ctl.setMmioOps(hw.ops());
+
+    uint16_t black[3u * 256u] = {};
+    EXPECT(ctl.applyGammaTable(3u, 3u, 256u, 16u, black) == DCN41_GAMMA_OK,
+           "black SDR snapshot installed before HDR");
+    EXPECT(ctl.setHdr10Active(3u, true) == DCN41_GAMMA_OK, "enter HDR10 over black snapshot");
+
+    const uint32_t ogamCtrlAbs = DCN41_GAMMA_SEG3_BASE +
+                                 dcn41_mpcc_ogam_off(3u, DCN41_MPCC_OGAM_REL_CONTROL);
+    hw.clearWriteLog();
+    EXPECT(ctl.setHdr10Active(3u, false) == DCN41_GAMMA_OK, "leave HDR10 after black fade");
+    EXPECT(hw.regs[ogamCtrlAbs] == DCN41_MPCC_OGAM_MODE_BYPASS,
+           "HDR exit never replays an all-zero fade LUT");
+    bool wroteLut = false;
+    for (const WriteRecord &w : hw.writes) {
+        if (w.segIdx == DCN41_GAMMA_SEG3_IDX &&
+            (w.regOff == dcn41_mpcc_ogam_off(3u, DCN41_MPCC_OGAM_REL_LUT_DATA) ||
+             w.regOff == dcn41_mpcc_ogam_off(3u, DCN41_MPCC_OGAM_REL_LUT_INDEX) ||
+             w.regOff == dcn41_mpcc_ogam_off(3u, DCN41_MPCC_OGAM_REL_LUT_CONTROL))) {
+            wroteLut = true;
+        }
+    }
+    EXPECT(!wroteLut, "HDR exit after black performs zero LUT SRAM writes");
+
+    dcn41_gamma_pipe_state_t st {};
+    EXPECT(ctl.getPipeState(3u, &st) && st.black_fades == 1u && !st.ogam_black,
+           "HDR exit clears the fade while the black-only snapshot stays invalid");
+    EXPECT(hw.allowRefusals == 0u, "zero allowlist refusals on HDR black exit");
+}
+
 }  // namespace
 
 int main() {
@@ -615,6 +864,10 @@ int main() {
     testClutAndPostCsc();
     testHdr10GuardAndS3Restore();
     testMultiPipeIsolationAndEdgeCases();
+    testGammaCapabilityContract();
+    testBlackFadeNeverRestored();
+    testHpdReconnectResetsGamma();
+    testHdrExitNeverRestoresBlack();
 
     if (gFailures != 0) {
         std::fprintf(stderr, "dcn41_gamma_test: FAILED (%d/%d checks failed)\n", gFailures, gChecks);

@@ -16,6 +16,8 @@
 static void test_dynamic_rendering_translation_and_msaa(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_DYNAMIC_RENDERING", "1");
+    mock_vk_set_env(&mv, "GARNET_UNIFIED_LAYOUT", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -162,6 +164,7 @@ static void test_kill_switch_and_unified_layout_state_machine(void) {
     {
         mock_vk_state_t mv2;
         mock_vk_init(&mv2);
+        mock_vk_set_env(&mv2, "GARNET_UNIFIED_LAYOUT", "1");
         mv2.disable_unified_layout_feat = true;
         gm_vk_dispatch_t vk2;
         gm_platform_ops_t plat2;
@@ -223,6 +226,8 @@ static void test_kill_switch_and_unified_layout_state_machine(void) {
 static void test_local_read_remapping_and_validation(void) {
     mock_vk_state_t mv;
     mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_DYNAMIC_RENDERING", "1");
+    mock_vk_set_env(&mv, "GARNET_UNIFIED_LAYOUT", "1");
     gm_vk_dispatch_t vk;
     gm_platform_ops_t plat;
     mock_vk_fill_dispatch(&vk);
@@ -353,11 +358,70 @@ static void test_memoryless_planning(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_unified_layout_host_write_and_vertex_stage_sync(void) {
+    gm_image_layout_tracker_t tr;
+    gm_dr_tracker_init(&tr, (VkImage)(uintptr_t)0x9999u, VK_IMAGE_ASPECT_COLOR_BIT, true);
+
+    /* HIC host write updates tracker to GENERAL + HOST_WRITE_BIT -> next SHADER_READ uses
+     * oldLayout=GENERAL (never UNDEFINED), flushes HOST_WRITE_BIT, and includes VERTEX_SHADER_BIT. */
+    gm_dr_tracker_note_use(&tr, VK_IMAGE_LAYOUT_GENERAL, GM_LAYOUT_USE_HOST_WRITE);
+    VkImageMemoryBarrier2 b2;
+    assert(gm_dr_plan_layout_transition(&tr, GM_LAYOUT_USE_SHADER_READ, true, &b2));
+    assert(b2.oldLayout == VK_IMAGE_LAYOUT_GENERAL);
+    assert(b2.newLayout == VK_IMAGE_LAYOUT_GENERAL);
+    assert((b2.srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) != 0ull);
+    assert((b2.srcAccessMask & VK_ACCESS_2_HOST_WRITE_BIT) != 0ull);
+    assert((b2.dstStageMask & VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT) != 0ull);
+    assert((b2.dstStageMask & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) != 0ull);
+    assert((b2.dstStageMask & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) != 0ull);
+
+    /* Color attachment write recorded by endEncoding must preserve COLOR_ATTACHMENT_OUTPUT_BIT
+     * + COLOR_ATTACHMENT_WRITE_BIT so subsequent shader read flushes CB/DCC/L2! */
+    gm_dr_tracker_note_use(&tr, VK_IMAGE_LAYOUT_GENERAL, GM_LAYOUT_USE_COLOR_ATT);
+    assert(gm_dr_plan_layout_transition(&tr, GM_LAYOUT_USE_STORAGE, false, &b2));
+    assert((b2.srcStageMask & VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT) != 0ull);
+    assert((b2.srcAccessMask & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) != 0ull);
+    assert((b2.dstStageMask & VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT) != 0ull);
+}
+
+static void test_default_on_non_ws_and_ws_isolation(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* Unset env, non-WindowServer: dynamic rendering (+ local read) enabled by default. */
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.feats.dynamic_rendering);
+    assert(dev.feats.dynamic_rendering_local_read);
+    assert(gm_dr_is_enabled(&dev));
+    assert(gm_dr_local_read_enabled(&dev));
+    gm_vk_device_close(&dev);
+
+    /* WindowServer MUST remain isolated even if GARNET_DYNAMIC_RENDERING=1 is forced. */
+    mock_vk_set_env(&mv, "GARNET_DYNAMIC_RENDERING", "1");
+    gm_vk_device_t wsdev;
+    assert(gm_vk_device_open(&wsdev, &vk, &plat, true) == VK_SUCCESS);
+    assert(!wsdev.feats.dynamic_rendering);
+    assert(!wsdev.feats.dynamic_rendering_local_read);
+    assert(!gm_dr_is_enabled(&wsdev));
+    assert(!gm_dr_local_read_enabled(&wsdev));
+    gm_vk_device_close(&wsdev);
+
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_dynamic_rendering_translation_and_msaa();
+    test_default_on_non_ws_and_ws_isolation();
     test_kill_switch_and_unified_layout_state_machine();
     test_local_read_remapping_and_validation();
     test_memoryless_planning();
+    test_unified_layout_host_write_and_vertex_stage_sync();
     puts("PASS test-core-dynamic-render");
     return 0;
 }

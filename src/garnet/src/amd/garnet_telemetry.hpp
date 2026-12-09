@@ -28,5 +28,6 @@ void telemetry_v2_sub_sys(uint64_t bytes);
 // Strictly lockless (<100 ns): seqlock read + atomic memory counters + non-blocking
 // async refresh kickoff when snapshot age >= 1 s.
 int32_t telemetry_v2_read(GarnetTelemetryV2 *out);
+int32_t telemetry_v3_read(GarnetTelemetryV3 *out);
 
 } // namespace amdgpu

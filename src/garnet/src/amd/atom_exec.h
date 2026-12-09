@@ -93,8 +93,6 @@ struct AtomVm {
     bool     csAbove;
 };
 
-const char *atom_status_name(AtomStatus st);
-
 // Execute any AtomBIOS command table by index with explicit parameter words and step budget.
 // Parameters are copied into vm.psPool and copied back out on AtomStatus::Ok.
 AtomExecResult atom_exec_table(AtomVm &vm,

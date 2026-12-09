@@ -9,6 +9,8 @@ struct StatusTroubleshootView: View {
     @ObservedObject var model: GarnetAppModel
     @State private var manualProcName: String = ""
     @State private var showClearDenylistConfirm: Bool = false
+    @State private var fanTargetPct: Double = 50.0
+    @State private var fanSliderInitialized: Bool = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,48 +26,7 @@ struct StatusTroubleshootView: View {
             Divider()
 
             if let st = model.runtimeStatus, st.bootWatchdog.state == .parked {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label(
-                        "Garnet is paused to protect this Mac from a boot loop",
-                        systemImage: "exclamationmark.triangle.fill"
-                    )
-                    .font(.headline)
-                    .foregroundColor(.orange)
-
-                    Text("Garnet paused GPU acceleration after \(st.bootWatchdog.failCount) consecutive failed boots. macOS is using its basic safe display so you can recover.")
-                        .font(.callout)
-
-                    HStack(spacing: 10) {
-                        Button {
-                            model.resetBootWatchdog()
-                        } label: {
-                            Label("Reset Watchdog & Re-enable", systemImage: "arrow.clockwise.circle.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(model.isBusy)
-
-                        Button("Export Diagnostics") {
-                            model.exportDiagnosticsOneClick()
-                        }
-                        .disabled(model.isExportingDiag)
-
-                        if model.isBusy {
-                            ProgressView().controlSize(.small)
-                        }
-                    }
-
-                    Text("After the reset succeeds, reboot once so Garnet can load with GPU acceleration again.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                .padding(14)
-                .background(Color.orange.opacity(0.12))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.orange.opacity(0.45), lineWidth: 1)
-                )
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
+                BootWatchdogParkedBanner(model: model, status: st.bootWatchdog)
             }
 
             Form {
@@ -74,9 +35,18 @@ struct StatusTroubleshootView: View {
                         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                             GridRow {
                                 Text("Garnet.kext:").bold()
-                                Text(st.driverLoaded ? "Loaded" : "Not loaded").foregroundColor(st.driverLoaded ? .green : .secondary)
+                                Text(st.driverAttached ? "Loaded" : (st.driverLoaded ? "Loaded (Parked / Not Attached)" : "Not loaded"))
+                                    .foregroundColor(st.driverAttached ? .green : (st.driverLoaded ? .orange : .secondary))
                                 Text("GarnetAccel.kext:").bold()
                                 Text(st.accelLoaded ? "Loaded" : "Not loaded").foregroundColor(st.accelLoaded ? .green : .secondary)
+                            }
+                            GridRow {
+                                Text("GarnetHDAU.kext:").bold()
+                                Text(st.hdauLoaded ? (st.hdauState.map { "Loaded (\($0))" } ?? "Loaded") : "Not loaded")
+                                    .foregroundColor(st.hdauLoaded ? .green : .secondary)
+                                Text("SMCGarnetGPU.kext:").bold()
+                                Text(st.smcLoaded ? "Loaded" : "Not loaded")
+                                    .foregroundColor(st.smcLoaded ? .green : .secondary)
                             }
                             GridRow {
                                 Text("GarnetPCIBarCompat:").bold()
@@ -91,7 +61,7 @@ struct StatusTroubleshootView: View {
                                 Text(st.displayPrimaryStatus ?? "unknown")
                             }
                             GridRow {
-                                Text("Dual Display (DP + HDMI):").bold()
+                                Text("Dual Display (DP / HDMI):").bold()
                                 Text(st.dualDisplay.summary)
                                     .font(.system(.caption, design: .monospaced))
                                     .foregroundColor(dualDisplayColor(st.dualDisplay.badge))
@@ -101,7 +71,7 @@ struct StatusTroubleshootView: View {
                                 Text("Installed Payload:").bold()
                                 Text(st.installedVersion ?? "none")
                                 Text("Vulkan ICD:").bold()
-                                Text(st.vulkanInstalled ? "Installed (Optional)" : "Disabled (Default)")
+                                Text(st.vulkanInstalled ? "Installed" : "Not Installed")
                             }
                             GridRow {
                                 Text("VideoToolbox Bridge:").bold()
@@ -124,9 +94,17 @@ struct StatusTroubleshootView: View {
                                 Text(mediaExtBadge(st.mediaExtension))
                                     .foregroundColor(mediaExtColor(st.mediaExtension))
                                 Text("Extension Settings:").bold()
-                                Text(GarnetPaths.mediaExtensionSettingsPath)
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
+                                if st.mediaExtension.needsUserAction {
+                                    Button("Open Login Items & Extensions…") {
+                                        model.openMediaExtensionSettings()
+                                    }
+                                    .buttonStyle(.link)
+                                    .font(.caption)
+                                } else {
+                                    Text(GarnetPaths.mediaExtensionSettingsPath)
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
                             }
                             if let thermal = st.thermalStatus {
                                 GridRow {
@@ -189,6 +167,9 @@ struct StatusTroubleshootView: View {
                             .foregroundColor(st.smuMetricsPlausible == false ? .red : .orange)
                             .padding(.top, 4)
                         }
+                        if st.mediaExtension.needsUserAction {
+                            MediaExtensionGuidanceCard(model: model, status: st.mediaExtension)
+                        }
                         VStack(alignment: .leading, spacing: 4) {
                             Label("macOS Software Update Warning", systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption).bold()
@@ -208,6 +189,10 @@ struct StatusTroubleshootView: View {
 
                 if let st = model.runtimeStatus {
                     hardwareVideoSection(model.videoSelfcheckReport ?? st.hardwareVideo)
+
+                    if let fan = st.fanStatus {
+                        fanControlSection(fan)
+                    }
 
                     Section("Power Saving Features") {
                         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
@@ -232,22 +217,30 @@ struct StatusTroubleshootView: View {
                                 Text(powerHint(for: "subvp", badge: st.powerFeatures.subVPBadge))
                                     .foregroundColor(.secondary)
                             }
-                            if let s3 = st.s3Status {
+                            if st.s3Telemetry.isAvailable {
                                 GridRow {
                                     Text("S3 Deep Sleep (garnet-s3):").bold()
-                                    Text(s3)
-                                        .font(.system(.caption, design: .monospaced))
-                                    Text("Opt-in via garnet-s3=1; remove or set garnet-s3=0 to restore the sleep veto.")
-                                        .foregroundColor(.secondary)
+                                    Text(st.s3Telemetry.badge)
+                                        .foregroundColor(powerBadgeColor(st.s3Telemetry.badge))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(st.s3Telemetry.summary)
+                                            .font(.system(.caption, design: .monospaced))
+                                        Text(s3Hint(st.s3Telemetry))
+                                            .foregroundColor(.secondary)
+                                    }
                                 }
                             }
-                            if let runPm = st.runPmStatus {
+                            if st.runPmTelemetry.isAvailable {
                                 GridRow {
                                     Text("Runtime PM (garnet-runpm):").bold()
-                                    Text(runPm)
-                                        .font(.system(.caption, design: .monospaced))
-                                    Text("Opt-in BAMACO/BACO for idle headless/secondary GPUs (requires zero displays, zero BAR0 mmaps, Func 1 audio D3).")
-                                        .foregroundColor(.secondary)
+                                    Text(st.runPmTelemetry.badge)
+                                        .foregroundColor(powerBadgeColor(st.runPmTelemetry.badge))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(st.runPmTelemetry.summary)
+                                            .font(.system(.caption, design: .monospaced))
+                                        Text(runPmHint(st.runPmTelemetry))
+                                            .foregroundColor(.secondary)
+                                    }
                                 }
                             }
                             if let pat = st.patStatus {
@@ -255,7 +248,7 @@ struct StatusTroubleshootView: View {
                                     Text("IA32_PAT WC (garnet-pat-wc):").bold()
                                     Text(pat)
                                         .font(.system(.caption, design: .monospaced))
-                                    Text("Opt-in all-core PA6=WC override; remove or set garnet-pat-wc=0 to revert.")
+                                    Text("Default ON all-core PA6=WC write-combining; set garnet-pat-wc=0 to disable.")
                                         .foregroundColor(.secondary)
                                 }
                             }
@@ -476,17 +469,90 @@ struct StatusTroubleshootView: View {
         }
     }
 
+    @ViewBuilder
+    private func fanControlSection(_ fan: GarnetFanSnapshot) -> some View {
+        let bounds = fan.sliderBounds
+        let lo = Double(bounds.lowerBound)
+        let hi = Double(max(bounds.lowerBound + 1, bounds.upperBound))
+        let effectiveTarget = min(hi, max(lo, fanSliderInitialized ? fanTargetPct : Double(fan.userPct > 0 ? fan.userPct : bounds.lowerBound)))
+
+        Section("GPU Fan Control") {
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                GridRow {
+                    Text("Mode:").bold()
+                    Text(fan.modeDisplayLabel)
+                        .foregroundColor(fan.overrideActive ? .orange : (fan.allowed ? .primary : .secondary))
+                    Text("Source:").bold()
+                    Text(fan.source)
+                        .font(.system(.caption, design: .monospaced))
+                }
+                GridRow {
+                    Text("Current Speed:").bold()
+                    Text("\(fan.fanRPM.map { "\($0) RPM" } ?? "n/a") (\(fan.fanPWMPct.map { "\($0)%" } ?? "n/a") PWM)")
+                        .font(.system(.caption, design: .monospaced))
+                    Text("PWM Limits:").bold()
+                    Text("\(bounds.lowerBound)%..\(bounds.upperBound)%")
+                        .font(.system(.caption, design: .monospaced))
+                }
+            }
+            .font(.caption)
+
+            if fan.allowed {
+                HStack(spacing: 12) {
+                    Text("Target PWM:")
+                        .font(.caption)
+                    Slider(
+                        value: Binding(
+                            get: { effectiveTarget },
+                            set: {
+                                fanSliderInitialized = true
+                                fanTargetPct = $0.rounded()
+                            }
+                        ),
+                        in: lo...hi,
+                        step: 1
+                    )
+                    .disabled(model.isBusy)
+                    Text("\(Int(effectiveTarget.rounded()))%")
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(width: 40, alignment: .trailing)
+                    Button("Apply") {
+                        model.setFanSpeed(pct: Int(effectiveTarget.rounded()))
+                    }
+                    .disabled(model.isBusy)
+                    Button("Restore Auto") {
+                        fanSliderInitialized = false
+                        model.resetFanAuto()
+                    }
+                    .disabled(model.isBusy)
+                }
+                Text("Manual speed applies a firmware-resident floor curve; high temperatures automatically ramp to 100%.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            } else {
+                Text("Fan write control is unavailable (\(fan.reason ?? "read-only")). Monitoring remains active.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
     private func mediaExtBadge(_ status: MediaExtensionStatus) -> String {
-        if status.enabled { return "Enabled" }
-        if status.registered { return "Registered (Enable in System Settings)" }
-        if status.embedded { return "Embedded (Not yet registered)" }
-        return "Not embedded"
+        switch status.state {
+        case .enabled: return "Enabled"
+        case .disabled: return "Disabled (Enable in System Settings)"
+        case .registeredNotEnabled: return "Registered (Enable in System Settings)"
+        case .embeddedNotRegistered: return "Embedded (Not yet registered)"
+        case .notEmbedded: return "Not embedded"
+        }
     }
 
     private func mediaExtColor(_ status: MediaExtensionStatus) -> Color {
-        if status.enabled { return .green }
-        if status.registered || status.embedded { return .orange }
-        return .secondary
+        switch status.state {
+        case .enabled: return .green
+        case .disabled, .registeredNotEnabled, .embeddedNotRegistered: return .orange
+        case .notEmbedded: return .secondary
+        }
     }
 
     @ViewBuilder
@@ -572,12 +638,33 @@ struct StatusTroubleshootView: View {
     private func powerBadgeColor(_ badge: String) -> Color {
         switch badge {
         case "Active": return .green
+        case "Sleeping", "Waking", "Suspended": return .blue
         case "Off": return .secondary
         case "Not needed": return .secondary
-        case "Refused", "Faulted": return .orange
-        case "Fallback": return .orange
+        case "Blocked", "Refused", "Faulted", "Fallback": return .orange
+        case "Quarantined": return .red
         default: return .secondary
         }
+    }
+
+    private func s3Hint(_ telemetry: S3Telemetry) -> String {
+        if telemetry.isQuarantined {
+            return "S3 wake faulted and entered quarantine; reboot to recover, and remove garnet-s3=1 if repeatable."
+        }
+        if telemetry.isRefused {
+            return "Sleep transition was safely refused (for example VRAM eviction budget); remove garnet-s3=1 or set garnet-s3=0 to restore the sleep veto."
+        }
+        return "Opt-in via garnet-s3=1; remove or set garnet-s3=0 to restore the sleep veto."
+    }
+
+    private func runPmHint(_ telemetry: RunPmTelemetry) -> String {
+        if telemetry.isQuarantined {
+            return "Runtime PM wake faulted and entered quarantine; reboot to recover and remove garnet-runpm=1 if repeatable."
+        }
+        if telemetry.audioPresent == true && telemetry.audioInD3 == false {
+            return "Blocked until companion PCI Function 1 display audio enters D3; requires zero active displays and zero BAR0 mmaps."
+        }
+        return "Opt-in BAMACO/BACO for idle headless/secondary GPUs (requires zero displays, zero BAR0 mmaps, Func 1 audio D3)."
     }
 
     private func powerHint(for feature: String, badge: String) -> String {
@@ -591,9 +678,9 @@ struct StatusTroubleshootView: View {
             }
         case "dmub":
             switch badge {
-            case "Active": return "Display power firmware active. Required for memory power saving."
-            case "Fallback": return "Fell back to default VBIOS display firmware. Uncheck in OpenCore Assistant if unneeded."
-            default: return "Enable in the OpenCore Assistant tab for hardware-assisted display power management."
+            case "Active": return "Display power firmware active (default ON). Enables hardware-assisted display power management."
+            case "Fallback": return "Fell back to VBIOS display firmware. Uncheck in OpenCore Assistant (sets garnet-dmcub-fw=0) if unneeded."
+            default: return "Disabled (garnet-dmcub-fw=0) or kept on VBIOS fallback. Re-enable in OpenCore Assistant for default-ON DAL DMUB."
             }
         case "subvp":
             switch badge {
@@ -605,5 +692,55 @@ struct StatusTroubleshootView: View {
         default:
             return ""
         }
+    }
+}
+
+struct BootWatchdogParkedBanner: View {
+    @ObservedObject var model: GarnetAppModel
+    let status: BootWatchdogStatus
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(
+                "Garnet is paused to protect this Mac from a boot loop",
+                systemImage: "exclamationmark.triangle.fill"
+            )
+            .font(.headline)
+            .foregroundColor(.orange)
+
+            Text("Garnet paused GPU acceleration after \(status.failCount) consecutive failed boots. macOS is using its basic safe display so you can recover.")
+                .font(.callout)
+
+            HStack(spacing: 10) {
+                Button {
+                    model.resetBootWatchdog()
+                } label: {
+                    Label("Reset Watchdog & Re-enable", systemImage: "arrow.clockwise.circle.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.isBusy)
+
+                Button("Export Diagnostics") {
+                    model.exportDiagnosticsOneClick()
+                }
+                .disabled(model.isExportingDiag)
+
+                if model.isBusy {
+                    ProgressView().controlSize(.small)
+                }
+            }
+
+            Text("After the reset succeeds, reboot once so Garnet can load with GPU acceleration again.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
+        .padding(14)
+        .background(Color.orange.opacity(0.12))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+        )
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
     }
 }

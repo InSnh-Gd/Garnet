@@ -17,9 +17,51 @@
 #define SHADOW_LOG(fmt, ...) AMDGPU_LOG("iosurf-shadow", fmt, ##__VA_ARGS__)
 
 namespace amdgpu {
+#ifdef KERNEL
+extern IOReturn bo_zero_sdma_unlocked(uint64_t mc, uint64_t bytes);
+extern IOReturn bo_zero_gfx_pt_unlocked(uint64_t mc, uint64_t bytes, bool dcc);
+#endif
 namespace iosurf_shadow {
 
 namespace {
+
+inline kern_return_t zero_shadow_vram_bar0(const DeviceContext &dev,
+                                           const GMCContext &gmc,
+                                           const VRAMAllocation &a,
+                                           bool *needEngineZero) {
+    if (needEngineZero) *needEngineZero = false;
+    if (a.size == 0ull || a.gpu_va < gmc.vram_start) return kIOReturnBadArgument;
+    const uint64_t off = a.gpu_va - gmc.vram_start;
+    if (bar0_range_ok(dev, off, a.size)) {
+        bar0_memset_vram(dev, off, 0u, a.size);
+        storeFence();
+        amdgpu_hdp_flush(dev);
+        return kIOReturnSuccess;
+    }
+#ifdef KERNEL
+    if (needEngineZero) *needEngineZero = true;
+    return kIOReturnSuccess;
+#else
+    // Host unit-test mocks without a fake BAR0 buffer skip hardware zeroing;
+    // any mapped fake BAR0 out of range fails closed.
+    return (dev.bar0 == nullptr) ? kIOReturnSuccess : kIOReturnNoSpace;
+#endif
+}
+
+inline void free_shadow_vram_direct(const ShadowVramLockHooks &hooks,
+                                    GMCContext &gmc,
+                                    const VRAMAllocation &a,
+                                    bool fromHi) {
+    if (a.size == 0ull) return;
+    if (hooks.lock) hooks.lock(hooks.ctx);
+    if (fromHi) {
+        if (gmc.vram_alloc_hi.is_inited()) gmc.vram_alloc_hi.free(a);
+    } else {
+        if (gmc.vram_alloc.is_inited()) gmc.vram_alloc.free(a);
+    }
+    if (hooks.on_change) hooks.on_change(hooks.ctx);
+    if (hooks.unlock) hooks.unlock(hooks.ctx);
+}
 
 inline kern_return_t pure_rc_to_kr(uint32_t rc) {
     switch (rc) {
@@ -55,6 +97,20 @@ inline uint32_t kr_to_pure_rc(kern_return_t kr) {
     if (kr == kIOReturnTimeout)       return GARNET_SHADOW_ERR_TIMEOUT;
     if (kr == kShadowKrBusy)          return GARNET_SHADOW_ERR_BUSY;
     return static_cast<uint32_t>(kr);
+}
+
+inline void fillBindOutLocked(const GarnetShadowEntry &e, uint32_t handle,
+                              garnet_iosurf_shadow_bind_out *out) {
+    out->bo_handle            = handle;
+    out->status               = GARNET_SHADOW_OK;
+    out->shadow_seed          = e.shadow_seed;
+    out->bo_size              = e.bo_size;
+    out->generation           = e.generation;
+    out->fence_export_token   = e.fence_export_token;
+    out->fence_timeline_value = e.fence_timeline_value;
+    out->last_submit_ns       = e.last_submit_ns;
+    out->pitch_bytes          = e.pitch_bytes;
+    out->dram_coherent        = e.dram_coherent;
 }
 
 inline void lock_acquire(IOLock *l, volatile uint32_t *diag) {
@@ -140,6 +196,7 @@ kern_return_t IosurfaceShadowManager::init(const DeviceContext &dev,
     __atomic_store_n(&quiescing_, 0u, __ATOMIC_SEQ_CST);
     __atomic_store_n(&inFlight_, 0u, __ATOMIC_SEQ_CST);
     inited_ = true;
+    publishShadowStateLocked();
     lock_release(lock_, &lockHeldDiag_);
 
     SHADOW_LOG("init: full_bar=%u bar0=%lluMiB vram_limit=%lluMiB free=%lluMiB",
@@ -161,6 +218,7 @@ void IosurfaceShadowManager::shutdown(const DeviceContext &dev, GMCContext &gmc)
 
     lock_acquire(lock_, &lockHeldDiag_);
     inited_ = false;
+    publishShadowStateLocked();
     lock_release(lock_, &lockHeldDiag_);
 
     if (lock_) {
@@ -235,6 +293,17 @@ bool IosurfaceShadowManager::isS3Quiesced() const {
 
 uint32_t IosurfaceShadowManager::activeCount() const {
     return table_.active_count;
+}
+
+uint64_t IosurfaceShadowManager::shadowStateNoLock() const {
+    return __atomic_load_n(&atomicShadowState_, __ATOMIC_ACQUIRE);
+}
+
+void IosurfaceShadowManager::publishShadowStateLocked() {
+    const uint64_t prev = __atomic_load_n(&atomicShadowState_, __ATOMIC_RELAXED);
+    const uint64_t nextGen = (prev >> 16) + 1ull;
+    const uint64_t cnt = inited_ ? (static_cast<uint64_t>(table_.active_count) & 0xFFFFull) : 0ull;
+    __atomic_store_n(&atomicShadowState_, (nextGen << 16) | cnt, __ATOMIC_RELEASE);
 }
 
 kern_return_t IosurfaceShadowManager::verifyPageOwnershipUnlocked(
@@ -608,11 +677,7 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                         }
                         e.lru_tick = ++table_.lru_clock;
 
-                        out->bo_handle   = e.consumers[cslot].bo_handle;
-                        out->status      = GARNET_SHADOW_OK;
-                        out->shadow_seed = e.shadow_seed;
-                        out->bo_size     = e.bo_size;
-                        out->generation  = e.generation;
+                        fillBindOutLocked(e, e.consumers[cslot].bo_handle, out);
                         rc = kIOReturnSuccess;
                     }
                 }
@@ -650,7 +715,9 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
         }
     } else {
         // GARNET_SHADOW_F_PRODUCER (optional GARNET_SHADOW_F_REFAULT_OK)
-        const uint64_t boSize = garnet_shadow_align_bo_size(in.alloc_size);
+        const uint64_t linearBytes = static_cast<uint64_t>(in.pitch_bytes) * static_cast<uint64_t>(in.height);
+        const uint64_t boReqBytes = (linearBytes > in.alloc_size) ? linearBytes : in.alloc_size;
+        const uint64_t boSize = garnet_shadow_align_bo_size(boReqBytes);
         const uint32_t existingIdx = garnet_shadow_find_by_iosurface(&table_, in.iosurface_id);
 
         if (existingIdx != GARNET_SHADOW_SLOT_NONE) {
@@ -687,25 +754,17 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                         e.dram_coherent        = 0u;
                         e.fence_export_token   = 0ull;
                         e.fence_timeline_value = 0ull;
-                        e.shadow_seed          = (e.shadow_seed < UINT64_MAX) ? (e.shadow_seed + 1ull) : 1ull;
+                        e.shadow_seed          = garnet_shadow_next_seed(&table_);
                         e.generation           = ++table_.generation;
                         e.last_submit_ns       = nowNs();
                         e.lru_tick             = ++table_.lru_clock;
 
-                        out->bo_handle   = e.producer_bo_handle;
-                        out->status      = GARNET_SHADOW_OK;
-                        out->shadow_seed = e.shadow_seed;
-                        out->bo_size     = e.bo_size;
-                        out->generation  = e.generation;
+                        fillBindOutLocked(e, e.producer_bo_handle, out);
                         rc = kIOReturnSuccess;
                     }
                 } else {
                     e.lru_tick = ++table_.lru_clock;
-                    out->bo_handle   = e.producer_bo_handle;
-                    out->status      = GARNET_SHADOW_OK;
-                    out->shadow_seed = e.shadow_seed;
-                    out->bo_size     = e.bo_size;
-                    out->generation  = e.generation;
+                    fillBindOutLocked(e, e.producer_bo_handle, out);
                     rc = kIOReturnSuccess;
                 }
             } else {
@@ -724,38 +783,59 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                         table_.total_refusals_headroom++;
                         rc = kIOReturnNoMemory;
                     } else {
-                        detachSlotLocked(existingIdx, /*forceLeak=*/false, detached, &detachedCount, 2u);
+                        // Zero freshly allocated shadow VRAM before publishing to prevent cross-process leakage.
+                        bool needEngineZero = false;
+                        kern_return_t zkr = zero_shadow_vram_bar0(dev, gmc, newVram, &needEngineZero);
+#ifdef KERNEL
+                        if (zkr == kIOReturnSuccess && needEngineZero) {
+                            lock_release(lock_, &lockHeldDiag_);
+                            zkr = bo_zero_sdma_unlocked(newVram.gpu_va, newVram.size);
+                            if (zkr != kIOReturnSuccess) {
+                                zkr = bo_zero_gfx_pt_unlocked(newVram.gpu_va, newVram.size, /*dcc=*/false);
+                            }
+                            lock_acquire(lock_, &lockHeldDiag_);
+                            if (zkr == kIOReturnSuccess &&
+                                (table_.quarantined || table_.s3_quiesced ||
+                                 !table_.entries[existingIdx].occupied ||
+                                 table_.entries[existingIdx].iosurface_id != in.iosurface_id ||
+                                 table_.entries[existingIdx].owner_session != caller.session_token)) {
+                                zkr = table_.quarantined ? kShadowKrAborted : kShadowKrBusy;
+                            }
+                        }
+#endif
+                        if (zkr != kIOReturnSuccess) {
+                            free_shadow_vram_direct(vramHooks_, gmc, newVram, newHi);
+                            rc = zkr;
+                        } else {
+                            detachSlotLocked(existingIdx, /*forceLeak=*/false, detached, &detachedCount, 2u);
 
-                        rt_[existingIdx].vram         = newVram;
-                        rt_[existingIdx].from_hi_pool = newHi;
-                        rt_[existingIdx].gpu_vm_pins  = 0u;
-                        rt_[existingIdx].page_pins    = acquiredPins;
-                        pinsOwnedByLocal              = false;
+                            rt_[existingIdx].vram         = newVram;
+                            rt_[existingIdx].from_hi_pool = newHi;
+                            rt_[existingIdx].gpu_vm_pins  = 0u;
+                            rt_[existingIdx].page_pins    = acquiredPins;
+                            pinsOwnedByLocal              = false;
 
-                        e.width                = in.width;
-                        e.height               = in.height;
-                        e.pitch_bytes          = in.pitch_bytes;
-                        e.mtl_format           = in.mtl_format;
-                        e.alloc_size           = in.alloc_size;
-                        e.bo_size              = newVram.size;
-                        e.vram_gpu_va          = newVram.gpu_va;
-                        e.fingerprint          = verifiedFp;
-                        e.producer_bo_handle   = garnet_shadow_alloc_handle(&table_);
-                        garnet_shadow_clear_consumers(&e);
-                        e.dram_coherent        = 0u;
-                        e.fence_export_token   = 0ull;
-                        e.fence_timeline_value = 0ull;
-                        e.shadow_seed          = (e.shadow_seed < UINT64_MAX) ? (e.shadow_seed + 1ull) : 1ull;
-                        e.generation           = ++table_.generation;
-                        e.last_submit_ns       = nowNs();
-                        e.lru_tick             = ++table_.lru_clock;
+                            e.width                = in.width;
+                            e.height               = in.height;
+                            e.pitch_bytes          = in.pitch_bytes;
+                            e.mtl_format           = in.mtl_format;
+                            e.alloc_size           = in.alloc_size;
+                            e.bo_size              = newVram.size;
+                            e.vram_gpu_va          = newVram.gpu_va;
+                            e.fingerprint          = verifiedFp;
+                            e.producer_bo_handle   = garnet_shadow_alloc_handle(&table_);
+                            garnet_shadow_clear_consumers(&e);
+                            e.dram_coherent        = 0u;
+                            e.fence_export_token   = 0ull;
+                            e.fence_timeline_value = 0ull;
+                            e.shadow_seed          = garnet_shadow_next_seed(&table_);
+                            e.generation           = ++table_.generation;
+                            e.last_submit_ns       = nowNs();
+                            e.lru_tick             = ++table_.lru_clock;
 
-                        out->bo_handle   = e.producer_bo_handle;
-                        out->status      = GARNET_SHADOW_OK;
-                        out->shadow_seed = e.shadow_seed;
-                        out->bo_size     = e.bo_size;
-                        out->generation  = e.generation;
-                        rc = kIOReturnSuccess;
+                            fillBindOutLocked(e, e.producer_bo_handle, out);
+                            rc = kIOReturnSuccess;
+                        }
                     }
                 }
             }
@@ -782,6 +862,7 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                 if (victimIdx != GARNET_SHADOW_SLOT_NONE) {
                     detachSlotLocked(victimIdx, /*forceLeak=*/false, detached, &detachedCount, 2u);
                     garnet_shadow_clear_slot(&table_, victimIdx);
+                    publishShadowStateLocked();
                     table_.total_evictions++;
 
                     // Release lock, drain victim GPU work, free victim VRAM, then re-lock.
@@ -820,41 +901,70 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
                             table_.total_refusals_headroom++;
                             rc = kIOReturnNoMemory;
                         } else {
-                            rt_[slot].vram         = newVram;
-                            rt_[slot].from_hi_pool = newHi;
-                            rt_[slot].page_pins    = acquiredPins;
-                            pinsOwnedByLocal       = false;
+                            // Zero freshly allocated shadow VRAM before publishing to prevent cross-process leakage.
+                            bool needEngineZero = false;
+                            kern_return_t zkr = zero_shadow_vram_bar0(dev, gmc, newVram, &needEngineZero);
+                            uint32_t pubSlot = slot;
+#ifdef KERNEL
+                            if (zkr == kIOReturnSuccess && needEngineZero) {
+                                lock_release(lock_, &lockHeldDiag_);
+                                zkr = bo_zero_sdma_unlocked(newVram.gpu_va, newVram.size);
+                                if (zkr != kIOReturnSuccess) {
+                                    zkr = bo_zero_gfx_pt_unlocked(newVram.gpu_va, newVram.size, /*dcc=*/false);
+                                }
+                                lock_acquire(lock_, &lockHeldDiag_);
+                                if (zkr == kIOReturnSuccess) {
+                                    if (table_.quarantined) {
+                                        zkr = kShadowKrAborted;
+                                    } else if (table_.s3_quiesced) {
+                                        zkr = kIOReturnNotReady;
+                                    } else if (garnet_shadow_find_by_iosurface(&table_, in.iosurface_id) != GARNET_SHADOW_SLOT_NONE ||
+                                               garnet_shadow_session_count(&table_, caller.session_token) >= GARNET_SHADOW_MAX_PER_SESSION ||
+                                               table_.active_count >= GARNET_SHADOW_MAX_GLOBAL) {
+                                        zkr = kShadowKrBusy;
+                                    } else {
+                                        pubSlot = garnet_shadow_find_free_slot(&table_);
+                                        if (pubSlot == GARNET_SHADOW_SLOT_NONE) zkr = kShadowKrNoResources;
+                                    }
+                                }
+                            }
+#endif
+                            if (zkr != kIOReturnSuccess) {
+                                free_shadow_vram_direct(vramHooks_, gmc, newVram, newHi);
+                                rc = zkr;
+                            } else {
+                                rt_[pubSlot].vram         = newVram;
+                                rt_[pubSlot].from_hi_pool = newHi;
+                                rt_[pubSlot].page_pins    = acquiredPins;
+                                pinsOwnedByLocal          = false;
 
-                            GarnetShadowEntry &e = table_.entries[slot];
-                            e.occupied             = true;
-                            e.iosurface_id         = in.iosurface_id;
-                            e.width                = in.width;
-                            e.height               = in.height;
-                            e.pitch_bytes          = in.pitch_bytes;
-                            e.mtl_format           = in.mtl_format;
-                            e.alloc_size           = in.alloc_size;
-                            e.bo_size              = newVram.size;
-                            e.vram_gpu_va          = newVram.gpu_va;
-                            e.producer_bo_handle   = garnet_shadow_alloc_handle(&table_);
-                            garnet_shadow_clear_consumers(&e);
-                            e.owner_session        = caller.session_token;
-                            e.dram_coherent        = 0u;
-                            e.shadow_seed          = 1ull;
-                            e.generation           = table_.generation;
-                            e.last_submit_ns       = nowNs();
-                            e.last_seqno           = 0ull;
-                            e.lru_tick             = ++table_.lru_clock;
-                            e.fence_export_token   = 0ull;
-                            e.fence_timeline_value = 0ull;
-                            e.fingerprint          = verifiedFp;
-                            table_.active_count++;
+                                GarnetShadowEntry &e = table_.entries[pubSlot];
+                                e.occupied             = true;
+                                e.iosurface_id         = in.iosurface_id;
+                                e.width                = in.width;
+                                e.height               = in.height;
+                                e.pitch_bytes          = in.pitch_bytes;
+                                e.mtl_format           = in.mtl_format;
+                                e.alloc_size           = in.alloc_size;
+                                e.bo_size              = newVram.size;
+                                e.vram_gpu_va          = newVram.gpu_va;
+                                e.producer_bo_handle   = garnet_shadow_alloc_handle(&table_);
+                                garnet_shadow_clear_consumers(&e);
+                                e.owner_session        = caller.session_token;
+                                e.dram_coherent        = 0u;
+                                e.shadow_seed          = garnet_shadow_next_seed(&table_);
+                                e.generation           = table_.generation;
+                                e.last_submit_ns       = nowNs();
+                                e.last_seqno           = 0ull;
+                                e.lru_tick             = ++table_.lru_clock;
+                                e.fence_export_token   = 0ull;
+                                e.fence_timeline_value = 0ull;
+                                e.fingerprint          = verifiedFp;
+                                table_.active_count++;
 
-                            out->bo_handle   = e.producer_bo_handle;
-                            out->status      = GARNET_SHADOW_OK;
-                            out->shadow_seed = e.shadow_seed;
-                            out->bo_size     = e.bo_size;
-                            out->generation  = e.generation;
-                            rc = kIOReturnSuccess;
+                                fillBindOutLocked(e, e.producer_bo_handle, out);
+                                rc = kIOReturnSuccess;
+                            }
                         }
                     }
                 }
@@ -863,6 +973,9 @@ kern_return_t IosurfaceShadowManager::bindShadow(const DeviceContext &dev,
         }
     }
 
+    if (rc == kIOReturnSuccess || detachedCount > 0u) {
+        publishShadowStateLocked();
+    }
     lock_release(lock_, &lockHeldDiag_);
 
     if (pinsOwnedByLocal) {
@@ -952,7 +1065,7 @@ kern_return_t IosurfaceShadowManager::handleSeed(const DeviceContext &dev,
                     table_.total_refusals_perm++;
                     rc = kShadowKrNotPermitted;
                 } else {
-                    e.shadow_seed = (e.shadow_seed < UINT64_MAX) ? (e.shadow_seed + 1ull) : 1ull;
+                    e.shadow_seed = garnet_shadow_next_seed(&table_);
                     e.last_submit_ns = nowNs();
                     if (in.seqno > e.last_seqno) e.last_seqno = in.seqno;
                     e.dram_coherent = 0u;
@@ -1184,6 +1297,9 @@ void IosurfaceShadowManager::releaseSession(GMCContext &gmc, uint64_t sessionTok
             }
         }
     }
+    if (detachedCount > 0u) {
+        publishShadowStateLocked();
+    }
     lock_release(lock_, &lockHeldDiag_);
 
     if (detachedCount > 0u) {
@@ -1213,6 +1329,7 @@ void IosurfaceShadowManager::quarantineOnHang() {
     for (uint32_t r = 0u; r < kMaxRetiredShadows; ++r) {
         retired_[r] = RetiredShadow{};
     }
+    publishShadowStateLocked();
     lock_release(lock_, &lockHeldDiag_);
 
     for (uint32_t i = 0u; i < pinCount; ++i) {
@@ -1248,6 +1365,7 @@ kern_return_t IosurfaceShadowManager::s3Quiesce(const DeviceContext &dev,
         detachSlotLocked(i, /*forceLeak=*/false, detached, &detachedCount, GARNET_SHADOW_MAX_GLOBAL);
         garnet_shadow_clear_slot(&table_, i);
     }
+    publishShadowStateLocked();
     lock_release(lock_, &lockHeldDiag_);
 
     if (detachedCount > 0u) {
@@ -1268,6 +1386,7 @@ kern_return_t IosurfaceShadowManager::s3Resume(const DeviceContext &dev) {
     table_.s3_quiesced = false;
     table_.generation++;
     __atomic_store_n(&quiescing_, 0u, __ATOMIC_SEQ_CST);
+    publishShadowStateLocked();
     lock_release(lock_, &lockHeldDiag_);
     return kIOReturnSuccess;
 }

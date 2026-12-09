@@ -15,7 +15,7 @@ namespace rdna4pwr {
 //   garnet-det0=0       disables single-pipe DCN41 DET0 expansion (default ON)
 //   garnet-uclk-pin=1   forces UCLK pinned at top DPM (default AUTO after DET0 expand)
 //   garnet-gfxoff=0     kill-switch disabling GFXOFF guard/feature (default OFF; =1 opts into AllowGfxOff)
-//   garnet-idle-clamp=1 opt-in 200 MHz GFXCLK Low clamp at boot (default OFF: SMUPowerState::Auto)
+//   garnet-idle-clamp=1 opt-in Low GFXCLK clamp at boot (default OFF: SMUPowerState::Auto)
 //   garnet-idle-dpm=0   disables activity-driven SMU GFXCLK idle governor (default ON)
 //   garnet-subvp=1      opts into SubVP cold-phantom MALL bringup (default OFF; requires garnet-subvp-stage=1..4)
 //   garnet-subvp-stage=<0..4>
@@ -91,21 +91,51 @@ struct Fams2ModeProof {
 };
 
 // Activity-driven SMU GFXCLK idle governor:
-// Keeps SMUPowerState::Auto (3450 MHz boost) during sustained interactive/3D/compute
-// workloads, and drops to SMUPowerState::Low (200-500 MHz idle envelope) after 1000 ms
-// without heavy work or sustained frame rate. Low-rate desktop compositing frames
-// (4-15 submits/s, each ~0.4 ms) stay in Low; bursts (>= 32 Hz), heavy/compute submits,
-// or any single frame still running at the 50 ms hwBusy probe boost back to Auto.
-// Bypassed when garnet-idle-dpm=0, garnet-idle-clamp=1, or `garnettest power` is active.
-constexpr uint64_t kIdleDpmTimeoutNs       = 1000ULL * 1000ULL * 1000ULL; // 1000 ms
-constexpr uint32_t kIdleDpmBoostSubmits    = 8u;  // >= 8 submits / 250 ms (32 Hz) boosts Low -> Auto
-constexpr uint32_t kIdleDpmKeepAutoSubmits = 6u;  // >= 6 submits / 250 ms (24 Hz) keeps Auto alive
-constexpr uint32_t kIdleDpmBusyProbeMs     = 50u; // quick hwBusy probe after a light submit while Low
-constexpr uint32_t kIdleDpmWindowRemainMs  = 200u; // remaining 250 ms rate window after 50 ms probe
+// Keeps SMUPowerState::Auto during sustained interactive/3D/compute workloads and drops
+// to SMUPowerState::Low (kIdleDpmLowMaxMhz soft ceiling) after 4000 ms without heavy work
+// or sustained frame rate. Sparse idle desktop refreshes (< 12 Hz) settle in Low; bursts
+// (>= 16 Hz), heavy/compute submits, or any single frame still running at the 50 ms hwBusy
+// probe boost back to Auto. Bypassed when garnet-idle-dpm=0, garnet-idle-clamp=1, or
+// manual power state override is active.
+constexpr uint64_t kIdleDpmTimeoutNs          = 4000ULL * 1000ULL * 1000ULL; // 4000 ms
+constexpr uint32_t kIdleDpmLowMaxMhz          = 600u; // Low soft GFXCLK max (low idle power without high-Hz wake stalls)
+constexpr uint32_t kIdleDpmBoostSubmits       = 4u;   // >= 4 submits / 250 ms fallback when SMU activity is unknown
+constexpr uint32_t kIdleDpmKeepAutoSubmits    = 3u;   // >= 3 submits / 250 ms fallback when SMU activity is unknown
+constexpr uint32_t kIdleDpmWsAnimSubmits      = 24u;  // >= 24 WindowServer submits / 250 ms (~>=50 Hz UI anim; above 30 FPS idle)
+constexpr uint32_t kIdleDpmBusyProbeMs        = 50u;  // quick probe after a light submit while Low
+constexpr uint32_t kIdleDpmWindowRemainMs     = 200u; // remaining 250 ms rate window after 50 ms probe
+constexpr uint32_t kIdleDpmLowActivityMaxPct  = 15u;  // SMU AverageGfxActivity <= 15% allows Low despite 30 FPS submits
+constexpr uint32_t kIdleDpmUnknownActivityPct = 0xFFFFu; // no fresh/verified SMU metrics sample available
+constexpr uint64_t kIdleDpmProbeActRefreshNs  = 40ULL * 1000ULL * 1000ULL;   // < 50 ms probe window so bursts never hit stale idle cache
+constexpr uint64_t kIdleDpmAutoActRefreshNs   = 500ULL * 1000ULL * 1000ULL;  // 500 ms SMU activity refresh while Auto
+constexpr uint64_t kIdleDpmActStaleNs         = 2000ULL * 1000ULL * 1000ULL; // 2 s max cached SMU activity TTL
 
-// App submits leave 200 MHz Low immediately; WindowServer GFX frames stay on the rate rule.
-constexpr bool idle_dpm_submit_heavy(uint32_t ipType, bool wsSession) {
-	return ipType == 1u /* RDNA4N_HW_IP_COMPUTE */ || !wsSession;
+constexpr bool idle_dpm_activity_cache_fresh(uint64_t sampleTsNs, uint64_t nowNs,
+                                             uint64_t maxAgeNs, uint64_t minFreshNs = 0ULL) {
+	return sampleTsNs != 0ULL && sampleTsNs >= minFreshNs &&
+	       nowNs >= sampleTsNs && (nowNs - sampleTsNs) < maxAgeNs;
+}
+
+// Immediate Low -> Auto boost check on light submits: high-rate WindowServer animation
+// bursts wake without waiting for the 50 ms probe even when pre-burst SMU activity was low.
+constexpr bool idle_dpm_light_burst_boost(uint32_t lightSubmits, uint32_t wsSubmits,
+                                          uint32_t cachedGfxActivityPct) {
+	if (wsSubmits >= kIdleDpmWsAnimSubmits) return true;
+	const bool knownLowActivity = (cachedGfxActivityPct <= kIdleDpmLowActivityMaxPct);
+	return !knownLowActivity && (lightSubmits >= kIdleDpmBoostSubmits);
+}
+
+// Explicit compute submits always wake immediately; WindowServer GFX stays light;
+// non-WS GFX submits stay light when SMU confirms low GPU utilization (<= 15%).
+constexpr bool idle_dpm_submit_heavy(uint32_t ipType, bool wsSession,
+                                     uint32_t gfxActivityPct = kIdleDpmUnknownActivityPct) {
+	if (ipType == 1u /* RDNA4N_HW_IP_COMPUTE */) return true;
+	if (wsSession) return false;
+	if (ipType == 0u /* RDNA4N_HW_IP_GFX */ &&
+	    gfxActivityPct <= kIdleDpmLowActivityMaxPct) {
+		return false;
+	}
+	return true;
 }
 
 enum class IdleDpmAction : uint8_t {
@@ -117,7 +147,7 @@ enum class IdleDpmAction : uint8_t {
 struct IdleDpmGovernor {
 	static constexpr uint32_t kStateAuto   = 0u; // matches SMUPowerState::Auto
 	static constexpr uint32_t kStateLow    = 1u; // matches SMUPowerState::Low
-	// Hold Auto during early boot and resume so desktop bring-up does not stall at 200 MHz.
+	// Hold Auto during early boot and resume so desktop bring-up does not stall in Low.
 	static constexpr uint64_t kBootGraceNs = 15ULL * 1000ULL * 1000ULL * 1000ULL;
 
 	bool     enabled         { false };
@@ -183,7 +213,10 @@ struct IdleDpmGovernor {
 
 	// Two-stage probe while in Low (50 ms busy check -> 200 ms rate-window completion).
 	IdleDpmAction on_low_probe(uint64_t nowNs, bool hwBusy, uint32_t lightSubmits,
-	                           uint32_t *nextProbeMs, bool *resetWindow) {
+	                           uint32_t *nextProbeMs, bool *resetWindow,
+	                           uint32_t gfxActivityPct = kIdleDpmUnknownActivityPct,
+	                           bool computeBusy = false,
+	                           uint32_t wsSubmits = 0u) {
 		if (nextProbeMs) *nextProbeMs = 0u;
 		if (resetWindow) *resetWindow = false;
 		if (!active() || currentState != kStateLow) {
@@ -191,7 +224,14 @@ struct IdleDpmGovernor {
 			if (resetWindow) *resetWindow = true;
 			return IdleDpmAction::None;
 		}
-		if (inFlight > 0u || hwBusy || lightSubmits >= kIdleDpmBoostSubmits) {
+		const bool activityKnown = (gfxActivityPct <= 100u);
+		const bool activityHeavy = activityKnown && (gfxActivityPct > kIdleDpmLowActivityMaxPct);
+		const bool wsAnimActive  = (wsSubmits >= kIdleDpmWsAnimSubmits);
+		const bool shouldBoost   = (inFlight > 0u) || computeBusy || wsAnimActive ||
+		                           (activityKnown
+		                                ? activityHeavy
+		                                : (hwBusy || lightSubmits >= kIdleDpmBoostSubmits));
+		if (shouldBoost) {
 			lowProbePending = false;
 			if (resetWindow) *resetWindow = true;
 			if (nowNs > lastActiveNs) lastActiveNs = nowNs;
@@ -207,20 +247,28 @@ struct IdleDpmGovernor {
 		return IdleDpmAction::None;
 	}
 
-	IdleDpmAction on_tick(uint64_t nowNs, bool hwBusy, uint32_t sampledSubmits = 0u) {
+	IdleDpmAction on_tick(uint64_t nowNs, bool hwBusy, uint32_t sampledSubmits = 0u,
+	                      uint32_t gfxActivityPct = kIdleDpmUnknownActivityPct,
+	                      bool computeBusy = false,
+	                      uint32_t wsSubmits = 0u) {
 		if (!active()) return IdleDpmAction::None;
-		if (inFlight > 0u || hwBusy) {
+		const bool activityKnown = (gfxActivityPct <= 100u);
+		const bool activityHeavy = activityKnown && (gfxActivityPct > kIdleDpmLowActivityMaxPct);
+		const bool wsAnimActive  = (wsSubmits >= kIdleDpmWsAnimSubmits);
+		const bool busyNow       = (inFlight > 0u) || computeBusy || wsAnimActive ||
+		                           (activityKnown ? activityHeavy : hwBusy);
+		if (busyNow) {
 			if (nowNs > lastActiveNs) lastActiveNs = nowNs;
 			return (currentState == kStateLow) ? IdleDpmAction::SetAuto : IdleDpmAction::None;
 		}
 		if (currentState == kStateLow) {
-			if (sampledSubmits >= kIdleDpmBoostSubmits) {
+			if (!activityKnown && sampledSubmits >= kIdleDpmBoostSubmits) {
 				if (nowNs > lastActiveNs) lastActiveNs = nowNs;
 				return IdleDpmAction::SetAuto;
 			}
 			return IdleDpmAction::None;
 		}
-		if (sampledSubmits >= kIdleDpmKeepAutoSubmits) {
+		if (!activityKnown && sampledSubmits >= kIdleDpmKeepAutoSubmits) {
 			if (nowNs > lastActiveNs) lastActiveNs = nowNs;
 			return IdleDpmAction::None;
 		}
@@ -273,9 +321,9 @@ inline LadderPowerPlan ladder_exit_power_plan(bool ladderOk,
 
 // Minimum DET0 buffer time and VBLANK duration required to safely absorb GDDR6 UCLK
 // P-state switch blackouts (~150-250 us) without DMUB FAMS2 / DML2 watermark programming.
-// Live RX 9060 XT verification:
-//   4K@60Hz  (533.25 MHz, non-DSC, 576 KiB DET0): detBuf=288 us, vblank=465 us -> 0 underflows
-//   4K@160Hz (1479 MHz,   DSC,     576 KiB DET0): detBuf=103 us, vblank=108 us -> OPTC0 underflow
+// Representative RDNA4 timing budgets with 576 KiB DET0:
+//   4K@60Hz  (533.25 MHz, non-DSC): detBuf=288 us, vblank=465 us -> safe to unpin UCLK
+//   4K@160Hz (1479 MHz,   DSC):     detBuf=103 us, vblank=108 us -> requires UCLK pin / FAMS2
 constexpr uint32_t kUclkUnpinMinDetBufUs = 250u;
 constexpr uint32_t kUclkUnpinMinVblankUs = 350u;
 constexpr uint32_t kDet0ExpandedBytes    = 9u * 65536u; // 576 KiB (9 x 64 KiB CRB segments)

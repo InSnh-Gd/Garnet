@@ -54,7 +54,8 @@ bool kernel_dcn_wr32(void *, uint32_t segIdx, uint32_t regOff, uint32_t val) {
     if (!rdna4dcn::dcn_display_txn_ok("dcn-gamma")) {
         return false;
     }
-    const uint32_t absAddr = dcn41_abs(&rdna4dcn::gDcn.d, regOff, segIdx);
+    // dcn41_abs() is restricted to seg2; resolve seg1/2/3 via dcn41_abs_rd() then enforce dcn41_allow_write().
+    const uint32_t absAddr = dcn41_abs_rd(&rdna4dcn::gDcn.d, regOff, segIdx);
     if (absAddr == DCN41_BAD_OFFSET) {
         return false;
     }
@@ -348,9 +349,9 @@ dcn41_gamma_status_t DisplayGammaController::forceBypassLocked(uint32_t pipe) {
     const uint32_t ogamCtrlOff = dcn41_mpcc_ogam_off(pipe, DCN41_MPCC_OGAM_REL_CONTROL);
     const uint32_t cscCtrlOff = dcn41_cm_post_csc_off(pipe, DCN41_CM_POST_CSC_REL_CONTROL);
     bool ok = wr32Locked(DCN41_GAMMA_SEG3_IDX, ogamCtrlOff, dcn41_gamma_make_ogam_control(true, 0u));
-    if (fPipes[pipe].csc_valid) {
-        ok = wr32Locked(DCN41_GAMMA_SEG2_IDX, cscCtrlOff, dcn41_gamma_make_csc_control(true, 0u)) && ok;
-    }
+    // Always bypass both blocks: after HPD the previous connector may have left the
+    // CSC programmed even when this pipe has no valid CSC snapshot.
+    ok = wr32Locked(DCN41_GAMMA_SEG2_IDX, cscCtrlOff, dcn41_gamma_make_csc_control(true, 0u)) && ok;
     if (!ok) {
         return DCN41_GAMMA_ERR_HW_WRITE_FAILED;
     }
@@ -390,16 +391,24 @@ dcn41_gamma_status_t DisplayGammaController::applyGammaTable(uint32_t pipe,
         return enc;
     }
 
-    // Snapshot for atomic S3 resume restoration even if currently quiesced.
-    copy_bytes(&st.last_pwl, &fScratchPwl, sizeof(dcn41_gamma_pwl_t));
-    st.ogam_valid = true;
+    const bool black = dcn41_gamma_pwl_is_black(&fScratchPwl);
+    st.ogam_black = black;
+    if (black) {
+        // Honored while connected (intentional fade), but never retained as the
+        // SDR snapshot that HPD/DPMS/S3 restores.
+        st.black_fades++;
+    } else {
+        // Snapshot for atomic S3 resume restoration even if currently quiesced.
+        copy_bytes(&st.last_pwl, &fScratchPwl, sizeof(dcn41_gamma_pwl_t));
+        st.ogam_valid = true;
+    }
 
     if (st.quiesced) {
         unlock();
         return DCN41_GAMMA_ERR_QUIESCED;
     }
 
-    const dcn41_gamma_status_t hw = programOgamLocked(pipe, st.last_pwl);
+    const dcn41_gamma_status_t hw = programOgamLocked(pipe, black ? fScratchPwl : st.last_pwl);
     unlock();
     return hw;
 }
@@ -430,15 +439,21 @@ dcn41_gamma_status_t DisplayGammaController::applyClut(uint32_t pipe,
         return enc;
     }
 
-    copy_bytes(&st.last_pwl, &fScratchPwl, sizeof(dcn41_gamma_pwl_t));
-    st.ogam_valid = true;
+    const bool black = dcn41_gamma_pwl_is_black(&fScratchPwl);
+    st.ogam_black = black;
+    if (black) {
+        st.black_fades++;
+    } else {
+        copy_bytes(&st.last_pwl, &fScratchPwl, sizeof(dcn41_gamma_pwl_t));
+        st.ogam_valid = true;
+    }
 
     if (st.quiesced) {
         unlock();
         return DCN41_GAMMA_ERR_QUIESCED;
     }
 
-    const dcn41_gamma_status_t hw = programOgamLocked(pipe, st.last_pwl);
+    const dcn41_gamma_status_t hw = programOgamLocked(pipe, black ? fScratchPwl : st.last_pwl);
     unlock();
     return hw;
 }
@@ -466,15 +481,19 @@ dcn41_gamma_status_t DisplayGammaController::applyPostCsc(uint32_t pipe,
         return enc;
     }
 
-    copy_bytes(&st.last_csc, &fScratchCsc, sizeof(dcn41_csc_encoded_t));
-    st.csc_valid = true;
+    const bool black = dcn41_csc_is_black(&fScratchCsc);
+    st.csc_black = black;
+    if (!black) {
+        copy_bytes(&st.last_csc, &fScratchCsc, sizeof(dcn41_csc_encoded_t));
+        st.csc_valid = true;
+    }
 
     if (st.quiesced) {
         unlock();
         return DCN41_GAMMA_ERR_QUIESCED;
     }
 
-    const dcn41_gamma_status_t hw = programCscLocked(pipe, st.last_csc);
+    const dcn41_gamma_status_t hw = programCscLocked(pipe, black ? fScratchCsc : st.last_csc);
     unlock();
     return hw;
 }
@@ -495,12 +514,19 @@ dcn41_gamma_status_t DisplayGammaController::setHdr10Active(uint32_t pipe, bool 
             // Entering HDR10: cleanly bypass SDR OGAM/CSC so PQ transfer is untouched.
             res = forceBypassLocked(pipe);
         } else if (!hdr10Active && wasHdr) {
-            // Returning to SDR: restore saved ColorSync/Night Shift LUT & CSC if present.
+            // Returning to SDR: restore the saved ColorSync/Night Shift LUT & CSC.
+            // last_pwl/last_csc only ever hold non-black tables.
             if (st.ogam_valid && hasMmioLocked()) {
                 res = programOgamLocked(pipe, st.last_pwl);
+            } else {
+                res = forceBypassLocked(pipe);
             }
             if (res == DCN41_GAMMA_OK && st.csc_valid && hasMmioLocked()) {
                 res = programCscLocked(pipe, st.last_csc);
+            }
+            if (res == DCN41_GAMMA_OK) {
+                st.ogam_black = false;
+                st.csc_black = false;
             }
         }
     }
@@ -544,19 +570,49 @@ dcn41_gamma_status_t DisplayGammaController::restorePipeAfterResume(uint32_t pip
         return res;
     }
 
-    dcn41_gamma_status_t res = DCN41_GAMMA_OK;
-    bool restoredAny = false;
-    if (st.ogam_valid) {
+    // Start from clean BYPASS so the currently latched all-zero fade can never be
+    // replayed, then restore the last valid non-black SDR state.
+    dcn41_gamma_status_t res = forceBypassLocked(pipe);
+    if (res == DCN41_GAMMA_OK && st.ogam_valid) {
         res = programOgamLocked(pipe, st.last_pwl);
-        restoredAny = (res == DCN41_GAMMA_OK);
     }
     if (res == DCN41_GAMMA_OK && st.csc_valid) {
         res = programCscLocked(pipe, st.last_csc);
-        restoredAny = restoredAny || (res == DCN41_GAMMA_OK);
     }
-    if (restoredAny && res == DCN41_GAMMA_OK) {
+    if (res == DCN41_GAMMA_OK) {
+        st.ogam_black = false;
+        st.csc_black = false;
         st.s3_restores++;
     }
+    unlock();
+    return res;
+}
+
+dcn41_gamma_status_t DisplayGammaController::resetForHpdReconnect(uint32_t pipe) {
+    if (pipe >= DCN41_GAMMA_MAX_PIPES) {
+        return DCN41_GAMMA_ERR_BAD_PIPE;
+    }
+
+    lock();
+    dcn41_gamma_pipe_state_t &st = fPipes[pipe];
+    // Clear whatever the old link left latched. Keep hdr10_active so PQ bypass
+    // remains enforced; otherwise re-apply the last non-black SDR state so a
+    // reconnect does not silently drop ColorSync/Night Shift when WindowServer
+    // cannot immediately resend its table.
+    dcn41_gamma_status_t res = forceBypassLocked(pipe);
+    if (res == DCN41_GAMMA_OK && !st.hdr10_active) {
+        if (st.ogam_valid) {
+            res = programOgamLocked(pipe, st.last_pwl);
+        }
+        if (res == DCN41_GAMMA_OK && st.csc_valid) {
+            res = programCscLocked(pipe, st.last_csc);
+        }
+    }
+    if (res == DCN41_GAMMA_OK) {
+        st.ogam_black = false;
+        st.csc_black = false;
+    }
+    st.hpd_resets++;
     unlock();
     return res;
 }
@@ -569,14 +625,6 @@ bool DisplayGammaController::getPipeState(uint32_t pipe, dcn41_gamma_pipe_state_
     copy_bytes(outState, &fPipes[pipe], sizeof(dcn41_gamma_pipe_state_t));
     unlock();
     return true;
-}
-
-void DisplayGammaController::resetState() {
-    lock();
-    for (uint32_t p = 0u; p < DCN41_GAMMA_MAX_PIPES; ++p) {
-        dcn41_gamma_pipe_state_init(&fPipes[p]);
-    }
-    unlock();
 }
 
 }  // namespace dcn

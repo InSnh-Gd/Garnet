@@ -1,5 +1,5 @@
 /*
- * garnet_hotswap.h - Clean-room compatibility shim delegating to core/gm_shader_xlate.h.
+ * garnet_hotswap.h - Compatibility shim delegating to core/gm_shader_xlate.h.
  */
 #ifndef GARNET_HOTSWAP_H
 #define GARNET_HOTSWAP_H

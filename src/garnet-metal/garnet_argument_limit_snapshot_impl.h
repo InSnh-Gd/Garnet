@@ -1,5 +1,5 @@
 /*
- * garnet_argument_limit_snapshot_impl.h - Clean-room pure-C implementation of
+ * garnet_argument_limit_snapshot_impl.h - Pure-C implementation of
  * the immutable pre-open RADV argument-limit snapshot contract declared in
  * garnet_argument_limit_snapshot.h.
  */

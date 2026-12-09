@@ -53,6 +53,12 @@ case "$name" in
     sync)
         if [ "${RDNA4_DEPLOY_STUB_FAIL:-}" = sync ]; then exit 9; fi
         ;;
+    nvram)
+        if [ "${RDNA4_DEPLOY_STUB_FAIL:-}" = nvram ]; then
+            printf 'nvram: Error setting variable - %s\n' "${1:-}" >&2
+            exit 1
+        fi
+        ;;
     launchctl)
         state=${RDNA4_DEPLOY_TEST_TRACE:-${TMPDIR:-/tmp}/rdna4-deploy-stub}.launchctl-state
         if [ "${RDNA4_DEPLOY_TEST_LOADED_JOBS+x}" = x ]; then

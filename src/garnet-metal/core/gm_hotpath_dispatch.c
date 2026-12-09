@@ -81,6 +81,8 @@ void gm_hotpath_router_init(gm_hotpath_router_t *r,
     atomic_init(&r->radv_state_reemits, 0ull);
     atomic_init(&r->vk_bin_ingests, 0ull);
     atomic_init(&r->vk_bin_fallbacks, 0ull);
+    atomic_init(&r->aco_exports, 0ull);
+    atomic_init(&r->aco_export_fallbacks, 0ull);
 }
 
 void gm_hotpath_router_destroy(gm_hotpath_router_t *r) {
@@ -282,6 +284,76 @@ const gm_pm4_shader_entry_t *gm_hotpath_ingest_vk_pipeline_binary(
     return NULL;
 }
 
+bool gm_hotpath_export_compute_pm4(gm_hotpath_router_t *r,
+                                   VkPipeline pipeline,
+                                   radv_darwin_compute_pm4_v1 *out_pm4,
+                                   gm_pm4_fallback_reason_t *out_reason) {
+    if (out_reason) *out_reason = GM_PM4_FB_NONE;
+    if (out_pm4) memset(out_pm4, 0, sizeof(*out_pm4));
+    if (!r || !r->vkd || !r->vkd->ok || pipeline == VK_NULL_HANDLE || !out_pm4) {
+        if (r) atomic_fetch_add_explicit(&r->aco_export_fallbacks, 1ull, memory_order_relaxed);
+        if (out_reason) *out_reason = GM_PM4_FB_ACO_EXPORT_FAILED;
+        return false;
+    }
+    if (!r->vkd->vk.radv_export_compute_pm4_v1) {
+        atomic_fetch_add_explicit(&r->aco_export_fallbacks, 1ull, memory_order_relaxed);
+        if (out_reason) *out_reason = GM_PM4_FB_ACO_EXPORT_FAILED;
+        return false;
+    }
+
+    radv_darwin_compute_pm4_v1 tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    if (r->vkd->vk.radv_export_compute_pm4_v1(r->vkd->dev, pipeline, &tmp) != 0) {
+        atomic_fetch_add_explicit(&r->aco_export_fallbacks, 1ull, memory_order_relaxed);
+        if (out_reason) *out_reason = GM_PM4_FB_ACO_EXPORT_FAILED;
+        return false;
+    }
+    gm_pm4_fallback_reason_t why = GM_PM4_FB_NONE;
+    if (gm_pm4_compute_validate_aco(&tmp, r->gc_version, &why) != GM_PM4_OK) {
+        atomic_fetch_add_explicit(&r->aco_export_fallbacks, 1ull, memory_order_relaxed);
+        if (out_reason) *out_reason = why;
+        return false;
+    }
+    *out_pm4 = tmp;
+    atomic_fetch_add_explicit(&r->aco_exports, 1ull, memory_order_relaxed);
+    return true;
+}
+
+gm_hotpath_route_t gm_hotpath_select_compute_aco_route(
+    gm_hotpath_router_t *r,
+    const radv_darwin_compute_pm4_v1 *pm4,
+    uint32_t threadgroup_mem_bytes,
+    gm_pm4_fallback_reason_t *out_reason) {
+    if (out_reason) *out_reason = GM_PM4_FB_NONE;
+    if (!r) {
+        if (out_reason) *out_reason = GM_PM4_FB_INVALID_SHADER_META;
+        return GM_ROUTE_LEGACY_RADV;
+    }
+
+    const bool has_submit = (r->submit_ops.submit_ib_fn != NULL ||
+                             r->submit_ops.submit_ib_timeline_fn != NULL);
+    if (pm4 && r->pm4_compute_enabled && has_submit) {
+        const char *env = r->vkd ? gm_hp_getenv(r->vkd, "GARNET_NATIVE_PM4") : NULL;
+        gm_pm4_fallback_reason_t why = GM_PM4_FB_NONE;
+        if (gm_pm4_compute_check_aco_eligibility(pm4, r->gc_version, threadgroup_mem_bytes,
+                                                 r->dedicated_compute_queue_ok, env, &why) == GM_PM4_OK) {
+            return GM_ROUTE_PM4_COMPUTE;
+        }
+        if (out_reason) *out_reason = why;
+        atomic_fetch_add_explicit(&r->pm4_compute_fallbacks, 1ull, memory_order_relaxed);
+    } else if (pm4) {
+        if (out_reason) {
+            *out_reason = r->pm4_compute_enabled ? GM_PM4_FB_SHARED_QUEUE_FORBIDDEN
+                                                 : GM_PM4_FB_KILL_SWITCH;
+        }
+        atomic_fetch_add_explicit(&r->pm4_compute_fallbacks, 1ull, memory_order_relaxed);
+    }
+
+    bool modern = (r->db_mgr && gm_db_get_mode(r->db_mgr) == GM_DB_MODE_DESCRIPTOR_BUFFER &&
+                   gm_db_is_enabled(r->vkd));
+    return modern ? GM_ROUTE_MODERN_RADV : GM_ROUTE_LEGACY_RADV;
+}
+
 gm_hotpath_route_t gm_hotpath_select_compute_route(
     gm_hotpath_router_t *r,
     const gm_pm4_compute_eligibility_t *elig,
@@ -357,9 +429,10 @@ gm_hotpath_route_t gm_hotpath_select_render_route(
         }
     }
 
-    bool modern = gm_dr_is_enabled(r->vkd) || gm_so_is_enabled(r->vkd) ||
-                  (r->db_mgr && gm_db_get_mode(r->db_mgr) == GM_DB_MODE_DESCRIPTOR_BUFFER &&
-                   gm_db_is_enabled(r->vkd));
+    bool modern = gm_dr_is_enabled(r->vkd) ||
+                  (!is_ws && (gm_so_is_enabled(r->vkd) ||
+                              (r->db_mgr && gm_db_get_mode(r->db_mgr) == GM_DB_MODE_DESCRIPTOR_BUFFER &&
+                               gm_db_is_enabled(r->vkd))));
     if (modern) {
         atomic_fetch_add_explicit(&r->modern_radv_passes, 1ull, memory_order_relaxed);
         return GM_ROUTE_MODERN_RADV;
@@ -482,6 +555,7 @@ bool gm_pm4_ib_ring_alloc(gm_pm4_ib_ring_t *ring,
     if (!ring || bytes == 0u) return false;
 
     const uint32_t aligned = (bytes + (GM_PM4_IB_RING_ALIGN - 1u)) & ~(GM_PM4_IB_RING_ALIGN - 1u);
+    if (aligned == 0u) return false;
     gm_mutex_lock(&ring->mu);
     if (ring->capacity == 0u || aligned > ring->capacity ||
         ring->slot_count >= GM_PM4_IB_RING_MAX_LIVE) {
@@ -540,6 +614,30 @@ void gm_pm4_ib_ring_commit(gm_pm4_ib_ring_t *ring,
     if (s->occupied) {
         s->hw_ip_type = hw_ip_type;
         s->seq = seq;
+        s->tl_khandle = 0u;
+        s->tl_signal_val = 0ull;
+        s->deferred = false;
+        s->committed = true;
+    }
+    gm_mutex_unlock(&ring->mu);
+}
+
+void gm_pm4_ib_ring_commit_timeline(gm_pm4_ib_ring_t *ring,
+                                    uint32_t slot_token,
+                                    uint32_t hw_ip_type,
+                                    uint64_t seq,
+                                    uint32_t tl_khandle,
+                                    uint64_t tl_signal_val,
+                                    bool deferred) {
+    if (!ring || slot_token >= GM_PM4_IB_RING_MAX_LIVE) return;
+    gm_mutex_lock(&ring->mu);
+    gm_pm4_ib_slot_t *s = &ring->slots[slot_token];
+    if (s->occupied) {
+        s->hw_ip_type = hw_ip_type;
+        s->seq = seq;
+        s->tl_khandle = tl_khandle;
+        s->tl_signal_val = tl_signal_val;
+        s->deferred = deferred;
         s->committed = true;
     }
     gm_mutex_unlock(&ring->mu);
@@ -558,12 +656,26 @@ void gm_pm4_ib_ring_abort(gm_pm4_ib_ring_t *ring, uint32_t slot_token) {
             memset(s, 0, sizeof(*s));
             ring->slot_count--;
         } else if (ring->slots[slot_token].occupied) {
-            /* Out-of-order abort: mark seq=0 committed so reclaim frees it immediately once FIFO head reaches it. */
+            /* Out-of-order abort: mark seq=0, non-deferred, no timeline so reclaim frees it once FIFO head reaches it. */
             ring->slots[slot_token].seq = 0ull;
+            ring->slots[slot_token].tl_khandle = 0u;
+            ring->slots[slot_token].tl_signal_val = 0ull;
+            ring->slots[slot_token].deferred = false;
             ring->slots[slot_token].committed = true;
         }
     }
     gm_mutex_unlock(&ring->mu);
+}
+
+static void gm_pm4_ib_ring_pop_head_locked(gm_pm4_ib_ring_t *ring) {
+    gm_pm4_ib_slot_t *s = &ring->slots[ring->slot_head];
+    uint32_t total = s->padding + s->size;
+    ring->in_use = (total <= ring->in_use) ? (ring->in_use - total) : 0u;
+    ring->tail = (s->offset + s->size) % ring->capacity;
+    memset(s, 0, sizeof(*s));
+    ring->slot_head = (ring->slot_head + 1u) % GM_PM4_IB_RING_MAX_LIVE;
+    ring->slot_count--;
+    ring->reclaimed_slots++;
 }
 
 uint32_t gm_pm4_ib_ring_reclaim(gm_pm4_ib_ring_t *ring,
@@ -575,20 +687,77 @@ uint32_t gm_pm4_ib_ring_reclaim(gm_pm4_ib_ring_t *ring,
     while (ring->slot_count > 0u) {
         gm_pm4_ib_slot_t *s = &ring->slots[ring->slot_head];
         if (!s->occupied || !s->committed) break;
+        /* NEVER reclaim a DEFERRED (out_seqno==0) or timeline-only slot via seqno path. */
+        if (s->deferred || (s->tl_khandle != 0u && s->seq == 0ull)) break;
         if (s->seq != 0ull) {
             if (hw_ip_type != UINT32_MAX && s->hw_ip_type != hw_ip_type) break;
             if (s->seq > completed_seq) break;
         }
-        uint32_t total = s->padding + s->size;
-        ring->in_use = (total <= ring->in_use) ? (ring->in_use - total) : 0u;
-        ring->tail = (s->offset + s->size) % ring->capacity;
-        memset(s, 0, sizeof(*s));
-        ring->slot_head = (ring->slot_head + 1u) % GM_PM4_IB_RING_MAX_LIVE;
-        ring->slot_count--;
-        ring->reclaimed_slots++;
+        gm_pm4_ib_ring_pop_head_locked(ring);
         freed++;
     }
     gm_mutex_unlock(&ring->mu);
+    return freed;
+}
+
+uint32_t gm_pm4_ib_ring_reclaim_query(gm_pm4_ib_ring_t *ring,
+                                      gm_pm4_tl_query_fn query_fn,
+                                      void *ctx) {
+    if (!ring || !query_fn) return 0u;
+    uint32_t freed = 0u;
+    for (;;) {
+        uint32_t kh = 0u;
+        uint64_t target = 0ull;
+        bool need_query = false;
+
+        gm_mutex_lock(&ring->mu);
+        while (ring->slot_count > 0u) {
+            gm_pm4_ib_slot_t *s = &ring->slots[ring->slot_head];
+            if (!s->occupied || !s->committed) break;
+            if (!s->deferred && s->tl_khandle == 0u && s->seq == 0ull) {
+                gm_pm4_ib_ring_pop_head_locked(ring);
+                freed++;
+                continue;
+            }
+            if (s->tl_khandle != 0u) {
+                kh = s->tl_khandle;
+                target = s->tl_signal_val;
+                need_query = true;
+            }
+            break;
+        }
+        gm_mutex_unlock(&ring->mu);
+
+        if (!need_query) break;
+
+        /* Query Vulkan/kernel timeline counter OUTSIDE Rank-5 ring->mu. */
+        uint64_t completed = 0ull;
+        if (!query_fn(ctx, kh, &completed) || completed < target) {
+            break;
+        }
+
+        gm_mutex_lock(&ring->mu);
+        bool popped = false;
+        while (ring->slot_count > 0u) {
+            gm_pm4_ib_slot_t *s = &ring->slots[ring->slot_head];
+            if (!s->occupied || !s->committed) break;
+            if (!s->deferred && s->tl_khandle == 0u && s->seq == 0ull) {
+                gm_pm4_ib_ring_pop_head_locked(ring);
+                freed++;
+                popped = true;
+                continue;
+            }
+            if (s->tl_khandle == kh && s->tl_signal_val <= completed) {
+                gm_pm4_ib_ring_pop_head_locked(ring);
+                freed++;
+                popped = true;
+                continue;
+            }
+            break;
+        }
+        gm_mutex_unlock(&ring->mu);
+        if (!popped) break;
+    }
     return freed;
 }
 
@@ -617,6 +786,20 @@ static bool gm_cb_seg_grow(gm_cb_seg_queue_t *q) {
     if (!ni) return false;
     q->items = ni;
     q->cap = new_cap;
+    return true;
+}
+
+bool gm_cb_seg_prepend_radv(gm_cb_seg_queue_t *q, VkCommandBuffer cmd) {
+    if (!q || cmd == VK_NULL_HANDLE) return false;
+    if (!gm_cb_seg_grow(q)) return false;
+    if (q->count > 0u) {
+        memmove(&q->items[1], &q->items[0], (size_t)q->count * sizeof(gm_cb_seg_t));
+    }
+    q->items[0] = (gm_cb_seg_t){
+        .kind = GM_CB_SEG_RADV_CMD,
+        .radv_cmd = cmd,
+    };
+    q->count++;
     return true;
 }
 
@@ -658,6 +841,118 @@ gm_pm4_status_t gm_cb_seg_queue_execute(gm_cb_seg_queue_t *q,
                                         const gm_cb_seg_radv_ops_t *radv_ops,
                                         uint64_t timeout_ns) {
     if (!q || !r) return GM_PM4_ERR_INVALID_ARG;
+
+    /* GPU-only timeline semaphore chaining (ZERO CPU waits across RADV <-> PM4 <-> RADV)
+     * whenever both exported syncobj handles and timeline submission callbacks are available. */
+    const bool use_gpu_tl =
+        (radv_ops != NULL &&
+         radv_ops->gfx_tl_khandle != 0u &&
+         radv_ops->compute_tl_khandle != 0u &&
+         radv_ops->next_tl_val_fn != NULL &&
+         radv_ops->submit_radv_seg_timeline_fn != NULL &&
+         r->submit_ops.submit_ib_timeline_fn != NULL);
+
+    if (use_gpu_tl) {
+        bool last_valid = false;
+        bool last_is_compute = false;
+        uint64_t last_val = 0ull;
+
+        for (uint32_t i = 0u; i < q->count; ++i) {
+            const gm_cb_seg_t *seg = &q->items[i];
+            radv_darwin_timeline_dep_v1 waits[3];
+            uint32_t nwaits = 0u;
+            if (last_valid) {
+                waits[nwaits++] = (radv_darwin_timeline_dep_v1){
+                    .syncobj_handle = last_is_compute ? radv_ops->compute_tl_khandle
+                                                      : radv_ops->gfx_tl_khandle,
+                    .flags = 0u,
+                    .value = last_val,
+                };
+            } else {
+                /* First segment of CB: preserve Metal FIFO queue order against prior CBs on GPU. */
+                if (radv_ops->initial_gfx_wait_val > 0ull) {
+                    waits[nwaits++] = (radv_darwin_timeline_dep_v1){
+                        .syncobj_handle = radv_ops->gfx_tl_khandle,
+                        .flags = 0u,
+                        .value = radv_ops->initial_gfx_wait_val,
+                    };
+                }
+                if (radv_ops->initial_compute_wait_val > 0ull) {
+                    waits[nwaits++] = (radv_darwin_timeline_dep_v1){
+                        .syncobj_handle = radv_ops->compute_tl_khandle,
+                        .flags = 0u,
+                        .value = radv_ops->initial_compute_wait_val,
+                    };
+                }
+                if (radv_ops->initial_extra_wait_khandle != 0u &&
+                    radv_ops->initial_extra_wait_val > 0ull) {
+                    waits[nwaits++] = (radv_darwin_timeline_dep_v1){
+                        .syncobj_handle = radv_ops->initial_extra_wait_khandle,
+                        .flags = 0u,
+                        .value = radv_ops->initial_extra_wait_val,
+                    };
+                }
+            }
+
+            if (seg->kind == GM_CB_SEG_RADV_CMD) {
+                uint64_t sig_val = radv_ops->next_tl_val_fn(radv_ops->ctx, false);
+                if (sig_val == 0ull) return GM_PM4_ERR_INVALID_ARG;
+                if (radv_ops->submit_radv_seg_timeline_fn(radv_ops->ctx, seg->radv_cmd,
+                                                          nwaits ? waits : NULL, nwaits,
+                                                          sig_val) != 0) {
+                    return GM_PM4_ERR_INVALID_ARG;
+                }
+                if (last_valid) q->gpu_timeline_chains++;
+                q->executed_radv_segs++;
+                last_valid = true;
+                last_is_compute = false;
+                last_val = sig_val;
+            } else {
+                const bool seg_is_compute = (!seg->is_kgq && seg->hw_ip_type == RDNA4N_HW_IP_COMPUTE);
+                const uint32_t sig_khandle = seg_is_compute ? radv_ops->compute_tl_khandle
+                                                            : radv_ops->gfx_tl_khandle;
+                uint64_t sig_val = radv_ops->next_tl_val_fn(radv_ops->ctx, seg_is_compute);
+                if (sig_val == 0ull) return GM_PM4_ERR_INVALID_ARG;
+                radv_darwin_timeline_dep_v1 sig_dep = {
+                    .syncobj_handle = sig_khandle,
+                    .flags = 0u,
+                    .value = sig_val,
+                };
+                uint64_t seq = 0ull;
+                uint32_t out_flags = 0u;
+                if (r->submit_ops.submit_ib_timeline_fn(r->submit_ops.ctx, seg->hw_ip_type,
+                                                        seg->ctx_id, seg->pm4_ib_dw, seg->pm4_len_dw,
+                                                        nwaits ? waits : NULL, nwaits,
+                                                        &sig_dep, 1u, timeout_ns,
+                                                        &seq, &out_flags) != 0) {
+                    return GM_PM4_FALLBACK_RADV;
+                }
+                if (seg->is_kgq) {
+                    gm_hotpath_mark_kgq_dirty(r);
+                    atomic_fetch_add_explicit(&r->pm4_ws2d_kgq_passes, 1ull, memory_order_relaxed);
+                } else if (seg->hw_ip_type == RDNA4N_HW_IP_COMPUTE) {
+                    atomic_fetch_add_explicit(&r->pm4_compute_passes, 1ull, memory_order_relaxed);
+                }
+                if (seg->hw_ip_type < 4u) {
+                    q->last_pm4_seq[seg->hw_ip_type] = seq;
+                    q->last_pm4_flags[seg->hw_ip_type] = out_flags;
+                    q->last_pm4_tl_val[seg->hw_ip_type] = sig_val;
+                }
+                if (last_valid) q->gpu_timeline_chains++;
+                q->executed_pm4_segs++;
+                last_valid = true;
+                last_is_compute = seg_is_compute;
+                last_val = sig_val;
+            }
+        }
+        q->used_gpu_timeline = true;
+        q->last_tl_valid = last_valid;
+        q->last_tl_is_compute = last_is_compute;
+        q->last_tl_val = last_val;
+        return GM_PM4_OK;
+    }
+
+    /* Legacy CPU-wait fallback when kernel timeline syncobj export is unavailable (-ENOSYS). */
     bool has_pending_radv = false;
     uint64_t pending_radv_token = 0ull;
     bool has_pending_pm4 = false;
@@ -686,6 +981,14 @@ gm_pm4_status_t gm_cb_seg_queue_execute(gm_cb_seg_queue_t *q,
             pending_radv_token = tok;
         } else {
             if (!r->submit_ops.submit_ib_fn) return GM_PM4_FALLBACK_RADV;
+            if (has_pending_pm4 && pending_pm4_ip != seg->hw_ip_type) {
+                if (!r->submit_ops.wait_seq_fn) return GM_PM4_FALLBACK_RADV;
+                if (r->submit_ops.wait_seq_fn(r->submit_ops.ctx, pending_pm4_ip,
+                                              pending_pm4_seq, timeout_ns) != 0) {
+                    return GM_PM4_ERR_INVALID_ARG;
+                }
+                has_pending_pm4 = false;
+            }
             if (has_pending_radv) {
                 if (!radv_ops || !radv_ops->wait_radv_seg_fn) return GM_PM4_ERR_INVALID_ARG;
                 if (radv_ops->wait_radv_seg_fn(radv_ops->ctx, pending_radv_token) != 0) {

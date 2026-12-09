@@ -32,10 +32,10 @@ constexpr uint32_t kSDMAWBExtWptrOffset     = 0x100u;
 constexpr uint32_t kSDMAWBExtFenceOffset    = 0x140u;
 
 constexpr uint32_t kSDMA1_REG_OFFSET         = 0x600u;
-constexpr uint32_t kSDMA1_HYP_DEC_REG_OFFSET = 0x30u;
+constexpr uint32_t kSDMA1_HYP_DEC_REG_OFFSET = 0x20u;
 constexpr uint32_t kSDMA0_HYP_DEC_REG_START  = 0x5880u;
 constexpr uint32_t kSDMA0_HYP_DEC_REG_END    = 0x589au;
-constexpr uint32_t kSDMA_QUEUE_STRIDE        = 0x80u;
+constexpr uint32_t kSDMA_QUEUE_STRIDE        = 0x58u; /* gc_12_0_0: QUEUE0 0x80 -> QUEUE1 0xd8 -> QUEUE2 0x130 */
 
 // SDMA packet opcodes and sub-opcodes (AMD MIT sdma_pkt_open.h).
 constexpr uint32_t SDMA_OP_NOP                 = 0u;
@@ -377,12 +377,13 @@ struct SDMAExtQueueConfig {
     bool     enable_ib;
 };
 
-uint32_t sdma_active_engine_count(const DeviceContext &dev);
 bool sdma_ext_doorbell_in_nbif_range(const DeviceContext &dev, uint32_t doorbell_dword);
 kern_return_t sdma_ext_queue_program(const DeviceContext &dev, uint32_t instance,
-                                     uint32_t queue_idx, const SDMAExtQueueConfig &cfg);
+                                     uint32_t queue_idx, const SDMAExtQueueConfig &cfg,
+                                     bool callerHoldsGfxOff = false);
 kern_return_t sdma_ext_queue_quiesce(const DeviceContext &dev, uint32_t instance,
-                                     uint32_t queue_idx, uint64_t timeout_us);
+                                     uint32_t queue_idx, uint64_t timeout_us,
+                                     bool callerHoldsGfxOff = false);
 kern_return_t sdma_ext_queue_kick_doorbell(const DeviceContext &dev, uint32_t doorbell_dword,
                                            uint64_t wptr_bytes);
 

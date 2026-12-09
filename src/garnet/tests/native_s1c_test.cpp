@@ -98,11 +98,13 @@ void test_placement_gtt_and_seq_tags(Suite &s) {
     s.check(seq_ring_index(7u) == 0u && seq_tags_valid(RDNA4N_SEQ_LAST), "gfx seq & SEQ_LAST valid");
     s.check(!seq_tags_valid(RDNA4N_SEQ_RING_COMPUTE | RDNA4N_SEQ_RING_VCN | 1u), "dual ring bits rejected");
 
-    // GTT limits scaling
-    const GttLimits ws_lim = gtt_limits(32ull << 30, true);
-    s.check(ws_lim.cap == kGttCapLegacy && ws_lim.maxBo == kGttMaxBoLegacy, "WS uses legacy GTT cap");
+    // GTT limits scaling (WindowServer scales with host RAM and is never starved below apps)
+    const GttLimits zero_lim = gtt_limits(0ull, true);
+    s.check(zero_lim.cap == kGttCapLegacy && zero_lim.maxBo == kGttMaxBoLegacy, "unknown physmem falls back to legacy GTT cap");
     const GttLimits app_lim = gtt_limits(32ull << 30, false);
+    const GttLimits ws_lim  = gtt_limits(32ull << 30, true);
     s.check(app_lim.cap == kGttCapMax && app_lim.maxBo == kGttMaxBoMax, "32 GiB host clamps app GTT cap to 4 GiB / 1 GiB BO");
+    s.check(ws_lim.cap == app_lim.cap && ws_lim.maxBo == app_lim.maxBo, "WindowServer scales with host RAM and matches app GTT cap");
 
     // Placement validation
     s.check(place_decide(0u, 0u, RDNA4N_GEM_DOMAIN_VRAM, 0u).rc == kBadArg, "zero-size BO rejected");
@@ -255,6 +257,16 @@ void test_va_index_cs_pm4_and_hang(Suite &s) {
     s.check(ring_advance(4090u, 10u, mask) == 4u, "ring_advance wraps cleanly");
 
     Hang hang{};
+    // Cold-start defense: uninitialized Hang{} (tProgress == 0) must never false-trigger
+    // hang_detect/hang_expired on the very first submit when uptime >> kHangNs.
+    const uint64_t coldUptimeNs = 60ull * 1000000000ull;
+    s.check(!hang_expired(hang, 0u, 1u, coldUptimeNs), "cold-start tProgress==0 not expired");
+    s.check(!hang_detect(hang, 0u, 1u, coldUptimeNs) && !hang.hung && hang.tProgress == coldUptimeNs,
+            "cold-start hang_detect seeds tProgress instead of false-positive hang");
+    s.check(!hang_detect(hang, 0u, 1u, coldUptimeNs + kHangNs - 1ull), "before seeded hang threshold not hung");
+    s.check(hang_detect(hang, 0u, 1u, coldUptimeNs + kHangNs) && hang.hung, "at seeded hang threshold latches hung");
+
+    hang = Hang{};
     hang_kick(hang, 0u, 0u, 1000ull);
     s.check(!hang_detect(hang, 0u, 1u, 1000ull + kHangNs - 1ull), "before hang threshold not hung");
     s.check(hang_detect(hang, 0u, 1u, 1000ull + kHangNs) && hang.hung, "at hang threshold latches hung");

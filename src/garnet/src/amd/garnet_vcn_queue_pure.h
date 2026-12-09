@@ -73,6 +73,7 @@ struct GarnetVcnJobSlot {
     uint32_t  vmid;
     uint32_t  sess_slot;
     uint32_t  sess_id;
+    uint32_t  owner_pid;
     uint64_t  user_seq;
     uint64_t  hw_seq;
     uintptr_t owner;

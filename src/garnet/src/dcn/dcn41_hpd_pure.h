@@ -126,6 +126,19 @@ constexpr bool hpd_sense_connected(uint32_t statusReg) {
 	return statusReg != 0xffffffffu && (statusReg & kHpdConnectedMask) == kHpdConnectedMask;
 }
 
+// A reconnect is any offline->online edge, including a short IRQ_HPD whose
+// preceding disconnect was coalesced into the same debounce window.
+constexpr bool hpd_online_edge(bool connected, bool wasConnected, bool sawDisconnect) {
+	return connected && (!wasConnected || sawDisconnect);
+}
+
+// Gamma state is connector-scoped. Re-evaluate it on every reconnect edge,
+// long HPD, or failed link recovery; benign IRQ_HPD keeps Night Shift live.
+constexpr bool hpd_should_reset_gamma(bool connected, bool onlineEdge, bool isShort,
+                                      bool attemptedRecovery) {
+	return connected && (onlineEdge || !isShort || attemptedRecovery);
+}
+
 // DIG_FIFO_CTRL0 helpers.
 constexpr bool dig_fifo_has_error(uint32_t regVal) {
 	return regVal == 0xffffffffu || (regVal & kDigFifoErrorMask) != 0u;
@@ -742,6 +755,45 @@ inline ProbeResult prepare_recovery_aux_and_probe(const Seg2Hw &seg2Hw,
 		                   !res.streamActive || res.digFifoError || res.pixPerCycleMismatch;
 	}
 	return res;
+}
+
+// Per-pin coalesced async HPD dispatch word (4 bits per pin across pins 0..3):
+// bit 0 = pending, bit 1 = long-pulse seen (takes precedence over short pulse),
+// bit 2 = latest senseHigh, bit 3 = disconnect (senseHigh == false) seen.
+constexpr uint32_t kHealedHpdShiftStride = 4u;
+constexpr uint32_t kHealedHpdSlotMask    = 0x0Fu;
+constexpr uint32_t kHealedHpdPendingBit  = 1u << 0;
+constexpr uint32_t kHealedHpdLongBit     = 1u << 1;
+constexpr uint32_t kHealedHpdSenseBit    = 1u << 2;
+constexpr uint32_t kHealedHpdSawLowBit   = 1u << 3;
+
+constexpr uint32_t coalesce_healed_hpd_word(uint32_t cur, uint32_t pin,
+                                            bool isShortPulse, bool senseHigh) {
+	if (pin >= kMaxHpdPins) return cur;
+	const uint32_t shift = pin * kHealedHpdShiftStride;
+	const uint32_t oldSlot = (cur >> shift) & kHealedHpdSlotMask;
+	const bool hadPending = (oldSlot & kHealedHpdPendingBit) != 0u;
+	const bool hadLong = hadPending && ((oldSlot & kHealedHpdLongBit) != 0u);
+	const bool hadLow = hadPending && ((oldSlot & kHealedHpdSawLowBit) != 0u);
+	const bool isLong = hadLong || !isShortPulse || !senseHigh;
+	const bool sawLow = hadLow || !senseHigh;
+	const uint32_t newSlot = kHealedHpdPendingBit |
+	                         (isLong ? kHealedHpdLongBit : 0u) |
+	                         (senseHigh ? kHealedHpdSenseBit : 0u) |
+	                         (sawLow ? kHealedHpdSawLowBit : 0u);
+	return (cur & ~(kHealedHpdSlotMask << shift)) | (newSlot << shift);
+}
+
+constexpr bool decode_healed_hpd_slot(uint32_t word, uint32_t pin,
+                                      bool *isShortPulseOut, bool *senseHighOut,
+                                      bool *sawLowOut = nullptr) {
+	if (pin >= kMaxHpdPins) return false;
+	const uint32_t slot = (word >> (pin * kHealedHpdShiftStride)) & kHealedHpdSlotMask;
+	if ((slot & kHealedHpdPendingBit) == 0u) return false;
+	if (isShortPulseOut) *isShortPulseOut = ((slot & kHealedHpdLongBit) == 0u);
+	if (senseHighOut) *senseHighOut = ((slot & kHealedHpdSenseBit) != 0u);
+	if (sawLowOut) *sawLowOut = ((slot & kHealedHpdSawLowBit) != 0u);
+	return true;
 }
 
 }  // namespace rdna4hpd

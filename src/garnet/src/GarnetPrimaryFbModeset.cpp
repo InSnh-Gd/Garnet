@@ -1,23 +1,22 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// GarnetPrimaryFbModeset.cpp: Real DCN 4.01 hardware modeset orchestration
+// GarnetPrimaryFbModeset.cpp: DCN 4.01 hardware modeset orchestration
 // (DP link/MSA/DSC via dcn41_modeset.h, HDMI 2.0/2.1 via dcn_hdmi_modeset.h,
-// DML2.1 SoC/DET solve), atomic HUBP/CNVC 8/10-bpc plane format switching,
-// live DP/HDMI HDR10 static metadata & colorimetry signaling, and VRR/Audio
-// hardware synchronization.
+// DALSMC DISPCLK/DPPCLK caps and hard-min raises, DML2.1 DET/FAMS2/UCLK hook),
+// HUBP/CNVC 8/10-bpc plane switching, HDR10 signaling, and VRR/Audio sync.
 
 #include "GarnetPrimaryFramebufferInternal.hpp"
-
-#if !GARNET_BOOTKC_LATEBIND
 
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <string.h>
 
+#include "amd/amdgpu_asic.h"
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_smu.h"
 #include "amd/smu_dal.h"
+#include "amd/smu_dal_pure.h"
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_dml21_bridge.h"
@@ -25,13 +24,44 @@
 #include "dcn/dcn41_dpms_pure.h"
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
 #include "dcn/dcn41_modeset.h"
+#include "dcn/GarnetAudioRate.h"
 #include "dcn/dcn_audio.h"
 #include "dcn/dcn_hdmi_modeset.h"
+#include "dcn/dcn_multihead.h"
 #include "dcn/dcn_vrr.h"
 
 namespace garnet_primary_fb_internal {
 
 namespace {
+
+rdna4dml::Link dp_rate_to_dml_link(uint8_t rateCode) {
+    switch (rateCode) {
+    case 0x06u: return rdna4dml::Link::DpRbr;
+    case 0x0au: return rdna4dml::Link::DpHbr;
+    case 0x14u: return rdna4dml::Link::DpHbr2;
+    case 0x1eu: return rdna4dml::Link::DpHbr3;
+    default:    return rdna4dml::Link::DpHbr2;
+    }
+}
+
+bool odm_apply_modeset_hook(void *cookie,
+                            uint32_t otg,
+                            uint32_t primaryPipe,
+                            uint32_t partnerPipe,
+                            bool enableCombine,
+                            uint32_t hActive,
+                            uint32_t vActive,
+                            bool dscEnabled,
+                            uint32_t dscSlicesTotal,
+                            uint32_t dscSliceChunkBytes) {
+    auto *drv = static_cast<GarnetDriver *>(cookie);
+    if (!drv) return false;
+    const rdna4multi::OdmCombineRegs regs = rdna4multi::compute_odm_combine_regs(
+        otg, primaryPipe, partnerPipe, hActive, vActive, enableCombine,
+        dscEnabled, dscSlicesTotal, dscSliceChunkBytes);
+    if (!regs.valid) return false;
+    return rdna4dcn::applyOdmCombine(drv, regs, /*modeRequired=*/true);
+}
 
 uint32_t hw_rd_seg(void *, uint32_t segIdx, uint32_t off) {
     return rdna4dcn::readSeg(segIdx, off);
@@ -42,13 +72,31 @@ bool hw_wr_seg(void *cookie, uint32_t segIdx, uint32_t off, uint32_t val) {
     return rdna4dcn::writeSegAllowlisted(segIdx, off, val, (c && c->tag) ? c->tag : "primaryfb");
 }
 
-uint32_t hw_aux_rd(void *, uint32_t seg2Off) {
+uint32_t hw_rd_seg1(void *, uint32_t seg1Off) {
+    return rdna4dcn::readSeg(1u, seg1Off);
+}
+
+bool hw_wr_seg1(void *cookie, uint32_t seg1Off, uint32_t val) {
+    const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
+    return rdna4dcn::writeSegAllowlisted(1u, seg1Off, val, (c && c->tag) ? c->tag : "primaryfb-seg1");
+}
+
+uint32_t hw_rd_seg2(void *, uint32_t seg2Off) {
     return rdna4dcn::readSeg(2u, seg2Off);
 }
 
-bool hw_aux_wr(void *cookie, uint32_t seg2Off, uint32_t val) {
+bool hw_wr_seg2(void *cookie, uint32_t seg2Off, uint32_t val) {
     const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
-    return rdna4dcn::writeSegAllowlisted(2u, seg2Off, val, (c && c->tag) ? c->tag : "primaryfb-aux");
+    return rdna4dcn::writeSegAllowlisted(2u, seg2Off, val, (c && c->tag) ? c->tag : "primaryfb-seg2");
+}
+
+uint32_t hw_rd_seg3(void *, uint32_t seg3Off) {
+    return rdna4dcn::readSeg(3u, seg3Off);
+}
+
+bool hw_wr_seg3(void *cookie, uint32_t seg3Off, uint32_t val) {
+    const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
+    return rdna4dcn::writeSegAllowlisted(3u, seg3Off, val, (c && c->tag) ? c->tag : "primaryfb-seg3");
 }
 
 uint64_t hw_now_us(void *) {
@@ -56,8 +104,9 @@ uint64_t hw_now_us(void *) {
 }
 
 void hw_delay_us(void *, uint32_t us) {
-    if (us >= 2000u) IOSleep(us / 1000u);
-    else IODelay(us);
+    if (us >= 1000u) IOSleep(us / 1000u);
+    const uint32_t rem = us % 1000u;
+    if (rem > 0u) IODelay(rem);
 }
 
 void hw_sleep_ms(void *, uint32_t ms) {
@@ -67,23 +116,12 @@ void hw_sleep_ms(void *, uint32_t ms) {
 bool hw_raise_clocks(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) {
     const auto *c = static_cast<const PrimaryHwCookie *>(cookie);
     if (!c || !c->drv || !c->drv->deviceContext()) return false;
-    auto &dev = *c->drv->deviceContext();
-    if (!dev.smuOnline) return true; // Keep boot clocks if SMU is offline.
-    rdna4dal::HoldRep rep {};
+    const auto &dev = *c->drv->deviceContext();
+    if (!dev.smuOnline) return false;
+
     rdna4dal::Decoded after {};
-    const uint32_t rc = amdgpu::dal_hold_raise(dev, dispClkKhz, dppClkKhz, &rep, &after);
-    if (rc == 0u) return true;
-    // Fallback to direct soft-min DISPCLK/DPPCLK via MP1 SMU if DAL hold is gated off.
-    const uint32_t dispMhz = (dispClkKhz + 999u) / 1000u;
-    const uint32_t dppMhz  = (dppClkKhz + 999u) / 1000u;
-    uint32_t maxDisp = 0u, maxDpp = 0u;
-    if (amdgpu::smu_query_dpm_max_mhz(dev, amdgpu::SMUClk::DISPCLK, &maxDisp) && maxDisp >= dispMhz) {
-        (void)amdgpu::smu_set_soft_freq_range(dev, amdgpu::SMUClk::DISPCLK, dispMhz, maxDisp);
-    }
-    if (amdgpu::smu_query_dpm_max_mhz(dev, amdgpu::SMUClk::DPPCLK, &maxDpp) && maxDpp >= dppMhz) {
-        (void)amdgpu::smu_set_soft_freq_range(dev, amdgpu::SMUClk::DPPCLK, dppMhz, maxDpp);
-    }
-    return true;
+    return amdgpu::smu_dal_set_display_clocks(
+               dev, dispClkKhz, dppClkKhz, c->maxDispClkKhz, c->maxDppClkKhz, &after) == kIOReturnSuccess;
 }
 
 bool hw_dmub_submit(void *cookie, const uint32_t cmdDwords[16]) {
@@ -106,6 +144,19 @@ bool hw_wr_azalia(void *, uint32_t seg2Off, uint32_t val) {
     return rdna4dcn::writeAzaliaSeg2(seg2Off, val);
 }
 
+uint32_t read_dp_dto_source_clock_khz(const PrimaryHwCookie *cookie) {
+    if (!cookie || !cookie->drv) return 0u;
+    const uint32_t pll = cookie->drv->mmioRead32(rdna4dal::kRegPllReq);
+    const uint32_t dfs = cookie->drv->mmioRead32(rdna4dal::kRegDpRefDfs);
+    if (pll == 0xffffffffu || dfs == 0xffffffffu) return 0u;
+    const uint32_t vco = rdna4dal::vco_khz(pll);
+    if (vco != 0u && rdna4dal::dfs_did_ok(dfs)) {
+        return rdna4dal::did_khz(vco, dfs);
+    }
+    // Firmware leaves CLK0 clear on some boots; DCN 4.x DPREFCLK is 600 MHz.
+    return pll == 0u ? 600000u : 0u;
+}
+
 } // namespace
 
 rdna4modeset::Hw make_modeset_hw(PrimaryHwCookie *cookie) {
@@ -117,7 +168,7 @@ rdna4modeset::Hw make_modeset_hw(PrimaryHwCookie *cookie) {
     hw.phyControl  = hw_phy_control;
     hw.nowUs       = hw_now_us;
     hw.delayUs     = hw_delay_us;
-    hw.auxIo       = rdna4aux::Io{ cookie, hw_aux_rd, hw_aux_wr, hw_now_us, hw_delay_us };
+    hw.auxIo       = rdna4aux::Io{ cookie, hw_rd_seg2, hw_wr_seg2, hw_now_us, hw_delay_us };
     hw.dmubSubmit  = hw_dmub_submit;
     return hw;
 }
@@ -125,8 +176,8 @@ rdna4modeset::Hw make_modeset_hw(PrimaryHwCookie *cookie) {
 rdna4ddcpad::DdcPadHw make_ddc_pad_hw(PrimaryHwCookie *cookie) {
     rdna4ddcpad::DdcPadHw hw {};
     hw.cookie  = cookie;
-    hw.rdSeg2  = hw_aux_rd;
-    hw.wrSeg2  = hw_aux_wr;
+    hw.rdSeg2  = hw_rd_seg2;
+    hw.wrSeg2  = hw_wr_seg2;
     hw.sleepMs = hw_sleep_ms;
     return hw;
 }
@@ -134,23 +185,35 @@ rdna4ddcpad::DdcPadHw make_ddc_pad_hw(PrimaryHwCookie *cookie) {
 rdna4audio::AudioHw make_audio_hw(PrimaryHwCookie *cookie) {
     rdna4audio::AudioHw hw {};
     hw.cookie       = cookie;
-    hw.rdSeg2       = hw_aux_rd;
-    hw.wrSeg2       = hw_aux_wr;
+    hw.rdSeg1       = hw_rd_seg1;
+    hw.wrSeg1       = hw_wr_seg1;
+    hw.rdSeg2       = hw_rd_seg2;
+    hw.wrSeg2       = hw_wr_seg2;
     hw.wrAzaliaSeg2 = hw_wr_azalia;
+    hw.dpDtoSourceClockKhz = read_dp_dto_source_clock_khz(cookie);
+    return hw;
+}
+
+rdna4det::Hw make_det_hw(PrimaryHwCookie *cookie) {
+    rdna4det::Hw hw {};
+    hw.cookie  = cookie;
+    hw.rdSeg2  = hw_rd_seg2;
+    hw.wrSeg2  = hw_wr_seg2;
+    hw.delayUs = hw_delay_us;
+    hw.rdSeg1  = hw_rd_seg1;
+    hw.wrSeg1  = hw_wr_seg1;
+    hw.rdSeg3  = hw_rd_seg3;
+    hw.wrSeg3  = hw_wr_seg3;
     return hw;
 }
 
 void query_max_display_clocks(GarnetDriver *drv, uint32_t *maxDispKhz, uint32_t *maxDppKhz) {
-    uint32_t dispKhz = 1500000u;
-    uint32_t dppKhz  = 1500000u;
+    uint32_t dispKhz = 0u;
+    uint32_t dppKhz  = 0u;
     if (drv && drv->deviceContext() && drv->deviceContext()->smuOnline) {
-        uint32_t dispMhz = 0u, dppMhz = 0u;
-        if (amdgpu::smu_query_dpm_max_mhz(*drv->deviceContext(), amdgpu::SMUClk::DISPCLK, &dispMhz) && dispMhz > 0u) {
-            dispKhz = dispMhz * 1000u;
-        }
-        if (amdgpu::smu_query_dpm_max_mhz(*drv->deviceContext(), amdgpu::SMUClk::DPPCLK, &dppMhz) && dppMhz > 0u) {
-            dppKhz = dppMhz * 1000u;
-        }
+        const auto &dev = *drv->deviceContext();
+        (void)amdgpu::smu_dal_query_clock_max_khz(dev, rdna4dal::kClkDispclk, &dispKhz);
+        (void)amdgpu::smu_dal_query_clock_max_khz(dev, rdna4dal::kClkDppclk, &dppKhz);
     }
     if (maxDispKhz) *maxDispKhz = dispKhz;
     if (maxDppKhz)  *maxDppKhz  = dppKhz;
@@ -160,94 +223,53 @@ void query_max_display_clocks(GarnetDriver *drv, uint32_t *maxDispKhz, uint32_t 
 
 using namespace garnet_primary_fb_internal;
 
-namespace {
-
-rdna4dml::Link dml_link_for_output(const rdna4aux::ActiveOutput &out, uint8_t linkRate) {
-    if (!out.isDp) return rdna4dml::Link::HdmiTmds;
-    switch (linkRate) {
-        case 0x06u: return rdna4dml::Link::DpRbr;
-        case 0x0au: return rdna4dml::Link::DpHbr;
-        case 0x14u: return rdna4dml::Link::DpHbr2;
-        case 0x1eu: return rdna4dml::Link::DpHbr3;
-        default:    return rdna4dml::Link::DpHbr2;
-    }
-}
-
-// Run DML2.1 SoC + single-stream solve (heap-allocated to keep kernel stack tiny)
-// and return the recommended DET segments (or 0 if board/clock info unavailable).
-uint32_t solve_dml21_det_segments(GarnetDriver *drv, const rdna4aux::ActiveOutput &out,
-                                  const rdna4edidmodes::DetailedTiming &t,
-                                  uint32_t pitchPx, uint8_t bpc, uint8_t linkRate,
-                                  uint8_t lanes, uint8_t dscSlices, uint16_t dscBppX16) {
-    rdna4atom::Board board {};
-    const amdgpu::AsicInfo *asic = amdgpu::asic_current();
-    if (!drv || !asic || !drv->validatedAtomBoard(&board)) return 0u;
-    rdna4dal::ClockSnapshot clocks {};
-    if (!rdna4dcn::dcn_dal_refresh_clock_snapshot(drv, &clocks)) return 0u;
-
-    auto *in  = static_cast<rdna4dml::Input *>(IOMalloc(sizeof(rdna4dml::Input)));
-    auto *res = static_cast<rdna4dml::Result *>(IOMalloc(sizeof(rdna4dml::Result)));
-    if (!in || !res) {
-        if (in)  IOFree(in, sizeof(rdna4dml::Input));
-        if (res) IOFree(res, sizeof(rdna4dml::Result));
-        return 0u;
-    }
-    bzero(in, sizeof(*in));
-    bzero(res, sizeof(*res));
-
-    uint32_t detSegs = 0u;
-    if (rdna4dml::prepareSoc(asic->id, board, clocks,
-                             rdna4dml::PowerSource::AC, in->soc)) {
-        in->count = 1u;
-        auto &st = in->streams[0];
-        st.hActive     = t.width;
-        st.hTotal      = static_cast<uint32_t>(t.hTotal());
-        st.hFront      = t.hSyncOffset;
-        st.hSync       = t.hSyncWidth;
-        st.vActive     = t.height;
-        st.vTotal      = static_cast<uint32_t>(t.vTotal());
-        st.vFront      = t.vSyncOffset;
-        st.vSync       = t.vSyncWidth;
-        st.pixelKHz    = static_cast<uint32_t>((t.pixelClockHz + 500ull) / 1000ull);
-        st.pitchPixels = rdna4fbprimary::dmlAlignedPitchPixels(pitchPx, t.width);
-        st.link        = dml_link_for_output(out, linkRate);
-        st.bpc         = bpc ? bpc : 8u;
-        st.lanes       = rdna4fbprimary::dmlStreamLanes(out.isDp, lanes);
-        st.dscSlices   = out.isDp ? dscSlices : 0u;
-        st.dscBppX16   = out.isDp ? dscBppX16 : 0u;
-        st.cursorWidth = 64u;
-        if (rdna4dml::solve(*in, *res) && res->streams[0].detSegments[0] > 0u) {
-            detSegs = res->streams[0].detSegments[0];
-        }
-    }
-
-    IOFree(res, sizeof(rdna4dml::Result));
-    IOFree(in, sizeof(rdna4dml::Input));
-    return detSegs;
-}
-
-} // namespace
-
 void AMDGarnetPrimaryFramebuffer::syncAudioAndVrrLocked(GarnetDriver *driver,
-                                                        const rdna4edidmodes::DetailedTiming &timing) {
+                                                        const rdna4edidmodes::DetailedTiming &timing,
+                                                        bool auxAlreadyHeld) {
     if (!driver || !fActiveOutput.found) return;
     if (rdna4dcn::bind(driver) != 0u) return;
 
-    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-    if (!txn.ok) return;
+    bool audioApplied = false;
+    {
+        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+        if (!txn.ok) return;
 
-    PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-av" };
-    const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
-    const rdna4audio::AudioHw audHw = make_audio_hw(&cookie);
+        PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-av", fMaxDispClkKhz, fMaxDppClkKhz };
+        const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
+        const rdna4audio::AudioHw audHw = make_audio_hw(&cookie);
 
-    rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps, &timing);
-    (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
+        rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps, &timing, fActiveOutput.isDp);
+        if (fVrr.gateEnabled && fVrr.caps.supported && fActiveOutput.isDp && fActiveOutput.auxValid) {
+            const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
+            if (!auxAlreadyHeld) {
+                rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);
+                if (auxTxn.held()) {
+                    rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+                    (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
+                    rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+                } else {
+                    RDNA4LOG("primary-fb: VRR apply skipped (AUX%u busy)", auxIdx);
+                }
+            } else {
+                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+                (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
+                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+            }
+        } else {
+            (void)rdna4dcn::vrrApply(this, fVrr, msHw, fActiveOutput, timing);
+        }
 
-    rdna4dcn::audioRefreshCapabilities(this, fAudio, fEdid, fEdidLen, fActiveOutput);
-    (void)rdna4dcn::audioApply(this, fAudio, audHw, fActiveOutput, timing.pixelClockHz, fTrainedLinkRate);
+        rdna4dcn::audioRefreshCapabilities(this, fAudio, fEdid, fEdidLen, fActiveOutput);
+        audioApplied = rdna4dcn::audioApply(this, fAudio, audHw, fActiveOutput, timing.pixelClockHz, fTrainedLinkRate);
+    }
+    if (audioApplied && fAudio.requestedValid) {
+        replayCachedAudioRateLocked(&timing);
+    }
 }
 
-void AMDGarnetPrimaryFramebuffer::teardownAudioAndVrrLocked(GarnetDriver *driver, const char *reason) {
+void AMDGarnetPrimaryFramebuffer::teardownAudioAndVrrLocked(GarnetDriver *driver,
+                                                            const char *reason,
+                                                            bool auxAlreadyHeld) {
     if (!driver || !fActiveOutput.found) return;
     if (!fAudio.active && !fVrr.active) return;
     if (rdna4dcn::bind(driver) != 0u) return;
@@ -255,7 +277,7 @@ void AMDGarnetPrimaryFramebuffer::teardownAudioAndVrrLocked(GarnetDriver *driver
     rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
     if (!txn.ok) return;
 
-    PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-avoff" };
+    PrimaryHwCookie cookie { driver, &fActiveOutput, "primaryfb-avoff", fMaxDispClkKhz, fMaxDppClkKhz };
     const rdna4modeset::Hw msHw = make_modeset_hw(&cookie);
     const rdna4audio::AudioHw audHw = make_audio_hw(&cookie);
 
@@ -267,25 +289,145 @@ void AMDGarnetPrimaryFramebuffer::teardownAudioAndVrrLocked(GarnetDriver *driver
         const uint32_t vTot = rdna4fbprimary::modeForId(fModes, fCurrentMode, &cur)
                                   ? static_cast<uint32_t>(cur.vTotal())
                                   : 0u;
-        rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, reason);
+        if (fActiveOutput.isDp && fActiveOutput.auxValid) {
+            const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
+            if (!auxAlreadyHeld) {
+                rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);
+                if (auxTxn.held()) {
+                    rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+                    rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, reason);
+                    rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+                } else {
+                    // Always disable OTG DRR and SDPs even if AUX lock is busy.
+                    rdna4aux::ActiveOutput noAuxOut = fActiveOutput;
+                    noAuxOut.auxValid = false;
+                    rdna4dcn::vrrTeardown(this, fVrr, msHw, noAuxOut, vTot, reason);
+                }
+            } else {
+                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+                rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, reason);
+                rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+            }
+        } else {
+            rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, reason);
+        }
     }
+}
+
+IOReturn AMDGarnetPrimaryFramebuffer::message(UInt32 type, IOService *provider, void *argument) {
+    if (type != kGarnetAudioSetRateMessage) {
+        return fbSuperMessage(this, type, provider, argument);
+    }
+    if (!provider || !provider->getProperty("Garnet,HDAVersion")) {
+        return kIOReturnNotPrivileged;
+    }
+    const auto *req = static_cast<const GarnetAudioRateRequest *>(argument);
+    if (!req || req->magic != kGarnetAudioRateMagic ||
+        req->version != kGarnetAudioRateVersion || !fFbLock) {
+        return kIOReturnBadArgument;
+    }
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        return kIOReturnNotReady;
+    }
+    IOLockLock(fFbLock);
+    const bool ok = applyAudioRateLocked(req->sample_rate_hz, req->channels, req->endpoint);
+    if (ok) {
+        rdna4audio::AudioRateCache cache {};
+        if (rdna4audio::recordAudioRateRequest(cache, req->sample_rate_hz,
+                                               req->channels, req->endpoint)) {
+            fAudio.requestedValid    = cache.valid;
+            fAudio.requestedRateHz   = cache.requestedRateHz;
+            fAudio.requestedChannels = cache.requestedChannels;
+            fAudio.requestedEndpoint = cache.requestedEndpoint;
+        }
+    }
+    IOLockUnlock(fFbLock);
+    return ok ? kIOReturnSuccess : kIOReturnNotReady;
+}
+
+void AMDGarnetPrimaryFramebuffer::replayCachedAudioRateLocked(
+    const rdna4edidmodes::DetailedTiming *overrideTiming) {
+    if (!fAudio.requestedValid) return;
+    rdna4audio::AudioRateCache cache {};
+    cache.valid             = fAudio.requestedValid;
+    cache.requestedRateHz   = fAudio.requestedRateHz;
+    cache.requestedChannels = fAudio.requestedChannels;
+    cache.requestedEndpoint = fAudio.requestedEndpoint;
+    if (!rdna4audio::shouldReplayAudioRate(cache, fAudio.gateEnabled, fActiveOutput.found,
+                                           fAudio.caps, fAudio.endpoint)) {
+        return;
+    }
+    (void)applyAudioRateLocked(fAudio.requestedRateHz, fAudio.requestedChannels,
+                               fAudio.requestedEndpoint, overrideTiming);
+}
+
+bool AMDGarnetPrimaryFramebuffer::applyAudioRateLocked(
+    uint32_t rate_hz, uint32_t channels, uint32_t endpoint,
+    const rdna4edidmodes::DetailedTiming *overrideTiming) {
+    if (!fAudio.gateEnabled || !fActiveOutput.found ||
+        !fAudio.caps.audioSupported || channels < 2u || channels > 8u ||
+        (channels & 1u) != 0u) {
+        return false;
+    }
+    const uint8_t rate_bit = rdna4audio::rateBitForHz(rate_hz);
+    if (rate_bit == 0u || (fAudio.caps.lpcmRateMask & rate_bit) == 0u) return false;
+    if (endpoint == 0xFFFFFFFFu) endpoint = fAudio.endpoint;
+    if (endpoint != fAudio.endpoint || endpoint >= rdna4audio::kMaxAzaliaEndpoints) {
+        return false;
+    }
+
+    GarnetDriver *drv = retainOwnerDriver();
+    if (!drv) return false;
+    if (rdna4dcn::bind(drv) != 0u) {
+        drv->release();
+        return false;
+    }
+    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+    if (!txn.ok) {
+        drv->release();
+        return false;
+    }
+    rdna4edidmodes::DetailedTiming timing {};
+    if (overrideTiming) {
+        timing = *overrideTiming;
+    } else if (!rdna4fbprimary::modeForId(fModes, fCurrentMode, &timing)) {
+        drv->release();
+        return false;
+    }
+    PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-audio-rate",
+                             fMaxDispClkKhz, fMaxDppClkKhz };
+    const rdna4audio::AudioHw audHw = make_audio_hw(&cookie);
+    rdna4audio::AudioConfig cfg {};
+    cfg.sampleRateHz = rate_hz;
+    cfg.channels = static_cast<uint8_t>(channels);
+    cfg.bitsPerSample = 16u;
+    cfg.speakerAlloc = fAudio.caps.speakerAlloc ? fAudio.caps.speakerAlloc : 0x01u;
+    cfg.endpoint = endpoint;
+    const bool ok = rdna4dcn::audioApply(this, fAudio, audHw, fActiveOutput,
+                                         timing.pixelClockHz, fTrainedLinkRate, &cfg);
+    drv->release();
+    return ok;
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
     rdna4fbprimary::PlaneFormatSpec pf {};
     if (!rdna4fbprimary::planeFormatForDepth(depth, &pf)) return kIOReturnBadArgument;
 
-    if (depth == 1) {
-        const uint8_t effBpc = rdna4fbprimary::effective30BitLinkBpc(fIsDp, fLinkBpc, fLinkBpcCap);
-        if (!rdna4fbprimary::fb30_allowed(fAllow30Bit, fSinkMaxBpc, effBpc)) {
-            return kIOReturnUnsupported;
-        }
+    if (depth == 1 && !allow30BitLocked()) {
+        return kIOReturnUnsupported;
     }
 
-    IOService *svc = garnet_driver_service_retained();
-    if (!svc) return kIOReturnNotReady;
-    GarnetDriver *drv = static_cast<GarnetDriver *>(svc);
+    GarnetDriver *drv = retainOwnerDriver();
+    if (!drv) return kIOReturnNotReady;
     (void)drv->ensureAwakeForDisplay();
+
+    if (depth == 0 && fHdrActive) {
+        bool chg = false, act = false;
+        const IOIndex prevDepth = fCurrentDepth;
+        fCurrentDepth = 0;
+        syncHdr10SignalingLocked(&chg, &act);
+        fCurrentDepth = prevDepth;
+    }
 
     IOReturn rc = kIOReturnIOError;
     if (rdna4dcn::bind(drv) == 0u) {
@@ -294,14 +436,24 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
             (void)detectLiveOutputLocked(drv, &live);
         }
         const uint32_t otg = activeOtg();
+        rdna4dcn::ScopedDisplayTransition transGuard;
         rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
         if (txn.ok) {
-            PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-depth" };
+            rdna4dcn::scanEscapeModeChange("depth-change");
+            const uint64_t clearBytes64 =
+                (fConsoleRow != 0u && fConsoleH != 0u)
+                    ? static_cast<uint64_t>(fConsoleRow) * static_cast<uint64_t>(fConsoleH)
+                    : fConsoleLen;
+            const uint32_t clearBytes = (clearBytes64 > 0xFFFFFFFFull)
+                                            ? 0xFFFFFFFFu
+                                            : static_cast<uint32_t>(clearBytes64);
+            clearConsoleVram(clearBytes);
+            PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-depth", fMaxDispClkKhz, fMaxDppClkKhz };
             const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
             if (rdna4modeset::programPlaneFormat(hw, otg, static_cast<int32_t>(depth))) {
                 rc = kIOReturnSuccess;
-                RDNA4LOG("primary-fb: programmed HUBP%u/CNVC%u plane depth=%d (hubpFmt=%u cnvcFmt=%u)",
-                         otg, otg, static_cast<int>(depth), pf.hubpFmt, pf.cnvcFmt);
+                RDNA4LOG("primary-fb: programmed OTG%u plane depth=%d (hubpFmt=%u cnvcFmt=%u)",
+                         otg, static_cast<int>(depth), pf.hubpFmt, pf.cnvcFmt);
             } else {
                 RDNA4LOG("primary-fb: programPlaneFormat(otg=%u depth=%d) FAILED", otg, static_cast<int>(depth));
             }
@@ -309,13 +461,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
             rc = kIOReturnBusy;
         }
     }
-    svc->release();
+    drv->release();
     return rc;
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID modeId,
                                                               IOIndex depth,
-                                                              bool forceRetrain) {
+                                                              bool forceRetrain,
+                                                              bool deferPostModePolicy) {
     rdna4edidmodes::DetailedTiming timing {};
     if (!rdna4fbprimary::modeForId(fModes, modeId, &timing)) {
         return kIOReturnBadArgument;
@@ -326,20 +479,16 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         return kIOReturnBadArgument;
     }
 
-    if (depth == 1) {
-        const uint8_t effBpc = rdna4fbprimary::effective30BitLinkBpc(fIsDp, fLinkBpc, fLinkBpcCap);
-        if (!rdna4fbprimary::fb30_allowed(fAllow30Bit, fSinkMaxBpc, effBpc)) {
-            return kIOReturnUnsupported;
-        }
+    if (depth == 1 && !allow30BitLocked()) {
+        return kIOReturnUnsupported;
     }
 
-    IOService *svc = garnet_driver_service_retained();
-    if (!svc) return kIOReturnNotReady;
-    GarnetDriver *drv = static_cast<GarnetDriver *>(svc);
+    GarnetDriver *drv = retainOwnerDriver();
+    if (!drv) return kIOReturnNotReady;
 
     (void)drv->ensureAwakeForDisplay();
     if (rdna4dcn::bind(drv) != 0u) {
-        svc->release();
+        drv->release();
         return kIOReturnNotReady;
     }
 
@@ -348,32 +497,185 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         (void)detectLiveOutputLocked(drv, &live);
     }
     if (!fActiveOutput.found) {
-        svc->release();
+        drv->release();
         return kIOReturnNotReady;
     }
+    const uint8_t lockedAux = static_cast<uint8_t>(fAuxInst);
+    rdna4dcn::ScopedAuxExclusive auxTxn(lockedAux);
+    if (!auxTxn.held()) {
+        drv->release();
+        return kIOReturnBusy;
+    }
+    const bool vrrAuxHeld = fActiveOutput.isDp && fActiveOutput.auxValid &&
+                            (static_cast<uint8_t>(fActiveOutput.aux) == lockedAux);
 
-    // Restore native scanout console cleanly before altering OTG timing / link state.
+    const bool allow30 = allow30BitLocked();
+    const uint8_t effectiveLinkBpcCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
+
+    rdna4fbprimary::PixelSpec targetPx {};
+    const bool haveTargetPx = rdna4fbprimary::pixelSpecForMode(
+        fModes, modeId, depth, /*isSystemAperture=*/true, &targetPx, allow30);
+    const uint64_t targetPlaneBytes = haveTargetPx
+        ? static_cast<uint64_t>(targetPx.bytesPerRow) * static_cast<uint64_t>(targetPx.activeHeight)
+        : 0ull;
+    if (!haveTargetPx || targetPx.activeWidth == 0u || targetPx.activeHeight == 0u ||
+        (targetPx.bytesPerRow & 3u) != 0u ||
+        static_cast<uint64_t>(targetPx.bytesPerRow) < static_cast<uint64_t>(targetPx.activeWidth) * 4ull ||
+        targetPlaneBytes == 0ull || targetPlaneBytes > fConsoleLen ||
+        static_cast<uint64_t>(targetPx.bytesPerPlane) != targetPlaneBytes) {
+        drv->release();
+        return kIOReturnUnsupported;
+    }
+    const uint32_t targetPitchPixels = targetPx.bytesPerRow / 4u;
+    const bool allowOdm = rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
+    rdna4modeset::ModePlan prePlan {};
+
+    if (fActiveOutput.isDp) {
+        if (fMaxDispClkKhz == 0u || fMaxDppClkKhz == 0u) {
+            queryClockCapsLocked(drv);
+        }
+        if (fMaxDispClkKhz == 0u || fMaxDppClkKhz == 0u) {
+            RDNA4LOG("primary-fb: DP modeset refused: SMU DAL clock caps unavailable");
+            drv->release();
+            return kIOReturnNotReady;
+        }
+        const uint8_t sinkMaxBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
+        prePlan = rdna4modeset::planMode(
+            timing, fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz,
+            /*allowRetrain=*/true, /*allowDsc=*/true, sinkMaxBpc, effectiveLinkBpcCap, allowOdm);
+        if (prePlan.tier == rdna4modeset::LinkTier::Unsupported) {
+            RDNA4LOG("primary-fb: DP modeset refused before teardown: unsupported %ux%u@%u.%03uHz pclk=%lluHz",
+                     timing.width, timing.height,
+                     timing.refreshMilliHz() / 1000u, timing.refreshMilliHz() % 1000u,
+                     static_cast<unsigned long long>(timing.pixelClockHz));
+            drv->release();
+            return kIOReturnUnsupported;
+        }
+    }
+
+    const bool geomChanged = (targetPx.activeWidth != fConsoleW ||
+                              targetPx.activeHeight != fConsoleH ||
+                              targetPx.bytesPerRow != fConsoleRow);
+    const bool needResizePath = geomChanged || prePlan.useOdmCombine || fOdmCombined;
+
+    // Pre-solve DML2.1 resize/ODM geometry BEFORE scanEscapeModeChange so WindowServer
+    // cannot race a scanAcquire() into the gap between scanEscapeModeChange and applyMode.
+    struct ModesetDmlScratch {
+        rdna4atom::Board        board;
+        rdna4dal::ClockSnapshot clocks;
+        rdna4dml::Input         input;
+        rdna4dml::Result        result;
+    };
+    ModesetDmlScratch *dml = nullptr;
+    bool dmlSolved = false;
+    rdna4modeset::ModeGeometry geom {};
+    if (fActiveOutput.isDp && needResizePath) {
+        dml = static_cast<ModesetDmlScratch *>(IOMalloc(sizeof(ModesetDmlScratch)));
+        if (dml) {
+            bzero(dml, sizeof(*dml));
+            const amdgpu::AsicInfo *asic = amdgpu::asic_current();
+            if (asic && asic->id != amdgpu::AsicId::Unknown &&
+                drv->validatedAtomBoard(&dml->board) &&
+                rdna4dcn::dcn_dal_refresh_clock_snapshot(drv, &dml->clocks) &&
+                rdna4dml::prepareSoc(asic->id, dml->board, dml->clocks,
+                                     rdna4dml::PowerSource::AC, dml->input.soc)) {
+                dml->input.count = 1u;
+                dml->input.enableFams2 = false;
+                dml->input.enableSubVp = false;
+                auto &st = dml->input.streams[0];
+                st.hActive = timing.width;
+                st.hTotal  = timing.hTotal();
+                st.hFront  = timing.hSyncOffset;
+                st.hSync   = timing.hSyncWidth;
+                st.vActive = timing.height;
+                st.vTotal  = timing.vTotal();
+                st.vFront  = timing.vSyncOffset;
+                st.vSync   = timing.vSyncWidth;
+                st.pixelKHz = static_cast<uint32_t>((timing.pixelClockHz + 500ull) / 1000ull);
+                st.pitchPixels = rdna4fbprimary::dmlAlignedPitchPixels(targetPitchPixels, timing.width);
+                st.link = dp_rate_to_dml_link(prePlan.targetLinkRate);
+                st.bpc = prePlan.bpc ? prePlan.bpc : 8u;
+                st.lanes = rdna4fbprimary::dmlStreamLanes(true, prePlan.targetLanes);
+                st.dscSlices = prePlan.useDsc ? static_cast<uint8_t>(prePlan.dscSlicesH) : 0u;
+                st.dscBppX16 = prePlan.useDsc ? static_cast<uint16_t>(prePlan.dscBppX16) : 0u;
+                st.cursorWidth = 64u;
+                dmlSolved = rdna4dml::solve(dml->input, dml->result) &&
+                            dml->result.streams[0].mainHubpRegs[0].valid;
+            }
+        }
+        geom.pitchPixels = targetPitchPixels;
+        geom.enableResize = true;
+        geom.allowOdmCombine = allowOdm;
+        geom.dchubRefClkKhz = (dmlSolved && dml->input.soc.references.dchubRefKHz > 0u)
+                                  ? dml->input.soc.references.dchubRefKHz
+                                  : 50000u;
+        geom.applyOdmHook = odm_apply_modeset_hook;
+        geom.applyOdmCookie = drv;
+        if (dmlSolved) {
+            auto &sr = dml->result.streams[0];
+            if (!dml->result.uclkPstateSupported) {
+                sr.globalSync.pstateKeepoutStartLines = 0u;
+            }
+            geom.compbufSegs = dml->result.compbufSegments;
+            geom.detSegsPrimary = sr.detSegments[0];
+            geom.detSegsPartner = (sr.odmCount >= 2u) ? sr.detSegments[1] : 0u;
+            geom.hubpRegsPrimary = &sr.mainHubpRegs[0];
+            geom.hubpRegsPartner = (sr.odmCount >= 2u && sr.mainHubpRegs[1].valid) ? &sr.mainHubpRegs[1] : nullptr;
+            geom.ttuPrimary = &sr.lumaTtu[0];
+            geom.ttuPartner = (sr.odmCount >= 2u) ? &sr.lumaTtu[1] : nullptr;
+            geom.globalSync = &sr.globalSync;
+        }
+    }
+
+    // Disarm FAMS2, cancel any deferred HDR exit timer, and confirm UCLK pinned before touching OTG timing or link state.
+    fHdrExitDefer.cancel();
+    ++fUclkWatchGeneration;
+    if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
+        const bool pinned = (fUclkFloor != UclkFloor::MayBeLowered) || pinUclkForModesetLocked(drv);
+        disarmFams2Locked(drv, rdna4fams2rt::DisarmReason::Modeset, /*pinUclk=*/!pinned);
+    } else if (!pinUclkForModesetLocked(drv)) {
+        if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
+        RDNA4LOG("primary-fb: modeset refused: UCLK floor not confirmed");
+        drv->release();
+        return kIOReturnError;
+    }
+
+    // Hold display transition guard + one exclusive display lease from scanEscapeModeChange
+    // through console clear and modeset programming so neither rdna4scan nor
+    // IOAccelDisplayPipe can race stale-format writes across format/geometry changes.
+    rdna4dcn::ScopedDisplayTransition transGuard;
+    rdna4_display_txn modeTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+    if (!modeTxn.ok) {
+        if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
+        drv->release();
+        return kIOReturnBusy;
+    }
+
     rdna4dcn::scanEscapeModeChange("modeset");
-    teardownAudioAndVrrLocked(drv, "modeset");
-    (void)pinUclkForModesetLocked(drv);
+    teardownAudioAndVrrLocked(drv, "modeset", vrrAuxHeld);
+
+    const bool needConsoleClear = (depth != fCurrentDepth) ||
+                                  (targetPx.activeWidth != fConsoleW ||
+                                   targetPx.activeHeight != fConsoleH ||
+                                   targetPx.bytesPerRow != fConsoleRow);
+    const uint64_t curPlaneBytes = static_cast<uint64_t>(fConsoleRow) * static_cast<uint64_t>(fConsoleH);
+    const uint64_t clearBytes64 = (targetPlaneBytes > curPlaneBytes) ? targetPlaneBytes : curPlaneBytes;
+    const uint32_t clearBytes = (clearBytes64 > 0xFFFFFFFFull)
+                                    ? 0xFFFFFFFFu
+                                    : static_cast<uint32_t>(clearBytes64);
 
     const uint32_t otg = activeOtg();
     const uint32_t refreshMilliHz = timing.refreshMilliHz();
     IOReturn rc = kIOReturnUnsupported;
-    uint8_t dscSlicesUsed = 0u;
 
     if (fActiveOutput.isDp) {
-        // Bracket DP AUX so in-flight DDC/CI yields cleanly during link training & modeset.
-        rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), true);
-
-        rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
-        if (!txn.ok) {
-            rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), false);
-            svc->release();
-            return kIOReturnBusy;
+        if (needConsoleClear) {
+            clearConsoleVram(clearBytes);
         }
+        // Bracket DP AUX so in-flight DDC/CI yields cleanly during link training & modeset.
+        rdna4dcn::ddc_aux_set_modeset_active(lockedAux, true);
 
-        PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-modeset" };
+        PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-modeset", fMaxDispClkKhz, fMaxDppClkKhz };
         const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
 
         rdna4aux::DpcdCaps dpcd = fDpcdCaps;
@@ -386,59 +688,82 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             }
         }
 
-        uint32_t maxDispKhz = 0u, maxDppKhz = 0u;
-        query_max_display_clocks(drv, &maxDispKhz, &maxDppKhz);
-
+        const int32_t planeDepth = (depth != fCurrentDepth || depth != 0) ? static_cast<int32_t>(depth) : -1;
         const rdna4modeset::ApplyResult ar = rdna4modeset::applyMode(
-            hw, fActiveOutput, dpcd, timing, maxDispKhz, maxDppKhz,
+            hw, fActiveOutput, dpcd, timing, fMaxDispClkKhz, fMaxDppClkKhz,
             /*allowRetrain=*/true, /*allowDsc=*/true, forceRetrain,
-            fSinkMaxBpc, fLinkBpcCap, static_cast<int32_t>(depth));
+            fSinkMaxBpc, effectiveLinkBpcCap, planeDepth, needResizePath ? &geom : nullptr);
 
-        rdna4dcn::ddc_aux_set_modeset_active(static_cast<uint8_t>(fAuxInst), false);
+        if (ar.status == rdna4modeset::kOk && fActiveOutput.auxValid) {
+            rdna4aux::DpcdCaps postCaps {};
+            if (rdna4aux::readDpcdCaps(hw.auxIo, fActiveOutput.aux, fActiveOutput.hpd, &postCaps) == rdna4aux::kOk &&
+                postCaps.valid) {
+                fDpcdCaps = postCaps;
+            }
+        }
+
+        rdna4dcn::ddc_aux_set_modeset_active(lockedAux, false);
+        if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
 
         if (ar.status == rdna4modeset::kOk) {
-            fLinkBpc         = ar.bpcUsed ? ar.bpcUsed : fLinkBpc;
-            fTrainedLinkRate = ar.trainedLinkRate ? ar.trainedLinkRate : fTrainedLinkRate;
-            fTrainedLanes    = ar.trainedLanes ? ar.trainedLanes : fTrainedLanes;
-            fDscBppX16       = ar.dscBppX16;
-            if (ar.dscBppX16 != 0u) {
-                dscSlicesUsed = static_cast<uint8_t>(rdna4modeset::chooseDscSlicesH(timing.width, dpcd, timing.pixelClockHz));
-            }
+            fLinkBpc         = ar.bpcUsed ? ar.bpcUsed : 8u;
+            fTrainedLinkRate = ar.trainedLinkRate ? ar.trainedLinkRate : fDpcdCaps.curLinkBwSet;
+            fTrainedLanes    = ar.trainedLanes ? ar.trainedLanes : fDpcdCaps.curLaneCountSet;
+            fDscOn           = ((fDpcdCaps.curDscEnable & 1u) != 0u) ||
+                               (ar.tierUsed == rdna4modeset::LinkTier::Hbr3_Dsc12) ||
+                               (ar.dscBppX16 != 0u);
+            fDscBppX16       = fDscOn ? ar.dscBppX16 : 0u;
+            fOdmCombined     = ar.odmCombined;
             rc = kIOReturnSuccess;
-            RDNA4LOG("primary-fb: DP modeset OK otg=%u %ux%u@%u.%03uHz measured=%umHz bpc=%u rate=%#x lanes=%u dscBppX16=%u",
+            RDNA4LOG("primary-fb: DP modeset OK otg=%u %ux%u@%u.%03uHz measured=%umHz bpc=%u rate=%#x lanes=%u dsc=%u odm=%u dml=%u",
                      otg, timing.width, timing.height,
                      refreshMilliHz / 1000u, refreshMilliHz % 1000u, ar.measuredMilliHz,
                      static_cast<unsigned>(fLinkBpc), static_cast<unsigned>(fTrainedLinkRate),
-                     static_cast<unsigned>(fTrainedLanes), static_cast<unsigned>(fDscBppX16));
+                     static_cast<unsigned>(fTrainedLanes), fDscOn ? 1u : 0u,
+                     ar.odmCombined ? 1u : 0u, dmlSolved ? 1u : 0u);
         } else {
-            RDNA4LOG("primary-fb: DP modeset FAILED otg=%u %ux%u status=%u rolledBack=%u",
-                     otg, timing.width, timing.height, ar.status, ar.rolledBack ? 1u : 0u);
+            RDNA4LOG("primary-fb: DP modeset FAILED otg=%u %ux%u status=%u rolledBack=%u stage=%s crb=%u dml=%u det=%u/%u compbuf=%u",
+                     otg, timing.width, timing.height, ar.status, ar.rolledBack ? 1u : 0u,
+                     ar.failedStage ? ar.failedStage : "none", static_cast<unsigned>(ar.crbStatus),
+                     dmlSolved ? 1u : 0u, geom.detSegsPrimary, geom.detSegsPartner, geom.compbufSegs);
             rc = (ar.status == rdna4modeset::kUnsupported) ? kIOReturnUnsupported : kIOReturnIOError;
         }
     } else {
+        if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
         // HDMI 2.0 TMDS / opt-in HDMI 2.1 FRL modeset path via dcn_hdmi_modeset.cpp.
         if (!fHdmiCaps.valid) {
             (void)rdna4hdmiauto::parse_hdmi_cta_caps(fEdid, fEdidLen, &fHdmiCaps);
         }
-        const uint8_t wantBpc = (depth == 1 && fSinkMaxBpc >= 10u && fLinkBpcCap >= 10u) ? 10u : 8u;
+        const uint8_t wantBpc =
+            ((depth == 1 || fHdrRequested) && fSinkMaxBpc >= 10u && effectiveLinkBpcCap >= 10u) ? 10u : 8u;
         const bool wantHdr = rdna4fbprimary::hdr10_preconditions_met(
             fHdr10Gate, fCtaCaps, wantBpc, static_cast<int32_t>(depth), fHdrRequested);
 
         const rdna4hdmi::HdmiModePlan plan = rdna4dcn::planHdmiRuntimeMode(
-            timing, fHdmiCaps, fScdcProbe, wantBpc, wantHdr, /*dscBppX16=*/0u);
+            timing, fHdmiCaps, fScdcProbe, wantBpc, wantHdr, /*dscBppX16=*/0u,
+            /*allowSdrBpcFallback=*/true);
         if (plan.status != rdna4hdmi::HdmiPlanStatus::Ok) {
-            RDNA4LOG("primary-fb: HDMI plan rejected %ux%u@%u.%03uHz bpc=%u (planStatus=%u)",
+            RDNA4LOG("primary-fb: HDMI plan rejected %ux%u@%u.%03uHz bpc=%u hdr=%u (planStatus=%u)",
                      timing.width, timing.height, refreshMilliHz / 1000u, refreshMilliHz % 1000u,
-                     static_cast<unsigned>(wantBpc), static_cast<uint32_t>(plan.status));
-            svc->release();
+                     static_cast<unsigned>(wantBpc), wantHdr ? 1u : 0u,
+                     static_cast<uint32_t>(plan.status));
+            drv->release();
             return kIOReturnUnsupported;
+        }
+        if (plan.bpc < wantBpc) {
+            RDNA4LOG("primary-fb: HDMI SDR %ux%u@%u.%03uHz fell back %u->%u bpc TMDS",
+                     timing.width, timing.height, refreshMilliHz / 1000u, refreshMilliHz % 1000u,
+                     static_cast<unsigned>(wantBpc), static_cast<unsigned>(plan.bpc));
+        }
+        if (needConsoleClear) {
+            clearConsoleVram(clearBytes);
         }
 
         rdna4hdmi::HdmiRoute route {};
         route.otg     = fActiveOutput.otg;
         route.dig     = fActiveOutput.dig;
         route.link    = (fActiveOutput.link < 4u) ? fActiveOutput.link : fActiveOutput.dig;
-        route.hpd     = fHpdPin;
+        route.hpd     = __atomic_load_n(&fHpdPin, __ATOMIC_ACQUIRE);
         route.ddcLine = fDdcLine;
         route.pllIdx  = static_cast<uint8_t>(route.link & 3u);
 
@@ -454,6 +779,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
 
         if (hr.status == rdna4hdmi::HdmiSwitchStatus::Ok) {
             fLinkBpc = plan.bpc;
+            fDscOn   = false;
+            fDscBppX16 = 0u;
+            fOdmCombined = false;
             fHdmiPrior.transport      = plan.transport;
             fHdmiPrior.pixelClockKhz  = plan.pixelClockKhz;
             fHdmiPrior.bpc            = plan.bpc;
@@ -461,10 +789,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             fHdmiPrior.frlRate        = hr.trainedFrlRate;
             fHdmiPrior.scdcPresent    = fHdmiCaps.scdcPresent && fScdcProbe.readable;
 
-            // Update HUBP/CNVC plane pixel format if depth changed.
             rdna4_display_txn pTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
             if (pTxn.ok) {
-                PrimaryHwCookie pCookie { drv, &fActiveOutput, "primaryfb-hdmi-depth" };
+                PrimaryHwCookie pCookie { drv, &fActiveOutput, "primaryfb-hdmi-depth", fMaxDispClkKhz, fMaxDppClkKhz };
                 const rdna4modeset::Hw pHw = make_modeset_hw(&pCookie);
                 (void)rdna4modeset::programPlaneFormat(pHw, otg, static_cast<int32_t>(depth));
             }
@@ -475,29 +802,43 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     }
 
     if (rc == kIOReturnSuccess) {
+        if (targetPx.activeWidth != fConsoleW || targetPx.activeHeight != fConsoleH ||
+            targetPx.bytesPerRow != fConsoleRow) {
+            fConsoleW              = targetPx.activeWidth;
+            fConsoleH              = targetPx.activeHeight;
+            fConsoleRow            = targetPx.bytesPerRow;
+            fModes.consoleWidth    = fConsoleW;
+            fModes.consoleHeight   = fConsoleH;
+            fModes.consoleRowBytes = fConsoleRow;
+            const bool drvSynced = drv->updateConsoleGeometry(fConsoleW, fConsoleH, fConsoleRow);
+            RDNA4LOG("primary-fb: console geometry updated %ux%u row=%u (aperture=%llu drvSync=%u)",
+                     fConsoleW, fConsoleH, fConsoleRow,
+                     static_cast<unsigned long long>(fConsoleLen), drvSynced ? 1u : 0u);
+        }
         if (refreshMilliHz > 0u) {
-            fVblPeriodUs = static_cast<uint32_t>(1000000000ull / static_cast<uint64_t>(refreshMilliHz));
-            if (fVblPeriodUs < 2000u) fVblPeriodUs = 2000u;
-            if (fVblPeriodUs > 50000u) fVblPeriodUs = 50000u;
+            uint32_t period = static_cast<uint32_t>(1000000000ull / static_cast<uint64_t>(refreshMilliHz));
+            if (period < 2000u) period = 2000u;
+            if (period > 50000u) period = 50000u;
+            __atomic_store_n(&fVblPeriodUs, period, __ATOMIC_RELEASE);
         }
-
-        // Run DML2.1 SoC solve when AtomBIOS board info is present and apply solved DET budget to active pipe.
-        const uint32_t modePitchPx =
-            (timing.width == fConsoleW && fConsoleRow / 4u >= timing.width)
-                ? (fConsoleRow / 4u)
-                : ((timing.width + 63u) & ~63u);
-        const uint32_t dmlDet = solve_dml21_det_segments(
-            drv, fActiveOutput, timing, modePitchPx, fLinkBpc,
-            fTrainedLinkRate, fTrainedLanes, dscSlicesUsed, fDscBppX16);
-        if (dmlDet > 0u) {
-            configureDetForActivePipe(drv, dmlDet);
-        }
-
-        syncAudioAndVrrLocked(drv, timing);
-        updateUclkPolicyLocked(drv);
+        const uint32_t pclkKhz = static_cast<uint32_t>((timing.pixelClockHz + 500ull) / 1000ull);
+        __atomic_store_n(&fActivePixClkKhz, pclkKhz, __ATOMIC_RELEASE);
+        publishActiveModeDimsLocked(modeId);
     }
 
-    svc->release();
+    // Release the display lease and transition guard strictly before SMU/DML/audio/VRR policy work.
+    modeTxn.release();
+    transGuard.release();
+
+    if (rc == kIOReturnSuccess) {
+        syncAudioAndVrrLocked(drv, timing, vrrAuxHeld);
+        if (!deferPostModePolicy) {
+            configureDmlFams2AndDetLocked(drv, &timing, fDscOn);
+            updateUclkPolicyLocked(drv, &timing, fDscOn);
+        }
+    }
+
+    drv->release();
     return rc;
 }
 
@@ -505,68 +846,52 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, 
     if (outHdrChanged) *outHdrChanged = false;
     if (outHdrActive) *outHdrActive = fHdrActive;
 
+    const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30BitLocked(), fLinkBpcCap);
+    const uint8_t effHdrLinkBpc = (fLinkBpc < colorCap) ? fLinkBpc : colorCap;
     const bool want = rdna4fbprimary::hdr10_preconditions_met(
-        fHdr10Gate, fCtaCaps, fLinkBpc, fCurrentDepth, fHdrRequested);
+        fHdr10Gate, fCtaCaps, effHdrLinkBpc, fCurrentDepth, fHdrRequested);
     if (want == fHdrActive && !want) return;
 
-    IOService *svc = garnet_driver_service_retained();
-    if (!svc) return;
-    GarnetDriver *drv = static_cast<GarnetDriver *>(svc);
+    GarnetDriver *drv = retainOwnerDriver();
+    if (!drv) return;
 
     bool hwOk = false;
     if (rdna4dcn::bind(drv) == 0u && fActiveOutput.found) {
         rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
         if (txn.ok) {
-            PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hdr10" };
+            PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hdr10", fMaxDispClkKhz, fMaxDppClkKhz };
             const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
             if (fActiveOutput.isDp) {
                 if (want) {
+                    fHdrExitDefer.cancel();
                     bool usedVsc = false;
                     hwOk = rdna4modeset::enterHdr10Signaling(
                         hw, fActiveOutput, fDpcdCaps, fLinkBpc, fHdrMeta, &usedVsc);
                     RDNA4LOG("primary-fb: DP HDR10 enter -> %s (otg=%u bpc=%u vsc=%u)",
                              hwOk ? "OK" : "FAILED", activeOtg(),
                              static_cast<unsigned>(fLinkBpc), usedVsc ? 1u : 0u);
+                } else if (fHdrExitTimer && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
+                    hwOk = rdna4modeset::beginHdr10Exit(hw, fActiveOutput);
+                    if (hwOk) {
+                        (void)fHdrExitDefer.arm(fActiveOutput.dig);
+                    }
+                    RDNA4LOG("primary-fb: DP HDR10 exit (deferred GSP3 off %u ms) -> %s (otg=%u)",
+                             fHdrExitDefer.holdMs, hwOk ? "OK" : "FAILED", activeOtg());
                 } else {
-                    hwOk = rdna4modeset::exitHdr10Signaling(hw, fActiveOutput);
-                    RDNA4LOG("primary-fb: DP HDR10 exit -> %s (otg=%u)",
+                    fHdrExitDefer.cancel();
+                    hwOk = rdna4modeset::exitHdr10Signaling(hw, fActiveOutput, 0u);
+                    RDNA4LOG("primary-fb: DP HDR10 exit (immediate) -> %s (otg=%u)",
                              hwOk ? "OK" : "FAILED", activeOtg());
                 }
             } else {
-                // HDMI CTA-861-G Dynamic Range & Mastering InfoFrame (VPG slot 3) + AVI colorimetry (slot 0).
                 const uint32_t dig = fActiveOutput.dig;
-                const uint32_t db = dig * rdna4modeset::kSeg2DigStride;
-                rdna4modeset::HdrMeta meta = want ? fHdrMeta : rdna4modeset::HdrMeta{};
-                if (!want) {
-                    meta.eotf = rdna4modeset::kHdrEotfSdr;
-                    meta.metadataType = 0u;
-                }
-                uint8_t drmPkt[36] {};
-                rdna4hdmi::pack_hdmi_hdr_infoframe(meta, drmPkt);
-                uint8_t aviPkt[36] {};
-                rdna4hdmi::AviInfoParams avi {};
-                avi.encoding    = rdna4hdmi::HdmiPixelEncoding::Rgb444;
-                avi.colorimetry = want ? rdna4hdmi::HdmiColorimetry::Bt2020Rgb
-                                       : rdna4hdmi::HdmiColorimetry::DefaultSrgb;
-                avi.quantRange  = rdna4hdmi::HdmiQuantRange::Full;
-                rdna4hdmi::pack_hdmi_avi_infoframe(avi, aviPkt);
-
-                const bool aviOk = rdna4modeset::uploadVpgGenericPacket(hw, dig, rdna4hdmi::kVpgSlotAvi, aviPkt);
-                const bool drmOk = rdna4modeset::uploadVpgGenericPacket(hw, dig, rdna4hdmi::kVpgSlotHdrSmd, drmPkt);
-                const uint32_t gen0 = hw.rdSeg(hw.cookie, 2u, rdna4hdmi::kSeg2Dig0HdmiGenPktCtrl0 + db);
-                if (aviOk && drmOk && gen0 != 0xFFFFFFFFu) {
-                    const uint32_t hdrBits = rdna4hdmi::kHdmiGen3SendBit | rdna4hdmi::kHdmiGen3ContBit;
-                    const uint32_t aviBits = rdna4hdmi::kHdmiGen0SendBit | rdna4hdmi::kHdmiGen0ContBit;
-                    const uint32_t nextGen0 = want ? (gen0 | aviBits | hdrBits)
-                                                   : ((gen0 | aviBits) & ~hdrBits);
-                    hwOk = hw.wrSeg(hw.cookie, 2u, rdna4hdmi::kSeg2Dig0HdmiGenPktCtrl0 + db, nextGen0);
-                }
+                hwOk = rdna4hdmi::sync_hdmi_hdr10_signaling(hw, activeOtg(), dig, want, fHdrMeta);
                 RDNA4LOG("primary-fb: HDMI HDR10 %s -> %s (otg=%u dig=%u)",
                          want ? "enter" : "exit", hwOk ? "OK" : "FAILED", activeOtg(), dig);
             }
         }
     }
-    svc->release();
+    drv->release();
 
     if (hwOk && want != fHdrActive) {
         fHdrActive = want;
@@ -575,18 +900,97 @@ void AMDGarnetPrimaryFramebuffer::syncHdr10SignalingLocked(bool *outHdrChanged, 
     if (outHdrActive) *outHdrActive = fHdrActive;
 
     // Enforce HDR10 PQ lock guard on MPCC_OGAM / CM_POST_CSC so SDR gamma never corrupts HDR10 PQ.
-    if (IOService *gSvc = garnet_driver_service_retained()) {
-        GarnetDriver *gDrv = static_cast<GarnetDriver *>(gSvc);
+    if (GarnetDriver *gDrv = retainOwnerDriver()) {
         if (rdna4dcn::bind(gDrv) == 0u) {
             rdna4_display_txn gTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
             if (gTxn.ok) {
                 (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(activeOtg(), fHdrActive);
             }
         }
-        gSvc->release();
+        gDrv->release();
     } else {
         (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(activeOtg(), fHdrActive);
     }
 }
 
-#endif /* !GARNET_BOOTKC_LATEBIND */
+void AMDGarnetPrimaryFramebuffer::syncHdrExitTimer() {
+    if (!fFbLock) return;
+    IOTimerEventSource *timer = nullptr;
+    bool want = false;
+    uint32_t holdMs = rdna4modeset::kHdrExitGsp3HoldMs;
+    IOLockLock(fFbLock);
+    want = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
+           !fDpmsBlanked && !fHdrActive && fHdrExitDefer.pending;
+    holdMs = fHdrExitDefer.holdMs;
+    if (fHdrExitTimer) {
+        timer = fHdrExitTimer;
+        timer->retain();
+    }
+    IOLockUnlock(fFbLock);
+    if (timer) {
+        if (want) (void)timer->setTimeoutMS(holdMs);
+        else timer->cancelTimeout();
+        timer->release();
+    }
+}
+
+void AMDGarnetPrimaryFramebuffer::teardownHdrExitTimer() {
+    IOTimerEventSource *hdrTimer = nullptr;
+    IOWorkLoop *wl = nullptr;
+    if (fFbLock) {
+        IOLockLock(fFbLock);
+        fHdrExitDefer.cancel();
+        hdrTimer = fHdrExitTimer;
+        fHdrExitTimer = nullptr;
+        wl = fWorkLoop;
+        if (wl) wl->retain();
+        IOLockUnlock(fFbLock);
+    } else {
+        fHdrExitDefer.cancel();
+        hdrTimer = fHdrExitTimer;
+        fHdrExitTimer = nullptr;
+        wl = fWorkLoop;
+        if (wl) wl->retain();
+    }
+    if (hdrTimer) {
+        hdrTimer->cancelTimeout();
+        hdrTimer->disable();
+        if (wl) wl->removeEventSource(hdrTimer);
+        hdrTimer->release();
+    }
+    if (wl) wl->release();
+}
+
+void AMDGarnetPrimaryFramebuffer::hdrExitTimerTrampoline(OSObject *target, IOTimerEventSource *) {
+    auto *fb = castPrimaryFb(target);
+    if (fb) fb->onHdrExitTimer();
+}
+
+void AMDGarnetPrimaryFramebuffer::onHdrExitTimer() {
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fFbLock) return;
+    IOLockLock(fFbLock);
+    const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+    const uint32_t gen = fHdrExitDefer.generation;
+    const uint32_t dig = fHdrExitDefer.dig;
+    if (fHdrExitDefer.shouldDisable(gen, fActiveOutput.dig, fHdrActive, fDpmsBlanked, stopping)) {
+        if (garnet_primary_fb_transitions_blocked()) {
+            fHdrExitDefer.cancel();
+        } else if (GarnetDriver *drv = retainOwnerDriver()) {
+            bool ok = false;
+            if (rdna4dcn::bind(drv) == 0u && fActiveOutput.found && fActiveOutput.isDp) {
+                rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+                if (txn.ok) {
+                    PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-hdr10-gsp3-off",
+                                             fMaxDispClkKhz, fMaxDppClkKhz };
+                    const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+                    ok = rdna4modeset::finishHdr10ExitGsp3Disable(hw, dig);
+                }
+            }
+            (void)fHdrExitDefer.complete(gen);
+            RDNA4LOG("primary-fb: DP HDR10 deferred GSP3 disable -> %s (dig=%u)",
+                     ok ? "OK" : "FAILED", dig);
+            drv->release();
+        }
+    }
+    IOLockUnlock(fFbLock);
+}

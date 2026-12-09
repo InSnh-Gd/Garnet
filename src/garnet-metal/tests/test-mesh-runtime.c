@@ -298,7 +298,7 @@ static void test_reflection_json_parser(void) {
     CHECK(r.obj.has_max_mesh_grid && r.obj.max_total_threadgroups_per_mesh_grid == 2048u);
     CHECK(!r.has_vft && !r.has_raytracing && !r.has_sampler_coord_flags && !r.has_argument_tables);
 
-    // 2. Valid 0076/0078 Mesh JSON (Triangle + PerPrimitiveEXT + CullPrimitive + Layer + Viewport).
+    // 2. Valid Mesh reflection JSON (Triangle + PerPrimitiveEXT + CullPrimitive + Layer + Viewport).
     const char *mesh_json =
         "{"
         "\"stage\":\"Mesh\","
@@ -1046,7 +1046,7 @@ static void test_source_pins(void) {
     for (size_t i = 0; i < sizeof(impl_pins) / sizeof(impl_pins[0]); i++) {
         CHECK(strstr(impl, impl_pins[i]) != NULL);
     }
-    // Regression pins: no 656 KiB stack RDNA4sRefl, no unprefixed Stage 3 typedef collisions in mesh section.
+    // Regression pins: no 656 KiB stack RDNA4sRefl, no unprefixed mesh/RT typedef collisions in mesh section.
     const char *mesh_sec = strstr(impl, "RDNA4_MESH_IMPL_INC");
     CHECK(mesh_sec != NULL);
     CHECK(strstr(mesh_sec, "RDNA4sRefl userR;") == NULL);

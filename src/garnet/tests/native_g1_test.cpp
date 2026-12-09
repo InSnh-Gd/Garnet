@@ -73,6 +73,13 @@ struct FakeHangEnv {
 
 void test_decisions_and_helpers(Suite &s) {
     s.check(latch_value(false, 1u) == kLatchOff && latch_value(true, 1u) == kLatchOn, "G1 latch requires explicit =1");
+    s.check(kActHangDiag == 104u && kActHangTest != 100u && !is_g1_action(100u),
+            "hang actions do not collide with app verb 100");
+    s.check(is_g1_action(kActHangDiag) && is_g1_action(kActHangTest) &&
+            is_g1_action(kActHangRecover) && is_g1_action(kActHangStat),
+            "all hang recovery action IDs admitted");
+    s.check(args_ok(kActHangDiag, 0u) && args_ok(kActHangDiag, 2u) && !args_ok(kActHangDiag, 3u),
+            "hang diag arg range 0..2");
     s.check(args_ok(kActHangTest, 1u) && !args_ok(kActHangTest, 2u), "hangtest arg must be 1");
     s.check(args_ok(kActHangRecover, 4u) && !args_ok(kActHangRecover, 5u), "recover method 0..4");
 

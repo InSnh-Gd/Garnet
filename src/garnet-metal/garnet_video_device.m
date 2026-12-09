@@ -2,7 +2,7 @@
  * Copyright 2026 Garnet Contributors
  * SPDX-License-Identifier: MIT
  *
- * garnet_video_device.m - Clean-room Vulkan Video device-sharing bridge between
+ * garnet_video_device.m - Vulkan Video device-sharing bridge between
  * GarnetMetal.bundle and Contents/MacOS/libgarnetvt.dylib.
  *
  * Exports garnet_metal_video_device_v2() and registers libgarnetvt VideoToolbox

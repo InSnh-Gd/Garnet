@@ -120,6 +120,36 @@ struct Storm {
     bool tripped;
 };
 
+struct StatusReport {
+    uint32_t acquired;
+    uint32_t flags;
+};
+
+// Compute userspace-visible scanStatus acquired/flags state.
+// A clean mode-change restore reports MODE_CHANGE (without RESTORING) both while
+// in flight and once verified, so clients rebind instead of failing closed;
+// storms, fault-queued restores, and non-mode-change restores stay fail-closed.
+constexpr StatusReport status_report_state(bool acquired,
+                                           bool restoring,
+                                           bool modeChangeRestoring,
+                                           bool modeChangeRelease,
+                                           bool stormTripped,
+                                           bool wantRestore,
+                                           uint32_t flagRestoring,
+                                           uint32_t flagStorm,
+                                           uint32_t flagWantRestore,
+                                           uint32_t flagModeChange) {
+    if (restoring && modeChangeRestoring && !stormTripped && !wantRestore) {
+        return StatusReport{ 0u, flagModeChange };
+    }
+    uint32_t flags = 0u;
+    if (restoring) flags |= flagRestoring;
+    if (stormTripped) flags |= flagStorm;
+    if (wantRestore) flags |= flagWantRestore;
+    if (!acquired && modeChangeRelease) flags |= flagModeChange;
+    return StatusReport{ acquired ? 1u : 0u, flags };
+}
+
 constexpr bool lock_order_ok(uint32_t heldRank, uint32_t nextRank) {
     return nextRank > heldRank;
 }
@@ -203,6 +233,17 @@ constexpr bool geom_matches_acquired(uint32_t widthPx,
     }
     return (widthPx == expectW) && (heightPx == expectH) &&
            (pitchPixels == expectPitch) && (pixFmt == expectFmt);
+}
+
+// True when an active secondary display has identical width and height to Display 0,
+// preventing userspace from distinguishing Display 0 vs Display 1 IOSurfaces by geometry.
+constexpr bool dual_same_geom(uint32_t priW,
+                              uint32_t priH,
+                              bool secActive,
+                              uint32_t secW,
+                              uint32_t secH) {
+    return secActive && priW != 0u && priH != 0u &&
+           secW == priW && secH == priH;
 }
 
 constexpr bool restore_exact(uint32_t vmidVal, bool tmzEnabled, uint32_t flipMode, uint32_t vpOrigin) {

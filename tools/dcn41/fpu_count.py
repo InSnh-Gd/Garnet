@@ -16,11 +16,17 @@ _INSN_RE = re.compile(
     r"^\s*([0-9a-fA-F]+):\s+([a-zA-Z0-9_.]+)(?:\s+(.*))?$"
 )
 _FP_MNEMONIC_RE = re.compile(
-    r"^(?:f[a-z][a-z0-9]+|wait|vzeroall|vzeroupper|emms|v?ldmxcsr|v?stmxcsr|xsave[a-z0-9]*|xrstor[a-z0-9]*)$"
+    r"^(?:f(?:2xm1|abs|add|bld|bstp|chs|clex|cmov|com|cos|decstp|div|free|"
+    r"iadd|icom|idiv|ild|imul|incstp|init|ist|isub|ld|mul|nclex|ndisi|neni|"
+    r"ninit|nop|nsave|nstcw|nstenv|nstsw|patan|prem|ptan|rndint|rstor|save|"
+    r"scale|sin|sincos|sqrt|st|sub|tst|ucom|wait|xam|xch|xrstor|xsave|xtract|"
+    r"yl2x)[a-z0-9]*|wait|vzeroall|vzeroupper|emms|femms|v?ldmxcsr|v?stmxcsr|"
+    r"xsave[a-z0-9]*|xrstor[a-z0-9]*)$"
 )
 _FP_OPERAND_RE = re.compile(
     r"%(?:[xyz]mm\d+|mm[0-7]|k[0-7]|st(?:\([0-7]\))?)\b"
 )
+_REDZONE_RE = re.compile(r"-[0-9a-fx]+\(%rsp\)")
 
 
 def parse_int(token):
@@ -66,7 +72,7 @@ def in_intervals(addr, intervals):
     return False
 
 
-def scan_object(objdump, obj_path):
+def scan_object(objdump, obj_path, check_redzone=False):
     """Disassemble one Mach-O file and count non-data-in-code FP/SIMD insns."""
     dic_ranges = read_data_in_code(objdump, obj_path)
     proc = subprocess.run(
@@ -80,7 +86,7 @@ def scan_object(objdump, obj_path):
         raise SystemExit(1)
 
     hits = 0
-    excluded = 0
+    rz_hits = []
     for line in proc.stdout.splitlines():
         match = _INSN_RE.match(line)
         if not match:
@@ -89,34 +95,41 @@ def scan_object(objdump, obj_path):
         mnemonic = match.group(2).lower()
         operands = (match.group(3) or "").lower()
 
+        if check_redzone and _REDZONE_RE.search(operands) and not mnemonic.startswith("lea"):
+            if not in_intervals(addr, dic_ranges):
+                rz_hits.append(f"{obj_path}: 0x{addr:x}: {mnemonic} {operands}")
+
         if not (_FP_MNEMONIC_RE.match(mnemonic) or _FP_OPERAND_RE.search(operands)):
             continue
 
         if in_intervals(addr, dic_ranges):
-            excluded += 1
-            sys.stderr.write(
-                f"fpu_count: excluded LC_DATA_IN_CODE at 0x{addr:x} in {obj_path}: {mnemonic} {operands}\n"
-            )
             continue
 
         hits += 1
         sys.stderr.write(f"fpu_count: {obj_path}: 0x{addr:x}: {mnemonic} {operands}\n")
 
-    sys.stderr.write(
-        f"fpu_count: {obj_path}: {hits} fp/simd insns ({excluded} data-in-code excluded)\n"
-    )
+    if rz_hits:
+        sys.stderr.write(f"FAIL: {len(rz_hits)} red-zone access(es):\n")
+        for h in rz_hits[:20]:
+            sys.stderr.write(f"  {h}\n")
+        raise SystemExit(1)
     return hits
 
 
 def main(argv):
-    if len(argv) < 3:
-        sys.stderr.write(f"usage: {argv[0]} <llvm-objdump> <obj.o> [...]\n")
+    args = list(argv[1:])
+    check_redzone = False
+    if args and args[0] == "--fail-redzone":
+        check_redzone = True
+        args.pop(0)
+    if len(args) < 2:
+        sys.stderr.write(f"usage: {argv[0]} [--fail-redzone] <llvm-objdump> <obj.o> [...]\n")
         return 2
 
-    objdump = argv[1]
+    objdump = args[0]
     total = 0
-    for obj_path in argv[2:]:
-        total += scan_object(objdump, obj_path)
+    for obj_path in args[1:]:
+        total += scan_object(objdump, obj_path, check_redzone=check_redzone)
 
     print(total)
     return 0

@@ -8,6 +8,7 @@
 #include "dcn_multihead.h"
 #include "dcn41_regs.h"
 
+#include <kern/thread_call.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -44,16 +45,16 @@ volatile uint32_t gDualDisplayLatch = rdna4hdmiauto::kLatchUnset;
 bool dualDisplayLatchedOn() {
     uint32_t state = __atomic_load_n(&gDualDisplayLatch, __ATOMIC_ACQUIRE);
     if (state == rdna4hdmiauto::kLatchUnset) {
-        uint32_t argVal = 0u;
+        uint32_t argVal = 1u;
         const bool found = PE_parse_boot_argn("garnet-dual-display", &argVal, sizeof(argVal));
+        const uint32_t latched = rdna4hdmiauto::dual_display_latch_value(found, argVal);
         uint32_t expected = rdna4hdmiauto::kLatchUnset;
-        __atomic_compare_exchange_n(&gDualDisplayLatch, &expected,
-                                    rdna4hdmiauto::dual_display_latch_value(found, argVal),
-                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-        state = __atomic_load_n(&gDualDisplayLatch, __ATOMIC_ACQUIRE);
-        if (rdna4hdmiauto::dual_display_latch_is_on(state)) {
-            RDNA4LOG("dual-display: boot-arg garnet-dual-display=1 enabled automatic secondary HDMI");
+        if (__atomic_compare_exchange_n(&gDualDisplayLatch, &expected, latched,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+            !rdna4hdmiauto::dual_display_latch_is_on(latched)) {
+            RDNA4LOG("dual-display: boot-arg garnet-dual-display=0 disabled automatic secondary display");
         }
+        state = __atomic_load_n(&gDualDisplayLatch, __ATOMIC_ACQUIRE);
     }
     return rdna4hdmiauto::dual_display_latch_is_on(state);
 }
@@ -65,16 +66,20 @@ bool dm_latched_on() {
     if (state == RDNA4DM_LATCH_UNSET) {
         uint32_t v = 0u;
         const bool present = PE_parse_boot_argn("garnet-dmubcmd", &v, sizeof(v));
+        const bool dualOn = dualDisplayLatchedOn();
+        const bool eff = rdna4hdmiauto::dmub_cmd_effective(present, v, dualOn);
+        const uint32_t latched = eff ? RDNA4DM_LATCH_ON : RDNA4DM_LATCH_OFF;
         uint32_t expected = RDNA4DM_LATCH_UNSET;
-        __atomic_compare_exchange_n(&gDmLatch, &expected,
-                                    rdna4dm_latch_value(present ? 1 : 0, v),
-                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        if (__atomic_compare_exchange_n(&gDmLatch, &expected, latched,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            RDNA4LOG("dmubcmd: boot-arg garnet-dmubcmd %s (dual=%u) -> %s",
+                     present ? (v == 0u ? "=0" : (v == 1u ? "=1" : "!=1")) : "absent",
+                     dualOn ? 1u : 0u,
+                     eff ? "enabled" : "off");
+        }
         state = __atomic_load_n(&gDmLatch, __ATOMIC_ACQUIRE);
-        RDNA4LOG("dmubcmd: boot-arg garnet-dmubcmd %s -> %s",
-                 present ? (v == 1u ? "=1" : "!=1") : "absent",
-                 rdna4dm_latch_is_on(state) ? "enabled" : "off");
     }
-    return rdna4dm_latch_is_on(state) || dualDisplayLatchedOn();
+    return rdna4dm_latch_is_on(state);
 }
 
 uint32_t dcn_rreg(void *ctx, uint32_t regDword) {
@@ -401,18 +406,10 @@ static void dp_log_preflight(uint32_t otg, const rdna4dp::Timing &target, const 
              rdna4dp::decisionName(bw.decision));
 }
 
-void dcn_log_dp_preflight(uint32_t otg, const rdna4dp::Timing &target, const char *why) {
-    dp_log_preflight(otg, target, why);
-}
-
 uint32_t liveRaster(uint32_t *hAct, uint32_t *vAct, uint32_t *hTot, uint32_t *vTot,
                     uint32_t *hFront, uint32_t *hSync, uint32_t *vFront, uint32_t *vSync,
                     uint64_t *pixelClockHz) {
     return rdna4lr_live(&gLr, hAct, vAct, hTot, vTot, hFront, hSync, vFront, vSync, pixelClockHz);
-}
-
-uint32_t roScanSurface(rdna4_sf_dcn *s) {
-    return rdna4lr_scan_surface(&gLr, s);
 }
 
 void dcn_dal_clear_clock_snapshot() {
@@ -526,6 +523,8 @@ static IOLock *ensure_dcn_bind_lock() {
     return lk;
 }
 
+static void healed_hpd_quiesce_and_free();
+
 void detach(GarnetDriver *owner) {
     if (!owner) return;
     const uint32_t gpuIdx = dcn_gpu_slot(owner);
@@ -545,6 +544,9 @@ void detach(GarnetDriver *owner) {
     gLrInstances[gpuIdx] = rdna4lr_ro{};
     (void)garnet_registry_attach_dcn(gpuIdx, nullptr);
     if (lk) IOLockUnlock(lk);
+    if (gpuIdx == 0u) {
+        healed_hpd_quiesce_and_free();
+    }
 }
 
 static uint32_t arm_display_locked(GarnetDriver *owner);
@@ -640,186 +642,6 @@ uint32_t hubp_reg(uint32_t baseOff, uint32_t planeIdx) {
     return gDcn.seg[2] + baseOff + 0xdcu * planeIdx;
 }
 
-void crc_enable(uint32_t otg, uint32_t w, uint32_t h) {
-    gDcn.tag = "crcset";
-    dcn_wreg(&gDcn, otg_reg(kOffCrcWinAX, otg), (w & 0x7FFFu) << 16);
-    dcn_wreg(&gDcn, otg_reg(kOffCrcWinAY, otg), (h & 0x7FFFu) << 16);
-    dcn_wreg(&gDcn, otg_reg(kOffCrcWinBX, otg), (w & 0x7FFFu) << 16);
-    dcn_wreg(&gDcn, otg_reg(kOffCrcWinBY, otg), (h & 0x7FFFu) << 16);
-    uint32_t ctrl = dcn_rreg(&gDcn, otg_reg(kOffCrcCntl, otg));
-    ctrl &= ~(0x00000001u | 0x00000010u | 0x00700000u);
-    ctrl |= 0x00000011u;
-    dcn_wreg(&gDcn, otg_reg(kOffCrcCntl, otg), ctrl);
-}
-
-void crc_disable(uint32_t otg) {
-    gDcn.tag = "crcoff";
-    uint32_t ctrl = dcn_rreg(&gDcn, otg_reg(kOffCrcCntl, otg));
-    ctrl &= ~(0x00000001u | 0x00000010u);
-    dcn_wreg(&gDcn, otg_reg(kOffCrcCntl, otg), ctrl);
-}
-
-void crc_read(uint32_t otg, uint32_t *rg, uint32_t *b) {
-    if (rg) *rg = dcn_rreg(&gDcn, otg_reg(kOffCrcDataRG, otg));
-    if (b) *b = dcn_rreg(&gDcn, otg_reg(kOffCrcDataB, otg));
-}
-
-void wait_frames(uint32_t otg, uint32_t count) {
-    uint32_t baseCount = 0u;
-    if (dcn41_otg_get_frame_count(&gDcn.d, otg, &baseCount) != DCN41_OK) {
-        IOSleep(20u * count);
-        return;
-    }
-    for (uint32_t step = 0u; step < 40u * count; ++step) {
-        IOSleep(1u);
-        uint32_t curCount = 0u;
-        if (dcn41_otg_get_frame_count(&gDcn.d, otg, &curCount) != DCN41_OK) return;
-        if (dcn41_frame_delta(baseCount, curCount) >= count) return;
-    }
-}
-
-uint64_t measure_refresh_mhz(uint32_t otg, uint32_t windowMs, uint32_t *framesOut) {
-    uint32_t startFrame = 0u;
-    uint32_t endFrame = 0u;
-    if (framesOut) *framesOut = 0u;
-    if (dcn41_otg_get_frame_count(&gDcn.d, otg, &startFrame) != DCN41_OK) return 0ull;
-    const uint64_t tStart = now_ns();
-    IOSleep(windowMs);
-    if (dcn41_otg_get_frame_count(&gDcn.d, otg, &endFrame) != DCN41_OK) return 0ull;
-    const uint64_t tEnd = now_ns();
-    if (framesOut) *framesOut = dcn41_frame_delta(startFrame, endFrame);
-    if (tEnd <= tStart) return 0ull;
-    return dcn41_refresh_mhz(startFrame, endFrame, tEnd - tStart);
-}
-
-int flip_program(uint64_t mcAddr, const char *tag) {
-    const int linearRc = dcn41_hubp_require_linear(&gDcn.d, gDcn.flipHubp);
-    if (linearRc != DCN41_OK) return linearRc;
-    gDcn.tag = tag;
-    return dcn41_hubp_program_flip(&gDcn.d, gDcn.flipHubp, mcAddr, 0u, false, false);
-}
-
-void flip_restore(const char *reason) {
-    if (!gDcn.flipPrepared || gDcn.origMc == 0ull) return;
-    const int rc = flip_program(gDcn.origMc, "flipback");
-    if (rc == DCN41_OK) {
-        gDcn.flipHeld = false;
-        gDcn.heldFrames = 0u;
-        ++gDcn.flipsOut;
-    }
-    RDNA4LOG("dcn-flip: restore (%s) mc=%#llx rc=%d",
-             reason, static_cast<unsigned long long>(gDcn.origMc), rc);
-}
-
-void flip_restore_if_held(const char *reason) {
-    if (gDcn.flipHeld) {
-        ++gDcn.watchdogRestores;
-        flip_restore(reason);
-    }
-}
-
-uint32_t flip_prepare() {
-    if (gDcn.flipPrepared) return 0u;
-    if (!gDcn.armed) return 1u;
-
-    const int activeOtg = lit_otg();
-    if (activeOtg < 0) {
-        RDNA4LOG("dcn-flip: no active OTG");
-        return 2u;
-    }
-    gDcn.flipOtg = static_cast<uint32_t>(activeOtg);
-    gDcn.flipHubp = static_cast<uint32_t>(activeOtg);
-    if (dcn41_hubp_require_linear(&gDcn.d, gDcn.flipHubp) != DCN41_OK) return 5u;
-
-    uint64_t primaryMc = 0ull;
-    if (dcn41_hubp_read_primary_addr(&gDcn.d, gDcn.flipHubp, &primaryMc) != DCN41_OK || primaryMc == 0ull) {
-        RDNA4LOG("dcn-flip: invalid HUBP%u primary addr %#llx",
-                 gDcn.flipHubp, static_cast<unsigned long long>(primaryMc));
-        return 3u;
-    }
-    gDcn.origMc = primaryMc;
-
-    const uint32_t dimReg = dcn_rreg(&gDcn, hubp_reg(kOffViewportDim, gDcn.flipHubp));
-    const uint32_t pitchReg = dcn_rreg(&gDcn, hubp_reg(kOffSurfPitch, gDcn.flipHubp));
-    const uint32_t cfgReg = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig, gDcn.flipHubp));
-    const uint32_t tileReg = dcn_rreg(&gDcn, hubp_reg(kOffTilingConfig, gDcn.flipHubp));
-    gDcn.fbWidth = dimReg & 0xFFFFu;
-    gDcn.fbHeight = (dimReg >> 16) & 0xFFFFu;
-    gDcn.fbPitchPx = (pitchReg & 0xFFFFu) + 1u;
-    gDcn.fbPixFmt = cfgReg & 0x7Fu;
-    gDcn.fbSwMode = tileReg & 0x1Fu;
-
-    if (gDcn.fbWidth == 0u || gDcn.fbHeight == 0u || gDcn.fbPitchPx < gDcn.fbWidth ||
-        gDcn.fbWidth > 8192u || gDcn.fbHeight > 8192u || gDcn.fbPitchPx > 16384u) {
-        RDNA4LOG("dcn-flip: unsupported geometry %ux%u pitch=%u",
-                 gDcn.fbWidth, gDcn.fbHeight, gDcn.fbPitchPx);
-        return 4u;
-    }
-    if (gDcn.fbPixFmt != 8u && gDcn.fbPixFmt != 10u) {
-        RDNA4LOG("dcn-flip: unsupported pixel format %u", gDcn.fbPixFmt);
-        return 5u;
-    }
-
-    amdgpu::BringupContext *bc = gDcn.owner ? gDcn.owner->bringupContext() : nullptr;
-    if (!bc || !bc->gmc.vram_alloc.is_inited()) {
-        RDNA4LOG("dcn-flip: VRAM allocator uninitialized");
-        return 6u;
-    }
-
-    const uint64_t planeBytes = static_cast<uint64_t>(gDcn.fbPitchPx) * gDcn.fbHeight * 4ull;
-    amdgpu::VRAMAllocation testAlloc {};
-    if (!bc->gmc.vram_alloc.alloc(planeBytes, 65536u, &testAlloc)) {
-        RDNA4LOG("dcn-flip: VRAM alloc failed (%llu B)", static_cast<unsigned long long>(planeBytes));
-        return 7u;
-    }
-    gDcn.testMc = testAlloc.gpu_va;
-    gDcn.testBytes = planeBytes;
-
-    if (bc->gmc.vram_start != gDcn.dev->vramMcBase || testAlloc.gpu_va < bc->gmc.vram_start) {
-        RDNA4LOG("dcn-flip: vram base mismatch start=%#llx mcBase=%#llx va=%#llx",
-                 static_cast<unsigned long long>(bc->gmc.vram_start),
-                 static_cast<unsigned long long>(gDcn.dev->vramMcBase),
-                 static_cast<unsigned long long>(testAlloc.gpu_va));
-        bc->gmc.vram_alloc.free(testAlloc);
-        return 10u;
-    }
-    gDcn.testVramOff = testAlloc.gpu_va - bc->gmc.vram_start;
-
-    if (!amdgpu::bar0_range_ok(*gDcn.dev, gDcn.testVramOff, planeBytes)) {
-        RDNA4LOG("dcn-flip: buffer vram+%#llx (%llu B) exceeds BAR0 (%zu B)",
-                 static_cast<unsigned long long>(gDcn.testVramOff),
-                 static_cast<unsigned long long>(planeBytes), gDcn.dev->bar0Size);
-        return 8u;
-    }
-    if (gDcn.testMc == gDcn.origMc) {
-        RDNA4LOG("dcn-flip: allocated plane aliases console MC");
-        return 9u;
-    }
-
-    static constexpr uint32_t kColorBands[4] = {
-        0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu
-    };
-    volatile uint32_t *basePx = reinterpret_cast<volatile uint32_t *>(gDcn.dev->bar0 + gDcn.testVramOff);
-    for (uint32_t row = 0u; row < gDcn.fbHeight; ++row) {
-        const uint32_t bandIdx = (row * 4u) / gDcn.fbHeight;
-        const uint32_t fillColor = kColorBands[bandIdx > 3u ? 3u : bandIdx];
-        volatile uint32_t *dstRow = basePx + static_cast<uint64_t>(row) * gDcn.fbPitchPx;
-        for (uint32_t col = 0u; col < gDcn.fbPitchPx; ++col) {
-            dstRow[col] = fillColor;
-        }
-    }
-    amdgpu::storeFence();
-
-    gDcn.flipPrepared = true;
-    RDNA4LOG("dcn-flip: prepared HUBP%u %ux%u pitch=%u fmt=%u sw=%u console=%#llx test=%#llx(vram+%#llx,%lluB) otg=%u",
-             gDcn.flipHubp, gDcn.fbWidth, gDcn.fbHeight, gDcn.fbPitchPx, gDcn.fbPixFmt, gDcn.fbSwMode,
-             static_cast<unsigned long long>(gDcn.origMc), static_cast<unsigned long long>(gDcn.testMc),
-             static_cast<unsigned long long>(gDcn.testVramOff), static_cast<unsigned long long>(planeBytes),
-             gDcn.flipOtg);
-    return 0u;
-}
-
-void scanEscape(const char *reason);
 void scanLogState();
 
 bool ihEntryForGpu(uint32_t gpuIdx, uint32_t clientId, uint32_t srcId, uint32_t srcData0) {
@@ -938,16 +760,6 @@ bool ihEntry(uint32_t clientId, uint32_t srcId, uint32_t srcData0) {
             ++gDcn.dceVstartup[evt.inst];
         }
 
-        if (gDcn.flipHeld && evt.kind == DCN41_IRQ_VUPDATE_NO_LOCK) {
-            ++gDcn.heldFrames;
-            if (gDcn.heldFrames > gDcn.heldFrameCap) {
-                ++gDcn.watchdogRestores;
-                RDNA4LOG("dcn-flip: irq watchdog triggered (%u > %u frames)",
-                         gDcn.heldFrames, gDcn.heldFrameCap);
-                flip_restore("interrupt watchdog");
-            }
-        }
-
         int ackRc = 0;
         if (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) == 0u || !scanIrq(evt, tsNs, &ackRc)) {
             gDcn.tag = "irqack";
@@ -1046,13 +858,6 @@ static void ensure_dcn_bound() {
 
 uint32_t state(uint64_t selectorArg, uint64_t *replyWords, unsigned replyCap) {
     ensure_dcn_bound();
-
-    rdna4_display_txn lease(rdna4peer::kLeaseLocalDisplay);
-    if (lease.ok) {
-        flip_restore_if_held("entry to dcnstate");
-    } else if (gDcn.flipHeld) {
-        RDNA4LOG("dcn-state: deferred held-flip restore due to active lease");
-    }
 
     const int activeOtg = lit_otg();
     uint32_t ha = 0u, va = 0u, ht = 0u, vt = 0u, hf = 0u, hs = 0u, vf = 0u, vs = 0u;
@@ -1190,114 +995,6 @@ uint32_t state(uint64_t selectorArg, uint64_t *replyWords, unsigned replyCap) {
     return gDcn.armed ? 0u : (gDcn.initStatus == 0xFFFFFFFFu ? 1u : gDcn.initStatus);
 }
 
-uint32_t vbl(uint64_t arg, uint64_t *out, unsigned outCount) {
-    rdna4_display_txn lease(rdna4peer::kLeaseLocalDisplay);
-    if (!lease.ok) {
-        if (out && outCount > 0u) out[0] = 0u;
-        return static_cast<uint32_t>(kIOReturnNotPermitted);
-    }
-    ensure_dcn_bound();
-    flip_restore_if_held("entry to dcnvbl");
-
-    if (!gDcn.armed) {
-        RDNA4LOG("dcn-vbl: display layer unarmed (status=%u)", gDcn.initStatus);
-        if (out && outCount > 0u) out[0] = 0u;
-        return gDcn.initStatus;
-    }
-    if (arg > 2ull) {
-        RDNA4LOG("dcn-vbl: invalid selector %llu", static_cast<unsigned long long>(arg));
-        return 2u;
-    }
-
-    if (gDcn.srcEnabled) {
-        struct dcn41_irq offEvt { gDcn.srcKind, gDcn.srcInst };
-        gDcn.tag = "irqoff";
-        const int offRc = dcn41_irq_set(&gDcn.d, offEvt, false);
-        RDNA4LOG("dcn-vbl: disabled kind=%u inst=%u rc=%d", offEvt.kind, offEvt.inst, offRc);
-        gDcn.srcEnabled = false;
-        if (offEvt.kind == DCN41_IRQ_VUPDATE_NO_LOCK && offEvt.inst == gDcn.primaryVblOtg) {
-            __atomic_store_n(&gDcn.primaryVblEnabled, false, __ATOMIC_RELEASE);
-        }
-    }
-    if (arg == 0ull && __atomic_load_n(&gDcn.primaryVblEnabled, __ATOMIC_ACQUIRE)) {
-        struct dcn41_irq offEvt { DCN41_IRQ_VUPDATE_NO_LOCK, gDcn.primaryVblOtg };
-        gDcn.tag = "irqoff";
-        (void)dcn41_irq_set(&gDcn.d, offEvt, false);
-        __atomic_store_n(&gDcn.primaryVblEnabled, false, __ATOMIC_RELEASE);
-    }
-
-    const int activeOtg = lit_otg();
-    uint32_t gssPre = 0u;
-    uint32_t gssPost = 0u;
-    uint32_t frameNum = 0u;
-    int irqRc = 0;
-
-    if (activeOtg >= 0) {
-        const uint32_t pipe = static_cast<uint32_t>(activeOtg);
-        struct dcn41_otg_irq_status irqSt {};
-        if (dcn41_otg_irq_status(&gDcn.d, pipe, &irqSt) == DCN41_OK) gssPre = irqSt.raw;
-        (void)dcn41_otg_get_frame_count(&gDcn.d, pipe, &frameNum);
-    }
-
-    if (arg == 0ull) {
-        gDcn.stormTripped = false;
-        RDNA4LOG("dcn-vbl: disabled all sources otg=%d gss=%#010x frame=%u total=%llu",
-                 activeOtg, gssPre, frameNum, static_cast<unsigned long long>(gDcn.dceEntries));
-    } else {
-        if (activeOtg < 0) {
-            RDNA4LOG("dcn-vbl: no active OTG to arm");
-            return 3u;
-        }
-        struct dcn41_irq onEvt {
-            static_cast<uint8_t>(arg == 1ull ? DCN41_IRQ_VUPDATE_NO_LOCK : DCN41_IRQ_VSTARTUP),
-            static_cast<uint8_t>(activeOtg)
-        };
-        gDcn.firstEntryNs = 0ull;
-        gDcn.lastEntryNs = 0ull;
-        gDcn.entriesAtEnable = gDcn.dceEntries;
-        gDcn.logBudget = kDceLogBudget;
-        gDcn.tag = "irqset";
-        irqRc = dcn41_irq_set(&gDcn.d, onEvt, true);
-
-        struct dcn41_otg_irq_status irqSt {};
-        if (dcn41_otg_irq_status(&gDcn.d, static_cast<uint32_t>(activeOtg), &irqSt) == DCN41_OK) {
-            gssPost = irqSt.raw;
-        }
-        if (irqRc == DCN41_OK) {
-            gDcn.srcEnabled = true;
-            gDcn.srcKind = onEvt.kind;
-            gDcn.srcInst = onEvt.inst;
-            gDcn.enabledAtNs = now_ns();
-            gDcn.stormTripped = false;
-        }
-        RDNA4LOG("dcn-vbl: armed kind=%u(%s) otg=%d rc=%d gss=%#010x->%#010x en=%u/%u frame=%u base=%llu",
-                 onEvt.kind, arg == 1ull ? "VUPDATE_NO_LOCK" : "VSTARTUP", activeOtg, irqRc,
-                 gssPre, gssPost, irqSt.vstartup_int_en, irqSt.vupdate_no_lock_int_en,
-                 frameNum, static_cast<unsigned long long>(gDcn.entriesAtEnable));
-    }
-
-    if (out) {
-        if (outCount > 0u) out[0] = gDcn.armed ? 1u : 0u;
-        if (outCount > 1u) out[1] = static_cast<uint64_t>(static_cast<int64_t>(irqRc));
-        if (outCount > 2u) out[2] = static_cast<uint64_t>(static_cast<int64_t>(activeOtg));
-        if (outCount > 3u) out[3] = frameNum;
-        if (outCount > 4u) out[4] = gssPre;
-        if (outCount > 5u) out[5] = gssPost;
-        if (outCount > 6u) out[6] = gDcn.dceEntries;
-        if (outCount > 7u) out[7] = gDcn.entriesAtEnable;
-        if (outCount > 8u) out[8] = gDcn.allow.allowed;
-        if (outCount > 9u) out[9] = gDcn.allow.refused;
-        if (outCount > 10u) out[10] = gDcn.allow.last_refused_abs;
-        if (outCount > 11u) {
-            out[11] = (static_cast<uint64_t>(gDcn.srcEnabled) << 8) |
-                      (static_cast<uint64_t>(gDcn.srcKind) << 4) |
-                      static_cast<uint64_t>(gDcn.srcInst);
-        }
-        if (outCount > 12u) out[12] = gDcn.srcEnabled ? gDcn.enabledAtNs : 0ull;
-    }
-    return (irqRc == DCN41_OK) ? 0u : (0x80u | (static_cast<uint32_t>(-irqRc) & 0x7fu));
-}
-
 bool primaryVblIrqSet(GarnetDriver *owner, uint32_t otg, bool enable) {
     if (otg >= DCN41_NUM_PIPES) return false;
     if (enable) {
@@ -1366,12 +1063,6 @@ bool primaryVblIrqSet(GarnetDriver *owner, uint32_t otg, bool enable) {
     return false;
 }
 
-bool primaryVblIrqActive() {
-    return __atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) &&
-           __atomic_load_n(&gDcn.primaryVblEnabled, __ATOMIC_ACQUIRE) &&
-           !__atomic_load_n(&gDcn.primaryVblStorm.tripped, __ATOMIC_ACQUIRE);
-}
-
 void recoverVupdateAckUnderTxn(uint32_t pipeIdx, bool verifyPending) {
     if (pipeIdx >= DCN41_NUM_PIPES) return;
     if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return;
@@ -1399,41 +1090,183 @@ void recoverVupdateAckUnderTxn(uint32_t pipeIdx, bool verifyPending) {
 
 bool vupdateHealNeeded() {
     return __atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) &&
-           __atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE);
+           (__atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gDcn.hpdAckRecoveryNeeded, __ATOMIC_ACQUIRE));
 }
 
-uint32_t healLatchedVupdateBeforeRelease() {
+uint32_t healLatchedVupdateBeforeRelease(HealedHpdBatch *hpdOut) {
+    if (hpdOut) hpdOut->count = 0u;
     if (!vupdateHealNeeded() || !rdna4displaytxn::held()) return 0u;
 
-    uint32_t targetPipes[2];
-    uint32_t pipeCount = 0u;
-    if (__atomic_load_n(&gDcn.primaryVblEnabled, __ATOMIC_ACQUIRE) &&
-        gDcn.primaryVblOtg < DCN41_NUM_PIPES) {
-        targetPipes[pipeCount++] = gDcn.primaryVblOtg;
-    }
-    if (gDcn.srcEnabled && gDcn.srcKind == DCN41_IRQ_VUPDATE_NO_LOCK &&
-        gDcn.srcInst < DCN41_NUM_PIPES) {
-        if (pipeCount == 0u || targetPipes[0] != gDcn.srcInst) {
-            targetPipes[pipeCount++] = gDcn.srcInst;
+    uint32_t recovered = 0u;
+    if (__atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE)) {
+        uint32_t targetPipes[2];
+        uint32_t pipeCount = 0u;
+        if (__atomic_load_n(&gDcn.primaryVblEnabled, __ATOMIC_ACQUIRE) &&
+            gDcn.primaryVblOtg < DCN41_NUM_PIPES) {
+            targetPipes[pipeCount++] = gDcn.primaryVblOtg;
+        }
+        if (gDcn.srcEnabled && gDcn.srcKind == DCN41_IRQ_VUPDATE_NO_LOCK &&
+            gDcn.srcInst < DCN41_NUM_PIPES) {
+            if (pipeCount == 0u || targetPipes[0] != gDcn.srcInst) {
+                targetPipes[pipeCount++] = gDcn.srcInst;
+            }
+        }
+
+        for (uint32_t idx = 0u; idx < pipeCount; ++idx) {
+            const uint32_t pipe = targetPipes[idx];
+            if (idx > 0u) __atomic_store_n(&gDcn.irqAckRecoveryNeeded, true, __ATOMIC_RELEASE);
+            IOLock *scanLk = (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u && pipe == gScan.otg)
+                ? gScan.lock
+                : nullptr;
+            if (scanLk) IOLockLock(scanLk);
+            const bool pendingBefore = __atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE);
+            recoverVupdateAckUnderTxn(pipe, false);
+            if (pendingBefore && !__atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE)) {
+                ++recovered;
+            }
+            if (scanLk) IOLockUnlock(scanLk);
+        }
+        if (pipeCount == 0u) {
+            __atomic_store_n(&gDcn.irqAckRecoveryNeeded, false, __ATOMIC_RELEASE);
         }
     }
 
-    uint32_t recovered = 0u;
-    for (uint32_t idx = 0u; idx < pipeCount; ++idx) {
-        const uint32_t pipe = targetPipes[idx];
-        if (idx > 0u) __atomic_store_n(&gDcn.irqAckRecoveryNeeded, true, __ATOMIC_RELEASE);
-        IOLock *scanLk = (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u && pipe == gScan.otg)
-            ? gScan.lock
-            : nullptr;
-        if (scanLk) IOLockLock(scanLk);
-        const bool pendingBefore = __atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE);
-        recoverVupdateAckUnderTxn(pipe, false);
-        if (pendingBefore && !__atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE)) {
-            ++recovered;
+    if (__atomic_load_n(&gDcn.hpdAckRecoveryNeeded, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE)) {
+            uint32_t armedMask = __atomic_load_n(&gDcn.primaryHpdMask, __ATOMIC_ACQUIRE);
+            if (gDcn.primaryHpdPin < DCN41_NUM_HPD) {
+                armedMask |= (1u << gDcn.primaryHpdPin);
+            }
+            gDcn.tag = "hpdheal";
+            for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+                if ((armedMask & (1u << p)) == 0u) continue;
+                const uint32_t st = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4hpd::hpd_status_reg(p));
+                if (st != 0xffffffffu && (st & rdna4hpd::kHpdAnyIrqStatusMask) != 0u) {
+                    const uint8_t pin = static_cast<uint8_t>(p);
+                    if (hpdOut && hpdOut->count < 4u) {
+                        HealedHpdEvent &ev = hpdOut->events[hpdOut->count++];
+                        ev.pin = pin;
+                        ev.isShortPulse = ((st & rdna4hpd::kHpdRxIntStatusMask) != 0u) &&
+                                          ((st & rdna4hpd::kHpdIntStatusMask) == 0u);
+                        ev.senseHigh = rdna4hpd::hpd_sense_delayed(st);
+                    }
+                    (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin });
+                    (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD_RX, pin });
+                    ++recovered;
+                }
+            }
         }
-        if (scanLk) IOLockUnlock(scanLk);
+        __atomic_store_n(&gDcn.hpdAckRecoveryNeeded, false, __ATOMIC_RELEASE);
     }
     return recovered;
+}
+
+namespace {
+
+IOLock           *gHealedHpdLock       { nullptr };
+thread_call_t     gHealedHpdCall       { nullptr };
+uint32_t          gHealedHpdMask       { 0u };
+bool              gHealedHpdScheduled  { false };
+volatile uint32_t gHealedHpdStopping   { 0u };
+int               gHealedHpdDrainEvent { 0 };
+
+IOLock *ensure_healed_hpd_lock() {
+    IOLock *lk = __atomic_load_n(&gHealedHpdLock, __ATOMIC_ACQUIRE);
+    if (lk) return lk;
+    IOLock *created = IOLockAlloc();
+    if (!created) return nullptr;
+    if (!OSCompareAndSwapPtr(nullptr, created, &gHealedHpdLock)) {
+        IOLockFree(created);
+    }
+    return __atomic_load_n(&gHealedHpdLock, __ATOMIC_ACQUIRE);
+}
+
+// Asynchronous dispatch so healed HPD events never call hpdTimer->setTimeoutMS()
+// (which acquires fWorkLoop gate) while a caller of displayGateEnd() or
+// primaryHpdRecoverAckAll() holds fFbLock.
+void healed_hpd_dispatch_cb(thread_call_param_t, thread_call_param_t) {
+    IOLock *lk = __atomic_load_n(&gHealedHpdLock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    for (;;) {
+        IOLockLock(lk);
+        if (__atomic_load_n(&gHealedHpdStopping, __ATOMIC_SEQ_CST) != 0u ||
+            gHealedHpdMask == 0u) {
+            gHealedHpdScheduled = false;
+            IOLockWakeup(lk, &gHealedHpdDrainEvent, false);
+            IOLockUnlock(lk);
+            return;
+        }
+        const uint32_t mask = gHealedHpdMask;
+        gHealedHpdMask = 0u;
+        IOLockUnlock(lk);
+
+        for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+            bool isShort = false;
+            bool senseHigh = false;
+            bool sawLow = false;
+            if (!rdna4hpd::decode_healed_hpd_slot(mask, p, &isShort, &senseHigh, &sawLow)) {
+                continue;
+            }
+            if (sawLow && senseHigh) {
+                garnet_primary_fb_notify_hpd(p, false, false);
+            }
+            garnet_primary_fb_notify_hpd(p, isShort, senseHigh);
+        }
+    }
+}
+
+} // namespace
+
+static void healed_hpd_quiesce_and_free() {
+    __atomic_store_n(&gHealedHpdStopping, 1u, __ATOMIC_SEQ_CST);
+    IOLock *lk = __atomic_load_n(&gHealedHpdLock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    IOLockLock(lk);
+    gHealedHpdMask = 0u;
+    while (gHealedHpdScheduled) {
+        if (gHealedHpdCall && thread_call_cancel(gHealedHpdCall)) {
+            gHealedHpdScheduled = false;
+            break;
+        }
+        (void)IOLockSleep(lk, &gHealedHpdDrainEvent, THREAD_UNINT);
+    }
+    thread_call_t call = gHealedHpdCall;
+    gHealedHpdCall = nullptr;
+    IOLockUnlock(lk);
+    if (call) {
+        (void)thread_call_free(call);
+    }
+}
+
+void dispatchHealedHpdEvents(const HealedHpdBatch &batch) {
+    if (batch.count == 0u || __atomic_load_n(&gHealedHpdStopping, __ATOMIC_ACQUIRE) != 0u) return;
+    IOLock *lk = ensure_healed_hpd_lock();
+    if (!lk) return;
+
+    IOLockLock(lk);
+    if (__atomic_load_n(&gHealedHpdStopping, __ATOMIC_SEQ_CST) != 0u) {
+        IOLockUnlock(lk);
+        return;
+    }
+    if (!gHealedHpdCall) {
+        gHealedHpdCall = thread_call_allocate(&healed_hpd_dispatch_cb, nullptr);
+    }
+    if (!gHealedHpdCall) {
+        IOLockUnlock(lk);
+        return;
+    }
+    uint32_t merged = gHealedHpdMask;
+    for (uint32_t i = 0u; i < batch.count && i < DCN41_NUM_HPD; ++i) {
+        const HealedHpdEvent &ev = batch.events[i];
+        merged = rdna4hpd::coalesce_healed_hpd_word(merged, ev.pin, ev.isShortPulse, ev.senseHigh);
+    }
+    gHealedHpdMask = merged;
+    if (gHealedHpdMask != 0u && !gHealedHpdScheduled) {
+        gHealedHpdScheduled = true;
+        (void)thread_call_enter(gHealedHpdCall);
+    }
+    IOLockUnlock(lk);
 }
 
 void primaryVblRecoverAckIfNeeded(uint32_t otg) {
@@ -1490,7 +1323,7 @@ bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable) {
         }
 
         if (enable) {
-            // K-P1-6: Route ALL 4 HPD pins (0..3) to host IH instead of firmware DMCUB
+            // Route all 4 HPD pins (0..3) to host IH instead of firmware DMCUB
             // so hotplug on ports 1..3 (after headless boot or dual-display) delivers IH IRQs.
             const uint32_t destReg = gDcn.seg[2] + rdna4hpd::kSeg2HpdInterruptDest;
             const uint32_t beforeDest = dcn_rreg(&gDcn, destReg);
@@ -1527,6 +1360,7 @@ bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable) {
                 return false;
             }
             __atomic_store_n(&gDcn.hpdAckRecoveryNeeded, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&gHealedHpdStopping, 0u, __ATOMIC_RELEASE);
             gDcn.primaryHpdPin = static_cast<uint8_t>(hpd);
             __atomic_store_n(&gDcn.primaryHpdMask, armedMask, __ATOMIC_RELEASE);
             __atomic_store_n(&gDcn.primaryHpdEnabled, true, __ATOMIC_RELEASE);
@@ -1550,28 +1384,76 @@ bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable) {
 }
 
 void primaryHpdRecoverAck(uint32_t hpd) {
-    if (hpd >= DCN41_NUM_HPD) return;
+    if (hpd != 0xFFFFFFFFu && hpd >= DCN41_NUM_HPD) return;
     if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return;
-    rdna4_display_txn lease(rdna4peer::kLeaseLocalDisplay);
-    if (!lease.ok) return;
 
-    bool shouldAck = __atomic_load_n(&gDcn.hpdAckRecoveryNeeded, __ATOMIC_ACQUIRE);
-    if (!shouldAck) {
-        const uint32_t statusWord = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4hpd::hpd_status_reg(hpd));
-        if (statusWord != 0xffffffffu && (statusWord & rdna4hpd::kHpdAnyIrqStatusMask) != 0u) {
-            shouldAck = true;
+    uint32_t preMask = __atomic_load_n(&gDcn.primaryHpdMask, __ATOMIC_ACQUIRE);
+    if (hpd < DCN41_NUM_HPD) {
+        preMask |= (1u << hpd);
+    }
+    if (gDcn.primaryHpdPin < DCN41_NUM_HPD &&
+        __atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE)) {
+        preMask |= (1u << gDcn.primaryHpdPin);
+    }
+    bool needLease = __atomic_load_n(&gDcn.hpdAckRecoveryNeeded, __ATOMIC_ACQUIRE);
+    if (!needLease) {
+        for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+            if ((preMask & (1u << p)) == 0u) continue;
+            const uint32_t st = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4hpd::hpd_status_reg(p));
+            if (st != 0xffffffffu && (st & rdna4hpd::kHpdAnyIrqStatusMask) != 0u) {
+                needLease = true;
+                break;
+            }
         }
     }
-    if (!shouldAck) return;
+    if (!needLease) return;
 
-    const uint8_t pin = static_cast<uint8_t>(hpd);
-    gDcn.tag = "hpdrecov";
-    (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin });
-    (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD_RX, pin });
-    __atomic_store_n(&gDcn.hpdAckRecoveryNeeded, false, __ATOMIC_RELEASE);
+    HealedHpdBatch batch {};
+    {
+        rdna4_display_txn lease(rdna4peer::kLeaseLocalDisplay);
+        if (!lease.ok) return;
+
+        uint32_t scanMask = __atomic_load_n(&gDcn.primaryHpdMask, __ATOMIC_ACQUIRE);
+        if (hpd < DCN41_NUM_HPD) {
+            scanMask |= (1u << hpd);
+        }
+        if (gDcn.primaryHpdPin < DCN41_NUM_HPD &&
+            __atomic_load_n(&gDcn.primaryHpdEnabled, __ATOMIC_ACQUIRE)) {
+            scanMask |= (1u << gDcn.primaryHpdPin);
+        }
+
+        const bool recoveryFlagged = __atomic_load_n(&gDcn.hpdAckRecoveryNeeded, __ATOMIC_ACQUIRE);
+        gDcn.tag = "hpdrecov";
+        for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
+            if ((scanMask & (1u << p)) == 0u) continue;
+            const uint32_t st = dcn_rreg(&gDcn, gDcn.seg[2] + rdna4hpd::hpd_status_reg(p));
+            const bool latched = (st != 0xffffffffu && (st & rdna4hpd::kHpdAnyIrqStatusMask) != 0u);
+            if (!latched && !(recoveryFlagged && p == hpd)) continue;
+            const uint8_t pin = static_cast<uint8_t>(p);
+            if (latched && batch.count < 4u) {
+                HealedHpdEvent &ev = batch.events[batch.count++];
+                ev.pin = pin;
+                ev.isShortPulse = ((st & rdna4hpd::kHpdRxIntStatusMask) != 0u) &&
+                                  ((st & rdna4hpd::kHpdIntStatusMask) == 0u);
+                ev.senseHigh = rdna4hpd::hpd_sense_delayed(st);
+            }
+            (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD, pin });
+            (void)dcn41_irq_ack(&gDcn.d, dcn41_irq { DCN41_IRQ_HPD_RX, pin });
+        }
+        __atomic_store_n(&gDcn.hpdAckRecoveryNeeded, false, __ATOMIC_RELEASE);
+    }
+
+    if (batch.count > 0u) {
+        dispatchHealedHpdEvents(batch);
+    }
+}
+
+void primaryHpdRecoverAckAll() {
+    primaryHpdRecoverAck(0xFFFFFFFFu);
 }
 
 void primaryHpdShutdown() {
+    healed_hpd_quiesce_and_free();
     if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return;
     for (uint32_t p = 0u; p < DCN41_NUM_HPD; ++p) {
         (void)primaryHpdIrqSet(nullptr, p, false);
@@ -1586,529 +1468,6 @@ void primaryVblShutdown() {
     (void)primaryVblIrqSet(nullptr, gDcn.primaryVblOtg, false);
     __atomic_store_n(&gDcn.primaryVblEnabled, false, __ATOMIC_RELEASE);
     __atomic_store_n(&gDcn.armed, false, __ATOMIC_RELEASE);
-}
-
-uint32_t flip(uint64_t arg, uint64_t *out, unsigned outCount) {
-    rdna4_display_txn lease(rdna4peer::kLeaseLocalDisplay);
-    if (!lease.ok) {
-        if (out && outCount > 0u) out[0] = 0u;
-        return static_cast<uint32_t>(kIOReturnNotPermitted);
-    }
-    ensure_dcn_bound();
-    flip_restore_if_held("entry to dcnflip");
-
-    uint64_t readbackMc = 0ull;
-    uint32_t status = 0u;
-    uint32_t crcBaseRg = 0u, crcBaseB = 0u, crcBase2Rg = 0u, crcBase2B = 0u;
-    uint32_t crcTestRg = 0u, crcTestB = 0u, crcTest2Rg = 0u, crcTest2B = 0u;
-    uint32_t crcRestRg = 0u, crcRestB = 0u;
-    uint32_t witnessBits = 0u;
-
-    if (!gDcn.armed) {
-        RDNA4LOG("dcn-flip: display layer unarmed (status=%u)", gDcn.initStatus);
-        status = gDcn.initStatus ? gDcn.initStatus : 1u;
-    } else if (arg == 0ull) {
-        if (gDcn.flipPrepared) flip_restore("explicit dcnflip 0");
-        scanEscape("explicit dcnflip 0");
-        (void)dcn41_hubp_read_primary_addr(&gDcn.d, gDcn.flipHubp, &readbackMc);
-        RDNA4LOG("dcn-flip: restore-only cur=%#llx console=%#llx held=%d in=%llu out=%llu wd=%llu",
-                 static_cast<unsigned long long>(readbackMc),
-                 static_cast<unsigned long long>(gDcn.origMc),
-                 gDcn.flipHeld ? 1 : 0,
-                 static_cast<unsigned long long>(gDcn.flipsIn),
-                 static_cast<unsigned long long>(gDcn.flipsOut),
-                 static_cast<unsigned long long>(gDcn.watchdogRestores));
-    } else if (arg > 30ull) {
-        RDNA4LOG("dcn-flip: hold %llu s exceeds 30 s limit", static_cast<unsigned long long>(arg));
-        status = 0x20u;
-    } else {
-        const uint32_t holdMs = (arg == 1ull) ? 0u : static_cast<uint32_t>(arg) * 1000u;
-        status = flip_prepare();
-        if (status == 0u) {
-            bool otgOn = false;
-            uint32_t actW = 0u;
-            uint32_t actH = 0u;
-            (void)dcn41_otg_get_active_size(&gDcn.d, gDcn.flipOtg, &otgOn, &actW, &actH);
-            if (!otgOn || actW == 0u || actH == 0u) {
-                RDNA4LOG("dcn-flip: OTG %u inactive", gDcn.flipOtg);
-                status = 0x21u;
-            } else {
-                crc_enable(gDcn.flipOtg, actW, actH);
-                wait_frames(gDcn.flipOtg, 3u);
-                crc_read(gDcn.flipOtg, &crcBaseRg, &crcBaseB);
-                wait_frames(gDcn.flipOtg, 2u);
-                crc_read(gDcn.flipOtg, &crcBase2Rg, &crcBase2B);
-
-                gDcn.heldFrames = 0u;
-                gDcn.heldFrameCap = (holdMs + 4000u) / 16u;
-                {
-                    struct dcn41_irq vupdEvt {
-                        static_cast<uint8_t>(DCN41_IRQ_VUPDATE_NO_LOCK),
-                        static_cast<uint8_t>(gDcn.flipOtg)
-                    };
-                    gDcn.tag = "irqset";
-                    (void)dcn41_irq_set(&gDcn.d, vupdEvt, true);
-                    gDcn.srcEnabled = true;
-                    gDcn.srcKind = vupdEvt.kind;
-                    gDcn.srcInst = vupdEvt.inst;
-                }
-
-                clock_sec_t sec0 = 0, sec1 = 0;
-                clock_nsec_t nsec0 = 0, nsec1 = 0;
-                bool pendingNow = false;
-                bool pendingLater = false;
-                uint64_t earliestMc = 0ull;
-
-                gDcn.flipHeld = true;
-                clock_get_calendar_nanotime(&sec0, &nsec0);
-                status = static_cast<uint32_t>(static_cast<int32_t>(-flip_program(gDcn.testMc, "flipin")));
-                ++gDcn.flipsIn;
-                (void)dcn41_hubp_is_flip_pending(&gDcn.d, gDcn.flipHubp, &pendingNow, &earliestMc);
-                RDNA4LOG("dcn-flip: flip-in mc=%#llx wall=%llu.%09u st=%u pend=%d hold=%ums cap=%u",
-                         static_cast<unsigned long long>(gDcn.testMc),
-                         static_cast<unsigned long long>(sec0), static_cast<unsigned>(nsec0),
-                         status, pendingNow ? 1 : 0, holdMs, gDcn.heldFrameCap);
-
-                wait_frames(gDcn.flipOtg, 2u);
-                (void)dcn41_hubp_is_flip_pending(&gDcn.d, gDcn.flipHubp, &pendingLater, &earliestMc);
-                crc_read(gDcn.flipOtg, &crcTestRg, &crcTestB);
-                wait_frames(gDcn.flipOtg, 2u);
-                crc_read(gDcn.flipOtg, &crcTest2Rg, &crcTest2B);
-
-                for (uint32_t elapsed = 0u; elapsed < holdMs && gDcn.flipHeld; elapsed += 250u) {
-                    IOSleep(250u);
-                }
-
-                const uint32_t framesCounted = gDcn.heldFrames;
-                flip_restore(arg == 1ull ? "single-frame flip" : "hold complete");
-                clock_get_calendar_nanotime(&sec1, &nsec1);
-                wait_frames(gDcn.flipOtg, 3u);
-                crc_read(gDcn.flipOtg, &crcRestRg, &crcRestB);
-                (void)dcn41_hubp_read_primary_addr(&gDcn.d, gDcn.flipHubp, &readbackMc);
-
-                {
-                    struct dcn41_irq offEvt { gDcn.srcKind, gDcn.srcInst };
-                    gDcn.tag = "irqoff";
-                    (void)dcn41_irq_set(&gDcn.d, offEvt, false);
-                    gDcn.srcEnabled = false;
-                }
-                crc_disable(gDcn.flipOtg);
-
-                witnessBits = (pendingNow ? 1u : 0u) |
-                              (pendingLater ? 0u : 2u) |
-                              ((earliestMc == gDcn.testMc) ? 4u : 0u) |
-                              ((readbackMc == gDcn.origMc) ? 8u : 0u) |
-                              (((crcBaseRg != crcTestRg) || (crcBaseB != crcTestB)) ? 16u : 0u) |
-                              (((crcRestRg == crcBaseRg) && (crcRestB == crcBaseB)) ? 32u : 0u) |
-                              (((crcBaseRg == crcBase2Rg) && (crcBaseB == crcBase2B)) ? 64u : 0u);
-
-                RDNA4LOG("dcn-flip: window %llu.%09u->%llu.%09u hold=%ums frames=%u",
-                         static_cast<unsigned long long>(sec0), static_cast<unsigned>(nsec0),
-                         static_cast<unsigned long long>(sec1), static_cast<unsigned>(nsec1),
-                         holdMs, framesCounted);
-                RDNA4LOG("dcn-flip: crc base=%08x/%08x,%08x/%08x test=%08x/%08x,%08x/%08x rest=%08x/%08x",
-                         crcBaseRg, crcBaseB, crcBase2Rg, crcBase2B,
-                         crcTestRg, crcTestB, crcTest2Rg, crcTest2B, crcRestRg, crcRestB);
-                RDNA4LOG("dcn-flip: witness=%#x plane=%#llx orig=%#llx allow=%llu ref=%llu",
-                         witnessBits, static_cast<unsigned long long>(readbackMc),
-                         static_cast<unsigned long long>(gDcn.origMc),
-                         static_cast<unsigned long long>(gDcn.allow.allowed),
-                         static_cast<unsigned long long>(gDcn.allow.refused));
-
-                if (readbackMc != gDcn.origMc) {
-                    RDNA4LOG("dcn-flip: plane restore mismatch; retrying");
-                    flip_restore("restore retry");
-                    (void)dcn41_hubp_read_primary_addr(&gDcn.d, gDcn.flipHubp, &readbackMc);
-                    RDNA4LOG("dcn-flip: post-retry plane=%#llx", static_cast<unsigned long long>(readbackMc));
-                }
-            }
-        }
-    }
-
-    if (out) {
-        if (outCount > 0u) out[0] = gDcn.armed ? 1u : 0u;
-        if (outCount > 1u) out[1] = status;
-        if (outCount > 2u) out[2] = static_cast<uint64_t>(gDcn.flipOtg) | (static_cast<uint64_t>(gDcn.flipHubp) << 8);
-        if (outCount > 3u) out[3] = gDcn.origMc;
-        if (outCount > 4u) out[4] = gDcn.testMc;
-        if (outCount > 5u) out[5] = witnessBits;
-        if (outCount > 6u) out[6] = static_cast<uint64_t>(crcBaseRg) | (static_cast<uint64_t>(crcBaseB) << 32);
-        if (outCount > 7u) out[7] = static_cast<uint64_t>(crcTestRg) | (static_cast<uint64_t>(crcTestB) << 32);
-        if (outCount > 8u) out[8] = static_cast<uint64_t>(crcRestRg) | (static_cast<uint64_t>(crcRestB) << 32);
-        if (outCount > 9u) out[9] = gDcn.allow.allowed;
-        if (outCount > 10u) out[10] = gDcn.allow.refused;
-        if (outCount > 11u) {
-            out[11] = static_cast<uint64_t>(gDcn.fbWidth) |
-                      (static_cast<uint64_t>(gDcn.fbHeight) << 16) |
-                      (static_cast<uint64_t>(gDcn.fbPitchPx) << 32) |
-                      (static_cast<uint64_t>(gDcn.fbPixFmt) << 48);
-        }
-        if (outCount > 12u) out[12] = readbackMc;
-    }
-    return status;
-}
-
-uint32_t mode(uint64_t arg, uint64_t *out, unsigned outCount) {
-    rdna4_display_txn lease(rdna4peer::kLeaseLocalDisplay);
-    if (!lease.ok) {
-        if (out && outCount > 0u) out[0] = 0u;
-        return static_cast<uint32_t>(kIOReturnNotPermitted);
-    }
-    ensure_dcn_bound();
-    flip_restore_if_held("entry to dcnmode");
-
-    struct dcn41_otg_timing snapBefore {};
-    struct dcn41_otg_timing snapAfter {};
-    struct dcn41_timing_decoded decBefore {};
-    struct dcn41_timing_decoded decAfter {};
-    uint32_t status = 0u;
-    uint32_t diffCount = 0xFFFFFFFFu;
-    uint32_t frameStart = 0u;
-    uint32_t frameEnd = 0u;
-    uint32_t stallCount = 0u;
-    uint64_t mhzBefore = 0ull;
-    uint64_t mhzDuring = 0ull;
-    uint64_t mhzAfter = 0ull;
-    const bool deltaMode = (arg >= 101ull && arg <= 130ull);
-    int activeOtg = -1;
-
-    do {
-        if (!gDcn.armed) {
-            RDNA4LOG("dcn-mode: display layer unarmed (status=%u)", gDcn.initStatus);
-            status = gDcn.initStatus ? gDcn.initStatus : 1u;
-            break;
-        }
-        if (arg > 30ull && !deltaMode) {
-            RDNA4LOG("dcn-mode: invalid arg %llu", static_cast<unsigned long long>(arg));
-            status = 0x20u;
-            break;
-        }
-        activeOtg = lit_otg();
-        if (activeOtg < 0) {
-            RDNA4LOG("dcn-mode: no active OTG");
-            status = 2u;
-            break;
-        }
-        const uint32_t pipe = static_cast<uint32_t>(activeOtg);
-        const uint32_t dwellMs = deltaMode
-            ? static_cast<uint32_t>(arg - 100ull) * 1000u
-            : ((arg <= 1ull) ? 0u : static_cast<uint32_t>(arg) * 1000u);
-
-        if (dcn41_otg_read_timing(&gDcn.d, pipe, &snapBefore) != DCN41_OK) {
-            RDNA4LOG("dcn-mode: failed to read OTG %u timing", pipe);
-            status = 3u;
-            break;
-        }
-        dcn41_otg_timing_decode(&snapBefore, &decBefore);
-
-        if (!gDcn.goldenValid) {
-            gDcn.golden = snapBefore;
-            gDcn.goldenValid = true;
-            RDNA4LOG("dcn-mode: saved baseline timing snapshot (OTG %u)", pipe);
-        }
-
-        RDNA4LOG("dcn-mode: OTG%u %ux%u tot=%ux%u sync=%u/%u blank=%u..%u/%u..%u vsu=%u vupd=%u/%u vrdy=%u en=%u lk=%u fc=%u",
-                 pipe, decBefore.h_active, decBefore.v_active, decBefore.h_total, decBefore.v_total,
-                 decBefore.h_sync_width, decBefore.v_sync_width, decBefore.h_blank_start,
-                 decBefore.h_blank_end, decBefore.v_blank_start, decBefore.v_blank_end,
-                 decBefore.vstartup, decBefore.vupdate_offset, decBefore.vupdate_width,
-                 decBefore.vready_offset, decBefore.master_en, decBefore.update_lock_held,
-                 snapBefore.frame_count);
-        for (uint32_t idx = 0u; idx < DCN41_TIMING_W_COUNT; ++idx) {
-            RDNA4LOG("dcn-mode: W %-24s %#010x=%#010x", dcn41_timing_w_name(idx),
-                     gDcn.seg[2] + dcn41_timing_w_offset(idx) + 0x80u * pipe, snapBefore.w[idx]);
-        }
-        for (uint32_t idx = 0u; idx < DCN41_TIMING_R_COUNT; ++idx) {
-            RDNA4LOG("dcn-mode: R %-24s %#010x=%#010x", dcn41_timing_r_name(idx),
-                     gDcn.seg[2] + dcn41_timing_r_offset(idx) + 0x80u * pipe, snapBefore.r[idx]);
-        }
-
-        if (arg == 0ull) {
-            uint32_t firstW = 0u;
-            uint32_t firstR = 0u;
-            const uint32_t drift = dcn41_otg_timing_diff(&gDcn.golden, &snapBefore, &firstW, &firstR);
-            if (drift != 0u && gDcn.goldenValid && gDcn.golden.otg == pipe) {
-                RDNA4LOG("dcn-mode: drift=%u (w=%s r=%s); restoring baseline timing",
-                         drift, dcn41_timing_w_name(firstW), dcn41_timing_r_name(firstR));
-                gDcn.tag = "modegold";
-                const int rc = dcn41_otg_write_timing(&gDcn.d, pipe, &gDcn.golden);
-                ++gDcn.goldenRestores;
-                RDNA4LOG("dcn-mode: baseline restore rc=%d", rc);
-            } else {
-                RDNA4LOG("dcn-mode: read-only check drift=%u", drift);
-            }
-            diffCount = drift;
-            break;
-        }
-
-        frameStart = snapBefore.frame_count;
-        struct dcn41_otg_timing programmed = snapBefore;
-        uint32_t cntBefore = 0u;
-        uint32_t cntDuring = 0u;
-        uint32_t cntAfter = 0u;
-        if (deltaMode) {
-            const int adjRc = dcn41_otg_timing_adjust_v_total(&programmed, kVTotalDeltaLines);
-            if (adjRc != DCN41_OK) {
-                RDNA4LOG("dcn-mode: v_total delta %d rejected (%d)", kVTotalDeltaLines, adjRc);
-                status = 0x50u;
-                break;
-            }
-            mhzBefore = measure_refresh_mhz(pipe, 2000u, &cntBefore);
-            RDNA4LOG("dcn-mode: pre-change %llu mHz (%u frames) vtotal %#010x->%#010x (%u->%u)",
-                     static_cast<unsigned long long>(mhzBefore), cntBefore,
-                     snapBefore.w[DCN41_TW_V_TOTAL], programmed.w[DCN41_TW_V_TOTAL],
-                     (snapBefore.w[DCN41_TW_V_TOTAL] & 0x7FFFu) + 1u,
-                     (programmed.w[DCN41_TW_V_TOTAL] & 0x7FFFu) + 1u);
-        }
-
-        gDcn.tag = deltaMode ? "modereal" : "modeset";
-        const int writeRc = dcn41_otg_write_timing(&gDcn.d, pipe, &programmed);
-        ++gDcn.retimings;
-        RDNA4LOG("dcn-mode: wrote %s timing to OTG%u (%u regs) rc=%d dwell=%ums",
-                 deltaMode ? "adjusted" : "identical", pipe, DCN41_TIMING_W_COUNT, writeRc, dwellMs);
-        if (writeRc != DCN41_OK) status = 0x30u;
-
-        wait_frames(pipe, 2u);
-        if (deltaMode) {
-            mhzDuring = measure_refresh_mhz(pipe, 2000u, &cntDuring);
-            RDNA4LOG("dcn-mode: active %llu mHz (%u frames, base=%llu)",
-                     static_cast<unsigned long long>(mhzDuring), cntDuring,
-                     static_cast<unsigned long long>(mhzBefore));
-        }
-
-        if (dwellMs > 0u) {
-            uint32_t prevFrame = 0u;
-            (void)dcn41_otg_get_frame_count(&gDcn.d, pipe, &prevFrame);
-            for (uint32_t elapsed = 0u; elapsed < dwellMs; elapsed += 250u) {
-                IOSleep(250u);
-                uint32_t curFrame = 0u;
-                if (dcn41_otg_get_frame_count(&gDcn.d, pipe, &curFrame) != DCN41_OK) break;
-                if (dcn41_frame_delta(prevFrame, curFrame) == 0u) {
-                    ++stallCount;
-                    ++gDcn.retimingStalls;
-                    RDNA4LOG("dcn-mode: frame counter stalled at %u; restoring original timing", curFrame);
-                    gDcn.tag = "modestall";
-                    (void)dcn41_otg_write_timing(&gDcn.d, pipe, &snapBefore);
-                    break;
-                }
-                prevFrame = curFrame;
-            }
-        }
-
-        gDcn.tag = "moderestore";
-        (void)dcn41_otg_write_timing(&gDcn.d, pipe, &snapBefore);
-        wait_frames(pipe, 2u);
-
-        if (dcn41_otg_read_timing(&gDcn.d, pipe, &snapAfter) != DCN41_OK) {
-            RDNA4LOG("dcn-mode: failed to re-read OTG %u timing", pipe);
-            if (status == 0u) status = 4u;
-            break;
-        }
-        dcn41_otg_timing_decode(&snapAfter, &decAfter);
-        uint32_t firstW = 0u;
-        uint32_t firstR = 0u;
-        diffCount = dcn41_otg_timing_diff(&snapBefore, &snapAfter, &firstW, &firstR);
-        frameEnd = snapAfter.frame_count;
-
-        RDNA4LOG("dcn-mode: verify diffs=%u(w=%s r=%s) %ux%u->%ux%u fc=%u->%u(+%u) stalls=%u allow=%llu/%llu",
-                 diffCount, diffCount ? dcn41_timing_w_name(firstW) : "none",
-                 diffCount ? dcn41_timing_r_name(firstR) : "none",
-                 decBefore.h_active, decBefore.v_active, decAfter.h_active, decAfter.v_active,
-                 frameStart, frameEnd, dcn41_frame_delta(frameStart, frameEnd), stallCount,
-                 static_cast<unsigned long long>(gDcn.allow.allowed),
-                 static_cast<unsigned long long>(gDcn.allow.refused));
-        if (diffCount != 0u) {
-            for (uint32_t idx = 0u; idx < DCN41_TIMING_W_COUNT; ++idx) {
-                if (snapBefore.w[idx] != snapAfter.w[idx]) {
-                    RDNA4LOG("dcn-mode: diff W %-24s %#010x->%#010x",
-                             dcn41_timing_w_name(idx), snapBefore.w[idx], snapAfter.w[idx]);
-                }
-            }
-            for (uint32_t idx = 0u; idx < DCN41_TIMING_R_COUNT; ++idx) {
-                if (snapBefore.r[idx] != snapAfter.r[idx]) {
-                    RDNA4LOG("dcn-mode: diff R %-24s %#010x->%#010x",
-                             dcn41_timing_r_name(idx), snapBefore.r[idx], snapAfter.r[idx]);
-                }
-            }
-            if (status == 0u) status = 0x40u;
-        }
-        if (deltaMode) {
-            mhzAfter = measure_refresh_mhz(pipe, 2000u, &cntAfter);
-            RDNA4LOG("dcn-mode: post-restore %llu mHz (%u frames; pre=%llu during=%llu)",
-                     static_cast<unsigned long long>(mhzAfter), cntAfter,
-                     static_cast<unsigned long long>(mhzBefore),
-                     static_cast<unsigned long long>(mhzDuring));
-        }
-        if (dcn41_frame_delta(frameStart, frameEnd) == 0u) {
-            RDNA4LOG("dcn-mode: OTG frame counter did not advance");
-            if (status == 0u) status = 0x41u;
-        }
-    } while (false);
-
-    if (out) {
-        if (outCount > 0u) out[0] = gDcn.armed ? 1u : 0u;
-        if (outCount > 1u) out[1] = status;
-        if (outCount > 2u) out[2] = static_cast<uint64_t>(static_cast<int64_t>(activeOtg));
-        if (outCount > 3u) out[3] = diffCount;
-        if (outCount > 4u) {
-            out[4] = static_cast<uint64_t>(decBefore.h_active) |
-                     (static_cast<uint64_t>(decBefore.v_active) << 16) |
-                     (static_cast<uint64_t>(decBefore.h_total) << 32) |
-                     (static_cast<uint64_t>(decBefore.v_total) << 48);
-        }
-        if (outCount > 5u) {
-            out[5] = static_cast<uint64_t>(decAfter.h_active) |
-                     (static_cast<uint64_t>(decAfter.v_active) << 16) |
-                     (static_cast<uint64_t>(decAfter.h_total) << 32) |
-                     (static_cast<uint64_t>(decAfter.v_total) << 48);
-        }
-        if (outCount > 6u) out[6] = frameStart;
-        if (outCount > 7u) out[7] = frameEnd;
-        if (outCount > 8u) out[8] = dcn41_frame_delta(frameStart, frameEnd);
-        if (outCount > 9u) out[9] = gDcn.allow.allowed;
-        if (outCount > 10u) out[10] = gDcn.allow.refused;
-        if (outCount > 11u) {
-            out[11] = static_cast<uint64_t>(stallCount) |
-                      (static_cast<uint64_t>(gDcn.retimings) << 16) |
-                      (static_cast<uint64_t>(gDcn.goldenRestores) << 32);
-        }
-        if (outCount > 12u) {
-            out[12] = (mhzBefore & 0xFFFFFull) |
-                      ((mhzDuring & 0xFFFFFull) << 20) |
-                      ((mhzAfter & 0xFFFFFull) << 40) |
-                      (static_cast<uint64_t>(decBefore.update_lock_held ? 1u : 0u) << 60) |
-                      (static_cast<uint64_t>(decAfter.master_en ? 1u : 0u) << 61) |
-                      (static_cast<uint64_t>(deltaMode ? 1u : 0u) << 62);
-        }
-    }
-    return status;
-}
-
-static int fm_active_pipe() {
-    const uint32_t primaryPipe = garnet_primary_fb_active_otg();
-    if (primaryPipe < DCN41_NUM_PIPES) return static_cast<int>(primaryPipe);
-    return lit_otg();
-}
-
-uint32_t fmArmed() {
-    return gDcn.armed ? 1u : 0u;
-}
-
-uint32_t fmTestFlipHeld() {
-    return gDcn.flipHeld ? 1u : 0u;
-}
-
-int fmHubpGeom(uint32_t *widthOut, uint32_t *heightOut, uint32_t *pitchOut, uint32_t *fmtOut, uint32_t *swOut) {
-    if (!gDcn.armed) return DCN41_E_UNINIT;
-    const int pipeIdx = fm_active_pipe();
-    if (pipeIdx < 0 || pipeIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
-    const uint32_t pipe = static_cast<uint32_t>(pipeIdx);
-    const uint32_t dimReg = dcn_rreg(&gDcn, hubp_reg(kOffViewportDim, pipe));
-    const uint32_t pitchReg = dcn_rreg(&gDcn, hubp_reg(kOffSurfPitch, pipe));
-    const uint32_t cfgReg = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig, pipe));
-    const uint32_t tileReg = dcn_rreg(&gDcn, hubp_reg(kOffTilingConfig, pipe));
-    *widthOut = dimReg & 0xFFFFu;
-    *heightOut = (dimReg >> 16) & 0xFFFFu;
-    *pitchOut = (pitchReg & 0xFFFFu) + 1u;
-    *fmtOut = cfgReg & 0x7Fu;
-    *swOut = tileReg & 0x1Fu;
-    return DCN41_OK;
-}
-
-int fmReadFront(uint32_t *pending, uint64_t *earliest) {
-    if (!gDcn.armed) return DCN41_E_UNINIT;
-    const int pipeIdx = fm_active_pipe();
-    if (pipeIdx < 0 || pipeIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
-    bool isPending = true;
-    const int rc = dcn41_hubp_is_flip_pending(&gDcn.d, static_cast<uint32_t>(pipeIdx), &isPending, earliest);
-    *pending = isPending ? 1u : 0u;
-    return rc;
-}
-
-int fmReadPrimary(uint64_t *mc) {
-    if (!gDcn.armed) return DCN41_E_UNINIT;
-    const int pipeIdx = fm_active_pipe();
-    if (pipeIdx < 0 || pipeIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
-    return dcn41_hubp_read_primary_addr(&gDcn.d, static_cast<uint32_t>(pipeIdx), mc);
-}
-
-int fmFlip(uint64_t mc, const char *tag) {
-    if (!gDcn.armed) return DCN41_E_UNINIT;
-    rdna4_display_txn lease(rdna4peer::kLeaseLocalDisplay);
-    if (!lease.ok) return DCN41_E_UNINIT;
-    const int pipeIdx = fm_active_pipe();
-    if (pipeIdx < 0 || pipeIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
-    const uint32_t pipe = static_cast<uint32_t>(pipeIdx);
-    const int linearRc = dcn41_hubp_require_linear(&gDcn.d, pipe);
-    if (linearRc != DCN41_OK) return linearRc;
-    gDcn.tag = tag;
-    return dcn41_hubp_program_flip(&gDcn.d, pipe, mc, 0u, false, false);
-}
-
-int fmSetExact(uint64_t a, uint64_t b, uint32_t n) {
-    if (!gDcn.armed) return DCN41_E_UNINIT;
-    const int pipeIdx = fm_active_pipe();
-    if (pipeIdx < 0 || pipeIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
-    const uint32_t pipe = static_cast<uint32_t>(pipeIdx);
-    if (n != 0u && !gDcn.d.hubp_request_valid[pipe]) {
-        uint64_t curMc = 0ull;
-        const int rc = dcn41_hubp_read_primary_addr(&gDcn.d, pipe, &curMc);
-        if (rc != DCN41_OK || curMc == 0ull) return rc != DCN41_OK ? rc : DCN41_E_ADDR;
-        gDcn.d.hubp_request_addr[pipe] = curMc;
-        gDcn.d.hubp_request_valid[pipe] = 1;
-    }
-    const uint64_t targets[2] = { a, b };
-    return dcn41_dev_set_flip_exact(&gDcn.d, n ? targets : nullptr, n);
-}
-
-int fmFrameCount(uint32_t *fc) {
-    if (!gDcn.armed) return DCN41_E_UNINIT;
-    const int pipeIdx = fm_active_pipe();
-    if (pipeIdx < 0 || pipeIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
-    return dcn41_otg_get_frame_count(&gDcn.d, static_cast<uint32_t>(pipeIdx), fc);
-}
-
-uint64_t fmAllowCounts(uint64_t *refused) {
-    if (refused) *refused = gDcn.allow.refused;
-    return gDcn.allow.allowed;
-}
-
-int fmCrcBegin() {
-    if (!gDcn.armed) return DCN41_E_UNINIT;
-    rdna4_display_txn lease(rdna4peer::kLeaseLocalDisplay);
-    if (!lease.ok) return DCN41_E_UNINIT;
-    const int pipeIdx = fm_active_pipe();
-    if (pipeIdx < 0 || pipeIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
-    const uint32_t pipe = static_cast<uint32_t>(pipeIdx);
-    bool otgOn = false;
-    uint32_t actW = 0u;
-    uint32_t actH = 0u;
-    if (dcn41_otg_get_active_size(&gDcn.d, pipe, &otgOn, &actW, &actH) != DCN41_OK ||
-        !otgOn || actW == 0u || actH == 0u) {
-        return DCN41_E_INST;
-    }
-    crc_enable(pipe, actW, actH);
-    wait_frames(pipe, 3u);
-    return DCN41_OK;
-}
-
-int fmCrcRead(uint32_t frames, uint32_t *rg, uint32_t *b) {
-    if (!gDcn.armed) return DCN41_E_UNINIT;
-    const int pipeIdx = fm_active_pipe();
-    if (pipeIdx < 0 || pipeIdx >= static_cast<int>(DCN41_NUM_PIPES)) return DCN41_E_INST;
-    const uint32_t pipe = static_cast<uint32_t>(pipeIdx);
-    if (frames > 0u) wait_frames(pipe, frames);
-    crc_read(pipe, rg, b);
-    return DCN41_OK;
-}
-
-void fmCrcEnd() {
-    if (!gDcn.armed) return;
-    rdna4_display_txn lease(rdna4peer::kLeaseLocalDisplay);
-    if (!lease.ok) return;
-    const int pipeIdx = fm_active_pipe();
-    if (pipeIdx < 0 || pipeIdx >= static_cast<int>(DCN41_NUM_PIPES)) return;
-    crc_disable(static_cast<uint32_t>(pipeIdx));
 }
 
 } // namespace rdna4dcn

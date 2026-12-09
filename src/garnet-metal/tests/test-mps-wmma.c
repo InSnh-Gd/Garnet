@@ -414,8 +414,8 @@ static void test_spv_recognizer_and_fail_closed(void) {
     });
     assert(garnet_mps_wmma_match_spv(GARNET_MPS_WMMA_KERNEL_NAME, &plan, spv.w, spv.n, &info) == 0);
 
-    /* OpFSub / OpAtomic / OpFunctionCall rejected */
-    const uint16_t bad_ops[] = { GMPS_SPV_OP_FSUB, GMPS_SPV_OP_FDIV, GMPS_SPV_OP_ATOMIC_MIN, GMPS_SPV_OP_FUNC_CALL };
+    /* OpFSub / OpAtomic / OpFunctionCall / extra OpFMul (fmul_count == 2 on pure BIAS) rejected */
+    const uint16_t bad_ops[] = { GMPS_SPV_OP_FSUB, GMPS_SPV_OP_FDIV, GMPS_SPV_OP_ATOMIC_MIN, GMPS_SPV_OP_FUNC_CALL, GMPS_SPV_OP_FMUL };
     for (size_t i = 0u; i < sizeof(bad_ops) / sizeof(bad_ops[0]); ++i) {
         build_synth_conv_spv(&spv, &(synth_spv_cfg_t){
             .b26_offs = b26_1x1, .nb26 = 8u, .b23_offs = b23_b, .nb23 = 4u,

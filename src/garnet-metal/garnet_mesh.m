@@ -155,7 +155,7 @@ enum {
 };
 
 // =================================================================================================
-// 1. Lazy VK_EXT_mesh_shader proc loader & garnetxlate Stage 3 FFI resolver
+// 1. Lazy VK_EXT_mesh_shader proc loader & garnetxlate mesh/object FFI resolver
 // =================================================================================================
 
 typedef struct {
@@ -176,11 +176,11 @@ static BOOL rdna4_mesh_resolve_vk_funcs(void) {
             RDNA4MeshFn.cmdDrawMeshTasksIndirectEXT = (PFN_vkCmdDrawMeshTasksIndirectEXT)
                 vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdDrawMeshTasksIndirectEXT");
         }
-        if (!RDNA4MeshFn.cmdDrawMeshTasksEXT && rdna4_gipa && RDNA4R.inst) {
+        if (!RDNA4MeshFn.cmdDrawMeshTasksEXT && RDNA4R.coreDev.vk.get_instance_proc_addr != NULL && RDNA4R.inst) {
             RDNA4MeshFn.cmdDrawMeshTasksEXT = (PFN_vkCmdDrawMeshTasksEXT)
                 rdna4_gipa(RDNA4R.inst, "vkCmdDrawMeshTasksEXT");
         }
-        if (!RDNA4MeshFn.cmdDrawMeshTasksIndirectEXT && rdna4_gipa && RDNA4R.inst) {
+        if (!RDNA4MeshFn.cmdDrawMeshTasksIndirectEXT && RDNA4R.coreDev.vk.get_instance_proc_addr != NULL && RDNA4R.inst) {
             RDNA4MeshFn.cmdDrawMeshTasksIndirectEXT = (PFN_vkCmdDrawMeshTasksIndirectEXT)
                 rdna4_gipa(RDNA4R.inst, "vkCmdDrawMeshTasksIndirectEXT");
         }
@@ -259,7 +259,7 @@ static BOOL rdna4_mesh_parse_meta_dict(NSDictionary *meta, rdna4mesh_refl_t *out
 }
 
 // =================================================================================================
-// 3. Stage 3 mesh/object translation + cache key helper (64 MiB worker stack)
+// 3. Mesh/object shader translation + cache key helper (64 MiB worker stack)
 // =================================================================================================
 
 static NSString *rdna4_mesh_stage_cache_key(const char *role, NSString *entrySha,
@@ -406,7 +406,8 @@ static BOOL rdna4_mesh_translate_stage(id fn, const char *role, BOOL emulatedPay
             NSString *metaPath = [dir stringByAppendingPathComponent:[k stringByAppendingString:@".meta.json"]];
             NSData *metaData = [NSData dataWithContentsOfFile:metaPath];
             if (!metaData.length || !rdna4x_v4_meta_is_compatible((const char *)metaData.bytes, metaData.length, 0)) continue;
-            NSDictionary *cachedMeta = rdna4_meta_for_spv(spvPath);
+            id cachedObj = [NSJSONSerialization JSONObjectWithData:metaData options:0 error:NULL];
+            NSDictionary *cachedMeta = [cachedObj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)cachedObj : nil;
             if (!cachedMeta) continue;
             rdna4mesh_refl_t parsed = {0};
             if (rdna4_mesh_parse_meta_dict(cachedMeta, &parsed, NULL)) {
@@ -605,14 +606,6 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
 // =================================================================================================
 // 4. RDNA4MeshRenderPipelineState (subclass of RDNA4RenderPipelineState)
 // =================================================================================================
-
-#ifndef RDNA4_HAS_MESH_PIPELINE_QUERY
-
-@implementation RDNA4RenderPipelineState (RDNA4MeshQuery)
-- (BOOL)rdna4IsMeshPipeline { return NO; }
-@end
-#endif
-
 
 @implementation RDNA4MeshRenderPipelineState
 
@@ -888,9 +881,19 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         .pDynamicStates = dyn,
     };
     // VK_EXT_mesh_shader VUIDs: pVertexInputState, pInputAssemblyState, and pTessellationState MUST be NULL.
+    const BOOL useDynRender = _useDynamicRendering;
+    VkPipelineRenderingCreateInfo prci;
+    memset(&prci, 0, sizeof(prci));
+    prci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    prci.colorAttachmentCount = _na;
+    prci.pColorAttachmentFormats = _na ? _pc.caFmt : NULL;
+    prci.depthAttachmentFormat = (_dpf != MTLPixelFormatInvalid) ? _dsVk : VK_FORMAT_UNDEFINED;
+    prci.stencilAttachmentFormat = (_spf != MTLPixelFormatInvalid) ? _dsVk : VK_FORMAT_UNDEFINED;
+
     VkGraphicsPipelineCreateInfo gpc;
     memset(&gpc, 0, sizeof(gpc));
     gpc.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpc.pNext = useDynRender ? &prci : NULL;
     gpc.stageCount = stCount;
     gpc.pStages = st;
     gpc.pViewportState = &vps;
@@ -900,7 +903,7 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
     gpc.pColorBlendState = &cb;
     gpc.pDynamicState = &ds;
     gpc.layout = _pl;
-    gpc.renderPass = _rp;
+    gpc.renderPass = useDynRender ? VK_NULL_HANDLE : _rp;
     VkPipelineCache pc = RDNA4R.pc;
 #ifdef RDNA4_BINARY_ARCHIVE_IMPL_INC
     pc = rdna4_ba_vkcache();
@@ -1210,13 +1213,17 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
 
     VkAttachmentDescription ads[9];
     VkAttachmentReference refs[8];
-    uint32_t na = 0u, dualSrcUsed = 0u;
+    uint32_t na = 0u, usedColors = 0u, dualSrcUsed = 0u;
     id colorAtts = rdna4x_prop(d, "colorAttachments");
+    if (fsp && !(fsp = rdna4_fragment_attachment_exports(fsp, colorAtts, err))) {
+        free(ro); free(rm); free(rf); return nil;
+    }
     for (NSUInteger i = 0; i < 8; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *ca = colorAtts ? colorAtts[i] : nil;
+        refs[i] = (VkAttachmentReference){ VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED };
         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
         const RDNA4Fmt *f = rdna4_fmt(ca.pixelFormat);
-        if (!f || (f->flags & (RDNA4F_A8 | RDNA4F_BC))) {
+        if (!f || (f->flags & RDNA4F_BC)) {
             if (err) *err = rdna4_err(43, [NSString stringWithFormat:@"unsupported colour attachment format %lu", (unsigned long)ca.pixelFormat]);
             free(ro); free(rm); free(rf); return nil;
         }
@@ -1227,12 +1234,13 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
             if (err) *err = rdna4_err(43, [NSString stringWithFormat:@"unsupported colour attachment format %lu (RADV lacks attachment/blend support)", (unsigned long)ca.pixelFormat]);
             free(ro); free(rm); free(rf); return nil;
         }
-        ads[na] = gm_make_color_attachment_desc(f->vk, _pc.samples);
-        refs[na] = (VkAttachmentReference){ na, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        ads[usedColors] = gm_make_color_attachment_desc(f->vk, _pc.samples);
+        _pc.caFmt[i] = f->vk;
+        refs[i] = (VkAttachmentReference){ usedColors++, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
         VkColorComponentFlags wm = gm_mtl_write_mask_to_vk(ca.writeMask);
         if (!_hasFrag) wm = 0u;
-        else if (rf && !(rf->outmask & (1u << na))) wm = 0u;
-        _cba[na] = (VkPipelineColorBlendAttachmentState){ .colorWriteMask = wm };
+        else if (rf && !(rf->outmask & (1u << i))) wm = 0u;
+        _cba[i] = (VkPipelineColorBlendAttachmentState){ .colorWriteMask = wm };
         if (ca.isBlendingEnabled) {
             BOOL blendBad = NO;
             BOOL (^isDual)(MTLBlendFactor) = ^(MTLBlendFactor bf) {
@@ -1242,25 +1250,27 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
             if (isDual(ca.sourceRGBBlendFactor) || isDual(ca.destinationRGBBlendFactor) ||
                 isDual(ca.sourceAlphaBlendFactor) || isDual(ca.destinationAlphaBlendFactor)) {
                 dualSrcUsed++;
-                if (!RDNA4R.dualSrcBlend || na >= RDNA4R.lim.maxFragmentDualSrcAttachments ||
+                if (!RDNA4R.dualSrcBlend || i >= RDNA4R.lim.maxFragmentDualSrcAttachments ||
                     dualSrcUsed > RDNA4R.lim.maxFragmentDualSrcAttachments)
                     blendBad = YES;
             }
-            _cba[na].blendEnable = VK_TRUE;
-            _cba[na].srcColorBlendFactor = rdna4_bf(ca.sourceRGBBlendFactor, &blendBad);
-            _cba[na].dstColorBlendFactor = rdna4_bf(ca.destinationRGBBlendFactor, &blendBad);
-            _cba[na].srcAlphaBlendFactor = rdna4_bf(ca.sourceAlphaBlendFactor, &blendBad);
-            _cba[na].dstAlphaBlendFactor = rdna4_bf(ca.destinationAlphaBlendFactor, &blendBad);
-            _cba[na].colorBlendOp = rdna4_bo(ca.rgbBlendOperation, &blendBad);
-            _cba[na].alphaBlendOp = rdna4_bo(ca.alphaBlendOperation, &blendBad);
+            _cba[i].blendEnable = VK_TRUE;
+            _cba[i].srcColorBlendFactor = rdna4_bf(ca.sourceRGBBlendFactor, &blendBad);
+            _cba[i].dstColorBlendFactor = rdna4_bf(ca.destinationRGBBlendFactor, &blendBad);
+            _cba[i].srcAlphaBlendFactor = rdna4_bf(ca.sourceAlphaBlendFactor, &blendBad);
+            _cba[i].dstAlphaBlendFactor = rdna4_bf(ca.destinationAlphaBlendFactor, &blendBad);
+            _cba[i].colorBlendOp = rdna4_bo(ca.rgbBlendOperation, &blendBad);
+            _cba[i].alphaBlendOp = rdna4_bo(ca.alphaBlendOperation, &blendBad);
             if (blendBad) {
                 if (err) *err = rdna4_err(56, @"blend factor/operation or dual-source attachment limit not supported");
                 free(ro); free(rm); free(rf); return nil;
             }
         }
-        na++;
+        if (f->flags & RDNA4F_A8) rdna4_alpha_attachment_blend(&_cba[i]);
+        na = (uint32_t)i + 1u;
     }
     _na = na;
+    _pc.nca = na;
     _argumentTables.fragmentColorAttachments = na;
     rdna4_argument_descriptor_usage descriptorUsage;
     if (!rdna4_argument_descriptor_scan(NULL, rf, na, &descriptorUsage) ||
@@ -1287,8 +1297,8 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
             if (err) *err = rdna4_err(44, [NSString stringWithFormat:@"unsupported depth/stencil attachment: %s", dwhy]);
             free(ro); free(rm); free(rf); return nil;
         }
-        _dsVk = dsf->vk; _dsAsp = df.aspects; nd = 1u; dref.attachment = na;
-        ads[na] = gm_make_ds_attachment_desc(dsf->vk, _pc.samples,
+        _dsVk = dsf->vk; _dsAsp = df.aspects; nd = 1u; dref.attachment = usedColors;
+        ads[usedColors] = gm_make_ds_attachment_desc(dsf->vk, _pc.samples,
                                              (df.aspects & RDNA4DP_ASP_DEPTH) != 0,
                                              (df.aspects & RDNA4DP_ASP_STENCIL) != 0);
     }
@@ -1302,13 +1312,15 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         if (err) *err = rdna4_err(59, @"mesh pipeline framebuffer fetch attachment index out of range or multisampled");
         free(ro); free(rm); free(rf); return nil;
     }
-    if (_fetch) {
-        VkAttachmentReference irefs[8];
+    _useDynamicRendering = (gm_dr_is_enabled(&RDNA4R.coreDev) && !_fetch) ? YES : NO;
+    if (_useDynamicRendering) {
+        _rp = VK_NULL_HANDLE;
+    } else if (_fetch) {
         for (uint32_t i = 0; i < na; i++) {
-            ads[i].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
-            ads[i].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+            if (refs[i].attachment == VK_ATTACHMENT_UNUSED) continue;
+            ads[refs[i].attachment].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ads[refs[i].attachment].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
             refs[i].layout = VK_IMAGE_LAYOUT_GENERAL;
-            irefs[i] = (VkAttachmentReference){ i, VK_IMAGE_LAYOUT_GENERAL };
         }
         VkSubpassDescription sp;
         memset(&sp, 0, sizeof(sp));
@@ -1316,7 +1328,7 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         sp.colorAttachmentCount = na;
         sp.pColorAttachments = na ? refs : NULL;
         sp.inputAttachmentCount = na;
-        sp.pInputAttachments = na ? irefs : NULL;
+        sp.pInputAttachments = na ? refs : NULL;
         sp.pDepthStencilAttachment = nd ? &dref : NULL;
         VkSubpassDependency dep = {
             .srcSubpass = 0u,
@@ -1330,8 +1342,8 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         VkRenderPassCreateInfo rpc;
         memset(&rpc, 0, sizeof(rpc));
         rpc.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-        rpc.attachmentCount = na + nd;
-        rpc.pAttachments = (na + nd) ? ads : NULL;
+        rpc.attachmentCount = usedColors + nd;
+        rpc.pAttachments = rpc.attachmentCount ? ads : NULL;
         rpc.subpassCount = 1u;
         rpc.pSubpasses = &sp;
         rpc.dependencyCount = 1u;
@@ -1351,8 +1363,8 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
         VkRenderPassCreateInfo rpc;
         memset(&rpc, 0, sizeof(rpc));
         rpc.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-        rpc.attachmentCount = na + nd;
-        rpc.pAttachments = (na + nd) ? ads : NULL;
+        rpc.attachmentCount = usedColors + nd;
+        rpc.pAttachments = rpc.attachmentCount ? ads : NULL;
         rpc.subpassCount = 1u;
         rpc.pSubpasses = &sp;
         VkResult rpr = vkCreateRenderPass(RDNA4R.dev, &rpc, NULL, &_rp);
@@ -1614,13 +1626,18 @@ static BOOL rdna4_mesh_update_emul_descriptors(VkDescriptorSet ds, uint32_t emul
     RDNA4MeshEncoderState *ms = [self rdna4MeshState];
     RDNA4StageState *s = isMesh ? &ms->meshState : &ms->objState;
     RDNA4Buffer *rb = (RDNA4Buffer *)buf;
+    if (rb) {
+        [rb rdna4NotePreEncodeWrite:YES optimalTex:NO];
+        [_cb rdna4TouchManaged:rb];
+        gm_cb_note_managed_consumer_stages(&_cb->_core, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
+    }
     s->buf[i].b = rb;
     s->buf[i].buf = rb ? [rb vkBuffer] : VK_NULL_HANDLE;
     s->buf[i].vkBuf = rb ? [rb vkBuffer] : VK_NULL_HANDLE;
     s->buf[i].off = (uint64_t)off;
     s->buf[i].len = rb ? (uint64_t)rb->_len : 0ull;
     s->buf[i].va = rb ? [rb rdna4InternalGpuAddress] : 0ull;
-    s->buf[i].gen = 0u;
+    s->buf[i].gen = rb ? [rb rdna4BackingGen] : 0u;
     s->buf[i].ro = rb ? [rb rdna4HostReadOnly] : NO;
     if (rb) {
         s->bufMask |= (1u << i);
@@ -2003,7 +2020,7 @@ static BOOL rdna4_mesh_update_emul_descriptors(VkDescriptorSet ds, uint32_t emul
                 [_cb rdna4Fail:@"indirect emulated object+mesh requires VkPhysicalDeviceFeatures.multiDrawIndirect"];
                 return;
             }
-            // shortcut: emulated indirect Object+Mesh caps GPU-written object groups to
+            // Emulated indirect Object+Mesh caps GPU-written object groups to
             // RDNA4MESH_EMUL_INDIRECT_MAX_GROUPS (1024) until kext MEC gang submit enables taskShader=true.
             pst = rdna4mesh_plan_emulated_indirect_draw(
                 payloadStride, caps.buffer_length, RDNA4R.lim.maxStorageBufferRange,
@@ -2139,7 +2156,7 @@ static BOOL rdna4_mesh_update_emul_descriptors(VkDescriptorSet ds, uint32_t emul
 
     if (_dcOn) rdna4dc_enc_reset_bound(&encSc->dc);
     gm_draw_cache_reset(&_dc);
-    _drawDirty = YES;
+    gm_draw_dirty_on_subcb_rollover(&_dd);
     _cleanFastOk = NO;
     _vbDirtyMask = ~0u;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gfxPipe);

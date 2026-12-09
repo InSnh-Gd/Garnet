@@ -1055,7 +1055,7 @@ static inline rdna4rtr_status_t rdna4rtr_parse_ift_json(const char *json, size_t
 }
 
 // =================================================================================================
-// 5. AIR/LLVM IR Intersection Function Kind Inference (for Stage 3 garnetx_translate_stage3)
+// 5. AIR/LLVM IR Intersection Function Kind Inference (for garnetx_translate_stage3)
 // =================================================================================================
 static inline int rdna4rtr_slice_has_lit(const char *beg, const char *end,
                                          const char *lit, size_t lit_len) {

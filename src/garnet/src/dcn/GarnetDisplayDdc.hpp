@@ -14,14 +14,12 @@
 #define GARNET_BOOTKC_LATEBIND 0
 #endif
 
+#include <IOKit/IOService.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
+#include <IOKit/i2c/IOI2CInterface.h>
 #if !GARNET_BOOTKC_LATEBIND
 #include <IOKit/graphics/IODisplay.h>
 #include <IOKit/graphics/IOFramebuffer.h>
-#include <IOKit/i2c/IOI2CInterface.h>
-#else
-#include <IOKit/IOReturn.h>
-class IOFramebuffer;
-struct IOI2CRequest;
 #endif
 
 #include "dcn41_ddc_ci_pure.h"
@@ -74,15 +72,28 @@ private:
 
 #endif  // !GARNET_BOOTKC_LATEBIND
 
+class OSData;
+class OSDictionary;
+class OSSymbol;
+
 // Clean C++ lifecycle facade for AMDGarnetPrimaryFramebuffer and GarnetDisplayNub.
-bool garnet_ddc_attach_display(IOFramebuffer *fb, const GarnetDdcHeadConfig &cfg);
+bool garnet_ddc_attach_display(IOService *fb, const GarnetDdcHeadConfig &cfg);
 void garnet_ddc_detach_display(uint32_t headIndex);
 void garnet_ddc_on_hpd(uint32_t headIndex, bool connected,
                        const GarnetDdcHeadConfig *updatedCfg = nullptr);
 void garnet_ddc_on_s3_suspend(uint32_t headIndex);
 void garnet_ddc_on_s3_resume(uint32_t headIndex);
+void garnet_ddc_on_dpms(uint32_t headIndex, bool blanked);
 void garnet_ddc_set_hdr_active(uint32_t headIndex, bool hdr10Active);
 IOReturn garnet_ddc_do_i2c_request(uint32_t headIndex, IOI2CRequest *request);
-void garnet_ddc_detach_all();
+IOReturn garnet_ddc_late_i2c_start_io(uint32_t headIndex, IOI2CRequest *request);
+void garnet_ddc_late_i2c_stop(uint32_t headIndex);
+bool garnet_ddc_late_param_set_display(uint32_t headIndex, IOService *display);
+bool garnet_ddc_late_param_do_integer_set(uint32_t headIndex, OSDictionary *params,
+                                          const OSSymbol *paramName, uint32_t value);
+bool garnet_ddc_late_param_do_data_set(uint32_t headIndex, const OSSymbol *paramName,
+                                       OSData *value);
+bool garnet_ddc_late_param_do_update(uint32_t headIndex);
+void garnet_ddc_late_param_stop(uint32_t headIndex);
 
 #endif  // GARNET_DISPLAY_DDC_HPP

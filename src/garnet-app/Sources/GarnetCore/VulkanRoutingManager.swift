@@ -12,28 +12,28 @@ public enum VulkanWSIPresentMode: String, Codable, CaseIterable, Equatable, Send
     case vramShadow = "vram-shadow"
 
     public var isExperimental: Bool {
-        self == .vramShadow
+        false
     }
 
     public var displayName: String {
         switch self {
         case .auto: return "Auto (Recommended)"
-        case .iosurface: return "Direct IOSurface (Zero-Copy)"
+        case .iosurface: return "Direct IOSurface (Zero-Copy Fallback)"
         case .metal: return "Metal Blit (Safe Fallback)"
-        case .vramShadow: return "VRAM Shadow (Experimental)"
+        case .vramShadow: return "VRAM Shadow (Zero-PCIe)"
         }
     }
 
     public var shortDescription: String {
         switch self {
         case .auto:
-            return "Selects Garnet's validated default present path with automatic safe fallback."
+            return "Uses zero-PCIe kernel VRAM shadow by default on Full-BAR when kernel shadow/timeline capabilities are ready, with automatic fallback to iosurface or metal."
         case .iosurface:
-            return "Single GPU DMA directly into CAMetalDrawable IOSurface with async present thread and no second RADV instance."
+            return "Direct GPU DMA into CAMetalDrawable IOSurface with async present thread (fallback when VRAM shadow is unavailable or disabled)."
         case .metal:
-            return "Legacy Metal blit baseline path (also forced by GARNET_WSI_ZERO_COPY=0)."
+            return "Legacy Metal blit baseline fallback (also forced by GARNET_WSI_ZERO_COPY=0)."
         case .vramShadow:
-            return "Experimental zero-PCIe kernel VRAM shadow path (requires Full-BAR and >= 512 MiB free VRAM; off by default)."
+            return "Zero-PCIe kernel VRAM shadow path; enabled automatically by default on Full-BAR when kernel shadow/timeline capabilities are ready (keeps iosurface and metal fallbacks)."
         }
     }
 }

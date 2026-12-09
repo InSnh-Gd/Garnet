@@ -125,6 +125,10 @@ GARNET_INTERNAL NSData *rdna4_spv_lookup_raw(id fn, const char *role, uint32_t f
         sha = (NSString *)fn;
     } else {
         RDNA4LinkCtx *lk = rdna4_lk_for(fn);
+        if (lk && lk->linkageError) {
+            if (err) *err = lk->linkageError;
+            return nil;
+        }
         sha = (lk && lk->lsha.length) ? lk->lsha : rdna4_fn_sha(fn);
         if (fnameOut && [fn respondsToSelector:@selector(name)]) {
             *fnameOut = [(id<MTLFunction>)fn name];
@@ -147,6 +151,16 @@ GARNET_INTERNAL NSData *rdna4_spv_lookup_raw(id fn, const char *role, uint32_t f
 GARNET_INTERNAL NSData *rdna4_spv_lookup(id fn, const char *role, NSError **err,
                                          NSString **fnameOut, NSDictionary **metaOut) {
     return rdna4_spv_lookup_raw(fn, role, 0u, err, fnameOut, NULL, metaOut);
+}
+
+GARNET_INTERNAL NSData *rdna4_storage_alpha_shader(NSData *shader, NSError **err) {
+    size_t count = shader.length / sizeof(uint32_t);
+    uint32_t *patched = NULL;
+    if ((shader.length & 3u) || !gm_spv_storage_alpha(shader.bytes, &count, &patched)) {
+        if (err) *err = rdna4_err(81, @"invalid storage image shader");
+        return nil;
+    }
+    return patched ? [NSData dataWithBytesNoCopy:patched length:count * sizeof(*patched) freeWhenDone:YES] : shader;
 }
 
 GARNET_INTERNAL NSData *rdna4_spv_set(NSData *spv, uint32_t setIdx) {
@@ -240,7 +254,7 @@ __attribute__((unused)) static void rdna4hs_complete_rebuild(RDNA4HSEntryBox *e,
 GARNET_INTERNAL NSArray<NSString *> *rdna4_spv_dirs(void) {
     NSMutableArray<NSString *> *dirs = [NSMutableArray array];
     NSString *u = rdna4x_v4_user_dir();
-    if (u.length) [dirs addObject:u];
+    if ([u hasPrefix:@"/"]) [dirs addObject:u];
     NSBundle *b = [NSBundle bundleForClass:GarnetDevice.class];
     if (b.resourcePath.length) {
         [dirs addObject:[b.resourcePath stringByAppendingPathComponent:@"spvcache"]];

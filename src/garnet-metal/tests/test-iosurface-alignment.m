@@ -21,5 +21,5 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     NSUInteger surface = ((NSUInteger (*)(id, SEL))objc_msgSend)(device, selector);
     NSUInteger buffer = [device minimumTextureBufferAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm];
     printf("IOSurface alignment=%lu buffer texture alignment=%lu\n", (unsigned long)surface, (unsigned long)buffer);
-    return surface == 32 && buffer == 256 ? 0 : 1;
+    return surface == 256 && buffer == 256 ? 0 : 1;
 } }

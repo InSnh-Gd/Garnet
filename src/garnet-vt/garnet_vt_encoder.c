@@ -589,24 +589,27 @@ static void finalize_encoder(CMBaseObjectRef object) {
     encoder_release(state);
 }
 
-static OSStatus start_encoder(CMBaseObjectRef object, encoder_session output, CMVideoDimensions dimensions) {
-    struct encoder *state = *encoder_storage(object);
-    if (!state || state->output || !output || dimensions.width <= 0 || dimensions.height <= 0)
-        return kVTParameterErr;
-    if (!garnet_vt_video_allowed_refresh()) return kVTVideoEncoderNotAvailableNowErr;
-    VkVideoCapabilitiesKHR caps;
-    const VkExtent2D extent = { (uint32_t)dimensions.width, (uint32_t)dimensions.height };
-    VkExtent2D codedExtent = extent;
-    if (!query_encoder_capabilities(&state->owner.handles, state->codec, &caps) ||
-        !garnet_vt_encode_coded_extent(state->codec, extent, caps.minCodedExtent, caps.maxCodedExtent, &codedExtent))
-        return kVTVideoEncoderNotAvailableNowErr;
+static uint32_t required_profile_depth(FourCharCode codec, CFTypeRef profileLevel) {
+    if (!profileLevel) return 0u;
+    struct garnet_vt_profile_level parsed;
+    const bool ok8 = parse_cf_profile_level(codec, 8u, profileLevel, &parsed);
+    const bool ok10 = codec != kCMVideoCodecType_H264 &&
+                      parse_cf_profile_level(codec, 10u, profileLevel, &parsed);
+    if (ok8 && !ok10) return 8u;
+    if (ok10 && !ok8) return 10u;
+    return 0u;
+}
+
+static OSStatus apply_encoder_pixel_attributes(FourCharCode codec, bool encodeRgb,
+                                               uint32_t requiredDepth, encoder_session output) {
     const int32_t alignment = 256;
     CFNumberRef pitch = CFNumberCreate(NULL, kCFNumberSInt32Type, &alignment);
-    CFDictionaryRef surface = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    uint32_t fmtCodes[5];
-    const uint32_t fmtCount = garnet_vt_encoder_pixel_formats(
-        (uint32_t)state->codec, state->owner.handles.encodeRgb, fmtCodes, 5u);
-    CFNumberRef fmtNums[5] = { NULL, NULL, NULL, NULL, NULL };
+    CFDictionaryRef surface = CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+                                                 &kCFTypeDictionaryValueCallBacks);
+    uint32_t fmtCodes[7];
+    const uint32_t fmtCount = garnet_vt_encoder_pixel_formats_for_depth(
+        (uint32_t)codec, encodeRgb, requiredDepth, fmtCodes, 7u);
+    CFNumberRef fmtNums[7] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL };
     bool fmtOk = true;
     for (uint32_t i = 0u; i < fmtCount; ++i) {
         const int32_t f = (int32_t)fmtCodes[i];
@@ -634,6 +637,23 @@ static OSStatus start_encoder(CMBaseObjectRef object, encoder_session output, CM
     if (pixelFormats) CFRelease(pixelFormats);
     if (surface) CFRelease(surface);
     if (pitch) CFRelease(pitch);
+    return status;
+}
+
+static OSStatus start_encoder(CMBaseObjectRef object, encoder_session output, CMVideoDimensions dimensions) {
+    struct encoder *state = *encoder_storage(object);
+    if (!state || state->output || !output || dimensions.width <= 0 || dimensions.height <= 0)
+        return kVTParameterErr;
+    if (!garnet_vt_video_allowed_refresh()) return kVTVideoEncoderNotAvailableNowErr;
+    VkVideoCapabilitiesKHR caps;
+    const VkExtent2D extent = { (uint32_t)dimensions.width, (uint32_t)dimensions.height };
+    VkExtent2D codedExtent = extent;
+    if (!query_encoder_capabilities(&state->owner.handles, state->codec, &caps) ||
+        !garnet_vt_encode_coded_extent(state->codec, extent, caps.minCodedExtent, caps.maxCodedExtent, &codedExtent))
+        return kVTVideoEncoderNotAvailableNowErr;
+    const CFTypeRef profileLevel = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_ProfileLevel);
+    const OSStatus status = apply_encoder_pixel_attributes(
+        state->codec, state->owner.handles.encodeRgb, required_profile_depth(state->codec, profileLevel), output);
     if (status) return status;
     state->extent = extent;
     state->codedExtent = codedExtent;
@@ -741,6 +761,8 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
 
     pthread_mutex_lock(&state->lock);
     OSStatus status = noErr;
+    encoder_session refreshOutput = NULL;
+    uint32_t refreshDepth = 0u;
     if (!state->video.handle) {
         store_rate_property(state->properties, key, value);
         if (isMaxKey) state->maxKeyInterval = maxKeyVal;
@@ -751,6 +773,9 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
         } else if (isQuality) {
             state->hasQuality = true;
             state->quality = qualityVal;
+        } else if (isProfile && state->output) {
+            refreshOutput = state->output;
+            refreshDepth = required_profile_depth(state->codec, value);
         }
     } else if (isMaxKey) {
         CFDictionarySetValue(state->properties, key, value);
@@ -803,7 +828,12 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
     } else {
         status = kVTPropertyReadOnlyErr;
     }
+    const bool encodeRgb = state->owner.handles.encodeRgb;
+    const FourCharCode codec = state->codec;
     pthread_mutex_unlock(&state->lock);
+    if (status == noErr && refreshOutput) {
+        status = apply_encoder_pixel_attributes(codec, encodeRgb, refreshDepth, refreshOutput);
+    }
     return status;
 }
 
@@ -843,8 +873,14 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
         .av1Level = STD_VIDEO_AV1_LEVEL_INVALID,
         .autoLevel = true,
     };
-    if (profileLevel && !parse_cf_profile_level(state->codec, depth, profileLevel, &parsedLevel))
-        return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+    if (profileLevel && !parse_cf_profile_level(state->codec, depth, profileLevel, &parsedLevel)) {
+        const uint32_t altDepth = (depth == 10u) ? 8u : 10u;
+        if (rgb && (hevc || av1) && parse_cf_profile_level(state->codec, altDepth, profileLevel, &parsedLevel)) {
+            depth = altDepth;
+        } else {
+            return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+        }
+    }
     const StdVideoH264ProfileIdc profileId = av1 || hevc ? STD_VIDEO_H264_PROFILE_IDC_HIGH : parsedLevel.h264Profile;
     VkResult result = garnet_vt_init_profile(&state->profile, state->codec, VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
                                             VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, depth, profileId, false);
@@ -1025,9 +1061,12 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
         const CFTypeRef entropy = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_H264EntropyMode);
         const bool cabac = entropy ? CFEqual(entropy, kVTH264EntropyMode_CABAC)
                                    : (profileId != STD_VIDEO_H264_PROFILE_IDC_BASELINE);
+        const uint8_t h264MaxRefs = state->reorder.enabled
+            ? (uint8_t)(state->reorder.maxBFrames >= 3u ? 3u : 2u)
+            : 1u;
         result = garnet_vt_h264_encode_parameters_cropped(&parameters, coded, state->extent, profileId, h264Level, cabac,
                                                           parsedLevel.h264Constrained,
-                                                          state->reorder.enabled ? 2u : 1u, &color);
+                                                          h264MaxRefs, &color);
         codecParameters = &parameters.info;
     }
     if (result != VK_SUCCESS) return result;
@@ -1077,7 +1116,8 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
             .is_rgb_input = rgb,
             .has_b_frames = state->reorder.enabled,
             .profile_idc = hevc ? (depth == 10u ? 2u : 1u) : (uint32_t)profileId,
-            .level_idc = hevc ? 120u : 41u,
+            .level_idc = hevc ? garnet_vt_h265_level_idc_for_extent(state->extent.width, state->extent.height)
+                              : garnet_vt_h264_level_idc_for_extent(state->extent.width, state->extent.height),
             .cabac = !hevc && state->hasNativeEncParams &&
                      (state->nativeH264Enc.pps.flags.entropy_coding_mode_flag != 0),
             .rc = {
@@ -1260,6 +1300,8 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
                     .setupSlot = job->setupSlot,
                     .l0Slot = job->l0Slot,
                     .l1Slot = job->l1Slot,
+                    .hasKeepPosRef = job->hasKeepPosRef,
+                    .keepPosRefSlot = job->keepPosRefSlot,
                     .pictureType = picType,
                     .isReference = job->isReference,
                     .temporalId = job->temporalId,
@@ -1465,11 +1507,13 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
         const bool nativeKeyframe = garnet_vt_encode_should_keyframe(
             forceKeyProp == kCFBooleanTrue, state->nativeHasPrior, state->framesSinceKey,
             elapsedSec, state->maxKeyInterval, state->maxKeyDurationSec);
-        if (state->nativeOutBsCap < (4u << 20)) {
-            uint8_t *buf = realloc(state->nativeOutBs, 4u << 20);
+        const size_t needOutBsCap =
+            garnet_vt_native_encode_bs_capacity(state->extent.width, state->extent.height, depth);
+        if (state->nativeOutBsCap < needOutBsCap) {
+            uint8_t *buf = realloc(state->nativeOutBs, needOutBsCap);
             if (buf) {
                 state->nativeOutBs = buf;
-                state->nativeOutBsCap = 4u << 20;
+                state->nativeOutBsCap = needOutBsCap;
             }
         }
         IOSurfaceRef ioSurf = activePixel ? CVPixelBufferGetIOSurface(activePixel) : NULL;
@@ -1507,6 +1551,24 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
             job.out_bitstream_capacity = state->nativeOutBsCap;
             job.timeout_ns = GARNET_VCN5_DEFAULT_TIMEOUT_NS;
             job.prepend_param_sets = false; /* state->format carries avcC/hvcC for VT sample creation */
+            if (state->rate.pendingUpdate) {
+                job.has_rc_override = true;
+                job.rc_override = (struct garnet_vcn5_encode_rc_params){
+                    .mode = (state->rate.info.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR)
+                                ? GARNET_VCN5_RC_CBR
+                                : (state->rate.info.rateControlMode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR
+                                       ? GARNET_VCN5_RC_VBR
+                                       : GARNET_VCN5_RC_CQP),
+                    .target_bitrate = (uint32_t)state->rate.layer.averageBitrate,
+                    .peak_bitrate = (uint32_t)state->rate.layer.maxBitrate,
+                    .fps_num = state->rate.layer.frameRateNumerator ? state->rate.layer.frameRateNumerator : 30u,
+                    .fps_den = state->rate.layer.frameRateDenominator ? state->rate.layer.frameRateDenominator : 1u,
+                    .qp_i = state->qp,
+                    .qp_p = state->qp,
+                    .min_qp = state->minQp > 0 ? state->minQp : 1,
+                    .max_qp = state->maxQp > 0 ? state->maxQp : 51,
+                };
+            }
             if (state->hasNativeEncParams) {
                 if (state->codec == kCMVideoCodecType_HEVC) job.h265_enc = &state->nativeH265Enc;
                 else job.h264_enc = &state->nativeH264Enc;
@@ -1528,6 +1590,14 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
             if (garnet_vt_create_encoded_sample(state->format, state->nativeOutBs, encBytes,
                                                 &timing, nativeKeyframe, &sample) == VK_SUCCESS && sample) {
                 state->nativeHasPrior = true;
+                if (state->rate.pendingUpdate) {
+                    state->appliedRate = state->rate;
+                    state->appliedRate.pendingUpdate = false;
+                    state->appliedRate.previousInfo = NULL;
+                    garnet_vt_rate_control_rebind(&state->appliedRate);
+                    state->rate.pendingUpdate = false;
+                    state->rate.previousInfo = NULL;
+                }
                 if (nativeKeyframe) {
                     state->framesSinceKey = 1;
                     state->lastKeyPts = pts;

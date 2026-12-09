@@ -16,13 +16,18 @@ extern "C" {
 #endif
 
 #define GM_IMPCACHE_WS_CAP          128u
-#define GM_IMPCACHE_APP_CAP         32u
+#define GM_IMPCACHE_APP_CAP         128u
+#define GM_IMPCACHE_WS_BYTE_CAP     (256ull << 20)
+#define GM_IMPCACHE_APP_BYTE_CAP    (128ull << 20)
 #define GM_IMPCACHE_IDLE_NS         UINT64_C(2000000000)
 
-#define GM_VS_CACHE_CAP             64u
-#define GM_VS_CLASS2_MIN_DIM        256u
-#define GM_VS_CLASS2_WRITES_ADMIT   2u
-#define GM_VS_IDLE_FLUSH_NS         UINT64_C(50000000)   /* 50 ms idle writeback */
+#define GM_VS_CACHE_CAP                 64u
+#define GM_VS_CLASS2_MIN_DIM            256u
+#define GM_VS_CLASS2_WRITES_ADMIT       2u
+#define GM_VS_IDLE_FLUSH_NS             UINT64_C(50000000)   /* 50 ms idle writeback */
+#define GM_VS_CLASS2_CAP_NORMAL_BYTES   (512ull << 20)       /* 512 MiB normal pressure ceiling (fits 4K FP16 HDRProcessor + SkyLight surfaces) */
+#define GM_VS_CLASS2_CAP_WARN_BYTES     (96ull << 20)        /* 96 MiB warn pressure ceiling */
+#define GM_VS_CLASS2_CAP_CRITICAL_BYTES UINT64_C(0)          /* 0 MiB critical pressure ceiling */
 
 #define GM_DF_MAX_SLOTS             8u
 #define GM_DF_HOLD_ADAPT_DECAY      8u
@@ -42,18 +47,22 @@ uint32_t gm_surface_row_crc(const uint8_t *base, uint32_t width, uint32_t height
 
 /* ---- IOSurface Import & Linear VkImage Reuse Cache ---- */
 typedef struct {
-    uint32_t iosurface_id;
-    uint32_t width;
-    uint32_t height;
-    uint32_t mtl_fmt;
-    uint32_t bytes_per_row;
-    uint32_t plane;
+    uint32_t  iosurface_id;
+    uint32_t  width;
+    uint32_t  height;
+    uint32_t  mtl_fmt;
+    uint32_t  bytes_per_row;
+    uint32_t  plane;
+    uintptr_t host_base;
 } gm_imp_key_t;
 
 typedef struct {
     gm_imp_key_t    key;
     VkDeviceMemory  mem;
     VkImage         linear_img;
+    void           *owner;
+    void          (*release_owner)(void *);
+    uint64_t        bytes;
     bool            inited;
     uint32_t        refcnt;
     uint64_t        last_used_ns;
@@ -62,9 +71,11 @@ typedef struct {
 
 typedef struct {
     gm_vk_device_t *vkd;
-    gm_mutex_t      mu;       /* Rank 3 */
+    gm_mutex_t      mu;       /* Rank 4 (CACHE) */
     uint32_t        cap;
     uint32_t        count;
+    uint64_t        byte_cap;
+    uint64_t        cached_bytes;
     uint64_t        hits;
     uint64_t        misses;
     uint64_t        evictions;
@@ -77,29 +88,71 @@ void gm_impcache_init(gm_impcache_t *c, gm_vk_device_t *vkd, bool is_ws, uint32_
 void gm_impcache_destroy(gm_impcache_t *c);
 bool gm_impcache_lookup(gm_impcache_t *c, const gm_imp_key_t *key, uint64_t now_ns,
                         VkDeviceMemory *out_mem, VkImage *out_img, bool *out_inited);
+bool gm_impcache_insert_sized(gm_impcache_t *c, const gm_imp_key_t *key,
+                              VkDeviceMemory mem, VkImage linear_img,
+                              void *owner, void (*release_owner)(void *),
+                              uint64_t alloc_bytes, uint64_t now_ns);
 bool gm_impcache_insert(gm_impcache_t *c, const gm_imp_key_t *key,
-                        VkDeviceMemory mem, VkImage linear_img, uint64_t now_ns);
+                        VkDeviceMemory mem, VkImage linear_img,
+                        void *owner, void (*release_owner)(void *), uint64_t now_ns);
+void gm_impcache_mark_inited(gm_impcache_t *c, VkDeviceMemory mem);
 void gm_impcache_unref(gm_impcache_t *c, VkDeviceMemory mem, uint64_t now_ns);
 uint32_t gm_impcache_evict_idle(gm_impcache_t *c, uint64_t now_ns);
 
 /* ---- WindowServer OPTIMAL Hi-Pool VRAM Surface Cache & Tier 2 Shadow Consumer ---- */
+
+/* Append-only 64 B IOSURF_SHADOW_BIND output ABI (offsets 0..31 match legacy 32 B struct;
+ * offsets 32..63 carry atomic producer fence & 256B-aligned linear row pitch metadata). */
+typedef struct gm_shadow_bind_out_v2 {
+    uint32_t bo_handle;            /* offset  0: per-caller-session shadow BO handle */
+    uint32_t status;               /* offset  4: 0=GARNET_SHADOW_OK on success, GARNET_SHADOW_ERR_* on error */
+    uint64_t shadow_seed;          /* offset  8: monotonic global seed */
+    uint64_t bo_size;              /* offset 16: allocated shadow VRAM BO size in bytes */
+    uint64_t generation;           /* offset 24: monotonic global generation */
+    uint64_t fence_export_token;   /* offset 32: kernel timeline syncobj export token (0 if none) */
+    uint64_t fence_timeline_value; /* offset 40: timeline value signaled by producer copy (0 if none) */
+    uint64_t last_submit_ns;       /* offset 48: host monotonic timestamp of last producer seed */
+    uint32_t pitch_bytes;          /* offset 56: canonical 256B-aligned linear row pitch in bytes */
+    uint32_t dram_coherent;        /* offset 60: 1 if host IOSurface DRAM already mirrors VRAM */
+} gm_shadow_bind_out_v2_t;
+#ifdef __cplusplus
+static_assert(sizeof(gm_shadow_bind_out_v2_t) == 64u, "gm_shadow_bind_out_v2_t must be 64 B");
+static_assert(offsetof(gm_shadow_bind_out_v2_t, bo_handle) ==
+              offsetof(struct garnet_iosurf_shadow_bind_out, bo_handle), "bo_handle offset");
+static_assert(offsetof(gm_shadow_bind_out_v2_t, generation) ==
+              offsetof(struct garnet_iosurf_shadow_bind_out, generation), "generation offset");
+static_assert(offsetof(gm_shadow_bind_out_v2_t, fence_export_token) == 32u, "fence_export_token at 32");
+static_assert(offsetof(gm_shadow_bind_out_v2_t, pitch_bytes) == 56u, "pitch_bytes at 56");
+static_assert(offsetof(gm_shadow_bind_out_v2_t, dram_coherent) == 60u, "dram_coherent at 60");
+#else
+_Static_assert(sizeof(gm_shadow_bind_out_v2_t) == 64u, "gm_shadow_bind_out_v2_t must be 64 B");
+_Static_assert(offsetof(gm_shadow_bind_out_v2_t, bo_handle) ==
+               offsetof(struct garnet_iosurf_shadow_bind_out, bo_handle), "bo_handle offset");
+_Static_assert(offsetof(gm_shadow_bind_out_v2_t, generation) ==
+               offsetof(struct garnet_iosurf_shadow_bind_out, generation), "generation offset");
+_Static_assert(offsetof(gm_shadow_bind_out_v2_t, fence_export_token) == 32u, "fence_export_token at 32");
+_Static_assert(offsetof(gm_shadow_bind_out_v2_t, pitch_bytes) == 56u, "pitch_bytes at 56");
+_Static_assert(offsetof(gm_shadow_bind_out_v2_t, dram_coherent) == 60u, "dram_coherent at 60");
+#endif
+
 typedef struct {
     void *ctx;
     /* Selector 45 (RDNA4N_SEL_IOSURF_SHADOW_SEED): QUERY or DRAM_SYNCED. Returns 0 on success. */
     int (*shadow_seed)(void *ctx,
                        const struct garnet_iosurf_shadow_seed_in *in,
                        struct garnet_iosurf_shadow_seed_out *out);
-    /* Selector 44 (RDNA4N_SEL_IOSURF_SHADOW_BIND): CONSUMER_WS or UNBIND. Returns 0 on success. */
+    /* Selector 44 (RDNA4N_SEL_IOSURF_SHADOW_BIND): CONSUMER_WS or UNBIND (64 B atomic out). Returns 0 on success. */
     int (*shadow_bind)(void *ctx,
                        const struct garnet_iosurf_shadow_bind_in *in,
-                       struct garnet_iosurf_shadow_bind_out *out);
-    /* Imports a read-only kernel shadow BO handle into a Vulkan VkImage for zero-PCIe compositing. */
+                       gm_shadow_bind_out_v2_t *out);
+    /* Imports a read-only kernel shadow BO handle into a linear Vulkan VkImage matching expected_bytes_per_row. */
     VkResult (*import_shadow_bo)(void *ctx,
                                  uint32_t bo_handle,
                                  uint64_t bo_size,
                                  uint32_t width,
                                  uint32_t height,
                                  uint32_t mtl_fmt,
+                                 uint32_t expected_bytes_per_row,
                                  VkImage *out_img);
     /* Releases an imported read-only shadow VkImage (never frees into gm_memory_pool_t). */
     void (*release_shadow_img)(void *ctx, uint32_t bo_handle, VkImage img);
@@ -112,13 +165,26 @@ typedef struct {
     uint32_t        height;
     uint32_t        mtl_fmt;
     VkImage         opt_img;
+    VkImageLayout   last_layout;
+    uint32_t        last_ios_seed;
+    bool            ios_seed_valid;
     gm_mem_alloc_t  vram_mem;
-    uint32_t        observed_writes;
-    bool            admitted;
-    bool            dirty_for_ios;
-    uint64_t        last_write_ns;
-    uint32_t        refcnt;
-    bool            occupied;
+    uint32_t           observed_writes;
+    bool               admitted;
+    bool               dirty_for_ios;
+    bool               needs_read_barrier;
+    uint64_t           write_gen;
+    bool               has_storage;
+    VkImageUsageFlags  vk_usage;
+    VkImageCreateFlags image_flags;
+    bool               is_class2;
+    uint64_t           vram_bytes;
+    uint64_t           last_write_ns;
+    uint32_t           refcnt;
+    bool               occupied;
+    /* Optional retained IOSurface owner (prevents kernel IOSurfaceID reuse while cached). */
+    void           *ios_owner;
+    void          (*ios_release)(void *);
     /* Tier 2 Read-Only Shared VRAM Shadow consumer state (ABI 2.0 multi-consumer + fence). */
     bool            is_shadow_ro;
     uint32_t        shadow_bo_handle;
@@ -128,19 +194,28 @@ typedef struct {
     uint64_t        shadow_last_submit_ns;
     uint64_t        shadow_fence_token;
     uint64_t        shadow_fence_value;
+    uint32_t        shadow_pitch_bytes;
     bool            shadow_dram_coherent;
+    bool            shadow_retired;
+    bool            shadow_unbind_on_retire;
 } gm_vram_surf_entry_t;
 
 typedef struct {
     gm_vk_device_t      *vkd;
     gm_memory_pool_t    *pool;
-    gm_mutex_t           surface_mu; /* Rank 3 (always acquired BEFORE pool_mu Rank 5) */
+    gm_mutex_t           surface_mu;     /* Rank 3 (always acquired BEFORE pool_mu Rank 5) */
+    pthread_mutex_t      shadow_bind_mu; /* Serializes shadow miss bind+import (outer to surface_mu) */
     bool                 enabled;
     bool                 is_ws;
     uint64_t             next_id;
     gm_vram_surf_entry_t entries[GM_VS_CACHE_CAP];
     uint64_t             flushes_completed;
     uint64_t             capture_exclusions;
+    uint32_t             vram_pressure_level;
+    uint64_t             class2_vram_bytes;
+    uint64_t             class2_cap_normal;
+    uint64_t             class2_cap_warn;
+    uint64_t             class2_cap_critical;
     /* Tier 2 opt-in VRAM Shadow consumer state (default OFF; ABI 2.0 supports multi-consumer). */
     bool                 shadow_consumer_enabled;
     bool                 shadow_multi_consumer;
@@ -170,6 +245,71 @@ bool gm_vs_shadow_consumer_enabled(bool is_ws,
                                    const char *consumer_env,
                                    const char *force_dram_sync_env);
 
+/* Full-BAR default-ON WindowServer shadow consumer gate (Small-BAR & non-WS remain OFF by default). */
+bool gm_vs_shadow_consumer_enabled_v2(bool is_ws,
+                                      bool kill_flag,
+                                      bool full_bar,
+                                      bool has_shadow_cap,
+                                      bool has_timeline_bridge,
+                                      const char *present_mode_env,
+                                      const char *consumer_env,
+                                      const char *zero_copy_env,
+                                      const char *force_dram_sync_env);
+
+/* Non-WindowServer explicit opt-in shadow consumer gate (honors all opt-out env kill-switches). */
+bool gm_vs_shadow_nonws_consumer_enabled(bool kill_flag,
+                                         bool full_bar,
+                                         bool multi_cons_cap,
+                                         const char *present_mode_env,
+                                         const char *consumer_env,
+                                         const char *zero_copy_env,
+                                         const char *force_dram_sync_env);
+
+/* ---- Refcounted LRU Cache for Imported Producer GPU Timeline Fences ---- */
+#define GM_SHADOW_FENCE_CACHE_CAP 32u
+
+typedef int  (*gm_shadow_fence_import_fn)(void *ctx, uint64_t export_token, VkSemaphore *out_sem);
+typedef void (*gm_shadow_fence_destroy_fn)(void *ctx, VkSemaphore sem);
+
+typedef struct {
+    bool        occupied;
+    uint64_t    export_token;
+    VkSemaphore sem;
+    uint64_t    last_use;
+    uint32_t    refcnt;
+} gm_shadow_fence_slot_t;
+
+typedef struct gm_shadow_fence_cache gm_shadow_fence_cache_t;
+
+typedef struct gm_shadow_fence_reap {
+    uint64_t                     export_token;
+    VkSemaphore                  sem;
+    bool                         canceled;
+    gm_shadow_fence_cache_t     *cache;
+    struct gm_shadow_fence_reap *next;
+} gm_shadow_fence_reap_t;
+
+struct gm_shadow_fence_cache {
+    gm_memory_pool_t          *pool;
+    void                      *cb_ctx;
+    gm_shadow_fence_import_fn  import_fn;
+    gm_shadow_fence_destroy_fn destroy_fn;
+    pthread_mutex_t            import_mu;
+    pthread_mutex_t            cache_mu;
+    gm_shadow_fence_slot_t     slots[GM_SHADOW_FENCE_CACHE_CAP];
+    uint64_t                   clock;
+    gm_shadow_fence_reap_t    *pending_reap;
+};
+
+void        gm_shadow_fence_cache_init(gm_shadow_fence_cache_t *c,
+                                       gm_memory_pool_t *pool,
+                                       void *cb_ctx,
+                                       gm_shadow_fence_import_fn import_fn,
+                                       gm_shadow_fence_destroy_fn destroy_fn);
+void        gm_shadow_fence_cache_destroy(gm_shadow_fence_cache_t *c);
+VkSemaphore gm_shadow_fence_cache_acquire(gm_shadow_fence_cache_t *c, uint64_t export_token);
+void        gm_shadow_fence_cache_release(gm_shadow_fence_cache_t *c, uint64_t export_token);
+
 /* Configure Tier 2 shadow consumer callbacks & opt-in flags (ABI 2.0 multi-consumer aware). */
 void gm_vs_cache_configure_shadow(gm_vram_surf_cache_t *vc,
                                   bool enabled,
@@ -181,6 +321,11 @@ void gm_vs_cache_configure_shadow_v2(gm_vram_surf_cache_t *vc,
                                      bool force_dram_sync,
                                      const gm_vs_shadow_ops_t *ops);
 void gm_vs_cache_set_vram_pressure(gm_vram_surf_cache_t *vc, uint32_t pressure_level);
+uint64_t gm_vs_cache_class2_active_cap(const gm_vram_surf_cache_t *vc);
+bool gm_vs_cache_class2_over_cap(gm_vram_surf_cache_t *vc);
+uint32_t gm_vs_cache_evict_class2_for_pressure(gm_vram_surf_cache_t *vc,
+                                               bool (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                               void *flush_ctx);
 
 /* Record latest WindowServer compositor submit timestamp for Guardrail #4 (50 ms quiescence). */
 void gm_vs_cache_note_submit(gm_vram_surf_cache_t *vc, uint64_t submit_ns);
@@ -231,6 +376,104 @@ VkResult gm_vs_cache_observe_and_bind(gm_vram_surf_cache_t *vc,
                                       uint64_t now_ns,
                                       VkImage *out_img,
                                       uint64_t *out_vs_id);
+VkResult gm_vs_cache_observe_and_bind_owned(gm_vram_surf_cache_t *vc,
+                                            uint32_t iosurface_id,
+                                            uint32_t width, uint32_t height,
+                                            uint32_t mtl_fmt,
+                                            const char *caller_sym,
+                                            uint64_t now_ns,
+                                            void *ios_owner,
+                                            void (*ios_release)(void *),
+                                            VkImage *out_img,
+                                            uint64_t *out_vs_id);
+VkResult gm_vs_cache_observe_and_bind_owned_ex(gm_vram_surf_cache_t *vc,
+                                               uint32_t iosurface_id,
+                                               uint32_t width, uint32_t height,
+                                               uint32_t mtl_fmt,
+                                               const char *caller_sym,
+                                               uint64_t now_ns,
+                                               bool require_storage,
+                                               void *ios_owner,
+                                               void (*ios_release)(void *),
+                                               VkImage *out_img,
+                                               uint64_t *out_vs_id,
+                                               bool *out_is_new,
+                                               VkImageLayout *out_layout,
+                                               VkImageUsageFlags *out_vk_usage,
+                                               VkImageCreateFlags *out_image_flags,
+                                               bool *out_has_storage);
+
+/* Bind or immediately admit a Class 1 WindowServer display surface into persistent VRAM. */
+VkResult gm_vs_cache_bind_display(gm_vram_surf_cache_t *vc,
+                                  uint32_t iosurface_id,
+                                  uint32_t width, uint32_t height,
+                                  uint32_t mtl_fmt,
+                                  uint64_t now_ns,
+                                  VkImage *out_img,
+                                  uint64_t *out_vs_id,
+                                  bool *out_is_new,
+                                  VkImageLayout *out_layout);
+VkResult gm_vs_cache_bind_display_owned(gm_vram_surf_cache_t *vc,
+                                        uint32_t iosurface_id,
+                                        uint32_t width, uint32_t height,
+                                        uint32_t mtl_fmt,
+                                        uint64_t now_ns,
+                                        void *ios_owner,
+                                        void (*ios_release)(void *),
+                                        VkImage *out_img,
+                                        uint64_t *out_vs_id,
+                                        bool *out_is_new,
+                                        VkImageLayout *out_layout);
+VkResult gm_vs_cache_bind_display_owned_ex(gm_vram_surf_cache_t *vc,
+                                           uint32_t iosurface_id,
+                                           uint32_t width, uint32_t height,
+                                           uint32_t mtl_fmt,
+                                           uint64_t now_ns,
+                                           bool require_storage,
+                                           void *ios_owner,
+                                           void (*ios_release)(void *),
+                                           VkImage *out_img,
+                                           uint64_t *out_vs_id,
+                                           bool *out_is_new,
+                                           VkImageLayout *out_layout,
+                                           VkImageUsageFlags *out_vk_usage,
+                                           VkImageCreateFlags *out_image_flags,
+                                           bool *out_has_storage);
+/* Lookup an already-resident VRAM surface without allocating (for read-only WS wraps). */
+bool gm_vs_cache_lookup_existing(gm_vram_surf_cache_t *vc,
+                                 uint32_t iosurface_id,
+                                 uint32_t width, uint32_t height,
+                                 uint32_t mtl_fmt,
+                                 VkImage *out_img,
+                                 uint64_t *out_vs_id,
+                                 VkImageLayout *out_layout,
+                                 uint32_t *out_ios_seed,
+                                 bool *out_seed_valid);
+bool gm_vs_cache_lookup_existing_ex(gm_vram_surf_cache_t *vc,
+                                    uint32_t iosurface_id,
+                                    uint32_t width, uint32_t height,
+                                    uint32_t mtl_fmt,
+                                    VkImage *out_img,
+                                    uint64_t *out_vs_id,
+                                    VkImageLayout *out_layout,
+                                    uint32_t *out_ios_seed,
+                                    bool *out_seed_valid,
+                                    VkImageUsageFlags *out_vk_usage,
+                                    VkImageCreateFlags *out_image_flags,
+                                    bool *out_has_storage,
+                                    bool *out_needs_read_barrier,
+                                    uint64_t *out_write_gen);
+void gm_vs_cache_clear_read_barrier(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint64_t seen_write_gen);
+void gm_vs_cache_set_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id, VkImageLayout layout);
+VkImageLayout gm_vs_cache_get_layout(gm_vram_surf_cache_t *vc, uint64_t vs_id);
+bool gm_vs_cache_seed_matches(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed);
+void gm_vs_cache_set_seed(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint32_t ios_seed, bool mark_dirty, uint64_t now_ns);
+bool gm_vs_cache_flush_one(gm_vram_surf_cache_t *vc, uint64_t vs_id,
+                           void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                           void *ctx);
+uint32_t gm_vs_cache_flush_iosurface(gm_vram_surf_cache_t *vc, uint32_t iosurface_id,
+                                     void (*flush_cb)(void *ctx, const gm_vram_surf_entry_t *e),
+                                     void *ctx);
 
 void gm_vs_cache_put(gm_vram_surf_cache_t *vc, uint64_t vs_id);
 void gm_vs_cache_mark_dirty(gm_vram_surf_cache_t *vc, uint64_t vs_id, uint64_t now_ns);
@@ -318,6 +561,7 @@ int  gm_dispflip_acquire_slot(gm_dispflip_t *df, uint32_t sid, uint64_t commit_o
 bool gm_dispflip_retry_slot(gm_dispflip_t *df, int slot);
 void gm_dispflip_complete_slot(gm_dispflip_t *df, int slot);
 void gm_dispflip_supersede_older(gm_dispflip_t *df, uint32_t sid, uint64_t newer_commit);
+bool gm_dispflip_is_superseded(gm_dispflip_t *df, int slot);
 void gm_dispflip_note_frame(gm_dispflip_t *df, bool is_comp_commit, uint64_t now_ns);
 
 /* Blocks on hold_cond under surface_mu (never nanosleep); returns 1 if woken by COMP/supersede, 0 on timeout. */
@@ -325,6 +569,51 @@ int  gm_dispflip_present_hold_wait(gm_dispflip_t *df, int slot, uint64_t wait_ns
 
 gm_rect_t gm_rect_union(gm_rect_t a, gm_rect_t b);
 gm_rect_t gm_rect_clamp(gm_rect_t r, int32_t max_w, int32_t max_h);
+
+/* Per-surface DisplayPipe sync contribution for a WindowServer display texture:
+ * - disp_slot == -2 (suppressed same-geometry secondary 'BGRA' on a 10-bit/HDR10 primary,
+ *   skipped by gm_cb_publish_iosurfaces) never requires DisplayPipe sync.
+ * - Different-geometry Display 1 (disp_slot == -1, needs_vs_flush == true) or any active
+ *   display surface without an in-CB scanout slot (scan_slot < 0) requires sync. */
+static inline bool gm_cb_disp_surface_needs_sync(int disp_slot,
+                                                 int scan_slot,
+                                                 bool check_prepared_slots,
+                                                 bool needs_vs_flush) {
+    if (check_prepared_slots && disp_slot == -2) return false;
+    if (needs_vs_flush) return true;
+    return check_prepared_slots && scan_slot < 0;
+}
+
+/* Per-CB WindowServer DisplayPipe completion-sync decision: returns true when any active
+ * (non-suppressed) display surface written by the CB requires GPU completion + IOSurface
+ * DRAM flush before returning to WindowServer. Display-0-only rdna4scan CBs return false
+ * so the zero-wait submit fast path stays intact. */
+static inline bool gm_cb_needs_display_pipe_sync(bool is_ws,
+                                                 bool has_disp,
+                                                 bool scanout_active,
+                                                 bool any_disp_needs_vs_flush,
+                                                 bool any_disp_unscanned) {
+    if (!is_ws || !has_disp) return false;
+    if (!scanout_active) return true;
+    return any_disp_needs_vs_flush || any_disp_unscanned;
+}
+
+/* Whether a WindowServer GFX command buffer may fire scheduledHandlers and return on GPU
+ * submit instead of waiting for GPU retirement and IOSurface DRAM publication. */
+static inline bool gm_cb_allow_ws_async_sched(bool is_ws,
+                                              bool scanout_active,
+                                              bool needs_display_pipe_sync,
+                                              bool has_non_vs_ios_write,
+                                              bool has_ios_writebacks,
+                                              bool has_event_segments,
+                                              bool uses_compute_queue,
+                                              bool has_pm4_submit,
+                                              bool env_async_allowed) {
+    if (!is_ws || !scanout_active || needs_display_pipe_sync) return false;
+    return !has_non_vs_ios_write && !has_ios_writebacks &&
+           !has_event_segments && !uses_compute_queue &&
+           !has_pm4_submit && env_async_allowed;
+}
 
 #ifdef __cplusplus
 }

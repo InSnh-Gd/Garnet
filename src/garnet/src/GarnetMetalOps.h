@@ -20,7 +20,7 @@
 #define GARNET_METAL_FN_SYMBOL       "garnet.metal.ops"
 #define GARNET_METAL_DRIVER_CATEGORY "GarnetDriver"
 #define GARNET_METAL_LINK_PROPERTY   "Garnet,AccelLink"
-#define GARNET_METAL_ABI             6u
+#define GARNET_METAL_ABI             7u
 #define GARNET_METAL_UC_GARNETN      0x47524E54u /* 'GRNT' */
 #define GARNET_METAL_ABI_MIN         1u
 #define GARNET_METAL_OPS_MAGIC       0x4F4E5247u /* 'GRNO' */
@@ -32,6 +32,7 @@
 #define GARNET_CAP_PRE_REGISTER      (1ull << 2)
 #define GARNET_CAP_TELEMETRY         (1ull << 3)
 #define GARNET_CAP_TELEMETRY_V2      (1ull << 4)
+#define GARNET_CAP_TELEMETRY_V3      (1ull << 5)
 
 /* ---- Telemetry v1 and v2 validity masks ---- */
 #define GARNET_TELEM_TEMP            (1u << 0)
@@ -67,6 +68,40 @@ struct GarnetTelemetryV2 {
     uint64_t vram_used_bytes;
     uint64_t vram_free_bytes;
     uint64_t sys_used_bytes;
+};
+
+/* ---- Telemetry v3 validity masks and extended sensor snapshot (ABI 7) ---- */
+#define GARNET_TELEM3_HOTSPOT_TEMP      (1u << 0)
+#define GARNET_TELEM3_VRAM_TEMP         (1u << 1)
+#define GARNET_TELEM3_VR_TEMP           (1u << 2)
+#define GARNET_TELEM3_SOCKET_POWER      (1u << 3)
+#define GARNET_TELEM3_VCN_ACTIVITY      (1u << 4)
+#define GARNET_TELEM3_UCLK_ACTIVITY     (1u << 5)
+#define GARNET_TELEM3_FCLK              (1u << 6)
+#define GARNET_TELEM3_SOCCLK            (1u << 7)
+#define GARNET_TELEM3_DCLK              (1u << 8)
+#define GARNET_TELEM3_VCLK              (1u << 9)
+#define GARNET_TELEM3_PCIE_LINK         (1u << 10)
+#define GARNET_TELEM3_VRAM_LARGEST_FREE (1u << 11)
+
+struct GarnetTelemetryV3 {
+    uint32_t valid_mask;
+    int32_t  hotspot_temp_c;
+    int32_t  vram_temp_c;
+    int32_t  vr_temp_c;
+    uint32_t socket_power_w;
+    uint32_t vcn_activity_pct;
+    uint32_t uclk_activity_pct;
+    uint32_t fclk_mhz;
+    uint32_t socclk_mhz;
+    uint32_t dclk_mhz;
+    uint32_t vclk_mhz;
+    uint32_t pcie_gen;
+    uint32_t pcie_width;
+    uint32_t reserved0;
+    uint64_t vram_largest_free_bytes;
+    uint64_t slab_free_bytes;
+    uint64_t reserved1;
 };
 
 /* ---- Accelerator factory mask, hook classes, MM ops, and trace IDs ---- */
@@ -110,7 +145,7 @@ struct GarnetTelemetryV2 {
 
 #define GARNET_DISP_F_ON       (1u << 0)
 
-/* ---- Append-only accelerator operations table (ABI 1..6) ---- */
+/* ---- Append-only accelerator operations table (ABI 1..7) ---- */
 struct GarnetMetalOps {
     uint32_t magic;
     uint32_t abi;
@@ -158,6 +193,8 @@ struct GarnetMetalOps {
                                          void *args, void *dispatch, void *target, void *reference);
     int32_t (*submitter_client_memory)(void *ctx, void *token, uint32_t type,
                                        uint32_t *options, void **memory_out);
+    /* ABI 7: extended SMU sensor telemetry and largest contiguous VRAM free block */
+    int32_t (*get_telemetry_v3)(void *ctx, struct GarnetTelemetryV3 *out);
 };
 
 #define GARNET_METAL_OPS_MIN 120u
@@ -166,6 +203,7 @@ struct GarnetMetalOps {
 #define GARNET_METAL_OPS_V4  160u
 #define GARNET_METAL_OPS_V5  168u
 #define GARNET_METAL_OPS_V6  216u
+#define GARNET_METAL_OPS_V7  224u
 
 #ifdef __cplusplus
 #define GARNET_METAL_STATIC_ASSERT(c, m) static_assert(c, m)
@@ -174,7 +212,8 @@ struct GarnetMetalOps {
 #endif
 
 GARNET_METAL_STATIC_ASSERT(sizeof(struct GarnetTelemetryV2) == 64u, "GarnetTelemetryV2 size");
-GARNET_METAL_STATIC_ASSERT(sizeof(struct GarnetMetalOps) == GARNET_METAL_OPS_V6, "GarnetMetalOps ABI 6 size");
+GARNET_METAL_STATIC_ASSERT(sizeof(struct GarnetTelemetryV3) == 80u, "GarnetTelemetryV3 size");
+GARNET_METAL_STATIC_ASSERT(sizeof(struct GarnetMetalOps) == GARNET_METAL_OPS_V7, "GarnetMetalOps ABI 7 size");
 GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, disp_flags) == GARNET_METAL_OPS_MIN, "ABI 2 offset");
 GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, native_open) == GARNET_METAL_OPS_V2, "ABI 3 offset");
 GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, pre_register) == GARNET_METAL_OPS_V3, "ABI 4 offset");
@@ -185,5 +224,6 @@ GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, submitter_o
 GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, submitter_close) == 192u, "submitter_close offset");
 GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, submitter_external_method) == 200u, "submitter_external_method offset");
 GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, submitter_client_memory) == 208u, "submitter_client_memory offset");
+GARNET_METAL_STATIC_ASSERT(__builtin_offsetof(struct GarnetMetalOps, get_telemetry_v3) == GARNET_METAL_OPS_V6, "ABI 7 offset");
 
 #endif /* GARNET_METAL_OPS_H */

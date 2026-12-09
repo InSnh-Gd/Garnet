@@ -428,8 +428,10 @@ void GarnetDriver::displayGateEnd(uint64_t token) {
 		return;
 	}
 
-	// Central VUPDATE heal on final X release: keep the X lease held across the
-	// ACK recovery outside displayPeerLock so no other writer can interleave.
+	// Central VUPDATE + HPD heal on final X release: keep the X lease held across the
+	// ACK recovery outside displayPeerLock so no other writer can interleave, then
+	// dispatch any captured HPD events strictly AFTER releasing the display lease.
+	rdna4dcn::HealedHpdBatch healedHpd {};
 	IOLockLock(displayPeerLock);
 	const bool shouldHeal = displayPeerGate.activeLease != 0 &&
 	                        displayPeerGate.activeDepth == 1 &&
@@ -438,7 +440,7 @@ void GarnetDriver::displayGateEnd(uint64_t token) {
 	                        rdna4dcn::vupdateHealNeeded();
 	if (shouldHeal) {
 		IOLockUnlock(displayPeerLock);
-		const uint32_t healed = rdna4dcn::healLatchedVupdateBeforeRelease();
+		const uint32_t healed = rdna4dcn::healLatchedVupdateBeforeRelease(&healedHpd);
 		IOLockLock(displayPeerLock);
 		displayPeerHealCount += healed;
 		displayPeerWindowHeal += healed;
@@ -446,6 +448,9 @@ void GarnetDriver::displayGateEnd(uint64_t token) {
 	const uint32_t why = rdna4peer::gate_release(displayPeerGate, token, 0, 0, owner);
 	const bool log = why != rdna4peer::kOk && displayPeerRefusals++ < 16u;
 	IOLockUnlock(displayPeerLock);
+	if (healedHpd.count > 0u) {
+		rdna4dcn::dispatchHealedHpdEvents(healedHpd);
+	}
 	if (why == rdna4peer::kOk) return;
 	if (log)
 		RDNA4LOG("display-peer: local lease RELEASE REFUSED: %s (token %#llx)",

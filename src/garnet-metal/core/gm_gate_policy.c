@@ -265,9 +265,11 @@ bool gm_gate_supports_family(gm_proc_class_t proc_class,
                              const char *metal4_env) {
     /* M4EX05: never advertise Apple1..10 (MTLGPUFamilyApple1 = 1001 .. Apple10 = 1010). */
     if (mtl_gpu_family >= 1001u && mtl_gpu_family <= 1010u) return false;
-    /* Common1..3 = 3001..3003, Mac2 = 2002, Metal3 = 5001, Metal4 = 5002. */
-    if (mtl_gpu_family == 2002u || mtl_gpu_family == 5001u ||
-        (mtl_gpu_family >= 3001u && mtl_gpu_family <= 3003u)) {
+    /* Mac1..2 = 2001..2002, Common1..3 = 3001..3003, MacCatalyst1..2 = 4001..4002, Metal3 = 5001, Metal4 = 5002. */
+    if ((mtl_gpu_family >= 2001u && mtl_gpu_family <= 2002u) ||
+        (mtl_gpu_family >= 3001u && mtl_gpu_family <= 3003u) ||
+        (mtl_gpu_family >= 4001u && mtl_gpu_family <= 4002u) ||
+        mtl_gpu_family == 5001u) {
         return true;
     }
     if (mtl_gpu_family == 5002u) {
@@ -408,11 +410,11 @@ bool gm_gate_probe_grnt(const gm_platform_ops_t *plat, gm_grnt_probe_t *out) {
 
 int gm_cienv_apply(const gm_platform_ops_t *plat, bool gpu_active) {
     if (!gpu_active) return 0;
-    const char *existing = gm_get_env(plat, "CI_USE_METAL");
-    if (existing && existing[0]) return 0;
+    const char *key = "CI_USE_MTL_DAG_FOR_CIKL_SRC";
+    if (gm_get_env(plat, key)) return 0;
     if (plat && plat->setenv_fn)
-        return plat->setenv_fn(plat->ctx, "CI_USE_METAL", "1", 0);
-    return setenv("CI_USE_METAL", "1", 0);
+        return plat->setenv_fn(plat->ctx, key, "0", 0);
+    return setenv(key, "0", 0);
 }
 
 int gm_dumpacl_prepare_dir(const char *path, uint32_t expected_uid, uint32_t mode_mask) {

@@ -12,6 +12,7 @@
 #define RDNA4S_TRACE(...) ((void)0)
 #include "garnet_stitch_reflection.h"
 #undef RDNA4S_TRACE
+#include "garnet_airr_synth.h"
 #include "garnet_arguments_internal.h"
 
 #ifndef RDNA4_ARGUMENT_INC
@@ -79,9 +80,7 @@ GARNET_INTERNAL void rdna4_argbuf_icb_snapshot(RDNA4Buffer *buf, NSMutableSet *i
     rdna4_argbuf_icb_snapshot_walk(buf, icbs, psos, visited);
 }
 
-#define RDNA4_REFLECTION_STITCHING 0x20000000u
-
-// Metal's metadata completion ignores status, so errors need readable data too.
+// Metal's stitching metadata completion ignores status, so stitching errors need readable data too.
 static dispatch_data_t rdna4_reflection_error_data(void) {
     static dispatch_data_t reply;
     static dispatch_once_t once;
@@ -115,9 +114,10 @@ _Static_assert(sizeof(RDNA4CompilerCacheStats) == 8, "MTLCompiler cache stats AB
     (void)sync; (void)archives;
     if (!completion) return;
     NSData *data = rdna4_function_reflection_data(function);
-    BOOL visible = [function respondsToSelector:@selector(functionType)] &&
+    const BOOL visible = [function respondsToSelector:@selector(functionType)] &&
         [(id<MTLFunction>)function functionType] == MTLFunctionTypeVisible;
-    if (data && ((options & RDNA4_REFLECTION_STITCHING) || visible)) {
+    const BOOL wantStitch = rdna4_reflection_wants_stitch((uint64_t)options, visible ? 1 : 0) != 0;
+    if (data && wantStitch) {
         uint8_t *bytes = NULL;
         size_t length = 0;
         if (rdna4_stitch_reflection(data.bytes, data.length, NULL, &bytes, &length)) {
@@ -132,11 +132,28 @@ _Static_assert(sizeof(RDNA4CompilerCacheStats) == 8, "MTLCompiler cache stats AB
         return;
     }
     if (!data) {
-        completion(1, rdna4_reflection_error_data(), @"Function has no AIR reflection data");
+        if (!wantStitch && function) {
+            NSData *bc = rdna4_fn_bitcode_data(function);
+            if (bc.length > 0u) {
+                NSString *fnName = [function respondsToSelector:@selector(name)] ? [(id<MTLFunction>)function name] : nil;
+                uint8_t *synthBytes = NULL;
+                size_t synthLen = 0u;
+                if (gm_airr_synthesize_from_bitcode((const uint8_t *)bc.bytes, bc.length,
+                                                    fnName ? fnName.UTF8String : NULL,
+                                                    &synthBytes, &synthLen)) {
+                    dispatch_data_t result = dispatch_data_create(synthBytes, synthLen, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
+                    if (!result) free(synthBytes);
+                    completion(result ? 0 : 1, result,
+                               result ? nil : @"Failed to create synthesized AIR reflection data");
+                    return;
+                }
+            }
+        }
+        completion(1, wantStitch ? rdna4_reflection_error_data() : NULL, @"Function has no AIR reflection data");
         return;
     }
     dispatch_data_t result = dispatch_data_create(data.bytes, data.length, NULL, ^{ (void)data; });
-    completion(result ? 0 : 1, result ?: rdna4_reflection_error_data(),
+    completion(result ? 0 : 1, result,
                result ? nil : @"Failed to create AIR reflection data");
 }
 - (void)reflectionWithFunction:(id)function options:(NSUInteger)options
@@ -597,12 +614,16 @@ static RDNA4ArgumentIncScanCache *rdna4_argument_inc_cache_for(id buffer, BOOL c
     RDNA4ArgumentIncScanCache *box = objc_getAssociatedObject(buffer, &rdna4_argument_inc_cache_key);
     if (!box && create) {
         NSUInteger len = [(id<MTLBuffer>)buffer length];
-        if (len < RDNA4_AS_INC_CHUNK_BYTES) return nil;
+        if (len < RDNA4_AS_TOKEN_BYTES) return nil;
         box = [RDNA4ArgumentIncScanCache new];
         if (box && rdna4_as_inc_cache_init(&box->cache, (uint64_t)len) == RDNA4_AS_OK) {
             box->ready = YES;
             objc_setAssociatedObject(buffer, &rdna4_argument_inc_cache_key, box,
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if ([buffer isKindOfClass:[RDNA4Buffer class]]) {
+                atomic_store_explicit(&((RDNA4Buffer *)buffer)->_argScanCached, true,
+                                      memory_order_release);
+            }
         } else {
             box = nil;
         }
@@ -980,11 +1001,14 @@ GARNET_INTERNAL BOOL rdna4_argument_sampler_scope_work(
             if (rdna4_argument_scope_ranges_intersect(
                     workRanges, key.rangeValue))
                 [found unionSet:owners.possible[key]];
+        BOOL hasActiveWriter = NO;
         for (RDNA4ArgumentWriteIntent *intent in owners.writers)
             if (intent->active &&
                 rdna4_argument_scope_ranges_intersect(
-                    workRanges, intent->range))
+                    workRanges, intent->range)) {
                 [found unionSet:intent->candidates];
+                hasActiveWriter = YES;
+            }
         for (RDNA4ArgumentCompletedWrite *write in owners.completed)
             if (rdna4_argument_scope_ranges_intersect(
                     workRanges, write->range))
@@ -1021,9 +1045,12 @@ GARNET_INTERNAL BOOL rdna4_argument_sampler_scope_work(
                     if (why) *why = @"argument sampler scope match allocation failed";
                     return NO;
                 }
-                const BOOL immutable = [buffer rdna4HostReadOnly];
+                const BOOL canEpochCache = rdna4_as_buffer_can_use_epoch_cache(
+                    rdna4_argument_scan_storage([buffer storageMode]),
+                    [buffer rdna4HostReadOnly] ? true : false,
+                    hasActiveWriter ? true : false) ? YES : NO;
                 rdna4_as_status scanStatus;
-                if (immutable && bufferLength >= RDNA4_AS_INC_CHUNK_BYTES) {
+                if (canEpochCache && bufferLength >= RDNA4_AS_TOKEN_BYTES) {
                     RDNA4ArgumentIncScanCache *box = rdna4_argument_inc_cache_for(buffer, YES);
                     if (box && box->ready && box->cache.buffer_length == bufferLength) {
                         scanStatus = rdna4_as_inc_cache_scan_work(
@@ -1034,8 +1061,8 @@ GARNET_INTERNAL BOOL rdna4_argument_sampler_scope_work(
                             bytes, (uint64_t)bufferLength, work, &liveCtx->table, &matches);
                     }
                 } else {
-                    // Coherent Shared/Managed buffers may receive direct -contents writes
-                    // without -didModifyRange:. Always verify all covered words in pure C.
+                    // Coherent Shared buffers or buffers with an active GPU writer may be
+                    // mutated without didModifyRange:; always verify covered words directly.
                     scanStatus = rdna4_as_scan_strided_words(
                         bytes, (uint64_t)bufferLength, work, &liveCtx->table, &matches);
                 }
@@ -1200,6 +1227,10 @@ GARNET_INTERNAL RDNA4ArgumentWriteIntent *rdna4_argument_sampler_intent_ranges(i
         RDNA4ArgumentSamplerOwners *owners = rdna4_argument_sampler_owners(buffer, YES);
         intent->hostGeneration = owners.hostGeneration;
         [owners.writers addObject:intent];
+        RDNA4ArgumentIncScanCache *incCache = rdna4_argument_inc_cache_for(buffer, NO);
+        if (incCache && incCache->ready)
+            rdna4_as_inc_cache_mark_dirty(&incCache->cache, (uint64_t)range.location,
+                                          (uint64_t)range.length);
     }
     return intent;
 }
@@ -1675,7 +1706,14 @@ GARNET_INTERNAL void rdna4_argument_sampler_complete(id token) {
     for (NSUInteger n = 0; n < range.length; ++n)
         [self setIntersectionFunctionTable:intersectionFunctionTables[n] atIndex:range.location + n];
 }
-- (void *)constantDataAtIndex:(NSUInteger)index { return [self rdna4Destination:index type:MTLDataTypeNone]; }
+- (void *)constantDataAtIndex:(NSUInteger)index {
+    void *ptr = [self rdna4Destination:index type:MTLDataTypeNone];
+    RDNA4ArgumentField *field = [_layout field:index];
+    if (_buffer && field && field.size > 0u) {
+        rdna4_argument_note_dirty_range(_buffer, NSMakeRange(_offset + field.offset, field.size));
+    }
+    return ptr;
+}
 - (id)newArgumentEncoderForBufferAtIndex:(NSUInteger)index {
     RDNA4ArgumentLayout *nested = [_layout field:index].nested;
     return nested ? [[RDNA4ArgumentEncoder alloc] initWithLayout:nested device:_device] : nil;

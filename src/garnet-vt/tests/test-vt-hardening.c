@@ -10,6 +10,7 @@
 
 #include "garnet_vt_av1.h"
 #include "garnet_vt_av1_decode.h"
+#include "garnet_vt_decoder_policy.h"
 #include "garnet_vt_device.h"
 #include "garnet_vt_engine.h"
 #include "garnet_vt_gate.h"
@@ -689,8 +690,16 @@ static void mock_release(const void *owner) {
     const int prev = atomic_fetch_sub(&mockOwnerRefs, 1);
     assert(prev > 0);
 }
-static void *mock_lock(const void *owner, bool ro) { (void)ro; return (void *)owner; }
-static void mock_unlock(const void *owner, bool ro) { (void)owner; (void)ro; }
+static _Atomic int mockWriteLocks;
+static _Atomic int mockWriteUnlocks;
+static void *mock_lock(const void *owner, bool ro) {
+    if (!ro) atomic_fetch_add(&mockWriteLocks, 1);
+    return (void *)owner;
+}
+static void mock_unlock(const void *owner, bool ro) {
+    (void)owner;
+    if (!ro) atomic_fetch_add(&mockWriteUnlocks, 1);
+}
 
 static struct garnet_vt_surface_ops make_surface_ops(void) {
     return (struct garnet_vt_surface_ops){
@@ -1390,11 +1399,23 @@ static void test_edge_cases_and_telemetry(void) {
                copies[1].imageExtent.width == (cases[i].width + 1u) / 2u &&
                copies[1].imageExtent.height == uvHeight);
 
+        /* Unsubmitted (aborted) direct transfer must NOT bump surface seed, only release ref. */
+        atomic_store(&mockWriteLocks, 0);
+        atomic_store(&mockWriteUnlocks, 0);
         struct garnet_vt_frame frame = {0};
         assert(garnet_vt_prepare_frame(&imports, &surf, (VkImage)(uintptr_t)33,
                                        (VkCommandBuffer)(uintptr_t)44, true, &frame) == VK_SUCCESS);
         assert(!frame.transfers.usesStaging && imports.stagingFallbacks == 0);
         assert(garnet_vt_retire_frame(&imports, &frame, 0) == VK_SUCCESS);
+        assert(atomic_load(&mockWriteLocks) == 0 && atomic_load(&mockWriteUnlocks) == 0);
+
+        /* Completed direct transfer (transferSubmitted=true) must lock/unlock writable once to bump IOSurface seed. */
+        assert(garnet_vt_prepare_frame(&imports, &surf, (VkImage)(uintptr_t)33,
+                                       (VkCommandBuffer)(uintptr_t)44, true, &frame) == VK_SUCCESS);
+        assert(!frame.transfers.usesStaging && imports.stagingFallbacks == 0);
+        frame.transferSubmitted = true;
+        assert(garnet_vt_retire_frame(&imports, &frame, 0) == VK_SUCCESS);
+        assert(atomic_load(&mockWriteLocks) == 1 && atomic_load(&mockWriteUnlocks) == 1);
         assert(garnet_vt_import_purge(&imports));
         free(backing);
     }
@@ -1827,20 +1848,30 @@ static void test_shared_va_gva_engine(void) {
 }
 
 static void test_pr_encoder_pixel_formats_color_and_props(void) {
-    uint32_t fmts[5] = { 0 };
+    uint32_t fmts[7] = { 0 };
     /* H.264 without encodeRgb: only 420v, 420f (forces VT auto-convert from 2vuy/v210/BGRA). */
-    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_H264, false, fmts, 5u) == 2u);
+    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_H264, false, fmts, 7u) == 2u);
     assert(fmts[0] == GARNET_VT_PIXFMT_420V && fmts[1] == GARNET_VT_PIXFMT_420F);
 
-    /* H.264 with encodeRgb: 420v, 420f, BGRA. */
-    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_H264, true, fmts, 5u) == 3u);
+    /* H.264 with encodeRgb: 420v, 420f, BGRA (omit synthetic 'RGBA' from VT attrs). */
+    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_H264, true, fmts, 7u) == 3u);
     assert(fmts[2] == GARNET_VT_PIXFMT_BGRA);
 
     /* HEVC & AV1 without encodeRgb: 420v, 420f, x420, xf20. */
-    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_HEVC, false, fmts, 5u) == 4u);
+    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_HEVC, false, fmts, 7u) == 4u);
     assert(fmts[2] == GARNET_VT_PIXFMT_X420 && fmts[3] == GARNET_VT_PIXFMT_XF20);
-    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_AV1, true, fmts, 5u) == 5u);
+    /* HEVC & AV1 with encodeRgb & unset profile depth: 420v, 420f, x420, xf20, BGRA. */
+    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_HEVC, true, fmts, 7u) == 5u);
     assert(fmts[4] == GARNET_VT_PIXFMT_BGRA);
+    assert(garnet_vt_encoder_pixel_formats(GARNET_VT_CODEC_FOURCC_AV1, true, fmts, 7u) == 5u);
+    assert(fmts[4] == GARNET_VT_PIXFMT_BGRA);
+    /* Depth-filtered formats for HEVC ProfileLevel matching (Main 8-bit vs Main10 10-bit). */
+    assert(garnet_vt_encoder_pixel_formats_for_depth(GARNET_VT_CODEC_FOURCC_HEVC, false, 10u, fmts, 7u) == 2u);
+    assert(fmts[0] == GARNET_VT_PIXFMT_X420 && fmts[1] == GARNET_VT_PIXFMT_XF20);
+    assert(garnet_vt_encoder_pixel_formats_for_depth(GARNET_VT_CODEC_FOURCC_HEVC, true, 10u, fmts, 7u) == 3u);
+    assert(fmts[2] == GARNET_VT_PIXFMT_L10R);
+    assert(garnet_vt_encoder_pixel_formats_for_depth(GARNET_VT_CODEC_FOURCC_HEVC, true, 8u, fmts, 7u) == 3u);
+    assert(fmts[2] == GARNET_VT_PIXFMT_BGRA);
 
     /* Color code point policy: Unspecified (2) is valid with specified=false; Rec.709 (1) has specified=true; 0/>255 fail. */
     bool spec = true;
@@ -1865,19 +1896,773 @@ static void test_pr_encoder_pixel_formats_color_and_props(void) {
     assert(!garnet_vt_is_benign_encoder_property_key(NULL));
 }
 
+/* ---------- 7. Invalidated Async Emit, AV1/VP9 Conflict Narrowing, Pixel Alloc & Deferred VCN0->KCQ ---------- */
+
+struct mock_pixbuf {
+    struct garnet_vt_surface surface;
+    uint32_t fourcc;
+    bool released;
+};
+
+struct mock_pixalloc_ctx {
+    VkFormat expectedFormat;
+    VkExtent2D visible;
+    VkExtent2D coded;
+    uint32_t expectedFourcc;
+    unsigned sessionPoolCalls;
+    unsigned fallbackPoolCalls;
+    unsigned liveBuffers;
+    int32_t sessionPoolStatus;
+    int32_t fallbackPoolStatus;
+    struct mock_pixbuf sessionPoolProto;
+    struct mock_pixbuf fallbackPoolProto;
+    struct garnet_vt_surface lastValidated;
+};
+
+static int32_t mock_alloc_from_proto(struct mock_pixalloc_ctx *ctx, int32_t status,
+                                     const struct mock_pixbuf *proto, void **outBuffer) {
+    if (status != GARNET_VT_STATUS_OK) return status;
+    struct mock_pixbuf *buf = calloc(1, sizeof(*buf));
+    assert(buf != NULL);
+    *buf = *proto;
+    ++ctx->liveBuffers;
+    *outBuffer = buf;
+    return GARNET_VT_STATUS_OK;
+}
+
+static int32_t mock_session_pool_pb(void *ctxPtr, void **outBuffer) {
+    struct mock_pixalloc_ctx *ctx = ctxPtr;
+    ++ctx->sessionPoolCalls;
+    return mock_alloc_from_proto(ctx, ctx->sessionPoolStatus, &ctx->sessionPoolProto, outBuffer);
+}
+
+static int32_t mock_fallback_pool_pb(void *ctxPtr, void **outBuffer) {
+    struct mock_pixalloc_ctx *ctx = ctxPtr;
+    ++ctx->fallbackPoolCalls;
+    return mock_alloc_from_proto(ctx, ctx->fallbackPoolStatus, &ctx->fallbackPoolProto, outBuffer);
+}
+
+static bool mock_validate_pb(void *ctxPtr, void *bufPtr) {
+    struct mock_pixalloc_ctx *ctx = ctxPtr;
+    const struct mock_pixbuf *buf = bufPtr;
+    if (!buf) return false;
+    if (!garnet_vt_surface_matches_output(&buf->surface, ctx->expectedFormat,
+                                          ctx->visible, ctx->coded,
+                                          buf->fourcc, ctx->expectedFourcc))
+        return false;
+    ctx->lastValidated = buf->surface;
+    return true;
+}
+
+static void mock_release_pb(void *ctxPtr, void *bufPtr) {
+    struct mock_pixalloc_ctx *ctx = ctxPtr;
+    struct mock_pixbuf *buf = bufPtr;
+    if (!buf) return;
+    assert(!buf->released);
+    assert(ctx->liveBuffers > 0);
+    buf->released = true;
+    --ctx->liveBuffers;
+    free(buf);
+}
+
+struct inval_retire_ctx {
+    bool pendingActive[GARNET_VT_INFLIGHT_SLOTS];
+    uint32_t pendingFrameId[GARNET_VT_INFLIGHT_SLOTS];
+    bool itemValid;
+    uint32_t itemFrameId;
+    int32_t itemStatus;
+    bool itemHasBuffer;
+};
+
+static void inval_slot_complete_cb(void *ctxPtr, struct garnet_vt_ring_slot *slot, VkResult retired) {
+    struct inval_retire_ctx *c = ctxPtr;
+    if (!c->pendingActive[slot->index]) return;
+    c->itemValid = true;
+    c->itemFrameId = c->pendingFrameId[slot->index];
+    c->itemStatus = (retired == VK_SUCCESS) ? GARNET_VT_STATUS_OK : GARNET_VT_STATUS_MALFUNCTION;
+    c->itemHasBuffer = (retired == VK_SUCCESS);
+    c->pendingActive[slot->index] = false;
+}
+
+static void test_decoder_lag_fixes_and_deferred_pipeline(void) {
+    /* (a) Emit decision policy & invalidated async retire without deadlock. */
+    struct garnet_vt_emit_decision dec = garnet_vt_decide_decode_emit(
+        true, true, false, false, GARNET_VT_STATUS_OK, false, true);
+    assert(dec.shouldEmit && dec.status == GARNET_VT_STATUS_OK && !dec.drop && dec.emitBuffer);
+
+    dec = garnet_vt_decide_decode_emit(true, true, false, false, GARNET_VT_STATUS_OK, true, true);
+    assert(dec.shouldEmit && dec.status == GARNET_VT_STATUS_OK && dec.drop && !dec.emitBuffer);
+
+    /* Invalidated sessions MUST still emit dropped/error frames so VideoToolbox never deadlocks. */
+    dec = garnet_vt_decide_decode_emit(true, true, false, true, GARNET_VT_STATUS_OK, false, true);
+    assert(dec.shouldEmit && dec.status == GARNET_VT_STATUS_OK && dec.drop && !dec.emitBuffer);
+
+    dec = garnet_vt_decide_decode_emit(true, true, false, true, GARNET_VT_STATUS_MALFUNCTION, false, false);
+    assert(dec.shouldEmit && dec.status == GARNET_VT_STATUS_MALFUNCTION && !dec.drop && !dec.emitBuffer);
+
+    /* Finalized or missing session output suppresses emission. */
+    dec = garnet_vt_decide_decode_emit(true, true, true, true, GARNET_VT_STATUS_OK, false, true);
+    assert(!dec.shouldEmit);
+    dec = garnet_vt_decide_decode_emit(true, false, false, true, GARNET_VT_STATUS_OK, false, true);
+    assert(!dec.shouldEmit);
+    dec = garnet_vt_decide_decode_emit(false, true, false, true, GARNET_VT_STATUS_OK, false, true);
+    assert(!dec.shouldEmit);
+
+    /* End-to-end 3-slot invalidated async drain with deferred VCN0->KCQ ring. */
+    mock_init();
+    atomic_store(&mockOwnerRefs, 0);
+    atomic_store(&m.manualTimeline, true);
+
+    struct garnet_vt_device dev;
+    assert(garnet_vt_acquire_device(&dev, NULL, mk_inst_proc, VK_QUEUE_VIDEO_DECODE_BIT_KHR, true) == VK_SUCCESS);
+    struct garnet_vt_import_device imp;
+    init_mock_imports(&dev.handles, &imp);
+    struct garnet_vt_profile prof;
+    assert(garnet_vt_init_profile(&prof, 'avc1', VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                                  VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8,
+                                  STD_VIDEO_H264_PROFILE_IDC_HIGH, false) == VK_SUCCESS);
+    struct garnet_vt_ring ring;
+    assert(garnet_vt_ring_init(&dev.handles, false, NULL, &ring) == VK_SUCCESS);
+
+    void *backings[GARNET_VT_INFLIGHT_SLOTS] = {0};
+    struct garnet_vt_surface surfs[GARNET_VT_INFLIGHT_SLOTS];
+    uintptr_t slotSems[GARNET_VT_INFLIGHT_SLOTS] = {0};
+    struct inval_retire_ctx rctx = {0};
+    const VkExtent2D coded = { 320, 180 };
+
+    for (uint32_t k = 0; k < GARNET_VT_INFLIGHT_SLOTS; ++k) {
+        assert(posix_memalign(&backings[k], 4096, 512u * 300u) == 0);
+        surfs[k] = (struct garnet_vt_surface){
+            .id = 9000u + k, .base = (uintptr_t)backings[k], .owner = backings[k],
+            .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 320, .height = 180,
+                        .bytes = 512u * 270u, .offset = {0, 512u * 180u}, .pitch = {512, 512} },
+        };
+        struct garnet_vt_ring_slot *slot = NULL;
+        assert(garnet_vt_ring_begin_free_slot(&dev.handles, &ring, true, true, &slot) == VK_SUCCESS);
+        assert(garnet_vt_ring_prepare_surface(&dev.handles, &imp, slot, &surfs[k], coded, &prof.info, true) ==
+               VK_SUCCESS);
+        assert(garnet_vt_ring_submit_slot_deferred(&dev.handles, &ring, slot, true, true,
+                                                   GARNET_VT_DEFAULT_FRAME_DUR_NS, (int32_t)k, 0, NULL) == VK_SUCCESS);
+        assert(slot->transferPending);
+        assert(slot->vcnSignalValue == 1ull && slot->signalValue == 2ull);
+        slotSems[k] = (uintptr_t)slot->timeline;
+        rctx.pendingActive[slot->index] = true;
+        rctx.pendingFrameId[slot->index] = 100u + k;
+    }
+    /* Deferred submit MUST submit VCN0 only and ZERO KCQ transfers during submit. */
+    assert(atomic_load(&m.videoSubmitCount) == GARNET_VT_INFLIGHT_SLOTS);
+    assert(atomic_load(&m.transferSubmitCount) == 0u);
+    assert(ring.inFlight == GARNET_VT_INFLIGHT_SLOTS);
+
+    /* Invalidate while slot 0 finished VCN0 and slots 1-2 are still running on VCN0. */
+    atomic_store(&m.completedSingleSem, slotSems[0]);
+    atomic_store(&m.completedSingleVal, 1ull);
+    uint32_t emittedIds[GARNET_VT_INFLIGHT_SLOTS] = {0};
+    int32_t emittedStatus[GARNET_VT_INFLIGHT_SLOTS] = {0};
+    bool emittedDrop[GARNET_VT_INFLIGHT_SLOTS] = {0};
+    bool emittedBuf[GARNET_VT_INFLIGHT_SLOTS] = {0};
+    uint32_t emittedCount = 0;
+
+    for (uint32_t pass = 0; pass < GARNET_VT_INFLIGHT_SLOTS; ++pass) {
+        rctx.itemValid = false;
+        rctx.itemFrameId = 0;
+        rctx.itemStatus = 0;
+        rctx.itemHasBuffer = false;
+        struct garnet_vt_ring_slot *head = &ring.slots[ring.head];
+        if (head->state != GARNET_VT_SLOT_WEDGED) {
+            if (head->transferPending) garnet_vt_ring_cancel_deferred_transfer(head);
+            assert(head->signalValue == head->vcnSignalValue);
+            (void)garnet_vt_ring_retire_oldest(&ring, &imp, 1ull, inval_slot_complete_cb, &rctx);
+        }
+        if (!rctx.itemValid) {
+            for (uint32_t step = 0; step < ring.inFlight; ++step) {
+                const uint32_t idx = (ring.head + step) % GARNET_VT_INFLIGHT_SLOTS;
+                if (rctx.pendingActive[idx]) {
+                    rctx.itemValid = true;
+                    rctx.itemFrameId = rctx.pendingFrameId[idx];
+                    rctx.itemStatus = GARNET_VT_STATUS_MALFUNCTION;
+                    rctx.itemHasBuffer = false;
+                    rctx.pendingActive[idx] = false;
+                    break;
+                }
+            }
+        }
+        const struct garnet_vt_emit_decision d = garnet_vt_decide_decode_emit(
+            rctx.itemValid, true, false, true, rctx.itemStatus, false, rctx.itemHasBuffer);
+        assert(d.shouldEmit);
+        emittedIds[emittedCount] = rctx.itemFrameId;
+        emittedStatus[emittedCount] = d.status;
+        emittedDrop[emittedCount] = d.drop;
+        emittedBuf[emittedCount] = d.emitBuffer;
+        ++emittedCount;
+    }
+    assert(emittedCount == 3u);
+    assert(emittedIds[0] == 100u && emittedStatus[0] == GARNET_VT_STATUS_OK && emittedDrop[0] && !emittedBuf[0]);
+    assert(emittedIds[1] == 101u && emittedStatus[1] == GARNET_VT_STATUS_MALFUNCTION && !emittedBuf[1]);
+    assert(emittedIds[2] == 102u && emittedStatus[2] == GARNET_VT_STATUS_MALFUNCTION && !emittedBuf[2]);
+    assert(!rctx.pendingActive[0] && !rctx.pendingActive[1] && !rctx.pendingActive[2]);
+    /* Cancelled transfers on invalidation must NOT have submitted any KCQ work. */
+    assert(atomic_load(&m.transferSubmitCount) == 0u);
+    /* Remaining wedged slots retire cleanly once VCN0 signals value 1. */
+    assert(!garnet_vt_ring_try_retire_all(&ring, &imp, NULL, NULL));
+    atomic_store(&m.completedTimeline, 1ull);
+    assert(garnet_vt_ring_try_retire_all(&ring, &imp, NULL, NULL));
+    assert(ring.inFlight == 0u);
+    assert(atomic_load(&m.transferSubmitCount) == 0u);
+
+    garnet_vt_ring_destroy(&dev.handles, &ring);
+    assert(garnet_vt_import_purge(&imp));
+    pthread_mutex_destroy(&imp.lock);
+    garnet_vt_release_device(&dev);
+    for (uint32_t k = 0; k < GARNET_VT_INFLIGHT_SLOTS; ++k) free(backings[k]);
+
+    /* (b) AV1/VP9 write-conflict narrowing: drain ONLY on overwritten in-flight slot, NOT read-only refs. */
+    mock_init();
+    atomic_store(&mockOwnerRefs, 0);
+    atomic_store(&m.manualTimeline, true);
+
+    assert(garnet_vt_acquire_device(&dev, NULL, mk_inst_proc, VK_QUEUE_VIDEO_DECODE_BIT_KHR, true) == VK_SUCCESS);
+    init_mock_imports(&dev.handles, &imp);
+    assert(garnet_vt_ring_init(&dev.handles, false, NULL, &ring) == VK_SUCCESS);
+
+    struct garnet_vt_optimal_image slotImgs[4] = {0};
+    struct garnet_vt_optimal_image mirrorImgs[2] = {0};
+    for (uint32_t i = 0; i < 4u; ++i)
+        assert(garnet_vt_create_optimal_image(&dev.handles, &prof.info, coded,
+                                              VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, true, &slotImgs[i]) == VK_SUCCESS);
+    for (uint32_t i = 0; i < 2u; ++i)
+        assert(garnet_vt_create_optimal_image(&dev.handles, &prof.info, coded,
+                                              VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, true, &mirrorImgs[i]) == VK_SUCCESS);
+
+    /* Empty ring never reports a conflict even if forceDrain or writtenMask are set. */
+    assert(!garnet_vt_ring_has_write_conflict(&ring, true, 0xFu, slotImgs, 4u));
+
+    void *cBacking0 = NULL, *cBacking1 = NULL;
+    assert(posix_memalign(&cBacking0, 4096, 512u * 300u) == 0);
+    assert(posix_memalign(&cBacking1, 4096, 512u * 300u) == 0);
+    const struct garnet_vt_surface cSurf0 = {
+        .id = 9100u, .base = (uintptr_t)cBacking0, .owner = cBacking0,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 320, .height = 180,
+                    .bytes = 512u * 270u, .offset = {0, 512u * 180u}, .pitch = {512, 512} },
+    };
+    const struct garnet_vt_surface cSurf1 = {
+        .id = 9101u, .base = (uintptr_t)cBacking1, .owner = cBacking1,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 320, .height = 180,
+                    .bytes = 512u * 270u, .offset = {0, 512u * 180u}, .pitch = {512, 512} },
+    };
+    struct garnet_vt_ring_slot *s0 = NULL, *s1 = NULL;
+    assert(garnet_vt_ring_begin_free_slot(&dev.handles, &ring, true, true, &s0) == VK_SUCCESS);
+    assert(garnet_vt_prepare_optimal_download(&dev.handles, &imp, &slotImgs[0], &cSurf0,
+                                              s0->transferCmd, VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
+                                              &s0->picture) == VK_SUCCESS);
+    s0->downloadImage = slotImgs[0].image;
+    assert(garnet_vt_ring_submit_slot_deferred(&dev.handles, &ring, s0, true, true,
+                                               GARNET_VT_DEFAULT_FRAME_DUR_NS, 0, 1u << 0, NULL) == VK_SUCCESS);
+
+    /* VP9 write-only check: reading valid slot 0 while writing slot 1/2/3 must NOT drain. */
+    assert(!garnet_vt_ring_has_write_conflict(&ring, false, 1u << 1, slotImgs, 4u));
+    assert(!garnet_vt_ring_has_write_conflict(&ring, false, (1u << 1) | (1u << 2) | (1u << 3), slotImgs, 4u));
+    assert(!garnet_vt_ring_has_write_conflict(&ring, false, 0u, slotImgs, 4u));
+    /* Overwriting in-flight slot 0 MUST drain. */
+    assert(garnet_vt_ring_has_write_conflict(&ring, false, 1u << 0, slotImgs, 4u));
+    assert(garnet_vt_ring_has_write_conflict(&ring, false, (1u << 0) | (1u << 2), slotImgs, 4u));
+    /* Force-drain conditions (e.g., show_existing_frame / resize / staging) MUST drain. */
+    assert(garnet_vt_ring_has_write_conflict(&ring, true, 0u, slotImgs, 4u));
+
+    /* AV1 Tier-3 coincide DPB conflict policy: protect live mapped DPB slots against VCN0/KCQ layout races,
+     * while letting shown keyframe resets, dead/unmapped DPB slots, hidden frames, and grain mirrors pipeline. */
+    struct garnet_vt_av1_dpb av1Dpb = { .initialized = true };
+    memset(av1Dpb.map, UINT8_MAX, sizeof(av1Dpb.map));
+    memset(av1Dpb.mirrorMap, UINT8_MAX, sizeof(av1Dpb.mirrorMap));
+    av1Dpb.slots[0].valid = true;
+    av1Dpb.map[0] = 0u; /* slot 0 is live and in-flight on KCQ */
+    av1Dpb.slots[2].valid = true; /* slot 2 is dead/unmapped */
+
+    /* Inter frame writing slot 1 while live coincide slot 0 is in-flight MUST drain. */
+    const struct garnet_vt_av1_tu_result av1Inter = {
+        .frameCount = 1u, .decodeCount = 1u, .dpbWrittenMask = 1u << 1, .hasOutput = true, .keyReset = false,
+    };
+    const uint32_t interMask = garnet_vt_av1_conflict_dpb_mask(&av1Dpb, &av1Inter);
+    assert((interMask & (1u << 0)) != 0u && (interMask & (1u << 1)) != 0u && (interMask & (1u << 2)) == 0u);
+    assert(garnet_vt_ring_has_write_conflict(&ring, false, interMask, slotImgs, 4u));
+
+    /* Shown keyframe resets DPB: only checks dpbWrittenMask, so writing slot 1 does NOT drain slot 0. */
+    const struct garnet_vt_av1_tu_result av1ShownKey = {
+        .frameCount = 1u, .decodeCount = 1u, .dpbWrittenMask = 1u << 1, .hasOutput = true, .keyReset = true,
+    };
+    const uint32_t shownKeyMask = garnet_vt_av1_conflict_dpb_mask(&av1Dpb, &av1ShownKey);
+    assert(shownKeyMask == (1u << 1));
+    assert(!garnet_vt_ring_has_write_conflict(&ring, false, shownKeyMask, slotImgs, 4u));
+
+    /* Hidden keyframe does NOT reset DPB (matches commit_or_record_frame): live slot 0 MUST drain. */
+    const struct garnet_vt_av1_tu_result av1HiddenKey = {
+        .frameCount = 1u, .decodeCount = 1u, .dpbWrittenMask = 1u << 1, .hasOutput = false, .keyReset = true,
+    };
+    const uint32_t hiddenKeyMask = garnet_vt_av1_conflict_dpb_mask(&av1Dpb, &av1HiddenKey);
+    assert((hiddenKeyMask & (1u << 0)) != 0u);
+    assert(garnet_vt_ring_has_write_conflict(&ring, false, hiddenKeyMask, slotImgs, 4u));
+
+    /* Dead/unmapped in-flight DPB slot (unmap slot 0 so only slot 3 is live): inter frame pipelines cleanly. */
+    av1Dpb.map[0] = 3u;
+    av1Dpb.slots[3].valid = true;
+    const uint32_t unmappedMask = garnet_vt_av1_conflict_dpb_mask(&av1Dpb, &av1Inter);
+    assert((unmappedMask & (1u << 0)) == 0u && (unmappedMask & (1u << 3)) != 0u);
+    assert(!garnet_vt_ring_has_write_conflict(&ring, false, unmappedMask, slotImgs, 4u));
+
+    /* Mirror conflict check: in-flight mirror[1] only conflicts when mirror[1] is written. */
+    assert(garnet_vt_ring_begin_free_slot(&dev.handles, &ring, true, true, &s1) == VK_SUCCESS);
+    assert(garnet_vt_prepare_optimal_download(&dev.handles, &imp, &mirrorImgs[1], &cSurf1,
+                                              s1->transferCmd, VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR,
+                                              &s1->picture) == VK_SUCCESS);
+    s1->downloadImage = mirrorImgs[1].image;
+    assert(garnet_vt_ring_submit_slot_deferred(&dev.handles, &ring, s1, true, true,
+                                               GARNET_VT_DEFAULT_FRAME_DUR_NS, -1, 0, NULL) == VK_SUCCESS);
+    assert(!garnet_vt_ring_has_write_conflict(&ring, false, 1u << 0, mirrorImgs, 2u));
+    assert(garnet_vt_ring_has_write_conflict(&ring, false, 1u << 1, mirrorImgs, 2u));
+
+    /* (d) Deferred VCN0 -> KCQ two-stage promotion via poll_completed. */
+    assert(atomic_load(&m.videoSubmitCount) == 2u);
+    assert(atomic_load(&m.transferSubmitCount) == 0u);
+    assert(garnet_vt_ring_poll_completed(&ring, &imp, NULL, NULL) == VK_SUCCESS);
+    assert(atomic_load(&m.transferSubmitCount) == 0u);
+    assert(ring.inFlight == 2u);
+
+    /* Complete slot 0 VCN0 only (value 1): poll promotes slot 0 KCQ transfer, keeps slot 0 in-flight until value 2. */
+    atomic_store(&m.completedSingleSem, (uintptr_t)s0->timeline);
+    atomic_store(&m.completedSingleVal, 1ull);
+    assert(garnet_vt_ring_poll_completed(&ring, &imp, NULL, NULL) == VK_SUCCESS);
+    assert(atomic_load(&m.transferSubmitCount) == 1u);
+    assert(!s0->transferPending && s1->transferPending);
+    assert(ring.inFlight == 2u);
+
+    /* Complete slot 0 KCQ (value 2): slot 0 retires while slot 1 stays pending on VCN0. */
+    atomic_store(&m.completedSingleVal, 2ull);
+    assert(garnet_vt_ring_poll_completed(&ring, &imp, NULL, NULL) == VK_SUCCESS);
+    assert(ring.inFlight == 1u);
+    assert(s1->transferPending);
+
+    /* Complete slot 1 VCN0 + KCQ and drain cleanly. */
+    atomic_store(&m.completedTimeline, UINT64_MAX);
+    assert(garnet_vt_ring_drain(&ring, &imp, GARNET_VT_DEFAULT_TIMEOUT_NS, NULL, NULL) == VK_SUCCESS);
+    assert(ring.inFlight == 0u);
+    assert(atomic_load(&m.transferSubmitCount) == 2u);
+
+    for (uint32_t i = 0; i < 4u; ++i) garnet_vt_destroy_optimal_image(&dev.handles, &slotImgs[i]);
+    for (uint32_t i = 0; i < 2u; ++i) garnet_vt_destroy_optimal_image(&dev.handles, &mirrorImgs[i]);
+    garnet_vt_ring_destroy(&dev.handles, &ring);
+    assert(garnet_vt_import_purge(&imp));
+    pthread_mutex_destroy(&imp.lock);
+    garnet_vt_release_device(&dev);
+    free(cBacking0);
+    free(cBacking1);
+
+    /* Verify decode engine submit defers KCQ transfer off submit path (VCN0 pipelining). */
+    mock_init();
+    atomic_store(&mockOwnerRefs, 0);
+    atomic_store(&m.manualTimeline, true);
+    uint8_t annexB[256];
+    size_t annexLen = 0;
+    const uint8_t sc[4] = {0, 0, 0, 1};
+    memcpy(annexB + annexLen, sc, 4); annexLen += 4;
+    memcpy(annexB + annexLen, g_h264Sps, sizeof(g_h264Sps)); annexLen += sizeof(g_h264Sps);
+    memcpy(annexB + annexLen, sc, 4); annexLen += 4;
+    memcpy(annexB + annexLen, g_h264Pps, sizeof(g_h264Pps)); annexLen += sizeof(g_h264Pps);
+    memcpy(annexB + annexLen, g_h264Idr, sizeof(g_h264Idr)); annexLen += sizeof(g_h264Idr);
+
+    struct garnet_vt_shared_device *shDec = NULL;
+    assert(garnet_vt_acquire_shared_device(VK_QUEUE_VIDEO_DECODE_BIT_KHR, true, NULL, mk_inst_proc, &shDec) ==
+           VK_SUCCESS);
+    struct garnet_vt_decode_engine *eng = NULL;
+    const struct garnet_vt_decode_config dCfg = {
+        .fourcc = 'avc1', .width = 320, .height = 180, .bitDepth = 8,
+        .surfaceOps = make_surface_ops(),
+    };
+    assert(garnet_vt_decode_engine_create(garnet_vt_shared_device_get(shDec), &dCfg, &eng) == VK_SUCCESS);
+    void *engBacking = NULL;
+    assert(posix_memalign(&engBacking, 4096, 512u * 300u) == 0);
+    const struct garnet_vt_surface engSurf = {
+        .id = 9200u, .base = (uintptr_t)engBacking, .owner = engBacking,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 320, .height = 180,
+                    .bytes = 512u * 270u, .offset = {0, 512u * 180u}, .pitch = {512, 512} },
+    };
+    const struct garnet_vt_decode_submit engSub = {
+        .bitstream = annexB, .bitstreamBytes = annexLen, .outputSurface = &engSurf,
+    };
+    uint64_t ef1 = 0, ef2 = 0;
+    assert(garnet_vt_decode_engine_submit(eng, &engSub, &ef1) == VK_SUCCESS && ef1 > 0);
+    assert(garnet_vt_decode_engine_submit(eng, &engSub, &ef2) == VK_SUCCESS && ef2 > ef1);
+    assert(atomic_load(&m.videoSubmitCount) == 2u);
+    assert(atomic_load(&m.transferSubmitCount) == 0u);
+    atomic_store(&m.completedTimeline, UINT64_MAX);
+    assert(garnet_vt_decode_engine_flush(eng, GARNET_VT_DEFAULT_TIMEOUT_NS) == VK_SUCCESS);
+    assert(atomic_load(&m.transferSubmitCount) == 2u);
+    garnet_vt_decode_engine_destroy(eng);
+    garnet_vt_release_shared_device(shDec);
+    free(engBacking);
+
+    /* (c) VTDecoderSessionGetPixelBufferPool preference, compatibility validation, and clean fallback. */
+    const struct garnet_vt_surface nv12Surf = {
+        .id = 77u, .base = 0x10000u, .owner = (void *)0x10000u,
+        .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 1920, .height = 1080,
+                    .bytes = 1920u * 1620u, .offset = {0, 1920u * 1080u}, .pitch = {1920, 1920} },
+    };
+    const VkExtent2D vis1080 = { 1920, 1080 };
+    const VkExtent2D coded1088 = { 1920, 1088 };
+    assert(garnet_vt_surface_matches_output(&nv12Surf, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                            vis1080, coded1088, GARNET_VT_PIXFMT_420V, GARNET_VT_PIXFMT_420V));
+    assert(!garnet_vt_surface_matches_output(&nv12Surf, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                             vis1080, coded1088, GARNET_VT_PIXFMT_420F, GARNET_VT_PIXFMT_420V));
+    assert(!garnet_vt_surface_matches_output(&nv12Surf, VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+                                             vis1080, coded1088, GARNET_VT_PIXFMT_X420, GARNET_VT_PIXFMT_X420));
+    assert(!garnet_vt_surface_matches_output(&nv12Surf, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                             (VkExtent2D){ 960, 540 }, coded1088,
+                                             GARNET_VT_PIXFMT_420V, GARNET_VT_PIXFMT_420V));
+    assert(!garnet_vt_surface_matches_output(&nv12Surf, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                             vis1080, (VkExtent2D){ 1920, 1000 },
+                                             GARNET_VT_PIXFMT_420V, GARNET_VT_PIXFMT_420V));
+
+    const struct mock_pixbuf goodPb = { .surface = nv12Surf, .fourcc = GARNET_VT_PIXFMT_420V };
+    struct mock_pixbuf badBgraPb = { .surface = nv12Surf, .fourcc = GARNET_VT_PIXFMT_BGRA };
+    badBgraPb.surface.layout.format = VK_FORMAT_B8G8R8A8_UNORM;
+
+    const struct garnet_vt_pixel_alloc_ops fullOps = {
+        .sessionPoolCreate = mock_session_pool_pb,
+        .fallbackPoolCreate = mock_fallback_pool_pb,
+        .validateBuffer = mock_validate_pb,
+        .releaseBuffer = mock_release_pb,
+    };
+
+    /* Case 1: Prefer VTDecoderSessionGetPixelBufferPool when available & compatible. */
+    struct mock_pixalloc_ctx pctx = {
+        .expectedFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+        .visible = vis1080, .coded = coded1088, .expectedFourcc = GARNET_VT_PIXFMT_420V,
+        .sessionPoolStatus = GARNET_VT_STATUS_OK, .sessionPoolProto = goodPb,
+        .fallbackPoolStatus = GARNET_VT_STATUS_OK, .fallbackPoolProto = goodPb,
+    };
+    struct garnet_vt_pixel_alloc_state astate = {0};
+    void *chosen = NULL;
+    enum garnet_vt_pixel_source src = GARNET_VT_PIXEL_SOURCE_NONE;
+    assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
+    assert(src == GARNET_VT_PIXEL_SOURCE_SESSION_POOL && chosen != NULL);
+    assert(pctx.sessionPoolCalls == 1u && pctx.fallbackPoolCalls == 0u);
+    mock_release_pb(&pctx, chosen);
+
+    /* Transient failure after prior success falls back for 1 frame without permanently disabling sessionPool. */
+    pctx.sessionPoolStatus = GARNET_VT_STATUS_ALLOC_FAILED;
+    assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
+    assert(src == GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL && !astate.sessionDisabled);
+    mock_release_pb(&pctx, chosen);
+    pctx.sessionPoolStatus = GARNET_VT_STATUS_OK;
+    assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
+    assert(src == GARNET_VT_PIXEL_SOURCE_SESSION_POOL);
+    mock_release_pb(&pctx, chosen);
+    assert(pctx.liveBuffers == 0u);
+
+    /* Case 2: Initial sessionPool failure latches sessionDisabled and uses fallbackPool directly thereafter. */
+    pctx = (struct mock_pixalloc_ctx){
+        .expectedFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+        .visible = vis1080, .coded = coded1088, .expectedFourcc = GARNET_VT_PIXFMT_420V,
+        .sessionPoolStatus = GARNET_VT_STATUS_ALLOC_FAILED, .sessionPoolProto = goodPb,
+        .fallbackPoolStatus = GARNET_VT_STATUS_OK, .fallbackPoolProto = goodPb,
+    };
+    astate = (struct garnet_vt_pixel_alloc_state){0};
+    assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
+    assert(src == GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL && astate.sessionDisabled);
+    mock_release_pb(&pctx, chosen);
+    assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
+    assert(src == GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL && pctx.sessionPoolCalls == 1u && pctx.fallbackPoolCalls == 2u);
+    mock_release_pb(&pctx, chosen);
+    assert(pctx.liveBuffers == 0u);
+
+    /* Case 3: Incompatible session pool pixel buffer (BGRA) falls back cleanly and latches sessionDisabled. */
+    pctx = (struct mock_pixalloc_ctx){
+        .expectedFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+        .visible = vis1080, .coded = coded1088, .expectedFourcc = GARNET_VT_PIXFMT_420V,
+        .sessionPoolStatus = GARNET_VT_STATUS_OK, .sessionPoolProto = badBgraPb,
+        .fallbackPoolStatus = GARNET_VT_STATUS_OK, .fallbackPoolProto = goodPb,
+    };
+    astate = (struct garnet_vt_pixel_alloc_state){0};
+    assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
+    assert(src == GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL && astate.sessionDisabled);
+    assert(pctx.sessionPoolCalls == 1u && pctx.fallbackPoolCalls == 1u);
+    mock_release_pb(&pctx, chosen);
+    assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_OK);
+    assert(src == GARNET_VT_PIXEL_SOURCE_FALLBACK_POOL && pctx.sessionPoolCalls == 1u && pctx.fallbackPoolCalls == 2u);
+    mock_release_pb(&pctx, chosen);
+    assert(pctx.liveBuffers == 0u);
+
+    /* Case 4: Incompatible fallback buffer releases and fails closed. */
+    pctx.fallbackPoolProto = badBgraPb;
+    assert(garnet_vt_select_pixel_buffer(&fullOps, &pctx, &astate, &chosen, &src) == GARNET_VT_STATUS_MALFUNCTION);
+    assert(chosen == NULL && src == GARNET_VT_PIXEL_SOURCE_NONE && pctx.liveBuffers == 0u);
+
+    assert(atomic_load(&mockOwnerRefs) == 0);
+    assert(atomic_load(&m.liveSessions) == 0 && atomic_load(&m.liveParams) == 0 &&
+           atomic_load(&m.liveImages) == 0 && atomic_load(&m.liveViews) == 0 &&
+           atomic_load(&m.liveBuffers) == 0 && atomic_load(&m.liveMemories) == 0 &&
+           atomic_load(&m.liveCmdPools) == 0 && atomic_load(&m.liveSemaphores) == 0 &&
+           atomic_load(&m.liveQueryPools) == 0);
+}
+
+/* ---------- 8. Async BO Eviction Cleanup & Monotonic TTL Video-Allowed Cache ---------- */
+
+static struct {
+    pthread_t callerThread;
+    pthread_mutex_t lock;
+    pthread_cond_t enteredCond;
+    pthread_cond_t releaseCond;
+    bool gateHold;
+    bool workerBlocked;
+    _Atomic unsigned otherThreadFrees;
+    _Atomic bool destroyReturned;
+} g_asyncEvict = {
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .enteredCond = PTHREAD_COND_INITIALIZER,
+    .releaseCond = PTHREAD_COND_INITIALIZER,
+};
+
+static VKAPI_ATTR void VKAPI_CALL async_evict_free_mem(VkDevice d, VkDeviceMemory mem,
+                                                       const VkAllocationCallbacks *a) {
+    assert(atomic_load(&m.destroyedDevices) == 0u);
+    const bool onOtherThread = !pthread_equal(pthread_self(), g_asyncEvict.callerThread);
+    if (onOtherThread) {
+        atomic_fetch_add(&g_asyncEvict.otherThreadFrees, 1u);
+        pthread_mutex_lock(&g_asyncEvict.lock);
+        if (g_asyncEvict.gateHold) {
+            g_asyncEvict.workerBlocked = true;
+            pthread_cond_broadcast(&g_asyncEvict.enteredCond);
+            while (g_asyncEvict.gateHold)
+                pthread_cond_wait(&g_asyncEvict.releaseCond, &g_asyncEvict.lock);
+        }
+        pthread_mutex_unlock(&g_asyncEvict.lock);
+    }
+    mk_free_mem(d, mem, a);
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL async_evict_dev_proc(VkDevice dev, const char *name) {
+    if (!strcmp(name, "vkFreeMemory")) return (PFN_vkVoidFunction)async_evict_free_mem;
+    return mk_dev_proc(dev, name);
+}
+
+static void *release_async_evict_gate_thread(void *arg) {
+    (void)arg;
+    usleep(5000);
+    /* cache_destroy MUST still be blocked waiting for the in-flight worker vkFreeMemory. */
+    assert(!atomic_load(&g_asyncEvict.destroyReturned));
+    pthread_mutex_lock(&g_asyncEvict.lock);
+    g_asyncEvict.gateHold = false;
+    pthread_cond_broadcast(&g_asyncEvict.releaseCond);
+    pthread_mutex_unlock(&g_asyncEvict.lock);
+    return NULL;
+}
+
+struct mock_allowed_ctx {
+    _Atomic bool allow;
+    _Atomic unsigned evalCount;
+    _Atomic unsigned forceRefreshCount;
+};
+
+static bool mock_allowed_eval(bool forceRefresh, void *ctxPtr) {
+    struct mock_allowed_ctx *ctx = ctxPtr;
+    atomic_fetch_add(&ctx->evalCount, 1u);
+    if (forceRefresh) atomic_fetch_add(&ctx->forceRefreshCount, 1u);
+    return atomic_load(&ctx->allow);
+}
+
+struct allowed_stress_arg {
+    struct garnet_vt_allowed_cache *cache;
+    struct mock_allowed_ctx *ctx;
+    _Atomic uint64_t *clockNs;
+    uint32_t threadIdx;
+};
+
+static void *allowed_cache_stress_worker(void *argPtr) {
+    struct allowed_stress_arg *arg = argPtr;
+    for (uint32_t i = 0; i < 1000u; ++i) {
+        const uint64_t now = atomic_fetch_add(arg->clockNs, 5000000ull);
+        const bool force = (arg->threadIdx == 0u && (i % 128u) == 0u);
+        const bool ok = garnet_vt_allowed_cache_eval(arg->cache, now, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                                     force, mock_allowed_eval, arg->ctx);
+        assert(ok);
+    }
+    return NULL;
+}
+
+static void test_async_import_eviction_and_allowed_ttl_cache(void) {
+    /* (a) Async off-critical-path BO eviction + synchronous drain barrier on cache destroy. */
+    mock_init();
+    atomic_store(&mockOwnerRefs, 0);
+    atomic_store(&m.manualTimeline, false);
+
+    g_asyncEvict.callerThread = pthread_self();
+    pthread_mutex_lock(&g_asyncEvict.lock);
+    g_asyncEvict.gateHold = true;
+    g_asyncEvict.workerBlocked = false;
+    pthread_mutex_unlock(&g_asyncEvict.lock);
+    atomic_store(&g_asyncEvict.otherThreadFrees, 0u);
+    atomic_store(&g_asyncEvict.destroyReturned, false);
+
+    struct garnet_vt_device dev;
+    assert(garnet_vt_acquire_device(&dev, NULL, mk_inst_proc, VK_QUEUE_VIDEO_DECODE_BIT_KHR, true) == VK_SUCCESS);
+    struct garnet_vt_import_device imp;
+    init_mock_imports(&dev.handles, &imp);
+    imp.proc = async_evict_dev_proc;
+    assert(garnet_vt_import_async_init(&imp));
+
+    const uint32_t totalSurfaces = GARNET_VT_IMPORT_SLOTS + 4u;
+    void *backings[GARNET_VT_IMPORT_SLOTS + 4u] = {0};
+    struct garnet_vt_surface surfs[GARNET_VT_IMPORT_SLOTS + 4u];
+    const VkImage img = (VkImage)(uintptr_t)0x5555;
+    const VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0x6666;
+    for (uint32_t i = 0; i < totalSurfaces; ++i) {
+        assert(posix_memalign(&backings[i], 4096, 65536u) == 0);
+        surfs[i] = (struct garnet_vt_surface){
+            .id = 5000u + i,
+            .base = (uintptr_t)backings[i],
+            .owner = backings[i],
+            .layout = { .format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .width = 128, .height = 64,
+                        .bytes = 128u * 96u, .offset = {0, 128u * 64u}, .pitch = {128, 128} },
+        };
+    }
+
+    /* Warm all 24 slots: zero evictions, background thread stays unspawned. */
+    for (uint32_t i = 0; i < GARNET_VT_IMPORT_SLOTS; ++i) {
+        struct garnet_vt_frame frame;
+        assert(garnet_vt_prepare_frame(&imp, &surfs[i], img, cmd, true, &frame) == VK_SUCCESS);
+        assert(garnet_vt_retire_frame(&imp, &frame, 0) == VK_SUCCESS);
+    }
+    assert(imp.evictions == 0u && !imp.cleanup.threadStarted);
+    assert(atomic_load(&m.liveBuffers) == GARNET_VT_IMPORT_SLOTS);
+    assert(atomic_load(&m.liveMemories) == GARNET_VT_IMPORT_SLOTS);
+    assert(atomic_load(&mockOwnerRefs) == (int)GARNET_VT_IMPORT_SLOTS);
+
+    /* Evict 4 entries while worker is gated inside vkFreeMemory: caller MUST NOT block! */
+    for (uint32_t i = GARNET_VT_IMPORT_SLOTS; i < totalSurfaces; ++i) {
+        struct garnet_vt_frame frame;
+        assert(garnet_vt_prepare_frame(&imp, &surfs[i], img, cmd, true, &frame) == VK_SUCCESS);
+        assert(frame.transfers.evictedCount == 1u);
+        assert(garnet_vt_retire_frame(&imp, &frame, 0) == VK_SUCCESS);
+    }
+    assert(imp.evictions == 4u);
+
+    /* Confirm worker thread picked up the first eviction on a non-caller thread. */
+    pthread_mutex_lock(&g_asyncEvict.lock);
+    while (!g_asyncEvict.workerBlocked)
+        pthread_cond_wait(&g_asyncEvict.enteredCond, &g_asyncEvict.lock);
+    pthread_mutex_unlock(&g_asyncEvict.lock);
+    assert(atomic_load(&g_asyncEvict.otherThreadFrees) >= 1u);
+
+    /* Release gate shortly after entering cache_destroy to prove synchronous teardown barrier. */
+    pthread_t releaser;
+    assert(pthread_create(&releaser, NULL, release_async_evict_gate_thread, NULL) == 0);
+    assert(garnet_vt_import_cache_destroy(&imp));
+    atomic_store(&g_asyncEvict.destroyReturned, true);
+    assert(pthread_join(releaser, NULL) == 0);
+
+    /* All 4 evicted BOs freed on background worker; all 24 remaining freed on purge; zero leaks before vkDestroyDevice. */
+    assert(atomic_load(&g_asyncEvict.otherThreadFrees) == 4u);
+    assert(imp.cleanup.asyncEnqueued == 4u && imp.cleanup.asyncDestroyed == 4u);
+    assert(!imp.cleanup.initialized && !imp.cleanup.threadStarted);
+    assert(atomic_load(&m.liveBuffers) == 0u && atomic_load(&m.liveMemories) == 0u);
+    assert(atomic_load(&mockOwnerRefs) == 0);
+    /* Double destroy is a safe no-op. */
+    assert(garnet_vt_import_cache_destroy(&imp));
+
+    pthread_mutex_destroy(&imp.lock);
+    garnet_vt_release_device(&dev);
+    assert(atomic_load(&m.destroyedDevices) == 1u);
+    for (uint32_t i = 0; i < totalSurfaces; ++i) free(backings[i]);
+
+    /* (b) garnet_vt_allowed_cache_eval() 2 s monotonic TTL caching, expiry, forceRefresh, and MT safety. */
+    struct garnet_vt_allowed_cache cache = GARNET_VT_ALLOWED_CACHE_INIT;
+    struct mock_allowed_ctx actx = { .allow = true, .evalCount = 0u, .forceRefreshCount = 0u };
+    const uint64_t t0 = 10000000000ull; /* 10.0 s */
+    assert(garnet_vt_allowed_cache_eval(&cache, t0, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 1u);
+
+    /* 120 frames across [10.0 s, 11.999999 s] hit cache with zero re-evaluations. */
+    for (uint64_t f = 0; f < 120u; ++f) {
+        const uint64_t ts = t0 + f * 16666666ull;
+        assert(garnet_vt_allowed_cache_eval(&cache, ts, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                            false, mock_allowed_eval, &actx) == true);
+    }
+    assert(atomic_load(&actx.evalCount) == 1u);
+
+    /* Kill-file toggle stays cached until TTL boundary, then re-evaluates at t0 + 2.0 s. */
+    atomic_store(&actx.allow, false);
+    assert(garnet_vt_allowed_cache_eval(&cache, t0 + GARNET_VT_ALLOWED_CACHE_TTL_NS - 4ull,
+                                        GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 1u);
+    assert(garnet_vt_allowed_cache_eval(&cache, t0 + GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == false);
+    assert(atomic_load(&actx.evalCount) == 2u);
+    assert(garnet_vt_allowed_cache_eval(&cache, t0 + GARNET_VT_ALLOWED_CACHE_TTL_NS + 500000000ull,
+                                        GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == false);
+    assert(atomic_load(&actx.evalCount) == 2u);
+
+    /* forceRefresh bypasses TTL immediately and advances the cached timestamp. */
+    atomic_store(&actx.allow, true);
+    const uint64_t tRefresh = t0 + GARNET_VT_ALLOWED_CACHE_TTL_NS + 500000000ull;
+    assert(garnet_vt_allowed_cache_eval(&cache, tRefresh, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        true, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 3u && atomic_load(&actx.forceRefreshCount) == 1u);
+    assert(garnet_vt_allowed_cache_eval(&cache, tRefresh + 1500000000ull, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 3u);
+    assert(garnet_vt_allowed_cache_eval(&cache, tRefresh + GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 4u);
+
+    /* Backward clock edge case fails open to re-evaluation without unsigned underflow. */
+    assert(garnet_vt_allowed_cache_eval(&cache, 0ull, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 5u);
+    /* Timestamp 0 itself is valid and cached within TTL. */
+    assert(garnet_vt_allowed_cache_eval(&cache, 1000000ull, GARNET_VT_ALLOWED_CACHE_TTL_NS,
+                                        false, mock_allowed_eval, &actx) == true);
+    assert(atomic_load(&actx.evalCount) == 5u);
+
+    /* Concurrent multi-thread stress across TTL expiry and forceRefresh under ASan+UBSan. */
+    struct garnet_vt_allowed_cache mtCache = GARNET_VT_ALLOWED_CACHE_INIT;
+    struct mock_allowed_ctx mtCtx = { .allow = true, .evalCount = 0u, .forceRefreshCount = 0u };
+    _Atomic uint64_t mtClock = 1000000000ull;
+    pthread_t workers[4];
+    struct allowed_stress_arg args[4];
+    for (uint32_t i = 0; i < 4u; ++i) {
+        args[i] = (struct allowed_stress_arg){
+            .cache = &mtCache, .ctx = &mtCtx, .clockNs = &mtClock, .threadIdx = i,
+        };
+        assert(pthread_create(&workers[i], NULL, allowed_cache_stress_worker, &args[i]) == 0);
+    }
+    for (uint32_t i = 0; i < 4u; ++i) assert(pthread_join(workers[i], NULL) == 0);
+    /* 4000 calls spanning ~20 s + ~8 forced refreshes: far fewer than 4000 evals! */
+    assert(atomic_load(&mtCtx.evalCount) >= 8u && atomic_load(&mtCtx.evalCount) < 100u);
+    pthread_mutex_destroy(&mtCache.lock);
+    pthread_mutex_destroy(&cache.lock);
+}
+
 int main(void) {
     test_queue_locking_and_shared_device();
-    puts("PASS 1/6 Per-queue VkQueue locking, RADV bundle path, and refcounted shared device");
+    puts("PASS 1/8 Per-queue VkQueue locking, RADV bundle path, and refcounted shared device");
     test_async_3slot_ring_pipeline();
-    puts("PASS 2/6 Bounded 3-slot async decode/encode ring pipeline and clean Flush drain");
+    puts("PASS 2/8 Bounded 3-slot async decode/encode ring pipeline and clean Flush drain");
     test_fault_recovery_and_async_teardown();
-    puts("PASS 3/6 Fault recovery, MalfunctionErr mapping, DPB clear, and async wedged-session teardown");
+    puts("PASS 3/8 Fault recovery, MalfunctionErr mapping, DPB clear, and async wedged-session teardown");
     test_edge_cases_and_telemetry();
-    puts("PASS 4/6 Portrait zero-copy IOSurface, VP9 SVC >2x fail-closed, AV1 10/12-bit + grain, HEVC HDR, 1/fps telemetry");
+    puts("PASS 4/8 Portrait zero-copy IOSurface, VP9 SVC >2x fail-closed, AV1 10/12-bit + grain, HEVC HDR, 1/fps telemetry");
     test_shared_va_gva_engine();
-    puts("PASS 5/6 Shared C H.264/HEVC decode & H.264 encode engine interface with concurrent stress");
+    puts("PASS 5/8 Shared C H.264/HEVC decode & H.264 encode engine interface with concurrent stress");
     test_pr_encoder_pixel_formats_color_and_props();
-    puts("PASS 6/6 PR encoder pixel formats, Unspecified color VUI omit, and benign NLE property allowlist");
-    puts("ALL 6/6 GARNET-VT CORE HARDENING SUITES PASSED");
+    puts("PASS 6/8 PR encoder pixel formats, Unspecified color VUI omit, and benign NLE property allowlist");
+    test_decoder_lag_fixes_and_deferred_pipeline();
+    puts("PASS 7/8 Invalidated async emit, AV1/VP9 write-conflict narrowing, session pixel buffer fallback, deferred VCN0->KCQ");
+    test_async_import_eviction_and_allowed_ttl_cache();
+    puts("PASS 8/8 Async off-critical-path BO eviction drain and 2 s monotonic TTL video-allowed cache");
+    puts("ALL 8/8 GARNET-VT CORE HARDENING SUITES PASSED");
     return 0;
 }

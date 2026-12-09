@@ -76,7 +76,7 @@ static PFN_vkCmdWriteTimestamp rdna4_vk_cmd_write_timestamp(void) {
     dispatch_once(&once, ^{
         if (vkGetDeviceProcAddr)
             fn = (PFN_vkCmdWriteTimestamp)vkGetDeviceProcAddr(RDNA4R.dev, "vkCmdWriteTimestamp");
-        if (!fn && rdna4_gipa && RDNA4R.inst)
+        if (!fn && RDNA4R.coreDev.vk.get_instance_proc_addr != NULL && RDNA4R.inst)
             fn = (PFN_vkCmdWriteTimestamp)rdna4_gipa(RDNA4R.inst, "vkCmdWriteTimestamp");
     });
     return fn;

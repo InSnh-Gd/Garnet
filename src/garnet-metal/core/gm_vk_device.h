@@ -48,12 +48,20 @@ typedef struct {
     uint64_t fnv1a64;
 } gm_pipecache_hdr_t;
 
+typedef enum {
+    GM_SHARED_VRAM_AUTO                = 0,
+    GM_SHARED_VRAM_FORCE_OFF           = 1,
+    GM_SHARED_VRAM_FORCE_ON            = 2,
+    GM_SHARED_VRAM_GTT_PREFER_FALLBACK = 3,
+} gm_shared_vram_mode_t;
+
 typedef struct {
-    bool     full_bar;
-    uint64_t bar0_bytes;
-    uint64_t vram_bytes;
-    uint64_t vram_surf_cap;
-    bool     shared_vram_opt_in;
+    bool                  full_bar;
+    uint64_t              bar0_bytes;
+    uint64_t              vram_bytes;
+    uint64_t              vram_surf_cap;
+    bool                  shared_vram_opt_in;
+    gm_shared_vram_mode_t shared_vram_mode;
 } gm_bar_policy_t;
 
 typedef struct {
@@ -89,13 +97,17 @@ typedef struct {
     bool dgc_compute_ies;
     bool calibrated_timestamps;
     bool cooperative_matrix;
+    bool cooperative_matrix_maintenance1;
     bool shader_bfloat16;
+    bool shader_bfloat16_dot_product;
     bool shader_float8;
     bool garnet_swmmac;
     bool null_descriptor;
     bool extended_dynamic_state3;
     bool eds3_polygon_mode;
     bool eds3_depth_clamp_enable;
+    bool eds3_sample_locations_enable;
+    bool depth_bounds;
     bool fragment_shader_barycentric;
     bool draw_indirect_count;
     bool sampler_filter_minmax;
@@ -105,6 +117,74 @@ typedef struct {
     bool shader_object;
     bool descriptor_buffer;
     bool pipeline_binary;
+    bool shader_int16;
+    bool zero_init_workgroup_memory;
+    bool pipeline_robustness;
+    bool robust_buffer_access2;
+    bool robust_buffer_access_uab;
+    bool robust_image_access2;
+    bool atomic_int64_buffer;
+    bool atomic_int64_shared;
+    bool atomic_float;
+    bool atomic_float_buffer;
+    bool atomic_float_buffer_add;
+    bool atomic_float_shared;
+    bool atomic_float_shared_add;
+    bool atomic_float_image;
+    bool atomic_float_image_add;
+    bool atomic_float2;
+    bool atomic_float_buffer_minmax;
+    bool atomic_float_shared_minmax;
+    bool atomic_float_image_minmax;
+    bool deferred_host_ops;
+    bool pipeline_library;
+    bool accel_indirect_build;
+    bool accel_uab;
+    bool ray_tracing_position_fetch;
+    bool multi_level_ray_tracing;
+    bool task_shader;
+    bool frag_interlock;
+    bool ordered_color_access;
+    bool sample_locations;
+    bool vertex_attribute_divisor;
+    bool vertex_zero_divisor;
+    bool image_drm_format_modifier;
+    bool shader_split_barrier;
+    bool memory_budget;
+    bool maintenance5;
+    bool a8_unorm_native;
+    bool dgc;
+    bool storage_image_ext_formats;
+    bool storage_image_read_without_format;
+    bool storage_image_write_without_format;
+    bool fragment_stores_and_atomics;
+    bool vertex_stores_and_atomics;
+    bool tessellation;
+    bool dual_src_blend;
+    bool depth_clamp;
+    bool fill_mode_non_solid;
+    bool multi_draw_indirect;
+    bool indirect_first_instance;
+    bool sample_rate_shading;
+    bool shader_resource_residency;
+    bool sparse_binding;
+    bool sparse_residency_buffer;
+    bool sparse_residency_image_2d;
+    bool sparse_residency_image_3d;
+    bool sparse_residency_2_samples;
+    bool sparse_residency_4_samples;
+    bool sparse_residency_8_samples;
+    bool sparse_residency_16_samples;
+    bool sparse_residency_aliased;
+    bool gpu_argument_tables;
+    bool uniform_texel_buffers;
+    bool storage_texel_buffers;
+    bool non_uniform_sampled_images;
+    bool non_uniform_storage_images;
+    bool non_uniform_buffers;
+    bool sampler_anisotropy;
+    bool sampler_mirror_clamp;
+    bool has_atomic_int64_ext;
 } gm_vk_features_t;
 
 typedef struct {
@@ -142,9 +222,32 @@ typedef struct {
     VkPhysicalDeviceProperties        props;
     VkPhysicalDeviceMemoryProperties  mem_props;
     VkPhysicalDeviceDescriptorBufferPropertiesEXT desc_buf_props;
+    VkPhysicalDeviceMeshShaderPropertiesEXT                 mesh_props;
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR      accel_props;
+    VkPhysicalDeviceRayTracingPipelinePropertiesKHR         rt_pipeline_props;
+    VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT    dgc_props;
+    uint32_t             gfx_timestamp_valid_bits;
+    bool                 gfx_sparse_queue;
+    uint32_t             max_compute_workgroup_subgroups;
+    VkShaderStageFlags   required_subgroup_size_stages;
+    VkSubgroupFeatureFlags subgroup_supported_ops;
+    VkShaderStageFlags   coop_matrix_stages;
+    uint32_t             max_per_set_descriptors;
+    uint32_t             max_vertex_divisor;
+    VkSampleCountFlags   sample_location_counts;
     gm_vk_features_t     feats;
     gm_bar_policy_t      bar;
     gm_t1_telemetry_t    t1;
+
+    /* Additional dynamic-state procs required for full VUID-vkCmdDraw-None-086xx coverage. */
+    PFN_vkCmdSetDepthBoundsTestEnable    cmd_set_depth_bounds_test_enable;
+    PFN_vkCmdSetLineWidth                cmd_set_line_width;
+    PFN_vkCmdSetSampleLocationsEnableEXT cmd_set_sample_locations_enable;
+
+    /* Device-level BAR0 host-image-copy write generation & per-queue GPU sync completion
+     * (index 0 = graphics queue, index 1 = compute queue). */
+    _Atomic uint64_t     hic_host_write_gen;
+    _Atomic uint64_t     hic_host_synced_gen[2];
 
     /* Device-lost quarantine latch (Rank infinity: atomic only). */
     _Atomic int          submit_fault; /* VkResult stored as int */
@@ -158,6 +261,20 @@ typedef struct {
     bool                 disk_cache_enabled;
     uint32_t             cache_max_bytes;
 } gm_vk_device_t;
+
+typedef struct {
+    uint64_t rebar_bar0_bytes; /* Explicit ReBAR,BAR0,CurrentMB << 20 (0 if absent) */
+    uint64_t vram_total_bytes; /* Explicit VRAM,totalMB / VRAM,totalsize (0 if absent) */
+    uint64_t caps_visible;     /* Garnet,MemoryCaps.visible fallback (0 if absent) */
+    uint64_t caps_physical;    /* Garnet,MemoryCaps.physical fallback (0 if absent) */
+} gm_bar0_probe_sample_t;
+
+/* Resolve BAR0/VRAM sizes across service samples so explicit ReBAR,BAR0,CurrentMB always
+ * beats a reserve-adjusted Garnet,MemoryCaps.visible fallback from another service. */
+bool gm_vk_resolve_bar0_samples(const gm_bar0_probe_sample_t *samples,
+                                size_t count,
+                                uint64_t *out_bar0,
+                                uint64_t *out_vram);
 
 /* Derive Dual-BAR policy from IORegistry BAR0/VRAM discovery (fails closed to Small-BAR). */
 gm_bar_policy_t gm_vk_derive_bar_policy(uint64_t bar0_bytes,
@@ -204,6 +321,19 @@ int gm_vk_find_mem_type(const VkPhysicalDeviceMemoryProperties *mp,
                         VkMemoryPropertyFlags required,
                         VkMemoryPropertyFlags preferred,
                         VkMemoryPropertyFlags avoid);
+
+/* Host-image-copy BAR0 host-write -> GPU GL2/VMEM coherency helpers. */
+uint64_t gm_vk_note_hic_host_write(gm_vk_device_t *d);
+bool gm_vk_cmd_emit_hic_gl2_barrier(const gm_vk_device_t *d,
+                                    VkCommandBuffer cmd,
+                                    bool is_compute_queue);
+bool gm_vk_cmd_sync_hic_host_writes(gm_vk_device_t *d,
+                                    VkCommandBuffer cmd,
+                                    bool is_compute_queue,
+                                    uint64_t *out_synced_gen);
+void gm_vk_complete_hic_host_sync(gm_vk_device_t *d,
+                                  bool is_compute_queue,
+                                  uint64_t synced_gen);
 
 #ifdef __cplusplus
 }

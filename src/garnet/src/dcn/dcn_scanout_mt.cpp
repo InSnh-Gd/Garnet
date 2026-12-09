@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 
+#include "dcn_scanout_mt.h"
 #include "dcn_internal.hpp"
+#include "dcn_vrr_pure.h"
 #include "dcn41_fams2_pure.h"
 #include "dcn41_regs.h"
+#include "dcn_secondary_plane.h"
 #include "GarnetPrimaryFramebuffer.hpp"
 
 namespace rdna4dcn {
@@ -64,6 +67,45 @@ bool scan_fams2_passthrough_flip(uint32_t activeOtg, uint64_t targetMc) {
 		return false;
 	}
 	return true;
+}
+
+void scan_write_vrr_vtotal_locked(uint32_t otg, uint32_t prevReg, uint32_t targetReg) {
+	if (!gDcn.armed || otg >= rdna4vrr::kMaxOtgInstances || targetReg == 0u) return;
+	rdna4modeset::Hw hw {};
+	hw.cookie = &gDcn;
+	hw.rdSeg = [](void *c, uint32_t segIdx, uint32_t off) -> uint32_t {
+		auto *d = static_cast<DcnState *>(c);
+		if (!d || segIdx >= DCN41_NUM_SEGS) return 0xFFFFFFFFu;
+		return dcn_rreg(d, d->seg[segIdx] + off);
+	};
+	hw.wrSeg = [](void *c, uint32_t segIdx, uint32_t off, uint32_t val) -> bool {
+		auto *d = static_cast<DcnState *>(c);
+		if (!d || segIdx >= DCN41_NUM_SEGS) return false;
+		dcn_wreg(d, d->seg[segIdx] + off, val);
+		return true;
+	};
+	hw.delayUs = &dcn_udelay;
+	(void)rdna4vrr::updateVrrFixedTargetVTotal(hw, otg, prevReg, targetReg);
+}
+
+void scan_restore_vrr_nominal_locked() {
+	if (!gScan.vrrPacer.configured || !gScan.vrrPacerRegDirty || !gDcn.armed ||
+	    !rdna4displaytxn::held()) {
+		return;
+	}
+	const uint32_t nomLines = gScan.vrrPacer.cfg.nominalVTotal
+	                              ? gScan.vrrPacer.cfg.nominalVTotal
+	                              : gScan.vrrPacer.cfg.vTotalMin;
+	const uint32_t nomReg = (nomLines >= 2u)
+	                            ? ((nomLines - 1u) & rdna4vrr::kOtgVTotalRegMask)
+	                            : 0u;
+	if (nomReg != 0u) {
+		const uint32_t prevReg = gScan.vrrPacerAppliedReg ? gScan.vrrPacerAppliedReg : nomReg;
+		gDcn.tag = "vrrrest";
+		scan_write_vrr_vtotal_locked(gScan.vrrPacer.cfg.otg, prevReg, nomReg);
+		gScan.vrrPacerAppliedReg = nomReg;
+	}
+	gScan.vrrPacerRegDirty = false;
 }
 
 } // namespace
@@ -180,7 +222,7 @@ bool scanIrq(const struct dcn41_irq &irq, uint64_t nowNs, int *ar) {
 }
 
 static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, uint64_t *out,
-                             uint32_t expectOwnerSessionId = 0u) {
+                             uint32_t expectOwnerSessionId = 0u, bool modeChange = false) {
 	using namespace rdna4scan;
 	IOLock *mtx = gScan.lock;
 	if (mtx == nullptr) {
@@ -220,6 +262,10 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 		                (dcn41_hubp_require_linear(&gDcn.d, hubpIdx) == DCN41_OK) &&
 		                (dcn41_hubp_read_primary_addr(&gDcn.d, hubpIdx, &curMc) == DCN41_OK) &&
 		                (curMc == gScan.consoleMc);
+		if (modeChange && ok && !gScan.acquired && !gScan.restoreFailed &&
+		    !gScan.storm.tripped && !gScan.wantRestore && gScan.wdRestores == 0ULL) {
+			gScan.modeChangeRelease = true;
+		}
 		IOLockUnlock(mtx);
 		if (out) {
 			out[0] = ok ? 1ULL : 0ULL;
@@ -232,11 +278,16 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 	const bool primaryReadable = gDcn.armed && (dcn41_hubp_read_primary_addr(&gDcn.d, hubpIdx, &livePrimary) == DCN41_OK);
 	const bool mustRestore = gScan.acquired || (force && gScan.haveConsole && primaryReadable && livePrimary != gScan.consoleMc);
 	if (!mustRestore) {
+		scan_restore_vrr_nominal_locked();
 		const bool alreadyClean = !gScan.haveConsole ||
 		                          (primaryReadable && livePrimary == gScan.consoleMc &&
 		                           dcn41_hubp_require_linear(&gDcn.d, hubpIdx) == DCN41_OK);
 		if (gScan.haveConsole && primaryReadable) {
 			gScan.restoreFailed = !alreadyClean;
+		}
+		if (modeChange && !gScan.acquired && !gScan.restoreFailed &&
+		    !gScan.storm.tripped && !gScan.wantRestore && gScan.wdRestores == 0ULL) {
+			gScan.modeChangeRelease = true;
 		}
 		IOLockUnlock(mtx);
 		if (out) {
@@ -247,7 +298,18 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 	}
 
 	gScan.restoring = true;
+	gScan.modeChangeRestoring = modeChange && (gScan.wdRestores == 0ULL);
 	const uint64_t savedConsoleMc = gScan.consoleMc;
+	// Clear frozen boot-console VRAM offscreen BEFORE flipping HUBP0 back to savedConsoleMc
+	// so modeset / idle / release restores never flash a stale historical progress bar frame.
+	if (gScan.haveConsole && gScan.consoleBytes != 0ULL && gDcn.dev != nullptr &&
+	    gDcn.dev->bar0 != nullptr && savedConsoleMc >= gDcn.dev->vramMcBase) {
+		const uint64_t off = savedConsoleMc - gDcn.dev->vramMcBase;
+		if (off < gDcn.dev->bar0Size && gScan.consoleBytes <= gDcn.dev->bar0Size - off) {
+			amdgpu::bar0_memset_vram(*gDcn.dev, off, 0u, static_cast<size_t>(gScan.consoleBytes));
+			amdgpu::amdgpu_hdp_flush(*gDcn.dev);
+		}
+	}
 	const uint64_t startNs = now_ns();
 	const uint64_t sessPresents = gScan.tbl.presents;
 	const uint64_t sessLatched = gScan.tbl.latched;
@@ -316,10 +378,14 @@ static uint32_t scan_restore(const char *why, bool force, uint32_t expectGen, ui
 		gDcn.srcEnabled = false;
 	}
 
+	scan_restore_vrr_nominal_locked();
 	table_init(gScan.tbl, savedConsoleMc, gScan.consoleBytes);
+	const bool priorWantRestore = gScan.wantRestore;
 	gScan.acquired = false;
 	gScan.ownerSessionId = 0u;
-	gScan.modeChangeRelease = false;
+	gScan.modeChangeRelease = modeChange && verified && !gScan.storm.tripped &&
+	                          !priorWantRestore && (gScan.wdRestores == 0ULL);
+	gScan.modeChangeRestoring = false;
 	gScan.wantRestore = false;
 	gScan.wantWhy = nullptr;
 	gScan.restores += 1ULL;
@@ -437,6 +503,47 @@ bool scanActive() {
 	return __atomic_load_n(&gScan.active, __ATOMIC_SEQ_CST) != 0u;
 }
 
+static volatile uint32_t gDisplayTransitionCount = 0u;
+
+void displayTransitionBegin() {
+	__atomic_fetch_add(&gDisplayTransitionCount, 1u, __ATOMIC_SEQ_CST);
+}
+
+void displayTransitionEnd() {
+	__atomic_fetch_sub(&gDisplayTransitionCount, 1u, __ATOMIC_SEQ_CST);
+}
+
+bool displayTransitionBusy() {
+	return __atomic_load_n(&gDisplayTransitionCount, __ATOMIC_SEQ_CST) != 0u;
+}
+
+uint32_t planeFormatForOtg(uint32_t otg) {
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || otg >= DCN41_NUM_PIPES) {
+		return 0u;
+	}
+	const uint32_t hubp = resolve_hubp_for_otg(otg);
+	if (hubp >= DCN41_NUM_PIPES) {
+		return 0u;
+	}
+	const uint32_t surfCfg = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig, hubp));
+	return (surfCfg == UINT32_MAX) ? 0u : (surfCfg & 0x7Fu);
+}
+
+uint32_t primaryPlaneFormat() {
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) {
+		return 0u;
+	}
+	uint32_t otg = garnet_primary_fb_active_otg();
+	if (otg >= DCN41_NUM_PIPES) {
+		const int lit = lit_otg();
+		if (lit < 0 || lit >= static_cast<int>(DCN41_NUM_PIPES)) {
+			return 0u;
+		}
+		otg = static_cast<uint32_t>(lit);
+	}
+	return planeFormatForOtg(otg);
+}
+
 namespace {
 struct VblCache {
 	uint64_t atNs;
@@ -447,33 +554,28 @@ struct VblCache {
 	uint32_t valid;
 };
 
-VblCache gVbl {};
+struct VblCacheTable {
+	VblCache pipes[DCN41_NUM_PIPES];
+	uint32_t primaryOtg;
+	uint32_t primaryValid;
+};
+
+VblCacheTable gVbl {};
 constexpr uint64_t kVblCacheNs = 250ULL * 1000000ULL;
 
-bool vbl_refresh(uint64_t nowNs) {
-	gVbl.valid = 0u;
-	struct dcn41_dev *hw = &gLr.d;
-	int activePipe = -1;
-	uint32_t actW = 0u;
-	uint32_t actH = 0u;
-	for (uint32_t idx = 0u; idx < DCN41_NUM_PIPES; ++idx) {
-		bool enabled = false;
-		uint32_t w = 0u;
-		uint32_t h = 0u;
-		if (dcn41_otg_get_active_size(hw, idx, &enabled, &w, &h) != DCN41_OK) {
-			return false;
-		}
-		if (enabled) {
-			activePipe = static_cast<int>(idx);
-			actW = w;
-			actH = h;
-			break;
-		}
-	}
-	if (activePipe < 0) {
+bool vbl_refresh_otg(uint32_t pipeIdx, uint64_t nowNs, uint64_t fallbackPixClkHz) {
+	if (pipeIdx >= DCN41_NUM_PIPES) {
 		return false;
 	}
-	const uint32_t pipeIdx = static_cast<uint32_t>(activePipe);
+	VblCache &slot = gVbl.pipes[pipeIdx];
+	slot.valid = 0u;
+	struct dcn41_dev *hw = &gLr.d;
+	bool enabled = false;
+	uint32_t actW = 0u;
+	uint32_t actH = 0u;
+	if (dcn41_otg_get_active_size(hw, pipeIdx, &enabled, &actW, &actH) != DCN41_OK || !enabled) {
+		return false;
+	}
 	uint32_t hTotM1 = 0u;
 	uint32_t vTotM1 = 0u;
 	if (dcn41_otg_get_totals(hw, pipeIdx, &hTotM1, &vTotM1) != DCN41_OK) {
@@ -484,11 +586,15 @@ bool vbl_refresh(uint64_t nowNs) {
 
 	uint64_t pixClkHz = 0ULL;
 	if (!rdna4lr_dp_clock(&gLr, pipeIdx, &pixClkHz)) {
-		uint32_t ha = 0u, va = 0u, ht = 0u, vt = 0u, hf = 0u, hs = 0u, vf = 0u, vs = 0u;
-		uint64_t liveClk = 0ULL;
-		if (rdna4lr_live(&gLr, &ha, &va, &ht, &vt, &hf, &hs, &vf, &vs, &liveClk) != 0u &&
-		    ht == hTotal && vt == vTotal) {
-			pixClkHz = liveClk;
+		if (fallbackPixClkHz != 0ULL) {
+			pixClkHz = fallbackPixClkHz;
+		} else {
+			uint32_t ha = 0u, va = 0u, ht = 0u, vt = 0u, hf = 0u, hs = 0u, vf = 0u, vs = 0u;
+			uint64_t liveClk = 0ULL;
+			if (rdna4lr_live(&gLr, &ha, &va, &ht, &vt, &hf, &hs, &vf, &vs, &liveClk) != 0u &&
+			    ht == hTotal && vt == vTotal) {
+				pixClkHz = liveClk;
+			}
 		}
 	}
 	if (!rdna4lr_raster_matches(&gLr, pipeIdx, actW, actH, hTotal, vTotal)) {
@@ -498,12 +604,68 @@ bool vbl_refresh(uint64_t nowNs) {
 	if (period == 0ULL) {
 		return false;
 	}
-	gVbl.otg = pipeIdx;
-	gVbl.hTot = hTotal;
-	gVbl.vTot = vTotal;
-	gVbl.periodNs = period;
-	gVbl.atNs = nowNs;
-	gVbl.valid = 1u;
+	slot.otg = pipeIdx;
+	slot.hTot = hTotal;
+	slot.vTot = vTotal;
+	slot.periodNs = period;
+	slot.atNs = nowNs;
+	slot.valid = 1u;
+	return true;
+}
+
+bool vbl_refresh(uint64_t nowNs) {
+	gVbl.primaryValid = 0u;
+	struct dcn41_dev *hw = &gLr.d;
+	for (uint32_t idx = 0u; idx < DCN41_NUM_PIPES; ++idx) {
+		bool enabled = false;
+		uint32_t w = 0u;
+		uint32_t h = 0u;
+		if (dcn41_otg_get_active_size(hw, idx, &enabled, &w, &h) != DCN41_OK) {
+			return false;
+		}
+		if (enabled) {
+			if (!vbl_refresh_otg(idx, nowNs, 0ULL)) {
+				return false;
+			}
+			gVbl.primaryOtg = idx;
+			gVbl.primaryValid = 1u;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool vbl_sample_otg_internal(uint32_t pipeIdx,
+                             uint64_t fallbackPixClkHz,
+                             uint64_t *periodNs,
+                             uint64_t *delayNs,
+                             uint64_t *nowAbs) {
+	if (pipeIdx >= DCN41_NUM_PIPES || !periodNs || !delayNs || !nowAbs || gLr.state != RDNA4LR_READY) {
+		return false;
+	}
+	VblCache &slot = gVbl.pipes[pipeIdx];
+	const uint64_t curNs = now_ns();
+	const bool stale = !slot.valid || (curNs < slot.atNs) || ((curNs - slot.atNs) > kVblCacheNs);
+	if (stale && !vbl_refresh_otg(pipeIdx, curNs, fallbackPixClkHz)) {
+		return false;
+	}
+
+	uint32_t vbs = 0u;
+	uint32_t vbe = 0u;
+	uint32_t hPos = 0u;
+	uint32_t vPos = 0u;
+	const uint64_t sampleAbs = mach_absolute_time();
+	if (dcn41_otg_get_scanoutpos(&gLr.d, slot.otg, &vbs, &vbe, &hPos, &vPos) != DCN41_OK) {
+		return false;
+	}
+	uint64_t computedDelay = 0ULL;
+	if (!rdna4disp::vbl_delay_ns(vPos, hPos, vbs, slot.hTot, slot.vTot, slot.periodNs, &computedDelay)) {
+		slot.valid = 0u;
+		return false;
+	}
+	*periodNs = slot.periodNs;
+	*delayNs = computedDelay;
+	*nowAbs = sampleAbs;
 	return true;
 }
 }  // namespace
@@ -513,28 +675,31 @@ bool vblSample(uint64_t *periodNs, uint64_t *delayNs, uint64_t *nowAbs) {
 		return false;
 	}
 	const uint64_t curNs = now_ns();
-	const bool stale = !gVbl.valid || (curNs < gVbl.atNs) || ((curNs - gVbl.atNs) > kVblCacheNs);
-	if (stale && !vbl_refresh(curNs)) {
+	const bool priStale = !gVbl.primaryValid || gVbl.primaryOtg >= DCN41_NUM_PIPES ||
+	                      !gVbl.pipes[gVbl.primaryOtg].valid ||
+	                      (curNs < gVbl.pipes[gVbl.primaryOtg].atNs) ||
+	                      ((curNs - gVbl.pipes[gVbl.primaryOtg].atNs) > kVblCacheNs);
+	if (priStale && !vbl_refresh(curNs)) {
 		return false;
 	}
+	return vbl_sample_otg_internal(gVbl.primaryOtg, 0ULL, periodNs, delayNs, nowAbs);
+}
 
-	uint32_t vbs = 0u;
-	uint32_t vbe = 0u;
-	uint32_t hPos = 0u;
-	uint32_t vPos = 0u;
-	const uint64_t sampleAbs = mach_absolute_time();
-	if (dcn41_otg_get_scanoutpos(&gLr.d, gVbl.otg, &vbs, &vbe, &hPos, &vPos) != DCN41_OK) {
-		return false;
+bool vblSampleForOtg(uint32_t otg,
+                     uint64_t fallbackPixClkHz,
+                     uint64_t *periodNs,
+                     uint64_t *delayNs,
+                     uint64_t *nowAbs) {
+	return vbl_sample_otg_internal(otg, fallbackPixClkHz, periodNs, delayNs, nowAbs);
+}
+
+void vblInvalidateOtg(uint32_t otg) {
+	if (otg < DCN41_NUM_PIPES) {
+		gVbl.pipes[otg].valid = 0u;
+		if (gVbl.primaryValid && gVbl.primaryOtg == otg) {
+			gVbl.primaryValid = 0u;
+		}
 	}
-	uint64_t computedDelay = 0ULL;
-	if (!rdna4disp::vbl_delay_ns(vPos, hPos, vbs, gVbl.hTot, gVbl.vTot, gVbl.periodNs, &computedDelay)) {
-		gVbl.valid = 0u;
-		return false;
-	}
-	*periodNs = gVbl.periodNs;
-	*delayNs = computedDelay;
-	*nowAbs = sampleAbs;
-	return true;
 }
 
 void scanEscape(const char *reason) {
@@ -560,17 +725,11 @@ void scanEscapeModeChange(const char *reason) {
 		RDNA4LOG("rdna4scan: mode-change escape (%s) refused: display lease busy", reason ? reason : "?");
 		return;
 	}
-	(void)scan_restore(reason, true, 0u, nullptr);
-	IOLock *mtx = gScan.lock;
-	if (mtx != nullptr) {
-		IOLockLock(mtx);
-		if (!gScan.acquired && !gScan.restoreFailed && !gScan.storm.tripped) {
-			gScan.modeChangeRelease = true;
-		}
-		IOLockUnlock(mtx);
-	}
+	(void)scan_restore(reason, true, 0u, nullptr, 0u, /*modeChange=*/true);
 	txn.release();
-	clear_pending_fams2_fault();
+	if (!rdna4displaytxn::held()) {
+		clear_pending_fams2_fault();
+	}
 }
 
 void scanLogState() {
@@ -702,12 +861,33 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 	o->plane_h = geom.h;
 
 	IOLockUnlock(mtx);
+
+	// Check secondary displays outside gScan.lock (querySecondaryPlane takes gSecPlaneLock).
+	const uint32_t priW = geom.w ? geom.w : o->h_active;
+	const uint32_t priH = geom.h ? geom.h : o->v_active;
+	for (uint32_t idx = 1u; idx <= GARNET_DISP_INDEX_MAX; ++idx) {
+		SecondaryPlaneInfo sec {};
+		if (!querySecondaryPlane(idx, &sec) || !sec.active) continue;
+		o->flags |= RDNA4N_SCANQ_DUAL_ACTIVE;
+		if (dual_same_geom(priW, priH, sec.active, sec.width, sec.height)) {
+			o->flags |= RDNA4N_SCANQ_DUAL_SAME_GEOM;
+		}
+	}
 	return kOk;
 }
 
 uint32_t scanAcquire(uint64_t replyOut[2], uint32_t sessionId) {
 	using namespace rdna4scan;
 	rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
+	for (uint32_t attempt = 1u; !txn.ok && attempt < 10u; ++attempt) {
+		IODelay(200);
+		if (rdna4displaytxn::covers(rdna4peer::kLeaseLocalDisplay, 0u)) {
+			txn.ok = true;
+			txn.token = 0u;
+		} else {
+			txn.ok = rdna4displaytxn::begin(rdna4peer::kLeaseLocalDisplay, 0u, &txn.token);
+		}
+	}
 	if (!txn.ok) {
 		return kBusy;
 	}
@@ -728,8 +908,8 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t sessionId) {
 			rc = kBusy;
 			break;
 		}
-		if (gDcn.flipHeld || gDcn.srcEnabled) {
-			RDNA4LOG("rdna4scan: acquire refused: diagnostic flip or DCN IRQ already active");
+		if (gDcn.srcEnabled) {
+			RDNA4LOG("rdna4scan: acquire refused: DCN IRQ already active");
 			rc = kBusy;
 			break;
 		}
@@ -859,6 +1039,7 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t sessionId) {
 		gScan.acquires += 1ULL;
 		gScan.acquired = true;
 		gScan.modeChangeRelease = false;
+		gScan.modeChangeRestoring = false;
 		__atomic_store_n(&gScan.active, 1u, __ATOMIC_SEQ_CST);
 
 		thread_t wdThread = nullptr;
@@ -988,6 +1169,10 @@ void vrrPacingConfigure(uint32_t otg,
 	IOLockLock(mtx);
 	(void)rdna4vrrpace::init(gScan.vrrPacer, cfg);
 	gScan.lastVrrPlan = rdna4vrrpace::PresentPlan{};
+	gScan.vrrPacerRegDirty = false;
+	gScan.vrrPacerAppliedReg = (vTotalMin >= 2u)
+	                               ? ((vTotalMin - 1u) & rdna4vrr::kOtgVTotalRegMask)
+	                               : 0u;
 	IOLockUnlock(mtx);
 }
 
@@ -995,8 +1180,11 @@ void vrrPacingDisable() {
 	IOLock *mtx = gScan.lock;
 	if (mtx == nullptr) return;
 	IOLockLock(mtx);
+	scan_restore_vrr_nominal_locked();
 	rdna4vrrpace::reset(gScan.vrrPacer);
 	gScan.lastVrrPlan = rdna4vrrpace::PresentPlan{};
+	gScan.vrrPacerRegDirty = false;
+	gScan.vrrPacerAppliedReg = 0u;
 	IOLockUnlock(mtx);
 }
 
@@ -1110,13 +1298,30 @@ uint32_t scanPresentAt(uint64_t slotIn, uint64_t flags, uint64_t targetPresentNs
 			break;
 		}
 		if (gScan.vrrPacer.configured && gScan.otg == gScan.vrrPacer.cfg.otg && gDcn.armed) {
-			const rdna4vrrpace::PresentPlan plan =
-			    rdna4vrrpace::schedule_present(gScan.vrrPacer, presentNowNs, targetPresentNs);
-			gScan.lastVrrPlan = plan;
-			if (plan.valid && !plan.hysteresisHeld) {
-				constexpr uint32_t kSeg2Otg0VTotalMin = 0x1b30u;
-				gDcn.tag = "vrrpace";
-				dcn_wreg(&gDcn, otg_reg(kSeg2Otg0VTotalMin, gScan.otg), plan.targetVTotalReg & 0x7FFFu);
+			if (rdna4vrrpace::should_drive_vrr_for_present(targetPresentNs)) {
+				const rdna4vrrpace::PresentPlan plan =
+				    rdna4vrrpace::schedule_present(gScan.vrrPacer, presentNowNs, targetPresentNs);
+				gScan.lastVrrPlan = plan;
+				if (plan.valid && !plan.hysteresisHeld) {
+					const uint32_t nomLines = gScan.vrrPacer.cfg.nominalVTotal
+					                              ? gScan.vrrPacer.cfg.nominalVTotal
+					                              : gScan.vrrPacer.cfg.vTotalMin;
+					const uint32_t nomReg = (nomLines >= 2u)
+					                            ? ((nomLines - 1u) & rdna4vrr::kOtgVTotalRegMask)
+					                            : 0u;
+					const uint32_t tgtReg = plan.targetVTotalReg & rdna4vrr::kOtgVTotalRegMask;
+					const uint32_t prevReg = gScan.vrrPacerAppliedReg ? gScan.vrrPacerAppliedReg : nomReg;
+					if (tgtReg != 0u && tgtReg != prevReg) {
+						gDcn.tag = "vrrpace";
+						scan_write_vrr_vtotal_locked(gScan.otg, prevReg, tgtReg);
+						gScan.vrrPacerAppliedReg = tgtReg;
+						gScan.vrrPacerRegDirty = (tgtReg != nomReg);
+					}
+				}
+			} else {
+				scan_restore_vrr_nominal_locked();
+				rdna4vrrpace::reset_to_nominal(gScan.vrrPacer);
+				gScan.lastVrrPlan = {};
 			}
 		}
 		gDcn.tag = "scanflip";
@@ -1178,13 +1383,19 @@ uint32_t scanStatus(struct rdna4n_scan_status *o) {
 
 	auto &rep = *o;
 	const auto &tbl = gScan.tbl;
-	rep.acquired = gScan.acquired ? 1u : 0u;
-	uint32_t stFlags = 0u;
-	if (gScan.restoring) stFlags |= RDNA4N_SCANST_RESTORING;
-	if (gScan.storm.tripped) stFlags |= RDNA4N_SCANST_STORM;
-	if (gScan.wantRestore) stFlags |= RDNA4N_SCANST_WANT_RESTORE;
-	if (!gScan.acquired && gScan.modeChangeRelease) stFlags |= RDNA4N_SCANST_MODE_CHANGE;
-	rep.flags = stFlags;
+	const StatusReport stRep = status_report_state(
+		gScan.acquired,
+		gScan.restoring,
+		gScan.modeChangeRestoring,
+		gScan.modeChangeRelease,
+		gScan.storm.tripped,
+		gScan.wantRestore,
+		RDNA4N_SCANST_RESTORING,
+		RDNA4N_SCANST_STORM,
+		RDNA4N_SCANST_WANT_RESTORE,
+		RDNA4N_SCANST_MODE_CHANGE);
+	rep.acquired = stRep.acquired;
+	rep.flags = stRep.flags;
 
 	rep.front_slot = tbl.front;
 	rep.pending_slot = tbl.pendActive ? tbl.pendSlot : kNoSlot;

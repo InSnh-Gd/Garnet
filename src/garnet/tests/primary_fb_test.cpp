@@ -4,6 +4,7 @@
 #include <cstdio>
 
 #include "amd/rebar_pure.h"
+#include "dcn/dcn_audio_pure.h"
 #include "dcn/primary_fb_pure.h"
 
 namespace {
@@ -84,6 +85,19 @@ void make_sample_edid(uint8_t edid[256]) {
 
 int main() {
 	using namespace rdna4fbprimary;
+
+	// IOFramebuffer/CoreDisplay gamma capability published before start().
+	const GammaPublication gamma = gammaPublication();
+	expect_u("IOFramebuffer gamma sample width", gamma.dataWidthBits, 16u);
+	expect_u("IOFramebuffer gamma entry count", gamma.entryCount, 256u);
+	expect(gamma.entryCount > 0u && gamma.entryCount <= 1024u,
+	       "gamma entry count is accepted by IOFramebuffer::extSetGammaTable");
+	expect_u("IOFramebuffer gamma header bytes", gamma.headerBytes, 0u);
+	expect_u("default per-channel gamma scale is 1.0 in 16.16", gamma.scaleOneQ16, 0x10000u);
+	expect_u("raw 3x256x16-bit gamma payload bytes",
+	         static_cast<uint64_t>(gamma.dataWidthBits / 8u) * gamma.entryCount * 3u, 1536u);
+	expect(((0xffffu * static_cast<uint64_t>(gamma.scaleOneQ16)) >> 16) == 0xffffu,
+	       "1.0 gamma scale preserves full-scale 16-bit samples");
 
 	expect_u("physical console flag is excluded from scanout address",
 	         consolePhysicalAddress(0xa0000001ull), 0xa0000000ull);
@@ -249,9 +263,9 @@ int main() {
 		expect_u("garnet-linkbpc=12 opts into 12", link_bpc_cap(true, 12u), 12u);
 		expect_u("garnet-linkbpc=16 clamps to 12", link_bpc_cap(true, 16u), 12u);
 
-		expect(!fb30_enabled(false, 1u), "garnet-fb30 absent defaults OFF");
-		expect(!fb30_enabled(true, 0u), "garnet-fb30=0 stays OFF");
-		expect(fb30_enabled(true, 1u), "garnet-fb30=1 turns ON");
+		expect(fb30_enabled(false, 0u), "garnet-fb30 absent defaults ON");
+		expect(!fb30_enabled(true, 0u), "garnet-fb30=0 opts OUT");
+		expect(fb30_enabled(true, 1u), "garnet-fb30=1 stays ON");
 
 		expect(!fb30_allowed(false, 10u, 10u), "fb30_allowed false when gate off");
 		expect(!fb30_allowed(true, 8u, 10u), "fb30_allowed false when sink is 8 bpc");
@@ -312,55 +326,558 @@ int main() {
 		       ciHdr.colorimetry == 0x0100u && ciHdr.dynamicRange == 0x0002u,
 		       "timingColorInfoForBpc(10, hdrActive=true) -> RGB444 10bpc BT2020 HDR10");
 
-		// HDR opt-in boot-arg gates default OFF.
-		expect(!hdradv_enabled(false, 1u) && !hdradv_enabled(true, 0u) && hdradv_enabled(true, 1u),
-		       "garnet-hdradv defaults OFF and enables only when explicitly non-zero");
-		expect(!hdr10_enabled(false, 1u) && !hdr10_enabled(true, 0u) && hdr10_enabled(true, 1u),
-		       "garnet-hdr10 defaults OFF and enables only when explicitly non-zero");
+		// HDR opt-out boot-arg gates default ON (explicit =0 opts OUT).
+		expect(hdradv_enabled(false, 0u) && !hdradv_enabled(true, 0u) && hdradv_enabled(true, 1u),
+		       "garnet-hdradv defaults ON, opts OUT on =0, stays ON on non-zero");
+		expect(hdr10_enabled(false, 0u) && !hdr10_enabled(true, 0u) && hdr10_enabled(true, 1u),
+		       "garnet-hdr10 defaults ON, opts OUT on =0, stays ON on non-zero");
 
-		// IOFBTimingRange capability builder honors EDID bpc, link cap, CTA 0x05, CTA 0x06 bit 2.
+		// Connection color attributes ('cyuv', 'colr', ' bpc', '\0grd', '\0dpd'):
+		// 'cyuv' must always report kIODisplayColorModeRGB (0x1), never Reserved (0x0).
+		expect_u("connectionColorMode always returns RGB (0x1)", connectionColorMode(), kColorModeRGB);
+		expect_u("connectionColorModesSupported returns RGB (0x1)", connectionColorModesSupported(), kColorModeRGB);
+		expect_u("connectionColorDepthsSupported(8,10) -> 8bpc only", connectionColorDepthsSupported(8u, 10u), kRgbBpcBits8);
+		expect_u("connectionColorDepthsSupported(10,10) -> 8|10bpc", connectionColorDepthsSupported(10u, 10u),
+		         kRgbBpcBits8 | kRgbBpcBits10);
+		expect_u("connectionColorDepthsSupported(12,10) -> 8|10bpc", connectionColorDepthsSupported(12u, 10u),
+		         kRgbBpcBits8 | kRgbBpcBits10);
+		expect_u("connectionColorDepthsSupported(12,12) -> 8|10|12bpc", connectionColorDepthsSupported(12u, 12u),
+		         kRgbBpcBits8 | kRgbBpcBits10 | kRgbBpcBits12);
+		expect_u("connectionColorDepthsSupported(10,8) -> 8bpc only", connectionColorDepthsSupported(10u, 8u), kRgbBpcBits8);
+		expect_u("gatedColorLinkBpcCap(false, 10) caps at 8 bpc for garnet-fb30=0",
+		         gatedColorLinkBpcCap(false, 10u), 8u);
+		expect_u("gatedColorLinkBpcCap(false, 12) caps at 8 bpc for garnet-fb30=0",
+		         gatedColorLinkBpcCap(false, 12u), 8u);
+		expect_u("gatedColorLinkBpcCap(true, 10) preserves 10 bpc",
+		         gatedColorLinkBpcCap(true, 10u), 10u);
+		expect_u("garnet-fb30=0 caps ' bpc' at 8bpc on 10bpc DP monitor",
+		         connectionColorDepthsSupported(10u, effective30BitLinkBpc(true, 8u, gatedColorLinkBpcCap(false, 10u))),
+		         kRgbBpcBits8);
+		expect_u("controllerDepthsSupported(8) -> 8bpc", controllerDepthsSupported(8u), kRgbBpcBits8);
+		expect_u("controllerDepthsSupported(10) -> 8|10bpc", controllerDepthsSupported(10u),
+		         kRgbBpcBits8 | kRgbBpcBits10);
+		expect_u("controllerDepthsSupported(12) -> 8|10|12bpc", controllerDepthsSupported(12u),
+		         kRgbBpcBits8 | kRgbBpcBits10 | kRgbBpcBits12);
+		expect_u("controllerColorDepth(8) -> 8bpc bit", controllerColorDepth(8u), kRgbBpcBits8);
+		expect_u("controllerColorDepth(10) -> 10bpc bit", controllerColorDepth(10u), kRgbBpcBits10);
+		expect_u("controllerColorDepth(12) -> 12bpc bit", controllerColorDepth(12u), kRgbBpcBits12);
+		expect(connectionColorModeRequestAllowed(kColorModeRGB) &&
+		       connectionColorModeRequestAllowed(kColorModeAuto) &&
+		       !connectionColorModeRequestAllowed(kColorModeReserved) &&
+		       !connectionColorModeRequestAllowed(0x00000010u) &&
+		       !connectionColorModeRequestAllowed(0x00000100u),
+		       "setAttributeForConnection('cyuv') accepts RGB/Auto and rejects Reserved/YCbCr");
+		expect(connectionColorDepthRequestAllowed(kRgbBpcBits8, kRgbBpcBits8 | kRgbBpcBits10) &&
+		       connectionColorDepthRequestAllowed(kRgbBpcBits10, kRgbBpcBits8 | kRgbBpcBits10) &&
+		       !connectionColorDepthRequestAllowed(0u, kRgbBpcBits8 | kRgbBpcBits10) &&
+		       !connectionColorDepthRequestAllowed(kRgbBpcBits12, kRgbBpcBits8 | kRgbBpcBits10),
+		       "setAttributeForConnection(' bpc'/'\\0dpd') accepts supported bits and rejects unsupported");
+
+		// IOFBTimingRange capability builder honors EDID bpc, link cap, CTA 0x05 BT.2020, CTA 0x06 PQ + SMD Type 1.
 		rdna4edidmodes::CtaColorCaps ctaNone {};
 		const TimingRangeCaps trSdr = buildTimingRangeCaps(8u, 10u, ctaNone, 600000000ULL, 17280000000ULL);
 		expect(trSdr.supportedPixelEncoding == 0x0001u &&
 		       trSdr.supportedBitsPerColorComponent == 0x0002u &&
-		       trSdr.supportedColorimetryModes == 0x0002u &&
+		       trSdr.supportedColorimetryModes == kRangeColorimetrySdrBase &&
 		       trSdr.supportedDynamicRangeModes == 0x0001u,
-		       "8 bpc SDR sink TimingRange exposes RGB444 / 8bpc / sRGB / SDR only");
+		       "8 bpc SDR sink TimingRange exposes RGB444 / 8bpc / NativeRGB|sRGB|BT709 / SDR only");
 
 		rdna4edidmodes::CtaColorCaps ctaHdr { true, 0x05u, 0x01u, 0x60u, 0x60u, 0x04u };
-		const TimingRangeCaps trHdr10 = buildTimingRangeCaps(12u, 10u, ctaHdr, 1600000000ULL, 25920000000ULL);
+		const TimingRangeCaps trHdr8bpcSink = buildTimingRangeCaps(8u, 10u, ctaHdr, 600000000ULL, 17280000000ULL);
+		expect(trHdr8bpcSink.supportedDynamicRangeModes == 0x0001u,
+		       "8 bpc sink never advertises HDR10 even if CTA block lists PQ");
+		rdna4edidmodes::CtaColorCaps ctaNoSmd { true, 0x05u, 0x00u, 0x60u, 0x60u, 0x04u };
+		expect(buildTimingRangeCaps(10u, 10u, ctaNoSmd, 600000000ULL, 17280000000ULL).supportedDynamicRangeModes == 0x0001u,
+		       "missing CTA-861 SMD Type 1 keeps TimingRange SDR-only");
+		rdna4edidmodes::CtaColorCaps ctaNoBt2020 { false, 0x05u, 0x01u, 0x60u, 0x60u, 0x04u };
+		expect(buildTimingRangeCaps(10u, 10u, ctaNoBt2020, 600000000ULL, 17280000000ULL).supportedDynamicRangeModes == 0x0001u,
+		       "missing CTA-861 BT.2020 RGB keeps TimingRange SDR-only");
+		expect(buildTimingRangeCaps(10u, 10u, ctaHdr, 600000000ULL, 17280000000ULL, /*allowHdr10=*/false)
+		           .supportedDynamicRangeModes == 0x0001u,
+		       "allowHdr10=false escape hatch keeps TimingRange SDR-only");
+
+		const TimingRangeCaps trHdr10 = buildTimingRangeCaps(12u, 10u, ctaHdr, 2720000000ULL, 25920000000ULL);
 		expect(trHdr10.supportedPixelEncoding == 0x0001u &&
 		       trHdr10.supportedBitsPerColorComponent == (0x0002u | 0x0004u) &&
-		       trHdr10.supportedColorimetryModes == (0x0002u | 0x0100u) &&
+		       trHdr10.supportedColorimetryModes == (kRangeColorimetrySdrBase | 0x0100u) &&
 		       trHdr10.supportedDynamicRangeModes == (0x0001u | 0x0002u),
-		       "12 bpc HDR sink with cap=10 TimingRange exposes RGB444 / 8|10bpc / sRGB|BT2020 / SDR|HDR10");
-		const TimingRangeCaps trHdr12 = buildTimingRangeCaps(12u, 12u, ctaHdr, 1600000000ULL, 25920000000ULL);
+		       "12 bpc HDR sink with cap=10 TimingRange exposes RGB444 / 8|10bpc / Native|sRGB|BT709|BT2020 / SDR|HDR10");
+		const TimingRangeCaps trHdr12 = buildTimingRangeCaps(12u, 12u, ctaHdr, 2720000000ULL, 25920000000ULL);
 		expect(trHdr12.supportedBitsPerColorComponent == (0x0002u | 0x0004u | 0x0008u),
 		       "12 bpc HDR sink with cap=12 exposes 8|10|12 bpc");
 
-		// Exhaustive 5-variable truth table for hdr10_preconditions_met.
+		// Complete IODisplayTimingRangeV2 spec verification (CoreDisplay fbRange_b + CheckTimingWithRange / fbRange_a).
+		{
+			auto verifyCommonRange = [&](const TimingRangeV2Spec &s, const char *tag) {
+				expect(s.version == 2u, tag);
+				expect(s.minPixelClock == 25000000ULL && s.maxPixelClock >= s.minPixelClock, tag);
+				expect((s.supportedSyncFlags & 0x00000001u) != 0u && (s.supportedSyncFlags & 0x00000010u) == 0u, tag);
+				expect(s.supportedSignalLevels == 0x00000001u && s.supportedSignalConfigs == 0u, tag);
+				expect(s.minFrameRate == 20u && s.maxFrameRate >= 240u, tag);
+				expect(s.minLineRate == 10000u && s.maxLineRate == 1000000u, tag);
+				expect(s.maxHorizontalTotal == 16384u && s.maxVerticalTotal == 8192u, tag);
+				// All 14 charSize* divisors MUST be non-zero (CoreDisplay x86 div without zero checks).
+				expect(s.charSizeHorizontalActive == 1u && s.charSizeHorizontalBlanking == 1u &&
+				       s.charSizeHorizontalSyncOffset == 1u && s.charSizeHorizontalSyncPulse == 1u &&
+				       s.charSizeVerticalActive == 1u && s.charSizeVerticalBlanking == 1u &&
+				       s.charSizeVerticalSyncOffset == 1u && s.charSizeVerticalSyncPulse == 1u &&
+				       s.charSizeHorizontalBorderLeft == 1u && s.charSizeHorizontalBorderRight == 1u &&
+				       s.charSizeVerticalBorderTop == 1u && s.charSizeVerticalBorderBottom == 1u &&
+				       s.charSizeHorizontalTotal == 1u && s.charSizeVerticalTotal == 1u, tag);
+				expect(s.minHorizontalActiveClocks == 320u && s.maxHorizontalActiveClocks == 7680u &&
+				       s.minHorizontalBlankingClocks == 16u && s.maxHorizontalBlankingClocks == 4096u &&
+				       s.minHorizontalSyncOffsetClocks == 0u && s.maxHorizontalSyncOffsetClocks == 4096u &&
+				       s.minHorizontalPulseWidthClocks == 1u && s.maxHorizontalPulseWidthClocks == 4096u, tag);
+				expect(s.minVerticalActiveClocks == 200u && s.maxVerticalActiveClocks == 4320u &&
+				       s.minVerticalBlankingClocks == 4u && s.maxVerticalBlankingClocks == 2048u &&
+				       s.minVerticalSyncOffsetClocks == 0u && s.maxVerticalSyncOffsetClocks == 2048u &&
+				       s.minVerticalPulseWidthClocks == 1u && s.maxVerticalPulseWidthClocks == 2048u, tag);
+				const uint32_t wantLinks = (s.maxPixelClock > 165000000ULL) ? 2u : 1u;
+				expect(s.maxNumLinks == wantLinks &&
+				       s.minLink0PixelClock == 25000u &&
+				       s.maxLink0PixelClock == static_cast<uint32_t>(s.maxPixelClock / 1000ULL) &&
+				       s.minLink1PixelClock == ((wantLinks >= 2u) ? 25000u : 0u) &&
+				       s.maxLink1PixelClock == ((wantLinks >= 2u) ? s.maxLink0PixelClock : 0u), tag);
+			};
+
+			// Mirror CoreDisplay InstallTimingWithOneWireFormat (fbRange_b) + InstallTimingImpl (numLinks) +
+			// CheckTimingWithRange (fbRange_a, 0x7ff805366b58 -> ValidateTiming 0xe00002e2).
+			// singleLinkMaxPclkHz mirrors connect+0x118: 165 MHz on DP/DVI (0x7ff805368eb7), HDMI VSDB max_tmds on HDMI.
+			auto simCoreDisplayRangeCheck = [](const TimingRangeV2Spec &r, DetailedTimingCandidate t,
+			                                   uint64_t singleLinkMaxPclkHz = 165000000ULL) -> int {
+				// fbRange_b wire-format bitmask checks (InstallTimingWithOneWireFormat 0x7ff80536df64..0x7ff80536e02c).
+				if ((t.pixelEncoding & r.supportedPixelEncoding) == 0u) return -1;
+				if ((t.bitsPerColorComponent & r.supportedBitsPerColorComponent) == 0u) return -2;
+				if ((t.colorimetry & r.supportedColorimetryModes) == 0u) return -3;
+				if ((t.dynamicRange & r.supportedDynamicRangeModes) == 0u) return -4;
+				// InstallTimingImpl (0x7ff80536cd75..0x7ff80536cdb2): assigns numLinks=2 whenever pixelClock > singleLinkMaxPclk.
+				if (singleLinkMaxPclkHz == 0ull) {
+					t.numLinks = 0u;
+				} else {
+					t.numLinks = (t.pixelClockHz > singleLinkMaxPclkHz) ? 2u : 1u;
+				}
+				// CheckTimingWithRange (0x7ff805366b58): signalConfig, links, totals, pclk, line/frame rate, bounds, 14 charSize divs.
+				if ((t.signalConfig & 0x1u) != 0u) return 0x01;
+				if ((t.signalConfig & 0x4u) != 0u && (r.supportedSignalConfigs & 0x0cu) == 0u) return 0x22;
+				if (t.numLinks >= 2u && r.maxNumLinks != 0u && t.numLinks > r.maxNumLinks) return 0x23;
+				const uint64_t hTot = static_cast<uint64_t>(t.hActive) + static_cast<uint64_t>(t.hBlank);
+				const uint64_t vTot = static_cast<uint64_t>(t.vActive) + static_cast<uint64_t>(t.vBlank);
+				if (hTot == 0ull || vTot == 0ull) return 0x24;
+				if (t.pixelClockHz > r.maxPixelClock && r.dscMaxSlicePerLine == 0u) return 0x04;
+				if (t.pixelClockHz < r.minPixelClock) return 0x04;
+				const uint64_t lineRate = t.pixelClockHz / hTot;
+				if (lineRate > r.maxLineRate || lineRate < r.minLineRate) return 0x05;
+				const uint64_t frameRate = t.pixelClockHz / (hTot * vTot);
+				if (frameRate > r.maxFrameRate || frameRate < r.minFrameRate) return 0x06;
+				if (hTot > r.maxHorizontalTotal) return 0x07;
+				if (vTot > r.maxVerticalTotal) return 0x08;
+				if (t.hActive > r.maxHorizontalActiveClocks || t.hActive < r.minHorizontalActiveClocks) return 0x09;
+				if (t.vActive > r.maxVerticalActiveClocks || t.vActive < r.minVerticalActiveClocks) return 0x0a;
+				if (t.hSyncOffset > r.maxHorizontalSyncOffsetClocks || t.hSyncOffset < r.minHorizontalSyncOffsetClocks) return 0x0d;
+				if (t.hSyncWidth > r.maxHorizontalPulseWidthClocks || t.hSyncWidth < r.minHorizontalPulseWidthClocks) return 0x0e;
+				if (t.vSyncOffset > r.maxVerticalSyncOffsetClocks || t.vSyncOffset < r.minVerticalSyncOffsetClocks) return 0x0f;
+				if (t.vSyncWidth > r.maxVerticalPulseWidthClocks || t.vSyncWidth < r.minVerticalPulseWidthClocks) return 0x10;
+				if (r.charSizeHorizontalActive == 0u || r.charSizeHorizontalBlanking == 0u ||
+				    r.charSizeHorizontalSyncOffset == 0u || r.charSizeHorizontalSyncPulse == 0u ||
+				    r.charSizeVerticalActive == 0u || r.charSizeVerticalBlanking == 0u ||
+				    r.charSizeVerticalSyncOffset == 0u || r.charSizeVerticalSyncPulse == 0u ||
+				    r.charSizeHorizontalBorderLeft == 0u || r.charSizeHorizontalBorderRight == 0u ||
+				    r.charSizeVerticalBorderTop == 0u || r.charSizeVerticalBorderBottom == 0u ||
+				    r.charSizeHorizontalTotal == 0u || r.charSizeVerticalTotal == 0u) return -99; // SIGFPE!
+				if ((t.hActive % r.charSizeHorizontalActive) != 0u) return 0x15;
+				if ((t.hBlank % r.charSizeHorizontalBlanking) != 0u) return 0x16;
+				if ((t.hSyncOffset % r.charSizeHorizontalSyncOffset) != 0u) return 0x17;
+				if ((t.hSyncWidth % r.charSizeHorizontalSyncPulse) != 0u) return 0x18;
+				if ((t.vActive % r.charSizeVerticalActive) != 0u) return 0x22;
+				if ((t.vBlank % r.charSizeVerticalBlanking) != 0u) return 0x19;
+				if ((t.vSyncOffset % r.charSizeVerticalSyncOffset) != 0u) return 0x1a;
+				if ((t.vSyncWidth % r.charSizeVerticalSyncPulse) != 0u) return 0x1b;
+				if ((hTot % r.charSizeHorizontalTotal) != 0u) return 0x20;
+				if ((vTot % r.charSizeVerticalTotal) != 0u) return 0x21;
+				return 0;
+			};
+
+			// 1. 8-bit SDR non-DSC sink.
+			rdna4edidmodes::Limits limSdr {};
+			const TimingRangeV2Spec specSdr = buildTimingRangeV2Spec(
+				trSdr, limSdr, /*dscSupported=*/false, 8u, 10u, 0u, false);
+			verifyCommonRange(specSdr, "8-bit SDR non-DSC TimingRangeV2Spec complete");
+			expect(specSdr.dscMaxSlicePerLine == 0u && specSdr.dscMaxBPC == 0u &&
+			       specSdr.supportedBitsPerColorComponent == 0x0002u &&
+			       specSdr.supportedDynamicRangeModes == 0x0001u &&
+			       specSdr.maxFrameRate == 480u,
+			       "8-bit SDR non-DSC leaves DSC zeroed, advertises 8bpc SDR only, and allows up to 480Hz when 0xFD absent");
+
+			// 2. 10-bit HDR10 DP+DSC sink (e.g. 4K@160Hz, EDID VRR range 48-160Hz).
+			rdna4edidmodes::Limits lim4k160 {};
+			lim4k160.valid = true; lim4k160.minRefreshMilliHz = 48000u;
+			lim4k160.maxRefreshMilliHz = 160000u; lim4k160.maxPixelClockHz = 1420000000ULL;
+			const TimingRangeV2Spec specHdrDsc = buildTimingRangeV2Spec(
+				trHdr10, lim4k160, /*dscSupported=*/true, 10u, 10u, 2560u, true);
+			verifyCommonRange(specHdrDsc, "10-bit HDR10 DSC TimingRangeV2Spec complete");
+			expect(specHdrDsc.dscMinSliceHeight == 8u && specHdrDsc.dscMaxSliceHeight == 120u &&
+			       specHdrDsc.dscMinSliceWidth == 320u && specHdrDsc.dscMaxSliceWidth == 2560u &&
+			       specHdrDsc.dscMinSlicePerLine == 1u && specHdrDsc.dscMaxSlicePerLine == 4u &&
+			       specHdrDsc.dscMinBPC == 8u && specHdrDsc.dscMaxBPC == 10u &&
+			       specHdrDsc.dscMinBPP == 8u && specHdrDsc.dscMaxBPP == 15u &&
+			       specHdrDsc.dscVBR == 0u && specHdrDsc.dscBlockPredEnable == 1u,
+			       "10-bit HDR10 DSC populates all VESA DSC slice/BPC/BPP/BP bounds");
+
+			// 3. garnet-fb30=0 escape hatch caps TimingRangeV2Spec bpc/HDR10/dscMaxBPC to 8bpc SDR.
+			const uint8_t capNo30 = gatedColorLinkBpcCap(false, 10u);
+			const TimingRangeCaps trNo30 = buildTimingRangeCaps(10u, capNo30, ctaHdr, 2720000000ULL, 25920000000ULL, false);
+			const TimingRangeV2Spec specNo30 = buildTimingRangeV2Spec(
+				trNo30, lim4k160, /*dscSupported=*/true, 10u, capNo30, 2560u, true);
+			verifyCommonRange(specNo30, "garnet-fb30=0 TimingRangeV2Spec complete");
+			expect(specNo30.supportedBitsPerColorComponent == 0x0002u &&
+			       specNo30.supportedDynamicRangeModes == 0x0001u &&
+			       specNo30.dscMaxBPC == 8u,
+			       "garnet-fb30=0 strictly caps TimingRangeV2Spec bpc, HDR10, and dscMaxBPC at 8");
+
+			// 4. High-refresh monitor (>240Hz) raises maxFrameRate cleanly and caps at 480Hz.
+			rdna4edidmodes::Limits lim360 {};
+			lim360.valid = true; lim360.minRefreshMilliHz = 48000u;
+			lim360.maxRefreshMilliHz = 360000u; lim360.maxPixelClockHz = 1800000000ULL;
+			expect_u("360Hz monitor raises maxFrameRate to 362Hz",
+			         buildTimingRangeV2Spec(trHdr10, lim360, true, 10u, 10u, 2560u, true).maxFrameRate, 362u);
+			rdna4edidmodes::Limits lim600 {};
+			lim600.valid = true; lim600.minRefreshMilliHz = 48000u;
+			lim600.maxRefreshMilliHz = 600000u; lim600.maxPixelClockHz = 2000000000ULL;
+			expect_u("extreme refresh capped at 480Hz",
+			         buildTimingRangeV2Spec(trHdr10, lim600, true, 10u, 10u, 2560u, true).maxFrameRate, 480u);
+
+			// 4b. Non-FRL HDMI / DVI TMDS limit helper (165 MHz DVI -> 1 link, 340 MHz HDMI 1.4 -> 2 links, 600 MHz HDMI 2.0 -> 2 links).
+			uint64_t pclkOut = 0ull, bwOut = 0ull;
+			hdmiNonFrlTimingLimits(true, 165000u, &pclkOut, &bwOut);
+			expect(pclkOut == 165000000ULL && bwOut == 3960000000ULL, "DVI 165MHz TMDS limits");
+			const TimingRangeCaps trDvi = buildTimingRangeCaps(8u, 8u, rdna4edidmodes::CtaColorCaps {}, pclkOut, bwOut, false);
+			const TimingRangeV2Spec specDvi = buildTimingRangeV2Spec(trDvi, limSdr, false, 8u, 8u, 0u, false);
+			verifyCommonRange(specDvi, "DVI 165MHz TimingRangeV2Spec reports maxNumLinks=1");
+			expect_u("DVI 165MHz maxNumLinks is 1", specDvi.maxNumLinks, 1u);
+
+			hdmiNonFrlTimingLimits(true, 340000u, &pclkOut, &bwOut);
+			expect(pclkOut == 340000000ULL && bwOut == 8160000000ULL, "HDMI 1.4 340MHz TMDS limits");
+			hdmiNonFrlTimingLimits(true, 600000u, &pclkOut, &bwOut);
+			expect(pclkOut == 600000000ULL && bwOut == 14400000000ULL, "HDMI 2.0 600MHz TMDS limits");
+			hdmiNonFrlTimingLimits(false, 0u, &pclkOut, &bwOut);
+			expect(pclkOut == 600000000ULL && bwOut == 14400000000ULL, "Unparsed HDMI fallback defaults to 600MHz / 14.4Gbps");
+
+			// 5. Simulate CoreDisplay fbRange_b + InstallTimingImpl (numLinks) + CheckTimingWithRange (fbRange_a)
+			//    + validateDetailedTimingCandidate across the live 148.5 vs 297 MHz boundary up to 4K@240 & 5120x2160!
+			auto mkCand = [](uint32_t w, uint32_t hb, uint32_t hso, uint32_t hsp,
+			                 uint32_t h, uint32_t vb, uint32_t vso, uint32_t vsp,
+			                 uint64_t pclk, uint16_t bpc, uint16_t col, uint16_t dyn,
+			                 uint16_t dscBpp = 0u) {
+				DetailedTimingCandidate c {};
+				c.modeId = 0x80001000u;
+				c.signalConfig = 0u;
+				c.pixelClockHz = pclk;
+				c.hActive = w; c.hBlank = hb; c.hSyncOffset = hso; c.hSyncWidth = hsp;
+				c.vActive = h; c.vBlank = vb; c.vSyncOffset = vso; c.vSyncWidth = vsp;
+				c.pixelEncoding = 0x0001u;
+				c.bitsPerColorComponent = bpc;
+				c.colorimetry = col;
+				c.dynamicRange = dyn;
+				c.dscCompressedBitsPerPixel = dscBpp;
+				return c;
+			};
+
+			// Regression proof: maxNumLinks=1 reproduces the exact CoreDisplay 165 MHz single-link boundary:
+			// 1080p@60 (148.5 MHz, numLinks=1) PASS vs 1080p@100 (297.0 MHz, numLinks=2) FAIL 0x23 (fbRange_a 0xe00002e2)!
+			TimingRangeV2Spec brokenSingleLink = specHdrDsc;
+			brokenSingleLink.maxNumLinks = 1u;
+			const DetailedTimingCandidate t1080p60 = mkCand(1920, 280, 88, 44, 1080, 45, 4, 5, 148500000ULL, 0x0004u, 0x0001u, 0x0002u);
+			const DetailedTimingCandidate t1080p100 = mkCand(1920, 720, 528, 44, 1080, 45, 4, 5, 297000000ULL, 0x0004u, 0x0001u, 0x0002u);
+			expect_u("Broken maxNumLinks=1 passes 1920x1080@60 (148.5 MHz, numLinks=1)",
+			         simCoreDisplayRangeCheck(brokenSingleLink, t1080p60), 0u);
+			expect_u("Broken maxNumLinks=1 reproduces fbRange_a (0x23) failure on 1920x1080@100 (297 MHz, numLinks=2)",
+			         simCoreDisplayRangeCheck(brokenSingleLink, t1080p100), 0x23u);
+
+			// Full validation caps matching Navi 44 + 64 MiB console aperture + 4K@160/240 DSC.
+			DetailedTimingValidationCaps vcapsHdr {};
+			vcapsHdr.maxPixelClockHz        = trHdr10.maxPixelClockHz;
+			vcapsHdr.maxApertureBytes       = 67043328ULL; // live 64 MiB console VRAM aperture
+			vcapsHdr.consoleWidth           = 3840u;
+			vcapsHdr.consoleHeight          = 2160u;
+			vcapsHdr.consoleRowBytes        = 3840u * 4u;
+			vcapsHdr.limits                 = lim4k160;
+			vcapsHdr.supportedPixelEncoding = trHdr10.supportedPixelEncoding;
+			vcapsHdr.supportedBpc           = trHdr10.supportedBitsPerColorComponent;
+			vcapsHdr.supportedColorimetry   = trHdr10.supportedColorimetryModes;
+			vcapsHdr.supportedDynamicRange  = trHdr10.supportedDynamicRangeModes;
+			vcapsHdr.allow30Bit             = true;
+			vcapsHdr.dscSupported           = true;
+
+			auto checkBoth = [&](const TimingRangeV2Spec &spec, const DetailedTimingValidationCaps &vc,
+			                     const DetailedTimingCandidate &cand, uint64_t slMax, const char *label) {
+				expect_u(label, simCoreDisplayRangeCheck(spec, cand, slMax), 0u);
+				DetailedTimingCandidate drvCand = cand;
+				drvCand.numLinks = (cand.pixelClockHz > slMax) ? 2u : 1u;
+				InstalledMode out {};
+				expect(validateDetailedTimingCandidate(drvCand, vc, &out), label);
+			};
+
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(640, 160, 16, 96, 480, 45, 10, 2, 25175000ULL, 0x0002u, 0x0001u, 0x0001u),
+			          165000000ULL, "CoreDisplay+Driver accept 640x480@60 SDR_RGB__8_Native");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(1920, 830, 638, 44, 1080, 45, 4, 5, 74250000ULL, 0x0002u, 0x0001u, 0x0001u),
+			          165000000ULL, "CoreDisplay+Driver accept 1920x1080@24 CTA SDR_RGB__8_Native despite 48Hz VRR min");
+			checkBoth(specHdrDsc, vcapsHdr, t1080p60, 165000000ULL, "CoreDisplay+Driver accept 1920x1080@60 HDR10_RGB_10_Native");
+			checkBoth(specHdrDsc, vcapsHdr, t1080p100, 165000000ULL, "CoreDisplay+Driver accept 1920x1080@100 (297 MHz, numLinks=2) HDR10_RGB_10_Native");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(1920, 280, 88, 44, 1080, 45, 4, 5, 297000000ULL, 0x0004u, 0x0001u, 0x0002u),
+			          165000000ULL, "CoreDisplay+Driver accept 1920x1080@120 (297 MHz, numLinks=2) HDR10_RGB_10_Native");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(2560, 160, 48, 32, 1440, 85, 3, 5, 497750000ULL, 0x0004u, 0x0001u, 0x0002u),
+			          165000000ULL, "CoreDisplay+Driver accept 2560x1440@120 (497.75 MHz) HDR10_RGB_10_Native");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 160, 48, 32, 2160, 62, 3, 5, 533250000ULL, 0x0002u, 0x0001u, 0x0001u),
+			          165000000ULL, "CoreDisplay+Driver accept 3840x2160@60 (533.25 MHz) SDR_RGB__8_Native");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 160, 48, 32, 2160, 62, 3, 5, 533250000ULL, 0x0004u, 0x0001u, 0x0002u),
+			          165000000ULL, "CoreDisplay+Driver accept 3840x2160@60 (533.25 MHz) HDR10_RGB_10_Native (DP)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 560, 176, 88, 2160, 90, 8, 10, 1188000000ULL, 0x0004u, 0x0001u, 0x0002u),
+			          165000000ULL, "CoreDisplay+Driver accept 3840x2160@120 (1188 MHz) HDR10_RGB_10_Native (DP)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 160, 48, 32, 2160, 40, 3, 5, 1408000000ULL, 0x0004u, 0x0001u, 0x0002u),
+			          165000000ULL, "CoreDisplay+Driver accept 3840x2160@160 DSC (1408 MHz, bpp=0) HDR10_RGB_10_Native (DP)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 160, 48, 32, 2160, 40, 3, 5, 1408000000ULL, 0x0004u, 0x0001u, 0x0002u, 128u),
+			          165000000ULL, "CoreDisplay+Driver accept 3840x2160@160 DSC (1408 MHz, bpp=8.0) HDR10_RGB_10_Native (DP)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 80, 8, 32, 2160, 122, 3, 5, 2145600000ULL, 0x0004u, 0x0001u, 0x0002u, 128u),
+			          165000000ULL, "CoreDisplay+Driver accept 3840x2160@240 DSC (2.15 GHz) HDR10_RGB_10_Native (DP)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(5120, 160, 48, 32, 2160, 62, 3, 5, 1407000000ULL, 0x0004u, 0x0001u, 0x0002u, 128u),
+			          165000000ULL, "CoreDisplay+Driver accept 5120x2160@120 ultrawide DSC HDR10_RGB_10_Native (DP)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 560, 176, 88, 2160, 90, 8, 10, 594000000ULL, 0x0002u, 0x0080u, 0x0001u),
+			          340000000ULL, "CoreDisplay+Driver accept 3840x2160@60 (594 MHz, numLinks=2) SDR_RGB__8_BT709 (HDMI)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 560, 176, 88, 2160, 90, 8, 10, 594000000ULL, 0x0004u, 0x0100u, 0x0002u),
+			          340000000ULL, "CoreDisplay+Driver accept 3840x2160@60 (594 MHz, numLinks=2) HDR10_RGB_10_BT2020 (HDMI)");
+			checkBoth(specHdrDsc, vcapsHdr, mkCand(3840, 560, 176, 88, 2160, 90, 8, 10, 1188000000ULL, 0x0004u, 0x0100u, 0x0002u),
+			          340000000ULL, "CoreDisplay+Driver accept 3840x2160@120 (1188 MHz) HDR10_RGB_10_BT2020 (HDMI 2.1 FRL)");
+
+			// DisplayID-only 360Hz monitor (limits.valid == false) accepted by both TimingRange and validator.
+			rdna4edidmodes::Limits noFdLimits {};
+			DetailedTimingValidationCaps vcapsNoFd = vcapsHdr;
+			vcapsNoFd.limits = noFdLimits;
+			const TimingRangeV2Spec specNoFd = buildTimingRangeV2Spec(trHdr10, noFdLimits, true, 10u, 10u, 2560u, true);
+			checkBoth(specNoFd, vcapsNoFd, mkCand(1920, 160, 48, 32, 1080, 112, 3, 5, 892000000ULL, 0x0004u, 0x0001u, 0x0002u),
+			          165000000ULL, "DisplayID-only 360Hz timing accepted without Block 0 0xFD range limits");
+
+			expect(simCoreDisplayRangeCheck(specNo30, mkCand(3840, 160, 48, 32, 2160, 62, 3, 5, 533250000ULL, 0x0004u, 0x0001u, 0x0002u)) != 0,
+			       "CoreDisplay range declines HDR10_RGB_10_Native when garnet-fb30=0");
+			expect_u("CoreDisplay range still accepts 4K@160 SDR_RGB__8_Native (numLinks=2) when garnet-fb30=0",
+			         simCoreDisplayRangeCheck(specNo30, mkCand(3840, 160, 48, 32, 2160, 40, 3, 5, 1408000000ULL, 0x0002u, 0x0001u, 0x0001u)), 0u);
+		}
+
+		// Exhaustive truth table for hdr10_preconditions_met (gate, bt2020, PQ EOTF, SMD Type 1, bpc, depth, req).
+		// Both depth=0 and depth=1 are admitted when linkBpc>=10u; invalid depths (-1, 2) fail closed.
+		static constexpr int32_t kTestDepths[] = { -1, 0, 1, 2 };
 		for (int g = 0; g < 2; ++g) {
-			for (int e = 0; e < 2; ++e) {
-				for (int b = 0; b < 2; ++b) {
-					for (int d = 0; d < 2; ++d) {
-						for (int r = 0; r < 2; ++r) {
-							rdna4edidmodes::CtaColorCaps c {};
-							c.eotfMask = e ? 0x04u : 0x01u;
-							const bool got = hdr10_preconditions_met(g != 0, c, b ? 10u : 8u, d, r != 0);
-							const bool want = (g && e && b && d == 1 && r);
-							expect(got == want, "hdr10_preconditions_met matches exact conjunction");
+			for (int c20 = 0; c20 < 2; ++c20) {
+				for (int e = 0; e < 2; ++e) {
+					for (int smd = 0; smd < 2; ++smd) {
+						for (int b = 0; b < 2; ++b) {
+							for (int32_t d : kTestDepths) {
+								for (int r = 0; r < 2; ++r) {
+									rdna4edidmodes::CtaColorCaps c {};
+									c.bt2020rgb = (c20 != 0);
+									c.eotfMask  = e ? 0x04u : 0x01u;
+									c.smdMask   = smd ? 0x01u : 0x00u;
+									const bool got = hdr10_preconditions_met(g != 0, c, b ? 10u : 8u, d, r != 0);
+									const bool want = (g && c20 && e && smd && b && (d == 0 || d == 1) && r);
+									expect(got == want, "hdr10_preconditions_met matches exact conjunction");
+								}
+							}
 						}
 					}
 				}
 			}
 		}
 
-		// Effective 30-bit link bpc: DP modeset can upgrade from GOP 8 bpc up to linkBpcCap;
-		// non-DP stays clamped to min(activeLinkBpc, linkBpcCap).
+		// Programmable detailed timing validation & installation (CoreDisplay IOFBInstallMode / HDR10 protocol).
+		{
+			DetailedTimingValidationCaps hdrCaps {};
+			hdrCaps.maxPixelClockHz        = 1600000000ULL;
+			hdrCaps.maxApertureBytes       = kMaxFullBarConsoleApertureBytes;
+			hdrCaps.consoleWidth           = 3840u;
+			hdrCaps.consoleHeight          = 2160u;
+			hdrCaps.consoleRowBytes        = 3840u * 4u;
+			hdrCaps.limits.valid           = true;
+			hdrCaps.limits.minRefreshMilliHz = 48000u;
+			hdrCaps.limits.maxRefreshMilliHz = 160000u;
+			hdrCaps.limits.maxPixelClockHz = 1600000000ULL;
+			hdrCaps.supportedPixelEncoding = trHdr10.supportedPixelEncoding;
+			hdrCaps.supportedBpc           = trHdr10.supportedBitsPerColorComponent;
+			hdrCaps.supportedColorimetry   = trHdr10.supportedColorimetryModes;
+			hdrCaps.supportedDynamicRange  = trHdr10.supportedDynamicRangeModes;
+			hdrCaps.allow30Bit             = true;
+			hdrCaps.dscSupported           = true;
+
+			DetailedTimingCandidate hdrCand {};
+			hdrCand.modeId                 = 0x80000005u;
+			hdrCand.signalConfig           = 0u;
+			hdrCand.pixelClockHz           = 533250000ULL;
+			hdrCand.hActive                = 3840u;
+			hdrCand.hBlank                 = 160u;
+			hdrCand.hSyncOffset            = 48u;
+			hdrCand.hSyncWidth             = 32u;
+			hdrCand.vActive                = 2160u;
+			hdrCand.vBlank                 = 62u;
+			hdrCand.vSyncOffset            = 3u;
+			hdrCand.vSyncWidth             = 5u;
+			hdrCand.hSyncConfig            = 1u;
+			hdrCand.vSyncConfig            = 0u;
+			hdrCand.pixelEncoding          = 0x0001u;
+			hdrCand.bitsPerColorComponent  = 0x0004u;
+			hdrCand.colorimetry            = 0x0100u;
+			hdrCand.dynamicRange           = 0x0002u;
+
+			InstalledMode hdrMode {};
+			expect(validateDetailedTimingCandidate(hdrCand, hdrCaps, &hdrMode) &&
+			       hdrMode.isHdr10() && hdrMode.modeId == 0x80000005u &&
+			       hdrMode.signalConfig == 0u &&
+			       hdrMode.color.colorimetry == 0x0100u && hdrMode.color.bitsPerColorComponent == 0x0004u,
+			       "valid 4K60 10bpc BT2020 HDR10 programmable timing accepted and preserves signalConfig=0");
+
+			// DP HDR10_RGB_10_Native (CoreDisplay DP wire format: colorimetry=NativeRGB 0x0001, dynamicRange=HDR10 0x0002).
+			DetailedTimingCandidate dpHdrCand = hdrCand;
+			dpHdrCand.modeId = 0x80000006u;
+			dpHdrCand.colorimetry = 0x0001u;
+			InstalledMode dpHdrMode {};
+			expect(validateDetailedTimingCandidate(dpHdrCand, hdrCaps, &dpHdrMode) &&
+			       dpHdrMode.isHdr10() && dpHdrMode.color.colorimetry == 0x0001u,
+			       "DP HDR10_RGB_10_Native programmable timing accepted on BT2020 HDR10 sink");
+
+			// 4K@160Hz DSC DP HDR10_RGB_10_Native + CTA 24Hz SDR (below 48Hz VRR min) both accepted.
+			DetailedTimingCandidate dsc4k160Hdr = dpHdrCand;
+			dsc4k160Hdr.pixelClockHz = 1408000000ULL;
+			dsc4k160Hdr.vBlank = 40u;
+			expect(validateDetailedTimingCandidate(dsc4k160Hdr, hdrCaps, nullptr),
+			       "4K@160Hz DSC HDR10_RGB_10_Native accepted");
+			DetailedTimingCandidate cta1080p24 = hdrCand;
+			cta1080p24.hActive = 1920u; cta1080p24.hBlank = 830u; cta1080p24.hSyncOffset = 638u; cta1080p24.hSyncWidth = 44u;
+			cta1080p24.vActive = 1080u; cta1080p24.vBlank = 45u; cta1080p24.vSyncOffset = 4u; cta1080p24.vSyncWidth = 5u;
+			cta1080p24.pixelClockHz = 74250000ULL;
+			cta1080p24.bitsPerColorComponent = 0x0002u;
+			cta1080p24.colorimetry = 0x0080u; // HDMI SDR_RGB__8_BT709
+			cta1080p24.dynamicRange = 0x0001u;
+			expect(validateDetailedTimingCandidate(cta1080p24, hdrCaps, nullptr),
+			       "HDMI CTA 1080p@24 SDR_RGB__8_BT709 accepted even when Block0 0xFD minRefresh=48Hz");
+
+			// Negative rejections: SDR-only sink, allow30Bit=false, 8bpc HDR10, sRGB/BT709 HDR10, interlaced, rotated, scaled, YCbCr, 8K aperture overflow.
+			DetailedTimingValidationCaps sdrCaps = hdrCaps;
+			sdrCaps.supportedDynamicRange = 0x0001u;
+			expect(!validateDetailedTimingCandidate(hdrCand, sdrCaps, nullptr) &&
+			       !validateDetailedTimingCandidate(dpHdrCand, sdrCaps, nullptr),
+			       "HDR10 timing (BT2020 and NativeRGB) rejected when sink is SDR-only");
+			DetailedTimingValidationCaps noBt2020Caps = hdrCaps;
+			noBt2020Caps.supportedColorimetry = kRangeColorimetrySdrBase;
+			expect(!validateDetailedTimingCandidate(dpHdrCand, noBt2020Caps, nullptr),
+			       "DP HDR10_RGB_10_Native rejected if sink lacks BT2020 colorimetry");
+			DetailedTimingValidationCaps no30Caps = hdrCaps;
+			no30Caps.allow30Bit = false;
+			no30Caps.supportedBpc = buildTimingRangeCaps(10u, gatedColorLinkBpcCap(false, 10u), ctaHdr, 2720000000ULL, 0ULL, false).supportedBitsPerColorComponent;
+			no30Caps.supportedDynamicRange = 0x0001u;
+			expect(!validateDetailedTimingCandidate(hdrCand, no30Caps, nullptr),
+			       "HDR10 timing rejected when allow30Bit=false");
+			DetailedTimingCandidate sdr10Cand = hdrCand;
+			sdr10Cand.colorimetry = 0x0001u;
+			sdr10Cand.dynamicRange = 0x0001u;
+			sdr10Cand.bitsPerColorComponent = 0x0004u;
+			expect(!validateDetailedTimingCandidate(sdr10Cand, no30Caps, nullptr),
+			       "10bpc SDR timing rejected when garnet-fb30=0 caps TimingRange to 8bpc");
+
+			DetailedTimingCandidate bad = hdrCand;
+			bad.bitsPerColorComponent = 0x0002u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "8bpc HDR10 timing rejected");
+			bad = hdrCand; bad.colorimetry = 0x0002u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "sRGB HDR10 timing rejected");
+			bad = hdrCand; bad.colorimetry = 0x0080u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "BT709 HDR10 timing rejected");
+			bad = hdrCand; bad.colorimetry = 0x0101u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "multi-bit colorimetry rejected");
+			bad = hdrCand; bad.signalConfig = 0x00000005u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "interlaced timing rejected");
+			bad = hdrCand; bad.scalerFlags = 0x00000030u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "rotated timing rejected");
+			bad = hdrCand; bad.horizontalScaled = 1920u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "hardware-scaled timing rejected");
+			bad = hdrCand; bad.pixelEncoding = 0x0004u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "YCbCr pixelEncoding rejected");
+			bad = hdrCand; bad.dynamicRange = 0x0004u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "unsupported dynamicRange rejected");
+			bad = hdrCand; bad.hActive = 7680u; bad.vActive = 4320u;
+			expect(!validateDetailedTimingCandidate(bad, hdrCaps, nullptr), "8K timing rejected on 64 MiB aperture");
+			bad = hdrCand; bad.dscCompressedBitsPerPixel = 128u;
+			DetailedTimingValidationCaps noDsc = hdrCaps; noDsc.dscSupported = false;
+			expect(!validateDetailedTimingCandidate(bad, noDsc, nullptr), "DSC timing rejected when link has no DSC");
+
+			// Install SDR + HDR10 programmable modes (with bit 31 set, negative as int32_t!) into ModeTable.
+			DetailedTimingCandidate sdrCand = hdrCand;
+			sdrCand.modeId = 0x80000001u;
+			sdrCand.bitsPerColorComponent = 0x0002u;
+			sdrCand.colorimetry = 0x0002u;
+			sdrCand.dynamicRange = 0x0001u;
+			InstalledMode sdrMode {};
+			expect(validateDetailedTimingCandidate(sdrCand, hdrCaps, &sdrMode) && !sdrMode.isHdr10(),
+			       "valid 4K60 SDR programmable timing accepted");
+
+			ModeTable ptbl = tbl;
+			size_t slot0 = 99u, slot1 = 99u, slotDup = 99u;
+			expect(upsertInstalledMode(ptbl, sdrMode, &slot0) && upsertInstalledMode(ptbl, hdrMode, &slot1) &&
+			       slot0 == 0u && slot1 == 1u && ptbl.installedCount == 2u,
+			       "upsertInstalledMode stores SDR and HDR10 programmable modes at sequential slots");
+			expect(upsertInstalledMode(ptbl, hdrMode, &slotDup) && slotDup == 1u && ptbl.installedCount == 2u,
+			       "upsertInstalledMode deduplicates existing modeId in-place");
+
+			const int32_t hdrId = static_cast<int32_t>(0x80000005u);
+			const int32_t sdrId = static_cast<int32_t>(0x80000001u);
+			expect(hdrId < 0, "programmable mode ID has bit 31 set (negative as SInt32)");
+			expect(modeIsHdr10(ptbl, hdrId) && !modeIsHdr10(ptbl, sdrId) && !modeIsHdr10(ptbl, 1),
+			       "modeIsHdr10 identifies only installed HDR10 programmable modes");
+
+			rdna4edidmodes::DetailedTiming resolved {};
+			expect(modeForId(ptbl, hdrId, &resolved) && resolved.width == 3840u && resolved.height == 2160u,
+			       "modeForId resolves negative SInt32 programmable mode ID");
+			ModeInfoSummary hdrInfo {};
+			expect(modeInfoForId(ptbl, hdrId, &hdrInfo, /*allow30=*/true) &&
+			       hdrInfo.maxDepthIndex == 1u && (hdrInfo.flags & 0x4u) == 0u,
+			       "HDR10 programmable mode exposes depth 1 and never claims Default flag");
+			PixelSpec hdrPx {};
+			expect(pixelSpecForMode(ptbl, hdrId, 1, true, &hdrPx, /*allow30=*/true) &&
+			       hdrPx.bitsPerComponent == 10u && hdrPx.activeWidth == 3840u,
+			       "pixelSpecForMode resolves 30-bit pixel spec for HDR10 programmable mode");
+			expect(!modeForId(ptbl, static_cast<int32_t>(0x80000099u), &resolved),
+			       "unknown negative mode ID still rejected");
+
+			clearInstalledModes(ptbl);
+			expect(ptbl.installedCount == 0u && !modeForId(ptbl, hdrId, &resolved) &&
+			       modeForId(ptbl, static_cast<int32_t>(ptbl.activeModeId), &resolved),
+			       "clearInstalledModes removes programmable modes while preserving base EDID modes");
+		}
+
+		// Effective 30-bit link bpc: DP and HDMI outputs can upgrade from GOP 8 bpc up to linkBpcCap;
+		// DVI and undetected outputs stay clamped to min(activeLinkBpc, linkBpcCap).
+		expect(canUpgradeLinkBpc(true, true, true, false), "DP output can upgrade link bpc");
+		expect(canUpgradeLinkBpc(true, false, true, true), "HDMI sink can upgrade link bpc");
+		expect(canUpgradeLinkBpc(true, false, false, false), "unparsed non-DP output stays upgradable");
+		expect(!canUpgradeLinkBpc(true, false, true, false), "DVI sink cannot upgrade link bpc");
+		expect(!canUpgradeLinkBpc(false, true, true, true), "missing output cannot upgrade link bpc");
 		expect_u("DP GOP 8 bpc allows 10 bpc upgrade cap", effective30BitLinkBpc(true, 8u, 10u), 10u);
 		expect_u("DP 12 bpc cap preserved", effective30BitLinkBpc(true, 8u, 12u), 12u);
-		expect_u("non-DP GOP 8 bpc stays 8 bpc", effective30BitLinkBpc(false, 8u, 10u), 8u);
-		expect_u("non-DP 10 bpc active clamped by cap", effective30BitLinkBpc(false, 10u, 8u), 8u);
+		expect_u("non-upgradable GOP 8 bpc stays 8 bpc", effective30BitLinkBpc(false, 8u, 10u), 8u);
+		expect_u("non-upgradable 10 bpc active clamped by cap", effective30BitLinkBpc(false, 10u, 8u), 8u);
+		{
+			// 10-bit HDMI sink booted at 8-bpc must advertise and accept 10-bpc on kConnectionColorDepthsSupported.
+			const bool hdmiUp = canUpgradeLinkBpc(true, false, true, true);
+			const uint8_t hdmiEff = effective30BitLinkBpc(hdmiUp, 8u, gatedColorLinkBpcCap(true, 10u));
+			const uint32_t hdmiMask = connectionColorDepthsSupported(10u, hdmiEff);
+			expect_u("10-bit HDMI sink booted at 8 bpc advertises 8+10 bpc",
+			         hdmiMask, kRgbBpcBits8 | kRgbBpcBits10);
+			expect(connectionColorDepthRequestAllowed(kRgbBpcBits10, hdmiMask),
+			       "10-bit HDMI sink accepts 10-bpc kConnectionColorDepthsSupported request");
+
+			// DVI sink stays 8-bpc only and rejects 10-bpc requests.
+			const bool dviUp = canUpgradeLinkBpc(true, false, true, false);
+			const uint8_t dviEff = effective30BitLinkBpc(dviUp, 8u, gatedColorLinkBpcCap(false, 10u));
+			const uint32_t dviMask = connectionColorDepthsSupported(10u, dviEff);
+			expect_u("DVI sink booted at 8 bpc advertises 8 bpc only", dviMask, kRgbBpcBits8);
+			expect(!connectionColorDepthRequestAllowed(kRgbBpcBits10, dviMask),
+			       "DVI sink rejects 10-bpc kConnectionColorDepthsSupported request");
+		}
 
 		// Privileged OSData HDR metadata payload classification (exact 64B apply, 0B/false clear, reject others).
 		expect(classifyHdrMetaPayload(true, 64u, false) == HdrMetaPayloadAction::Apply,
@@ -441,21 +958,21 @@ int main() {
 		expect(sec5kFull.valid && !sec5kFull.ownsBootConsole,
 		       "Full-BAR: foreign 5K EFI console does not claim boot console ownership");
 		expect_u("Full-BAR: fallback binds BAR0 base", sec5kFull.consolePhys, rdna4Bar0);
-		expect_u("Full-BAR: fallback aperture is 64 MiB - 64 KiB", sec5kFull.consoleLen, kMaxFullBarConsoleApertureBytes);
+		expect_u("Full-BAR: fallback aperture is 64 MiB - 128 KiB", sec5kFull.consoleLen, kMaxFullBarConsoleApertureBytes);
 		expect_u("Full-BAR: fallback never borrows foreign width", sec5kFull.width, 1920u);
 		expect_u("Full-BAR: fallback never borrows foreign height", sec5kFull.height, 1080u);
 		const uint64_t fullNonConsBase = computeEarlyVramBase(rdna4Bar0Full, false, 0ull, 0ull);
 		expect_u("Full-BAR: non-console vramBase is 64 MiB", fullNonConsBase, 64ull << 20);
 		expect(sec5kFull.consoleLen + kConsoleCursorGuardBytes <= fullNonConsBase,
-		       "Full-BAR: non-console aperture + 64 KiB cursor guard fits <= 64 MiB vramBase");
+		       "Full-BAR: non-console aperture + 128 KiB cursor guard fits <= 64 MiB vramBase");
 
-		// Full-BAR (16 GiB) with small 1024x768 CSM GOP console: expands consoleLen to 64 MiB - 64 KiB
+		// Full-BAR (16 GiB) with small 1024x768 CSM GOP console: expands consoleLen to 64 MiB - 128 KiB
 		// so 4K/5K linear scanout modes fit cleanly below vramBase = 64 MiB AND rdna4rebar::layout_ok passes.
 		const BootConsolePlan ownCsmFull = planBootConsole(
 			rdna4Bar0, rdna4Bar0Full, rdna4Bar0, 1024u, 768u, 1024u * 4u);
 		expect(ownCsmFull.valid && ownCsmFull.ownsBootConsole,
 		       "Full-BAR: in-BAR0 1024x768 CSM console retains ownership");
-		expect_u("Full-BAR: CSM consoleLen expands to 64 MiB - 64 KiB",
+		expect_u("Full-BAR: CSM consoleLen expands to 64 MiB - 128 KiB",
 		         ownCsmFull.consoleLen, kMaxFullBarConsoleApertureBytes);
 		const uint64_t csmVramBase = computeEarlyVramBase(rdna4Bar0Full, true, 0ull, ownCsmFull.consoleLen);
 		expect_u("Full-BAR: CSM vramBase is 64 MiB", csmVramBase, 64ull << 20);
@@ -463,7 +980,7 @@ int main() {
 		expect(rdna4rebar::aperture_points(csmVramBase, 15472ull << 20, rdna4Bar0Full, pts) &&
 		       rdna4rebar::layout_ok(0ull, ownCsmFull.consoleLen, csmVramBase, pts,
 		                             csmVramBase + rdna4rebar::kVisAllocOffset, 15472ull << 20),
-		       "Full-BAR: 64 MiB early aperture + 64 KiB cursor guard satisfies rdna4rebar::layout_ok");
+		       "Full-BAR: 64 MiB early aperture + 128 KiB cursor guard satisfies rdna4rebar::layout_ok");
 
 		// When RDNA4 itself owns a 4K EFI console inside its BAR0 at +1 MiB, preserve phys/geometry
 		// and ensure vramBase >= 64 MiB with cursor guard strictly below vramBase.
@@ -474,7 +991,7 @@ int main() {
 		expect_u("Full-BAR: own 4K consolePhys preserved", own4k.consolePhys, rdna4Bar0 + 0x100000ull);
 		expect_u("Full-BAR: own 4K width preserved", own4k.width, 3840u);
 		expect_u("Full-BAR: own 4K height preserved", own4k.height, 2160u);
-		expect_u("Full-BAR: own 4K at +1 MiB expands up to 64 MiB - 64 KiB - 1 MiB",
+		expect_u("Full-BAR: own 4K at +1 MiB expands up to 64 MiB - 128 KiB - 1 MiB",
 		         own4k.consoleLen, kMaxFullBarConsoleApertureBytes - 0x100000ull);
 		const uint64_t own4kBase = computeEarlyVramBase(rdna4Bar0Full, true, 0x100000ull, own4k.consoleLen);
 		expect_u("Full-BAR: own 4K at +1 MiB vramBase stays 64 MiB", own4kBase, 64ull << 20);
@@ -565,6 +1082,799 @@ int main() {
 		expect_u("K-P1-7: dmlSinglePipeDetTarget default 0 -> 6", dmlSinglePipeDetTarget(0u), 6u);
 		expect_u("K-P1-7: dmlSinglePipeDetTarget preserves solved 8", dmlSinglePipeDetTarget(8u), 8u);
 		expect_u("K-P1-7: dmlSinglePipeDetTarget clamps 20 to single-pipe budget 9", dmlSinglePipeDetTarget(20u), 9u);
+	}
+
+	// 2560x1440 UEFI GOP boot -> 3840x2160@160Hz physical resolution switch bounds:
+	// Full-BAR admits 4K + synthesized refresh tiers when sameSizeOnly=false; Small-BAR and
+	// explicit sameSizeOnly=true reject 4K cleanly.
+	{
+		uint8_t edid4k160[128] {};
+		static constexpr uint8_t kHdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+		std::memcpy(edid4k160, kHdr, 8);
+		edid4k160[18] = 1; edid4k160[19] = 4;
+		// DTD #0 (preferred): 3840x2160@60 (533.25 MHz)
+		uint8_t *d0 = edid4k160 + 54;
+		const uint16_t clk4k = 53325u;
+		d0[0] = static_cast<uint8_t>(clk4k & 0xffu); d0[1] = static_cast<uint8_t>(clk4k >> 8);
+		d0[2] = 3840u & 0xffu; d0[3] = 160u & 0xffu; d0[4] = ((3840u >> 8) << 4) | (160u >> 8);
+		d0[5] = 2160u & 0xffu; d0[6] = 62u & 0xffu;  d0[7] = ((2160u >> 8) << 4) | (62u >> 8);
+		d0[8] = 48u; d0[9] = 32u; d0[10] = (3u << 4) | 5u; d0[17] = 0x1au;
+		// DTD #1: 2560x1440@60 (241.50 MHz)
+		uint8_t *d1 = edid4k160 + 72;
+		const uint16_t clk2k = 24150u;
+		d1[0] = static_cast<uint8_t>(clk2k & 0xffu); d1[1] = static_cast<uint8_t>(clk2k >> 8);
+		d1[2] = 2560u & 0xffu; d1[3] = 160u & 0xffu; d1[4] = ((2560u >> 8) << 4) | (160u >> 8);
+		d1[5] = 1440u & 0xffu; d1[6] = 41u & 0xffu;  d1[7] = ((1440u >> 8) << 4) | (41u >> 8);
+		d1[8] = 48u; d1[9] = 32u; d1[10] = (3u << 4) | 5u; d1[17] = 0x1au;
+		// Descriptor #2: Display Range Limits (0xFD): 48..160 Hz, 30..255 kHz (plus offset), maxClk 1600 MHz
+		uint8_t *rl = edid4k160 + 90;
+		rl[3] = 0xfdu;
+		rl[4] = 0x0cu; // H max +255 kHz (bits[3:2]=11 -> maxH = 97 + 255 = 352 kHz)
+		rl[5] = 48u;
+		rl[6] = 160u;
+		rl[7] = 30u;
+		rl[8] = 97u;
+		rl[9] = 160u; // 1600 MHz
+		fix_checksum(edid4k160);
+
+		const uint64_t bar0 = 0x7C00000000ull;
+		const BootConsolePlan fullPlan = planBootConsole(
+			bar0, 16ull << 30, bar0, 2560u, 1440u, 2560u * 4u);
+		const BootConsolePlan smallPlan = planBootConsole(
+			bar0, 256ull << 20, bar0, 2560u, 1440u, 2560u * 4u);
+		expect(fullPlan.valid && fullPlan.consoleLen == kMaxFullBarConsoleApertureBytes,
+		       "2560x1440 Full-BAR boot console reserves 64 MiB - 64 KiB aperture");
+		expect(smallPlan.valid && smallPlan.consoleLen < (16ull << 20),
+		       "2560x1440 Small-BAR boot console stays below 16 MiB");
+
+		ModeTable fullResize {};
+		buildModeTable(edid4k160, sizeof(edid4k160), fullPlan.width, fullPlan.height, fullPlan.rowBytes,
+		               &fullResize, 1600000000ULL, /*sameSizeOnly=*/false,
+		               /*synthesizeRefreshSteps=*/true, /*capToFramebuffer=*/true,
+		               /*maxApertureBytes=*/fullPlan.consoleLen);
+		uint32_t mode4k160 = 0u;
+		bool saw2k = false;
+		for (size_t i = 0u; i < fullResize.list.count; ++i) {
+			const auto &m = fullResize.list.modes[i];
+			if (m.timing.width == 2560u && m.timing.height == 1440u) saw2k = true;
+			if (m.timing.width == 3840u && m.timing.height == 2160u &&
+			    m.timing.refreshMilliHz() >= 158000u) {
+				mode4k160 = m.modeId;
+			}
+		}
+		expect(saw2k && mode4k160 != 0u,
+		       "Full-BAR 2560x1440 GOP console exposes both 2560x1440 and 3840x2160@160Hz when sameSizeOnly=false");
+		rdna4edidmodes::DetailedTiming bootAct {};
+		expect(modeForId(fullResize, static_cast<int32_t>(fullResize.activeModeId), &bootAct) &&
+		       bootAct.width == 2560u && bootAct.height == 1440u,
+		       "startup activeModeId stays anchored to 2560x1440 UEFI GOP raster until switch");
+		PixelSpec px4k {};
+		expect(pixelSpecForMode(fullResize, static_cast<int32_t>(mode4k160), 0, true, &px4k) &&
+		       px4k.activeWidth == 3840u && px4k.activeHeight == 2160u &&
+		       px4k.bytesPerRow == 15360u &&
+		       static_cast<uint64_t>(px4k.bytesPerRow) * px4k.activeHeight <= fullPlan.consoleLen,
+		       "3840x2160 PixelSpec pitch (15360 B) and plane bytes fit strictly inside Full-BAR consoleLen");
+
+		ModeTable lockedSize {};
+		buildModeTable(edid4k160, sizeof(edid4k160), fullPlan.width, fullPlan.height, fullPlan.rowBytes,
+		               &lockedSize, 1600000000ULL, /*sameSizeOnly=*/true,
+		               /*synthesizeRefreshSteps=*/true, /*capToFramebuffer=*/true,
+		               /*maxApertureBytes=*/fullPlan.consoleLen);
+		bool lockedHas4k = false;
+		for (size_t i = 0u; i < lockedSize.list.count; ++i) {
+			if (lockedSize.list.modes[i].timing.width == 3840u) lockedHas4k = true;
+		}
+		expect(!lockedHas4k, "sameSizeOnly=true opt-out drops 3840x2160 on 2560x1440 GOP console");
+
+		ModeTable smallResize {};
+		buildModeTable(edid4k160, sizeof(edid4k160), smallPlan.width, smallPlan.height, smallPlan.rowBytes,
+		               &smallResize, 1600000000ULL, /*sameSizeOnly=*/false,
+		               /*synthesizeRefreshSteps=*/true, /*capToFramebuffer=*/true,
+		               /*maxApertureBytes=*/smallPlan.consoleLen);
+		bool smallHas4k = false, smallHas2k = false;
+		for (size_t i = 0u; i < smallResize.list.count; ++i) {
+			if (smallResize.list.modes[i].timing.width == 3840u) smallHas4k = true;
+			if (smallResize.list.modes[i].timing.width == 2560u) smallHas2k = true;
+		}
+		expect(smallHas2k && !smallHas4k,
+		       "Small-BAR 2560x1440 GOP console strictly rejects 3840x2160 even with sameSizeOnly=false");
+	}
+
+	// Physical display dimensions from EDID DTD (mm) and base-block bytes 21..22 (cm) fallback.
+	{
+		uint8_t physEdid[256] {};
+		make_sample_edid(physEdid);
+		// Base block: 60 cm x 34 cm = 600 x 340 mm; DTD #0: 597 x 336 mm.
+		physEdid[21] = 60u;
+		physEdid[22] = 34u;
+		uint8_t *d = physEdid + 54;
+		d[12] = 597u & 0xffu;
+		d[13] = 336u & 0xffu;
+		d[14] = static_cast<uint8_t>(((597u >> 8) << 4) | (336u >> 8));
+		fix_checksum(physEdid);
+
+		ModeTable pt {};
+		buildModeTable(physEdid, sizeof(physEdid), 1920u, 1080u, 8192u, &pt);
+		ModeInfoSummary pmi {};
+		expect(modeInfoForId(pt, static_cast<int32_t>(pt.activeModeId), &pmi), "phys modeInfoForId succeeds");
+		expect_u("DTD physical width mm", pmi.imageWidthMm, 597u);
+		expect_u("DTD physical height mm", pmi.imageHeightMm, 336u);
+
+		// Zero DTD mm -> falls back to base-block cm * 10.
+		d[12] = 0u;
+		d[13] = 0u;
+		d[14] = 0u;
+		fix_checksum(physEdid);
+		ModeTable cmTbl {};
+		buildModeTable(physEdid, sizeof(physEdid), 1920u, 1080u, 8192u, &cmTbl);
+		ModeInfoSummary cmMi {};
+		expect(modeInfoForId(cmTbl, static_cast<int32_t>(cmTbl.activeModeId), &cmMi), "cm fallback modeInfoForId succeeds");
+		expect_u("EDID base cm width -> mm", cmMi.imageWidthMm, 600u);
+		expect_u("EDID base cm height -> mm", cmMi.imageHeightMm, 340u);
+	}
+
+	// Built-in HDR10 sibling mode IDs for DisplayID 2.0 (4K@160Hz) and synthesized CVT-RB2 (4K@144Hz):
+	// positive non-colliding IDs (bit 31 = 0), strictly gated on HDR10 caps + 30-bit depth,
+	// never marking HDR10 siblings Default, with exact DP/HDMI colorimetry and >165 MHz numLinks=2.
+	{
+		uint8_t edid3[384] {};
+		static constexpr uint8_t kHdr[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+		std::memcpy(edid3, kHdr, 8);
+		edid3[18] = 1; edid3[19] = 4;
+		edid3[20] = 0xb5u; // Digital DP, 10 bpc
+		edid3[126] = 2u;   // 2 extension blocks: CTA (block 1) + DisplayID 2.0 (block 2)
+		// Block 0 DTD #0 (preferred): 3840x2160@60 (533.25 MHz)
+		uint8_t *d0 = edid3 + 54;
+		const uint16_t clk4k60 = 53325u;
+		d0[0] = static_cast<uint8_t>(clk4k60 & 0xffu); d0[1] = static_cast<uint8_t>(clk4k60 >> 8);
+		d0[2] = 3840u & 0xffu; d0[3] = 160u & 0xffu; d0[4] = ((3840u >> 8) << 4) | (160u >> 8);
+		d0[5] = 2160u & 0xffu; d0[6] = 62u & 0xffu;  d0[7] = ((2160u >> 8) << 4) | (62u >> 8);
+		d0[8] = 48u; d0[9] = 32u; d0[10] = (3u << 4) | 5u; d0[17] = 0x1au;
+		// Block 0 Range Limits (0xFD): 48..160 Hz, maxH = 352 kHz, maxClk = 1600 MHz
+		uint8_t *rl = edid3 + 72;
+		rl[3] = 0xfdu; rl[4] = 0x0cu; rl[5] = 48u; rl[6] = 160u;
+		rl[7] = 30u;   rl[8] = 97u;   rl[9] = 160u;
+		fix_checksum(edid3);
+
+		// Block 1 CTA-861: VIC 118 (4K@120Hz) + BT.2020 RGB + HDR10 Static Metadata (PQ + SMD Type 1).
+		uint8_t *cta = edid3 + 128;
+		cta[0] = 0x02u; cta[1] = 0x03u; cta[3] = 0xf1u;
+		size_t p = 4u;
+		cta[p++] = 0x41u; cta[p++] = 118u;                                   // Video DB: VIC 118
+		cta[p++] = 0xe3u; cta[p++] = 0x05u; cta[p++] = 0xc0u; cta[p++] = 0u; // Colorimetry DB: BT2020 RGB
+		cta[p++] = 0xe6u; cta[p++] = 0x06u; cta[p++] = 0x05u; cta[p++] = 0x01u;
+		cta[p++] = 0x60u; cta[p++] = 0x60u; cta[p++] = 0x04u;                // HDR SMD DB: PQ + SMD1
+		cta[2] = static_cast<uint8_t>(p);
+		fix_checksum(cta);
+
+		// Block 2 DisplayID 2.0 Type VII (0x22): 3840x2160@160Hz (1408 MHz = 4000*2200*160).
+		uint8_t *did = edid3 + 256;
+		did[0] = 0x70u; did[1] = 0x20u; did[2] = 23u; did[3] = 0x05u; did[4] = 0x00u;
+		did[5] = 0x22u; did[6] = 0x02u; did[7] = 20u;
+		const uint32_t pclkUnits = 1408000u - 1u;
+		did[8]  = static_cast<uint8_t>(pclkUnits & 0xffu);
+		did[9]  = static_cast<uint8_t>((pclkUnits >> 8) & 0xffu);
+		did[10] = static_cast<uint8_t>((pclkUnits >> 16) & 0xffu);
+		did[11] = 0x04u; // progressive
+		const uint32_t wM1 = 3839u, hbM1 = 159u, hsoPol = 47u | 0x8000u, hswM1 = 31u;
+		const uint32_t hM1 = 2159u, vbM1 = 39u,  vsoPol = 2u,            vswM1 = 4u;
+		did[12] = wM1 & 0xffu;    did[13] = (wM1 >> 8) & 0xffu;
+		did[14] = hbM1 & 0xffu;   did[15] = (hbM1 >> 8) & 0xffu;
+		did[16] = hsoPol & 0xffu; did[17] = (hsoPol >> 8) & 0xffu;
+		did[18] = hswM1 & 0xffu;  did[19] = (hswM1 >> 8) & 0xffu;
+		did[20] = hM1 & 0xffu;    did[21] = (hM1 >> 8) & 0xffu;
+		did[22] = vbM1 & 0xffu;   did[23] = (vbM1 >> 8) & 0xffu;
+		did[24] = vsoPol & 0xffu; did[25] = (vsoPol >> 8) & 0xffu;
+		did[26] = vswM1 & 0xffu;  did[27] = (vswM1 >> 8) & 0xffu;
+		uint32_t innerSum = 0u;
+		for (size_t k = 1u; k < 28u; ++k) innerSum += did[k];
+		did[28] = static_cast<uint8_t>((256u - (innerSum & 0xffu)) & 0xffu);
+		fix_checksum(did);
+
+		rdna4edidmodes::CtaColorCaps ctaCaps {};
+		rdna4edidmodes::parseCtaColorCaps(edid3, sizeof(edid3), &ctaCaps);
+		const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(edid3, sizeof(edid3));
+		expect_u("3-block EDID reports 10 bpc", sinkBpc, 10u);
+		expect(ctaHdr10Supported(ctaCaps), "3-block EDID parses CTA HDR10 caps");
+
+		// Capability gate matrix: only full HDR10 + 30-bit + >=10 bpc enables built-in HDR10 siblings.
+		const rdna4edidmodes::CtaColorCaps sdrCta {};
+		rdna4edidmodes::CtaColorCaps noPqCta = ctaCaps; noPqCta.eotfMask = 0x01u;
+		rdna4edidmodes::CtaColorCaps noBtCta = ctaCaps; noBtCta.bt2020rgb = false;
+		rdna4edidmodes::CtaColorCaps noSmdCta = ctaCaps; noSmdCta.smdMask = 0u;
+		expect(allowBuiltinHdr10ForCaps(true, true, true, ctaCaps, 10u, 10u),
+		       "allowBuiltinHdr10ForCaps enables when all HDR10 + 30-bit gates pass");
+		expect(!allowBuiltinHdr10ForCaps(true, true, true, sdrCta, 10u, 10u),
+		       "10-bit SDR-only sink emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, true, true, noPqCta, 10u, 10u),
+		       "missing PQ EOTF emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, true, true, noBtCta, 10u, 10u),
+		       "missing BT.2020 RGB emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, true, true, noSmdCta, 10u, 10u),
+		       "missing SMD Type 1 emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, true, true, ctaCaps, 8u, 10u),
+		       "8-bit sink emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, true, true, ctaCaps, 10u, 8u),
+		       "garnet-linkbpc=8 emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, true, false, ctaCaps, 10u, 10u),
+		       "garnet-fb30=0 emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(false, true, true, ctaCaps, 10u, 10u),
+		       "garnet-hdradv=0 emits 0 built-in HDR10 siblings");
+		expect(!allowBuiltinHdr10ForCaps(true, false, true, ctaCaps, 10u, 10u),
+		       "garnet-hdr10=0 emits 0 built-in HDR10 siblings");
+
+		ModeTable hdrTbl {};
+		buildModeTable(edid3, sizeof(edid3), 3840u, 2160u, 3840u * 4u, &hdrTbl,
+		               1600000000ULL, /*sameSizeOnly=*/false, /*synthesizeRefreshSteps=*/true,
+		               /*capToFramebuffer=*/true, kMaxFullBarConsoleApertureBytes,
+		               /*allowBuiltinHdr10=*/true);
+
+		uint32_t idEdid60 = 0u, idVic120 = 0u, idDid160 = 0u, idCvt144 = 0u;
+		size_t eligibleCount = 0u;
+		for (size_t i = 0u; i < hdrTbl.list.count; ++i) {
+			const auto &m = hdrTbl.list.modes[i];
+			if (modeEligibleForBuiltinHdr10(m.timing)) ++eligibleCount;
+			const uint32_t hz = m.timing.refreshMilliHz();
+			if (m.timing.source == rdna4edidmodes::SourceEdid && hz >= 59000u && hz <= 61000u) idEdid60 = m.modeId;
+			if (m.timing.source == rdna4edidmodes::SourceCtaVic && hz >= 119000u && hz <= 121000u) idVic120 = m.modeId;
+			if (m.timing.source == rdna4edidmodes::SourceDisplayId && hz >= 159000u && hz <= 161000u) idDid160 = m.modeId;
+			if (m.timing.source == rdna4edidmodes::SourceCvtRb2 && hz >= 143000u && hz <= 145000u) idCvt144 = m.modeId;
+		}
+		expect(idEdid60 != 0u && idVic120 != 0u && idDid160 != 0u && idCvt144 != 0u,
+		       "3-block EDID table contains 4K@60 (EDID), 4K@120 (CTA VIC), 4K@160 (DisplayID), and 4K@144 (CVT-RB2)");
+
+		const size_t totalCnt = displayModeCount(hdrTbl);
+		expect_u("displayModeCount = base + eligible DisplayID/CVT-RB2 HDR10 siblings",
+		         totalCnt, hdrTbl.list.count + eligibleCount);
+
+		int32_t ids[128] {};
+		const size_t copied = copyDisplayModeIds(hdrTbl, ids, 128u);
+		expect_u("copyDisplayModeIds writes exact displayModeCount entries", copied, totalCnt);
+		bool sawHdr160 = false, sawHdr144 = false, sawHdr60 = false, sawHdr120 = false, allPositiveUnique = true;
+		for (size_t i = 0u; i < copied; ++i) {
+			if (ids[i] <= 0 || (static_cast<uint32_t>(ids[i]) & kDetailedTimingModeIdBit) != 0u) {
+				allPositiveUnique = false;
+			}
+			for (size_t j = i + 1u; j < copied; ++j) {
+				if (ids[i] == ids[j]) allPositiveUnique = false;
+			}
+			if (static_cast<uint32_t>(ids[i]) == builtinHdr10SiblingId(idDid160)) sawHdr160 = true;
+			if (static_cast<uint32_t>(ids[i]) == builtinHdr10SiblingId(idCvt144)) sawHdr144 = true;
+			if (static_cast<uint32_t>(ids[i]) == builtinHdr10SiblingId(idEdid60)) sawHdr60 = true;
+			if (static_cast<uint32_t>(ids[i]) == builtinHdr10SiblingId(idVic120)) sawHdr120 = true;
+		}
+		expect(allPositiveUnique, "all built-in SDR and HDR10 mode IDs are positive, unique, and bit31=0");
+		expect(sawHdr160 && sawHdr144, "4K@160Hz (DisplayID) and 4K@144Hz (CVT-RB2) emit HDR10 sibling IDs");
+		expect(!sawHdr60 && !sawHdr120, "Block 0 EDID and Block 1 CTA VIC modes do NOT emit duplicate built-in HDR10 siblings");
+
+		// Probe non-eligible sibling IDs: must fail closed across all lookup helpers.
+		const int32_t badEdidHdr = static_cast<int32_t>(builtinHdr10SiblingId(idEdid60));
+		const int32_t badVicHdr  = static_cast<int32_t>(builtinHdr10SiblingId(idVic120));
+		expect(!modeForId(hdrTbl, badEdidHdr, nullptr) && !modeIsHdr10(hdrTbl, badEdidHdr) &&
+		       !modeForId(hdrTbl, badVicHdr, nullptr) && !modeIsHdr10(hdrTbl, badVicHdr),
+		       "non-DisplayID/non-CVT sibling IDs fail closed");
+
+		// Verify 4K@160Hz and 4K@144Hz HDR10 sibling pairing (geometry match + flags + depth + pixelSpec).
+		const uint32_t checkPairs[2] = { idDid160, idCvt144 };
+		for (uint32_t baseId : checkPairs) {
+			const int32_t sdrId = static_cast<int32_t>(baseId);
+			const int32_t hdrId = static_cast<int32_t>(builtinHdr10SiblingId(baseId));
+			expect(!modeIsHdr10(hdrTbl, sdrId) && modeIsHdr10(hdrTbl, hdrId),
+			       "built-in SDR base is non-HDR10 and sibling is HDR10");
+
+			TimingSpec tsSdr {}, tsHdr {};
+			expect(timingSpecForMode(hdrTbl, sdrId, &tsSdr) && timingSpecForMode(hdrTbl, hdrId, &tsHdr),
+			       "timingSpecForMode resolves both SDR base and HDR10 sibling");
+			expect(tsSdr.pixelClockHz == tsHdr.pixelClockHz &&
+			       tsSdr.hActive == tsHdr.hActive && tsSdr.hBlank == tsHdr.hBlank &&
+			       tsSdr.hSyncOffset == tsHdr.hSyncOffset && tsSdr.hSyncWidth == tsHdr.hSyncWidth &&
+			       tsSdr.vActive == tsHdr.vActive && tsSdr.vBlank == tsHdr.vBlank &&
+			       tsSdr.vSyncOffset == tsHdr.vSyncOffset && tsSdr.vSyncWidth == tsHdr.vSyncWidth &&
+			       tsSdr.hPositive == tsHdr.hPositive && tsSdr.vPositive == tsHdr.vPositive,
+			       "HDR10 sibling timing is bit-identical to SDR base for DetailedTimingsEqual");
+			expect_u("4K high-refresh built-in timing uses numLinks=2", builtinTimingNumLinks(tsHdr.pixelClockHz), 2u);
+
+			ModeInfoSummary miHdr {};
+			expect(modeInfoForId(hdrTbl, hdrId, &miHdr, /*allow30=*/true),
+			       "modeInfoForId resolves HDR10 sibling");
+			expect_u("HDR10 sibling nominalWidth = 3840", miHdr.nominalWidth, 3840u);
+			expect_u("HDR10 sibling nominalHeight = 2160", miHdr.nominalHeight, 2160u);
+			expect_u("HDR10 sibling maxDepthIndex = 1", miHdr.maxDepthIndex, 1u);
+			expect((miHdr.flags & 0x4u) == 0u, "HDR10 sibling NEVER sets kDisplayModeDefaultFlag");
+			expect((miHdr.flags & 0x02000000u) != 0u, "native 4K HDR10 sibling sets kDisplayModeNativeFlag");
+
+			PixelSpec pxHdr {};
+			expect(pixelSpecForMode(hdrTbl, hdrId, 1, true, &pxHdr, /*allow30=*/true) &&
+			       pxHdr.bitsPerComponent == 10u && pxHdr.activeWidth == 3840u && pxHdr.activeHeight == 2160u,
+			       "pixelSpecForMode accepts 10-bit depth=1 on HDR10 sibling");
+		}
+		expect_u("<=165 MHz built-in timing uses numLinks=1", builtinTimingNumLinks(148500000ULL), 1u);
+		expect_u("165 MHz exact boundary uses numLinks=1", builtinTimingNumLinks(165000000ULL), 1u);
+		expect_u(">165 MHz built-in timing uses numLinks=2", builtinTimingNumLinks(165000001ULL), 2u);
+
+		// Verify exact DP vs HDMI built-in wire colorimetry and dynamic range.
+		const TimingColorInfo dpSdr10  = builtinTimingColorInfo(10u, /*isDp=*/true,  /*hdr10=*/false);
+		const TimingColorInfo dpHdr10  = builtinTimingColorInfo(10u, /*isDp=*/true,  /*hdr10=*/true);
+		const TimingColorInfo hdmiSdr8 = builtinTimingColorInfo(8u,  /*isDp=*/false, /*hdr10=*/false);
+		const TimingColorInfo hdmiHdr  = builtinTimingColorInfo(10u, /*isDp=*/false, /*hdr10=*/true);
+		expect(dpSdr10.pixelEncoding == 0x0001u && dpSdr10.bitsPerColorComponent == 0x0004u &&
+		       dpSdr10.colorimetry == 0x0001u && dpSdr10.dynamicRange == 0x0001u,
+		       "DP 10-bit built-in SDR reports RGB444 / 10bpc / NativeRGB / SDR");
+		expect(dpHdr10.pixelEncoding == 0x0001u && dpHdr10.bitsPerColorComponent == 0x0004u &&
+		       dpHdr10.colorimetry == 0x0001u && dpHdr10.dynamicRange == 0x0002u,
+		       "DP built-in HDR10 reports RGB444 / 10bpc / NativeRGB / HDR10");
+		expect(hdmiSdr8.pixelEncoding == 0x0001u && hdmiSdr8.bitsPerColorComponent == 0x0002u &&
+		       hdmiSdr8.colorimetry == 0x0080u && hdmiSdr8.dynamicRange == 0x0001u,
+		       "HDMI 8-bit built-in SDR reports RGB444 / 8bpc / BT709 / SDR");
+		expect(hdmiHdr.pixelEncoding == 0x0001u && hdmiHdr.bitsPerColorComponent == 0x0004u &&
+		       hdmiHdr.colorimetry == 0x0100u && hdmiHdr.dynamicRange == 0x0002u,
+		       "HDMI built-in HDR10 reports RGB444 / 10bpc / BT2020 / HDR10");
+
+		// Disabled gate (SDR monitor / escape hatch): 0 HDR10 siblings exposed and sibling lookup rejected.
+		ModeTable sdrOnlyTbl {};
+		buildModeTable(edid3, sizeof(edid3), 3840u, 2160u, 3840u * 4u, &sdrOnlyTbl,
+		               1600000000ULL, /*sameSizeOnly=*/false, /*synthesizeRefreshSteps=*/true,
+		               /*capToFramebuffer=*/true, kMaxFullBarConsoleApertureBytes,
+		               /*allowBuiltinHdr10=*/false);
+		expect_u("disabled gate emits 0 built-in HDR10 siblings",
+		         displayModeCount(sdrOnlyTbl), sdrOnlyTbl.list.count);
+		expect(!modeForId(sdrOnlyTbl, static_cast<int32_t>(builtinHdr10SiblingId(idDid160)), nullptr) &&
+		       !modeIsHdr10(sdrOnlyTbl, static_cast<int32_t>(builtinHdr10SiblingId(idDid160))),
+		       "disabled gate rejects built-in HDR10 sibling ID");
+
+		// Built-in timing wire-info gating: only DisplayID / CVT-RB2 modes (when allowBuiltinHdr10 is active)
+		// emit CoreDisplay wire colorimetry (NativeRGB/BT709/BT2020) and >165 MHz numLinks=2. Standard
+		// EDID/CTA/Console built-in modes keep legacy numLinks=1 + SDR/sRGB (0x0002) from live linkBpc so
+		// they never shadow CoreDisplay's installed 0x80001xxx catalog (including Default 0x80001000).
+		expect_u("activeModeId selects Block 0 4K@60Hz DTD", hdrTbl.activeModeId, idEdid60);
+		ModeInfoSummary miActive {};
+		expect(modeInfoForId(hdrTbl, static_cast<int32_t>(idEdid60), &miActive, /*allow30=*/true) &&
+		       (miActive.flags & 0x4u) != 0u && (miActive.flags & 0x02000000u) != 0u,
+		       "activeModeId carries Default (0x4) and Native flags in modeInfoForId");
+
+		BuiltinTimingWireInfo wEdid60Dp {}, wEdid60Hdmi {}, wVic120Dp {}, wEdid60Link10 {};
+		expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(idEdid60),
+		                                    10u, 8u, 10u, /*canUpgradeLinkBpc=*/true, /*isDp=*/true, &wEdid60Dp),
+		       "builtinTimingWireInfoForMode resolves Block 0 EDID 4K@60Hz (DP)");
+		expect(wEdid60Dp.numLinks == 1u &&
+		       wEdid60Dp.color.pixelEncoding == 0x0001u &&
+		       wEdid60Dp.color.bitsPerColorComponent == 0x0002u &&
+		       wEdid60Dp.color.colorimetry == 0x0002u &&
+		       wEdid60Dp.color.dynamicRange == 0x0001u,
+		       "Block 0 EDID 4K@60Hz keeps legacy numLinks=1 / 8bpc / sRGB / SDR (never shadows 0x80001000)");
+		expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(idEdid60),
+		                                    10u, 8u, 10u, /*canUpgradeLinkBpc=*/true, /*isDp=*/false, &wEdid60Hdmi) &&
+		       wEdid60Hdmi.numLinks == 1u && wEdid60Hdmi.color.colorimetry == 0x0002u,
+		       "Block 0 EDID 4K@60Hz on HDMI also keeps legacy numLinks=1 / sRGB (never shadows HDMI BT709)");
+		expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(idEdid60),
+		                                    10u, 10u, 10u, /*canUpgradeLinkBpc=*/true, /*isDp=*/true, &wEdid60Link10) &&
+		       wEdid60Link10.numLinks == 1u && wEdid60Link10.color.bitsPerColorComponent == 0x0004u &&
+		       wEdid60Link10.color.colorimetry == 0x0002u,
+		       "Block 0 EDID 4K@60Hz at 10-bpc link still keeps numLinks=1 / sRGB");
+		expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(idVic120),
+		                                    10u, 8u, 10u, /*canUpgradeLinkBpc=*/true, /*isDp=*/true, &wVic120Dp) &&
+		       wVic120Dp.numLinks == 1u && wVic120Dp.color.bitsPerColorComponent == 0x0002u &&
+		       wVic120Dp.color.colorimetry == 0x0002u && wVic120Dp.color.dynamicRange == 0x0001u,
+		       "CTA VIC 118 4K@120Hz keeps legacy numLinks=1 / sRGB (preserves installed 4K@120Hz SDR+HDR10)");
+
+		// Console-fallback built-in mode also keeps legacy numLinks=1 / sRGB.
+		ModeTable consTbl {};
+		buildModeTable(nullptr, 0u, 3840u, 2160u, 3840u * 4u, &consTbl,
+		               1600000000ULL, false, false, true, kMaxFullBarConsoleApertureBytes,
+		               /*allowBuiltinHdr10=*/true);
+		BuiltinTimingWireInfo wCons {};
+		expect(builtinTimingWireInfoForMode(consTbl, 1, 10u, 8u, 10u, true, true, &wCons) &&
+		       wCons.numLinks == 1u && wCons.color.colorimetry == 0x0002u && wCons.color.dynamicRange == 0x0001u,
+		       "console fallback mode keeps legacy numLinks=1 / sRGB");
+
+		// DisplayID 2.0 (4K@160Hz) and CVT-RB2 (4K@144Hz) SDR + HDR10 siblings populate full wire format.
+		const uint32_t wirePairs[2] = { idDid160, idCvt144 };
+		for (uint32_t baseId : wirePairs) {
+			BuiltinTimingWireInfo wSdrDp {}, wHdrDp {}, wSdrHdmi {}, wHdrHdmi {};
+			expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(baseId),
+			                                    10u, 8u, 10u, true, true, &wSdrDp) &&
+			       wSdrDp.numLinks == 2u && wSdrDp.color.pixelEncoding == 0x0001u &&
+			       wSdrDp.color.bitsPerColorComponent == 0x0004u &&
+			       wSdrDp.color.colorimetry == 0x0001u && wSdrDp.color.dynamicRange == 0x0001u,
+			       "DisplayID/CVT-RB2 SDR base populates DP numLinks=2 / 10bpc / NativeRGB / SDR");
+			expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(builtinHdr10SiblingId(baseId)),
+			                                    10u, 8u, 10u, true, true, &wHdrDp) &&
+			       wHdrDp.numLinks == 2u && wHdrDp.color.pixelEncoding == 0x0001u &&
+			       wHdrDp.color.bitsPerColorComponent == 0x0004u &&
+			       wHdrDp.color.colorimetry == 0x0001u && wHdrDp.color.dynamicRange == 0x0002u,
+			       "DisplayID/CVT-RB2 HDR10 sibling populates DP numLinks=2 / 10bpc / NativeRGB / HDR10");
+			expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(baseId),
+			                                    10u, 8u, 10u, true, false, &wSdrHdmi) &&
+			       wSdrHdmi.numLinks == 2u && wSdrHdmi.color.colorimetry == 0x0080u &&
+			       wSdrHdmi.color.dynamicRange == 0x0001u,
+			       "DisplayID/CVT-RB2 SDR base populates HDMI numLinks=2 / BT709 / SDR");
+			expect(builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(builtinHdr10SiblingId(baseId)),
+			                                    10u, 8u, 10u, true, false, &wHdrHdmi) &&
+			       wHdrHdmi.numLinks == 2u && wHdrHdmi.color.colorimetry == 0x0100u &&
+			       wHdrHdmi.color.dynamicRange == 0x0002u,
+			       "DisplayID/CVT-RB2 HDR10 sibling populates HDMI numLinks=2 / BT2020 / HDR10");
+		}
+
+		// When allowBuiltinHdr10 is disabled, DisplayID/CVT-RB2 also stay on pre-sibling legacy wire format;
+		// installed mode IDs (0x80001xxx) and unknown IDs fail closed.
+		BuiltinTimingWireInfo wDidSdrOnly {};
+		expect(builtinTimingWireInfoForMode(sdrOnlyTbl, static_cast<int32_t>(idDid160),
+		                                    10u, 8u, 10u, true, true, &wDidSdrOnly) &&
+		       wDidSdrOnly.numLinks == 1u && wDidSdrOnly.color.colorimetry == 0x0002u &&
+		       wDidSdrOnly.color.bitsPerColorComponent == 0x0002u,
+		       "allowBuiltinHdr10=false keeps DisplayID modes on legacy numLinks=1 / sRGB");
+
+		InstalledMode inst4k60 {};
+		inst4k60.modeId = 0x80001000u;
+		inst4k60.timing = hdrTbl.list.modes[0].timing;
+		expect(upsertInstalledMode(hdrTbl, inst4k60), "upsert installed 0x80001000");
+		BuiltinTimingWireInfo wUnused {};
+		expect(!builtinTimingWireInfoForMode(hdrTbl, static_cast<int32_t>(0x80001000u),
+		                                     10u, 8u, 10u, true, true, &wUnused) &&
+		       !builtinTimingWireInfoForMode(hdrTbl, 9999, 10u, 8u, 10u, true, true, &wUnused),
+		       "builtinTimingWireInfoForMode rejects installed and unknown mode IDs");
+	}
+
+	// Default-on garnet-scaler (kIOFBScalerInfoKey + scaled InstalledMode validation & echo):
+	// enabled by default when desktop Metal is backed (`garnet-scaler=0` disables), exposes 7680x4320
+	// up/down-sample caps without StretchOnly, accepts CoreDisplay scale-resolutions-4k modes
+	// (3008x1692..6720x3780) on 3840x2160 wire timing, reports scaled nominalWidth/Height while
+	// keeping pixelSpecForMode bound to physical hActive x vActive.
+	{
+		expect(scaler_enabled(false, 0u), "garnet-scaler default ON when absent (val=0)");
+		expect(scaler_enabled(false, 1u), "garnet-scaler default ON when absent (val=1)");
+		expect(!scaler_enabled(true, 0u), "garnet-scaler=0 disables scaler");
+		expect(scaler_enabled(true, 1u), "garnet-scaler=1 keeps scaler enabled");
+
+		const ScalerInfoSpec sc = buildScalerInfoSpec();
+		expect_u("IODisplayScalerInformation version == 0", sc.version, 0u);
+		expect_u("IODisplayScalerInformation features == UpSample|DownSample (0x6)", sc.scalerFeatures, 0x6u);
+		expect((sc.scalerFeatures & 0x1u) == 0u, "IODisplayScalerInformation never sets StretchOnly (0x1)");
+		expect((sc.scalerFeatures & 0x30u) == 0u, "IODisplayScalerInformation never advertises Inset/Rotate");
+		expect_u("IODisplayScalerInformation maxHorizontalPixels == 7680", sc.maxHorizontalPixels, 7680u);
+		expect_u("IODisplayScalerInformation maxVerticalPixels == 4320", sc.maxVerticalPixels, 4320u);
+		expect_u("kMaxInstalledModes raised to 512", kMaxInstalledModes, 512u);
+
+		DetailedTimingValidationCaps vcaps {};
+		vcaps.maxPixelClockHz        = 2720000000ULL;
+		vcaps.maxApertureBytes       = kMaxFullBarConsoleApertureBytes; // 63.875 MiB (< 6016x3384 77.66 MiB!)
+		vcaps.consoleWidth           = 3840u;
+		vcaps.consoleHeight          = 2160u;
+		vcaps.consoleRowBytes        = 3840u * 4u;
+		vcaps.supportedPixelEncoding = 0x0001u;
+		vcaps.supportedBpc           = 0x0006u;
+		vcaps.supportedColorimetry   = kRangeColorimetrySdrBase | 0x0100u;
+		vcaps.supportedDynamicRange  = 0x0003u;
+		vcaps.allow30Bit             = true;
+		vcaps.dscSupported           = true;
+		vcaps.allowScaledModes       = false;
+
+		DetailedTimingCandidate sc5k {};
+		sc5k.modeId                = 0x80001100u;
+		sc5k.horizontalScaled      = 5120u;
+		sc5k.verticalScaled        = 2880u;
+		sc5k.scalerFlags           = 0u;
+		sc5k.pixelClockHz          = 1188000000ULL;
+		sc5k.hActive               = 3840u; sc5k.hBlank = 560u; sc5k.hSyncOffset = 176u; sc5k.hSyncWidth = 88u;
+		sc5k.vActive               = 2160u; sc5k.vBlank = 90u;  sc5k.vSyncOffset = 8u;   sc5k.vSyncWidth = 10u;
+		sc5k.hSyncConfig           = 1u;    sc5k.vSyncConfig = 1u;
+		sc5k.numLinks              = 2u;
+		sc5k.pixelEncoding         = 0x0001u;
+		sc5k.bitsPerColorComponent = 0x0004u;
+		sc5k.colorimetry           = 0x0001u; // DP NativeRGB
+		sc5k.dynamicRange          = 0x0001u; // SDR
+
+		InstalledMode im {};
+		expect(!validateDetailedTimingCandidate(sc5k, vcaps, &im),
+		       "garnet-scaler=0 (kill switch) rejects 5120x2880 scaled mode on 3840x2160");
+
+		// Default-on enabled: accept 3008x1692 (upsample), 5120x2880, 6016x3384, 6720x3780 (downsample)
+		// including HDR10 scaled variants, while still binding aperture & pixelSpec to 3840x2160!
+		vcaps.allowScaledModes = true;
+		const uint32_t scaledPairs[][2] = {
+			{ 3008u, 1692u },
+			{ 5120u, 2880u },
+			{ 6016u, 3384u },
+			{ 6720u, 3780u },
+		};
+		ModeTable scTbl {};
+		uint8_t dummyEdid[128] {};
+		buildModeTable(dummyEdid, 0u, 3840u, 2160u, 3840u * 4u, &scTbl,
+		               2720000000ULL, false, false, true, kMaxFullBarConsoleApertureBytes,
+		               false, /*allowScaledModes=*/true);
+		expect(scTbl.allowScaledModes, "buildModeTable stores allowScaledModes=true");
+
+		uint32_t nextId = 0x80001100u;
+		for (const auto &pair : scaledPairs) {
+			DetailedTimingCandidate c = sc5k;
+			c.modeId = nextId++;
+			c.horizontalScaled = pair[0];
+			c.verticalScaled   = pair[1];
+			InstalledMode outSdr {};
+			expect(validateDetailedTimingCandidate(c, vcaps, &outSdr),
+			       "garnet-scaler=1 accepts scale-resolutions-4k SDR scaled mode within 64 MiB physical aperture");
+			expect(outSdr.isScaled() &&
+			       outSdr.horizontalScaled == pair[0] && outSdr.verticalScaled == pair[1] &&
+			       outSdr.nominalWidth() == pair[0] && outSdr.nominalHeight() == pair[1] &&
+			       outSdr.timing.width == 3840u && outSdr.timing.height == 2160u,
+			       "scaled InstalledMode preserves horizontalScaled/verticalScaled and physical 3840x2160 timing");
+			expect(upsertInstalledMode(scTbl, outSdr), "upsert scaled SDR InstalledMode succeeds");
+
+			ModeInfoSummary mi {};
+			expect(modeInfoForId(scTbl, static_cast<int32_t>(outSdr.modeId), &mi, /*allow30=*/true),
+			       "modeInfoForId resolves scaled InstalledMode");
+			expect_u("scaled modeInfoForId nominalWidth matches horizontalScaled", mi.nominalWidth, pair[0]);
+			expect_u("scaled modeInfoForId nominalHeight matches verticalScaled", mi.nominalHeight, pair[1]);
+			expect((mi.flags & 0x02000000u) == 0u && (mi.flags & 0x4u) == 0u,
+			       "scaled InstalledMode is neither Native nor Default");
+
+			PixelSpec px {};
+			expect(pixelSpecForMode(scTbl, static_cast<int32_t>(outSdr.modeId), 1, true, &px, /*allow30=*/true),
+			       "pixelSpecForMode resolves scaled InstalledMode");
+			expect_u("scaled pixelSpec activeWidth stays physical 3840", px.activeWidth, 3840u);
+			expect_u("scaled pixelSpec activeHeight stays physical 2160", px.activeHeight, 2160u);
+			expect(static_cast<uint64_t>(px.bytesPerPlane) <= kMaxFullBarConsoleApertureBytes,
+			       "scaled pixelSpec plane bytes stay within 64 MiB physical aperture");
+
+			// Paired scaled HDR10 variant (dynamicRange=2) also accepted and marked HDR10.
+			c.modeId = nextId++;
+			c.dynamicRange = 0x0002u;
+			InstalledMode outHdr {};
+			expect(validateDetailedTimingCandidate(c, vcaps, &outHdr) && outHdr.isHdr10() &&
+			       upsertInstalledMode(scTbl, outHdr) &&
+			       modeIsHdr10(scTbl, static_cast<int32_t>(outHdr.modeId)) &&
+			       !modeIsHdr10(scTbl, static_cast<int32_t>(outSdr.modeId)),
+			       "scaled HDR10 variant validated and distinguished from scaled SDR");
+		}
+
+		// Reject rotation, non-zero insets, half-scaled axes, out-of-range scaled dimensions, and interlaced.
+		DetailedTimingCandidate bad = sc5k;
+		bad.scalerFlags = 0x10u; // kIOScaleSwapAxes / rotate
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects rotation flags");
+		bad = sc5k; bad.scalerFlags = 0x20u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects invertX rotation flag");
+		bad = sc5k; bad.horizontalScaledInset = 16u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects horizontalScaledInset");
+		bad = sc5k; bad.verticalScaledInset = 8u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects verticalScaledInset");
+		bad = sc5k; bad.verticalScaled = 0u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects half-specified verticalScaled=0");
+		bad = sc5k; bad.horizontalScaled = 8192u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects horizontalScaled > 7680");
+		bad = sc5k; bad.verticalScaled = 4800u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects verticalScaled > 4320");
+		bad = sc5k; bad.signalConfig = 0x4u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im), "scaled mode rejects interlaced timing");
+		// 1:1 horizontalScaled==hActive with kIOScaleStretchToFit allowed when scaler enabled, rejected when off or unscaled 0x0.
+		DetailedTimingCandidate oneToOne = sc5k;
+		oneToOne.horizontalScaled = 3840u; oneToOne.verticalScaled = 2160u; oneToOne.scalerFlags = 0x1u;
+		expect(validateDetailedTimingCandidate(oneToOne, vcaps, &im) && !im.isScaled(),
+		       "garnet-scaler=1 accepts 1:1 stretch flag as unscaled mode");
+		DetailedTimingValidationCaps vcapsOff = vcaps;
+		vcapsOff.allowScaledModes = false;
+		expect(!validateDetailedTimingCandidate(oneToOne, vcapsOff, &im),
+		       "garnet-scaler=0 rejects 1:1 stretch flag");
+		bad = sc5k; bad.horizontalScaled = 0u; bad.verticalScaled = 0u; bad.scalerFlags = 0x1u;
+		expect(!validateDetailedTimingCandidate(bad, vcaps, &im),
+		       "scalerFlags=0x1 rejected when horizontalScaled/verticalScaled are 0");
+
+		// Verify 512-mode installed table capacity (>256 modes without truncation).
+		clearInstalledModes(scTbl);
+		for (uint32_t k = 0u; k < 320u; ++k) {
+			InstalledMode m {};
+			m.modeId = 0x80002000u + k;
+			m.timing.width = 3840u; m.timing.height = 2160u;
+			expect(upsertInstalledMode(scTbl, m), "upsertInstalledMode accepts >256 scaled+HDR modes up to 512");
+		}
+		expect_u("installedCount reaches 320 without 256 truncation", scTbl.installedCount, 320u);
+
+		// Small-BAR (256 MiB ReBAR OFF, fullBar == false) scaled HiDPI backing guard:
+		// Full-BAR stays unchanged; Small-BAR suppresses scaled backing stores with
+		// sw * 4 > 16384 or backing dimensions exceeding DisplayPipe copy/aperture bounds.
+		expect(!isFullBarDisplayAperture(kSmallBarMaxBytes), "256 MiB BAR0 is Small-BAR");
+		expect(isFullBarDisplayAperture(512ull << 20), "512 MiB BAR0 is Full-BAR");
+		expect(scaledBackingAllowedForBar(true, 6720u, 3780u, 3840u, 2160u, 3840u, 2160u, kMaxFullBarConsoleApertureBytes),
+		       "Full-BAR allows 6720x3780 scaled HiDPI backing unchanged");
+		expect(scaledBackingAllowedForBar(false, 4096u, 2160u, 4096u, 2160u, 4096u, 2160u, 64ull << 20),
+		       "Small-BAR allows exact 4096*4 == 16384 row boundary when within copy bounds");
+		expect(!scaledBackingAllowedForBar(false, 4097u, 2160u, 5120u, 2880u, 5120u, 2880u, 64ull << 20),
+		       "Small-BAR rejects 4097*4 == 16388 exceeding DisplayPipe 16384-byte scratch row");
+
+		const ScalerInfoSpec scFull = buildScalerInfoSpec(true, 2560u, 1440u);
+		expect_u("Full-BAR ScalerInfoSpec keeps full 7680 horizontal cap", scFull.maxHorizontalPixels, 7680u);
+		expect_u("Full-BAR ScalerInfoSpec keeps full 4320 vertical cap", scFull.maxVerticalPixels, 4320u);
+		const ScalerInfoSpec scSmall = buildScalerInfoSpec(false, 3840u, 2160u);
+		expect_u("Small-BAR ScalerInfoSpec caps horizontal pixels to console/4096", scSmall.maxHorizontalPixels, 3840u);
+		expect_u("Small-BAR ScalerInfoSpec caps vertical pixels to console", scSmall.maxVerticalPixels, 2160u);
+		const ScalerInfoSpec scSmall5k = buildScalerInfoSpec(false, 5120u, 2880u);
+		expect_u("Small-BAR ScalerInfoSpec clamps >4096 console width to 4096", scSmall5k.maxHorizontalPixels, 4096u);
+		expect_u("Small-BAR ScalerInfoSpec preserves 2880 vertical cap", scSmall5k.maxVerticalPixels, 2880u);
+		const ScalerInfoSpec scSmallZero = buildScalerInfoSpec(false, 0u, 0u);
+		expect_u("Small-BAR ScalerInfoSpec defaults 0 console width to 4096", scSmallZero.maxHorizontalPixels, 4096u);
+		expect_u("Small-BAR ScalerInfoSpec defaults 0 console height to 4320", scSmallZero.maxVerticalPixels, 4320u);
+
+		// 4K panel (3840x2160, 33.18 MiB boot console) on 256 MiB Small-BAR:
+		// 5120x2880 / 6016x3384 / 6720x3780 rejected; 3008x1692 accepted; unscaled 3840x2160 accepted.
+		DetailedTimingValidationCaps vcapsSmall4k = vcaps;
+		vcapsSmall4k.smallBar = true;
+		vcapsSmall4k.maxApertureBytes = ((3840ull * 4ull * 2160ull) + 0xFFFFull) & ~0xFFFFull;
+		{
+			DetailedTimingCandidate c = sc5k;
+			c.horizontalScaled = 5120u; c.verticalScaled = 2880u;
+			expect(!validateDetailedTimingCandidate(c, vcapsSmall4k, &im),
+			       "Small-BAR 4K rejects 5120x2880 scaled HiDPI (sw*4 > 16384)");
+			c.horizontalScaled = 6016u; c.verticalScaled = 3384u;
+			expect(!validateDetailedTimingCandidate(c, vcapsSmall4k, &im),
+			       "Small-BAR 4K rejects 6016x3384 scaled HiDPI (sw*4 > 16384)");
+			c.horizontalScaled = 6720u; c.verticalScaled = 3780u;
+			expect(!validateDetailedTimingCandidate(c, vcapsSmall4k, &im),
+			       "Small-BAR 4K rejects 6720x3780 scaled HiDPI (sw*4 > 16384)");
+			c.horizontalScaled = 3008u; c.verticalScaled = 1692u;
+			expect(validateDetailedTimingCandidate(c, vcapsSmall4k, &im),
+			       "Small-BAR 4K accepts 3008x1692 within 16384-byte row and 4K console bounds");
+			c.horizontalScaled = 0u; c.verticalScaled = 0u;
+			expect(validateDetailedTimingCandidate(c, vcapsSmall4k, &im),
+			       "Small-BAR 4K keeps native unscaled 3840x2160 mode accepted");
+		}
+
+		// 1440p panel (2560x1440, ~14.75 MiB console) on 256 MiB Small-BAR:
+		// 3840x2160 (sw*4 <= 16384 but exceeds 2560x1440 copy bounds) rejected; 2048x1152 accepted.
+		{
+			DetailedTimingValidationCaps vcapsSmall1440 = vcaps;
+			vcapsSmall1440.smallBar         = true;
+			vcapsSmall1440.consoleWidth     = 2560u;
+			vcapsSmall1440.consoleHeight    = 1440u;
+			vcapsSmall1440.consoleRowBytes  = 2560u * 4u;
+			vcapsSmall1440.maxApertureBytes = kMaxNonConsoleApertureBytes;
+
+			DetailedTimingCandidate c = sc5k;
+			c.hActive = 2560u; c.hBlank = 160u; c.hSyncOffset = 48u; c.hSyncWidth = 32u;
+			c.vActive = 1440u; c.vBlank = 41u;  c.vSyncOffset = 3u;  c.vSyncWidth = 5u;
+			c.pixelClockHz = 241500000ULL;
+			c.horizontalScaled = 3840u; c.verticalScaled = 2160u;
+			expect(!validateDetailedTimingCandidate(c, vcapsSmall1440, &im),
+			       "Small-BAR 1440p rejects 3840x2160 scaled backing exceeding DisplayPipe copy bounds");
+			c.horizontalScaled = 2048u; c.verticalScaled = 1152u;
+			expect(validateDetailedTimingCandidate(c, vcapsSmall1440, &im),
+			       "Small-BAR 1440p accepts 2048x1152 within copy and aperture bounds");
+		}
+	}
+
+	// Desktop Metal acceleration gate (desktop_metal_accel_allowed):
+	// gates 30-bit FB (allow30BitLocked) and kDisplayModeAcceleratorBackedFlag so non-Metal
+	// software WindowServer stays on 8-bit depth=0 IO32BitDirectPixels (preventing R<->B swap).
+	{
+		const DesktopMetalGateIn defaultFullMetal {};
+		expect(desktop_metal_accel_allowed(defaultFullMetal),
+		       "default Full-Metal boot (all kill switches absent) permits desktop Metal acceleration");
+
+		DesktopMetalGateIn explicitOn {};
+		explicitOn.garnetMetalPresent     = true; explicitOn.garnetMetalVal     = 1u;
+		explicitOn.garnetAuxPresent       = true; explicitOn.garnetAuxVal       = 1u;
+		explicitOn.garnetMetalDispPresent = true; explicitOn.garnetMetalDispVal = 1u;
+		explicitOn.garnetMetalWsPresent   = true; explicitOn.garnetMetalWsVal   = 1u;
+		explicitOn.garnetStagePresent     = true; explicitOn.garnetStageVal     = kDesktopMetalMinStage;
+		explicitOn.garnetNativePresent    = true; explicitOn.garnetNativeVal    = 1u;
+		expect(desktop_metal_accel_allowed(explicitOn),
+		       "explicitly enabled Metal/aux/disp/ws/stage=17/native permits desktop Metal acceleration");
+
+		DesktopMetalGateIn stageAbove = explicitOn;
+		stageAbove.garnetStageVal = kDesktopMetalMinStage + 1u;
+		expect(desktop_metal_accel_allowed(stageAbove),
+		       "garnet-stage > ComputeDispatch (17) still permits desktop Metal acceleration");
+
+		DesktopMetalGateIn g = explicitOn;
+		g.safeMode = true;
+		expect(!desktop_metal_accel_allowed(g), "safe mode (-x) disables desktop Metal gate");
+
+		g = explicitOn; g.garnetMetalVal = 0u;
+		expect(!desktop_metal_accel_allowed(g), "garnet-metal=0 disables desktop Metal gate");
+
+		g = explicitOn; g.garnetAuxVal = 0u;
+		expect(!desktop_metal_accel_allowed(g), "garnet-aux=0 disables desktop Metal gate");
+
+		g = explicitOn; g.garnetMetalDispVal = 0u;
+		expect(!desktop_metal_accel_allowed(g), "garnet-metal-disp=0 disables desktop Metal gate");
+
+		g = explicitOn; g.garnetMetalWsVal = 0u;
+		expect(!desktop_metal_accel_allowed(g), "garnet-metal-ws=0 disables desktop Metal gate");
+
+		g = explicitOn; g.garnetStageVal = 0u;
+		expect(!desktop_metal_accel_allowed(g), "garnet-stage=0 disables desktop Metal gate");
+
+		g = explicitOn; g.garnetStageVal = kDesktopMetalMinStage - 1u;
+		expect(!desktop_metal_accel_allowed(g),
+		       "garnet-stage=16 (< ComputeDispatch=17) disables desktop Metal gate");
+
+		g = explicitOn; g.garnetNativeVal = 0u;
+		expect(!desktop_metal_accel_allowed(g), "garnet-native=0 disables desktop Metal gate");
+
+		g = explicitOn; g.accelUnavailable = true;
+		expect(!desktop_metal_accel_allowed(g),
+		       "runtime bootseq accelUnavailable=true disables desktop Metal gate");
+
+		// Verify absent boot-args with zero values in unused fields still evaluate true.
+		DesktopMetalGateIn absentZeros {};
+		absentZeros.garnetMetalVal     = 0u;
+		absentZeros.garnetAuxVal       = 0u;
+		absentZeros.garnetMetalDispVal = 0u;
+		absentZeros.garnetMetalWsVal   = 0u;
+		absentZeros.garnetStageVal     = 0u;
+		absentZeros.garnetNativeVal    = 0u;
+		expect(desktop_metal_accel_allowed(absentZeros),
+		       "absent boot-args ignore zero default values and remain enabled");
+
+		// End-to-end FB 30-bit/8-bit and scaled HiDPI coupling when desktopMetal is gated off.
+		const bool allow30WhenMetalOff = desktop_metal_accel_allowed(g) && fb30_allowed(true, 10u, 10u);
+		expect(!allow30WhenMetalOff, "gated-off desktop Metal forces allow30=false even on 10-bpc sink/link");
+		expect_u("gated-off desktop Metal caps color link bpc at 8",
+		         gatedColorLinkBpcCap(allow30WhenMetalOff, 10u), 8u);
+		expect(std::strcmp(pixelFormatsList(allow30WhenMetalOff), kPixelFmt32) == 0 &&
+		       pixelFormatsList(allow30WhenMetalOff)[std::strlen(kPixelFmt32) + 1u] == '\0',
+		       "gated-off desktop Metal exposes only IO32BitDirectPixels");
+
+		const bool allowScaledFullMetal =
+		    desktop_metal_accel_allowed(defaultFullMetal) && scaler_enabled(false, 1u);
+		const bool allowScaledMetalOffDefault =
+		    desktop_metal_accel_allowed(g) && scaler_enabled(false, 1u);
+		const bool allowScaledMetalOffExplicit =
+		    desktop_metal_accel_allowed(g) && scaler_enabled(true, 1u);
+		const bool allowScaledKillSwitch =
+		    desktop_metal_accel_allowed(defaultFullMetal) && scaler_enabled(true, 0u);
+		expect(allowScaledFullMetal,
+		       "default Full-Metal boot with absent garnet-scaler permits scaled HiDPI");
+		expect(!allowScaledMetalOffDefault && !allowScaledMetalOffExplicit,
+		       "gated-off desktop Metal disables scaled HiDPI even with default-on or garnet-scaler=1");
+		expect(!allowScaledKillSwitch,
+		       "garnet-scaler=0 disables scaled HiDPI on Full-Metal boot");
+
+		ModeTable metalOffTbl {};
+		uint8_t dummyEdid2[128] {};
+		buildModeTable(dummyEdid2, 0u, 3840u, 2160u, 3840u * 4u, &metalOffTbl,
+		               2720000000ULL, false, false, true, kMaxFullBarConsoleApertureBytes,
+		               false, allowScaledMetalOffDefault);
+		expect(!metalOffTbl.allowScaledModes,
+		       "buildModeTable keeps allowScaledModes=false when desktop Metal is gated off");
+	}
+
+	// 8. Framebuffer audio rate-cache replay across modeset, HPD recovery, and gate re-enable.
+	{
+		rdna4audio::EdidAudioCaps caps {};
+		caps.valid = true;
+		caps.audioSupported = true;
+		caps.maxChannels = 8u;
+		caps.lpcmRateMask = rdna4audio::kRateBit44k1 | rdna4audio::kRateBit48k |
+		                    rdna4audio::kRateBit96k | rdna4audio::kRateBit192k;
+
+		rdna4audio::AudioRateCache cache {};
+		expect(!rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 0u),
+		       "empty FB audio rate cache does not replay on modeset");
+
+		// Cache successful set-rate request with wildcard endpoint.
+		expect(rdna4audio::recordAudioRateRequest(cache, 96000u, 2u, 0xFFFFFFFFu),
+		       "FB audio rate cache records valid 96 kHz stereo request");
+		uint32_t replayEp = 99u;
+		expect(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 1u, &replayEp) &&
+		           replayEp == 1u,
+		       "FB replays cached rate after modeset on active endpoint 1");
+
+		// HPD unplug / audio gate off suppress replay; HPD reconnect / gate re-enable replay it.
+		expect(!rdna4audio::shouldReplayAudioRate(cache, true, false, caps, 1u),
+		       "FB suppresses audio rate replay while HPD disconnected");
+		expect(!rdna4audio::shouldReplayAudioRate(cache, false, true, caps, 1u),
+		       "FB suppresses audio rate replay while audio gate disabled");
+		expect(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 3u, &replayEp) &&
+		           replayEp == 3u,
+		       "FB replays cached wildcard rate after HPD reconnect on new endpoint 3");
+
+		// Explicit endpoint stays bound to its endpoint across reconnect.
+		expect(rdna4audio::recordAudioRateRequest(cache, 192000u, 8u, 2u),
+		       "FB audio rate cache records pinned 192 kHz 8ch endpoint 2");
+		expect(rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 2u, &replayEp) &&
+		           replayEp == 2u,
+		       "FB replays pinned endpoint 2 when active endpoint matches");
+		expect(!rdna4audio::shouldReplayAudioRate(cache, true, true, caps, 0u),
+		       "FB does not replay pinned endpoint 2 onto unrelated endpoint 0");
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

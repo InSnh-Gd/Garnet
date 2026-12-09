@@ -164,6 +164,9 @@ kern_return_t gmc_init(DeviceContext &dev, GMCContext &gmc);
 kern_return_t gmc_flush_gpu_tlb(DeviceContext &dev, const GMCContext &gmc,
                                 const HubContext &hub, uint32_t vmid,
                                 uint32_t flush_type = 0);
+kern_return_t gmc_flush_gpu_tlb_awake(DeviceContext &dev, const GMCContext &gmc,
+                                      const HubContext &hub, uint32_t vmid,
+                                      uint32_t flush_type = 0);
 uint64_t      gmc_vm_pte_flags(uint64_t flags, bool prt);
 
 // Companion VMID / GART bind / HDP / fault helpers (gmc_v12_0_vmid.cpp).
@@ -172,6 +175,7 @@ kern_return_t gmc_bind_existing(DeviceContext &dev, GMCContext &gmc,
                                 uint64_t phys_addr, uint64_t size_bytes,
                                 uint64_t *out_mc_addr);
 void          gmc_clear_vm_faults(const DeviceContext &dev, const GMCContext &gmc);
+void          gmc_clear_vm_faults_awake(const DeviceContext &dev, const GMCContext &gmc);
 void          gmc_log_vm_faults(const DeviceContext &dev, const GMCContext &gmc);
 
 } // namespace amdgpu

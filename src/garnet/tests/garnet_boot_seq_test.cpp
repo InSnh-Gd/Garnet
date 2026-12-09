@@ -41,7 +41,7 @@ static void test_boot_default() {
 	expect(on_unless_zero(true, 2u), "explicit =2 enables");
 	expect(on_unless_zero(true, 0xFFFFFFFFu), "explicit =0xFFFFFFFF enables");
 
-	// Display latch and ABI 5 ops shape agree with default-ON and 168-byte table.
+	// Display latch and ABI 7 ops shape agree with default-ON and 224-byte table.
 	expect_u("disp latch absent -> ON", rdna4disp::latch_value(false, 0u), rdna4disp::kLatchOn);
 	expect_u("disp latch =0 -> OFF", rdna4disp::latch_value(true, 0u), rdna4disp::kLatchOff);
 	expect_u("disp latch =1 -> ON", rdna4disp::latch_value(true, 1u), rdna4disp::kLatchOn);
@@ -50,10 +50,10 @@ static void test_boot_default() {
 	const rdna4disp::OpsShape onShape = rdna4disp::ops_shape(true);
 	const rdna4disp::OpsShape offShape = rdna4disp::ops_shape(false);
 	expect_u("ops_shape(true) abi", onShape.abi, GARNET_METAL_ABI);
-	expect_u("ops_shape(true) size", onShape.size, GARNET_METAL_OPS_V6);
+	expect_u("ops_shape(true) size", onShape.size, GARNET_METAL_OPS_V7);
 	expect_u("ops_shape(true) dispFlags", onShape.dispFlags, GARNET_DISP_F_ON);
 	expect_u("ops_shape(false) abi", offShape.abi, GARNET_METAL_ABI);
-	expect_u("ops_shape(false) size", offShape.size, GARNET_METAL_OPS_V6);
+	expect_u("ops_shape(false) size", offShape.size, GARNET_METAL_OPS_V7);
 	expect_u("ops_shape(false) dispFlags", offShape.dispFlags, 0u);
 }
 
@@ -81,6 +81,19 @@ static void test_precheck() {
 	{ Pre p = good_pre(); p.auxOn = false; expect(precheck(p) == Reason::AuxOff, "auxOff alone"); }
 	{ Pre p = good_pre(); p.dispNub = true; p.m6 = false; expect(precheck(p) == Reason::DispNub, "dispNub without m6"); }
 	{ Pre p = good_pre(); p.dispNub = true; p.m6 = true; expect(precheck(p) == Reason::None, "dispNub with m6 passes"); }
+
+	// Pre-boot M6 override stays decoupled from default-ON garnet-dual-display.
+	expect(!m6_preboot_override(false, 0u), "absent garnet-m6 does not bypass DispNub precheck");
+	expect(!m6_preboot_override(false, 1u), "absent garnet-m6 with stale value stays OFF");
+	expect(!m6_preboot_override(true, 0u), "garnet-m6=0 stays OFF");
+	expect(!m6_preboot_override(true, 2u), "garnet-m6=2 stays OFF");
+	expect(m6_preboot_override(true, 1u), "explicit garnet-m6=1 enables preboot override");
+	{
+		Pre p = good_pre();
+		p.dispNub = true;
+		p.m6 = m6_preboot_override(false, 0u);
+		expect(precheck(p) == Reason::DispNub, "default boot with stale DispNub still refuses precheck");
+	}
 
 	// Strict priority order: metal > stage > s1b > hung > aux > dispNub&&!m6.
 	{ Pre p = good_pre(); p.metalOn = false; p.stageFull = false; p.s1bOk = false; p.hung = true; p.auxOn = false; p.dispNub = true;
@@ -116,8 +129,13 @@ static void test_precheck() {
 static void test_step_fits_and_link_admits() {
 	using namespace garnetboot;
 	expect(kHoldCapMs == 15000u && kFbWaitMs == 5000u && kWranglerWaitMs == 3000u &&
-	       kAccelWaitMs == 2000u && kAccelLoadWaitMs == 3000u,
+	       kAccelWaitMs == 2000u && kAccelLoadWaitMs == 3000u &&
+	       kBootKcHoldCapMs == 50000u && kBootKcAccelLoadWaitMs == 45000u,
 	       "budget constants match hold cap");
+	expect(accel_load_wait_ms(false) == kAccelLoadWaitMs &&
+	       accel_load_wait_ms(true) == kBootKcAccelLoadWaitMs &&
+	       kBootKcAccelLoadWaitMs <= kBootKcHoldCapMs,
+	       "BootKC accel load wait accommodates 45s latebind worker within BootKC hold cap");
 	expect(kFbWaitMs + kWranglerWaitMs + kAccelWaitMs + kAccelLoadWaitMs < kHoldCapMs,
 	       "sum of step budgets fits strictly inside hold cap");
 
@@ -304,6 +322,12 @@ static void test_probe_gate_and_headless_boot() {
 	       "console-owning GPU lands in ARMED");
 	expect(terminal_ready_state(display_boot_enabled(true, false)) == State::ReadyHeadless,
 	       "iGPU-primary + RDNA4-secondary lands in READY_HEADLESS");
+
+	// 4. BootKC vs AuxKC hold cap selection.
+	expect_u("AuxKC hold cap remains 15000 ms", hold_cap_ms(false), kHoldCapMs);
+	expect_u("BootKC late-bind hold cap expands to 50000 ms", hold_cap_ms(true), kBootKcHoldCapMs);
+	expect(step_fits_cap(20000u, 5000u, kBootKcHoldCapMs), "20 s elapsed + 5 s step fits BootKC 50 s cap");
+	expect(!step_fits_cap(46000u, 5000u, kBootKcHoldCapMs), "46 s elapsed + 5 s step exceeds BootKC 50 s cap");
 }
 
 int main() {

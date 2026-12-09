@@ -29,6 +29,42 @@ enum {
     GARNET_FX_DENOISE_FLAG_HAS_PERSPECTIVE = 1u << 5,
 };
 
+typedef enum {
+    GARNET_FX_DENOISE_QUALITY_TEMPORAL = 0,
+    GARNET_FX_DENOISE_QUALITY_SPATIAL  = 1,
+} garnet_fx_denoise_quality_t;
+
+static inline garnet_fx_denoise_quality_t garnet_fx_denoised_parse_quality(const char *env) {
+    if (env && strcmp(env, "spatial") == 0) return GARNET_FX_DENOISE_QUALITY_SPATIAL;
+    return GARNET_FX_DENOISE_QUALITY_TEMPORAL;
+}
+
+enum {
+    GARNET_FX_SPATIAL_FLAG_REVERSED_DEPTH      = 1u << 0,
+    GARNET_FX_SPATIAL_FLAG_HAS_DIFFUSE_ALBEDO  = 1u << 1,
+    GARNET_FX_SPATIAL_FLAG_HAS_SPECULAR_ALBEDO = 1u << 2,
+    GARNET_FX_SPATIAL_FLAG_HAS_NORMAL          = 1u << 3,
+    GARNET_FX_SPATIAL_FLAG_NORMAL_UNORM        = 1u << 4,
+    GARNET_FX_SPATIAL_FLAG_HAS_ROUGHNESS       = 1u << 5,
+    GARNET_FX_SPATIAL_FLAG_HAS_HIT_DIST        = 1u << 6,
+    GARNET_FX_SPATIAL_FLAG_HAS_MASK            = 1u << 7,
+    GARNET_FX_SPATIAL_FLAG_HAS_TRANSPARENCY    = 1u << 8,
+    GARNET_FX_SPATIAL_FLAG_HAS_PERSPECTIVE     = 1u << 9,
+};
+
+typedef struct {
+    uint32_t render_size[2];
+    uint32_t flags;
+    float pre_exposure;
+    float depth_sigma;
+    float normal_power;
+    float luma_sigma;
+    float roughness_sigma;
+    float albedo_epsilon;
+    float pad[3];
+    float view_to_clip[16];
+} garnet_fx_spatial_denoise_ubo_t;
+
 typedef struct {
     uint32_t render_size[2];
     uint32_t prev_render_size[2];
@@ -354,6 +390,180 @@ static inline void garnet_fx_denoised_variance_clamp(const float samples_rgb[9][
         if (h > hi) h = hi;
         out_rgb[c] = h;
     }
+}
+
+static inline void garnet_fx_spatial_denoise_fill_ubo(garnet_fx_spatial_denoise_ubo_t *ubo,
+                                                      VkExtent2D render_size,
+                                                      float pre_exposure,
+                                                      const float view_to_clip[16],
+                                                      bool reversed_depth,
+                                                      bool has_diffuse_albedo,
+                                                      bool has_specular_albedo,
+                                                      bool has_normal,
+                                                      VkFormat normal_format,
+                                                      bool has_roughness,
+                                                      bool has_hit_dist,
+                                                      bool has_mask,
+                                                      bool has_transparency) {
+    static const float identity[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    memset(ubo, 0, sizeof(*ubo));
+    ubo->render_size[0] = render_size.width;
+    ubo->render_size[1] = render_size.height;
+    ubo->pre_exposure = (isfinite(pre_exposure) && pre_exposure > 0.0f) ? pre_exposure : 1.0f;
+    ubo->depth_sigma = 0.05f;
+    ubo->normal_power = 32.0f;
+    ubo->luma_sigma = 0.75f;
+    ubo->roughness_sigma = 0.15f;
+    ubo->albedo_epsilon = 0.005f;
+
+    bool v2c_valid = view_to_clip != NULL;
+    for (int i = 0; v2c_valid && i < 16; ++i) v2c_valid = isfinite(view_to_clip[i]);
+    memcpy(ubo->view_to_clip, v2c_valid ? view_to_clip : identity, sizeof(ubo->view_to_clip));
+
+    uint32_t flags = 0u;
+    if (reversed_depth) flags |= GARNET_FX_SPATIAL_FLAG_REVERSED_DEPTH;
+    if (has_diffuse_albedo) flags |= GARNET_FX_SPATIAL_FLAG_HAS_DIFFUSE_ALBEDO;
+    if (has_specular_albedo) flags |= GARNET_FX_SPATIAL_FLAG_HAS_SPECULAR_ALBEDO;
+    if (has_normal) {
+        flags |= GARNET_FX_SPATIAL_FLAG_HAS_NORMAL;
+        if (garnet_fx_denoised_normal_format_is_unorm(normal_format))
+            flags |= GARNET_FX_SPATIAL_FLAG_NORMAL_UNORM;
+    }
+    if (has_roughness) flags |= GARNET_FX_SPATIAL_FLAG_HAS_ROUGHNESS;
+    if (has_hit_dist) flags |= GARNET_FX_SPATIAL_FLAG_HAS_HIT_DIST;
+    if (has_mask) flags |= GARNET_FX_SPATIAL_FLAG_HAS_MASK;
+    if (has_transparency) flags |= GARNET_FX_SPATIAL_FLAG_HAS_TRANSPARENCY;
+    if (garnet_fx_denoised_matrix_is_perspective(ubo->view_to_clip))
+        flags |= GARNET_FX_SPATIAL_FLAG_HAS_PERSPECTIVE;
+    ubo->flags = flags;
+}
+
+/* Pure-C reference math matching garnet_spatial_denoise.comp for offline ASan/UBSan oracle tests. */
+static inline void garnet_fx_spatial_effective_albedo(const float diffuse[3], bool has_diffuse,
+                                                      const float specular[3], bool has_specular,
+                                                      float eps, float out[3]) {
+    if (!has_diffuse && !has_specular) {
+        out[0] = out[1] = out[2] = 1.0f;
+        return;
+    }
+    for (int c = 0; c < 3; ++c) {
+        float a = 0.0f;
+        if (has_diffuse && diffuse) {
+            float d = isfinite(diffuse[c]) ? diffuse[c] : 0.0f;
+            if (d < 0.0f) d = 0.0f;
+            if (d > 65504.0f) d = 65504.0f;
+            a += d;
+        }
+        if (has_specular && specular) {
+            float s = isfinite(specular[c]) ? specular[c] : 0.0f;
+            if (s < 0.0f) s = 0.0f;
+            if (s > 65504.0f) s = 65504.0f;
+            a += s;
+        }
+        out[c] = a > eps ? a : eps;
+    }
+}
+
+static inline void garnet_fx_spatial_demodulate(const float color[3], const float albedo[3], float out[3]) {
+    for (int c = 0; c < 3; ++c) {
+        float v = (color && isfinite(color[c])) ? color[c] : 0.0f;
+        if (v < 0.0f) v = 0.0f;
+        if (v > 65504.0f) v = 65504.0f;
+        float a = (albedo && albedo[c] > 1.0e-6f) ? albedo[c] : 1.0f;
+        out[c] = v / a;
+    }
+}
+
+static inline void garnet_fx_spatial_remodulate(const float demod[3], const float albedo[3], float out[3]) {
+    for (int c = 0; c < 3; ++c) {
+        float v = demod[c] * albedo[c];
+        if (!isfinite(v) || v < 0.0f) v = 0.0f;
+        if (v > 65504.0f) v = 65504.0f;
+        out[c] = v;
+    }
+}
+
+static inline float garnet_fx_spatial_luma(const float rgb[3]) {
+    return rgb[0] * 0.2126f + rgb[1] * 0.7152f + rgb[2] * 0.0722f;
+}
+
+static inline float garnet_fx_spatial_edge_weight(const garnet_fx_spatial_denoise_ubo_t *ubo,
+                                                  int dx, int dy,
+                                                  float c_depth, float t_depth,
+                                                  const float c_normal[3], const float t_normal[3],
+                                                  float c_luma, float t_luma,
+                                                  float c_rough, float t_rough,
+                                                  float c_hit, float t_hit) {
+    if (!ubo) return 0.0f;
+    const bool reversed = (ubo->flags & GARNET_FX_SPATIAL_FLAG_REVERSED_DEPTH) != 0u;
+    const bool persp = (ubo->flags & GARNET_FX_SPATIAL_FLAG_HAS_PERSPECTIVE) != 0u;
+    if (garnet_fx_denoised_is_sky(c_depth, reversed) || garnet_fx_denoised_is_sky(t_depth, reversed))
+        return 0.0f;
+
+    float w = 1.0f;
+    const float cz = garnet_fx_denoised_linear_depth(c_depth, ubo->view_to_clip, persp);
+    const float tz = garnet_fx_denoised_linear_depth(t_depth, ubo->view_to_clip, persp);
+    float zden = fabsf(cz) > fabsf(tz) ? fabsf(cz) : fabsf(tz);
+    if (zden < 1.0e-4f) zden = 1.0e-4f;
+    const float rel_z = fabsf(cz - tz) / zden;
+    const float dsig = ubo->depth_sigma > 1.0e-4f ? ubo->depth_sigma : 1.0e-4f;
+    w *= expf(-rel_z / dsig);
+
+    if ((ubo->flags & GARNET_FX_SPATIAL_FLAG_HAS_NORMAL) != 0u && c_normal && t_normal) {
+        const float cl = sqrtf(c_normal[0] * c_normal[0] + c_normal[1] * c_normal[1] + c_normal[2] * c_normal[2]);
+        const float tl = sqrtf(t_normal[0] * t_normal[0] + t_normal[1] * t_normal[1] + t_normal[2] * t_normal[2]);
+        if (cl > 1.0e-4f && tl > 1.0e-4f) {
+            float ndot = (c_normal[0] * t_normal[0] + c_normal[1] * t_normal[1] + c_normal[2] * t_normal[2]) / (cl * tl);
+            if (ndot < 0.0f) ndot = 0.0f;
+            w *= powf(ndot, ubo->normal_power);
+        }
+    }
+
+    if ((ubo->flags & GARNET_FX_SPATIAL_FLAG_HAS_ROUGHNESS) != 0u) {
+        const float rsig = ubo->roughness_sigma > 1.0e-3f ? ubo->roughness_sigma : 1.0e-3f;
+        w *= expf(-fabsf(c_rough - t_rough) / rsig);
+    }
+
+    if ((ubo->flags & GARNET_FX_SPATIAL_FLAG_HAS_HIT_DIST) != 0u) {
+        const float ch = c_hit > 0.0f ? c_hit : 0.0f;
+        const float th = t_hit > 0.0f ? t_hit : 0.0f;
+        float hscale = ch > th ? ch : th;
+        if (hscale < 0.25f) hscale = 0.25f;
+        w *= expf(-fabsf(ch - th) / hscale);
+        const float r2 = (float)(dx * dx + dy * dy);
+        if (ch < 0.5f && r2 > 0.0f) {
+            float t = ch * 2.0f;
+            if (t > 1.0f) t = 1.0f;
+            const float contact_tighten = 0.35f + (1.0f - 0.35f) * t;
+            w *= expf(-r2 * (1.0f - contact_tighten));
+        }
+    }
+
+    float lbase = c_luma > 0.05f ? c_luma : 0.05f;
+    float lsig = ubo->luma_sigma * lbase;
+    if (lsig < 1.0e-4f) lsig = 1.0e-4f;
+    w *= expf(-fabsf(c_luma - t_luma) / lsig);
+    return w;
+}
+
+static inline float garnet_fx_spatial_effective_strength(const garnet_fx_spatial_denoise_ubo_t *ubo,
+                                                       float denoise_mask,
+                                                       float overlay_alpha) {
+    if (!ubo) return 0.0f;
+    float m = 0.0f;
+    if ((ubo->flags & GARNET_FX_SPATIAL_FLAG_HAS_MASK) != 0u && isfinite(denoise_mask)) {
+        m = denoise_mask < 0.0f ? 0.0f : (denoise_mask > 1.0f ? 1.0f : denoise_mask);
+    }
+    float oa = 0.0f;
+    if ((ubo->flags & GARNET_FX_SPATIAL_FLAG_HAS_TRANSPARENCY) != 0u && isfinite(overlay_alpha)) {
+        oa = overlay_alpha < 0.0f ? 0.0f : (overlay_alpha > 1.0f ? 1.0f : overlay_alpha);
+    }
+    return (1.0f - m) * (1.0f - oa);
 }
 
 #ifdef __cplusplus

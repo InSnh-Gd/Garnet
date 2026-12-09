@@ -18,15 +18,11 @@ typedef struct {
     VkPipelineLayout layout;
 } RDNA4RenderHandles;
 
-typedef struct {
+struct RDNA4RenderScratch {
     RDNA4StageState sv;
     RDNA4StageState sf;
     rdna4dc_enc dc;
-} RDNA4RenderScratch;
-
-@interface RDNA4RenderEncoder (RDNA4RenderScratchAccess)
-- (RDNA4RenderScratch *)rdna4EnsureScratch;
-@end
+};
 
 @interface RDNA4ResourceBindings : NSObject {
 @public
@@ -102,23 +98,52 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     NSMutableDictionary *_variants;
     NSMutableArray *_owned;
     BOOL _hasFrag;
+    VkShaderModule _vs;
+    VkShaderModule _tcs;
+    VkShaderModule _tes;
     VkShaderModule _fs;
+    char _vep[128];
     char _fep[128];
     BOOL _rastOff;
     BOOL _alphaToOne;
     BOOL _fetch;
     uint32_t _fetchMax;
     BOOL _icb;
+    uint64_t _icbToken;
+    BOOL _icbGpuReady;
+    BOOL _icbHasVsParams;
+    VkPipelineLayout _icbPl;
+    VkDescriptorSetLayout _icbDsl[2];
+    VkDescriptorSetLayout _icbTessDsl;
+    VkShaderModule _icbVs;
+    VkShaderModule _icbTes;
+    VkShaderModule _icbFs;
+    RDNA4PB *_icbPbV;
+    uint32_t _icbNpbV;
+    RDNA4PB *_icbPbF;
+    uint32_t _icbNpbF;
     NSMutableDictionary *_icbVariants;
+    MTLRenderPipelineDescriptor *_specDesc;
     RDNA4ArgumentTables _argumentTables;
+    BOOL _hasAddressRegistry;
+    BOOL _isTess;
+    rdna4_tess_cfg_t _tessCfg;
+    VkDescriptorSetLayout _tessDsl;
+    uint32_t _tessSet;
+    uint64_t _tessKey;
     VkFormat _dsVk;
     MTLPixelFormat _dpf;
     MTLPixelFormat _spf;
     VkImageAspectFlags _dsAsp;
     uint32_t _maxAmp;
     VkDescriptorSetLayout _dsl[2];
+    RDNA4PB *_pbV;
+    uint32_t _npbV;
     RDNA4PB *_pbF;
     uint32_t _npbF;
+    uint32_t _need[32];
+    uint32_t _nneed;
+    rdna4_argument_scan_reflection_plan _scanV;
     rdna4_argument_scan_reflection_plan _scanF;
     uint32_t _pcs;
     VkShaderStageFlags _pcf;
@@ -131,32 +156,45 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     BOOL _rasterizerDisabled;
     VkShaderEXT _vsShaderObj;
     VkShaderEXT _fsShaderObj;
+    gm_so_vertex_input_t _soVertexInput;
     const gm_pm4_shader_entry_t *_pm4VsShader;
     const gm_pm4_shader_entry_t *_pm4PsShader;
     VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
     uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
+    rdna4vft_reflection_t _vftV;
+    rdna4vft_reflection_t _vftF;
+    uint64_t _vftOwnerToken;
+    rdna4rtr_reflection_t _rtV;
+    rdna4rtr_reflection_t _rtF;
+    uint64_t _iftOwnerToken;
+    uint32_t _dispDrawBits;
+    RDNA4RenderPipelineState *_slVariant;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
                     noFallback:(BOOL)nofb error:(NSError **)err;
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
+                       options:(NSUInteger)options noFallback:(BOOL)nofb error:(NSError **)err;
 - (id)device;
 - (NSString *)label;
 - (void)setLabel:(NSString *)l;
 - (VkPipeline)vkPipeline;
+- (VkPipeline)vkPipelineForSampleLocations:(BOOL)wantSampleLoc;
 - (VkPipelineLayout)vkLayout;
 - (VkPipelineLayout)layout;
 - (VkDescriptorSetLayout)dsl:(uint32_t)stage;
 - (BOOL)pushDesc;
-- (void)rdna4FillFast:(gm_render_pso_fast_t *)out;
+- (void)rdna4FillFast:(gm_render_pso_fast_t *)out GM_OBJC_DIRECT;
 - (void)rdna4SetReflection:(id)reflection;
 - (const uint32_t *)rdna4V4ConstexprIndices;
 - (VkPipelineLayout)icbLayout;
 - (VkDescriptorSetLayout)icbDsl:(uint32_t)stage;
+- (VkDescriptorSetLayout)tessDsl;
 - (VkDescriptorSetLayout)icbTessDsl;
 - (uint32_t)tessSet;
-- (BOOL)rdna4HasFragment;
+- (BOOL)rdna4HasFragment GM_OBJC_DIRECT;
 - (BOOL)rdna4HasDS;
 - (BOOL)rdna4HasDepth;
-- (BOOL)rdna4IsRenderFallback;
+- (BOOL)rdna4IsRenderFallback GM_OBJC_DIRECT;
 - (BOOL)rdna4IsMeshPipeline;
 - (BOOL)rdna4HasAddressRegistry;
 - (const RDNA4PB *)pbV;
@@ -173,20 +211,23 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (uint32_t)fetchMax;
 - (BOOL)rdna4PrepareICBGPUVariant:(NSError **)err;
 - (VkPipeline)icbPipelineForTopology:(VkPrimitiveTopology)topo cull:(VkCullModeFlags)cull front:(VkFrontFace)front ds:(uint32_t)ds;
-- (MTLRenderPipelineDescriptor *)rdna4BaseDescriptor;
+- (MTLRenderPipelineDescriptor *)rdna4BaseDescriptor GM_OBJC_DIRECT;
 - (uint64_t)rdna4ICBToken;
-- (BOOL)rdna4ICBHasVsParams;
+- (BOOL)rdna4ICBHasVsParams GM_OBJC_DIRECT;
 - (BOOL)rdna4IsV4;
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan;
 - (RDNA4RenderPipelineState *)rdna4Real;
 - (VkFormat)rdna4DSVk;
 - (uint32_t)rdna4SampleCount;
-- (BOOL)rdna4IsTessellation;
+- (BOOL)rdna4IsTessellation GM_OBJC_DIRECT;
 - (const rdna4_tess_cfg_t *)tessCfg;
 - (const uint32_t *)needBindings;
 - (uint32_t)nNeed;
 - (BOOL)supportIndirectCommandBuffers;
-- (uint32_t)rdna4DSKey:(const RDNA4DSInfo *)dsi;
+- (uint32_t)rdna4DSKey:(const RDNA4DSInfo *)dsi GM_OBJC_DIRECT;
+- (BOOL)rdna4HasDynamicVertexStride GM_OBJC_DIRECT;
+- (BOOL)rdna4UsesViewportWithCount GM_OBJC_DIRECT;
+- (VkPipeline)rdna4VkPipelineForDynamicRendering:(BOOL)dynRender sampleLocations:(BOOL)wantSampleLoc GM_OBJC_DIRECT;
 @end
 
 @interface RDNA4ComputePipelineState : NSObject {
@@ -202,6 +243,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     NSLock *_lock;
     NSMutableArray *_owned;
     NSMutableDictionary *_variants;
+    NSMutableDictionary *_pm4Variants;
     NSMutableDictionary *_icbVariants;
     id _hsFn;
     RDNA4LinkCtx *_hsLk;
@@ -210,6 +252,11 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     uint64_t _icbToken;
     BOOL _icbAllowFallback;
     BOOL _icbGpuReady;
+    BOOL _icbUsesV4Slots;
+    id _icbFn;
+    RDNA4LinkCtx *_icbLk;
+    rdna4x_v4_bind_plan_t _icbV4Plan;
+    VkShaderModule _icbSm;
     VkPipelineLayout _icbPl;
     VkDescriptorSetLayout _icbDsl;
     RDNA4PB *_icbPb;
@@ -233,6 +280,9 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     BOOL _isV4;
     BOOL _tensorMatrix;
     BOOL _usesSubgroup;
+    uint32_t _readonlyBufferSlots;
+    uint64_t _storageSlots[2];
+    BOOL _indirectStorageImages;
     rdna4x_v4_bind_plan_t _v4Plan;
     uint32_t _v4ConstexprIdx[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
     VkSampler _v4ConstexprSamps[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
@@ -283,7 +333,9 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (VkPipeline)icbPipelineForLocal:(const uint32_t *)l;
 - (const RDNA4PB *)icbPb;
 - (uint32_t)icbNpb;
-- (BOOL)rdna4ICBAllowFallback;
+- (BOOL)rdna4ICBUsesV4Slots;
+- (const rdna4x_v4_bind_plan_t *)rdna4ICBV4Plan;
+- (BOOL)rdna4ICBAllowFallback GM_OBJC_DIRECT;
 - (uint32_t)rdna4CopyCompiledLocals:(uint32_t (*)[3])outLocals maxCount:(uint32_t)maxCount GM_OBJC_DIRECT;
 - (const uint32_t *)nominalLocal;
 - (BOOL)noop;
@@ -291,7 +343,7 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (const rdna4_argument_scan_reflection_plan *)scanPlan;
 - (BOOL)rdna4HasAddressRegistry;
 - (BOOL)rdna4IsV4;
-- (BOOL)rdna4IsTensorMatrix;
+- (BOOL)rdna4IsTensorMatrix GM_OBJC_DIRECT;
 - (NSString *)rdna4MatmulPath;
 - (const rdna4x_v4_bind_plan_t *)rdna4V4Plan;
 - (const uint32_t *)rdna4V4ConstexprIndices;
@@ -301,22 +353,24 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
 - (uint32_t)pcOffset;
 - (int)mode;
 - (const RDNA4WorkgroupSpec *)rdna4WorkgroupSpec GM_OBJC_DIRECT;
-- (BOOL)rdna4LumaWorkgroup;
-- (BOOL)rdna4IsCacheable;
+- (BOOL)rdna4LumaWorkgroup GM_OBJC_DIRECT;
+- (BOOL)rdna4IsCacheable GM_OBJC_DIRECT;
 - (RDNA4ComputePipelineState *)rdna4Real;
-- (BOOL)rdna4HotRebuild;
-- (void)rdna4EnableICBForDescriptor:(MTLComputePipelineDescriptor *)descriptor;
-- (BOOL)rdna4ValidateTensorMatrixBindings:(const RDNA4StageState *)st cb:(RDNA4CommandBuffer *)cb dev:(id)dev;
+- (BOOL)rdna4HotRebuild GM_OBJC_DIRECT;
+- (void)rdna4EnableICBForDescriptor:(MTLComputePipelineDescriptor *)descriptor GM_OBJC_DIRECT;
+- (BOOL)rdna4ValidateTensorMatrixBindings:(const RDNA4StageState *)st cb:(RDNA4CommandBuffer *)cb dev:(id)dev GM_OBJC_DIRECT;
 - (void)rdna4SetReflection:(MTLComputePipelineReflection *)reflection;
 - (id)reflection;
-- (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent;
-- (BOOL)rdna4TraceUsesIFT;
-- (BOOL)rdna4V4TraceCommand:(VkCommandBuffer)cmd cb:(RDNA4CommandBuffer *)cb dev:(id)dev stageState:(const RDNA4StageState *)st pushBuf:(const uint8_t *)pushBuf extent:(const uint32_t *)extent;
+- (BOOL)rdna4TraceExtent:(const uint32_t *)grid local:(const uint32_t *)local exact:(BOOL)exact extent:(uint32_t *)extent GM_OBJC_DIRECT;
+- (BOOL)rdna4TraceUsesIFT GM_OBJC_DIRECT;
+- (BOOL)rdna4V4TraceCommand:(VkCommandBuffer)cmd cb:(RDNA4CommandBuffer *)cb dev:(id)dev stageState:(const RDNA4StageState *)st pushBuf:(const uint8_t *)pushBuf extent:(const uint32_t *)extent GM_OBJC_DIRECT;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupBytes:(NSUInteger)bytes;
 - (VkPipeline)pipelineForLocal:(const uint32_t *)l indirect:(BOOL)indirect threadgroupElems:(const uint32_t *)elems elemCount:(uint32_t)elemCount;
 - (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount GM_OBJC_DIRECT;
+- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi storageAlpha:(BOOL)storageAlpha GM_OBJC_DIRECT;
+- (BOOL)rdna4V4PM4ExportForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount outInfo:(radv_darwin_compute_pm4_v1 *)outInfo GM_OBJC_DIRECT;
 - (const RDNA4ArgumentTables *)argumentTables;
 @end
 
@@ -331,9 +385,14 @@ GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup(id fn, const char *role, NSError
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup_raw(id fn, const char *role, uint32_t flags,
                                                     NSError **err, NSString **fnameOut,
                                                     NSData **metaDataOut, NSDictionary **metaOut);
+GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_translate_compute_wide(id fn, RDNA4LinkCtx *lctx,
+                                                             NSData **spvOut, NSData **metaDataOut,
+                                                             NSError **err);
+GARNET_INTERNAL_EXTERN NSData *rdna4_storage_alpha_shader(NSData *shader, NSError **err);
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_set(NSData *spv, uint32_t setIdx);
 GARNET_INTERNAL_EXTERN VkShaderModule rdna4_spv_module(const void *spvBytes, size_t spvLen,
                                                        const char *label, NSError **err);
+GARNET_INTERNAL_EXTERN VkFormat rdna4_vkvfmt(NSUInteger mtlFmt);
 GARNET_INTERNAL_EXTERN NSDictionary *rdna4_meta_for_spv(NSData *spv);
 
 GARNET_INTERNAL_EXTERN RDNA4Buffer *rdna4_dummy_buffer(id dev);
@@ -350,11 +409,29 @@ GARNET_INTERNAL_EXTERN VkDescriptorSetLayout rdna4_v4_bindless_layout(void);
 GARNET_INTERNAL_EXTERN VkDescriptorSet rdna4_v4_bindless_set(void);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texture(uint32_t slot, VkImageView view,
                                                             VkImageLayout layout, BOOL hasStorage);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texture_ex(uint32_t slot, VkImageView sampledView,
+                                                               VkImageLayout layout, VkImageView storageView, BOOL alphaInRed);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_texel(uint32_t slot, VkBufferView tv, BOOL writable);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_storage_slot(uint32_t slot, VkImageView storageView);
 GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_sampler(uint32_t slot, VkSampler sampler);
+GARNET_INTERNAL_EXTERN void rdna4_v4_bindless_write_sampler_triad(uint32_t slot, VkSampler plain,
+                                                                  VkSampler cmp, VkSampler intSmp);
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetDepthWriteEnable  rdna4_vkCmdSetDepthWriteEnable;
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetDepthCompareOp    rdna4_vkCmdSetDepthCompareOp;
 GARNET_INTERNAL_EXTERN PFN_vkCmdSetStencilTestEnable rdna4_vkCmdSetStencilTestEnable;
+GARNET_INTERNAL_EXTERN gm_db_set_kind_t gm_v4_plan_desc_buf_kind(const rdna4x_v4_bind_plan_t *plan);
 GARNET_INTERNAL_EXTERN BOOL gm_v4_plan_uses_desc_buf(const rdna4x_v4_bind_plan_t *plan);
+GARNET_INTERNAL_EXTERN BOOL gm_v4_fill_set0_desc_buf_slice(id dev,
+                                                           VkDescriptorSetLayout dsl,
+                                                           const rdna4x_v4_bind_plan_t *plan,
+                                                           const gm_stage_slots_t *vSlots,
+                                                           const gm_stage_slots_t *fSlots,
+                                                           const gm_stage_slots_t *cSlots,
+                                                           rdna4x_v4_stage_inputs_t *vIn,
+                                                           rdna4x_v4_stage_inputs_t *fIn,
+                                                           rdna4x_v4_stage_inputs_t *cIn,
+                                                           gm_db_slice_t *outSlice,
+                                                           uint32_t *outBufIdx);
 GARNET_INTERNAL_EXTERN BOOL rdna4_v4_create_set0_and_layout(const rdna4x_v4_bind_plan_t *plan,
                                                             VkDescriptorSetLayout *dslOut,
                                                             VkPipelineLayout *layoutOut,
@@ -412,6 +489,19 @@ GARNET_INTERNAL_EXTERN BOOL gm_v4_bind_render_set0_dirty(RDNA4CommandBuffer *cb,
                                                          const id __unsafe_unretained *fAccelSlots,
                                                          gm_draw_dirty_t *dd,
                                                          gm_draw_cache_t *dc);
+GARNET_INTERNAL_EXTERN BOOL gm_v4_bind_render_set0_dirty_ex(RDNA4CommandBuffer *cb, id dev,
+                                                            VkCommandBuffer cmd, VkPipelineLayout layout,
+                                                            VkDescriptorSetLayout dsl, BOOL usePush,
+                                                            const rdna4x_v4_bind_plan_t *plan,
+                                                            const gm_stage_slots_t *vSlots,
+                                                            const gm_stage_slots_t *fSlots,
+                                                            const rdna4x_v4_stage_inputs_t *vIn,
+                                                            const rdna4x_v4_stage_inputs_t *fIn,
+                                                            const id __unsafe_unretained *vAccelSlots,
+                                                            const id __unsafe_unretained *fAccelSlots,
+                                                            const VkImageView colorAttViews[8],
+                                                            gm_draw_dirty_t *dd,
+                                                            gm_draw_cache_t *dc);
 GARNET_INTERNAL_EXTERN BOOL rdna4_stage_dsl(const void *refl, uint32_t set, VkShaderStageFlags stage,
                                             NSDictionary *meta, VkDescriptorSetLayout *dslOut,
                                             void *pbOut, uint32_t *npbOut,
@@ -420,12 +510,18 @@ GARNET_INTERNAL_EXTERN void rdna4_stage_set_buf(gm_stage_slots_t *st, uint32_t i
                                                 RDNA4Buffer *buf, uint64_t off);
 GARNET_INTERNAL_EXTERN VkRenderPass rdna4_mk_rp(const VkFormat *colorFmts, uint32_t colorCount,
                                                 VkFormat dsFmt, uint32_t samples);
+GARNET_INTERNAL_EXTERN VkRenderPass rdna4_mk_rp_ex(const VkFormat *colorFmts, uint32_t colorCount,
+                                                   VkFormat dsFmt, uint32_t samples, BOOL fetch);
 
 GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get(id dev, id fn);
 GARNET_INTERNAL_EXTERN RDNA4ComputePipelineState *rdna4_compute_pso_cache_get_labeled(id dev, id fn, NSString *label);
+GARNET_INTERNAL_EXTERN void rdna4_compute_pso_cache_put(id dev, id fn, RDNA4ComputePipelineState *pso);
+GARNET_INTERNAL_EXTERN void rdna4_compute_pso_cache_put_labeled(id dev, id fn, NSString *label, RDNA4ComputePipelineState *pso);
 GARNET_INTERNAL_EXTERN id rdna4_ba_compile_compute_state(id dev, id fn, NSData *spv, NSDictionary *meta,
                                                          NSString *fname, NSError **err);
 GARNET_INTERNAL_EXTERN VkBlendFactor rdna4_bf(MTLBlendFactor f, BOOL *bad);
+GARNET_INTERNAL_EXTERN NSData *rdna4_fragment_attachment_exports(NSData *shader, id attachments, NSError **err);
+GARNET_INTERNAL_EXTERN void rdna4_alpha_attachment_blend(VkPipelineColorBlendAttachmentState *blend);
 GARNET_INTERNAL_EXTERN VkBlendOp rdna4_bo(MTLBlendOperation op, BOOL *bad);
 GARNET_INTERNAL_EXTERN rdna4_as_storage rdna4_argument_scan_storage(MTLStorageMode sm);
 GARNET_INTERNAL_EXTERN const char *rdna4_argument_scan_status_name(rdna4_as_status st);
@@ -456,17 +552,67 @@ static inline VkColorComponentFlags gm_mtl_write_mask_to_vk(MTLColorWriteMask ma
     return flags;
 }
 
+static inline uint32_t gm_fill_render_pass_deps(BOOL hasDS, BOOL fetch, VkSubpassDependency deps[3]) {
+    const VkPipelineStageFlags dsStage = hasDS
+        ? (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) : 0u;
+    const VkAccessFlags dsWrite = hasDS ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0u;
+    const VkAccessFlags dsRW = hasDS
+        ? (VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) : 0u;
+    deps[0] = (VkSubpassDependency){
+        .srcSubpass = VK_SUBPASS_EXTERNAL,
+        .dstSubpass = 0u,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | dsStage |
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | dsWrite |
+                         VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                         dsRW | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                         VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                         VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT,
+    };
+    deps[1] = (VkSubpassDependency){
+        .srcSubpass = 0u,
+        .dstSubpass = VK_SUBPASS_EXTERNAL,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | dsStage |
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | dsWrite | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                         dsRW | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                         VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                         VK_ACCESS_INDEX_READ_BIT,
+    };
+    if (!fetch) return 2u;
+    deps[2] = (VkSubpassDependency){
+        .srcSubpass = 0u,
+        .dstSubpass = 0u,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT |
+                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+    };
+    return 3u;
+}
+
 static inline VkAttachmentDescription gm_make_color_attachment_desc(VkFormat fmt, uint32_t samples) {
     VkAttachmentDescription d;
     memset(&d, 0, sizeof(d));
+    VkImageLayout lay = RDNA4R.unifiedLayouts
+        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     d.format = fmt;
     d.samples = (VkSampleCountFlagBits)samples;
     d.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     d.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     d.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     d.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    d.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    d.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    d.initialLayout = lay;
+    d.finalLayout = lay;
     return d;
 }
 
@@ -474,14 +620,16 @@ static inline VkAttachmentDescription gm_make_ds_attachment_desc(VkFormat fmt, u
                                                                  BOOL hasDepth, BOOL hasStencil) {
     VkAttachmentDescription d;
     memset(&d, 0, sizeof(d));
+    VkImageLayout lay = RDNA4R.unifiedLayouts
+        ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     d.format = fmt;
     d.samples = (VkSampleCountFlagBits)samples;
     d.loadOp = hasDepth ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     d.storeOp = hasDepth ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
     d.stencilLoadOp = hasStencil ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     d.stencilStoreOp = hasStencil ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    d.initialLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    d.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    d.initialLayout = lay;
+    d.finalLayout = lay;
     return d;
 }
 

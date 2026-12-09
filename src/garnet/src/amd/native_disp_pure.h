@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// native_disp_pure.h: Pure display latch, ABI 6 ops shape, vblank timing
-// arithmetic, vramstat admission (action 108), and WindowServer close-disarm
-// / reload-window policy.
+// native_disp_pure.h: Pure decisions and IOAcceleratorFamily2 layout constants
+// for Garnet's live IOAccelDisplayPipe runtime (adoption, arming, slots
+// 267/277/278/279, resource slot 62, prepared-descriptor cache, BAR0 console
+// bounds, vblank timestamps, crash-loop guard, and reload/mode-change windows).
 
 #pragma once
 
@@ -12,6 +13,7 @@
 #include "../GarnetMetalOps.h"
 #include "garnet_boot_default_pure.h"
 #include "garnet_latch_pure.h"
+#include "native_metal_pure.h"
 
 namespace rdna4m6 {
 constexpr uint32_t kInstDp   = 0u;
@@ -22,26 +24,62 @@ constexpr uint32_t otg_of_inst(uint32_t inst) { return inst <= 2u ? inst : 0u; }
 
 namespace rdna4disp {
 
+// ---- Return codes and display-pipe statuses --------------------------------
+constexpr uint32_t kIoOk        = 0u;
+// kIOReturnNotReady tells IOAccelDisplayPipe::submitTransaction to proceed to
+// performTransaction without inserting an event-machine fence.
+constexpr uint32_t kWillPerform = 0xE00002D8u;
+
+enum Status : uint32_t {
+    kOk               = 0u,
+    kBadArg           = 1u,
+    kOff              = 2u,
+    kNoAccel          = 3u,
+    kAccelLayout      = 4u,
+    kFactsOff         = 5u,
+    kHasPipes         = 6u,
+    kNoPipe           = 7u,
+    kPipeNotOurs      = 8u,
+    kPipeMismatch     = 9u,
+    kProbeFailed      = 10u,
+    kAlready          = 11u,
+    kWriteFailed      = 12u,
+    kNoDisplayMachine = 13u,
+    kCapsFailed       = 14u,
+    kBusy             = 15u,
+    kNoEventMachine   = 16u,
+    kNullPipe         = 17u,
+    kFbNub            = 18u,
+    kStatusCount      = 19u,
+};
+
+constexpr const char *status_name(uint32_t s) {
+    return s == kOk               ? "OK"
+         : s == kBadArg           ? "bad argument"
+         : s == kOff              ? "display is OFF (garnet-metal-disp=0)"
+         : s == kNoAccel          ? "no GarnetAccelerator attached to GPU PCI device"
+         : s == kAccelLayout      ? "accelerator positive controls failed"
+         : s == kFactsOff         ? "required resource factory bits are off"
+         : s == kHasPipes         ? "display machine holds unverified pipes"
+         : s == kNoPipe           ? "no display pipe exists"
+         : s == kPipeNotOurs      ? "display pipe is not a verified GarnetDisplayPipe"
+         : s == kPipeMismatch     ? "display pipe back-links do not match accelerator/DM/primary FB"
+         : s == kProbeFailed      ? "requestProbe(1) failed"
+         : s == kAlready          ? "already adopted"
+         : s == kWriteFailed      ? "gate-byte write did not read back"
+         : s == kNoDisplayMachine ? "accel+0x378 is not a GarnetDisplayMachine"
+         : s == kCapsFailed       ? "IOAccelDisplayPipeCapabilities could not be published"
+         : s == kBusy             ? "another display adoption is already in progress"
+         : s == kNoEventMachine   ? "accel+0x380 is not a GarnetEventMachine"
+         : s == kNullPipe         ? "display machine stored a NULL pipe"
+         : s == kFbNub            ? "display nub interlock refused adoption"
+         : "unknown";
+}
+
+// ---- Boot-arg latch (default ON unless garnet-metal-disp=0) ----------------
 using rdna4latch::kLatchUnset;
 using rdna4latch::kLatchOff;
 using rdna4latch::kLatchOn;
-
-constexpr uint32_t kOk          = 0u;
-constexpr uint32_t kBadArg      = 1u;
-constexpr uint32_t kNotReady    = 2u;
-constexpr uint32_t kHung        = 3u;
-constexpr uint32_t kNoPipe      = 4u;
-
-constexpr uint32_t kActVramStat = 108u;
-
-constexpr uint32_t kNeedFacts   = 0x1Fu;
-
-enum AutoDisarmCause : uint32_t {
-    kAdNone    = 0u,
-    kAdWsClose = 1u,
-    kAdHung    = 2u,
-    kAdCrash   = 3u,
-};
 
 constexpr uint32_t latch_value(bool present, uint32_t val) {
     return garnetboot::on_unless_zero(present, val) ? kLatchOn : kLatchOff;
@@ -51,15 +89,8 @@ constexpr bool latch_is_on(uint32_t latch) {
     return latch == kLatchOn;
 }
 
-struct OpsShape {
-    uint32_t abi;
-    uint32_t size;
-    uint32_t dispFlags;
-};
-
-constexpr OpsShape ops_shape(bool dispOn) {
-    return OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V6, dispOn ? GARNET_DISP_F_ON : 0u };
-}
+// ---- Surviving diagnostic action admission ---------------------------------
+constexpr uint32_t kActVramStat = 108u;
 
 constexpr bool is_pipe_verb(uint32_t action) {
     return action >= 83u && action <= 87u;
@@ -82,12 +113,749 @@ constexpr bool native_exempt(bool latchOn, uint32_t action, uint64_t arg) {
     return action_admitted(latchOn, action) && verb_args_ok(action, arg);
 }
 
-constexpr bool ws_close_disarms(bool latchOn, bool closingIsWsSession) { return latchOn && closingIsWsSession; }
+// ---- Ops-table shape and required factory mask -----------------------------
+struct OpsShape {
+    uint32_t abi;
+    uint32_t size;
+    uint32_t dispFlags;
+};
 
-// ---- Vblank period & next-vblank delay arithmetic (pure integer, no __udivti3) --
+constexpr OpsShape ops_shape(bool dispOn) {
+    return OpsShape{ GARNET_METAL_ABI, GARNET_METAL_OPS_V7, dispOn ? GARNET_DISP_F_ON : 0u };
+}
+
+// IOAccelDisplayPipe::init calls createResource(NULL, 0x40) unconditionally, so
+// RESOURCE, SYSMEMORY, and VIDMEMORY factories must be active before requestProbe(1).
+constexpr uint32_t kNeedFacts = GARNET_FACT_RESOURCE | GARNET_FACT_SYSMEMORY | GARNET_FACT_VIDMEMORY;
+
+constexpr bool facts_ok(uint32_t mask) {
+    return (mask & kNeedFacts) == kNeedFacts;
+}
+
+constexpr uint32_t fact_mask(bool latchOn, uint32_t baseMask, uint32_t runtimeBits) {
+    return latchOn ? (baseMask | (runtimeBits & kNeedFacts)) : baseMask;
+}
+
+// ---- IOAcceleratorFamily2 object layout constants --------------------------
+// IOAccelDisplayPipe (size 0x318)
+constexpr uint32_t kPipeSize   = 0x318u;
+constexpr uint32_t kPipeAccel  = 0x88u;
+constexpr uint32_t kPipeDm     = 0x90u;
+constexpr uint32_t kPipeFb     = 0x98u;
+constexpr uint32_t kPipeFbRes  = 0xe0u;
+constexpr uint32_t kPipeActive = 0x298u;
+
+// IOGraphicsAccelerator2 (size 0xdd8)
+constexpr uint32_t kAccelSize     = 0xdd8u;
+constexpr uint32_t kAccelProvider = 0x368u;
+constexpr uint32_t kAccelDm       = 0x378u;
+constexpr uint32_t kAccelEm       = 0x380u;
+constexpr uint32_t kAccelCfgBase  = 0xc88u;
+constexpr uint32_t kAccelPipeGate = kAccelCfgBase + garnetmetal::kOffPipeUC; // 0xccf
+constexpr uint32_t kAccelCfgF0    = kAccelCfgBase + garnetmetal::kOffF0;     // 0xc90
+constexpr uint32_t kAccelCfgF4    = kAccelCfgBase + garnetmetal::kOffF4;     // 0xcb0
+static_assert(kAccelPipeGate == 0xccfu && kAccelCfgF4 == 0xcb0u,
+              "IOAccelConfig base offsets must align with accel+0xccf and accel+0xcb0");
+
+// IOAccelDisplayMachine
+constexpr uint32_t kDmPipes = 0x88u;
+constexpr uint32_t kDmCount = 0x108u;
+
+// IOAccelEventMachineFast2 (size 0xd30)
+constexpr uint32_t kEmSize  = 0xd30u;
+constexpr uint32_t kEmCount = 0x30u;
+constexpr uint32_t kEmDone  = 0xf8u;
+constexpr uint32_t kEmSub   = 0xfcu;
+
+// IOAccelDisplayPipeTransaction2 (size 0x1b8)
+constexpr uint32_t kTxnSize     = 0x1b8u;
+constexpr uint32_t kTxnPlanes   = 0x38u;
+constexpr uint32_t kTxnDirty    = 0x48u;
+constexpr uint32_t kTxnStatus   = 0x58u;
+constexpr uint32_t kTxnVblTime  = 0x178u;
+constexpr uint32_t kTxnVblNext  = 0x188u;
+constexpr uint32_t kPlaneSurf   = 0x20u;
+constexpr uint32_t kPlaneRes    = 0x30u;
+constexpr uint64_t kDirtyPlane0 = 1ull;
+constexpr const char kTxnClass[] = "IOAccelDisplayPipeTransaction2";
+
+// IOSurface fields read on display transactions
+constexpr uint32_t kSurfW      = 0x58u;
+constexpr uint32_t kSurfH      = 0x60u;
+constexpr uint32_t kSurfBpr    = 0x68u;
+constexpr uint32_t kSurfBpe    = 0x70u;
+constexpr uint32_t kSurfElemW  = 0x72u;
+constexpr uint32_t kSurfBase   = 0x78u;
+constexpr uint32_t kSurfFmt    = 0x80u;
+constexpr uint32_t kSurfUnk88  = 0x88u;
+constexpr uint32_t kSurfPlanes = 0x98u;
+constexpr uint32_t kSurfFlags  = 0x3dau;
+
+// IOAccelResource2, device cache, and IOAccelSysMemory
+constexpr uint32_t kResShortcutFlag = 0xeu;
+constexpr uint32_t kResPrepared     = 0x70u;
+constexpr uint32_t kResSysMem       = 0x80u;
+constexpr uint32_t kResW            = 0xb0u;
+constexpr uint32_t kResH            = 0xb2u;
+constexpr uint32_t kResBpr          = 0xc0u;
+constexpr uint32_t kResDc           = 0xe0u;
+constexpr uint8_t  kResShortcutBit  = 0x10u;
+constexpr uint32_t kDcSurf          = 0x10u;
+constexpr uint32_t kSmFlags         = 0xcu;
+constexpr uint32_t kSmLen           = 0x40u;
+constexpr uint32_t kSmMd            = 0xd0u;
+constexpr uint8_t  kSmBit4          = 0x04u;
+
+// ---- Kernel pointer and object-bounds helpers ------------------------------
+constexpr uint64_t kKernelHalf = 0xffffff7000000000ull;
+constexpr bool kptr_ok(uint64_t p) { return p >= kKernelHalf; }
+
+constexpr bool in_object(uint64_t off, uint64_t width, uint64_t size) {
+    return width != 0ull && off <= size && width <= size - off;
+}
+static_assert(in_object(kDmCount, 4u, 0x178u) && !in_object(0x178u, 1u, 0x178u),
+              "in_object edge cases");
+static_assert(in_object(kTxnVblTime, 8u, kTxnSize) &&
+              in_object(kTxnVblNext, 8u, kTxnSize) &&
+              kTxnVblNext == kTxnVblTime + 0x10u,
+              "vblank timestamp words lie inside IOAccelDisplayPipeTransaction2");
+static_assert(kAccelPipeGate < kAccelSize && kAccelCfgF4 + 4u <= kAccelSize,
+              "accelerator config control offsets lie inside IOGraphicsAccelerator2");
+
+// ---- Accelerator positive controls -----------------------------------------
+constexpr bool accel_layout_ok(uint32_t atCfgF0, uint32_t atCfgF4Low, uint8_t pipeGate) {
+    return atCfgF0 == 0x480000u && atCfgF4Low == 8u && pipeGate <= 1u;
+}
+static_assert(garnetmetal::kCfgStores[1].off == garnetmetal::kOffF0 &&
+              garnetmetal::kCfgStores[1].value == 0x480000ull,
+              "accel_layout_ok +0x08 constant matches populate_config");
+static_assert(garnetmetal::kCfgStores[6].off == garnetmetal::kOffF4 &&
+              (garnetmetal::kCfgStores[6].value & 0xffffffffull) == 8ull,
+              "accel_layout_ok +0x28 constant matches populate_config");
+
+// ---- Pipe table and display-pipe adoption & arming decisions ---------------
+constexpr uint32_t kMaxPipes = 8u;
+
+inline int pipe_table_find(const uint64_t *t, uint32_t n, uint64_t p) {
+    for (uint32_t i = 0u; i < n && i < kMaxPipes; ++i) {
+        if (t[i] == p && p != 0ull) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+struct PipeFbEntry {
+    uint64_t pipe      { 0ull };
+    uint64_t fb        { 0ull };
+    uint32_t dispIndex { 0u }; // 0 = primary boot/console FB, 1..4 = secondary GarnetDisplayNub FB
+    uint32_t otg       { 0u };
+};
+
+struct PipeFbMap {
+    PipeFbEntry e[kMaxPipes] {};
+    uint32_t    count { 0u };
+};
+
+inline int pipe_map_find(const PipeFbMap &m, uint64_t pipe) {
+    if (pipe == 0ull) return -1;
+    const uint32_t n = m.count > kMaxPipes ? kMaxPipes : m.count;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (m.e[i].pipe == pipe) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+inline bool pipe_map_has_fb(const PipeFbMap &m, uint64_t fb) {
+    if (fb == 0ull) return false;
+    const uint32_t n = m.count > kMaxPipes ? kMaxPipes : m.count;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (m.e[i].fb == fb) return true;
+    }
+    return false;
+}
+
+inline bool pipe_map_insert(PipeFbMap &m, uint64_t pipe, uint64_t fb,
+                            uint32_t dispIndex, uint32_t otg) {
+    if (pipe == 0ull || fb == 0ull || m.count >= kMaxPipes) return false;
+    if (pipe_map_find(m, pipe) >= 0 || pipe_map_has_fb(m, fb)) return false;
+    m.e[m.count] = PipeFbEntry { pipe, fb, dispIndex, otg };
+    ++m.count;
+    return true;
+}
+
+inline uint32_t pipe_map_disp_index(const PipeFbMap &m, uint64_t pipe) {
+    const int idx = pipe_map_find(m, pipe);
+    return idx >= 0 ? m.e[idx].dispIndex : 0u;
+}
+
+struct PipeProbe {
+    bool     accelOk       { false };
+    bool     dmReadable    { false };
+    uint32_t count         { 0u };
+    bool     havePipe      { false };
+    bool     nullPipe      { false };
+    bool     classOurs     { false };
+    bool     traced        { false };
+    bool     backAccel     { false };
+    bool     backDm        { false };
+    bool     backFb        { false };
+    bool     fbOurs        { false };
+    uint32_t maxPipes      { 1u };
+    uint32_t verifiedCount { 0u };
+    bool     dupFb         { false };
+};
+
+constexpr bool pipe_count_ok(const PipeProbe &p) {
+    return p.count >= 1u &&
+           p.count <= (p.maxPipes >= 1u ? p.maxPipes : 1u) &&
+           p.count <= kMaxPipes &&
+           !p.dupFb &&
+           (p.count == 1u || p.verifiedCount == p.count);
+}
+
+constexpr bool pipe_ok(const PipeProbe &p) {
+    return p.accelOk && p.dmReadable && pipe_count_ok(p) && p.havePipe && !p.nullPipe &&
+           p.classOurs && p.traced && p.backAccel && p.backDm && p.backFb && p.fbOurs;
+}
+
+constexpr uint32_t pipe_verdict(const PipeProbe &p) {
+    return !p.accelOk                          ? kNoAccel
+         : !p.dmReadable                       ? kNoDisplayMachine
+         : p.count == 0u                       ? kNoPipe
+         : p.nullPipe                          ? kNullPipe
+         : !p.havePipe                         ? kNoPipe
+         : (!p.classOurs || !p.traced)         ? kPipeNotOurs
+         : (!pipe_count_ok(p) || !p.backAccel ||
+            !p.backDm || !p.backFb || !p.fbOurs) ? kPipeMismatch
+         : kOk;
+}
+
+constexpr uint32_t adopt_precheck(const PipeProbe &before) {
+    return !before.accelOk    ? kNoAccel
+         : !before.dmReadable ? kNoDisplayMachine
+         : before.count == 0u ? kOk
+         : before.nullPipe    ? kNullPipe
+         : pipe_ok(before)    ? kAlready
+         : kHasPipes;
+}
+
+constexpr uint32_t kAdoptMismatchRetrySliceMs = 20u;
+constexpr uint32_t kAdoptMismatchRetryMaxMs   = 1000u;
+constexpr uint32_t kAdoptMismatchMaxRetries   = kAdoptMismatchRetryMaxMs / kAdoptMismatchRetrySliceMs;
+
+constexpr bool adopt_status_retryable(uint32_t status) {
+    return status == kPipeMismatch;
+}
+
+struct ArmIn {
+    bool latchOn;
+    bool factsOk;
+    bool pipeOk;
+    bool accelLayoutOk;
+};
+
+constexpr uint32_t arm_decide(uint64_t arg, const ArmIn &a) {
+    return arg > 1ull        ? kBadArg
+         : arg == 0ull       ? kOk
+         : !a.latchOn        ? kOff
+         : !a.factsOk        ? kFactsOff
+         : !a.pipeOk         ? kNoPipe
+         : !a.accelLayoutOk  ? kAccelLayout
+         : kOk;
+}
+
+// ---- Crash-loop guard, auto-disarm causes, reload & mode-change windows ----
+constexpr uint32_t kGuardCalls    = 3u;
+constexpr uint64_t kGuardWindowNs = 120ull * 1000000000ull;
+
+constexpr bool guard_trip(uint32_t idx, uint64_t nowNs, uint64_t oldestNs) {
+    return idx + 1u >= kGuardCalls && nowNs >= oldestNs && (nowNs - oldestNs) <= kGuardWindowNs;
+}
+
+enum AutoCause : uint32_t {
+    kAdNone    = 0u,
+    kAdGuard   = 1u,
+    kAdWsClose = 2u,
+    kAdHung    = 3u,
+    kAdCount   = 4u,
+};
+
+constexpr const char *auto_cause_name(uint32_t c) {
+    return c == kAdGuard   ? "WindowServer restart loop (slot 267 x3 within 120 s)"
+         : c == kAdWsClose ? "WindowServer GPU client closed while armed"
+         : c == kAdHung    ? "GPU declared HUNG while armed"
+         : "none";
+}
+
+constexpr uint64_t kReloadWindowNs = 15ull * 1000000000ull;
+constexpr uint64_t kReloadSettleNs = 12ull * 1000000000ull;
+
+constexpr bool reload_live(uint32_t open, uint64_t openNs, uint64_t nowNs) {
+    return open != 0u && nowNs >= openNs && (nowNs - openNs) < kReloadWindowNs;
+}
+
+constexpr bool reload_honoured(bool live, bool hung) {
+    return live && !hung;
+}
+
+constexpr bool reload_settled(bool closeSeen, bool seen267, uint64_t lastTolNs, uint64_t nowNs) {
+    return closeSeen && seen267 && (nowNs < lastTolNs || (nowNs - lastTolNs) >= kReloadSettleNs);
+}
+
+enum ReloadEv : uint32_t {
+    kRwOpened    = 0u,
+    kRwTolerated = 1u,
+    kRwClosed267 = 2u,
+    kRwExpired   = 3u,
+    kRwCount     = 4u,
+};
+
+constexpr uint32_t reload_state(bool live, bool closeSeen) {
+    return live ? (closeSeen ? 2u : 1u) : 0u;
+}
+
+constexpr uint64_t kModeChangeWindowNs = 5ull * 1000000000ull;
+
+constexpr bool mode_change_live(uint32_t pending, uint64_t armedNs, uint64_t nowNs) {
+    return pending != 0u && nowNs >= armedNs && (nowNs - armedNs) < kModeChangeWindowNs;
+}
+
+constexpr bool mode_change_honoured(bool live, bool hung) {
+    return live && !hung;
+}
+
+// ---- PCI admission, status flags, and WindowServer close-disarm policy -----
+constexpr bool pci_admit(bool latchOn, uint32_t factoryMask) {
+    return latchOn && facts_ok(factoryMask);
+}
+
+constexpr uint32_t kFlagOn           = 1u;
+constexpr uint32_t kFlagAdopted      = 2u;
+constexpr uint32_t kFlagArmed        = 4u;
+constexpr uint32_t kFlagCaps         = 8u;
+constexpr uint32_t kFlagShortcut     = 16u;
+constexpr uint32_t kFlagBar0Wc       = 32u;
+constexpr uint32_t kFlagAutoDisarmed = 64u;
+constexpr uint32_t kFlagCauseShift   = 8u;
+
+constexpr uint32_t disp_flags(bool on, bool adopted, bool armed, bool caps,
+                              bool shortcut, bool bar0Wc, uint32_t autoCause = 0u) {
+    return (on ? kFlagOn : 0u) |
+           (adopted ? kFlagAdopted : 0u) |
+           (armed ? kFlagArmed : 0u) |
+           (caps ? kFlagCaps : 0u) |
+           (shortcut ? kFlagShortcut : 0u) |
+           (bar0Wc ? kFlagBar0Wc : 0u) |
+           (autoCause != 0u && autoCause < kAdCount
+                ? (kFlagAutoDisarmed | (autoCause << kFlagCauseShift))
+                : 0u);
+}
+
+constexpr bool ws_close_disarms(bool latchOn, bool closingIsWsSession) {
+    return latchOn && closingIsWsSession;
+}
+
+constexpr uint32_t kWsRearmBudget = 2u;
+
+// Bounded per-boot WindowServer respawn re-arm policy: allow up to kWsRearmBudget
+// respawns while the GPU is healthy; once exhausted or hung, permanently auto-disarm.
+constexpr bool ws_close_can_rearm(uint32_t rearmCount, bool hung) {
+    return !hung && rearmCount < kWsRearmBudget;
+}
+
+// ---- Display pipe submit / completion / BAR0 console present bounds --------
+constexpr uint32_t submit_result(bool statusKnown, uint32_t txnStatus) {
+    return (statusKnown && txnStatus != 0u) ? txnStatus : kWillPerform;
+}
+
+constexpr uint64_t iscomplete_result() { return 1ull; }
+
+constexpr uint32_t kFmtBGRA = 0x42475241u; // 'BGRA' (kCVPixelFormatType_32BGRA)
+constexpr uint32_t kFmtL10R = 0x6C313072u; // 'l10r' (kCVPixelFormatType_ARGB2101010LEPacked)
+constexpr uint32_t kPlaneFmtARGB8888    = 8u;
+constexpr uint32_t kPlaneFmtARGB2101010 = 10u;
+
+enum CopyOp : uint32_t {
+    kCopyReject     = 0u,
+    kCopyRaw        = 1u,
+    kCopyBgraToL10r = 2u,
+    kCopyL10rToBgra = 3u,
+};
+
+constexpr CopyOp copy_op_for_formats(uint32_t srcFmt, uint32_t planeFmt) {
+    if (planeFmt == kPlaneFmtARGB8888) {
+        if (srcFmt == kFmtBGRA) return kCopyRaw;
+        if (srcFmt == kFmtL10R) return kCopyL10rToBgra;
+        return kCopyReject;
+    }
+    if (planeFmt == kPlaneFmtARGB2101010) {
+        if (srcFmt == kFmtL10R) return kCopyRaw;
+        if (srcFmt == kFmtBGRA) return kCopyBgraToL10r;
+        return kCopyReject;
+    }
+    return kCopyReject;
+}
+
+constexpr bool source_admitted(uint64_t baseOffset, uint32_t planeCount,
+                               uint32_t pixelFormat, uint32_t bytesPerElement,
+                               uint32_t planeFmt = kPlaneFmtARGB8888) {
+    return baseOffset == 0ull && planeCount <= 1u && bytesPerElement == 4u &&
+           copy_op_for_formats(pixelFormat, planeFmt) != kCopyReject;
+}
+
+// Pure integer 8-bit ARGB8888 ('BGRA' LE: A[31:24] R[23:16] G[15:8] B[7:0]) ->
+// 10-bit ARGB2101010 ('l10r' LE: A[31:30] R[29:20] G[19:10] B[9:0]).
+constexpr uint32_t bgra8_to_l10r(uint32_t px) {
+    const uint32_t a2  = (px >> 30) & 0x3u;
+    const uint32_t r8  = (px >> 16) & 0xFFu;
+    const uint32_t g8  = (px >> 8)  & 0xFFu;
+    const uint32_t b8  =  px        & 0xFFu;
+    const uint32_t r10 = (r8 << 2) | (r8 >> 6);
+    const uint32_t g10 = (g8 << 2) | (g8 >> 6);
+    const uint32_t b10 = (b8 << 2) | (b8 >> 6);
+    return (a2 << 30) | (r10 << 20) | (g10 << 10) | b10;
+}
+
+// Pure integer 10-bit ARGB2101010 ('l10r' LE) -> 8-bit ARGB8888 ('BGRA' LE).
+constexpr uint32_t l10r_to_bgra8(uint32_t px) {
+    const uint32_t a2 = (px >> 30) & 0x3u;
+    const uint32_t a8 = a2 * 0x55u;
+    const uint32_t r8 = (px >> 22) & 0xFFu;
+    const uint32_t g8 = (px >> 12) & 0xFFu;
+    const uint32_t b8 = (px >> 2)  & 0xFFu;
+    return (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
+}
+
+inline void convert_row_inplace(uint8_t *buf, uint64_t pixelCount, CopyOp op) {
+    if (op == kCopyBgraToL10r) {
+        for (uint64_t i = 0ull; i < pixelCount; ++i) {
+            uint8_t *p = buf + i * 4ull;
+            const uint32_t src = static_cast<uint32_t>(p[0]) |
+                                 (static_cast<uint32_t>(p[1]) << 8) |
+                                 (static_cast<uint32_t>(p[2]) << 16) |
+                                 (static_cast<uint32_t>(p[3]) << 24);
+            const uint32_t dst = bgra8_to_l10r(src);
+            p[0] = static_cast<uint8_t>(dst & 0xFFu);
+            p[1] = static_cast<uint8_t>((dst >> 8) & 0xFFu);
+            p[2] = static_cast<uint8_t>((dst >> 16) & 0xFFu);
+            p[3] = static_cast<uint8_t>((dst >> 24) & 0xFFu);
+        }
+    } else if (op == kCopyL10rToBgra) {
+        for (uint64_t i = 0ull; i < pixelCount; ++i) {
+            uint8_t *p = buf + i * 4ull;
+            const uint32_t src = static_cast<uint32_t>(p[0]) |
+                                 (static_cast<uint32_t>(p[1]) << 8) |
+                                 (static_cast<uint32_t>(p[2]) << 16) |
+                                 (static_cast<uint32_t>(p[3]) << 24);
+            const uint32_t dst = l10r_to_bgra8(src);
+            p[0] = static_cast<uint8_t>(dst & 0xFFu);
+            p[1] = static_cast<uint8_t>((dst >> 8) & 0xFFu);
+            p[2] = static_cast<uint8_t>((dst >> 16) & 0xFFu);
+            p[3] = static_cast<uint8_t>((dst >> 24) & 0xFFu);
+        }
+    }
+}
+
+constexpr uint32_t kScratchBytes = 16384u;
+
+enum BoundsVerdict : uint32_t {
+    kBOk     = 0u,
+    kBBadArg = 1u,
+    kBGeom   = 2u,
+    kBStride = 3u,
+    kBDest   = 4u,
+    kBSrc    = 5u,
+};
+
+struct BoundsIn {
+    uint64_t width;
+    uint64_t height;
+    uint64_t srcBytesPerRow;
+    uint64_t srcBytes;
+    uint64_t consoleWidth;
+    uint64_t consoleHeight;
+    uint64_t consoleStride;
+    uint64_t consoleBytes;
+};
+
+constexpr uint32_t bounds_check(const BoundsIn &b) {
+    if (b.width == 0ull || b.height == 0ull || b.srcBytesPerRow == 0ull || b.srcBytes == 0ull ||
+        b.consoleWidth == 0ull || b.consoleHeight == 0ull ||
+        b.consoleStride == 0ull || b.consoleBytes == 0ull) {
+        return kBBadArg;
+    }
+    if (b.width > 0xffffffffull || b.height > 0xffffffffull ||
+        b.srcBytesPerRow > 0xffffffffull || b.consoleStride > 0xffffffffull ||
+        b.consoleHeight > 0xffffffffull) {
+        return kBBadArg;
+    }
+    if (b.width != b.consoleWidth || b.height > b.consoleHeight) return kBGeom;
+    const uint64_t row = b.width * 4ull;
+    if (row > kScratchBytes) return kBGeom;
+    if (b.srcBytesPerRow < row || b.consoleStride < row) return kBStride;
+    if (b.width * b.height * 4ull > b.consoleBytes) return kBDest;
+    if ((b.height - 1ull) * b.consoleStride + row > b.consoleBytes) return kBDest;
+    if ((b.height - 1ull) * b.srcBytesPerRow + row > b.srcBytes) return kBSrc;
+    return kBOk;
+}
+
+enum PerfReason : uint32_t {
+    kPfCopied       = 0u,
+    kPfDisarmed     = 1u,
+    kPfNoPlane      = 2u,
+    kPfBadTxn       = 3u,
+    kPfBadArr       = 4u,
+    kPfBadSurf      = 5u,
+    kPfBadRes       = 6u,
+    kPfBadSrc       = 7u,
+    kPfFormat       = 8u,
+    kPfMismatch     = 9u,
+    kPfNoConsole    = 10u,
+    kPfGeom         = 11u,
+    kPfStride       = 12u,
+    kPfDest         = 13u,
+    kPfSrcRange     = 14u,
+    kPfBusy         = 15u,
+    kPfNoScratch    = 16u,
+    kPfSrcRead      = 17u,
+    kPfDstWrite     = 18u,
+    kPfNotPrepared  = 19u,
+    kPfScanOwned    = 20u,
+    kPfTransition   = 21u,
+    kPfCount        = 22u,
+};
+
+constexpr const char *perf_name(uint32_t r) {
+    return r == kPfCopied      ? "copied"
+         : r == kPfDisarmed    ? "disarmed"
+         : r == kPfNoPlane     ? "no plane 0"
+         : r == kPfBadTxn      ? "bad txn pointer"
+         : r == kPfBadArr      ? "bad plane array pointer"
+         : r == kPfBadSurf     ? "bad IOSurface/resource pointer"
+         : r == kPfBadRes      ? "unreadable resource fields"
+         : r == kPfBadSrc      ? "unreadable SysMemory descriptor"
+         : r == kPfFormat      ? "unsupported surface format/layout"
+         : r == kPfMismatch    ? "IOSurface/resource geometry mismatch"
+         : r == kPfNoConsole   ? "console region unavailable"
+         : r == kPfGeom        ? "geometry out of bounds"
+         : r == kPfStride      ? "stride too narrow"
+         : r == kPfDest        ? "destination past console"
+         : r == kPfSrcRange    ? "source past SysMemory"
+         : r == kPfBusy        ? "scratch busy"
+         : r == kPfNoScratch   ? "scratch unavailable"
+         : r == kPfSrcRead     ? "short source read"
+         : r == kPfDstWrite    ? "console write refused"
+         : r == kPfNotPrepared ? "descriptor not prepared by submit"
+         : r == kPfScanOwned   ? "scanout plane owned by native client"
+         : r == kPfTransition  ? "display mode/depth transition in progress"
+         : "unknown";
+}
+
+constexpr uint32_t perf_reason_from_bounds(uint32_t bv) {
+    return bv == kBOk                              ? kPfCopied
+         : (bv == kBGeom || bv == kBBadArg)        ? kPfGeom
+         : bv == kBStride                          ? kPfStride
+         : bv == kBDest                            ? kPfDest
+         : kPfSrcRange;
+}
+
+constexpr bool geometry_agrees(uint64_t sw, uint64_t sh, uint64_t sbpr,
+                               uint64_t rw, uint64_t rh, uint64_t rbpr) {
+    return sw == rw && sh == rh && sbpr == rbpr;
+}
+
+// ---- Lock-free prepared IOMemoryDescriptor cache (submit wires, perform reads) --
+constexpr uint32_t kMdCacheN = 8u;
+
+enum MdState : uint32_t {
+    kMdEmpty    = 0u,
+    kMdFilling  = 1u,
+    kMdReady    = 2u,
+    kMdRetiring = 3u,
+};
+
+struct MdEntry {
+    uint64_t md;
+    uint32_t state;
+    uint32_t busy;
+    uint64_t last;
+};
+
+struct MdCache {
+    MdEntry  e[kMdCacheN];
+    uint64_t tick;
+    uint64_t prepared, prepFail, hits, misses, evicted, evictBlocked, full, tornDown, leaked, drainFail;
+};
+
+inline int mdc_acquire(MdCache &c, uint64_t md) {
+    if (md == 0ull) return -1;
+    for (uint32_t i = 0u; i < kMdCacheN; ++i) {
+        if (__atomic_load_n(&c.e[i].state, __ATOMIC_ACQUIRE) != kMdReady ||
+            __atomic_load_n(&c.e[i].md, __ATOMIC_ACQUIRE) != md) {
+            continue;
+        }
+        __atomic_add_fetch(&c.e[i].busy, 1u, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&c.e[i].state, __ATOMIC_SEQ_CST) == kMdReady &&
+            __atomic_load_n(&c.e[i].md, __ATOMIC_ACQUIRE) == md) {
+            __atomic_store_n(&c.e[i].last, __atomic_add_fetch(&c.tick, 1ull, __ATOMIC_RELAXED),
+                             __ATOMIC_RELAXED);
+            return static_cast<int>(i);
+        }
+        __atomic_sub_fetch(&c.e[i].busy, 1u, __ATOMIC_RELEASE);
+    }
+    return -1;
+}
+
+inline void mdc_release(MdCache &c, int i) {
+    if (i >= 0 && static_cast<uint32_t>(i) < kMdCacheN) {
+        __atomic_sub_fetch(&c.e[i].busy, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+inline bool mdc_held(MdCache &c, uint64_t md) {
+    if (md == 0ull) return false;
+    for (uint32_t i = 0u; i < kMdCacheN; ++i) {
+        if (__atomic_load_n(&c.e[i].state, __ATOMIC_ACQUIRE) == kMdReady &&
+            __atomic_load_n(&c.e[i].md, __ATOMIC_ACQUIRE) == md &&
+            __atomic_load_n(&c.e[i].busy, __ATOMIC_ACQUIRE) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool mdc_touch(MdCache &c, uint64_t md) {
+    for (uint32_t i = 0u; i < kMdCacheN; ++i) {
+        if (__atomic_load_n(&c.e[i].state, __ATOMIC_ACQUIRE) == kMdReady &&
+            __atomic_load_n(&c.e[i].md, __ATOMIC_ACQUIRE) == md) {
+            __atomic_store_n(&c.e[i].last, __atomic_add_fetch(&c.tick, 1ull, __ATOMIC_RELAXED),
+                             __ATOMIC_RELAXED);
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool mdc_retire(MdCache &c, uint32_t i) {
+    uint32_t exp = kMdReady;
+    if (!__atomic_compare_exchange_n(&c.e[i].state, &exp, static_cast<uint32_t>(kMdRetiring),
+                                     false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        return false;
+    }
+    if (__atomic_load_n(&c.e[i].busy, __ATOMIC_SEQ_CST) != 0u) {
+        __atomic_store_n(&c.e[i].state, static_cast<uint32_t>(kMdReady), __ATOMIC_SEQ_CST);
+        return false;
+    }
+    return true;
+}
+
+// ---- Resource slot 62 (type 0xC0 display IOSurfaces) and prepare shortcut --
+// Skip the prepared shortcut when SysMemory+0xc bit 4 is set or unreadable so
+// IOAccelVidMemoryList::moveMemoryToHead is never bypassed unsafely.
+constexpr bool shortcut_allowed(bool sysMemFlagsKnown, bool bit4Set) {
+    return sysMemFlagsKnown && !bit4Set;
+}
+
+struct Res62In {
+    bool     smKnown;
+    uint64_t smLen;
+    bool     surfKnown;
+    uint64_t surfBpr;
+    bool     flagsKnown;
+    bool     bit4;
+    bool     switchOn;
+};
+
+struct Res62Plan {
+    bool     handled;
+    uint64_t allocSize;
+    uint64_t bytesPerRow;
+    bool     shortcut;
+    bool     shortcutRefused;
+};
+
+constexpr Res62Plan res62_plan(const Res62In &in) {
+    const bool ok = in.smKnown && in.smLen != 0ull && in.surfKnown && in.surfBpr != 0ull;
+    const bool allowSc = shortcut_allowed(in.flagsKnown, in.bit4);
+    return Res62Plan{
+        ok,
+        ok ? in.smLen : 0ull,
+        ok ? in.surfBpr : 0ull,
+        in.switchOn && allowSc,
+        in.switchOn && !allowSc,
+    };
+}
+
+// ---- Stand-in memory object returned by slot 267 (initFramebufferResource) -
+// +0xd bit 0x10 skips pruneOrphanedMappings on destroy; slot 39 (map) returns 0
+// and slot 5 (release) is a static-storage no-op.
+constexpr uint32_t kObjSize        = 0x80u;
+constexpr uint32_t kObjFlagC       = 0x0cu;
+constexpr uint32_t kObjFlagD       = 0x0du;
+constexpr uint32_t kObjZero38      = 0x38u;
+constexpr uint8_t  kObjFlagDValue  = 0x10u;
+constexpr uint32_t kObjVtSlots     = 48u;
+constexpr uint32_t kObjSlotRelease = 5u;
+constexpr uint32_t kObjSlotMap     = 39u;
+static_assert(kObjSlotRelease * 8u == 0x28u && kObjSlotMap * 8u == 0x138u,
+              "stand-in vtable slots must match release (+0x28) and map (+0x138)");
+static_assert(kObjVtSlots > kObjSlotMap && kObjZero38 + 8u <= kObjSize,
+              "stand-in storage must cover all accessed fields and vtable slots");
+
+inline void standin_fill(uint8_t *o) {
+    for (uint32_t i = 8u; i < kObjSize; ++i) o[i] = 0u;
+    o[kObjFlagC] = 0u;
+    o[kObjFlagD] = kObjFlagDValue;
+}
+
+inline uint32_t standin_check(const uint8_t *o) {
+    if (o[kObjFlagD] != kObjFlagDValue) return 1u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if (o[kObjZero38 + i] != 0u) return 2u;
+    }
+    return 0u;
+}
+
+// ---- Timing stats ----------------------------------------------------------
+struct Dur {
+    uint64_t n, sum, min, max;
+};
+
+inline void dur_note(Dur &d, uint64_t ns) {
+    if (d.n == 0ull || ns < d.min) d.min = ns;
+    if (ns > d.max) d.max = ns;
+    d.sum += ns;
+    d.n += 1ull;
+}
+
+constexpr uint64_t dur_avg(const Dur &d) {
+    return d.n ? d.sum / d.n : 0ull;
+}
+
+struct Ival {
+    uint64_t last;
+    Dur      d;
+};
+
+inline void ival_note(Ival &v, uint64_t nowNs) {
+    const uint64_t prev = __atomic_exchange_n(&v.last, nowNs, __ATOMIC_ACQ_REL);
+    if (prev != 0ull && nowNs >= prev) dur_note(v.d, nowNs - prev);
+}
+
+inline void ival_reset(Ival &v) {
+    __atomic_store_n(&v.last, 0ull, __ATOMIC_RELEASE);
+    v.d = Dur{};
+}
+
+// ---- Vblank period, next-vblank delay, and mach_absolute_time stamping -----
+constexpr uint64_t kVblPeriodMinNs = 1000000ull;   // 1000 Hz
+constexpr uint64_t kVblPeriodMaxNs = 100000000ull; // 10 Hz
+
+// 128-bit by 64-bit floor division using shift-subtract so x86_64 kernel builds
+// never emit a __udivti3 compiler-rt reference.
 constexpr uint64_t muldiv64_floor(uint64_t a, uint64_t b, uint64_t d) {
     if (d == 0ull || a == 0ull || b == 0ull) return 0ull;
-    const unsigned __int128 prod = static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b);
+    const unsigned __int128 prod =
+        static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b);
     uint64_t hi = static_cast<uint64_t>(prod >> 64);
     uint64_t lo = static_cast<uint64_t>(prod);
     if (hi == 0ull) return lo / d;
@@ -106,19 +874,21 @@ constexpr uint64_t muldiv64_floor(uint64_t a, uint64_t b, uint64_t d) {
 }
 
 constexpr uint64_t vbl_period_ns(uint32_t hTot, uint32_t vTot, uint64_t pixHz) {
-    if (hTot == 0u || vTot == 0u || pixHz == 0ull) return 0ull;
+    if (hTot == 0u || vTot == 0u || pixHz == 0ull || pixHz > 4000000000ull) return 0ull;
     const uint64_t pixels = static_cast<uint64_t>(hTot) * static_cast<uint64_t>(vTot);
     if (pixels == 0ull) return 0ull;
     const uint64_t ns = muldiv64_floor(pixels, 1000000000ull, pixHz);
-    if (ns < 2000000ull || ns > 100000000ull) return 0ull; // Plausible 10 Hz..500 Hz
-    return ns;
+    return (ns >= kVblPeriodMinNs && ns <= kVblPeriodMaxNs) ? ns : 0ull;
 }
 
 constexpr bool vbl_delay_ns(uint32_t vPos, uint32_t hPos, uint32_t vBlankStart,
                             uint32_t hTot, uint32_t vTot, uint64_t periodNs,
                             uint64_t *delayOut) {
-    if (delayOut == nullptr || hTot == 0u || vTot == 0u || periodNs == 0ull) return false;
-    if (vPos >= vTot || hPos >= hTot || vBlankStart >= vTot) return false;
+    if (delayOut == nullptr || hTot == 0u || vTot == 0u ||
+        vPos >= vTot || hPos >= hTot || vBlankStart >= vTot ||
+        periodNs < kVblPeriodMinNs || periodNs > kVblPeriodMaxNs) {
+        return false;
+    }
     const uint64_t totalPx = static_cast<uint64_t>(hTot) * static_cast<uint64_t>(vTot);
     const uint64_t curPx   = static_cast<uint64_t>(vPos) * static_cast<uint64_t>(hTot) + static_cast<uint64_t>(hPos);
     const uint64_t vbsPx   = static_cast<uint64_t>(vBlankStart) * static_cast<uint64_t>(hTot);
@@ -127,45 +897,95 @@ constexpr bool vbl_delay_ns(uint32_t vPos, uint32_t hPos, uint32_t vBlankStart,
     return true;
 }
 
-// ---- Reload / close-disarm state structures --------------------------------
-constexpr uint64_t kReloadWindowNs = 10000000000ull; // 10 s WindowServer reload tolerance
+constexpr bool ns_to_abs(uint64_t ns, uint32_t numer, uint32_t denom, uint64_t *out) {
+    if (numer == 0u || denom == 0u || out == nullptr) return false;
+    const uint64_t q = ns / numer;
+    const uint64_t r = ns % numer;
+    if (q > ~0ull / denom) return false;
+    const uint64_t hi = q * denom;
+    const uint64_t lo = r * denom / numer;
+    if (hi > ~0ull - lo) return false;
+    *out = hi + lo;
+    return true;
+}
 
-struct PipeProbe {
-    bool     accelOk    { false };
-    bool     dmReadable { false };
-    bool     havePipe   { false };
-    bool     classOurs  { false };
-    bool     traced     { false };
-    bool     backAccel  { false };
-    bool     backDm     { false };
-    bool     backFb     { false };
-    bool     fbOurs     { false };
-    uint32_t count      { 0u };
+struct VblPlan {
+    bool     ok;
+    uint64_t t;
+    uint64_t next;
+    uint64_t periodAbs;
 };
 
-struct MdCache {
-    uint64_t md[4] {};
-    uint32_t count { 0u };
+// Reports the most recent completed VBL timestamp (`t <= nowAbs`) for
+// actual_host_time and the upcoming VBL (`next = t + periodAbs > nowAbs`).
+constexpr VblPlan vbl_plan(uint64_t nowAbs, uint64_t delayNs, uint64_t periodNs,
+                           uint32_t numer, uint32_t denom) {
+    VblPlan p { false, 0ull, 0ull, 0ull };
+    if (delayNs > periodNs) return p;
+    uint64_t dAbs = 0ull, pAbs = 0ull;
+    if (!ns_to_abs(delayNs, numer, denom, &dAbs) ||
+        !ns_to_abs(periodNs, numer, denom, &pAbs) ||
+        pAbs == 0ull || dAbs > pAbs) {
+        return p;
+    }
+    uint64_t t = 0ull;
+    uint64_t next = 0ull;
+    if (dAbs == 0ull) {
+        if (pAbs > ~0ull - nowAbs) return p;
+        t    = nowAbs;
+        next = nowAbs + pAbs;
+    } else {
+        if (dAbs > ~0ull - nowAbs) return p;
+        next = nowAbs + dAbs;
+        if (next < pAbs) return p;
+        t = next - pAbs;
+    }
+    p.ok        = true;
+    p.t         = t;
+    p.next      = next;
+    p.periodAbs = pAbs;
+    return p;
+}
+
+enum VblReason : uint32_t {
+    kVblWrote     = 0u,
+    kVblOff       = 1u,
+    kVblDisarmed  = 2u,
+    kVblBadTxn    = 3u,
+    kVblNotTxn    = 4u,
+    kVblHung      = 5u,
+    kVblNoTiming  = 6u,
+    kVblBadMath   = 7u,
+    kVblWriteFail = 8u,
+    kVblCount     = 9u,
 };
 
-struct CrashGuard {
-    uint32_t n      { 0u };
-    uint64_t lastNs { 0ull };
-};
+constexpr const char *vbl_name(uint32_t r) {
+    return r == kVblWrote     ? "timestamps written"
+         : r == kVblOff       ? "switch OFF"
+         : r == kVblDisarmed  ? "pipe not armed"
+         : r == kVblBadTxn    ? "bad txn pointer"
+         : r == kVblNotTxn    ? "not IOAccelDisplayPipeTransaction2"
+         : r == kVblHung      ? "GPU hung"
+         : r == kVblNoTiming  ? "no coherent OTG timing sample"
+         : r == kVblBadMath   ? "timestamp overflow"
+         : r == kVblWriteFail ? "write refused"
+         : "unknown";
+}
 
-struct ReloadWin {
-    uint32_t state     { 0u }; // 0 = closed, 1 = open, 2 = tolerated close seen
-    uint64_t openedNs  { 0ull };
-    uint32_t tolerated { 0u };
-};
-
-struct ModeChangeWin {
-    bool     active   { false };
-    uint64_t openedNs { 0ull };
-};
-
-struct Ival {
-    uint64_t lastNs { 0ull };
-};
+// ---- Event-machine stamp read bounds ---------------------------------------
+constexpr uint32_t kStampMaxSlots = 64u;
+constexpr uint32_t stamp_walk_bound(uint32_t requested) {
+    return requested > kStampMaxSlots ? kStampMaxSlots : requested;
+}
+constexpr bool stamp_hazard(uint32_t completed, uint32_t submitted) {
+    return submitted > completed;
+}
+constexpr bool stamp_reads_in_bounds() {
+    return in_object(kEmCount, 4u, kEmSize) &&
+           in_object(kEmDone, 4u, kEmSize) &&
+           in_object(kEmSub, 4u, kEmSize);
+}
+static_assert(stamp_reads_in_bounds(), "event-machine stamp offsets lie inside object");
 
 } // namespace rdna4disp

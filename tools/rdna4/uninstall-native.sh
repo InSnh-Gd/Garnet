@@ -35,6 +35,26 @@ oc="$esp/EFI/OC"
 config="$oc/config.plist"
 [ -f "$config" ] && [ ! -L "$config" ] || fail 'Expected an OpenCore ESP'
 plutil -lint "$config" >/dev/null
+
+has_gpubundles_target=0
+if [ "$legacy_only" -eq 0 ]; then
+    for gpb in \
+        "$R/Library/GPUBundles/$METAL_BUNDLE" \
+        "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
+        "$R/Library/GPUBundles/GarnetOpenCL.dylib" \
+        "$R/Library/GPUBundles/GarnetMediaExtension.appex"; do
+        [ ! -e "$gpb" ] && [ ! -L "$gpb" ] || has_gpubundles_target=1
+    done
+fi
+for gpb in \
+    "$R/Library/GPUBundles/Navi48Metal.bundle" \
+    "$R/Library/GPUBundles/RDNA4Metal.bundle"; do
+    [ ! -e "$gpb" ] && [ ! -L "$gpb" ] || has_gpubundles_target=1
+done
+if [ "$has_gpubundles_target" -eq 1 ]; then
+    require_gpubundles_sip_writable uninstall
+fi
+
 if [ "$check" -eq 1 ]; then
     stage=$(mktemp -d "${TMPDIR:-/tmp}/rdna4-uninstall-check.XXXXXXXX")
 else
@@ -50,10 +70,16 @@ managed_bundle() {  # path, id, executable, label
 }
 managed_bundle "$oc/Kexts/$GARNET_BUNDLE" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" \
     'residual ESP Garnet'
+managed_bundle "$oc/Kexts/$HDAU_BUNDLE" "$HDAU_BUNDLE_ID" "$HDAU_EXECUTABLE" \
+    'ESP GarnetHDAU'
 managed_bundle "$oc/Kexts/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
     'ESP GarnetAccel'
+managed_bundle "$oc/Kexts/$SMC_BUNDLE" "$SMC_BUNDLE_ID" "$SMC_EXECUTABLE" \
+    'ESP SMCGarnetGPU'
 managed_bundle "$R/Library/Extensions/$GARNET_BUNDLE" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" \
     'Library Garnet'
+managed_bundle "$R/Library/Extensions/$HDAU_BUNDLE" "$HDAU_BUNDLE_ID" "$HDAU_EXECUTABLE" \
+    'Library GarnetHDAU'
 managed_bundle "$R/Library/Extensions/$ACCEL_BUNDLE" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" \
     'Library GarnetAccel'
 managed_bundle "$R/Library/GPUBundles/$METAL_BUNDLE" "$METAL_BUNDLE_ID" GarnetMetal \
@@ -76,6 +102,7 @@ current_paths() {
     fi
     printf '%s\n' \
         "$R/Library/Extensions/$ACCEL_BUNDLE" \
+        "$R/Library/Extensions/$HDAU_BUNDLE" \
         "$R/Library/Extensions/$GARNET_BUNDLE" \
         "$R/Library/GPUBundles/$METAL_BUNDLE" \
         "$R/Library/GPUBundles/$VADRIVER_BUNDLE" \
@@ -90,9 +117,11 @@ current_paths() {
         "$GARNET_SUPPORT_ROOT/GarnetVideoDecoder.appex" \
         "$GARNET_SUPPORT_ROOT/firmware" \
         "$support/native-bundle-check" \
-        "$support/mtlprobe-direct" "$support/garnettest" "$support/profile" \
+        "$support/mtlprobe-direct" "$support/garnettest" "$support/profile" "$support/MANIFEST.txt" \
         "$support/garnetctl" \
         "$R/Library/LaunchDaemons/com.garnet.recovery.plist" \
+        "$R/Library/LaunchDaemons/org.garnet.cache-janitor.plist" \
+        "$R/Library/LaunchAgents/org.garnet.cache-janitor.plist" \
         "$R/Library/LaunchAgents/com.garnet.vulkan-env.plist" \
         "$R/Library/LaunchAgents/com.garnet.opengl-env.plist" \
         "$GARNET_SUPPORT_ROOT/vulkan-routing.json" \
@@ -100,16 +129,20 @@ current_paths() {
         "$R/usr/local/bin/radv-app" \
         "$R/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" \
         "$R/usr/local/share/vulkan/implicit_layer.d/VkLayer_garnet_afmf.json" \
+        "$R/usr/local/lib/libgarnet_afmf_layer.dylib" \
         "$R/usr/local/lib/libVkLayer_garnet_afmf.dylib" \
         "$R/Library/Vulkan/implicit_layer.d/garnet_afmf_layer.json" \
         "$R/Library/Vulkan/implicit_layer.d/VkLayer_garnet_afmf.json" \
+        "$R/Library/Vulkan/lib/libgarnet_afmf_layer.dylib" \
         "$R/Library/Vulkan/icd.d" \
         "$R/Library/Vulkan/lib" \
         "$R/Library/Vulkan/garnet-mvk-bridge" \
         "$R/Library/Vulkan/garnet-cxroot" \
         "$R/Library/Vulkan/gl" \
         "$oc/Kexts/$GARNET_BUNDLE" \
+        "$oc/Kexts/$HDAU_BUNDLE" \
         "$oc/Kexts/$ACCEL_BUNDLE" \
+        "$oc/Kexts/$SMC_BUNDLE" \
         "$oc/Kexts/RDNA4Bringup.kext" \
         "$oc/Kexts/RDNA4FB.kext" "$oc/Kexts/Navi48Bringup.kext"
 }
@@ -142,6 +175,8 @@ if [ "$legacy_only" -eq 1 ]; then
     kernel_disable_bundle "$next" Navi48Accel.kext || fail 'Cannot disable Navi48Accel.kext'
 else
     kernel_delete_bundle "$next" "$GARNET_BUNDLE" || fail "Cannot remove $GARNET_BUNDLE"
+    kernel_delete_bundle "$next" "$HDAU_BUNDLE" || fail "Cannot remove $HDAU_BUNDLE"
+    kernel_delete_bundle "$next" "$SMC_BUNDLE" || fail "Cannot remove $SMC_BUNDLE"
     kernel_delete_bundle "$next" RDNA4FB.kext || fail 'Cannot remove RDNA4FB.kext'
     kernel_delete_bundle "$next" Navi48FB.kext || fail 'Cannot remove Navi48FB.kext'
     kernel_disable_bundle "$next" "$ACCEL_BUNDLE" || fail "Cannot disable $ACCEL_BUNDLE"
@@ -253,7 +288,7 @@ if [ -f "$aux" ]; then
     done < "$stage/aux-inspect.tsv"
     if [ "$aux_needs_mutation" -eq 0 ]; then
         if [ "$legacy_only" -eq 0 ]; then
-            for kp in "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"; do
+            for kp in "$R/Library/Extensions/$GARNET_BUNDLE" "$R/Library/Extensions/$HDAU_BUNDLE" "$R/Library/Extensions/$ACCEL_BUNDLE"; do
                 [ ! -e "$kp" ] && [ ! -L "$kp" ] || aux_needs_mutation=1
             done
         fi
@@ -427,6 +462,26 @@ restore_managed_bottle_opengl32() {
     done
 }
 
+remove_user_cache_janitor_plists() {
+    local user_home lib_dir agents_dir plist
+    for user_home in "$R"/Users/*; do
+        [ -d "$user_home" ] && [ ! -L "$user_home" ] || continue
+        lib_dir="$user_home/Library"
+        agents_dir="$lib_dir/LaunchAgents"
+        plist="$agents_dir/org.garnet.cache-janitor.plist"
+        [ -d "$lib_dir" ] && [ ! -L "$lib_dir" ] || continue
+        [ -d "$agents_dir" ] && [ ! -L "$agents_dir" ] || continue
+        if [ -L "$plist" ]; then
+            note "skipped symbolic link user LaunchAgent: $plist"
+            continue
+        fi
+        if [ -f "$plist" ]; then
+            rm -f "$plist"
+            note "removed user LaunchAgent: $plist"
+        fi
+    done
+}
+
 if [ "$legacy_only" -eq 0 ]; then
     for d in com.garnet.native-translate; do
         launch_job_loaded "$d" && launchctl bootout "system/$d" >/dev/null 2>&1 || :
@@ -443,9 +498,19 @@ if [ "$legacy_only" -eq 0 ]; then
     if [ -n "$gui_uid" ] && [ "$gui_uid" != 0 ]; then
         launchctl bootout "gui/$gui_uid/com.garnet.vulkan-env" >/dev/null 2>&1 || :
         launchctl bootout "gui/$gui_uid/com.garnet.opengl-env" >/dev/null 2>&1 || :
+        launchctl bootout "gui/$gui_uid/org.garnet.cache-janitor" >/dev/null 2>&1 || :
         for vvar in VK_DRIVER_FILES VK_ICD_FILENAMES LIBVULKAN_PATH GARNET_WSI_PRESENT_MODE GARNET_GL_ZINK; do
             launchctl asuser "$gui_uid" /bin/launchctl unsetenv "$vvar" >/dev/null 2>&1 || :
         done
+        gui_jto=$(launchctl asuser "$gui_uid" /bin/launchctl getenv JAVA_TOOL_OPTIONS 2>/dev/null || :)
+        if [ -n "$gui_jto" ]; then
+            cleaned_gui_jto=$(strip_garnet_java_tool_options "$gui_jto")
+            if [ -z "$cleaned_gui_jto" ]; then
+                launchctl asuser "$gui_uid" /bin/launchctl unsetenv JAVA_TOOL_OPTIONS >/dev/null 2>&1 || :
+            elif [ "$cleaned_gui_jto" != "$gui_jto" ]; then
+                launchctl asuser "$gui_uid" /bin/launchctl setenv JAVA_TOOL_OPTIONS "$cleaned_gui_jto" >/dev/null 2>&1 || :
+            fi
+        fi
     fi
     for vvar in VK_DRIVER_FILES VK_ICD_FILENAMES LIBVULKAN_PATH GARNET_WSI_PRESENT_MODE GARNET_GL_ZINK; do
         launchctl unsetenv "$vvar" >/dev/null 2>&1 || :
@@ -494,7 +559,31 @@ remove_legacy "$backup"
 sync
 committed=1
 trap - EXIT
+clear_uninstall_nvram_keys() {
+    local nvram_bin=${GARNET_NVRAM_BIN:-} key
+    if [ -n "$R" ] && [ -z "$nvram_bin" ]; then
+        return 0
+    fi
+    if [ -z "$nvram_bin" ]; then
+        if [ -x /usr/sbin/nvram ]; then
+            nvram_bin=/usr/sbin/nvram
+        elif command -v nvram >/dev/null 2>&1; then
+            nvram_bin=$(command -v nvram)
+        else
+            return 0
+        fi
+    fi
+    for key in \
+        '6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog' \
+        '6E727447-6172-4E65-9452-65636F766572:GarnetRecoverAction' \
+        '6E727447-6172-4E65-9452-65636F766572:GarnetRecoverEspStatus'; do
+        "$nvram_bin" -d "$key" >/dev/null 2>&1 || :
+    done
+    note 'watchdog: cleared GarnetBootWatchdog and recovery NVRAM keys (best-effort)'
+}
+[ "$legacy_only" -eq 1 ] || clear_uninstall_nvram_keys
 [ "$legacy_only" -eq 1 ] || restore_managed_bottle_opengl32
+[ "$legacy_only" -eq 1 ] || remove_user_cache_janitor_plists
 [ "$legacy_only" -eq 1 ] || rmdir "$R/Library/Vulkan" >/dev/null 2>&1 || :
 rm -rf "$stage"
 if [ "${#oc_extra_kexts[@]}" -gt 0 ]; then

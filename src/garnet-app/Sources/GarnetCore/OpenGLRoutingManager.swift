@@ -469,16 +469,33 @@ public enum OpenGLRoutingManager {
         return nil
     }
 
-    public static func readSessionEnv(env: HostEnvironment) -> OpenGLSessionEnvironment {
-        func getenv(_ key: String) -> String? {
-            let res = env.runner.run("/bin/launchctl", ["getenv", key])
-            guard res.exitCode == 0 else { return nil }
-            let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
+    private static func runLaunchctlSessionEnv(_ args: [String], env: HostEnvironment) {
+        let isSandbox = env.sysRoot.path != "/"
+        if !isSandbox && env.effectiveUID == 0, let guiUID = activeConsoleUID(env: env) {
+            _ = env.runner.run("/bin/launchctl", ["asuser", "\(guiUID)", "/bin/launchctl"] + args)
         }
+        _ = env.runner.run("/bin/launchctl", args)
+    }
+
+    private static func readLaunchctlSessionEnv(_ key: String, env: HostEnvironment) -> String? {
+        let isSandbox = env.sysRoot.path != "/"
+        if !isSandbox && env.effectiveUID == 0, let guiUID = activeConsoleUID(env: env) {
+            let guiRes = env.runner.run("/bin/launchctl", ["asuser", "\(guiUID)", "/bin/launchctl", "getenv", key])
+            if guiRes.exitCode == 0 {
+                let trimmed = guiRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        let res = env.runner.run("/bin/launchctl", ["getenv", key])
+        guard res.exitCode == 0 else { return nil }
+        let trimmed = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public static func readSessionEnv(env: HostEnvironment) -> OpenGLSessionEnvironment {
         return OpenGLSessionEnvironment(
-            javaToolOptions: getenv("JAVA_TOOL_OPTIONS"),
-            garnetGLZink: getenv("GARNET_GL_ZINK")
+            javaToolOptions: readLaunchctlSessionEnv("JAVA_TOOL_OPTIONS", env: env),
+            garnetGLZink: readLaunchctlSessionEnv("GARNET_GL_ZINK", env: env)
         )
     }
 
@@ -486,12 +503,12 @@ public enum OpenGLRoutingManager {
         let stripped = stripJavaToolOptions(existing: existing)
         if let remaining = stripped {
             if remaining != existing {
-                _ = env.runner.run("/bin/launchctl", ["setenv", "JAVA_TOOL_OPTIONS", remaining])
+                runLaunchctlSessionEnv(["setenv", "JAVA_TOOL_OPTIONS", remaining], env: env)
             }
             return remaining
         } else {
             if existing != nil {
-                _ = env.runner.run("/bin/launchctl", ["unsetenv", "JAVA_TOOL_OPTIONS"])
+                runLaunchctlSessionEnv(["unsetenv", "JAVA_TOOL_OPTIONS"], env: env)
             }
             return nil
         }
@@ -504,8 +521,8 @@ public enum OpenGLRoutingManager {
 
         if cfg.enabled && cfg.globalLWJGLEnabled {
             let merged = mergeJavaToolOptions(existing: current.javaToolOptions)
-            _ = env.runner.run("/bin/launchctl", ["setenv", "JAVA_TOOL_OPTIONS", merged])
-            _ = env.runner.run("/bin/launchctl", ["setenv", "GARNET_GL_ZINK", "1"])
+            runLaunchctlSessionEnv(["setenv", "JAVA_TOOL_OPTIONS", merged], env: env)
+            runLaunchctlSessionEnv(["setenv", "GARNET_GL_ZINK", "1"], env: env)
             return OpenGLToggleResult(
                 enabled: true,
                 globalLWJGLEnabled: true,
@@ -516,7 +533,7 @@ public enum OpenGLRoutingManager {
             )
         } else if cfg.enabled {
             let remaining = writeStrippedJavaToolOptions(existing: current.javaToolOptions, env: env)
-            _ = env.runner.run("/bin/launchctl", ["setenv", "GARNET_GL_ZINK", "1"])
+            runLaunchctlSessionEnv(["setenv", "GARNET_GL_ZINK", "1"], env: env)
             return OpenGLToggleResult(
                 enabled: true,
                 globalLWJGLEnabled: false,
@@ -527,7 +544,7 @@ public enum OpenGLRoutingManager {
             )
         } else {
             let remaining = writeStrippedJavaToolOptions(existing: current.javaToolOptions, env: env)
-            _ = env.runner.run("/bin/launchctl", ["unsetenv", "GARNET_GL_ZINK"])
+            runLaunchctlSessionEnv(["unsetenv", "GARNET_GL_ZINK"], env: env)
             return OpenGLToggleResult(
                 enabled: false,
                 globalLWJGLEnabled: cfg.globalLWJGLEnabled,
@@ -1045,7 +1062,7 @@ public enum OpenGLRoutingManager {
             }
             let current = readSessionEnv(env: env)
             _ = writeStrippedJavaToolOptions(existing: current.javaToolOptions, env: env)
-            _ = env.runner.run("/bin/launchctl", ["unsetenv", "GARNET_GL_ZINK"])
+            runLaunchctlSessionEnv(["unsetenv", "GARNET_GL_ZINK"], env: env)
         }
         actions.append("bootout com.garnet.opengl-env, strip Garnet LWJGL tokens from JAVA_TOOL_OPTIONS, unset GARNET_GL_ZINK")
         return actions

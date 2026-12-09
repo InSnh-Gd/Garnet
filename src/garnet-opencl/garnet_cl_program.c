@@ -235,12 +235,14 @@ cl_int clBuildProgram(cl_program program, cl_uint num_devices, const cl_device_i
     program->build_options = options ? strdup(options) : strdup("");
     program->build_log[0] = '\0';
 
-    if (!program->has_il) {
-        if (!program->has_source) {
-            program->build_status = CL_BUILD_ERROR;
-            pthread_mutex_unlock(&program->lock);
-            return CL_INVALID_BINARY;
-        }
+    if (program->has_source) {
+        program_destroy_vk_shader(program);
+        free(program->il_bytes);
+        program->il_bytes = NULL;
+        program->il_len = 0u;
+        program->has_il = false;
+        program->spv_valid = false;
+
         uint8_t *compiled_spv = NULL;
         size_t compiled_len = 0u;
         const cl_int cerr = garnet_cl_compile_opencl_c(program->source, program->source_len, options, &compiled_spv,
@@ -261,12 +263,15 @@ cl_int clBuildProgram(cl_program program, cl_uint num_devices, const cl_device_i
             if (pfn_notify) pfn_notify(program, user_data);
             return CL_BUILD_PROGRAM_FAILURE;
         }
-        free(program->il_bytes);
         program->il_bytes = compiled_spv;
         program->il_len = compiled_len;
         program->has_il = true;
         program->spv = parsed;
         program->spv_valid = true;
+    } else if (!program->has_il) {
+        program->build_status = CL_BUILD_ERROR;
+        pthread_mutex_unlock(&program->lock);
+        return CL_INVALID_BINARY;
     }
 
     garnet_vk_device *vk = garnet_cl_context_primary_vk(program->context);

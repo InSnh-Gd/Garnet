@@ -12,8 +12,19 @@
 #include "core/gm_states_residency.h"
 
 #include <assert.h>
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+static uint32_t g_tensor_copy_invocations = 0u;
+static uint32_t g_tensor_copy_regions = 0u;
+static VKAPI_ATTR void VKAPI_CALL count_batched_copy_buf(VkCommandBuffer c, VkBuffer s, VkBuffer d,
+                                                         uint32_t rc, const VkBufferCopy *r) {
+    (void)c; (void)s; (void)d; (void)r;
+    g_tensor_copy_invocations++;
+    g_tensor_copy_regions += rc;
+}
 
 static void test_bindless_fence_gated_recycling(void) {
     gm_bindless_heap_t h;
@@ -38,6 +49,7 @@ static void test_draw_cache_backing_gen_and_continuation(void) {
     gm_draw_cache_t dc;
     gm_draw_cache_reset(&dc);
 
+    assert(!gm_draw_cache_bind_pipeline(&dc, VK_NULL_HANDLE)); /* Shader-object path must never bind NULL VkPipeline */
     assert(gm_draw_cache_bind_pipeline(&dc, (VkPipeline)0x100));
     assert(!gm_draw_cache_bind_pipeline(&dc, (VkPipeline)0x100)); /* Deduped */
 
@@ -144,16 +156,34 @@ static void test_readonly_nocopy_rejection_and_m4_features(void) {
     assert(mock.dispatch_indirect_calls == 1u);
     assert(cb.status == GM_CB_STATUS_ENQUEUED);
 
-    /* Metal 4 copyFromTensor: emits coalesced vkCmdCopyBuffer regions. */
+    /* Metal 4 copyFromTensor: emits batched vkCmdCopyBuffer regions (4 spans -> 1 call). */
     uint64_t ext[2] = { 8u, 4u };
     uint64_t sstr[2] = { 4u, 32u };
     uint64_t dstr[2] = { 4u, 64u };
     uint32_t nreg = 0u;
+    PFN_vkCmdCopyBuffer saved_copy = vkd.vk.cmd_copy_buffer;
+    g_tensor_copy_invocations = 0u;
+    g_tensor_copy_regions = 0u;
+    vkd.vk.cmd_copy_buffer = count_batched_copy_buf;
     assert(gm_blit_record_tensor_copy(&vkd, &cb, (VkCommandBuffer)1,
                                       (VkBuffer)1, 0u, 1024u, (VkBuffer)2, 0u, 1024u, false,
                                       2u, ext, sstr, dstr, 4u, &nreg));
+    vkd.vk.cmd_copy_buffer = saved_copy;
     assert(nreg == 4u);
-    assert(mock.copy_buf_calls >= 1u);
+    assert(g_tensor_copy_invocations == 1u && g_tensor_copy_regions == 4u);
+
+    /* Shader-object draw with VK_NULL_HANDLE pipeline must NOT call vkCmdBindPipeline. */
+    gm_draw_cache_t so_dc;
+    gm_draw_cache_reset(&so_dc);
+    gm_stage_slots_t empty_slots;
+    memset(&empty_slots, 0, sizeof(empty_slots));
+    uint32_t bind_before = mock.bind_pipe_calls;
+    uint32_t draw_before = mock.draw_calls;
+    assert(gm_render_record_draw(&vkd, &cb, &so_dc, &empty_slots, &empty_slots,
+                                 0u, 0u, VK_NULL_HANDLE, (VkCommandBuffer)1,
+                                 6u, 1u, 0u, 0u));
+    assert(mock.bind_pipe_calls == bind_before);
+    assert(mock.draw_calls == draw_before + 1u);
 
     /* Metal 4 Suspending / Resuming pass-chain lowering. */
     gm_m4_pass_node_t chain[3] = {
@@ -251,13 +281,34 @@ static void test_residency_o1_buffer_only_fast_path(void) {
     assert(!gm_residency_list_needs_per_dispatch_scan(list, 1u));
     assert(rs.buffer_count == 2000u);
 
-    /* Attaching non-empty residency set still marks CB indirect-addressing fail-closed. */
+    /* Attaching non-empty residency set marks global managed drain while staying PM4-eligible. */
     gm_cb_state_t cb;
     gm_cb_state_init(&cb, 9u, (VkCommandBuffer)9);
     gm_residency_attach_to_cb(&rs, &cb);
-    assert(cb.uses_indirect_addressing);
+    assert(cb.needs_global_managed_drain);
+    assert(!cb.uses_indirect_argbuf_or_rt);
 
     gm_residency_destroy(&rs);
+
+    /* Pre-sized unique commit + heap-texture-aware O(1) scan gate. */
+    gm_residency_snapshot_t rs_u;
+    gm_residency_init(&rs_u);
+    assert(gm_residency_reserve(&rs_u, 2001u));
+    assert(rs_u.cap >= 2001u);
+    for (uintptr_t i = 1u; i <= 2000u; ++i) {
+        assert(gm_residency_add_typed_unique(&rs_u, i, GM_RES_KIND_BUFFER));
+    }
+    assert(gm_residency_add_typed_unique(&rs_u, 0x40001u, GM_RES_KIND_HEAP));
+    assert(rs_u.count == 2001u && rs_u.buffer_count == 2000u && rs_u.heap_count == 1u);
+    assert(rs_u.has_heaps && !rs_u.has_non_async_textures);
+    /* Legacy scan stays true for heaps; _ex skips scan when all resident heaps are buffer-only. */
+    assert(gm_residency_needs_per_dispatch_scan(&rs_u));
+    assert(!gm_residency_needs_per_dispatch_scan_ex(&rs_u, false));
+    assert(gm_residency_needs_per_dispatch_scan_ex(&rs_u, true));
+    /* Non-async texture still triggers per-dispatch scan even with buffer-only heaps. */
+    assert(gm_residency_add_typed_unique(&rs_u, 0x50001u, GM_RES_KIND_TEXTURE_NON_ASYNC));
+    assert(gm_residency_needs_per_dispatch_scan_ex(&rs_u, false));
+    gm_residency_destroy(&rs_u);
 }
 
 static void test_v021_unaligned_fill_and_constexpr_sampler_mgr(void) {
@@ -318,11 +369,262 @@ static void test_v021_unaligned_fill_and_constexpr_sampler_mgr(void) {
     assert(smgr.actual_count == 1u);
     gm_sampler_release(&smgr, s2);
     assert(smgr.actual_count == 0u);
+
+    /* 3. Set-1 sampler triad variants (ClampToBorderColor=5, ClampToZero=4, integer, unnormalized). */
+    gm_sampler_key_t k_border = {
+        .min_filter = 1u, .mag_filter = 1u, .mip_filter = 2u,
+        .s_addr = 5u, .t_addr = 5u, .r_addr = 0u,
+        .border_color = 2u, .normalized_coords = 1u,
+        .compare_func = 0u, .max_anisotropy = 4u,
+        .lod_min_clamp = 0.0f, .lod_max_clamp = 3.4e38f,
+    };
+    VkSampler sb = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_border, &sb) == VK_SUCCESS && sb != VK_NULL_HANDLE);
+    assert(mock.last_sampler_ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+    assert(mock.last_sampler_ci.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE);
+    assert(mock.last_sampler_ci.anisotropyEnable == VK_TRUE);
+    assert(mock.last_sampler_ci.maxLod == 1000.0f);
+    gm_sampler_release(&smgr, sb);
+
+    /* ClampToZero (4) overrides opaque border_color to transparent black. */
+    gm_sampler_key_t k_zero = k_border;
+    k_zero.s_addr = 4u;
+    VkSampler sz = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_zero, &sz) == VK_SUCCESS && sz != VK_NULL_HANDLE);
+    assert(mock.last_sampler_ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+    gm_sampler_release(&smgr, sz);
+
+    /* Integer variant forces NEAREST filter/mip, INT border color, normalized coords, no aniso/compare. */
+    gm_sampler_key_t k_int = k_border;
+    k_int.border_color = 1u;
+    k_int.normalized_coords = 0u;
+    k_int.is_compare_variant = 1u;
+    k_int.is_integer_variant = 1u;
+    VkSampler sint = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_int, &sint) == VK_SUCCESS && sint != VK_NULL_HANDLE);
+    assert(mock.last_sampler_ci.magFilter == VK_FILTER_NEAREST);
+    assert(mock.last_sampler_ci.minFilter == VK_FILTER_NEAREST);
+    assert(mock.last_sampler_ci.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST);
+    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK);
+    assert(mock.last_sampler_ci.anisotropyEnable == VK_FALSE);
+    assert(mock.last_sampler_ci.compareEnable == VK_FALSE);
+    assert(mock.last_sampler_ci.unnormalizedCoordinates == VK_FALSE);
+    gm_sampler_release(&smgr, sint);
+
+    /* Unnormalized float variant clamps minLod=maxLod=0 and disables anisotropy/compare. */
+    gm_sampler_key_t k_unnorm = k_border;
+    k_unnorm.normalized_coords = 0u;
+    k_unnorm.is_compare_variant = 1u;
+    VkSampler sun = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_unnorm, &sun) == VK_SUCCESS && sun != VK_NULL_HANDLE);
+    assert(mock.last_sampler_ci.unnormalizedCoordinates == VK_TRUE);
+    assert(mock.last_sampler_ci.minLod == 0.0f && mock.last_sampler_ci.maxLod == 0.0f);
+    assert(mock.last_sampler_ci.anisotropyEnable == VK_FALSE);
+    assert(mock.last_sampler_ci.compareEnable == VK_FALSE);
+    gm_sampler_release(&smgr, sun);
+
+    /* 4. Unified GENERAL->GENERAL barrier covers color, depth/stencil, fragment, compute, and transfer. */
+    gm_layout_barrier_t lb = gm_tex_layout_barrier(VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, true);
+    assert((lb.src_stage & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) != 0u);
+    assert((lb.src_stage & VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT) != 0u);
+    assert((lb.src_stage & VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) != 0u);
+    assert((lb.src_stage & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) != 0u);
+    assert((lb.dst_stage & VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT) != 0u);
+    assert((lb.dst_stage & VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT) != 0u);
+    assert((lb.src_access & VK_ACCESS_MEMORY_WRITE_BIT) != 0u);
+    assert((lb.dst_access & (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)) ==
+           (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT));
+
     gm_sampler_mgr_destroy(&smgr);
 
     gm_vk_device_close(&vkd);
     assert(mock_vk_assert_no_leaks(&mock));
     mock_vk_destroy(&mock);
+}
+
+static void test_depth_stencil_access_queries(void) {
+    gm_depth_stencil_state_t ds;
+
+    /* Always + no write + no stencil -> neither reads nor writes depth/stencil. */
+    gm_depth_stencil_build(7u /* MTLCompareFunctionAlways */, false, NULL, NULL, &ds);
+    assert(!gm_depth_stencil_reads_depth(&ds));
+    assert(!gm_depth_stencil_writes_depth(&ds));
+    assert(!gm_depth_stencil_reads_stencil(&ds));
+    assert(!gm_depth_stencil_writes_stencil(&ds));
+
+    /* Never + no write -> does not read depth or write depth. */
+    gm_depth_stencil_build(0u /* MTLCompareFunctionNever */, false, NULL, NULL, &ds);
+    assert(!gm_depth_stencil_reads_depth(&ds));
+    assert(!gm_depth_stencil_writes_depth(&ds));
+
+    /* Less + write -> reads and writes depth. */
+    gm_depth_stencil_build(1u /* MTLCompareFunctionLess */, true, NULL, NULL, &ds);
+    assert(gm_depth_stencil_reads_depth(&ds));
+    assert(gm_depth_stencil_writes_depth(&ds));
+
+    /* Always + write -> writes depth without reading depth. */
+    gm_depth_stencil_build(7u /* MTLCompareFunctionAlways */, true, NULL, NULL, &ds);
+    assert(!gm_depth_stencil_reads_depth(&ds));
+    assert(gm_depth_stencil_writes_depth(&ds));
+
+    /* Stencil present with Always + KEEP ops -> no stencil read or write. */
+    gm_stencil_desc_t nop_st = {
+        .compare_fn = 7u, /* Always */
+        .stencil_fail_op = 0u, /* Keep */
+        .depth_fail_op = 0u,
+        .depth_stencil_pass_op = 0u,
+        .read_mask = 0xFFu,
+        .write_mask = 0xFFu,
+    };
+    gm_depth_stencil_build(7u, false, &nop_st, NULL, &ds);
+    assert(!gm_depth_stencil_reads_stencil(&ds));
+    assert(!gm_depth_stencil_writes_stencil(&ds));
+
+    /* Stencil compare Equal with non-zero read_mask -> reads stencil; write_mask=0 -> no write. */
+    gm_stencil_desc_t cmp_st = nop_st;
+    cmp_st.compare_fn = 2u; /* Equal */
+    cmp_st.write_mask = 0u;
+    gm_depth_stencil_build(7u, false, &cmp_st, NULL, &ds);
+    assert(gm_depth_stencil_reads_stencil(&ds));
+    assert(!gm_depth_stencil_writes_stencil(&ds));
+
+    /* Stencil Always + REPLACE with write_mask != 0 -> writes stencil without reading existing. */
+    gm_stencil_desc_t rep_st = nop_st;
+    rep_st.depth_stencil_pass_op = 2u; /* Replace */
+    gm_depth_stencil_build(7u, false, NULL, &rep_st, &ds);
+    assert(!gm_depth_stencil_reads_stencil(&ds));
+    assert(gm_depth_stencil_writes_stencil(&ds));
+
+    /* Stencil Always + INCREMENT_CLAMP with write_mask != 0 -> both reads and writes stencil. */
+    gm_stencil_desc_t inc_st = nop_st;
+    inc_st.depth_stencil_pass_op = 3u; /* IncrementClamp */
+    gm_depth_stencil_build(7u, false, NULL, &inc_st, &ds);
+    assert(gm_depth_stencil_reads_stencil(&ds));
+    assert(gm_depth_stencil_writes_stencil(&ds));
+
+    /* NULL fails closed cleanly. */
+    assert(!gm_depth_stencil_reads_depth(NULL));
+    assert(!gm_depth_stencil_writes_depth(NULL));
+    assert(!gm_depth_stencil_reads_stencil(NULL));
+    assert(!gm_depth_stencil_writes_stencil(NULL));
+}
+
+typedef struct {
+    _Atomic uint64_t *completed;
+    uint64_t          poll_target;
+    uint64_t          wait_target;
+    uint32_t          poll_calls;
+    uint32_t          wait_calls;
+} mock_bindless_retry_ctx_t;
+
+static void mock_bindless_poll(void *ctx) {
+    mock_bindless_retry_ctx_t *rc = (mock_bindless_retry_ctx_t *)ctx;
+    assert(gm_lock_tls()->depth == 0u);
+    rc->poll_calls++;
+    if (rc->poll_target > atomic_load(rc->completed)) {
+        atomic_store(rc->completed, rc->poll_target);
+    }
+}
+
+static bool mock_bindless_wait(void *ctx, uint64_t serial, uint64_t timeout_ns) {
+    mock_bindless_retry_ctx_t *rc = (mock_bindless_retry_ctx_t *)ctx;
+    assert(gm_lock_tls()->depth == 0u);
+    assert(timeout_ns > 0ull);
+    rc->wait_calls++;
+    if (rc->wait_target >= serial) {
+        atomic_store(rc->completed, serial);
+        return true;
+    }
+    return false;
+}
+
+static void test_bindless_retry_lod_noop_and_slot0_fallback(void) {
+    /* 1. Bindless slot exhaustion recovery: poll_fn first, then bounded serial drain,
+     * and zero callback invocation when caller holds a ranked lock. */
+    gm_bindless_heap_t h;
+    assert(gm_bindless_heap_init(&h, 4u) == 0); /* usable slots: 1, 2, 3 */
+    _Atomic uint64_t sub = 5ull;
+    _Atomic uint64_t comp = 0ull;
+
+    uint32_t s1 = gm_bindless_heap_alloc(&h, 0ull);
+    uint32_t s2 = gm_bindless_heap_alloc(&h, 0ull);
+    uint32_t s3 = gm_bindless_heap_alloc(&h, 0ull);
+    assert(s1 >= 1u && s2 >= 1u && s3 >= 1u);
+    gm_bindless_heap_retire(&h, s1, 5ull);
+    gm_bindless_heap_retire(&h, s2, 5ull);
+    gm_bindless_heap_retire(&h, s3, 5ull);
+
+    /* Ranked lock held -> suppresses poll/wait callbacks and fails closed with 0. */
+    mock_bindless_retry_ctx_t rc = { .completed = &comp, .poll_target = 5ull, .wait_target = 5ull };
+    gm_mutex_t qmu;
+    gm_mutex_init(&qmu, GM_LOCK_RANK_QUEUE, "test_qmu");
+    gm_mutex_lock(&qmu);
+    assert(gm_bindless_heap_alloc_with_retry(&h, &sub, &comp, mock_bindless_poll,
+                                             mock_bindless_wait, &rc, UINT64_C(1000000000)) == 0u);
+    gm_mutex_unlock(&qmu);
+    gm_mutex_destroy(&qmu);
+    assert(rc.poll_calls == 0u && rc.wait_calls == 0u);
+
+    /* Unlocked: poll_fn advances completed_serial to 5 -> recovers slot without wait_fn. */
+    uint32_t recovered_poll = gm_bindless_heap_alloc_with_retry(
+        &h, &sub, &comp, mock_bindless_poll, mock_bindless_wait, &rc, UINT64_C(1000000000));
+    assert(recovered_poll >= 1u && recovered_poll != UINT32_MAX);
+    assert(rc.poll_calls == 1u && rc.wait_calls == 0u);
+
+    /* Exhaust again behind serial 8 where poll_fn cannot advance -> wait_fn drains and recovers. */
+    uint32_t s4 = gm_bindless_heap_alloc(&h, 5ull);
+    uint32_t s5 = gm_bindless_heap_alloc(&h, 5ull);
+    assert(s4 >= 1u && s5 >= 1u);
+    atomic_store(&sub, 8ull);
+    gm_bindless_heap_retire(&h, recovered_poll, 8ull);
+    gm_bindless_heap_retire(&h, s4, 8ull);
+    gm_bindless_heap_retire(&h, s5, 8ull);
+    rc.poll_target = 5ull;
+    rc.wait_target = 8ull;
+    uint32_t recovered_wait = gm_bindless_heap_alloc_with_retry(
+        &h, &sub, &comp, mock_bindless_poll, mock_bindless_wait, &rc, UINT64_C(1000000000));
+    assert(recovered_wait >= 1u && recovered_wait != UINT32_MAX);
+    assert(rc.wait_calls == 1u);
+    assert(atomic_load(&comp) == 8ull);
+    gm_bindless_heap_destroy(&h);
+
+    /* 2. Sampler LOD-clamp no-op short-circuit avoids transient sampler/slot churn. */
+    gm_sampler_key_t k = {
+        .min_filter = 1u, .mag_filter = 1u, .mip_filter = 0u,
+        .normalized_coords = 1u, .max_anisotropy = 1u,
+        .lod_min_clamp = 0.0f, .lod_max_clamp = FLT_MAX,
+    };
+    /* Not mipmapped -> any valid LOD clamp is a no-op. */
+    assert(gm_sampler_lod_clamp_is_noop(&k, 0.0f, 1000.0f));
+    assert(gm_sampler_lod_clamp_is_noop(&k, 2.0f, 6.0f));
+    /* Pixel coordinates (unnormalized) -> always a no-op even if mip_filter != 0. */
+    k.mip_filter = 2u;
+    k.normalized_coords = 0u;
+    assert(gm_sampler_lod_clamp_is_noop(&k, 0.0f, 1000.0f));
+    assert(gm_sampler_lod_clamp_is_noop(&k, 1.0f, 4.0f));
+    /* Mipmapped normalized: clamped max (1000.0f) matches FLT_MAX; tighter clamps do NOT short-circuit. */
+    k.normalized_coords = 1u;
+    assert(gm_sampler_lod_clamp_is_noop(&k, 0.0f, 1000.0f));
+    assert(gm_sampler_lod_clamp_is_noop(&k, 0.0f, FLT_MAX));
+    assert(gm_sampler_lod_clamp_is_noop(&k, 0.0f, 5000.0f));
+    assert(!gm_sampler_lod_clamp_is_noop(&k, 0.0f, 4.0f));
+    assert(!gm_sampler_lod_clamp_is_noop(&k, 1.0f, 1000.0f));
+    assert(!gm_sampler_lod_clamp_is_noop(&k, -1.0f, 1.0f));
+    assert(!gm_sampler_lod_clamp_is_noop(&k, 5.0f, 2.0f));
+    assert(!gm_sampler_lod_clamp_is_noop(&k, NAN, 1.0f));
+
+    /* 3. Set-1 slot 0 safe fallback sampler descriptor contract. */
+    VkSamplerCreateInfo fb = gm_sampler_fallback_ci();
+    assert(fb.sType == VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+    assert(fb.magFilter == VK_FILTER_NEAREST && fb.minFilter == VK_FILTER_NEAREST);
+    assert(fb.mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST);
+    assert(fb.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    assert(fb.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    assert(fb.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+    assert(fb.unnormalizedCoordinates == VK_FALSE);
+    assert(fb.minLod == 0.0f && fb.maxLod == 0.0f);
 }
 
 int main(void) {
@@ -331,6 +633,8 @@ int main(void) {
     test_readonly_nocopy_rejection_and_m4_features();
     test_residency_o1_buffer_only_fast_path();
     test_v021_unaligned_fill_and_constexpr_sampler_mgr();
+    test_depth_stencil_access_queries();
+    test_bindless_retry_lod_noop_and_slot0_fallback();
     printf("PASS test-core-binding-encode\n");
     return 0;
 }

@@ -34,7 +34,16 @@ def main():
     value = rest[0] if rest else ""
     if command == "Print":
         item = parent[key]
-        print(str(item).lower() if isinstance(item, bool) else item)
+        if isinstance(item, bool):
+            print(str(item).lower())
+        elif isinstance(item, dict):
+            print("Dict {")
+            for k, v in item.items():
+                vstr = str(v).lower() if isinstance(v, bool) else str(v)
+                print(f"    {k} = {vstr}")
+            print("}")
+        else:
+            print(item)
         return
     if command == "Set":
         old = parent[key]

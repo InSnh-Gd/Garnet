@@ -21,11 +21,23 @@ uint64_t                    gAllowList[rdna4native::g4::kMaxEntries]     {};
 uint64_t                    gDenyList[rdna4native::g4::kMaxDenyEntries]  {};
 rdna4native::g4::StrikeTab  gStrikes                                     {};
 
-uint64_t gLogGateWord    { 0ull };
-
 uint64_t gAliasCount30   { 0ull };
 uint64_t gAliasCount31   { 0ull };
 uint64_t gAliasCount39   { 0ull };
+volatile uint32_t gKillSwitch { 0u };
+
+uint32_t cp_ring_free_dwords() {
+    if (!gCtx || !gCtx->cp.inited || gCtx->cp.ring_size_dwords == 0u || !gCtx->cp.rptr_cpu) {
+        return 0u;
+    }
+    const uint32_t mask = gCtx->cp.ring_ptr_mask;
+    const uint32_t size = gCtx->cp.ring_size_dwords;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    const uint32_t rptr = (*gCtx->cp.rptr_cpu) & mask;
+    const uint32_t wptr = static_cast<uint32_t>(gCtx->cp.wptr) & mask;
+    const uint32_t used = (wptr - rptr) & mask;
+    return (used < size) ? (size - used) : 0u;
+}
 
 void ensure_allow_seeded_locked() {
     if (gAllowSeeded) return;
@@ -40,6 +52,14 @@ void ensure_allow_seeded_locked() {
 
 } // namespace
 
+__attribute__((weak)) bool n1c_kill_switch() {
+    return __atomic_load_n(&gKillSwitch, __ATOMIC_ACQUIRE) != 0u;
+}
+
+__attribute__((weak)) void n1c_set_kill_switch(bool on) {
+    __atomic_store_n(&gKillSwitch, on ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
 bool apps_on() {
     uint32_t v = __atomic_load_n(&gAppsLatch, __ATOMIC_ACQUIRE);
     if (v == rdna4latch::kLatchUnset) {
@@ -48,7 +68,7 @@ bool apps_on() {
         v = rdna4native::g4::latch_value(present, arg);
         __atomic_store_n(&gAppsLatch, v, __ATOMIC_RELEASE);
     }
-    return rdna4native::g4::latch_is_on(v);
+    return rdna4native::g4::apps_enabled(rdna4native::g4::latch_is_on(v), multi_on());
 }
 
 bool n1c_apps_enabled() {
@@ -100,20 +120,6 @@ IOReturn n1c_mark_app(const N1cRef &ref, uint64_t key) {
     return kIOReturnSuccess;
 }
 
-bool n1c_log_gate(uint32_t *suppressed) {
-    const uint64_t sec = n1c_now_ns() / 1000000000ull;
-    uint64_t w = __atomic_load_n(&gLogGateWord, __ATOMIC_ACQUIRE);
-    for (;;) {
-        bool admit = false;
-        uint32_t sup = 0u;
-        const uint64_t nw = rdna4native::g4::log_gate_step(w, sec, &admit, &sup);
-        if (__atomic_compare_exchange_n(&gLogGateWord, &w, nw, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            if (suppressed) *suppressed = sup;
-            return admit;
-        }
-    }
-}
-
 void n1c_video_strike(uint64_t appKey) {
     if (appKey == 0ull) return;
     n1c_ensure_locks();
@@ -131,9 +137,7 @@ uint64_t app_vram_cap_bytes() {
 uint64_t app_vis_cap_bytes() {
     if (!gCtx) return 0ull;
     const uint64_t vis = gCtx->gmc.visible_vram_size;
-    const bool fullBar = !gCtx->gmc.vram_alloc_hi.is_inited() &&
-                         gCtx->gmc.visible_vram_size >= gCtx->gmc.real_vram_size;
-    if (fullBar) {
+    if (rdna4native::g4::is_full_bar_visible(vis)) {
         return (vis * 3ull) / 4ull; // Full-BAR: leave 25% VRAM headroom for WindowServer & PTs
     }
     // Small-BAR (e.g. 256 MiB BAR0): cap non-WS visible VRAM via g4::appvis_cap_bytes()
@@ -141,7 +145,10 @@ uint64_t app_vis_cap_bytes() {
     uint64_t bootCap = __atomic_load_n(&gAppVisCapBootBytes, __ATOMIC_ACQUIRE);
     if (bootCap == 0ull) {
         uint32_t argMiB = 0u;
-        const bool present = PE_parse_boot_argn("garnet-appvis-mb", &argMiB, sizeof(argMiB));
+        bool present = PE_parse_boot_argn("garnet-appvis-mb", &argMiB, sizeof(argMiB));
+        if (!present) {
+            present = PE_parse_boot_argn("garnet-appvis", &argMiB, sizeof(argMiB));
+        }
         bootCap = rdna4native::g4::appvis_cap_bytes(present, argMiB);
         __atomic_store_n(&gAppVisCapBootBytes, bootCap, __ATOMIC_RELEASE);
     }
@@ -219,7 +226,10 @@ bool g5_on() {
         v = rdna4native::g5::latch_value(present, arg);
         __atomic_store_n(&gG5Latch, v, __ATOMIC_RELEASE);
         uint32_t kArg = 1u;
-        const bool kPres = PE_parse_boot_argn("garnet-g5-k", &kArg, sizeof(kArg));
+        bool kPres = PE_parse_boot_argn("garnet-g5-k", &kArg, sizeof(kArg));
+        if (!kPres) {
+            kPres = PE_parse_boot_argn("garnet-g5credit", &kArg, sizeof(kArg));
+        }
         gG5State.creditK = rdna4native::g5::credit_value(kPres, kArg);
     }
     return rdna4native::g5::on_effective(v == rdna4native::g2::kLatchOn, multi_on());
@@ -230,7 +240,7 @@ void g5_note_ws_submit(uint64_t nowNs) {
     gG5State.lastWsNs = nowNs;
 }
 
-bool g5_credit_check(Session *s, uint64_t nowNs) {
+static bool g5_credit_check_ex(Session *s, uint64_t nowNs, uint32_t ringFreeDw, uint32_t needDw) {
     if (!s || s->ws) return true;
     const uint64_t emitted = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
     const uint64_t retired = gfx_seq_read();
@@ -241,13 +251,18 @@ bool g5_credit_check(Session *s, uint64_t nowNs) {
     const bool older = rdna4native::g5::older_waiter(gG5State.since, s->slot, nowNs);
     const uint32_t verdict = rdna4native::g5::admit(
         true, false, wsActive, gG5State.creditK, inFlight,
-        4096u, 64u, rdna4native::g5::kReserveDw, older);
+        ringFreeDw, needDw, rdna4native::g5::kReserveDw, older);
     if (verdict == rdna4native::g5::kAdmit) {
         rdna4native::g5::since_clear(gG5State.since, s->slot);
         return true;
     }
     rdna4native::g5::since_mark(gG5State.since, s->slot, nowNs);
     return false;
+}
+
+bool g5_credit_check(Session *s, uint64_t nowNs) {
+    const uint32_t ringFreeDw = cp_ring_free_dwords();
+    return g5_credit_check_ex(s, nowNs, ringFreeDw, 64u);
 }
 
 } // namespace amdgpu

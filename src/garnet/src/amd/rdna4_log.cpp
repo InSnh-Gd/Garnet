@@ -49,12 +49,6 @@ inline void ensure_log_ring() {
 
 } // namespace
 
-void rdna4_log_init() {
-#ifdef KERNEL
-    ensure_log_ring();
-#endif
-}
-
 void rdna4_log_fini() {
 #ifdef KERNEL
     IOSimpleLock *lk = __atomic_exchange_n(&gLogLock, static_cast<IOSimpleLock *>(nullptr), __ATOMIC_ACQ_REL);
@@ -64,19 +58,6 @@ void rdna4_log_fini() {
     gWritePos = 0ull;
     gConsumePos = 0ull;
     gDropped = 0ull;
-#endif
-}
-
-void rdna4_log_reset() {
-#ifdef KERNEL
-    ensure_log_ring();
-    IOSimpleLock *lk = __atomic_load_n(&gLogLock, __ATOMIC_ACQUIRE);
-    if (!lk) return;
-    IOSimpleLockLock(lk);
-    gWritePos = 0ull;
-    gConsumePos = 0ull;
-    gDropped = 0ull;
-    IOSimpleLockUnlock(lk);
 #endif
 }
 

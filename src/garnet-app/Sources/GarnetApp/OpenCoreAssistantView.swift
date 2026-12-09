@@ -45,9 +45,6 @@ struct OpenCoreAssistantView: View {
                                 Text(part.displayLabel).tag(part.deviceIdentifier)
                             }
                         }
-                        .onChange(of: model.selectedEFIDeviceID) { _ in
-                            model.syncActiveConfigToSelectedEFI()
-                        }
 
                         HStack(spacing: 10) {
                             if let part = model.selectedEFIPartition {
@@ -126,9 +123,12 @@ struct OpenCoreAssistantView: View {
                     .pickerStyle(.segmented)
 
                     if !model.amfiRecommendationNote.isEmpty {
+                        let noteIsWarning = model.amfiRecommendationNote.contains("older than required")
+                            || model.amfiRecommendationNote.contains("missing a valid")
+                            || model.amfiRecommendationNote.contains("Advisory:")
                         Text(model.amfiRecommendationNote)
                             .font(.caption2)
-                            .foregroundColor(model.selectedAMFIMode == .anchor ? .green : .secondary)
+                            .foregroundColor(noteIsWarning ? .orange : (model.selectedAMFIMode == .anchor ? .green : .secondary))
                     }
 
                     Picker("Install Mode", selection: $model.selectedInstallMode) {
@@ -139,17 +139,72 @@ struct OpenCoreAssistantView: View {
 
                     Text(
                         model.selectedInstallMode == .bootkc
-                            ? "Stages verified late-binding Garnet.kext + GarnetAccel.kext (GarnetBootKCLateBind=true, zero SystemKC links) into EFI/OC/Kexts/ in exact load order and sets csr-active-config = <00000000> (Full SIP ON, zero AuxKC)."
+                            ? "Stages verified late-binding Garnet.kext + GarnetAccel.kext (GarnetBootKCLateBind=true, zero SystemKC links) into EFI/OC/Kexts/ in exact load order and sets csr-active-config = <00000000> (Full SIP ON for daily runtime, zero AuxKC). Install, upgrade, or uninstall /Library/GPUBundles first while Filesystem Protections are temporarily disabled (0x0002 or 0x0003, or Recovery), then apply this profile to re-lock SIP. Requires AMFIAnchor with a CA-signed payload and Lilu.kext 1.7.2+."
                             : "Keeps Garnet.kext + GarnetAccel.kext in /Library/Extensions/ (AuxKC) and sets csr-active-config = <03000000> (SSV sealed, preserving custom user SIP bits)."
                     )
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
-                    Text("Security Posture: \(model.selectedInstallMode == .bootkc ? "Full SIP (0x00000000), SSV Sealed" : "SSV Sealed (SIP 0x0003)") · \(model.selectedAMFIMode == .anchor ? "AMFI Enabled (AMFIAnchor)" : "AMFI Disabled (amfi=0x80)") · SecureBootModel Preserved.")
+                    let showBootKCSelfLockoutWarning = OpenCoreValidator.shouldWarnBootKCSelfLockout(
+                        installMode: model.selectedInstallMode,
+                        bundleState: model.installedBundleState,
+                        sip: model.preflight?.sip
+                    )
+
+                    if showBootKCSelfLockoutWarning {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("Install Driver Bundles Before Locking Full SIP", systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption).bold()
+                                .foregroundColor(.orange)
+                            Text("GarnetMetal.bundle in /Library/GPUBundles is not installed yet or does not match this release. Locking SIP to 0x00000000 before installing will block /Library/GPUBundles writes on the next boot. Install the driver on the Install / Uninstall tab first, or keep Filesystem Protection temporarily unlocked (0x0002) below until installation completes.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(8)
+                        .background(Color.orange.opacity(0.1))
+                        .cornerRadius(6)
+                    }
+
+                    if model.selectedInstallMode == .bootkc {
+                        Toggle("Keep Filesystem Protection unlocked (0x0002) until driver install completes", isOn: Binding(
+                            get: { model.keepFsSipUnlockedInBootKC },
+                            set: { newValue in
+                                model.keepFsSipUnlockedInBootKC = newValue
+                                model.markKeepFsSipEditedByUser()
+                            }
+                        ))
+                        .font(.caption)
+                    }
+
+                    let sipPostureLabel = model.selectedInstallMode == .bootkc
+                        ? (model.keepFsSipUnlockedInBootKC ? "FS-SIP Temporarily Unlocked (0x0002), SSV Sealed" : "Full SIP (0x00000000), SSV Sealed")
+                        : "SSV Sealed (SIP 0x0003)"
+                    Text("Security Posture: \(sipPostureLabel) · \(model.selectedAMFIMode == .anchor ? "AMFI Enabled (AMFIAnchor)" : "AMFI Disabled (amfi=0x80)") · SecureBootModel Preserved.")
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
+                    let bootKCRequiresAnchor = (model.selectedInstallMode == .bootkc && model.selectedAMFIMode == .legacy)
                     let needsPayloadForConfigure = (model.selectedOCMode == .full || model.selectedInstallMode == .bootkc) && model.payloadURL == nil
+                    let configureBlocked = needsPayloadForConfigure || bootKCRequiresAnchor
+
+                    if bootKCRequiresAnchor {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("Full SIP BootKC Requires AMFIAnchor", systemImage: "xmark.octagon.fill")
+                                .font(.caption).bold()
+                                .foregroundColor(.red)
+                            Text("Full SIP BootKC (0x00000000) does not allow Legacy (amfi=0x80). Switch AMFI Mode to AMFIAnchor with a CA-signed payload (GarnetAnchorInjector.kext), AMFIAnchor.kext, and Lilu.kext 1.7.2+ in EFI/OC/Kexts/, or switch Install Mode back to AuxKC.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            Button("Switch AMFI Mode to AMFIAnchor") {
+                                model.selectedAMFIMode = .anchor
+                                model.markAMFIModeEditedByUser()
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(8)
+                        .background(Color.red.opacity(0.1))
+                        .cornerRadius(6)
+                    }
 
                     HStack(spacing: 10) {
                         Button {
@@ -161,7 +216,7 @@ struct OpenCoreAssistantView: View {
                             )
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(needsPayloadForConfigure)
+                        .disabled(configureBlocked)
 
                         if model.activeOpenCoreConfigURL != nil {
                             Button {
@@ -169,7 +224,7 @@ struct OpenCoreAssistantView: View {
                             } label: {
                                 Label("Choose Other…", systemImage: "doc")
                             }
-                            .disabled(needsPayloadForConfigure)
+                            .disabled(configureBlocked)
                         }
 
                         Spacer()
@@ -183,8 +238,8 @@ struct OpenCoreAssistantView: View {
 
                     Text(
                         model.selectedInstallMode == .bootkc
-                            ? "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), stages verified BootKC Garnet.kext and GarnetAccel.kext, GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and GarnetAnchorInjector.kext (AMFIAnchor mode, requires user Lilu.kext in EFI/OC/Kexts/), and sets csr-active-config = <00000000>. Restore removes verified Garnet kexts (never touching Lilu or AMFIAnchor) and reverts to baseline or strips Garnet entries."
-                            : "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), installs GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and GarnetAnchorInjector.kext (AMFIAnchor mode, requires user Lilu.kext in EFI/OC/Kexts/). Restore reverts to the baseline or strips Garnet entries."
+                            ? "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), stages verified BootKC Garnet.kext and GarnetAccel.kext, GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and refreshes GarnetAnchorInjector.kext from payload (AMFIAnchor mode, requires user Lilu.kext 1.7.2+ in EFI/OC/Kexts/), and sets csr-active-config = <00000000>. Restore removes verified Garnet kexts (never touching Lilu or AMFIAnchor) and reverts to baseline or strips Garnet entries."
+                            : "Configure saves a one-time baseline backup (config.plist.garnet-pre-garnet), installs GarnetPCIBarCompat.kext (Full-BAR), GarnetRecover.efi (Misc -> Tools), and refreshes GarnetAnchorInjector.kext from payload (AMFIAnchor mode, requires user Lilu.kext 1.7.2+ in EFI/OC/Kexts/). Restore reverts to the baseline or strips Garnet entries."
                     )
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -258,7 +313,7 @@ struct OpenCoreAssistantView: View {
                     }
                 }
 
-                Section("Experimental Dual Display (DP + HDMI)") {
+                Section("Automatic Dual Display (DP / HDMI)") {
                     Toggle(isOn: Binding(
                         get: { model.experimentalDualDisplayEnabled },
                         set: { newValue in
@@ -267,16 +322,16 @@ struct OpenCoreAssistantView: View {
                     )) {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
-                                Text("Automatic DP + HDMI Dual Display")
-                                Text("Experimental")
+                                Text("Automatic Dual Display (DP / HDMI)")
+                                Text("Default ON")
                                     .font(.caption2.weight(.semibold))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1)
-                                    .background(Color.orange.opacity(0.18))
-                                    .foregroundColor(.orange)
+                                    .background(Color.green.opacity(0.18))
+                                    .foregroundColor(.green)
                                     .cornerRadius(4)
                             }
-                            Text("Automatically discovers and brings up a secondary HDMI monitor alongside primary DisplayPort (garnet-dual-display=1), while cleaning up legacy manual dual-display boot-args. Primary DP stays isolated if HDMI is absent or unsupported.")
+                            Text("Enabled by default without boot-args: automatically discovers and brings up a secondary HDMI/DP monitor alongside primary DisplayPort while keeping full single-monitor DET0/UCLK power savings when no second monitor is connected. Disabling writes garnet-dual-display=0.")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -295,7 +350,7 @@ struct OpenCoreAssistantView: View {
                     if let res = model.dualDisplayToggleResult {
                         VStack(alignment: .leading, spacing: 4) {
                             Label(
-                                "Reboot required — Dual Display \(res.enabled ? "enabled (garnet-dual-display=1)" : "disabled") in \(URL(fileURLWithPath: res.configPath).lastPathComponent).",
+                                "Reboot required — Dual Display \(res.enabled ? "enabled (default ON)" : "disabled (garnet-dual-display=0)") in \(URL(fileURLWithPath: res.configPath).lastPathComponent).",
                                 systemImage: "arrow.triangle.2.circlepath.circle.fill"
                             )
                             .font(.caption)
@@ -351,8 +406,8 @@ struct OpenCoreAssistantView: View {
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Display Power Firmware (DAL DMUB)")
-                            Text("Enables AMD's display power firmware (DMUB) for hardware-assisted display power management. Required for high-refresh memory power saving.")
+                            Text("Display Power Firmware (DAL DMUB — Default ON)")
+                            Text("Enabled by default for hardware-assisted display power management (disabling writes garnet-dmcub-fw=0 and retains VBIOS DMUB).")
                                 .font(.caption2).foregroundColor(.secondary)
                         }
                     }
@@ -476,11 +531,11 @@ struct OpenCoreAssistantView: View {
                                 OpenCoreValidator.sampleConfigSnippet(
                                     mode: model.selectedOCMode,
                                     amfiMode: model.selectedAMFIMode,
-                                    installMode: selectedInstallMode
+                                    installMode: model.selectedInstallMode
                                 ),
                                 forType: .string
                             )
-                            copiedBanner = "Copied \(model.selectedOCMode.displayName) (\(model.selectedAMFIMode.displayName), \(selectedInstallMode.displayName)) snippet"
+                            copiedBanner = "Copied \(model.selectedOCMode.displayName) (\(model.selectedAMFIMode.displayName), \(model.selectedInstallMode.displayName)) snippet"
                         }
                         if let copiedBanner {
                             Text(copiedBanner).font(.caption).foregroundColor(.green)
@@ -492,7 +547,7 @@ struct OpenCoreAssistantView: View {
                             OpenCoreValidator.sampleConfigSnippet(
                                 mode: model.selectedOCMode,
                                 amfiMode: model.selectedAMFIMode,
-                                installMode: selectedInstallMode
+                                installMode: model.selectedInstallMode
                             )
                         )
                             .font(.system(.caption, design: .monospaced))
@@ -521,10 +576,6 @@ struct OpenCoreAssistantView: View {
                 copiedBanner = nil
             }
         }
-    }
-
-    private var selectedInstallMode: OpenCoreInstallMode {
-        model.selectedInstallMode
     }
 
     @ViewBuilder

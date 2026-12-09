@@ -546,27 +546,6 @@ struct ExecCtx {
 
 } // namespace
 
-const char *atom_status_name(AtomStatus st) {
-    switch (st) {
-    case AtomStatus::Ok:                 return "ok";
-    case AtomStatus::InvalidImage:       return "invalid-image";
-    case AtomStatus::InvalidTable:       return "invalid-table";
-    case AtomStatus::UnknownOpcode:      return "unknown-opcode";
-    case AtomStatus::OutOfBounds:        return "out-of-bounds";
-    case AtomStatus::StackOverflow:      return "stack-overflow";
-    case AtomStatus::WorkspaceOverflow:  return "workspace-overflow";
-    case AtomStatus::ParamOutOfRange:    return "param-out-of-range";
-    case AtomStatus::FbOutOfRange:       return "fb-out-of-range";
-    case AtomStatus::StepBudgetExceeded: return "step-budget-exceeded";
-    case AtomStatus::BadSwitchCase:      return "bad-switch-case";
-    case AtomStatus::UnsupportedIoMode:  return "unsupported-io-mode";
-    case AtomStatus::BadIioMethod:       return "bad-iio-method";
-    case AtomStatus::NullCallback:       return "null-callback";
-    case AtomStatus::RegOutOfBounds:     return "reg-out-of-bounds";
-    default:                             return "unknown";
-    }
-}
-
 AtomExecResult atom_exec_table(AtomVm &vm,
                                const uint8_t *rom, size_t romSize,
                                uint8_t tableIndex,

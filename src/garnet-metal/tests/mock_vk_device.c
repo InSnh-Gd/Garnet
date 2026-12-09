@@ -153,6 +153,11 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_props(VkPhysicalDevice pd, VkPhysicalDev
     p->limits.minStorageBufferOffsetAlignment = 16u;
     p->limits.maxSamplerAllocationCount = 65536u;
     p->limits.maxComputeWorkGroupInvocations = 1024u;
+    p->limits.maxBoundDescriptorSets = 8u;
+    p->limits.maxTessellationGenerationLevel = 64u;
+    p->limits.maxTessellationPatchSize = 32u;
+    p->limits.timestampComputeAndGraphics = VK_TRUE;
+    p->limits.timestampPeriod = 10.0f;
     p->limits.bufferImageGranularity = 1u;
 }
 
@@ -162,10 +167,56 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_props2(VkPhysicalDevice pd, VkPhysicalDe
         if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) {
             VkPhysicalDeviceVulkan11Properties *vp = (VkPhysicalDeviceVulkan11Properties *)n;
             vp->subgroupSize = 32u;
+            vp->subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT |
+                VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES) {
             VkPhysicalDeviceVulkan13Properties *vp = (VkPhysicalDeviceVulkan13Properties *)n;
             vp->minSubgroupSize = 32u;
             vp->maxSubgroupSize = 64u;
+            vp->maxComputeWorkgroupSubgroups = 32u;
+            vp->requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES) {
+            VkPhysicalDeviceMaintenance3Properties *mp = (VkPhysicalDeviceMaintenance3Properties *)n;
+            mp->maxPerSetDescriptors = 1000000u;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_PROPERTIES_EXT) {
+            VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT *dp =
+                (VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT *)n;
+            dp->maxIndirectPipelineCount = 1024u;
+            dp->maxIndirectSequenceCount = 65536u;
+            dp->maxIndirectCommandsTokenCount = 16u;
+            dp->maxIndirectCommandsIndirectStride = 2048u;
+            dp->maxIndirectCommandsTokenOffset = 2048u;
+            dp->supportedIndirectCommandsShaderStagesPipelineBinding = VK_SHADER_STAGE_COMPUTE_BIT;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT) {
+            VkPhysicalDeviceSampleLocationsPropertiesEXT *sp =
+                (VkPhysicalDeviceSampleLocationsPropertiesEXT *)n;
+            sp->sampleLocationSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT) {
+            VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT *vp =
+                (VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT *)n;
+            vp->maxVertexAttribDivisor = UINT32_MAX;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR) {
+            VkPhysicalDeviceCooperativeMatrixPropertiesKHR *cp =
+                (VkPhysicalDeviceCooperativeMatrixPropertiesKHR *)n;
+            cp->cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT) {
+            VkPhysicalDeviceMeshShaderPropertiesEXT *mp =
+                (VkPhysicalDeviceMeshShaderPropertiesEXT *)n;
+            mp->maxTaskPayloadSize = 16384u;
+            mp->maxMeshOutputVertices = 256u;
+            mp->maxMeshOutputPrimitives = 512u;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR) {
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR *ap =
+                (VkPhysicalDeviceAccelerationStructurePropertiesKHR *)n;
+            ap->minAccelerationStructureScratchOffsetAlignment = 128u;
+            ap->maxGeometryCount = 16777215u;
+            ap->maxInstanceCount = 16777215u;
+            ap->maxPrimitiveCount = 536870911u;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR) {
+            VkPhysicalDeviceRayTracingPipelinePropertiesKHR *rp =
+                (VkPhysicalDeviceRayTracingPipelinePropertiesKHR *)n;
+            rp->maxRayRecursionDepth = 31u;
+            rp->maxRayDispatchInvocationCount = 1073741824u;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT) {
             VkPhysicalDeviceDescriptorBufferPropertiesEXT *dbp =
                 (VkPhysicalDeviceDescriptorBufferPropertiesEXT *)n;
@@ -225,6 +276,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
     static const char *const k_exts[] = {
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
         VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+        VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME,
         VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME,
         VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME,
         VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME,
@@ -236,24 +288,52 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
         VK_KHR_PIPELINE_BINARY_EXTENSION_NAME,
 #endif
         VK_EXT_MESH_SHADER_EXTENSION_NAME,
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
         VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
         VK_KHR_RAY_QUERY_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME,
+        "VK_AMDX_multi_level_acceleration_structure",
+        VK_KHR_MAINTENANCE_5_EXTENSION_NAME,
         VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME,
         VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
         VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
+        VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME,
         VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME,
         VK_EXT_SHADER_FLOAT8_EXTENSION_NAME,
         VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
         VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME,
         VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
+        VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME,
+        VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME,
+        VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME,
+        VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME,
+        VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME,
+        VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME,
+        VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,
+        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+        VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME,
+        VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
     };
-    uint32_t total = (uint32_t)(sizeof(k_exts) / sizeof(k_exts[0]));
+    const char *filtered[64];
+    uint32_t total = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(k_exts) / sizeof(k_exts[0])); ++i) {
+        if (g_mock && g_mock->omit_deferred_host_ops &&
+            strcmp(k_exts[i], VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0)
+            continue;
+        if (g_mock && g_mock->omit_pipeline_library &&
+            strcmp(k_exts[i], VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) == 0)
+            continue;
+        if (g_mock && g_mock->omit_coop_matrix_maint1 &&
+            strcmp(k_exts[i], VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME) == 0)
+            continue;
+        filtered[total++] = k_exts[i];
+    }
     if (!out) { *cnt = total; return VK_SUCCESS; }
     uint32_t n = *cnt < total ? *cnt : total;
     for (uint32_t i = 0u; i < n; ++i) {
         memset(&out[i], 0, sizeof(out[i]));
-        snprintf(out[i].extensionName, sizeof(out[i].extensionName), "%s", k_exts[i]);
+        snprintf(out[i].extensionName, sizeof(out[i].extensionName), "%s", filtered[i]);
         out[i].specVersion = 1u;
     }
     *cnt = n;
@@ -263,16 +343,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
 static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *f2) {
     (void)pd;
     VkBool32 v = g_mock->enable_all_v14_features ? VK_TRUE : VK_FALSE;
+    f2->features.robustBufferAccess = v;
     f2->features.shaderInt64 = v;
     f2->features.shaderInt16 = v;
     f2->features.independentBlend = v;
     f2->features.dualSrcBlend = v;
+    f2->features.logicOp = v;
     f2->features.depthClamp = v;
+    f2->features.depthBounds = v;
+    f2->features.alphaToOne = v;
     f2->features.fillModeNonSolid = v;
+    f2->features.multiDrawIndirect = v;
+    f2->features.drawIndirectFirstInstance = v;
+    f2->features.sampleRateShading = v;
     f2->features.samplerAnisotropy = v;
+    f2->features.shaderStorageImageExtendedFormats = v;
+    f2->features.shaderStorageImageReadWithoutFormat = v;
+    f2->features.shaderStorageImageWriteWithoutFormat = v;
     f2->features.fragmentStoresAndAtomics = v;
     f2->features.vertexPipelineStoresAndAtomics = v;
     f2->features.tessellationShader = v;
+    f2->features.shaderResourceResidency = v;
+    f2->features.sparseBinding = v;
+    f2->features.sparseResidencyBuffer = v;
+    f2->features.sparseResidencyImage2D = v;
+    f2->features.sparseResidencyImage3D = v;
     for (VkBaseOutStructure *n = (VkBaseOutStructure *)f2->pNext; n; n = n->pNext) {
         if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES) {
             VkPhysicalDeviceVulkan11Features *f = (VkPhysicalDeviceVulkan11Features *)n;
@@ -280,8 +375,10 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->uniformAndStorageBuffer16BitAccess = v;
             f->variablePointers = v;
             f->variablePointersStorageBuffer = v;
+            f->shaderDrawParameters = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
             VkPhysicalDeviceVulkan12Features *f = (VkPhysicalDeviceVulkan12Features *)n;
+            f->samplerMirrorClampToEdge = v;
             f->bufferDeviceAddress = v;
             f->descriptorIndexing = v;
             f->runtimeDescriptorArray = v;
@@ -293,6 +390,9 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->descriptorBindingUniformTexelBufferUpdateAfterBind = v;
             f->descriptorBindingStorageTexelBufferUpdateAfterBind = v;
             f->descriptorBindingUpdateUnusedWhilePending = v;
+            f->shaderUniformTexelBufferArrayDynamicIndexing = v;
+            f->shaderStorageTexelBufferArrayDynamicIndexing = v;
+            f->shaderUniformBufferArrayNonUniformIndexing = v;
             f->shaderSampledImageArrayNonUniformIndexing = v;
             f->shaderStorageBufferArrayNonUniformIndexing = v;
             f->shaderStorageImageArrayNonUniformIndexing = v;
@@ -303,6 +403,8 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->uniformBufferStandardLayout = v;
             f->timelineSemaphore = v;
             f->scalarBlockLayout = v;
+            f->shaderBufferInt64Atomics = v;
+            f->shaderSharedInt64Atomics = v;
             f->shaderFloat16 = v;
             f->shaderInt8 = v;
             f->storageBuffer8BitAccess = v;
@@ -314,6 +416,7 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->dynamicRendering = v;
             f->pipelineCreationCacheControl = v;
             f->synchronization2 = v;
+            f->shaderZeroInitializeWorkgroupMemory = v;
             f->shaderIntegerDotProduct = v;
             f->maintenance4 = v;
             f->subgroupSizeControl = v;
@@ -348,6 +451,8 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->extendedDynamicState3AlphaToCoverageEnable = v;
             f->extendedDynamicState3AlphaToOneEnable = v;
             f->extendedDynamicState3LogicOpEnable = v;
+            f->extendedDynamicState3SampleLocationsEnable =
+                g_mock->omit_eds3_sample_locations ? VK_FALSE : v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT) {
             VkPhysicalDeviceDescriptorBufferFeaturesEXT *f =
                 (VkPhysicalDeviceDescriptorBufferFeaturesEXT *)n;
@@ -380,26 +485,43 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             VkPhysicalDeviceAccelerationStructureFeaturesKHR *f =
                 (VkPhysicalDeviceAccelerationStructureFeaturesKHR *)n;
             f->accelerationStructure = v;
+            f->accelerationStructureIndirectBuild = v;
+            f->descriptorBindingAccelerationStructureUpdateAfterBind = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR) {
             VkPhysicalDeviceRayTracingPipelineFeaturesKHR *f =
                 (VkPhysicalDeviceRayTracingPipelineFeaturesKHR *)n;
             f->rayTracingPipeline = v;
+            f->rayTraversalPrimitiveCulling = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR) {
             VkPhysicalDeviceRayQueryFeaturesKHR *f =
                 (VkPhysicalDeviceRayQueryFeaturesKHR *)n;
             f->rayQuery = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR) {
+            VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR *f =
+                (VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR *)n;
+            f->rayTracingPositionFetch = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT) {
             VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT *f =
                 (VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT *)n;
             f->deviceGeneratedCommands = v;
+            f->dynamicGeneratedPipelineLayout = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR) {
             VkPhysicalDeviceCooperativeMatrixFeaturesKHR *f =
                 (VkPhysicalDeviceCooperativeMatrixFeaturesKHR *)n;
             f->cooperativeMatrix = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT) {
+            VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT *f =
+                (VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT *)n;
+            f->cooperativeMatrixProperties2 = v;
+            f->cooperativeMatrixReductions = v;
+            f->cooperativeMatrixConversions = v;
+            f->cooperativeMatrixPerElementOperations = v;
+            f->cooperativeMatrixGetCoordinate = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR) {
             VkPhysicalDeviceShaderBfloat16FeaturesKHR *f =
                 (VkPhysicalDeviceShaderBfloat16FeaturesKHR *)n;
             f->shaderBFloat16Type = v;
+            f->shaderBFloat16DotProduct = g_mock->omit_bf16_dot_product ? VK_FALSE : v;
             f->shaderBFloat16CooperativeMatrix = v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT) {
             VkPhysicalDeviceShaderFloat8FeaturesEXT *f =
@@ -409,7 +531,56 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT) {
             VkPhysicalDeviceRobustness2FeaturesEXT *f =
                 (VkPhysicalDeviceRobustness2FeaturesEXT *)n;
+            f->robustBufferAccess2 = v;
+            f->robustImageAccess2 = v;
             f->nullDescriptor = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT) {
+            VkPhysicalDeviceShaderAtomicFloatFeaturesEXT *f =
+                (VkPhysicalDeviceShaderAtomicFloatFeaturesEXT *)n;
+            f->shaderBufferFloat32Atomics = v;
+            f->shaderBufferFloat32AtomicAdd = v;
+            f->shaderSharedFloat32Atomics = v;
+            f->shaderSharedFloat32AtomicAdd = v;
+            f->shaderImageFloat32Atomics = v;
+            f->shaderImageFloat32AtomicAdd = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT) {
+            VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT *f =
+                (VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT *)n;
+            f->shaderBufferFloat32AtomicMinMax = v;
+            f->shaderSharedFloat32AtomicMinMax = v;
+            f->shaderImageFloat32AtomicMinMax = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT) {
+            VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT *f =
+                (VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT *)n;
+            f->fragmentShaderPixelInterlock = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT) {
+            VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT *f =
+                (VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT *)n;
+            f->rasterizationOrderColorAttachmentAccess = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_ROBUSTNESS_FEATURES_EXT) {
+            VkPhysicalDevicePipelineRobustnessFeaturesEXT *f =
+                (VkPhysicalDevicePipelineRobustnessFeaturesEXT *)n;
+            f->pipelineRobustness = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT) {
+            VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *f =
+                (VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT *)n;
+            f->vertexAttributeInstanceRateDivisor = v;
+            f->vertexAttributeInstanceRateZeroDivisor = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_FEATURES_EXT) {
+            VkPhysicalDeviceShaderSplitBarrierFeaturesEXT *f =
+                (VkPhysicalDeviceShaderSplitBarrierFeaturesEXT *)n;
+            f->shaderSplitBarrier = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR) {
+            VkPhysicalDeviceMaintenance5FeaturesKHR *f =
+                (VkPhysicalDeviceMaintenance5FeaturesKHR *)n;
+            f->maintenance5 = v;
+        } else if (n->sType == (VkStructureType)1000648000u) {
+            struct {
+                VkStructureType sType;
+                void *pNext;
+                VkBool32 multiLevelAccelerationStructure;
+            } *f = (void *)n;
+            f->multiLevelAccelerationStructure = v;
         }
     }
 }
@@ -418,6 +589,34 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_create_dev(VkPhysicalDevice pd, const V
                                                     const VkAllocationCallbacks *ac, VkDevice *out) {
     (void)pd; (void)ac;
     g_mock->last_create_dev_had_core10_feats = (ci && ci->pEnabledFeatures != NULL) ? 1u : 0u;
+    g_mock->last_bf16_dot_enabled = 0u;
+    g_mock->last_cm_maint1_enabled = 0u;
+    if (ci) {
+        for (const VkBaseInStructure *n = (const VkBaseInStructure *)ci->pNext; n; n = n->pNext) {
+            if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR) {
+                const VkPhysicalDeviceShaderBfloat16FeaturesKHR *f =
+                    (const VkPhysicalDeviceShaderBfloat16FeaturesKHR *)n;
+                if (f->shaderBFloat16DotProduct != VK_FALSE) g_mock->last_bf16_dot_enabled = 1u;
+            } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT) {
+                const VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT *f =
+                    (const VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT *)n;
+                if (f->cooperativeMatrixProperties2 || f->cooperativeMatrixReductions ||
+                    f->cooperativeMatrixConversions || f->cooperativeMatrixPerElementOperations ||
+                    f->cooperativeMatrixGetCoordinate) {
+                    g_mock->last_cm_maint1_enabled = 1u;
+                }
+            }
+        }
+    }
+    g_mock->last_enabled_ext_count = 0u;
+    if (ci && ci->ppEnabledExtensionNames) {
+        uint32_t n = ci->enabledExtensionCount < 96u ? ci->enabledExtensionCount : 96u;
+        g_mock->last_enabled_ext_count = n;
+        for (uint32_t i = 0u; i < n; ++i) {
+            snprintf(g_mock->last_enabled_exts[i], sizeof(g_mock->last_enabled_exts[i]),
+                     "%s", ci->ppEnabledExtensionNames[i] ? ci->ppEnabledExtensionNames[i] : "");
+        }
+    }
     *out = (VkDevice)(uintptr_t)0x3001u;
     return VK_SUCCESS;
 }
@@ -447,7 +646,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_alloc_mem(VkDevice d, const VkMemoryAll
         }
     }
     void *backing = NULL;
-    if (ai->allocationSize <= (16ull << 20))
+    if (ai->allocationSize <= (160ull << 20))
         backing = calloc(1u, (size_t)ai->allocationSize);
     *out = (VkDeviceMemory)mock_alloc_obj(MOCK_OBJ_MEM, ai->allocationSize, backing);
     return VK_SUCCESS;
@@ -512,7 +711,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_create_img(VkDevice d, const VkImageCre
     }
     if ((ci->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && has_fl)
         g_mock->last_image_had_mutable_fmt_list = 1u;
-    uint64_t sz = (uint64_t)ci->extent.width * ci->extent.height * 4ull;
+    g_mock->last_image_usage = ci->usage;
+    g_mock->last_image_flags = ci->flags;
+    uint64_t bpp = 4ull;
+    if (ci->format == VK_FORMAT_R16G16B16A16_SFLOAT || ci->format == VK_FORMAT_R16G16B16A16_UNORM ||
+        ci->format == VK_FORMAT_R16G16B16A16_SNORM || ci->format == VK_FORMAT_R16G16B16A16_UINT ||
+        ci->format == VK_FORMAT_R16G16B16A16_SINT) {
+        bpp = 8ull;
+    } else if (ci->format == VK_FORMAT_R32G32B32A32_SFLOAT || ci->format == VK_FORMAT_R32G32B32A32_UINT ||
+               ci->format == VK_FORMAT_R32G32B32A32_SINT) {
+        bpp = 16ull;
+    }
+    uint64_t sz = (uint64_t)ci->extent.width * ci->extent.height * bpp;
     *out = (VkImage)mock_alloc_obj(MOCK_OBJ_IMG, sz ? sz : 4096ull, NULL);
     return VK_SUCCESS;
 }
@@ -596,7 +806,11 @@ static VKAPI_ATTR void VKAPI_CALL mv_destroy_pipe(VkDevice d, VkPipeline p, cons
 
 static VKAPI_ATTR VkResult VKAPI_CALL mv_create_smp(VkDevice d, const VkSamplerCreateInfo *ci,
                                                     const VkAllocationCallbacks *ac, VkSampler *out) {
-    (void)d; (void)ci; (void)ac;
+    (void)d; (void)ac;
+    if (ci && g_mock) {
+        g_mock->last_sampler_ci = *ci;
+        g_mock->last_sampler_ci.pNext = NULL;
+    }
     *out = (VkSampler)mock_alloc_obj(MOCK_OBJ_SMP, 1u, NULL);
     return VK_SUCCESS;
 }
@@ -626,7 +840,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_queue_submit(VkQueue q, uint32_t cnt, c
 }
 
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_bind_pipe(VkCommandBuffer c, VkPipelineBindPoint bp, VkPipeline p) {
-    (void)c; (void)bp; (void)p;
+    (void)c; (void)bp;
+    if (p == VK_NULL_HANDLE) abort();
+    if (g_mock) g_mock->bind_pipe_calls++;
 }
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_push_desc(VkCommandBuffer c, VkPipelineBindPoint bp, VkPipelineLayout l,
                                                    uint32_t set, uint32_t cnt, const VkWriteDescriptorSet *ws) {
@@ -644,6 +860,22 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_barrier(VkCommandBuffer c, VkPipelineSt
     (void)c; (void)s; (void)fl; (void)mbc; (void)mb; (void)bbc; (void)bb; (void)ibc; (void)ib;
     g_mock->barrier_calls++;
     g_mock->last_barrier_dst_stage = d;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_barrier2(VkCommandBuffer c, const VkDependencyInfo *dep) {
+    (void)c;
+    g_mock->barrier2_calls++;
+    g_mock->last_barrier2_mem_count = dep ? dep->memoryBarrierCount : 0u;
+    if (dep && dep->memoryBarrierCount > 0u && dep->pMemoryBarriers) {
+        g_mock->last_barrier2_src_stage = dep->pMemoryBarriers[0].srcStageMask;
+        g_mock->last_barrier2_src_access = dep->pMemoryBarriers[0].srcAccessMask;
+        g_mock->last_barrier2_dst_stage = dep->pMemoryBarriers[0].dstStageMask;
+        g_mock->last_barrier2_dst_access = dep->pMemoryBarriers[0].dstAccessMask;
+    } else {
+        g_mock->last_barrier2_src_stage = 0u;
+        g_mock->last_barrier2_src_access = 0u;
+        g_mock->last_barrier2_dst_stage = 0u;
+        g_mock->last_barrier2_dst_access = 0u;
+    }
 }
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_copy_buf(VkCommandBuffer c, VkBuffer s, VkBuffer d, uint32_t rc, const VkBufferCopy *r) {
     (void)c; (void)s; (void)d; (void)r;
@@ -785,8 +1017,18 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_scissor_with_count(
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_vertex_input(
     VkCommandBuffer c, uint32_t nb, const VkVertexInputBindingDescription2EXT *b,
     uint32_t na, const VkVertexInputAttributeDescription2EXT *a) {
-    (void)c; (void)nb; (void)b; (void)na; (void)a;
+    (void)c;
     g_mock->so_vertex_input_calls++;
+    g_mock->last_so_vtx_binding_count = nb;
+    g_mock->last_so_vtx_attr_count = na;
+    memset(g_mock->last_so_vtx_bindings, 0, sizeof(g_mock->last_so_vtx_bindings));
+    memset(g_mock->last_so_vtx_attrs, 0, sizeof(g_mock->last_so_vtx_attrs));
+    if (b) {
+        for (uint32_t i = 0u; i < nb && i < 8u; ++i) g_mock->last_so_vtx_bindings[i] = b[i];
+    }
+    if (a) {
+        for (uint32_t i = 0u; i < na && i < 8u; ++i) g_mock->last_so_vtx_attrs[i] = a[i];
+    }
 }
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_rast_discard(VkCommandBuffer c, VkBool32 e) {
     (void)c; (void)e;
@@ -796,6 +1038,26 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_bias_en(VkCommandBuffer c, Vk
     (void)c; (void)e;
     g_mock->so_depth_bias_enable_calls++;
 }
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_bias(
+    VkCommandBuffer c, float cfac, float clamp, float sfac) {
+    (void)c; (void)cfac; (void)clamp; (void)sfac;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_blend_constants(
+    VkCommandBuffer c, const float bc[4]) {
+    (void)c; (void)bc;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_stencil_compare_mask(
+    VkCommandBuffer c, VkStencilFaceFlags f, uint32_t m) {
+    (void)c; (void)f; (void)m;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_stencil_write_mask(
+    VkCommandBuffer c, VkStencilFaceFlags f, uint32_t m) {
+    (void)c; (void)f; (void)m;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_stencil_reference(
+    VkCommandBuffer c, VkStencilFaceFlags f, uint32_t r) {
+    (void)c; (void)f; (void)r;
+}
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_alpha_to_one(VkCommandBuffer c, VkBool32 e) {
     (void)c; (void)e;
     g_mock->so_alpha_to_one_calls++;
@@ -803,6 +1065,55 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_alpha_to_one(VkCommandBuffer c, VkB
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_logic_op_en(VkCommandBuffer c, VkBool32 e) {
     (void)c; (void)e;
     g_mock->so_logic_op_enable_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_bounds_test_en(VkCommandBuffer c, VkBool32 e) {
+    (void)c;
+    g_mock->so_depth_bounds_test_enable_calls++;
+    g_mock->last_so_depth_bounds_test_enable = e;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_line_width(VkCommandBuffer c, float w) {
+    (void)c;
+    g_mock->so_line_width_calls++;
+    g_mock->last_so_line_width = w;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_sample_locations_en(VkCommandBuffer c, VkBool32 e) {
+    (void)c;
+    g_mock->so_sample_locations_enable_calls++;
+    g_mock->last_so_sample_locations_enable = e;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_cull_mode(VkCommandBuffer c, VkCullModeFlags m) {
+    (void)c; (void)m;
+    g_mock->so_cull_mode_calls++;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_front_face(VkCommandBuffer c, VkFrontFace f) {
+    (void)c; (void)f;
+    g_mock->so_front_face_calls++;
+}
+static PFN_vkVoidFunction VKAPI_CALL mv_get_dev_proc_addr(VkDevice d, const char *name) {
+    if (d == VK_NULL_HANDLE || !name) return NULL;
+    if (strcmp(name, "vkCmdSetDepthBoundsTestEnable") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_depth_bounds_test_en;
+    if (strcmp(name, "vkCmdSetLineWidth") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_line_width;
+    if (strcmp(name, "vkCmdSetSampleLocationsEnableEXT") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_sample_locations_en;
+    if (strcmp(name, "vkCmdSetDepthBias") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_depth_bias;
+    if (strcmp(name, "vkCmdSetBlendConstants") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_blend_constants;
+    if (strcmp(name, "vkCmdSetStencilCompareMask") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_stencil_compare_mask;
+    if (strcmp(name, "vkCmdSetStencilWriteMask") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_stencil_write_mask;
+    if (strcmp(name, "vkCmdSetStencilReference") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_stencil_reference;
+    if (strcmp(name, "vkCmdSetCullMode") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_cull_mode;
+    if (strcmp(name, "vkCmdSetFrontFace") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_front_face;
+    if (strcmp(name, "vkCmdPipelineBarrier2") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_barrier2;
+    return NULL;
 }
 
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_polygon_mode(VkCommandBuffer c, VkPolygonMode m) {
@@ -874,6 +1185,11 @@ static VKAPI_ATTR void VKAPI_CALL mv_get_descriptor(
     } else if (info->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && info->data.pSampledImage && sz >= 16u) {
         uint64_t vh = (uint64_t)(uintptr_t)info->data.pSampledImage->imageView;
         memcpy(out + 4u, &vh, 8u);
+    } else if (info->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && info->data.pCombinedImageSampler && sz >= 24u) {
+        uint64_t vh = (uint64_t)(uintptr_t)info->data.pCombinedImageSampler->imageView;
+        uint64_t sh = (uint64_t)(uintptr_t)info->data.pCombinedImageSampler->sampler;
+        memcpy(out + 4u, &vh, 8u);
+        memcpy(out + 12u, &sh, 8u);
     }
 }
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_bind_desc_bufs(
@@ -882,6 +1198,7 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_bind_desc_bufs(
     g_mock->bind_desc_buf_calls++;
     for (uint32_t i = 0u; i < cnt && i < 2u; ++i) {
         g_mock->last_desc_buf_addrs[i] = infos[i].address;
+        g_mock->last_desc_buf_usages[i] = infos[i].usage;
     }
 }
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_desc_offsets(
@@ -955,6 +1272,49 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_release_captured_pipeline_data(
 }
 #endif
 
+static VKAPI_ATTR void VKAPI_CALL mv_pd_fmt_props(VkPhysicalDevice pd, VkFormat fmt, VkFormatProperties *p) {
+    (void)pd;
+    memset(p, 0, sizeof(*p));
+    p->optimalTilingFeatures =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+    if (fmt == (VkFormat)1000470001) {
+        if (!(g_mock && g_mock->omit_a8_storage))
+            p->optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    } else if (fmt != VK_FORMAT_B8G8R8A8_SRGB && fmt != VK_FORMAT_R8G8B8A8_SRGB &&
+               fmt != VK_FORMAT_R8_SRGB && fmt != VK_FORMAT_R8G8_SRGB &&
+               !(g_mock && g_mock->omit_storage_image_support)) {
+        p->optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mv_pd_img_fmt_props(VkPhysicalDevice pd, VkFormat fmt,
+                                                         VkImageType type, VkImageTiling tiling,
+                                                         VkImageUsageFlags usage, VkImageCreateFlags flags,
+                                                         VkImageFormatProperties *p) {
+    (void)pd; (void)type; (void)tiling;
+    memset(p, 0, sizeof(*p));
+    const bool is_srgb = (fmt == VK_FORMAT_B8G8R8A8_SRGB || fmt == VK_FORMAT_R8G8B8A8_SRGB ||
+                          fmt == VK_FORMAT_R8_SRGB || fmt == VK_FORMAT_R8G8_SRGB);
+    if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u) {
+        if (fmt == (VkFormat)1000470001 && g_mock && g_mock->omit_a8_storage)
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        if (g_mock && g_mock->omit_storage_image_support)
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        if (is_srgb && !(flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    p->maxExtent = (VkExtent3D){ 16384u, 16384u, 2048u };
+    p->maxMipLevels = 15u;
+    p->maxArrayLayers = 2048u;
+    p->sampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+    p->maxResourceSize = UINT32_MAX;
+    return VK_SUCCESS;
+}
+
 void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     memset(vk, 0, sizeof(*vk));
     vk->create_instance                = mv_create_instance;
@@ -962,6 +1322,8 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->enumerate_physical_devices     = mv_enum_pds;
     vk->get_pd_properties              = mv_pd_props;
     vk->get_pd_properties2             = mv_pd_props2;
+    vk->get_pd_format_properties       = mv_pd_fmt_props;
+    vk->get_pd_image_format_properties = mv_pd_img_fmt_props;
     vk->get_pd_memory_properties       = mv_pd_mem_props;
     vk->get_pd_queue_family_properties = mv_pd_qfs;
     vk->enumerate_device_ext_properties = mv_enum_exts;
@@ -998,6 +1360,7 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->cmd_push_descriptor_set        = mv_cmd_push_desc;
     vk->cmd_push_constants             = mv_cmd_push_const;
     vk->cmd_pipeline_barrier           = mv_cmd_barrier;
+    vk->cmd_pipeline_barrier2          = mv_cmd_barrier2;
     vk->cmd_copy_buffer                = mv_cmd_copy_buf;
     vk->cmd_fill_buffer                = mv_cmd_fill_buf;
     vk->cmd_begin_rendering            = mv_cmd_begin_rendering;
@@ -1013,9 +1376,17 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->cmd_bind_shaders               = mv_cmd_bind_shaders;
     vk->cmd_set_viewport_with_count    = mv_cmd_set_viewport_with_count;
     vk->cmd_set_scissor_with_count     = mv_cmd_set_scissor_with_count;
+    vk->cmd_set_cull_mode              = mv_cmd_set_cull_mode;
+    vk->cmd_set_front_face             = mv_cmd_set_front_face;
     vk->cmd_set_vertex_input           = mv_cmd_set_vertex_input;
+    vk->get_device_proc_addr           = mv_get_dev_proc_addr;
     vk->cmd_set_rasterizer_discard_enable = mv_cmd_set_rast_discard;
     vk->cmd_set_depth_bias_enable      = mv_cmd_set_depth_bias_en;
+    vk->cmd_set_depth_bias             = mv_cmd_set_depth_bias;
+    vk->cmd_set_blend_constants        = mv_cmd_set_blend_constants;
+    vk->cmd_set_stencil_compare_mask   = mv_cmd_set_stencil_compare_mask;
+    vk->cmd_set_stencil_write_mask     = mv_cmd_set_stencil_write_mask;
+    vk->cmd_set_stencil_reference      = mv_cmd_set_stencil_reference;
     vk->cmd_set_polygon_mode           = mv_cmd_set_polygon_mode;
     vk->cmd_set_depth_clamp_enable     = mv_cmd_set_depth_clamp;
     vk->cmd_set_color_blend_enable     = mv_cmd_set_blend_en;

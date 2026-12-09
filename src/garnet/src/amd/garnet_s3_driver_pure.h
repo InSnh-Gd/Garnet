@@ -467,13 +467,18 @@ struct RunPmHysteresis {
 };
 
 // Multi-display DPMS UCLK unpin & active-output accounting policy:
-// UCLK may drop to minimum DPM floor only when ALL outputs on the GPU are blanked.
+// UCLK may drop to minimum DPM floor only when hardware DPMS actually blanked the
+// primary output, no secondary output is scanning out, the user did not force UCLK
+// pinned (garnet-uclk-pin=1), and VCN is idle (avoiding concurrent UCLK / DRAM
+// P-state mutations with VCN ScopedPowerUpPstateGuard while OTG_MASTER_EN stays 1).
 constexpr uint32_t gpu_active_display_count(bool primaryActive, bool secondaryActive) {
     return (primaryActive ? 1u : 0u) + (secondaryActive ? 1u : 0u);
 }
 
-constexpr bool dpms_may_unpin_uclk(bool primaryBlanked, bool secondaryActive) {
-    return primaryBlanked && !secondaryActive;
+constexpr bool dpms_may_unpin_uclk(bool primaryBlanked, bool secondaryActive,
+                                   bool hwDpmsAllowed = true, bool uclkForcePin = false,
+                                   bool vcnActive = false) {
+    return primaryBlanked && hwDpmsAllowed && !secondaryActive && !uclkForcePin && !vcnActive;
 }
 
 // Ordered S3 teardown / wake step verification (DCN -> VCN -> SDMA -> RLC -> MES/CP -> IH/PSP -> SMU/PCIe).
@@ -553,5 +558,126 @@ struct S3CycleTelemetry {
     uint32_t abortedCycles   = 0u;
     bool     lastRebarReset  = false;
 };
+
+// PCIe S5 shutdown / warm-restart quiesce helpers (shared by GPU Func 0 and HDA Func 1).
+constexpr uint8_t  kPciRegVendorId         = 0x00u;
+constexpr uint8_t  kPciRegCommand          = 0x04u;
+constexpr uint8_t  kPciRegStatus           = 0x06u;
+constexpr uint8_t  kPciRegCapPtr           = 0x34u;
+constexpr uint16_t kPciCmdInterruptDisable = 0x0400u;
+constexpr uint16_t kPciStatusCapList       = 0x0010u;
+constexpr uint16_t kPciPmcsrPowerStateMask = 0x0003u;
+constexpr uint16_t kPciPmcsrPmeEn          = 0x0100u;
+constexpr uint16_t kPciPmcsrPmeStatus      = 0x8000u;
+constexpr uint16_t kPciPmcsrD0             = 0x0000u;
+constexpr uint16_t kPciPmcsrD3Hot          = 0x0003u;
+constexpr uint32_t kPciCapMaxHops          = 48u;
+constexpr uint32_t kPciD3HotDelayMs        = 10u;
+
+constexpr uint16_t pci_s5_command_next(uint16_t curCmd) {
+    return static_cast<uint16_t>((curCmd & ~kPciCmdBusMasterEnable) | kPciCmdInterruptDisable);
+}
+
+constexpr uint16_t pci_s5_pmcsr_next(uint16_t curPmcsr, bool enterD3hot) {
+    return static_cast<uint16_t>(
+        (curPmcsr & ~(kPciPmcsrPmeEn | kPciPmcsrPowerStateMask)) |
+        kPciPmcsrPmeStatus |
+        (enterD3hot ? kPciPmcsrD3Hot : kPciPmcsrD0));
+}
+
+struct PciS5QuiesceResult {
+    bool     linkAlive   = false;
+    bool     cmdUpdated  = false;
+    bool     pmFound     = false;
+    bool     pmUpdated   = false;
+    bool     enteredD3   = false;
+    uint8_t  pmCapOff    = 0u;
+    uint16_t cmdBefore   = 0xFFFFu;
+    uint16_t cmdAfter    = 0xFFFFu;
+    uint16_t pmcsrBefore = 0xFFFFu;
+    uint16_t pmcsrAfter  = 0xFFFFu;
+};
+
+template <class Rd8, class Rd16>
+inline bool pci_find_pm_cap_pure(Rd8 &&rd8, Rd16 &&rd16, uint8_t *outOff) {
+    if (!outOff) return false;
+    *outOff = 0u;
+    const uint16_t status = rd16(kPciRegStatus);
+    if (status == 0xFFFFu || (status & kPciStatusCapList) == 0u) return false;
+    const uint8_t rawCapPtr = rd8(kPciRegCapPtr);
+    if (rawCapPtr == 0xFFu) return false;
+    uint8_t off = static_cast<uint8_t>(rawCapPtr & 0xFCu);
+    uint64_t visited = 0ull;
+    for (uint32_t hop = 0u; hop < kPciCapMaxHops && off >= 0x40u; ++hop) {
+        const uint32_t slot = static_cast<uint32_t>((off - 0x40u) >> 2);
+        if (slot >= kPciCapMaxHops) return false;
+        const uint64_t bit = 1ull << slot;
+        if ((visited & bit) != 0ull) return false;
+        visited |= bit;
+        const uint16_t hdr = rd16(off);
+        if (hdr == 0xFFFFu) return false;
+        if (static_cast<uint8_t>(hdr & 0xFFu) == static_cast<uint8_t>(kPciPmCapId)) {
+            if (off > 0xF8u) return false;
+            *outOff = off;
+            return true;
+        }
+        const uint8_t next = static_cast<uint8_t>((hdr >> 8) & 0xFCu);
+        if (next == 0u) return false;
+        off = next;
+    }
+    return false;
+}
+
+template <class Rd8, class Rd16>
+inline bool pci_mmio_accessible_pure(Rd8 &&rd8, Rd16 &&rd16) {
+    const uint16_t vid = rd16(kPciRegVendorId);
+    if (vid == 0xFFFFu || vid == 0x0000u) return false;
+    const uint16_t cmd = rd16(kPciRegCommand);
+    if (cmd == 0xFFFFu || (cmd & kPciCmdMemoryEnable) == 0u) return false;
+    uint8_t pmOff = 0u;
+    if (!pci_find_pm_cap_pure(rd8, rd16, &pmOff)) return false;
+    const uint16_t pmcsr = rd16(static_cast<uint8_t>(pmOff + kPciPmcsrOffset));
+    if (pmcsr == 0xFFFFu) return false;
+    return (pmcsr & kPciPmcsrPowerStateMask) == kPciPmcsrD0;
+}
+
+template <class Rd8, class Rd16, class Wr16, class DelayMs>
+inline PciS5QuiesceResult pci_s5_quiesce_pure(Rd8 &&rd8, Rd16 &&rd16, Wr16 &&wr16,
+                                              DelayMs &&delayMs, bool enterD3hot) {
+    PciS5QuiesceResult res {};
+    const uint16_t cmd = rd16(kPciRegCommand);
+    res.cmdBefore = cmd;
+    if (cmd == 0xFFFFu) return res;
+    res.linkAlive = true;
+
+    const uint16_t nextCmd = pci_s5_command_next(cmd);
+    wr16(kPciRegCommand, nextCmd);
+    (void)rd16(kPciRegCommand);
+    res.cmdAfter   = nextCmd;
+    res.cmdUpdated = true;
+
+    uint8_t pmOff = 0u;
+    if (!pci_find_pm_cap_pure(rd8, rd16, &pmOff)) return res;
+    res.pmFound  = true;
+    res.pmCapOff = pmOff;
+
+    const uint8_t pmcsrReg = static_cast<uint8_t>(pmOff + kPciPmcsrOffset);
+    const uint16_t pmcsr = rd16(pmcsrReg);
+    res.pmcsrBefore = pmcsr;
+    if (pmcsr == 0xFFFFu) return res;
+
+    const uint16_t prevState = static_cast<uint16_t>(pmcsr & kPciPmcsrPowerStateMask);
+    const uint16_t nextPmcsr = pci_s5_pmcsr_next(pmcsr, enterD3hot);
+    wr16(pmcsrReg, nextPmcsr);
+    (void)rd16(pmcsrReg);
+    res.pmcsrAfter = nextPmcsr;
+    res.pmUpdated  = true;
+    res.enteredD3  = enterD3hot;
+    if ((enterD3hot && prevState != kPciPmcsrD3Hot) ||
+        (!enterD3hot && prevState == kPciPmcsrD3Hot)) {
+        delayMs(kPciD3HotDelayMs);
+    }
+    return res;
+}
 
 } // namespace garnets3

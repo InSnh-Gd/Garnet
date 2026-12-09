@@ -1,5 +1,5 @@
 /*
- * test-io-residency.c - Clean-room C11 behavioral tests for garnet_io_queue.h,
+ * test-io-residency.c - C11 behavioral tests for garnet_io_queue.h,
  * garnet_residency_set.h, and garnet_devcaps.h.
  */
 #include "garnet_io_queue.h"

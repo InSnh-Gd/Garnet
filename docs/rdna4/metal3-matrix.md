@@ -14,7 +14,7 @@ intermediate layers only.
 | Item | Definition |
 | --- | --- |
 | Physical target | AMD Radeon RX 9060 XT (Navi 44, `gfx1200`, GC 12.0.0, PCI `1002:7590`), x86_64 macOS 26.x (`25G332` verified baseline), SDK 26.5 |
-| Standalone stack | `Garnet.kext` (`'GRNT'` native ABI `1.16`), `GarnetAccel.kext`, `GarnetPCIBarCompat.kext`, `GarnetMetal.bundle` with the Mesa RADV and metal2vulkan forks pinned in [`deps/deps.lock`](../../deps/deps.lock) |
+| Standalone stack | `Garnet.kext` (`'GRNT'` native ABI `2.1`), `GarnetAccel.kext`, `GarnetPCIBarCompat.kext`, `GarnetMetal.bundle` with the Mesa RADV and metal2vulkan forks pinned in [`deps/deps.lock`](../../deps/deps.lock) |
 | Feature anchor | Apple *Metal Feature Set Tables* (`AMD 6000-series` = `Mac2` + `Metal3`), MSL 2.2 to 3.2 |
 | Preserved Metal 2 gates | All rows of [metal2-matrix.md](metal2-matrix.md) (`C01..C07`, `K01..K07`, `T01..T07`, `R01..R09`, `A01..A05`, `P01..P04`, `I01..I04`, `H01..H05`, `L01..L23`, `F01..F33`, `M01..M08`) remain non-regression gates |
 | Standalone boundary | No reuse or substitution of Apple `AMDRadeonX6000` binaries, no `Lilu` or `AppleParavirtGPU` dependency, and no private `MetalFX` protocols |
@@ -61,20 +61,20 @@ and validates error paths.
 | Q01 | Fast Resource Loading (`MTLIOFileHandle`, `MTLIOCommandQueue`, `MTLIOCommandBuffer`: `loadBuffer:`, `loadTexture:`, `addBarrier`, `signalEvent:value:`, `waitForEvent:value:`, `tryCancel`) | `Mac2` + `Metal3` baseline (macOS 13+ API; limit `RDNA4DC_IO_MAX_COMMANDS = 8192`) | Bounded async `pread` worker + recyclable Shared staging ring + `vkCmdCopyBuffer`/`vkCmdCopyBufferToImage` + serial scheduler + `MTLSharedEvent` | Async load into Private buffer and mipmapped texture + event handoff reads back bit-exact bytes with untouched guards and early handle release; missing file, EOF overrun, `> 8192` commands, unsupported codec, or `tryCancel` yields `MTLIOError` (`test-metal3-io-queue.m`, `test-io-residency.c`) |
 | Q02 | Residency Sets (`MTLResidencySet`: `newResidencySetWithDescriptor:error:`, `addAllocation:`, `removeAllocation:`, `commit`, `MTLCommandQueue.addResidencySet:`, `MTLCommandBuffer.useResidencySet:`) | Metal 3.2 (macOS 15+ API) | Immutable committed allocation snapshot merged into command-buffer retirement retention | Indirect BDA / Tier 2 / RT resources survive early ARC release (`-O0`/`-O2`) until GPU retirement and reclaim without VRAM leaks after `removeAllocation:` + `commit` (`test-metal3-residency-set.m`, `test-io-residency.c`) |
 
-### 5. Full-stack GFX12 Sparse Resources / PRT (`S01..S03`, independent of `Apple6`)
+### 5. Full-stack GFX12 sparse resources and PRT (`S01..S03`, independent of `Apple6`)
 
 In Apple's *Metal Feature Set Tables*, Metal sparse textures belong to
 `Apple6+`, not `AMD 6000-series` (`Mac2` + `Metal3`). Garnet implements
 full-stack GFX12 PRT and sparse resources as a hardware capability while
-**keeping `MTLGPUFamilyApple6 == NO`** and all Apple Silicon TBDR queries `NO`.
+keeping `MTLGPUFamilyApple6 == NO` and all Apple Silicon TBDR queries `NO`.
 
 | ID | Feature / requirement | Capability query / selector | Vulkan / stack dependency | Oracle & negative checks |
 | --- | --- | --- | --- | --- |
-| S01 | Kernel GFX12 PRT VM & atomic `CLEAR`/`REPLACE` (`Garnet.kext`) | `'GRNT'` ABI `1.13`, capability bit `RDNA4N_CAP_VM_PRT` | `RDNA4N_VA_OP_CLEAR`, `RDNA4N_VA_OP_REPLACE`, `RDNA4N_VM_PAGE_PRT` (`handle == 0`), GFX12 PTE `AMDGPU_PTE_PRT_GFX12 (1ULL << 56) \| SNOOPED \| SYSTEM \| IS_PTE` with `AMDGPU_PTE_VALID` cleared; interval splitting, mandatory TLB flush, PT quota & rollback | `native_prt_sparse_test.cpp` (ASan+UBSan) covers PTE encoding, splitting, TLB invalidation, quota exhaustion, invalid-arg rejection, and session cleanup; physical non-resident read-zero / write-discard with `DEAD/HUNG/gcvm = 0` |
+| S01 | Kernel GFX12 PRT VM & atomic `CLEAR`/`REPLACE` (`Garnet.kext`) | Introduced in `'GRNT'` ABI `1.13`, capability bit `RDNA4N_CAP_VM_PRT` | `RDNA4N_VA_OP_CLEAR`, `RDNA4N_VA_OP_REPLACE`, `RDNA4N_VM_PAGE_PRT` (`handle == 0`), GFX12 PTE `AMDGPU_PTE_PRT_GFX12 (1ULL << 56) \| SNOOPED \| SYSTEM \| IS_PTE` with `AMDGPU_PTE_VALID` cleared; interval splitting, mandatory TLB flush, PT quota & rollback | `native_prt_sparse_test.cpp` (ASan+UBSan) covers PTE encoding, splitting, TLB invalidation, quota exhaustion, invalid-arg rejection, and session cleanup; physical non-resident read-zero / write-discard with `DEAD/HUNG/gcvm = 0` |
 | S02 | Mesa RADV Darwin Vulkan sparse binding & residency | Vulkan `sparseBinding`, `sparseResidencyBuffer`, `sparseResidencyImage2D`, `sparseResidencyImage3D`, `sparseResidency2/4/8/16Samples`, `sparseResidencyAliased`, `VK_QUEUE_SPARSE_BINDING_BIT` | RADV negotiating `RDNA4N_CAP_VM_PRT` (disabled on ABI `<= 1.12` kernels), `vkQueueBindSparse` | Physical `vulkaninfo` has zero `-22` / `ERROR_OUT_OF_DEVICE_MEMORY`; `tests/radv/vulkan_sparse_prt_test.c` passes resident read/write + unbind read-zero/write-discard |
-| S03 | Metal sparse textures & shader residency predicates | `sparseTileSizeWithTextureType:pixelFormat:sampleCount:`, `sparseTileSizeInBytes` (`65536`), `convertSparsePixelRegions:toTileRegions:withTileSize:alignmentMode:numRegions:`, `MTLResourceStateCommandEncoder` (`rdna4dc_metal3_sparse_texture_ok`; **`MTLGPUFamilyApple6` stays `NO`**) | `vkQueueBindSparse` via command scheduler + metal2vulkan `OpImageSparseSample*` / `OpImageSparseFetch` + `OpImageSparseTexelsResident` (`sparse_color<T>::resident()`) | Mapped 64 KiB tiles return `resident() == true` + exact texels, unmapped tiles return `resident() == false` + zero without GPU faults, and `supportsFamily:(MTLGPUFamilyApple6) == NO` (`test-metal3-sparse-prt.m`, `test-sparse-metal.c`) |
+| S03 | Metal sparse textures & shader residency predicates | `sparseTileSizeWithTextureType:pixelFormat:sampleCount:`, `sparseTileSizeInBytes` (`65536`), `convertSparsePixelRegions:toTileRegions:withTileSize:alignmentMode:numRegions:`, `MTLResourceStateCommandEncoder` (`rdna4dc_metal3_sparse_texture_ok`; `MTLGPUFamilyApple6` stays `NO`) | `vkQueueBindSparse` via command scheduler + metal2vulkan `OpImageSparseSample*` / `OpImageSparseFetch` + `OpImageSparseTexelsResident` (`sparse_color<T>::resident()`) | Mapped 64 KiB tiles return `resident() == true` + exact texels, unmapped tiles return `resident() == false` + zero without GPU faults, and `supportsFamily:(MTLGPUFamilyApple6) == NO` (`test-metal3-sparse-prt.m`, `test-sparse-metal.c`) |
 
-### 6. Mesh and Object Shaders (`G01..G03`)
+### 6. Mesh and object shaders (`G01..G03`)
 
 | ID | Feature / requirement | Capability query / selector | Vulkan / stack dependency | Oracle & negative checks |
 | --- | --- | --- | --- | --- |
@@ -82,7 +82,7 @@ full-stack GFX12 PRT and sparse resources as a hardware capability while
 | G02 | `MTLMeshRenderPipelineDescriptor` creation, limits, and Footnote 10 mutual exclusion | `newRenderPipelineStateWithMeshDescriptor:options:reflection:error:` (+ async overloads) | `VK_EXT_mesh_shader` graphics pipeline + stage linkage + Apple Footnote 10 validation (Mesh pipeline vs render function pointers / render ray tracing) | Mesh-only and object+mesh+fragment pipelines match CPU reference geometry/per-primitive attributes/culling; `> 16384` B payload, illegal topology/linkage, or Footnote 10 combination returns `NSError` (`test-metal3-mesh-shaders.m`, `test-mesh-runtime.c`) |
 | G03 | Direct and indirect mesh draws (`setObject*`, `setMesh*`, `drawMeshThreadgroups:`, `drawMeshThreads:`, `drawMeshThreadgroupsWithIndirectBuffer:`) | `MTLRenderCommandEncoder` mesh/object binding and draw selectors | `vkCmdDrawMeshTasksEXT`, `vkCmdDrawMeshTasksIndirectEXT` | Compute producer writes `(gridX, gridY, gridZ)` to indirect buffer (including 0-grid no-op, non-zero offsets, multi-draw ordering, variable object-emitted mesh grid `>= 1024`) matching CPU reference; out-of-bounds indirect buffer or illegal workgroup dimensions return controlled error (`test-metal3-mesh-shaders.m`) |
 
-### 7. Hardware Ray Tracing (`RT01..RT04`)
+### 7. Hardware ray tracing (`RT01..RT04`)
 
 | ID | Feature / requirement | Capability query / selector | Vulkan / stack dependency | Oracle & negative checks |
 | --- | --- | --- | --- | --- |
@@ -100,14 +100,14 @@ backend limits.
 
 | Limit ID | Property / rule | Fixed value / contract |
 | --- | --- | --- |
-| ML01 | Max object-to-mesh threadgroup payload memory length | **16,384 bytes (16 KiB)** (`RDNA4DC_MESH_MAX_PAYLOAD_BYTES`; `maxTaskPayloadSize` clamped to 16,384; Metal 3 requires `>= 16,384`) |
-| ML02 | Max mesh threadgroups per object threadgroup (mesh grid) | **`>= 1,024` threadgroups** (`RDNA4DC_MESH_MIN_GRID`; `maxMeshWorkGroupTotalCount >= 1024` and `maxMeshWorkGroupCount[0] >= 1024`) |
-| ML03 | Max threads per object / mesh threadgroup | **1,024** (`RDNA4DC_MESH_MAX_INVOCATIONS`; clamped to `<= 1024`, matching `L06`) |
-| ML04 | Max total threadgroup memory for object / mesh stage | **32,768 bytes (32 KiB)**, 16-byte aligned (matching `L07`) |
-| ML05 | Max output vertices / primitives per mesh threadgroup | **256 vertices / 512 primitives** (`RDNA4DC_MESH_MAX_VERTICES` / `RDNA4DC_MESH_MAX_PRIMITIVES`, preserving lower backend actuals if `< 256`/`< 512`) |
-| ML06 | Max I/O commands per `MTLIOCommandBuffer` | **8,192** (`RDNA4DC_IO_MAX_COMMANDS`; `> 8192` fails with `MTLIOError`) |
-| ML07 | Footnote 10 mutual exclusion (`AMD 6000-series` / `Metal3`) | A render pipeline using Object/Mesh shaders **cannot** combine render-stage function pointers (`MTLVisibleFunctionTable` / render `MTLLinkedFunctions`) or render-stage ray tracing; pipeline creation returns a deterministic `NSError` |
-| ML08 | Sparse texture tile size (GFX12 PRT, independent of `Apple6`) | **64 KiB (65,536 bytes)** (`sparseTileSizeInBytes`); kernel PRT VA intervals 64 KiB aligned |
+| ML01 | Max object-to-mesh threadgroup payload memory length | 16,384 bytes (16 KiB) (`RDNA4DC_MESH_MAX_PAYLOAD_BYTES`; `maxTaskPayloadSize` clamped to 16,384; Metal 3 requires `>= 16,384`) |
+| ML02 | Max mesh threadgroups per object threadgroup (mesh grid) | `>= 1,024` threadgroups (`RDNA4DC_MESH_MIN_GRID`; `maxMeshWorkGroupTotalCount >= 1024` and `maxMeshWorkGroupCount[0] >= 1024`) |
+| ML03 | Max threads per object / mesh threadgroup | 1,024 (`RDNA4DC_MESH_MAX_INVOCATIONS`; clamped to `<= 1024`, matching `L06`) |
+| ML04 | Max total threadgroup memory for object / mesh stage | 32,768 bytes (32 KiB), 16-byte aligned (matching `L07`) |
+| ML05 | Max output vertices / primitives per mesh threadgroup | 256 vertices / 512 primitives (`RDNA4DC_MESH_MAX_VERTICES` / `RDNA4DC_MESH_MAX_PRIMITIVES`, preserving lower backend actuals if `< 256`/`< 512`) |
+| ML06 | Max I/O commands per `MTLIOCommandBuffer` | 8,192 (`RDNA4DC_IO_MAX_COMMANDS`; `> 8192` fails with `MTLIOError`) |
+| ML07 | Footnote 10 mutual exclusion (`AMD 6000-series` / `Metal3`) | A render pipeline using Object/Mesh shaders cannot combine render-stage function pointers (`MTLVisibleFunctionTable` / render `MTLLinkedFunctions`) or render-stage ray tracing; pipeline creation returns a deterministic `NSError` |
+| ML08 | Sparse texture tile size (GFX12 PRT, independent of `Apple6`) | 64 KiB (65,536 bytes) (`sparseTileSizeInBytes`); kernel PRT VA intervals 64 KiB aligned |
 | ML09 | Timestamp query counter precision and period | `timestampValidBits` in `[1, 64]` (`0` = unsupported) and finite `timestampPeriod` in `(0, 1e9)` ns/tick (`rdna4dc_metal3_timestamps_supported`) |
 | ML10 | Acceleration structure scratch alignment & geometry bounds | Runtime-probed `VkPhysicalDeviceAccelerationStructurePropertiesKHR` (`minAccelerationStructureScratchOffsetAlignment`, `maxGeometryCount`, `maxInstanceCount`, `maxPrimitiveCount`) |
 | ML11 | Vertex amplification count | `1` baseline; `> 1` only where verified and matching `supportsVertexAmplificationCount:` |
@@ -141,12 +141,12 @@ Every entry below remains `NO` / rejected on Garnet RX 9060 XT:
 
 | Exclusion ID | Excluded feature / family | Required device behavior | Rationale |
 | --- | --- | --- | --- |
-| EX01 | `MTLGPUFamilyApple1..10` (`1001..1010`), explicitly including **`MTLGPUFamilyApple6` (`1006`)** | `supportsFamily:` returns `NO` | Discrete AMD RDNA 4 IMR GPU; GFX12 Sparse/PRT (`S01..S03`) does not advertise `Apple6` |
+| EX01 | `MTLGPUFamilyApple1..10` (`1001..1010`), explicitly including `MTLGPUFamilyApple6` (`1006`) | `supportsFamily:` returns `NO` | Discrete AMD RDNA 4 IMR GPU; GFX12 Sparse/PRT (`S01..S03`) does not advertise `Apple6` |
 | EX02 | `MTLGPUFamilyMetal4` (`5002`) on `WindowServer` (Metal 3 baseline boundary) | `WindowServer` always returns `NO` for `supportsFamily:(Metal4)` and declines Metal 4 archives; non-`WindowServer` apps follow [metal4-matrix.md](metal4-matrix.md) (Metal 4 default ON, `GARNET_METAL4=0` disables) | Keeps the compositor on the Metal 3 baseline while apps use Metal 4 |
 | EX03 | Unknown or unsupported `MTLGPUFamily` enum values (outside `Mac1..2`, `Common1..3`, `MacCatalyst1..2`, and `Metal3`) | `supportsFamily:` returns `NO` | Preserves `garnet_gate.h` fail-closed family table; `MacCatalyst1..2` (`4001..4002`) map to `Mac2` per `MTLDevice.h` |
 | EX04 | Tile shaders (`MTLTileRenderPipelineDescriptor`, `dispatchThreadsPerTile:`, tile render pipeline binary archive entries) | Refused / `NSError` | Apple Silicon TBDR-only |
 | EX05 | Imageblocks and explicit imageblock layouts (`imageblock_data`, `imageblock_slice`, `threadgroup_imageblock`) | Unsupported / rejected | Apple Silicon TBDR-only |
-| EX06 | Memoryless render targets (`MTLStorageModeMemoryless`) and TBDR programmable blending (`[[color(n)]]` tile-memory fetch) | Unsupported / rejected (distinct from Mac2 `areRasterOrderGroupsSupported` via `VK_EXT_fragment_shader_interlock`) | Apple Silicon TBDR-only |
+| EX06 | TBDR programmable blending (`[[color(n)]]` tile-memory fetch) and tile-only memoryless semantics | Unsupported / rejected (distinct from Mac2 `areRasterOrderGroupsSupported` via `VK_EXT_fragment_shader_interlock`; transient `MTLStorageModeMemoryless` attachments map to Vulkan lazy/device-local render targets) | Apple Silicon TBDR-only |
 | EX07 | `simdgroup_matrix` (`simdgroup_float8x8`, `simdgroup_half8x8`, `simdgroup_multiply_accumulate`) | Unsupported / rejected | Apple Silicon `Apple7+`-only |
 | EX08 | Apple-only pixel formats (`F33`), `Depth24Stencil8`, `hasUnifiedMemory`, `isLowPower`, `isRemovable`, closed-source `MetalFX` private protocols | `isDepth24Stencil8PixelFormatSupported == NO`, `hasUnifiedMemory == NO`, `isLowPower == NO`, `isRemovable == NO`; unsupported formats/protocols rejected | Discrete AMD RDNA 4 hardware and standalone driver boundary |
 

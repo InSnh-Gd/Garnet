@@ -21,10 +21,6 @@ static const struct {
 	{ GARNET_AUDIO_RATE_192000, 192000u },
 };
 
-static bool is_power_of_two(uint32_t v) {
-	return v != 0u && (v & (v - 1u)) == 0u;
-}
-
 static float clamp_scalar(float scalar) {
 	if (isnan(scalar) || scalar <= 0.0f) {
 		return 0.0f;
@@ -70,7 +66,8 @@ static uint32_t pick_nominal_rate(uint32_t rate_mask, uint32_t requested_hz) {
 }
 
 static bool policy_allows_devices(const struct garnet_audio_policy *policy) {
-	return !policy->ddc_disabled && !policy->opt_out;
+	/* garnet-ddc=0 / garnet-i2c=0 only disable DDC volume/mute I/O, never PCM playback. */
+	return !policy->opt_out;
 }
 
 static bool desc_is_eligible(const struct garnet_audio_display_desc *desc) {
@@ -198,9 +195,10 @@ void garnet_audio_policy_default(struct garnet_audio_policy *policy) {
 	policy->max_db = GARNET_AUDIO_DEFAULT_MAX_DB;
 }
 
-static bool boot_arg_token_present(const char *boot_args, const char *token) {
-	const size_t tok_len = strlen(token);
+static int boot_arg_last_flag_value(const char *boot_args, const char *key) {
+	const size_t key_len = strlen(key);
 	const char *p = boot_args;
+	int state = -1; /* -1 = absent, 0 = explicitly 0, 1 = non-zero */
 	while (*p != '\0') {
 		while (*p != '\0' && isspace((unsigned char)*p)) {
 			++p;
@@ -210,19 +208,25 @@ static bool boot_arg_token_present(const char *boot_args, const char *token) {
 			++p;
 		}
 		const size_t len = (size_t)(p - start);
-		if (len == tok_len && memcmp(start, token, tok_len) == 0) {
-			return true;
+		if (len > key_len + 1u && memcmp(start, key, key_len) == 0 && start[key_len] == '=') {
+			const char *val = start + key_len + 1u;
+			const size_t vlen = len - key_len - 1u;
+			if (vlen == 1u && val[0] == '0') {
+				state = 0;
+			} else {
+				state = 1;
+			}
 		}
 	}
-	return false;
+	return state;
 }
 
 bool garnet_audio_parse_boot_args_disabled(const char *boot_args) {
 	if (boot_args == NULL || boot_args[0] == '\0') {
 		return false;
 	}
-	return boot_arg_token_present(boot_args, "garnet-ddc=0") ||
-	       boot_arg_token_present(boot_args, "garnet-i2c=0");
+	return boot_arg_last_flag_value(boot_args, "garnet-ddc") == 0 ||
+	       boot_arg_last_flag_value(boot_args, "garnet-i2c") == 0;
 }
 
 static bool streq_ci(const char *a, const char *b) {
@@ -258,6 +262,64 @@ bool garnet_audio_is_rdna4_pci_ids(uint32_t vendor_id, uint32_t device_id) {
 	}
 	return (device_id >= 0x7550u && device_id <= 0x755Fu) ||
 	       (device_id >= 0x7590u && device_id <= 0x759Fu);
+}
+
+static uint8_t ddcci_xor_checksum(uint8_t seed, const uint8_t *buf, size_t len) {
+	uint8_t chk = seed;
+	for (size_t i = 0u; i < len; ++i) {
+		chk ^= buf[i];
+	}
+	return chk;
+}
+
+void garnet_audio_ddcci_encode_get_vcp(uint8_t vcp_code, uint8_t out[5]) {
+	if (out == NULL) {
+		return;
+	}
+	out[0] = 0x51u;
+	out[1] = 0x82u;
+	out[2] = 0x01u;
+	out[3] = vcp_code;
+	out[4] = ddcci_xor_checksum(0x6Eu, out, 4u);
+}
+
+void garnet_audio_ddcci_encode_set_vcp(uint8_t vcp_code, uint16_t value, uint8_t out[7]) {
+	if (out == NULL) {
+		return;
+	}
+	out[0] = 0x51u;
+	out[1] = 0x84u;
+	out[2] = 0x03u;
+	out[3] = vcp_code;
+	out[4] = (uint8_t)((value >> 8) & 0xFFu);
+	out[5] = (uint8_t)(value & 0xFFu);
+	out[6] = ddcci_xor_checksum(0x6Eu, out, 6u);
+}
+
+bool garnet_audio_ddcci_decode_vcp_reply(const uint8_t *buf, size_t len, uint8_t expected_vcp,
+                                         uint16_t *out_cur, uint16_t *out_max) {
+	if (buf == NULL || len < 11u) {
+		return false;
+	}
+	if (buf[0] != 0x6Eu || buf[1] != 0x88u || buf[2] != 0x02u || buf[3] != 0x00u ||
+	    buf[4] != expected_vcp) {
+		return false;
+	}
+	if (buf[10] != ddcci_xor_checksum(0x50u, buf, 10u)) {
+		return false;
+	}
+	const uint16_t max_val = (uint16_t)(((uint16_t)buf[6] << 8) | buf[7]);
+	const uint16_t cur_val = (uint16_t)(((uint16_t)buf[8] << 8) | buf[9]);
+	if (max_val == 0u || cur_val > max_val) {
+		return false;
+	}
+	if (out_cur != NULL) {
+		*out_cur = cur_val;
+	}
+	if (out_max != NULL) {
+		*out_max = max_val;
+	}
+	return true;
 }
 
 float garnet_audio_scalar_to_db(float scalar, float min_db, float max_db) {
@@ -398,6 +460,13 @@ bool garnet_audio_core_set_policy(struct garnet_audio_core *core,
 	}
 	sanitize_policy(&core->policy, policy);
 	if (policy_allows_devices(&core->policy)) {
+		if (core->policy.ddc_disabled) {
+			for (uint32_t i = 0u; i < GARNET_AUDIO_MAX_DISPLAYS; ++i) {
+				if (core->devices[i].active) {
+					core->devices[i].dirty = false;
+				}
+			}
+		}
 		return false;
 	}
 	bool topology_changed = false;
@@ -770,6 +839,10 @@ bool garnet_audio_poll_flush(struct garnet_audio_core *core, uint32_t slot, uint
 	}
 
 	struct garnet_audio_device_state *dev = &core->devices[slot];
+	if (core->policy.ddc_disabled) {
+		dev->dirty = false;
+		return false;
+	}
 	if (!dev->dirty || dev->in_flight) {
 		return false;
 	}
@@ -906,128 +979,4 @@ void garnet_audio_complete_flush(struct garnet_audio_core *core, uint32_t slot, 
 	} else {
 		dev->dirty = false;
 	}
-}
-
-bool garnet_audio_rt_ring_init(struct garnet_audio_rt_ring *ring, float *storage,
-                               uint32_t capacity_frames, uint32_t channels) {
-	if (ring == NULL || storage == NULL || !is_power_of_two(capacity_frames) ||
-	    channels < GARNET_AUDIO_MIN_CHANNELS || channels > GARNET_AUDIO_MAX_CHANNELS) {
-		return false;
-	}
-	ring->samples = storage;
-	ring->capacity_frames = capacity_frames;
-	ring->frame_mask = capacity_frames - 1u;
-	ring->channels = channels;
-	atomic_store_explicit(&ring->write_pos, 0u, memory_order_relaxed);
-	atomic_store_explicit(&ring->read_pos, 0u, memory_order_relaxed);
-	atomic_store_explicit(&ring->overruns, 0u, memory_order_relaxed);
-	atomic_store_explicit(&ring->underruns, 0u, memory_order_relaxed);
-	atomic_store_explicit(&ring->frames_written, 0u, memory_order_relaxed);
-	atomic_store_explicit(&ring->frames_read, 0u, memory_order_relaxed);
-	return true;
-}
-
-void garnet_audio_rt_ring_reset(struct garnet_audio_rt_ring *ring) {
-	if (ring == NULL) {
-		return;
-	}
-	atomic_store_explicit(&ring->write_pos, 0u, memory_order_release);
-	atomic_store_explicit(&ring->read_pos, 0u, memory_order_release);
-}
-
-uint32_t garnet_audio_rt_ring_available_read(const struct garnet_audio_rt_ring *ring) {
-	if (ring == NULL || ring->capacity_frames == 0u) {
-		return 0u;
-	}
-	const uint32_t w = atomic_load_explicit(&ring->write_pos, memory_order_acquire);
-	const uint32_t r = atomic_load_explicit(&ring->read_pos, memory_order_relaxed);
-	return (uint32_t)(w - r);
-}
-
-uint32_t garnet_audio_rt_ring_available_write(const struct garnet_audio_rt_ring *ring) {
-	if (ring == NULL || ring->capacity_frames == 0u) {
-		return 0u;
-	}
-	const uint32_t w = atomic_load_explicit(&ring->write_pos, memory_order_relaxed);
-	const uint32_t r = atomic_load_explicit(&ring->read_pos, memory_order_acquire);
-	const uint32_t used = (uint32_t)(w - r);
-	return used >= ring->capacity_frames ? 0u : (ring->capacity_frames - used);
-}
-
-uint32_t garnet_audio_rt_ring_write(struct garnet_audio_rt_ring *ring, const float *interleaved_pcm,
-                                    uint32_t frame_count) {
-	if (ring == NULL || ring->samples == NULL || interleaved_pcm == NULL || frame_count == 0u) {
-		return 0u;
-	}
-
-	const uint32_t w = atomic_load_explicit(&ring->write_pos, memory_order_relaxed);
-	const uint32_t r = atomic_load_explicit(&ring->read_pos, memory_order_acquire);
-	const uint32_t used = (uint32_t)(w - r);
-	const uint32_t avail = (used >= ring->capacity_frames) ? 0u : (ring->capacity_frames - used);
-
-	uint32_t to_write = frame_count;
-	if (to_write > avail) {
-		to_write = avail;
-		atomic_fetch_add_explicit(&ring->overruns, (uint64_t)(frame_count - avail),
-		                          memory_order_relaxed);
-	}
-	if (to_write == 0u) {
-		return 0u;
-	}
-
-	const uint32_t ch = ring->channels;
-	const uint32_t idx = w & ring->frame_mask;
-	const uint32_t first = ring->capacity_frames - idx;
-	const uint32_t chunk1 = (to_write < first) ? to_write : first;
-	const uint32_t chunk2 = to_write - chunk1;
-
-	memcpy(ring->samples + (size_t)idx * ch, interleaved_pcm,
-	       (size_t)chunk1 * ch * sizeof(float));
-	if (chunk2 > 0u) {
-		memcpy(ring->samples, interleaved_pcm + (size_t)chunk1 * ch,
-		       (size_t)chunk2 * ch * sizeof(float));
-	}
-
-	atomic_store_explicit(&ring->write_pos, w + to_write, memory_order_release);
-	atomic_fetch_add_explicit(&ring->frames_written, (uint64_t)to_write, memory_order_relaxed);
-	return to_write;
-}
-
-uint32_t garnet_audio_rt_ring_read(struct garnet_audio_rt_ring *ring, float *out_interleaved_pcm,
-                                   uint32_t frame_count) {
-	if (ring == NULL || ring->samples == NULL || out_interleaved_pcm == NULL || frame_count == 0u) {
-		return 0u;
-	}
-
-	const uint32_t ch = ring->channels;
-	const uint32_t w = atomic_load_explicit(&ring->write_pos, memory_order_acquire);
-	const uint32_t r = atomic_load_explicit(&ring->read_pos, memory_order_relaxed);
-	const uint32_t avail = (uint32_t)(w - r);
-	const uint32_t to_read = (frame_count < avail) ? frame_count : avail;
-
-	if (to_read > 0u) {
-		const uint32_t idx = r & ring->frame_mask;
-		const uint32_t first = ring->capacity_frames - idx;
-		const uint32_t chunk1 = (to_read < first) ? to_read : first;
-		const uint32_t chunk2 = to_read - chunk1;
-
-		memcpy(out_interleaved_pcm, ring->samples + (size_t)idx * ch,
-		       (size_t)chunk1 * ch * sizeof(float));
-		if (chunk2 > 0u) {
-			memcpy(out_interleaved_pcm + (size_t)chunk1 * ch, ring->samples,
-			       (size_t)chunk2 * ch * sizeof(float));
-		}
-
-		atomic_store_explicit(&ring->read_pos, r + to_read, memory_order_release);
-		atomic_fetch_add_explicit(&ring->frames_read, (uint64_t)to_read, memory_order_relaxed);
-	}
-
-	if (to_read < frame_count) {
-		const uint32_t missing = frame_count - to_read;
-		memset(out_interleaved_pcm + (size_t)to_read * ch, 0,
-		       (size_t)missing * ch * sizeof(float));
-		atomic_fetch_add_explicit(&ring->underruns, (uint64_t)missing, memory_order_relaxed);
-	}
-
-	return to_read;
 }

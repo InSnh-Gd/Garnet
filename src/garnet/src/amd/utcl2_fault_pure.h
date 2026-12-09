@@ -42,6 +42,8 @@ constexpr uint32_t kFaultStatusLoUceBit        = 1u << 31; // LO32[31]    = UCE
 
 constexpr uint32_t kMaxVmids           = 16u;
 constexpr uint32_t kKernelVmid         = 0u;
+constexpr uint32_t kFirstMesVmid       = 1u;
+constexpr uint32_t kLastMesVmid        = 7u;
 constexpr uint32_t kWsVmid             = 8u;
 constexpr uint32_t kFirstUserVmid      = 8u;
 constexpr uint32_t kFirstPooledUserVmid = 9u;
@@ -73,6 +75,10 @@ constexpr bool is_utcl2_fault_client(uint32_t clientId) {
            clientId == kIhClientGfx ||
            clientId == kIhClientVmc ||
            clientId == kIhClientVmc1;
+}
+
+constexpr bool is_mes_vmid(uint32_t vmid) {
+    return vmid >= kFirstMesVmid && vmid <= kLastMesVmid;
 }
 
 constexpr bool is_user_vmid(uint32_t vmid) {
@@ -178,6 +184,7 @@ enum class FaultAction : uint32_t {
     QuarantineAndResetGfx = 2u,
     QuarantineAndResetKcq = 3u,
     EscalateFullHang      = 4u,
+    IsolateMesUmq         = 5u,
 };
 
 enum class EscalationReason : uint32_t {
@@ -193,6 +200,7 @@ enum class EscalationReason : uint32_t {
 struct FaultContext {
     bool     ownerFound          { false };
     bool     ownerIsWs           { false };
+    bool     mesUmqOwnerFound    { false };
     bool     alreadyQuarantined  { false };
     bool     gfxRingStalled      { false };
     bool     kcqRingStalled      { false };
@@ -210,11 +218,12 @@ struct FaultDecision {
     bool             clearVmFaultRegs   { false };
 };
 
-// Decide single-VMID quarantine vs targeted ring reset vs fail-closed full hang.
-// VMID 0 (kernel), FED/UCE hardware errors, MES-reserved VMIDs 1..7, and
+// Decide single-VMID quarantine vs targeted ring reset vs MES UMQ isolation vs fail-closed hang.
+// VMID 0 (kernel), FED/UCE hardware errors, unowned MES VMIDs 1..7, and
 // WindowServer (VMID 8) always fail closed to full recovery so WindowServer is
-// never parked in an un-reclaimable state. Pooled client VMIDs 9..15 quarantine
-// only the offending VMID, leaving remaining VMIDs and WindowServer undisturbed.
+// never parked in an un-reclaimable state. Owned non-WS MES UMQ faults on
+// VMIDs 1..7 isolate and asynchronously remove only that session's UMQ queues.
+// Pooled client VMIDs 9..15 quarantine only the offending VMID.
 constexpr FaultDecision decide_fault_action(const Utcl2FaultPacket &pkt,
                                             const FaultContext &ctx) {
     FaultDecision d {};
@@ -235,6 +244,18 @@ constexpr FaultDecision decide_fault_action(const Utcl2FaultPacket &pkt,
     }
 
     if (!is_user_vmid(pkt.vmid)) {
+        if (is_mes_vmid(pkt.vmid) && ctx.mesUmqOwnerFound && !ctx.ownerIsWs) {
+            if (ctx.alreadyQuarantined) {
+                d.action = FaultAction::Ignore;
+                d.clearVmFaultRegs = true;
+                return d;
+            }
+            d.action = FaultAction::IsolateMesUmq;
+            d.parkVmidRoot = false;
+            d.markSessionFaulted = true;
+            d.clearVmFaultRegs = true;
+            return d;
+        }
         d.action = FaultAction::EscalateFullHang;
         d.escalationReason = EscalationReason::ReservedMesVmid;
         d.clearVmFaultRegs = true;

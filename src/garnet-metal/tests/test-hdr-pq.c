@@ -115,13 +115,114 @@ static void test_primaries_matrices(void) {
     uint32_t p3r = garnet_hdr_encode_argb2101010_pixel(1.0f, 0.0f, 0.0f, GARNET_CS_EXT_LINEAR_DISPLAY_P3, 203.0f);
     CHECK("Display P3 red negative BT.2020 B clamps to 0", (p3r & 0x3FFu) == 0u && ((p3r >> 20) & 0x3FFu) > 500u);
 
-    // Non-linear or unknown colorspace fails closed.
+    // Extended sRGB and SDR Rec.709/sRGB share Rec.709->BT.2020 primaries.
+    float me[3][4], md[3][4];
+    CHECK("ext sRGB and SDR return Rec.709->BT.2020 matrix",
+          garnet_hdr_primaries_matrix(GARNET_CS_EXT_SRGB, me) == 1 &&
+          garnet_hdr_primaries_matrix(GARNET_CS_SDR, md) == 1 &&
+          memcmp(me, ms, sizeof ms) == 0 && memcmp(md, ms, sizeof ms) == 0);
+
+    // Unknown or already-PQ colorspace fails closed.
     float bad[3][4];
-    CHECK("rejects unknown/SDR/PQ primaries matrix",
+    CHECK("rejects unknown/PQ primaries matrix",
           garnet_hdr_primaries_matrix(GARNET_CS_UNKNOWN, bad) == 0 &&
-          garnet_hdr_primaries_matrix(GARNET_CS_SDR, bad) == 0 &&
           garnet_hdr_primaries_matrix(GARNET_CS_ITUR_2100_PQ, bad) == 0 &&
           bad[0][0] == 0.0f && bad[1][1] == 0.0f && bad[2][2] == 0.0f);
+}
+
+static void test_srgb_eotf_oetf_and_sdr_goldens(void) {
+    // Extended sRGB EOTF goldens, odd symmetry, knee continuity, and NaN fail-closed.
+    CHECK("sRGB EOTF endpoints and knee",
+          garnet_srgb_eotf(0.0f) == 0.0f &&
+          garnet_srgb_eotf(1.0f) == 1.0f &&
+          garnet_srgb_eotf(-1.0f) == -1.0f &&
+          fabsf(garnet_srgb_eotf(0.04045f) - 0.0031308f) < 1e-6f &&
+          fabsf(garnet_srgb_eotf(0.5f) - 0.21404114f) < 1e-5f &&
+          fabsf(garnet_srgb_eotf(-0.5f) + 0.21404114f) < 1e-5f &&
+          garnet_srgb_eotf(2.0f) > 4.9f &&
+          garnet_srgb_eotf(NAN) == 0.0f);
+
+    // sRGB OETF goldens, clamping, and round-trip with EOTF.
+    CHECK("sRGB OETF endpoints and clamping",
+          garnet_srgb_oetf(0.0f) == 0.0f &&
+          garnet_srgb_oetf(-0.5f) == 0.0f &&
+          garnet_srgb_oetf(NAN) == 0.0f &&
+          garnet_srgb_oetf(1.0f) == 1.0f &&
+          garnet_srgb_oetf(2.5f) == 1.0f &&
+          garnet_srgb_oetf(INFINITY) == 1.0f &&
+          fabsf(garnet_srgb_oetf(0.21404114f) - 0.5f) < 1e-5f);
+
+    unsigned rt_ok = 1u;
+    for (unsigned i = 0u; i <= 255u; ++i) {
+        float x = (float)i / 255.0f;
+        float y = garnet_srgb_oetf(garnet_srgb_eotf(x));
+        if (fabsf(y - x) > 1e-5f) { rt_ok = 0u; break; }
+    }
+    CHECK("sRGB OETF(EOTF(x)) round-trip across [0, 1]", rt_ok == 1u);
+
+    // Extended sRGB and SDR Rec.709/sRGB -> BT.2020 ST.2084 PQ goldens.
+    const uint32_t srgb_white = garnet_hdr_encode_argb2101010_pixel(1.0f, 1.0f, 1.0f, GARNET_CS_EXT_SRGB, 203.0f);
+    const uint32_t sdr_white  = garnet_hdr_encode_argb2101010_pixel(1.0f, 1.0f, 1.0f, GARNET_CS_SDR, 203.0f);
+    CHECK("sRGB/SDR D65 white encodes to opaque 594/594/594",
+          srgb_white == sdr_white && (srgb_white >> 30) == 3u &&
+          ((srgb_white >> 20) & 0x3FFu) == 594u &&
+          ((srgb_white >> 10) & 0x3FFu) == 594u &&
+          (srgb_white & 0x3FFu) == 594u);
+
+    const uint32_t srgb_mid = garnet_hdr_encode_argb2101010_pixel(0.5f, 0.5f, 0.5f, GARNET_CS_EXT_SRGB, 203.0f);
+    const uint32_t lin_mid  = garnet_hdr_encode_argb2101010_pixel(0.5f, 0.5f, 0.5f, GARNET_CS_EXT_LINEAR_SRGB, 203.0f);
+    const uint32_t exp_mid  = garnet_pq_quant10(garnet_pq_encode_nits(0.21404114f * 203.0f));
+    CHECK("sRGB 0.5 applies EOTF (~43.45 nits) strictly darker than linear 0.5",
+          ((srgb_mid >> 20) & 0x3FFu) == exp_mid &&
+          ((srgb_mid >> 20) & 0x3FFu) < ((lin_mid >> 20) & 0x3FFu));
+
+    const uint32_t srgb_wide = garnet_hdr_encode_argb2101010_pixel(-0.2f, 1.1f, 0.0f, GARNET_CS_EXT_SRGB, 203.0f);
+    const uint32_t srgb_edr  = garnet_hdr_encode_argb2101010_pixel(2.0f, 2.0f, 2.0f, GARNET_CS_EXT_SRGB, 203.0f);
+    CHECK("extended sRGB preserves negative wide-gamut and >1.0 EDR headroom",
+          ((srgb_wide >> 20) & 0x3FFu) > 0u && ((srgb_wide >> 10) & 0x3FFu) > 594u &&
+          ((srgb_edr >> 20) & 0x3FFu) > 700u);
+
+    // l10r normalized decode + sRGB EOTF -> PQ path.
+    float lrgb[3];
+    garnet_hdr_decode_l10r((3u << 30) | (0u << 20) | (512u << 10) | 1023u, lrgb);
+    CHECK("l10r decode 0/512/1023",
+          lrgb[0] == 0.0f && fabsf(lrgb[1] - (512.0f / 1023.0f)) < 1e-6f && lrgb[2] == 1.0f);
+
+    // SDR 10-bit wide-color w30r and FP16 clamp+encode goldens (gamma and linear->sRGB OETF).
+    const uint32_t w30_blk = (3u << 30) | (384u << 20) | (384u << 10) | 384u;
+    const uint32_t w30_wht = (3u << 30) | (895u << 20) | (895u << 10) | 895u;
+    const uint32_t w30_ext = (0u << 30) | (0u << 20) | (640u << 10) | 1023u;
+    const uint32_t w30_lin = (3u << 30) | (493u << 20) | (493u << 10) | 493u; /* ~0.2133 linear */
+    CHECK("SDR w30r gamma black/white/clamp",
+          garnet_sdr_w30r_to_l10r_pixel(w30_blk, GARNET_CS_EXT_SRGB) == 0xC0000000u &&
+          garnet_sdr_w30r_to_l10r_pixel(w30_wht, GARNET_CS_SDR) == 0xFFFFFFFFu &&
+          garnet_sdr_w30r_to_l10r_pixel(w30_ext, GARNET_CS_UNKNOWN) == ((3u << 30) | (0u << 20) | (513u << 10) | 1023u));
+    const uint32_t w30_lin_out = garnet_sdr_w30r_to_l10r_pixel(w30_lin, GARNET_CS_EXT_LINEAR_SRGB);
+    const uint32_t w30_gam_out = garnet_sdr_w30r_to_l10r_pixel(w30_lin, GARNET_CS_EXT_SRGB);
+    CHECK("SDR w30r linear applies sRGB OETF",
+          ((w30_lin_out >> 20) & 0x3FFu) >= 508u && ((w30_lin_out >> 20) & 0x3FFu) <= 514u &&
+          ((w30_lin_out >> 20) & 0x3FFu) > ((w30_gam_out >> 20) & 0x3FFu));
+
+    const uint16_t h0 = garnet_hdr_f32_to_f16(0.0f);
+    const uint16_t h1 = garnet_hdr_f32_to_f16(1.0f);
+    const uint16_t h_half = garnet_hdr_f32_to_f16(0.5f);
+    const uint16_t h_neg = garnet_hdr_f32_to_f16(-0.5f);
+    const uint16_t h_hi = garnet_hdr_f32_to_f16(2.5f);
+    const uint16_t h_lin = garnet_hdr_f32_to_f16(0.21404114f);
+    CHECK("SDR FP16 gamma black/white/mid/clamp/NaN",
+          garnet_sdr_fp16_to_l10r_pixel(h0, h0, h0, GARNET_CS_EXT_SRGB) == 0xC0000000u &&
+          garnet_sdr_fp16_to_l10r_pixel(h1, h1, h1, GARNET_CS_SDR) == 0xFFFFFFFFu &&
+          garnet_sdr_fp16_to_l10r_pixel(h_neg, h_half, h_hi, GARNET_CS_UNKNOWN) == ((3u << 30) | (0u << 20) | (512u << 10) | 1023u) &&
+          garnet_sdr_fp16_to_l10r_pixel(0x7E00u, 0xFC00u, 0x7C00u, GARNET_CS_EXT_SRGB) == ((3u << 30) | (0u << 20) | (0u << 10) | 1023u));
+    const uint32_t fp_lin_out = garnet_sdr_fp16_to_l10r_pixel(h_lin, h_lin, h_lin, GARNET_CS_EXT_LINEAR_DISPLAY_P3);
+    const uint32_t fp_gam_out = garnet_sdr_fp16_to_l10r_pixel(h_lin, h_lin, h_lin, GARNET_CS_EXT_SRGB);
+    const uint32_t exp_fp_lin = garnet_pq_quant10(garnet_srgb_oetf(garnet_hdr_f16_to_f32(h_lin)));
+    CHECK("SDR FP16 linear applies sRGB OETF",
+          exp_fp_lin >= 511u && exp_fp_lin <= 512u &&
+          ((fp_lin_out >> 20) & 0x3FFu) == exp_fp_lin &&
+          ((fp_lin_out >> 10) & 0x3FFu) == exp_fp_lin &&
+          (fp_lin_out & 0x3FFu) == exp_fp_lin &&
+          ((fp_lin_out >> 20) & 0x3FFu) > ((fp_gam_out >> 20) & 0x3FFu));
 }
 
 static void test_w30r_and_f16(void) {
@@ -169,14 +270,15 @@ static void test_classify_truth_table(void) {
     };
     const garnet_colorspace_t css[] = {
         GARNET_CS_UNKNOWN, GARNET_CS_SDR, GARNET_CS_ITUR_2100_PQ,
-        GARNET_CS_EXT_LINEAR_SRGB, GARNET_CS_EXT_LINEAR_DISPLAY_P3, GARNET_CS_EXT_LINEAR_ITUR_2020
+        GARNET_CS_EXT_LINEAR_SRGB, GARNET_CS_EXT_LINEAR_DISPLAY_P3, GARNET_CS_EXT_LINEAR_ITUR_2020,
+        GARNET_CS_EXT_SRGB
     };
 
     unsigned mismatches = 0u, total = 0u;
     for (unsigned fi = 0; fi < 6u; fi++) {
         for (uint32_t hdr = 0u; hdr <= 1u; hdr++) {
             for (unsigned ci = 0; ci < 7u; ci++) {
-                for (unsigned si = 0; si < 6u; si++) {
+                for (unsigned si = 0; si < 7u; si++) {
                     uint32_t lf = fmts[fi], fc = fourccs[ci];
                     garnet_colorspace_t cs = css[si];
                     garnet_scan_action_t expect = GARNET_SCAN_REJECT;
@@ -185,34 +287,67 @@ static void test_classify_truth_table(void) {
                     } else if (lf == 10u) {
                         if (!hdr) {
                             if (fc == RDNA4S_FOURCC_L10R) expect = GARNET_SCAN_RAW_COPY;
+                            else if (fc == RDNA4S_FOURCC_BGRA) expect = GARNET_SCAN_BGRA_TO_L10R;
+                            else if (fc == RDNA4S_FOURCC_W30R) expect = GARNET_SCAN_COMPUTE_SDR_W30R;
+                            else if (fc == RDNA4S_FOURCC_RGHA) expect = GARNET_SCAN_COMPUTE_SDR_FP16;
                         } else {
-                            if (fc == RDNA4S_FOURCC_L10R && cs == GARNET_CS_ITUR_2100_PQ)
-                                expect = GARNET_SCAN_RAW_COPY;
-                            else if (fc == RDNA4S_FOURCC_RGHA && garnet_hdr_cs_is_ext_linear(cs))
-                                expect = GARNET_SCAN_COMPUTE_PQ_FP16;
-                            else if (fc == RDNA4S_FOURCC_W30R && garnet_hdr_cs_is_ext_linear(cs))
-                                expect = GARNET_SCAN_COMPUTE_PQ_W30R;
+                            if (fc == RDNA4S_FOURCC_L10R) {
+                                if (cs == GARNET_CS_ITUR_2100_PQ) expect = GARNET_SCAN_RAW_COPY;
+                                else if (garnet_hdr_cs_is_srgb_gamma(cs)) expect = GARNET_SCAN_COMPUTE_SRGB_PQ_L10R;
+                            } else if (fc == RDNA4S_FOURCC_RGHA) {
+                                if (garnet_hdr_cs_is_ext_linear(cs)) expect = GARNET_SCAN_COMPUTE_PQ_FP16;
+                                else if (garnet_hdr_cs_is_srgb_gamma(cs)) expect = GARNET_SCAN_COMPUTE_SRGB_PQ_FP16;
+                            } else if (fc == RDNA4S_FOURCC_W30R) {
+                                if (garnet_hdr_cs_is_ext_linear(cs)) expect = GARNET_SCAN_COMPUTE_PQ_W30R;
+                                else if (garnet_hdr_cs_is_srgb_gamma(cs)) expect = GARNET_SCAN_COMPUTE_SRGB_PQ_W30R;
+                            } else if (fc == RDNA4S_FOURCC_BGRA) {
+                                expect = GARNET_SCAN_BGRA_TO_L10R;
+                            }
                         }
                     }
                     garnet_scan_action_t got = garnet_scan_classify(lf, hdr, fc, cs);
                     if (got != expect) mismatches++;
+                    garnet_scan_action_t got0 = garnet_scan_classify_ex(lf, hdr, 0u, fc, cs);
+                    if (got0 != expect) mismatches++;
+                    garnet_scan_action_t expect1 =
+                        (expect == GARNET_SCAN_BGRA_TO_L10R) ? GARNET_SCAN_REJECT : expect;
+                    garnet_scan_action_t got1 = garnet_scan_classify_ex(lf, hdr, 1u, fc, cs);
+                    if (got1 != expect1) mismatches++;
+                    const int expect_native =
+                        (lf == 10u && !hdr &&
+                         ((expect == GARNET_SCAN_RAW_COPY && fc == RDNA4S_FOURCC_L10R) ||
+                          (expect == GARNET_SCAN_COMPUTE_SDR_W30R && fc == RDNA4S_FOURCC_W30R) ||
+                          (expect == GARNET_SCAN_COMPUTE_SDR_FP16 && fc == RDNA4S_FOURCC_RGHA))) ||
+                        (lf == 10u && hdr &&
+                         (((expect == GARNET_SCAN_RAW_COPY || expect == GARNET_SCAN_COMPUTE_SRGB_PQ_L10R) &&
+                           fc == RDNA4S_FOURCC_L10R) ||
+                          ((expect == GARNET_SCAN_COMPUTE_PQ_FP16 || expect == GARNET_SCAN_COMPUTE_SRGB_PQ_FP16) &&
+                           fc == RDNA4S_FOURCC_RGHA) ||
+                          ((expect == GARNET_SCAN_COMPUTE_PQ_W30R || expect == GARNET_SCAN_COMPUTE_SRGB_PQ_W30R) &&
+                           fc == RDNA4S_FOURCC_W30R)));
+                    if (garnet_scan_action_is_native_10bit(lf, hdr, got, fc) != (expect_native ? 1 : 0))
+                        mismatches++;
                     total++;
                 }
             }
         }
     }
-    CHECK("exhaustive 504-case classify truth table", total == 504u && mismatches == 0u);
+    CHECK("exhaustive 588-case classify, HDR/SDR wide-color, and native-10bit priority table",
+          total == 588u && mismatches == 0u);
 
-    // Colorspace name parser checks (fail-closed on non-linear extended sRGB, HLG, unknown, NULL).
+    // Colorspace name parser checks (accepts ExtendedSRGB; fails closed on HLG, unknown, NULL).
     CHECK("parse kCGColorSpace names",
           garnet_hdr_parse_colorspace_name("kCGColorSpaceITUR_2100_PQ") == GARNET_CS_ITUR_2100_PQ &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceITUR_2020_PQ") == GARNET_CS_ITUR_2100_PQ &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceExtendedLinearSRGB") == GARNET_CS_EXT_LINEAR_SRGB &&
+          garnet_hdr_parse_colorspace_name("kCGColorSpaceLinearSRGB") == GARNET_CS_EXT_LINEAR_SRGB &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceExtendedLinearDisplayP3") == GARNET_CS_EXT_LINEAR_DISPLAY_P3 &&
+          garnet_hdr_parse_colorspace_name("kCGColorSpaceLinearDisplayP3") == GARNET_CS_EXT_LINEAR_DISPLAY_P3 &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceExtendedLinearITUR_2020") == GARNET_CS_EXT_LINEAR_ITUR_2020 &&
+          garnet_hdr_parse_colorspace_name("kCGColorSpaceLinearITUR_2020") == GARNET_CS_EXT_LINEAR_ITUR_2020 &&
+          garnet_hdr_parse_colorspace_name("kCGColorSpaceExtendedSRGB") == GARNET_CS_EXT_SRGB &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceSRGB") == GARNET_CS_SDR &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceDisplayP3") == GARNET_CS_SDR &&
-          garnet_hdr_parse_colorspace_name("kCGColorSpaceExtendedSRGB") == GARNET_CS_UNKNOWN &&
           garnet_hdr_parse_colorspace_name("kCGColorSpaceITUR_2100_HLG") == GARNET_CS_UNKNOWN &&
           garnet_hdr_parse_colorspace_name(NULL) == GARNET_CS_UNKNOWN &&
           garnet_hdr_parse_colorspace_name("") == GARNET_CS_UNKNOWN);
@@ -241,6 +376,13 @@ static void test_geom_and_push_constants(void) {
               garnet_hdr_src_geom_ok(GARNET_SCAN_COMPUTE_PQ_FP16, w, h, w * 8u + 2u, (uint64_t)(w * 8u + 2u) * h, w, h, dp) == 0);
         CHECK("geom w30r passes",
               garnet_hdr_src_geom_ok(GARNET_SCAN_COMPUTE_PQ_W30R, w, h, w * 4u, (uint64_t)w * 4u * h, w, h, dp) == 1);
+        CHECK("geom bgra-to-l10r passes with exact or padded 4B pitch",
+              garnet_hdr_src_geom_ok(GARNET_SCAN_BGRA_TO_L10R, w, h, dp, (uint64_t)dp * h, w, h, dp) == 1 &&
+              garnet_hdr_src_geom_ok(GARNET_SCAN_BGRA_TO_L10R, w, h, w * 4u + 64u,
+                                     (uint64_t)(w * 4u + 64u) * h, w, h, dp) == 1 &&
+              garnet_hdr_src_geom_ok(GARNET_SCAN_BGRA_TO_L10R, w, h, dp, (uint64_t)dp * h - 1u, w, h, dp) == 0 &&
+              garnet_hdr_src_geom_ok(GARNET_SCAN_BGRA_TO_L10R, w, h, w * 4u + 2u,
+                                     (uint64_t)(w * 4u + 2u) * h, w, h, dp) == 0);
 
         garnet_hdr_pq_pc_t pc;
         CHECK("fill_pc fp16 valid",
@@ -249,15 +391,55 @@ static void test_geom_and_push_constants(void) {
               pc.width == w && pc.height == h && pc.srcPitchBytes == fp16_bpr &&
               pc.dstPitchBytes == dp && pc.mode == GARNET_HDR_PQ_MODE_FP16 &&
               pc.refWhiteNits == 203.0f && pc.srcOffsetBytes == 4096u && pc.reserved == 0u);
+        CHECK("fill_pc bgra-to-l10r accepts GARNET_CS_UNKNOWN with mode 2",
+              garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_BGRA_TO_L10R, GARNET_CS_UNKNOWN,
+                                    w, h, dp, dp, 0u, 0.0f) == 1 &&
+              pc.width == w && pc.height == h && pc.srcPitchBytes == dp &&
+              pc.dstPitchBytes == dp && pc.mode == GARNET_HDR_PQ_MODE_BGRA8_TO_L10R &&
+              pc.srcOffsetBytes == 0u && pc.reserved == 0u);
+        CHECK("fill_pc sRGB-EOTF PQ modes 3/4/5",
+              garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_COMPUTE_SRGB_PQ_FP16, GARNET_CS_EXT_SRGB,
+                                    w, h, fp16_bpr, dp, 0u, 203.0f) == 1 &&
+              pc.mode == GARNET_HDR_PQ_MODE_SRGB_PQ_FP16 && pc.refWhiteNits == 203.0f &&
+              garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_COMPUTE_SRGB_PQ_W30R, GARNET_CS_SDR,
+                                    w, h, dp, dp, 0u, 203.0f) == 1 &&
+              pc.mode == GARNET_HDR_PQ_MODE_SRGB_PQ_W30R &&
+              garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_COMPUTE_SRGB_PQ_L10R, GARNET_CS_SDR,
+                                    w, h, dp, dp, 0u, 203.0f) == 1 &&
+              pc.mode == GARNET_HDR_PQ_MODE_SRGB_PQ_L10R);
+        CHECK("fill_pc SDR10 wide-color modes 6/7/8/9",
+              garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_COMPUTE_SDR_FP16, GARNET_CS_EXT_SRGB,
+                                    w, h, fp16_bpr, dp, 0u, 0.0f) == 1 &&
+              pc.mode == GARNET_HDR_PQ_MODE_SDR_FP16 &&
+              garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_COMPUTE_SDR_W30R, GARNET_CS_SDR,
+                                    w, h, dp, dp, 0u, 0.0f) == 1 &&
+              pc.mode == GARNET_HDR_PQ_MODE_SDR_W30R &&
+              garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_COMPUTE_SDR_FP16, GARNET_CS_EXT_LINEAR_SRGB,
+                                    w, h, fp16_bpr, dp, 0u, 0.0f) == 1 &&
+              pc.mode == GARNET_HDR_PQ_MODE_SDR_LIN_FP16 &&
+              garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_COMPUTE_SDR_W30R, GARNET_CS_EXT_LINEAR_DISPLAY_P3,
+                                    w, h, dp, dp, 0u, 0.0f) == 1 &&
+              pc.mode == GARNET_HDR_PQ_MODE_SDR_LIN_W30R);
+        CHECK("geom checks new 8-Bpp and 4-Bpp actions",
+              garnet_hdr_src_geom_ok(GARNET_SCAN_COMPUTE_SRGB_PQ_FP16, w, h, fp16_bpr, (uint64_t)fp16_bpr * h, w, h, dp) == 1 &&
+              garnet_hdr_src_geom_ok(GARNET_SCAN_COMPUTE_SDR_FP16, w, h, w * 4u, (uint64_t)w * 4u * h, w, h, dp) == 0 &&
+              garnet_hdr_src_geom_ok(GARNET_SCAN_COMPUTE_SDR_W30R, w, h, w * 4u, (uint64_t)w * 4u * h, w, h, dp) == 1 &&
+              garnet_hdr_src_geom_ok(GARNET_SCAN_COMPUTE_SRGB_PQ_L10R, w, h, dp, (uint64_t)dp * h, w, h, dp) == 1);
     }
 
     garnet_hdr_pq_pc_t bad;
     CHECK("fill_pc rejects raw-copy / bad cs / bad align / narrow pitch",
           garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_RAW_COPY, GARNET_CS_EXT_LINEAR_SRGB, 64u, 64u, 512u, 256u, 0u, 203.0f) == 0 &&
           garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_PQ_FP16, GARNET_CS_ITUR_2100_PQ, 64u, 64u, 512u, 256u, 0u, 203.0f) == 0 &&
+          garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_PQ_FP16, GARNET_CS_EXT_SRGB, 64u, 64u, 512u, 256u, 0u, 203.0f) == 0 &&
+          garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_SRGB_PQ_FP16, GARNET_CS_EXT_LINEAR_SRGB, 64u, 64u, 512u, 256u, 0u, 203.0f) == 0 &&
+          garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_SRGB_PQ_L10R, GARNET_CS_UNKNOWN, 64u, 64u, 256u, 256u, 0u, 203.0f) == 0 &&
           garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_PQ_FP16, GARNET_CS_EXT_LINEAR_SRGB, 64u, 64u, 256u, 256u, 0u, 203.0f) == 0 &&
+          garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_SDR_FP16, GARNET_CS_EXT_SRGB, 64u, 64u, 256u, 256u, 0u, 0.0f) == 0 &&
           garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_PQ_W30R, GARNET_CS_EXT_LINEAR_SRGB, 64u, 64u, 256u, 256u, 2u, 203.0f) == 0 &&
-          garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_PQ_W30R, GARNET_CS_EXT_LINEAR_SRGB, 0u, 64u, 256u, 256u, 0u, 203.0f) == 0);
+          garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_COMPUTE_PQ_W30R, GARNET_CS_EXT_LINEAR_SRGB, 0u, 64u, 256u, 256u, 0u, 203.0f) == 0 &&
+          garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_BGRA_TO_L10R, GARNET_CS_UNKNOWN, 64u, 64u, 252u, 256u, 0u, 0.0f) == 0 &&
+          garnet_hdr_pq_fill_pc(&bad, GARNET_SCAN_BGRA_TO_L10R, GARNET_CS_UNKNOWN, 64u, 64u, 256u, 256u, 2u, 0.0f) == 0);
 
     uint32_t gx = 0u, gy = 0u;
     garnet_hdr_pq_dispatch_groups(1u, 9u, &gx, &gy);
@@ -266,6 +448,43 @@ static void test_geom_and_push_constants(void) {
     CHECK("dispatch groups 3840x2160 -> 480x270", gx == 480u && gy == 270u);
     garnet_hdr_pq_dispatch_groups(0u, 0u, &gx, &gy);
     CHECK("dispatch groups 0x0 -> 0x0", gx == 0u && gy == 0u);
+}
+
+static void test_bgra8_to_l10r_goldens(void) {
+    CHECK("bgra-to-l10r action metadata",
+          garnet_scan_action_uses_compute(GARNET_SCAN_BGRA_TO_L10R) == 1 &&
+          !strcmp(garnet_hdr_action_name(GARNET_SCAN_BGRA_TO_L10R), "bgra-to-l10r"));
+    CHECK("bgra-to-l10r opaque black -> 0xC0000000",
+          garnet_bgra8_to_l10r_pixel(0xFF000000u) == 0xC0000000u);
+    CHECK("bgra-to-l10r opaque white -> 0xFFFFFFFF",
+          garnet_bgra8_to_l10r_pixel(0xFFFFFFFFu) == 0xFFFFFFFFu);
+    CHECK("bgra-to-l10r transparent black -> 0x00000000",
+          garnet_bgra8_to_l10r_pixel(0x00000000u) == 0x00000000u);
+    CHECK("bgra-to-l10r primary R/G/B exact",
+          garnet_bgra8_to_l10r_pixel(0xFFFF0000u) == 0xFFF00000u &&
+          garnet_bgra8_to_l10r_pixel(0xFF00FF00u) == 0xC00FFC00u &&
+          garnet_bgra8_to_l10r_pixel(0xFF0000FFu) == 0xC00003FFu);
+    CHECK("bgra-to-l10r 2-bit alpha extraction",
+          (garnet_bgra8_to_l10r_pixel(0x3F000000u) >> 30) == 0u &&
+          (garnet_bgra8_to_l10r_pixel(0x40000000u) >> 30) == 1u &&
+          (garnet_bgra8_to_l10r_pixel(0x80000000u) >> 30) == 2u &&
+          (garnet_bgra8_to_l10r_pixel(0xC0000000u) >> 30) == 3u);
+
+    unsigned all_ok = 1u;
+    uint32_t prev = 0u;
+    for (uint32_t c8 = 0u; c8 < 256u; ++c8) {
+        uint32_t expect10 = (c8 << 2u) | (c8 >> 6u);
+        uint32_t px = garnet_bgra8_to_l10r_pixel(0xFF000000u | (c8 << 16u) | (c8 << 8u) | c8);
+        uint32_t r10 = (px >> 20u) & 0x3FFu;
+        uint32_t g10 = (px >> 10u) & 0x3FFu;
+        uint32_t b10 =  px         & 0x3FFu;
+        if ((px >> 30u) != 3u || r10 != expect10 || g10 != expect10 || b10 != expect10 || r10 < prev) {
+            all_ok = 0u;
+            break;
+        }
+        prev = r10;
+    }
+    CHECK("bgra-to-l10r 256-level bit expansion exact & monotonic", all_ok == 1u);
 }
 
 static void test_embedded_spv_sanity(void) {
@@ -277,9 +496,10 @@ static void test_embedded_spv_sanity(void) {
           garnet_hdr_pq_comp_spv[1] >= 0x00010000u && garnet_hdr_pq_comp_spv[1] <= 0x00010600u &&
           garnet_hdr_pq_comp_spv[3] > 0u && garnet_hdr_pq_comp_spv[4] == 0u);
 
-    // Walk every SPIR-V instruction verifying stream integrity, GLCompute entry point, and 8x8x1 LocalSize.
+    // Walk every SPIR-V instruction verifying stream integrity, GLCompute entry point,
+    // 8x8x1 LocalSize, and absence of NonWritable/NonReadable aliasing decorations for in-place src==dst.
     size_t i = 5u;
-    int saw_entry_glcompute = 0, saw_local_8x8x1 = 0, stream_ok = 1;
+    int saw_entry_glcompute = 0, saw_local_8x8x1 = 0, saw_alias_qual = 0, stream_ok = 1;
     while (i < nwords) {
         uint32_t insn = garnet_hdr_pq_comp_spv[i];
         uint32_t wc = insn >> 16;
@@ -290,19 +510,385 @@ static void test_embedded_spv_sanity(void) {
         if (op == 16u /* OpExecutionMode */ && wc == 6u && garnet_hdr_pq_comp_spv[i + 2u] == 17u /* LocalSize */ &&
             garnet_hdr_pq_comp_spv[i + 3u] == 8u && garnet_hdr_pq_comp_spv[i + 4u] == 8u && garnet_hdr_pq_comp_spv[i + 5u] == 1u)
             saw_local_8x8x1 = 1;
+        if ((op == 71u /* OpDecorate */ && wc >= 3u &&
+             (garnet_hdr_pq_comp_spv[i + 2u] == 24u /* NonWritable */ ||
+              garnet_hdr_pq_comp_spv[i + 2u] == 25u /* NonReadable */)) ||
+            (op == 72u /* OpMemberDecorate */ && wc >= 4u &&
+             (garnet_hdr_pq_comp_spv[i + 3u] == 24u /* NonWritable */ ||
+              garnet_hdr_pq_comp_spv[i + 3u] == 25u /* NonReadable */)))
+            saw_alias_qual = 1;
         i += wc;
     }
     CHECK("spv instruction stream intact", stream_ok == 1 && i == nwords);
     CHECK("spv declares GLCompute entry and LocalSize 8x8x1", saw_entry_glcompute == 1 && saw_local_8x8x1 == 1);
+    CHECK("spv drops NonWritable/NonReadable for in-place src==dst", saw_alias_qual == 0);
+
+    // Also validate single-pass sampled-image Compute-PQ SPIR-V module.
+    const size_t img_bytes = sizeof garnet_hdr_pq_img_comp_spv;
+    const size_t img_words = img_bytes / sizeof(uint32_t);
+    CHECK("img spv 4-byte aligned and non-trivial", (img_bytes & 3u) == 0u && img_words >= 20u);
+    CHECK("img spv header magic/version/bound/schema",
+          garnet_hdr_pq_img_comp_spv[0] == 0x07230203u &&
+          garnet_hdr_pq_img_comp_spv[1] >= 0x00010000u && garnet_hdr_pq_img_comp_spv[1] <= 0x00010600u &&
+          garnet_hdr_pq_img_comp_spv[3] > 0u && garnet_hdr_pq_img_comp_spv[4] == 0u);
+    size_t j = 5u;
+    int img_glcompute = 0, img_local_8x8x1 = 0, img_sampled_2d = 0, img_stream_ok = 1;
+    while (j < img_words) {
+        uint32_t insn = garnet_hdr_pq_img_comp_spv[j];
+        uint32_t wc = insn >> 16;
+        uint32_t op = insn & 0xFFFFu;
+        if (wc == 0u || j + wc > img_words) { img_stream_ok = 0; break; }
+        if (op == 15u && wc >= 4u && garnet_hdr_pq_img_comp_spv[j + 1u] == 5u) img_glcompute = 1;
+        if (op == 16u && wc == 6u && garnet_hdr_pq_img_comp_spv[j + 2u] == 17u &&
+            garnet_hdr_pq_img_comp_spv[j + 3u] == 8u && garnet_hdr_pq_img_comp_spv[j + 4u] == 8u &&
+            garnet_hdr_pq_img_comp_spv[j + 5u] == 1u)
+            img_local_8x8x1 = 1;
+        // OpTypeImage (op=25): Dim=1 (2D) at word 3, Sampled=1 at word 7.
+        if (op == 25u && wc >= 9u &&
+            garnet_hdr_pq_img_comp_spv[j + 3u] == 1u &&
+            garnet_hdr_pq_img_comp_spv[j + 7u] == 1u)
+            img_sampled_2d = 1;
+        j += wc;
+    }
+    CHECK("img spv instruction stream intact", img_stream_ok == 1 && j == img_words);
+    CHECK("img spv declares GLCompute 8x8x1 and sampled 2D image",
+          img_glcompute == 1 && img_local_8x8x1 == 1 && img_sampled_2d == 1);
+}
+
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24u);
+    p[1] = (uint8_t)(v >> 16u);
+    p[2] = (uint8_t)(v >> 8u);
+    p[3] = (uint8_t)v;
+}
+
+static size_t build_icc_with_cicp(uint8_t *buf, size_t cap,
+                                  uint32_t leading_dummy_tags,
+                                  int include_cicp,
+                                  uint8_t primaries, uint8_t transfer,
+                                  uint8_t matrix, uint8_t full_range) {
+    const uint32_t ntags = leading_dummy_tags + (include_cicp ? 1u : 0u);
+    const uint32_t table_end = 132u + ntags * 12u;
+    const uint32_t dummy_off = table_end;
+    const uint32_t cicp_off = dummy_off + leading_dummy_tags * 16u;
+    const uint32_t total = cicp_off + (include_cicp ? 12u : 0u);
+    if (total > cap) return 0u;
+    memset(buf, 0, total);
+    put_be32(buf + 0u, total);
+    put_be32(buf + 36u, 0x61637370u /* 'acsp' */);
+    put_be32(buf + 128u, ntags);
+    for (uint32_t i = 0u; i < leading_dummy_tags; ++i) {
+        uint8_t *ent = buf + 132u + i * 12u;
+        put_be32(ent + 0u, 0x64657363u + i);
+        put_be32(ent + 4u, dummy_off + i * 16u);
+        put_be32(ent + 8u, 16u);
+    }
+    if (include_cicp) {
+        uint8_t *ent = buf + 132u + leading_dummy_tags * 12u;
+        put_be32(ent + 0u, 0x63696370u /* 'cicp' */);
+        put_be32(ent + 4u, cicp_off);
+        put_be32(ent + 8u, 12u);
+        uint8_t *tag = buf + cicp_off;
+        put_be32(tag + 0u, 0x63696370u /* 'cicp' */);
+        put_be32(tag + 4u, 0u);
+        tag[8] = primaries;
+        tag[9] = transfer;
+        tag[10] = matrix;
+        tag[11] = full_range;
+    }
+    return total;
+}
+
+static void test_icc_cicp_parser(void) {
+    uint8_t buf[1024];
+    size_t n = 0u;
+
+    /* Valid HDR10 PQ, extended-linear sRGB/P3/BT.2020, and SDR profiles. */
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 1u);
+    CHECK("icc cicp BT.2100 PQ", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_ITUR_2100_PQ);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 2u, 1, 1u, 8u, 0u, 1u);
+    CHECK("icc cicp ExtLinear sRGB (non-first tag)",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_EXT_LINEAR_SRGB);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 3u, 1, 12u, 8u, 0u, 1u);
+    CHECK("icc cicp ExtLinear Display P3",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_EXT_LINEAR_DISPLAY_P3);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 1u, 1, 9u, 8u, 0u, 1u);
+    CHECK("icc cicp ExtLinear BT.2020",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_EXT_LINEAR_ITUR_2020);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 1u, 13u, 0u, 1u);
+    CHECK("icc cicp SDR sRGB", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_SDR);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 12u, 13u, 0u, 1u);
+    CHECK("icc cicp SDR Display P3", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_SDR);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 1u, 0u, 1u);
+    CHECK("icc cicp SDR BT.2020/709", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_SDR);
+
+    /* Fail-closed on HLG (transfer=18), non-linear/unknown transfers, wrong primaries, non-RGB, narrow range. */
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 18u, 0u, 1u);
+    CHECK("icc cicp HLG fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 1u, 16u, 0u, 1u);
+    CHECK("icc cicp PQ with sRGB primaries fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 4u, 0u, 1u);
+    CHECK("icc cicp gamma-ext/unknown transfer fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 2u, 8u, 0u, 1u);
+    CHECK("icc cicp unspecified primaries fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 9u, 1u);
+    CHECK("icc cicp non-RGB matrix fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 0u);
+    CHECK("icc cicp narrow range fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+
+    /* EDID ICC v2.1.0 RGB display profile (13 tags, no 'cicp') maps to Rec.709/sRGB and
+     * is accepted in HDR10 via the sRGB EOTF -> PQ path instead of rejecting as UNKNOWN. */
+    n = build_icc_with_cicp(buf, sizeof buf, 13u, 0, 0u, 0u, 0u, 0u);
+    put_be32(buf + 8u,  0x02100000u); /* ICC v2.1.0 */
+    put_be32(buf + 12u, 0x6D6E7472u); /* 'mntr' */
+    put_be32(buf + 16u, 0x52474220u); /* 'RGB ' */
+    const garnet_colorspace_t edid_cs = garnet_hdr_parse_icc_profile(buf, n);
+    CHECK("icc v2.1.0 RGB without cicp maps to Rec.709/sRGB and routes HDR10 via sRGB EOTF->PQ",
+          edid_cs == GARNET_CS_SDR &&
+          garnet_scan_classify(10u, 1u, RDNA4S_FOURCC_RGHA, edid_cs) == GARNET_SCAN_COMPUTE_SRGB_PQ_FP16 &&
+          garnet_scan_classify(10u, 1u, RDNA4S_FOURCC_W30R, edid_cs) == GARNET_SCAN_COMPUTE_SRGB_PQ_W30R &&
+          garnet_scan_classify(10u, 1u, RDNA4S_FOURCC_L10R, edid_cs) == GARNET_SCAN_COMPUTE_SRGB_PQ_L10R);
+
+    /* Non-RGB ICC v2 ('CMYK'), ICC v4 without 'cicp', zeroed header, and corrupt tag table fail closed. */
+    put_be32(buf + 16u, 0x434D594Bu); /* 'CMYK' */
+    CHECK("icc v2 CMYK without cicp fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    put_be32(buf + 16u, 0x52474220u);
+    put_be32(buf + 8u,  0x04400000u); /* ICC v4.4 without cicp */
+    CHECK("icc v4 without cicp fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    put_be32(buf + 8u,  0x02100000u);
+    put_be32(buf + 136u, 0xFFFFFFF0u); /* corrupt tag offset */
+    CHECK("icc v2 without cicp and corrupt tag offset fails closed",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    n = build_icc_with_cicp(buf, sizeof buf, 13u, 0, 0u, 0u, 0u, 0u);
+    CHECK("icc zeroed version/cs without cicp fails closed",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+
+    /* Truncated / corrupt / overflow header & tag bounds all fail closed cleanly. */
+    CHECK("icc NULL / short fails closed",
+          garnet_hdr_parse_icc_profile(NULL, 0u) == GARNET_CS_UNKNOWN &&
+          garnet_hdr_parse_icc_profile(buf, 131u) == GARNET_CS_UNKNOWN);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 1u);
+    CHECK("icc truncated buffer (len < prof_size) fails closed",
+          garnet_hdr_parse_icc_profile(buf, n - 1u) == GARNET_CS_UNKNOWN);
+
+    buf[36] = 'X'; /* corrupt 'acsp' magic */
+    CHECK("icc corrupt acsp magic fails closed",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 1u);
+    put_be32(buf + 128u, 2000u); /* excessive tag count */
+    CHECK("icc excessive tag count fails closed",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 1u);
+    put_be32(buf + 136u, 0xFFFFFFF0u); /* overflowing tag offset */
+    CHECK("icc overflowing cicp offset fails closed",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 1u);
+    put_be32(buf + 140u, 11u); /* cicp size < 12 */
+    CHECK("icc short cicp tag fails closed",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+
+    n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 1u);
+    put_be32(buf + 148u, 1u); /* non-zero reserved field */
+    CHECK("icc non-zero cicp reserved fails closed",
+          garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+}
+
+static void test_scanout_health_state_machine(void) {
+    garnet_scan_health_t h;
+    garnet_scan_health_reset(&h);
+    const uint64_t t0 = UINT64_C(1000000000);
+
+    CHECK("RDNA4N_SCANQ_DUAL_SAME_GEOM and DUAL_ACTIVE match bits 9 and 10",
+          RDNA4N_SCANQ_DUAL_SAME_GEOM == (1u << 9) &&
+          RDNA4N_SCANQ_DUAL_ACTIVE == (1u << 10));
+    CHECK("fresh health allows acquire and disallows keepalive before first present",
+          garnet_scan_health_can_acquire(&h, t0) == 1 &&
+          garnet_scan_health_allow_keepalive(&h) == 0);
+
+    /* Acquire -> keepalive stays off until a frame actually presents cleanly. */
+    garnet_scan_health_on_acquire(&h);
+    CHECK("post-acquire before present_ok keeps keepalive off",
+          garnet_scan_health_allow_keepalive(&h) == 0 && h.consec_rejects == 0u);
+
+    /* First valid present enables keepalive during legitimate static desktop idle. */
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("static desktop idle after present_ok enables keepalive",
+          garnet_scan_health_allow_keepalive(&h) == 1 && h.consec_rejects == 0u && h.last_present_ok == 1u);
+
+    /* Single reject stops keepalive immediately; subsequent good present resets counter & re-enables keepalive. */
+    CHECK("reject #1 stops keepalive without releasing yet",
+          garnet_scan_health_note_reject(&h) == 0 &&
+          h.consec_rejects == 1u &&
+          garnet_scan_health_allow_keepalive(&h) == 0);
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("good present resets consec_rejects and re-enables keepalive",
+          h.consec_rejects == 0u && garnet_scan_health_allow_keepalive(&h) == 1);
+
+    /* 3 consecutive rejects trigger bounded release with 250 ms cooldown. */
+    CHECK("3 consecutive rejects hit release threshold",
+          garnet_scan_health_note_reject(&h) == 0 &&
+          garnet_scan_health_note_reject(&h) == 0 &&
+          garnet_scan_health_note_reject(&h) == 1 &&
+          h.consec_rejects == GARNET_SCAN_MAX_CONSEC_REJECTS &&
+          garnet_scan_health_allow_keepalive(&h) == 0);
+
+    garnet_scan_health_begin_release(&h);
+    CHECK("releasing blocks keepalive, re-acquire, and re-enables VS flush",
+          garnet_scan_health_allow_keepalive(&h) == 0 &&
+          garnet_scan_health_can_acquire(&h, t0) == 0 &&
+          garnet_scan_surface_needs_vs_flush(1, &h, GARNET_SCAN_RAW_COPY, 1) == 1);
+
+    garnet_scan_health_on_release(&h, t0, GARNET_SCAN_REACQUIRE_COOLDOWN_NS);
+    CHECK("250 ms cooldown enforced before re-acquire",
+          garnet_scan_health_can_acquire(&h, t0) == 0 &&
+          garnet_scan_health_can_acquire(&h, t0 + UINT64_C(249999999)) == 0 &&
+          garnet_scan_health_can_acquire(&h, t0 + GARNET_SCAN_REACQUIRE_COOLDOWN_NS) == 1);
+
+    /* Dual-display surface-aware VS flush & DUAL_SAME_GEOM decline. */
+    garnet_scan_health_on_acquire(&h);
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("surface-aware flush: Display 0 eligible skips flush, Display 1 & rejected always flush",
+          garnet_scan_surface_needs_vs_flush(1, &h, GARNET_SCAN_RAW_COPY, 1) == 0 &&
+          garnet_scan_surface_needs_vs_flush(1, &h, GARNET_SCAN_COMPUTE_SDR_W30R, 1) == 0 &&
+          garnet_scan_surface_needs_vs_flush(1, &h, GARNET_SCAN_RAW_COPY, 0) == 1 &&
+          garnet_scan_surface_needs_vs_flush(1, &h, GARNET_SCAN_REJECT, 1) == 1 &&
+          garnet_scan_surface_needs_vs_flush(0, &h, GARNET_SCAN_RAW_COPY, 1) == 1);
+
+    garnet_scan_health_note_dual_same_geom(&h, t0, GARNET_SCAN_REACQUIRE_COOLDOWN_NS);
+    CHECK("DUAL_SAME_GEOM disables keepalive, re-enables VS flush, and cools down re-probe",
+          h.dual_same_geom == 1u &&
+          garnet_scan_health_allow_keepalive(&h) == 0 &&
+          garnet_scan_surface_needs_vs_flush(1, &h, GARNET_SCAN_RAW_COPY, 1) == 1 &&
+          garnet_scan_health_can_acquire(&h, t0 + UINT64_C(100000000)) == 0 &&
+          garnet_scan_health_can_acquire(&h, t0 + GARNET_SCAN_REACQUIRE_COOLDOWN_NS) == 1);
+
+    /* 250 ms 'l10r' absence unlatch applies identically to SDR 10-bit and HDR10. */
+    CHECK("l10r 250 ms absence unlatch boundaries",
+          garnet_scan_should_unlatch_l10r(t0 + UINT64_C(249999999), t0, GARNET_SCAN_L10R_UNLATCH_NS) == 0 &&
+          garnet_scan_should_unlatch_l10r(t0 + GARNET_SCAN_L10R_UNLATCH_NS, t0, GARNET_SCAN_L10R_UNLATCH_NS) == 1 &&
+          garnet_scan_should_unlatch_l10r(t0 - 1ull, t0, GARNET_SCAN_L10R_UNLATCH_NS) == 0 &&
+          garnet_scan_should_unlatch_l10r(t0, 0ull, GARNET_SCAN_L10R_UNLATCH_NS) == 1);
+
+    /* Dual-display different-geometry isolation via RDNA4N_SCANQ_DUAL_ACTIVE:
+     * Display 1 surfaces never poison Display 0 consec_rejects or keepalive,
+     * while single-display or Display 0 same-geometry rejects still count. */
+    garnet_scan_health_reset(&h);
+    garnet_scan_health_on_acquire(&h);
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("single-display mismatch is not secondary",
+          garnet_scan_health_is_secondary_surface(&h, 2560u, 1440u, 3840u, 2160u) == 0);
+    garnet_scan_health_set_dual_active(&h, 1);
+    CHECK("dual_active classifies Display 1 geometry as secondary and Display 0 geometry as primary",
+          garnet_scan_health_is_secondary_surface(&h, 2560u, 1440u, 3840u, 2160u) == 1 &&
+          garnet_scan_health_is_secondary_surface(&h, 1920u, 1080u, 2560u, 1440u) == 1 &&
+          garnet_scan_health_is_secondary_surface(&h, 3840u, 2160u, 3840u, 2160u) == 0);
+    /* Repeated Display 1 frames leave Display 0 consec_rejects == 0 and keepalive active,
+     * while still requiring synchronous VS flush for Display 1. */
+    for (unsigned i = 0u; i < 6u; ++i) {
+        if (!garnet_scan_health_is_secondary_surface(&h, 2560u, 1440u, 3840u, 2160u)) {
+            (void)garnet_scan_health_note_in_cb_reject(&h, 500u + i);
+        }
+    }
+    CHECK("Display 1 activity preserves Display 0 keepalive and consec_rejects == 0 while flushing Display 1",
+          h.consec_rejects == 0u &&
+          garnet_scan_health_allow_keepalive(&h) == 1 &&
+          garnet_scan_surface_needs_vs_flush(1, &h, GARNET_SCAN_RAW_COPY, 0) == 1 &&
+          garnet_scan_surface_needs_vs_flush(1, &h, GARNET_SCAN_RAW_COPY, 1) == 0);
+    garnet_scan_health_on_release(&h, t0, GARNET_SCAN_REACQUIRE_COOLDOWN_NS);
+    garnet_scan_health_on_acquire(&h);
+    CHECK("dual_active topology flag survives release/acquire until updated from scanQuery",
+          h.dual_active == 1u);
+
+    /* record_in_cb -> try_present single-frame reject deduplication (sequential & pipelined). */
+    garnet_scan_health_reset(&h);
+    garnet_scan_health_on_acquire(&h);
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("sequential Frame 1 commit+retire counts once",
+          garnet_scan_health_note_in_cb_reject(&h, 101u) == 0 && h.consec_rejects == 1u &&
+          garnet_scan_health_note_try_present_reject(&h, 101u) == 0 && h.consec_rejects == 1u);
+    CHECK("sequential Frame 2 commit+retire counts once (does not release early)",
+          garnet_scan_health_note_in_cb_reject(&h, 102u) == 0 && h.consec_rejects == 2u &&
+          garnet_scan_health_note_try_present_reject(&h, 102u) == 0 && h.consec_rejects == 2u);
+    CHECK("sequential Frame 3 commit reaches exact threshold 3 and triggers release",
+          garnet_scan_health_note_in_cb_reject(&h, 103u) == 1 && h.consec_rejects == 3u);
+
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("on_present_ok clears consec_rejects and pending in_cb_reject_cnt",
+          h.consec_rejects == 0u && h.in_cb_reject_cnt == 0u);
+    CHECK("pipelined 2-CB swapchain (201, 202) retires do not double-count before Frame 3",
+          garnet_scan_health_note_in_cb_reject(&h, 201u) == 0 &&
+          garnet_scan_health_note_in_cb_reject(&h, 202u) == 0 &&
+          h.consec_rejects == 2u &&
+          garnet_scan_health_note_try_present_reject(&h, 201u) == 0 &&
+          garnet_scan_health_note_try_present_reject(&h, 202u) == 0 &&
+          h.consec_rejects == 2u &&
+          garnet_scan_health_note_in_cb_reject(&h, 203u) == 1 &&
+          h.consec_rejects == 3u);
+
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("direct try_present without record_in_cb counts 3 frames normally",
+          garnet_scan_health_note_try_present_reject(&h, 301u) == 0 && h.consec_rejects == 1u &&
+          garnet_scan_health_note_try_present_reject(&h, 302u) == 0 && h.consec_rejects == 2u &&
+          garnet_scan_health_note_try_present_reject(&h, 303u) == 1 && h.consec_rejects == 3u);
+
+    /* AFK Aerial / lockscreen unhealthy keepalive release: 1..2 rejects or post-acquire
+     * zero-present stall must release HUBP0 cleanly after 2 ticks (~2 s) instead of freezing
+     * for 5 s until the kernel kIdleNs watchdog forces permanent GM_SCANOUT_OFF. */
+    garnet_scan_health_reset(&h);
+    garnet_scan_health_on_acquire(&h);
+    CHECK("post-acquire with 0 presents releases cleanly on 2nd unhealthy keepalive tick",
+          garnet_scan_health_note_unhealthy_tick(&h) == 0 && h.unhealthy_ticks == 1u &&
+          garnet_scan_health_note_unhealthy_tick(&h) == 1 && h.unhealthy_ticks == 2u);
+    garnet_scan_health_on_release(&h, t0, GARNET_SCAN_REACQUIRE_COOLDOWN_NS);
+    CHECK("on_release clears unhealthy_ticks and stays recoverable after cooldown",
+          h.unhealthy_ticks == 0u &&
+          garnet_scan_health_can_acquire(&h, t0 + GARNET_SCAN_REACQUIRE_COOLDOWN_NS) == 1);
+
+    garnet_scan_health_on_acquire(&h);
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("healthy static idle never trips unhealthy keepalive tick",
+          garnet_scan_health_note_unhealthy_tick(&h) == 0 &&
+          garnet_scan_health_note_unhealthy_tick(&h) == 0 &&
+          h.unhealthy_ticks == 0u);
+    CHECK("single unresolved reject releases on 2nd tick, while recovery resets ticks",
+          garnet_scan_health_note_reject(&h) == 0 &&
+          garnet_scan_health_note_unhealthy_tick(&h) == 0 && h.unhealthy_ticks == 1u);
+    garnet_scan_health_on_present_ok(&h);
+    CHECK("good present clears unhealthy_ticks after transient reject",
+          h.unhealthy_ticks == 0u && garnet_scan_health_allow_keepalive(&h) == 1);
+    CHECK("2 rejects followed by idle releases cleanly on 2nd tick",
+          garnet_scan_health_note_reject(&h) == 0 &&
+          garnet_scan_health_note_reject(&h) == 0 &&
+          garnet_scan_health_note_unhealthy_tick(&h) == 0 &&
+          garnet_scan_health_note_unhealthy_tick(&h) == 1);
+
+    /* Live HUBP pixel format change while ACTIVE requires slot rebind, never in-place mutation. */
+    CHECK("live_fmt_needs_rebind enforces rebind only when ACTIVE and format changes",
+          garnet_scan_live_fmt_needs_rebind(1, RDNA4N_SCAN_FMT_ARGB2101010, RDNA4N_SCAN_FMT_ARGB8888) == 1 &&
+          garnet_scan_live_fmt_needs_rebind(1, RDNA4N_SCAN_FMT_ARGB8888, RDNA4N_SCAN_FMT_ARGB2101010) == 1 &&
+          garnet_scan_live_fmt_needs_rebind(1, RDNA4N_SCAN_FMT_ARGB2101010, RDNA4N_SCAN_FMT_ARGB2101010) == 0 &&
+          garnet_scan_live_fmt_needs_rebind(0, RDNA4N_SCAN_FMT_ARGB2101010, RDNA4N_SCAN_FMT_ARGB8888) == 0);
 }
 
 int main(void) {
     test_st2084_goldens();
     test_primaries_matrices();
+    test_srgb_eotf_oetf_and_sdr_goldens();
     test_w30r_and_f16();
+    test_bgra8_to_l10r_goldens();
     test_classify_truth_table();
+    test_icc_cicp_parser();
     test_geom_and_push_constants();
     test_embedded_spv_sanity();
+    test_scanout_health_state_machine();
     printf("test-hdr-pq: %u checks, %u failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

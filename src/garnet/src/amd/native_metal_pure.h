@@ -28,7 +28,8 @@ constexpr uint32_t kOpsCaps  = GARNET_CAP_VHOOK |
                                GARNET_CAP_NATIVE_OPEN |
                                GARNET_CAP_PRE_REGISTER |
                                GARNET_CAP_TELEMETRY |
-                               GARNET_CAP_TELEMETRY_V2;
+                               GARNET_CAP_TELEMETRY_V2 |
+                               GARNET_CAP_TELEMETRY_V3;
 
 constexpr uint64_t kKernelMin = 0xFFFFFF8000000000ull;
 
@@ -51,7 +52,9 @@ constexpr uint32_t native_open_verdict(bool typeOk, bool devLive, bool isAccel, 
 // ---- IOAccelConfig layout & atomic population ------------------------------
 constexpr uint32_t kCfgBytes  = 0x90u;
 constexpr uint32_t kOffName   = 0x00u;
+constexpr uint32_t kOffF0     = 0x08u;
 constexpr uint32_t kOffF2     = 0x14u;
+constexpr uint32_t kOffF4     = 0x28u;
 constexpr uint32_t kOffLim30  = 0x30u;
 constexpr uint32_t kOffLim32  = 0x32u;
 constexpr uint32_t kOffPipeUC = 0x47u;
@@ -136,18 +139,23 @@ inline int config_populate(uint8_t *cfg, uint32_t bytes, uint64_t namePtr) {
 }
 
 // ---- Stamp page, task window, factory mask ---------------------------------
+constexpr uint32_t kStampBytes    = 0x1000u;
+constexpr uint64_t kStampPhysMask = 0xFFFFFFFFFF000ull; // 4 KiB aligned, below 2^52
+constexpr uint64_t kTaskVaSize    = 0x400000000ull;     // 16 GiB task VA window
+constexpr uint64_t kTaskVaReserve = 0x1000ull;          // Page 0 reserved
+
 constexpr bool stamp_page_ok(uint64_t phys, uint64_t segLen, uint64_t descLen) {
     return phys != 0ull &&
            (phys & 0xFFFull) == 0ull &&
-           phys < (1ull << 52) &&
-           segLen >= 0x1000ull &&
-           descLen >= 0x1000ull;
+           (phys & ~kStampPhysMask) == 0ull &&
+           segLen >= kStampBytes &&
+           descLen >= kStampBytes;
 }
 
 inline int task_window(uint32_t kind, uint64_t *size, uint64_t *reserve) {
     if (kind > 1u || size == nullptr || reserve == nullptr) return -1;
-    *size    = 0x400000000ull; // 16 GiB task VA window
-    *reserve = 0x1000ull;      // Page 0 reserved
+    *size    = kTaskVaSize;
+    *reserve = kTaskVaReserve;
     return 0;
 }
 

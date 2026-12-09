@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# build.sh - Clean-room modular build script for GarnetMetal.bundle.
+# build.sh - Modular build script for GarnetMetal.bundle.
 # Compatible with both zsh (invoked by tools/rdna4/build-all.sh) and bash.
-# Compiles the 12 Pure C11 Core modules (core/gm_*.c) alongside the GarnetMetal
+# Compiles the Pure C11 Core and PM4 modules alongside the GarnetMetal
 # Objective-C compilation units, stages Contents/Resources/{libvulkan_radeon,
 # libgarnetxlate}.dylib + spvcache + optional Contents/MacOS/libgarnetvt.dylib,
 # and produces build/GarnetMetal.bundle + build/GarnetMetal.bundle.tar.
 #
 # Optimization env vars:
-#   GARNET_OPT_BASELINE=0|1   Disable x86-64-v3, core -O3, and ThinLTO for A/B comparison.
-#   GARNET_DRY_RUN=0|1        Print resolved per-arch compiler/linker flags and exit without compiling.
+#   GARNET_OPT_BASELINE=0|1         Disable x86-64-v3, core -O3, math opts, ThinLTO, PGO, and order_file.
+#   GARNET_METAL_PGO=off|generate|use  Opt-in Apple Clang PGO for x86_64 GarnetMetal.bundle (default: off).
+#   GARNET_METAL_PGO_DIR=<dir>      Directory holding profraw/ and garnet-metal.profdata (outside repo).
+#   GARNET_METAL_ORDER_FILE=<file>  Optional ld64 symbol order file (-Wl,-order_file,<file>).
+#   GARNET_DRY_RUN=0|1              Print resolved per-arch compiler/linker flags and exit without compiling.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -29,7 +32,48 @@ RDNA4_RELEASE="${RDNA4_RELEASE:-0}"
 SIGN="${SIGN:-1}"
 BUILD_ARM64_SANITY="${BUILD_ARM64_SANITY:-0}"
 GARNET_OPT_BASELINE="${GARNET_OPT_BASELINE:-0}"
+GARNET_METAL_PGO="${GARNET_METAL_PGO:-off}"
+GARNET_METAL_PGO_DIR="${GARNET_METAL_PGO_DIR:-}"
+GARNET_METAL_ORDER_FILE="${GARNET_METAL_ORDER_FILE:-}"
 GARNET_DRY_RUN="${GARNET_DRY_RUN:-0}"
+
+if [ "${GARNET_OPT_BASELINE}" = "1" ]; then
+    GARNET_METAL_PGO="off"
+    GARNET_METAL_ORDER_FILE=""
+fi
+case "${GARNET_METAL_PGO}" in
+    off|generate|use) ;;
+    *)
+        echo "ERROR: invalid GARNET_METAL_PGO=${GARNET_METAL_PGO} (expected off|generate|use)" >&2
+        exit 1
+        ;;
+esac
+METAL_PGO_DIR=""
+METAL_PGO_PROFDATA=""
+if [ "${GARNET_METAL_PGO}" != "off" ]; then
+    if [ -z "${GARNET_METAL_PGO_DIR}" ]; then
+        echo "ERROR: GARNET_METAL_PGO=${GARNET_METAL_PGO} requires GARNET_METAL_PGO_DIR" >&2
+        exit 1
+    fi
+    if command -v dep_output >/dev/null 2>&1; then
+        METAL_PGO_DIR="$(dep_output "${GARNET_METAL_PGO_DIR}" "${REPO_ROOT}")"
+    else
+        METAL_PGO_DIR="${GARNET_METAL_PGO_DIR}"
+    fi
+    if [ "${GARNET_METAL_PGO}" = "use" ]; then
+        METAL_PGO_PROFDATA="${METAL_PGO_DIR}/garnet-metal.profdata"
+        if [ ! -s "${METAL_PGO_PROFDATA}" ]; then
+            echo "ERROR: GARNET_METAL_PGO=use requires non-empty ${METAL_PGO_PROFDATA} (run tools/rdna4/train-pgo-metal.sh first)" >&2
+            exit 1
+        fi
+    fi
+fi
+if [ -n "${GARNET_METAL_ORDER_FILE}" ]; then
+    if [ ! -s "${GARNET_METAL_ORDER_FILE}" ]; then
+        echo "ERROR: GARNET_METAL_ORDER_FILE must name an existing non-empty file: ${GARNET_METAL_ORDER_FILE}" >&2
+        exit 1
+    fi
+fi
 RAW_JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
 if command -v garnet_opt_lto_threads >/dev/null 2>&1; then
     JOBS="$(garnet_opt_lto_threads "${RAW_JOBS}")"
@@ -80,8 +124,16 @@ if [ -n "${VK_INC_RAW}" ]; then
 fi
 
 FSR3_ENABLED=0
-if [ -n "${GARNET_FFX_SDK:-}" ] && [ -n "${GARNET_FSR3_SHADERS:-}" ]; then
+FSR_PIN="${REPO_ROOT}/third-party/fidelityfx-fsr3"
+FSR_SDK=""
+FSR_OBJC_FLAGS=""
+if [ -n "${GARNET_FFX_SDK:-}" ] || [ -n "${GARNET_FSR3_SHADERS:-}" ]; then
+    if [ -z "${GARNET_FFX_SDK:-}" ] || [ -z "${GARNET_FSR3_SHADERS:-}" ]; then
+        echo "ERROR: set both GARNET_FFX_SDK and GARNET_FSR3_SHADERS for built-in FSR 3.1" >&2
+        exit 1
+    fi
     FSR3_ENABLED=1
+    FSR_OBJC_FLAGS="-DGARNET_BUILTIN_FSR3=1 -I${STAGE_ROOT}"
 fi
 
 CORE_LIST="${STAGE_ROOT}/core_srcs.txt"
@@ -109,6 +161,7 @@ ${SCRIPT_DIR}/core/gm_hotpath_dispatch.c
 ${SCRIPT_DIR}/pm4/gm_pm4_shader_cache.c
 ${SCRIPT_DIR}/pm4/gm_pm4_compute.c
 ${SCRIPT_DIR}/pm4/gm_pm4_ws2d.c
+${REPO_ROOT}/src/garnet-fx/garnet_plugin_host.c
 EOF
 
 OBJC_LIST="${STAGE_ROOT}/objc_srcs.txt"
@@ -160,20 +213,30 @@ elif [ -n "${VT_LIB}" ]; then
     exit 1
 fi
 if [ "${FSR3_ENABLED}" = "1" ]; then
-    printf '%s\n' "${REPO_ROOT}/src/garnet-fx/garnet_plugin_host.c" >> "${CORE_LIST}"
+    printf '%s\n' "${REPO_ROOT}/src/garnet-fx/garnet_fx_loader.c" >> "${CORE_LIST}"
     printf '%s\n' "${SCRIPT_DIR}/garnet_metalfx.m" "${SCRIPT_DIR}/garnet_fsr3_metal.m" >> "${OBJC_LIST}"
 fi
 
 arch_opt_flags() {
     local arch="$1"
-    local march_flag="" core_opt="-O2" objc_opt="-O2" lto_compile="" lto_link="" lto_mode="off"
+    local march_flag="" core_opt="-O2" objc_opt="-O2" math_flags="" lto_compile="" lto_link="" lto_mode="off"
+    local pgo_mode="off" pgo_compile="" pgo_link="" order_file=""
     local lto_cache="${GARNET_LTO_CACHE_DIR:-${OUT_DIR}/.lto-cache-${arch}}"
     if [ "${GARNET_OPT_BASELINE}" != "1" ]; then
         if [ "${arch}" = "x86_64" ]; then
             march_flag="-march=x86-64-v3"
+            pgo_mode="${GARNET_METAL_PGO}"
+            if [ "${pgo_mode}" = "generate" ]; then
+                pgo_compile="-fprofile-instr-generate=${METAL_PGO_DIR}/profraw/metal-%p-%m.profraw"
+                pgo_link="-fprofile-instr-generate"
+            elif [ "${pgo_mode}" = "use" ]; then
+                pgo_compile="-fprofile-instr-use=${METAL_PGO_PROFDATA} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+            fi
+            order_file="${GARNET_METAL_ORDER_FILE}"
         fi
         # -O3 on pure-C hot core modules only; keep -O2 on ObjC .m to avoid ARC bloat.
         core_opt="-O3"
+        math_flags="-fno-math-errno -fno-trapping-math"
         lto_compile="-flto=thin"
         lto_link="-flto=thin -Wl,-cache_path_lto,${lto_cache}"
         lto_mode="thin"
@@ -181,10 +244,15 @@ arch_opt_flags() {
     GM_ARCH_MARCH="${march_flag}"
     GM_CORE_OPT="${core_opt}"
     GM_OBJC_OPT="${objc_opt}"
+    GM_MATH_FLAGS="${math_flags}"
     GM_LTO_COMPILE="${lto_compile}"
     GM_LTO_LINK="${lto_link}"
     GM_LTO_CACHE="${lto_cache}"
     GM_LTO_MODE="${lto_mode}"
+    GM_PGO_MODE="${pgo_mode}"
+    GM_PGO_COMPILE="${pgo_compile}"
+    GM_PGO_LINK="${pgo_link}"
+    GM_ORDER_FILE="${order_file}"
 }
 
 build_arch() {
@@ -196,15 +264,20 @@ build_arch() {
     arch_opt_flags "${arch}"
 
     if [ "${GARNET_DRY_RUN}" = "1" ]; then
-        printf 'ARCH=%s BASELINE=%s CORE_OPT=%s OBJC_OPT=%s DEBUG_INFO=-gline-tables-only MARCH=%s LTO_COMPILE=%s LTO_LINK=%s DEAD_STRIP=off\n' \
+        printf 'ARCH=%s BASELINE=%s CORE_OPT=%s OBJC_OPT=%s DEBUG_INFO=-gline-tables-only MARCH=%s LTO_COMPILE=%s LTO_LINK=%s DEAD_STRIP=off MATH_FLAGS=%s PGO_MODE=%s PGO_COMPILE=%s PGO_LINK=%s ORDER_FILE=%s\n' \
             "${arch}" "${GARNET_OPT_BASELINE}" "${GM_CORE_OPT}" "${GM_OBJC_OPT}" \
-            "${GM_ARCH_MARCH:-none}" "${GM_LTO_COMPILE:-none}" "${GM_LTO_LINK:-none}"
+            "${GM_ARCH_MARCH:-none}" "${GM_LTO_COMPILE:-none}" "${GM_LTO_LINK:-none}" \
+            "${GM_MATH_FLAGS:-none}" "${GM_PGO_MODE}" "${GM_PGO_COMPILE:-none}" \
+            "${GM_PGO_LINK:-none}" "${GM_ORDER_FILE:-none}"
         return 0
     fi
 
     mkdir -p "${obj_dir}"
     if [ -n "${GM_LTO_COMPILE}" ]; then
         mkdir -p "${GM_LTO_CACHE}"
+    fi
+    if [ "${GM_PGO_MODE}" = "generate" ] && [ -n "${METAL_PGO_DIR}" ]; then
+        mkdir -p "${METAL_PGO_DIR}/profraw"
     fi
 
     export GM_ARCH="${arch}"
@@ -215,14 +288,61 @@ build_arch() {
     export GM_LAZY="${RDNA4_LAZY}"
     export GM_9D="${RDNA4_9D}"
     export GM_RELEASE="${RDNA4_RELEASE}"
-    export GM_ARCH_MARCH GM_CORE_OPT GM_OBJC_OPT GM_LTO_COMPILE
+    export GM_FSR_OBJC_FLAGS="${FSR_OBJC_FLAGS}"
+    export GM_ARCH_MARCH GM_CORE_OPT GM_OBJC_OPT GM_MATH_FLAGS GM_LTO_COMPILE GM_PGO_COMPILE
+
+    local minver_flag=""
+    if [ "${arch}" = "x86_64" ]; then
+        minver_flag="-mmacosx-version-min=12.0"
+    fi
+    export GM_MINVER_FLAG="${minver_flag}"
+    local fsr_host="${obj_dir}/fsr3-host"
+    local fsr_dispatch="${obj_dir}/fsr3-dispatch"
+    if [ "${FSR3_ENABLED}" = "1" ]; then
+        set -- -arch "${arch}" -fvisibility=hidden
+        [ -n "${GM_ARCH_MARCH}" ] && set -- "$@" "${GM_ARCH_MARCH}"
+        [ -n "${minver_flag}" ] && set -- "$@" "${minver_flag}"
+        CXX=clang++ bash "${FSR_PIN}/build-host.sh" "${FSR_SDK}" "${fsr_host}" "$@"
+        make -C "${REPO_ROOT}/src/garnet-fx/tests" BUILD="${fsr_dispatch}" FFX_SDK="${FSR_SDK}" \
+            CPPFLAGS="${VK_INC_FLAGS}" \
+            CFLAGS="-std=c11 -O2 -fvisibility=hidden -arch ${arch} ${GM_ARCH_MARCH} ${minver_flag}" \
+            hlsl-runtime
+        export GM_FSR_PIN="${FSR_PIN}"
+        export GM_FSR_HOST="${fsr_host}"
+        for effect in backend upscaler framegen; do
+            sh -c '
+                set -eu
+                effect="$1"
+                # shellcheck disable=SC2086
+                exec clang++ ${GM_VK_INC_FLAGS} -arch "${GM_ARCH}" ${GM_ARCH_MARCH} ${GM_MINVER_FLAG} -std=c++17 \
+                    -O2 ${GM_MATH_FLAGS} -gline-tables-only ${GM_LTO_COMPILE} -Wall -Wextra -Werror -fvisibility=hidden \
+                    -Wno-unknown-pragmas -include "${GM_FSR_PIN}/host-compat.h" \
+                    -isystem "${GM_FSR_HOST}" -isystem "${GM_FSR_HOST}/include" -isystem "${GM_FSR_HOST}/src/shared" \
+                    -I"${GM_REPO_ROOT}/src/garnet-fx" -I"${GM_REPO_ROOT}/sdk/include" \
+                    -c "${GM_REPO_ROOT}/src/garnet-fx/garnet_fsr3_${effect}.cpp" \
+                    -o "${GM_OBJDIR}/garnet_fsr3_${effect}.o"
+            ' _ "${effect}"
+        done
+        for ml_src in garnet_mlfg garnet_mlfg_weights; do
+            sh -c '
+                set -eu
+                ml_src="$1"
+                # shellcheck disable=SC2086
+                exec clang++ ${GM_VK_INC_FLAGS} -arch "${GM_ARCH}" ${GM_ARCH_MARCH} ${GM_MINVER_FLAG} -std=c++17 \
+                    -O2 ${GM_MATH_FLAGS} -gline-tables-only ${GM_LTO_COMPILE} -Wall -Wextra -Werror -fvisibility=hidden \
+                    -I"${GM_REPO_ROOT}/src/garnet-fx" -I"${GM_REPO_ROOT}/sdk/include" \
+                    -c "${GM_REPO_ROOT}/src/garnet-fx/${ml_src}.cpp" \
+                    -o "${GM_OBJDIR}/${ml_src}.o"
+            ' _ "${ml_src}"
+        done
+    fi
 
     xargs -P "${JOBS}" -n 1 sh -c '
         set -eu
         src="$1"
         base="$(basename "${src}" .c)"
         # shellcheck disable=SC2086
-        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -std=c11 ${GM_CORE_OPT} -gline-tables-only ${GM_LTO_COMPILE} \
+        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -std=c11 ${GM_CORE_OPT} ${GM_MATH_FLAGS} -gline-tables-only ${GM_LTO_COMPILE} ${GM_PGO_COMPILE} \
             -fvisibility=hidden -Wall -Wextra -Werror -DGM_HAS_VULKAN=1 \
             -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" -I"${GM_SCRIPT_DIR}/pm4" \
             -I"${GM_REPO_ROOT}/src/garnet/src" -I"${GM_REPO_ROOT}/src/garnet-fx" \
@@ -237,11 +357,11 @@ build_arch() {
         src="$1"
         base="$(basename "${src}" .m)"
         # shellcheck disable=SC2086
-        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -fobjc-arc ${GM_OBJC_OPT} -gline-tables-only ${GM_LTO_COMPILE} \
+        exec clang -arch "${GM_ARCH}" ${GM_ARCH_MARCH} -fobjc-arc ${GM_OBJC_OPT} ${GM_MATH_FLAGS} -gline-tables-only ${GM_LTO_COMPILE} ${GM_PGO_COMPILE} \
             -fvisibility=hidden \
             -I"${GM_SCRIPT_DIR}" -I"${GM_SCRIPT_DIR}/core" -I"${GM_SCRIPT_DIR}/pm4" \
             -I"${GM_REPO_ROOT}/src/garnet/src" -I"${GM_REPO_ROOT}/src/garnet-fx" \
-            -I"${GM_REPO_ROOT}/sdk/include" ${GM_VK_INC_FLAGS} \
+            -I"${GM_REPO_ROOT}/sdk/include" ${GM_VK_INC_FLAGS} ${GM_FSR_OBJC_FLAGS} \
             -DGARNET_METAL_MODULAR_BUILD=1 \
             -DRDNA4_LAZY="${GM_LAZY}" -DRDNA4_9D="${GM_9D}" -DRDNA4_RELEASE="${GM_RELEASE}" \
             -c "${src}" -o "${GM_OBJDIR}/${base}.o"
@@ -253,9 +373,18 @@ build_arch() {
     if [ -n "${GM_LTO_COMPILE}" ]; then
         set -- "$@" "${GM_LTO_COMPILE}" "-Wl,-cache_path_lto,${GM_LTO_CACHE}"
     fi
+    if [ -n "${GM_PGO_LINK}" ]; then
+        set -- "$@" "${GM_PGO_LINK}"
+    fi
+    if [ -n "${GM_ORDER_FILE}" ]; then
+        set -- "$@" "-Wl,-order_file,${GM_ORDER_FILE}"
+    fi
     for obj in "${obj_dir}"/*.o; do
         set -- "$@" "${obj}"
     done
+    if [ "${FSR3_ENABLED}" = "1" ]; then
+        set -- "$@" "${fsr_dispatch}/libgarnet-fsr3-dispatch.a" "${fsr_host}/libgarnet-fsr3-host.a"
+    fi
     if [ "${arch}" = "x86_64" ] && [ -n "${RADV_LIB}" ]; then
         set -- "$@" "${RADV_LIB}"
         if [ -n "${XLATE_LIB}" ]; then
@@ -288,7 +417,7 @@ build_arch() {
 
     strip -x "${out_bin}"
     if command -v garnet_opt_report_binary >/dev/null 2>&1; then
-        garnet_opt_report_binary "GarnetMetal.${arch}" "${out_bin}" "${GM_LTO_MODE}" "off"
+        garnet_opt_report_binary "GarnetMetal.${arch}" "${out_bin}" "${GM_LTO_MODE}" "${GM_PGO_MODE}"
     fi
 }
 
@@ -303,6 +432,13 @@ fi
 BUNDLE="${STAGE_ROOT}/GarnetMetal.bundle"
 mkdir -p "${BUNDLE}/Contents/MacOS" "${BUNDLE}/Contents/Resources/spvcache"
 cp "${SCRIPT_DIR}/Info.plist" "${BUNDLE}/Contents/Info.plist"
+
+if [ "${FSR3_ENABLED}" = "1" ]; then
+    FSR_SDK="$(cd "${GARNET_FFX_SDK}" && pwd -P)"
+    bash "${REPO_ROOT}/src/garnet-fx/tests/check-hlsl-formats.sh" "${GARNET_FSR3_SHADERS}"
+    bash "${FSR_PIN}/stage-shaders.sh" "${GARNET_FSR3_SHADERS}" \
+        "${BUNDLE}/Contents/Resources/fsr3" "${STAGE_ROOT}/garnet_fsr3_manifest.inc"
+fi
 
 build_arch x86_64 "${BUNDLE}/Contents/MacOS/GarnetMetal" "${OUT_DIR}/GarnetMetal.bundle.dSYM"
 
@@ -320,18 +456,123 @@ if [ -n "${VT_LIB}" ]; then
     install -m 755 "${VT_LIB}" "${BUNDLE}/Contents/MacOS/libgarnetvt.dylib"
 fi
 
+normalize_bundle_dylib_paths() {
+    local bundle="$1"
+    local bundle_bin="${bundle}/Contents/MacOS/GarnetMetal"
+    local otool_bin="${OTOOL:-otool}"
+    local int_bin="${INSTALL_NAME_TOOL:-install_name_tool}"
+    local dylib_list="${STAGE_ROOT}/bundled_dylibs.txt"
+    local target_list="${STAGE_ROOT}/bundle_targets.txt"
+    local deps_list="${STAGE_ROOT}/bundle_deps.txt"
+    local dylib base target_id old_id target_bin dep
+
+    find "${bundle}/Contents/Resources" "${bundle}/Contents/MacOS" \
+        -maxdepth 1 -type f -name '*.dylib' 2>/dev/null | sort > "${dylib_list}"
+    printf '%s\n' "${bundle_bin}" > "${target_list}"
+    cat "${dylib_list}" >> "${target_list}"
+
+    while IFS= read -r dylib; do
+        [ -n "${dylib}" ] || continue
+        base="$(basename "${dylib}")"
+        target_id="@rpath/${base}"
+        old_id="$("${otool_bin}" -D "${dylib}" | awk 'NR > 1 && $0 !~ /:$/ { print $1; exit }')"
+        if [ -n "${old_id}" ] && [ "${old_id}" != "${target_id}" ]; then
+            "${int_bin}" -id "${target_id}" "${dylib}"
+        fi
+        while IFS= read -r target_bin; do
+            [ -f "${target_bin}" ] || continue
+            "${otool_bin}" -L "${target_bin}" | awk 'NR > 1 && $0 !~ /:$/ { print $1 }' > "${deps_list}"
+            while IFS= read -r dep; do
+                [ -n "${dep}" ] || continue
+                [ "${dep}" = "${target_id}" ] && continue
+                case "${dep}" in
+                    @rpath/*|@loader_path/*) continue ;;
+                esac
+                if [ -n "${old_id}" ] && [ "${dep}" = "${old_id}" ]; then
+                    "${int_bin}" -change "${dep}" "${target_id}" "${target_bin}"
+                else
+                    case "${dep}" in
+                        */"${base}"|"${base}")
+                            "${int_bin}" -change "${dep}" "${target_id}" "${target_bin}"
+                            ;;
+                    esac
+                fi
+            done < "${deps_list}"
+        done < "${target_list}"
+    done < "${dylib_list}"
+}
+
+verify_bundle_dylib_paths() {
+    local bundle="$1"
+    local otool_bin="${OTOOL:-otool}"
+    local bin_list="${STAGE_ROOT}/verify_bins.txt"
+    local deps_list="${STAGE_ROOT}/verify_deps.txt"
+    local bin base cur_id expected_id dep
+
+    printf '%s\n' "${bundle}/Contents/MacOS/GarnetMetal" > "${bin_list}"
+    find "${bundle}/Contents/Resources" "${bundle}/Contents/MacOS" \
+        -maxdepth 1 -type f -name '*.dylib' 2>/dev/null | sort >> "${bin_list}"
+
+    while IFS= read -r bin; do
+        [ -f "${bin}" ] || continue
+        base="$(basename "${bin}")"
+        cur_id="$("${otool_bin}" -D "${bin}" | awk 'NR > 1 && $0 !~ /:$/ { print $1; exit }')"
+        case "${cur_id}" in
+            */Users/*|/Users/*)
+                echo "ERROR: build-host /Users/ path in LC_ID_DYLIB of ${bin}: ${cur_id}" >&2
+                return 1
+                ;;
+        esac
+        case "${base}" in
+            *.dylib)
+                expected_id="@rpath/${base}"
+                if [ "${cur_id}" != "${expected_id}" ]; then
+                    echo "ERROR: bundled dylib ${bin} must have LC_ID_DYLIB ${expected_id}, got: ${cur_id:-<empty>}" >&2
+                    return 1
+                fi
+                ;;
+        esac
+        "${otool_bin}" -L "${bin}" | awk 'NR > 1 && $0 !~ /:$/ { print $1 }' > "${deps_list}"
+        while IFS= read -r dep; do
+            [ -n "${dep}" ] || continue
+            case "${dep}" in
+                */Users/*|/Users/*)
+                    echo "ERROR: build-host /Users/ path in LC_LOAD_DYLIB of ${bin}: ${dep}" >&2
+                    return 1
+                    ;;
+                @rpath/*|@loader_path/*) ;;
+                */libgarnetxlate.dylib|libgarnetxlate.dylib|\
+                */libvulkan_radeon.dylib|libvulkan_radeon.dylib|\
+                */libgarnetvt.dylib|libgarnetvt.dylib|\
+                */libgarnetfx.dylib|libgarnetfx.dylib)
+                    echo "ERROR: non-@rpath bundled dylib reference in ${bin}: ${dep}" >&2
+                    return 1
+                    ;;
+            esac
+        done < "${deps_list}"
+    done < "${bin_list}"
+}
+
+normalize_bundle_dylib_paths "${BUNDLE}"
+verify_bundle_dylib_paths "${BUNDLE}"
+
 xattr -cr "${BUNDLE}" 2>/dev/null || true
 if [ "${SIGN}" = "1" ]; then
-    for dylib in \
-        "${BUNDLE}/Contents/Resources/libvulkan_radeon.dylib" \
-        "${BUNDLE}/Contents/Resources/libgarnetxlate.dylib" \
-        "${BUNDLE}/Contents/MacOS/libgarnetvt.dylib"; do
-        if [ -f "${dylib}" ]; then
-            codesign --force --sign - "${dylib}"
-        fi
-    done
-    codesign --force --sign - "${BUNDLE}"
-    codesign --verify --strict "${BUNDLE}"
+    if [ -n "${GARNET_SIGN_CA_DIR:-}" ]; then
+        bash "${REPO_ROOT}/tools/rdna4/sign-with-anchor.sh" "${GARNET_SIGN_CA_DIR}" "${BUNDLE}"
+    else
+        for dylib in \
+            "${BUNDLE}/Contents/Resources/libvulkan_radeon.dylib" \
+            "${BUNDLE}/Contents/Resources/libgarnetxlate.dylib" \
+            "${BUNDLE}/Contents/Resources/libgarnetfx.dylib" \
+            "${BUNDLE}/Contents/MacOS/libgarnetvt.dylib"; do
+            if [ -f "${dylib}" ]; then
+                codesign --force --sign - "${dylib}"
+            fi
+        done
+        codesign --force --sign - "${BUNDLE}"
+        codesign --verify --strict "${BUNDLE}"
+    fi
 fi
 
 mkdir -p "${OUT_DIR}"

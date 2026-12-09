@@ -43,10 +43,11 @@ public:
         m_base = base;
         m_size = size;
         m_cpu_base = static_cast<uint8_t *>(cpuBase);
-        m_bytes_used = 0;
+        __atomic_store_n(&m_bytes_used, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_largest_free, 0ull, __ATOMIC_RELAXED);
         m_alloc_count = 0;
         m_head = kInvalid;
-        m_inited = false;
+        __atomic_store_n(&m_inited, false, __ATOMIC_RELEASE);
 
         if (size == 0ull || base > UINT64_MAX - size) {
             return;
@@ -64,7 +65,8 @@ public:
         m_pool[root].length = size;
         m_pool[root].next = kInvalid;
         m_head = root;
-        m_inited = true;
+        __atomic_store_n(&m_largest_free, size, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_inited, true, __ATOMIC_RELEASE);
     }
 
     void reset() {
@@ -73,7 +75,8 @@ public:
             return;
         }
         if (!m_pool && !grow_pool(kInitialCapacity)) {
-            m_inited = false;
+            __atomic_store_n(&m_inited, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&m_largest_free, 0ull, __ATOMIC_RELAXED);
             return;
         }
         for (uint32_t i = 0; i < m_cap; ++i) {
@@ -82,17 +85,21 @@ public:
             m_pool[i].next = kInvalid;
             m_pool[i].in_use = 0;
         }
-        m_bytes_used = 0;
+        __atomic_store_n(&m_bytes_used, 0ull, __ATOMIC_RELAXED);
         m_alloc_count = 0;
         const uint32_t root = pool_take();
         m_pool[root].offset = 0;
         m_pool[root].length = m_size;
         m_pool[root].next = kInvalid;
         m_head = root;
-        m_inited = true;
+        __atomic_store_n(&m_largest_free, m_size, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_inited, true, __ATOMIC_RELEASE);
     }
 
     void destroy() {
+        __atomic_store_n(&m_inited, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&m_largest_free, 0ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_bytes_used, 0ull, __ATOMIC_RELAXED);
         if (m_pool) {
             const size_t bytes = static_cast<size_t>(m_cap) * sizeof(FreeNode);
 #ifdef KERNEL
@@ -107,29 +114,23 @@ public:
         m_head = kInvalid;
         m_base = 0;
         m_size = 0;
-        m_bytes_used = 0;
         m_alloc_count = 0;
         m_cpu_base = nullptr;
-        m_inited = false;
     }
 
-    bool     is_inited() const { return m_inited; }
+    bool     is_inited() const { return __atomic_load_n(&m_inited, __ATOMIC_ACQUIRE); }
     uint64_t base() const { return m_base; }
     uint64_t size() const { return m_size; }
-    uint64_t bytes_used() const { return m_bytes_used; }
-    uint64_t bytes_free() const { return m_size - m_bytes_used; }
+    uint64_t bytes_used() const { return __atomic_load_n(&m_bytes_used, __ATOMIC_RELAXED); }
+    uint64_t bytes_free() const {
+        const uint64_t used = __atomic_load_n(&m_bytes_used, __ATOMIC_RELAXED);
+        return (used <= m_size) ? (m_size - used) : 0ull;
+    }
     uint32_t alloc_count() const { return m_alloc_count; }
     uint32_t node_capacity() const { return m_cap; }
 
     uint64_t largest_free_span() const {
-        if (!m_inited || !m_pool) return 0;
-        uint64_t largest = 0;
-        for (uint32_t cur = m_head; cur != kInvalid; cur = m_pool[cur].next) {
-            if (m_pool[cur].length > largest) {
-                largest = m_pool[cur].length;
-            }
-        }
-        return largest;
+        return is_inited() ? __atomic_load_n(&m_largest_free, __ATOMIC_RELAXED) : 0ull;
     }
 
     bool alloc(uint64_t bytes, uint64_t alignment, VRAMAllocation *out) {
@@ -163,8 +164,11 @@ public:
                 if (!carve_node(prev, cur, pad, rounded)) {
                     return false;
                 }
-                m_bytes_used += rounded;
+                __atomic_store_n(&m_bytes_used, m_bytes_used + rounded, __ATOMIC_RELAXED);
                 ++m_alloc_count;
+                if (nodeLen >= __atomic_load_n(&m_largest_free, __ATOMIC_RELAXED)) {
+                    recompute_largest_free();
+                }
                 out->gpu_va = m_base + allocOff;
                 out->size = rounded;
                 out->alignment = alignment;
@@ -207,8 +211,11 @@ public:
                 if (!carve_node(prev, cur, pad, rounded)) {
                     return false;
                 }
-                m_bytes_used += rounded;
+                __atomic_store_n(&m_bytes_used, m_bytes_used + rounded, __ATOMIC_RELAXED);
                 ++m_alloc_count;
+                if (nodeLen >= __atomic_load_n(&m_largest_free, __ATOMIC_RELAXED)) {
+                    recompute_largest_free();
+                }
                 out->gpu_va = gpuVa;
                 out->size = rounded;
                 out->alignment = kMinAlign;
@@ -245,18 +252,22 @@ public:
         }
 
         bool mergedPrev = false;
+        uint64_t mergedLen = length;
         if (prev != kInvalid && m_pool[prev].offset + m_pool[prev].length == offset) {
             m_pool[prev].length += length;
             mergedPrev = true;
+            mergedLen = m_pool[prev].length;
         }
         if (cur != kInvalid && offset + length == m_pool[cur].offset) {
             if (mergedPrev) {
                 m_pool[prev].length += m_pool[cur].length;
                 m_pool[prev].next = m_pool[cur].next;
                 pool_release(cur);
+                mergedLen = m_pool[prev].length;
             } else {
                 m_pool[cur].offset = offset;
                 m_pool[cur].length += length;
+                mergedLen = m_pool[cur].length;
             }
         } else if (!mergedPrev) {
             uint32_t fresh = pool_take();
@@ -277,9 +288,13 @@ public:
             } else {
                 m_pool[prev].next = fresh;
             }
+            mergedLen = length;
         }
 
-        m_bytes_used -= length;
+        __atomic_store_n(&m_bytes_used, m_bytes_used - length, __ATOMIC_RELAXED);
+        if (mergedLen > __atomic_load_n(&m_largest_free, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&m_largest_free, mergedLen, __ATOMIC_RELAXED);
+        }
         if (m_alloc_count > 0u) {
             --m_alloc_count;
         }
@@ -385,10 +400,21 @@ private:
         return true;
     }
 
-    uint64_t  m_base        { 0 };
-    uint64_t  m_size        { 0 };
-    uint64_t  m_bytes_used  { 0 };
-    uint8_t  *m_cpu_base    { nullptr };
+    void recompute_largest_free() {
+        uint64_t largest = 0ull;
+        for (uint32_t cur = m_head; cur != kInvalid; cur = m_pool[cur].next) {
+            if (m_pool[cur].length > largest) {
+                largest = m_pool[cur].length;
+            }
+        }
+        __atomic_store_n(&m_largest_free, largest, __ATOMIC_RELAXED);
+    }
+
+    uint64_t  m_base         { 0 };
+    uint64_t  m_size         { 0 };
+    uint64_t  m_bytes_used   { 0 };
+    uint64_t  m_largest_free { 0 };
+    uint8_t  *m_cpu_base     { nullptr };
     FreeNode *m_pool        { nullptr };
     uint32_t  m_cap         { 0 };
     uint32_t  m_head        { kInvalid };

@@ -26,6 +26,59 @@ for name in uname id sw_vers sysctl plutil codesign kmutil launchctl chown sync 
     cp "$source_dir/deploy-stub.sh" "$work/bin/$name"
     chmod 700 "$work/bin/$name"
 done
+cat > "$work/bin/nvram" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'nvram %s\n' "$*" >> "$RDNA4_DEPLOY_TEST_TRACE"
+state="${RDNA4_DEPLOY_TEST_TRACE}.nvram-state"
+init_marker="${state}.init"
+if [ ! -f "$init_marker" ]; then
+    : > "$state"
+    if [ -n "${RDNA4_DEPLOY_TEST_NVRAM_INITIAL:-}" ]; then
+        printf '%s\n' "$RDNA4_DEPLOY_TEST_NVRAM_INITIAL" > "$state"
+    fi
+    : > "$init_marker"
+fi
+if [ "${1:-}" = "-d" ]; then
+    key=${2:-}
+    if [ "${RDNA4_DEPLOY_STUB_FAIL:-}" = nvram ]; then
+        printf 'nvram: Error deleting variable - %s\n' "$key" >&2
+        exit 1
+    fi
+    grep -Fv "${key}"$'\t' "$state" > "$state.next" || :
+    mv "$state.next" "$state"
+    exit 0
+fi
+case "${1:-}" in
+    *=*)
+        if [ "${RDNA4_DEPLOY_STUB_FAIL:-}" = nvram ]; then
+            printf 'nvram: Error setting variable - %s\n' "${1:-}" >&2
+            exit 1
+        fi
+        if [ "${RDNA4_DEPLOY_STUB_FAIL:-}" != nvram-write-noop ]; then
+            key=${1%%=*}
+            val=${1#*=}
+            grep -Fv "${key}"$'\t' "$state" > "$state.next" || :
+            printf '%s\t%s\n' "$key" "$val" >> "$state.next"
+            mv "$state.next" "$state"
+        fi
+        exit 0
+        ;;
+    *)
+        key=${1:-}
+        if grep -Fm1 "^${key}"$'\t' "$state" >/dev/null 2>&1; then
+            :
+        fi
+        match=$(awk -F'\t' -v k="$key" '$1 == k { print $0; found=1; exit } END { if (!found) exit 1 }' "$state" 2>/dev/null) || {
+            printf 'nvram: Error getting variable - %s\n' "$key" >&2
+            exit 1
+        }
+        printf '%s\n' "$match"
+        exit 0
+        ;;
+esac
+SH
+chmod 700 "$work/bin/nvram"
 cp "$source_dir/plistbuddy-stub.py" "$work/bin/PlistBuddy"
 chmod 700 "$work/bin/PlistBuddy"
 export PATH="$work/bin:$PATH"
@@ -162,6 +215,11 @@ def aux_ids():
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def assert_mode(path, expected):
+    actual = path.stat().st_mode & 0o7777
+    assert actual == expected, f"{path.relative_to(root)}: mode {actual:04o}, expected {expected:04o}"
 
 
 def write_checksums(payload_dir):
@@ -391,6 +449,9 @@ elif mode == "check-plan":
     assert "LEGACY_REMOVE=" + str(esp / "Kexts" / old_fb) in text
     assert "LEGACY_REMOVE=" + str(esp / "Kexts" / old_bringup) in text
 elif mode == "installed":
+    installed_manifest = root / "Library/Application Support/Garnet/native/MANIFEST.txt"
+    assert installed_manifest.read_bytes() == (payload / "MANIFEST.txt").read_bytes()
+    assert_mode(installed_manifest, 0o644)
     lilu_required = sys.argv[3] if len(sys.argv) > 3 else "with-lilu"
     config = load(config_path)
     entries = config["Kernel"]["Add"]
@@ -520,6 +581,26 @@ elif mode == "add-payload-vadriver":
     if len(sys.argv) > 4 and sys.argv[4] == "dup-radv":
         (va / "Contents/Resources/libvulkan_radeon.dylib").write_text("duplicate radv\n")
     write_checksums(payload)
+elif mode == "add-payload-audio-opencl":
+    exe = kext(payload / "optional/GarnetDisplayAudio.driver", "org.garnet.GarnetDisplayAudio", "GarnetDisplayAudio")
+    exe.chmod(0o700)
+    ocl = payload / "optional/opencl"
+    ocl.mkdir(parents=True)
+    (ocl / "libgarnetopencl.dylib").write_text("fixture library\n")
+    (ocl / "garnet.icd").write_text("/usr/local/lib/libgarnetopencl.dylib\n")
+    write_checksums(payload)
+elif mode == "check-audio-opencl-modes":
+    hal = root / "Library/Audio/Plug-Ins/HAL"
+    audio = hal / "GarnetDisplayAudio.driver"
+    for directory in (hal.parent.parent, hal.parent, hal, audio, audio / "Contents",
+                      audio / "Contents/MacOS", root / "usr/local", root / "usr/local/lib",
+                      root / "etc/OpenCL", root / "etc/OpenCL/vendors"):
+        assert_mode(directory, 0o755)
+    assert_mode(audio / "Contents/MacOS/GarnetDisplayAudio", 0o755)
+    assert_mode(audio / "Contents/Info.plist", 0o644)
+    assert_mode(root / "usr/local/lib/libgarnetopencl.dylib", 0o755)
+    assert_mode(root / "etc/OpenCL/vendors/garnet.icd", 0o644)
+    assert_mode(support / "MANIFEST.txt", 0o644)
 elif mode == "check-vadriver-installed":
     va = root / "Library/GPUBundles/GarnetVADriver.bundle"
     exe = va / "Contents/MacOS/GarnetVADriver"
@@ -600,6 +681,9 @@ elif mode == "add-bootkc-payload":
         "CFBundleIdentifier": "org.garnet.anchor-injector",
         "OSBundleRequired": "Root",
     })
+    if variant != "unsigned-userspace":
+        with (payload / "MANIFEST.txt").open("a") as stream:
+            stream.write("TRUST_ANCHOR_ENABLED=1\nUSERSPACE_SIGNING=amfianchor-ca-rcodesign\n")
     fw = payload / "firmware"
     shutil.rmtree(fw, ignore_errors=True)
     if variant != "missing-fw":
@@ -822,6 +906,210 @@ elif mode == "check-opengl-uninstalled":
         assert not p.exists() and not p.is_symlink(), ("still present after uninstall", rel)
     trace = (base_arg / "trace").read_text()
     assert "launchctl unsetenv GARNET_GL_ZINK" in trace, trace
+elif mode == "add-afmf-payload":
+    import json
+    variant = sys.argv[3] if len(sys.argv) > 3 else "valid"
+    afmf_dir = payload / "optional/afmf"
+    shutil.rmtree(afmf_dir, ignore_errors=True)
+    afmf_dir.mkdir(parents=True, exist_ok=True)
+    dylib_bytes = b"afmf-layer-v2-fixture\n" if variant == "v2" else b"afmf-layer-fixture\n"
+    (afmf_dir / "libgarnet_afmf_layer.dylib").write_bytes(dylib_bytes)
+    doc = {
+        "file_format_version": "1.2.0",
+        "layer": {
+            "name": "VK_LAYER_GARNET_afmf",
+            "type": "GLOBAL",
+            "library_path": "/usr/local/lib/libgarnet_afmf_layer.dylib",
+            "api_version": "1.4.304",
+            "implementation_version": "1",
+            "description": "Garnet optical-flow frame generation layer",
+            "functions": {
+                "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion",
+                "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
+                "vkGetDeviceProcAddr": "vkGetDeviceProcAddr",
+            },
+            "disable_environment": {"GARNET_AFMF": "0"},
+        },
+    }
+    if variant == "bad-path":
+        doc["layer"]["library_path"] = "/Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libgarnet_afmf_layer.dylib"
+    elif variant == "bad-name":
+        doc["layer"]["name"] = "VK_LAYER_OTHER_afmf"
+    elif variant == "bad-disable":
+        doc["layer"]["disable_environment"] = {"GARNET_AFMF": "0", "OTHER": "1"}
+    elif variant == "bad-disable-type":
+        doc["layer"]["disable_environment"] = {"GARNET_AFMF": 0}
+    if variant == "bad-json":
+        (afmf_dir / "garnet_afmf_layer.json").write_text('{"layer": {"name": "VK_LAYER_GARNET_afmf"\n')
+    else:
+        (afmf_dir / "garnet_afmf_layer.json").write_text(json.dumps(doc, indent=2) + "\n")
+    write_checksums(payload)
+    if variant == "symlink-payload":
+        os.symlink("libgarnet_afmf_layer.dylib", afmf_dir / "extra-link.dylib")
+elif mode == "check-afmf-installed":
+    lib_dst = root / "usr/local/lib/libgarnet_afmf_layer.dylib"
+    json_dst = root / "usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json"
+    assert lib_dst.is_file() and not lib_dst.is_symlink(), "missing AFMF dylib"
+    assert json_dst.is_file() and not json_dst.is_symlink(), "missing AFMF manifest"
+    assert lib_dst.read_bytes() == (payload / "optional/afmf/libgarnet_afmf_layer.dylib").read_bytes()
+    assert json_dst.read_bytes() == (payload / "optional/afmf/garnet_afmf_layer.json").read_bytes()
+    for d in (
+        root / "usr/local",
+        root / "usr/local/lib",
+        root / "usr/local/share",
+        root / "usr/local/share/vulkan",
+        root / "usr/local/share/vulkan/implicit_layer.d",
+    ):
+        assert_mode(d, 0o755)
+    assert_mode(lib_dst, 0o755)
+    assert_mode(json_dst, 0o644)
+    trace = (base_arg / "trace").read_text()
+    assert f"codesign --verify --strict {payload / 'optional/afmf/libgarnet_afmf_layer.dylib'}" in trace, trace
+    assert f"chown root:wheel {lib_dst}.garnet-next." in trace, trace
+    assert f"chown root:wheel {json_dst}.garnet-next." in trace, trace
+elif mode == "check-afmf-uninstalled":
+    for rel in (
+        "usr/local/lib/libgarnet_afmf_layer.dylib",
+        "usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json",
+    ):
+        p = root / rel
+        assert not p.exists() and not p.is_symlink(), ("AFMF path left after uninstall", rel)
+    backup, = backups_root.glob("uninstall.*")
+    assert any(path.name.endswith("-libgarnet_afmf_layer.dylib") for path in backup.rglob("*")), "AFMF dylib not backed up"
+    assert any(path.name.endswith("-garnet_afmf_layer.json") for path in backup.rglob("*")), "AFMF manifest not backed up"
+elif mode == "set-manifest-target":
+    silicon, pci_ids, chips = sys.argv[3], sys.argv[4], sys.argv[5]
+    manifest = payload / "MANIFEST.txt"
+    text = manifest.read_text()
+    text += f"TARGET_SILICON={silicon}\nTARGET_PCI_IDS={pci_ids}\nCHIPS={chips}\n"
+    manifest.write_text(text)
+    fw = payload / "firmware"
+    if fw.is_dir():
+        blob = fw / "psp_14_0_3_sos.bin"
+        blob.write_bytes(b"navi48-firmware-blob-fixture")
+        lines = []
+        for f in sorted(fw.glob("*.bin")):
+            lines.append(f"{sha(f)}  {f.name}\n")
+        (fw / "manifest.sha256").write_text("".join(lines))
+    write_checksums(payload)
+elif mode == "add-hdau-payload":
+    ver = sys.argv[3] if len(sys.argv) > 3 else "0.0.673"
+    variant = sys.argv[4] if len(sys.argv) > 4 else "valid"
+    hdau_libs = {"com.apple.iokit.IOPCIFamily": "2.9", "com.apple.kpi.iokit": "20.0.0"}
+    if variant == "lilu-dep":
+        hdau_libs[lilu_id] = "1.7.2"
+    target = payload / "GarnetHDAU.kext"
+    shutil.rmtree(target, ignore_errors=True)
+    kext(target, "org.garnet.hdau", "GarnetHDAU", ver, hdau_libs)
+    write_checksums(payload)
+elif mode == "add-bootkc-hdau-payload":
+    ver = sys.argv[3] if len(sys.argv) > 3 else "0.2.1"
+    variant = sys.argv[4] if len(sys.argv) > 4 else "valid"
+    bk = payload / "optional/bootkc"
+    hdau_libs = {"com.apple.iokit.IOPCIFamily": "2.9", "com.apple.kpi.iokit": "20.0.0"}
+    if variant == "lilu-dep":
+        hdau_libs[lilu_id] = "1.7.2"
+    target = bk / "GarnetHDAU.kext"
+    shutil.rmtree(target, ignore_errors=True)
+    kext(target, "org.garnet.hdau", "GarnetHDAU", ver, hdau_libs)
+    if variant != "missing-latebind":
+        p = target / "Contents/Info.plist"
+        info = load(p)
+        info["GarnetBootKCLateBind"] = True
+        dump(p, info)
+    if variant == "garnet-lilu-dep":
+        gp = bk / garnet / "Contents/Info.plist"
+        ginfo = load(gp)
+        ginfo.setdefault("OSBundleLibraries", {})[lilu_id] = "1.7.2"
+        dump(gp, ginfo)
+    write_checksums(payload)
+elif mode == "add-smc-payload":
+    variant = sys.argv[3] if len(sys.argv) > 3 else "valid"
+    smc_libs = {
+        lilu_id: "1.7.2",
+        "as.vit9696.VirtualSMC": "1.3.8",
+        "com.apple.kpi.bsd": "20.0",
+        "com.apple.kpi.iokit": "20.0",
+        "com.apple.kpi.libkern": "20.0",
+        "com.apple.kpi.mach": "20.0",
+    }
+    if variant == "forbidden-garnet-dep":
+        smc_libs[garnet_id] = "0.2.6"
+    elif variant == "non-whitelisted-lib":
+        smc_libs["com.example.other"] = "1.0.0"
+    elif variant == "missing-lilu-lib":
+        smc_libs.pop(lilu_id)
+    elif variant == "missing-vsmc-lib":
+        smc_libs.pop("as.vit9696.VirtualSMC")
+    target = payload / "optional/SMCGarnetGPU.kext"
+    shutil.rmtree(target, ignore_errors=True)
+    kext(target, "org.garnet.smc", "SMCGarnetGPU", "0.2.6", smc_libs)
+    write_checksums(payload)
+elif mode == "add-virtualsmc-to-esp":
+    order = sys.argv[3] if len(sys.argv) > 3 else "after-lilu"
+    kext(esp / "Kexts/VirtualSMC.kext", "as.vit9696.VirtualSMC", "VirtualSMC", "1.3.8")
+    cfg = load(config_path)
+    entries = [item for item in cfg["Kernel"]["Add"] if item["BundlePath"] != "VirtualSMC.kext"]
+    if order == "before-lilu":
+        entries.insert(0, entry("VirtualSMC.kext", True))
+    else:
+        lilu_idx = next((i for i, item in enumerate(entries) if item["BundlePath"] == "Lilu.kext"), 0)
+        entries.insert(lilu_idx + 1, entry("VirtualSMC.kext", True))
+    cfg["Kernel"]["Add"] = entries
+    dump(config_path, cfg)
+    shutil.copy2(config_path, base_arg / "config-before.plist")
+elif mode == "check-hdau-smc-auxkc":
+    smc_expected = sys.argv[3] if len(sys.argv) > 3 else "enabled"
+    assert (root / "Library/Extensions/GarnetHDAU.kext/Contents/MacOS/GarnetHDAU").is_file()
+    assert not (root / "Library/Extensions/SMCGarnetGPU.kext").exists()
+    assert not (esp / "Kexts/GarnetHDAU.kext").exists()
+    assert (esp / "Kexts/SMCGarnetGPU.kext/Contents/MacOS/SMCGarnetGPU").is_file()
+    ids = aux_ids()
+    assert set(ids) == {garnet_id, "org.garnet.hdau", accel_id, "com.example.foreign"}, ids
+    entries = config_entries()
+    assert not by_name(entries, "GarnetHDAU.kext"), entries
+    smc_entries = by_name(entries, "SMCGarnetGPU.kext")
+    assert len(smc_entries) == 1, entries
+    if smc_expected == "enabled":
+        assert smc_entries[0]["Enabled"] is True, smc_entries[0]
+        vsmc_idx = next(i for i, item in enumerate(entries) if item["BundlePath"] == "VirtualSMC.kext")
+        smc_idx = next(i for i, item in enumerate(entries) if item["BundlePath"] == "SMCGarnetGPU.kext")
+        assert smc_idx == vsmc_idx + 1, (vsmc_idx, smc_idx, [e["BundlePath"] for e in entries])
+        assert smc_entries[0]["MinKernel"] == "20.0.0" and smc_entries[0]["MaxKernel"] == "25.99.99", smc_entries[0]
+    else:
+        assert smc_entries[0]["Enabled"] is False, smc_entries[0]
+elif mode == "check-hdau-smc-bootkc":
+    assert (esp / "Kexts/GarnetHDAU.kext/Contents/MacOS/GarnetHDAU").is_file()
+    assert (esp / "Kexts/SMCGarnetGPU.kext/Contents/MacOS/SMCGarnetGPU").is_file()
+    assert not (root / "Library/Extensions/GarnetHDAU.kext").exists()
+    assert not (root / "Library/Extensions/SMCGarnetGPU.kext").exists()
+    entries = config_entries()
+    enabled_names = [item["BundlePath"] for item in entries if item.get("Enabled") is True]
+    assert enabled_names == [
+        "Lilu.kext",
+        "AMFIAnchor.kext",
+        "GarnetAnchorInjector.kext",
+        "WhateverGreen.kext",
+        "VirtualSMC.kext",
+        "SMCGarnetGPU.kext",
+        "GarnetPCIBarCompat.kext",
+        "Garnet.kext",
+        "GarnetHDAU.kext",
+        "GarnetAccel.kext",
+    ], enabled_names
+    h_ent = by_name(entries, "GarnetHDAU.kext")[0]
+    assert h_ent["MinKernel"] == "24.0.0" and h_ent["MaxKernel"] == "25.99.99", h_ent
+elif mode == "check-hdau-smc-uninstalled":
+    assert not (root / "Library/Extensions/GarnetHDAU.kext").exists()
+    assert not (esp / "Kexts/GarnetHDAU.kext").exists()
+    assert not (esp / "Kexts/SMCGarnetGPU.kext").exists()
+    entries = config_entries()
+    assert not by_name(entries, "GarnetHDAU.kext"), entries
+    assert not by_name(entries, "SMCGarnetGPU.kext"), entries
+    assert by_name(entries, "Lilu.kext"), entries
+    assert (esp / "Kexts/Lilu.kext").is_dir()
+    if (esp / "Kexts/VirtualSMC.kext").exists():
+        assert by_name(entries, "VirtualSMC.kext"), entries
 else:
     sys.exit("unknown assertion mode: " + mode)
 PY
@@ -1205,17 +1493,17 @@ case_macos_version_gate() {
     unset RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
     assert_check_unchanged
 
-    fresh macos-15x-rejected
+    fresh macos-15x-accepted
     before_check
     export RDNA4_DEPLOY_TEST_PRODUCT=15.7.1 RDNA4_DEPLOY_TEST_BUILD=24G100
-    expect_failure 'Unsupported macOS version: 15.7.1' deploy install --check
+    deploy install --check
     unset RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
     assert_check_unchanged
 
     fresh macos-empty-build-rejected
     before_check
     export RDNA4_DEPLOY_TEST_PRODUCT=26.6.2 RDNA4_DEPLOY_TEST_BUILD=""
-    expect_failure 'Expected macOS 26.x with build version' deploy install --check
+    expect_failure 'Expected macOS 15.x or 26.x with build version' deploy install --check
     unset RDNA4_DEPLOY_TEST_PRODUCT RDNA4_DEPLOY_TEST_BUILD
     assert_check_unchanged
 }
@@ -1302,12 +1590,27 @@ case_bootkc_check() {
 case_bootkc_install_full_sip() {
     fresh bootkc-install
     check add-bootkc-payload valid
+    check add-payload-audio-opencl
     deploy install --mode bootkc
     ! grep -Fq 'Installation failed' "$base/output"
     grep -Fq 'mode=bootkc' "$base/output"
     check check-bootkc-installed
+    cmp "$base/payload/optional/opencl/libgarnetopencl.dylib" "$base/root/usr/local/lib/libgarnetopencl.dylib"
+    cmp "$base/payload/optional/opencl/garnet.icd" "$base/root/etc/OpenCL/vendors/garnet.icd"
+    cmp "$base/payload/optional/GarnetDisplayAudio.driver/Contents/MacOS/GarnetDisplayAudio" \
+        "$base/root/Library/Audio/Plug-Ins/HAL/GarnetDisplayAudio.driver/Contents/MacOS/GarnetDisplayAudio"
+    check check-audio-opencl-modes
+    chmod 700 "$base/root/etc/OpenCL" "$base/root/etc/OpenCL/vendors"
+    deploy install --mode bootkc
+    check check-audio-opencl-modes
 }
 case_bootkc_rejections() {
+    fresh bootkc-unsigned-userspace
+    check add-bootkc-payload unsigned-userspace
+    before_check
+    expect_failure 'Full SIP BootKC mode requires a CA-signed payload' deploy install --check --mode bootkc
+    assert_check_unchanged
+
     fresh bootkc-missing-latebind
     check add-bootkc-payload missing-latebind
     before_check
@@ -1663,6 +1966,514 @@ case_cpu_x86_64_v3_gate() {
     grep -Fq 'PREFLIGHT PASS' "$base/output"
 }
 
+case_auxkc_amfianchor_and_optin_bootargs() {
+    fresh auxkc-amfianchor-optin
+    check add-bootkc-payload valid
+    python3 - "$base" "$guid" <<'PY'
+import plistlib, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+guid = sys.argv[2]
+cfg_path = base / "root/ESP/EFI/OC/config.plist"
+doc = plistlib.loads(cfg_path.read_bytes())
+doc["NVRAM"]["Add"][guid]["boot-args"] = "-v keepsyms=1 garnet-pat-wc=1 garnet-s3=1 garnet-vrr=1 navi48-stage=17 amfi=0x80"
+cfg_path.write_bytes(plistlib.dumps(doc))
+PY
+    deploy install --check --mode auxkc
+    boot_line=$(grep '^BOOT_ARGS=' "$base/output")
+    case " ${boot_line#BOOT_ARGS=} " in
+        *" amfi=0x80 "*) echo "FAIL: auxkc with AMFIAnchor injected amfi=0x80: $boot_line" >&2; return 1 ;;
+    esac
+    case " ${boot_line#BOOT_ARGS=} " in
+        *" garnet-pat-wc=1 "*) ;;
+        *) echo "FAIL: user opt-in garnet-pat-wc=1 was stripped: $boot_line" >&2; return 1 ;;
+    esac
+    case " ${boot_line#BOOT_ARGS=} " in
+        *" garnet-s3=1 "*) ;;
+        *) echo "FAIL: user opt-in garnet-s3=1 was stripped: $boot_line" >&2; return 1 ;;
+    esac
+    case " ${boot_line#BOOT_ARGS=} " in
+        *" garnet-vrr=1 "*) ;;
+        *) echo "FAIL: user opt-in garnet-vrr=1 was stripped: $boot_line" >&2; return 1 ;;
+    esac
+    case " ${boot_line#BOOT_ARGS=} " in
+        *" navi48-stage=17 "*) echo "FAIL: legacy navi48-stage=17 not stripped: $boot_line" >&2; return 1 ;;
+    esac
+    deploy install --check --mode auxkc --reset-boot-args
+    boot_reset=$(grep '^BOOT_ARGS=' "$base/output")
+    case " ${boot_reset#BOOT_ARGS=} " in
+        *" garnet-pat-wc=1 "*|*" amfi=0x80 "*)
+            echo "FAIL: --reset-boot-args left garnet-* or amfi=0x80: $boot_reset" >&2; return 1 ;;
+    esac
+}
+
+case_afmf_install_and_uninstall() {
+    fresh afmf-install-uninstall
+    check add-afmf-payload valid
+    mkdir -p "$base/root/usr/local/share/vulkan"
+    chmod 700 "$base/root/usr/local" "$base/root/usr/local/share" "$base/root/usr/local/share/vulkan"
+    before_check
+    deploy install --check
+    assert_check_unchanged
+    grep -Fq "AFMF_LIB_INSTALL=$base/root/usr/local/lib/libgarnet_afmf_layer.dylib" "$base/output"
+    grep -Fq "AFMF_MANIFEST_INSTALL=$base/root/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" "$base/output"
+
+    deploy install
+    check installed with-lilu
+    check check-afmf-installed
+
+    before_check
+    deploy uninstall --check
+    assert_check_unchanged
+    grep -Fq "REMOVE=$base/root/usr/local/lib/libgarnet_afmf_layer.dylib" "$base/output"
+    grep -Fq "REMOVE=$base/root/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" "$base/output"
+
+    deploy uninstall
+    check uninstalled
+    check check-afmf-uninstalled
+}
+
+case_afmf_rejections_and_rollback() {
+    local bad_variant
+    for bad_variant in bad-path bad-name bad-disable bad-disable-type bad-json; do
+        fresh "afmf-$bad_variant"
+        check add-afmf-payload "$bad_variant"
+        before_check
+        expect_failure 'Invalid optional/afmf/garnet_afmf_layer.json manifest' deploy install --check
+        assert_check_unchanged
+    done
+
+    fresh afmf-symlink-payload
+    check add-afmf-payload symlink-payload
+    before_check
+    expect_failure 'Refusing symbolic link inside optional/afmf payload' deploy install --check
+    assert_check_unchanged
+
+    fresh afmf-symlink-target-lib
+    check add-afmf-payload valid
+    mkdir -p "$base/root/usr/local/lib" "$base/outside"
+    printf 'keep\n' > "$base/outside/lib.dylib"
+    ln -s "$base/outside/lib.dylib" "$base/root/usr/local/lib/libgarnet_afmf_layer.dylib"
+    before_check
+    expect_failure 'Refusing symbolic-link AFMF install path' deploy install --check
+    assert_check_unchanged
+    [ "$(cat "$base/outside/lib.dylib")" = keep ]
+
+    fresh afmf-symlink-target-dir
+    check add-afmf-payload valid
+    mkdir -p "$base/root/usr/local/share/vulkan" "$base/outside-dir"
+    ln -s "$base/outside-dir" "$base/root/usr/local/share/vulkan/implicit_layer.d"
+    before_check
+    expect_failure 'Refusing symbolic-link AFMF install path' deploy install --check
+    assert_check_unchanged
+
+    fresh afmf-target-is-directory
+    check add-afmf-payload valid
+    mkdir -p "$base/root/usr/local/lib/libgarnet_afmf_layer.dylib"
+    printf 'keep\n' > "$base/root/usr/local/lib/libgarnet_afmf_layer.dylib/sentinel"
+    before_check
+    expect_failure 'Refusing non-regular AFMF install target' deploy install --check
+    assert_check_unchanged
+    before
+    expect_failure 'Refusing non-regular AFMF install target' deploy install
+    check snapshot > "$base/after"
+    cmp "$base/before" "$base/after"
+
+    fresh afmf-parent-is-file
+    check add-afmf-payload valid
+    mkdir -p "$base/root/usr/local/share"
+    printf 'not-a-dir\n' > "$base/root/usr/local/share/vulkan"
+    before_check
+    expect_failure 'Refusing non-directory AFMF install parent path' deploy install --check
+    assert_check_unchanged
+
+    fresh afmf-install-rollback
+    check add-afmf-payload valid
+    before
+    export RDNA4_DEPLOY_STUB_FAIL=sync
+    expect_failure 'Installation failed (exit 9)' deploy install
+    unset RDNA4_DEPLOY_STUB_FAIL
+    check rollback 'Library/Application Support/Garnet/backups'
+    [ ! -e "$base/root/usr/local/lib/libgarnet_afmf_layer.dylib" ]
+    [ ! -e "$base/root/usr/local/share/vulkan/implicit_layer.d/garnet_afmf_layer.json" ]
+
+    fresh afmf-upgrade-and-uninstall-rollback
+    check add-afmf-payload valid
+    deploy install
+    check check-afmf-installed
+    rm -rf "$base/root/Library/Application Support/Garnet/backups"
+    check add-afmf-payload v2
+    before
+    export RDNA4_DEPLOY_STUB_FAIL=sync
+    expect_failure 'Installation failed (exit 9)' deploy install
+    unset RDNA4_DEPLOY_STUB_FAIL
+    check rollback 'Library/Application Support/Garnet/backups'
+    [ "$(cat "$base/root/usr/local/lib/libgarnet_afmf_layer.dylib")" = 'afmf-layer-fixture' ]
+
+    check add-afmf-payload valid
+    before
+    export RDNA4_DEPLOY_STUB_FAIL=sync
+    expect_failure 'Uninstall failed (exit 9)' deploy uninstall
+    unset RDNA4_DEPLOY_STUB_FAIL
+    check rollback 'Library/Application Support/Garnet/backups/uninstall.*'
+    check check-afmf-installed
+}
+case_post_install_watchdog_nvram_arming() {
+    local wd_key='6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog'
+
+    # 1. Test sysroot without GARNET_NVRAM_BIN never calls nvram and logs a non-fatal warning.
+    fresh watchdog-sysroot-skip
+    unset GARNET_NVRAM_BIN
+    deploy install
+    grep -Fq 'INSTALLED ' "$base/output"
+    grep -Fq 'WARN: skipping one-shot boot watchdog NVRAM arming on test sysroot' "$base/output"
+    ! grep -Fq 'nvram ' "$base/trace"
+
+    # 2. --check dry-run never invokes nvram even when GARNET_NVRAM_BIN is provided.
+    fresh watchdog-check-no-nvram
+    GARNET_NVRAM_BIN="$work/bin/nvram" deploy install --check
+    grep -Fq 'PREFLIGHT PASS' "$base/output"
+    ! grep -Fq 'nvram ' "$base/trace"
+
+    # 3. AuxKC install arms GarnetBootWatchdog=1 once committed.
+    fresh watchdog-arm-auxkc
+    GARNET_NVRAM_BIN="$work/bin/nvram" deploy install
+    grep -Fq 'INSTALLED ' "$base/output"
+    grep -Fq "watchdog: armed one-shot post-install watchdog (${wd_key}=1)" "$base/output"
+    grep -Fqx "nvram ${wd_key}=1" "$base/trace"
+
+    # 4. BootKC install also arms GarnetBootWatchdog=1 once committed.
+    fresh watchdog-arm-bootkc
+    check add-bootkc-payload valid
+    GARNET_NVRAM_BIN="$work/bin/nvram" deploy install --mode bootkc
+    grep -Fq 'mode=bootkc' "$base/output"
+    grep -Fqx "nvram ${wd_key}=1" "$base/trace"
+
+    # 5. Unsupported/failing NVRAM write is non-fatal (keeps install committed and emits warning).
+    fresh watchdog-nvram-fail-nonfatal
+    RDNA4_DEPLOY_STUB_FAIL=nvram GARNET_NVRAM_BIN="$work/bin/nvram" deploy install
+    grep -Fq 'INSTALLED ' "$base/output"
+    grep -Fq "WARN: failed to arm one-shot boot watchdog NVRAM (${wd_key}=1); continuing" "$base/output"
+    grep -Fqx "nvram ${wd_key}=1" "$base/trace"
+
+    # 6. Rolled-back install never writes GarnetBootWatchdog=1.
+    fresh watchdog-rollback-no-nvram
+    before
+    RDNA4_DEPLOY_STUB_FAIL=sync GARNET_NVRAM_BIN="$work/bin/nvram" \
+        expect_failure 'Installation failed (exit 9)' deploy install
+    ! grep -Fq 'nvram ' "$base/trace"
+
+    # 7. Parked watchdog (>= 2) overwritten to 1 succeeds when readback confirms 1.
+    fresh watchdog-unpark-ok
+    RDNA4_DEPLOY_TEST_NVRAM_INITIAL="$(printf '%s\t2' "$wd_key")" \
+        GARNET_NVRAM_BIN="$work/bin/nvram" deploy install
+    grep -Fq "watchdog: armed one-shot post-install watchdog (${wd_key}=1)" "$base/output"
+    ! grep -Fq 'still PARKED' "$base/output"
+
+    # 8. Parked watchdog (>= 2) with failing nvram write surfaces explicit ERROR + watchdog reset hint.
+    fresh watchdog-parked-write-fail
+    RDNA4_DEPLOY_TEST_NVRAM_INITIAL="$(printf '%s\t2' "$wd_key")" \
+        RDNA4_DEPLOY_STUB_FAIL=nvram GARNET_NVRAM_BIN="$work/bin/nvram" deploy install
+    grep -Fq 'INSTALLED ' "$base/output"
+    grep -Fq "ERROR: boot watchdog is still PARKED in NVRAM (${wd_key}=2)" "$base/output"
+    grep -Fq 'sudo garnetctl watchdog reset' "$base/output"
+
+    # 9. Parked watchdog (>= 2) with silent write no-op is caught by readback.
+    fresh watchdog-parked-readback-fail
+    RDNA4_DEPLOY_TEST_NVRAM_INITIAL="$(printf '%s\t2' "$wd_key")" \
+        RDNA4_DEPLOY_STUB_FAIL=nvram-write-noop GARNET_NVRAM_BIN="$work/bin/nvram" deploy install
+    grep -Fq 'INSTALLED ' "$base/output"
+    grep -Fq "ERROR: boot watchdog is still PARKED in NVRAM (${wd_key}=2)" "$base/output"
+    grep -Fq 'sudo garnetctl watchdog reset' "$base/output"
+}
+
+case_uninstall_clears_watchdog_nvram() {
+    local wd_key='6E727447-6172-4E65-9452-65636F766572:GarnetBootWatchdog'
+    local act_key='6E727447-6172-4E65-9452-65636F766572:GarnetRecoverAction'
+    local esp_key='6E727447-6172-4E65-9452-65636F766572:GarnetRecoverEspStatus'
+
+    # 1. --check never invokes nvram even when GARNET_NVRAM_BIN is provided.
+    fresh uninstall-wd-check
+    deploy install
+    : > "$base/trace"
+    GARNET_NVRAM_BIN="$work/bin/nvram" deploy uninstall --check
+    ! grep -Fq 'nvram ' "$base/trace"
+
+    # 2. Test sysroot without GARNET_NVRAM_BIN never calls nvram.
+    fresh uninstall-wd-sysroot-skip
+    deploy install
+    : > "$base/trace"
+    unset GARNET_NVRAM_BIN
+    deploy uninstall
+    grep -Fq 'UNINSTALLED ' "$base/output"
+    ! grep -Fq 'nvram ' "$base/trace"
+
+    # 3. --legacy-only keeps current Garnet install and never deletes watchdog/recovery NVRAM keys.
+    fresh uninstall-wd-legacy-only
+    deploy install
+    : > "$base/trace"
+    GARNET_NVRAM_BIN="$work/bin/nvram" deploy uninstall --legacy-only
+    grep -Fq 'UNINSTALLED legacy_only=1' "$base/output"
+    ! grep -Fq 'nvram ' "$base/trace"
+
+    # 4. Normal uninstall after commit deletes all 3 NVRAM keys.
+    fresh uninstall-wd-clear
+    deploy install
+    : > "$base/trace"
+    rm -f "$base/trace.nvram-state" "$base/trace.nvram-state.init"
+    RDNA4_DEPLOY_TEST_NVRAM_INITIAL="$(printf '%s\t2\n%s\tuninstall\n%s\tok' "$wd_key" "$act_key" "$esp_key")" \
+        GARNET_NVRAM_BIN="$work/bin/nvram" deploy uninstall
+    grep -Fq 'UNINSTALLED legacy_only=0' "$base/output"
+    grep -Fq 'watchdog: cleared GarnetBootWatchdog and recovery NVRAM keys (best-effort)' "$base/output"
+    grep -Fqx "nvram -d ${wd_key}" "$base/trace"
+    grep -Fqx "nvram -d ${act_key}" "$base/trace"
+    grep -Fqx "nvram -d ${esp_key}" "$base/trace"
+
+    # 5. Rolled-back uninstall never clears NVRAM keys.
+    fresh uninstall-wd-rollback
+    deploy install
+    : > "$base/trace"
+    before
+    RDNA4_DEPLOY_STUB_FAIL=sync GARNET_NVRAM_BIN="$work/bin/nvram" \
+        expect_failure 'Uninstall failed (exit 9)' deploy uninstall
+    ! grep -Fq 'nvram ' "$base/trace"
+}
+
+case_rdna4_navi48_no_flag_install() {
+    # Unified RDNA 4 and Navi 48 payloads (covering RX 9060 XT 8/16 GB, RX 9070 XT 0xC0, and RX 9070 GRE 0xC2)
+    # install cleanly in both AuxKC and BootKC modes without any experimental flag.
+    fresh rdna4-auxkc-no-flag
+    check set-manifest-target rdna4 '1002:7590,1002:7550,1002:7551' 'navi48 navi44'
+    before_check
+    deploy install --check
+    assert_check_unchanged
+    grep -Fq 'PREFLIGHT PASS' "$base/output"
+    deploy install
+    check installed with-lilu
+    grep -Fqx 'TARGET_SILICON=rdna4' "$base/root/Library/Application Support/Garnet/native/MANIFEST.txt"
+    grep -Fqx 'TARGET_PCI_IDS=1002:7590,1002:7550,1002:7551' "$base/root/Library/Application Support/Garnet/native/MANIFEST.txt"
+
+    fresh navi48-bootkc-no-flag
+    check add-bootkc-payload valid
+    check set-manifest-target navi48 '1002:7550,1002:7551' 'navi48'
+    before_check
+    deploy install --check --mode bootkc
+    assert_check_unchanged
+    grep -Fq 'PREFLIGHT PASS' "$base/output"
+    grep -Fq 'FIRMWARE_INSTALL=' "$base/output"
+    deploy install --mode bootkc
+    check check-bootkc-installed
+    [ -f "$base/root/Library/Application Support/Garnet/firmware/psp_14_0_3_sos.bin" ]
+    grep -Fqx 'TARGET_SILICON=navi48' "$base/root/Library/Application Support/Garnet/native/MANIFEST.txt"
+    grep -Fqx 'TARGET_PCI_IDS=1002:7550,1002:7551' "$base/root/Library/Application Support/Garnet/native/MANIFEST.txt"
+}
+
+case_bootkc_sip_gpubundles_gate() {
+    fresh bootkc-sip-gate
+    check add-bootkc-payload valid
+
+    local sip_bin="$base/sip-stubs"
+    mkdir -p "$sip_bin"
+    cat > "$sip_bin/csrutil" <<'SH'
+#!/usr/bin/env bash
+printf '%b' "${GARNET_TEST_CSRUTIL_OUT:-}"
+SH
+    cat > "$sip_bin/ioreg" <<'SH'
+#!/usr/bin/env bash
+printf '%b' "${GARNET_TEST_IOREG_OUT:-}"
+SH
+    chmod 700 "$sip_bin/csrutil" "$sip_bin/ioreg"
+
+    # 1. Full SIP (0x00000000) blocks BootKC --check and install cleanly with zero disk writes.
+    before_check
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        expect_failure 'Full SIP protects /Library/GPUBundles (SF_RESTRICTED)' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        expect_failure 'csr-active-config 0x0002 or 0x0003' \
+        deploy install --mode bootkc
+    assert_check_unchanged
+
+    # 2. Kext-only unlock (0x0001) still has Filesystem Protections enabled -> blocked.
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: unknown (Custom Configuration).\n\tKext Signing: disabled\n\tFilesystem Protections: enabled\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <01000000>\n' \
+        expect_failure 'Full SIP protects /Library/GPUBundles (SF_RESTRICTED)' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    # 3. FS-only unlock (0x0002 via ioreg alone) allows BootKC install.
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <02000000>\n' \
+        deploy install --mode bootkc
+    check check-bootkc-installed
+
+    # 4. Full SIP blocks uninstall when /Library/GPUBundles/GarnetMetal.bundle is present.
+    before_check
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        expect_failure 'Full SIP protects /Library/GPUBundles (SF_RESTRICTED)' \
+        deploy uninstall
+    assert_check_unchanged
+
+    # 5. FS-only unlock (0x0002 via csrutil Filesystem Protections: disabled) allows uninstall.
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: unknown (Custom Configuration).\n\tKext Signing: enabled\n\tFilesystem Protections: disabled\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <02000000>\n' \
+        deploy uninstall
+    [ ! -e "$base/root/Library/GPUBundles/GarnetMetal.bundle" ]
+    [ ! -e "$base/root/Library/Application Support/Garnet/firmware" ]
+    [ ! -e "$base/root/ESP/EFI/OC/Kexts/Garnet.kext" ]
+    [ ! -e "$base/root/ESP/EFI/OC/Kexts/GarnetAccel.kext" ]
+
+    # 6. Full SIP allows uninstall when no /Library/GPUBundles targets remain.
+    GARNET_CSRUTIL_BIN="$sip_bin/csrutil" \
+    GARNET_IOREG_BIN="$sip_bin/ioreg" \
+    GARNET_TEST_CSRUTIL_OUT='System Integrity Protection status: enabled.\n' \
+    GARNET_TEST_IOREG_OUT='    "csr-active-config" = <00000000>\n' \
+        deploy uninstall
+}
+
+case_hdau_smc_auxkc_install_and_uninstall() {
+    # 1. Without VirtualSMC in config.plist, SMCGarnetGPU.kext is staged with Enabled=false + notice.
+    fresh hdau-smc-auxkc-no-vsmc
+    check add-hdau-payload 0.0.673 valid
+    check add-smc-payload valid
+    before_check
+    deploy install --check
+    assert_check_unchanged
+    grep -Fq 'staged SMCGarnetGPU.kext with Enabled=false' "$base/output"
+    deploy install
+    check check-hdau-smc-auxkc disabled
+
+    # 2. VirtualSMC ordered before Lilu keeps SMCGarnetGPU.kext disabled.
+    fresh hdau-smc-auxkc-bad-vsmc-order
+    check add-virtualsmc-to-esp before-lilu
+    check add-hdau-payload 0.0.673 valid
+    check add-smc-payload valid
+    deploy install
+    check check-hdau-smc-auxkc disabled
+
+    # 3. With Lilu < VirtualSMC enabled, SMCGarnetGPU.kext is auto-enabled right after VirtualSMC.
+    fresh hdau-smc-auxkc-with-vsmc
+    check add-virtualsmc-to-esp after-lilu
+    check add-hdau-payload 0.0.673 valid
+    check add-smc-payload valid
+    deploy install
+    grep -Fq 'enabled SMCGarnetGPU.kext after VirtualSMC.kext' "$base/output"
+    check check-hdau-smc-auxkc enabled
+
+    # 4. Uninstall cleanly removes GarnetHDAU.kext (AuxKC + /L/E) and SMCGarnetGPU.kext (EFI/OC/Kexts + Kernel.Add).
+    deploy uninstall
+    check check-hdau-smc-uninstalled
+    python3 - "$base/root/Library/KernelCollections/AuxiliaryKernelExtensions.kc" <<'PY'
+import plistlib, sys
+ids = {item["CFBundleIdentifier"] for item in plistlib.loads(open(sys.argv[1], "rb").read())["_PrelinkInfoDictionary"]}
+assert ids == {"com.example.foreign"}, ids
+PY
+}
+
+case_hdau_smc_bootkc_install_and_uninstall() {
+    fresh hdau-smc-bootkc
+    check add-bootkc-payload valid
+    check add-virtualsmc-to-esp after-lilu
+    check add-hdau-payload 0.0.673 valid
+    check add-bootkc-hdau-payload 0.2.1 valid
+    check add-smc-payload valid
+    check seed-bootkc-foreign-only-aux
+    before_check
+    deploy install --check --mode bootkc
+    assert_check_unchanged
+    grep -Fq 'BOOTKC_KERNEL_ADD=Garnet.kext GarnetHDAU.kext GarnetAccel.kext' "$base/output"
+
+    deploy install --mode bootkc
+    check check-hdau-smc-bootkc
+
+    deploy uninstall
+    check check-hdau-smc-uninstalled
+}
+
+case_hdau_smc_security_and_version_gates() {
+    # 1. verify_vsmc_plugin_kext rejects org.garnet.* dependency, non-whitelisted library, or missing Lilu/VirtualSMC.
+    fresh smc-reject-garnet-dep
+    check add-smc-payload forbidden-garnet-dep
+    before_check
+    expect_failure 'declaring forbidden Garnet dependency: org.garnet.driver' deploy install --check
+    assert_check_unchanged
+
+    fresh smc-reject-non-whitelisted
+    check add-smc-payload non-whitelisted-lib
+    before_check
+    expect_failure 'declaring non-whitelisted library: com.example.other' deploy install --check
+    assert_check_unchanged
+
+    fresh smc-reject-missing-lilu
+    check add-smc-payload missing-lilu-lib
+    before_check
+    expect_failure 'must declare as.vit9696.Lilu' deploy install --check
+    assert_check_unchanged
+
+    fresh smc-reject-missing-vsmc
+    check add-smc-payload missing-vsmc-lib
+    before_check
+    expect_failure 'must declare as.vit9696.VirtualSMC' deploy install --check
+    assert_check_unchanged
+
+    # 2. verify_bootkc_kext STILL rejects as.vit9696.Lilu on both Garnet.kext and GarnetHDAU.kext.
+    fresh bootkc-garnet-lilu-still-rejected
+    check add-bootkc-payload valid
+    check add-bootkc-hdau-payload 0.2.1 garnet-lilu-dep
+    before_check
+    expect_failure 'Refusing BootKC kext BootKC Garnet.kext that declares forbidden library as.vit9696.Lilu' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    fresh bootkc-hdau-lilu-rejected
+    check add-bootkc-payload valid
+    check add-bootkc-hdau-payload 0.2.1 lilu-dep
+    before_check
+    expect_failure 'Refusing BootKC kext BootKC GarnetHDAU.kext that declares forbidden library as.vit9696.Lilu' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    # 3. AuxKC GarnetHDAU.kext declaring Lilu is also rejected.
+    fresh auxkc-hdau-lilu-rejected
+    check add-hdau-payload 0.0.673 lilu-dep
+    before_check
+    expect_failure 'Payload GarnetHDAU.kext must not declare a Lilu dependency' deploy install --check
+    assert_check_unchanged
+
+    # 4. CFBundleVersion lockstep mismatch between Garnet.kext and GarnetHDAU.kext fails in both AuxKC and BootKC.
+    fresh auxkc-hdau-version-mismatch
+    check add-hdau-payload 0.0.999 valid
+    before_check
+    expect_failure 'Payload Garnet.kext (0.0.673) and GarnetHDAU.kext (0.0.999) CFBundleVersion mismatch' \
+        deploy install --check
+    assert_check_unchanged
+
+    fresh bootkc-hdau-version-mismatch
+    check add-bootkc-payload valid
+    check add-bootkc-hdau-payload 0.2.9 valid
+    before_check
+    expect_failure 'BootKC Garnet.kext (0.2.1) and GarnetHDAU.kext (0.2.9) CFBundleVersion mismatch' \
+        deploy install --check --mode bootkc
+    assert_check_unchanged
+}
+
 base=
 failures=0
 run_case() {
@@ -1725,5 +2536,15 @@ run_case z4-opengl-install-and-uninstall case_opengl_install_and_uninstall
 run_case z5-opengl-java-tool-options-preservation case_opengl_java_tool_options_preservation
 run_case z6-opengl-rejections-and-rollback case_opengl_rejections_and_rollback
 run_case z7-cpu-x86_64-v3-gate case_cpu_x86_64_v3_gate
-printf 'DEPLOY_SUITE cases=42 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
+run_case z8-auxkc-amfianchor-and-optin-bootargs case_auxkc_amfianchor_and_optin_bootargs
+run_case z9-afmf-install-and-uninstall case_afmf_install_and_uninstall
+run_case z10-afmf-rejections-and-rollback case_afmf_rejections_and_rollback
+run_case z11-post-install-watchdog-nvram-arming case_post_install_watchdog_nvram_arming
+run_case z12-rdna4-navi48-no-flag-install case_rdna4_navi48_no_flag_install
+run_case z13-uninstall-clears-watchdog-nvram case_uninstall_clears_watchdog_nvram
+run_case z14-bootkc-sip-gpubundles-gate case_bootkc_sip_gpubundles_gate
+run_case z15-hdau-smc-auxkc-install-and-uninstall case_hdau_smc_auxkc_install_and_uninstall
+run_case z16-hdau-smc-bootkc-install-and-uninstall case_hdau_smc_bootkc_install_and_uninstall
+run_case z17-hdau-smc-security-and-version-gates case_hdau_smc_security_and_version_gates
+printf 'DEPLOY_SUITE cases=52 filter=%s failures=%s hardware_commands=stubbed installation=not_performed\n' "${RDNA4_DEPLOY_TEST_CASE:-all}" "$failures"
 [ "$failures" -eq 0 ]

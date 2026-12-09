@@ -67,9 +67,11 @@ typedef struct {
 bool     gm_seqno_page_attach(gm_seqno_page_t *sp, const gm_grnt_tier_ops_t *ops, uint32_t info_flags);
 void     gm_seqno_page_detach(gm_seqno_page_t *sp);
 uint64_t gm_seqno_page_read_retired(const gm_seqno_page_t *sp, gm_seqno_ring_t ring);
-uint64_t gm_seqno_page_read_emitted(const gm_seqno_page_t *sp, gm_seqno_ring_t ring);
 bool     gm_seqno_page_is_retired(const gm_seqno_page_t *sp, uint64_t tagged_seqno);
 bool     gm_seqno_page_is_faulted(const gm_seqno_page_t *sp, bool *out_hung, bool *out_poisoned);
+bool     gm_seqno_page_shadow_state(const gm_seqno_page_t *sp,
+                                    uint32_t *out_active_count,
+                                    uint64_t *out_bind_gen);
 
 /* ---- Kernel 64-bit timeline syncobj + IRQ async notify (selectors 46..54) ---- */
 typedef struct {

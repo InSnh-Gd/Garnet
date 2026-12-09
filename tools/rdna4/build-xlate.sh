@@ -117,9 +117,10 @@ if [ "${rustc_maj:-0}" -lt 1 ] || { [ "${rustc_maj:-0}" -eq 1 ] && [ "${rustc_mi
     dep_fail "ABI v4 metal2vulkan requires stable rustc >= 1.98 (found ${rustc_ver:-unknown})"
 fi
 
-run_cargo_build() {
-    cd "$SRC"
-    if [ -n "$CARGO_CGU" ]; then
+orig_pwd=$(pwd)
+cd "$SRC"
+if [ -n "$CARGO_CGU" ]; then
+    garnet_opt_run_timed libgarnetxlate.dylib env \
         RUSTC_WRAPPER= \
         CARGO_TARGET_DIR="$OUT/target" \
         MACOSX_DEPLOYMENT_TARGET=12.0 \
@@ -127,19 +128,18 @@ run_cargo_build() {
         CARGO_PROFILE_RELEASE_LTO="$CARGO_LTO" \
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$CARGO_CGU" \
         CARGO_PROFILE_RELEASE_PANIC="$CARGO_PANIC" \
-            cargo build --release -p garnetxlate --target x86_64-apple-darwin >&2
-    else
+        cargo build --release -p garnetxlate --target x86_64-apple-darwin >&2
+else
+    garnet_opt_run_timed libgarnetxlate.dylib env \
         RUSTC_WRAPPER= \
         CARGO_TARGET_DIR="$OUT/target" \
         MACOSX_DEPLOYMENT_TARGET=12.0 \
         CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="$TARGET_RUSTFLAGS" \
         CARGO_PROFILE_RELEASE_LTO="$CARGO_LTO" \
         CARGO_PROFILE_RELEASE_PANIC="$CARGO_PANIC" \
-            cargo build --release -p garnetxlate --target x86_64-apple-darwin >&2
-    fi
-}
-
-garnet_opt_run_timed libgarnetxlate.dylib run_cargo_build
+        cargo build --release -p garnetxlate --target x86_64-apple-darwin >&2
+fi
+cd "$orig_pwd"
 LIB="$OUT/target/x86_64-apple-darwin/release/libgarnetxlate.dylib"
 [ "$(lipo -archs "$LIB")" = x86_64 ] || dep_fail "$LIB is not thin x86_64"
 install_name_tool -id @rpath/libgarnetxlate.dylib "$LIB"

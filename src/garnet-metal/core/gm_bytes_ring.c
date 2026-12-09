@@ -10,8 +10,13 @@ static void gm_bytes_chunk_destroy_now(gm_bytes_pool_t *pool, gm_bytes_chunk_t *
         c->user_tag = NULL;
     }
     if (pool && pool->vkd && pool->vkd->ok) {
-        if (c->vk_buf != VK_NULL_HANDLE && pool->vkd->vk.destroy_buffer) {
-            pool->vkd->vk.destroy_buffer(pool->vkd->dev, c->vk_buf, NULL);
+        if (c->vk_buf != VK_NULL_HANDLE) {
+            if (retire_serial != 0ull && pool->mem_pool) {
+                gm_memory_pool_defer_buffer(pool->mem_pool, c->vk_buf, VK_NULL_HANDLE,
+                                            0ull, 0u, false, retire_serial);
+            } else if (pool->vkd->vk.destroy_buffer) {
+                pool->vkd->vk.destroy_buffer(pool->vkd->dev, c->vk_buf, NULL);
+            }
         }
         c->vk_buf = VK_NULL_HANDLE;
     }
@@ -45,11 +50,22 @@ static gm_bytes_chunk_t *gm_bytes_chunk_create(gm_bytes_pool_t *pool, uint64_t r
         usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     }
 
+    uint32_t qfis[3];
+    uint32_t nqfi = 0u;
+    qfis[nqfi++] = vkd->gfx_qfi;
+    if (vkd->async_compute_on && vkd->compute_qfi != vkd->gfx_qfi)
+        qfis[nqfi++] = vkd->compute_qfi;
+    if (vkd->async_transfer_on && vkd->transfer_qfi != vkd->gfx_qfi &&
+        (!vkd->async_compute_on || vkd->transfer_qfi != vkd->compute_qfi))
+        qfis[nqfi++] = vkd->transfer_qfi;
+    const bool concurrent_q = (nqfi > 1u);
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = (VkDeviceSize)chunk_size,
         .usage = usage,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .sharingMode = concurrent_q ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = concurrent_q ? nqfi : 0u,
+        .pQueueFamilyIndices = concurrent_q ? qfis : NULL,
     };
     VkBuffer vkb = VK_NULL_HANDLE;
     if (vk->create_buffer(vkd->dev, &bci, NULL, &vkb) != VK_SUCCESS || vkb == VK_NULL_HANDLE)
@@ -212,9 +228,18 @@ uint32_t gm_bytes_pool_reap(gm_bytes_pool_t *pool, uint64_t completed_serial) {
 static gm_bytes_chunk_t *gm_bytes_pool_acquire(gm_bytes_pool_t *pool, uint64_t min_bytes,
                                                uint64_t completed_serial) {
     if (!pool || !pool->initialized) return NULL;
+    uint64_t eff_completed = completed_serial;
+    if (pool->mem_pool && pool->mem_pool->poll_extra_fn && gm_lock_tls()->depth == 0u) {
+        uint64_t before_comp = atomic_load_explicit(&pool->mem_pool->completed_serial, memory_order_acquire);
+        pool->mem_pool->poll_extra_fn(pool->mem_pool->poll_extra_ctx);
+        uint64_t after_comp = atomic_load_explicit(&pool->mem_pool->completed_serial, memory_order_acquire);
+        if (after_comp > before_comp && after_comp > eff_completed) {
+            eff_completed = after_comp;
+        }
+    }
     gm_bytes_chunk_t *trim_list = NULL;
     gm_mutex_lock(&pool->mu);
-    (void)gm_bytes_pool_reap_locked(pool, completed_serial, &trim_list);
+    (void)gm_bytes_pool_reap_locked(pool, eff_completed, &trim_list);
 
     gm_bytes_chunk_t **pp = &pool->free_list;
     gm_bytes_chunk_t *best = NULL;

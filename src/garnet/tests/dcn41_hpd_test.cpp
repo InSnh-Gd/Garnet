@@ -539,7 +539,7 @@ void test_hpd_interrupt_dest_routing() {
 	expect(hpd_interrupt_dest_mask(4u) == 0u, "out-of-range HPD pin returns 0 mask");
 
 	MockHpdHw mock;
-	mock.regs[kSeg2 + kSeg2HpdInterruptDest] = 0x00000202u; // Exact UEFI GOP state on RX 9060 XT
+	mock.regs[kSeg2 + kSeg2HpdInterruptDest] = 0x00000202u; // Reference Navi 44 UEFI GOP state
 	const auto r1 = route_hpd_to_host(mock.makeSeg2Hw(), 1u);
 	expect(r1.ok && r1.changed && r1.hostRouted && r1.before == 0x00000202u && r1.after == 0x00000000u,
 	       "route_hpd_to_host clears HPD1/HPD1_RX from 0x0202 -> 0x0000");
@@ -645,6 +645,78 @@ void test_watchdog_tick_and_linkloss_d0() {
 	       "Reason::LinkLoss wakes sink D0 and flags retrain on 0x2000001d");
 }
 
+void test_offline_to_online_gamma_reset_edge() {
+	using namespace rdna4hpd;
+
+	// Benign IRQ_HPD while the link stayed up must not discard Night Shift.
+	const bool benignEdge = hpd_online_edge(true, true, false);
+	expect(!benignEdge, "short HPD while connected is not an offline->online edge");
+	expect(!hpd_should_reset_gamma(true, benignEdge, true, false),
+	       "benign short HPD preserves the live SDR gamma snapshot");
+
+	// A short pulse after an unplug coalesced into the same debounce is a reconnect.
+	const bool coalescedEdge = hpd_online_edge(true, true, true);
+	expect(coalescedEdge, "short HPD after a latched disconnect reports an online edge");
+	expect(hpd_should_reset_gamma(true, coalescedEdge, true, false),
+	       "coalesced unplug/replug resets the stale connector gamma");
+
+	// A reconnect already reported as offline is also an online edge.
+	const bool reportedEdge = hpd_online_edge(true, false, false);
+	expect(reportedEdge, "offline -> online report is a reconnect edge");
+	expect(hpd_should_reset_gamma(true, reportedEdge, true, false),
+	       "reported reconnect resets gamma even when DPMS skipped retraining");
+
+	// Long HPD and failed short-HPD recovery always invalidate the old connector state.
+	expect(hpd_should_reset_gamma(true, false, false, false),
+	       "long HPD reconnect resets gamma");
+	expect(hpd_should_reset_gamma(true, false, true, true),
+	       "short HPD link recovery resets gamma");
+
+	// Unplug itself must leave the fade-to-black table alone; the reset happens online.
+	expect(!hpd_should_reset_gamma(false, false, false, false),
+	       "unplug does not reprogram the disconnected pipe");
+}
+
+void test_healed_hpd_coalescing() {
+	using namespace rdna4hpd;
+
+	// Single short pulse on pin 1 preserves short-pulse flag and senseHigh.
+	uint32_t w = coalesce_healed_hpd_word(0u, 1u, /*isShortPulse=*/true, /*senseHigh=*/true);
+	bool isShort = false, sense = false, sawLow = false;
+	expect(!decode_healed_hpd_slot(w, 0u, &isShort, &sense, &sawLow), "unmodified pin 0 stays empty");
+	expect(decode_healed_hpd_slot(w, 1u, &isShort, &sense, &sawLow) &&
+	       isShort && sense && !sawLow,
+	       "single short pulse decodes as short pulse with senseHigh");
+
+	// Short pulse followed by long pulse upgrades to long pulse (long takes precedence).
+	w = coalesce_healed_hpd_word(w, 1u, /*isShortPulse=*/false, /*senseHigh=*/true);
+	expect(decode_healed_hpd_slot(w, 1u, &isShort, &sense, &sawLow) &&
+	       !isShort && sense && !sawLow,
+	       "short + long coalescing preserves long-pulse precedence");
+
+	// Long pulse followed by short pulse NEVER downgrades back to short pulse.
+	w = coalesce_healed_hpd_word(w, 1u, /*isShortPulse=*/true, /*senseHigh=*/true);
+	expect(decode_healed_hpd_slot(w, 1u, &isShort, &sense, &sawLow) &&
+	       !isShort && sense && !sawLow,
+	       "long + short coalescing keeps long-pulse precedence");
+
+	// Rapid unplug + replug on pin 0 sets sawLow AND latest senseHigh=true with long-pulse precedence.
+	w = coalesce_healed_hpd_word(w, 0u, /*isShortPulse=*/false, /*senseHigh=*/false);
+	w = coalesce_healed_hpd_word(w, 0u, /*isShortPulse=*/true, /*senseHigh=*/true);
+	expect(decode_healed_hpd_slot(w, 0u, &isShort, &sense, &sawLow) &&
+	       !isShort && sense && sawLow,
+	       "coalesced unplug + replug preserves sawLow and upgrades to long-pulse reconnect");
+	// Pin 1 stayed completely untouched while pin 0 coalesced.
+	expect(decode_healed_hpd_slot(w, 1u, &isShort, &sense, &sawLow) && !isShort && sense && !sawLow,
+	       "per-pin coalescing isolates independent HPD pins");
+
+	// Out-of-range pins are safely ignored.
+	const uint32_t beforeBad = w;
+	expect(coalesce_healed_hpd_word(w, kMaxHpdPins, false, true) == beforeBad &&
+	       !decode_healed_hpd_slot(w, kMaxHpdPins, &isShort, &sense, &sawLow),
+	       "out-of-range HPD pin is ignored safely");
+}
+
 }  // namespace
 
 int main() {
@@ -657,6 +729,8 @@ int main() {
 	test_hpd_irq_storm_guard();
 	test_hpd_interrupt_dest_routing();
 	test_watchdog_tick_and_linkloss_d0();
+	test_offline_to_online_gamma_reset_edge();
+	test_healed_hpd_coalescing();
 	std::printf("dcn41_hpd_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }

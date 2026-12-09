@@ -305,7 +305,7 @@ ln -s "libGLESv2.2.dylib" "$OUT_DIR/libGLESv2.dylib"
 # ---------------------------------------------------------------------------
 # 2. Build libGLzink.dylib (OSMesaGetProcAddress shim + opengl-denylist)
 # ---------------------------------------------------------------------------
-"$CC_BIN" -arch x86_64 "-mmacosx-version-min=$MIN_MACOS" -O2 -std=c99 \
+"$CC_BIN" -arch x86_64 "-mmacosx-version-min=$MIN_MACOS" -O2 -std=c11 \
     -Wall -Wextra -Werror -fvisibility=hidden -dynamiclib \
     "$repo/src/garnet-gl/libGLzink.c" \
     "$repo/src/garnet-gl/garnet_gl_denylist.c" \
@@ -353,7 +353,7 @@ ln -s "libglfw.3.dylib" "$OUT_DIR/libglfw.dylib"
 # ---------------------------------------------------------------------------
 # 4. Build garnet-gl-test (OpenGL 4.6 Core offscreen + onscreen self-test)
 # ---------------------------------------------------------------------------
-"$CC_BIN" -arch x86_64 "-mmacosx-version-min=$MIN_MACOS" -O2 -std=c99 \
+"$CC_BIN" -arch x86_64 "-mmacosx-version-min=$MIN_MACOS" -O2 -std=c11 \
     -Wall -Wextra -Werror \
     -c "$repo/src/garnet-gl/garnet_gl_test.c" \
     -o "$WORK/garnet_gl_test.o" >&2

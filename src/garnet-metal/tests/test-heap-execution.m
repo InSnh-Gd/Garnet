@@ -1274,10 +1274,10 @@ static void testDedicatedRequirements(GarnetDevice *device) {
             "preferred-dedicated heap texture leaked its backing");
     resetCounters();
 
-    // Multi-wave MPS/Espresso aliasing on a tight 3.28 MiB heap: small Wave 1 textures
-    // stay alive after -makeAliasable while a larger 2 MiB Wave 2 texture arrives.
-    // Eviction must NOT destroy Wave 1's live VkImage; Wave 1 view creation must succeed,
-    // and backing must reclaim cleanly once both waves release.
+    // Multi-generation MPS/Espresso aliasing on a tight 3.28 MiB heap: small batch-1 textures
+    // stay alive after -makeAliasable while a larger 2 MiB batch-2 texture arrives.
+    // Eviction must NOT destroy batch-1's live VkImage; batch-1 view creation must succeed,
+    // and backing must reclaim cleanly once both batches release.
     RDNA4Heap *mpsHeap = makeHeap(device, 3440640ULL, MTLStorageModePrivate);
     @autoreleasepool {
         NSMutableArray<RDNA4Texture *> *wave1 = [NSMutableArray array];

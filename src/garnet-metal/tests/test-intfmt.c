@@ -1,5 +1,5 @@
 /*
- * test-intfmt.c - Clean-room C11 behavioral tests for gm_texture_format integer
+ * test-intfmt.c - C11 behavioral tests for gm_texture_format integer
  * render target clear saturation, boundary rounding/clamping, NaN handling, and
  * per-channel write-mask mapping.
  */

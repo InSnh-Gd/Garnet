@@ -416,7 +416,7 @@ RDNA4_DNR(RDNA4IOCommandQueue)
     NSError *bErr = nil;
     RDNA4Buffer *nb = [[RDNA4Buffer alloc] initWithDevice:_dev
                                                    length:allocSize
-                                                  options:MTLResourceStorageModeShared | RDNA4_OPT_NOZERO
+                                                  options:MTLResourceStorageModeShared | RDNA4_OPT_NOZERO | RDNA4_OPT_HOST_CACHED
                                                     error:&bErr];
     if (!nb || ![nb contents]) {
         if (err) *err = rdna4_io_err(RDNA4IO_ERR_INTERNAL,

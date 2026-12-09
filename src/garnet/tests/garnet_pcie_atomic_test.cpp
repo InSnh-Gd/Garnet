@@ -63,11 +63,11 @@ constexpr amdgpu::PcieAtomicHop make_root(bool comp32, bool comp64, bool egressB
 
 void test_boot_arg_gate() {
     using namespace amdgpu;
-    expect(!garnet_pcie_atomic_boot_enabled(false, 0u), "absent boot-arg defaults OFF");
-    expect(!garnet_pcie_atomic_boot_enabled(false, 1u), "absent boot-arg with stale value defaults OFF");
-    expect(!garnet_pcie_atomic_boot_enabled(true, 0u), "garnet-pcie-atomic=0 is OFF");
-    expect(!garnet_pcie_atomic_boot_enabled(true, 2u), "garnet-pcie-atomic=2 is OFF (only =1 opts in)");
-    expect(garnet_pcie_atomic_boot_enabled(true, 1u), "garnet-pcie-atomic=1 enables opt-in");
+    expect(garnet_pcie_atomic_boot_enabled(false, 0u), "absent boot-arg defaults ON");
+    expect(garnet_pcie_atomic_boot_enabled(false, 1u), "absent boot-arg with stale value defaults ON");
+    expect(!garnet_pcie_atomic_boot_enabled(true, 0u), "garnet-pcie-atomic=0 disables");
+    expect(garnet_pcie_atomic_boot_enabled(true, 2u), "garnet-pcie-atomic=2 stays ON");
+    expect(garnet_pcie_atomic_boot_enabled(true, 1u), "garnet-pcie-atomic=1 stays ON");
 }
 
 void test_default_off_zero_writes() {

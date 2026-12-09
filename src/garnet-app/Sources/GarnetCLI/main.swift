@@ -38,6 +38,8 @@ struct GarnetCLI {
                 return try cmdRestoreOC(rest)
             case "dual-display":
                 return try cmdDualDisplay(rest)
+            case "sip":
+                return try cmdSIP(rest)
             case "install":
                 return try cmdInstall(rest)
             case "rebuild-aux":
@@ -68,6 +70,10 @@ struct GarnetCLI {
                 return try cmdPlugin(rest)
             case "fx":
                 return try cmdFX(rest)
+            case "trace":
+                return TraceCLI.run(args: rest)
+            case "fan":
+                return FanCLI.run(args: rest)
             case "export-pcibarcompat":
                 return try cmdExportPCIBarCompat(rest)
             case "export-recovery-tool":
@@ -181,13 +187,24 @@ struct GarnetCLI {
     // MARK: - Subcommands
 
     private static func cmdPreflight(_ args: [String]) throws -> Int32 {
-        let parsed = try parse(args, valueFlags: ["--payload", "--sysroot"], boolFlags: ["--json", "--no-codesign-verify"])
+        let parsed = try parse(args, valueFlags: ["--payload", "--sysroot", "--mode"], boolFlags: ["--json", "--no-codesign-verify"])
+        let installMode: OpenCoreInstallMode
+        if let modeStr = parsed.options["--mode"] {
+            guard let parsedMode = OpenCoreInstallMode.parseCLI(modeStr) else {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid --mode '\(modeStr)' (expected auxkc or bootkc)"
+                ])
+            }
+            installMode = parsedMode
+        } else {
+            installMode = .auxkc
+        }
         let env = buildEnv(sysRoot: parsed.options["--sysroot"])
         let payloadURL = try resolvePayloadURL(explicit: parsed.options["--payload"])
         let verifySig = try resolveSigVerify(noCodesignVerify: parsed.flags.contains("--no-codesign-verify"), env: env)
 
         let verifiedPayload = try PayloadVerifier.verify(payloadURL: payloadURL, runner: env.runner, verifyCodeSignatures: verifySig)
-        let report = PreflightChecker.run(env: env, payloadURL: payloadURL)
+        let report = PreflightChecker.run(env: env, payloadURL: payloadURL, installMode: installMode)
 
         if parsed.flags.contains("--json") {
             struct PayloadAndPreflight: Encodable {
@@ -377,7 +394,7 @@ struct GarnetCLI {
                 }
                 try emitJSON(DualDisplayStatusJSON(runtime: rep.dualDisplay, configPath: configPath, configEnabled: configEnabled))
             } else {
-                print("Dual Display (DP + HDMI, Experimental): \(rep.dualDisplay.summary)")
+                print("Dual Display (DP / HDMI): \(rep.dualDisplay.summary)")
                 if let configPath, let configEnabled {
                     print("OpenCore config (\(configPath)): garnet-dual-display=\(configEnabled ? "1 (enabled)" : "0 (disabled)")")
                 }
@@ -397,12 +414,12 @@ struct GarnetCLI {
             if parsed.flags.contains("--json") {
                 try emitJSON(res)
             } else {
-                print("Experimental Dual Display (DP + HDMI) \(res.enabled ? "ENABLED (garnet-dual-display=1)" : "DISABLED"): \(res.configPath)")
+                print("Dual Display (DP / HDMI) \(res.enabled ? "ENABLED (default)" : "DISABLED (garnet-dual-display=0)"): \(res.configPath)")
                 print("  Backup: \(res.backupPath)")
                 if !res.removedLegacyTokens.isEmpty {
                     print("  Cleaned legacy boot-args: \(res.removedLegacyTokens.joined(separator: " "))")
                 }
-                print("  Reboot required for changes to take effect. Primary DP remains isolated if HDMI is absent or unsupported.")
+                print("  Reboot required for changes to take effect. Primary DP remains isolated if a secondary display is absent or unsupported.")
             }
             return 0
         default:
@@ -412,15 +429,95 @@ struct GarnetCLI {
         }
     }
 
+    private static func cmdSIP(_ args: [String]) throws -> Int32 {
+        guard let sub = args.first else {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "sip requires a subcommand: status, unlock-fs, or lock"
+            ])
+        }
+        if sub == "-h" || sub == "--help" || sub == "help" {
+            print("""
+            Usage: garnetctl sip <subcommand> [options]
+              status [--config <EFI-or-config.plist>] [--sysroot <dir>] [--json]
+                Show live SIP status and optional OpenCore csr-active-config value.
+              unlock-fs --config <EFI-or-config.plist> [--json]
+                Surgically set OpenCore csr-active-config to 0x0002 (unlock Filesystem Protections for /Library/GPUBundles maintenance).
+              lock --config <EFI-or-config.plist> [--json]
+                Surgically re-lock OpenCore csr-active-config to 0x00000000 (Full SIP ON for daily BootKC runtime).
+            """)
+            return 0
+        }
+        let parsed = try parse(Array(args.dropFirst()), valueFlags: ["--config", "--sysroot"], boolFlags: ["--json"])
+        switch sub {
+        case "status":
+            let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+            let sip = env.readSIPStatus()
+            var configPath: String?
+            var configCsrHex: String?
+            if let cfg = parsed.options["--config"] ?? parsed.positional.first {
+                let resolved = try OpenCoreValidator.resolveConfigURL(from: URL(fileURLWithPath: cfg))
+                configPath = resolved.path
+                if let val = try OpenCoreValidator.readCsrActiveConfig(configURL: resolved) {
+                    configCsrHex = String(format: "0x%08x", val)
+                }
+            }
+            if parsed.flags.contains("--json") {
+                struct SIPStatusJSON: Encodable {
+                    let sip: SIPStatusInfo
+                    let configPath: String?
+                    let configCsrActiveConfigHex: String?
+                }
+                try emitJSON(SIPStatusJSON(sip: sip, configPath: configPath, configCsrActiveConfigHex: configCsrHex))
+            } else {
+                print("Live SIP: \(sip.csrActiveConfigHex ?? "unknown") (filesystemProtectionsDisabled=\(sip.filesystemProtectionsDisabled), readyForAuxKC=\(sip.readyForAuxKC))")
+                print("  Detail: \(sip.detail)")
+                if let configPath {
+                    print("  OpenCore config (\(configPath)): csr-active-config = \(configCsrHex ?? "unset")")
+                }
+            }
+            return 0
+        case "unlock-fs", "lock":
+            let unlockFs = (sub == "unlock-fs")
+            guard let targetPath = parsed.options["--config"] ?? parsed.positional.first else {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "sip \(sub) requires --config <EFI-or-config.plist>"
+                ])
+            }
+            let res = try OpenCoreValidator.setBootKCSipFsMode(
+                targetURL: URL(fileURLWithPath: targetPath),
+                unlockFs: unlockFs
+            )
+            if parsed.flags.contains("--json") {
+                try emitJSON(res)
+            } else {
+                print(res.message)
+                print("  Config: \(res.configPath)")
+                print("  Backup: \(res.backupPath)")
+                print("  csr-active-config: \(res.csrActiveConfigHex)")
+            }
+            return 0
+        default:
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Unknown sip subcommand '\(sub)' (expected status, unlock-fs, or lock)"
+            ])
+        }
+    }
+
     private static func cmdInstall(_ args: [String]) throws -> Int32 {
         let parsed = try parse(
             args,
             valueFlags: ["--payload", "--sysroot", "--mode"],
-            boolFlags: ["--with-vulkan", "--dry-run", "--json", "--no-codesign-verify", "--allow-nonroot-sandbox", "--experimental-navi48"]
+            boolFlags: ["--with-vulkan", "--without-vulkan", "--dry-run", "--json", "--no-codesign-verify", "--allow-nonroot-sandbox", "--experimental-navi48"]
         )
         let modeStr = parsed.options["--mode"] ?? OpenCoreInstallMode.auxkc.rawValue
         guard let installMode = OpenCoreInstallMode.parseCLI(modeStr) else {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid --mode '\(modeStr)' (expected auxkc or bootkc)"])
+        }
+        guard let installVulkanICD = InstallOptions.resolveInstallVulkanICD(
+            withVulkan: parsed.flags.contains("--with-vulkan"),
+            withoutVulkan: parsed.flags.contains("--without-vulkan")
+        ) else {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot pass both --with-vulkan and --without-vulkan"])
         }
         let env = buildEnv(sysRoot: parsed.options["--sysroot"])
         let payloadURL = try resolvePayloadURL(explicit: parsed.options["--payload"])
@@ -428,7 +525,7 @@ struct GarnetCLI {
         let allowSandbox = try resolveAllowNonRootSandbox(parsed.flags.contains("--allow-nonroot-sandbox"), env: env)
 
         let opts = InstallOptions(
-            installVulkanICD: parsed.flags.contains("--with-vulkan"),
+            installVulkanICD: installVulkanICD,
             dryRun: parsed.flags.contains("--dry-run"),
             verifyCodeSignatures: verifySig,
             allowNonRootSandbox: allowSandbox,
@@ -449,7 +546,13 @@ struct GarnetCLI {
                 print("  Legacy AuxKC Advisory: /Library/Extensions/Garnet*.kext present; remove old AuxKC install while SIP 0x0003 is active before flipping to 0x00000000.")
             }
             print("  VA-GVA Driver: \(res.vaDriverInstalled ? "installed (\(GarnetPaths.vaDriverBundlePath))" : "not bundled")")
-            print("  Vulkan ICD: \(res.vulkanICDInstalled ? "enabled" : "disabled (default)")")
+            let mediaExt = res.mediaExtension ?? DiagnosticsManager.collectMediaExtensionStatus(env: env)
+            print("  MediaExtension (AV1/VP9): \(mediaExt.summary)")
+            if mediaExt.needsUserAction, let guidance = mediaExt.actionGuidance {
+                print("  MediaExtension Action: \(guidance)")
+                print("  Open Settings Command: open \(GarnetPaths.mediaExtensionSettingsURL)")
+            }
+            print("  Vulkan ICD: \(res.vulkanICDInstalled ? "enabled (default)" : "disabled")")
             print("  Foreign AuxKC kexts preserved: \(res.preservedForeignAuxKexts.count)")
             for fk in res.preservedForeignAuxKexts {
                 print("    - \(fk.bundleID): \(fk.bundlePath)")
@@ -520,7 +623,9 @@ struct GarnetCLI {
         if parsed.flags.contains("--json") {
             try emitJSON(rep)
         } else {
-            print("Kexts Loaded: Garnet=\(rep.driverLoaded), GarnetAccel=\(rep.accelLoaded), GarnetPCIBarCompat=\(rep.pciBarCompatLoaded)")
+            let garnetState = rep.driverAttached ? "true" : (rep.driverLoaded ? "true (parked/not attached)" : "false")
+            let hdauStateSuffix = rep.hdauState.map { " (\($0))" } ?? ""
+            print("Kexts Loaded: Garnet=\(garnetState), GarnetHDAU=\(rep.hdauLoaded)\(hdauStateSuffix), GarnetAccel=\(rep.accelLoaded), GarnetPCIBarCompat=\(rep.pciBarCompatLoaded), SMCGarnetGPU=\(rep.smcLoaded)")
             print("Installed Version: \(rep.installedVersion ?? "none")")
             if let bs = rep.bootState {
                 let br = rep.bootReason.map { " (reason=\($0))" } ?? ""
@@ -528,16 +633,20 @@ struct GarnetCLI {
                 print("Boot State: \(bs)\(br)\(bt)")
             }
             print("BAR0 Size: \(rep.bar0CurrentMB.map { "\($0) MB" } ?? "unknown") | Display: \(rep.displayPrimaryStatus ?? "unknown")")
-            print("Dual Display (DP + HDMI): \(rep.dualDisplay.summary)")
+            print("Dual Display (DP / HDMI): \(rep.dualDisplay.summary)")
             print("GarnetPCIBarCompat: mode=\(rep.iopciCompatMatchMode ?? "none"), IOPCIFamilyUUID=\(rep.iopciCompatUUID ?? "unknown")")
             print("SIP Ready For AuxKC: \(rep.sipReadyForAuxKC) | Vulkan ICD: \(rep.vulkanInstalled ? "installed" : "not installed") | VideoToolbox Bridge: \(rep.videoToolboxBridgeInstalled ? "installed" : "not installed") | VA-GVA Driver: \(rep.vaDriverInstalled ? "installed" : "not installed") | Denylist Entries: \(rep.denylistCount)")
             print("MediaExtension: \(rep.mediaExtension.summary)")
-            print("Hardware Video: \(rep.hardwareVideo.summary)")
-            if let s3 = rep.s3Status {
-                print("S3 Deep Sleep: \(s3)")
+            if let guidance = rep.mediaExtension.actionGuidance {
+                print("MediaExtension Action: \(guidance)")
+                print("Open Settings Command: open \(GarnetPaths.mediaExtensionSettingsURL)")
             }
-            if let runPm = rep.runPmStatus {
-                print("Runtime PM (BACO/BAMACO): \(runPm)")
+            print("Hardware Video: \(rep.hardwareVideo.summary)")
+            if rep.s3Telemetry.isAvailable {
+                print("S3 Deep Sleep: \(rep.s3Telemetry.badge) — \(rep.s3Telemetry.summary)")
+            }
+            if rep.runPmTelemetry.isAvailable {
+                print("Runtime PM (BACO/BAMACO): \(rep.runPmTelemetry.badge) — \(rep.runPmTelemetry.summary)")
             }
             if let pat = rep.patStatus {
                 print("IA32_PAT WC: \(pat)")
@@ -955,13 +1064,15 @@ struct GarnetCLI {
     private static func printUsage() {
         print("""
         Usage: garnetctl <command> [options]
-          preflight [--payload <dir>] [--sysroot <dir>] [--json]
+          preflight [--payload <dir>] [--mode auxkc|bootkc] [--sysroot <dir>] [--json]
           validate-oc --config <config.plist> [--mode full|small|auxkc|bootkc] [--bar full|small] [--install-mode auxkc|bootkc] [--amfi anchor|legacy] [--json]
           configure-oc --config <EFI-or-config.plist> [--mode full|small|auxkc|bootkc] [--bar full|small] [--install-mode auxkc|bootkc] [--amfi anchor|legacy] [--seal-ssv] [--payload <dir>] [--json]
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]
           dual-display <status|enable|disable> [--config <EFI-or-config.plist>] [--json]
-            One-click experimental automatic DP + HDMI dual display toggle (garnet-dual-display=1, reboot required).
-          install [--payload <dir>] [--mode auxkc|bootkc] [--with-vulkan] [--experimental-navi48] [--dry-run] [--json]
+            Toggle automatic DP / HDMI dual display (enabled by default; sets garnet-dual-display=0 to disable, reboot required).
+          sip <status|unlock-fs|lock> [--config <EFI-or-config.plist>] [--json]
+            Inspect SIP status or surgically toggle OpenCore csr-active-config between 0x0002 (unlock-fs for /Library/GPUBundles) and 0x00000000 (lock Full SIP).
+          install [--payload <dir>] [--mode auxkc|bootkc] [--with-vulkan|--without-vulkan] [--experimental-navi48] [--dry-run] [--json]
             Use --mode bootkc for Full SIP (0x00000000) Data-volume + firmware install (zero AuxKC).
           rebuild-aux [--dry-run] [--sysroot <dir>] [--json]
             Re-verify installed kexts & host KC layout and atomically rebuild AuxiliaryKernelExtensions.kc after macOS point updates.
@@ -1004,6 +1115,10 @@ struct GarnetCLI {
           plugin remove <plugin-id> [--plugins-dir <dir>] [--json]
           fx status [--app <bundle-id-or-exec>] [--config <path>] [--json]
           fx set [--upscaler auto|fsr3|apple|off] [--framegen auto|fsr3|mlfg|plugin|off] [--plugin <id>] [--app <id>] [--clear-app <id>] [--config <path>] [--json]
+          trace [--duration <seconds>] [--out <file.pftrace>]
+          fan status [--json]
+          fan set <0-100>% [--lease]
+          fan auto
           export-pcibarcompat [--payload <dir>] --out <dest-dir> [--json]
           export-recovery-tool [--payload <dir>] --out <dest-dir> [--json]
           export-anchor-injector [--payload <dir>] --out <dest-dir> [--json]

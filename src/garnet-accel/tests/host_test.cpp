@@ -169,6 +169,31 @@ void test_boot_arg_gates() {
     check("fb_metal_ws_blocks when m6 off", fb_metal_ws_blocks(true, false));
     check("fb_metal_ws_blocks cleared when m6 on", !fb_metal_ws_blocks(true, true));
     check("fb_metal_ws_blocks false when metal-ws absent", !fb_metal_ws_blocks(false, false));
+
+    check("dual_display_enabled absent defaults ON", dual_display_enabled(false, 0u));
+    check("dual_display_enabled =0 disables", !dual_display_enabled(true, 0u));
+    check("dual_display_enabled =1 stays ON", dual_display_enabled(true, 1u));
+
+    // Secondary FB boot-arg decoupling matrix:
+    // - default boot (no boot-args) allows secondary FB
+    // - garnet-dual-display=0 blocks secondary FB
+    // - explicit garnet-metal-ws=1 is NOT neutralized by default-ON absent garnet-dual-display
+    // - explicit garnet-dual-display=1 or garnet-m6=1 overrides explicit garnet-metal-ws=1
+    // - explicit garnet-metal-ws=0 does not block secondary FB
+    check("fb_secondary_blocked default boot allows secondary FB",
+          !fb_secondary_blocked(false, 1u, false, 0u, false, 0u));
+    check("fb_secondary_blocked garnet-dual-display=0 blocks secondary FB",
+          fb_secondary_blocked(true, 0u, false, 0u, false, 0u));
+    check("fb_secondary_blocked explicit garnet-metal-ws=1 NOT neutralized by default-ON dual-display",
+          fb_secondary_blocked(false, 1u, true, 1u, false, 0u));
+    check("fb_secondary_blocked explicit garnet-dual-display=1 overrides garnet-metal-ws=1",
+          !fb_secondary_blocked(true, 1u, true, 1u, false, 0u));
+    check("fb_secondary_blocked explicit garnet-m6=1 overrides garnet-metal-ws=1",
+          !fb_secondary_blocked(false, 1u, true, 1u, true, 1u));
+    check("fb_secondary_blocked explicit garnet-m6=1 overrides garnet-dual-display=0",
+          !fb_secondary_blocked(true, 0u, false, 0u, true, 1u));
+    check("fb_secondary_blocked explicit garnet-metal-ws=0 allows secondary FB",
+          !fb_secondary_blocked(false, 1u, true, 0u, false, 0u));
 }
 
 void test_metal_ops_and_asan_short_buffers() {
@@ -262,6 +287,18 @@ void test_metal_ops_and_asan_short_buffers() {
     v5Large.abi = 5u;
     check("telemetry_v2_enabled false on abi 5 even with V6 size", !telemetry_v2_enabled(&v5Large));
     check("submitter_enabled false on abi 5 even with V6 size", !submitter_enabled(&v5Large));
+    check("telemetry_v3_enabled false on abi 6", !telemetry_v3_enabled(&v6));
+
+    // ABI 7 telemetry v3 capability gating.
+    GarnetMetalOps v7 = make_valid_ops(7u, GARNET_METAL_OPS_V7);
+    v7.caps = GARNET_CAP_TELEMETRY_V2 | GARNET_CAP_TELEMETRY_V3;
+    v7.get_telemetry_v3 = [](void *, GarnetTelemetryV3 *) -> int32_t { return 0; };
+    check("telemetry_v3_enabled true with ABI 7 cap + fn", telemetry_v3_enabled(&v7));
+    v7.caps = GARNET_CAP_TELEMETRY_V2;
+    check("telemetry_v3_enabled false without V3 cap", !telemetry_v3_enabled(&v7));
+    v7.caps = GARNET_CAP_TELEMETRY_V2 | GARNET_CAP_TELEMETRY_V3;
+    v7.abi = 6u;
+    check("telemetry_v3_enabled false on abi 6 even with V7 size", !telemetry_v3_enabled(&v7));
 
     // nuc_plan and nuc_result: 'GRNT' must NEVER fall through to family.
     check("nuc_plan non-GRNT goes to family",
@@ -597,7 +634,7 @@ void test_metadata_and_header_parity() {
     std::string plist, kmod, installMd;
     check("read Info.plist", read_file_bytes(accelRoot + "/Info.plist", plist));
     check("Info.plist bundle id", plist.find("<string>org.garnet.accel</string>") != std::string::npos);
-    check("Info.plist version 0.2.0", plist.find("<string>0.2.0</string>") != std::string::npos);
+    check("Info.plist version 0.2.5", plist.find("<string>0.2.5</string>") != std::string::npos);
     check("Info.plist has no OSBundleRequired (AuxKC only)", plist.find("OSBundleRequired") == std::string::npos);
     check("Info.plist has Garnet,AccelLink", plist.find("<key>Garnet,AccelLink</key>") != std::string::npos);
     check("Info.plist has MetalPluginName GarnetMetal", plist.find("<string>GarnetMetal</string>") != std::string::npos);
@@ -615,9 +652,9 @@ void test_metadata_and_header_parity() {
           plist.find("<string>20.0.0</string>") != std::string::npos);
 
     check("read kmod_info.c", read_file_bytes(accelRoot + "/src/kmod_info.c", kmod));
-    check("kmod_info.c declares org.garnet.accel 0.2.0",
+    check("kmod_info.c declares org.garnet.accel 0.2.5",
           kmod.find("org.garnet.accel") != std::string::npos &&
-          kmod.find("\"0.2.0\"") != std::string::npos);
+          kmod.find("\"0.2.5\"") != std::string::npos);
 
     check("read INSTALL.md", read_file_bytes(accelRoot + "/INSTALL.md", installMd));
     check("INSTALL.md preserves kmutil safety anchor",

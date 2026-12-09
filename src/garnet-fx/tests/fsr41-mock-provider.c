@@ -1,4 +1,4 @@
-/* Clean-room MIT ABI v2 FSR 4.1 mock provider (zero proprietary weights/assets). */
+/* Standalone MIT ABI v2 FSR 4.1 mock provider (no proprietary weights or assets). */
 #include "fsr41-mock-provider.h"
 
 #include <stdlib.h>
@@ -140,7 +140,7 @@ VkResult garnet_fx_provider_init(const garnet_fx_vk_host_t *device, garnet_fx_pr
         .provider_capabilities = GARNET_FX_PROV_CAP_FP8_WMMA | GARNET_FX_PROV_CAP_PAIRED_SCALER |
                                  GARNET_FX_PROV_CAP_DYNAMIC_RESOLUTION | GARNET_FX_PROV_CAP_METAL4_FX,
         .provider_version_id = 0x80040102u,
-        .provider_name = "garnet-cleanroom-fsr41-fp8-mock",
+        .provider_name = "garnet-mock-fsr41-fp8",
         .configure = fsr41_mock_tune,
     };
     return VK_SUCCESS;

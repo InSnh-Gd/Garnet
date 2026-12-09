@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// native_disp.h: Kernel display latch, display transaction gate declarations,
-// and WindowServer close-disarm / reload hooks.
+// native_disp.h: Kernel display-pipe runtime declarations, display transaction
+// lease interface, and GarnetMetalOps hook entry points.
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 class IOService;
@@ -20,19 +21,29 @@ bool covers(uint32_t kind, uint64_t expectedFbEntryID);
 void exclusive_wait(bool enter);
 } // namespace rdna4displaytxn
 
-// Display latch (default ON unless garnet-disp=0).
-bool rdna4disp_latched_on(void);
-void rdna4disp_latch_boot_args(void);
+// Display latch (default ON unless garnet-metal-disp=0).
+bool     rdna4disp_latched_on(void);
+void     rdna4disp_latch_boot_args(void);
+uint32_t rdna4disp_fact_bits(void);
+uint32_t garnetmetal_factory_mask_now(void);
 
-// Display hook entry point served through GarnetMetalOps::disp_hook.
-int rdna4disp_hook(void *devCtx, uint32_t op, const uint64_t *args, uint32_t nargs, uint64_t *ret);
+// GarnetMetalOps runtime display-pipe and resource hooks.
+int      rdna4disp_hook(void *ctx, uint32_t cls, uint32_t slot, void *self,
+                        const uint64_t *args, uint32_t nargs, uint64_t *ret);
+void    *rdna4disp_pci_device(void *ctx);
+void     rdna4disp_on_trace(uint32_t event, uint64_t a, uint64_t b);
+int      rdna4disp_res62(void *self, const uint64_t *args, uint32_t nargs, uint64_t *ret);
 
-// WindowServer native-client close & GPU hang hooks.
-void rdna4disp_on_ws_client_closed(bool closingIsWsSession);
-void rdna4disp_on_hung_latched(void);
-void rdna4disp_shutdown(void);
+// Lifecycle, pre-register birth-arming, and auto-disarm hooks.
+uint32_t rdna4disp_birth_arm(IOService *accel, uint64_t out[13],
+                             uint32_t *failStep = nullptr, uint32_t *outPipes = nullptr);
+void     rdna4disp_on_ws_client_closed(bool closingIsWsSession);
+void     rdna4disp_on_hung_latched(void);
+void     rdna4disp_on_mode_change(void);
+void     rdna4disp_on_unlink(void);
+void     rdna4disp_shutdown(void);
 
-// Boot-sequencer helpers (replaces retired M6/AGDC/disp2 control verbs).
-void rdna4disp_reload_open(void);
-bool rdna4disp_arm(bool enable);
-bool rdna4disp_is_armed(void);
+// State queries and pipe refresh helper.
+bool     rdna4disp_refresh_pipes(void);
+bool     rdna4disp_pipe_adopted(void);
+bool     rdna4disp_is_armed(void);

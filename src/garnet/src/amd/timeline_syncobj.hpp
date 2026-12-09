@@ -124,7 +124,6 @@ public:
                        TimelineAsyncReleaseFn releaseFn,
                        void *ctx);
     void setClockHook(TimelineClockNsFn fn, void *ctx);
-    void setDispatchHook(TimelineDispatchFn fn, void *ctx);
 
     bool isReady() const;
     bool isQuarantined() const;
@@ -188,6 +187,10 @@ public:
     // cancels all SW-queued submits for this session, and releases session handles.
     void drainSession(uint64_t sessionToken);
 
+    // Completes in-flight GPU timeline signals wiped by a GFX (0) or KCQ (1) ring reset
+    // up to resetSeqno so innocent waiters (e.g. WindowServer) never hang after recovery.
+    void completeOnRingReset(uint32_t ringKind, uint64_t resetSeqno);
+
     void quarantineOnHang();
     void s3Quiesce();
     void s3Resume();
@@ -206,8 +209,11 @@ private:
     };
 
     uint64_t nowNs() const;
+    void invalidateHdpIfNeededLocked(bool hwAdvanced);
     void syncAllHwSlotsLocked();
     void writeWbSlotLocked(uint32_t objIdx, uint64_t value);
+    bool recordDispatchedSignalLocked(uint32_t objIdx, uint32_t objId, uint64_t sigVal,
+                                      uint64_t seqno, uint32_t ringKind, uint32_t nextDepth);
     void deliverReadyWaiters();
     void pumpDeferredJobs();
     bool sessionHasDeferredJobLocked(uint64_t sessionToken) const;
@@ -217,8 +223,9 @@ private:
     static void progressCallTrampoline(thread_call_param_t p0, thread_call_param_t p1);
 #endif
 
-    IOLock *lock_ { nullptr };
-    bool    inited_ { false };
+    IOLock        *lock_        { nullptr };
+    DeviceContext *dev_         { nullptr };
+    bool           inited_      { false };
     bool    quarantined_ { false };
     bool    s3Quiesced_ { false };
 #ifdef KERNEL
@@ -252,6 +259,7 @@ private:
     uint64_t totalSwPromoted_ { 0ull };
     uint64_t totalSwExpired_ { 0ull };
     uint64_t totalSwCancelled_ { 0ull };
+    uint64_t lastResetSeqno_[2] { 0ull, 0ull };
     volatile uint32_t waitWakeToken_ { 0u };
 };
 

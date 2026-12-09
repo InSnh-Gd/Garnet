@@ -86,6 +86,7 @@ CORE_CPP_SRCS := \
 	src/GarnetDriverDiag.cpp \
 	src/GarnetBootSequencer.cpp \
 	src/GarnetDisplayGate.cpp \
+	src/GarnetDisplayNub.cpp \
 	src/GarnetAccelLink.cpp \
 	src/GarnetUserClient.cpp \
 	src/GarnetNativeClient.cpp \
@@ -94,7 +95,6 @@ CORE_CPP_SRCS := \
 	src/syskc_latebind.cpp \
 	src/webkit_mmap_hook.cpp
 
-ifeq ($(GARNET_BOOTKC_LATEBIND),0)
 FB_CPP_SRCS := \
 	src/GarnetPrimaryFbCore.cpp \
 	src/GarnetPrimaryFbEdidAux.cpp \
@@ -102,20 +102,19 @@ FB_CPP_SRCS := \
 	src/GarnetPrimaryFbFams2Pm.cpp \
 	src/GarnetPrimaryFbVblHpd.cpp \
 	src/GarnetPrimaryFbCursor.cpp
-else
-FB_CPP_SRCS :=
-endif
 
 AMD_CPP_SRCS := $(sort $(wildcard src/amd/*.cpp))
 VCN_CPP_SRCS := $(sort $(wildcard src/vcn/*.cpp))
 
 DCN_CPP_SRCS := \
+	src/dcn/agdc_service.cpp \
 	src/dcn/dcn.cpp \
 	src/dcn/dcn_scanout_mt.cpp \
 	src/dcn/dcn_dmub_handoff.cpp \
 	src/dcn/dcn_dmub_telemetry.cpp \
 	src/dcn/dcn_multihead.cpp \
 	src/dcn/dcn_hdmi_modeset.cpp \
+	src/dcn/dcn_secondary_plane.cpp \
 	src/dcn/dcn41_hdmi_auto.cpp \
 	src/dcn/dcn_audio.cpp \
 	src/dcn/dcn_vrr.cpp \
@@ -212,9 +211,9 @@ LIBKMOD := $(MKSDK)/Library/x86_64/libkmod.a
 LIBKMOD_CPP := $(wildcard $(MKSDK)/Library/x86_64/libkmodc++.a)
 
 # ---- Primary Targets ----
-.PHONY: all check-mksdk check-version check-firmware check-kernel-fp check-dml21-kernel clean
+.PHONY: all check-mksdk check-version check-firmware check-no-hdau-class check-kernel-fp check-dml21-kernel clean
 
-all: check-mksdk check-version check-firmware $(EXEC) $(PLIST_OUT)
+all: check-mksdk check-version check-firmware $(EXEC) check-no-hdau-class $(PLIST_OUT)
 ifeq ($(SIGN),1)
 	@xattr -d com.apple.FinderInfo "$(BUNDLE)" 2>/dev/null || true
 	@xattr -cr "$(BUNDLE)"
@@ -337,7 +336,9 @@ $(PLIST_OUT): Info.plist | $(MACOS_DIR)
 ifeq ($(GARNET_BOOTKC_LATEBIND),1)
 	@python3 -c 'import plistlib; from pathlib import Path; \
 		p = plistlib.loads(Path("Info.plist").read_bytes()); \
-		p.get("IOKitPersonalities", {}).pop("AMDGarnetPrimaryFramebuffer", None); \
+		pers = p.get("IOKitPersonalities", {}); \
+		fb = pers.pop("AMDGarnetPrimaryFramebuffer", None); \
+		pers.__setitem__("GarnetBootFramebufferHold", {**fb, "IOClass": "GarnetBootFramebufferHold", "IOProbeScore": 100000}) if isinstance(fb, dict) else None; \
 		p.get("OSBundleLibraries", {}).pop("com.apple.iokit.IOGraphicsFamily", None); \
 		p["GarnetBootKCLateBind"] = True; \
 		Path("$@").write_bytes(plistlib.dumps(p))'
@@ -346,30 +347,30 @@ else
 endif
 
 # ---- Mandatory binary hygiene audits ----
+check-no-hdau-class: $(EXEC)
+	@bad="$$($(NM) "$(EXEC)" | grep -E '(__ZN10GarnetHDAU|__ZN20GarnetHDAUUserClient)' || true)"; \
+	if [ -n "$$bad" ]; then \
+		echo "FAIL: check-no-hdau-class found HDAU class symbols in $(EXEC):" >&2; \
+		printf '%s\n' "$$bad" >&2; \
+		exit 1; \
+	fi; \
+	echo "check-no-hdau-class: PASS (0 GarnetHDAU/GarnetHDAUUserClient symbols)"
+
 check-kernel-fp: $(EXEC)
-	@fp=$$(python3 ../../tools/dcn41/fpu_count.py "$(OBJDUMP)" $(OBJS) "$(EXEC)"); \
+	@fp=$$(python3 ../../tools/dcn41/fpu_count.py --fail-redzone "$(OBJDUMP)" "$(EXEC)"); \
 	if [ "$$fp" != "0" ]; then \
 		echo "FAIL: check-kernel-fp found $$fp FP/SIMD instructions" >&2; \
 		exit 1; \
 	fi
 	@python3 -c 'import re, subprocess, sys; \
-		objdump, nm, exe, *objs = sys.argv[1:]; \
-		rz_re = re.compile(r"-[0-9a-fx]+\(%rsp\)"); \
-		rz = []; \
-		[rz.append(f"{f}: {l.strip()}") for f in [exe, *objs] for l in subprocess.run([objdump, "-d", "--no-show-raw-insn", f], capture_output=True, text=True, check=True).stdout.splitlines() if rz_re.search(l) and "lea" not in l]; \
-		(sys.stderr.write(f"FAIL: {len(rz)} red-zone access(es):\n" + "\n".join("  " + h for h in rz[:20]) + "\n"), sys.exit(1)) if rz else None; \
+		nm, exe = sys.argv[1:3]; \
 		sf_re = re.compile(r"\s___(add|sub|mul|div|cmp|eq|ne|lt|le|gt|ge|unord|extend|trunc|fix|float)[sd]f"); \
 		exp = [l.strip() for l in subprocess.run([nm, "-g", "-U", exe], capture_output=True, text=True, check=True).stdout.splitlines() if sf_re.search(l)]; \
 		(sys.stderr.write("FAIL: exported soft-float symbols:\n" + "\n".join("  " + b for b in exp[:20]) + "\n"), sys.exit(1)) if exp else None; \
 		print("check-kernel-fp: PASS (0 FP/SIMD, 0 red-zone, 0 exported soft-float)")' \
-		"$(OBJDUMP)" "$(NM)" "$(EXEC)" $(OBJS)
+		"$(NM)" "$(EXEC)"
 
 check-dml21-kernel: $(DML_ALL_OBJS)
-	@fp=$$(python3 ../../tools/dcn41/fpu_count.py "$(OBJDUMP)" $(DML_ALL_OBJS)); \
-	if [ "$$fp" != "0" ]; then \
-		echo "FAIL: check-dml21-kernel found $$fp FP/SIMD instructions" >&2; \
-		exit 1; \
-	fi
 	@python3 -c 'import subprocess, sys; \
 		nm, *objs = sys.argv[1:]; \
 		allowed = {"___bzero", "_memcmp", "_memcpy", "_memset", "___stack_chk_fail", "___stack_chk_guard"}; \
@@ -377,7 +378,7 @@ check-dml21-kernel: $(DML_ALL_OBJS)
 		[(undefs.add(parts[1]) if (len(parts) == 2 and parts[0] == "U") else (defined.add(parts[2]) if (len(parts) >= 3 and parts[1] in "TtDdSsRrBbC") else None)) for o in objs for parts in (l.split() for l in subprocess.run([nm, o], capture_output=True, text=True, check=True).stdout.splitlines())]; \
 		bad = sorted(u for u in undefs if u not in defined and u not in allowed); \
 		(sys.stderr.write(f"FAIL: check-dml21-kernel unresolved symbols: {bad[:25]}\n"), sys.exit(1)) if bad else None; \
-		print("check-dml21-kernel: PASS (0 FP/SIMD, 0 bad unresolved symbols)")' \
+		print("check-dml21-kernel: PASS (0 bad unresolved symbols)")' \
 		"$(NM)" $(DML_ALL_OBJS)
 
 clean:

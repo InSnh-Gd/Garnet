@@ -215,16 +215,11 @@ kern_return_t psp_load_ip_fw(DeviceContext &dev, PSPContext &psp,
                              uint64_t fwBusAddr, uint32_t fwSize,
                              uint32_t fwType);
 kern_return_t psp_query_fw_reservation(DeviceContext &dev, PSPContext &psp);
-kern_return_t psp_load_toc(DeviceContext &dev, PSPContext &psp,
-                           const uint8_t *tocBin, uint32_t tocSize,
-                           uint32_t *outTmrSize, uint32_t *outRespStatus = nullptr);
 kern_return_t psp_load_toc_subbin(DeviceContext &dev, PSPContext &psp,
                                   const uint8_t *subBin, uint32_t subSize,
                                   uint32_t *outTmrSize, uint32_t *outRespStatus = nullptr);
 kern_return_t psp_rlc_autoload_start(DeviceContext &dev, PSPContext &psp);
 kern_return_t psp_rl_load(DeviceContext &dev, PSPContext &psp);
-kern_return_t psp_parse_ta_microcode(DeviceContext &dev, PSPContext &psp,
-                                     const uint8_t *ta_data, uint64_t ta_size);
 kern_return_t psp_asd_initialize(DeviceContext &dev, PSPContext &psp);
 kern_return_t psp_load_non_psp_fw(DeviceContext &dev, PSPContext &psp,
                                   const FirmwareLoader &loader);

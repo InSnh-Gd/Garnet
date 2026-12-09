@@ -504,6 +504,327 @@ int main() {
               stUnk != LateBindStatus::kOk);
     }
 
+    // 9. Deferred BootKC retry policy: retry transient boot-order misses, fail closed on ABI mismatch, bound at 45 s
+    {
+        check("only kMissingSymbol and kOpenFailed are retryable",
+              is_retryable_status(LateBindStatus::kMissingSymbol)
+              && is_retryable_status(LateBindStatus::kOpenFailed)
+              && !is_retryable_status(LateBindStatus::kUuidMismatch)
+              && !is_retryable_status(LateBindStatus::kSlideMismatch)
+              && !is_retryable_status(LateBindStatus::kClassSizeMismatch)
+              && !is_retryable_status(LateBindStatus::kVtableSlotMismatch));
+
+        // Simulated boot timeline: missing at 0..17 s, IOGraphicsFamily arrives at 17 s -> immediate demand load, armed at 17.5 s.
+        const RetryDecision d0 = evaluate_retry_step(LateBindStatus::kMissingSymbol, 500u, 0u, false);
+        check("early miss defers with kRetry and waiting-syskc",
+              d0.action == RetryAction::kRetry && d0.terminalStatus == LateBindStatus::kWaitingSysKC
+              && d0.sleepMs == kRetryPollMs && !d0.requestDemandLoad);
+
+        const RetryDecision dCad = evaluate_retry_step(LateBindStatus::kMissingSymbol, 2000u, 0u, false);
+        check("demand-load cadence triggers at 2000 ms",
+              dCad.action == RetryAction::kRetry && dCad.requestDemandLoad);
+
+        const RetryDecision dGfx = evaluate_retry_step(LateBindStatus::kMissingSymbol, 17000u, 16500u, true);
+        check("IOGraphicsFamily arrival triggers immediate IOAcceleratorFamily2 demand-load",
+              dGfx.action == RetryAction::kRetry && dGfx.requestDemandLoad);
+
+        const RetryDecision dOk = evaluate_retry_step(LateBindStatus::kOk, 17500u, 17000u, false);
+        check("deferred retry transitions to kDone/kOk once families load",
+              dOk.action == RetryAction::kDone && dOk.terminalStatus == LateBindStatus::kOk);
+
+        // Non-retryable security/ABI mismatch fails closed immediately without waiting for timeout.
+        const RetryDecision dUuid = evaluate_retry_step(LateBindStatus::kUuidMismatch, 1000u, 0u, false);
+        check("UUID mismatch fails closed immediately without retry",
+              dUuid.action == RetryAction::kFailClosed && dUuid.terminalStatus == LateBindStatus::kUuidMismatch);
+
+        // Bounded timeout fails closed cleanly at kDeferredTimeoutMs (45 s).
+        const RetryDecision dTail = evaluate_retry_step(LateBindStatus::kMissingSymbol, kDeferredTimeoutMs - 150u, 44000u, false);
+        check("final sleep clamps to remaining timeout budget",
+              dTail.action == RetryAction::kRetry && dTail.sleepMs == 150u);
+
+        const RetryDecision dTo = evaluate_retry_step(LateBindStatus::kMissingSymbol, kDeferredTimeoutMs, 44000u, false);
+        check("bounded timeout fails closed with kTimedOut",
+              dTo.action == RetryAction::kTimeout && dTo.terminalStatus == LateBindStatus::kTimedOut
+              && strcmp(status_name(dTo.terminalStatus), "timeout") == 0);
+    }
+
+    // 10. Full 41-slot PrimaryFbSlotMap (inherited IOService::probe, setProperties=96) & IOI2CInterface layout
+    {
+        const SyntheticSubimage realKcImg = build_subimage(
+            gfxUuid, kGfxVm, 0x40000ULL, 0x2000u, 0x3000u,
+            {
+                { kSymIOFramebufferD1,               static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 0u]) - kSlide },
+                { kSymIOFramebufferD0,               static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 1u]) - kSlide },
+                { kSymIOFramebufferGetMetaClass,     static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 7u]) - kSlide },
+                { kSymIOFramebufferSetProperties,    static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 96u]) - kSlide },
+                { kSymIOFramebufferStart,            static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 184u]) - kSlide },
+                { kSymIOFramebufferGetVRAMRange,     static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 310u]) - kSlide },
+                { kSymIOFramebufferEnableController, static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 311u]) - kSlide },
+                { kSymIOFramebufferSetDisplayMode,   static_cast<uint64_t>(parentVt[kVtableHeaderPtrs + 319u]) - kSlide },
+            });
+        PrimaryFbResolvedLayout realLay {};
+        const LateBindStatus realSt = resolve_ioframebuffer_layout(
+            realKcImg.nlist.data(), static_cast<uint32_t>(realKcImg.nlist.size() / 16u),
+            realKcImg.strtab.data(), static_cast<uint32_t>(realKcImg.strtab.size()),
+            kSlide, parentVt.data(), 464u, kPureAddr, realLay);
+        check("41-slot resolver handles inherited IOService::probe and setProperties=96",
+              realSt == LateBindStatus::kOk && realLay.fromDynamicResolver
+              && realLay.slots.setProperties == 96u
+              && realLay.slots.probe == 183u
+              && realLay.slots.start == 184u
+              && realLay.slots.stop == 185u
+              && realLay.slots.doI2CRequest == 271u
+              && realLay.slots.setInterruptState == 348u);
+
+        const PrimaryFbSlotMap &s = realLay.slots;
+        const uint16_t all41Slots[kPrimaryFbOverrideCount] = {
+            s.d1, s.d0, s.getMetaClass, s.free, s.setProperties, s.probe, s.start, s.stop,
+            s.message, s.doI2CRequest, s.setGammaTable5, s.isConsoleDevice,
+            s.getApertureRange, s.getVRAMRange, s.enableController, s.getPixelFormats,
+            s.getDisplayModeCount, s.getDisplayModes, s.getInfoForMode, s.getPixelFmtsForMode,
+            s.getPixelInfo, s.getCurrentMode, s.setDisplayMode, s.getStartupMode,
+            s.setCLUTWithEntries, s.setGammaTable4, s.setAttribute, s.getAttribute,
+            s.getTimingInfo, s.validateTiming, s.setDetailedTimings, s.getConnectionCount,
+            s.setAttrForConn, s.getAttrForConn, s.setCursorImage, s.setCursorState,
+            s.hasDDCConnect, s.getDDCBlock, s.registerInterrupt, s.unregisterInterrupt,
+            s.setInterruptState,
+        };
+        SlotPatch patches41[kPrimaryFbOverrideCount] {};
+        for (uint32_t i = 0u; i < kPrimaryFbOverrideCount; ++i) {
+            patches41[i] = { all41Slots[i], kOwnLo + 0x100u + i * 0x20u };
+        }
+        std::vector<uintptr_t> leaf41(350u + kVtableHeaderPtrs + 1u, 0u);
+        uint32_t fail41 = 0u;
+        check("synthesize_vtable applies all 41 distinct AMDGarnetPrimaryFramebuffer overrides cleanly",
+              synthesize_vtable(leaf41.data(), leaf41.size(), parentVt.data(), 350u,
+                                patches41, kPrimaryFbOverrideCount, kOwnLo, kOwnHi, &fail41, kPureAddr) == LateBindStatus::kOk);
+
+        // IOI2CInterface layout resolution (sole pure-virtual startIO slot)
+        constexpr uint32_t kI2cSlots = 268u;
+        std::vector<uintptr_t> i2cVt(kI2cSlots + kVtableHeaderPtrs + 1u, 0u);
+        for (uint32_t i = 0u; i < kI2cSlots; ++i) {
+            i2cVt[kVtableHeaderPtrs + i] = static_cast<uintptr_t>(kGfxVm + kSlide + 0x8000ULL + i * 16ULL);
+        }
+        i2cVt[kVtableHeaderPtrs + 266u] = kPureAddr;
+        i2cVt[kVtableHeaderPtrs + kI2cSlots] = 0u;
+
+        IOI2CResolvedLayout i2cLay {};
+        check("resolve_ioi2cinterface_layout discovers startIO pure slot",
+              resolve_ioi2cinterface_layout(i2cVt.data(), 144u, kPureAddr, 185u, i2cLay) == LateBindStatus::kOk
+              && i2cLay.nslots == kI2cSlots && i2cLay.startIO == 266u && i2cLay.stop == 185u);
+
+        const SlotPatch i2cPatches[5] = {
+            { i2cLay.d1,           kOwnLo + 0x900u },
+            { i2cLay.d0,           kOwnLo + 0x920u },
+            { i2cLay.getMetaClass, kOwnLo + 0x940u },
+            { i2cLay.stop,         kOwnLo + 0x960u },
+            { i2cLay.startIO,      kOwnLo + 0x980u },
+        };
+        std::vector<uintptr_t> i2cLeaf(kI2cSlots + kVtableHeaderPtrs + 1u, 0u);
+        check("synthesize_vtable patches all 5 GarnetI2CInterface slots cleanly",
+              synthesize_vtable(i2cLeaf.data(), i2cLeaf.size(), i2cVt.data(), kI2cSlots,
+                                i2cPatches, 5u, kOwnLo, kOwnHi, nullptr, kPureAddr) == LateBindStatus::kOk);
+
+        i2cVt[kVtableHeaderPtrs + 267u] = kPureAddr;
+        check("planted negative: IOI2CInterface with 2 pure slots fails closed",
+              resolve_ioi2cinterface_layout(i2cVt.data(), 144u, kPureAddr, 185u, i2cLay) == LateBindStatus::kVtablePureMismatch);
+
+        // 11. IODisplayParameterHandler symbols, 280-slot dynamic layout, synthesis, and negative controls
+        {
+            const uint64_t kDiskParamBase = kGfxVm + 0x10000ULL;
+            const SyntheticSubimage paramImg = build_subimage(
+                gfxUuid, kGfxVm, 0x30000ULL, 0x2000u, 0x3000u,
+                {
+                    { kSymIODisplayParamHandlerMeta,    kDiskParamBase + 0x0000ULL },
+                    { kSymIODisplayParamHandlerVtable,  kDiskParamBase + 0x0040ULL },
+                    { kSymIODisplayParamHandlerC2,      kDiskParamBase + 0x0100ULL },
+                    { kSymIODisplayParamHandlerD2,      kDiskParamBase + 0x0120ULL },
+                    { kSymIODisplayAddParameter,        kDiskParamBase + 0x0200ULL },
+                    { kSymIODisplaySetParameter,        kDiskParamBase + 0x0280ULL },
+                    { kSymIODisplayParametersKey,       kDiskParamBase + 0x1000ULL },
+                    { kSymIODisplayBrightnessKey,       kDiskParamBase + 0x1008ULL },
+                    { kSymIODisplayContrastKey,         kDiskParamBase + 0x1010ULL },
+                    { kSymIODisplaySpeakerVolumeKey,    kDiskParamBase + 0x1018ULL },
+                    { kSymIODisplayAudioMuteKey,        kDiskParamBase + 0x1020ULL },
+                    { kSymIODisplayParametersCommitKey, kDiskParamBase + 0x1028ULL },
+                    { kSymIODisplayCapabilityStringKey, kDiskParamBase + 0x1030ULL },
+                });
+            SymbolQuery paramSyms[13] = {
+                { kSymIODisplayParamHandlerMeta,    0ULL, false },
+                { kSymIODisplayParamHandlerVtable,  0ULL, false },
+                { kSymIODisplayParamHandlerC2,      0ULL, false },
+                { kSymIODisplayParamHandlerD2,      0ULL, false },
+                { kSymIODisplayAddParameter,        0ULL, false },
+                { kSymIODisplaySetParameter,        0ULL, false },
+                { kSymIODisplayParametersKey,       0ULL, false },
+                { kSymIODisplayBrightnessKey,       0ULL, false },
+                { kSymIODisplayContrastKey,         0ULL, false },
+                { kSymIODisplaySpeakerVolumeKey,    0ULL, false },
+                { kSymIODisplayAudioMuteKey,        0ULL, false },
+                { kSymIODisplayParametersCommitKey, 0ULL, false },
+                { kSymIODisplayCapabilityStringKey, 0ULL, false },
+            };
+            check("resolve_symtab_queries resolves all 13 IODisplayParameterHandler and IODisplay symbols",
+                  resolve_symtab_queries(paramImg.nlist.data(),
+                                         static_cast<uint32_t>(paramImg.nlist.size() / 16u),
+                                         paramImg.strtab.data(),
+                                         static_cast<uint32_t>(paramImg.strtab.size()),
+                                         paramSyms, 13u) == LateBindStatus::kOk
+                  && paramSyms[0].diskAddr == kDiskParamBase
+                  && paramSyms[4].diskAddr == kDiskParamBase + 0x0200ULL
+                  && paramSyms[12].diskAddr == kDiskParamBase + 0x1030ULL);
+
+            constexpr uint32_t kParamSlots = 280u;
+            std::vector<uintptr_t> paramVt(kParamSlots + kVtableHeaderPtrs + 1u, 0u);
+            for (uint32_t i = 0u; i < kParamSlots; ++i) {
+                paramVt[kVtableHeaderPtrs + i] = static_cast<uintptr_t>(kGfxVm + kSlide + 0x9000ULL + i * 16ULL);
+            }
+            for (uint32_t s = 266u; s <= 269u; ++s) {
+                paramVt[kVtableHeaderPtrs + s] = kPureAddr;
+            }
+            paramVt[kVtableHeaderPtrs + kParamSlots] = 0u;
+
+            IODisplayParamHandlerResolvedLayout pLay {};
+            check("resolve_iodisplay_param_handler_layout discovers all 4 contiguous pure slots (266..269)",
+                  resolve_iodisplay_param_handler_layout(paramVt.data(), 136u, kPureAddr, 185u, pLay) == LateBindStatus::kOk
+                  && pLay.classSize == 136u
+                  && pLay.nslots == kParamSlots
+                  && pLay.d1 == 0u && pLay.d0 == 1u && pLay.getMetaClass == 7u && pLay.stop == 185u
+                  && pLay.setDisplay == 266u
+                  && pLay.doIntegerSet == 267u
+                  && pLay.doDataSet == 268u
+                  && pLay.doUpdate == 269u);
+
+            const VtableSlotCheck paramPureChecks[kIODisplayParamHandlerPureCount] = {
+                { pLay.setDisplay,   0ULL, true },
+                { pLay.doIntegerSet, 0ULL, true },
+                { pLay.doDataSet,    0ULL, true },
+                { pLay.doUpdate,     0ULL, true },
+            };
+            const ParentClassSpec paramSpec = {
+                "GarnetDisplayParameterHandler", "IODisplayParameterHandler",
+                pLay.classSize, pLay.nslots,
+            };
+            check("verify_parent_vtable passes for 136-byte / 280-slot IODisplayParameterHandler",
+                  verify_parent_vtable(paramVt.data(), 136u, paramSpec,
+                                       paramPureChecks, kIODisplayParamHandlerPureCount, kPureAddr).status == LateBindStatus::kOk);
+
+            const SlotPatch paramPatches[kIODisplayParamHandlerOverrideCount] = {
+                { pLay.d1,           kOwnLo + 0xA00u },
+                { pLay.d0,           kOwnLo + 0xA20u },
+                { pLay.getMetaClass, kOwnLo + 0xA40u },
+                { pLay.stop,         kOwnLo + 0xA60u },
+                { pLay.setDisplay,   kOwnLo + 0xA80u },
+                { pLay.doIntegerSet, kOwnLo + 0xAA0u },
+                { pLay.doDataSet,    kOwnLo + 0xAC0u },
+                { pLay.doUpdate,     kOwnLo + 0xAE0u },
+            };
+            std::vector<uintptr_t> paramLeaf(kParamSlots + kVtableHeaderPtrs + 1u, 0u);
+            check("synthesize_vtable patches all 8 GarnetDisplayParameterHandler slots with 0 pure slots left",
+                  synthesize_vtable(paramLeaf.data(), paramLeaf.size(), paramVt.data(), kParamSlots,
+                                    paramPatches, kIODisplayParamHandlerOverrideCount,
+                                    kOwnLo, kOwnHi, nullptr, kPureAddr) == LateBindStatus::kOk
+                  && paramLeaf[kVtableHeaderPtrs + pLay.setDisplay] == kOwnLo + 0xA80u
+                  && paramLeaf[kVtableHeaderPtrs + pLay.doUpdate] == kOwnLo + 0xAE0u
+                  && paramLeaf[kVtableHeaderPtrs + 270u] == paramVt[kVtableHeaderPtrs + 270u]);
+
+            uint32_t paramFailSlot = 0u;
+            check("planted negative: missing doUpdate patch leaves pure slot and fails closed",
+                  synthesize_vtable(paramLeaf.data(), paramLeaf.size(), paramVt.data(), kParamSlots,
+                                    paramPatches, kIODisplayParamHandlerOverrideCount - 1u,
+                                    kOwnLo, kOwnHi, &paramFailSlot, kPureAddr) == LateBindStatus::kSynthPureRemaining
+                  && paramFailSlot == pLay.doUpdate);
+
+            // Shifted build (+4 IOService slots -> 284 slots, stop=189, pure 270..273)
+            constexpr uint32_t kShiftedParamSlots = 284u;
+            std::vector<uintptr_t> shiftedParamVt(kShiftedParamSlots + kVtableHeaderPtrs + 1u, 0u);
+            for (uint32_t i = 0u; i < kShiftedParamSlots; ++i) {
+                shiftedParamVt[kVtableHeaderPtrs + i] = static_cast<uintptr_t>(kGfxVm + kSlide + 0xC000ULL + i * 16ULL);
+            }
+            for (uint32_t s = 270u; s <= 273u; ++s) {
+                shiftedParamVt[kVtableHeaderPtrs + s] = kPureAddr;
+            }
+            IODisplayParamHandlerResolvedLayout shiftedLay {};
+            check("resolve_iodisplay_param_handler_layout handles shifted vtable (284 slots, 270..273)",
+                  resolve_iodisplay_param_handler_layout(shiftedParamVt.data(), 144u, kPureAddr, 189u, shiftedLay) == LateBindStatus::kOk
+                  && shiftedLay.stop == 189u
+                  && shiftedLay.setDisplay == 270u
+                  && shiftedLay.doIntegerSet == 271u
+                  && shiftedLay.doDataSet == 272u
+                  && shiftedLay.doUpdate == 273u);
+
+            // Negative controls: non-contiguous pure slots, 5 pure slots, bad class size, colliding stop slot
+            {
+                auto gapVt = paramVt;
+                gapVt[kVtableHeaderPtrs + 269u] = static_cast<uintptr_t>(kGfxVm + kSlide + 0x9990ULL);
+                gapVt[kVtableHeaderPtrs + 270u] = kPureAddr;
+                check("planted negative: non-contiguous IODisplayParameterHandler pure slots fail closed",
+                      resolve_iodisplay_param_handler_layout(gapVt.data(), 136u, kPureAddr, 185u, pLay) == LateBindStatus::kVtablePureMismatch);
+            }
+            {
+                auto extraPureVt = paramVt;
+                extraPureVt[kVtableHeaderPtrs + 270u] = kPureAddr;
+                check("planted negative: 5 pure slots in IODisplayParameterHandler fails closed",
+                      resolve_iodisplay_param_handler_layout(extraPureVt.data(), 136u, kPureAddr, 185u, pLay) == LateBindStatus::kVtablePureMismatch);
+            }
+            check("planted negative: undersized IODisplayParameterHandler class fails closed",
+                  resolve_iodisplay_param_handler_layout(paramVt.data(), 128u, kPureAddr, 185u, pLay) == LateBindStatus::kClassSizeMismatch);
+            check("planted negative: stop slot colliding with pure block fails closed",
+                  resolve_iodisplay_param_handler_layout(paramVt.data(), 136u, kPureAddr, 266u, pLay) == LateBindStatus::kVtableSlotMismatch);
+            check("validate_late_instance_layout passes for 136-byte IODisplayParameterHandler + extra",
+                  validate_late_instance_layout(136u, 144u, 152u) == LateBindStatus::kOk);
+        }
+
+        // Zero-based SystemKernelExtensions.kc VM offsets (macOS 26 kmutil MH_FILESET format)
+        constexpr uint64_t kZeroBaseGfxVm = 0x14CE4000ULL;
+        constexpr uint64_t kZeroBaseAccVm = 0x14B65000ULL;
+        constexpr uint64_t kZeroBaseSlide = 0xFFFFFF7F80000000ULL;
+        const std::vector<uint8_t> zbFs = build_fileset_header({
+            { kIOAccel2BundleID,   kZeroBaseAccVm, 0x14B65000ULL },
+            { kIOGraphicsBundleID, kZeroBaseGfxVm, 0x14CE4000ULL },
+        });
+        FilesetEntrySlice zbGfx {}, zbAcc {};
+        uint64_t zbSlide = 0ULL;
+        check("zero-based KC VM offsets parse and compute dual-anchor slide cleanly",
+              parse_fileset_entry(zbFs.data(), zbFs.size(), 0x20000000ULL, kIOGraphicsBundleID, zbGfx) == LateBindStatus::kOk
+              && parse_fileset_entry(zbFs.data(), zbFs.size(), 0x20000000ULL, kIOAccel2BundleID, zbAcc) == LateBindStatus::kOk
+              && verify_dual_anchor_slide(kZeroBaseGfxVm + 0x3F040ULL + kZeroBaseSlide, kZeroBaseGfxVm + 0x3F040ULL,
+                                          kZeroBaseAccVm + 0x815F0ULL + kZeroBaseSlide, kZeroBaseAccVm + 0x815F0ULL,
+                                          zbSlide) == LateBindStatus::kOk
+              && zbSlide == kZeroBaseSlide
+              && !is_valid_syskc_disk_addr(0ULL));
+
+        // 11. Per-PCI BootFbHoldTracker: multi-GPU isolation, armed override, overflow fail-open
+        {
+            BootFbHoldTracker tr {};
+            constexpr uint64_t kGpu0 = 0x100000100ULL;
+            constexpr uint64_t kGpu1 = 0x100000200ULL;
+            check("BootFbHoldTracker starts unreleased for both GPUs",
+                  !tr.is_released(kGpu0, false) && !tr.is_released(kGpu1, false));
+            check("releasing secondary GPU1 leaves primary GPU0 hold active",
+                  tr.release_pci(kGpu1)
+                  && tr.is_released(kGpu1, false)
+                  && !tr.is_released(kGpu0, false));
+            check("duplicate GPU1 release is idempotent",
+                  tr.release_pci(kGpu1) && tr.releasedCount == 1u);
+            check("armed=true releases all GPUs regardless of per-PCI table",
+                  tr.is_released(kGpu0, true) && !tr.is_released(kGpu0, false));
+            tr.release_global();
+            check("global release yields hold for all PCI devices",
+                  tr.is_released(kGpu0, false) && tr.is_released(0x999ULL, false));
+
+            tr.reset();
+            for (uint32_t i = 0u; i < kMaxBootFbHoldSlots; ++i) {
+                (void)tr.release_pci(0x2000ULL + i);
+            }
+            check("table at exact capacity still keeps untracked GPU held",
+                  !tr.globalReleased && !tr.is_released(0x9999ULL, false));
+            (void)tr.release_pci(0x3000ULL);
+            check("overflow fails open to VESA recovery",
+                  tr.globalReleased && tr.is_released(0x9999ULL, false));
+        }
+    }
+
     printf("syskc_latebind_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

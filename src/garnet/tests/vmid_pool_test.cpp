@@ -375,6 +375,41 @@ void test_vcn_post_retire_flush_and_powerdown_invalidation() {
 	      "first submit after VCN idle power-down forces rebind + flush");
 }
 
+void test_gfxhub_mes_symmetric_disjoint_split() {
+	using namespace rdna4vmid;
+	constexpr uint32_t kWsVmidBit = 1u << 8;
+	FenceMock fence {};
+	Pool gfx;
+	gfx.init(&FenceMock::reached, &fence, kGfxhubReserved);
+
+	const uint32_t usable = gfx.usableMask();
+	check(usable == 0xFE00u, "GFXHUB dynamic app pool usable mask covers only VMIDs 9..15");
+	check((usable & kMesGfxhubVmidMask) == 0u,
+	      "GFXHUB dynamic app pool is disjoint from MES GFXHUB VMID mask 0x00FE");
+	check((usable & kWsVmidBit) == 0u && (kMesGfxhubVmidMask & kWsVmidBit) == 0u,
+	      "WindowServer VMID 8 is excluded from both app VMID pool and MES GFXHUB mask");
+	check((usable & 1u) == 0u && (kMesGfxhubVmidMask & 1u) == 0u,
+	      "Kernel VMID 0 is excluded from both app VMID pool and MES GFXHUB mask");
+	check((usable | kMesGfxhubVmidMask | kWsVmidBit | 1u) == kAllVmidsMask,
+	      "Kernel(0) + MES(1..7) + WS(8) + Apps(9..15) form exact 16-VMID partition");
+
+	// All 7 dynamic app VMIDs (9..15) allocate distinctly; 8th concurrent active owner returns Busy.
+	uint32_t seenMask = 0u;
+	for (uint32_t i = 0u; i < 7u; ++i) {
+		Grant g {};
+		const uintptr_t owner = 0x9000u + i;
+		const Result r = gfx.grab(owner, 0x100000u + i * 0x1000u, 1u, g);
+		check(r == Result::Ok && g.vmid >= 9u && g.vmid <= 15u,
+		      "dynamic app grab stays strictly within VMIDs 9..15");
+		seenMask |= (1u << g.vmid);
+		gfx.noteSubmit(g.vmid, kDomainGfx, 100u + i);
+	}
+	check(seenMask == 0xFE00u, "7 concurrent app owners claim all 7 dynamic VMIDs 9..15");
+	Grant overflow {};
+	check(gfx.grab(0x9999u, 0x200000u, 1u, overflow) == Result::Busy,
+	      "8th concurrent app owner returns Busy instead of colliding with MES 1..7 or WS 8");
+}
+
 } // namespace
 
 int main() {
@@ -385,6 +420,7 @@ int main() {
 	test_mmhub_pool_is_independent();
 	test_mmhub_recycle_preserves_owner_when_unbind_fails();
 	test_vcn_post_retire_flush_and_powerdown_invalidation();
+	test_gfxhub_mes_symmetric_disjoint_split();
 	std::printf("vmid_pool_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;
 }

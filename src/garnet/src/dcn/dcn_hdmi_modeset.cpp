@@ -9,8 +9,42 @@ namespace {
 
 volatile uint32_t gFrlOptInLatch = rdna4hdmi::kLatchUnset;
 
+struct HdmiLeaseHolder {
+    uint64_t token { 0ull };
+
+    bool ensure() {
+        if (token != 0ull) return true;
+        if (rdna4displaytxn::covers(rdna4peer::kLeaseLocalDisplay, 0ull)) return true;
+        for (uint32_t retry = 0u; retry < 80u; ++retry) {
+            uint64_t tok = 0ull;
+            if (rdna4displaytxn::begin(rdna4peer::kLeaseLocalDisplay, 0ull, &tok)) {
+                token = tok;
+                return true;
+            }
+            IOSleep(1);
+        }
+        return false;
+    }
+
+    void release() {
+        if (token != 0ull) {
+            rdna4displaytxn::end(token);
+            token = 0ull;
+        }
+    }
+
+    ~HdmiLeaseHolder() { release(); }
+    HdmiLeaseHolder() = default;
+    HdmiLeaseHolder(const HdmiLeaseHolder &) = delete;
+    HdmiLeaseHolder &operator=(const HdmiLeaseHolder &) = delete;
+};
+
 struct HdmiAuditTag {
     const char *label;
+    GarnetDriver *drv { nullptr };
+    HdmiLeaseHolder *lease { nullptr };
+    uint32_t maxDispClkKhz { 0u };
+    uint32_t maxDppClkKhz { 0u };
 };
 
 static inline bool dcn_hw_ready() {
@@ -21,9 +55,21 @@ static inline bool is_odm_pwr_hazard(uint32_t segIdx, uint32_t regOff) {
     return segIdx == 2u && regOff == rdna4hdmi::kSeg2OdmMemPwrCtrl2Hazard;
 }
 
-uint32_t hdmi_read_register(void *, uint32_t segIdx, uint32_t regOff) {
+static inline bool hdmi_reg_needs_rmw_lease(uint32_t segIdx, uint32_t regOff) {
+    return segIdx == 1u ||
+           (segIdx == 2u && (regOff == rdna4hdmiauto::kSeg2DccgGateDisable3 ||
+                             regOff == rdna4modeset::kSeg2DcIpReqCntl));
+}
+
+uint32_t hdmi_read_register(void *opaque, uint32_t segIdx, uint32_t regOff) {
     if (!dcn_hw_ready() || segIdx >= DCN41_NUM_SEGS || is_odm_pwr_hazard(segIdx, regOff)) {
         return 0xFFFFFFFFu;
+    }
+    const auto *audit = static_cast<const HdmiAuditTag *>(opaque);
+    if (audit && audit->lease && hdmi_reg_needs_rmw_lease(segIdx, regOff)) {
+        if (!audit->lease->ensure()) {
+            return 0xFFFFFFFFu;
+        }
     }
     const uint32_t absDword = dcn41_abs_rd(&gDcn.d, regOff, segIdx);
     if (absDword == DCN41_BAD_OFFSET) {
@@ -37,10 +83,14 @@ bool hdmi_write_register(void *opaque, uint32_t segIdx, uint32_t regOff, uint32_
     if (!dcn_hw_ready() || segIdx >= DCN41_NUM_SEGS || is_odm_pwr_hazard(segIdx, regOff)) {
         return false;
     }
+    if (audit && audit->lease && !audit->lease->ensure()) {
+        return false;
+    }
     if (!dcn_display_txn_ok("hdmi modeset register write")) {
         return false;
     }
-    const uint32_t absDword = dcn41_abs(&gDcn.d, regOff, segIdx);
+    // dcn41_abs() is restricted to seg2; resolve seg1/2/3 via dcn41_abs_rd() then enforce dcn41_allow_write().
+    const uint32_t absDword = dcn41_abs_rd(&gDcn.d, regOff, segIdx);
     if (absDword == DCN41_BAD_OFFSET) {
         return false;
     }
@@ -58,12 +108,62 @@ uint64_t hdmi_clock_us(void *) {
     return now_ns() / 1000ULL;
 }
 
-void hdmi_spin_us(void *, uint32_t microsecs) {
-    dcn_udelay(nullptr, microsecs);
+void hdmi_spin_us(void *opaque, uint32_t microsecs) {
+    const auto *audit = static_cast<const HdmiAuditTag *>(opaque);
+    if (microsecs >= 1000u) {
+        // Release exclusive display lease across >=1 ms waits (verifyFrames, polls) so
+        // IH VBL/HPD ACKs and primary scanout flips are never stalled.
+        if (audit && audit->lease) {
+            audit->lease->release();
+        }
+        IOSleep(microsecs / 1000u);
+    }
+    const uint32_t rem = microsecs % 1000u;
+    if (rem > 0u) {
+        dcn_udelay(nullptr, rem);
+    }
 }
 
-bool hdmi_send_dmub(void *, const uint32_t cmdWords[16]) {
-    return dmubSubmitRaw(nullptr, cmdWords);
+bool hdmi_send_dmub(void *opaque, const uint32_t cmdWords[16]) {
+    const auto *audit = static_cast<const HdmiAuditTag *>(opaque);
+    if (audit && audit->lease && !audit->lease->ensure()) {
+        return false;
+    }
+    return dmubSubmitRaw(audit ? audit->drv : nullptr, cmdWords);
+}
+
+bool hdmi_raise_clocks(void *opaque, uint32_t dispClkKhz, uint32_t dppClkKhz) {
+    const auto *audit = static_cast<const HdmiAuditTag *>(opaque);
+    // Drop exclusive display lease before taking SmuSeq inside smu_dal_set_display_clocks.
+    if (audit && audit->lease) {
+        audit->lease->release();
+    }
+    auto *dev = (audit && audit->drv) ? audit->drv->deviceContext() : nullptr;
+    if (!dev || !dev->rmmio || !dev->smuOnline) {
+        return true;
+    }
+
+    const uint32_t pllReq = amdgpu::RREG32(*dev, rdna4dal::kRegPllReq);
+    const uint32_t dfs0 = amdgpu::RREG32(*dev, rdna4dal::kRegDfs0);
+    const uint32_t dfs1 = amdgpu::RREG32(*dev, rdna4dal::kRegDfs1);
+    const uint32_t dent = readSeg(1u, rdna4dal::kDmuDentistOff);
+    const rdna4dal::Decoded live = rdna4dal::decode_clocks(pllReq, dfs0, dfs1, dent);
+    if (live.ok && live.dispKhz >= dispClkKhz && live.dppKhz >= dppClkKhz) {
+        return true;
+    }
+
+    // Never lower global DISPCLK/DPPCLK below the primary display's live clock floor.
+    const uint32_t reqDisp = (live.ok && live.dispKhz > dispClkKhz) ? live.dispKhz : dispClkKhz;
+    const uint32_t reqDpp  = (live.ok && live.dppKhz > dppClkKhz) ? live.dppKhz : dppClkKhz;
+    if (audit->maxDispClkKhz > 0u && reqDisp > audit->maxDispClkKhz) {
+        return false;
+    }
+    if (audit->maxDppClkKhz > 0u && reqDpp > audit->maxDppClkKhz) {
+        return false;
+    }
+    return amdgpu::smu_dal_set_display_clocks(*dev, reqDisp, reqDpp,
+                                              audit->maxDispClkKhz,
+                                              audit->maxDppClkKhz) == kIOReturnSuccess;
 }
 
 struct ScdcI2cBus {
@@ -91,8 +191,12 @@ struct ScdcI2cBus {
     void delay_us(uint32_t microsecs) { dcn_udelay(nullptr, microsecs); }
 };
 
-bool hdmi_scdc_read_bytes(void *, uint32_t lineIdx, uint8_t offsetByte, uint8_t *dstBuf, uint32_t byteLen) {
+bool hdmi_scdc_read_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, uint8_t *dstBuf, uint32_t byteLen) {
     if (!dstBuf || byteLen == 0u || byteLen > RDNA4DR_SCDC_LEN_MAX) {
+        return false;
+    }
+    const auto *audit = static_cast<const HdmiAuditTag *>(opaque);
+    if (audit && audit->lease && !audit->lease->ensure()) {
         return false;
     }
     ScdcI2cBus bus {};
@@ -154,8 +258,12 @@ static void scdc_program_speed(ScdcI2cBus &bus, uint32_t speedReg) {
     bus.wr2(speedReg, (prescale << 16) | (2u << 8) | 2u);
 }
 
-bool hdmi_scdc_write_bytes(void *, uint32_t lineIdx, uint8_t offsetByte, const uint8_t *srcBuf, uint32_t byteLen) {
+bool hdmi_scdc_write_bytes(void *opaque, uint32_t lineIdx, uint8_t offsetByte, const uint8_t *srcBuf, uint32_t byteLen) {
     if (!srcBuf || byteLen == 0u || byteLen > 4u || !rdna4dr_ddc_line_ok(lineIdx) || !dcn_hw_ready()) {
+        return false;
+    }
+    const auto *audit = static_cast<const HdmiAuditTag *>(opaque);
+    if (audit && audit->lease && !audit->lease->ensure()) {
         return false;
     }
 
@@ -237,13 +345,25 @@ bool hdmiFrlLatchedOn() {
     return rdna4hdmi::hdmi_frl_latch_is_on(state);
 }
 
+bool hdmiFrlPhyReady() {
+    // HPO FRL PHY backend (ops.frlPhyOp) is not wired yet; fail closed so FRL >600 MHz
+    // timings are neither advertised nor attempted until PHY training is implemented.
+    return false;
+}
+
 rdna4hdmi::HdmiModePlan planHdmiRuntimeMode(const rdna4edidmodes::DetailedTiming &target,
                                             const rdna4hdmiauto::HdmiSinkCaps &caps,
                                             const rdna4hdmiauto::ScdcProbe &scdc,
                                             uint8_t bpc,
                                             bool hdr10,
-                                            uint16_t dscBppX16) {
-    return rdna4hdmi::plan_hdmi_mode(target, caps, scdc, bpc, hdr10, hdmiFrlLatchedOn(), dscBppX16);
+                                            uint16_t dscBppX16,
+                                            bool allowSdrBpcFallback) {
+    const bool allowFrl = hdmiFrlLatchedOn() && hdmiFrlPhyReady();
+    if (allowSdrBpcFallback) {
+        return rdna4hdmi::plan_hdmi_mode_with_sdr_fallback(
+            target, caps, scdc, bpc, hdr10, allowFrl, dscBppX16);
+    }
+    return rdna4hdmi::plan_hdmi_mode(target, caps, scdc, bpc, hdr10, allowFrl, dscBppX16);
 }
 
 rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
@@ -252,15 +372,17 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
                                                   const rdna4hdmi::HdmiModePlan &plan,
                                                   const rdna4hdmi::HdmiPriorLink &prior,
                                                   const rdna4hdmi::AviInfoParams &avi,
-                                                  const rdna4modeset::HdrMeta *hdrMeta) {
+                                                  const rdna4modeset::HdrMeta *hdrMeta,
+                                                  bool coldStart) {
     rdna4hdmi::HdmiSwitchResult out {};
     if (!drv || plan.status != rdna4hdmi::HdmiPlanStatus::Ok) {
         out.status = rdna4hdmi::HdmiSwitchStatus::InvalidArgs;
         return out;
     }
-    if (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl && !hdmiFrlLatchedOn()) {
-        RDNA4LOG("hdmi-modeset: refusing HDMI 2.1 FRL on OTG%u DIG%u without garnet-hdmi-frl=1",
-                 route.otg, route.dig);
+    if (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl &&
+        (!hdmiFrlLatchedOn() || !hdmiFrlPhyReady())) {
+        RDNA4LOG("hdmi-modeset: refusing HDMI 2.1 FRL on OTG%u DIG%u (optIn=%u phyReady=%u)",
+                 route.otg, route.dig, hdmiFrlLatchedOn() ? 1u : 0u, hdmiFrlPhyReady() ? 1u : 0u);
         out.status = rdna4hdmi::HdmiSwitchStatus::FrlTrainFailed;
         return out;
     }
@@ -269,13 +391,32 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
         return out;
     }
 
-    rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay);
-    if (!txn.ok) {
-        out.status = rdna4hdmi::HdmiSwitchStatus::SnapshotFailed;
-        return out;
+    uint32_t maxDispKhz = 0u;
+    uint32_t maxDppKhz = 0u;
+    if (coldStart) {
+        rdna4dal::ClockSnapshot snap {};
+        bool haveSnap = dcn_dal_clock_snapshot(&snap);
+        if (!haveSnap) {
+            haveSnap = dcn_dal_refresh_clock_snapshot(drv, &snap);
+        }
+        if (haveSnap) {
+            if (snap.dispclk.count > 0u && snap.dispclk.count <= rdna4dal::kDpmMaxLevels) {
+                maxDispKhz = snap.dispclk.kHz[snap.dispclk.count - 1u];
+            }
+            if (snap.dppclk.count > 0u && snap.dppclk.count <= rdna4dal::kDpmMaxLevels) {
+                maxDppKhz = snap.dppclk.kHz[snap.dppclk.count - 1u];
+            }
+        }
     }
 
-    HdmiAuditTag audit { "hdmi-modeset" };
+    HdmiLeaseHolder lease;
+    HdmiAuditTag audit {
+        coldStart ? "sec-hdmi" : "hdmi-modeset",
+        drv,
+        &lease,
+        maxDispKhz,
+        maxDppKhz,
+    };
     rdna4hdmi::HdmiHw ops {};
     ops.cookie = &audit;
     ops.rdSeg = hdmi_read_register;
@@ -285,17 +426,20 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     ops.dmubSubmit = hdmi_send_dmub;
     ops.scdcRead = hdmi_scdc_read_bytes;
     ops.scdcWrite = hdmi_scdc_write_bytes;
+    ops.raiseClocks = hdmi_raise_clocks;
     // HPO FRL PHY backend remains null until validated on physical HDMI 2.1 FRL hardware;
     // train_hdmi_frl_link fails closed and restores prior TMDS state if invoked.
     ops.frlPhyOp = nullptr;
 
-    out = rdna4hdmi::switch_hdmi_mode(ops, route, target, plan, prior, avi, hdrMeta, true);
+    out = rdna4hdmi::switch_hdmi_mode(ops, route, target, plan, prior, avi, hdrMeta, true, coldStart);
+    lease.release();
     const char *linkKind = (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl)
                                ? rdna4hdmi::frl_rate_name(plan.frlRate)
                                : "TMDS";
-    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s status=%u rolledBack=%u measured=%umHz",
+    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s cold=%u status=%u rolledBack=%u measured=%umHz",
              route.otg, route.dig, target.width, target.height, plan.pixelClockKhz, plan.bpc,
-             linkKind, static_cast<uint32_t>(out.status), out.rolledBack ? 1u : 0u, out.measuredMilliHz);
+             linkKind, coldStart ? 1u : 0u, static_cast<uint32_t>(out.status),
+             out.rolledBack ? 1u : 0u, out.measuredMilliHz);
     return out;
 }
 
@@ -340,6 +484,9 @@ bool dmubSubmitRaw(GarnetDriver *drv, const uint32_t cmdWords[16]) {
         pkt.header = cmdWords[0];
         memcpy(pkt.payload, &cmdWords[1], 60u);
         return dcn_dal_dmub_submit_batch(&pkt, 1u, 200000u) == DCN41_OK;
+    }
+    if (dcn_dal_dmub_faulted()) {
+        return false;
     }
 
     if (gLr.state != RDNA4LR_READY || !dcn_hw_ready()) {

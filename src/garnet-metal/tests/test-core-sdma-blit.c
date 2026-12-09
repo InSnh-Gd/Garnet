@@ -71,14 +71,29 @@ static void test_transfer_queue_discovery_and_killswitch(void) {
     mock_vk_fill_dispatch(&vk);
     mock_vk_fill_platform(&mv, &plat);
 
+    /* Dedicated SDMA transfer queue is opt-in (GARNET_ASYNC_SDMA=1) to avoid creating
+     * an unused 3rd queue family in RADV on workloads that don't submit async SDMA. */
     gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(!dev.async_transfer_on);
+    assert(dev.transfer_qfi == dev.gfx_qfi);
+    gm_vk_device_close(&dev);
+
+    /* GARNET_ASYNC_SDMA=1 enables dedicated transfer queue for non-WS processes. */
+    mock_vk_set_env(&mv, "GARNET_ASYNC_SDMA", "1");
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
     assert(dev.async_transfer_on);
     assert(dev.transfer_qfi != dev.gfx_qfi);
     assert(dev.transfer_q != VK_NULL_HANDLE && dev.transfer_q != dev.gfx_q);
     gm_vk_device_close(&dev);
 
-    /* GARNET_NO_ASYNC_SDMA=1 disables dedicated transfer queue cleanly. */
+    /* WindowServer keeps async transfer OFF even if GARNET_ASYNC_SDMA=1. */
+    assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);
+    assert(!dev.async_transfer_on);
+    assert(dev.transfer_qfi == dev.gfx_qfi);
+    gm_vk_device_close(&dev);
+
+    /* GARNET_NO_ASYNC_SDMA=1 overrides GARNET_ASYNC_SDMA=1 cleanly. */
     mock_vk_set_env(&mv, "GARNET_NO_ASYNC_SDMA", "1");
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
     assert(!dev.async_transfer_on);
@@ -97,6 +112,7 @@ static void test_routing_segmentation_and_edges(void) {
     mock_vk_fill_dispatch(&vk);
     vk.cmd_copy_buffer = rec_vk_copy_buffer;
     mock_vk_fill_platform(&mv, &plat);
+    mock_vk_set_env(&mv, "GARNET_ASYNC_SDMA", "1");
 
     gm_vk_device_t dev;
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
@@ -232,9 +248,98 @@ static void test_routing_segmentation_and_edges(void) {
     mock_vk_destroy(&mv);
 }
 
+typedef struct {
+    gm_vk_device_t *dev;
+    VkCommandBuffer xfer_cmd;
+    VkSemaphore     wait_sem;
+    uint64_t        wait_val;
+    VkFence         fence;
+    uint64_t        submits;
+    uint64_t        bytes;
+} sdma_xfer_cb_ctx_t;
+
+static int test_transfer_queue_chunk_cb(void *ctx,
+                                        VkBuffer src, uint64_t src_off,
+                                        VkBuffer dst, uint64_t dst_off,
+                                        uint64_t chunk_size,
+                                        uint64_t seg_index,
+                                        uint64_t seg_total) {
+    (void)src; (void)src_off; (void)dst; (void)dst_off; (void)seg_total;
+    sdma_xfer_cb_ctx_t *xc = (sdma_xfer_cb_ctx_t *)ctx;
+    VkSemaphore ws = (seg_index == 0ull) ? xc->wait_sem : VK_NULL_HANDLE;
+    uint64_t wv = (seg_index == 0ull) ? xc->wait_val : 0ull;
+    VkResult r = gm_sdma_blit_submit_transfer(xc->dev, xc->xfer_cmd, ws, wv,
+                                              VK_NULL_HANDLE, 0ull, xc->fence);
+    if (r != VK_SUCCESS) return -EIO;
+    xc->submits++;
+    xc->bytes += chunk_size;
+    return 0;
+}
+
+static void test_transfer_queue_caps_and_timeline_sync(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    mock_vk_set_env(&mv, "GARNET_ASYNC_SDMA", "1");
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    /* Same queue family as gfx must NOT advertise a distinct Vulkan transfer queue. */
+    gm_vk_device_t same_qfi = dev;
+    same_qfi.transfer_qfi = same_qfi.gfx_qfi;
+    gm_sdma_blit_caps_t same_caps = gm_sdma_blit_caps_from_device(&same_qfi, 0u, false);
+    assert(!same_caps.has_vk_transfer_queue);
+
+    /* Timeline wait/signal chaining succeeds when timeline_semaphore is enabled,
+     * and fails closed with VK_ERROR_FEATURE_NOT_PRESENT when disabled. */
+    const VkCommandBuffer xcmd = (VkCommandBuffer)(uintptr_t)0x5101u;
+    const VkSemaphore tsem = (VkSemaphore)(uintptr_t)0x5201u;
+    const VkFence fence = (VkFence)(uintptr_t)0x5301u;
+    assert(gm_sdma_blit_submit_transfer(&dev, xcmd, tsem, 7ull, VK_NULL_HANDLE, 0ull, fence) == VK_SUCCESS);
+    assert(mv.submit_calls == 1u);
+
+    dev.feats.timeline_semaphore = false;
+    assert(gm_sdma_blit_submit_transfer(&dev, xcmd, tsem, 8ull, VK_NULL_HANDLE, 0ull, fence) ==
+           VK_ERROR_FEATURE_NOT_PRESENT);
+    assert(mv.submit_calls == 1u);
+    dev.feats.timeline_semaphore = true;
+
+    /* End-to-end multi-chunk (> 16 MiB) transfer via async_fn -> gm_sdma_blit_submit_transfer. */
+    gm_cb_state_t cb;
+    memset(&cb, 0, sizeof(cb));
+    gm_sdma_blit_caps_t caps = gm_sdma_blit_caps_from_device(&dev, GARNET_SDMA_RING_F_KERNEL_ASYNC, false);
+    assert(caps.has_vk_transfer_queue);
+    gm_sdma_copy_req_t req = {
+        .src = (VkBuffer)(uintptr_t)0x6101u, .src_off = 0ull, .src_len = 64ull << 20,
+        .dst = (VkBuffer)(uintptr_t)0x6102u, .dst_off = 0ull, .dst_len = 64ull << 20,
+        .copy_size = 34ull << 20,
+    };
+    sdma_xfer_cb_ctx_t xc = {
+        .dev = &dev, .xfer_cmd = xcmd, .wait_sem = tsem, .wait_val = 9ull, .fence = fence,
+    };
+    gm_sdma_blit_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+    gm_sdma_copy_plan_t plan;
+    assert(gm_sdma_blit_record_copy(&dev, &cb, (VkCommandBuffer)(uintptr_t)0x5002u,
+                                    &caps, &req, test_transfer_queue_chunk_cb, &xc, &stats, &plan));
+    assert(plan.route == GM_SDMA_ROUTE_ASYNC_SDMA && plan.segment_count == 3ull);
+    assert(xc.submits == 3ull && xc.bytes == (34ull << 20));
+    assert(stats.async_copies == 1ull && stats.async_segments == 3ull);
+    assert(mv.submit_calls == 4u);
+
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_transfer_queue_discovery_and_killswitch();
     test_routing_segmentation_and_edges();
+    test_transfer_queue_caps_and_timeline_sync();
     printf("PASS test-core-sdma-blit\n");
     return 0;
 }
