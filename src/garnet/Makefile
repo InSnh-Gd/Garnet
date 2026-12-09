@@ -15,6 +15,8 @@ BUILD    ?= build
 CHIPS    ?= navi48 navi44
 GARNET_EMBED_FW        ?= 1
 GARNET_BOOTKC_LATEBIND ?= 0
+GARNET_BUILD_UUID      ?= 00000000000000000000000000000000
+RDNA4_RELEASE          ?= 0
 
 ifeq ($(UNAME_S),Darwin)
 SIGN     ?= 1
@@ -168,7 +170,8 @@ COMMON_DEFS := \
 	-DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
 	-D_FORTIFY_SOURCE=0 \
 	-DGARNET_EMBED_FW=$(GARNET_EMBED_FW) \
-	-DGARNET_BOOTKC_LATEBIND=$(GARNET_BOOTKC_LATEBIND)
+	-DGARNET_BOOTKC_LATEBIND=$(GARNET_BOOTKC_LATEBIND) \
+	-DGARNET_BUILD_UUID_STR=\"$(GARNET_BUILD_UUID)\"
 
 SDK_INCLUDES := \
 	-isystem $(MKSDK)/Headers \
@@ -241,7 +244,10 @@ check-version:
 		p = plistlib.loads(Path("Info.plist").read_bytes()); \
 		assert m and m.group(1) == v, f"version header mismatch: {m.group(1) if m else None} != {v}"; \
 		assert p["CFBundleShortVersionString"] == v and p["CFBundleVersion"] == v, "Info.plist version mismatch"; \
-		print(f"check-version: OK ({v})")'
+		u, rel = sys.argv[1], int(sys.argv[2]); \
+		assert re.fullmatch(r"[0-9a-f]{32}", u), f"GARNET_BUILD_UUID must be 32 lowercase hex chars: {u!r}"; \
+		assert not (rel == 1 and u == "0" * 32), "RDNA4_RELEASE=1 forbids all-zero GARNET_BUILD_UUID"; \
+		print(f"check-version: OK ({v}, uuid={u[:8]}...)")' "$(GARNET_BUILD_UUID)" "$(RDNA4_RELEASE)"
 
 check-firmware:
 	@missing=""; \
@@ -342,7 +348,7 @@ $(EXEC): $(OBJS) | $(MACOS_DIR)
 $(PLIST_OUT): Info.plist $(EMBED_STAMP) | $(MACOS_DIR)
 ifeq ($(GARNET_BOOTKC_LATEBIND),1)
 	@python3 -c 'import plistlib, sys; from pathlib import Path; \
-		embed_fw = int(sys.argv[1]); \
+		embed_fw, uuid_str = int(sys.argv[1]), sys.argv[2]; \
 		p = plistlib.loads(Path("Info.plist").read_bytes()); \
 		pers = p.get("IOKitPersonalities", {}); \
 		fb = pers.pop("AMDGarnetPrimaryFramebuffer", None); \
@@ -350,9 +356,13 @@ ifeq ($(GARNET_BOOTKC_LATEBIND),1)
 		p.get("OSBundleLibraries", {}).pop("com.apple.iokit.IOGraphicsFamily", None); \
 		p["GarnetBootKCLateBind"] = True; \
 		p["GarnetExternalFirmware"] = (embed_fw == 0); \
-		Path("$@").write_bytes(plistlib.dumps(p))' "$(GARNET_EMBED_FW)"
+		p["GarnetBuildUUID"] = uuid_str; \
+		Path("$@").write_bytes(plistlib.dumps(p))' "$(GARNET_EMBED_FW)" "$(GARNET_BUILD_UUID)"
 else
-	cp Info.plist $@
+	@python3 -c 'import plistlib, sys; from pathlib import Path; \
+		p = plistlib.loads(Path("Info.plist").read_bytes()); \
+		p["GarnetBuildUUID"] = sys.argv[1]; \
+		Path("$@").write_bytes(plistlib.dumps(p))' "$(GARNET_BUILD_UUID)"
 endif
 
 check-embed-dual: $(EXEC)

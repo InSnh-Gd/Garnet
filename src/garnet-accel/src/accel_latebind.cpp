@@ -10,6 +10,10 @@
 #define GARNET_BOOTKC_LATEBIND 0
 #endif
 
+#ifndef GARNET_BUILD_UUID_STR
+#define GARNET_BUILD_UUID_STR "00000000000000000000000000000000"
+#endif
+
 #if GARNET_BOOTKC_LATEBIND
 
 #include "accel_latebind.hpp"
@@ -256,7 +260,7 @@ void publish_deferred_accel_personalities() {
     };
 
     OSDictionary *accDict = OSDictionary::withCapacity(9u);
-    OSDictionary *propMatch = OSDictionary::withCapacity(1u);
+    OSDictionary *propMatch = OSDictionary::withCapacity(2u);
     OSNumber *scoreNum = OSNumber::withNumber(1000ULL, 32u);
     OSDictionary *fb1Dict = buildFbPersonality(1u);
     OSDictionary *fb2Dict = buildFbPersonality(2u);
@@ -264,6 +268,7 @@ void publish_deferred_accel_personalities() {
     const bool built =
         accDict && propMatch && scoreNum && fb1Dict && fb2Dict && arr &&
         propMatch->setObject("Garnet,AccelLink", kOSBooleanTrue) &&
+        set_accel_dict_str(propMatch, "Garnet,BuildUUID", GARNET_BUILD_UUID_STR) &&
         set_accel_dict_str(accDict, "CFBundleIdentifier", "org.garnet.accel") &&
         set_accel_dict_str(accDict, "IOClass", "GarnetAccelerator") &&
         set_accel_dict_str(accDict, "IOMatchCategory", "IOAccelerator") &&

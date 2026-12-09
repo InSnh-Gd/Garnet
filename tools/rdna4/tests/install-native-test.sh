@@ -674,6 +674,11 @@ elif mode == "add-bootkc-payload":
             p = kb / "Contents/Info.plist"
             info = load(p)
             info["GarnetBootKCLateBind"] = True
+            if variant != "missing-uuid":
+                if variant == "uuid-mismatch" and kb == bk / accel:
+                    info["GarnetBuildUUID"] = "fedcba9876543210fedcba9876543210"
+                else:
+                    info["GarnetBuildUUID"] = "0123456789abcdef0123456789abcdef"
             if kb == bk / garnet:
                 info["GarnetExternalFirmware"] = variant in ("external-fw", "missing-fw")
             dump(p, info)
@@ -1527,6 +1532,18 @@ case_bootkc_rejections() {
     check add-bootkc-payload mixed-fw
     before_check
     expect_failure 'refusing stray firmware directory' deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    fresh bootkc-uuid-mismatch
+    check add-bootkc-payload uuid-mismatch
+    before_check
+    expect_failure 'GarnetBuildUUID mismatch' deploy install --check --mode bootkc
+    assert_check_unchanged
+
+    fresh bootkc-missing-uuid
+    check add-bootkc-payload missing-uuid
+    before_check
+    expect_failure 'must declare GarnetBuildUUID' deploy install --check --mode bootkc
     assert_check_unchanged
 
     fresh bootkc-external-fw

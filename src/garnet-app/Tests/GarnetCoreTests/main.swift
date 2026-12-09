@@ -5199,6 +5199,52 @@ struct GarnetCoreTestsRunner {
         }
         check("Live-root /Library/GPUBundles SIP check allows 0x0002 FS-only unlock", live0002GPUBundlesOK)
 
+        // 4f. OpenCoreValidator rejects mismatched GarnetBuildUUID between EFI/OC/Kexts/{Garnet,GarnetAccel}.kext
+        let ocUuidRoot = tmpDir.appendingPathComponent("oc-uuid-check/EFI/OC")
+        let ocUuidKexts = ocUuidRoot.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: ocUuidKexts.appendingPathComponent("Garnet.kext/Contents"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: ocUuidKexts.appendingPathComponent("GarnetAccel.kext/Contents"), withIntermediateDirectories: true)
+        let writeBuildUUIDPlist: (URL, String, String) throws -> Void = { url, bid, uuid in
+            let dict: [String: Any] = [
+                "CFBundleIdentifier": bid,
+                "GarnetBootKCLateBind": true,
+                "GarnetBuildUUID": uuid
+            ]
+            try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0).write(to: url)
+        }
+        try writeBuildUUIDPlist(
+            ocUuidKexts.appendingPathComponent("Garnet.kext/Contents/Info.plist"),
+            "org.garnet.driver",
+            "0123456789abcdef0123456789abcdef"
+        )
+        try writeBuildUUIDPlist(
+            ocUuidKexts.appendingPathComponent("GarnetAccel.kext/Contents/Info.plist"),
+            "org.garnet.accel",
+            "fedcba9876543210fedcba9876543210"
+        )
+        let ocUuidConfig = ocUuidRoot.appendingPathComponent("config.plist")
+        let ocUuidPlist: [String: Any] = [
+            "Kernel": ["Add": [
+                ["BundlePath": "GarnetPCIBarCompat.kext", "Enabled": true, "ExecutablePath": "Contents/MacOS/GarnetPCIBarCompat", "PlistPath": "Contents/Info.plist", "MinKernel": "24.0.0", "MaxKernel": "25.99.99"],
+                ["BundlePath": "Garnet.kext", "Enabled": true, "ExecutablePath": "Contents/MacOS/Garnet", "PlistPath": "Contents/Info.plist", "MinKernel": "24.0.0", "MaxKernel": "25.99.99"],
+                ["BundlePath": "GarnetAccel.kext", "Enabled": true, "ExecutablePath": "Contents/MacOS/GarnetAccel", "PlistPath": "Contents/Info.plist", "MinKernel": "24.0.0", "MaxKernel": "25.99.99"]
+            ]],
+            "NVRAM": [
+                "Add": ["7C436110-AB2A-4BBB-A880-FE41995C9F82": ["boot-args": "-v", "csr-active-config": Data([0, 0, 0, 0])]],
+                "Delete": ["7C436110-AB2A-4BBB-A880-FE41995C9F82": ["boot-args", "csr-active-config"]]
+            ]
+        ]
+        try PropertyListSerialization.data(fromPropertyList: ocUuidPlist, format: .xml, options: 0).write(to: ocUuidConfig)
+        let uuidMismatchReport = try OpenCoreValidator.validate(
+            configURL: ocUuidConfig,
+            mode: .full,
+            amfiMode: .legacy,
+            installMode: .bootkc
+        )
+        check("OpenCoreValidator emits error when BootKC Garnet.kext and GarnetAccel.kext GarnetBuildUUID differ",
+              !uuidMismatchReport.valid
+              && uuidMismatchReport.findings.contains { $0.severity == .error && $0.message.contains("GarnetBuildUUID mismatch") })
+
         let fs0002BootInstall = try SystemDiskInstaller.install(
             payloadURL: fix.payloadDir,
             options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkc),

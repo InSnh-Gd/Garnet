@@ -466,6 +466,20 @@ inline bool is_valid_syskc_disk_addr(uint64_t addr) {
     return (addr > 0ULL && addr < kMaxSysKCFileBytes) || is_canonical_kernel_addr(addr);
 }
 
+// Validate a 32-character lowercase hexadecimal kext build UUID string.
+inline bool build_uuid_well_formed(const char *s, bool rejectAllZero = false) {
+    if (!s) return false;
+    bool anyNonZero = false;
+    for (size_t i = 0u; i < 32u; ++i) {
+        const char c = s[i];
+        const bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!isHex) return false;
+        if (c != '0') anyNonZero = true;
+    }
+    if (s[32u] != '\0') return false;
+    return !rejectAllZero || anyNonZero;
+}
+
 inline uint32_t read_le32(const uint8_t *p) {
     return static_cast<uint32_t>(p[0])
          | (static_cast<uint32_t>(p[1]) << 8)

@@ -843,6 +843,23 @@ int main() {
             check("hold_watchdog_decide keeps when driver is stopping",
                   hold_watchdog_decide(false, false, true) == HoldWatchdogAction::kKeep);
         }
+
+        // 13. Build UUID format validation
+        {
+            check("build_uuid_well_formed accepts valid 32-char lowercase hex UUID",
+                  build_uuid_well_formed("0123456789abcdef0123456789abcdef", true));
+            check("build_uuid_well_formed accepts all-zero dev default unless rejectAllZero=true",
+                  build_uuid_well_formed("00000000000000000000000000000000", false)
+                  && !build_uuid_well_formed("00000000000000000000000000000000", true));
+            check("build_uuid_well_formed rejects null, uppercase, short, long, and non-hex",
+                  !build_uuid_well_formed(nullptr)
+                  && !build_uuid_well_formed("")
+                  && !build_uuid_well_formed("0123456789ABCDEF0123456789abcdef")
+                  && !build_uuid_well_formed("0123456789abcdef0123456789abcde")
+                  && !build_uuid_well_formed("0123456789abcdef0123456789abcdef0")
+                  && !build_uuid_well_formed("01234567-89ab-cdef-0123-456789abcdef")
+                  && !build_uuid_well_formed("0123456789abcdef0123456789abcdeg"));
+        }
     }
 
     printf("syskc_latebind_test: %d passed, %d failed\n", gPass, gFail);

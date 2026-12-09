@@ -44,6 +44,10 @@
 
 #define MNLOG(fmt, ...) AMDGPU_LOG("metal", fmt, ##__VA_ARGS__)
 
+#ifndef GARNET_BUILD_UUID_STR
+#define GARNET_BUILD_UUID_STR "00000000000000000000000000000000"
+#endif
+
 static_assert(GARNET_METAL_UC_GARNETN == RDNA4N_UC_TYPE,
               "GarnetMetalOps.h and GarnetNativeABI.h 'GRNT' user-client type must match");
 
@@ -784,6 +788,7 @@ IOReturn offer(GarnetDriver *d) {
     IOLockLock(gLinkLock);
     gOwner = d;
     IOLockUnlock(gLinkLock);
+    pci->setProperty("Garnet,BuildUUID", GARNET_BUILD_UUID_STR);
     pci->setProperty(GARNET_METAL_LINK_PROPERTY, kOSBooleanTrue);
     pci->registerService(kIOServiceAsynchronous);
     return kIOReturnSuccess;
@@ -793,6 +798,7 @@ void rematch(GarnetDriver *d) {
     (void)d;
     IOService *pci = garnet_driver_pci();
     if (pci) {
+        pci->setProperty("Garnet,BuildUUID", GARNET_BUILD_UUID_STR);
         pci->setProperty(GARNET_METAL_LINK_PROPERTY, kOSBooleanTrue);
         pci->registerService(kIOServiceAsynchronous);
     }
@@ -801,7 +807,10 @@ void rematch(GarnetDriver *d) {
 void withdraw_offer(GarnetDriver *d) {
     (void)d;
     IOService *pci = garnet_driver_pci();
-    if (pci) pci->removeProperty(GARNET_METAL_LINK_PROPERTY);
+    if (pci) {
+        pci->removeProperty(GARNET_METAL_LINK_PROPERTY);
+        pci->removeProperty("Garnet,BuildUUID");
+    }
 }
 
 IOService *accelerator() {

@@ -560,6 +560,19 @@ int main() {
                                           0xFFFFFF7F94BE65F0ULL, 0x14BE65F0ULL,
                                           zbSlide)
               && zbSlide == 0xFFFFFF7F80000000ULL);
+
+        // Build UUID handshake format validation
+        check("build_uuid_well_formed accepts valid 32-char lowercase hex UUID",
+              build_uuid_well_formed("fedcba98765432100123456789abcdef", true));
+        check("build_uuid_well_formed enforces rejectAllZero on release UUIDs",
+              build_uuid_well_formed("00000000000000000000000000000000", false)
+              && !build_uuid_well_formed("00000000000000000000000000000000", true));
+        check("build_uuid_well_formed rejects malformed UUIDs",
+              !build_uuid_well_formed(nullptr)
+              && !build_uuid_well_formed("FEDCBA98765432100123456789abcdef")
+              && !build_uuid_well_formed("0123456789abcdef")
+              && !build_uuid_well_formed("0123456789abcdef0123456789abcdef0")
+              && !build_uuid_well_formed("0123456789abcdef0123456789abcdez"));
     }
 
     printf("accel_latebind_test: %d passed, %d failed\n", gPass, gFail);

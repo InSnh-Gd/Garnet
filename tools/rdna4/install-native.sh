@@ -254,6 +254,18 @@ if [ "$install_mode" = bootkc ]; then
     verify_bootkc_kext "$bootkc_garnet_src" "$GARNET_BUNDLE_ID" "$GARNET_EXECUTABLE" "BootKC $GARNET_BUNDLE"
     verify_bootkc_kext "$bootkc_accel_src" "$ACCEL_BUNDLE_ID" "$ACCEL_EXECUTABLE" "BootKC $ACCEL_BUNDLE"
 
+    bootkc_garnet_uuid=$(bundle_value "$bootkc_garnet_src" GarnetBuildUUID 2>/dev/null || :)
+    bootkc_accel_uuid=$(bundle_value "$bootkc_accel_src" GarnetBuildUUID 2>/dev/null || :)
+    [ -n "$bootkc_garnet_uuid" ] && [ -n "$bootkc_accel_uuid" ] \
+        || fail "BootKC kexts must declare GarnetBuildUUID in Contents/Info.plist"
+    case "$bootkc_garnet_uuid" in
+        *[!0-9a-f]*) fail "Malformed GarnetBuildUUID in $GARNET_BUNDLE: $bootkc_garnet_uuid";;
+    esac
+    [ "${#bootkc_garnet_uuid}" -eq 32 ] \
+        || fail "Malformed GarnetBuildUUID in $GARNET_BUNDLE: $bootkc_garnet_uuid"
+    [ "$bootkc_garnet_uuid" = "$bootkc_accel_uuid" ] \
+        || fail "BootKC kext GarnetBuildUUID mismatch: $GARNET_BUNDLE=$bootkc_garnet_uuid vs $ACCEL_BUNDLE=$bootkc_accel_uuid"
+
     bootkc_ext_fw_raw=$(bundle_value "$bootkc_garnet_src" GarnetExternalFirmware 2>/dev/null || :)
     if [ "$bootkc_ext_fw_raw" = true ] || [ "$bootkc_ext_fw_raw" = 1 ]; then
         bootkc_external_fw=1

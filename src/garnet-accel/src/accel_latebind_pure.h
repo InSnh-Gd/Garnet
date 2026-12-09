@@ -250,6 +250,20 @@ inline const AccelBuildLayout *find_verified_build_layout(const char *buildTag) 
     return nullptr;
 }
 
+// Validate a 32-character lowercase hexadecimal kext build UUID string.
+inline bool build_uuid_well_formed(const char *s, bool rejectAllZero = false) {
+    if (!s) return false;
+    bool anyNonZero = false;
+    for (size_t i = 0u; i < 32u; ++i) {
+        const char c = s[i];
+        const bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!isHex) return false;
+        if (c != '0') anyNonZero = true;
+    }
+    if (s[32u] != '\0') return false;
+    return !rejectAllZero || anyNonZero;
+}
+
 enum class AccelLateBindVerdict : uint32_t {
     kOk = 0,
     kDisabled,
