@@ -133,7 +133,7 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 | --- | --- | --- |
 | Boot, PCI, and safety | `garnet`, `garnet-bootkc` (when built with `GARNET_BOOTKC_LATEBIND=1`), `garnet-watchdog`, `garnet-full-bar`, `garnet-rebar-compat`, `garnet-pat-wc`, `garnet-pcie-atomic`, `garnet-webkitgpu`, `garnet-gl` | `garnet-watchdog-eager=1`, `garnet-stage=<N>`, `garnet-boot-timeout=<sec>` |
 | Power and clocks | `garnet-gfx-cg`, `garnet-idle-dpm`, `garnet-det0`, `garnet-fams2`, `garnet-dmcub-fw` | `garnet-gfxoff=1`, `garnet-idle-clamp=1`, `garnet-uclk-pin=1`, `garnet-subvp=1` + `garnet-subvp-stage=1..4` (`garnet-mall=0` kills), `garnet-s3=1`, `garnet-runpm=1` |
-| Display, media, compute | `garnet-hdr10`, `garnet-dual-display`, `garnet-mst`, `garnet-scaler`, `garnet-hwcursor`, `garnet-audio`, `garnet-i2c`, `garnet-ddc`, `garnet-mes-umq`, `garnet-vcn`, `garnet-vcn-dpg`, `garnet-vt`, `garnet-jpeg`, `garnet-gva` | `garnet-vrr=1`, `garnet-hdmi-frl=1`, `garnet-odm=1`, `garnet-same-size=1` |
+| Display, media, compute | `garnet-vrr`, `garnet-hdr10`, `garnet-dual-display`, `garnet-mst`, `garnet-scaler`, `garnet-hwcursor`, `garnet-audio`, `garnet-i2c`, `garnet-ddc`, `garnet-mes-umq`, `garnet-vcn`, `garnet-vcn-dpg`, `garnet-vt`, `garnet-jpeg`, `garnet-gva` | `garnet-hdmi-frl=1`, `garnet-odm=1`, `garnet-same-size=1` |
 
 ### Canonical `GARNET_*` runtime environment variables
 

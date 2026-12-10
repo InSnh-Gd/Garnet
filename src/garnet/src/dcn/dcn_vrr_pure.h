@@ -15,9 +15,19 @@
 
 namespace rdna4vrr {
 
-// ---- Opt-in boot-arg policy (`garnet-vrr=1` enables; absent or `=0` disables) ----
+// ---- Default-ON capability gate (`garnet-vrr=0` disables; `garnet-vrr=2` forces HW arming) ----
+// Hardware OTG/DPCD VRR remains in standby with zero FAMS2/UCLK impact until the OS enables VRR
+// (or `garnet-vrr=2` explicitly requests bench force-arming).
 inline bool boot_arg_enabled(bool present, uint32_t value) {
-	return garnetboot::on_if_nonzero(present, value);
+	return garnetboot::on_unless_zero(present, value);
+}
+
+inline bool boot_arg_force_arm(bool present, uint32_t value) {
+	return present && value == 2u;
+}
+
+inline bool should_arm_hardware(bool gateEnabled, bool osEnabled, bool forceArm) {
+	return gateEnabled && (osEnabled || forceArm);
 }
 
 // ---- DCN 4.01 OTG / VPG / DP / HDMI VRR register offsets (DMU segment 2, dcn_4_1_0_offset.h) ----

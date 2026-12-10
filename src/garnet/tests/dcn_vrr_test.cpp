@@ -92,11 +92,22 @@ rdna4edidmodes::DetailedTiming makeTiming(uint32_t w, uint32_t h, uint32_t hb, u
 }
 
 void testBootArgGate() {
-	assert(!rdna4vrr::boot_arg_enabled(false, 0u));
-	assert(!rdna4vrr::boot_arg_enabled(false, 1u));
+	assert(rdna4vrr::boot_arg_enabled(false, 0u));
+	assert(rdna4vrr::boot_arg_enabled(false, 1u));
 	assert(!rdna4vrr::boot_arg_enabled(true, 0u));
 	assert(rdna4vrr::boot_arg_enabled(true, 1u));
 	assert(rdna4vrr::boot_arg_enabled(true, 2u));
+
+	assert(!rdna4vrr::boot_arg_force_arm(false, 2u));
+	assert(!rdna4vrr::boot_arg_force_arm(true, 0u));
+	assert(!rdna4vrr::boot_arg_force_arm(true, 1u));
+	assert(rdna4vrr::boot_arg_force_arm(true, 2u));
+
+	// Default-ON capability stays in standby (zero FAMS2/UCLK impact) until OS enables VRR or forceArm=2.
+	assert(!rdna4vrr::should_arm_hardware(true, false, false));
+	assert(rdna4vrr::should_arm_hardware(true, true, false));
+	assert(rdna4vrr::should_arm_hardware(true, false, true));
+	assert(!rdna4vrr::should_arm_hardware(false, true, true));
 }
 
 void testMalformedEdidFailClosed() {

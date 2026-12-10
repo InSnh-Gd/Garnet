@@ -311,7 +311,8 @@ void AMDGarnetPrimaryFramebuffer::syncAudioAndVrrLocked(GarnetDriver *driver,
         const rdna4audio::AudioHw audHw = make_audio_hw(&cookie);
 
         rdna4dcn::vrrRefreshCapabilities(this, fVrr, fEdid, fEdidLen, fDpcdCaps, &timing, fActiveOutput.isDp);
-        if (fVrr.gateEnabled && fVrr.caps.supported && fActiveOutput.isDp && fActiveOutput.auxValid) {
+        if (rdna4vrr::should_arm_hardware(fVrr.gateEnabled, fVrr.osEnabled, fVrr.forceArm) &&
+            fVrr.caps.supported && fActiveOutput.isDp && fActiveOutput.auxValid) {
             const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
             if (!auxAlreadyHeld) {
                 rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);

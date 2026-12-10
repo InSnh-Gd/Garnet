@@ -427,9 +427,10 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     arg = 0u;
     fAudio.gateEnabled = rdna4audio::boot_arg_enabled(
         PE_parse_boot_argn("garnet-audio", &arg, sizeof(arg)), arg);
-    arg = 0u;
-    fVrr.gateEnabled = rdna4vrr::boot_arg_enabled(
-        PE_parse_boot_argn("garnet-vrr", &arg, sizeof(arg)), arg);
+    arg = 1u;
+    const bool vrrArgPresent = PE_parse_boot_argn("garnet-vrr", &arg, sizeof(arg));
+    fVrr.gateEnabled = rdna4vrr::boot_arg_enabled(vrrArgPresent, arg);
+    fVrr.forceArm    = rdna4vrr::boot_arg_force_arm(vrrArgPresent, arg);
 
     arg = 1u;
     fDet0Allowed = rdna4pwr::det0_expand_enabled(

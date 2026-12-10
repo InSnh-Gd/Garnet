@@ -1,5 +1,6 @@
 // dcn_vrr.h: Kernel runtime controller and IORegistry telemetry publisher for
-// DCN 4.01 VRR / FreeSync (gated behind opt-in boot-arg `garnet-vrr=1`).
+// DCN 4.01 VRR / FreeSync (default-ON capability standby; kill-switch `garnet-vrr=0`,
+// explicit bench force-arm `garnet-vrr=2`).
 #pragma once
 
 #include <stddef.h>
@@ -13,6 +14,8 @@ namespace rdna4dcn {
 
 struct VrrRuntimeState {
 	bool gateEnabled { false };
+	bool osEnabled { false };
+	bool forceArm { false };
 	bool active { false };
 	uint32_t otg { 0u };
 	uint32_t dig { 0u };

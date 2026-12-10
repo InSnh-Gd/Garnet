@@ -45,7 +45,7 @@ void vrrRefreshCapabilities(IOService *fb, VrrRuntimeState &st,
 	if (!st.active) {
 		if (!st.gateEnabled) {
 			snprintf(st.stateText, sizeof(st.stateText),
-			         "off (opt-in; set garnet-vrr=1; range=%s src=%s)",
+			         "off (garnet-vrr=0; range=%s src=%s)",
 			         st.rangeText, rdna4vrr::sourceName(st.caps.source));
 		} else if (!st.caps.supported) {
 			strlcpy(st.stateText,
@@ -56,6 +56,10 @@ void vrrRefreshCapabilities(IOService *fb, VrrRuntimeState &st,
 		} else if (!st.bounds.valid) {
 			snprintf(st.stateText, sizeof(st.stateText),
 			         "standby (range=%s outside active mode)", st.rangeText);
+		} else if (!rdna4vrr::should_arm_hardware(st.gateEnabled, st.osEnabled, st.forceArm)) {
+			snprintf(st.stateText, sizeof(st.stateText),
+			         "standby (%u-%uHz ready; OS VRR inactive)",
+			         st.bounds.effectiveMinHz, st.bounds.effectiveMaxHz);
 		} else {
 			snprintf(st.stateText, sizeof(st.stateText),
 			         "ready (%u-%uHz vtotal=%u..%u lfc=%u)",
@@ -94,6 +98,17 @@ bool vrrApply(IOService *fb, VrrRuntimeState &st,
 		vrrPacingDisable();
 		snprintf(st.stateText, sizeof(st.stateText),
 		         "standby (range=%s outside active mode)", st.rangeText);
+		vrrPublishProperties(fb, st);
+		return false;
+	}
+
+	// Keep hardware OTG/DPCD idle (preserving FAMS2/UCLK power states) until OS VRR is active.
+	if (!rdna4vrr::should_arm_hardware(st.gateEnabled, st.osEnabled, st.forceArm)) {
+		st.active = false;
+		vrrPacingDisable();
+		snprintf(st.stateText, sizeof(st.stateText),
+		         "standby (%u-%uHz ready; OS VRR inactive)",
+		         st.bounds.effectiveMinHz, st.bounds.effectiveMaxHz);
 		vrrPublishProperties(fb, st);
 		return false;
 	}
@@ -150,8 +165,7 @@ void vrrTeardown(IOService *fb, VrrRuntimeState &st,
 	}
 	st.active = false;
 	if (!st.gateEnabled) {
-		snprintf(st.stateText, sizeof(st.stateText),
-		         "off (opt-in; set garnet-vrr=1; range=%s)", st.rangeText);
+		snprintf(st.stateText, sizeof(st.stateText), "off (garnet-vrr=0; range=%s)", st.rangeText);
 	} else {
 		snprintf(st.stateText, sizeof(st.stateText), "inactive (%s; range=%s)",
 		         reason ? reason : "teardown", st.rangeText);
