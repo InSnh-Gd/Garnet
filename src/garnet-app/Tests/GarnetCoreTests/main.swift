@@ -2076,7 +2076,7 @@ struct GarnetCoreTestsRunner {
             "garnet-det0=0", "garnet-synth-modes=0", "garnet-dcc=0", "garnet-async-compute=0",
             "garnet-watchdog=0", "garnet-webkitgpu=0", "garnet-hpd-recover=0",
             "garnet-idle-dpm=0", "garnet-uclk-pin=1",
-            "garnet-vrr=0", "garnet-pat-wc=0", "garnet-jpeg=0", "garnet-mst=0",
+            "garnet-vrr=1", "garnet-pat-wc=0", "garnet-jpeg=0", "garnet-mst=0",
             "garnet-dmcub-fw=0", "garnet-dual-display=0", "garnet-mes-umq=0", "garnet-dmubcmd=0"
         ]
         var seededRoot = reconfRoot
@@ -2097,7 +2097,7 @@ struct GarnetCoreTestsRunner {
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-synth-modes]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dpms]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-pcie-atomic]" })
-              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-vrr]" })
+              && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-vrr]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-pat-wc]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-jpeg]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-mst]" })
@@ -2111,7 +2111,9 @@ struct GarnetCoreTestsRunner {
            var nvAdd = nv["Add"] as? [String: Any],
            var boot = nvAdd[OpenCoreValidator.nvramBootGUID] as? [String: Any],
            let curArgs = boot["boot-args"] as? String {
-            boot["boot-args"] = curArgs.replacingOccurrences(of: "garnet-gva=1", with: "garnet-gva=0")
+            boot["boot-args"] = curArgs
+                .replacingOccurrences(of: "garnet-gva=1", with: "garnet-gva=0")
+                .replacingOccurrences(of: "garnet-vrr=1", with: "garnet-vrr=0")
             nvAdd[OpenCoreValidator.nvramBootGUID] = boot
             nv["Add"] = nvAdd
             var gvaOffRoot = seededRoot
@@ -2120,6 +2122,10 @@ struct GarnetCoreTestsRunner {
             let gvaOffRep = try OpenCoreValidator.validate(configURL: cfgURL, mode: .full)
             check("OC validate warns when garnet-gva=0 disables default-ON AppleGVA",
                   gvaOffRep.valid && gvaOffRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-gva]" }))
+            check("OC validate reports info (not warn) when garnet-vrr=0 is redundant on opt-in VRR",
+                  gvaOffRep.valid
+                  && gvaOffRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-vrr]" })
+                  && !gvaOffRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-vrr]" }))
             try writePlist(seededRoot, to: cfgURL)
         }
         let killText = OpenCoreValidator.emergencyKillSwitchesText()
@@ -2909,7 +2915,7 @@ struct GarnetCoreTestsRunner {
               && killText.contains("garnet-hdradv=")
               && killText.contains("garnet-hdr10=")
               && killText.contains("garnet-audio=1")
-              && killText.contains("garnet-vrr=0")
+              && killText.contains("garnet-vrr=1")
               && killText.contains("garnet-mst=0")
               && killText.contains("garnet-hdmi-frl=1")
               && killText.contains("garnet-dual-display=0")

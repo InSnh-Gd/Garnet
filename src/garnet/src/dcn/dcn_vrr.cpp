@@ -45,7 +45,7 @@ void vrrRefreshCapabilities(IOService *fb, VrrRuntimeState &st,
 	if (!st.active) {
 		if (!st.gateEnabled) {
 			snprintf(st.stateText, sizeof(st.stateText),
-			         "off (garnet-vrr=0; range=%s src=%s)",
+			         "off (opt-in; set garnet-vrr=1; range=%s src=%s)",
 			         st.rangeText, rdna4vrr::sourceName(st.caps.source));
 		} else if (!st.caps.supported) {
 			strlcpy(st.stateText,
@@ -150,7 +150,8 @@ void vrrTeardown(IOService *fb, VrrRuntimeState &st,
 	}
 	st.active = false;
 	if (!st.gateEnabled) {
-		snprintf(st.stateText, sizeof(st.stateText), "off (garnet-vrr=0; range=%s)", st.rangeText);
+		snprintf(st.stateText, sizeof(st.stateText),
+		         "off (opt-in; set garnet-vrr=1; range=%s)", st.rangeText);
 	} else {
 		snprintf(st.stateText, sizeof(st.stateText), "inactive (%s; range=%s)",
 		         reason ? reason : "teardown", st.rangeText);

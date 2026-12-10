@@ -1382,8 +1382,22 @@ public enum OpenCoreValidator {
                 message: "garnet-cold-post=1 enables cold VBIOS POST when firmware did not initialize the GPU."
             ))
         }
+        if let vrrTok = argTokens.last(where: { $0.hasPrefix("garnet-vrr=") }) {
+            if vrrTok == "garnet-vrr=1" {
+                findings.append(OpenCoreFinding(
+                    severity: .info,
+                    keyPath: "NVRAM.boot-args[garnet-vrr]",
+                    message: "garnet-vrr=1 enables opt-in DCN 4.01 Variable Refresh Rate / FreeSync (default OFF; remove or set garnet-vrr=0 to disable)."
+                ))
+            } else if vrrTok == "garnet-vrr=0" {
+                findings.append(OpenCoreFinding(
+                    severity: .info,
+                    keyPath: "NVRAM.boot-args[garnet-vrr]",
+                    message: "garnet-vrr=0 is redundant (DCN 4.01 Variable Refresh Rate / FreeSync is default OFF; set garnet-vrr=1 to opt in)."
+                ))
+            }
+        }
         for (key, desc) in [
-            ("garnet-vrr", "DCN 4.01 Variable Refresh Rate / FreeSync"),
             ("garnet-pat-wc", "all-core IA32_PAT PA6=WC write-combining"),
             ("garnet-pcie-atomic", "PCIe AtomicOps requester enablement"),
             ("garnet-jpeg", "VCN/JPEG 5.0 hardware decode"),
@@ -2809,7 +2823,7 @@ public enum OpenCoreValidator {
           - garnet-hdradv=<0|1>   Controls HDR capability advertisement (=0 disables HDR advertisement).
           - garnet-hdr10=<0|1>    Controls HDR10 ST2084/BT.2020 signaling (=0 disables HDR10 output).
           - garnet-audio=1 / =0   DCN 4.0.1 DisplayPort/HDMI display audio output (default ON; =0 disables).
-          - garnet-vrr=0          Disables default-ON DCN 4.0.1 Variable Refresh Rate / FreeSync.
+          - garnet-vrr=1 / =0     Opt-in DCN 4.0.1 Variable Refresh Rate / FreeSync (default OFF; =0 disables).
           - garnet-mst=0          Disables default-ON DisplayPort 1.4/2.1 MST topology and VCPI allocation.
           - garnet-hdmi-frl=1 / =0 Opt-in HDMI 2.1 Fixed Rate Link modeset (default OFF; =0 disables).
           - garnet-dual-display=0 Disables default-ON automatic DP / HDMI simultaneous dual display (single-monitor DP retains full DET0/UCLK power savings when no secondary monitor is attached).

@@ -92,8 +92,8 @@ rdna4edidmodes::DetailedTiming makeTiming(uint32_t w, uint32_t h, uint32_t hb, u
 }
 
 void testBootArgGate() {
-	assert(rdna4vrr::boot_arg_enabled(false, 0u));
-	assert(rdna4vrr::boot_arg_enabled(false, 1u));
+	assert(!rdna4vrr::boot_arg_enabled(false, 0u));
+	assert(!rdna4vrr::boot_arg_enabled(false, 1u));
 	assert(!rdna4vrr::boot_arg_enabled(true, 0u));
 	assert(rdna4vrr::boot_arg_enabled(true, 1u));
 	assert(rdna4vrr::boot_arg_enabled(true, 2u));

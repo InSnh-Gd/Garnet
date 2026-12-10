@@ -15,9 +15,9 @@
 
 namespace rdna4vrr {
 
-// ---- Default-ON boot-arg policy (`garnet-vrr`, explicit `=0` disables) ----
+// ---- Opt-in boot-arg policy (`garnet-vrr=1` enables; absent or `=0` disables) ----
 inline bool boot_arg_enabled(bool present, uint32_t value) {
-	return garnetboot::on_unless_zero(present, value);
+	return garnetboot::on_if_nonzero(present, value);
 }
 
 // ---- DCN 4.01 OTG / VPG / DP / HDMI VRR register offsets (DMU segment 2, dcn_4_1_0_offset.h) ----

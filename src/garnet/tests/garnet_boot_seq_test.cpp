@@ -41,6 +41,13 @@ static void test_boot_default() {
 	expect(on_unless_zero(true, 2u), "explicit =2 enables");
 	expect(on_unless_zero(true, 0xFFFFFFFFu), "explicit =0xFFFFFFFF enables");
 
+	using garnetboot::on_if_nonzero;
+	expect(!on_if_nonzero(false, 0u), "opt-in absent (v=0) defaults OFF");
+	expect(!on_if_nonzero(false, 1u), "opt-in absent (v=1) defaults OFF");
+	expect(!on_if_nonzero(true, 0u), "opt-in explicit =0 stays OFF");
+	expect(on_if_nonzero(true, 1u), "opt-in explicit =1 enables");
+	expect(on_if_nonzero(true, 2u), "opt-in explicit =2 enables");
+
 	// Display latch and ABI 7 ops shape agree with default-ON and 224-byte table.
 	expect_u("disp latch absent -> ON", rdna4disp::latch_value(false, 0u), rdna4disp::kLatchOn);
 	expect_u("disp latch =0 -> OFF", rdna4disp::latch_value(true, 0u), rdna4disp::kLatchOff);
