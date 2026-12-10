@@ -1413,6 +1413,17 @@ public enum DiagnosticsManager {
             || name.hasPrefix("garnet")
     }
 
+    private static func isUserDiagnosticReportName(_ name: String) -> Bool {
+        guard !name.isEmpty && !name.hasPrefix(".") else { return false }
+        let lower = name.lowercased()
+        return lower.hasSuffix(".ips") || lower.hasSuffix(".crash")
+    }
+
+    private static func isRealDirectoryNoFollow(_ url: URL) -> Bool {
+        var st = stat()
+        return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+    }
+
     private static func sanitizeDiagnosticHeader(_ raw: String) -> String {
         var text = sanitizeText(raw)
         if let keyRegex = try? NSRegularExpression(pattern: ##"("(?:crashReporterKey|deviceId)"\s*:\s*")[^"]*""##) {
@@ -1431,16 +1442,12 @@ public enum DiagnosticsManager {
         maxListed: Int = 20,
         maxHeaders: Int = 10,
         maxHeaderLines: Int = 20,
-        maxHeaderBytes: Int = 2048
+        maxHeaderBytes: Int = 2048,
+        userMaxListed: Int = 15,
+        userMaxHeaders: Int = 5,
+        userMaxAgeDays: Int = 7,
+        now: Date = Date()
     ) -> String {
-        let reportsDir = env.url(forSystemPath: "/Library/Logs/DiagnosticReports")
-        var dirStat = stat()
-        guard lstat(reportsDir.path, &dirStat) == 0,
-              (dirStat.st_mode & S_IFMT) == S_IFDIR,
-              let names = try? FileManager.default.contentsOfDirectory(atPath: reportsDir.path) else {
-            return "=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ===\n(directory absent or unreadable)\n"
-        }
-
         struct ReportEntry {
             let name: String
             let url: URL
@@ -1449,12 +1456,54 @@ public enum DiagnosticsManager {
             let mtimeNsec: Int64
         }
 
-        var entries: [ReportEntry] = []
-        for name in names where isRelevantDiagnosticReportName(name) {
-            let fileURL = reportsDir.appendingPathComponent(name)
+        let utcFmt = ISO8601DateFormatter()
+        let lineLimit = max(1, maxHeaderLines)
+        var lines: [String] = []
+
+        func appendReportSection(
+            title: String,
+            directoryAvailable: Bool,
+            entries: [ReportEntry],
+            listedLimit: Int,
+            headerLimit: Int
+        ) {
+            if !lines.isEmpty {
+                lines.append("")
+            }
+            lines.append(title)
+            if !directoryAvailable {
+                lines.append("(directory absent or unreadable)")
+                return
+            }
+            if entries.isEmpty {
+                lines.append("(none found)")
+                return
+            }
+            let listed = entries.prefix(max(0, listedLimit))
+            lines.append("matched=\(entries.count) listed=\(listed.count)")
+            for entry in listed {
+                let ts = utcFmt.string(from: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)))
+                lines.append("\(ts)  size=\(entry.size)  \(entry.name)")
+            }
+            for entry in entries.prefix(max(0, headerLimit)) {
+                let ts = utcFmt.string(from: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)))
+                lines.append("")
+                lines.append("--- \(entry.name) (\(ts), size=\(entry.size)) ---")
+                if let headRaw = readRegularFileHead(at: entry.url, maxBytes: maxHeaderBytes) {
+                    let headLines = headRaw.components(separatedBy: .newlines).prefix(lineLimit)
+                    let cleaned = sanitizeDiagnosticHeader(headLines.joined(separator: "\n"))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    lines.append(cleaned.isEmpty ? "(empty)" : cleaned)
+                } else {
+                    lines.append("(unreadable)")
+                }
+            }
+        }
+
+        func readEntry(at fileURL: URL, name: String) -> (entry: ReportEntry, fileKey: String)? {
             var st = stat()
             guard lstat(fileURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
-                continue
+                return nil
             }
             #if canImport(Darwin)
             let mtimeSec = Int64(st.st_mtimespec.tv_sec)
@@ -1463,52 +1512,90 @@ public enum DiagnosticsManager {
             let mtimeSec = Int64(st.st_mtim.tv_sec)
             let mtimeNsec = Int64(st.st_mtim.tv_nsec)
             #endif
-            entries.append(ReportEntry(
+            let entry = ReportEntry(
                 name: name,
                 url: fileURL,
                 size: Int64(st.st_size),
                 mtimeSec: mtimeSec,
                 mtimeNsec: mtimeNsec
-            ))
+            )
+            return (entry, "\(st.st_dev):\(st.st_ino)")
         }
 
-        entries.sort { a, b in
-            if a.mtimeSec != b.mtimeSec { return a.mtimeSec > b.mtimeSec }
-            if a.mtimeNsec != b.mtimeNsec { return a.mtimeNsec > b.mtimeNsec }
-            return a.name < b.name
-        }
-
-        var lines: [String] = [
-            "=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ==="
-        ]
-        if entries.isEmpty {
-            lines.append("(none found)")
-            return lines.joined(separator: "\n") + "\n"
-        }
-
-        let utcFmt = ISO8601DateFormatter()
-        let listed = entries.prefix(max(0, maxListed))
-        lines.append("matched=\(entries.count) listed=\(listed.count)")
-        for entry in listed {
-            let ts = utcFmt.string(from: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)))
-            lines.append("\(ts)  size=\(entry.size)  \(entry.name)")
-        }
-
-        let headerCount = max(0, maxHeaders)
-        let lineLimit = max(1, maxHeaderLines)
-        for entry in entries.prefix(headerCount) {
-            let ts = utcFmt.string(from: Date(timeIntervalSince1970: TimeInterval(entry.mtimeSec)))
-            lines.append("")
-            lines.append("--- \(entry.name) (\(ts), size=\(entry.size)) ---")
-            if let headRaw = readRegularFileHead(at: entry.url, maxBytes: maxHeaderBytes) {
-                let headLines = headRaw.components(separatedBy: .newlines).prefix(lineLimit)
-                let cleaned = sanitizeDiagnosticHeader(headLines.joined(separator: "\n"))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                lines.append(cleaned.isEmpty ? "(empty)" : cleaned)
-            } else {
-                lines.append("(unreadable)")
+        func sortNewestFirst(_ entries: inout [ReportEntry]) {
+            entries.sort { a, b in
+                if a.mtimeSec != b.mtimeSec { return a.mtimeSec > b.mtimeSec }
+                if a.mtimeNsec != b.mtimeNsec { return a.mtimeNsec > b.mtimeNsec }
+                return a.name < b.name
             }
         }
+
+        // 1. System-wide DiagnosticReports (/Library/Logs/DiagnosticReports)
+        let reportsDir = env.url(forSystemPath: "/Library/Logs/DiagnosticReports")
+        var sysDirAvailable = false
+        var sysEntries: [ReportEntry] = []
+        if isRealDirectoryNoFollow(reportsDir),
+           let names = try? FileManager.default.contentsOfDirectory(atPath: reportsDir.path) {
+            sysDirAvailable = true
+            for name in names where isRelevantDiagnosticReportName(name) {
+                let fileURL = reportsDir.appendingPathComponent(name)
+                if let parsed = readEntry(at: fileURL, name: name) {
+                    sysEntries.append(parsed.entry)
+                }
+            }
+            sortNewestFirst(&sysEntries)
+        }
+        appendReportSection(
+            title: "=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ===",
+            directoryAvailable: sysDirAvailable,
+            entries: sysEntries,
+            listedLimit: maxListed,
+            headerLimit: maxHeaders
+        )
+
+        // 2. Per-user DiagnosticReports (~/Library/Logs/DiagnosticReports) for user-process .ips/.crash reports.
+        let cutoffSec: Int64? = userMaxAgeDays > 0
+            ? Int64(now.timeIntervalSince1970) - Int64(userMaxAgeDays) * 86_400
+            : nil
+        var userDirAvailable = false
+        var seenUserFiles: Set<String> = []
+        var userEntries: [ReportEntry] = []
+        for homeURL in env.candidateUserHomeURLs() {
+            let libURL = homeURL.appendingPathComponent("Library")
+            let logsURL = libURL.appendingPathComponent("Logs")
+            let userReportsDir = logsURL.appendingPathComponent("DiagnosticReports")
+            guard isRealDirectoryNoFollow(homeURL),
+                  isRealDirectoryNoFollow(libURL),
+                  isRealDirectoryNoFollow(logsURL),
+                  isRealDirectoryNoFollow(userReportsDir),
+                  let names = try? FileManager.default.contentsOfDirectory(atPath: userReportsDir.path) else {
+                continue
+            }
+            userDirAvailable = true
+            for name in names where isUserDiagnosticReportName(name) {
+                let fileURL = userReportsDir.appendingPathComponent(name)
+                guard let parsed = readEntry(at: fileURL, name: name) else {
+                    continue
+                }
+                if let cutoffSec, parsed.entry.mtimeSec < cutoffSec {
+                    continue
+                }
+                if seenUserFiles.insert(parsed.fileKey).inserted {
+                    userEntries.append(parsed.entry)
+                }
+            }
+        }
+        sortNewestFirst(&userEntries)
+        let userSectionTitle = userMaxAgeDays > 0
+            ? "=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash, last \(userMaxAgeDays)d) ==="
+            : "=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash) ==="
+        appendReportSection(
+            title: userSectionTitle,
+            directoryAvailable: userDirAvailable,
+            entries: userEntries,
+            listedLimit: userMaxListed,
+            headerLimit: userMaxHeaders
+        )
 
         return sanitizeText(lines.joined(separator: "\n") + "\n")
     }

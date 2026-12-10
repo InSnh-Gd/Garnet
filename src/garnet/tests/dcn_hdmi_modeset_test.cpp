@@ -7,10 +7,12 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <vector>
 
 #include "dcn41_allow_ranges.h"
 #include "dcn_hdmi_modeset_pure.h"
+#include "dml21-oracle/fixture.h"
 
 namespace {
 
@@ -88,6 +90,14 @@ struct FakeHdmiHw {
 	bool sawHazard { false };
 	bool sawDisallowed { false };
 	bool forceUnderflow { false };
+	uint32_t forcedUnderflowBits { 0x00002400u };
+	uint32_t optcGlobalStatusBits { 0u }; // persistent non-clearable status bits (e.g. bit 11 0x0800)
+	bool injectTransientUnderflowOnFifoEnable { false };
+	bool transientUnderflowLatched { false };
+	uint32_t fifoEnableFrame { 0u };
+	uint32_t lastUnderflowClearFrame { 0u };
+	bool sawUnderflowClear { false };
+	bool failMasterLock { false };
 	bool strictColdStartHw { false };
 	bool failRaiseClocks { false };
 	bool failOtgEnable { false };
@@ -175,6 +185,49 @@ struct FakeHdmiHw {
 		scdc[rdna4hdmi::kScdcStatusFlags0] = fltReady ? rdna4hdmi::kScdcStatFltReady : 0u;
 	}
 
+	void seed_resize_pipe(uint32_t pipe, uint32_t w, uint32_t h, uint32_t pitchPx,
+	                      uint32_t detSegs, uint32_t compbufSegs, uint32_t otg = UINT32_MAX) {
+		const uint32_t seg2 = segBase(2u);
+		const uint32_t useOtg = (otg < 4u) ? otg : otgIdx;
+		const uint32_t ob = useOtg * rdna4modeset::kSeg2OtgStride;
+		const uint32_t odmB = useOtg * rdna4modeset::kSeg2OdmStride;
+		const uint32_t hb = pipe * rdna4modeset::kSeg2HubpStride;
+		const uint32_t dppB = pipe * rdna4modeset::kSeg2DppStride;
+		const uint32_t dpgB = pipe * rdna4modeset::kSeg2DpgStride;
+		regs[seg2 + rdna4modeset::kSeg2OptcDataSrcSel + odmB] = 0xFFF00000u | ((pipe & 0xFu) << 16);
+		regs[seg2 + rdna4modeset::kSeg2Otg0GlobalCtrl2 + ob] = 0x00000000u;
+		regs[seg2 + rdna4modeset::kSeg2Otg0MasterLock + ob] = 0u;
+		regs[seg2 + rdna4modeset::kSeg2Otg0PipeUpd + ob] = 0u;
+		regs[seg2 + rdna4modeset::kSeg2Otg0PstateReg + ob] = 11u;
+		regs[seg2 + rdna4det::kSeg2CompbufCtrl] =
+		    rdna4det::kCompbufIntEnable | (compbufSegs & rdna4det::kDetSizeMask) |
+		    ((compbufSegs & rdna4det::kDetSizeMask) << rdna4det::kDetCurShift);
+		regs[seg2 + rdna4det::kSeg2Det0Ctrl + pipe] =
+		    (detSegs & rdna4det::kDetSizeMask) | ((detSegs & rdna4det::kDetSizeMask) << rdna4det::kDetCurShift);
+		regs[seg2 + rdna4modeset::kSeg2Hubp0Cntl + hb] = 0x00000100u;
+		regs[seg2 + rdna4modeset::kSeg2Hubp0PriVpStart + hb] = 0u;
+		regs[seg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb] = (w & 0x3FFFu) | ((h & 0x3FFFu) << 16);
+		regs[seg2 + rdna4modeset::kSeg2HubpReq0SurfPitch + hb] = (pitchPx > 0u ? (pitchPx - 1u) : 0u) & 0x3FFFu;
+		regs[seg2 + rdna4modeset::kSeg2HubpReq0Blank0 + hb] = 0x00280123u;
+		regs[seg2 + rdna4modeset::kSeg2HubpReq0Prefetch + hb] = 0x00112233u;
+		regs[seg2 + rdna4modeset::kSeg2Dscl0SclMode + dppB] = 0x00000001u;
+		regs[seg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dppB] = (w & 0x3FFFu) | ((h & 0x3FFFu) << 16);
+		regs[seg2 + rdna4modeset::kSeg2Dscl0MpcSize + dppB] = (w & 0x3FFFu) | ((h & 0x3FFFu) << 16);
+		regs[seg2 + rdna4modeset::kSeg2Dpg0Control + dpgB] = 0u;
+		regs[seg2 + rdna4modeset::kSeg2Dpg0Dimensions + dpgB] = ((w & 0x3FFFu) << 16) | (h & 0x3FFFu);
+	}
+
+	uint32_t advance_frame_counter() {
+		if (activeFramePeriodUs > 0ULL && nowUsVal >= lastFrameUs) {
+			const uint64_t adv = (nowUsVal - lastFrameUs) / activeFramePeriodUs;
+			if (adv > 0ULL) {
+				frameCounter += static_cast<uint32_t>(adv);
+				lastFrameUs += adv * activeFramePeriodUs;
+			}
+		}
+		return frameCounter;
+	}
+
 	static uint32_t rd(void *c, uint32_t segIdx, uint32_t off) {
 		auto *s = static_cast<FakeHdmiHw *>(c);
 		const uint32_t absDw = segBase(segIdx) + off;
@@ -183,17 +236,15 @@ struct FakeHdmiHw {
 		const uint32_t ob = s->otgIdx * rdna4modeset::kSeg2OtgStride;
 		const uint32_t odmB = s->otgIdx * rdna4modeset::kSeg2OdmStride;
 		if (absDw == seg2 + rdna4modeset::kSeg2Otg0StatusFrame + ob) {
-			if (s->activeFramePeriodUs > 0ULL && s->nowUsVal >= s->lastFrameUs) {
-				const uint64_t adv = (s->nowUsVal - s->lastFrameUs) / s->activeFramePeriodUs;
-				if (adv > 0ULL) {
-					s->frameCounter += static_cast<uint32_t>(adv);
-					s->lastFrameUs += adv * s->activeFramePeriodUs;
-				}
-			}
-			return s->frameCounter;
+			return s->advance_frame_counter();
 		}
-		if (absDw == seg2 + rdna4modeset::kSeg2OptcInGlobal + odmB && s->forceUnderflow) {
-			return 0x00002400u;
+		if (absDw == seg2 + rdna4modeset::kSeg2OptcInGlobal + odmB) {
+			auto it = s->regs.find(absDw);
+			uint32_t v = (it != s->regs.end()) ? it->second : 0u;
+			v |= s->optcGlobalStatusBits;
+			if (s->forceUnderflow) v |= s->forcedUnderflowBits;
+			if (s->transientUnderflowLatched) v |= rdna4det::kOptcUnderflowMask;
+			return v;
 		}
 		auto it = s->regs.find(absDw);
 		return (it != s->regs.end()) ? it->second : 0u;
@@ -251,9 +302,40 @@ struct FakeHdmiHw {
 			}
 			val = (val & ~(1u << 16)) | (canEnable ? (1u << 16) : 0u);
 		}
-		// Emulate FIFO_RESET_DONE[20] on FIFO_RESET[1]
-		if (absDw == seg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db && (val & 2u) != 0u) {
-			val |= (1u << 20);
+		// Emulate FIFO_RESET_DONE[20] on FIFO_RESET[1] and optional transition underflow latch on FIFO enable.
+		if (absDw == seg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db) {
+			if ((val & 2u) != 0u) {
+				val |= (1u << 20);
+			}
+			if ((val & 1u) != 0u && (val & 2u) == 0u) {
+				s->fifoEnableFrame = s->advance_frame_counter();
+				if (s->injectTransientUnderflowOnFifoEnable) {
+					s->transientUnderflowLatched = true;
+				}
+			}
+		}
+		// Emulate OPTC_UNDERFLOW_CLEAR (bit 12): only clears transient underflow latch once >=1 frame settled.
+		if (absDw == seg2 + rdna4modeset::kSeg2OptcInGlobal + odmB &&
+		    (val & rdna4det::kOptcUnderflowClear) != 0u) {
+			const uint32_t fNow = s->advance_frame_counter();
+			s->sawUnderflowClear = true;
+			s->lastUnderflowClearFrame = fNow;
+			if (s->transientUnderflowLatched && fNow > s->fifoEnableFrame) {
+				s->transientUnderflowLatched = false;
+			}
+		}
+		// Emulate OTG_MASTER_UPDATE_LOCK status bit [8] following bit [0].
+		if (absDw == seg2 + rdna4modeset::kSeg2Otg0MasterLock + ob) {
+			const bool locked = ((val & 1u) != 0u) && !s->failMasterLock;
+			val = (val & ~rdna4modeset::kOtgLockStatusMask) |
+			      (locked ? rdna4modeset::kOtgLockStatusMask : 0u);
+		}
+		// Emulate COMPBUF_CTRL / DET0..3_CTRL *_SIZE_CURRENT [12:8] latching *_SIZE [4:0] on write.
+		if (absDw == seg2 + rdna4det::kSeg2CompbufCtrl ||
+		    (absDw >= seg2 + rdna4det::kSeg2Det0Ctrl &&
+		     absDw < seg2 + rdna4det::kSeg2Det0Ctrl + rdna4det::kNumPipes)) {
+			const uint32_t sz = val & rdna4det::kDetSizeMask;
+			val = (val & ~rdna4det::kDetCurMask) | (sz << rdna4det::kDetCurShift);
 		}
 		// Capture VPG SRAM writes
 		if (absDw == seg2 + rdna4modeset::kSeg2Vpg0AccessCtrl + db) {
@@ -1033,6 +1115,304 @@ void test_dprefclk_720mhz_and_cross_mapped_fmt() {
 	}
 }
 
+void test_hdmi_underflow_mask_and_settle() {
+	using namespace rdna4hdmi;
+
+	const auto caps20 = make_hdmi21_caps(0u, 600000u);
+	const auto scdcOk = make_scdc_ok();
+	const HdmiRoute route { 0u, 0u, 0u, 0u, 0u, 0u };
+	const auto t4k60 = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+	const auto t1080p120 = make_timing(1920u, 1080u, 280u, 45u, 297000000ULL);
+
+	HdmiPriorLink prior4k60 {};
+	prior4k60.transport = HdmiTransport::HdmiTmds;
+	prior4k60.pixelClockKhz = 594000u;
+	prior4k60.bpc = 8u;
+	prior4k60.scdcTmdsConfig = kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40;
+	prior4k60.scdcPresent = true;
+
+	const auto plan = plan_hdmi_mode(t1080p120, caps20, scdcOk, 8u, false, false);
+	AviInfoParams avi {};
+
+	// 1. Non-underflow bit 11 (0x0800) in OPTC_INPUT_GLOBAL_CONTROL must NOT trigger false rollback.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.activeFramePeriodUs = 8333ULL;
+		hw.optcGlobalStatusBits = 0x00000800u;
+		const auto res = switch_hdmi_mode(hw.iface(), route, t1080p120, plan, prior4k60, avi);
+		expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack,
+		       "bit 11 (0x0800) in OPTC_INPUT_GLOBAL_CONTROL does not cause false underflow rollback");
+	}
+
+	// 2. Real underflow bits (0x0400 bit 10 and 0x2000 bit 13) MUST trigger fail-closed rollback.
+	for (uint32_t badBit : { 0x00000400u, 0x00002000u }) {
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.activeFramePeriodUs = 8333ULL;
+		hw.forceUnderflow = true;
+		hw.forcedUnderflowBits = badBit;
+		const auto res = switch_hdmi_mode(hw.iface(), route, t1080p120, plan, prior4k60, avi);
+		expect(res.status == HdmiSwitchStatus::Underflow && res.rolledBack &&
+		       (res.diagReg & badBit) == badBit,
+		       "real OPTC underflow bit (0x0400 / 0x2000) triggers rollback and records diagReg");
+	}
+
+	// 3. Transient transition underflow latched during DIG FIFO resync settles across >=1 frame
+	//    before OPTC_UNDERFLOW_CLEAR (0x1000) runs, avoiding false rollback.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t4k60);
+		hw.activeFramePeriodUs = 8333ULL;
+		hw.injectTransientUnderflowOnFifoEnable = true;
+		const auto res = switch_hdmi_mode(hw.iface(), route, t1080p120, plan, prior4k60, avi);
+		expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack,
+		       "transient underflow cleared after 1 stabilized frame succeeds without false rollback");
+		expect(hw.sawUnderflowClear && hw.lastUnderflowClearFrame > hw.fifoEnableFrame,
+		       "underflow latch clear runs strictly after >=1 frame post-FIFO-resync");
+	}
+}
+
+void test_hdmi_dml21_hubp_dpp_resize_and_rollback() {
+	using namespace rdna4hdmi;
+
+	auto fillClockTable = [](rdna4dml::ClockTable &dst, const uint32_t *src, size_t n) {
+		dst.count = static_cast<uint32_t>(n);
+		for (size_t i = 0u; i < n; ++i) dst.kHz[i] = src[i];
+	};
+	auto makeSoc = [&](const fixture_soc &fs) {
+		rdna4dml::Soc s {};
+		s.mallMiB = fs.mall_mib;
+		s.dramChannels = fs.dram_channels;
+		s.dramChannelWidthBytes = FIXTURE_DRAM_CHANNEL_WIDTH_BYTES;
+		s.dramTransactionsPerClock = FIXTURE_DRAM_TRANSACTIONS_PER_CLOCK;
+		fillClockTable(s.uclk, fixture_uclk_khz, sizeof(fixture_uclk_khz) / sizeof(fixture_uclk_khz[0]));
+		fillClockTable(s.fclk, fixture_fclk_khz, sizeof(fixture_fclk_khz) / sizeof(fixture_fclk_khz[0]));
+		fillClockTable(s.dcfclk, fixture_dcfclk_khz, sizeof(fixture_dcfclk_khz) / sizeof(fixture_dcfclk_khz[0]));
+		fillClockTable(s.socclk, fixture_socclk_khz, sizeof(fixture_socclk_khz) / sizeof(fixture_socclk_khz[0]));
+		fillClockTable(s.dispclk, fixture_dispclk_khz, sizeof(fixture_dispclk_khz) / sizeof(fixture_dispclk_khz[0]));
+		fillClockTable(s.dppclk, fixture_dppclk_khz, sizeof(fixture_dppclk_khz) / sizeof(fixture_dppclk_khz[0]));
+		fillClockTable(s.dtbclk, fixture_dtbclk_khz, sizeof(fixture_dtbclk_khz) / sizeof(fixture_dtbclk_khz[0]));
+		s.uclkBlackoutNs = FIXTURE_UCLK_BLACKOUT_NS;
+		s.fclkBlackoutNs = FIXTURE_FCLK_BLACKOUT_NS;
+		s.stutterEnterExitNs = FIXTURE_STUTTER_ENTER_EXIT_NS;
+		s.stutterExitNs = FIXTURE_STUTTER_EXIT_NS;
+		s.references.dpRefKHz = 720000u;
+		s.references.dchubRefKHz = 50000u;
+		s.references.vcoKHz = 4320000u;
+		s.crystalKHz = 100000u;
+		return s;
+	};
+	auto solveHdmiDml = [&](const fixture_soc &fs, const rdna4edidmodes::DetailedTiming &t,
+	                        uint8_t bpc, rdna4dml::Input &in, rdna4dml::Result &out) -> bool {
+		in = rdna4dml::Input {};
+		out = rdna4dml::Result {};
+		in.soc = makeSoc(fs);
+		in.count = 1u;
+		auto &st = in.streams[0];
+		st.hActive = t.width;
+		st.hTotal = static_cast<uint32_t>(t.hTotal());
+		st.hFront = t.hSyncOffset;
+		st.hSync = t.hSyncWidth;
+		st.vActive = t.height;
+		st.vTotal = static_cast<uint32_t>(t.vTotal());
+		st.vFront = t.vSyncOffset;
+		st.vSync = t.vSyncWidth;
+		st.pixelKHz = static_cast<uint32_t>((t.pixelClockHz + 500ULL) / 1000ULL);
+		st.pitchPixels = (t.width + 63u) & ~63u;
+		st.link = rdna4dml::Link::HdmiTmds;
+		st.bpc = bpc;
+		st.lanes = 0u;
+		st.dscSlices = 0u;
+		st.dscBppX16 = 0u;
+		st.cursorWidth = 64u;
+		return rdna4dml::solve(in, out) && out.streams[0].mainHubpRegs[0].valid;
+	};
+
+	const auto caps20 = make_hdmi21_caps(0u, 600000u);
+	const auto scdcOk = make_scdc_ok();
+	const auto t4k60 = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+	const auto t1440p120 = make_timing(2560u, 1440u, 160u, 85u, 497750000ULL);
+	const auto t1080p120 = make_timing(1920u, 1080u, 280u, 45u, 297000000ULL);
+	const auto t4096p60 = make_timing(4096u, 2160u, 304u, 90u, 594000000ULL);
+
+	auto dmlIn = std::make_unique<rdna4dml::Input>();
+	auto dmlOut = std::make_unique<rdna4dml::Result>();
+
+	// 1. Verify real DML 2.1 solver succeeds for HDMI TMDS modes on both RDNA 4 SoC fixtures.
+	const rdna4edidmodes::DetailedTiming hdmiModes[] = { t4k60, t1440p120, t1080p120, t4096p60 };
+	for (const auto &socFx : fixture_socs) {
+		for (const auto &m : hdmiModes) {
+			const bool ok = solveHdmiDml(socFx, m, 8u, *dmlIn, *dmlOut);
+			expect(ok && dmlOut->streams[0].detSegments[0] > 0u &&
+			       dmlOut->streams[0].globalSync.vstartupLines > 0u,
+			       "DML 2.1 solves HDMI TMDS mode with valid HUBP/TTU/GlobalSync/DET");
+		}
+	}
+
+	// 2. Full register-bank HDMI transitions across parameterized OTG/pipe routes:
+	//    4K60 -> 1440p120 -> 1080p120 -> 4K60 (including upward clock raise & sibling DET preservation).
+	struct RouteCase {
+		HdmiRoute route;
+		uint32_t primaryPipe;
+		uint32_t siblingPipe;
+	};
+	const RouteCase cases[] = {
+		{ { 0u, 0u, 0u, 0u, 0u, 0u }, 0u, 2u },
+		{ { 2u, 3u, 3u, 3u, 3u, 3u }, 1u, 0u }, // cross-mapped OTG2 <- pipe 1
+	};
+
+	const uint32_t seg2 = dcn41_allow_expected_segs[2];
+	for (const auto &rc : cases) {
+		FakeHdmiHw hw {};
+		hw.init_active_route(rc.route.otg, rc.route.dig, rc.route.link, t4k60);
+		hw.seed_resize_pipe(rc.primaryPipe, t4k60.width, t4k60.height, t4k60.width, 9u, 8u, rc.route.otg);
+		// Seed a live sibling pipe so CRB reprogramming must preserve sibling DET segments.
+		const uint32_t sibOtgOff = rc.siblingPipe * rdna4modeset::kSeg2OtgStride;
+		hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control + sibOtgOff] = rdna4det::kOtgActiveMask;
+		hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + rc.siblingPipe] =
+		    4u | (4u << rdna4det::kDetCurShift);
+
+		HdmiPriorLink prior {};
+		prior.transport = HdmiTransport::HdmiTmds;
+		prior.pixelClockKhz = 594000u;
+		prior.bpc = 8u;
+		prior.scdcTmdsConfig = kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40;
+		prior.scdcPresent = true;
+
+		struct StepSpec {
+			rdna4edidmodes::DetailedTiming timing;
+			uint64_t framePeriodUs;
+			uint32_t minDispClkKhz;
+		};
+		const StepSpec seq[] = {
+			{ t1440p120, 8333ULL, 623700u }, // prior 594 MHz > target 497.75 MHz -> holds 594 MHz floor
+			{ t1080p120, 8333ULL, 522638u }, // prior 497.75 MHz > target 297 MHz
+			{ t4k60, 16667ULL, 623700u },    // upward switch 297 MHz -> 594 MHz raises DISPCLK
+		};
+
+		const uint32_t ob = rc.route.otg * rdna4modeset::kSeg2OtgStride;
+		const uint32_t hb = rc.primaryPipe * rdna4modeset::kSeg2HubpStride;
+		const uint32_t dppB = rc.primaryPipe * rdna4modeset::kSeg2DppStride;
+		const uint32_t dpgB = rc.primaryPipe * rdna4modeset::kSeg2DpgStride;
+		AviInfoParams avi {};
+
+		for (const auto &step : seq) {
+			expect(solveHdmiDml(fixture_socs[0], step.timing, 8u, *dmlIn, *dmlOut),
+			       "DML 2.1 solves HDMI resize target");
+			const uint32_t pitchPx = (step.timing.width + 63u) & ~63u;
+			rdna4modeset::ModeGeometry geom {};
+			geom.pitchPixels = pitchPx;
+			geom.enableResize = true;
+			geom.allowOdmCombine = false;
+			geom.dchubRefClkKhz = dmlIn->soc.references.dchubRefKHz;
+			geom.compbufSegs = dmlOut->compbufSegments;
+			geom.detSegsPrimary = dmlOut->streams[0].detSegments[0];
+			geom.hubpRegsPrimary = &dmlOut->streams[0].mainHubpRegs[0];
+			geom.ttuPrimary = &dmlOut->streams[0].lumaTtu[0];
+			geom.globalSync = &dmlOut->streams[0].globalSync;
+
+			auto plan = plan_hdmi_mode(step.timing, caps20, scdcOk, 8u, false, false);
+			plan.geom = &geom;
+			hw.activeFramePeriodUs = step.framePeriodUs;
+			const uint32_t prevRaiseCalls = hw.raiseClockCalls;
+			const auto res = switch_hdmi_mode(hw.iface(), rc.route, step.timing, plan, prior, avi);
+
+			expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack && res.resized,
+			       "HDMI DML 2.1 resize switch succeeds with resized=true");
+			expect(res.crbStatus == rdna4det::kOk && !hw.sawHazard && !hw.sawDisallowed,
+			       "HDMI resize CRB commit ok with zero allowlist/hazard violations");
+			expect(hw.raiseClockCalls == prevRaiseCalls + 1u && hw.lastDispClkKhz >= step.minDispClkKhz,
+			       "live HDMI resize raises DISPCLK to >= 1.05 * max(prior, target)");
+
+			const uint32_t wantDim = (step.timing.width & 0x3FFFu) | ((step.timing.height & 0x3FFFu) << 16);
+			expect(hw.regs[seg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb] == wantDim,
+			       "HUBP primary viewport dimensions match resized HDMI target");
+			expect(hw.regs[seg2 + rdna4modeset::kSeg2HubpReq0SurfPitch + hb] == ((pitchPx - 1u) & 0x3FFFu),
+			       "HUBPREQ surface pitch matches resized HDMI target");
+			expect(hw.regs[seg2 + rdna4modeset::kSeg2Dscl0SclMode + dppB] == 0u &&
+			       hw.regs[seg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dppB] == wantDim &&
+			       hw.regs[seg2 + rdna4modeset::kSeg2Dscl0MpcSize + dppB] == wantDim,
+			       "DSCL programmed to 1:1 unity bypass at resized HDMI dimensions");
+			const uint32_t wantDpgDim = ((step.timing.width & 0x3FFFu) << 16) | (step.timing.height & 0x3FFFu);
+			expect(hw.regs[seg2 + rdna4modeset::kSeg2Dpg0Dimensions + dpgB] == wantDpgDim &&
+			       hw.regs[seg2 + rdna4modeset::kSeg2Dpg0Control + dpgB] == 0u,
+			       "DPG dimensions updated and DPG unblanked after atomic resize");
+			expect(hw.regs[seg2 + rdna4modeset::kSeg2Otg0VStartup + ob] ==
+			       (dmlOut->streams[0].globalSync.vstartupLines & 0x3FFu),
+			       "OTG VSTARTUP reflects DML 2.1 GlobalSync");
+			expect((hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + rc.siblingPipe] & rdna4det::kDetSizeMask) == 4u,
+			       "HDMI single-pipe CRB preserves sibling active pipe DET segments");
+
+			prior.transport = plan.transport;
+			prior.pixelClockKhz = plan.pixelClockKhz;
+			prior.bpc = plan.bpc;
+			prior.scdcTmdsConfig = plan.scdcTmdsConfig;
+		}
+
+		// 3. Atomic rollback on steady-state underflow during 4K60 -> 1440p120 HDMI resize
+		//    restores HUBP, HUBPREQ, DSCL, DPG, DET/CRB, OTG, and SCDC registers byte-for-byte.
+		{
+			const uint32_t origVp = hw.regs[seg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb];
+			const uint32_t origPitch = hw.regs[seg2 + rdna4modeset::kSeg2HubpReq0SurfPitch + hb];
+			const uint32_t origBlank0 = hw.regs[seg2 + rdna4modeset::kSeg2HubpReq0Blank0 + hb];
+			const uint32_t origRecout = hw.regs[seg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dppB];
+			const uint32_t origDpgDim = hw.regs[seg2 + rdna4modeset::kSeg2Dpg0Dimensions + dpgB];
+			const uint32_t origDet = hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + rc.primaryPipe] & rdna4det::kDetSizeMask;
+			const uint32_t origHTotal = hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTotal + ob];
+			const uint32_t origVStartup = hw.regs[seg2 + rdna4modeset::kSeg2Otg0VStartup + ob];
+			const uint32_t origPstate = hw.regs[seg2 + rdna4modeset::kSeg2Otg0PstateReg + ob];
+
+			expect(solveHdmiDml(fixture_socs[1], t1440p120, 8u, *dmlIn, *dmlOut),
+			       "DML 2.1 solves 1440p120 for rollback test");
+			rdna4modeset::ModeGeometry geom {};
+			geom.pitchPixels = 2560u;
+			geom.enableResize = true;
+			geom.dchubRefClkKhz = dmlIn->soc.references.dchubRefKHz;
+			geom.compbufSegs = dmlOut->compbufSegments;
+			geom.detSegsPrimary = dmlOut->streams[0].detSegments[0];
+			geom.hubpRegsPrimary = &dmlOut->streams[0].mainHubpRegs[0];
+			geom.ttuPrimary = &dmlOut->streams[0].lumaTtu[0];
+			geom.globalSync = &dmlOut->streams[0].globalSync;
+
+			auto plan = plan_hdmi_mode(t1440p120, caps20, scdcOk, 8u, false, false);
+			plan.geom = &geom;
+			hw.activeFramePeriodUs = 8333ULL;
+			hw.forceUnderflow = true;
+			hw.forcedUnderflowBits = rdna4det::kOptcUnderflowMask;
+
+			const auto fail = switch_hdmi_mode(hw.iface(), rc.route, t1440p120, plan, prior, avi);
+			expect(fail.status == HdmiSwitchStatus::Underflow && fail.rolledBack && !fail.resized,
+			       "HDMI resize underflow triggers atomic rollback with resized=false");
+			expect(hw.regs[seg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb] == origVp &&
+			       hw.regs[seg2 + rdna4modeset::kSeg2HubpReq0SurfPitch + hb] == origPitch &&
+			       hw.regs[seg2 + rdna4modeset::kSeg2HubpReq0Blank0 + hb] == origBlank0 &&
+			       hw.regs[seg2 + rdna4modeset::kSeg2Dscl0RecoutSize + dppB] == origRecout &&
+			       hw.regs[seg2 + rdna4modeset::kSeg2Dpg0Dimensions + dpgB] == origDpgDim &&
+			       hw.regs[seg2 + rdna4modeset::kSeg2Dpg0Control + dpgB] == 0u &&
+			       (hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + rc.primaryPipe] & rdna4det::kDetSizeMask) == origDet &&
+			       hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTotal + ob] == origHTotal &&
+			       hw.regs[seg2 + rdna4modeset::kSeg2Otg0VStartup + ob] == origVStartup &&
+			       hw.regs[seg2 + rdna4modeset::kSeg2Otg0PstateReg + ob] == origPstate,
+			       "HDMI resize rollback restores HUBP/HUBPREQ/DSCL/DPG/DET/OTG registers byte-for-byte");
+			expect(!hw.sawHazard && !hw.sawDisallowed,
+			       "HDMI resize rollback respects allowlist and hazard guard");
+
+			// 4. Master update lock timeout fails closed with ResizeFailed/ResizeLock and rolls back.
+			hw.forceUnderflow = false;
+			hw.failMasterLock = true;
+			const auto lockFail = switch_hdmi_mode(hw.iface(), rc.route, t1440p120, plan, prior, avi);
+			expect(lockFail.status == HdmiSwitchStatus::ResizeFailed &&
+			       lockFail.failSubstage == HdmiFailSubstage::ResizeLock &&
+			       lockFail.rolledBack && !lockFail.resized,
+			       "HDMI resize OTG_MASTER_UPDATE_LOCK timeout reports ResizeLock and rolls back");
+			expect(hw.regs[seg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb] == origVp &&
+			       hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTotal + ob] == origHTotal,
+			       "HDMI ResizeLock rollback restores prior OTG & HUBP state");
+		}
+	}
+}
+
 } // namespace
 
 int main() {
@@ -1042,6 +1422,8 @@ int main() {
 	test_runtime_refresh_switching_and_rollback();
 	test_cold_start_secondary_hdmi_and_rollback();
 	test_dprefclk_720mhz_and_cross_mapped_fmt();
+	test_hdmi_underflow_mask_and_settle();
+	test_hdmi_dml21_hubp_dpp_resize_and_rollback();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

@@ -129,6 +129,40 @@ constexpr VramPoolChoice choose_vram_pool(bool fullBar, bool isScanout,
     return VramPoolChoice::kNone;
 }
 
+// Secondary pool retry when the primary pool is fragmented despite sufficient aggregate bytes.
+constexpr VramPoolChoice fallback_vram_pool(VramPoolChoice primary, bool fullBar, bool isScanout,
+                                            uint64_t visFree, uint64_t hiFree,
+                                            uint64_t allocBytes) {
+    if (allocBytes == 0ull || allocBytes > kMaxIoAccelBoBytes || isScanout) {
+        return VramPoolChoice::kNone;
+    }
+    if (primary == VramPoolChoice::kVisible && hiFree >= allocBytes) {
+        return VramPoolChoice::kHigh;
+    }
+    if (primary == VramPoolChoice::kHigh && fullBar && visFree >= allocBytes) {
+        return VramPoolChoice::kVisible;
+    }
+    return VramPoolChoice::kNone;
+}
+
+// Non-scanout visible VRAM BOs use full 48-bit GPU MC / BAR0 offsets (including >4 GiB on 16/24/32 GiB
+// Full-BAR GPUs) and only require 256B alignment, visible-span bounds, and console non-overlap.
+constexpr bool visible_vram_range_ok(uint64_t mc, uint64_t size,
+                                     uint64_t vramStart, uint64_t visibleVramSize,
+                                     uint64_t consoleMc, uint64_t consoleSize) {
+    if (size == 0ull || (mc & (kLinearPitchAlign - 1ull)) != 0ull) return false;
+    if (vramStart == 0ull || visibleVramSize == 0ull) return false;
+    if (mc < vramStart || mc > 0xFFFFFFFFFFFFFFFFull - size) return false;
+    const uint64_t off = mc - vramStart;
+    if (off > visibleVramSize || size > visibleVramSize - off) return false;
+    const uint64_t end = mc + size;
+    if (consoleSize != 0ull && consoleMc <= 0xFFFFFFFFFFFFFFFFull - consoleSize) {
+        const uint64_t consoleEnd = consoleMc + consoleSize;
+        if (mc < consoleEnd && end > consoleMc) return false;
+    }
+    return true;
+}
+
 constexpr bool visible_console_hi_ok(uint64_t mc, uint64_t size,
                                      uint64_t consoleMc, uint64_t consoleSize,
                                      uint32_t consoleHi) {

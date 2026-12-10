@@ -395,12 +395,12 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     uint32_t maxDppKhz = 0u;
     rdna4dal::ClockSnapshot clkSnap {};
     bool haveSnap = dcn_dal_clock_snapshot(&clkSnap);
-    if (!haveSnap && coldStart) {
+    if (!haveSnap) {
         haveSnap = dcn_dal_refresh_clock_snapshot(drv, &clkSnap);
     }
     uint32_t pllReq = haveSnap ? clkSnap.references.pllRequest : 0u;
     uint32_t dpRefDfs = haveSnap ? clkSnap.references.dpRefDfs : 0u;
-    if (haveSnap && coldStart) {
+    if (haveSnap) {
         if (clkSnap.dispclk.count > 0u && clkSnap.dispclk.count <= rdna4dal::kDpmMaxLevels) {
             maxDispKhz = clkSnap.dispclk.kHz[clkSnap.dispclk.count - 1u];
         }
@@ -443,16 +443,16 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     ops.frlPhyOp = nullptr;
     ops.dpRefClkHz = resolvedDpRefClkHz;
 
-    out = rdna4hdmi::switch_hdmi_mode(ops, route, target, plan, prior, avi, hdrMeta, true, coldStart);
+    out = rdna4hdmi::switch_hdmi_mode(ops, route, target, plan, prior, avi, hdrMeta, true, coldStart, plan.geom);
     lease.release();
     const char *linkKind = (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl)
                                ? rdna4hdmi::frl_rate_name(plan.frlRate)
                                : "TMDS";
-    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s cold=%u status=%u substage=%s diag=%#x rolledBack=%u measured=%umHz",
+    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s cold=%u resized=%u status=%u substage=%s crb=%u diag=%#x rolledBack=%u measured=%umHz",
              route.otg, route.dig, target.width, target.height, plan.pixelClockKhz, plan.bpc,
-             linkKind, coldStart ? 1u : 0u, static_cast<uint32_t>(out.status),
-             rdna4hdmi::hdmi_fail_substage_name(out.failSubstage), out.diagReg,
-             out.rolledBack ? 1u : 0u, out.measuredMilliHz);
+             linkKind, coldStart ? 1u : 0u, out.resized ? 1u : 0u, static_cast<uint32_t>(out.status),
+             rdna4hdmi::hdmi_fail_substage_name(out.failSubstage), static_cast<uint32_t>(out.crbStatus),
+             out.diagReg, out.rolledBack ? 1u : 0u, out.measuredMilliHz);
     return out;
 }
 

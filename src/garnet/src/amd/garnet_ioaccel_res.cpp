@@ -1677,26 +1677,50 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                                      ? gCtx->gmc.vram_alloc.bytes_free() : 0ull;
         const uint64_t hiFree  = gCtx->gmc.vram_alloc_hi.is_inited()
                                      ? gCtx->gmc.vram_alloc_hi.bytes_free() : 0ull;
-        const VramPoolChoice choice = choose_vram_pool(fullBar, isScanout, visFree, hiFree, allocBytes);
-        bool ok = false;
-        if (choice == VramPoolChoice::kVisible && gCtx->gmc.vram_alloc.is_inited()) {
-            ok = gCtx->gmc.vram_alloc.alloc(allocBytes, kVramPageSize, &vramAlloc);
-            if (ok) {
-                const uint64_t consoleMc   = gCtx->gmc.vram_start;
-                const uint64_t consoleSize = rdna4rebar::kVisAllocOffset;
-                const uint32_t consoleHi   = static_cast<uint32_t>(gCtx->gmc.vram_start >> 32);
-                if (!visible_console_hi_ok(vramAlloc.gpu_va, vramAlloc.size,
-                                           consoleMc, consoleSize, consoleHi)) {
+        const uint64_t consoleMc   = gCtx->gmc.vram_start;
+        const uint64_t consoleSize = (gCtx->dev->vramBase <= 0xFFFFFFFFFFFFFFFFull - rdna4rebar::kVisAllocOffset)
+                                         ? (gCtx->dev->vramBase + rdna4rebar::kVisAllocOffset)
+                                         : rdna4rebar::kVisAllocOffset;
+        const uint64_t visSpan     = (gCtx->gmc.visible_vram_size != 0ull)
+                                         ? gCtx->gmc.visible_vram_size
+                                         : gCtx->dev->vramLimit;
+        auto tryAllocPool = [&](VramPoolChoice pool) -> bool {
+            if (pool == VramPoolChoice::kVisible && gCtx->gmc.vram_alloc.is_inited()) {
+                if (!gCtx->gmc.vram_alloc.alloc(allocBytes, kVramPageSize, &vramAlloc)) {
+                    return false;
+                }
+                const bool rangeOk = isScanout
+                    ? visible_console_hi_ok(vramAlloc.gpu_va, vramAlloc.size,
+                                            consoleMc, consoleSize,
+                                            static_cast<uint32_t>(consoleMc >> 32))
+                    : visible_vram_range_ok(vramAlloc.gpu_va, vramAlloc.size,
+                                            gCtx->gmc.vram_start, visSpan,
+                                            consoleMc, consoleSize);
+                if (!rangeOk) {
                     gCtx->gmc.vram_alloc.free(vramAlloc);
                     vramAlloc = VRAMAllocation {};
-                    ok = false;
-                } else {
-                    allocatedVis = true;
+                    return false;
                 }
+                allocatedVis = true;
+                return true;
             }
-        } else if (choice == VramPoolChoice::kHigh && gCtx->gmc.vram_alloc_hi.is_inited()) {
-            ok = gCtx->gmc.vram_alloc_hi.alloc(allocBytes, kVramPageSize, &vramAlloc);
-            allocatedVis = false;
+            if (pool == VramPoolChoice::kHigh && gCtx->gmc.vram_alloc_hi.is_inited()) {
+                if (!gCtx->gmc.vram_alloc_hi.alloc(allocBytes, kVramPageSize, &vramAlloc)) {
+                    return false;
+                }
+                allocatedVis = false;
+                return true;
+            }
+            return false;
+        };
+
+        const VramPoolChoice choice = choose_vram_pool(fullBar, isScanout, visFree, hiFree, allocBytes);
+        bool ok = tryAllocPool(choice);
+        if (!ok) {
+            const VramPoolChoice alt = fallback_vram_pool(choice, fullBar, isScanout, visFree, hiFree, allocBytes);
+            if (alt != VramPoolChoice::kNone) {
+                ok = tryAllocPool(alt);
+            }
         }
         if (ok) telemetry_v2_sync_vram(gCtx);
     }

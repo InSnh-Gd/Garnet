@@ -411,9 +411,9 @@ constexpr bool depth_supported_on_link(int32_t depth, uint8_t linkBpc) {
 	return false;
 }
 
-// Allow non-console physical modes on DP or active HDMI 2.1 FRL unless garnet-same-size=1.
-constexpr bool mode_table_same_size_only(bool forceSameSize, bool canDpSwitch, bool canHdmiFrlSwitch) {
-	return forceSameSize || (!canDpSwitch && !canHdmiFrlSwitch);
+// Allow non-console physical modes on DP or HDMI (TMDS/FRL with DML2.1 + HUBP/DPP resize) unless garnet-same-size=1.
+constexpr bool mode_table_same_size_only(bool forceSameSize, bool canDpSwitch, bool canHdmiSwitch) {
+	return forceSameSize || (!canDpSwitch && !canHdmiSwitch);
 }
 
 // Primary FB accelerator-unavailable latch state: boot timeout is recoverable when late

@@ -720,8 +720,43 @@ void test_gating_layout_and_placement() {
     assert(!visible_console_hi_ok(vramBase + 0x03000000ull, bo16m, vramBase, 0x04000000ull, 0x80u));
     // Misaligned (<256B) fails.
     assert(!visible_console_hi_ok(vramBase + 0x04000080ull, bo16m, vramBase, 0x04000000ull, 0x80u));
-    // Wrong upper 32 bits fails.
+    // Wrong upper 32 bits fails for scanout console-hi check.
     assert(!visible_console_hi_ok(vramBase + 0x100000000ull, bo16m, vramBase, 0x04000000ull, 0x80u));
+
+    // Non-scanout Full-BAR visible VRAM range checks (16 GiB & 32 GiB): must accept >4 GiB
+    // and 4 GiB-straddling BOs (prevents 0xe00002be freeToPrepareMapping OOM once VRAM >4 GiB).
+    const uint64_t bo5k = align_up_page(5120ull * 2634ull * 4ull); // 53,944,320 B
+    const uint64_t bo4k = align_up_page(3840ull * 2160ull * 4ull); // 33,177,600 B
+    const uint64_t consoleReserve = 88ull << 20;                   // 64 MiB vramBase + 24 MiB kVisAllocOffset
+    const uint64_t fullBar16g = 15472ull << 20;                    // ~15.11 GiB vramLimit
+    const uint64_t fullBar32g = 31856ull << 20;                    // ~31.11 GiB vramLimit
+    // Above 4 GiB boundary (e.g. 7 GiB and 14 GiB offset on 16 GiB, 28 GiB on 32 GiB).
+    assert(visible_vram_range_ok(vramBase + (7ull << 30), bo5k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(visible_vram_range_ok(vramBase + (14ull << 30), bo4k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(visible_vram_range_ok(vramBase + (28ull << 30), bo5k, vramBase, fullBar32g, vramBase, consoleReserve));
+    // Straddling the 4 GiB boundary (0x80_FF00_0000 .. 0x81_0237_2000).
+    assert(visible_vram_range_ok(vramBase + (4ull << 30) - bo16m, bo5k, vramBase, fullBar16g, vramBase, consoleReserve));
+    // Fail-closed boundaries: console overlap, misalignment, OOB past visibleVramSize, below vramStart, overflow.
+    assert(!visible_vram_range_ok(vramBase + (64ull << 20), bo4k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(!visible_vram_range_ok(vramBase + (7ull << 30) + 128ull, bo5k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(!visible_vram_range_ok(vramBase + fullBar16g - bo4k + 4096ull, bo4k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(!visible_vram_range_ok(vramBase - 4096ull, bo4k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(!visible_vram_range_ok(0xFFFFFFFFFFFF0000ull, bo4k, vramBase, fullBar16g, vramBase, consoleReserve));
+    assert(!visible_vram_range_ok(vramBase + (7ull << 30), 0ull, vramBase, fullBar16g, vramBase, consoleReserve));
+
+    // Fragmentation fallback across pools (non-scanout only; Small-BAR never steals visible pool).
+    assert(fallback_vram_pool(VramPoolChoice::kVisible, true, false, 512ull << 20, 4096ull << 20, bo5k) == VramPoolChoice::kHigh);
+    assert(fallback_vram_pool(VramPoolChoice::kHigh, true, false, 512ull << 20, 4096ull << 20, bo5k) == VramPoolChoice::kVisible);
+    assert(fallback_vram_pool(VramPoolChoice::kHigh, false, false, 200ull << 20, 4096ull << 20, bo5k) == VramPoolChoice::kNone);
+    assert(fallback_vram_pool(VramPoolChoice::kVisible, true, true, 512ull << 20, 4096ull << 20, bo5k) == VramPoolChoice::kNone);
+
+    // Physical segment computation also handles >4 GiB Full-BAR offsets cleanly.
+    {
+        uint64_t hiPhys = 0ull, hiLen = 0ull;
+        assert(compute_physical_segment(true, 0ull, bo5k, vramBase, 0x800000000ull,
+                                        16ull << 30, vramBase + (7ull << 30), &hiPhys, &hiLen));
+        assert(hiPhys == 0x800000000ull + (7ull << 30) && hiLen == bo5k);
+    }
 
     // getPhysicalSegment (slot 43) rejects !boVis cleanly with phys=0, len=0.
     uint64_t phys = 0xDEADull, len = 0xBEEFull;

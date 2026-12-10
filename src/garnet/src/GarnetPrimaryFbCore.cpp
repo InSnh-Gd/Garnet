@@ -654,41 +654,17 @@ void AMDGarnetPrimaryFramebuffer::rebuildModeTableLocked() {
     const bool synth = canDpSwitch && rdna4fbprimary::synth_modes_enabled(
         PE_parse_boot_argn("garnet-synth-modes", &synthArg, sizeof(synthArg)), synthArg);
 
-    uint64_t maxPixClkHz = 600000000ULL;
-    const bool allowOdm = canDpSwitch && rdna4dcn::odmCombineAllowed(/*modeRequired=*/true);
-    const bool allowUhbr = uhbr_boot_arg_allowed();
-    const bool canHdmiFrlSwitch =
-        fActiveOutput.found && !fActiveOutput.isDp && rdna4dcn::hdmiFrlLatchedOn() &&
-        rdna4dcn::hdmiFrlPhyReady() &&
-        fHdmiCaps.valid && fHdmiCaps.isHdmi && fHdmiCaps.hasHfVsdb &&
-        fHdmiCaps.maxFrlRateCode > 0u;
-    if (canDpSwitch) {
-        maxPixClkHz = rdna4modeset::maxSupportedPixelClockHz(
-            fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz, /*allowRetrain=*/true, /*allowDsc=*/true,
-            allowOdm, allowUhbr);
-    } else if (canHdmiFrlSwitch) {
-        const uint8_t maxCode = (fHdmiCaps.maxFrlRateCode <= 6u) ? fHdmiCaps.maxFrlRateCode : 6u;
-        const rdna4hdmi::FrlRateSpec spec =
-            rdna4hdmi::frl_rate_spec(rdna4hdmi::frl_rate_from_code(maxCode));
-        uint64_t frlMaxHz = (spec.effectivePayloadKbps / 24ULL) * 1000ULL;
-        if (fMaxDispClkKhz > 0u) {
-            const uint64_t d = (static_cast<uint64_t>(fMaxDispClkKhz) * 1000ULL * 100ULL) / 105ULL;
-            if (d < frlMaxHz) frlMaxHz = d;
-        }
-        if (fMaxDppClkKhz > 0u) {
-            const uint64_t d = (static_cast<uint64_t>(fMaxDppClkKhz) * 1000ULL * 100ULL) / 103ULL;
-            if (d < frlMaxHz) frlMaxHz = d;
-        }
-        if (frlMaxHz > maxPixClkHz) maxPixClkHz = frlMaxHz;
-    }
+    const bool canHdmiSwitch = fActiveOutput.found && !fActiveOutput.isDp;
+    const uint64_t maxPixClkHz = compute_max_pixel_clock_hz(
+        fActiveOutput, fDpcdCaps, fHdmiCaps, fMaxDispClkKhz, fMaxDppClkKhz);
 
     uint32_t sameSizeArg = 0u;
     const bool forceSameSize =
         PE_parse_boot_argn("garnet-same-size", &sameSizeArg, sizeof(sameSizeArg)) && sameSizeArg != 0u;
-    // Allow physical resolution switches on DP and active HDMI 2.1 FRL whenever the surface fits fConsoleLen;
-    // keep legacy HDMI TMDS and explicit garnet-same-size=1 locked to the boot console dimensions.
+    // Allow physical resolution switches on DP and HDMI whenever the surface fits fConsoleLen;
+    // keep explicit garnet-same-size=1 locked to the boot console dimensions.
     const bool sameSizeOnly = rdna4fbprimary::mode_table_same_size_only(
-        forceSameSize, canDpSwitch, canHdmiFrlSwitch);
+        forceSameSize, canDpSwitch, canHdmiSwitch);
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fEdid, fEdidLen);
     const bool allow30 = allow30BitLocked();
     const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);

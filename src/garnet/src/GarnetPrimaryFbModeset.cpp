@@ -932,6 +932,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     rdna4modeset::DegradedLinkCap *degradedCap =
         (lockedAux < 4u) ? &sDegradedLinkCaps[lockedAux] : nullptr;
     rdna4modeset::ModePlan prePlan {};
+    rdna4hdmi::HdmiModePlan hdmiPlan {};
+    uint8_t hdmiWantBpc = 8u;
+    bool hdmiWantHdr = false;
 
     if (fActiveOutput.isDp) {
         if (fMaxDispClkKhz == 0u || fMaxDppClkKhz == 0u) {
@@ -955,12 +958,41 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             drv->release();
             return kIOReturnUnsupported;
         }
+    } else {
+        if (fMaxDispClkKhz == 0u || fMaxDppClkKhz == 0u) {
+            queryClockCapsLocked(drv);
+        }
+        if (!fHdmiCaps.valid) {
+            (void)rdna4hdmiauto::parse_hdmi_cta_caps(fEdid, fEdidLen, &fHdmiCaps);
+        }
+        hdmiWantBpc =
+            ((depth == 1 || fHdrRequested) && fSinkMaxBpc >= 10u && effectiveLinkBpcCap >= 10u) ? 10u : 8u;
+        hdmiWantHdr = rdna4fbprimary::hdr10_preconditions_met(
+            fHdr10Gate, fCtaCaps, hdmiWantBpc, static_cast<int32_t>(depth), fHdrRequested);
+        hdmiPlan = rdna4dcn::planHdmiRuntimeMode(
+            timing, fHdmiCaps, fScdcProbe, hdmiWantBpc, hdmiWantHdr, /*dscBppX16=*/0u,
+            /*allowSdrBpcFallback=*/!hdmiWantHdr);
+        if (hdmiPlan.status != rdna4hdmi::HdmiPlanStatus::Ok ||
+            !rdna4fbprimary::depth_supported_on_link(static_cast<int32_t>(depth), hdmiPlan.bpc)) {
+            RDNA4LOG("primary-fb: HDMI plan rejected %ux%u@%u.%03uHz depth=%d wantBpc=%u planBpc=%u hdr=%u (planStatus=%u)",
+                     timing.width, timing.height, timing.refreshMilliHz() / 1000u, timing.refreshMilliHz() % 1000u,
+                     static_cast<int>(depth), static_cast<unsigned>(hdmiWantBpc),
+                     static_cast<unsigned>(hdmiPlan.bpc), hdmiWantHdr ? 1u : 0u,
+                     static_cast<uint32_t>(hdmiPlan.status));
+            drv->release();
+            return kIOReturnUnsupported;
+        }
+        if (hdmiPlan.bpc < hdmiWantBpc) {
+            RDNA4LOG("primary-fb: HDMI SDR %ux%u@%u.%03uHz fell back %u->%u bpc TMDS",
+                     timing.width, timing.height, timing.refreshMilliHz() / 1000u, timing.refreshMilliHz() % 1000u,
+                     static_cast<unsigned>(hdmiWantBpc), static_cast<unsigned>(hdmiPlan.bpc));
+        }
     }
 
     const bool geomChanged = (targetPx.activeWidth != fConsoleW ||
                               targetPx.activeHeight != fConsoleH ||
                               targetPx.bytesPerRow != fConsoleRow);
-    const bool needResizePath = geomChanged || prePlan.useOdmCombine || fOdmCombined;
+    const bool needResizePath = geomChanged || (fActiveOutput.isDp && (prePlan.useOdmCombine || fOdmCombined));
 
     // Pre-solve DML2.1 resize/ODM geometry BEFORE scanEscapeModeChange so WindowServer
     // cannot race a scanAcquire() into the gap between scanEscapeModeChange and applyMode.
@@ -973,7 +1005,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     ModesetDmlScratch *dml = nullptr;
     bool dmlSolved = false;
     rdna4modeset::ModeGeometry geom {};
-    if (fActiveOutput.isDp && needResizePath) {
+    if (needResizePath) {
         dml = static_cast<ModesetDmlScratch *>(IOMalloc(sizeof(ModesetDmlScratch)));
         if (dml) {
             bzero(dml, sizeof(*dml));
@@ -997,11 +1029,19 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 st.vSync   = timing.vSyncWidth;
                 st.pixelKHz = static_cast<uint32_t>((timing.pixelClockHz + 500ull) / 1000ull);
                 st.pitchPixels = rdna4fbprimary::dmlAlignedPitchPixels(targetPitchPixels, timing.width);
-                st.link = dp_rate_to_dml_link(prePlan.targetLinkRate);
-                st.bpc = prePlan.bpc ? prePlan.bpc : 8u;
-                st.lanes = rdna4fbprimary::dmlStreamLanes(true, prePlan.targetLanes);
-                st.dscSlices = prePlan.useDsc ? static_cast<uint8_t>(prePlan.dscSlicesH) : 0u;
-                st.dscBppX16 = prePlan.useDsc ? static_cast<uint16_t>(prePlan.dscBppX16) : 0u;
+                if (fActiveOutput.isDp) {
+                    st.link = dp_rate_to_dml_link(prePlan.targetLinkRate);
+                    st.bpc = prePlan.bpc ? prePlan.bpc : 8u;
+                    st.lanes = rdna4fbprimary::dmlStreamLanes(true, prePlan.targetLanes);
+                    st.dscSlices = prePlan.useDsc ? static_cast<uint8_t>(prePlan.dscSlicesH) : 0u;
+                    st.dscBppX16 = prePlan.useDsc ? static_cast<uint16_t>(prePlan.dscBppX16) : 0u;
+                } else {
+                    st.link = rdna4dml::Link::HdmiTmds;
+                    st.bpc = hdmiPlan.bpc ? hdmiPlan.bpc : 8u;
+                    st.lanes = rdna4fbprimary::dmlStreamLanes(false, 0u);
+                    st.dscSlices = 0u;
+                    st.dscBppX16 = 0u;
+                }
                 st.cursorWidth = 64u;
                 dmlSolved = rdna4dml::solve(dml->input, dml->result) &&
                             dml->result.streams[0].mainHubpRegs[0].valid;
@@ -1009,12 +1049,12 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         }
         geom.pitchPixels = targetPitchPixels;
         geom.enableResize = true;
-        geom.allowOdmCombine = allowOdm;
+        geom.allowOdmCombine = fActiveOutput.isDp ? allowOdm : false;
         geom.dchubRefClkKhz = (dmlSolved && dml->input.soc.references.dchubRefKHz > 0u)
                                   ? dml->input.soc.references.dchubRefKHz
                                   : 50000u;
-        geom.applyOdmHook = odm_apply_modeset_hook;
-        geom.applyOdmCookie = drv;
+        geom.applyOdmHook = fActiveOutput.isDp ? odm_apply_modeset_hook : nullptr;
+        geom.applyOdmCookie = fActiveOutput.isDp ? drv : nullptr;
         if (dmlSolved) {
             auto &sr = dml->result.streams[0];
             if (!dml->result.uclkPstateSupported) {
@@ -1022,11 +1062,13 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             }
             geom.compbufSegs = dml->result.compbufSegments;
             geom.detSegsPrimary = sr.detSegments[0];
-            geom.detSegsPartner = (sr.odmCount >= 2u) ? sr.detSegments[1] : 0u;
+            geom.detSegsPartner = (fActiveOutput.isDp && sr.odmCount >= 2u) ? sr.detSegments[1] : 0u;
             geom.hubpRegsPrimary = &sr.mainHubpRegs[0];
-            geom.hubpRegsPartner = (sr.odmCount >= 2u && sr.mainHubpRegs[1].valid) ? &sr.mainHubpRegs[1] : nullptr;
+            geom.hubpRegsPartner = (fActiveOutput.isDp && sr.odmCount >= 2u && sr.mainHubpRegs[1].valid)
+                                       ? &sr.mainHubpRegs[1]
+                                       : nullptr;
             geom.ttuPrimary = &sr.lumaTtu[0];
-            geom.ttuPartner = (sr.odmCount >= 2u) ? &sr.lumaTtu[1] : nullptr;
+            geom.ttuPartner = (fActiveOutput.isDp && sr.odmCount >= 2u) ? &sr.lumaTtu[1] : nullptr;
             geom.globalSync = &sr.globalSync;
         }
     }
@@ -1141,33 +1183,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
             rc = (ar.status == rdna4modeset::kUnsupported) ? kIOReturnUnsupported : kIOReturnIOError;
         }
     } else {
-        if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
         // HDMI 2.0 TMDS / opt-in HDMI 2.1 FRL modeset path via dcn_hdmi_modeset.cpp.
-        if (!fHdmiCaps.valid) {
-            (void)rdna4hdmiauto::parse_hdmi_cta_caps(fEdid, fEdidLen, &fHdmiCaps);
-        }
-        const uint8_t wantBpc =
-            ((depth == 1 || fHdrRequested) && fSinkMaxBpc >= 10u && effectiveLinkBpcCap >= 10u) ? 10u : 8u;
-        const bool wantHdr = rdna4fbprimary::hdr10_preconditions_met(
-            fHdr10Gate, fCtaCaps, wantBpc, static_cast<int32_t>(depth), fHdrRequested);
-
-        const rdna4hdmi::HdmiModePlan plan = rdna4dcn::planHdmiRuntimeMode(
-            timing, fHdmiCaps, fScdcProbe, wantBpc, wantHdr, /*dscBppX16=*/0u,
-            /*allowSdrBpcFallback=*/!wantHdr);
-        if (plan.status != rdna4hdmi::HdmiPlanStatus::Ok ||
-            !rdna4fbprimary::depth_supported_on_link(static_cast<int32_t>(depth), plan.bpc)) {
-            RDNA4LOG("primary-fb: HDMI plan rejected %ux%u@%u.%03uHz depth=%d wantBpc=%u planBpc=%u hdr=%u (planStatus=%u)",
-                     timing.width, timing.height, refreshMilliHz / 1000u, refreshMilliHz % 1000u,
-                     static_cast<int>(depth), static_cast<unsigned>(wantBpc),
-                     static_cast<unsigned>(plan.bpc), wantHdr ? 1u : 0u,
-                     static_cast<uint32_t>(plan.status));
-            drv->release();
-            return kIOReturnUnsupported;
-        }
-        if (plan.bpc < wantBpc) {
-            RDNA4LOG("primary-fb: HDMI SDR %ux%u@%u.%03uHz fell back %u->%u bpc TMDS",
-                     timing.width, timing.height, refreshMilliHz / 1000u, refreshMilliHz % 1000u,
-                     static_cast<unsigned>(wantBpc), static_cast<unsigned>(plan.bpc));
+        // Keep dml alive across switchHdmiRefreshRate because geom points into dml->result.
+        if (needResizePath) {
+            hdmiPlan.geom = &geom;
         }
 
         rdna4hdmi::HdmiRoute route {};
@@ -1180,25 +1199,26 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
 
         rdna4hdmi::AviInfoParams avi {};
         avi.encoding    = rdna4hdmi::HdmiPixelEncoding::Rgb444;
-        avi.colorimetry = wantHdr ? rdna4hdmi::HdmiColorimetry::Bt2020Rgb
-                                  : rdna4hdmi::HdmiColorimetry::DefaultSrgb;
+        avi.colorimetry = hdmiWantHdr ? rdna4hdmi::HdmiColorimetry::Bt2020Rgb
+                                      : rdna4hdmi::HdmiColorimetry::DefaultSrgb;
         avi.quantRange  = rdna4hdmi::HdmiQuantRange::Full;
 
         // Yield modeLease before switchHdmiRefreshRate so HdmiLeaseHolder can yield across >=1 ms waits.
         modeLease.release();
-        const rdna4modeset::HdrMeta *hdrPtr = wantHdr ? &fHdrMeta : nullptr;
+        const rdna4modeset::HdrMeta *hdrPtr = hdmiWantHdr ? &fHdrMeta : nullptr;
         const rdna4hdmi::HdmiSwitchResult hr = rdna4dcn::switchHdmiRefreshRate(
-            drv, route, timing, plan, fHdmiPrior, avi, hdrPtr);
+            drv, route, timing, hdmiPlan, fHdmiPrior, avi, hdrPtr);
+        if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
 
         if (hr.status == rdna4hdmi::HdmiSwitchStatus::Ok) {
-            fLinkBpc = plan.bpc;
+            fLinkBpc = hdmiPlan.bpc;
             fDscOn   = false;
             fDscBppX16 = 0u;
             fOdmCombined = false;
-            fHdmiPrior.transport      = plan.transport;
-            fHdmiPrior.pixelClockKhz  = plan.pixelClockKhz;
-            fHdmiPrior.bpc            = plan.bpc;
-            fHdmiPrior.scdcTmdsConfig = plan.scdcTmdsConfig;
+            fHdmiPrior.transport      = hdmiPlan.transport;
+            fHdmiPrior.pixelClockKhz  = hdmiPlan.pixelClockKhz;
+            fHdmiPrior.bpc            = hdmiPlan.bpc;
+            fHdmiPrior.scdcTmdsConfig = hdmiPlan.scdcTmdsConfig;
             fHdmiPrior.frlRate        = hr.trainedFrlRate;
             fHdmiPrior.scdcPresent    = fHdmiCaps.scdcPresent && fScdcProbe.readable;
 
@@ -1214,9 +1234,20 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                          otg, static_cast<int>(depth));
                 rc = kIOReturnIOError;
             } else {
+                RDNA4LOG("primary-fb: HDMI modeset OK otg=%u %ux%u@%u.%03uHz measured=%umHz bpc=%u resized=%u dml=%u det=%u compbuf=%u",
+                         otg, timing.width, timing.height,
+                         refreshMilliHz / 1000u, refreshMilliHz % 1000u, hr.measuredMilliHz,
+                         static_cast<unsigned>(fLinkBpc), hr.resized ? 1u : 0u,
+                         dmlSolved ? 1u : 0u, geom.detSegsPrimary, geom.compbufSegs);
                 rc = kIOReturnSuccess;
             }
         } else {
+            RDNA4LOG("primary-fb: HDMI modeset FAILED otg=%u %ux%u status=%u substage=%s crb=%u diag=%#x rolledBack=%u dml=%u det=%u compbuf=%u",
+                     otg, timing.width, timing.height, static_cast<uint32_t>(hr.status),
+                     rdna4hdmi::hdmi_fail_substage_name(hr.failSubstage),
+                     static_cast<uint32_t>(hr.crbStatus), hr.diagReg,
+                     hr.rolledBack ? 1u : 0u, dmlSolved ? 1u : 0u,
+                     geom.detSegsPrimary, geom.compbufSegs);
             rc = kIOReturnIOError;
         }
     }

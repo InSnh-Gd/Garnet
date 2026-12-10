@@ -72,6 +72,18 @@ GarnetDriver          *gOwner      { nullptr }; // borrowed until shutdown; reta
 IOService             *gAccel      { nullptr }; // retained from pre_register until unlink/shutdown
 volatile uint32_t      gLinked     { 0u };
 volatile uint32_t      gReadyNo    { 0u };
+volatile uint32_t      gAuxTraceLogLatch { 0u }; // 0=unset, 1=off, 2=on (opt-in garnet-aux-trace=1)
+
+bool aux_trace_log_enabled() {
+    uint32_t v = __atomic_load_n(&gAuxTraceLogLatch, __ATOMIC_ACQUIRE);
+    if (v == 0u) {
+        uint32_t arg = 0u;
+        const bool on = PE_parse_boot_argn("garnet-aux-trace", &arg, sizeof(arg)) && arg != 0u;
+        v = on ? 2u : 1u;
+        __atomic_store_n(&gAuxTraceLogLatch, v, __ATOMIC_RELEASE);
+    }
+    return v == 2u;
+}
 
 // Static singleton storage so concurrent lock-free readers never observe freed memory.
 Dev                    gStaticDev {};
@@ -418,8 +430,10 @@ int op_mm_hook(void *, uint32_t op, void *obj) {
 }
 
 void op_trace(uint32_t event, uint64_t a, uint64_t b) {
-    MNLOG("aux trace: event %u a %#llx b %#llx",
-          (unsigned)event, (unsigned long long)a, (unsigned long long)b);
+    if (aux_trace_log_enabled()) {
+        MNLOG("aux trace: event %u a %#llx b %#llx",
+              (unsigned)event, (unsigned long long)a, (unsigned long long)b);
+    }
     rdna4disp_on_trace(event, a, b);
     if (event == GARNET_TR_STARTED) {
         garnet_boot_on_accel_started(a != 0ull);

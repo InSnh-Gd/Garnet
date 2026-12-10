@@ -4654,6 +4654,104 @@ struct GarnetCoreTestsRunner {
               && !diagReportsText.contains("/Users/bob")
               && !diagReportsText.contains("DEADBEEF-1111-2222-3333-444444444444")
               && !diagReportsText.contains("99999999-AAAA-BBBB-CCCC-DDDDDDDDDDDD"))
+
+        // 3. Per-user ~/Library/Logs/DiagnosticReports (*.ips, *.crash) collection:
+        //    bounded recency/count, symlink-safe (both file and directory), deduplicated, privacy-sanitized.
+        let userReportsDir = root.appendingPathComponent("Users/alice/Library/Logs/DiagnosticReports")
+        try fm.createDirectory(at: userReportsDir, withIntermediateDirectories: true)
+
+        let fixedNow = Date(timeIntervalSince1970: 1_796_800_000)
+        let userIps1 = userReportsDir.appendingPathComponent("LauncherApp-2026-12-09-120000.ips")
+        let userCrash2 = userReportsDir.appendingPathComponent("java-2026-12-08-180000.crash")
+        let userIps3 = userReportsDir.appendingPathComponent("RendererHelper-2026-12-07-090000.ips")
+        let staleUserIps = userReportsDir.appendingPathComponent("StaleApp-2026-11-20-090000.ips")
+        let nonCrashFile = userReportsDir.appendingPathComponent("SystemStats-2026-12-09.diag")
+        let hiddenIps = userReportsDir.appendingPathComponent(".hidden-2026-12-09.ips")
+        let symUserIps = userReportsDir.appendingPathComponent("SymlinkedApp-2026-12-09.ips")
+
+        try #"{"app_name":"LauncherApp","bug_type":"309","crashReporterKey":"AAAABBBB-1111-2222-3333-444444444444","deviceId":"DEV-SECRET-01","procPath":"\/Users\/alice\/Apps\/LauncherApp"}"#
+            .appending("\nException Type: EXC_BAD_ACCESS (SIGSEGV)\nPath: /Users/alice/Apps/LauncherApp\n")
+            .write(to: userIps1, atomically: true, encoding: .utf8)
+        try """
+        Process: java [4210]
+        Path: /Users/alice/Library/Application Support/runtime/bin/java
+        Anonymous UUID: 11112222-3333-4444-5555-666666666666
+        Exception Type: EXC_CRASH (SIGABRT)
+        """.write(to: userCrash2, atomically: true, encoding: .utf8)
+        try "Process: RendererHelper [4220]\nException Type: EXC_BAD_INSTRUCTION\n"
+            .write(to: userIps3, atomically: true, encoding: .utf8)
+        try "Process: StaleApp [100]\n"
+            .write(to: staleUserIps, atomically: true, encoding: .utf8)
+        try "non-crash diagnostic payload\n"
+            .write(to: nonCrashFile, atomically: true, encoding: .utf8)
+        try "hidden crash payload\n"
+            .write(to: hiddenIps, atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(at: symUserIps, withDestinationURL: symRecoveryTarget)
+
+        try fm.setAttributes([.modificationDate: fixedNow.addingTimeInterval(-3600)], ofItemAtPath: userIps1.path)
+        try fm.setAttributes([.modificationDate: fixedNow.addingTimeInterval(-86_400)], ofItemAtPath: userCrash2.path)
+        try fm.setAttributes([.modificationDate: fixedNow.addingTimeInterval(-2 * 86_400)], ofItemAtPath: userIps3.path)
+        try fm.setAttributes([.modificationDate: fixedNow.addingTimeInterval(-10 * 86_400)], ofItemAtPath: staleUserIps.path)
+        try fm.setAttributes([.modificationDate: fixedNow.addingTimeInterval(-1800)], ofItemAtPath: nonCrashFile.path)
+        try fm.setAttributes([.modificationDate: fixedNow.addingTimeInterval(-1800)], ofItemAtPath: hiddenIps.path)
+
+        let userDiagEnv = HostEnvironment(
+            sysRoot: root,
+            runner: mock,
+            effectiveUID: 501,
+            userHomeDirectories: ["/Users/alice", "/Users/alice/"]
+        )
+        let userSummary = DiagnosticsManager.collectDiagnosticReportsSummary(
+            env: userDiagEnv,
+            userMaxListed: 2,
+            userMaxHeaders: 1,
+            userMaxAgeDays: 7,
+            now: fixedNow
+        )
+
+        let u1Idx = userSummary.range(of: "LauncherApp-2026-12-09-120000.ips")?.lowerBound
+        let u2Idx = userSummary.range(of: "java-2026-12-08-180000.crash")?.lowerBound
+        let userOrderedNewestFirst = (u1Idx != nil && u2Idx != nil && u1Idx! < u2Idx!)
+        check("collectDiagnosticReportsSummary captures bounded recent user ~/Library/Logs/DiagnosticReports (*.ips, *.crash) with sanitization and symlink safety",
+              userSummary.contains("=== /Library/Logs/DiagnosticReports (WindowServer*, panic-*, Garnet*) ===")
+              && userSummary.contains("=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash, last 7d) ===")
+              && userSummary.contains("matched=3 listed=2")
+              && userOrderedNewestFirst
+              && !userSummary.contains("RendererHelper-2026-12-07-090000.ips")
+              && !userSummary.contains("StaleApp-2026-11-20-090000.ips")
+              && !userSummary.contains("SystemStats-2026-12-09.diag")
+              && !userSummary.contains(".hidden-2026-12-09.ips")
+              && !userSummary.contains("SymlinkedApp-2026-12-09.ips")
+              && !userSummary.contains("must-not-follow-symlink")
+              && userSummary.contains("EXC_BAD_ACCESS (SIGSEGV)")
+              && !userSummary.contains("EXC_CRASH (SIGABRT)") // userMaxHeaders == 1 skips 2nd report body
+              && userSummary.contains(#"\/Users\/<USER>\/Apps\/LauncherApp"#)
+              && userSummary.contains("/Users/<USER>/Apps/LauncherApp")
+              && !userSummary.contains("alice")
+              && !userSummary.contains("AAAABBBB-1111-2222-3333-444444444444")
+              && !userSummary.contains("DEV-SECRET-01"))
+
+        // Symlinked ~/Library/Logs/DiagnosticReports directory must be refused fail-closed.
+        let symUserLogsDir = root.appendingPathComponent("Users/mallory/Library/Logs")
+        try fm.createDirectory(at: symUserLogsDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            at: symUserLogsDir.appendingPathComponent("DiagnosticReports"),
+            withDestinationURL: userReportsDir
+        )
+        let symDirEnv = HostEnvironment(
+            sysRoot: root,
+            runner: mock,
+            effectiveUID: 501,
+            userHomeDirectories: ["/Users/mallory"]
+        )
+        let symDirSummary = DiagnosticsManager.collectDiagnosticReportsSummary(
+            env: symDirEnv,
+            userMaxAgeDays: 7,
+            now: fixedNow
+        )
+        check("collectDiagnosticReportsSummary refuses symlinked user DiagnosticReports directory fail-closed",
+              symDirSummary.contains("=== ~/Library/Logs/DiagnosticReports (*.ips, *.crash, last 7d) ===\n(directory absent or unreadable)")
+              && !symDirSummary.contains("LauncherApp-2026-12-09-120000.ips"))
     }
 
     static func runSIP0003AndRebuildAuxTests(tempRoot: URL) throws {
