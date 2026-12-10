@@ -1500,6 +1500,7 @@ GARNET_INTERNAL_EXTERN void rdna4_heap_defer_span_free(RDNA4Heap *heap, uint64_t
 - (VkSampler)rdna4SamplerComparison:(BOOL)cmp error:(NSError **)err GM_OBJC_DIRECT;
 - (RDNA4SamplerState *)rdna4Binding:(NSError **)err GM_OBJC_DIRECT;
 - (RDNA4SamplerState *)rdna4BindingWithLODMinClamp:(float)a lodMaxClamp:(float)b error:(NSError **)err GM_OBJC_DIRECT;
+- (RDNA4SamplerState *)rdna4BindingWithLODMinClamp:(float)a lodMaxClamp:(float)b lodBias:(float)bias error:(NSError **)err GM_OBJC_DIRECT;
 @end
 
 typedef RDNA4SamplerState RDNA4SamplerBinding;
