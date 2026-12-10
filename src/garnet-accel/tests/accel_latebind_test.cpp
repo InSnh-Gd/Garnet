@@ -616,9 +616,37 @@ int main() {
             { kSymIOAccelStatsAddChannel, 0ULL, false },
             { kSymIOAccelStatsSetChannelValue, 0ULL, false },
         };
-        check("resolve_symtab_queries fails closed when addChannel/setChannelValue missing",
+        check("resolve_symtab_queries reports missing addChannel/setChannelValue cleanly for optional probe",
               !resolve_symtab_queries(nlist.data(), 3u, strtab.data(),
                                       static_cast<uint32_t>(strtab.size()), missQ, 2u));
+
+        // Optional BootKC IOReport tier: absent symbols, invalid prologues, missing slots, or
+        // garnet-ioreport=0 skip IOReport without failing the 15-class BootKC late-bind!
+        check("bootkc_ioreport_active honors garnet-ioreport=0 kill-switch and optional symbol/prologue/slot checks",
+              bootkc_ioreport_active(true, false, 0u, true, true, true) &&
+              bootkc_ioreport_active(true, true, 1u, true, true, true) &&
+              !bootkc_ioreport_active(false, false, 0u, true, true, true) &&
+              !bootkc_ioreport_active(true, true, 0u, true, true, true) &&
+              !bootkc_ioreport_active(true, false, 0u, false, true, true) &&
+              !bootkc_ioreport_active(true, false, 0u, true, false, true) &&
+              !bootkc_ioreport_active(true, false, 0u, true, true, false));
+
+        // Simulate BootKC late-bind succeeding when IOAccelStatistics2 only overrides slot 36
+        // (writePerformanceStats) and skips optional IOReport slots 39/40/41.
+        std::vector<uint16_t> statsSlots = { 0u, 1u, 7u, 36u };
+        std::vector<uintptr_t> statsFns = {
+            Fixture14::kOwnLo + 0x10u, Fixture14::kOwnLo + 0x20u,
+            Fixture14::kOwnLo + 0x30u, Fixture14::kOwnLo + 0x40u
+        };
+        fx.bindings[12].overrideSlots = statsSlots.data();
+        fx.bindings[12].overrideFns   = statsFns.data();
+        fx.bindings[12].numOverrides  = static_cast<uint32_t>(statsSlots.size());
+        const AccelLateBindReport repNoIorep = fx.run();
+        check("15-class BootKC late-bind succeeds when optional IOReport overrides are skipped",
+              repNoIorep.verdict == AccelLateBindVerdict::kOk && repNoIorep.readyToRegister);
+        fx.bindings[12].overrideSlots = fx.ovrSlots[12];
+        fx.bindings[12].overrideFns   = fx.ovrFns[12];
+        fx.bindings[12].numOverrides  = 3u;
     }
 
     printf("accel_latebind_test: %d passed, %d failed\n", gPass, gFail);

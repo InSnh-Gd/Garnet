@@ -91,6 +91,10 @@ bool late_aux_killed() {
     return !aux_killswitch_allows();
 }
 
+bool late_ioreport_killed() {
+    return !ioreport_killswitch_allows();
+}
+
 void late_trace(uint32_t ev, uint64_t a, uint64_t b) {
     const GarnetMetalOps *ops = gLate.ops;
     if (ops && ops->trace) ops->trace(ev, a, b);
@@ -527,6 +531,10 @@ bool late_accel_start(void *self, IOService *provider) {
     } else {
         svc->removeProperty("IOGLBundleName");
     }
+    const char *iorepStatus = late_ioreport_killed()
+        ? "disabled"
+        : (gLate.ioreportAvailable ? "active" : "unavailable");
+    svc->setProperty("Garnet,IOReport", iorepStatus);
 
     svc->registerService();
     late_trace(GARNET_TR_STARTED, 1u, reinterpret_cast<uintptr_t>(self));
@@ -1218,7 +1226,10 @@ void late_stats_setup_channels(void *self) {
     if (!self) return;
     LateStatsExtra *se = stats_extra(self);
     garnetaccel::stats_report_state_init(&se->fReportState);
-    if (late_aux_killed() || !gLate.statsAddChannelFn || !gLate.statsSetChannelValFn) return;
+    if (late_ioreport_killed() || !gLate.ioreportAvailable ||
+        !gLate.statsAddChannelFn || !gLate.statsSetChannelValFn) {
+        return;
+    }
 
     garnetaccel::stats_register_all_channels(&se->fReportState, self, gLate.statsAddChannelFn);
 }
@@ -1226,7 +1237,7 @@ void late_stats_setup_channels(void *self) {
 IOReturn late_stats_configure_report(void *self, IOReportChannelList *channels,
                                      IOReportConfigureAction action,
                                      void *result, void *destination) {
-    if (!late_aux_killed() && self && channels) {
+    if (!late_ioreport_killed() && gLate.ioreportAvailable && self && channels) {
         LateStatsExtra *se = stats_extra(self);
         if (__atomic_load_n(&se->fReportState.channelsReady, __ATOMIC_ACQUIRE) != 0u) {
             const uint32_t n = (channels->nchannels > garnetaccel::kMaxConfigureChannels)
@@ -1248,7 +1259,8 @@ IOReturn late_stats_configure_report(void *self, IOReportChannelList *channels,
 IOReturn late_stats_update_report(void *self, IOReportChannelList *channels,
                                   IOReportUpdateAction action,
                                   void *result, void *destination) {
-    if (!late_aux_killed() && self && action == kIOReportCopyChannelData &&
+    if (!late_ioreport_killed() && gLate.ioreportAvailable && self &&
+        action == kIOReportCopyChannelData &&
         gLate.statsSetChannelValFn && gLate.ops && gLate.ctx &&
         garnetaccel::telemetry_v2_enabled(gLate.ops)) {
         LateStatsExtra *se = stats_extra(self);

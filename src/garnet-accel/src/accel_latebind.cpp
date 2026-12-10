@@ -142,6 +142,7 @@ struct AccelResolvedSlots {
     uint16_t cmdqStart, cmdqProcSegCmd, cmdqParseSegList, cmdqCanSubmit, cmdqPauseSubmit;
     uint16_t pipeInitFbRes, pipePerformTxn, pipeIsTxnComplete, pipeSubmitTxn;
     uint16_t statsWritePerf, statsSetupChannels, statsConfigureReport, statsUpdateReport;
+    bool     ioreportAvailable;
     uint16_t subFree, subSerializeProps, subStart, subStop;
     uint16_t subExtMethod, subClientClose, subClientMemForType;
     uint16_t fbStart, fbGetVRAMRange, fbEnableController, fbSetDisplayMode, fbGetStartupMode;
@@ -180,6 +181,7 @@ struct AccelLateBindRuntime {
     FbHandleEventFn      fbHandleEventFn      { nullptr };
     StatsAddChannelFn    statsAddChannelFn    { nullptr };
     StatsSetChannelValFn statsSetChannelValFn { nullptr };
+    bool                 ioreportAvailable    { false };
     AccelResolvedSlots   slots            {};
     LateClassSlot        classes[kAccelClassCount] {};
 };
@@ -215,6 +217,13 @@ bool aux_killswitch_allows() {
     uint32_t v = 0u;
     const bool present = PE_parse_boot_argn("garnet-aux", &v, sizeof(v));
     return garnetaccel::aux_enabled(present, v);
+}
+
+bool ioreport_killswitch_allows() {
+    if (!aux_killswitch_allows()) return false;
+    uint32_t v = 1u;
+    const bool present = PE_parse_boot_argn("garnet-ioreport", &v, sizeof(v));
+    return garnetaccel::ioreport_enabled(present, v);
 }
 
 bool bootkc_optin_allows() {
@@ -432,10 +441,6 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
     accQ[initCfgIdx] = { kSymInitConfigStructure, 0ULL, false };
     const uint32_t taskInitIdx = accQCount++;
     accQ[taskInitIdx] = { kSymIOAccelTaskInit, 0ULL, false };
-    const uint32_t statsAddIdx = accQCount++;
-    accQ[statsAddIdx] = { kSymIOAccelStatsAddChannel, 0ULL, false };
-    const uint32_t statsSetIdx = accQCount++;
-    accQ[statsSetIdx] = { kSymIOAccelStatsSetChannelValue, 0ULL, false };
     const uint32_t fbHandleEvIdx = gfxQCount++;
     gfxQ[fbHandleEvIdx] = { kSymIOFramebufferHandleEvent, 0ULL, false };
 
@@ -447,6 +452,16 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
         IOFree(sc, sizeof(*sc));
         return AccelLateBindVerdict::kSymbolResolutionFailed;
     }
+
+    // IOReport channels on IOAccelStatistics2 are strictly optional: never fail BootKC bind
+    // if addChannel/setChannelValue symbols or prologues are absent.
+    SymbolQuery statsOptQ[2] = {
+        { kSymIOAccelStatsAddChannel,      0ULL, false },
+        { kSymIOAccelStatsSetChannelValue, 0ULL, false },
+    };
+    const bool ioreportBootOn = ioreport_killswitch_allows();
+    const bool statsSymsOk = ioreportBootOn &&
+        resolve_symtab_queries(accNl, accDiskMeta.nsyms, accStr, accDiskMeta.strsize, statsOptQ, 2u);
 
     // Gate 1A: Dual-anchor KASLR slide proof across IOAcceleratorFamily2 and IOGraphicsFamily.
     const uint64_t liveAccAnchor = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gLate.classes[0].parentMeta));
@@ -484,8 +499,6 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
     if (slideOk && uuidOk) {
         initCfgFn.liveAddr    = accQ[initCfgIdx].diskAddr + slide;
         taskInitFn.liveAddr   = accQ[taskInitIdx].diskAddr + slide;
-        statsAddFn.liveAddr   = accQ[statsAddIdx].diskAddr + slide;
-        statsSetFn.liveAddr   = accQ[statsSetIdx].diskAddr + slide;
         fbHandleEvFn.liveAddr = gfxQ[fbHandleEvIdx].diskAddr + slide;
         if (initCfgFn.liveAddr >= accTextLo && initCfgFn.liveAddr + 4ULL <= accTextHi) {
             memcpy(initCfgFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(initCfgFn.liveAddr)), 4u);
@@ -493,11 +506,15 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
         if (taskInitFn.liveAddr >= accTextLo && taskInitFn.liveAddr + 4ULL <= accTextHi) {
             memcpy(taskInitFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(taskInitFn.liveAddr)), 4u);
         }
-        if (statsAddFn.liveAddr >= accTextLo && statsAddFn.liveAddr + 4ULL <= accTextHi) {
-            memcpy(statsAddFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(statsAddFn.liveAddr)), 4u);
-        }
-        if (statsSetFn.liveAddr >= accTextLo && statsSetFn.liveAddr + 4ULL <= accTextHi) {
-            memcpy(statsSetFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(statsSetFn.liveAddr)), 4u);
+        if (statsSymsOk) {
+            statsAddFn.liveAddr = statsOptQ[0].diskAddr + slide;
+            statsSetFn.liveAddr = statsOptQ[1].diskAddr + slide;
+            if (statsAddFn.liveAddr >= accTextLo && statsAddFn.liveAddr + 4ULL <= accTextHi) {
+                memcpy(statsAddFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(statsAddFn.liveAddr)), 4u);
+            }
+            if (statsSetFn.liveAddr >= accTextLo && statsSetFn.liveAddr + 4ULL <= accTextHi) {
+                memcpy(statsSetFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(statsSetFn.liveAddr)), 4u);
+            }
         }
         if (fbHandleEvFn.liveAddr >= gfxTextLo && fbHandleEvFn.liveAddr + 4ULL <= gfxTextHi) {
             memcpy(fbHandleEvFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(fbHandleEvFn.liveAddr)), 4u);
@@ -549,13 +566,11 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
         IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED IOFramebuffer::handleEvent prologue\n");
         return AccelLateBindVerdict::kNonVirtualPrologueInvalid;
     }
-    if (!valid_prologue(statsAddFn.prologue, statsAddFn.liveAddr, accTextLo, accTextHi) ||
-        !valid_prologue(statsSetFn.prologue, statsSetFn.liveAddr, accTextLo, accTextHi)) {
-        freeSymtabs();
-        IOFree(sc, sizeof(*sc));
-        gLate.armed = false;
-        IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED IOAccelStatistics2 IOReport prologue\n");
-        return AccelLateBindVerdict::kNonVirtualPrologueInvalid;
+    const bool ioreportPrologueOk = statsSymsOk &&
+        valid_prologue(statsAddFn.prologue, statsAddFn.liveAddr, accTextLo, accTextHi) &&
+        valid_prologue(statsSetFn.prologue, statsSetFn.liveAddr, accTextLo, accTextHi);
+    if (ioreportBootOn && !ioreportPrologueOk) {
+        IOLog("garnetaccel: bootkc-latebind IOReport unavailable (optional stats symbols/prologues absent)\n");
     }
 
     uintptr_t pureVirtAddr = 0u;
@@ -569,7 +584,7 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
         accNl, accDiskMeta.nsyms, accStr, accDiskMeta.strsize,
         gfxNl, gfxDiskMeta.nsyms, gfxStr, gfxDiskMeta.strsize,
         slide, pureVirtAddr, resolvedLayout, bindings,
-        &sc->overrides, sc->resolvedSlots);
+        &sc->overrides, sc->resolvedSlots, ioreportPrologueOk);
     freeSymtabs();
     if (!ovrOk) {
         IOFree(sc, sizeof(*sc));
@@ -607,8 +622,13 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
     gLate.initConfigFn         = reinterpret_cast<InitConfigFn>(static_cast<uintptr_t>(initCfgFn.liveAddr));
     gLate.taskInitFn           = reinterpret_cast<TaskInitFn>(static_cast<uintptr_t>(taskInitFn.liveAddr));
     gLate.fbHandleEventFn      = reinterpret_cast<FbHandleEventFn>(static_cast<uintptr_t>(fbHandleEvFn.liveAddr));
-    gLate.statsAddChannelFn    = reinterpret_cast<StatsAddChannelFn>(static_cast<uintptr_t>(statsAddFn.liveAddr));
-    gLate.statsSetChannelValFn = reinterpret_cast<StatsSetChannelValFn>(static_cast<uintptr_t>(statsSetFn.liveAddr));
+    gLate.ioreportAvailable    = ioreportPrologueOk && sc->resolvedSlots.ioreportAvailable;
+    gLate.statsAddChannelFn    = gLate.ioreportAvailable
+                                     ? reinterpret_cast<StatsAddChannelFn>(static_cast<uintptr_t>(statsAddFn.liveAddr))
+                                     : nullptr;
+    gLate.statsSetChannelValFn = gLate.ioreportAvailable
+                                     ? reinterpret_cast<StatsSetChannelValFn>(static_cast<uintptr_t>(statsSetFn.liveAddr))
+                                     : nullptr;
     gLate.slots           = sc->resolvedSlots;
     for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
         const uint32_t pSz = resolvedLayout.classes[c].parentSize;

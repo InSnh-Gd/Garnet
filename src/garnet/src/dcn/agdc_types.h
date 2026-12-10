@@ -368,8 +368,6 @@ static inline int rdna4_agdc_fill_link_config(uint8_t *out, size_t len, uint32_t
 #define RDNA4_AGDC_GAMMA_PLANE_MASK  0xffull
 #define RDNA4_AGDC_GAMMA_LUT_16BIT   0x2000u
 #define RDNA4_AGDC_GAMMA_ENTRY_COUNT 256ull
-#define RDNA4_AGDC_CURSOR_FLAGS      0xe5u
-#define RDNA4_AGDC_CURSOR_MAX_DIM    128u
 
 static inline int rdna4_agdc_fill_pipeline_caps(uint8_t *out, size_t len, uint32_t w, uint32_t h)
 {
@@ -418,15 +416,9 @@ static inline int rdna4_agdc_fill_pipeline_caps(uint8_t *out, size_t len, uint32
         rdna4_le32(out, 0x1ccu, 4u);
         return 0;
     }
-    if (type == RDNA4_AGDC_CURSOR_TYPE) {
-        /* Matches AMDRadeonX6000 getFbCapabilityForCursor & IOPresentment:
-         * flags=0xe5 (range-based size), maxHeight=maxWidth=128 (DCN 4.01 HW cursor).
-         */
-        rdna4_le32(out, 0x08u, 1u);
-        rdna4_le32(out, 0x0cu, RDNA4_AGDC_CURSOR_FLAGS);
-        rdna4_le32(out, 0x20u, RDNA4_AGDC_CURSOR_MAX_DIM);
-        rdna4_le32(out, 0x24u, RDNA4_AGDC_CURSOR_MAX_DIM);
-    }
+    /* CursorArray (0x8000), CSC (0x1), and Degamma (0x4) remain zeroed until their
+     * macOS 26 IOPresentment struct layouts and DisplayPipe handlers are verified.
+     */
     return 0;
 }
 

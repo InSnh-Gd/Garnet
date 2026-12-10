@@ -55,6 +55,7 @@
 // (zero hard-linked com.apple.kpi.unsupported imports from this translation unit).
 extern "C" {
 proc_t current_proc(void);
+uint64_t proc_uniqueid(proc_t p);
 int vn_getpath(vnode_t vp, char *pathbuf, int *len);
 }
 
@@ -90,7 +91,7 @@ constexpr char     kIOSurfaceBundleId[] = "com.apple.iokit.IOSurface";
 struct GarnetSharedVramBo {
     volatile uint32_t refcnt                 { 0u };
     VRAMAllocation    vram                   {};
-    task_t            owner_task             { nullptr };
+    uint64_t          owner_uid              { 0ull };
     int32_t           owner_pid              { 0 };
     uint64_t          gpu_mc                 { 0ull };
     uint64_t          size                   { 0ull };
@@ -98,8 +99,10 @@ struct GarnetSharedVramBo {
     uint32_t          width                  { 0u };
     uint32_t          height                 { 0u };
     uint32_t          surf_bpr               { 0u };
+    uint32_t          plane_count            { 1u };
     uint32_t          iosurface_id           { 0u };
     bool              vis                    { false };
+    bool              was_shared             { false };
     bool              vram_valid             { false };
     bool              gpu_dirty              { false };
     uint32_t          last_synced_seed       { 0u };
@@ -136,6 +139,8 @@ struct GarnetResEntry {
     uint32_t            height        { 0u };
     uint32_t            surf_bpr      { 0u };
     uint32_t            vram_pitch    { 0u };
+    uint32_t            plane_count   { 1u };
+    bool                is_multiplane { false };
     uint32_t            prepare_depth { 0u };
     GarnetSharedVramBo *bo            { nullptr };
 };
@@ -169,13 +174,16 @@ struct MetaCache {
     uint64_t           surfGetWFn        { 0ull };
     uint64_t           surfGetHFn        { 0ull };
     uint64_t           surfGetBprFn      { 0ull };
-    uint64_t           surfGetIdFn       { 0ull };
-    uint64_t           surfGetSeedFn     { 0ull };
-    uint32_t           surfOffW          { 0u };
-    uint32_t           surfOffH          { 0u };
-    uint32_t           surfOffBpr        { 0u };
-    uint32_t           surfOffId         { 0u };
-    bool               surfFnsReady      { false };
+    uint64_t           surfGetIdFn         { 0ull };
+    uint64_t           surfGetSeedFn       { 0ull };
+    uint64_t           surfGetPlaneCountFn { 0ull };
+    uint32_t           surfOffW            { 0u };
+    uint32_t           surfOffH            { 0u };
+    uint32_t           surfOffBpr          { 0u };
+    uint32_t           surfOffId           { 0u };
+    uint32_t           surfOffPlaneCount   { 0u };
+    uint32_t           surfPlaneCountWidth { 0u };
+    bool               surfFnsReady        { false };
     bool               surfOffsReady     { false };
     uint32_t           resSize           { 0u };
     uint32_t           vmSize            { 0u };
@@ -204,6 +212,12 @@ uint64_t           gIoAccelStageGartMc { 0ull };
 uint64_t          *gIoAccelStagePages { nullptr };
 SDMALinearCopyOp  *gIoAccelStageOps   { nullptr };
 PureVramRecyclePool gRecyclePool      {};
+PureVramQuarantine  gZeroQuarantine   {};
+
+inline uint64_t current_proc_uid() {
+    proc_t p = current_proc();
+    return p ? proc_uniqueid(p) : 0ull;
+}
 
 inline bool kptr_ok_u64(uint64_t p) {
     return p >= kKernelMinPtr && p < kKernelMaxPtr;
@@ -771,7 +785,8 @@ bool resolve_bootkc_iosurface_getters_locked() {
     }
 
     uint64_t diskGMeta = 0ull, diskMetaPtr = 0ull, diskGetMeta = 0ull;
-    uint64_t diskGetW = 0ull, diskGetH = 0ull, diskGetBpr = 0ull, diskGetId = 0ull, diskGetSeed = 0ull;
+    uint64_t diskGetW = 0ull, diskGetH = 0ull, diskGetBpr = 0ull, diskGetId = 0ull, diskGetSeed = 0ull,
+             diskGetPlaneCount = 0ull;
     bool ioOk = read_exact_vnode(vp, ctx, static_cast<off_t>(sub.stroff), strtab, sub.strsize);
     const size_t totalSymBytes = static_cast<size_t>(sub.nsyms) * 16u;
     size_t pos = 0u;
@@ -817,11 +832,14 @@ bool resolve_bootkc_iosurface_getters_locked() {
             } else if (!diskGetSeed && garnet_webkit::cstr_equals_bounded(
                     strtab, sub.strsize, strx, "__ZNK9IOSurface13getUnlockSeedEv")) {
                 diskGetSeed = val;
+            } else if (!diskGetPlaneCount && garnet_webkit::cstr_equals_bounded(
+                    strtab, sub.strsize, strx, "__ZNK9IOSurface13getPlaneCountEv")) {
+                diskGetPlaneCount = val;
             }
         }
         pos += chunk;
         if (diskGMeta && diskMetaPtr && diskGetMeta &&
-            diskGetW && diskGetH && diskGetBpr && diskGetId && diskGetSeed) break;
+            diskGetW && diskGetH && diskGetBpr && diskGetId && diskGetSeed && diskGetPlaneCount) break;
     }
 
     IOFree(symBuf, kSymScanChunkBytes);
@@ -886,6 +904,19 @@ bool resolve_bootkc_iosurface_getters_locked() {
     if (diskGetSeed != 0ull) {
         const uint64_t fnSeed = diskGetSeed + slide;
         if (fn_ok(fnSeed)) gMeta.surfGetSeedFn = fnSeed;
+    }
+    if (diskGetPlaneCount != 0ull) {
+        const uint64_t fnPlanes = diskGetPlaneCount + slide;
+        if (fn_ok(fnPlanes)) {
+            gMeta.surfGetPlaneCountFn = fnPlanes;
+            uint8_t cPlanes[16] {};
+            uint32_t oPlanes = 0u, bPlanes = 0u;
+            if (safe_kv_read(fnPlanes, cPlanes, sizeof(cPlanes)) &&
+                decode_x86_this_field_getter(cPlanes, sizeof(cPlanes), &oPlanes, &bPlanes)) {
+                gMeta.surfOffPlaneCount   = oPlanes;
+                gMeta.surfPlaneCountWidth = bPlanes;
+            }
+        }
     }
     gMeta.surfFnsReady = true;
 
@@ -1177,6 +1208,24 @@ void defer_pooled_list_unlocked(const PurePooledVram *list, uint32_t count) {
     }
 }
 
+void drain_zero_quarantine_locked() {
+    if (!gCtx || gZeroQuarantine.count == 0u) return;
+    if (n1c_hung()) {
+        gZeroQuarantine.discard_on_hang();
+        return;
+    }
+    const auto &sdma = gCtx->sdma.instance[0];
+    const bool sdmaClear = !sdma.unresolved_fence && !sdma.dma_unconfirmed;
+    if (!sdmaClear) return;
+    uint32_t n = 0u;
+    PurePooledVram item {};
+    while (gZeroQuarantine.pop_one_safe(true, &item)) {
+        free_retired_pooled_locked(item);
+        ++n;
+    }
+    if (n > 0u) telemetry_v2_sync_vram(gCtx);
+}
+
 void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
     if (!bo) return;
     if (__atomic_sub_fetch(&bo->refcnt, 1u, __ATOMIC_ACQ_REL) != 0u) return;
@@ -1184,16 +1233,17 @@ void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
     if (!leak && !n1c_hung() && gCtx && bo->vram.size != 0ull) {
         const uint64_t gfxE = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
         const uint64_t kcqE = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
-        const uint64_t ownerTaskU = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bo->owner_task));
-        if (PureVramRecyclePool::can_pool(ownerTaskU, bo->owner_pid, bo->vram.size) && gVramPoolLock) {
+        if (PureVramRecyclePool::can_pool(bo->owner_uid, bo->owner_pid, bo->vram.size, bo->was_shared) &&
+            gVramPoolLock) {
             PurePooledVram entry {};
             entry.gpuVa        = bo->vram.gpu_va;
             entry.cpuPtr       = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bo->vram.cpu_ptr));
             entry.size         = bo->vram.size;
             entry.alignment    = bo->vram.alignment;
-            entry.ownerTask    = ownerTaskU;
+            entry.ownerUid     = bo->owner_uid;
             entry.ownerPid     = bo->owner_pid;
             entry.vis          = bo->vis;
+            entry.wasShared    = bo->was_shared;
             entry.retireGfxSeq = gfxE;
             entry.retireKcqSeq = kcqE;
 
@@ -1206,8 +1256,10 @@ void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
             {
                 ScopedLock vp(gVramPoolLock);
                 deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
+                drain_zero_quarantine_locked();
                 if (n1c_hung()) {
                     gRecyclePool.discard_on_hang();
+                    gZeroQuarantine.discard_on_hang();
                     IOFree(bo, sizeof(GarnetSharedVramBo));
                     return;
                 }
@@ -1234,6 +1286,7 @@ void release_bo_internal(GarnetSharedVramBo *bo, bool leak) {
     } else if (n1c_hung() && gVramPoolLock) {
         ScopedLock vp(gVramPoolLock);
         gRecyclePool.discard_on_hang();
+        gZeroQuarantine.discard_on_hang();
     }
     IOFree(bo, sizeof(GarnetSharedVramBo));
 }
@@ -1551,6 +1604,7 @@ struct PagingSnap {
     uint32_t            vram_pitch  { 0u };
     uint32_t            surf_bpr    { 0u };
     uint32_t            height      { 0u };
+    uint32_t            plane_count { 1u };
     bool                vis         { false };
     bool                gpu_dirty   { false };
     bool                vram_valid  { false };
@@ -1588,28 +1642,36 @@ struct PagingSnap {
     }
 };
 
-void wait_producer_bounded(const PagingSnap &sn) {
-    if (n1c_hung()) return;
-    bool waitedTimeline = false;
-    if (sn.prod_sess != 0ull && sn.prod_synch != 0u && sn.prod_val != 0ull && gTimelineMgr.isReady()) {
+IOReturn wait_producer_bounded(const PagingSnap &sn) {
+    if (n1c_hung()) return kIOReturnSuccess;
+    const bool hasTimeline = (sn.prod_sess != 0ull && sn.prod_synch != 0u &&
+                              sn.prod_val != 0ull && gTimelineMgr.isReady());
+    int32_t tlRc = kIoSuccess;
+    if (hasTimeline) {
         rdna4n_timeline_wait_in win {};
         rdna4n_timeline_wait_out wout {};
         win.handle = sn.prod_synch;
         win.target_value = sn.prod_val;
         win.timeout_ns = kProducerWaitTimeoutNs;
         const kern_return_t wkr = gTimelineMgr.waitSync(sn.prod_sess, win, &wout);
-        if (wkr == kIOReturnSuccess) {
-            waitedTimeline = true;
+        tlRc = static_cast<int32_t>(wkr);
+        if (wkr == kIOReturnSuccess || wkr == kIOReturnTimeout) {
+            return wkr;
         }
     }
-    if (!waitedTimeline) {
-        if (sn.prod_gfx > gfx_seq_read()) {
-            (void)wait_gfx_seq(sn.prod_gfx, kProducerWaitTimeoutNs, nullptr);
-        }
-        if (sn.prod_kcq > kcq_seq_read()) {
-            (void)kcq_wait(sn.prod_kcq, kProducerWaitTimeoutNs, nullptr);
-        }
+    const bool needGfx = (sn.prod_gfx > gfx_seq_read());
+    const int32_t gfxRc = needGfx
+        ? static_cast<int32_t>(wait_gfx_seq(sn.prod_gfx, kProducerWaitTimeoutNs, nullptr))
+        : kIoSuccess;
+    if (needGfx && gfxRc != kIoSuccess) {
+        return static_cast<IOReturn>(producer_wait_result(false, hasTimeline, tlRc, true, gfxRc, false, kIoSuccess));
     }
+    const bool needKcq = (sn.prod_kcq > kcq_seq_read());
+    const int32_t kcqRc = needKcq
+        ? static_cast<int32_t>(kcq_wait(sn.prod_kcq, kProducerWaitTimeoutNs, nullptr))
+        : kIoSuccess;
+    return static_cast<IOReturn>(
+        producer_wait_result(false, hasTimeline, tlRc, needGfx, gfxRc, needKcq, kcqRc));
 }
 
 IOReturn execute_paging_unlocked(const PagingSnap &sn, bool vramToSys, bool *outDidTransfer) {
@@ -1629,7 +1691,8 @@ IOReturn execute_paging_unlocked(const PagingSnap &sn, bool vramToSys, bool *out
     if (act == PagingAction::kFailClosed) return kIOReturnAborted;
 
     const uint64_t mdLen = static_cast<uint64_t>(sn.md->getLength());
-    const TransferPlan plan = plan_paging_transfer(sn.vram_pitch, sn.surf_bpr, sn.height, sn.size, mdLen);
+    const TransferPlan plan = plan_paging_transfer(
+        sn.vram_pitch, sn.surf_bpr, sn.height, sn.size, mdLen, sn.plane_count);
     if (!plan.ok) return kIOReturnBadArgument;
 
     // Wire IOMemoryDescriptor strictly OUTSIDE gResRegLock and Ranks 0..4.
@@ -1739,12 +1802,18 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
         return kIOReturnBadArgument;
     }
 
+    const uint64_t callerUid = current_proc_uid();
+    const int32_t callerPid = proc_selfpid();
+
     // Fast path: check if another thread / earlier allocPhysical already created a BO for vmSelf.
     {
         ScopedLock lk(gResRegLock);
         if (GarnetVmEntry *ve = find_vm_locked(vmSelf)) {
             if (ve->bo != nullptr) {
                 GarnetSharedVramBo *existing = ve->bo;
+                if (callerUid == 0ull || existing->owner_uid != callerUid) {
+                    existing->was_shared = true;
+                }
                 if (storageRes) {
                     if (GarnetResEntry *se = alloc_or_find_res_locked(storageRes)) {
                         if (se->bo != existing) {
@@ -1777,9 +1846,6 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
     const bool fullBar = rdna4rebar::is_full_bar_aperture(
         gCtx->dev->bar0Size, gCtx->dev->vramLimit);
     const bool isScanout = false; // Non-scanout IOSurface BOs; WS _disp stays on rdna4scan.
-    const task_t callerTask = current_task();
-    const int32_t callerPid = proc_selfpid();
-    const uint64_t callerTaskU = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(callerTask));
     const uint64_t slabBytes = ioaccel_slab_alloc_bytes(allocBytes);
 
     VRAMAllocation vramAlloc {};
@@ -1792,8 +1858,10 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
             const uint64_t gfxR = gfx_seq_read();
             const uint64_t kcqR = kcq_seq_read();
             deferred_frees_drain_locked(gfxR, kcqR);
+            drain_zero_quarantine_locked();
             if (n1c_hung()) {
                 gRecyclePool.discard_on_hang();
+                gZeroQuarantine.discard_on_hang();
                 return kIOReturnAborted;
             }
 
@@ -1813,8 +1881,8 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                 if (pool == VramPoolChoice::kNone) return false;
                 const bool wantVis = (pool == VramPoolChoice::kVisible);
                 PurePooledVram hit {};
-                if (!gRecyclePool.acquire_same_task(callerTaskU, callerPid, wantVis,
-                                                    allocBytes, gfxR, kcqR, &hit)) {
+                if (!gRecyclePool.acquire_same_owner(callerUid, callerPid, wantVis,
+                                                     allocBytes, gfxR, kcqR, &hit)) {
                     return false;
                 }
                 if (wantVis && !visible_vram_range_ok(hit.gpuVa, hit.size,
@@ -1906,10 +1974,23 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
     if (!reusedFromPool) {
         const IOReturn zrc = bo_zero_sdma_unlocked(vramAlloc.gpu_va, vramAlloc.size);
         if (zrc != kIOReturnSuccess) {
-            ScopedLock vp(gVramPoolLock);
-            if (allocatedVis) gCtx->gmc.vram_alloc.free(vramAlloc);
-            else              gCtx->gmc.vram_alloc_hi.free(vramAlloc);
-            telemetry_v2_sync_vram(gCtx);
+            const bool sdmaUnconf = gCtx->sdma.instance[0].unresolved_fence ||
+                                    gCtx->sdma.instance[0].dma_unconfirmed;
+            if (should_quarantine_zero_failure(static_cast<int32_t>(zrc), sdmaUnconf)) {
+                ScopedLock vp(gVramPoolLock);
+                (void)gZeroQuarantine.push(
+                    vramAlloc.gpu_va,
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vramAlloc.cpu_ptr)),
+                    vramAlloc.size, vramAlloc.alignment, allocatedVis);
+                IORES_LOG("quarantined VRAM [%#llx..%#llx) after SDMA zero failure (%#x)",
+                          vramAlloc.gpu_va, vramAlloc.gpu_va + vramAlloc.size,
+                          static_cast<unsigned>(zrc));
+            } else {
+                ScopedLock vp(gVramPoolLock);
+                if (allocatedVis) gCtx->gmc.vram_alloc.free(vramAlloc);
+                else              gCtx->gmc.vram_alloc_hi.free(vramAlloc);
+                telemetry_v2_sync_vram(gCtx);
+            }
             return zrc;
         }
     }
@@ -1925,8 +2006,9 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
     bzero(bo, sizeof(*bo));
     bo->refcnt     = 1u; // Owned by gVmTable[vmSelf] (or released immediately if raced/full).
     bo->vram       = vramAlloc;
-    bo->owner_task = callerTask;
+    bo->owner_uid  = callerUid;
     bo->owner_pid  = callerPid;
+    bo->was_shared = false;
     bo->gpu_mc     = vramAlloc.gpu_va;
     bo->size       = vramAlloc.size;
     bo->vis        = allocatedVis;
@@ -1955,6 +2037,9 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                 if (!winner) dropDup = bo;
             }
             if (winner) {
+                if (winner != bo && (callerUid == 0ull || winner->owner_uid != callerUid)) {
+                    winner->was_shared = true;
+                }
                 if (storageRes) {
                     if (GarnetResEntry *se = alloc_or_find_res_locked(storageRes)) {
                         if (winner->width == 0u && se->width != 0u) {
@@ -2050,6 +2135,38 @@ bool read_surf_id_locked(void *surfPtr, uint32_t *outId) {
     return false;
 }
 
+bool read_surf_plane_count_locked(void *surfPtr, uint32_t *outPlanes) {
+    if (!surfPtr || !outPlanes) return false;
+    *outPlanes = 0u;
+    const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surfPtr));
+    if (!kptr_aligned(sa)) return false;
+    if (gMeta.surfOffPlaneCount != 0u &&
+        (gMeta.surfPlaneCountWidth == 4u || gMeta.surfPlaneCountWidth == 8u)) {
+        KernelMetaReader rd {};
+        uint64_t raw = 0ull;
+        if (gMeta.surfPlaneCountWidth == 4u) {
+            uint32_t v32 = 0u;
+            if (!rd.rd32(sa + gMeta.surfOffPlaneCount, &v32)) return false;
+            raw = v32;
+        } else {
+            if (!rd.rd64(sa + gMeta.surfOffPlaneCount, &raw)) return false;
+        }
+        if (raw == 0ull || raw > 64ull) return false;
+        *outPlanes = static_cast<uint32_t>(raw);
+        return true;
+    }
+    if (gMeta.surfGetPlaneCountFn != 0ull && class_size_sane(gMeta.surfSize) &&
+        safe_kv_mapped(sa, gMeta.surfSize)) {
+        const auto getPlanes = reinterpret_cast<SurfU64GetterFn>(
+            static_cast<uintptr_t>(gMeta.surfGetPlaneCountFn));
+        const uint64_t raw = getPlanes(surfPtr);
+        if (raw == 0ull || raw > 64ull) return false;
+        *outPlanes = static_cast<uint32_t>(raw);
+        return true;
+    }
+    return false;
+}
+
 // ---- Individual vhook handlers ---------------------------------------------
 
 int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, uint64_t *ret) {
@@ -2068,6 +2185,8 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
     void *smPtr = nullptr, *mdPtr = nullptr, *vmPtr = nullptr, *surfPtr = nullptr;
     bool hasVerifiedGeom = false;
     uint32_t w = 0u, h = 0u, surfBpr = 0u;
+    uint32_t planeCount = 0u;
+    bool havePlanes = false;
 
     {
         ScopedLock lk(gResRegLock);
@@ -2083,11 +2202,20 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
             return 0;
         }
         hasVerifiedGeom = read_surf_geom_locked(surfPtr, &w, &h, &surfBpr);
+        havePlanes = read_surf_plane_count_locked(surfPtr, &planeCount);
         if (GarnetResEntry *e = alloc_or_find_res_locked(resSelf)) {
             e->sysmem_ptr = smPtr;
             e->md_ptr     = mdPtr;
             e->surf_ptr   = surfPtr;
+            if (havePlanes) {
+                e->plane_count = planeCount;
+                if (planeCount > 1u) e->is_multiplane = true;
+            }
         }
+    }
+
+    if (havePlanes && planeCount > 1u) {
+        return 0; // Multi-plane IOSurface: fail closed to legacy SysMem.
     }
 
     // Tier 1 virtual getter: dynamically verified IOAccelMemory::getLength() outside gResRegLock.
@@ -2097,7 +2225,13 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
     uint64_t allocSize = 0ull;
     uint32_t vramPitch = 0u;
     if (hasVerifiedGeom) {
-        const LinearLayout lay = compute_linear_layout(w, h, surfBpr, 0u, smLen);
+        if (is_multiplane_iosurface(havePlanes ? planeCount : 1u, surfBpr, h, smLen)) {
+            ScopedLock lk(gResRegLock);
+            if (GarnetResEntry *e = find_res_locked(resSelf)) e->is_multiplane = true;
+            return 0;
+        }
+        const LinearLayout lay = compute_linear_layout(
+            w, h, surfBpr, 0u, smLen, havePlanes ? planeCount : 1u);
         if (!lay.ok) return 0;
         allocSize = lay.allocSize;
         vramPitch = lay.vramPitch;
@@ -2172,6 +2306,8 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
     // through cleanly (return 0) to garnetmetal::vhook_handle -> *ret = 1ull.
     void *resSelf = nullptr;
     bool isIosurfaceRes = false;
+    bool isMultiplane = false;
+    uint32_t recH = 0u, recBpr = 0u, recPlanes = 1u;
     if (ensure_meta_cache()) {
         KernelMetaReader rd {};
         const uint64_t vmAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vmSelf));
@@ -2195,22 +2331,46 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
                 if (gProber.is_failed()) return 0;
             }
             if (!is_enabled()) return 0; // Passive probe only until kValid.
+            void *surfPtr = nullptr;
             if (GarnetResEntry *re = find_res_locked(resSelf)) {
-                if (re->surf_ptr != nullptr) isIosurfaceRes = true;
+                if (re->surf_ptr != nullptr) {
+                    isIosurfaceRes = true;
+                    surfPtr = re->surf_ptr;
+                }
+                isMultiplane = re->is_multiplane;
+                recH = re->height;
+                recBpr = re->surf_bpr;
+                recPlanes = re->plane_count ? re->plane_count : 1u;
             }
             if (!isIosurfaceRes) {
-                void *surfPtr = nullptr;
                 extract_res_ptrs_locked(resSelf, nullptr, nullptr, nullptr, &surfPtr);
                 isIosurfaceRes = (surfPtr != nullptr);
             }
+            if (surfPtr) {
+                uint32_t pc = 0u;
+                if (read_surf_plane_count_locked(surfPtr, &pc) && pc > 1u) {
+                    isMultiplane = true;
+                    recPlanes = pc;
+                }
+                if (recH == 0u || recBpr == 0u) {
+                    uint32_t lw = 0u, lh = 0u, lb = 0u;
+                    if (read_surf_geom_locked(surfPtr, &lw, &lh, &lb)) {
+                        recH = lh;
+                        recBpr = lb;
+                    }
+                }
+            }
         }
     }
-    if (!is_enabled() || !isIosurfaceRes) {
+    if (!is_enabled() || !isIosurfaceRes || isMultiplane) {
         return 0;
     }
 
     // Tier 1 virtual getter: dynamically verified IOAccelMemory::getLength().
     const uint64_t reqLen = ioaccel_mem_get_length(vmSelf);
+    if (is_multiplane_iosurface(recPlanes, recBpr, recH, reqLen)) {
+        return 0; // Multi-plane IOSurface: clean fallthrough to legacy SysMem.
+    }
     const uint64_t allocBytes = align_up_page(reqLen);
     if (allocBytes == 0ull) {
         *ret = 0ull;
@@ -2294,6 +2454,7 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
     KernelMetaReader rd {};
     const uint64_t resAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(resSelf));
     const task_t ownerTask = current_task();
+    const uint64_t callerUid = current_proc_uid();
 
     void *storageRes = resSelf;
     void *vmPtr = nullptr;
@@ -2347,10 +2508,20 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
             }
         }
 
-        uint32_t w = 0u, h = 0u, bpr = 0u, sid = 0u;
+        uint32_t w = 0u, h = 0u, bpr = 0u, sid = 0u, planeCount = 0u;
         const bool haveGeom = read_surf_geom_locked(surfPtr, &w, &h, &bpr);
         const bool haveId   = read_surf_id_locked(surfPtr, &sid);
-        const uint32_t alignedPitch = haveGeom ? align_up_256(bpr) : 0u;
+        const bool havePlanes = read_surf_plane_count_locked(surfPtr, &planeCount);
+        if (havePlanes && planeCount > 1u && !bo) {
+            return 0; // Multi-plane IOSurface: do not take over via single-plane VRAM path.
+        }
+        if (bo && (callerUid == 0ull || bo->owner_uid != callerUid)) {
+            bo->was_shared = true;
+        }
+        const uint32_t effPlanes = havePlanes ? planeCount : 1u;
+        const uint32_t alignedPitch = haveGeom
+            ? ((effPlanes > 1u) ? bpr : align_up_256(bpr))
+            : 0u;
 
         void *accelPtr = nullptr;
         if (gProber.off.has_res_accel) {
@@ -2377,6 +2548,10 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
                     se->width = w; se->height = h; se->surf_bpr = bpr;
                     se->vram_pitch = alignedPitch;
                 }
+                if (havePlanes) {
+                    se->plane_count = planeCount;
+                    if (planeCount > 1u) se->is_multiplane = true;
+                }
                 if (haveId)   { se->iosurface_id = sid; }
             }
         }
@@ -2395,6 +2570,11 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
         e->md_ptr      = mdPtr;
         e->surf_ptr    = surfPtr;
         e->owner_task  = ownerTask;
+        if (havePlanes) {
+            e->plane_count = planeCount;
+            if (planeCount > 1u) e->is_multiplane = true;
+            if (bo) bo->plane_count = planeCount;
+        }
         if (haveGeom) {
             e->width = w;
             e->height = h;
@@ -2423,9 +2603,19 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
         const uint64_t vmLen = align_up_page(ioaccel_mem_get_length(vmPtr));
         if (vmLen != 0ull && vmLen <= kMaxIoAccelBoBytes) {
             ScopedLock lk(gResRegLock);
-            if (GarnetResEntry *e = find_res_locked(resSelf)) e->vm_len = vmLen;
+            if (GarnetResEntry *e = find_res_locked(resSelf)) {
+                e->vm_len = vmLen;
+                if (is_multiplane_iosurface(e->plane_count, e->surf_bpr, e->height, vmLen)) {
+                    e->is_multiplane = true;
+                }
+            }
             if (storageRes != resSelf) {
-                if (GarnetResEntry *se = find_res_locked(storageRes)) se->vm_len = vmLen;
+                if (GarnetResEntry *se = find_res_locked(storageRes)) {
+                    se->vm_len = vmLen;
+                    if (is_multiplane_iosurface(se->plane_count, se->surf_bpr, se->height, vmLen)) {
+                        se->is_multiplane = true;
+                    }
+                }
             }
         }
     }
@@ -2485,6 +2675,7 @@ int handle_res_pageon(void *resSelf, const uint64_t *args, uint32_t nargs, uint6
         sn.vram_pitch = e->bo->vram_pitch ? e->bo->vram_pitch : e->vram_pitch;
         sn.surf_bpr   = e->bo->surf_bpr ? e->bo->surf_bpr : e->surf_bpr;
         sn.height     = e->bo->height ? e->bo->height : e->height;
+        sn.plane_count = e->bo->plane_count ? e->bo->plane_count : (e->plane_count ? e->plane_count : 1u);
         sn.vis        = e->bo->vis;
         sn.vram_valid = e->bo->vram_valid;
         sn.last_seed  = e->bo->last_synced_seed;
@@ -2527,6 +2718,7 @@ int handle_res_pageoff(void *resSelf, const uint64_t *args, uint32_t nargs, uint
         sn.vram_pitch = e->bo->vram_pitch ? e->bo->vram_pitch : e->vram_pitch;
         sn.surf_bpr   = e->bo->surf_bpr ? e->bo->surf_bpr : e->surf_bpr;
         sn.height     = e->bo->height ? e->bo->height : e->height;
+        sn.plane_count = e->bo->plane_count ? e->bo->plane_count : (e->plane_count ? e->plane_count : 1u);
         sn.vis        = e->bo->vis;
         sn.gpu_dirty  = e->bo->gpu_dirty;
         sn.write_gen  = e->bo->write_gen;
@@ -2540,13 +2732,16 @@ int handle_res_pageoff(void *resSelf, const uint64_t *args, uint32_t nargs, uint
     IOReturn kr = kIOReturnSuccess;
     if (sn.gpu_dirty) {
         // Bounded 2000 ms producer wait strictly OUTSIDE gResRegLock and Ranks 0..4.
-        wait_producer_bounded(sn);
-        bool didTransfer = false;
-        kr = execute_paging_unlocked(sn, /*vramToSys=*/true, &didTransfer);
+        // Fail closed on timeout instead of copying stale or in-flight VRAM.
+        kr = wait_producer_bounded(sn);
         if (kr == kIOReturnSuccess) {
-            ScopedLock lk(gResRegLock);
-            if (sn.bo->write_gen == sn.write_gen) {
-                sn.bo->gpu_dirty = false;
+            bool didTransfer = false;
+            kr = execute_paging_unlocked(sn, /*vramToSys=*/true, &didTransfer);
+            if (kr == kIOReturnSuccess) {
+                ScopedLock lk(gResRegLock);
+                if (sn.bo->write_gen == sn.write_gen) {
+                    sn.bo->gpu_dirty = false;
+                }
             }
         }
     }
@@ -2678,6 +2873,11 @@ void shutdown() {
         flushDrops();
     }
     flush_recycle_pool_all();
+    if (gVramPoolLock) {
+        ScopedLock vp(gVramPoolLock);
+        drain_zero_quarantine_locked();
+        gZeroQuarantine.discard_on_hang();
+    }
 }
 
 int handle_mm_hook(uint32_t op, void *obj) {
@@ -2750,6 +2950,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
 
     // Initialize meta cache strictly OUTSIDE gResRegLock (never nest gMetaInitLock under gResRegLock).
     const bool metaReady = ensure_meta_cache();
+    const uint64_t callerUid = current_proc_uid();
 
     void *lazyVmSelf = nullptr;
     void *lazyStorageRes = nullptr;
@@ -2773,12 +2974,25 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
                                      : RDNA4N_IOACCEL_RES_ERR_NOT_FOUND;
             return permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
         }
+        if (e->is_multiplane) {
+            out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
+            return kIOReturnBadArgument;
+        }
 
         // Validate (width, height, bpr, iosurface_id) against live IOSurface.
         // If Tier 1 BootKC getters are unavailable and fallback Tier 2 probing runs,
         // pass failOnZero=false so untrusted/cropped userspace dimensions reject ONLY
         // this request (kIOReturnBadArgument) and NEVER poison global gProber!
         if (e->surf_ptr && metaReady) {
+            uint32_t planeCount = 0u;
+            if (read_surf_plane_count_locked(e->surf_ptr, &planeCount)) {
+                e->plane_count = planeCount;
+                if (planeCount > 1u) {
+                    e->is_multiplane = true;
+                    out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
+                    return kIOReturnBadArgument;
+                }
+            }
             if (!gProber.off.has_surf_geom || !gProber.off.has_surf_id) {
                 KernelMetaReader rd {};
                 const uint64_t sa = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e->surf_ptr));
@@ -2869,16 +3083,23 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             errStatus = permDenied ? RDNA4N_IOACCEL_RES_ERR_NOT_PERM
                                    : RDNA4N_IOACCEL_RES_ERR_NOT_FOUND;
             errKr = permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
+        } else if (e->is_multiplane ||
+                   is_multiplane_iosurface(e->plane_count, in->bpr, in->height, e->vm_len)) {
+            e->is_multiplane = true;
+            errStatus = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
+            errKr = kIOReturnBadArgument;
         } else if (wantLay.allocSize > e->bo->size) {
             errStatus = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
             errKr = kIOReturnBadArgument;
         } else {
             GarnetSharedVramBo *bo = e->bo;
             const bool writableImport = (in->flags & RDNA4N_IOACCEL_IMPORT_F_WRITABLE) != 0u;
-            if (writableImport &&
-                (bo->owner_task != callerTask || bo->owner_pid != proc_selfpid())) {
-                bo->owner_task = nullptr;
-                bo->owner_pid  = 0;
+            if (callerUid == 0ull || bo->owner_uid != callerUid) {
+                bo->was_shared = true;
+                if (writableImport) {
+                    bo->owner_uid = 0ull;
+                    bo->owner_pid = 0;
+                }
             }
             e->resource_id  = in->ioaccel_resource_id;
             e->iosurface_id = in->iosurface_id;
@@ -2907,6 +3128,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             sn.vram_pitch = bo->vram_pitch;
             sn.surf_bpr   = bo->surf_bpr;
             sn.height     = bo->height;
+            sn.plane_count = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
             sn.vis        = bo->vis;
             sn.vram_valid = bo->vram_valid;
             sn.last_seed  = bo->last_synced_seed;
@@ -3041,6 +3263,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
             resolvedToken = in->fence_export_token;
         }
 
+        const uint64_t callerUid = current_proc_uid();
         const uint64_t curGfx = __atomic_load_n(&gGfxEmitted, __ATOMIC_ACQUIRE);
         const uint64_t curKcq = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
 
@@ -3059,8 +3282,9 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
                 return permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
             }
             GarnetSharedVramBo *bo = e->bo;
-            if (bo->owner_task != callerTask || bo->owner_pid != proc_selfpid()) {
-                bo->owner_task = nullptr;
+            if (callerUid == 0ull || bo->owner_uid != callerUid) {
+                bo->was_shared = true;
+                bo->owner_uid  = 0ull;
                 bo->owner_pid  = 0;
             }
             bo->gpu_dirty              = true;
@@ -3120,6 +3344,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
     }
 
     // RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED
+    const uint64_t callerUid = current_proc_uid();
     PagingSnap sn {};
     bool needPageon = false;
     bool permDenied = false;
@@ -3133,6 +3358,9 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
             return permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
         }
         GarnetSharedVramBo *bo = e->bo;
+        if (callerUid == 0ull || bo->owner_uid != callerUid) {
+            bo->was_shared = true;
+        }
         retain_bo(bo);
         sn.bo         = bo;
         sn.retain_md_locked(e->md_ptr);
@@ -3141,6 +3369,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         sn.vram_pitch = bo->vram_pitch ? bo->vram_pitch : e->vram_pitch;
         sn.surf_bpr   = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
         sn.height     = bo->height ? bo->height : e->height;
+        sn.plane_count = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
         sn.vis        = bo->vis;
         sn.vram_valid = bo->vram_valid;
         sn.last_seed  = bo->last_synced_seed;

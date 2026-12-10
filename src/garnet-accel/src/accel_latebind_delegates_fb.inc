@@ -294,7 +294,8 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
                                  const AccelResolvedLayout &resolvedLayout,
                                  ObservedClassBinding bindings[kAccelClassCount],
                                  OverrideScratch *ov,
-                                 AccelResolvedSlots &outSlots) {
+                                 AccelResolvedSlots &outSlots,
+                                 bool allowIoreport = true) {
     bzero(ov, sizeof(*ov));
     outSlots = AccelResolvedSlots {};
 
@@ -424,11 +425,19 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         return false;
     }
 
-    if (!resolveSym(kClsStatistics, "__ZN18IOAccelStatistics221writePerformanceStatsEP12OSDictionaryb", 36, outSlots.statsWritePerf) ||
-        !resolveSym(kClsStatistics, "__ZN18IOAccelStatistics213setupChannelsEv", 39, outSlots.statsSetupChannels) ||
-        !resolveSym(kClsStatistics, "__ZN18IOAccelStatistics215configureReportEP19IOReportChannelListjPvS2_", 40, outSlots.statsConfigureReport) ||
-        !resolveSym(kClsStatistics, "__ZN18IOAccelStatistics212updateReportEP19IOReportChannelListjPvS2_", 41, outSlots.statsUpdateReport)) {
+    if (!resolveSym(kClsStatistics, "__ZN18IOAccelStatistics221writePerformanceStatsEP12OSDictionaryb", 36, outSlots.statsWritePerf)) {
         return false;
+    }
+    // Optional IOReport overrides (slots 39/40/41): skip cleanly if disabled or absent.
+    const bool iorepSlotsOk = allowIoreport &&
+        resolveSym(kClsStatistics, "__ZN18IOAccelStatistics213setupChannelsEv", 39, outSlots.statsSetupChannels) &&
+        resolveSym(kClsStatistics, "__ZN18IOAccelStatistics215configureReportEP19IOReportChannelListjPvS2_", 40, outSlots.statsConfigureReport) &&
+        resolveSym(kClsStatistics, "__ZN18IOAccelStatistics212updateReportEP19IOReportChannelListjPvS2_", 41, outSlots.statsUpdateReport);
+    outSlots.ioreportAvailable = iorepSlotsOk;
+    if (!iorepSlotsOk) {
+        outSlots.statsSetupChannels   = 0u;
+        outSlots.statsConfigureReport = 0u;
+        outSlots.statsUpdateReport    = 0u;
     }
 
     outSlots.subFree = outSlots.accelFree;
@@ -616,12 +625,16 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         return false;
     }
 
-    // [12] GarnetStatistics
-    if (!add(kClsStatistics, outSlots.statsWritePerf,       &late_stats_write_perf) ||
-        !add(kClsStatistics, outSlots.statsSetupChannels,   &late_stats_setup_channels) ||
-        !add(kClsStatistics, outSlots.statsConfigureReport, &late_stats_configure_report) ||
-        !add(kClsStatistics, outSlots.statsUpdateReport,    &late_stats_update_report)) {
+    // [12] GarnetStatistics (PerformanceStatistics required; IOReport channels optional)
+    if (!add(kClsStatistics, outSlots.statsWritePerf, &late_stats_write_perf)) {
         return false;
+    }
+    if (outSlots.ioreportAvailable) {
+        if (!add(kClsStatistics, outSlots.statsSetupChannels,   &late_stats_setup_channels) ||
+            !add(kClsStatistics, outSlots.statsConfigureReport, &late_stats_configure_report) ||
+            !add(kClsStatistics, outSlots.statsUpdateReport,    &late_stats_update_report)) {
+            return false;
+        }
     }
 
     // [13] IOAccelGarnetSubmitter

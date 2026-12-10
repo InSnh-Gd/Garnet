@@ -110,6 +110,13 @@ static inline bool garnet_aux_killed() {
     return !garnetaccel::aux_enabled(present, v);
 }
 
+static inline bool garnet_ioreport_killed() {
+    if (garnet_aux_killed()) return true;
+    uint32_t v = 1u;
+    const bool present = PE_parse_boot_argn("garnet-ioreport", &v, sizeof(v));
+    return !garnetaccel::ioreport_enabled(present, v);
+}
+
 static inline void garnet_trace(uint32_t ev, uint64_t a, uint64_t b) {
     const GarnetMetalOps *ops = gOps;
     if (ops && ops->trace) {
@@ -665,7 +672,7 @@ extern "C" void garnet_stats_setup_channels(GarnetStatistics *self) {
 
     if (!self) return;
     garnetaccel::stats_report_state_init(&self->fReportState);
-    if (garnet_aux_killed()) return;
+    if (garnet_ioreport_killed()) return;
 
     garnetaccel::stats_register_all_channels(
         &self->fReportState, self,
@@ -678,7 +685,7 @@ extern "C" IOReturn garnet_stats_configure_report(GarnetStatistics *self,
                                                   IOReportChannelList *channels,
                                                   IOReportConfigureAction action,
                                                   void *result, void *destination) {
-    if (!garnet_aux_killed() && self && channels &&
+    if (!garnet_ioreport_killed() && self && channels &&
         __atomic_load_n(&self->fReportState.channelsReady, __ATOMIC_ACQUIRE) != 0u) {
         const uint32_t n = (channels->nchannels > garnetaccel::kMaxConfigureChannels)
             ? garnetaccel::kMaxConfigureChannels
@@ -698,7 +705,7 @@ extern "C" IOReturn garnet_stats_update_report(GarnetStatistics *self,
                                                IOReportChannelList *channels,
                                                IOReportUpdateAction action,
                                                void *result, void *destination) {
-    if (!garnet_aux_killed() && self && action == kIOReportCopyChannelData &&
+    if (!garnet_ioreport_killed() && self && action == kIOReportCopyChannelData &&
         __atomic_load_n(&self->fReportState.channelsReady, __ATOMIC_ACQUIRE) != 0u &&
         gOps && gCtx && garnetaccel::telemetry_v2_enabled(gOps)) {
         GarnetTelemetryV2 t2 {};
@@ -812,6 +819,7 @@ bool GarnetAccelerator::start(IOService *provider) {
     } else {
         removeProperty("IOGLBundleName");
     }
+    setProperty("Garnet,IOReport", garnet_ioreport_killed() ? "disabled" : "active");
 
     registerService();
     garnet_trace(GARNET_TR_STARTED, 1u, reinterpret_cast<uintptr_t>(this));

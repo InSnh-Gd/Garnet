@@ -157,6 +157,11 @@ void test_boot_arg_gates() {
     check("gl_enabled =1", gl_enabled(true, 1u));
     check("gl_enabled =0 disables", !gl_enabled(true, 0u));
 
+    check("ioreport_enabled absent defaults ON", ioreport_enabled(false, 0u));
+    check("ioreport_enabled =1 stays ON", ioreport_enabled(true, 1u));
+    check("ioreport_enabled =2 stays ON", ioreport_enabled(true, 2u));
+    check("ioreport_enabled =0 kills", !ioreport_enabled(true, 0u));
+
     check("metal_ws_on absent", metal_ws_on(false, 0u));
     check("metal_ws_on =1", metal_ws_on(true, 1u));
     check("metal_ws_on =0", !metal_ws_on(true, 0u));

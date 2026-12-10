@@ -26,6 +26,10 @@ inline bool gl_enabled(bool present, uint32_t value) {
     return !(present && value == 0u);
 }
 
+inline bool ioreport_enabled(bool present, uint32_t value) {
+    return !present || value != 0u;
+}
+
 inline bool metal_ws_on(bool present, uint32_t value) {
     return !present || value != 0u;
 }

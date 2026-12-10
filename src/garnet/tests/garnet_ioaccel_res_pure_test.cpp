@@ -1006,37 +1006,42 @@ void test_vram_recycle_pool_security_and_bounds() {
     assert(ioaccel_slab_alloc_bytes(kMaxIoAccelBoBytes + 4096ull) == 0ull);
 
     auto pool = std::make_unique<PureVramRecyclePool>();
-    const uint64_t taskA = 0xAAAA0001ull;
-    const uint64_t taskB = 0xBBBB0002ull;
+    const uint64_t uidA  = 100001ull;
+    const uint64_t uidB  = 200002ull;
+    const uint64_t uidAWrap = 300003ull; // Same recycled PID after process exit!
     const int32_t  pidA  = 101;
     const int32_t  pidB  = 202;
 
     PurePooledVram ev[kVramRecyclePoolCap] {};
     uint32_t nEv = 0u;
 
-    // 1. Security invariant: null task / non-positive pid / oversized (>64 MiB) NEVER pool.
+    // 1. Security invariant: zero ownerUid / non-positive pid / wasShared / oversized (>64 MiB) NEVER pool.
     PurePooledVram badEntry {};
     badEntry.gpuVa = 0x8000000000ull;
     badEntry.size = 16ull << 20;
-    badEntry.ownerTask = 0ull;
+    badEntry.ownerUid = 0ull;
     badEntry.ownerPid = pidA;
     assert(!pool->retire_push(badEntry, ev, &nEv, kVramRecyclePoolCap));
-    badEntry.ownerTask = taskA;
+    badEntry.ownerUid = uidA;
     badEntry.ownerPid = 0;
     assert(!pool->retire_push(badEntry, ev, &nEv, kVramRecyclePoolCap));
     badEntry.ownerPid = pidA;
+    badEntry.wasShared = true;
+    assert(!pool->retire_push(badEntry, ev, &nEv, kVramRecyclePoolCap));
+    badEntry.wasShared = false;
     badEntry.size = kVramRecycleMaxEntryBytes + 4096ull;
     assert(!pool->retire_push(badEntry, ev, &nEv, kVramRecyclePoolCap));
     assert(pool->count == 0u && pool->totalBytes == 0ull);
 
-    // 2. Retire 15 MiB visible BO owned by (taskA, pidA), retiring at gfx=10, kcq=5.
+    // 2. Retire 15 MiB visible BO owned by (uidA, pidA), retiring at gfx=10, kcq=5.
     PurePooledVram e1 {};
     e1.gpuVa = 0x8010000000ull;
     e1.size = 15ull << 20;
     e1.alignment = 4096ull;
-    e1.ownerTask = taskA;
+    e1.ownerUid = uidA;
     e1.ownerPid = pidA;
     e1.vis = true;
+    e1.wasShared = false;
     e1.retireGfxSeq = 10ull;
     e1.retireKcqSeq = 5ull;
     assert(pool->retire_push(e1, ev, &nEv, kVramRecyclePoolCap) && nEv == 0u);
@@ -1044,23 +1049,60 @@ void test_vram_recycle_pool_security_and_bounds() {
 
     PurePooledVram got {};
     // 2a. GPU not yet idle -> MUST NOT reuse!
-    assert(!pool->acquire_same_task(taskA, pidA, true, 14ull << 20, 9ull, 5ull, &got));
-    assert(!pool->acquire_same_task(taskA, pidA, true, 14ull << 20, 10ull, 4ull, &got));
+    assert(!pool->acquire_same_owner(uidA, pidA, true, 14ull << 20, 9ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(uidA, pidA, true, 14ull << 20, 10ull, 4ull, &got));
 
-    // 2b. Cross-task or cross-pid (including reused task_t pointer with different pid) MUST NOT reuse!
-    assert(!pool->acquire_same_task(taskB, pidB, true, 14ull << 20, 10ull, 5ull, &got));
-    assert(!pool->acquire_same_task(taskB, pidA, true, 14ull << 20, 10ull, 5ull, &got));
-    assert(!pool->acquire_same_task(taskA, pidB, true, 14ull << 20, 10ull, 5ull, &got));
-    assert(!pool->acquire_same_task(0ull, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+    // 2b. Cross-uid or PID-wrap reuse (same pidA, new monotonic uidAWrap) MUST NOT reuse!
+    assert(!pool->acquire_same_owner(uidB, pidB, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(uidB, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(uidAWrap, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(uidA, pidB, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(0ull, pidA, true, 14ull << 20, 10ull, 5ull, &got));
 
     // 2c. Visibility mismatch or slack out-of-range (> +2 MiB / < allocBytes) MUST NOT reuse!
-    assert(!pool->acquire_same_task(taskA, pidA, false, 14ull << 20, 10ull, 5ull, &got));
-    assert(!pool->acquire_same_task(taskA, pidA, true, (15ull << 20) + 4096ull, 10ull, 5ull, &got));
-    assert(!pool->acquire_same_task(taskA, pidA, true, 8ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(uidA, pidA, false, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(uidA, pidA, true, (15ull << 20) + 4096ull, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_owner(uidA, pidA, true, 8ull << 20, 10ull, 5ull, &got));
 
-    // 2d. Same (taskA, pidA), vis=true, GPU-idle, within slack -> HIT without re-zeroing!
-    assert(pool->acquire_same_task(taskA, pidA, true, (14ull << 20) + 4096ull, 10ull, 5ull, &got));
+    // 2d. Same (uidA, pidA), !wasShared, vis=true, GPU-idle, within slack -> HIT without re-zeroing!
+    assert(pool->acquire_same_owner(uidA, pidA, true, (14ull << 20) + 4096ull, 10ull, 5ull, &got));
     assert(got.gpuVa == e1.gpuVa && got.size == e1.size && pool->count == 0u && pool->totalBytes == 0ull);
+
+    // 2e. Registry-level cross-process sharing marks was_shared=true so BO NEVER enters unzeroed pool!
+    {
+        auto reg = std::make_unique<PureResRegistry>();
+        // Single-process unshared BO pools cleanly on release.
+        const uint32_t bSolo = reg->alloc_vidmem(0x1000ull, 0x8050000000ull, 16ull << 20, 7680u, true, uidA, pidA);
+        assert(bSolo != 0xFFFFFFFFu);
+        assert(reg->res_initialize(0x2000ull, 0x1000ull, 0x3000ull, 0xAAAAull, 1u, 11u, uidA));
+        reg->vidmem_dealloc_or_free(0x1000ull);
+        reg->res_free(0x2000ull);
+        assert(reg->recyclePool.count == 1u && reg->deferredFrees == 0u);
+
+        // Cross-process consumer (e.g. WindowServer uidB) imports or initializes -> was_shared=true -> NEVER pools!
+        const uint32_t bShared = reg->alloc_vidmem(0x1100ull, 0x8060000000ull, 16ull << 20, 7680u, true, uidA, pidA);
+        assert(bShared != 0xFFFFFFFFu);
+        assert(reg->res_initialize(0x2100ull, 0x1100ull, 0x3100ull, 0xAAAAull, 2u, 22u, uidA));
+        // Even a read-only cross-process res_initialize (WindowServer) sets was_shared=true!
+        assert(reg->res_initialize(0x2200ull, 0x1100ull, 0x3100ull, 0xBBBBull, 0u, 22u, uidB));
+        assert(reg->bos[bShared].was_shared);
+        reg->vidmem_dealloc_or_free(0x1100ull);
+        reg->res_free(0x2100ull);
+        reg->res_free(0x2200ull);
+        assert(reg->recyclePool.count == 1u && reg->deferredFrees == 1u && reg->lastFreedMc == 0x8060000000ull);
+
+        // Cross-task publish_write also marks was_shared=true and clears owner_uid!
+        const uint32_t bPub = reg->alloc_vidmem(0x1200ull, 0x8070000000ull, 16ull << 20, 7680u, true, uidA, pidA);
+        assert(reg->res_initialize(0x2300ull, 0x1200ull, 0x3200ull, 0xAAAAull, 3u, 33u, uidA));
+        assert(reg->import_for_task(0xAAAAull, 33u, 3u, uidA, true) == bPub);
+        assert(!reg->bos[bPub].was_shared);
+        assert(reg->publish_write(0xAAAAull, 33u, 3u, uidB));
+        assert(reg->bos[bPub].was_shared && reg->bos[bPub].owner_uid == 0ull);
+        reg->vidmem_dealloc_or_free(0x1200ull);
+        reg->res_free(0x2300ull);
+        reg->release_bo(bPub);
+        assert(reg->recyclePool.count == 1u && reg->deferredFrees == 2u && reg->lastFreedMc == 0x8070000000ull);
+    }
 
     // 3. Best-fit selection & byte/entry cap eviction (128 MiB cap, 16-entry cap).
     PurePooledVram eBig = e1;
@@ -1071,9 +1113,9 @@ void test_vram_recycle_pool_security_and_bounds() {
     eSmall.size = 14ull << 20;
     assert(pool->retire_push(eBig, ev, &nEv, kVramRecyclePoolCap));
     assert(pool->retire_push(eSmall, ev, &nEv, kVramRecyclePoolCap));
-    assert(pool->acquire_same_task(taskA, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(pool->acquire_same_owner(uidA, pidA, true, 14ull << 20, 10ull, 5ull, &got));
     assert(got.gpuVa == eSmall.gpuVa); // Best-fit picks 14 MiB over 16 MiB.
-    assert(pool->acquire_same_task(taskA, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(pool->acquire_same_owner(uidA, pidA, true, 14ull << 20, 10ull, 5ull, &got));
     assert(got.gpuVa == eBig.gpuVa);
 
     // Byte cap eviction: push three 48 MiB entries -> third evicts oldest so total <= 128 MiB.
@@ -1091,7 +1133,7 @@ void test_vram_recycle_pool_security_and_bounds() {
     PurePooledVram pB = e1;
     pB.gpuVa = 0x8200000000ull;
     pB.size = 16ull << 20;
-    pB.ownerTask = taskB;
+    pB.ownerUid = uidB;
     pB.ownerPid = pidB;
     assert(pool->retire_push(pB, ev, &nEv, kVramRecyclePoolCap));
     assert(pool->count == 3u);
@@ -1105,6 +1147,57 @@ void test_vram_recycle_pool_security_and_bounds() {
     assert(pool->count == 0u && pool->totalBytes == 0ull);
 }
 
+void test_zero_quarantine_producer_wait_and_multiplane() {
+    // P1-5: SDMA zero timeout / unresolved fence quarantines VRAM range until SDMA reset/confirmed clear.
+    assert(should_quarantine_zero_failure(kIoTimeout, false));
+    assert(should_quarantine_zero_failure(static_cast<int32_t>(0xE00002BCu), true));
+    assert(!should_quarantine_zero_failure(static_cast<int32_t>(0xE00002CDu), false));
+
+    auto q = std::make_unique<PureVramQuarantine>();
+    assert(q->push(0x8300000000ull, 0ull, 16ull << 20, 4096ull, false));
+    assert(q->count == 1u && q->totalQuarantinedEver == 1u);
+    PurePooledVram reclaimed[kVramQuarantineCap] {};
+    // While SDMA is unresolved/unconfirmed, quarantined ranges MUST NOT be drained/freed!
+    assert(q->drain_if_safe(false, reclaimed, kVramQuarantineCap) == 0u && q->count == 1u);
+    PurePooledVram single {};
+    assert(!q->pop_one_safe(false, &single) && q->count == 1u);
+    // Once SDMA is reset and confirmed clear, ranges reclaim cleanly.
+    assert(q->pop_one_safe(true, &single) && q->count == 0u);
+    assert(single.gpuVa == 0x8300000000ull && single.size == (16ull << 20));
+    assert(q->push(0x8300000000ull, 0ull, 16ull << 20, 4096ull, false));
+    assert(q->drain_if_safe(true, reclaimed, kVramQuarantineCap) == 1u && q->count == 0u);
+    assert(reclaimed[0].gpuVa == 0x8300000000ull && reclaimed[0].size == (16ull << 20));
+    // Hang discards quarantine without returning ranges to vram_alloc.
+    assert(q->push(0x8310000000ull, 0ull, 4ull << 20, 4096ull, true));
+    q->discard_on_hang();
+    assert(q->count == 0u);
+
+    // P1-6: wait_producer_bounded fails closed on timeout instead of copying stale/in-flight VRAM.
+    constexpr int32_t kErrNotFound = static_cast<int32_t>(0xE00002F0u);
+    assert(producer_wait_result(false, true, kIoSuccess, true, kIoTimeout, true, kIoTimeout) == kIoSuccess);
+    assert(producer_wait_result(false, true, kIoTimeout, true, kIoSuccess, true, kIoSuccess) == kIoTimeout);
+    assert(producer_wait_result(false, true, kErrNotFound, true, kIoTimeout, false, kIoSuccess) == kIoTimeout);
+    assert(producer_wait_result(false, false, kIoSuccess, true, kIoSuccess, true, kIoTimeout) == kIoTimeout);
+    assert(producer_wait_result(false, false, kIoSuccess, true, kIoSuccess, true, kIoSuccess) == kIoSuccess);
+    assert(producer_wait_result(true, true, kIoTimeout, true, kIoTimeout, true, kIoTimeout) == kIoSuccess);
+
+    // P1-7: Multi-plane IOSurface guard prevents dropping chroma planes on pageon/pageoff.
+    const uint64_t nv12SmLen = 1920ull * 1080ull + 1920ull * 540ull; // 3,110,400 bytes
+    assert(is_multiplane_iosurface(2u, 1920u, 1080u, nv12SmLen));
+    assert(is_multiplane_iosurface(0u, 1920u, 1080u, nv12SmLen)); // Caught even when planeCount getter absent!
+    assert(!is_multiplane_iosurface(1u, 7680u, 1080u, align_up_page(7680ull * 1080ull)));
+    assert(!is_multiplane_iosurface(1u, 12400u, 1800u, align_up_page(12400ull * 1800ull)));
+
+    // compute_linear_layout fails closed on multi-plane so slot 62 falls back to legacy SysMem.
+    assert(!compute_linear_layout(1920u, 1080u, 1920u, 0u, nv12SmLen, 2u).ok);
+    assert(!compute_linear_layout(1920u, 1080u, 1920u, 0u, nv12SmLen, 1u).ok);
+    // plan_paging_transfer rejects mismatched vramPitch on multi-plane surfaces, while pitch==bpr copies full mdLen.
+    assert(!plan_paging_transfer(2048u, 1920u, 1080u, 4ull << 20, nv12SmLen, 2u).ok);
+    assert(!plan_paging_transfer(2048u, 1920u, 1080u, 4ull << 20, nv12SmLen, 1u).ok);
+    const TransferPlan nv12Full = plan_paging_transfer(1920u, 1920u, 1080u, 4ull << 20, nv12SmLen, 2u);
+    assert(nv12Full.ok && nv12Full.bulkLinear && nv12Full.totalBytes == nv12SmLen);
+}
+
 } // namespace
 
 int main() {
@@ -1116,6 +1209,7 @@ int main() {
     test_abi_2_2_contracts();
     test_mem_get_length_target_selection();
     test_vram_recycle_pool_security_and_bounds();
+    test_zero_quarantine_producer_wait_and_multiplane();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
     return 0;
 }

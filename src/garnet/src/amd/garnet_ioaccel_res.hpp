@@ -12,6 +12,7 @@
 #include <mach/mach_types.h>
 
 #include "../GarnetNativeABI.h"
+#include "amdgpu_sdma.h"
 #include "native_s1c.h"
 
 namespace amdgpu {

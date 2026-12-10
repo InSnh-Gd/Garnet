@@ -22,6 +22,8 @@ constexpr uint64_t kVisHeadroomBytes       = 64ull << 20; // Preserve visible he
 constexpr uint64_t kProducerWaitTimeoutNs  = 2000000000ull; // 2000 ms bounded wait on producer timeline.
 constexpr uint32_t kPagingStageChunkBytes  = 16u * 1024u * 1024u;
 constexpr uint32_t kMaxSurfaceDim          = 16384u;
+constexpr int32_t  kIoSuccess              = 0;
+constexpr int32_t  kIoTimeout              = static_cast<int32_t>(0xE00002D6u);
 
 // Default-ON unless garnet-ioaccel-res=0 is passed on boot-args.
 constexpr bool ioaccel_res_boot_enabled(bool argPresent, uint32_t argVal) {
@@ -86,6 +88,21 @@ constexpr uint64_t align_up_page(uint64_t v) {
                : ((v + (kVramPageSize - 1ull)) & ~(kVramPageSize - 1ull));
 }
 
+// Detect multi-plane / multi-slice IOSurfaces (e.g. NV12/P010) whose backing spans
+// beyond plane 0 (`height * surfBpr`), so single-plane vramPitch expansion never drops chroma.
+constexpr bool is_multiplane_iosurface(uint32_t planeCount, uint32_t surfBpr,
+                                       uint32_t height, uint64_t sysMemLen) {
+    if (planeCount > 1u) return true;
+    if (surfBpr != 0u && height != 0u && sysMemLen != 0ull) {
+        const uint64_t plane0Bytes = static_cast<uint64_t>(surfBpr) * static_cast<uint64_t>(height);
+        if (plane0Bytes <= 0xFFFFFFFFFFFFFFFFull - kVramPageSize &&
+            sysMemLen > plane0Bytes + kVramPageSize) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct LinearLayout {
     bool     ok        { false };
     uint32_t vramPitch { 0u };
@@ -94,8 +111,12 @@ struct LinearLayout {
 
 constexpr LinearLayout compute_linear_layout(uint32_t width, uint32_t height,
                                              uint32_t surfBpr, uint32_t bpp,
-                                             uint64_t sysMemLen) {
+                                             uint64_t sysMemLen,
+                                             uint32_t planeCount = 1u) {
     if (width == 0u || height == 0u || width > kMaxSurfaceDim || height > kMaxSurfaceDim) {
+        return LinearLayout {};
+    }
+    if (is_multiplane_iosurface(planeCount, surfBpr, height, sysMemLen)) {
         return LinearLayout {};
     }
     const uint64_t minFromBpp = static_cast<uint64_t>(width) * static_cast<uint64_t>(bpp);
@@ -279,11 +300,15 @@ struct TransferPlan {
 };
 
 constexpr TransferPlan plan_paging_transfer(uint32_t vramPitch, uint32_t surfBpr,
-                                            uint32_t height, uint64_t boSize, uint64_t mdLen) {
+                                            uint32_t height, uint64_t boSize, uint64_t mdLen,
+                                            uint32_t planeCount = 1u) {
     if (boSize == 0ull || mdLen == 0ull) return TransferPlan {};
     if (vramPitch == surfBpr || (vramPitch == 0u && surfBpr == 0u)) {
         const uint64_t bytes = (boSize < mdLen) ? boSize : mdLen;
         return TransferPlan{ bytes != 0ull, true, 0u, vramPitch, surfBpr, height, bytes };
+    }
+    if (is_multiplane_iosurface(planeCount, surfBpr, height, mdLen)) {
+        return TransferPlan {};
     }
     if (height == 0u || surfBpr == 0u || vramPitch == 0u) {
         return TransferPlan {};
@@ -294,6 +319,29 @@ constexpr TransferPlan plan_paging_transfer(uint32_t vramPitch, uint32_t surfBpr
     if (vramNeed > boSize || mdNeed > mdLen) return TransferPlan {};
     return TransferPlan{ true, false, rowBytes, vramPitch, surfBpr, height,
                          static_cast<uint64_t>(rowBytes) * static_cast<uint64_t>(height) };
+}
+
+// Fail-closed producer wait policy for pageoff: never proceed to VRAM->SysMem copy on timeout.
+constexpr int32_t producer_wait_result(bool gpuHung, bool hasTimeline, int32_t timelineRc,
+                                       bool needGfx, int32_t gfxRc,
+                                       bool needKcq, int32_t kcqRc) {
+    if (gpuHung) return kIoSuccess;
+    if (hasTimeline) {
+        if (timelineRc == kIoSuccess) return kIoSuccess;
+        if (timelineRc == kIoTimeout) return kIoTimeout;
+    }
+    if (needGfx && gfxRc != kIoSuccess) {
+        return (gfxRc == kIoTimeout) ? kIoTimeout : gfxRc;
+    }
+    if (needKcq && kcqRc != kIoSuccess) {
+        return (kcqRc == kIoTimeout) ? kIoTimeout : kcqRc;
+    }
+    return kIoSuccess;
+}
+
+// Quarantine VRAM allocation if SDMA zeroing timed out or left an unresolved fence.
+constexpr bool should_quarantine_zero_failure(int32_t zrc, bool sdmaUnconfirmed) {
+    return zrc == kIoTimeout || sdmaUnconfirmed;
 }
 
 // ---- Bounded same-task retired VRAM recycle pool (eliminates per-frame zeroing) ----
@@ -332,9 +380,10 @@ struct PurePooledVram {
     uint64_t cpuPtr       { 0ull };
     uint64_t size         { 0ull };
     uint64_t alignment    { 0ull };
-    uint64_t ownerTask    { 0ull };
+    uint64_t ownerUid     { 0ull };
     int32_t  ownerPid     { 0 };
     bool     vis          { false };
+    bool     wasShared    { false };
     uint64_t retireGfxSeq { 0ull };
     uint64_t retireKcqSeq { 0ull };
     uint64_t ageSeq       { 0ull };
@@ -348,15 +397,16 @@ struct PureVramRecyclePool {
     uint64_t       hits       { 0ull };
     uint64_t       misses     { 0ull };
 
-    static constexpr bool can_pool(uint64_t ownerTask, int32_t ownerPid, uint64_t size) {
-        return ownerTask != 0ull && ownerPid > 0 && size != 0ull &&
+    static constexpr bool can_pool(uint64_t ownerUid, int32_t ownerPid, uint64_t size,
+                                   bool wasShared = false) {
+        return ownerUid != 0ull && ownerPid > 0 && !wasShared && size != 0ull &&
                size <= kVramRecycleMaxEntryBytes && size <= kVramRecyclePoolMaxBytes;
     }
 
     bool retire_push(const PurePooledVram &in,
                      PurePooledVram *evictedOut, uint32_t *evictedCount, uint32_t evictedCap) {
         if (evictedCount) *evictedCount = 0u;
-        if (!can_pool(in.ownerTask, in.ownerPid, in.size) || in.gpuVa == 0ull) {
+        if (!can_pool(in.ownerUid, in.ownerPid, in.size, in.wasShared) || in.gpuVa == 0ull) {
             return false;
         }
         uint32_t nEvicted = 0u;
@@ -393,12 +443,13 @@ struct PureVramRecyclePool {
         return false;
     }
 
-    // Security invariant: NEVER match unless ownerTask, ownerPid, vis, and GPU retirement hold.
-    bool acquire_same_task(uint64_t callerTask, int32_t callerPid, bool wantVis,
-                           uint64_t allocBytes, uint64_t gfxRetired, uint64_t kcqRetired,
-                           PurePooledVram *out) {
+    // Security invariant: NEVER match unless monotonic ownerUid, ownerPid, !wasShared, vis,
+    // and GPU retirement hold.
+    bool acquire_same_owner(uint64_t callerUid, int32_t callerPid, bool wantVis,
+                            uint64_t allocBytes, uint64_t gfxRetired, uint64_t kcqRetired,
+                            PurePooledVram *out) {
         if (out) *out = PurePooledVram {};
-        if (callerTask == 0ull || callerPid <= 0 || allocBytes == 0ull) {
+        if (callerUid == 0ull || callerPid <= 0 || allocBytes == 0ull) {
             ++misses;
             return false;
         }
@@ -410,8 +461,8 @@ struct PureVramRecyclePool {
         uint64_t bestAge = 0ull;
         for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
             const PurePooledVram &e = entries[i];
-            if (!e.inUse || e.ownerTask == 0ull || e.ownerPid <= 0) continue;
-            if (e.ownerTask != callerTask || e.ownerPid != callerPid) continue;
+            if (!e.inUse || e.ownerUid == 0ull || e.ownerPid <= 0 || e.wasShared) continue;
+            if (e.ownerUid != callerUid || e.ownerPid != callerPid) continue;
             if (e.vis != wantVis) continue;
             if (gfxRetired < e.retireGfxSeq || kcqRetired < e.retireKcqSeq) continue;
             if (e.size < allocBytes || e.size > maxSize) continue;
@@ -465,6 +516,65 @@ struct PureVramRecyclePool {
         }
         count = 0u;
         totalBytes = 0ull;
+    }
+};
+
+constexpr uint32_t kVramQuarantineCap = 64u;
+
+struct PureVramQuarantine {
+    PurePooledVram entries[kVramQuarantineCap] {};
+    uint32_t       count { 0u };
+    uint64_t       totalQuarantinedEver { 0ull };
+
+    bool push(uint64_t gpuVa, uint64_t cpuPtr, uint64_t size, uint64_t alignment, bool vis) {
+        if (size == 0ull || gpuVa == 0ull) return false;
+        ++totalQuarantinedEver;
+        for (uint32_t i = 0u; i < kVramQuarantineCap; ++i) {
+            if (!entries[i].inUse) {
+                entries[i] = PurePooledVram {};
+                entries[i].inUse = true;
+                entries[i].gpuVa = gpuVa;
+                entries[i].cpuPtr = cpuPtr;
+                entries[i].size = size;
+                entries[i].alignment = alignment;
+                entries[i].vis = vis;
+                ++count;
+                return true;
+            }
+        }
+        // Full: caller must still NOT free the range back to vram_alloc (intentional safe leak).
+        return false;
+    }
+
+    bool pop_one_safe(bool sdmaConfirmedClear, PurePooledVram *out) {
+        if (!sdmaConfirmedClear || count == 0u) return false;
+        for (uint32_t i = 0u; i < kVramQuarantineCap; ++i) {
+            if (!entries[i].inUse) continue;
+            if (out) *out = entries[i];
+            entries[i] = PurePooledVram {};
+            --count;
+            return true;
+        }
+        return false;
+    }
+
+    uint32_t drain_if_safe(bool sdmaConfirmedClear, PurePooledVram *out, uint32_t outCap) {
+        if (!sdmaConfirmedClear || count == 0u) return 0u;
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < kVramQuarantineCap; ++i) {
+            if (!entries[i].inUse) continue;
+            if (out && n < outCap) out[n++] = entries[i];
+            entries[i] = PurePooledVram {};
+            if (count > 0u) --count;
+        }
+        return n;
+    }
+
+    void discard_on_hang() {
+        for (uint32_t i = 0u; i < kVramQuarantineCap; ++i) {
+            entries[i] = PurePooledVram {};
+        }
+        count = 0u;
     }
 };
 
@@ -553,6 +663,8 @@ struct PureSharedBo {
     bool     inUse          { false };
     uint32_t id             { 0u };
     uint32_t refcnt         { 0u };
+    uint64_t owner_uid      { 0ull };
+    int32_t  owner_pid      { 0 };
     uint64_t gpu_mc         { 0ull };
     uint64_t size           { 0ull };
     uint32_t vram_pitch     { 0u };
@@ -561,6 +673,7 @@ struct PureSharedBo {
     uint32_t surf_bpr       { 0u };
     uint32_t iosurface_id   { 0u };
     bool     vis            { false };
+    bool     was_shared     { false };
     bool     vram_valid     { false };
     bool     gpu_dirty      { false };
     uint32_t last_synced_seed { 0u };
@@ -575,6 +688,7 @@ struct PureResSlot {
     uint64_t vmSelf       { 0ull };
     uint64_t surfPtr      { 0ull };
     uint64_t ownerTask    { 0ull };
+    uint64_t ownerUid     { 0ull };
     uint32_t resourceId   { 0u };
     uint32_t iosurfaceId  { 0u };
     uint32_t prepareDepth { 0u };
@@ -596,8 +710,10 @@ struct PureResRegistry {
     uint32_t     nextBoId      { 1u };
     uint32_t     deferredFrees { 0u };
     uint64_t     lastFreedMc   { 0ull };
+    PureVramRecyclePool recyclePool {};
 
-    uint32_t alloc_vidmem(uint64_t vmSelf, uint64_t mc, uint64_t size, uint32_t pitch, bool vis) {
+    uint32_t alloc_vidmem(uint64_t vmSelf, uint64_t mc, uint64_t size, uint32_t pitch, bool vis,
+                          uint64_t ownerUid = 0ull, int32_t ownerPid = 0) {
         if (vmSelf == 0ull || size == 0ull) return 0xFFFFFFFFu;
         uint32_t bi = 0xFFFFFFFFu;
         for (uint32_t i = 0u; i < kCap; ++i) {
@@ -614,6 +730,8 @@ struct PureResRegistry {
         bos[bi].inUse = true;
         bos[bi].id = nextBoId++;
         bos[bi].refcnt = 1u; // Held by GarnetVidMemory
+        bos[bi].owner_uid = ownerUid;
+        bos[bi].owner_pid = ownerPid;
         bos[bi].gpu_mc = mc;
         bos[bi].size = size;
         bos[bi].vram_pitch = pitch;
@@ -633,7 +751,20 @@ struct PureResRegistry {
         if (bi >= kCap || !bos[bi].inUse || bos[bi].refcnt == 0u) return;
         --bos[bi].refcnt;
         if (bos[bi].refcnt == 0u) {
-            if (!gpuHung) {
+            bool pooled = false;
+            if (!gpuHung && PureVramRecyclePool::can_pool(
+                    bos[bi].owner_uid, bos[bi].owner_pid, bos[bi].size, bos[bi].was_shared)) {
+                PurePooledVram entry {};
+                entry.gpuVa = bos[bi].gpu_mc;
+                entry.size = bos[bi].size;
+                entry.alignment = kVramPageSize;
+                entry.ownerUid = bos[bi].owner_uid;
+                entry.ownerPid = bos[bi].owner_pid;
+                entry.vis = bos[bi].vis;
+                entry.wasShared = bos[bi].was_shared;
+                pooled = recyclePool.retire_push(entry, nullptr, nullptr, 0u);
+            }
+            if (!gpuHung && !pooled) {
                 ++deferredFrees;
                 lastFreedMc = bos[bi].gpu_mc;
             }
@@ -655,7 +786,8 @@ struct PureResRegistry {
     }
 
     bool res_initialize(uint64_t resSelf, uint64_t vmSelf, uint64_t surfPtr,
-                        uint64_t ownerTask, uint32_t resourceId, uint32_t iosurfId) {
+                        uint64_t ownerTask, uint32_t resourceId, uint32_t iosurfId,
+                        uint64_t ownerUid = 0ull) {
         if (resSelf == 0ull || ownerTask == 0ull) return false;
         uint32_t bi = 0xFFFFFFFFu;
         for (uint32_t i = 0u; i < kCap; ++i) {
@@ -665,7 +797,10 @@ struct PureResRegistry {
         for (uint32_t i = 0u; i < kCap; ++i) {
             if (!res[i].inUse) {
                 retain_bo(bi);
-                res[i] = PureResSlot{ true, resSelf, vmSelf, surfPtr, ownerTask, resourceId, iosurfId, 0u, bi };
+                res[i] = PureResSlot{ true, resSelf, vmSelf, surfPtr, ownerTask, ownerUid, resourceId, iosurfId, 0u, bi };
+                if (ownerUid == 0ull || bos[bi].owner_uid != ownerUid) {
+                    bos[bi].was_shared = true;
+                }
                 if (iosurfId != 0u && bos[bi].iosurface_id == 0u) {
                     bos[bi].iosurface_id = iosurfId;
                 }
@@ -687,7 +822,8 @@ struct PureResRegistry {
     }
 
     // Zero-trust ownership lookup: requires ownerTask == callerTask and matching iosurface/resource IDs.
-    uint32_t import_for_task(uint64_t callerTask, uint32_t iosurfId, uint32_t resourceId) {
+    uint32_t import_for_task(uint64_t callerTask, uint32_t iosurfId, uint32_t resourceId,
+                             uint64_t callerUid = 0ull, bool writable = false) {
         if (callerTask == 0ull || iosurfId == 0u || resourceId == 0u) return 0xFFFFFFFFu;
         for (uint32_t i = 0u; i < kCap; ++i) {
             if (!res[i].inUse || res[i].ownerTask != callerTask) continue;
@@ -696,6 +832,10 @@ struct PureResRegistry {
             const uint32_t bi = res[i].boIdx;
             if (bi >= kCap || !bos[bi].inUse) continue;
             if (bos[bi].iosurface_id != 0u && bos[bi].iosurface_id != iosurfId) continue;
+            if (callerUid == 0ull || bos[bi].owner_uid != callerUid) {
+                bos[bi].was_shared = true;
+                if (writable) bos[bi].owner_uid = 0ull;
+            }
             res[i].resourceId = resourceId;
             res[i].iosurfaceId = iosurfId;
             bos[bi].iosurface_id = iosurfId;
@@ -703,6 +843,25 @@ struct PureResRegistry {
             return bi;
         }
         return 0xFFFFFFFFu;
+    }
+
+    bool publish_write(uint64_t callerTask, uint32_t iosurfId, uint32_t resourceId, uint64_t callerUid) {
+        if (callerTask == 0ull || iosurfId == 0u || resourceId == 0u) return false;
+        for (uint32_t i = 0u; i < kCap; ++i) {
+            if (!res[i].inUse || res[i].ownerTask != callerTask) continue;
+            if (res[i].resourceId != resourceId || res[i].iosurfaceId != iosurfId) continue;
+            const uint32_t bi = res[i].boIdx;
+            if (bi >= kCap || !bos[bi].inUse) continue;
+            if (callerUid == 0ull || bos[bi].owner_uid != callerUid) {
+                bos[bi].was_shared = true;
+                bos[bi].owner_uid = 0ull;
+            }
+            bos[bi].gpu_dirty = true;
+            bos[bi].vram_valid = true;
+            bos[bi].write_gen += 1ull;
+            return true;
+        }
+        return false;
     }
 };
 
