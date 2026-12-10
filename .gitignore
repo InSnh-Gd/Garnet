@@ -11,6 +11,7 @@ build-*/
 __pycache__/
 *.bin
 *.spv
+src/garnet-metal/spvcache/*.meta.json
 *.air
 *.metallib
 # generated firmware C arrays (fw_table.h in the same directory IS tracked source)
