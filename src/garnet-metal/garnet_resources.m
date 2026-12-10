@@ -365,13 +365,7 @@ GARNET_INTERNAL void rdna4_mem_free(RDNA4Mem *m) {
                           memory_order_release);
 }
 
-GARNET_INTERNAL BOOL rdna4_mem_zero_reused(RDNA4Mem *m) {
-    if (!m->core.reused) return YES;
-    if (m->map) {
-        memset(m->map, 0, (size_t)m->size);
-        if (m->devLocal) gm_wc_sfence();
-        return YES;
-    }
+static BOOL rdna4_mem_zero_reused_gpu(RDNA4Mem *m) {
     if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE || gm_vk_is_quarantined(&RDNA4R.coreDev))
         return NO;
 
@@ -534,6 +528,33 @@ GARNET_INTERNAL BOOL rdna4_mem_zero_reused(RDNA4Mem *m) {
     vk->destroy_buffer(RDNA4R.dev, buffer, NULL);
     if (sr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, sr);
     return NO;
+}
+
+GARNET_INTERNAL BOOL rdna4_mem_zero_reused_ex(RDNA4Mem *m, BOOL preferGpu, BOOL *outUsedGpu) {
+    if (outUsedGpu) *outUsedGpu = NO;
+    if (!m->core.reused) return YES;
+    /* Large BAR0 WC textures (> 256 KiB) stall CPU threads under bzero_sse_np; prefer
+     * async GPU vkCmdFillBuffer and fall back to CPU memset only if GPU fill cannot run. */
+    if (preferGpu && m->devLocal && m->size > (256u * 1024u)) {
+        if (rdna4_mem_zero_reused_gpu(m)) {
+            if (outUsedGpu) *outUsedGpu = YES;
+            return YES;
+        }
+    }
+    if (m->map) {
+        memset(m->map, 0, (size_t)m->size);
+        if (m->devLocal) gm_wc_sfence();
+        return YES;
+    }
+    if (rdna4_mem_zero_reused_gpu(m)) {
+        if (outUsedGpu) *outUsedGpu = YES;
+        return YES;
+    }
+    return NO;
+}
+
+GARNET_INTERNAL BOOL rdna4_mem_zero_reused(RDNA4Mem *m) {
+    return rdna4_mem_zero_reused_ex(m, NO, NULL);
 }
 
 static void gm_buf_reg_add(RDNA4Buffer *b) {

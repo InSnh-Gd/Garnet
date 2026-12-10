@@ -2087,21 +2087,28 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                                                                 VK_NULL_HANDLE, hicImg, &_mem) == VK_SUCCESS);
                     }
                     const BOOL hicReused = hicAcq && (_mem.core.reused ? YES : NO);
-                    if (hicAcq && rdna4_mem_zero_reused(&_mem) &&
+                    BOOL hicZeroGpu = NO;
+                    if (hicAcq && rdna4_mem_zero_reused_ex(&_mem, YES, &hicZeroGpu) &&
                         vk->bind_image_memory(RDNA4R.dev, hicImg, _mem.mem, _mem.off) == VK_SUCCESS) {
                         image = hicImg;
                         plan.create.usage = hicCi.usage;
                         _vkUsage = hicCi.usage;
                         hicAllocated = YES;
                         if (hicReused) {
-                            if (_mem.map && _mem.size >= sizeof(uint32_t)) {
-                                volatile uint32_t *bar0 = (volatile uint32_t *)_mem.map;
-                                uint32_t bar0Flush = *bar0;
-                                (void)bar0Flush;
+                            if (hicZeroGpu) {
+                                /* GPU vkCmdFillBuffer wrote VRAM directly: mark _gpuDirty so
+                                 * immediate HIC readbacks use GPU staging instead of stale BAR0 HDP lines. */
+                                atomic_store_explicit(&_gpuDirty, true, memory_order_release);
+                            } else {
+                                if (_mem.map && _mem.size >= sizeof(uint32_t)) {
+                                    volatile uint32_t *bar0 = (volatile uint32_t *)_mem.map;
+                                    uint32_t bar0Flush = *bar0;
+                                    (void)bar0Flush;
+                                }
+                                atomic_thread_fence(memory_order_seq_cst);
+                                atomic_store_explicit(&_hicHostDirty, true, memory_order_release);
+                                (void)gm_vk_note_hic_host_write(&RDNA4R.coreDev);
                             }
-                            atomic_thread_fence(memory_order_seq_cst);
-                            atomic_store_explicit(&_hicHostDirty, true, memory_order_release);
-                            (void)gm_vk_note_hic_host_write(&RDNA4R.coreDev);
                         }
                     } else {
                         rdna4_mem_free(&_mem);

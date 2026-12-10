@@ -81,9 +81,10 @@ GARNET_INTERNAL void rdna4_shadow_fence_release(uint64_t exportToken) {
     gm_shadow_fence_cache_release(&g_shadowFences, exportToken);
 }
 
-GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed(RDNA4Texture *tex,
-                                                 VkSemaphore *outWaitSem,
-                                                 uint64_t *outWaitVal) {
+GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed_ex(RDNA4Texture *tex,
+                                                    BOOL skipPageon,
+                                                    VkSemaphore *outWaitSem,
+                                                    uint64_t *outWaitVal) {
     if (outWaitSem) *outWaitSem = VK_NULL_HANDLE;
     if (outWaitVal) *outWaitVal = 0ull;
     if (!tex) return NO;
@@ -102,6 +103,7 @@ GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed(RDNA4Texture *tex,
     memset(&in, 0, sizeof(in));
     memset(&out, 0, sizeof(out));
     in.op = RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED;
+    in.flags = skipPageon ? RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON : 0u;
     in.iosurface_id = root->_iosId;
     in.ioaccel_resource_id = root->_ioAccelResId;
     in.cur_seed = curSeed;
@@ -110,6 +112,15 @@ GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed(RDNA4Texture *tex,
     int rc = g_radvRdna4nCall(RDNA4R.dev, RDNA4N_SEL_IOACCEL_RES_SYNC_STATE,
                               NULL, 0u, &in, sizeof(in),
                               NULL, NULL, &out, &outSz);
+    if (skipPageon && (rc != 0 || outSz < sizeof(out) || out.status == RDNA4N_IOACCEL_RES_ERR_BAD_ARG)) {
+        /* Older kernel without SKIP_PAGEON support: retry cleanly with flags=0. */
+        in.flags = 0u;
+        memset(&out, 0, sizeof(out));
+        outSz = sizeof(out);
+        rc = g_radvRdna4nCall(RDNA4R.dev, RDNA4N_SEL_IOACCEL_RES_SYNC_STATE,
+                              NULL, 0u, &in, sizeof(in),
+                              NULL, NULL, &out, &outSz);
+    }
     if (rc != 0 || outSz < sizeof(out) || out.status != RDNA4N_IOACCEL_RES_OK) {
         pthread_mutex_lock(&g_surfMu);
         if (root->_shadowWaitSem != VK_NULL_HANDLE && root->_shadowWaitVal != 0ull) {
@@ -171,6 +182,12 @@ GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed(RDNA4Texture *tex,
         }
     }
     return YES;
+}
+
+GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed(RDNA4Texture *tex,
+                                                 VkSemaphore *outWaitSem,
+                                                 uint64_t *outWaitVal) {
+    return rdna4_ioaccel_res_sync_seed_ex(tex, NO, outWaitSem, outWaitVal);
 }
 
 GARNET_INTERNAL BOOL rdna4_ioaccel_res_publish_write(RDNA4Texture *tex,

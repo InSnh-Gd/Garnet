@@ -299,11 +299,18 @@ IOReturn late_sub_open_for_accel(IOService *accelSvc, task_t owningTask,
 }
 
 bool late_sub_start(void *self, IOService *provider) {
+    IOService *svc = reinterpret_cast<IOService *>(self);
+    // Match IOSurfaceRootUserClient & GarnetAccel.cpp: atomic fOpened/fReleasing/fInFlight
+    // and delegated per-session locks protect all methods; XNU IOUserClientDefaultLocking
+    // would otherwise block IOConnectMapMemory64 behind concurrent TIMELINE_WAIT readers.
+    svc->setProperty("IOUserClientDefaultLocking", kOSBooleanFalse);
+    svc->setProperty("IOUserClientDefaultLockingSingleThreadExternalMethod", kOSBooleanFalse);
+    svc->setProperty("IOUserClientDefaultLockingSetProperties", kOSBooleanTrue);
+
     using BaseStartFn = bool (*)(void *, IOService *);
     const uintptr_t base = parent_slot_fn(kClsSubmitter, gLate.slots.subStart);
     if (!base || !reinterpret_cast<BaseStartFn>(base)(self, provider)) return false;
 
-    IOService *svc = reinterpret_cast<IOService *>(self);
     LateSubmitterExtra *se = sub_extra(self);
     if (OSNumber *nLast = OSNumber::withNumber(0ull, 64u)) {
         svc->setProperty("lastSubmittedTime", nLast);

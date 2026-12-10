@@ -132,6 +132,7 @@ struct GarnetResEntry {
     void               *surf_ptr      { nullptr };
     task_t              owner_task    { nullptr };
     uint64_t            vm_len        { 0ull };
+    uint64_t            sysmem_len    { 0ull };
     uint64_t            seq           { 0ull };
     uint32_t            resource_id   { 0u };
     uint32_t            iosurface_id  { 0u };
@@ -2151,8 +2152,9 @@ bool read_surf_plane_count_locked(void *surfPtr, uint32_t *outPlanes) {
         } else {
             if (!rd.rd64(sa + gMeta.surfOffPlaneCount, &raw)) return false;
         }
-        if (raw == 0ull || raw > 64ull) return false;
-        *outPlanes = static_cast<uint32_t>(raw);
+        // Apple's IOSurface::getPlaneCount() returns 0 for single-plane surfaces and >= 2 for planar formats.
+        if (raw > 64ull) return false;
+        *outPlanes = (raw == 0ull) ? 1u : static_cast<uint32_t>(raw);
         return true;
     }
     if (gMeta.surfGetPlaneCountFn != 0ull && class_size_sane(gMeta.surfSize) &&
@@ -2160,8 +2162,8 @@ bool read_surf_plane_count_locked(void *surfPtr, uint32_t *outPlanes) {
         const auto getPlanes = reinterpret_cast<SurfU64GetterFn>(
             static_cast<uintptr_t>(gMeta.surfGetPlaneCountFn));
         const uint64_t raw = getPlanes(surfPtr);
-        if (raw == 0ull || raw > 64ull) return false;
-        *outPlanes = static_cast<uint32_t>(raw);
+        if (raw > 64ull) return false;
+        *outPlanes = (raw == 0ull) ? 1u : static_cast<uint32_t>(raw);
         return true;
     }
     return false;
@@ -2267,6 +2269,7 @@ int handle_res_calc_vram(void *resSelf, const uint64_t *args, uint32_t nargs, ui
             e->sysmem_ptr = smPtr;
             e->md_ptr     = mdPtr;
             e->surf_ptr   = surfPtr;
+            e->sysmem_len = smLen;
             if (w != 0u) e->width = w;
             if (h != 0u) e->height = h;
             if (surfBpr != 0u) e->surf_bpr = surfBpr;
@@ -2368,7 +2371,7 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
 
     // Tier 1 virtual getter: dynamically verified IOAccelMemory::getLength().
     const uint64_t reqLen = ioaccel_mem_get_length(vmSelf);
-    if (is_multiplane_iosurface(recPlanes, recBpr, recH, reqLen)) {
+    if (is_multiplane_vidmem(recPlanes, recBpr, recH, reqLen)) {
         return 0; // Multi-plane IOSurface: clean fallthrough to legacy SysMem.
     }
     const uint64_t allocBytes = align_up_page(reqLen);
@@ -2532,6 +2535,8 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
         }
 
         // Keep storage resource (0xC0) registered so deviceCacheControl -> pageoff(A) finds it.
+        uint64_t storageSysMemLen = 0ull;
+        bool storageMultiplane = false;
         if (storageRes != resSelf) {
             if (GarnetResEntry *se = alloc_or_find_res_locked(storageRes)) {
                 if (bo && se->bo != bo) {
@@ -2553,6 +2558,8 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
                     if (planeCount > 1u) se->is_multiplane = true;
                 }
                 if (haveId)   { se->iosurface_id = sid; }
+                storageSysMemLen = se->sysmem_len;
+                storageMultiplane = se->is_multiplane;
             }
         }
 
@@ -2570,6 +2577,12 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
         e->md_ptr      = mdPtr;
         e->surf_ptr    = surfPtr;
         e->owner_task  = ownerTask;
+        if (storageSysMemLen != 0ull && e->sysmem_len == 0ull) {
+            e->sysmem_len = storageSysMemLen;
+        }
+        if (storageMultiplane) {
+            e->is_multiplane = true;
+        }
         if (havePlanes) {
             e->plane_count = planeCount;
             if (planeCount > 1u) e->is_multiplane = true;
@@ -2605,14 +2618,18 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
             ScopedLock lk(gResRegLock);
             if (GarnetResEntry *e = find_res_locked(resSelf)) {
                 e->vm_len = vmLen;
-                if (is_multiplane_iosurface(e->plane_count, e->surf_bpr, e->height, vmLen)) {
+                if (is_multiplane_vidmem(e->plane_count, e->surf_bpr, e->height, vmLen) ||
+                    (e->sysmem_len != 0ull &&
+                     is_multiplane_iosurface(e->plane_count, e->surf_bpr, e->height, e->sysmem_len))) {
                     e->is_multiplane = true;
                 }
             }
             if (storageRes != resSelf) {
                 if (GarnetResEntry *se = find_res_locked(storageRes)) {
                     se->vm_len = vmLen;
-                    if (is_multiplane_iosurface(se->plane_count, se->surf_bpr, se->height, vmLen)) {
+                    if (is_multiplane_vidmem(se->plane_count, se->surf_bpr, se->height, vmLen) ||
+                        (se->sysmem_len != 0ull &&
+                         is_multiplane_iosurface(se->plane_count, se->surf_bpr, se->height, se->sysmem_len))) {
                         se->is_multiplane = true;
                     }
                 }
@@ -3084,7 +3101,9 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
                                    : RDNA4N_IOACCEL_RES_ERR_NOT_FOUND;
             errKr = permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
         } else if (e->is_multiplane ||
-                   is_multiplane_iosurface(e->plane_count, in->bpr, in->height, e->vm_len)) {
+                   is_multiplane_vidmem(e->plane_count, in->bpr, in->height, e->vm_len) ||
+                   (e->sysmem_len != 0ull &&
+                    is_multiplane_iosurface(e->plane_count, in->bpr, in->height, e->sysmem_len))) {
             e->is_multiplane = true;
             errStatus = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
             errKr = kIOReturnBadArgument;
@@ -3224,7 +3243,13 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
     }
     const bool hasSyncobj = (in->flags & RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ) != 0u;
     const bool hasToken   = (in->flags & RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN) != 0u;
-    if ((hasSyncobj && hasToken) || (in->flags & ~(RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ | RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN)) != 0u) {
+    const bool skipPageon = (in->op == RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED) &&
+                            ((in->flags & RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON) != 0u);
+    const uint32_t validFlags = (in->op == RDNA4N_IOACCEL_SYNC_OP_SYNC_SEED)
+        ? (RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ | RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN |
+           RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON)
+        : (RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ | RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN);
+    if ((hasSyncobj && hasToken) || (in->flags & ~validFlags) != 0u) {
         out->status = RDNA4N_IOACCEL_RES_ERR_BAD_ARG;
         return kIOReturnBadArgument;
     }
@@ -3374,7 +3399,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         sn.vram_valid = bo->vram_valid;
         sn.last_seed  = bo->last_synced_seed;
 
-        needPageon = (!bo->vram_valid || in->cur_seed != bo->last_synced_seed);
+        needPageon = !skipPageon && (!bo->vram_valid || in->cur_seed != bo->last_synced_seed);
     }
 
     bool didPageon = false;

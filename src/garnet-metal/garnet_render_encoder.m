@@ -483,7 +483,14 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         if (colorRO[i]) _hostWriteDropped = YES;
         colorCount = (uint32_t)(i + 1u);
         [cb rdna4Retain:t];
-        [cb rdna4IOWritten:t];
+        const uint32_t attW = (uint32_t)((t->_w >> ca.level) ?: 1);
+        const uint32_t attH = (uint32_t)((t->_h >> ca.level) ?: 1);
+        if (!_rtW) _rtW = attW;
+        if (!_rtH) _rtH = attH;
+        const BOOL fullClearOverwrite = (ca.loadAction == MTLLoadActionClear &&
+                                         ca.level == 0u && ca.slice == 0u &&
+                                         _rtW >= attW && _rtH >= attH);
+        [cb rdna4IOWritten:t skipIoAccelPageon:fullClearOverwrite];
         if ([t rdna4IsDisp]) {
             _passHasDispAtt = YES;
             [cb rdna4DispNote:t
@@ -491,8 +498,6 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                           pso:nil];
         }
         [_passAtts addObject:t];
-        if (!_rtW) _rtW = (uint32_t)((t->_w >> ca.level) ?: 1);
-        if (!_rtH) _rtH = (uint32_t)((t->_h >> ca.level) ?: 1);
         if (!_encSamples) _encSamples = (uint32_t)(t->_samples ?: 1u);
 
         const RDNA4Fmt *f = rdna4_fmt(t->_pf);
@@ -501,8 +506,6 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             [cb rdna4Fail:rdna4_err(43, @"invalid color attachment view")];
             return nil;
         }
-        const uint32_t attW = (uint32_t)((t->_w >> ca.level) ?: 1);
-        const uint32_t attH = (uint32_t)((t->_h >> ca.level) ?: 1);
         const BOOL isIos = [t rdna4IsIOS];
         const BOOL preserveOutsideClear = (isIos && ca.loadAction == MTLLoadActionClear &&
                                            (_rtW < attW || _rtH < attH));
@@ -569,7 +572,10 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                                  ((BOOL (*)(id, SEL))objc_msgSend)(ca, NSSelectorFromString(@"yInvert"))) ? YES : NO;
             if (rt->_hostReadOnly) _hostWriteDropped = YES;
             [cb rdna4Retain:rt];
-            [cb rdna4IOWritten:rt];
+            const BOOL fullResolveOverwrite = (ca.resolveLevel == 0u && ca.resolveSlice == 0u &&
+                                               _rtW >= (uint32_t)(rt->_w ?: 1u) &&
+                                               _rtH >= (uint32_t)(rt->_h ?: 1u));
+            [cb rdna4IOWritten:rt skipIoAccelPageon:fullResolveOverwrite];
             if ([rt rdna4IsDisp]) {
                 _passHasDispAtt = YES;
                 [cb rdna4DispNote:rt bits:RDNA4DF_W_PASS pso:nil];

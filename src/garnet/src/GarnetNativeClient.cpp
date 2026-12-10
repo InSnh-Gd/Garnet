@@ -9,8 +9,10 @@
 
 #include "GarnetNativeClient.hpp"
 
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <libkern/c++/OSBoolean.h>
 #include <kern/clock.h>
 #include <kern/task.h>
 #include <libkern/OSAtomic.h>
@@ -417,6 +419,12 @@ bool IOAccelGarnetNativeClient::readGpuTime(uint64_t *lastSubmittedAbsTime,
 }
 
 bool IOAccelGarnetNativeClient::start(IOService *provider) {
+    // Internal fOpen/fInFlight drain and per-session locks serialize teardown and state;
+    // disabling XNU IOUserClientDefaultLocking prevents IOConnectMapMemory64 (exclusive
+    // RWLock) from blocking behind concurrent TIMELINE_WAIT readers on the same connection.
+    setProperty("IOUserClientDefaultLocking", kOSBooleanFalse);
+    setProperty("IOUserClientDefaultLockingSingleThreadExternalMethod", kOSBooleanFalse);
+    setProperty("IOUserClientDefaultLockingSetProperties", kOSBooleanTrue);
     return super::start(provider);
 }
 

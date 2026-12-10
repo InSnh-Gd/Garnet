@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IORangeAllocator.h>
@@ -18,6 +19,7 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <kern/clock.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSerialize.h>
@@ -1278,6 +1280,13 @@ void IOAccelGarnetSubmitter::releaseTokenOnce() {
 }
 
 bool IOAccelGarnetSubmitter::start(IOService *provider) {
+    // Match IOSurfaceRootUserClient: atomic fOpened/fReleasing/fInFlight and delegated
+    // per-session locks protect all methods; XNU IOUserClientDefaultLocking would otherwise
+    // block IOConnectMapMemory64 behind concurrent TIMELINE_WAIT readers and deadlock.
+    setProperty("IOUserClientDefaultLocking", kOSBooleanFalse);
+    setProperty("IOUserClientDefaultLockingSingleThreadExternalMethod", kOSBooleanFalse);
+    setProperty("IOUserClientDefaultLockingSetProperties", kOSBooleanTrue);
+
     if (!IOAccelSubmitter2::start(provider)) return false;
 
     OSNumber *nLast = OSNumber::withNumber(0ull, 64u);

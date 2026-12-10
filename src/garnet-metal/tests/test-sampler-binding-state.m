@@ -195,7 +195,7 @@ static void VKAPI_CALL destroySampler(VkDevice device, VkSampler sampler,
 
 static void syncMockCoreDevice(void) {
     RDNA4R.coreDev.dev = RDNA4R.dev;
-    RDNA4R.coreDev.lim = RDNA4R.lim;
+    RDNA4R.coreDev.props.limits = RDNA4R.lim;
     RDNA4R.coreDev.vk.create_sampler = createSampler;
     RDNA4R.coreDev.vk.destroy_sampler = destroySampler;
     RDNA4R.coreDev.feats.sampler_anisotropy = RDNA4R.samplerAnisotropy ? true : false;

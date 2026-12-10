@@ -414,6 +414,8 @@ def main():
         parser.error("live mode refuses RADV_DARWIN_MOCK")
     tests_dir = Path(__file__).resolve().parent
     source = tests_dir.parent
+    garnet_src = source.parent / "garnet" / "src"
+    common = common + ["-I", str(garnet_src)]
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     bundle = args.bundle.resolve(strict=True)
@@ -498,7 +500,7 @@ def main():
         executable = out / name
         command = ["/usr/bin/clang", "-arch", "x86_64", "-std=c11",
                    "-Wall", "-Wextra", "-Werror", "-I", str(source),
-                   "-I", str(tests_dir), "-I", str(include)] + list(extra) + [
+                   "-I", str(garnet_src), "-I", str(tests_dir), "-I", str(include)] + list(extra) + [
                        str(tests_dir / (name + suffix)), "-o", str(executable)]
         if not run_case(out, "build-" + name, command, "", env=env,
                         build=True, evidence_class="compile-only"):

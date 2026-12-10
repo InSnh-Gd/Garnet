@@ -847,19 +847,23 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
     [_retained addObject:obj];
 }
 
-- (void)rdna4SyncIOAccelSharedTexture:(RDNA4Texture *)root GM_OBJC_DIRECT {
+- (void)rdna4SyncIOAccelSharedTexture:(RDNA4Texture *)root skipPageon:(BOOL)skipPageon GM_OBJC_DIRECT {
     if (!root || !root->_ioAccelSharedVram || !root->_ios) return;
     if (!_ioAccelSyncedTextures) _ioAccelSyncedTextures = [NSMutableArray array];
     if ([_ioAccelSyncedTextures indexOfObjectIdenticalTo:root] != NSNotFound) return;
     [_ioAccelSyncedTextures addObject:root];
     VkSemaphore wsem = VK_NULL_HANDLE;
     uint64_t wval = 0ull;
-    (void)rdna4_ioaccel_res_sync_seed(root, &wsem, &wval);
+    (void)rdna4_ioaccel_res_sync_seed_ex(root, skipPageon, &wsem, &wval);
     if (wsem != VK_NULL_HANDLE && wval != 0ull) {
         [self rdna4AddExternalTimelineWait:wsem
                                      value:wval
                                      stage:VK_PIPELINE_STAGE_ALL_COMMANDS_BIT];
     }
+}
+
+- (void)rdna4SyncIOAccelSharedTexture:(RDNA4Texture *)root GM_OBJC_DIRECT {
+    [self rdna4SyncIOAccelSharedTexture:root skipPageon:NO];
 }
 
 - (BOOL)rdna4PublishIOAccelSharedWritesWithSyncobj:(uint32_t)syncobjHandle
@@ -1027,7 +1031,7 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
     return YES;
 }
 
-- (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex {
+- (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex skipIoAccelPageon:(BOOL)skipPageon {
     if (!tex) return;
     RDNA4Texture *root = tex;
     while (root && root->_parentTex) root = root->_parentTex;
@@ -1039,8 +1043,12 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
         [_linearInitTextures addObject:root];
     }
     if (root->_ioAccelSharedVram && root->_ios) {
-        [self rdna4SyncIOAccelSharedTexture:root];
+        [self rdna4SyncIOAccelSharedTexture:root skipPageon:skipPageon];
     }
+}
+
+- (void)rdna4TouchLinearTexture:(RDNA4Texture *)tex {
+    [self rdna4TouchLinearTexture:tex skipIoAccelPageon:NO];
 }
 
 - (void)rdna4UseResource:(id)resource usage:(MTLResourceUsage)usage {
@@ -1228,12 +1236,12 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     [_internalCompletedHandlers addObject:[block copy]];
 }
 
-- (void)rdna4IOWritten:(RDNA4Texture *)t {
+- (void)rdna4IOWritten:(RDNA4Texture *)t skipIoAccelPageon:(BOOL)skipPageon {
     if (!t) return;
     if (t->_isView && [t.rootResource isKindOfClass:RDNA4Texture.class]) {
         t = (RDNA4Texture *)t.rootResource;
     }
-    [self rdna4TouchLinearTexture:t];
+    [self rdna4TouchLinearTexture:t skipIoAccelPageon:skipPageon];
     if ([t rdna4BufLinear] && t->_parentBuf && !t->_hostReadOnly) {
         [t->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
         [self rdna4TouchManaged:t->_parentBuf];
@@ -1267,6 +1275,10 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         [_eventFlushed removeObject:t];
         [_eventDirty addObject:t];
     }
+}
+
+- (void)rdna4IOWritten:(RDNA4Texture *)t {
+    [self rdna4IOWritten:t skipIoAccelPageon:NO];
 }
 
 - (BOOL)rdna4RecordWriteback:(RDNA4Texture *)t command:(VkCommandBuffer)cmd forceSync:(BOOL)forceSync GM_OBJC_DIRECT {

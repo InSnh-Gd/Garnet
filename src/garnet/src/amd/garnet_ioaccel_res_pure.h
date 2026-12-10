@@ -88,15 +88,36 @@ constexpr uint64_t align_up_page(uint64_t v) {
                : ((v + (kVramPageSize - 1ull)) & ~(kVramPageSize - 1ull));
 }
 
-// Detect multi-plane / multi-slice IOSurfaces (e.g. NV12/P010) whose backing spans
-// beyond plane 0 (`height * surfBpr`), so single-plane vramPitch expansion never drops chroma.
+// Detect multi-plane / multi-slice IOSurfaces (e.g. NV12/P010) whose SysMem backing spans
+// beyond plane 0 (`align_up_page(height * surfBpr)`), so single-plane vramPitch expansion never drops chroma.
 constexpr bool is_multiplane_iosurface(uint32_t planeCount, uint32_t surfBpr,
                                        uint32_t height, uint64_t sysMemLen) {
     if (planeCount > 1u) return true;
     if (surfBpr != 0u && height != 0u && sysMemLen != 0ull) {
         const uint64_t plane0Bytes = static_cast<uint64_t>(surfBpr) * static_cast<uint64_t>(height);
-        if (plane0Bytes <= 0xFFFFFFFFFFFFFFFFull - kVramPageSize &&
-            sysMemLen > plane0Bytes + kVramPageSize) {
+        const uint64_t plane0Aligned = align_up_page(plane0Bytes);
+        if (plane0Aligned != 0ull &&
+            plane0Aligned <= 0xFFFFFFFFFFFFFFFFull - kVramPageSize &&
+            sysMemLen > plane0Aligned + kVramPageSize) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// VidMemory-side multi-plane check: GarnetVidMemory allocates `align_up_page(align_up_256(surfBpr) * height)`
+// for single-plane 64B/16B-aligned IOSurfaces, so compare against pitched VRAM bytes rather than raw surfBpr.
+constexpr bool is_multiplane_vidmem(uint32_t planeCount, uint32_t surfBpr,
+                                    uint32_t height, uint64_t vidMemLen) {
+    if (planeCount > 1u) return true;
+    if (surfBpr != 0u && height != 0u && vidMemLen != 0ull) {
+        const uint32_t pitch = align_up_256(surfBpr);
+        if (pitch == 0u) return true;
+        const uint64_t plane0VramBytes = static_cast<uint64_t>(pitch) * static_cast<uint64_t>(height);
+        const uint64_t plane0VramAligned = align_up_page(plane0VramBytes);
+        if (plane0VramAligned != 0ull &&
+            plane0VramAligned <= 0xFFFFFFFFFFFFFFFFull - kVramPageSize &&
+            vidMemLen > plane0VramAligned + kVramPageSize) {
             return true;
         }
     }

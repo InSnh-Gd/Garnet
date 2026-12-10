@@ -1181,12 +1181,20 @@ void test_zero_quarantine_producer_wait_and_multiplane() {
     assert(producer_wait_result(false, false, kIoSuccess, true, kIoSuccess, true, kIoSuccess) == kIoSuccess);
     assert(producer_wait_result(true, true, kIoTimeout, true, kIoTimeout, true, kIoTimeout) == kIoSuccess);
 
-    // P1-7: Multi-plane IOSurface guard prevents dropping chroma planes on pageon/pageoff.
+    // Multi-plane IOSurface guard prevents dropping chroma planes while allowing single-plane
+    // 64B/16B-aligned surfaces whose GarnetVidMemory length is padded to align_up_256(surfBpr).
     const uint64_t nv12SmLen = 1920ull * 1080ull + 1920ull * 540ull; // 3,110,400 bytes
     assert(is_multiplane_iosurface(2u, 1920u, 1080u, nv12SmLen));
     assert(is_multiplane_iosurface(0u, 1920u, 1080u, nv12SmLen)); // Caught even when planeCount getter absent!
+    assert(is_multiplane_vidmem(2u, 1920u, 1080u, nv12SmLen));
+    assert(is_multiplane_vidmem(0u, 1920u, 1080u, nv12SmLen));
     assert(!is_multiplane_iosurface(1u, 7680u, 1080u, align_up_page(7680ull * 1080ull)));
     assert(!is_multiplane_iosurface(1u, 12400u, 1800u, align_up_page(12400ull * 1800ull)));
+    // Non-256B resize widths (64B-aligned IOSurfaces) have vmLen = align_up_page(align_up_256(bpr) * h).
+    assert(!is_multiplane_vidmem(1u, 4416u, 700u, align_up_page(4608ull * 700ull)));
+    assert(!is_multiplane_vidmem(0u, 8832u, 1400u, align_up_page(8960ull * 1400ull)));
+    assert(!is_multiplane_vidmem(1u, 5952u, 691u, align_up_page(6144ull * 691ull)));
+    assert(!is_multiplane_vidmem(1u, 4160u, 1025u, align_up_page(4352ull * 1025ull)));
 
     // compute_linear_layout fails closed on multi-plane so slot 62 falls back to legacy SysMem.
     assert(!compute_linear_layout(1920u, 1080u, 1920u, 0u, nv12SmLen, 2u).ok);

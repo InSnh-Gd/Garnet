@@ -973,6 +973,7 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_trace_read_out) == 4096, "rdna4n_trace
 
 #define RDNA4N_IOACCEL_SYNC_F_HAS_SYNCOBJ    (1u << 0)
 #define RDNA4N_IOACCEL_SYNC_F_HAS_TOKEN      (1u << 1)
+#define RDNA4N_IOACCEL_SYNC_F_SKIP_PAGEON    (1u << 2) /* SYNC_SEED only: query fence without SDMA pageon on full overwrite */
 
 #define RDNA4N_IOACCEL_SYNC_F_PAGEON_DONE    (1u << 0)
 #define RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY      (1u << 1)
