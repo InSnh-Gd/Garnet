@@ -6,8 +6,10 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 
 | Document | Purpose |
 | --- | --- |
-| [README.md](../README.md) | Stack overview, supported hardware, installation, prerequisites, and credits |
+| [README.md](../README.md) | Stack overview, supported GPUs, known limits, quick install, and credits |
 | [README.zh-CN.md](../README.zh-CN.md) | Simplified Chinese project README |
+| [INSTALL.md](INSTALL.md) | Step-by-step installation, BootKC vs AuxKC comparison, iGPU notes, troubleshooting, recovery, and `garnetctl` reference |
+| [INSTALL.zh-CN.md](INSTALL.zh-CN.md) | Simplified Chinese installation, recovery, and troubleshooting guide |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Stack architecture diagram, 16-module ownership table, ABI contracts, boot-args, env vars, and hot-path routing |
 | [INVARIANTS.md](INVARIANTS.md) | Subsystem engineering invariants, lock rank hierarchy, historical failure modes, and regression tests |
 | [GLOSSARY.md](../GLOSSARY.md) | Canonical names (`Garnet`, `RDNA4`, `Navi 44`, `Navi 48`), deployment modes, and stack terms |
