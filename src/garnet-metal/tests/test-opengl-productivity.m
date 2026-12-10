@@ -20,16 +20,22 @@
  *     src/garnet-metal/tests/test-opengl-productivity.m -o test-opengl-productivity
  *   ./test-opengl-productivity
  */
+#define GL_SILENCE_DEPRECATION 1
 #import <Cocoa/Cocoa.h>
 #import <OpenGL/OpenGL.h>
+#import <OpenGL/CGLIOSurface.h>
 #import <OpenGL/gl3.h>
-#import <OpenGL/gl.h>
 #import <IOSurface/IOSurface.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern void glBegin(GLenum mode);
+extern void glEnd(void);
+extern void glVertex2f(GLfloat x, GLfloat y);
+extern void glColor4f(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha);
 
 static int g_passed = 0;
 static int g_failed = 0;
@@ -888,7 +894,9 @@ int main(void) {
         }
         [ctx makeCurrentContext];
         printf("GL_VENDOR=%s\nGL_RENDERER=%s\nGL_VERSION=%s\n",
-               glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION));
+               (const char *)glGetString(GL_VENDOR),
+               (const char *)glGetString(GL_RENDERER),
+               (const char *)glGetString(GL_VERSION));
 
         run_case("logic_op_xor_invert", test_logic_op());
         run_case("provoking_vertex_first_vs_last", test_provoking_vertex());
