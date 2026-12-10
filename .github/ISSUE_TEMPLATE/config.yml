@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Discussions & Hardware Q&A
+    url: https://github.com/InSnh-Gd/Garnet/discussions
+    about: Ask general questions, discuss hardware compatibility, or get build help.
+  - name: Project Documentation
+    url: https://github.com/InSnh-Gd/Garnet/blob/main/docs/README.md
+    about: Read installation guides, supported GPUs, architecture docs, and known limits before opening an issue.

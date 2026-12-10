@@ -1,0 +1,35 @@
+name: Feature Request
+description: Propose a new capability, compatibility improvement, or tooling enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or limitation
+      description: Describe the workflow, API, GPU SKU, display setup, or UX gap you are hitting today.
+      placeholder: "What cannot be done today, or what fails/degrades?"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior & use case
+      description: Describe what Garnet should do and how users or apps would interact with it.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Affected components & alternatives considered
+      description: Optional — note affected subsystems (`Garnet.kext`, `GarnetAccel.kext`, `GarnetMetal.bundle`, `Garnet.app` / `garnetctl`, media/audio, Mesa/RADV, `metal2vulkan`) and any alternatives or trade-offs.
+    validations:
+      required: false
+  - type: input
+    id: hardware_context
+    attributes:
+      label: Hardware / macOS context
+      description: Optional — GPU SKU, macOS version, and target application or workload.
+      placeholder: "e.g., RX 9070 XT, macOS 26.x, BootKC Full SIP"
+    validations:
+      required: false

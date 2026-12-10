@@ -1,0 +1,115 @@
+name: Bug Report
+description: Report a crash, black screen, display glitch, or driver issue in Garnet
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please complete every required field so maintainers can reproduce and diagnose the issue across GPU SKUs, BAR configurations, and BootKC/AuxKC setups.
+
+        **Diagnostics are required for driver, display, and crash reports.** Export a diagnostics archive from **Garnet.app -> Status & Denylist** or run:
+        ```sh
+        garnetctl export-diag --out ~/Desktop/garnet-diag.tar.gz
+        ```
+        Attach `garnet-diag.tar.gz` and any relevant `~/Library/Logs/DiagnosticReports/*.ips` or `/Library/Logs/Garnet/` logs directly in the Diagnostics field below.
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction steps & observed behavior
+      description: Describe what happened, what you expected instead, and exact steps to reproduce (cold boot, S3 sleep/wake, display hotplug, specific app, etc.).
+      placeholder: |
+        1. Boot macOS with ...
+        2. Launch ... / connect secondary display ...
+        3. Observed: ...
+        Expected: ...
+    validations:
+      required: true
+  - type: input
+    id: garnet_version
+    attributes:
+      label: Garnet version / commit
+      description: Release tag (e.g., v0.2.5) or git commit SHA.
+      placeholder: "v0.2.5 (or commit SHA)"
+    validations:
+      required: true
+  - type: input
+    id: macos_build
+    attributes:
+      label: macOS version & build (sw_vers)
+      description: Output of `sw_vers` (ProductVersion and BuildVersion).
+      placeholder: "macOS 26.x (Build ...)"
+    validations:
+      required: true
+  - type: dropdown
+    id: gpu_sku
+    attributes:
+      label: GPU SKU
+      options:
+        - Radeon RX 9060 XT (16 GB)
+        - Radeon RX 9060 XT (8 GB)
+        - Radeon RX 9060 (8 GB)
+        - Radeon RX 9070 XT (16 GB)
+        - Radeon RX 9070 (16 GB)
+        - Radeon RX 9070 GRE (12 GB)
+        - Radeon AI PRO R9700 / R9700S (32 GB)
+        - Other (specify in Additional Context)
+    validations:
+      required: true
+  - type: dropdown
+    id: install_mode
+    attributes:
+      label: Install & SIP mode
+      options:
+        - BootKC — Full SIP (0x00000000)
+        - BootKC — FS-SIP / SIP unlocked
+        - AuxKC — /Library/Extensions (SIP 0x0003)
+        - Source / custom build
+    validations:
+      required: true
+  - type: dropdown
+    id: bar_size
+    attributes:
+      label: ReBAR / BAR0 size
+      options:
+        - Full-BAR (8 GiB / 16 GiB / 32 GiB via BIOS ReBAR or GarnetPCIBarCompat.kext)
+        - Small-BAR (256 MiB BAR0)
+        - Unknown
+    validations:
+      required: true
+  - type: textarea
+    id: display_setup
+    attributes:
+      label: Monitor & display connection
+      description: List connector(s) (DP 2.1 / DP 1.4 / HDMI 2.1, single or dual display), resolution, refresh rate, HiDPI scaling, and HDR10 / VRR state.
+      placeholder: "e.g., Display 0: DP 2.1 3840x2160 @ 160Hz, HDR10 on, VRR standby; Display 1: none"
+    validations:
+      required: true
+  - type: textarea
+    id: boot_args_env
+    attributes:
+      label: Custom boot-args or environment variables
+      description: List any non-default `garnet-*` boot arguments or `GARNET_*` environment variables (leave blank if all defaults).
+      placeholder: "None (all defaults)"
+    validations:
+      required: false
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics tarball & crash logs
+      description: |
+        Drag and drop `garnet-diag.tar.gz` (from `garnetctl export-diag --out ~/Desktop/garnet-diag.tar.gz`) and any matching `~/Library/Logs/DiagnosticReports/*.ips` or `/Library/Logs/Garnet/` logs here.
+      placeholder: "Attach garnet-diag.tar.gz and any .ips / kernel panic logs here."
+    validations:
+      required: true
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Pre-submission checklist
+      options:
+        - label: I attached `garnetctl export-diag` output and relevant `.ips` / panic logs (or explained why export was impossible, e.g., early boot hang).
+          required: true
+        - label: I searched existing issues to confirm this is not a duplicate.
+          required: true
+        - label: I am running on a dedicated, recoverable x86_64 macOS system with OpenCore.
+          required: true
