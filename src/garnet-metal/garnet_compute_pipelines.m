@@ -480,8 +480,8 @@ static uint64_t gm_v4_compute_layout_hash(const rdna4x_v4_bind_plan_t *plan, con
     }
 
     BOOL parsedCacheHit = NO;
-    BOOL cachedNeedsDict = NO;
-    BOOL cachedHasRoSlots = NO;
+    bool cachedNeedsDict = false;
+    bool cachedHasRoSlots = false;
     uint32_t cachedRoSlots = 0u;
     if (fnShaStr && metaData.length && !meta) {
         parsedCacheHit = gm_xlate_memcache_get_v4_parsed(
@@ -909,7 +909,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
         }
         const BOOL useDescBuf = _useDescBuf;
         const BOOL captureBinary = (RDNA4R.pipelineBinary && RDNA4R.pm4CacheReady) ? YES : NO;
-        rdna4x_v4_pipeline_flags2_t mlasFlags2;
+        rdna4x_v4_pipeline_flags2_t mlasFlags2 = {0};
         const void *pipeNext = rdna4x_v4_fill_mlas_create_flags2(
             &mlasFlags2, NULL, (_v4Plan.uses_multi_level_rt && RDNA4R.multiLevelRayTracing) ? 1 : 0);
         VkPipelineCreateFlags ciFlags = useDescBuf ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0u;
@@ -959,7 +959,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
             memcpy(pipeKey.spv_sha, _spvSha, sizeof(pipeKey.spv_sha));
             pipeKey.layout_hash = _v4LayoutHash;
             pipeKey.pipeline_flags = (uint64_t)ciFlags |
-                                     mlasFlags2.flags |
+                                     ((pipeNext == &mlasFlags2) ? mlasFlags2.flags : 0ull) |
                                      (useDescBuf ? (UINT64_C(1) << 60) : 0ull) |
                                      (captureBinary ? (UINT64_C(1) << 61) : 0ull) |
                                      (storageAlpha ? (UINT64_C(1) << 62) : 0ull) |
