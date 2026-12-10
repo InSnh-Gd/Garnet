@@ -12,6 +12,9 @@
 #include "garnet_glir_bridge.h"
 #include <dlfcn.h>
 #include <limits.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -624,14 +627,60 @@ GARNET_INTERNAL BOOL rdna4_fn_is_glir(id fn) {
     return (bt == GARNET_BITCODE_TYPE_GLCOREIR || bt == GARNET_BITCODE_TYPE_GLESIR) ? YES : NO;
 }
 
-static GMGlirRuntimeSlot *gm_glir_slot_ensure_locked(uint32_t bitcodeType) {
+static size_t gm_glir_discover_runtime_versions(uint32_t *out, size_t cap) {
+    if (!out || cap == 0u) return 0u;
+    size_t n = 0u;
+    char linkBuf[GARNET_GLIR_PATH_MAX];
+    ssize_t lr = readlink("/System/Library/PrivateFrameworks/GPUCompiler.framework/Versions/Current",
+                          linkBuf, sizeof(linkBuf) - 1u);
+    if (lr > 0 && (size_t)lr < sizeof(linkBuf)) {
+        linkBuf[lr] = '\0';
+        uint32_t ver = 0u;
+        if (garnet_glir_parse_version_from_path(linkBuf, &ver)) {
+            garnet_glir_push_unique_ver(ver, out, cap, &n);
+        }
+    }
+#ifdef __APPLE__
+    const uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0u; i < count && n < cap; ++i) {
+        const char *img = _dyld_get_image_name(i);
+        if (!img) continue;
+        if (strstr(img, "GPUCompiler.framework/Versions/") ||
+            strstr(img, "libGLDPlugin") ||
+            strstr(img, "libGLVMPlugin")) {
+            uint32_t ver = 0u;
+            if (garnet_glir_parse_version_from_path(img, &ver)) {
+                garnet_glir_push_unique_ver(ver, out, cap, &n);
+            }
+        }
+    }
+#endif
+    return n;
+}
+
+static int gm_glir_device_llvm_version(id<MTLFunction> fn) {
+    if (fn && [fn respondsToSelector:@selector(device)]) {
+        id dev = fn.device;
+        SEL sel = sel_registerName("llvmVersion");
+        if (dev && [dev respondsToSelector:sel]) {
+            int v = ((int (*)(id, SEL))objc_msgSend)(dev, sel);
+            if (v >= (int)GARNET_GLIR_MIN_LLVM_VER && v <= (int)GARNET_GLIR_MAX_LLVM_VER) return v;
+        }
+    }
+    return (int)GARNET_GLIR_DEFAULT_LLVM_VER;
+}
+
+static GMGlirRuntimeSlot *gm_glir_slot_ensure_locked(uint32_t bitcodeType, int deviceLlvmVer) {
     unsigned idx = (bitcodeType == GARNET_BITCODE_TYPE_GLESIR) ? 1u : 0u;
     GMGlirRuntimeSlot *slot = &g_glirSlots[idx];
     if (slot->tried) return slot->ready ? slot : NULL;
     slot->tried = YES;
 
-    uint32_t vers[2] = { 0u, 0u };
-    size_t nvers = garnet_glir_candidate_versions((int)GARNET_GLIR_DEFAULT_LLVM_VER, vers);
+    uint32_t discovered[GARNET_GLIR_MAX_PROBE_VERSIONS] = { 0u };
+    const size_t ndisc = gm_glir_discover_runtime_versions(discovered, GARNET_GLIR_MAX_PROBE_VERSIONS);
+    uint32_t vers[GARNET_GLIR_MAX_PROBE_VERSIONS] = { 0u };
+    const size_t nvers = garnet_glir_probe_versions(
+        deviceLlvmVer, discovered, ndisc, vers, GARNET_GLIR_MAX_PROBE_VERSIONS);
     for (size_t i = 0u; i < nvers; ++i) {
         char llvmPath[GARNET_GLIR_PATH_MAX];
         char plugPath[GARNET_GLIR_PATH_MAX];
@@ -681,13 +730,14 @@ GARNET_INTERNAL NSData *rdna4_fn_bitcode_data(id<MTLFunction> fn) {
         return raw;
     }
 
+    const int devLlvmVer = gm_glir_device_llvm_version(fn);
     NSData *lowered = nil;
     pthread_mutex_lock(&g_glirMu);
     id again = objc_getAssociatedObject(fn, &g_glirAirKey);
     if ([again isKindOfClass:NSData.class]) {
         lowered = (NSData *)again;
     } else {
-        GMGlirRuntimeSlot *slot = gm_glir_slot_ensure_locked(bt);
+        GMGlirRuntimeSlot *slot = gm_glir_slot_ensure_locked(bt, devLlvmVer);
         if (slot) {
             uint8_t *outBytes = NULL;
             size_t outLen = 0u;
@@ -868,6 +918,38 @@ GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
+@interface RDNA4AirPointerType : MTLPointerType {
+    MTLDataType _elemType;
+    MTLArgumentAccess _access;
+    NSUInteger _align;
+    NSUInteger _dataSize;
+}
+- (instancetype)initWithElementType:(MTLDataType)elemType access:(MTLArgumentAccess)access
+                          alignment:(NSUInteger)align dataSize:(NSUInteger)dataSize;
+@end
+
+@implementation RDNA4AirPointerType
+- (instancetype)initWithElementType:(MTLDataType)elemType access:(MTLArgumentAccess)access
+                          alignment:(NSUInteger)align dataSize:(NSUInteger)dataSize {
+    self = [super init];
+    if (!self) return nil;
+    _elemType = elemType;
+    _access = access;
+    _align = align ?: 1u;
+    _dataSize = dataSize;
+    return self;
+}
+- (MTLDataType)dataType { return MTLDataTypePointer; }
+- (MTLDataType)elementType { return _elemType; }
+- (MTLArgumentAccess)access { return _access; }
+- (NSUInteger)alignment { return _align; }
+- (NSUInteger)dataSize { return _dataSize; }
+- (BOOL)elementIsArgumentBuffer { return NO; }
+- (MTLStructType *)elementStructType { return nil; }
+- (MTLArrayType *)elementArrayType { return nil; }
+RDNA4_DNR(RDNA4AirPointerType)
+@end
+
 @interface RDNA4AirArgument : MTLArgument {
     NSString *_argName;
     MTLArgumentType _argType;
@@ -878,6 +960,7 @@ GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(
     MTLDataType _argBufDataType;
     NSUInteger _argBufAlign;
     NSUInteger _argBufSize;
+    RDNA4AirPointerType *_argBufPtr;
     MTLTextureType _argTexType;
     MTLDataType _argTexDataType;
     BOOL _argIsDepth;
@@ -904,6 +987,10 @@ GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(
     _argBufDataType = bdt;
     _argBufAlign = bal;
     _argBufSize = bsz;
+    if (tp == MTLArgumentTypeBuffer) {
+        _argBufPtr = [[RDNA4AirPointerType alloc] initWithElementType:bdt access:ac
+                                                            alignment:bal dataSize:bsz];
+    }
     _argTexType = tt;
     _argTexDataType = tdt;
     _argIsDepth = dep;
@@ -915,17 +1002,33 @@ GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(
 - (NSUInteger)index { return _argIndex; }
 - (BOOL)isActive { return _argActive; }
 - (BOOL)isUsed { return _argActive; }
+- (BOOL)isArgument { return YES; }
+- (BOOL)isArray {
+    return (_argTexType == MTLTextureType1DArray ||
+            _argTexType == MTLTextureType2DArray ||
+            _argTexType == MTLTextureType2DMultisampleArray ||
+            _argTexType == MTLTextureTypeCubeArray) ? YES : NO;
+}
 - (NSUInteger)arrayLength { return _argArrayLen; }
 - (MTLDataType)bufferDataType { return _argBufDataType; }
 - (NSUInteger)bufferAlignment { return _argBufAlign; }
 - (NSUInteger)bufferDataSize { return _argBufSize; }
 - (MTLStructType *)bufferStructType { return nil; }
-- (MTLPointerType *)bufferPointerType { return nil; }
+- (MTLPointerType *)bufferPointerType { return _argBufPtr; }
+- (MTLDataType)bufferIndirectArgumentType { return MTLDataTypeNone; }
 - (MTLTextureType)textureType { return _argTexType; }
 - (MTLDataType)textureDataType { return _argTexDataType; }
 - (BOOL)isDepthTexture { return _argIsDepth; }
 - (NSUInteger)threadgroupMemoryAlignment { return _argBufAlign; }
 - (NSUInteger)threadgroupMemoryDataSize { return _argBufSize; }
+- (NSUInteger)indirectConstantAlignment { return 0u; }
+- (NSUInteger)indirectConstantDataSize { return 0u; }
+- (MTLDataType)indirectConstantDataType { return MTLDataTypeNone; }
+- (NSUInteger)imageblockDataSize { return 0u; }
+- (MTLStructType *)imageblockMasterStructMembers { return nil; }
+- (NSUInteger)objectPayloadAlignment { return 0u; }
+- (NSUInteger)objectPayloadDataSize { return 0u; }
+RDNA4_DNR(RDNA4AirArgument)
 @end
 
 @interface RDNA4AirRenderPipelineReflection : MTLRenderPipelineReflection {
@@ -947,12 +1050,26 @@ GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(
 }
 - (NSArray<MTLArgument *> *)vertexArguments { return _vArgs; }
 - (NSArray<MTLArgument *> *)fragmentArguments { return _fArgs; }
+- (NSArray<MTLArgument *> *)vertexBuiltInArguments { return @[]; }
+- (NSArray<MTLArgument *> *)fragmentBuiltInArguments { return @[]; }
+- (NSArray<MTLArgument *> *)tileArguments { return @[]; }
+- (NSArray<MTLArgument *> *)objectArguments { return @[]; }
+- (NSArray<MTLArgument *> *)meshArguments { return @[]; }
 - (NSArray<id<MTLBinding>> *)vertexBindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_vArgs; }
 - (NSArray<id<MTLBinding>> *)fragmentBindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_fArgs; }
+- (NSArray<id<MTLBinding>> *)tileBindings API_AVAILABLE(macos(13.0)) { return @[]; }
+- (NSArray<id<MTLBinding>> *)objectBindings API_AVAILABLE(macos(13.0)) { return @[]; }
+- (NSArray<id<MTLBinding>> *)meshBindings API_AVAILABLE(macos(13.0)) { return @[]; }
+- (NSUInteger)postVertexDumpStride { return 0u; }
+- (NSArray *)postVertexDumpElements { return @[]; }
+- (NSArray *)inferredInputs { return @[]; }
+- (NSArray *)constantSamplerUniqueIdentifiers { return @[]; }
+- (NSArray *)constantSamplerDescriptors { return @[]; }
 - (NSDictionary *)performanceStatistics { return nil; }
 - (GMReflectionFlags)usageFlags { GMReflectionFlags f = { 0 }; return f; }
 - (NSData *)vertexPluginReturnData { return nil; }
 - (NSData *)fragmentPluginReturnData { return nil; }
+RDNA4_DNR(RDNA4AirRenderPipelineReflection)
 @end
 
 @interface RDNA4AirComputePipelineReflection : MTLComputePipelineReflection {
@@ -969,10 +1086,14 @@ GARNET_INTERNAL BOOL rdna4x_list_exported_symbols_for_module(
     return self;
 }
 - (NSArray<MTLArgument *> *)arguments { return _cArgs; }
+- (NSArray<MTLArgument *> *)builtInArguments { return @[]; }
 - (NSArray<id<MTLBinding>> *)bindings API_AVAILABLE(macos(13.0)) { return (NSArray<id<MTLBinding>> *)_cArgs; }
+- (NSArray *)constantSamplerUniqueIdentifiers { return @[]; }
+- (NSArray *)constantSamplerDescriptors { return @[]; }
 - (NSDictionary *)performanceStatistics { return nil; }
 - (GMReflectionFlags)usageFlags { GMReflectionFlags f = { 0 }; return f; }
 - (NSData *)pluginReturnData { return nil; }
+RDNA4_DNR(RDNA4AirComputePipelineReflection)
 @end
 
 static MTLDataType gm_glir_to_mtl_dtype(garnet_glir_data_type_t dt) {
@@ -1801,6 +1922,33 @@ static void gm_render_pair_cache_keys(const char pairSha[65],
     if (fKeyOut) *fKeyOut = [NSString stringWithUTF8String:fHex];
 }
 
+static void gm_audit_render_descriptor_gl_spi(id descriptor) {
+    if (!descriptor) return;
+    if (rdna4x_bool_prop(descriptor, "alphaTestEnabled")) {
+        RDNA4_ONCE("render descriptor requests private alphaTestEnabled SPI; proceeding without fatal refusal");
+    }
+    if (rdna4x_bool_prop(descriptor, "logicOperationEnabled")) {
+        RDNA4_ONCE("render descriptor requests private logicOperationEnabled SPI; proceeding without fatal refusal");
+    }
+    if (rdna4x_bool_prop(descriptor, "pointSmoothEnabled")) {
+        RDNA4_ONCE("render descriptor requests private pointSmoothEnabled SPI; proceeding without fatal refusal");
+    }
+    SEL covSel = sel_registerName("sampleCoverage");
+    if ([descriptor respondsToSelector:covSel]) {
+        float cov = ((float (*)(id, SEL))objc_msgSend)(descriptor, covSel);
+        if (cov >= 0.0f && cov < 1.0f) {
+            RDNA4_ONCE("render descriptor requests private sampleCoverage < 1.0 SPI; proceeding without fatal refusal");
+        }
+    }
+    SEL maskSel = sel_registerName("sampleMask");
+    if ([descriptor respondsToSelector:maskSel]) {
+        uint64_t mask = ((uint64_t (*)(id, SEL))objc_msgSend)(descriptor, maskSel);
+        if (mask != UINT64_MAX) {
+            RDNA4_ONCE("render descriptor requests private sampleMask SPI; proceeding without fatal refusal");
+        }
+    }
+}
+
 GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
                                                      NSData **vsSpv, NSData **fsSpv,
                                                      NSData **vsMetaData, NSData **fsMetaData,
@@ -1811,8 +1959,13 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
     if (fsMetaData) *fsMetaData = nil;
     if (!descriptor) return NO;
 
+    gm_audit_render_descriptor_gl_spi(descriptor);
+    const BOOL rasterEnabled = [descriptor respondsToSelector:@selector(isRasterizationEnabled)]
+        ? rdna4x_bool_prop(descriptor, "isRasterizationEnabled")
+        : YES;
+
     id<MTLFunction> vs = rdna4x_prop(descriptor, "vertexFunction");
-    id<MTLFunction> fs = rdna4x_prop(descriptor, "fragmentFunction");
+    id<MTLFunction> fs = rasterEnabled ? rdna4x_prop(descriptor, "fragmentFunction") : nil;
     if (!vs) {
         if (err) *err = rdna4_err(41, @"render pipeline descriptor missing vertexFunction");
         return NO;
@@ -1902,6 +2055,7 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
     const char *wideEnv = garnet_getenv("GARNET_XLATE_V4_WIDE_BUFFERS");
     if (wideEnv && strcmp(wideEnv, "1") == 0) renderFlags |= RDNA4X_V4_OPT_WIDE_BUFFERS;
     renderFlags = rdna4x_v4_apply_fastpath_env(renderFlags, garnet_getenv("GARNET_NATIVE_FASTPATH"));
+    renderFlags = rdna4x_v4_apply_rasterization_opt(renderFlags, rasterEnabled ? 1 : 0);
 
     NSString *vSha = (vlk && vlk->lsha.length == 64u) ? vlk->lsha : rdna4_fn_sha(vs);
     NSString *fSha = fs ? ((flk && flk->lsha.length == 64u) ? flk->lsha : rdna4_fn_sha(fs)) : nil;

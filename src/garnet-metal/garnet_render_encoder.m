@@ -10,6 +10,7 @@
 #include "garnet_commands_internal.h"
 #include "garnet_pipelines_internal.h"
 #include "garnet_rt_internal.h"
+#include "garnet_gl_surface_pure.h"
 #include <string.h>
 
 @interface RDNA4CommandBuffer (GarnetRenderEncoderCrossTU)
@@ -336,6 +337,9 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     VkImageView _attViews[18];
     BOOL _sampleLocEmitted;
     BOOL _passHasDispAtt;
+    float _lineWidth;
+    float _pointSize;
+    float _alphaTestRef;
 }
 
 + (void)load {
@@ -380,6 +384,9 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     _cull = VK_CULL_MODE_NONE;
     _front = VK_FRONT_FACE_CLOCKWISE;
     _tessFactorScale = 1.0f;
+    _lineWidth = 1.0f;
+    _pointSize = 1.0f;
+    _alphaTestRef = 1.0f;
     _ampCount = 1u;
     _nvp = 1u;
     _nsr = 1u;
@@ -1076,7 +1083,18 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 - (id)device { return _dev; }
 - (NSString *)label { return _lbl; }
 - (void)setLabel:(NSString *)l { _lbl = [l copy]; }
-- (void)setLineWidth:(float)w { (void)w; }
+- (void)setLineWidth:(float)w {
+    float clamped = 1.0f;
+    if (RDNA4R.ok) {
+        clamped = rdna4gl_clamp_line_width(w,
+                                           RDNA4R.coreDev.props.limits.lineWidthRange[0],
+                                           RDNA4R.coreDev.props.limits.lineWidthRange[1]);
+    }
+    _lineWidth = clamped;
+    if (!_ended && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok && RDNA4R.coreDev.cmd_set_line_width) {
+        RDNA4R.coreDev.cmd_set_line_width(_vkCmd, _lineWidth);
+    }
+}
 
 - (void)rdna4EmitDepthStencilState:(VkCommandBuffer)cmd GM_OBJC_DIRECT {
     if (cmd == VK_NULL_HANDLE) return;
@@ -1750,7 +1768,10 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
 - (void)setDepthCleared {}
 - (void)setStencilCleared {}
-- (void)setPointSize:(float)size { (void)size; }
+- (void)setPointSize:(float)size { _pointSize = (size > 0.0f) ? size : 1.0f; }
+- (void)setAlphaTestReferenceValue:(float)value { _alphaTestRef = value; }
+- (void)setClipMode:(NSUInteger)mode { [self setDepthClipMode:(MTLDepthClipMode)mode]; }
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled { (void)enabled; }
 - (void)setPrimitiveRestartEnabled:(BOOL)enabled index:(NSUInteger)index { (void)enabled; (void)index; }
 - (void)setProvokingVertexMode:(NSUInteger)mode { (void)mode; }
 - (void)setViewportTransformEnabled:(BOOL)enabled { (void)enabled; }
@@ -2372,6 +2393,9 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
                 return NO;
             }
             if (eds3) (void)gm_eds3_flush(&RDNA4R.coreDev, cmd, eds3);
+            if (_lineWidth != 1.0f && RDNA4R.coreDev.cmd_set_line_width) {
+                RDNA4R.coreDev.cmd_set_line_width(cmd, _lineWidth);
+            }
         } else {
             if (_boundShaderObj) {
                 (void)gm_so_cmd_unbind_graphics(&RDNA4R.coreDev, cmd);

@@ -39,6 +39,7 @@ static void test_unconditional_v4_and_meta_compat(void) {
     assert(RDNA4X_V4_FEAT_NO_STORAGE_IMAGE_MULTISAMPLE == (UINT64_C(1) << 40));
     assert(RDNA4X_V4_FEAT_DYNAMIC_RENDERING_LOCAL_READ == (UINT64_C(1) << 41));
     assert(RDNA4X_V4_OPT_NATIVE_FASTPATH == (1u << 7));
+    assert(RDNA4X_V4_OPT_RASTERIZATION_DISABLED == (1u << 8));
     /* Default OFF when unset; explicit "1" opts in; explicit "0" clears opt-in bit. */
     assert(rdna4x_v4_apply_fastpath_env(RDNA4X_V4_OPT_RT_CURVES, NULL) == RDNA4X_V4_OPT_RT_CURVES);
     assert(rdna4x_v4_apply_fastpath_env(RDNA4X_V4_OPT_RT_CURVES, "1") ==
@@ -46,6 +47,13 @@ static void test_unconditional_v4_and_meta_compat(void) {
     assert(rdna4x_v4_apply_fastpath_env(
                RDNA4X_V4_OPT_RT_CURVES | RDNA4X_V4_OPT_NATIVE_FASTPATH, "0") ==
            RDNA4X_V4_OPT_RT_CURVES);
+    /* Rasterization flag sets bit 8 only when rasterization is disabled (preserves depth-only passes). */
+    assert(rdna4x_v4_apply_rasterization_opt(RDNA4X_V4_OPT_WIDE_BUFFERS, 1) == RDNA4X_V4_OPT_WIDE_BUFFERS);
+    assert(rdna4x_v4_apply_rasterization_opt(RDNA4X_V4_OPT_WIDE_BUFFERS, 0) ==
+           (RDNA4X_V4_OPT_WIDE_BUFFERS | RDNA4X_V4_OPT_RASTERIZATION_DISABLED));
+    assert(rdna4x_v4_apply_rasterization_opt(
+               RDNA4X_V4_OPT_WIDE_BUFFERS | RDNA4X_V4_OPT_RASTERIZATION_DISABLED, 1) ==
+           RDNA4X_V4_OPT_WIDE_BUFFERS);
     /* WindowServer now translates in-process under ABI v4 unless killed or envDirty. */
     assert(rdna4x_applies(1, 0, 0, 0, 0, 0) == 1);
     assert(rdna4x_applies(1, 0, 0, 0, 1, 0) == 0);

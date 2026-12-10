@@ -12,8 +12,23 @@ extern "C" {
 #define RDNA4GL_MAX_SURFACES 64u
 #define RDNA4GL_NUM_BUFFERS 2u
 #define RDNA4GL_MAX_DIM 16384u
+#define RDNA4GL_ROW_ALIGN 256u
 #define RDNA4GL_CONNECT_TAG 0x47524e5400000000ULL
 #define RDNA4GL_CTRL_GET_BUFFER 0x14u
+
+static inline size_t rdna4gl_aligned_row_bytes(uint32_t width) {
+    if (width == 0u || width > RDNA4GL_MAX_DIM) return 0u;
+    const size_t raw = (size_t)width * 4u;
+    return (raw + (size_t)(RDNA4GL_ROW_ALIGN - 1u)) & ~(size_t)(RDNA4GL_ROW_ALIGN - 1u);
+}
+
+static inline float rdna4gl_clamp_line_width(float requested, float min_width, float max_width) {
+    if (!(requested > 0.0f)) return 1.0f;
+    if (!(min_width > 0.0f) || !(max_width >= min_width)) return 1.0f;
+    if (requested < min_width) return min_width;
+    if (requested > max_width) return max_width;
+    return requested;
+}
 
 typedef struct rdna4gl_slot {
     uint8_t active;

@@ -179,6 +179,27 @@ static void test_pure_surface_table(void) {
           "destroy: retires installed buffers on teardown");
     CHECK(rdna4gl_control_buffer(&t, sc, RDNA4GL_CTRL_GET_BUFFER, 0u) == NULL,
           "destroy: buffer unreachable after destroy");
+
+    // 256-byte linear alignment for IOSurface Path A compatibility.
+    CHECK(rdna4gl_aligned_row_bytes(0u) == 0u, "row_bytes: zero width rejected");
+    CHECK(rdna4gl_aligned_row_bytes(RDNA4GL_MAX_DIM + 1u) == 0u, "row_bytes: oversized width rejected");
+    CHECK(rdna4gl_aligned_row_bytes(1u) == 256u, "row_bytes: 1px aligns up to 256B");
+    CHECK(rdna4gl_aligned_row_bytes(640u) == 2560u && (rdna4gl_aligned_row_bytes(640u) & 255u) == 0u,
+          "row_bytes: 640px aligns to 2560B");
+    CHECK(rdna4gl_aligned_row_bytes(854u) == 3584u && (rdna4gl_aligned_row_bytes(854u) & 255u) == 0u,
+          "row_bytes: 854px aligns up to 3584B (256B multiple)");
+    CHECK(rdna4gl_aligned_row_bytes(RDNA4GL_MAX_DIM) == (size_t)RDNA4GL_MAX_DIM * 4u,
+          "row_bytes: max dim accepted");
+
+    // Line width clamping for Vulkan wideLines and VUID-vkCmdSetLineWidth-lineWidth-00788.
+    CHECK(rdna4gl_clamp_line_width(3.5f, 1.0f, 8.0f) == 3.5f, "line_width: in-range preserved");
+    CHECK(rdna4gl_clamp_line_width(16.0f, 1.0f, 8.0f) == 8.0f, "line_width: clamped to max");
+    CHECK(rdna4gl_clamp_line_width(0.25f, 1.0f, 8.0f) == 1.0f, "line_width: clamped to min");
+    CHECK(rdna4gl_clamp_line_width(4.0f, 1.0f, 1.0f) == 1.0f, "line_width: forced to 1.0 when wideLines off");
+    CHECK(rdna4gl_clamp_line_width(0.0f, 1.0f, 8.0f) == 1.0f, "line_width: zero falls back to 1.0");
+    CHECK(rdna4gl_clamp_line_width(-2.0f, 1.0f, 8.0f) == 1.0f, "line_width: negative falls back to 1.0");
+    CHECK(rdna4gl_clamp_line_width(0.0f / 0.0f, 1.0f, 8.0f) == 1.0f, "line_width: NaN falls back to 1.0");
+    CHECK(rdna4gl_clamp_line_width(2.0f, 0.0f, 0.0f) == 1.0f, "line_width: invalid range falls back to 1.0");
 }
 
 static void test_source_pins(const char *assembled_path, const char *dir) {
@@ -193,7 +214,7 @@ static void test_source_pins(const char *assembled_path, const char *dir) {
               "pin: getSurfaceMode:width:height:forId: implemented");
         CHECK(strstr(asm_src, "- (void)commitAndHold { [self commit]; }") != NULL,
               "pin: commitAndHold implemented");
-        CHECK(strstr(asm_src, "- (void)setLineWidth:(float)w { (void)w; }") != NULL,
+        CHECK(strstr(asm_src, "- (void)setLineWidth:(float)w") != NULL,
               "pin: setLineWidth: implemented");
         CHECK(strstr(asm_src, "if (self && !rdna4_is_ws()) rdna4_gl_surfaces_install();") != NULL,
               "pin: rdna4_gl_surfaces_install wired outside WindowServer");

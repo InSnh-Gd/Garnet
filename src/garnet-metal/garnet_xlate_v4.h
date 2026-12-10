@@ -96,8 +96,9 @@
 #define RDNA4X_V4_OPT_RT_CURVES          (1u << 3)
 #define RDNA4X_V4_OPT_RT_MOTION          (1u << 4)
 #define RDNA4X_V4_OPT_RT_IFT             (1u << 5)
-#define RDNA4X_V4_OPT_NO_FOLD_MATMUL2D   (1u << 6)
-#define RDNA4X_V4_OPT_NATIVE_FASTPATH    (1u << 7)
+#define RDNA4X_V4_OPT_NO_FOLD_MATMUL2D        (1u << 6)
+#define RDNA4X_V4_OPT_NATIVE_FASTPATH         (1u << 7)
+#define RDNA4X_V4_OPT_RASTERIZATION_DISABLED  (1u << 8)
 
 static inline uint32_t rdna4x_v4_apply_fastpath_env(uint32_t opts, const char *envVal) {
     if (envVal && strcmp(envVal, "0") == 0) {
@@ -107,6 +108,13 @@ static inline uint32_t rdna4x_v4_apply_fastpath_env(uint32_t opts, const char *e
         return opts | RDNA4X_V4_OPT_NATIVE_FASTPATH;
     }
     return opts;
+}
+
+static inline uint32_t rdna4x_v4_apply_rasterization_opt(uint32_t opts, int rasterization_enabled) {
+    if (!rasterization_enabled) {
+        return opts | RDNA4X_V4_OPT_RASTERIZATION_DISABLED;
+    }
+    return opts & ~RDNA4X_V4_OPT_RASTERIZATION_DISABLED;
 }
 
 #define RDNA4X_V4_RT_PROFILE_TRIANGLE_SINGLE    (1u << 0)
