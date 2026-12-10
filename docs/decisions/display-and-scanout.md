@@ -58,7 +58,7 @@ Hold `feat/disp-vram-flip` (`1866655b`) out of `0.2.6` and target **`0.2.7`**, k
 
 ## 3. AGDC `0x711` Hardware Pipeline Capabilities: Separate Safe Capabilities from Uncalibrated Color Matrices
 
-- **Status**: `GammaArray 0x2` active; `CursorArray 0x8000` deferred / gated (`UNTESTED / RELEASE-BLOCKING`, kill-switch `garnet-agdc-cursor=0`); `CSCArray 0x1` & `DegammaArray 0x4` isolated on `feat/agdc-dpp-color` for `0.2.7`
+- **Status**: `GammaArray 0x2` active; `CursorArray 0x8000` removed from `0.2.6` (zeroed pending `IOPresentment` `0x8000` disassembly); `CSCArray 0x1` & `DegammaArray 0x4` isolated on `feat/agdc-dpp-color` for `0.2.7`
 - **Date**: 2026-12-10
 - **Repos**: `Garnet` (`src/garnet/src/dcn/agdc_types.h`, `src/garnet/src/dcn/dcn41_gamma_hw.{hpp,cpp}`)
 
@@ -67,7 +67,7 @@ Hold `feat/disp-vram-flip` (`1866655b`) out of `0.2.6` and target **`0.2.7`**, k
 
 ### Decision
 - **Keep `type = 0x2` (`GammaArray`, 256-entry 16-bit LUT matching `dcn41_gamma_hw`) active** (`b10f3daf`): its layout matches the disassembled `IOPresentment` gamma parser at `0x7ff815998a30` (count `@+0x08`, entry stride `0x32c`, plane mask `@+0x10`, `1.0f` `@+0x18`, cap bit `0x2000` `@+0x1c`, entry count `@+0x24`, range `@+0x2c/+0x30`). Verify live that `fbTelemetryRecordGamma` (`GarnetPrimaryFbCore.cpp:2002`) still increments on Night Shift and ColorSync changes, and plan 2-segment gamma in `0.2.7` to eliminate 10-bit panel banding.
-- **Defer / gate `type = 0x8000` (`CursorArray`)** (`3ced94ac`, `agdc_types.h:421-428`, `flags=0xe5`, `max=128`): DCN 4.01 supports a 256×256 hardware cursor, `perform_inner` currently honors only `kDirtyPlane0`, and no `IOPresentment` `0x8000` parser disassembly artifact exists yet. Mark `CursorArray 0x8000` **UNTESTED / RELEASE-BLOCKING** behind a `garnet-agdc-cursor=0` kill-switch (or defer advertising it) until `IOPresentment` `0x8000` struct offsets are disassembled and live-verified (cursor visibility/movement, large accessibility cursor, `setCursorImage`/`setCursorState` counters).
+- **Remove `type = 0x8000` (`CursorArray`) from `0.2.6`** (originally prototyped in `3ced94ac` with `flags=0xe5`, `max=128`; removed in the Opus kernel hardening pass): DCN 4.01 supports a 256x256 hardware cursor, `perform_inner` currently honors only `kDirtyPlane0`, and no `IOPresentment` `0x8000` parser disassembly artifact exists yet. Leave `0x8000` zeroed until `IOPresentment` `0x8000` struct offsets are disassembled and live-verified (cursor visibility/movement, large accessibility cursor, `setCursorImage`/`setCursorState` counters).
 - **Do not advertise `type = 0x1` (`CSCArray`) or `type = 0x4` (`DegammaArray`) in `0.2.6`**: keep the prototype isolated on `feat/agdc-dpp-color` until all `0.2.7` prerequisites are satisfied:
   1. Disassemble `IOPresentment` parser layouts for `0x1` CSC (`+0x440`), `0x4` Degamma (`+0x3718`), and 2-segment gamma (segment-2 count `0x200`), documenting stride, types, and range fields.
   2. Confirm `IOAccelDisplayPipeTransaction2` dirty bits and payload offsets for CSC/Degamma/Gamma (`perform_inner` currently honors `kDirtyPlane0` only).
@@ -99,4 +99,4 @@ Activating DCN VRR timing immediately on boot blocked FAMS2 MCLK downclocking (`
 
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation (`c7ea4958`, `1a6784fb`, `27250660`, `b10f3daf`, `3ced94ac`, `feat/disp-vram-flip`, `feat/agdc-dpp-color`).
-- `2026-12-10`: Recorded Opus static audit findings: held `feat/disp-vram-flip` (`1866655b`) out of `0.2.6` for `0.2.7` (three P0 blockers and four hardening items), gated `CursorArray 0x8000` (`3ced94ac`) as `UNTESTED / RELEASE-BLOCKING` pending `IOPresentment` `0x8000` disassembly, and documented `0.2.7` AGDC CSC/Degamma/2-segment gamma prerequisites.
+- `2026-12-10`: Recorded Opus static audit findings: held `feat/disp-vram-flip` (`1866655b`) out of `0.2.6` for `0.2.7` (three P0 blockers and four hardening items), removed unverified `CursorArray 0x8000` (`3ced94ac`) from `0.2.6` pending `IOPresentment` `0x8000` disassembly, and documented `0.2.7` AGDC CSC/Degamma/2-segment gamma prerequisites.
