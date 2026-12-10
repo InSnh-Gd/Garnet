@@ -1,5 +1,5 @@
 /*
- * gm_shader_object.h - Pure C11 VK_EXT_shader_object per-stage lifecycle,
+ * gm_shader_object.h - VK_EXT_shader_object per-stage lifecycle,
  * disk-cacheable VK_SHADER_CODE_TYPE_BINARY_EXT fast-reload, linked-stage fallback,
  * and complete VK_EXT_extended_dynamic_state3 bitmask dirty-tracked emission table.
  *

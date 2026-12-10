@@ -1,5 +1,5 @@
 /*
- * gm_shader_xlate.c - Pure C11 implementation of SPIR-V reflection, Tier-2 memcache,
+ * gm_shader_xlate.c - Implementation of SPIR-V reflection, Tier-2 memcache,
  * Seatbelt-safe atomic disk cache, WindowServer hot-swap state machine, and
  * persistent worker-pool + 64-slot coalescer coordinator.
  */

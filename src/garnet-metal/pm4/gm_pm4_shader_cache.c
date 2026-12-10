@@ -17,7 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* ---- Pure C11 FIPS 180-4 SHA-256 ---- */
+/* ---- FIPS 180-4 SHA-256 ---- */
 typedef struct {
     uint32_t state[8];
     uint64_t bitlen;

@@ -1,5 +1,5 @@
 /*
- * gm_command_sched.h - Pure C11 command buffer scheduler: bounded multi-CB
+ * gm_command_sched.h - command buffer scheduler: bounded multi-CB
  * pipelining (16-deep compute/app, 4-deep WindowServer, 1-deep serial kill-switch),
  * superseded dispCopyVk elision, strict FIFO completion, timeline semaphores,
  * CB-scoped Managed dirty upload filtering (+ fail-closed indirect fallback), narrowed

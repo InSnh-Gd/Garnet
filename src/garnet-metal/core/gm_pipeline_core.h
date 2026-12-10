@@ -1,5 +1,5 @@
 /*
- * gm_pipeline_core.h - Pure C11 pipeline core: flat C11 PSO state structs, 256-entry
+ * gm_pipeline_core.h - Pipeline core: flat PSO state structs, 256-entry
  * Render PSO LRU, C11 open-addressing compute specialization hash table, device-wide
  * GPL & GRBA cache merge, graphics-only opt-in async PSO, WS pre-warm planner, and
  * native CoreML/MPS/MPSGraph WMMA dispatch hook (FP16/BF16/INT8 default ON, FP32 modes).

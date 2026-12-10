@@ -1,5 +1,5 @@
 /*
- * gm_managed_lifecycle.h - Pure C11 BDA-safe adaptive dual-copy Managed buffer
+ * gm_managed_lifecycle.h - BDA-safe adaptive dual-copy Managed buffer
  * lifecycle and 85%/70% hysteresis idle VRAM shadow-demotion engine.
  */
 #ifndef GARNET_METAL_CORE_GM_MANAGED_LIFECYCLE_H

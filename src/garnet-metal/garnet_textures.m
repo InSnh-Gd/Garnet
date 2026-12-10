@@ -2193,7 +2193,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
     }
 
     /* 2. Zero-copy linear host-pointer import when page-aligned and format supports linear tiling.
-     * Compute-writable (MTLTextureUsageShaderWrite) and RenderTarget IOSurfaces take Path 3
+     * Compute-writable (MTLTextureUsageShaderWrite) and RenderTarget IOSurfaces take host_import
      * (OPTIMAL VRAM + staging + writeback) so shader writes don't fail or miss host publication. */
     if (!boundSpecial && cacheFmt && RDNA4R.ok && RDNA4R.coreDev.feats.external_memory_host &&
         _fmt && !(_fmt->flags & RDNA4F_BC) && !rdna4_fmt_ds(_pf) &&

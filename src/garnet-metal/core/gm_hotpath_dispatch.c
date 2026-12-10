@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * gm_hotpath_dispatch.c - Pure-C11 unified hot-path routing, ordered CB
+ * gm_hotpath_dispatch.c - unified hot-path routing, ordered CB
  * commit segmentation (RADV <-> PM4 <-> RADV), retired-serial IB ring
  * allocation, fail-closed VK_KHR_pipeline_binary / ELF64 ingestion, serial
  * retirement, and KGQ-to-RADV state handoff implementation.

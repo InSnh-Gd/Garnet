@@ -1,5 +1,5 @@
 /*
- * gm_vk_device.h - Pure C11 Vulkan 1.3/1.4 device lifecycle, FSR 4.1 feature negotiation,
+ * gm_vk_device.h - Vulkan 1.3/1.4 device lifecycle, FSR 4.1 feature negotiation,
  * Dual-BAR VRAM policy, Seatbelt-safe async VkPipelineCache persistence, T1 + feedback
  * telemetry, and device-lost quarantine.
  */

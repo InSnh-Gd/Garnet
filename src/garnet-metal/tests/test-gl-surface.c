@@ -180,7 +180,7 @@ static void test_pure_surface_table(void) {
     CHECK(rdna4gl_control_buffer(&t, sc, RDNA4GL_CTRL_GET_BUFFER, 0u) == NULL,
           "destroy: buffer unreachable after destroy");
 
-    // 256-byte linear alignment for IOSurface Path A compatibility.
+    // 256-byte linear alignment for IOSurface ioaccel_vram compatibility.
     CHECK(rdna4gl_aligned_row_bytes(0u) == 0u, "row_bytes: zero width rejected");
     CHECK(rdna4gl_aligned_row_bytes(RDNA4GL_MAX_DIM + 1u) == 0u, "row_bytes: oversized width rejected");
     CHECK(rdna4gl_aligned_row_bytes(1u) == 256u, "row_bytes: 1px aligns up to 256B");

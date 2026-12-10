@@ -1,5 +1,5 @@
 /*
- * gm_gate_policy.h - Pure C11 process admission, Seatbelt latch, denylist/kill-file
+ * gm_gate_policy.h - process admission, Seatbelt latch, denylist/kill-file
  * evaluation, WindowServer M4EX06 isolation, 'GRNT' handshake probe, CoreImage env,
  * and shader dump ACL policy.
  */

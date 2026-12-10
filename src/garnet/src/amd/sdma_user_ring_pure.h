@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * Pure C11/C++11 shared contract, ABI payloads, multi-SKU slot state machine,
+ * Shared C/C++ shared contract, ABI payloads, multi-SKU slot state machine,
  * packet encoders, and cross-queue dependency validators for User-Space SDMA
  * Transfer Rings & Async DMA.
  */

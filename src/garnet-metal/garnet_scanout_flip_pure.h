@@ -1,5 +1,5 @@
 /*
- * garnet_scanout_flip_pure.h - Pure C11 state, geometry, slot selection, and
+ * garnet_scanout_flip_pure.h - state, geometry, slot selection, and
  * fail-closed fallback decisions for zero-copy DCN scanout flips via
  * radv_darwin_scanout_*.
  */

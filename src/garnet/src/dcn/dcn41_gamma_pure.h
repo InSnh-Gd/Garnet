@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet contributors
 //
-// dcn41_gamma_pure.h: Pure C11 fixed-point DCN 4.1 hardware gamma (MPCC_OGAM)
+// dcn41_gamma_pure.h: fixed-point DCN 4.1 hardware gamma (MPCC_OGAM)
 // and post-CSC color matrix (CM_POST_CSC) encoder and per-pipe state machine.
 //
 // Strictly for macOS ColorSync ICC / Night Shift / IOFramebuffer::setGammaTable

@@ -1,5 +1,5 @@
 /*
- * gm_managed_lifecycle.c - Pure C11 implementation of BDA-safe adaptive dual-copy
+ * gm_managed_lifecycle.c - Implementation of BDA-safe adaptive dual-copy
  * Managed buffers and 85%/70% hysteresis idle VRAM shadow-demotion.
  */
 #include "gm_managed_lifecycle.h"

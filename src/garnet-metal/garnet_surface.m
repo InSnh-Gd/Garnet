@@ -238,7 +238,7 @@ static BOOL gm_surface_ensure_init(void) {
         gm_shadow_fence_cache_init(&g_shadowFences, &RDNA4P.core, NULL,
                                    gm_shadow_fence_import_cb, gm_shadow_fence_destroy_cb);
 
-        /* Resolve RADV same-session GRNT call symbol once RADV is open (used by Path A sync). */
+        /* Resolve RADV same-session GRNT call symbol once RADV is open (used by ioaccel_vram sync). */
         void *radvLib = gm_scanout_radv_dlhandle();
         g_radvRdna4nCall = (gm_radv_rdna4n_call_fn)dlsym(radvLib, "radv_darwin_rdna4n_call");
 
@@ -584,7 +584,7 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
                                            &cachedWriteGen) &&
             vsId != 0ull && optImg != VK_NULL_HANDLE) {
             if (wantShaderWrite && !cachedHasStorage) {
-                /* Fail closed to Path 3 when caller requests ShaderWrite on a non-storage slot;
+                /* Fail closed to host_import when caller requests ShaderWrite on a non-storage slot;
                  * keep needs_read_barrier armed since this wrapper was not attached. */
                 rdna4_vs_flush_one(vsId);
                 gm_vs_cache_put(&g_vsCache, vsId);
@@ -827,7 +827,7 @@ GARNET_INTERNAL BOOL rdna4_linimg_acquire_hostptr_ex(IOSurfaceRef surface, uint3
     if (vk->create_image(RDNA4R.dev, &ici, NULL, &img) != VK_SUCCESS) return NO;
 
     /* Verify linear subresource layout matches the IOSurface plane pitch & zero offset exactly;
-     * otherwise reject so caller falls back safely to Path 3 (OPTIMAL VRAM + staging). */
+     * otherwise reject so caller falls back safely to host_import (OPTIMAL VRAM + staging). */
     if (!vk->get_image_subresource_layout) {
         if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
         return NO;

@@ -1,5 +1,5 @@
 /*
- * gm_binding_encode.c - Pure C11 implementation of ABI v4 stage packing, Set-1
+ * gm_binding_encode.c - Implementation of ABI v4 stage packing, Set-1
  * fence-gated bindless heap recycling, draw-state & backing_gen dedupe cache,
  * continuation LOAD_OP suppression, and read-only NoCopy checks.
  */

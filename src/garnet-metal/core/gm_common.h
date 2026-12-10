@@ -514,7 +514,7 @@ static inline uint64_t gm_fnv1a64(const void *data, size_t len) {
     return gm_fnv1a64_update(UINT64_C(0xcbf29ce484222325), data, len);
 }
 
-/* Pure-C11 FIPS 180-4 SHA-256 (zero external crypto dependencies). */
+/* FIPS 180-4 SHA-256 (zero external crypto dependencies). */
 typedef struct {
     uint32_t state[8];
     uint64_t bitlen;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # build.sh - Modular build script for GarnetMetal.bundle.
 # Compatible with both zsh (invoked by tools/rdna4/build-all.sh) and bash.
-# Compiles the Pure C11 Core and PM4 modules alongside the GarnetMetal
+# Compiles the Core C and PM4 modules alongside the GarnetMetal
 # Objective-C compilation units, stages Contents/Resources/{libvulkan_radeon,
 # libgarnetxlate}.dylib + spvcache + optional Contents/MacOS/libgarnetvt.dylib,
 # and produces build/GarnetMetal.bundle + build/GarnetMetal.bundle.tar.

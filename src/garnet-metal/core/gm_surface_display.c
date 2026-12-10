@@ -1,5 +1,5 @@
 /*
- * gm_surface_display.c - Pure C11 implementation of CRC32, IOSurface import cache,
+ * gm_surface_display.c - Implementation of CRC32, IOSurface import cache,
  * WindowServer OPTIMAL hi-pool VRAM surface cache, alias detection, resource ledger,
  * and multi-slot scanout flip with adaptive condvar Present Hold.
  */

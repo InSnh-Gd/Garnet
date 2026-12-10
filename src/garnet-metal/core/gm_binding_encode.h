@@ -1,5 +1,5 @@
 /*
- * gm_binding_encode.h - Pure C11 ABI v4 Set-0 packing, Set-1 fence-gated bindless
+ * gm_binding_encode.h - ABI v4 Set-0 packing, Set-1 fence-gated bindless
  * heap slot recycling, draw-state dirty-mask & backing_gen deduplication cache,
  * push-constant dedupe, continuation LOAD_OP_LOAD suppression, and read-only NoCopy checks.
  */

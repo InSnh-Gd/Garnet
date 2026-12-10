@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * gm_hotpath_dispatch.h - Unified pure-C11 runtime router coordinating modern
+ * gm_hotpath_dispatch.h - Unified C runtime router coordinating modern
  * RADV graphics (dynamic rendering, shader objects + EDS3, descriptor buffers,
  * memoryless attachments), native GFX12 compute PM4 (dedicated compute queue),
  * and native GFX12 WS2D PM4 (Compute-2D and KGQ paths) with ordered per-CB

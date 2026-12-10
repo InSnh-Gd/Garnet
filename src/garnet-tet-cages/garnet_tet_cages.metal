@@ -13,7 +13,7 @@ struct GarnetTetCell {
     uint v[4];
 };
 
-/* Row-major 3x4 affine matrix matching C11 garnet_tet_mat3x4_t. */
+/* Row-major 3x4 affine matrix matching garnet_tet_mat3x4_t. */
 struct GarnetTetMat3x4 {
     float m[12];
 };

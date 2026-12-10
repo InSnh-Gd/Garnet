@@ -1,5 +1,5 @@
 /*
- * gm_shader_object.c - Pure C11 VK_EXT_shader_object + VK_EXT_extended_dynamic_state3
+ * gm_shader_object.c - VK_EXT_shader_object + VK_EXT_extended_dynamic_state3
  * implementation with binary disk caching, linked-stage fallback, and dirty-tracked state.
  *
  * SPDX-License-Identifier: MIT

@@ -1,4 +1,4 @@
-// garnet_xlate_v4_bind.h - Pure-C11 ABI v4 Vulkan PSO, Set-1 Bindless Heap,
+// garnet_xlate_v4_bind.h - ABI v4 Vulkan PSO, Set-1 Bindless Heap,
 // PushConstant/ArgumentTable spill packer, and dynamic SpecKey binder.
 // Zero macOS/ObjC headers so Linux host tests and live Lavapipe Vulkan execution
 // tests exercise the exact production binder logic used by GarnetMetal on macOS.

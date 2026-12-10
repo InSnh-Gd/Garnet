@@ -1,5 +1,5 @@
 /*
- * gm_states_residency.h - Pure C11 hardware sampler deduplication & budget accounting,
+ * gm_states_residency.h - hardware sampler deduplication & budget accounting,
  * depth-stencil Vulkan state conversion, and immutable residency-set snapshots.
  */
 #ifndef GARNET_METAL_CORE_GM_STATES_RESIDENCY_H

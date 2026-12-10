@@ -686,7 +686,7 @@ static void test_ext_wait_list_and_ioaccel_publish_policy(void) {
     assert(rdna4mtl4_ioaccel_publish_on_retire(true, false, true));
     /* Faulted recording never publishes dirty write to kernel. */
     assert(!rdna4mtl4_ioaccel_publish_on_retire(true, false, false));
-    /* No written Path A textures: never publishes. */
+    /* No written ioaccel_vram textures: never publishes. */
     assert(!rdna4mtl4_ioaccel_publish_on_submit(false, false, 42u, 7ull));
     assert(!rdna4mtl4_ioaccel_publish_on_retire(false, false, true));
 }

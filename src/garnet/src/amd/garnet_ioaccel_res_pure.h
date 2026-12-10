@@ -35,7 +35,7 @@ constexpr bool ioaccel_res_can_probe(bool bootOn, bool gpuHung, ProbeState probe
 
 // Advertise RDNA4N_CAP_IOACCEL_RES during kUnprobed/kProbing/kValid (withheld when
 // garnet-ioaccel-res=0, GPU hung, or kFailed) so early daemons like WindowServer
-// that cache GET_INFO once at device init still enter Path A once kValid latches.
+// that cache GET_INFO once at device init still enter ioaccel_vram once kValid latches.
 constexpr bool ioaccel_res_cap_advertised(bool bootOn, bool gpuHung, ProbeState probeState) {
     return ioaccel_res_can_probe(bootOn, gpuHung, probeState);
 }

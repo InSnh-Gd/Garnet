@@ -1,5 +1,5 @@
 /*
- * gm_dynamic_render.h - Pure C11 VK_KHR_dynamic_rendering, VK_KHR_unified_image_layouts,
+ * gm_dynamic_render.h - VK_KHR_dynamic_rendering, VK_KHR_unified_image_layouts,
  * VK_KHR_dynamic_rendering_local_read, and MTLStorageModeMemoryless planning helpers.
  *
  * SPDX-License-Identifier: MIT

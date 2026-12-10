@@ -1690,7 +1690,7 @@ static void gm_sync_radv_facade_from_core(void) {
     gm_hex_encode(d->props.pipelineCacheUUID, VK_UUID_SIZE, uuidHex);
     snprintf(RDNA4R.radvUuid8, sizeof(RDNA4R.radvUuid8), "%.8s", uuidHex);
 
-    /* Startup RADV VK_IMAGE_TILING_LINEAR format capability probe for IOAccelResource2 Path A. */
+    /* Startup RADV VK_IMAGE_TILING_LINEAR format capability probe for IOAccelResource2 ioaccel_vram. */
     uint32_t linMask = 0u;
     if (d->ok && d->pd != VK_NULL_HANDLE &&
         d->vk.get_pd_image_format_properties && d->vk.get_pd_format_properties) {

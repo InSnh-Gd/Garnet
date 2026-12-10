@@ -1,5 +1,5 @@
 /*
- * gm_states_residency.c - Pure C11 implementation of hardware sampler deduplication,
+ * gm_states_residency.c - Implementation of hardware sampler deduplication,
  * budget accounting, depth-stencil Vulkan state conversion, and residency snapshots.
  */
 #include "gm_states_residency.h"

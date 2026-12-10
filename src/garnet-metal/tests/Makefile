@@ -99,7 +99,7 @@ ASSEMBLED_TESTS := \
   test-ioalias \
   test-texdesc
 
-# Host tests that link against the compiled Pure C11 Core modules (core/gm_*.c).
+# Host tests that link against the compiled C Core modules (core/gm_*.c).
 CORE_LINK_TESTS := \
   $(CORE_TESTS) \
   test-cienv \

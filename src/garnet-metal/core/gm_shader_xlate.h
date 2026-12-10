@@ -1,5 +1,5 @@
 /*
- * gm_shader_xlate.h - Pure C11 ABI v4 libgarnetxlate loader, cached opaque module
+ * gm_shader_xlate.h - ABI v4 libgarnetxlate loader, cached opaque module
  * handles, 64 MiB-stack worker pool & 64-slot coalescer, Seatbelt-safe atomic disk
  * cache & Tier-2 memcache, SPIR-V binary reflection, and WindowServer hot-swap state machine.
  */

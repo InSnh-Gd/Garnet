@@ -1,5 +1,5 @@
 /*
- * gm_render_compute_encode.c - Pure C11 implementation of occlusion query pool,
+ * gm_render_compute_encode.c - Implementation of occlusion query pool,
  * Metal 4 Suspending/Resuming pass-chain lowering, render/compute/blit recording,
  * integrated WMMA dispatch hook, Private indirect dispatch, and NoCopy read-only guards.
  */

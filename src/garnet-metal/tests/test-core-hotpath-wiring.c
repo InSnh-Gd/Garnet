@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 Garnet Contributors.
  *
- * test-core-hotpath-wiring.c - Pure-C11 integration tests for unified hot-path
+ * test-core-hotpath-wiring.c - integration tests for unified hot-path
  * dispatch: modern RADV graphics (dynamic rendering, unified layouts, local read,
  * shader objects + EDS3, descriptor buffers, memoryless), native GFX12 compute PM4
  * (+ VK_KHR_pipeline_binary ingestion & dedicated compute queue enforcement),

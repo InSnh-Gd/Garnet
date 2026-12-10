@@ -1,5 +1,5 @@
 /*
- * gm_pipeline_core.c - Pure C11 pipeline core: C11 open-addressing compute
+ * gm_pipeline_core.c - Pipeline core: open-addressing compute
  * specialization hash table, 256-entry Render PSO LRU, GPL/GRBA cache merge,
  * graphics-only opt-in async PSO, WS pre-warm planner, and CoreML/MPS WMMA hook.
  */

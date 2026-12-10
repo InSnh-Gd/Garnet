@@ -1,6 +1,6 @@
 /*
  * mock_vk_device.h - Deterministic in-process Mock VkDevice harness for Linux
- * ASan+UBSan testing of GarnetMetal pure-C11 core modules.
+ * ASan+UBSan testing of GarnetMetal C core modules.
  *
  * Tracks every allocated and destroyed Vulkan handle to assert zero handle leaks
  * and zero double-frees/UAF on teardown, simulates DEVICE_LOCAL VRAM vs cached GTT

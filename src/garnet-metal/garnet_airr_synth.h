@@ -1,5 +1,5 @@
 /*
- * garnet_airr_synth.h - Pure C11 LLVM AIR bitcode !air.kernel metadata extractor
+ * garnet_airr_synth.h - LLVM AIR bitcode !air.kernel metadata extractor
  * and Apple AIRR (0.4.0) flatbuffer synthesizer.
  *
  * Used by RDNA4ReflectionCompiler when a Metal function (such as an OpenCL-on-Metal

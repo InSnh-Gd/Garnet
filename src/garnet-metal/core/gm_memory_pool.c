@@ -1,5 +1,5 @@
 /*
- * gm_memory_pool.c - Pure C11 implementation of slab sub-allocator, dedicated
+ * gm_memory_pool.c - Implementation of slab sub-allocator, dedicated
  * DEVICE_LOCAL VRAM counter, fence-ordered deferred retirement, logical heap
  * allocator, MTLHeapTypeAutomatic VRAM vs cached-GTT routing, and NoCopy validation.
  */

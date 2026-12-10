@@ -803,7 +803,7 @@ static void test_class2_storage_barrier_leak_fix_and_pressure_caps(void) {
     }
     assert(vc.class2_vram_bytes == (512ull << 20));
 
-    /* 9th 64 MiB Class 2 surface fails closed (OOM -> Path 3) because all 8 resident entries are dirty
+    /* 9th 64 MiB Class 2 surface fails closed (OOM -> host_import) because all 8 resident entries are dirty
      * and sync admission NEVER flushes dirty entries on ws_main_thread! */
     assert(gm_vs_cache_observe_and_bind(&vc, 4108u, 4096u, 2048u, GM_PF_RGBA16Float,
                                         "HDRProcessor", 3000ull, &img, &vs_id) == VK_INCOMPLETE);
@@ -1389,7 +1389,7 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
         assert(!gm_ioaccel_tex_preflight_ok(&t));
     }
 
-    /* 4. Planar YUV (NV12 / P010) and out-of-range planes MUST reject to Path 3 standin. */
+    /* 4. Planar YUV (NV12 / P010) and out-of-range planes MUST reject to host_import standin. */
     {
         gm_ioaccel_tex_preflight_t t = valid;
         t.plane_count = 2u; t.plane = 0u;
@@ -1412,7 +1412,7 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
         assert(!gm_ioaccel_tex_preflight_ok(&t));
 
         /* Sub-rect descriptor wraps (width < plane_width or height < plane_height)
-         * and missing plane dimensions MUST reject to Path 3 standin so Path A never
+         * and missing plane dimensions MUST reject to host_import standin so ioaccel_vram never
          * sends cropped dimensions to kernel IOACCEL_RES_IMPORT / pageon / pageoff. */
         t = valid;
         t.width = 32u; /* 32 < plane_width 64 */
@@ -1492,7 +1492,7 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
         assert(!gm_ioaccel_tex_preflight_ok(&t));
     }
 
-    /* 8. Path A deferred teardown ordering: views & image destroy strictly before vkFreeMemory cb. */
+    /* 8. ioaccel_vram deferred teardown ordering: views & image destroy strictly before vkFreeMemory cb. */
     {
         mock_vk_state_t mock;
         mock_vk_init(&mock);
@@ -1545,7 +1545,7 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
         mock_vk_destroy(&mock);
     }
 
-    /* 9. Source-order pin: Path A preflight runs before super IOSurface init, and
+    /* 9. Source-order pin: ioaccel_vram preflight runs before super IOSurface init, and
      * [dev lazyInitialize] runs before checking [dev sharedRef] != NULL. */
     {
         FILE *fp = fopen("../garnet_textures.m", "rb");
@@ -1622,7 +1622,7 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
     }
 
     /* 11. Shared-texture IOSurface layout (copyIOSurfaceSharedTextureProperties:) and
-     * end-to-end round-trip into Path A preflight with MTLStorageModePrivate. */
+     * end-to-end round-trip into ioaccel_vram preflight with MTLStorageModePrivate. */
     {
         gm_shared_tex_iosurface_props_t lay;
         assert(!gm_shared_tex_iosurface_layout(GM_TEX_2D, GM_PF_BGRA8Unorm, 256u, 256u, 1u,
@@ -1635,7 +1635,7 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
         assert(lay.bytes_per_row == 256u && lay.alloc_size == 4096ull);
         assert(lay.iosurface_pixel_format == 0x42475241u); /* 'BGRA' */
 
-        /* Round-trip into Path A preflight with MTLStorageModePrivate MUST succeed. */
+        /* Round-trip into ioaccel_vram preflight with MTLStorageModePrivate MUST succeed. */
         gm_ioaccel_tex_preflight_t rt = {
             .texture_type = GM_TEX_2D,
             .storage_mode = GM_STORAGE_PRIVATE,

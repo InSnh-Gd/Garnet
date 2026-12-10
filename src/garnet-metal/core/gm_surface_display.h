@@ -1,5 +1,5 @@
 /*
- * gm_surface_display.h - Pure C11 IOSurface import cache, linear VkImage reuse cache,
+ * gm_surface_display.h - IOSurface import cache, linear VkImage reuse cache,
  * WindowServer OPTIMAL hi-pool VRAM surface cache (GFX12 DCC format lists, Class 2
  * admission, capture exclusion, 50 ms idle flush), alias detector, ledger, CRC32,
  * multi-slot scanout flip state machine, and adaptive condvar Present Hold.

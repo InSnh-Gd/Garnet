@@ -1,5 +1,5 @@
 /*
- * gm_command_sched.c - Pure C11 implementation of 4-deep bounded multi-CB pipelining,
+ * gm_command_sched.c - Implementation of 4-deep bounded multi-CB pipelining,
  * superseded dispCopyVk elision, strict FIFO completion, timeline semaphores,
  * CB-scoped Managed dirty filtering, upload barriers, and cblog.
  */

@@ -1,5 +1,5 @@
 /*
- * gm_texture_format.h - Pure C11 Metal-to-Vulkan pixel/depth/stencil format table,
+ * gm_texture_format.h - Metal-to-Vulkan pixel/depth/stencil format table,
  * integer clear clamping, texture descriptor/view/swizzle validation, plane geometry,
  * image layout transition masks, and Host Image Copy (HIC) bounds guards.
  */
@@ -192,9 +192,9 @@ bool     gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
                                       uint64_t bytes_per_row, uint64_t pitch_align,
                                       bool disable_env, bool imported_env, bool is_imported);
 
-/* Pre-flight parameters for MTLIOAccelTexture IOSurface Path A initialization.
+/* Pre-flight parameters for MTLIOAccelTexture IOSurface ioaccel_vram initialization.
  * Models Apple Metal's _mtlValidateStrideTextureParameters and MTLIOAccelTexture
- * invariants so unaligned or incompatible IOSurfaces fall back cleanly to Path 3
+ * invariants so unaligned or incompatible IOSurfaces fall back cleanly to host_import
  * standin instead of triggering MTLReportFailure (SIGABRT). */
 typedef struct {
     uint32_t texture_type;
@@ -228,7 +228,7 @@ uint64_t gm_tex_min_row_bytes(uint32_t width, uint32_t bytes_per_block, uint32_t
 #define GM_IOACCEL_MAX_ROW_BYTES UINT64_C(0x10000000)
 
 /* Returns true iff all MTLIOAccelTexture / _mtlValidateStrideTextureParameters and
- * Garnet Path A requirements hold so super IOSurface init cannot abort. */
+ * Garnet ioaccel_vram requirements hold so super IOSurface init cannot abort. */
 bool     gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p);
 
 /* Shared-VRAM IOAccel import preflight: rejects iosurface_id == 0, non-256B linear pitch,

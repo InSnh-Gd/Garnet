@@ -92,7 +92,7 @@ typedef struct {
     uint64_t               disk_corrupt_rejects;
 } gm_pm4_shader_cache_t;
 
-/* Pure C11 FIPS 180-4 SHA-256 helpers. */
+/* FIPS 180-4 SHA-256 helpers. */
 void gm_pm4_sha256(const void *data, size_t len, uint8_t out_digest[GM_PM4_SHA256_BYTES]);
 void gm_pm4_sha256_hex(const uint8_t digest[GM_PM4_SHA256_BYTES],
                        char out_hex[GM_PM4_SHA256_HEX_LEN + 1]);

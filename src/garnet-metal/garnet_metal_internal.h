@@ -2,7 +2,7 @@
  * garnet_metal_internal.h - Slim cross-TU ObjC ABI coordination header for GarnetMetal.
  * Exposes the RDNA4R facade struct and GARNET_INTERNAL_EXTERN entry points consumed by
  * the 21+ untouched native Metal 3/4/RT/MetalFX/ICB/Arguments ObjC compilation units,
- * backed internally by the Pure C11 Core modules (core/gm_*.{h,c}).
+ * backed internally by the C Core modules (core/gm_*.{h,c}).
  */
 #ifndef GARNET_METAL_INTERNAL_H
 #define GARNET_METAL_INTERNAL_H
@@ -296,7 +296,7 @@ typedef VkResult (*rdna4_darwin_import_vram_bo_fn)(VkDevice dev,
                                                    bool writable,
                                                    VkDeviceMemory *out_mem);
 
-/* Startup RADV VK_IMAGE_TILING_LINEAR capability probe bits for IOAccelResource2 Path A. */
+/* Startup RADV VK_IMAGE_TILING_LINEAR capability probe bits for IOAccelResource2 ioaccel_vram. */
 #define GM_IOACCEL_LIN_FMT_BGRA8      (1u << 0)
 #define GM_IOACCEL_LIN_FMT_RGBA8      (1u << 1)
 #define GM_IOACCEL_LIN_FMT_BGR10A2    (1u << 2)
@@ -653,7 +653,7 @@ typedef struct {
     PFN_vkGetGeneratedCommandsMemoryRequirementsEXT vkGetGeneratedCommandsMemoryRequirementsEXT;
     PFN_vkUpdateIndirectExecutionSetPipelineEXT vkUpdateIndirectExecutionSetPipelineEXT;
 
-    /* Pure C11 Core engines owned by runtime facade. */
+    /* Core C engines owned by runtime facade. */
     gm_vk_device_t        coreDev;
     gm_managed_mgr_t      managedMgr;
     gm_bytes_pool_t       bytesPool;

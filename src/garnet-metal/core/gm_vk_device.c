@@ -1,5 +1,5 @@
 /*
- * gm_vk_device.c - Pure C11 Vulkan 1.3/1.4 device setup, FSR 4.1 feature negotiation,
+ * gm_vk_device.c - Vulkan 1.3/1.4 device setup, FSR 4.1 feature negotiation,
  * Dual-BAR VRAM policy, Seatbelt-safe VkPipelineCache persistence, and quarantine.
  */
 #include "gm_vk_device.h"

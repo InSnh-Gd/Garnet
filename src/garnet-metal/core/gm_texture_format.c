@@ -1,5 +1,5 @@
 /*
- * gm_texture_format.c - Pure C11 implementation of format tables, integer clear
+ * gm_texture_format.c - Implementation of format tables, integer clear
  * saturation, depth/stencil/MSAA validation, plane bounds, layout transitions, and HIC.
  */
 #include "gm_texture_format.h"
@@ -348,7 +348,7 @@ uint64_t gm_tex_min_row_bytes(uint32_t width, uint32_t bytes_per_block, uint32_t
 
 bool gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p) {
     if (!p) return false;
-    /* MTLIOAccelTexture IOSurface Path A supports only single-level, non-MSAA, 2D textures. */
+    /* MTLIOAccelTexture IOSurface ioaccel_vram supports only single-level, non-MSAA, 2D textures. */
     if (p->texture_type != GM_TEX_2D) return false;
     if (p->mipmap_level_count != 1u || p->array_length != 1u ||
         p->sample_count != 1u || p->depth != 1u) {
@@ -364,23 +364,23 @@ bool gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p) {
      * textures; only Memoryless (3) and unknown storage modes are invalid. */
     if (p->storage_mode > 2u) return false;
 
-    /* Validate plane index against planeCount and restrict Path A to single-plane surfaces
-     * (multi-plane YUV falls back cleanly to Path 3 standin). */
+    /* Validate plane index against planeCount and restrict ioaccel_vram to single-plane surfaces
+     * (multi-plane YUV falls back cleanly to host_import standin). */
     if (p->plane_count == 0u) {
         if (p->plane != 0u) return false;
     } else {
         if (p->plane >= p->plane_count) return false;
     }
     if (p->plane != 0u || p->plane_count > 1u) return false;
-    /* Path A imports the full IOSurface plane into shared VRAM (kernel pageon/pageoff
+    /* ioaccel_vram imports the full IOSurface plane into shared VRAM (kernel pageon/pageoff
      * operates on the full plane dimensions); sub-rect descriptor wraps (width < plane_width
-     * or height < plane_height) must fall back cleanly to Path 3 standin. */
+     * or height < plane_height) must fall back cleanly to host_import standin. */
     if (p->plane_width == 0u || p->plane_height == 0u ||
         p->width != p->plane_width || p->height != p->plane_height) {
         return false;
     }
 
-    /* Path A linear shared VRAM requires uncompressed, non-depth/stencil color formats. */
+    /* ioaccel_vram linear shared VRAM requires uncompressed, non-depth/stencil color formats. */
     if (p->is_compressed || p->is_depth_stencil) return false;
     if (p->block_dim != 1u || p->bytes_per_block == 0u) return false;
     const uint64_t min_row_bytes = gm_tex_min_row_bytes(p->width, p->bytes_per_block, p->block_dim);

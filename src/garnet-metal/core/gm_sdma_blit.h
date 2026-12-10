@@ -1,5 +1,5 @@
 /*
- * gm_sdma_blit.h - Pure C11 async SDMA 7.0 native blit/copy planner, multi-chunk
+ * gm_sdma_blit.h - async SDMA 7.0 native blit/copy planner, multi-chunk
  * segmenter, and Vulkan transfer queue submission helper.
  *
  * Routes >= 1 MiB (and > 16 MiB segmented) aligned, non-overlapping buffer copies

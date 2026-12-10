@@ -1,5 +1,5 @@
 /*
- * gm_memory_pool.h - Pure C11 sub-allocation slab pool, dedicated DEVICE_LOCAL VRAM
+ * gm_memory_pool.h - sub-allocation slab pool, dedicated DEVICE_LOCAL VRAM
  * accounting, fence-ordered deferred retirement, logical heap allocator, MTLHeapTypeAutomatic
  * VRAM vs cached-GTT separation, MTLHeapTypePlacement, and NoCopy host import.
  */

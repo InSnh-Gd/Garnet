@@ -1,5 +1,5 @@
 /*
- * gm_render_compute_encode.h - Pure C11 render, compute, and blit command recording,
+ * gm_render_compute_encode.h - render, compute, and blit command recording,
  * occlusion query pool state machine, Metal 4 Suspending/Resuming pass-chain lowering,
  * integrated WMMA compute dispatch hook, copyFromTensor:, Private indirect dispatch,
  * and fail-closed read-only NoCopy rejection.
