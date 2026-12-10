@@ -231,8 +231,9 @@ uint64_t gm_tex_min_row_bytes(uint32_t width, uint32_t bytes_per_block, uint32_t
  * Garnet ioaccel_vram requirements hold so super IOSurface init cannot abort. */
 bool     gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p);
 
-/* Shared-VRAM IOAccel import preflight: rejects iosurface_id == 0, non-256B linear pitch,
- * and allocations exceeding kernel BO limits before IOAccelResourceCreate / IOACCEL_RES_IMPORT. */
+/* Shared-VRAM IOAccel import preflight: rejects iosurface_id == 0, invalid/unaligned-to-bpp
+ * strides, and allocations (including 256B-aligned kernel vram_pitch) exceeding kernel BO
+ * limits before IOAccelResourceCreate / IOACCEL_RES_IMPORT. */
 bool     gm_ioaccel_tex_import_preflight_ok(uint32_t iosurface_id,
                                             const gm_ioaccel_tex_preflight_t *p);
 

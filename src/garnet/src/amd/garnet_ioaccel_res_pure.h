@@ -281,9 +281,12 @@ struct TransferPlan {
 constexpr TransferPlan plan_paging_transfer(uint32_t vramPitch, uint32_t surfBpr,
                                             uint32_t height, uint64_t boSize, uint64_t mdLen) {
     if (boSize == 0ull || mdLen == 0ull) return TransferPlan {};
-    if (height == 0u || surfBpr == 0u || vramPitch == 0u || vramPitch == surfBpr) {
+    if (vramPitch == surfBpr || (vramPitch == 0u && surfBpr == 0u)) {
         const uint64_t bytes = (boSize < mdLen) ? boSize : mdLen;
         return TransferPlan{ bytes != 0ull, true, 0u, vramPitch, surfBpr, height, bytes };
+    }
+    if (height == 0u || surfBpr == 0u || vramPitch == 0u) {
+        return TransferPlan {};
     }
     const uint32_t rowBytes = (vramPitch < surfBpr) ? vramPitch : surfBpr;
     const uint64_t vramNeed = static_cast<uint64_t>(vramPitch) * static_cast<uint64_t>(height);
@@ -292,6 +295,178 @@ constexpr TransferPlan plan_paging_transfer(uint32_t vramPitch, uint32_t surfBpr
     return TransferPlan{ true, false, rowBytes, vramPitch, surfBpr, height,
                          static_cast<uint64_t>(rowBytes) * static_cast<uint64_t>(height) };
 }
+
+// ---- Bounded same-task retired VRAM recycle pool (eliminates per-frame zeroing) ----
+constexpr uint32_t kVramRecyclePoolCap       = 16u;
+constexpr uint64_t kVramRecyclePoolMaxBytes  = 128ull << 20;
+constexpr uint64_t kVramRecycleMaxEntryBytes = 64ull << 20;
+constexpr uint64_t kVramRecycleMaxSlackBytes = 2ull << 20;
+constexpr uint64_t kVramRecycleSlabGranBytes = 1ull << 20;
+
+// Round cold >=1 MiB resize BO allocations up to 1 MiB slabs (clamped to kMaxIoAccelBoBytes)
+// so outward drag steps hit the same recycled VRAM allocation across ~1 MiB of growth.
+constexpr uint64_t ioaccel_slab_alloc_bytes(uint64_t allocBytes) {
+    const uint64_t pageAligned = align_up_page(allocBytes);
+    if (pageAligned == 0ull || pageAligned > kMaxIoAccelBoBytes) return 0ull;
+    if (pageAligned < kVramRecycleSlabGranBytes) return pageAligned;
+    if (pageAligned > kMaxIoAccelBoBytes - (kVramRecycleSlabGranBytes - 1ull)) return kMaxIoAccelBoBytes;
+    const uint64_t slab = (pageAligned + (kVramRecycleSlabGranBytes - 1ull)) &
+                          ~(kVramRecycleSlabGranBytes - 1ull);
+    return (slab <= kMaxIoAccelBoBytes) ? slab : kMaxIoAccelBoBytes;
+}
+
+constexpr uint64_t vram_recycle_slack_bytes(uint64_t allocBytes) {
+    if (allocBytes == 0ull) return 0ull;
+    const uint64_t quarter = allocBytes >> 2;
+    if (allocBytes >= kVramRecycleSlabGranBytes) {
+        const uint64_t bounded = (quarter > kVramRecycleMaxSlackBytes) ? kVramRecycleMaxSlackBytes : quarter;
+        return (bounded > kVramRecycleSlabGranBytes) ? bounded : kVramRecycleSlabGranBytes;
+    }
+    if (quarter >= 65536ull) return quarter;
+    return (allocBytes >= 65536ull) ? 65536ull : allocBytes;
+}
+
+struct PurePooledVram {
+    bool     inUse        { false };
+    uint64_t gpuVa        { 0ull };
+    uint64_t cpuPtr       { 0ull };
+    uint64_t size         { 0ull };
+    uint64_t alignment    { 0ull };
+    uint64_t ownerTask    { 0ull };
+    int32_t  ownerPid     { 0 };
+    bool     vis          { false };
+    uint64_t retireGfxSeq { 0ull };
+    uint64_t retireKcqSeq { 0ull };
+    uint64_t ageSeq       { 0ull };
+};
+
+struct PureVramRecyclePool {
+    PurePooledVram entries[kVramRecyclePoolCap] {};
+    uint32_t       count      { 0u };
+    uint64_t       totalBytes { 0ull };
+    uint64_t       nextAgeSeq { 0ull };
+    uint64_t       hits       { 0ull };
+    uint64_t       misses     { 0ull };
+
+    static constexpr bool can_pool(uint64_t ownerTask, int32_t ownerPid, uint64_t size) {
+        return ownerTask != 0ull && ownerPid > 0 && size != 0ull &&
+               size <= kVramRecycleMaxEntryBytes && size <= kVramRecyclePoolMaxBytes;
+    }
+
+    bool retire_push(const PurePooledVram &in,
+                     PurePooledVram *evictedOut, uint32_t *evictedCount, uint32_t evictedCap) {
+        if (evictedCount) *evictedCount = 0u;
+        if (!can_pool(in.ownerTask, in.ownerPid, in.size) || in.gpuVa == 0ull) {
+            return false;
+        }
+        uint32_t nEvicted = 0u;
+        while (count >= kVramRecyclePoolCap || totalBytes + in.size > kVramRecyclePoolMaxBytes) {
+            int oldestIdx = -1;
+            uint64_t oldestAge = UINT64_MAX;
+            for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+                if (entries[i].inUse && entries[i].ageSeq < oldestAge) {
+                    oldestAge = entries[i].ageSeq;
+                    oldestIdx = static_cast<int>(i);
+                }
+            }
+            if (oldestIdx < 0) break;
+            if (evictedOut && nEvicted < evictedCap) {
+                evictedOut[nEvicted++] = entries[oldestIdx];
+            }
+            totalBytes = (totalBytes >= entries[oldestIdx].size)
+                             ? (totalBytes - entries[oldestIdx].size) : 0ull;
+            entries[oldestIdx] = PurePooledVram {};
+            if (count > 0u) --count;
+        }
+        if (evictedCount) *evictedCount = nEvicted;
+
+        for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+            if (!entries[i].inUse) {
+                entries[i] = in;
+                entries[i].inUse = true;
+                entries[i].ageSeq = ++nextAgeSeq;
+                ++count;
+                totalBytes += in.size;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Security invariant: NEVER match unless ownerTask, ownerPid, vis, and GPU retirement hold.
+    bool acquire_same_task(uint64_t callerTask, int32_t callerPid, bool wantVis,
+                           uint64_t allocBytes, uint64_t gfxRetired, uint64_t kcqRetired,
+                           PurePooledVram *out) {
+        if (out) *out = PurePooledVram {};
+        if (callerTask == 0ull || callerPid <= 0 || allocBytes == 0ull) {
+            ++misses;
+            return false;
+        }
+        const uint64_t slack = vram_recycle_slack_bytes(allocBytes);
+        const uint64_t maxSize = (allocBytes <= UINT64_MAX - slack) ? (allocBytes + slack) : UINT64_MAX;
+
+        int bestIdx = -1;
+        uint64_t bestSize = UINT64_MAX;
+        uint64_t bestAge = 0ull;
+        for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+            const PurePooledVram &e = entries[i];
+            if (!e.inUse || e.ownerTask == 0ull || e.ownerPid <= 0) continue;
+            if (e.ownerTask != callerTask || e.ownerPid != callerPid) continue;
+            if (e.vis != wantVis) continue;
+            if (gfxRetired < e.retireGfxSeq || kcqRetired < e.retireKcqSeq) continue;
+            if (e.size < allocBytes || e.size > maxSize) continue;
+            if (bestIdx < 0 || e.size < bestSize || (e.size == bestSize && e.ageSeq > bestAge)) {
+                bestIdx = static_cast<int>(i);
+                bestSize = e.size;
+                bestAge = e.ageSeq;
+            }
+        }
+        if (bestIdx < 0) {
+            ++misses;
+            return false;
+        }
+        if (out) *out = entries[bestIdx];
+        totalBytes = (totalBytes >= entries[bestIdx].size)
+                         ? (totalBytes - entries[bestIdx].size) : 0ull;
+        entries[bestIdx] = PurePooledVram {};
+        if (count > 0u) --count;
+        ++hits;
+        return true;
+    }
+
+    uint32_t flush_pid(int32_t pid, PurePooledVram *out, uint32_t outCap) {
+        if (pid <= 0) return 0u;
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+            if (!entries[i].inUse || entries[i].ownerPid != pid) continue;
+            if (out && n < outCap) out[n++] = entries[i];
+            totalBytes = (totalBytes >= entries[i].size) ? (totalBytes - entries[i].size) : 0ull;
+            entries[i] = PurePooledVram {};
+            if (count > 0u) --count;
+        }
+        return n;
+    }
+
+    uint32_t flush_all(PurePooledVram *out, uint32_t outCap) {
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+            if (!entries[i].inUse) continue;
+            if (out && n < outCap) out[n++] = entries[i];
+            entries[i] = PurePooledVram {};
+        }
+        count = 0u;
+        totalBytes = 0ull;
+        return n;
+    }
+
+    void discard_on_hang() {
+        for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
+            entries[i] = PurePooledVram {};
+        }
+        count = 0u;
+        totalBytes = 0ull;
+    }
+};
 
 // ---- Lock-order invariant verifier -----------------------------------------
 enum class LockId : uint8_t {

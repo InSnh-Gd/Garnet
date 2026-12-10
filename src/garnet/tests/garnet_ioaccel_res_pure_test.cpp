@@ -834,12 +834,23 @@ void test_paging_and_lock_order() {
     assert(decide_pageon(8u, 7u, true, false, false, true) == PagingAction::kBar0Fallback);
     assert(decide_pageon(8u, 7u, true, false, false, false) == PagingAction::kFailClosed);
 
-    // Bulk linear vs row-by-row stride mismatch transfer plan.
+    // Bulk linear vs row-by-row stride mismatch transfer plan (including non-256B surf_bpr).
     const TransferPlan bulk = plan_paging_transfer(7680u, 7680u, 1080u, 8388608ull, 8294400ull);
     assert(bulk.ok && bulk.bulkLinear && bulk.totalBytes == 8294400ull);
     const TransferPlan rows = plan_paging_transfer(512u, 400u, 100u, 53248ull, 40000ull);
     assert(rows.ok && !rows.bulkLinear && rows.rowBytes == 400u && rows.rows == 100u && rows.totalBytes == 40000ull);
+    // Live-resize non-256B 3100x1800 BGRA8 (surf_bpr=12400 -> vram_pitch=12544):
+    // must plan 2D row-by-row copy of 12400 B/row (NOT flat vram_pitch*height into smaller SysMem).
+    const LinearLayout non256 = compute_linear_layout(3100u, 1800u, 12400u, 4u, 12400ull * 1800ull);
+    assert(non256.ok && non256.vramPitch == 12544u && non256.allocSize == align_up_page(12544ull * 1800ull));
+    const TransferPlan rows2 = plan_paging_transfer(non256.vramPitch, 12400u, 1800u, non256.allocSize, 12400ull * 1800ull);
+    assert(rows2.ok && !rows2.bulkLinear && rows2.rowBytes == 12400u && rows2.vramPitch == 12544u &&
+           rows2.surfBpr == 12400u && rows2.rows == 1800u && rows2.totalBytes == 12400ull * 1800ull);
+    // Reject undersized BO, undersized mdLen, or zero height when pitch != surfBpr (never flat bulk!).
     assert(!plan_paging_transfer(512u, 400u, 100u, 1024ull, 40000ull).ok);
+    assert(!plan_paging_transfer(12544u, 12400u, 1800u, non256.allocSize, 12400ull * 1800ull - 1ull).ok);
+    assert(!plan_paging_transfer(12544u, 12400u, 0u, non256.allocSize, 12400ull * 1800ull).ok);
+    assert(!plan_paging_transfer(12544u, 0u, 1800u, non256.allocSize, 12400ull * 1800ull).ok);
 
     // Lock-order verifier: valid pageoff sequence.
     LockOrderChecker lc{};
@@ -985,6 +996,115 @@ void test_mem_get_length_target_selection() {
     assert(select_mem_get_length_target(kFwdFn, kSysFn, 0ull, false, true) == MemLenTarget::kReject);
 }
 
+void test_vram_recycle_pool_security_and_bounds() {
+    // Slab rounding for cold >=1 MiB allocations keeps upward drag frames hitting the pool.
+    assert(ioaccel_slab_alloc_bytes(4096ull) == 4096ull);
+    assert(ioaccel_slab_alloc_bytes(524288ull) == 524288ull);
+    assert(ioaccel_slab_alloc_bytes(14ull << 20) == (14ull << 20));
+    assert(ioaccel_slab_alloc_bytes((14ull << 20) + 4096ull) == (15ull << 20));
+    assert(ioaccel_slab_alloc_bytes(kMaxIoAccelBoBytes) == kMaxIoAccelBoBytes);
+    assert(ioaccel_slab_alloc_bytes(kMaxIoAccelBoBytes + 4096ull) == 0ull);
+
+    auto pool = std::make_unique<PureVramRecyclePool>();
+    const uint64_t taskA = 0xAAAA0001ull;
+    const uint64_t taskB = 0xBBBB0002ull;
+    const int32_t  pidA  = 101;
+    const int32_t  pidB  = 202;
+
+    PurePooledVram ev[kVramRecyclePoolCap] {};
+    uint32_t nEv = 0u;
+
+    // 1. Security invariant: null task / non-positive pid / oversized (>64 MiB) NEVER pool.
+    PurePooledVram badEntry {};
+    badEntry.gpuVa = 0x8000000000ull;
+    badEntry.size = 16ull << 20;
+    badEntry.ownerTask = 0ull;
+    badEntry.ownerPid = pidA;
+    assert(!pool->retire_push(badEntry, ev, &nEv, kVramRecyclePoolCap));
+    badEntry.ownerTask = taskA;
+    badEntry.ownerPid = 0;
+    assert(!pool->retire_push(badEntry, ev, &nEv, kVramRecyclePoolCap));
+    badEntry.ownerPid = pidA;
+    badEntry.size = kVramRecycleMaxEntryBytes + 4096ull;
+    assert(!pool->retire_push(badEntry, ev, &nEv, kVramRecyclePoolCap));
+    assert(pool->count == 0u && pool->totalBytes == 0ull);
+
+    // 2. Retire 15 MiB visible BO owned by (taskA, pidA), retiring at gfx=10, kcq=5.
+    PurePooledVram e1 {};
+    e1.gpuVa = 0x8010000000ull;
+    e1.size = 15ull << 20;
+    e1.alignment = 4096ull;
+    e1.ownerTask = taskA;
+    e1.ownerPid = pidA;
+    e1.vis = true;
+    e1.retireGfxSeq = 10ull;
+    e1.retireKcqSeq = 5ull;
+    assert(pool->retire_push(e1, ev, &nEv, kVramRecyclePoolCap) && nEv == 0u);
+    assert(pool->count == 1u && pool->totalBytes == (15ull << 20));
+
+    PurePooledVram got {};
+    // 2a. GPU not yet idle -> MUST NOT reuse!
+    assert(!pool->acquire_same_task(taskA, pidA, true, 14ull << 20, 9ull, 5ull, &got));
+    assert(!pool->acquire_same_task(taskA, pidA, true, 14ull << 20, 10ull, 4ull, &got));
+
+    // 2b. Cross-task or cross-pid (including reused task_t pointer with different pid) MUST NOT reuse!
+    assert(!pool->acquire_same_task(taskB, pidB, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_task(taskB, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_task(taskA, pidB, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_task(0ull, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+
+    // 2c. Visibility mismatch or slack out-of-range (> +2 MiB / < allocBytes) MUST NOT reuse!
+    assert(!pool->acquire_same_task(taskA, pidA, false, 14ull << 20, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_task(taskA, pidA, true, (15ull << 20) + 4096ull, 10ull, 5ull, &got));
+    assert(!pool->acquire_same_task(taskA, pidA, true, 8ull << 20, 10ull, 5ull, &got));
+
+    // 2d. Same (taskA, pidA), vis=true, GPU-idle, within slack -> HIT without re-zeroing!
+    assert(pool->acquire_same_task(taskA, pidA, true, (14ull << 20) + 4096ull, 10ull, 5ull, &got));
+    assert(got.gpuVa == e1.gpuVa && got.size == e1.size && pool->count == 0u && pool->totalBytes == 0ull);
+
+    // 3. Best-fit selection & byte/entry cap eviction (128 MiB cap, 16-entry cap).
+    PurePooledVram eBig = e1;
+    eBig.gpuVa = 0x8020000000ull;
+    eBig.size = 16ull << 20;
+    PurePooledVram eSmall = e1;
+    eSmall.gpuVa = 0x8030000000ull;
+    eSmall.size = 14ull << 20;
+    assert(pool->retire_push(eBig, ev, &nEv, kVramRecyclePoolCap));
+    assert(pool->retire_push(eSmall, ev, &nEv, kVramRecyclePoolCap));
+    assert(pool->acquire_same_task(taskA, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(got.gpuVa == eSmall.gpuVa); // Best-fit picks 14 MiB over 16 MiB.
+    assert(pool->acquire_same_task(taskA, pidA, true, 14ull << 20, 10ull, 5ull, &got));
+    assert(got.gpuVa == eBig.gpuVa);
+
+    // Byte cap eviction: push three 48 MiB entries -> third evicts oldest so total <= 128 MiB.
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        PurePooledVram b = e1;
+        b.gpuVa = 0x8100000000ull + (static_cast<uint64_t>(i) << 26);
+        b.size = 48ull << 20;
+        assert(pool->retire_push(b, ev, &nEv, kVramRecyclePoolCap));
+        if (i < 2u) assert(nEv == 0u);
+        else        assert(nEv == 1u && ev[0].gpuVa == 0x8100000000ull);
+    }
+    assert(pool->totalBytes == (96ull << 20) && pool->count == 2u);
+
+    // 4. PID flush (task exit), pressure flush_all, and GPU hang discard_on_hang.
+    PurePooledVram pB = e1;
+    pB.gpuVa = 0x8200000000ull;
+    pB.size = 16ull << 20;
+    pB.ownerTask = taskB;
+    pB.ownerPid = pidB;
+    assert(pool->retire_push(pB, ev, &nEv, kVramRecyclePoolCap));
+    assert(pool->count == 3u);
+    assert(pool->flush_pid(pidA, ev, kVramRecyclePoolCap) == 2u);
+    assert(pool->count == 1u && pool->totalBytes == (16ull << 20));
+    assert(pool->flush_all(ev, kVramRecyclePoolCap) == 1u);
+    assert(pool->count == 0u && pool->totalBytes == 0ull);
+
+    assert(pool->retire_push(pB, ev, &nEv, kVramRecyclePoolCap));
+    pool->discard_on_hang();
+    assert(pool->count == 0u && pool->totalBytes == 0ull);
+}
+
 } // namespace
 
 int main() {
@@ -995,6 +1115,7 @@ int main() {
     test_refcounted_registry_and_zero_trust();
     test_abi_2_2_contracts();
     test_mem_get_length_target_selection();
+    test_vram_recycle_pool_security_and_bounds();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
     return 0;
 }

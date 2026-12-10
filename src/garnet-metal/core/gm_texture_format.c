@@ -386,10 +386,11 @@ bool gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p) {
     const uint64_t min_row_bytes = gm_tex_min_row_bytes(p->width, p->bytes_per_block, p->block_dim);
     if (min_row_bytes == 0ull) return false;
 
-    /* Enforce _mtlValidateStrideTextureParameters alignment and stride bounds. */
+    /* Enforce pixel/block-aligned stride bounds; kernel compute_linear_layout aligns
+     * vram_pitch = align_up_256(bytes_per_row) so arbitrary 64B/pixel-aligned IOSurface
+     * pitches stay on zero-copy ioaccel_vram without dropping to host_import staging. */
     if (p->linear_align == 0ull) return false;
     if (p->bytes_per_row == 0ull || p->bytes_per_row < min_row_bytes) return false;
-    if ((p->bytes_per_row % p->linear_align) != 0ull) return false;
     if ((p->bytes_per_row % (uint64_t)p->bytes_per_block) != 0ull) return false;
     if (p->bytes_per_row > (uint64_t)UINT32_MAX) return false;
     const uint64_t max_stride = (uint64_t)p->max_dim_2d * (uint64_t)p->bytes_per_block;
@@ -410,7 +411,10 @@ bool gm_ioaccel_tex_import_preflight_ok(uint32_t iosurface_id,
     if (iosurface_id == 0u || !gm_ioaccel_tex_preflight_ok(p)) return false;
     if (p->bytes_per_row > GM_IOACCEL_MAX_ROW_BYTES) return false;
     if (p->alloc_size == 0ull || p->alloc_size > GM_IOACCEL_MAX_BO_BYTES) return false;
-    const uint64_t plane_bytes = p->bytes_per_row * (uint64_t)p->height;
+    const uint64_t vram_pitch = (p->bytes_per_row + 255ull) & ~255ull;
+    if (vram_pitch == 0ull || vram_pitch > GM_IOACCEL_MAX_ROW_BYTES) return false;
+    if (vram_pitch > UINT64_MAX / (uint64_t)p->height) return false;
+    const uint64_t plane_bytes = vram_pitch * (uint64_t)p->height;
     const uint64_t raw_bytes = (p->alloc_size > plane_bytes) ? p->alloc_size : plane_bytes;
     if (raw_bytes > UINT64_MAX - 4095ull) return false;
     const uint64_t aligned_bytes = (raw_bytes + 4095ull) & ~4095ull;

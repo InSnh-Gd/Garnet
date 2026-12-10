@@ -353,10 +353,19 @@ kern_return_t sdma_q1_kick_doorbell_only(const DeviceContext &dev, const SDMAIns
                                          uint64_t wptr_dwords, uint32_t doorbell_index);
 bool sdma_doorbells_proven(const DeviceContext &dev, const SDMAContext &sdma);
 
+struct SDMALinearCopyOp {
+    uint64_t src_bus;
+    uint64_t dst_bus;
+    uint32_t byte_count;
+};
+
 kern_return_t sdma_ring_test(const DeviceContext &dev, SDMAInstance &inst, uint64_t timeout_us);
 kern_return_t sdma_copy_linear_test(const DeviceContext &dev, SDMAInstance &inst,
                                     uint64_t src_bus, uint64_t dst_bus,
                                     uint32_t byte_count, uint64_t timeout_us);
+kern_return_t sdma_copy_linear_batch(const DeviceContext &dev, SDMAInstance &inst,
+                                     const SDMALinearCopyOp *ops, uint32_t count,
+                                     uint64_t timeout_us);
 kern_return_t sdma_vram_copy_test(DeviceContext &dev, GMCContext &gmc, SDMAInstance &inst,
                                   SDMACopyResult *out);
 kern_return_t sdma_vram_copy_sweep(DeviceContext &dev, GMCContext &gmc, SDMAInstance &inst);

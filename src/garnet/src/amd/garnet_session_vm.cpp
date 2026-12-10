@@ -1351,6 +1351,7 @@ void n1c_close(const N1cRef &ref, const char *how) {
     // (s->open/s->ws/gWsSlot) ONLY under gSessionTableLock so concurrent n1c_open()
     // cannot reuse the slot before teardown finishes.
     __atomic_store_n(&s->id, 0u, __ATOMIC_RELEASE);
+    const int32_t closingPid = s->ownerPid;
     s->ownerPid = 0;
     __atomic_store_n(&s->accumulatedGpuTimeNs, 0ull, __ATOMIC_RELEASE);
     __atomic_store_n(&s->lastSubmittedAbsTime, 0ull, __ATOMIC_RELEASE);
@@ -1368,9 +1369,12 @@ void n1c_close(const N1cRef &ref, const char *how) {
     }
 
     // 9. AFTER own_wait + VMID park + TLB flush + s->lock unlock: drain any remaining timeline
-    //    syncobj waiters/jobs/handles.
+    //    syncobj waiters/jobs/handles and flush same-task retired IOAccel VRAM pool entries.
     if (sessId != 0u) {
         gTimelineMgr.drainSession(sessTok);
+    }
+    if (closingPid > 0) {
+        ioaccel_res::flush_recycle_pool_pid(closingPid);
     }
 
     if (mustLeak) {

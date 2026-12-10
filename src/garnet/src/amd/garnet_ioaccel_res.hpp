@@ -54,5 +54,11 @@ void release_shared_bo(void *sharedBoPtr, bool leak);
 // Called by n1c_s3_evict_vram() to register each unique live GarnetSharedVramBo once.
 bool s3_collect_vram_ranges(S3PushRangeFn fn, void *ctx);
 
+// Same-task retired VRAM recycle pool lifecycle hooks (VRAM pressure, session close, shutdown).
+// flush_recycle_pool_pressure_locked() MUST be called with gVramPoolLock held.
+void flush_recycle_pool_pressure_locked(uint64_t *outWaitGfx, uint64_t *outWaitKcq);
+void flush_recycle_pool_pid(int32_t pid);
+void flush_recycle_pool_all();
+
 } // namespace ioaccel_res
 } // namespace amdgpu

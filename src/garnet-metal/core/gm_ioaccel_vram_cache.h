@@ -25,8 +25,10 @@ extern "C" {
 #define GM_IOACCEL_VRAM_IDLE_TTL_NS         UINT64_C(2000000000) /* 2.0 s normal idle TTL */
 #define GM_IOACCEL_VRAM_HIGH_TTL_NS         UINT64_C(500000000)  /* 0.5 s high VRAM pressure TTL */
 #define GM_IOACCEL_VRAM_CHURN_MISS_THRESH   8u
-#define GM_IOACCEL_VRAM_CHURN_TTL_NS        UINT64_C(250000000)  /* 0.25 s resize miss-churn TTL */
-#define GM_IOACCEL_VRAM_CHURN_CAP_DIV       4u
+#define GM_IOACCEL_VRAM_CHURN_TTL_NS        UINT64_C(1000000000) /* 1.0 s resize miss-churn TTL */
+#define GM_IOACCEL_VRAM_CHURN_CAP_DIV       2u
+#define GM_IOACCEL_VRAM_CHURN_FLOOR_APP     (64ull << 20)
+#define GM_IOACCEL_VRAM_CHURN_FLOOR_WS      (128ull << 20)
 #define GM_IOACCEL_VRAM_ADMIT_RING_CAP      64u
 #define GM_IOACCEL_VRAM_ADMIT_WINDOW_NS     UINT64_C(2000000000) /* 2.0 s 2-hit admission window */
 #define GM_IOACCEL_VRAM_MAX_DEAD_BATCH      GM_IOACCEL_VRAM_WS_CAP
@@ -161,9 +163,17 @@ static inline uint64_t gm_ioaccel_vram_effective_byte_cap(const gm_ioaccel_vram_
                                                           uint32_t pressure_level) {
     if (!c) return 0ull;
     if (pressure_level >= 2u) return 0ull;
-    uint64_t cap = (pressure_level == 1u) ? (c->byte_cap / 2ull) : c->byte_cap;
+    uint64_t base = (pressure_level == 1u) ? (c->byte_cap / 2ull) : c->byte_cap;
+    uint64_t cap = base;
     if (c->consecutive_misses >= GM_IOACCEL_VRAM_CHURN_MISS_THRESH) {
         cap /= GM_IOACCEL_VRAM_CHURN_CAP_DIV;
+        if (pressure_level == 0u) {
+            const uint64_t floor_cap = (c->cap >= GM_IOACCEL_VRAM_WS_CAP)
+                ? GM_IOACCEL_VRAM_CHURN_FLOOR_WS
+                : GM_IOACCEL_VRAM_CHURN_FLOOR_APP;
+            const uint64_t clamped_floor = (floor_cap < base) ? floor_cap : base;
+            if (cap < clamped_floor) cap = clamped_floor;
+        }
     }
     return cap;
 }

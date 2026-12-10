@@ -122,6 +122,8 @@ void     n1c_sdma_lock();
 void     n1c_sdma_unlock();
 IOReturn n1c_sdma_copy_locked(BringupContext &ctx, uint64_t srcMc, uint64_t dstMc,
                               uint32_t bytes, uint64_t timeoutUs);
+IOReturn n1c_sdma_copy_batch_locked(BringupContext &ctx, const SDMALinearCopyOp *ops,
+                                    uint32_t count, uint64_t timeoutUs);
 
 // ---- Diagnostic verbs (G1/G2/G4/G5 + app selector stats) -------------------
 IOReturn n1c_g1_verb(uint32_t action, uint64_t arg, BringupContext &ctx, uint64_t *o);

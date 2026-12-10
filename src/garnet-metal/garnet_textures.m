@@ -1764,68 +1764,65 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
     memset(&sl, 0, sizeof(sl));
     VkMemoryRequirements mr;
     memset(&mr, 0, sizeof(mr));
-    if (vk->create_image(RDNA4R.dev, &lic, NULL, &img) == VK_SUCCESS && img != VK_NULL_HANDLE) {
+
+    /* Create VkImage directly with DRM_FORMAT_MOD_LINEAR + kernel vram_pitch when supported
+     * to avoid a wasted probe vkCreateImage + vkDestroyImage on every resize frame. */
+    if (RDNA4R.drmModExt && vk->get_pd_image_format_properties2) {
+        VkPhysicalDeviceImageDrmFormatModifierInfoEXT modQuery = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+            .drmFormatModifier = 0ull,
+            .sharingMode = lic.sharingMode,
+            .queueFamilyIndexCount = lic.queueFamilyIndexCount,
+            .pQueueFamilyIndices = lic.pQueueFamilyIndices,
+        };
+        VkPhysicalDeviceImageFormatInfo2 fmtQuery = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+            .pNext = &modQuery,
+            .format = lic.format,
+            .type = lic.imageType,
+            .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+            .usage = lic.usage,
+            .flags = lic.flags,
+        };
+        VkImageFormatProperties2 fmtProps = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+        };
+        VkResult mqr = vk->get_pd_image_format_properties2(RDNA4R.pd, &fmtQuery, &fmtProps);
+        if (mqr != VK_SUCCESS && !(d.usage & MTLTextureUsagePixelFormatView) &&
+            (lic.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
+            lic.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+            fmtQuery.flags = lic.flags;
+            mqr = vk->get_pd_image_format_properties2(RDNA4R.pd, &fmtQuery, &fmtProps);
+        }
+        if (mqr == VK_SUCCESS) {
+            VkSubresourceLayout planeLayout = {
+                .offset = 0u,
+                .size = 0u,
+                .rowPitch = (VkDeviceSize)impOut.vram_pitch,
+            };
+            VkImageDrmFormatModifierExplicitCreateInfoEXT modInfo = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+                .drmFormatModifier = 0ull,
+                .drmFormatModifierPlaneCount = 1u,
+                .pPlaneLayouts = &planeLayout,
+            };
+            VkImageCreateInfo explicitIc = lic;
+            explicitIc.pNext = &modInfo;
+            explicitIc.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+            if (vk->create_image(RDNA4R.dev, &explicitIc, NULL, &img) == VK_SUCCESS &&
+                img != VK_NULL_HANDLE) {
+                VkImageSubresource explicitSr = { VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0u, 0u };
+                vk->get_image_subresource_layout(RDNA4R.dev, img, &explicitSr, &sl);
+                rdna4_requirements2(VK_NULL_HANDLE, img, &mr, NULL, NULL, YES);
+            }
+        }
+    }
+
+    if (img == VK_NULL_HANDLE &&
+        vk->create_image(RDNA4R.dev, &lic, NULL, &img) == VK_SUCCESS && img != VK_NULL_HANDLE) {
         VkImageSubresource sr = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u };
         vk->get_image_subresource_layout(RDNA4R.dev, img, &sr, &sl);
         rdna4_requirements2(VK_NULL_HANDLE, img, &mr, NULL, NULL, YES);
-
-        /* If RADV's default linear rowPitch differs from kernel vram_pitch,
-         * recreate with explicit DRM_FORMAT_MOD_LINEAR (modifier = 0). */
-        if (sl.rowPitch != (VkDeviceSize)impOut.vram_pitch && RDNA4R.drmModExt &&
-            vk->get_pd_image_format_properties2) {
-            VkPhysicalDeviceImageDrmFormatModifierInfoEXT modQuery = {
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
-                .drmFormatModifier = 0ull,
-                .sharingMode = lic.sharingMode,
-                .queueFamilyIndexCount = lic.queueFamilyIndexCount,
-                .pQueueFamilyIndices = lic.pQueueFamilyIndices,
-            };
-            VkPhysicalDeviceImageFormatInfo2 fmtQuery = {
-                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
-                .pNext = &modQuery,
-                .format = lic.format,
-                .type = lic.imageType,
-                .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
-                .usage = lic.usage,
-                .flags = lic.flags,
-            };
-            VkImageFormatProperties2 fmtProps = {
-                .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
-            };
-            VkResult mqr = vk->get_pd_image_format_properties2(RDNA4R.pd, &fmtQuery, &fmtProps);
-            if (mqr != VK_SUCCESS && !(d.usage & MTLTextureUsagePixelFormatView) &&
-                (lic.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
-                lic.flags &= ~(VkImageCreateFlags)VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-                fmtQuery.flags = lic.flags;
-                mqr = vk->get_pd_image_format_properties2(RDNA4R.pd, &fmtQuery, &fmtProps);
-            }
-            if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, img, NULL);
-            img = VK_NULL_HANDLE;
-            if (mqr == VK_SUCCESS) {
-                VkSubresourceLayout planeLayout = {
-                    .offset = 0u,
-                    .size = 0u,
-                    .rowPitch = (VkDeviceSize)impOut.vram_pitch,
-                };
-                VkImageDrmFormatModifierExplicitCreateInfoEXT modInfo = {
-                    .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
-                    .drmFormatModifier = 0ull,
-                    .drmFormatModifierPlaneCount = 1u,
-                    .pPlaneLayouts = &planeLayout,
-                };
-                VkImageCreateInfo explicitIc = lic;
-                explicitIc.pNext = &modInfo;
-                explicitIc.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-                if (vk->create_image(RDNA4R.dev, &explicitIc, NULL, &img) == VK_SUCCESS &&
-                    img != VK_NULL_HANDLE) {
-                    VkImageSubresource explicitSr = { VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0u, 0u };
-                    memset(&sl, 0, sizeof(sl));
-                    vk->get_image_subresource_layout(RDNA4R.dev, img, &explicitSr, &sl);
-                    memset(&mr, 0, sizeof(mr));
-                    rdna4_requirements2(VK_NULL_HANDLE, img, &mr, NULL, NULL, YES);
-                }
-            }
-        }
     }
 
     if (img != VK_NULL_HANDLE && sl.offset == 0u &&
@@ -2627,10 +2624,10 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
 
     /* Shared-VRAM IOAccelResource2 / GarnetVidMemory path for cross-process App and
      * non-_disp WindowServer IOSurfaces. WindowServer display swapchains stay on standin
-     * OPTIMAL+DCC + scanout. Preflight validates every stride, alignment (256B linear),
-     * storageMode, dimension, plane, bounds, iosurface_id, and kernel BO limit BEFORE
-     * calling IOAccelResourceCreate / IOACCEL_RES_IMPORT so unaligned resize surfaces
-     * fall back cleanly to the standin host-import path without wasted ioctls. */
+     * OPTIMAL+DCC + scanout. Preflight validates stride/bpp, storageMode, dimension,
+     * plane, bounds, iosurface_id, and kernel BO limit BEFORE calling IOAccelResourceCreate /
+     * IOACCEL_RES_IMPORT; arbitrary 64B/pixel-aligned IOSurface strides stay on ioaccel_vram
+     * via kernel vram_pitch = align_up_256(surf_bpr) + explicit DRM_FORMAT_MOD_LINEAR. */
     BOOL tryIoAccelVram = NO;
     BOOL wantStorageLin = NO;
     const uint32_t iosId = IOSurfaceGetID(iosurface);

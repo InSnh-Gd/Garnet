@@ -157,6 +157,16 @@ IOReturn n1c_sdma_copy_locked(BringupContext &ctx, uint64_t srcMc, uint64_t dstM
     return sdma_copy_linear_test(*ctx.dev, ctx.sdma.instance[0], srcMc, dstMc, bytes, timeoutUs);
 }
 
+IOReturn n1c_sdma_copy_batch_locked(BringupContext &ctx, const SDMALinearCopyOp *ops,
+                                    uint32_t count, uint64_t timeoutUs) {
+    if (!ctx.dev || !ctx.sdma.instance[0].enabled || !ops || count == 0u) return kIOReturnNotReady;
+    n1c_ensure_locks();
+    ScopedGfxOffGuard gfxGuard(*ctx.dev);
+    if (!gfxGuard.ok()) return gfxGuard.status();
+    ScopedLock sl(gSdmaLock);
+    return sdma_copy_linear_batch(*ctx.dev, ctx.sdma.instance[0], ops, count, timeoutUs);
+}
+
 namespace {
 
 // Kernel-owned pre-zeroed 1 MiB visible VRAM source for SDMA0 COPY_LINEAR zeroing
@@ -205,31 +215,49 @@ void n1c_s3_rezero_sdma_src(BringupContext &ctx) {
 IOReturn bo_zero_sdma_unlocked(uint64_t mc, uint64_t bytes) {
     if (!gCtx || !gCtx->dev || bytes == 0ull) return kIOReturnNotReady;
     const uint64_t vramOff = mc - gCtx->gmc.vram_start;
-    if (bar0_range_ok(*gCtx->dev, vramOff, bytes)) {
+    const bool bar0Ok = bar0_range_ok(*gCtx->dev, vramOff, bytes);
+
+    const auto &sdma = gCtx->sdma.instance[0];
+    const bool sdmaReady = sdma.inited && sdma.enabled && !sdma.dma_unconfirmed &&
+                           sdma.wb_cpu != nullptr && !n1c_hung();
+
+    // For >= 64 KiB BOs when SDMA is ready, use batched SDMA COPY_LINEAR from the 1 MiB
+    // pre-zeroed VRAM source instead of uncached PCIe BAR0 CPU memset loops (~50 us vs ms).
+    if (sdmaReady && (!bar0Ok || bytes >= 65536ull)) {
+        uint64_t srcMc = 0ull, srcSize = 0ull;
+        if (ensure_zero_src(&srcMc, &srcSize) && srcSize != 0ull) {
+            if (srcSize > kSDMACopyLinearMaxBytes) srcSize = kSDMACopyLinearMaxBytes;
+            SDMALinearCopyOp ops[32] {};
+            uint32_t nOps = 0u;
+            uint64_t off = 0ull;
+            IOReturn kr = kIOReturnSuccess;
+            while (off < bytes) {
+                const uint64_t rem = bytes - off;
+                const uint32_t chunk = static_cast<uint32_t>(rem > srcSize ? srcSize : rem);
+                ops[nOps++] = SDMALinearCopyOp{ srcMc, mc + off, chunk };
+                off += chunk;
+                if (nOps == 32u || off == bytes) {
+                    kr = n1c_sdma_copy_batch_locked(*gCtx, ops, nOps, 2000000ull);
+                    if (kr != kIOReturnSuccess) break;
+                    nOps = 0u;
+                }
+            }
+            if (kr == kIOReturnSuccess) {
+                return kIOReturnSuccess;
+            }
+            if (!bar0Ok) return kr;
+        } else if (!bar0Ok) {
+            return kIOReturnNoMemory;
+        }
+    }
+
+    if (bar0Ok) {
         bar0_memset_vram(*gCtx->dev, vramOff, 0u, bytes);
         storeFence();
         (void)gmc_hdp_flush(*gCtx->dev);
         return kIOReturnSuccess;
     }
-
-    const auto &sdma = gCtx->sdma.instance[0];
-    if (!sdma.inited || !sdma.enabled || sdma.dma_unconfirmed || !sdma.wb_cpu) {
-        return kIOReturnNotReady;
-    }
-
-    uint64_t srcMc = 0ull, srcSize = 0ull;
-    if (!ensure_zero_src(&srcMc, &srcSize) || srcSize == 0ull) return kIOReturnNoMemory;
-    if (srcSize > kSDMACopyLinearMaxBytes) srcSize = kSDMACopyLinearMaxBytes;
-
-    uint64_t off = 0ull;
-    while (off < bytes) {
-        const uint64_t rem = bytes - off;
-        const uint32_t chunk = static_cast<uint32_t>(rem > srcSize ? srcSize : rem);
-        const IOReturn kr = n1c_sdma_copy_locked(*gCtx, srcMc, mc + off, chunk, 2000000ull);
-        if (kr != kIOReturnSuccess) return kr;
-        off += chunk;
-    }
-    return kIOReturnSuccess;
+    return kIOReturnNotReady;
 }
 
 namespace {

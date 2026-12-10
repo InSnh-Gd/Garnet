@@ -1332,15 +1332,16 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
     assert(gm_ioaccel_tex_preflight_ok(&valid));
     assert(!gm_ioaccel_tex_preflight_ok(NULL));
 
-    /* 2. Exact live regression cases: unaligned bytesPerRow (64, 128, 192, 448) MUST reject. */
-    const uint64_t bad_bprs[] = { 64ull, 128ull, 192ull, 448ull };
-    for (size_t i = 0u; i < sizeof(bad_bprs) / sizeof(bad_bprs[0]); ++i) {
+    /* 2. Arbitrary 64B/pixel-aligned IOSurface bytesPerRow (64, 128, 192, 448, 12400) MUST succeed
+     *    on zero-copy ioaccel_vram (kernel align_up_256(surf_bpr) -> vram_pitch). */
+    const uint64_t aligned_64b_bprs[] = { 64ull, 128ull, 192ull, 448ull, 12400ull };
+    for (size_t i = 0u; i < sizeof(aligned_64b_bprs) / sizeof(aligned_64b_bprs[0]); ++i) {
         gm_ioaccel_tex_preflight_t t = valid;
-        t.width = (uint32_t)(bad_bprs[i] / 4ull);
+        t.width = (uint32_t)(aligned_64b_bprs[i] / 4ull);
         t.plane_width = t.width;
-        t.bytes_per_row = bad_bprs[i];
-        t.alloc_size = bad_bprs[i] * t.height;
-        assert(!gm_ioaccel_tex_preflight_ok(&t));
+        t.bytes_per_row = aligned_64b_bprs[i];
+        t.alloc_size = aligned_64b_bprs[i] * t.height;
+        assert(gm_ioaccel_tex_preflight_ok(&t));
     }
 
     /* Aligned strides (256, 512, 7680, 24064, 262144) succeed. */
@@ -1570,6 +1571,14 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
         const char *super_init = strstr(fn, "self = [super initWithDevice:dev");
         assert(preflight != NULL && lazy != NULL && shared_ref != NULL && super_init != NULL);
         assert(preflight < lazy && lazy < shared_ref && shared_ref < super_init);
+
+        /* Source pin: gm_ioaccel_vram_import_vk_resources tries DRM_FORMAT_MOD_LINEAR directly
+         * before VK_IMAGE_TILING_LINEAR fallback (zero wasted probe create/destroy). */
+        const char *imp_fn = strstr(buf, "static BOOL gm_ioaccel_vram_import_vk_resources(");
+        assert(imp_fn != NULL);
+        const char *drm_pos = strstr(imp_fn, "VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT");
+        const char *lin_pos = strstr(imp_fn, "if (img == VK_NULL_HANDLE");
+        assert(drm_pos != NULL && lin_pos != NULL && drm_pos < lin_pos);
         free(buf);
     }
 
@@ -1920,7 +1929,8 @@ static void test_ioaccel_vram_cache_staging_cache_and_import_preflight(void) {
     gm_ios_staging_cache_destroy(&sc);
     assert(sb2.refs == 0u);
 
-    /* 6. Shared-VRAM import preflight: rejects non-256B resize pitch, zero iosurface_id, >512 MiB. */
+    /* 6. Shared-VRAM import preflight: accepts 64B/pixel-aligned non-256B resize pitch,
+     *    rejects zero iosurface_id, unaligned-to-bpp, < min_row_bytes, and vram_pitch*H > 512 MiB. */
     gm_ioaccel_tex_preflight_t pf = {
         .texture_type = GM_TEX_2D, .storage_mode = GM_STORAGE_SHARED,
         .width = 3072u, .height = 1800u, .depth = 1u,
@@ -1934,18 +1944,37 @@ static void test_ioaccel_vram_cache_staging_cache_and_import_preflight(void) {
     assert(gm_ioaccel_tex_import_preflight_ok(42u, &pf));
     assert(!gm_ioaccel_tex_import_preflight_ok(0u, &pf));
 
-    /* Non-256B resize pitch (3100 * 4 = 12400; 12400 % 256 == 112 != 0) rejected before ioctl. */
-    gm_ioaccel_tex_preflight_t unaligned = pf;
-    unaligned.width = 3100u;
-    unaligned.plane_width = 3100u;
-    unaligned.bytes_per_row = 12400ull;
-    unaligned.alloc_size = 12400ull * 1800ull;
-    assert(!gm_ioaccel_tex_import_preflight_ok(42u, &unaligned));
+    /* Non-256B 64B-aligned resize pitch (3100 * 4 = 12400) accepted; kernel aligns vram_pitch=12544. */
+    gm_ioaccel_tex_preflight_t non256_bpr = pf;
+    non256_bpr.width = 3100u;
+    non256_bpr.plane_width = 3100u;
+    non256_bpr.bytes_per_row = 12400ull;
+    non256_bpr.alloc_size = 12400ull * 1800ull;
+    assert(gm_ioaccel_tex_import_preflight_ok(42u, &non256_bpr));
 
-    /* Oversized > 512 MiB rejected before ioctl. */
+    /* Non-multiple of bpp and < min_row_bytes still rejected before ioctl. */
+    gm_ioaccel_tex_preflight_t bad_bpp = non256_bpr;
+    bad_bpp.bytes_per_row = 12402ull;
+    bad_bpp.alloc_size = 12402ull * 1800ull;
+    assert(!gm_ioaccel_tex_import_preflight_ok(42u, &bad_bpp));
+    gm_ioaccel_tex_preflight_t short_row = non256_bpr;
+    short_row.bytes_per_row = 12352ull;
+    assert(!gm_ioaccel_tex_import_preflight_ok(42u, &short_row));
+
+    /* Oversized > 512 MiB (or vram_pitch-rounded > 512 MiB) rejected before ioctl. */
     gm_ioaccel_tex_preflight_t oversized = pf;
     oversized.alloc_size = GM_IOACCEL_MAX_BO_BYTES + 4096ull;
     assert(!gm_ioaccel_tex_import_preflight_ok(42u, &oversized));
+
+    gm_ioaccel_tex_preflight_t pitch_overflow = pf;
+    pitch_overflow.width = 16384u;
+    pitch_overflow.plane_width = 16384u;
+    pitch_overflow.height = 8192u;
+    pitch_overflow.plane_height = 8192u;
+    pitch_overflow.bytes_per_block = 4u;
+    pitch_overflow.bytes_per_row = 65540ull; /* align_up_256 = 65792 -> 65792 * 8192 > 512 MiB */
+    pitch_overflow.alloc_size = 65540ull * 8192ull;
+    assert(!gm_ioaccel_tex_import_preflight_ok(42u, &pitch_overflow));
 }
 
 typedef struct {
@@ -2059,26 +2088,45 @@ static void test_ioaccel_vram_cache_hotfix_invariants(void) {
     gm_ioaccel_vram_cache_unref(&cache, v.vram_mem, t0 + UINT64_C(3002000000), 0u);
     gm_ioaccel_vram_cache_unref(&cache, v.vram_mem, t0 + UINT64_C(3003000000), 0u);
 
-    /* 2. Miss-churn burst triggers tightened TTL/cap AND routes evictions to async batch callback
-     *    (sync destroy_fn NOT called on lookup/insert/evict_idle!). */
+    /* 2. Miss-churn burst preserves a healthy steady-state swapchain floor (64 MiB app /
+     *    128 MiB WS at pressure==0) while trimming excess above floor asynchronously,
+     *    and pressure==1 still shrinks to 32 MiB cleanly. */
     gm_ioaccel_vram_key_t k2 = k;
     k2.iosurface_id = 901u;
     gm_ioaccel_vram_val_t v2 = v;
     v2.vram_mem = (VkDeviceMemory)(uintptr_t)0x9002u;
     assert(gm_ioaccel_vram_cache_insert(&cache, &k2, &v2, t0 + UINT64_C(3004000000), 0u, NULL));
     gm_ioaccel_vram_cache_unref(&cache, v2.vram_mem, t0 + UINT64_C(3005000000), 0u);
-    assert(cache.cached_bytes == (64ull << 20)); /* two 32 MiB entries under 128 MiB normal cap */
+    gm_ioaccel_vram_key_t k3 = k;
+    k3.iosurface_id = 902u;
+    gm_ioaccel_vram_val_t v3 = v;
+    v3.vram_mem = (VkDeviceMemory)(uintptr_t)0x9003u;
+    assert(gm_ioaccel_vram_cache_insert(&cache, &k3, &v3, t0 + UINT64_C(3006000000), 0u, NULL));
+    gm_ioaccel_vram_cache_unref(&cache, v3.vram_mem, t0 + UINT64_C(3007000000), 0u);
+    assert(cache.cached_bytes == (96ull << 20)); /* three 32 MiB entries under 128 MiB normal cap */
 
     for (uint32_t m = 0u; m < GM_IOACCEL_VRAM_CHURN_MISS_THRESH; ++m) {
         gm_ioaccel_vram_key_t mk = k;
         mk.iosurface_id = 2000u + m;
         assert(!gm_ioaccel_vram_cache_lookup(&cache, &mk, t0 + UINT64_C(3010000000) + m * 1000ull, 0u, &hit));
     }
-    /* Tightened churn cap = 128 MiB / 4 = 32 MiB -> oldest idle entry evicted asynchronously! */
+    /* Tightened churn cap preserves 64 MiB steady-state floor at pressure==0 (two 32 MiB siblings survive). */
     assert(cache.consecutive_misses == GM_IOACCEL_VRAM_CHURN_MISS_THRESH);
-    assert(cache.cached_bytes <= (32ull << 20));
+    assert(cache.cached_bytes == (64ull << 20) && cache.count == 2u);
     assert(async_ctx.batch_calls >= 1u && async_ctx.queued_count >= 1u);
     assert(sync_ctx.destroyed_count == 0u); /* NEVER synchronous during lookup! */
+
+    /* Active sibling k3 remains cached and hits despite resize churn on another window. */
+    assert(gm_ioaccel_vram_cache_lookup(&cache, &k3, t0 + UINT64_C(3015000000), 0u, &hit));
+    gm_ioaccel_vram_cache_unref(&cache, v3.vram_mem, t0 + UINT64_C(3016000000), 0u);
+
+    /* Under real VRAM pressure (pressure==1) + churn, cap still tightens to 32 MiB cleanly. */
+    for (uint32_t m = 0u; m < GM_IOACCEL_VRAM_CHURN_MISS_THRESH; ++m) {
+        gm_ioaccel_vram_key_t mk = k;
+        mk.iosurface_id = 2100u + m;
+        assert(!gm_ioaccel_vram_cache_lookup(&cache, &mk, t0 + UINT64_C(3017000000) + m * 1000ull, 1u, &hit));
+    }
+    assert(cache.cached_bytes <= (32ull << 20));
 
     /* 1-entry floor under churn allows inserting a 64 MiB settled post-resize surface,
      * and the next hit resets consecutive_misses back to 0. */

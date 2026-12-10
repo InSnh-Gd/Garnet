@@ -504,31 +504,43 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
             ScopedLock vp(gVramPoolLock);
             deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
 
-            if (hiFirst) {
-                if (!isApp || app_budget_take(s, p.size, false)) {
-                    if (gCtx->gmc.vram_alloc_hi.alloc(p.size, align, &a)) {
-                        allocatedHi = true;
-                    } else if (isApp) {
-                        app_budget_drop(s, p.size, false);
+            auto tryAllocPools = [&]() {
+                if (hiFirst) {
+                    if (!isApp || app_budget_take(s, p.size, false)) {
+                        if (gCtx->gmc.vram_alloc_hi.alloc(p.size, align, &a)) {
+                            allocatedHi = true;
+                        } else if (isApp) {
+                            app_budget_drop(s, p.size, false);
+                        }
                     }
                 }
-            }
+                if (a.size == 0ull) {
+                    if (!isApp || app_budget_take(s, p.size, true)) {
+                        if (gCtx->gmc.vram_alloc.alloc(p.size, align, &a)) {
+                            allocatedHi = false;
+                        } else if (isApp) {
+                            app_budget_drop(s, p.size, true);
+                        }
+                    }
+                }
+                if (a.size == 0ull && !hiFirst && hiAvail) {
+                    if (!isApp || app_budget_take(s, p.size, false)) {
+                        if (gCtx->gmc.vram_alloc_hi.alloc(p.size, align, &a)) {
+                            allocatedHi = true;
+                        } else if (isApp) {
+                            app_budget_drop(s, p.size, false);
+                        }
+                    }
+                }
+            };
+            tryAllocPools();
             if (a.size == 0ull) {
-                if (!isApp || app_budget_take(s, p.size, true)) {
-                    if (gCtx->gmc.vram_alloc.alloc(p.size, align, &a)) {
-                        allocatedHi = false;
-                    } else if (isApp) {
-                        app_budget_drop(s, p.size, true);
-                    }
-                }
-            }
-            if (a.size == 0ull && !hiFirst && hiAvail) {
-                if (!isApp || app_budget_take(s, p.size, false)) {
-                    if (gCtx->gmc.vram_alloc_hi.alloc(p.size, align, &a)) {
-                        allocatedHi = true;
-                    } else if (isApp) {
-                        app_budget_drop(s, p.size, false);
-                    }
+                uint64_t poolWaitGfx = 0ull, poolWaitKcq = 0ull;
+                ioaccel_res::flush_recycle_pool_pressure_locked(&poolWaitGfx, &poolWaitKcq);
+                tryAllocPools();
+                if (a.size == 0ull && attempt == 0u) {
+                    if (poolWaitGfx > waitGfx) waitGfx = poolWaitGfx;
+                    if (poolWaitKcq > waitKcq) waitKcq = poolWaitKcq;
                 }
             }
             if (a.size != 0ull) {
