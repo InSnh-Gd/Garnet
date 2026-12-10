@@ -499,7 +499,7 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     key.logic_op_enable = spiLogicOpEn ? 1u : 0u;
     key.logic_op = spiLogicOp;
     key.depth_stencil_write_disabled = spiDsWriteDis ? 1u : 0u;
-    key.sample_coverage_invert = spiSampCovInv ? 1u : 0u;
+    key.sample_coverage_invert = (spiSampCov < 1.0f && spiSampCovInv) ? 1u : 0u;
     key.two_side_enabled = spiTwoSide ? 1u : 0u;
     key.point_coord_lower_left = spiPtCoordLL ? 1u : 0u;
     key.point_size_output_vs = spiPtSizeVS ? 1u : 0u;
@@ -956,7 +956,8 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
         _pointSizeOutputVS = spiPtSizeVS;
         _openGLModeEnabled = spiGlMode;
         _needsCustomBorderColorSamplers = spiNeedsCbc;
-        _hasSampleMaskOverride = (spiSampMask64 != UINT64_MAX || spiSampCov < 1.0f || spiSampCovInv) ? YES : NO;
+        _hasSampleMaskOverride = (((uint32_t)(spiSampMask64 & 0xFFFFFFFFull) != 0xFFFFFFFFu) ||
+                                  spiSampCov < 1.0f) ? YES : NO;
         _sampleMaskVal = gm_metal_compute_sample_mask(_pc.samples ?: 1u, spiSampMask64, spiSampCov,
                                                       spiSampCovInv ? true : false);
 

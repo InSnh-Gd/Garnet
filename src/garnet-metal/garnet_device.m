@@ -1102,6 +1102,7 @@ static BOOL gm_device_mock_or_test_mode(void) {
 }
 
 /* ---- Device Identity & Capabilities ---- */
+- (id)originalObject { return self; }
 - (NSString *)name { return _name ?: @"AMD Radeon (Garnet)"; }
 - (NSString *)vendorName { return @"AMD"; }
 - (NSString *)productName { return [self name]; }

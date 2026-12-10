@@ -380,8 +380,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 }
 
 + (void)load {
-    const char *n[] = { "MTLRenderCommandEncoder", "MTLCommandEncoder" };
-    rdna4_add_protocols(self, n, 2u, "RDNA4RenderEncoder");
+    const char *n[] = { "MTLRenderCommandEncoder", "MTLRenderCommandEncoderSPI", "MTLCommandEncoder" };
+    rdna4_add_protocols(self, n, 3u, "RDNA4RenderEncoder");
 }
 
 - (gm_eds3_state_t *)rdna4EnsureEds3 GM_OBJC_DIRECT {
@@ -1932,6 +1932,12 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
     _viewportTransformDisabled = !enabled;
 }
 
+static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
+    if (!sa) return;
+    if (*sa == GM_MTL_STORE_STORE) *sa = GM_MTL_STORE_STORE_AND_MS_RESOLVE;
+    else if (*sa == GM_MTL_STORE_DONT_CARE) *sa = GM_MTL_STORE_MS_RESOLVE;
+}
+
 - (void)setColorResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane
                          level:(NSUInteger)level yInvert:(BOOL)yInvert atIndex:(NSUInteger)idx {
     (void)plane;
@@ -1979,8 +1985,8 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
                 };
                 if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, tmp, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 resView = [tmp rdna4AttachmentViewLevel:0u slice:0u layerCount:_rtLayers];
-                if (_useDynamicRendering && _pb && _pb->dr_desc.color[idx].store_action == GM_MTL_STORE_STORE) {
-                    _pb->dr_desc.color[idx].store_action = GM_MTL_STORE_STORE_AND_MS_RESOLVE;
+                if (_useDynamicRendering && _pb) {
+                    gm_dr_upgrade_resolve_store(&_pb->dr_desc.color[idx].store_action);
                 }
             }
         } else if (srcTex) {
@@ -1997,6 +2003,9 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
     } else if (rt) {
         if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, rt, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         resView = [rt rdna4AttachmentViewLevel:level slice:slice layerCount:_rtLayers];
+        if (_useDynamicRendering && _pb && srcTex && srcTex->_samples > 1u) {
+            gm_dr_upgrade_resolve_store(&_pb->dr_desc.color[idx].store_action);
+        }
     }
     if (_useDynamicRendering && _pb) {
         _pb->dr_desc.color[idx].resolve_view = resView;
@@ -2058,8 +2067,8 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
                 };
                 if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, tmp, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 resView = [tmp rdna4AttachmentViewLevel:0u slice:0u layerCount:_rtLayers];
-                if (_useDynamicRendering && _pb && _pb->dr_desc.depth.store_action == GM_MTL_STORE_STORE) {
-                    _pb->dr_desc.depth.store_action = GM_MTL_STORE_STORE_AND_MS_RESOLVE;
+                if (_useDynamicRendering && _pb) {
+                    gm_dr_upgrade_resolve_store(&_pb->dr_desc.depth.store_action);
                 }
             }
         } else {
@@ -2076,6 +2085,9 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
     } else if (rt) {
         if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, rt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         resView = [rt rdna4AttachmentViewLevel:level slice:slice layerCount:_rtLayers];
+        if (_useDynamicRendering && _pb && _dsAttTex && _dsAttTex->_samples > 1u) {
+            gm_dr_upgrade_resolve_store(&_pb->dr_desc.depth.store_action);
+        }
     }
     if (_useDynamicRendering && _pb) {
         _pb->dr_desc.depth.resolve_view = resView;
@@ -2133,8 +2145,8 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
                 };
                 if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, tmp, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 resView = [tmp rdna4AttachmentViewLevel:0u slice:0u layerCount:_rtLayers];
-                if (_useDynamicRendering && _pb && _pb->dr_desc.stencil.store_action == GM_MTL_STORE_STORE) {
-                    _pb->dr_desc.stencil.store_action = GM_MTL_STORE_STORE_AND_MS_RESOLVE;
+                if (_useDynamicRendering && _pb) {
+                    gm_dr_upgrade_resolve_store(&_pb->dr_desc.stencil.store_action);
                 }
             }
         } else {
@@ -2151,6 +2163,9 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
     } else if (rt) {
         if (_vkCmd != VK_NULL_HANDLE) rdna4_tex_to(_vkCmd, rt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         resView = [rt rdna4AttachmentViewLevel:level slice:slice layerCount:_rtLayers];
+        if (_useDynamicRendering && _pb && _dsAttTex && _dsAttTex->_samples > 1u) {
+            gm_dr_upgrade_resolve_store(&_pb->dr_desc.stencil.store_action);
+        }
     }
     if (_useDynamicRendering && _pb) {
         _pb->dr_desc.stencil.resolve_view = resView;

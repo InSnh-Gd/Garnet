@@ -281,6 +281,7 @@ static void test_gl_spi_dynamic_states(void) {
     assert(gm_metal_logic_op_to_vk(15u) == VK_LOGIC_OP_OR_INVERTED);
 
     assert(gm_metal_compute_sample_mask(4u, UINT64_MAX, 1.0f, false) == 0xFu);
+    assert(gm_metal_compute_sample_mask(4u, 0xFFFFFFFFull, 1.0f, true) == 0xFu);
     assert(gm_metal_compute_sample_mask(4u, 0xAu, 1.0f, false) == 0xAu);
     assert(gm_metal_compute_sample_mask(4u, UINT64_MAX, 0.5f, false) == 0x3u);
     assert(gm_metal_compute_sample_mask(4u, UINT64_MAX, 0.5f, true) == 0xCu);

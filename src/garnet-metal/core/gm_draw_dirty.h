@@ -163,7 +163,7 @@ static inline uint32_t gm_metal_compute_sample_mask(uint32_t samples, uint64_t s
     if (isnan(coverage)) coverage = 0.0f;
     if (coverage < 0.0f) coverage = 0.0f;
     if (coverage > 1.0f) coverage = 1.0f;
-    if (coverage < 1.0f || coverage_invert) {
+    if (coverage < 1.0f) {
         uint32_t cov_cnt = (uint32_t)(coverage * (float)samples + 0.5f);
         if (cov_cnt > samples) cov_cnt = samples;
         uint32_t cov_mask = (cov_cnt == 0u) ? 0u : ((cov_cnt >= 32u) ? 0xFFFFFFFFu : ((1u << cov_cnt) - 1u));

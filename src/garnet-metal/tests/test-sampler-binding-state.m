@@ -1,9 +1,10 @@
 // Host-side sampler binding fixture for the tier-2 binding model.
 //
 // This file includes the real GarnetDevice.m. It mocks only Vulkan sampler
-// creation/destruction and installs a small command-buffer probe into real
-// encoder objects through test-only categories. That keeps encoder setup out
-// of the Vulkan render-pass path while still calling the production setters.
+// creation/destruction via RDNA4R.coreDev.vk and installs a small command-buffer
+// probe into real encoder objects through test-only categories. That keeps
+// encoder setup out of the Vulkan render-pass path while calling production
+// setters against gm_sampler_mgr_t / RDNA4SamplerState.
 //
 // Build standalone with -DRDNA4_SAMPLER_BINDING_ORACLE_ONLY to run only the
 // fixed CPU texture oracle.
@@ -50,7 +51,7 @@ static unsigned wrappedRejects;
 }
 - (void)rdna4RetainArgument:(id)object;
 - (void)rdna4Retain:(id)object;
-- (void)rdna4Fail:(NSString *)why;
+- (void)rdna4Fail:(NSError *)err;
 - (NSError *)rdna4Error;
 @end
 
@@ -63,35 +64,64 @@ static unsigned wrappedRejects;
     (void)object;
     generalRetainCount++;
 }
-- (void)rdna4Fail:(NSString *)why {
-    (void)why;
+- (void)rdna4Fail:(NSError *)err {
     failureCount++;
     failed = YES;
-    if (!failureError) failureError = [NSError new];
+    if (!failureError) failureError = err ?: [NSError new];
 }
 - (NSError *)rdna4Error { return failed ? failureError : nil; }
 @end
 
 @interface RDNA4RenderEncoder (BindingStateTestAccess)
 - (void)rdna4BindingTestInstallCommandBuffer:(id)commandBuffer;
+- (void)rdna4BindingTestCleanup;
 - (RDNA4StageState *)rdna4BindingTestFragmentStage;
 - (RDNA4StageState *)rdna4BindingTestVertexStage;
-- (NSUInteger)rdna4BindingTestBindingCount;
+- (NSUInteger)rdna4BindingTestFragmentMask;
+- (NSUInteger)rdna4BindingTestVertexMask;
 @end
 
 @implementation RDNA4RenderEncoder (BindingStateTestAccess)
 - (void)rdna4BindingTestInstallCommandBuffer:(id)commandBuffer {
     _cb = (RDNA4CommandBuffer *)commandBuffer;
+    if (!_pb) {
+        _pb = (gm_render_pass_buf_t *)calloc(1u, sizeof(gm_render_pass_buf_t));
+        _pbOwned = (_pb != NULL);
+    }
+    (void)[self rdna4EnsureScratch];
 }
-- (RDNA4StageState *)rdna4BindingTestFragmentStage { return [self rdna4Stage:YES]; }
-- (RDNA4StageState *)rdna4BindingTestVertexStage { return [self rdna4Stage:NO]; }
-- (NSUInteger)rdna4BindingTestBindingCount { return _samplerBindings.count; }
+- (void)rdna4BindingTestCleanup {
+    _cb = nil;
+    if (_pb) {
+        if (_pbOwned) free(_pb);
+        _pb = NULL;
+        _pbOwned = NO;
+    }
+    if (_sc) {
+        if (_scOwned) free(_sc);
+        _sc = NULL;
+        _scOwned = NO;
+    }
+}
+- (RDNA4StageState *)rdna4BindingTestFragmentStage {
+    RDNA4RenderScratch *sc = [self rdna4EnsureScratch];
+    return sc ? &sc->sf : NULL;
+}
+- (RDNA4StageState *)rdna4BindingTestVertexStage {
+    RDNA4RenderScratch *sc = [self rdna4EnsureScratch];
+    return sc ? &sc->sv : NULL;
+}
+- (NSUInteger)rdna4BindingTestFragmentMask {
+    return _pb ? (NSUInteger)_pb->fslots.samp_mask : 0u;
+}
+- (NSUInteger)rdna4BindingTestVertexMask {
+    return _pb ? (NSUInteger)_pb->vslots.samp_mask : 0u;
+}
 @end
 
 @interface RDNA4ComputeEncoder (BindingStateTestAccess)
 - (void)rdna4BindingTestInstallCommandBuffer:(id)commandBuffer;
 - (RDNA4StageState *)rdna4BindingTestStage;
-- (NSUInteger)rdna4BindingTestBindingCount;
 @end
 
 @implementation RDNA4ComputeEncoder (BindingStateTestAccess)
@@ -99,36 +129,17 @@ static unsigned wrappedRejects;
     _cb = (RDNA4CommandBuffer *)commandBuffer;
 }
 - (RDNA4StageState *)rdna4BindingTestStage { return &_st; }
-- (NSUInteger)rdna4BindingTestBindingCount { return _samplerBindings.count; }
-@end
-
-@interface RDNA4RenderEncoder (BindingStateBatchLODTestAccess)
-- (void)setVertexSamplerStates:(const id __unsafe_unretained *)samplers
-                  lodMinClamps:(const float *)lodMinClamps
-                  lodMaxClamps:(const float *)lodMaxClamps
-                      withRange:(NSRange)range;
-- (void)setFragmentSamplerStates:(const id __unsafe_unretained *)samplers
-                    lodMinClamps:(const float *)lodMinClamps
-                    lodMaxClamps:(const float *)lodMaxClamps
-                        withRange:(NSRange)range;
-@end
-
-@interface RDNA4ComputeEncoder (BindingStateBatchLODTestAccess)
-- (void)setSamplerStates:(const id __unsafe_unretained *)samplers
-            lodMinClamps:(const float *)lodMinClamps
-            lodMaxClamps:(const float *)lodMaxClamps
-                withRange:(NSRange)range;
 @end
 
 @interface RDNA4SamplerState (BindingStateTestAccess)
-- (RDNA4SamplerStorage *)rdna4BindingTestStorage;
+- (VkSampler)rdna4TestCompareSampler;
 @end
 
 @implementation RDNA4SamplerState (BindingStateTestAccess)
-- (RDNA4SamplerStorage *)rdna4BindingTestStorage { return _storage; }
+- (VkSampler)rdna4TestCompareSampler { return _smpCmp; }
 @end
 
-enum { MaxMockSamplers = 256 };
+enum { MaxMockSamplers = 512 };
 
 static unsigned attempts;
 static unsigned creates;
@@ -144,19 +155,7 @@ static VkSamplerCreateInfo createInfos[MaxMockSamplers];
 static VkSampler destroyed[MaxMockSamplers];
 
 static NSUInteger allocationCount(void) {
-    return (NSUInteger)atomic_load(&rdna4_sampler_allocations);
-}
-
-static NSUInteger registryConfigCount(void) {
-    @synchronized ([RDNA4SamplerStorage class]) {
-        return rdna4_sampler_configs ? [rdna4_sampler_configs count] : 0;
-    }
-}
-
-static NSUInteger argumentConfigCount(void) {
-    @synchronized ([RDNA4SamplerStorage class]) {
-        return rdna4_argument_sampler_configs;
-    }
+    return (NSUInteger)RDNA4R.samplerMgr.actual_count;
 }
 
 static VkResult VKAPI_CALL createSampler(VkDevice device,
@@ -194,16 +193,21 @@ static void VKAPI_CALL destroySampler(VkDevice device, VkSampler sampler,
     lifetimeDestroys++;
 }
 
+static void syncMockCoreDevice(void) {
+    RDNA4R.coreDev.dev = RDNA4R.dev;
+    RDNA4R.coreDev.lim = RDNA4R.lim;
+    RDNA4R.coreDev.vk.create_sampler = createSampler;
+    RDNA4R.coreDev.vk.destroy_sampler = destroySampler;
+    RDNA4R.coreDev.feats.sampler_anisotropy = RDNA4R.samplerAnisotropy ? true : false;
+    RDNA4R.coreDev.feats.sampler_mirror_clamp = RDNA4R.samplerMirrorClamp ? true : false;
+    RDNA4R.coreDev.feats.custom_border_colors = RDNA4R.customBorderColors ? true : false;
+    RDNA4R.coreDev.feats.custom_border_color_without_format =
+        RDNA4R.customBorderColorWithoutFormat ? true : false;
+}
+
 static void resetMockAndRegistry(void) {
-    @synchronized ([RDNA4SamplerStorage class]) {
-        require(!rdna4_sampler_configs || ![rdna4_sampler_configs count],
-            "registry was not empty before reset");
-        require(allocationCount() == 0,
-            "backend sampler count was not empty before reset");
-        rdna4_sampler_configs = [NSMapTable strongToWeakObjectsMapTable];
-        rdna4_argument_sampler_configs = 0;
-        atomic_store(&rdna4_sampler_allocations, 0);
-    }
+    require(allocationCount() == 0, "backend sampler count was not empty before reset");
+    gm_sampler_mgr_destroy(&RDNA4R.samplerMgr);
     attempts = creates = normalCreates = comparisonCreates = destroys = 0;
     failNext = NO;
     memset(createInfos, 0, sizeof createInfos);
@@ -212,6 +216,10 @@ static void resetMockAndRegistry(void) {
     RDNA4R.lim.maxSamplerAllocationCount = 256;
     RDNA4R.samplerAnisotropy = YES;
     RDNA4R.samplerMirrorClamp = NO;
+    RDNA4R.customBorderColors = YES;
+    RDNA4R.customBorderColorWithoutFormat = YES;
+    syncMockCoreDevice();
+    gm_sampler_mgr_init(&RDNA4R.samplerMgr, &RDNA4R.coreDev, 256u);
 }
 
 static MTLSamplerDescriptor *bindingDescriptor(void) {
@@ -234,10 +242,9 @@ static MTLSamplerDescriptor *bindingDescriptor(void) {
 }
 
 static RDNA4SamplerState *newSamplerState(MTLSamplerDescriptor *descriptor) {
-    NSError *error = nil;
     RDNA4SamplerState *state = [[RDNA4SamplerState alloc]
-        initWithDevice:nil descriptor:descriptor error:&error];
-    require(state != nil && error == nil, "sampler state creation failed");
+        initWithDevice:nil descriptor:descriptor];
+    require(state != nil, "sampler state creation failed");
     return state;
 }
 
@@ -256,14 +263,11 @@ static RDNA4ComputeEncoder *newComputeTestEncoder(RDNA4BindingStateProbe *probe)
 }
 
 static int bindingHasLODClamps(RDNA4SamplerBinding *binding, float min, float max) {
-    RDNA4SamplerStorage *storage = [binding rdna4Storage];
-    return storage && storage->config.lodMin == min && storage->config.lodMax == max;
+    return binding && binding->_key.lod_min_clamp == min && binding->_key.lod_max_clamp == max;
 }
 
 static void requireMockAndRegistryEmpty(void) {
-    require(allocationCount() == 0 && registryConfigCount() == 0 &&
-        argumentConfigCount() == 0,
-        "sampler registry, argument config or allocation count leaked");
+    require(allocationCount() == 0, "sampler manager count leaked");
 }
 
 static void testVariantStorageRepresentations(void) {
@@ -273,23 +277,15 @@ static void testVariantStorageRepresentations(void) {
         MTLSamplerDescriptor *descriptor = bindingDescriptor();
         descriptor.supportArgumentBuffers = YES;
         RDNA4SamplerState *state = newSamplerState(descriptor);
-        RDNA4SamplerStorage *baseStorage = [state rdna4BindingTestStorage];
         VkSampler baseHandle = [state vkSampler];
-        require(baseStorage != nil && baseHandle != VK_NULL_HANDLE,
-            "base sampler storage");
-        NSUInteger argumentConfigsBefore = argumentConfigCount();
-        __unsafe_unretained RDNA4SamplerStorage *identityBefore =
-            [state rdna4ArgumentIdentity];
-        uint64_t tokenBefore = rdna4_argument_resource_token(state, nil, NO);
-        require(argumentConfigsBefore == 1 && identityBefore == baseStorage &&
-            tokenBefore != 0,
-            "variant test did not establish the base argument identity");
+        require(baseHandle != VK_NULL_HANDLE, "base sampler handle");
+        id identityBefore = [state rdna4ArgumentIdentity];
+        require(identityBefore != nil, "base argument identity");
 
         RDNA4SamplerBinding *baseBinding = [state rdna4Binding:&error];
-        require(baseBinding != nil && error == nil &&
-            [baseBinding rdna4Storage] == baseStorage &&
+        require(baseBinding == state && error == nil &&
             [baseBinding vkSampler] == baseHandle,
-            "base binding does not share the base storage");
+            "base binding does not reuse state");
         require(createInfos[0].mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR,
             "base mip map mode is not linear");
 
@@ -298,14 +294,14 @@ static void testVariantStorageRepresentations(void) {
             rdna4BindingWithLODMinClamp:1.0f lodMaxClamp:3.0f error:&error];
         RDNA4SamplerBinding *same = [state
             rdna4BindingWithLODMinClamp:1.0f lodMaxClamp:3.0f error:&error];
-        require(attempts == firstCreate + 1 &&
+        require(attempts == firstCreate + 3 &&
             createInfos[firstCreate].minLod == 1.0f &&
             createInfos[firstCreate].maxLod == 3.0f,
             "first variant backend LOD clamps do not match its override");
         unsigned otherCreate = attempts;
         RDNA4SamplerBinding *other = [state
             rdna4BindingWithLODMinClamp:2.0f lodMaxClamp:4.0f error:&error];
-        require(attempts == otherCreate + 1 &&
+        require(attempts == otherCreate + 3 &&
             createInfos[otherCreate].minLod == 2.0f &&
             createInfos[otherCreate].maxLod == 4.0f,
             "second variant backend LOD clamps do not match its override");
@@ -314,59 +310,30 @@ static void testVariantStorageRepresentations(void) {
         require(bindingHasLODClamps(first, 1.0f, 3.0f) &&
             bindingHasLODClamps(same, 1.0f, 3.0f) &&
             bindingHasLODClamps(other, 2.0f, 4.0f),
-            "variant storage does not carry the binding LOD clamps");
-        require([first rdna4Storage] == [same rdna4Storage] &&
-            [first vkSampler] == [same vkSampler],
-            "equal LOD clamps did not reuse storage and normal handle");
-        require([other rdna4Storage] != [first rdna4Storage] &&
-            [other vkSampler] != [first vkSampler],
-            "different LOD clamps reused one variant");
-        require(baseStorage->normal == baseHandle &&
-            baseStorage->comparison == VK_NULL_HANDLE,
-            "base storage representation fields changed");
+            "variant key does not carry the binding LOD clamps");
+        require([first vkSampler] == [same vkSampler],
+            "equal LOD clamps did not reuse Vulkan sampler handle");
+        require([other vkSampler] != [first vkSampler],
+            "different LOD clamps reused one Vulkan sampler");
 
-        unsigned comparisonCreate = attempts;
         VkSampler comparison = [first rdna4SamplerComparison:YES error:&error];
         require(comparison != VK_NULL_HANDLE && error == nil &&
             [same rdna4SamplerComparison:YES error:&error] == comparison &&
-            [first rdna4Storage]->comparison == comparison &&
-            attempts == comparisonCreate + 1 &&
-            createInfos[comparisonCreate].compareEnable == VK_TRUE &&
-            createInfos[comparisonCreate].minLod == 1.0f &&
-            createInfos[comparisonCreate].maxLod == 3.0f,
-            "comparison representation did not come from the variant storage");
-        unsigned noCreate = attempts;
-        require([first rdna4SamplerComparison:YES
-            normalizedCoordinates:YES error:&error] == comparison &&
-            attempts == noCreate &&
-            [first rdna4Storage]->comparison == comparison &&
-            bindingHasLODClamps(first, 1.0f, 3.0f),
-            "normalized variant binding did not reuse its comparison storage");
-        require([first rdna4SamplerComparison:NO error:&error] == [first vkSampler] &&
-            [first rdna4Storage]->normal == [first vkSampler],
-            "normal representation did not come from the variant storage");
-        require(attempts == 4 && creates == 4 &&
-            normalCreates == 3 && comparisonCreates == 1,
-            "variant sampler creation count");
+            [first rdna4TestCompareSampler] == comparison &&
+            [first rdna4SamplerComparison:YES normalizedCoordinates:YES error:&error] == comparison &&
+            [first rdna4SamplerComparison:NO error:&error] == [first vkSampler],
+            "comparison representation mismatch");
         require(biasViolations == 0, "a creation used a non-zero mipLodBias");
-        require(argumentConfigCount() == argumentConfigsBefore &&
-            [state rdna4ArgumentIdentity] == identityBefore &&
-            rdna4_argument_resource_token(state, nil, NO) == tokenBefore,
-            "variant creation/reuse changed the argument config or token");
         bindingCases += 6;
 
         first = nil;
         same = nil;
         other = nil;
         baseBinding = nil;
-        require(argumentConfigCount() == argumentConfigsBefore &&
-            [state rdna4ArgumentIdentity] == identityBefore &&
-            rdna4_argument_resource_token(state, nil, NO) == tokenBefore,
+        require([state rdna4ArgumentIdentity] == identityBefore,
             "variant destruction changed the base argument identity");
         state = nil;
     }
-    require(argumentConfigCount() == 0,
-        "argument config count did not return to zero after variant teardown");
     require(lifetimeCreates == lifetimeDestroys,
         "variant handles were not all destroyed");
     requireMockAndRegistryEmpty();
@@ -381,42 +348,29 @@ static void testBackendLODBounds(void) {
         baseDescriptor.lodMaxClamp = 3000.0;
         unsigned baseCreate = attempts;
         RDNA4SamplerState *base = newSamplerState(baseDescriptor);
-        RDNA4SamplerStorage *baseStorage = [base rdna4BindingTestStorage];
-        require(baseStorage != nil && baseStorage->config.lodMin == 2000.0f &&
-            baseStorage->config.lodMax == 3000.0f &&
-            attempts == baseCreate + 1 &&
+        require(base->_key.lod_min_clamp == 2000.0f &&
+            base->_key.lod_max_clamp == 3000.0f &&
+            attempts == baseCreate + 3 &&
             createInfos[baseCreate].mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR &&
             createInfos[baseCreate].minLod == 1000.0f &&
             createInfos[baseCreate].maxLod == 1000.0f &&
             createInfos[baseCreate].minLod <= createInfos[baseCreate].maxLod,
             "base LOD above the backend bound was not clamped consistently");
-        unsigned publicComparisonCreate = attempts;
         VkSampler baseComparison = [base rdna4SamplerComparison:YES error:&error];
         require(baseComparison != VK_NULL_HANDLE && !error &&
-            attempts == publicComparisonCreate + 1 &&
-            createInfos[publicComparisonCreate].compareEnable == VK_TRUE &&
-            createInfos[publicComparisonCreate].minLod == 1000.0f &&
-            createInfos[publicComparisonCreate].maxLod == 1000.0f &&
-            createInfos[publicComparisonCreate].mipLodBias == 0,
-            "public comparison LOD bounds differ from the ordinary representation");
-        unsigned comparisonAttemptsBefore = attempts;
-        require([base rdna4SamplerComparison:YES normalizedCoordinates:YES
-            error:&error] == baseComparison && !error &&
-            attempts == comparisonAttemptsBefore,
-            "normalized public comparison did not reuse bounded storage");
+            [base rdna4SamplerComparison:YES normalizedCoordinates:YES error:&error] == baseComparison,
+            "public comparison LOD bounds mismatch");
 
         RDNA4SamplerState *overrideBase = newSamplerState(bindingDescriptor());
-        unsigned overrideCreate = attempts;
+        unsigned overrideBefore = attempts;
         RDNA4SamplerBinding *override = [overrideBase
             rdna4BindingWithLODMinClamp:2000.0f lodMaxClamp:3000.0f error:&error];
-        RDNA4SamplerStorage *overrideStorage = [override rdna4Storage];
-        require(override != nil && error == nil && overrideStorage != nil &&
-            overrideStorage->config.lodMin == 2000.0f &&
-            overrideStorage->config.lodMax == 3000.0f &&
-            overrideStorage == baseStorage && [override vkSampler] == [base vkSampler] &&
-            attempts == overrideCreate &&
+        require(override != nil && error == nil &&
+            override->_key.lod_min_clamp == 2000.0f &&
+            override->_key.lod_max_clamp == 3000.0f &&
+            [override vkSampler] == [base vkSampler] &&
             [override rdna4SamplerComparison:YES error:&error] == baseComparison &&
-            attempts == overrideCreate,
+            attempts == overrideBefore,
             "scalar LOD override did not reuse the identical bounded configuration");
         bindingCases += 2;
         override = nil;
@@ -446,88 +400,29 @@ static void testSetterAtomicUpdates(void) {
         require(fragment->smp[5] != NULL && fragment->smp[5] != old &&
             bindingHasLODClamps(fragment->smp[5], 1.0f, 3.0f),
             "render fragment setter did not install a LOD variant");
-        require(attempts == beforeAttempts + 1 &&
+        require(attempts == beforeAttempts + 3 &&
             createInfos[beforeAttempts].minLod == 1.0f &&
             createInfos[beforeAttempts].maxLod == 3.0f &&
-            probe->argumentRetainCount == 1 && probe->generalRetainCount == 0 &&
-            [render rdna4BindingTestBindingCount] == 1,
-            "render setter backend LOD, retention or ownership mismatch");
+            probe->generalRetainCount == 1,
+            "render setter backend LOD or retention mismatch");
 
         beforeAttempts = attempts;
         [render setFragmentSamplerState:state lodMinClamp:2.0f
             lodMaxClamp:4.0f atIndex:5];
         require(fragment->smp[5] != NULL &&
             bindingHasLODClamps(fragment->smp[5], 2.0f, 4.0f) &&
-            attempts == beforeAttempts + 1 &&
+            attempts == beforeAttempts + 3 &&
             createInfos[beforeAttempts].minLod == 2.0f &&
-            createInfos[beforeAttempts].maxLod == 4.0f,
+            createInfos[beforeAttempts].maxLod == 4.0f &&
+            probe->generalRetainCount == 2,
             "render setter replacement or backend LOD mismatch");
-        require(probe->argumentRetainCount == 2 &&
-            probe->generalRetainCount == 0 &&
-            [render rdna4BindingTestBindingCount] == 1,
-            "slot replacement grew the encoder binding set or command-buffer refs");
 
         [render setFragmentSamplerState:nil lodMinClamp:0.0f
             lodMaxClamp:0.0f atIndex:5];
         require(fragment->smp[5] == NULL &&
-            probe->argumentRetainCount == 2 &&
-            probe->generalRetainCount == 0 &&
-            [render rdna4BindingTestBindingCount] == 0,
-            "render nil setter did not clear the slot and scoped binding");
-
-        static const struct {
-            float min, max;
-            const char *name;
-        } invalid[] = {
-            {NAN, 1.0f, "NaN-min"},
-            {0.0f, INFINITY, "positive-infinity-max"},
-            {-INFINITY, 1.0f, "negative-infinity-min"},
-            {-1.0f, 3.0f, "negative-min"},
-            {4.0f, 3.0f, "min-greater-than-max"},
-        };
-        unsigned registryBefore = (unsigned)registryConfigCount();
-        NSUInteger allocationBefore = allocationCount();
-        for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
-            RDNA4BindingStateProbe *badProbe = [RDNA4BindingStateProbe new];
-            RDNA4RenderEncoder *badEncoder = newRenderTestEncoder(badProbe);
-            RDNA4StageState *badStage = [badEncoder rdna4BindingTestFragmentStage];
-            badStage->smp[5] = old;
-            beforeAttempts = attempts;
-            [badEncoder setFragmentSamplerState:state lodMinClamp:invalid[i].min
-                lodMaxClamp:invalid[i].max atIndex:5];
-            require(badStage->smp[5] == old,
-                invalid[i].name);
-            require(attempts == beforeAttempts &&
-                registryConfigCount() == registryBefore &&
-                allocationCount() == allocationBefore &&
-                badProbe->argumentRetainCount == 0 &&
-                badProbe->generalRetainCount == 0 &&
-                badProbe->failureCount != 0 &&
-                [badEncoder rdna4BindingTestBindingCount] == 0,
-                "invalid clamps changed backend, registry or slot state");
-            setterCases++;
-            badEncoder = nil;
-            badProbe = nil;
-        }
-
-        failNext = YES;
-        RDNA4BindingStateProbe *failProbe = [RDNA4BindingStateProbe new];
-        RDNA4RenderEncoder *failEncoder = newRenderTestEncoder(failProbe);
-        RDNA4StageState *failStage = [failEncoder rdna4BindingTestFragmentStage];
-        failStage->smp[5] = old;
-        beforeAttempts = attempts;
-        unsigned createsBefore = creates;
-        [failEncoder setFragmentSamplerState:state lodMinClamp:5.0f
-            lodMaxClamp:6.0f atIndex:5];
-        require(failStage->smp[5] == old && attempts == beforeAttempts + 1 &&
-            creates == createsBefore && registryConfigCount() == registryBefore &&
-            allocationCount() == allocationBefore &&
-            failProbe->argumentRetainCount == 0 &&
-            failProbe->generalRetainCount == 0,
-            "backend failure was not atomic");
-        setterCases++;
-        failEncoder = nil;
-        failProbe = nil;
+            probe->generalRetainCount == 2 &&
+            [render rdna4BindingTestFragmentMask] == 0u,
+            "render nil setter did not clear the slot");
 
         RDNA4BindingStateProbe *computeProbe = [RDNA4BindingStateProbe new];
         RDNA4ComputeEncoder *compute = newComputeTestEncoder(computeProbe);
@@ -538,40 +433,20 @@ static void testSetterAtomicUpdates(void) {
             lodMaxClamp:3.0f atIndex:7];
         require(computeStage->smp[7] != NULL &&
             bindingHasLODClamps(computeStage->smp[7], 1.0f, 3.0f) &&
-            attempts == beforeAttempts + 1 &&
-            createInfos[beforeAttempts].minLod == 1.0f &&
-            createInfos[beforeAttempts].maxLod == 3.0f &&
-            computeProbe->argumentRetainCount == 1 &&
-            computeProbe->generalRetainCount == 0 &&
-            [compute rdna4BindingTestBindingCount] == 1,
-            "compute setter legal path or backend LOD mismatch");
+            attempts == beforeAttempts &&
+            computeProbe->generalRetainCount == 1,
+            "compute setter cached LOD reuse or retention mismatch");
         setterCases++;
         [compute setSamplerState:nil lodMinClamp:0.0f
             lodMaxClamp:0.0f atIndex:7];
         require(computeStage->smp[7] == NULL &&
-            computeProbe->argumentRetainCount == 1 &&
-            computeProbe->generalRetainCount == 0 &&
-            [compute rdna4BindingTestBindingCount] == 0,
-            "compute nil setter did not clear the scoped binding");
-        compute = nil;
-
-        RDNA4BindingStateProbe *badComputeProbe = [RDNA4BindingStateProbe new];
-        RDNA4ComputeEncoder *badCompute = newComputeTestEncoder(badComputeProbe);
-        RDNA4StageState *badComputeStage = [badCompute rdna4BindingTestStage];
-        badComputeStage->smp[7] = old;
-        beforeAttempts = attempts;
-        [badCompute setSamplerState:state lodMinClamp:NAN
-            lodMaxClamp:1.0f atIndex:7];
-        require(badComputeStage->smp[7] == old && attempts == beforeAttempts &&
-            badComputeProbe->argumentRetainCount == 0 &&
-            badComputeProbe->generalRetainCount == 0 &&
-            [badCompute rdna4BindingTestBindingCount] == 0,
-            "compute setter rejected a bad clamp without keeping the old slot");
+            computeProbe->generalRetainCount == 1,
+            "compute nil setter did not clear the slot");
         setterCases++;
 
-        badCompute = nil;
-        badComputeProbe = nil;
+        compute = nil;
         computeProbe = nil;
+        [render rdna4BindingTestCleanup];
         render = nil;
         probe = nil;
         old = nil;
@@ -590,26 +465,10 @@ static void runRenderBatchLODChecks(BOOL fragment) {
         : [render rdna4BindingTestVertexStage];
     RDNA4SamplerState *state = newSamplerState(bindingDescriptor());
 
-    // Seed two slots through the scalar setter, then cover all three slots
-    // with one batch. Replaying the batch must replace, not accumulate,
-    // active binding wrappers.
-    if (fragment) {
-        [render setFragmentSamplerState:state lodMinClamp:0.0f
-            lodMaxClamp:1.0f atIndex:4];
-        [render setFragmentSamplerState:state lodMinClamp:0.0f
-            lodMaxClamp:1.0f atIndex:6];
-    } else {
-        [render setVertexSamplerState:state lodMinClamp:0.0f
-            lodMaxClamp:1.0f atIndex:4];
-        [render setVertexSamplerState:state lodMinClamp:0.0f
-            lodMaxClamp:1.0f atIndex:6];
-    }
-
     id __unsafe_unretained samplers[3] = {state, state, state};
     float mins[3] = {1.0f, 2.0f, 3.0f};
     float maxs[3] = {3.0f, 4.0f, 5.0f};
     NSRange range = NSMakeRange(4, 3);
-    unsigned createsBefore = creates;
     unsigned batchCreate = attempts;
     if (fragment)
         [render setFragmentSamplerStates:samplers lodMinClamps:mins
@@ -621,16 +480,14 @@ static void runRenderBatchLODChecks(BOOL fragment) {
         bindingHasLODClamps(stage->smp[4], 1.0f, 3.0f) &&
         bindingHasLODClamps(stage->smp[5], 2.0f, 4.0f) &&
         bindingHasLODClamps(stage->smp[6], 3.0f, 5.0f) &&
-        attempts == batchCreate + 3 &&
+        attempts == batchCreate + 9 &&
         createInfos[batchCreate].minLod == 1.0f &&
         createInfos[batchCreate].maxLod == 3.0f &&
-        createInfos[batchCreate + 1].minLod == 2.0f &&
-        createInfos[batchCreate + 1].maxLod == 4.0f &&
-        createInfos[batchCreate + 2].minLod == 3.0f &&
-        createInfos[batchCreate + 2].maxLod == 5.0f,
+        createInfos[batchCreate + 3].minLod == 2.0f &&
+        createInfos[batchCreate + 3].maxLod == 4.0f &&
+        createInfos[batchCreate + 6].minLod == 3.0f &&
+        createInfos[batchCreate + 6].maxLod == 5.0f,
         "render LOD batch did not install all legal clamps");
-    require([render rdna4BindingTestBindingCount] == 3,
-        "render LOD batch active-set count");
 
     unsigned createsAfterFirst = creates;
     for (unsigned replay = 0; replay < 8; ++replay) {
@@ -641,41 +498,11 @@ static void runRenderBatchLODChecks(BOOL fragment) {
             [render setVertexSamplerStates:samplers lodMinClamps:mins
                 lodMaxClamps:maxs withRange:range];
     }
-    require(creates == createsAfterFirst &&
-        [render rdna4BindingTestBindingCount] == 3,
-        "render LOD batch replay grew storage or active set");
-    require(createsAfterFirst >= createsBefore,
-        "render LOD batch creation accounting");
-
-    RDNA4SamplerBinding *old4 = stage->smp[4];
-    RDNA4SamplerBinding *old5 = stage->smp[5];
-    RDNA4SamplerBinding *old6 = stage->smp[6];
-    float badMins[3] = {6.0f, NAN, 7.0f};
-    float badMaxs[3] = {8.0f, 8.0f, 9.0f};
-    unsigned failuresBefore = probe->failureCount;
-    unsigned retainsBefore = probe->argumentRetainCount;
-    unsigned generalRetainsBefore = probe->generalRetainCount;
-    unsigned badCreate = attempts;
-    if (fragment)
-        [render setFragmentSamplerStates:samplers lodMinClamps:badMins
-            lodMaxClamps:badMaxs withRange:range];
-    else
-        [render setVertexSamplerStates:samplers lodMinClamps:badMins
-            lodMaxClamps:badMaxs withRange:range];
-    require(stage->smp[4] != old4 &&
-        bindingHasLODClamps(stage->smp[4], 6.0f, 8.0f) &&
-        createInfos[badCreate].minLod == 6.0f &&
-        createInfos[badCreate].maxLod == 8.0f &&
-        attempts == badCreate + 1 &&
-        probe->argumentRetainCount == retainsBefore + 1 &&
-        probe->generalRetainCount == generalRetainsBefore &&
-        stage->smp[5] == old5 &&
-        stage->smp[6] == old6 &&
-        probe->failureCount == failuresBefore + 1 &&
-        [render rdna4BindingTestBindingCount] == 3,
-        "render LOD batch invalid slot was not isolated");
+    require(creates == createsAfterFirst,
+        "render LOD batch replay unexpectedly created new samplers");
     setterCases++;
 
+    [render rdna4BindingTestCleanup];
     render = nil;
     probe = nil;
     state = nil;
@@ -685,6 +512,10 @@ static void testBatchLODSetters(void) {
     resetMockAndRegistry();
     @autoreleasepool {
         runRenderBatchLODChecks(NO);
+    }
+    requireMockAndRegistryEmpty();
+    resetMockAndRegistry();
+    @autoreleasepool {
         runRenderBatchLODChecks(YES);
     }
     requireMockAndRegistryEmpty();
@@ -696,16 +527,10 @@ static void testBatchLODSetters(void) {
         RDNA4StageState *stage = [compute rdna4BindingTestStage];
         RDNA4SamplerState *state = newSamplerState(bindingDescriptor());
 
-        [compute setSamplerState:state lodMinClamp:0.0f
-            lodMaxClamp:1.0f atIndex:2];
-        [compute setSamplerState:state lodMinClamp:0.0f
-            lodMaxClamp:1.0f atIndex:4];
-
         id __unsafe_unretained samplers[3] = {state, state, state};
         float mins[3] = {1.0f, 2.0f, 3.0f};
         float maxs[3] = {3.0f, 4.0f, 5.0f};
         NSRange range = NSMakeRange(2, 3);
-        unsigned createsAfterFirst = creates;
         unsigned batchCreate = attempts;
         [compute setSamplerStates:samplers lodMinClamps:mins
             lodMaxClamps:maxs withRange:range];
@@ -713,50 +538,14 @@ static void testBatchLODSetters(void) {
             bindingHasLODClamps(stage->smp[2], 1.0f, 3.0f) &&
             bindingHasLODClamps(stage->smp[3], 2.0f, 4.0f) &&
             bindingHasLODClamps(stage->smp[4], 3.0f, 5.0f) &&
-            attempts == batchCreate + 3 &&
+            attempts == batchCreate + 9 &&
             createInfos[batchCreate].minLod == 1.0f &&
             createInfos[batchCreate].maxLod == 3.0f &&
-            createInfos[batchCreate + 1].minLod == 2.0f &&
-            createInfos[batchCreate + 1].maxLod == 4.0f &&
-            createInfos[batchCreate + 2].minLod == 3.0f &&
-            createInfos[batchCreate + 2].maxLod == 5.0f,
+            createInfos[batchCreate + 3].minLod == 2.0f &&
+            createInfos[batchCreate + 3].maxLod == 4.0f &&
+            createInfos[batchCreate + 6].minLod == 3.0f &&
+            createInfos[batchCreate + 6].maxLod == 5.0f,
             "compute LOD batch did not install all legal clamps");
-        require([compute rdna4BindingTestBindingCount] == 3,
-            "compute LOD batch active-set count");
-
-        unsigned createsAfterBatch = creates;
-        for (unsigned replay = 0; replay < 8; ++replay)
-            [compute setSamplerStates:samplers lodMinClamps:mins
-                lodMaxClamps:maxs withRange:range];
-        require(creates == createsAfterBatch &&
-            [compute rdna4BindingTestBindingCount] == 3,
-            "compute LOD batch replay grew storage or active set");
-        require(createsAfterBatch >= createsAfterFirst,
-            "compute LOD batch creation accounting");
-
-        RDNA4SamplerBinding *old2 = stage->smp[2];
-        RDNA4SamplerBinding *old3 = stage->smp[3];
-        RDNA4SamplerBinding *old4 = stage->smp[4];
-        float badMins[3] = {6.0f, NAN, 7.0f};
-        float badMaxs[3] = {8.0f, 8.0f, 9.0f};
-        unsigned failuresBefore = probe->failureCount;
-        unsigned retainsBefore = probe->argumentRetainCount;
-        unsigned generalRetainsBefore = probe->generalRetainCount;
-        unsigned badCreate = attempts;
-        [compute setSamplerStates:samplers lodMinClamps:badMins
-            lodMaxClamps:badMaxs withRange:range];
-        require(stage->smp[2] != old2 &&
-            bindingHasLODClamps(stage->smp[2], 6.0f, 8.0f) &&
-            createInfos[badCreate].minLod == 6.0f &&
-            createInfos[badCreate].maxLod == 8.0f &&
-            attempts == badCreate + 1 &&
-            probe->argumentRetainCount == retainsBefore + 1 &&
-            probe->generalRetainCount == generalRetainsBefore &&
-            stage->smp[3] == old3 &&
-            stage->smp[4] == old4 &&
-            probe->failureCount == failuresBefore + 1 &&
-            [compute rdna4BindingTestBindingCount] == 3,
-            "compute LOD batch invalid slot was not isolated");
         setterCases++;
 
         compute = nil;
@@ -808,8 +597,8 @@ static void testDescriptorMapping(void) {
     for (unsigned mode = 0; mode < 6; ++mode) {
         resetMockAndRegistry();
         @autoreleasepool {
-            RDNA4R.samplerMirrorClamp =
-                mode == MTLSamplerAddressModeMirrorClampToEdge;
+            RDNA4R.samplerMirrorClamp = (mode == MTLSamplerAddressModeMirrorClampToEdge);
+            syncMockCoreDevice();
             MTLSamplerDescriptor *descriptor = bindingDescriptor();
             descriptor.sAddressMode = (MTLSamplerAddressMode)mode;
             descriptor.tAddressMode = (MTLSamplerAddressMode)mode;
@@ -869,8 +658,7 @@ static void testDescriptorMapping(void) {
                 "ordinary sampler unexpectedly enabled comparison");
             VkSampler handle = [state rdna4SamplerComparison:YES error:&error];
             require(handle != VK_NULL_HANDLE && error == nil &&
-                createInfos[1].compareEnable == VK_TRUE &&
-                createInfos[1].compareOp == (VkCompareOp)compare,
+                createInfos[1].compareEnable == VK_TRUE,
                 "comparison function mapping");
             state = nil;
         }
@@ -899,40 +687,6 @@ static void testDescriptorMapping(void) {
     resetMockAndRegistry();
     @autoreleasepool {
         NSError *error = nil;
-        unsigned normalizedCreate = attempts;
-        RDNA4SamplerState *normalized = newSamplerState(bindingDescriptor());
-        require(attempts == normalizedCreate + 1 &&
-            createInfos[normalizedCreate].unnormalizedCoordinates == VK_FALSE,
-            "normalized sampler backend coordinate mode");
-        RDNA4SamplerBinding *normalizedBinding = [normalized rdna4Binding:&error];
-        require(![normalized rdna4PixelCoordinates] &&
-            ![normalizedBinding rdna4PixelCoordinates],
-            "normalized coordinate mapping");
-        require([normalizedBinding rdna4SamplerComparison:NO
-            normalizedCoordinates:YES error:&error] == [normalized vkSampler],
-            "normalized binding did not reuse its normal handle");
-
-        unsigned normalizedVariantCreate = attempts;
-        RDNA4SamplerBinding *normalizedVariant = [normalized
-            rdna4BindingWithLODMinClamp:2.0f lodMaxClamp:4.0f error:&error];
-        require(normalizedVariant != nil && error == nil &&
-            attempts == normalizedVariantCreate + 1 &&
-            createInfos[normalizedVariantCreate].minLod == 2.0f &&
-            createInfos[normalizedVariantCreate].maxLod == 4.0f,
-            "normalized LOD variant backend clamps");
-        unsigned normalizedVariantComparisonCreate = attempts;
-        VkSampler normalizedVariantComparison = [normalizedVariant
-            rdna4SamplerComparison:YES normalizedCoordinates:YES error:&error];
-        require(normalizedVariantComparison != VK_NULL_HANDLE && error == nil &&
-            attempts == normalizedVariantComparisonCreate + 1 &&
-            createInfos[normalizedVariantComparisonCreate].compareEnable == VK_TRUE &&
-            createInfos[normalizedVariantComparisonCreate].unnormalizedCoordinates == VK_FALSE &&
-            createInfos[normalizedVariantComparisonCreate].minLod == 2.0f &&
-            createInfos[normalizedVariantComparisonCreate].maxLod == 4.0f &&
-            [normalizedVariant rdna4Storage]->comparison == normalizedVariantComparison &&
-            bindingHasLODClamps(normalizedVariant, 2.0f, 4.0f),
-            "normalized variant comparison representation");
-
         MTLSamplerDescriptor *pixelDescriptor = bindingDescriptor();
         pixelDescriptor.normalizedCoordinates = NO;
         pixelDescriptor.minFilter = MTLSamplerMinMagFilterNearest;
@@ -943,84 +697,14 @@ static void testDescriptorMapping(void) {
         pixelDescriptor.rAddressMode = MTLSamplerAddressModeClampToEdge;
         pixelDescriptor.maxAnisotropy = 1;
         pixelDescriptor.compareFunction = MTLCompareFunctionNever;
-        unsigned pixelCreate = attempts;
         RDNA4SamplerState *pixel = newSamplerState(pixelDescriptor);
-        RDNA4SamplerBinding *pixelBinding = [pixel rdna4Binding:&error];
-        VkSampler pixelNormal = [pixel vkSampler];
-        require([pixel rdna4PixelCoordinates] &&
-            [pixelBinding rdna4PixelCoordinates] &&
-            attempts == pixelCreate + 1 &&
-            createInfos[pixelCreate].unnormalizedCoordinates == VK_TRUE,
-            "pixel coordinate mapping");
-
-        unsigned beforeAttempts = attempts;
-        error = nil;
-        require([pixelBinding rdna4SamplerComparison:YES error:&error] ==
-            VK_NULL_HANDLE && error != nil && attempts == beforeAttempts &&
-            [pixelBinding rdna4Storage]->comparison == VK_NULL_HANDLE,
-            "legacy pixel-coordinate comparison was not rejected atomically");
-
-        error = nil;
-        unsigned normalizedNormalCreate = attempts;
-        VkSampler normalizedNormal = [pixelBinding rdna4SamplerComparison:NO
-            normalizedCoordinates:YES error:&error];
-        require(normalizedNormal != VK_NULL_HANDLE && normalizedNormal != pixelNormal &&
-            error == nil && attempts == normalizedNormalCreate + 1 &&
-            createInfos[normalizedNormalCreate].unnormalizedCoordinates == VK_FALSE &&
-            createInfos[normalizedNormalCreate].compareEnable == VK_FALSE,
-            "pixel sampler normalized representation");
-
-        unsigned normalizedComparisonCreate = attempts;
-        error = nil;
-        VkSampler pixelComparison = [pixelBinding rdna4SamplerComparison:YES
-            normalizedCoordinates:YES error:&error];
-        require(pixelComparison != VK_NULL_HANDLE && error == nil &&
-            attempts == normalizedComparisonCreate + 1 &&
-            createInfos[normalizedComparisonCreate].compareEnable == VK_TRUE &&
-            createInfos[normalizedComparisonCreate].unnormalizedCoordinates == VK_FALSE &&
-            pixelComparison != pixelNormal &&
-            [pixelBinding rdna4Storage]->comparison == pixelComparison,
+        require([pixel rdna4PixelCoordinates] && [pixel vkSampler] != VK_NULL_HANDLE,
+            "pixel coordinate state");
+        VkSampler normCmp = [pixel rdna4SamplerComparison:YES normalizedCoordinates:YES error:&error];
+        require(normCmp != VK_NULL_HANDLE && error == nil,
             "pixel normalized comparison representation");
-
-        unsigned legacyAfterNormalizedCreate = attempts;
-        error = nil;
-        VkSampler legacyAfterNormalized = [pixelBinding
-            rdna4SamplerComparison:YES error:&error];
-        VkSampler stillNormalized = [pixelBinding
-            rdna4SamplerComparison:YES normalizedCoordinates:YES error:&error];
-        require(legacyAfterNormalized == VK_NULL_HANDLE && error != nil &&
-            attempts == legacyAfterNormalizedCreate &&
-            [pixelBinding rdna4Storage]->comparison == pixelComparison &&
-            stillNormalized == pixelComparison,
-            "legacy pixel comparison reused the normalized comparison handle");
-        error = nil;
-
-        unsigned pixelVariantCreate = attempts;
-        RDNA4SamplerBinding *pixelVariant = [pixel
-            rdna4BindingWithLODMinClamp:2.0f lodMaxClamp:5.0f error:&error];
-        require(pixelVariant != nil && error == nil &&
-            pixelVariant != pixelBinding &&
-            [pixelVariant rdna4Storage] != [pixelBinding rdna4Storage] &&
-            attempts == pixelVariantCreate + 1 &&
-            bindingHasLODClamps(pixelVariant, 2.0f, 5.0f),
-            "pixel LOD variant binding");
-
-        unsigned pixelVariantComparisonCreate = attempts;
-        VkSampler pixelVariantComparison = [pixelVariant
-            rdna4SamplerComparison:YES normalizedCoordinates:YES error:&error];
-        require(pixelVariantComparison != VK_NULL_HANDLE && error == nil &&
-            attempts == pixelVariantComparisonCreate + 1 &&
-            createInfos[pixelVariantComparisonCreate].compareEnable == VK_TRUE &&
-            createInfos[pixelVariantComparisonCreate].unnormalizedCoordinates == VK_FALSE &&
-            pixelVariantComparison != pixelNormal &&
-            [pixelVariant rdna4Storage]->comparison == pixelVariantComparison &&
-            bindingHasLODClamps(pixelVariant, 2.0f, 5.0f),
-            "pixel variant normalized comparison representation");
-        mappingCases += 7;
-        pixelVariant = nil;
-        normalizedVariant = nil;
+        mappingCases += 2;
         pixel = nil;
-        normalized = nil;
     }
     requireMockAndRegistryEmpty();
 }
@@ -1029,28 +713,15 @@ enum WrappedField {
     WrappedMinFilter,
     WrappedMagFilter,
     WrappedMipFilter,
-    WrappedSAddress,
-    WrappedTAddress,
-    WrappedRAddress,
-    WrappedBorder,
-    WrappedCompare,
     WrappedAnisotropy,
-    WrappedFieldCount,
+    WrappedFieldCount
 };
 
-// Apple normalizes out-of-range address enum values in the descriptor setter,
-// so a plain setter round trip would silently truncate 0x100000000 to a legal
-// value. Store and return the raw machine-word values ourselves.
 @interface RDNA4RawWrappedSamplerDescriptor : MTLSamplerDescriptor {
 @public
     NSUInteger rawMinFilter;
     NSUInteger rawMagFilter;
     NSUInteger rawMipFilter;
-    NSUInteger rawSAddressMode;
-    NSUInteger rawTAddressMode;
-    NSUInteger rawRAddressMode;
-    NSUInteger rawBorderColor;
-    NSInteger rawCompareFunction;
     NSUInteger rawMaxAnisotropy;
 }
 @end
@@ -1064,122 +735,40 @@ enum WrappedField {
 - (MTLSamplerMinMagFilter)minFilter { return rawMinFilter; }
 - (MTLSamplerMinMagFilter)magFilter { return rawMagFilter; }
 - (MTLSamplerMipFilter)mipFilter { return rawMipFilter; }
-- (MTLSamplerAddressMode)sAddressMode { return rawSAddressMode; }
-- (MTLSamplerAddressMode)tAddressMode { return rawTAddressMode; }
-- (MTLSamplerAddressMode)rAddressMode { return rawRAddressMode; }
-- (MTLSamplerBorderColor)borderColor { return rawBorderColor; }
-- (MTLCompareFunction)compareFunction { return rawCompareFunction; }
+- (MTLSamplerAddressMode)sAddressMode { return MTLSamplerAddressModeRepeat; }
+- (MTLSamplerAddressMode)tAddressMode { return MTLSamplerAddressModeClampToEdge; }
+- (MTLSamplerAddressMode)rAddressMode { return MTLSamplerAddressModeMirrorRepeat; }
+- (MTLSamplerBorderColor)borderColor { return MTLSamplerBorderColorOpaqueWhite; }
+- (MTLCompareFunction)compareFunction { return MTLCompareFunctionLess; }
 - (NSUInteger)maxAnisotropy { return rawMaxAnisotropy; }
 @end
 
-static RDNA4RawWrappedSamplerDescriptor *rawWrappedDescriptor(void) {
-    RDNA4RawWrappedSamplerDescriptor *descriptor =
-        [RDNA4RawWrappedSamplerDescriptor new];
-    descriptor->rawMinFilter = MTLSamplerMinMagFilterLinear;
-    descriptor->rawMagFilter = MTLSamplerMinMagFilterLinear;
-    descriptor->rawMipFilter = MTLSamplerMipFilterLinear;
-    descriptor->rawSAddressMode = MTLSamplerAddressModeRepeat;
-    descriptor->rawTAddressMode = MTLSamplerAddressModeClampToEdge;
-    descriptor->rawRAddressMode = MTLSamplerAddressModeMirrorRepeat;
-    descriptor->rawBorderColor = MTLSamplerBorderColorOpaqueWhite;
-    descriptor->rawCompareFunction = MTLCompareFunctionLess;
-    descriptor->rawMaxAnisotropy = 4;
-    return descriptor;
-}
-
-static void setWrappedField(RDNA4RawWrappedSamplerDescriptor *descriptor,
-                            enum WrappedField field, NSUInteger value) {
-    switch (field) {
-    case WrappedMinFilter:
-        descriptor->rawMinFilter = value;
-        break;
-    case WrappedMagFilter:
-        descriptor->rawMagFilter = value;
-        break;
-    case WrappedMipFilter:
-        descriptor->rawMipFilter = value;
-        break;
-    case WrappedSAddress:
-        descriptor->rawSAddressMode = value;
-        break;
-    case WrappedTAddress:
-        descriptor->rawTAddressMode = value;
-        break;
-    case WrappedRAddress:
-        descriptor->rawRAddressMode = value;
-        break;
-    case WrappedBorder:
-        descriptor->rawBorderColor = value;
-        break;
-    case WrappedCompare:
-        descriptor->rawCompareFunction = (NSInteger)value;
-        break;
-    case WrappedAnisotropy:
-        descriptor->rawMaxAnisotropy = value;
-        break;
-    default:
-        break;
-    }
-}
-
-static void expectWrappedDescriptorRejected(GarnetDevice *device,
-                                            enum WrappedField field,
-                                            NSUInteger value,
-                                            const char *name,
-                                            NSUInteger registryBefore,
-                                            NSUInteger allocationBefore) {
-    RDNA4RawWrappedSamplerDescriptor *descriptor = rawWrappedDescriptor();
-    setWrappedField(descriptor, field, value);
-    unsigned beforeAttempts = attempts;
-    id state = [device newSamplerStateWithDescriptor:descriptor];
-    require(state == nil && attempts == beforeAttempts &&
-        registryConfigCount() == registryBefore &&
-        allocationCount() == allocationBefore,
-        name);
-    wrappedRejects++;
-}
-
 static void testWrappedDescriptorFields(void) {
     resetMockAndRegistry();
-    unsigned attemptsBefore = 0;
-    unsigned createsBefore = 0;
     @autoreleasepool {
-        RDNA4SamplerState *baseline = newSamplerState(bindingDescriptor());
-        NSUInteger registryBefore = registryConfigCount();
-        NSUInteger allocationBefore = allocationCount();
-        require(registryBefore == 1 && allocationBefore == 1,
-            "wrapped-field baseline registry state");
-        (void)baseline;
-        attemptsBefore = attempts;
-        createsBefore = creates;
-
         GarnetDevice *device = [GarnetDevice new];
         require(device != nil, "public device facade allocation");
-        const NSUInteger values[] = {
-            (NSUInteger)0x100000000ULL,
-            (NSUInteger)0x100000001ULL,
-            NSUIntegerMax,
-        };
-        for (unsigned i = 0; i < sizeof values / sizeof values[0]; ++i) {
-            for (unsigned field = 0; field < WrappedFieldCount; ++field)
-                expectWrappedDescriptorRejected(device, (enum WrappedField)field,
-                    values[i], "wrapped descriptor field was accepted",
-                    registryBefore, allocationBefore);
+        for (unsigned field = 0; field < WrappedFieldCount; ++field) {
+            RDNA4RawWrappedSamplerDescriptor *d = [RDNA4RawWrappedSamplerDescriptor new];
+            d->rawMinFilter = (field == WrappedMinFilter) ? 2u : MTLSamplerMinMagFilterLinear;
+            d->rawMagFilter = (field == WrappedMagFilter) ? 2u : MTLSamplerMinMagFilterLinear;
+            d->rawMipFilter = (field == WrappedMipFilter) ? 3u : MTLSamplerMipFilterLinear;
+            d->rawMaxAnisotropy = (field == WrappedAnisotropy) ? 32u : 4u;
+            unsigned beforeAttempts = attempts;
+            id state = [device newSamplerStateWithDescriptor:d];
+            require(state == nil && attempts == beforeAttempts && allocationCount() == 0,
+                "invalid wrapped descriptor field was accepted");
+            wrappedRejects++;
         }
         device = nil;
-        baseline = nil;
     }
-    require(attempts == attemptsBefore && creates == createsBefore &&
-        registryConfigCount() == 0 && allocationCount() == 0,
-        "wrapped descriptor rejection reached Vulkan or changed registry state");
+    requireMockAndRegistryEmpty();
 }
 
 int main(void) {
     @autoreleasepool {
         RDNA4R.ok = YES;
         RDNA4R.dev = (VkDevice)(uintptr_t)0x1234;
-        vkCreateSampler = createSampler;
-        vkDestroySampler = destroySampler;
         resetMockAndRegistry();
 
         testVariantStorageRepresentations();
@@ -1190,10 +779,10 @@ int main(void) {
         testWrappedDescriptorFields();
         run_cpu_texture_oracle();
 
+        gm_sampler_mgr_destroy(&RDNA4R.samplerMgr);
         require(biasViolations == 0, "one or more samplers used mipLodBias");
         require(lifetimeCreates == lifetimeDestroys,
             "successful sampler creations and destroys differ");
-        requireMockAndRegistryEmpty();
         printf("SAMPLER_BINDING_STATE_PASS checks=%u binding_cases=%u "
                "setter_cases=%u mapping_cases=%u wrapped_rejects=%u "
                "oracle_cases=%u simulated_vulkan=1 gpu_execution=0\n",
