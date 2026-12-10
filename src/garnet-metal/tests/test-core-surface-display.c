@@ -8,6 +8,7 @@
  */
 #include "mock_vk_device.h"
 #include "core/gm_surface_display.h"
+#include "core/gm_ioaccel_vram_cache.h"
 #include "garnet_managed_dirty.h"
 
 #include <assert.h>
@@ -1721,6 +1722,232 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
     }
 }
 
+typedef struct {
+    uint32_t destroyed_count;
+    VkDeviceMemory last_mem;
+    gm_ioaccel_vram_cache_t *cache;
+} test_ioaccel_vram_destroy_ctx_t;
+
+static void test_ioaccel_vram_destroy_cb(void *ctx, const gm_ioaccel_vram_val_t *val) {
+    test_ioaccel_vram_destroy_ctx_t *dc = (test_ioaccel_vram_destroy_ctx_t *)ctx;
+    assert(dc != NULL && val != NULL);
+    /* Verify destructor runs strictly outside cache->mu (re-acquiring mu must not deadlock). */
+    gm_mutex_lock(&dc->cache->mu);
+    gm_mutex_unlock(&dc->cache->mu);
+    dc->destroyed_count++;
+    dc->last_mem = val->vram_mem;
+}
+
+typedef struct {
+    uint32_t id;
+    uint32_t refs;
+} test_staging_buf_t;
+
+static void *test_staging_retain(void *p) {
+    test_staging_buf_t *b = (test_staging_buf_t *)p;
+    assert(b != NULL && b->refs > 0u);
+    b->refs++;
+    return b;
+}
+
+static void test_staging_release(void *p) {
+    test_staging_buf_t *b = (test_staging_buf_t *)p;
+    assert(b != NULL && b->refs > 0u);
+    b->refs--;
+}
+
+static void test_ioaccel_vram_cache_staging_cache_and_import_preflight(void) {
+    /* 1. Escape hatch env parser (default-ON, disabled iff == "1"). */
+    assert(gm_ioaccel_vram_cache_env_enabled(NULL));
+    assert(gm_ioaccel_vram_cache_env_enabled(""));
+    assert(gm_ioaccel_vram_cache_env_enabled("0"));
+    assert(gm_ioaccel_vram_cache_env_enabled("10"));
+    assert(!gm_ioaccel_vram_cache_env_enabled("1"));
+
+    /* 2. VRAM-scaled byte caps for WindowServer and apps. */
+    assert(gm_ioaccel_vram_byte_cap_for_vram(4ull << 30, true) == GM_IOACCEL_VRAM_WS_MIN_BYTES);
+    assert(gm_ioaccel_vram_byte_cap_for_vram(16ull << 30, true) == GM_IOACCEL_VRAM_WS_MAX_BYTES);
+    assert(gm_ioaccel_vram_byte_cap_for_vram(8ull << 30, false) == (256ull << 20));
+    assert(gm_ioaccel_vram_byte_cap_for_vram(4ull << 30, false) == GM_IOACCEL_VRAM_APP_MIN_BYTES);
+
+    /* 3. Shared-VRAM IOAccel cache: hit/miss, layout persistence, active refcnt protection,
+     *    recycled iosurface_id invalidation, sibling view preservation, TTL & pressure shed. */
+    gm_ioaccel_vram_cache_t cache;
+    test_ioaccel_vram_destroy_ctx_t dctx = { .destroyed_count = 0u, .last_mem = VK_NULL_HANDLE, .cache = &cache };
+    gm_ioaccel_vram_cache_init(&cache, 4ull << 30, false, test_ioaccel_vram_destroy_cb, &dctx);
+    assert(cache.cap == GM_IOACCEL_VRAM_APP_CAP && cache.byte_cap == (128ull << 20));
+
+    const uint64_t t0 = UINT64_C(10000000000);
+    gm_ioaccel_vram_key_t k1 = {
+        .iosurface_id = 42u, .pixel_format = GM_PF_BGRA8Unorm,
+        .width = 1920u, .height = 1080u, .bytes_per_row = 7680u,
+        .usage = 1u, .plane = 0u, .swizzle_packed = 0u,
+        .alloc_size = 7680ull * 1080ull, .host_base = (uintptr_t)0x200000u,
+    };
+    gm_ioaccel_vram_val_t v1 = {
+        .vram_mem = (VkDeviceMemory)(uintptr_t)0x1001u,
+        .img = (VkImage)(uintptr_t)0x2001u,
+        .view = (VkImageView)(uintptr_t)0x3001u,
+        .anchor = (void *)(uintptr_t)0x4001u,
+        .iosurface = (void *)(uintptr_t)0x5001u,
+        .ioaccel_resource_id = 701u, .bo_handle = 801u,
+        .bo_size = 64ull << 20, .vram_pitch = 7680u,
+        .layout = VK_IMAGE_LAYOUT_PREINITIALIZED, .synced_seed = 5u,
+    };
+    gm_ioaccel_vram_val_t out;
+    assert(!gm_ioaccel_vram_cache_lookup(&cache, &k1, t0, 0u, &out));
+    assert(cache.misses == 1u);
+
+    uint64_t gen1 = 0ull;
+    assert(gm_ioaccel_vram_cache_insert(&cache, &k1, &v1, t0, 0u, &gen1) && gen1 == 1ull);
+    assert(cache.count == 1u && cache.cached_bytes == (64ull << 20));
+    /* Duplicate concurrent insert is declined cleanly without leaking or duplicating slots. */
+    assert(!gm_ioaccel_vram_cache_insert(&cache, &k1, &v1, t0, 0u, NULL));
+    assert(cache.count == 1u);
+
+    /* Layout update persists across cache hits. */
+    gm_ioaccel_vram_cache_set_layout(&cache, v1.vram_mem, VK_IMAGE_LAYOUT_GENERAL);
+    assert(gm_ioaccel_vram_cache_lookup(&cache, &k1, t0 + 1000ull, 0u, &out));
+    assert(out.vram_mem == v1.vram_mem && out.img == v1.img && out.view == v1.view &&
+           out.ioaccel_resource_id == 701u && out.bo_handle == 801u &&
+           out.layout == VK_IMAGE_LAYOUT_GENERAL && out.generation == gen1);
+    assert(cache.hits == 1u);
+
+    /* Sibling pixelFormat view on the same live IOSurface coexists without invalidating k1. */
+    gm_ioaccel_vram_key_t k1_srgb = k1;
+    k1_srgb.pixel_format = GM_PF_BGRA8Unorm_sRGB;
+    gm_ioaccel_vram_val_t v1_srgb = v1;
+    v1_srgb.vram_mem = (VkDeviceMemory)(uintptr_t)0x1002u;
+    v1_srgb.img = (VkImage)(uintptr_t)0x2002u;
+    v1_srgb.view = (VkImageView)(uintptr_t)0x3002u;
+    v1_srgb.bo_size = 32ull << 20;
+    assert(gm_ioaccel_vram_cache_insert(&cache, &k1_srgb, &v1_srgb, t0 + 2000ull, 0u, NULL));
+    assert(cache.count == 2u && cache.invalidations == 0u);
+
+    /* Active entries (refcnt > 0) are NEVER evicted by TTL or critical VRAM pressure. */
+    assert(gm_ioaccel_vram_cache_evict_idle(&cache, t0 + GM_IOACCEL_VRAM_IDLE_TTL_NS + 10ull, 2u) == 0u);
+    assert(cache.count == 2u && dctx.destroyed_count == 0u);
+
+    /* Drop k1_srgb refcnt to 0; k1 still has refcnt == 2 (insert + lookup). */
+    gm_ioaccel_vram_cache_unref(&cache, v1_srgb.vram_mem, t0 + 3000ull, 0u);
+    assert(dctx.destroyed_count == 0u);
+
+    /* Recycled iosurface_id=42 with new geometry immediately evicts idle k1_srgb and marks
+     * active k1 stale so no future lookup can alias stale VRAM! */
+    gm_ioaccel_vram_key_t k1_recycled = k1;
+    k1_recycled.width = 2560u;
+    k1_recycled.bytes_per_row = 10240u;
+    k1_recycled.alloc_size = 10240ull * 1080ull;
+    assert(!gm_ioaccel_vram_cache_lookup(&cache, &k1_recycled, t0 + 4000ull, 0u, &out));
+    assert(dctx.destroyed_count == 1u && dctx.last_mem == v1_srgb.vram_mem);
+    assert(cache.invalidations == 2u);
+    /* Original k1 is now stale so even an exact-key lookup misses until retired. */
+    assert(!gm_ioaccel_vram_cache_lookup(&cache, &k1, t0 + 4500ull, 0u, &out));
+
+    /* First unref leaves refcnt=1 (still in-flight); second unref drops refcnt=0 -> immediate destroy! */
+    gm_ioaccel_vram_cache_unref(&cache, v1.vram_mem, t0 + 5000ull, 0u);
+    assert(dctx.destroyed_count == 1u);
+    gm_ioaccel_vram_cache_unref(&cache, v1.vram_mem, t0 + 5500ull, 0u);
+    assert(dctx.destroyed_count == 2u && dctx.last_mem == v1.vram_mem && cache.count == 0u);
+
+    /* LRU byte-cap eviction (128 MiB cap: two 64 MiB entries fit; 3rd evicts oldest idle). */
+    gm_ioaccel_vram_key_t ka = k1, kb = k1, kc = k1;
+    ka.iosurface_id = 101u; kb.iosurface_id = 102u; kc.iosurface_id = 103u;
+    gm_ioaccel_vram_val_t va = v1, vb = v1, vc = v1;
+    va.vram_mem = (VkDeviceMemory)(uintptr_t)0x1101u;
+    vb.vram_mem = (VkDeviceMemory)(uintptr_t)0x1102u;
+    vc.vram_mem = (VkDeviceMemory)(uintptr_t)0x1103u;
+    assert(gm_ioaccel_vram_cache_insert(&cache, &ka, &va, t0 + 10000ull, 0u, NULL));
+    gm_ioaccel_vram_cache_unref(&cache, va.vram_mem, t0 + 10001ull, 0u);
+    assert(gm_ioaccel_vram_cache_insert(&cache, &kb, &vb, t0 + 20000ull, 0u, NULL));
+    gm_ioaccel_vram_cache_unref(&cache, vb.vram_mem, t0 + 20001ull, 0u);
+    assert(cache.count == 2u && cache.cached_bytes == (128ull << 20));
+    assert(gm_ioaccel_vram_cache_insert(&cache, &kc, &vc, t0 + 30000ull, 0u, NULL));
+    assert(cache.count == 2u && dctx.destroyed_count == 3u && dctx.last_mem == va.vram_mem);
+
+    /* HIGH VRAM pressure shrinks TTL to 0.5 s; CRITICAL immediately sheds idle entries. */
+    gm_ioaccel_vram_cache_unref(&cache, vc.vram_mem, t0 + 30001ull, 0u);
+    assert(gm_ioaccel_vram_cache_evict_idle(&cache, t0 + 20001ull + GM_IOACCEL_VRAM_HIGH_TTL_NS, 1u) == 1u);
+    assert(dctx.destroyed_count == 4u && dctx.last_mem == vb.vram_mem);
+    assert(gm_ioaccel_vram_cache_evict_idle(&cache, t0 + 30002ull, 2u) == 1u);
+    assert(dctx.destroyed_count == 5u && dctx.last_mem == vc.vram_mem && cache.count == 0u);
+
+    /* Explicit invalidation by iosurface_id. */
+    assert(gm_ioaccel_vram_cache_insert(&cache, &ka, &va, t0 + 40000ull, 0u, NULL));
+    gm_ioaccel_vram_cache_unref(&cache, va.vram_mem, t0 + 40001ull, 0u);
+    assert(gm_ioaccel_vram_cache_invalidate_id(&cache, ka.iosurface_id) == 1u);
+    assert(dctx.destroyed_count == 6u && cache.count == 0u);
+
+    gm_ioaccel_vram_cache_destroy(&cache);
+    assert(dctx.destroyed_count == 6u);
+
+    /* 4. Short-TTL negative import cache. */
+    gm_ioaccel_vram_neg_cache_t neg;
+    gm_ioaccel_vram_neg_cache_init(&neg);
+    assert(!gm_ioaccel_vram_neg_cache_contains(&neg, 77u, 1280u, 720u, 5120u, t0));
+    gm_ioaccel_vram_neg_cache_record(&neg, 77u, 1280u, 720u, 5120u, t0);
+    assert(gm_ioaccel_vram_neg_cache_contains(&neg, 77u, 1280u, 720u, 5120u, t0 + 1000ull));
+    /* Recycled geometry clears negative record immediately. */
+    assert(!gm_ioaccel_vram_neg_cache_contains(&neg, 77u, 1920u, 1080u, 7680u, t0 + 2000ull));
+    assert(!gm_ioaccel_vram_neg_cache_contains(&neg, 77u, 1280u, 720u, 5120u, t0 + 3000ull));
+    /* Expiry after 2 s TTL. */
+    gm_ioaccel_vram_neg_cache_record(&neg, 78u, 1000u, 500u, 4096u, t0);
+    assert(!gm_ioaccel_vram_neg_cache_contains(&neg, 78u, 1000u, 500u, 4096u, t0 + GM_IOACCEL_VRAM_NEG_TTL_NS));
+    gm_ioaccel_vram_neg_cache_destroy(&neg);
+
+    /* 5. Standin zero-copy host-imported _iosStaging LRU cache. */
+    gm_ios_staging_cache_t sc;
+    gm_ios_staging_cache_init(&sc, false, test_staging_retain, test_staging_release);
+    test_staging_buf_t sb1 = { .id = 1u, .refs = 1u };
+    test_staging_buf_t sb2 = { .id = 2u, .refs = 1u };
+    gm_ios_staging_key_t sk1 = {
+        .iosurface_id = 500u, .plane = 0u,
+        .host_ptr = (uintptr_t)0x400000u,
+        .stage_len = 12400ull * 1800ull, .alloc_size = 12400ull * 1800ull,
+    };
+    assert(gm_ios_staging_cache_lookup(&sc, &sk1, t0) == NULL);
+    assert(gm_ios_staging_cache_insert(&sc, &sk1, &sb1, t0));
+    test_staging_buf_t *got = (test_staging_buf_t *)gm_ios_staging_cache_lookup(&sc, &sk1, t0 + 1000ull);
+    assert(got == &sb1 && sb1.refs == 2u && sc.hits == 1u);
+    test_staging_release(got);
+    assert(sb1.refs == 1u);
+    /* Recycled iosurface_id=500 with different host_ptr immediately drops sb1. */
+    gm_ios_staging_key_t sk1_new = sk1;
+    sk1_new.host_ptr = (uintptr_t)0x500000u;
+    assert(gm_ios_staging_cache_lookup(&sc, &sk1_new, t0 + 2000ull) == NULL);
+    assert(sb1.refs == 0u && sc.count == 0u);
+    assert(gm_ios_staging_cache_insert(&sc, &sk1_new, &sb2, t0 + 2000ull));
+    gm_ios_staging_cache_destroy(&sc);
+    assert(sb2.refs == 0u);
+
+    /* 6. Shared-VRAM import preflight: rejects non-256B resize pitch, zero iosurface_id, >512 MiB. */
+    gm_ioaccel_tex_preflight_t pf = {
+        .texture_type = GM_TEX_2D, .storage_mode = GM_STORAGE_SHARED,
+        .width = 3072u, .height = 1800u, .depth = 1u,
+        .mipmap_level_count = 1u, .array_length = 1u, .sample_count = 1u,
+        .plane = 0u, .plane_count = 1u, .plane_width = 3072u, .plane_height = 1800u,
+        .bytes_per_block = 4u, .block_dim = 1u,
+        .is_compressed = false, .is_depth_stencil = false,
+        .bytes_per_row = 12288ull, .plane_offset = 0ull,
+        .alloc_size = 12288ull * 1800ull, .linear_align = 256ull, .max_dim_2d = 16384u,
+    };
+    assert(gm_ioaccel_tex_import_preflight_ok(42u, &pf));
+    assert(!gm_ioaccel_tex_import_preflight_ok(0u, &pf));
+
+    /* Non-256B resize pitch (3100 * 4 = 12400; 12400 % 256 == 112 != 0) rejected before ioctl. */
+    gm_ioaccel_tex_preflight_t unaligned = pf;
+    unaligned.width = 3100u;
+    unaligned.plane_width = 3100u;
+    unaligned.bytes_per_row = 12400ull;
+    unaligned.alloc_size = 12400ull * 1800ull;
+    assert(!gm_ioaccel_tex_import_preflight_ok(42u, &unaligned));
+
+    /* Oversized > 512 MiB rejected before ioctl. */
+    gm_ioaccel_tex_preflight_t oversized = pf;
+    oversized.alloc_size = GM_IOACCEL_MAX_BO_BYTES + 4096ull;
+    assert(!gm_ioaccel_tex_import_preflight_ok(42u, &oversized));
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -1738,6 +1965,7 @@ int main(void) {
     test_buf_tex_linear_imported_default_and_killswitch();
     test_ioaccel_shared_vram_wait_sched_and_idle_flush_policy();
     test_ioaccel_tex_preflight_and_deferred_retire();
+    test_ioaccel_vram_cache_staging_cache_and_import_preflight();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

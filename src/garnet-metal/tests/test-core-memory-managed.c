@@ -1457,6 +1457,100 @@ static void test_managed_adaptive_defaults_ws_and_killswitch(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_managed_adaptive_readonly_compute_skip(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+    gm_managed_mgr_t mgr;
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    assert(mgr.dualcopy_enabled && mgr.adaptive_enabled);
+
+    uint8_t *init_data = (uint8_t *)malloc(256u << 10);
+    assert(init_data != NULL);
+    memset(init_data, 0x5A, 256u << 10);
+    gm_managed_buf_t ro_buf, rw_buf;
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, true, init_data, &ro_buf) == VK_SUCCESS);
+    assert(gm_managed_buf_create(&mgr, 256ull << 10, true, init_data, &rw_buf) == VK_SUCCESS);
+    free(init_data);
+    assert(!ro_buf.managed_dual && !rw_buf.managed_dual);
+
+    /* CB1: setBuffer calls pre-encode touch with is_gpu_write=false before encode_refs++,
+     * then dispatch calls is_gpu_write=true ONLY on writable slots (rw_buf). */
+    const uint64_t t0 = UINT64_C(1000000000);
+    assert(gm_managed_on_pre_encode_touch(&mgr, &ro_buf, false, false, t0) == GM_PROMOTE_NONE);
+    assert(gm_managed_on_pre_encode_touch(&mgr, &rw_buf, false, false, t0) == GM_PROMOTE_NONE);
+    atomic_fetch_add(&ro_buf.encode_refs, 1u);
+    atomic_fetch_add(&rw_buf.encode_refs, 1u);
+    ro_buf.in_encode_segment = true;
+    rw_buf.in_encode_segment = true;
+    /* Dispatch: ro_buf is in readonlySlots (skipped); rw_buf is writable -> shadow_gpu_written=true. */
+    assert(gm_managed_on_pre_encode_touch(&mgr, &rw_buf, true, false, t0) == GM_PROMOTE_NONE);
+    assert(!ro_buf.vram_dirty_for_host && !ro_buf.shadow_gpu_written);
+    assert(!rw_buf.vram_dirty_for_host && rw_buf.shadow_gpu_written);
+    atomic_fetch_sub(&ro_buf.encode_refs, 1u);
+    atomic_fetch_sub(&rw_buf.encode_refs, 1u);
+    ro_buf.in_encode_segment = false;
+    rw_buf.in_encode_segment = false;
+
+    /* CB2: second touch promotes both buffers to VRAM; ro_buf stays clean (vram_dirty_for_host=false),
+     * while rw_buf is marked dirty at dispatch (vram_dirty_for_host=true). */
+    assert(gm_managed_on_pre_encode_touch(&mgr, &ro_buf, false, false, t0 + 1000ull) == GM_PROMOTE_MULTI_OR_WRITE);
+    assert(gm_managed_on_pre_encode_touch(&mgr, &rw_buf, false, false, t0 + 1000ull) == GM_PROMOTE_MULTI_OR_WRITE);
+    assert(ro_buf.managed_dual && !ro_buf.vram_dirty_for_host);
+    assert(rw_buf.managed_dual && !rw_buf.vram_dirty_for_host && rw_buf.dirty.count > 0u);
+    /* Dispatch on writable rw_buf marks vram_dirty_for_host=true; ro_buf is skipped. */
+    assert(gm_managed_on_pre_encode_touch(&mgr, &rw_buf, true, false, t0 + 2000ull) == GM_PROMOTE_NONE);
+    assert(!ro_buf.vram_dirty_for_host && rw_buf.vram_dirty_for_host);
+
+    /* Clear initial upload dirty ranges so demotion eligibility can be verified. */
+    garnet_managed_range_t drained[4];
+    (void)gm_managed_drain_buf_dirty(&mgr, &ro_buf, drained, 4u);
+    (void)gm_managed_drain_buf_dirty(&mgr, &rw_buf, drained, 4u);
+
+    /* Clean demotion of ro_buf requires ZERO sync copies; dirty rw_buf requires sync copy. */
+    int before_sync = g_sync_copy_calls;
+    assert(gm_managed_demote_to_gtt(&mgr, &ro_buf, 1ull, t0 + 5000ull, NULL, NULL) == VK_SUCCESS);
+    assert(!ro_buf.managed_dual && g_sync_copy_calls == before_sync);
+    assert(gm_managed_demote_to_gtt(&mgr, &rw_buf, 1ull, t0 + 5000ull, NULL, NULL) == VK_ERROR_NOT_PERMITTED_KHR);
+    assert(gm_managed_demote_to_gtt(&mgr, &rw_buf, 1ull, t0 + 5000ull, mock_sync_copy, NULL) == VK_SUCCESS);
+    assert(!rw_buf.managed_dual && g_sync_copy_calls == before_sync + 1);
+
+    /* Source pin: garnet_compute_blit_encoder.m skips pre-encode write marking for adaptive read-only slots. */
+    FILE *efp = fopen("../garnet_compute_blit_encoder.m", "rb");
+    if (!efp) efp = fopen("src/garnet-metal/garnet_compute_blit_encoder.m", "rb");
+    assert(efp != NULL);
+    assert(fseek(efp, 0, SEEK_END) == 0);
+    long elen = ftell(efp);
+    assert(elen > 0);
+    rewind(efp);
+    char *ebuf = (char *)malloc((size_t)elen + 1u);
+    assert(ebuf != NULL);
+    assert(fread(ebuf, 1u, (size_t)elen, efp) == (size_t)elen);
+    ebuf[elen] = '\0';
+    fclose(efp);
+    assert(strstr(ebuf, "|| RDNA4R.managedMgr.adaptive_enabled") == NULL);
+    assert(strstr(ebuf, "&& !RDNA4R.managedMgr.adaptive_enabled") == NULL);
+    assert(strstr(ebuf, "[b rdna4NotePreEncodeWrite:NO optimalTex:NO];") != NULL);
+    free(ebuf);
+
+    gm_managed_buf_destroy(&mgr, &ro_buf, 1ull);
+    gm_managed_buf_destroy(&mgr, &rw_buf, 1ull);
+    gm_managed_mgr_destroy(&mgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_defaults_ws_and_killswitch();
@@ -1472,6 +1566,7 @@ int main(void) {
     test_heap_subresource_and_placement_validation();
     test_managed_and_host_cached_fullbar_oom_fallback();
     test_v026_managed_6site_bda_stage_narrowing_and_vram_oom();
+    test_managed_adaptive_readonly_compute_skip();
     puts("PASS test-core-memory-managed");
     return 0;
 }

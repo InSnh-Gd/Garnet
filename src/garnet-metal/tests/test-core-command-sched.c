@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "mock_vk_device.h"
+#include "GarnetNativeABI.h"
 #include "core/gm_command_sched.h"
 #include "core/gm_render_compute_encode.h"
 #include "core/gm_texture_format.h"
@@ -717,6 +718,40 @@ static void test_event_seg_plan_ios_import_and_rpbuf_size(void) {
            GM_EVSEG_SUBMIT_SYNC_WAIT);
     assert(gm_event_seg_plan_submit(true, true, true, false, true, false, false, false, /*can_gpu_chain_plain_signals=*/false) ==
            GM_EVSEG_SUBMIT_SYNC_WAIT);
+
+    /* Shared-event GPU chaining with IOAccel shared-VRAM surfaces (no mid-CB CPU publish)
+     * stays on GPU_CHAIN / ASYNC_TAIL; disabling timeline import falls back to SYNC_WAIT. */
+    assert(gm_event_seg_plan_submit(true, true, true, false, true,
+                                    /*has_unchainable_shared=*/false, false,
+                                    /*has_mid_non_ioaccel_publish=*/false,
+                                    /*can_gpu_chain_signals=*/true) == GM_EVSEG_SUBMIT_GPU_CHAIN);
+    assert(gm_event_seg_plan_submit(true, true, true, false, false,
+                                    /*has_unchainable_shared=*/false, false, false,
+                                    /*can_gpu_chain_signals=*/true) == GM_EVSEG_SUBMIT_ASYNC_TAIL);
+    assert(gm_event_seg_plan_submit(true, true, true, false, true,
+                                    /*has_unchainable_shared=*/true, false, false,
+                                    /*can_gpu_chain_signals=*/false) == GM_EVSEG_SUBMIT_SYNC_WAIT);
+
+    /* External wait deduplication and RDNA4N_TIMELINE_MAX_DEPS (8) headroom invariant. */
+    gm_cb_state_t ext_cb;
+    gm_cb_state_init(&ext_cb, 99ull, VK_NULL_HANDLE);
+    VkSemaphore s1 = (VkSemaphore)(uintptr_t)0x101u;
+    VkSemaphore s2 = (VkSemaphore)(uintptr_t)0x102u;
+    VkSemaphore s3 = (VkSemaphore)(uintptr_t)0x103u;
+    VkSemaphore s4 = (VkSemaphore)(uintptr_t)0x104u;
+    VkSemaphore s5 = (VkSemaphore)(uintptr_t)0x105u;
+    VkSemaphore s6 = (VkSemaphore)(uintptr_t)0x106u;
+    assert(gm_cb_add_ext_timeline_wait(&ext_cb, s1, 4ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(gm_cb_add_ext_timeline_wait(&ext_cb, s1, 9ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(ext_cb.ext_wait_count == 1u && ext_cb.ext_wait_vals[0] == 9ull);
+    assert(gm_cb_add_ext_timeline_wait(&ext_cb, s2, 1ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(gm_cb_add_ext_timeline_wait(&ext_cb, s3, 1ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(gm_cb_add_ext_timeline_wait(&ext_cb, s4, 1ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(gm_cb_add_ext_timeline_wait(&ext_cb, s5, 1ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(ext_cb.ext_wait_count == GM_CB_MAX_EXT_WAITS);
+    assert(GM_CB_MAX_EXT_WAITS + 3u <= RDNA4N_TIMELINE_MAX_DEPS);
+    assert(!gm_cb_add_ext_timeline_wait(&ext_cb, s6, 1ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    gm_cb_state_destroy(&ext_cb);
 }
 
 int main(void) {

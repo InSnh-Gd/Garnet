@@ -223,9 +223,18 @@ typedef struct {
 /* Minimum bytesPerRow for regular, packed, compressed, and planar textures; 0 on invalid/overflow. */
 uint64_t gm_tex_min_row_bytes(uint32_t width, uint32_t bytes_per_block, uint32_t block_dim);
 
+/* Kernel GarnetSharedVramBo linear-import limits (match garnet_ioaccel_res_pure.h). */
+#define GM_IOACCEL_MAX_BO_BYTES  (512ull << 20)
+#define GM_IOACCEL_MAX_ROW_BYTES UINT64_C(0x10000000)
+
 /* Returns true iff all MTLIOAccelTexture / _mtlValidateStrideTextureParameters and
  * Garnet Path A requirements hold so super IOSurface init cannot abort. */
 bool     gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p);
+
+/* Shared-VRAM IOAccel import preflight: rejects iosurface_id == 0, non-256B linear pitch,
+ * and allocations exceeding kernel BO limits before IOAccelResourceCreate / IOACCEL_RES_IMPORT. */
+bool     gm_ioaccel_tex_import_preflight_ok(uint32_t iosurface_id,
+                                            const gm_ioaccel_tex_preflight_t *p);
 
 /* Computed IOSurface backing properties for -[GarnetDevice copyIOSurfaceSharedTextureProperties:]. */
 typedef struct {

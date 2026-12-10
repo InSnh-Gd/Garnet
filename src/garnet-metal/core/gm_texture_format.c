@@ -405,6 +405,19 @@ bool gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p) {
     return true;
 }
 
+bool gm_ioaccel_tex_import_preflight_ok(uint32_t iosurface_id,
+                                        const gm_ioaccel_tex_preflight_t *p) {
+    if (iosurface_id == 0u || !gm_ioaccel_tex_preflight_ok(p)) return false;
+    if (p->bytes_per_row > GM_IOACCEL_MAX_ROW_BYTES) return false;
+    if (p->alloc_size == 0ull || p->alloc_size > GM_IOACCEL_MAX_BO_BYTES) return false;
+    const uint64_t plane_bytes = p->bytes_per_row * (uint64_t)p->height;
+    const uint64_t raw_bytes = (p->alloc_size > plane_bytes) ? p->alloc_size : plane_bytes;
+    if (raw_bytes > UINT64_MAX - 4095ull) return false;
+    const uint64_t aligned_bytes = (raw_bytes + 4095ull) & ~4095ull;
+    if (aligned_bytes == 0ull || aligned_bytes > GM_IOACCEL_MAX_BO_BYTES) return false;
+    return true;
+}
+
 static uint32_t gm_iosurface_fourcc_for_mtl_fmt(uint32_t mtl_pixel_format) {
     switch (mtl_pixel_format) {
     case GM_PF_BGRA8Unorm:

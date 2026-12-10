@@ -661,8 +661,11 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             if (flushed) [_bufTexDirty removeObjectsInArray:flushed];
         }
         [_cb rdna4Retain:b];
-        if (!b->_hasManaged || !b->_managed.managed_dual || RDNA4R.managedMgr.adaptive_enabled)
+        if (!b->_hasManaged) {
             [b rdna4NotePreEncodeWrite:YES optimalTex:NO];
+        } else if (!b->_managed.managed_dual) {
+            [b rdna4NotePreEncodeWrite:NO optimalTex:NO];
+        }
         [_cb rdna4TouchManaged:b];
     }
     if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
@@ -1171,7 +1174,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                                     _cb->_core.uses_indirect_argbuf_or_rt) ? 0u : realPso->_readonlyBufferSlots;
     for (uint32_t slots = _slots.buf_mask & ~readonlySlots; slots; slots &= slots - 1u) {
         RDNA4Buffer *b = _st.buf[__builtin_ctz(slots)].b;
-        if (b && b->_hasManaged && b->_managed.managed_dual && !RDNA4R.managedMgr.adaptive_enabled)
+        if (b && b->_hasManaged)
             [b rdna4NotePreEncodeWrite:YES optimalTex:NO];
     }
 

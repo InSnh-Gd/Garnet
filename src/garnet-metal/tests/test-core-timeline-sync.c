@@ -526,11 +526,94 @@ static void test_ws_radv_session_routing_and_retryable_open(void) {
     pthread_mutex_destroy(&ro.mu);
 }
 
+typedef struct {
+    bool     called;
+    int      kr;
+    uint64_t val;
+} shared_ev_wake_rec_t;
+
+static void shared_ev_wake_cb(void *refcon, int kr, uint64_t val) {
+    shared_ev_wake_rec_t *r = (shared_ev_wake_rec_t *)refcon;
+    r->called = true;
+    r->kr = kr;
+    r->val = val;
+}
+
+static void test_shared_event_timeline_chaining_and_coherence(void) {
+    fake_tier_ctx_t ft;
+    memset(&ft, 0, sizeof(ft));
+    ft.now_ns = 1000000ull;
+
+    gm_grnt_tier_ops_t ops = {
+        .ctx = &ft,
+        .call_method = fake_call,
+        .call_async_method = fake_async,
+        .map_memory = NULL,
+        .unmap_memory = NULL,
+        .now_ns = fake_now,
+    };
+
+    gm_timeline_sync_t ts;
+    gm_timeline_sync_init(&ts, &ops, RDNA4N_CAP_TIMELINE_SYNCOBJ);
+    assert(ts.capable && ts.async_capable);
+
+    /* Shared event timeline syncobj creation + export token for Vulkan semaphore import. */
+    uint32_t h = 0u;
+    uint64_t token = 0ull;
+    assert(gm_timeline_create(&ts, 0ull, true, &h) && h == 7u);
+    assert(gm_timeline_export(&ts, h, &token) && token == UINT64_C(0xCAFEBABE12345678));
+
+    /* CPU setSignaledValue coherence: advancing kernel timeline satisfies waits <= value. */
+    uint64_t new_val = 0ull;
+    uint64_t cur_val = 0ull;
+    assert(gm_timeline_signal(&ts, h, 3ull, &new_val) && new_val == 3ull);
+    assert(gm_timeline_query(&ts, h, &cur_val, NULL) && cur_val == 3ull);
+    ft.async_already_signaled = true;
+    shared_ev_wake_rec_t rec = {0};
+    assert(gm_timeline_wait_async(&ts, h, 3ull, shared_ev_wake_cb, &rec) == GM_TL_WAIT_SATISFIED);
+    assert(!rec.called);
+
+    /* GPU signal propagation: arm async wake for future value 7, simulate GPU signal, verify wake + query. */
+    ft.async_already_signaled = false;
+    assert(gm_timeline_wait_async(&ts, h, 7ull, shared_ev_wake_cb, &rec) == GM_TL_WAIT_ARMED);
+    assert(!rec.called && ft.armed_cb != NULL);
+    assert(gm_timeline_signal(&ts, h, 7ull, &new_val) && new_val == 7ull);
+    ft.armed_cb(ft.armed_refcon, 0, 7ull);
+    assert(rec.called && rec.kr == 0 && rec.val == 7ull);
+    assert(gm_timeline_query(&ts, h, &cur_val, NULL) && cur_val == 7ull);
+
+    /* Poisoned timeline reports GM_TL_WAIT_POISONED without falsely advancing host value. */
+    ft.timeline_state = RDNA4N_TIMELINE_STATE_POISONED;
+    assert(gm_timeline_wait_sync(&ts, h, 9ull, UINT64_C(1000000000), &cur_val) == GM_TL_WAIT_POISONED);
+    assert(cur_val == 7ull);
+    assert(gm_timeline_destroy(&ts, h));
+
+    /* Verify escape hatch & GPU chaining entrypoints are wired in garnet_commands.m. */
+    FILE *cfp = fopen("../garnet_commands.m", "rb");
+    if (!cfp) cfp = fopen("src/garnet-metal/garnet_commands.m", "rb");
+    assert(cfp != NULL);
+    assert(fseek(cfp, 0, SEEK_END) == 0);
+    long clen = ftell(cfp);
+    assert(clen > 0);
+    rewind(cfp);
+    char *cbuf = (char *)malloc((size_t)clen + 1u);
+    assert(cbuf != NULL);
+    assert(fread(cbuf, 1u, (size_t)clen, cfp) == (size_t)clen);
+    cbuf[clen] = '\0';
+    fclose(cfp);
+    assert(strstr(cbuf, "GARNET_NO_SHARED_EVENT_TIMELINE") != NULL);
+    assert(strstr(cbuf, "radv_import_timeline_syncobj_v1") != NULL);
+    assert(strstr(cbuf, "rdna4_event_prepare_gpu_wait") != NULL);
+    assert(strstr(cbuf, "rdna4_event_propagate_gpu_signal_async") != NULL);
+    free(cbuf);
+}
+
 int main(void) {
     test_timeline_syncobj_and_async_notify();
     test_seqno_ro_page_and_bar2_deny();
     test_vram_pressure_and_mes_umq();
     test_ws_radv_session_routing_and_retryable_open();
+    test_shared_event_timeline_chaining_and_coherence();
     printf("PASS test-core-timeline-sync\n");
     return 0;
 }
