@@ -121,6 +121,9 @@ typedef struct {
     BOOL _profilingEnabled;
     BOOL _schedReady;
     BOOL _isOpenGLQueue;
+    NSMutableArray<RDNA4CommandBuffer *> *_heldCBs;
+    pthread_mutex_t _heldMu;
+    pthread_mutex_t _heldFlushMu;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(id)desc error:(NSError **)err;
 - (BOOL)rdna4EnsureQueueReady GM_OBJC_DIRECT;
@@ -134,6 +137,9 @@ typedef struct {
 - (BOOL)rdna4OrderLastWasCompute GM_OBJC_DIRECT;
 - (void)rdna4NoteQueueSubmittedCompute:(BOOL)isCompute GM_OBJC_DIRECT;
 - (void)rdna4EnqueueTimelineRetire:(RDNA4CommandBuffer *)cb signalVal:(uint64_t)sigVal isCompute:(BOOL)isCompute GM_OBJC_DIRECT;
+- (void)rdna4HoldCommandBuffer:(RDNA4CommandBuffer *)cb GM_OBJC_DIRECT;
+- (void)rdna4FlushHeldCommandBuffers GM_OBJC_DIRECT;
+- (void)rdna4FlushHeldAndCommit:(RDNA4CommandBuffer *)cb GM_OBJC_DIRECT;
 @end
 
 GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
@@ -153,6 +159,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     BOOL _recording;
     BOOL _ended;
     _Atomic bool _committed;
+    _Atomic bool _heldOnQueue;
     BOOL _retiring;
     BOOL _completed;
     BOOL _iowPublished;
@@ -249,7 +256,9 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (instancetype)initWithQueue:(RDNA4CommandQueue *)q retainedReferences:(BOOL)retained;
 - (instancetype)initWithMetal4Device:(id)dev command:(VkCommandBuffer)cmd;
 - (void)commit;
+- (void)commitAndHold;
 - (void)waitUntilCompleted;
+- (void)rdna4FlushFromHold GM_OBJC_DIRECT;
 - (id)device;
 - (VkCommandBuffer)vk;
 - (VkCommandBuffer)rdna4TrackedVK GM_OBJC_DIRECT;

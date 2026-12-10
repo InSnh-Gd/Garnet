@@ -477,6 +477,39 @@ bool gm_shared_tex_iosurface_layout(uint32_t texture_type, uint32_t mtl_pixel_fo
     return true;
 }
 
+uint32_t gm_min_linear_texture_pitch_alignment(uint32_t mtl_pixel_format,
+                                               uint64_t linear_align,
+                                               bool must_match_exactly) {
+    (void)must_match_exactly;
+    const uint64_t base = (linear_align >= 256ull) ? linear_align : 256ull;
+    const gm_fmt_info_t *f = gm_fmt_lookup(mtl_pixel_format);
+    if (!f || f->bytes_per_block == 0u) return (uint32_t)base;
+    const uint64_t blk = (uint64_t)f->bytes_per_block;
+    const uint64_t rem = base % blk;
+    const uint64_t aligned = (rem == 0ull) ? base : (base + (blk - rem));
+    return (aligned > (uint64_t)UINT32_MAX) ? 256u : (uint32_t)aligned;
+}
+
+uint32_t gm_mtl_fmt_for_iosurface_fourcc(uint32_t fourcc, uint32_t bytes_per_element) {
+    switch (fourcc) {
+    case 0x42475241u: /* 'BGRA' */ return GM_PF_BGRA8Unorm;
+    case 0x52474241u: /* 'RGBA' */ return GM_PF_RGBA8Unorm;
+    case 0x52476841u: /* 'RGhA' */ return GM_PF_RGBA16Float;
+    case 0x6C313072u: /* 'l10r' */ return GM_PF_BGR10A2Unorm;
+    case 0x5231306Bu: /* 'R10k' */ return GM_PF_RGB10A2Unorm;
+    case 0x4C303038u: /* 'L008' */ return GM_PF_R8Unorm;
+    case 0x32433038u: /* '2C08' */ return GM_PF_RG8Unorm;
+    case 0u:
+        if (bytes_per_element == 8u) return GM_PF_RGBA16Float;
+        if (bytes_per_element == 4u) return GM_PF_BGRA8Unorm;
+        if (bytes_per_element == 2u) return GM_PF_RG8Unorm;
+        if (bytes_per_element == 1u) return GM_PF_R8Unorm;
+        return GM_PF_INVALID;
+    default:
+        return GM_PF_INVALID;
+    }
+}
+
 bool gm_nocopy_tile_pool_eligible(bool has_deallocator, uint32_t usage,
                                   uint64_t length, uint64_t max_bytes,
                                   bool disable_env) {

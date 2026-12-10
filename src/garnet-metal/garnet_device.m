@@ -1313,6 +1313,10 @@ static BOOL gm_device_mock_or_test_mode(void) {
     return YES;
 }
 
+- (BOOL)supportsSharedStorageHeapResources {
+    return YES;
+}
+
 - (float)maxPointSize {
     return RDNA4R.lim.pointSizeRange[1] > 1.0f ? RDNA4R.lim.pointSizeRange[1] : 2048.0f;
 }
@@ -1320,6 +1324,14 @@ static BOOL gm_device_mock_or_test_mode(void) {
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
     (void)format;
     return 256;
+}
+
+- (NSUInteger)minLinearTexturePitchAlignmentForDescriptor:(MTLTextureDescriptor *)desc
+                                         mustMatchExactly:(BOOL)exact {
+    const MTLPixelFormat pf = desc ? desc.pixelFormat : MTLPixelFormatRGBA8Unorm;
+    const NSUInteger baseAlign = [self minimumLinearTextureAlignmentForPixelFormat:pf];
+    return (NSUInteger)gm_min_linear_texture_pitch_alignment(
+        (uint32_t)pf, (uint64_t)baseAlign, exact ? true : false);
 }
 
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {
@@ -1429,6 +1441,15 @@ static BOOL gm_device_mock_or_test_mode(void) {
     rdna4_radv_open(NULL);
     return (id<MTLTexture>)[[RDNA4Texture alloc] initWithDevice:self descriptor:desc
                                                       iosurface:iosurface plane:plane];
+}
+
+- (id<MTLTexture>)newTextureWithSurface:(id)surface buffer:(NSUInteger)buffer {
+    if (!surface) return nil;
+    [self lazyInitialize];
+    rdna4_radv_open(NULL);
+    return (id<MTLTexture>)[[RDNA4Texture alloc] initIOAccelSurfaceBufferWithDevice:self
+                                                                            surface:surface
+                                                                             buffer:buffer];
 }
 
 /* Called by -[_MTLDevice newSharedTextureWithDescriptor:] to build the IOSurfaceCreate

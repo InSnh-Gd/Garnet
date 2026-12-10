@@ -924,6 +924,68 @@ static void test_targeted_indirect_compute_barrier_and_source_pins(void) {
     free(ebuf);
 }
 
+static void test_commit_and_hold_and_wait_sched_pins(void) {
+    /* Pure policy: safe batchable CB defers; any unsafe condition fails closed to immediate commit. */
+    assert(gm_cb_commit_and_hold_can_defer(
+        /*env_hold_allowed=*/true, /*has_queue=*/true, /*is_metal4=*/false, /*has_error=*/false,
+        /*already_committed=*/false, /*already_held=*/false, /*has_present_drawables=*/false,
+        /*has_event_segments=*/false, /*has_pending_signals=*/false, /*has_pending_waits=*/false,
+        /*has_scheduled_handlers=*/false, /*has_completed_handlers=*/false, /*has_ios_writes=*/false));
+    assert(!gm_cb_commit_and_hold_can_defer(false, true, false, false, false, false, false, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, false, false, false, false, false, false, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, true, false, false, false, false, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, true, false, false, false, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, true, false, false, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, true, false, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, true, false, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, true, false, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, false, true, false, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, false, false, true, false, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, false, false, false, true, false, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, false, false, false, false, true, false));
+    assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, false, false, false, false, false, true));
+
+    /* Verify garnet_command_buffer.m & garnet_commands.m wire commitAndHold flushes and
+     * decoupled waitUntilScheduled with kill-switches. */
+    FILE *fp = fopen("../garnet_command_buffer.m", "rb");
+    if (!fp) fp = fopen("src/garnet-metal/garnet_command_buffer.m", "rb");
+    assert(fp != NULL);
+    assert(fseek(fp, 0, SEEK_END) == 0);
+    long flen = ftell(fp);
+    assert(flen > 0);
+    rewind(fp);
+    char *cbuf = (char *)malloc((size_t)flen + 1u);
+    assert(cbuf != NULL);
+    assert(fread(cbuf, 1u, (size_t)flen, fp) == (size_t)flen);
+    cbuf[flen] = '\0';
+    fclose(fp);
+    assert(strstr(cbuf, "gm_cb_wait_scheduled_needs_completion_ex") != NULL);
+    assert(strstr(cbuf, "GARNET_SYNC_WAIT_SCHEDULED") != NULL);
+    assert(strstr(cbuf, "GARNET_NO_COMMIT_AND_HOLD") != NULL);
+    assert(strstr(cbuf, "gm_cb_commit_and_hold_can_defer") != NULL);
+    assert(strstr(cbuf, "rdna4FlushHeldAndCommit:") != NULL);
+    assert(strstr(cbuf, "rdna4HoldCommandBuffer:") != NULL);
+    assert(strstr(cbuf, "[root rdna4IsIOS]") != NULL);
+    free(cbuf);
+
+    FILE *qfp = fopen("../garnet_commands.m", "rb");
+    if (!qfp) qfp = fopen("src/garnet-metal/garnet_commands.m", "rb");
+    assert(qfp != NULL);
+    assert(fseek(qfp, 0, SEEK_END) == 0);
+    long qlen = ftell(qfp);
+    assert(qlen > 0);
+    rewind(qfp);
+    char *qbuf = (char *)malloc((size_t)qlen + 1u);
+    assert(qbuf != NULL);
+    assert(fread(qbuf, 1u, (size_t)qlen, qfp) == (size_t)qlen);
+    qbuf[qlen] = '\0';
+    fclose(qfp);
+    assert(strstr(qbuf, "rdna4FlushHeldCommandBuffers") != NULL);
+    assert(strstr(qbuf, "rdna4FlushHeldAndCommit:") != NULL);
+    assert(strstr(qbuf, "rdna4FlushFromHold") != NULL);
+    free(qbuf);
+}
+
 int main(void) {
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
@@ -934,6 +996,7 @@ int main(void) {
     test_empty_cb_skip_and_ext_timeline_waits();
     test_event_seg_plan_ios_import_and_rpbuf_size();
     test_targeted_indirect_compute_barrier_and_source_pins();
+    test_commit_and_hold_and_wait_sched_pins();
     puts("PASS test-core-command-sched");
     return 0;
 }

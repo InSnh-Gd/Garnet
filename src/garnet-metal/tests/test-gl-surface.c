@@ -237,8 +237,16 @@ static void test_source_pins(const char *assembled_path, const char *dir) {
               "pin: newGLDrawable implemented");
         CHECK(strstr(asm_src, "- (int)getSurfaceMode:(unsigned long long *)mode width:(unsigned *)width") != NULL,
               "pin: getSurfaceMode:width:height:forId: implemented");
-        CHECK(strstr(asm_src, "- (void)commitAndHold { [self commit]; }") != NULL,
+        CHECK(strstr(asm_src, "- (void)commitAndHold") != NULL,
               "pin: commitAndHold implemented");
+        CHECK(strstr(asm_src, "- (BOOL)supportsSharedStorageHeapResources") != NULL,
+              "pin: supportsSharedStorageHeapResources implemented");
+        CHECK(strstr(asm_src, "- (NSUInteger)minLinearTexturePitchAlignmentForDescriptor:") != NULL,
+              "pin: minLinearTexturePitchAlignmentForDescriptor:mustMatchExactly: implemented");
+        CHECK(strstr(asm_src, "- (id<MTLTexture>)newTextureWithSurface:(id)surface buffer:(NSUInteger)buffer") != NULL,
+              "pin: newTextureWithSurface:buffer: implemented");
+        CHECK(strstr(asm_src, "- (instancetype)initIOAccelSurfaceBufferWithDevice:") != NULL,
+              "pin: initIOAccelSurfaceBufferWithDevice:surface:buffer: implemented");
         CHECK(strstr(asm_src, "- (void)setLineWidth:(float)w") != NULL,
               "pin: setLineWidth: implemented");
         CHECK(strstr(asm_src, "if (self && !rdna4_is_ws()) rdna4_gl_surfaces_install();") != NULL,

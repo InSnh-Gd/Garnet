@@ -520,6 +520,29 @@ static inline bool gm_cb_wait_scheduled_needs_completion(bool has_ios_handoff,
     return !allow_ws_async_sched;
 }
 
+/* Extended waitUntilScheduled completion-sync policy:
+ * - GARNET_SYNC_WAIT_SCHEDULED=1 (force_sync_env) forces completion wait for triage.
+ * - Real non-ioaccel_vram (host_import CPU staging) handoffs or unsubmitted ioaccel_vram
+ *   publishes require completion + CPU publish before returning.
+ * - Pure ioaccel_vram CBs published with a GPU timeline syncobj (!has_non_ioaccel_ios_write
+ *   && ioaccel_shared_writes_published) return immediately once submitted and published. */
+static inline bool gm_cb_wait_scheduled_needs_completion_ex(bool force_sync_env,
+                                                            bool has_ios_handoff,
+                                                            bool schedule_after_publish,
+                                                            bool allow_ws_async_sched,
+                                                            bool has_non_ioaccel_ios_write,
+                                                            bool has_ioaccel_writes,
+                                                            bool ioaccel_shared_writes_published) {
+    if (force_sync_env) return true;
+    if (has_ios_handoff) return true;
+    if (has_ioaccel_writes && !ioaccel_shared_writes_published) return true;
+    const bool only_ioaccel_published =
+        ioaccel_shared_writes_published && !has_non_ioaccel_ios_write;
+    if (only_ioaccel_published) return false;
+    return gm_cb_wait_scheduled_needs_completion(
+        has_ios_handoff, schedule_after_publish, allow_ws_async_sched, only_ioaccel_published);
+}
+
 /* Whether periodic idle VRAM->DRAM readback should run: shared-VRAM IOAccelResource2 surfaces
  * never enroll (IOSurfaceLock triggers kernel pageoff on demand); WindowServer OPTIMAL+DCC
  * display surfaces flush to DRAM only when capture/Screen Sharing or explicit readback is active. */

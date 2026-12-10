@@ -2836,6 +2836,56 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
     return [self initGarnetStandinWithDevice:dev descriptor:d iosurface:iosurface plane:plane];
 }
 
+- (instancetype)initIOAccelSurfaceBufferWithDevice:(id)dev
+                                           surface:(id)surface
+                                            buffer:(NSUInteger)buffer {
+    if (!dev || !surface) return nil;
+    IOSurfaceRef ios = NULL;
+    if ([surface respondsToSelector:@selector(lookupIOSurfaceAtIndex:)]) {
+        ios = ((IOSurfaceRef (*)(id, SEL, unsigned long long))objc_msgSend)(
+            surface, @selector(lookupIOSurfaceAtIndex:), (unsigned long long)buffer);
+    } else if (buffer == 0u &&
+               CFGetTypeID((__bridge CFTypeRef)surface) == IOSurfaceGetTypeID()) {
+        ios = (IOSurfaceRef)CFRetain((__bridge CFTypeRef)surface);
+    }
+    if (!ios) return nil;
+
+    size_t pw = 0u, ph = 0u, pbpr = 0u, pbpe = 0u;
+    gm_ios_plane_geometry(ios, 0u, &pw, &ph, &pbpr, &pbpe, NULL);
+    const uint32_t fourcc = (uint32_t)IOSurfaceGetPixelFormat(ios);
+    const uint32_t mtlFmt = gm_mtl_fmt_for_iosurface_fourcc(fourcc, (uint32_t)pbpe);
+    if (!pw || !ph || pw > UINT32_MAX || ph > UINT32_MAX || mtlFmt == GM_PF_INVALID) {
+        CFRelease(ios);
+        return nil;
+    }
+
+    MTLTextureDescriptor *desc =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)mtlFmt
+                                                           width:(NSUInteger)pw
+                                                          height:(NSUInteger)ph
+                                                       mipmapped:NO];
+    if (!desc) {
+        CFRelease(ios);
+        return nil;
+    }
+    desc.storageMode = MTLStorageModeManaged;
+    MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    const RDNA4Fmt *fmt = rdna4_fmt((MTLPixelFormat)mtlFmt);
+    if (fmt && RDNA4R.ok && RDNA4R.coreDev.vk.get_pd_format_properties) {
+        VkFormatProperties lfp;
+        memset(&lfp, 0, sizeof(lfp));
+        RDNA4R.coreDev.vk.get_pd_format_properties(RDNA4R.pd, fmt->vk, &lfp);
+        if ((lfp.linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0u) {
+            usage |= MTLTextureUsageShaderWrite;
+        }
+    }
+    desc.usage = usage;
+
+    self = [self initWithDevice:dev descriptor:desc iosurface:ios plane:0u];
+    CFRelease(ios);
+    return self;
+}
+
 static pthread_once_t g_bufTexLinOnce = PTHREAD_ONCE_INIT;
 static BOOL           g_bufTexLinEnabled = YES;
 static BOOL           g_bufTexLinImported = YES;

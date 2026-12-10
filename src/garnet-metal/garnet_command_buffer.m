@@ -330,7 +330,8 @@ static BOOL gm_cb_has_non_ioaccel_ios_write(RDNA4CommandBuffer *cb) {
     for (RDNA4Texture *t in cb->_iow) {
         RDNA4Texture *root = t;
         while (root && root->_parentTex) root = root->_parentTex;
-        if (!root || !root->_ioAccelSharedVram || (isWs && [root rdna4IsDisp])) {
+        if (!root || ![root rdna4IsIOS]) continue;
+        if (!root->_ioAccelSharedVram || (isWs && [root rdna4IsDisp])) {
             return YES;
         }
     }
@@ -572,7 +573,8 @@ static void gm_rpbuf_give(gm_render_pass_buf_t *pb) {
 - (NSUInteger)protectionOptions { return _protectionOptions; }
 - (void)setProtectionOptions:(NSUInteger)opts { _protectionOptions = opts; }
 - (VkCommandBuffer)vk {
-    if (!_committed && !_ended && !_recording && _vk == VK_NULL_HANDLE) {
+    if (!_committed && !atomic_load_explicit(&_heldOnQueue, memory_order_acquire) &&
+        !_ended && !_recording && _vk == VK_NULL_HANDLE) {
         (void)[self rdna4EnsureRecording];
     }
     return _vk;
@@ -617,7 +619,9 @@ static void gm_rpbuf_give(gm_render_pass_buf_t *pb) {
 }
 
 - (BOOL)rdna4TrySwitchToComputeQueue {
-    if (!RDNA4R.ok || !RDNA4R.asyncComputeOn || !_q || _isMetal4 || _committed || _ended || _encErr)
+    if (!RDNA4R.ok || !RDNA4R.asyncComputeOn || !_q || _isMetal4 ||
+        _committed || atomic_load_explicit(&_heldOnQueue, memory_order_acquire) ||
+        _ended || _encErr)
         return NO;
     if (_q->_compPool == VK_NULL_HANDLE || RDNA4R.coreDev.compute_q == VK_NULL_HANDLE)
         return NO;
@@ -686,7 +690,8 @@ static void gm_rpbuf_give(gm_render_pass_buf_t *pb) {
 
 - (void)rdna4EnsureGfxSegment {
     if (_q) [_q rdna4MarkQueueUsedGfx];
-    if (!_core.uses_compute_queue || _isMetal4 || _committed || _ended || _encErr) return;
+    if (!_core.uses_compute_queue || _isMetal4 || _committed ||
+        atomic_load_explicit(&_heldOnQueue, memory_order_acquire) || _ended || _encErr) return;
     const BOOL pristine = !_hasWork && _core.segment_work_mask == 0u &&
                           _eventSegments.count == 0u && _fenceWaits.count == 0u &&
                           _fenceUpdates.count == 0u && _argumentIntents.count == 0u &&
@@ -1292,14 +1297,23 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
     if (drawable) [_presentDrawables addObject:@[ drawable, @(0), @(0.0) ]];
+    if (atomic_load_explicit(&_heldOnQueue, memory_order_acquire) && _q) {
+        [_q rdna4FlushHeldCommandBuffers];
+    }
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime {
     if (drawable) [_presentDrawables addObject:@[ drawable, @(1), @(presentationTime) ]];
+    if (atomic_load_explicit(&_heldOnQueue, memory_order_acquire) && _q) {
+        [_q rdna4FlushHeldCommandBuffers];
+    }
 }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
     if (drawable) [_presentDrawables addObject:@[ drawable, @(2), @(duration) ]];
+    if (atomic_load_explicit(&_heldOnQueue, memory_order_acquire) && _q) {
+        [_q rdna4FlushHeldCommandBuffers];
+    }
 }
 
 - (RDNA4CommandSegment *)rdna4EnsureEventSegment GM_OBJC_DIRECT {
@@ -1347,7 +1361,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
  * encodeWaitForEvent: so intra-CB signal+wait and cross-queue waits never self-deadlock. */
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (!event) return;
-    if (_committed || _ended) {
+    if (_committed || atomic_load_explicit(&_heldOnQueue, memory_order_acquire) || _ended) {
         [self rdna4Fail:@"encodeSignalEvent after the command buffer was finished"];
         return;
     }
@@ -1373,7 +1387,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(unsigned int)timeoutMs {
     if (!event) return;
-    if (_committed || _ended) {
+    if (_committed || atomic_load_explicit(&_heldOnQueue, memory_order_acquire) || _ended) {
         [self rdna4Fail:@"encodeWaitForEvent after the command buffer was finished"];
         return;
     }
@@ -3589,8 +3603,21 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     if (buf && buf->_hasManaged) [_pendingSyncDemote addObject:buf];
 }
 
-- (void)commit {
+- (void)rdna4FlushFromHold {
+    bool expected = true;
+    if (!atomic_compare_exchange_strong_explicit(&_heldOnQueue, &expected, false,
+                                                memory_order_acq_rel, memory_order_acquire)) {
+        return;
+    }
     if (![self rdna4Finish:NULL]) rdna4_ios_end_pending_publish(_core.cb_id);
+}
+
+- (void)commit {
+    if (_q) {
+        [_q rdna4FlushHeldAndCommit:self];
+    } else {
+        if (![self rdna4Finish:NULL]) rdna4_ios_end_pending_publish(_core.cb_id);
+    }
     if (atomic_load_explicit(&_needsDisplayPipeSync, memory_order_acquire)) {
         /* When DisplayPipe owns presentation for any active surface in this CB (pre-scanout,
          * different-geometry Display 1, or unscanned display write), wait for GPU +
@@ -3599,7 +3626,51 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     }
 }
 
-- (void)commitAndHold { [self commit]; }
+static pthread_once_t g_noCommitAndHoldOnce = PTHREAD_ONCE_INIT;
+static BOOL           g_noCommitAndHold = NO;
+static void gm_cb_init_no_commit_and_hold(void) {
+    const char *e = garnet_getenv("GARNET_NO_COMMIT_AND_HOLD");
+    g_noCommitAndHold = (e && strcmp(e, "1") == 0) ? YES : NO;
+}
+static BOOL gm_cb_commit_and_hold_allowed(void) {
+    pthread_once(&g_noCommitAndHoldOnce, gm_cb_init_no_commit_and_hold);
+    return !g_noCommitAndHold;
+}
+
+- (void)commitAndHold {
+    if (_committed || atomic_load_explicit(&_heldOnQueue, memory_order_acquire)) return;
+    BOOL hasIosWrite = (_ioAccelWrittenTextures.count > 0u || _hasIOSWritebacks ||
+                        (_iosWritebacks && _iosWritebacks.count > 0u));
+    if (!hasIosWrite) {
+        for (RDNA4Texture *t in _iow) {
+            if (t && [t rdna4IsIOS]) {
+                hasIosWrite = YES;
+                break;
+            }
+        }
+    }
+    const bool canDefer = gm_cb_commit_and_hold_can_defer(
+        gm_cb_commit_and_hold_allowed() ? true : false,
+        _q != nil,
+        _isMetal4 ? true : false,
+        _encErr != nil,
+        _committed ? true : false,
+        atomic_load_explicit(&_heldOnQueue, memory_order_acquire),
+        _presentDrawables.count > 0u,
+        _eventSegments.count > 0u,
+        _pendingEventSignals.count > 0u,
+        _pendingEventWaits.count > 0u,
+        _scheduledHandlers.count > 0u,
+        _completedHandlers.count > 0u,
+        hasIosWrite ? true : false);
+    if (!canDefer) {
+        [self commit];
+        return;
+    }
+    atomic_store_explicit(&_heldOnQueue, true, memory_order_release);
+    if (_core.status < GM_CB_STATUS_COMMITTED) _core.status = GM_CB_STATUS_COMMITTED;
+    [_q rdna4HoldCommandBuffer:self];
+}
 
 - (BOOL)commitAndWaitUntilSubmitted {
     [self commit];
@@ -3624,42 +3695,64 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
     return g_vsAsyncSchedAllowed;
 }
 
+static pthread_once_t g_syncWaitSchedOnce = PTHREAD_ONCE_INIT;
+static BOOL           g_syncWaitSchedForced = NO;
+static void gm_cb_init_sync_wait_sched(void) {
+    const char *e = garnet_getenv("GARNET_SYNC_WAIT_SCHEDULED");
+    g_syncWaitSchedForced = (e && strcmp(e, "1") == 0) ? YES : NO;
+}
+static BOOL gm_cb_sync_wait_sched_forced(void) {
+    pthread_once(&g_syncWaitSchedOnce, gm_cb_init_sync_wait_sched);
+    return g_syncWaitSchedForced;
+}
+
 - (void)waitUntilScheduled {
     if (!_committed) [self commit];
+    if (gm_cb_sync_wait_sched_forced()) {
+        [self waitUntilCompleted];
+        return;
+    }
     gm_cb_wait_submission(self);
     if (_iosHandoff) {
         pthread_mutex_lock(&_retireMu);
         BOOL retiringHere = _retiring && _retireThread && pthread_equal(pthread_self(), _retireThread);
         pthread_mutex_unlock(&_retireMu);
         if (!retiringHere) dispatch_group_wait(_iosHandoff, DISPATCH_TIME_FOREVER);
-    } else if (_scheduleAfterPublish) {
-        BOOL noSchedHandlers = NO;
-        pthread_mutex_lock(&_retireMu);
-        noSchedHandlers = (_scheduledHandlers.count == 0u);
-        pthread_mutex_unlock(&_retireMu);
-        const bool cbNeedsDisplayPipeSync =
-            atomic_load_explicit(&_needsDisplayPipeSync, memory_order_acquire);
-        const bool allowWsAsync = noSchedHandlers &&
-            gm_cb_allow_ws_async_sched(
-                rdna4_is_ws() ? true : false,
-                rdna4_scanout_is_active() ? true : false,
-                cbNeedsDisplayPipeSync,
-                _hasNonVsIOSWrite ? true : false,
-                _hasIOSWritebacks ? true : false,
-                _eventSegments.count > 0u,
-                _core.uses_compute_queue,
-                (_hasPm4Submit || _segQueue.has_pm4) ? true : false,
-                gm_cb_vs_async_sched_allowed() ? true : false);
-        const bool onlySharedVramPublished =
-            _ioAccelSharedWritesPublished &&
-            !_hasNonVsIOSWrite && !_hasIOSWritebacks &&
-            !cbNeedsDisplayPipeSync && noSchedHandlers;
-        if (!gm_cb_wait_scheduled_needs_completion(
-                false, true, allowWsAsync, onlySharedVramPublished)) {
-            return;
-        }
-        [self waitUntilCompleted];
+        return;
     }
+    const bool hasNonIoAccelIosWrite = gm_cb_has_non_ioaccel_ios_write(self) ? true : false;
+    const bool hasIoAccelWrites = (_ioAccelWrittenTextures.count > 0u);
+    if (!_scheduleAfterPublish && !(hasIoAccelWrites && !_ioAccelSharedWritesPublished)) {
+        return;
+    }
+    BOOL noSchedHandlers = NO;
+    pthread_mutex_lock(&_retireMu);
+    noSchedHandlers = (_scheduledHandlers.count == 0u);
+    pthread_mutex_unlock(&_retireMu);
+    const bool cbNeedsDisplayPipeSync =
+        atomic_load_explicit(&_needsDisplayPipeSync, memory_order_acquire);
+    const bool allowWsAsync = noSchedHandlers &&
+        gm_cb_allow_ws_async_sched(
+            rdna4_is_ws() ? true : false,
+            rdna4_scanout_is_active() ? true : false,
+            cbNeedsDisplayPipeSync,
+            _hasNonVsIOSWrite ? true : false,
+            _hasIOSWritebacks ? true : false,
+            _eventSegments.count > 0u,
+            _core.uses_compute_queue,
+            (_hasPm4Submit || _segQueue.has_pm4) ? true : false,
+            gm_cb_vs_async_sched_allowed() ? true : false);
+    if (!gm_cb_wait_scheduled_needs_completion_ex(
+            false,
+            false,
+            _scheduleAfterPublish ? true : false,
+            allowWsAsync,
+            hasNonIoAccelIosWrite,
+            hasIoAccelWrites,
+            _ioAccelSharedWritesPublished ? true : false)) {
+        return;
+    }
+    [self waitUntilCompleted];
 }
 
 - (void)waitUntilCompleted {
@@ -3885,7 +3978,7 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
     [_eventSegments addObject:_curSegment];
 }
 - (void)rdna4ArgumentWriteRanges:(id)buf ranges:(NSArray<NSValue *> *)ranges candidates:(NSSet *)cands {
-    if (_ended || _committed) {
+    if (_ended || _committed || atomic_load_explicit(&_heldOnQueue, memory_order_acquire)) {
         [self rdna4Fail:@"argument write intent has no open command segment"];
         return;
     }
@@ -4081,7 +4174,7 @@ static BOOL gm_cb_vs_async_sched_allowed(void) {
         if (error) *error = _encErr;
         return NO;
     }
-    if (_committed || _ended) {
+    if (_committed || atomic_load_explicit(&_heldOnQueue, memory_order_acquire) || _ended) {
         NSError *failure = rdna4_err(66, @"ordered host action encoded after command-buffer encoding ended");
         if (error) *error = failure;
         [self rdna4Fail:failure];
@@ -4483,7 +4576,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
                    record:(VkResult (^)(VkCommandBuffer, const garnet_fx_image_t *, garnet_fx_submission_t *))record {
     enum { maxImages = 16 };
     if (!bindings || !count || count > maxImages || !record || !owner || rdna4_is_ws() ||
-        _ended || _committed || _encErr) {
+        _ended || _committed || atomic_load_explicit(&_heldOnQueue, memory_order_acquire) || _encErr) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     id device = [self device];

@@ -94,6 +94,24 @@ int main(int argc, char **argv) {
     assert(!gm_tex_linear_over_buffer_ok(2u, 80u, 1u, 1u, 256u, 64u, false, false, true)); /* imported off by default */
     assert(gm_tex_linear_over_buffer_ok(2u, 80u, 1u, 1u, 256u, 64u, false, true, true));
 
+    /* Linear pitch alignment & IOSurface FourCC mapping SPIs. */
+    assert(gm_min_linear_texture_pitch_alignment(GM_PF_BGRA8Unorm, 256ull, true) == 256u);
+    assert(gm_min_linear_texture_pitch_alignment(GM_PF_RGBA16Float, 256ull, false) == 256u);
+    assert(gm_min_linear_texture_pitch_alignment(GM_PF_RGBA32Float, 64ull, true) == 256u);
+    assert(gm_min_linear_texture_pitch_alignment(GM_PF_R8Unorm, 256ull, true) == 256u);
+    assert(gm_min_linear_texture_pitch_alignment(GM_PF_INVALID, 0ull, false) == 256u);
+
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x42475241u, 4u) == GM_PF_BGRA8Unorm);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x52474241u, 4u) == GM_PF_RGBA8Unorm);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x52476841u, 8u) == GM_PF_RGBA16Float);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x6C313072u, 4u) == GM_PF_BGR10A2Unorm);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x5231306Bu, 4u) == GM_PF_RGB10A2Unorm);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x4C303038u, 1u) == GM_PF_R8Unorm);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x32433038u, 2u) == GM_PF_RG8Unorm);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0u, 8u) == GM_PF_RGBA16Float);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0u, 4u) == GM_PF_BGRA8Unorm);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x58595A5Au, 4u) == GM_PF_INVALID);
+
     printf("PASS test-texdesc\n");
     return 0;
 }

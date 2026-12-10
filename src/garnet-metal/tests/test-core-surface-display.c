@@ -2184,6 +2184,47 @@ static void test_ioaccel_vram_cache_hotfix_invariants(void) {
     assert(sb2.refs == 0u);
 }
 
+static void test_wait_scheduled_decoupling_ex(void) {
+    /* 1. GARNET_SYNC_WAIT_SCHEDULED=1 kill-switch forces completion wait even for pure ioaccel_vram. */
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        /*force_sync_env=*/true, /*has_ios_handoff=*/false,
+        /*schedule_after_publish=*/false, /*allow_ws_async_sched=*/true,
+        /*has_non_ioaccel_ios_write=*/false, /*has_ioaccel_writes=*/true,
+        /*ioaccel_shared_writes_published=*/true));
+
+    /* 2. Real host_import CPU staging handoff always blocks waitUntilScheduled. */
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, true, true, false, true, false, false));
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, true, false, true, false, true, true));
+
+    /* 3. Unsubmitted ioaccel_vram write (timeline publish failed/absent) fails closed to sync. */
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, true, false, false, true, false));
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, false, true, false, true, false));
+
+    /* 4. Pure zero-copy ioaccel_vram published with GPU timeline syncobj NEVER blocks
+     * waitUntilScheduled — even if _scheduleAfterPublish is true or WS async is disallowed. */
+    assert(!gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, false, false, false, true, true));
+    assert(!gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, true, false, false, true, true));
+
+    /* 5. Mixed CB (ioaccel_vram + non-ioaccel_vram host_import/DisplayPipe) still syncs
+     * unless WindowServer Display-0 rdna4scan allows async. */
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, true, false, true, true, true));
+    assert(!gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, true, true, true, false, false));
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, true, false, true, false, false));
+
+    /* 6. Plain GPU work with no IOSurface writes never blocks on GPU completion. */
+    assert(!gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, false, false, false, false, false));
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -2203,6 +2244,7 @@ int main(void) {
     test_ioaccel_tex_preflight_and_deferred_retire();
     test_ioaccel_vram_cache_staging_cache_and_import_preflight();
     test_ioaccel_vram_cache_hotfix_invariants();
+    test_wait_scheduled_decoupling_ex();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

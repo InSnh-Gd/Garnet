@@ -256,6 +256,16 @@ bool     gm_shared_tex_iosurface_layout(uint32_t texture_type, uint32_t mtl_pixe
                                         uint64_t linear_align, uint32_t max_dim_2d,
                                         gm_shared_tex_iosurface_props_t *out);
 
+/* Returns validated linear texture pitch alignment (>= 256B and a multiple of format block bytes)
+ * for -[GarnetDevice minLinearTexturePitchAlignmentForDescriptor:mustMatchExactly:]. */
+uint32_t gm_min_linear_texture_pitch_alignment(uint32_t mtl_pixel_format,
+                                               uint64_t linear_align,
+                                               bool must_match_exactly);
+
+/* Maps an IOSurface FourCC pixel format (or bytes_per_element when fourcc == 0) to
+ * a Metal pixel format for newTextureWithSurface:buffer:; returns GM_PF_INVALID if unsupported. */
+uint32_t gm_mtl_fmt_for_iosurface_fourcc(uint32_t fourcc, uint32_t bytes_per_element);
+
 /* Max tile size (2 MiB) for pooling immutable deallocator-owned read-only NoCopy tiles
  * instead of per-tile kernel host-BO import / GEMVA / page-pin churn. */
 #define GM_NOCOPY_TILE_POOL_MAX_BYTES (2ull << 20)

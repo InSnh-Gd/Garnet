@@ -317,6 +317,33 @@ gm_cb_state_t *gm_cmd_sched_complete_if_head(gm_cmd_sched_t *s, uint64_t signal_
                                              bool uses_compute_queue);
 uint32_t gm_cmd_sched_complete_up_to(gm_cmd_sched_t *s, const gm_cb_state_t *target);
 
+/* Pure policy deciding whether -[RDNA4CommandBuffer commitAndHold] may hold/batch
+ * submission until a subsequent non-held commit, wait, present, or queue sync.
+ * Fails closed to immediate commit whenever handlers, events, drawables, IOSurface
+ * writes, Metal 4, encoding errors, or GARNET_NO_COMMIT_AND_HOLD=1 are present. */
+static inline bool gm_cb_commit_and_hold_can_defer(bool env_hold_allowed,
+                                                   bool has_queue,
+                                                   bool is_metal4,
+                                                   bool has_error,
+                                                   bool already_committed,
+                                                   bool already_held,
+                                                   bool has_present_drawables,
+                                                   bool has_event_segments,
+                                                   bool has_pending_signals,
+                                                   bool has_pending_waits,
+                                                   bool has_scheduled_handlers,
+                                                   bool has_completed_handlers,
+                                                   bool has_ios_writes) {
+    if (!env_hold_allowed || !has_queue || is_metal4 || has_error) return false;
+    if (already_committed || already_held) return false;
+    if (has_present_drawables || has_event_segments ||
+        has_pending_signals || has_pending_waits) {
+        return false;
+    }
+    if (has_scheduled_handlers || has_completed_handlers || has_ios_writes) return false;
+    return true;
+}
+
 /* Telemetry ring helpers. */
 void gm_cblog_init(gm_cblog_t *log);
 void gm_cblog_flush_interval(gm_cblog_t *log, uint64_t now_ns);

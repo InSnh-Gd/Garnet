@@ -1330,6 +1330,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
                placementOffset:(NSUInteger)offset error:(NSError **)err;
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d
                      iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
+- (instancetype)initIOAccelSurfaceBufferWithDevice:(id)dev surface:(id)surface buffer:(NSUInteger)buffer;
 - (instancetype)initWithBuffer:(RDNA4Buffer *)buf descriptor:(MTLTextureDescriptor *)d
                         offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr;
 - (id)device;
@@ -1601,6 +1602,9 @@ enum {
 - (instancetype)initWithAcceleratorPort:(uint32_t)port;
 - (rdna4dc_caps)rdna4MemoryCaps;
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor;
+- (NSUInteger)minLinearTexturePitchAlignmentForDescriptor:(MTLTextureDescriptor *)desc mustMatchExactly:(BOOL)exact;
+- (BOOL)supportsSharedStorageHeapResources;
+- (id<MTLTexture>)newTextureWithSurface:(id)surface buffer:(NSUInteger)buffer;
 @end
 #define RDNA4_COMPUTE_ICB_ENABLED 1
 @protocol RDNA4ComputeICBInternal;

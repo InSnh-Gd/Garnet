@@ -885,6 +885,7 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
     _bgPriority = 4u;  /* MTLGPUPriorityLow */
     _residencySets = [NSMutableArray array];
     _tlWaiters = [NSMutableArray array];
+    _heldCBs = [NSMutableArray array];
     garnet_vkpool_init(&_cmdPool, GARNET_VKPOOL_CMD_CAP);
     garnet_vkpool_init(&_computeCmdPool, GARNET_VKPOOL_CMD_CAP);
     atomic_init(&_orderLastWasCompute, 0);
@@ -893,6 +894,8 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
     pthread_mutex_init(&_poolMu, NULL);
     pthread_mutex_init(&_commitMu, NULL);
     pthread_mutex_init(&_tlWaitMu, NULL);
+    pthread_mutex_init(&_heldMu, NULL);
+    pthread_mutex_init(&_heldFlushMu, NULL);
     if (![self rdna4EnsureQueueReady]) {
         if (err) *err = rdna4_err(50, @"RADV Vulkan backend unavailable for command queue");
         return nil;
@@ -954,6 +957,7 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 }
 
 - (void)dealloc {
+    [self rdna4FlushHeldCommandBuffers];
     BOOL destroySched = NO;
     pthread_mutex_lock(&_poolMu);
     garnet_vkpool_drain(&_cmdPool, NULL, GARNET_VKPOOL_CMD_CAP);
@@ -977,6 +981,8 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
         if (_sched.compute_tl_khandle != 0u) rdna4_pm4_unregister_timeline_sem(_sched.compute_tl_khandle);
         gm_cmd_sched_destroy(&_sched);
     }
+    pthread_mutex_destroy(&_heldFlushMu);
+    pthread_mutex_destroy(&_heldMu);
     pthread_mutex_destroy(&_tlWaitMu);
     pthread_mutex_destroy(&_commitMu);
     pthread_mutex_destroy(&_poolMu);
@@ -1026,7 +1032,59 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 - (BOOL)isProfilingEnabled { return _profilingEnabled; }
 - (void)setProfilingEnabled:(BOOL)e { _profilingEnabled = e; }
 
+#define GM_HELD_CB_BATCH_CAP 8u
+
+- (void)rdna4HoldCommandBuffer:(RDNA4CommandBuffer *)cb {
+    if (!cb) return;
+    BOOL needFlush = NO;
+    pthread_mutex_lock(&_heldMu);
+    if (![_heldCBs containsObject:cb]) {
+        [_heldCBs addObject:cb];
+    }
+    if (_heldCBs.count >= GM_HELD_CB_BATCH_CAP) {
+        needFlush = YES;
+    }
+    pthread_mutex_unlock(&_heldMu);
+    if (needFlush) {
+        [self rdna4FlushHeldCommandBuffers];
+    }
+}
+
+- (void)rdna4FlushHeldCommandBuffers {
+    pthread_mutex_lock(&_heldFlushMu);
+    NSArray<RDNA4CommandBuffer *> *toFlush = nil;
+    pthread_mutex_lock(&_heldMu);
+    if (_heldCBs.count > 0u) {
+        toFlush = [_heldCBs copy];
+        [_heldCBs removeAllObjects];
+    }
+    pthread_mutex_unlock(&_heldMu);
+    for (RDNA4CommandBuffer *h in toFlush) {
+        [h rdna4FlushFromHold];
+    }
+    pthread_mutex_unlock(&_heldFlushMu);
+}
+
+- (void)rdna4FlushHeldAndCommit:(RDNA4CommandBuffer *)cb {
+    pthread_mutex_lock(&_heldFlushMu);
+    NSArray<RDNA4CommandBuffer *> *toFlush = nil;
+    pthread_mutex_lock(&_heldMu);
+    if (_heldCBs.count > 0u) {
+        toFlush = [_heldCBs copy];
+        [_heldCBs removeAllObjects];
+    }
+    pthread_mutex_unlock(&_heldMu);
+    for (RDNA4CommandBuffer *h in toFlush) {
+        [h rdna4FlushFromHold];
+    }
+    if (cb && !atomic_load_explicit(&cb->_committed, memory_order_acquire)) {
+        if (![cb rdna4Finish:NULL]) rdna4_ios_end_pending_publish(cb->_core.cb_id);
+    }
+    pthread_mutex_unlock(&_heldFlushMu);
+}
+
 - (void)submitCommandBuffers:(const id<MTLCommandBuffer> *)cbs count:(NSUInteger)count {
+    [self rdna4FlushHeldCommandBuffers];
     if (!cbs) return;
     for (NSUInteger i = 0; i < count; ++i) {
         if ([cbs[i] isKindOfClass:RDNA4CommandBuffer.class]) {
@@ -1036,6 +1094,7 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 }
 
 - (void)completeCommandBuffers:(const id<MTLCommandBuffer> *)cbs count:(NSUInteger)count {
+    [self rdna4FlushHeldCommandBuffers];
     if (!cbs) return;
     for (NSUInteger i = 0; i < count; ++i) {
         if ([cbs[i] isKindOfClass:RDNA4CommandBuffer.class]) {
@@ -1045,6 +1104,7 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 }
 
 - (void)finish {
+    [self rdna4FlushHeldCommandBuffers];
     if (RDNA4R.ok && RDNA4R.coreDev.vk.queue_wait_idle) {
         rdna4_qlock();
         RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.q);
