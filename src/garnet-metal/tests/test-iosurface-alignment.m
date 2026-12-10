@@ -19,7 +19,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         return 1;
     }
     NSUInteger surface = ((NSUInteger (*)(id, SEL))objc_msgSend)(device, selector);
+    SEL roSel = sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes");
+    NSUInteger surfaceRo = [device respondsToSelector:roSel]
+        ? ((NSUInteger (*)(id, SEL))objc_msgSend)(device, roSel) : 0;
     NSUInteger buffer = [device minimumTextureBufferAlignmentForPixelFormat:MTLPixelFormatBGRA8Unorm];
-    printf("IOSurface alignment=%lu buffer texture alignment=%lu\n", (unsigned long)surface, (unsigned long)buffer);
-    return surface == 256 && buffer == 256 ? 0 : 1;
+    printf("IOSurface alignment=%lu ro=%lu buffer texture alignment=%lu\n",
+           (unsigned long)surface, (unsigned long)surfaceRo, (unsigned long)buffer);
+    return surface == 16 && surfaceRo == 16 && buffer == 256 ? 0 : 1;
 } }

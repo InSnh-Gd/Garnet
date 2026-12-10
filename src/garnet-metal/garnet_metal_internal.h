@@ -1602,7 +1602,9 @@ enum {
 - (instancetype)initWithAcceleratorPort:(uint32_t)port;
 - (rdna4dc_caps)rdna4MemoryCaps;
 - (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor;
-- (NSUInteger)minLinearTexturePitchAlignmentForDescriptor:(MTLTextureDescriptor *)desc mustMatchExactly:(BOOL)exact;
+- (NSUInteger)iosurfaceTextureAlignmentBytes;
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes;
+- (NSUInteger)minLinearTexturePitchAlignmentForDescriptor:(MTLTextureDescriptor *)desc mustMatchExactly:(NSUInteger *)mustMatchExactly;
 - (BOOL)supportsSharedStorageHeapResources;
 - (id<MTLTexture>)newTextureWithSurface:(id)surface buffer:(NSUInteger)buffer;
 @end

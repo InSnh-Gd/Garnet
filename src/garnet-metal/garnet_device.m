@@ -1184,7 +1184,10 @@ static BOOL gm_device_mock_or_test_mode(void) {
     }
     return alignment;
 }
-- (NSUInteger)iosurfaceTextureAlignmentBytes { return 256u; }
+/* Match _MTLDevice Mac2 limits (16B): kernel compute_linear_layout aligns VRAM pitch to 256B,
+ * while Apple's _mtlValidateStrideTextureParameters aborts if IOSurface bytesPerRow fails this. */
+- (NSUInteger)iosurfaceTextureAlignmentBytes { return 16u; }
+- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes { return 16u; }
 - (NSUInteger)maxArgumentBufferSamplerCount {
     uint32_t limit = 0u;
     if (!rdna4_is_ws() &&
@@ -1327,11 +1330,12 @@ static BOOL gm_device_mock_or_test_mode(void) {
 }
 
 - (NSUInteger)minLinearTexturePitchAlignmentForDescriptor:(MTLTextureDescriptor *)desc
-                                         mustMatchExactly:(BOOL)exact {
+                                         mustMatchExactly:(NSUInteger *)mustMatchExactly {
+    if (mustMatchExactly) *mustMatchExactly = 0u;
     const MTLPixelFormat pf = desc ? desc.pixelFormat : MTLPixelFormatRGBA8Unorm;
     const NSUInteger baseAlign = [self minimumLinearTextureAlignmentForPixelFormat:pf];
     return (NSUInteger)gm_min_linear_texture_pitch_alignment(
-        (uint32_t)pf, (uint64_t)baseAlign, exact ? true : false);
+        (uint32_t)pf, (uint64_t)baseAlign, false);
 }
 
 - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format {

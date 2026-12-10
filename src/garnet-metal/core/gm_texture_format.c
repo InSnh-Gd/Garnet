@@ -386,11 +386,11 @@ bool gm_ioaccel_tex_preflight_ok(const gm_ioaccel_tex_preflight_t *p) {
     const uint64_t min_row_bytes = gm_tex_min_row_bytes(p->width, p->bytes_per_block, p->block_dim);
     if (min_row_bytes == 0ull) return false;
 
-    /* Enforce pixel/block-aligned stride bounds; kernel compute_linear_layout aligns
-     * vram_pitch = align_up_256(bytes_per_row) so arbitrary 64B/pixel-aligned IOSurface
-     * pitches stay on zero-copy ioaccel_vram without dropping to host_import staging. */
-    if (p->linear_align == 0ull) return false;
+    /* Match Apple's _mtlValidateStrideTextureParameters (power-of-two IOSurface alignment):
+     * fail closed to standin if bytes_per_row or plane_offset would trigger MTLReportFailure. */
+    if (p->linear_align == 0ull || (p->linear_align & (p->linear_align - 1ull)) != 0ull) return false;
     if (p->bytes_per_row == 0ull || p->bytes_per_row < min_row_bytes) return false;
+    if ((p->bytes_per_row % p->linear_align) != 0ull) return false;
     if ((p->bytes_per_row % (uint64_t)p->bytes_per_block) != 0ull) return false;
     if (p->bytes_per_row > (uint64_t)UINT32_MAX) return false;
     const uint64_t max_stride = (uint64_t)p->max_dim_2d * (uint64_t)p->bytes_per_block;

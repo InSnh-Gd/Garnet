@@ -276,11 +276,11 @@ void test_wire_builders(Suite &s) {
             rdna4_agdc_rd32(pc, 0x18u) == RDNA4_AGDC_IB_LATENCY &&
             rdna4_agdc_rd32(pc, 0x1cu) == RDNA4_AGDC_GAMMA_LUT_16BIT &&
             rdna4_agdc_rd32(pc, 0x20u) == 1u &&
-            rdna4_agdc_rd64(pc, 0x24u) == RDNA4_AGDC_GAMMA_ENTRY_COUNT &&
+            rdna4_agdc_rd64(pc, 0x24u) == 0ull &&
             rdna4_agdc_rd32(pc, 0x2cu) == 0u &&
             rdna4_agdc_rd32(pc, 0x30u) == RDNA4_AGDC_IB_LATENCY &&
-            rdna4_agdc_rd64(pc, 0x34u) == 0ull,
-            "pipeline caps fills GammaArray entry for CoreDisplay/IOPresentment");
+            rdna4_agdc_rd64(pc, 0x34u) == RDNA4_AGDC_GAMMA_ENTRY_COUNT,
+            "pipeline caps fills GammaArray entry (ConfigurationID=0, MaximumSize=256) for CoreDisplay/IOPresentment");
 
     // CursorArray (0x8000), CSC (0x1), and Degamma (0x4) remain untouched (zeroed) by rdna4_agdc_fill_pipeline_caps.
     rdna4_le32(pc, 0x04u, RDNA4_AGDC_CURSOR_TYPE);

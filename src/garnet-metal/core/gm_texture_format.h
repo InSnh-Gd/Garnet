@@ -216,7 +216,7 @@ typedef struct {
     uint64_t bytes_per_row;
     uint64_t plane_offset;
     uint64_t alloc_size;
-    uint64_t linear_align;      /* From [dev minimumLinearTextureAlignmentForPixelFormat:] */
+    uint64_t linear_align;      /* From [dev iosurface{ReadOnly,}TextureAlignmentBytes] */
     uint32_t max_dim_2d;        /* Device 2D texture dimension limit (16384 on RDNA4) */
 } gm_ioaccel_tex_preflight_t;
 

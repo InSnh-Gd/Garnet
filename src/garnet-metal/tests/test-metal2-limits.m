@@ -193,17 +193,23 @@ static void testCapabilityQueries(id<MTLDevice> dev) {
     NSUInteger iosAlign = [dev respondsToSelector:@selector(iosurfaceTextureAlignmentBytes)]
         ? ((NSUInteger (*)(id, SEL))objc_msgSend)(dev, @selector(iosurfaceTextureAlignmentBytes))
         : 0;
-    check(iosAlign == 256, @"iosurfaceTextureAlignmentBytes == 256");
+    check(iosAlign == 16, @"iosurfaceTextureAlignmentBytes == 16");
+    NSUInteger iosRoAlign = [dev respondsToSelector:@selector(iosurfaceReadOnlyTextureAlignmentBytes)]
+        ? ((NSUInteger (*)(id, SEL))objc_msgSend)(dev, @selector(iosurfaceReadOnlyTextureAlignmentBytes))
+        : 0;
+    check(iosRoAlign == 16, @"iosurfaceReadOnlyTextureAlignmentBytes == 16");
     check(callBool0(dev, @selector(supportsSharedStorageHeapResources)),
           @"SPI supportsSharedStorageHeapResources == YES");
     MTLTextureDescriptor *linDesc =
         [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                            width:64 height:64 mipmapped:NO];
+    NSUInteger exactMatch = 1;
     NSUInteger pitchAlign = [dev respondsToSelector:@selector(minLinearTexturePitchAlignmentForDescriptor:mustMatchExactly:)]
-        ? ((NSUInteger (*)(id, SEL, id, BOOL))objc_msgSend)(
-            dev, @selector(minLinearTexturePitchAlignmentForDescriptor:mustMatchExactly:), linDesc, YES)
+        ? ((NSUInteger (*)(id, SEL, id, NSUInteger *))objc_msgSend)(
+            dev, @selector(minLinearTexturePitchAlignmentForDescriptor:mustMatchExactly:), linDesc, &exactMatch)
         : 0;
-    check(pitchAlign == 256, @"SPI minLinearTexturePitchAlignmentForDescriptor:mustMatchExactly: == 256");
+    check(pitchAlign == 256 && exactMatch == 0,
+          @"SPI minLinearTexturePitchAlignmentForDescriptor:mustMatchExactly: == 256 (exact=0)");
     check(dev.maxBufferLength > 0 && dev.recommendedMaxWorkingSetSize >= dev.maxBufferLength,
           @"L22 maxBufferLength & recommendedMaxWorkingSetSize valid");
 }

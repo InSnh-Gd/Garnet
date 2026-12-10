@@ -381,10 +381,10 @@ static inline int rdna4_agdc_fill_pipeline_caps(uint8_t *out, size_t len, uint32
         rdna4_le32(out, 0x18u, RDNA4_AGDC_IB_LATENCY);
         rdna4_le32(out, 0x1cu, RDNA4_AGDC_GAMMA_LUT_16BIT);
         rdna4_le32(out, 0x20u, 1u);
-        rdna4_le64(out, 0x24u, RDNA4_AGDC_GAMMA_ENTRY_COUNT);
-        rdna4_le32(out, 0x2cu, 0u);
-        rdna4_le32(out, 0x30u, RDNA4_AGDC_IB_LATENCY);
-        rdna4_le64(out, 0x34u, 0ull);
+        rdna4_le64(out, 0x24u, 0ull);                         /* ConfigurationID */
+        rdna4_le32(out, 0x2cu, 0u);                           /* MinimumValue = 0.0f */
+        rdna4_le32(out, 0x30u, RDNA4_AGDC_IB_LATENCY);        /* MaximumValue = 1.0f */
+        rdna4_le64(out, 0x34u, RDNA4_AGDC_GAMMA_ENTRY_COUNT); /* MaximumSize = 256 */
         return 0;
     }
     if (type == RDNA4_AGDC_IB_TYPE) {

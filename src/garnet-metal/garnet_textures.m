@@ -2631,9 +2631,11 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
     BOOL tryIoAccelVram = NO;
     BOOL wantStorageLin = NO;
     const uint32_t iosId = IOSurfaceGetID(iosurface);
-    const NSUInteger linearAlign = (dev != nil &&
-                                    [dev respondsToSelector:@selector(minimumLinearTextureAlignmentForPixelFormat:)])
-        ? [(id<MTLDevice>)dev minimumLinearTextureAlignmentForPixelFormat:d.pixelFormat]
+    const SEL iosAlignSel = (d.usage == MTLTextureUsageShaderRead)
+        ? @selector(iosurfaceReadOnlyTextureAlignmentBytes)
+        : @selector(iosurfaceTextureAlignmentBytes);
+    const NSUInteger linearAlign = (dev != nil && [dev respondsToSelector:iosAlignSel])
+        ? ((NSUInteger (*)(id, SEL))objc_msgSend)(dev, iosAlignSel)
         : 0u;
     const uint32_t max2D = (RDNA4R.ok && RDNA4R.lim.maxImageDimension2D > 0u &&
                             RDNA4R.lim.maxImageDimension2D < 16384u)

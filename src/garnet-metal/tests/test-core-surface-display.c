@@ -1326,22 +1326,38 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
         .bytes_per_row = 256ull,
         .plane_offset = 0ull,
         .alloc_size = 256ull * 64ull,
-        .linear_align = 256ull,
+        .linear_align = 16ull,
         .max_dim_2d = 16384u,
     };
     assert(gm_ioaccel_tex_preflight_ok(&valid));
     assert(!gm_ioaccel_tex_preflight_ok(NULL));
 
-    /* 2. Arbitrary 64B/pixel-aligned IOSurface bytesPerRow (64, 128, 192, 448, 12400) MUST succeed
-     *    on zero-copy ioaccel_vram (kernel align_up_256(surf_bpr) -> vram_pitch). */
-    const uint64_t aligned_64b_bprs[] = { 64ull, 128ull, 192ull, 448ull, 12400ull };
-    for (size_t i = 0u; i < sizeof(aligned_64b_bprs) / sizeof(aligned_64b_bprs[0]); ++i) {
+    /* 2. Arbitrary 16B/64B-aligned IOSurface bytesPerRow (16, 64, 128, 192, 448, 12400) MUST succeed
+     *    when linear_align == 16 (matching iosurfaceTextureAlignmentBytes); unaligned bytesPerRow
+     *    against linear_align (e.g. bpr=20 @ align=16, or bpr=64 @ align=256) MUST fail closed so
+     *    Apple's _mtlValidateStrideTextureParameters cannot trigger MTLReportFailure/SIGABRT. */
+    const uint64_t aligned_16b_bprs[] = { 16ull, 64ull, 128ull, 192ull, 448ull, 12400ull };
+    for (size_t i = 0u; i < sizeof(aligned_16b_bprs) / sizeof(aligned_16b_bprs[0]); ++i) {
         gm_ioaccel_tex_preflight_t t = valid;
-        t.width = (uint32_t)(aligned_64b_bprs[i] / 4ull);
+        t.width = (uint32_t)(aligned_16b_bprs[i] / 4ull);
         t.plane_width = t.width;
-        t.bytes_per_row = aligned_64b_bprs[i];
-        t.alloc_size = aligned_64b_bprs[i] * t.height;
+        t.bytes_per_row = aligned_16b_bprs[i];
+        t.alloc_size = aligned_16b_bprs[i] * t.height;
         assert(gm_ioaccel_tex_preflight_ok(&t));
+    }
+    {
+        gm_ioaccel_tex_preflight_t t = valid;
+        t.width = 5u; t.plane_width = 5u; t.bytes_per_row = 20ull; t.alloc_size = 20ull * t.height;
+        assert(!gm_ioaccel_tex_preflight_ok(&t)); /* 20 % 16 != 0 */
+
+        t = valid;
+        t.linear_align = 256ull;
+        t.width = 16u; t.plane_width = 16u; t.bytes_per_row = 64ull; t.alloc_size = 64ull * t.height;
+        assert(!gm_ioaccel_tex_preflight_ok(&t)); /* 64 % 256 != 0 */
+
+        t = valid;
+        t.linear_align = 24ull; /* non-power-of-two alignment */
+        assert(!gm_ioaccel_tex_preflight_ok(&t));
     }
 
     /* Aligned strides (256, 512, 7680, 24064, 262144) succeed. */
@@ -1484,8 +1500,8 @@ static void test_ioaccel_tex_preflight_and_deferred_retire(void) {
         assert(!gm_ioaccel_tex_preflight_ok(&t));
 
         t = valid;
-        t.plane_offset = 64ull; /* not 256B aligned */
-        t.alloc_size = 64ull + valid.bytes_per_row * valid.height;
+        t.plane_offset = 8ull; /* not 16B aligned */
+        t.alloc_size = 8ull + valid.bytes_per_row * valid.height;
         assert(!gm_ioaccel_tex_preflight_ok(&t));
 
         t = valid;
@@ -1929,8 +1945,9 @@ static void test_ioaccel_vram_cache_staging_cache_and_import_preflight(void) {
     gm_ios_staging_cache_destroy(&sc);
     assert(sb2.refs == 0u);
 
-    /* 6. Shared-VRAM import preflight: accepts 64B/pixel-aligned non-256B resize pitch,
-     *    rejects zero iosurface_id, unaligned-to-bpp, < min_row_bytes, and vram_pitch*H > 512 MiB. */
+    /* 6. Shared-VRAM import preflight: accepts 16B/64B-aligned non-256B resize pitch when
+     *    device iosurface alignment is 16B, rejects stride misaligned to linear_align (preventing
+     *    _mtlValidateStrideTextureParameters SIGABRT), zero iosurface_id, < min_row_bytes, and > 512 MiB. */
     gm_ioaccel_tex_preflight_t pf = {
         .texture_type = GM_TEX_2D, .storage_mode = GM_STORAGE_SHARED,
         .width = 3072u, .height = 1800u, .depth = 1u,
@@ -1939,18 +1956,23 @@ static void test_ioaccel_vram_cache_staging_cache_and_import_preflight(void) {
         .bytes_per_block = 4u, .block_dim = 1u,
         .is_compressed = false, .is_depth_stencil = false,
         .bytes_per_row = 12288ull, .plane_offset = 0ull,
-        .alloc_size = 12288ull * 1800ull, .linear_align = 256ull, .max_dim_2d = 16384u,
+        .alloc_size = 12288ull * 1800ull, .linear_align = 16ull, .max_dim_2d = 16384u,
     };
     assert(gm_ioaccel_tex_import_preflight_ok(42u, &pf));
     assert(!gm_ioaccel_tex_import_preflight_ok(0u, &pf));
 
-    /* Non-256B 64B-aligned resize pitch (3100 * 4 = 12400) accepted; kernel aligns vram_pitch=12544. */
+    /* Non-256B 16B-aligned resize pitch (3100 * 4 = 12400) accepted at align=16; kernel aligns vram_pitch=12544. */
     gm_ioaccel_tex_preflight_t non256_bpr = pf;
     non256_bpr.width = 3100u;
     non256_bpr.plane_width = 3100u;
     non256_bpr.bytes_per_row = 12400ull;
     non256_bpr.alloc_size = 12400ull * 1800ull;
     assert(gm_ioaccel_tex_import_preflight_ok(42u, &non256_bpr));
+
+    /* Same non-256B pitch MUST fail closed if device alignment were 256B. */
+    gm_ioaccel_tex_preflight_t strict256 = non256_bpr;
+    strict256.linear_align = 256ull;
+    assert(!gm_ioaccel_tex_import_preflight_ok(42u, &strict256));
 
     /* Non-multiple of bpp and < min_row_bytes still rejected before ioctl. */
     gm_ioaccel_tex_preflight_t bad_bpp = non256_bpr;
@@ -1972,8 +1994,8 @@ static void test_ioaccel_vram_cache_staging_cache_and_import_preflight(void) {
     pitch_overflow.height = 8192u;
     pitch_overflow.plane_height = 8192u;
     pitch_overflow.bytes_per_block = 4u;
-    pitch_overflow.bytes_per_row = 65540ull; /* align_up_256 = 65792 -> 65792 * 8192 > 512 MiB */
-    pitch_overflow.alloc_size = 65540ull * 8192ull;
+    pitch_overflow.bytes_per_row = 65552ull; /* align_up_256 = 65792 -> 65792 * 8192 > 512 MiB */
+    pitch_overflow.alloc_size = 65552ull * 8192ull;
     assert(!gm_ioaccel_tex_import_preflight_ok(42u, &pitch_overflow));
 }
 
