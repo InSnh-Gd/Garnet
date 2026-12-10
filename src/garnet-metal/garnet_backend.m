@@ -745,9 +745,13 @@ GARNET_INTERNAL void rdna4_vram_pressure_tick(uint64_t completedSerial, uint64_t
             : nowNs;
         gm_memory_pool_reap(&RDNA4P.core, doneSer, reapNowNs);
     }
-    /* Evict idle (>2s) host-import cache entries on every throttled tick (or immediately on
-     * emergency OOM / pressure shed) after pool reap drops completed texture refcounts. */
+    /* Evict idle (>2s) host-import and IOAccel VRAM/staging cache entries on every throttled tick
+     * (or immediately on emergency OOM / pressure shed) after pool reap drops completed refcounts. */
     (void)rdna4_linimg_evict_idle((pressureShed || emergencyOom) ? UINT64_MAX : nowNs);
+    (void)rdna4_ioaccel_vram_evict_idle(nowNs,
+                                        (pressureShed || emergencyOom)
+                                            ? RDNA4N_VRAM_PRESSURE_CRITICAL
+                                            : effectivePressure);
     if (RDNA4R.managedMgr.vkd && RDNA4R.managedMgr.dualcopy_enabled) {
         /* Pass NULL sync_fn so background sweep demotes only clean idle Managed VRAM buffers. */
         (void)gm_managed_sweep_demote(&RDNA4R.managedMgr, doneSer, nowNs,

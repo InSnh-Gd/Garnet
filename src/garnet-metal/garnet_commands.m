@@ -164,6 +164,7 @@ GARNET_INTERNAL BOOL rdna4_shared_event_timeline_enabled(void) {
     BOOL _vkImportFailed;
     _Atomic uint64_t _committedGpuSig;
     _Atomic uint64_t _submittedGpuSig;
+    _Atomic uint64_t _cpuSigVal;
     _Atomic uint32_t _pendingCommits;
 }
 @end
@@ -463,6 +464,13 @@ GARNET_INTERNAL void rdna4_event_set_value(id ev, uint64_t val) {
                 (void)RDNA4R.coreDev.vk.signal_semaphore(RDNA4R.dev, &ssi);
             }
         }
+        if (box) {
+            pthread_mutex_lock(&rdna4_event_state_mu);
+            uint64_t prevCpu = atomic_load_explicit(&box->_cpuSigVal, memory_order_relaxed);
+            if (val > prevCpu) atomic_store_explicit(&box->_cpuSigVal, val, memory_order_release);
+            pthread_cond_broadcast(&rdna4_event_state_cond);
+            pthread_mutex_unlock(&rdna4_event_state_mu);
+        }
         if ([(id<MTLSharedEvent>)ev signaledValue] < val) {
             [(id<MTLSharedEvent>)ev setSignaledValue:val];
         }
@@ -557,6 +565,9 @@ GARNET_INTERNAL BOOL rdna4_event_prepare_gpu_wait(id ev,
     if (!rdna4_event_is_shared(ev) || !rdna4_shared_event_timeline_enabled()) {
         return NO;
     }
+    if (rdna4_event_failed(ev, target)) {
+        return NO;
+    }
     uint64_t cpuVal = [(id<MTLSharedEvent>)ev signaledValue];
     if (cpuVal >= target) {
         RDNA4EventTimelineBox *box = rdna4_event_get_box(ev);
@@ -596,6 +607,7 @@ GARNET_INTERNAL BOOL rdna4_event_prepare_gpu_wait(id ev,
 
         pthread_mutex_lock(&rdna4_event_state_mu);
         while (atomic_load_explicit(&box->_submittedGpuSig, memory_order_acquire) < target &&
+               atomic_load_explicit(&box->_cpuSigVal, memory_order_acquire) < target &&
                atomic_load_explicit(&box->_committedGpuSig, memory_order_acquire) >= target &&
                atomic_load_explicit(&box->_pendingCommits, memory_order_acquire) > 0u) {
             NSNumber *failed = rdna4_event_failures ? [rdna4_event_failures objectForKey:ev] : nil;
@@ -617,6 +629,10 @@ GARNET_INTERNAL BOOL rdna4_event_prepare_gpu_wait(id ev,
             if (outAlreadySatisfied) *outAlreadySatisfied = YES;
             return YES;
         }
+        if (rdna4_event_query_timeline_value(ev) >= target) {
+            if (outAlreadySatisfied) *outAlreadySatisfied = YES;
+            return YES;
+        }
         if (atomic_load_explicit(&box->_submittedGpuSig, memory_order_acquire) >= target) {
             if (cpuVal > 0ull && box->_handle != 0u && RDNA4R.timelineSync.capable) {
                 (void)gm_timeline_signal(&RDNA4R.timelineSync, box->_handle, cpuVal, NULL);
@@ -626,6 +642,43 @@ GARNET_INTERNAL BOOL rdna4_event_prepare_gpu_wait(id ev,
         }
     }
     return NO;
+}
+
+/* Validates that a GPU timeline signal for ev at val is strictly fresh and
+ * monotonic against observed CPU, kernel-timeline, and submitted GPU values.
+ * Prevents -EINVAL (-22) CS rejections when a shared event has already advanced
+ * and prevents out-of-order RELEASE_MEM64 from regressing a timeline WB slot. */
+GARNET_INTERNAL BOOL rdna4_event_prepare_gpu_signal(id ev,
+                                                    uint64_t val,
+                                                    VkSemaphore *outSem) {
+    if (outSem) *outSem = VK_NULL_HANDLE;
+    if (!ev || val == 0ull) return NO;
+    if (rdna4_event_failed(ev, val)) return NO;
+    VkSemaphore sem = rdna4_event_vk_timeline(ev);
+    if (sem == VK_NULL_HANDLE) return NO;
+    if (rdna4_event_is_shared(ev)) {
+        RDNA4EventTimelineBox *box = rdna4_event_get_box(ev);
+        const uint64_t cpuVal = [(id<MTLSharedEvent>)ev signaledValue];
+        const uint64_t tlVal = rdna4_event_query_timeline_value(ev);
+        const uint64_t subVal = box
+            ? atomic_load_explicit(&box->_submittedGpuSig, memory_order_acquire)
+            : 0ull;
+        const uint64_t boxCpu = box
+            ? atomic_load_explicit(&box->_cpuSigVal, memory_order_acquire)
+            : 0ull;
+        const uint64_t maxCpu = (cpuVal > boxCpu) ? cpuVal : boxCpu;
+        if (!gm_timeline_signal_is_fresh(val, maxCpu, tlVal, subVal)) {
+            return NO;
+        }
+    } else {
+        const uint64_t plainVal = rdna4_event_value(ev);
+        const uint64_t tlVal = rdna4_event_query_timeline_value(ev);
+        if (!gm_timeline_signal_is_fresh(val, plainVal, tlVal, 0ull)) {
+            return NO;
+        }
+    }
+    if (outSem) *outSem = sem;
+    return YES;
 }
 
 GARNET_INTERNAL int rdna4_event_wait_plain(id ev, uint64_t target, uint64_t timeoutNs) {

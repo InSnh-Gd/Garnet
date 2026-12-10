@@ -195,6 +195,75 @@ static inline gm_event_seg_submit_mode_t gm_event_seg_plan_submit(
     return GM_EVSEG_SUBMIT_SYNC_WAIT;
 }
 
+/* Shared events must NOT be GPU-signaled when the CB/segment still requires a
+ * post-EOP CPU IOSurface writeback publish (standin host_import or non-ioaccel_vram
+ * surface), otherwise consumers wake and read stale IOSurface pixels/seeds before
+ * rdna4RetireCompleted completes gm_cb_publish_iosurface_staging. */
+static inline bool gm_event_seg_can_gpu_signal_shared(
+    gm_event_seg_submit_mode_t mode,
+    bool has_ios_writeback,
+    bool has_non_ioaccel_ios_publish) {
+    if (mode != GM_EVSEG_SUBMIT_ASYNC_TAIL && mode != GM_EVSEG_SUBMIT_GPU_CHAIN) {
+        return false;
+    }
+    return !has_ios_writeback && !has_non_ioaccel_ios_publish;
+}
+
+/* Select ONLY the cross-ring queue timeline wait for an event-segment or single-CB
+ * submit. Same-ring KCQ submits are already FIFO-ordered by the hardware ring;
+ * adding a redundant same-ring self-wait inflates kernel timeline dag_depth >= 8
+ * and forces synchronous deferral under queue locks. */
+static inline bool gm_cmd_sched_select_cross_ring_wait(
+    bool use_compute,
+    uint64_t gfx_seq,
+    VkSemaphore gfx_sem,
+    uint64_t comp_seq,
+    VkSemaphore comp_sem,
+    VkSemaphore *out_sem,
+    uint64_t *out_val) {
+    if (out_sem) *out_sem = VK_NULL_HANDLE;
+    if (out_val) *out_val = 0ull;
+    if (use_compute) {
+        if (gfx_seq > 0ull && gfx_sem != VK_NULL_HANDLE) {
+            if (out_sem) *out_sem = gfx_sem;
+            if (out_val) *out_val = gfx_seq;
+            return true;
+        }
+        return false;
+    }
+    if (comp_seq > 0ull && comp_sem != VK_NULL_HANDLE) {
+        if (out_sem) *out_sem = comp_sem;
+        if (out_val) *out_val = comp_seq;
+        return true;
+    }
+    return false;
+}
+
+/* Event CBs writing ioaccel_vram textures defer SCHEDULED + scheduledHandlers until
+ * the async event executor actually submits and calls PUBLISH_WRITE so CALayer
+ * commits cannot race WindowServer SYNC_SEED ahead of publish. */
+static inline bool gm_cb_event_defer_scheduled_for_ioaccel(
+    bool schedule_after_publish,
+    bool has_ioaccel_writes) {
+    return !schedule_after_publish && has_ioaccel_writes;
+}
+
+/* Only attach a GPU timeline signal when target is strictly above every already
+ * observed CPU, kernel-timeline, and submitted in-flight GPU value. Prevents
+ * kernel submitTimeline kIOReturnBadArgument (-22 / -EINVAL) on regressive
+ * signals and prevents out-of-order RELEASE_MEM64 from moving WB slots backward. */
+static inline bool gm_timeline_signal_is_fresh(
+    uint64_t target_val,
+    uint64_t cpu_val,
+    uint64_t kernel_tl_val,
+    uint64_t submitted_gpu_val) {
+    if (target_val == 0ull) return false;
+    if (target_val <= cpu_val) return false;
+    if (target_val <= kernel_tl_val) return false;
+    if (target_val <= submitted_gpu_val) return false;
+    return true;
+}
+
 /* IOSurface write registration: sets schedule_after_publish = true for BOTH linear & copy-back. */
 void gm_cb_note_iosurface_write(gm_cb_state_t *cb, bool is_linear);
 

@@ -1002,6 +1002,7 @@ GARNET_INTERNAL_EXTERN VkSemaphore rdna4_event_vk_timeline(id ev);
 GARNET_INTERNAL_EXTERN void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);
 GARNET_INTERNAL_EXTERN void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex, VkImageLayout layout);
 GARNET_INTERNAL_EXTERN void rdna4_tex_mark_written(RDNA4Texture *tex);
+GARNET_INTERNAL_EXTERN void rdna4_ioaccel_vram_sync_tex_state(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN BOOL rdna4_tex_needs_host_upload_for_cb(RDNA4Texture *tex, uint64_t cbId);
 GARNET_INTERNAL_EXTERN BOOL rdna4_tex_needs_host_upload(RDNA4Texture *tex);
 GARNET_INTERNAL_EXTERN void rdna4_tex_sync_host_upload_for_cb(VkCommandBuffer cmd, RDNA4Texture *tex, BOOL isComputeQueue, uint64_t cbId);
@@ -1142,6 +1143,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_linimg_acquire_hostptr_ex(IOSurfaceRef surface
 GARNET_INTERNAL_EXTERN void rdna4_linimg_mark_inited(VkDeviceMemory mem);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_linimg_evict_idle(uint64_t nowNs);
 GARNET_INTERNAL_EXTERN uint32_t rdna4_linimg_flush_idle(void);
+GARNET_INTERNAL_EXTERN uint32_t rdna4_ioaccel_vram_evict_idle(uint64_t nowNs, uint32_t pressureLevel);
 GARNET_INTERNAL_EXTERN void rdna4_mem_zero_poll(void);
 GARNET_INTERNAL_EXTERN id rdna4x_prop(id obj, const char *selName);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_bool_prop(id obj, const char *selName);

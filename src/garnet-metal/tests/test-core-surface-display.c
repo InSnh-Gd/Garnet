@@ -1948,6 +1948,194 @@ static void test_ioaccel_vram_cache_staging_cache_and_import_preflight(void) {
     assert(!gm_ioaccel_tex_import_preflight_ok(42u, &oversized));
 }
 
+typedef struct {
+    uint32_t batch_calls;
+    uint32_t queued_count;
+    VkDeviceMemory queued_mems[GM_IOACCEL_VRAM_MAX_DEAD_BATCH * 4u];
+    gm_ioaccel_vram_cache_t *cache;
+} test_ioaccel_async_batch_ctx_t;
+
+static void test_ioaccel_vram_destroy_batch_cb(void *ctx,
+                                               const gm_ioaccel_vram_val_t *vals,
+                                               uint32_t count) {
+    test_ioaccel_async_batch_ctx_t *bc = (test_ioaccel_async_batch_ctx_t *)ctx;
+    assert(bc != NULL && vals != NULL && count > 0u);
+    /* Async batch dispatcher must also run strictly outside cache->mu. */
+    gm_mutex_lock(&bc->cache->mu);
+    gm_mutex_unlock(&bc->cache->mu);
+    bc->batch_calls++;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (bc->queued_count < (GM_IOACCEL_VRAM_MAX_DEAD_BATCH * 4u)) {
+            bc->queued_mems[bc->queued_count++] = vals[i].vram_mem;
+        }
+    }
+}
+
+typedef struct {
+    uint32_t batch_calls;
+    uint32_t queued_count;
+    void    *queued_refs[GM_IOS_STAGING_CAP * 4u];
+} test_staging_async_batch_ctx_t;
+
+static void test_staging_release_batch_cb(void *ctx, void *const *refs, uint32_t count) {
+    test_staging_async_batch_ctx_t *bc = (test_staging_async_batch_ctx_t *)ctx;
+    assert(bc != NULL && refs != NULL && count > 0u);
+    bc->batch_calls++;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (bc->queued_count < (GM_IOS_STAGING_CAP * 4u)) {
+            bc->queued_refs[bc->queued_count++] = refs[i];
+        }
+    }
+}
+
+static void test_ioaccel_vram_cache_hotfix_invariants(void) {
+    const uint64_t t0 = UINT64_C(50000000000);
+
+    /* 1. Layout persistence (PREINITIALIZED -> GENERAL) and write_gen dirty propagation
+     *    across cached wrapper hits + concurrent wrappers. */
+    gm_ioaccel_vram_cache_t cache;
+    test_ioaccel_vram_destroy_ctx_t sync_ctx = { .destroyed_count = 0u, .last_mem = VK_NULL_HANDLE, .cache = &cache };
+    test_ioaccel_async_batch_ctx_t async_ctx;
+    memset(&async_ctx, 0, sizeof(async_ctx));
+    async_ctx.cache = &cache;
+    gm_ioaccel_vram_cache_init(&cache, 4ull << 30, false, test_ioaccel_vram_destroy_cb, &sync_ctx);
+    gm_ioaccel_vram_cache_set_batch_destroy(&cache, test_ioaccel_vram_destroy_batch_cb, &async_ctx);
+
+    gm_ioaccel_vram_key_t k = {
+        .iosurface_id = 900u, .pixel_format = GM_PF_BGRA8Unorm,
+        .width = 1280u, .height = 720u, .bytes_per_row = 5120u,
+        .usage = 5u, .plane = 0u, .swizzle_packed = 0u,
+        .alloc_size = 5120ull * 720ull, .host_base = (uintptr_t)0x800000u,
+    };
+    gm_ioaccel_vram_val_t v = {
+        .vram_mem = (VkDeviceMemory)(uintptr_t)0x9001u,
+        .img = (VkImage)(uintptr_t)0xA001u,
+        .view = (VkImageView)(uintptr_t)0xB001u,
+        .ioaccel_resource_id = 901u, .bo_handle = 902u,
+        .bo_size = 32ull << 20, .vram_pitch = 5120u,
+        .layout = VK_IMAGE_LAYOUT_PREINITIALIZED, .synced_seed = 1u,
+    };
+
+    /* 2-hit admission filter: 16 one-shot resize surfaces never promote (0 VRAM pinned). */
+    for (uint32_t step = 0u; step < 16u; ++step) {
+        gm_ioaccel_vram_key_t rk = k;
+        rk.iosurface_id = 1000u + step;
+        rk.width = 1024u + step * 64u;
+        rk.bytes_per_row = rk.width * 4u;
+        rk.alloc_size = (uint64_t)rk.bytes_per_row * rk.height;
+        assert(!gm_ioaccel_vram_cache_observe_miss(&cache, &rk, t0 + step * UINT64_C(16000000)));
+    }
+    assert(cache.admit_filtered == 16u && cache.admit_promoted == 0u && cache.count == 0u);
+
+    /* Steady-state surface promotes on 2nd sighting within window; recycled geometry resets. */
+    assert(!gm_ioaccel_vram_cache_observe_miss(&cache, &k, t0 + UINT64_C(300000000)));
+    gm_ioaccel_vram_key_t k_recycled = k;
+    k_recycled.width = 1920u;
+    k_recycled.bytes_per_row = 7680u;
+    k_recycled.alloc_size = 7680ull * 720ull;
+    assert(!gm_ioaccel_vram_cache_observe_miss(&cache, &k_recycled, t0 + UINT64_C(310000000)));
+    assert(gm_ioaccel_vram_cache_observe_miss(&cache, &k_recycled, t0 + UINT64_C(320000000)));
+    assert(cache.admit_promoted == 1u);
+
+    /* Expired sighting past admission window does not promote on stale repeat. */
+    assert(!gm_ioaccel_vram_cache_observe_miss(&cache, &k, t0 + UINT64_C(400000000)));
+    assert(!gm_ioaccel_vram_cache_observe_miss(&cache, &k, t0 + UINT64_C(400000000) + GM_IOACCEL_VRAM_ADMIT_WINDOW_NS));
+    assert(gm_ioaccel_vram_cache_observe_miss(&cache, &k, t0 + UINT64_C(400000000) + GM_IOACCEL_VRAM_ADMIT_WINDOW_NS + 1000ull));
+    assert(cache.admit_promoted == 2u);
+
+    /* Insert k (PREINITIALIZED), transition to GENERAL + mark written, verify hit & sync_state. */
+    assert(gm_ioaccel_vram_cache_insert(&cache, &k, &v, t0 + UINT64_C(3000000000), 0u, NULL));
+    gm_ioaccel_vram_cache_set_layout(&cache, v.vram_mem, VK_IMAGE_LAYOUT_GENERAL);
+    assert(gm_ioaccel_vram_cache_note_write(&cache, v.vram_mem) == 1ull);
+    VkImageLayout live_lay = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint64_t live_wgen = 0ull;
+    assert(gm_ioaccel_vram_cache_sync_state(&cache, v.vram_mem, &live_lay, &live_wgen));
+    assert(live_lay == VK_IMAGE_LAYOUT_GENERAL && live_wgen == 1ull);
+
+    gm_ioaccel_vram_val_t hit;
+    assert(gm_ioaccel_vram_cache_lookup(&cache, &k, t0 + UINT64_C(3001000000), 0u, &hit));
+    assert(hit.layout == VK_IMAGE_LAYOUT_GENERAL && hit.write_gen == 1ull);
+    assert(cache.consecutive_misses == 0u);
+    gm_ioaccel_vram_cache_unref(&cache, v.vram_mem, t0 + UINT64_C(3002000000), 0u);
+    gm_ioaccel_vram_cache_unref(&cache, v.vram_mem, t0 + UINT64_C(3003000000), 0u);
+
+    /* 2. Miss-churn burst triggers tightened TTL/cap AND routes evictions to async batch callback
+     *    (sync destroy_fn NOT called on lookup/insert/evict_idle!). */
+    gm_ioaccel_vram_key_t k2 = k;
+    k2.iosurface_id = 901u;
+    gm_ioaccel_vram_val_t v2 = v;
+    v2.vram_mem = (VkDeviceMemory)(uintptr_t)0x9002u;
+    assert(gm_ioaccel_vram_cache_insert(&cache, &k2, &v2, t0 + UINT64_C(3004000000), 0u, NULL));
+    gm_ioaccel_vram_cache_unref(&cache, v2.vram_mem, t0 + UINT64_C(3005000000), 0u);
+    assert(cache.cached_bytes == (64ull << 20)); /* two 32 MiB entries under 128 MiB normal cap */
+
+    for (uint32_t m = 0u; m < GM_IOACCEL_VRAM_CHURN_MISS_THRESH; ++m) {
+        gm_ioaccel_vram_key_t mk = k;
+        mk.iosurface_id = 2000u + m;
+        assert(!gm_ioaccel_vram_cache_lookup(&cache, &mk, t0 + UINT64_C(3010000000) + m * 1000ull, 0u, &hit));
+    }
+    /* Tightened churn cap = 128 MiB / 4 = 32 MiB -> oldest idle entry evicted asynchronously! */
+    assert(cache.consecutive_misses == GM_IOACCEL_VRAM_CHURN_MISS_THRESH);
+    assert(cache.cached_bytes <= (32ull << 20));
+    assert(async_ctx.batch_calls >= 1u && async_ctx.queued_count >= 1u);
+    assert(sync_ctx.destroyed_count == 0u); /* NEVER synchronous during lookup! */
+
+    /* 1-entry floor under churn allows inserting a 64 MiB settled post-resize surface,
+     * and the next hit resets consecutive_misses back to 0. */
+    gm_ioaccel_vram_key_t k_settled = k;
+    k_settled.iosurface_id = 999u;
+    gm_ioaccel_vram_val_t v_settled = v;
+    v_settled.vram_mem = (VkDeviceMemory)(uintptr_t)0x9999u;
+    v_settled.bo_size = 64ull << 20;
+    assert(gm_ioaccel_vram_cache_insert(&cache, &k_settled, &v_settled, t0 + UINT64_C(3020000000), 0u, NULL));
+    assert(cache.count == 1u && cache.cached_bytes == (64ull << 20));
+    assert(gm_ioaccel_vram_cache_lookup(&cache, &k_settled, t0 + UINT64_C(3021000000), 0u, &hit));
+    assert(cache.consecutive_misses == 0u);
+    assert(sync_ctx.destroyed_count == 0u);
+
+    /* Shutdown destroy runs synchronously via destroy_fn so all live entries drain cleanly. */
+    gm_ioaccel_vram_cache_destroy(&cache);
+    assert(sync_ctx.destroyed_count == 1u && sync_ctx.last_mem == v_settled.vram_mem);
+
+    /* 3. Standin _iosStaging cache: 2-hit admission filter + async batch release + evict_idle. */
+    gm_ios_staging_cache_t sc;
+    test_staging_async_batch_ctx_t sbatch;
+    memset(&sbatch, 0, sizeof(sbatch));
+    gm_ios_staging_cache_init(&sc, false, test_staging_retain, test_staging_release);
+    gm_ios_staging_cache_set_batch_release(&sc, test_staging_release_batch_cb, &sbatch);
+
+    gm_ios_staging_key_t sk = {
+        .iosurface_id = 700u, .plane = 0u,
+        .host_ptr = (uintptr_t)0x600000u,
+        .stage_len = 32ull << 20, .alloc_size = 32ull << 20,
+    };
+    for (uint32_t step = 0u; step < 16u; ++step) {
+        gm_ios_staging_key_t rsk = sk;
+        rsk.iosurface_id = 3000u + step;
+        rsk.host_ptr = (uintptr_t)(0x700000u + step * 0x10000u);
+        assert(!gm_ios_staging_cache_observe_miss(&sc, &rsk, t0 + step * UINT64_C(16000000)));
+    }
+    assert(sc.admit_filtered == 16u && sc.admit_promoted == 0u);
+    assert(!gm_ios_staging_cache_observe_miss(&sc, &sk, t0 + UINT64_C(300000000)));
+    assert(gm_ios_staging_cache_observe_miss(&sc, &sk, t0 + UINT64_C(316000000)));
+    assert(sc.admit_promoted == 1u);
+
+    test_staging_buf_t sb1 = { .id = 11u, .refs = 1u };
+    test_staging_buf_t sb2 = { .id = 12u, .refs = 1u };
+    assert(gm_ios_staging_cache_insert(&sc, &sk, &sb1, t0 + UINT64_C(316000000)));
+    /* Idle eviction dispatches to async batch release callback (not inline release_fn). */
+    assert(gm_ios_staging_cache_evict_idle(&sc, t0 + UINT64_C(316000000) + GM_IOS_STAGING_IDLE_TTL_NS, false) == 1u);
+    assert(sbatch.batch_calls == 1u && sbatch.queued_count == 1u && sbatch.queued_refs[0] == &sb1);
+    assert(sb1.refs == 1u); /* Deferred to background worker */
+    test_staging_release(sbatch.queued_refs[0]);
+    assert(sb1.refs == 0u);
+
+    /* Shutdown destroy releases remaining entries synchronously. */
+    assert(gm_ios_staging_cache_insert(&sc, &sk, &sb2, t0 + UINT64_C(5000000000)));
+    gm_ios_staging_cache_destroy(&sc);
+    assert(sb2.refs == 0u);
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -1966,6 +2154,7 @@ int main(void) {
     test_ioaccel_shared_vram_wait_sched_and_idle_flush_policy();
     test_ioaccel_tex_preflight_and_deferred_retire();
     test_ioaccel_vram_cache_staging_cache_and_import_preflight();
+    test_ioaccel_vram_cache_hotfix_invariants();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

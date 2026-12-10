@@ -80,8 +80,7 @@ static BOOL gm_cb_record_linear_init(VkCommandBuffer cmd, NSArray<RDNA4Texture *
             isCompute ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
                       : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
             0u, 0u, NULL, 0u, NULL, 1u, &b);
-        root->_layout = VK_IMAGE_LAYOUT_GENERAL;
-        root->_layoutTracker.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+        [root setLayout:VK_IMAGE_LAYOUT_GENERAL];
         recorded = YES;
     }
     return recorded;
@@ -96,6 +95,7 @@ GARNET_INTERNAL_EXTERN void rdna4_event_note_gpu_submit(id ev, uint64_t val, BOO
 GARNET_INTERNAL_EXTERN void rdna4_event_cancel_gpu_commit(id ev);
 GARNET_INTERNAL_EXTERN BOOL rdna4_event_prepare_gpu_wait(id ev, uint64_t target, uint64_t timeoutNs,
                                                          VkSemaphore *outSem, BOOL *outAlreadySatisfied);
+GARNET_INTERNAL_EXTERN BOOL rdna4_event_prepare_gpu_signal(id ev, uint64_t val, VkSemaphore *outSem);
 #endif
 
 /* Release the _MTLCommandQueue semaphore permit acquired in -[_MTLCommandBuffer initWithQueue:...]
@@ -318,6 +318,23 @@ static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow,
             rdna4_vs_flush_one(it->_vsId);
         }
     }
+}
+
+static BOOL gm_cb_has_non_ioaccel_ios_write(RDNA4CommandBuffer *cb) {
+    if (!cb) return NO;
+    if (cb->_hasIOSWritebacks || (cb->_iosWritebacks && cb->_iosWritebacks.count > 0u)) {
+        return YES;
+    }
+    if (!cb->_iow.count) return NO;
+    const BOOL isWs = rdna4_is_ws();
+    for (RDNA4Texture *t in cb->_iow) {
+        RDNA4Texture *root = t;
+        while (root && root->_parentTex) root = root->_parentTex;
+        if (!root || !root->_ioAccelSharedVram || (isWs && [root rdna4IsDisp])) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 static BOOL gm_cb_uc_inflight_enabled(void) {
@@ -841,6 +858,7 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
         if (!root || !root->_ioAccelSharedVram || !root->_ios) continue;
         const uint32_t curSeed = IOSurfaceGetSeed(root->_ios);
         if (curSeed == atomic_load_explicit(&root->_iosLastSeed, memory_order_acquire)) continue;
+        root->_writtenDirty = YES;
         VkSemaphore wsem = VK_NULL_HANDLE;
         uint64_t wval = 0ull;
         (void)rdna4_ioaccel_res_sync_seed(root, &wsem, &wval);
@@ -854,8 +872,20 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
 
 - (void)rdna4RecordCommittedSharedSignals GM_OBJC_DIRECT {
     if (!_eventSegments.count) return;
+    /* Do not advertise committed GPU signals for CBs with standin host_import or
+     * non-ioaccel_vram IOSurface writes: those shared events must wait for CPU
+     * staging publish in rdna4RetireCompleted, so advertising them here would
+     * cause waiting consumers to stall in rdna4_event_prepare_gpu_wait. */
+    if (gm_cb_has_non_ioaccel_ios_write(self)) return;
     NSMutableArray *recorded = nil;
+    BOOL seenVkCmd = NO;
     for (RDNA4CommandSegment *seg in _eventSegments) {
+        if (seg->hostOnly) {
+            seenVkCmd = NO;
+            continue;
+        }
+        if (seg->_vk != VK_NULL_HANDLE) seenVkCmd = YES;
+        if (!seenVkCmd || seg->iosWritebacks.count > 0u || seg->signals.count > 4u) continue;
         for (NSArray *sig in seg->signals) {
             if (sig.count < 2 || !rdna4_event_is_shared(sig[0])) continue;
             uint64_t sv = [sig[1] unsignedLongLongValue];
@@ -888,6 +918,47 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
     }
     pthread_mutex_unlock(&_retireMu);
     rdna4_event_note_gpu_submit(ev, val, matched);
+}
+
+- (void)rdna4CancelCommittedSharedSignalsForSegment:(RDNA4CommandSegment *)seg GM_OBJC_DIRECT {
+    if (!seg || !seg->signals.count) return;
+    NSMutableArray *cancelled = nil;
+    pthread_mutex_lock(&_retireMu);
+    if (_committedSharedSignals.count) {
+        for (NSArray *sig in seg->signals) {
+            if (sig.count < 2 || !rdna4_event_is_shared(sig[0])) continue;
+            uint64_t sv = [sig[1] unsignedLongLongValue];
+            for (NSUInteger idx = 0; idx < _committedSharedSignals.count; ++idx) {
+                NSArray *entry = _committedSharedSignals[idx];
+                if (entry.count >= 2 && entry[0] == sig[0] && [entry[1] unsignedLongLongValue] == sv) {
+                    if (!cancelled) cancelled = [NSMutableArray array];
+                    [cancelled addObject:entry[0]];
+                    [_committedSharedSignals removeObjectAtIndex:idx];
+                    break;
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&_retireMu);
+    for (id ev in cancelled) {
+        rdna4_event_cancel_gpu_commit(ev);
+    }
+}
+
+- (void)rdna4CancelCommittedSharedSignal:(id)ev value:(uint64_t)val GM_OBJC_DIRECT {
+    if (!ev || !rdna4_event_is_shared(ev)) return;
+    BOOL matched = NO;
+    pthread_mutex_lock(&_retireMu);
+    for (NSUInteger idx = 0; idx < _committedSharedSignals.count; ++idx) {
+        NSArray *entry = _committedSharedSignals[idx];
+        if (entry.count >= 2 && entry[0] == ev && [entry[1] unsignedLongLongValue] == val) {
+            [_committedSharedSignals removeObjectAtIndex:idx];
+            matched = YES;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&_retireMu);
+    if (matched) rdna4_event_cancel_gpu_commit(ev);
 }
 
 - (void)rdna4ReleaseCommittedSharedSignals GM_OBJC_DIRECT {
@@ -1503,15 +1574,15 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     if (_q) {
         uint64_t gfxSeq = atomic_load_explicit(&_q->_sched.gfx_signal_seq, memory_order_acquire);
         uint64_t compSeq = atomic_load_explicit(&_q->_sched.compute_signal_seq, memory_order_acquire);
-        if (gfxSeq > 0ull && _q->_sched.gfx_timeline != VK_NULL_HANDLE) {
-            waitSems[nw] = _q->_sched.gfx_timeline;
-            waitVals[nw] = gfxSeq;
-            waitStages[nw] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-            nw++;
-        }
-        if (compSeq > 0ull && _q->_sched.compute_timeline != VK_NULL_HANDLE) {
-            waitSems[nw] = _q->_sched.compute_timeline;
-            waitVals[nw] = compSeq;
+        VkSemaphore crossSem = VK_NULL_HANDLE;
+        uint64_t crossVal = 0ull;
+        if (gm_cmd_sched_select_cross_ring_wait(
+                useComp ? true : false,
+                gfxSeq, _q->_sched.gfx_timeline,
+                compSeq, _q->_sched.compute_timeline,
+                &crossSem, &crossVal)) {
+            waitSems[nw] = crossSem;
+            waitVals[nw] = crossVal;
             waitStages[nw] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
             nw++;
         }
@@ -1687,15 +1758,15 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 
     uint64_t gfxSeq = atomic_load_explicit(&_q->_sched.gfx_signal_seq, memory_order_acquire);
     uint64_t compSeq = atomic_load_explicit(&_q->_sched.compute_signal_seq, memory_order_acquire);
-    if (gfxSeq > 0ull && _q->_sched.gfx_timeline != VK_NULL_HANDLE) {
-        waitSems[nw] = _q->_sched.gfx_timeline;
-        waitVals[nw] = gfxSeq;
-        waitStages[nw] = allStage;
-        nw++;
-    }
-    if (compSeq > 0ull && _q->_sched.compute_timeline != VK_NULL_HANDLE) {
-        waitSems[nw] = _q->_sched.compute_timeline;
-        waitVals[nw] = compSeq;
+    VkSemaphore crossSem = VK_NULL_HANDLE;
+    uint64_t crossVal = 0ull;
+    if (gm_cmd_sched_select_cross_ring_wait(
+            useComp ? true : false,
+            gfxSeq, _q->_sched.gfx_timeline,
+            compSeq, _q->_sched.compute_timeline,
+            &crossSem, &crossVal)) {
+        waitSems[nw] = crossSem;
+        waitVals[nw] = crossVal;
         waitStages[nw] = allStage;
         nw++;
     }
@@ -1705,6 +1776,9 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         waitStages[nw] = allStage;
         nw++;
     }
+    /* Reserve 1 dep slot for RADV's local queue_syncobj so kernel submitTimeline
+     * never overflows RDNA4N_TIMELINE_MAX_DEPS (8) and rejects with -EINVAL (-22). */
+    const uint32_t maxTlDeps = RDNA4N_TIMELINE_MAX_DEPS - 1u;
     for (uint32_t ei = 0u; ei < _core.ext_wait_count; ++ei) {
         VkSemaphore es = _core.ext_wait_sems[ei];
         uint64_t ev = _core.ext_wait_vals[ei];
@@ -1718,7 +1792,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
             }
         }
         if (dup) continue;
-        if (nw >= RDNA4N_TIMELINE_MAX_DEPS) {
+        if (nw >= maxTlDeps) {
             if (useComp) rdna4_compute_qunlock();
             else rdna4_qunlock();
             pthread_mutex_unlock(&_q->_commitMu);
@@ -1751,7 +1825,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
             }
         }
         if (dup) continue;
-        if (nw >= RDNA4N_TIMELINE_MAX_DEPS) {
+        if (nw >= maxTlDeps) {
             if (useComp) rdna4_compute_qunlock();
             else rdna4_qunlock();
             pthread_mutex_unlock(&_q->_commitMu);
@@ -1772,7 +1846,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     sigSems[ns] = qSem;
     sigVals[ns] = qSigVal;
     ns++;
-    for (uint32_t si_i = 0u; si_i < esCount && ns < RDNA4N_TIMELINE_MAX_DEPS; ++si_i) {
+    for (uint32_t si_i = 0u; si_i < esCount && ns < maxTlDeps; ++si_i) {
         VkSemaphore ss = esSems ? esSems[si_i] : VK_NULL_HANDLE;
         uint64_t sv = esVals ? esVals[si_i] : 0ull;
         if (ss == VK_NULL_HANDLE || sv == 0ull) continue;
@@ -1832,9 +1906,35 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     return YES;
 }
 
+static void gm_cb_submitted(RDNA4CommandBuffer *cb);
+
+- (void)rdna4FireDeferredEventScheduledHandlers GM_OBJC_DIRECT {
+    NSArray *handlers = nil;
+    pthread_mutex_lock(&_retireMu);
+    if (!_scheduleAfterPublish && !_encErr) {
+        if (_core.status < GM_CB_STATUS_SCHEDULED) {
+            _core.status = GM_CB_STATUS_SCHEDULED;
+        }
+        if (_scheduledHandlers.count > 0u) {
+            handlers = [_scheduledHandlers copy];
+            [_scheduledHandlers removeAllObjects];
+            _schedDoneSem = dispatch_semaphore_create(0);
+        }
+    }
+    pthread_mutex_unlock(&_retireMu);
+    gm_cb_submitted(self);
+    if (handlers.count) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            for (MTLCommandBufferHandler h in handlers) h((id<MTLCommandBuffer>)self);
+            dispatch_semaphore_signal(self->_schedDoneSem);
+        });
+    }
+}
+
 - (void)rdna4ExecuteEventSegmentsAsync GM_OBJC_DIRECT {
     const BOOL tlCapable = (RDNA4R.ok && RDNA4R.timelineSync.capable &&
                             RDNA4R.coreDev.feats.timeline_semaphore && _q != nil) ? YES : NO;
+    const BOOL cbHasNonIoAccelIosWrite = gm_cb_has_non_ioaccel_ios_write(self);
     if (!tlCapable && _core.ext_wait_count > 0u) {
         if (![self rdna4DrainExtWaitsCpu]) {
             [self rdna4Fail:rdna4_err(52, @"external timeline wait failed for event CB")];
@@ -1905,18 +2005,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
                 canGpuChainSignals = NO;
             }
         }
-        BOOL hasMidNonIoAccelIosPublish = NO;
-        if (seg->signals.count > 0u && _iow.count > 0u) {
-            const BOOL isWs = rdna4_is_ws();
-            for (RDNA4Texture *t in _iow) {
-                RDNA4Texture *root = t;
-                while (root && root->_parentTex) root = root->_parentTex;
-                if (!root || !root->_ioAccelSharedVram || (isWs && [root rdna4IsDisp])) {
-                    hasMidNonIoAccelIosPublish = YES;
-                    break;
-                }
-            }
-        }
+        const BOOL hasMidNonIoAccelIosPublish = (seg->signals.count > 0u && cbHasNonIoAccelIosWrite) ? YES : NO;
 
         const gm_event_seg_submit_mode_t mode = gm_event_seg_plan_submit(
             tlCapable ? true : false,
@@ -1936,6 +2025,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         uint64_t gpuWaitVals[4];
         uint32_t nGpuWaits = 0u;
         BOOL usedGpuWaits = NO;
+        const uint32_t maxWaitBudget = RDNA4N_TIMELINE_MAX_DEPS - 1u;
         if (mode != GM_EVSEG_SUBMIT_SYNC_WAIT && seg->waits.count > 0u &&
             (!seg->iosUploads || seg->iosUploads.count == 0u) && seg->waits.count <= 4u) {
             BOOL allOk = YES;
@@ -1964,13 +2054,24 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
                     nGpuWaits++;
                 }
             }
-            if (allOk && (nGpuWaits + _core.ext_wait_count + 3u > RDNA4N_TIMELINE_MAX_DEPS)) {
+            if (allOk && (nGpuWaits + _core.ext_wait_count + 2u > maxWaitBudget)) {
                 allOk = NO;
             }
             usedGpuWaits = allOk;
             if (!usedGpuWaits) nGpuWaits = 0u;
         }
 
+        /* Always resync ioaccel_vram textures after an event wait — including when
+         * usedGpuWaits == YES (e.g., alreadySat == YES after a CPU/cross-process
+         * write between encode and submit) — and fall back if extra shadow waits
+         * exceed the timeline wait budget. */
+        if (usedGpuWaits) {
+            [self rdna4ResyncIOAccelSharedTexturesAfterWait];
+            if (nGpuWaits + _core.ext_wait_count + 2u > maxWaitBudget) {
+                usedGpuWaits = NO;
+                nGpuWaits = 0u;
+            }
+        }
         if (!usedGpuWaits && seg->waits.count) {
             if (![self rdna4AwaitEventList:seg->waits]) {
                 [self rdna4FailAllEventSegmentSignalsFrom:i];
@@ -1987,6 +2088,12 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         }
 
         if (mode == GM_EVSEG_SUBMIT_ASYNC_TAIL) {
+            const BOOL hasTailIosWriteback =
+                (seg->iosWritebacks.count > 0u || (_iosWritebacks && _iosWritebacks.count > 0u)) ? YES : NO;
+            const BOOL canGpuSigShared = gm_event_seg_can_gpu_signal_shared(
+                mode,
+                hasTailIosWriteback ? true : false,
+                (cbHasNonIoAccelIosWrite || hasMidNonIoAccelIosPublish) ? true : false) ? YES : NO;
             VkSemaphore gpuSigSems[4];
             uint64_t gpuSigVals[4];
             uint32_t nGpuSigs = 0u;
@@ -1998,22 +2105,30 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
                 for (NSArray *sig in tailSeg->signals) {
                     if (sig.count < 2) continue;
                     [_pendingEventSignals addObject:sig];
-                    if (nGpuSigs < 4u) {
-                        VkSemaphore ss = rdna4_event_vk_timeline(sig[0]);
-                        if (ss != VK_NULL_HANDLE) {
-                            uint64_t sv = [sig[1] unsignedLongLongValue];
-                            gpuSigSems[nGpuSigs] = ss;
-                            gpuSigVals[nGpuSigs] = sv;
-                            nGpuSigs++;
-                            if (rdna4_event_is_shared(sig[0]) && nTailShared < 4u) {
-                                tailSharedEv[nTailShared] = sig[0];
-                                tailSharedVal[nTailShared] = sv;
-                                nTailShared++;
-                            }
+                    const BOOL isShared = rdna4_event_is_shared(sig[0]);
+                    const uint64_t sv = [sig[1] unsignedLongLongValue];
+                    if (isShared && !canGpuSigShared) {
+                        [self rdna4CancelCommittedSharedSignal:sig[0] value:sv];
+                        continue;
+                    }
+                    VkSemaphore ss = VK_NULL_HANDLE;
+                    if (nGpuSigs < 4u && rdna4_event_prepare_gpu_signal(sig[0], sv, &ss)) {
+                        gpuSigSems[nGpuSigs] = ss;
+                        gpuSigVals[nGpuSigs] = sv;
+                        nGpuSigs++;
+                        if (isShared && nTailShared < 4u) {
+                            tailSharedEv[nTailShared] = sig[0];
+                            tailSharedVal[nTailShared] = sv;
+                            nTailShared++;
                         }
+                    } else if (isShared) {
+                        [self rdna4CancelCommittedSharedSignal:sig[0] value:sv];
                     }
                 }
                 [tailSeg->signals removeAllObjects];
+            }
+            if (!canGpuSigShared) {
+                [self rdna4ReleaseCommittedSharedSignals];
             }
             if (seg->iosWritebacks.count) {
                 if (!_iosWritebacks) _iosWritebacks = [NSMapTable strongToStrongObjectsMapTable];
@@ -2032,9 +2147,6 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
                 [self rdna4RetireCompleted];
                 return;
             }
-            for (uint32_t si = 0u; si < nTailShared; ++si) {
-                [self rdna4MarkSharedSignalSubmitted:tailSharedEv[si] value:tailSharedVal[si]];
-            }
             _core.signal_val = tailSigVal;
             _core.uses_compute_queue = useComp ? true : false;
             if (!_pser) _pser = gm_memory_pool_next_serial(&RDNA4P.core);
@@ -2052,6 +2164,12 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
                     _hasNonVsIOSWrite = YES;
                 }
             }
+            /* Publish shared-VRAM writes strictly BEFORE waking shared-event waiters
+             * or firing deferred scheduledHandlers (CALayer commit -> WindowServer). */
+            for (uint32_t si = 0u; si < nTailShared; ++si) {
+                [self rdna4MarkSharedSignalSubmitted:tailSharedEv[si] value:tailSharedVal[si]];
+            }
+            [self rdna4FireDeferredEventScheduledHandlers];
             /* All Vulkan work for this CB is now queued in FIFO order on _q: release
              * _submissionOrder immediately so subsequent waitUntilScheduled callers never
              * stall behind GPU execution, and retire asynchronously on the queue timeline. */
@@ -2070,17 +2188,20 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
             for (NSArray *sig in seg->signals) {
                 if (sig.count < 2) continue;
                 [_pendingEventSignals addObject:sig];
-                VkSemaphore ss = rdna4_event_vk_timeline(sig[0]);
-                if (ss != VK_NULL_HANDLE && nGpuSigs < 4u) {
-                    uint64_t sv = [sig[1] unsignedLongLongValue];
+                const BOOL isShared = rdna4_event_is_shared(sig[0]);
+                const uint64_t sv = [sig[1] unsignedLongLongValue];
+                VkSemaphore ss = VK_NULL_HANDLE;
+                if (nGpuSigs < 4u && rdna4_event_prepare_gpu_signal(sig[0], sv, &ss)) {
                     gpuSigSems[nGpuSigs] = ss;
                     gpuSigVals[nGpuSigs] = sv;
                     nGpuSigs++;
-                    if (rdna4_event_is_shared(sig[0]) && nMidShared < 4u) {
+                    if (isShared && nMidShared < 4u) {
                         midSharedEv[nMidShared] = sig[0];
                         midSharedVal[nMidShared] = sv;
                         nMidShared++;
                     }
+                } else if (isShared) {
+                    [self rdna4CancelCommittedSharedSignal:sig[0] value:sv];
                 }
             }
             [seg->signals removeAllObjects];
@@ -2094,19 +2215,21 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
                 [self rdna4RetireCompleted];
                 return;
             }
-            for (uint32_t si = 0u; si < nMidShared; ++si) {
-                [self rdna4MarkSharedSignalSubmitted:midSharedEv[si] value:midSharedVal[si]];
-                rdna4_event_propagate_gpu_signal_async(midSharedEv[si], midSharedVal[si]);
-            }
             if (_ioAccelWrittenTextures.count > 0u) {
                 const uint32_t pubKh = useComp
                     ? _q->_sched.compute_tl_khandle : _q->_sched.gfx_tl_khandle;
                 [self rdna4PublishMidChainIOAccelWritesWithSyncobj:pubKh fenceValue:chainSigVal];
             }
+            for (uint32_t si = 0u; si < nMidShared; ++si) {
+                [self rdna4MarkSharedSignalSubmitted:midSharedEv[si] value:midSharedVal[si]];
+                rdna4_event_propagate_gpu_signal_async(midSharedEv[si], midSharedVal[si]);
+            }
             lastChainedSigVal = chainSigVal;
             lastChainedIsCompute = useComp;
             continue;
         }
+
+        [self rdna4CancelCommittedSharedSignalsForSegment:seg];
 
         if (seg->hostOnly) {
             if (_core.ext_wait_count > 0u && ![self rdna4DrainExtWaitsCpu]) {
@@ -2187,6 +2310,11 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
             (void)[self rdna4WaitTimelineVal:lastChainedSigVal onComputeQueue:lastChainedIsCompute];
             lastChainedSigVal = 0ull;
         }
+        if (seg->signals.count && _ioAccelWrittenTextures.count > 0u) {
+            for (RDNA4Texture *root in _ioAccelWrittenTextures) {
+                (void)rdna4_ioaccel_res_publish_write(root, 0u, 0ull);
+            }
+        }
         for (NSArray *sig in seg->signals) {
             if (sig.count >= 2) {
                 uint64_t sv = [sig[1] unsignedLongLongValue];
@@ -2216,6 +2344,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
                 _hasNonVsIOSWrite = YES;
             }
         }
+        [self rdna4FireDeferredEventScheduledHandlers];
         [_q rdna4EnqueueTimelineRetire:self signalVal:lastChainedSigVal isCompute:lastChainedIsCompute];
         [self rdna4ReleaseSubmissionOrder];
         return;
@@ -2353,6 +2482,7 @@ static dispatch_group_t gm_cb_submission_group_locked(RDNA4CommandBuffer *cb) {
 
 static void gm_cb_submitted_locked(RDNA4CommandBuffer *cb) {
     if (!cb->_submissionOrder && cb->_q->_lastOrderedCommit == cb) cb->_q->_lastOrderedCommit = nil;
+    if (!cb->_submissionPending) return;
     cb->_submissionPending = false;
     if (cb->_deferredSubmission) dispatch_group_leave(cb->_deferredSubmission);
 }
@@ -2659,12 +2789,15 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
             _kernelEnd = (double)rdna4_now() * 1e-9;
             if (_kernelEnd < _kernelStart) _kernelEnd = _kernelStart;
             _gpuStart = (_kernelEnd > 0.0) ? _kernelEnd : 1e-6;
-            if (!_scheduleAfterPublish) _core.status = GM_CB_STATUS_SCHEDULED;
+            const BOOL deferSchedForIoAccel = gm_cb_event_defer_scheduled_for_ioaccel(
+                _scheduleAfterPublish ? true : false,
+                _ioAccelWrittenTextures.count > 0u) ? YES : NO;
+            if (!_scheduleAfterPublish && !deferSchedForIoAccel) _core.status = GM_CB_STATUS_SCHEDULED;
             pthread_mutex_lock(&_q->_commitMu);
             [self rdna4ChainIOSurfaceHandoff];
-            gm_cb_submitted_locked(self);
+            if (!deferSchedForIoAccel) gm_cb_submitted_locked(self);
             pthread_mutex_unlock(&_q->_commitMu);
-            if (!_scheduleAfterPublish && _scheduledHandlers.count) {
+            if (!_scheduleAfterPublish && !deferSchedForIoAccel && _scheduledHandlers.count) {
                 NSArray *handlers = [_scheduledHandlers copy];
                 [_scheduledHandlers removeAllObjects];
                 _schedDoneSem = dispatch_semaphore_create(0);
@@ -3180,6 +3313,9 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     }
     _pendingTailIOSWritebackPublish = NO;
     rdna4_ios_end_pending_publish(pubCbId);
+    /* Unblock any deferred waitUntilScheduled/waitUntilCompleted waiters after publish
+     * completes (idempotent if already released at submit/ASYNC_TAIL time). */
+    gm_cb_submitted(self);
 
     pthread_mutex_lock(&_retireMu);
     if (didPublish) _iowPublished = YES;
@@ -3207,8 +3343,8 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     [_presentDrawables removeAllObjects];
     NSArray *internalCompH = _internalCompletedHandlers.count ? [_internalCompletedHandlers copy] : nil;
     [_internalCompletedHandlers removeAllObjects];
-    NSArray *schedH = (_scheduleAfterPublish && !_encErr) ? [_scheduledHandlers copy] : nil;
-    if (_scheduleAfterPublish) [_scheduledHandlers removeAllObjects];
+    NSArray *schedH = (!_encErr && _scheduledHandlers.count > 0u) ? [_scheduledHandlers copy] : nil;
+    [_scheduledHandlers removeAllObjects];
     NSArray *compH = [_completedHandlers copy];
     [_completedHandlers removeAllObjects];
     if (_core.status != GM_CB_STATUS_ERROR) _core.status = GM_CB_STATUS_COMPLETED;

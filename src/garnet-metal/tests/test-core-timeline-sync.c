@@ -604,8 +604,35 @@ static void test_shared_event_timeline_chaining_and_coherence(void) {
     assert(strstr(cbuf, "GARNET_NO_SHARED_EVENT_TIMELINE") != NULL);
     assert(strstr(cbuf, "radv_import_timeline_syncobj_v1") != NULL);
     assert(strstr(cbuf, "rdna4_event_prepare_gpu_wait") != NULL);
+    assert(strstr(cbuf, "rdna4_event_prepare_gpu_signal") != NULL);
+    assert(strstr(cbuf, "gm_timeline_signal_is_fresh") != NULL);
     assert(strstr(cbuf, "rdna4_event_propagate_gpu_signal_async") != NULL);
+    assert(strstr(cbuf, "_cpuSigVal") != NULL);
     free(cbuf);
+
+    /* Verify standin upload capture waits on pending IOSurface publish before reading seed/pixels. */
+    FILE *tfp = fopen("../garnet_textures.m", "rb");
+    if (!tfp) tfp = fopen("src/garnet-metal/garnet_textures.m", "rb");
+    assert(tfp != NULL);
+    assert(fseek(tfp, 0, SEEK_END) == 0);
+    long tlen = ftell(tfp);
+    assert(tlen > 0);
+    rewind(tfp);
+    char *tbuf = (char *)malloc((size_t)tlen + 1u);
+    assert(tbuf != NULL);
+    assert(fread(tbuf, 1u, (size_t)tlen, tfp) == (size_t)tlen);
+    tbuf[tlen] = '\0';
+    fclose(tfp);
+    const char *cap_fn = strstr(tbuf, "rdna4_ios_capture_uploads(");
+    assert(cap_fn != NULL);
+    const char *wait_pub = strstr(cap_fn, "rdna4_ios_wait_pending_publish");
+    const char *cap_surf = strstr(cap_fn, "gm_capture_surface");
+    assert(wait_pub != NULL && cap_surf != NULL && wait_pub < cap_surf);
+    assert(strstr(tbuf, "gm_ioaccel_vram_destroy_batch_async_cb") != NULL);
+    assert(strstr(tbuf, "gm_ios_staging_release_batch_async_cb") != NULL);
+    assert(strstr(tbuf, "gm_ioaccel_vram_cache_observe_miss") != NULL);
+    assert(strstr(tbuf, "gm_ios_staging_cache_observe_miss") != NULL);
+    free(tbuf);
 }
 
 int main(void) {

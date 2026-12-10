@@ -1404,6 +1404,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             trk->_layoutTracker.current_layout = liveLay;
         }
     }
+    rdna4_ioaccel_vram_sync_tex_state(trk);
     const VkImageLayout curLay = trk->_layout;
     const BOOL unified = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev) ? YES : NO;
     const BOOL hicDirty = atomic_load_explicit(&trk->_hicHostDirty, memory_order_acquire) ? YES : NO;

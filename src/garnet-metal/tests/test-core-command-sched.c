@@ -752,6 +752,92 @@ static void test_event_seg_plan_ios_import_and_rpbuf_size(void) {
     assert(GM_CB_MAX_EXT_WAITS + 3u <= RDNA4N_TIMELINE_MAX_DEPS);
     assert(!gm_cb_add_ext_timeline_wait(&ext_cb, s6, 1ull, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
     gm_cb_state_destroy(&ext_cb);
+
+    /* Standin host_import writebacks and non-ioaccel_vram publishes block ASYNC_TAIL
+     * GPU-signaling of MTLSharedEvent; pure ioaccel_vram / non-IOSurface chains stay enabled. */
+    assert(!gm_event_seg_can_gpu_signal_shared(GM_EVSEG_SUBMIT_ASYNC_TAIL, true, false));
+    assert(!gm_event_seg_can_gpu_signal_shared(GM_EVSEG_SUBMIT_ASYNC_TAIL, false, true));
+    assert(!gm_event_seg_can_gpu_signal_shared(GM_EVSEG_SUBMIT_ASYNC_TAIL, true, true));
+    assert(gm_event_seg_can_gpu_signal_shared(GM_EVSEG_SUBMIT_ASYNC_TAIL, false, false));
+    assert(gm_event_seg_can_gpu_signal_shared(GM_EVSEG_SUBMIT_GPU_CHAIN, false, false));
+    assert(!gm_event_seg_can_gpu_signal_shared(GM_EVSEG_SUBMIT_SYNC_WAIT, false, false));
+
+    /* Same-ring self-wait omission: GFX skips gfx_timeline and waits only on compute_timeline;
+     * Compute skips compute_timeline and waits only on gfx_timeline (avoids dag_depth >= 8). */
+    VkSemaphore gfx_sem = (VkSemaphore)(uintptr_t)0xA001u;
+    VkSemaphore comp_sem = (VkSemaphore)(uintptr_t)0xA002u;
+    VkSemaphore picked_sem = VK_NULL_HANDLE;
+    uint64_t picked_val = 0ull;
+    assert(!gm_cmd_sched_select_cross_ring_wait(false, 9ull, gfx_sem, 0ull, comp_sem, &picked_sem, &picked_val));
+    assert(picked_sem == VK_NULL_HANDLE && picked_val == 0ull);
+    assert(gm_cmd_sched_select_cross_ring_wait(false, 9ull, gfx_sem, 4ull, comp_sem, &picked_sem, &picked_val));
+    assert(picked_sem == comp_sem && picked_val == 4ull);
+    assert(!gm_cmd_sched_select_cross_ring_wait(true, 0ull, gfx_sem, 7ull, comp_sem, &picked_sem, &picked_val));
+    assert(picked_sem == VK_NULL_HANDLE && picked_val == 0ull);
+    assert(gm_cmd_sched_select_cross_ring_wait(true, 11ull, gfx_sem, 7ull, comp_sem, &picked_sem, &picked_val));
+    assert(picked_sem == gfx_sem && picked_val == 11ull);
+
+    /* Event CBs writing ioaccel_vram defer SCHEDULED + scheduledHandlers until PUBLISH_WRITE. */
+    assert(gm_cb_event_defer_scheduled_for_ioaccel(false, true));
+    assert(!gm_cb_event_defer_scheduled_for_ioaccel(false, false));
+    assert(!gm_cb_event_defer_scheduled_for_ioaccel(true, true));
+
+    /* Monotonic GPU signal freshness check prevents -EINVAL (-22) regressive signals. */
+    assert(!gm_timeline_signal_is_fresh(0ull, 0ull, 0ull, 0ull));
+    assert(!gm_timeline_signal_is_fresh(5ull, 5ull, 0ull, 0ull));
+    assert(!gm_timeline_signal_is_fresh(5ull, 6ull, 0ull, 0ull));
+    assert(!gm_timeline_signal_is_fresh(5ull, 0ull, 5ull, 0ull));
+    assert(!gm_timeline_signal_is_fresh(5ull, 0ull, 0ull, 5ull));
+    assert(!gm_timeline_signal_is_fresh(4ull, 0ull, 0ull, 7ull));
+    assert(gm_timeline_signal_is_fresh(8ull, 5ull, 6ull, 7ull));
+
+    /* Verify garnet_command_buffer.m preserves PUBLISH_WRITE before shared-signal submission,
+     * cross-ring wait selection, post-wait resync on usedGpuWaits, and cached layout propagation. */
+    FILE *fp = fopen("../garnet_command_buffer.m", "rb");
+    if (!fp) fp = fopen("src/garnet-metal/garnet_command_buffer.m", "rb");
+    assert(fp != NULL);
+    assert(fseek(fp, 0, SEEK_END) == 0);
+    long flen = ftell(fp);
+    assert(flen > 0);
+    rewind(fp);
+    char *cbuf = (char *)malloc((size_t)flen + 1u);
+    assert(cbuf != NULL);
+    assert(fread(cbuf, 1u, (size_t)flen, fp) == (size_t)flen);
+    cbuf[flen] = '\0';
+    fclose(fp);
+
+    assert(strstr(cbuf, "gm_event_seg_can_gpu_signal_shared") != NULL);
+    assert(strstr(cbuf, "gm_cmd_sched_select_cross_ring_wait") != NULL);
+    assert(strstr(cbuf, "gm_cb_event_defer_scheduled_for_ioaccel") != NULL);
+    assert(strstr(cbuf, "rdna4_event_prepare_gpu_signal") != NULL);
+    assert(strstr(cbuf, "[root setLayout:VK_IMAGE_LAYOUT_GENERAL];") != NULL);
+
+    /* In ASYNC_TAIL: PUBLISH_WRITE strictly precedes rdna4MarkSharedSignalSubmitted. */
+    const char *tail_blk = strstr(cbuf, "if (mode == GM_EVSEG_SUBMIT_ASYNC_TAIL)");
+    assert(tail_blk != NULL);
+    const char *tail_pub = strstr(tail_blk, "rdna4PublishIOAccelSharedWritesWithSyncobj");
+    const char *tail_mark = strstr(tail_blk, "rdna4MarkSharedSignalSubmitted");
+    const char *tail_sched = strstr(tail_blk, "rdna4FireDeferredEventScheduledHandlers");
+    assert(tail_pub != NULL && tail_mark != NULL && tail_sched != NULL);
+    assert(tail_pub < tail_mark && tail_mark < tail_sched);
+
+    /* In GPU_CHAIN: PUBLISH_WRITE strictly precedes rdna4MarkSharedSignalSubmitted and propagate. */
+    const char *chain_blk = strstr(cbuf, "if (mode == GM_EVSEG_SUBMIT_GPU_CHAIN)");
+    assert(chain_blk != NULL);
+    const char *chain_pub = strstr(chain_blk, "rdna4PublishMidChainIOAccelWritesWithSyncobj");
+    const char *chain_mark = strstr(chain_blk, "rdna4MarkSharedSignalSubmitted");
+    const char *chain_prop = strstr(chain_blk, "rdna4_event_propagate_gpu_signal_async");
+    assert(chain_pub != NULL && chain_mark != NULL && chain_prop != NULL);
+    assert(chain_pub < chain_mark && chain_mark < chain_prop);
+
+    /* usedGpuWaits branch still runs rdna4ResyncIOAccelSharedTexturesAfterWait. */
+    const char *gpu_wait_resync = strstr(cbuf, "if (usedGpuWaits) {");
+    assert(gpu_wait_resync != NULL);
+    const char *resync_call = strstr(gpu_wait_resync, "rdna4ResyncIOAccelSharedTexturesAfterWait");
+    const char *fallback_blk = strstr(gpu_wait_resync, "if (!usedGpuWaits && seg->waits.count)");
+    assert(resync_call != NULL && fallback_blk != NULL && resync_call < fallback_blk);
+
+    free(cbuf);
 }
 
 int main(void) {

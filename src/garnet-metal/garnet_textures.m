@@ -38,6 +38,7 @@
     _Atomic uint64_t _bufLastUploadCbId;
     id _ioAccelAnchor;
     BOOL _ioAccelVramCached;
+    uint64_t _ioAccelSyncedWriteGen;
 }
 - (instancetype)initGarnetStandinWithDevice:(id)dev;
 - (instancetype)initGarnetStandinWithDevice:(id)dev descriptor:(MTLTextureDescriptor *)d
@@ -212,12 +213,18 @@ GARNET_INTERNAL VkResult rdna4_create_image_view(const VkImageViewCreateInfo *ci
     return RDNA4R.coreDev.vk.create_image_view(RDNA4R.dev, &localCi, NULL, out);
 }
 
+static void gm_ioaccel_vram_note_tex_written(RDNA4Texture *root);
+static void gm_ioaccel_vram_note_tex_layout(RDNA4Texture *root, VkImageLayout layout);
+
 GARNET_INTERNAL void rdna4_tex_mark_written(RDNA4Texture *tex) {
     RDNA4Texture *root = gm_tex_root(tex);
     if (!root) return;
     root->_writtenDirty = YES;
     root->_gpuDirty = YES;
     root->_iosInitialDirty = NO;
+    if (root->_ioAccelVramCached) {
+        gm_ioaccel_vram_note_tex_written(root);
+    }
 }
 
 static gm_layout_use_t gm_layout_to_use(VkImageLayout layout) {
@@ -287,17 +294,28 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
     /* Linear buffer-backed aliases and IOAccelResource2 shared VRAM textures stay in
      * VK_IMAGE_LAYOUT_GENERAL and preserve PREINITIALIZED contents on first transition. */
     if (root->_bufLinear || root->_ioAccelSharedVram) {
+        if (root->_ioAccelVramCached) {
+            rdna4_ioaccel_vram_sync_tex_state(root);
+        }
         if (root->_layout == VK_IMAGE_LAYOUT_GENERAL && !root->_writtenDirty) {
             tex->_layout = VK_IMAGE_LAYOUT_GENERAL;
             return;
         }
         if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
             const BOOL fromPreinit = (root->_layout == VK_IMAGE_LAYOUT_PREINITIALIZED);
+            const BOOL flushGpuWrites = !fromPreinit || root->_ioAccelSharedVram;
+            VkAccessFlags srcAccess = fromPreinit ? VK_ACCESS_HOST_WRITE_BIT : 0u;
+            if (flushGpuWrites) {
+                srcAccess |= VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            }
+            VkPipelineStageFlags srcStage = fromPreinit ? VK_PIPELINE_STAGE_HOST_BIT : 0u;
+            if (flushGpuWrites) {
+                srcStage |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            }
             VkImageMemoryBarrier b = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                .srcAccessMask = fromPreinit ? VK_ACCESS_HOST_WRITE_BIT
-                                             : (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
-                                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
+                .srcAccessMask = srcAccess,
                 .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
                                  VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -316,12 +334,15 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
             };
             RDNA4R.coreDev.vk.cmd_pipeline_barrier(
                 cmd,
-                fromPreinit ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                srcStage,
                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                 0u, 0u, NULL, 0u, NULL, 1u, &b);
         }
         root->_layout = VK_IMAGE_LAYOUT_GENERAL;
         root->_layoutTracker.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+        if (root->_ioAccelVramCached) {
+            gm_ioaccel_vram_note_tex_layout(root, VK_IMAGE_LAYOUT_GENERAL);
+        }
         root->_linearSubmitted = YES;
         root->_writtenDirty = NO;
         if (layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
@@ -522,6 +543,9 @@ GARNET_INTERNAL void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex
             root->_layoutTracker.current_layout = liveLay;
         }
     }
+    if (root->_ioAccelVramCached) {
+        rdna4_ioaccel_vram_sync_tex_state(root);
+    }
     const gm_layout_use_t semUse = gm_layout_to_use(layout);
     const VkImageLayout targetLay = rdna4_use_layout(root, layout);
     const RDNA4Fmt *f = rdna4_fmt(root->_pf);
@@ -540,14 +564,15 @@ GARNET_INTERNAL void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex
     if (!RDNA4R.coreDev.vk.cmd_pipeline_barrier) return;
     const VkImageLayout oldLay = root->_layout;
     const BOOL isInit = (oldLay == VK_IMAGE_LAYOUT_UNDEFINED || oldLay == VK_IMAGE_LAYOUT_PREINITIALIZED);
+    const BOOL flushSharedVram = (root->_ioAccelSharedVram && oldLay == VK_IMAGE_LAYOUT_PREINITIALIZED);
     /* Strictly compute/transfer/host stages and access flags so async compute queue
      * submissions never violate Vulkan queue-family stage legality while still
      * invalidating L2 for prior HIC host writes (root->_writtenDirty / _hicHostDirty). */
-    VkPipelineStageFlags srcStage = isInit
+    VkPipelineStageFlags srcStage = (isInit && !flushSharedVram)
         ? ((oldLay == VK_IMAGE_LAYOUT_PREINITIALIZED || hicDirty)
                ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT)
         : (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT);
-    VkAccessFlags srcAccess = isInit
+    VkAccessFlags srcAccess = (isInit && !flushSharedVram)
         ? ((oldLay == VK_IMAGE_LAYOUT_PREINITIALIZED || hicDirty) ? VK_ACCESS_HOST_WRITE_BIT : 0u)
         : (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT);
     VkPipelineStageFlags dstStage = (semUse == GM_LAYOUT_USE_TRANSFER_SRC ||
@@ -590,6 +615,9 @@ GARNET_INTERNAL void rdna4_tex_to_compute(VkCommandBuffer cmd, RDNA4Texture *tex
     root->_layout = targetLay;
     if (root->_vsOwned && root->_vsId) rdna4_vs_set_layout(root->_vsId, targetLay);
     if ((root->_bufLinear || root->_ioAccelSharedVram) && targetLay == VK_IMAGE_LAYOUT_GENERAL) root->_linearSubmitted = YES;
+    if (root->_ioAccelVramCached) {
+        gm_ioaccel_vram_note_tex_layout(root, targetLay);
+    }
     gm_dr_tracker_note_use(&root->_layoutTracker, targetLay, semUse);
     root->_writtenDirty = NO;
     tex->_layout = targetLay;
@@ -1123,6 +1151,9 @@ static BOOL gm_capture_surface(RDNA4Texture *tex, GarnetSurfaceUpload *upload) {
 
 GARNET_INTERNAL BOOL rdna4_ios_capture_uploads(RDNA4CommandSegment *segment) {
     for (RDNA4Texture *tex in segment->iosUploads.keyEnumerator) {
+        if (tex && tex->_ios && !tex->_vsOwned && tex->_iosId) {
+            rdna4_ios_wait_pending_publish(tex->_iosId);
+        }
         if (!gm_capture_surface(tex, [segment->iosUploads objectForKey:tex])) return NO;
     }
     return YES;
@@ -1440,11 +1471,15 @@ static BOOL gm_ioaccel_res_enabled(void) {
 }
 
 static pthread_once_t              g_ioAccelVramCachesOnce = PTHREAD_ONCE_INIT;
+static _Atomic bool                g_ioAccelVramCachesInited = false;
 static BOOL                        g_ioAccelVramCacheEnabled = YES;
 static BOOL                        g_iosStagingCacheEnabled = YES;
 static gm_ioaccel_vram_cache_t     g_ioAccelVramCache;
 static gm_ioaccel_vram_neg_cache_t g_ioAccelVramNegCache;
 static gm_ios_staging_cache_t      g_iosStagingCache;
+static dispatch_queue_t            g_ioAccelReclaimQ = nil;
+static _Atomic bool                g_ioAccelReclaimShuttingDown = false;
+static const void *const           kIOAccelReclaimQKey = &kIOAccelReclaimQKey;
 
 static uint32_t gm_ioaccel_vram_pressure_level(void) {
     return RDNA4R.vramPressure.supported ? RDNA4R.vramPressure.level : 0u;
@@ -1469,6 +1504,40 @@ static void gm_ioaccel_vram_entry_destroy_cb(void *ctx, const gm_ioaccel_vram_va
     if (val->iosurface) CFRelease((CFTypeRef)val->iosurface);
 }
 
+/* Dispatch evicted IOAccel VRAM batches off Chromium's GPU main thread and
+ * WindowServer's compositing thread while preserving strict Vulkan -> anchor ->
+ * IOSurface teardown order. Falls back inline during shutdown or OOM. */
+static void gm_ioaccel_vram_destroy_batch_async_cb(void *ctx,
+                                                   const gm_ioaccel_vram_val_t *vals,
+                                                   uint32_t count) {
+    (void)ctx;
+    if (!vals || count == 0u) return;
+    if (!g_ioAccelReclaimQ ||
+        atomic_load_explicit(&g_ioAccelReclaimShuttingDown, memory_order_acquire) ||
+        dispatch_get_specific(kIOAccelReclaimQKey) != NULL) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            gm_ioaccel_vram_entry_destroy_cb(NULL, &vals[i]);
+        }
+        return;
+    }
+    gm_ioaccel_vram_val_t *copy = (gm_ioaccel_vram_val_t *)malloc((size_t)count * sizeof(*copy));
+    if (!copy) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            gm_ioaccel_vram_entry_destroy_cb(NULL, &vals[i]);
+        }
+        return;
+    }
+    memcpy(copy, vals, (size_t)count * sizeof(*copy));
+    dispatch_async(g_ioAccelReclaimQ, ^{
+        @autoreleasepool {
+            for (uint32_t i = 0u; i < count; ++i) {
+                gm_ioaccel_vram_entry_destroy_cb(NULL, &copy[i]);
+            }
+        }
+        free(copy);
+    });
+}
+
 static void gm_ioaccel_vram_cache_retire_cb(void *arg) {
     VkDeviceMemory mem = (VkDeviceMemory)(uintptr_t)arg;
     if (mem == VK_NULL_HANDLE) return;
@@ -1483,19 +1552,118 @@ static void gm_ios_staging_release_cb(void *ref) {
     if (ref) CFRelease((CFTypeRef)ref);
 }
 
+static void gm_ios_staging_release_batch_async_cb(void *ctx,
+                                                  void *const *refs,
+                                                  uint32_t count) {
+    (void)ctx;
+    if (!refs || count == 0u) return;
+    if (!g_ioAccelReclaimQ ||
+        atomic_load_explicit(&g_ioAccelReclaimShuttingDown, memory_order_acquire) ||
+        dispatch_get_specific(kIOAccelReclaimQKey) != NULL) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            gm_ios_staging_release_cb(refs[i]);
+        }
+        return;
+    }
+    void **copy = (void **)malloc((size_t)count * sizeof(*copy));
+    if (!copy) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            gm_ios_staging_release_cb(refs[i]);
+        }
+        return;
+    }
+    memcpy(copy, refs, (size_t)count * sizeof(*copy));
+    dispatch_async(g_ioAccelReclaimQ, ^{
+        @autoreleasepool {
+            for (uint32_t i = 0u; i < count; ++i) {
+                gm_ios_staging_release_cb(copy[i]);
+            }
+        }
+        free(copy);
+    });
+}
+
+static void gm_ioaccel_vram_caches_atexit(void) {
+    atomic_store_explicit(&g_ioAccelReclaimShuttingDown, true, memory_order_release);
+    if (g_ioAccelReclaimQ && dispatch_get_specific(kIOAccelReclaimQKey) == NULL) {
+        dispatch_sync(g_ioAccelReclaimQ, ^{});
+    }
+}
+
 static void gm_ioaccel_vram_caches_init_once(void) {
     g_ioAccelVramCacheEnabled = gm_ioaccel_vram_cache_env_enabled(garnet_getenv("GARNET_NO_IOACCEL_VRAM_CACHE")) ? YES : NO;
     g_iosStagingCacheEnabled = gm_ioaccel_vram_cache_env_enabled(garnet_getenv("GARNET_NO_IOS_STAGING_CACHE")) ? YES : NO;
+    dispatch_queue_attr_t rattr = dispatch_queue_attr_make_with_qos_class(
+        DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    g_ioAccelReclaimQ = dispatch_queue_create("org.garnet.metal.ioaccel-reclaim", rattr);
+    if (g_ioAccelReclaimQ) {
+        dispatch_queue_set_specific(g_ioAccelReclaimQ, kIOAccelReclaimQKey, (void *)kIOAccelReclaimQKey, NULL);
+        atexit(gm_ioaccel_vram_caches_atexit);
+    }
     const bool isWs = rdna4_is_ws() ? true : false;
     gm_ioaccel_vram_cache_init(&g_ioAccelVramCache, RDNA4R.coreDev.bar.vram_bytes, isWs,
                                gm_ioaccel_vram_entry_destroy_cb, NULL);
+    gm_ioaccel_vram_cache_set_batch_destroy(&g_ioAccelVramCache,
+                                            gm_ioaccel_vram_destroy_batch_async_cb, NULL);
     gm_ioaccel_vram_neg_cache_init(&g_ioAccelVramNegCache);
     gm_ios_staging_cache_init(&g_iosStagingCache, isWs,
                               gm_ios_staging_retain_cb, gm_ios_staging_release_cb);
+    gm_ios_staging_cache_set_batch_release(&g_iosStagingCache,
+                                           gm_ios_staging_release_batch_async_cb, NULL);
+    atomic_store_explicit(&g_ioAccelVramCachesInited, true, memory_order_release);
 }
 
 static void gm_ioaccel_vram_caches_ensure_init(void) {
     pthread_once(&g_ioAccelVramCachesOnce, gm_ioaccel_vram_caches_init_once);
+}
+
+static void gm_ioaccel_vram_note_tex_written(RDNA4Texture *root) {
+    if (!root || !root->_ioAccelVramCached || root->_mem.mem == VK_NULL_HANDLE) return;
+    if (!atomic_load_explicit(&g_ioAccelVramCachesInited, memory_order_acquire)) return;
+    (void)gm_ioaccel_vram_cache_note_write(&g_ioAccelVramCache, root->_mem.mem);
+}
+
+static void gm_ioaccel_vram_note_tex_layout(RDNA4Texture *root, VkImageLayout layout) {
+    if (!root || !root->_ioAccelVramCached || root->_mem.mem == VK_NULL_HANDLE) return;
+    if (!atomic_load_explicit(&g_ioAccelVramCachesInited, memory_order_acquire)) return;
+    gm_ioaccel_vram_cache_set_layout(&g_ioAccelVramCache, root->_mem.mem, layout);
+    uint64_t liveWriteGen = 0ull;
+    if (gm_ioaccel_vram_cache_sync_state(&g_ioAccelVramCache, root->_mem.mem, NULL, &liveWriteGen)) {
+        root->_ioAccelSyncedWriteGen = liveWriteGen;
+    }
+}
+
+GARNET_INTERNAL void rdna4_ioaccel_vram_sync_tex_state(RDNA4Texture *tex) {
+    RDNA4Texture *root = gm_tex_root(tex);
+    if (!root || !root->_ioAccelVramCached || root->_mem.mem == VK_NULL_HANDLE) return;
+    if (!atomic_load_explicit(&g_ioAccelVramCachesInited, memory_order_acquire)) return;
+    VkImageLayout liveLay = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint64_t liveWriteGen = 0ull;
+    if (!gm_ioaccel_vram_cache_sync_state(&g_ioAccelVramCache, root->_mem.mem,
+                                          &liveLay, &liveWriteGen)) {
+        return;
+    }
+    if (liveLay == VK_IMAGE_LAYOUT_GENERAL && root->_layout != VK_IMAGE_LAYOUT_GENERAL) {
+        root->_layout = VK_IMAGE_LAYOUT_GENERAL;
+        root->_layoutTracker.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+        root->_linearSubmitted = YES;
+    }
+    if (liveWriteGen != root->_ioAccelSyncedWriteGen) {
+        root->_writtenDirty = YES;
+    }
+}
+
+GARNET_INTERNAL uint32_t rdna4_ioaccel_vram_evict_idle(uint64_t nowNs, uint32_t pressureLevel) {
+    if (!atomic_load_explicit(&g_ioAccelVramCachesInited, memory_order_acquire)) return 0u;
+    uint32_t evicted = 0u;
+    if (g_ioAccelVramCacheEnabled) {
+        evicted += gm_ioaccel_vram_cache_evict_idle(&g_ioAccelVramCache, nowNs, pressureLevel);
+    }
+    if (g_iosStagingCacheEnabled) {
+        evicted += gm_ios_staging_cache_evict_idle(&g_iosStagingCache, nowNs,
+                                                   pressureLevel >= RDNA4N_VRAM_PRESSURE_CRITICAL);
+    }
+    return evicted;
 }
 
 static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
@@ -2325,10 +2493,13 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                 .alloc_size = (uint64_t)allocSz,
             };
             const uint64_t nowNs = rdna4_now();
+            BOOL admitStaging = NO;
             if (g_iosStagingCacheEnabled && iosId != 0u) {
                 void *cachedRef = gm_ios_staging_cache_lookup(&g_iosStagingCache, &stKey, nowNs);
                 if (cachedRef) {
                     _iosStaging = (__bridge_transfer RDNA4Buffer *)cachedRef;
+                } else {
+                    admitStaging = gm_ios_staging_cache_observe_miss(&g_iosStagingCache, &stKey, nowNs) ? YES : NO;
                 }
             }
             if (!_iosStaging &&
@@ -2340,7 +2511,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                         options:MTLResourceStorageModeShared deallocator:nil error:NULL];
                     if (_iosStaging) {
                         _iosStaging->_ios = (IOSurfaceRef)CFRetain(iosurface);
-                        if (g_iosStagingCacheEnabled && iosId != 0u) {
+                        if (g_iosStagingCacheEnabled && admitStaging && iosId != 0u) {
                             void *ownedRef = (void *)CFBridgingRetain(_iosStaging);
                             if (!gm_ios_staging_cache_insert(&g_iosStagingCache, &stKey, ownedRef, nowNs)) {
                                 CFRelease((CFTypeRef)ownedRef);
@@ -2374,7 +2545,8 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                                          size_t pbpr,
                                          const gm_ioaccel_vram_val_t *val,
                                          id anchorObj,
-                                         BOOL cached) {
+                                         BOOL cached,
+                                         BOOL cacheHit) {
     tex->_dev = dev;
     [tex gmPopulateDescFields:d heap:nil];
     CFRetain(iosurface);
@@ -2405,6 +2577,11 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
     tex->_ioAccelSyncFenceVal = val->sync_fence_val;
     atomic_store_explicit(&tex->_iosLastSeed, val->synced_seed, memory_order_release);
     tex->_layout = val->layout;
+    tex->_linearSubmitted = (val->layout == VK_IMAGE_LAYOUT_GENERAL) ? YES : NO;
+    /* Cache hits share an existing VkImage with prior wrappers: force a full GFX12
+     * memory barrier on first access so prior CB/DB/L1/GL2 writes are always flushed. */
+    tex->_writtenDirty = cacheHit ? YES : NO;
+    tex->_ioAccelSyncedWriteGen = cacheHit ? 0ull : val->write_gen;
     gm_dr_tracker_init(&tex->_layoutTracker, tex->_img, tex->_aspects, true);
     tex->_layoutTracker.current_layout = val->layout;
     gm_sync_ioaccel_super_ivars(tex);
@@ -2552,74 +2729,79 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                     return nil;
                 }
                 gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                             &hitVal, (__bridge id)hitVal.anchor, YES);
+                                             &hitVal, (__bridge id)hitVal.anchor, YES, YES);
                 return self;
             }
 
-            uint8_t args[256];
-            memset(args, 0, sizeof(args));
-            MTLIOAccelTexture *anchor = [[MTLIOAccelTexture alloc] initWithDevice:dev
-                                                                       descriptor:d
-                                                                        iosurface:iosurface
-                                                                            plane:plane
-                                                                            field:0u
-                                                                             args:args
-                                                                         argsSize:(unsigned long long)sizeof(args)];
-            if (anchor) {
-                const uint32_t resId = [MTLIOAccelResource instancesRespondToSelector:@selector(resourceID)]
-                    ? [anchor resourceID] : 0u;
-                const uint32_t curSeed = IOSurfaceGetSeed(iosurface);
-                gm_ioaccel_vram_val_t missVal;
-                BOOL importIoctlFailed = NO;
-                if (gm_ioaccel_vram_import_vk_resources(d, fmt, texW, texH, pbpr, iosId, curSeed,
-                                                        resId, wantStorageLin, &missVal, &importIoctlFailed)) {
-                    missVal.anchor = (void *)CFBridgingRetain(anchor);
-                    missVal.iosurface = (void *)CFRetain(iosurface);
-                    if (gm_ioaccel_vram_cache_insert(&g_ioAccelVramCache, &vramKey, &missVal, nowNs, pressure, NULL)) {
+            /* 2-hit admission filter: 1-shot resize surfaces skip cache admission and run
+             * direct uncached super-init below so rapid resize never pins dead VRAM/anchors
+             * or triggers iokit_map eviction storms; steady-state swapchains promote on 2nd sight. */
+            if (gm_ioaccel_vram_cache_observe_miss(&g_ioAccelVramCache, &vramKey, nowNs)) {
+                uint8_t args[256];
+                memset(args, 0, sizeof(args));
+                MTLIOAccelTexture *anchor = [[MTLIOAccelTexture alloc] initWithDevice:dev
+                                                                           descriptor:d
+                                                                            iosurface:iosurface
+                                                                                plane:plane
+                                                                                field:0u
+                                                                                 args:args
+                                                                             argsSize:(unsigned long long)sizeof(args)];
+                if (anchor) {
+                    const uint32_t resId = [MTLIOAccelResource instancesRespondToSelector:@selector(resourceID)]
+                        ? [anchor resourceID] : 0u;
+                    const uint32_t curSeed = IOSurfaceGetSeed(iosurface);
+                    gm_ioaccel_vram_val_t missVal;
+                    BOOL importIoctlFailed = NO;
+                    if (gm_ioaccel_vram_import_vk_resources(d, fmt, texW, texH, pbpr, iosId, curSeed,
+                                                            resId, wantStorageLin, &missVal, &importIoctlFailed)) {
+                        missVal.anchor = (void *)CFBridgingRetain(anchor);
+                        missVal.iosurface = (void *)CFRetain(iosurface);
+                        if (gm_ioaccel_vram_cache_insert(&g_ioAccelVramCache, &vramKey, &missVal, nowNs, pressure, NULL)) {
+                            self = [self initGarnetStandinWithDevice:dev];
+                            if (!self) {
+                                gm_ioaccel_vram_cache_unref(&g_ioAccelVramCache, missVal.vram_mem, nowNs, pressure);
+                                return nil;
+                            }
+                            gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
+                                                         &missVal, anchor, YES, NO);
+                            return self;
+                        }
+                        /* Concurrent miss race: reuse sibling thread's newly cached entry if present. */
+                        if (gm_ioaccel_vram_cache_lookup(&g_ioAccelVramCache, &vramKey, nowNs, pressure, &hitVal)) {
+                            gm_ioaccel_vram_destroy_batch_async_cb(NULL, &missVal, 1u);
+                            self = [self initGarnetStandinWithDevice:dev];
+                            if (!self) {
+                                gm_ioaccel_vram_cache_unref(&g_ioAccelVramCache, hitVal.vram_mem, nowNs, pressure);
+                                return nil;
+                            }
+                            gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
+                                                         &hitVal, (__bridge id)hitVal.anchor, YES, YES);
+                            return self;
+                        }
+                        /* Cache full/pressured: keep this import directly on an uncached standin wrapper. */
+                        CFRelease((CFTypeRef)missVal.anchor);
+                        CFRelease((CFTypeRef)missVal.iosurface);
+                        missVal.anchor = NULL;
+                        missVal.iosurface = NULL;
                         self = [self initGarnetStandinWithDevice:dev];
                         if (!self) {
-                            gm_ioaccel_vram_cache_unref(&g_ioAccelVramCache, missVal.vram_mem, nowNs, pressure);
+                            gm_ioaccel_vram_destroy_batch_async_cb(NULL, &missVal, 1u);
                             return nil;
                         }
                         gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                                     &missVal, anchor, YES);
+                                                     &missVal, anchor, NO, NO);
                         return self;
                     }
-                    /* Concurrent miss race: reuse sibling thread's newly cached entry if present. */
-                    if (gm_ioaccel_vram_cache_lookup(&g_ioAccelVramCache, &vramKey, nowNs, pressure, &hitVal)) {
-                        gm_ioaccel_vram_entry_destroy_cb(NULL, &missVal);
-                        self = [self initGarnetStandinWithDevice:dev];
-                        if (!self) {
-                            gm_ioaccel_vram_cache_unref(&g_ioAccelVramCache, hitVal.vram_mem, nowNs, pressure);
-                            return nil;
-                        }
-                        gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                                     &hitVal, (__bridge id)hitVal.anchor, YES);
-                        return self;
+                    if (importIoctlFailed && resId != 0u) {
+                        gm_ioaccel_vram_neg_cache_record(&g_ioAccelVramNegCache, iosId, (uint32_t)texW,
+                                                         (uint32_t)texH, (uint32_t)pbpr, nowNs);
                     }
-                    /* Cache full/pressured: keep this import directly on an uncached standin wrapper. */
-                    CFRelease((CFTypeRef)missVal.anchor);
-                    CFRelease((CFTypeRef)missVal.iosurface);
-                    missVal.anchor = NULL;
-                    missVal.iosurface = NULL;
-                    self = [self initGarnetStandinWithDevice:dev];
-                    if (!self) {
-                        gm_ioaccel_vram_entry_destroy_cb(NULL, &missVal);
-                        return nil;
-                    }
-                    gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                                 &missVal, anchor, NO);
-                    return self;
                 }
-                if (importIoctlFailed && resId != 0u) {
-                    gm_ioaccel_vram_neg_cache_record(&g_ioAccelVramNegCache, iosId, (uint32_t)texW,
-                                                     (uint32_t)texH, (uint32_t)pbpr, nowNs);
-                }
+                return [self initGarnetStandinWithDevice:dev descriptor:d iosurface:iosurface plane:plane];
             }
-            return [self initGarnetStandinWithDevice:dev descriptor:d iosurface:iosurface plane:plane];
         }
 
-        /* Escape hatch (GARNET_NO_IOACCEL_VRAM_CACHE=1): direct uncached super-init import. */
+        /* Direct uncached super-init import (1st-sighting admission filter or GARNET_NO_IOACCEL_VRAM_CACHE=1). */
         uint8_t args[256];
         memset(args, 0, sizeof(args));
         self = [super initWithDevice:dev
@@ -2638,7 +2820,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
             if (gm_ioaccel_vram_import_vk_resources(d, fmt, texW, texH, pbpr, iosId, curSeed,
                                                     resId, wantStorageLin, &val, &importIoctlFailed)) {
                 gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                             &val, nil, NO);
+                                             &val, nil, NO, NO);
                 return self;
             }
             if (importIoctlFailed && resId != 0u) {
@@ -4001,6 +4183,9 @@ static void gm_ioaccel_vram_mem_retire_cb(void *arg) {
     if (root->_layout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
         root->_layout = VK_IMAGE_LAYOUT_GENERAL;
         root->_layoutTracker.current_layout = VK_IMAGE_LAYOUT_GENERAL;
+        if (root->_ioAccelVramCached && root->_mem.mem != VK_NULL_HANDLE) {
+            gm_ioaccel_vram_cache_set_layout(&g_ioAccelVramCache, root->_mem.mem, VK_IMAGE_LAYOUT_GENERAL);
+        }
     }
     if (root->_iosLinear) {
         if (root->_iosLinearCached && root->_iosLinearMem != VK_NULL_HANDLE) {
