@@ -1037,16 +1037,36 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 - (void)rdna4HoldCommandBuffer:(RDNA4CommandBuffer *)cb {
     if (!cb) return;
     BOOL needFlush = NO;
+    BOOL scheduleTimer = NO;
     pthread_mutex_lock(&_heldMu);
     if (![_heldCBs containsObject:cb]) {
         [_heldCBs addObject:cb];
     }
     if (_heldCBs.count >= GM_HELD_CB_BATCH_CAP) {
         needFlush = YES;
+    } else if (!_heldFlushTimerPending) {
+        _heldFlushTimerPending = YES;
+        scheduleTimer = YES;
     }
     pthread_mutex_unlock(&_heldMu);
     if (needFlush) {
         [self rdna4FlushHeldCommandBuffers];
+        return;
+    }
+    if (scheduleTimer) {
+        __weak RDNA4CommandQueue *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)GM_HELD_CB_FLUSH_NS),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            RDNA4CommandQueue *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            pthread_mutex_lock(&strongSelf->_heldMu);
+            strongSelf->_heldFlushTimerPending = NO;
+            const BOOL hasHeld = (strongSelf->_heldCBs.count > 0u);
+            pthread_mutex_unlock(&strongSelf->_heldMu);
+            if (hasHeld) {
+                [strongSelf rdna4FlushHeldCommandBuffers];
+            }
+        });
     }
 }
 

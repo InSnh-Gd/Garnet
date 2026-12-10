@@ -317,10 +317,13 @@ gm_cb_state_t *gm_cmd_sched_complete_if_head(gm_cmd_sched_t *s, uint64_t signal_
                                              bool uses_compute_queue);
 uint32_t gm_cmd_sched_complete_up_to(gm_cmd_sched_t *s, const gm_cb_state_t *target);
 
+#define GM_HELD_CB_FLUSH_NS UINT64_C(1000000) /* 1 ms bounded commitAndHold flush timer */
+
 /* Pure policy deciding whether -[RDNA4CommandBuffer commitAndHold] may hold/batch
- * submission until a subsequent non-held commit, wait, present, or queue sync.
- * Fails closed to immediate commit whenever handlers, events, drawables, IOSurface
- * writes, Metal 4, encoding errors, or GARNET_NO_COMMIT_AND_HOLD=1 are present. */
+ * submission until a subsequent non-held commit, wait, present, queue sync, status
+ * query, or bounded 1 ms timer. Fails closed to immediate commit whenever handlers,
+ * events, drawables, IOSurface writes, Metal 4, encoding errors, or
+ * GARNET_NO_COMMIT_AND_HOLD=1 are present. */
 static inline bool gm_cb_commit_and_hold_can_defer(bool env_hold_allowed,
                                                    bool has_queue,
                                                    bool is_metal4,
@@ -342,6 +345,12 @@ static inline bool gm_cb_commit_and_hold_can_defer(bool env_hold_allowed,
     }
     if (has_scheduled_handlers || has_completed_handlers || has_ios_writes) return false;
     return true;
+}
+
+/* Returns true when querying status/timestamps/error on a commitAndHold CB must
+ * flush the queue's held batch so polling callers always observe forward progress. */
+static inline bool gm_cb_commit_and_hold_should_flush_on_query(bool held_on_queue) {
+    return held_on_queue;
 }
 
 /* Telemetry ring helpers. */

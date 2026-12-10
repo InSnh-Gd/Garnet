@@ -522,19 +522,24 @@ static inline bool gm_cb_wait_scheduled_needs_completion(bool has_ios_handoff,
 
 /* Extended waitUntilScheduled completion-sync policy:
  * - GARNET_SYNC_WAIT_SCHEDULED=1 (force_sync_env) forces completion wait for triage.
- * - Real non-ioaccel_vram (host_import CPU staging) handoffs or unsubmitted ioaccel_vram
- *   publishes require completion + CPU publish before returning.
+ * - Real non-ioaccel_vram (host_import CPU staging) handoffs, event-segmented CBs,
+ *   un-run scheduledHandlers, or unsubmitted ioaccel_vram publishes require completion
+ *   + CPU publish before returning.
  * - Pure ioaccel_vram CBs published with a GPU timeline syncobj (!has_non_ioaccel_ios_write
- *   && ioaccel_shared_writes_published) return immediately once submitted and published. */
+ *   && ioaccel_shared_writes_published && !has_event_segments && !has_sched_handlers)
+ *   return once submitted, scheduledHandlers finish, and status reaches Scheduled. */
 static inline bool gm_cb_wait_scheduled_needs_completion_ex(bool force_sync_env,
                                                             bool has_ios_handoff,
                                                             bool schedule_after_publish,
                                                             bool allow_ws_async_sched,
                                                             bool has_non_ioaccel_ios_write,
                                                             bool has_ioaccel_writes,
-                                                            bool ioaccel_shared_writes_published) {
+                                                            bool ioaccel_shared_writes_published,
+                                                            bool has_event_segments,
+                                                            bool has_sched_handlers) {
     if (force_sync_env) return true;
     if (has_ios_handoff) return true;
+    if (has_event_segments || has_sched_handlers) return true;
     if (has_ioaccel_writes && !ioaccel_shared_writes_published) return true;
     const bool only_ioaccel_published =
         ioaccel_shared_writes_published && !has_non_ioaccel_ios_write;

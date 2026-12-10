@@ -122,6 +122,7 @@ typedef struct {
     BOOL _schedReady;
     BOOL _isOpenGLQueue;
     NSMutableArray<RDNA4CommandBuffer *> *_heldCBs;
+    BOOL _heldFlushTimerPending;
     pthread_mutex_t _heldMu;
     pthread_mutex_t _heldFlushMu;
 }
@@ -170,6 +171,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     dispatch_group_t _iosHandoff;
     dispatch_group_t _priorIOSurfaceHandoff;
     pthread_t _retireThread;
+    pthread_t _schedThread;
     pthread_cond_t _retireCond;
     dispatch_semaphore_t _schedDoneSem;
     uint64_t _pser;

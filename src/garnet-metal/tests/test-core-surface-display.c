@@ -2190,39 +2190,49 @@ static void test_wait_scheduled_decoupling_ex(void) {
         /*force_sync_env=*/true, /*has_ios_handoff=*/false,
         /*schedule_after_publish=*/false, /*allow_ws_async_sched=*/true,
         /*has_non_ioaccel_ios_write=*/false, /*has_ioaccel_writes=*/true,
-        /*ioaccel_shared_writes_published=*/true));
+        /*ioaccel_shared_writes_published=*/true,
+        /*has_event_segments=*/false, /*has_sched_handlers=*/false));
 
     /* 2. Real host_import CPU staging handoff always blocks waitUntilScheduled. */
     assert(gm_cb_wait_scheduled_needs_completion_ex(
-        false, true, true, false, true, false, false));
+        false, true, true, false, true, false, false, false, false));
     assert(gm_cb_wait_scheduled_needs_completion_ex(
-        false, true, false, true, false, true, true));
+        false, true, false, true, false, true, true, false, false));
 
     /* 3. Unsubmitted ioaccel_vram write (timeline publish failed/absent) fails closed to sync. */
     assert(gm_cb_wait_scheduled_needs_completion_ex(
-        false, false, true, false, false, true, false));
+        false, false, true, false, false, true, false, false, false));
     assert(gm_cb_wait_scheduled_needs_completion_ex(
-        false, false, false, true, false, true, false));
+        false, false, false, true, false, true, false, false, false));
 
-    /* 4. Pure zero-copy ioaccel_vram published with GPU timeline syncobj NEVER blocks
-     * waitUntilScheduled — even if _scheduleAfterPublish is true or WS async is disallowed. */
-    assert(!gm_cb_wait_scheduled_needs_completion_ex(
-        false, false, false, false, false, true, true));
-    assert(!gm_cb_wait_scheduled_needs_completion_ex(
-        false, false, true, false, false, true, true));
+    /* 4. Event-segmented CBs and un-run scheduledHandlers ALWAYS stay on the wait path,
+     * even when ioaccel_vram writes were published with a GPU timeline syncobj. */
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, false, false, false, true, true, true, false));
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, false, false, false, true, true, false, true));
+    assert(gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, true, false, false, true, true, true, true));
 
-    /* 5. Mixed CB (ioaccel_vram + non-ioaccel_vram host_import/DisplayPipe) still syncs
+    /* 5. Pure zero-copy ioaccel_vram published with GPU timeline syncobj (and no event segments
+     * or un-run scheduledHandlers) decouples waitUntilScheduled cleanly. */
+    assert(!gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, false, false, false, true, true, false, false));
+    assert(!gm_cb_wait_scheduled_needs_completion_ex(
+        false, false, true, false, false, true, true, false, false));
+
+    /* 6. Mixed CB (ioaccel_vram + non-ioaccel_vram host_import/DisplayPipe) still syncs
      * unless WindowServer Display-0 rdna4scan allows async. */
     assert(gm_cb_wait_scheduled_needs_completion_ex(
-        false, false, true, false, true, true, true));
+        false, false, true, false, true, true, true, false, false));
     assert(!gm_cb_wait_scheduled_needs_completion_ex(
-        false, false, true, true, true, false, false));
+        false, false, true, true, true, false, false, false, false));
     assert(gm_cb_wait_scheduled_needs_completion_ex(
-        false, false, true, false, true, false, false));
+        false, false, true, false, true, false, false, false, false));
 
-    /* 6. Plain GPU work with no IOSurface writes never blocks on GPU completion. */
+    /* 7. Plain GPU work with no IOSurface writes never blocks on GPU completion. */
     assert(!gm_cb_wait_scheduled_needs_completion_ex(
-        false, false, false, false, false, false, false));
+        false, false, false, false, false, false, false, false, false));
 }
 
 int main(void) {

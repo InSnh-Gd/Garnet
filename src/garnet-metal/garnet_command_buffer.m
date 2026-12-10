@@ -579,12 +579,38 @@ static void gm_rpbuf_give(gm_render_pass_buf_t *pb) {
     }
     return _vk;
 }
-- (NSError *)error { return _encErr; }
-- (MTLCommandBufferStatus)status { return (MTLCommandBufferStatus)_core.status; }
-- (CFTimeInterval)kernelStartTime { return _kernelStart; }
-- (CFTimeInterval)kernelEndTime { return _kernelEnd; }
-- (CFTimeInterval)GPUStartTime { return _gpuStart; }
-- (CFTimeInterval)GPUEndTime { return _gpuEnd; }
+static inline void gm_cb_flush_if_held(RDNA4CommandBuffer *cb) {
+    if (!cb) return;
+    if (gm_cb_commit_and_hold_should_flush_on_query(
+            atomic_load_explicit(&cb->_heldOnQueue, memory_order_acquire)) &&
+        cb->_q) {
+        [cb->_q rdna4FlushHeldCommandBuffers];
+    }
+}
+- (NSError *)error {
+    gm_cb_flush_if_held(self);
+    return _encErr;
+}
+- (MTLCommandBufferStatus)status {
+    gm_cb_flush_if_held(self);
+    return (MTLCommandBufferStatus)atomic_load_explicit(&_core.status, memory_order_acquire);
+}
+- (CFTimeInterval)kernelStartTime {
+    gm_cb_flush_if_held(self);
+    return _kernelStart;
+}
+- (CFTimeInterval)kernelEndTime {
+    gm_cb_flush_if_held(self);
+    return _kernelEnd;
+}
+- (CFTimeInterval)GPUStartTime {
+    gm_cb_flush_if_held(self);
+    return _gpuStart;
+}
+- (CFTimeInterval)GPUEndTime {
+    gm_cb_flush_if_held(self);
+    return _gpuEnd;
+}
 
 - (BOOL)rdna4EnsureRecording {
     if (_encErr) return NO;
@@ -1924,6 +1950,7 @@ static void gm_cb_submitted(RDNA4CommandBuffer *cb);
 
 - (void)rdna4FireDeferredEventScheduledHandlers GM_OBJC_DIRECT {
     NSArray *handlers = nil;
+    dispatch_semaphore_t schedSem = nil;
     pthread_mutex_lock(&_retireMu);
     if (!_scheduleAfterPublish && !_encErr) {
         if (_core.status < GM_CB_STATUS_SCHEDULED) {
@@ -1932,15 +1959,22 @@ static void gm_cb_submitted(RDNA4CommandBuffer *cb);
         if (_scheduledHandlers.count > 0u) {
             handlers = [_scheduledHandlers copy];
             [_scheduledHandlers removeAllObjects];
-            _schedDoneSem = dispatch_semaphore_create(0);
+            schedSem = dispatch_semaphore_create(0);
+            _schedDoneSem = schedSem;
         }
     }
     pthread_mutex_unlock(&_retireMu);
     gm_cb_submitted(self);
     if (handlers.count) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            pthread_mutex_lock(&self->_retireMu);
+            self->_schedThread = pthread_self();
+            pthread_mutex_unlock(&self->_retireMu);
             for (MTLCommandBufferHandler h in handlers) h((id<MTLCommandBuffer>)self);
-            dispatch_semaphore_signal(self->_schedDoneSem);
+            pthread_mutex_lock(&self->_retireMu);
+            self->_schedThread = NULL;
+            pthread_mutex_unlock(&self->_retireMu);
+            dispatch_semaphore_signal(schedSem);
         });
     }
 }
@@ -2806,18 +2840,35 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
             const BOOL deferSchedForIoAccel = gm_cb_event_defer_scheduled_for_ioaccel(
                 _scheduleAfterPublish ? true : false,
                 _ioAccelWrittenTextures.count > 0u) ? YES : NO;
-            if (!_scheduleAfterPublish && !deferSchedForIoAccel) _core.status = GM_CB_STATUS_SCHEDULED;
+            NSArray *schedH = nil;
+            dispatch_semaphore_t schedSem = nil;
+            if (!_scheduleAfterPublish && !deferSchedForIoAccel) {
+                pthread_mutex_lock(&_retireMu);
+                if (!_encErr && atomic_load_explicit(&_core.status, memory_order_acquire) < GM_CB_STATUS_SCHEDULED) {
+                    atomic_store_explicit(&_core.status, GM_CB_STATUS_SCHEDULED, memory_order_release);
+                }
+                if (_scheduledHandlers.count > 0u) {
+                    schedH = [_scheduledHandlers copy];
+                    [_scheduledHandlers removeAllObjects];
+                    schedSem = dispatch_semaphore_create(0);
+                    _schedDoneSem = schedSem;
+                }
+                pthread_mutex_unlock(&_retireMu);
+            }
             pthread_mutex_lock(&_q->_commitMu);
             [self rdna4ChainIOSurfaceHandoff];
             if (!deferSchedForIoAccel) gm_cb_submitted_locked(self);
             pthread_mutex_unlock(&_q->_commitMu);
-            if (!_scheduleAfterPublish && !deferSchedForIoAccel && _scheduledHandlers.count) {
-                NSArray *handlers = [_scheduledHandlers copy];
-                [_scheduledHandlers removeAllObjects];
-                _schedDoneSem = dispatch_semaphore_create(0);
+            if (schedH.count) {
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    for (MTLCommandBufferHandler h in handlers) h((id<MTLCommandBuffer>)self);
-                    dispatch_semaphore_signal(self->_schedDoneSem);
+                    pthread_mutex_lock(&self->_retireMu);
+                    self->_schedThread = pthread_self();
+                    pthread_mutex_unlock(&self->_retireMu);
+                    for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
+                    pthread_mutex_lock(&self->_retireMu);
+                    self->_schedThread = NULL;
+                    pthread_mutex_unlock(&self->_retireMu);
+                    dispatch_semaphore_signal(schedSem);
                 });
             }
             [self rdna4ExecuteEventSegmentsAsync];
@@ -3186,10 +3237,12 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
             }
 
             NSArray *schedH = nil;
+            dispatch_semaphore_t schedSem = nil;
             if (!_scheduleAfterPublish && _scheduledHandlers.count > 0u) {
                 schedH = [_scheduledHandlers copy];
                 [_scheduledHandlers removeAllObjects];
-                _schedDoneSem = dispatch_semaphore_create(0);
+                schedSem = dispatch_semaphore_create(0);
+                _schedDoneSem = schedSem;
             }
             [self rdna4ChainIOSurfaceHandoff];
             if (_core.signal_val != 0ull) {
@@ -3206,8 +3259,14 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 });
             }
             if (schedH) {
+                pthread_mutex_lock(&_retireMu);
+                _schedThread = pthread_self();
+                pthread_mutex_unlock(&_retireMu);
                 for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
-                dispatch_semaphore_signal(_schedDoneSem);
+                pthread_mutex_lock(&_retireMu);
+                _schedThread = NULL;
+                pthread_mutex_unlock(&_retireMu);
+                dispatch_semaphore_signal(schedSem);
             }
             return YES;
         }
@@ -3218,9 +3277,30 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     _gpuStart = (_kernelEnd > 0.0) ? _kernelEnd : 1e-6;
 
     if (!_scheduleAfterPublish) {
+        NSArray *schedH = nil;
+        dispatch_semaphore_t schedSem = nil;
+        pthread_mutex_lock(&_retireMu);
+        if (!_encErr && atomic_load_explicit(&_core.status, memory_order_acquire) < GM_CB_STATUS_SCHEDULED) {
+            atomic_store_explicit(&_core.status, GM_CB_STATUS_SCHEDULED, memory_order_release);
+        }
+        if (_scheduledHandlers.count > 0u) {
+            schedH = [_scheduledHandlers copy];
+            [_scheduledHandlers removeAllObjects];
+            schedSem = dispatch_semaphore_create(0);
+            _schedDoneSem = schedSem;
+        }
+        pthread_mutex_unlock(&_retireMu);
         gm_cb_submitted(self);
-        for (MTLCommandBufferHandler h in _scheduledHandlers) h((id<MTLCommandBuffer>)self);
-        [_scheduledHandlers removeAllObjects];
+        if (schedH.count) {
+            pthread_mutex_lock(&_retireMu);
+            _schedThread = pthread_self();
+            pthread_mutex_unlock(&_retireMu);
+            for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
+            pthread_mutex_lock(&_retireMu);
+            _schedThread = NULL;
+            pthread_mutex_unlock(&_retireMu);
+            dispatch_semaphore_signal(schedSem);
+        }
     }
 
     /* Fall back to direct async retirement for PM4 or non-timeline queues. */
@@ -3423,11 +3503,23 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     if (!_gpuRetireUnresolved) [self rdna4PoolDone];
     uint64_t globalDoneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
     (void)gm_hotpath_reap_completed_serial(&RDNA4R.hotpathRouter, globalDoneSer);
-    if (_schedDoneSem) {
-        dispatch_semaphore_wait(_schedDoneSem, DISPATCH_TIME_FOREVER);
-        _schedDoneSem = nil;
+    pthread_mutex_lock(&_retireMu);
+    dispatch_semaphore_t schedSem = _schedDoneSem;
+    _schedDoneSem = nil;
+    pthread_mutex_unlock(&_retireMu);
+    if (schedSem) {
+        dispatch_semaphore_wait(schedSem, DISPATCH_TIME_FOREVER);
+        dispatch_semaphore_signal(schedSem);
     }
-    for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
+    if (schedH.count) {
+        pthread_mutex_lock(&_retireMu);
+        _schedThread = pthread_self();
+        pthread_mutex_unlock(&_retireMu);
+        for (MTLCommandBufferHandler h in schedH) h((id<MTLCommandBuffer>)self);
+        pthread_mutex_lock(&_retireMu);
+        _schedThread = NULL;
+        pthread_mutex_unlock(&_retireMu);
+    }
     if (_iosHandoff) dispatch_group_leave(_iosHandoff);
     rdna4_vram_pressure_tick(_gpuRetireUnresolved ? 0ull : pser, rdna4_now(), NO);
     dispatch_queue_t callbacks = _q ? _q->_completionQueue : nil;
@@ -3713,32 +3805,36 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
         return;
     }
     gm_cb_wait_submission(self);
+    pthread_mutex_lock(&_retireMu);
+    BOOL retiringHere = _retiring && _retireThread && pthread_equal(pthread_self(), _retireThread);
+    BOOL schedulingHere = _schedThread && pthread_equal(pthread_self(), _schedThread);
+    dispatch_semaphore_t schedSem = _schedDoneSem;
+    BOOL hasSchedHandlers = (_scheduledHandlers.count > 0u);
+    pthread_mutex_unlock(&_retireMu);
     if (_iosHandoff) {
-        pthread_mutex_lock(&_retireMu);
-        BOOL retiringHere = _retiring && _retireThread && pthread_equal(pthread_self(), _retireThread);
-        pthread_mutex_unlock(&_retireMu);
         if (!retiringHere) dispatch_group_wait(_iosHandoff, DISPATCH_TIME_FOREVER);
+        if (schedSem && !retiringHere && !schedulingHere) {
+            dispatch_semaphore_wait(schedSem, DISPATCH_TIME_FOREVER);
+            dispatch_semaphore_signal(schedSem);
+        }
+        if (!_encErr && atomic_load_explicit(&_core.status, memory_order_acquire) < GM_CB_STATUS_SCHEDULED) {
+            atomic_store_explicit(&_core.status, GM_CB_STATUS_SCHEDULED, memory_order_release);
+        }
         return;
     }
     const bool hasNonIoAccelIosWrite = gm_cb_has_non_ioaccel_ios_write(self) ? true : false;
     const bool hasIoAccelWrites = (_ioAccelWrittenTextures.count > 0u);
-    if (!_scheduleAfterPublish && !(hasIoAccelWrites && !_ioAccelSharedWritesPublished)) {
-        return;
-    }
-    BOOL noSchedHandlers = NO;
-    pthread_mutex_lock(&_retireMu);
-    noSchedHandlers = (_scheduledHandlers.count == 0u);
-    pthread_mutex_unlock(&_retireMu);
+    const bool hasEventSegments = (_eventSegments.count > 0u);
     const bool cbNeedsDisplayPipeSync =
         atomic_load_explicit(&_needsDisplayPipeSync, memory_order_acquire);
-    const bool allowWsAsync = noSchedHandlers &&
+    const bool allowWsAsync = !hasSchedHandlers &&
         gm_cb_allow_ws_async_sched(
             rdna4_is_ws() ? true : false,
             rdna4_scanout_is_active() ? true : false,
             cbNeedsDisplayPipeSync,
             _hasNonVsIOSWrite ? true : false,
             _hasIOSWritebacks ? true : false,
-            _eventSegments.count > 0u,
+            hasEventSegments,
             _core.uses_compute_queue,
             (_hasPm4Submit || _segQueue.has_pm4) ? true : false,
             gm_cb_vs_async_sched_allowed() ? true : false);
@@ -3749,7 +3845,16 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
             allowWsAsync,
             hasNonIoAccelIosWrite,
             hasIoAccelWrites,
-            _ioAccelSharedWritesPublished ? true : false)) {
+            _ioAccelSharedWritesPublished ? true : false,
+            hasEventSegments,
+            hasSchedHandlers ? true : false)) {
+        if (schedSem && !retiringHere && !schedulingHere) {
+            dispatch_semaphore_wait(schedSem, DISPATCH_TIME_FOREVER);
+            dispatch_semaphore_signal(schedSem);
+        }
+        if (!_encErr && atomic_load_explicit(&_core.status, memory_order_acquire) < GM_CB_STATUS_SCHEDULED) {
+            atomic_store_explicit(&_core.status, GM_CB_STATUS_SCHEDULED, memory_order_release);
+        }
         return;
     }
     [self waitUntilCompleted];

@@ -945,8 +945,14 @@ static void test_commit_and_hold_and_wait_sched_pins(void) {
     assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, false, false, false, false, true, false));
     assert(!gm_cb_commit_and_hold_can_defer(true, true, false, false, false, false, false, false, false, false, false, false, true));
 
-    /* Verify garnet_command_buffer.m & garnet_commands.m wire commitAndHold flushes and
-     * decoupled waitUntilScheduled with kill-switches. */
+    /* Querying status/timestamps on a held CB must trigger flush; timer bound <= 2 ms. */
+    assert(gm_cb_commit_and_hold_should_flush_on_query(true));
+    assert(!gm_cb_commit_and_hold_should_flush_on_query(false));
+    assert(GM_HELD_CB_FLUSH_NS > 0ull && GM_HELD_CB_FLUSH_NS <= UINT64_C(2000000));
+
+    /* Verify garnet_command_buffer.m & garnet_commands.m wire commitAndHold flushes
+     * (including status/GPUEndTime polling + bounded timer) and waitUntilScheduled
+     * scheduledHandler/event-segment/status-transition guards. */
     FILE *fp = fopen("../garnet_command_buffer.m", "rb");
     if (!fp) fp = fopen("src/garnet-metal/garnet_command_buffer.m", "rb");
     assert(fp != NULL);
@@ -963,9 +969,26 @@ static void test_commit_and_hold_and_wait_sched_pins(void) {
     assert(strstr(cbuf, "GARNET_SYNC_WAIT_SCHEDULED") != NULL);
     assert(strstr(cbuf, "GARNET_NO_COMMIT_AND_HOLD") != NULL);
     assert(strstr(cbuf, "gm_cb_commit_and_hold_can_defer") != NULL);
+    assert(strstr(cbuf, "gm_cb_commit_and_hold_should_flush_on_query") != NULL);
+    assert(strstr(cbuf, "gm_cb_flush_if_held") != NULL);
     assert(strstr(cbuf, "rdna4FlushHeldAndCommit:") != NULL);
     assert(strstr(cbuf, "rdna4HoldCommandBuffer:") != NULL);
     assert(strstr(cbuf, "[root rdna4IsIOS]") != NULL);
+    const char *wait_sched = strstr(cbuf, "- (void)waitUntilScheduled {");
+    assert(wait_sched != NULL);
+    const char *wait_comp = strstr(wait_sched, "- (void)waitUntilCompleted {");
+    assert(wait_comp != NULL && wait_comp > wait_sched);
+    size_t ws_len = (size_t)(wait_comp - wait_sched);
+    char *ws_slice = (char *)malloc(ws_len + 1u);
+    assert(ws_slice != NULL);
+    memcpy(ws_slice, wait_sched, ws_len);
+    ws_slice[ws_len] = '\0';
+    assert(strstr(ws_slice, "GM_CB_STATUS_SCHEDULED") != NULL);
+    assert(strstr(ws_slice, "hasEventSegments") != NULL);
+    assert(strstr(ws_slice, "hasSchedHandlers") != NULL);
+    assert(strstr(ws_slice, "schedulingHere") != NULL);
+    assert(strstr(ws_slice, "dispatch_semaphore_wait(schedSem") != NULL);
+    free(ws_slice);
     free(cbuf);
 
     FILE *qfp = fopen("../garnet_commands.m", "rb");
@@ -983,6 +1006,9 @@ static void test_commit_and_hold_and_wait_sched_pins(void) {
     assert(strstr(qbuf, "rdna4FlushHeldCommandBuffers") != NULL);
     assert(strstr(qbuf, "rdna4FlushHeldAndCommit:") != NULL);
     assert(strstr(qbuf, "rdna4FlushFromHold") != NULL);
+    assert(strstr(qbuf, "GM_HELD_CB_FLUSH_NS") != NULL);
+    assert(strstr(qbuf, "_heldFlushTimerPending") != NULL);
+    assert(strstr(qbuf, "dispatch_after(") != NULL);
     free(qbuf);
 }
 
