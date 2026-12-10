@@ -93,6 +93,12 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     assert(!ws.feats.extended_dynamic_state3);
     assert(!ws.feats.eds3_sample_locations_enable);
     assert(ws.feats.eds3_polygon_mode && ws.feats.eds3_depth_clamp_enable);
+    assert(ws.feats.logic_op && ws.feats.extended_dynamic_state2 && ws.feats.eds2_logic_op);
+    assert(ws.feats.eds3_logic_op_enable && ws.feats.eds3_sample_mask &&
+           ws.feats.eds3_provoking_vertex_mode);
+    assert(ws.feats.provoking_vertex && ws.feats.provoking_vertex_last);
+    assert(ws.feats.custom_border_colors && ws.feats.custom_border_color_without_format);
+    assert(ws.vk.cmd_set_logic_op != NULL && ws.vk.cmd_set_provoking_vertex_mode != NULL);
     gm_vk_device_close(&ws);
     assert(mock_vk_assert_no_leaks(&mv));
 

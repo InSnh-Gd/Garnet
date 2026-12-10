@@ -37,7 +37,7 @@ typedef enum {
     GM_PROMOTE_CLEAN_ZERO_DMA   = 1, /* Clean zero-DMA GPU touch #1 */
     GM_PROMOTE_OPTIMAL_TEX_WRAP = 2, /* Over-buffer optimal texture wrap */
     GM_PROMOTE_MULTI_OR_WRITE   = 3, /* Host-dirty touch >= 2 or GPU write #1 */
-    GM_PROMOTE_EAGER            = 4, /* GARNET_MANAGED_ADAPTIVE=0 eager mode */
+    GM_PROMOTE_EAGER            = 4, /* Eager creation/touch VRAM promotion (default on Full-BAR) */
     GM_PROMOTE_COMPUTE_READ     = 5, /* Read-only compute >= 64 KiB first use under healthy Full-BAR VRAM */
 } gm_promote_reason_t;
 
@@ -104,7 +104,7 @@ typedef struct {
     int                      gtt_mt;
 
     bool                     dualcopy_enabled;  /* GARNET_MANAGED_DUALCOPY != 0 */
-    bool                     adaptive_enabled;  /* !is_ws && GARNET_MANAGED_ADAPTIVE != 0 (default-ON non-WS) */
+    bool                     adaptive_enabled;  /* Lazy adaptive mode: default OFF on Full-BAR w/ headroom; =1 opts in */
 
     gm_managed_buf_t        *head;
     gm_managed_buf_t        *tail;

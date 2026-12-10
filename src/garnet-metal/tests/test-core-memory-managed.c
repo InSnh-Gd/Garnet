@@ -801,10 +801,12 @@ static void test_eager_managed_vram_bda_init_sync_and_pool_improvements(void) {
         mock_vk_destroy(&mv);
     }
 
-    /* 2. In default-ON non-WS adaptive mode, gm_managed_pin_bda promotes even init_bytes/host_modified buffers. */
+    /* 2. In opt-in non-WS adaptive mode (GARNET_MANAGED_ADAPTIVE=1), gm_managed_pin_bda promotes
+     *    even init_bytes/host_modified buffers. */
     {
         mock_vk_state_t mv;
         mock_vk_init(&mv);
+        mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
         gm_vk_dispatch_t vk;
         gm_platform_ops_t plat;
         mock_vk_fill_dispatch(&vk);
@@ -1404,21 +1406,30 @@ static void test_managed_adaptive_defaults_ws_and_killswitch(void) {
     mock_vk_fill_dispatch(&vk);
     mock_vk_fill_platform(&mv, &plat);
 
-    /* Non-WS unset env: adaptive lazy promotion is default-ON. */
+    /* Non-WS Full-BAR unset env: eager creation-time promotion is default-ON (!adaptive_enabled). */
     gm_vk_device_t dev;
     assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
     gm_memory_pool_t pool;
     gm_memory_pool_init(&pool, &dev, 64ull << 20);
     gm_managed_mgr_t mgr;
     gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
-    assert(mgr.dualcopy_enabled && mgr.adaptive_enabled);
+    assert(mgr.dualcopy_enabled && !mgr.adaptive_enabled);
     gm_managed_buf_t b;
+    assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b) == VK_SUCCESS);
+    assert(b.managed_dual);
+    gm_managed_buf_destroy(&mgr, &b, 0ull);
+    gm_managed_mgr_destroy(&mgr);
+
+    /* Non-WS Full-BAR GARNET_MANAGED_ADAPTIVE=1 opts into lazy adaptive mode. */
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "1");
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    assert(mgr.dualcopy_enabled && mgr.adaptive_enabled);
     assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &b) == VK_SUCCESS);
     assert(!b.managed_dual);
     gm_managed_buf_destroy(&mgr, &b, 0ull);
     gm_managed_mgr_destroy(&mgr);
 
-    /* Non-WS GARNET_MANAGED_ADAPTIVE=0 kill-switch disables adaptive and restores eager dual-copy. */
+    /* Non-WS Full-BAR GARNET_MANAGED_ADAPTIVE=0 explicitly selects eager dual-copy. */
     mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "0");
     gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
     assert(mgr.dualcopy_enabled && !mgr.adaptive_enabled);
@@ -1426,6 +1437,24 @@ static void test_managed_adaptive_defaults_ws_and_killswitch(void) {
     assert(b.managed_dual);
     gm_managed_buf_destroy(&mgr, &b, 0ull);
     gm_managed_mgr_destroy(&mgr);
+
+    /* Low-headroom Full-BAR (usable VRAM < 64 KiB) defaults safely to lazy adaptive. */
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "");
+    gm_managed_mgr_init(&mgr, &dev, &pool, 1ull << 30);
+    assert(mgr.dualcopy_enabled && mgr.adaptive_enabled);
+    gm_managed_mgr_destroy(&mgr);
+
+    /* Small-BAR unset env defaults safely to lazy adaptive; =0 overrides to eager. */
+    dev.bar.full_bar = false;
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    assert(mgr.dualcopy_enabled && mgr.adaptive_enabled);
+    gm_managed_mgr_destroy(&mgr);
+    mock_vk_set_env(&mv, "GARNET_MANAGED_ADAPTIVE", "0");
+    gm_managed_mgr_init(&mgr, &dev, &pool, 8ull << 30);
+    assert(mgr.dualcopy_enabled && !mgr.adaptive_enabled);
+    gm_managed_mgr_destroy(&mgr);
+    dev.bar.full_bar = true;
+
     gm_memory_pool_destroy(&pool);
     gm_vk_device_close(&dev);
 

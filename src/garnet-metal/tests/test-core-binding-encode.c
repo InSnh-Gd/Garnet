@@ -387,14 +387,45 @@ static void test_v021_unaligned_fill_and_constexpr_sampler_mgr(void) {
     assert(mock.last_sampler_ci.maxLod == 1000.0f);
     gm_sampler_release(&smgr, sb);
 
-    /* ClampToZero (4) overrides opaque border_color to transparent black. */
+    /* ClampToZero (4) preserves explicit opaque/custom borderColor rather than forcing transparent black. */
     gm_sampler_key_t k_zero = k_border;
     k_zero.s_addr = 4u;
     VkSampler sz = VK_NULL_HANDLE;
     assert(gm_sampler_acquire(&smgr, &k_zero, &sz) == VK_SUCCESS && sz != VK_NULL_HANDLE);
     assert(mock.last_sampler_ci.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
-    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE);
     gm_sampler_release(&smgr, sz);
+
+    /* Default TransparentBlack (0) still maps ClampToZero to FLOAT_TRANSPARENT_BLACK. */
+    gm_sampler_key_t k_zero_def = k_zero;
+    k_zero_def.border_color = 0u;
+    VkSampler sz_def = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_zero_def, &sz_def) == VK_SUCCESS && sz_def != VK_NULL_HANDLE);
+    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+    gm_sampler_release(&smgr, sz_def);
+
+    /* Custom border color (borderColorSPI = 3) chains VkSamplerCustomBorderColorCreateInfoEXT. */
+    gm_sampler_key_t k_custom = k_border;
+    k_custom.border_color = 3u;
+    k_custom.custom_border = 1u;
+    k_custom.custom_border_color[0] = 0x3f800000u; /* 1.0f */
+    k_custom.custom_border_color[1] = 0x3e800000u; /* 0.25f */
+    k_custom.custom_border_color[2] = 0x3f000000u; /* 0.5f */
+    k_custom.custom_border_color[3] = 0x3f800000u; /* 1.0f */
+    VkSampler scust = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_custom, &scust) == VK_SUCCESS && scust != VK_NULL_HANDLE);
+    assert(mock.last_sampler_ci.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT);
+    assert(mock.last_sampler_has_custom_border);
+    assert(mock.last_sampler_custom_border.format == VK_FORMAT_UNDEFINED);
+    assert(mock.last_sampler_custom_border.customBorderColor.uint32[1] == 0x3e800000u);
+    gm_sampler_release(&smgr, scust);
+
+    /* Distinct custom colors do not alias in the sampler cache. */
+    gm_sampler_key_t k_custom2 = k_custom;
+    k_custom2.custom_border_color[1] = 0x3f400000u;
+    VkSampler scust2 = VK_NULL_HANDLE;
+    assert(gm_sampler_acquire(&smgr, &k_custom2, &scust2) == VK_SUCCESS && scust2 != scust);
+    gm_sampler_release(&smgr, scust2);
 
     /* Integer variant forces NEAREST filter/mip, INT border color, normalized coords, no aniso/compare. */
     gm_sampler_key_t k_int = k_border;

@@ -1069,6 +1069,9 @@ RDNA4_DNR(RDNA4AirArgument)
 - (GMReflectionFlags)usageFlags { GMReflectionFlags f = { 0 }; return f; }
 - (NSData *)vertexPluginReturnData { return nil; }
 - (NSData *)fragmentPluginReturnData { return nil; }
+- (NSData *)meshPluginReturnData { return nil; }
+- (NSData *)objectPluginReturnData { return nil; }
+- (NSData *)pluginReturnData { return nil; }
 RDNA4_DNR(RDNA4AirRenderPipelineReflection)
 @end
 
@@ -1939,25 +1942,8 @@ static void gm_audit_render_descriptor_gl_spi(id descriptor) {
     if (rdna4x_bool_prop(descriptor, "alphaTestEnabled")) {
         RDNA4_ONCE("render descriptor requests private alphaTestEnabled SPI; proceeding without fatal refusal");
     }
-    if (rdna4x_bool_prop(descriptor, "logicOperationEnabled")) {
-        RDNA4_ONCE("render descriptor requests private logicOperationEnabled SPI; proceeding without fatal refusal");
-    }
     if (rdna4x_bool_prop(descriptor, "pointSmoothEnabled")) {
         RDNA4_ONCE("render descriptor requests private pointSmoothEnabled SPI; proceeding without fatal refusal");
-    }
-    SEL covSel = sel_registerName("sampleCoverage");
-    if ([descriptor respondsToSelector:covSel]) {
-        float cov = ((float (*)(id, SEL))objc_msgSend)(descriptor, covSel);
-        if (cov >= 0.0f && cov < 1.0f) {
-            RDNA4_ONCE("render descriptor requests private sampleCoverage < 1.0 SPI; proceeding without fatal refusal");
-        }
-    }
-    SEL maskSel = sel_registerName("sampleMask");
-    if ([descriptor respondsToSelector:maskSel]) {
-        uint64_t mask = ((uint64_t (*)(id, SEL))objc_msgSend)(descriptor, maskSel);
-        if (mask != UINT64_MAX) {
-            RDNA4_ONCE("render descriptor requests private sampleMask SPI; proceeding without fatal refusal");
-        }
     }
 }
 

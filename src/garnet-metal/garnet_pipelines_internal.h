@@ -169,6 +169,17 @@ static inline BOOL rdna4pc_config(BOOL hasDepth, BOOL hasStencil,
     uint64_t _iftOwnerToken;
     uint32_t _dispDrawBits;
     RDNA4RenderPipelineState *_slVariant;
+    BOOL _logicOpEnabled;
+    BOOL _logicOpFloatSkip;
+    uint8_t _logicOp;
+    BOOL _depthStencilWriteDisabled;
+    BOOL _hasSampleMaskOverride;
+    uint32_t _sampleMaskVal;
+    BOOL _twoSideEnabled;
+    BOOL _pointCoordLowerLeft;
+    BOOL _pointSizeOutputVS;
+    BOOL _openGLModeEnabled;
+    BOOL _needsCustomBorderColorSamplers;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
                     noFallback:(BOOL)nofb error:(NSError **)err;

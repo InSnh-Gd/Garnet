@@ -89,6 +89,8 @@ typedef struct {
     uint32_t        unaligned_fill_errors;
     VkPipelineStageFlags last_barrier_dst_stage;
     VkSamplerCreateInfo  last_sampler_ci;
+    bool                 last_sampler_has_custom_border;
+    VkSamplerCustomBorderColorCreateInfoEXT last_sampler_custom_border;
     uint32_t        last_dispatch_grid[3];
     uint32_t        double_free_errors;
     uint32_t        bind_pipe_calls;
@@ -133,6 +135,10 @@ typedef struct {
     uint32_t        so_front_face_calls;
     uint32_t        so_alpha_to_one_calls;
     uint32_t        so_logic_op_enable_calls;
+    uint32_t        eds2_logic_op_calls;
+    VkLogicOp       last_eds2_logic_op;
+    uint32_t        eds3_provoking_vertex_calls;
+    VkProvokingVertexModeEXT last_eds3_provoking_vertex_mode;
     uint32_t        unbind_shaders_calls;
     uint32_t        get_desc_calls;
     uint32_t        bind_desc_buf_calls;

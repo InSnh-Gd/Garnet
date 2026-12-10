@@ -626,6 +626,15 @@ typedef struct {
     uint32_t sampleLocationCounts;
     BOOL a8UnormNative;
     BOOL tensorMatrixWave32;
+    BOOL logicOp;
+    BOOL eds2LogicOp;
+    BOOL eds3LogicOpEnable;
+    BOOL eds3SampleMask;
+    BOOL eds3ProvokingVertexMode;
+    BOOL provokingVertex;
+    BOOL provokingVertexLast;
+    BOOL customBorderColors;
+    BOOL customBorderColorWithoutFormat;
 
     /* Dynamic state 3 / extended dynamic state dispatch pointers. */
     PFN_vkCmdSetCullMode cmdSetCullMode;
@@ -636,6 +645,10 @@ typedef struct {
     PFN_vkCmdSetDepthClampEnableEXT cmdSetDepthClampEnable;
     PFN_vkCmdSetDepthTestEnable cmdSetDepthTestEnable;
     PFN_vkCmdSetStencilOp cmdSetStencilOp;
+    PFN_vkCmdSetLogicOpEXT cmdSetLogicOp;
+    PFN_vkCmdSetLogicOpEnableEXT cmdSetLogicOpEnable;
+    PFN_vkCmdSetSampleMaskEXT cmdSetSampleMask;
+    PFN_vkCmdSetProvokingVertexModeEXT cmdSetProvokingVertexMode;
 
     /* Ray tracing & Device Generated Commands function pointers. */
     PFN_vkCmdTraceRaysKHR cmdTraceRays;

@@ -253,9 +253,81 @@ static void test_cached_tex_meta_zero_lock_packing(void) {
     assert(in.tex_int_channels[70] == 2u && in.tex_bicubic[70] == 3u);
 }
 
+static uint32_t g_gl_lo_en, g_gl_lo_op, g_gl_pv, g_gl_sm;
+static VkBool32 g_last_lo_en;
+static VkLogicOp g_last_lo;
+static VkProvokingVertexModeEXT g_last_pv;
+static VkSampleMask g_last_sm;
+
+static VKAPI_ATTR void VKAPI_CALL rec_lo_en(VkCommandBuffer c, VkBool32 e) {
+    (void)c; g_gl_lo_en++; g_last_lo_en = e;
+}
+static VKAPI_ATTR void VKAPI_CALL rec_lo(VkCommandBuffer c, VkLogicOp op) {
+    (void)c; g_gl_lo_op++; g_last_lo = op;
+}
+static VKAPI_ATTR void VKAPI_CALL rec_pv(VkCommandBuffer c, VkProvokingVertexModeEXT m) {
+    (void)c; g_gl_pv++; g_last_pv = m;
+}
+static VKAPI_ATTR void VKAPI_CALL rec_sm(VkCommandBuffer c, VkSampleCountFlagBits s, const VkSampleMask *m) {
+    (void)c; (void)s; g_gl_sm++; g_last_sm = m ? *m : 0u;
+}
+
+static void test_gl_spi_dynamic_states(void) {
+    assert(gm_metal_logic_op_to_vk(0u) == VK_LOGIC_OP_CLEAR);
+    assert(gm_metal_logic_op_to_vk(2u) == VK_LOGIC_OP_COPY);
+    assert(gm_metal_logic_op_to_vk(5u) == VK_LOGIC_OP_INVERT);
+    assert(gm_metal_logic_op_to_vk(10u) == VK_LOGIC_OP_XOR);
+    assert(gm_metal_logic_op_to_vk(12u) == VK_LOGIC_OP_AND_REVERSE);
+    assert(gm_metal_logic_op_to_vk(15u) == VK_LOGIC_OP_OR_INVERTED);
+
+    assert(gm_metal_compute_sample_mask(4u, UINT64_MAX, 1.0f, false) == 0xFu);
+    assert(gm_metal_compute_sample_mask(4u, 0xAu, 1.0f, false) == 0xAu);
+    assert(gm_metal_compute_sample_mask(4u, UINT64_MAX, 0.5f, false) == 0x3u);
+    assert(gm_metal_compute_sample_mask(4u, UINT64_MAX, 0.5f, true) == 0xCu);
+    assert(gm_metal_compute_sample_mask(4u, 0xAu, 0.5f, true) == 0x8u);
+
+    g_gl_lo_en = g_gl_lo_op = g_gl_pv = g_gl_sm = 0u;
+    gm_vk_dispatch_t vk;
+    memset(&vk, 0, sizeof(vk));
+    gm_draw_dyn_procs_t ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.cmd_set_primitive_topology = rec_topo;
+    ext.cmd_set_primitive_restart_enable = rec_prestart;
+    ext.cmd_set_logic_op_enable = rec_lo_en;
+    ext.cmd_set_logic_op = rec_lo;
+    ext.cmd_set_provoking_vertex_mode = rec_pv;
+    ext.cmd_set_sample_mask = rec_sm;
+
+    gm_draw_dirty_t dd;
+    gm_draw_dirty_init(&dd);
+    const VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0xC009u;
+
+    /* GL primitive restart override disables restart even on triangle strips when enabled == false. */
+    gm_draw_dirty_set_topology(&dd, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+    assert(dd.prim_restart == VK_TRUE);
+    gm_draw_dirty_set_primitive_restart(&dd, false, true);
+    assert(dd.prim_restart == VK_FALSE);
+    gm_draw_dirty_set_topology(&dd, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP);
+    assert(dd.prim_restart == VK_FALSE);
+
+    gm_draw_dirty_set_logic_op(&dd, true, gm_metal_logic_op_to_vk(10u), true);
+    gm_draw_dirty_set_provoking_vertex(&dd, VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT, true);
+    gm_draw_dirty_set_sample_mask(&dd, VK_SAMPLE_COUNT_4_BIT, 0x5u, true);
+    uint32_t em = gm_draw_dirty_flush(&dd, &vk, &ext, cmd);
+    assert(em > 0u);
+    assert(g_gl_lo_en == 1u && g_last_lo_en == VK_TRUE);
+    assert(g_gl_lo_op == 1u && g_last_lo == VK_LOGIC_OP_XOR);
+    assert(g_gl_pv == 1u && g_last_pv == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+    assert(g_gl_sm == 1u && g_last_sm == 0x5u);
+
+    /* Identical second flush elides everything. */
+    assert(gm_draw_dirty_flush(&dd, &vk, &ext, cmd) == 0u);
+}
+
 int main(void) {
     test_hot_draw_elision_and_invalidation();
     test_cached_tex_meta_zero_lock_packing();
+    test_gl_spi_dynamic_states();
     printf("PASS test-core-draw-dirty\n");
     return 0;
 }

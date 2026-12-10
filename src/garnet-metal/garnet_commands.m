@@ -901,8 +901,13 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
         id lbl = ((id (*)(id, SEL))objc_msgSend)(desc, @selector(label));
         if ([lbl isKindOfClass:NSString.class]) _lbl = [(NSString *)lbl copy];
     }
+    if (desc && [desc respondsToSelector:NSSelectorFromString(@"isOpenGLQueue")]) {
+        _isOpenGLQueue = ((BOOL (*)(id, SEL))objc_msgSend)(desc, NSSelectorFromString(@"isOpenGLQueue"));
+    }
     return self;
 }
+
+- (BOOL)isOpenGLQueue { return _isOpenGLQueue; }
 
 - (BOOL)rdna4EnsureQueueReady {
     if (!RDNA4R.ok) (void)rdna4_radv_open(NULL);

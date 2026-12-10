@@ -26,7 +26,7 @@ static inline const char *rdna4_sampler_info(const RDNA4SampCfg *c, int comparis
     if (c->anisotropy > 1 && (!anisotropyEnabled || !isfinite(maxAnisotropy) || c->anisotropy > maxAnisotropy))
         return "sampler anisotropy exceeds the enabled backend limit";
     VkSamplerAddressMode address[3];
-    int modes[3] = {c->as, c->at, c->ar}, zero = 0;
+    int modes[3] = {c->as, c->at, c->ar};
     for (unsigned i = 0; i < 3; ++i) switch (modes[i]) {
         case 0: address[i] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; break;
         case 1:
@@ -35,7 +35,7 @@ static inline const char *rdna4_sampler_info(const RDNA4SampCfg *c, int comparis
             break;
         case 2: address[i] = VK_SAMPLER_ADDRESS_MODE_REPEAT; break;
         case 3: address[i] = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT; break;
-        case 4: address[i] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; zero = 1; break;
+        case 4: address[i] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; break;
         case 5: address[i] = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; break;
         default: return "unsupported sampler address mode";
     }
@@ -53,7 +53,7 @@ static inline const char *rdna4_sampler_info(const RDNA4SampCfg *c, int comparis
         .compareEnable = comparison != 0, .compareOp = (VkCompareOp)c->cmp,
         .minLod = c->mipF == 0 || c->unnorm ? 0 : c->lodMin,
         .maxLod = c->mipF == 0 || c->unnorm ? 0 : (c->lodMax > 1000.0f ? 1000.0f : c->lodMax),
-        .borderColor = zero || c->border == 0 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK :
+        .borderColor = c->border == 0 ? VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK :
             c->border == 1 ? VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
         .unnormalizedCoordinates = c->unnorm != 0 };
     return NULL;
@@ -91,7 +91,6 @@ static inline const char *rdna4_sampler_info_integer(const RDNA4SampCfg *c,
     const char *invalid = rdna4_sampler_info_normalized(c, 0, 1, 16.0f,
         mirrorClampEnabled, &base);
     if (invalid) return invalid;
-    const int zero = (c->as == 4 || c->at == 4 || c->ar == 4);
     base.magFilter = VK_FILTER_NEAREST;
     base.minFilter = VK_FILTER_NEAREST;
     base.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -100,7 +99,7 @@ static inline const char *rdna4_sampler_info_integer(const RDNA4SampCfg *c,
     base.compareEnable = VK_FALSE;
     base.compareOp = VK_COMPARE_OP_NEVER;
     base.unnormalizedCoordinates = VK_FALSE;
-    base.borderColor = (zero || c->border == 0) ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK :
+    base.borderColor = c->border == 0 ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK :
         c->border == 1 ? VK_BORDER_COLOR_INT_OPAQUE_BLACK : VK_BORDER_COLOR_INT_OPAQUE_WHITE;
     *out = base;
     return NULL;

@@ -18,10 +18,17 @@ static VkSamplerAddressMode gm_vk_addr_mode(uint8_t m) {
     }
 }
 
-static VkBorderColor gm_vk_border_color(uint8_t s, uint8_t t, uint8_t r,
-                                        uint8_t border, bool is_integer) {
-    const bool clamp_zero = (s == 4u || t == 4u || r == 4u);
-    if (clamp_zero || border == 0u) {
+static VkBorderColor gm_vk_border_color(uint8_t border, bool is_integer,
+                                        bool custom_border, bool can_custom) {
+    if (custom_border) {
+        if (can_custom) {
+            return is_integer ? VK_BORDER_COLOR_INT_CUSTOM_EXT
+                              : VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
+        }
+        return is_integer ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK
+                          : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+    }
+    if (border == 0u) {
         return is_integer ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK
                           : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     }
@@ -65,15 +72,23 @@ bool gm_sampler_key_valid(const gm_sampler_key_t *k) {
     return true;
 }
 
-bool gm_sampler_lod_clamp_is_noop(const gm_sampler_key_t *k, float lod_min, float lod_max) {
+bool gm_sampler_lod_clamp_bias_is_noop(const gm_sampler_key_t *k,
+                                       float lod_min, float lod_max, float mip_lod_bias) {
     if (!k) return false;
-    if (isnan(lod_min) || isnan(lod_max)) return false;
-    /* Without mipmaps or with pixel coordinates, gm_sampler_acquire pins minLod/maxLod to 0. */
-    if (k->mip_filter == 0u || k->normalized_coords == 0u) return true;
+    if (isnan(lod_min) || isnan(lod_max) || isnan(mip_lod_bias)) return false;
+    const bool norm = (k->normalized_coords != 0u);
+    const float eff_bias = norm ? mip_lod_bias : 0.0f;
+    const float cur_bias = norm ? k->mip_lod_bias : 0.0f;
+    if (eff_bias != cur_bias) return false;
+    if (k->mip_filter == 0u || !norm) return true;
     if (lod_min < 0.0f || lod_max < lod_min) return false;
     const float eff_req_max = (lod_max > 1000.0f) ? 1000.0f : lod_max;
     const float eff_cur_max = (k->lod_max_clamp > 1000.0f) ? 1000.0f : k->lod_max_clamp;
     return lod_min == k->lod_min_clamp && eff_req_max == eff_cur_max;
+}
+
+bool gm_sampler_lod_clamp_is_noop(const gm_sampler_key_t *k, float lod_min, float lod_max) {
+    return gm_sampler_lod_clamp_bias_is_noop(k, lod_min, lod_max, k ? k->mip_lod_bias : 0.0f);
 }
 
 VkSamplerCreateInfo gm_sampler_fallback_ci(void) {
@@ -112,9 +127,13 @@ static bool gm_sampler_key_eq(const gm_sampler_key_t *a, const gm_sampler_key_t 
            a->is_integer_variant == b->is_integer_variant &&
            a->reduction_mode == b->reduction_mode &&
            a->is_vk_ci == b->is_vk_ci &&
+           a->custom_border == b->custom_border &&
+           a->force_seams_cubemap == b->force_seams_cubemap &&
            a->lod_min_clamp == b->lod_min_clamp &&
            a->lod_max_clamp == b->lod_max_clamp &&
-           a->mip_lod_bias == b->mip_lod_bias;
+           a->mip_lod_bias == b->mip_lod_bias &&
+           memcmp(a->custom_border_color, b->custom_border_color,
+                  sizeof(a->custom_border_color)) == 0;
 }
 
 static VkResult gm_sampler_acquire_with_ci(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k,
@@ -177,8 +196,23 @@ VkResult gm_sampler_acquire(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k, Vk
     const bool allow_aniso = (!is_int && !unnorm && k->max_anisotropy > 1u);
     const bool allow_cmp = (!is_int && !unnorm && k->is_compare_variant != 0u);
 
+    const bool can_custom =
+        mgr->vkd->feats.custom_border_colors && mgr->vkd->feats.custom_border_color_without_format;
+    const bool want_custom = (k->custom_border != 0u || k->border_color == 3u);
+    const bool use_custom = want_custom && can_custom;
+
+    VkSamplerCustomBorderColorCreateInfoEXT cbci = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+        .format = VK_FORMAT_UNDEFINED,
+    };
+    if (use_custom) {
+        memcpy(cbci.customBorderColor.uint32, k->custom_border_color,
+               sizeof(cbci.customBorderColor.uint32));
+    }
+
     VkSamplerCreateInfo sci = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .pNext = use_custom ? &cbci : NULL,
         .magFilter = is_int ? VK_FILTER_NEAREST
                             : (k->mag_filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST),
         .minFilter = is_int ? VK_FILTER_NEAREST
@@ -196,7 +230,7 @@ VkResult gm_sampler_acquire(gm_sampler_mgr_t *mgr, const gm_sampler_key_t *k, Vk
         .compareOp = allow_cmp ? gm_depth_compare_op(k->compare_func) : VK_COMPARE_OP_NEVER,
         .minLod = no_mip ? 0.0f : k->lod_min_clamp,
         .maxLod = clamped_max_lod,
-        .borderColor = gm_vk_border_color(k->s_addr, k->t_addr, k->r_addr, k->border_color, is_int),
+        .borderColor = gm_vk_border_color(k->border_color, is_int, want_custom, can_custom),
         .unnormalizedCoordinates = unnorm ? VK_TRUE : VK_FALSE,
     };
     return gm_sampler_acquire_with_ci(mgr, k, &sci, out);
@@ -229,7 +263,12 @@ VkResult gm_sampler_acquire_ci(gm_sampler_mgr_t *mgr, const VkSamplerCreateInfo 
         if (n->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO) {
             const VkSamplerReductionModeCreateInfo *rm = (const VkSamplerReductionModeCreateInfo *)n;
             k.reduction_mode = (uint8_t)rm->reductionMode;
-            break;
+        } else if (n->sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT) {
+            const VkSamplerCustomBorderColorCreateInfoEXT *cbc =
+                (const VkSamplerCustomBorderColorCreateInfoEXT *)n;
+            k.custom_border = 1u;
+            memcpy(k.custom_border_color, cbc->customBorderColor.uint32,
+                   sizeof(k.custom_border_color));
         }
     }
     return gm_sampler_acquire_with_ci(mgr, &k, ci, out);

@@ -314,6 +314,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
         VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
         VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME,
         VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
+        VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
+        VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,
+        VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
     };
     const char *filtered[64];
     uint32_t total = 0u;
@@ -451,6 +454,7 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->extendedDynamicState3AlphaToCoverageEnable = v;
             f->extendedDynamicState3AlphaToOneEnable = v;
             f->extendedDynamicState3LogicOpEnable = v;
+            f->extendedDynamicState3ProvokingVertexMode = v;
             f->extendedDynamicState3SampleLocationsEnable =
                 g_mock->omit_eds3_sample_locations ? VK_FALSE : v;
         } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT) {
@@ -574,6 +578,22 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             VkPhysicalDeviceMaintenance5FeaturesKHR *f =
                 (VkPhysicalDeviceMaintenance5FeaturesKHR *)n;
             f->maintenance5 = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT) {
+            VkPhysicalDeviceExtendedDynamicState2FeaturesEXT *f =
+                (VkPhysicalDeviceExtendedDynamicState2FeaturesEXT *)n;
+            f->extendedDynamicState2 = v;
+            f->extendedDynamicState2LogicOp = v;
+            f->extendedDynamicState2PatchControlPoints = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT) {
+            VkPhysicalDeviceProvokingVertexFeaturesEXT *f =
+                (VkPhysicalDeviceProvokingVertexFeaturesEXT *)n;
+            f->provokingVertexLast = v;
+            f->transformFeedbackPreservesProvokingVertex = v;
+        } else if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT) {
+            VkPhysicalDeviceCustomBorderColorFeaturesEXT *f =
+                (VkPhysicalDeviceCustomBorderColorFeaturesEXT *)n;
+            f->customBorderColors = v;
+            f->customBorderColorWithoutFormat = v;
         } else if (n->sType == (VkStructureType)1000648000u) {
             struct {
                 VkStructureType sType;
@@ -810,6 +830,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_create_smp(VkDevice d, const VkSamplerC
     if (ci && g_mock) {
         g_mock->last_sampler_ci = *ci;
         g_mock->last_sampler_ci.pNext = NULL;
+        g_mock->last_sampler_has_custom_border = false;
+        memset(&g_mock->last_sampler_custom_border, 0, sizeof(g_mock->last_sampler_custom_border));
+        for (const VkBaseInStructure *n = (const VkBaseInStructure *)ci->pNext; n; n = n->pNext) {
+            if (n->sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT) {
+                g_mock->last_sampler_has_custom_border = true;
+                g_mock->last_sampler_custom_border =
+                    *(const VkSamplerCustomBorderColorCreateInfoEXT *)n;
+                g_mock->last_sampler_custom_border.pNext = NULL;
+                break;
+            }
+        }
     }
     *out = (VkSampler)mock_alloc_obj(MOCK_OBJ_SMP, 1u, NULL);
     return VK_SUCCESS;
@@ -1084,6 +1115,17 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_logic_op_en(VkCommandBuffer c, VkBo
     (void)c; (void)e;
     g_mock->so_logic_op_enable_calls++;
 }
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_logic_op(VkCommandBuffer c, VkLogicOp op) {
+    (void)c;
+    g_mock->eds2_logic_op_calls++;
+    g_mock->last_eds2_logic_op = op;
+}
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_provoking_vertex_mode(
+    VkCommandBuffer c, VkProvokingVertexModeEXT m) {
+    (void)c;
+    g_mock->eds3_provoking_vertex_calls++;
+    g_mock->last_eds3_provoking_vertex_mode = m;
+}
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_depth_bounds_test_en(VkCommandBuffer c, VkBool32 e) {
     (void)c;
     g_mock->so_depth_bounds_test_enable_calls++;
@@ -1129,6 +1171,10 @@ static PFN_vkVoidFunction VKAPI_CALL mv_get_dev_proc_addr(VkDevice d, const char
         return (PFN_vkVoidFunction)mv_cmd_set_cull_mode;
     if (strcmp(name, "vkCmdSetFrontFace") == 0)
         return (PFN_vkVoidFunction)mv_cmd_set_front_face;
+    if (strcmp(name, "vkCmdSetLogicOpEXT") == 0 || strcmp(name, "vkCmdSetLogicOp") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_logic_op;
+    if (strcmp(name, "vkCmdSetProvokingVertexModeEXT") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_set_provoking_vertex_mode;
     if (strcmp(name, "vkCmdPipelineBarrier2") == 0)
         return (PFN_vkVoidFunction)mv_cmd_barrier2;
     return NULL;
@@ -1415,6 +1461,8 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
     vk->cmd_set_alpha_to_coverage_enable = mv_cmd_set_alpha_to_cov;
     vk->cmd_set_alpha_to_one_enable    = mv_cmd_set_alpha_to_one;
     vk->cmd_set_logic_op_enable        = mv_cmd_set_logic_op_en;
+    vk->cmd_set_logic_op               = mv_cmd_set_logic_op;
+    vk->cmd_set_provoking_vertex_mode  = mv_cmd_set_provoking_vertex_mode;
     vk->get_descriptor_set_layout_size = mv_get_desc_layout_size;
     vk->get_descriptor_set_layout_binding_offset = mv_get_desc_layout_offset;
     vk->get_descriptor                 = mv_get_descriptor;

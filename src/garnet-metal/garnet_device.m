@@ -142,14 +142,16 @@ static bool rdna4gl_ensure_buffers_locked(rdna4gl_slot *slot,
     if (retiredCount) *retiredCount = 0u;
     if (!slot || !slot->active || !slot->width || !slot->height) return false;
     if (!rdna4gl_needs_buffer(slot, 0u) && !rdna4gl_needs_buffer(slot, 1u)) return true;
-    const size_t rowBytes = rdna4gl_aligned_row_bytes(slot->width);
+    const uint32_t fourcc = slot->fourcc ? slot->fourcc : 0x42475241u;
+    const uint32_t bpp = (slot->bpp == 8u) ? 8u : 4u;
+    const size_t rowBytes = rdna4gl_aligned_row_bytes_bpp(slot->width, bpp);
     if (!rowBytes || rowBytes > SIZE_MAX / (size_t)slot->height) return false;
     const size_t allocSize = rowBytes * (size_t)slot->height;
     NSDictionary *props = @{
         (id)kIOSurfaceWidth: @(slot->width),
         (id)kIOSurfaceHeight: @(slot->height),
-        (id)kIOSurfaceBytesPerElement: @(4),
-        (id)kIOSurfacePixelFormat: @(0x42475241u),
+        (id)kIOSurfaceBytesPerElement: @(bpp),
+        (id)kIOSurfacePixelFormat: @(fourcc),
         (id)kIOSurfaceBytesPerRow: @(rowBytes),
         (id)kIOSurfaceAllocSize: @(allocSize),
     };
@@ -451,6 +453,13 @@ static void rdna4_gl_surfaces_install(void) {
     unsigned _w;
     unsigned _h;
     unsigned long long _mode;
+    uint32_t _colorDepthMode;
+    uint32_t _scaleOptions;
+    unsigned _scaledW;
+    unsigned _scaledH;
+    int32_t _swapInterval;
+    int32_t _swapLimit;
+    uint32_t _swapRect[4];
     BOOL _ownsConn;
 }
 @end
@@ -476,7 +485,7 @@ static void rdna4_gl_surfaces_install(void) {
              scaleOptions:(unsigned)scaleOpts
               scaledWidth:(unsigned)scaledW
              scaledHeight:(unsigned)scaledH {
-    (void)colorDepth; (void)face; (void)level; (void)vol; (void)fixedSrc; (void)scaleOpts;
+    (void)face; (void)level; (void)vol; (void)fixedSrc;
     if (!rdna4_is_ws()) rdna4_gl_surfaces_install();
     if (_ownsConn && _conn) {
         rdna4gl_destroy_local_surface(_conn);
@@ -485,6 +494,10 @@ static void rdna4_gl_surfaces_install(void) {
     }
     _sid = surface;
     _mode = mode;
+    _colorDepthMode = (uint32_t)colorDepth;
+    _scaleOptions = scaleOpts;
+    _scaledW = scaledW;
+    _scaledH = scaledH;
     if (scaledW && scaledH) {
         _w = scaledW;
         _h = scaledH;
@@ -497,12 +510,21 @@ static void rdna4_gl_surfaces_install(void) {
     if (slot) {
         _conn = slot->connect;
         _ownsConn = NO;
+        slot->mode = mode;
+        slot->scale_options = scaleOpts;
+        slot->swap_interval = _swapInterval;
+        slot->swap_limit = _swapLimit;
+        memcpy(slot->swap_rect, _swapRect, sizeof(slot->swap_rect));
+        rdna4gl_set_color_depth(slot, _colorDepthMode, retired, &nret);
         if (slot->width && slot->height) {
             _w = slot->width;
             _h = slot->height;
         } else if (_w && _h) {
+            void *ret2[RDNA4GL_NUM_BUFFERS] = { NULL, NULL };
+            unsigned n2 = 0u;
             int16_t reg[6] = { 1, 0, 0, 0, (int16_t)_w, (int16_t)_h };
-            (void)rdna4gl_set_shape(&rdna4_gl_surfaces, _conn, reg, sizeof(reg), retired, &nret);
+            (void)rdna4gl_set_shape(&rdna4_gl_surfaces, _conn, reg, sizeof(reg), ret2, &n2);
+            for (unsigned k = 0u; k < n2 && nret < RDNA4GL_NUM_BUFFERS; ++k) retired[nret++] = ret2[k];
         }
     } else if (_sid && !atomic_load_explicit(&g_glHooksInstalled, memory_order_acquire)) {
         /* Headless/unit-test fallback when SkyLight is absent; live WindowServer paths wait for
@@ -511,9 +533,21 @@ static void rdna4_gl_surfaces_install(void) {
         if (rdna4gl_create(&rdna4_gl_surfaces, _sid, &fresh)) {
             _conn = fresh;
             _ownsConn = YES;
+            rdna4gl_slot *ns = rdna4gl_find_by_connect(&rdna4_gl_surfaces, _conn);
+            if (ns) {
+                ns->mode = mode;
+                ns->scale_options = scaleOpts;
+                ns->swap_interval = _swapInterval;
+                ns->swap_limit = _swapLimit;
+                memcpy(ns->swap_rect, _swapRect, sizeof(ns->swap_rect));
+                rdna4gl_set_color_depth(ns, _colorDepthMode, retired, &nret);
+            }
             if (_w && _h) {
+                void *ret2[RDNA4GL_NUM_BUFFERS] = { NULL, NULL };
+                unsigned n2 = 0u;
                 int16_t reg[6] = { 1, 0, 0, 0, (int16_t)_w, (int16_t)_h };
-                (void)rdna4gl_set_shape(&rdna4_gl_surfaces, _conn, reg, sizeof(reg), retired, &nret);
+                (void)rdna4gl_set_shape(&rdna4_gl_surfaces, _conn, reg, sizeof(reg), ret2, &n2);
+                for (unsigned k = 0u; k < n2 && nret < RDNA4GL_NUM_BUFFERS; ++k) retired[nret++] = ret2[k];
             }
         }
     }
@@ -608,8 +642,34 @@ static void rdna4_gl_surfaces_install(void) {
     _ownsConn = NO;
     return 0;
 }
-- (int)setSwapInterval:(int)interval limit:(int)limit { (void)interval; (void)limit; return 0; }
-- (int)setSwapRectX:(unsigned)x y:(unsigned)y w:(unsigned)w h:(unsigned)h { (void)x; (void)y; (void)w; (void)h; return 0; }
+- (int)setSwapInterval:(int)interval limit:(int)limit {
+    _swapInterval = (interval < 0) ? 0 : interval;
+    _swapLimit = (limit < 0) ? 0 : limit;
+    if (_conn) {
+        pthread_mutex_lock(&g_glSurfMu);
+        rdna4gl_slot *slot = rdna4gl_find_by_connect(&rdna4_gl_surfaces, _conn);
+        if (slot) {
+            slot->swap_interval = _swapInterval;
+            slot->swap_limit = _swapLimit;
+        }
+        pthread_mutex_unlock(&g_glSurfMu);
+    }
+    return 0;
+}
+
+- (int)setSwapRectX:(unsigned)x y:(unsigned)y w:(unsigned)w h:(unsigned)h {
+    _swapRect[0] = x;
+    _swapRect[1] = y;
+    _swapRect[2] = w;
+    _swapRect[3] = h;
+    if (_conn) {
+        pthread_mutex_lock(&g_glSurfMu);
+        rdna4gl_slot *slot = rdna4gl_find_by_connect(&rdna4_gl_surfaces, _conn);
+        if (slot) memcpy(slot->swap_rect, _swapRect, sizeof(slot->swap_rect));
+        pthread_mutex_unlock(&g_glSurfMu);
+    }
+    return 0;
+}
 - (unsigned long long)windowMode { return _mode; }
 - (void)present { rdna4gl_drain_queues(); }
 
@@ -1222,6 +1282,38 @@ static BOOL gm_device_mock_or_test_mode(void) {
 
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count {
     return count == 1u;
+}
+
+- (BOOL)supportsCustomBorderColor {
+    return RDNA4R.customBorderColors && RDNA4R.customBorderColorWithoutFormat;
+}
+
+- (BOOL)isCustomBorderColorSupported {
+    return [self supportsCustomBorderColor];
+}
+
+- (BOOL)supportsBlackOrWhiteSamplerBorderColors {
+    return YES;
+}
+
+- (BOOL)supportsForceSeamsOnCubemaps {
+    return YES;
+}
+
+- (BOOL)supports32bpcMSAATextures {
+    return YES;
+}
+
+- (BOOL)supportsOpenCLTextureWriteSwizzles {
+    return YES;
+}
+
+- (BOOL)supportsPrimitiveRestartOverride {
+    return YES;
+}
+
+- (float)maxPointSize {
+    return RDNA4R.lim.pointSizeRange[1] > 1.0f ? RDNA4R.lim.pointSizeRange[1] : 2048.0f;
 }
 
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {

@@ -120,6 +120,7 @@ typedef struct {
     BOOL _skipRender;
     BOOL _profilingEnabled;
     BOOL _schedReady;
+    BOOL _isOpenGLQueue;
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(id)desc error:(NSError **)err;
 - (BOOL)rdna4EnsureQueueReady GM_OBJC_DIRECT;

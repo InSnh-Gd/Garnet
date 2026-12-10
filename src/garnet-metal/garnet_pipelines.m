@@ -321,6 +321,21 @@ static const NSUInteger RDNA4_PSO_OPT_NO_SHADER_OBJ = (1ul << 29);
 static const NSUInteger RDNA4_PSO_OPT_SAMPLE_LOC    = (1ul << 30);
 static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
 
+@protocol GMPrivateRenderPipelineDescriptorSPI <NSObject>
+@optional
+- (BOOL)isLogicOperationEnabled;
+- (NSUInteger)logicOperation;
+- (NSUInteger)sampleMask;
+- (float)sampleCoverage;
+- (BOOL)sampleCoverageInvert;
+- (BOOL)isDepthStencilWriteDisabled;
+- (BOOL)isTwoSideEnabled;
+- (BOOL)isPointCoordLowerLeft;
+- (BOOL)isPointSizeOutputVS;
+- (BOOL)openGLModeEnabled;
+- (BOOL)needsCustomBorderColorSamplers;
+@end
+
 @implementation RDNA4RenderPipelineState {
     BOOL _hasDynStride;
     BOOL _usesViewportWithCount;
@@ -455,6 +470,43 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     key.alpha_to_one = d.isAlphaToOneEnabled ? 1u : 0u;
     key.depth_pf = (uint32_t)_dpf;
     key.stencil_pf = (uint32_t)_spf;
+
+    const BOOL spiLogicOpEn = ([d respondsToSelector:@selector(isLogicOperationEnabled)] &&
+                               ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(isLogicOperationEnabled))) ? YES : NO;
+    const uint8_t spiLogicOp = [d respondsToSelector:@selector(logicOperation)]
+        ? (uint8_t)(((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(logicOperation)) & 0xFu) : 0u;
+    const BOOL spiDsWriteDis = ([d respondsToSelector:@selector(isDepthStencilWriteDisabled)] &&
+                                ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(isDepthStencilWriteDisabled))) ? YES : NO;
+    const uint64_t spiSampMask64 = [d respondsToSelector:@selector(sampleMask)]
+        ? (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(sampleMask)) : UINT64_MAX;
+    float spiSampCov = [d respondsToSelector:@selector(sampleCoverage)]
+        ? ((float (*)(id, SEL))objc_msgSend)(d, @selector(sampleCoverage)) : 1.0f;
+    if (isnan(spiSampCov)) spiSampCov = 0.0f;
+    if (spiSampCov == 0.0f) spiSampCov = 0.0f;
+    const BOOL spiSampCovInv = ([d respondsToSelector:@selector(sampleCoverageInvert)] &&
+                                ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(sampleCoverageInvert))) ? YES : NO;
+    const BOOL spiTwoSide = ([d respondsToSelector:@selector(isTwoSideEnabled)] &&
+                             ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(isTwoSideEnabled))) ? YES : NO;
+    const BOOL spiPtCoordLL = ([d respondsToSelector:@selector(isPointCoordLowerLeft)] &&
+                               ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(isPointCoordLowerLeft))) ? YES : NO;
+    const BOOL spiPtSizeVS = ([d respondsToSelector:@selector(isPointSizeOutputVS)] &&
+                              ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(isPointSizeOutputVS))) ? YES : NO;
+    const BOOL spiGlMode = ([d respondsToSelector:@selector(openGLModeEnabled)] &&
+                            ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(openGLModeEnabled))) ? YES : NO;
+    const BOOL spiNeedsCbc = ([d respondsToSelector:@selector(needsCustomBorderColorSamplers)] &&
+                              ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(needsCustomBorderColorSamplers))) ? YES : NO;
+
+    key.logic_op_enable = spiLogicOpEn ? 1u : 0u;
+    key.logic_op = spiLogicOp;
+    key.depth_stencil_write_disabled = spiDsWriteDis ? 1u : 0u;
+    key.sample_coverage_invert = spiSampCovInv ? 1u : 0u;
+    key.two_side_enabled = spiTwoSide ? 1u : 0u;
+    key.point_coord_lower_left = spiPtCoordLL ? 1u : 0u;
+    key.point_size_output_vs = spiPtSizeVS ? 1u : 0u;
+    key.opengl_mode_enabled = spiGlMode ? 1u : 0u;
+    key.needs_custom_border_color_samplers = spiNeedsCbc ? 1u : 0u;
+    key.sample_mask = (uint32_t)(spiSampMask64 & 0xFFFFFFFFull);
+    key.sample_coverage = spiSampCov;
     for (NSUInteger i = 0; i < GARNET_RPSO_MAX_COLORS; ++i) {
         MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
         if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
@@ -881,6 +933,32 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
         _na = nColors;
         _pc.nca = nColors;
         _argumentTables.fragmentColorAttachments = nColors;
+
+        BOOL hasFloatColor = NO;
+        for (NSUInteger i = 0; i < nColors && i < GARNET_RPSO_MAX_COLORS; ++i) {
+            MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[i];
+            if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+            MTLPixelFormat pf = ca.pixelFormat;
+            if (pf == MTLPixelFormatRGBA16Float || pf == MTLPixelFormatRGBA32Float ||
+                pf == MTLPixelFormatRG32Float || pf == MTLPixelFormatRG16Float ||
+                pf == MTLPixelFormatR32Float || pf == MTLPixelFormatR16Float ||
+                pf == MTLPixelFormatRG11B10Float) {
+                hasFloatColor = YES;
+                break;
+            }
+        }
+        _logicOpEnabled = spiLogicOpEn;
+        _logicOpFloatSkip = hasFloatColor;
+        _logicOp = spiLogicOp;
+        _depthStencilWriteDisabled = spiDsWriteDis;
+        _twoSideEnabled = spiTwoSide;
+        _pointCoordLowerLeft = spiPtCoordLL;
+        _pointSizeOutputVS = spiPtSizeVS;
+        _openGLModeEnabled = spiGlMode;
+        _needsCustomBorderColorSamplers = spiNeedsCbc;
+        _hasSampleMaskOverride = (spiSampMask64 != UINT64_MAX || spiSampCov < 1.0f || spiSampCovInv) ? YES : NO;
+        _sampleMaskVal = gm_metal_compute_sample_mask(_pc.samples ?: 1u, spiSampMask64, spiSampCov,
+                                                      spiSampCovInv ? true : false);
 
         VkFormat dsFmt = VK_FORMAT_UNDEFINED;
         _dsAsp = 0u;
@@ -1396,8 +1474,13 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
             .viewportCount = useVpWithCount ? 0u : 1u,
             .scissorCount = useVpWithCount ? 0u : 1u,
         };
+        VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pvci = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
+            .provokingVertexMode = VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
+        };
         VkPipelineRasterizationStateCreateInfo rs = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+            .pNext = RDNA4R.provokingVertex ? &pvci : NULL,
             .rasterizerDiscardEnable = d.isRasterizationEnabled ? VK_FALSE : VK_TRUE,
             .polygonMode = VK_POLYGON_MODE_FILL,
             .cullMode = VK_CULL_MODE_NONE,
@@ -1425,10 +1508,12 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
                 .pSampleLocations = defSL,
             },
         };
+        VkSampleMask sampleMaskStorage = (VkSampleMask)_sampleMaskVal;
         VkPipelineMultisampleStateCreateInfo ms = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
             .pNext = sampleLoc ? &psli : NULL,
             .rasterizationSamples = (VkSampleCountFlagBits)_pc.samples,
+            .pSampleMask = _hasSampleMaskOverride ? &sampleMaskStorage : NULL,
             .alphaToCoverageEnable = d.isAlphaToCoverageEnabled ? VK_TRUE : VK_FALSE,
             .alphaToOneEnable = d.isAlphaToOneEnabled ? VK_TRUE : VK_FALSE,
         };
@@ -1436,15 +1521,18 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
             .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
             .depthCompareOp = VK_COMPARE_OP_ALWAYS,
         };
+        const BOOL applyLogicOp = (_logicOpEnabled && !_logicOpFloatSkip && RDNA4R.logicOp) ? YES : NO;
         VkPipelineColorBlendStateCreateInfo cb = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
             .flags = (_fetch && RDNA4R.orderedColorAccess)
                 ? VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT : 0u,
+            .logicOpEnable = applyLogicOp ? VK_TRUE : VK_FALSE,
+            .logicOp = gm_metal_logic_op_to_vk(_logicOp),
             .attachmentCount = nColors,
             .pAttachments = nColors ? blends : NULL,
         };
 
-        VkDynamicState kDynStates[26];
+        VkDynamicState kDynStates[32];
         uint32_t nDyn = 0u;
         kDynStates[nDyn++] = useVpWithCount ? VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT : VK_DYNAMIC_STATE_VIEWPORT;
         kDynStates[nDyn++] = useVpWithCount ? VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT : VK_DYNAMIC_STATE_SCISSOR;
@@ -1465,6 +1553,8 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
         kDynStates[nDyn++] = VK_DYNAMIC_STATE_STENCIL_OP;
         if (RDNA4R.cmdSetPolygonMode)      kDynStates[nDyn++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
         if (RDNA4R.cmdSetDepthClampEnable) kDynStates[nDyn++] = VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT;
+        if (RDNA4R.cmdSetProvokingVertexMode && RDNA4R.eds3ProvokingVertexMode)
+            kDynStates[nDyn++] = VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT;
         if (sampleLoc)                     kDynStates[nDyn++] = VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT;
 
         VkPipelineDynamicStateCreateInfo dyn = {

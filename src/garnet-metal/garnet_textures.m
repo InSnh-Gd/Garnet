@@ -182,9 +182,11 @@ static MTLTextureSwizzleChannels gm_descriptor_swizzle(MTLTextureDescriptor *des
 }
 
 static BOOL gm_descriptor_swizzle_valid(MTLTextureDescriptor *desc) {
+    BOOL writeSwz = [desc respondsToSelector:NSSelectorFromString(@"writeSwizzleEnabled")] &&
+        ((BOOL (*)(id, SEL))objc_msgSend)(desc, NSSelectorFromString(@"writeSwizzleEnabled"));
     return rdna4swz_check(gm_texture_swizzle(gm_descriptor_swizzle(desc)), desc.usage,
                           desc.textureType == MTLTextureTypeTextureBuffer ? RDNA4SWZ_FMT_TEXEL : 0,
-                          false, NULL);
+                          writeSwz ? 1 : 0, NULL);
 }
 
 GARNET_INTERNAL VkResult rdna4_create_image_view(const VkImageViewCreateInfo *ci,

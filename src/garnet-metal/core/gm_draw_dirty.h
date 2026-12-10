@@ -9,6 +9,7 @@
 
 #include "gm_common.h"
 #include "gm_states_residency.h"
+#include <math.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,8 +29,11 @@ enum {
     GM_DD_DEPTH_STENCIL = (1u << 7),
     GM_DD_TOPOLOGY      = (1u << 8),
     GM_DD_SET1          = (1u << 9),
-    GM_DD_ALL_DYN       = 0x1FFu,
-    GM_DD_ALL           = 0x3FFu,
+    GM_DD_LOGIC_OP      = (1u << 10),
+    GM_DD_PROVOKING_VTX = (1u << 11),
+    GM_DD_SAMPLE_MASK   = (1u << 12),
+    GM_DD_ALL_DYN       = 0x1DFFu,
+    GM_DD_ALL           = 0x1FFFu,
 };
 
 /* Extended dynamic state function pointers (optional; null slots are safely skipped). */
@@ -45,6 +49,10 @@ typedef struct {
     PFN_vkCmdSetDepthCompareOp         cmd_set_depth_compare_op;
     PFN_vkCmdSetStencilTestEnable      cmd_set_stencil_test_enable;
     PFN_vkCmdSetStencilOp              cmd_set_stencil_op;
+    PFN_vkCmdSetLogicOpEnableEXT       cmd_set_logic_op_enable;
+    PFN_vkCmdSetLogicOpEXT             cmd_set_logic_op;
+    PFN_vkCmdSetProvokingVertexModeEXT cmd_set_provoking_vertex_mode;
+    PFN_vkCmdSetSampleMaskEXT          cmd_set_sample_mask;
 } gm_draw_dyn_procs_t;
 
 typedef struct {
@@ -76,6 +84,22 @@ typedef struct {
     VkPrimitiveTopology      topology;
     VkBool32                 prim_restart;
     bool                     topo_emitted;
+    bool                     prim_restart_override;
+    bool                     prim_restart_user;
+
+    VkBool32                 logic_op_enable;
+    VkLogicOp                logic_op;
+    bool                     logic_op_active;
+    bool                     logic_op_emitted;
+
+    VkProvokingVertexModeEXT provoking_vertex_mode;
+    bool                     provoking_vertex_active;
+    bool                     provoking_vertex_emitted;
+
+    VkSampleCountFlagBits    sample_mask_samples;
+    uint32_t                 sample_mask_val;
+    bool                     sample_mask_active;
+    bool                     sample_mask_emitted;
 
     /* Per-encoder emission vs elision counters. */
     uint64_t                 vk_dyn_emitted;
@@ -100,6 +124,54 @@ void gm_draw_dirty_set_blend_constants(gm_draw_dirty_t *dd, const float rgba[4])
 void gm_draw_dirty_set_stencil_ref(gm_draw_dirty_t *dd, uint32_t front_ref, uint32_t back_ref);
 void gm_draw_dirty_set_depth_stencil(gm_draw_dirty_t *dd, const gm_depth_stencil_state_t *ds_or_null);
 void gm_draw_dirty_set_topology(gm_draw_dirty_t *dd, VkPrimitiveTopology topo);
+void gm_draw_dirty_set_primitive_restart(gm_draw_dirty_t *dd, bool enabled, bool override_on);
+void gm_draw_dirty_set_logic_op(gm_draw_dirty_t *dd, bool enable, VkLogicOp op, bool active);
+void gm_draw_dirty_set_provoking_vertex(gm_draw_dirty_t *dd, VkProvokingVertexModeEXT mode, bool active);
+void gm_draw_dirty_set_sample_mask(gm_draw_dirty_t *dd, VkSampleCountFlagBits samples,
+                                     uint32_t mask, bool active);
+
+/* Map Metal/D3D logicOperation low-4-bit enum to Vulkan VkLogicOp. */
+static inline VkLogicOp gm_metal_logic_op_to_vk(uint32_t mtl_op) {
+    static const VkLogicOp k_map[16] = {
+        VK_LOGIC_OP_CLEAR,         /* 0 */
+        VK_LOGIC_OP_SET,           /* 1 */
+        VK_LOGIC_OP_COPY,          /* 2 */
+        VK_LOGIC_OP_COPY_INVERTED, /* 3 */
+        VK_LOGIC_OP_NO_OP,         /* 4 */
+        VK_LOGIC_OP_INVERT,        /* 5 */
+        VK_LOGIC_OP_AND,           /* 6 */
+        VK_LOGIC_OP_NAND,          /* 7 */
+        VK_LOGIC_OP_OR,            /* 8 */
+        VK_LOGIC_OP_NOR,           /* 9 */
+        VK_LOGIC_OP_XOR,           /* 10 */
+        VK_LOGIC_OP_EQUIVALENT,    /* 11 */
+        VK_LOGIC_OP_AND_REVERSE,   /* 12 */
+        VK_LOGIC_OP_AND_INVERTED,  /* 13 */
+        VK_LOGIC_OP_OR_REVERSE,    /* 14 */
+        VK_LOGIC_OP_OR_INVERTED,   /* 15 */
+    };
+    return k_map[mtl_op & 0xFu];
+}
+
+/* Compute effective Vulkan sample mask from Metal sampleMask + sampleCoverage + sampleCoverageInvert. */
+static inline uint32_t gm_metal_compute_sample_mask(uint32_t samples, uint64_t sample_mask,
+                                                    float coverage, bool coverage_invert) {
+    if (samples == 0u) samples = 1u;
+    if (samples > 32u) samples = 32u;
+    const uint32_t all_bits = (samples >= 32u) ? 0xFFFFFFFFu : ((1u << samples) - 1u);
+    uint32_t mask = (uint32_t)(sample_mask & (uint64_t)all_bits);
+    if (isnan(coverage)) coverage = 0.0f;
+    if (coverage < 0.0f) coverage = 0.0f;
+    if (coverage > 1.0f) coverage = 1.0f;
+    if (coverage < 1.0f || coverage_invert) {
+        uint32_t cov_cnt = (uint32_t)(coverage * (float)samples + 0.5f);
+        if (cov_cnt > samples) cov_cnt = samples;
+        uint32_t cov_mask = (cov_cnt == 0u) ? 0u : ((cov_cnt >= 32u) ? 0xFFFFFFFFu : ((1u << cov_cnt) - 1u));
+        if (coverage_invert) cov_mask = (~cov_mask) & all_bits;
+        mask &= cov_mask;
+    }
+    return mask;
+}
 
 /* Emit only the dynamic-state Vulkan commands marked dirty; returns emitted command count. */
 uint32_t gm_draw_dirty_flush(gm_draw_dirty_t *dd,

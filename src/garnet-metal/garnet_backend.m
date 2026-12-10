@@ -1434,6 +1434,27 @@ static void gm_resolve_device_ext_procs(gm_vk_device_t *d) {
     } else {
         RDNA4R.cmdSetDepthClampEnable = NULL;
     }
+    if (d->feats.eds2_logic_op) {
+        GM_GDPA_FIELD(RDNA4R.cmdSetLogicOp, "vkCmdSetLogicOpEXT");
+        if (!RDNA4R.cmdSetLogicOp) GM_GDPA_FIELD(RDNA4R.cmdSetLogicOp, "vkCmdSetLogicOp");
+    } else {
+        RDNA4R.cmdSetLogicOp = NULL;
+    }
+    if (d->feats.eds3_logic_op_enable) {
+        GM_GDPA_FIELD(RDNA4R.cmdSetLogicOpEnable, "vkCmdSetLogicOpEnableEXT");
+    } else {
+        RDNA4R.cmdSetLogicOpEnable = NULL;
+    }
+    if (d->feats.eds3_sample_mask) {
+        GM_GDPA_FIELD(RDNA4R.cmdSetSampleMask, "vkCmdSetSampleMaskEXT");
+    } else {
+        RDNA4R.cmdSetSampleMask = NULL;
+    }
+    if (d->feats.eds3_provoking_vertex_mode) {
+        GM_GDPA_FIELD(RDNA4R.cmdSetProvokingVertexMode, "vkCmdSetProvokingVertexModeEXT");
+    } else {
+        RDNA4R.cmdSetProvokingVertexMode = NULL;
+    }
     GM_GDPA_FIELD(RDNA4R.cmdSetDepthTestEnable, "vkCmdSetDepthTestEnable");
     if (!RDNA4R.cmdSetDepthTestEnable) GM_GDPA_FIELD(RDNA4R.cmdSetDepthTestEnable, "vkCmdSetDepthTestEnableEXT");
     GM_GDPA_FIELD(rdna4_vkCmdSetDepthWriteEnable, "vkCmdSetDepthWriteEnable");
@@ -1538,6 +1559,15 @@ static void gm_sync_radv_facade_from_core(void) {
     RDNA4R.dynamicRenderingLocalRead = f->dynamic_rendering_local_read ? YES : NO;
     RDNA4R.shaderObject = f->shader_object ? YES : NO;
     RDNA4R.extendedDynamicState3 = f->extended_dynamic_state3 ? YES : NO;
+    RDNA4R.logicOp = f->logic_op ? YES : NO;
+    RDNA4R.eds2LogicOp = f->eds2_logic_op ? YES : NO;
+    RDNA4R.eds3LogicOpEnable = f->eds3_logic_op_enable ? YES : NO;
+    RDNA4R.eds3SampleMask = f->eds3_sample_mask ? YES : NO;
+    RDNA4R.eds3ProvokingVertexMode = f->eds3_provoking_vertex_mode ? YES : NO;
+    RDNA4R.provokingVertex = f->provoking_vertex ? YES : NO;
+    RDNA4R.provokingVertexLast = f->provoking_vertex_last ? YES : NO;
+    RDNA4R.customBorderColors = f->custom_border_colors ? YES : NO;
+    RDNA4R.customBorderColorWithoutFormat = f->custom_border_color_without_format ? YES : NO;
     RDNA4R.descriptorBuffer = f->descriptor_buffer ? YES : NO;
     RDNA4R.pipelineBinary = f->pipeline_binary ? YES : NO;
     RDNA4R.variablePointers = f->variable_pointers ? YES : NO;

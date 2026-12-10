@@ -418,6 +418,9 @@ typedef struct gm_vk_dispatch {
     PFN_vkCmdSetAlphaToCoverageEnableEXT             cmd_set_alpha_to_coverage_enable;
     PFN_vkCmdSetAlphaToOneEnableEXT                  cmd_set_alpha_to_one_enable;
     PFN_vkCmdSetLogicOpEnableEXT                     cmd_set_logic_op_enable;
+    PFN_vkCmdSetProvokingVertexModeEXT               cmd_set_provoking_vertex_mode;
+    /* VK_EXT_extended_dynamic_state2 */
+    PFN_vkCmdSetLogicOpEXT                           cmd_set_logic_op;
     /* VK_EXT_descriptor_buffer */
     PFN_vkGetDescriptorSetLayoutSizeEXT              get_descriptor_set_layout_size;
     PFN_vkGetDescriptorSetLayoutBindingOffsetEXT     get_descriptor_set_layout_binding_offset;

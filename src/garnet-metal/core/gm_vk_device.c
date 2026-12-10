@@ -626,6 +626,11 @@ static void gm_vk_resolve_device_procs(gm_vk_dispatch_t *vk, VkInstance inst, Vk
                "vkCmdSetAlphaToOneEnableEXT");
     GM_RES_DEV(cmd_set_logic_op_enable, PFN_vkCmdSetLogicOpEnableEXT,
                "vkCmdSetLogicOpEnableEXT");
+    GM_RES_DEV(cmd_set_provoking_vertex_mode, PFN_vkCmdSetProvokingVertexModeEXT,
+               "vkCmdSetProvokingVertexModeEXT");
+    /* VK_EXT_extended_dynamic_state2 */
+    GM_RES_DEV_ALT(cmd_set_logic_op, PFN_vkCmdSetLogicOpEXT,
+                   "vkCmdSetLogicOpEXT", "vkCmdSetLogicOp");
     /* VK_EXT_descriptor_buffer */
     GM_RES_DEV(get_descriptor_set_layout_size, PFN_vkGetDescriptorSetLayoutSizeEXT,
                "vkGetDescriptorSetLayoutSizeEXT");
@@ -1029,6 +1034,15 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     VkPhysicalDeviceMaintenance5FeaturesKHR maint5_avail = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR,
     };
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT,
+    };
+    VkPhysicalDeviceProvokingVertexFeaturesEXT pv_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+    };
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT cbc_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
+    };
     struct {
         VkStructureType sType;
         void *pNext;
@@ -1082,6 +1096,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_AVAIL(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, vdiv_avail);
     GM_CHAIN_AVAIL(VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME, split_bar_avail);
     GM_CHAIN_AVAIL(VK_KHR_MAINTENANCE_5_EXTENSION_NAME, maint5_avail);
+    GM_CHAIN_AVAIL(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME, eds2_avail);
+    GM_CHAIN_AVAIL(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, pv_avail);
+    GM_CHAIN_AVAIL(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, cbc_avail);
     GM_CHAIN_AVAIL("VK_AMDX_multi_level_acceleration_structure", mlas_avail);
     #undef GM_CHAIN_AVAIL
 
@@ -1127,6 +1144,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     bool ext_sample_loc = false, ext_pipe_rob = false, ext_vdiv = false, ext_drm_mod = false;
     bool ext_split_bar = false, ext_mem_budget = false, ext_maint5 = false, ext_mlas = false;
     bool ext_def_host = false, ext_pipe_lib = false;
+    bool ext_eds2 = false, ext_pv = false, ext_cbc = false;
 
     #define GM_TRY_EXT(NAME, FLAG, COND) do { \
         if ((COND) && avail && gm_vk_has_ext(avail, ext_cnt, (NAME)) && \
@@ -1223,6 +1241,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, ext_eds3,
                eds3_avail.extendedDynamicState3PolygonMode != VK_FALSE ||
                eds3_avail.extendedDynamicState3DepthClampEnable != VK_FALSE ||
+               eds3_avail.extendedDynamicState3LogicOpEnable != VK_FALSE ||
+               eds3_avail.extendedDynamicState3SampleMask != VK_FALSE ||
+               eds3_avail.extendedDynamicState3ProvokingVertexMode != VK_FALSE ||
                (so_want && eds3_full_hw_ok));
     GM_TRY_EXT(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, ext_bary,
                bary_avail.fragmentShaderBarycentric != VK_FALSE);
@@ -1253,6 +1274,13 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                vdiv_avail.vertexAttributeInstanceRateDivisor != VK_FALSE);
     GM_TRY_EXT(VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME, ext_split_bar,
                split_bar_avail.shaderSplitBarrier != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME, ext_eds2,
+               eds2_avail.extendedDynamicState2 != VK_FALSE ||
+               eds2_avail.extendedDynamicState2LogicOp != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, ext_pv,
+               pv_avail.provokingVertexLast != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, ext_cbc,
+               cbc_avail.customBorderColors != VK_FALSE);
     #undef GM_TRY_EXT
 
     /* Enable mandatory Vulkan 1.0/1.1/1.2/1.3 & extension features whenever hardware supports them. */
@@ -1334,10 +1362,11 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .extendedDynamicState3ColorBlendEquation     = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3ColorBlendEquation : VK_FALSE,
         .extendedDynamicState3ColorWriteMask         = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3ColorWriteMask : VK_FALSE,
         .extendedDynamicState3RasterizationSamples   = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3RasterizationSamples : VK_FALSE,
-        .extendedDynamicState3SampleMask             = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3SampleMask : VK_FALSE,
+        .extendedDynamicState3SampleMask             = ext_eds3 ? eds3_avail.extendedDynamicState3SampleMask : VK_FALSE,
         .extendedDynamicState3AlphaToCoverageEnable  = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3AlphaToCoverageEnable : VK_FALSE,
         .extendedDynamicState3AlphaToOneEnable       = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3AlphaToOneEnable : VK_FALSE,
-        .extendedDynamicState3LogicOpEnable          = (ext_eds3 && so_want) ? eds3_avail.extendedDynamicState3LogicOpEnable : VK_FALSE,
+        .extendedDynamicState3LogicOpEnable          = ext_eds3 ? eds3_avail.extendedDynamicState3LogicOpEnable : VK_FALSE,
+        .extendedDynamicState3ProvokingVertexMode    = ext_eds3 ? eds3_avail.extendedDynamicState3ProvokingVertexMode : VK_FALSE,
         .extendedDynamicState3SampleLocationsEnable  = (ext_eds3 && so_want && ext_sample_loc) ? eds3_avail.extendedDynamicState3SampleLocationsEnable : VK_FALSE,
     };
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR dr_lr_en = {
@@ -1489,6 +1518,25 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .sType = (VkStructureType)1000648000u,
         .multiLevelAccelerationStructure = ext_mlas ? mlas_avail.multiLevelAccelerationStructure : VK_FALSE,
     };
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT eds2_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT,
+        .extendedDynamicState2 = ext_eds2 ? eds2_avail.extendedDynamicState2 : VK_FALSE,
+        .extendedDynamicState2LogicOp = ext_eds2 ? eds2_avail.extendedDynamicState2LogicOp : VK_FALSE,
+        .extendedDynamicState2PatchControlPoints =
+            ext_eds2 ? eds2_avail.extendedDynamicState2PatchControlPoints : VK_FALSE,
+    };
+    VkPhysicalDeviceProvokingVertexFeaturesEXT pv_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+        .provokingVertexLast = ext_pv ? pv_avail.provokingVertexLast : VK_FALSE,
+        .transformFeedbackPreservesProvokingVertex =
+            ext_pv ? pv_avail.transformFeedbackPreservesProvokingVertex : VK_FALSE,
+    };
+    VkPhysicalDeviceCustomBorderColorFeaturesEXT cbc_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
+        .customBorderColors = ext_cbc ? cbc_avail.customBorderColors : VK_FALSE,
+        .customBorderColorWithoutFormat =
+            ext_cbc ? cbc_avail.customBorderColorWithoutFormat : VK_FALSE,
+    };
 
     void **en_tail = &vk13_en.pNext;
     #define GM_CHAIN_EN(COND, VAR) do { \
@@ -1529,6 +1577,9 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_EN(ext_pipe_rob, pipe_rob_en);
     GM_CHAIN_EN(ext_vdiv, vdiv_en);
     GM_CHAIN_EN(ext_split_bar, split_bar_en);
+    GM_CHAIN_EN(ext_eds2, eds2_en);
+    GM_CHAIN_EN(ext_pv, pv_en);
+    GM_CHAIN_EN(ext_cbc, cbc_en);
     #undef GM_CHAIN_EN
 
     /* Optional Vulkan Video decode/encode queue sharing for libgarnetvt (non-WS, non-killed). */
@@ -1705,6 +1756,17 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->feats.eds3_polygon_mode                = ext_eds3 && eds3_en.extendedDynamicState3PolygonMode != VK_FALSE;
     d->feats.eds3_depth_clamp_enable          = ext_eds3 && eds3_en.extendedDynamicState3DepthClampEnable != VK_FALSE;
     d->feats.eds3_sample_locations_enable     = ext_eds3 && eds3_en.extendedDynamicState3SampleLocationsEnable != VK_FALSE;
+    d->feats.eds3_logic_op_enable             = ext_eds3 && eds3_en.extendedDynamicState3LogicOpEnable != VK_FALSE;
+    d->feats.eds3_sample_mask                 = ext_eds3 && eds3_en.extendedDynamicState3SampleMask != VK_FALSE;
+    d->feats.eds3_provoking_vertex_mode       = ext_eds3 && eds3_en.extendedDynamicState3ProvokingVertexMode != VK_FALSE;
+    d->feats.extended_dynamic_state2          = ext_eds2 && eds2_en.extendedDynamicState2 != VK_FALSE;
+    d->feats.eds2_logic_op                    = ext_eds2 && eds2_en.extendedDynamicState2LogicOp != VK_FALSE;
+    d->feats.logic_op                         = core10_en.logicOp != VK_FALSE;
+    d->feats.provoking_vertex                 = ext_pv;
+    d->feats.provoking_vertex_last            = ext_pv && pv_en.provokingVertexLast != VK_FALSE;
+    d->feats.custom_border_colors             = ext_cbc && cbc_en.customBorderColors != VK_FALSE;
+    d->feats.custom_border_color_without_format =
+        ext_cbc && cbc_en.customBorderColorWithoutFormat != VK_FALSE;
     d->feats.depth_bounds                     = core10_en.depthBounds != VK_FALSE;
     d->feats.fragment_shader_barycentric      = ext_bary && bary_en.fragmentShaderBarycentric != VK_FALSE;
     d->feats.null_descriptor                  = ext_rob2 && rob2_en.nullDescriptor != VK_FALSE;

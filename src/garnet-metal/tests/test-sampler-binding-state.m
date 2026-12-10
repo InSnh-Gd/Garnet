@@ -823,8 +823,8 @@ static void testDescriptorMapping(void) {
                 "address mode mapping");
             if ((MTLSamplerAddressMode)mode == MTLSamplerAddressModeClampToZero)
                 require(createInfos[0].borderColor ==
-                    VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
-                    "ClampToZero did not force transparent black");
+                    VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+                    "ClampToZero must preserve explicit borderColor");
             if ((MTLSamplerAddressMode)mode == MTLSamplerAddressModeClampToBorderColor)
                 require(createInfos[0].borderColor ==
                     VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,

@@ -107,6 +107,16 @@ typedef struct {
     bool eds3_polygon_mode;
     bool eds3_depth_clamp_enable;
     bool eds3_sample_locations_enable;
+    bool eds3_logic_op_enable;
+    bool eds3_sample_mask;
+    bool eds3_provoking_vertex_mode;
+    bool extended_dynamic_state2;
+    bool eds2_logic_op;
+    bool logic_op;
+    bool provoking_vertex;
+    bool provoking_vertex_last;
+    bool custom_border_colors;
+    bool custom_border_color_without_format;
     bool depth_bounds;
     bool fragment_shader_barycentric;
     bool draw_indirect_count;

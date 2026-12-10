@@ -515,7 +515,10 @@ static void test_bicubic_int_channels_set0_push_retire_and_int_sampler(void) {
     sc.border = 1;
     assert(rdna4_sampler_info_integer(&sc, 1, &sci) == NULL);
     assert(sci.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK);
-    sc.as = 4; /* ClampToZero overrides opaque white/black -> INT_TRANSPARENT_BLACK */
+    sc.as = 4; /* ClampToZero preserves opaque black rather than overriding it */
+    assert(rdna4_sampler_info_integer(&sc, 1, &sci) == NULL);
+    assert(sci.borderColor == VK_BORDER_COLOR_INT_OPAQUE_BLACK);
+    sc.border = 0; /* Explicit transparent black -> INT_TRANSPARENT_BLACK */
     assert(rdna4_sampler_info_integer(&sc, 1, &sci) == NULL);
     assert(sci.borderColor == VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
 }

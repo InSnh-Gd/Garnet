@@ -188,6 +188,17 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     }
 }
 
+@protocol GMPrivateSamplerDescriptorSPI <NSObject>
+@optional
+- (NSUInteger)borderColorSPI;
+- (uint32_t)customBorderColorValue_0;
+- (uint32_t)customBorderColorValue_1;
+- (uint32_t)customBorderColorValue_2;
+- (uint32_t)customBorderColorValue_3;
+- (BOOL)forceSeamsOnCubemapFiltering;
+- (float)lodBias;
+@end
+
 @implementation RDNA4SamplerState {
     VkSampler _smpAlt;
     VkSampler _smpAltCmp;
@@ -204,6 +215,29 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     _dev = dev;
     _lbl = [d.label copy];
     _supportArgumentBuffers = [d respondsToSelector:@selector(supportArgumentBuffers)] ? d.supportArgumentBuffers : NO;
+    NSUInteger bColor = (NSUInteger)d.borderColor;
+    NSUInteger bColorSPI = [d respondsToSelector:@selector(borderColorSPI)]
+        ? ((NSUInteger (*)(id, SEL))objc_msgSend)(d, @selector(borderColorSPI))
+        : bColor;
+    BOOL useCustomBorder = (bColor == 3u || bColorSPI == 3u);
+    uint8_t resolvedBorder = useCustomBorder ? 3u : (uint8_t)(bColor != 0u ? bColor : bColorSPI);
+    BOOL forceSeams = [d respondsToSelector:@selector(forceSeamsOnCubemapFiltering)]
+        ? ((BOOL (*)(id, SEL))objc_msgSend)(d, @selector(forceSeamsOnCubemapFiltering))
+        : NO;
+    float mipBias = [d respondsToSelector:@selector(lodBias)]
+        ? ((float (*)(id, SEL))objc_msgSend)(d, @selector(lodBias))
+        : 0.0f;
+    uint32_t cbc[4] = { 0u, 0u, 0u, 0u };
+    if (useCustomBorder) {
+        if ([d respondsToSelector:@selector(customBorderColorValue_0)])
+            cbc[0] = ((uint32_t (*)(id, SEL))objc_msgSend)(d, @selector(customBorderColorValue_0));
+        if ([d respondsToSelector:@selector(customBorderColorValue_1)])
+            cbc[1] = ((uint32_t (*)(id, SEL))objc_msgSend)(d, @selector(customBorderColorValue_1));
+        if ([d respondsToSelector:@selector(customBorderColorValue_2)])
+            cbc[2] = ((uint32_t (*)(id, SEL))objc_msgSend)(d, @selector(customBorderColorValue_2));
+        if ([d respondsToSelector:@selector(customBorderColorValue_3)])
+            cbc[3] = ((uint32_t (*)(id, SEL))objc_msgSend)(d, @selector(customBorderColorValue_3));
+    }
     _key = (gm_sampler_key_t){
         .min_filter = (uint8_t)d.minFilter,
         .mag_filter = (uint8_t)d.magFilter,
@@ -211,12 +245,16 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
         .s_addr = (uint8_t)d.sAddressMode,
         .t_addr = (uint8_t)d.tAddressMode,
         .r_addr = (uint8_t)d.rAddressMode,
-        .border_color = (uint8_t)d.borderColor,
+        .border_color = resolvedBorder,
         .normalized_coords = d.normalizedCoordinates ? 1u : 0u,
         .compare_func = (uint8_t)d.compareFunction,
         .max_anisotropy = (uint8_t)(d.maxAnisotropy ? d.maxAnisotropy : 1u),
+        .custom_border = useCustomBorder ? 1u : 0u,
+        .force_seams_cubemap = forceSeams ? 1u : 0u,
         .lod_min_clamp = d.lodMinClamp,
         .lod_max_clamp = d.lodMaxClamp,
+        .mip_lod_bias = mipBias,
+        .custom_border_color = { cbc[0], cbc[1], cbc[2], cbc[3] },
     };
     if (RDNA4R.ok) {
         if (!gm_sampler_acquire_triad(&_key, &_smp, &_smpCmp, &_smpInt)) return nil;
@@ -296,8 +334,8 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     return self;
 }
 
-- (RDNA4SamplerState *)rdna4BindingWithLODMinClamp:(float)a lodMaxClamp:(float)b error:(NSError **)err {
-    if (gm_sampler_lod_clamp_is_noop(&_key, a, b)) return self;
+- (RDNA4SamplerState *)rdna4BindingWithLODMinClamp:(float)a lodMaxClamp:(float)b lodBias:(float)bias error:(NSError **)err {
+    if (gm_sampler_lod_clamp_bias_is_noop(&_key, a, b, bias)) return self;
     RDNA4SamplerState *v = [[RDNA4SamplerState alloc] init];
     if (!v) {
         if (err) *err = rdna4_err(70, @"out of memory allocating sampler LOD variant");
@@ -309,6 +347,7 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
     v->_key = _key;
     v->_key.lod_min_clamp = a;
     v->_key.lod_max_clamp = b;
+    v->_key.mip_lod_bias = bias;
     if (RDNA4R.ok) {
         if (!gm_sampler_acquire_triad(&v->_key, &v->_smp, &v->_smpCmp, &v->_smpInt)) {
             if (err) *err = rdna4_err(70, @"failed to create LOD-clamped Vulkan sampler");
@@ -316,6 +355,10 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
         }
     }
     return v;
+}
+
+- (RDNA4SamplerState *)rdna4BindingWithLODMinClamp:(float)a lodMaxClamp:(float)b error:(NSError **)err {
+    return [self rdna4BindingWithLODMinClamp:a lodMaxClamp:b lodBias:_key.mip_lod_bias error:err];
 }
 
 @end
