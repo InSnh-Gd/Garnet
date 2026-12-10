@@ -388,7 +388,8 @@ void strip_managed_ddc_params(IOService *target) {
     existingObj->release();
 }
 
-void publish_params_to_display(HeadSlot &h, bool includeCapabilityTag = true) {
+void publish_params_to_display(HeadSlot &h, bool includeCapabilityTag = true,
+                               bool forceRepublish = false) {
     IOLock *lk = ensure_head_lock(h);
     if (!lk) return;
 
@@ -409,7 +410,7 @@ void publish_params_to_display(HeadSlot &h, bool includeCapabilityTag = true) {
                 disp->retain();
                 clearStaleEdm = true;
             }
-        } else if (!h.paramsPublished || snap.signature != h.paramsSignature) {
+        } else if (forceRepublish || !h.paramsPublished || snap.signature != h.paramsSignature) {
             disp = h.display;
             disp->retain();
             tagEdm = includeCapabilityTag && h.policy.edmCapabilityTag &&
@@ -460,8 +461,7 @@ void publish_params_to_display(HeadSlot &h, bool includeCapabilityTag = true) {
         }
         if (published) {
             IOLockLock(lk);
-            if (h.display == disp &&
-                rdna4ddc::snapshot_verified_params(h.ddc).signature == snap.signature) {
+            if (h.display == disp) {
                 h.paramsPublished = true;
                 h.paramsSignature = snap.signature;
             }
@@ -689,6 +689,7 @@ void ddc_worker_trampoline(thread_call_param_t p0, thread_call_param_t) {
             }
             IOLockLock(io);
             const bool ready = wait_for_ddc_slot(h) && !h.quiesce.is_stopping();
+            bool needSyncDisplay = false;
             if (ready) {
                 const rdna4ddc::XferStatus st =
                     rdna4dcn::ddc_set_vcp(bus, pw.vcp, pw.wireValue);
@@ -696,9 +697,17 @@ void ddc_worker_trampoline(thread_call_param_t p0, thread_call_param_t) {
                 IOLockLock(lk);
                 h.ddc.complete_write(pw, st, doneMs);
                 h.pacing.after_set_vcp(doneMs);
+                const rdna4ddc::VerifiedParamsSnapshot snap =
+                    rdna4ddc::snapshot_verified_params(h.ddc);
+                needSyncDisplay = rdna4ddc::post_write_needs_display_sync(
+                    h.display != nullptr, h.policy.ddcParamHandlerEnabled,
+                    snap.hasAny, h.paramsPublished, h.paramsSignature, snap.signature);
                 IOLockUnlock(lk);
             }
             IOLockUnlock(io);
+            if (needSyncDisplay && !h.quiesce.is_stopping()) {
+                publish_params_to_display(h, /*includeCapabilityTag=*/false);
+            }
             if (!ready) break;
             continue;
         }
@@ -940,22 +949,51 @@ bool param_handler_do_integer_set(uint32_t headIndex, OSDictionary *params,
     else if (paramName == display_key_audio_mute()) pid = rdna4ddc::kParamAudioMute;
     else return false;
 
+    IOService *disp = nullptr;
     uint16_t clamped = 0u;
     uint32_t newSig = 0u;
+    bool wasPublished = false;
+    bool secondaryParamChanged = false;
     IOLockLock(lk);
+    const uint16_t prevMuteVal = h.ddc.ch[rdna4ddc::kParamAudioMute].cachedValue;
     const bool accepted = h.ddc.request_set_param(pid, value, nowMs, &clamped);
     if (accepted) {
         newSig = rdna4ddc::snapshot_verified_params(h.ddc).signature;
+        wasPublished = h.paramsPublished;
+        secondaryParamChanged =
+            (pid != rdna4ddc::kParamAudioMute) &&
+            (h.ddc.ch[rdna4ddc::kParamAudioMute].cachedValue != prevMuteVal);
+        if (h.display) {
+            disp = h.display;
+            disp->retain();
+        }
     }
     IOLockUnlock(lk);
 
     if (!accepted) return false;
-    if (params && display_set_parameter(params, paramName, static_cast<SInt32>(clamped))) {
+
+    bool liveParamsMatched = false;
+    if (disp) {
+        if (const OSSymbol *paramsKey = display_key_parameters()) {
+            if (OSObject *liveObj = disp->copyProperty(paramsKey)) {
+                liveParamsMatched = (params != nullptr && liveObj == params);
+                liveObj->release();
+            }
+        }
+        disp->release();
+    }
+
+    const bool updatedInPlace =
+        params && display_set_parameter(params, paramName, static_cast<SInt32>(clamped));
+    if (!rdna4ddc::do_integer_set_needs_republish(updatedInPlace, liveParamsMatched,
+                                                  wasPublished, secondaryParamChanged)) {
         IOLockLock(lk);
         if (h.paramsPublished && rdna4ddc::snapshot_verified_params(h.ddc).signature == newSig) {
             h.paramsSignature = newSig;
         }
         IOLockUnlock(lk);
+    } else {
+        publish_params_to_display(h, /*includeCapabilityTag=*/false, /*forceRepublish=*/true);
     }
     schedule_head_worker(h, 0u);
     return true;
