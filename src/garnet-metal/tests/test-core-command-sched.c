@@ -840,6 +840,90 @@ static void test_event_seg_plan_ios_import_and_rpbuf_size(void) {
     free(cbuf);
 }
 
+static void test_targeted_indirect_compute_barrier_and_source_pins(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mv.enable_all_v14_features = true;
+    mock_vk_bind_current(&mv);
+
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 256ull,
+        .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    };
+    VkBuffer ind_buf = VK_NULL_HANDLE;
+    assert(vk.create_buffer(dev.dev, &bci, NULL, &ind_buf) == VK_SUCCESS);
+    assert(ind_buf != VK_NULL_HANDLE);
+    VkCommandBuffer cmd = (VkCommandBuffer)(uintptr_t)0xabcdu;
+
+    /* 1. dirty=0 early-out emits no barrier. */
+    gm_cb_emit_compute_barrier(&dev, cmd, 0u, false, true, ind_buf, 64ull, 12ull);
+    assert(mv.barrier2_calls == 0u && mv.barrier_calls == 0u);
+
+    /* 2. Targeted indirect compute dispatch keeps global VkMemoryBarrier2 strictly
+     * COMPUTE_SHADER -> COMPUTE_SHADER and puts DRAW_INDIRECT on the 12-byte buffer slice. */
+    gm_cb_emit_compute_barrier(&dev, cmd, GM_SEG_DIRTY_COMPUTE, false, true, ind_buf, 64ull, 12ull);
+    assert(mv.barrier2_calls == 1u);
+    assert(mv.last_barrier2_mem_count == 1u);
+    assert(mv.last_barrier2_buf_count == 1u);
+    assert(mv.last_barrier2_src_stage == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(mv.last_barrier2_src_access == VK_ACCESS_2_SHADER_WRITE_BIT);
+    assert(mv.last_barrier2_dst_stage == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert((mv.last_barrier2_dst_stage & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) == 0ull);
+    assert(mv.last_barrier2_dst_access ==
+           (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_UNIFORM_READ_BIT));
+    assert(mv.last_barrier2_buf == ind_buf);
+    assert(mv.last_barrier2_buf_offset == 64ull);
+    assert(mv.last_barrier2_buf_size == 12ull);
+    assert(mv.last_barrier2_buf_src_stage == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    assert(mv.last_barrier2_buf_src_access == VK_ACCESS_2_SHADER_WRITE_BIT);
+    assert(mv.last_barrier2_buf_dst_stage == VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
+    assert(mv.last_barrier2_buf_dst_access == VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+
+    /* 3. Missing indirect buffer falls back to global DRAW_INDIRECT cleanly. */
+    gm_cb_emit_compute_barrier(&dev, cmd, GM_SEG_DIRTY_COMPUTE | GM_SEG_DIRTY_TRANSFER,
+                               true, true, VK_NULL_HANDLE, 0ull, 0ull);
+    assert(mv.barrier2_calls == 2u);
+    assert(mv.last_barrier2_mem_count == 1u);
+    assert(mv.last_barrier2_buf_count == 0u);
+    assert((mv.last_barrier2_dst_stage & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) != 0ull);
+    assert((mv.last_barrier2_dst_access & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) != 0ull);
+
+    vk.destroy_buffer(dev.dev, ind_buf, NULL);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+
+    /* 4. Source pin checks in garnet_compute_blit_encoder.m:
+     * indirectBuf forwarded, tgCount:_slots.tg_count used (no tgCount:32u), logAddr guarded. */
+    FILE *efp = fopen("../garnet_compute_blit_encoder.m", "rb");
+    if (!efp) efp = fopen("src/garnet-metal/garnet_compute_blit_encoder.m", "rb");
+    assert(efp != NULL);
+    assert(fseek(efp, 0, SEEK_END) == 0);
+    long elen = ftell(efp);
+    assert(elen > 0);
+    rewind(efp);
+    char *ebuf = (char *)malloc((size_t)elen + 1u);
+    assert(ebuf != NULL);
+    assert(fread(ebuf, 1u, (size_t)elen, efp) == (size_t)elen);
+    ebuf[elen] = '\0';
+    fclose(efp);
+    assert(strstr(ebuf, "indirectBuf:indBuf") != NULL);
+    assert(strstr(ebuf, "indirectOff:indOff") != NULL);
+    assert(strstr(ebuf, "tgCount:_slots.tg_count") != NULL);
+    assert(strstr(ebuf, "tgCount:32u") == NULL);
+    assert(strstr(ebuf, "plan->uses_shader_log ? gm_cb_log_buffer_addr(_cb) : 0ull") != NULL);
+    free(ebuf);
+}
+
 int main(void) {
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
@@ -849,6 +933,7 @@ int main(void) {
     test_cross_queue_out_of_order_retire_no_uaf_and_serial_watermark();
     test_empty_cb_skip_and_ext_timeline_waits();
     test_event_seg_plan_ios_import_and_rpbuf_size();
+    test_targeted_indirect_compute_barrier_and_source_pins();
     puts("PASS test-core-command-sched");
     return 0;
 }

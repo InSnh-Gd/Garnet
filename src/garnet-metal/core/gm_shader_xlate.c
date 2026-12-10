@@ -606,6 +606,13 @@ uint32_t gm_spv_readonly_compute_slots(const uint32_t *words, size_t bytes,
 
 /* ---- Tier-2 In-Memory Shader Cache ---- */
 
+struct gm_mc_parsed_v4 {
+    rdna4x_v4_bind_plan_t bind_plan;
+    bool                  needs_json_dict;
+    bool                  has_ro_slots;
+    uint32_t              ro_slots;
+};
+
 void gm_xlate_memcache_init(gm_xlate_memcache_t *mc, size_t cap_bytes) {
     if (!mc) return;
     memset(mc, 0, sizeof(*mc));
@@ -621,6 +628,7 @@ void gm_xlate_memcache_destroy(gm_xlate_memcache_t *mc) {
         gm_mc_node_t *nxt = cur->next;
         free(cur->spv);
         free(cur->meta);
+        free(cur->parsed_v4);
         free(cur);
         cur = nxt;
     }
@@ -646,6 +654,7 @@ static void gm_mc_evict_lru_locked(gm_xlate_memcache_t *mc, size_t need) {
         mc->used_bytes = (mc->used_bytes >= sz) ? (mc->used_bytes - sz) : 0u;
         free(v->spv);
         free(v->meta);
+        free(v->parsed_v4);
         free(v);
     }
 }
@@ -676,6 +685,8 @@ int gm_xlate_memcache_put(gm_xlate_memcache_t *mc, const char *sha,
             mc->used_bytes = (mc->used_bytes >= old_sz) ? (mc->used_bytes - old_sz) : 0u;
             free(n->spv);
             free(n->meta);
+            free(n->parsed_v4);
+            n->parsed_v4 = NULL;
             n->spv = spv_copy;
             n->spv_len = spv_len;
             n->meta = meta_copy;
@@ -722,28 +733,149 @@ int gm_xlate_memcache_get(gm_xlate_memcache_t *mc, const char *sha,
     for (gm_mc_node_t *n = mc->head; n; n = n->next) {
         if (strcmp(n->sha, sha) == 0) {
             n->lru = ++mc->seq;
-            uint8_t *sc = (uint8_t *)malloc(n->spv_len);
-            uint8_t *mc_b = n->meta_len ? (uint8_t *)malloc(n->meta_len + 1u) : NULL;
-            if (!sc || (n->meta_len && !mc_b)) {
+            uint8_t *sc = out_spv ? (uint8_t *)malloc(n->spv_len) : NULL;
+            uint8_t *mc_b = (out_meta && n->meta_len) ? (uint8_t *)malloc(n->meta_len + 1u) : NULL;
+            if ((out_spv && !sc) || (out_meta && n->meta_len && !mc_b)) {
                 free(sc);
                 free(mc_b);
                 gm_fast_mutex_unlock(&mc->mu);
                 return -ENOMEM;
             }
-            memcpy(sc, n->spv, n->spv_len);
-            if (n->meta_len) {
+            if (sc) memcpy(sc, n->spv, n->spv_len);
+            if (mc_b && n->meta_len) {
                 memcpy(mc_b, n->meta, n->meta_len);
                 mc_b[n->meta_len] = '\0';
             }
-            if (out_spv) *out_spv = sc; else free(sc);
+            if (out_spv) *out_spv = sc;
             if (out_spv_len) *out_spv_len = n->spv_len;
-            if (out_meta) *out_meta = mc_b; else free(mc_b);
+            if (out_meta) *out_meta = mc_b;
             if (out_meta_len) *out_meta_len = n->meta_len;
             gm_fast_mutex_unlock(&mc->mu);
             return 1;
         }
     }
     gm_fast_mutex_unlock(&mc->mu);
+    return 0;
+}
+
+bool gm_xlate_memcache_contains(gm_xlate_memcache_t *mc, const char *sha) {
+    if (!mc || !gm_xlate_sha_valid(sha)) return false;
+    gm_fast_mutex_lock(&mc->mu);
+    bool found = false;
+    for (gm_mc_node_t *n = mc->head; n; n = n->next) {
+        if (strcmp(n->sha, sha) == 0) {
+            n->lru = ++mc->seq;
+            found = true;
+            break;
+        }
+    }
+    gm_fast_mutex_unlock(&mc->mu);
+    return found;
+}
+
+bool gm_xlate_memcache_get_v4_parsed(gm_xlate_memcache_t *mc, const char *sha,
+                                     rdna4x_v4_bind_plan_t *out_plan,
+                                     bool *out_needs_json_dict,
+                                     bool *out_has_ro_slots,
+                                     uint32_t *out_ro_slots) {
+    if (!mc || !gm_xlate_sha_valid(sha)) return false;
+    gm_fast_mutex_lock(&mc->mu);
+    bool hit = false;
+    for (gm_mc_node_t *n = mc->head; n; n = n->next) {
+        if (strcmp(n->sha, sha) == 0) {
+            n->lru = ++mc->seq;
+            if (n->parsed_v4) {
+                if (out_plan) *out_plan = n->parsed_v4->bind_plan;
+                if (out_needs_json_dict) *out_needs_json_dict = n->parsed_v4->needs_json_dict;
+                if (out_has_ro_slots) *out_has_ro_slots = n->parsed_v4->has_ro_slots;
+                if (out_ro_slots) *out_ro_slots = n->parsed_v4->ro_slots;
+                hit = true;
+            }
+            break;
+        }
+    }
+    gm_fast_mutex_unlock(&mc->mu);
+    return hit;
+}
+
+void gm_xlate_memcache_put_v4_parsed(gm_xlate_memcache_t *mc, const char *sha,
+                                     const rdna4x_v4_bind_plan_t *plan,
+                                     bool needs_json_dict,
+                                     bool has_ro_slots,
+                                     uint32_t ro_slots) {
+    if (!mc || !plan || !gm_xlate_sha_valid(sha)) return;
+    gm_mc_parsed_v4_t *pv = (gm_mc_parsed_v4_t *)calloc(1u, sizeof(*pv));
+    if (!pv) return;
+    pv->bind_plan = *plan;
+    pv->needs_json_dict = needs_json_dict;
+    pv->has_ro_slots = has_ro_slots;
+    pv->ro_slots = ro_slots;
+
+    gm_fast_mutex_lock(&mc->mu);
+    for (gm_mc_node_t *n = mc->head; n; n = n->next) {
+        if (strcmp(n->sha, sha) == 0) {
+            free(n->parsed_v4);
+            n->parsed_v4 = pv;
+            n->lru = ++mc->seq;
+            pv = NULL;
+            break;
+        }
+    }
+    gm_fast_mutex_unlock(&mc->mu);
+    free(pv);
+}
+
+int gm_xlate_memcache_get_or_parse_v4(gm_xlate_memcache_t *mc, const char *sha,
+                                      rdna4x_v4_bind_plan_t *out_plan,
+                                      bool *out_needs_json_dict,
+                                      uint32_t *out_ro_slots,
+                                      bool *out_cache_hit,
+                                      char *err, size_t err_cap) {
+    if (out_cache_hit) *out_cache_hit = false;
+    if (err && err_cap) err[0] = '\0';
+    if (!mc || !out_plan || !gm_xlate_sha_valid(sha)) return -EINVAL;
+
+    bool has_ro = false;
+    bool needs_json = false;
+    uint32_t ro_slots = 0u;
+    if (gm_xlate_memcache_get_v4_parsed(mc, sha, out_plan, &needs_json, &has_ro, &ro_slots)) {
+        if (has_ro) {
+            if (out_needs_json_dict) *out_needs_json_dict = needs_json;
+            if (out_ro_slots) *out_ro_slots = ro_slots;
+            if (out_cache_hit) *out_cache_hit = true;
+            return 0;
+        }
+    }
+
+    uint8_t *spv = NULL, *meta = NULL;
+    size_t spv_len = 0u, meta_len = 0u;
+    int gr = gm_xlate_memcache_get(mc, sha, &spv, &spv_len, &meta, &meta_len, err, err_cap);
+    if (gr != 1) {
+        free(spv);
+        free(meta);
+        return (gr < 0) ? gr : -ENOENT;
+    }
+    if (!meta || meta_len == 0u) {
+        free(spv);
+        free(meta);
+        if (err && err_cap) snprintf(err, err_cap, "missing metadata JSON");
+        return -EINVAL;
+    }
+    if (rdna4x_v4_bind_plan_parse((const char *)meta, meta_len, out_plan, err, err_cap) != 0) {
+        free(spv);
+        free(meta);
+        return -EINVAL;
+    }
+    needs_json = (out_plan->uses_bindless_heap != 0u) ||
+                 (rdna4x_v4_meta_needs_json_dict((const char *)meta, meta_len) != 0);
+    ro_slots = (spv && spv_len >= 20u && (spv_len & 3u) == 0u)
+        ? gm_spv_readonly_compute_slots((const uint32_t *)spv, spv_len, out_plan) : 0u;
+    free(spv);
+    free(meta);
+
+    gm_xlate_memcache_put_v4_parsed(mc, sha, out_plan, needs_json, true, ro_slots);
+    if (out_needs_json_dict) *out_needs_json_dict = needs_json;
+    if (out_ro_slots) *out_ro_slots = ro_slots;
     return 0;
 }
 

@@ -38,6 +38,7 @@ typedef enum {
     GM_PROMOTE_OPTIMAL_TEX_WRAP = 2, /* Over-buffer optimal texture wrap */
     GM_PROMOTE_MULTI_OR_WRITE   = 3, /* Host-dirty touch >= 2 or GPU write #1 */
     GM_PROMOTE_EAGER            = 4, /* GARNET_MANAGED_ADAPTIVE=0 eager mode */
+    GM_PROMOTE_COMPUTE_READ     = 5, /* Read-only compute >= 64 KiB first use under healthy Full-BAR VRAM */
 } gm_promote_reason_t;
 
 /* Per-buffer C11 Managed lifecycle state. */
@@ -165,6 +166,12 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
                                                    bool is_gpu_write,
                                                    bool is_optimal_tex_wrap,
                                                    uint64_t now_ns);
+gm_promote_reason_t gm_managed_on_pre_encode_touch_ex(gm_managed_mgr_t *mgr,
+                                                      gm_managed_buf_t *buf,
+                                                      bool is_gpu_write,
+                                                      bool is_optimal_tex_wrap,
+                                                      bool is_compute_use,
+                                                      uint64_t now_ns);
 
 /* Explicit pre-encode promotion / zero-allocation demotion (forbids mid-segment mutation). */
 VkResult gm_managed_promote_vram(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf, uint64_t now_ns);

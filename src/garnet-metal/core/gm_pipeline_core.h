@@ -143,6 +143,40 @@ typedef struct {
     bool                  labeled_cached;
 } gm_compute_pso_fast_t;
 
+/* ---- Process-Wide Refcounted Compute VkPipeline Variant Cache ---- */
+#define GM_COMP_PIPE_CACHE_CAP 512u
+#define GM_COMP_PIPE_MAX_SPEC  64u
+
+typedef struct {
+    VkDevice dev;
+    uint8_t  spv_sha[32];
+    uint64_t layout_hash;
+    uint64_t pipeline_flags;
+    uint32_t stage_flags;
+    uint32_t req_subgroup_size;
+    uint32_t local[3];
+    uint32_t spec_count;
+    uint32_t spec_vals[GM_COMP_PIPE_MAX_SPEC];
+} gm_comp_pipe_key_t;
+
+typedef struct {
+    gm_comp_pipe_key_t key;
+    VkPipeline         pipeline;
+    gm_vk_device_t    *vkd;
+    _Atomic uint32_t   refcnt;
+    uint64_t           lru;
+    uint32_t           hash;
+} gm_comp_pipe_entry_t;
+
+typedef struct {
+    gm_comp_pipe_entry_t *slots[GM_COMP_PIPE_CACHE_CAP];
+    uint64_t              lru_seq;
+    uint32_t              count;
+    uint64_t              hits;
+    uint64_t              misses;
+    uint64_t              evictions;
+} gm_comp_pipe_cache_t;
+
 /* ---- Pipeline Cache & Async PSO Manager ---- */
 typedef struct {
     gm_vk_device_t          *vkd;
@@ -157,6 +191,7 @@ typedef struct {
 
     garnet_render_pso_cache_t render_lru;
     garnet_gpl_cache_t        gpl_cache;
+    gm_comp_pipe_cache_t      comp_pipe_cache;
     gm_wmma_policy_t          wmma_policy;
 
     /* Telemetry counters. */
@@ -171,6 +206,17 @@ typedef struct {
 
 void gm_pipeline_mgr_init(gm_pipeline_mgr_t *mgr, gm_vk_device_t *vkd, long ncpu);
 void gm_pipeline_mgr_destroy(gm_pipeline_mgr_t *mgr);
+
+/* Process-wide thread-safe compute VkPipeline variant cache (respects GARNET_NO_COMP_PSO_CACHE=1).
+ * lookup and insert_or_get return a retained gm_comp_pipe_entry_t* that caller releases via
+ * gm_comp_pipe_entry_release(entry, device_alive). */
+gm_comp_pipe_entry_t *gm_comp_pipe_cache_lookup(gm_pipeline_mgr_t *mgr,
+                                                const gm_comp_pipe_key_t *key);
+gm_comp_pipe_entry_t *gm_comp_pipe_cache_insert_or_get(gm_pipeline_mgr_t *mgr,
+                                                       const gm_comp_pipe_key_t *key,
+                                                       VkPipeline pipe,
+                                                       bool *out_inserted);
+void gm_comp_pipe_entry_release(gm_comp_pipe_entry_t *entry, bool device_alive);
 
 /* Render PSO 256-entry LRU cache (lookup/insert returns evicted pointer for out-of-lock release). */
 GM_HOT void *gm_render_pso_cache_lookup(gm_pipeline_mgr_t *mgr, const garnet_render_pso_key_t *key);

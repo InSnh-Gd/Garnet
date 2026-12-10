@@ -865,6 +865,7 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_barrier2(VkCommandBuffer c, const VkDep
     (void)c;
     g_mock->barrier2_calls++;
     g_mock->last_barrier2_mem_count = dep ? dep->memoryBarrierCount : 0u;
+    g_mock->last_barrier2_buf_count = dep ? dep->bufferMemoryBarrierCount : 0u;
     if (dep && dep->memoryBarrierCount > 0u && dep->pMemoryBarriers) {
         g_mock->last_barrier2_src_stage = dep->pMemoryBarriers[0].srcStageMask;
         g_mock->last_barrier2_src_access = dep->pMemoryBarriers[0].srcAccessMask;
@@ -875,6 +876,23 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_barrier2(VkCommandBuffer c, const VkDep
         g_mock->last_barrier2_src_access = 0u;
         g_mock->last_barrier2_dst_stage = 0u;
         g_mock->last_barrier2_dst_access = 0u;
+    }
+    if (dep && dep->bufferMemoryBarrierCount > 0u && dep->pBufferMemoryBarriers) {
+        g_mock->last_barrier2_buf = dep->pBufferMemoryBarriers[0].buffer;
+        g_mock->last_barrier2_buf_offset = dep->pBufferMemoryBarriers[0].offset;
+        g_mock->last_barrier2_buf_size = dep->pBufferMemoryBarriers[0].size;
+        g_mock->last_barrier2_buf_src_stage = dep->pBufferMemoryBarriers[0].srcStageMask;
+        g_mock->last_barrier2_buf_src_access = dep->pBufferMemoryBarriers[0].srcAccessMask;
+        g_mock->last_barrier2_buf_dst_stage = dep->pBufferMemoryBarriers[0].dstStageMask;
+        g_mock->last_barrier2_buf_dst_access = dep->pBufferMemoryBarriers[0].dstAccessMask;
+    } else {
+        g_mock->last_barrier2_buf = VK_NULL_HANDLE;
+        g_mock->last_barrier2_buf_offset = 0u;
+        g_mock->last_barrier2_buf_size = 0u;
+        g_mock->last_barrier2_buf_src_stage = 0u;
+        g_mock->last_barrier2_buf_src_access = 0u;
+        g_mock->last_barrier2_buf_dst_stage = 0u;
+        g_mock->last_barrier2_buf_dst_access = 0u;
     }
 }
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_copy_buf(VkCommandBuffer c, VkBuffer s, VkBuffer d, uint32_t rc, const VkBufferCopy *r) {

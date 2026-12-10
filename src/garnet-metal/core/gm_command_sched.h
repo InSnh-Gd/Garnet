@@ -34,6 +34,15 @@ enum {
     GM_SEG_WORK_RT              = (1u << 5),
 };
 
+/* Pending inter-encoder hazard dirty bits (matching GARNET_SEG_DIRTY_*). */
+enum {
+    GM_SEG_DIRTY_COMPUTE  = (1u << 0),
+    GM_SEG_DIRTY_GRAPHICS = (1u << 1),
+    GM_SEG_DIRTY_TRANSFER = (1u << 2),
+    GM_SEG_DIRTY_RT       = (1u << 3),
+    GM_SEG_DIRTY_FULL     = (1u << 4),
+};
+
 /* Command buffer execution status (matching MTLCommandBufferStatus). */
 typedef enum {
     GM_CB_STATUS_NOT_ENQUEUED = 0,
@@ -272,6 +281,18 @@ bool gm_cb_check_writeback_writable(gm_cb_state_t *cb, bool is_host_readonly);
 
 /* GFX12 barrier dstStageMask narrowing (never ALL_COMMANDS_BIT for compute/blit or non-indirect render). */
 VkPipelineStageFlags gm_sched_narrow_dst_stage(uint32_t segment_work_mask);
+
+/* Targeted compute barrier emitter: keeps global VkMemoryBarrier2 strictly
+ * COMPUTE_SHADER -> COMPUTE_SHADER when indirect buffer is known, and isolates
+ * SHADER_WRITE -> INDIRECT_COMMAND_READ to VkBufferMemoryBarrier2 on (ind_buf, ind_offset, ind_size). */
+void gm_cb_emit_compute_barrier(const gm_vk_device_t *vkd,
+                                VkCommandBuffer cmd,
+                                uint32_t dirty,
+                                bool is_compute_queue,
+                                bool indirect,
+                                VkBuffer ind_buf,
+                                uint64_t ind_offset,
+                                uint64_t ind_size);
 
 /* Queue scheduler lifecycle & submission. */
 VkResult gm_cmd_sched_init(gm_cmd_sched_t *s, gm_vk_device_t *vkd,

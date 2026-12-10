@@ -4389,7 +4389,7 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
     return dirty != 0u;
 }
 
-- (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent indirect:(BOOL)indirect {
+- (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent indirect:(BOOL)indirect indirectBuf:(RDNA4Buffer *)indBuf indirectOff:(NSUInteger)indOff {
     if (cmd == VK_NULL_HANDLE) return;
     gm_cb_sync_hic_host_writes(cmd, _core.uses_compute_queue ? YES : NO,
                                &_hicSyncedGen, &_hicSyncedCompute);
@@ -4397,16 +4397,28 @@ static void gm_cb_emit_pending_barrier(VkCommandBuffer cmd, uint32_t dirty, VkPi
     if (allowConcurrent) dirty &= ~GARNET_SEG_DIRTY_COMPUTE;
     if (forceCompute) dirty |= GARNET_SEG_DIRTY_COMPUTE;
     if (!dirty) return;
-    VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    VkAccessFlags dstAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT;
-    if (indirect) {
-        dstStage |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
-        dstAccess |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    VkBuffer vkIndBuf = VK_NULL_HANDLE;
+    uint64_t vkIndOff = 0ull;
+    uint64_t vkIndSz = 0ull;
+    if (indirect && indBuf) {
+        VkBuffer b = [indBuf vkBuffer];
+        uint64_t baseOff = (uint64_t)[indBuf rdna4VkOffset];
+        uint64_t len = (uint64_t)indBuf->_len;
+        if (b != VK_NULL_HANDLE && (uint64_t)indOff <= len && (len - (uint64_t)indOff) >= 12ull &&
+            !__builtin_add_overflow(baseOff, (uint64_t)indOff, &vkIndOff)) {
+            vkIndBuf = b;
+            vkIndSz = 12ull;
+        }
     }
-    gm_cb_emit_pending_barrier(
-        cmd, dirty, dstStage, dstAccess,
-        _core.uses_compute_queue ? YES : NO);
+    gm_cb_emit_compute_barrier(&RDNA4R.coreDev, cmd, dirty,
+                               _core.uses_compute_queue ? true : false,
+                               indirect ? true : false,
+                               vkIndBuf, vkIndOff, vkIndSz);
     _pendingBarrierMask &= ~dirty;
+}
+
+- (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent indirect:(BOOL)indirect {
+    [self rdna4FlushPendingBarrierForCompute:cmd forceCompute:forceCompute concurrent:allowConcurrent indirect:indirect indirectBuf:nil indirectOff:0];
 }
 
 - (void)rdna4FlushPendingBarrierForCompute:(VkCommandBuffer)cmd forceCompute:(BOOL)forceCompute concurrent:(BOOL)allowConcurrent {

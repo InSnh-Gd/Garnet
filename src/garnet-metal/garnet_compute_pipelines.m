@@ -45,7 +45,7 @@ static NSHashTable *rdna4_icb_compute_reg;
 
 GARNET_INTERNAL_EXTERN void gm_v4_desc_buf_layout_forget(VkDescriptorSetLayout dsl);
 
-#define RDNA4_COMP_PSO_CACHE_CAP 256u
+#define RDNA4_COMP_PSO_CACHE_CAP 512u
 typedef struct {
     char sha[65];
     char label[128];
@@ -79,6 +79,11 @@ typedef struct {
 @interface RDNA4ComputePipelineState () {
     gm_local_pso_fast_t _v4FastCache;
     VkShaderModule _storageAlphaModule;
+    uint8_t _spvSha[32];
+    BOOL _hasSpvSha;
+    uint64_t _v4LayoutHash;
+    NSMutableArray<NSValue *> *_ownedVariants;
+    NSMutableArray<NSValue *> *_sharedPipeEntries;
 }
 @end
 
@@ -315,10 +320,10 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
 - (BOOL)rdna4LumaWorkgroup { return _lumaWorkgroup; }
 - (const RDNA4WorkgroupSpec *)rdna4WorkgroupSpec { return &_wgSpec; }
 - (instancetype)initWithDevice:(id)dev function:(id)fn error:(NSError **)err {
-    NSString *fname = nil; NSData *metaData = nil; NSDictionary *meta = nil; NSError *e = nil;
-    NSData *spv = rdna4_spv_lookup_raw(fn, "kernel", 0u, &e, &fname, &metaData, &meta);
+    NSString *fname = nil; NSData *metaData = nil; NSError *e = nil;
+    NSData *spv = rdna4_spv_lookup_raw(fn, "kernel", 0u, &e, &fname, &metaData, NULL);
     if (!spv) { if (err) *err = e; return nil; }
-    return [self initWithDevice:dev function:fn spv:spv metaData:metaData meta:meta fname:fname error:err];
+    return [self initWithDevice:dev function:fn spv:spv metaData:metaData meta:nil fname:fname error:err];
 }
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLComputePipelineDescriptor *)descriptor options:(NSUInteger)options error:(NSError **)err {
     if (!descriptor || !descriptor.computeFunction) {
@@ -425,6 +430,27 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     }
     return YES;
 }
+static uint64_t gm_v4_compute_layout_hash(const rdna4x_v4_bind_plan_t *plan, const char *ep, BOOL pushDesc) {
+    uint64_t h = gm_fnv1a64(&plan->nset0, sizeof(plan->nset0));
+    if (plan->nset0 > 0u) {
+        h = gm_fnv1a64_update(h, plan->set0, plan->nset0 * sizeof(plan->set0[0]));
+    }
+    h = gm_fnv1a64_update(h, &plan->nconstexpr, sizeof(plan->nconstexpr));
+    if (plan->nconstexpr > 0u) {
+        h = gm_fnv1a64_update(h, plan->constexpr_samplers, plan->nconstexpr * sizeof(plan->constexpr_samplers[0]));
+    }
+    const uint32_t tail[5] = {
+        plan->uses_bindless_heap,
+        plan->push_range_offset,
+        plan->push_range_size,
+        plan->push_stage_mask,
+        pushDesc ? 1u : 0u,
+    };
+    h = gm_fnv1a64_update(h, tail, sizeof(tail));
+    if (ep && ep[0]) h = gm_fnv1a64_update(h, ep, strlen(ep));
+    return h;
+}
+
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err {
     return [self initWithDevice:dev function:fn spv:spv metaData:nil meta:meta fname:fname error:err];
 }
@@ -434,6 +460,10 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     if (!spv) { if (err) *err = rdna4_err(41, @"compute function SPIR-V is nil"); return nil; }
     if (!fname) fname = @"?";
     if (!rdna4_radv_open(err)) return nil;
+
+    RDNA4LinkCtx *fnLk = fn ? rdna4_lk_for(fn) : nil;
+    NSString *fnSha = (fnLk && fnLk->lsha.length == 64u) ? fnLk->lsha : (fn ? rdna4_fn_sha(fn) : nil);
+    const char *fnShaStr = (fnSha.length == 64u) ? fnSha.UTF8String : NULL;
 
     NSData *metaJson = metaData;
     if (!metaJson.length) {
@@ -448,10 +478,22 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
             return nil;
         }
     }
-    char perr[256] = "";
-    if (rdna4x_v4_bind_plan_parse((const char *)metaJson.bytes, metaJson.length, &_v4Plan, perr, sizeof perr) != 0) {
-        if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"v4 compute '%@': bind_plan parse failed: %s", fname, perr[0] ? perr : "invalid"]);
-        return nil;
+
+    BOOL parsedCacheHit = NO;
+    BOOL cachedNeedsDict = NO;
+    BOOL cachedHasRoSlots = NO;
+    uint32_t cachedRoSlots = 0u;
+    if (fnShaStr && metaData.length && !meta) {
+        parsedCacheHit = gm_xlate_memcache_get_v4_parsed(
+            &RDNA4R.xlateCtx.memcache, fnShaStr, &_v4Plan, &cachedNeedsDict,
+            &cachedHasRoSlots, &cachedRoSlots) ? YES : NO;
+    }
+    if (!parsedCacheHit) {
+        char perr[256] = "";
+        if (rdna4x_v4_bind_plan_parse((const char *)metaJson.bytes, metaJson.length, &_v4Plan, perr, sizeof perr) != 0) {
+            if (err) *err = rdna4_err(62, [NSString stringWithFormat:@"v4 compute '%@': bind_plan parse failed: %s", fname, perr[0] ? perr : "invalid"]);
+            return nil;
+        }
     }
     if (_v4Plan.uses_shader_log)
         _v4LogDict = [[RDNA4LogDictionary alloc] initWithMetadataJSON:metaJson];
@@ -462,10 +504,14 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     }
 
     const BOOL needsDict = meta != nil || _v4Plan.uses_bindless_heap ||
-        rdna4x_v4_meta_needs_json_dict((const char *)metaJson.bytes, metaJson.length) != 0;
+        (parsedCacheHit ? cachedNeedsDict
+                        : (rdna4x_v4_meta_needs_json_dict((const char *)metaJson.bytes, metaJson.length) != 0));
     if (!meta && needsDict) {
-        id parsed = [NSJSONSerialization JSONObjectWithData:metaJson options:0 error:NULL];
-        if ([parsed isKindOfClass:[NSDictionary class]]) meta = (NSDictionary *)parsed;
+        meta = (fnShaStr != NULL) ? rdna4_meta_dict_for_sha(fnSha, metaJson) : nil;
+        if (!meta) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:metaJson options:0 error:NULL];
+            if ([parsed isKindOfClass:[NSDictionary class]]) meta = (NSDictionary *)parsed;
+        }
     }
 
     const BOOL isWmma = meta && [meta[@"wmma"] isKindOfClass:[NSDictionary class]] && [meta[@"tensor_matrix"] isKindOfClass:[NSString class]];
@@ -580,13 +626,22 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     _sm = rdna4_spv_module(spv.bytes, spv.length, "kernel-v4", err);
     if (!_sm) return nil;
     _spv = spv;
+    gm_sha256_bytes(spv.bytes, spv.length, _spvSha);
+    _hasSpvSha = YES;
     _isV4 = YES;
-    _readonlyBufferSlots = gm_spv_readonly_compute_slots(spv.bytes, spv.length, &_v4Plan);
+    _readonlyBufferSlots = (parsedCacheHit && cachedHasRoSlots)
+        ? cachedRoSlots
+        : gm_spv_readonly_compute_slots(spv.bytes, spv.length, &_v4Plan);
+    if (fnShaStr && (!parsedCacheHit || !cachedHasRoSlots)) {
+        gm_xlate_memcache_put_v4_parsed(&RDNA4R.xlateCtx.memcache, fnShaStr, &_v4Plan,
+                                         needsDict ? true : false, true, _readonlyBufferSlots);
+    }
     _useDescBuf = gm_v4_plan_uses_desc_buf(&_v4Plan);
     _maxThreadsPerThreadgroup = rdna4_device_caps().invocations;
     _pcOff = _v4Plan.push_range_offset;
     _pcSize = _v4Plan.push_range_size;
     strlcpy(_ep, sp->entry[0] ? sp->entry : "main", sizeof _ep);
+    _v4LayoutHash = gm_v4_compute_layout_hash(&_v4Plan, _ep, _pushDesc);
     _vftOwnerToken = rdna4_vft_next_owner_token();
     if (!rdna4x_parse_vft_from_meta(meta, &_vft, err)) return nil;
     _iftOwnerToken = rdna4_vft_next_owner_token();
@@ -894,6 +949,62 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
             module = _storageAlphaModule;
             if (!module) { [_lock unlock]; return VK_NULL_HANDLE; }
         }
+
+        gm_comp_pipe_key_t pipeKey;
+        const BOOL canSharePipe = (_hasSpvSha && RDNA4R.pipeMgr.comp_pso_cache_on &&
+                                   si.mapEntryCount <= GM_COMP_PIPE_MAX_SPEC) ? YES : NO;
+        if (canSharePipe) {
+            memset(&pipeKey, 0, sizeof(pipeKey));
+            pipeKey.dev = RDNA4R.dev;
+            memcpy(pipeKey.spv_sha, _spvSha, sizeof(pipeKey.spv_sha));
+            pipeKey.layout_hash = _v4LayoutHash;
+            pipeKey.pipeline_flags = (uint64_t)ciFlags |
+                                     mlasFlags2.flags |
+                                     (useDescBuf ? (UINT64_C(1) << 60) : 0ull) |
+                                     (captureBinary ? (UINT64_C(1) << 61) : 0ull) |
+                                     (storageAlpha ? (UINT64_C(1) << 62) : 0ull) |
+                                     (_tensorMatrix ? (UINT64_C(1) << 63) : 0ull);
+            pipeKey.stage_flags = (uint32_t)stageFlags;
+            pipeKey.req_subgroup_size = chainSg ? sgCi.requiredSubgroupSize : 0u;
+            pipeKey.local[0] = l[0];
+            pipeKey.local[1] = l[1];
+            pipeKey.local[2] = l[2];
+            pipeKey.spec_count = si.mapEntryCount;
+            if (si.mapEntryCount > 0u) {
+                memcpy(pipeKey.spec_vals, vals, si.mapEntryCount * sizeof(vals[0]));
+            }
+            gm_comp_pipe_entry_t *cachedEntry = gm_comp_pipe_cache_lookup(&RDNA4R.pipeMgr, &pipeKey);
+            if (cachedEntry) {
+                VkPipeline hitP = cachedEntry->pipeline;
+                if (!_sharedPipeEntries) _sharedPipeEntries = [NSMutableArray array];
+                [_sharedPipeEntries addObject:[NSValue valueWithPointer:(void *)cachedEntry]];
+                v = [NSValue valueWithPointer:(void *)hitP];
+                _variants[k] = v;
+                if (RDNA4R.hotpathRouter.pm4_compute_enabled && _pm4Variants) {
+                    radv_darwin_compute_pm4_v1 pm4Info;
+                    if (gm_hotpath_export_compute_pm4(&RDNA4R.hotpathRouter, hitP, &pm4Info, NULL)) {
+                        _pm4Variants[k] = [NSData dataWithBytes:&pm4Info length:sizeof(pm4Info)];
+                    } else {
+                        _pm4Variants[k] = [NSNull null];
+                    }
+                }
+                if (_nCompiledLocals < 32u) {
+                    BOOL seen = NO;
+                    for (uint32_t ciIdx = 0; ciIdx < _nCompiledLocals; ciIdx++) {
+                        if (_compiledLocals[ciIdx][0] == l[0] && _compiledLocals[ciIdx][1] == l[1] && _compiledLocals[ciIdx][2] == l[2]) {
+                            seen = YES; break;
+                        }
+                    }
+                    if (!seen) {
+                        _compiledLocals[_nCompiledLocals][0] = l[0];
+                        _compiledLocals[_nCompiledLocals][1] = l[1];
+                        _compiledLocals[_nCompiledLocals][2] = l[2];
+                        _nCompiledLocals++;
+                    }
+                }
+            }
+        }
+        if (!v) {
         VkComputePipelineCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
             .pNext = RDNA4R.pipelineCreationFeedback ? &fbInfo : pipeNext,
@@ -928,6 +1039,25 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
             RDNA4LOG_ERR("v4 vkCreateComputePipelines(local %u,%u,%u) = %d", l[0], l[1], l[2], (int)r);
         } else {
             compiledOk = YES;
+            if (canSharePipe) {
+                bool inserted = false;
+                gm_comp_pipe_entry_t *entry = gm_comp_pipe_cache_insert_or_get(
+                    &RDNA4R.pipeMgr, &pipeKey, p, &inserted);
+                if (entry) {
+                    if (!inserted) {
+                        vkDestroyPipeline(RDNA4R.dev, p, NULL);
+                        p = entry->pipeline;
+                    }
+                    if (!_sharedPipeEntries) _sharedPipeEntries = [NSMutableArray array];
+                    [_sharedPipeEntries addObject:[NSValue valueWithPointer:(void *)entry]];
+                } else {
+                    if (!_ownedVariants) _ownedVariants = [NSMutableArray array];
+                    [_ownedVariants addObject:[NSValue valueWithPointer:(void *)p]];
+                }
+            } else {
+                if (!_ownedVariants) _ownedVariants = [NSMutableArray array];
+                [_ownedVariants addObject:[NSValue valueWithPointer:(void *)p]];
+            }
             v = [NSValue valueWithPointer:(void *)p];
             _variants[k] = v;
             /* Export resident Mesa 27 ACO compute ISA VA + register/SGPR ABI while keeping
@@ -954,6 +1084,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
                     _nCompiledLocals++;
                 }
             }
+        }
         }
     }
     if (v && fastEligible && _v4FastCache.count < GM_COMPUTE_PSO_FAST_SLOTS) {
@@ -1265,7 +1396,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
         if (_tracePipeline) vkDestroyPipeline(RDNA4R.dev, _tracePipeline, NULL);
         if (_traceLayout) vkDestroyPipelineLayout(RDNA4R.dev, _traceLayout, NULL);
         if (_traceDsl) vkDestroyDescriptorSetLayout(RDNA4R.dev, _traceDsl, NULL);
-        for (NSValue *v in _variants.allValues) vkDestroyPipeline(RDNA4R.dev, (VkPipeline)v.pointerValue, NULL);
+        for (NSValue *v in _ownedVariants) vkDestroyPipeline(RDNA4R.dev, (VkPipeline)v.pointerValue, NULL);
         if (_pl) vkDestroyPipelineLayout(RDNA4R.dev, _pl, NULL);
         if (_dsl) {
             gm_v4_desc_buf_layout_forget(_dsl);
@@ -1277,6 +1408,11 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
         if (_storageAlphaModule && _storageAlphaModule != _sm) vkDestroyShaderModule(RDNA4R.dev, _storageAlphaModule, NULL);
         if (_sm) vkDestroyShaderModule(RDNA4R.dev, _sm, NULL);
     }
+    for (NSValue *e in _sharedPipeEntries) {
+        gm_comp_pipe_entry_release((gm_comp_pipe_entry_t *)e.pointerValue, RDNA4R.ok ? true : false);
+    }
+    [_sharedPipeEntries removeAllObjects];
+    [_ownedVariants removeAllObjects];
     rdna4_argument_scan_reflection_plan_destroy(&_scan);
     rdna4vft_refl_destroy(&_vft);
     rdna4rtr_refl_destroy(&_rt);

@@ -385,6 +385,7 @@ GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup(id fn, const char *role, NSError
 GARNET_INTERNAL_EXTERN NSData *rdna4_spv_lookup_raw(id fn, const char *role, uint32_t flags,
                                                     NSError **err, NSString **fnameOut,
                                                     NSData **metaDataOut, NSDictionary **metaOut);
+GARNET_INTERNAL_EXTERN NSDictionary *rdna4_meta_dict_for_sha(NSString *sha, NSData *metaJson);
 GARNET_INTERNAL_EXTERN BOOL rdna4x_v4_translate_compute_wide(id fn, RDNA4LinkCtx *lctx,
                                                              NSData **spvOut, NSData **metaDataOut,
                                                              NSError **err);

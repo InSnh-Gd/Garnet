@@ -64,6 +64,14 @@ typedef struct {
     VkPipelineStageFlags2 last_barrier2_dst_stage;
     VkAccessFlags2  last_barrier2_dst_access;
     uint32_t        last_barrier2_mem_count;
+    uint32_t        last_barrier2_buf_count;
+    VkBuffer        last_barrier2_buf;
+    VkDeviceSize    last_barrier2_buf_offset;
+    VkDeviceSize    last_barrier2_buf_size;
+    VkPipelineStageFlags2 last_barrier2_buf_src_stage;
+    VkAccessFlags2  last_barrier2_buf_src_access;
+    VkPipelineStageFlags2 last_barrier2_buf_dst_stage;
+    VkAccessFlags2  last_barrier2_buf_dst_access;
     uint32_t        draw_calls;
     uint32_t        dispatch_calls;
     uint32_t        dispatch_indirect_calls;

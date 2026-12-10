@@ -1142,6 +1142,13 @@ static void gm_ios_cf_release_cb(void *arg) {
     }
 }
 
+- (void)rdna4NotePreEncodeComputeRead {
+    if (_hasManaged && !_managed.managed_dual) {
+        (void)gm_managed_on_pre_encode_touch_ex(&RDNA4R.managedMgr, &_managed,
+                                                false, false, true, rdna4_now());
+    }
+}
+
 - (BOOL)rdna4ManagedHasDirty {
     return _hasManaged && (_managed.dirty.count > 0u);
 }

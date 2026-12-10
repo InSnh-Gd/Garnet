@@ -1621,6 +1621,10 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_matmul2d(id<MTLFunction> fn,
         return NO;
     }
     NSString *sha = rdna4_fn_sha(fn);
+    if (!spvOut && !metaDataOut && !metaOut &&
+        gm_xlate_memcache_contains(&RDNA4R.xlateCtx.memcache, sha.UTF8String)) {
+        return YES;
+    }
     NSData *cached = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
     if (cached) {
         if (spvOut) *spvOut = cached;
@@ -1669,6 +1673,10 @@ static BOOL gm_v4_translate_stage_cached(id<MTLFunction> fn, RDNA4LinkCtx *lctx,
         rdna4x_translation_error(err, @"failed to compute stage cache key");
         return NO;
     }
+    if (!spvOut && !metaDataOut && !metaOut &&
+        gm_xlate_memcache_contains(&RDNA4R.xlateCtx.memcache, sha.UTF8String)) {
+        return YES;
+    }
     NSData *cached = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
     if (cached) {
         if (spvOut) *spvOut = cached;
@@ -1701,7 +1709,11 @@ static BOOL rdna4x_v4_translate_stage_coalesced(id<MTLFunction> fn, RDNA4LinkCtx
         : garnet_xlate_inflight_begin(&RDNA4R.xlateCtx.inflight, 'S', sha.UTF8String,
                                       leaderErr, sizeof(leaderErr), &slot);
     if (st == GARNET_XLATE_FOLLOWER_OK) {
-        NSData *cached = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
+        if (!spvOut && !metaDataOut && !metaOut &&
+        gm_xlate_memcache_contains(&RDNA4R.xlateCtx.memcache, sha.UTF8String)) {
+        return YES;
+    }
+    NSData *cached = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
         if (cached) {
             if (spvOut) *spvOut = cached;
             return YES;

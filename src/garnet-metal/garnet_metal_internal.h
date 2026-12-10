@@ -1226,6 +1226,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
 - (BOOL)rdna4ManagedHasDirty GM_OBJC_DIRECT;
 - (void)didModifyRange:(NSRange)range;
 - (void)rdna4NotePreEncodeWrite:(BOOL)isWrite optimalTex:(BOOL)isOptTex GM_OBJC_DIRECT;
+- (void)rdna4NotePreEncodeComputeRead GM_OBJC_DIRECT;
 - (uint32_t)rdna4WriteGen GM_OBJC_DIRECT;
 - (void)rdna4BumpWriteGen GM_OBJC_DIRECT;
 @end

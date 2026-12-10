@@ -521,11 +521,12 @@ VkResult gm_managed_promote_vram(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf, u
     return gm_managed_promote_vram_ex(mgr, buf, now_ns, false);
 }
 
-gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
-                                                   gm_managed_buf_t *buf,
-                                                   bool is_gpu_write,
-                                                   bool is_optimal_tex_wrap,
-                                                   uint64_t now_ns) {
+gm_promote_reason_t gm_managed_on_pre_encode_touch_ex(gm_managed_mgr_t *mgr,
+                                                      gm_managed_buf_t *buf,
+                                                      bool is_gpu_write,
+                                                      bool is_optimal_tex_wrap,
+                                                      bool is_compute_use,
+                                                      uint64_t now_ns) {
     if (!mgr || !buf) return GM_PROMOTE_NONE;
     uint32_t touches = atomic_fetch_add_explicit(&buf->gpu_touches, 1u, memory_order_acq_rel) + 1u;
     uint32_t since_mod = atomic_fetch_add_explicit(&buf->touches_since_modify, 1u, memory_order_acq_rel) + 1u;
@@ -564,6 +565,12 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
         reason = GM_PROMOTE_CLEAN_ZERO_DMA;
     } else if (since_mod >= 2u || is_gpu_write) {
         reason = GM_PROMOTE_MULTI_OR_WRITE;
+    } else if (is_compute_use && mgr->vkd && mgr->vkd->bar.full_bar && mgr->pool) {
+        uint64_t low_wm = gm_managed_low_watermark(mgr->working_set_bytes);
+        uint64_t vram = atomic_load_explicit(&mgr->pool->vram_alloc_total, memory_order_acquire);
+        if (vram < low_wm && buf->length <= (low_wm - vram)) {
+            reason = GM_PROMOTE_COMPUTE_READ;
+        }
     }
 
     if (reason == GM_PROMOTE_NONE) {
@@ -576,6 +583,14 @@ gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
     }
     if (is_gpu_write) buf->shadow_gpu_written = true;
     return GM_PROMOTE_NONE;
+}
+
+gm_promote_reason_t gm_managed_on_pre_encode_touch(gm_managed_mgr_t *mgr,
+                                                   gm_managed_buf_t *buf,
+                                                   bool is_gpu_write,
+                                                   bool is_optimal_tex_wrap,
+                                                   uint64_t now_ns) {
+    return gm_managed_on_pre_encode_touch_ex(mgr, buf, is_gpu_write, is_optimal_tex_wrap, false, now_ns);
 }
 
 bool gm_managed_note_write_then_sync(gm_managed_mgr_t *mgr, gm_managed_buf_t *buf,

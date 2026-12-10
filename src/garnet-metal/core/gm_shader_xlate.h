@@ -140,12 +140,15 @@ uint32_t gm_spv_readonly_compute_slots(const uint32_t *words, size_t bytes,
                                       const struct rdna4x_v4_bind_plan *plan);
 
 /* ---- Tier-2 In-Memory Shader Cache ---- */
+typedef struct gm_mc_parsed_v4 gm_mc_parsed_v4_t;
+
 typedef struct gm_mc_node {
     char               sha[65];
     uint8_t           *spv;
     size_t             spv_len;
     uint8_t           *meta;
     size_t             meta_len;
+    gm_mc_parsed_v4_t *parsed_v4;
     uint64_t           lru;
     struct gm_mc_node *next;
 } gm_mc_node_t;
@@ -167,6 +170,23 @@ int  gm_xlate_memcache_get(gm_xlate_memcache_t *mc, const char *sha,
                            uint8_t **out_spv, size_t *out_spv_len,
                            uint8_t **out_meta, size_t *out_meta_len,
                            char *err, size_t err_cap);
+bool gm_xlate_memcache_contains(gm_xlate_memcache_t *mc, const char *sha);
+bool gm_xlate_memcache_get_v4_parsed(gm_xlate_memcache_t *mc, const char *sha,
+                                     struct rdna4x_v4_bind_plan *out_plan,
+                                     bool *out_needs_json_dict,
+                                     bool *out_has_ro_slots,
+                                     uint32_t *out_ro_slots);
+void gm_xlate_memcache_put_v4_parsed(gm_xlate_memcache_t *mc, const char *sha,
+                                     const struct rdna4x_v4_bind_plan *plan,
+                                     bool needs_json_dict,
+                                     bool has_ro_slots,
+                                     uint32_t ro_slots);
+int  gm_xlate_memcache_get_or_parse_v4(gm_xlate_memcache_t *mc, const char *sha,
+                                       struct rdna4x_v4_bind_plan *out_plan,
+                                       bool *out_needs_json_dict,
+                                       uint32_t *out_ro_slots,
+                                       bool *out_cache_hit,
+                                       char *err, size_t err_cap);
 
 /* ---- Seatbelt-Safe Atomic Disk Cache & Directory Selection ---- */
 bool gm_xlate_sha_valid(const char *sha);

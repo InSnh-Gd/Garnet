@@ -177,6 +177,146 @@ VkPipelineStageFlags gm_sched_narrow_dst_stage(uint32_t segment_work_mask) {
     return dst;
 }
 
+void gm_cb_emit_compute_barrier(const gm_vk_device_t *vkd,
+                                VkCommandBuffer cmd,
+                                uint32_t dirty,
+                                bool is_compute_queue,
+                                bool indirect,
+                                VkBuffer ind_buf,
+                                uint64_t ind_offset,
+                                uint64_t ind_size) {
+    if (!vkd || !vkd->ok || cmd == VK_NULL_HANDLE || !dirty) return;
+    const bool targeted_indirect = (indirect && ind_buf != VK_NULL_HANDLE && ind_size > 0ull);
+    if (vkd->feats.synchronization2 && vkd->vk.cmd_pipeline_barrier2) {
+        VkPipelineStageFlags2 src_stage = 0ull;
+        VkAccessFlags2 src_access = 0ull;
+        if (dirty & GM_SEG_DIRTY_FULL) {
+            src_stage = is_compute_queue
+                ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT)
+                : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            src_access = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        } else {
+            if (dirty & GM_SEG_DIRTY_COMPUTE) {
+                src_stage |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                src_access |= VK_ACCESS_2_SHADER_WRITE_BIT;
+            }
+            if (dirty & GM_SEG_DIRTY_TRANSFER) {
+                src_stage |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                src_access |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            }
+            if (!is_compute_queue && (dirty & GM_SEG_DIRTY_GRAPHICS)) {
+                src_stage |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+                src_access |= VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                              VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            }
+            if (!is_compute_queue && (dirty & GM_SEG_DIRTY_RT)) {
+                src_stage |= VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+                             VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+                src_access |= VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+            }
+            if (src_stage == 0ull) {
+                src_stage = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                src_access = VK_ACCESS_2_MEMORY_WRITE_BIT;
+            }
+        }
+        VkPipelineStageFlags2 dst_stage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        VkAccessFlags2 dst_access = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                                    VK_ACCESS_2_UNIFORM_READ_BIT;
+        if (indirect && !targeted_indirect) {
+            dst_stage |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+            dst_access |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+        }
+        VkMemoryBarrier2 mb2 = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = src_stage,
+            .srcAccessMask = src_access,
+            .dstStageMask = dst_stage,
+            .dstAccessMask = dst_access,
+        };
+        VkBufferMemoryBarrier2 bmb2 = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask = src_stage,
+            .srcAccessMask = src_access,
+            .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = ind_buf,
+            .offset = ind_offset,
+            .size = ind_size,
+        };
+        VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1u,
+            .pMemoryBarriers = &mb2,
+            .bufferMemoryBarrierCount = targeted_indirect ? 1u : 0u,
+            .pBufferMemoryBarriers = targeted_indirect ? &bmb2 : NULL,
+        };
+        vkd->vk.cmd_pipeline_barrier2(cmd, &dep);
+        return;
+    }
+
+    if (!vkd->vk.cmd_pipeline_barrier) return;
+    VkPipelineStageFlags src_stage = 0u;
+    VkAccessFlags src_access = 0u;
+    if (dirty & GM_SEG_DIRTY_FULL) {
+        src_stage = is_compute_queue
+            ? (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)
+            : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        src_access = VK_ACCESS_MEMORY_WRITE_BIT;
+    } else {
+        if (dirty & GM_SEG_DIRTY_COMPUTE) {
+            src_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            src_access |= VK_ACCESS_SHADER_WRITE_BIT;
+        }
+        if (dirty & GM_SEG_DIRTY_TRANSFER) {
+            src_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+            src_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+        }
+        if (!is_compute_queue && (dirty & GM_SEG_DIRTY_GRAPHICS)) {
+            src_stage |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+            src_access |= VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        }
+        if (!is_compute_queue && (dirty & GM_SEG_DIRTY_RT)) {
+            src_stage |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+                         VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            src_access |= VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        }
+        if (src_stage == 0u) {
+            src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            src_access = VK_ACCESS_MEMORY_WRITE_BIT;
+        }
+    }
+    VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkAccessFlags dst_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                               VK_ACCESS_UNIFORM_READ_BIT;
+    if (indirect && !targeted_indirect) {
+        dst_stage |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+        dst_access |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    }
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = src_access,
+        .dstAccessMask = dst_access,
+    };
+    vkd->vk.cmd_pipeline_barrier(cmd, src_stage, dst_stage, 0u, 1u, &mb, 0u, NULL, 0u, NULL);
+    if (targeted_indirect) {
+        VkBufferMemoryBarrier bmb = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .srcAccessMask = src_access,
+            .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .buffer = ind_buf,
+            .offset = ind_offset,
+            .size = ind_size,
+        };
+        vkd->vk.cmd_pipeline_barrier(cmd, src_stage, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                                     0u, 0u, NULL, 1u, &bmb, 0u, NULL);
+    }
+}
+
 static VkSemaphore gm_create_timeline_sem(gm_vk_device_t *vkd) {
     if (!vkd || !vkd->vk.create_semaphore) return VK_NULL_HANDLE;
     VkSemaphoreTypeCreateInfo tci = {

@@ -451,6 +451,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     uint32_t _lastPushSize;
     VkPipelineLayout _lastPushLayout;
     BOOL _lastPushValid;
+    uint64_t _zeroAddr;
 }
 
 + (void)load {
@@ -660,13 +661,13 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             }
             if (flushed) [_bufTexDirty removeObjectsInArray:flushed];
         }
-        [_cb rdna4Retain:b];
+        if (b != _st.buf[idx].b) [_cb rdna4Retain:b];
         if (!b->_hasManaged) {
             [b rdna4NotePreEncodeWrite:YES optimalTex:NO];
-        } else if (!b->_managed.managed_dual) {
-            [b rdna4NotePreEncodeWrite:NO optimalTex:NO];
         }
-        [_cb rdna4TouchManaged:b];
+        /* Defer Managed pre-encode write/read evaluation and rdna4TouchManaged: until
+         * rdna4RecordComputeGrid: before descriptor/VA baking so first-dispatch promotion
+         * is not blocked by in_encode_segment/encode_refs and read-only slots stay clean. */
     }
     if (idx < RDNA4RTR_MAX_BUFFER_SLOTS) {
         _rt.as[idx] = nil;
@@ -1106,7 +1107,6 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     if (!_pso || !_cb || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
     RDNA4ComputePipelineState *realPso = [_pso rdna4Real] ?: _pso;
     if ([realPso noop]) return;
-    const uint64_t logAddr = gm_cb_log_buffer_addr(_cb);
 
     const rdna4x_v4_bind_plan_t *plan = [realPso rdna4IsV4]
         ? [realPso rdna4V4Plan]
@@ -1115,6 +1115,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     VkDescriptorSetLayout dsl = [realPso dsl];
     BOOL usePush = [realPso pushDesc];
     if (!plan || layout == VK_NULL_HANDLE) return;
+    const uint64_t logAddr = plan->uses_shader_log ? gm_cb_log_buffer_addr(_cb) : 0ull;
 
     /* O(1) zero-allocation skip when residency sets hold only buffers or buffer-only heaps. */
     if ([_cb rdna4ResidencyNeedsPerDispatchScan]) {
@@ -1177,6 +1178,22 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         RDNA4Buffer *b = _st.buf[__builtin_ctz(slots)].b;
         if (b && b->_hasManaged)
             [b rdna4NotePreEncodeWrite:YES optimalTex:NO];
+    }
+    for (uint32_t slots = _slots.buf_mask & readonlySlots; slots; slots &= slots - 1u) {
+        RDNA4Buffer *b = _st.buf[__builtin_ctz(slots)].b;
+        if (b && b->_hasManaged && !b->_managed.managed_dual)
+            [b rdna4NotePreEncodeComputeRead];
+    }
+    if (indirect && indBuf && indBuf->_hasManaged && !indBuf->_managed.managed_dual) {
+        [indBuf rdna4NotePreEncodeComputeRead];
+    }
+    for (uint32_t slots = _slots.buf_mask; slots; slots &= slots - 1u) {
+        RDNA4Buffer *b = _st.buf[__builtin_ctz(slots)].b;
+        if (b && b->_hasManaged)
+            [_cb rdna4TouchManaged:b];
+    }
+    if (indirect && indBuf && indBuf->_hasManaged) {
+        [_cb rdna4TouchManaged:indBuf];
     }
 
     if (gm_stage_sync_backing_gen(&_slots, NULL, 0u)) {
@@ -1279,13 +1296,15 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         uint32_t tgBytes = 0u;
         for (uint32_t i = 0u; i < _slots.tg_count && i < 32u; ++i) tgBytes += _tgMemLen[i];
         if (gridEligible &&
-            [realPso rdna4V4PM4ExportForLocal:effLocal multiRegion:NO tgLengths:_tgMemLen tgCount:32u outInfo:&pm4Info] &&
+            [realPso rdna4V4PM4ExportForLocal:effLocal multiRegion:NO tgLengths:_tgMemLen tgCount:_slots.tg_count outInfo:&pm4Info] &&
             gm_hotpath_select_compute_aco_route(&RDNA4R.hotpathRouter, &pm4Info, tgBytes, NULL) == GM_ROUTE_PM4_COMPUTE) {
             BOOL acoReady = YES;
-            RDNA4Buffer *zbPm4 = rdna4_dummy_buffer(_dev);
-            uint64_t zeroAddrPm4 = zbPm4 ? [zbPm4 rdna4InternalGpuAddress] : 0ull;
+            if (_zeroAddr == 0ull) {
+                RDNA4Buffer *zbInit = rdna4_dummy_buffer(_dev);
+                _zeroAddr = zbInit ? [zbInit rdna4InternalGpuAddress] : 0ull;
+            }
             rdna4x_v4_stage_inputs_t cinPm4;
-            gm_pack_v4_stage_inputs(&_slots, zeroAddrPm4, 0ull, 0ull, &cinPm4);
+            gm_pack_v4_stage_inputs(&_slots, _zeroAddr, 0ull, 0ull, &cinPm4);
             cinPm4.log_buffer_addr = logAddr;
             const uint32_t *cIdxPm4 = [realPso rdna4V4ConstexprIndices];
             if (cIdxPm4) memcpy(cinPm4.constexpr_samp_idx, cIdxPm4, sizeof(cinPm4.constexpr_samp_idx));
@@ -1447,7 +1466,9 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         [_cb rdna4FlushPendingBarrierForCompute:_vkCmd
                                    forceCompute:needSerial
                                      concurrent:NO
-                                       indirect:indirect];
+                                       indirect:indirect
+                                    indirectBuf:indBuf
+                                    indirectOff:indOff];
         _pendingSerialBarrier = NO;
     }
 
@@ -1506,10 +1527,12 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     uint32_t nom[3] = { l[0] ?: 1u, l[1] ?: 1u, l[2] ?: 1u };
     _local[0] = nom[0]; _local[1] = nom[1]; _local[2] = nom[2];
 
-    RDNA4Buffer *zb = rdna4_dummy_buffer(_dev);
-    uint64_t zeroAddr = zb ? [zb rdna4InternalGpuAddress] : 0ull;
+    if (_zeroAddr == 0ull) {
+        RDNA4Buffer *zbInit = rdna4_dummy_buffer(_dev);
+        _zeroAddr = zbInit ? [zbInit rdna4InternalGpuAddress] : 0ull;
+    }
     rdna4x_v4_stage_inputs_t cin;
-    gm_pack_v4_stage_inputs(&_slots, zeroAddr, 0ull, 0ull, &cin);
+    gm_pack_v4_stage_inputs(&_slots, _zeroAddr, 0ull, 0ull, &cin);
     cin.log_buffer_addr = logAddr;
     const uint32_t *cIdx = [realPso rdna4V4ConstexprIndices];
     if (cIdx) memcpy(cin.constexpr_samp_idx, cIdx, sizeof(cin.constexpr_samp_idx));
@@ -1554,7 +1577,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
         if (![self rdna4BindComputeV4Layout:layout dsl:dsl usePush:usePush plan:plan inputs:&cin]) {
             return;
         }
-        VkPipeline pipe = [realPso rdna4V4PipelineForLocal:effLocal multiRegion:NO tgLengths:_tgMemLen tgCount:32u
+        VkPipeline pipe = [realPso rdna4V4PipelineForLocal:effLocal multiRegion:NO tgLengths:_tgMemLen tgCount:_slots.tg_count
                                                   sparseLo:sparseLo sparseHi:sparseHi storageAlpha:storageAlpha];
         if (pipe == VK_NULL_HANDLE) {
             [_cb rdna4Fail:rdna4_err(63, @"failed to compile ABI v4 compute pipeline variant")];
@@ -1624,7 +1647,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
             return;
         }
         VkPipeline pipe = [realPso rdna4V4PipelineForLocal:regs[r].local multiRegion:multiRegion
-                                                 tgLengths:_tgMemLen tgCount:32u
+                                                 tgLengths:_tgMemLen tgCount:_slots.tg_count
                                                   sparseLo:sparseLo sparseHi:sparseHi storageAlpha:storageAlpha];
         if (pipe == VK_NULL_HANDLE) {
             [_cb rdna4Fail:rdna4_err(63, @"failed to compile ABI v4 compute pipeline variant")];
@@ -1663,7 +1686,6 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
     RDNA4Buffer *ib = [indirectBuffer isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)indirectBuffer : nil;
     if (!ib) return;
     [_cb rdna4Retain:ib];
-    [_cb rdna4TouchManaged:ib];
     uint32_t g[3] = { 1u, 1u, 1u };
     uint32_t l[3] = { (uint32_t)(local.width ?: 1), (uint32_t)(local.height ?: 1), (uint32_t)(local.depth ?: 1) };
     [self rdna4RecordComputeGrid:g local:l exact:NO indirect:YES indirectBuf:ib indirectOff:indirectBufferOffset];

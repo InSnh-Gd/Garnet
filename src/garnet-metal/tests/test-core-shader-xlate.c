@@ -805,6 +805,86 @@ static void test_storage_alpha(const char *dump_path) {
     free(out);
 }
 
+static void test_memcache_v4_parsed_cache_and_eviction(void) {
+    gm_xlate_memcache_t mc;
+    gm_xlate_memcache_init(&mc, 4096u);
+
+    char sha1[65], sha2[65], sha3[65];
+    make_sha64(sha1, 101u);
+    make_sha64(sha2, 202u);
+    make_sha64(sha3, 303u);
+
+    /* Minimal valid SPIR-V header (magic, version, gen, bound=1, schema=0). */
+    const uint32_t spv_words[5] = { 0x07230203u, 0x00010500u, 0u, 1u, 0u };
+    static const char meta_80[] =
+        "{\"abi_version\":4,\"bind_plan\":{"
+        "\"push_window\":256,\"push_range_offset\":0,\"push_range_size\":80,"
+        "\"push_stage_mask\":32,\"uses_bindless_heap\":1,"
+        "\"set0\":[],"
+        "\"stages\":[{\"stage\":2,\"vk_stage\":32,\"entry\":\"main_kernel\","
+        "\"required_subgroup_size\":32,\"argument_table_size\":0,\"has_tail_word\":0,"
+        "\"tail_word\":0,\"push_offset\":0,\"push_size\":80,\"spec\":[],\"push\":[]}],"
+        "\"vertex_bindings\":[],\"vertex_attributes\":[]"
+        "}}";
+    static const char meta_96[] =
+        "{\"abi_version\":4,\"bind_plan\":{"
+        "\"push_window\":256,\"push_range_offset\":0,\"push_range_size\":96,"
+        "\"push_stage_mask\":32,\"uses_bindless_heap\":0,"
+        "\"set0\":[],"
+        "\"stages\":[{\"stage\":2,\"vk_stage\":32,\"entry\":\"main_kernel\","
+        "\"required_subgroup_size\":32,\"argument_table_size\":0,\"has_tail_word\":0,"
+        "\"tail_word\":0,\"push_offset\":0,\"push_size\":96,\"spec\":[],\"push\":[]}],"
+        "\"vertex_bindings\":[],\"vertex_attributes\":[]"
+        "}}";
+
+    assert(!gm_xlate_memcache_contains(&mc, sha1));
+    assert(gm_xlate_memcache_put(&mc, sha1,
+                                 (const uint8_t *)spv_words, sizeof(spv_words),
+                                 (const uint8_t *)meta_80, sizeof(meta_80) - 1u) == 0);
+    assert(gm_xlate_memcache_contains(&mc, sha1));
+
+    /* Optional output pointers in gm_xlate_memcache_get can be NULL cleanly. */
+    uint8_t *only_meta = NULL;
+    size_t only_meta_len = 0u;
+    assert(gm_xlate_memcache_get(&mc, sha1, NULL, NULL, &only_meta, &only_meta_len, NULL, 0u) == 1);
+    assert(only_meta != NULL && only_meta_len == sizeof(meta_80) - 1u);
+    free(only_meta);
+
+    /* First get_or_parse_v4 parses & populates memcache parsed_v4; second hits directly. */
+    rdna4x_v4_bind_plan_t plan;
+    bool needs_json = false, hit = false;
+    uint32_t ro_slots = 0u;
+    char err[128] = "";
+    assert(gm_xlate_memcache_get_or_parse_v4(&mc, sha1, &plan, &needs_json, &ro_slots, &hit, err, sizeof(err)) == 0);
+    assert(!hit && plan.abi_version == 4u && plan.push_range_size == 80u && needs_json);
+
+    memset(&plan, 0, sizeof(plan));
+    needs_json = false;
+    assert(gm_xlate_memcache_get_or_parse_v4(&mc, sha1, &plan, &needs_json, &ro_slots, &hit, err, sizeof(err)) == 0);
+    assert(hit && plan.abi_version == 4u && plan.push_range_size == 80u && needs_json);
+
+    /* Overwriting sha1 invalidates cached parsed_v4 and frees old parsed state cleanly. */
+    assert(gm_xlate_memcache_put(&mc, sha1,
+                                 (const uint8_t *)spv_words, sizeof(spv_words),
+                                 (const uint8_t *)meta_96, sizeof(meta_96) - 1u) == 0);
+    memset(&plan, 0, sizeof(plan));
+    needs_json = true;
+    assert(gm_xlate_memcache_get_or_parse_v4(&mc, sha1, &plan, &needs_json, &ro_slots, &hit, err, sizeof(err)) == 0);
+    assert(!hit && plan.push_range_size == 96u && !needs_json);
+
+    /* Evict sha1 by inserting two larger blobs exceeding the 4096-byte cap. */
+    uint8_t *big = (uint8_t *)malloc(2200u);
+    assert(big != NULL);
+    memset(big, 0x3cu, 2200u);
+    assert(gm_xlate_memcache_put(&mc, sha2, big, 2200u, NULL, 0u) == 0);
+    assert(gm_xlate_memcache_put(&mc, sha3, big, 2200u, NULL, 0u) == 0);
+    free(big);
+    assert(!gm_xlate_memcache_contains(&mc, sha1));
+    assert(gm_xlate_memcache_contains(&mc, sha3));
+
+    gm_xlate_memcache_destroy(&mc);
+}
+
 int main(int argc, char **argv) {
     test_storage_alpha(argc == 2 ? argv[1] : NULL);
     test_alpha_attachment_export();
@@ -817,6 +897,7 @@ int main(int argc, char **argv) {
     test_persistent_cache_tiers_pruning_and_eviction();
     test_single_parse_modpool_concurrency_and_lru();
     test_safari_fsync_atomic_cache_and_ro_fallback();
+    test_memcache_v4_parsed_cache_and_eviction();
     printf("PASS test-core-shader-xlate\n");
     return 0;
 }

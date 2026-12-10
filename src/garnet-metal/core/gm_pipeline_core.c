@@ -212,9 +212,149 @@ void gm_pipeline_mgr_init(gm_pipeline_mgr_t *mgr, gm_vk_device_t *vkd, long ncpu
 
 void gm_pipeline_mgr_destroy(gm_pipeline_mgr_t *mgr) {
     if (!mgr) return;
+    gm_comp_pipe_entry_t *to_drop[GM_COMP_PIPE_CACHE_CAP];
+    uint32_t ndrop = 0u;
+    gm_fast_mutex_lock(&mgr->pso_cache_mu);
+    for (uint32_t i = 0u; i < GM_COMP_PIPE_CACHE_CAP; ++i) {
+        if (mgr->comp_pipe_cache.slots[i]) {
+            to_drop[ndrop++] = mgr->comp_pipe_cache.slots[i];
+            mgr->comp_pipe_cache.slots[i] = NULL;
+        }
+    }
+    mgr->comp_pipe_cache.count = 0u;
+    gm_fast_mutex_unlock(&mgr->pso_cache_mu);
+    const bool dev_alive = (mgr->vkd && mgr->vkd->ok && mgr->vkd->vk.destroy_pipeline);
+    for (uint32_t i = 0u; i < ndrop; ++i) {
+        gm_comp_pipe_entry_release(to_drop[i], dev_alive);
+    }
     gm_fast_mutex_destroy(&mgr->gpl_cache_mu);
     gm_fast_mutex_destroy(&mgr->pso_cache_mu);
     memset(mgr, 0, sizeof(*mgr));
+}
+
+static uint32_t gm_comp_pipe_key_hash(const gm_comp_pipe_key_t *k) {
+    uint32_t sc = k->spec_count <= GM_COMP_PIPE_MAX_SPEC ? k->spec_count : GM_COMP_PIPE_MAX_SPEC;
+    uint64_t h = gm_fnv1a64(k, offsetof(gm_comp_pipe_key_t, spec_vals));
+    if (sc > 0u) h = gm_fnv1a64_update(h, k->spec_vals, sc * sizeof(k->spec_vals[0]));
+    uint32_t h32 = (uint32_t)(h ^ (h >> 32u));
+    return h32 ? h32 : 1u;
+}
+
+static bool gm_comp_pipe_key_eq(const gm_comp_pipe_key_t *a, const gm_comp_pipe_key_t *b) {
+    if (a->dev != b->dev ||
+        a->layout_hash != b->layout_hash ||
+        a->pipeline_flags != b->pipeline_flags ||
+        a->stage_flags != b->stage_flags ||
+        a->req_subgroup_size != b->req_subgroup_size ||
+        a->local[0] != b->local[0] ||
+        a->local[1] != b->local[1] ||
+        a->local[2] != b->local[2] ||
+        a->spec_count != b->spec_count) {
+        return false;
+    }
+    if (memcmp(a->spv_sha, b->spv_sha, sizeof(a->spv_sha)) != 0) return false;
+    uint32_t sc = a->spec_count <= GM_COMP_PIPE_MAX_SPEC ? a->spec_count : GM_COMP_PIPE_MAX_SPEC;
+    if (sc > 0u && memcmp(a->spec_vals, b->spec_vals, sc * sizeof(a->spec_vals[0])) != 0) {
+        return false;
+    }
+    return true;
+}
+
+void gm_comp_pipe_entry_release(gm_comp_pipe_entry_t *entry, bool device_alive) {
+    if (!entry) return;
+    uint32_t prev = atomic_fetch_sub_explicit(&entry->refcnt, 1u, memory_order_acq_rel);
+    if (prev == 1u) {
+        if (device_alive && entry->pipeline != VK_NULL_HANDLE &&
+            entry->vkd && entry->vkd->ok && entry->vkd->vk.destroy_pipeline) {
+            entry->vkd->vk.destroy_pipeline(entry->vkd->dev, entry->pipeline, NULL);
+        }
+        free(entry);
+    }
+}
+
+gm_comp_pipe_entry_t *gm_comp_pipe_cache_lookup(gm_pipeline_mgr_t *mgr,
+                                                const gm_comp_pipe_key_t *key) {
+    if (!mgr || !mgr->comp_pso_cache_on || !key || key->spec_count > GM_COMP_PIPE_MAX_SPEC)
+        return NULL;
+    uint32_t h = gm_comp_pipe_key_hash(key);
+    gm_fast_mutex_lock(&mgr->pso_cache_mu);
+    gm_comp_pipe_entry_t *hit = NULL;
+    for (uint32_t i = 0u; i < GM_COMP_PIPE_CACHE_CAP; ++i) {
+        gm_comp_pipe_entry_t *e = mgr->comp_pipe_cache.slots[i];
+        if (!e || e->hash != h) continue;
+        if (gm_comp_pipe_key_eq(&e->key, key)) {
+            e->lru = ++mgr->comp_pipe_cache.lru_seq;
+            atomic_fetch_add_explicit(&e->refcnt, 1u, memory_order_acq_rel);
+            mgr->comp_pipe_cache.hits++;
+            hit = e;
+            break;
+        }
+    }
+    if (!hit) mgr->comp_pipe_cache.misses++;
+    gm_fast_mutex_unlock(&mgr->pso_cache_mu);
+    return hit;
+}
+
+gm_comp_pipe_entry_t *gm_comp_pipe_cache_insert_or_get(gm_pipeline_mgr_t *mgr,
+                                                       const gm_comp_pipe_key_t *key,
+                                                       VkPipeline pipe,
+                                                       bool *out_inserted) {
+    if (out_inserted) *out_inserted = false;
+    if (!mgr || !mgr->comp_pso_cache_on || !key ||
+        key->spec_count > GM_COMP_PIPE_MAX_SPEC || pipe == VK_NULL_HANDLE) {
+        return NULL;
+    }
+    gm_comp_pipe_entry_t *fresh = (gm_comp_pipe_entry_t *)calloc(1u, sizeof(*fresh));
+    if (!fresh) return NULL;
+    uint32_t h = gm_comp_pipe_key_hash(key);
+    fresh->key = *key;
+    if (fresh->key.spec_count < GM_COMP_PIPE_MAX_SPEC) {
+        memset(&fresh->key.spec_vals[fresh->key.spec_count], 0,
+               (GM_COMP_PIPE_MAX_SPEC - fresh->key.spec_count) * sizeof(fresh->key.spec_vals[0]));
+    }
+    fresh->pipeline = pipe;
+    fresh->vkd = mgr->vkd;
+    atomic_init(&fresh->refcnt, 2u); /* 1 table ref + 1 caller ref */
+    fresh->hash = h;
+
+    gm_comp_pipe_entry_t *evicted = NULL;
+    gm_fast_mutex_lock(&mgr->pso_cache_mu);
+    uint32_t victim = 0u;
+    bool found_empty = false;
+    uint64_t best_lru = UINT64_MAX;
+    for (uint32_t i = 0u; i < GM_COMP_PIPE_CACHE_CAP; ++i) {
+        gm_comp_pipe_entry_t *e = mgr->comp_pipe_cache.slots[i];
+        if (!e) {
+            if (!found_empty) {
+                victim = i;
+                found_empty = true;
+            }
+            continue;
+        }
+        if (e->hash == h && gm_comp_pipe_key_eq(&e->key, key)) {
+            e->lru = ++mgr->comp_pipe_cache.lru_seq;
+            atomic_fetch_add_explicit(&e->refcnt, 1u, memory_order_acq_rel);
+            mgr->comp_pipe_cache.hits++;
+            gm_fast_mutex_unlock(&mgr->pso_cache_mu);
+            free(fresh);
+            if (out_inserted) *out_inserted = false;
+            return e;
+        }
+        if (!found_empty && e->lru < best_lru) {
+            best_lru = e->lru;
+            victim = i;
+        }
+    }
+    evicted = mgr->comp_pipe_cache.slots[victim];
+    fresh->lru = ++mgr->comp_pipe_cache.lru_seq;
+    mgr->comp_pipe_cache.slots[victim] = fresh;
+    if (!evicted) mgr->comp_pipe_cache.count++;
+    else mgr->comp_pipe_cache.evictions++;
+    gm_fast_mutex_unlock(&mgr->pso_cache_mu);
+
+    if (evicted) gm_comp_pipe_entry_release(evicted, true);
+    if (out_inserted) *out_inserted = true;
+    return fresh;
 }
 
 void *gm_render_pso_cache_lookup_retained(gm_pipeline_mgr_t *mgr,
