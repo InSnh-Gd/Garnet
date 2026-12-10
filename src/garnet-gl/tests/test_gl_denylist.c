@@ -18,6 +18,8 @@
 #include "../garnet_kopper_metal_pure.h"
 
 #include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +29,13 @@
 typedef void (*garnet_gl_proc_fn)(void);
 typedef garnet_gl_proc_fn (*garnet_gl_proc_resolver_fn)(const char *funcName);
 
+extern garnet_gl_proc_fn garnet_glzink_resolve_with_ctx(
+    const char *funcName,
+    bool use_fallback,
+    bool egl_ctx_active,
+    bool native_ctx_active,
+    garnet_gl_proc_resolver_fn egl_resolver,
+    garnet_gl_proc_resolver_fn fallback_resolver);
 extern garnet_gl_proc_fn garnet_glzink_resolve_with(
     const char *funcName,
     bool use_fallback,
@@ -191,6 +200,35 @@ test_denylist_json_edge_cases(void)
     char deep_doc[512];
     snprintf(deep_doc, sizeof(deep_doc), "{\"version\":1,\"extra\":%s,\"denied\":[{\"basename\":\"App\"}]}", deep);
     EXPECT_FALSE(garnet_gl_denylist_match_json(deep_doc, strlen(deep_doc), &proc));
+
+    /* Embedded NUL escape must not spoof prefix match */
+    const char *nul_spoof =
+        "{\"version\":1,\"denied\":[{\"basename\":\"App\\u0000evil\"}]}";
+    EXPECT_FALSE(garnet_gl_denylist_match_json(nul_spoof, strlen(nul_spoof), &proc));
+
+    /* Invalid surrogate pair / wrong types fail open */
+    const char *bad_surrogate =
+        "{\"version\":1,\"denied\":[{\"basename\":\"\\uD800\"}]}";
+    EXPECT_FALSE(garnet_gl_denylist_match_json(bad_surrogate, strlen(bad_surrogate), &proc));
+    const char *bad_denied_type =
+        "{\"version\":1,\"denied\":{\"basename\":\"App\"}}";
+    EXPECT_FALSE(garnet_gl_denylist_match_json(bad_denied_type, strlen(bad_denied_type), &proc));
+
+    /* Long executablePath (> 1024 bytes) still matches cleanly */
+    char long_path[2200];
+    strcpy(long_path, "/opt");
+    while (strlen(long_path) + 12 < 2000)
+        strcat(long_path, "/nested_dir");
+    strcat(long_path, "/LongTool");
+    char long_doc[2560];
+    snprintf(long_doc, sizeof(long_doc),
+             "{\"version\":1,\"denied\":[{\"executablePath\":\"%s\"}]}", long_path);
+    garnet_gl_process_identity long_proc = {
+        .bundle_id = NULL,
+        .executable_path = long_path,
+        .basename = "other",
+    };
+    EXPECT_TRUE(garnet_gl_denylist_match_json(long_doc, strlen(long_doc), &long_proc));
 }
 
 static void
@@ -301,6 +339,21 @@ test_libglzink_dispatch(void)
     EXPECT_TRUE(fn == dummy_apple_proc);
     EXPECT_TRUE(g_last_apple_name && strcmp(g_last_apple_name, "glClear") == 0);
 
+    /* Active native CGL context with no active EGL context falls back transparently */
+    g_last_egl_name = NULL;
+    g_last_apple_name = NULL;
+    fn = garnet_glzink_resolve_with_ctx(
+        "glClearColor", false, false, true, mock_egl_resolver, mock_apple_resolver);
+    EXPECT_TRUE(fn == dummy_apple_proc);
+    EXPECT_TRUE(g_last_apple_name && strcmp(g_last_apple_name, "glClearColor") == 0);
+    EXPECT_TRUE(g_last_egl_name == NULL);
+
+    /* Inactive EGL + inactive native context still routes to EGL for pre-resolution */
+    fn = garnet_glzink_resolve_with_ctx(
+        "glGetString", false, false, false, mock_egl_resolver, mock_apple_resolver);
+    EXPECT_TRUE(fn == dummy_egl_proc);
+    EXPECT_TRUE(g_last_egl_name && strcmp(g_last_egl_name, "glGetString") == 0);
+
     /* Integration check via OSMesaGetProcAddress + env vars */
     garnet_glzink_set_test_resolvers(mock_egl_resolver, mock_apple_resolver);
     unsetenv("GARNET_GL_FALLBACK");
@@ -346,6 +399,14 @@ test_kopper_metal_pure_helpers(void)
     garnet_kopper_metal_pixel_size(0.0, 0.0, 2.0, &w, &h);
     EXPECT_EQ_INT(w, 0);
     EXPECT_EQ_INT(h, 0);
+
+    /* Non-finite and overflowing dimensions fail safely without UB */
+    garnet_kopper_metal_pixel_size(NAN, INFINITY, NAN, &w, &h);
+    EXPECT_EQ_INT(w, 0);
+    EXPECT_EQ_INT(h, 0);
+    garnet_kopper_metal_pixel_size(1e30, 100.0, 2.0, &w, &h);
+    EXPECT_EQ_INT(w, INT_MAX);
+    EXPECT_EQ_INT(h, 200);
 
     /* Opaque alpha policy */
     EXPECT_TRUE(garnet_kopper_metal_should_present_opaque(false, NULL, true, true));

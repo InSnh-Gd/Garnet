@@ -40,6 +40,7 @@ typedef struct json_cursor {
 } json_cursor;
 
 #define JSON_MAX_DEPTH 32
+#define GARNET_GL_PATH_CAP (PATH_MAX > 4096 ? PATH_MAX : 4096)
 
 static void
 skip_ws(json_cursor *c)
@@ -77,7 +78,7 @@ hex_digit(char ch)
 }
 
 static bool
-append_utf8(char *out, size_t cap, size_t *len, uint32_t cp)
+append_utf8(char *out, size_t cap, size_t *len, uint32_t cp, bool *truncated)
 {
     char buf[4];
     size_t n = 0;
@@ -105,11 +106,13 @@ append_utf8(char *out, size_t cap, size_t *len, uint32_t cp)
     }
 
     if (out && cap > 0) {
-        for (size_t i = 0; i < n; i++) {
-            if (*len + 1 < cap) {
-                out[*len] = buf[i];
-                (*len)++;
-            }
+        /* Reject embedded NULs from truncating decoded C-string comparisons. */
+        if (cp == 0u || *len + n >= cap) {
+            if (truncated)
+                *truncated = true;
+        } else {
+            memcpy(out + *len, buf, n);
+            *len += n;
         }
     }
     return true;
@@ -183,11 +186,8 @@ parse_string(json_cursor *c, char *out, size_t cap, bool *truncated)
                 } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
                     return false;
                 }
-                size_t before = out_len;
-                if (!append_utf8(out, cap, &out_len, cp))
+                if (!append_utf8(out, cap, &out_len, cp, truncated))
                     return false;
-                if (out && cap > 0 && out_len == before && truncated)
-                    *truncated = true;
                 continue;
             }
             default:
@@ -403,7 +403,7 @@ parse_denied_entry(json_cursor *c, const garnet_gl_process_identity *proc,
                    bool *matched_out)
 {
     char key[64];
-    char val[PATH_MAX > 1024 ? PATH_MAX : 1024];
+    char val[GARNET_GL_PATH_CAP];
     bool entry_matched = false;
 
     if (!consume_char(c, '{'))
@@ -643,7 +643,7 @@ garnet_gl_should_fallback_ex(const garnet_gl_env_overrides *env,
         return true;
 
     if (env && env->home_dir && env->home_dir[0] != '\0') {
-        char user_path[PATH_MAX > 1024 ? PATH_MAX : 1024];
+        char user_path[GARNET_GL_PATH_CAP];
         int n = snprintf(user_path, sizeof(user_path), "%s%s",
                          env->home_dir, GARNET_GL_USER_DENYLIST_SUFFIX);
         if (n > 0 && (size_t)n < sizeof(user_path)) {
@@ -661,7 +661,9 @@ path_basename_ptr(const char *path)
     if (!path || path[0] == '\0')
         return NULL;
     const char *slash = strrchr(path, '/');
-    return slash ? (slash + 1) : path;
+    if (!slash)
+        return path;
+    return slash[1] != '\0' ? (slash + 1) : NULL;
 }
 
 bool
@@ -679,17 +681,23 @@ garnet_gl_should_fallback_current_process(void)
         return true;
     }
 
-    char exec_buf[PATH_MAX > 1024 ? PATH_MAX : 1024];
+    char exec_buf[GARNET_GL_PATH_CAP];
     exec_buf[0] = '\0';
-    char resolved_buf[PATH_MAX > 1024 ? PATH_MAX : 1024];
-    resolved_buf[0] = '\0';
+    char *heap_exec = NULL;
+    char *heap_resolved = NULL;
+    const char *raw_exec = NULL;
     char bundle_buf[512];
     bundle_buf[0] = '\0';
 
 #ifdef __APPLE__
     uint32_t exec_size = (uint32_t)sizeof(exec_buf);
-    if (_NSGetExecutablePath(exec_buf, &exec_size) != 0)
-        exec_buf[0] = '\0';
+    if (_NSGetExecutablePath(exec_buf, &exec_size) == 0) {
+        raw_exec = exec_buf;
+    } else if (exec_size > sizeof(exec_buf) && exec_size <= 65536u) {
+        heap_exec = (char *)malloc(exec_size);
+        if (heap_exec && _NSGetExecutablePath(heap_exec, &exec_size) == 0)
+            raw_exec = heap_exec;
+    }
 
     CFBundleRef main_bundle = CFBundleGetMainBundle();
     if (main_bundle) {
@@ -703,16 +711,26 @@ garnet_gl_should_fallback_current_process(void)
     }
 #else
     ssize_t n = readlink("/proc/self/exe", exec_buf, sizeof(exec_buf) - 1u);
-    if (n > 0)
+    if (n > 0 && (size_t)n < sizeof(exec_buf) - 1u) {
         exec_buf[(size_t)n] = '\0';
+        raw_exec = exec_buf;
+    } else if (n > 0) {
+        size_t cap = 16384u;
+        heap_exec = (char *)malloc(cap);
+        if (heap_exec) {
+            ssize_t hn = readlink("/proc/self/exe", heap_exec, cap - 1u);
+            if (hn > 0 && (size_t)hn < cap) {
+                heap_exec[(size_t)hn] = '\0';
+                raw_exec = heap_exec;
+            }
+        }
+    }
 #endif
 
     const char *exec_path = NULL;
-    if (exec_buf[0] != '\0') {
-        if (realpath(exec_buf, resolved_buf) != NULL)
-            exec_path = resolved_buf;
-        else
-            exec_path = exec_buf;
+    if (raw_exec && raw_exec[0] != '\0') {
+        heap_resolved = realpath(raw_exec, NULL);
+        exec_path = heap_resolved ? heap_resolved : raw_exec;
     }
 
     garnet_gl_process_identity proc = {
@@ -721,5 +739,8 @@ garnet_gl_should_fallback_current_process(void)
         .basename = path_basename_ptr(exec_path),
     };
 
-    return garnet_gl_should_fallback_ex(&env, &proc, GARNET_GL_SYSTEM_DENYLIST_PATH);
+    bool res = garnet_gl_should_fallback_ex(&env, &proc, GARNET_GL_SYSTEM_DENYLIST_PATH);
+    free(heap_resolved);
+    free(heap_exec);
+    return res;
 }

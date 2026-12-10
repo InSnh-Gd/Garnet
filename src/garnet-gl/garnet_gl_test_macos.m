@@ -7,6 +7,8 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include "garnet_kopper_metal_pure.h"
+
 #include <stdlib.h>
 
 typedef struct garnet_macos_window {
@@ -26,7 +28,9 @@ garnet_macos_window_create(int width, int height)
         NSRect rect = NSMakeRect(80, 80, width, height);
         NSWindow *window = [[NSWindow alloc]
             initWithContentRect:rect
-                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                      styleMask:(NSWindowStyleMaskTitled |
+                                 NSWindowStyleMaskClosable |
+                                 NSWindowStyleMaskResizable)
                         backing:NSBackingStoreBuffered
                           defer:NO];
         if (!window)
@@ -79,6 +83,39 @@ garnet_macos_window_pump(garnet_macos_window *win)
             [NSApp sendEvent:ev];
         }
         [NSApp updateWindows];
+    }
+}
+
+void
+garnet_macos_window_resize(garnet_macos_window *win, int width, int height)
+{
+    if (!win)
+        return;
+    @autoreleasepool {
+        [win->window setContentSize:NSMakeSize(width, height)];
+        win->layer.bounds = win->view.bounds;
+        CGFloat scale = win->window.backingScaleFactor > 0.0
+            ? win->window.backingScaleFactor
+            : 1.0;
+        win->layer.contentsScale = scale;
+        garnet_macos_window_pump(win);
+    }
+}
+
+void
+garnet_macos_window_pixel_size(garnet_macos_window *win, int *out_w, int *out_h)
+{
+    if (!win) {
+        if (out_w)
+            *out_w = 0;
+        if (out_h)
+            *out_h = 0;
+        return;
+    }
+    @autoreleasepool {
+        CGSize sz = win->layer.bounds.size;
+        CGFloat scale = win->layer.contentsScale;
+        garnet_kopper_metal_pixel_size(sz.width, sz.height, scale, out_w, out_h);
     }
 }
 

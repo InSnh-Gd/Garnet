@@ -7,6 +7,7 @@
 #ifndef GARNET_KOPPER_METAL_PURE_H
 #define GARNET_KOPPER_METAL_PURE_H
 
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -33,13 +34,29 @@ garnet_kopper_metal_pixel_size(double bounds_w, double bounds_h,
                                double contents_scale,
                                int *out_w, int *out_h)
 {
-    double scale = (contents_scale > 0.0) ? contents_scale : 1.0;
-    int w = (bounds_w > 0.0) ? (int)lround(bounds_w * scale) : 0;
-    int h = (bounds_h > 0.0) ? (int)lround(bounds_h * scale) : 0;
-    if (bounds_w > 0.0 && w <= 0)
-        w = 1;
-    if (bounds_h > 0.0 && h <= 0)
-        h = 1;
+    double scale = (isfinite(contents_scale) && contents_scale > 0.0)
+        ? contents_scale
+        : 1.0;
+    int w = 0;
+    int h = 0;
+    if (isfinite(bounds_w) && bounds_w > 0.0) {
+        double scaled_w = bounds_w * scale;
+        if (!isfinite(scaled_w) || scaled_w >= (double)INT_MAX) {
+            w = INT_MAX;
+        } else {
+            long rounded = lround(scaled_w);
+            w = (rounded <= 0) ? 1 : (rounded > INT_MAX ? INT_MAX : (int)rounded);
+        }
+    }
+    if (isfinite(bounds_h) && bounds_h > 0.0) {
+        double scaled_h = bounds_h * scale;
+        if (!isfinite(scaled_h) || scaled_h >= (double)INT_MAX) {
+            h = INT_MAX;
+        } else {
+            long rounded = lround(scaled_h);
+            h = (rounded <= 0) ? 1 : (rounded > INT_MAX ? INT_MAX : (int)rounded);
+        }
+    }
     if (out_w)
         *out_w = w;
     if (out_h)
