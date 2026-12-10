@@ -1,0 +1,72 @@
+# Metal Runtime, Cross-Process Surfaces, Scheduling, Statistics, and OpenGL
+
+## 1. Zero-Copy `ioaccel_vram` With Runtime `GarnetOffsetProber` and Arbitrary 64B-Aligned `bytesPerRow`
+
+- **Status**: Accepted
+- **Date**: 2026-12-10
+- **Repos**: `Garnet` (`src/garnet/src/amd/garnet_ioaccel_res.{cpp,hpp}`, `garnet_ioaccel_res_pure.h`, `src/garnet-metal/core/gm_texture_format.c`, `src/garnet-metal/garnet_textures.m`)
+
+### Context
+Cross-process `IOSurface` sharing (Electron/Chromium/XMCL -> `WindowServer`) previously forced CPU staging (`host_import`) whenever `IOSurfaceGetBytesPerRow` was not 256-byte aligned. During continuous mouse window resize, macOS allocates 64B-aligned `IOSurface` widths, causing ~75% of drag frames to miss `ioaccel_vram`, fall back to `bytesNoCopy` + CPU copyback, and block `waitUntilScheduled` on `[self waitUntilCompleted]`.
+
+### Decision
+- Match Apple's native `AMDRadeonX6000` design: keep kernel `GarnetOffsetProber` (zero hardcoded `IOAccelResource2`/`VidMemory`/`IOSurface` struct offsets, AuxKC `OSMetaClass` fallback for slot-36 `getLength()` thunks in `b10f3daf`), accept arbitrary pixel/64B-aligned `surf_bpr` in `gm_ioaccel_tex_preflight_ok`, allocate GPU VRAM at `vram_pitch = align_up_256(surf_bpr)`, create `VkImage` directly with `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` (`rowPitch = vram_pitch`), and handle `vram_pitch != surf_bpr` via batched 2D pitched SDMA `pageon`/`pageoff` (`47d6c187`).
+- Eliminate synchronous PCIe BAR0 CPU zeroing stalls during live resize via a bounded same-owner retired VRAM recycle pool (`PureVramRecyclePool`, strictly enforcing `ownerTask == callerTask && ownerPid == callerPid`, clearing owner on cross-task write, flushing on OOM/close/shutdown/S3/hang) plus batched SDMA `COPY_LINEAR` zeroing for cold `>= 64 KiB` allocations (`47d6c187`).
+
+### Alternatives Considered
+- **Hardcode macOS 26.x `IOAccelResource2` offsets**:
+  - Rejected: brittle across macOS minor updates; runtime `GarnetOffsetProber` fails closed safely if Apple shifts struct layout.
+- **Require `surf_bpr % 256 == 0` in userspace preflight**:
+  - Rejected: broke zero-copy on ~75% of interactive mouse-resize widths (`cap2-gpu.sample` showed `96/169` texture creations falling back to CPU standin and `218.6 ms` resize frame spikes).
+
+---
+
+## 2. Decouple `waitUntilScheduled` and `commitAndHold` From Full GPU Completion
+
+- **Status**: Accepted
+- **Date**: 2026-12-10
+- **Repos**: `Garnet` (`src/garnet-metal/garnet_command_buffer.m`, `garnet_commands.m`, `core/gm_surface_display.h`, `core/gm_command_sched.h`)
+
+### Context
+AppKit live window resize (`presentsWithTransaction = YES`) calls `-[MTLCommandBuffer waitUntilScheduled]` on the main/render commit path. Falling back to `[self waitUntilCompleted]` on zero-copy `ioaccel_vram` surfaces stalled AppKit's mouse-tracking loop even when GPU timeline synchronization (`MTLSharedEvent` + `PUBLISH_WRITE`) already ordered producer and `WindowServer`.
+
+### Decision
+Match Apple's `-[_MTLCommandBuffer waitUntilScheduled]` semantics (`0ba0ba4e`): return as soon as the command buffer is submitted to the GPU ring and `PUBLISH_WRITE` timeline metadata is recorded whenever all written `IOSurface`s are zero-copy `ioaccel_vram`. Keep synchronous `[self waitUntilCompleted]` strictly for genuine `host_import` CPU-staging writes (`gm_cb_has_non_ioaccel_ios_write`) and triage switch `GARNET_SYNC_WAIT_SCHEDULED=1`. Implement bounded FIFO deferred-wake `commitAndHold` with automatic flush on non-held commit/wait/present/finish (`GARNET_NO_COMMIT_AND_HOLD=1` kill-switch).
+
+---
+
+## 3. Native `IOReport` Channels in `GarnetStatistics` (AuxKC + BootKC Parity)
+
+- **Status**: Accepted
+- **Date**: 2026-12-10
+- **Repos**: `Garnet` (`src/garnet-accel/src/{GarnetAccel.cpp,accel_latebind*.{cpp,inc,h},garnetaccel_pure.h}`)
+
+### Context
+Overriding only `writePerformanceStats` (`_vslot36`) populated `PerformanceStatistics` in IORegistry, leaving macOS `IOReport` clients (Activity Monitor GPU History, `powermetrics`) without live GPU channel data.
+
+### Decision
+Wire `IOAccelStatistics2` slots `39/40/41` (`setupChannels`, `configureReport`, `updateReport`) in both AuxKC and BootKC late-bind (resolving symbols dynamically via `resolveSym` with fail-closed prologue verification, `3ced94ac`) using lock-free atomic busy-time accounting and zero locks held across parent calls.
+
+---
+
+## 4. Dual-Track OpenGL Strategy: Complete `AppleMetalOpenGLRenderer` SPIs + Harden Zink GL 4.6
+
+- **Status**: Accepted
+- **Date**: 2026-12-10
+- **Repos**: `Garnet` (`src/garnet-metal/`, `src/garnet-gl/`), `mesa` (`src/gallium/drivers/zink/zink_kopper.c`, `src/egl/drivers/dri2/platform_macos.m`, `src/vulkan/wsi/wsi_common_metal_layer.m`)
+
+### Context
+Unmodified native macOS productivity apps (CAD, 3D slicers, Adobe suites, wxGLCanvas/Qt/Cocoa `NSOpenGLView`) link Apple's `OpenGL.framework -> AppleMetalOpenGLRenderer -> GarnetMetal.bundle` (OpenGL 2.1/3.2/4.1). Hardened Runtime and AMFI prevent injecting a replacement `OpenGL.framework` into signed commercial apps. Meanwhile, LWJGL/GLFW apps and Wine/CrossOver need OpenGL 4.6 features (SSBOs, compute, DSA) beyond Apple's deprecated GL 4.1.
+
+### Decision
+- **Native macOS productivity apps**: Implement the full `AppleMetalOpenGLRenderer` Metal SPI surface directly over RADV Vulkan extensions (`LogicOp`, `ProvokingVertex`, `PrimitiveRestart` including custom index rewrite, `VK_EXT_custom_border_color` + `ClampToZero` fix, `SampleMask`/`SampleCoverage` with stale `sampleCoverageInvert` guard, `yInvert` MSAA resolve, `GarnetGLDrawable` 256-slot 8/10/16F formats + swap interval/rect, `newTextureWithSurface:buffer:`, `libGLDPlugin` GLIR lowering, SkyLight `IOAccel*Surface` interposition).
+- **Modern GL 4.6 apps & Wine/CrossOver**: Maintain and harden Mesa Zink (`libGLzink.c`, `garnet_gl_denylist.c`, `zink_kopper.c`, `platform_macos.m`).
+
+### Alternatives Considered
+- **Intercept Apple `OpenGL.framework` / `CGL` system-wide into Zink via `DYLD_INSERT_LIBRARIES`**:
+  - Rejected: blocked by AMFI / Hardened Runtime on signed commercial productivity software.
+
+---
+
+## Change Log
+- `2026-12-10`: Initial functional-domain consolidation (`b10f3daf`, `4fe4768d`, `baf78041`, `47d6c187`, `180cc044`, `0ba0ba4e`, `3ced94ac`, Mesa `547855b0870`).

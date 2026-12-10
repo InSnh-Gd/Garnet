@@ -1,0 +1,23 @@
+# Architecture Decisions by Functional Domain
+
+Engineering decisions for the Garnet RDNA 4 driver stack are organized by **functional domain** rather than release numbers or chronological IDs so contributors and agents can locate the rationale, rejected alternatives, and retirement criteria for any subsystem in one place.
+
+## Domain Index
+
+| Domain Document | Scope | Key Active Decisions |
+| --- | --- | --- |
+| [compute-and-compiler.md](compute-and-compiler.md) | Compute shaders, Mesa RADV/ACO heuristics, Managed VRAM, UMQ submission, hardware ray tracing | Keep VGPR-resident VMEM loops on Wave64; default Full-BAR Eager Managed VRAM; keep MES 12.1 UMQ over `IOAccelCommandQueue`; retain HW BVH8 + RT-MLAS for Metal RT |
+| [display-and-scanout.md](display-and-scanout.md) | `IOFramebuffer`, `IOAccelDisplayPipe`, DCN 4.01 scanout, AGDC capabilities, VRR, DDC | Inherit `IOFramebuffer` directly (no `IONDRVFramebuffer`); graduate `GarnetDisplayPipe` zero-copy VRAM flips over `rdna4scan`; keep AGDC CSC/Degamma isolated until calibrated; VRR default-ON standby |
+| [metal-and-surfaces.md](metal-and-surfaces.md) | `IOAccelResource2`, `IOSurface` zero-copy VRAM, `waitUntilScheduled`, OpenGL compatibility | Runtime `GarnetOffsetProber` (`ioaccel_vram`); accept arbitrary 64B-aligned `bytesPerRow` via kernel `vram_pitch`; same-task VRAM recycle pool; non-blocking `waitUntilScheduled`; dual-track OpenGL (`AppleMetalOpenGLRenderer` + Zink 4.6) |
+| [video-and-media.md](video-and-media.md) | Hardware video decode/encode, VCN 5.0, JPEG 5.0 | Standardize userspace video on RADV Vulkan Video over kernel VCN0/VCN1 (indexes [ADR-0001](../adr/0001-defer-vcn5-native-decode.md)) |
+| [legacy-retirement.md](legacy-retirement.md) | Cross-domain fallback and compatibility cleanup ledger | Tracks superseded fallbacks slated for `0.3.0` removal with explicit graduation gates, separated from permanent safety rails |
+
+## Conventions
+
+- **Record *why* and rejected options**: Every decision entry captures **Status**, **Context**, **Decision**, **Alternatives Considered** (with measured hardware or ISA evidence), and **Consequences**.
+- **Append-only change log**: When a decision is revised or superseded, update its status and append a dated entry rather than deleting prior rationale.
+- **Check drift via Git**: Before relying on a domain document during a refactor, verify whether implementation files moved ahead of it:
+  ```sh
+  git log -1 --format=%H -- <code-path>
+  git log -1 --format=%H -- docs/decisions/<domain>.md
+  ```

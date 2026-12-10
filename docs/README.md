@@ -19,7 +19,8 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 
 | Document | Purpose |
 | --- | --- |
-| [docs/adr/0001-defer-vcn5-native-decode.md](adr/0001-defer-vcn5-native-decode.md) | Architecture decision record deferring direct native VCN 5.0 decode in favor of Vulkan Video |
+| [docs/decisions/README.md](decisions/README.md) | Functional-domain architecture decisions (`compute-and-compiler`, `display-and-scanout`, `metal-and-surfaces`, `video-and-media`) and superseded fallback retirement ledger (`legacy-retirement`) |
+| [docs/adr/0001-defer-vcn5-native-decode.md](adr/0001-defer-vcn5-native-decode.md) | Historical ADR retiring userspace direct native VCN 5.0 decode in favor of Vulkan Video |
 | [full-bar-aperture.md](rdna4/full-bar-aperture.md) | Pre-PCI Full-BAR compatibility (`GarnetPCIBarCompat.kext`), 8/16/32 GiB VRAM apertures, and SKU notes |
 | [memory-reports.md](rdna4/memory-reports.md) | Native VRAM/GART reporting, large-memory budgets, `GARNET_SHARED_VRAM=auto`, and `Garnet,MemoryCaps` |
 | [large-buffer-backing.md](rdna4/large-buffer-backing.md) | Multi-gigabyte buffers, composite backing, and 64-bit BDA addressing |
