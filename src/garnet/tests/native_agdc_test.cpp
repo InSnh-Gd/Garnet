@@ -268,6 +268,19 @@ void test_wire_builders(Suite &s) {
     s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 1920u, 1080u) == 0 &&
             rdna4_agdc_rd32(pc, 0x30u) == 1920u && rdna4_agdc_rd32(pc, 0x34u) == 1080u,
             "pipeline caps fills scaler dimensions");
+    rdna4_le32(pc, 0x04u, RDNA4_AGDC_GAMMA_TYPE);
+    s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 1920u, 1080u) == 0 &&
+            rdna4_agdc_rd32(pc, 0x08u) == 1u &&
+            rdna4_agdc_rd32(pc, 0x0cu) == 0u &&
+            rdna4_agdc_rd64(pc, 0x10u) == RDNA4_AGDC_GAMMA_PLANE_MASK &&
+            rdna4_agdc_rd32(pc, 0x18u) == RDNA4_AGDC_IB_LATENCY &&
+            rdna4_agdc_rd32(pc, 0x1cu) == RDNA4_AGDC_GAMMA_LUT_16BIT &&
+            rdna4_agdc_rd32(pc, 0x20u) == 1u &&
+            rdna4_agdc_rd64(pc, 0x24u) == RDNA4_AGDC_GAMMA_ENTRY_COUNT &&
+            rdna4_agdc_rd32(pc, 0x2cu) == 0u &&
+            rdna4_agdc_rd32(pc, 0x30u) == RDNA4_AGDC_IB_LATENCY &&
+            rdna4_agdc_rd64(pc, 0x34u) == 0ull,
+            "pipeline caps fills GammaArray entry for CoreDisplay/IOPresentment");
 }
 
 void test_dynamic_runtime_resolution(Suite &s) {

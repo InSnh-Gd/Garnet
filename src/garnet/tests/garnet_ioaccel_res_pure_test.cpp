@@ -964,6 +964,27 @@ void test_abi_2_2_contracts() {
     assert(selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_IOACCEL_RES_SYNC_STATE, false));
 }
 
+void test_mem_get_length_target_selection() {
+    constexpr uint64_t kSysFn  = 0xffffff8001001000ull;
+    constexpr uint64_t kVidFn  = 0xffffff8001002000ull;
+    constexpr uint64_t kFwdFn  = 0xffffff8009003000ull; // AuxKC GarnetSysMemory / GarnetVidMemory forwarder
+
+    // Direct family vtable pointers (BootKC late-bind or unsubclassed objects) hit fast path.
+    assert(select_mem_get_length_target(kSysFn, kSysFn, kVidFn, false, false) == MemLenTarget::kCallSlotFn);
+    assert(select_mem_get_length_target(kVidFn, kSysFn, kVidFn, false, false) == MemLenTarget::kCallSlotFn);
+
+    // AuxKC forwarder thunks resolve to the verified IOAcceleratorFamily2 base getter when
+    // OSMetaClass ancestry proves IOAccelSysMemory or IOAccelVidMemory.
+    assert(select_mem_get_length_target(kFwdFn, kSysFn, kVidFn, true, false) == MemLenTarget::kCallSysMemBase);
+    assert(select_mem_get_length_target(kFwdFn, kSysFn, kVidFn, false, true) == MemLenTarget::kCallVidMemBase);
+
+    // Non-memory / null pointers fail closed.
+    assert(select_mem_get_length_target(kFwdFn, kSysFn, kVidFn, false, false) == MemLenTarget::kReject);
+    assert(select_mem_get_length_target(0ull, kSysFn, kVidFn, true, false) == MemLenTarget::kReject);
+    assert(select_mem_get_length_target(kFwdFn, 0ull, kVidFn, true, false) == MemLenTarget::kReject);
+    assert(select_mem_get_length_target(kFwdFn, kSysFn, 0ull, false, true) == MemLenTarget::kReject);
+}
+
 } // namespace
 
 int main() {
@@ -973,6 +994,7 @@ int main() {
     test_paging_and_lock_order();
     test_refcounted_registry_and_zero_trust();
     test_abi_2_2_contracts();
+    test_mem_get_length_target_selection();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
     return 0;
 }

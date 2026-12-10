@@ -51,6 +51,29 @@ constexpr bool res62_should_shortcut(bool legacyShortcutSwitch, bool ioaccelResA
     return legacyShortcutSwitch && !ioaccelResActive;
 }
 
+// Resolve IOAccelMemory::getLength() call target: accept direct family vtable pointers
+// (raw IOAccelSysMemory/IOAccelVidMemory or BootKC late-bind) and verified subclasses
+// (GarnetSysMemory/GarnetVidMemory AuxKC forwarder thunks) by falling back to the
+// validated IOAcceleratorFamily2 base getter when OSMetaClass ancestry matches.
+enum class MemLenTarget : uint8_t {
+    kReject         = 0u,
+    kCallSlotFn     = 1u,
+    kCallSysMemBase = 2u,
+    kCallVidMemBase = 3u,
+};
+
+constexpr MemLenTarget select_mem_get_length_target(uint64_t fnAddr, uint64_t sysFn,
+                                                    uint64_t vidFn, bool isSysMeta,
+                                                    bool isVidMeta) {
+    if (fnAddr == 0ull) return MemLenTarget::kReject;
+    if ((sysFn != 0ull && fnAddr == sysFn) || (vidFn != 0ull && fnAddr == vidFn)) {
+        return MemLenTarget::kCallSlotFn;
+    }
+    if (isSysMeta && sysFn != 0ull) return MemLenTarget::kCallSysMemBase;
+    if (isVidMeta && vidFn != 0ull) return MemLenTarget::kCallVidMemBase;
+    return MemLenTarget::kReject;
+}
+
 constexpr uint32_t align_up_256(uint32_t v) {
     return (v == 0u || v > (0xFFFFFFFFu - (kLinearPitchAlign - 1u)))
                ? 0u

@@ -360,15 +360,32 @@ static inline int rdna4_agdc_fill_link_config(uint8_t *out, size_t len, uint32_t
     return rdna4_agdc_fill_link_config_t(out, len, &t);
 }
 
-#define RDNA4_AGDC_SCALER_TYPE 0x10u
-#define RDNA4_AGDC_IB_TYPE     0x40u
-#define RDNA4_AGDC_IB_LATENCY  0x3f800000u
+#define RDNA4_AGDC_GAMMA_TYPE        0x2u
+#define RDNA4_AGDC_SCALER_TYPE       0x10u
+#define RDNA4_AGDC_IB_TYPE           0x40u
+#define RDNA4_AGDC_IB_LATENCY        0x3f800000u
+#define RDNA4_AGDC_GAMMA_PLANE_MASK  0xffull
+#define RDNA4_AGDC_GAMMA_LUT_16BIT   0x2000u
+#define RDNA4_AGDC_GAMMA_ENTRY_COUNT 256ull
 
 static inline int rdna4_agdc_fill_pipeline_caps(uint8_t *out, size_t len, uint32_t w, uint32_t h)
 {
     if (!out || len != RDNA4_AGDC_PIPELINE_CAPS_LEN) return 1;
     const uint32_t type = rdna4_agdc_rd32(out, 0x04u);
     for (size_t i = 0; i < len; i++) out[i] = 0;
+    if (type == RDNA4_AGDC_GAMMA_TYPE) {
+        rdna4_le32(out, 0x08u, 1u);
+        rdna4_le32(out, 0x0cu, 0u);
+        rdna4_le64(out, 0x10u, RDNA4_AGDC_GAMMA_PLANE_MASK);
+        rdna4_le32(out, 0x18u, RDNA4_AGDC_IB_LATENCY);
+        rdna4_le32(out, 0x1cu, RDNA4_AGDC_GAMMA_LUT_16BIT);
+        rdna4_le32(out, 0x20u, 1u);
+        rdna4_le64(out, 0x24u, RDNA4_AGDC_GAMMA_ENTRY_COUNT);
+        rdna4_le32(out, 0x2cu, 0u);
+        rdna4_le32(out, 0x30u, RDNA4_AGDC_IB_LATENCY);
+        rdna4_le64(out, 0x34u, 0ull);
+        return 0;
+    }
     if (type == RDNA4_AGDC_IB_TYPE) {
         rdna4_le32(out, 0x08u, 1u);
         rdna4_le32(out, 0x0cu, 1u);

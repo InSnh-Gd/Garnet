@@ -1110,6 +1110,9 @@ struct KernelMetaReader {
 };
 
 // Tier 1 virtual getter: IOAccelMemory::getLength() at dynamically verified vtable slot.
+// AuxKC subclasses (GarnetSysMemory / GarnetVidMemory) populate slot 36 with naked
+// forwarder thunks in GarnetAccel.kext, so match either the verified family getter
+// directly or a validated IOAccelSysMemory / IOAccelVidMemory OSMetaClass subclass.
 uint64_t ioaccel_mem_get_length(void *memObj) {
     if (!kptr_aligned_ptr(memObj) || gMeta.memGetLenSlot == 0u) return 0ull;
     const uint64_t objAddr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(memObj));
@@ -1120,11 +1123,24 @@ uint64_t ioaccel_mem_get_length(void *memObj) {
     if (!safe_kv_read(slotAddr, &fnAddr, sizeof(fnAddr)) || !kptr_ok_u64(fnAddr)) {
         return 0ull;
     }
-    if (fnAddr != gMeta.sysMemGetLenFn && fnAddr != gMeta.vidMemGetLenFn) {
+    using GetLenFn = uint64_t (*)(const void *);
+    if (fnAddr == gMeta.sysMemGetLenFn || fnAddr == gMeta.vidMemGetLenFn) {
+        return reinterpret_cast<GetLenFn>(static_cast<uintptr_t>(fnAddr))(memObj);
+    }
+    const bool isSys = safe_is_meta(objAddr, gMeta.sysMem);
+    const bool isVid = !isSys && safe_is_meta(objAddr, gMeta.vidMem);
+    switch (select_mem_get_length_target(
+        fnAddr, gMeta.sysMemGetLenFn, gMeta.vidMemGetLenFn, isSys, isVid)) {
+    case MemLenTarget::kCallSlotFn:
+        return reinterpret_cast<GetLenFn>(static_cast<uintptr_t>(fnAddr))(memObj);
+    case MemLenTarget::kCallSysMemBase:
+        return reinterpret_cast<GetLenFn>(static_cast<uintptr_t>(gMeta.sysMemGetLenFn))(memObj);
+    case MemLenTarget::kCallVidMemBase:
+        return reinterpret_cast<GetLenFn>(static_cast<uintptr_t>(gMeta.vidMemGetLenFn))(memObj);
+    case MemLenTarget::kReject:
+    default:
         return 0ull;
     }
-    using GetLenFn = uint64_t (*)(const void *);
-    return reinterpret_cast<GetLenFn>(static_cast<uintptr_t>(fnAddr))(memObj);
 }
 
 inline void retain_bo(GarnetSharedVramBo *bo) {
@@ -2023,9 +2039,12 @@ int handle_vidmem_alloc(void *vmSelf, uint64_t *ret) {
     // Tier 1 virtual getter: dynamically verified IOAccelMemory::getLength().
     const uint64_t reqLen = ioaccel_mem_get_length(vmSelf);
     const uint64_t allocBytes = align_up_page(reqLen);
-    if (allocBytes == 0ull || allocBytes > kMaxIoAccelBoBytes) {
+    if (allocBytes == 0ull) {
         *ret = 0ull;
         return 1;
+    }
+    if (allocBytes > kMaxIoAccelBoBytes) {
+        return 0; // Oversized allocation: clean fallthrough to legacy SysMem.
     }
 
     const IOReturn brc = ensure_vram_bo_unlocked(vmSelf, resSelf, nullptr, allocBytes, nullptr);
