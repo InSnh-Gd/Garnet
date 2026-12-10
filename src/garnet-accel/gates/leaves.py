@@ -33,7 +33,7 @@ LEAVES: list[tuple[str, str, list[int]]] = [
     ("GarnetSharedUserClient", "IOAccelSharedUserClient2", []),
     ("GarnetCommandQueue", "IOAccelCommandQueue", []),
     ("GarnetDisplayPipe", "IOAccelDisplayPipe", [277]),
-    ("GarnetStatistics", "IOAccelStatistics2", [36]),
+    ("GarnetStatistics", "IOAccelStatistics2", [36, 39, 40, 41]),
     ("IOAccelGarnetSubmitter", "IOAccelSubmitter2", [18, 95, 184, 185, 266, 286, 292]),
     ("GarnetFramebuffer", "IOFramebuffer", list(FB_EXTRA)),
 ]

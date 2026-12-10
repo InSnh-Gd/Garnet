@@ -424,7 +424,10 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
         return false;
     }
 
-    if (!resolveSym(kClsStatistics, "__ZN18IOAccelStatistics221writePerformanceStatsEP12OSDictionaryb", 36, outSlots.statsWritePerf)) {
+    if (!resolveSym(kClsStatistics, "__ZN18IOAccelStatistics221writePerformanceStatsEP12OSDictionaryb", 36, outSlots.statsWritePerf) ||
+        !resolveSym(kClsStatistics, "__ZN18IOAccelStatistics213setupChannelsEv", 39, outSlots.statsSetupChannels) ||
+        !resolveSym(kClsStatistics, "__ZN18IOAccelStatistics215configureReportEP19IOReportChannelListjPvS2_", 40, outSlots.statsConfigureReport) ||
+        !resolveSym(kClsStatistics, "__ZN18IOAccelStatistics212updateReportEP19IOReportChannelListjPvS2_", 41, outSlots.statsUpdateReport)) {
         return false;
     }
 
@@ -614,7 +617,10 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
     }
 
     // [12] GarnetStatistics
-    if (!add(kClsStatistics, outSlots.statsWritePerf, &late_stats_write_perf)) {
+    if (!add(kClsStatistics, outSlots.statsWritePerf,       &late_stats_write_perf) ||
+        !add(kClsStatistics, outSlots.statsSetupChannels,   &late_stats_setup_channels) ||
+        !add(kClsStatistics, outSlots.statsConfigureReport, &late_stats_configure_report) ||
+        !add(kClsStatistics, outSlots.statsUpdateReport,    &late_stats_update_report)) {
         return false;
     }
 

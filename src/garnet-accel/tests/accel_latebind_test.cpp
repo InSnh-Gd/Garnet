@@ -562,6 +562,65 @@ int main() {
               && zbSlide == 0xFFFFFF7F80000000ULL);
     }
 
+    // 9. IOAccelStatistics2 IOReport slot resolution (slots 39/40/41) fails closed under dynamic discovery
+    {
+        Fixture14 fx;
+        auto push32 = [](std::vector<uint8_t> &v, uint32_t x) {
+            for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+        };
+        auto push64 = [](std::vector<uint8_t> &v, uint64_t x) {
+            for (int i = 0; i < 8; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
+        };
+
+        constexpr uint64_t kSlide = 0x100000ULL;
+        const uint32_t stSlots = kAccel15ClassSpecs[12].expectedNSlots;
+        const char *stSyms[3] = {
+            "__ZN18IOAccelStatistics213setupChannelsEv",
+            "__ZN18IOAccelStatistics215configureReportEP19IOReportChannelListjPvS2_",
+            "__ZN18IOAccelStatistics212updateReportEP19IOReportChannelListjPvS2_",
+        };
+        const uint16_t stSlotIds[3] = { 39u, 40u, 41u };
+        std::vector<uint8_t> strtab(1u, 0u);
+        std::vector<uint8_t> nlist;
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t sx = static_cast<uint32_t>(strtab.size());
+            for (size_t k = 0; k <= strlen(stSyms[i]); ++k) strtab.push_back(static_cast<uint8_t>(stSyms[i][k]));
+            push32(nlist, sx);
+            nlist.push_back(0x0Fu); nlist.push_back(1u); nlist.push_back(0u); nlist.push_back(0u);
+            push64(nlist, static_cast<uint64_t>(fx.famVt[12][kVtableHeaderPtrs + stSlotIds[i]]) - kSlide);
+        }
+
+        uint16_t resolved[3] = {};
+        check("IOAccelStatistics2 IOReport slots 39/40/41 resolve dynamically via symtab",
+              resolve_vtable_slot_checked(nlist.data(), 3u, strtab.data(),
+                                          static_cast<uint32_t>(strtab.size()),
+                                          kSlide, fx.famVt[12].data(), stSlots,
+                                          stSyms[0], true, 39, resolved[0]) && resolved[0] == 39u &&
+              resolve_vtable_slot_checked(nlist.data(), 3u, strtab.data(),
+                                          static_cast<uint32_t>(strtab.size()),
+                                          kSlide, fx.famVt[12].data(), stSlots,
+                                          stSyms[1], true, 40, resolved[1]) && resolved[1] == 40u &&
+              resolve_vtable_slot_checked(nlist.data(), 3u, strtab.data(),
+                                          static_cast<uint32_t>(strtab.size()),
+                                          kSlide, fx.famVt[12].data(), stSlots,
+                                          stSyms[2], true, 41, resolved[2]) && resolved[2] == 41u);
+
+        uint16_t missingSlot = 0xFFFFu;
+        check("IOAccelStatistics2 IOReport non-virtual symbol queries fail closed when absent",
+              !resolve_vtable_slot_checked(nlist.data(), 3u, strtab.data(),
+                                           static_cast<uint32_t>(strtab.size()),
+                                           kSlide, fx.famVt[12].data(), stSlots,
+                                           kSymIOAccelStatsAddChannel, true, 0, missingSlot));
+
+        SymbolQuery missQ[2] = {
+            { kSymIOAccelStatsAddChannel, 0ULL, false },
+            { kSymIOAccelStatsSetChannelValue, 0ULL, false },
+        };
+        check("resolve_symtab_queries fails closed when addChannel/setChannelValue missing",
+              !resolve_symtab_queries(nlist.data(), 3u, strtab.data(),
+                                      static_cast<uint32_t>(strtab.size()), missQ, 2u));
+    }
+
     printf("accel_latebind_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
 }

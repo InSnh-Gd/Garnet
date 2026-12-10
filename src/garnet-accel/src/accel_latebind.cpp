@@ -26,6 +26,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IORangeAllocator.h>
+#include <IOKit/IOReportTypes.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/graphics/IOFramebuffer.h>
@@ -71,11 +72,13 @@ namespace garnetaccel_latebind {
 
 namespace {
 
-using ParentC2Fn      = void (*)(void *self, const OSMetaClass *meta);
-using ParentD2Fn      = void (*)(void *self);
-using InitConfigFn    = void (*)(void *self);
-using TaskInitFn      = bool (*)(void *self, void *accel, uint32_t kind, IORangeAllocator **ra);
-using FbHandleEventFn = IOReturn (*)(void *self, int event, void *info);
+using ParentC2Fn           = void (*)(void *self, const OSMetaClass *meta);
+using ParentD2Fn           = void (*)(void *self);
+using InitConfigFn         = void (*)(void *self);
+using TaskInitFn           = bool (*)(void *self, void *accel, uint32_t kind, IORangeAllocator **ra);
+using FbHandleEventFn      = IOReturn (*)(void *self, int event, void *info);
+using StatsAddChannelFn    = void (*)(void *self, const char *name, uint64_t chId);
+using StatsSetChannelValFn = void (*)(void *self, uint64_t chId, uint64_t value);
 
 constexpr size_t kHdrReadCap = 256u * 1024u;
 constexpr size_t kSubHdrReadLen = 16384u;
@@ -138,7 +141,7 @@ struct AccelResolvedSlots {
     uint16_t cmdqGetOwningTask, cmdqGetGPUTask, cmdqGetOwningTaskPid, cmdqAffectedByReset, cmdqShouldNoop;
     uint16_t cmdqStart, cmdqProcSegCmd, cmdqParseSegList, cmdqCanSubmit, cmdqPauseSubmit;
     uint16_t pipeInitFbRes, pipePerformTxn, pipeIsTxnComplete, pipeSubmitTxn;
-    uint16_t statsWritePerf;
+    uint16_t statsWritePerf, statsSetupChannels, statsConfigureReport, statsUpdateReport;
     uint16_t subFree, subSerializeProps, subStart, subStop;
     uint16_t subExtMethod, subClientClose, subClientMemForType;
     uint16_t fbStart, fbGetVRAMRange, fbEnableController, fbSetDisplayMode, fbGetStartupMode;
@@ -172,9 +175,11 @@ struct AccelLateBindRuntime {
     uint32_t             totalSlots       { 0u };
     const GarnetMetalOps *ops             { nullptr };
     void                *ctx              { nullptr };
-    InitConfigFn         initConfigFn     { nullptr };
-    TaskInitFn           taskInitFn       { nullptr };
-    FbHandleEventFn      fbHandleEventFn  { nullptr };
+    InitConfigFn         initConfigFn         { nullptr };
+    TaskInitFn           taskInitFn           { nullptr };
+    FbHandleEventFn      fbHandleEventFn      { nullptr };
+    StatsAddChannelFn    statsAddChannelFn    { nullptr };
+    StatsSetChannelValFn statsSetChannelValFn { nullptr };
     AccelResolvedSlots   slots            {};
     LateClassSlot        classes[kAccelClassCount] {};
 };
@@ -396,7 +401,7 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
 
     // Heap-allocate large scratch tables so init_latebind_bootkc stays well under the 4 KiB kernel stack guard.
     struct LateBindScratch {
-        SymbolQuery          accQ[(kAccelClassCount - 1u) * 4u + 2u];
+        SymbolQuery          accQ[(kAccelClassCount - 1u) * 4u + 4u];
         SymbolQuery          gfxQ[5u];
         ObservedClassBinding bindings[kAccelClassCount];
         AccelResolvedLayout  resolvedLayout;
@@ -427,6 +432,10 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
     accQ[initCfgIdx] = { kSymInitConfigStructure, 0ULL, false };
     const uint32_t taskInitIdx = accQCount++;
     accQ[taskInitIdx] = { kSymIOAccelTaskInit, 0ULL, false };
+    const uint32_t statsAddIdx = accQCount++;
+    accQ[statsAddIdx] = { kSymIOAccelStatsAddChannel, 0ULL, false };
+    const uint32_t statsSetIdx = accQCount++;
+    accQ[statsSetIdx] = { kSymIOAccelStatsSetChannelValue, 0ULL, false };
     const uint32_t fbHandleEvIdx = gfxQCount++;
     gfxQ[fbHandleEvIdx] = { kSymIOFramebufferHandleEvent, 0ULL, false };
 
@@ -469,16 +478,26 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
 
     NonVirtualFnCheck initCfgFn {};
     NonVirtualFnCheck taskInitFn {};
+    NonVirtualFnCheck statsAddFn {};
+    NonVirtualFnCheck statsSetFn {};
     NonVirtualFnCheck fbHandleEvFn {};
     if (slideOk && uuidOk) {
         initCfgFn.liveAddr    = accQ[initCfgIdx].diskAddr + slide;
         taskInitFn.liveAddr   = accQ[taskInitIdx].diskAddr + slide;
+        statsAddFn.liveAddr   = accQ[statsAddIdx].diskAddr + slide;
+        statsSetFn.liveAddr   = accQ[statsSetIdx].diskAddr + slide;
         fbHandleEvFn.liveAddr = gfxQ[fbHandleEvIdx].diskAddr + slide;
         if (initCfgFn.liveAddr >= accTextLo && initCfgFn.liveAddr + 4ULL <= accTextHi) {
             memcpy(initCfgFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(initCfgFn.liveAddr)), 4u);
         }
         if (taskInitFn.liveAddr >= accTextLo && taskInitFn.liveAddr + 4ULL <= accTextHi) {
             memcpy(taskInitFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(taskInitFn.liveAddr)), 4u);
+        }
+        if (statsAddFn.liveAddr >= accTextLo && statsAddFn.liveAddr + 4ULL <= accTextHi) {
+            memcpy(statsAddFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(statsAddFn.liveAddr)), 4u);
+        }
+        if (statsSetFn.liveAddr >= accTextLo && statsSetFn.liveAddr + 4ULL <= accTextHi) {
+            memcpy(statsSetFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(statsSetFn.liveAddr)), 4u);
         }
         if (fbHandleEvFn.liveAddr >= gfxTextLo && fbHandleEvFn.liveAddr + 4ULL <= gfxTextHi) {
             memcpy(fbHandleEvFn.prologue, reinterpret_cast<const void *>(static_cast<uintptr_t>(fbHandleEvFn.liveAddr)), 4u);
@@ -530,6 +549,14 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
         IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED IOFramebuffer::handleEvent prologue\n");
         return AccelLateBindVerdict::kNonVirtualPrologueInvalid;
     }
+    if (!valid_prologue(statsAddFn.prologue, statsAddFn.liveAddr, accTextLo, accTextHi) ||
+        !valid_prologue(statsSetFn.prologue, statsSetFn.liveAddr, accTextLo, accTextHi)) {
+        freeSymtabs();
+        IOFree(sc, sizeof(*sc));
+        gLate.armed = false;
+        IOLog("garnetaccel: bootkc-latebind FAIL-CLOSED IOAccelStatistics2 IOReport prologue\n");
+        return AccelLateBindVerdict::kNonVirtualPrologueInvalid;
+    }
 
     uintptr_t pureVirtAddr = 0u;
     const bool pureAddrOk = find_unique_pure_virtual_addr(
@@ -577,9 +604,11 @@ AccelLateBindVerdict try_latebind_bootkc_once(bool requestDemandLoad) {
     }
 
     gLate.totalSlots      = resolvedLayout.totalSlots;
-    gLate.initConfigFn    = reinterpret_cast<InitConfigFn>(static_cast<uintptr_t>(initCfgFn.liveAddr));
-    gLate.taskInitFn      = reinterpret_cast<TaskInitFn>(static_cast<uintptr_t>(taskInitFn.liveAddr));
-    gLate.fbHandleEventFn = reinterpret_cast<FbHandleEventFn>(static_cast<uintptr_t>(fbHandleEvFn.liveAddr));
+    gLate.initConfigFn         = reinterpret_cast<InitConfigFn>(static_cast<uintptr_t>(initCfgFn.liveAddr));
+    gLate.taskInitFn           = reinterpret_cast<TaskInitFn>(static_cast<uintptr_t>(taskInitFn.liveAddr));
+    gLate.fbHandleEventFn      = reinterpret_cast<FbHandleEventFn>(static_cast<uintptr_t>(fbHandleEvFn.liveAddr));
+    gLate.statsAddChannelFn    = reinterpret_cast<StatsAddChannelFn>(static_cast<uintptr_t>(statsAddFn.liveAddr));
+    gLate.statsSetChannelValFn = reinterpret_cast<StatsSetChannelValFn>(static_cast<uintptr_t>(statsSetFn.liveAddr));
     gLate.slots           = sc->resolvedSlots;
     for (uint32_t c = 0u; c < kAccelClassCount; ++c) {
         const uint32_t pSz = resolvedLayout.classes[c].parentSize;

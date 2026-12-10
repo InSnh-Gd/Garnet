@@ -51,6 +51,10 @@ constexpr char kSymIOAccelTaskInit[] =
     "__ZN11IOAccelTask4initEP22IOGraphicsAccelerator2jPP16IORangeAllocator";
 constexpr char kSymIOFramebufferHandleEvent[] =
     "__ZN13IOFramebuffer11handleEventEiPv";
+constexpr char kSymIOAccelStatsAddChannel[] =
+    "__ZN18IOAccelStatistics210addChannelEPKcy";
+constexpr char kSymIOAccelStatsSetChannelValue[] =
+    "__ZN18IOAccelStatistics215setChannelValueEyy";
 
 enum AccelOwnerFamily : uint8_t {
     kOwnerIOAccel2    = 0,

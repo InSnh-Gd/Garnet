@@ -50,8 +50,13 @@ struct LateFbExtra {
     uint32_t             fConnPower;
 };
 
+struct LateStatsExtra {
+    garnetaccel::StatsReportState fReportState;
+};
+
 uint32_t extra_bytes_for_class(uint32_t clsIdx) {
     if (clsIdx == kClsAccelerator) return static_cast<uint32_t>(sizeof(LateAccelExtra));
+    if (clsIdx == kClsStatistics)  return static_cast<uint32_t>(sizeof(LateStatsExtra));
     if (clsIdx == kClsSubmitter)   return static_cast<uint32_t>(sizeof(LateSubmitterExtra));
     if (clsIdx == kClsFramebuffer) return static_cast<uint32_t>(sizeof(LateFbExtra));
     return 0u;
@@ -75,6 +80,11 @@ const LateSubmitterExtra *sub_extra_const(const void *self) {
 LateFbExtra *fb_extra(void *self) {
     return reinterpret_cast<LateFbExtra *>(
         static_cast<uint8_t *>(self) + gLate.classes[kClsFramebuffer].extraOff);
+}
+
+LateStatsExtra *stats_extra(void *self) {
+    return reinterpret_cast<LateStatsExtra *>(
+        static_cast<uint8_t *>(self) + gLate.classes[kClsStatistics].extraOff);
 }
 
 bool late_aux_killed() {
@@ -1198,4 +1208,68 @@ void late_stats_write_perf(void *self, OSDictionary *dict, bool reset) {
             if (valid & GARNET_TELEM_FAN) late_dict_set_u64(dict, "Fan Speed(RPM)", fanRpm);
         }
     }
+}
+
+void late_stats_setup_channels(void *self) {
+    using BaseFn = void (*)(void *);
+    const uintptr_t base = parent_slot_fn(kClsStatistics, gLate.slots.statsSetupChannels);
+    if (base) reinterpret_cast<BaseFn>(base)(self);
+
+    if (!self) return;
+    LateStatsExtra *se = stats_extra(self);
+    garnetaccel::stats_report_state_init(&se->fReportState);
+    if (late_aux_killed() || !gLate.statsAddChannelFn || !gLate.statsSetChannelValFn) return;
+
+    garnetaccel::stats_register_all_channels(&se->fReportState, self, gLate.statsAddChannelFn);
+}
+
+IOReturn late_stats_configure_report(void *self, IOReportChannelList *channels,
+                                     IOReportConfigureAction action,
+                                     void *result, void *destination) {
+    if (!late_aux_killed() && self && channels) {
+        LateStatsExtra *se = stats_extra(self);
+        if (__atomic_load_n(&se->fReportState.channelsReady, __ATOMIC_ACQUIRE) != 0u) {
+            const uint32_t n = (channels->nchannels > garnetaccel::kMaxConfigureChannels)
+                ? garnetaccel::kMaxConfigureChannels
+                : channels->nchannels;
+            for (uint32_t i = 0u; i < n; ++i) {
+                garnetaccel::stats_configure_channel(&se->fReportState,
+                                                     static_cast<uint32_t>(action),
+                                                     channels->channels[i].channel_id);
+            }
+        }
+    }
+    using BaseFn = IOReturn (*)(void *, IOReportChannelList *, IOReportConfigureAction, void *, void *);
+    const uintptr_t base = parent_slot_fn(kClsStatistics, gLate.slots.statsConfigureReport);
+    return base ? reinterpret_cast<BaseFn>(base)(self, channels, action, result, destination)
+                : kIOReturnSuccess;
+}
+
+IOReturn late_stats_update_report(void *self, IOReportChannelList *channels,
+                                  IOReportUpdateAction action,
+                                  void *result, void *destination) {
+    if (!late_aux_killed() && self && action == kIOReportCopyChannelData &&
+        gLate.statsSetChannelValFn && gLate.ops && gLate.ctx &&
+        garnetaccel::telemetry_v2_enabled(gLate.ops)) {
+        LateStatsExtra *se = stats_extra(self);
+        if (__atomic_load_n(&se->fReportState.channelsReady, __ATOMIC_ACQUIRE) != 0u) {
+            GarnetTelemetryV2 t2 {};
+            const bool v2Ok = (gLate.ops->get_telemetry_v2(gLate.ctx, &t2) == 0 && t2.valid_mask != 0u);
+            GarnetTelemetryV3 t3 {};
+            const bool v3Ok = garnetaccel::telemetry_v3_enabled(gLate.ops) &&
+                              (gLate.ops->get_telemetry_v3(gLate.ctx, &t3) == 0 && t3.valid_mask != 0u);
+
+            const uint64_t nowNs = accel_lb_now_ns();
+            garnetaccel::StatsChannelSample sample {};
+            garnetaccel::stats_sample_step(&se->fReportState, nowNs,
+                                           v2Ok ? &t2 : nullptr,
+                                           v3Ok ? &t3 : nullptr,
+                                           &sample);
+            garnetaccel::stats_emit_sample(&sample, self, gLate.statsSetChannelValFn);
+        }
+    }
+    using BaseFn = IOReturn (*)(void *, IOReportChannelList *, IOReportUpdateAction, void *, void *);
+    const uintptr_t base = parent_slot_fn(kClsStatistics, gLate.slots.statsUpdateReport);
+    return base ? reinterpret_cast<BaseFn>(base)(self, channels, action, result, destination)
+                : kIOReturnSuccess;
 }

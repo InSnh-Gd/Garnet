@@ -548,4 +548,231 @@ inline bool fb_ddc_block(const GarnetDispSnap *snap, int32_t connectIndex,
     return true;
 }
 
+// ---- GarnetStatistics IOReport channels and monotonic busy accumulators ----
+
+constexpr uint64_t kIoRepChVramUsed      = 0x69ull;
+constexpr uint64_t kIoRepChSysUsed       = 0x6aull;
+
+constexpr uint64_t kIoRepChGpuBusy       = 0xfa0ull;
+constexpr uint64_t kIoRepChGpuTotal      = 0xfa1ull;
+constexpr uint64_t kIoRepCh3dBusy        = 0xfa2ull;
+constexpr uint64_t kIoRepCh3dTotal       = 0xfa3ull;
+constexpr uint64_t kIoRepChVideoBusy     = 0xfa6ull;
+constexpr uint64_t kIoRepChVideoTotal    = 0xfa7ull;
+constexpr uint64_t kIoRepChComputeBusy   = 0xfa8ull;
+constexpr uint64_t kIoRepChComputeTotal  = 0xfa9ull;
+constexpr uint64_t kIoRepChDmaBusy       = 0xfaaull;
+constexpr uint64_t kIoRepChDmaTotal      = 0xfabull;
+
+constexpr uint32_t kIoRepOpDisable       = 0x00u;
+constexpr uint32_t kIoRepOpEnable        = 0x01u;
+constexpr uint32_t kIoRepActionMask      = 0x03u;
+constexpr uint32_t kMaxConfigureChannels = 256u;
+
+enum StatsEngineIdx : uint32_t {
+    kStatsEngOverall = 0u,
+    kStatsEng3d      = 1u,
+    kStatsEngCompute = 2u,
+    kStatsEngVideo   = 3u,
+    kStatsEngDma     = 4u,
+    kStatsEngCount   = 5u,
+};
+
+struct StatsChannelPair {
+    uint64_t    busyId;
+    const char *busyName;
+    uint64_t    totalId;
+    const char *totalName;
+};
+
+inline constexpr StatsChannelPair kStatsChannelPairs[kStatsEngCount] = {
+    { kIoRepChGpuBusy,     "Overall GPU Busy", kIoRepChGpuTotal,     "Overall GPU total time" },
+    { kIoRepCh3dBusy,      "3d Busy",          kIoRepCh3dTotal,      "3d total time"          },
+    { kIoRepChComputeBusy, "Compute Busy",     kIoRepChComputeTotal, "Compute total time"     },
+    { kIoRepChVideoBusy,   "Video Busy",       kIoRepChVideoTotal,   "Video total time"       },
+    { kIoRepChDmaBusy,     "DMA Busy",         kIoRepChDmaTotal,     "DMA total time"         },
+};
+
+struct StatsReportState {
+    uint32_t channelsReady;
+    uint32_t enabledMask;
+    uint64_t lastUptimeNs;
+    uint64_t accumBusyNs[kStatsEngCount];
+};
+
+struct StatsChannelSample {
+    bool     hasVramUsed;
+    bool     hasSysUsed;
+    uint32_t emitMask;
+    uint64_t vramUsedBytes;
+    uint64_t sysUsedBytes;
+    uint64_t totalTimeNs;
+    uint64_t busyNs[kStatsEngCount];
+};
+
+inline void stats_report_state_init(StatsReportState *st) {
+    if (!st) return;
+    __atomic_store_n(&st->channelsReady, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&st->enabledMask, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&st->lastUptimeNs, 0ull, __ATOMIC_RELAXED);
+    for (uint32_t i = 0u; i < kStatsEngCount; ++i) {
+        __atomic_store_n(&st->accumBusyNs[i], 0ull, __ATOMIC_RELAXED);
+    }
+}
+
+inline uint32_t stats_channel_bit(uint64_t channelId) {
+    for (uint32_t i = 0u; i < kStatsEngCount; ++i) {
+        if (channelId == kStatsChannelPairs[i].busyId) return 1u << (2u * i);
+        if (channelId == kStatsChannelPairs[i].totalId) return 1u << (2u * i + 1u);
+    }
+    return 0u;
+}
+
+inline void stats_configure_channel(StatsReportState *st, uint32_t action, uint64_t channelId) {
+    if (!st) return;
+    const uint32_t op = action & kIoRepActionMask;
+    if (op != kIoRepOpEnable && op != kIoRepOpDisable) return;
+    const uint32_t bit = stats_channel_bit(channelId);
+    if (bit == 0u) return;
+    if (op == kIoRepOpEnable) {
+        (void)__atomic_fetch_or(&st->enabledMask, bit, __ATOMIC_ACQ_REL);
+    } else {
+        (void)__atomic_fetch_and(&st->enabledMask, ~bit, __ATOMIC_ACQ_REL);
+    }
+}
+
+inline void stats_configure_channel_list(StatsReportState *st, uint32_t action,
+                                         const uint64_t *ids, uint32_t count) {
+    if (!st || !ids) return;
+    const uint32_t op = action & kIoRepActionMask;
+    if (op != kIoRepOpEnable && op != kIoRepOpDisable) return;
+    const uint32_t n = (count > kMaxConfigureChannels) ? kMaxConfigureChannels : count;
+    for (uint32_t i = 0u; i < n; ++i) {
+        stats_configure_channel(st, action, ids[i]);
+    }
+}
+
+inline uint32_t stats_clamp_pct(uint32_t pct) {
+    return (pct > 100u) ? 100u : pct;
+}
+
+// 64-bit exact (dt * pct) / 100 without 128-bit division (__udivti3).
+inline uint64_t stats_mul_div100_u64(uint64_t dt, uint32_t pct) {
+    const uint64_t p = static_cast<uint64_t>(stats_clamp_pct(pct));
+    return (dt / 100ull) * p + ((dt % 100ull) * p) / 100ull;
+}
+
+inline uint64_t stats_sat_add_u64(uint64_t a, uint64_t b) {
+    return (a > (~0ull - b)) ? ~0ull : (a + b);
+}
+
+inline void stats_sample_step(StatsReportState *st, uint64_t nowNs,
+                              const GarnetTelemetryV2 *v2,
+                              const GarnetTelemetryV3 *v3,
+                              StatsChannelSample *out) {
+    if (!out) return;
+    *out = StatsChannelSample {};
+    out->totalTimeNs = nowNs;
+
+    if (v2) {
+        if (v2->valid_mask & GARNET_TELEM2_VRAM_USED) {
+            out->hasVramUsed = true;
+            out->vramUsedBytes = v2->vram_used_bytes;
+        }
+        if (v2->valid_mask & GARNET_TELEM2_SYS_USED) {
+            out->hasSysUsed = true;
+            out->sysUsedBytes = v2->sys_used_bytes;
+        }
+    }
+
+    if (!st) return;
+    out->emitMask = __atomic_load_n(&st->enabledMask, __ATOMIC_ACQUIRE);
+
+    uint64_t dt = 0ull;
+    uint64_t prev = __atomic_load_n(&st->lastUptimeNs, __ATOMIC_RELAXED);
+    for (;;) {
+        if (nowNs <= prev) {
+            dt = 0ull;
+            break;
+        }
+        dt = (prev == 0ull) ? 0ull : (nowNs - prev);
+        if (__atomic_compare_exchange_n(&st->lastUptimeNs, &prev, nowNs,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+
+    uint32_t overallPct = 0u;
+    uint32_t gfxPct = 0u;
+    if (v2) {
+        const bool hasDev = (v2->valid_mask & GARNET_TELEM2_DEVICE_UTIL) != 0u;
+        const bool hasGpu = (v2->valid_mask & GARNET_TELEM2_GPU_ACTIVITY) != 0u;
+        if (hasDev) overallPct = stats_clamp_pct(v2->device_util_pct);
+        else if (hasGpu) overallPct = stats_clamp_pct(v2->gpu_activity_pct);
+
+        gfxPct = hasGpu ? stats_clamp_pct(v2->gpu_activity_pct) : overallPct;
+    }
+    const uint32_t vcnPct = (v3 && (v3->valid_mask & GARNET_TELEM3_VCN_ACTIVITY))
+        ? stats_clamp_pct(v3->vcn_activity_pct) : 0u;
+
+    const uint32_t engPct[kStatsEngCount] = {
+        overallPct, // kStatsEngOverall
+        gfxPct,     // kStatsEng3d
+        gfxPct,     // kStatsEngCompute
+        vcnPct,     // kStatsEngVideo
+        0u,         // kStatsEngDma
+    };
+
+    for (uint32_t i = 0u; i < kStatsEngCount; ++i) {
+        const uint64_t inc = stats_mul_div100_u64(dt, engPct[i]);
+        if (inc != 0ull) {
+            uint64_t cur = __atomic_load_n(&st->accumBusyNs[i], __ATOMIC_RELAXED);
+            for (;;) {
+                const uint64_t next = stats_sat_add_u64(cur, inc);
+                if (__atomic_compare_exchange_n(&st->accumBusyNs[i], &cur, next,
+                                                false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    out->busyNs[i] = next;
+                    break;
+                }
+            }
+        } else {
+            out->busyNs[i] = __atomic_load_n(&st->accumBusyNs[i], __ATOMIC_RELAXED);
+        }
+    }
+}
+
+using StatsAddChannelCallback = void (*)(void *self, const char *name, uint64_t chId);
+using StatsSetChannelCallback = void (*)(void *self, uint64_t chId, uint64_t value);
+
+inline void stats_register_all_channels(StatsReportState *st, void *self,
+                                        StatsAddChannelCallback addFn) {
+    if (!st || !self || !addFn) return;
+    for (uint32_t i = 0u; i < kStatsEngCount; ++i) {
+        const StatsChannelPair &p = kStatsChannelPairs[i];
+        addFn(self, p.busyName, p.busyId);
+        addFn(self, p.totalName, p.totalId);
+    }
+    __atomic_store_n(&st->channelsReady, 1u, __ATOMIC_RELEASE);
+}
+
+inline void stats_emit_sample(const StatsChannelSample *sample, void *self,
+                              StatsSetChannelCallback setFn) {
+    if (!sample || !self || !setFn) return;
+    if (sample->hasVramUsed) {
+        setFn(self, kIoRepChVramUsed, sample->vramUsedBytes);
+    }
+    if (sample->hasSysUsed) {
+        setFn(self, kIoRepChSysUsed, sample->sysUsedBytes);
+    }
+    for (uint32_t i = 0u; i < kStatsEngCount; ++i) {
+        const StatsChannelPair &p = kStatsChannelPairs[i];
+        if (sample->emitMask & (1u << (2u * i))) {
+            setFn(self, p.busyId, sample->busyNs[i]);
+        }
+        if (sample->emitMask & (1u << (2u * i + 1u))) {
+            setFn(self, p.totalId, sample->totalTimeNs);
+        }
+    }
+}
+
 } // namespace garnetaccel

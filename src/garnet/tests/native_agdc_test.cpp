@@ -281,6 +281,30 @@ void test_wire_builders(Suite &s) {
             rdna4_agdc_rd32(pc, 0x30u) == RDNA4_AGDC_IB_LATENCY &&
             rdna4_agdc_rd64(pc, 0x34u) == 0ull,
             "pipeline caps fills GammaArray entry for CoreDisplay/IOPresentment");
+
+    rdna4_le32(pc, 0x04u, RDNA4_AGDC_CURSOR_TYPE);
+    s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 2560u, 1440u) == 0 &&
+            rdna4_agdc_rd32(pc, 0x04u) == 0u &&
+            rdna4_agdc_rd32(pc, 0x08u) == 1u &&
+            rdna4_agdc_rd32(pc, 0x0cu) == RDNA4_AGDC_CURSOR_FLAGS &&
+            rdna4_agdc_rd32(pc, 0x10u) == 0u &&
+            rdna4_agdc_rd32(pc, 0x14u) == 0u &&
+            rdna4_agdc_rd32(pc, 0x18u) == 0u &&
+            rdna4_agdc_rd32(pc, 0x1cu) == 0u &&
+            rdna4_agdc_rd32(pc, 0x20u) == RDNA4_AGDC_CURSOR_MAX_DIM &&
+            rdna4_agdc_rd32(pc, 0x24u) == RDNA4_AGDC_CURSOR_MAX_DIM &&
+            rdna4_agdc_rd64(pc, 0x28u) == 0ull,
+            "pipeline caps fills CursorArray 0x8000 entry with 128x128 HW limits");
+
+    // CSC (0x1) and Degamma (0x4) remain untouched (zeroed) by rdna4_agdc_fill_pipeline_caps.
+    rdna4_le32(pc, 0x04u, 0x1u);
+    s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 1920u, 1080u) == 0 &&
+            rdna4_agdc_rd32(pc, 0x08u) == 0u,
+            "pipeline caps leaves CSC 0x1 untouched");
+    rdna4_le32(pc, 0x04u, 0x4u);
+    s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 1920u, 1080u) == 0 &&
+            rdna4_agdc_rd32(pc, 0x08u) == 0u,
+            "pipeline caps leaves Degamma 0x4 untouched");
 }
 
 void test_dynamic_runtime_resolution(Suite &s) {

@@ -664,6 +664,112 @@ void test_metadata_and_header_parity() {
           installMd.find("NEVER `kmutil install --update-all`") != std::string::npos);
 }
 
+struct RecordedChannelCall {
+    uint64_t id;
+    uint64_t val;
+    const char *name;
+};
+
+void test_ioreport_statistics() {
+    using namespace garnetaccel;
+
+    StatsReportState st {};
+    stats_report_state_init(&st);
+    check("ioreport init clears ready and enabledMask",
+          st.channelsReady == 0u && st.enabledMask == 0u && st.lastUptimeNs == 0ull);
+
+    static std::vector<RecordedChannelCall> gAddCalls;
+    static std::vector<RecordedChannelCall> gSetCalls;
+    gAddCalls.clear();
+    gSetCalls.clear();
+
+    stats_register_all_channels(&st, reinterpret_cast<void *>(0x1234u),
+        [](void *, const char *name, uint64_t chId) {
+            gAddCalls.push_back({ chId, 0ull, name });
+        });
+    check("ioreport registers all 10 AMD busy/total channels and marks ready",
+          st.channelsReady == 1u && gAddCalls.size() == 10u &&
+          gAddCalls[0].id == kIoRepChGpuBusy && strcmp(gAddCalls[0].name, "Overall GPU Busy") == 0 &&
+          gAddCalls[1].id == kIoRepChGpuTotal && strcmp(gAddCalls[1].name, "Overall GPU total time") == 0 &&
+          gAddCalls[6].id == kIoRepChVideoBusy && gAddCalls[9].id == kIoRepChDmaTotal);
+
+    // configureReport enable/disable including modifier bits (kIOReportNotifyHubOnChange = 0x10).
+    const uint64_t chList[] = { kIoRepChGpuBusy, kIoRepChGpuTotal, kIoRepChVideoBusy, 0x9999ull };
+    stats_configure_channel_list(&st, kIoRepOpEnable | 0x10u, chList, 4u);
+    check("ioreport configure enable sets bits for matching channels only",
+          (st.enabledMask & (1u << 0u)) != 0u &&
+          (st.enabledMask & (1u << 1u)) != 0u &&
+          (st.enabledMask & (1u << 6u)) != 0u &&
+          (st.enabledMask & (1u << 2u)) == 0u);
+
+    // GetDimensions (0x2) must not mutate enabledMask.
+    const uint32_t savedMask = st.enabledMask;
+    stats_configure_channel_list(&st, 0x2u, chList, 4u);
+    check("ioreport configure get-dimensions leaves enabledMask intact", st.enabledMask == savedMask);
+
+    // Sample 1 at 1000s sets baseline without giant jump from 0.
+    GarnetTelemetryV2 v2 {};
+    v2.valid_mask = GARNET_TELEM2_DEVICE_UTIL | GARNET_TELEM2_GPU_ACTIVITY |
+                    GARNET_TELEM2_VRAM_USED | GARNET_TELEM2_SYS_USED;
+    v2.device_util_pct = 50u;
+    v2.gpu_activity_pct = 150u; // intentionally >100 to verify clamping
+    v2.vram_used_bytes = 256ull * 1024ull * 1024ull;
+    v2.sys_used_bytes = 64ull * 1024ull * 1024ull;
+
+    GarnetTelemetryV3 v3 {};
+    v3.valid_mask = GARNET_TELEM3_VCN_ACTIVITY;
+    v3.vcn_activity_pct = 25u;
+
+    StatsChannelSample s1 {};
+    stats_sample_step(&st, 1000000000000ull, &v2, &v3, &s1);
+    check("ioreport first sample establishes baseline with zero busy jump",
+          s1.totalTimeNs == 1000000000000ull &&
+          s1.busyNs[kStatsEngOverall] == 0ull &&
+          s1.hasVramUsed && s1.vramUsedBytes == 256ull * 1024ull * 1024ull &&
+          s1.hasSysUsed && s1.sysUsedBytes == 64ull * 1024ull * 1024ull);
+
+    // Sample 2 at +1s accumulates 50% overall (0.5s), 100% clamped 3D/Compute (1.0s), 25% VCN (0.25s).
+    StatsChannelSample s2 {};
+    stats_sample_step(&st, 1001000000000ull, &v2, &v3, &s2);
+    check("ioreport second sample accumulates bounded monotonic engine busy ns",
+          s2.busyNs[kStatsEngOverall] == 500000000ull &&
+          s2.busyNs[kStatsEng3d] == 1000000000ull &&
+          s2.busyNs[kStatsEngCompute] == 1000000000ull &&
+          s2.busyNs[kStatsEngVideo] == 250000000ull &&
+          s2.busyNs[kStatsEngDma] == 0ull);
+
+    // Non-monotonic / backwards timestamp must not decrease accumulators or regress lastUptimeNs.
+    StatsChannelSample sBack {};
+    stats_sample_step(&st, 1000500000000ull, &v2, &v3, &sBack);
+    check("ioreport backwards timestamp preserves monotonic accumulators",
+          sBack.busyNs[kStatsEngOverall] == 500000000ull &&
+          st.lastUptimeNs == 1001000000000ull);
+
+    // Large dt mul_div100 avoids overflow even on huge uptime deltas.
+    check("stats_mul_div100_u64 avoids u64 overflow",
+          stats_mul_div100_u64(1000000000000000000ull, 50u) == 500000000000000000ull &&
+          stats_mul_div100_u64(1000000000000000000ull, 200u) == 1000000000000000000ull);
+
+    stats_emit_sample(&s2, reinterpret_cast<void *>(0x1234u),
+        [](void *, uint64_t chId, uint64_t val) {
+            gSetCalls.push_back({ chId, val, nullptr });
+        });
+    check("ioreport emit writes memory channels plus enabled custom channels only",
+          gSetCalls.size() == 5u &&
+          gSetCalls[0].id == kIoRepChVramUsed && gSetCalls[0].val == 256ull * 1024ull * 1024ull &&
+          gSetCalls[1].id == kIoRepChSysUsed && gSetCalls[1].val == 64ull * 1024ull * 1024ull &&
+          gSetCalls[2].id == kIoRepChGpuBusy && gSetCalls[2].val == 500000000ull &&
+          gSetCalls[3].id == kIoRepChGpuTotal && gSetCalls[3].val == 1001000000000ull &&
+          gSetCalls[4].id == kIoRepChVideoBusy && gSetCalls[4].val == 250000000ull);
+
+    // Disable Overall GPU Busy and verify it is no longer emitted.
+    const uint64_t disList[] = { kIoRepChGpuBusy };
+    stats_configure_channel_list(&st, kIoRepOpDisable, disList, 1u);
+    check("ioreport configure disable clears target bit only",
+          (st.enabledMask & (1u << 0u)) == 0u &&
+          (st.enabledMask & (1u << 1u)) != 0u);
+}
+
 } // namespace
 
 int main() {
@@ -673,6 +779,7 @@ int main() {
     test_em_and_task_window();
     test_display_ops_and_framebuffer_policy();
     test_metadata_and_header_parity();
+    test_ioreport_statistics();
 
     printf("host_test: %d passed, %d failed\n", gPass, gFail);
     return gFail == 0 ? 0 : 1;
