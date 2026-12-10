@@ -23,6 +23,7 @@ namespace amdgpu {
 
 struct BringupContext;
 struct IHEntry;
+struct SDMALinearCopyOp;
 
 constexpr uint32_t kN1cKextBuild = GARNET_KEXT_BUILD;
 
