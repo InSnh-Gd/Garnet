@@ -1,0 +1,98 @@
+name: Linux CI
+
+on:
+  push:
+    branches:
+      - main
+      - cutting-edge
+      - "release/*"
+      - "hotfix/*"
+  pull_request:
+    branches:
+      - main
+      - cutting-edge
+      - "release/*"
+      - "hotfix/*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  static-and-host-suites:
+    name: Static Checks & Offline Suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux toolchain and shader validators
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            llvm \
+            make \
+            python3 \
+            python3-yaml \
+            openssl \
+            libvulkan-dev \
+            glslang-tools \
+            spirv-tools \
+            shellcheck
+
+      - name: Run unified static, version SSOT, and hygiene checks
+        run: |
+          python3 tools/ci/test_check_all.py
+          python3 tools/ci/check-all.py --ci-fast
+          shellcheck -S error tools/ci/check-public-hygiene.sh
+
+      - name: Run kernel and accelerator ASan+UBSan suites
+        run: |
+          make -C src/garnet/tests BUILD="$RUNNER_TEMP/garnet-tests" all large-pt system-memory prt-sparse
+          make -C src/garnet-accel/tests BUILD="$RUNNER_TEMP/accel-tests" test
+          make -C src/garnet-pci-compat BUILD="$RUNNER_TEMP/pci-tests" test
+          make -C src/garnet-recover-efi BUILD="$RUNNER_TEMP/recover-efi-tests" test
+
+      - name: Run Metal, MetalFX, and AFMF ASan+UBSan suites
+        run: |
+          make -C src/garnet-metal/tests CC=clang BUILD="$RUNNER_TEMP/metal-tests" all
+          make -C src/garnet-fx/tests BUILD="$RUNNER_TEMP/fx-tests" test
+          make -C src/garnet-afmf BUILD="$RUNNER_TEMP/afmf-tests" test
+
+      - name: Run Video, GL, Display Audio, Media Extension, and Tet-Cages suites
+        run: |
+          make -C src/garnet-vt/tests CC=clang BUILD="$RUNNER_TEMP/vt-tests" test
+          make -C src/garnet-va-gva/tests BUILD="$RUNNER_TEMP/vagva-tests" test
+          make -C src/garnet-gl BUILD_DIR="$RUNNER_TEMP/gl-tests" test
+          make -C src/garnet-display-audio BUILD="$RUNNER_TEMP/audio-tests" test
+          make -C src/garnet-media-ext/tests BUILD="$RUNNER_TEMP/media-ext-tests" test
+          make -C src/garnet-tet-cages BUILD="$RUNNER_TEMP/tet-tests" test
+
+      - name: Run tools/rdna4 and layout offline script suites
+        env:
+          TMPDIR: ${{ runner.temp }}/tools-tests
+        run: |
+          mkdir -p "$TMPDIR"
+          python3 tools/rdna4/tests/build-identity-test.py -v
+          python3 tools/rdna4/tests/anchor-injector-test.py -v
+          python3 tools/ioaccel-layout/test_extract_fileset.py -v
+          for script in \
+            tools/rdna4/tests/bench-compute-test.sh \
+            tools/rdna4/tests/build-opt-flags-test.sh \
+            tools/rdna4/tests/collect-installed-test.sh \
+            tools/rdna4/tests/fetch-deps-test.sh \
+            tools/rdna4/tests/install-native-test.sh \
+            tools/rdna4/tests/radv-app-test.sh \
+            tools/rdna4/tests/radv-guard-test.sh \
+            tools/rdna4/tests/recover-uninstall-test.sh \
+            tools/rdna4/tests/wine-wgl-zink-test.sh \
+            tools/rdna4/tests/xlate-guard-test.sh; do
+            echo "==> Running $script"
+            bash "$script"
+          done

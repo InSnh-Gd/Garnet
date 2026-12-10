@@ -1650,6 +1650,37 @@ class BuildIdentityTests(unittest.TestCase):
         self.assertEqual(self_check.returncode, 0, self_check.stderr + self_check.stdout)
         self.assertIn("build-all ca-signing verification self-check passed", self_check.stdout)
 
+    def test_garnet_abi_descriptor_generation_and_validation(self):
+        out_path = self.root / "GarnetMetal.bundle/Contents/Resources/garnet-abi"
+        uuid_hex = "0123456789abcdef0123456789abcdef"
+        res = self.run_cli(
+            "garnet-abi",
+            "--uc", "6",
+            "--native-major", "2",
+            "--native-min-minor", "1",
+            "--build-uuid", uuid_hex,
+            "--out", str(out_path),
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        raw = out_path.read_bytes()
+        self.assertEqual(len(raw), 32)
+        self.assertEqual(raw[:4], b"GRNA")
+        import struct
+        magic, fmt, flags, uc, maj, min_minor, uuid_bytes = struct.unpack("<4sHHIHH16s", raw)
+        self.assertEqual((magic, fmt, flags, uc, maj, min_minor), (b"GRNA", 1, 0, 6, 2, 1))
+        self.assertEqual(uuid_bytes.hex(), uuid_hex)
+
+        bad_res = self.run_cli(
+            "garnet-abi",
+            "--uc", "6",
+            "--native-major", "2",
+            "--native-min-minor", "1",
+            "--build-uuid", "NOT-A-VALID-HEX-UUID",
+            "--out", str(self.root / "bad-abi"),
+        )
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertIn("--build-uuid must be 32 lowercase hex", bad_res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
