@@ -1,6 +1,6 @@
 # `src/garnet-vt` structure
 
-`libgarnetvt.dylib` implements macOS VideoToolbox hardware decode and encode for H.264, HEVC, AV1, VP9, and JPEG 5.0. All hardware video decode and encode across VideoToolbox SPI (`garnet_vt_decoder.c`, `garnet_vt_encoder.c`), `GarnetVADriver.bundle` / AppleGVA (`garnet_vt_engine.c`), and `GarnetVideoDecoder.appex` routes through **RADV Vulkan Video** over the kernel VCN0/VCN1 scheduler (per `docs/adr/0001-defer-vcn5-native-decode.md`). It is compiled as C11 (`-fvisibility=hidden`), staged inside `GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib`, and attached through `garnet_video_device.m`.
+`libgarnetvt.dylib` implements macOS VideoToolbox hardware decode and encode for H.264, HEVC, AV1, VP9, and JPEG 5.0. All hardware video decode and encode across VideoToolbox SPI (`garnet_vt_decoder.c`, `garnet_vt_encoder.c`), `GarnetVADriver.bundle` / AppleGVA (`garnet_vt_engine.c`), and `GarnetVideoDecoder.appex` routes through **RADV Vulkan Video** over the kernel VCN0/VCN1 scheduler (per `docs/adr/0001-defer-vcn5-native-decode.md`). It is compiled with `-fvisibility=hidden`, staged inside `GarnetMetal.bundle/Contents/MacOS/libgarnetvt.dylib`, and attached through `garnet_video_device.m`.
 
 ## File groups by responsibility
 

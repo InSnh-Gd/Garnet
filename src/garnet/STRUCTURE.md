@@ -1,6 +1,6 @@
 # `src/garnet` structure
 
-`Garnet.kext` (`org.garnet.driver`) is the standalone RDNA 4 kernel extension for Navi 44 (`gfx1200`) and Navi 48 (`gfx1201`). It links against the C11 register primitives in `../dcn41/` and compiles offline host tests under `tests/` and `src/dcn/tests/`.
+`Garnet.kext` (`org.garnet.driver`) is the standalone RDNA 4 kernel extension for Navi 44 (`gfx1200`) and Navi 48 (`gfx1201`). It links against the register primitives in `../dcn41/` and compiles offline host tests under `tests/` and `src/dcn/tests/`.
 
 ## Directory groups by responsibility
 
@@ -34,7 +34,7 @@
 | `dcn41_dml21_bridge.{h,cpp}`, `dcn41_dml21_soc.{h,cpp}`, `dcn41_fams2_runtime.{h,cpp}`, `dml21/`, `dml21_adapter/`, `softfloat/` | Kernel-safe softfloat DML 2.1 display-mode solver (Navi 44 and Navi 48 SoC profiles) and FAMS2 v2.1 runtime mailbox orchestration |
 | `dcn_vrr.{h,cpp}`, `dcn41_gamma_hw.{hpp,cpp}`, `dcn41_i2c_aux_xfer.{hpp,cpp}`, `GarnetDisplayDdc.{hpp,cpp}`, `dp_*.h`, `agdc_service.{hpp,cpp}`, `agdc_types.h`, `garnet_display_lease.{h,cpp}` | VRR/FreeSync, 3DLUT/shaper/blend gamma HW, DP AUX/I2C/DDC-CI transport, `GarnetAGDC` service, and serialized display lease |
 | `dcn_audio.{h,cpp}`, `GarnetAudioRate.h`, `GarnetHDAU.{h,cpp}`, `GarnetHDAUUserClient.{h,cpp}`, `GarnetHDAUABI.h` | DCN 4.01 audio routing, ELD publication, and PCIe HDA controller (`1002:ab40`) CORB/RIRB and cyclic 192 KiB PCM DMA transport |
-| `../dcn41/dcn41_*.{h,c}` | Standalone C11 DCN 4.01/4.1.0 register allowlist, HUBP, OTG timing/lock, IRQ decode, and DMUB primitives compiled into `Garnet.kext` |
+| `../dcn41/dcn41_*.{h,c}` | Standalone DCN 4.01/4.1.0 register allowlist, HUBP, OTG timing/lock, IRQ decode, and DMUB primitives compiled into `Garnet.kext` |
 
 ### AMD silicon engines (`src/amd/` and `src/vcn/`)
 

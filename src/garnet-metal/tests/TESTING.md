@@ -9,9 +9,9 @@ All `GarnetMetal` tests, fixtures, and runners live under `src/garnet-metal/test
 make -C src/garnet-metal/tests all
 
 # Or run individual offline suites:
-make -C src/garnet-metal/tests core       # 15 pure C11 core/* suites against mock_vk_device (ASan+UBSan)
+make -C src/garnet-metal/tests core       # 15 core/* suites against mock_vk_device (ASan+UBSan)
 make -C src/garnet-metal/tests pm4        # GFX12 compute and WS2D PM4 fast-path suite (test_pm4_fastpath)
-make -C src/garnet-metal/tests host       # 56 pure C11 unit and contract suites (NOARG_TESTS + SRCDIR_TESTS)
+make -C src/garnet-metal/tests host       # 56 unit and contract suites (NOARG_TESTS + SRCDIR_TESTS)
 make -C src/garnet-metal/tests assembled  # GarnetDevice.m assembly + 4 assembled suites + test-gl-surface
 make -C src/garnet-metal/tests py         # Python runner, reflection, present-capture, objc-direct, and recovery checks
 

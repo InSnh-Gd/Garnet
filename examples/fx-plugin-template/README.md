@@ -1,6 +1,6 @@
 # Garnet FX plugin reference template (MIT)
 
-Minimal standalone C11 plugin implementing `garnet_plugin_v1` and `garnet.framegen.v1` from `sdk/include/`.
+Minimal standalone C plugin implementing `garnet_plugin_v1` and `garnet.framegen.v1` from `sdk/include/`.
 
 ## Build
 

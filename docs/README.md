@@ -50,7 +50,7 @@ Documentation for the standalone Garnet RDNA 4 driver stack on x86_64 macOS. Can
 | [src/garnet-afmf/README.md](../src/garnet-afmf/README.md) | Opt-in Vulkan 1.4 optical-flow frame-generation layer (`VK_LAYER_GARNET_afmf`) |
 | [src/garnet-tet-cages/README.md](../src/garnet-tet-cages/README.md) | Tetrahedral cage ray-tracing test fixture and geometry helpers |
 | [src/garnet/tests/dml21-oracle/README.md](../src/garnet/tests/dml21-oracle/README.md) | Offline DML 2.1 display-mode solver oracle tests |
-| [sdk/README.md](../sdk/README.md) | Public C11 ABI (`v1`) and `.garnetfx` bundle contract for external FX plugins |
+| [sdk/README.md](../sdk/README.md) | Public C ABI (`v1`) and `.garnetfx` bundle contract for external FX plugins |
 | [examples/README.md](../examples/README.md) | Sample Metal 4, mesh, neural texture, ray-tracing, and FX plugin template projects |
 | [third-party/fidelityfx-fsr3/README.md](../third-party/fidelityfx-fsr3/README.md) | Pinned FidelityFX FSR 3.1.6 shader and host-library build instructions |
 | [deps/deps.lock](../deps/deps.lock) | Pinned Mesa RADV Darwin, `metal2vulkan`, Khronos `Vulkan-Loader`, and `GLFW` revisions |

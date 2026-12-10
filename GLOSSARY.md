@@ -126,3 +126,13 @@ The filter, address, comparison, coordinate, LOD, and anisotropy settings of a M
 ### Sampler binding
 
 A sampler configuration bound on an encoder, optionally with effective LOD clamps. A clamp override changes the binding without changing the public sampler token.
+
+### Shared-VRAM IOSurface (`ioaccel_vram`)
+
+Zero-copy `MTLIOAccelTexture` backing backed by `IOAccelResource2` and `GarnetVidMemory` linear shared VRAM (`RDNA4N_SEL_IOACCEL_RES_IMPORT`), enabling direct cross-process GPU sharing between apps and `WindowServer` with kernel-managed `pageon`/`pageoff` CPU coherency.
+_Avoid_: Path A, Path B.
+
+### Host-import IOSurface (`host_import`)
+
+Fallback `RDNA4Texture` backing for `IOSurface` objects that cannot use linear shared VRAM (for example multi-plane YUV, unaligned row strides, or incompatible usages), backed by host-imported BOs or `OPTIMAL` VRAM with explicit staging/copy-back.
+_Avoid_: Path 3, standin Path 3.
