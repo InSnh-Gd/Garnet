@@ -703,10 +703,6 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
             IOLockUnlock(lock_);
             return kTlKrAborted;
         }
-        if (sigs[i].value < o.signaled_value) {
-            IOLockUnlock(lock_);
-            return kIOReturnBadArgument;
-        }
         sigObjIdx[i] = oi;
         sigObjId[i]  = o.obj_id;
     }
@@ -795,13 +791,30 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
 
     uint32_t nGpuSigs = 0u;
     for (uint32_t i = 0u; i < view.num_signals; ++i) {
+        const auto &o = slab_.objs[sigObjIdx[i]];
+        // Monotonic max() semantics: never emit a backward or redundant RELEASE_MEM64 writeback.
+        if (sigs[i].value <= o.signaled_value || sigs[i].value <= o.pending_gpu_value) {
+            continue;
+        }
         const uint64_t addr = wbGpuAddrOfSlot(sigObjIdx[i]);
         if (addr != 0ull) {
-            hwJob->gpu_signals[nGpuSigs].wb_gpu_addr = addr;
-            hwJob->gpu_signals[nGpuSigs].value       = sigs[i].value;
-            ++nGpuSigs;
-            slab_.objs[sigObjIdx[i]].dispatch_pins++;
-            pinnedSlots[pinnedCount++] = sigObjIdx[i];
+            bool merged = false;
+            for (uint32_t j = 0u; j < nGpuSigs; ++j) {
+                if (hwJob->gpu_signals[j].wb_gpu_addr == addr) {
+                    if (sigs[i].value > hwJob->gpu_signals[j].value) {
+                        hwJob->gpu_signals[j].value = sigs[i].value;
+                    }
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) {
+                hwJob->gpu_signals[nGpuSigs].wb_gpu_addr = addr;
+                hwJob->gpu_signals[nGpuSigs].value       = sigs[i].value;
+                ++nGpuSigs;
+                slab_.objs[sigObjIdx[i]].dispatch_pins++;
+                pinnedSlots[pinnedCount++] = sigObjIdx[i];
+            }
         }
     }
     hwJob->num_gpu_sigs = nGpuSigs;
@@ -1070,13 +1083,31 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
             if (oi < GARNET_TIMELINE_MAX_GLOBAL &&
                 slab_.objs[oi].occupied &&
                 slab_.objs[oi].obj_id == chosen.signals[s].obj_id) {
+                const auto &o = slab_.objs[oi];
+                // Monotonic max() semantics: skip stale/superseded writebacks on promotion.
+                if (chosen.signals[s].value <= o.signaled_value ||
+                    chosen.signals[s].value <= o.pending_gpu_value) {
+                    continue;
+                }
                 const uint64_t addr = wbGpuAddrOfSlot(oi);
                 if (addr != 0ull) {
-                    hwJob->gpu_signals[nSigs].wb_gpu_addr = addr;
-                    hwJob->gpu_signals[nSigs].value       = chosen.signals[s].value;
-                    ++nSigs;
-                    slab_.objs[oi].dispatch_pins++;
-                    pinnedSlots[pinnedCount++] = oi;
+                    bool merged = false;
+                    for (uint32_t j = 0u; j < nSigs; ++j) {
+                        if (hwJob->gpu_signals[j].wb_gpu_addr == addr) {
+                            if (chosen.signals[s].value > hwJob->gpu_signals[j].value) {
+                                hwJob->gpu_signals[j].value = chosen.signals[s].value;
+                            }
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) {
+                        hwJob->gpu_signals[nSigs].wb_gpu_addr = addr;
+                        hwJob->gpu_signals[nSigs].value       = chosen.signals[s].value;
+                        ++nSigs;
+                        slab_.objs[oi].dispatch_pins++;
+                        pinnedSlots[pinnedCount++] = oi;
+                    }
                 }
             }
         }

@@ -591,6 +591,34 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
           (curFlags & RDNA4N_TIMELINE_STATE_POISONED) != 0u,
           "expired SW deferred job poisons output timeline cleanly");
 
+    // 6. Monotonic max() signal semantics on submitTimeline: concurrent/out-of-order signal below
+    //    signaled_value or pending_gpu_value succeeds as a no-op without emitting backward WB writes.
+    rdna4n_timeline_create_out coutMono{};
+    check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 10ull, 0u, 0u }, &coutMono) == kIOReturnSuccess,
+          "create timeline for monotonic submitTimeline signal check");
+    auto bufStaleSig = h.buildSubmitPayload(
+        5u, {}, { rdna4n_timeline_dep{ coutMono.handle, 0u, 5ull } });
+    rdna4n_cs_timeline_out outStale{};
+    check(h.mgr.submitTimeline(kSessA, bufStaleSig.data(), static_cast<uint32_t>(bufStaleSig.size()), &outStale) == kIOReturnSuccess &&
+          (outStale.flags & RDNA4N_CS_TL_OUT_GPU_SIGNAL) == 0u &&
+          h.jobs.back().num_gpu_sigs == 0u,
+          "submitTimeline with signal < signaled_value succeeds without backward GPU WB write");
+    auto bufHiSig = h.buildSubmitPayload(
+        6u, {}, { rdna4n_timeline_dep{ coutMono.handle, 0u, 20ull } });
+    rdna4n_cs_timeline_out outHi{};
+    check(h.mgr.submitTimeline(kSessA, bufHiSig.data(), static_cast<uint32_t>(bufHiSig.size()), &outHi) == kIOReturnSuccess &&
+          (outHi.flags & RDNA4N_CS_TL_OUT_GPU_SIGNAL) != 0u &&
+          h.jobs.back().num_gpu_sigs == 1u &&
+          h.jobs.back().sigs[0].value == 20ull,
+          "submitTimeline with signal > signaled_value emits forward GPU WB write");
+    auto bufMidSig = h.buildSubmitPayload(
+        7u, {}, { rdna4n_timeline_dep{ coutMono.handle, 0u, 15ull } });
+    rdna4n_cs_timeline_out outMid{};
+    check(h.mgr.submitTimeline(kSessA, bufMidSig.data(), static_cast<uint32_t>(bufMidSig.size()), &outMid) == kIOReturnSuccess &&
+          (outMid.flags & RDNA4N_CS_TL_OUT_GPU_SIGNAL) == 0u &&
+          h.jobs.back().num_gpu_sigs == 0u,
+          "submitTimeline with signal <= pending_gpu_value succeeds without backward GPU WB write");
+
     h.teardown();
 }
 
