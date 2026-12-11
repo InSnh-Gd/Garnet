@@ -22,6 +22,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  VULKAN_HEADERS_TAG: v1.4.328
+
 jobs:
   static-and-host-suites:
     name: Static Checks & Offline Suites
@@ -59,9 +62,23 @@ jobs:
           make -C src/garnet-pci-compat BUILD="$RUNNER_TEMP/pci-tests" test
           make -C src/garnet-recover-efi BUILD="$RUNNER_TEMP/recover-efi-tests" test
 
+      - name: Cache and fetch pinned Khronos Vulkan Headers
+        id: vk-headers-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/Vulkan-Headers
+          key: vulkan-headers-${{ env.VULKAN_HEADERS_TAG }}
+
+      - name: Checkout Vulkan Headers on cache miss
+        if: steps.vk-headers-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$VULKAN_HEADERS_TAG" \
+            https://github.com/KhronosGroup/Vulkan-Headers.git \
+            "$RUNNER_TEMP/Vulkan-Headers"
+
       - name: Run Metal, MetalFX, and AFMF ASan+UBSan suites
         run: |
-          make -C src/garnet-metal/tests CC=clang BUILD="$RUNNER_TEMP/metal-tests" all
+          make -C src/garnet-metal/tests CC=clang BUILD="$RUNNER_TEMP/metal-tests" VK_INCLUDE="$RUNNER_TEMP/Vulkan-Headers/include" all
           make -C src/garnet-fx/tests BUILD="$RUNNER_TEMP/fx-tests" test
           make -C src/garnet-afmf BUILD="$RUNNER_TEMP/afmf-tests" test
 

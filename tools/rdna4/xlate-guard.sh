@@ -4,14 +4,17 @@ export LC_ALL=C
 . "$(dirname "$0")/dep-common.sh"
 dep_reject_retired
 abi=4
-[ "$#" -ge 1 ] && [ "$1" = verify ] || dep_fail 'usage: xlate-guard.sh verify [--abi 4] REPO_ROOT LIB'
+[ "$#" -ge 1 ] && [ "$1" = verify ] || dep_fail 'usage: xlate-guard.sh verify [--abi 4|5] REPO_ROOT LIB'
 shift
 if [ "$#" -ge 2 ] && [ "$1" = --abi ]; then
     abi=$2
     shift 2
 fi
-[ "$#" -eq 2 ] || dep_fail 'usage: xlate-guard.sh verify [--abi 4] REPO_ROOT LIB'
-[ "$abi" = 4 ] || dep_fail "unsupported translator ABI version: $abi (ABI v3 is removed; ABI v4 required)"
+[ "$#" -eq 2 ] || dep_fail 'usage: xlate-guard.sh verify [--abi 4|5] REPO_ROOT LIB'
+case "$abi" in
+    4|5) ;;
+    *) dep_fail "unsupported translator ABI version: $abi (ABI v3 is removed; ABI v4/v5 supported)" ;;
+esac
 dep_load_lock "$1/deps/deps.lock"
 lib=$2
 REQUIRED_SYMBOLS=(
@@ -25,8 +28,12 @@ REQUIRED_SYMBOLS=(
     garnetx_v4_texture_word
     garnetx_v4_sampler_word
 )
-xlate_hdr="$1/src/garnet-metal/garnet_xlate_v4.h"
-if [ -f "$xlate_hdr" ]; then
+xlate_hdrs=("$1/src/garnet-metal/garnet_xlate_v4.h")
+if [ "$abi" = 5 ] && [ -f "$1/src/garnet-metal/garnet_xlate_v5.h" ]; then
+    xlate_hdrs+=("$1/src/garnet-metal/garnet_xlate_v5.h")
+fi
+for xlate_hdr in "${xlate_hdrs[@]}"; do
+    [ -f "$xlate_hdr" ] || continue
     while IFS= read -r sym; do
         [ -n "$sym" ] || continue
         case " ${REQUIRED_SYMBOLS[*]} " in
@@ -38,7 +45,7 @@ if [ -f "$xlate_hdr" ]; then
             grep -oE 'dlsym\([^,]+,[[:space:]]*"garnetx_[A-Za-z0-9_]+"' "$xlate_hdr" || [ "$?" -eq 1 ]
         } | grep -oE 'garnetx_[A-Za-z0-9_]+' | sort -u
     )
-fi
+done
 dep_check_exports "$lib" "${REQUIRED_SYMBOLS[@]}"
 case $(uname -s) in
     Darwin)

@@ -18,6 +18,20 @@ V4_TYPES = {
     "GarnetxV4VertexDescriptor": "rdna4x_v4_vertex_descriptor_t",
     "GarnetxV4CompileOptions": "rdna4x_v4_compile_options_t",
 }
+V5_TYPES = {
+    **V4_TYPES,
+    "GarnetxV4Module": "rdna4x_v4_module_t",
+    "GarnetxV4LinkedHandle": "rdna4x_v4_linked_handle_t",
+    "GarnetxV5DeviceProfile": "rdna4x_v5_device_profile_t",
+    "GarnetxV5ColorAttachment": "rdna4x_v5_color_attachment_t",
+    "GarnetxV5TessellationDesc": "rdna4x_v5_tessellation_desc_t",
+    "GarnetxV5PrivateRenderState": "rdna4x_v5_private_render_state_t",
+    "GarnetxV5StageSpec": "rdna4x_v5_stage_spec_t",
+    "GarnetxV5ComputePipelineDesc": "rdna4x_v5_compute_desc_t",
+    "GarnetxV5TilePipelineDesc": "rdna4x_v5_tile_desc_t",
+    "GarnetxV5RenderPipelineDesc": "rdna4x_v5_render_desc_t",
+    "GarnetxV5MeshPipelineDesc": "rdna4x_v5_mesh_desc_t",
+}
 V4_RUST_TYPES = {
     "u32": ("uint32_t", ""),
     "u64": ("uint64_t", ""),
@@ -294,6 +308,24 @@ def check_xlate_v4(root):
 
     compare("translator v4 ABI", {"GARNETX_ABI_VERSION": version_macro(xlate_v4, "RDNA4X_V4_ABI_VERSION")},
             {"GARNETX_ABI_VERSION": version_macro(header, "GARNETX_ABI_VERSION")})
+
+    if "garnetx_v5_abi_version" in exports:
+        check_xlate_v5(header, layouts)
+
+
+def check_xlate_v5(header, layouts):
+    xlate_v5 = code(METAL / "garnet_xlate_v5.h")
+    v5_exports = {name: signature(result, params, V5_TYPES) for result, name, params in
+                  re.findall(r"^([\w ]+)\s+(garnetx_v5_\w+)\s*\(([^()]+)\);", header, re.M)}
+    v5_ctypes = {name: (result, params) for result, name, params in
+                 re.findall(r"^\s*(?:typedef\s+)?(\w+)\s*\(\*(\w+)\)\(([^()]+)\);", xlate_v5, re.M)}
+    v5_consumers = {name: signature(*v5_ctypes[member], V5_TYPES) for member, name in
+                    re.findall(r'&x5->(\w+)\s*=\s*dlsym\([^,]+,\s*"(garnetx_v5_\w+)"\)', xlate_v5)}
+    compare("translator v5 signature", v5_consumers, v5_exports)
+    v5_only = {k: v for k, v in V5_TYPES.items() if k.startswith("GarnetxV5")}
+    remote_v5 = {name: fields(body.strip(), V5_TYPES) for body, name in layouts.findall(header) if name in v5_only}
+    local_v5 = {name: fields(body.strip(), V5_TYPES) for body, name in layouts.findall(xlate_v5) if name in v5_only.values()}
+    compare("translator v5 layout", local_v5, {local_name: remote_v5.get(name) for name, local_name in v5_only.items()})
 
 
 def check_xlate(root):
