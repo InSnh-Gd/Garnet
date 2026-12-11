@@ -265,6 +265,8 @@ API_AVAILABLE(macos(26.0))
 - (void)rdna4Unsubmit;
 - (void)rdna4CollectSurfaceIDs:(NSMutableSet<NSNumber *> *)surfaceIDs;
 - (VkResult)rdna4CollectExtWaits:(nonnull rdna4mtl4_ext_wait_list *)outWaits;
+- (void)rdna4BeginAsyncResSyncCommit;
+- (void)rdna4AbortAsyncResSyncCommit;
 - (void)rdna4PublishSubmission:(uint64_t)epoch
                  syncobjHandle:(uint32_t)syncobjHandle
                     fenceValue:(uint64_t)fenceValue;
@@ -512,6 +514,22 @@ API_AVAILABLE(macos(26.0))
         }
     }
     return VK_SUCCESS;
+}
+
+- (void)rdna4BeginAsyncResSyncCommit {
+    @synchronized (self) {
+        for (RDNA4CommandBuffer *rec in _encoderRecordings) {
+            [rec rdna4BeginAsyncResSyncCommit];
+        }
+    }
+}
+
+- (void)rdna4AbortAsyncResSyncCommit {
+    @synchronized (self) {
+        for (RDNA4CommandBuffer *rec in _encoderRecordings) {
+            [rec rdna4AbortAsyncResSyncCommit];
+        }
+    }
 }
 
 - (void)rdna4PublishSubmission:(uint64_t)epoch
@@ -1143,6 +1161,7 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
             pthread_mutex_unlock(&rdna4_mtl4_surfaces_lock);
         }
         if (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF) gm_wc_sfence();
+        for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4BeginAsyncResSyncCommit];
         dispatch_async(_work, ^{
             VkFence fence = VK_NULL_HANDLE;
             VkResult result = (VkResult)atomic_load(&self->_fault);
@@ -1311,7 +1330,10 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                     [buffer rdna4PublishSubmission:submissionEpoch
                                      syncobjHandle:self->_orderTlKhandle
                                         fenceValue:lastSignalVal];
-            if (result != VK_SUCCESS) atomic_store(&self->_fault, result);
+            if (result != VK_SUCCESS) {
+                for (RDNA4MTL4CommandBuffer *buffer in batch) [buffer rdna4AbortAsyncResSyncCommit];
+                atomic_store(&self->_fault, result);
+            }
             dispatch_async(self->_retirement, ^{
                 VkResult retired = result;
                 double times[2] = {0};

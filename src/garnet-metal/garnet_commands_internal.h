@@ -299,6 +299,8 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
                                vals:(uint64_t *)vals
                              stages:(VkPipelineStageFlags *)stages
                            maxCount:(uint32_t)maxCount GM_OBJC_DIRECT;
+- (void)rdna4BeginAsyncResSyncCommit;
+- (void)rdna4AbortAsyncResSyncCommit;
 - (void)rdna4PublishMetal4Submission:(uint64_t)epoch
                        syncobjHandle:(uint32_t)syncobjHandle
                           fenceValue:(uint64_t)fenceValue GM_OBJC_DIRECT;
@@ -524,6 +526,7 @@ typedef struct RDNA4RenderScratch RDNA4RenderScratch;
     NSMutableArray *_bufTexDirty;
     BOOL _hasDirtyManagedSync;
     BOOL _blittedAny;
+    BOOL _transferWriteDirty;
     BOOL _ended;
 }
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb;

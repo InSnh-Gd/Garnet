@@ -4514,6 +4514,14 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     return n;
 }
 
+- (void)rdna4BeginAsyncResSyncCommit {
+    gm_cb_res_sync_begin_async_commit(&_resSyncList);
+}
+
+- (void)rdna4AbortAsyncResSyncCommit {
+    gm_cb_res_sync_abort(&_resSyncList);
+}
+
 - (void)rdna4PublishMetal4Submission:(uint64_t)epoch
                        syncobjHandle:(uint32_t)syncobjHandle
                           fenceValue:(uint64_t)fenceValue {

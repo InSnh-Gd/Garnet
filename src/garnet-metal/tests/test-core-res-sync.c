@@ -136,10 +136,67 @@ static void test_concurrent_monotonic_max(void) {
     assert(gm_res_sync_is_write_complete(&s, 41999ull));
 }
 
+typedef struct {
+    gm_cb_res_sync_list_t *list;
+    uint64_t               serial;
+} async_commit_arg_t;
+
+static void *async_commit_worker(void *p) {
+    async_commit_arg_t *a = (async_commit_arg_t *)p;
+    gm_cb_res_sync_commit(a->list, a->serial);
+    return NULL;
+}
+
+static void test_async_pending_submit_handoff(void) {
+    gm_res_sync_t s;
+    gm_res_sync_init(&s);
+
+    /* Uncommitted encode has pending_submit == false so self-thread waits never stall. */
+    gm_cb_res_sync_list_t cb1;
+    gm_cb_res_sync_init(&cb1);
+    assert(gm_cb_res_sync_note(&cb1, &s, true));
+    assert(!gm_res_sync_has_pending_submit(&s));
+    assert(gm_res_sync_wait_serial(&s, 0ull) == 0ull);
+
+    /* Async commit marks pending_submit before worker stamps serial, with zero false-complete gap. */
+    gm_cb_res_sync_begin_async_commit(&cb1);
+    gm_cb_res_sync_begin_async_commit(&cb1); /* idempotent */
+    assert(gm_res_sync_has_pending_submit(&s));
+    assert(atomic_load(&s.pending_submit_count) == 1u);
+
+    pthread_t th;
+    async_commit_arg_t arg = { .list = &cb1, .serial = 777ull };
+    assert(pthread_create(&th, NULL, async_commit_worker, &arg) == 0);
+    while (gm_res_sync_has_pending_submit(&s)) {
+        /* spin until async submit stamps serial then drops pending_submit */
+    }
+    assert(gm_res_sync_wait_serial(&s, 776ull) == 777ull);
+    assert(gm_res_sync_wait_serial(&s, 777ull) == 0ull);
+    assert(pthread_join(th, NULL) == 0);
+    gm_cb_res_sync_destroy(&cb1);
+    assert(atomic_load(&s.pending_submit_count) == 0u);
+    assert(atomic_load(&s.encode_use_count) == 0u);
+    assert(atomic_load(&s.encode_write_count) == 0u);
+
+    /* Aborting an async-committed CB clears pending_submit_count and encode counts cleanly. */
+    gm_cb_res_sync_list_t cb2;
+    gm_cb_res_sync_init(&cb2);
+    assert(gm_cb_res_sync_note(&cb2, &s, true));
+    gm_cb_res_sync_begin_async_commit(&cb2);
+    assert(gm_res_sync_has_pending_submit(&s));
+    gm_cb_res_sync_abort(&cb2);
+    assert(!gm_res_sync_has_pending_submit(&s));
+    assert(atomic_load(&s.pending_submit_count) == 0u);
+    assert(atomic_load(&s.encode_use_count) == 0u);
+    assert(atomic_load(&s.encode_write_count) == 0u);
+    gm_cb_res_sync_destroy(&cb2);
+}
+
 int main(void) {
     test_uncommitted_and_commit_transition();
     test_abort_and_dedup_list();
     test_concurrent_monotonic_max();
+    test_async_pending_submit_handoff();
     printf("PASS test-core-res-sync\n");
     return 0;
 }

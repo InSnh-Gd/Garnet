@@ -2167,6 +2167,21 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     return s_disabled;
 }
 
+- (void)rdna4EmitIntraBlitBarrierIfNeeded {
+    if (!_transferWriteDirty || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
+    if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
+        VkMemoryBarrier mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        };
+        RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+            _vkCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0u, 1u, &mb, 0u, NULL, 0u, NULL);
+    }
+    _transferWriteDirty = NO;
+}
+
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)soff
               toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)doff size:(NSUInteger)size {
     RDNA4Buffer *sb = [src isKindOfClass:RDNA4Buffer.class] ? (RDNA4Buffer *)src : nil;
@@ -2201,9 +2216,11 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         .dst_host_only = (db->_mem.hostImported && !db->_mem.devLocal) ? true : false,
     };
     /* Keep buffer copies pipelined on the CB's Vulkan command buffer (never block CPU mid-encode). */
+    [self rdna4EmitIntraBlitBarrierIfNeeded];
     (void)gm_sdma_blit_record_copy(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
                                    &sdmaCaps, &copyReq, NULL, NULL, NULL, NULL);
     _blittedAny = YES;
+    _transferWriteDirty = YES;
 }
 
 - (void)fillBuffer:(id<MTLBuffer>)buf range:(NSRange)range value:(uint8_t)val {
@@ -2226,18 +2243,22 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         RDNA4Buffer *stgBuf = nil;
         NSUInteger stgOff = 0u;
         if ([_cb rdna4Bytes:pat8 length:sizeof(pat8) buffer:&stgBuf offset:&stgOff] && stgBuf) {
+            [self rdna4EmitIntraBlitBarrierIfNeeded];
             gm_blit_record_fill_buffer_staged(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
                                               [db vkBuffer], dstVkOff, dstVkLen,
                                               db->_hostReadOnly ? true : false, (uint64_t)range.length, val,
                                               [stgBuf vkBuffer], (uint64_t)[stgBuf rdna4VkOffset] + (uint64_t)stgOff);
             _blittedAny = YES;
+            _transferWriteDirty = YES;
             return;
         }
     }
+    [self rdna4EmitIntraBlitBarrierIfNeeded];
     gm_blit_record_fill_buffer(&RDNA4R.coreDev, &_cb->_core, _vkCmd,
                                [db vkBuffer], dstVkOff, dstVkLen,
                                db->_hostReadOnly ? true : false, (uint64_t)range.length, val);
     _blittedAny = YES;
+    _transferWriteDirty = YES;
 }
 
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)soff
@@ -2303,10 +2324,12 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         .imageExtent = { (uint32_t)(size.width ?: 1), (uint32_t)(size.height ?: 1), (uint32_t)(size.depth ?: 1) },
     };
     if (RDNA4R.coreDev.vk.cmd_copy_buffer_to_image) {
+        [self rdna4EmitIntraBlitBarrierIfNeeded];
         RDNA4R.coreDev.vk.cmd_copy_buffer_to_image(_vkCmd, [sb vkBuffer], dt->_img, dstLay, 1u, &bic);
     }
     rdna4_cb_mark_texture_written(_cb, dt);
     _blittedAny = YES;
+    _transferWriteDirty = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;
 }
 
@@ -2373,9 +2396,11 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         .imageExtent = { (uint32_t)(size.width ?: 1), (uint32_t)(size.height ?: 1), (uint32_t)(size.depth ?: 1) },
     };
     if (RDNA4R.coreDev.vk.cmd_copy_image_to_buffer) {
+        [self rdna4EmitIntraBlitBarrierIfNeeded];
         RDNA4R.coreDev.vk.cmd_copy_image_to_buffer(_vkCmd, st->_img, srcLay, [db vkBuffer], 1u, &bic);
     }
     _blittedAny = YES;
+    _transferWriteDirty = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;
 }
 
@@ -2460,10 +2485,12 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         .extent = { (uint32_t)(size.width ?: 1), (uint32_t)(size.height ?: 1), (uint32_t)(size.depth ?: 1) },
     };
     if (RDNA4R.coreDev.vk.cmd_copy_image) {
+        [self rdna4EmitIntraBlitBarrierIfNeeded];
         RDNA4R.coreDev.vk.cmd_copy_image(_vkCmd, st->_img, srcLay, dt->_img, dstLay, 1u, &ic);
     }
     rdna4_cb_mark_texture_written(_cb, dt);
     _blittedAny = YES;
+    _transferWriteDirty = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;
 }
 
@@ -2532,6 +2559,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     VkImageLayout dstLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageLayout srcLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkImageLayout endLay = rdna4_use_layout(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    [self rdna4EmitIntraBlitBarrierIfNeeded];
     rdna4_tex_to(_vkCmd, t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
     const uint32_t baseLevel = (uint32_t)t->_parentLevel;
@@ -2616,6 +2644,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     }
     rdna4_cb_mark_texture_written(_cb, t);
     _blittedAny = YES;
+    _transferWriteDirty = YES;
     _cb->_core.segment_work_mask = (_cb->_core.segment_work_mask & ~GARNET_SEG_DIRTY_MANAGED_SYNC) | GM_SEG_WORK_BLIT;
 }
 
@@ -2743,10 +2772,12 @@ static BOOL gm_sdma_blit_env_disabled(void) {
 
 - (void)updateFence:(id<MTLFence>)fence {
     [_cb rdna4UpdateFence:fence emitBarrier:(_vkCmd != VK_NULL_HANDLE)];
+    if (_vkCmd != VK_NULL_HANDLE) _transferWriteDirty = NO;
 }
 
 - (void)waitForFence:(id<MTLFence>)fence {
     [_cb rdna4WaitForFence:fence emitBarrier:(_vkCmd != VK_NULL_HANDLE)];
+    if (_vkCmd != VK_NULL_HANDLE) _transferWriteDirty = NO;
 }
 
 - (void)pushDebugGroup:(NSString *)string { (void)string; }

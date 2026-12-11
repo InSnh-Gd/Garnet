@@ -159,6 +159,16 @@ GARNET_INTERNAL BOOL rdna4_res_is_write_complete(gm_res_sync_t *s) {
 
 GARNET_INTERNAL void rdna4_res_wait_until_complete(gm_res_sync_t *s) {
     if (!s) return;
+    if (gm_res_sync_has_pending_submit(s)) {
+        const uint64_t start = rdna4_now();
+        while (gm_res_sync_has_pending_submit(s)) {
+            if (gm_vk_is_quarantined(&RDNA4R.coreDev)) return;
+            const uint64_t elapsed = rdna4_now() - start;
+            if (elapsed >= UINT64_C(5000000000)) break;
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = (elapsed < 2000000ull) ? 50000L : 250000L };
+            nanosleep(&ts, NULL);
+        }
+    }
     uint64_t done = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
     uint64_t need = gm_res_sync_wait_serial(s, done);
     if (need != 0ull) {

@@ -20,6 +20,7 @@ typedef struct gm_res_sync {
     _Atomic uint64_t last_write_serial;
     _Atomic uint32_t encode_use_count;
     _Atomic uint32_t encode_write_count;
+    _Atomic uint32_t pending_submit_count;
 } gm_res_sync_t;
 
 static inline void gm_res_sync_init(gm_res_sync_t *s) {
@@ -28,6 +29,7 @@ static inline void gm_res_sync_init(gm_res_sync_t *s) {
     atomic_init(&s->last_write_serial, 0ull);
     atomic_init(&s->encode_use_count, 0u);
     atomic_init(&s->encode_write_count, 0u);
+    atomic_init(&s->pending_submit_count, 0u);
 }
 
 static inline uint64_t gm_res_sync_atomic_fetch_max_u64(_Atomic uint64_t *dst, uint64_t val) {
@@ -104,6 +106,11 @@ static inline bool gm_res_sync_is_write_complete(const gm_res_sync_t *s, uint64_
     return (ser == 0ull || ser <= completed_serial);
 }
 
+static inline bool gm_res_sync_has_pending_submit(const gm_res_sync_t *s) {
+    if (!s) return false;
+    return atomic_load_explicit(&s->pending_submit_count, memory_order_acquire) != 0u;
+}
+
 /* Returns the submitted serial to wait on (0 if already complete or only uncommitted).
  * Never waits on uncommitted encode_use_count so self-thread uncommitted waits cannot deadlock. */
 static inline uint64_t gm_res_sync_wait_serial(const gm_res_sync_t *s, uint64_t completed_serial) {
@@ -128,6 +135,7 @@ typedef struct gm_cb_res_sync_list {
     uint32_t                count;
     uint32_t                cap;
     bool                    sealed;
+    bool                    pending_submit;
 } gm_cb_res_sync_list_t;
 
 static inline void gm_cb_res_sync_init(gm_cb_res_sync_list_t *l) {
@@ -224,12 +232,26 @@ static inline bool gm_cb_res_sync_note(gm_cb_res_sync_list_t *l, gm_res_sync_t *
     return true;
 }
 
+static inline void gm_cb_res_sync_begin_async_commit(gm_cb_res_sync_list_t *l) {
+    if (!l || l->sealed || l->pending_submit) return;
+    l->pending_submit = true;
+    const gm_cb_res_sync_entry_t *arr = l->heap_entries ? l->heap_entries : l->inline_entries;
+    for (uint32_t i = 0u; i < l->count; ++i) {
+        atomic_fetch_add_explicit(&arr[i].sync->pending_submit_count, 1u, memory_order_acq_rel);
+    }
+}
+
 static inline void gm_cb_res_sync_commit(gm_cb_res_sync_list_t *l, uint64_t serial) {
     if (!l || l->sealed) return;
     l->sealed = true;
+    const bool had_pending = l->pending_submit;
+    l->pending_submit = false;
     const gm_cb_res_sync_entry_t *arr = l->heap_entries ? l->heap_entries : l->inline_entries;
     for (uint32_t i = 0u; i < l->count; ++i) {
         gm_res_sync_commit_use(arr[i].sync, serial, arr[i].is_write != 0u);
+        if (had_pending) {
+            gm_res_sync_atomic_sat_dec_u32(&arr[i].sync->pending_submit_count);
+        }
     }
     l->count = 0u;
 }
@@ -237,9 +259,14 @@ static inline void gm_cb_res_sync_commit(gm_cb_res_sync_list_t *l, uint64_t seri
 static inline void gm_cb_res_sync_abort(gm_cb_res_sync_list_t *l) {
     if (!l || l->sealed) return;
     l->sealed = true;
+    const bool had_pending = l->pending_submit;
+    l->pending_submit = false;
     const gm_cb_res_sync_entry_t *arr = l->heap_entries ? l->heap_entries : l->inline_entries;
     for (uint32_t i = 0u; i < l->count; ++i) {
         gm_res_sync_abort_use(arr[i].sync, arr[i].is_write != 0u);
+        if (had_pending) {
+            gm_res_sync_atomic_sat_dec_u32(&arr[i].sync->pending_submit_count);
+        }
     }
     l->count = 0u;
 }
