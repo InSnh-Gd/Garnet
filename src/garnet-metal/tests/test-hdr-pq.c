@@ -960,6 +960,79 @@ static void test_scanout_pixel_format_validation(void) {
           garnet_scan_in_cb_tex_valid(RDNA4S_FOURCC_L10R, GARNET_MTL_PF_BGR10A2_UNORM, 0) == 0);
 }
 
+static void test_display_mode_transition_simulation(void) {
+    /* End-to-end display mode transition simulation:
+     * 10-bpc HDR10 ('l10r' EDID ICC v2/v4 + 'RGhA' ext-linear) ->
+     * 8-bpc SDR ARGB8888 (live format rebind + transient 'RGhA' -> BGRA8) ->
+     * 10-bpc SDR ('l10r' RAW_COPY + bit-exact 'BGRA' mode 2) ->
+     * 10-bpc HDR10 ('BGRA' Bayer mode 10 + HLG/unknown fail-closed release). */
+    uint8_t icc2[512], icc4[512], iccHlg[512];
+    const size_t n2 = build_icc_with_cicp(icc2, sizeof icc2, 13u, 0, 0u, 0u, 0u, 0u);
+    put_be32(icc2 + 8u,  0x02100000u); /* ICC v2.1.0 */
+    put_be32(icc2 + 12u, 0x6D6E7472u); /* 'mntr' */
+    put_be32(icc2 + 16u, 0x52474220u); /* 'RGB ' */
+
+    const size_t n4 = build_icc_with_cicp(icc4, sizeof icc4, 13u, 0, 0u, 0u, 0u, 0u);
+    put_be32(icc4 + 8u,  0x04400000u); /* ICC v4.4.0 */
+    put_be32(icc4 + 12u, 0x6D6E7472u); /* 'mntr' */
+    put_be32(icc4 + 16u, 0x52474220u); /* 'RGB ' */
+
+    const size_t nHlg = build_icc_with_cicp(iccHlg, sizeof iccHlg, 0u, 1, 9u, 18u, 0u, 1u);
+
+    const garnet_colorspace_t cs2 = garnet_hdr_parse_icc_profile(icc2, n2);
+    const garnet_colorspace_t cs4 = garnet_hdr_parse_icc_profile(icc4, n4);
+    const garnet_colorspace_t csHlg = garnet_hdr_parse_icc_profile(iccHlg, nHlg);
+    const garnet_colorspace_t csLinP3 = garnet_hdr_parse_colorspace_name("kCGColorSpaceExtendedLinearDisplayP3");
+
+    garnet_hdr_pq_pc_t pc;
+    garnet_scan_health_t h;
+    garnet_scan_health_reset(&h);
+    garnet_scan_health_on_acquire(&h);
+
+    /* Step 1: 10-bpc HDR10 — EDID ICC v2/v4 'l10r' passes through RAW_COPY; ext-linear 'RGhA' -> COMPUTE_PQ_FP16. */
+    CHECK("sim step 1: 10-bpc HDR10 routes EDID ICC v2/v4 l10r via RAW_COPY and ext-linear RGhA via COMPUTE_PQ_FP16",
+          cs2 == GARNET_CS_SDR && cs4 == GARNET_CS_SDR && csLinP3 == GARNET_CS_EXT_LINEAR_DISPLAY_P3 &&
+          garnet_scan_classify(RDNA4N_SCAN_FMT_ARGB2101010, 1u, RDNA4S_FOURCC_L10R, cs2) == GARNET_SCAN_RAW_COPY &&
+          garnet_scan_classify(RDNA4N_SCAN_FMT_ARGB2101010, 1u, RDNA4S_FOURCC_L10R, cs4) == GARNET_SCAN_RAW_COPY &&
+          garnet_scan_classify(RDNA4N_SCAN_FMT_ARGB2101010, 1u, RDNA4S_FOURCC_RGHA, csLinP3) == GARNET_SCAN_COMPUTE_PQ_FP16 &&
+          garnet_hdr_pq_fill_pc_ex(&pc, GARNET_SCAN_COMPUTE_PQ_FP16, csLinP3, 2560u, 1440u, 2560u * 8u, 2560u * 4u, 0u, 203.0f, 1u) == 1 &&
+          pc.mode == GARNET_HDR_PQ_MODE_FP16);
+    garnet_scan_health_on_present_ok(&h);
+
+    /* Step 2: Live downgrade 10-bpc -> 8-bpc SDR triggers rebind; transient 'RGhA' converts via SDR_FP16_BGRA8. */
+    CHECK("sim step 2: live 10->8 downgrade requires rebind and routes RGhA via COMPUTE_SDR_FP16_BGRA8",
+          garnet_scan_live_fmt_needs_rebind(1, RDNA4N_SCAN_FMT_ARGB2101010, RDNA4N_SCAN_FMT_ARGB8888) == 1 &&
+          garnet_scan_classify(RDNA4N_SCAN_FMT_ARGB8888, 0u, RDNA4S_FOURCC_RGHA, cs4) == GARNET_SCAN_COMPUTE_SDR_FP16_BGRA8 &&
+          garnet_hdr_pq_fill_pc_ex(&pc, GARNET_SCAN_COMPUTE_SDR_FP16_BGRA8, cs4, 1920u, 1080u, 1920u * 8u, 1920u * 4u, 0u, 0.0f, 0u) == 1 &&
+          pc.mode == GARNET_HDR_PQ_MODE_SDR_FP16_BGRA8 &&
+          garnet_scan_classify(RDNA4N_SCAN_FMT_ARGB8888, 0u, RDNA4S_FOURCC_RGHA, csLinP3) == GARNET_SCAN_COMPUTE_SDR_FP16_BGRA8 &&
+          garnet_hdr_pq_fill_pc_ex(&pc, GARNET_SCAN_COMPUTE_SDR_FP16_BGRA8, csLinP3, 1920u, 1080u, 1920u * 8u, 1920u * 4u, 0u, 0.0f, 0u) == 1 &&
+          pc.mode == GARNET_HDR_PQ_MODE_SDR_LIN_FP16_BGRA8 &&
+          garnet_scan_classify(RDNA4N_SCAN_FMT_ARGB8888, 0u, RDNA4S_FOURCC_BGRA, cs2) == GARNET_SCAN_RAW_COPY &&
+          garnet_scan_classify(RDNA4N_SCAN_FMT_ARGB8888, 0u, RDNA4S_FOURCC_L10R, cs2) == GARNET_SCAN_REJECT);
+
+    /* Step 3: Upgrade back to 10-bpc SDR — 'l10r' RAW_COPY, 'BGRA' bit-exact SDR mode 2, 'RGhA' SDR_FP16. */
+    CHECK("sim step 3: 8->10 SDR upgrade routes l10r RAW_COPY and BGRA bit-exact mode 2",
+          garnet_scan_live_fmt_needs_rebind(1, RDNA4N_SCAN_FMT_ARGB8888, RDNA4N_SCAN_FMT_ARGB2101010) == 1 &&
+          garnet_scan_classify(RDNA4N_SCAN_FMT_ARGB2101010, 0u, RDNA4S_FOURCC_L10R, cs2) == GARNET_SCAN_RAW_COPY &&
+          garnet_scan_classify(RDNA4N_SCAN_FMT_ARGB2101010, 0u, RDNA4S_FOURCC_BGRA, cs2) == GARNET_SCAN_BGRA_TO_L10R &&
+          garnet_hdr_pq_fill_pc_ex(&pc, GARNET_SCAN_BGRA_TO_L10R, cs2, 3840u, 2160u, 3840u * 4u, 3840u * 4u, 0u, 0.0f, 0u) == 1 &&
+          pc.mode == GARNET_HDR_PQ_MODE_BGRA8_TO_L10R &&
+          garnet_scan_classify(RDNA4N_SCAN_FMT_ARGB2101010, 0u, RDNA4S_FOURCC_RGHA, csLinP3) == GARNET_SCAN_COMPUTE_SDR_FP16);
+
+    /* Step 4: Re-enter HDR10 — BGRA fallback selects Bayer mode 10; HLG/unknown fails closed and releases after 3 frames. */
+    CHECK("sim step 4: HDR10 BGRA fallback uses Bayer mode 10 while HLG/unknown fail closed",
+          csHlg == GARNET_CS_UNKNOWN &&
+          garnet_hdr_pq_fill_pc_ex(&pc, GARNET_SCAN_BGRA_TO_L10R, GARNET_CS_UNKNOWN, 3840u, 2160u, 3840u * 4u, 3840u * 4u, 0u, 0.0f, 1u) == 1 &&
+          pc.mode == GARNET_HDR_PQ_MODE_BGRA8_TO_L10R_HDR &&
+          garnet_scan_classify(RDNA4N_SCAN_FMT_ARGB2101010, 1u, RDNA4S_FOURCC_L10R, csHlg) == GARNET_SCAN_REJECT &&
+          garnet_scan_classify(RDNA4N_SCAN_FMT_ARGB2101010, 1u, RDNA4S_FOURCC_RGHA, csHlg) == GARNET_SCAN_REJECT &&
+          garnet_scan_classify(RDNA4N_SCAN_FMT_ARGB2101010, 1u, RDNA4S_FOURCC_W30R, csHlg) == GARNET_SCAN_REJECT &&
+          garnet_scan_health_note_in_cb_reject(&h, 901u) == 0 &&
+          garnet_scan_health_note_in_cb_reject(&h, 902u) == 0 &&
+          garnet_scan_health_note_in_cb_reject(&h, 903u) == 1);
+}
+
 int main(void) {
     test_st2084_goldens();
     test_primaries_matrices();
@@ -972,6 +1045,7 @@ int main(void) {
     test_embedded_spv_sanity();
     test_scanout_health_state_machine();
     test_scanout_pixel_format_validation();
+    test_display_mode_transition_simulation();
     printf("test-hdr-pq: %u checks, %u failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

@@ -1281,6 +1281,126 @@ void test_adopt_mismatch_retry(Suite &s) {
     }
 }
 
+void test_rgha_fallback_multidisplay_and_edge_values(Suite &s) {
+    // 1. Direct pure-integer FP16 edge clamping: highlights >1.0, +Inf, negatives, -Inf, NaN, subnormals, mid-gray.
+    s.check(fp16_to_unorm16(0x0000u) == 0u &&       // +0.0
+            fp16_to_unorm16(0x8000u) == 0u &&       // -0.0
+            fp16_to_unorm16(0xB800u) == 0u &&       // -0.5 -> clamp 0
+            fp16_to_unorm16(0xC000u) == 0u &&       // -2.0 -> clamp 0
+            fp16_to_unorm16(0xFC00u) == 0u &&       // -Inf -> clamp 0
+            fp16_to_unorm16(0x7E00u) == 0u &&       // qNaN -> clamp 0
+            fp16_to_unorm16(0x0001u) == 0u &&       // min subnormal -> 0
+            fp16_to_unorm16(0x03FFu) == 0u &&       // max subnormal -> 0
+            fp16_to_unorm16(0x3400u) == 16384u &&   // 0.25
+            fp16_to_unorm16(0x3800u) == 32768u &&   // 0.50
+            fp16_to_unorm16(0x3C00u) == 65535u &&   // 1.0
+            fp16_to_unorm16(0x4000u) == 65535u &&   // 2.0 (EDR highlight) -> clamp max
+            fp16_to_unorm16(0x4400u) == 65535u &&   // 4.0 (EDR highlight) -> clamp max
+            fp16_to_unorm16(0x7C00u) == 65535u,     // +Inf -> clamp max
+            "fp16_to_unorm16 handles EDR >1.0, +Inf, negatives, NaN, subnormals, and mid-gray");
+
+    // Verify exact pixel conversions for mixed edge values on both 8-bpc BGRA8 and 10-bpc ARGB2101010.
+    // Pixel A: R=2.0 (clamp max), G=0.5 (128/512), B=-0.5 (clamp 0), A=1.0 (255/3)
+    s.check(rgha_to_bgra8(0x4000u, 0x3800u, 0xB800u, 0x3C00u) == 0xFFFF8000u &&
+            rgha_to_l10r(0x4000u, 0x3800u, 0xB800u, 0x3C00u) == ((3u << 30) | (1023u << 20) | (512u << 10) | 0u),
+            "rgha_to_{bgra8,l10r} clamps >1.0 highlights and negatives cleanly");
+    // Pixel B: R=NaN (0), G=subnormal (0), B=0.25 (64/256), A=+Inf (255/3)
+    s.check(rgha_to_bgra8(0x7E00u, 0x03FFu, 0x3400u, 0x7C00u) == 0xFF000040u &&
+            rgha_to_l10r(0x7E00u, 0x03FFu, 0x3400u, 0x7C00u) == ((3u << 30) | (0u << 20) | (0u << 10) | 256u),
+            "rgha_to_{bgra8,l10r} clamps NaN and subnormals to 0 and preserves 0.25");
+
+    // 2. End-to-end disp:perform 'RGhA' simulation with non-trivial padded row pitch across:
+    //    primary 8-bpc SDR -> primary 10-bpc -> Safe-Metal fallback (scanOwned=false) -> secondary 8-bpc display.
+    MockEnv env;
+    env.secondaryPublished = true;
+    env.probeInstallsSecondPipe = true;
+    env.setupDefaultObjects();
+    s.check(adopt_flow(env) == kOk && env.pipeMap.count == 2u && arm_flow(env, 1ull) == kOk,
+            "dual-display RGhA fallback simulation adopts and arms primary and secondary pipes");
+
+    const uint64_t rghaSrcAddr = 0xFFFFFF8000380000ull;
+    const uint64_t padBytes = 64ull; // non-trivial padded row pitch
+    const uint64_t rghaBpr = static_cast<uint64_t>(env.consoleW) * 8ull + padBytes;
+    const uint64_t rghaBytes = rghaBpr * static_cast<uint64_t>(env.consoleH);
+    env.mem.alloc(rghaSrcAddr, rghaBytes);
+    uint8_t *rghaSrc = env.mem.locate(rghaSrcAddr, rghaBytes);
+    std::memset(rghaSrc, 0xAA, static_cast<size_t>(rghaBytes)); // poison padding bytes
+
+    const uint16_t pxHighlight[4] = { 0x4000u, 0x3800u, 0xB800u, 0x3C00u }; // R=2.0, G=0.5, B=-0.5, A=1.0
+    const uint16_t pxNanSub[4]    = { 0x7E00u, 0x03FFu, 0x3400u, 0x7C00u }; // R=NaN, G=sub, B=0.25, A=+Inf
+    for (uint32_t y = 0u; y < env.consoleH; ++y) {
+        uint8_t *row = rghaSrc + static_cast<uint64_t>(y) * rghaBpr;
+        for (uint32_t x = 0u; x < env.consoleW; ++x) {
+            const uint16_t *px = ((x + y) & 1u) == 0u ? pxHighlight : pxNanSub;
+            std::memcpy(row + static_cast<size_t>(x) * 8u, px, 8u);
+        }
+    }
+
+    env.srcAddr = rghaSrcAddr;
+    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
+    env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 8u);
+    env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, rghaBpr);
+    env.mem.wr<uint64_t>(env.resAddr + kResBpr, rghaBpr);
+    env.mem.wr<uint64_t>(env.smAddr + kSmLen, rghaBytes);
+
+    auto readBufPx = [](const uint8_t *buf, uint32_t stride, uint32_t x, uint32_t y) -> uint32_t {
+        uint32_t px = 0u;
+        std::memcpy(&px, buf + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4u, 4u);
+        return px;
+    };
+
+    const uint64_t args279[1] = { env.txnAddr };
+    uint64_t ret = 0ull;
+
+    // Submit once (slot 279) so the MD is prepared in MdCache before perform (slot 277).
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279, 1u, &ret) == 1,
+            "submit prepares RGhA MD in MdCache for perform fallback");
+
+    // 2a. Primary 8-bpc SDR (ARGB8888) with padded RGhA pitch
+    env.scanOwned = false;
+    env.primaryPlaneFmt = kPlaneFmtARGB8888;
+    std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied &&
+            readBufPx(env.consoleBuf, env.consoleStride, 0u, 0u) == 0xFFFF8000u &&
+            readBufPx(env.consoleBuf, env.consoleStride, 1u, 0u) == 0xFF000040u &&
+            readBufPx(env.consoleBuf, env.consoleStride, 0u, env.consoleH - 1u) == 0xFF000040u &&
+            readBufPx(env.consoleBuf, env.consoleStride, env.consoleW - 1u, env.consoleH - 1u) == 0xFFFF8000u,
+            "padded RGhA onto primary 8-bpc SDR converts edge pixels cleanly across rows");
+
+    // 2b. Primary 10-bpc (ARGB2101010) with padded RGhA pitch
+    env.primaryPlaneFmt = kPlaneFmtARGB2101010;
+    std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+    const uint32_t want10A = (3u << 30) | (1023u << 20) | (512u << 10) | 0u;
+    const uint32_t want10B = (3u << 30) | (0u << 20) | (0u << 10) | 256u;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied &&
+            readBufPx(env.consoleBuf, env.consoleStride, 0u, 0u) == want10A &&
+            readBufPx(env.consoleBuf, env.consoleStride, 1u, 0u) == want10B &&
+            readBufPx(env.consoleBuf, env.consoleStride, env.consoleW - 1u, env.consoleH - 1u) == want10A,
+            "padded RGhA onto primary 10-bpc converts edge pixels cleanly across rows");
+
+    // 2c. Secondary display (pipe2Addr, 8-bpc) presents RGhA independently even while primary scanOwned=true
+    env.scanOwned = true;
+    std::memset(env.secBuf, 0, sizeof(env.secBuf));
+    const uint64_t secWritesBefore = env.secWrites;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied &&
+            env.secWrites > secWritesBefore &&
+            readBufPx(env.secBuf, env.consoleStride, 0u, 0u) == 0xFFFF8000u &&
+            readBufPx(env.secBuf, env.consoleStride, 1u, 0u) == 0xFF000040u,
+            "secondary 8-bpc display converts padded RGhA fallback even while primary is scanOwned");
+
+    // 2d. Safe-Metal / scanout release fallback (scanOwned transitions true -> false on primary 8-bpc)
+    env.scanOwned = false;
+    env.primaryPlaneFmt = kPlaneFmtARGB8888;
+    std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied &&
+            readBufPx(env.consoleBuf, env.consoleStride, 0u, 0u) == 0xFFFF8000u,
+            "Safe-Metal transition (scanOwned->false) resumes primary 8-bpc RGhA fallback cleanly");
+}
+
 }  // namespace
 
 int main() {
@@ -1293,6 +1413,7 @@ int main() {
     test_bounded_ws_rearm_and_fallback(s);
     test_format_conversion_and_transition_guard(s);
     test_adopt_mismatch_retry(s);
+    test_rgha_fallback_multidisplay_and_edge_values(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

@@ -1448,6 +1448,234 @@ void test_hdmi_dml21_hubp_dpp_resize_and_rollback() {
 	}
 }
 
+void test_hdmi_hotplug_tmds_frl_and_failure_matrix() {
+	using namespace rdna4hdmi;
+
+	// Simulated HDMI hotplug, TMDS/FRL mode-switch, and failure matrix across varied profiles:
+	// 1920x1080@60 TMDS, 2560x1440@120 TMDS, 3840x2160@60 TMDS, 3840x2160@120 FRL, 5120x2880@60 FRL.
+	auto fillClockTable = [](rdna4dml::ClockTable &dst, const uint32_t *src, size_t n) {
+		dst.count = static_cast<uint32_t>(n);
+		for (size_t i = 0u; i < n; ++i) dst.kHz[i] = src[i];
+	};
+	auto makeSoc = [&](const fixture_soc &fs) {
+		rdna4dml::Soc s {};
+		s.mallMiB = fs.mall_mib;
+		s.dramChannels = fs.dram_channels;
+		s.dramChannelWidthBytes = FIXTURE_DRAM_CHANNEL_WIDTH_BYTES;
+		s.dramTransactionsPerClock = FIXTURE_DRAM_TRANSACTIONS_PER_CLOCK;
+		fillClockTable(s.uclk, fixture_uclk_khz, sizeof(fixture_uclk_khz) / sizeof(fixture_uclk_khz[0]));
+		fillClockTable(s.fclk, fixture_fclk_khz, sizeof(fixture_fclk_khz) / sizeof(fixture_fclk_khz[0]));
+		fillClockTable(s.dcfclk, fixture_dcfclk_khz, sizeof(fixture_dcfclk_khz) / sizeof(fixture_dcfclk_khz[0]));
+		fillClockTable(s.socclk, fixture_socclk_khz, sizeof(fixture_socclk_khz) / sizeof(fixture_socclk_khz[0]));
+		fillClockTable(s.dispclk, fixture_dispclk_khz, sizeof(fixture_dispclk_khz) / sizeof(fixture_dispclk_khz[0]));
+		fillClockTable(s.dppclk, fixture_dppclk_khz, sizeof(fixture_dppclk_khz) / sizeof(fixture_dppclk_khz[0]));
+		fillClockTable(s.dtbclk, fixture_dtbclk_khz, sizeof(fixture_dtbclk_khz) / sizeof(fixture_dtbclk_khz[0]));
+		s.uclkBlackoutNs = FIXTURE_UCLK_BLACKOUT_NS;
+		s.fclkBlackoutNs = FIXTURE_FCLK_BLACKOUT_NS;
+		s.stutterEnterExitNs = FIXTURE_STUTTER_ENTER_EXIT_NS;
+		s.stutterExitNs = FIXTURE_STUTTER_EXIT_NS;
+		s.references.dpRefKHz = 720000u;
+		s.references.dchubRefKHz = 50000u;
+		s.references.vcoKHz = 4320000u;
+		s.crystalKHz = 100000u;
+		return s;
+	};
+	auto solveHdmi = [&](const fixture_soc &fs, const rdna4edidmodes::DetailedTiming &t,
+	                     uint8_t bpc, rdna4dml::Link link,
+	                     rdna4dml::Input &in, rdna4dml::Result &out) -> bool {
+		in = rdna4dml::Input {};
+		out = rdna4dml::Result {};
+		in.soc = makeSoc(fs);
+		in.count = 1u;
+		auto &st = in.streams[0];
+		st.hActive = t.width;
+		st.hTotal = static_cast<uint32_t>(t.hTotal());
+		st.hFront = t.hSyncOffset;
+		st.hSync = t.hSyncWidth;
+		st.vActive = t.height;
+		st.vTotal = static_cast<uint32_t>(t.vTotal());
+		st.vFront = t.vSyncOffset;
+		st.vSync = t.vSyncWidth;
+		st.pixelKHz = static_cast<uint32_t>((t.pixelClockHz + 500ULL) / 1000ULL);
+		st.pitchPixels = (t.width + 63u) & ~63u;
+		st.link = link;
+		st.bpc = bpc;
+		st.lanes = 0u;
+		st.cursorWidth = 64u;
+		return rdna4dml::solve(in, out) && out.streams[0].mainHubpRegs[0].valid;
+	};
+
+	const auto caps21 = make_hdmi21_caps(6u, 600000u);
+	const auto scdcOk = make_scdc_ok();
+	const auto t1080p60  = make_timing(1920u, 1080u, 280u, 45u,  148500000ULL);
+	const auto t1440p120 = make_timing(2560u, 1440u, 160u, 85u,  497750000ULL);
+	const auto t4k60     = make_timing(3840u, 2160u, 560u, 90u,  594000000ULL);
+	const auto t4k120    = make_timing(3840u, 2160u, 560u, 90u, 1188000000ULL);
+	const auto t5k60     = make_timing(5120u, 2880u, 160u, 92u,  941000000ULL);
+
+	auto dmlIn = std::make_unique<rdna4dml::Input>();
+	auto dmlOut = std::make_unique<rdna4dml::Result>();
+
+	// 1. Verify TMDS/FRL planning and DML 2.1 solve across all 5 HDMI profiles on both SoC fixtures.
+	struct ProfileSpec {
+		rdna4edidmodes::DetailedTiming timing;
+		uint8_t bpc;
+		bool hdr10;
+		HdmiTransport wantTransport;
+		rdna4dml::Link dmlLink;
+	};
+	const ProfileSpec profiles[] = {
+		{ t1080p60,  8u,  false, HdmiTransport::HdmiTmds, rdna4dml::Link::HdmiTmds },
+		{ t1440p120, 8u,  false, HdmiTransport::HdmiTmds, rdna4dml::Link::HdmiTmds },
+		{ t4k60,     8u,  false, HdmiTransport::HdmiTmds, rdna4dml::Link::HdmiTmds },
+		{ t4k120,    10u, true,  HdmiTransport::HdmiFrl,  rdna4dml::Link::HdmiFrl  },
+		{ t5k60,     10u, true,  HdmiTransport::HdmiFrl,  rdna4dml::Link::HdmiFrl  },
+	};
+	for (const auto &pr : profiles) {
+		const auto plan = plan_hdmi_mode(pr.timing, caps21, scdcOk, pr.bpc, pr.hdr10, true);
+		expect(plan.status == HdmiPlanStatus::Ok && plan.transport == pr.wantTransport,
+		       "HDMI hotplug matrix selects expected TMDS/FRL transport across 1080p..5K");
+		for (const auto &socFx : fixture_socs) {
+			expect(solveHdmi(socFx, pr.timing, pr.bpc, pr.dmlLink, *dmlIn, *dmlOut) &&
+			       dmlOut->streams[0].detSegments[0] > 0u,
+			       "DML 2.1 solves HDMI TMDS/FRL profile across 16-ch and 32-ch SoC fixtures");
+		}
+	}
+
+	// 2. Simulated dual-display HDMI hotplug sequence on non-zero pipe/OTG (OTG1 <- pipe 2, sibling pipe 0):
+	//    1080p60 -> upsize !dmlSolved (0 MMIO writes) -> ResizeLock 25 ms timeout rollback (DPG unblanked) ->
+	//    valid 1440p120 -> 4K60 -> FRL 4K120 -> SCDC disconnect refusal -> 1080p60 TMDS reconnect.
+	const uint32_t seg2 = dcn41_allow_expected_segs[2];
+	const HdmiRoute route { 1u, 2u, 2u, 2u, 2u, 2u };
+	const uint32_t primaryPipe = 2u;
+	const uint32_t siblingPipe = 0u;
+	const uint32_t ob = route.otg * rdna4modeset::kSeg2OtgStride;
+	const uint32_t hb = primaryPipe * rdna4modeset::kSeg2HubpStride;
+	const uint32_t dpgB = primaryPipe * rdna4modeset::kSeg2DpgStride;
+
+	FakeHdmiHw hw {};
+	hw.init_active_route(route.otg, route.dig, route.link, t1080p60);
+	hw.seed_resize_pipe(primaryPipe, t1080p60.width, t1080p60.height, t1080p60.width, 6u, 8u, route.otg);
+	// Live sibling primary display on pipe 0 holding 6 DET segments.
+	hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control] = rdna4det::kOtgActiveMask;
+	hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + siblingPipe] = 6u | (6u << rdna4det::kDetCurShift);
+
+	HdmiPriorLink prior {};
+	prior.transport = HdmiTransport::HdmiTmds;
+	prior.pixelClockKhz = 148500u;
+	prior.bpc = 8u;
+	prior.scdcTmdsConfig = 0x00u;
+	prior.scdcPresent = true;
+	AviInfoParams avi {};
+
+	// 2a. Upsize 1080p60 -> 4K60 with !dmlSolved must fail closed with ZERO MMIO writes.
+	{
+		rdna4modeset::ModeGeometry noDmlGeom {};
+		noDmlGeom.pitchPixels = t4k60.width;
+		noDmlGeom.enableResize = true;
+		noDmlGeom.detSegsPrimary = 0u;
+		noDmlGeom.hubpRegsPrimary = nullptr;
+		noDmlGeom.ttuPrimary = nullptr;
+		auto plan = plan_hdmi_mode(t4k60, caps21, scdcOk, 8u, false, true);
+		plan.geom = &noDmlGeom;
+		const uint32_t writesBefore = hw.writeCount;
+		const auto res = switch_hdmi_mode(hw.iface(), route, t4k60, plan, prior, avi);
+		expect(res.status == HdmiSwitchStatus::ResizeFailed &&
+		       res.failSubstage == HdmiFailSubstage::ResizeCrbPlan &&
+		       !res.resized && !res.rolledBack &&
+		       hw.writeCount == writesBefore &&
+		       (hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + siblingPipe] & rdna4det::kDetSizeMask) == 6u,
+		       "HDMI upsize with !dmlSolved fails closed with zero MMIO mutations and preserves sibling DET");
+	}
+
+	// 2b. ResizeLock 25 ms timeout during 1080p60 -> 1440p120 unconditionally unblanks DPG and restores OTG/HUBP.
+	{
+		expect(solveHdmi(fixture_socs[0], t1440p120, 8u, rdna4dml::Link::HdmiTmds, *dmlIn, *dmlOut),
+		       "DML 2.1 solves 1440p120 for ResizeLock timeout test");
+		rdna4modeset::ModeGeometry geom {};
+		geom.pitchPixels = (t1440p120.width + 63u) & ~63u;
+		geom.enableResize = true;
+		geom.dchubRefClkKhz = dmlIn->soc.references.dchubRefKHz;
+		geom.compbufSegs = dmlOut->compbufSegments;
+		geom.detSegsPrimary = dmlOut->streams[0].detSegments[0];
+		geom.hubpRegsPrimary = &dmlOut->streams[0].mainHubpRegs[0];
+		geom.ttuPrimary = &dmlOut->streams[0].lumaTtu[0];
+		geom.globalSync = &dmlOut->streams[0].globalSync;
+
+		auto plan = plan_hdmi_mode(t1440p120, caps21, scdcOk, 8u, false, true);
+		plan.geom = &geom;
+		const uint32_t origVp = hw.regs[seg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb];
+		const uint32_t origHTotal = hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTotal + ob];
+		const uint64_t tBefore = hw.nowUsVal;
+		hw.failMasterLock = true;
+		const auto res = switch_hdmi_mode(hw.iface(), route, t1440p120, plan, prior, avi);
+		hw.failMasterLock = false;
+		expect(res.status == HdmiSwitchStatus::ResizeFailed &&
+		       res.failSubstage == HdmiFailSubstage::ResizeLock &&
+		       res.rolledBack && !res.resized &&
+		       (hw.nowUsVal - tBefore) >= 25000ULL &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Dpg0Control + dpgB] == 0u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb] == origVp &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTotal + ob] == origHTotal &&
+		       (hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + siblingPipe] & rdna4det::kDetSizeMask) == 6u,
+		       "HDMI ResizeLock 25 ms timeout rollback unblanks DPG and preserves prior OTG/HUBP/sibling DET");
+	}
+
+	// 2c. Live TMDS -> TMDS -> FRL transitions preserve sibling pipe DET and update geometry cleanly.
+	struct LiveStep {
+		rdna4edidmodes::DetailedTiming timing;
+		uint8_t bpc;
+		bool hdr10;
+		rdna4dml::Link dmlLink;
+		uint64_t frameUs;
+	};
+	const LiveStep liveSteps[] = {
+		{ t1440p120, 8u,  false, rdna4dml::Link::HdmiTmds, 8333ULL },
+		{ t4k60,     8u,  false, rdna4dml::Link::HdmiTmds, 16667ULL },
+		{ t4k120,    10u, true,  rdna4dml::Link::HdmiFrl,  8333ULL },
+	};
+	for (const auto &st : liveSteps) {
+		expect(solveHdmi(fixture_socs[1], st.timing, st.bpc, st.dmlLink, *dmlIn, *dmlOut),
+		       "DML 2.1 solves dual-display HDMI live step");
+		rdna4modeset::ModeGeometry geom {};
+		geom.pitchPixels = (st.timing.width + 63u) & ~63u;
+		geom.enableResize = true;
+		geom.dchubRefClkKhz = dmlIn->soc.references.dchubRefKHz;
+		geom.compbufSegs = dmlOut->compbufSegments;
+		geom.detSegsPrimary = dmlOut->streams[0].detSegments[0];
+		geom.hubpRegsPrimary = &dmlOut->streams[0].mainHubpRegs[0];
+		geom.ttuPrimary = &dmlOut->streams[0].lumaTtu[0];
+		geom.globalSync = &dmlOut->streams[0].globalSync;
+
+		auto plan = plan_hdmi_mode(st.timing, caps21, scdcOk, st.bpc, st.hdr10, true);
+		plan.geom = &geom;
+		hw.activeFramePeriodUs = st.frameUs;
+		hw.frlScript = { { 0x11u, 0x11u }, { 0x00u, 0x00u } };
+		hw.frlStepCursor = 0u;
+		hw.frlStartAck = true;
+		const auto res = switch_hdmi_mode(hw.iface(), route, st.timing, plan, prior, avi);
+		const uint32_t wantDim = (st.timing.width & 0x3FFFu) | ((st.timing.height & 0x3FFFu) << 16);
+		expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack && res.resized &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb] == wantDim &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Dpg0Control + dpgB] == 0u &&
+		       (hw.regs[seg2 + rdna4det::kSeg2Det0Ctrl + siblingPipe] & rdna4det::kDetSizeMask) == 6u,
+		       "dual-display HDMI TMDS/FRL resize succeeds while preserving sibling pipe DET");
+		prior.transport = plan.transport;
+		prior.pixelClockKhz = plan.pixelClockKhz;
+		prior.bpc = plan.bpc;
+		prior.scdcTmdsConfig = plan.scdcTmdsConfig;
+	}
+
+	// 2d. Simulated sink unplug/SCDC loss fails closed for >340 MHz TMDS and FRL, then reconnects 1080p60 TMDS.
+	rdna4hdmiauto::ScdcProbe disconnectedScdc {};
+	disconnectedScdc.attempted = true;
+	disconnectedScdc.readable = false;
+	expect(plan_hdmi_mode(t4k60, caps21, disconnectedScdc, 8u, false, true).status == HdmiPlanStatus::ScdcRequiredMissing &&
+	       plan_hdmi_mode(t4k120, caps21, disconnectedScdc, 10u, true, true).status == HdmiPlanStatus::ScdcRequiredMissing &&
+	       plan_hdmi_mode(t1080p60, caps21, disconnectedScdc, 8u, false, true).status == HdmiPlanStatus::Ok,
+	       "HDMI hotplug SCDC loss rejects >340 MHz TMDS/FRL and permits 1080p60 TMDS reconnect");
+}
+
 } // namespace
 
 int main() {
@@ -1459,6 +1687,7 @@ int main() {
 	test_dprefclk_720mhz_and_cross_mapped_fmt();
 	test_hdmi_underflow_mask_and_settle();
 	test_hdmi_dml21_hubp_dpp_resize_and_rollback();
+	test_hdmi_hotplug_tmds_frl_and_failure_matrix();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

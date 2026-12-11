@@ -502,6 +502,113 @@ void test_native_flow_ordering(Suite &s) {
             "fb_name_ok admits only Garnet primary framebuffer classes");
 }
 
+void test_multidisplay_hotplug_and_format_transitions(Suite &s) {
+    // End-to-end multi-display hotplug & state-transition simulation across diverse geometries:
+    // primary 10-bpc DP -> secondary 8-bpc HDMI plug -> secondary 10-bpc modeset ->
+    // primary HDR toggle -> Safe-Metal fallback -> secondary unplug -> primary 8-bpc downgrade.
+    const uint32_t geoms[][2] = {
+        { 1920u, 1080u },
+        { 2560u, 1440u },
+        { 3840u, 2160u },
+        { 5120u, 2880u },
+    };
+
+    auto verify_scaler_caps = [&](uint32_t w, uint32_t h, uint32_t wantFmts) -> bool {
+        uint8_t pc[RDNA4_AGDC_PIPELINE_CAPS_LEN] {};
+        rdna4_le32(pc, 0x04u, RDNA4_AGDC_SCALER_TYPE);
+        if (rdna4_agdc_fill_pipeline_caps_ex(pc, sizeof(pc), w, h, wantFmts) != 0) return false;
+        return rdna4_agdc_rd32(pc, 0x0cu) == wantFmts &&
+               rdna4_agdc_rd32(pc, 0x30u) == h && rdna4_agdc_rd32(pc, 0x34u) == w &&
+               rdna4_agdc_rd32(pc, 0x38u) == h && rdna4_agdc_rd32(pc, 0x3cu) == w &&
+               rdna4_agdc_rd32(pc, 0x40u) == wantFmts &&
+               rdna4_agdc_rd32(pc, 0x1b8u) == h && rdna4_agdc_rd32(pc, 0x1bcu) == w &&
+               rdna4_agdc_rd32(pc, 0x1c0u) == h && rdna4_agdc_rd32(pc, 0x1c4u) == w &&
+               rdna4_agdc_rd32(pc, 0x1c8u) == wantFmts;
+    };
+
+    rdna4_agdc_port_state pri {};
+    pri.valid = 1u;
+    pri.active_bpc = 10u;
+    pri.bits_per_component = 0x0004u;
+    pri.hdr_capable = 1u;
+    pri.hdr_active = 0u;
+    pri.desktop_metal_backed = 1u;
+
+    rdna4_agdc_port_state sec {};
+
+    // 1. Primary 10-bpc DP Metal-backed starts with full ARGB|BGRA|l10r|RGhA; secondary unplugged.
+    const uint32_t fPri0 = rdna4_agdc_plane0_pixel_formats(1, &pri);
+    const uint32_t fSec0 = rdna4_agdc_plane0_pixel_formats(0, &sec);
+    s.check(fPri0 == RDNA4_AGDC_PLANE0_PIXEL_FORMATS &&
+            fSec0 == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8 &&
+            verify_scaler_caps(3840u, 2160u, fPri0),
+            "sim step 1: primary 10-bpc DP advertises RGhA while unplugged secondary stays SDR8");
+
+    // 2. Plug secondary 8-bpc HDMI (1920x1080): secondary omits RGhA and l10r; primary keeps full mask.
+    sec.valid = 1u;
+    sec.active_bpc = 8u;
+    sec.bits_per_component = 0x0002u;
+    sec.desktop_metal_backed = 1u;
+    const uint32_t fSecPlug8 = rdna4_agdc_plane0_pixel_formats(0, &sec);
+    s.check(fSecPlug8 == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8 &&
+            (fSecPlug8 & RDNA4_AGDC_FMT_RGHA) == 0u &&
+            verify_scaler_caps(1920u, 1080u, fSecPlug8) &&
+            rdna4_agdc_plane0_pixel_formats(1, &pri) == RDNA4_AGDC_PLANE0_PIXEL_FORMATS,
+            "sim step 2: secondary 8-bpc HDMI plug stays SDR8 with strict 1:1 1080p bounds");
+
+    // 3. Modeset secondary to 10-bpc DP/HDMI (2560x1440): secondary gets l10r but NEVER RGhA.
+    sec.active_bpc = 10u;
+    sec.bits_per_component = 0x0004u;
+    sec.hdr_capable = 1u;
+    const uint32_t fSec10 = rdna4_agdc_plane0_pixel_formats(0, &sec);
+    s.check(fSec10 == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_10BPC &&
+            (fSec10 & RDNA4_AGDC_FMT_RGHA) == 0u &&
+            verify_scaler_caps(2560u, 1440u, fSec10),
+            "sim step 3: secondary 10-bpc modeset exposes l10r without RGhA and keeps 1:1 1440p bounds");
+
+    // 4. Primary HDR toggle ON -> OFF while Metal-backed preserves full 10-bpc/RGhA and 1:1 bounds.
+    pri.hdr_active = 1u;
+    const uint32_t fPriHdrOn = rdna4_agdc_plane0_pixel_formats(1, &pri);
+    pri.hdr_active = 0u;
+    const uint32_t fPriHdrOff = rdna4_agdc_plane0_pixel_formats(1, &pri);
+    s.check(fPriHdrOn == RDNA4_AGDC_PLANE0_PIXEL_FORMATS &&
+            fPriHdrOff == RDNA4_AGDC_PLANE0_PIXEL_FORMATS &&
+            verify_scaler_caps(5120u, 2880u, fPriHdrOn),
+            "sim step 4: primary HDR toggle keeps full 10-bpc/RGhA and strict 1:1 5K bounds");
+
+    // 5. Primary Safe-Metal fallback (desktop_metal_backed=0) drops RGhA immediately while keeping l10r.
+    pri.hdr_active = 1u;
+    pri.desktop_metal_backed = 0u;
+    const uint32_t fPriSafe = rdna4_agdc_plane0_pixel_formats(1, &pri);
+    s.check(fPriSafe == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_10BPC &&
+            (fPriSafe & RDNA4_AGDC_FMT_RGHA) == 0u &&
+            verify_scaler_caps(3840u, 2160u, fPriSafe),
+            "sim step 5: Safe-Metal fallback strips RGhA on primary while keeping l10r");
+
+    // 6. Secondary unplug (valid=0) reverts secondary to SDR8 (never RGhA).
+    sec = rdna4_agdc_port_state {};
+    const uint32_t fSecUnplug = rdna4_agdc_plane0_pixel_formats(0, &sec);
+    s.check(fSecUnplug == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8 &&
+            (fSecUnplug & RDNA4_AGDC_FMT_RGHA) == 0u,
+            "sim step 6: secondary unplug reverts to SDR8 without RGhA");
+
+    // 7. Primary 8-bpc SDR downgrade drops both RGhA and l10r even when Metal-backed across all geometries.
+    pri.desktop_metal_backed = 1u;
+    pri.active_bpc = 8u;
+    pri.bits_per_component = 0x0002u;
+    pri.hdr_capable = 0u;
+    pri.hdr_active = 0u;
+    const uint32_t fPriSdr8 = rdna4_agdc_plane0_pixel_formats(1, &pri);
+    bool allGeomsOk = (fPriSdr8 == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8) &&
+                      ((fPriSdr8 & RDNA4_AGDC_FMT_RGHA) == 0u) &&
+                      ((fPriSdr8 & RDNA4_AGDC_FMT_L10R) == 0u);
+    for (const auto &g : geoms) {
+        allGeomsOk &= verify_scaler_caps(g[0], g[1], fPriSdr8);
+    }
+    s.check(allGeomsOk,
+            "sim step 7: primary 8-bpc downgrade strips RGhA/l10r and preserves 1:1 bounds across 1080p..5K");
+}
+
 } // namespace
 
 int main() {
@@ -509,6 +616,7 @@ int main() {
     test_wire_builders(s);
     test_dynamic_runtime_resolution(s);
     test_native_flow_ordering(s);
+    test_multidisplay_hotplug_and_format_transitions(s);
     std::printf("native_agdc_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }
