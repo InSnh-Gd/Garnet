@@ -2265,6 +2265,18 @@ static void test_wait_scheduled_decoupling_ex(void) {
     assert(gm_ioaccel_sync_did_external_write(false, 7u, 7u, 0ull, 0ull, 11ull, 1ull));
     assert(gm_ioaccel_sync_did_external_write(false, 7u, 7u, 11ull, 5ull, 11ull, 6ull));
     assert(gm_ioaccel_sync_did_external_write(false, 7u, 7u, 11ull, 5ull, 12ull, 5ull));
+
+    /* 9. IOAccel VRAM import write permissions: ShaderRead-only textures preserve kernel
+     * owner_uid recycling (kernel_writable == false) while mapping GPU PTE writable
+     * (gpu_writable == true) so Metal blit copyFromBuffer:toTexture: never hits UTCL2 prot=0x04. */
+    assert(!gm_ioaccel_vram_import_kernel_writable(1u));            /* MTLTextureUsageShaderRead */
+    assert(gm_ioaccel_vram_import_gpu_writable(1u));
+    assert(gm_ioaccel_vram_import_kernel_writable(0u));             /* MTLTextureUsageUnknown */
+    assert(gm_ioaccel_vram_import_gpu_writable(0u));
+    assert(gm_ioaccel_vram_import_kernel_writable(1u << 1));        /* MTLTextureUsageShaderWrite */
+    assert(gm_ioaccel_vram_import_gpu_writable(1u << 1));
+    assert(gm_ioaccel_vram_import_kernel_writable(1u << 2));        /* MTLTextureUsageRenderTarget */
+    assert(gm_ioaccel_vram_import_gpu_writable(1u << 2));
 }
 
 int main(void) {

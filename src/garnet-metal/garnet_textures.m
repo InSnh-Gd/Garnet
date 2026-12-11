@@ -1691,8 +1691,8 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
     if (!outVal || !d || !fmt || resId == 0u) return NO;
     memset(outVal, 0, sizeof(*outVal));
 
-    const BOOL writable = ((d.usage == MTLTextureUsageUnknown) ||
-                           (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0u);
+    const BOOL writable = gm_ioaccel_vram_import_kernel_writable((uint32_t)d.usage) ? YES : NO;
+    const BOOL gpuWritable = gm_ioaccel_vram_import_gpu_writable((uint32_t)d.usage) ? YES : NO;
     const BOOL expectCpu = (curSeed != 0u) || ((d.usage & MTLTextureUsageRenderTarget) == 0u);
 
     struct rdna4n_ioaccel_res_import_in impIn;
@@ -1725,7 +1725,7 @@ static BOOL gm_ioaccel_vram_import_vk_resources(MTLTextureDescriptor *d,
      * subsequent error cleans up via vkFreeMemory (zero session BO leaks). */
     VkDeviceMemory vramMem = VK_NULL_HANDLE;
     VkResult ir = RDNA4R.radvImportVramBo(RDNA4R.dev, impOut.bo_handle, impOut.bo_size,
-                                          writable ? true : false, &vramMem);
+                                          gpuWritable ? true : false, &vramMem);
     if (ir != VK_SUCCESS || vramMem == VK_NULL_HANDLE) return NO;
 
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;

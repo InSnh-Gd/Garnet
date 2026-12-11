@@ -577,6 +577,25 @@ static inline bool gm_ioaccel_sync_did_external_write(bool did_pageon,
     return false;
 }
 
+/* Kernel RDNA4N_IOACCEL_IMPORT_F_WRITABLE decision: only eager-clear cross-process
+ * PureVramRecyclePool owner_uid when the descriptor advertises shader/render-target writes
+ * (or MTLTextureUsageUnknown == 0), so WindowServer sampling an app's ShaderRead IOSurface
+ * keeps same-task live-resize recycling intact. */
+static inline bool gm_ioaccel_vram_import_kernel_writable(uint32_t mtl_usage) {
+    /* MTLTextureUsageUnknown = 0, ShaderWrite = 1<<1, RenderTarget = 1<<2 */
+    return (mtl_usage == 0u) || ((mtl_usage & ((1u << 1) | (1u << 2))) != 0u);
+}
+
+/* RADV GPU PTE AMDGPU_VM_PAGE_WRITEABLE decision for imported ioaccel_vram BOs:
+ * Metal MTLBlitCommandEncoder (copyFromBuffer:toTexture:, copyFromTexture:toTexture:,
+ * generateMipmapsForTexture:) is always valid on any MTLTexture regardless of MTLTextureUsage,
+ * matching VK_IMAGE_USAGE_TRANSFER_DST_BIT on the linear VkImage. Mapping the PTE read-only for
+ * MTLTextureUsageShaderRead causes GFX12 UTCL2 prot=0x04 rw=1 faults on blit uploads. */
+static inline bool gm_ioaccel_vram_import_gpu_writable(uint32_t mtl_usage) {
+    (void)mtl_usage;
+    return true;
+}
+
 #ifdef __cplusplus
 }
 #endif
