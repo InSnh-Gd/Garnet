@@ -100,5 +100,70 @@ GFX12 provides hardware `image_bvh8_intersect_ray` / `image_bvh_dual_intersect_r
 
 ---
 
+## 6. Use `metal2vulkan` `partial_threadgroups` for Ragged `dispatchThreads:` Instead of Hardware `PARTIAL_TG_EN`
+
+- **Status**: Accepted (`GARNET_PARTIAL_TG=0` triage kill-switch, default-ON)
+- **Date**: 2026-12-11
+- **Repos**: `Garnet` (`src/garnet-metal/garnet_{xlate_v4.h,xlate_v4_bind.h,shaders.m,pipelines_internal.h,compute_pipelines.m,compute_blit_encoder.m}`), `metal2vulkan` (`crates/garnetxlate/`, `crates/metal2vulkan/src/lower/dispatch.rs`)
+
+### Context
+Calling `MTLComputeCommandEncoder::dispatchThreads:threadsPerThreadgroup:` with a dynamic non-multiple thread count (such as Cycles path-tracing wavefront compaction counts) previously split grids into up to 8 regions via `gm_decompose_compute_grid()` and specialized a separate `VkPipeline` per distinct remainder `local_xyz` via `rdna4V4PipelineForLocal:`. Each distinct remainder triggered a 17–26 s RADV `nir_opt_loop_unroll` recompile of large compute uber-shaders.
+
+### Decision
+- Route ragged `dispatchThreads:` through a lazily translated single `RDNA4X_V4_OPT_PARTIAL_THREADGROUPS` (`1u << 9`) compute pipeline variant backed by `metal2vulkan`'s `LoweringInputs::partial_threadgroups` and emit one `vkCmdDispatch` with `DispatchRegion` flagged `NONUNIFORM=1`:
+  - Partition-oblivious kernels (`BindPlanV4::uses_grid_tiles == 1`) run at fixed Vulkan workgroup `[256, 1, 1]` and pass `gm_grid_tile(threads)` in `DispatchRegion`.
+  - Partition-observing kernels (`uses_grid_tiles == 0`) run at the caller's nominal threadgroup size with predicated workgroup-barrier execution and active-lane ballot masking.
+- Keep `dispatchThreadgroups:`, indirect dispatch, `GARNET_NATIVE_PM4`, and uniform `dispatchThreads:` (`threads % nom == 0`) on the zero-overhead plain SPIR-V pipeline.
+- Fall back fail-closed to `gm_decompose_compute_grid()` if `GARNET_PARTIAL_TG=0` or if partial-threadgroup translation returns `GARNETX_RC_REFUSED`.
+
+### Alternatives Considered
+- **GFX12 Hardware `PARTIAL_TG_EN` / `USE_THREAD_DIMENSIONS` in RADV**:
+  - Rejected on compiler/ISA/CP inspection of `mesa`: RADV ACO requires `uses_full_subgroups` when threadgroup dimensions are uniform/static (`radv_shader_info.c:1222`, `aco_insert_exec_mask.cpp:152`) and breaks `gl_LocalInvocationID` / `gl_NumWorkGroups` / `gl_WorkGroupSize` invariants on partial tails (`COMPUTE_NUM_THREAD_*` registers are also shadowed/clobbered across dispatches in `radv_cmd_buffer.c:15654` and `radv_cmd_buffer.h:798`, and GFX12 `PING_PONG_EN` / `INTERLEAVE_2D_EN` assumptions change).
+- **Fixed Full-Workgroup Bounds Guard Without Barrier Predication**:
+  - Unsafe for kernels using `threadgroup_barrier()` or subgroup reductions (`metal2vulkan`'s `partial_groups` handles both partition-oblivious and barrier-using partition-observing shaders cleanly).
+
+### Consequences
+- Eliminates remainder-tail `VkPipeline` explosion to at most one cached partial variant per PSO while preserving `gm_decompose_compute_grid()` as a fail-closed fallback rail.
+
+---
+
+## 7. Forward All Supported RADV GFX12 Hardware Extensions to `garnetxlate`
+
+- **Status**: Accepted (`GARNET_M2V_HW_EXTS=0` triage kill-switch, default-ON)
+- **Date**: 2026-12-11
+- **Repos**: `Garnet` (`src/garnet-metal/core/gm_vk_device.{h,c}`, `src/garnet-metal/garnet_xlate_v4.h`, `src/garnet-metal/garnet_shaders.m`), `metal2vulkan` (`crates/garnetxlate/src/device_profile.rs`)
+
+### Context
+RADV on GFX12 advertises hardware shader/graphics capabilities (`VK_KHR_shader_fma`, `VK_KHR_shader_maximal_reconvergence`, `VK_KHR_shader_subgroup_uniform_control_flow`, `VK_KHR_shader_subgroup_rotate`, `VK_KHR_workgroup_memory_explicit_layout`, `VK_KHR_shader_quad_control`, `VK_KHR_maintenance8`, `VK_EXT_shader_atomic_float`/`2` FP32 & FP16 atomics, `VK_KHR_compute_shader_derivatives`, `VK_EXT_shader_image_atomic_int64`, `VK_EXT_border_color_swizzle`, `VK_EXT_depth_clamp_control`, `VK_EXT_depth_clip_enable`, `VK_EXT_attachment_feedback_loop_layout`, `VK_EXT_shader_stencil_export`, `VK_EXT_provoking_vertex`, `shaderFloat64`, `storageInputOutput16`, `storagePushConstant8`/`16`) that were either unqueried in `gm_vk_device.c` or not forwarded into `GarnetxV4DeviceProfile::feature_flags`, forcing `metal2vulkan` onto slower software fallbacks or narrower reconvergence/precision assumptions.
+
+### Decision
+- Query and enable all remaining RADV GFX12 extensions/features in `gm_vk_device.c` with strict availability & dependency gating (e.g., `VK_KHR_shader_quad_control` gated on `shaderMaximalReconvergence`, `VK_EXT_border_color_swizzle` gated on `VK_EXT_custom_border_color`, `VK_EXT_shader_image_atomic_int64` gated on `shaderInt64`, FP16 atomics gated on `shaderFloat16`) and Khronos struct/sType `#ifndef` guards for SDK header portability.
+- Forward bits `42..61` in `rdna4_v4_device_profile()` strictly from negotiated `RDNA4R.coreDev.feats.*` flags when `GARNET_M2V_HW_EXTS != 0`.
+- `GarnetxV4DeviceProfile::profile_fingerprint` includes all 64 feature bits, isolating disk `spvcache` entries whenever `GARNET_M2V_HW_EXTS=0` is toggled.
+
+### Consequences
+- Enables native hardware lowering (FMA, FP16/FP32/I64 image atomics, explicit workgroup layout, quad control, maximal reconvergence, border color swizzle) with zero silent enabling on unsupported GPUs.
+
+---
+
+## 8. Roadmap: Complete ABI v5 `garnetxlate` Bridge, Then Cut Over to `metal2vulkan-runtime` in `0.3.0`
+
+- **Status**: Accepted
+- **Date**: 2026-12-11
+- **Repos**: `Garnet` (`src/garnet-metal/`), `metal2vulkan` (`crates/garnetxlate/`, `crates/metal2vulkan-runtime/`)
+
+### Context
+ABI v4 exposed single-stage and simplified render-pair entry points, leaving gaps in full `RenderPipelineDescriptor` (per-attachment blend/write masks, OpenGL-on-Metal private SPI), `TileRenderPipelineDescriptor`, cross-stage linked `MeshPipelineDescriptor`, and runtime `VariantKey` specializations while `GarnetMetal` still owns bespoke descriptor binding and pipeline state orchestration.
+
+### Decision
+1. **Short-term bridge (`0.2.7` / ABI v5)**: Extend `garnetxlate` with coexistence-safe `garnetx_v5_*` APIs (`GarnetxV5DeviceProfile` with `feature_flags_hi`, full render/tile/mesh descriptors, and a JSON `VariantKey` specialization channel) so `GarnetMetal` reaches full `metal2vulkan` parity without C ABI churn.
+2. **`0.3.0` end-state**: Migrate `GarnetMetal` from bespoke ABI v4/v5 FFI shims and hand-written descriptor/pipeline binding code onto upstream `metal2vulkan-runtime`, retiring the transitional bridge layers tracked in `docs/decisions/legacy-retirement.md`.
+
+### Consequences
+- Delivers immediate correctness/performance parity (Blender Cycles, Metal 3 mesh/tile, OpenGL-on-Metal, runtime variants) on top of `GarnetMetal` today while keeping the `0.3.0` `metal2vulkan-runtime` cutover boundary crisp.
+
+---
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation from live RX 9060 XT measurements and Mesa/Garnet commits (`d38f592a5a5`, `c1591f39be7`, `1f78b9703f3`, `af0cdaa246a`, `baf78041`).
+- `2026-12-11`: Added Decisions 6–8 covering `partial_threadgroups` vs HW `PARTIAL_TG_EN`, RADV GFX12 hardware extension forwarding (`bits 42..61`), and the ABI v5 bridge -> `0.3.0` `metal2vulkan-runtime` migration roadmap.

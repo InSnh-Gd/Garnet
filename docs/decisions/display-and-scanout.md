@@ -97,6 +97,35 @@ Activating DCN VRR timing immediately on boot blocked FAMS2 MCLK downclocking (`
 
 ---
 
+## 6. AGDC `0x711` Scaler Capabilities & HDR10 Bayer Dithering (10-bit/FP16 WindowServer Composition)
+
+- **Status**: Landed (`0x01070007u` masks + strict 1:1 `[h, w, h, w]` bounds + 4x4 ordered Bayer dithering)
+- **Repos**: `Garnet` (`src/garnet/src/dcn/agdc_types.h`, `src/garnet-metal/garnet_hdr_pq.h`, `src/garnet-metal/garnet_surface.m`)
+
+### Context
+Under `2560x1440` HiDPI (`5120x2880 -> 3840x2160`) with HDR10 active, `IOFramebuffer` already exposed `maxDepthIndex = 1` (`ARGB2101010`), yet `NSScreen.main.depth` fell back to `520` (8 bpc) and live HUBP0 10-bit VRAM capture showed `2544 / 2544` sampled channels matching exact 8-bit bit-replication `(v8 << 2) | (v8 >> 6)` (step-4 contours across SDR `0..203 nits`).
+
+### Measured Evidence & Root Cause
+1. **`RDNA4_AGDC_SCALER_TYPE` (`0x10`) pixel format bitmask mismatch**: `IOPresentment`'s AGDC-to-IOP mask translator discards bit 19 of `0x00080004u` (`out+0x0c`) and maps only bit 2 -> `0x00000010_00000000` (zero overlap with `CoreDisplay`'s `'ARGB'`, `'l10r'`, or `'RGhA'`), while `SourceUpScalingArray[0]`/`SourceDownScalingArray[0]` (`0x00050005u`) omitted `'l10r'` and `'RGhA'`. `IOPresentment` also swaps `[0]<->[1]` and `[2]<->[3]` via `pshufd $0xb1` before `[minW, minH, maxW, maxH]`.
+2. **Hardware downscale advertisement contract (live clean-reboot regression)**: Advertising `SourceDownScalingArray > (h, w)` (e.g. `16384x16384`) before implementing display-pipe scaling caused `WindowServer` to bypass Metal HiDPI downscaling and hand raw `5120x2880` IOSurfaces directly to `IOAccelDisplayPipe` (`disp: perform` rejected with `kPfGeom` geometry out of bounds) and `rdna4_scanout_record_in_cb` (`surfW != pw || surfH != ph`), resulting in a black screen on `2560x1440` HiDPI (`3840x2160@160Hz`) while native `1:1` `3840x2160@60Hz` login worked cleanly with `'l10r'`.
+3. **Un-dithered PQ quantization in `garnet_hdr_pq_{comp,img_comp}_spv`**: Both `BGRA8_TO_L10R` (`mode == 2`) and PQ float->10-bit quantization used un-dithered `(c << 2) | (c >> 6)` / fixed `+ 0.5` rounding.
+4. **HDR10 Double-PQ + Double-Gamut-Matrix on `'l10r'` (`GARNET_CS_SDR`)**: Once `RDNA4_AGDC_FMT_L10R` was advertised, `CoreDisplay` upgraded `'CoreDisplay Scanout'` from 8-bit `'BGRA'` to true 10-bit `'l10r'` (`3840x2160`) and rendered wire-format BT.2020 ST.2084 PQ directly into `'l10r'` while attaching the monitor's custom EDID ICC v2.1 `'RGB '` profile (no `'cicp'` tag -> `GARNET_CS_SDR`). `garnet_scan_classify()` routed `(live_fmt=10, hdr_active=1, 'l10r', GARNET_CS_SDR)` to `GARNET_SCAN_COMPUTE_SRGB_PQ_L10R` (`mode 5`, originally added in `a437b93a` before `'l10r'` was advertised), applying `sRGB_EOTF + Rec.709->BT.2020 + PQ_encode(203 nits)` a second time on already-PQ pixels: SDR white (`594/1023 = 203 nits`) was crushed to `468/1023` (`~60 nits`, decoded `sRGB8 = 148`), dark shadows were lifted ~3-5x (`SDR=13 -> 33`, `p05 (5,15,108) -> (36,33,88)`), and wide-gamut colors were desaturated into washed-out gray.
+
+### Decision
+- Set `RDNA4_AGDC_PLANE0_PIXEL_FORMATS = 0x01070007u` (`'ARGB' | 'BGRA' | 'l10r' | 'RGhA'`) on Plane 0 (`out+0x0c`), `SourceUpScalingArray[0]` (`out+0x40`), and `SourceDownScalingArray[0]` (`out+0x1c8`), preserving `[minH, minW, maxH, maxW]` wire order.
+- Keep BOTH `SourceUpScalingArray[0]` and `SourceDownScalingArray[0]` strictly 1:1 `(h, w, h, w)` matching the active panel timing (no hardcoded resolution caps, and no advertised hardware downscaling until BOTH `disp: perform` and `rdna4_scanout` implement DCN4 DPP DSCL or GPU downscale).
+- Route `fourcc == RDNA4S_FOURCC_L10R` under `hdr_active != 0` with `cs == GARNET_CS_ITUR_2100_PQ || cs == GARNET_CS_SDR` directly to `GARNET_SCAN_RAW_COPY` (bit-exact 10-bit PQ pass-through matching `CoreDisplay` / `IOAccelDisplayPipe` semantics and `GARNET_SCAN_BGRA_TO_L10R`), reserving `GARNET_SCAN_COMPUTE_SRGB_PQ_L10R` strictly for `GARNET_CS_EXT_SRGB` and keeping `GARNET_CS_UNKNOWN` (HLG/YCbCr/limited-range) fail-closed (`GARNET_SCAN_REJECT`), while preserving `'RGhA'`/`'w30r'` Compute-PQ paths untouched.
+- Keep centered 4x4 ordered Bayer dithering (`((b + 0.5) / 16.0)`) in `garnet_hdr_pq_comp_spv` and `garnet_hdr_pq_img_comp_spv` for float->10-bit quantization and HDR-active `BGRA8` fallback (`GARNET_HDR_PQ_MODE_BGRA8_TO_L10R_HDR = 10u`, preserving `0->0`, `255->1023`, neutral gray, and bit-exact SDR `mode == 2`).
+
+### Rejected Alternatives
+- **Advertise `SourceDownScalingArray > (h, w)` without implementing display-pipe / GPU downscale**:
+  - Rejected on live RX 9060 XT hardware: causes `WindowServer` to skip Metal HiDPI downscaling and emit `5120x2880` surfaces into `1:1` `disp: perform` (`kPfGeom`) and `rdna4_scanout`, producing a black screen.
+- **Run `GARNET_SCAN_COMPUTE_SRGB_PQ_L10R` on `GARNET_CS_SDR` `'l10r'` surfaces under HDR10**:
+  - Rejected on live RX 9060 XT hardware: `CoreDisplay` already writes BT.2020 ST.2084 PQ into `'l10r'` under HDR10 while tagging it with the display's EDID ICC profile; re-running sRGB->PQ crushes 203-nit white (`594 -> 468`), lifts dark shadows, and washes out HDR output to gray.
+
+---
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation (`c7ea4958`, `1a6784fb`, `27250660`, `b10f3daf`, `3ced94ac`, `feat/disp-vram-flip`, `feat/agdc-dpp-color`).
 - `2026-12-10`: Recorded Opus static audit findings: held `feat/disp-vram-flip` (`1866655b`) out of `0.2.6` for `0.2.7` (three P0 blockers and four hardening items), removed unverified `CursorArray 0x8000` (`3ced94ac`) from `0.2.6` pending `IOPresentment` `0x8000` disassembly, and documented `0.2.7` AGDC CSC/Degamma/2-segment gamma prerequisites.
+- `2026-12-11`: Fixed AGDC `0x711` `RDNA4_AGDC_SCALER_TYPE` pixel format mask (`0x01070007u`, `[minH, minW, maxH, maxW]`) with strict 1:1 `(h, w, h, w)` bounds (after live clean-reboot verified `> (h, w)` triggers `kPfGeom` black screen on HiDPI), added 4x4 ordered Bayer dithering in `garnet_hdr_pq.h` (`mode == 10` for HDR `BGRA8` fallback + float->10-bit quantization), and fixed HDR10 Double-PQ on `'l10r'` by routing `(hdr_active=1, 'l10r', GARNET_CS_SDR)` to `GARNET_SCAN_RAW_COPY`.

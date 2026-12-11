@@ -31,6 +31,9 @@ This ledger tracks fallback paths, transitional kill-switches, and superseded co
 | Fallback / Legacy Path | Location | Superseded By | Graduation Criteria Before Deletion |
 | --- | --- | --- | --- |
 | Experimental `GARNET_GFX12_CS_VMEM_STACK_SCRATCH` / `SOA_LDS_STACK` opt-in passes | `mesa` (`src/amd/common/ac_nir.c`, `radv_shader_compute.c`) | Wave64 VGPR-resident baseline + future `GARNET_NATIVE_PM4` / BDA scalarization | Delete once confirmed unneeded in `0.2.7` Compute follow-up (already disproven as defaults: `-19k` PT and `-23k` overall) |
+| `gm_decompose_compute_grid` multi-region remainder loop on `dispatchThreads:` | `src/garnet-metal/garnet_compute_blit_encoder.m` | `RDNA4X_V4_OPT_PARTIAL_THREADGROUPS` (`metal2vulkan` `LoweringInputs::partial_threadgroups`) | Keep fail-closed fallback for `GARNET_PARTIAL_TG=0` / `GARNETX_RC_REFUSED` during `0.2.x`; delete once `partial_threadgroups` and `metal2vulkan-runtime` cover all dispatch variants in `0.3.0` |
+| `garnetxlate` ABI v4 shims (`garnet_xlate_v4.h`, `garnet_xlate_v4_bind.h`, `rdna4x_v4_*`, `GARNET_M2V_HW_EXTS=0`) and transitional ABI v5 bridge (`garnet_xlate_v5.h`) | `src/garnet-metal/garnet_xlate_v4*.h`, `garnet_shaders.m`, `garnet_pipeline_bindings.m` | Direct upstream `metal2vulkan-runtime` integration (`0.3.0`) | Remove ABI v4 entries once ABI v5 adoption graduates across render/tile/mesh/compute; remove ABI v5 C bridge & bespoke `GarnetMetal` pipeline/descriptor glue upon `0.3.0` `metal2vulkan-runtime` cutover |
+| Bespoke single-stage mesh/object translator wrapper (`rdna4mesh_*` `garnetx_v4_translate_stage` loop) & missing `MTLTileRenderPipelineDescriptor` runtime wiring | `src/garnet-metal/garnet_mesh.m`, `garnet_compute_pipelines.m` | ABI v5 `garnetx_v5_compile_mesh` / `garnetx_v5_compile_tile` -> `metal2vulkan-runtime` (`0.3.0`) | Retire single-stage mesh stitching once ABI v5 linked mesh/object/fragment compilation graduates, then migrate to `metal2vulkan-runtime` in `0.3.0` |
 
 ---
 
@@ -58,3 +61,4 @@ These paths are **not** legacy debt; they protect multi-SKU portability, BootKC/
 ## Change Log
 - `2026-12-10`: Created functional-domain retirement ledger.
 - `2026-12-10`: Aligned Part A and Part B with Opus static audit (`iscomplete_result`, legacy `wait-sched`, `rdna4m-off`/`rdna4m-spv`, 1-segment gamma `0.2.7` gate; keeping `perform_inner`/`MdCache`, `rdna4scan` past `0.3.0`, BAR0 memset/paging, `host_import`, `res62`, `>512 MiB` fallback, Small-BAR adaptive Managed, `gStandIn`, and `scan_fams2_passthrough_flip` permanent).
+- `2026-12-11`: Added Compute & Compiler retirement entries for `gm_decompose_compute_grid`, `garnetxlate` ABI v4/v5 bridges, and bespoke `GarnetMetal` mesh/tile/pipeline-binding shims slated for `0.3.0` `metal2vulkan-runtime` cutover.
