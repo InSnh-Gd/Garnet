@@ -310,8 +310,8 @@ int main() {
 		expect(build_phy_control_cmd(&xmitEn, hdmiC, 1u, 0u, 4u, 0u, 0u, 148500u),
 		       "HDMI TMDS PHY enable command builds cleanly");
 		expect(xmitEn.dw[0] == 0x3C000180u && xmitEn.dw[1] == 0x04020102u &&
-		       xmitEn.dw[2] == 0x00003A02u && xmitEn.dw[3] == 0x000C0003u,
-		       "HDMI TMDS PHY enable matches connObjId=0x0C, mode=2, lanes=4, HPD3");
+		       xmitEn.dw[2] == 0x00003A02u && xmitEn.dw[3] == 0x000C0403u,
+		       "HDMI TMDS PHY enable matches connObjId=0x0C, mode=2, lanes=4, HPD3, digFeSel=1<<dig");
 
 		expect(build_phy_control_cmd(&xmitDis, hdmiC, 2u, 0u, 4u, 0u, 0u, 0u),
 		       "HDMI TMDS PHY disable command builds cleanly");
@@ -457,7 +457,7 @@ int main() {
 		       mock.dmubLog[2].dw[0] == kDmubHdrXmit &&
 		       mock.dmubLog[2].dw[1] == 0x04030102u &&
 		       mock.dmubLog[2].dw[2] == 29700u &&
-		       mock.dmubLog[2].dw[3] == 0x000C0003u,
+		       mock.dmubLog[2].dw[3] == 0x000C0403u,
 		       "hdmiTmdsWake preserves HDMI mode=3 across SET_PIXEL_CLOCK -> DIGX_ENCODER_CONTROL -> DIG1_TRANSMITTER_CONTROL");
 		expect((mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db] & 0x37fu) == ((7u << 2) | 1u) &&
 		       (mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0FeEnCntl + db] & 1u) == 1u &&
@@ -557,8 +557,8 @@ int main() {
 		       mock.dmubLog[2].dw[0] == kDmubHdrDigEnc && mock.dmubLog[2].dw[1] == 0x04020F03u &&
 		       mock.dmubLog[2].dw[2] == 0x00005E56u &&
 		       mock.dmubLog[3].dw[0] == kDmubHdrXmit && mock.dmubLog[3].dw[1] == 0x04020103u &&
-		       mock.dmubLog[3].dw[2] == 0x00005E56u && mock.dmubLog[3].dw[3] == 0x000C0004u,
-		       "secondary DVI/TMDS (digMode=2) emits exact mode=2 DMUB packets matching disp2 templates");
+		       mock.dmubLog[3].dw[2] == 0x00005E56u && mock.dmubLog[3].dw[3] == 0x000C0804u,
+		       "secondary DVI/TMDS (digMode=2) emits exact mode=2 DMUB packets with digFeSel=1<<dig");
 		// Verify ZERO writes hit primary OTG0/ODM0 (0x4f8a..0x5060) or primary DIG1/DP1 (0x564c..0x5770).
 		expect(!mock.wroteRange(kSeg2 + rdna4modeset::kSeg2OptcInGlobal,
 		                        kSeg2 + rdna4modeset::kSeg2OptcInGlobal + 0x0fu),

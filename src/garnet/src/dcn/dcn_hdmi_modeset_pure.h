@@ -863,7 +863,8 @@ inline bool program_tmds_dmub_clocks(const HdmiHw &hw, const HdmiRoute &route,
 
 	rdna4dpms::DmubCmd xmitCmd {};
 	rdna4dpms::build_dmub_transmitter_control(&xmitCmd, phyId, rdna4dpms::kAtomXmitEnable, encMode, 4u,
-	                                          tmdsKhz, static_cast<uint8_t>(route.hpd + 1u), 0u,
+	                                          tmdsKhz, static_cast<uint8_t>(route.hpd + 1u),
+	                                          static_cast<uint8_t>(1u << route.dig),
 	                                          rdna4dpms::kConnObjIdHdmiA, 0u);
 	if (!hw.dmubSubmit(hw.cookie, xmitCmd.dw)) {
 		if (failSubOut) *failSubOut = HdmiFailSubstage::TmdsXmitDmub;
@@ -1016,50 +1017,54 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 		}
 	}
 
-	// 1. Capture live register snapshot for atomic rollback.
+	// 1. Capture live register snapshot for atomic rollback (live modesets only).
+	//    On coldStart == true, secondary OTG/VTG/OPTC/FMT/DIG/HDMI blocks are still clock-gated
+	//    until Steps 2b/3b un-gate them; reading clock-gated DCN 4.01 registers can stall the bus.
 	HdmiModesetSnapshot snap {};
 	auto rd2 = [&](uint32_t off) -> uint32_t { return hw.rdSeg(hw.cookie, 2u, off); };
-	snap.hTotal      = rd2(rdna4modeset::kSeg2Otg0HTotal + otgOff);
-	snap.hBlankSE    = rd2(rdna4modeset::kSeg2Otg0HBlankSE + otgOff);
-	snap.hSyncA      = rd2(rdna4modeset::kSeg2Otg0HSyncA + otgOff);
-	snap.hSyncACntl  = rd2(rdna4modeset::kSeg2Otg0HSyncACntl + otgOff);
-	snap.hTimingCntl = rd2(rdna4modeset::kSeg2Otg0HTimingCntl + otgOff);
-	snap.vTotal      = rd2(rdna4modeset::kSeg2Otg0VTotal + otgOff);
-	snap.vTotalMin   = rd2(rdna4modeset::kSeg2Otg0VTotalMin + otgOff);
-	snap.vTotalMax   = rd2(rdna4modeset::kSeg2Otg0VTotalMax + otgOff);
-	snap.vBlankSE    = rd2(rdna4modeset::kSeg2Otg0VBlankSE + otgOff);
-	snap.vSyncA      = rd2(rdna4modeset::kSeg2Otg0VSyncA + otgOff);
-	snap.vSyncACntl  = rd2(rdna4modeset::kSeg2Otg0VSyncACntl + otgOff);
-	snap.vStartup    = rd2(rdna4modeset::kSeg2Otg0VStartup + otgOff);
-	snap.vUpdate     = rd2(rdna4modeset::kSeg2Otg0VUpdate + otgOff);
-	snap.vReady      = rd2(rdna4modeset::kSeg2Otg0VReady + otgOff);
-	snap.pstateReg   = rd2(rdna4modeset::kSeg2Otg0PstateReg + otgOff);
-	snap.otgCtrl     = rd2(rdna4modeset::kSeg2Otg0Control + otgOff);
-	snap.vtgCtrl     = rd2(rdna4modeset::kSeg2Vtg0Control + route.otg);
-	snap.optcDataSrc = rd2(rdna4modeset::kSeg2OptcDataSrcSel + odmOff);
-	snap.fmtBitDepth = rd2(rdna4modeset::kSeg2Fmt0BitDepthCntl + fmtOff);
-	snap.symClkEn    = hw.rdSeg(hw.cookie, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.dig);
-	snap.digFeCntl   = rd2(rdna4modeset::kSeg2Dig0FeCntl + digBase);
-	snap.digFeClk    = rd2(rdna4modeset::kSeg2Dig0FeClkCntl + digBase);
-	snap.digFeEn     = rd2(rdna4modeset::kSeg2Dig0FeEnCntl + digBase);
-	snap.digClkPat   = rd2(rdna4modeset::kSeg2Dig0ClockPattern + digBase);
-	snap.digFifo0    = rd2(rdna4modeset::kSeg2Dig0FifoCtrl0 + digBase);
-	snap.digBeCntl   = rd2(rdna4modeset::kSeg2Dig0BeCntl + beBase);
-	snap.digStreamMap = rd2(rdna4modeset::kSeg2Dig0StreamMap + route.dig);
-	snap.hdmiCtrl    = rd2(kSeg2Dig0HdmiControl + digBase);
-	snap.hdmiGc      = rd2(kSeg2Dig0HdmiGc + digBase);
-	snap.hdmiGen0    = rd2(kSeg2Dig0HdmiGenPktCtrl0 + digBase);
-	snap.hdmiGen1    = rd2(kSeg2Dig0HdmiGenPktCtrl1 + digBase);
-	snap.hdmiGen2    = rd2(kSeg2Dig0HdmiGenPktCtrl2 + digBase);
-	snap.hdmiDbCtrl  = rd2(kSeg2Dig0HdmiDbCtrl + digBase);
+	if (!coldStart) {
+		snap.hTotal      = rd2(rdna4modeset::kSeg2Otg0HTotal + otgOff);
+		snap.hBlankSE    = rd2(rdna4modeset::kSeg2Otg0HBlankSE + otgOff);
+		snap.hSyncA      = rd2(rdna4modeset::kSeg2Otg0HSyncA + otgOff);
+		snap.hSyncACntl  = rd2(rdna4modeset::kSeg2Otg0HSyncACntl + otgOff);
+		snap.hTimingCntl = rd2(rdna4modeset::kSeg2Otg0HTimingCntl + otgOff);
+		snap.vTotal      = rd2(rdna4modeset::kSeg2Otg0VTotal + otgOff);
+		snap.vTotalMin   = rd2(rdna4modeset::kSeg2Otg0VTotalMin + otgOff);
+		snap.vTotalMax   = rd2(rdna4modeset::kSeg2Otg0VTotalMax + otgOff);
+		snap.vBlankSE    = rd2(rdna4modeset::kSeg2Otg0VBlankSE + otgOff);
+		snap.vSyncA      = rd2(rdna4modeset::kSeg2Otg0VSyncA + otgOff);
+		snap.vSyncACntl  = rd2(rdna4modeset::kSeg2Otg0VSyncACntl + otgOff);
+		snap.vStartup    = rd2(rdna4modeset::kSeg2Otg0VStartup + otgOff);
+		snap.vUpdate     = rd2(rdna4modeset::kSeg2Otg0VUpdate + otgOff);
+		snap.vReady      = rd2(rdna4modeset::kSeg2Otg0VReady + otgOff);
+		snap.pstateReg   = rd2(rdna4modeset::kSeg2Otg0PstateReg + otgOff);
+		snap.otgCtrl     = rd2(rdna4modeset::kSeg2Otg0Control + otgOff);
+		snap.vtgCtrl     = rd2(rdna4modeset::kSeg2Vtg0Control + route.otg);
+		snap.optcDataSrc = rd2(rdna4modeset::kSeg2OptcDataSrcSel + odmOff);
+		snap.fmtBitDepth = rd2(rdna4modeset::kSeg2Fmt0BitDepthCntl + fmtOff);
+		snap.symClkEn    = hw.rdSeg(hw.cookie, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.dig);
+		snap.digFeCntl   = rd2(rdna4modeset::kSeg2Dig0FeCntl + digBase);
+		snap.digFeClk    = rd2(rdna4modeset::kSeg2Dig0FeClkCntl + digBase);
+		snap.digFeEn     = rd2(rdna4modeset::kSeg2Dig0FeEnCntl + digBase);
+		snap.digClkPat   = rd2(rdna4modeset::kSeg2Dig0ClockPattern + digBase);
+		snap.digFifo0    = rd2(rdna4modeset::kSeg2Dig0FifoCtrl0 + digBase);
+		snap.digBeCntl   = rd2(rdna4modeset::kSeg2Dig0BeCntl + beBase);
+		snap.digStreamMap = rd2(rdna4modeset::kSeg2Dig0StreamMap + route.dig);
+		snap.hdmiCtrl    = rd2(kSeg2Dig0HdmiControl + digBase);
+		snap.hdmiGc      = rd2(kSeg2Dig0HdmiGc + digBase);
+		snap.hdmiGen0    = rd2(kSeg2Dig0HdmiGenPktCtrl0 + digBase);
+		snap.hdmiGen1    = rd2(kSeg2Dig0HdmiGenPktCtrl1 + digBase);
+		snap.hdmiGen2    = rd2(kSeg2Dig0HdmiGenPktCtrl2 + digBase);
+		snap.hdmiDbCtrl  = rd2(kSeg2Dig0HdmiDbCtrl + digBase);
 
-	if (snap.hTotal == 0xFFFFFFFFu || snap.vTotal == 0xFFFFFFFFu || snap.otgCtrl == 0xFFFFFFFFu ||
-	    snap.hdmiCtrl == 0xFFFFFFFFu || snap.digFeCntl == 0xFFFFFFFFu) {
-		res.status = HdmiSwitchStatus::SnapshotFailed;
-		res.failSubstage = HdmiFailSubstage::Snapshot;
-		return res;
+		if (snap.hTotal == 0xFFFFFFFFu || snap.vTotal == 0xFFFFFFFFu || snap.otgCtrl == 0xFFFFFFFFu ||
+		    snap.hdmiCtrl == 0xFFFFFFFFu || snap.digFeCntl == 0xFFFFFFFFu) {
+			res.status = HdmiSwitchStatus::SnapshotFailed;
+			res.failSubstage = HdmiFailSubstage::Snapshot;
+			return res;
+		}
+		snap.valid = true;
 	}
-	snap.valid = true;
 
 	rdna4modeset::ResizeSnapshot resizeSnap {};
 	rdna4det::CrbPlan crb {};
@@ -1165,6 +1170,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	};
 
 	bool touchedDigBe = false;
+	bool touchedDigFe = false;
+	bool touchedOtg = false;
 	bool touchedSymClkLink = false;
 	bool addedSymClkLinkBit = false;
 	bool touchedSymClkFe = false;
@@ -1174,6 +1181,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	uint32_t addedGate3Mask = 0u;
 	uint32_t addedGate5Bit = 0u;
 	bool touchedOptcClk = false;
+	bool touchedOptcSrc = false;
 	bool touchedOtgClk = false;
 	bool touchedOpp = false;
 	bool touchedVtg = false;
@@ -1185,14 +1193,19 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 		if (resizeActive) {
 			(void)rdna4modeset::dpgSetBlank(rio, primaryPipe, true);
 		}
-		// Ensure OTG is stopped while restoring prior clocks/timing; on cold-start skip
-		// touching an OTG that was never active, and use immediate disable (point=2) if active.
-		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + digBase, 1u, 0u);
-		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FeEnCntl + digBase, 1u, 0u);
-		const uint32_t otgNow = rd2(rdna4modeset::kSeg2Otg0Control + otgOff);
-		if (otgNow != 0xFFFFFFFFu && (otgNow & (1u | (1u << 16))) != 0u) {
-			(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff, 0x301u, 2u << 8);
-			(void)detail::wait_otg_state(hw, otgOff, false);
+		// Ensure OTG is stopped while restoring prior clocks/timing; on cold-start never read
+		// or touch unclocked DIG FE or OTG blocks that were not enabled yet, and use immediate
+		// disable (point=2) if OTG was activated.
+		if (!coldStart || touchedDigFe) {
+			(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + digBase, 1u, 0u);
+			(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FeEnCntl + digBase, 1u, 0u);
+		}
+		if (!coldStart || touchedOtg) {
+			const uint32_t otgNow = rd2(rdna4modeset::kSeg2Otg0Control + otgOff);
+			if (otgNow != 0xFFFFFFFFu && (otgNow & (1u | (1u << 16))) != 0u) {
+				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff, 0x301u, 2u << 8);
+				(void)detail::wait_otg_state(hw, otgOff, false);
+			}
 		}
 
 		if (coldStart) {
@@ -1217,7 +1230,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 					rdna4dpms::DmubCmd xmitOff {};
 					rdna4dpms::build_dmub_transmitter_control(
 					    &xmitOff, phyId, rdna4dpms::kAtomXmitDisable, encMode, 4u, 0u,
-					    static_cast<uint8_t>(route.hpd + 1u), 0u, rdna4dpms::kConnObjIdHdmiA, 0u);
+					    static_cast<uint8_t>(route.hpd + 1u), 0u,
+					    rdna4dpms::kConnObjIdHdmiA, 0u);
 					(void)hw.dmubSubmit(hw.cookie, xmitOff.dw);
 				}
 			}
@@ -1230,8 +1244,10 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 			if (touchedOtgClk) {
 				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0ClkCtrl + otgOff, 3u, 0u);
 			}
-			if (touchedOptcClk) {
+			if (touchedOptcSrc) {
 				(void)safe_wr(hw, 2u, rdna4modeset::kSeg2OptcDataSrcSel + odmOff, 0xFFFF0000u);
+			}
+			if (touchedOptcClk) {
 				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2OptcInClkCtrl + odmOff, 3u, 0u);
 			}
 			if (touchedDccg) {
@@ -1242,8 +1258,10 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 					(void)safe_rmw(hw, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3, addedGate3Mask, 0u);
 				}
 			}
-			(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FeClkCntl + digBase, 0x10u, 0u);
-			(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0StreamMap + route.dig, 7u, 0u);
+			if (touchedDigFe) {
+				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0StreamMap + route.dig, 7u, 0u);
+				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FeClkCntl + digBase, 0x10u, 0u);
+			}
 			if (touchedDigBe) {
 				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0BeCntl + beBase, 1u << (8u + route.dig), 0u);
 				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0BeEnCntl + beBase, 1u, 0u);
@@ -1350,18 +1368,22 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 		res.activeTransport = prior.transport;
 	};
 
-	// 2. Clean OTG blank & disable: DPG blank (when resizing), assert AVMUTE, blank DIG FIFO/FE, disable OTG.
-	if (resizeActive) {
-		(void)rdna4modeset::dpgSetBlank(rio, primaryPipe, true);
-	}
-	(void)safe_rmw(hw, 2u, kSeg2Dig0HdmiGc + digBase, kHdmiGcAvMuteBit, kHdmiGcAvMuteBit);
-	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + digBase, 1u, 0u);
-	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FeEnCntl + digBase, 1u, 0u);
-	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff, 1u, 0u);
-	if (!detail::wait_otg_state(hw, otgOff, false)) {
-		res.status = HdmiSwitchStatus::OtgDisableTimeout;
-		rollback();
-		return res;
+	// 2. Clean OTG blank & disable (live modesets only): DPG blank (when resizing), assert AVMUTE,
+	//    blank DIG FIFO/FE, disable OTG. On coldStart == true, the target OTG/DIG FE is unlit and
+	//    clock-gated until Steps 2b/3b un-gate its clocks.
+	if (!coldStart) {
+		if (resizeActive) {
+			(void)rdna4modeset::dpgSetBlank(rio, primaryPipe, true);
+		}
+		(void)safe_rmw(hw, 2u, kSeg2Dig0HdmiGc + digBase, kHdmiGcAvMuteBit, kHdmiGcAvMuteBit);
+		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + digBase, 1u, 0u);
+		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FeEnCntl + digBase, 1u, 0u);
+		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff, 1u, 0u);
+		if (!detail::wait_otg_state(hw, otgOff, false)) {
+			res.status = HdmiSwitchStatus::OtgDisableTimeout;
+			rollback();
+			return res;
+		}
 	}
 
 	// 2b. Cold-start DIG BE + SYMCLK setup prior to DMUB clock/PHY enable.
@@ -1558,8 +1580,11 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 		pipeOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2OptcBytesPerPx + odmOff, 0u);
 		pipeOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2OptcMemCfg + odmOff, 0u);
 		pipeOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2OptcDataSrcSel + odmOff, 0xFFF00000u | (route.otg << 16));
+		touchedOptcSrc = true;
 		pipeOk &= safe_rmw(hw, 2u, oppReg, 1u, 1u);
 		touchedOpp = true;
+		pipeOk &= safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FeClkCntl + digBase, 0x17u, (digMode & 7u) | 0x10u);
+		touchedDigFe = true;
 		if (!pipeOk) {
 			res.status = HdmiSwitchStatus::ClockDmubFailed;
 			res.failSubstage = HdmiFailSubstage::PipeCtrl;
@@ -1596,9 +1621,10 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	                rdna4modeset::fmtBitDepthControl(plan.bpc));
 
 	// Update HDMI_CONTROL (packet gen, deep color, scrambling, 1/40 clock channel rate).
-	uint32_t nextHdmiCtrl = snap.hdmiCtrl & ~(kHdmiCtrlPixelEncMask | kHdmiCtrlColorFmtMask |
-	                                          kHdmiCtrlScrambleEnBit | kHdmiCtrlClkRatio40Bit |
-	                                          kHdmiCtrlDeepColorEnBit | kHdmiCtrlDeepColorMask);
+	uint32_t nextHdmiCtrl = (coldStart ? 0u : snap.hdmiCtrl) &
+	                        ~(kHdmiCtrlPixelEncMask | kHdmiCtrlColorFmtMask |
+	                          kHdmiCtrlScrambleEnBit | kHdmiCtrlClkRatio40Bit |
+	                          kHdmiCtrlDeepColorEnBit | kHdmiCtrlDeepColorMask);
 	if (plan.transport != HdmiTransport::DviTmds) {
 		nextHdmiCtrl |= kHdmiCtrlPacketGenV1;
 		if (plan.scrambling) nextHdmiCtrl |= kHdmiCtrlScrambleEnBit;
@@ -1690,6 +1716,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0StreamMap + route.dig, 7u, route.link & 7u);
 
 	if (coldStart) {
+		touchedOtg = true;
 		const uint32_t otgMask = 0x301u | ((plan.transport != HdmiTransport::HdmiFrl) ? (3u << 20) : 0u);
 		(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Otg0Control + otgOff, otgMask, (2u << 8) | 1u);
 	} else {

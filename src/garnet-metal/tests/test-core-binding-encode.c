@@ -154,7 +154,7 @@ static void test_readonly_nocopy_rejection_and_m4_features(void) {
     assert(gm_compute_record_indirect_dispatch(&vkd, &cb, (VkCommandBuffer)1,
                                                (VkBuffer)0x300, 0u, 64u, true));
     assert(mock.dispatch_indirect_calls == 1u);
-    assert(cb.status == GM_CB_STATUS_ENQUEUED);
+    assert(cb.status == GM_CB_STATUS_NOT_ENQUEUED);
 
     /* Metal 4 copyFromTensor: emits batched vkCmdCopyBuffer regions (4 spans -> 1 call). */
     uint64_t ext[2] = { 8u, 4u };

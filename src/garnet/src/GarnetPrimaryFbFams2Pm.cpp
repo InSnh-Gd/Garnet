@@ -398,9 +398,46 @@ bool AMDGarnetPrimaryFramebuffer::prepareForSecondaryDisplay(GarnetDriver *drive
     }
     ++fUclkWatchGeneration;
 
+    // 2b. Disarm active primary VRR before shrinking DET or activating a secondary display head
+    //     so multi-head CRB/DET updates never race extended VRR vtotal or corrupt secondary bringup.
+    if (rdna4hdmiauto::should_disarm_primary_vrr_for_secondary(fVrr.active) && fActiveOutput.found) {
+        if (rdna4dcn::bind(driver) != 0u) {
+            ok = false;
+        } else {
+            rdna4_display_txn vrrTxn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+            if (!vrrTxn.ok) {
+                ok = false;
+            } else {
+                PrimaryHwCookie vrrCookie {
+                    driver, &fActiveOutput, "primaryfb-sec-vrr-off", fMaxDispClkKhz, fMaxDppClkKhz
+                };
+                const rdna4modeset::Hw msHw = make_modeset_hw(&vrrCookie);
+                rdna4edidmodes::DetailedTiming cur {};
+                const uint32_t vTot = rdna4fbprimary::modeForId(fModes, fCurrentMode, &cur)
+                                          ? static_cast<uint32_t>(cur.vTotal())
+                                          : 0u;
+                if (fActiveOutput.isDp && fActiveOutput.auxValid) {
+                    const uint8_t auxIdx = static_cast<uint8_t>(fActiveOutput.aux);
+                    rdna4dcn::ScopedAuxExclusive auxTxn(auxIdx);
+                    if (auxTxn.held()) {
+                        rdna4dcn::ddc_aux_set_modeset_active(auxIdx, true);
+                        rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, "secondary-display");
+                        rdna4dcn::ddc_aux_set_modeset_active(auxIdx, false);
+                    } else {
+                        rdna4aux::ActiveOutput noAuxOut = fActiveOutput;
+                        noAuxOut.auxValid = false;
+                        rdna4dcn::vrrTeardown(this, fVrr, msHw, noAuxOut, vTot, "secondary-display");
+                    }
+                } else {
+                    rdna4dcn::vrrTeardown(this, fVrr, msHw, fActiveOutput, vTot, "secondary-display");
+                }
+            }
+        }
+    }
+
     // 3. Shrink expanded single-monitor DET if needed so primary + secondary fit within 21 CRB segs.
     const uint32_t otg = activeOtg();
-    if (otg < rdna4det::kNumPipes && rdna4dcn::bind(driver) == 0u) {
+    if (ok && otg < rdna4det::kNumPipes && rdna4dcn::bind(driver) == 0u) {
         rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
         if (!txn.ok) {
             ok = false;
@@ -471,6 +508,14 @@ void AMDGarnetPrimaryFramebuffer::onSecondaryDisplayInactive(GarnetDriver *drive
         __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
         !garnet_primary_fb_transitions_blocked() &&
         !rdna4dcn::autoSecondaryIsActive()) {
+        if (rdna4hdmiauto::should_rearm_primary_vrr_after_secondary(
+                /*secondaryActive=*/false, fVrr.active, fVrr.caps.supported,
+                rdna4vrr::should_arm_hardware(fVrr.gateEnabled, fVrr.osEnabled, fVrr.forceArm))) {
+            rdna4edidmodes::DetailedTiming curTiming {};
+            if (rdna4fbprimary::modeForId(fModes, fCurrentMode, &curTiming)) {
+                syncAudioAndVrrLocked(driver, curTiming);
+            }
+        }
         fDet0Expanded = false;
         optimizeDet0AndUclkLocked(driver);
         reoptimized = true;

@@ -12,7 +12,7 @@ void gm_cb_state_init(gm_cb_state_t *cb, uint64_t cb_id, VkCommandBuffer vk_cmd)
     memset(cb, 0, sizeof(*cb));
     cb->cb_id = cb_id;
     cb->vk_cmd = vk_cmd;
-    atomic_init(&cb->status, GM_CB_STATUS_ENQUEUED);
+    atomic_init(&cb->status, GM_CB_STATUS_NOT_ENQUEUED);
 }
 
 static void gm_cb_release_encode_refs(gm_cb_state_t *cb) {
@@ -675,6 +675,16 @@ VkResult gm_cmd_sched_submit(gm_cmd_sched_t *s, gm_cb_state_t *cb) {
                     VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
             if (st == 0u) st = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
         }
+        bool merged = false;
+        for (uint32_t j = 0u; j < nwaits; ++j) {
+            if (wait_sems[j] == cb->ext_wait_sems[i]) {
+                if (cb->ext_wait_vals[i] > wait_vals[j]) wait_vals[j] = cb->ext_wait_vals[i];
+                wait_stages[j] |= st;
+                merged = true;
+                break;
+            }
+        }
+        if (merged) continue;
         wait_sems[nwaits] = cb->ext_wait_sems[i];
         wait_vals[nwaits] = cb->ext_wait_vals[i];
         wait_stages[nwaits] = st;

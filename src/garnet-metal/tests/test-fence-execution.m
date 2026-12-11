@@ -1100,6 +1100,33 @@ static void spiContractVerification(id<MTLDevice> device, id<MTLCommandQueue> qu
     printf("FENCE_EXECUTION_CASE_PASS spi_contract_verification alias_heap=ok unfiltered_opts=ok did_modify_data=ok can_gen_mips=NO\n");
 }
 
+static void commandBufferStatusLifecycle(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+    (void)device;
+    id<MTLCommandBuffer> cbEnq = [queue commandBuffer];
+    require(cbEnq != nil, "lifecycle commandBuffer");
+    require(cbEnq.status == MTLCommandBufferStatusNotEnqueued,
+            "fresh commandBuffer must start in NotEnqueued");
+    [cbEnq enqueue];
+    require(cbEnq.status == MTLCommandBufferStatusEnqueued,
+            "enqueue must transition NotEnqueued -> Enqueued");
+    FenceExecutionCompletion *cEnq = observe(cbEnq);
+    [cbEnq commit];
+    await(cbEnq, cEnq, "enqueued lifecycle commit");
+    require(cbEnq.status == MTLCommandBufferStatusCompleted,
+            "enqueued commandBuffer completed");
+
+    id<MTLCommandBuffer> cbDirect = [queue commandBufferWithUnretainedReferences];
+    require(cbDirect != nil, "lifecycle unretained commandBuffer");
+    require(cbDirect.status == MTLCommandBufferStatusNotEnqueued,
+            "fresh unretained commandBuffer must start in NotEnqueued");
+    FenceExecutionCompletion *cDir = observe(cbDirect);
+    [cbDirect commit];
+    await(cbDirect, cDir, "direct NotEnqueued -> Committed lifecycle");
+    require(cbDirect.status == MTLCommandBufferStatusCompleted,
+            "direct commandBuffer completed");
+    printf("FENCE_EXECUTION_CASE_PASS command_buffer_status_lifecycle not_enqueued=0 enqueued=1 direct_commit=ok\n");
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc < 3 || argc > 4 || (argc == 4 && strcmp(argv[3], "--stress-only") != 0)) {
@@ -1140,6 +1167,7 @@ int main(int argc, const char *argv[]) {
         multiQueueFenceStress(device, q1, q2, q3, library);
         sparseAndMtl4TensorCompletionStress(device, q1, q2, library);
         spiContractVerification(device, q1);
+        commandBufferStatusLifecycle(device, q1);
         printf("FENCE_EXECUTION_PASS real GPU data dependencies path=%s\n", argv[2]);
         _exit(0);
     }

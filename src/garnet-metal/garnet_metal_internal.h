@@ -1586,7 +1586,17 @@ typedef RDNA4SamplerState RDNA4SamplerBinding;
     BOOL _failed;
     _Atomic int state;
     _Atomic int fault;
+    pthread_mutex_t _waitMu;
+    pthread_cond_t _waitCond;
+    VkSemaphore _gpuSem;
+    uint64_t _gpuVal;
+    id _gpuQueueOwner;
+    BOOL _gpuSubmitted;
 }
+- (void)rdna4PublishGpuSignalSem:(VkSemaphore)sem val:(uint64_t)val queue:(id)queue GM_OBJC_DIRECT;
+- (void)rdna4CompleteWithOk:(BOOL)ok fault:(int)faultCode GM_OBJC_DIRECT;
+- (BOOL)rdna4IsSubmittedOrComplete GM_OBJC_DIRECT;
+- (int)rdna4AwaitSubmittedOrCompleteSem:(VkSemaphore *)semOut val:(uint64_t *)valOut timeoutNs:(uint64_t)timeoutNs GM_OBJC_DIRECT;
 @end
 
 enum {

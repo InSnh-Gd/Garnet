@@ -494,6 +494,114 @@ GARNET_INTERNAL void rdna4_v4_release_constexpr_sampler(uint32_t idx, VkSampler 
 @end
 
 @implementation RDNA4FenceCheckpoint
+
+- (instancetype)init {
+    self = [super init];
+    if (!self) return nil;
+    pthread_mutex_init(&_waitMu, NULL);
+    pthread_cond_init(&_waitCond, NULL);
+    _gpuSem = VK_NULL_HANDLE;
+    _gpuVal = 0ull;
+    _gpuSubmitted = NO;
+    return self;
+}
+
+- (void)dealloc {
+    _gpuQueueOwner = nil;
+    pthread_cond_destroy(&_waitCond);
+    pthread_mutex_destroy(&_waitMu);
+}
+
+- (void)rdna4PublishGpuSignalSem:(VkSemaphore)sem val:(uint64_t)val queue:(id)queue {
+    if (sem == VK_NULL_HANDLE || val == 0ull) return;
+    pthread_mutex_lock(&_waitMu);
+    if (atomic_load_explicit(&state, memory_order_acquire) == RDNA4FenceCheckpointPending) {
+        _gpuSem = sem;
+        _gpuVal = val;
+        _gpuQueueOwner = queue;
+        _gpuSubmitted = YES;
+        pthread_cond_broadcast(&_waitCond);
+    }
+    pthread_mutex_unlock(&_waitMu);
+}
+
+- (void)rdna4CompleteWithOk:(BOOL)ok fault:(int)faultCode {
+    pthread_mutex_lock(&_waitMu);
+    int exp = RDNA4FenceCheckpointPending;
+    if (ok) {
+        if (atomic_compare_exchange_strong_explicit(&state, &exp, RDNA4FenceCheckpointSignaled,
+                                                    memory_order_acq_rel, memory_order_acquire)) {
+            _ready = YES;
+        }
+    } else {
+        atomic_store_explicit(&fault, faultCode ? faultCode : (int)VK_ERROR_UNKNOWN, memory_order_release);
+        if (atomic_compare_exchange_strong_explicit(&state, &exp, RDNA4FenceCheckpointFailed,
+                                                    memory_order_acq_rel, memory_order_acquire)) {
+            _failed = YES;
+        }
+    }
+    _gpuQueueOwner = nil;
+    pthread_cond_broadcast(&_waitCond);
+    pthread_mutex_unlock(&_waitMu);
+}
+
+- (BOOL)rdna4IsSubmittedOrComplete {
+    if (atomic_load_explicit(&state, memory_order_acquire) != RDNA4FenceCheckpointPending) return YES;
+    pthread_mutex_lock(&_waitMu);
+    BOOL done = (_gpuSubmitted || atomic_load_explicit(&state, memory_order_acquire) != RDNA4FenceCheckpointPending) ? YES : NO;
+    pthread_mutex_unlock(&_waitMu);
+    return done;
+}
+
+- (int)rdna4AwaitSubmittedOrCompleteSem:(VkSemaphore *)semOut val:(uint64_t *)valOut timeoutNs:(uint64_t)timeoutNs {
+    if (semOut) *semOut = VK_NULL_HANDLE;
+    if (valOut) *valOut = 0ull;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    uint64_t nsec = (uint64_t)deadline.tv_nsec + (timeoutNs ? timeoutNs : UINT64_C(5000000000));
+    deadline.tv_sec += (time_t)(nsec / UINT64_C(1000000000));
+    deadline.tv_nsec = (long)(nsec % UINT64_C(1000000000));
+
+    pthread_mutex_lock(&_waitMu);
+    for (;;) {
+        int st = atomic_load_explicit(&state, memory_order_acquire);
+        if (st == RDNA4FenceCheckpointFailed) {
+            pthread_mutex_unlock(&_waitMu);
+            return -1;
+        }
+        if (st == RDNA4FenceCheckpointSignaled) {
+            pthread_mutex_unlock(&_waitMu);
+            return 0;
+        }
+        if (_gpuSubmitted && _gpuSem != VK_NULL_HANDLE && _gpuVal != 0ull) {
+            if (semOut) *semOut = _gpuSem;
+            if (valOut) *valOut = _gpuVal;
+            pthread_mutex_unlock(&_waitMu);
+            return 1;
+        }
+        int r = pthread_cond_timedwait(&_waitCond, &_waitMu, &deadline);
+        if (r == ETIMEDOUT) {
+            int st2 = atomic_load_explicit(&state, memory_order_acquire);
+            if (st2 == RDNA4FenceCheckpointFailed) {
+                pthread_mutex_unlock(&_waitMu);
+                return -1;
+            }
+            if (st2 == RDNA4FenceCheckpointSignaled) {
+                pthread_mutex_unlock(&_waitMu);
+                return 0;
+            }
+            if (_gpuSubmitted && _gpuSem != VK_NULL_HANDLE && _gpuVal != 0ull) {
+                if (semOut) *semOut = _gpuSem;
+                if (valOut) *valOut = _gpuVal;
+                pthread_mutex_unlock(&_waitMu);
+                return 1;
+            }
+            pthread_mutex_unlock(&_waitMu);
+            return -2;
+        }
+    }
+}
+
 @end
 
 @implementation RDNA4ResidencySnapshot

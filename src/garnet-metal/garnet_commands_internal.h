@@ -71,6 +71,8 @@ typedef struct {
     BOOL (^hostAction)(NSError **);
     NSMutableArray *waits;
     NSMutableArray *signals;
+    NSMutableArray<RDNA4FenceCheckpoint *> *fenceUpdates;
+    NSMutableArray<RDNA4FenceCheckpoint *> *fenceWaits;
     NSMapTable<RDNA4Texture *, RDNA4Buffer *> *iosWritebacks;
     NSMapTable *iosUploads;
     NSMutableSet<RDNA4Texture *> *iosWritten;
@@ -236,6 +238,8 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     NSMapTable<RDNA4Texture *, RDNA4Buffer *> *_iosWritebacks;
     NSMutableArray<RDNA4FenceCheckpoint *> *_fenceUpdates;
     NSMutableArray<RDNA4FenceCheckpoint *> *_fenceWaits;
+    NSUInteger _fenceUpdatesSealedCount;
+    NSUInteger _fenceWaitsSealedCount;
     NSMutableArray *_argumentIntents;
     NSMutableArray *_argumentSummaryAttempts;
     BOOL _isMetal4;

@@ -2402,4 +2402,19 @@ struct DualDisplayStateMachine {
 	}
 };
 
+	// Pure VRR-vs-secondary coordination policy:
+	// Disarm active primary VRR before shrinking DET or bringing up a secondary display head
+	// so CRB/DET updates never race extended VRR vtotal; re-evaluate VRR policy only after
+	// all secondary displays have disconnected.
+	inline bool should_disarm_primary_vrr_for_secondary(bool vrrActive) {
+		return vrrActive;
+	}
+
+	inline bool should_rearm_primary_vrr_after_secondary(bool secondaryActive,
+	                                                     bool vrrActive,
+	                                                     bool vrrCapsSupported,
+	                                                     bool vrrShouldArm) {
+		return !secondaryActive && !vrrActive && vrrCapsSupported && vrrShouldArm;
+	}
+
 } // namespace rdna4hdmiauto

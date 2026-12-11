@@ -476,8 +476,8 @@ void test_route_isolation_and_dmub_builders() {
 	       pclk.dw[2] == 0x00022017u && pclk.dw[3] == 0x00000002u &&
 	       enc.dw[0] == 0x0C000080u && enc.dw[1] == 0x04020F03u && enc.dw[2] == 0x00005E56u &&
 	       xmit.dw[0] == 0x3C000180u && xmit.dw[1] == 0x04020103u &&
-	       xmit.dw[2] == 0x00005E56u && xmit.dw[3] == 0x000C0004u,
-	       "build_hdmi_auto_dmub_bringup generates exact hardware-verified 1440p60 DMUB commands");
+	       xmit.dw[2] == 0x00005E56u && xmit.dw[3] == 0x000C0804u,
+	       "build_hdmi_auto_dmub_bringup generates exact 1440p60 DMUB commands with digFeSel=1<<dig");
 
 	// Refuses >600 MHz FRL pixel clock.
 	mode.pixelClockKhz = 1188000u;

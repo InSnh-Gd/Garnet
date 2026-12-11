@@ -651,6 +651,37 @@ static void test_empty_cb_skip_and_ext_timeline_waits(void) {
     assert(gm_cmd_sched_complete_next_fifo(&sched) == &empty_skip_again);
     gm_cb_state_destroy(&empty_skip_again);
 
+    /* 6. Fresh CB starts strictly at GM_CB_STATUS_NOT_ENQUEUED (0); both direct commit and
+     *    explicit ENQUEUED transitions succeed, and overlapping ext_wait semaphores coalesce. */
+    gm_cb_state_t cb_direct;
+    gm_cb_state_init(&cb_direct, 8ull, (VkCommandBuffer)(uintptr_t)0x9001u);
+    assert(cb_direct.status == GM_CB_STATUS_NOT_ENQUEUED);
+    assert(gm_cmd_sched_submit(&sched, &cb_direct) == VK_SUCCESS);
+    assert(cb_direct.status == GM_CB_STATUS_SCHEDULED);
+    assert(gm_cmd_sched_complete_next_fifo(&sched) == &cb_direct);
+    assert(cb_direct.status == GM_CB_STATUS_COMPLETED);
+    gm_cb_state_destroy(&cb_direct);
+
+    gm_cb_state_t cb_dedup;
+    gm_cb_state_init(&cb_dedup, 9ull, (VkCommandBuffer)(uintptr_t)0x9002u);
+    assert(cb_dedup.status == GM_CB_STATUS_NOT_ENQUEUED);
+    cb_dedup.status = GM_CB_STATUS_ENQUEUED;
+    cb_dedup.uses_compute_queue = true;
+    cb_dedup.wait_gfx_val = 2ull;
+    assert(gm_cb_add_ext_timeline_wait(&cb_dedup, sched.gfx_timeline, 5ull,
+                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    assert(gm_cb_add_ext_timeline_wait(&cb_dedup, sems[0], 9ull,
+                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
+    g_last_submit_wait_count = 0u;
+    assert(gm_cmd_sched_submit(&sched, &cb_dedup) == VK_SUCCESS);
+    assert(cb_dedup.status == GM_CB_STATUS_SCHEDULED);
+    assert(g_last_submit_wait_count == 2u);
+    assert(g_last_submit_waits[0] == sched.gfx_timeline && g_last_submit_wait_vals[0] == 5ull);
+    assert(g_last_submit_waits[1] == sems[0] && g_last_submit_wait_vals[1] == 9ull);
+    assert(gm_cmd_sched_complete_next_fifo(&sched) == &cb_dedup);
+    assert(cb_dedup.status == GM_CB_STATUS_COMPLETED);
+    gm_cb_state_destroy(&cb_dedup);
+
     /* Exercise portable WC store fence helper cleanly under ASan/UBSan. */
     gm_wc_sfence();
 

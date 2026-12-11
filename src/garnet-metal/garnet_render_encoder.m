@@ -3571,7 +3571,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
     (void)stages;
     [_cb rdna4UpdateFence:fence emitBarrier:(_vkCmd != VK_NULL_HANDLE && !_inPass)];
-    if (_vkCmd != VK_NULL_HANDLE && _inPass) _hasStorageWrite = YES;
+    if (_vkCmd != VK_NULL_HANDLE) _hasStorageWrite = YES;
 }
 
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {

@@ -240,9 +240,10 @@ inline bool build_phy_control_cmd(DmubCmd *cmd, const rdna4aux::ActiveOutput &ou
 	}
 	if (action == 1u) {
 		if (pixelClockKhz == 0u || pixelClockKhz > kHdmiTmdsMaxPixelClockKhz) return false;
+		const uint8_t digFeSel = static_cast<uint8_t>(1u << out.dig);
 		build_dmub_transmitter_control(cmd, phyId, kAtomXmitEnable,
 		                               encMode, 4u,
-		                               pixelClockKhz, hpdSel, 0u, kConnObjIdHdmiA, 0u);
+		                               pixelClockKhz, hpdSel, digFeSel, kConnObjIdHdmiA, 0u);
 		return true;
 	}
 	return false;

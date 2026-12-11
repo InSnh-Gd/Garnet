@@ -883,6 +883,8 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
     if (!self) return nil;
     waits = [NSMutableArray array];
     signals = [NSMutableArray array];
+    fenceUpdates = [NSMutableArray array];
+    fenceWaits = [NSMutableArray array];
     return self;
 }
 @end
