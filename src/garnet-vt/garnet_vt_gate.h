@@ -27,6 +27,17 @@ _Static_assert(sizeof(struct rdna4n_info) == 224u, "ABI v2.0 rdna4n_info must be
 _Static_assert(GM_GRNT_INFO_FLAG_HUNG == RDNA4N_INFO_HUNG, "GM_GRNT_INFO_FLAG_HUNG mismatch");
 _Static_assert(GM_GRNT_INFO_FLAG_VIDEO == RDNA4N_CAP_VCN_UNIFIED, "GM_GRNT_INFO_FLAG_VIDEO mismatch");
 _Static_assert(GM_GRNT_INFO_FLAG_READY == RDNA4N_INFO_READY, "GM_GRNT_INFO_FLAG_READY mismatch");
+_Static_assert(GM_GRNT_BUDGET_VALID == RDNA4N_BUDGET_VALID, "GM_GRNT_BUDGET_VALID mismatch");
+_Static_assert(GM_GRNT_BUDGET_APP == RDNA4N_BUDGET_APP, "GM_GRNT_BUDGET_APP mismatch");
+_Static_assert(GM_GRNT_INFO_OFF_BUDGET_FLAGS ==
+                   offsetof(struct rdna4n_info, reserved) + RDNA4N_INFO_R_BUDGET_FLAGS * sizeof(uint32_t),
+               "GM_GRNT_INFO_OFF_BUDGET_FLAGS mismatch");
+_Static_assert(GM_GRNT_INFO_OFF_BUDGET_CAP_LO ==
+                   offsetof(struct rdna4n_info, reserved) + RDNA4N_INFO_R_BUDGET_CAP_LO * sizeof(uint32_t),
+               "GM_GRNT_INFO_OFF_BUDGET_CAP_LO mismatch");
+_Static_assert(GM_GRNT_INFO_OFF_BUDGET_CAP_HI ==
+                   offsetof(struct rdna4n_info, reserved) + RDNA4N_INFO_R_BUDGET_CAP_HI * sizeof(uint32_t),
+               "GM_GRNT_INFO_OFF_BUDGET_CAP_HI mismatch");
 
 #define GARNET_VT_APP_MIN_EUID        501u
 #define GARNET_VT_SVC_ACCEL           "GarnetAccelerator"
@@ -308,6 +319,12 @@ static inline bool garnet_vt_color_code_policy(int32_t codePoint,
     return true;
 }
 
+enum {
+    GARNET_VT_PROP_OK            = 0,
+    GARNET_VT_PROP_NOT_SUPPORTED = -12900, /* kVTPropertyNotSupportedErr */
+    GARNET_VT_PROP_PARAMETER_ERR = -12902, /* kVTParameterErr */
+};
+
 static inline bool garnet_vt_is_benign_encoder_property_key(const char *key) {
     if (!key) return false;
     return strcmp(key, "CleanAperture") == 0 ||
@@ -319,4 +336,33 @@ static inline bool garnet_vt_is_benign_encoder_property_key(const char *key) {
            strcmp(key, "MoreFramesBeforeStart") == 0 ||
            strcmp(key, "MoreFramesAfterEnd") == 0 ||
            strcmp(key, "BaseLayerFrameRate") == 0;
+}
+
+static inline bool garnet_vt_encoder_prop_mutable_post_init(const char *key) {
+    if (!key) return false;
+    return garnet_vt_is_benign_encoder_property_key(key) ||
+           strcmp(key, "PreserveAlphaChannel") == 0;
+}
+
+static inline int32_t garnet_vt_preserve_alpha_policy(uint32_t codecFourCC,
+                                                      bool isBoolean,
+                                                      bool preserveAlpha) {
+    if (codecFourCC != GARNET_VT_CODEC_FOURCC_H264 &&
+        codecFourCC != GARNET_VT_CODEC_FOURCC_HEVC &&
+        codecFourCC != GARNET_VT_CODEC_FOURCC_AV1) {
+        return GARNET_VT_PROP_NOT_SUPPORTED;
+    }
+    if (!isBoolean) return GARNET_VT_PROP_PARAMETER_ERR;
+    /* VCN 5.0 H.264/HEVC/AV1 encoders do not encode alpha channels; fail closed on true. */
+    return preserveAlpha ? GARNET_VT_PROP_NOT_SUPPORTED : GARNET_VT_PROP_OK;
+}
+
+static inline bool garnet_vt_preserve_alpha_default(bool hasStoredValue, bool storedValue) {
+    return hasStoredValue ? storedValue : false;
+}
+
+static inline int32_t garnet_vt_field_count_policy(bool isExactInt, int64_t fieldCount) {
+    if (!isExactInt || fieldCount <= 0) return GARNET_VT_PROP_PARAMETER_ERR;
+    /* VCN 5.0 Vulkan Video encode is progressive-only; fail closed on interlaced FieldCount > 1. */
+    return (fieldCount == 1) ? GARNET_VT_PROP_OK : GARNET_VT_PROP_NOT_SUPPORTED;
 }

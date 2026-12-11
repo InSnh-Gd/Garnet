@@ -1892,8 +1892,39 @@ static void test_pr_encoder_pixel_formats_color_and_props(void) {
     assert(garnet_vt_is_benign_encoder_property_key("MoreFramesBeforeStart"));
     assert(garnet_vt_is_benign_encoder_property_key("MoreFramesAfterEnd"));
     assert(garnet_vt_is_benign_encoder_property_key("BaseLayerFrameRate"));
+    assert(!garnet_vt_is_benign_encoder_property_key("PreserveAlphaChannel"));
+    assert(!garnet_vt_is_benign_encoder_property_key("FieldDetail"));
     assert(!garnet_vt_is_benign_encoder_property_key("BogusUnknownKey"));
     assert(!garnet_vt_is_benign_encoder_property_key(NULL));
+
+    /* PreserveAlphaChannel: accept explicit false (pre- and post-init across H.264/HEVC/AV1),
+     * default copy to false, fail closed with kVTPropertyNotSupportedErr on true, and return
+     * kVTParameterErr on non-boolean values (e.g. CFNumber / CFString). */
+    const uint32_t encCodecs[3] = {
+        GARNET_VT_CODEC_FOURCC_H264,
+        GARNET_VT_CODEC_FOURCC_HEVC,
+        GARNET_VT_CODEC_FOURCC_AV1,
+    };
+    assert(garnet_vt_encoder_prop_mutable_post_init("PreserveAlphaChannel"));
+    assert(garnet_vt_encoder_prop_mutable_post_init("FieldCount"));
+    assert(!garnet_vt_encoder_prop_mutable_post_init("FieldDetail"));
+    assert(!garnet_vt_encoder_prop_mutable_post_init("ProfileLevel"));
+    assert(!garnet_vt_preserve_alpha_default(false, false));
+    assert(!garnet_vt_preserve_alpha_default(true, false));
+    for (size_t i = 0u; i < 3u; ++i) {
+        assert(garnet_vt_preserve_alpha_policy(encCodecs[i], true, false) == GARNET_VT_PROP_OK);
+        assert(garnet_vt_preserve_alpha_policy(encCodecs[i], true, true) == GARNET_VT_PROP_NOT_SUPPORTED);
+        assert(garnet_vt_preserve_alpha_policy(encCodecs[i], false, false) == GARNET_VT_PROP_PARAMETER_ERR);
+        assert(garnet_vt_preserve_alpha_policy(encCodecs[i], false, true) == GARNET_VT_PROP_PARAMETER_ERR);
+    }
+    assert(garnet_vt_preserve_alpha_policy(0x76703039u /* 'vp09' */, true, false) == GARNET_VT_PROP_NOT_SUPPORTED);
+
+    /* FieldCount: progressive (1) succeeds; interlaced (> 1) fails closed; <= 0 / non-int fail kVTParameterErr. */
+    assert(garnet_vt_field_count_policy(true, 1) == GARNET_VT_PROP_OK);
+    assert(garnet_vt_field_count_policy(true, 2) == GARNET_VT_PROP_NOT_SUPPORTED);
+    assert(garnet_vt_field_count_policy(true, 0) == GARNET_VT_PROP_PARAMETER_ERR);
+    assert(garnet_vt_field_count_policy(true, -1) == GARNET_VT_PROP_PARAMETER_ERR);
+    assert(garnet_vt_field_count_policy(false, 1) == GARNET_VT_PROP_PARAMETER_ERR);
 }
 
 /* ---------- 7. Invalidated Async Emit, AV1/VP9 Conflict Narrowing, Pixel Alloc & Deferred VCN0->KCQ ---------- */

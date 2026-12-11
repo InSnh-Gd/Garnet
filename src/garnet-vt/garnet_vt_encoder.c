@@ -21,6 +21,9 @@
 #include <string.h>
 
 _Static_assert(GARNET_VT_STATUS_ENC_MALFUNCTION == kVTVideoEncoderMalfunctionErr, "Encoder malfunction status mismatch");
+_Static_assert(GARNET_VT_PROP_OK == noErr, "VT property OK status mismatch");
+_Static_assert(GARNET_VT_PROP_NOT_SUPPORTED == kVTPropertyNotSupportedErr, "VT property not-supported status mismatch");
+_Static_assert(GARNET_VT_PROP_PARAMETER_ERR == kVTParameterErr, "VT property parameter status mismatch");
 
 #define GARNET_VT_ENCODE_SLOT_BITSTREAM_BYTES (16u << 20)
 
@@ -666,16 +669,33 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
     const bool isColor = CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries) ||
                          CFEqual(key, kVTCompressionPropertyKey_TransferFunction) ||
                          CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix);
+    const bool isPreserveAlpha = CFEqual(key, CFSTR("PreserveAlphaChannel"));
+    const bool isFieldCount = CFEqual(key, CFSTR("FieldCount"));
     char keyBuf[64];
-    const bool isBenignPrProp =
-        CFStringGetCString(key, keyBuf, sizeof(keyBuf), kCFStringEncodingASCII) &&
-        garnet_vt_is_benign_encoder_property_key(keyBuf);
+    const bool keyIsAscii = CFStringGetCString(key, keyBuf, sizeof(keyBuf), kCFStringEncodingASCII);
+    const bool isBenignPrProp = keyIsAscii && garnet_vt_is_benign_encoder_property_key(keyBuf);
 
     if (isEntropy && state->codec != kCMVideoCodecType_H264) return kVTPropertyNotSupportedErr;
     if (!isAvg && !isLimits && !isCbr && !isFps && !isMaxKey && !isMaxKeyDur && !isQuality &&
         !isRealTime && !isReorder && !isProfile && !isLowLat && !isMaxDelay && !isSpeed &&
-        !isEntropy && !isColor && !isBenignPrProp)
+        !isEntropy && !isColor && !isPreserveAlpha && !isBenignPrProp)
         return kVTPropertyNotSupportedErr;
+
+    /* Fail closed on PreserveAlphaChannel=true (VCN 5.0 H.264/HEVC/AV1 do not encode alpha);
+     * accept explicit false and reject non-boolean values. */
+    if (isPreserveAlpha) {
+        const bool isBool = (CFGetTypeID(value) == CFBooleanGetTypeID());
+        const OSStatus alphaSt = garnet_vt_preserve_alpha_policy(
+            (uint32_t)state->codec, isBool, isBool && CFEqual(value, kCFBooleanTrue));
+        if (alphaSt != noErr) return alphaSt;
+    }
+    /* Progressive-only VCN 5.0 encoder: accept FieldCount=1 and fail closed on interlaced FieldCount > 1. */
+    if (isFieldCount) {
+        int64_t fieldCount = 0;
+        const bool exactInt = garnet_vt_read_exact_int64(value, &fieldCount);
+        const OSStatus fcSt = garnet_vt_field_count_policy(exactInt, fieldCount);
+        if (fcSt != noErr) return fcSt;
+    }
 
     /* Validate AllowFrameReordering against supported B-frame codecs (H.264, HEVC, AV1). */
     if (isReorder) {
@@ -793,7 +813,7 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
                 }
             }
         }
-    } else if (isBenignPrProp) {
+    } else if (keyIsAscii && garnet_vt_encoder_prop_mutable_post_init(keyBuf)) {
         CFDictionarySetValue(state->properties, key, value);
     } else {
         status = kVTPropertyReadOnlyErr;
@@ -819,6 +839,8 @@ static OSStatus copy_encoder_property(CMBaseObjectRef object, CFStringRef key, C
         const bool enabled = state->video.handle ? state->reorder.enabled
                                                  : garnet_vt_reorder_codec_supported(state->codec);
         value = enabled ? kCFBooleanTrue : kCFBooleanFalse;
+    } else if (!value && CFEqual(key, CFSTR("PreserveAlphaChannel"))) {
+        value = garnet_vt_preserve_alpha_default(false, false) ? kCFBooleanTrue : kCFBooleanFalse;
     }
     if (value && out) *(CFTypeRef *)out = CFRetain(value);
     pthread_mutex_unlock(&state->lock);
