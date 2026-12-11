@@ -2,6 +2,7 @@
  * mock_vk_device.c - Deterministic in-process Mock VkDevice implementation.
  */
 #include "mock_vk_device.h"
+#include "core/gm_vk_device.h"
 
 static mock_vk_state_t *g_mock = NULL;
 

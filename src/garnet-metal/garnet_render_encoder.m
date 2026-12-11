@@ -902,8 +902,9 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
     if (d.visibilityResultBuffer && [d.visibilityResultBuffer isKindOfClass:RDNA4Buffer.class]) {
         _visBuf = (RDNA4Buffer *)d.visibilityResultBuffer;
-        _visAccumulate = ([d respondsToSelector:@selector(visibilityResultType)] &&
-                          (NSInteger)[(id)d visibilityResultType] == 1) ? YES : NO;
+        SEL visTypeSel = sel_registerName("visibilityResultType");
+        _visAccumulate = ([d respondsToSelector:visTypeSel] &&
+                          ((NSInteger (*)(id, SEL))objc_msgSend)(d, visTypeSel) == 1) ? YES : NO;
         [cb rdna4Retain:_visBuf];
         /* Defer both gm_occ_t (6.2 KiB) and VkQueryPool allocation until setVisibilityResultMode:
          * actually enables a query so OpenGL's per-pass default visibilityResultBuffer pays zero alloc/bzero. */
