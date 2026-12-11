@@ -1145,6 +1145,42 @@ void test_vram_recycle_pool_security_and_bounds() {
     assert(pool->retire_push(pB, ev, &nEv, kVramRecyclePoolCap));
     pool->discard_on_hang();
     assert(pool->count == 0u && pool->totalBytes == 0ull);
+
+    // 5. Unresolved _proc_uniqueid (ownerUid == 0) fail-closed invariant:
+    //    0 NEVER aliases 0, disables unzeroed recycle pooling, and preserves task_t isolation.
+    assert(!same_proc_uid(0ull, 0ull));
+    assert(!same_proc_uid(0ull, uidA));
+    assert(!same_proc_uid(uidA, 0ull));
+    assert(!same_proc_uid(uidA, uidB));
+    assert(same_proc_uid(uidA, uidA));
+    {
+        auto reg = std::make_unique<PureResRegistry>();
+        const uint32_t bZero = reg->alloc_vidmem(0x4000ull, 0x8090000000ull, 16ull << 20, 7680u, true, 0ull, pidA);
+        assert(bZero != 0xFFFFFFFFu && reg->bos[bZero].was_shared);
+        assert(reg->res_initialize(0x5000ull, 0x4000ull, 0x6000ull, 0xAAAAull, 4u, 44u, 0ull));
+        assert(reg->bos[bZero].was_shared);
+        // Zero-trust ownerTask check still rejects foreign task even when both callerUid == 0.
+        assert(reg->import_for_task(0xBBBBull, 44u, 4u, 0ull, true) == 0xFFFFFFFFu);
+        assert(reg->import_for_task(0xAAAAull, 44u, 4u, 0ull, true) == bZero);
+        assert(reg->publish_write(0xAAAAull, 44u, 4u, 0ull));
+        assert(reg->bos[bZero].was_shared && reg->bos[bZero].owner_uid == 0ull);
+        reg->vidmem_dealloc_or_free(0x4000ull);
+        reg->res_free(0x5000ull);
+        reg->release_bo(bZero);
+        // Never enters recyclePool -> must go through deferred free + SDMA zeroing.
+        assert(reg->recyclePool.count == 0u && reg->deferredFrees == 1u && reg->lastFreedMc == 0x8090000000ull);
+
+        // Existing valid-owner BO touched by an unresolved (0) caller immediately marks was_shared.
+        const uint32_t bMixed = reg->alloc_vidmem(0x4100ull, 0x80A0000000ull, 16ull << 20, 7680u, true, uidA, pidA);
+        assert(bMixed != 0xFFFFFFFFu && !reg->bos[bMixed].was_shared);
+        assert(reg->res_initialize(0x5100ull, 0x4100ull, 0x6100ull, 0xAAAAull, 5u, 55u, uidA));
+        assert(reg->import_for_task(0xAAAAull, 55u, 5u, 0ull, true) == bMixed);
+        assert(reg->bos[bMixed].was_shared && reg->bos[bMixed].owner_uid == 0ull);
+        reg->vidmem_dealloc_or_free(0x4100ull);
+        reg->res_free(0x5100ull);
+        reg->release_bo(bMixed);
+        assert(reg->recyclePool.count == 0u && reg->deferredFrees == 2u && reg->lastFreedMc == 0x80A0000000ull);
+    }
 }
 
 void test_zero_quarantine_producer_wait_and_multiplane() {

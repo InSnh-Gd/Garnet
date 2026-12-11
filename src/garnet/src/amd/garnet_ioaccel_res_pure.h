@@ -395,6 +395,13 @@ constexpr uint64_t vram_recycle_slack_bytes(uint64_t allocBytes) {
     return (allocBytes >= 65536ull) ? 65536ull : allocBytes;
 }
 
+// Monotonic process identity match for same-owner VRAM recycle pooling.
+// Zero represents unresolved _proc_uniqueid (pre-init/missing), kernel task (pid 0),
+// or cleared cross-process ownership; two zero UIDs NEVER match or alias.
+constexpr bool same_proc_uid(uint64_t ownerUid, uint64_t callerUid) {
+    return ownerUid != 0ull && callerUid != 0ull && ownerUid == callerUid;
+}
+
 struct PurePooledVram {
     bool     inUse        { false };
     uint64_t gpuVa        { 0ull };
@@ -482,8 +489,8 @@ struct PureVramRecyclePool {
         uint64_t bestAge = 0ull;
         for (uint32_t i = 0u; i < kVramRecyclePoolCap; ++i) {
             const PurePooledVram &e = entries[i];
-            if (!e.inUse || e.ownerUid == 0ull || e.ownerPid <= 0 || e.wasShared) continue;
-            if (e.ownerUid != callerUid || e.ownerPid != callerPid) continue;
+            if (!e.inUse || e.ownerPid <= 0 || e.wasShared) continue;
+            if (!same_proc_uid(e.ownerUid, callerUid) || e.ownerPid != callerPid) continue;
             if (e.vis != wantVis) continue;
             if (gfxRetired < e.retireGfxSeq || kcqRetired < e.retireKcqSeq) continue;
             if (e.size < allocBytes || e.size > maxSize) continue;
@@ -753,6 +760,7 @@ struct PureResRegistry {
         bos[bi].refcnt = 1u; // Held by GarnetVidMemory
         bos[bi].owner_uid = ownerUid;
         bos[bi].owner_pid = ownerPid;
+        bos[bi].was_shared = (ownerUid == 0ull);
         bos[bi].gpu_mc = mc;
         bos[bi].size = size;
         bos[bi].vram_pitch = pitch;
@@ -819,7 +827,7 @@ struct PureResRegistry {
             if (!res[i].inUse) {
                 retain_bo(bi);
                 res[i] = PureResSlot{ true, resSelf, vmSelf, surfPtr, ownerTask, ownerUid, resourceId, iosurfId, 0u, bi };
-                if (ownerUid == 0ull || bos[bi].owner_uid != ownerUid) {
+                if (!same_proc_uid(bos[bi].owner_uid, ownerUid)) {
                     bos[bi].was_shared = true;
                 }
                 if (iosurfId != 0u && bos[bi].iosurface_id == 0u) {
@@ -853,7 +861,7 @@ struct PureResRegistry {
             const uint32_t bi = res[i].boIdx;
             if (bi >= kCap || !bos[bi].inUse) continue;
             if (bos[bi].iosurface_id != 0u && bos[bi].iosurface_id != iosurfId) continue;
-            if (callerUid == 0ull || bos[bi].owner_uid != callerUid) {
+            if (!same_proc_uid(bos[bi].owner_uid, callerUid)) {
                 bos[bi].was_shared = true;
                 if (writable) bos[bi].owner_uid = 0ull;
             }
@@ -873,7 +881,7 @@ struct PureResRegistry {
             if (res[i].resourceId != resourceId || res[i].iosurfaceId != iosurfId) continue;
             const uint32_t bi = res[i].boIdx;
             if (bi >= kCap || !bos[bi].inUse) continue;
-            if (callerUid == 0ull || bos[bi].owner_uid != callerUid) {
+            if (!same_proc_uid(bos[bi].owner_uid, callerUid)) {
                 bos[bi].was_shared = true;
                 bos[bi].owner_uid = 0ull;
             }

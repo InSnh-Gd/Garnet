@@ -329,6 +329,8 @@ $(EXEC): $(OBJS) | $(MACOS_DIR)
 		(sys.stderr.write(f"FAIL: invalid kmod ABI symbol(s): {kbad}\n"), sys.exit(1)) if kbad else None; \
 		fbad = [s for s in undefs if s in ("___chkstk_darwin", "___cxa_pure_virtual", "___udivti3", "___divti3")]; \
 		(sys.stderr.write(f"FAIL: forbidden kernel runtime import(s): {fbad}\n"), sys.exit(1)) if fbad else None; \
+		pbad = [s for s in undefs if s in ("_proc_uniqueid", "_pmap_find_phys", "_kernel_pmap", "_proc_best_name", "_fg_get_vnode", "_mac_file_check_mmap")]; \
+		(sys.stderr.write(f"FAIL: forbidden private/non-KPI import(s): {pbad}\n"), sys.exit(1)) if pbad else None; \
 		print(f"post-link symbol audit: OK ({len(undefs)} kernel KPI imports, 0 unresolved internals)")' \
 		"$(NM)" "$@" "$(GARNET_BOOTKC_LATEBIND)"
 

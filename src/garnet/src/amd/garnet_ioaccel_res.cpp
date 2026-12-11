@@ -51,11 +51,10 @@
 #define IORES_LOG(fmt, ...) AMDGPU_LOG("ioaccel-res", fmt, ##__VA_ARGS__)
 
 // Official com.apple.kpi.bsd anchors used for dual-anchor KASLR slide proof when
-// dynamically resolving _pmap_find_phys and _kernel_pmap from /System/Library/Kernels/kernel
-// (zero hard-linked com.apple.kpi.unsupported imports from this translation unit).
+// dynamically resolving _pmap_find_phys, _kernel_pmap, and _proc_uniqueid from
+// /System/Library/Kernels/kernel (zero hard-linked private/unsupported imports).
 extern "C" {
 proc_t current_proc(void);
-uint64_t proc_uniqueid(proc_t p);
 int vn_getpath(vnode_t vp, char *pathbuf, int *len);
 }
 
@@ -68,6 +67,7 @@ using namespace garnet_ioaccel;
 
 using garnet_pmap_t  = void *;
 using PmapFindPhysFn = uint32_t (*)(garnet_pmap_t pmap, addr64_t va);
+using ProcUniqueIdFn = uint64_t (*)(proc_t p);
 
 constexpr uint32_t kResTableCap         = 2048u;
 constexpr uint32_t kVmTableCap          = 1024u;
@@ -198,8 +198,10 @@ struct MetaCache {
 IOLock            *gMetaInitLock      { nullptr };
 IOLock            *gResRegLock        { nullptr };
 IOLock            *gIoAccelStageLock  { nullptr };
-PmapFindPhysFn     gPmapFindPhysFn    { nullptr };
-garnet_pmap_t     *gKernelPmapPtr     { nullptr };
+PmapFindPhysFn     gPmapFindPhysFn      { nullptr };
+garnet_pmap_t     *gKernelPmapPtr       { nullptr };
+ProcUniqueIdFn     gProcUniqueIdFn      { nullptr };
+ProcUniqueIdFn     gProcUniqueIdPending { nullptr };
 volatile uint32_t  gBootLatch         { rdna4latch::kLatchUnset };
 volatile uint32_t  gFailLogged        { 0u };
 volatile uint32_t  gValidLogged       { 0u };
@@ -215,9 +217,25 @@ SDMALinearCopyOp  *gIoAccelStageOps   { nullptr };
 PureVramRecyclePool gRecyclePool      {};
 PureVramQuarantine  gZeroQuarantine   {};
 
+// Returns monotonic per-process unique ID via dynamically resolved _proc_uniqueid,
+// or 0 if unresolved/kernel-task (callers fail closed via !same_proc_uid(), disabling
+// unzeroed recycle pooling and never aliasing two zero UIDs).
 inline uint64_t current_proc_uid() {
+    const ProcUniqueIdFn fn = __atomic_load_n(&gProcUniqueIdFn, __ATOMIC_ACQUIRE);
+    if (fn) {
+        proc_t p = current_proc();
+        return p ? fn(p) : 0ull;
+    }
+    const ProcUniqueIdFn pending = __atomic_load_n(&gProcUniqueIdPending, __ATOMIC_ACQUIRE);
+    if (!pending || proc_selfpid() <= 0) return 0ull;
     proc_t p = current_proc();
-    return p ? proc_uniqueid(p) : 0ull;
+    if (!p) return 0ull;
+    const uint64_t uid = pending(p);
+    if (uid != 0ull) {
+        __atomic_store_n(&gProcUniqueIdFn, pending, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&gProcUniqueIdPending, static_cast<ProcUniqueIdFn>(nullptr), __ATOMIC_RELEASE);
+    return uid;
 }
 
 inline bool kptr_ok_u64(uint64_t p) {
@@ -421,7 +439,7 @@ bool resolve_pmap_symbols_locked() {
     }
 
     uint64_t diskCurProc = 0ull, diskVnGetpath = 0ull, diskKTask = 0ull;
-    uint64_t diskPmapFn = 0ull, diskKPmap = 0ull;
+    uint64_t diskPmapFn = 0ull, diskKPmap = 0ull, diskProcUid = 0ull;
     bool ioOk = read_exact_vnode(vp, ctx, static_cast<off_t>(lay.stroff), strtab, lay.strsize);
     const size_t totalSymBytes = static_cast<size_t>(lay.nsyms) * 16u;
     size_t pos = 0u;
@@ -453,10 +471,12 @@ bool resolve_pmap_symbols_locked() {
                 diskPmapFn = val;
             } else if (!diskKPmap && garnet_webkit::cstr_equals_bounded(strtab, lay.strsize, strx, "_kernel_pmap")) {
                 diskKPmap = val;
+            } else if (!diskProcUid && garnet_webkit::cstr_equals_bounded(strtab, lay.strsize, strx, "_proc_uniqueid")) {
+                diskProcUid = val;
             }
         }
         pos += chunk;
-        if (diskCurProc && diskVnGetpath && diskKTask && diskPmapFn && diskKPmap) break;
+        if (diskCurProc && diskVnGetpath && diskKTask && diskPmapFn && diskKPmap && diskProcUid) break;
     }
 
     IOFree(symBuf, kSymScanChunkBytes);
@@ -497,6 +517,32 @@ bool resolve_pmap_symbols_locked() {
     gMeta.kernelTextSlide = textSlide1;
     __atomic_store_n(&gKernelPmapPtr, pmapPtr, __ATOMIC_RELEASE);
     __atomic_store_n(&gPmapFindPhysFn, fn, __ATOMIC_RELEASE);
+
+    // Optional (non-fatal to pmap resolution): dynamically resolve _proc_uniqueid for
+    // monotonic same-owner recycle pooling; if absent or self-check fails, current_proc_uid()
+    // stays 0 and every caller fails closed (recycle pool disabled, SDMA zeroing active).
+    if (diskProcUid != 0ull) {
+        const uint64_t liveProcUidAddr = diskProcUid + textSlide1;
+        if (kptr_ok_u64(liveProcUidAddr) &&
+            fn(pmapVal, static_cast<addr64_t>(liveProcUidAddr & ~0xFFFull)) != 0u) {
+            const ProcUniqueIdFn uidFn = reinterpret_cast<ProcUniqueIdFn>(
+                static_cast<uintptr_t>(liveProcUidAddr));
+            proc_t curP = current_proc();
+            if (curP && proc_selfpid() > 0) {
+                if (uidFn(curP) != 0ull) {
+                    __atomic_store_n(&gProcUniqueIdFn, uidFn, __ATOMIC_RELEASE);
+                } else {
+                    IORES_LOG("pmap dynamic resolve: _proc_uniqueid self-check failed (recycle pool disabled)");
+                }
+            } else {
+                // kernproc (pid 0) has p_uniqueid == 0 in XNU; defer live non-zero check
+                // to the first userspace caller of current_proc_uid().
+                __atomic_store_n(&gProcUniqueIdPending, uidFn, __ATOMIC_RELEASE);
+            }
+        }
+    } else {
+        IORES_LOG("pmap dynamic resolve: _proc_uniqueid not found (recycle pool disabled)");
+    }
     return true;
 }
 
@@ -1812,7 +1858,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
         if (GarnetVmEntry *ve = find_vm_locked(vmSelf)) {
             if (ve->bo != nullptr) {
                 GarnetSharedVramBo *existing = ve->bo;
-                if (callerUid == 0ull || existing->owner_uid != callerUid) {
+                if (!same_proc_uid(existing->owner_uid, callerUid)) {
                     existing->was_shared = true;
                 }
                 if (storageRes) {
@@ -2009,7 +2055,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
     bo->vram       = vramAlloc;
     bo->owner_uid  = callerUid;
     bo->owner_pid  = callerPid;
-    bo->was_shared = false;
+    bo->was_shared = (callerUid == 0ull);
     bo->gpu_mc     = vramAlloc.gpu_va;
     bo->size       = vramAlloc.size;
     bo->vis        = allocatedVis;
@@ -2038,7 +2084,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                 if (!winner) dropDup = bo;
             }
             if (winner) {
-                if (winner != bo && (callerUid == 0ull || winner->owner_uid != callerUid)) {
+                if (winner != bo && !same_proc_uid(winner->owner_uid, callerUid)) {
                     winner->was_shared = true;
                 }
                 if (storageRes) {
@@ -2518,7 +2564,7 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
         if (havePlanes && planeCount > 1u && !bo) {
             return 0; // Multi-plane IOSurface: do not take over via single-plane VRAM path.
         }
-        if (bo && (callerUid == 0ull || bo->owner_uid != callerUid)) {
+        if (bo && !same_proc_uid(bo->owner_uid, callerUid)) {
             bo->was_shared = true;
         }
         const uint32_t effPlanes = havePlanes ? planeCount : 1u;
@@ -3113,7 +3159,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         } else {
             GarnetSharedVramBo *bo = e->bo;
             const bool writableImport = (in->flags & RDNA4N_IOACCEL_IMPORT_F_WRITABLE) != 0u;
-            if (callerUid == 0ull || bo->owner_uid != callerUid) {
+            if (!same_proc_uid(bo->owner_uid, callerUid)) {
                 bo->was_shared = true;
                 if (writableImport) {
                     bo->owner_uid = 0ull;
@@ -3309,7 +3355,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
                 return permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
             }
             GarnetSharedVramBo *bo = e->bo;
-            if (callerUid == 0ull || bo->owner_uid != callerUid) {
+            if (!same_proc_uid(bo->owner_uid, callerUid)) {
                 bo->was_shared = true;
                 bo->owner_uid  = 0ull;
                 bo->owner_pid  = 0;
@@ -3385,7 +3431,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
             return permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
         }
         GarnetSharedVramBo *bo = e->bo;
-        if (callerUid == 0ull || bo->owner_uid != callerUid) {
+        if (!same_proc_uid(bo->owner_uid, callerUid)) {
             bo->was_shared = true;
         }
         retain_bo(bo);
