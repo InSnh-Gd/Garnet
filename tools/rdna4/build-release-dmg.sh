@@ -381,10 +381,15 @@ case "$DMG_FORMAT" in
         ;;
 esac
 
-echo "build-release-dmg: creating compressed ${DMG_FORMAT} image $DMG_PATH..."
+# Give APFS image creation explicit headroom above du -sm so macOS 26 hdiutil
+# does not under-estimate container metadata space and fail with ENOSPC.
+DMG_SRC_MB=$(du -sm "$DMG_ROOT" | awk '{print $1}')
+DMG_SIZE_MB=$((DMG_SRC_MB + 128))
+echo "build-release-dmg: creating compressed ${DMG_FORMAT} image $DMG_PATH (container ${DMG_SIZE_MB} MiB)..."
 hdiutil create \
     -volname "Garnet-${VERSION}-${SILICON_TAG}" \
     -srcfolder "$DMG_ROOT" \
+    -size "${DMG_SIZE_MB}m" \
     -ov -format "$DMG_FORMAT" \
     "$DMG_PATH"
 
