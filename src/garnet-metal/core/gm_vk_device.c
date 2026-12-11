@@ -44,6 +44,16 @@ typedef struct VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR {
 } VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR;
 #endif
 
+#ifndef VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME
+#define VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME "VK_EXT_shader_split_barrier"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_FEATURES_EXT ((VkStructureType)1000305000)
+typedef struct VkPhysicalDeviceShaderSplitBarrierFeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderSplitBarrier;
+} VkPhysicalDeviceShaderSplitBarrierFeaturesEXT;
+#endif
+
 #ifndef VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME
 #define VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME "VK_KHR_shader_subgroup_uniform_control_flow"
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR ((VkStructureType)1000323000)
