@@ -1193,10 +1193,7 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
         }
 
         struct garnet_vt_ring_slot *slot = NULL;
-        struct encode_retire_ctx pollCtx = { .state = state, .emit = NULL };
-        VkResult result = garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports, true, true,
-                                                      GARNET_VT_DEFAULT_TIMEOUT_NS, encoder_slot_complete,
-                                                      &pollCtx, &slot);
+        VkResult result = garnet_vt_ring_begin_free_slot(device, &state->ring, true, true, &slot);
         if (result == VK_SUCCESS && !state->dpbInitialized)
             result = garnet_vt_record_dpb(device, &state->dpb, slot->videoCmd);
         if (result == VK_SUCCESS)
@@ -1449,10 +1446,7 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
         elapsedSec, state->maxKeyInterval, state->maxKeyDurationSec);
 
     struct garnet_vt_ring_slot *slot = NULL;
-    struct encode_retire_ctx pollCtx = { .state = state, .emit = NULL };
-    result = garnet_vt_ring_acquire_slot(device, &state->ring, &state->imports, true, true,
-                                         GARNET_VT_DEFAULT_TIMEOUT_NS, encoder_slot_complete,
-                                         &pollCtx, &slot);
+    result = garnet_vt_ring_begin_free_slot(device, &state->ring, true, true, &slot);
     if (result == VK_SUCCESS && !state->dpbInitialized)
         result = garnet_vt_record_dpb(device, &state->dpb, slot->videoCmd);
     if (result == VK_SUCCESS)
@@ -1591,6 +1585,16 @@ static OSStatus encoder_properties(CMBaseObjectRef object, CFDictionaryRef *prop
         kVTCompressionPropertyKey_MaxKeyFrameInterval,
         kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
         kVTCompressionPropertyKey_Quality,
+        CFSTR("PreserveAlphaChannel"),
+        CFSTR("CleanAperture"),
+        CFSTR("PixelAspectRatio"),
+        CFSTR("FieldCount"),
+        CFSTR("SourceFrameCount"),
+        CFSTR("ExpectedDuration"),
+        CFSTR("AllowOpenGOP"),
+        CFSTR("MoreFramesBeforeStart"),
+        CFSTR("MoreFramesAfterEnd"),
+        CFSTR("BaseLayerFrameRate"),
         kVTCompressionPropertyKey_EncoderID,
         kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
         kVTCompressionPropertyKey_RealTime,
@@ -1606,6 +1610,7 @@ static OSStatus encoder_properties(CMBaseObjectRef object, CFDictionaryRef *prop
     };
     const void *values[] = {
         rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry,
+        rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry,
         roEntry, roEntry,
         createEntry, createEntry, createEntry, createEntry, createEntry, createEntry, createEntry, createEntry,
         createEntry, createEntry,

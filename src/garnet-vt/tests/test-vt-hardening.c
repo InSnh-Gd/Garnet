@@ -1847,6 +1847,11 @@ static void test_shared_va_gva_engine(void) {
            atomic_load(&m.liveQueryPools) == 0);
 }
 
+static void enc_slot_count_cb(void *ctx, struct garnet_vt_ring_slot *slot, VkResult retired) {
+    (void)slot;
+    if (retired == VK_SUCCESS) ++(*(uint32_t *)ctx);
+}
+
 static void test_pr_encoder_pixel_formats_color_and_props(void) {
     uint32_t fmts[7] = { 0 };
     /* H.264 without encodeRgb: only 420v, 420f (forces VT auto-convert from 2vuy/v210/BGRA). */
@@ -1925,6 +1930,44 @@ static void test_pr_encoder_pixel_formats_color_and_props(void) {
     assert(garnet_vt_field_count_policy(true, 0) == GARNET_VT_PROP_PARAMETER_ERR);
     assert(garnet_vt_field_count_policy(true, -1) == GARNET_VT_PROP_PARAMETER_ERR);
     assert(garnet_vt_field_count_policy(false, 1) == GARNET_VT_PROP_PARAMETER_ERR);
+
+    /* Dedicated async encode retirement: acquiring slot 1 via garnet_vt_ring_begin_free_slot
+     * after slot 0 already finished on the GPU must NOT silently retire/drop slot 0 before
+     * the async retire worker runs. */
+    mock_init();
+    atomic_store(&m.manualTimeline, true);
+    struct garnet_vt_device encDev;
+    assert(garnet_vt_acquire_device(&encDev, NULL, mk_inst_proc, VK_QUEUE_VIDEO_ENCODE_BIT_KHR, true) == VK_SUCCESS);
+    struct garnet_vt_import_device encImp;
+    init_mock_imports(&encDev.handles, &encImp);
+    struct garnet_vt_ring encRing;
+    assert(garnet_vt_ring_init(&encDev.handles, true, NULL, &encRing) == VK_SUCCESS);
+
+    struct garnet_vt_ring_slot *es0 = NULL, *es1 = NULL;
+    assert(garnet_vt_ring_begin_free_slot(&encDev.handles, &encRing, true, true, &es0) == VK_SUCCESS);
+    assert(garnet_vt_ring_submit_slot(&encDev.handles, &encRing, es0, true, true,
+                                      GARNET_VT_DEFAULT_FRAME_DUR_NS, -1, 0, NULL) == VK_SUCCESS);
+    assert(encRing.inFlight == 1u);
+
+    /* Simulate GPU completing slot 0 before retireQueue wakes up. */
+    atomic_store(&m.completedTimeline, es0->signalValue);
+    assert(garnet_vt_ring_begin_free_slot(&encDev.handles, &encRing, true, true, &es1) == VK_SUCCESS);
+    assert(es1 != es0 && encRing.inFlight == 1u);
+    assert(garnet_vt_ring_submit_slot(&encDev.handles, &encRing, es1, true, true,
+                                      GARNET_VT_DEFAULT_FRAME_DUR_NS, -1, 0, NULL) == VK_SUCCESS);
+    assert(encRing.inFlight == 2u);
+    atomic_store(&m.completedTimeline, es1->signalValue);
+
+    uint32_t retiredFrames = 0u;
+    assert(garnet_vt_ring_retire_oldest(&encRing, &encImp, GARNET_VT_DEFAULT_TIMEOUT_NS,
+                                        enc_slot_count_cb, &retiredFrames) == VK_SUCCESS);
+    assert(garnet_vt_ring_retire_oldest(&encRing, &encImp, GARNET_VT_DEFAULT_TIMEOUT_NS,
+                                        enc_slot_count_cb, &retiredFrames) == VK_SUCCESS);
+    assert(retiredFrames == 2u && encRing.inFlight == 0u);
+    garnet_vt_ring_destroy(&encDev.handles, &encRing);
+    garnet_vt_import_purge(&encImp);
+    pthread_mutex_destroy(&encImp.lock);
+    garnet_vt_release_device(&encDev);
 }
 
 /* ---------- 7. Invalidated Async Emit, AV1/VP9 Conflict Narrowing, Pixel Alloc & Deferred VCN0->KCQ ---------- */
