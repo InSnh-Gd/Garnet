@@ -734,6 +734,8 @@ void     n1c_utcl2_shutdown();
 // App policy & G4/G5 scheduler (garnet_app_policy.cpp)
 bool     apps_on();
 bool     allowlist_strict_on();
+uint64_t app_vram_cap_bytes_for(uint64_t visPool, uint64_t hiPool,
+                                uint64_t visibleVram, uint64_t realVram);
 uint64_t app_vram_cap_bytes();
 uint64_t app_vis_cap_bytes();
 bool     app_budget_take(Session *s, uint64_t bytes, bool vis);

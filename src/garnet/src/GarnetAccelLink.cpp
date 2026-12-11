@@ -238,7 +238,10 @@ bool publish_accel_properties(GarnetDriver *owner, IOService *accel) {
     const uint64_t hiPool  = bctx.gmc.vram_alloc_hi.is_inited() ? bctx.gmc.vram_alloc_hi.size() : 0ull;
     const rdna4native::s1c::MemoryCapsSnap mc = rdna4native::s1c::derive_memory_caps(
         bctx.gmc.real_vram_size, visPool, hiPool,
-        bctx.gmc.visible_vram_size, amdgpu::app_vram_cap_bytes());
+        bctx.gmc.visible_vram_size,
+        amdgpu::app_vram_cap_bytes_for(visPool, hiPool,
+                                       bctx.gmc.visible_vram_size,
+                                       bctx.gmc.real_vram_size));
     const uint64_t maxBufLen = mc.valid ? mc.compositeMaxBuffer : garnetmetal::kMaxSingleBuffer;
 
     bool ok = modelData != nullptr &&

@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "garnet_app_policy_pure.h"
 #include "garnet_submit_pure.h"
 
 namespace {
@@ -154,6 +155,22 @@ void test_placement_gtt_and_seq_tags(Suite &s) {
             "8 GiB RX 9060 XT exposes 4 GiB maxBuffer and 6 GiB compositeMaxBuffer");
     const MemoryCapsSnap mcZero = derive_memory_caps(0ull, 0ull, 0ull, 0ull, 0ull);
     s.check(!mcZero.valid, "zero physical VRAM fails closed with valid=false");
+
+    // Cold Garnet,MemoryCaps.application_budget must match warm QueryInfo app_vram_cap across SKUs.
+    const struct { uint64_t phys; uint64_t visPool; uint64_t hiPool; uint64_t visVram; uint64_t bootCap; } kColdBudgetCases[] = {
+        { 8ull  << 30, 7400ull  << 20, 64ull << 20,                  8ull  << 30, 0ull },
+        { 12ull << 30, 11400ull << 20, 64ull << 20,                  12ull << 30, 0ull },
+        { 16ull << 30, 15384ull << 20, 64ull << 20,                  16ull << 30, 0ull },
+        { 32ull << 30, 31744ull << 20, 64ull << 20,                  32ull << 30, 0ull },
+        { 16ull << 30, 192ull   << 20, (16ull << 30) - (256ull << 20), 256ull << 20, g4::kAppVisDefault },
+    };
+    for (const auto &c : kColdBudgetCases) {
+        const uint64_t cap = g4::app_vram_cap(c.visPool, c.hiPool, c.visVram, c.phys, c.bootCap);
+        const MemoryCapsSnap mc = derive_memory_caps(c.phys, c.visPool, c.hiPool, c.visVram, cap);
+        s.check(mc.valid && mc.applicationBudget == cap &&
+                mc.applicationBudget <= g4::app_vis_cap(c.visPool, c.visVram, c.bootCap) + c.hiPool,
+                "cold MemoryCaps.application_budget matches warm app_vram_cap across all SKUs");
+    }
 }
 
 void test_gemva_and_pt_mapper(Suite &s) {

@@ -146,13 +146,18 @@ uint64_t app_vis_boot_cap_bytes() {
 
 } // namespace
 
+uint64_t app_vram_cap_bytes_for(uint64_t visPool, uint64_t hiPool,
+                                uint64_t visibleVram, uint64_t realVram) {
+    const uint64_t bootCap = rdna4native::g4::is_full_bar_visible(visibleVram)
+        ? 0ull : app_vis_boot_cap_bytes();
+    return rdna4native::g4::app_vram_cap(visPool, hiPool, visibleVram, realVram, bootCap);
+}
+
 uint64_t app_vram_cap_bytes() {
     if (!gCtx) return 0ull;
     const uint64_t visPool = gCtx->gmc.vram_alloc.is_inited() ? gCtx->gmc.vram_alloc.size() : 0ull;
     const uint64_t hiPool  = gCtx->gmc.vram_alloc_hi.is_inited() ? gCtx->gmc.vram_alloc_hi.size() : 0ull;
-    const uint64_t vis     = gCtx->gmc.visible_vram_size;
-    const uint64_t bootCap = rdna4native::g4::is_full_bar_visible(vis) ? 0ull : app_vis_boot_cap_bytes();
-    return rdna4native::g4::app_vram_cap(visPool, hiPool, vis, gCtx->gmc.real_vram_size, bootCap);
+    return app_vram_cap_bytes_for(visPool, hiPool, gCtx->gmc.visible_vram_size, gCtx->gmc.real_vram_size);
 }
 
 uint64_t app_vis_cap_bytes() {
