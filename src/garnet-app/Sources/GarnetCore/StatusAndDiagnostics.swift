@@ -1704,6 +1704,9 @@ public enum DiagnosticsManager {
         env: HostEnvironment,
         status: RuntimeStatusReport? = nil
     ) -> OpenCoreInstallMode {
+        if SystemDiskInstaller.detectInstalledMode(env: env) == .bootkc {
+            return .bootkc
+        }
         let sipReady = status?.sipReadyForAuxKC ?? env.readSIPStatus().readyForAuxKC
         let drvLoaded = status?.driverLoaded ?? false
         let leGarnetPath = env.url(forSystemPath: "\(GarnetPaths.extensionsDir)/Garnet.kext").path

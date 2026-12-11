@@ -750,6 +750,7 @@ struct GarnetCoreTestsRunner {
         var kmutilLoaded = "org.garnet.driver\norg.garnet.hdau\norg.garnet.accel\norg.garnet.pcibarcompat\norg.garnet.smc"
         var foreignAuxKexts: [(bundleID: String, bundlePath: String)] = []
         var failKmutilCreate = false
+        var failChmodPathSuffix: String? = nil
         var failGarnetTest = false
         var nvramWatchdogValue: String?
         var nvramRecoverActionValue: String?
@@ -782,6 +783,12 @@ struct GarnetCoreTestsRunner {
             }
             if executable == "/usr/sbin/chown" {
                 return ProcessCommandRunner().run(executable, arguments: arguments, environment: environment)
+            }
+            if executable == "/bin/chmod" {
+                if let suffix = failChmodPathSuffix, arguments.contains(where: { $0.hasSuffix(suffix) }) {
+                    return CommandResult(exitCode: 1, stdout: "", stderr: "injected chmod failure for \(suffix)")
+                }
+                return CommandResult(exitCode: 0, stdout: "", stderr: "")
             }
             if executable == "/usr/bin/sw_vers" {
                 if arguments == ["-productVersion"] { return CommandResult(exitCode: 0, stdout: productVersion, stderr: "") }
@@ -2303,13 +2310,26 @@ struct GarnetCoreTestsRunner {
         check("GarnetPCIBarCompat.kext NEVER placed in /Library/Extensions", !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Extensions/GarnetPCIBarCompat.kext").path))
         check("Vulkan ICD omitted when installVulkanICD=false", !fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/Vulkan/icd.d/radeon_icd.x86_64.json").path))
         check("GarnetMetal.bundle extracted", fm.fileExists(atPath: sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle/Contents/Resources/libvulkan_radeon.dylib").path))
-        check("Installer enforces go-w,a+rX (o+r) permissions on GarnetMetal.bundle and kexts",
-              mock.calls.contains(where: {
-                  $0.exe == "/bin/chmod"
-                  && $0.args.count == 5
-                  && $0.args[0] == "-R" && $0.args[1] == "go-w,a+rX"
-                  && $0.args[4].hasSuffix("/Library/GPUBundles/GarnetMetal.bundle")
-              }))
+        let kextChmodIdx = mock.calls.firstIndex(where: {
+            $0.exe == "/bin/chmod"
+            && $0.args.count == 4
+            && $0.args[0] == "-R" && $0.args[1] == "go-w,a+rX"
+            && $0.args[2].hasSuffix("/Library/Extensions/Garnet.kext")
+            && $0.args[3].hasSuffix("/Library/Extensions/GarnetAccel.kext")
+        })
+        let kmCreateIdx = mock.calls.firstIndex(where: {
+            $0.exe == "/usr/bin/kmutil" && $0.args.first == "create"
+        })
+        let metalChmodIdx = mock.calls.firstIndex(where: {
+            $0.exe == "/bin/chmod"
+            && $0.args.count == 3
+            && $0.args[0] == "-R" && $0.args[1] == "go-w,a+rX"
+            && $0.args[2].hasSuffix("/Library/GPUBundles/GarnetMetal.bundle")
+        })
+        check("Installer enforces go-w,a+rX (o+r) permissions on kexts before kmutil create and on GarnetMetal.bundle after kmutil create",
+              kextChmodIdx != nil && kmCreateIdx != nil && metalChmodIdx != nil
+              && (kextChmodIdx ?? Int.max) < (kmCreateIdx ?? -1)
+              && (kmCreateIdx ?? Int.max) < (metalChmodIdx ?? -1))
 
         // Denylist persistence + upgrade test
         let mockApp = tempRoot.appendingPathComponent("MockHeavyApp.app")
@@ -4871,8 +4891,9 @@ struct GarnetCoreTestsRunner {
               && fm.fileExists(atPath: metalMarkerURL.path)
               && realRebuild.preservedForeignAuxKexts.count == 1)
 
-        // 3c. Rollback on kmutil create failure restores previous AuxKC byte-for-byte
+        // 3c. Rollback on kmutil create failure leaves previous AuxKC completely untouched (same inode & bytes)
         let preFailAux = try Data(contentsOf: auxFileURL)
+        let preFailAuxInode = (try? fm.attributesOfItem(atPath: auxFileURL.path)[.systemFileNumber] as? NSNumber)?.uint64Value
         mock.failKmutilCreate = true
         var rebuildFailed = false
         do {
@@ -4882,8 +4903,9 @@ struct GarnetCoreTestsRunner {
         }
         mock.failKmutilCreate = false
         let postFailAux = try Data(contentsOf: auxFileURL)
-        check("rebuild-aux rolls back AuxKC on kmutil create failure",
-              rebuildFailed && preFailAux == postFailAux)
+        let postFailAuxInode = (try? fm.attributesOfItem(atPath: auxFileURL.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+        check("rebuild-aux leaves existing AuxKC untouched (same inode & bytes) on kmutil create failure",
+              rebuildFailed && preFailAux == postFailAux && preFailAuxInode != nil && preFailAuxInode == postFailAuxInode)
 
         // 3d. SIP-blocked refusal under 0x00000000
         mock.optionsIoreg = "\"csr-active-config\" = <00000000>\n\"boot-args\" = \"-v\""
@@ -5898,6 +5920,265 @@ struct GarnetCoreTestsRunner {
               && userSummary.contains("artifact.dmesg.txt=skipped(uid=501)"))
     }
 
+    static func runInstallerAtomicityRollbackAndModeDetectionTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("installer-atomicity-and-mode")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        func inodeOf(_ url: URL) -> UInt64? {
+            (try? fm.attributesOfItem(atPath: url.path)[.systemFileNumber] as? NSNumber)?.uint64Value
+        }
+
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let sysRoot = root.appendingPathComponent("sysroot")
+        try fm.createDirectory(at: sysRoot, withIntermediateDirectories: true)
+        let kcFix = try buildSyntheticKCsAndPayload(root: sysRoot, iopciData: iopci)
+        let fpData = try Data(contentsOf: kcFix.payloadDir.appendingPathComponent("layout-fingerprint.json"))
+        let fp = try JSONDecoder().decode(LayoutFingerprint.self, from: fpData)
+
+        // Build v1 and v2 payloads with GarnetMetal.bundle, GarnetVADriver.bundle, and externalized firmware/.
+        let payloadV1 = root.appendingPathComponent("payload-v1")
+        try makeCompleteReleasePayload(at: payloadV1, fingerprint: fp, includeVADriver: true, version: "0.2.6-b1")
+        let fwV1Dir = payloadV1.appendingPathComponent("firmware")
+        try fm.createDirectory(at: fwV1Dir, withIntermediateDirectories: true)
+        let fwV1Blob = Data("v1-psp-firmware-blob".utf8)
+        let fwV1Manifest = Data("11111111  psp_14_0_2_sos.bin\n".utf8)
+        try fwV1Blob.write(to: fwV1Dir.appendingPathComponent("psp_14_0_2_sos.bin"))
+        try fwV1Manifest.write(to: fwV1Dir.appendingPathComponent("manifest.sha256"))
+        try regenerateSHA256SUMS(at: payloadV1)
+
+        let payloadV2 = root.appendingPathComponent("payload-v2")
+        try makeCompleteReleasePayload(at: payloadV2, fingerprint: fp, includeVADriver: true, version: "0.2.6-b2")
+        let fwV2Dir = payloadV2.appendingPathComponent("firmware")
+        try fm.createDirectory(at: fwV2Dir, withIntermediateDirectories: true)
+        let fwV2Blob = Data("v2-psp-firmware-blob".utf8)
+        let fwV2Manifest = Data("22222222  psp_14_0_2_sos.bin\n".utf8)
+        try fwV2Blob.write(to: fwV2Dir.appendingPathComponent("psp_14_0_2_sos.bin"))
+        try fwV2Manifest.write(to: fwV2Dir.appendingPathComponent("manifest.sha256"))
+        try regenerateSHA256SUMS(at: payloadV2)
+
+        let mock = MockCommandRunner()
+        mock.optionsIoreg = "\"csr-active-config\" = <03000000>\n\"boot-args\" = \"-v\""
+        mock.csrutilStatus = "System Integrity Protection status: unknown (Custom Configuration).\n\tKext Signing: disabled\n\tFilesystem Protections: disabled"
+        mock.csrutilAuthRootStatus = "Authenticated Root status: enabled\n"
+        let env = HostEnvironment(
+            sysRoot: sysRoot,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: mock,
+            effectiveUID: 501
+        )
+
+        // Seed a working v1 BootKC Data-volume installation + an unrelated preexisting AuxKC (no /L/E/Garnet*.kext).
+        _ = try SystemDiskInstaller.install(
+            payloadURL: payloadV1,
+            options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkc),
+            env: env
+        )
+        let metalBundleURL = sysRoot.appendingPathComponent("Library/GPUBundles/GarnetMetal.bundle")
+        let metalSentinelURL = metalBundleURL.appendingPathComponent("v1-sentinel.txt")
+        let metalSentinelBytes = Data("garnet-metal-v1-intact\n".utf8)
+        try metalSentinelBytes.write(to: metalSentinelURL)
+
+        let vaBundleURL = sysRoot.appendingPathComponent("Library/GPUBundles/GarnetVADriver.bundle")
+        let vaSentinelURL = vaBundleURL.appendingPathComponent("v1-va-sentinel.txt")
+        let vaSentinelBytes = Data("garnet-va-v1-intact\n".utf8)
+        try vaSentinelBytes.write(to: vaSentinelURL)
+
+        let fwManifestURL = sysRoot.appendingPathComponent("Library/Application Support/Garnet/firmware/manifest.sha256")
+        let auxKCURL = sysRoot.appendingPathComponent("Library/KernelCollections/AuxiliaryKernelExtensions.kc")
+        try fm.createDirectory(at: auxKCURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let auxKCBytes = Data("preexisting-foreign-only-auxkc\n".utf8)
+        try auxKCBytes.write(to: auxKCURL)
+
+        let garnetKextURL = sysRoot.appendingPathComponent("Library/Extensions/Garnet.kext")
+        let accelKextURL = sysRoot.appendingPathComponent("Library/Extensions/GarnetAccel.kext")
+
+        // 1a. AuxKC kmutil create failure when /L/E/Garnet*.kext were ABSENT prior:
+        //     shared Data-volume assets & AuxKC must NEVER be unlinked or replaced (identical inodes + bytes),
+        //     and newly staged /L/E/Garnet*.kext must be removed on rollback.
+        let metalInodeBefore = inodeOf(metalBundleURL)
+        let metalSentinelInodeBefore = inodeOf(metalSentinelURL)
+        let vaInodeBefore = inodeOf(vaBundleURL)
+        let fwManifestInodeBefore = inodeOf(fwManifestURL)
+        let auxKCInodeBefore = inodeOf(auxKCURL)
+
+        mock.failKmutilCreate = true
+        var threwKmutilAbsent = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: payloadV2,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .auxkc),
+                env: env
+            )
+        } catch SystemInstallError.kmutilFailed {
+            threwKmutilAbsent = true
+        }
+        mock.failKmutilCreate = false
+
+        check("AuxKC kmutil create failure never touches GarnetMetal.bundle, GarnetVADriver.bundle, firmware, or AuxKC and removes newly staged kexts",
+              threwKmutilAbsent
+              && metalInodeBefore != nil && inodeOf(metalBundleURL) == metalInodeBefore
+              && metalSentinelInodeBefore != nil && inodeOf(metalSentinelURL) == metalSentinelInodeBefore
+              && (try? Data(contentsOf: metalSentinelURL)) == metalSentinelBytes
+              && vaInodeBefore != nil && inodeOf(vaBundleURL) == vaInodeBefore
+              && (try? Data(contentsOf: vaSentinelURL)) == vaSentinelBytes
+              && fwManifestInodeBefore != nil && inodeOf(fwManifestURL) == fwManifestInodeBefore
+              && (try? Data(contentsOf: fwManifestURL)) == fwV1Manifest
+              && auxKCInodeBefore != nil && inodeOf(auxKCURL) == auxKCInodeBefore
+              && (try? Data(contentsOf: auxKCURL)) == auxKCBytes
+              && !fm.fileExists(atPath: garnetKextURL.path)
+              && !fm.fileExists(atPath: accelKextURL.path))
+
+        // 1b. AuxKC kmutil create failure when /L/E/Garnet*.kext WERE present prior:
+        //     pre-existing kexts must be restored intact while Data-volume assets & AuxKC stay untouched.
+        try fm.createDirectory(at: garnetKextURL.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: accelKextURL.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let oldGarnetMarker = Data("old-garnet-kext-v1".utf8)
+        let oldAccelMarker = Data("old-accel-kext-v1".utf8)
+        try oldGarnetMarker.write(to: garnetKextURL.appendingPathComponent("Contents/v1.marker"))
+        try oldAccelMarker.write(to: accelKextURL.appendingPathComponent("Contents/v1.marker"))
+
+        mock.failKmutilCreate = true
+        var threwKmutilPresent = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: payloadV2,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .auxkc),
+                env: env
+            )
+        } catch SystemInstallError.kmutilFailed {
+            threwKmutilPresent = true
+        }
+        mock.failKmutilCreate = false
+
+        check("AuxKC kmutil create failure restores pre-existing /L/E/Garnet*.kext while leaving Data-volume assets & AuxKC untouched",
+              threwKmutilPresent
+              && (try? Data(contentsOf: garnetKextURL.appendingPathComponent("Contents/v1.marker"))) == oldGarnetMarker
+              && (try? Data(contentsOf: accelKextURL.appendingPathComponent("Contents/v1.marker"))) == oldAccelMarker
+              && inodeOf(metalBundleURL) == metalInodeBefore
+              && inodeOf(vaBundleURL) == vaInodeBefore
+              && inodeOf(fwManifestURL) == fwManifestInodeBefore
+              && inodeOf(auxKCURL) == auxKCInodeBefore)
+
+        // 2a. Failure AFTER Data-volume mutation begins (injected chmod failure on GarnetMetal.bundle):
+        //     pre-existing GarnetMetal.bundle, GarnetVADriver.bundle, firmware/manifest.sha256, and kexts are
+        //     atomically restored intact (never left missing!), while untouched AuxKC retains its exact inode.
+        mock.failChmodPathSuffix = "/Library/GPUBundles/GarnetMetal.bundle"
+        var threwPostDataMutationAux = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: payloadV2,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .auxkc),
+                env: env
+            )
+        } catch SystemInstallError.transactionFailed {
+            threwPostDataMutationAux = true
+        }
+        mock.failChmodPathSuffix = nil
+
+        check("Post-Data-volume mutation failure atomically restores GarnetMetal.bundle, GarnetVADriver.bundle, firmware, and kexts without unlinking AuxKC",
+              threwPostDataMutationAux
+              && fm.fileExists(atPath: metalSentinelURL.path)
+              && (try? Data(contentsOf: metalSentinelURL)) == metalSentinelBytes
+              && fm.fileExists(atPath: vaSentinelURL.path)
+              && (try? Data(contentsOf: vaSentinelURL)) == vaSentinelBytes
+              && fm.fileExists(atPath: fwManifestURL.path)
+              && (try? Data(contentsOf: fwManifestURL)) == fwV1Manifest
+              && (try? Data(contentsOf: garnetKextURL.appendingPathComponent("Contents/v1.marker"))) == oldGarnetMarker
+              && (try? Data(contentsOf: accelKextURL.appendingPathComponent("Contents/v1.marker"))) == oldAccelMarker
+              && inodeOf(auxKCURL) == auxKCInodeBefore
+              && (try? Data(contentsOf: auxKCURL)) == auxKCBytes)
+
+        // 2b. BootKC mode failure AFTER Data-volume mutation begins also restores GarnetMetal.bundle & firmware intact.
+        mock.failChmodPathSuffix = "/Library/GPUBundles/GarnetMetal.bundle"
+        var threwPostDataMutationBootKC = false
+        do {
+            _ = try SystemDiskInstaller.install(
+                payloadURL: payloadV2,
+                options: InstallOptions(installVulkanICD: false, dryRun: false, verifyCodeSignatures: false, allowNonRootSandbox: true, installMode: .bootkc),
+                env: env
+            )
+        } catch SystemInstallError.transactionFailed {
+            threwPostDataMutationBootKC = true
+        }
+        mock.failChmodPathSuffix = nil
+
+        check("BootKC post-Data-volume failure atomically restores GarnetMetal.bundle and firmware/manifest.sha256",
+              threwPostDataMutationBootKC
+              && (try? Data(contentsOf: metalSentinelURL)) == metalSentinelBytes
+              && (try? Data(contentsOf: fwManifestURL)) == fwV1Manifest)
+
+        // 3. Pure & sandbox BootKC mode detection, CLI override semantics, and preflight cross-mode warning.
+        check("HostEnvironment.parseBootKCLateBindArmed handles armed/Yes/true vs disabled/diagnostic-ok/absent",
+              HostEnvironment.parseBootKCLateBindArmed(fromDriverIoreg: "\"Garnet,BootKCLateBind\" = \"armed\"\n")
+              && HostEnvironment.parseBootKCLateBindArmed(fromDriverIoreg: "\"Garnet,BootKCLateBind\" = Yes\n")
+              && HostEnvironment.parseBootKCLateBindArmed(fromDriverIoreg: "\"Garnet,BootKCLateBind\" = true\n")
+              && !HostEnvironment.parseBootKCLateBindArmed(fromDriverIoreg: "\"Garnet,BootKCLateBind\" = \"disabled\"\n")
+              && !HostEnvironment.parseBootKCLateBindArmed(fromDriverIoreg: "\"Garnet,BootKCLateBind\" = \"diagnostic-ok\"\n")
+              && !HostEnvironment.parseBootKCLateBindArmed(fromDriverIoreg: "\"Garnet,BootState\" = \"ARMED\"\n"))
+
+        check("Pure SystemDiskInstaller.detectInstalledMode covers armed IORegistry, firmware marker, /L/E kexts, and AuxKC",
+              SystemDiskInstaller.detectInstalledMode(bootKCLateBindArmed: true, hasLEGarnetKext: true, hasLEAccelKext: true, hasExternalFirmwareManifest: false, hasGarnetInAuxKC: true) == .bootkc
+              && SystemDiskInstaller.detectInstalledMode(bootKCLateBindArmed: false, hasLEGarnetKext: false, hasLEAccelKext: false, hasExternalFirmwareManifest: true, hasGarnetInAuxKC: false) == .bootkc
+              && SystemDiskInstaller.detectInstalledMode(bootKCLateBindArmed: false, hasLEGarnetKext: true, hasLEAccelKext: false, hasExternalFirmwareManifest: true, hasGarnetInAuxKC: false) == .auxkc
+              && SystemDiskInstaller.detectInstalledMode(bootKCLateBindArmed: false, hasLEGarnetKext: false, hasLEAccelKext: true, hasExternalFirmwareManifest: true, hasGarnetInAuxKC: false) == .auxkc
+              && SystemDiskInstaller.detectInstalledMode(bootKCLateBindArmed: false, hasLEGarnetKext: false, hasLEAccelKext: false, hasExternalFirmwareManifest: true, hasGarnetInAuxKC: true) == .auxkc
+              && SystemDiskInstaller.detectInstalledMode(bootKCLateBindArmed: false, hasLEGarnetKext: false, hasLEAccelKext: false, hasExternalFirmwareManifest: false, hasGarnetInAuxKC: false) == .auxkc)
+
+        // Sandbox detection: armed BootKCLateBind wins even while /L/E/Garnet.kext exists
+        let savedDriverIoreg = mock.garnetDriverIoreg
+        mock.garnetDriverIoreg = "\"Garnet,BootState\" = \"ARMED\"\n\"Garnet,BootKCLateBind\" = \"armed\""
+        let cliAutoBootKC = SystemDiskInstaller.resolveCLIInstallMode(explicitModeArg: nil, env: env)
+        let cliExplicitAux = SystemDiskInstaller.resolveCLIInstallMode(explicitModeArg: "auxkc", env: env)
+        let cliExplicitBoot = SystemDiskInstaller.resolveCLIInstallMode(explicitModeArg: "bootkc", env: env)
+        let cliInvalidMode = SystemDiskInstaller.resolveCLIInstallMode(explicitModeArg: "bogus", env: env)
+        check("Sandbox detectInstalledMode & resolveCLIInstallMode detect armed BootKC while honoring explicit --mode overrides",
+              SystemDiskInstaller.detectInstalledMode(env: env) == .bootkc
+              && cliAutoBootKC?.mode == .bootkc && cliAutoBootKC?.autoDetected == true
+              && cliExplicitAux?.mode == .auxkc && cliExplicitAux?.autoDetected == false
+              && cliExplicitBoot?.mode == .bootkc && cliExplicitBoot?.autoDetected == false
+              && cliInvalidMode == nil)
+
+        // Preflight cross-mode guard warns when installMode=.auxkc while live BootKCLateBind="armed"
+        let crossModeAuxPF = PreflightChecker.run(env: env, payloadURL: payloadV2, installMode: .auxkc)
+        let crossModeItem = crossModeAuxPF.checks.first(where: { $0.name == "Install Mode" })
+        let matchedBootKCPF = PreflightChecker.run(env: env, payloadURL: payloadV2, installMode: .bootkc)
+        check("PreflightChecker emits cross-mode WARN when targeting AuxKC on a live BootKC host and stays quiet in BootKC mode",
+              crossModeAuxPF.overallStatus == .ready
+              && crossModeItem?.level == "WARN"
+              && crossModeItem?.passed == false
+              && (crossModeItem?.detail.contains("BootKC") ?? false)
+              && (crossModeItem?.detail.contains("--mode bootkc") ?? false)
+              && !(crossModeItem?.detail.contains("`") ?? true)
+              && !matchedBootKCPF.checks.contains(where: { $0.name == "Install Mode" }))
+
+        // Sandbox filesystem fallback detection (without live BootKCLateBind)
+        mock.garnetDriverIoreg = savedDriverIoreg
+        check("Sandbox detectInstalledMode returns .auxkc when /L/E/Garnet*.kext exist and BootKCLateBind is not armed",
+              SystemDiskInstaller.detectInstalledMode(env: env) == .auxkc)
+
+        try fm.removeItem(at: garnetKextURL)
+        try fm.removeItem(at: accelKextURL)
+        check("Sandbox detectInstalledMode returns .bootkc when /L/E/Garnet*.kext are absent, firmware/manifest.sha256 exists, and AuxKC has no Garnet kexts",
+              SystemDiskInstaller.detectInstalledMode(env: env) == .bootkc)
+
+        // If AuxKC DOES contain org.garnet.driver, filesystem fallback returns .auxkc
+        let garnetInAuxXML = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>_PrelinkInfoDictionary</key><array><dict><key>CFBundleIdentifier</key><string>org.garnet.driver</string><key>_PrelinkBundlePath</key><string>/Library/Extensions/Garnet.kext</string></dict></array></dict></plist>\n"
+        try Data(garnetInAuxXML.utf8).write(to: auxKCURL)
+        check("Sandbox detectInstalledMode returns .auxkc when AuxKC contains org.garnet.driver",
+              SystemDiskInstaller.detectInstalledMode(env: env) == .auxkc)
+
+        try fm.removeItem(at: auxKCURL)
+        try fm.removeItem(at: fwManifestURL)
+        let cliDefaultFresh = SystemDiskInstaller.resolveCLIInstallMode(explicitModeArg: nil, env: env)
+        check("Sandbox detectInstalledMode defaults to .auxkc on a clean host without BootKC markers",
+              SystemDiskInstaller.detectInstalledMode(env: env) == .auxkc
+              && cliDefaultFresh?.mode == .auxkc && cliDefaultFresh?.autoDetected == false)
+    }
+
     static func runProcessCommandRunnerTests() {
         // Writing >64 KiB to stderr before stdout deadlocks sequential pipe draining.
         let res = ProcessCommandRunner().run(
@@ -5931,6 +6212,7 @@ struct GarnetCoreTestsRunner {
             try runDiagnosticsProcessAndTraceTests(tempRoot: tempRoot)
             try runDiagnosticsProvenanceAndRecoveryTests(tempRoot: tempRoot)
             try runWatchdogHdauAndDiagGapTests(tempRoot: tempRoot)
+            try runInstallerAtomicityRollbackAndModeDetectionTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)
             try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runHardwareVideoSelfcheckTests(tempRoot: tempRoot) { name, result in check(name, result) }

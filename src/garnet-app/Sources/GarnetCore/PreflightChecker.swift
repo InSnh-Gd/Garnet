@@ -383,6 +383,16 @@ public enum PreflightChecker {
             detail: wdDetail
         ))
 
+        // Cross-mode guard: warn clearly if user targets AuxKC while live kernel is booted in BootKC mode.
+        if !isBootKC && env.readBootKCLateBindArmed() {
+            checks.append(PreflightCheckItem(
+                name: "Install Mode",
+                passed: false,
+                level: "WARN",
+                detail: "Host is currently booted in Full SIP BootKC mode (Garnet,BootKCLateBind=armed). Switch Install Mode to Full SIP BootKC (0x00000000) or pass --mode bootkc to avoid a cross-mode AuxKC mismatch."
+            ))
+        }
+
         let overall: PreflightStatus
         if hardFailed || (!isBootKC && !sysKCOk) {
             overall = .blocked

@@ -814,6 +814,32 @@ public struct HostEnvironment: Sendable {
         )
     }
 
+    public static func parseBootKCLateBindArmed(fromDriverIoreg output: String) -> Bool {
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.contains("\"Garnet,BootKCLateBind\""),
+                  let eq = line.range(of: "=") else {
+                continue
+            }
+            var rhs = String(line[eq.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if rhs.hasPrefix("\"") && rhs.hasSuffix("\"") && rhs.count >= 2 {
+                rhs = String(rhs.dropFirst().dropLast())
+            }
+            switch rhs.lowercased() {
+            case "armed", "true", "yes":
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    public func readBootKCLateBindArmed() -> Bool {
+        let out = runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"]).stdout
+        return Self.parseBootKCLateBindArmed(fromDriverIoreg: out)
+    }
+
     public func readPCIGPUs() -> [PCIGPUInfo] {
         let out = runner.run("/usr/sbin/ioreg", ["-r", "-c", "IOPCIDevice", "-d", "1", "-l"]).stdout
         var gpus: [PCIGPUInfo] = []

@@ -349,6 +349,81 @@ public enum SystemDiskInstaller {
         try inspectAuxKCState(env: env, allowUnreadableInDryRun: allowUnreadableInDryRun).foreignKexts
     }
 
+    private static func auxKCContainsGarnetKexts(env: HostEnvironment) -> Bool {
+        let auxURL = env.url(forSystemPath: auxKCPath)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: auxURL.path) else { return false }
+        var st = stat()
+        guard lstat(auxURL.path, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { return false }
+        if env.effectiveUID != 0 && env.sysRoot.path == "/" && !fm.isReadableFile(atPath: auxURL.path) {
+            return false
+        }
+        let inspectRes = env.runner.run("/usr/bin/kmutil", [
+            "inspect", "-A", auxURL.path, "--show-prelink-info", "--no-header"
+        ])
+        guard inspectRes.exitCode == 0,
+              let entries = try? parsePrelinkInfoEntries(from: inspectRes.stdout) else {
+            return false
+        }
+        return entries.contains { ourAuxKCBundleIDs.contains($0.bundleID) }
+    }
+
+    /// Pure decision helper for inferring whether a host uses Full SIP BootKC or AuxKC mode.
+    public static func detectInstalledMode(
+        bootKCLateBindArmed: Bool,
+        hasLEGarnetKext: Bool,
+        hasLEAccelKext: Bool,
+        hasExternalFirmwareManifest: Bool,
+        hasGarnetInAuxKC: Bool
+    ) -> OpenCoreInstallMode {
+        if bootKCLateBindArmed {
+            return .bootkc
+        }
+        if !hasLEGarnetKext && !hasLEAccelKext && hasExternalFirmwareManifest && !hasGarnetInAuxKC {
+            return .bootkc
+        }
+        return .auxkc
+    }
+
+    /// Probes live IORegistry (`Garnet,BootKCLateBind`) and installed system paths to detect
+    /// an active BootKC installation before defaulting to `.auxkc`.
+    public static func detectInstalledMode(env: HostEnvironment) -> OpenCoreInstallMode {
+        let bootKCLateBindArmed = env.readBootKCLateBindArmed()
+        if bootKCLateBindArmed {
+            return .bootkc
+        }
+        let fm = FileManager.default
+        let hasLEGarnet = fm.fileExists(atPath: env.url(forSystemPath: "\(extensionsDir)/Garnet.kext").path)
+        let hasLEAccel = fm.fileExists(atPath: env.url(forSystemPath: "\(extensionsDir)/GarnetAccel.kext").path)
+        let hasFwManifest = fm.fileExists(atPath: env.url(forSystemPath: GarnetPaths.firmwareManifestPath).path)
+        let hasGarnetInAuxKC = (!hasLEGarnet && !hasLEAccel && hasFwManifest)
+            ? auxKCContainsGarnetKexts(env: env)
+            : false
+        return detectInstalledMode(
+            bootKCLateBindArmed: bootKCLateBindArmed,
+            hasLEGarnetKext: hasLEGarnet,
+            hasLEAccelKext: hasLEAccel,
+            hasExternalFirmwareManifest: hasFwManifest,
+            hasGarnetInAuxKC: hasGarnetInAuxKC
+        )
+    }
+
+    /// Resolves CLI `--mode` (always honoring explicit values; auto-selecting `.bootkc` when omitted
+    /// on a detected BootKC host). Returns `nil` for unrecognized explicit values.
+    public static func resolveCLIInstallMode(
+        explicitModeArg: String?,
+        env: HostEnvironment
+    ) -> (mode: OpenCoreInstallMode, autoDetected: Bool)? {
+        if let explicitModeArg {
+            guard let parsed = OpenCoreInstallMode.parseCLI(explicitModeArg) else {
+                return nil
+            }
+            return (parsed, false)
+        }
+        let detected = detectInstalledMode(env: env)
+        return (detected, detected == .bootkc)
+    }
+
     public static func parsePrelinkInfoEntries(from rawOutput: String) throws -> [(bundleID: String, bundlePath: String)] {
         guard let xmlStart = rawOutput.range(of: "<?xml") ?? rawOutput.range(of: "<plist") else {
             throw SystemInstallError.kmutilFailed("kmutil --show-prelink-info output did not contain XML plist")
@@ -795,32 +870,25 @@ public enum SystemDiskInstaller {
             }
         }
 
-        // Unload existing LaunchDaemons cleanly when modifying live "/", recording previously loaded labels for rollback
-        var bootedOutDaemonPlists: [String] = []
-        if !isSandbox {
-            for lbl in legacyDaemonLabels {
-                let wasLoaded = env.runner.run("/bin/launchctl", ["print", "system/\(lbl)"]).exitCode == 0
-                let plistPath = "\(launchDaemonsDir)/\(lbl).plist"
-                if wasLoaded && fm.fileExists(atPath: env.url(forSystemPath: plistPath).path) {
-                    bootedOutDaemonPlists.append(plistPath)
-                }
-                _ = env.runner.run("/bin/launchctl", ["bootout", "system/\(lbl)"])
-            }
-        }
-
-        // Create backup directory for atomic rollback
+        // Create backup directory for atomic rollback (journal-on-mutation: only paths actually mutated are tracked)
         let backupsRoot = env.url(forSystemPath: GarnetPaths.backupsDir)
         let timestamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
         let backupDir = backupsRoot.appendingPathComponent("install-\(timestamp)-\(UUID().uuidString.prefix(6))")
         try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
 
         var journal: [(target: URL, backup: URL?)] = []
+        var journaledPaths: Set<String> = []
+        var backupIndex = 0
         var createdVulkanSymlinks: [URL] = []
+        var bootedOutDaemonPlists: [String] = []
 
-        func recordAndBackup(target: URL, idx: Int) throws {
+        func recordAndBackup(target: URL) throws {
+            let key = target.standardizedFileURL.path
+            guard journaledPaths.insert(key).inserted else { return }
             try assertNotSymlink(url: target)
             if fm.fileExists(atPath: target.path) {
-                let bak = backupDir.appendingPathComponent("item-\(idx)-\(target.lastPathComponent)")
+                let bak = backupDir.appendingPathComponent("item-\(backupIndex)-\(target.lastPathComponent)")
+                backupIndex += 1
                 try fm.copyItem(at: target, to: bak)
                 journal.append((target, bak))
             } else {
@@ -833,11 +901,7 @@ public enum SystemDiskInstaller {
                 _ = try? VulkanRoutingManager.removeManagedSymlinkIfOwned(at: symURL)
             }
             for item in journal.reversed() {
-                try? fm.removeItem(at: item.target)
-                if let bak = item.backup {
-                    try? fm.createDirectory(at: item.target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try? fm.copyItem(at: bak, to: item.target)
-                }
+                restoreJournaledItem(target: item.target, backup: item.backup, isSandbox: isSandbox, env: env)
             }
             if !isSandbox {
                 for plistPath in bootedOutDaemonPlists {
@@ -846,28 +910,91 @@ public enum SystemDiskInstaller {
                     }
                 }
             }
+            if backupIndex == 0 {
+                try? fm.removeItem(at: backupDir)
+            }
         }
 
-        var idx = 0
         do {
-            // Backup targets that will be written or cleaned
-            var targetsToTrack = planned.filter { $0 != DenylistManager.denylistPath }
-            if options.installVulkanICD && !targetsToTrack.contains(GarnetPaths.vulkanRoutingConfigPath) {
-                targetsToTrack.append(GarnetPaths.vulkanRoutingConfigPath)
+            // AuxKC-first gate: stage ONLY /Library/Extensions/Garnet*.kext and verify the rebuilt
+            // AuxKC in stageDir BEFORE booting out LaunchDaemons or mutating any shared Data-volume
+            // assets (GarnetMetal.bundle, GarnetVADriver.bundle, firmware/, AuxiliaryKernelExtensions.kc).
+            // In BootKC mode, kexts live strictly in EFI/OC/Kexts/ and AuxKC is NEVER touched.
+            var stagedAuxKCURL: URL? = nil
+            if !isBootKC {
+                let extDirURL = env.url(forSystemPath: extensionsDir)
+                try assertNotSymlink(url: extDirURL)
+                try fm.createDirectory(at: extDirURL, withIntermediateDirectories: true)
+
+                let garnetDst = env.url(forSystemPath: "\(extensionsDir)/Garnet.kext")
+                let accelDst = env.url(forSystemPath: "\(extensionsDir)/GarnetAccel.kext")
+                try recordAndBackup(target: garnetDst)
+                try replaceItem(from: payloadRoot.appendingPathComponent("Garnet.kext"), to: garnetDst)
+                try recordAndBackup(target: accelDst)
+                let accelSrc = payloadRoot.appendingPathComponent(matchedVariantRel)
+                try replaceItem(from: accelSrc, to: accelDst)
+
+                if !isSandbox && env.effectiveUID == 0 {
+                    for p in [garnetDst.path, accelDst.path] {
+                        let ch = env.runner.run("/usr/sbin/chown", ["-R", "root:wheel", p])
+                        if ch.exitCode != 0 {
+                            throw SystemInstallError.transactionFailed("chown root:wheel \(p) failed: \(ch.stderr)")
+                        }
+                    }
+                }
+                let kextChmod = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", garnetDst.path, accelDst.path])
+                if kextChmod.exitCode != 0 {
+                    throw SystemInstallError.transactionFailed("chmod go-w,a+rX kexts failed: \(kextChmod.stderr)")
+                }
+
+                // Build temporary AuxKC with preserved foreign kexts + Garnet.kext + GarnetAccel.kext
+                let tmpAuxURL = stageDir.appendingPathComponent("AuxiliaryKernelExtensions.kc")
+                var kmArgs = [
+                    "create", "-n", "aux", "-x", "-z", "--force", "--allow-missing-kdk",
+                    "-B", env.url(forSystemPath: env.bootKCPath).path,
+                    "-S", env.url(forSystemPath: env.systemKCPath).path,
+                    "-A", tmpAuxURL.path
+                ]
+                for fk in foreignKexts {
+                    kmArgs.append("-p")
+                    kmArgs.append(resolveForeignKextURL(fk.bundlePath, env: env).path)
+                }
+                kmArgs.append("-p")
+                kmArgs.append(garnetDst.path)
+                kmArgs.append("-p")
+                kmArgs.append(accelDst.path)
+
+                let kmCreate = env.runner.run("/usr/bin/kmutil", kmArgs)
+                if kmCreate.exitCode != 0 {
+                    throw SystemInstallError.kmutilFailed("kmutil create aux failed (\(kmCreate.exitCode)): \(kmCreate.stderr)")
+                }
+
+                // Verify newly built AuxKC includes our two kexts AND all preserved foreign kexts
+                let kmVerify = env.runner.run("/usr/bin/kmutil", ["inspect", "-A", tmpAuxURL.path, "--show-prelink-info", "--no-header"])
+                if kmVerify.exitCode != 0 {
+                    throw SystemInstallError.kmutilFailed("kmutil verify new AuxKC failed: \(kmVerify.stderr)")
+                }
+                let verifiedEntries = try parsePrelinkInfoEntries(from: kmVerify.stdout)
+                let verifiedIDs = Set(verifiedEntries.map { $0.bundleID })
+                guard verifiedIDs.contains(garnetBundleID), verifiedIDs.contains(accelBundleID) else {
+                    throw SystemInstallError.kmutilFailed("Rebuilt AuxKC missing \(garnetBundleID) or \(accelBundleID)")
+                }
+                for fk in foreignKexts where !verifiedIDs.contains(fk.bundleID) {
+                    throw SystemInstallError.kmutilFailed("Rebuilt AuxKC dropped foreign kext \(fk.bundleID)")
+                }
+                stagedAuxKCURL = tmpAuxURL
             }
-            if !hasVADriver && existingVADriver {
-                targetsToTrack.append(GarnetPaths.vaDriverBundlePath)
-            }
-            if !denylistExists {
-                targetsToTrack.append(DenylistManager.denylistPath)
-            }
-            for retired in retiredSystemPaths + GarnetPaths.legacyRuntimeCleanupPaths
-                where fm.fileExists(atPath: env.url(forSystemPath: retired).path) {
-                targetsToTrack.append(retired)
-            }
-            for abs in targetsToTrack {
-                try recordAndBackup(target: env.url(forSystemPath: abs), idx: idx)
-                idx += 1
+
+            // Unload existing LaunchDaemons cleanly when modifying live "/", recording previously loaded labels for rollback
+            if !isSandbox {
+                for lbl in legacyDaemonLabels {
+                    let wasLoaded = env.runner.run("/bin/launchctl", ["print", "system/\(lbl)"]).exitCode == 0
+                    let plistPath = "\(launchDaemonsDir)/\(lbl).plist"
+                    if wasLoaded && fm.fileExists(atPath: env.url(forSystemPath: plistPath).path) {
+                        bootedOutDaemonPlists.append(plistPath)
+                    }
+                    _ = env.runner.run("/bin/launchctl", ["bootout", "system/\(lbl)"])
+                }
             }
 
             // Ensure target directories exist
@@ -878,7 +1005,6 @@ public enum SystemDiskInstaller {
                 GarnetPaths.xlateDumpDir, GarnetPaths.spvCacheDir
             ]
             if !isBootKC {
-                dirsToCreate.append(extensionsDir)
                 dirsToCreate.append("/Library/KernelCollections")
             }
             if !payloadFwFiles.isEmpty {
@@ -908,18 +1034,9 @@ public enum SystemDiskInstaller {
             for retired in retiredSystemPaths {
                 let rURL = env.url(forSystemPath: retired)
                 if fm.fileExists(atPath: rURL.path) {
+                    try recordAndBackup(target: rURL)
                     try fm.removeItem(at: rURL)
                 }
-            }
-
-            // In AuxKC mode, copy Garnet.kext & matched GarnetAccel.kext (NEVER copy GarnetPCIBarCompat.kext here!).
-            // In BootKC experimental mode, kexts live strictly in EFI/OC/Kexts/ and AuxKC is NEVER touched.
-            let garnetDst = env.url(forSystemPath: "\(extensionsDir)/Garnet.kext")
-            let accelDst = env.url(forSystemPath: "\(extensionsDir)/GarnetAccel.kext")
-            if !isBootKC {
-                try replaceItem(from: payloadRoot.appendingPathComponent("Garnet.kext"), to: garnetDst)
-                let accelSrc = payloadRoot.appendingPathComponent(matchedVariantRel)
-                try replaceItem(from: accelSrc, to: accelDst)
             }
 
             // Stage externalized firmware blobs + manifest.sha256 into /Library/Application Support/Garnet/firmware/
@@ -929,6 +1046,7 @@ public enum SystemDiskInstaller {
                 for fwName in payloadFwFiles {
                     let fwSrc = payloadFwDir.appendingPathComponent(fwName)
                     let fwDst = fwDstDir.appendingPathComponent(fwName)
+                    try recordAndBackup(target: fwDst)
                     try replaceItem(from: fwSrc, to: fwDst)
                     try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fwDst.path)
                 }
@@ -936,15 +1054,19 @@ public enum SystemDiskInstaller {
 
             // Copy GarnetMetal.bundle and (when bundled) GarnetVADriver.bundle
             let metalDst = env.url(forSystemPath: "\(gpuBundlesDir)/GarnetMetal.bundle")
+            try recordAndBackup(target: metalDst)
             try replaceItem(from: stagedMetal, to: metalDst)
             if hasVADriver {
                 let vaSrc = payloadRoot.appendingPathComponent(GarnetPaths.vaDriverPayloadRelPath)
                 try PayloadVerifier.verifyVADriverBundle(at: vaSrc)
+                try recordAndBackup(target: vaDriverDstURL)
                 try replaceItem(from: vaSrc, to: vaDriverDstURL)
             } else if fm.fileExists(atPath: vaDriverDstURL.path) {
+                try recordAndBackup(target: vaDriverDstURL)
                 try fm.removeItem(at: vaDriverDstURL)
             }
             if hasDisplayAudio {
+                try recordAndBackup(target: displayAudioDstURL)
                 try replaceItem(from: displayAudioSrcURL, to: displayAudioDstURL)
             }
             if hasAFMF {
@@ -960,14 +1082,18 @@ public enum SystemDiskInstaller {
                         try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dirURL.path)
                     }
                 }
+                let afmfDylibDst = env.url(forSystemPath: afmfDylibPath)
+                try recordAndBackup(target: afmfDylibDst)
                 try replaceFileAtomically(
                     from: afmfDylibSrcURL,
-                    to: env.url(forSystemPath: afmfDylibPath),
+                    to: afmfDylibDst,
                     posixPermissions: 0o755
                 )
+                let afmfManifestDst = env.url(forSystemPath: afmfLayerManifestPath)
+                try recordAndBackup(target: afmfManifestDst)
                 try replaceFileAtomically(
                     from: afmfManifestSrcURL,
-                    to: env.url(forSystemPath: afmfLayerManifestPath),
+                    to: afmfManifestDst,
                     posixPermissions: 0o644
                 )
             }
@@ -976,17 +1102,21 @@ public enum SystemDiskInstaller {
             for rel in nativeSupportFiles {
                 let src = payloadRoot.appendingPathComponent(rel)
                 let dst = env.url(forSystemPath: "\(nativeSupportDir)/\(rel)")
+                try recordAndBackup(target: dst)
                 try replaceItem(from: src, to: dst)
             }
             let varIdxDst = env.url(forSystemPath: "\(nativeSupportDir)/variants/index.json")
+            try recordAndBackup(target: varIdxDst)
             try replaceItem(from: payloadRoot.appendingPathComponent("variants/index.json"), to: varIdxDst)
             let profileDst = env.url(forSystemPath: "\(nativeSupportDir)/profile")
+            try recordAndBackup(target: profileDst)
             try Data("native\n".utf8).write(to: profileDst, options: .atomic)
             try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: profileDst.path)
 
             // Idempotent v0.1.0 -> Garnet app-denylist migration BEFORE cleaning legacy RDNA4/native:
             // preserve existing Garnet denylist; else migrate legacy RDNA4 denylist; else seed default.
             if !denylistExists {
+                try recordAndBackup(target: denylistURL)
                 if legacyDenylistExists {
                     try replaceItem(from: legacyDenylistURL, to: denylistURL)
                 } else {
@@ -1000,6 +1130,7 @@ public enum SystemDiskInstaller {
             for legacyAbs in GarnetPaths.legacyRuntimeCleanupPaths {
                 let legURL = env.url(forSystemPath: legacyAbs)
                 if fm.fileExists(atPath: legURL.path) {
+                    try recordAndBackup(target: legURL)
                     try fm.removeItem(at: legURL)
                 }
             }
@@ -1007,12 +1138,14 @@ public enum SystemDiskInstaller {
             // Copy recovery LaunchDaemon (shader translation runs in-process via libgarnetxlate).
             let recoverySrc = payloadRoot.appendingPathComponent("com.garnet.recovery.plist")
             let recoveryDst = env.url(forSystemPath: GarnetPaths.recoveryDaemonPath)
+            try recordAndBackup(target: recoveryDst)
             try replaceItem(from: recoverySrc, to: recoveryDst)
 
             // Copy self-contained garnetctl binary so com.garnet.recovery works even if Garnet.app was removed.
             if let cliSrc = resolvedSelfCLIURL {
                 try assertNotSymlink(url: cliSrc)
                 let cliDst = env.url(forSystemPath: GarnetPaths.selfContainedCLIPath)
+                try recordAndBackup(target: cliDst)
                 try replaceItem(from: cliSrc, to: cliDst)
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cliDst.path)
             }
@@ -1020,6 +1153,7 @@ public enum SystemDiskInstaller {
             // Copy optional Vulkan ICD, loader, MoltenVK re-export bridge, LaunchAgent, and safe /usr/local symlinks
             if options.installVulkanICD {
                 let icdDst = env.url(forSystemPath: vulkanICDPath)
+                try recordAndBackup(target: icdDst)
                 try replaceItem(
                     from: payloadRoot.appendingPathComponent("optional/vulkan/radeon_icd.x86_64.json"),
                     to: icdDst
@@ -1028,6 +1162,7 @@ public enum SystemDiskInstaller {
 
                 if hasPayloadVulkanLoader {
                     let loaderDst = env.url(forSystemPath: GarnetPaths.vulkanLoaderDylibPath)
+                    try recordAndBackup(target: loaderDst)
                     try replaceItem(from: payloadVulkanLoaderSrc, to: loaderDst)
                     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: loaderDst.path)
                     let sym1 = env.url(forSystemPath: GarnetPaths.usrLocalLibVulkan1Path)
@@ -1047,6 +1182,7 @@ public enum SystemDiskInstaller {
                 }
                 if hasPayloadVulkanBridge {
                     let bridgeDst = env.url(forSystemPath: GarnetPaths.vulkanMvkBridgeDylibPath)
+                    try recordAndBackup(target: bridgeDst)
                     try replaceItem(from: payloadVulkanBridgeSrc, to: bridgeDst)
                     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bridgeDst.path)
                 }
@@ -1061,14 +1197,18 @@ public enum SystemDiskInstaller {
 
                 let agentData = try VulkanRoutingManager.generateLaunchAgentPlist()
                 let agentDst = env.url(forSystemPath: GarnetPaths.vulkanEnvAgentPath)
+                try recordAndBackup(target: agentDst)
                 try writeDataReplacingItem(agentData, to: agentDst)
                 try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: agentDst.path)
 
+                let vkCfgDst = env.url(forSystemPath: GarnetPaths.vulkanRoutingConfigPath)
+                try recordAndBackup(target: vkCfgDst)
                 var vkCfg = VulkanRoutingManager.loadConfig(env: env)
                 vkCfg.globalRoutingEnabled = true
                 try VulkanRoutingManager.saveConfig(vkCfg, env: env, scope: .system)
 
                 let radvDst = env.url(forSystemPath: radvAppBinPath)
+                try recordAndBackup(target: radvDst)
                 try replaceItem(
                     from: payloadRoot.appendingPathComponent("optional/vulkan/radv-app.sh"),
                     to: radvDst
@@ -1080,6 +1220,7 @@ public enum SystemDiskInstaller {
             if hasPayloadOpenGL {
                 let glDstDir = env.url(forSystemPath: GarnetPaths.openglRootDir)
                 try assertNotSymlink(url: glDstDir)
+                try recordAndBackup(target: glDstDir)
                 if fm.fileExists(atPath: glDstDir.path) {
                     try fm.removeItem(at: glDstDir)
                 }
@@ -1128,11 +1269,13 @@ public enum SystemDiskInstaller {
 
                 let glAgentData = try OpenGLRoutingManager.generateLaunchAgentPlist()
                 let glAgentDst = env.url(forSystemPath: GarnetPaths.openglEnvAgentPath)
+                try recordAndBackup(target: glAgentDst)
                 try writeDataReplacingItem(glAgentData, to: glAgentDst)
                 try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: glAgentDst.path)
 
                 let glCfgURL = env.url(forSystemPath: GarnetPaths.openglRoutingConfigPath)
                 if !fm.fileExists(atPath: glCfgURL.path) {
+                    try recordAndBackup(target: glCfgURL)
                     try OpenGLRoutingManager.saveConfig(
                         OpenGLRoutingConfig(enabled: true, globalLWJGLEnabled: false),
                         env: env,
@@ -1152,10 +1295,6 @@ public enum SystemDiskInstaller {
                                   env.url(forSystemPath: GarnetPaths.recoveryDaemonPath).path,
                                   env.url(forSystemPath: GarnetPaths.supportRoot).path,
                                   env.url(forSystemPath: GarnetPaths.xlateDumpDir).path]
-                if !isBootKC {
-                    chownPaths.insert(accelDst.path, at: 0)
-                    chownPaths.insert(garnetDst.path, at: 0)
-                }
                 if hasVADriver {
                     chownPaths.append(vaDriverDstURL.path)
                 }
@@ -1191,12 +1330,8 @@ public enum SystemDiskInstaller {
                     throw SystemInstallError.transactionFailed("chown nobody:nobody \(GarnetPaths.translateLogsDir) failed: \(chLog.stderr)")
                 }
             }
-            // Enforce world-readable o+rX (required by WebKit.GPUProcess.sb) and non-writable go-w on kexts & Metal bundle.
-            var chmodTargets = [metalDst.path]
-            if !isBootKC {
-                chmodTargets = [garnetDst.path, accelDst.path, metalDst.path]
-            }
-            let cm = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX"] + chmodTargets)
+            // Enforce world-readable o+rX (required by WebKit.GPUProcess.sb) and non-writable go-w on Metal bundle.
+            let cm = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", metalDst.path])
             if cm.exitCode != 0 {
                 throw SystemInstallError.transactionFailed("chmod go-w,a+rX failed: \(cm.stderr)")
             }
@@ -1229,44 +1364,10 @@ public enum SystemDiskInstaller {
             try fm.setAttributes([.posixPermissions: 0o1777], ofItemAtPath: env.url(forSystemPath: GarnetPaths.xlateDumpDir).path)
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: env.url(forSystemPath: GarnetPaths.spvCacheDir).path)
 
-            if !isBootKC {
-                // Build temporary AuxKC with preserved foreign kexts + Garnet.kext + GarnetAccel.kext
-                let tmpAuxURL = stageDir.appendingPathComponent("AuxiliaryKernelExtensions.kc")
-                var kmArgs = [
-                    "create", "-n", "aux", "-x", "-z", "--force", "--allow-missing-kdk",
-                    "-B", env.url(forSystemPath: env.bootKCPath).path,
-                    "-S", env.url(forSystemPath: env.systemKCPath).path,
-                    "-A", tmpAuxURL.path
-                ]
-                for fk in foreignKexts {
-                    kmArgs.append("-p")
-                    kmArgs.append(resolveForeignKextURL(fk.bundlePath, env: env).path)
-                }
-                kmArgs.append("-p")
-                kmArgs.append(garnetDst.path)
-                kmArgs.append("-p")
-                kmArgs.append(accelDst.path)
-
-                let kmCreate = env.runner.run("/usr/bin/kmutil", kmArgs)
-                if kmCreate.exitCode != 0 {
-                    throw SystemInstallError.kmutilFailed("kmutil create aux failed (\(kmCreate.exitCode)): \(kmCreate.stderr)")
-                }
-
-                // Verify newly built AuxKC includes our two kexts AND all preserved foreign kexts
-                let kmVerify = env.runner.run("/usr/bin/kmutil", ["inspect", "-A", tmpAuxURL.path, "--show-prelink-info", "--no-header"])
-                if kmVerify.exitCode != 0 {
-                    throw SystemInstallError.kmutilFailed("kmutil verify new AuxKC failed: \(kmVerify.stderr)")
-                }
-                let verifiedEntries = try parsePrelinkInfoEntries(from: kmVerify.stdout)
-                let verifiedIDs = Set(verifiedEntries.map { $0.bundleID })
-                guard verifiedIDs.contains(garnetBundleID), verifiedIDs.contains(accelBundleID) else {
-                    throw SystemInstallError.kmutilFailed("Rebuilt AuxKC missing \(garnetBundleID) or \(accelBundleID)")
-                }
-                for fk in foreignKexts where !verifiedIDs.contains(fk.bundleID) {
-                    throw SystemInstallError.kmutilFailed("Rebuilt AuxKC dropped foreign kext \(fk.bundleID)")
-                }
-
+            // Commit pre-verified AuxKC atomically last once all Data-volume assets are in place.
+            if let tmpAuxURL = stagedAuxKCURL {
                 let auxDst = env.url(forSystemPath: auxKCPath)
+                try recordAndBackup(target: auxDst)
                 try replaceItem(from: tmpAuxURL, to: auxDst)
                 try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: auxDst.path)
                 if !isSandbox && env.effectiveUID == 0 {
@@ -1449,13 +1550,36 @@ public enum SystemDiskInstaller {
             operation: "uninstall"
         )
 
-        if !isSandbox {
-            for lbl in bootoutLabelsForUninstall(skipRecoveryDaemonBootout: options.skipRecoveryDaemonBootout) {
-                _ = env.runner.run("/bin/launchctl", ["bootout", "system/\(lbl)"])
+        // Build & verify replacement foreign-only AuxKC BEFORE booting out LaunchDaemons or deleting any files.
+        let uninstallStageDir = fm.temporaryDirectory.appendingPathComponent("garnet-uninstall-stage-\(UUID().uuidString)")
+        var stagedAuxKCURL: URL? = nil
+        defer { try? fm.removeItem(at: uninstallStageDir) }
+        if needsAuxKCMutation && !foreignKexts.isEmpty {
+            try fm.createDirectory(at: uninstallStageDir, withIntermediateDirectories: true)
+            let tmpAuxURL = uninstallStageDir.appendingPathComponent("AuxiliaryKernelExtensions.kc")
+            var kmArgs = [
+                "create", "-n", "aux", "-x", "-z", "--force", "--allow-missing-kdk",
+                "-B", env.url(forSystemPath: env.bootKCPath).path,
+                "-S", env.url(forSystemPath: env.systemKCPath).path,
+                "-A", tmpAuxURL.path
+            ]
+            for fk in foreignKexts {
+                kmArgs.append("-p")
+                kmArgs.append(resolveForeignKextURL(fk.bundlePath, env: env).path)
             }
-            if let guiUID = activeConsoleUIDForUninstall(env: env) {
-                _ = env.runner.run("/bin/launchctl", ["bootout", "gui/\(guiUID)/\(GarnetPaths.cacheJanitorAgentLabel)"])
+            let kmCreate = env.runner.run("/usr/bin/kmutil", kmArgs)
+            if kmCreate.exitCode != 0 {
+                throw SystemInstallError.kmutilFailed("kmutil create aux during uninstall failed: \(kmCreate.stderr)")
             }
+            let kmVerify = env.runner.run("/usr/bin/kmutil", ["inspect", "-A", tmpAuxURL.path, "--show-prelink-info", "--no-header"])
+            if kmVerify.exitCode != 0 {
+                throw SystemInstallError.kmutilFailed("kmutil inspect during uninstall failed: \(kmVerify.stderr)")
+            }
+            let verifiedIDs = Set(try parsePrelinkInfoEntries(from: kmVerify.stdout).map { $0.bundleID })
+            for fk in foreignKexts where !verifiedIDs.contains(fk.bundleID) {
+                throw SystemInstallError.kmutilFailed("Uninstall AuxKC rebuild dropped foreign kext \(fk.bundleID)")
+            }
+            stagedAuxKCURL = tmpAuxURL
         }
 
         let backupsRoot = env.url(forSystemPath: GarnetPaths.backupsDir)
@@ -1464,37 +1588,67 @@ public enum SystemDiskInstaller {
         try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
 
         var journal: [(target: URL, backup: URL?)] = []
+        var journaledPaths: Set<String> = []
+        var backupIndex = 0
+        var bootedOutDaemonPlists: [String] = []
+
+        func recordAndBackup(target: URL) throws {
+            let key = target.standardizedFileURL.path
+            guard journaledPaths.insert(key).inserted else { return }
+            try assertNotSymlink(url: target)
+            if fm.fileExists(atPath: target.path) {
+                let bak = backupDir.appendingPathComponent("item-\(backupIndex)-\(target.lastPathComponent)")
+                backupIndex += 1
+                try fm.copyItem(at: target, to: bak)
+                journal.append((target, bak))
+            } else {
+                journal.append((target, nil))
+            }
+        }
+
         func rollback() {
             for item in journal.reversed() {
-                try? fm.removeItem(at: item.target)
-                if let bak = item.backup {
-                    try? fm.createDirectory(at: item.target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try? fm.copyItem(at: bak, to: item.target)
+                restoreJournaledItem(target: item.target, backup: item.backup, isSandbox: isSandbox, env: env)
+            }
+            if !isSandbox {
+                for plistPath in bootedOutDaemonPlists {
+                    if fm.fileExists(atPath: env.url(forSystemPath: plistPath).path) {
+                        _ = env.runner.run("/bin/launchctl", ["bootstrap", "system", plistPath])
+                    }
                 }
+            }
+            if backupIndex == 0 {
+                try? fm.removeItem(at: backupDir)
             }
         }
 
         do {
-            for (idx, abs) in symlinkCheckTargets.enumerated() {
-                let u = env.url(forSystemPath: abs)
-                if fm.fileExists(atPath: u.path) {
-                    let bak = backupDir.appendingPathComponent("item-\(idx)-\(u.lastPathComponent)")
-                    try fm.copyItem(at: u, to: bak)
-                    journal.append((u, bak))
+            if !isSandbox {
+                for lbl in bootoutLabelsForUninstall(skipRecoveryDaemonBootout: options.skipRecoveryDaemonBootout) {
+                    let wasLoaded = env.runner.run("/bin/launchctl", ["print", "system/\(lbl)"]).exitCode == 0
+                    let plistPath = "\(launchDaemonsDir)/\(lbl).plist"
+                    if wasLoaded && fm.fileExists(atPath: env.url(forSystemPath: plistPath).path) {
+                        bootedOutDaemonPlists.append(plistPath)
+                    }
+                    _ = env.runner.run("/bin/launchctl", ["bootout", "system/\(lbl)"])
+                }
+                if let guiUID = activeConsoleUIDForUninstall(env: env) {
+                    _ = env.runner.run("/bin/launchctl", ["bootout", "gui/\(guiUID)/\(GarnetPaths.cacheJanitorAgentLabel)"])
                 }
             }
 
             // Preserve unmigrated v0.1.0 denylist before deleting legacy RDNA4/native directory
             if migrateLegacyDenylistBeforeCleanup {
+                try recordAndBackup(target: newDenylistURL)
                 try fm.createDirectory(at: newDenylistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try fm.copyItem(at: legacyDenylistURL, to: newDenylistURL)
                 try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: newDenylistURL.path)
-                journal.append((newDenylistURL, nil))
             }
 
             for abs in existingTargets {
                 let u = env.url(forSystemPath: abs)
                 if fm.fileExists(atPath: u.path) {
+                    try recordAndBackup(target: u)
                     try fm.removeItem(at: u)
                 }
             }
@@ -1508,35 +1662,11 @@ public enum SystemDiskInstaller {
                 let auxURL = env.url(forSystemPath: auxKCPath)
                 if foreignKexts.isEmpty {
                     if fm.fileExists(atPath: auxURL.path) {
+                        try recordAndBackup(target: auxURL)
                         try fm.removeItem(at: auxURL)
                     }
-                } else {
-                    let stageDir = fm.temporaryDirectory.appendingPathComponent("garnet-uninstall-stage-\(UUID().uuidString)")
-                    try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
-                    defer { try? fm.removeItem(at: stageDir) }
-                    let tmpAuxURL = stageDir.appendingPathComponent("AuxiliaryKernelExtensions.kc")
-                    var kmArgs = [
-                        "create", "-n", "aux", "-x", "-z", "--force", "--allow-missing-kdk",
-                        "-B", env.url(forSystemPath: env.bootKCPath).path,
-                        "-S", env.url(forSystemPath: env.systemKCPath).path,
-                        "-A", tmpAuxURL.path
-                    ]
-                    for fk in foreignKexts {
-                        kmArgs.append("-p")
-                        kmArgs.append(resolveForeignKextURL(fk.bundlePath, env: env).path)
-                    }
-                    let kmCreate = env.runner.run("/usr/bin/kmutil", kmArgs)
-                    if kmCreate.exitCode != 0 {
-                        throw SystemInstallError.kmutilFailed("kmutil create aux during uninstall failed: \(kmCreate.stderr)")
-                    }
-                    let kmVerify = env.runner.run("/usr/bin/kmutil", ["inspect", "-A", tmpAuxURL.path, "--show-prelink-info", "--no-header"])
-                    if kmVerify.exitCode != 0 {
-                        throw SystemInstallError.kmutilFailed("kmutil inspect during uninstall failed: \(kmVerify.stderr)")
-                    }
-                    let verifiedIDs = Set(try parsePrelinkInfoEntries(from: kmVerify.stdout).map { $0.bundleID })
-                    for fk in foreignKexts where !verifiedIDs.contains(fk.bundleID) {
-                        throw SystemInstallError.kmutilFailed("Uninstall AuxKC rebuild dropped foreign kext \(fk.bundleID)")
-                    }
+                } else if let tmpAuxURL = stagedAuxKCURL {
+                    try recordAndBackup(target: auxURL)
                     try replaceItem(from: tmpAuxURL, to: auxURL)
                     try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: auxURL.path)
                     if !isSandbox && env.effectiveUID == 0 {
@@ -1685,7 +1815,46 @@ public enum SystemDiskInstaller {
             )
         }
 
-        // 5. Atomic backup + kmutil create -n aux + verify + replace with automatic rollback on failure.
+        // 5. Build & verify AuxKC in stageDir FIRST so failed kmutil never touches existing AuxKC;
+        //    then back up and atomically swap into place with non-destructive rollback on commit error.
+        let stageDir = fm.temporaryDirectory.appendingPathComponent("garnet-rebuild-aux-\(UUID().uuidString)")
+        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stageDir) }
+
+        let tmpAuxURL = stageDir.appendingPathComponent("AuxiliaryKernelExtensions.kc")
+        var kmArgs = [
+            "create", "-n", "aux", "-x", "-z", "--force", "--allow-missing-kdk",
+            "-B", env.url(forSystemPath: env.bootKCPath).path,
+            "-S", env.url(forSystemPath: env.systemKCPath).path,
+            "-A", tmpAuxURL.path
+        ]
+        for fk in foreignKexts {
+            kmArgs.append("-p")
+            kmArgs.append(resolveForeignKextURL(fk.bundlePath, env: env).path)
+        }
+        kmArgs.append("-p")
+        kmArgs.append(garnetURL.path)
+        kmArgs.append("-p")
+        kmArgs.append(accelURL.path)
+
+        let kmCreate = env.runner.run("/usr/bin/kmutil", kmArgs)
+        if kmCreate.exitCode != 0 {
+            throw SystemInstallError.kmutilFailed("kmutil create aux failed (\(kmCreate.exitCode)): \(kmCreate.stderr)")
+        }
+
+        let kmVerify = env.runner.run("/usr/bin/kmutil", ["inspect", "-A", tmpAuxURL.path, "--show-prelink-info", "--no-header"])
+        if kmVerify.exitCode != 0 {
+            throw SystemInstallError.kmutilFailed("kmutil verify rebuilt AuxKC failed: \(kmVerify.stderr)")
+        }
+        let verifiedEntries = try parsePrelinkInfoEntries(from: kmVerify.stdout)
+        let verifiedIDs = Set(verifiedEntries.map { $0.bundleID })
+        guard verifiedIDs.contains(garnetBundleID), verifiedIDs.contains(accelBundleID) else {
+            throw SystemInstallError.kmutilFailed("Rebuilt AuxKC missing \(garnetBundleID) or \(accelBundleID)")
+        }
+        for fk in foreignKexts where !verifiedIDs.contains(fk.bundleID) {
+            throw SystemInstallError.kmutilFailed("Rebuilt AuxKC dropped foreign kext \(fk.bundleID)")
+        }
+
         let backupsRoot = env.url(forSystemPath: GarnetPaths.backupsDir)
         let timestamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "")
         let backupDir = backupsRoot.appendingPathComponent("rebuild-aux-\(timestamp)-\(UUID().uuidString.prefix(6))")
@@ -1698,54 +1867,10 @@ public enum SystemDiskInstaller {
             diagnostics.append("Backed up existing AuxKC to \(auxBackupURL.path)")
         }
 
-        let stageDir = fm.temporaryDirectory.appendingPathComponent("garnet-rebuild-aux-\(UUID().uuidString)")
-        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: stageDir) }
-
-        func rollbackAux() {
-            if hadExistingAux && fm.fileExists(atPath: auxBackupURL.path) {
-                try? fm.removeItem(at: auxURL)
-                try? fm.createDirectory(at: auxURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? fm.copyItem(at: auxBackupURL, to: auxURL)
-            }
-        }
-
+        var mutatedAuxKC = false
         do {
             try fm.createDirectory(at: kcDirURL, withIntermediateDirectories: true)
-            let tmpAuxURL = stageDir.appendingPathComponent("AuxiliaryKernelExtensions.kc")
-            var kmArgs = [
-                "create", "-n", "aux", "-x", "-z", "--force", "--allow-missing-kdk",
-                "-B", env.url(forSystemPath: env.bootKCPath).path,
-                "-S", env.url(forSystemPath: env.systemKCPath).path,
-                "-A", tmpAuxURL.path
-            ]
-            for fk in foreignKexts {
-                kmArgs.append("-p")
-                kmArgs.append(resolveForeignKextURL(fk.bundlePath, env: env).path)
-            }
-            kmArgs.append("-p")
-            kmArgs.append(garnetURL.path)
-            kmArgs.append("-p")
-            kmArgs.append(accelURL.path)
-
-            let kmCreate = env.runner.run("/usr/bin/kmutil", kmArgs)
-            if kmCreate.exitCode != 0 {
-                throw SystemInstallError.kmutilFailed("kmutil create aux failed (\(kmCreate.exitCode)): \(kmCreate.stderr)")
-            }
-
-            let kmVerify = env.runner.run("/usr/bin/kmutil", ["inspect", "-A", tmpAuxURL.path, "--show-prelink-info", "--no-header"])
-            if kmVerify.exitCode != 0 {
-                throw SystemInstallError.kmutilFailed("kmutil verify rebuilt AuxKC failed: \(kmVerify.stderr)")
-            }
-            let verifiedEntries = try parsePrelinkInfoEntries(from: kmVerify.stdout)
-            let verifiedIDs = Set(verifiedEntries.map { $0.bundleID })
-            guard verifiedIDs.contains(garnetBundleID), verifiedIDs.contains(accelBundleID) else {
-                throw SystemInstallError.kmutilFailed("Rebuilt AuxKC missing \(garnetBundleID) or \(accelBundleID)")
-            }
-            for fk in foreignKexts where !verifiedIDs.contains(fk.bundleID) {
-                throw SystemInstallError.kmutilFailed("Rebuilt AuxKC dropped foreign kext \(fk.bundleID)")
-            }
-
+            mutatedAuxKC = true
             try replaceItem(from: tmpAuxURL, to: auxURL)
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: auxURL.path)
             if !isSandbox && env.effectiveUID == 0 {
@@ -1753,10 +1878,14 @@ public enum SystemDiskInstaller {
             }
             diagnostics.append("Atomically installed verified AuxKC at \(auxKCPath)")
         } catch let err as SystemInstallError {
-            rollbackAux()
+            if mutatedAuxKC {
+                restoreJournaledItem(target: auxURL, backup: hadExistingAux ? auxBackupURL : nil, isSandbox: isSandbox, env: env)
+            }
             throw err
         } catch {
-            rollbackAux()
+            if mutatedAuxKC {
+                restoreJournaledItem(target: auxURL, backup: hadExistingAux ? auxBackupURL : nil, isSandbox: isSandbox, env: env)
+            }
             throw SystemInstallError.transactionFailed("\(error)")
         }
 
@@ -2096,12 +2225,115 @@ public enum SystemDiskInstaller {
 
     private static func replaceItem(from src: URL, to dst: URL) throws {
         let fm = FileManager.default
-        try assertNotSymlink(url: dst)
-        if fm.fileExists(atPath: dst.path) {
-            try fm.removeItem(at: dst)
+        var srcSt = stat()
+        guard lstat(src.path, &srcSt) == 0 else {
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(errno),
+                userInfo: [NSLocalizedDescriptionKey: "Source missing for replaceItem: \(src.path)"]
+            )
         }
-        try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try fm.copyItem(at: src, to: dst)
+        try assertNotSymlink(url: dst)
+        let parent = dst.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let tmp = parent.appendingPathComponent(".\(dst.lastPathComponent).garnet-stage-\(UUID().uuidString)")
+        do {
+            try fm.copyItem(at: src, to: tmp)
+            try assertNotSymlink(url: dst)
+            var dstSt = stat()
+            if lstat(dst.path, &dstSt) != 0 {
+                try fm.moveItem(at: tmp, to: dst)
+                return
+            }
+            #if canImport(Darwin)
+            do {
+                _ = try fm.replaceItemAt(
+                    dst,
+                    withItemAt: tmp,
+                    backupItemName: nil,
+                    options: [.usingNewMetadataOnly]
+                )
+                return
+            } catch {
+                guard fm.fileExists(atPath: tmp.path) else { throw error }
+            }
+            #endif
+            var dstCheck = stat()
+            if lstat(dst.path, &dstCheck) != 0 {
+                try fm.moveItem(at: tmp, to: dst)
+                return
+            }
+            let oldTmp = parent.appendingPathComponent(".\(dst.lastPathComponent).garnet-old-\(UUID().uuidString)")
+            try fm.moveItem(at: dst, to: oldTmp)
+            do {
+                try fm.moveItem(at: tmp, to: dst)
+            } catch {
+                try? fm.moveItem(at: oldTmp, to: dst)
+                throw error
+            }
+            try? fm.removeItem(at: oldTmp)
+        } catch {
+            if fm.fileExists(atPath: tmp.path) {
+                try? fm.removeItem(at: tmp)
+            }
+            throw error
+        }
+    }
+
+    private static func restoreJournaledItem(
+        target: URL,
+        backup: URL?,
+        isSandbox: Bool,
+        env: HostEnvironment
+    ) {
+        let fm = FileManager.default
+        if let bak = backup {
+            var bakSt = stat()
+            guard lstat(bak.path, &bakSt) == 0 else { return }
+            do {
+                try replaceItem(from: bak, to: target)
+            } catch {
+                return
+            }
+            let isAuxKC = (target.lastPathComponent == "AuxiliaryKernelExtensions.kc")
+            if isAuxKC {
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+            }
+            if !isSandbox && env.effectiveUID == 0 {
+                let p = target.path
+                let isBundle = p.hasSuffix(".kext") || p.hasSuffix(".bundle") || p.hasSuffix(".driver")
+                let isLaunchPlist = (p.hasPrefix("\(launchDaemonsDir)/") || p.hasPrefix("\(GarnetPaths.launchAgentsDir)/"))
+                    && p.hasSuffix(".plist")
+                if isAuxKC {
+                    _ = env.runner.run("/usr/sbin/chown", ["root:wheel", p])
+                    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: p)
+                } else if isBundle {
+                    _ = env.runner.run("/usr/sbin/chown", ["-R", "root:wheel", p])
+                    _ = env.runner.run("/bin/chmod", ["-R", "go-w,a+rX", p])
+                    if target.lastPathComponent == GarnetPaths.vaDriverBundleName {
+                        try? enforceVADriverPermissions(at: target)
+                    }
+                } else if isLaunchPlist {
+                    _ = env.runner.run("/usr/sbin/chown", ["root:wheel", p])
+                    try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: p)
+                } else if p == GarnetPaths.spvCacheDir {
+                    _ = env.runner.run("/usr/sbin/chown", ["-hR", "nobody:nobody", p])
+                    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: p)
+                } else if p == GarnetPaths.xlateDumpDir {
+                    _ = env.runner.run("/usr/sbin/chown", ["-R", "root:wheel", p])
+                    try? fm.setAttributes([.posixPermissions: 0o1777], ofItemAtPath: p)
+                } else if p.hasPrefix("/Library/") || p.hasPrefix("/usr/local/") || p.hasPrefix("/etc/") {
+                    _ = env.runner.run("/usr/sbin/chown", ["-R", "root:wheel", p])
+                }
+            }
+        } else {
+            var targetSt = stat()
+            guard lstat(target.path, &targetSt) == 0,
+                  (targetSt.st_mode & S_IFMT) != S_IFLNK else {
+                return
+            }
+            try? fm.removeItem(at: target)
+        }
     }
 
     private static func activeConsoleUIDForUninstall(env: HostEnvironment) -> UInt32? {
@@ -2163,9 +2395,6 @@ public enum SystemDiskInstaller {
     private static func writeDataReplacingItem(_ data: Data, to dst: URL) throws {
         let fm = FileManager.default
         try assertNotSymlink(url: dst)
-        if fm.fileExists(atPath: dst.path) {
-            try fm.removeItem(at: dst)
-        }
         try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: dst, options: .atomic)
     }
