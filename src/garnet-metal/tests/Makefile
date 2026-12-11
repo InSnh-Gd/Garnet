@@ -7,6 +7,9 @@ REPO_ROOT := ../../..
 CFLAGS := -std=c11 -D_GNU_SOURCE -D_DARWIN_C_SOURCE -Wall -Wextra -Werror -O1 -g \
   -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
   -I$(SRC) -I$(KEXT_SRC)
+ifneq ($(VK_INCLUDE),)
+CFLAGS := -I$(VK_INCLUDE) $(CFLAGS)
+endif
 LDFLAGS := -lm -ldl -lpthread
 
 PM4_SRCS  := $(SRC)/pm4/gm_pm4_shader_cache.c $(SRC)/pm4/gm_pm4_compute.c $(SRC)/pm4/gm_pm4_ws2d.c
@@ -26,6 +29,7 @@ CORE_TESTS := \
   test-core-memory-managed \
   test-core-pipeline-core \
   test-core-pipeline-wmma \
+  test-core-res-sync \
   test-core-sdma-blit \
   test-core-shader-object \
   test-core-shader-xlate \
@@ -84,7 +88,8 @@ NOARG_TESTS := \
   test-workgroup-spec \
   test-xlate-v4 \
   test-xlate-v4-bind \
-  test-xlate-v4-vulkan
+  test-xlate-v4-vulkan \
+  test-xlate-v5
 
 SRCDIR_TESTS := \
   test-fencewait \
@@ -126,7 +131,8 @@ CORE_LINK_TESTS := \
   test-workgroup-spec \
   test-xlate-fallback \
   test-xlate-v4 \
-  test-xlate-v4-bind
+  test-xlate-v4-bind \
+  test-xlate-v5
 
 ALL_C_BINS := $(addprefix $(BUILD)/,$(CORE_TESTS) $(NOARG_TESTS) $(SRCDIR_TESTS) $(ASSEMBLED_TESTS))
 
@@ -224,6 +230,7 @@ $(BUILD)/test-radv-v021: ../garnet_radv_v021_pure.h ../garnet_mtl4_pure.h ../gar
 $(BUILD)/test-dispflip: ../garnet_scanout_flip_pure.h
 $(BUILD)/test-hdr-pq: ../garnet_hdr_pq.h
 $(BUILD)/test-airr-synth: ../garnet_airr_synth.h
+$(BUILD)/test-xlate-v5: ../garnet_xlate_v5.h ../garnet_xlate_v4.h ../garnet_xlate_v4_bind.h
 
 $(BUILD)/rt-sbt-smoke.%.spv: rt-sbt-smoke.% | $(BUILD)
 	glslangValidator -V --target-env vulkan1.2 "$<" -o "$@"

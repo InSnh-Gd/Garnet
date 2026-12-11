@@ -558,6 +558,25 @@ static inline bool gm_vs_idle_flush_should_run(bool is_ioaccel_shared_vram,
     return capture_active || explicit_readback;
 }
 
+/* Returns true when an IOAccelResource2 sync_seed observed an external GPU or CPU write
+ * (SDMA pageon completed, synced IOSurface seed changed, or remote timeline fence changed),
+ * requiring consumer L2 invalidation / layout barrier while keeping unchanged read-after-read free. */
+static inline bool gm_ioaccel_sync_did_external_write(bool did_pageon,
+                                                      uint32_t prev_seed,
+                                                      uint32_t synced_seed,
+                                                      uint64_t prev_token,
+                                                      uint64_t prev_val,
+                                                      uint64_t out_token,
+                                                      uint64_t out_val) {
+    if (did_pageon) return true;
+    if (synced_seed != prev_seed) return true;
+    if (out_token != 0ull && out_val != 0ull &&
+        (out_token != prev_token || out_val != prev_val)) {
+        return true;
+    }
+    return false;
+}
+
 #ifdef __cplusplus
 }
 #endif

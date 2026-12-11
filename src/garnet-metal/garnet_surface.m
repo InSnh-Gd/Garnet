@@ -84,9 +84,13 @@ GARNET_INTERNAL void rdna4_shadow_fence_release(uint64_t exportToken) {
 GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed_ex(RDNA4Texture *tex,
                                                     BOOL skipPageon,
                                                     VkSemaphore *outWaitSem,
-                                                    uint64_t *outWaitVal) {
+                                                    uint64_t *outWaitVal,
+                                                    BOOL *outDidPageon,
+                                                    BOOL *outExternalWrite) {
     if (outWaitSem) *outWaitSem = VK_NULL_HANDLE;
     if (outWaitVal) *outWaitVal = 0ull;
+    if (outDidPageon) *outDidPageon = NO;
+    if (outExternalWrite) *outExternalWrite = NO;
     if (!tex) return NO;
     RDNA4Texture *root = tex;
     while (root && root->_parentTex) root = root->_parentTex;
@@ -96,6 +100,12 @@ GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed_ex(RDNA4Texture *tex,
         return NO;
     }
     if (!gm_surface_ensure_init() || !g_radvRdna4nCall) return NO;
+
+    const uint32_t prevSeed = atomic_load_explicit(&root->_iosLastSeed, memory_order_acquire);
+    pthread_mutex_lock(&g_surfMu);
+    const uint64_t prevToken = root->_ioAccelSyncFenceToken;
+    const uint64_t prevVal = root->_ioAccelSyncFenceVal;
+    pthread_mutex_unlock(&g_surfMu);
 
     const uint32_t curSeed = (uint32_t)IOSurfaceGetSeed(root->_ios);
     struct rdna4n_ioaccel_res_sync_in in;
@@ -130,6 +140,13 @@ GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed_ex(RDNA4Texture *tex,
         pthread_mutex_unlock(&g_surfMu);
         return NO;
     }
+
+    const BOOL didPageon = ((out.flags & RDNA4N_IOACCEL_SYNC_F_PAGEON_DONE) != 0u) ? YES : NO;
+    const BOOL externalWrite = gm_ioaccel_sync_did_external_write(
+        didPageon ? true : false, prevSeed, out.synced_seed,
+        prevToken, prevVal, out.fence_export_token, out.fence_value) ? YES : NO;
+    if (outDidPageon) *outDidPageon = didPageon;
+    if (outExternalWrite) *outExternalWrite = externalWrite;
 
     atomic_store_explicit(&root->_iosLastSeed, out.synced_seed, memory_order_release);
 
@@ -187,7 +204,7 @@ GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed_ex(RDNA4Texture *tex,
 GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed(RDNA4Texture *tex,
                                                  VkSemaphore *outWaitSem,
                                                  uint64_t *outWaitVal) {
-    return rdna4_ioaccel_res_sync_seed_ex(tex, NO, outWaitSem, outWaitVal);
+    return rdna4_ioaccel_res_sync_seed_ex(tex, NO, outWaitSem, outWaitVal, NULL, NULL);
 }
 
 GARNET_INTERNAL BOOL rdna4_ioaccel_res_publish_write(RDNA4Texture *tex,
@@ -1710,13 +1727,14 @@ static bool gm_scanout_hdr_record_compute_pq(VkCommandBuffer cmd, VkBuffer src, 
                                              int slot, VkBuffer dstBuf, uint32_t w, uint32_t h,
                                              uint32_t dstPitch, uint32_t srcBpr,
                                              garnet_colorspace_t cs, garnet_scan_action_t action,
-                                             float refWhiteNits) {
+                                             float refWhiteNits, uint32_t hdrActive) {
     if (slot < 0 || slot >= (int)RDNA4N_SCAN_MAX_SLOTS || src == VK_NULL_HANDLE ||
         dstBuf == VK_NULL_HANDLE || srcOffset > UINT32_MAX) {
         return false;
     }
     garnet_hdr_pq_pc_t pc;
-    if (!garnet_hdr_pq_fill_pc(&pc, action, cs, w, h, srcBpr, dstPitch, (uint32_t)srcOffset, refWhiteNits))
+    if (!garnet_hdr_pq_fill_pc_ex(&pc, action, cs, w, h, srcBpr, dstPitch, (uint32_t)srcOffset,
+                                  refWhiteNits, hdrActive))
         return false;
     if (!gm_scanout_hdr_ensure_pipeline())
         return false;
@@ -2696,6 +2714,7 @@ static bool gm_scanout_compute_from_vs_vram(uint32_t sid, uint32_t surfFourcc,
                                             uint32_t dstPitch, uint32_t srcBpr,
                                             garnet_colorspace_t cs,
                                             garnet_scan_action_t action,
+                                            uint32_t hdrActive,
                                             VkBuffer scratchBuf, VkBuffer dstBuf) {
     if (!garnet_scan_action_uses_compute(action))
         return false;
@@ -2705,7 +2724,8 @@ static bool gm_scanout_compute_from_vs_vram(uint32_t sid, uint32_t surfFourcc,
     if (srcBpp == 0u || (scratchPitch % srcBpp) != 0u) return false;
     if (!gm_scanout_hdr_ensure_pipeline()) return false;
     garnet_hdr_pq_pc_t pcCheck;
-    if (!garnet_hdr_pq_fill_pc(&pcCheck, action, cs, pw, ph, scratchPitch, dstPitch, 0u, g_scanHdr.ref_white_nits))
+    if (!garnet_hdr_pq_fill_pc_ex(&pcCheck, action, cs, pw, ph, scratchPitch, dstPitch, 0u,
+                                  g_scanHdr.ref_white_nits, hdrActive))
         return false;
 
     VkImage optImg = VK_NULL_HANDLE;
@@ -2811,7 +2831,7 @@ static bool gm_scanout_compute_from_vs_vram(uint32_t sid, uint32_t surfFourcc,
         }
         recorded = gm_scanout_hdr_record_compute_pq(
             cmd, scratchBuf, 0u, slotIdx, dstBuf, pw, ph, dstPitch, scratchPitch,
-            cs, action, g_scanHdr.ref_white_nits);
+            cs, action, g_scanHdr.ref_white_nits, hdrActive);
     }, NULL);
     gm_vs_cache_put(&g_vsCache, vsId);
     return (ran && recorded);
@@ -2824,6 +2844,7 @@ static bool gm_scanout_compute_pq_surface_to_slot(IOSurfaceRef surf, uint32_t si
                                                   uint32_t dstPitch, uint32_t srcBpr,
                                                   size_t allocSz, garnet_colorspace_t cs,
                                                   garnet_scan_action_t action,
+                                                  uint32_t hdrActive,
                                                   VkBuffer scratchBuf, VkBuffer dstBuf,
                                                   BOOL *unresolved) {
     const size_t srcBytes = (size_t)srcBpr * (size_t)ph;
@@ -2840,7 +2861,7 @@ static bool gm_scanout_compute_pq_surface_to_slot(IOSurfaceRef surf, uint32_t si
             BOOL ran = rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
                 recorded = gm_scanout_hdr_record_compute_pq(
                     cmd, stgBuf, stgOff, slotIdx, dstBuf, pw, ph, dstPitch, stagingBpr,
-                    cs, action, g_scanHdr.ref_white_nits);
+                    cs, action, g_scanHdr.ref_white_nits, hdrActive);
             }, unresolved);
             if (ran && recorded) return true;
             if (unresolved && *unresolved) {
@@ -2850,7 +2871,7 @@ static bool gm_scanout_compute_pq_surface_to_slot(IOSurfaceRef surf, uint32_t si
         }
     }
     if (gm_scanout_compute_from_vs_vram(sid, surfFourcc, slotIdx, pw, ph, dstPitch, srcBpr, cs, action,
-                                        scratchBuf, dstBuf)) {
+                                        hdrActive, scratchBuf, dstBuf)) {
         return true;
     }
 
@@ -2865,7 +2886,7 @@ static bool gm_scanout_compute_pq_surface_to_slot(IOSurfaceRef surf, uint32_t si
             BOOL ran = rdna4_oneshot(NULL, ^(VkCommandBuffer cmd) {
                 recorded = gm_scanout_hdr_record_compute_pq(
                     cmd, srcBuf, 0u, slotIdx, dstBuf, pw, ph, dstPitch, srcBpr,
-                    cs, action, g_scanHdr.ref_white_nits);
+                    cs, action, g_scanHdr.ref_white_nits, hdrActive);
             }, NULL);
             ok = (ran && recorded);
             gm_scanout_release_host_buf(impIdx);
@@ -3131,13 +3152,14 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
     const uint32_t ph = g_scan.ph;
     const uint32_t pitch = g_scan.pitch;
     const uint32_t gen = g_scan.gen;
+    const uint32_t hdrActive = g_scan.hdr_active;
     pthread_mutex_unlock(&g_scanMu);
 
     BOOL unresolved = NO;
     const bool copied = wantCompute
         ? gm_scanout_compute_pq_surface_to_slot(surf, sid, surfFourcc, staging, stagingBpr, slotIdx,
                                                 pw, ph, pitch, surfBpr, surfAlloc, surfCs,
-                                                action, scratchBuf, dstBuf, &unresolved)
+                                                action, hdrActive, scratchBuf, dstBuf, &unresolved)
         : gm_scanout_copy_surface_to_slot(surf, sid, surfFourcc, staging, stagingBpr,
                                           pw, ph, pitch, surfAlloc, dstBuf, dstMem, &unresolved);
 
@@ -3530,6 +3552,7 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
     const uint32_t ph = g_scan.ph;
     const uint32_t pitch = g_scan.pitch;
     const uint32_t gen = g_scan.gen;
+    const uint32_t hdrActive = g_scan.hdr_active;
     pthread_mutex_unlock(&g_scanMu);
 
     garnet_hdr_pq_pc_t compPc = {0};
@@ -3540,7 +3563,8 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
         if (slotIdx < 0 || slotIdx >= (int)RDNA4N_SCAN_MAX_SLOTS ||
             dstBuf == VK_NULL_HANDLE ||
             (!useImgCompute && scratchBuf == VK_NULL_HANDLE) ||
-            !garnet_hdr_pq_fill_pc(&compPc, action, surfCs, pw, ph, scratchPitch, pitch, 0u, g_scanHdr.ref_white_nits) ||
+            !garnet_hdr_pq_fill_pc_ex(&compPc, action, surfCs, pw, ph, scratchPitch, pitch, 0u,
+                                      g_scanHdr.ref_white_nits, hdrActive) ||
             !pipeOk) {
             /* Fail closed before recording any GPU copy into scratchBuf or dstBuf. */
             rdna4_scanout_cancel_slot(slotIdx);

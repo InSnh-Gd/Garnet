@@ -1999,6 +1999,21 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
     });
 }
 
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(id)d
+                                                               options:(MTLPipelineOption)options
+                                                            reflection:(MTLRenderPipelineReflection **)refl
+                                                                 error:(NSError **)err {
+    return rdna4_tile_device_new_pipeline(self, d, (NSUInteger)options, refl, err);
+}
+
+- (void)newRenderPipelineStateWithTileDescriptor:(id)d
+                                         options:(MTLPipelineOption)options
+                               completionHandler:(void (^)(id<MTLRenderPipelineState>, MTLRenderPipelineReflection *, NSError *))handler {
+    rdna4_tile_device_new_pipeline_async(self, d, (NSUInteger)options, ^(id pso, id refl, NSError *err) {
+        if (handler) handler((id<MTLRenderPipelineState>)pso, (MTLRenderPipelineReflection *)refl, err);
+    });
+}
+
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {
     MTLComputePipelineDescriptor *d = [MTLComputePipelineDescriptor new];
     d.computeFunction = fn;

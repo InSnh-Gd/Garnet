@@ -933,6 +933,10 @@ GARNET_INTERNAL BOOL rdna4_mtl4_lookup_tensor_ml_info(
 - (MTLStorageMode)storageMode { return [_backing storageMode]; }
 - (MTLHazardTrackingMode)hazardTrackingMode { return [_backing hazardTrackingMode]; }
 - (MTLResourceOptions)resourceOptions { return [_backing resourceOptions]; }
+- (NSUInteger)unfilteredResourceOptions { return [_backing resourceOptions]; }
+- (BOOL)isComplete { return [_backing isComplete]; }
+- (BOOL)isWriteComplete { return [_backing isWriteComplete]; }
+- (void)waitUntilComplete { [_backing waitUntilComplete]; }
 - (nullable id<MTLHeap>)heap { return [_backing heap]; }
 - (NSUInteger)heapOffset { return self.heap ? [_backing heapOffset] + _offset : 0; }
 - (NSUInteger)allocatedSize { return _view ? 0 : [_backing allocatedSize]; }

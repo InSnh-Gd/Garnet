@@ -1141,6 +1141,11 @@ static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_sample_locations_en(VkCommandBuffer
     g_mock->so_sample_locations_enable_calls++;
     g_mock->last_so_sample_locations_enable = e;
 }
+static VKAPI_ATTR void VKAPI_CALL mv_cmd_resolve_image(
+    VkCommandBuffer c, VkImage src, VkImageLayout srcLay, VkImage dst, VkImageLayout dstLay,
+    uint32_t regionCount, const VkImageResolve *regions) {
+    (void)c; (void)src; (void)srcLay; (void)dst; (void)dstLay; (void)regionCount; (void)regions;
+}
 static VKAPI_ATTR void VKAPI_CALL mv_cmd_set_cull_mode(VkCommandBuffer c, VkCullModeFlags m) {
     (void)c; (void)m;
     g_mock->so_cull_mode_calls++;
@@ -1157,6 +1162,8 @@ static PFN_vkVoidFunction VKAPI_CALL mv_get_dev_proc_addr(VkDevice d, const char
         return (PFN_vkVoidFunction)mv_cmd_set_line_width;
     if (strcmp(name, "vkCmdSetSampleLocationsEnableEXT") == 0)
         return (PFN_vkVoidFunction)mv_cmd_set_sample_locations_en;
+    if (strcmp(name, "vkCmdResolveImage") == 0)
+        return (PFN_vkVoidFunction)mv_cmd_resolve_image;
     if (strcmp(name, "vkCmdSetDepthBias") == 0)
         return (PFN_vkVoidFunction)mv_cmd_set_depth_bias;
     if (strcmp(name, "vkCmdSetBlendConstants") == 0)

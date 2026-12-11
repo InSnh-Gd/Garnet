@@ -1227,7 +1227,7 @@ static void test_source_pins(void) {
     if (pipes) {
         CHECK(strstr(pipes, "#define RDNA4_HEAVY_COMPUTE_SPV_BYTES (1u << 20)") != NULL &&
               strstr(pipes, "static pthread_mutex_t rdna4_heavy_compute_pipe_mu = PTHREAD_MUTEX_INITIALIZER;") != NULL &&
-              strstr(pipes, "rdna4_create_compute_pipeline_guarded(RDNA4R.dev, pc, &ci, _spv.length, &p)") != NULL,
+              strstr(pipes, "rdna4_create_compute_pipeline_guarded(RDNA4R.dev, pc, &ci, spv.length, &p)") != NULL,
               "R7: garnet_compute_pipelines serializes >=1 MiB compute vkCreateComputePipelines via leaf mutex");
         free(pipes);
     }
@@ -1579,6 +1579,53 @@ static void test_mlas_runtime_and_rt_pipeline_gate(void) {
 #endif
 }
 
+static void test_ift_m2v_abi_v3(void) {
+    rdna4rtr_ift_reflection_t r;
+    const char *m2v_json =
+        "{\"intersection_function_tables\":{\"abi_version\":3,\"header_words\":2,"
+        "\"tables\":[],\"handles\":[{\"handle_id\":2,\"symbol\":\"__intersection__tri\",\"kind\":\"TriangleAnyHit\"}]}}";
+    CHECK(rdna4rtr_parse_ift_json(m2v_json, strlen(m2v_json), &r) == RDNA4RTR_OK &&
+          r.present == 1u && r.abi_version == RDNA4RTR_IFT_ABI_VERSION_M2V &&
+          r.header_words == RDNA4RTR_IFT_HEADER_WORDS_M2V && r.handle_count == 1u &&
+          r.max_handle_id == 2u,
+          "M2V ABI v3 IFT reflection JSON accepted");
+    rdna4rtr_ift_refl_destroy(&r);
+
+    rdna4rtr_ift_table_t t;
+    CHECK(rdna4rtr_ift_init_with_abi(&t, 4u, 3u, RDNA4RTR_IFT_ABI_VERSION_M2V) == RDNA4RTR_OK,
+          "M2V ABI v3 IFT init");
+    CHECK(rdna4rtr_ift_buffer_words_for_abi(4u, RDNA4RTR_IFT_ABI_VERSION_M2V) == 6u,
+          "M2V ABI v3 buffer words = 2 header + slot_count");
+    CHECK(rdna4rtr_ift_set_function(&t, 0u, 1u, RDNA4RTR_IFT_KIND_BOUNDING_BOX) == RDNA4RTR_ERR_INVALID,
+          "M2V ABI v3 rejects reserved handle 1 as linked function");
+    CHECK(rdna4rtr_ift_set_function(&t, 0u, 2u, RDNA4RTR_IFT_KIND_BOUNDING_BOX) == RDNA4RTR_OK,
+          "M2V slot 0 -> linked handle 2");
+    CHECK(rdna4rtr_ift_set_opaque_triangle_range_ex(&t, 1u, 1u, RDNA4RTR_SIG_NONE, 0) == RDNA4RTR_OK &&
+          rdna4rtr_ift_get_handle(&t, 1u) == RDNA4RTR_IFT_HANDLE_OPAQUE_TRI,
+          "M2V opaque triangle slot writes RESERVED_WORD (1)");
+    CHECK(rdna4rtr_ift_set_function(&t, 2u, 3u, RDNA4RTR_IFT_KIND_CURVE) == RDNA4RTR_OK,
+          "M2V slot 2 -> linked handle 3");
+
+    uint32_t w[8] = {0};
+    size_t written = 0u;
+    CHECK(rdna4rtr_ift_encode(&t, w, 8u, &written) == RDNA4RTR_OK && written == 6u,
+          "M2V encode writes 6 words");
+    CHECK(w[0] == 1u && w[1] == 4u && w[2] == 2u && w[3] == 1u && w[4] == 3u && w[5] == 0u,
+          "M2V header [present=1, size=4] + entries [2, 1, 3, 0]");
+
+    rdna4rtr_ift_dispatch_result_t dr;
+    rdna4rtr_ift_simulate_dispatch_abi(w, written, RDNA4RTR_IFT_ABI_VERSION_M2V, 1, 0u, 0u, 0, 1, &dr);
+    CHECK(dr.handle_id == 2u && dr.action == RDNA4RTR_DISPATCH_CALL_HANDLE, "M2V slot 0 calls handle 2");
+    rdna4rtr_ift_simulate_dispatch_abi(w, written, RDNA4RTR_IFT_ABI_VERSION_M2V, 1, 1u, 0u, 0, 0, &dr);
+    CHECK(dr.handle_id == 1u && dr.action == RDNA4RTR_DISPATCH_CONFIRM_TRIANGLE,
+          "M2V slot 1 (RESERVED_WORD=1) confirms triangle");
+    rdna4rtr_ift_simulate_dispatch_abi(w, written, RDNA4RTR_IFT_ABI_VERSION_M2V, 1, 3u, 0u, 0, 0, &dr);
+    CHECK(dr.handle_id == 0u && dr.action == RDNA4RTR_DISPATCH_SKIP_AABB,
+          "M2V empty slot 3 (NULL_WORD=0) skips candidate");
+
+    rdna4rtr_ift_destroy(&t);
+}
+
 int main(void) {
     test_capabilities_and_footnote10();
     test_as_reflection_json();
@@ -1591,6 +1638,7 @@ int main(void) {
     test_wave3_motion_runtime_table_and_ift();
     test_sbt_size_and_absolute_alignment();
     test_mlas_runtime_and_rt_pipeline_gate();
+    test_ift_m2v_abi_v3();
     test_source_pins();
     printf("test-rt-runtime: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

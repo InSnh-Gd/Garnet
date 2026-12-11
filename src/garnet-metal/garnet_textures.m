@@ -215,7 +215,6 @@ GARNET_INTERNAL VkResult rdna4_create_image_view(const VkImageViewCreateInfo *ci
     return RDNA4R.coreDev.vk.create_image_view(RDNA4R.dev, &localCi, NULL, out);
 }
 
-static void gm_ioaccel_vram_note_tex_written(RDNA4Texture *root);
 static void gm_ioaccel_vram_note_tex_layout(RDNA4Texture *root, VkImageLayout layout);
 
 GARNET_INTERNAL void rdna4_tex_mark_written(RDNA4Texture *tex) {
@@ -299,19 +298,21 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
         if (root->_ioAccelVramCached) {
             rdna4_ioaccel_vram_sync_tex_state(root);
         }
-        if (root->_layout == VK_IMAGE_LAYOUT_GENERAL && !root->_writtenDirty) {
+        const bool hicDirty = atomic_exchange_explicit(&root->_hicHostDirty, false, memory_order_acq_rel);
+        if (root->_layout == VK_IMAGE_LAYOUT_GENERAL && !root->_writtenDirty && !hicDirty) {
             tex->_layout = VK_IMAGE_LAYOUT_GENERAL;
             return;
         }
         if (RDNA4R.coreDev.vk.cmd_pipeline_barrier) {
             const BOOL fromPreinit = (root->_layout == VK_IMAGE_LAYOUT_PREINITIALIZED);
+            const BOOL hostWrite = (fromPreinit || hicDirty) ? YES : NO;
             const BOOL flushGpuWrites = !fromPreinit || root->_ioAccelSharedVram;
-            VkAccessFlags srcAccess = fromPreinit ? VK_ACCESS_HOST_WRITE_BIT : 0u;
+            VkAccessFlags srcAccess = hostWrite ? VK_ACCESS_HOST_WRITE_BIT : 0u;
             if (flushGpuWrites) {
                 srcAccess |= VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
                              VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
             }
-            VkPipelineStageFlags srcStage = fromPreinit ? VK_PIPELINE_STAGE_HOST_BIT : 0u;
+            VkPipelineStageFlags srcStage = hostWrite ? VK_PIPELINE_STAGE_HOST_BIT : 0u;
             if (flushGpuWrites) {
                 srcStage |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
             }
@@ -339,6 +340,9 @@ GARNET_INTERNAL void rdna4_tex_to(VkCommandBuffer cmd, RDNA4Texture *tex, VkImag
                 srcStage,
                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                 0u, 0u, NULL, 0u, NULL, 1u, &b);
+            if (hicDirty) {
+                (void)gm_vk_cmd_emit_hic_gl2_barrier(&RDNA4R.coreDev, cmd, false);
+            }
         }
         root->_layout = VK_IMAGE_LAYOUT_GENERAL;
         root->_layoutTracker.current_layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1490,7 +1494,7 @@ static uint32_t gm_ioaccel_vram_pressure_level(void) {
 static void gm_ioaccel_vram_entry_destroy_cb(void *ctx, const gm_ioaccel_vram_val_t *val) {
     (void)ctx;
     if (!val) return;
-    if (RDNA4R.ok) {
+    if (RDNA4R.ok && RDNA4R.dev != VK_NULL_HANDLE && !gm_vk_is_quarantined(&RDNA4R.coreDev)) {
         const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
         if (val->view != VK_NULL_HANDLE && vk->destroy_image_view) {
             vk->destroy_image_view(RDNA4R.dev, val->view, NULL);
@@ -1585,11 +1589,15 @@ static void gm_ios_staging_release_batch_async_cb(void *ctx,
     });
 }
 
-static void gm_ioaccel_vram_caches_atexit(void) {
+GARNET_INTERNAL void rdna4_ioaccel_vram_caches_drain(void) {
     atomic_store_explicit(&g_ioAccelReclaimShuttingDown, true, memory_order_release);
     if (g_ioAccelReclaimQ && dispatch_get_specific(kIOAccelReclaimQKey) == NULL) {
         dispatch_sync(g_ioAccelReclaimQ, ^{});
     }
+}
+
+static void gm_ioaccel_vram_caches_atexit(void) {
+    rdna4_ioaccel_vram_caches_drain();
 }
 
 static void gm_ioaccel_vram_caches_init_once(void) {
@@ -1619,7 +1627,7 @@ static void gm_ioaccel_vram_caches_ensure_init(void) {
     pthread_once(&g_ioAccelVramCachesOnce, gm_ioaccel_vram_caches_init_once);
 }
 
-static void gm_ioaccel_vram_note_tex_written(RDNA4Texture *root) {
+GARNET_INTERNAL void gm_ioaccel_vram_note_tex_written(RDNA4Texture *root) {
     if (!root || !root->_ioAccelVramCached || root->_mem.mem == VK_NULL_HANDLE) return;
     if (!atomic_load_explicit(&g_ioAccelVramCachesInited, memory_order_acquire)) return;
     (void)gm_ioaccel_vram_cache_note_write(&g_ioAccelVramCache, root->_mem.mem);
@@ -4360,8 +4368,19 @@ static void gm_ioaccel_vram_mem_retire_cb(void *arg) {
 - (BOOL)isSparse { return NO; }
 - (NSUInteger)firstMipmapInTail { return 0u; }
 - (NSUInteger)tailSizeInBytes { return 0u; }
-- (void)didModifyData {}
-- (BOOL)canGenerateMipmapLevels { return _levels > 1u; }
+- (void)didModifyData {
+    RDNA4Texture *root = self;
+    while (root->_parentTex) root = root->_parentTex;
+    if (root->_mem.devLocal || (root->_parentBuf && root->_parentBuf->_mem.devLocal)) {
+        gm_wc_sfence();
+    }
+    atomic_store_explicit(&root->_hicHostDirty, true, memory_order_release);
+    (void)gm_vk_note_hic_host_write(&RDNA4R.coreDev);
+    if ([root rdna4BufLinear] && root->_parentBuf && root->_parentBuf->_len > 0u) {
+        [root->_parentBuf didModifyRange:NSMakeRange(0u, root->_parentBuf->_len)];
+    }
+}
+- (BOOL)canGenerateMipmapLevels { return NO; }
 - (void)generateMipmapLevel:(NSUInteger)level slice:(NSUInteger)slice { (void)level; (void)slice; }
 - (uint32_t)swizzleKey { return _swizzlePacked; }
 - (NSUInteger)numFaces { return (_tt == MTLTextureTypeCube || _tt == MTLTextureTypeCubeArray) ? 6u : 1u; }
@@ -4377,5 +4396,10 @@ static void gm_ioaccel_vram_mem_retire_cb(void *arg) {
         }
     }
 }
-RDNA4_RESOURCE_SPI_CUSTOM_UID(rdna4_v4_texture_resource_id(self))
+- (gm_res_sync_t *)rdna4RootResSync {
+    RDNA4Texture *root = self;
+    while (root->_parentTex) root = root->_parentTex;
+    return &root->_resSync;
+}
+RDNA4_RESOURCE_SPI_CUSTOM(rdna4_v4_texture_resource_id(self), [self rdna4RootResSync])
 @end

@@ -26,6 +26,8 @@
 #import <OpenGL/CGLIOSurface.h>
 #import <OpenGL/gl3.h>
 #import <IOSurface/IOSurface.h>
+#import <objc/message.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -543,6 +545,50 @@ static BOOL test_msaa_mask_coverage_and_orient(void) {
                 "MSAA resolve upside-down! bottom=(%u,%u,%u) top=(%u,%u,%u)",
                 bot[0], bot[1], bot[2], top[0], top[1], top[2]);
 
+    /* 4. Multi-frame alternating MSAA late-resolve check (mimics double-buffered
+     *    viewport drag where AppleMetalOpenGLRenderer merges glBlitFramebuffer into the
+     *    already-started MSAA render pass via setColorResolveTexture:yInvert:atIndex:). */
+    GLuint resTexB = 0, resFboB = 0;
+    glGenTextures(1, &resTexB);
+    glBindTexture(GL_TEXTURE_2D, resTexB);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &resFboB);
+    glBindFramebuffer(GL_FRAMEBUFFER, resFboB);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, resTexB, 0);
+    TEST_ASSERT(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "resFboB incomplete");
+
+    const GLuint targetFbos[2] = { resFbo, resFboB };
+    for (int iter = 0; iter < 6; ++iter) {
+        const float rVal = (iter & 1) ? 0.0f : 1.0f;
+        const float bVal = (iter & 1) ? 1.0f : 0.0f;
+        const float gVal = (iter >= 3) ? 1.0f : 0.0f;
+        const float frameVerts[] = {
+            -1,-1, rVal,gVal,bVal,1,  1,-1, rVal,gVal,bVal,1,  -1, 1, rVal,gVal,bVal,1,
+             1,-1, rVal,gVal,bVal,1,  1, 1, rVal,gVal,bVal,1,  -1, 1, rVal,gVal,bVal,1,
+        };
+        glBufferData(GL_ARRAY_BUFFER, sizeof(frameVerts), frameVerts, GL_DYNAMIC_DRAW);
+        glBindFramebuffer(GL_FRAMEBUFFER, msFbo);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, msFbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, targetFbos[iter & 1]);
+        glBlitFramebuffer(0, 0, 64, 64, 0, 0, 64, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFbos[iter & 1]);
+        uint8_t fp[4] = {0};
+        glReadPixels(32, 32, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, fp);
+        const uint8_t wantR = rVal > 0.5f ? 255u : 0u;
+        const uint8_t wantG = gVal > 0.5f ? 255u : 0u;
+        const uint8_t wantB = bVal > 0.5f ? 255u : 0u;
+        TEST_ASSERT(abs((int)fp[0] - (int)wantR) <= 15 &&
+                    abs((int)fp[1] - (int)wantG) <= 15 &&
+                    abs((int)fp[2] - (int)wantB) <= 15,
+                    "MSAA late-resolve iter %d stale/dropped: got (%u,%u,%u) want (%u,%u,%u)",
+                    iter, fp[0], fp[1], fp[2], wantR, wantG, wantB);
+    }
+    glDeleteFramebuffers(1, &resFboB);
+    glDeleteTextures(1, &resTexB);
+
     glBindVertexArray(0);
     glDeleteBuffers(1, &vbo);
     glDeleteVertexArrays(1, &vao);
@@ -874,6 +920,103 @@ static BOOL test_gl21_compat_pointsize_and_logicop(void) {
     return YES;
 }
 
+static BOOL test_metal_resource_spi_completion(void) {
+    void *mh = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+    typedef id (*mtl_create_dev_fn)(void);
+    mtl_create_dev_fn createDev = (mtl_create_dev_fn)dlsym(
+        mh ? mh : RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+    TEST_ASSERT(createDev != NULL, "MTLCreateSystemDefaultDevice symbol missing");
+    id dev = createDev();
+    TEST_ASSERT(dev != nil, "MTLCreateSystemDefaultDevice returned nil");
+
+    id q = ((id (*)(id, SEL))objc_msgSend)(dev, sel_registerName("newCommandQueue"));
+    TEST_ASSERT(q != nil, "newCommandQueue returned nil");
+
+    id buf = ((id (*)(id, SEL, NSUInteger, NSUInteger))objc_msgSend)(
+        dev, sel_registerName("newBufferWithLength:options:"), (NSUInteger)4096u, (NSUInteger)0u);
+    TEST_ASSERT(buf != nil, "newBufferWithLength returned nil");
+
+    SEL selIsComplete = sel_registerName("isComplete");
+    SEL selIsWriteComplete = sel_registerName("isWriteComplete");
+    SEL selWaitComplete = sel_registerName("waitUntilComplete");
+    SEL selResOpts = sel_registerName("resourceOptions");
+    SEL selUnfilteredOpts = sel_registerName("unfilteredResourceOptions");
+    SEL selAliasAny = sel_registerName("doesAliasAnyResources:count:");
+    SEL selAliasAll = sel_registerName("doesAliasAllResources:count:");
+
+    NSUInteger ro = ((NSUInteger (*)(id, SEL))objc_msgSend)(buf, selResOpts);
+    NSUInteger uro = ((NSUInteger (*)(id, SEL))objc_msgSend)(buf, selUnfilteredOpts);
+    TEST_ASSERT(uro == ro, "unfilteredResourceOptions (0x%lx) != resourceOptions (0x%lx)",
+                (unsigned long)uro, (unsigned long)ro);
+
+    const id __unsafe_unretained selfArr[1] = { buf };
+    BOOL aliasAny = ((BOOL (*)(id, SEL, const id __unsafe_unretained *, NSUInteger))objc_msgSend)(
+        buf, selAliasAny, selfArr, 1u);
+    BOOL aliasAll = ((BOOL (*)(id, SEL, const id __unsafe_unretained *, NSUInteger))objc_msgSend)(
+        buf, selAliasAll, selfArr, 1u);
+    TEST_ASSERT(aliasAny && aliasAll, "doesAlias{Any,All}Resources failed for self");
+
+    BOOL c0 = ((BOOL (*)(id, SEL))objc_msgSend)(buf, selIsComplete);
+    BOOL wc0 = ((BOOL (*)(id, SEL))objc_msgSend)(buf, selIsWriteComplete);
+    TEST_ASSERT(c0 && wc0, "fresh buffer should be complete (c=%d wc=%d)", c0, wc0);
+
+    id cb = ((id (*)(id, SEL))objc_msgSend)(q, sel_registerName("commandBuffer"));
+    TEST_ASSERT(cb != nil, "commandBuffer returned nil");
+    id blit = ((id (*)(id, SEL))objc_msgSend)(cb, sel_registerName("blitCommandEncoder"));
+    TEST_ASSERT(blit != nil, "blitCommandEncoder returned nil");
+    ((void (*)(id, SEL, id, NSRange, uint8_t))objc_msgSend)(
+        blit, sel_registerName("fillBuffer:range:value:"), buf, NSMakeRange(0, 4096), (uint8_t)0x5Au);
+    ((void (*)(id, SEL))objc_msgSend)(blit, sel_registerName("endEncoding"));
+
+    BOOL c1 = ((BOOL (*)(id, SEL))objc_msgSend)(buf, selIsComplete);
+    BOOL wc1 = ((BOOL (*)(id, SEL))objc_msgSend)(buf, selIsWriteComplete);
+    TEST_ASSERT(!c1 && !wc1,
+                "uncommitted CB buffer must report !isComplete && !isWriteComplete (c=%d wc=%d)",
+                c1, wc1);
+
+    ((void (*)(id, SEL))objc_msgSend)(cb, sel_registerName("commit"));
+    ((void (*)(id, SEL))objc_msgSend)(buf, selWaitComplete);
+
+    BOOL c2 = ((BOOL (*)(id, SEL))objc_msgSend)(buf, selIsComplete);
+    BOOL wc2 = ((BOOL (*)(id, SEL))objc_msgSend)(buf, selIsWriteComplete);
+    TEST_ASSERT(c2 && wc2, "buffer after waitUntilComplete must be complete (c=%d wc=%d)", c2, wc2);
+
+    const uint8_t *ptr = ((const uint8_t *(*)(id, SEL))objc_msgSend)(
+        buf, sel_registerName("contents"));
+    TEST_ASSERT(ptr != NULL && ptr[0] == 0x5Au && ptr[4095] == 0x5Au,
+                "GPU fillBuffer result not visible after [buf waitUntilComplete] (0x%02x, 0x%02x)",
+                ptr ? ptr[0] : 0u, ptr ? ptr[4095] : 0u);
+
+    @autoreleasepool {
+        id cbAbort = ((id (*)(id, SEL))objc_msgSend)(q, sel_registerName("commandBuffer"));
+        id blit2 = ((id (*)(id, SEL))objc_msgSend)(cbAbort, sel_registerName("blitCommandEncoder"));
+        ((void (*)(id, SEL, id, NSRange, uint8_t))objc_msgSend)(
+            blit2, sel_registerName("fillBuffer:range:value:"), buf, NSMakeRange(0, 64), (uint8_t)0xAAu);
+        ((void (*)(id, SEL))objc_msgSend)(blit2, sel_registerName("endEncoding"));
+        TEST_ASSERT(!((BOOL (*)(id, SEL))objc_msgSend)(buf, selIsComplete),
+                    "aborted CB should hold buffer incomplete while live");
+    }
+    BOOL c3 = ((BOOL (*)(id, SEL))objc_msgSend)(buf, selIsComplete);
+    BOOL wc3 = ((BOOL (*)(id, SEL))objc_msgSend)(buf, selIsWriteComplete);
+    TEST_ASSERT(c3 && wc3, "buffer stuck incomplete after uncommitted CB teardown (c=%d wc=%d)",
+                c3, wc3);
+
+    Class texDescCls = objc_getClass("MTLTextureDescriptor");
+    if (texDescCls) {
+        id td = ((id (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger, BOOL))objc_msgSend)(
+            texDescCls, sel_registerName("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+            (NSUInteger)80u, (NSUInteger)16u, (NSUInteger)16u, YES);
+        id tex = td ? ((id (*)(id, SEL, id))objc_msgSend)(
+            dev, sel_registerName("newTextureWithDescriptor:"), td) : nil;
+        if (tex && [tex respondsToSelector:sel_registerName("canGenerateMipmapLevels")]) {
+            BOOL canMip = ((BOOL (*)(id, SEL))objc_msgSend)(
+                tex, sel_registerName("canGenerateMipmapLevels"));
+            TEST_ASSERT(!canMip, "canGenerateMipmapLevels unexpectedly returned YES");
+        }
+    }
+    return YES;
+}
+
 static void run_case(const char *name, BOOL ok) {
     if (ok) {
         g_passed++;
@@ -910,6 +1053,7 @@ int main(void) {
 
         [ctx makeCurrentContext];
         run_case("gl21_compat_pointsize_logicop", test_gl21_compat_pointsize_and_logicop());
+        run_case("metal_resource_spi_completion", test_metal_resource_spi_completion());
 
         printf("test-opengl-productivity: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;

@@ -45,6 +45,7 @@
     uint32_t _objExecWidth, _meshExecWidth;
     BOOL _objMultExecW, _meshMultExecW;
     BOOL _alphaToOne;
+    rdna4x_v5_runtime_facts_t _v5Facts;
 }
 - (instancetype)initWithDevice:(id)dev meshDescriptor:(id)d options:(NSUInteger)options error:(NSError **)err;
 - (BOOL)rdna4IsMeshPipeline;
@@ -1061,8 +1062,54 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
     NSData *osd = nil, *msd = nil, *fsd = nil;
     NSDictionary *mo_ = nil, *mm_ = nil, *mf_ = nil, *preF = nil;
     NSError *te = nil;
+    BOOL v5MeshOk = NO;
+    if (!emul && rdna4x_v5_ensure_xlib() != NULL) {
+        NSData *v5MetaData = nil;
+        NSError *v5Err = nil;
+        if (rdna4x_v5_translate_mesh_pipeline(d,
+                                              _hasObject ? objFn : nil, _hasObject ? rdna4_lk_for(objFn) : nil,
+                                              meshFn, rdna4_lk_for(meshFn),
+                                              _hasFrag ? fragFn : nil, _hasFrag ? rdna4_lk_for(fragFn) : nil,
+                                              nil, &osd, &msd, &fsd, &v5MetaData, &v5Err) &&
+            (!_hasObject || osd.length >= 20u) && msd.length >= 20u &&
+            (!_hasFrag || fsd.length >= 20u) && v5MetaData.length >= 2u) {
+            id parsedMeta = [NSJSONSerialization JSONObjectWithData:v5MetaData options:0 error:NULL];
+            rdna4mesh_refl_t roV5 = {0}, rmV5 = {0}, rfV5 = {0};
+            if ([parsedMeta isKindOfClass:[NSDictionary class]] &&
+                rdna4mesh_parse_reflection_json((const char *)v5MetaData.bytes, v5MetaData.length, &rmV5) == RDNA4MESH_OK &&
+                rmV5.has_mesh) {
+                BOOL stageOk = YES;
+                if (_hasObject) {
+                    if (rdna4mesh_parse_reflection_json((const char *)v5MetaData.bytes, v5MetaData.length, &roV5) != RDNA4MESH_OK || !roV5.has_object)
+                        stageOk = NO;
+                }
+                if (_hasFrag && stageOk) {
+                    if (rdna4mesh_parse_reflection_json((const char *)v5MetaData.bytes, v5MetaData.length, &rfV5) != RDNA4MESH_OK)
+                        stageOk = NO;
+                }
+                if (stageOk) {
+                    mo_ = (NSDictionary *)parsedMeta;
+                    mm_ = (NSDictionary *)parsedMeta;
+                    mf_ = (NSDictionary *)parsedMeta;
+                    preF = (NSDictionary *)parsedMeta;
+                    _objRefl = roV5;
+                    _meshRefl = rmV5;
+                    _fragRefl = rfV5;
+                    rdna4x_v5_parse_facts_from_meta(v5MetaData, &_v5Facts);
+                    v5MeshOk = YES;
+                }
+            }
+        }
+        if (!v5MeshOk) {
+            osd = nil; msd = nil; fsd = nil;
+            mo_ = nil; mm_ = nil; mf_ = nil; preF = nil;
+            memset(&_objRefl, 0, sizeof(_objRefl));
+            memset(&_meshRefl, 0, sizeof(_meshRefl));
+            memset(&_fragRefl, 0, sizeof(_fragRefl));
+        }
+    }
 
-    if (_hasObject) {
+    if (!v5MeshOk && _hasObject) {
         if (!rdna4_mesh_translate_stage(objFn, "object", emul, _initObjLocal, objDeps, objLibs,
                                         &osd, &mo_, &_objRefl, &te)) {
             if (te && [te.localizedDescription containsString:@"air.max_work_group_size"] &&
@@ -1080,8 +1127,8 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
             }
         }
     }
-    if (!rdna4_mesh_translate_stage(meshFn, "mesh", emul, _initMeshLocal, meshDeps, meshLibs,
-                                    &msd, &mm_, &_meshRefl, &te)) {
+    if (!v5MeshOk && !rdna4_mesh_translate_stage(meshFn, "mesh", emul, _initMeshLocal, meshDeps, meshLibs,
+                                                &msd, &mm_, &_meshRefl, &te)) {
         if (te && [te.localizedDescription containsString:@"air.max_work_group_size"] &&
             (_initMeshLocal[0] != 1u || _initMeshLocal[1] != 1u || _initMeshLocal[2] != 1u)) {
             _initMeshLocal[0] = _initMeshLocal[1] = _initMeshLocal[2] = 1u;
@@ -1096,7 +1143,7 @@ static BOOL rdna4_mesh_build_stage_dsl(const RDNA4sRefl *r, int set, VkShaderSta
             return nil;
         }
     }
-    if (_hasFrag) {
+    if (!v5MeshOk && _hasFrag) {
         const uint32_t fragLocal[3] = { 1u, 1u, 1u };
         if (!rdna4_mesh_translate_stage(fragFn, "fragment", NO, fragLocal, fragDeps, fragLibs,
                                         &fsd, &mf_, &_fragRefl, &te)) {

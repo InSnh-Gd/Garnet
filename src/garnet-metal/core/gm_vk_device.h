@@ -195,6 +195,27 @@ typedef struct {
     bool sampler_anisotropy;
     bool sampler_mirror_clamp;
     bool has_atomic_int64_ext;
+    bool maintenance8;
+    bool shader_maximal_reconvergence;
+    bool shader_subgroup_uniform_control_flow;
+    bool shader_fma_float32;
+    bool shader_fma_float16;
+    bool shader_subgroup_rotate;
+    bool shader_subgroup_rotate_clustered;
+    bool workgroup_memory_explicit_layout;
+    bool shader_quad_control;
+    bool attachment_feedback_loop_layout;
+    bool shader_stencil_export;
+    bool border_color_swizzle;
+    bool border_color_swizzle_from_image;
+    bool depth_clamp_control;
+    bool depth_clip_enable;
+    bool shader_float64;
+    bool storage_io16;
+    bool storage_push_constant16;
+    bool storage_push_constant8;
+    bool atomic_float16;
+    bool image_int64_atomics;
 } gm_vk_features_t;
 
 typedef struct {
@@ -249,10 +270,11 @@ typedef struct {
     gm_bar_policy_t      bar;
     gm_t1_telemetry_t    t1;
 
-    /* Additional dynamic-state procs required for full VUID-vkCmdDraw-None-086xx coverage. */
+    /* Additional dynamic-state & resolve procs (VUID-vkCmdDraw-None-086xx + late MSAA resolve). */
     PFN_vkCmdSetDepthBoundsTestEnable    cmd_set_depth_bounds_test_enable;
     PFN_vkCmdSetLineWidth                cmd_set_line_width;
     PFN_vkCmdSetSampleLocationsEnableEXT cmd_set_sample_locations_enable;
+    PFN_vkCmdResolveImage                cmd_resolve_image;
 
     /* Device-level BAR0 host-image-copy write generation & per-queue GPU sync completion
      * (index 0 = graphics queue, index 1 = compute queue). */

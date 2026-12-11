@@ -370,6 +370,7 @@ def main():
     if args.mode == "vm" and args.memory_mode != "small":
         parser.error("large memory modes require live mode")
     common = ["/usr/bin/clang", "-arch", "x86_64", "-fobjc-arc", "-Wall", "-Wextra", "-Werror",
+              "-Wno-nullability-completeness",
               "-framework", "Foundation", "-framework", "Metal"]
     if tier2_selection:
         selected_groups = tier2_selection.runner_groups

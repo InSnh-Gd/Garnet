@@ -181,6 +181,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
     double _gpuEnd;
     gm_cb_state_t _core;
     gm_bytes_ring_t _bytesRing;
+    gm_cb_res_sync_list_t _resSyncList;
     NSError *_encErr;
     NSMutableArray *_iow;
     NSMutableArray *_retained;
@@ -274,7 +275,9 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (void)rdna4RetainArgument:(id)obj;
 - (void)rdna4UseResource:(id)resource usage:(MTLResourceUsage)usage GM_OBJC_DIRECT;
 - (void)rdna4UseHeap:(id)heap GM_OBJC_DIRECT;
+- (void)rdna4UpdateFence:(id<MTLFence>)fence emitBarrier:(BOOL)emitBarrier GM_OBJC_DIRECT;
 - (void)rdna4UpdateFence:(id<MTLFence>)fence GM_OBJC_DIRECT;
+- (void)rdna4WaitForFence:(id<MTLFence>)fence emitBarrier:(BOOL)emitBarrier GM_OBJC_DIRECT;
 - (void)rdna4WaitForFence:(id<MTLFence>)fence GM_OBJC_DIRECT;
 - (BOOL)rdna4HasArgumentWrites GM_OBJC_DIRECT;
 - (void)rdna4ArgumentCheckpoint GM_OBJC_DIRECT;
@@ -313,6 +316,7 @@ GARNET_INTERNAL_EXTERN dispatch_queue_t gm_cb_retire_dispatch_queue(void);
 - (BOOL)rdna4Bytes:(const void *)bytes length:(NSUInteger)len buffer:(RDNA4Buffer * __strong *)bufOut offset:(NSUInteger *)offOut;
 - (void)rdna4IOWritten:(RDNA4Texture *)t;
 - (void)rdna4IOWritten:(RDNA4Texture *)t skipIoAccelPageon:(BOOL)skipPageon;
+- (void)rdna4TrackResourceWrite:(id)obj;
 - (void)rdna4FlushEventWrites:(VkCommandBuffer)cmd GM_OBJC_DIRECT;
 - (BOOL)rdna4Finish:(NSError **)err;
 - (void)rdna4RetireCompleted GM_OBJC_DIRECT;
@@ -662,6 +666,32 @@ static inline void gm_render_stage_set_buf(RDNA4StageState *st, uint32_t idx, RD
         st->roBufMask &= ~(1u << idx);
     }
 }
+
+GARNET_INTERNAL_EXTERN NSData *rdna4x_v5_build_compute_variant_json(const rdna4x_v5_runtime_facts_t *facts,
+                                                                    const gm_stage_slots_t *slots,
+                                                                    const RDNA4StageState *st,
+                                                                    id dev,
+                                                                    BOOL wantPartialTg,
+                                                                    BOOL wantEmulatedSimd);
+GARNET_INTERNAL_EXTERN NSData *rdna4x_v5_build_render_variant_json(const rdna4x_v5_runtime_facts_t *facts,
+                                                                   uint32_t psoColorMask,
+                                                                   const MTLPixelFormat psoColorFmts[8],
+                                                                   uint32_t passColorMask,
+                                                                   const MTLPixelFormat passColorFmts[8],
+                                                                   const gm_stage_slots_t *vslots,
+                                                                   const gm_stage_slots_t *fslots,
+                                                                   const RDNA4StageState *vst,
+                                                                   const RDNA4StageState *fst,
+                                                                   id dev,
+                                                                   BOOL depthClampActive,
+                                                                   uint32_t provokingFlags,
+                                                                   uint32_t ampFlags,
+                                                                   BOOL regionViewports);
+GARNET_INTERNAL_EXTERN NSData *rdna4x_v5_build_tile_variant_json(const rdna4x_v5_runtime_facts_t *facts,
+                                                                 const gm_stage_slots_t *slots,
+                                                                 const RDNA4StageState *st,
+                                                                 id dev,
+                                                                 uint32_t passImageblockBytes);
 
 #endif /* __OBJC__ */
 

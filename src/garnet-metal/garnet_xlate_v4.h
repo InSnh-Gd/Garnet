@@ -88,6 +88,26 @@
 /* Bit 40 uses inverted opt-out polarity (0 = StorageImageMultisample enabled, default on RDNA4). */
 #define RDNA4X_V4_FEAT_NO_STORAGE_IMAGE_MULTISAMPLE  (UINT64_C(1) << 40)
 #define RDNA4X_V4_FEAT_DYNAMIC_RENDERING_LOCAL_READ  (UINT64_C(1) << 41)
+#define RDNA4X_V4_FEAT_ATOMIC_FLOAT32                (UINT64_C(1) << 42)
+#define RDNA4X_V4_FEAT_ATOMIC_FLOAT32_MINMAX         (UINT64_C(1) << 43)
+#define RDNA4X_V4_FEAT_COMPUTE_DERIVATIVES           (UINT64_C(1) << 44)
+#define RDNA4X_V4_FEAT_MAINTENANCE8                  (UINT64_C(1) << 45)
+#define RDNA4X_V4_FEAT_MAXIMAL_RECONVERGENCE         (UINT64_C(1) << 46)
+#define RDNA4X_V4_FEAT_SUBGROUP_UNIFORM_CF           (UINT64_C(1) << 47)
+#define RDNA4X_V4_FEAT_SHADER_FMA                    (UINT64_C(1) << 48)
+#define RDNA4X_V4_FEAT_SUBGROUP_ROTATE               (UINT64_C(1) << 49)
+#define RDNA4X_V4_FEAT_WORKGROUP_EXPLICIT_LAYOUT     (UINT64_C(1) << 50)
+#define RDNA4X_V4_FEAT_SHADER_QUAD_CONTROL           (UINT64_C(1) << 51)
+#define RDNA4X_V4_FEAT_ROAA_COLOR                    (UINT64_C(1) << 52)
+#define RDNA4X_V4_FEAT_ATTACHMENT_FEEDBACK_LOOP      (UINT64_C(1) << 53)
+#define RDNA4X_V4_FEAT_SHADER_STENCIL_EXPORT         (UINT64_C(1) << 54)
+#define RDNA4X_V4_FEAT_PROVOKING_VERTEX_LAST         (UINT64_C(1) << 55)
+#define RDNA4X_V4_FEAT_BORDER_COLOR_SWIZZLE          (UINT64_C(1) << 56)
+#define RDNA4X_V4_FEAT_DEPTH_CLAMP_CLIP              (UINT64_C(1) << 57)
+#define RDNA4X_V4_FEAT_SHADER_FLOAT64                (UINT64_C(1) << 58)
+#define RDNA4X_V4_FEAT_STORAGE_IO16_PC               (UINT64_C(1) << 59)
+#define RDNA4X_V4_FEAT_ATOMIC_FLOAT16                (UINT64_C(1) << 60)
+#define RDNA4X_V4_FEAT_IMAGE_INT64_ATOMICS           (UINT64_C(1) << 61)
 
 /* Compile option flags. */
 #define RDNA4X_V4_OPT_OPENCL_MODE        (1u << 0)
@@ -99,6 +119,7 @@
 #define RDNA4X_V4_OPT_NO_FOLD_MATMUL2D        (1u << 6)
 #define RDNA4X_V4_OPT_NATIVE_FASTPATH         (1u << 7)
 #define RDNA4X_V4_OPT_RASTERIZATION_DISABLED  (1u << 8)
+#define RDNA4X_V4_OPT_PARTIAL_THREADGROUPS    (1u << 9)
 
 static inline uint32_t rdna4x_v4_apply_fastpath_env(uint32_t opts, const char *envVal) {
     if (envVal && strcmp(envVal, "0") == 0) {

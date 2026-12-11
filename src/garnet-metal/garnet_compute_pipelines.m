@@ -78,6 +78,7 @@ typedef struct {
 
 @interface RDNA4ComputePipelineState () {
     gm_local_pso_fast_t _v4FastCache;
+    gm_local_pso_fast_t _ptgFastCache;
     VkShaderModule _storageAlphaModule;
     uint8_t _spvSha[32];
     BOOL _hasSpvSha;
@@ -367,6 +368,7 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
         if (installedLk) rdna4_lk_install(2, nil);
         if (self) {
             if (descriptor.label) _lbl = [descriptor.label copy];
+            _compDesc = [descriptor copy];
             NSUInteger devMax = rdna4_device_caps().invocations;
             NSUInteger reqMax = descriptor.maxTotalThreadsPerThreadgroup;
             _maxThreadsPerThreadgroup = (reqMax > 0u && reqMax < devMax) ? reqMax : devMax;
@@ -389,11 +391,46 @@ GARNET_INTERNAL NSArray *rdna4_icb_compute_reg_for_device(id dev) {
     if (installedLk) rdna4_lk_install(2, nil);
     if (self) {
         if (descriptor.label) _lbl = [descriptor.label copy];
+        _compDesc = [descriptor copy];
         NSUInteger devMax = rdna4_device_caps().invocations;
         NSUInteger reqMax = descriptor.maxTotalThreadsPerThreadgroup;
         _maxThreadsPerThreadgroup = (reqMax > 0u && reqMax < devMax) ? reqMax : devMax;
         [self rdna4EnableICBForDescriptor:descriptor];
         if (_icb && !_icbLk) _icbLk = icbLk;
+    }
+    return self;
+}
+
+- (instancetype)initWithDevice:(id)dev tileDescriptor:(id)d options:(NSUInteger)options error:(NSError **)err {
+    (void)options;
+    id tileFn = rdna4x_prop(d, "tileFunction");
+    if (!d || !tileFn) {
+        if (err) *err = rdna4_err(61, @"tile pipeline descriptor missing tileFunction");
+        return nil;
+    }
+    NSData *spv = nil, *metaData = nil;
+    RDNA4LinkCtx *lk = rdna4_lk_for(tileFn);
+    if (!rdna4x_v5_translate_tile_pipeline(d, tileFn, lk, nil, &spv, &metaData, err)) {
+        return nil;
+    }
+    NSString *fname = [tileFn respondsToSelector:@selector(name)] ? [tileFn name] : @"tile";
+    id lblObj = rdna4x_prop(d, "label");
+    NSString *lbl = [lblObj isKindOfClass:[NSString class]] ? (NSString *)lblObj : fname;
+    self = [self initWithDevice:dev function:tileFn spv:spv metaData:metaData meta:nil fname:lbl error:err];
+    if (!self) return nil;
+    _isTile = YES;
+    _compDesc = [d respondsToSelector:@selector(copyWithZone:)] ? [d copy] : d;
+    id smpObj = rdna4x_prop(d, "rasterSampleCount");
+    _tileSampleCount = ([smpObj respondsToSelector:@selector(unsignedIntValue)] && [smpObj unsignedIntValue] > 0u)
+        ? [smpObj unsignedIntValue] : 1u;
+    id colorAtts = rdna4x_prop(d, "colorAttachments");
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        id ca = (colorAtts && [colorAtts respondsToSelector:@selector(objectAtIndexedSubscript:)]) ? colorAtts[i] : nil;
+        id pfObj = ca ? rdna4x_prop(ca, "pixelFormat") : nil;
+        MTLPixelFormat pf = [pfObj respondsToSelector:@selector(unsignedIntegerValue)]
+            ? (MTLPixelFormat)[pfObj unsignedIntegerValue] : MTLPixelFormatInvalid;
+        _tileColorFmts[i] = pf;
+        if (pf != MTLPixelFormatInvalid) _tileColorMask |= (1u << i);
     }
     return self;
 }
@@ -451,6 +488,37 @@ static uint64_t gm_v4_compute_layout_hash(const rdna4x_v4_bind_plan_t *plan, con
     return h;
 }
 
+static void gm_v4_extract_storage_slots(NSDictionary *meta, uint64_t storageSlots[2], BOOL *indirectOut) {
+    storageSlots[0] = 0ull;
+    storageSlots[1] = 0ull;
+    NSDictionary *interface = meta[@"interface"];
+    if (![interface isKindOfClass:NSDictionary.class]) interface = nil;
+    NSArray *slots = interface[@"slots"];
+    NSNumber *unbound = interface[@"unbound_storage_textures"];
+    BOOL indirect = ![slots isKindOfClass:NSArray.class] ||
+        ![unbound isKindOfClass:NSNumber.class] || unbound.boolValue;
+    if (!indirect) {
+        for (NSArray *entry in slots) {
+            if (![entry isKindOfClass:NSArray.class] || entry.count != 2 ||
+                ![entry[0] isKindOfClass:NSDictionary.class] || ![entry[1] isKindOfClass:NSDictionary.class]) {
+                indirect = YES;
+                break;
+            }
+            if (![entry[0][@"class"] isEqual:@"Texture"]) continue;
+            NSDictionary *texture = entry[1][@"Texture"];
+            NSNumber *slot = entry[0][@"index"];
+            if (![texture isKindOfClass:NSDictionary.class] || ![texture[@"storage"] isKindOfClass:NSNumber.class] ||
+                ![slot isKindOfClass:NSNumber.class] || slot.unsignedIntegerValue >= GM_STAGE_MAX_TEXS) {
+                indirect = YES;
+                break;
+            }
+            NSUInteger idx = slot.unsignedIntegerValue;
+            if ([texture[@"storage"] boolValue]) storageSlots[idx / 64] |= UINT64_C(1) << (idx % 64);
+        }
+    }
+    *indirectOut = indirect;
+}
+
 - (instancetype)initWithDevice:(id)dev function:(id)fn spv:(NSData *)spv meta:(NSDictionary *)meta fname:(NSString *)fname error:(NSError **)err {
     return [self initWithDevice:dev function:fn spv:spv metaData:nil meta:meta fname:fname error:err];
 }
@@ -462,6 +530,8 @@ static uint64_t gm_v4_compute_layout_hash(const rdna4x_v4_bind_plan_t *plan, con
     if (!rdna4_radv_open(err)) return nil;
 
     RDNA4LinkCtx *fnLk = fn ? rdna4_lk_for(fn) : nil;
+    _ptgFn = fn;
+    _ptgLk = fnLk;
     NSString *fnSha = (fnLk && fnLk->lsha.length == 64u) ? fnLk->lsha : (fn ? rdna4_fn_sha(fn) : nil);
     const char *fnShaStr = (fnSha.length == 64u) ? fnSha.UTF8String : NULL;
 
@@ -495,6 +565,7 @@ static uint64_t gm_v4_compute_layout_hash(const rdna4x_v4_bind_plan_t *plan, con
             return nil;
         }
     }
+    rdna4x_v5_parse_facts_from_meta(metaJson, &_v5Facts);
     if (_v4Plan.uses_shader_log)
         _v4LogDict = [[RDNA4LogDictionary alloc] initWithMetadataJSON:metaJson];
     const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
@@ -596,31 +667,7 @@ static uint64_t gm_v4_compute_layout_hash(const rdna4x_v4_bind_plan_t *plan, con
     if (!rdna4_v4_create_set0_and_layout(&_v4Plan, &_dsl, &_pl, _v4ConstexprSamps, _v4ConstexprIdx, &_pushDesc, err))
         return nil;
     if (_v4Plan.uses_bindless_heap) {
-        NSDictionary *interface = meta[@"interface"];
-        if (![interface isKindOfClass:NSDictionary.class]) interface = nil;
-        NSArray *slots = interface[@"slots"];
-        NSNumber *unbound = interface[@"unbound_storage_textures"];
-        _indirectStorageImages = ![slots isKindOfClass:NSArray.class] ||
-            ![unbound isKindOfClass:NSNumber.class] || unbound.boolValue;
-        if (!_indirectStorageImages) {
-            for (NSArray *entry in slots) {
-                if (![entry isKindOfClass:NSArray.class] || entry.count != 2 ||
-                    ![entry[0] isKindOfClass:NSDictionary.class] || ![entry[1] isKindOfClass:NSDictionary.class]) {
-                    _indirectStorageImages = YES;
-                    break;
-                }
-                if (![entry[0][@"class"] isEqual:@"Texture"]) continue;
-                NSDictionary *texture = entry[1][@"Texture"];
-                NSNumber *slot = entry[0][@"index"];
-                if (![texture isKindOfClass:NSDictionary.class] || ![texture[@"storage"] isKindOfClass:NSNumber.class] ||
-                    ![slot isKindOfClass:NSNumber.class] || slot.unsignedIntegerValue >= GM_STAGE_MAX_TEXS) {
-                    _indirectStorageImages = YES;
-                    break;
-                }
-                NSUInteger idx = slot.unsignedIntegerValue;
-                if ([texture[@"storage"] boolValue]) _storageSlots[idx / 64] |= UINT64_C(1) << (idx % 64);
-            }
-        }
+        gm_v4_extract_storage_slots(meta, _storageSlots, &_indirectStorageImages);
         if (_indirectStorageImages && !(spv = rdna4_storage_alpha_shader(spv, err))) return nil;
     }
     _sm = rdna4_spv_module(spv.bytes, spv.length, "kernel-v4", err);
@@ -646,6 +693,7 @@ static uint64_t gm_v4_compute_layout_hash(const rdna4x_v4_bind_plan_t *plan, con
     if (!rdna4x_parse_vft_from_meta(meta, &_vft, err)) return nil;
     _iftOwnerToken = rdna4_vft_next_owner_token();
     if (!rdna4_rt_parse_meta(meta, &_rt, err)) return nil;
+    if (fn) rdna4_rt_fill_ift_from_link_ctx(fn, &_rt);
 
     if (!isWmma) {
         const rdna4rtr_pipeline_mode_t rtMode = rdna4rtr_parse_pipeline_mode(
@@ -833,44 +881,61 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
     return ka ? (id<NSCopying>)[ka copy] : (id<NSCopying>)@(key);
 }
 
-- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount {
-    return [self rdna4V4PipelineForLocal:l multiRegion:multiRegion tgLengths:tgLens tgCount:tgCount sparseLo:0ull sparseHi:0ull storageAlpha:NO];
+static VkPipeline gm_v4_fast_cache_lookup(const gm_local_pso_fast_t *fc,
+                                        const uint32_t l[3],
+                                        BOOL multiRegion,
+                                        uint32_t tgCount,
+                                        const uint32_t *tgLens,
+                                        uint64_t sparseLo,
+                                        uint64_t sparseHi,
+                                        BOOL storageAlpha) {
+    if (!fc || storageAlpha || tgCount > 1u) return VK_NULL_HANDLE;
+    const uint32_t tg0Val = (tgCount == 1u && tgLens) ? tgLens[0] : 0u;
+    const uint8_t mrFlag = multiRegion ? 1u : 0u;
+    for (uint32_t fi = 0u; fi < GM_COMPUTE_PSO_FAST_SLOTS; ++fi) {
+        const gm_local_pso_fast_slot_t *fs = &fc->slots[fi];
+        uintptr_t fp = atomic_load_explicit(&fs->pipe, memory_order_acquire);
+        if (!fp) break;
+        if (fs->local[0] == l[0] && fs->local[1] == l[1] && fs->local[2] == l[2] &&
+            fs->multi_region == mrFlag && fs->tg_count == tgCount && fs->tg0 == tg0Val &&
+            fs->sparse_lo == sparseLo && fs->sparse_hi == sparseHi) {
+            return (VkPipeline)fp;
+        }
+    }
+    return VK_NULL_HANDLE;
 }
-- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi storageAlpha:(BOOL)storageAlpha {
-    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
-    if (!sp || !l) return VK_NULL_HANDLE;
-    rdna4dc_caps caps = rdna4_device_caps();
-    if (!rdna4dc_workgroup_ok(&caps, l[0], l[1], l[2])) {
-        RDNA4LOG("v4 compute pipeline: local size %u,%u,%u exceeds device limits", l[0], l[1], l[2]);
-        return VK_NULL_HANDLE;
-    }
-    if (_mode == 0 && (l[0] != _local[0] || l[1] != _local[1] || l[2] != _local[2])) {
-        RDNA4LOG("v4 compute pipeline: fixed local size %u,%u,%u != requested %u,%u,%u",
-                 _local[0], _local[1], _local[2], l[0], l[1], l[2]);
-        return VK_NULL_HANDLE;
-    }
-    /* Lock-free fast-path lookup before NSLock + NSMutableDictionary for common variants
-     * (tgCount <= 1, which covers almost all compute dispatches). Write-once slots with
-     * release/acquire on slot->pipe guarantee race-free reads without locking. */
+
+- (VkPipeline)rdna4V4GetOrCompileVariant:(const rdna4x_v4_bind_plan_t *)plan
+                                   stage:(const rdna4x_v4_stage_plan_t *)sp
+                                  module:(VkShaderModule)sm
+                                     spv:(NSData *)spv
+                                  spvSha:(const uint8_t[32])spvSha
+                               hasSpvSha:(BOOL)hasSpvSha
+                            alphaModSlot:(VkShaderModule *)alphaModSlot
+                                  layout:(VkPipelineLayout)pl
+                              layoutHash:(uint64_t)layoutHash
+                              useDescBuf:(BOOL)useDescBuf
+                                      ep:(const char *)ep
+                                variants:(NSMutableDictionary *)variants
+                           ownedVariants:(NSMutableArray<NSValue *> *)ownedVariants
+                               fastCache:(gm_local_pso_fast_t *)fastCache
+                               isPartial:(BOOL)isPartial
+                                   local:(const uint32_t *)l
+                             multiRegion:(BOOL)multiRegion
+                               tgLengths:(const uint32_t *)tgLens
+                                 tgCount:(uint32_t)tgCount
+                                sparseLo:(uint64_t)sparseLo
+                                sparseHi:(uint64_t)sparseHi
+                            storageAlpha:(BOOL)storageAlpha GM_OBJC_DIRECT {
     const BOOL fastEligible = !storageAlpha && tgCount <= 1u;
     const uint32_t tg0Val = (tgCount == 1u && tgLens) ? tgLens[0] : 0u;
     const uint8_t mrFlag = multiRegion ? 1u : 0u;
-    if (fastEligible) {
-        for (uint32_t fi = 0u; fi < GM_COMPUTE_PSO_FAST_SLOTS; ++fi) {
-            const gm_local_pso_fast_slot_t *fs = &_v4FastCache.slots[fi];
-            uintptr_t fp = atomic_load_explicit(&fs->pipe, memory_order_acquire);
-            if (!fp) break;
-            if (fs->local[0] == l[0] && fs->local[1] == l[1] && fs->local[2] == l[2] &&
-                fs->multi_region == mrFlag && fs->tg_count == tgCount && fs->tg0 == tg0Val &&
-                fs->sparse_lo == sparseLo && fs->sparse_hi == sparseHi) {
-                return (VkPipeline)fp;
-            }
-        }
-    }
-    id<NSCopying> k = gm_v4_compute_variant_key(sp, _mode, l, multiRegion, tgLens, tgCount, sparseLo, sparseHi, storageAlpha);
+    const BOOL useWm = !isPartial && _tensorMatrix;
+    const int effMode = isPartial ? 1 : _mode;
+    id<NSCopying> k = gm_v4_compute_variant_key(sp, effMode, l, multiRegion, tgLens, tgCount, sparseLo, sparseHi, storageAlpha);
     uint64_t compileNs = 0; BOOL compiledOk = NO;
     [_lock lock];
-    NSValue *v = _variants[k];
+    NSValue *v = variants[k];
     if (!v) {
         rdna4x_v4_spec_ctx_t sctx;
         memset(&sctx, 0, sizeof sctx);
@@ -890,7 +955,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
         VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sgCi;
         VkPipelineShaderStageCreateFlags stageFlags = 0u;
         int chainSg = 0;
-        if (_tensorMatrix) {
+        if (useWm) {
             sgCi = (VkPipelineShaderStageRequiredSubgroupSizeCreateInfo){
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
                 .requiredSubgroupSize = 32u,
@@ -907,11 +972,10 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
                 RDNA4R.minSubgroupSize, RDNA4R.maxSubgroupSize,
                 l, &sgCi, &stageFlags, &chainSg);
         }
-        const BOOL useDescBuf = _useDescBuf;
         const BOOL captureBinary = (RDNA4R.pipelineBinary && RDNA4R.pm4CacheReady) ? YES : NO;
         rdna4x_v4_pipeline_flags2_t mlasFlags2 = {0};
         const void *pipeNext = rdna4x_v4_fill_mlas_create_flags2(
-            &mlasFlags2, NULL, (_v4Plan.uses_multi_level_rt && RDNA4R.multiLevelRayTracing) ? 1 : 0);
+            &mlasFlags2, NULL, (plan->uses_multi_level_rt && RDNA4R.multiLevelRayTracing) ? 1 : 0);
         VkPipelineCreateFlags ciFlags = useDescBuf ? VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0u;
         if (pipeNext == &mlasFlags2) {
             if (useDescBuf) mlasFlags2.flags |= (uint64_t)VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
@@ -940,30 +1004,30 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
             .pipelineStageCreationFeedbackCount = 1u,
             .pPipelineStageCreationFeedbacks = &stageFb,
         };
-        VkShaderModule module = _sm;
+        VkShaderModule module = sm;
         if (storageAlpha) {
-            if (!_storageAlphaModule) {
-                NSData *shader = rdna4_storage_alpha_shader(_spv, NULL);
-                if (shader) _storageAlphaModule = shader == _spv ? _sm : rdna4_spv_module(shader.bytes, shader.length, "storage-alpha", NULL);
+            if (!*alphaModSlot) {
+                NSData *shader = rdna4_storage_alpha_shader(spv, NULL);
+                if (shader) *alphaModSlot = shader == spv ? sm : rdna4_spv_module(shader.bytes, shader.length, "storage-alpha", NULL);
             }
-            module = _storageAlphaModule;
+            module = *alphaModSlot;
             if (!module) { [_lock unlock]; return VK_NULL_HANDLE; }
         }
 
         gm_comp_pipe_key_t pipeKey;
-        const BOOL canSharePipe = (_hasSpvSha && RDNA4R.pipeMgr.comp_pso_cache_on &&
+        const BOOL canSharePipe = (hasSpvSha && RDNA4R.pipeMgr.comp_pso_cache_on &&
                                    si.mapEntryCount <= GM_COMP_PIPE_MAX_SPEC) ? YES : NO;
         if (canSharePipe) {
             memset(&pipeKey, 0, sizeof(pipeKey));
             pipeKey.dev = RDNA4R.dev;
-            memcpy(pipeKey.spv_sha, _spvSha, sizeof(pipeKey.spv_sha));
-            pipeKey.layout_hash = _v4LayoutHash;
+            memcpy(pipeKey.spv_sha, spvSha, sizeof(pipeKey.spv_sha));
+            pipeKey.layout_hash = layoutHash;
             pipeKey.pipeline_flags = (uint64_t)ciFlags |
                                      ((pipeNext == &mlasFlags2) ? mlasFlags2.flags : 0ull) |
                                      (useDescBuf ? (UINT64_C(1) << 60) : 0ull) |
                                      (captureBinary ? (UINT64_C(1) << 61) : 0ull) |
                                      (storageAlpha ? (UINT64_C(1) << 62) : 0ull) |
-                                     (_tensorMatrix ? (UINT64_C(1) << 63) : 0ull);
+                                     (useWm ? (UINT64_C(1) << 63) : 0ull);
             pipeKey.stage_flags = (uint32_t)stageFlags;
             pipeKey.req_subgroup_size = chainSg ? sgCi.requiredSubgroupSize : 0u;
             pipeKey.local[0] = l[0];
@@ -979,8 +1043,8 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
                 if (!_sharedPipeEntries) _sharedPipeEntries = [NSMutableArray array];
                 [_sharedPipeEntries addObject:[NSValue valueWithPointer:(void *)cachedEntry]];
                 v = [NSValue valueWithPointer:(void *)hitP];
-                _variants[k] = v;
-                if (RDNA4R.hotpathRouter.pm4_compute_enabled && _pm4Variants) {
+                variants[k] = v;
+                if (!isPartial && RDNA4R.hotpathRouter.pm4_compute_enabled && _pm4Variants) {
                     radv_darwin_compute_pm4_v1 pm4Info;
                     if (gm_hotpath_export_compute_pm4(&RDNA4R.hotpathRouter, hitP, &pm4Info, NULL)) {
                         _pm4Variants[k] = [NSData dataWithBytes:&pm4Info length:sizeof(pm4Info)];
@@ -988,7 +1052,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
                         _pm4Variants[k] = [NSNull null];
                     }
                 }
-                if (_nCompiledLocals < 32u) {
+                if (!isPartial && _nCompiledLocals < 32u) {
                     BOOL seen = NO;
                     for (uint32_t ciIdx = 0; ciIdx < _nCompiledLocals; ciIdx++) {
                         if (_compiledLocals[ciIdx][0] == l[0] && _compiledLocals[ciIdx][1] == l[1] && _compiledLocals[ciIdx][2] == l[2]) {
@@ -1009,14 +1073,14 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
             .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
             .pNext = RDNA4R.pipelineCreationFeedback ? &fbInfo : pipeNext,
             .flags = ciFlags,
-            .layout = _pl,
+            .layout = pl,
             .stage = {
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                 .pNext = chainSg ? &sgCi : NULL,
                 .flags = stageFlags,
                 .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                 .module = module,
-                .pName = _ep,
+                .pName = ep,
                 .pSpecializationInfo = si.mapEntryCount ? &si : NULL,
             },
         };
@@ -1026,7 +1090,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
 #endif
         VkPipeline p = VK_NULL_HANDLE;
         uint64_t t_ = rdna4_now();
-        VkResult r = rdna4_create_compute_pipeline_guarded(RDNA4R.dev, pc, &ci, _spv.length, &p);
+        VkResult r = rdna4_create_compute_pipeline_guarded(RDNA4R.dev, pc, &ci, spv.length, &p);
         compileNs = rdna4_now() - t_;
         rdna4t_add(&T1.cmp, compileNs);
         int fbHit = -1;
@@ -1036,7 +1100,8 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
         }
         if (fbHit != 1) atomic_fetch_add(&rdna4_pipes_new, 1);
         if (r != VK_SUCCESS) {
-            RDNA4LOG_ERR("v4 vkCreateComputePipelines(local %u,%u,%u) = %d", l[0], l[1], l[2], (int)r);
+            RDNA4LOG_ERR("v4 vkCreateComputePipelines%s(local %u,%u,%u) = %d",
+                         isPartial ? "(ptg)" : "", l[0], l[1], l[2], (int)r);
         } else {
             compiledOk = YES;
             if (canSharePipe) {
@@ -1051,18 +1116,16 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
                     if (!_sharedPipeEntries) _sharedPipeEntries = [NSMutableArray array];
                     [_sharedPipeEntries addObject:[NSValue valueWithPointer:(void *)entry]];
                 } else {
-                    if (!_ownedVariants) _ownedVariants = [NSMutableArray array];
-                    [_ownedVariants addObject:[NSValue valueWithPointer:(void *)p]];
+                    [ownedVariants addObject:[NSValue valueWithPointer:(void *)p]];
                 }
             } else {
-                if (!_ownedVariants) _ownedVariants = [NSMutableArray array];
-                [_ownedVariants addObject:[NSValue valueWithPointer:(void *)p]];
+                [ownedVariants addObject:[NSValue valueWithPointer:(void *)p]];
             }
             v = [NSValue valueWithPointer:(void *)p];
-            _variants[k] = v;
+            variants[k] = v;
             /* Export resident Mesa 27 ACO compute ISA VA + register/SGPR ABI while keeping
-             * VkPipeline p alive in _variants[k] so code_va remains resident until dealloc. */
-            if (RDNA4R.hotpathRouter.pm4_compute_enabled && _pm4Variants) {
+             * VkPipeline p alive in variants[k] so code_va remains resident until dealloc. */
+            if (!isPartial && RDNA4R.hotpathRouter.pm4_compute_enabled && _pm4Variants) {
                 radv_darwin_compute_pm4_v1 pm4Info;
                 if (gm_hotpath_export_compute_pm4(&RDNA4R.hotpathRouter, p, &pm4Info, NULL)) {
                     _pm4Variants[k] = [NSData dataWithBytes:&pm4Info length:sizeof(pm4Info)];
@@ -1070,10 +1133,10 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
                     _pm4Variants[k] = [NSNull null];
                 }
             }
-            if (_nCompiledLocals < 32u) {
+            if (!isPartial && _nCompiledLocals < 32u) {
                 BOOL seen = NO;
-                for (uint32_t ci = 0; ci < _nCompiledLocals; ci++) {
-                    if (_compiledLocals[ci][0] == l[0] && _compiledLocals[ci][1] == l[1] && _compiledLocals[ci][2] == l[2]) {
+                for (uint32_t ciIdx = 0; ciIdx < _nCompiledLocals; ciIdx++) {
+                    if (_compiledLocals[ciIdx][0] == l[0] && _compiledLocals[ciIdx][1] == l[1] && _compiledLocals[ciIdx][2] == l[2]) {
                         seen = YES; break;
                     }
                 }
@@ -1087,10 +1150,10 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
         }
         }
     }
-    if (v && fastEligible && _v4FastCache.count < GM_COMPUTE_PSO_FAST_SLOTS) {
+    if (v && fastEligible && fastCache && fastCache->count < GM_COMPUTE_PSO_FAST_SLOTS) {
         BOOL dup = NO;
-        for (uint32_t fi = 0u; fi < _v4FastCache.count; ++fi) {
-            const gm_local_pso_fast_slot_t *fs = &_v4FastCache.slots[fi];
+        for (uint32_t fi = 0u; fi < fastCache->count; ++fi) {
+            const gm_local_pso_fast_slot_t *fs = &fastCache->slots[fi];
             if (fs->local[0] == l[0] && fs->local[1] == l[1] && fs->local[2] == l[2] &&
                 fs->multi_region == mrFlag && fs->tg_count == tgCount && fs->tg0 == tg0Val &&
                 fs->sparse_lo == sparseLo && fs->sparse_hi == sparseHi) {
@@ -1099,7 +1162,7 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
             }
         }
         if (!dup) {
-            gm_local_pso_fast_slot_t *fs = &_v4FastCache.slots[_v4FastCache.count];
+            gm_local_pso_fast_slot_t *fs = &fastCache->slots[fastCache->count];
             fs->local[0] = l[0];
             fs->local[1] = l[1];
             fs->local[2] = l[2];
@@ -1109,12 +1172,201 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
             fs->sparse_lo = sparseLo;
             fs->sparse_hi = sparseHi;
             atomic_store_explicit(&fs->pipe, (uintptr_t)v.pointerValue, memory_order_release);
-            _v4FastCache.count++;
+            fastCache->count++;
         }
     }
     [_lock unlock];
-    if (compiledOk) rdna4_pc_maybe_save_after_compile(compileNs, "compute-v4-compile");
+    if (compiledOk) rdna4_pc_maybe_save_after_compile(compileNs, isPartial ? "compute-v4-ptg-compile" : "compute-v4-compile");
     return v ? (VkPipeline)v.pointerValue : VK_NULL_HANDLE;
+}
+
+- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount {
+    return [self rdna4V4PipelineForLocal:l multiRegion:multiRegion tgLengths:tgLens tgCount:tgCount sparseLo:0ull sparseHi:0ull storageAlpha:NO];
+}
+- (VkPipeline)rdna4V4PipelineForLocal:(const uint32_t *)l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi storageAlpha:(BOOL)storageAlpha {
+    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_v4Plan, RDNA4X_V4_STAGE_KERNEL);
+    if (!sp || !l) return VK_NULL_HANDLE;
+    rdna4dc_caps caps = rdna4_device_caps();
+    if (!rdna4dc_workgroup_ok(&caps, l[0], l[1], l[2])) {
+        RDNA4LOG("v4 compute pipeline: local size %u,%u,%u exceeds device limits", l[0], l[1], l[2]);
+        return VK_NULL_HANDLE;
+    }
+    if (_mode == 0 && (l[0] != _local[0] || l[1] != _local[1] || l[2] != _local[2])) {
+        RDNA4LOG("v4 compute pipeline: fixed local size %u,%u,%u != requested %u,%u,%u",
+                 _local[0], _local[1], _local[2], l[0], l[1], l[2]);
+        return VK_NULL_HANDLE;
+    }
+    VkPipeline fast = gm_v4_fast_cache_lookup(&_v4FastCache, l, multiRegion, tgCount, tgLens, sparseLo, sparseHi, storageAlpha);
+    if (fast != VK_NULL_HANDLE) return fast;
+    if (!_ownedVariants) {
+        [_lock lock];
+        if (!_ownedVariants) _ownedVariants = [NSMutableArray array];
+        [_lock unlock];
+    }
+    return [self rdna4V4GetOrCompileVariant:&_v4Plan
+                                      stage:sp
+                                     module:_sm
+                                        spv:_spv
+                                     spvSha:_spvSha
+                                  hasSpvSha:_hasSpvSha
+                               alphaModSlot:&_storageAlphaModule
+                                     layout:_pl
+                                 layoutHash:_v4LayoutHash
+                                 useDescBuf:_useDescBuf
+                                         ep:_ep
+                                   variants:_variants
+                              ownedVariants:_ownedVariants
+                                  fastCache:&_v4FastCache
+                                  isPartial:NO
+                                      local:l
+                                multiRegion:multiRegion
+                                  tgLengths:tgLens
+                                    tgCount:tgCount
+                                   sparseLo:sparseLo
+                                   sparseHi:sparseHi
+                               storageAlpha:storageAlpha];
+}
+- (void)rdna4CleanupPartialLocked {
+    if (RDNA4R.ok) {
+        for (uint32_t i = 0; i < _ptgV4Plan.nconstexpr && i < RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS; i++) {
+            rdna4_v4_release_constexpr_sampler(_ptgConstexprIdx[i], _ptgConstexprSamps[i]);
+            _ptgConstexprIdx[i] = 0u;
+            _ptgConstexprSamps[i] = VK_NULL_HANDLE;
+        }
+        for (NSValue *pv in _ptgOwnedVariants) vkDestroyPipeline(RDNA4R.dev, (VkPipeline)pv.pointerValue, NULL);
+        if (_ptgPl) vkDestroyPipelineLayout(RDNA4R.dev, _ptgPl, NULL);
+        if (_ptgDsl) {
+            gm_v4_desc_buf_layout_forget(_ptgDsl);
+            vkDestroyDescriptorSetLayout(RDNA4R.dev, _ptgDsl, NULL);
+        }
+        if (_ptgStorageAlphaModule && _ptgStorageAlphaModule != _ptgSm) {
+            vkDestroyShaderModule(RDNA4R.dev, _ptgStorageAlphaModule, NULL);
+        }
+        if (_ptgSm) vkDestroyShaderModule(RDNA4R.dev, _ptgSm, NULL);
+    }
+    _ptgPl = VK_NULL_HANDLE;
+    _ptgDsl = VK_NULL_HANDLE;
+    _ptgStorageAlphaModule = VK_NULL_HANDLE;
+    _ptgSm = VK_NULL_HANDLE;
+    _ptgSpv = nil;
+    [_ptgOwnedVariants removeAllObjects];
+    [_ptgVariants removeAllObjects];
+}
+- (BOOL)rdna4V4PreparePartialPlan:(const rdna4x_v4_bind_plan_t **)planOut
+                           layout:(VkPipelineLayout *)layoutOut
+                              dsl:(VkDescriptorSetLayout *)dslOut
+                         pushDesc:(BOOL *)pushDescOut
+                  indirectStorage:(BOOL *)indirectStorageOut
+                     storageSlots:(const uint64_t **)storageSlotsOut
+                 constexprIndices:(const uint32_t **)constexprIdxOut {
+    if (!_isV4 || !_ptgFn || _mode == 0) return NO;
+    uint8_t cur = atomic_load_explicit(&_ptgState, memory_order_acquire);
+    if (cur == 2u) return NO;
+    if (cur == 0u) {
+        [_lock lock];
+        cur = atomic_load_explicit(&_ptgState, memory_order_relaxed);
+        if (cur == 0u) {
+            BOOL ok = NO;
+            NSData *ptgSpv = nil;
+            NSData *ptgMetaJson = nil;
+            NSDictionary *ptgMeta = nil;
+            NSError *ptgErr = nil;
+            char perr[256] = "";
+            if (rdna4x_v4_translate_compute_partial(_ptgFn, _ptgLk, &ptgSpv, &ptgMetaJson, &ptgMeta, &ptgErr) &&
+                ptgSpv.length >= 20u && (ptgSpv.length & 3u) == 0u && ptgMetaJson.length >= 2u &&
+                rdna4x_v4_bind_plan_parse((const char *)ptgMetaJson.bytes, ptgMetaJson.length, &_ptgV4Plan, perr, sizeof perr) == 0 &&
+                _ptgV4Plan.uses_partial_threadgroups != 0u) {
+                const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_ptgV4Plan, RDNA4X_V4_STAGE_KERNEL);
+                if (sp) {
+                    if (!ptgMeta && _ptgV4Plan.uses_bindless_heap) {
+                        id parsed = [NSJSONSerialization JSONObjectWithData:ptgMetaJson options:0 error:NULL];
+                        if ([parsed isKindOfClass:[NSDictionary class]]) ptgMeta = (NSDictionary *)parsed;
+                    }
+                    if (rdna4_v4_create_set0_and_layout(&_ptgV4Plan, &_ptgDsl, &_ptgPl,
+                                                        _ptgConstexprSamps, _ptgConstexprIdx,
+                                                        &_ptgPushDesc, NULL)) {
+                        BOOL storageOk = YES;
+                        if (_ptgV4Plan.uses_bindless_heap) {
+                            gm_v4_extract_storage_slots(ptgMeta, _ptgStorageSlots, &_ptgIndirectStorageImages);
+                            if (_ptgIndirectStorageImages) {
+                                ptgSpv = rdna4_storage_alpha_shader(ptgSpv, NULL);
+                                if (!ptgSpv) storageOk = NO;
+                            }
+                        }
+                        if (storageOk) {
+                            _ptgSm = rdna4_spv_module(ptgSpv.bytes, ptgSpv.length, "kernel-v4-ptg", NULL);
+                            if (_ptgSm != VK_NULL_HANDLE) {
+                                _ptgSpv = ptgSpv;
+                                gm_sha256_bytes(ptgSpv.bytes, ptgSpv.length, _ptgSpvSha);
+                                _ptgHasSpvSha = YES;
+                                _ptgUseDescBuf = gm_v4_plan_uses_desc_buf(&_ptgV4Plan);
+                                _ptgGridTiles = (_ptgV4Plan.uses_grid_tiles != 0u);
+                                strlcpy(_ptgEp, sp->entry[0] ? sp->entry : "main", sizeof _ptgEp);
+                                _ptgLayoutHash = gm_v4_compute_layout_hash(&_ptgV4Plan, _ptgEp, _ptgPushDesc);
+                                _ptgVariants = [NSMutableDictionary dictionary];
+                                _ptgOwnedVariants = [NSMutableArray array];
+                                ok = YES;
+                            }
+                        }
+                    }
+                }
+            } else if (ptgErr) {
+                RDNA4LOG("partial-threadgroups compute variant skipped: %s",
+                         ptgErr.localizedDescription.UTF8String ?: "refused");
+            }
+            if (!ok) {
+                [self rdna4CleanupPartialLocked];
+                cur = 2u;
+            } else {
+                cur = 1u;
+            }
+            atomic_store_explicit(&_ptgState, cur, memory_order_release);
+        }
+        [_lock unlock];
+    }
+    if (cur != 1u) return NO;
+    if (planOut) *planOut = &_ptgV4Plan;
+    if (layoutOut) *layoutOut = _ptgPl;
+    if (dslOut) *dslOut = _ptgDsl;
+    if (pushDescOut) *pushDescOut = _ptgPushDesc;
+    if (indirectStorageOut) *indirectStorageOut = _ptgIndirectStorageImages;
+    if (storageSlotsOut) *storageSlotsOut = _ptgStorageSlots;
+    if (constexprIdxOut) *constexprIdxOut = _ptgConstexprIdx;
+    return YES;
+}
+- (VkPipeline)rdna4V4PartialPipelineForLocal:(const uint32_t[3])l multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLens tgCount:(uint32_t)tgCount sparseLo:(uint64_t)sparseLo sparseHi:(uint64_t)sparseHi storageAlpha:(BOOL)storageAlpha {
+    if (atomic_load_explicit(&_ptgState, memory_order_acquire) != 1u || !l) return VK_NULL_HANDLE;
+    const rdna4x_v4_stage_plan_t *sp = rdna4x_v4_find_stage(&_ptgV4Plan, RDNA4X_V4_STAGE_KERNEL);
+    if (!sp) return VK_NULL_HANDLE;
+    rdna4dc_caps caps = rdna4_device_caps();
+    if (!rdna4dc_workgroup_ok(&caps, l[0], l[1], l[2])) {
+        RDNA4LOG("v4 ptg compute pipeline: local size %u,%u,%u exceeds device limits", l[0], l[1], l[2]);
+        return VK_NULL_HANDLE;
+    }
+    VkPipeline fast = gm_v4_fast_cache_lookup(&_ptgFastCache, l, multiRegion, tgCount, tgLens, sparseLo, sparseHi, storageAlpha);
+    if (fast != VK_NULL_HANDLE) return fast;
+    return [self rdna4V4GetOrCompileVariant:&_ptgV4Plan
+                                      stage:sp
+                                     module:_ptgSm
+                                        spv:_ptgSpv
+                                     spvSha:_ptgSpvSha
+                                  hasSpvSha:_ptgHasSpvSha
+                               alphaModSlot:&_ptgStorageAlphaModule
+                                     layout:_ptgPl
+                                 layoutHash:_ptgLayoutHash
+                                 useDescBuf:_ptgUseDescBuf
+                                         ep:_ptgEp
+                                   variants:_ptgVariants
+                              ownedVariants:_ptgOwnedVariants
+                                  fastCache:&_ptgFastCache
+                                  isPartial:YES
+                                      local:l
+                                multiRegion:multiRegion
+                                  tgLengths:tgLens
+                                    tgCount:tgCount
+                                   sparseLo:sparseLo
+                                   sparseHi:sparseHi
+                               storageAlpha:storageAlpha];
 }
 - (BOOL)rdna4V4PM4ExportForLocal:(const uint32_t[3])local multiRegion:(BOOL)multiRegion tgLengths:(const uint32_t *)tgLengths tgCount:(uint32_t)tgCount outInfo:(radv_darwin_compute_pm4_v1 *)outInfo {
     if (outInfo) memset(outInfo, 0, sizeof(*outInfo));
@@ -1408,11 +1660,14 @@ static id<NSCopying> gm_v4_compute_variant_key(const rdna4x_v4_stage_plan_t *sp,
         if (_storageAlphaModule && _storageAlphaModule != _sm) vkDestroyShaderModule(RDNA4R.dev, _storageAlphaModule, NULL);
         if (_sm) vkDestroyShaderModule(RDNA4R.dev, _sm, NULL);
     }
+    [self rdna4CleanupPartialLocked];
     for (NSValue *e in _sharedPipeEntries) {
         gm_comp_pipe_entry_release((gm_comp_pipe_entry_t *)e.pointerValue, RDNA4R.ok ? true : false);
     }
     [_sharedPipeEntries removeAllObjects];
     [_ownedVariants removeAllObjects];
+    [_v5Variants removeAllObjects];
+    _v5Variants = nil;
     rdna4_argument_scan_reflection_plan_destroy(&_scan);
     rdna4vft_refl_destroy(&_vft);
     rdna4rtr_refl_destroy(&_rt);
@@ -1532,7 +1787,75 @@ RDNA4_DNR(RDNA4ComputePipelineState)
     return identifier;
 }
 #endif
+- (BOOL)rdna4IsTilePipeline { return _isTile; }
+- (const rdna4x_v5_runtime_facts_t *)rdna4V5Facts { return &_v5Facts; }
+- (RDNA4ComputePipelineState *)rdna4V5VariantForJson:(NSData *)variantJson {
+    if (!variantJson.length || !_ptgFn || !_dev) return self;
+    NSString *key = [[NSString alloc] initWithData:variantJson encoding:NSUTF8StringEncoding];
+    if (!key.length) return self;
+    [_lock lock];
+    if (!_v5Variants) _v5Variants = [NSMutableDictionary dictionary];
+    RDNA4ComputePipelineState *hit = _v5Variants[key];
+    if (!hit) {
+        NSData *vSpv = nil, *vMetaData = nil;
+        NSDictionary *vMetaDict = nil;
+        NSError *ve = nil;
+        const BOOL xok = _isTile
+            ? rdna4x_v5_translate_tile_pipeline(_compDesc, _ptgFn, _ptgLk, variantJson, &vSpv, &vMetaData, &ve)
+            : rdna4x_v5_translate_compute_variant(_ptgFn, _ptgLk, _compDesc, 0u, variantJson,
+                                                  &vSpv, &vMetaData, &vMetaDict, &ve);
+        if (xok && vSpv.length) {
+            hit = [[RDNA4ComputePipelineState alloc] initWithDevice:_dev
+                                                           function:_ptgFn
+                                                                spv:vSpv
+                                                           metaData:vMetaData
+                                                               meta:vMetaDict
+                                                              fname:_lbl
+                                                              error:&ve];
+            if (hit) {
+                hit->_isTile = _isTile;
+                hit->_tileSampleCount = _tileSampleCount;
+                hit->_compDesc = _compDesc;
+                _v5Variants[key] = hit;
+            }
+        }
+        if (!hit && ve) {
+            RDNA4LOG_WARN("v5 compute/tile variant compilation skipped (%s): %s",
+                          key.UTF8String ?: "", ve.localizedDescription.UTF8String ?: "refused");
+        }
+    }
+    [_lock unlock];
+    return hit ?: self;
+}
 @end
+
+GARNET_INTERNAL id rdna4_tile_device_new_pipeline(id dev, id desc, NSUInteger options,
+                                                  MTLRenderPipelineReflection **refl, NSError **error) {
+    if (error) *error = nil;
+    if (refl) *refl = nil;
+    NSError *e = nil;
+    RDNA4ComputePipelineState *p = [[RDNA4ComputePipelineState alloc]
+        initWithDevice:dev tileDescriptor:desc options:options error:&e];
+    if (!p) {
+        if (e) RDNA4LOG_ERR("tile pipeline creation failed: %s", e.localizedDescription.UTF8String);
+        if (error) *error = [e copy];
+        return nil;
+    }
+    return p;
+}
+
+GARNET_INTERNAL void rdna4_tile_device_new_pipeline_async(id dev, id desc, NSUInteger options,
+                                                          void (^handler)(id, id, NSError *)) {
+    if (!handler) return;
+    id saved = [desc respondsToSelector:@selector(copy)] ? [desc copy] : desc;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+        NSError *e = nil;
+        MTLRenderPipelineReflection *r = nil;
+        id p = rdna4_tile_device_new_pipeline(dev, saved, options, &r, &e);
+        handler(p, r, e);
+    }});
+}
+
 #ifdef RDNA4_BINARY_ARCHIVE_IMPL_INC
 GARNET_INTERNAL id rdna4_ba_compile_compute_state(id dev, id fn, NSData *spv, NSDictionary *meta, NSString *fname, NSError **err) {
     return [[RDNA4ComputePipelineState alloc] initWithDevice:dev function:fn spv:spv meta:meta fname:fname error:err];

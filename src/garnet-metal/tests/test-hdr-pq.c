@@ -284,6 +284,7 @@ static void test_classify_truth_table(void) {
                     garnet_scan_action_t expect = GARNET_SCAN_REJECT;
                     if (lf == 8u) {
                         if (fc == RDNA4S_FOURCC_BGRA) expect = GARNET_SCAN_RAW_COPY;
+                        else if (fc == RDNA4S_FOURCC_RGHA) expect = GARNET_SCAN_COMPUTE_SDR_FP16_BGRA8;
                     } else if (lf == 10u) {
                         if (!hdr) {
                             if (fc == RDNA4S_FOURCC_L10R) expect = GARNET_SCAN_RAW_COPY;
@@ -292,8 +293,8 @@ static void test_classify_truth_table(void) {
                             else if (fc == RDNA4S_FOURCC_RGHA) expect = GARNET_SCAN_COMPUTE_SDR_FP16;
                         } else {
                             if (fc == RDNA4S_FOURCC_L10R) {
-                                if (cs == GARNET_CS_ITUR_2100_PQ) expect = GARNET_SCAN_RAW_COPY;
-                                else if (garnet_hdr_cs_is_srgb_gamma(cs)) expect = GARNET_SCAN_COMPUTE_SRGB_PQ_L10R;
+                                if (cs == GARNET_CS_ITUR_2100_PQ || cs == GARNET_CS_SDR) expect = GARNET_SCAN_RAW_COPY;
+                                else if (cs == GARNET_CS_EXT_SRGB) expect = GARNET_SCAN_COMPUTE_SRGB_PQ_L10R;
                             } else if (fc == RDNA4S_FOURCC_RGHA) {
                                 if (garnet_hdr_cs_is_ext_linear(cs)) expect = GARNET_SCAN_COMPUTE_PQ_FP16;
                                 else if (garnet_hdr_cs_is_srgb_gamma(cs)) expect = GARNET_SCAN_COMPUTE_SRGB_PQ_FP16;
@@ -391,12 +392,15 @@ static void test_geom_and_push_constants(void) {
               pc.width == w && pc.height == h && pc.srcPitchBytes == fp16_bpr &&
               pc.dstPitchBytes == dp && pc.mode == GARNET_HDR_PQ_MODE_FP16 &&
               pc.refWhiteNits == 203.0f && pc.srcOffsetBytes == 4096u && pc.reserved == 0u);
-        CHECK("fill_pc bgra-to-l10r accepts GARNET_CS_UNKNOWN with mode 2",
+        CHECK("fill_pc bgra-to-l10r selects mode 2 in SDR and mode 10 in HDR",
               garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_BGRA_TO_L10R, GARNET_CS_UNKNOWN,
                                     w, h, dp, dp, 0u, 0.0f) == 1 &&
               pc.width == w && pc.height == h && pc.srcPitchBytes == dp &&
               pc.dstPitchBytes == dp && pc.mode == GARNET_HDR_PQ_MODE_BGRA8_TO_L10R &&
-              pc.srcOffsetBytes == 0u && pc.reserved == 0u);
+              pc.srcOffsetBytes == 0u && pc.reserved == 0u &&
+              garnet_hdr_pq_fill_pc_ex(&pc, GARNET_SCAN_BGRA_TO_L10R, GARNET_CS_UNKNOWN,
+                                       w, h, dp, dp, 0u, 203.0f, 1u) == 1 &&
+              pc.mode == GARNET_HDR_PQ_MODE_BGRA8_TO_L10R_HDR);
         CHECK("fill_pc sRGB-EOTF PQ modes 3/4/5",
               garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_COMPUTE_SRGB_PQ_FP16, GARNET_CS_EXT_SRGB,
                                     w, h, fp16_bpr, dp, 0u, 203.0f) == 1 &&
@@ -420,6 +424,13 @@ static void test_geom_and_push_constants(void) {
               garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_COMPUTE_SDR_W30R, GARNET_CS_EXT_LINEAR_DISPLAY_P3,
                                     w, h, dp, dp, 0u, 0.0f) == 1 &&
               pc.mode == GARNET_HDR_PQ_MODE_SDR_LIN_W30R);
+        CHECK("fill_pc 8-bpc RGhA fallback modes 11/12",
+              garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_COMPUTE_SDR_FP16_BGRA8, GARNET_CS_SDR,
+                                    w, h, fp16_bpr, dp, 0u, 0.0f) == 1 &&
+              pc.mode == GARNET_HDR_PQ_MODE_SDR_FP16_BGRA8 &&
+              garnet_hdr_pq_fill_pc(&pc, GARNET_SCAN_COMPUTE_SDR_FP16_BGRA8, GARNET_CS_EXT_LINEAR_SRGB,
+                                    w, h, fp16_bpr, dp, 0u, 0.0f) == 1 &&
+              pc.mode == GARNET_HDR_PQ_MODE_SDR_LIN_FP16_BGRA8);
         CHECK("geom checks new 8-Bpp and 4-Bpp actions",
               garnet_hdr_src_geom_ok(GARNET_SCAN_COMPUTE_SRGB_PQ_FP16, w, h, fp16_bpr, (uint64_t)fp16_bpr * h, w, h, dp) == 1 &&
               garnet_hdr_src_geom_ok(GARNET_SCAN_COMPUTE_SDR_FP16, w, h, w * 4u, (uint64_t)w * 4u * h, w, h, dp) == 0 &&
@@ -485,6 +496,34 @@ static void test_bgra8_to_l10r_goldens(void) {
         prev = r10;
     }
     CHECK("bgra-to-l10r 256-level bit expansion exact & monotonic", all_ok == 1u);
+
+    /* HDR-active BGRA8 fallback uses 4x4 ordered Bayer dithering while preserving 0 and 255. */
+    uint32_t bayer_seen = 0u;
+    double bayer_sum = 0.0;
+    uint32_t spread_mask_119 = 0u;
+    int black_ok = 1, white_ok = 1, neutral_ok = 1;
+    for (uint32_t y = 0u; y < 4u; ++y) {
+        for (uint32_t x = 0u; x < 4u; ++x) {
+            float b = garnet_hdr_bayer4x4_01(x, y);
+            uint32_t idx = (uint32_t)floor(b * 16.0f);
+            if (idx < 16u) bayer_seen |= (1u << idx);
+            bayer_sum += b;
+            if (garnet_bgra8_to_l10r_hdr_dither_pixel(0xFF000000u, x, y) != 0xC0000000u)
+                black_ok = 0;
+            if (garnet_bgra8_to_l10r_hdr_dither_pixel(0xFFFFFFFFu, x, y) != 0xFFFFFFFFu)
+                white_ok = 0;
+            uint32_t p119 = garnet_bgra8_to_l10r_hdr_dither_pixel(0xFF777777u, x, y);
+            uint32_t r = (p119 >> 20u) & 0x3FFu;
+            uint32_t g = (p119 >> 10u) & 0x3FFu;
+            uint32_t bl = p119 & 0x3FFu;
+            if (r != g || g != bl || r < 475u || r > 480u) neutral_ok = 0;
+            spread_mask_119 |= (1u << (r - 475u));
+        }
+    }
+    CHECK("hdr bgra8 4x4 Bayer dithering covers 16 levels, keeps 0/255 & neutral gray, spreads band",
+          bayer_seen == 0xFFFFu && fabs(bayer_sum - 8.0) < 1e-5 &&
+          black_ok == 1 && white_ok == 1 && neutral_ok == 1 &&
+          __builtin_popcount(spread_mask_119) >= 4);
 }
 
 static void test_embedded_spv_sanity(void) {
@@ -640,25 +679,40 @@ static void test_icc_cicp_parser(void) {
     n = build_icc_with_cicp(buf, sizeof buf, 0u, 1, 9u, 16u, 0u, 0u);
     CHECK("icc cicp narrow range fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
 
-    /* EDID ICC v2.1.0 RGB display profile (13 tags, no 'cicp') maps to Rec.709/sRGB and
-     * is accepted in HDR10 via the sRGB EOTF -> PQ path instead of rejecting as UNKNOWN. */
+    /* EDID ICC v2.1.0 RGB display profile (13 tags, no 'cicp') maps to GARNET_CS_SDR:
+     * 'RGhA'/'w30r' extended-range surfaces run sRGB EOTF -> PQ, while 'l10r' scanout surfaces
+     * (already BT.2020 ST.2084 PQ-encoded by CoreDisplay under HDR10) pass through via RAW_COPY
+     * to prevent Double-PQ crushing 203 nits (594/1023) down to ~60 nits (468/1023). */
     n = build_icc_with_cicp(buf, sizeof buf, 13u, 0, 0u, 0u, 0u, 0u);
     put_be32(buf + 8u,  0x02100000u); /* ICC v2.1.0 */
     put_be32(buf + 12u, 0x6D6E7472u); /* 'mntr' */
     put_be32(buf + 16u, 0x52474220u); /* 'RGB ' */
     const garnet_colorspace_t edid_cs = garnet_hdr_parse_icc_profile(buf, n);
-    CHECK("icc v2.1.0 RGB without cicp maps to Rec.709/sRGB and routes HDR10 via sRGB EOTF->PQ",
+    CHECK("icc v2.1.0 RGB without cicp routes RGhA/w30r via sRGB->PQ and l10r via RAW_COPY (no Double-PQ)",
           edid_cs == GARNET_CS_SDR &&
           garnet_scan_classify(10u, 1u, RDNA4S_FOURCC_RGHA, edid_cs) == GARNET_SCAN_COMPUTE_SRGB_PQ_FP16 &&
           garnet_scan_classify(10u, 1u, RDNA4S_FOURCC_W30R, edid_cs) == GARNET_SCAN_COMPUTE_SRGB_PQ_W30R &&
-          garnet_scan_classify(10u, 1u, RDNA4S_FOURCC_L10R, edid_cs) == GARNET_SCAN_COMPUTE_SRGB_PQ_L10R);
+          garnet_scan_classify(10u, 1u, RDNA4S_FOURCC_L10R, edid_cs) == GARNET_SCAN_RAW_COPY &&
+          garnet_scan_classify(10u, 1u, RDNA4S_FOURCC_L10R, GARNET_CS_EXT_SRGB) == GARNET_SCAN_COMPUTE_SRGB_PQ_L10R &&
+          garnet_scan_classify(10u, 1u, RDNA4S_FOURCC_L10R, GARNET_CS_UNKNOWN) == GARNET_SCAN_REJECT);
 
-    /* Non-RGB ICC v2 ('CMYK'), ICC v4 without 'cicp', zeroed header, and corrupt tag table fail closed. */
+    /* Non-RGB ICC v2 ('CMYK'), ICC v5 without 'cicp', zeroed header, and corrupt tag table fail closed;
+     * standard ICC v4.x RGB profiles without 'cicp' (e.g. Display P3 / ColorSync) map to GARNET_CS_SDR. */
     put_be32(buf + 16u, 0x434D594Bu); /* 'CMYK' */
     CHECK("icc v2 CMYK without cicp fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
     put_be32(buf + 16u, 0x52474220u);
-    put_be32(buf + 8u,  0x04400000u); /* ICC v4.4 without cicp */
-    CHECK("icc v4 without cicp fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    put_be32(buf + 8u,  0x04400000u); /* ICC v4.4 RGB without cicp */
+    const garnet_colorspace_t icc4_cs = garnet_hdr_parse_icc_profile(buf, n);
+    CHECK("icc v4 RGB without cicp maps to GARNET_CS_SDR (RGhA sRGB->PQ, l10r HDR10 RAW_COPY)",
+          icc4_cs == GARNET_CS_SDR &&
+          garnet_scan_classify(10u, 1u, RDNA4S_FOURCC_RGHA, icc4_cs) == GARNET_SCAN_COMPUTE_SRGB_PQ_FP16 &&
+          garnet_scan_classify(10u, 1u, RDNA4S_FOURCC_L10R, icc4_cs) == GARNET_SCAN_RAW_COPY &&
+          garnet_scan_classify(8u, 0u, RDNA4S_FOURCC_RGHA, icc4_cs) == GARNET_SCAN_COMPUTE_SDR_FP16_BGRA8);
+    put_be32(buf + 16u, 0x434D594Bu); /* ICC v4 CMYK still fails closed */
+    CHECK("icc v4 CMYK without cicp fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
+    put_be32(buf + 16u, 0x52474220u);
+    put_be32(buf + 8u,  0x05000000u); /* ICC v5 without cicp fails closed */
+    CHECK("icc v5 without cicp fails closed", garnet_hdr_parse_icc_profile(buf, n) == GARNET_CS_UNKNOWN);
     put_be32(buf + 8u,  0x02100000u);
     put_be32(buf + 136u, 0xFFFFFFF0u); /* corrupt tag offset */
     CHECK("icc v2 without cicp and corrupt tag offset fails closed",

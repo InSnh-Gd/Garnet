@@ -478,6 +478,7 @@ static void gm_rpbuf_give(gm_render_pass_buf_t *pb) {
     _argumentIntents = [NSMutableArray array];
     _argumentSummaryAttempts = [NSMutableArray array];
     gm_cb_seg_queue_init(&_segQueue);
+    gm_cb_res_sync_init(&_resSyncList);
     gm_cb_state_init(&_core, rdna4_resource_uid(NULL), VK_NULL_HANDLE);
     gm_bytes_ring_init(&_bytesRing, RDNA4R.bytesPool.initialized ? &RDNA4R.bytesPool : NULL);
     if (q) {
@@ -551,6 +552,7 @@ static void gm_rpbuf_give(gm_render_pass_buf_t *pb) {
 - (void)dealloc {
     [self rdna4ReleaseCommittedSharedSignals];
     [self rdna4PoolDone];
+    gm_cb_res_sync_destroy(&_resSyncList);
     if (_renderPassBuf && !_renderPassBufInUse) {
         gm_rpbuf_give(_renderPassBuf);
         _renderPassBuf = NULL;
@@ -841,10 +843,35 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
     }
 }
 
+static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isWrite) {
+    if (!cb || !obj) return;
+    if ([obj isKindOfClass:RDNA4Buffer.class]) {
+        RDNA4Buffer *b = (RDNA4Buffer *)obj;
+        if (b->_isRingChunk) return;
+        const bool wr = isWrite || !b->_hostReadOnly;
+        (void)gm_cb_res_sync_note(&cb->_resSyncList, &b->_resSync, wr);
+    } else if ([obj isKindOfClass:RDNA4Texture.class]) {
+        RDNA4Texture *root = (RDNA4Texture *)obj;
+        while (root->_parentTex) root = root->_parentTex;
+        (void)gm_cb_res_sync_note(&cb->_resSyncList, &root->_resSync, isWrite ? true : false);
+        if (isWrite && [root rdna4BufLinear] && root->_parentBuf && !root->_hostReadOnly) {
+            (void)gm_cb_res_sync_note(&cb->_resSyncList, &root->_parentBuf->_resSync, true);
+        }
+    }
+}
+
 - (void)rdna4Retain:(id)obj {
     if (!obj) return;
     gm_cb_track_heap_res(self, obj);
     [_retained addObject:obj];
+    gm_cb_track_res_sync(self, obj, NO);
+}
+
+- (void)rdna4TrackResourceWrite:(id)obj {
+    if (!obj) return;
+    gm_cb_track_heap_res(self, obj);
+    [_retained addObject:obj];
+    gm_cb_track_res_sync(self, obj, YES);
 }
 
 - (void)rdna4SyncIOAccelSharedTexture:(RDNA4Texture *)root skipPageon:(BOOL)skipPageon GM_OBJC_DIRECT {
@@ -854,7 +881,16 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
     [_ioAccelSyncedTextures addObject:root];
     VkSemaphore wsem = VK_NULL_HANDLE;
     uint64_t wval = 0ull;
-    (void)rdna4_ioaccel_res_sync_seed_ex(root, skipPageon, &wsem, &wval);
+    BOOL didPageon = NO;
+    BOOL externalWrite = NO;
+    (void)rdna4_ioaccel_res_sync_seed_ex(root, skipPageon, &wsem, &wval, &didPageon, &externalWrite);
+    if (externalWrite) {
+        root->_writtenDirty = YES;
+        gm_ioaccel_vram_note_tex_written(root);
+    }
+    if (didPageon) {
+        atomic_store_explicit(&root->_hicHostDirty, true, memory_order_release);
+    }
     if (wsem != VK_NULL_HANDLE && wval != 0ull) {
         [self rdna4AddExternalTimelineWait:wsem
                                      value:wval
@@ -889,19 +925,39 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
 
 - (void)rdna4ResyncIOAccelSharedTexturesAfterWait GM_OBJC_DIRECT {
     if (!_ioAccelSyncedTextures.count) return;
+    BOOL anyDidPageon = NO;
     for (RDNA4Texture *root in _ioAccelSyncedTextures) {
         if (!root || !root->_ioAccelSharedVram || !root->_ios) continue;
         const uint32_t curSeed = IOSurfaceGetSeed(root->_ios);
         if (curSeed == atomic_load_explicit(&root->_iosLastSeed, memory_order_acquire)) continue;
-        root->_writtenDirty = YES;
         VkSemaphore wsem = VK_NULL_HANDLE;
         uint64_t wval = 0ull;
-        (void)rdna4_ioaccel_res_sync_seed(root, &wsem, &wval);
+        BOOL didPageon = NO;
+        BOOL externalWrite = NO;
+        (void)rdna4_ioaccel_res_sync_seed_ex(root, NO, &wsem, &wval, &didPageon, &externalWrite);
+        if (externalWrite) {
+            root->_writtenDirty = YES;
+            gm_ioaccel_vram_note_tex_written(root);
+        } else {
+            root->_writtenDirty = YES;
+        }
+        if (didPageon) {
+            atomic_store_explicit(&root->_hicHostDirty, true, memory_order_release);
+            (void)gm_vk_note_hic_host_write(&RDNA4R.coreDev);
+            anyDidPageon = YES;
+        }
         if (wsem != VK_NULL_HANDLE && wval != 0ull) {
             [self rdna4AddExternalTimelineWait:wsem
                                          value:wval
                                          stage:VK_PIPELINE_STAGE_ALL_COMMANDS_BIT];
         }
+    }
+    if (anyDidPageon && RDNA4R.ok) {
+        /* SDMA pageon ran after this segment's Vulkan CB was already recorded:
+         * invalidate GFX12 GL2 before submitting so shaders never read stale lines. */
+        (void)rdna4_oneshot(NULL, ^(VkCommandBuffer gcmd) {
+            (void)gm_vk_cmd_emit_hic_gl2_barrier(&RDNA4R.coreDev, gcmd, false);
+        }, NULL);
     }
 }
 
@@ -1052,9 +1108,11 @@ static inline void gm_cb_track_heap_res(RDNA4CommandBuffer *cb, id obj) {
 }
 
 - (void)rdna4UseResource:(id)resource usage:(MTLResourceUsage)usage {
-    (void)usage;
     if (!resource) return;
     [self rdna4Retain:resource];
+    if ((usage & MTLResourceUsageWrite) != 0u) {
+        gm_cb_track_res_sync(self, resource, YES);
+    }
     if ([resource isKindOfClass:RDNA4Buffer.class]) {
         [self rdna4TouchManaged:(RDNA4Buffer *)resource];
     } else if ([resource isKindOfClass:RDNA4Texture.class]) {
@@ -1248,6 +1306,8 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
     }
     RDNA4Texture *root = t;
     while (root && root->_parentTex) root = root->_parentTex;
+    [self rdna4Retain:root];
+    gm_cb_track_res_sync(self, root, YES);
     const BOOL isSharedVram = (root && root->_ioAccelSharedVram) ? YES : NO;
     if ([t rdna4IsIOS]) {
         [self rdna4HoldIOSurfaceUseCount:t];
@@ -2215,6 +2275,7 @@ static void gm_cb_submitted(RDNA4CommandBuffer *cb);
                 _dbRecToken = 0ull;
             }
             gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
+            gm_cb_res_sync_commit(&_resSyncList, _pser);
             if (_ioAccelWrittenTextures.count > 0u) {
                 const uint32_t pubKh = useComp
                     ? _q->_sched.compute_tl_khandle : _q->_sched.gfx_tl_khandle;
@@ -2392,6 +2453,7 @@ static void gm_cb_submitted(RDNA4CommandBuffer *cb);
         _dbRecToken = 0ull;
     }
     gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
+    gm_cb_res_sync_commit(&_resSyncList, _pser);
     if (lastChainedSigVal != 0ull && _q) {
         _core.signal_val = lastChainedSigVal;
         _core.uses_compute_queue = lastChainedIsCompute ? true : false;
@@ -3102,6 +3164,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 _dbRecToken = 0ull;
             }
             gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
+            gm_cb_res_sync_commit(&_resSyncList, _pser);
         } else {
             if (_recording && !_ended && _vk != VK_NULL_HANDLE) {
                 [self rdna4PrepareDispScanoutForCmd:_vk];
@@ -3212,6 +3275,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 _dbRecToken = 0ull;
             }
             gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
+            gm_cb_res_sync_commit(&_resSyncList, _pser);
 
             _kernelEnd = (double)rdna4_now() * 1e-9;
             if (_kernelEnd < _kernelStart) _kernelEnd = _kernelStart;
@@ -3700,6 +3764,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     }
     [_ioAccelSyncedTextures removeAllObjects];
     [_ioAccelWrittenTextures removeAllObjects];
+    gm_cb_res_sync_abort(&_resSyncList);
     [_retained removeAllObjects];
 }
 
@@ -4001,6 +4066,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     _argumentIntents = [NSMutableArray array];
     _argumentSummaryAttempts = [NSMutableArray array];
     gm_cb_seg_queue_init(&_segQueue);
+    gm_cb_res_sync_init(&_resSyncList);
     gm_cb_state_init(&_core, rdna4_resource_uid(NULL), cmd);
     gm_bytes_ring_init(&_bytesRing, RDNA4R.bytesPool.initialized ? &RDNA4R.bytesPool : NULL);
     pthread_mutex_init(&_retireMu, NULL);
@@ -4018,11 +4084,13 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     if (!obj) return;
     gm_cb_track_heap_res(self, obj);
     [_retained addObject:obj];
+    gm_cb_track_res_sync(self, obj, NO);
 }
 - (void)rdna4RetainArgument:(id)obj {
     if (!obj) return;
     gm_cb_track_heap_res(self, obj);
     [_retained addObject:obj];
+    gm_cb_track_res_sync(self, obj, NO);
 }
 - (void)rdna4UseHeap:(id)heap {
     if (!heap) return;
@@ -4035,17 +4103,23 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
         [_usedHeaps addObject:h];
     }
 }
-- (void)rdna4UpdateFence:(id<MTLFence>)fence {
+- (void)rdna4UpdateFence:(id<MTLFence>)fence emitBarrier:(BOOL)emitBarrier {
     if ([fence isKindOfClass:RDNA4Fence.class]) {
         RDNA4Fence *f = (RDNA4Fence *)fence;
+        atomic_store_explicit(&f->_serial, _core.cb_id, memory_order_release);
         RDNA4FenceCheckpoint *cp = [f rdna4UpdateCheckpointForCB:_core.cb_id];
         if (cp) [_fenceUpdates addObject:cp];
         [self rdna4RetainEncoded:f];
     }
-    if (_vk != VK_NULL_HANDLE) rdna4_full_barrier(_vk);
-    _pendingBarrierMask = 0u;
+    if (emitBarrier && _vk != VK_NULL_HANDLE) {
+        rdna4_full_barrier_for_queue(_vk, [self rdna4CurrentSegmentIsCompute]);
+        _pendingBarrierMask = 0u;
+    }
 }
-- (void)rdna4WaitForFence:(id<MTLFence>)fence {
+- (void)rdna4UpdateFence:(id<MTLFence>)fence {
+    [self rdna4UpdateFence:fence emitBarrier:YES];
+}
+- (void)rdna4WaitForFence:(id<MTLFence>)fence emitBarrier:(BOOL)emitBarrier {
     if ([fence isKindOfClass:RDNA4Fence.class]) {
         RDNA4Fence *f = (RDNA4Fence *)fence;
         RDNA4FenceCheckpoint *cp = [f rdna4WaitCheckpoint];
@@ -4062,8 +4136,13 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
         }
         [self rdna4RetainEncoded:f];
     }
-    if (_vk != VK_NULL_HANDLE) rdna4_full_barrier(_vk);
-    _pendingBarrierMask = 0u;
+    if (emitBarrier && _vk != VK_NULL_HANDLE) {
+        rdna4_full_barrier_for_queue(_vk, [self rdna4CurrentSegmentIsCompute]);
+        _pendingBarrierMask = 0u;
+    }
+}
+- (void)rdna4WaitForFence:(id<MTLFence>)fence {
+    [self rdna4WaitForFence:fence emitBarrier:YES];
 }
 - (BOOL)rdna4HasArgumentWrites {
     if (_ended) return NO;
@@ -4454,6 +4533,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
             _dbRecToken = 0ull;
         }
         gm_hotpath_note_submit_serial(&RDNA4R.hotpathRouter, _pser);
+    gm_cb_res_sync_commit(&_resSyncList, _pser);
     }
     if (rdna4mtl4_ioaccel_publish_on_submit(_ioAccelWrittenTextures.count > 0u,
                                             _ioAccelSharedWritesPublished ? true : false,

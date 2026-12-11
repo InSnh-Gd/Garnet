@@ -356,6 +356,13 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
 
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
                        options:(NSUInteger)options noFallback:(BOOL)nofb error:(NSError **)err {
+    return [self initWithDevice:dev descriptor:d options:options noFallback:nofb
+                    variantJson:nil error:err];
+}
+
+- (instancetype)initWithDevice:(id)dev descriptor:(MTLRenderPipelineDescriptor *)d
+                       options:(NSUInteger)options noFallback:(BOOL)nofb
+                   variantJson:(NSData *)variantJson error:(NSError **)err {
     const BOOL forceLegacyRp = ((options & RDNA4_PSO_OPT_LEGACY_RP) != 0u) ? YES : NO;
     const BOOL forceNoShaderObj =
         (nofb || (options & (RDNA4_PSO_OPT_NO_SHADER_OBJ | RDNA4_PSO_OPT_SAMPLE_LOC | RDNA4_PSO_OPT_LEGACY_RP)) != 0u)
@@ -369,6 +376,7 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     _icbVariants = [NSMutableDictionary dictionary];
     _owned = [NSMutableArray array];
     _specDesc = [d copy];
+    _v5VariantJson = [variantJson copy];
     _ownerToken = rdna4_vft_next_owner_token();
     _hasFrag = (d.fragmentFunction != nil);
     _dispDrawBits = rdna4df_draw_bits(d.fragmentFunction.name.UTF8String);
@@ -412,7 +420,7 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     const BOOL hasVftOrIftLinks = ((vlk && (vlk->visibleFns.count || vlk->intersectionFns.count)) ||
                                    (flk && (flk->visibleFns.count || flk->intersectionFns.count))) ? YES : NO;
     BOOL cacheEligible = (((options & ~3u) == 0u) && !forceNoShaderObj && !_icb && !hasBinaryArchives && !isTessDesc &&
-                          !hasVftOrIftLinks && !rdna4_render_pso_cache_disabled()) ? YES : NO;
+                          !hasVftOrIftLinks && !variantJson.length && !rdna4_render_pso_cache_disabled()) ? YES : NO;
 
     /* Build full-state 256-entry Render PSO LRU key (formats, blend, depth/stencil, linkage, vertex desc). */
     garnet_render_pso_key_t key;
@@ -559,7 +567,7 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     NSData *baVk = nil;
     rdna4ba_fingerprint_t baFp = { 0 };
     NSError *baErr = nil;
-    if (!forceLegacyRp &&
+    if (!forceLegacyRp && !variantJson.length &&
         !rdna4_ba_lookup_render(dev, d, (options & 0x7ul), &vsSpv, &baVsMeta, &fsSpv, &baFsMeta, &baVk, &baFp, &baHit, &baErr)) {
         if (err) *err = baErr;
         return nil;
@@ -582,13 +590,22 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     }
 #endif
     if (!baHit && d.vertexFunction &&
-        !rdna4x_v4_translate_render_pair(d, &vsSpv, &fsSpv, &vsMetaData, &fsMetaData, err)) {
+        !(variantJson.length
+            ? rdna4x_v5_translate_render_pair_variant(d, variantJson, &vsSpv, &fsSpv, &vsMetaData, &fsMetaData, err)
+            : rdna4x_v4_translate_render_pair(d, &vsSpv, &fsSpv, &vsMetaData, &fsMetaData, err))) {
         return nil;
     }
 
     if (vsSpv && !(vsSpv = rdna4_storage_alpha_shader(vsSpv, err))) return nil;
     if (fsSpv && !(fsSpv = rdna4_storage_alpha_shader(fsSpv, err))) return nil;
     if (fsSpv && !(fsSpv = rdna4_fragment_attachment_exports(fsSpv, d.colorAttachments, err))) return nil;
+
+    if (!variantJson.length) {
+        rdna4x_v5_parse_facts_from_meta(vsMetaData, &_v5Facts);
+        if (_v5Facts.mask == 0ull && fsMetaData.length && fsMetaData != vsMetaData) {
+            rdna4x_v5_parse_facts_from_meta(fsMetaData, &_v5Facts);
+        }
+    }
 
     /* Parse unified render_pair metadata (or merge separate VS + FS ABI v4 plans) on heap
      * to keep this initializer's stack frame light across 256-entry push plans. */
@@ -648,11 +665,13 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     } else {
         memset(&_rtV, 0, sizeof(_rtV));
     }
+    if (d.vertexFunction) rdna4_rt_fill_ift_from_link_ctx(d.vertexFunction, &_rtV);
     if (_hasFrag && fsMetaDict) {
         if (!rdna4_rt_parse_meta(fsMetaDict, &_rtF, err)) return nil;
     } else {
         memset(&_rtF, 0, sizeof(_rtF));
     }
+    if (_hasFrag && d.fragmentFunction) rdna4_rt_fill_ift_from_link_ctx(d.fragmentFunction, &_rtF);
     BOOL hasVftMeta = (_vftV.present || _vftF.present || _vftV.table_count > 0u || _vftF.table_count > 0u) ? YES : NO;
     BOOL hasRenderRT = (rdna4rtr_refl_uses_raytracing(&_rtV) || rdna4rtr_refl_uses_raytracing(&_rtF)) ? YES : NO;
     if ((hasVftMeta || hasRenderRT) &&
@@ -925,6 +944,8 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
             _cba[i] = blends[i];
             _pc.caFmt[i] = f->vk;
             _pc.blends[i] = blends[i];
+            _psoColorMask |= (1u << i);
+            _psoColorFmts[i] = ca.pixelFormat;
             nColors = (uint32_t)(i + 1u);
         }
         if (_fetch && _fetchMax > nColors && _fetchMax <= 8u) {
@@ -1726,6 +1747,38 @@ rpso_insert_cache:
             vk->destroy_render_pass(RDNA4R.dev, _rp, NULL);
         }
     }
+    [_v5Variants removeAllObjects];
+    _v5Variants = nil;
+}
+
+- (const rdna4x_v5_runtime_facts_t *)rdna4V5Facts {
+    return &_v5Facts;
+}
+
+- (RDNA4RenderPipelineState *)rdna4V5VariantForJson:(NSData *)variantJson {
+    if (!variantJson.length || !_specDesc || !_dev) return self;
+    NSString *key = [[NSString alloc] initWithData:variantJson encoding:NSUTF8StringEncoding];
+    if (!key.length) return self;
+    [_lock lock];
+    if (!_v5Variants) _v5Variants = [NSMutableDictionary dictionary];
+    RDNA4RenderPipelineState *hit = _v5Variants[key];
+    if (!hit) {
+        NSError *ve = nil;
+        hit = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
+                                                    descriptor:_specDesc
+                                                       options:0u
+                                                    noFallback:NO
+                                                   variantJson:variantJson
+                                                         error:&ve];
+        if (hit) {
+            _v5Variants[key] = hit;
+        } else if (ve) {
+            RDNA4LOG_WARN("v5 render variant compilation skipped (%s): %s",
+                          key.UTF8String ?: "", ve.localizedDescription.UTF8String ?: "refused");
+        }
+    }
+    [_lock unlock];
+    return hit ?: self;
 }
 
 - (id)device { return _dev; }
@@ -1756,7 +1809,7 @@ rpso_insert_cache:
                 _dynPipeVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
                                                                         descriptor:_specDesc
                                                                            options:RDNA4_PSO_OPT_NO_SHADER_OBJ
-                                                                        noFallback:NO error:NULL];
+                                                                        noFallback:NO variantJson:_v5VariantJson error:NULL];
             }
             VkPipeline dp = _dynPipeVariant ? [_dynPipeVariant vkPipeline] : VK_NULL_HANDLE;
             [_lock unlock];
@@ -1767,7 +1820,7 @@ rpso_insert_cache:
             _slVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
                                                                descriptor:_specDesc
                                                                   options:(RDNA4_PSO_OPT_SAMPLE_LOC | RDNA4_PSO_OPT_NO_SHADER_OBJ)
-                                                               noFallback:NO error:NULL];
+                                                               noFallback:NO variantJson:_v5VariantJson error:NULL];
         }
         VkPipeline slPipe = _slVariant ? [_slVariant vkPipeline] : VK_NULL_HANDLE;
         [_lock unlock];
@@ -1784,7 +1837,7 @@ rpso_insert_cache:
             _legacyRpVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
                                                                      descriptor:_specDesc
                                                                         options:RDNA4_PSO_OPT_LEGACY_RP
-                                                                     noFallback:NO error:NULL];
+                                                                     noFallback:NO variantJson:_v5VariantJson error:NULL];
         }
         VkPipeline lp = _legacyRpVariant ? [_legacyRpVariant vkPipeline] : VK_NULL_HANDLE;
         [_lock unlock];
@@ -1795,7 +1848,7 @@ rpso_insert_cache:
         _legacyRpSlVariant = [[RDNA4RenderPipelineState alloc] initWithDevice:_dev
                                                                    descriptor:_specDesc
                                                                       options:(RDNA4_PSO_OPT_LEGACY_RP | RDNA4_PSO_OPT_SAMPLE_LOC)
-                                                                   noFallback:NO error:NULL];
+                                                                   noFallback:NO variantJson:_v5VariantJson error:NULL];
     }
     VkPipeline lslPipe = _legacyRpSlVariant ? [_legacyRpSlVariant vkPipeline] : VK_NULL_HANDLE;
     [_lock unlock];

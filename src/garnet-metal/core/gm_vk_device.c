@@ -24,6 +24,138 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 } VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT;
 #endif
 
+#ifndef VK_KHR_MAINTENANCE_8_EXTENSION_NAME
+#define VK_KHR_MAINTENANCE_8_EXTENSION_NAME "VK_KHR_maintenance8"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR ((VkStructureType)1000574000)
+typedef struct VkPhysicalDeviceMaintenance8FeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 maintenance8;
+} VkPhysicalDeviceMaintenance8FeaturesKHR;
+#endif
+
+#ifndef VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME
+#define VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME "VK_KHR_shader_maximal_reconvergence"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR ((VkStructureType)1000434000)
+typedef struct VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderMaximalReconvergence;
+} VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME
+#define VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME "VK_KHR_shader_subgroup_uniform_control_flow"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR ((VkStructureType)1000323000)
+typedef struct VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderSubgroupUniformControlFlow;
+} VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_SHADER_FMA_EXTENSION_NAME
+#define VK_KHR_SHADER_FMA_EXTENSION_NAME "VK_KHR_shader_fma"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR ((VkStructureType)1000579000)
+typedef struct VkPhysicalDeviceShaderFmaFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderFmaFloat16;
+    VkBool32 shaderFmaFloat32;
+    VkBool32 shaderFmaFloat64;
+} VkPhysicalDeviceShaderFmaFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME
+#define VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME "VK_KHR_shader_subgroup_rotate"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR ((VkStructureType)1000416000)
+typedef struct VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderSubgroupRotate;
+    VkBool32 shaderSubgroupRotateClustered;
+} VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME
+#define VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME "VK_KHR_workgroup_memory_explicit_layout"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR ((VkStructureType)1000336000)
+typedef struct VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 workgroupMemoryExplicitLayout;
+    VkBool32 workgroupMemoryExplicitLayoutScalarBlockLayout;
+    VkBool32 workgroupMemoryExplicitLayout8BitAccess;
+    VkBool32 workgroupMemoryExplicitLayout16BitAccess;
+} VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR;
+#endif
+
+#ifndef VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME
+#define VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME "VK_KHR_shader_quad_control"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR ((VkStructureType)1000235000)
+typedef struct VkPhysicalDeviceShaderQuadControlFeaturesKHR {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderQuadControl;
+} VkPhysicalDeviceShaderQuadControlFeaturesKHR;
+#endif
+
+#ifndef VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME
+#define VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME "VK_EXT_attachment_feedback_loop_layout"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT ((VkStructureType)1000339000)
+typedef struct VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 attachmentFeedbackLoopLayout;
+} VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT;
+#endif
+
+#ifndef VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME
+#define VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME "VK_EXT_shader_stencil_export"
+#endif
+
+#ifndef VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME
+#define VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME "VK_EXT_border_color_swizzle"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT ((VkStructureType)1000411000)
+typedef struct VkPhysicalDeviceBorderColorSwizzleFeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 borderColorSwizzle;
+    VkBool32 borderColorSwizzleFromImage;
+} VkPhysicalDeviceBorderColorSwizzleFeaturesEXT;
+#endif
+
+#ifndef VK_EXT_DEPTH_CLAMP_CONTROL_EXTENSION_NAME
+#define VK_EXT_DEPTH_CLAMP_CONTROL_EXTENSION_NAME "VK_EXT_depth_clamp_control"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT ((VkStructureType)1000582000)
+typedef struct VkPhysicalDeviceDepthClampControlFeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 depthClampControl;
+} VkPhysicalDeviceDepthClampControlFeaturesEXT;
+#endif
+
+#ifndef VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME
+#define VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME "VK_EXT_depth_clip_enable"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT ((VkStructureType)1000102000)
+typedef struct VkPhysicalDeviceDepthClipEnableFeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 depthClipEnable;
+} VkPhysicalDeviceDepthClipEnableFeaturesEXT;
+#endif
+
+#ifndef VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME
+#define VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME "VK_EXT_shader_image_atomic_int64"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT ((VkStructureType)1000234000)
+typedef struct VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 shaderImageInt64Atomics;
+    VkBool32 sparseImageInt64Atomics;
+} VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT;
+#endif
+
 gm_lock_tls_t *gm_lock_tls(void) {
     static _Thread_local gm_lock_tls_t tls;
     return &tls;
@@ -1050,6 +1182,42 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     } mlas_avail = {
         .sType = (VkStructureType)1000648000u,
     };
+    VkPhysicalDeviceMaintenance8FeaturesKHR maint8_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR,
+    };
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR max_reconv_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
+    };
+    VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR sg_ucf_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR,
+    };
+    VkPhysicalDeviceShaderFmaFeaturesKHR fma_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR,
+    };
+    VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR sg_rot_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR,
+    };
+    VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_layout_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR,
+    };
+    VkPhysicalDeviceShaderQuadControlFeaturesKHR quad_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR,
+    };
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT att_fb_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
+    };
+    VkPhysicalDeviceBorderColorSwizzleFeaturesEXT bc_swizzle_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT,
+    };
+    VkPhysicalDeviceDepthClampControlFeaturesEXT depth_clamp_ctrl_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT,
+    };
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT depth_clip_en_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+    };
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT img_i64_avail = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT,
+    };
 
     void **avail_tail = &vk13_avail.pNext;
     #define GM_CHAIN_AVAIL(EXT_NAME, VAR) do { \
@@ -1100,6 +1268,18 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_AVAIL(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, pv_avail);
     GM_CHAIN_AVAIL(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, cbc_avail);
     GM_CHAIN_AVAIL("VK_AMDX_multi_level_acceleration_structure", mlas_avail);
+    GM_CHAIN_AVAIL(VK_KHR_MAINTENANCE_8_EXTENSION_NAME, maint8_avail);
+    GM_CHAIN_AVAIL(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME, max_reconv_avail);
+    GM_CHAIN_AVAIL(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME, sg_ucf_avail);
+    GM_CHAIN_AVAIL(VK_KHR_SHADER_FMA_EXTENSION_NAME, fma_avail);
+    GM_CHAIN_AVAIL(VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME, sg_rot_avail);
+    GM_CHAIN_AVAIL(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME, wg_layout_avail);
+    GM_CHAIN_AVAIL(VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME, quad_avail);
+    GM_CHAIN_AVAIL(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME, att_fb_avail);
+    GM_CHAIN_AVAIL(VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME, bc_swizzle_avail);
+    GM_CHAIN_AVAIL(VK_EXT_DEPTH_CLAMP_CONTROL_EXTENSION_NAME, depth_clamp_ctrl_avail);
+    GM_CHAIN_AVAIL(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME, depth_clip_en_avail);
+    GM_CHAIN_AVAIL(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME, img_i64_avail);
     #undef GM_CHAIN_AVAIL
 
     if (d->vk.get_pd_features2) d->vk.get_pd_features2(d->pd, &f2_avail);
@@ -1133,7 +1313,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                                  (eds3_avail.extendedDynamicState3AlphaToCoverageEnable != VK_FALSE) &&
                                  (eds3_avail.extendedDynamicState3AlphaToOneEnable != VK_FALSE) &&
                                  (eds3_avail.extendedDynamicState3LogicOpEnable != VK_FALSE);
-    const char *en_exts[96];
+    const char *en_exts[128];
     uint32_t n_exts = 0u;
     bool ext_gpl = false, ext_hic = false, ext_uil = false, ext_dr_lr = false;
     bool ext_so = false, ext_desc_buf = false, ext_pbin = false, ext_mesh = false;
@@ -1145,10 +1325,14 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     bool ext_split_bar = false, ext_mem_budget = false, ext_maint5 = false, ext_mlas = false;
     bool ext_def_host = false, ext_pipe_lib = false;
     bool ext_eds2 = false, ext_pv = false, ext_cbc = false;
+    bool ext_maint8 = false, ext_max_reconv = false, ext_sg_ucf = false, ext_fma = false;
+    bool ext_sg_rot = false, ext_wg_layout = false, ext_quad = false, ext_att_fb = false;
+    bool ext_stencil_exp = false, ext_bc_swizzle = false, ext_depth_clamp_ctrl = false;
+    bool ext_depth_clip_en = false, ext_img_i64 = false;
 
     #define GM_TRY_EXT(NAME, FLAG, COND) do { \
         if ((COND) && avail && gm_vk_has_ext(avail, ext_cnt, (NAME)) && \
-            gm_vk_add_ext_unique(en_exts, &n_exts, 96u, (NAME))) { \
+            gm_vk_add_ext_unique(en_exts, &n_exts, 128u, (NAME))) { \
             (FLAG) = true; \
         } \
     } while (0)
@@ -1161,8 +1345,8 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, ext_mem_budget, true);
     if (!gpl_killed && has_pipeline_library && gpl_avail.graphicsPipelineLibrary != VK_FALSE &&
         avail && gm_vk_has_ext(avail, ext_cnt, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
-        if (gm_vk_add_ext_unique(en_exts, &n_exts, 96u, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
-            gm_vk_add_ext_unique(en_exts, &n_exts, 96u, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+        if (gm_vk_add_ext_unique(en_exts, &n_exts, 128u, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+            gm_vk_add_ext_unique(en_exts, &n_exts, 128u, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
             ext_pipe_lib = true;
             ext_gpl = true;
         }
@@ -1191,16 +1375,16 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     if (!is_ws && has_deferred_host_ops && vk12_avail.bufferDeviceAddress != VK_FALSE &&
         as_avail.accelerationStructure != VK_FALSE &&
         avail && gm_vk_has_ext(avail, ext_cnt, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
-        if (gm_vk_add_ext_unique(en_exts, &n_exts, 96u, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
-            gm_vk_add_ext_unique(en_exts, &n_exts, 96u, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
+        if (gm_vk_add_ext_unique(en_exts, &n_exts, 128u, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) &&
+            gm_vk_add_ext_unique(en_exts, &n_exts, 128u, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
             ext_def_host = true;
             ext_as = true;
         }
     }
     if (!is_ws && ext_as && has_pipeline_library && rtp_avail.rayTracingPipeline != VK_FALSE &&
         avail && gm_vk_has_ext(avail, ext_cnt, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
-        if (gm_vk_add_ext_unique(en_exts, &n_exts, 96u, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
-            gm_vk_add_ext_unique(en_exts, &n_exts, 96u, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
+        if (gm_vk_add_ext_unique(en_exts, &n_exts, 128u, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+            gm_vk_add_ext_unique(en_exts, &n_exts, 128u, VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME)) {
             ext_pipe_lib = true;
             ext_rtp = true;
         }
@@ -1261,11 +1445,17 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_TRY_EXT(VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME, ext_af2,
                ext_af && (af2_avail.shaderBufferFloat32AtomicMinMax != VK_FALSE ||
                           af2_avail.shaderSharedFloat32AtomicMinMax != VK_FALSE ||
-                          af2_avail.shaderImageFloat32AtomicMinMax != VK_FALSE));
+                          af2_avail.shaderImageFloat32AtomicMinMax != VK_FALSE ||
+                          af2_avail.shaderBufferFloat16Atomics != VK_FALSE ||
+                          af2_avail.shaderBufferFloat16AtomicAdd != VK_FALSE ||
+                          af2_avail.shaderBufferFloat16AtomicMinMax != VK_FALSE ||
+                          af2_avail.shaderSharedFloat16Atomics != VK_FALSE ||
+                          af2_avail.shaderSharedFloat16AtomicAdd != VK_FALSE ||
+                          af2_avail.shaderSharedFloat16AtomicMinMax != VK_FALSE));
     GM_TRY_EXT(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, ext_interlock,
                interlock_avail.fragmentShaderPixelInterlock != VK_FALSE);
     if (roaa_ext_name && roaa_avail.rasterizationOrderColorAttachmentAccess != VK_FALSE &&
-        gm_vk_add_ext_unique(en_exts, &n_exts, 96u, roaa_ext_name)) {
+        gm_vk_add_ext_unique(en_exts, &n_exts, 128u, roaa_ext_name)) {
         ext_roaa = true;
     }
     GM_TRY_EXT(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME, ext_pipe_rob,
@@ -1281,6 +1471,32 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                pv_avail.provokingVertexLast != VK_FALSE);
     GM_TRY_EXT(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, ext_cbc,
                cbc_avail.customBorderColors != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_MAINTENANCE_8_EXTENSION_NAME, ext_maint8,
+               maint8_avail.maintenance8 != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME, ext_max_reconv,
+               max_reconv_avail.shaderMaximalReconvergence != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME, ext_sg_ucf,
+               sg_ucf_avail.shaderSubgroupUniformControlFlow != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_SHADER_FMA_EXTENSION_NAME, ext_fma,
+               fma_avail.shaderFmaFloat32 != VK_FALSE || fma_avail.shaderFmaFloat16 != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_SHADER_SUBGROUP_ROTATE_EXTENSION_NAME, ext_sg_rot,
+               sg_rot_avail.shaderSubgroupRotate != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME, ext_wg_layout,
+               wg_layout_avail.workgroupMemoryExplicitLayout != VK_FALSE);
+    GM_TRY_EXT(VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME, ext_quad,
+               ext_max_reconv && quad_avail.shaderQuadControl != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME, ext_att_fb,
+               att_fb_avail.attachmentFeedbackLoopLayout != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME, ext_stencil_exp, true);
+    GM_TRY_EXT(VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME, ext_bc_swizzle,
+               ext_cbc && bc_swizzle_avail.borderColorSwizzle != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_DEPTH_CLAMP_CONTROL_EXTENSION_NAME, ext_depth_clamp_ctrl,
+               depth_clamp_ctrl_avail.depthClampControl != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME, ext_depth_clip_en,
+               depth_clip_en_avail.depthClipEnable != VK_FALSE);
+    GM_TRY_EXT(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME, ext_img_i64,
+               f2_avail.features.shaderInt64 != VK_FALSE &&
+               img_i64_avail.shaderImageInt64Atomics != VK_FALSE);
     #undef GM_TRY_EXT
 
     /* Enable mandatory Vulkan 1.0/1.1/1.2/1.3 & extension features whenever hardware supports them. */
@@ -1307,6 +1523,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .drawIndirectCount                                     = vk12_avail.drawIndirectCount,
         .storageBuffer8BitAccess                               = vk12_avail.storageBuffer8BitAccess,
         .uniformAndStorageBuffer8BitAccess                     = vk12_avail.uniformAndStorageBuffer8BitAccess,
+        .storagePushConstant8                                  = vk12_avail.storagePushConstant8,
         .shaderBufferInt64Atomics                              = vk12_avail.shaderBufferInt64Atomics,
         .shaderSharedInt64Atomics                              = vk12_avail.shaderSharedInt64Atomics,
         .shaderFloat16                                         = vk12_avail.shaderFloat16,
@@ -1342,9 +1559,11 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     VkPhysicalDeviceVulkan11Features vk11_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
         .pNext = &vk12_en,
-        .storageBuffer16BitAccess          = vk11_avail.storageBuffer16BitAccess,
+        .storageBuffer16BitAccess           = vk11_avail.storageBuffer16BitAccess,
         .uniformAndStorageBuffer16BitAccess = vk11_avail.uniformAndStorageBuffer16BitAccess,
-        .variablePointersStorageBuffer     = vk11_avail.variablePointersStorageBuffer,
+        .storagePushConstant16              = vk11_avail.storagePushConstant16,
+        .storageInputOutput16               = vk11_avail.storageInputOutput16,
+        .variablePointersStorageBuffer      = vk11_avail.variablePointersStorageBuffer,
         .variablePointers                  = vk11_avail.variablePointers,
         .shaderDrawParameters              = vk11_avail.shaderDrawParameters,
     };
@@ -1478,6 +1697,12 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     };
     VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT af2_en = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT,
+        .shaderBufferFloat16Atomics      = ext_af2 ? af2_avail.shaderBufferFloat16Atomics : VK_FALSE,
+        .shaderBufferFloat16AtomicAdd    = ext_af2 ? af2_avail.shaderBufferFloat16AtomicAdd : VK_FALSE,
+        .shaderBufferFloat16AtomicMinMax = ext_af2 ? af2_avail.shaderBufferFloat16AtomicMinMax : VK_FALSE,
+        .shaderSharedFloat16Atomics      = ext_af2 ? af2_avail.shaderSharedFloat16Atomics : VK_FALSE,
+        .shaderSharedFloat16AtomicAdd    = ext_af2 ? af2_avail.shaderSharedFloat16AtomicAdd : VK_FALSE,
+        .shaderSharedFloat16AtomicMinMax = ext_af2 ? af2_avail.shaderSharedFloat16AtomicMinMax : VK_FALSE,
         .shaderBufferFloat32AtomicMinMax = ext_af2 ? af2_avail.shaderBufferFloat32AtomicMinMax : VK_FALSE,
         .shaderSharedFloat32AtomicMinMax = ext_af2 ? af2_avail.shaderSharedFloat32AtomicMinMax : VK_FALSE,
         .shaderImageFloat32AtomicMinMax  = ext_af2 ? af2_avail.shaderImageFloat32AtomicMinMax : VK_FALSE,
@@ -1537,6 +1762,72 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         .customBorderColorWithoutFormat =
             ext_cbc ? cbc_avail.customBorderColorWithoutFormat : VK_FALSE,
     };
+    VkPhysicalDeviceMaintenance8FeaturesKHR maint8_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR,
+        .maintenance8 = ext_maint8 ? maint8_avail.maintenance8 : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR max_reconv_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
+        .shaderMaximalReconvergence =
+            ext_max_reconv ? max_reconv_avail.shaderMaximalReconvergence : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR sg_ucf_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR,
+        .shaderSubgroupUniformControlFlow =
+            ext_sg_ucf ? sg_ucf_avail.shaderSubgroupUniformControlFlow : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderFmaFeaturesKHR fma_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR,
+        .shaderFmaFloat16 = ext_fma ? fma_avail.shaderFmaFloat16 : VK_FALSE,
+        .shaderFmaFloat32 = ext_fma ? fma_avail.shaderFmaFloat32 : VK_FALSE,
+        .shaderFmaFloat64 = (ext_fma && core10_en.shaderFloat64) ? fma_avail.shaderFmaFloat64 : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR sg_rot_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_ROTATE_FEATURES_KHR,
+        .shaderSubgroupRotate = ext_sg_rot ? sg_rot_avail.shaderSubgroupRotate : VK_FALSE,
+        .shaderSubgroupRotateClustered =
+            ext_sg_rot ? sg_rot_avail.shaderSubgroupRotateClustered : VK_FALSE,
+    };
+    VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR wg_layout_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR,
+        .workgroupMemoryExplicitLayout =
+            ext_wg_layout ? wg_layout_avail.workgroupMemoryExplicitLayout : VK_FALSE,
+        .workgroupMemoryExplicitLayoutScalarBlockLayout =
+            ext_wg_layout ? wg_layout_avail.workgroupMemoryExplicitLayoutScalarBlockLayout : VK_FALSE,
+        .workgroupMemoryExplicitLayout8BitAccess =
+            ext_wg_layout ? wg_layout_avail.workgroupMemoryExplicitLayout8BitAccess : VK_FALSE,
+        .workgroupMemoryExplicitLayout16BitAccess =
+            ext_wg_layout ? wg_layout_avail.workgroupMemoryExplicitLayout16BitAccess : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderQuadControlFeaturesKHR quad_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR,
+        .shaderQuadControl = ext_quad ? quad_avail.shaderQuadControl : VK_FALSE,
+    };
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT att_fb_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT,
+        .attachmentFeedbackLoopLayout =
+            ext_att_fb ? att_fb_avail.attachmentFeedbackLoopLayout : VK_FALSE,
+    };
+    VkPhysicalDeviceBorderColorSwizzleFeaturesEXT bc_swizzle_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BORDER_COLOR_SWIZZLE_FEATURES_EXT,
+        .borderColorSwizzle = ext_bc_swizzle ? bc_swizzle_avail.borderColorSwizzle : VK_FALSE,
+        .borderColorSwizzleFromImage =
+            ext_bc_swizzle ? bc_swizzle_avail.borderColorSwizzleFromImage : VK_FALSE,
+    };
+    VkPhysicalDeviceDepthClampControlFeaturesEXT depth_clamp_ctrl_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLAMP_CONTROL_FEATURES_EXT,
+        .depthClampControl =
+            ext_depth_clamp_ctrl ? depth_clamp_ctrl_avail.depthClampControl : VK_FALSE,
+    };
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT depth_clip_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+        .depthClipEnable = ext_depth_clip_en ? depth_clip_en_avail.depthClipEnable : VK_FALSE,
+    };
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT img_i64_en = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT,
+        .shaderImageInt64Atomics = ext_img_i64 ? img_i64_avail.shaderImageInt64Atomics : VK_FALSE,
+        .sparseImageInt64Atomics = ext_img_i64 ? img_i64_avail.sparseImageInt64Atomics : VK_FALSE,
+    };
 
     void **en_tail = &vk13_en.pNext;
     #define GM_CHAIN_EN(COND, VAR) do { \
@@ -1580,6 +1871,18 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     GM_CHAIN_EN(ext_eds2, eds2_en);
     GM_CHAIN_EN(ext_pv, pv_en);
     GM_CHAIN_EN(ext_cbc, cbc_en);
+    GM_CHAIN_EN(ext_maint8, maint8_en);
+    GM_CHAIN_EN(ext_max_reconv, max_reconv_en);
+    GM_CHAIN_EN(ext_sg_ucf, sg_ucf_en);
+    GM_CHAIN_EN(ext_fma, fma_en);
+    GM_CHAIN_EN(ext_sg_rot, sg_rot_en);
+    GM_CHAIN_EN(ext_wg_layout, wg_layout_en);
+    GM_CHAIN_EN(ext_quad, quad_en);
+    GM_CHAIN_EN(ext_att_fb, att_fb_en);
+    GM_CHAIN_EN(ext_bc_swizzle, bc_swizzle_en);
+    GM_CHAIN_EN(ext_depth_clamp_ctrl, depth_clamp_ctrl_en);
+    GM_CHAIN_EN(ext_depth_clip_en, depth_clip_en);
+    GM_CHAIN_EN(ext_img_i64, img_i64_en);
     #undef GM_CHAIN_EN
 
     /* Optional Vulkan Video decode/encode queue sharing for libgarnetvt (non-WS, non-killed). */
@@ -1594,7 +1897,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         if (vk12_avail.hostQueryReset == VK_FALSE) video_plan.family[1] = UINT32_MAX;
         for (uint32_t i = 0u; i < video_plan.extensionCount; ++i) {
             if (!gm_vk_has_ext(avail, ext_cnt, video_plan.extensions[i])) continue;
-            (void)gm_vk_add_ext_unique(en_exts, &n_exts, 96u, video_plan.extensions[i]);
+            (void)gm_vk_add_ext_unique(en_exts, &n_exts, 128u, video_plan.extensions[i]);
         }
         if (video_plan.family[1] != UINT32_MAX) {
             vk12_en.hostQueryReset = VK_TRUE;
@@ -1689,6 +1992,10 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         if (!d->cmd_set_sample_locations_enable) {
             d->cmd_set_sample_locations_enable =
                 (PFN_vkCmdSetSampleLocationsEnableEXT)gdpa(d->dev, "vkCmdSetSampleLocationsEnableEXT");
+        }
+        if (!d->cmd_resolve_image) {
+            d->cmd_resolve_image =
+                (PFN_vkCmdResolveImage)gdpa(d->dev, "vkCmdResolveImage");
         }
     }
 
@@ -1797,6 +2104,46 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     d->feats.shader_split_barrier             = ext_split_bar && split_bar_en.shaderSplitBarrier != VK_FALSE;
     d->feats.memory_budget                    = ext_mem_budget;
     d->feats.maintenance5                     = ext_maint5 && maint5_en.maintenance5 != VK_FALSE;
+    d->feats.maintenance8                     = ext_maint8 && maint8_en.maintenance8 != VK_FALSE;
+    d->feats.shader_maximal_reconvergence     = ext_max_reconv && max_reconv_en.shaderMaximalReconvergence != VK_FALSE;
+    d->feats.shader_subgroup_uniform_control_flow =
+        ext_sg_ucf && sg_ucf_en.shaderSubgroupUniformControlFlow != VK_FALSE;
+    d->feats.shader_fma_float32               = ext_fma && fma_en.shaderFmaFloat32 != VK_FALSE;
+    d->feats.shader_fma_float16               = ext_fma && fma_en.shaderFmaFloat16 != VK_FALSE;
+    d->feats.shader_subgroup_rotate           = ext_sg_rot && sg_rot_en.shaderSubgroupRotate != VK_FALSE;
+    d->feats.shader_subgroup_rotate_clustered = ext_sg_rot && sg_rot_en.shaderSubgroupRotateClustered != VK_FALSE;
+    d->feats.workgroup_memory_explicit_layout =
+        ext_wg_layout &&
+        wg_layout_en.workgroupMemoryExplicitLayout != VK_FALSE &&
+        wg_layout_en.workgroupMemoryExplicitLayoutScalarBlockLayout != VK_FALSE &&
+        wg_layout_en.workgroupMemoryExplicitLayout8BitAccess != VK_FALSE &&
+        wg_layout_en.workgroupMemoryExplicitLayout16BitAccess != VK_FALSE;
+    d->feats.shader_quad_control              =
+        ext_quad && d->feats.shader_maximal_reconvergence && quad_en.shaderQuadControl != VK_FALSE;
+    d->feats.attachment_feedback_loop_layout  =
+        ext_att_fb && att_fb_en.attachmentFeedbackLoopLayout != VK_FALSE;
+    d->feats.shader_stencil_export            = ext_stencil_exp;
+    d->feats.border_color_swizzle             = ext_bc_swizzle && bc_swizzle_en.borderColorSwizzle != VK_FALSE;
+    d->feats.border_color_swizzle_from_image  =
+        ext_bc_swizzle && bc_swizzle_en.borderColorSwizzleFromImage != VK_FALSE;
+    d->feats.depth_clamp_control              =
+        ext_depth_clamp_ctrl && depth_clamp_ctrl_en.depthClampControl != VK_FALSE;
+    d->feats.depth_clip_enable                =
+        ext_depth_clip_en && depth_clip_en.depthClipEnable != VK_FALSE;
+    d->feats.shader_float64                   = core10_en.shaderFloat64 != VK_FALSE;
+    d->feats.storage_io16                     = vk11_en.storageInputOutput16 != VK_FALSE;
+    d->feats.storage_push_constant16          = vk11_en.storagePushConstant16 != VK_FALSE;
+    d->feats.storage_push_constant8           = vk12_en.storagePushConstant8 != VK_FALSE;
+    d->feats.atomic_float16                   =
+        ext_af2 &&
+        d->feats.shader_float16 &&
+        af2_en.shaderBufferFloat16Atomics != VK_FALSE &&
+        af2_en.shaderBufferFloat16AtomicAdd != VK_FALSE &&
+        af2_en.shaderSharedFloat16Atomics != VK_FALSE &&
+        af2_en.shaderSharedFloat16AtomicAdd != VK_FALSE &&
+        af2_en.shaderSharedFloat16AtomicMinMax != VK_FALSE;
+    d->feats.image_int64_atomics              =
+        ext_img_i64 && d->feats.shader_int64 && img_i64_en.shaderImageInt64Atomics != VK_FALSE;
     d->feats.a8_unorm_native                  = false;
     if (d->vk.get_pd_format_properties &&
         (d->feats.maintenance5 || d->vk_api_version >= VK_API_VERSION_1_4)) {

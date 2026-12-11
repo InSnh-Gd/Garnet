@@ -6,6 +6,7 @@
  * and dynamic-library/VFT Stage-2 linkage.
  */
 #include "garnet_metal_internal.h"
+#include "garnet_commands_internal.h"
 #include "garnet_pipelines_internal.h"
 #include "garnet_rt_internal.h"
 #include "garnet_shaders_internal.h"
@@ -72,6 +73,7 @@ static void rdna4x_translation_error(NSError **err, NSString *msg) {
 }
 
 static rdna4x_v4_xlib g_xlib = { 0 };
+static rdna4x_v5_xlib g_v5Xlib = { 0 };
 static BOOL g_xlibLoaded = NO;
 static pthread_mutex_t g_xlibMu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -387,10 +389,12 @@ GARNET_INTERNAL const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err) {
     if (!g_xlibLoaded) {
         NSString *p = rdna4x_xlib_path();
         if (rdna4x_v4_xlib_load(&g_xlib, p.UTF8String, loadErr, sizeof(loadErr)) == 0) {
+            (void)rdna4x_v5_xlib_load(&g_v5Xlib, &g_xlib);
             g_xlibLoaded = YES;
         } else {
             if (g_xlib.dl) dlclose(g_xlib.dl);
             memset(&g_xlib, 0, sizeof(g_xlib));
+            memset(&g_v5Xlib, 0, sizeof(g_v5Xlib));
         }
     }
     BOOL ok = g_xlibLoaded && g_xlib.dl != NULL &&
@@ -403,6 +407,14 @@ GARNET_INTERNAL const rdna4x_v4_xlib *rdna4x_v4_ensure_xlib(NSError **err) {
         return NULL;
     }
     return &g_xlib;
+}
+
+GARNET_INTERNAL const rdna4x_v5_xlib *rdna4x_v5_ensure_xlib(void) {
+    if (!rdna4x_v4_ensure_xlib(NULL)) return NULL;
+    pthread_mutex_lock(&g_xlibMu);
+    const BOOL avail = g_v5Xlib.available != 0;
+    pthread_mutex_unlock(&g_xlibMu);
+    return avail ? &g_v5Xlib : NULL;
 }
 
 GARNET_INTERNAL BOOL rdna4x_active(void) {
@@ -463,6 +475,54 @@ GARNET_INTERNAL rdna4x_v4_device_profile_t rdna4_v4_device_profile(void) {
     if (RDNA4R.shaderSplitBarrier) f |= RDNA4X_V4_FEAT_SHADER_SPLIT_BARRIER;
     if (RDNA4R.coreDev.feats.garnet_swmmac) f |= RDNA4X_V4_FEAT_GARNET_SWMMAC;
     if (RDNA4R.shaderIntegerDotProduct) f |= RDNA4X_V4_FEAT_INT_DOT_PRODUCT;
+    const char *hwExtsEnv = garnet_getenv("GARNET_M2V_HW_EXTS");
+    const BOOL hwExts = (!hwExtsEnv || strcmp(hwExtsEnv, "0") != 0) ? YES : NO;
+    if (hwExts) {
+        const gm_vk_features_t *vf = &RDNA4R.coreDev.feats;
+        if (vf->atomic_float_buffer && vf->atomic_float_buffer_add &&
+            vf->atomic_float_shared && vf->atomic_float_shared_add &&
+            vf->atomic_float_image && vf->atomic_float_image_add) {
+            f |= RDNA4X_V4_FEAT_ATOMIC_FLOAT32;
+        }
+        if (vf->atomic_float_buffer_minmax && vf->atomic_float_shared_minmax &&
+            vf->atomic_float_image_minmax) {
+            f |= RDNA4X_V4_FEAT_ATOMIC_FLOAT32_MINMAX;
+        }
+        if (vf->compute_derivatives_linear && vf->compute_derivatives_quads) {
+            f |= RDNA4X_V4_FEAT_COMPUTE_DERIVATIVES;
+        }
+        if (vf->maintenance8) f |= RDNA4X_V4_FEAT_MAINTENANCE8;
+        if (vf->shader_maximal_reconvergence) f |= RDNA4X_V4_FEAT_MAXIMAL_RECONVERGENCE;
+        if (vf->shader_subgroup_uniform_control_flow) f |= RDNA4X_V4_FEAT_SUBGROUP_UNIFORM_CF;
+        if (vf->shader_fma_float32 && vf->shader_fma_float16) f |= RDNA4X_V4_FEAT_SHADER_FMA;
+        if (vf->shader_subgroup_rotate && vf->shader_subgroup_rotate_clustered) {
+            f |= RDNA4X_V4_FEAT_SUBGROUP_ROTATE;
+        }
+        if (vf->workgroup_memory_explicit_layout) f |= RDNA4X_V4_FEAT_WORKGROUP_EXPLICIT_LAYOUT;
+        if (vf->shader_quad_control && vf->shader_maximal_reconvergence) {
+            f |= RDNA4X_V4_FEAT_SHADER_QUAD_CONTROL;
+        }
+        if (vf->ordered_color_access) f |= RDNA4X_V4_FEAT_ROAA_COLOR;
+        if (vf->attachment_feedback_loop_layout) f |= RDNA4X_V4_FEAT_ATTACHMENT_FEEDBACK_LOOP;
+        if (vf->shader_stencil_export) f |= RDNA4X_V4_FEAT_SHADER_STENCIL_EXPORT;
+        if (vf->provoking_vertex_last) f |= RDNA4X_V4_FEAT_PROVOKING_VERTEX_LAST;
+        if (vf->border_color_swizzle && vf->border_color_swizzle_from_image) {
+            f |= RDNA4X_V4_FEAT_BORDER_COLOR_SWIZZLE;
+        }
+        if (vf->depth_clamp_control && vf->depth_clip_enable) {
+            f |= RDNA4X_V4_FEAT_DEPTH_CLAMP_CLIP;
+        }
+        if (vf->shader_float64) f |= RDNA4X_V4_FEAT_SHADER_FLOAT64;
+        if (vf->storage_io16 && vf->storage_push_constant16 && vf->storage_push_constant8) {
+            f |= RDNA4X_V4_FEAT_STORAGE_IO16_PC;
+        }
+        if (vf->atomic_float16 && RDNA4R.shaderFloat16) {
+            f |= RDNA4X_V4_FEAT_ATOMIC_FLOAT16;
+        }
+        if (vf->image_int64_atomics && RDNA4R.shaderInt64) {
+            f |= RDNA4X_V4_FEAT_IMAGE_INT64_ATOMICS;
+        }
+    }
 
     prof.api_version = RDNA4R.vkApiVersion ? RDNA4R.vkApiVersion : VK_API_VERSION_1_3;
     prof.max_push_constants_size = RDNA4R.lim.maxPushConstantsSize ? RDNA4R.lim.maxPushConstantsSize : 256u;
@@ -510,6 +570,26 @@ GARNET_INTERNAL BOOL rdna4x_v4_profile_fingerprint(uint8_t out32[32]) {
     gm_sha256_update(&ctx, buf, n > 0 ? (size_t)n : 0u);
     gm_sha256_final(&ctx, out32);
     return YES;
+}
+
+GARNET_INTERNAL rdna4x_v5_device_profile_t rdna4x_v5_device_profile(void) {
+    rdna4x_v4_device_profile_t p4 = rdna4_v4_device_profile();
+    rdna4x_v5_device_profile_t p5;
+    rdna4x_v5_profile_from_v4(&p5, &p4, 0ull);
+    return p5;
+}
+
+GARNET_INTERNAL BOOL rdna4x_v5_profile_fingerprint(uint8_t out32[32]) {
+    if (!out32) return NO;
+    const rdna4x_v5_xlib *xl5 = rdna4x_v5_ensure_xlib();
+    if (xl5 && xl5->profile_fingerprint) {
+        rdna4x_v5_device_profile_t p5 = rdna4x_v5_device_profile();
+        char ebuf[128] = { 0 };
+        if (xl5->profile_fingerprint(&p5, out32, ebuf, sizeof(ebuf)) == 0) {
+            return YES;
+        }
+    }
+    return rdna4x_v4_profile_fingerprint(out32);
 }
 
 GARNET_INTERNAL NSString *rdna4x_v4_user_dir(void) {
@@ -1317,6 +1397,22 @@ GARNET_INTERNAL BOOL rdna4x_parse_vft_from_meta(NSDictionary *meta, rdna4vft_ref
 }
 
 /* ---- Stage, Matmul2D, and Render-Pair ABI v4 Translation Workers ---- */
+static NSData *gm_linked_mod_bytes(NSDictionary *m) {
+    if (![m isKindOfClass:NSDictionary.class]) return nil;
+    if ([m[@"bytes"] isKindOfClass:NSData.class]) return m[@"bytes"];
+    if ([m[@"data"] isKindOfClass:NSData.class]) return m[@"data"];
+    if ([m[@"bc"] isKindOfClass:NSData.class]) return m[@"bc"];
+    return nil;
+}
+
+static NSString *gm_linked_mod_sym(NSDictionary *m) {
+    if (![m isKindOfClass:NSDictionary.class]) return @"";
+    if ([m[@"symbol"] isKindOfClass:NSString.class]) return m[@"symbol"];
+    if ([m[@"name"] isKindOfClass:NSString.class]) return m[@"name"];
+    if ([m[@"install_name"] isKindOfClass:NSString.class]) return m[@"install_name"];
+    return @"";
+}
+
 static BOOL gm_pack_linked_array(RDNA4LinkCtx *lctx,
                                  rdna4x_v4_linked_t **arrOut, size_t *countOut,
                                  NSError **err) {
@@ -1336,12 +1432,12 @@ static BOOL gm_pack_linked_array(RDNA4LinkCtx *lctx,
     }
     size_t pos = 0u;
     size_t totalBytes = 0u;
-    NSArray *lists[3] = { lctx->deps, lctx->dynlibs, lctx->intersectionFns };
+    // Keep deps first, intersectionFns next, and dynlibs last so variable-symbol dynlibs never
+    // shift metal2vulkan FunctionHandle numbering (FIRST=2 + deps + idx) for linked IFT handles.
+    NSArray *lists[3] = { lctx->deps, lctx->intersectionFns, lctx->dynlibs };
     for (int li = 0; li < 3; ++li) {
         for (NSDictionary *m in lists[li]) {
-            NSData *b = [m[@"bytes"] isKindOfClass:NSData.class] ? m[@"bytes"] :
-                        ([m[@"data"] isKindOfClass:NSData.class] ? m[@"data"] :
-                         ([m[@"bc"] isKindOfClass:NSData.class] ? m[@"bc"] : nil));
+            NSData *b = gm_linked_mod_bytes(m);
             if (!b.length) continue;
             totalBytes += b.length;
             if (totalBytes > GM_XLATE_MAX_AIR) {
@@ -1349,9 +1445,7 @@ static BOOL gm_pack_linked_array(RDNA4LinkCtx *lctx,
                 rdna4x_translation_error(err, @"binaryFunction modules or total size exceeds limit");
                 return NO;
             }
-            NSString *sym = [m[@"symbol"] isKindOfClass:NSString.class] ? m[@"symbol"] :
-                            ([m[@"name"] isKindOfClass:NSString.class] ? m[@"name"] :
-                             ([m[@"install_name"] isKindOfClass:NSString.class] ? m[@"install_name"] : @""));
+            NSString *sym = gm_linked_mod_sym(m);
             arr[pos].symbol = (const uint8_t *)sym.UTF8String;
             arr[pos].symbol_len = strlen(sym.UTF8String);
             arr[pos].air = (const uint8_t *)b.bytes;
@@ -1362,6 +1456,55 @@ static BOOL gm_pack_linked_array(RDNA4LinkCtx *lctx,
     *arrOut = arr;
     *countOut = pos;
     return YES;
+}
+
+GARNET_INTERNAL void rdna4_rt_fill_ift_from_link_ctx(id<MTLFunction> fn, rdna4rtr_reflection_t *out) {
+    if (!fn || !out || out->ift.present) return;
+    RDNA4LinkCtx *lctx = rdna4_lk_for(fn);
+    if (!lctx || !lctx->intersectionFns.count) return;
+    uint32_t depHandleCount = 0u;
+    for (NSDictionary *m in lctx->deps) {
+        if (gm_linked_mod_bytes(m).length) depHandleCount++;
+    }
+    const NSUInteger rawIftCount = lctx->intersectionFns.count;
+    if (rawIftCount > RDNA4RTR_MAX_IFT_HANDLES) return;
+    rdna4rtr_ift_handle_entry_t *entries =
+        (rdna4rtr_ift_handle_entry_t *)calloc(rawIftCount, sizeof(*entries));
+    if (!entries) return;
+    uint32_t n = 0u;
+    uint32_t maxHid = 0u;
+    uint32_t nextHid = RDNA4RTR_IFT_M2V_FIRST_FUNC + depHandleCount;
+    for (NSDictionary *m in lctx->intersectionFns) {
+        if (!gm_linked_mod_bytes(m).length) continue;
+        NSString *sym = gm_linked_mod_sym(m);
+        if (!sym.length || nextHid > RDNA4RTR_MAX_IFT_HANDLES) {
+            nextHid++;
+            continue;
+        }
+        char *dup = strdup(sym.UTF8String);
+        if (!dup) {
+            for (uint32_t k = 0; k < n; ++k) free(entries[k].symbol);
+            free(entries);
+            return;
+        }
+        entries[n++] = (rdna4rtr_ift_handle_entry_t){
+            .handle_id = nextHid,
+            .kind = RDNA4RTR_IFT_KIND_BOUNDING_BOX,
+            .symbol = dup,
+        };
+        if (nextHid > maxHid) maxHid = nextHid;
+        nextHid++;
+    }
+    if (!n) {
+        free(entries);
+        return;
+    }
+    out->ift.present = 1u;
+    out->ift.abi_version = RDNA4RTR_IFT_ABI_VERSION_M2V;
+    out->ift.header_words = RDNA4RTR_IFT_HEADER_WORDS_M2V;
+    out->ift.max_handle_id = maxHid;
+    out->ift.handle_count = n;
+    out->ift.handles = entries;
 }
 
 typedef struct {
@@ -1757,11 +1900,12 @@ GARNET_INTERNAL BOOL rdna4x_translate_fn_with_error(id<MTLFunction> fn, const ch
     return rdna4x_v4_translate_stage_coalesced(fn, rdna4_lk_for(fn), deadlineNs, NULL, NULL, NULL, err);
 }
 
-GARNET_INTERNAL BOOL rdna4x_v4_translate_compute_wide(id fn, RDNA4LinkCtx *lctx,
-                                                      NSData **spvOut, NSData **metaDataOut,
-                                                      NSError **err) {
+static BOOL gm_v4_translate_compute_with_extra_opt(id fn, RDNA4LinkCtx *lctx,
+                                                  uint32_t extraOptFlag, const char *linkedSalt,
+                                                  NSData **spvOut, NSData **metaDataOut,
+                                                  NSDictionary **metaOut, NSError **err) {
     if (!fn) {
-        rdna4x_translation_error(err, @"compute ICB wide translation missing function");
+        rdna4x_translation_error(err, @"compute variant translation missing function");
         return NO;
     }
     if (lctx && lctx->linkageError) {
@@ -1770,35 +1914,50 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_compute_wide(id fn, RDNA4LinkCtx *lctx,
     }
     NSData *air = rdna4_fn_bitcode_data(fn);
     if (!air.length) {
-        rdna4x_translation_error(err, @"compute ICB function missing AIR bitcode");
+        rdna4x_translation_error(err, @"compute function missing AIR bitcode");
         return NO;
     }
-    NSString *sha = rdna4_fn_sha_with_opts(fn, RDNA4X_V4_OPT_WIDE_BUFFERS);
+    NSString *sha = rdna4_fn_sha_with_opts(fn, extraOptFlag);
     if (lctx && lctx->lsha.length == 64u) {
         char hex[65];
         gm_sha256_ctx_t ctx;
         gm_sha256_init(&ctx);
         gm_sha256_update(&ctx, lctx->lsha.UTF8String, 64u);
-        static const char kWideTag[] = ":icb-wide-v4";
-        gm_sha256_update(&ctx, kWideTag, sizeof(kWideTag) - 1u);
+        gm_sha256_update(&ctx, linkedSalt, strlen(linkedSalt));
         uint8_t dig[32];
         gm_sha256_final(&ctx, dig);
         gm_hex_encode(dig, 32u, hex);
         sha = [NSString stringWithUTF8String:hex];
     }
     if (sha.length != 64u) {
-        rdna4x_translation_error(err, @"failed to compute compute ICB wide cache key");
+        rdna4x_translation_error(err, @"failed to compute compute variant cache key");
         return NO;
     }
-    NSData *cached = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, NULL);
+    NSData *cached = rdna4_spv_lookup_raw(sha, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
     if (cached) {
         if (spvOut) *spvOut = cached;
         return YES;
     }
-    uint32_t rtOpts = gm_v4_stage_opt_flags(fn, lctx, air, NULL) | RDNA4X_V4_OPT_WIDE_BUFFERS;
+    uint32_t rtOpts = gm_v4_stage_opt_flags(fn, lctx, air, NULL) | extraOptFlag;
     NSString *fnName = [fn respondsToSelector:@selector(name)] ? [(id<MTLFunction>)fn name] : nil;
     return rdna4x_v4_translate_worker(air, fnName ?: @"", sha, lctx,
-                                      rtOpts, NO, spvOut, metaDataOut, NULL, err);
+                                      rtOpts, NO, spvOut, metaDataOut, metaOut, err);
+}
+
+GARNET_INTERNAL BOOL rdna4x_v4_translate_compute_wide(id fn, RDNA4LinkCtx *lctx,
+                                                      NSData **spvOut, NSData **metaDataOut,
+                                                      NSError **err) {
+    return gm_v4_translate_compute_with_extra_opt(
+        fn, lctx, RDNA4X_V4_OPT_WIDE_BUFFERS, ":icb-wide-v4",
+        spvOut, metaDataOut, NULL, err);
+}
+
+GARNET_INTERNAL BOOL rdna4x_v4_translate_compute_partial(id fn, RDNA4LinkCtx *lctx,
+                                                         NSData **spvOut, NSData **metaDataOut,
+                                                         NSDictionary **metaOut, NSError **err) {
+    return gm_v4_translate_compute_with_extra_opt(
+        fn, lctx, RDNA4X_V4_OPT_PARTIAL_THREADGROUPS, ":ptg-v4",
+        spvOut, metaDataOut, metaOut, err);
 }
 
 /* ---- Unified Render-Pair Translation (VS + FS Interface Linking via ABI v4) ---- */
@@ -1947,10 +2106,264 @@ static void gm_audit_render_descriptor_gl_spi(id descriptor) {
     }
 }
 
-GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
-                                                     NSData **vsSpv, NSData **fsSpv,
-                                                     NSData **vsMetaData, NSData **fsMetaData,
-                                                     NSError **err) {
+/* ---- ABI v5 Full-Descriptor Translation Bridge (Render, Tile, Mesh, Compute Variants) ---- */
+
+static NSUInteger gm_v5_uint_prop(id obj, const char *selName, NSUInteger fallback) {
+    if (!obj || !selName) return fallback;
+    SEL s = sel_registerName(selName);
+    if (![obj respondsToSelector:s]) return fallback;
+    return ((NSUInteger (*)(id, SEL))objc_msgSend)(obj, s);
+}
+
+static float gm_v5_float_prop(id obj, const char *selName, float fallback) {
+    if (!obj || !selName) return fallback;
+    SEL s = sel_registerName(selName);
+    if (![obj respondsToSelector:s]) return fallback;
+    return ((float (*)(id, SEL))objc_msgSend)(obj, s);
+}
+
+typedef struct {
+    rdna4x_v5_stage_spec_t spec;
+    gm_xlate_mod_lease_t mainLease;
+    BOOL hasMainLease;
+    gm_xlate_mod_lease_t *depLeases;
+    rdna4x_v4_linked_handle_t *depHandles;
+    rdna4x_v4_linked_t *rawLinked;
+    size_t nlinked;
+} GMV5StageLease;
+
+static void gm_v5_stage_lease_release(GMV5StageLease *l) {
+    if (!l) return;
+    if (l->depLeases) {
+        for (size_t i = 0u; i < l->nlinked; ++i) {
+            gm_xlate_modpool_release(&RDNA4R.xlateCtx.modpool, &l->depLeases[i]);
+        }
+    }
+    if (l->hasMainLease) {
+        gm_xlate_modpool_release(&RDNA4R.xlateCtx.modpool, &l->mainLease);
+    }
+    free(l->depLeases);
+    free(l->depHandles);
+    free(l->rawLinked);
+    memset(l, 0, sizeof(*l));
+}
+
+static BOOL gm_v5_stage_lease_prepare(const rdna4x_v4_xlib *xl, id<MTLFunction> fn,
+                                      NSData *air, RDNA4LinkCtx *lctx,
+                                      GMV5StageLease *out, NSError **err) {
+    memset(out, 0, sizeof(*out));
+    if (!air.length) return YES;
+    NSString *nm = ([fn respondsToSelector:@selector(name)] ? fn.name : nil) ?: @"";
+    const char *nmUtf8 = nm.UTF8String;
+    out->spec.entry_name = nmUtf8 ? (const uint8_t *)nmUtf8 : NULL;
+    out->spec.entry_name_len = nmUtf8 ? strlen(nmUtf8) : 0u;
+    out->spec.air = (const uint8_t *)air.bytes;
+    out->spec.air_len = air.length;
+
+    if (!gm_pack_linked_array(lctx, &out->rawLinked, &out->nlinked, err)) {
+        return NO;
+    }
+    if (xl && xl->module_create && xl->module_destroy) {
+        char ebuf[128] = { 0 };
+        if (gm_v4_acquire_air_module(xl, (const uint8_t *)air.bytes, air.length,
+                                     &out->mainLease, ebuf, sizeof(ebuf)) == 0 &&
+            out->mainLease.handle) {
+            out->hasMainLease = YES;
+            out->spec.module = (const rdna4x_v4_module_t *)out->mainLease.handle;
+            if (out->nlinked > 0u) {
+                out->depLeases = (gm_xlate_mod_lease_t *)calloc(out->nlinked, sizeof(*out->depLeases));
+                out->depHandles = (rdna4x_v4_linked_handle_t *)calloc(out->nlinked, sizeof(*out->depHandles));
+                if (out->depLeases && out->depHandles) {
+                    BOOL depsOk = YES;
+                    for (size_t i = 0u; i < out->nlinked; ++i) {
+                        if (gm_v4_acquire_air_module(xl, out->rawLinked[i].air, out->rawLinked[i].air_len,
+                                                     &out->depLeases[i], ebuf, sizeof(ebuf)) != 0 ||
+                            !out->depLeases[i].handle) {
+                            depsOk = NO;
+                            break;
+                        }
+                        out->depHandles[i].symbol = out->rawLinked[i].symbol;
+                        out->depHandles[i].symbol_len = out->rawLinked[i].symbol_len;
+                        out->depHandles[i].module = (const rdna4x_v4_module_t *)out->depLeases[i].handle;
+                    }
+                    if (depsOk) {
+                        out->spec.linked = out->depHandles;
+                        out->spec.nlinked = out->nlinked;
+                    }
+                }
+            }
+        }
+    }
+    return YES;
+}
+
+static void gm_v5_fill_color_attachments(id desc, rdna4x_v5_color_attachment_t out[8],
+                                         uint32_t colorFmtsOut[8], uint32_t *maxColorsOut) {
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        rdna4x_v5_color_attachment_init(&out[i], 0u);
+        if (colorFmtsOut) colorFmtsOut[i] = 0u;
+    }
+    uint32_t maxColors = 0u;
+    id cas = rdna4x_prop(desc, "colorAttachments");
+    if (cas) {
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            MTLRenderPipelineColorAttachmentDescriptor *ca =
+                [cas respondsToSelector:@selector(objectAtIndexedSubscript:)] ? cas[i] : nil;
+            if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+            /* Preserve the fragment alpha for the A8 attachment export. */
+            const uint32_t effFmt = (ca.pixelFormat == MTLPixelFormatA8Unorm)
+                ? (uint32_t)MTLPixelFormatRGBA8Unorm
+                : (uint32_t)ca.pixelFormat;
+            rdna4x_v5_color_attachment_init(&out[i], effFmt);
+            out[i].blending_enabled = ca.isBlendingEnabled ? 1u : 0u;
+            out[i].src_rgb          = (uint32_t)ca.sourceRGBBlendFactor;
+            out[i].dst_rgb          = (uint32_t)ca.destinationRGBBlendFactor;
+            out[i].rgb_op           = (uint32_t)ca.rgbBlendOperation;
+            out[i].src_alpha        = (uint32_t)ca.sourceAlphaBlendFactor;
+            out[i].dst_alpha        = (uint32_t)ca.destinationAlphaBlendFactor;
+            out[i].alpha_op         = (uint32_t)ca.alphaBlendOperation;
+            out[i].write_mask       = (uint32_t)ca.writeMask;
+            if (colorFmtsOut) colorFmtsOut[i] = effFmt;
+            maxColors = i + 1u;
+        }
+    }
+    if (maxColorsOut) *maxColorsOut = maxColors;
+}
+
+static void gm_v5_fill_tessellation_desc(id desc, rdna4x_v5_tessellation_desc_t *out, BOOL *hasTessOut) {
+    memset(out, 0, sizeof(*out));
+    const NSUInteger maxFact = gm_v5_uint_prop(desc, "maxTessellationFactor", 16u);
+    const NSUInteger part    = gm_v5_uint_prop(desc, "tessellationPartitionMode", 0u);
+    const NSUInteger wind    = gm_v5_uint_prop(desc, "tessellationOutputWindingOrder", 0u);
+    const NSUInteger idxTy   = gm_v5_uint_prop(desc, "tessellationControlPointIndexType", 0u);
+    const NSUInteger stepFn  = gm_v5_uint_prop(desc, "tessellationFactorStepFunction", 0u);
+    const BOOL scaleEn       = rdna4x_bool_prop(desc, "isTessellationFactorScaleEnabled");
+    const NSUInteger factFmt = gm_v5_uint_prop(desc, "tessellationFactorFormat", 0u);
+    out->partition_mode             = (uint32_t)part;
+    out->output_winding_order       = (uint32_t)wind;
+    out->control_point_index_type   = (uint32_t)idxTy;
+    out->step_function              = (uint32_t)stepFn;
+    out->max_tessellation_factor    = (uint32_t)(maxFact ? maxFact : 16u);
+    out->factor_scale_enabled       = scaleEn ? 1u : 0u;
+    out->tessellation_factor_format = (uint32_t)factFmt;
+    const BOOL nonDefault = (part != 0u || wind != 0u || idxTy != 0u || stepFn != 0u ||
+                             (maxFact != 0u && maxFact != 16u) || scaleEn || factFmt != 0u);
+    if (hasTessOut) *hasTessOut = nonDefault;
+}
+
+static void gm_v5_fill_private_render_state(id desc, rdna4x_v5_private_render_state_t *out,
+                                            BOOL *hasNonDefaultOut) {
+    rdna4x_v5_private_render_state_init(out);
+    out->sample_mask                     = (uint64_t)gm_v5_uint_prop(desc, "sampleMask", UINT64_MAX);
+    float cov = gm_v5_float_prop(desc, "sampleCoverage", 1.0f);
+    if (isnan(cov)) cov = 0.0f;
+    memcpy(&out->sample_coverage_bits, &cov, sizeof(out->sample_coverage_bits));
+    out->sample_coverage_invert          = rdna4x_bool_prop(desc, "sampleCoverageInvert") ? 1u : 0u;
+    out->alpha_test_enabled              = rdna4x_bool_prop(desc, "alphaTestEnabled") ? 1u : 0u;
+    out->alpha_test_function             = (uint64_t)gm_v5_uint_prop(desc, "alphaTestFunction", 0u);
+    out->logic_operation_enabled         = rdna4x_bool_prop(desc, "isLogicOperationEnabled") ? 1u : 0u;
+    out->logic_operation                 = (uint64_t)gm_v5_uint_prop(desc, "logicOperation", 0u);
+    out->clip_distance_enable_mask       = (uint32_t)gm_v5_uint_prop(desc, "clipDistanceEnableMask", 0xFFu);
+    out->point_smooth_enabled            = rdna4x_bool_prop(desc, "pointSmoothEnabled") ? 1u : 0u;
+    out->point_coord_lower_left          = rdna4x_bool_prop(desc, "isPointCoordLowerLeft") ? 1u : 0u;
+    out->point_size_output_vs            = rdna4x_bool_prop(desc, "isPointSizeOutputVS") ? 1u : 0u;
+    out->two_side_enabled                = rdna4x_bool_prop(desc, "isTwoSideEnabled") ? 1u : 0u;
+    out->vertex_depth_compare_clamp_mask = (uint32_t)gm_v5_uint_prop(desc, "vertexDepthCompareClampMask", 0u);
+    out->fragment_depth_compare_clamp_mask = (uint32_t)gm_v5_uint_prop(desc, "fragmentDepthCompareClampMask", 0u);
+    out->depth_stencil_write_disabled    = rdna4x_bool_prop(desc, "isDepthStencilWriteDisabled") ? 1u : 0u;
+    out->needs_custom_border_color_samplers = rdna4x_bool_prop(desc, "needsCustomBorderColorSamplers") ? 1u : 0u;
+    out->vertex_amplification_mode       = (uint64_t)gm_v5_uint_prop(desc, "vertexAmplificationMode", 0u);
+    out->explicit_visibility_group_id    = (uint32_t)gm_v5_uint_prop(desc, "explicitVisibilityGroupID", RDNA4X_V5_NO_EXPLICIT_VIS_GROUP);
+    out->open_gl_mode_enabled            = rdna4x_bool_prop(desc, "openGLModeEnabled") ? 1u : 0u;
+
+    const BOOL nonDef =
+        out->sample_mask != UINT64_MAX ||
+        out->sample_coverage_bits != 0x3F800000u ||
+        out->sample_coverage_invert ||
+        out->alpha_test_enabled ||
+        out->logic_operation_enabled ||
+        out->clip_distance_enable_mask != 0xFFu ||
+        out->point_smooth_enabled ||
+        out->point_coord_lower_left ||
+        out->point_size_output_vs ||
+        out->two_side_enabled ||
+        out->vertex_depth_compare_clamp_mask ||
+        out->fragment_depth_compare_clamp_mask ||
+        out->depth_stencil_write_disabled ||
+        out->needs_custom_border_color_samplers ||
+        out->vertex_amplification_mode ||
+        out->explicit_visibility_group_id != RDNA4X_V5_NO_EXPLICIT_VIS_GROUP ||
+        out->open_gl_mode_enabled;
+    if (hasNonDefaultOut) *hasNonDefaultOut = nonDef;
+}
+
+typedef struct {
+    const rdna4x_v5_xlib *xl5;
+    const rdna4x_v5_device_profile_t *prof;
+    const void *desc;
+    const uint8_t *variantJson;
+    size_t variantJsonLen;
+    uint8_t *outSpv[3];
+    size_t outSpvLen[3];
+    uint8_t *outMeta;
+    size_t outMetaLen;
+    char ebuf[256];
+    int kind; /* 0=render, 1=tile, 2=mesh, 3=compute */
+    int rc;
+} GMXlateV5Job;
+
+static void *gm_xlate_v5_job_fn(void *arg) {
+    GMXlateV5Job *j = (GMXlateV5Job *)arg;
+    if (!j || !j->xl5) return NULL;
+    if (j->kind == 0) {
+        j->rc = j->xl5->compile_render(
+            (const rdna4x_v5_render_desc_t *)j->desc, j->prof,
+            j->variantJson, j->variantJsonLen,
+            &j->outSpv[0], &j->outSpvLen[0],
+            &j->outSpv[1], &j->outSpvLen[1],
+            &j->outMeta, &j->outMetaLen, j->ebuf, sizeof(j->ebuf));
+    } else if (j->kind == 1) {
+        j->rc = j->xl5->compile_tile(
+            (const rdna4x_v5_tile_desc_t *)j->desc, j->prof,
+            j->variantJson, j->variantJsonLen,
+            &j->outSpv[0], &j->outSpvLen[0],
+            &j->outMeta, &j->outMetaLen, j->ebuf, sizeof(j->ebuf));
+    } else if (j->kind == 2) {
+        j->rc = j->xl5->compile_mesh(
+            (const rdna4x_v5_mesh_desc_t *)j->desc, j->prof,
+            j->variantJson, j->variantJsonLen,
+            &j->outSpv[0], &j->outSpvLen[0],
+            &j->outSpv[1], &j->outSpvLen[1],
+            &j->outSpv[2], &j->outSpvLen[2],
+            &j->outMeta, &j->outMetaLen, j->ebuf, sizeof(j->ebuf));
+    } else if (j->kind == 3) {
+        j->rc = j->xl5->compile_compute(
+            (const rdna4x_v5_compute_desc_t *)j->desc, j->prof,
+            j->variantJson, j->variantJsonLen,
+            &j->outSpv[0], &j->outSpvLen[0],
+            &j->outMeta, &j->outMetaLen, j->ebuf, sizeof(j->ebuf));
+    } else {
+        j->rc = -1;
+    }
+    return NULL;
+}
+
+static void gm_xlate_v5_free_outputs(const rdna4x_v4_xlib *xl, GMXlateV5Job *j) {
+    if (!j || !xl || !xl->freep) return;
+    for (int i = 0; i < 3; ++i) {
+        if (j->outSpv[i]) xl->freep(j->outSpv[i], j->outSpvLen[i]);
+        j->outSpv[i] = NULL;
+        j->outSpvLen[i] = 0u;
+    }
+    if (j->outMeta) xl->freep(j->outMeta, j->outMetaLen);
+    j->outMeta = NULL;
+    j->outMetaLen = 0u;
+}
+
+GARNET_INTERNAL BOOL rdna4x_v5_translate_render_pair_variant(id descriptor, NSData *variantJson,
+                                                                    NSData **vsSpv, NSData **fsSpv,
+                                                                    NSData **vsMetaData, NSData **fsMetaData,
+                                                                    NSError **err) {
     if (vsSpv) *vsSpv = nil;
     if (fsSpv) *fsSpv = nil;
     if (vsMetaData) *vsMetaData = nil;
@@ -1984,23 +2397,11 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
         return NO;
     }
 
-    /* Extract render pipeline attachment formats, sample count, and vertex descriptor
-     * so ABI v4 translate_render links VS->FS varyings and vertex fetch layouts accurately. */
     MTLRenderPipelineDescriptor *rpd = (MTLRenderPipelineDescriptor *)descriptor;
+    rdna4x_v5_color_attachment_t colorAtts[8];
     uint32_t colorFmts[8] = { 0 };
     uint32_t maxColors = 0u;
-    if ([rpd respondsToSelector:@selector(colorAttachments)]) {
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            MTLRenderPipelineColorAttachmentDescriptor *ca = rpd.colorAttachments[i];
-            if (ca && ca.pixelFormat != MTLPixelFormatInvalid) {
-                /* Preserve the fragment alpha for the A8 attachment export. */
-                colorFmts[i] = (ca.pixelFormat == MTLPixelFormatA8Unorm)
-                    ? (uint32_t)MTLPixelFormatRGBA8Unorm
-                    : (uint32_t)ca.pixelFormat;
-                maxColors = i + 1u;
-            }
-        }
-    }
+    gm_v5_fill_color_attachments(rpd, colorAtts, colorFmts, &maxColors);
     uint32_t depthFmt = [rpd respondsToSelector:@selector(depthAttachmentPixelFormat)]
         ? (uint32_t)rpd.depthAttachmentPixelFormat : 0u;
     uint32_t stencilFmt = [rpd respondsToSelector:@selector(stencilAttachmentPixelFormat)]
@@ -2055,6 +2456,28 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
     renderFlags = rdna4x_v4_apply_fastpath_env(renderFlags, garnet_getenv("GARNET_NATIVE_FASTPATH"));
     renderFlags = rdna4x_v4_apply_rasterization_opt(renderFlags, rasterEnabled ? 1 : 0);
 
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
+    if (!xl) return NO;
+    const rdna4x_v5_xlib *xl5 = rdna4x_v5_ensure_xlib();
+    const BOOL useV5 = (xl5 != NULL) ? YES : NO;
+
+    rdna4x_v5_tessellation_desc_t tessDesc;
+    BOOL hasTess = NO;
+    gm_v5_fill_tessellation_desc(rpd, &tessDesc, &hasTess);
+
+    rdna4x_v5_private_render_state_t privState;
+    BOOL hasPriv = NO;
+    gm_v5_fill_private_render_state(rpd, &privState, &hasPriv);
+
+    const uint32_t alphaToCov = ([rpd respondsToSelector:@selector(isAlphaToCoverageEnabled)] && rpd.isAlphaToCoverageEnabled) ? 1u : 0u;
+    const uint32_t alphaToOne = ([rpd respondsToSelector:@selector(isAlphaToOneEnabled)] && rpd.isAlphaToOneEnabled) ? 1u : 0u;
+    const uint32_t inputTopo  = (uint32_t)gm_v5_uint_prop(rpd, "inputPrimitiveTopology", 0u);
+    const uint32_t maxAmp     = (uint32_t)(gm_v5_uint_prop(rpd, "maxVertexAmplificationCount", 1u) ?: 1u);
+    const uint32_t suppIcb    = rdna4x_bool_prop(rpd, "supportIndirectCommandBuffers") ? 1u : 0u;
+    const uint32_t maxVCs     = (uint32_t)(gm_v5_uint_prop(rpd, "maxVertexCallStackDepth", 1u) ?: 1u);
+    const uint32_t maxFCs     = (uint32_t)(gm_v5_uint_prop(rpd, "maxFragmentCallStackDepth", 1u) ?: 1u);
+    const uint32_t rounding   = (uint32_t)gm_v5_uint_prop(rpd, "textureWriteRoundingMode", 0u);
+
     NSString *vSha = (vlk && vlk->lsha.length == 64u) ? vlk->lsha : rdna4_fn_sha(vs);
     NSString *fSha = fs ? ((flk && flk->lsha.length == 64u) ? flk->lsha : rdna4_fn_sha(fs)) : nil;
     char basePairSha[65] = { 0 };
@@ -2062,7 +2485,7 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
         rdna4x_v4_render_cache_sha_v2(basePairSha, vSha.UTF8String, fSha ? fSha.UTF8String : NULL,
                                       colorFmts, maxColors, depthFmt, stencilFmt, samples,
                                       (vdesc.layout_count || vdesc.attribute_count) ? &vdesc : NULL) != 0) {
-        if (err) *err = rdna4_err(41, @"failed to compute ABI v4 render pair cache key");
+        if (err) *err = rdna4_err(41, @"failed to compute render pair cache key");
         return NO;
     }
     char pairSha[65] = { 0 };
@@ -2071,6 +2494,20 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
         gm_sha256_init(&pctx);
         gm_sha256_update(&pctx, basePairSha, 64u);
         gm_sha256_update(&pctx, &renderFlags, sizeof(renderFlags));
+        if (useV5) {
+            static const char kV5RenderTag[] = ":v5";
+            gm_sha256_update(&pctx, kV5RenderTag, sizeof(kV5RenderTag) - 1u);
+            gm_sha256_update(&pctx, colorAtts, sizeof(colorAtts));
+            const uint32_t metaScalars[8] = {
+                alphaToCov, alphaToOne, inputTopo, maxAmp, suppIcb, maxVCs, maxFCs, rounding
+            };
+            gm_sha256_update(&pctx, metaScalars, sizeof(metaScalars));
+            if (hasTess) gm_sha256_update(&pctx, &tessDesc, sizeof(tessDesc));
+            if (hasPriv) gm_sha256_update(&pctx, &privState, sizeof(privState));
+            if (variantJson.length) {
+                gm_sha256_update(&pctx, variantJson.bytes, variantJson.length);
+            }
+        }
         uint8_t pdig[32];
         gm_sha256_final(&pctx, pdig);
         gm_hex_encode(pdig, 32u, pairSha);
@@ -2089,6 +2526,11 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
         if (vsMetaData) *vsMetaData = hitMeta;
         if (fsMetaData && fs) *fsMetaData = hitFMeta.length ? hitFMeta : hitMeta;
         return YES;
+    }
+
+    if (!useV5 && variantJson.length) {
+        if (err) *err = rdna4_err(42, @"ABI v5 VariantKey requested on v4-only translator library");
+        return NO;
     }
 
     /* Coalesce concurrent identical render-pair translations (bounded 2 s wait in WindowServer). */
@@ -2119,12 +2561,87 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
         return NO;
     }
 
-    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
-    if (!xl) {
-        if (st == GARNET_XLATE_LEADER) {
-            garnet_xlate_inflight_finish(&RDNA4R.xlateCtx.inflight, slot, 0, "libgarnetxlate unavailable");
+    if (useV5) {
+        GMV5StageLease vLease, fLease;
+        NSError *prepErr = nil;
+        if (!gm_v5_stage_lease_prepare(xl, vs, vAir, vlk, &vLease, &prepErr) ||
+            (fs && !gm_v5_stage_lease_prepare(xl, fs, fAir, flk, &fLease, &prepErr))) {
+            gm_v5_stage_lease_release(&vLease);
+            if (fs) gm_v5_stage_lease_release(&fLease);
+            if (st == GARNET_XLATE_LEADER) {
+                garnet_xlate_inflight_finish(&RDNA4R.xlateCtx.inflight, slot, 0,
+                                             prepErr.localizedDescription.UTF8String);
+            }
+            if (err) *err = prepErr;
+            return NO;
         }
-        return NO;
+        if (!fs) memset(&fLease, 0, sizeof(fLease));
+
+        rdna4x_v5_device_profile_t prof5 = rdna4x_v5_device_profile();
+        rdna4x_v5_render_desc_t r5;
+        memset(&r5, 0, sizeof(r5));
+        r5.struct_size                   = (uint32_t)sizeof(r5);
+        r5.version                       = RDNA4X_V5_ABI_VERSION;
+        r5.flags                         = renderFlags;
+        r5.vertex                        = vLease.spec;
+        if (fs) r5.fragment              = fLease.spec;
+        memcpy(r5.color_attachments, colorAtts, sizeof(r5.color_attachments));
+        r5.depth_format                  = depthFmt;
+        r5.stencil_format                = stencilFmt;
+        r5.raster_sample_count           = samples;
+        r5.alpha_to_coverage             = alphaToCov;
+        r5.alpha_to_one                  = alphaToOne;
+        r5.rasterization_enabled         = rasterEnabled ? 1u : 0u;
+        r5.input_primitive_topology      = inputTopo;
+        r5.max_vertex_amplification_count = maxAmp;
+        r5.support_icb                   = suppIcb;
+        r5.max_vertex_call_stack_depth   = maxVCs;
+        r5.max_fragment_call_stack_depth = maxFCs;
+        r5.texture_write_rounding_mode   = rounding;
+        if (vdesc.layout_count || vdesc.attribute_count) r5.vertex_descriptor = &vdesc;
+        if (hasTess) r5.tessellation     = &tessDesc;
+        if (hasPriv) r5.private_state    = &privState;
+
+        GMXlateV5Job job;
+        memset(&job, 0, sizeof(job));
+        job.xl5 = xl5;
+        job.prof = &prof5;
+        job.desc = &r5;
+        job.variantJson = variantJson.length ? (const uint8_t *)variantJson.bytes : NULL;
+        job.variantJsonLen = variantJson.length;
+        job.kind = 0;
+        job.rc = -1;
+        (void)rdna4x_run_on_worker_stack(gm_xlate_v5_job_fn, &job);
+
+        gm_v5_stage_lease_release(&vLease);
+        if (fs) gm_v5_stage_lease_release(&fLease);
+
+        const BOOL ok = (job.rc == 0 && job.outSpv[0] != NULL && job.outSpvLen[0] >= 20u &&
+                         (!fs || (job.outSpv[1] != NULL && job.outSpvLen[1] >= 20u)));
+        if (ok) {
+            NSString *cacheDir = rdna4x_v4_user_dir();
+            (void)rdna4x_v4_store_cache_entry(cacheDir.UTF8String, &RDNA4R.xlateCtx.memcache,
+                                              vCacheKey.UTF8String, job.outSpv[0], job.outSpvLen[0],
+                                              job.outMeta, job.outMetaLen, "v5-rv", NULL, 0u);
+            if (fs && job.outSpv[1] && job.outSpvLen[1]) {
+                (void)rdna4x_v4_store_cache_entry(cacheDir.UTF8String, &RDNA4R.xlateCtx.memcache,
+                                                  fCacheKey.UTF8String, job.outSpv[1], job.outSpvLen[1],
+                                                  job.outMeta, job.outMetaLen, "v5-rf", NULL, 0u);
+            }
+            if (vsSpv) *vsSpv = [NSData dataWithBytes:job.outSpv[0] length:job.outSpvLen[0]];
+            if (fsSpv && fs && job.outSpv[1]) *fsSpv = [NSData dataWithBytes:job.outSpv[1] length:job.outSpvLen[1]];
+            NSData *metaCopy = (job.outMeta && job.outMetaLen) ? [NSData dataWithBytes:job.outMeta length:job.outMetaLen] : nil;
+            if (vsMetaData && metaCopy) *vsMetaData = metaCopy;
+            if (fsMetaData && fs && metaCopy) *fsMetaData = metaCopy;
+        } else {
+            rdna4x_translation_error(err, [NSString stringWithUTF8String:job.ebuf[0] ? job.ebuf : "ABI v5 render translation failed"]);
+        }
+        gm_xlate_v5_free_outputs(xl, &job);
+        if (st == GARNET_XLATE_LEADER) {
+            garnet_xlate_inflight_finish(&RDNA4R.xlateCtx.inflight, slot, ok ? 1 : 0,
+                                         ok ? NULL : (job.ebuf[0] ? job.ebuf : "v5 render failed"));
+        }
+        return ok;
     }
 
     rdna4x_v4_linked_t *vLinked = NULL, *fLinked = NULL;
@@ -2200,6 +2717,860 @@ GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
                                      ok ? NULL : (job.ebuf[0] ? job.ebuf : "render pair failed"));
     }
     return ok;
+}
+
+GARNET_INTERNAL BOOL rdna4x_v4_translate_render_pair(id descriptor,
+                                                     NSData **vsSpv, NSData **fsSpv,
+                                                     NSData **vsMetaData, NSData **fsMetaData,
+                                                     NSError **err) {
+    return rdna4x_v5_translate_render_pair_variant(descriptor, nil, vsSpv, fsSpv, vsMetaData, fsMetaData, err);
+}
+
+GARNET_INTERNAL BOOL rdna4x_v5_translate_tile_pipeline(id descriptor, id<MTLFunction> tileFn,
+                                                       RDNA4LinkCtx *lctx, NSData *variantJson,
+                                                       NSData **spvOut, NSData **metaDataOut,
+                                                       NSError **err) {
+    if (spvOut) *spvOut = nil;
+    if (metaDataOut) *metaDataOut = nil;
+    if (!tileFn) {
+        if (err) *err = rdna4_err(41, @"tile pipeline descriptor missing tileFunction");
+        return NO;
+    }
+    if (lctx && lctx->linkageError) { if (err) *err = lctx->linkageError; return NO; }
+    NSData *air = rdna4_fn_bitcode_data(tileFn);
+    if (!air.length) {
+        if (err) *err = rdna4_err(41, @"tile function missing AIR bitcode");
+        return NO;
+    }
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
+    if (!xl) return NO;
+    const rdna4x_v5_xlib *xl5 = rdna4x_v5_ensure_xlib();
+    if (!xl5) {
+        if (variantJson.length) {
+            if (err) *err = rdna4_err(42, @"ABI v5 tile VariantKey requires v5 libgarnetxlate");
+            return NO;
+        }
+        return gm_v4_translate_stage_cached(tileFn, lctx, spvOut, metaDataOut, NULL, err);
+    }
+
+    uint32_t colorFmts[8] = { 0 };
+    id cas = rdna4x_prop(descriptor, "colorAttachments");
+    if (cas) {
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            id ca = [cas respondsToSelector:@selector(objectAtIndexedSubscript:)] ? cas[i] : nil;
+            if (!ca) continue;
+            colorFmts[i] = (uint32_t)gm_v5_uint_prop(ca, "pixelFormat", 0u);
+        }
+    }
+    const uint32_t samples     = (uint32_t)(gm_v5_uint_prop(descriptor, "rasterSampleCount", 1u) ?: 1u);
+    const uint32_t matchTile   = rdna4x_bool_prop(descriptor, "threadgroupSizeMatchesTileSize") ? 1u : 0u;
+    const uint32_t maxThreads  = (uint32_t)gm_v5_uint_prop(descriptor, "maxTotalThreadsPerThreadgroup", 0u);
+    const uint32_t maxCs       = (uint32_t)(gm_v5_uint_prop(descriptor, "maxCallStackDepth", 1u) ?: 1u);
+    const uint32_t flags       = gm_v4_stage_opt_flags(tileFn, lctx, air, NULL);
+
+    NSString *baseSha = (lctx && lctx->lsha.length == 64u) ? lctx->lsha : rdna4_fn_sha(tileFn);
+    if (baseSha.length != 64u) {
+        if (err) *err = rdna4_err(41, @"failed to compute tile pipeline SHA");
+        return NO;
+    }
+    char tileSha[65] = { 0 };
+    {
+        gm_sha256_ctx_t ctx;
+        gm_sha256_init(&ctx);
+        static const char kTag[] = ":v5-tile:";
+        gm_sha256_update(&ctx, kTag, sizeof(kTag) - 1u);
+        gm_sha256_update(&ctx, baseSha.UTF8String, 64u);
+        gm_sha256_update(&ctx, colorFmts, sizeof(colorFmts));
+        const uint32_t scal[5] = { samples, matchTile, maxThreads, maxCs, flags };
+        gm_sha256_update(&ctx, scal, sizeof(scal));
+        if (variantJson.length) gm_sha256_update(&ctx, variantJson.bytes, variantJson.length);
+        uint8_t dig[32];
+        gm_sha256_final(&ctx, dig);
+        gm_hex_encode(dig, 32u, tileSha);
+    }
+    NSString *keyStr = [NSString stringWithUTF8String:tileSha];
+    NSData *cached = rdna4_spv_lookup_raw(keyStr, NULL, 0u, NULL, NULL, metaDataOut, NULL);
+    if (cached.length) {
+        if (spvOut) *spvOut = cached;
+        return YES;
+    }
+
+    GMV5StageLease lease;
+    if (!gm_v5_stage_lease_prepare(xl, tileFn, air, lctx, &lease, err)) return NO;
+
+    rdna4x_v5_device_profile_t prof5 = rdna4x_v5_device_profile();
+    rdna4x_v5_tile_desc_t t5;
+    memset(&t5, 0, sizeof(t5));
+    t5.struct_size                         = (uint32_t)sizeof(t5);
+    t5.version                             = RDNA4X_V5_ABI_VERSION;
+    t5.flags                               = flags;
+    t5.tile                                = lease.spec;
+    memcpy(t5.color_formats, colorFmts, sizeof(t5.color_formats));
+    t5.raster_sample_count                 = samples;
+    t5.threadgroup_size_matches_tile_size  = matchTile;
+    t5.max_total_threads_per_threadgroup   = maxThreads;
+    t5.max_call_stack_depth                = maxCs;
+
+    GMXlateV5Job job;
+    memset(&job, 0, sizeof(job));
+    job.xl5 = xl5;
+    job.prof = &prof5;
+    job.desc = &t5;
+    job.variantJson = variantJson.length ? (const uint8_t *)variantJson.bytes : NULL;
+    job.variantJsonLen = variantJson.length;
+    job.kind = 1;
+    job.rc = -1;
+    (void)rdna4x_run_on_worker_stack(gm_xlate_v5_job_fn, &job);
+    gm_v5_stage_lease_release(&lease);
+
+    const BOOL ok = (job.rc == 0 && job.outSpv[0] != NULL && job.outSpvLen[0] >= 20u);
+    if (ok) {
+        NSString *cacheDir = rdna4x_v4_user_dir();
+        (void)rdna4x_v4_store_cache_entry(cacheDir.UTF8String, &RDNA4R.xlateCtx.memcache,
+                                          tileSha, job.outSpv[0], job.outSpvLen[0],
+                                          job.outMeta, job.outMetaLen, "v5-tile", NULL, 0u);
+        if (spvOut) *spvOut = [NSData dataWithBytes:job.outSpv[0] length:job.outSpvLen[0]];
+        if (metaDataOut && job.outMeta && job.outMetaLen) {
+            *metaDataOut = [NSData dataWithBytes:job.outMeta length:job.outMetaLen];
+        }
+    } else {
+        rdna4x_translation_error(err, [NSString stringWithUTF8String:job.ebuf[0] ? job.ebuf : "ABI v5 tile translation failed"]);
+    }
+    gm_xlate_v5_free_outputs(xl, &job);
+    return ok;
+}
+
+
+GARNET_INTERNAL BOOL rdna4x_v5_translate_mesh_pipeline(id descriptor,
+                                                       id<MTLFunction> objFn, RDNA4LinkCtx *olk,
+                                                       id<MTLFunction> meshFn, RDNA4LinkCtx *mlk,
+                                                       id<MTLFunction> fragFn, RDNA4LinkCtx *flk,
+                                                       NSData *variantJson,
+                                                       NSData **objSpvOut, NSData **meshSpvOut,
+                                                       NSData **fragSpvOut, NSData **metaDataOut,
+                                                       NSError **err) {
+    if (objSpvOut) *objSpvOut = nil;
+    if (meshSpvOut) *meshSpvOut = nil;
+    if (fragSpvOut) *fragSpvOut = nil;
+    if (metaDataOut) *metaDataOut = nil;
+    if (!meshFn) {
+        if (err) *err = rdna4_err(41, @"mesh pipeline missing meshFunction");
+        return NO;
+    }
+    if ((olk && olk->linkageError) || (mlk && mlk->linkageError) || (flk && flk->linkageError)) {
+        if (err) *err = (olk && olk->linkageError) ? olk->linkageError : ((mlk && mlk->linkageError) ? mlk->linkageError : flk->linkageError);
+        return NO;
+    }
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
+    const rdna4x_v5_xlib *xl5 = rdna4x_v5_ensure_xlib();
+    if (!xl || !xl5) return NO;
+
+    NSData *oAir = objFn ? rdna4_fn_bitcode_data(objFn) : nil;
+    NSData *mAir = rdna4_fn_bitcode_data(meshFn);
+    NSData *fAir = fragFn ? rdna4_fn_bitcode_data(fragFn) : nil;
+    if (!mAir.length || (objFn && !oAir.length) || (fragFn && !fAir.length)) {
+        if (err) *err = rdna4_err(41, @"mesh pipeline stage missing AIR bitcode");
+        return NO;
+    }
+
+    rdna4x_v5_color_attachment_t colorAtts[8];
+    uint32_t maxColors = 0u;
+    gm_v5_fill_color_attachments(descriptor, colorAtts, NULL, &maxColors);
+    (void)maxColors;
+
+    const BOOL rasterEnabled = [descriptor respondsToSelector:@selector(isRasterizationEnabled)]
+        ? rdna4x_bool_prop(descriptor, "isRasterizationEnabled")
+        : YES;
+    const uint32_t depthFmt   = (uint32_t)gm_v5_uint_prop(descriptor, "depthAttachmentPixelFormat", 0u);
+    const uint32_t stencilFmt = (uint32_t)gm_v5_uint_prop(descriptor, "stencilAttachmentPixelFormat", 0u);
+    const uint32_t samples    = (uint32_t)(gm_v5_uint_prop(descriptor, "rasterSampleCount", 1u) ?: 1u);
+    const uint32_t alphaCov   = rdna4x_bool_prop(descriptor, "isAlphaToCoverageEnabled") ? 1u : 0u;
+    const uint32_t alphaOne   = rdna4x_bool_prop(descriptor, "isAlphaToOneEnabled") ? 1u : 0u;
+    const uint32_t suppIcb    = rdna4x_bool_prop(descriptor, "supportIndirectCommandBuffers") ? 1u : 0u;
+    const uint32_t rounding   = (uint32_t)gm_v5_uint_prop(descriptor, "textureWriteRoundingMode", 0u);
+    const uint32_t maxObjTg   = (uint32_t)gm_v5_uint_prop(descriptor, "maxTotalThreadsPerObjectThreadgroup", 0u);
+    const uint32_t maxMeshTg  = (uint32_t)gm_v5_uint_prop(descriptor, "maxTotalThreadsPerMeshThreadgroup", 0u);
+    const uint32_t maxGrid    = (uint32_t)gm_v5_uint_prop(descriptor, "maxTotalThreadgroupsPerMeshGrid", 0u);
+    const uint32_t objMultW   = rdna4x_bool_prop(descriptor, "objectThreadgroupSizeIsMultipleOfThreadExecutionWidth") ? 1u : 0u;
+    const uint32_t meshMultW  = rdna4x_bool_prop(descriptor, "meshThreadgroupSizeIsMultipleOfThreadExecutionWidth") ? 1u : 0u;
+    const uint32_t payloadLen = (uint32_t)gm_v5_uint_prop(descriptor, "payloadMemoryLength", 0u);
+    const uint32_t maxAmp     = (uint32_t)(gm_v5_uint_prop(descriptor, "maxVertexAmplificationCount", 1u) ?: 1u);
+    uint32_t flags = (uint32_t)gm_v4_stage_opt_flags(meshFn, mlk, mAir, NULL);
+    if (objFn) flags |= (uint32_t)gm_v4_stage_opt_flags(objFn, olk, oAir, NULL);
+    if (fragFn) flags |= (uint32_t)gm_v4_stage_opt_flags(fragFn, flk, fAir, NULL);
+    flags = rdna4x_v4_apply_rasterization_opt(flags, rasterEnabled ? 1 : 0);
+
+    NSString *oSha = objFn ? ((olk && olk->lsha.length == 64u) ? olk->lsha : rdna4_fn_sha(objFn)) : @"none";
+    NSString *mSha = (mlk && mlk->lsha.length == 64u) ? mlk->lsha : rdna4_fn_sha(meshFn);
+    NSString *fSha = fragFn ? ((flk && flk->lsha.length == 64u) ? flk->lsha : rdna4_fn_sha(fragFn)) : @"none";
+    if (mSha.length != 64u) return NO;
+
+    char meshKey[65] = { 0 };
+    {
+        gm_sha256_ctx_t ctx;
+        gm_sha256_init(&ctx);
+        static const char kTag[] = ":v5-mesh:";
+        gm_sha256_update(&ctx, kTag, sizeof(kTag) - 1u);
+        gm_sha256_update(&ctx, oSha.UTF8String, oSha.length);
+        gm_sha256_update(&ctx, ":", 1u);
+        gm_sha256_update(&ctx, mSha.UTF8String, mSha.length);
+        gm_sha256_update(&ctx, ":", 1u);
+        gm_sha256_update(&ctx, fSha.UTF8String, fSha.length);
+        gm_sha256_update(&ctx, colorAtts, sizeof(colorAtts));
+        const uint32_t scal[15] = {
+            depthFmt, stencilFmt, samples, rasterEnabled ? 1u : 0u, alphaCov, alphaOne,
+            suppIcb, rounding, maxObjTg, maxMeshTg, maxGrid, objMultW, meshMultW, payloadLen,
+            maxAmp ^ flags
+        };
+        gm_sha256_update(&ctx, scal, sizeof(scal));
+        if (variantJson.length) gm_sha256_update(&ctx, variantJson.bytes, variantJson.length);
+        uint8_t dig[32];
+        gm_sha256_final(&ctx, dig);
+        gm_hex_encode(dig, 32u, meshKey);
+    }
+
+    char oHex[65], mHex[65], fHex[65], tmp[80];
+    int n0 = snprintf(tmp, sizeof(tmp), "mo:%s", meshKey); gm_sha256_hex(tmp, (size_t)(n0 > 0 ? n0 : 0), oHex);
+    int n1 = snprintf(tmp, sizeof(tmp), "mm:%s", meshKey); gm_sha256_hex(tmp, (size_t)(n1 > 0 ? n1 : 0), mHex);
+    int n2 = snprintf(tmp, sizeof(tmp), "mf:%s", meshKey); gm_sha256_hex(tmp, (size_t)(n2 > 0 ? n2 : 0), fHex);
+    NSString *oK = [NSString stringWithUTF8String:oHex];
+    NSString *mK = [NSString stringWithUTF8String:mHex];
+    NSString *fK = [NSString stringWithUTF8String:fHex];
+
+    NSData *hitMeta = nil;
+    NSData *hitM = rdna4_spv_lookup_raw(mK, NULL, 0u, NULL, NULL, &hitMeta, NULL);
+    NSData *hitO = objFn ? rdna4_spv_lookup_raw(oK, NULL, 0u, NULL, NULL, NULL, NULL) : nil;
+    NSData *hitF = fragFn ? rdna4_spv_lookup_raw(fK, NULL, 0u, NULL, NULL, NULL, NULL) : nil;
+    if (hitM.length && (!objFn || hitO.length) && (!fragFn || hitF.length) && hitMeta.length) {
+        if (objSpvOut) *objSpvOut = hitO;
+        if (meshSpvOut) *meshSpvOut = hitM;
+        if (fragSpvOut) *fragSpvOut = hitF;
+        if (metaDataOut) *metaDataOut = hitMeta;
+        return YES;
+    }
+
+    GMV5StageLease oLease, mLease, fLease;
+    memset(&oLease, 0, sizeof(oLease));
+    memset(&mLease, 0, sizeof(mLease));
+    memset(&fLease, 0, sizeof(fLease));
+    if ((objFn && !gm_v5_stage_lease_prepare(xl, objFn, oAir, olk, &oLease, err)) ||
+        !gm_v5_stage_lease_prepare(xl, meshFn, mAir, mlk, &mLease, err) ||
+        (fragFn && !gm_v5_stage_lease_prepare(xl, fragFn, fAir, flk, &fLease, err))) {
+        gm_v5_stage_lease_release(&oLease);
+        gm_v5_stage_lease_release(&mLease);
+        gm_v5_stage_lease_release(&fLease);
+        return NO;
+    }
+
+    rdna4x_v5_device_profile_t prof5 = rdna4x_v5_device_profile();
+    rdna4x_v5_mesh_desc_t m5;
+    memset(&m5, 0, sizeof(m5));
+    m5.struct_size                         = (uint32_t)sizeof(m5);
+    m5.version                             = RDNA4X_V5_ABI_VERSION;
+    m5.flags                               = flags;
+    if (objFn) m5.object                   = oLease.spec;
+    m5.mesh                                = mLease.spec;
+    if (fragFn) m5.fragment                = fLease.spec;
+    memcpy(m5.color_attachments, colorAtts, sizeof(m5.color_attachments));
+    m5.depth_format                        = depthFmt;
+    m5.stencil_format                      = stencilFmt;
+    m5.raster_sample_count                 = samples;
+    m5.rasterization_enabled               = rasterEnabled ? 1u : 0u;
+    m5.alpha_to_coverage                   = alphaCov;
+    m5.alpha_to_one                        = alphaOne;
+    m5.support_icb                         = suppIcb;
+    m5.texture_write_rounding_mode         = rounding;
+    m5.max_total_threads_per_object_tg     = maxObjTg;
+    m5.max_total_threads_per_mesh_tg       = maxMeshTg;
+    m5.max_total_threadgroups_per_mesh_grid = maxGrid;
+    m5.obj_tg_multiple_of_exec_width       = objMultW;
+    m5.mesh_tg_multiple_of_exec_width      = meshMultW;
+    m5.payload_memory_length               = payloadLen;
+    m5.max_vertex_amplification_count      = maxAmp;
+
+    GMXlateV5Job job;
+    memset(&job, 0, sizeof(job));
+    job.xl5 = xl5;
+    job.prof = &prof5;
+    job.desc = &m5;
+    job.variantJson = variantJson.length ? (const uint8_t *)variantJson.bytes : NULL;
+    job.variantJsonLen = variantJson.length;
+    job.kind = 2;
+    job.rc = -1;
+    (void)rdna4x_run_on_worker_stack(gm_xlate_v5_job_fn, &job);
+
+    gm_v5_stage_lease_release(&oLease);
+    gm_v5_stage_lease_release(&mLease);
+    gm_v5_stage_lease_release(&fLease);
+
+    const BOOL ok = (job.rc == 0 && job.outSpv[1] != NULL && job.outSpvLen[1] >= 20u &&
+                     (!objFn || (job.outSpv[0] != NULL && job.outSpvLen[0] >= 20u)) &&
+                     (!fragFn || (job.outSpv[2] != NULL && job.outSpvLen[2] >= 20u)));
+    if (ok) {
+        NSString *cacheDir = rdna4x_v4_user_dir();
+        if (objFn && job.outSpv[0]) {
+            (void)rdna4x_v4_store_cache_entry(cacheDir.UTF8String, &RDNA4R.xlateCtx.memcache,
+                                              oHex, job.outSpv[0], job.outSpvLen[0],
+                                              job.outMeta, job.outMetaLen, "v5-mo", NULL, 0u);
+        }
+        (void)rdna4x_v4_store_cache_entry(cacheDir.UTF8String, &RDNA4R.xlateCtx.memcache,
+                                          mHex, job.outSpv[1], job.outSpvLen[1],
+                                          job.outMeta, job.outMetaLen, "v5-mm", NULL, 0u);
+        if (fragFn && job.outSpv[2]) {
+            (void)rdna4x_v4_store_cache_entry(cacheDir.UTF8String, &RDNA4R.xlateCtx.memcache,
+                                              fHex, job.outSpv[2], job.outSpvLen[2],
+                                              job.outMeta, job.outMetaLen, "v5-mf", NULL, 0u);
+        }
+        if (objSpvOut && objFn && job.outSpv[0]) *objSpvOut = [NSData dataWithBytes:job.outSpv[0] length:job.outSpvLen[0]];
+        if (meshSpvOut) *meshSpvOut = [NSData dataWithBytes:job.outSpv[1] length:job.outSpvLen[1]];
+        if (fragSpvOut && fragFn && job.outSpv[2]) *fragSpvOut = [NSData dataWithBytes:job.outSpv[2] length:job.outSpvLen[2]];
+        if (metaDataOut && job.outMeta && job.outMetaLen) {
+            *metaDataOut = [NSData dataWithBytes:job.outMeta length:job.outMetaLen];
+        }
+    } else {
+        rdna4x_translation_error(err, [NSString stringWithUTF8String:job.ebuf[0] ? job.ebuf : "ABI v5 mesh translation failed"]);
+    }
+    gm_xlate_v5_free_outputs(xl, &job);
+    return ok;
+}
+
+
+GARNET_INTERNAL BOOL rdna4x_v5_translate_compute_variant(id fn, RDNA4LinkCtx *lctx,
+                                                         id descriptorOrNil, uint32_t extraOpts,
+                                                         NSData *variantJson,
+                                                         NSData **spvOut, NSData **metaDataOut,
+                                                         NSDictionary **metaOut, NSError **err) {
+    if (spvOut) *spvOut = nil;
+    if (metaDataOut) *metaDataOut = nil;
+    if (metaOut) *metaOut = nil;
+    if (!fn) {
+        rdna4x_translation_error(err, @"compute variant missing function");
+        return NO;
+    }
+    if (lctx && lctx->linkageError) {
+        if (err) *err = lctx->linkageError;
+        return NO;
+    }
+    const rdna4x_v5_xlib *xl5 = rdna4x_v5_ensure_xlib();
+    if (!xl5) {
+        if (variantJson.length) {
+            rdna4x_translation_error(err, @"ABI v5 compute VariantKey requires v5 libgarnetxlate");
+            return NO;
+        }
+        return gm_v4_translate_compute_with_extra_opt(fn, lctx, extraOpts, ":v4-var",
+                                                      spvOut, metaDataOut, metaOut, err);
+    }
+    NSData *air = rdna4_fn_bitcode_data(fn);
+    if (!air.length) {
+        rdna4x_translation_error(err, @"compute function missing AIR bitcode");
+        return NO;
+    }
+    const rdna4x_v4_xlib *xl = rdna4x_v4_ensure_xlib(err);
+    if (!xl) return NO;
+
+    const uint32_t rtOpts = gm_v4_stage_opt_flags(fn, lctx, air, NULL) | extraOpts;
+    const uint32_t maxThreads = (uint32_t)gm_v5_uint_prop(descriptorOrNil, "maxTotalThreadsPerThreadgroup", 0u);
+    const uint32_t tgMultW    = rdna4x_bool_prop(descriptorOrNil, "threadgroupSizeIsMultipleOfThreadExecutionWidth") ? 1u : 0u;
+    const uint32_t suppIcb    = rdna4x_bool_prop(descriptorOrNil, "supportIndirectCommandBuffers") ? 1u : 0u;
+    const uint32_t maxCs      = (uint32_t)(gm_v5_uint_prop(descriptorOrNil, "maxCallStackDepth", 1u) ?: 1u);
+    const uint32_t openCl     = ((rtOpts & RDNA4X_V4_OPT_OPENCL_MODE) || rdna4x_bool_prop(descriptorOrNil, "openCLModeEnabled")) ? 1u : 0u;
+
+    NSString *baseSha = (lctx && lctx->lsha.length == 64u) ? lctx->lsha : rdna4_fn_sha_with_opts(fn, extraOpts);
+    if (baseSha.length != 64u) {
+        rdna4x_translation_error(err, @"failed to compute ABI v5 compute variant SHA");
+        return NO;
+    }
+    char cSha[65] = { 0 };
+    {
+        gm_sha256_ctx_t ctx;
+        gm_sha256_init(&ctx);
+        static const char kTag[] = ":v5-comp:";
+        gm_sha256_update(&ctx, kTag, sizeof(kTag) - 1u);
+        gm_sha256_update(&ctx, baseSha.UTF8String, 64u);
+        const uint32_t scal[6] = { rtOpts, maxThreads, tgMultW, suppIcb, maxCs, openCl };
+        gm_sha256_update(&ctx, scal, sizeof(scal));
+        if (variantJson.length) gm_sha256_update(&ctx, variantJson.bytes, variantJson.length);
+        uint8_t dig[32];
+        gm_sha256_final(&ctx, dig);
+        gm_hex_encode(dig, 32u, cSha);
+    }
+    NSString *keyStr = [NSString stringWithUTF8String:cSha];
+    NSData *cached = rdna4_spv_lookup_raw(keyStr, NULL, 0u, NULL, NULL, metaDataOut, metaOut);
+    if (cached.length) {
+        if (spvOut) *spvOut = cached;
+        return YES;
+    }
+
+    GMV5StageLease lease;
+    if (!gm_v5_stage_lease_prepare(xl, fn, air, lctx, &lease, err)) return NO;
+
+    rdna4x_v4_vertex_descriptor_t stageVdesc;
+    memset(&stageVdesc, 0, sizeof(stageVdesc));
+    const rdna4x_v4_vertex_descriptor_t *stageVdescPtr = NULL;
+    if (lctx && lctx->hasStageInput &&
+        (lctx->stageInputLayoutCount > 0u || lctx->stageInputAttrCount > 0u)) {
+        stageVdesc.struct_size = (uint32_t)sizeof(stageVdesc);
+        stageVdesc.layout_count = lctx->stageInputLayoutCount;
+        stageVdesc.attribute_count = lctx->stageInputAttrCount;
+        stageVdesc.reserved = lctx->stageInputReserved;
+        if (stageVdesc.layout_count) stageVdesc.layouts = lctx->stageInputLayouts;
+        if (stageVdesc.attribute_count) stageVdesc.attributes = lctx->stageInputAttrs;
+        stageVdescPtr = &stageVdesc;
+    }
+
+    rdna4x_v5_device_profile_t prof5 = rdna4x_v5_device_profile();
+    rdna4x_v5_compute_desc_t c5;
+    memset(&c5, 0, sizeof(c5));
+    c5.struct_size                       = (uint32_t)sizeof(c5);
+    c5.version                           = RDNA4X_V5_ABI_VERSION;
+    c5.flags                             = rtOpts;
+    c5.kernel                            = lease.spec;
+    c5.stage_input                       = stageVdescPtr;
+    c5.max_total_threads_per_threadgroup = maxThreads;
+    c5.tg_size_is_multiple_of_exec_width = tgMultW;
+    c5.support_icb                       = suppIcb;
+    c5.max_call_stack_depth              = maxCs;
+    c5.open_cl_mode                      = openCl;
+
+    GMXlateV5Job job;
+    memset(&job, 0, sizeof(job));
+    job.xl5 = xl5;
+    job.prof = &prof5;
+    job.desc = &c5;
+    job.variantJson = variantJson.length ? (const uint8_t *)variantJson.bytes : NULL;
+    job.variantJsonLen = variantJson.length;
+    job.kind = 3;
+    job.rc = -1;
+    (void)rdna4x_run_on_worker_stack(gm_xlate_v5_job_fn, &job);
+    gm_v5_stage_lease_release(&lease);
+
+    const BOOL ok = (job.rc == 0 && job.outSpv[0] != NULL && job.outSpvLen[0] >= 20u);
+    if (ok) {
+        NSString *cacheDir = rdna4x_v4_user_dir();
+        (void)rdna4x_v4_store_cache_entry(cacheDir.UTF8String, &RDNA4R.xlateCtx.memcache,
+                                          cSha, job.outSpv[0], job.outSpvLen[0],
+                                          job.outMeta, job.outMetaLen, "v5-comp", NULL, 0u);
+        if (spvOut) *spvOut = [NSData dataWithBytes:job.outSpv[0] length:job.outSpvLen[0]];
+        NSData *metaCopy = (job.outMeta && job.outMetaLen)
+            ? [NSData dataWithBytes:job.outMeta length:job.outMetaLen] : nil;
+        if (metaDataOut && metaCopy) *metaDataOut = metaCopy;
+        if (metaOut && metaCopy.length) {
+            id parsed = [NSJSONSerialization JSONObjectWithData:metaCopy options:0 error:NULL];
+            if ([parsed isKindOfClass:[NSDictionary class]]) *metaOut = (NSDictionary *)parsed;
+        }
+    } else {
+        rdna4x_translation_error(err, [NSString stringWithUTF8String:job.ebuf[0] ? job.ebuf : "ABI v5 compute variant failed"]);
+    }
+    gm_xlate_v5_free_outputs(xl, &job);
+    return ok;
+}
+
+GARNET_INTERNAL void rdna4x_v5_parse_facts_from_meta(NSData *metaData,
+                                                     rdna4x_v5_runtime_facts_t *outFacts) {
+    if (!outFacts) return;
+    memset(outFacts, 0, sizeof(*outFacts));
+    if (!metaData.length) return;
+    (void)rdna4x_v5_runtime_facts_parse((const char *)metaData.bytes, metaData.length, outFacts);
+}
+
+static const char *gm_v5_pixel_format_serde_name(MTLPixelFormat pf) {
+    switch ((uint32_t)pf) {
+        case 1u:   return "A8Unorm";
+        case 10u:  return "R8Unorm";
+        case 11u:  return "R8UnormSRGB";
+        case 12u:  return "R8Snorm";
+        case 13u:  return "R8Uint";
+        case 14u:  return "R8Sint";
+        case 20u:  return "R16Unorm";
+        case 22u:  return "R16Snorm";
+        case 23u:  return "R16Uint";
+        case 24u:  return "R16Sint";
+        case 25u:  return "R16Float";
+        case 30u:  return "RG8Unorm";
+        case 31u:  return "RG8UnormSRGB";
+        case 32u:  return "RG8Snorm";
+        case 33u:  return "RG8Uint";
+        case 34u:  return "RG8Sint";
+        case 40u:  return "B5G6R5Unorm";
+        case 41u:  return "A1BGR5Unorm";
+        case 42u:  return "ABGR4Unorm";
+        case 43u:  return "BGR5A1Unorm";
+        case 53u:  return "R32Uint";
+        case 54u:  return "R32Sint";
+        case 55u:  return "R32Float";
+        case 60u:  return "RG16Unorm";
+        case 62u:  return "RG16Snorm";
+        case 63u:  return "RG16Uint";
+        case 64u:  return "RG16Sint";
+        case 65u:  return "RG16Float";
+        case 70u:  return "RGBA8Unorm";
+        case 71u:  return "RGBA8UnormSRGB";
+        case 72u:  return "RGBA8Snorm";
+        case 73u:  return "RGBA8Uint";
+        case 74u:  return "RGBA8Sint";
+        case 80u:  return "BGRA8Unorm";
+        case 81u:  return "BGRA8UnormSRGB";
+        case 90u:  return "RGB10A2Unorm";
+        case 91u:  return "RGB10A2Uint";
+        case 92u:  return "RG11B10Float";
+        case 93u:  return "RGB9E5Float";
+        case 94u:  return "BGR10A2Unorm";
+        case 103u: return "RG32Uint";
+        case 104u: return "RG32Sint";
+        case 105u: return "RG32Float";
+        case 110u: return "RGBA16Unorm";
+        case 112u: return "RGBA16Snorm";
+        case 113u: return "RGBA16Uint";
+        case 114u: return "RGBA16Sint";
+        case 115u: return "RGBA16Float";
+        case 123u: return "RGBA32Uint";
+        case 124u: return "RGBA32Sint";
+        case 125u: return "RGBA32Float";
+        case 552u: return "BGRA10XR";
+        case 553u: return "BGRA10XRSRGB";
+        case 554u: return "BGR10XR";
+        case 555u: return "BGR10XRSRGB";
+        default:   return NULL;
+    }
+}
+
+static inline RDNA4Texture *gm_v5_bound_texture(const gm_stage_slots_t *slots,
+                                                 const RDNA4StageState *st,
+                                                 id dev, uint32_t idx) {
+    if (st && idx < 128u) {
+        const BOOL has = (idx < 64u) ? (((st->texMaskLo >> idx) & 1ull) != 0ull)
+                                     : (((st->texMaskHi >> (idx - 64u)) & 1ull) != 0ull);
+        if (has && st->tex[idx]) return st->tex[idx];
+    }
+    if (slots && idx < GM_STAGE_MAX_TEXS && slots->tex_res_ids[idx] != 0ull) {
+        return rdna4_v4_lookup_texture(slots->tex_res_ids[idx], dev);
+    }
+    return nil;
+}
+
+static inline RDNA4SamplerState *gm_v5_bound_sampler(const gm_stage_slots_t *slots,
+                                                      const RDNA4StageState *st,
+                                                      id dev, uint32_t idx) {
+    if (st && idx < 16u && ((st->smpMask >> idx) & 1u) && st->smp[idx]) {
+        return st->smp[idx];
+    }
+    if (slots && idx < GM_STAGE_MAX_SAMPS && slots->samp_res_ids[idx] != 0ull) {
+        return rdna4_v4_lookup_sampler(slots->samp_res_ids[idx], dev);
+    }
+    return nil;
+}
+
+typedef struct {
+    rdna4x_v5_fact_slot_t srgbTex[RDNA4X_V5_MAX_FACT_SLOTS];       size_t nSrgbTex;
+    rdna4x_v5_fact_slot_t texParts[RDNA4X_V5_MAX_FACT_SLOTS];      uint32_t texPartsVal[RDNA4X_V5_MAX_FACT_SLOTS]; size_t nTexParts;
+    rdna4x_v5_fact_slot_t exRange[RDNA4X_V5_MAX_FACT_SLOTS];       uint32_t exRangePf[RDNA4X_V5_MAX_FACT_SLOTS];   size_t nExRange;
+    rdna4x_v5_fact_slot_t swizStorage[RDNA4X_V5_MAX_FACT_SLOTS];   size_t nSwizStorage;
+    rdna4x_v5_fact_slot_t cubicSamp[RDNA4X_V5_MAX_FACT_SLOTS];     uint32_t cubicWord[RDNA4X_V5_MAX_FACT_SLOTS];   size_t nCubicSamp;
+    rdna4x_v5_fact_slot_t crossClass[RDNA4X_V5_MAX_FACT_SLOTS];    uint32_t crossTy[RDNA4X_V5_MAX_FACT_SLOTS];     size_t nCrossClass;
+    rdna4x_v5_fact_slot_t anisoSamp[RDNA4X_V5_MAX_FACT_SLOTS];     size_t nAnisoSamp;
+    rdna4x_v5_fact_slot_t clLines[RDNA4X_V5_MAX_FACT_SLOTS];       size_t nClLines;
+} GMV5SlotCollect;
+
+static int gm_v5_fact_slot_cmp(const rdna4x_v5_fact_slot_t *a, const rdna4x_v5_fact_slot_t *b) {
+    if (a->stage != b->stage) return (a->stage < b->stage) ? -1 : 1;
+    if (a->slot_class != b->slot_class) return (a->slot_class < b->slot_class) ? -1 : 1;
+    if (a->slot_index != b->slot_index) return (a->slot_index < b->slot_index) ? -1 : 1;
+    return 0;
+}
+
+static void gm_v5_slot_append_unique(rdna4x_v5_fact_slot_t *arr, uint32_t *vals, size_t *cnt,
+                                     const rdna4x_v5_fact_slot_t *s, uint32_t val) {
+    for (size_t i = 0u; i < *cnt; ++i) {
+        if (gm_v5_fact_slot_cmp(&arr[i], s) == 0) return;
+    }
+    if (*cnt >= RDNA4X_V5_MAX_FACT_SLOTS) return;
+    size_t pos = *cnt;
+    while (pos > 0u && gm_v5_fact_slot_cmp(&arr[pos - 1u], s) > 0) {
+        arr[pos] = arr[pos - 1u];
+        if (vals) vals[pos] = vals[pos - 1u];
+        --pos;
+    }
+    arr[pos] = *s;
+    if (vals) vals[pos] = val;
+    (*cnt)++;
+}
+
+static void gm_v5_collect_slot_facts(const rdna4x_v5_runtime_facts_t *facts,
+                                     const gm_stage_slots_t *vslots, const gm_stage_slots_t *fslots,
+                                     const gm_stage_slots_t *kslots,
+                                     const RDNA4StageState *vst, const RDNA4StageState *fst,
+                                     const RDNA4StageState *kst,
+                                     id dev, GMV5SlotCollect *c) {
+    memset(c, 0, sizeof(*c));
+    if (!facts || facts->nslots == 0u) return;
+    const uint32_t maxTexelElms = RDNA4R.lim.maxTexelBufferElements ?: (128u * 1024u * 1024u);
+    for (uint32_t i = 0u; i < facts->nslots; ++i) {
+        const rdna4x_v5_fact_slot_t *fs = &facts->slots[i];
+        const gm_stage_slots_t *slots =
+            (fs->stage == RDNA4X_V4_STAGE_VERTEX) ? vslots :
+            (fs->stage == RDNA4X_V4_STAGE_FRAGMENT) ? fslots :
+            (fs->stage == RDNA4X_V4_STAGE_KERNEL) ? kslots : NULL;
+        const RDNA4StageState *st =
+            (fs->stage == RDNA4X_V4_STAGE_VERTEX) ? vst :
+            (fs->stage == RDNA4X_V4_STAGE_FRAGMENT) ? fst :
+            (fs->stage == RDNA4X_V4_STAGE_KERNEL) ? kst : NULL;
+        if (fs->slot_class == RDNA4X_V4_SLOT_TEXTURE) {
+            RDNA4Texture *tex = gm_v5_bound_texture(slots, st, dev, fs->slot_index);
+            if (!tex) continue;
+            const uint32_t pf = (uint32_t)tex->_pf;
+            const gm_fmt_info_t *fi = gm_fmt_lookup(pf);
+            const uint64_t bit = (fs->fact_bit < 64u) ? (UINT64_C(1) << fs->fact_bit) : 0ull;
+            const VkFormat actualVkFmt = tex->_fmt ? tex->_fmt->vk : VK_FORMAT_UNDEFINED;
+            if (bit == RDNA4X_V5_FACT_SRGB_TEXTURE && fi && fi->is_srgb && actualVkFmt != fi->vk_fmt) {
+                gm_v5_slot_append_unique(c->srgbTex, NULL, &c->nSrgbTex, fs, 0u);
+            } else if (bit == RDNA4X_V5_FACT_TEXEL_BUFFER_PARTS && [tex rdna4IsTexel] &&
+                       tex->_w > maxTexelElms) {
+                uint32_t parts = (uint32_t)((tex->_w + maxTexelElms - 1u) / maxTexelElms);
+                if (parts > 1u) gm_v5_slot_append_unique(c->texParts, c->texPartsVal, &c->nTexParts, fs, parts);
+            } else if (bit == RDNA4X_V5_FACT_TEXTURE_SWIZZLE &&
+                       (tex->_swz.red != MTLTextureSwizzleRed ||
+                        tex->_swz.green != MTLTextureSwizzleGreen ||
+                        tex->_swz.blue != MTLTextureSwizzleBlue ||
+                        tex->_swz.alpha != MTLTextureSwizzleAlpha)) {
+                gm_v5_slot_append_unique(c->swizStorage, NULL, &c->nSwizStorage, fs, 0u);
+            } else if (bit == RDNA4X_V5_FACT_OPENCL_LINE_TEXTURE &&
+                       (tex->_tt == MTLTextureType1D || tex->_tt == MTLTextureType1DArray)) {
+                gm_v5_slot_append_unique(c->clLines, NULL, &c->nClLines, fs, 0u);
+            } else if (bit == RDNA4X_V5_FACT_CROSS_CLASS_READS && fi) {
+                uint32_t actualClass = RDNA4X_V5_SAMPLED_FLOAT;
+                if (fi->kind == GM_FMT_KIND_UINT) actualClass = RDNA4X_V5_SAMPLED_UINT;
+                else if (fi->kind == GM_FMT_KIND_SINT) actualClass = RDNA4X_V5_SAMPLED_SINT;
+                if (actualClass != fs->flags) {
+                    gm_v5_slot_append_unique(c->crossClass, c->crossTy, &c->nCrossClass, fs, actualClass);
+                }
+            } else if (pf == 552u || pf == 553u || pf == 554u || pf == 555u) {
+                gm_v5_slot_append_unique(c->exRange, c->exRangePf, &c->nExRange, fs, pf);
+            }
+        } else if (fs->slot_class == RDNA4X_V4_SLOT_SAMPLER) {
+            RDNA4SamplerState *smp = gm_v5_bound_sampler(slots, st, dev, fs->slot_index);
+            if (!smp) continue;
+            const uint32_t sword = (uint32_t)(smp->_v4ResId >> 32u);
+            const uint64_t bit = (fs->fact_bit < 64u) ? (UINT64_C(1) << fs->fact_bit) : 0ull;
+            if (bit == RDNA4X_V5_FACT_CUBIC_SAMPLER && (sword & RDNA4X_V5_SAMPLER_WORD_CUBIC)) {
+                gm_v5_slot_append_unique(c->cubicSamp, c->cubicWord, &c->nCubicSamp, fs,
+                                         sword & RDNA4X_V5_SAMPLER_WORD_CUBIC_STATE);
+            } else if (bit == RDNA4X_V5_FACT_ANISOTROPIC_SAMPLER &&
+                       (sword & RDNA4X_V5_SAMPLER_WORD_ANISOTROPIC)) {
+                gm_v5_slot_append_unique(c->anisoSamp, NULL, &c->nAnisoSamp, fs, 0u);
+            }
+        }
+    }
+}
+
+static void gm_v5_emit_collected_slots(rdna4x_v5_variant_json_t *j, const GMV5SlotCollect *c,
+                                       BOOL *anyOut) {
+    if (c->nSrgbTex > 0u) {
+        rdna4x_v5_vj_slot_set(j, "srgb_textures", c->srgbTex, c->nSrgbTex);
+        *anyOut = YES;
+    }
+    if (c->nTexParts > 0u) {
+        rdna4x_v5_vj_key(j, "texel_buffer_parts");
+        rdna4x_v5_vj_appendf(j, "[");
+        for (size_t i = 0u; i < c->nTexParts; ++i) {
+            rdna4x_v5_vj_appendf(j, "%s[", i ? "," : "");
+            rdna4x_v5_vj_slot_ref(j, c->texParts[i].stage, c->texParts[i].slot_class, c->texParts[i].slot_index);
+            rdna4x_v5_vj_appendf(j, ",%u]", c->texPartsVal[i]);
+        }
+        rdna4x_v5_vj_appendf(j, "]");
+        *anyOut = YES;
+    }
+    if (c->nExRange > 0u) {
+        rdna4x_v5_vj_key(j, "extended_range");
+        rdna4x_v5_vj_appendf(j, "[");
+        for (size_t i = 0u; i < c->nExRange; ++i) {
+            const uint32_t pf = c->exRangePf[i];
+            const BOOL isSrgb = (pf == 553u || pf == 555u);
+            const char *varName = (pf == 552u || pf == 553u) ? "Bgra10" : "Bgr10";
+            rdna4x_v5_vj_appendf(j, "%s[", i ? "," : "");
+            rdna4x_v5_vj_slot_ref(j, c->exRange[i].stage, c->exRange[i].slot_class, c->exRange[i].slot_index);
+            rdna4x_v5_vj_appendf(j, ",{\"%s\":{\"srgb\":%s}}]", varName, isSrgb ? "true" : "false");
+        }
+        rdna4x_v5_vj_appendf(j, "]");
+        *anyOut = YES;
+    }
+    if (c->nSwizStorage > 0u) {
+        rdna4x_v5_vj_slot_set(j, "swizzled_storage", c->swizStorage, c->nSwizStorage);
+        *anyOut = YES;
+    }
+    if (c->nCubicSamp > 0u) {
+        rdna4x_v5_vj_key(j, "cubic_samplers");
+        rdna4x_v5_vj_appendf(j, "[");
+        for (size_t i = 0u; i < c->nCubicSamp; ++i) {
+            rdna4x_v5_vj_appendf(j, "%s[", i ? "," : "");
+            rdna4x_v5_vj_slot_ref(j, c->cubicSamp[i].stage, c->cubicSamp[i].slot_class, c->cubicSamp[i].slot_index);
+            rdna4x_v5_vj_appendf(j, ",%u]", c->cubicWord[i]);
+        }
+        rdna4x_v5_vj_appendf(j, "]");
+        *anyOut = YES;
+    }
+    if (c->nCrossClass > 0u) {
+        rdna4x_v5_vj_key(j, "cross_class");
+        rdna4x_v5_vj_appendf(j, "[");
+        for (size_t i = 0u; i < c->nCrossClass; ++i) {
+            rdna4x_v5_vj_appendf(j, "%s[", i ? "," : "");
+            rdna4x_v5_vj_slot_ref(j, c->crossClass[i].stage, c->crossClass[i].slot_class, c->crossClass[i].slot_index);
+            rdna4x_v5_vj_appendf(j, ",\"%s\"]", rdna4x_v5_sampled_type_name(c->crossTy[i]));
+        }
+        rdna4x_v5_vj_appendf(j, "]");
+        *anyOut = YES;
+    }
+    if (c->nAnisoSamp > 0u) {
+        rdna4x_v5_vj_slot_set(j, "anisotropic_samplers", c->anisoSamp, c->nAnisoSamp);
+        *anyOut = YES;
+    }
+    if (c->nClLines > 0u) {
+        rdna4x_v5_vj_slot_set(j, "open_cl_lines", c->clLines, c->nClLines);
+        *anyOut = YES;
+    }
+}
+
+static NSData *gm_v5_finish_variant_json(rdna4x_v5_variant_json_t *j, BOOL any) {
+    if (!any || rdna4x_v5_vj_end(j) != 0) return nil;
+    return [NSData dataWithBytes:j->buf length:j->len];
+}
+
+GARNET_INTERNAL NSData *rdna4x_v5_build_compute_variant_json(const rdna4x_v5_runtime_facts_t *facts,
+                                                            const gm_stage_slots_t *slots,
+                                                            const RDNA4StageState *st,
+                                                            id dev,
+                                                            BOOL wantPartialTg,
+                                                            BOOL wantEmulatedSimd) {
+    if (!facts || facts->mask == 0ull || !rdna4x_v5_variants_enabled(garnet_getenv("GARNET_M2V_VARIANTS"))) {
+        return nil;
+    }
+    GMV5SlotCollect c;
+    gm_v5_collect_slot_facts(facts, NULL, NULL, slots, NULL, NULL, st, dev, &c);
+    const BOOL needPartial = wantPartialTg && ((facts->mask & RDNA4X_V5_FACT_PARTIAL_THREADGROUPS) != 0ull);
+    const BOOL needEmuSimd = wantEmulatedSimd && ((facts->mask & RDNA4X_V5_FACT_SIMDGROUP_EMULATION) != 0ull);
+    const BOOL needAddrFt  = ((facts->mask & RDNA4X_V5_FACT_FUNCTION_TABLE_RANGE) != 0ull) &&
+                             (RDNA4R.lim.maxStorageBufferRange > 0u &&
+                              facts->payload_bytes > RDNA4R.lim.maxStorageBufferRange);
+
+    rdna4x_v5_variant_json_t j;
+    rdna4x_v5_vj_begin(&j);
+    BOOL any = NO;
+    if (needEmuSimd) { rdna4x_v5_vj_bool(&j, "emulated_simdgroups", 1); any = YES; }
+    if (needPartial) { rdna4x_v5_vj_bool(&j, "partial_threadgroups", 1); any = YES; }
+    if (needAddrFt)  { rdna4x_v5_vj_bool(&j, "addressed_function_tables", 1); any = YES; }
+    gm_v5_emit_collected_slots(&j, &c, &any);
+    return gm_v5_finish_variant_json(&j, any);
+}
+
+GARNET_INTERNAL NSData *rdna4x_v5_build_render_variant_json(const rdna4x_v5_runtime_facts_t *facts,
+                                                           uint32_t psoColorMask,
+                                                           const MTLPixelFormat psoColorFmts[8],
+                                                           uint32_t passColorMask,
+                                                           const MTLPixelFormat passColorFmts[8],
+                                                           const gm_stage_slots_t *vslots,
+                                                           const gm_stage_slots_t *fslots,
+                                                           const RDNA4StageState *vst,
+                                                           const RDNA4StageState *fst,
+                                                           id dev,
+                                                           BOOL depthClampActive,
+                                                           uint32_t provokingFlags,
+                                                           uint32_t ampFlags,
+                                                           BOOL regionViewports) {
+    if (!facts || facts->mask == 0ull || !rdna4x_v5_variants_enabled(garnet_getenv("GARNET_M2V_VARIANTS"))) {
+        return nil;
+    }
+    GMV5SlotCollect c;
+    gm_v5_collect_slot_facts(facts, vslots, fslots, NULL, vst, fst, NULL, dev, &c);
+
+    rdna4x_v5_variant_json_t j;
+    rdna4x_v5_vj_begin(&j);
+    BOOL any = NO;
+
+    if ((facts->mask & RDNA4X_V5_FACT_AMPLIFICATION_DRAWS) && (ampFlags & 1u)) {
+        rdna4x_v5_vj_amp_draws(&j, (ampFlags & 2u) ? 1 : 0, (ampFlags & 4u) ? 1 : 0);
+        any = YES;
+    }
+    if ((facts->mask & RDNA4X_V5_FACT_ZEROED_DROPPED_COLORS) && facts->color_write_mask != 0u) {
+        uint32_t zIdx[8]; const char *zNames[8]; size_t nz = 0u;
+        uint32_t dIdx[8]; size_t nd = 0u;
+        for (uint32_t ci = 0u; ci < 8u; ++ci) {
+            if (!((facts->color_write_mask >> ci) & 1u)) continue;
+            const BOOL psoHas = ((psoColorMask >> ci) & 1u) && psoColorFmts && psoColorFmts[ci] != MTLPixelFormatInvalid;
+            const BOOL passHas = ((passColorMask >> ci) & 1u) && passColorFmts && passColorFmts[ci] != MTLPixelFormatInvalid;
+            if (!psoHas && passHas) {
+                const char *pfName = gm_v5_pixel_format_serde_name(passColorFmts[ci]);
+                if (pfName) { zIdx[nz] = ci; zNames[nz] = pfName; nz++; }
+            } else if (psoHas && !passHas) {
+                dIdx[nd++] = ci;
+            }
+        }
+        if (nz > 0u) {
+            rdna4x_v5_vj_key(&j, "zeroed_colors");
+            rdna4x_v5_vj_appendf(&j, "{");
+            for (size_t i = 0u; i < nz; ++i) {
+                rdna4x_v5_vj_appendf(&j, "%s\"%u\":\"%s\"", i ? "," : "", zIdx[i], zNames[i]);
+            }
+            rdna4x_v5_vj_appendf(&j, "}");
+            any = YES;
+        }
+        if (nd > 0u) {
+            rdna4x_v5_vj_u32_set(&j, "dropped_colors", dIdx, nd);
+            any = YES;
+        }
+    }
+    if (depthClampActive && (facts->mask & RDNA4X_V5_FACT_DEPTH_CLAMP_RANGE)) {
+        rdna4x_v5_vj_bool(&j, "depth_clamp_range", 1);
+        any = YES;
+    }
+    if ((provokingFlags & 1u) && (facts->mask & RDNA4X_V5_FACT_ROTATED_WEIGHTS)) {
+        rdna4x_v5_vj_bool(&j, "rotated_weights", 1);
+        any = YES;
+    }
+    if ((provokingFlags & 2u) && (facts->mask & RDNA4X_V5_FACT_QUAD_PRIMITIVE_IDS)) {
+        rdna4x_v5_vj_bool(&j, "quad_primitive_ids", 1);
+        any = YES;
+    }
+    if ((provokingFlags & 4u) && (facts->mask & RDNA4X_V5_FACT_PRIVATE_LIST)) {
+        rdna4x_v5_vj_bool(&j, "private_list", 1);
+        any = YES;
+    }
+    if (regionViewports && (facts->mask & RDNA4X_V5_FACT_REGION_VIEWPORTS)) {
+        rdna4x_v5_vj_bool(&j, "region_viewports", 1);
+        any = YES;
+    }
+    if ((facts->mask & RDNA4X_V5_FACT_FUNCTION_TABLE_RANGE) &&
+        RDNA4R.lim.maxStorageBufferRange > 0u &&
+        facts->payload_bytes > RDNA4R.lim.maxStorageBufferRange) {
+        rdna4x_v5_vj_bool(&j, "addressed_function_tables", 1);
+        any = YES;
+    }
+    gm_v5_emit_collected_slots(&j, &c, &any);
+    return gm_v5_finish_variant_json(&j, any);
+}
+
+GARNET_INTERNAL NSData *rdna4x_v5_build_tile_variant_json(const rdna4x_v5_runtime_facts_t *facts,
+                                                         const gm_stage_slots_t *slots,
+                                                         const RDNA4StageState *st,
+                                                         id dev,
+                                                         uint32_t passImageblockBytes) {
+    if (!facts || facts->mask == 0ull || !rdna4x_v5_variants_enabled(garnet_getenv("GARNET_M2V_VARIANTS"))) {
+        return nil;
+    }
+    GMV5SlotCollect c;
+    gm_v5_collect_slot_facts(facts, NULL, NULL, slots, NULL, NULL, st, dev, &c);
+    const BOOL needIb = ((facts->mask & RDNA4X_V5_FACT_IMAGEBLOCK_EXPLICIT) != 0ull) &&
+                        facts->tile_imageblock_bytes > 0u &&
+                        passImageblockBytes > 0u &&
+                        passImageblockBytes < facts->tile_imageblock_bytes;
+
+    rdna4x_v5_variant_json_t j;
+    rdna4x_v5_vj_begin(&j);
+    BOOL any = NO;
+    if (needIb) {
+        rdna4x_v5_vj_u32(&j, "kept_imageblock_bytes", passImageblockBytes);
+        any = YES;
+    }
+    gm_v5_emit_collected_slots(&j, &c, &any);
+    return gm_v5_finish_variant_json(&j, any);
 }
 
 /* ---- Dynamic-Library / Visible-Function Linkage Context ---- */

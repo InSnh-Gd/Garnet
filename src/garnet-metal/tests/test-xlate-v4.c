@@ -38,8 +38,29 @@ static void test_unconditional_v4_and_meta_compat(void) {
     assert(RDNA4X_V4_FEAT_INT_DOT_PRODUCT == (UINT64_C(1) << 39));
     assert(RDNA4X_V4_FEAT_NO_STORAGE_IMAGE_MULTISAMPLE == (UINT64_C(1) << 40));
     assert(RDNA4X_V4_FEAT_DYNAMIC_RENDERING_LOCAL_READ == (UINT64_C(1) << 41));
+    assert(RDNA4X_V4_FEAT_ATOMIC_FLOAT32 == (UINT64_C(1) << 42));
+    assert(RDNA4X_V4_FEAT_ATOMIC_FLOAT32_MINMAX == (UINT64_C(1) << 43));
+    assert(RDNA4X_V4_FEAT_COMPUTE_DERIVATIVES == (UINT64_C(1) << 44));
+    assert(RDNA4X_V4_FEAT_MAINTENANCE8 == (UINT64_C(1) << 45));
+    assert(RDNA4X_V4_FEAT_MAXIMAL_RECONVERGENCE == (UINT64_C(1) << 46));
+    assert(RDNA4X_V4_FEAT_SUBGROUP_UNIFORM_CF == (UINT64_C(1) << 47));
+    assert(RDNA4X_V4_FEAT_SHADER_FMA == (UINT64_C(1) << 48));
+    assert(RDNA4X_V4_FEAT_SUBGROUP_ROTATE == (UINT64_C(1) << 49));
+    assert(RDNA4X_V4_FEAT_WORKGROUP_EXPLICIT_LAYOUT == (UINT64_C(1) << 50));
+    assert(RDNA4X_V4_FEAT_SHADER_QUAD_CONTROL == (UINT64_C(1) << 51));
+    assert(RDNA4X_V4_FEAT_ROAA_COLOR == (UINT64_C(1) << 52));
+    assert(RDNA4X_V4_FEAT_ATTACHMENT_FEEDBACK_LOOP == (UINT64_C(1) << 53));
+    assert(RDNA4X_V4_FEAT_SHADER_STENCIL_EXPORT == (UINT64_C(1) << 54));
+    assert(RDNA4X_V4_FEAT_PROVOKING_VERTEX_LAST == (UINT64_C(1) << 55));
+    assert(RDNA4X_V4_FEAT_BORDER_COLOR_SWIZZLE == (UINT64_C(1) << 56));
+    assert(RDNA4X_V4_FEAT_DEPTH_CLAMP_CLIP == (UINT64_C(1) << 57));
+    assert(RDNA4X_V4_FEAT_SHADER_FLOAT64 == (UINT64_C(1) << 58));
+    assert(RDNA4X_V4_FEAT_STORAGE_IO16_PC == (UINT64_C(1) << 59));
+    assert(RDNA4X_V4_FEAT_ATOMIC_FLOAT16 == (UINT64_C(1) << 60));
+    assert(RDNA4X_V4_FEAT_IMAGE_INT64_ATOMICS == (UINT64_C(1) << 61));
     assert(RDNA4X_V4_OPT_NATIVE_FASTPATH == (1u << 7));
     assert(RDNA4X_V4_OPT_RASTERIZATION_DISABLED == (1u << 8));
+    assert(RDNA4X_V4_OPT_PARTIAL_THREADGROUPS == (1u << 9));
     /* Default OFF when unset; explicit "1" opts in; explicit "0" clears opt-in bit. */
     assert(rdna4x_v4_apply_fastpath_env(RDNA4X_V4_OPT_RT_CURVES, NULL) == RDNA4X_V4_OPT_RT_CURVES);
     assert(rdna4x_v4_apply_fastpath_env(RDNA4X_V4_OPT_RT_CURVES, "1") ==
@@ -829,6 +850,51 @@ static void test_compute_stage_input_options_and_cache_isolation(void) {
     rm_tree(dir);
 }
 
+static void test_partial_tg_plan_and_grid_tile(void) {
+    /* Verify default 0 and parsed 1 values for uses_partial_threadgroups / uses_grid_tiles. */
+    const char *plainJson =
+        "{\"abi_version\":4,\"bind_plan\":{\"push_window\":256,"
+        "\"stages\":[{\"stage\":2,\"vk_stage\":32,\"entry\":\"main\"}]}}";
+    rdna4x_v4_bind_plan_t plan;
+    char err[128] = "";
+    assert(rdna4x_v4_bind_plan_parse(plainJson, strlen(plainJson), &plan, err, sizeof err) == 0);
+    assert(plan.uses_partial_threadgroups == 0u && plan.uses_grid_tiles == 0u);
+
+    const char *ptgJson =
+        "{\"abi_version\":4,\"bind_plan\":{\"push_window\":256,"
+        "\"uses_partial_threadgroups\":1,\"uses_grid_tiles\":1,"
+        "\"stages\":[{\"stage\":2,\"vk_stage\":32,\"entry\":\"main\"}]}}";
+    assert(rdna4x_v4_bind_plan_parse(ptgJson, strlen(ptgJson), &plan, err, sizeof err) == 0);
+    assert(plan.uses_partial_threadgroups == 1u && plan.uses_grid_tiles == 1u);
+
+    /* 1D ragged Cycles wavefront counts choose [256, 1, 1]. */
+    uint32_t tile[3] = { 0u, 0u, 0u };
+    const uint32_t g1d[3] = { 226u, 1u, 1u };
+    gm_grid_tile(g1d, tile);
+    assert(tile[0] == 256u && tile[1] == 1u && tile[2] == 1u);
+
+    const uint32_t g518k[3] = { 518400u, 1u, 1u };
+    gm_grid_tile(g518k, tile);
+    assert(tile[0] == 256u && tile[1] == 1u && tile[2] == 1u);
+
+    /* 2D exact-power-of-two factor grid (1920x1080x1) picks [128, 2, 1]. */
+    const uint32_t g1080p[3] = { 1920u, 1080u, 1u };
+    gm_grid_tile(g1080p, tile);
+    assert(tile[0] * tile[1] * tile[2] == 256u);
+    assert(tile[0] == 128u && tile[1] == 2u && tile[2] == 1u);
+
+    /* Small 2D grid (7x13x1) picks [16, 16, 1] covering the grid cleanly. */
+    const uint32_t gSmall[3] = { 7u, 13u, 1u };
+    gm_grid_tile(gSmall, tile);
+    assert(tile[0] == 16u && tile[1] == 16u && tile[2] == 1u);
+
+    /* Ragged 2D/3D general grid produces valid power-of-2 256-thread tile without UB. */
+    const uint32_t g3d[3] = { 313u, 248u, 3u };
+    gm_grid_tile(g3d, tile);
+    assert(tile[0] >= 1u && tile[1] >= 1u && tile[2] >= 1u);
+    assert(tile[0] * tile[1] * tile[2] == 256u);
+}
+
 int main(void) {
     test_unconditional_v4_and_meta_compat();
     test_cache_key_and_isolation();
@@ -837,6 +903,7 @@ int main(void) {
     test_matmul2d_prepass_cache();
     test_v4_store_self_heal_and_memcache_fallback();
     test_compute_stage_input_options_and_cache_isolation();
+    test_partial_tg_plan_and_grid_tile();
     test_optional_live_cdylib_roundtrip();
     printf("test-xlate-v4: all checks passed\n");
     return 0;

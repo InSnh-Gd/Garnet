@@ -80,14 +80,20 @@ _Static_assert((RDNA4RT_PRIM_TABLE_CAP & (RDNA4RT_PRIM_TABLE_CAP - 1u)) == 0u &&
 //   ABI v1: word[0]=slot_count, word[1+slot]=handle_id
 //   ABI v2: word[0]=slot_count, word[1]=2, word[2]=attached_buf_mask, word[3]=0,
 //           word[4..65]=u64 attached_bda[31] (lo, hi), word[66+slot]=handle_id
+//   ABI v3 (metal2vulkan table layout): word[0]=1 (present), word[1]=slot_count,
+//           word[2+slot]=entry_word (0=null, 1=opaque_triangle, >=2=linked_fn_handle)
 #define RDNA4RTR_IFT_ABI_VERSION        UINT32_C(1)
 #define RDNA4RTR_IFT_HEADER_WORDS       UINT32_C(1)
 #define RDNA4RTR_IFT_ABI_VERSION_V1     UINT32_C(1)
 #define RDNA4RTR_IFT_HEADER_WORDS_V1    UINT32_C(1)
 #define RDNA4RTR_IFT_ABI_VERSION_V2     UINT32_C(2)
 #define RDNA4RTR_IFT_HEADER_WORDS_V2    UINT32_C(66)
+#define RDNA4RTR_IFT_ABI_VERSION_M2V    UINT32_C(3)
+#define RDNA4RTR_IFT_HEADER_WORDS_M2V   UINT32_C(2)
 #define RDNA4RTR_IFT_V2_ATTACH_WORD_BASE UINT32_C(4)
 #define RDNA4RTR_IFT_HANDLE_NULL        UINT32_C(0)
+#define RDNA4RTR_IFT_HANDLE_OPAQUE_TRI  UINT32_C(1)
+#define RDNA4RTR_IFT_M2V_FIRST_FUNC     UINT32_C(2)
 
 // Exact 0077 acceleration structure BDA ABI tag.
 #define RDNA4RTR_BDA_ABI_U64            "u64_device_address"
@@ -960,7 +966,9 @@ static inline rdna4rtr_status_t rdna4rtr_parse_ift_obj_cur(rdna4rtr_jcur_t *c,
     if (!((out->abi_version == RDNA4RTR_IFT_ABI_VERSION_V1 &&
            out->header_words == RDNA4RTR_IFT_HEADER_WORDS_V1) ||
           (out->abi_version == RDNA4RTR_IFT_ABI_VERSION_V2 &&
-           out->header_words == RDNA4RTR_IFT_HEADER_WORDS_V2))) {
+           out->header_words == RDNA4RTR_IFT_HEADER_WORDS_V2) ||
+          (out->abi_version == RDNA4RTR_IFT_ABI_VERSION_M2V &&
+           out->header_words == RDNA4RTR_IFT_HEADER_WORDS_M2V))) {
         st = RDNA4RTR_ERR_ABI_MISMATCH;
         goto fail;
     }
@@ -1245,9 +1253,9 @@ typedef struct {
 } rdna4rtr_ift_table_t;
 
 static inline uint32_t rdna4rtr_ift_header_words_for_abi(uint32_t abi_version) {
-    return (abi_version == RDNA4RTR_IFT_ABI_VERSION_V2)
-        ? RDNA4RTR_IFT_HEADER_WORDS_V2
-        : RDNA4RTR_IFT_HEADER_WORDS_V1;
+    if (abi_version == RDNA4RTR_IFT_ABI_VERSION_M2V) return RDNA4RTR_IFT_HEADER_WORDS_M2V;
+    if (abi_version == RDNA4RTR_IFT_ABI_VERSION_V2) return RDNA4RTR_IFT_HEADER_WORDS_V2;
+    return RDNA4RTR_IFT_HEADER_WORDS_V1;
 }
 
 static inline size_t rdna4rtr_ift_buffer_words_for_abi(uint32_t slot_count, uint32_t abi_version) {
@@ -1283,7 +1291,8 @@ static inline rdna4rtr_status_t rdna4rtr_ift_init_with_abi(rdna4rtr_ift_table_t 
     if (!t) return RDNA4RTR_ERR_INVALID;
     memset(t, 0, sizeof *t);
     if (abi_version != RDNA4RTR_IFT_ABI_VERSION_V1 &&
-        abi_version != RDNA4RTR_IFT_ABI_VERSION_V2)
+        abi_version != RDNA4RTR_IFT_ABI_VERSION_V2 &&
+        abi_version != RDNA4RTR_IFT_ABI_VERSION_M2V)
         return RDNA4RTR_ERR_ABI_MISMATCH;
     if (slot_count > RDNA4RTR_MAX_IFT_SLOTS || max_handle_id > RDNA4RTR_MAX_IFT_HANDLES)
         return RDNA4RTR_ERR_BOUNDS;
@@ -1336,6 +1345,8 @@ static inline rdna4rtr_status_t rdna4rtr_ift_set_function(rdna4rtr_ift_table_t *
         t->slots[index] = (rdna4rtr_ift_slot_t){ 0u, RDNA4RTR_IFT_SLOT_EMPTY, 0u, 0u };
         return RDNA4RTR_OK;
     }
+    if (t->abi_version == RDNA4RTR_IFT_ABI_VERSION_M2V && handle_id == RDNA4RTR_IFT_HANDLE_OPAQUE_TRI)
+        return RDNA4RTR_ERR_INVALID;
     if (handle_id > t->max_handle_id) return RDNA4RTR_ERR_BOUNDS;
     if (fn_kind != RDNA4RTR_IFT_KIND_BOUNDING_BOX &&
         fn_kind != RDNA4RTR_IFT_KIND_TRIANGLE_ANY_HIT &&
@@ -1363,6 +1374,8 @@ static inline rdna4rtr_status_t rdna4rtr_ift_set_functions_range(rdna4rtr_ift_ta
     for (uint32_t i = 0; i < count; i++) {
         uint32_t hid = handle_ids[i];
         if (hid == RDNA4RTR_IFT_HANDLE_NULL) continue;
+        if (t->abi_version == RDNA4RTR_IFT_ABI_VERSION_M2V && hid == RDNA4RTR_IFT_HANDLE_OPAQUE_TRI)
+            return RDNA4RTR_ERR_INVALID;
         if (hid > t->max_handle_id) return RDNA4RTR_ERR_BOUNDS;
         uint32_t fk = fn_kinds ? fn_kinds[i] : RDNA4RTR_IFT_KIND_BOUNDING_BOX;
         if (fk != RDNA4RTR_IFT_KIND_BOUNDING_BOX &&
@@ -1409,9 +1422,12 @@ static inline rdna4rtr_status_t rdna4rtr_ift_set_opaque_triangle_range_ex(rdna4r
     if (start > t->slot_count || count > t->slot_count - start || !t->slots) return RDNA4RTR_ERR_BOUNDS;
     rdna4rtr_status_t st = rdna4rtr_ift_validate_opaque_triangle_sig_ex(signature, motion_supported);
     if (st != RDNA4RTR_OK) return st;
+    const uint32_t opaque_tri_id = (t->abi_version == RDNA4RTR_IFT_ABI_VERSION_M2V)
+        ? RDNA4RTR_IFT_HANDLE_OPAQUE_TRI
+        : RDNA4RTR_IFT_HANDLE_NULL;
     for (uint32_t i = 0; i < count; i++) {
         t->slots[start + i] = (rdna4rtr_ift_slot_t){
-            .handle_id = RDNA4RTR_IFT_HANDLE_NULL,
+            .handle_id = opaque_tri_id,
             .mode = RDNA4RTR_IFT_SLOT_OPAQUE_TRIANGLE,
             .fn_kind = 0u,
             .signature = signature,
@@ -1495,13 +1511,18 @@ static inline rdna4rtr_status_t rdna4rtr_ift_encode(const rdna4rtr_ift_table_t *
                                                     size_t dst_word_cap,
                                                     size_t *written_words_out) {
     if (!t || !dst_words) return RDNA4RTR_ERR_INVALID;
-    uint32_t abi = (t->abi_version == RDNA4RTR_IFT_ABI_VERSION_V2)
-        ? RDNA4RTR_IFT_ABI_VERSION_V2
-        : RDNA4RTR_IFT_ABI_VERSION_V1;
+    uint32_t abi = RDNA4RTR_IFT_ABI_VERSION_V1;
+    if (t->abi_version == RDNA4RTR_IFT_ABI_VERSION_M2V) abi = RDNA4RTR_IFT_ABI_VERSION_M2V;
+    else if (t->abi_version == RDNA4RTR_IFT_ABI_VERSION_V2) abi = RDNA4RTR_IFT_ABI_VERSION_V2;
     uint32_t hdr = rdna4rtr_ift_header_words_for_abi(abi);
     size_t need = (size_t)hdr + (size_t)t->slot_count;
     if (dst_word_cap < need) return RDNA4RTR_ERR_BOUNDS;
-    dst_words[0] = t->slot_count;
+    if (abi == RDNA4RTR_IFT_ABI_VERSION_M2V) {
+        dst_words[0] = UINT32_C(1);
+        dst_words[1] = t->slot_count;
+    } else {
+        dst_words[0] = t->slot_count;
+    }
     if (abi == RDNA4RTR_IFT_ABI_VERSION_V2) {
         dst_words[1] = RDNA4RTR_IFT_ABI_VERSION_V2;
         dst_words[2] = t->attached_buf_mask;
@@ -1562,7 +1583,14 @@ static inline void rdna4rtr_ift_simulate_dispatch_abi(const uint32_t *words,
     uint32_t fto_safe = (function_table_offset < 0) ? 0u : (uint32_t)function_table_offset;
     uint32_t slot = (is_instancing ? cand_sbt_offset : 0u) + cand_geom_index + fto_safe;
     out->computed_slot = slot;
-    uint32_t slot_count = (words && word_count >= (size_t)hdr) ? words[0] : 0u;
+    uint32_t slot_count = 0u;
+    if (words && word_count >= (size_t)hdr) {
+        if (abi_version == RDNA4RTR_IFT_ABI_VERSION_M2V) {
+            slot_count = (words[0] != 0u) ? words[1] : 0u;
+        } else {
+            slot_count = words[0];
+        }
+    }
     if (slot >= slot_count || (size_t)hdr + (size_t)slot >= word_count) {
         out->out_of_bounds = 1u;
         out->handle_id = RDNA4RTR_IFT_HANDLE_NULL;
@@ -1570,7 +1598,15 @@ static inline void rdna4rtr_ift_simulate_dispatch_abi(const uint32_t *words,
         out->out_of_bounds = 0u;
         out->handle_id = words[hdr + slot];
     }
-    if (out->handle_id == RDNA4RTR_IFT_HANDLE_NULL) {
+    if (abi_version == RDNA4RTR_IFT_ABI_VERSION_M2V) {
+        if (out->handle_id == RDNA4RTR_IFT_HANDLE_NULL) {
+            out->action = RDNA4RTR_DISPATCH_SKIP_AABB;
+        } else if (out->handle_id == RDNA4RTR_IFT_HANDLE_OPAQUE_TRI) {
+            out->action = is_aabb ? RDNA4RTR_DISPATCH_SKIP_AABB : RDNA4RTR_DISPATCH_CONFIRM_TRIANGLE;
+        } else {
+            out->action = RDNA4RTR_DISPATCH_CALL_HANDLE;
+        }
+    } else if (out->handle_id == RDNA4RTR_IFT_HANDLE_NULL) {
         out->action = is_aabb ? RDNA4RTR_DISPATCH_SKIP_AABB : RDNA4RTR_DISPATCH_CONFIRM_TRIANGLE;
     } else {
         out->action = RDNA4RTR_DISPATCH_CALL_HANDLE;

@@ -306,6 +306,7 @@ static inline gm_draw_dyn_procs_t gm_render_dyn_procs(void) {
 
 typedef struct {
     BOOL active;
+    BOOL yInvert;
     uint32_t srcSlice;
     uint32_t srcLevel;
     uint32_t dstSlice;
@@ -377,6 +378,16 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     RDNA4Texture *_yInvStencilDst;
     RDNA4Texture *_yInvStencilTmp;
     GMRenderYInvMeta _yInvStencilMeta;
+    RDNA4Texture *_lateColorDst[8];
+    GMRenderYInvMeta _lateColorMeta[8];
+    gm_mtl_store_action_t _lateColorStore[8];
+    RDNA4Texture *_lateDepthDst;
+    GMRenderYInvMeta _lateDepthMeta;
+    gm_mtl_store_action_t _lateDepthStore;
+    RDNA4Texture *_lateStencilDst;
+    GMRenderYInvMeta _lateStencilMeta;
+    gm_mtl_store_action_t _lateStencilStore;
+    RDNA4RenderPipelineState *_basePso;
 }
 
 + (void)load {
@@ -549,6 +560,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         /* Preserve MSAA samples across potential mid-pass splits on non-lazy VRAM so a
          * split + LOAD continuation never resumes from discarded MSAA contents. */
         gm_mtl_store_action_t drColorStore = gm_mtl_store_to_dr(ca.storeAction);
+        _lateColorStore[i] = drColorStore;
         if (drColorStore == GM_MTL_STORE_MS_RESOLVE && ca.resolveTexture != nil) {
             drColorStore = GM_MTL_STORE_STORE_AND_MS_RESOLVE;
         } else if (!colorMemless && drColorStore == GM_MTL_STORE_DONT_CARE) {
@@ -572,9 +584,10 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                                  ((BOOL (*)(id, SEL))objc_msgSend)(ca, NSSelectorFromString(@"yInvert"))) ? YES : NO;
             if (rt->_hostReadOnly) _hostWriteDropped = YES;
             [cb rdna4Retain:rt];
-            const BOOL fullResolveOverwrite = (ca.resolveLevel == 0u && ca.resolveSlice == 0u &&
-                                               _rtW >= (uint32_t)(rt->_w ?: 1u) &&
-                                               _rtH >= (uint32_t)(rt->_h ?: 1u));
+            const BOOL fullResolveOverwrite = gm_dr_is_full_resolve_overwrite(
+                gm_mtl_store_to_dr(ca.storeAction),
+                (uint32_t)ca.resolveLevel, (uint32_t)ca.resolveSlice,
+                _rtW, _rtH, (uint32_t)rt->_w, (uint32_t)rt->_h) ? YES : NO;
             [cb rdna4IOWritten:rt skipIoAccelPageon:fullResolveOverwrite];
             if ([rt rdna4IsDisp]) {
                 _passHasDispAtt = YES;
@@ -600,6 +613,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                         _yInvColorTmp[i] = tmp;
                         _yInvColorMeta[i] = (GMRenderYInvMeta){
                             .active = YES,
+                            .yInvert = YES,
                             .srcSlice = 0u,
                             .srcLevel = 0u,
                             .dstSlice = (uint32_t)ca.resolveSlice,
@@ -615,6 +629,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                     _yInvColorTmp[i] = nil;
                     _yInvColorMeta[i] = (GMRenderYInvMeta){
                         .active = YES,
+                        .yInvert = YES,
                         .srcSlice = (uint32_t)ca.slice,
                         .srcLevel = (uint32_t)ca.level,
                         .dstSlice = (uint32_t)ca.resolveSlice,
@@ -680,7 +695,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     RDNA4Texture *dsTex = depthTex ?: stencilTex;
     if (dsTex) {
         _dsAttTex = dsTex;
-        [cb rdna4Retain:dsTex];
+        [cb rdna4TrackResourceWrite:dsTex];
         [_passAtts addObject:dsTex];
         const NSUInteger dsLevel = depthTex ? d.depthAttachment.level : d.stencilAttachment.level;
         const NSUInteger dsSlice = depthTex ? d.depthAttachment.slice : d.stencilAttachment.slice;
@@ -800,6 +815,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 
             if (_hasDepthAtt) {
                 gm_mtl_store_action_t dStore = gm_mtl_store_to_dr(d.depthAttachment.storeAction);
+                _lateDepthStore = dStore;
                 if (dStore == GM_MTL_STORE_MS_RESOLVE && depthResView != VK_NULL_HANDLE) {
                     dStore = GM_MTL_STORE_STORE_AND_MS_RESOLVE;
                 } else if (!dsMemless && dStore == GM_MTL_STORE_DONT_CARE) {
@@ -820,6 +836,7 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
             }
             if (_hasStencilAtt) {
                 gm_mtl_store_action_t sStore = gm_mtl_store_to_dr(d.stencilAttachment.storeAction);
+                _lateStencilStore = sStore;
                 if (sStore == GM_MTL_STORE_MS_RESOLVE && stencilResView != VK_NULL_HANDLE) {
                     sStore = GM_MTL_STORE_STORE_AND_MS_RESOLVE;
                 } else if (!dsMemless && sStore == GM_MTL_STORE_DONT_CARE) {
@@ -1583,6 +1600,7 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pso {
     if (![pso isKindOfClass:RDNA4RenderPipelineState.class]) return;
     RDNA4RenderPipelineState *rp = (RDNA4RenderPipelineState *)pso;
+    _basePso = rp;
     _pso = rp;
     [_cb rdna4Retain:rp];
     gm_sync_ds_for_pso(&_dd, _dsState, rp);
@@ -1848,9 +1866,12 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
 }
 
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex {
-    if (_passStartedOnce || !_pb || colorAttachmentIndex >= 8u) return;
+    if (_ended || colorAttachmentIndex >= 8u) return;
+    const gm_mtl_store_action_t drStore = gm_mtl_store_to_dr(storeAction);
+    _lateColorStore[colorAttachmentIndex] = drStore;
+    if (_passStartedOnce || !_pb) return;
     if (_useDynamicRendering) {
-        _pb->dr_desc.color[colorAttachmentIndex].store_action = gm_mtl_store_to_dr(storeAction);
+        _pb->dr_desc.color[colorAttachmentIndex].store_action = drStore;
         (void)gm_dr_build_rendering_info(&RDNA4R.coreDev, &_pb->dr_desc, &_pb->dr_built);
         return;
     }
@@ -1870,9 +1891,12 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
 }
 
 - (void)setDepthStoreAction:(MTLStoreAction)storeAction {
-    if (_passStartedOnce || !_pb || !_hasDepthAtt) return;
+    if (_ended || !_hasDepthAtt) return;
+    const gm_mtl_store_action_t drStore = gm_mtl_store_to_dr(storeAction);
+    _lateDepthStore = drStore;
+    if (_passStartedOnce || !_pb) return;
     if (_useDynamicRendering) {
-        _pb->dr_desc.depth.store_action = gm_mtl_store_to_dr(storeAction);
+        _pb->dr_desc.depth.store_action = drStore;
         (void)gm_dr_build_rendering_info(&RDNA4R.coreDev, &_pb->dr_desc, &_pb->dr_built);
         return;
     }
@@ -1886,9 +1910,12 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
 - (void)setDepthStoreActionOptions:(MTLStoreActionOptions)storeActionOptions { (void)storeActionOptions; }
 
 - (void)setStencilStoreAction:(MTLStoreAction)storeAction {
-    if (_passStartedOnce || !_pb || !_hasStencilAtt) return;
+    if (_ended || !_hasStencilAtt) return;
+    const gm_mtl_store_action_t drStore = gm_mtl_store_to_dr(storeAction);
+    _lateStencilStore = drStore;
+    if (_passStartedOnce || !_pb) return;
     if (_useDynamicRendering) {
-        _pb->dr_desc.stencil.store_action = gm_mtl_store_to_dr(storeAction);
+        _pb->dr_desc.stencil.store_action = drStore;
         (void)gm_dr_build_rendering_info(&RDNA4R.coreDev, &_pb->dr_desc, &_pb->dr_built);
         return;
     }
@@ -1940,32 +1967,76 @@ static inline BOOL gm_pso_can_use_shader_object(RDNA4RenderPipelineState *rp, BO
 
 static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
     if (!sa) return;
-    if (*sa == GM_MTL_STORE_STORE) *sa = GM_MTL_STORE_STORE_AND_MS_RESOLVE;
-    else if (*sa == GM_MTL_STORE_DONT_CARE) *sa = GM_MTL_STORE_MS_RESOLVE;
+    if (*sa == GM_MTL_STORE_STORE || *sa == GM_MTL_STORE_UNKNOWN) {
+        *sa = GM_MTL_STORE_STORE_AND_MS_RESOLVE;
+    } else if (*sa == GM_MTL_STORE_DONT_CARE) {
+        *sa = GM_MTL_STORE_MS_RESOLVE;
+    }
 }
 
 - (void)setColorResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane
                          level:(NSUInteger)level yInvert:(BOOL)yInvert atIndex:(NSUInteger)idx {
     (void)plane;
-    if (_ended || _passStartedOnce || idx >= 8u || idx >= _colorCount) return;
+    if (_ended || idx >= 8u || idx >= _colorCount) return;
     if (slice > UINT32_MAX || level > UINT32_MAX) return;
     RDNA4Texture *rt = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
+    RDNA4Texture *srcTex = _colorAttTex[idx];
+    if (rt && rt->_hostReadOnly) {
+        _hostWriteDropped = YES;
+        [_cb rdna4Fail:rdna4_err(60, @"read-only NoCopy resolve texture rejected")];
+        return;
+    }
+    if (_passStartedOnce) {
+        /* Pass already started (e.g. AppleMetalOpenGLRenderer merged MSAA resolve from
+         * _gldBlitFramebufferData): defer the resolve/blit until right after endRendering. */
+        _lateColorDst[idx] = rt;
+        memset(&_lateColorMeta[idx], 0, sizeof(_lateColorMeta[idx]));
+        if (rt && srcTex) {
+            [_cb rdna4Retain:rt];
+            const BOOL fullResolveOverwrite = gm_dr_is_full_resolve_overwrite(
+                GM_MTL_STORE_MS_RESOLVE,
+                (uint32_t)level, (uint32_t)slice,
+                _rtW, _rtH, (uint32_t)rt->_w, (uint32_t)rt->_h) ? YES : NO;
+            [_cb rdna4IOWritten:rt skipIoAccelPageon:fullResolveOverwrite];
+            if ([rt rdna4IsDisp]) {
+                _passHasDispAtt = YES;
+                [_cb rdna4DispNote:rt bits:RDNA4DF_W_PASS pso:nil];
+            }
+            _lateColorMeta[idx] = (GMRenderYInvMeta){
+                .active = YES,
+                .yInvert = yInvert,
+                .srcSlice = _colorAttSlice[idx],
+                .srcLevel = _colorAttLevel[idx],
+                .dstSlice = (uint32_t)slice,
+                .dstLevel = (uint32_t)level,
+                .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+            };
+        }
+        return;
+    }
+    _lateColorDst[idx] = nil;
+    memset(&_lateColorMeta[idx], 0, sizeof(_lateColorMeta[idx]));
     _yInvColorDst[idx] = nil;
     _yInvColorTmp[idx] = nil;
     memset(&_yInvColorMeta[idx], 0, sizeof(_yInvColorMeta[idx]));
     if (rt) {
-        if (rt->_hostReadOnly) {
-            _hostWriteDropped = YES;
-            [_cb rdna4Fail:rdna4_err(60, @"read-only NoCopy resolve texture rejected")];
-            return;
-        }
         [_cb rdna4Retain:rt];
-        [_cb rdna4IOWritten:rt];
+        const BOOL fullResolveOverwrite = gm_dr_is_full_resolve_overwrite(
+            GM_MTL_STORE_MS_RESOLVE,
+            (uint32_t)level, (uint32_t)slice,
+            _rtW, _rtH, (uint32_t)rt->_w, (uint32_t)rt->_h) ? YES : NO;
+        [_cb rdna4IOWritten:rt skipIoAccelPageon:fullResolveOverwrite];
+        if ([rt rdna4IsDisp]) {
+            _passHasDispAtt = YES;
+            [_cb rdna4DispNote:rt bits:RDNA4DF_W_PASS pso:nil];
+        }
         [_passAtts addObject:rt];
     }
-    RDNA4Texture *srcTex = _colorAttTex[idx];
+    const RDNA4Fmt *srcFmt = srcTex ? rdna4_fmt(srcTex->_pf) : NULL;
+    const RDNA4Fmt *rtFmt = rt ? rdna4_fmt(rt->_pf) : NULL;
+    const BOOL fmtDiffers = (srcFmt && rtFmt && srcFmt->vk != rtFmt->vk) ? YES : NO;
     VkImageView resView = VK_NULL_HANDLE;
-    if (rt && yInvert) {
+    if (rt && (yInvert || fmtDiffers)) {
         if (srcTex && srcTex->_samples > 1u) {
             const uint32_t attW = (uint32_t)((srcTex->_w >> _colorAttLevel[idx]) ?: 1u);
             const uint32_t attH = (uint32_t)((srcTex->_h >> _colorAttLevel[idx]) ?: 1u);
@@ -1983,6 +2054,7 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
                 _yInvColorTmp[idx] = tmp;
                 _yInvColorMeta[idx] = (GMRenderYInvMeta){
                     .active = YES,
+                    .yInvert = yInvert,
                     .srcSlice = 0u,
                     .srcLevel = 0u,
                     .dstSlice = (uint32_t)slice,
@@ -1999,6 +2071,7 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
             _yInvColorDst[idx] = rt;
             _yInvColorMeta[idx] = (GMRenderYInvMeta){
                 .active = YES,
+                .yInvert = yInvert,
                 .srcSlice = _colorAttSlice[idx],
                 .srcLevel = _colorAttLevel[idx],
                 .dstSlice = (uint32_t)slice,
@@ -2031,23 +2104,47 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
 - (void)setDepthResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane
                          level:(NSUInteger)level yInvert:(BOOL)yInvert {
     (void)plane;
-    if (_ended || _passStartedOnce || !_hasDepthAtt) return;
+    if (_ended || !_hasDepthAtt) return;
     if (slice > UINT32_MAX || level > UINT32_MAX) return;
     RDNA4Texture *rt = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
+    if (rt && rt->_hostReadOnly) {
+        _hostWriteDropped = YES;
+        [_cb rdna4Fail:rdna4_err(60, @"read-only NoCopy depth resolve texture rejected")];
+        return;
+    }
+    if (_passStartedOnce) {
+        _lateDepthDst = rt;
+        memset(&_lateDepthMeta, 0, sizeof(_lateDepthMeta));
+        if (rt && _dsAttTex) {
+            [_cb rdna4Retain:rt];
+            [_cb rdna4IOWritten:rt];
+            _lateDepthMeta = (GMRenderYInvMeta){
+                .active = YES,
+                .yInvert = yInvert,
+                .srcSlice = _dsAttSlice,
+                .srcLevel = _dsAttLevel,
+                .dstSlice = (uint32_t)slice,
+                .dstLevel = (uint32_t)level,
+                .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+            };
+        }
+        return;
+    }
+    _lateDepthDst = nil;
+    memset(&_lateDepthMeta, 0, sizeof(_lateDepthMeta));
     _yInvDepthDst = nil;
     _yInvDepthTmp = nil;
     memset(&_yInvDepthMeta, 0, sizeof(_yInvDepthMeta));
     if (rt) {
-        if (rt->_hostReadOnly) {
-            _hostWriteDropped = YES;
-            [_cb rdna4Fail:rdna4_err(60, @"read-only NoCopy depth resolve texture rejected")];
-            return;
-        }
         [_cb rdna4Retain:rt];
+        [_cb rdna4IOWritten:rt];
         [_passAtts addObject:rt];
     }
+    const RDNA4Fmt *dsFmt = _dsAttTex ? rdna4_fmt(_dsAttTex->_pf) : NULL;
+    const RDNA4Fmt *rtFmt = rt ? rdna4_fmt(rt->_pf) : NULL;
+    const BOOL fmtDiffers = (dsFmt && rtFmt && dsFmt->vk != rtFmt->vk) ? YES : NO;
     VkImageView resView = VK_NULL_HANDLE;
-    if (rt && yInvert && _dsAttTex) {
+    if (rt && (yInvert || fmtDiffers) && _dsAttTex) {
         if (_dsAttTex->_samples > 1u) {
             const uint32_t attW = (uint32_t)((_dsAttTex->_w >> _dsAttLevel) ?: 1u);
             const uint32_t attH = (uint32_t)((_dsAttTex->_h >> _dsAttLevel) ?: 1u);
@@ -2065,6 +2162,7 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
                 _yInvDepthTmp = tmp;
                 _yInvDepthMeta = (GMRenderYInvMeta){
                     .active = YES,
+                    .yInvert = yInvert,
                     .srcSlice = 0u,
                     .srcLevel = 0u,
                     .dstSlice = (uint32_t)slice,
@@ -2081,6 +2179,7 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
             _yInvDepthDst = rt;
             _yInvDepthMeta = (GMRenderYInvMeta){
                 .active = YES,
+                .yInvert = yInvert,
                 .srcSlice = _dsAttSlice,
                 .srcLevel = _dsAttLevel,
                 .dstSlice = (uint32_t)slice,
@@ -2109,23 +2208,47 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
 - (void)setStencilResolveTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice depthPlane:(NSUInteger)plane
                            level:(NSUInteger)level yInvert:(BOOL)yInvert {
     (void)plane;
-    if (_ended || _passStartedOnce || !_hasStencilAtt) return;
+    if (_ended || !_hasStencilAtt) return;
     if (slice > UINT32_MAX || level > UINT32_MAX) return;
     RDNA4Texture *rt = [tex isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)tex : nil;
+    if (rt && rt->_hostReadOnly) {
+        _hostWriteDropped = YES;
+        [_cb rdna4Fail:rdna4_err(60, @"read-only NoCopy stencil resolve texture rejected")];
+        return;
+    }
+    if (_passStartedOnce) {
+        _lateStencilDst = rt;
+        memset(&_lateStencilMeta, 0, sizeof(_lateStencilMeta));
+        if (rt && _dsAttTex) {
+            [_cb rdna4Retain:rt];
+            [_cb rdna4IOWritten:rt];
+            _lateStencilMeta = (GMRenderYInvMeta){
+                .active = YES,
+                .yInvert = yInvert,
+                .srcSlice = _dsAttSlice,
+                .srcLevel = _dsAttLevel,
+                .dstSlice = (uint32_t)slice,
+                .dstLevel = (uint32_t)level,
+                .aspect = VK_IMAGE_ASPECT_STENCIL_BIT,
+            };
+        }
+        return;
+    }
+    _lateStencilDst = nil;
+    memset(&_lateStencilMeta, 0, sizeof(_lateStencilMeta));
     _yInvStencilDst = nil;
     _yInvStencilTmp = nil;
     memset(&_yInvStencilMeta, 0, sizeof(_yInvStencilMeta));
     if (rt) {
-        if (rt->_hostReadOnly) {
-            _hostWriteDropped = YES;
-            [_cb rdna4Fail:rdna4_err(60, @"read-only NoCopy stencil resolve texture rejected")];
-            return;
-        }
         [_cb rdna4Retain:rt];
+        [_cb rdna4IOWritten:rt];
         [_passAtts addObject:rt];
     }
+    const RDNA4Fmt *dsFmt = _dsAttTex ? rdna4_fmt(_dsAttTex->_pf) : NULL;
+    const RDNA4Fmt *rtFmt = rt ? rdna4_fmt(rt->_pf) : NULL;
+    const BOOL fmtDiffers = (dsFmt && rtFmt && dsFmt->vk != rtFmt->vk) ? YES : NO;
     VkImageView resView = VK_NULL_HANDLE;
-    if (rt && yInvert && _dsAttTex) {
+    if (rt && (yInvert || fmtDiffers) && _dsAttTex) {
         if (_dsAttTex->_samples > 1u) {
             const uint32_t attW = (uint32_t)((_dsAttTex->_w >> _dsAttLevel) ?: 1u);
             const uint32_t attH = (uint32_t)((_dsAttTex->_h >> _dsAttLevel) ?: 1u);
@@ -2143,6 +2266,7 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
                 _yInvStencilTmp = tmp;
                 _yInvStencilMeta = (GMRenderYInvMeta){
                     .active = YES,
+                    .yInvert = yInvert,
                     .srcSlice = 0u,
                     .srcLevel = 0u,
                     .dstSlice = (uint32_t)slice,
@@ -2159,6 +2283,7 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
             _yInvStencilDst = rt;
             _yInvStencilMeta = (GMRenderYInvMeta){
                 .active = YES,
+                .yInvert = yInvert,
                 .srcSlice = _dsAttSlice,
                 .srcLevel = _dsAttLevel,
                 .dstSlice = (uint32_t)slice,
@@ -2647,6 +2772,50 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
     }
     _ws2dCandidate = NO;
     if (_vkCmd == VK_NULL_HANDLE) return NO;
+    if (_basePso) {
+        const rdna4x_v5_runtime_facts_t *rf5 = [_basePso rdna4V5Facts];
+        if (rf5 && rf5->mask != 0ull) {
+            uint32_t passColorMask = 0u;
+            MTLPixelFormat passColorFmts[8];
+            for (uint32_t ci = 0u; ci < 8u; ++ci) {
+                if (_colorAttTex[ci] && _colorAttTex[ci]->_pf != MTLPixelFormatInvalid) {
+                    passColorMask |= (1u << ci);
+                    passColorFmts[ci] = _colorAttTex[ci]->_pf;
+                } else {
+                    passColorFmts[ci] = MTLPixelFormatInvalid;
+                }
+            }
+            const uint32_t provFlags = (_provokingVertexActive &&
+                                        _provokingVertexMode == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT) ? 1u : 0u;
+            uint32_t ampFlags = 0u;
+            if (_ampCount > 1u && _ampHasMappings) {
+                BOOL needAmpDraws = (_ampCount > (NSUInteger)RDNA4AMP_MAX_SUPPORTED_COUNT);
+                if (!needAmpDraws) {
+                    for (NSUInteger ai = 0u; ai < _ampCount && ai < RDNA4AMP_MAX_SUPPORTED_COUNT; ++ai) {
+                        if (_ampMappings[ai].viewport_offset != 0u ||
+                            _ampMappings[ai].layer_offset != ai) {
+                            needAmpDraws = YES;
+                            break;
+                        }
+                    }
+                }
+                if (needAmpDraws) {
+                    ampFlags = 1u | ((_rtLayers > 1u) ? 2u : 0u) | 4u;
+                }
+            }
+            NSData *vj = rdna4x_v5_build_render_variant_json(
+                rf5, _basePso->_psoColorMask, _basePso->_psoColorFmts,
+                passColorMask, passColorFmts,
+                &_pb->vslots, &_pb->fslots,
+                _sc ? &_sc->sv : NULL, _sc ? &_sc->sf : NULL,
+                _dev, _depthClamp, provFlags, ampFlags, NO);
+            RDNA4RenderPipelineState *wantPso = vj.length ? [_basePso rdna4V5VariantForJson:vj] : _basePso;
+            if (wantPso && wantPso != _pso) {
+                _pso = wantPso;
+                [_cb rdna4Retain:_pso];
+            }
+        }
+    }
     const BOOL psoFetch = (_pso && [_pso fetch]) ? YES : NO;
     if (psoFetch != _fetch) {
         _fetch = psoFetch;
@@ -3400,22 +3569,14 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
     (void)stages;
-    if ([fence isKindOfClass:RDNA4Fence.class]) {
-        atomic_store_explicit(&((RDNA4Fence *)fence)->_serial, _cb->_core.cb_id, memory_order_release);
-    }
-    if (_vkCmd != VK_NULL_HANDLE) {
-        if (_inPass) _hasStorageWrite = YES;
-        else rdna4_full_barrier(_vkCmd);
-    }
+    [_cb rdna4UpdateFence:fence emitBarrier:(_vkCmd != VK_NULL_HANDLE && !_inPass)];
+    if (_vkCmd != VK_NULL_HANDLE && _inPass) _hasStorageWrite = YES;
 }
 
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
     (void)stages;
-    if ([fence isKindOfClass:RDNA4Fence.class]) (void)rdna4_mtl_fence_take((RDNA4Fence *)fence);
-    if (_vkCmd != VK_NULL_HANDLE) {
-        if (_inPass) [self rdna4EndPass];
-        rdna4_full_barrier(_vkCmd);
-    }
+    if (_vkCmd != VK_NULL_HANDLE && _inPass) [self rdna4EndPass];
+    [_cb rdna4WaitForFence:fence emitBarrier:(_vkCmd != VK_NULL_HANDLE)];
 }
 
 - (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer
@@ -3757,14 +3918,14 @@ static VkPipelineStageFlags gm_mtl_render_stages_to_vk(MTLRenderStages stages, B
     }
 }
 
-static void gm_exec_yinv_resolve(VkCommandBuffer vkCmd, RDNA4Texture *srcTex,
+static BOOL gm_exec_yinv_resolve(VkCommandBuffer vkCmd, RDNA4Texture *srcTex,
                                  RDNA4Texture *dstTex, RDNA4Texture *tmp1x,
                                  const GMRenderYInvMeta *m, RDNA4CommandBuffer *cb) {
     if (!m || !m->active || !dstTex || vkCmd == VK_NULL_HANDLE || !RDNA4R.coreDev.vk.cmd_blit_image)
-        return;
+        return NO;
     RDNA4Texture *blitSrc = tmp1x ?: srcTex;
-    if (!blitSrc || blitSrc->_img == VK_NULL_HANDLE || dstTex->_img == VK_NULL_HANDLE) return;
-    if (blitSrc->_samples > 1u) return;
+    if (!blitSrc || blitSrc->_img == VK_NULL_HANDLE || dstTex->_img == VK_NULL_HANDLE) return NO;
+    if (blitSrc->_samples > 1u) return NO;
     const uint32_t srcMip = tmp1x ? 0u : m->srcLevel;
     const uint32_t srcSlice = tmp1x ? 0u : m->srcSlice;
     const uint32_t sw = (uint32_t)((blitSrc->_w >> srcMip) ?: 1u);
@@ -3781,8 +3942,8 @@ static void gm_exec_yinv_resolve(VkCommandBuffer vkCmd, RDNA4Texture *srcTex,
             .layerCount = 1u,
         },
         .srcOffsets = {
-            { 0, (int32_t)sh, 0 },
-            { (int32_t)sw, 0, 1 },
+            { 0, m->yInvert ? (int32_t)sh : 0, 0 },
+            { (int32_t)sw, m->yInvert ? 0 : (int32_t)sh, 1 },
         },
         .dstSubresource = {
             .aspectMask = m->aspect,
@@ -3801,6 +3962,229 @@ static void gm_exec_yinv_resolve(VkCommandBuffer vkCmd, RDNA4Texture *srcTex,
         dstTex->_img, rdna4_use_layout(dstTex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
         1u, &region, VK_FILTER_NEAREST);
     if (cb) rdna4_cb_mark_texture_written(cb, dstTex);
+    return YES;
+}
+
+static void gm_emit_resolve_to_blit_barrier(VkCommandBuffer vkCmd) {
+    if (vkCmd == VK_NULL_HANDLE || !RDNA4R.coreDev.vk.cmd_pipeline_barrier) return;
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT |
+                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+    };
+    RDNA4R.coreDev.vk.cmd_pipeline_barrier(
+        vkCmd,
+        VK_PIPELINE_STAGE_TRANSFER_BIT |
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0u, 1u, &mb, 0u, NULL, 0u, NULL);
+}
+
+static BOOL gm_exec_late_msaa_color_resolve(VkCommandBuffer vkCmd, RDNA4Texture *srcTex,
+                                            uint32_t srcLevel, uint32_t srcSlice,
+                                            RDNA4Texture *dstTex, uint32_t dstLevel, uint32_t dstSlice,
+                                            uint32_t w, uint32_t h, uint32_t layers) {
+    if (vkCmd == VK_NULL_HANDLE || !srcTex || !dstTex ||
+        srcTex->_img == VK_NULL_HANDLE || dstTex->_img == VK_NULL_HANDLE) {
+        return NO;
+    }
+    if (RDNA4R.coreDev.cmd_resolve_image) {
+        rdna4_tex_to(vkCmd, srcTex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        rdna4_tex_to(vkCmd, dstTex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageResolve rgn = {
+            .srcSubresource = {
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevel = srcLevel,
+                .baseArrayLayer = srcSlice,
+                .layerCount = 1u,
+            },
+            .srcOffset = { 0, 0, 0 },
+            .dstSubresource = {
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .mipLevel = dstLevel,
+                .baseArrayLayer = dstSlice,
+                .layerCount = 1u,
+            },
+            .dstOffset = { 0, 0, 0 },
+            .extent = { w ?: 1u, h ?: 1u, 1u },
+        };
+        RDNA4R.coreDev.cmd_resolve_image(
+            vkCmd,
+            srcTex->_img, rdna4_use_layout(srcTex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+            dstTex->_img, rdna4_use_layout(dstTex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL),
+            1u, &rgn);
+        return YES;
+    }
+    if (gm_dr_is_enabled(&RDNA4R.coreDev)) {
+        VkImageView srcView = [srcTex rdna4AttachmentViewLevel:srcLevel slice:srcSlice layerCount:layers ?: 1u];
+        VkImageView dstView = [dstTex rdna4AttachmentViewLevel:dstLevel slice:dstSlice layerCount:layers ?: 1u];
+        if (srcView == VK_NULL_HANDLE || dstView == VK_NULL_HANDLE) return NO;
+        const bool unified = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev);
+        const VkImageLayout attLay = unified ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        rdna4_tex_to(vkCmd, srcTex, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        rdna4_tex_to(vkCmd, dstTex, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        const double zrgba[4] = { 0.0, 0.0, 0.0, 0.0 };
+        VkClearColorValue dummyClear;
+        const bool isInt = gm_intfmt_clear_value((uint32_t)srcTex->_pf, zrgba, &dummyClear);
+        VkRenderingAttachmentInfo ca = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = srcView,
+            .imageLayout = rdna4_use_layout(srcTex, attLay),
+            .resolveMode = gm_dr_late_color_resolve_mode(isInt),
+            .resolveImageView = dstView,
+            .resolveImageLayout = rdna4_use_layout(dstTex, attLay),
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        };
+        VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = { { 0, 0 }, { w ?: 1u, h ?: 1u } },
+            .layerCount = layers ?: 1u,
+            .colorAttachmentCount = 1u,
+            .pColorAttachments = &ca,
+        };
+        if (RDNA4R.coreDev.vk.cmd_begin_rendering && RDNA4R.coreDev.vk.cmd_end_rendering) {
+            RDNA4R.coreDev.vk.cmd_begin_rendering(vkCmd, &ri);
+            RDNA4R.coreDev.vk.cmd_end_rendering(vkCmd);
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL gm_exec_late_msaa_ds_resolve(VkCommandBuffer vkCmd, RDNA4Texture *srcTex,
+                                         uint32_t srcLevel, uint32_t srcSlice,
+                                         RDNA4Texture *dstTex, uint32_t dstLevel, uint32_t dstSlice,
+                                         VkImageAspectFlags aspect, VkResolveModeFlagBits resolveMode,
+                                         uint32_t w, uint32_t h, uint32_t layers) {
+    if (vkCmd == VK_NULL_HANDLE || !srcTex || !dstTex ||
+        srcTex->_img == VK_NULL_HANDLE || dstTex->_img == VK_NULL_HANDLE ||
+        !gm_dr_is_enabled(&RDNA4R.coreDev) ||
+        !RDNA4R.coreDev.vk.cmd_begin_rendering || !RDNA4R.coreDev.vk.cmd_end_rendering) {
+        return NO;
+    }
+    VkImageView srcView = [srcTex rdna4AttachmentViewLevel:srcLevel slice:srcSlice layerCount:layers ?: 1u];
+    VkImageView dstView = [dstTex rdna4AttachmentViewLevel:dstLevel slice:dstSlice layerCount:layers ?: 1u];
+    if (srcView == VK_NULL_HANDLE || dstView == VK_NULL_HANDLE) return NO;
+    const bool unified = gm_dr_unified_layouts_enabled(&RDNA4R.coreDev);
+    const VkImageLayout attLay = unified ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    rdna4_tex_to(vkCmd, srcTex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    rdna4_tex_to(vkCmd, dstTex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo dsa = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = srcView,
+        .imageLayout = rdna4_use_layout(srcTex, attLay),
+        .resolveMode = resolveMode ? resolveMode : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+        .resolveImageView = dstView,
+        .resolveImageLayout = rdna4_use_layout(dstTex, attLay),
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    VkRenderingInfo ri = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = { { 0, 0 }, { w ?: 1u, h ?: 1u } },
+        .layerCount = layers ?: 1u,
+        .pDepthAttachment = (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) ? &dsa : NULL,
+        .pStencilAttachment = (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) ? &dsa : NULL,
+    };
+    RDNA4R.coreDev.vk.cmd_begin_rendering(vkCmd, &ri);
+    RDNA4R.coreDev.vk.cmd_end_rendering(vkCmd);
+    return YES;
+}
+
+static BOOL gm_exec_late_resolve(VkCommandBuffer vkCmd, id dev, RDNA4CommandBuffer *cb,
+                                 RDNA4Texture *srcTex, RDNA4Texture *dstTex,
+                                 const GMRenderYInvMeta *m, gm_mtl_store_action_t storeAction,
+                                 VkResolveModeFlagBits dsResolveMode, uint32_t rtLayers) {
+    if (!m || !m->active || !srcTex || !dstTex || vkCmd == VK_NULL_HANDLE) return NO;
+    const BOOL isDs = (m->aspect != VK_IMAGE_ASPECT_COLOR_BIT) ? YES : NO;
+    const RDNA4Fmt *sf = rdna4_fmt(srcTex->_pf);
+    const RDNA4Fmt *df = rdna4_fmt(dstTex->_pf);
+    const bool fmtsMatch = (sf && df && sf->vk == df->vk);
+    const gm_late_resolve_kind_t kind = gm_dr_plan_late_resolve(
+        srcTex->_img != VK_NULL_HANDLE,
+        dstTex->_img != VK_NULL_HANDLE,
+        srcTex->_sm == MTLStorageModeMemoryless,
+        isDs ? true : false,
+        (uint32_t)(srcTex->_samples ?: 1u),
+        m->yInvert ? true : false,
+        fmtsMatch,
+        storeAction);
+    if (kind == GM_LATE_RESOLVE_NONE) return NO;
+
+    const uint32_t sw = (uint32_t)((srcTex->_w >> m->srcLevel) ?: 1u);
+    const uint32_t sh = (uint32_t)((srcTex->_h >> m->srcLevel) ?: 1u);
+    const uint32_t dw = (uint32_t)((dstTex->_w >> m->dstLevel) ?: 1u);
+    const uint32_t dh = (uint32_t)((dstTex->_h >> m->dstLevel) ?: 1u);
+    const uint32_t rw = (sw < dw) ? sw : dw;
+    const uint32_t rh = (sh < dh) ? sh : dh;
+
+    switch (kind) {
+    case GM_LATE_RESOLVE_BLIT_DIRECT:
+    case GM_LATE_RESOLVE_BLIT_YINV:
+        return gm_exec_yinv_resolve(vkCmd, srcTex, dstTex, nil, m, cb);
+    case GM_LATE_RESOLVE_COLOR_DIRECT:
+        if (!gm_exec_late_msaa_color_resolve(vkCmd, srcTex, m->srcLevel, m->srcSlice,
+                                             dstTex, m->dstLevel, m->dstSlice, rw, rh, rtLayers)) {
+            return NO;
+        }
+        if (cb) rdna4_cb_mark_texture_written(cb, dstTex);
+        return YES;
+    case GM_LATE_RESOLVE_COLOR_YINV: {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:srcTex->_pf
+                                                                                      width:sw
+                                                                                     height:sh
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        RDNA4Texture *tmp = (RDNA4Texture *)[dev newTextureWithDescriptor:td];
+        if (!tmp) return NO;
+        if (cb) [cb rdna4Retain:tmp];
+        if (!gm_exec_late_msaa_color_resolve(vkCmd, srcTex, m->srcLevel, m->srcSlice,
+                                             tmp, 0u, 0u, sw, sh, rtLayers)) {
+            return NO;
+        }
+        gm_emit_resolve_to_blit_barrier(vkCmd);
+        GMRenderYInvMeta bm = *m;
+        bm.srcLevel = 0u;
+        bm.srcSlice = 0u;
+        return gm_exec_yinv_resolve(vkCmd, tmp, dstTex, tmp, &bm, cb);
+    }
+    case GM_LATE_RESOLVE_DS_DIRECT:
+        if (!gm_exec_late_msaa_ds_resolve(vkCmd, srcTex, m->srcLevel, m->srcSlice,
+                                          dstTex, m->dstLevel, m->dstSlice,
+                                          m->aspect, dsResolveMode, rw, rh, rtLayers)) {
+            return NO;
+        }
+        if (cb) rdna4_cb_mark_texture_written(cb, dstTex);
+        return YES;
+    case GM_LATE_RESOLVE_DS_YINV: {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:srcTex->_pf
+                                                                                      width:sw
+                                                                                     height:sh
+                                                                                  mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModePrivate;
+        RDNA4Texture *tmp = (RDNA4Texture *)[dev newTextureWithDescriptor:td];
+        if (!tmp) return NO;
+        if (cb) [cb rdna4Retain:tmp];
+        if (!gm_exec_late_msaa_ds_resolve(vkCmd, srcTex, m->srcLevel, m->srcSlice,
+                                          tmp, 0u, 0u, m->aspect, dsResolveMode, sw, sh, rtLayers)) {
+            return NO;
+        }
+        gm_emit_resolve_to_blit_barrier(vkCmd);
+        GMRenderYInvMeta bm = *m;
+        bm.srcLevel = 0u;
+        bm.srcSlice = 0u;
+        return gm_exec_yinv_resolve(vkCmd, tmp, dstTex, tmp, &bm, cb);
+    }
+    default:
+        return NO;
+    }
 }
 
 - (void)endEncoding {
@@ -3882,33 +4266,68 @@ static void gm_exec_yinv_resolve(VkCommandBuffer vkCmd, RDNA4Texture *srcTex,
     for (RDNA4Texture *t in _passWrittenTexs) {
         rdna4_cb_mark_texture_written(_cb, t);
     }
+    BOOL didTransferResolve = NO;
     for (uint32_t i = 0u; i < 8u; ++i) {
         if (_yInvColorMeta[i].active) {
-            gm_exec_yinv_resolve(_vkCmd, _colorAttTex[i], _yInvColorDst[i], _yInvColorTmp[i],
-                                 &_yInvColorMeta[i], _cb);
+            if (gm_exec_yinv_resolve(_vkCmd, _colorAttTex[i], _yInvColorDst[i], _yInvColorTmp[i],
+                                     &_yInvColorMeta[i], _cb)) {
+                didTransferResolve = YES;
+            }
             _yInvColorDst[i] = nil;
             _yInvColorTmp[i] = nil;
             _yInvColorMeta[i].active = NO;
         }
+        if (_lateColorMeta[i].active) {
+            if (gm_exec_late_resolve(_vkCmd, _dev, _cb, _colorAttTex[i], _lateColorDst[i],
+                                     &_lateColorMeta[i], _lateColorStore[i],
+                                     VK_RESOLVE_MODE_NONE, _rtLayers)) {
+                didTransferResolve = YES;
+            }
+            _lateColorDst[i] = nil;
+            _lateColorMeta[i].active = NO;
+        }
     }
     if (_yInvDepthMeta.active) {
-        gm_exec_yinv_resolve(_vkCmd, _dsAttTex, _yInvDepthDst, _yInvDepthTmp, &_yInvDepthMeta, _cb);
+        if (gm_exec_yinv_resolve(_vkCmd, _dsAttTex, _yInvDepthDst, _yInvDepthTmp, &_yInvDepthMeta, _cb)) {
+            didTransferResolve = YES;
+        }
         _yInvDepthDst = nil;
         _yInvDepthTmp = nil;
         _yInvDepthMeta.active = NO;
     }
+    if (_lateDepthMeta.active) {
+        if (gm_exec_late_resolve(_vkCmd, _dev, _cb, _dsAttTex, _lateDepthDst,
+                                 &_lateDepthMeta, _lateDepthStore,
+                                 _depthResolveMode, _rtLayers)) {
+            didTransferResolve = YES;
+        }
+        _lateDepthDst = nil;
+        _lateDepthMeta.active = NO;
+    }
     if (_yInvStencilMeta.active) {
-        gm_exec_yinv_resolve(_vkCmd, _dsAttTex, _yInvStencilDst, _yInvStencilTmp, &_yInvStencilMeta, _cb);
+        if (gm_exec_yinv_resolve(_vkCmd, _dsAttTex, _yInvStencilDst, _yInvStencilTmp, &_yInvStencilMeta, _cb)) {
+            didTransferResolve = YES;
+        }
         _yInvStencilDst = nil;
         _yInvStencilTmp = nil;
         _yInvStencilMeta.active = NO;
+    }
+    if (_lateStencilMeta.active) {
+        if (gm_exec_late_resolve(_vkCmd, _dev, _cb, _dsAttTex, _lateStencilDst,
+                                 &_lateStencilMeta, _lateStencilStore,
+                                 _stencilResolveMode, _rtLayers)) {
+            didTransferResolve = YES;
+        }
+        _lateStencilDst = nil;
+        _lateStencilMeta.active = NO;
     }
     [_passBoundTexs removeAllObjects];
     [_passWrittenTexs removeAllObjects];
     if (_hasStorageWrite && _vkCmd != VK_NULL_HANDLE) {
         rdna4_full_barrier(_vkCmd);
     }
-    [_cb rdna4NotePendingBarrier:GARNET_SEG_DIRTY_GRAPHICS];
+    [_cb rdna4NotePendingBarrier:(GARNET_SEG_DIRTY_GRAPHICS |
+                                  (didTransferResolve ? GARNET_SEG_DIRTY_TRANSFER : 0u))];
 
     /* Resolve occlusion query results to _visBuf outside render pass with Metal Boolean
      * 0/1 clamping and multi-interval accumulation semantics via gm_occ_resolve(). */

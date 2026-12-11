@@ -63,6 +63,7 @@ static void test_feature_negotiation_and_ws_isolation(void) {
     assert(dev.cmd_set_depth_bounds_test_enable != NULL);
     assert(dev.cmd_set_line_width != NULL);
     assert(dev.cmd_set_sample_locations_enable != NULL);
+    assert(dev.cmd_resolve_image != NULL);
     gm_vk_device_close(&dev);
     assert(mock_vk_assert_no_leaks(&mv));
 

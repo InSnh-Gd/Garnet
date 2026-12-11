@@ -130,9 +130,39 @@ GARNET_INTERNAL BOOL rdna4_fence_wait_serial(uint64_t serial, uint64_t timeoutNs
         if (atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire) >= serial)
             return YES;
         if (gm_vk_is_quarantined(&RDNA4R.coreDev)) return NO;
-        if (timeoutNs == 0ull || (rdna4_now() - start) >= timeoutNs) return NO;
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 250000L };
+        uint64_t elapsed = rdna4_now() - start;
+        if (timeoutNs == 0ull || elapsed >= timeoutNs) return NO;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = (elapsed < 2000000ull) ? 50000L : 250000L };
         nanosleep(&ts, NULL);
+    }
+}
+
+GARNET_INTERNAL BOOL rdna4_res_is_complete(gm_res_sync_t *s) {
+    if (!s) return YES;
+    uint64_t done = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+    if (gm_res_sync_is_complete(s, done)) return YES;
+    if (atomic_load_explicit(&s->encode_use_count, memory_order_acquire) != 0u) return NO;
+    rdna4_mem_zero_poll();
+    done = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+    return gm_res_sync_is_complete(s, done) ? YES : NO;
+}
+
+GARNET_INTERNAL BOOL rdna4_res_is_write_complete(gm_res_sync_t *s) {
+    if (!s) return YES;
+    uint64_t done = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+    if (gm_res_sync_is_write_complete(s, done)) return YES;
+    if (atomic_load_explicit(&s->encode_write_count, memory_order_acquire) != 0u) return NO;
+    rdna4_mem_zero_poll();
+    done = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+    return gm_res_sync_is_write_complete(s, done) ? YES : NO;
+}
+
+GARNET_INTERNAL void rdna4_res_wait_until_complete(gm_res_sync_t *s) {
+    if (!s) return;
+    uint64_t done = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+    uint64_t need = gm_res_sync_wait_serial(s, done);
+    if (need != 0ull) {
+        (void)rdna4_fence_wait_serial(need, UINT64_C(5000000000));
     }
 }
 

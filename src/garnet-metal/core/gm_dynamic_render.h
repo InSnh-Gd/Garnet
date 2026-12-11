@@ -216,6 +216,69 @@ bool gm_memoryless_plan(const VkPhysicalDeviceMemoryProperties *mem_props,
                         const gm_memoryless_req_t *req,
                         gm_memoryless_plan_t *out);
 
+/* Full-surface MSAA resolve overwrite predicate: only MS_RESOLVE / STORE_AND_MS_RESOLVE
+ * at mip 0 slice 0 covering the full resolve texture may skip SDMA pageon. */
+static inline bool gm_dr_is_full_resolve_overwrite(gm_mtl_store_action_t store_action,
+                                                   uint32_t resolve_level,
+                                                   uint32_t resolve_slice,
+                                                   uint32_t rt_w,
+                                                   uint32_t rt_h,
+                                                   uint32_t resolve_w,
+                                                   uint32_t resolve_h) {
+    if (store_action != GM_MTL_STORE_MS_RESOLVE &&
+        store_action != GM_MTL_STORE_STORE_AND_MS_RESOLVE) {
+        return false;
+    }
+    return resolve_level == 0u && resolve_slice == 0u &&
+           rt_w >= (resolve_w ? resolve_w : 1u) &&
+           rt_h >= (resolve_h ? resolve_h : 1u);
+}
+
+/* Late-resolve execution mode selected when set{Color,Depth,Stencil}ResolveTexture:
+ * is invoked after vkCmdBeginRendering / vkCmdBeginRenderPass has already started
+ * (_passStartedOnce == true), e.g. AppleMetalOpenGLRenderer merged MSAA resolve. */
+typedef enum {
+    GM_LATE_RESOLVE_NONE = 0,
+    GM_LATE_RESOLVE_COLOR_DIRECT,       /* MSAA -> 1x color resolve without Y-flip */
+    GM_LATE_RESOLVE_COLOR_YINV,         /* MSAA -> tmp1x resolve -> Y-flip/swizzle blit to dst */
+    GM_LATE_RESOLVE_BLIT_DIRECT,        /* 1x -> 1x blit without Y-flip */
+    GM_LATE_RESOLVE_BLIT_YINV,          /* 1x -> 1x Y-flip blit to dst */
+    GM_LATE_RESOLVE_DS_DIRECT,          /* MSAA -> 1x depth/stencil resolve without Y-flip */
+    GM_LATE_RESOLVE_DS_YINV,            /* MSAA -> tmp1x depth/stencil resolve -> Y-flip/swizzle blit */
+} gm_late_resolve_kind_t;
+
+/* Explicit non-resolve store actions cancel a previously armed late resolve;
+ * UNKNOWN keeps it armed until endEncoding, and MS_RESOLVE / STORE_AND_MS_RESOLVE confirm it. */
+static inline bool gm_dr_store_action_cancels_late_resolve(gm_mtl_store_action_t store_action) {
+    return store_action == GM_MTL_STORE_STORE ||
+           store_action == GM_MTL_STORE_DONT_CARE ||
+           store_action == GM_MTL_STORE_CUSTOM_SAMPLE_DEPTH;
+}
+
+static inline gm_late_resolve_kind_t gm_dr_plan_late_resolve(bool has_src,
+                                                             bool has_dst,
+                                                             bool src_memoryless,
+                                                             bool is_depth_stencil,
+                                                             uint32_t src_samples,
+                                                             bool y_invert,
+                                                             bool formats_match,
+                                                             gm_mtl_store_action_t store_action) {
+    if (!has_src || !has_dst || src_memoryless) return GM_LATE_RESOLVE_NONE;
+    if (gm_dr_store_action_cancels_late_resolve(store_action)) return GM_LATE_RESOLVE_NONE;
+    if (src_samples > 1u) {
+        const bool need_tmp_blit = y_invert || !formats_match;
+        if (is_depth_stencil) {
+            return need_tmp_blit ? GM_LATE_RESOLVE_DS_YINV : GM_LATE_RESOLVE_DS_DIRECT;
+        }
+        return need_tmp_blit ? GM_LATE_RESOLVE_COLOR_YINV : GM_LATE_RESOLVE_COLOR_DIRECT;
+    }
+    return y_invert ? GM_LATE_RESOLVE_BLIT_YINV : GM_LATE_RESOLVE_BLIT_DIRECT;
+}
+
+static inline VkResolveModeFlagBits gm_dr_late_color_resolve_mode(bool is_integer_fmt) {
+    return is_integer_fmt ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT : VK_RESOLVE_MODE_AVERAGE_BIT;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -2255,6 +2255,16 @@ static void test_wait_scheduled_decoupling_ex(void) {
     /* 7. Plain GPU work with no IOSurface writes never blocks on GPU completion. */
     assert(!gm_cb_wait_scheduled_needs_completion_ex(
         false, false, false, false, false, false, false, false, false));
+
+    /* 8. IOAccel sync_seed external-write detection: unchanged read-after-read stays false,
+     * while SDMA pageon, IOSurface seed advance, or changed remote fence token/value sets dirty. */
+    assert(!gm_ioaccel_sync_did_external_write(false, 7u, 7u, 11ull, 5ull, 11ull, 5ull));
+    assert(!gm_ioaccel_sync_did_external_write(false, 7u, 7u, 11ull, 5ull, 0ull, 0ull));
+    assert(gm_ioaccel_sync_did_external_write(true, 7u, 7u, 11ull, 5ull, 11ull, 5ull));
+    assert(gm_ioaccel_sync_did_external_write(false, 7u, 8u, 11ull, 5ull, 11ull, 5ull));
+    assert(gm_ioaccel_sync_did_external_write(false, 7u, 7u, 0ull, 0ull, 11ull, 1ull));
+    assert(gm_ioaccel_sync_did_external_write(false, 7u, 7u, 11ull, 5ull, 11ull, 6ull));
+    assert(gm_ioaccel_sync_did_external_write(false, 7u, 7u, 11ull, 5ull, 12ull, 5ull));
 }
 
 int main(void) {

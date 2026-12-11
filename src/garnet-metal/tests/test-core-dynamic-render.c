@@ -449,6 +449,59 @@ static void test_default_on_non_ws_and_ws_isolation(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_late_resolve_planning(void) {
+    /* Store action cancellation rules: UNKNOWN / MS_RESOLVE / STORE_AND_MS_RESOLVE keep armed;
+     * STORE / DONT_CARE / CUSTOM_SAMPLE_DEPTH cancel. */
+    assert(!gm_dr_store_action_cancels_late_resolve(GM_MTL_STORE_UNKNOWN));
+    assert(!gm_dr_store_action_cancels_late_resolve(GM_MTL_STORE_MS_RESOLVE));
+    assert(!gm_dr_store_action_cancels_late_resolve(GM_MTL_STORE_STORE_AND_MS_RESOLVE));
+    assert(gm_dr_store_action_cancels_late_resolve(GM_MTL_STORE_STORE));
+    assert(gm_dr_store_action_cancels_late_resolve(GM_MTL_STORE_DONT_CARE));
+    assert(gm_dr_store_action_cancels_late_resolve(GM_MTL_STORE_CUSTOM_SAMPLE_DEPTH));
+
+    /* MSAA color late resolve: direct vs Y-invert / format-swizzle (RGBA8 <-> BGRA8). */
+    assert(gm_dr_plan_late_resolve(true, true, false, false, 4u, false, true, GM_MTL_STORE_UNKNOWN) ==
+           GM_LATE_RESOLVE_COLOR_DIRECT);
+    assert(gm_dr_plan_late_resolve(true, true, false, false, 4u, false, true, GM_MTL_STORE_MS_RESOLVE) ==
+           GM_LATE_RESOLVE_COLOR_DIRECT);
+    assert(gm_dr_plan_late_resolve(true, true, false, false, 4u, false, true, GM_MTL_STORE_STORE_AND_MS_RESOLVE) ==
+           GM_LATE_RESOLVE_COLOR_DIRECT);
+    assert(gm_dr_plan_late_resolve(true, true, false, false, 4u, true, true, GM_MTL_STORE_MS_RESOLVE) ==
+           GM_LATE_RESOLVE_COLOR_YINV);
+    assert(gm_dr_plan_late_resolve(true, true, false, false, 4u, false, false, GM_MTL_STORE_MS_RESOLVE) ==
+           GM_LATE_RESOLVE_COLOR_YINV);
+
+    /* 1x color late resolve falls through to direct or Y-inverted blit. */
+    assert(gm_dr_plan_late_resolve(true, true, false, false, 1u, false, true, GM_MTL_STORE_MS_RESOLVE) ==
+           GM_LATE_RESOLVE_BLIT_DIRECT);
+    assert(gm_dr_plan_late_resolve(true, true, false, false, 1u, true, true, GM_MTL_STORE_MS_RESOLVE) ==
+           GM_LATE_RESOLVE_BLIT_YINV);
+
+    /* MSAA depth/stencil late resolve: direct vs tmp+blit on yInvert or format mismatch. */
+    assert(gm_dr_plan_late_resolve(true, true, false, true, 4u, false, true, GM_MTL_STORE_MS_RESOLVE) ==
+           GM_LATE_RESOLVE_DS_DIRECT);
+    assert(gm_dr_plan_late_resolve(true, true, false, true, 4u, true, true, GM_MTL_STORE_MS_RESOLVE) ==
+           GM_LATE_RESOLVE_DS_YINV);
+    assert(gm_dr_plan_late_resolve(true, true, false, true, 4u, false, false, GM_MTL_STORE_MS_RESOLVE) ==
+           GM_LATE_RESOLVE_DS_YINV);
+
+    /* Fail-safe rejections: missing src/dst, memoryless src, or explicit non-resolve storeAction. */
+    assert(gm_dr_plan_late_resolve(false, true, false, false, 4u, false, true, GM_MTL_STORE_MS_RESOLVE) ==
+           GM_LATE_RESOLVE_NONE);
+    assert(gm_dr_plan_late_resolve(true, false, false, false, 4u, false, true, GM_MTL_STORE_MS_RESOLVE) ==
+           GM_LATE_RESOLVE_NONE);
+    assert(gm_dr_plan_late_resolve(true, true, true, false, 4u, false, true, GM_MTL_STORE_MS_RESOLVE) ==
+           GM_LATE_RESOLVE_NONE);
+    assert(gm_dr_plan_late_resolve(true, true, false, false, 4u, true, true, GM_MTL_STORE_STORE) ==
+           GM_LATE_RESOLVE_NONE);
+    assert(gm_dr_plan_late_resolve(true, true, false, false, 4u, true, true, GM_MTL_STORE_DONT_CARE) ==
+           GM_LATE_RESOLVE_NONE);
+
+    /* Integer vs float/unorm color resolve mode selection. */
+    assert(gm_dr_late_color_resolve_mode(false) == VK_RESOLVE_MODE_AVERAGE_BIT);
+    assert(gm_dr_late_color_resolve_mode(true) == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
+}
+
 int main(void) {
     test_dynamic_rendering_translation_and_msaa();
     test_default_on_non_ws_and_ws_isolation();
@@ -456,6 +509,14 @@ int main(void) {
     test_local_read_remapping_and_validation();
     test_memoryless_planning();
     test_unified_layout_host_write_and_vertex_stage_sync();
+    test_late_resolve_planning();
+    assert(!gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_STORE, 0u, 0u, 128u, 128u, 128u, 128u));
+    assert(!gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_DONT_CARE, 0u, 0u, 128u, 128u, 128u, 128u));
+    assert(gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_MS_RESOLVE, 0u, 0u, 128u, 128u, 128u, 128u));
+    assert(gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_STORE_AND_MS_RESOLVE, 0u, 0u, 256u, 256u, 128u, 128u));
+    assert(!gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_MS_RESOLVE, 1u, 0u, 128u, 128u, 128u, 128u));
+    assert(!gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_MS_RESOLVE, 0u, 1u, 128u, 128u, 128u, 128u));
+    assert(!gm_dr_is_full_resolve_overwrite(GM_MTL_STORE_MS_RESOLVE, 0u, 0u, 64u, 128u, 128u, 128u));
     puts("PASS test-core-dynamic-render");
     return 0;
 }

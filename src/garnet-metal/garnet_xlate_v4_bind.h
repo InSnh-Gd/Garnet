@@ -212,6 +212,8 @@ typedef struct rdna4x_v4_bind_plan {
     uint32_t uses_multi_level_rt;
     uint32_t max_rt_levels;
     uint32_t uses_shader_log;
+    uint32_t uses_partial_threadgroups;
+    uint32_t uses_grid_tiles;
     rdna4x_v4_set0_binding_t set0[RDNA4X_V4_MAX_SET0];
     uint32_t nset0;
     rdna4x_v4_constexpr_sampler_t constexpr_samplers[RDNA4X_V4_MAX_CONSTEXPR_SAMPLERS];
@@ -560,6 +562,8 @@ static inline int rdna4x_v4_parse_bind_plan_obj(rdna4x_v4_jcur_t *c, rdna4x_v4_b
         else if (strcmp(k, "needs_zero_address") == 0) { if (!rdna4x_v4_ju32(c, &out->needs_zero_address)) return 0; }
         else if (strcmp(k, "uses_multi_level_rt") == 0) { if (!rdna4x_v4_ju32(c, &out->uses_multi_level_rt)) return 0; }
         else if (strcmp(k, "max_rt_levels") == 0) { if (!rdna4x_v4_ju32(c, &out->max_rt_levels)) return 0; }
+        else if (strcmp(k, "uses_partial_threadgroups") == 0) { if (!rdna4x_v4_ju32(c, &out->uses_partial_threadgroups)) return 0; }
+        else if (strcmp(k, "uses_grid_tiles") == 0) { if (!rdna4x_v4_ju32(c, &out->uses_grid_tiles)) return 0; }
         else if (strcmp(k, "set0") == 0) {
             if (!rdna4x_v4_jch(c, '[')) return 0;
             if (!rdna4x_v4_jch(c, ']')) {
@@ -762,6 +766,82 @@ static inline int rdna4x_v4_pack_dispatch_region(
     w[7] = flags;
     memcpy(out, w, sizeof w);
     return 0;
+}
+
+static inline uint64_t gm_div_ceil_u64(uint64_t n, uint64_t d) {
+    return n == 0ull ? 0ull : 1ull + (n - 1ull) / d;
+}
+
+/* Pick a 256-thread tile shape covering `threads` with minimal over-launch (matches lower/dispatch.rs::grid_tile). */
+static inline void gm_grid_tile(const uint32_t threads[3], uint32_t out[3]) {
+    if (!threads || !out) return;
+    enum { BITS = 8u };
+    const int rows = threads[1] >= 2u;
+    uint32_t tz[3];
+    for (uint32_t d = 0u; d < 3u; ++d) {
+        uint32_t t = threads[d] ? (uint32_t)__builtin_ctz(threads[d]) : BITS;
+        tz[d] = t < BITS ? t : BITS;
+    }
+    if (tz[0] + tz[1] + tz[2] >= BITS) {
+        uint32_t xy_tz = tz[0] + tz[1];
+        uint32_t c = (BITS > xy_tz) ? (BITS - xy_tz) : 0u;
+        uint32_t r = BITS - c;
+        uint32_t lo = r - (tz[0] < r ? tz[0] : r);
+        uint32_t hi = (tz[1] < r ? tz[1] : r);
+        uint32_t b = rows ? (1u < lo ? lo : (1u > hi ? hi : 1u)) : lo;
+        out[0] = 1u << (r - b);
+        out[1] = 1u << b;
+        out[2] = 1u << c;
+        return;
+    }
+    uint32_t bl[3];
+    for (uint32_t d = 0u; d < 3u; ++d) {
+        uint32_t n = threads[d];
+        bl[d] = (n <= 1u) ? 0u : (32u - (uint32_t)__builtin_clz(n - 1u));
+    }
+    if (bl[0] + bl[1] + bl[2] <= BITS) {
+        uint32_t lo = bl[1];
+        uint32_t hi = BITS - bl[2] - bl[0];
+        uint32_t b = rows ? (1u < lo ? lo : (1u > hi ? hi : 1u)) : lo;
+        out[0] = 1u << (BITS - bl[2] - b);
+        out[1] = 1u << b;
+        out[2] = 1u << bl[2];
+        return;
+    }
+    __extension__ typedef unsigned __int128 gm_u128_t;
+    const uint64_t xy = (uint64_t)threads[0] * (uint64_t)threads[1];
+    uint32_t best[3] = { 0u, 0u, 0u };
+    gm_u128_t fewest_tiles = ~(gm_u128_t)0;
+    gm_u128_t fewest_partly = ~(gm_u128_t)0;
+    for (uint32_t c = 0u; c <= BITS; ++c) {
+        uint64_t tz_cnt = gm_div_ceil_u64((uint64_t)threads[2], 1ull << c);
+        uint64_t wz_cnt = (uint64_t)threads[2] >> c;
+        uint32_t rest = BITS - c;
+        if ((gm_u128_t)tz_cnt * (gm_u128_t)gm_div_ceil_u64(xy, 1ull << rest) > fewest_tiles) {
+            continue;
+        }
+        for (uint32_t step = 0u; step <= rest; ++step) {
+            uint32_t b = (rows && rest > 0u && step <= 1u) ? (1u - step) : step;
+            uint32_t a = rest - b;
+            uint64_t tx = gm_div_ceil_u64((uint64_t)threads[0], 1ull << a);
+            uint64_t wx = (uint64_t)threads[0] >> a;
+            uint64_t ty = gm_div_ceil_u64((uint64_t)threads[1], 1ull << b);
+            uint64_t wy = (uint64_t)threads[1] >> b;
+            gm_u128_t tiles = ((gm_u128_t)tx * (gm_u128_t)ty) * (gm_u128_t)tz_cnt;
+            if (tiles > fewest_tiles) continue;
+            gm_u128_t partly = tiles - ((gm_u128_t)wx * (gm_u128_t)wy) * (gm_u128_t)wz_cnt;
+            if (tiles < fewest_tiles || (tiles == fewest_tiles && partly < fewest_partly)) {
+                best[0] = a;
+                best[1] = b;
+                best[2] = c;
+                fewest_tiles = tiles;
+                fewest_partly = partly;
+            }
+        }
+    }
+    out[0] = 1u << best[0];
+    out[1] = 1u << best[1];
+    out[2] = 1u << best[2];
 }
 
 static inline void rdna4x_v4_pack_stage_in_region(
