@@ -1353,6 +1353,7 @@ static BOOL gm_device_mock_or_test_mode(void) {
 
 - (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)descriptor
                                                              error:(NSError **)error {
+    if (error) *error = nil;
     return rdna4_device_new_counter_sample_buffer(self, descriptor, error);
 }
 
@@ -1690,10 +1691,12 @@ static BOOL gm_nocopy_tile_pool_enabled(void) {
 /* ---- Binary Archives, Dynamic Libraries, Arguments, Fast IO, & LogState ---- */
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)descriptor
                                                  error:(NSError **)error {
+    if (error) *error = nil;
     return (id<MTLBinaryArchive>)[[RDNA4BinaryArchive alloc] initWithDevice:self descriptor:descriptor error:error];
 }
 
 - (id)newArchiveWithURL:(NSURL *)url error:(NSError **)error {
+    if (error) *error = nil;
 #if __has_include(<Metal/MTL4Archive.h>)
     if (@available(macOS 26.0, *)) {
         return rdna4_mtl4_archive_new(self, url, error);
@@ -1708,10 +1711,12 @@ static BOOL gm_nocopy_tile_pool_enabled(void) {
 }
 
 - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error {
+    if (error) *error = nil;
     return (id<MTLDynamicLibrary>)[[RDNA4DynamicLibrary alloc] initWithDevice:self library:library error:error];
 }
 
 - (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error {
+    if (error) *error = nil;
     return (id<MTLDynamicLibrary>)[[RDNA4DynamicLibrary alloc] initWithDevice:self url:url error:error];
 }
 
@@ -1740,10 +1745,12 @@ static BOOL gm_nocopy_tile_pool_enabled(void) {
 }
 
 - (id)newIOFileHandleWithURL:(NSURL *)url error:(NSError **)error {
+    if (error) *error = nil;
     return [[RDNA4IOFileHandle alloc] initWithDevice:self url:url compressionMethod:0 compressed:NO error:error];
 }
 
 - (id)newIOFileHandleWithURL:(NSURL *)url compressionMethod:(NSInteger)method error:(NSError **)error {
+    if (error) *error = nil;
     return [[RDNA4IOFileHandle alloc] initWithDevice:self url:url compressionMethod:method compressed:YES error:error];
 }
 
@@ -1756,10 +1763,12 @@ static BOOL gm_nocopy_tile_pool_enabled(void) {
 }
 
 - (id)newIOCommandQueueWithDescriptor:(id)descriptor error:(NSError **)error {
+    if (error) *error = nil;
     return [[RDNA4IOCommandQueue alloc] initWithDevice:self descriptor:descriptor error:error];
 }
 
 - (id)newLogStateWithDescriptor:(id)descriptor error:(NSError **)error {
+    if (error) *error = nil;
     return rdna4_device_new_log_state(self, descriptor, error);
 }
 
@@ -1778,6 +1787,7 @@ static BOOL gm_nocopy_tile_pool_enabled(void) {
 }
 
 - (id<MTLResidencySet>)newResidencySetWithDescriptor:(MTLResidencySetDescriptor *)desc error:(NSError **)err {
+    if (err) *err = nil;
     return (id<MTLResidencySet>)[[RDNA4ResidencySet alloc] initWithDevice:self descriptor:desc error:err];
 }
 
@@ -1840,6 +1850,7 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
 
 /* ---- Libraries (delegating to Apple Metal compiler with live hardware-keyed MSL cache) ---- */
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error {
+    if (error) *error = nil;
     if (!source) return [super newLibraryWithSource:source options:options error:error];
     if (gm_msl_has_invalid_rog_index(source)) {
         if (error) {
@@ -1911,6 +1922,7 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
 }
 
 - (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)error {
+    if (error) *error = nil;
 #if __has_include(<Metal/MTL4MachineLearningPipeline.h>) && \
     __has_include(<Metal/MTL4MachineLearningCommandEncoder.h>) && \
     __has_include(<Metal/MTL4ArgumentTable.h>) && \
@@ -1931,6 +1943,7 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
 
 /* ---- Render, Mesh, & Compute Pipelines ---- */
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {
+    if (err) *err = nil;
     rdna4_radv_open(NULL);
     return (id<MTLRenderPipelineState>)[[RDNA4RenderPipelineState alloc] initWithDevice:self descriptor:d noFallback:NO error:err];
 }
@@ -1988,6 +2001,7 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
                                                                options:(MTLPipelineOption)options
                                                             reflection:(MTLAutoreleasedRenderPipelineReflection *)refl
                                                                  error:(NSError **)err {
+    if (err) *err = nil;
     return (id<MTLRenderPipelineState>)rdna4_mesh_device_new_pipeline(self, d, (NSUInteger)options, refl, err);
 }
 
@@ -2003,6 +2017,7 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
                                                                options:(MTLPipelineOption)options
                                                             reflection:(MTLRenderPipelineReflection **)refl
                                                                  error:(NSError **)err {
+    if (err) *err = nil;
     return rdna4_tile_device_new_pipeline(self, d, (NSUInteger)options, refl, err);
 }
 
@@ -2038,6 +2053,8 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
                                                              options:(MTLPipelineOption)options
                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)refl
                                                                error:(NSError **)err {
+    /* MRC/C++ callers (e.g. Adobe Premiere Pro) pass uninitialized stack slots for &error and check `error != nil` even when pso != nil. */
+    if (err) *err = nil;
     if (refl) *refl = nil;
     id<MTLFunction> fn = d ? d.computeFunction : nil;
     if (!d || !fn) {
@@ -2085,7 +2102,7 @@ static BOOL gm_msl_has_invalid_rog_index(NSString *source) {
         NSError *xlErr = nil;
         if (!rdna4x_translate_fn_with_samples_out(fn, "kernel", computeDeadline, NULL, NULL, &xlErr)) {
             if (!rdna4_spv_lookup_raw(fn, "kernel", 0u, NULL, NULL, NULL, NULL)) {
-                if (err) *err = xlErr;
+                if (err) *err = xlErr ?: rdna4_err(62, @"compute shader translation failed");
                 return nil;
             }
         }

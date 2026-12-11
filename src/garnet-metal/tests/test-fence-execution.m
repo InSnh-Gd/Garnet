@@ -1127,6 +1127,82 @@ static void commandBufferStatusLifecycle(id<MTLDevice> device, id<MTLCommandQueu
     printf("FENCE_EXECUTION_CASE_PASS command_buffer_status_lifecycle not_enqueued=0 enqueued=1 direct_commit=ok\n");
 }
 
+static void errorOutParamClearedOnSuccess(id<MTLDevice> device, id<MTLLibrary> library) {
+    /* Pass an __autoreleasing NSError* pre-seeded with a non-NSError tagged/constant NSString
+     * so ARC does not insert a zero-initialized writeback temporary — matching MRC/C++ callers
+     * (such as Adobe Premiere Pro) that pass uninitialized stack slots for &error and check
+     * `if (error != nil)` even when the returned Metal object is non-nil. */
+    id poisonObj = [NSString stringWithUTF8String:"poison"];
+    require(poisonObj != nil, "poison string sentinel");
+
+    /* 1. Compute pipeline: descriptor+options+reflection (cold & cache hit) and function form */
+    id<MTLFunction> computeFn = [library newFunctionWithName:@"fence_increment"];
+    require(computeFn != nil, "error-clear compute function");
+    MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+    cd.computeFunction = computeFn;
+    for (int pass = 0; pass < 2; ++pass) {
+        NSError * __autoreleasing err = (NSError *)poisonObj;
+        id<MTLComputePipelineState> cps =
+            [device newComputePipelineStateWithDescriptor:cd options:0 reflection:NULL error:&err];
+        require(cps != nil && err == nil,
+                pass == 0 ? "compute descriptor cold must clear *error on success"
+                          : "compute descriptor cache hit must clear *error on success");
+    }
+    {
+        NSError * __autoreleasing err = (NSError *)poisonObj;
+        id<MTLComputePipelineState> cps =
+            [device newComputePipelineStateWithFunction:computeFn error:&err];
+        require(cps != nil && err == nil, "compute function must clear *error on success");
+    }
+
+    /* 2. Render pipeline */
+    {
+        MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+        rd.vertexFunction = [library newFunctionWithName:@"fence_fullscreen_vs"];
+        rd.fragmentFunction = [library newFunctionWithName:@"fence_solid_fs"];
+        rd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        NSError * __autoreleasing err = (NSError *)poisonObj;
+        id<MTLRenderPipelineState> rps =
+            [device newRenderPipelineStateWithDescriptor:rd error:&err];
+        require(rps != nil && err == nil, "render descriptor must clear *error on success");
+    }
+
+    /* 3. Library compilation (cold & memory/disk cache hit) */
+    NSString *msl = @"#include <metal_stdlib>\nusing namespace metal;\n"
+                     "kernel void garnet_err_clear_k(device uint *p [[buffer(0)]]) { p[0] = 1u; }\n";
+    for (int pass = 0; pass < 2; ++pass) {
+        NSError * __autoreleasing err = (NSError *)poisonObj;
+        id<MTLLibrary> lib = [device newLibraryWithSource:msl options:nil error:&err];
+        require(lib != nil && err == nil,
+                pass == 0 ? "library source cold must clear *error on success"
+                          : "library source cache hit must clear *error on success");
+    }
+
+    /* 4. Binary archive creation & addComputePipelineFunctions */
+    {
+        MTLBinaryArchiveDescriptor *bad = [MTLBinaryArchiveDescriptor new];
+        NSError * __autoreleasing err = (NSError *)poisonObj;
+        id<MTLBinaryArchive> ba = [device newBinaryArchiveWithDescriptor:bad error:&err];
+        require(ba != nil && err == nil, "binary archive init must clear *error on success");
+        err = (NSError *)poisonObj;
+        BOOL added = [ba addComputePipelineFunctionsWithDescriptor:cd error:&err];
+        require(added && err == nil, "binary archive addCompute must clear *error on success");
+    }
+
+    /* 5. Residency set */
+    if (@available(macOS 15.0, *)) {
+        if ([device respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) {
+            MTLResidencySetDescriptor *rsd = [MTLResidencySetDescriptor new];
+            rsd.initialCapacity = 4;
+            NSError * __autoreleasing err = (NSError *)poisonObj;
+            id<MTLResidencySet> rs = [device newResidencySetWithDescriptor:rsd error:&err];
+            require(rs != nil && err == nil, "residency set must clear *error on success");
+        }
+    }
+
+    printf("FENCE_EXECUTION_CASE_PASS error_out_param_cleared compute=ok render=ok library=ok archive=ok residency=ok\n");
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc < 3 || argc > 4 || (argc == 4 && strcmp(argv[3], "--stress-only") != 0)) {
@@ -1168,6 +1244,7 @@ int main(int argc, const char *argv[]) {
         sparseAndMtl4TensorCompletionStress(device, q1, q2, library);
         spiContractVerification(device, q1);
         commandBufferStatusLifecycle(device, q1);
+        errorOutParamClearedOnSuccess(device, library);
         printf("FENCE_EXECUTION_PASS real GPU data dependencies path=%s\n", argv[2]);
         _exit(0);
     }

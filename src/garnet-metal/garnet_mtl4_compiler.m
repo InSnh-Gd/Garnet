@@ -422,6 +422,7 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
     return [_archive serializeToURL:url error:error];
 }
 - (nullable NSData *)serializeAsPipelinesScriptWithError:(NSError **)error {
+    if (error) *error = nil;
     return [_archive rdna4SerializePipelinesScriptWithError:error];
 }
 @end
@@ -444,6 +445,7 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
 }
 
 - (nullable id<MTLLibrary>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)descriptor error:(NSError **)error {
+    if (error) *error = nil;
     NSString *source = descriptor.source;
     if (!source.length) return rdna4_mtl4_compile_error(error, @"Metal 4 library requires source");
     id<MTLLibrary> library = [_device newLibraryWithSource:source options:descriptor.options error:error];
@@ -464,6 +466,7 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
 - (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)descriptor
     dynamicLinkingDescriptor:(nullable MTL4PipelineStageDynamicLinkingDescriptor *)link
     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
+    if (error) *error = nil;
     NSUInteger legacyOpts = 0;
     if (!rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts))
         return rdna4_mtl4_compile_error(error, @"Metal 4 shader validation is unavailable");
@@ -509,6 +512,7 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)descriptor
     dynamicLinkingDescriptor:(nullable MTL4RenderPipelineDynamicLinkingDescriptor *)link
     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
+    if (error) *error = nil;
     NSUInteger legacyOpts = 0;
     if (!rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts))
         return rdna4_mtl4_compile_error(error, @"Metal 4 shader validation is unavailable");
@@ -615,6 +619,7 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
 
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)descriptor
     pipeline:(id<MTLRenderPipelineState>)pipeline error:(NSError **)error {
+    if (error) *error = nil;
     NSUInteger legacyOpts = 0;
     if (!rdna4_mtl4_pipeline_options(descriptor.options, &legacyOpts))
         return rdna4_mtl4_compile_error(error, @"Metal 4 shader validation is unavailable");
@@ -673,6 +678,7 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
 }
 - (nullable id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor
     compilerTaskOptions:(nullable MTL4CompilerTaskOptions *)options error:(NSError **)error {
+    if (error) *error = nil;
     const MTL4BinaryFunctionOptions allowedOpts = MTL4BinaryFunctionOptionNone | MTL4BinaryFunctionOptionPipelineIndependent;
     if (!descriptor.name.length || (descriptor.options & ~allowedOpts) != 0)
         return rdna4_mtl4_compile_error(error, @"Metal 4 binary compilation requires a name and supported options");
@@ -697,6 +703,7 @@ static NSArray<id<MTLBinaryArchive>> * _Nullable rdna4_mtl4_lookup_archives(
 }
 - (nullable id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)descriptor
     error:(NSError **)error {
+    if (error) *error = nil;
 #if __has_include(<Metal/MTL4MachineLearningPipeline.h>) && __has_include(<Metal/MTL4MachineLearningCommandEncoder.h>)
     return rdna4_mtl4_ml_pipeline_new(_device, descriptor, error);
 #else
@@ -767,6 +774,7 @@ GARNET_INTERNAL id _Nullable rdna4_mtl4_archive_new(id device, NSURL * _Nullable
 
 @implementation GarnetDevice (GarnetMetal4Compiler)
 - (nullable id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor error:(NSError **)error API_AVAILABLE(macos(26.0)) {
+    if (error) *error = nil;
     if (!rdna4_mtl4_commands_available(error)) return nil;
     RDNA4MTL4PipelineDataSetSerializer *serializer = nil;
     if (descriptor.pipelineDataSetSerializer) {
@@ -780,6 +788,7 @@ GARNET_INTERNAL id _Nullable rdna4_mtl4_archive_new(id device, NSURL * _Nullable
 #if __has_include(<Metal/MTL4PipelineDataSetSerializer.h>)
 - (nullable id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(MTL4PipelineDataSetSerializerDescriptor *)descriptor
                                                                                    error:(NSError **)error API_AVAILABLE(macos(26.0)) {
+    if (error) *error = nil;
     if (!rdna4_mtl4_commands_available(error)) return nil;
     return (id<MTL4PipelineDataSetSerializer>)[[RDNA4MTL4PipelineDataSetSerializer alloc] initWithDevice:(id<MTLDevice>)self
                                                                                              descriptor:descriptor
@@ -1033,6 +1042,7 @@ static id _Nullable rdna4_tensor_error(NSError **error, MTLTensorError code, NSS
     return [(id<MTLDevice>)self heapBufferSizeAndAlignWithLength:layout.bytes options:descriptor.resourceOptions];
 }
 - (nullable id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor error:(NSError **)error API_AVAILABLE(macos(26.0)) {
+    if (error) *error = nil;
     if (!rdna4_mtl4_commands_available(error)) return nil;
     rdna4_tensor_layout layout;
     if (descriptor.strides || !rdna4_mtl4_tensor_layout(descriptor, &layout))
@@ -1047,6 +1057,7 @@ static id _Nullable rdna4_tensor_error(NSError **error, MTLTensorError code, NSS
 @implementation RDNA4Buffer (GarnetMetal4Tensor)
 - (nullable id<MTLTensor>)newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor offset:(NSUInteger)offset
                                           error:(NSError **)error API_AVAILABLE(macos(26.0)) {
+    if (error) *error = nil;
     if (!rdna4_mtl4_commands_available(error)) return nil;
     rdna4_tensor_layout layout;
     const NSUInteger length = [self length];

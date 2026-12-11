@@ -3190,7 +3190,8 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
                 };
                 const uint64_t waitNs = rdna4_is_ws() ? UINT64_C(5000000000) : UINT64_C(30000000000);
                 VkResult ewr = RDNA4R.coreDev.vk.wait_semaphores(RDNA4R.dev, &ewi, waitNs);
-                if (ewr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, ewr);
+                if (ewr == VK_SUCCESS) _core.ext_wait_count = 0u;
+                else if (ewr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(self, ewr);
             }
             VkSemaphore azSem = VK_NULL_HANDLE;
             uint64_t azVal = 0ull;
@@ -3482,7 +3483,7 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
         }
     }
 
-    if (_core.ext_wait_count > 0u && ![self rdna4DrainExtWaitsCpu]) {
+    if (!_hasPm4Submit && _core.ext_wait_count > 0u && ![self rdna4DrainExtWaitsCpu]) {
         [self rdna4Fail:rdna4_err(52, @"external timeline wait on empty command buffer failed")];
         rdna4_event_fail_signals(_pendingEventSignals);
         gm_cb_signal_available(self);
@@ -3958,8 +3959,8 @@ static BOOL gm_cb_commit_and_hold_allowed(void) {
         atomic_load_explicit(&_heldOnQueue, memory_order_acquire),
         _presentDrawables.count > 0u,
         _eventSegments.count > 0u,
-        _pendingEventSignals.count > 0u,
-        _pendingEventWaits.count > 0u,
+        (_pendingEventSignals.count > 0u || _fenceUpdates.count > 0u),
+        (_pendingEventWaits.count > 0u || _fenceWaits.count > 0u),
         _scheduledHandlers.count > 0u,
         _completedHandlers.count > 0u,
         hasIosWrite ? true : false);

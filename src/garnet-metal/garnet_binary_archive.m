@@ -437,6 +437,7 @@ static BOOL rdna4_ba_decode_meta(NSData *raw, NSDictionary **outMeta, NSError **
 
 @implementation RDNA4BinaryArchive
 - (instancetype)initWithDevice:(id)dev descriptor:(MTLBinaryArchiveDescriptor *)descriptor error:(NSError **)error {
+    if (error) *error = nil;
     self = [super init];
     if (!self) return nil;
     if (!dev || !descriptor) {
@@ -643,6 +644,7 @@ RDNA4_DNR(RDNA4BinaryArchive)
 }
 
 - (BOOL)addComputePipelineFunctionsWithDescriptor:(MTLComputePipelineDescriptor *)descriptor error:(NSError **)error {
+    if (error) *error = nil;
     if (!descriptor || !descriptor.computeFunction) {
         if (error) *error = rdna4_ba_err(MTLBinaryArchiveErrorUnexpectedElement,
             @"addComputePipelineFunctionsWithDescriptor: requires a descriptor with computeFunction", nil);
@@ -703,6 +705,7 @@ RDNA4_DNR(RDNA4BinaryArchive)
 }
 
 - (BOOL)addRenderPipelineFunctionsWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error {
+    if (error) *error = nil;
     if (!descriptor || !descriptor.vertexFunction) {
         if (error) *error = rdna4_ba_err(MTLBinaryArchiveErrorUnexpectedElement,
             @"addRenderPipelineFunctionsWithDescriptor: requires a descriptor with vertexFunction", nil);
@@ -791,6 +794,7 @@ RDNA4_DNR(RDNA4BinaryArchive)
 }
 
 - (BOOL)addFunctionWithDescriptor:(MTLFunctionDescriptor *)descriptor library:(id<MTLLibrary>)library error:(NSError **)error {
+    if (error) *error = nil;
     if (!descriptor || !library || !descriptor.name.length) {
         if (error) *error = rdna4_ba_err(MTLBinaryArchiveErrorUnexpectedElement,
             @"addFunctionWithDescriptor:library:error: requires a non-nil library and named MTLFunctionDescriptor", nil);
@@ -836,6 +840,7 @@ RDNA4_DNR(RDNA4BinaryArchive)
 }
 
 - (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
+    if (error) *error = nil;
     if (!url || !url.isFileURL || !url.path.length) {
         if (error) *error = rdna4_ba_err(MTLBinaryArchiveErrorInvalidFile,
             @"serializeToURL: requires a non-empty file URL", nil);

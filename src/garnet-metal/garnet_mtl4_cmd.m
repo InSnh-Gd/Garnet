@@ -1717,6 +1717,7 @@ GARNET_INTERNAL BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullab
 
 - (nullable id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor *)descriptor
     error:(NSError **)error API_AVAILABLE(macos(26.0)) {
+    if (error) *error = nil;
     if (!rdna4_mtl4_commands_available(error)) return nil;
     const NSUInteger count = descriptor.count;
     if (descriptor.type != MTL4CounterHeapTypeTimestamp || !count || count > UINT32_MAX) {
@@ -1735,6 +1736,7 @@ GARNET_INTERNAL BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullab
 
 - (nullable id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(nonnull MTL4CommandAllocatorDescriptor *)descriptor
                                                                  error:(NSError * _Nullable * _Nullable)error API_AVAILABLE(macos(26.0)) {
+    if (error) *error = nil;
     if (!rdna4_mtl4_commands_available(error)) return nil;
     id<MTL4CommandAllocator> allocator = [[RDNA4MTL4CommandAllocator alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
     if (!allocator && error) *error = rdna4_err(1, @"Cannot create Metal 4 Vulkan command pool");
@@ -1753,6 +1755,7 @@ GARNET_INTERNAL BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullab
 
 - (nullable id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor *)descriptor
     error:(NSError * _Nullable * _Nullable)error API_AVAILABLE(macos(26.0)) {
+    if (error) *error = nil;
     if (!rdna4_mtl4_commands_available(error)) return nil;
     id<MTL4CommandQueue> queue = [[RDNA4MTL4CommandQueue alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor];
     if (!queue && error) *error = rdna4_err(1, @"Cannot create Metal 4 command queue");
@@ -1761,6 +1764,7 @@ GARNET_INTERNAL BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullab
 
 - (nullable id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(nonnull MTL4ArgumentTableDescriptor *)descriptor
                                                          error:(NSError * _Nullable * _Nullable)error API_AVAILABLE(macos(26.0)) {
+    if (error) *error = nil;
     if (!rdna4_mtl4_commands_available(error)) return nil;
     return [[RDNA4MTL4ArgumentTable alloc] initWithDevice:(id<MTLDevice>)self descriptor:descriptor error:error];
 }
