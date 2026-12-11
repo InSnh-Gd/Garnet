@@ -3,6 +3,7 @@
 #include "amdgpu_gmc.h"
 #include "amdgpu_smu.h"
 #include "nbif_v6_3_1.h"
+#include "sdma_gcr.h"
 
 #include <array>
 #include <cstdio>
@@ -135,14 +136,51 @@ int main() {
 
     auto &timed = sdma.instance[0];
     dev.bar2Size = bar2.size();
+
+    // Pre-validation & savedWptr rollback on mid-batch error (zero orphaned ring packets).
+    {
+        auto rollbackInst = timed;
+        rollbackInst.wptr = 7u;
+        ring.fill(0x55555555u);
+        const SDMALinearCopyOp badZeroOps[2] = {
+            { 0x10000u, 0x14000u, 64u },
+            { 0x18000u, 0x1C000u, 0u },
+        };
+        check(sdma_copy_linear_batch(dev, rollbackInst, badZeroOps, 2u, 0) == kIOReturnBadArgument &&
+                  rollbackInst.wptr == 7u && ring[7] == 0x55555555u,
+              "sdma_copy_linear_batch pre-validates zero byte_count before mutating ring or wptr");
+
+        const SDMALinearCopyOp badMaxOps[2] = {
+            { 0x10000u, 0x14000u, 64u },
+            { 0x18000u, 0x1C000u, kSDMACopyLinearMaxBytes + 1u },
+        };
+        check(sdma_copy_linear_batch(dev, rollbackInst, badMaxOps, 2u, 0) == kIOReturnBadArgument &&
+                  rollbackInst.wptr == 7u && ring[7] == 0x55555555u,
+              "sdma_copy_linear_batch pre-validates oversize byte_count before mutating ring or wptr");
+
+        // Force mid-chunk write failure after 8-DW COPY_LINEAR succeeds (wptr near u64>>2 cap -> GCR fails).
+        const uint64_t nearCapWptr = (UINT64_MAX >> 2) - 10ull;
+        rollbackInst.wptr = nearCapWptr;
+        const SDMALinearCopyOp validOp[1] = {
+            { 0x10000u, 0x14000u, 64u },
+        };
+        check(sdma_copy_linear_batch(dev, rollbackInst, validOp, 1u, 0) == kIOReturnNoSpace &&
+                  rollbackInst.wptr == nearCapWptr,
+              "sdma_copy_linear_batch restores savedWptr on mid-chunk ring write failure");
+        ring.fill(0u);
+    }
+
     timed.wptr = 0;
     const auto timedOut = sdma_copy_linear_test(dev, timed, 0x10000u, 0x14000u, 4, 0);
     check(timedOut == kIOReturnTimeout, "a kicked copy without a writeback fence times out");
     const uint32_t copyHdr = SDMA_PKT_HEADER_OP(SDMA_OP_COPY) |
                              SDMA_PKT_HEADER_SUB_OP(SDMA_SUBOP_COPY_LINEAR) |
                              SDMA_PKT_HEADER_CPV(1);
-    check(ring[0] == copyHdr && ring[1] == 3u && ring[11] == 0xDEC0FFEEu && timed.wptr == 12u,
-          "Queue0 linear copy stages lean 12-DW copy+fence without in-ring HDP stalls");
+    const uint32_t gcrCntl = (ring[10] >> 16) | ((ring[11] & 0x7u) << 16);
+    check(ring[0] == copyHdr && ring[1] == 3u &&
+              ring[8] == RDNA4_SDMA_OP_GCR_REQ && gcrCntl == RDNA4_SDMA_GCR_CNTL &&
+              ring[16] == 0xDEC0FFEEu && timed.wptr == 17u,
+          "Queue0 linear copy stages 17-DW copy+GCR_REQ(GL2 WB/INV)+fence without in-ring HDP stalls");
     check(!sdma_doorbells_proven(dev, sdma) && sdma_ring_write(dev, timed, packet, 2) == 0,
           "a missing fence revokes admission and prevents reuse of the ring");
 

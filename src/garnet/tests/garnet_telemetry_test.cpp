@@ -102,18 +102,28 @@ static void test_smu_decode_and_fallbacks() {
     expect(empty.device_util_pct == 100u,
            "ring-busy fallback does not overwrite already-valid utilization");
 
-    // Atomic VRAM + sysmem snapshot across both 16 GiB and 32 GiB topologies.
+    // Atomic VRAM + sysmem snapshot across both 16 GiB and 32 GiB topologies:
+    // boot/firmware reserves (~856 MiB outside vram_alloc + vram_alloc_hi) must NOT
+    // be billed as live vram_used_bytes.
     for (uint64_t totalVram : { 16ull << 30, 32ull << 30 }) {
+        const uint64_t reserveB = 856ull << 20;
+        const uint64_t poolTotal = totalVram - reserveB;
+        const uint64_t usedB = 2ull << 30;
+        const uint64_t freeB = poolTotal - usedB;
         GarnetTelemetryV2 mem {};
-        const uint64_t freeB = totalVram - (3ull << 30);
-        apply_memory_snapshot(&mem, true, totalVram, freeB, 2ull << 30, true, 512ull << 20);
+        apply_memory_snapshot(&mem, true, totalVram, freeB, usedB, true, 512ull << 20);
         expect_u("vram_free_bytes", mem.vram_free_bytes, freeB);
-        expect_u("vram_used_bytes == real - free", mem.vram_used_bytes, 3ull << 30);
-        expect_u("vram_used + vram_free == real", mem.vram_used_bytes + mem.vram_free_bytes, totalVram);
+        expect_u("vram_used_bytes == poolUsed (excludes boot/fw reserve)", mem.vram_used_bytes, usedB);
+        expect_u("vram_used + vram_free == poolTotal", mem.vram_used_bytes + mem.vram_free_bytes, poolTotal);
         expect_u("sys_used_bytes", mem.sys_used_bytes, 512ull << 20);
         expect((mem.valid_mask & (GARNET_TELEM2_VRAM_FREE | GARNET_TELEM2_VRAM_USED | GARNET_TELEM2_SYS_USED)) ==
                (GARNET_TELEM2_VRAM_FREE | GARNET_TELEM2_VRAM_USED | GARNET_TELEM2_SYS_USED),
                "memory valid bits set");
+
+        GarnetTelemetryV2 idle {};
+        apply_memory_snapshot(&idle, true, totalVram, poolTotal, 0ull, true, 0ull);
+        expect_u("idle vram_used_bytes == 0 despite reserve gap", idle.vram_used_bytes, 0ull);
+        expect_u("idle vram_free_bytes == poolTotal", idle.vram_free_bytes, poolTotal);
     }
 }
 

@@ -265,7 +265,8 @@ void telemetry_v2_sync_vram(const BringupContext *ctx) {
 		if (span > largestFree) largestFree = span;
 	}
 	const uint64_t slabFree = __atomic_load_n(&gMemSlabFree, __ATOMIC_RELAXED);
-	telemetry_v2_update_vram(ctx->gmc.real_vram_size, poolFree + slabFree, poolUsed);
+	const uint64_t effUsed = (poolUsed >= slabFree) ? (poolUsed - slabFree) : 0ull;
+	telemetry_v2_update_vram(ctx->gmc.real_vram_size, poolFree + slabFree, effUsed);
 	__atomic_store_n(&gMemLargestFree, largestFree, __ATOMIC_RELAXED);
 }
 

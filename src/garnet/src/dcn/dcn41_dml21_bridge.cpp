@@ -35,6 +35,16 @@ bool validStream(const Stream &stream) {
 	if (stream.link == Link::HdmiTmds)
 		return !stream.lanes && !stream.dscBppX16 && !stream.dscSlices &&
 		       stream.pixelKHz * stream.bpc <= 600000u * 8u;
+	if (stream.link == Link::HdmiFrl) {
+		if (stream.lanes != 0u) return false;
+		const uint32_t bitsPerPixelX16 = stream.dscBppX16 ? stream.dscBppX16 : stream.bpc * 48u;
+		constexpr uint64_t kMaxFrlPayloadKbps = (48000000ULL * 16ULL * 97ULL) / 1800ULL;
+		if (uint64_t{stream.pixelKHz} * bitsPerPixelX16 > kMaxFrlPayloadKbps * 16ULL) return false;
+		if (!stream.dscBppX16) return stream.dscSlices == 0u;
+		return stream.dscBppX16 >= 128u && stream.dscBppX16 <= 256u &&
+		       (stream.dscSlices == 1u || stream.dscSlices == 2u || stream.dscSlices == 4u || stream.dscSlices == 8u) &&
+		       stream.hActive >= stream.dscSlices * 2u && stream.hActive % stream.dscSlices == 0u;
+	}
 	constexpr uint32_t laneKbps[] = {0, 2700000u, 5400000u, 8100000u, 10000000u, 13500000u, 20000000u, 1620000u};
 	static_assert(sizeof(laneKbps) / sizeof(laneKbps[0]) == static_cast<unsigned>(Link::DpRbr) + 1u);
 	const unsigned link = static_cast<unsigned>(stream.link);

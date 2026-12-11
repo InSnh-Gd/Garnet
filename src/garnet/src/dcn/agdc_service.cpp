@@ -350,15 +350,25 @@ uint32_t agdc_vendor(void *self, uint32_t cmd, unsigned long *in, unsigned long 
         const uint32_t nfb = (ep > 0u) ? agdc_collect_fbs(fbs, dispIdx) : 0u;
         uint32_t w = 0u, h = 0u;
         uint64_t sw = 0ull, sh = 0ull, stride = 0ull, bytes = 0ull;
+        rdna4_agdc_port_state epState {};
+        int isPrimary = 1;
         if (ep > 0u && ep < nfb && dispIdx[ep] > 0u &&
             GarnetDisplayNub::activeRegionForIndex(dispIdx[ep], &sw, &sh, &stride, &bytes) &&
             sw > 0ull && sh > 0ull) {
+            isPrimary = 0;
             w = static_cast<uint32_t>(sw);
             h = static_cast<uint32_t>(sh);
+            (void)rdna4dcn::querySecondaryAgdcPortState(dispIdx[ep], &epState);
         } else {
+            if (ep > 0u) {
+                isPrimary = 0;
+            } else {
+                epState = agdc_snapshot_primary_state();
+            }
             agdc_endpoint(&w, &h);
         }
-        kr = rdna4_agdc_fill_pipeline_caps(outBytes, len, w, h) ? 0xe00002c2u : 0u;
+        const uint32_t pixFmts = rdna4_agdc_plane0_pixel_formats(isPrimary, &epState);
+        kr = rdna4_agdc_fill_pipeline_caps_ex(outBytes, len, w, h, pixFmts) ? 0xe00002c2u : 0u;
         if (kr) gAg.badLen++;
     } else {
         // Selectors such as 0x0003 and 0x2001 are not implemented by AMDRadeonX6000 either;

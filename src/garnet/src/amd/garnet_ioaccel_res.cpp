@@ -3211,7 +3211,8 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
     b.mc           = sn.gpu_mc;
     b.size         = sn.size;
     b.flags        = RDNA4N_GEM_VRAM_CLEARED | RDNA4N_GEM_VM_ALWAYS_VALID;
-    b.sharedVramBo = sn.bo; // Ownership of +1 ref transfers to Session BO slot.
+    retain_bo(sn.bo);       // Keep +1 ref across post-unlock gResRegLock readback (IOUserClientDefaultLocking=false).
+    b.sharedVramBo = sn.bo; // Ownership of original +1 ref transfers to Session BO slot.
     IOLockUnlock(s->lock);
 
     {
@@ -3224,6 +3225,7 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         out->synced_seed        = sn.bo->last_synced_seed;
         out->status             = RDNA4N_IOACCEL_RES_OK;
     }
+    release_bo_internal(sn.bo, n1c_hung());
     return kIOReturnSuccess;
 }
 

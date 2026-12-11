@@ -1054,17 +1054,36 @@ void test_format_conversion_and_transition_guard(Suite &s) {
     s.check(l10r_to_bgra8(0xC00003FFu) == 0xFF0000FFu, "l10r_to_bgra8 pure blue");
     s.check(l10r_to_bgra8(0xFFFFFFFFu) == 0xFFFFFFFFu, "l10r_to_bgra8 pure white");
 
-    // 2. Format admission matrix.
+    // 2. Format admission matrix (including pure-integer 'RGhA' fallback).
     s.check(copy_op_for_formats(kFmtBGRA, kPlaneFmtARGB8888) == kCopyRaw &&
             copy_op_for_formats(kFmtL10R, kPlaneFmtARGB2101010) == kCopyRaw &&
             copy_op_for_formats(kFmtBGRA, kPlaneFmtARGB2101010) == kCopyBgraToL10r &&
-            copy_op_for_formats(kFmtL10R, kPlaneFmtARGB8888) == kCopyL10rToBgra,
-            "copy_op_for_formats routes matching and cross-depth BGRA/l10r pairs");
+            copy_op_for_formats(kFmtL10R, kPlaneFmtARGB8888) == kCopyL10rToBgra &&
+            copy_op_for_formats(kFmtRGhA, kPlaneFmtARGB8888) == kCopyRghaToBgra &&
+            copy_op_for_formats(kFmtRGhA, kPlaneFmtARGB2101010) == kCopyRghaToL10r,
+            "copy_op_for_formats routes BGRA, l10r, and RGhA onto 8-bit and 10-bit planes");
     s.check(copy_op_for_formats(kFmtBGRA, 0u) == kCopyReject &&
             copy_op_for_formats(kFmtBGRA, 14u) == kCopyReject &&
-            copy_op_for_formats(0x52476841u, kPlaneFmtARGB2101010) == kCopyReject &&
             copy_op_for_formats(0x77333072u, kPlaneFmtARGB2101010) == kCopyReject,
             "copy_op_for_formats fails closed on unknown plane or surface formats");
+    s.check(source_admitted(0ull, 1u, kFmtRGhA, 8u, kPlaneFmtARGB8888) &&
+            source_admitted(0ull, 1u, kFmtRGhA, 8u, kPlaneFmtARGB2101010) &&
+            !source_admitted(0ull, 1u, kFmtRGhA, 4u, kPlaneFmtARGB2101010) &&
+            !source_admitted(0ull, 1u, kFmtBGRA, 8u, kPlaneFmtARGB8888),
+            "source_admitted enforces exact bpe=8 for RGhA and bpe=4 for BGRA/l10r");
+    // Pure integer FP16 decoder edge cases (0.0, 0.5, 1.0, >1.0, negative, NaN, +Inf).
+    s.check(fp16_to_unorm16(0x0000u) == 0u &&
+            fp16_to_unorm16(0x8000u) == 0u &&
+            fp16_to_unorm16(0xBC00u) == 0u &&
+            fp16_to_unorm16(0x7E00u) == 0u &&
+            fp16_to_unorm16(0x3800u) == 32768u &&
+            fp16_to_unorm16(0x3C00u) == 65535u &&
+            fp16_to_unorm16(0x4000u) == 65535u &&
+            fp16_to_unorm16(0x7C00u) == 65535u,
+            "fp16_to_unorm16 handles 0, -0, neg, NaN, 0.5, 1.0, 2.0, +Inf in pure integer");
+    s.check(rgha_to_bgra8(0x3C00u, 0x0000u, 0x3800u, 0x3C00u) == 0xFFFF0080u &&
+            rgha_to_l10r(0x3C00u, 0x0000u, 0x3C00u, 0x3C00u) == 0xFFF003FFu,
+            "rgha_to_bgra8 and rgha_to_l10r pack exact channels");
 
     MockEnv env;
     env.setupDefaultObjects();
@@ -1144,10 +1163,45 @@ void test_format_conversion_and_transition_guard(Suite &s) {
             env.lastPerfReason == kPfFormat && env.consoleWrites == writesBefore,
             "unknown live plane format fails closed with kPfFormat");
     env.primaryPlaneFmt = kPlaneFmtARGB2101010;
-    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, 0x52476841u); // 'RGhA'
+    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, 0x77333072u); // 'w30r'
     s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
             env.lastPerfReason == kPfFormat && env.consoleWrites == writesBefore,
-            "unsupported source format ('RGhA') fails closed with kPfFormat");
+            "unsupported source format ('w30r') fails closed with kPfFormat");
+    // 'RGhA' with wrong bpe=4 fails closed with kPfFormat.
+    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfFormat && env.consoleWrites == writesBefore,
+            "RGhA with mismatched bpe=4 fails closed with kPfFormat");
+
+    // 8. Pure-integer 'RGhA' (bpe=8) fallback converts cleanly onto both 10-bit and 8-bit planes.
+    const uint64_t rghaSrcAddr = 0xFFFFFF8000300000ull;
+    const uint64_t rghaBpr = static_cast<uint64_t>(env.consoleW) * 8ull;
+    const uint64_t rghaBytes = rghaBpr * static_cast<uint64_t>(env.consoleH);
+    env.mem.alloc(rghaSrcAddr, rghaBytes);
+    uint8_t *rghaSrc = env.mem.locate(rghaSrcAddr, rghaBytes);
+    const uint16_t rghaPx[4] = { 0x3C00u, 0x0000u, 0x3C00u, 0x3C00u }; // R=1, G=0, B=1, A=1
+    const size_t totalRghaPx = static_cast<size_t>(env.consoleW) * static_cast<size_t>(env.consoleH);
+    for (size_t i = 0u; i < totalRghaPx; ++i) {
+        std::memcpy(rghaSrc + i * 8u, rghaPx, 8u);
+    }
+    env.srcAddr = rghaSrcAddr;
+    env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtRGhA);
+    env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 8u);
+    env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, rghaBpr);
+    env.mem.wr<uint64_t>(env.resAddr + kResBpr, rghaBpr);
+    env.mem.wr<uint64_t>(env.smAddr + kSmLen, rghaBytes);
+    std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+    env.primaryPlaneFmt = kPlaneFmtARGB2101010;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied && readConsolePx(0u) == 0xFFF003FFu &&
+            readConsolePx(totalRghaPx - 1u) == 0xFFF003FFu,
+            "RGhA (bpe=8) onto fmt=10 plane converts cleanly in pure integer");
+    std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
+    env.primaryPlaneFmt = kPlaneFmtARGB8888;
+    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
+            env.lastPerfReason == kPfCopied && readConsolePx(0u) == 0xFFFF00FFu &&
+            readConsolePx(totalRghaPx - 1u) == 0xFFFF00FFu,
+            "RGhA (bpe=8) onto fmt=8 plane converts cleanly in pure integer");
 }
 
 void test_adopt_mismatch_retry(Suite &s) {

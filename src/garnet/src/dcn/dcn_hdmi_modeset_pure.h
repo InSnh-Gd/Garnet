@@ -1065,6 +1065,12 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 	rdna4det::CrbPlan crb {};
 	const bool programCrb = resizeActive && effGeom->detSegsPrimary > 0u;
 	if (resizeActive) {
+		if (!programCrb || !effGeom->hubpRegsPrimary || !effGeom->ttuPrimary) {
+			res.status = HdmiSwitchStatus::ResizeFailed;
+			res.failSubstage = HdmiFailSubstage::ResizeCrbPlan;
+			res.crbStatus = rdna4det::kSkippedBudget;
+			return res;
+		}
 		rdna4modeset::captureResizeSnapshot(rio, route.otg, snap.optcDataSrc, &resizeSnap, primaryPipe);
 		if (!resizeSnap.valid) {
 			res.status = HdmiSwitchStatus::SnapshotFailed;
@@ -1328,6 +1334,13 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &hw,
 			(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0MasterLock + otgOff, 0u);
 			(void)waitOtgMask(rdna4modeset::kSeg2Otg0PipeUpd,
 			                  rdna4modeset::kOtgUpdatePendingMask, 0u, 50000u);
+			if (!locked) {
+				// Always unblank DPG on rollback even if OTG_MASTER_UPDATE_LOCK timed out.
+				const uint32_t dpgVal = (resizeSnap.dpgCtrl != 0xFFFFFFFFu) ? resizeSnap.dpgCtrl : 0u;
+				(void)rdna4modeset::resizeWr(
+				    rio, 2u, rdna4modeset::kSeg2Dpg0Control + primaryPipe * rdna4modeset::kSeg2DpgStride,
+				    dpgVal);
+			}
 			if (resizeSnap.otgGlobalCtrl2 != 0xFFFFFFFFu) {
 				(void)safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0GlobalCtrl2 + otgOff, resizeSnap.otgGlobalCtrl2);
 			}

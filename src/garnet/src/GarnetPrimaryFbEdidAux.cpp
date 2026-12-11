@@ -633,6 +633,7 @@ void AMDGarnetPrimaryFramebuffer::publishTimingRangeProperty() {
     agdcSnap.colorimetry        = activeColor.colorimetry;
     agdcSnap.dynamic_range      = activeColor.dynamicRange;
     agdcSnap.dsc_bpp_x16        = fDscOn ? fDscBppX16 : 0u;
+    agdcSnap.desktop_metal_backed = desktopMetalBackedLocked() ? 1u : 0u;
     agdcSnap.max_pipes          = rdna4det::kNumPipes;
 
     if (publishRange) {

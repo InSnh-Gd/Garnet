@@ -362,6 +362,17 @@ constexpr uint32_t bofree_mapping_rc(bool multi, bool isVis, bool hasDesc, uint3
     return descRefs > 1u ? kBusy : kOk;
 }
 
+constexpr uint32_t kBoFreeFlushMaxAttempts    = 3u;
+constexpr uint32_t kDeferredReclaimMaxRetries = 4u;
+
+constexpr bool bofree_retry_flush(bool hung, bool ok, uint32_t attempt) {
+    return !hung && !ok && (attempt + 1u) < kBoFreeFlushMaxAttempts;
+}
+
+constexpr bool bofree_release_leaks(bool hung, bool waitOk, bool tlbFlushOk) {
+    return hung || !waitOk || !tlbFlushOk;
+}
+
 // ---- VRAM budget & PT accounting -------------------------------------------
 constexpr uint64_t pt_held_bytes(uint32_t nBlocks, uint32_t blockBytes) {
     return static_cast<uint64_t>(nBlocks) * static_cast<uint64_t>(blockBytes);

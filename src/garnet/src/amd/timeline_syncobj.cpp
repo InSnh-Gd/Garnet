@@ -143,6 +143,7 @@ kern_return_t TimelineSyncobjManager::init(DeviceContext &dev, GMCContext &gmc,
     totalSwCancelled_     = 0ull;
     lastResetSeqno_[0]    = 0ull;
     lastResetSeqno_[1]    = 0ull;
+    memset(sigDispatchInFlight_, 0, sizeof(sigDispatchInFlight_));
     __atomic_store_n(&inited_, true, __ATOMIC_RELEASE);
     IOLockUnlock(lock_);
 
@@ -160,6 +161,10 @@ void TimelineSyncobjManager::shutdown(DeviceContext &dev, GMCContext &gmc) {
         IOLockLock(lock_);
         __atomic_store_n(&inited_, false, __ATOMIC_SEQ_CST);
         dev_ = nullptr;
+        __atomic_fetch_add(&sigDispatchWakeToken_, 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+        IOLockWakeup(lock_, const_cast<uint32_t *>(&sigDispatchWakeToken_), /*oneThread=*/false);
+#endif
         IOLockUnlock(lock_);
     } else {
         __atomic_store_n(&inited_, false, __ATOMIC_SEQ_CST);
@@ -646,70 +651,111 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
         }
     }
 
-    // Validate & classify all dependencies under lock_.
+    // Validate & classify all dependencies under lock_. Serialize concurrent hardware
+    // RELEASE_MEM64 dispatches targeting the same timeline object so out-of-order
+    // submits (e.g. 10 and 5) can never emit backward HW writebacks or lose a valid
+    // lower signal if an in-flight higher dispatch fails.
     bool deferToSw = false;
     uint32_t waitObjIdx[RDNA4N_TIMELINE_MAX_DEPS] {};
     uint32_t waitObjId[RDNA4N_TIMELINE_MAX_DEPS] {};
     uint32_t waitRoute[RDNA4N_TIMELINE_MAX_DEPS] {};
     uint32_t sigObjIdx[RDNA4N_TIMELINE_MAX_DEPS] {};
     uint32_t sigObjId[RDNA4N_TIMELINE_MAX_DEPS] {};
+    uint32_t maxWaitDagDepth = 0u;
 
     IOLockLock(lock_);
-    if (quarantined_) {
-        IOLockUnlock(lock_);
-        return kTlKrAborted;
-    }
-    if (s3Quiesced_) {
-        IOLockUnlock(lock_);
-        return kIOReturnNotReady;
-    }
-    syncAllHwSlotsLocked();
-
-    uint32_t maxWaitDagDepth = 0u;
-    for (uint32_t i = 0u; i < view.num_waits; ++i) {
-        const uint32_t hi = garnet_timeline_find_handle(&slab_, sessionToken, waits[i].handle);
-        if (hi == GARNET_TIMELINE_SLOT_NONE) {
-            IOLockUnlock(lock_);
-            return kIOReturnNotFound;
-        }
-        const uint32_t oi = slab_.handles[hi].obj_idx;
-        waitObjIdx[i] = oi;
-        waitObjId[i]  = slab_.objs[oi].obj_id;
-        const uint32_t route = garnet_timeline_classify_wait(
-            &slab_.objs[oi], waits[i].value, wbGpuAddrOfSlot(oi) != 0ull);
-        if (route == GARNET_TL_WAIT_ABORTED) {
+    for (;;) {
+        deferToSw       = false;
+        maxWaitDagDepth = 0u;
+        if (!inited_ || quarantined_) {
             IOLockUnlock(lock_);
             return kTlKrAborted;
         }
-        waitRoute[i] = route;
-        if (route == GARNET_TL_WAIT_DEFER_SW) {
-            deferToSw = true;
-        } else if (route == GARNET_TL_WAIT_GPU_BOUNDED) {
-            if (slab_.objs[oi].dag_depth > maxWaitDagDepth) {
-                maxWaitDagDepth = slab_.objs[oi].dag_depth;
+        if (s3Quiesced_) {
+            IOLockUnlock(lock_);
+            return kIOReturnNotReady;
+        }
+        syncAllHwSlotsLocked();
+
+        for (uint32_t i = 0u; i < view.num_waits; ++i) {
+            const uint32_t hi = garnet_timeline_find_handle(&slab_, sessionToken, waits[i].handle);
+            if (hi == GARNET_TIMELINE_SLOT_NONE) {
+                IOLockUnlock(lock_);
+                return kIOReturnNotFound;
+            }
+            const uint32_t oi = slab_.handles[hi].obj_idx;
+            waitObjIdx[i] = oi;
+            waitObjId[i]  = slab_.objs[oi].obj_id;
+            const uint32_t route = garnet_timeline_classify_wait(
+                &slab_.objs[oi], waits[i].value, wbGpuAddrOfSlot(oi) != 0ull);
+            if (route == GARNET_TL_WAIT_ABORTED) {
+                IOLockUnlock(lock_);
+                return kTlKrAborted;
+            }
+            waitRoute[i] = route;
+            if (route == GARNET_TL_WAIT_DEFER_SW) {
+                deferToSw = true;
+            } else if (route == GARNET_TL_WAIT_GPU_BOUNDED) {
+                if (slab_.objs[oi].dag_depth > maxWaitDagDepth) {
+                    maxWaitDagDepth = slab_.objs[oi].dag_depth;
+                }
             }
         }
-    }
 
-    for (uint32_t i = 0u; i < view.num_signals; ++i) {
-        const uint32_t hi = garnet_timeline_find_handle(&slab_, sessionToken, sigs[i].handle);
-        if (hi == GARNET_TIMELINE_SLOT_NONE) {
-            IOLockUnlock(lock_);
-            return kIOReturnNotFound;
+        for (uint32_t i = 0u; i < view.num_signals; ++i) {
+            const uint32_t hi = garnet_timeline_find_handle(&slab_, sessionToken, sigs[i].handle);
+            if (hi == GARNET_TIMELINE_SLOT_NONE) {
+                IOLockUnlock(lock_);
+                return kIOReturnNotFound;
+            }
+            const uint32_t oi = slab_.handles[hi].obj_idx;
+            const auto &o = slab_.objs[oi];
+            if (o.poisoned) {
+                IOLockUnlock(lock_);
+                return kTlKrAborted;
+            }
+            sigObjIdx[i] = oi;
+            sigObjId[i]  = o.obj_id;
         }
-        const uint32_t oi = slab_.handles[hi].obj_idx;
-        const auto &o = slab_.objs[oi];
-        if (o.poisoned) {
+
+        // Preserve per-session FIFO ordering if this session already has an older deferred job queued.
+        if (sessionHasDeferredJobLocked(sessionToken)) {
+            deferToSw = true;
+        }
+
+        if (deferToSw) {
+            break;
+        }
+
+        bool sigBusy = false;
+        for (uint32_t i = 0u; i < view.num_signals; ++i) {
+            const uint32_t oi = sigObjIdx[i];
+            const auto &o = slab_.objs[oi];
+            if (sigs[i].value > o.signaled_value &&
+                sigs[i].value > o.pending_gpu_value &&
+                sigDispatchInFlight_[oi] != 0u) {
+                sigBusy = true;
+                break;
+            }
+        }
+        if (!sigBusy) {
+            break;
+        }
+#ifdef KERNEL
+        AbsoluteTime deadline {};
+        clock_interval_to_deadline(1000000u, kNanosecondScale, &deadline);
+        const int sr = IOLockSleepDeadline(
+            lock_, const_cast<uint32_t *>(&sigDispatchWakeToken_),
+            deadline, THREAD_ABORTSAFE);
+        if (sr == THREAD_INTERRUPTED) {
             IOLockUnlock(lock_);
             return kTlKrAborted;
         }
-        sigObjIdx[i] = oi;
-        sigObjId[i]  = o.obj_id;
-    }
-
-    // Preserve per-session FIFO ordering if this session already has an older deferred job queued.
-    if (sessionHasDeferredJobLocked(sessionToken)) {
-        deferToSw = true;
+#else
+        IOLockUnlock(lock_);
+        IOSleep(1);
+        IOLockLock(lock_);
+#endif
     }
 
     if (deferToSw) {
@@ -790,6 +836,8 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
     hwJob->num_gpu_waits = nGpuWaits;
 
     uint32_t nGpuSigs = 0u;
+    uint32_t sigReservedSlots[RDNA4N_TIMELINE_MAX_DEPS] {};
+    uint32_t sigReservedCount = 0u;
     for (uint32_t i = 0u; i < view.num_signals; ++i) {
         const auto &o = slab_.objs[sigObjIdx[i]];
         // Monotonic max() semantics: never emit a backward or redundant RELEASE_MEM64 writeback.
@@ -814,6 +862,8 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
                 ++nGpuSigs;
                 slab_.objs[sigObjIdx[i]].dispatch_pins++;
                 pinnedSlots[pinnedCount++] = sigObjIdx[i];
+                sigDispatchInFlight_[sigObjIdx[i]]++;
+                sigReservedSlots[sigReservedCount++] = sigObjIdx[i];
             }
         }
     }
@@ -827,6 +877,7 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
     tl_free(hwJob, sizeof(TimelineHardwareSubmit));
 
     bool wokeReset = false;
+    bool pumpAfterSig = false;
     IOLockLock(lock_);
     if (dkr == kIOReturnSuccess) {
         totalGpuWaitsEmitted_ += nGpuWaits;
@@ -836,6 +887,19 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
                 wokeReset = true;
             }
         }
+    }
+    for (uint32_t r = 0u; r < sigReservedCount; ++r) {
+        const uint32_t oi = sigReservedSlots[r];
+        if (oi < GARNET_TIMELINE_MAX_GLOBAL && sigDispatchInFlight_[oi] > 0u) {
+            sigDispatchInFlight_[oi]--;
+        }
+    }
+    if (sigReservedCount > 0u) {
+        __atomic_fetch_add(&sigDispatchWakeToken_, 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+        IOLockWakeup(lock_, const_cast<uint32_t *>(&sigDispatchWakeToken_), /*oneThread=*/false);
+#endif
+        pumpAfterSig = (swQueuedCount_ > 0u);
     }
     for (uint32_t p = 0u; p < pinnedCount; ++p) {
         const uint32_t oi = pinnedSlots[p];
@@ -853,6 +917,8 @@ kern_return_t TimelineSyncobjManager::submitTimeline(uint64_t sessionToken,
     IOLockUnlock(lock_);
     if (wokeReset) {
         deliverReadyWaiters();
+    }
+    if (wokeReset || pumpAfterSig) {
         pumpDeferredJobs();
     }
 
@@ -1028,6 +1094,18 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
                     break;
                 }
             }
+            for (uint32_t s = 0u; ready && s < d.num_signals; ++s) {
+                const uint32_t oi = d.signals[s].obj_idx;
+                if (oi < GARNET_TIMELINE_MAX_GLOBAL &&
+                    slab_.objs[oi].occupied &&
+                    slab_.objs[oi].obj_id == d.signals[s].obj_id &&
+                    d.signals[s].value > slab_.objs[oi].signaled_value &&
+                    d.signals[s].value > slab_.objs[oi].pending_gpu_value &&
+                    sigDispatchInFlight_[oi] != 0u) {
+                    ready = false;
+                    break;
+                }
+            }
             if (ready && d.job_id < bestId) {
                 bestId  = d.job_id;
                 bestIdx = i;
@@ -1058,6 +1136,8 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
 
         uint32_t pinnedSlots[RDNA4N_TIMELINE_MAX_DEPS * 2u] {};
         uint32_t pinnedCount = 0u;
+        uint32_t sigReservedSlots[RDNA4N_TIMELINE_MAX_DEPS] {};
+        uint32_t sigReservedCount = 0u;
         for (uint32_t w = 0u; w < chosen.num_waits; ++w) {
             const uint32_t oi = chosen.waits[w].obj_idx;
             const uint32_t route = garnet_timeline_classify_wait(
@@ -1107,6 +1187,8 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
                         ++nSigs;
                         slab_.objs[oi].dispatch_pins++;
                         pinnedSlots[pinnedCount++] = oi;
+                        sigDispatchInFlight_[oi]++;
+                        sigReservedSlots[sigReservedCount++] = oi;
                     }
                 }
             }
@@ -1144,6 +1226,18 @@ void TimelineSyncobjManager::pumpDeferredJobs() {
                     slab_.objs[oi].poisoned = true;
                 }
             }
+        }
+        for (uint32_t r = 0u; r < sigReservedCount; ++r) {
+            const uint32_t oi = sigReservedSlots[r];
+            if (oi < GARNET_TIMELINE_MAX_GLOBAL && sigDispatchInFlight_[oi] > 0u) {
+                sigDispatchInFlight_[oi]--;
+            }
+        }
+        if (sigReservedCount > 0u) {
+            __atomic_fetch_add(&sigDispatchWakeToken_, 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+            IOLockWakeup(lock_, const_cast<uint32_t *>(&sigDispatchWakeToken_), /*oneThread=*/false);
+#endif
         }
         for (uint32_t p = 0u; p < pinnedCount; ++p) {
             const uint32_t oi = pinnedSlots[p];
@@ -1352,8 +1446,10 @@ void TimelineSyncobjManager::quarantineOnHang() {
         }
     }
     __atomic_fetch_add(&waitWakeToken_, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&sigDispatchWakeToken_, 1u, __ATOMIC_RELEASE);
 #ifdef KERNEL
     IOLockWakeup(lock_, const_cast<uint32_t *>(&waitWakeToken_), /*oneThread=*/false);
+    IOLockWakeup(lock_, const_cast<uint32_t *>(&sigDispatchWakeToken_), /*oneThread=*/false);
 #endif
     IOLockUnlock(lock_);
     deliverReadyWaiters();
@@ -1363,6 +1459,10 @@ void TimelineSyncobjManager::s3Quiesce() {
     if (!inited_ || !lock_) return;
     IOLockLock(lock_);
     s3Quiesced_ = true;
+    __atomic_fetch_add(&sigDispatchWakeToken_, 1u, __ATOMIC_RELEASE);
+#ifdef KERNEL
+    IOLockWakeup(lock_, const_cast<uint32_t *>(&sigDispatchWakeToken_), /*oneThread=*/false);
+#endif
     IOLockUnlock(lock_);
 }
 

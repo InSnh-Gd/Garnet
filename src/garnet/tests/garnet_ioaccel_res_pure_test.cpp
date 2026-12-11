@@ -1148,10 +1148,13 @@ void test_vram_recycle_pool_security_and_bounds() {
 }
 
 void test_zero_quarantine_producer_wait_and_multiplane() {
-    // P1-5: SDMA zero timeout / unresolved fence quarantines VRAM range until SDMA reset/confirmed clear.
+    // P1-5: SDMA zero timeout / unresolved fence quarantines VRAM range until SDMA reset/confirmed clear
+    // (applies uniformly to both ioaccel_res and n1c_bo_create, including Full-BAR visible BOs).
     assert(should_quarantine_zero_failure(kIoTimeout, false));
+    assert(should_quarantine_zero_failure(kIoTimeout, true));
     assert(should_quarantine_zero_failure(static_cast<int32_t>(0xE00002BCu), true));
     assert(!should_quarantine_zero_failure(static_cast<int32_t>(0xE00002CDu), false));
+    assert(!should_quarantine_zero_failure(kIoSuccess, false));
 
     auto q = std::make_unique<PureVramQuarantine>();
     assert(q->push(0x8300000000ull, 0ull, 16ull << 20, 4096ull, false));

@@ -236,6 +236,12 @@ struct TimelineTestHarness {
     std::atomic<bool> enteredDeliver{ false };
     std::atomic<bool> allowDeliverExit{ false };
 
+    // Optional concurrency barrier for testing concurrent submitTimeline() while dispatchFn_ is in-flight.
+    std::atomic<bool> blockOnNextDispatch{ false };
+    std::atomic<bool> enteredDispatch{ false };
+    std::atomic<bool> allowDispatchExit{ false };
+    std::atomic<kern_return_t> blockedDispatchResult{ kIOReturnSuccess };
+
     void setup() {
         regs.assign(0x2000u, 0xDEADBEEFu);
         dev.rmmio = regs.data();
@@ -259,6 +265,17 @@ struct TimelineTestHarness {
 
     static kern_return_t dispatchCb(void *ctx, const TimelineHardwareSubmit &job, uint64_t *outSeqno) {
         auto *h = static_cast<TimelineTestHarness *>(ctx);
+        const bool wasBlocked = h->blockOnNextDispatch.exchange(false, std::memory_order_acq_rel);
+        if (wasBlocked) {
+            h->enteredDispatch.store(true, std::memory_order_release);
+            while (!h->allowDispatchExit.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            const kern_return_t forcedRc = h->blockedDispatchResult.load(std::memory_order_acquire);
+            if (forcedRc != kIOReturnSuccess) {
+                return forcedRc;
+            }
+        }
         DispatchedJob rec{};
         rec.session_token = job.session_token;
         rec.ctx_id = job.ctx_id;
@@ -618,6 +635,84 @@ static void test_timeline_monotonic_export_hol_dos_and_pm4() {
           (outMid.flags & RDNA4N_CS_TL_OUT_GPU_SIGNAL) == 0u &&
           h.jobs.back().num_gpu_sigs == 0u,
           "submitTimeline with signal <= pending_gpu_value succeeds without backward GPU WB write");
+
+    // 7. Concurrent submitTimeline(10) + submitTimeline(5) while dispatchFn_ is in-flight:
+    //    (a) When 10 succeeds, concurrent 5 waits for 10's dispatch and skips RELEASE_MEM64(5).
+    //    (b) When 10 fails dispatchFn_, concurrent 5 wakes and emits RELEASE_MEM64(5) cleanly.
+    {
+        rdna4n_timeline_create_out coutConcOk{};
+        check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &coutConcOk) == kIOReturnSuccess,
+              "create timeline for concurrent 10+5 dispatch ordering test");
+        const size_t baseJobs = h.jobs.size();
+        auto buf10 = h.buildSubmitPayload(8u, {}, { rdna4n_timeline_dep{ coutConcOk.handle, 0u, 10ull } });
+        auto buf5  = h.buildSubmitPayload(9u, {}, { rdna4n_timeline_dep{ coutConcOk.handle, 0u, 5ull } });
+
+        h.enteredDispatch.store(false, std::memory_order_release);
+        h.allowDispatchExit.store(false, std::memory_order_release);
+        h.blockedDispatchResult.store(kIOReturnSuccess, std::memory_order_release);
+        h.blockOnNextDispatch.store(true, std::memory_order_release);
+
+        kern_return_t rc10 = kIOReturnError, rc5 = kIOReturnError;
+        rdna4n_cs_timeline_out out10{}, out5{};
+        std::thread t10([&]() {
+            rc10 = h.mgr.submitTimeline(kSessA, buf10.data(), static_cast<uint32_t>(buf10.size()), &out10);
+        });
+        while (!h.enteredDispatch.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::atomic<bool> t5Done{ false };
+        std::thread t5([&]() {
+            rc5 = h.mgr.submitTimeline(kSessA, buf5.data(), static_cast<uint32_t>(buf5.size()), &out5);
+            t5Done.store(true, std::memory_order_release);
+        });
+        // Give t5 time to hit lock_ and observe sigDispatchInFlight_; it must NOT dispatch yet.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const bool t5BlockedWhileInFlight = !t5Done.load(std::memory_order_acquire);
+        h.allowDispatchExit.store(true, std::memory_order_release);
+        t10.join();
+        t5.join();
+        check(t5BlockedWhileInFlight && rc10 == kIOReturnSuccess && rc5 == kIOReturnSuccess &&
+                  (out10.flags & RDNA4N_CS_TL_OUT_GPU_SIGNAL) != 0u &&
+                  (out5.flags & RDNA4N_CS_TL_OUT_GPU_SIGNAL) == 0u &&
+                  h.jobs.size() == baseJobs + 2u &&
+                  h.jobs[baseJobs].num_gpu_sigs == 1u && h.jobs[baseJobs].sigs[0].value == 10ull &&
+                  h.jobs[baseJobs + 1u].num_gpu_sigs == 0u,
+              "concurrent submitTimeline(10) + submitTimeline(5) serializes dispatch and suppresses backward RELEASE_MEM64(5)");
+
+        // (b) Failed dispatch of 10 must roll back reservation so concurrent 5 still emits RELEASE_MEM64(5).
+        rdna4n_timeline_create_out coutConcFail{};
+        check(h.mgr.create(kSessA, 501u, rdna4n_timeline_create_in{ 0ull, 0u, 0u }, &coutConcFail) == kIOReturnSuccess,
+              "create timeline for concurrent failed-dispatch rollback test");
+        const size_t baseFailJobs = h.jobs.size();
+        auto bufFail10 = h.buildSubmitPayload(10u, {}, { rdna4n_timeline_dep{ coutConcFail.handle, 0u, 10ull } });
+        auto bufOk5    = h.buildSubmitPayload(11u, {}, { rdna4n_timeline_dep{ coutConcFail.handle, 0u, 5ull } });
+
+        h.enteredDispatch.store(false, std::memory_order_release);
+        h.allowDispatchExit.store(false, std::memory_order_release);
+        h.blockedDispatchResult.store(kIOReturnNoSpace, std::memory_order_release);
+        h.blockOnNextDispatch.store(true, std::memory_order_release);
+
+        kern_return_t rcFail10 = kIOReturnSuccess, rcOk5 = kIOReturnError;
+        rdna4n_cs_timeline_out outFail10{}, outOk5{};
+        std::thread tFail10([&]() {
+            rcFail10 = h.mgr.submitTimeline(kSessA, bufFail10.data(), static_cast<uint32_t>(bufFail10.size()), &outFail10);
+        });
+        while (!h.enteredDispatch.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::thread tOk5([&]() {
+            rcOk5 = h.mgr.submitTimeline(kSessA, bufOk5.data(), static_cast<uint32_t>(bufOk5.size()), &outOk5);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        h.allowDispatchExit.store(true, std::memory_order_release);
+        tFail10.join();
+        tOk5.join();
+        check(rcFail10 == kIOReturnNoSpace && rcOk5 == kIOReturnSuccess &&
+                  (outOk5.flags & RDNA4N_CS_TL_OUT_GPU_SIGNAL) != 0u &&
+                  h.jobs.size() == baseFailJobs + 1u &&
+                  h.jobs[baseFailJobs].num_gpu_sigs == 1u && h.jobs[baseFailJobs].sigs[0].value == 5ull,
+              "failed concurrent submitTimeline(10) releases reservation so submitTimeline(5) emits RELEASE_MEM64(5)");
+    }
 
     h.teardown();
 }

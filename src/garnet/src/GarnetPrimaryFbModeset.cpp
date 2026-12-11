@@ -1037,7 +1037,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                     st.dscSlices = prePlan.useDsc ? static_cast<uint8_t>(prePlan.dscSlicesH) : 0u;
                     st.dscBppX16 = prePlan.useDsc ? static_cast<uint16_t>(prePlan.dscBppX16) : 0u;
                 } else {
-                    st.link = rdna4dml::Link::HdmiTmds;
+                    st.link = (hdmiPlan.transport == rdna4hdmi::HdmiTransport::HdmiFrl)
+                                  ? rdna4dml::Link::HdmiFrl
+                                  : rdna4dml::Link::HdmiTmds;
                     st.bpc = hdmiPlan.bpc ? hdmiPlan.bpc : 8u;
                     st.lanes = rdna4fbprimary::dmlStreamLanes(false, 0u);
                     st.dscSlices = 0u;
@@ -1047,6 +1049,14 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                 dmlSolved = rdna4dml::solve(dml->input, dml->result) &&
                             dml->result.streams[0].mainHubpRegs[0].valid;
             }
+        }
+        if (!fActiveOutput.isDp && !dmlSolved) {
+            if (dml) IOFree(dml, sizeof(ModesetDmlScratch));
+            RDNA4LOG("primary-fb: HDMI resize %ux%u@%u.%03uHz refused: DML2.1 solve failed (fail-closed)",
+                     timing.width, timing.height, timing.refreshMilliHz() / 1000u,
+                     timing.refreshMilliHz() % 1000u);
+            drv->release();
+            return kIOReturnUnsupported;
         }
         geom.pitchPixels = targetPitchPixels;
         geom.enableResize = true;

@@ -112,8 +112,11 @@ inline void apply_memory_snapshot(GarnetTelemetryV2 *out,
                                   bool sysKnown, uint64_t sysUsedBytes) {
     if (!out) return;
     if (vramKnown && realVramBytes > 0ull) {
+        // Report allocator-managed pool accounting directly so un-allocatable boot/firmware
+        // reserves (vramBase + kGMCVRAMAllocOffset and kVramHiTotalReserve) are excluded
+        // from vramUsedBytes instead of being permanently billed as live VRAM usage.
         const uint64_t freeB = poolFreeBytes <= realVramBytes ? poolFreeBytes : realVramBytes;
-        const uint64_t usedB = (realVramBytes >= freeB) ? (realVramBytes - freeB) : poolUsedBytes;
+        const uint64_t usedB = poolUsedBytes <= realVramBytes ? poolUsedBytes : realVramBytes;
         out->vram_free_bytes = freeB;
         out->vram_used_bytes = usedB;
         out->valid_mask |= GARNET_TELEM2_VRAM_FREE | GARNET_TELEM2_VRAM_USED;

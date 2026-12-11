@@ -170,10 +170,8 @@ IOReturn GarnetDriver::accelExperiment(uint32_t action, uint64_t arg, uint64_t *
             bool gpu_copy(uint64_t srcMc, uint64_t dstMc, uint32_t bytes) {
                 amdgpu::BringupContext *bc = drv->bringupContext();
                 if (!bc || !bc->dev || !bc->sdma.instance[0].enabled || bytes == 0u) return false;
-                amdgpu::n1c_sdma_lock();
-                const IOReturn rc = amdgpu::sdma_copy_linear_test(
-                    *bc->dev, bc->sdma.instance[0], srcMc, dstMc, bytes, 1000000ull);
-                amdgpu::n1c_sdma_unlock();
+                const IOReturn rc = amdgpu::n1c_sdma_copy_locked(
+                    *bc, srcMc, dstMc, bytes, 1000000ull);
                 return rc == kIOReturnSuccess;
             }
         } ops { this };

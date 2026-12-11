@@ -138,6 +138,17 @@ void test_host_memory_budgets(Suite &s) {
             "SEQ_LAST resolves to session's own last seq");
     s.check(ctx_state2(false, true) == (RDNA4N_CTX_QUERY2_RESET | RDNA4N_CTX_QUERY2_GUILTY),
             "poisoned session sets RESET|GUILTY flags");
+
+    // n1c_bo_free bounded flush retry and leak-classification policy.
+    s.check(bofree_retry_flush(false, false, 0u), "bofree retries first transient wait/flush failure");
+    s.check(bofree_retry_flush(false, false, kBoFreeFlushMaxAttempts - 2u), "bofree retries up to max attempts - 1");
+    s.check(!bofree_retry_flush(false, false, kBoFreeFlushMaxAttempts - 1u), "bofree stops retrying at attempt ceiling");
+    s.check(!bofree_retry_flush(false, true, 0u), "bofree does not retry after success");
+    s.check(!bofree_retry_flush(true, false, 0u), "bofree never retries when GPU is hung");
+    s.check(!bofree_release_leaks(false, true, true), "clean drain+flush reclaims normally");
+    s.check(bofree_release_leaks(false, false, true), "failed drain fails closed to kRelLeak");
+    s.check(bofree_release_leaks(false, true, false), "failed TLB flush fails closed to kRelLeak");
+    s.check(bofree_release_leaks(true, true, true), "hung GPU fails closed to kRelLeak");
 }
 
 }  // namespace

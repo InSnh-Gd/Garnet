@@ -245,6 +245,11 @@ IOReturn bo_zero_sdma_unlocked(uint64_t mc, uint64_t bytes) {
             if (kr == kIOReturnSuccess) {
                 return kIOReturnSuccess;
             }
+            // Never race a stalled/unconfirmed SDMA write with BAR0 CPU memset or mask
+            // the timeout from caller quarantine logic on Full-BAR visible VRAM.
+            if (kr == kIOReturnTimeout || gCtx->sdma.instance[0].unresolved_fence) {
+                return (kr == kIOReturnTimeout) ? kr : kIOReturnTimeout;
+            }
             if (!bar0Ok) return kr;
         } else if (!bar0Ok) {
             return kIOReturnNoMemory;

@@ -198,7 +198,8 @@ rdna4_agdc_port_state make_primary_agdc_state(bool displayConnected,
                                               bool hdrActive, bool dscOn, uint16_t dscBppX16,
                                               uint8_t trainedLinkRate, uint8_t trainedLanes,
                                               const rdna4fbprimary::ModeTable &modes,
-                                              IODisplayModeID currentMode) {
+                                              IODisplayModeID currentMode,
+                                              bool desktopMetalBacked) {
     rdna4_agdc_port_state ps {};
     const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(edid, edidLen);
     const bool isDp = activeOut.found ? activeOut.isDp : isDpFallback;
@@ -237,6 +238,7 @@ rdna4_agdc_port_state make_primary_agdc_state(bool displayConnected,
     ps.colorimetry        = activeColor.colorimetry;
     ps.dynamic_range      = activeColor.dynamicRange;
     ps.dsc_bpp_x16        = dscOn ? dscBppX16 : 0u;
+    ps.desktop_metal_backed = desktopMetalBacked ? 1u : 0u;
     ps.max_pipes          = rdna4det::kNumPipes;
     return ps;
 }
@@ -1221,7 +1223,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         const rdna4_agdc_port_state agdcSnap = make_primary_agdc_state(
             fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
             fLinkBpc, fLinkBpcCap, allow30, fHdrAdvOn, fHdr10Gate, fHdrActive,
-            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+            desktopMetalBackedLocked());
         IOLockUnlock(fFbLock);
         rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
         rdna4disp_on_mode_change();
@@ -1319,7 +1322,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDisplayMode(IODisplayModeID displayMode
         agdcSnap = make_primary_agdc_state(
             fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
             fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
-            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+            desktopMetalBackedLocked());
 
         // Check OPTC underflow immediately post-modeset; pin UCLK and disarm FAMS2 if tripped.
         const uint32_t otg = activeOtg();
@@ -1583,7 +1587,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
             agdcSnap = make_primary_agdc_state(
                 fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
                 fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
-                fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+                fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+                desktopMetalBackedLocked());
         }
         const uint64_t prevDims = __atomic_load_n(&fActiveModeDims, __ATOMIC_ACQUIRE);
         publishActiveModeDimsLocked();
@@ -1678,7 +1683,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setDetailedTimings(OSArray *array) {
         agdcSnap = make_primary_agdc_state(
             fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
             fLinkBpc, fLinkBpcCap, allow30, fHdrAdvOn, fHdr10Gate, fHdrActive,
-            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+            desktopMetalBackedLocked());
     }
     const uint64_t prevDims = __atomic_load_n(&fActiveModeDims, __ATOMIC_ACQUIRE);
     publishActiveModeDimsLocked();
@@ -1773,7 +1779,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttribute(IOSelect attribute, uintptr_t
         const rdna4_agdc_port_state agdcSnap = make_primary_agdc_state(
             fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
             fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
-            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+            desktopMetalBackedLocked());
         IOLockUnlock(fFbLock);
         rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
         if (hdrChanged) {
@@ -1869,7 +1876,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setAttributeForConnection(IOIndex connectI
         const rdna4_agdc_port_state agdcSnap = make_primary_agdc_state(
             fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
             fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
-            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+            fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+            desktopMetalBackedLocked());
         IOLockUnlock(fFbLock);
         rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);
         if (hdrChanged) {
@@ -2194,7 +2202,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::setProperties(OSObject *properties) {
     const rdna4_agdc_port_state agdcSnap = make_primary_agdc_state(
         fDisplayConnected, fActiveOutput, fIsDp, fDpcdCaps, fCtaCaps, fEdid, fEdidLen,
         fLinkBpc, fLinkBpcCap, allow30BitLocked(), fHdrAdvOn, fHdr10Gate, fHdrActive,
-        fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode);
+        fDscOn, fDscBppX16, fTrainedLinkRate, fTrainedLanes, fModes, fCurrentMode,
+        desktopMetalBackedLocked());
     IOLockUnlock(fFbLock);
 
     rdna4dcn::agdcUpdatePrimaryDisplayState(agdcSnap);

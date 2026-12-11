@@ -382,12 +382,9 @@ void op_device_close(void *ctx) {
 int op_populate_config(uint8_t *cfg, uint32_t bytes) {
     const amdgpu::BringupContext &bctx = garnet_bringup_ctx();
     const uint64_t realVram = bctx.gmc.real_vram_size;
-    const uint64_t visPool  = bctx.gmc.vram_alloc.is_inited() ? bctx.gmc.vram_alloc.size() : 0ull;
-    const uint64_t hiPool   = bctx.gmc.vram_alloc_hi.is_inited() ? bctx.gmc.vram_alloc_hi.size() : 0ull;
-    const uint64_t texRam   = (visPool + hiPool != 0ull) ? (visPool + hiPool) : realVram;
     const int rc = garnetmetal::config_populate(
         cfg, bytes, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(kAccelName)),
-        realVram, texRam);
+        realVram);
     if (rc != 0) {
         MNLOG("populate_config: refused rc %d", rc);
     }

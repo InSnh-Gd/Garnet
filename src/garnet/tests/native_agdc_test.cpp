@@ -265,9 +265,29 @@ void test_wire_builders(Suite &s) {
             rdna4_agdc_rd32(pc, 0x18u) == 1440u && rdna4_agdc_rd32(pc, 0x1cu) == 2560u,
             "pipeline caps fills IB dimensions");
     rdna4_le32(pc, 0x04u, RDNA4_AGDC_SCALER_TYPE);
-    s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 1920u, 1080u) == 0 &&
-            rdna4_agdc_rd32(pc, 0x30u) == 1920u && rdna4_agdc_rd32(pc, 0x34u) == 1080u,
-            "pipeline caps fills scaler dimensions");
+    s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 3840u, 2160u) == 0 &&
+            rdna4_agdc_rd32(pc, 0x0cu) == RDNA4_AGDC_PLANE0_PIXEL_FORMATS &&
+            rdna4_agdc_rd32(pc, 0x30u) == 2160u && rdna4_agdc_rd32(pc, 0x34u) == 3840u &&
+            rdna4_agdc_rd32(pc, 0x38u) == 2160u && rdna4_agdc_rd32(pc, 0x3cu) == 3840u &&
+            rdna4_agdc_rd32(pc, 0x40u) == RDNA4_AGDC_PLANE0_PIXEL_FORMATS &&
+            rdna4_agdc_rd32(pc, 0x1b8u) == 2160u && rdna4_agdc_rd32(pc, 0x1bcu) == 3840u &&
+            rdna4_agdc_rd32(pc, 0x1c0u) == 2160u && rdna4_agdc_rd32(pc, 0x1c4u) == 3840u &&
+            rdna4_agdc_rd32(pc, 0x1c8u) == RDNA4_AGDC_PLANE0_PIXEL_FORMATS,
+            "pipeline caps fills ARGB/BGRA/l10r/RGhA masks and strict 1:1 [h,w,h,w] bounds");
+    rdna4_le32(pc, 0x04u, RDNA4_AGDC_SCALER_TYPE);
+    s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 6016u, 3384u) == 0 &&
+            rdna4_agdc_rd32(pc, 0x30u) == 3384u && rdna4_agdc_rd32(pc, 0x34u) == 6016u &&
+            rdna4_agdc_rd32(pc, 0x38u) == 3384u && rdna4_agdc_rd32(pc, 0x3cu) == 6016u &&
+            rdna4_agdc_rd32(pc, 0x1b8u) == 3384u && rdna4_agdc_rd32(pc, 0x1bcu) == 6016u &&
+            rdna4_agdc_rd32(pc, 0x1c0u) == 3384u && rdna4_agdc_rd32(pc, 0x1c4u) == 6016u,
+            "pipeline caps tracks 6K panel timing strictly 1:1 without hardcoded caps or downscale");
+    rdna4_le32(pc, 0x04u, RDNA4_AGDC_SCALER_TYPE);
+    s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 5120u, 2160u) == 0 &&
+            rdna4_agdc_rd32(pc, 0x30u) == 2160u && rdna4_agdc_rd32(pc, 0x34u) == 5120u &&
+            rdna4_agdc_rd32(pc, 0x38u) == 2160u && rdna4_agdc_rd32(pc, 0x3cu) == 5120u &&
+            rdna4_agdc_rd32(pc, 0x1b8u) == 2160u && rdna4_agdc_rd32(pc, 0x1bcu) == 5120u &&
+            rdna4_agdc_rd32(pc, 0x1c0u) == 2160u && rdna4_agdc_rd32(pc, 0x1c4u) == 5120u,
+            "pipeline caps tracks 5K/ultrawide panel timing strictly 1:1 without downscale");
     rdna4_le32(pc, 0x04u, RDNA4_AGDC_GAMMA_TYPE);
     s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 1920u, 1080u) == 0 &&
             rdna4_agdc_rd32(pc, 0x08u) == 1u &&
@@ -299,6 +319,48 @@ void test_wire_builders(Suite &s) {
     s.check(rdna4_agdc_fill_pipeline_caps(pc, sizeof(pc), 1920u, 1080u) == 0 &&
             rdna4_agdc_rd32(pc, 0x08u) == 0u,
             "pipeline caps leaves Degamma 0x4 untouched");
+
+    // RGhA gating policy: primary 10-bpc/HDR Metal-backed advertises 0x01070007u;
+    // secondary displays, 8-bpc SDR displays, and Safe-Metal/unbound paths omit 'RGhA'.
+    rdna4_agdc_port_state psPrimaryHdr {};
+    psPrimaryHdr.valid = 1u;
+    psPrimaryHdr.hdr_capable = 1u;
+    psPrimaryHdr.active_bpc = 10u;
+    psPrimaryHdr.bits_per_component = 0x0004u;
+    psPrimaryHdr.desktop_metal_backed = 1u;
+    s.check(rdna4_agdc_plane0_pixel_formats(1, &psPrimaryHdr) == RDNA4_AGDC_PLANE0_PIXEL_FORMATS,
+            "primary 10-bpc/HDR Metal-backed advertises ARGB|BGRA|l10r|RGhA (0x01070007)");
+
+    rdna4_agdc_port_state psPrimarySdr8 {};
+    psPrimarySdr8.valid = 1u;
+    psPrimarySdr8.active_bpc = 8u;
+    psPrimarySdr8.bits_per_component = 0x0002u;
+    psPrimarySdr8.desktop_metal_backed = 1u;
+    s.check(rdna4_agdc_plane0_pixel_formats(1, &psPrimarySdr8) == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8 &&
+            (rdna4_agdc_plane0_pixel_formats(1, &psPrimarySdr8) & RDNA4_AGDC_FMT_RGHA) == 0u,
+            "primary 8-bpc SDR omits RGhA and l10r");
+
+    rdna4_agdc_port_state psPrimarySafeMetal = psPrimaryHdr;
+    psPrimarySafeMetal.desktop_metal_backed = 0u;
+    s.check(rdna4_agdc_plane0_pixel_formats(1, &psPrimarySafeMetal) == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_10BPC &&
+            (rdna4_agdc_plane0_pixel_formats(1, &psPrimarySafeMetal) & RDNA4_AGDC_FMT_RGHA) == 0u,
+            "primary Safe-Metal omits RGhA while keeping 10-bit l10r");
+
+    s.check(rdna4_agdc_plane0_pixel_formats(0, &psPrimaryHdr) == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_10BPC &&
+            (rdna4_agdc_plane0_pixel_formats(0, &psPrimaryHdr) & RDNA4_AGDC_FMT_RGHA) == 0u &&
+            rdna4_agdc_plane0_pixel_formats(0, &psPrimarySdr8) == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8 &&
+            rdna4_agdc_plane0_pixel_formats(1, nullptr) == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8,
+            "secondary displays and uninitialized primary state omit RGhA");
+
+    rdna4_le32(pc, 0x04u, RDNA4_AGDC_SCALER_TYPE);
+    s.check(rdna4_agdc_fill_pipeline_caps_ex(pc, sizeof(pc), 1920u, 1080u,
+                                            RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8) == 0 &&
+            rdna4_agdc_rd32(pc, 0x0cu) == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8 &&
+            rdna4_agdc_rd32(pc, 0x40u) == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8 &&
+            rdna4_agdc_rd32(pc, 0x1c8u) == RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8 &&
+            rdna4_agdc_rd32(pc, 0x30u) == 1080u && rdna4_agdc_rd32(pc, 0x34u) == 1920u &&
+            rdna4_agdc_rd32(pc, 0x1b8u) == 1080u && rdna4_agdc_rd32(pc, 0x1bcu) == 1920u,
+            "pipeline_caps_ex propagates gated pixel_formats mask across Plane 0 and Up/Downscaler 1:1");
 }
 
 void test_dynamic_runtime_resolution(Suite &s) {

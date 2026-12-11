@@ -1407,8 +1407,43 @@ void test_hdmi_dml21_hubp_dpp_resize_and_rollback() {
 			       lockFail.rolledBack && !lockFail.resized,
 			       "HDMI resize OTG_MASTER_UPDATE_LOCK timeout reports ResizeLock and rolls back");
 			expect(hw.regs[seg2 + rdna4modeset::kSeg2Hubp0PriVpDim + hb] == origVp &&
-			       hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTotal + ob] == origHTotal,
-			       "HDMI ResizeLock rollback restores prior OTG & HUBP state");
+			       hw.regs[seg2 + rdna4modeset::kSeg2Otg0HTotal + ob] == origHTotal &&
+			       hw.regs[seg2 + rdna4modeset::kSeg2Dpg0Control + dpgB] == 0u,
+			       "HDMI ResizeLock rollback restores prior OTG, HUBP, and unblanks DPG even when lock times out");
+
+			// 5. HDMI resize without a valid DML2.1 solution (detSegsPrimary==0 or null HUBP/TTU) fails closed.
+			hw.failMasterLock = false;
+			rdna4modeset::ModeGeometry noDmlGeom {};
+			noDmlGeom.pitchPixels = 2560u;
+			noDmlGeom.enableResize = true;
+			noDmlGeom.detSegsPrimary = 0u;
+			noDmlGeom.hubpRegsPrimary = nullptr;
+			noDmlGeom.ttuPrimary = nullptr;
+			auto noDmlPlan = plan;
+			noDmlPlan.geom = &noDmlGeom;
+			const auto noDmlRes = switch_hdmi_mode(hw.iface(), rc.route, t1440p120, noDmlPlan, prior, avi);
+			expect(noDmlRes.status == HdmiSwitchStatus::ResizeFailed &&
+			       noDmlRes.failSubstage == HdmiFailSubstage::ResizeCrbPlan &&
+			       noDmlRes.crbStatus == rdna4det::kSkippedBudget &&
+			       !noDmlRes.resized && !noDmlRes.rolledBack,
+			       "HDMI resize fails closed before hardware writes when DML2.1 CRB/HUBP/TTU is absent");
+
+			// 6. DML 2.1 accepts Link::HdmiFrl for >600 MHz HDMI 2.1 FRL modes (e.g. 4K@120Hz 10-bpc).
+			*dmlIn = rdna4dml::Input {};
+			*dmlOut = rdna4dml::Result {};
+			dmlIn->soc = makeSoc(fixture_socs[1]);
+			dmlIn->count = 1u;
+			auto &fs = dmlIn->streams[0];
+			fs.hActive = 3840u; fs.hTotal = 4400u; fs.hFront = 176u; fs.hSync = 88u;
+			fs.vActive = 2160u; fs.vTotal = 2250u; fs.vFront = 8u; fs.vSync = 10u;
+			fs.pixelKHz = 1188000u;
+			fs.pitchPixels = 3840u;
+			fs.link = rdna4dml::Link::HdmiFrl;
+			fs.bpc = 10u;
+			fs.lanes = 0u;
+			fs.cursorWidth = 64u;
+			expect(rdna4dml::solve(*dmlIn, *dmlOut) && dmlOut->streams[0].mainHubpRegs[0].valid,
+			       "DML 2.1 solves 4K@120Hz 10-bpc via Link::HdmiFrl");
 		}
 	}
 }

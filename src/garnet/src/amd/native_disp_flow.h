@@ -497,7 +497,7 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
 
     ConsoleInfo c {};
     if (!e.console(pipe, &c)) return kPfNoConsole;
-    const BoundsIn b { s.sw, s.sh, s.sbpr, s.smLen, c.width, c.height, c.stride, c.bytes };
+    const BoundsIn b { s.sw, s.sh, s.sbpr, s.smLen, c.width, c.height, c.stride, c.bytes, s.bpe };
     const uint32_t bv = bounds_check(b);
     if (bv != kBOk) return perf_reason_from_bounds(bv);
 
@@ -519,10 +519,37 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         mdc_release(e.mdc(), ci);
         return kPfNoScratch;
     }
+    const bool isRgha = (copyOp == kCopyRghaToBgra || copyOp == kCopyRghaToL10r);
     const uint64_t row = s.sw * 4ull;
     uint32_t reason = kPfCopied;
-    if (!buf || cap < row) {
+    if (!buf || (!isRgha && cap < row) || (isRgha && cap < 8u)) {
         reason = kPfNoScratch;
+    } else if (isRgha) {
+        const uint64_t maxChunkPx = static_cast<uint64_t>(cap) / 8ull;
+        for (uint64_t y = 0ull; y < s.sh && reason == kPfCopied; ++y) {
+            for (uint64_t x = 0ull; x < s.sw; ) {
+                const uint64_t chunkPx = ((s.sw - x) < maxChunkPx) ? (s.sw - x) : maxChunkPx;
+                if (e.transition_busy(pipe)) {
+                    reason = kPfTransition;
+                    break;
+                }
+                if (!e.src_read(md, y * s.sbpr + x * 8ull, buf, chunkPx * 8ull)) {
+                    reason = kPfSrcRead;
+                    break;
+                }
+                convert_rgha_chunk_inplace(buf, chunkPx, copyOp);
+                if (e.transition_busy(pipe)) {
+                    reason = kPfTransition;
+                    break;
+                }
+                if (!e.console_write(pipe, y * c.stride + x * 4ull, buf, chunkPx * 4ull)) {
+                    reason = kPfDstWrite;
+                    break;
+                }
+                *bytesOut += chunkPx * 4ull;
+                x += chunkPx;
+            }
+        }
     } else {
         for (uint64_t y = 0ull; y < s.sh; ++y) {
             if (e.transition_busy(pipe)) {

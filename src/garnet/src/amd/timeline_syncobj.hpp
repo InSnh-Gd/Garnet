@@ -260,7 +260,9 @@ private:
     uint64_t totalSwExpired_ { 0ull };
     uint64_t totalSwCancelled_ { 0ull };
     uint64_t lastResetSeqno_[2] { 0ull, 0ull };
+    uint32_t sigDispatchInFlight_[GARNET_TIMELINE_MAX_GLOBAL] {};
     volatile uint32_t waitWakeToken_ { 0u };
+    volatile uint32_t sigDispatchWakeToken_ { 0u };
 };
 
 } // namespace timeline

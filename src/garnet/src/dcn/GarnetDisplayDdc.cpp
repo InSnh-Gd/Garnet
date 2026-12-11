@@ -463,7 +463,9 @@ void publish_params_to_display(HeadSlot &h, bool includeCapabilityTag = true,
             IOLockLock(lk);
             if (h.display == disp) {
                 h.paramsPublished = true;
-                h.paramsSignature = snap.signature;
+                if (rdna4ddc::snapshot_verified_params(h.ddc).signature == snap.signature) {
+                    h.paramsSignature = snap.signature;
+                }
             }
             IOLockUnlock(lk);
         }

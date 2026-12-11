@@ -473,6 +473,7 @@ constexpr uint64_t iscomplete_result() { return 1ull; }
 
 constexpr uint32_t kFmtBGRA = 0x42475241u; // 'BGRA' (kCVPixelFormatType_32BGRA)
 constexpr uint32_t kFmtL10R = 0x6C313072u; // 'l10r' (kCVPixelFormatType_ARGB2101010LEPacked)
+constexpr uint32_t kFmtRGhA = 0x52476841u; // 'RGhA' (kCVPixelFormatType_64RGBAHalf)
 constexpr uint32_t kPlaneFmtARGB8888    = 8u;
 constexpr uint32_t kPlaneFmtARGB2101010 = 10u;
 
@@ -481,27 +482,92 @@ enum CopyOp : uint32_t {
     kCopyRaw        = 1u,
     kCopyBgraToL10r = 2u,
     kCopyL10rToBgra = 3u,
+    kCopyRghaToBgra = 4u,
+    kCopyRghaToL10r = 5u,
 };
 
 constexpr CopyOp copy_op_for_formats(uint32_t srcFmt, uint32_t planeFmt) {
     if (planeFmt == kPlaneFmtARGB8888) {
         if (srcFmt == kFmtBGRA) return kCopyRaw;
         if (srcFmt == kFmtL10R) return kCopyL10rToBgra;
+        if (srcFmt == kFmtRGhA) return kCopyRghaToBgra;
         return kCopyReject;
     }
     if (planeFmt == kPlaneFmtARGB2101010) {
         if (srcFmt == kFmtL10R) return kCopyRaw;
         if (srcFmt == kFmtBGRA) return kCopyBgraToL10r;
+        if (srcFmt == kFmtRGhA) return kCopyRghaToL10r;
         return kCopyReject;
     }
     return kCopyReject;
 }
 
+constexpr uint32_t src_bpe_for_format(uint32_t srcFmt) {
+    if (srcFmt == kFmtBGRA || srcFmt == kFmtL10R) return 4u;
+    if (srcFmt == kFmtRGhA) return 8u;
+    return 0u;
+}
+
 constexpr bool source_admitted(uint64_t baseOffset, uint32_t planeCount,
                                uint32_t pixelFormat, uint32_t bytesPerElement,
                                uint32_t planeFmt = kPlaneFmtARGB8888) {
-    return baseOffset == 0ull && planeCount <= 1u && bytesPerElement == 4u &&
+    const uint32_t wantBpe = src_bpe_for_format(pixelFormat);
+    return baseOffset == 0ull && planeCount <= 1u && wantBpe != 0u &&
+           bytesPerElement == wantBpe &&
            copy_op_for_formats(pixelFormat, planeFmt) != kCopyReject;
+}
+
+// Pure integer (zero-FP/SIMD) IEEE-754 binary16 -> unsigned 16-bit normalized [0..65535].
+// Clamps negative values and NaN to 0, >= 1.0 and +Inf to 65535.
+constexpr uint32_t fp16_to_unorm16(uint16_t h) {
+    if ((h & 0x8000u) != 0u) return 0u;
+    const uint32_t exp  = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+    const uint32_t mant = static_cast<uint32_t>(h) & 0x3FFu;
+    if (exp == 31u) return (mant == 0u) ? 65535u : 0u; // +Inf -> 1.0, NaN -> 0
+    if (exp >= 15u) return 65535u;                     // >= 1.0 -> clamp 1.0
+    if (exp == 0u)  return 0u;                         // subnormal < 2^-14 -> 0
+    const uint32_t shift = 15u - exp;                  // 1..14
+    const uint32_t v = ((1024u | mant) << 6) >> shift; // 16-bit fixed-point in [0..65504]
+    return (v > 65535u) ? 65535u : v;
+}
+
+// Pure integer 64-bit RGBA16F ('RGhA' LE: R16, G16, B16, A16) -> 8-bit ARGB8888 ('BGRA' LE).
+constexpr uint32_t rgha_to_bgra8(uint16_t r16, uint16_t g16, uint16_t b16, uint16_t a16) {
+    const uint32_t r8 = (fp16_to_unorm16(r16) * 255u + 32768u) >> 16;
+    const uint32_t g8 = (fp16_to_unorm16(g16) * 255u + 32768u) >> 16;
+    const uint32_t b8 = (fp16_to_unorm16(b16) * 255u + 32768u) >> 16;
+    const uint32_t a8 = (fp16_to_unorm16(a16) * 255u + 32768u) >> 16;
+    return (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
+}
+
+// Pure integer 64-bit RGBA16F ('RGhA' LE: R16, G16, B16, A16) -> 10-bit ARGB2101010 ('l10r' LE).
+constexpr uint32_t rgha_to_l10r(uint16_t r16, uint16_t g16, uint16_t b16, uint16_t a16) {
+    const uint32_t r10 = (fp16_to_unorm16(r16) * 1023u + 32768u) >> 16;
+    const uint32_t g10 = (fp16_to_unorm16(g16) * 1023u + 32768u) >> 16;
+    const uint32_t b10 = (fp16_to_unorm16(b16) * 1023u + 32768u) >> 16;
+    const uint32_t a2  = (fp16_to_unorm16(a16) * 3u + 32768u) >> 16;
+    return (a2 << 30) | (r10 << 20) | (g10 << 10) | b10;
+}
+
+// Convert 8 Bpp 'RGhA' pixels in buf[0..pixelCount*8) in-place into 4 Bpp buf[0..pixelCount*4).
+// Safe in-place because destination index i*4 <= source index i*8 for all i >= 0.
+inline void convert_rgha_chunk_inplace(uint8_t *buf, uint64_t pixelCount, CopyOp op) {
+    if (op != kCopyRghaToBgra && op != kCopyRghaToL10r) return;
+    for (uint64_t i = 0ull; i < pixelCount; ++i) {
+        const uint8_t *s = buf + i * 8ull;
+        const uint16_t r16 = static_cast<uint16_t>(static_cast<uint32_t>(s[0]) | (static_cast<uint32_t>(s[1]) << 8));
+        const uint16_t g16 = static_cast<uint16_t>(static_cast<uint32_t>(s[2]) | (static_cast<uint32_t>(s[3]) << 8));
+        const uint16_t b16 = static_cast<uint16_t>(static_cast<uint32_t>(s[4]) | (static_cast<uint32_t>(s[5]) << 8));
+        const uint16_t a16 = static_cast<uint16_t>(static_cast<uint32_t>(s[6]) | (static_cast<uint32_t>(s[7]) << 8));
+        const uint32_t dst = (op == kCopyRghaToL10r)
+            ? rgha_to_l10r(r16, g16, b16, a16)
+            : rgha_to_bgra8(r16, g16, b16, a16);
+        uint8_t *d = buf + i * 4ull;
+        d[0] = static_cast<uint8_t>(dst & 0xFFu);
+        d[1] = static_cast<uint8_t>((dst >> 8) & 0xFFu);
+        d[2] = static_cast<uint8_t>((dst >> 16) & 0xFFu);
+        d[3] = static_cast<uint8_t>((dst >> 24) & 0xFFu);
+    }
 }
 
 // Pure integer 8-bit ARGB8888 ('BGRA' LE: A[31:24] R[23:16] G[15:8] B[7:0]) ->
@@ -577,12 +643,14 @@ struct BoundsIn {
     uint64_t consoleHeight;
     uint64_t consoleStride;
     uint64_t consoleBytes;
+    uint32_t srcBpe = 4u;
 };
 
 constexpr uint32_t bounds_check(const BoundsIn &b) {
     if (b.width == 0ull || b.height == 0ull || b.srcBytesPerRow == 0ull || b.srcBytes == 0ull ||
         b.consoleWidth == 0ull || b.consoleHeight == 0ull ||
-        b.consoleStride == 0ull || b.consoleBytes == 0ull) {
+        b.consoleStride == 0ull || b.consoleBytes == 0ull ||
+        (b.srcBpe != 4u && b.srcBpe != 8u)) {
         return kBBadArg;
     }
     if (b.width > 0xffffffffull || b.height > 0xffffffffull ||
@@ -591,12 +659,13 @@ constexpr uint32_t bounds_check(const BoundsIn &b) {
         return kBBadArg;
     }
     if (b.width != b.consoleWidth || b.height > b.consoleHeight) return kBGeom;
-    const uint64_t row = b.width * 4ull;
-    if (row > kScratchBytes) return kBGeom;
-    if (b.srcBytesPerRow < row || b.consoleStride < row) return kBStride;
+    const uint64_t dstRow = b.width * 4ull;
+    const uint64_t srcRow = b.width * static_cast<uint64_t>(b.srcBpe);
+    if (dstRow > kScratchBytes) return kBGeom;
+    if (b.srcBytesPerRow < srcRow || b.consoleStride < dstRow) return kBStride;
     if (b.width * b.height * 4ull > b.consoleBytes) return kBDest;
-    if ((b.height - 1ull) * b.consoleStride + row > b.consoleBytes) return kBDest;
-    if ((b.height - 1ull) * b.srcBytesPerRow + row > b.srcBytes) return kBSrc;
+    if ((b.height - 1ull) * b.consoleStride + dstRow > b.consoleBytes) return kBDest;
+    if ((b.height - 1ull) * b.srcBytesPerRow + srcRow > b.srcBytes) return kBSrc;
     return kBOk;
 }
 

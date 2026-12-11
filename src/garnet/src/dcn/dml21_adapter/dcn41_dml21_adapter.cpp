@@ -84,6 +84,7 @@ void setStream(dml2_stream_parameters &destination, const Stream &source) {
 	output.validate_output = true;
 	switch (source.link) {
 	case Link::HdmiTmds: output.output_encoder = dml2_hdmi; output.output_dp_link_rate = dml2_dp_rate_na; return;
+	case Link::HdmiFrl: output.output_encoder = dml2_hdmifrl; output.output_dp_link_rate = dml2_dp_rate_na; return;
 	case Link::DpRbr: output.output_dp_link_rate = dml2_dp_rate_hbr; break;
 	case Link::DpHbr: output.output_dp_link_rate = dml2_dp_rate_hbr; break;
 	case Link::DpHbr2: output.output_dp_link_rate = dml2_dp_rate_hbr2; break;

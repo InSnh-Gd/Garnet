@@ -15,6 +15,7 @@
 #include "amdgpu_smu.h"
 #include "garnet_gfxoff_pure.h"
 #include "nbif_v6_3_1.h"
+#include "sdma_gcr.h"
 #include "sdma_user_ring_pure.h"
 
 #define SDMA_LOG(fmt, ...) AMDGPU_LOG("sdma", fmt, ##__VA_ARGS__)
@@ -373,10 +374,15 @@ kern_return_t sdma_copy_linear_batch(const DeviceContext &dev, SDMAInstance &ins
     if (!inst.inited || !inst.enabled || !inst.wb_cpu) return kIOReturnNotReady;
     if (!ops || count == 0u) return kIOReturnBadArgument;
 
-    // Leave ample ring headroom: each COPY_LINEAR packet is 8 dwords + 4-dword trailing FENCE.
-    const uint32_t maxOpsPerKick = (inst.ring_size_dwords >= 128u)
-                                       ? ((inst.ring_size_dwords / 2u - 4u) / 8u)
-                                       : 1u;
+    // Pre-validate every op before mutating ring contents or inst.wptr.
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (ops[i].byte_count == 0u || ops[i].byte_count > kSDMACopyLinearMaxBytes) {
+            return kIOReturnBadArgument;
+        }
+    }
+
+    // Leave ample ring headroom: each COPY_LINEAR packet is 8 dwords + 5-dword GCR_REQ + 4-dword trailing FENCE.
+    const uint32_t maxOpsPerKick = rdna4_sdma_linear_batch_max_ops(inst.ring_size_dwords);
     constexpr uint32_t kFenceValue = 0xDEC0FFEEu;
 
     uint32_t idx = 0u;
@@ -386,12 +392,10 @@ kern_return_t sdma_copy_linear_batch(const DeviceContext &dev, SDMAInstance &ins
 
         sdma_wb_write32(dev, inst, kSDMAWBFenceOffset, 0u);
         const uint64_t fenceGpu = inst.wb_bus + kSDMAWBFenceOffset;
+        const uint64_t savedWptr = inst.wptr;
 
         for (uint32_t i = 0u; i < chunk; ++i) {
             const SDMALinearCopyOp &op = ops[idx + i];
-            if (op.byte_count == 0u || op.byte_count > kSDMACopyLinearMaxBytes) {
-                return kIOReturnBadArgument;
-            }
             const uint32_t pkt[8] = {
                 SDMA_PKT_HEADER_OP(SDMA_OP_COPY) |
                     SDMA_PKT_HEADER_SUB_OP(SDMA_SUBOP_COPY_LINEAR) |
@@ -404,7 +408,17 @@ kern_return_t sdma_copy_linear_batch(const DeviceContext &dev, SDMAInstance &ins
                 static_cast<uint32_t>(op.dst_bus >> 32),
                 0u,
             };
-            if (sdma_ring_write(dev, inst, pkt, 8u) != 8u) return kIOReturnNoSpace;
+            if (sdma_ring_write(dev, inst, pkt, 8u) != 8u) {
+                inst.wptr = savedWptr;
+                return kIOReturnNoSpace;
+            }
+        }
+        uint32_t gcrPkt[RDNA4_SDMA_GCR_REQ_DWORDS];
+        const uint32_t gcrDwords = rdna4_sdma_gcr_req(gcrPkt);
+        if (gcrDwords != RDNA4_SDMA_GCR_REQ_DWORDS ||
+            sdma_ring_write(dev, inst, gcrPkt, gcrDwords) != gcrDwords) {
+            inst.wptr = savedWptr;
+            return kIOReturnNoSpace;
         }
         const uint32_t fencePkt[4] = {
             sdma_fence_header(),
@@ -412,10 +426,16 @@ kern_return_t sdma_copy_linear_batch(const DeviceContext &dev, SDMAInstance &ins
             static_cast<uint32_t>(fenceGpu >> 32),
             kFenceValue,
         };
-        if (sdma_ring_write(dev, inst, fencePkt, 4u) != 4u) return kIOReturnNoSpace;
+        if (sdma_ring_write(dev, inst, fencePkt, 4u) != 4u) {
+            inst.wptr = savedWptr;
+            return kIOReturnNoSpace;
+        }
 
         const kern_return_t kr = sdma_kick_doorbell(dev, inst);
-        if (kr != kIOReturnSuccess) return kr;
+        if (kr != kIOReturnSuccess) {
+            inst.wptr = savedWptr;
+            return kr;
+        }
 
         uint64_t elapsed = 0;
         bool retired = false;

@@ -78,44 +78,55 @@ IOReturn gtt_alloc_pages(uint64_t size, IOBufferMemoryDescriptor **outMd,
 
 uint32_t gMappedLeakBos   = 0u;
 uint64_t gMappedLeakBytes = 0ull;
+uint32_t gFlushLeakBos    = 0u;
+uint64_t gFlushLeakBytes  = 0ull;
 
 } // namespace
 
 void vram_reclaim_or_defer(const VRAMAllocation &a, bool hi, uint64_t gfxSeq, uint64_t kcqSeq,
                            bool needWaitForInv) {
     if (a.size == 0ull || !gCtx) return;
-    uint64_t waitGfx = 0ull;
-    uint64_t waitKcq = 0ull;
-    {
-        ScopedLock vp(gVramPoolLock);
-        deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
-        if (!needWaitForInv && gfx_seq_read() >= gfxSeq && kcq_seq_read() >= kcqSeq) {
-            if (hi) gCtx->gmc.vram_alloc_hi.free(a);
-            else    gCtx->gmc.vram_alloc.free(a);
-            telemetry_v2_sync_vram(gCtx);
-            return;
+    for (uint32_t attempt = 0u; attempt <= rdna4native::g2::kDeferredReclaimMaxRetries; ++attempt) {
+        uint64_t waitGfx = 0ull;
+        uint64_t waitKcq = 0ull;
+        {
+            ScopedLock vp(gVramPoolLock);
+            deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
+            if (!needWaitForInv && gfx_seq_read() >= gfxSeq && kcq_seq_read() >= kcqSeq) {
+                if (hi) gCtx->gmc.vram_alloc_hi.free(a);
+                else    gCtx->gmc.vram_alloc.free(a);
+                telemetry_v2_sync_vram(gCtx);
+                return;
+            }
+            if (gDeferredFreeCount < kMaxDeferredFrees) {
+                gDeferredFrees[gDeferredFreeCount++] = DeferredVramFree{ a, hi, gfxSeq, kcqSeq };
+                return;
+            }
+            if (attempt == rdna4native::g2::kDeferredReclaimMaxRetries) {
+                if (gfx_seq_read() >= gfxSeq && kcq_seq_read() >= kcqSeq) {
+                    if (hi) gCtx->gmc.vram_alloc_hi.free(a);
+                    else    gCtx->gmc.vram_alloc.free(a);
+                    telemetry_v2_sync_vram(gCtx);
+                    return;
+                }
+                break;
+            }
+            waitGfx = gDeferredFrees[0].retireGfxSeq;
+            waitKcq = gDeferredFrees[0].retireKcqSeq;
         }
-        if (gDeferredFreeCount < kMaxDeferredFrees) {
-            gDeferredFrees[gDeferredFreeCount++] = DeferredVramFree{ a, hi, gfxSeq, kcqSeq };
-            return;
-        }
-        waitGfx = gDeferredFrees[0].retireGfxSeq;
-        waitKcq = gDeferredFrees[0].retireKcqSeq;
+
+        // Queue full: wait outside gVramPoolLock for oldest entry to retire so concurrent
+        // multi-session frees do not silently drop a VRAM range.
+        if (waitGfx > gfx_seq_read()) (void)wait_gfx_seq(waitGfx, kWaitCapNs, nullptr);
+        if (waitKcq > kcq_seq_read()) (void)kcq_wait(waitKcq, kWaitCapNs, nullptr);
+        if (n1c_hung()) break;
     }
 
-    // Queue full: wait outside gVramPoolLock for oldest entry to retire so we never drop a range.
-    if (waitGfx > gfx_seq_read()) (void)wait_gfx_seq(waitGfx, kWaitCapNs, nullptr);
-    if (waitKcq > kcq_seq_read()) (void)kcq_wait(waitKcq, kWaitCapNs, nullptr);
-
-    ScopedLock vp(gVramPoolLock);
-    deferred_frees_drain_locked(gfx_seq_read(), kcq_seq_read());
-    if (gDeferredFreeCount < kMaxDeferredFrees) {
-        gDeferredFrees[gDeferredFreeCount++] = DeferredVramFree{ a, hi, gfxSeq, kcqSeq };
-    } else if (gfx_seq_read() >= gfxSeq && kcq_seq_read() >= kcqSeq) {
-        if (hi) gCtx->gmc.vram_alloc_hi.free(a);
-        else    gCtx->gmc.vram_alloc.free(a);
-        telemetry_v2_sync_vram(gCtx);
-    }
+    const uint32_t leakedBos = __atomic_add_fetch(&gFlushLeakBos, 1u, __ATOMIC_ACQ_REL);
+    const uint64_t leakedBytes = __atomic_add_fetch(&gFlushLeakBytes, a.size, __ATOMIC_ACQ_REL);
+    RDNA4LOG("n1c: deferred VRAM reclaim queue saturated (hi=%u, %llu KiB at mc 0x%llx, hung=%u); quarantining range (%u BOs, %llu KiB leaked)",
+             hi ? 1u : 0u, (unsigned long long)(a.size >> 10), (unsigned long long)a.gpu_va,
+             n1c_hung() ? 1u : 0u, leakedBos, (unsigned long long)(leakedBytes >> 10));
 }
 
 namespace {
@@ -353,6 +364,13 @@ void bo_release_locked(Session *s, uint32_t handle, uint32_t mode, DetachedSysMe
                 if (invSeq > gfxE) gfxE = invSeq;
                 const uint64_t kcqE = __atomic_load_n(&gKcqEmitted, __ATOMIC_ACQUIRE);
                 vram_reclaim_or_defer(b.vram, isHi, gfxE, kcqE, needGl2Inv && invSeq != 0ull);
+            } else {
+                const uint32_t leakedBos = __atomic_add_fetch(&gFlushLeakBos, 1u, __ATOMIC_ACQ_REL);
+                const uint64_t leakedBytes = __atomic_add_fetch(&gFlushLeakBytes, b.vram.size, __ATOMIC_ACQ_REL);
+                RDNA4LOG("n1c: BoRelease slot %u BO %u GL2 inv failed (%llu KiB at mc 0x%llx, hung=%u); quarantining (%u BOs, %llu KiB leaked)",
+                         s->slot, handle, (unsigned long long)(b.vram.size >> 10),
+                         (unsigned long long)b.mc, n1c_hung() ? 1u : 0u,
+                         leakedBos, (unsigned long long)(leakedBytes >> 10));
             }
         }
     } else if (b.kind == kBoGtt || b.kind == kBoHost) {
@@ -604,13 +622,17 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
                 (void)gmc_hdp_flush(*gCtx->dev);
             } else {
                 zrc = bo_zero_sdma_unlocked(mc, a.size);
-                if (zrc != kIOReturnSuccess) {
+                if (zrc != kIOReturnSuccess &&
+                    zrc != kIOReturnTimeout &&
+                    !gCtx->sdma.instance[0].unresolved_fence) {
                     zrc = bo_zero_gfx_pt_unlocked(mc, a.size, /*dcc=*/false);
                 }
             }
         } else if (zk == kBoZeroSdma) {
             zrc = bo_zero_sdma_unlocked(mc, a.size);
-            if (zrc != kIOReturnSuccess) {
+            if (zrc != kIOReturnSuccess &&
+                zrc != kIOReturnTimeout &&
+                !gCtx->sdma.instance[0].unresolved_fence) {
                 zrc = bo_zero_gfx_pt_unlocked(mc, a.size, /*dcc=*/false);
             }
         } else {
@@ -624,14 +646,25 @@ IOReturn n1c_bo_create(const N1cRef &ref, const rdna4n_gem_create_in *in, uint64
     const bool alive = session_unchanged(savedId, s->id) && s->open && !n1c_hung();
     const uint32_t handle = (zrc == kIOReturnSuccess && alive) ? session_alloc_bo_handle(s) : 0u;
     if (handle == 0u) {
+        const bool sdmaUnconf = gCtx && (gCtx->sdma.instance[0].unresolved_fence ||
+                                         gCtx->sdma.instance[0].dma_unconfirmed);
+        const bool quarantineZero = (zrc == kIOReturnTimeout) ||
+                                    (zrc != kIOReturnSuccess && sdmaUnconf);
         {
             ScopedLock vp(gVramPoolLock);
-            if (!n1c_hung() && gCtx) {
+            if (!n1c_hung() && !quarantineZero && gCtx) {
                 if (allocatedHi) gCtx->gmc.vram_alloc_hi.free(a);
                 else             gCtx->gmc.vram_alloc.free(a);
                 telemetry_v2_sync_vram(gCtx);
             }
             if (isApp) app_budget_drop(s, p.size, !allocatedHi);
+        }
+        if (quarantineZero) {
+            const uint32_t leakedBos = __atomic_add_fetch(&gFlushLeakBos, 1u, __ATOMIC_ACQ_REL);
+            const uint64_t leakedBytes = __atomic_add_fetch(&gFlushLeakBytes, a.size, __ATOMIC_ACQ_REL);
+            RDNA4LOG("n1c: BoCreate slot %u zero timed out/unconfirmed (rc=0x%x, %llu KiB at mc 0x%llx); quarantining (%u BOs, %llu KiB leaked)",
+                     s->slot, static_cast<uint32_t>(zrc), (unsigned long long)(a.size >> 10),
+                     (unsigned long long)mc, leakedBos, (unsigned long long)(leakedBytes >> 10));
         }
         IOLockUnlock(s->lock);
         if (zrc != kIOReturnSuccess) return zrc;
@@ -697,10 +730,18 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle64) {
 
     // 1. If BO is mapped anywhere in GPU VA space, drain session GPU work, unmap all
     //    intervals belonging to this handle, and flush TLB BEFORE releasing memory!
-    bool flushFailed = false;
+    //    Retry transient wait / TLB-flush failures boundedly before failing closed to kRelLeak.
+    bool waitOk = true;
+    bool tlbFlushOk = true;
+    IOReturn waitRc = kIOReturnSuccess;
+    IOReturn flushRc = kIOReturnSuccess;
     if (s->bo[handle].mapCount > 0u) {
-        const IOReturn wrc = own_wait(s, kWaitCapNs);
-        if (wrc != kIOReturnSuccess) flushFailed = true;
+        for (uint32_t attempt = 0u; ; ++attempt) {
+            waitRc = own_wait(s, kWaitCapNs);
+            waitOk = (waitRc == kIOReturnSuccess);
+            if (!rdna4native::g2::bofree_retry_flush(n1c_hung(), waitOk, attempt)) break;
+            IODelay(200);
+        }
         if (s->rootPa != 0ull && s->maps && s->vaOrder) {
             ScopedLock vp(gVramPoolLock);
             PtMem mem{ s };
@@ -715,8 +756,13 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle64) {
         (void)va_idx_remove_handle(s->maps, s->vaOrder, s->vaCount, s->vaFreeHint, handle);
         s->bo[handle].mapCount = 0u;
         session_invalidate_exec_hints(s);
-        if (!flushFailed && session_flush_if_bound(s) != kIOReturnSuccess) {
-            flushFailed = true;
+        if (waitOk) {
+            for (uint32_t attempt = 0u; ; ++attempt) {
+                flushRc = session_flush_if_bound(s);
+                tlbFlushOk = (flushRc == kIOReturnSuccess);
+                if (!rdna4native::g2::bofree_retry_flush(n1c_hung(), tlbFlushOk, attempt)) break;
+                IODelay(200);
+            }
         }
     }
 
@@ -727,7 +773,18 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle64) {
         s->bo[handle].scanPinMask = 0u;
     }
 
-    const uint32_t mode = (flushFailed || n1c_hung()) ? kRelLeak : kRelNormal;
+    const bool flushLeak = rdna4native::g2::bofree_release_leaks(n1c_hung(), waitOk, tlbFlushOk);
+    if (flushLeak && (!waitOk || !tlbFlushOk)) {
+        const Bo &bl = s->bo[handle];
+        const uint32_t leakedBos = __atomic_add_fetch(&gFlushLeakBos, 1u, __ATOMIC_ACQ_REL);
+        const uint64_t leakedBytes = __atomic_add_fetch(&gFlushLeakBytes, bl.size, __ATOMIC_ACQ_REL);
+        RDNA4LOG("n1c: BoFree slot %u BO %u (%llu KiB at mc 0x%llx) drain/flush failed (wait=0x%x flush=0x%x hung=%u); quarantining (%u BOs, %llu KiB leaked)",
+                 s->slot, handle, (unsigned long long)(bl.size >> 10),
+                 (unsigned long long)bl.mc, static_cast<uint32_t>(waitRc),
+                 static_cast<uint32_t>(flushRc), n1c_hung() ? 1u : 0u,
+                 leakedBos, (unsigned long long)(leakedBytes >> 10));
+    }
+    const uint32_t mode = flushLeak ? kRelLeak : kRelNormal;
     DetachedSysMem detached {};
     bo_release_locked(s, handle, mode, &detached);
     IOLockUnlock(s->lock);
