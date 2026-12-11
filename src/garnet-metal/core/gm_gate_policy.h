@@ -87,6 +87,12 @@ enum {
 #define GM_GRNT_VRAM_PRESSURE_WARN     1u
 #define GM_GRNT_VRAM_PRESSURE_CRITICAL 2u
 
+#define GM_GRNT_INFO_OFF_BUDGET_FLAGS  172u
+#define GM_GRNT_INFO_OFF_BUDGET_CAP_LO 176u
+#define GM_GRNT_INFO_OFF_BUDGET_CAP_HI 180u
+#define GM_GRNT_BUDGET_VALID           (1u << 0)
+#define GM_GRNT_BUDGET_APP             (1u << 1)
+
 /* Compare (major, minor) cleanly so ABI 2.0 (major == 2, minor == 0) satisfies minor >= N checks. */
 static inline bool gm_gate_abi_at_least(uint32_t major, uint32_t minor,
                                         uint32_t req_major, uint32_t req_minor) {
@@ -113,17 +119,36 @@ typedef struct {
     bool     has_iosurf_multi_cons;
     bool     has_vram_pressure;
     bool     has_mes_umq;
+    bool     has_app_budget_cap;
     uint32_t abi_major;
     uint32_t abi_minor;
     uint32_t kext_build;
     uint32_t max_ibs;
     uint32_t vmid;
     uint32_t info_flags;
+    uint32_t budget_flags;
     uint32_t vram_pressure_level;
     uint32_t vram_pressure_util_permille;
+    uint64_t app_budget_cap_bytes;
     uint64_t vram_free_bytes;
     uint64_t vram_budget_bytes;
 } gm_grnt_probe_t;
+
+/* Align non-WindowServer VRAM working-set/allocation budget with kernel QueryInfo BUDGET_CAP
+ * across Full-BAR and Small-BAR GPUs, while preserving full VRAM for WindowServer. */
+static inline uint64_t gm_gate_effective_vram_budget(bool is_ws,
+                                                     uint64_t vram_bytes,
+                                                     const gm_grnt_probe_t *probe) {
+    if (is_ws) return vram_bytes;
+    const uint64_t fallback = (vram_bytes * 3ull) / 4ull;
+    if (probe && probe->ok && probe->has_app_budget_cap &&
+        probe->app_budget_cap_bytes > 0ull) {
+        if (fallback == 0ull || probe->app_budget_cap_bytes < fallback) {
+            return probe->app_budget_cap_bytes;
+        }
+    }
+    return fallback;
+}
 
 /* Full evaluated admission decision for the current process. */
 typedef struct {

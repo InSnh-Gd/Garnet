@@ -156,7 +156,12 @@ static BOOL rdna4_azero_reap_locked(BOOL waitAll, BOOL waitOne, VkResult *faultO
         const BOOL shouldWait = waitAll || (waitOne && !reaped);
         const uint64_t timeout = shouldWait ? UINT64_C(10000000000) : 0ull;
         VkResult wr = vk->wait_for_fences(RDNA4R.dev, 1u, &slot.fence, VK_TRUE, timeout);
-        if (wr == VK_TIMEOUT && !shouldWait) break;
+        if (wr == VK_TIMEOUT) {
+            if (!shouldWait) break;
+            /* Keep slot queued so a later poll/drain reaps its fence and completes slot.serial. */
+            if (faultOut) *faultOut = wr;
+            return NO;
+        }
 
         if (g_azeroCount > 1u) {
             memmove(&g_azeroSlots[0], &g_azeroSlots[1],
@@ -178,7 +183,7 @@ static BOOL rdna4_azero_reap_locked(BOOL waitAll, BOOL waitOne, VkResult *faultO
                 rdna4_azero_advance_completed(slot.azeroSeq);
             reaped = YES;
         } else {
-            /* Timeout or device lost: leak handles rather than risking GPU UAF. */
+            /* Device lost / hard error: leak handles rather than risking GPU UAF. */
             if (faultOut) *faultOut = wr;
             return NO;
         }
@@ -270,16 +275,17 @@ GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t memType, VkMemoryRequirements 
             .allocationSize = mr.size,
             .memoryTypeIndex = memType,
         };
+        const bool isDevLocal = (memType < RDNA4R.mp.memoryTypeCount) &&
+                                ((RDNA4R.mp.memoryTypes[memType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u);
         VkDeviceMemory mem = VK_NULL_HANDLE;
         r = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem);
         if (r != VK_SUCCESS) {
-            gm_memory_pool_reap(&RDNA4P.core,
-                                atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire),
-                                rdna4_now() + GM_POOL_IDLE_RELEASE_NS + 1ull);
-            bool isDevLocalRetry = (memType < RDNA4R.mp.memoryTypeCount) &&
-                                   ((RDNA4R.mp.memoryTypes[memType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u);
-            if (!isDevLocalRetry) (void)rdna4_linimg_flush_idle();
-            r = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem);
+            if (gm_memory_pool_oom_reclaim_ready(&RDNA4P.core, memType, isDevLocal)) {
+                r = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem);
+            }
+            if (r != VK_SUCCESS && gm_memory_pool_oom_wait_idle(&RDNA4P.core, memType, isDevLocal)) {
+                r = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &mem);
+            }
         }
         if (r == VK_SUCCESS) {
             void *mapped = NULL;
@@ -287,8 +293,6 @@ GARNET_INTERNAL VkResult rdna4_mem_alloc(uint32_t memType, VkMemoryRequirements 
                 if (vk->map_memory(RDNA4R.dev, mem, 0u, mr.size, 0u, &mapped) != VK_SUCCESS)
                     mapped = NULL;
             }
-            bool isDevLocal = (memType < RDNA4R.mp.memoryTypeCount) &&
-                              ((RDNA4R.mp.memoryTypes[memType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u);
             if (isDevLocal) gm_memory_pool_account_vram(&RDNA4P.core, (int64_t)mr.size);
             gm_memory_pool_account_logical(&RDNA4P.core, (int64_t)mr.size);
             a.mem = mem;
@@ -484,7 +488,6 @@ static BOOL rdna4_mem_zero_reused_gpu(RDNA4Mem *m) {
     uint64_t ser = 0ull;
     uint64_t nextVal = 0ull;
     if (sr == VK_SUCCESS) {
-        ser = gm_memory_pool_next_serial(&RDNA4P.core);
         VkTimelineSemaphoreSubmitInfo tsi = {
             .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
         };
@@ -502,6 +505,7 @@ static BOOL rdna4_mem_zero_reused_gpu(RDNA4Mem *m) {
             si.pSignalSemaphores = &g_azeroSem;
         }
         rdna4_qlock();
+        ser = gm_memory_pool_next_serial(&RDNA4P.core);
         sr = vk->queue_submit(RDNA4R.q, 1u, &si, fence);
         rdna4_qunlock();
     }
@@ -815,11 +819,15 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
                 };
                 VkResult impR = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &_mem.mem);
                 if (impR != VK_SUCCESS) {
-                    gm_memory_pool_reap(&RDNA4P.core,
-                                        atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire),
-                                        rdna4_now() + GM_POOL_IDLE_RELEASE_NS + 1ull);
-                    (void)rdna4_linimg_flush_idle();
-                    impR = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &_mem.mem);
+                    const bool impDevLocal = ((uint32_t)mt < RDNA4R.mp.memoryTypeCount) &&
+                                             ((RDNA4R.mp.memoryTypes[(uint32_t)mt].propertyFlags &
+                                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u);
+                    if (gm_memory_pool_oom_reclaim_ready(&RDNA4P.core, (uint32_t)mt, impDevLocal)) {
+                        impR = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &_mem.mem);
+                    }
+                    if (impR != VK_SUCCESS && gm_memory_pool_oom_wait_idle(&RDNA4P.core, (uint32_t)mt, impDevLocal)) {
+                        impR = vk->allocate_memory(RDNA4R.dev, &mai, NULL, &_mem.mem);
+                    }
                 }
                 if (impR == VK_SUCCESS &&
                     vk->bind_buffer_memory(RDNA4R.dev, _buf, _mem.mem, 0u) == VK_SUCCESS) {

@@ -1617,6 +1617,143 @@ static void test_managed_adaptive_readonly_compute_skip(void) {
     mock_vk_destroy(&mv);
 }
 
+typedef struct {
+    uint32_t calls;
+    uint32_t vram_calls;
+    uint32_t gtt_calls;
+    bool     free_on_vram;
+    bool     free_on_gtt;
+    uint64_t min_completed_for_free;
+    gm_memory_pool_t *pool;
+} mock_ded_oom_flush_ctx_t;
+
+static bool mock_ded_oom_flush_cb(void *ctx, uint32_t mem_type, bool is_device_local) {
+    (void)mem_type;
+    mock_ded_oom_flush_ctx_t *c = (mock_ded_oom_flush_ctx_t *)ctx;
+    assert(gm_lock_tls()->depth == 0u);
+    c->calls++;
+    if (is_device_local) c->vram_calls++;
+    else c->gtt_calls++;
+    uint64_t comp = c->pool ? atomic_load_explicit(&c->pool->completed_serial, memory_order_acquire) : 0ull;
+    if (comp < c->min_completed_for_free) return false;
+    return is_device_local ? c->free_on_vram : c->free_on_gtt;
+}
+
+typedef struct {
+    gm_memory_pool_t *pool;
+    uint64_t          pending_serial;
+    bool              gpu_done;
+    uint32_t          poll_calls;
+} mock_free_poll_ctx_t;
+
+static void mock_free_poll_cb(void *ctx) {
+    mock_free_poll_ctx_t *c = (mock_free_poll_ctx_t *)ctx;
+    assert(gm_lock_tls()->depth == 0u);
+    c->poll_calls++;
+    if (c->gpu_done && c->pending_serial != 0ull) {
+        uint64_t ser = c->pending_serial;
+        c->pending_serial = 0ull;
+        gm_memory_pool_complete_serial(c->pool, ser);
+    }
+}
+
+static void test_oom_reclaim_helpers_and_free_poll_extra(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_bind_current(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    vk.device_wait_idle = mock_oom_device_wait_idle;
+    g_oom_wait_idle_calls = 0;
+    mock_vk_fill_platform(&mv, &plat);
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+
+    mock_ded_oom_flush_ctx_t fctx = {
+        .pool = &pool,
+        .free_on_vram = true,
+        .free_on_gtt = false,
+        .min_completed_for_free = 0ull,
+    };
+    gm_memory_pool_set_oom_flush(&pool, mock_ded_oom_flush_cb, &fctx);
+
+    /* 1. Dedicated-path ready reclaim flushes ready recycled blocks + invokes VRAM oom_flush_fn
+     *    without calling vkDeviceWaitIdle. */
+    gm_mem_alloc_t r1;
+    assert(gm_memory_pool_alloc(&pool, 0u, 2ull << 20, 4096ull, false, false, false, &r1) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &r1, 0ull);
+    assert(pool.nrecycled == 1u);
+    assert(gm_memory_pool_oom_reclaim_ready(&pool, 0u, true));
+    assert(pool.nrecycled == 0u && fctx.vram_calls == 1u && g_oom_wait_idle_calls == 0);
+
+    /* 2. Pending retired dedicated block (retire_serial > completed_serial): ready reclaim
+     *    cannot free it when oom_flush_fn returns false; wait_idle runs vkDeviceWaitIdle,
+     *    advances completed_serial, flushes retired[], and re-invokes oom_flush_fn. */
+    fctx.free_on_vram = false;
+    uint64_t ser1 = gm_memory_pool_next_serial(&pool);
+    gm_mem_alloc_t big1;
+    assert(gm_memory_pool_alloc(&pool, 0u, 80ull << 20, 4096ull, false, false, false, &big1) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &big1, ser1);
+    assert(pool.nretired == 1u);
+
+    assert(!gm_memory_pool_oom_reclaim_ready(&pool, 0u, true));
+    assert(pool.nretired == 1u && g_oom_wait_idle_calls == 0);
+
+    assert(gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(g_oom_wait_idle_calls == 1 && pool.nretired == 0u);
+    assert(atomic_load(&pool.completed_serial) >= ser1);
+    assert(fctx.vram_calls == 3u);
+
+    /* 3. In-flight serial with empty retired[] still runs wait_idle when oom_flush_fn is set
+     *    (allowing previously-in-flight Managed / IOAccel VRAM entries to be evicted). */
+    uint64_t ser2 = gm_memory_pool_next_serial(&pool);
+    fctx.free_on_vram = true;
+    fctx.min_completed_for_free = ser2;
+    assert(!gm_memory_pool_oom_reclaim_ready(&pool, 0u, true));
+    assert(gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(g_oom_wait_idle_calls == 2 && atomic_load(&pool.completed_serial) >= ser2);
+
+    /* 4. Ranked lock held suppresses wait_idle cleanly (no lock-order inversion). */
+    uint64_t ser3 = gm_memory_pool_next_serial(&pool);
+    gm_mutex_lock(&dev.queue_mu);
+    assert(!gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    gm_mutex_unlock(&dev.queue_mu);
+    assert(g_oom_wait_idle_calls == 2);
+    gm_memory_pool_complete_serial(&pool, ser3);
+
+    /* 5. gm_memory_pool_free() polls poll_extra_fn at entry so direct callers (e.g. Managed/ring)
+     *    unstick completed async-zero serials and free immediately without growing retired[]. */
+    gm_memory_pool_set_oom_flush(&pool, NULL, NULL);
+    mock_free_poll_ctx_t pctx = { .pool = &pool };
+    gm_memory_pool_set_poll_extra(&pool, mock_free_poll_cb, &pctx);
+    pctx.pending_serial = gm_memory_pool_next_serial(&pool);
+    gm_mem_alloc_t big2;
+    assert(gm_memory_pool_alloc(&pool, 0u, 80ull << 20, 4096ull, false, false, false, &big2) == VK_SUCCESS);
+    pctx.gpu_done = true;
+    uint32_t polls_before = pctx.poll_calls;
+    gm_memory_pool_free(&pool, &big2, pctx.pending_serial);
+    assert(pctx.poll_calls > polls_before);
+    assert(pctx.pending_serial == 0ull);
+    assert(pool.nretired == 0u);
+
+    /* 6. Quarantined device suppresses wait_idle fail-closed (zero vkDeviceWaitIdle calls). */
+    uint64_t ser4 = gm_memory_pool_next_serial(&pool);
+    gm_memory_pool_set_oom_flush(&pool, mock_ded_oom_flush_cb, &fctx);
+    gm_vk_quarantine(&dev, VK_ERROR_DEVICE_LOST);
+    assert(!gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(g_oom_wait_idle_calls == 2);
+    gm_memory_pool_complete_serial(&pool, ser4);
+
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_defaults_ws_and_killswitch();
@@ -1627,6 +1764,7 @@ int main(void) {
     test_v021_slab_bda_per_span_defer_zerofill_and_dirty_shift();
     test_v021_defer_callback_fifo_ordering_on_completed_serial();
     test_v021_oom_flush_and_wait_idle_retry();
+    test_oom_reclaim_helpers_and_free_poll_extra();
     test_eager_managed_vram_bda_init_sync_and_pool_improvements();
     test_heap_reuse_highwater_and_alias_gate();
     test_heap_subresource_and_placement_validation();

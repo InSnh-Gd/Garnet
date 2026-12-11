@@ -799,21 +799,27 @@ static bool gm_pool_oom_flush_cb(void *ctx, uint32_t mem_type, bool is_device_lo
     (void)ctx;
     (void)mem_type;
     if (is_device_local) {
-        if (!RDNA4R.managedMgr.vkd || !RDNA4R.managedMgr.dualcopy_enabled) return false;
-        int expected = 0;
-        if (!atomic_compare_exchange_strong_explicit(&g_managedOomSweepActive, &expected, 1,
-                                                     memory_order_acq_rel, memory_order_relaxed)) {
-            return false;
+        bool freedAny = false;
+        if (rdna4_ioaccel_vram_evict_idle(UINT64_MAX, RDNA4N_VRAM_PRESSURE_CRITICAL) > 0u) {
+            freedAny = true;
         }
-        uint64_t doneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
-        uint64_t nowNs = rdna4_now();
-        uint32_t dem = gm_managed_sweep_demote(&RDNA4R.managedMgr, doneSer, nowNs, true,
-                                               gm_managed_vram_to_shadow_sync_cb, NULL);
-        if (dem > 0u && RDNA4P.on) {
-            gm_memory_pool_reap(&RDNA4P.core, doneSer, nowNs + GM_POOL_IDLE_RELEASE_NS + 1ull);
+        if (RDNA4R.managedMgr.vkd && RDNA4R.managedMgr.dualcopy_enabled) {
+            int expected = 0;
+            if (atomic_compare_exchange_strong_explicit(&g_managedOomSweepActive, &expected, 1,
+                                                        memory_order_acq_rel, memory_order_relaxed)) {
+                uint64_t doneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+                uint64_t nowNs = rdna4_now();
+                uint32_t dem = gm_managed_sweep_demote(&RDNA4R.managedMgr, doneSer, nowNs, true,
+                                                       gm_managed_vram_to_shadow_sync_cb, NULL);
+                if (dem > 0u) freedAny = true;
+                atomic_store_explicit(&g_managedOomSweepActive, 0, memory_order_release);
+            }
         }
-        atomic_store_explicit(&g_managedOomSweepActive, 0, memory_order_release);
-        return dem > 0u;
+        if (freedAny && RDNA4P.on) {
+            uint64_t doneSer = atomic_load_explicit(&RDNA4P.core.completed_serial, memory_order_acquire);
+            gm_memory_pool_reap(&RDNA4P.core, doneSer, rdna4_now() + GM_POOL_IDLE_RELEASE_NS + 1ull);
+        }
+        return freedAny;
     }
     return rdna4_linimg_flush_idle() > 0u;
 }
@@ -1296,9 +1302,10 @@ GARNET_INTERNAL rdna4dc_caps rdna4_device_caps(void) {
     if (nheaps == 0u && vramBytes > 0ull) {
         heaps[nheaps++] = (rdna4dc_heap){ .size = vramBytes, .device_local = 1 };
     }
-    /* Non-WindowServer apps are capped at 75% of VRAM (matching kernel app_vram_cap_bytes());
-     * WindowServer keeps the full VRAM budget. */
-    const uint64_t budgetBytes = rdna4_is_ws() ? vramBytes : ((vramBytes * 3ull) / 4ull);
+    /* Non-WindowServer apps follow kernel QueryInfo BUDGET_CAP (capped at 75% VRAM fallback)
+     * across Full-BAR and Small-BAR GPUs; WindowServer keeps the full VRAM budget. */
+    const uint64_t budgetBytes = gm_gate_effective_vram_budget(
+        rdna4_is_ws() ? true : false, vramBytes, &RDNA4R.grntProbe);
     const rdna4dc_metal3_probe m3probe = gm_build_metal3_probe();
     rdna4dc_properties p = {
         .name = props->deviceName[0] ? props->deviceName : "AMD Radeon (native Vulkan)",

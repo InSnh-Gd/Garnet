@@ -387,6 +387,17 @@ bool gm_gate_probe_grnt(const gm_platform_ops_t *plat, gm_grnt_probe_t *out) {
     out->has_vram_pressure     = (flags & GM_GRNT_CAP_VRAM_PRESSURE) != 0u;
     out->has_mes_umq           = (flags & GM_GRNT_CAP_MES_UMQ) != 0u;
 
+    uint32_t budget_flags = 0u;
+    uint32_t budget_cap_lo = 0u;
+    uint32_t budget_cap_hi = 0u;
+    memcpy(&budget_flags, info_buf + GM_GRNT_INFO_OFF_BUDGET_FLAGS, sizeof(budget_flags));
+    memcpy(&budget_cap_lo, info_buf + GM_GRNT_INFO_OFF_BUDGET_CAP_LO, sizeof(budget_cap_lo));
+    memcpy(&budget_cap_hi, info_buf + GM_GRNT_INFO_OFF_BUDGET_CAP_HI, sizeof(budget_cap_hi));
+    out->budget_flags         = budget_flags;
+    out->app_budget_cap_bytes = ((uint64_t)budget_cap_hi << 32) | (uint64_t)budget_cap_lo;
+    out->has_app_budget_cap   = ((budget_flags & GM_GRNT_BUDGET_VALID) != 0u &&
+                                 out->app_budget_cap_bytes > 0ull);
+
     uint32_t pressure_lvl = 0u;
     uint32_t util_permille = 0u;
     uint64_t vram_free = 0ull;

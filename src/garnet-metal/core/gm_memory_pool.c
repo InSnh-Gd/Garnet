@@ -746,6 +746,71 @@ void gm_memory_pool_reap(gm_memory_pool_t *p, uint64_t completed_serial, uint64_
     gm_retire_cb_list_run(&cbs);
 }
 
+bool gm_memory_pool_oom_reclaim_ready(gm_memory_pool_t *p, uint32_t mem_type, bool is_dev_local) {
+    if (!p || !p->vkd) return false;
+    const bool can_run_cbs = (gm_lock_tls()->depth == 0u);
+    gm_vk_destroy_list_t oom_dl = { 0 };
+    gm_retire_cb_list_t oom_cbs = { 0 };
+
+    gm_pool_poll_extra_unlocked(p);
+    uint64_t cur_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
+    gm_mutex_lock(&p->pool_mu);
+    bool freed_ready = gm_pool_flush_ready_locked(p, cur_comp, &oom_dl,
+                                                  can_run_cbs ? &oom_cbs : NULL);
+    gm_mutex_unlock(&p->pool_mu);
+    gm_vk_destroy_list_run(p->vkd, &oom_dl);
+    gm_retire_cb_list_run(&oom_cbs);
+    if (can_run_cbs && p->oom_flush_fn) {
+        if (p->oom_flush_fn(p->oom_flush_ctx, mem_type, is_dev_local))
+            freed_ready = true;
+    }
+    return freed_ready;
+}
+
+bool gm_memory_pool_oom_wait_idle(gm_memory_pool_t *p, uint32_t mem_type, bool is_dev_local) {
+    if (!p || !p->vkd || !p->vkd->vk.device_wait_idle || gm_vk_is_quarantined(p->vkd))
+        return false;
+    if (gm_lock_tls()->depth != 0u) return false;
+
+    gm_mutex_lock(&p->pool_mu);
+    bool has_pending = (p->nretired > 0u || p->nrecycled > 0u || p->nslab_deferred > 0u);
+    gm_mutex_unlock(&p->pool_mu);
+    if (!has_pending && p->oom_flush_fn) {
+        uint64_t sub_cur = atomic_load_explicit(&p->submitted_serial, memory_order_acquire);
+        uint64_t comp_cur = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
+        if (sub_cur > comp_cur) has_pending = true;
+    }
+    if (!has_pending) return false;
+
+    /* Hold all Vulkan queue locks in fixed canonical order across vkDeviceWaitIdle
+     * so no concurrent vkQueueSubmit violates Vulkan external queue sync rules. */
+    gm_mutex_lock(&p->vkd->queue_mu);
+    pthread_mutex_lock(&p->vkd->compute_q_mu.mu);
+    pthread_mutex_lock(&p->vkd->transfer_q_mu.mu);
+    uint64_t sub = atomic_load_explicit(&p->submitted_serial, memory_order_acquire);
+    VkResult wr = p->vkd->vk.device_wait_idle(p->vkd->dev);
+    pthread_mutex_unlock(&p->vkd->transfer_q_mu.mu);
+    pthread_mutex_unlock(&p->vkd->compute_q_mu.mu);
+    gm_mutex_unlock(&p->vkd->queue_mu);
+    if (wr != VK_SUCCESS) return false;
+
+    gm_memory_pool_complete_all_up_to(p, sub);
+    gm_pool_poll_extra_unlocked(p);
+    uint64_t after_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
+    gm_vk_destroy_list_t oom_dl = { 0 };
+    gm_retire_cb_list_t oom_cbs = { 0 };
+    gm_mutex_lock(&p->pool_mu);
+    bool freed_idle = gm_pool_flush_ready_locked(p, after_comp, &oom_dl, &oom_cbs);
+    gm_mutex_unlock(&p->pool_mu);
+    gm_vk_destroy_list_run(p->vkd, &oom_dl);
+    gm_retire_cb_list_run(&oom_cbs);
+    if (p->oom_flush_fn) {
+        if (p->oom_flush_fn(p->oom_flush_ctx, mem_type, is_dev_local))
+            freed_idle = true;
+    }
+    return freed_idle;
+}
+
 VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
                               uint32_t mem_type,
                               uint64_t size,
@@ -949,59 +1014,13 @@ VkResult gm_memory_pool_alloc(gm_memory_pool_t *p,
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkResult r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
     if (r != VK_SUCCESS) {
-        /* Reclaim ready recycled standalone blocks, empty slabs, and idle host-import
+        /* Reclaim ready recycled standalone blocks, empty slabs, and external OOM
          * caches before failing, then drain in-flight retirements via vkDeviceWaitIdle. */
-        gm_vk_destroy_list_t oom_dl = { 0 };
-        gm_retire_cb_list_t oom_cbs = { 0 };
-        gm_pool_poll_extra_unlocked(p);
-        uint64_t cur_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
-        gm_mutex_lock(&p->pool_mu);
-        bool freed_ready = gm_pool_flush_ready_locked(p, cur_comp, &oom_dl,
-                                                      can_run_cbs ? &oom_cbs : NULL);
-        gm_mutex_unlock(&p->pool_mu);
-        gm_vk_destroy_list_run(p->vkd, &oom_dl);
-        gm_retire_cb_list_run(&oom_cbs);
-        if (can_run_cbs && p->oom_flush_fn) {
-            if (p->oom_flush_fn(p->oom_flush_ctx, mem_type, is_dev_local))
-                freed_ready = true;
-        }
-        if (freed_ready) {
+        if (gm_memory_pool_oom_reclaim_ready(p, mem_type, is_dev_local)) {
             r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
         }
-        if (r != VK_SUCCESS && p->vkd->vk.device_wait_idle && !gm_vk_is_quarantined(p->vkd) &&
-            can_run_cbs) {
-            gm_mutex_lock(&p->pool_mu);
-            bool has_pending = (p->nretired > 0u || p->nrecycled > 0u || p->nslab_deferred > 0u);
-            gm_mutex_unlock(&p->pool_mu);
-            if (has_pending) {
-                /* Hold all Vulkan queue locks in fixed canonical order across vkDeviceWaitIdle
-                 * so no concurrent vkQueueSubmit violates Vulkan external queue sync rules. */
-                gm_mutex_lock(&p->vkd->queue_mu);
-                pthread_mutex_lock(&p->vkd->compute_q_mu.mu);
-                pthread_mutex_lock(&p->vkd->transfer_q_mu.mu);
-                uint64_t sub = atomic_load_explicit(&p->submitted_serial, memory_order_acquire);
-                VkResult wr = p->vkd->vk.device_wait_idle(p->vkd->dev);
-                pthread_mutex_unlock(&p->vkd->transfer_q_mu.mu);
-                pthread_mutex_unlock(&p->vkd->compute_q_mu.mu);
-                gm_mutex_unlock(&p->vkd->queue_mu);
-                if (wr == VK_SUCCESS) {
-                    gm_memory_pool_complete_all_up_to(p, sub);
-                    gm_pool_poll_extra_unlocked(p);
-                    uint64_t after_comp = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
-                    gm_mutex_lock(&p->pool_mu);
-                    bool freed_idle = gm_pool_flush_ready_locked(p, after_comp, &oom_dl, &oom_cbs);
-                    gm_mutex_unlock(&p->pool_mu);
-                    gm_vk_destroy_list_run(p->vkd, &oom_dl);
-                    gm_retire_cb_list_run(&oom_cbs);
-                    if (p->oom_flush_fn) {
-                        if (p->oom_flush_fn(p->oom_flush_ctx, mem_type, is_dev_local))
-                            freed_idle = true;
-                    }
-                    if (freed_idle) {
-                        r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
-                    }
-                }
-            }
+        if (r != VK_SUCCESS && gm_memory_pool_oom_wait_idle(p, mem_type, is_dev_local)) {
+            r = p->vkd->vk.allocate_memory(p->vkd->dev, &mai, NULL, &mem);
         }
     }
     if (r != VK_SUCCESS) return r;
@@ -1057,6 +1076,7 @@ static void gm_pool_push_retire_locked(gm_memory_pool_t *p, const gm_retire_item
 
 void gm_memory_pool_free(gm_memory_pool_t *p, gm_mem_alloc_t *alloc, uint64_t retire_serial) {
     if (!p || !alloc || alloc->mem == VK_NULL_HANDLE) return;
+    gm_pool_poll_extra_unlocked(p);
     const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
     const uint64_t now_ns = (p->vkd && p->vkd->plat.now_ns_fn)
         ? p->vkd->plat.now_ns_fn(p->vkd->plat.ctx) : gm_posix_now_ns(NULL);
@@ -1209,6 +1229,7 @@ void gm_memory_pool_defer_image(gm_memory_pool_t *p, VkImage img, VkImageView vi
 void gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void *ctx,
                                    uint64_t retire_serial) {
     if (!p || !cb) return;
+    gm_pool_poll_extra_unlocked(p);
     gm_retire_item_t it = {
         .retire_serial = retire_serial,
         .cb = cb,
@@ -1222,7 +1243,8 @@ void gm_memory_pool_defer_callback(gm_memory_pool_t *p, gm_retire_cb_fn cb, void
      * overtakes queued Vulkan handle destruction at the same or earlier serial. */
     gm_pool_push_retire_locked(p, &it, &dlist);
     const uint64_t completed = atomic_load_explicit(&p->completed_serial, memory_order_acquire);
-    if (retire_serial <= completed) {
+    if (retire_serial <= completed || p->nretired >= 64u ||
+        p->retire_backlog_bytes >= GM_POOL_RETIRE_BACKLOG_CAP) {
         const uint64_t now_ns = (p->vkd && p->vkd->plat.now_ns_fn)
             ? p->vkd->plat.now_ns_fn(p->vkd->plat.ctx) : gm_posix_now_ns(NULL);
         gm_pool_reap_locked(p, completed, now_ns, &dlist, can_run_cbs ? &cbs : NULL);

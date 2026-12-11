@@ -23,6 +23,8 @@ typedef struct {
     uint32_t    grnt_vmid;
     uint32_t    grnt_pressure_level;
     uint32_t    grnt_pressure_permille;
+    uint32_t    grnt_budget_flags;
+    uint64_t    grnt_app_budget_cap;
     uint64_t    grnt_vram_free;
     uint64_t    grnt_vram_budget;
     size_t      grnt_query_override_sz;
@@ -80,6 +82,11 @@ static int fake_grnt_call(void *ctx, uint32_t sel,
         memcpy(b + 4u, &build, sizeof(build));
         memcpy(b + 8u, &c->grnt_flags, sizeof(c->grnt_flags));
         if (reply_sz >= GM_GRNT_QUERYINFO_BYTES) {
+            uint32_t cap_lo = (uint32_t)(c->grnt_app_budget_cap & 0xFFFFFFFFull);
+            uint32_t cap_hi = (uint32_t)(c->grnt_app_budget_cap >> 32);
+            memcpy(b + GM_GRNT_INFO_OFF_BUDGET_FLAGS, &c->grnt_budget_flags, sizeof(c->grnt_budget_flags));
+            memcpy(b + GM_GRNT_INFO_OFF_BUDGET_CAP_LO, &cap_lo, sizeof(cap_lo));
+            memcpy(b + GM_GRNT_INFO_OFF_BUDGET_CAP_HI, &cap_hi, sizeof(cap_hi));
             memcpy(b + 192u, &c->grnt_pressure_level, sizeof(c->grnt_pressure_level));
             memcpy(b + 196u, &c->grnt_pressure_permille, sizeof(c->grnt_pressure_permille));
             memcpy(b + 200u, &c->grnt_vram_free, sizeof(c->grnt_vram_free));
@@ -206,6 +213,8 @@ static void test_killfile_denylist_and_grnt_probe(void) {
                       GM_GRNT_CAP_MES_UMQ,
         .grnt_pressure_level = GM_GRNT_VRAM_PRESSURE_WARN,
         .grnt_pressure_permille = 825u,
+        .grnt_budget_flags = GM_GRNT_BUDGET_VALID | GM_GRNT_BUDGET_APP,
+        .grnt_app_budget_cap = 11664ull << 20,
         .grnt_vram_free = 2ull << 30,
         .grnt_vram_budget = 12ull << 30,
     };
@@ -221,7 +230,24 @@ static void test_killfile_denylist_and_grnt_probe(void) {
            probe.has_iosurf_multi_cons && probe.has_vram_pressure && probe.has_mes_umq);
     assert(probe.vram_pressure_level == GM_GRNT_VRAM_PRESSURE_WARN);
     assert(probe.vram_pressure_util_permille == 825u);
+    assert(probe.has_app_budget_cap && probe.app_budget_cap_bytes == (11664ull << 20));
     assert(probe.vram_free_bytes == (2ull << 30) && probe.vram_budget_bytes == (12ull << 30));
+
+    /* Effective VRAM budget aligns non-WS with kernel BUDGET_CAP (Full-BAR & Small-BAR)
+     * while preserving full VRAM for WindowServer and safe 75% fallback when absent/oversized. */
+    const uint64_t vram16 = 16ull << 30;
+    assert(gm_gate_effective_vram_budget(true, vram16, &probe) == vram16);
+    assert(gm_gate_effective_vram_budget(false, vram16, &probe) == (11664ull << 20));
+    gm_grnt_probe_t smallBarProbe = probe;
+    smallBarProbe.app_budget_cap_bytes = 64ull << 20;
+    assert(gm_gate_effective_vram_budget(false, vram16, &smallBarProbe) == (64ull << 20));
+    gm_grnt_probe_t noCapProbe = probe;
+    noCapProbe.has_app_budget_cap = false;
+    assert(gm_gate_effective_vram_budget(false, vram16, &noCapProbe) == (12ull << 30));
+    gm_grnt_probe_t oversizedProbe = probe;
+    oversizedProbe.app_budget_cap_bytes = 15ull << 30;
+    assert(gm_gate_effective_vram_budget(false, vram16, &oversizedProbe) == (12ull << 30));
+    assert(gm_gate_effective_vram_budget(false, vram16, NULL) == (12ull << 30));
 
     /* Fail closed on hung GPU, ABI 1.x major mismatch, short 192 B QUERYINFO, or bad VMID. */
     ctx.grnt_flags = GM_GRNT_INFO_FLAG_HUNG;
