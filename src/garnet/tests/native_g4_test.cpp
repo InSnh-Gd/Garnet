@@ -162,6 +162,90 @@ void test_budget_close_log_and_appvis(Suite &s) {
     s.check(appvis_ok(true, true, 64ull << 20, 64ull << 20, 64ull << 20), "WS exempt from appvis cap");
 }
 
+void test_multi_sku_vram_caps_and_budget_avail(Suite &s) {
+    constexpr uint64_t kMiB = 1ull << 20;
+
+    // 16 GiB Full-BAR (visPool=15384 MiB, hiPool=64 MiB, vis=15472 MiB, real=16304 MiB):
+    // appVramCap must never exceed appVisCap + hiPool, and QueryInfo avail must drop to 0
+    // when visible cap is saturated and hiFree == 0 (no phantom 561 MiB advertised).
+    {
+        const uint64_t visPool = 15384ull * kMiB;
+        const uint64_t hiPool  = 64ull * kMiB;
+        const uint64_t visVram = 15472ull * kMiB;
+        const uint64_t realVram = 16304ull * kMiB;
+        const uint64_t visCap  = app_vis_cap(visPool, visVram, kAppVisDefault);
+        const uint64_t vramCap = app_vram_cap(visPool, hiPool, visVram, realVram, kAppVisDefault);
+        s.check(visCap == 11538ull * kMiB, "16 GiB Full-BAR app_vis_cap == 75% of visPool");
+        s.check(vramCap == 11586ull * kMiB, "16 GiB Full-BAR app_vram_cap == 75% of allocatable pools");
+        s.check(vramCap <= visCap + hiPool, "16 GiB Full-BAR app_vram_cap <= app_vis_cap + hiPool");
+
+        // Saturated visible cap with hiFree == 0 -> 0 available even while visFree > 0 and held < vramCap.
+        const uint64_t availFullVisNoHi = app_budget_avail(
+            vramCap, visCap, visCap, visCap, visPool - visCap, 0ull);
+        s.check(availFullVisNoHi == 0ull, "16 GiB Full-BAR saturated visCap + hiFree=0 -> avail == 0");
+
+        // Saturated visible cap with hiFree == 64 MiB -> remaining aggregate cap (48 MiB).
+        const uint64_t availWithHi = app_budget_avail(
+            vramCap, visCap, visCap, visCap, visPool - visCap, hiPool);
+        s.check(availWithHi == (vramCap - visCap), "16 GiB Full-BAR saturated visCap + hiFree=64 MiB -> capAvail");
+
+        // Saturated visible cap with hiFree == 16 MiB -> bounded by actual hiFree (16 MiB).
+        const uint64_t availPartialHi = app_budget_avail(
+            vramCap, visCap, visCap, visCap, visPool - visCap, 16ull * kMiB);
+        s.check(availPartialHi == 16ull * kMiB, "16 GiB Full-BAR saturated visCap + hiFree=16 MiB -> 16 MiB");
+    }
+
+    // 8 GiB, 24 GiB, and 32 GiB Full-BAR SKUs (including zero-hiPool and non-zero hiPool).
+    struct FullBarSku {
+        const char *name;
+        uint64_t visPool;
+        uint64_t hiPool;
+        uint64_t visVram;
+        uint64_t realVram;
+    };
+    const FullBarSku fullSkus[] = {
+        { "8 GiB Full-BAR",  8000ull * kMiB,  0ull,          8192ull * kMiB,  8192ull * kMiB },
+        { "24 GiB Full-BAR", 24000ull * kMiB, 256ull * kMiB, 24256ull * kMiB, 24576ull * kMiB },
+        { "32 GiB Full-BAR", 32000ull * kMiB, 512ull * kMiB, 32256ull * kMiB, 32768ull * kMiB },
+    };
+    for (const auto &sku : fullSkus) {
+        const uint64_t visCap  = app_vis_cap(sku.visPool, sku.visVram, kAppVisDefault);
+        const uint64_t vramCap = app_vram_cap(sku.visPool, sku.hiPool, sku.visVram, sku.realVram, kAppVisDefault);
+        s.check(visCap == (sku.visPool * 3ull) / 4ull, sku.name);
+        s.check(vramCap <= visCap + sku.hiPool, sku.name);
+        s.check(app_budget_avail(vramCap, visCap, visCap, visCap, sku.visPool - visCap, 0ull) == 0ull, sku.name);
+        s.check(app_budget_avail(vramCap, 0ull, visCap, 0ull, sku.visPool, sku.hiPool) == vramCap, sku.name);
+    }
+
+    // 256 MiB Small-BAR SKU (visPool=200 MiB, hiPool=15800 MiB, bootCap=64 MiB).
+    {
+        const uint64_t visPool = 200ull * kMiB;
+        const uint64_t hiPool  = 15800ull * kMiB;
+        const uint64_t visVram = 256ull * kMiB;
+        const uint64_t realVram = 16304ull * kMiB;
+        const uint64_t visCap  = app_vis_cap(visPool, visVram, kAppVisDefault);
+        const uint64_t vramCap = app_vram_cap(visPool, hiPool, visVram, realVram, kAppVisDefault);
+        s.check(visCap == 64ull * kMiB, "Small-BAR 256 MiB app_vis_cap preserves 64 MiB default");
+        s.check(vramCap == 12000ull * kMiB && vramCap <= visCap + hiPool,
+                "Small-BAR 256 MiB app_vram_cap <= 64 MiB + hiPool");
+        // Tiny visPool (< 2 * bootCap) still clamps app_vis_cap to visPool / 2.
+        s.check(app_vis_cap(100ull * kMiB, visVram, kAppVisDefault) == 50ull * kMiB,
+                "Small-BAR tiny visPool clamps app_vis_cap to halfPool");
+        // Small-BAR with small hiPool clamps app_vram_cap to app_vis_cap + hiPool.
+        s.check(app_vram_cap(visPool, 100ull * kMiB, visVram, 356ull * kMiB, kAppVisDefault) == 164ull * kMiB,
+                "Small-BAR small hiPool clamps app_vram_cap to app_vis_cap + hiPool");
+        // Small-BAR QueryInfo avail honors visCap when hiFree == 0.
+        s.check(app_budget_avail(vramCap, visCap, visCap, visCap, visPool - visCap, 0ull) == 0ull,
+                "Small-BAR saturated visCap + hiFree=0 -> avail == 0");
+    }
+
+    // Overflow safety at UINT64_MAX boundaries.
+    s.check(app_vram_cap(UINT64_MAX - 1024ull, 4096ull, UINT64_MAX, UINT64_MAX, kAppVisDefault) <=
+            three_quarters_u64(UINT64_MAX), "app_vram_cap overflow-safe");
+    s.check(app_budget_avail(UINT64_MAX, 0ull, UINT64_MAX, 0ull, UINT64_MAX - 10ull, 100ull) == UINT64_MAX,
+            "app_budget_avail overflow-safe");
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -171,6 +255,7 @@ int main(int argc, char **argv) {
     test_latches_and_admission(s);
     test_allowlist_denylist_and_strikes(s);
     test_budget_close_log_and_appvis(s);
+    test_multi_sku_vram_caps_and_budget_avail(s);
     std::printf("native_g4_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

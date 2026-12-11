@@ -414,7 +414,7 @@ $(BUILD)/native_g1_test: native_g1_test.cpp | $(BUILD)
 $(BUILD)/native_g2_test: native_g2_test.cpp | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
-$(BUILD)/native_g4_test: native_g4_test.cpp $(SRC)/amd/native_open_policy_pure.h $(SRC)/GarnetNativeABI.h | $(BUILD)
+$(BUILD)/native_g4_test: native_g4_test.cpp $(SRC)/amd/garnet_app_policy_pure.h $(SRC)/amd/native_open_policy_pure.h $(SRC)/GarnetNativeABI.h | $(BUILD)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 
 $(BUILD)/native_g5_test: native_g5_test.cpp | $(BUILD)

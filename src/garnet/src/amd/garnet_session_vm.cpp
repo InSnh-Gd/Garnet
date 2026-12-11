@@ -1531,10 +1531,11 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     o->reserved[1] = static_cast<uint32_t>(wc >> 32);
     o->reserved[2] = RDNA4N_ABI_MINOR;
     const uint64_t vramCap = app_vram_cap_bytes();
+    const uint64_t visCap  = app_vis_cap_bytes();
     const uint64_t held    = __atomic_load_n(&gAppVramHeld, __ATOMIC_RELAXED);
-    const uint64_t capAvail = (vramCap > held) ? (vramCap - held) : 0ull;
-    const uint64_t poolFree = visFree + hiFree;
-    const uint64_t avail    = capAvail < poolFree ? capAvail : poolFree;
+    const uint64_t visHeld = __atomic_load_n(&gAppVisHeld, __ATOMIC_RELAXED);
+    const uint64_t avail   = rdna4native::g4::app_budget_avail(
+        vramCap, held, visCap, visHeld, visFree, hiFree);
     if (!s->ws && multi_on()) {
         o->reserved[RDNA4N_INFO_R_BUDGET_FLAGS]    = RDNA4N_BUDGET_VALID | (s->isApp ? RDNA4N_BUDGET_APP : 0u);
         o->reserved[RDNA4N_INFO_R_BUDGET_CAP_LO]   = static_cast<uint32_t>(vramCap & 0xFFFFFFFFull);

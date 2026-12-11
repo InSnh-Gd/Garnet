@@ -425,4 +425,52 @@ constexpr bool appvis_counts(bool appsNow, bool isWs, bool isVis) {
     return appsNow && !isWs && isVis;
 }
 
+// ---- Universal multi-SKU VRAM / visible-VRAM caps & QueryInfo avail --------
+constexpr uint64_t add_sat_u64(uint64_t a, uint64_t b) {
+    return (b > UINT64_MAX - a) ? UINT64_MAX : (a + b);
+}
+
+constexpr uint64_t three_quarters_u64(uint64_t v) {
+    return (v / 4ull) * 3ull + ((v % 4ull) * 3ull) / 4ull;
+}
+
+// Non-WindowServer visible-VRAM cap across Full-BAR (75% of allocatable visible pool)
+// and Small-BAR (min(bootCap, visBase / 2) to protect WindowServer scanout & PTs).
+constexpr uint64_t app_vis_cap(uint64_t visPoolBytes, uint64_t visibleVramBytes,
+                               uint64_t smallBarBootCapBytes = kAppVisDefault) {
+    const uint64_t visBase = visPoolBytes ? visPoolBytes : visibleVramBytes;
+    if (is_full_bar_visible(visibleVramBytes)) {
+        return three_quarters_u64(visBase);
+    }
+    const uint64_t halfPool = visBase / 2ull;
+    return (smallBarBootCapBytes < halfPool) ? smallBarBootCapBytes : halfPool;
+}
+
+// Non-WindowServer aggregate VRAM cap across all RDNA4 SKUs (8..32+ GiB, Full-BAR &
+// Small-BAR). Bounded by both 75% of allocatable pools and app_vis_cap + hiPoolBytes
+// so QueryInfo/MemoryCaps never advertise VRAM that n1c_bo_create cannot allocate.
+constexpr uint64_t app_vram_cap(uint64_t visPoolBytes, uint64_t hiPoolBytes,
+                                uint64_t visibleVramBytes, uint64_t realVramBytes,
+                                uint64_t smallBarBootCapBytes = kAppVisDefault) {
+    const uint64_t visCap = app_vis_cap(visPoolBytes, visibleVramBytes, smallBarBootCapBytes);
+    const uint64_t poolTotal = (visPoolBytes || hiPoolBytes)
+                                   ? add_sat_u64(visPoolBytes, hiPoolBytes)
+                                   : realVramBytes;
+    const uint64_t rawCap = three_quarters_u64(poolTotal);
+    const uint64_t maxAllocatable = add_sat_u64(visCap, hiPoolBytes);
+    return (rawCap < maxAllocatable) ? rawCap : maxAllocatable;
+}
+
+// Remaining allocatable non-WindowServer VRAM for QueryInfo: clamps visible-pool free
+// bytes by remaining visible-cap headroom before combining with hi-pool free bytes.
+constexpr uint64_t app_budget_avail(uint64_t vramCap, uint64_t vramHeld,
+                                    uint64_t visCap, uint64_t visHeld,
+                                    uint64_t visFree, uint64_t hiFree) {
+    const uint64_t capAvail    = (vramCap > vramHeld) ? (vramCap - vramHeld) : 0ull;
+    const uint64_t visCapAvail = (visCap > visHeld) ? (visCap - visHeld) : 0ull;
+    const uint64_t effVisFree  = (visFree < visCapAvail) ? visFree : visCapAvail;
+    const uint64_t effPoolFree = add_sat_u64(effVisFree, hiFree);
+    return (capAvail < effPoolFree) ? capAvail : effPoolFree;
+}
+
 } } // namespace rdna4native::g4
