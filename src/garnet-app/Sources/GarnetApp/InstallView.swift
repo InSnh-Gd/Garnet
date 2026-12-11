@@ -108,14 +108,14 @@ struct InstallView: View {
                 }
 
                 Section("Install & Upgrade") {
-                    Picker("Install Mode", selection: $model.selectedInstallMode) {
+                    Picker("Install Mode", selection: Binding(
+                        get: { model.selectedInstallMode },
+                        set: { model.setInstallModeByUser($0) }
+                    )) {
                         Text(OpenCoreInstallMode.auxkc.displayName).tag(OpenCoreInstallMode.auxkc)
                         Text(OpenCoreInstallMode.bootkc.displayName).tag(OpenCoreInstallMode.bootkc)
                     }
                     .pickerStyle(.segmented)
-                    .onChange(of: model.selectedInstallMode) {
-                        model.refreshPreflight()
-                    }
 
                     Text(
                         model.selectedInstallMode == .bootkc

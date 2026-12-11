@@ -246,6 +246,8 @@ final class GarnetAppModel: ObservableObject {
 
     @Published var installVulkanICD: Bool = true
     @Published var selectedInstallMode: OpenCoreInstallMode = .auxkc
+    private var installModeEditedByUser: Bool = false
+    private var installModeInitializedFromHost: Bool = false
     @Published var installedBundleState: InstalledGPUBundleState?
     @Published var keepFsSipUnlockedInBootKC: Bool = false
     private var keepFsSipEditedByUser: Bool = false
@@ -331,6 +333,13 @@ final class GarnetAppModel: ObservableObject {
         return nil
     }
 
+    func setInstallModeByUser(_ mode: OpenCoreInstallMode) {
+        installModeEditedByUser = true
+        guard selectedInstallMode != mode else { return }
+        selectedInstallMode = mode
+        refreshPreflight()
+    }
+
     func refreshPreflight() {
         let currentEnv = env
         let pURL = payloadURL
@@ -348,16 +357,21 @@ final class GarnetAppModel: ObservableObject {
     func refreshAll() {
         let currentEnv = env
         let pURL = payloadURL
-        let installMode = selectedInstallMode
+        let shouldDetectInstallMode = !installModeEditedByUser && !installModeInitializedFromHost
+        let initialInstallMode = selectedInstallMode
         Task { [weak self] in
-            let snap: (vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, bState: InstalledGPUBundleState, meReg: MediaExtensionRegistrationResult, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
+            let snap: (detectedInstallMode: OpenCoreInstallMode?, effectiveInstallMode: OpenCoreInstallMode, vInfo: VerifiedPayloadInfo?, pErr: String?, pf: PreflightReport?, bState: InstalledGPUBundleState, meReg: MediaExtensionRegistrationResult, st: RuntimeStatusReport, dl: [DenylistEntry], ap: [AppPerformanceProfile], vk: VulkanRoutingStatus, gl: OpenGLRoutingStatus, fxc: FXConfig, fxp: [FXInstalledPlugin]) = await Task.detached {
+                let detectedMode: OpenCoreInstallMode? = shouldDetectInstallMode
+                    ? SystemDiskInstaller.detectInstalledMode(env: currentEnv)
+                    : nil
+                let effectiveInstallMode = detectedMode ?? initialInstallMode
                 var vInfo: VerifiedPayloadInfo?
                 var pErr: String?
                 var pf: PreflightReport?
                 if let u = pURL {
                     do {
                         vInfo = try PayloadVerifier.verify(payloadURL: u, runner: currentEnv.runner, verifyCodeSignatures: true)
-                        pf = PreflightChecker.run(env: currentEnv, payloadURL: u, installMode: installMode)
+                        pf = PreflightChecker.run(env: currentEnv, payloadURL: u, installMode: effectiveInstallMode)
                     } catch {
                         pErr = "\(error)"
                     }
@@ -378,13 +392,23 @@ final class GarnetAppModel: ObservableObject {
                 let gl = OpenGLRoutingManager.collectStatus(env: currentEnv)
                 let fxc = (try? FXPluginManager.loadFXConfig()) ?? FXConfig()
                 let fxp = FXPluginManager.listInstalledPlugins(runner: currentEnv.runner)
-                return (vInfo, pErr, pf, bState, meReg, st, dl, ap, vk, gl, fxc, fxp)
+                return (detectedMode, effectiveInstallMode, vInfo, pErr, pf, bState, meReg, st, dl, ap, vk, gl, fxc, fxp)
             }.value
 
             guard let self else { return }
+            if let detectedMode = snap.detectedInstallMode {
+                self.installModeInitializedFromHost = true
+                if !self.installModeEditedByUser {
+                    self.selectedInstallMode = detectedMode
+                }
+            }
             self.verifiedPayload = snap.vInfo
             self.payloadError = snap.pErr
-            self.preflight = snap.pf
+            if self.selectedInstallMode == snap.effectiveInstallMode {
+                self.preflight = snap.pf
+            } else {
+                self.refreshPreflight()
+            }
             self.installedBundleState = snap.bState
             if !self.keepFsSipEditedByUser {
                 self.keepFsSipUnlockedInBootKC = OpenCoreValidator.shouldWarnBootKCSelfLockout(
@@ -561,8 +585,7 @@ final class GarnetAppModel: ObservableObject {
             appendLog("ERROR: Experimental Navi 48 (non-0xC0/0xC2 1002:7550 / non-kicker 1002:7551) confirmation required before running install.")
             return
         }
-        var args = ["install", "--payload", pURL.path]
-        if selectedInstallMode == .bootkc { args.append(contentsOf: ["--mode", OpenCoreInstallMode.bootkc.rawValue]) }
+        var args = ["install", "--payload", pURL.path, "--mode", selectedInstallMode.rawValue]
         args.append(installVulkanICD ? "--with-vulkan" : "--without-vulkan")
         if needsNavi48Ack { args.append("--experimental-navi48") }
         if dryRun { args.append("--dry-run") }

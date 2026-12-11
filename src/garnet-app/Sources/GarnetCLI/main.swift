@@ -188,18 +188,17 @@ struct GarnetCLI {
 
     private static func cmdPreflight(_ args: [String]) throws -> Int32 {
         let parsed = try parse(args, valueFlags: ["--payload", "--sysroot", "--mode"], boolFlags: ["--json", "--no-codesign-verify"])
-        let installMode: OpenCoreInstallMode
-        if let modeStr = parsed.options["--mode"] {
-            guard let parsedMode = OpenCoreInstallMode.parseCLI(modeStr) else {
-                throw NSError(domain: "garnetctl", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "Invalid --mode '\(modeStr)' (expected auxkc or bootkc)"
-                ])
-            }
-            installMode = parsedMode
-        } else {
-            installMode = .auxkc
-        }
         let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+        guard let resolvedMode = SystemDiskInstaller.resolveCLIInstallMode(
+            explicitModeArg: parsed.options["--mode"],
+            env: env
+        ) else {
+            let modeStr = parsed.options["--mode"] ?? ""
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid --mode '\(modeStr)' (expected auxkc or bootkc)"
+            ])
+        }
+        let installMode = resolvedMode.mode
         let payloadURL = try resolvePayloadURL(explicit: parsed.options["--payload"])
         let verifySig = try resolveSigVerify(noCodesignVerify: parsed.flags.contains("--no-codesign-verify"), env: env)
 
@@ -213,6 +212,9 @@ struct GarnetCLI {
             }
             try emitJSON(PayloadAndPreflight(payload: verifiedPayload, preflight: report))
         } else {
+            if resolvedMode.autoDetected {
+                print("Install Mode: \(installMode.rawValue) (auto-detected BootKC installation; pass --mode auxkc to override)")
+            }
             print("Payload: Garnet \(verifiedPayload.garnetVersion) (files=\(verifiedPayload.fileCount), chip=\(verifiedPayload.targetSilicon) [\(verifiedPayload.targetPCIIDs)])")
             print("Overall Status: \(report.overallStatus.rawValue) (canInstall=\(report.canInstall))")
             for item in report.checks {
@@ -509,10 +511,6 @@ struct GarnetCLI {
             valueFlags: ["--payload", "--sysroot", "--mode"],
             boolFlags: ["--with-vulkan", "--without-vulkan", "--dry-run", "--json", "--no-codesign-verify", "--allow-nonroot-sandbox", "--experimental-navi48"]
         )
-        let modeStr = parsed.options["--mode"] ?? OpenCoreInstallMode.auxkc.rawValue
-        guard let installMode = OpenCoreInstallMode.parseCLI(modeStr) else {
-            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid --mode '\(modeStr)' (expected auxkc or bootkc)"])
-        }
         guard let installVulkanICD = InstallOptions.resolveInstallVulkanICD(
             withVulkan: parsed.flags.contains("--with-vulkan"),
             withoutVulkan: parsed.flags.contains("--without-vulkan")
@@ -520,9 +518,21 @@ struct GarnetCLI {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Cannot pass both --with-vulkan and --without-vulkan"])
         }
         let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+        guard let resolvedMode = SystemDiskInstaller.resolveCLIInstallMode(
+            explicitModeArg: parsed.options["--mode"],
+            env: env
+        ) else {
+            let modeStr = parsed.options["--mode"] ?? ""
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [NSLocalizedDescriptionKey: "Invalid --mode '\(modeStr)' (expected auxkc or bootkc)"])
+        }
+        let installMode = resolvedMode.mode
         let payloadURL = try resolvePayloadURL(explicit: parsed.options["--payload"])
         let verifySig = try resolveSigVerify(noCodesignVerify: parsed.flags.contains("--no-codesign-verify"), env: env)
         let allowSandbox = try resolveAllowNonRootSandbox(parsed.flags.contains("--allow-nonroot-sandbox"), env: env)
+
+        if resolvedMode.autoDetected && !parsed.flags.contains("--json") {
+            print("Auto-detected BootKC installation; using --mode bootkc (pass --mode auxkc to override).")
+        }
 
         let opts = InstallOptions(
             installVulkanICD: installVulkanICD,
@@ -1075,7 +1085,7 @@ struct GarnetCLI {
           sip <status|unlock-fs|lock> [--config <EFI-or-config.plist>] [--json]
             Inspect SIP status or surgically toggle OpenCore csr-active-config between 0x0002 (unlock-fs for /Library/GPUBundles) and 0x00000000 (lock Full SIP).
           install [--payload <dir>] [--mode auxkc|bootkc] [--with-vulkan|--without-vulkan] [--experimental-navi48] [--dry-run] [--json]
-            Use --mode bootkc for Full SIP (0x00000000) Data-volume + firmware install (zero AuxKC).
+            Auto-detects active BootKC installations when --mode is omitted; pass --mode bootkc for Full SIP (0x00000000) Data-volume + firmware install (zero AuxKC).
           rebuild-aux [--dry-run] [--sysroot <dir>] [--json]
             Re-verify installed kexts & host KC layout and atomically rebuild AuxiliaryKernelExtensions.kc after macOS point updates.
           uninstall [--remove-denylist] [--dry-run] [--json]

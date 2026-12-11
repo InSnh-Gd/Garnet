@@ -131,7 +131,10 @@ struct OpenCoreAssistantView: View {
                             .foregroundColor(noteIsWarning ? .orange : (model.selectedAMFIMode == .anchor ? .green : .secondary))
                     }
 
-                    Picker("Install Mode", selection: $model.selectedInstallMode) {
+                    Picker("Install Mode", selection: Binding(
+                        get: { model.selectedInstallMode },
+                        set: { model.setInstallModeByUser($0) }
+                    )) {
                         Text(OpenCoreInstallMode.auxkc.displayName).tag(OpenCoreInstallMode.auxkc)
                         Text(OpenCoreInstallMode.bootkc.displayName).tag(OpenCoreInstallMode.bootkc)
                     }
