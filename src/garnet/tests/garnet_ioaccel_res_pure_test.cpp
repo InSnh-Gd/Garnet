@@ -1248,6 +1248,31 @@ void test_zero_quarantine_producer_wait_and_multiplane() {
 } // namespace
 
 int main() {
+    struct Descriptor {
+        unsigned depth = 1u;
+        unsigned allowed = 1u;
+        unsigned last = 0u;
+        int prepare(unsigned direction) {
+            if (direction & ~allowed) return -1;
+            last = direction;
+            ++depth;
+            return 0;
+        }
+        int complete(unsigned direction) {
+            assert(last == direction && depth == 2u);
+            --depth;
+            return 0;
+        }
+    } descriptor;
+    unsigned transfers = 0u;
+    auto copy = [&]() { ++transfers; return 0; };
+    assert(garnet_ioaccel::with_paging_descriptor(descriptor, false, 1u, 2u, copy) == 0);
+    assert(descriptor.depth == 1u && descriptor.last == 1u && transfers == 1u);
+    assert(garnet_ioaccel::with_paging_descriptor(descriptor, true, 1u, 2u, copy) == -1);
+    assert(descriptor.depth == 1u && transfers == 1u);
+    descriptor.allowed = 3u;
+    assert(garnet_ioaccel::with_paging_descriptor(descriptor, true, 1u, 2u, [] { return -2; }) == -2);
+    assert(descriptor.depth == 1u && descriptor.last == 2u);
     test_offset_prober_happy_and_shifted();
     test_offset_prober_fail_closed();
     test_gating_layout_and_placement();

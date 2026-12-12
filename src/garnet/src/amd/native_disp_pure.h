@@ -749,6 +749,7 @@ struct MdEntry {
     uint32_t state;
     uint32_t busy;
     uint64_t last;
+    bool writable;
 };
 
 struct MdCache {

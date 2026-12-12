@@ -125,6 +125,10 @@ struct StatusReport {
     uint32_t flags;
 };
 
+constexpr bool acquire_transition_busy(bool leaseHeld, bool displayTransition) {
+    return !leaseHeld || displayTransition;
+}
+
 // Compute userspace-visible scanStatus acquired/flags state.
 // A clean mode-change restore reports MODE_CHANGE (without RESTORING) both while
 // in flight and once verified, so clients rebind instead of failing closed;

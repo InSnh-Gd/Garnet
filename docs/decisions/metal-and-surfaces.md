@@ -68,5 +68,15 @@ Unmodified native macOS productivity apps (CAD, 3D slicers, Adobe suites, wxGLCa
 
 ---
 
+## Shared display targets, descriptor directions, and boot health
+
+The affected single-display boots restore scanout successfully for the 4K120 DSC modeset, but retire only one present before restore and do not acquire a second generation. The kernel capture does not contain Metal's frame-admission decisions or the full slot 55 backtrace. The transition guard, caller-classification gap and descriptor direction mismatch are independently identifiable in source; live attribution requires a trace of the affected path.
+
+Keep `ioaccel_vram` for shared surfaces. A render target wrapped before a recognizable display caller can later become the primary DisplayPipe source. Record that role only on an exact resource and IOSurface match, return it in an additive flag on the authorized sync reply, and use it alongside the legacy classifier. Confirmed primary composites can submit without a preceding named `GPUPass`; capture and incomplete writes still cannot. When a shared-VRAM render has no recorded GPU snapshot, leave presentation to DisplayPipe rather than presenting its potentially stale host contents.
+
+Use `Out` for system-to-VRAM paging and `In` for VRAM-to-system paging, with balanced completion and no dependency on `IOAccelResource2` prepare depth. A DisplayPipe cache entry uses `InOut` only for an exact tracked shared descriptor, so a later page-off does not need to upgrade a Garnet-owned read-only wire. Reject failed prepares rather than assuming a display resource is exempt from paging.
+
+Keep watchdog health criteria and dwell unchanged. Match buffered registry output without an early-exiting pipe consumer: under `pipefail`, a matching `grep -q` or an early `awk` exit can cause the producer to fail with `SIGPIPE` and invert the test. A large registry fixture reproduces this independently of frame rate. The historical failing predicate was not captured.
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation (`b10f3daf`, `4fe4768d`, `baf78041`, `47d6c187`, `180cc044`, `0ba0ba4e`, `3ced94ac`, Mesa `547855b0870`).

@@ -105,6 +105,7 @@ struct GarnetSharedVramBo {
     bool              was_shared             { false };
     bool              vram_valid             { false };
     bool              gpu_dirty              { false };
+    bool              primary_plane          { false };
     uint32_t          last_synced_seed       { 0u };
     uint64_t          write_gen              { 0ull };
     uint64_t          producer_fence_token   { 0ull };
@@ -1743,20 +1744,13 @@ IOReturn execute_paging_unlocked(const PagingSnap &sn, bool vramToSys, bool *out
     if (!plan.ok) return kIOReturnBadArgument;
 
     // Wire IOMemoryDescriptor strictly OUTSIDE gResRegLock and Ranks 0..4.
-    const IOReturn prepRc = sn.md->prepare(kIODirectionInOut);
-    if (prepRc != kIOReturnSuccess) return prepRc;
-
-    IOReturn xferRc = kIOReturnError;
-    if (act == PagingAction::kSdmaTransfer) {
-        xferRc = sdma_staged_transfer(*gCtx, sn.md, sn.gpu_mc, sn.size, plan, vramToSys);
-        if (xferRc != kIOReturnSuccess && sn.vis) {
-            xferRc = bar0_fallback_transfer(*gCtx, sn.md, sn.gpu_mc, sn.size, plan, vramToSys);
+    const IOReturn xferRc = with_paging_descriptor(*sn.md, vramToSys, kIODirectionOut, kIODirectionIn, [&]() -> IOReturn {
+        if (act == PagingAction::kSdmaTransfer) {
+            const IOReturn rc = sdma_staged_transfer(*gCtx, sn.md, sn.gpu_mc, sn.size, plan, vramToSys);
+            if (rc == kIOReturnSuccess || !sn.vis) return rc;
         }
-    } else if (act == PagingAction::kBar0Fallback) {
-        xferRc = bar0_fallback_transfer(*gCtx, sn.md, sn.gpu_mc, sn.size, plan, vramToSys);
-    }
-
-    sn.md->complete(kIODirectionInOut);
+        return bar0_fallback_transfer(*gCtx, sn.md, sn.gpu_mc, sn.size, plan, vramToSys);
+    });
     if (xferRc == kIOReturnSuccess && outDidTransfer) {
         *outDidTransfer = true;
     }
@@ -2749,8 +2743,12 @@ int handle_res_pageon(void *resSelf, const uint64_t *args, uint32_t nargs, uint6
         bool didTransfer = false;
         kr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didTransfer);
         if (kr == kIOReturnSuccess) {
-            ScopedLock lk(gResRegLock);
-            sn.bo->vram_valid = true;
+            if (!didTransfer) {
+                kr = kIOReturnNotReady;
+            } else {
+                ScopedLock lk(gResRegLock);
+                sn.bo->vram_valid = true;
+            }
         }
     }
     sn.release_md();
@@ -2897,6 +2895,15 @@ bool is_cap_advertised() {
 
 bool is_prober_valid() {
     return gProber.is_valid();
+}
+
+bool note_display_source(void *res, void *surface, bool primary, void *md) {
+    if (!gResRegLock || !boot_enabled()) return false;
+    ScopedLock lk(gResRegLock);
+    GarnetResEntry *entry = find_res_locked(res);
+    if (!entry || entry->surf_ptr != surface || !entry->bo) return false;
+    entry->bo->primary_plane = primary;
+    return md && entry->md_ptr == md;
 }
 
 void shutdown() {
@@ -3216,10 +3223,10 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
         bool didTransfer = false;
         const IOReturn pkr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didTransfer);
         sn.release_md();
-        if (pkr != kIOReturnSuccess) {
+        if (pkr != kIOReturnSuccess || !didTransfer) {
             release_bo_internal(sn.bo, n1c_hung());
             out->status = RDNA4N_IOACCEL_RES_ERR_SDMA;
-            return pkr;
+            return pkr != kIOReturnSuccess ? pkr : kIOReturnNotReady;
         }
         ScopedLock lk(gResRegLock);
         sn.bo->last_synced_seed = in->cur_seed;
@@ -3454,10 +3461,10 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
     if (needPageon) {
         const IOReturn pkr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didPageon);
         sn.release_md();
-        if (pkr != kIOReturnSuccess) {
+        if (pkr != kIOReturnSuccess || !didPageon) {
             release_bo_internal(sn.bo, n1c_hung());
             out->status = RDNA4N_IOACCEL_RES_ERR_SDMA;
-            return pkr;
+            return pkr != kIOReturnSuccess ? pkr : kIOReturnNotReady;
         }
         ScopedLock lk(gResRegLock);
         sn.bo->last_synced_seed = in->cur_seed;
@@ -3472,6 +3479,7 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         out->fence_value        = sn.bo->producer_fence_value;
         out->synced_seed        = sn.bo->last_synced_seed;
         out->flags              = (didPageon ? RDNA4N_IOACCEL_SYNC_F_PAGEON_DONE : 0u) |
+                                  (sn.bo->primary_plane ? RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE : 0u) |
                                   (sn.bo->gpu_dirty ? RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY : 0u) |
                                   (sn.bo->vram_valid ? RDNA4N_IOACCEL_SYNC_F_VRAM_VALID : 0u);
         out->status             = RDNA4N_IOACCEL_RES_OK;

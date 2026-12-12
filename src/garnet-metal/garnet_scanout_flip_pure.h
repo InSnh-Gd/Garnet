@@ -18,6 +18,12 @@
 #define GM_SCAN_FOURCC_L10R 0x6C313072u /* 'l10r' ARGB2101010LEPacked */
 
 #define GM_SCAN_MAX_TRANSIENT_ACQUIRE 60u
+
+static inline bool gm_scanout_primary_write(bool window_server, bool render_target,
+                                             bool capture, uint32_t sync_flags) {
+    return window_server && render_target && !capture &&
+           (sync_flags & RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE) != 0u;
+}
 #ifndef GM_SCAN_SLOT_TRANSIENT_BUSY
 #define GM_SCAN_SLOT_TRANSIENT_BUSY (-2)
 #endif

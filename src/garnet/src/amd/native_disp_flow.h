@@ -306,7 +306,7 @@ enum MdNote : uint32_t {
 
 // Runs only from submitTransaction (thread context, may wire via prepare()).
 template <class E>
-inline uint32_t mdc_ensure(E &e, uint64_t md) {
+inline uint32_t mdc_ensure(E &e, uint64_t md, bool writable) {
     MdCache &c = e.mdc();
     if (!kptr_ok(md)) return kMdBadPtr;
     if (mdc_touch(c, md)) {
@@ -347,7 +347,7 @@ inline uint32_t mdc_ensure(E &e, uint64_t md) {
                 continue;
             }
             const uint64_t old = c.e[v].md;
-            e.md_unprepare(old);
+            e.md_unprepare(old, c.e[v].writable);
             __atomic_add_fetch(&c.evicted, 1ull, __ATOMIC_RELAXED);
             e.note_md(kMdNoteEvict, old, static_cast<uint64_t>(v));
             __atomic_store_n(&c.e[v].md, 0ull, __ATOMIC_RELEASE);
@@ -360,13 +360,14 @@ inline uint32_t mdc_ensure(E &e, uint64_t md) {
             return kMdFull;
         }
     }
-    if (!e.md_prepare(md)) {
+    if (!e.md_prepare(md, writable)) {
         __atomic_store_n(&c.e[slot].md, 0ull, __ATOMIC_RELEASE);
         __atomic_store_n(&c.e[slot].state, static_cast<uint32_t>(kMdEmpty), __ATOMIC_RELEASE);
         __atomic_add_fetch(&c.prepFail, 1ull, __ATOMIC_RELAXED);
         e.note_md(kMdNotePrepFail, md, 0ull);
         return kMdPrepFail;
     }
+    c.e[slot].writable = writable;
     __atomic_store_n(&c.e[slot].md, md, __ATOMIC_RELEASE);
     __atomic_store_n(&c.e[slot].last, __atomic_add_fetch(&c.tick, 1ull, __ATOMIC_RELAXED),
                      __ATOMIC_RELAXED);
@@ -404,7 +405,7 @@ inline void mdc_teardown(E &e) {
             e.note_md(kMdNoteDrainFail, old, 0ull);
             continue;
         }
-        e.md_unprepare(old);
+        e.md_unprepare(old, c.e[i].writable);
         __atomic_add_fetch(&c.tornDown, 1ull, __ATOMIC_RELAXED);
         e.note_md(kMdNoteTorn, old, static_cast<uint64_t>(i));
         __atomic_store_n(&c.e[i].md, 0ull, __ATOMIC_RELEASE);
@@ -415,17 +416,19 @@ inline void mdc_teardown(E &e) {
 template <class E>
 inline uint32_t submit_prepare(E &e, uint64_t pipe, uint64_t txn) {
     if (!e.armed()) return kMdSkipDisarmed;
+    uint64_t surf = 0ull, res = 0ull, sm = 0ull, smLen = 0ull, md = 0ull;
+    if (plane0_locate(e, txn, &surf, &res) != 0u) return kMdNoSource;
     if (e.scan_active(pipe)) {
+        e.note_display_source(pipe, surf, res, 0ull);
         e.note_scan_owned_submit();
         return kMdSkipScanOwned;
     }
-    uint64_t surf = 0ull, res = 0ull, sm = 0ull, smLen = 0ull, md = 0ull;
-    if (plane0_locate(e, txn, &surf, &res) != 0u ||
-        !e.rd64(res + kResSysMem, &sm) ||
+    if (!e.rd64(res + kResSysMem, &sm) ||
         !sysmem_md(e, sm, &smLen, &md)) {
         return kMdNoSource;
     }
-    const uint32_t r = mdc_ensure(e, md);
+    const bool sharedBacking = e.note_display_source(pipe, surf, res, md);
+    const uint32_t r = mdc_ensure(e, md, sharedBacking);
     if (!e.armed()) mdc_teardown(e);
     return r;
 }

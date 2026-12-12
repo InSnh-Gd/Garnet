@@ -132,6 +132,7 @@ GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed_ex(RDNA4Texture *tex,
                               NULL, NULL, &out, &outSz);
     }
     if (rc != 0 || outSz < sizeof(out) || out.status != RDNA4N_IOACCEL_RES_OK) {
+        atomic_store_explicit(&root->_primaryPlane, false, memory_order_release);
         pthread_mutex_lock(&g_surfMu);
         if (root->_shadowWaitSem != VK_NULL_HANDLE && root->_shadowWaitVal != 0ull) {
             if (outWaitSem) *outWaitSem = root->_shadowWaitSem;
@@ -141,6 +142,14 @@ GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed_ex(RDNA4Texture *tex,
         return NO;
     }
 
+    const bool primary = gm_scanout_primary_write(rdna4_is_ws(),
+        root->_iosPlane == 0u && (root->_gmUsage & MTLTextureUsageRenderTarget) != 0u,
+        root->_captureSurface, out.flags);
+    atomic_store_explicit(&root->_primaryPlane, primary, memory_order_release);
+    if (primary) {
+        static dispatch_once_t primaryLogged;
+        dispatch_once(&primaryLogged, ^{ RDNA4LOG("scanout: primary DisplayPipe source confirmed for shared VRAM"); });
+    }
     const BOOL didPageon = ((out.flags & RDNA4N_IOACCEL_SYNC_F_PAGEON_DONE) != 0u) ? YES : NO;
     const BOOL externalWrite = gm_ioaccel_sync_did_external_write(
         didPageon ? true : false, prevSeed, out.synced_seed,
@@ -1943,6 +1952,7 @@ static void gm_scanout_rebind_mode_change_locked(void) {
     g_scan.acquired = false;
     g_scan.state = GM_SCANOUT_UNBOUND;
     g_scan.gen++;
+    g_scan.transient_fails = 0u;
     g_scan.last_presented_serial = 0ull;
     g_scan.latest_ready_serial = 0ull;
     g_scan.last_l10r_ns = 0ull;
@@ -2327,7 +2337,7 @@ static bool gm_scanout_acquire_locked(void) {
         g_scan.refresh_mhz = q.refresh_mhz;
         g_scan.slot_bytes = slotBytes;
         g_scan.health.dual_same_geom = 0u;
-    } else if (g_scan.health.dual_same_geom != 0u) {
+    } else {
         g_scan.health.reacquire_after_ns = nowNs + GARNET_SCAN_REACQUIRE_COOLDOWN_NS;
         return false;
     }
@@ -2340,7 +2350,10 @@ static bool gm_scanout_acquire_locked(void) {
     int rc = g_scan.fa(RDNA4R.dev, &cmc, &fc);
     gm_scanout_acq_verdict_t av = gm_scanout_acquire_verdict(
         rc, &g_scan.transient_fails, GM_SCAN_MAX_TRANSIENT_ACQUIRE);
-    if (av == GM_SCANOUT_ACQ_RETRY) return false;
+    if (av == GM_SCANOUT_ACQ_RETRY) {
+        g_scan.health.reacquire_after_ns = nowNs + rdna4df_retry_delay_ns(g_scan.refresh_mhz);
+        return false;
+    }
     if (av == GM_SCANOUT_ACQ_FAIL_CLOSED) {
         gm_scanout_off_locked("scanout_acquire failed");
         return false;
@@ -3301,6 +3314,10 @@ static uint32_t gm_ws_classify_caller_flags(void) {
     };
     pthread_mutex_unlock(&g_btCacheMu);
     return flags;
+}
+
+GARNET_INTERNAL BOOL rdna4_is_capture_surface_caller(void) {
+    return rdna4_is_ws() && (gm_ws_classify_caller_flags() & GM_CALLER_CAPTURE) != 0u;
 }
 
 GARNET_INTERNAL BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger usage,

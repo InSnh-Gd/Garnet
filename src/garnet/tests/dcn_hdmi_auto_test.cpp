@@ -805,6 +805,10 @@ struct MockSecDpHw {
 	bool otgMasterReadyBeforeFifoReset = false;
 	bool failRaiseClocks = false;
 	bool failDomainPg = false;
+	uint64_t faultAt = UINT64_MAX;
+	bool faulted = false;
+	bool lateAccess = false;
+	bool missingRoot = false;
 	bool failDmubEnc = false;
 	bool failOptcClkOn = false;
 	bool failOtgClkOn = false;
@@ -854,6 +858,16 @@ struct MockSecDpHw {
 		regs[key(2u, rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegSwStat))] = 0u;
 	}
 	uint32_t rd(uint32_t seg, uint32_t off) {
+		if (faulted) lateAccess = true;
+		if (key(seg, off) == faultAt) {
+			faulted = true;
+			return UINT32_MAX;
+		}
+		if (seg == 2u && off == rdna4modeset::kSeg2Dig0BeClkCntl + linkInst * rdna4modeset::kSeg2DigStride) {
+			const uint32_t roots = (1u << (18u + linkInst)) | (1u << (24u + digInst));
+			missingRoot |= (regs[key(1u, 0x69u)] & roots) != roots ||
+			               !(regs[key(1u, 0xa0u + linkInst)] & 1u);
+		}
 		if (seg == 2u && off == rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegSwData)) {
 			const uint8_t b = (replyPos < replyLen) ? replyBuf[replyPos++] : 0u;
 			return static_cast<uint32_t>(b) << 8;
@@ -862,6 +876,9 @@ struct MockSecDpHw {
 		return (it != regs.end()) ? it->second : 0u;
 	}
 	bool wr(uint32_t seg, uint32_t off, uint32_t val) {
+		if (faulted) lateAccess = true;
+		if (seg == 2u && off == rdna4hdmiauto::kSeg2Domain0PgConfig + otgInst * 2u)
+			missingRoot |= !(regs[key(1u, 0xa9u)] & (1u << otgInst));
 		if (!allowed(seg, off)) {
 			++deniedWrites;
 			return false;
@@ -1438,8 +1455,14 @@ void test_secondary_dp_cold_start_and_rollback() {
 		    mock.makeHw(), sec, dpcd, mode1440, kDefaultDprefClkHz, &trainedRate, &diag);
 		expect(ok && diag.stage == SecondaryDpFailStage::None && mock.deniedWrites == 0u,
 		       "cold-start DP bringup succeeds from power-gated domain with zero denied writes");
-		expect(mock.digBeReadyBeforeFirstPhyEnable && mock.dmubEncBeforeFirstPhyEnable,
+		expect(!mock.missingRoot && mock.digBeReadyBeforeFirstPhyEnable && mock.dmubEncBeforeFirstPhyEnable,
 		       "DIG BE, SYMCLK, DIG_BE_CNTL (HPD/MODE=0), and DMUB encoder setup precede PHY enable");
+		MockSecDpHw lost {};
+		lost.init(tc.aux, sec.hpd, sec.dig, sec.link, sec.otg);
+		lost.faultAt = MockSecDpHw::key(2u, rdna4modeset::kSeg2Dig0BeCntl + sec.link * rdna4modeset::kSeg2DigStride);
+		expect(!bringup_secondary_dp_link(lost.makeHw(), sec, dpcd, mode1440, kDefaultDprefClkHz, nullptr, &diag) &&
+		       lost.faulted && !lost.lateAccess && !lost.dmubEncCalls && !lost.phyDisableCalls && !lost.phyEnableCalls,
+		       "DP does not probe gated blocks or call firmware after a failed BE read");
 		expect(mock.otgMasterReadyBeforeFifoReset,
 		       "OTG_CURRENT_MASTER_EN_STATE == 1 verified before DIG FIFO reset");
 		expect(((mock.rd(2u, kSeg2Domain0PgStatus + tc.otg * 2u) >> 30) & 3u) == 0u,

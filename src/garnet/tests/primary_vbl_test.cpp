@@ -149,6 +149,10 @@ void test_production_fb_and_ddc_contracts(const std::string &garnetDir) {
 }
 
 void test_scanout_modechange_status_report() {
+    expect(rdna4scan::acquire_transition_busy(false, false) &&
+           rdna4scan::acquire_transition_busy(true, true) &&
+           !rdna4scan::acquire_transition_busy(true, false),
+           "scanout acquire cannot mistake a yielded modeset lease for stable display geometry");
     auto eval = [](bool acq, bool rest, bool mcRest, bool mcRel, bool storm, bool want) {
         return rdna4scan::status_report_state(
             acq, rest, mcRest, mcRel, storm, want,

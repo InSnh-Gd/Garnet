@@ -14,6 +14,7 @@
 #include "dcn41_det_pure.h"
 #include "dcn41_hazard_pure.h"
 #include "dcn41_modeset.h"
+#include "dcn_cold_link_pure.h"
 
 namespace rdna4secplane {
 
@@ -170,11 +171,13 @@ enum class Status : uint32_t {
 	UnderflowDetected,
 	DpgPendingTimeout,
 	RollbackDrainTimeout,
+	MmioUnavailable,
 };
 
 inline const char *status_name(Status st) {
 	switch (st) {
 		case Status::Ok:                   return "ok";
+		case Status::MmioUnavailable:      return "mmio-unavailable";
 		case Status::InvalidArgs:          return "invalid-args";
 		case Status::HazardBlocked:        return "hazard-blocked";
 		case Status::BufferUnaligned:      return "buffer-unaligned";
@@ -460,41 +463,15 @@ inline bool verify_det_within_budget(const PlaneHw &hw, uint32_t pipe,
 }
 
 inline bool ensure_pipe_power_domain_on(const PlaneHw &hw, uint32_t pipe) {
-	const uint32_t pgStatReg = kSeg2Domain0PgStatus + pipe * 2u;
-	const uint32_t pgCfgReg = kSeg2Domain0PgConfig + pipe * 2u;
-	const uint32_t st0 = safe_rd(hw, 2u, pgStatReg);
-	if (st0 == 0xFFFFFFFFu) return false;
-	if (((st0 >> 30) & 3u) == 0u) return true; // already powered on
-
-	const uint32_t ipReq = safe_rd(hw, 2u, kSeg2DcIpReqCntl);
-	const bool toggledIpReq = (ipReq != 0xFFFFFFFFu && (ipReq & 1u) == 0u);
-	if (toggledIpReq) {
-		(void)safe_wr(hw, 2u, kSeg2DcIpReqCntl, ipReq | 1u);
-	}
-	const uint32_t cfg = safe_rd(hw, 2u, pgCfgReg);
-	bool on = false;
-	if (cfg != 0xFFFFFFFFu && safe_wr(hw, 2u, pgCfgReg, (cfg & ~(1u << 8)) | 1u)) {
-		for (uint32_t i = 0u; i < kPollMaxIters; ++i) {
-			const uint32_t st = safe_rd(hw, 2u, pgStatReg);
-			if (st != 0xFFFFFFFFu && ((st >> 30) & 3u) == 0u) {
-				on = true;
-				break;
-			}
-			if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
-		}
-	}
-	if (toggledIpReq) {
-		// Restore bit 0 via RMW so concurrent power-domain bits are never clobbered.
-		const uint32_t curIpReq = safe_rd(hw, 2u, kSeg2DcIpReqCntl);
-		if (curIpReq != 0xFFFFFFFFu) {
-			(void)safe_wr(hw, 2u, kSeg2DcIpReqCntl, curIpReq & ~1u);
-		}
-	}
-	return on;
+	uint32_t status = 0u;
+	return hw.rdSeg && hw.wrSeg && rdna4cold::power_plane(hw, pipe, status);
 }
 
-inline BringupResult bringup_secondary_plane(const PlaneHw &hw, const BringupConfig &cfg) {
+inline BringupResult bringup_secondary_plane(const PlaneHw &source, const BringupConfig &cfg) {
 	BringupResult res {};
+	rdna4cold::Fault fault {};
+	rdna4cold::Guard<PlaneHw> guard { source, fault };
+	const auto hw = guard.registers();
 	const bool primaryBad = cfg.coldStartPrimary
 	                            ? (cfg.primaryPipe != kNoPrimaryPipe && cfg.primaryPipe >= kNumPipes)
 	                            : (cfg.primaryPipe >= kNumPipes || cfg.pipe == cfg.primaryPipe || cfg.otg == cfg.primaryPipe);
@@ -521,10 +498,16 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &hw, const BringupCon
 
 	auto fail = [&](Status st) -> BringupResult {
 		res.status = st;
-		res.rolledBack = true;
-		const RollbackResult rb = rollback_secondary_plane(hw, cfg.pipe, cfg.otg, cfg.width, cfg.height);
-		res.drainedOk = rb.drainedOk;
-		if (!rb.drainedOk) res.status = Status::RollbackDrainTimeout;
+		if (!fault.lost) {
+			const RollbackResult rb = rollback_secondary_plane(hw, cfg.pipe, cfg.otg, cfg.width, cfg.height);
+			res.rolledBack = !fault.lost;
+			res.drainedOk = rb.drainedOk;
+			if (!rb.drainedOk) res.status = Status::RollbackDrainTimeout;
+		}
+		if (fault.lost) {
+			res.status = Status::MmioUnavailable;
+			res.drainedOk = false;
+		}
 		return res;
 	};
 
@@ -541,23 +524,15 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &hw, const BringupCon
 
 	// 0. Ensure pipe power domain is powered on before touching HUBP/DPP registers.
 	if (!ensure_pipe_power_domain_on(hw, cfg.pipe)) {
-		res.status = Status::DomainPowerFailed;
+		res.status = fault.lost ? Status::MmioUnavailable : Status::DomainPowerFailed;
 		return res;
 	}
 
-	// 1. DPPCLK: root gate disable -> DTO unit -> DPPCLK_CTRL enable.
-	const uint32_t gate6 = safe_rd(hw, 1u, kSeg1DccgGateDisable6);
+	// 1. The DPP root is already on. Enable the DTO and DPPCLK_CTRL.
 	const uint32_t dppCtrl = safe_rd(hw, 1u, kSeg1DppClkCtrl);
-	if (gate6 == 0xFFFFFFFFu || dppCtrl == 0xFFFFFFFFu) {
-		res.status = Status::ClockFailed;
+	if (dppCtrl == 0xFFFFFFFFu) {
+		res.status = fault.lost ? Status::MmioUnavailable : Status::ClockFailed;
 		return res;
-	}
-	if ((gate6 & (1u << cfg.pipe)) == 0u) {
-		if (!safe_wr(hw, 1u, kSeg1DccgGateDisable6, gate6 | (1u << cfg.pipe))) {
-			res.status = Status::ClockFailed;
-			return res;
-		}
-		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	}
 	if (!safe_wr(hw, 1u, kSeg1DppClk0DtoParam + cfg.pipe, kDppClkDtoUnit) ||
 	    !safe_wr(hw, 1u, kSeg1DppClkCtrl, dppCtrl | (1u << (3u * cfg.pipe)))) {
@@ -813,6 +788,7 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &hw, const BringupCon
 	});
 	if (!dpgClear) return fail(Status::DpgPendingTimeout);
 
+	if (fault.lost) return fail(Status::MmioUnavailable);
 	res.status = Status::Ok;
 	res.rolledBack = false;
 	res.drainedOk = true;

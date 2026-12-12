@@ -519,6 +519,16 @@ void test_happy_bringup_all_secondary_pipes() {
 
 void test_verification_failures_and_rollback() {
 	using namespace rdna4secplane;
+	{
+		MockPlaneHw lost;
+		lost.init(1u, 1u);
+		const uint32_t hclk = kSeg2Hubp0ClkCntl + kSeg2HubpStride;
+		lost.regs[MockPlaneHw::key(2u, hclk)] = UINT32_MAX;
+		const auto result = bringup_secondary_plane(lost.hw(), makeValidConfig(1u, 1u));
+		expect(result.status == Status::MmioUnavailable && !result.rolledBack && !result.drainedOk &&
+		       !lost.writes.empty() && lost.writes.back().off == kSeg2Hubp0Cntl + kSeg2HubpStride,
+		       "unreadable HUBP clock stops plane programming without rollback or freeing live storage");
+	}
 
 	auto runCase = [&](const char *name, auto configureFault, Status wantStatus, bool wantDrained) {
 		MockPlaneHw mock;
@@ -625,9 +635,11 @@ void test_power_domain_ip_request_rmw() {
 		uint32_t ipReq { 0u };
 		uint32_t pgCfg { 1u << 8 };
 		uint32_t pgStat { 0x80000000u };
+		uint32_t gates { 8u };
 		bool failPgCfg { false };
 		static uint32_t rd(void *c, uint32_t seg, uint32_t off) {
 			auto *m = static_cast<IpReqMock *>(c);
+			if (seg == 1u && off == kSeg1DccgGateDisable6) return m->gates;
 			if (seg != 2u) return 0u;
 			if (off == kSeg2DcIpReqCntl) return m->ipReq;
 			if (off == kSeg2Domain0PgConfig + 2u) return m->failPgCfg ? 0xFFFFFFFFu : m->pgCfg;
@@ -636,12 +648,17 @@ void test_power_domain_ip_request_rmw() {
 		}
 		static bool wr(void *c, uint32_t seg, uint32_t off, uint32_t val) {
 			auto *m = static_cast<IpReqMock *>(c);
+			if (seg == 1u && off == kSeg1DccgGateDisable6) {
+				m->gates = val;
+				return true;
+			}
 			if (seg != 2u) return false;
 			if (off == kSeg2DcIpReqCntl) {
 				m->ipReq = val;
 				return true;
 			}
 			if (off == kSeg2Domain0PgConfig + 2u) {
+				if (m->gates != 10u || !(m->ipReq & 1u)) return false;
 				m->pgCfg = val;
 				if ((val & 1u) != 0u && (val & (1u << 8)) == 0u) {
 					m->pgStat = 0u;
@@ -663,7 +680,7 @@ void test_power_domain_ip_request_rmw() {
 	failMock.failPgCfg = true;
 	PlaneHw hwFail { &failMock, IpReqMock::rd, IpReqMock::wr, nullptr };
 	expect(!ensure_pipe_power_domain_on(hwFail, 1u) && (failMock.ipReq & 1u) == 0u,
-	       "ensure_pipe_power_domain_on restores DC_IP_REQUEST_CNTL bit 0 even on PG_CONFIG read failure");
+	       "unreadable PG_CONFIG aborts before raising DC_IP_REQUEST_CNTL");
 }
 
 void test_cold_start_primary_plane_bringup() {

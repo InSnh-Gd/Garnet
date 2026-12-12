@@ -445,6 +445,10 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
 
     out = rdna4hdmi::switch_hdmi_mode(ops, route, target, plan, prior, avi, hdrMeta, true, coldStart, plan.geom);
     lease.release();
+    if (out.fault.lost) {
+        RDNA4LOG("hdmi-modeset: OTG%u DIG%u unreadable seg%u+%#x", route.otg, route.dig,
+                 out.fault.segment, out.fault.offset);
+    }
     const char *linkKind = (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl)
                                ? rdna4hdmi::frl_rate_name(plan.frlRate)
                                : "TMDS";
@@ -530,7 +534,9 @@ bool dmubSubmitRaw(GarnetDriver *drv, const uint32_t cmdWords[16]) {
                 dcn41_allow_write(&gDcn.allow, wptrAbs, nextWptr, "dmubraw")) {
                 amdgpu::WREG32(*gDcn.dev, wptrAbs, nextWptr);
                 for (uint32_t iter = 0u; iter < 2000u; ++iter) {
-                    if (dcn_rreg(&gDcn, rptrAbs) == nextWptr) {
+                    const uint32_t readPtr = dcn_rreg(&gDcn, rptrAbs);
+                    if (readPtr == UINT32_MAX) break;
+                    if (readPtr == nextWptr) {
                         completed = true;
                         break;
                     }

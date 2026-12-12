@@ -382,27 +382,7 @@ void rollback_secondary_det_hw(GarnetDriver *owner, uint32_t secPipe) {
 	}
 }
 
-void disable_secondary_otg_hw(GarnetDriver *owner, uint32_t secOtg, uint32_t primaryOtg) {
-	if (!owner || secOtg >= DCN41_NUM_PIPES || secOtg == primaryOtg ||
-	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
-		return;
-	}
-	SecDpLeaseHolder lease;
-	if (!lease.ensure()) return;
-	SecDpHwCookie ck { owner, {}, &lease, 0u, 0u };
-	rdna4det::Hw hw {};
-	hw.cookie = &ck;
-	hw.rdSeg2 = sec_dp_rd_seg2;
-	hw.wrSeg2 = sec_dp_wr_seg2;
-	hw.delayUs = sec_dp_delay_us;
-	const bool ok = rdna4hdmiauto::disable_secondary_otg(hw, secOtg, primaryOtg);
-	lease.release();
-	if (!ok) {
-		RDNA4LOG("dual-display: OTG%u disable timed out during secondary teardown", secOtg);
-	}
-}
-
-void disable_secondary_link_hw(GarnetDriver *owner,
+bool disable_secondary_link_hw(GarnetDriver *owner,
                                const rdna4hdmiauto::SecondaryRoute &route,
                                uint32_t secOtg,
                                uint32_t secDig,
@@ -411,7 +391,7 @@ void disable_secondary_link_hw(GarnetDriver *owner,
                                uint8_t dpLanes) {
 	if (!owner || secOtg >= DCN41_NUM_PIPES || secOtg == primaryOtg ||
 	    garnet_primary_fb_transitions_blocked() || bind(owner) != 0u) {
-		return;
+		return false;
 	}
 	rdna4hdmiauto::SecondaryRoute resolved = route;
 	resolved.otg = static_cast<uint8_t>(secOtg);
@@ -425,9 +405,10 @@ void disable_secondary_link_hw(GarnetDriver *owner,
 		0u,
 	};
 	const rdna4modeset::Hw hw = make_sec_dp_hw(&ck);
-	(void)rdna4hdmiauto::disable_secondary_link_hw(
+	const bool ok = rdna4hdmiauto::disable_secondary_link_hw(
 	    hw, resolved, primaryOtg, dpRateCode ? dpRateCode : 0x06u, dpLanes ? dpLanes : 4u);
 	lease.release();
+	return ok;
 }
 
 void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refreshPipes) {
@@ -471,10 +452,9 @@ void teardown_secondary_slots(GarnetDriver *owner, uint32_t hpdMask, bool refres
 			(void)teardownSecondaryPlane(owner, sl.displayIndex);
 		}
 		if (sl.otg < DCN41_NUM_PIPES) {
-			disable_secondary_link_hw(owner, sl.route, sl.otg, sl.route.dig, primaryOtg,
-			                          sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate,
-			                          sl.mode.dpLanes);
-			disable_secondary_otg_hw(owner, sl.otg, primaryOtg);
+			if (!disable_secondary_link_hw(owner, sl.route, sl.otg, sl.route.dig, primaryOtg,
+			                               sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate,
+			                               sl.mode.dpLanes)) break;
 		}
 		const uint32_t rollbackPipe = (sl.hubp < rdna4det::kNumPipes) ? sl.hubp : sl.otg;
 		if (rollbackPipe < rdna4det::kNumPipes) {
@@ -608,7 +588,8 @@ bool publish_secondary_plane_and_nub(GarnetDriver *owner,
 	if (plSt != rdna4secplane::Status::Ok) {
 		RDNA4LOG("dual-display: secondary plane bringup failed on pipe=%u otg=%u (%s)",
 		         secPipe.hubp, secPipe.otg, rdna4secplane::status_name(plSt));
-		if (failReasonOut) *failReasonOut = rdna4hdmiauto::Reason::PipeBringupFailed;
+		if (failReasonOut) *failReasonOut = plSt == rdna4secplane::Status::MmioUnavailable
+		    ? rdna4hdmiauto::Reason::MmioUnavailable : rdna4hdmiauto::Reason::PipeBringupFailed;
 		return false;
 	}
 
@@ -727,8 +708,12 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		    dpHw, resolved, dpcd, mode, dprefClkHz, &trainedRate, &diag);
 		lease.release();
 		if (!dpOk) {
-			disable_secondary_link_hw(owner, resolved, secPipe->otg, secPipe->dig, primaryOtg,
-			                          trainedRate, mode.dpLanes);
+			if (diag.fault.lost) {
+				RDNA4LOG("dual-display: DP OTG%u DIG%u stopped at %s, unreadable seg%u+%#x",
+				         resolved.otg, resolved.dig, rdna4hdmiauto::sec_dp_fail_stage_name(diag.stage),
+				         diag.fault.segment, diag.fault.offset);
+				return rdna4hdmiauto::Reason::MmioUnavailable;
+			}
 			RDNA4LOG("dual-display: DP secondary link bringup failed stage=%s OTG%u DIG%u AUX%u dpref=%uHz "
 			         "pg=%#x dtb=%#x optcClk=%#x otgClk=%#x otgCtrl=%#x beCntl=%#x fifo=%#x vid=%#x dpcd=%u(%#02x/%#02x/%#02x)",
 			         rdna4hdmiauto::sec_dp_fail_stage_name(diag.stage),
@@ -782,9 +767,7 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 		const rdna4hdmi::HdmiSwitchResult sw =
 		    switchHdmiRefreshRate(owner, hRoute, mode.timing, hdmiPlan, prior, avi, nullptr, /*coldStart=*/true);
 		if (sw.status != rdna4hdmi::HdmiSwitchStatus::Ok) {
-			if (!sw.rolledBack) {
-				disable_secondary_link_hw(owner, route, secPipe->otg, secPipe->dig, primaryOtg, 0u, 4u);
-			}
+			if (sw.fault.lost) return rdna4hdmiauto::Reason::MmioUnavailable;
 			return (sw.status == rdna4hdmi::HdmiSwitchStatus::ClockDmubFailed)
 			           ? rdna4hdmiauto::Reason::DmubFailed
 			           : rdna4hdmiauto::Reason::PipeBringupFailed;
@@ -800,9 +783,8 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 	if (crbSt != rdna4det::kOk) {
 		RDNA4LOG("dual-display: applyMultiHeadCrbPlan failed (status=%u); rolling back secondary link",
 		         static_cast<unsigned>(crbSt));
-		disable_secondary_link_hw(owner, route, secPipe->otg, secPipe->dig, primaryOtg,
-		                          trainedRate, mode.dpLanes);
-		disable_secondary_otg_hw(owner, secPipe->otg, primaryOtg);
+		if (!disable_secondary_link_hw(owner, route, secPipe->otg, secPipe->dig, primaryOtg,
+		                               trainedRate, mode.dpLanes)) return rdna4hdmiauto::Reason::MmioUnavailable;
 		return rdna4hdmiauto::Reason::CrbBudgetInsufficient;
 	}
 
@@ -810,10 +792,9 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 	rdna4hdmiauto::Reason pubFail = rdna4hdmiauto::Reason::Ok;
 	const bool ready = publish_secondary_plane_and_nub(
 	    owner, route, *secPipe, primaryOtg, mode, edid, edidLen, displayIndex, &pubFail);
-	if (!ready) {
-		disable_secondary_link_hw(owner, route, secPipe->otg, secPipe->dig, primaryOtg,
-		                          trainedRate, mode.dpLanes);
-		disable_secondary_otg_hw(owner, secPipe->otg, primaryOtg);
+	if (!ready && pubFail != rdna4hdmiauto::Reason::MmioUnavailable) {
+		if (!disable_secondary_link_hw(owner, route, secPipe->otg, secPipe->dig, primaryOtg,
+		                               trainedRate, mode.dpLanes)) return rdna4hdmiauto::Reason::MmioUnavailable;
 		rollback_secondary_det_hw(owner, secPipe->hubp);
 	}
 	if (hubpAndNubReadyOut) *hubpAndNubReadyOut = ready;
@@ -1157,6 +1138,10 @@ bool probe_and_bringup_candidate(GarnetDriver *owner,
 			return true;
 		}
 		if (failReasonOut) *failReasonOut = rungFail;
+		if (rungFail == rdna4hdmiauto::Reason::MmioUnavailable) {
+			if (abortLoopOut) *abortLoopOut = true;
+			return false;
+		}
 		const bool postHpd = rdna4hpd::hpd_sense_connected(read_hpd_sense_ro(activeCand.hpd));
 		const uint64_t postNowMs = now_ns() / 1000000ULL;
 		const uint64_t postElapsed = (postNowMs >= fallbackStartMs) ? (postNowMs - fallbackStartMs) : 0ULL;
@@ -1452,6 +1437,14 @@ void run_probe_and_bringup(GarnetDriver *owner, bool isHpdReprobe) {
 			} else if (abortLoop) {
 				break;
 			}
+		}
+
+		if (lastFail == rdna4hdmiauto::Reason::MmioUnavailable) {
+			IOLockLock(gAutoLock);
+			if (probeStarted && gAutoSm.can_commit_probe(probeGen))
+				gAutoSm.complete_probe({}, {}, false, false, lastFail, now_ns() / 1000000ULL);
+			IOLockUnlock(gAutoLock);
+			break;
 		}
 
 		// Verify live HPD for every newly brought-up slot before committing SM state.

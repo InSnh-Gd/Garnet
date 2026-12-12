@@ -288,6 +288,17 @@ inline bool bar0_fallback_span(uintptr_t bar0Va, uint64_t bar0CpuBound, uint64_t
 }
 
 // ---- Paging (pageon / pageoff) & row-stride transfer planning --------------
+template <typename Descriptor, typename Direction, typename Transfer>
+inline auto with_paging_descriptor(Descriptor &md, bool vramToSys, Direction out, Direction in,
+                                   Transfer transfer) -> decltype(transfer()) {
+    const Direction direction = vramToSys ? in : out;
+    const auto prepared = md.prepare(direction);
+    if (prepared != 0) return prepared;
+    const auto result = transfer();
+    const auto completed = md.complete(direction);
+    return result != 0 ? result : completed;
+}
+
 enum class PagingAction : uint8_t {
     kSkipNoOp     = 0u,
     kSdmaTransfer = 1u,

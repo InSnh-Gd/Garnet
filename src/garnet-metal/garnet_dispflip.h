@@ -20,6 +20,7 @@
 #define RDNA4DF_W_DRAW_OTHER        (1u << 6)
 #define RDNA4DF_W_DRAW_FILL         (1u << 7)
 #define RDNA4DF_W_BLIT              (1u << 8)
+#define RDNA4DF_W_PRIMARY_PLANE     (1u << 9)
 #define RDNA4DF_INCOMPLETE_MAX_NS   UINT64_C(16000000)
 #define RDNA4DF_INCOMPLETE_QUIET_NS UINT64_C(4000000)
 
@@ -90,14 +91,14 @@ static inline uint32_t rdna4df_draw_bits(const char *fragment_name) {
     return RDNA4DF_W_DRAW_OTHER | RDNA4DF_W_DRAW_COMP;
 }
 
-/* Present only final GPUPass draws or composite draws on surfaces previously
- * targeted by GPUPass; skip clear-only, ColorFill, pass-nodraw, blit, compute,
+/* Present final GPUPass draws or composites on confirmed primary surfaces or
+ * surfaces previously targeted by GPUPass; skip clear-only, ColorFill, pass-nodraw, blit, compute,
  * and shader-fallback passes so recycled swapchain surfaces never flash stale frames. */
 static inline int rdna4df_should_present(uint32_t mask, int presentall, int is_scan_surf) {
     if (mask & RDNA4DF_W_SHADER_FALLBACK) return 0;
     if (presentall) return 1;
     if (mask & RDNA4DF_W_DRAW_FINAL) return 1;
-    if (is_scan_surf && (mask & RDNA4DF_W_DRAW_COMP)) return 1;
+    if ((is_scan_surf || (mask & RDNA4DF_W_PRIMARY_PLANE)) && (mask & RDNA4DF_W_DRAW_COMP)) return 1;
     return 0;
 }
 

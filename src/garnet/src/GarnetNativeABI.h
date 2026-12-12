@@ -978,6 +978,7 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_trace_read_out) == 4096, "rdna4n_trace
 #define RDNA4N_IOACCEL_SYNC_F_PAGEON_DONE    (1u << 0)
 #define RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY      (1u << 1)
 #define RDNA4N_IOACCEL_SYNC_F_VRAM_VALID     (1u << 2)
+#define RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE  (1u << 3)
 
 struct rdna4n_ioaccel_res_import_in {
     uint32_t iosurface_id;        /*  0 */
@@ -1029,7 +1030,7 @@ struct rdna4n_ioaccel_res_sync_out {
     uint64_t fence_export_token;  /*  0 */
     uint64_t fence_value;         /*  8 */
     uint32_t synced_seed;         /* 16 */
-    uint32_t flags;               /* 20: PAGEON_DONE | GPU_DIRTY | VRAM_VALID */
+    uint32_t flags;               /* 20: PAGEON_DONE | GPU_DIRTY | VRAM_VALID | PRIMARY_PLANE */
     uint32_t status;              /* 24: RDNA4N_IOACCEL_RES_* */
     uint32_t reserved;            /* 28: 0 */
 };

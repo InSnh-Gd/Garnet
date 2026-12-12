@@ -109,6 +109,7 @@ struct FakeHdmiHw {
 	bool sawUnderflowClear { false };
 	bool failMasterLock { false };
 	bool strictColdStartHw { false };
+	uint32_t faultAt { UINT32_MAX };
 	bool failRaiseClocks { false };
 	bool failOtgEnable { false };
 	uint32_t failDmubOnCall { 0u }; // 1-based call index to fail, 0 = never
@@ -322,6 +323,7 @@ struct FakeHdmiHw {
 	static uint32_t rd(void *c, uint32_t segIdx, uint32_t off) {
 		auto *s = static_cast<FakeHdmiHw *>(c);
 		s->mmioTrace.push_back({ false, segIdx, off });
+		if (segBase(segIdx) + off == s->faultAt) return UINT32_MAX;
 		s->check_cold_clock_gate(segIdx, off);
 		const uint32_t absDw = segBase(segIdx) + off;
 		if (absDw == 0x000052efu) s->sawHazard = true;
@@ -1023,7 +1025,32 @@ void test_cold_start_secondary_hdmi_and_rollback() {
 		hw.regs[seg2 + rdna4modeset::kSeg2OptcInClkCtrl + rOdmB] = 0u;
 		hw.regs[seg2 + rdna4modeset::kSeg2Otg0ClkCtrl + rOb] = 0u;
 		hw.regs[seg2 + rOpp] = 0u;
+		hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeCntl + r.link * rdna4modeset::kSeg2DigStride] = 0x5u;
 	};
+	for (uint32_t fault : {seg2 + rdna4modeset::kSeg2DcIpReqCntl,
+	                       seg2 + rdna4hdmiauto::kSeg2Domain0PgConfig + secRoute.otg * 2u,
+	                       seg2 + rdna4modeset::kSeg2Dig0BeClkCntl + be,
+	                       seg2 + rdna4modeset::kSeg2Dig0BeCntl + be}) {
+		FakeHdmiHw hw {};
+		seedPrimaryAndColdSecondary(hw, secRoute);
+		hw.faultAt = fault;
+		const auto res = switch_hdmi_mode(hw.iface(), secRoute, t4k60, plan, coldPrior, avi, nullptr, true, true);
+		const auto &last = hw.mmioTrace.back();
+		expect(res.status != HdmiSwitchStatus::Ok && !res.rolledBack && hw.dmubCmds.empty() &&
+		       res.fault.lost && FakeHdmiHw::segBase(res.fault.segment) + res.fault.offset == fault &&
+		       !last.isWrite && FakeHdmiHw::segBase(last.segIdx) + last.off == fault,
+		       "HDMI stops at the first inaccessible register without teardown or firmware calls");
+	}
+	{
+		FakeHdmiHw hw {};
+		seedPrimaryAndColdSecondary(hw, secRoute);
+		hw.faultAt = seg2 + rdna4modeset::kSeg2Otg0StatusFrame + ob;
+		const auto res = switch_hdmi_mode(hw.iface(), secRoute, t4k60, plan, coldPrior, avi, nullptr, true, true);
+		const auto &last = hw.mmioTrace.back();
+		expect(res.status == HdmiSwitchStatus::RateMismatch && res.fault.lost && !res.rolledBack &&
+		       !last.isWrite && FakeHdmiHw::segBase(last.segIdx) + last.off == hw.faultAt,
+		       "unreadable frame counter exits verification even when the clock only advances on delay");
+	}
 
 	// 1. Happy cold-start secondary 4K60 HDMI bringup alongside live primary OTG0.
 	{
@@ -1080,9 +1107,9 @@ void test_cold_start_secondary_hdmi_and_rollback() {
 		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0Control + ob] & 0x10001u) == 0x10001u,
 		       "cold-start sets VTG_ENABLE bit 31 and enables OTG1 master state");
 		expect((hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeEnCntl + be] & 1u) == 1u &&
-		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeClkCntl + be] & 0x10u) == 0x10u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeClkCntl + be] & 0x17u) == 0x13u &&
 		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeCntl + be] & 0x70000007u) ==
-		           ((secRoute.hpd << 28) | rdna4dpms::kDigModeHdmiTmds) &&
+		           ((secRoute.hpd << 28) | 5u) &&
 		       (hw.regs[seg2 + rdna4modeset::kSeg2Dig0BeCntl + be] & (1u << (8u + secRoute.dig))) != 0u &&
 		       (hw.regs[seg1 + rdna4modeset::kSeg1SymClkAClkEn + secRoute.link] & 1u) == 1u,
 		       "cold-start enables DIG BE clocks/enable/mode/HPD/FE-route and SYMCLK link");

@@ -125,6 +125,14 @@ Under `2560x1440` HiDPI (`5120x2880 -> 3840x2160`) with HDR10 active, `IOFramebu
 
 ---
 
+## Cold link sequencing and scanout acquisition
+
+The reported dual-display hangs show all-ones reads in the SMU, DMUB and display blocks before the desktop stops progressing. DP and HDMI fail before normal timing verification. Clock-gated access is a sequencing defect common to both paths; the HDMI mode-field error is independent and does not explain DP. The capture does not identify the first transaction that caused the broader loss of MMIO.
+
+Use the DCN 4.01 split between plane power and DIO clocks. Bring up the DPP root before the plane PGFSM request; force the link and stream SYMCLK roots and program their routing before accessing DIG. Keep `DIG_BE_CLK_CNTL.DIG_BE_MODE` separate from HPD and FE selection. Record the first unreadable register and stop the attempt before any fallback or rollback can re-enter the inaccessible blocks. Keep rollback for ordinary failures. Do not treat an unavailable register as conclusive proof of physical BAR loss: the adapter also reports that sentinel on lease failures.
+
+For scanout, a yielded exclusive lease during a live mode change is not permission to register slots. `scanAcquire` returns busy until the display-transition guard clears; clients retry with fresh plane geometry. This preserves both the lease yield and the HUBP/CNVC agreement check, rather than accepting stale geometry to force a rebind.
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation (`c7ea4958`, `1a6784fb`, `27250660`, `b10f3daf`, `3ced94ac`, `feat/disp-vram-flip`, `feat/agdc-dpp-color`).
 - `2026-12-10`: Recorded Opus static audit findings: held `feat/disp-vram-flip` (`1866655b`) out of `0.2.6` for `0.2.7` (three P0 blockers and four hardening items), removed unverified `CursorArray 0x8000` (`3ced94ac`) from `0.2.6` pending `IOPresentment` `0x8000` disassembly, and documented `0.2.7` AGDC CSC/Degamma/2-segment gamma prerequisites.

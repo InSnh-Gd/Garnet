@@ -931,7 +931,7 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t sessionId) {
 			txn.ok = rdna4displaytxn::begin(rdna4peer::kLeaseLocalDisplay, 0u, &txn.token);
 		}
 	}
-	if (!txn.ok) {
+	if (acquire_transition_busy(txn.ok, displayTransitionBusy())) {
 		return kBusy;
 	}
 	if (!gDcn.armed || amdgpu::native_s1b_state().gate != rdna4native::kGateOn) {

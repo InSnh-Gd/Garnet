@@ -229,6 +229,7 @@ GARNET_VK_PROC_LIST(GARNET_DECL_VK_PROC)
 #define RDNA4N_IOACCEL_SYNC_F_PAGEON_DONE           (1u << 0)
 #define RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY             (1u << 1)
 #define RDNA4N_IOACCEL_SYNC_F_VRAM_VALID            (1u << 2)
+#define RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE         (1u << 3)
 
 struct rdna4n_ioaccel_res_import_in {
     uint32_t iosurface_id;
@@ -1190,6 +1191,7 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_present_iosurface_ex(IOSurfaceRef surf, RDNA4B
 GARNET_INTERNAL_EXTERN void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial);
 GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_is_active(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_needs_vs_flush(IOSurfaceRef surf);
+GARNET_INTERNAL_EXTERN BOOL rdna4_is_capture_surface_caller(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger usage,
                                                         NSUInteger texW, NSUInteger texH,
                                                         NSUInteger plane);
@@ -1341,6 +1343,8 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     BOOL _gmFramebufferOnly;
     BOOL _lastWriterWasGfxAttachment;
     BOOL _disp;
+    _Atomic bool _primaryPlane;
+    BOOL _captureSurface;
     BOOL _dispImgOnly;
     NSUInteger _parentLevel;
     NSUInteger _parentSlice;

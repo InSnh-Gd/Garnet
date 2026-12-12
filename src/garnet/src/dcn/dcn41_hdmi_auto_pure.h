@@ -13,6 +13,7 @@
 #include "dcn41_atom_pure.h"
 #include "dcn41_det_pure.h"
 #include "dcn41_dpms_pure.h"
+#include "dcn_cold_link_pure.h"
 #include "edid_modes_pure.h"
 
 namespace rdna4hdmiauto {
@@ -168,6 +169,7 @@ enum class Reason : uint8_t {
 	DpmsOff,
 	S3Suspended,
 	Busy,
+	MmioUnavailable,
 };
 
 inline const char *state_name(DualDisplayState st) {
@@ -199,6 +201,7 @@ inline const char *reason_name(Reason r) {
 		case Reason::DpmsOff:               return "dpms-off";
 		case Reason::S3Suspended:           return "s3-suspended";
 		case Reason::Busy:                  return "busy";
+		case Reason::MmioUnavailable:       return "mmio-unavailable";
 	}
 	return "unknown";
 }
@@ -1109,6 +1112,7 @@ inline const char *sec_dp_fail_stage_name(SecondaryDpFailStage st) {
 }
 
 struct SecondaryDpBringupDiag {
+	rdna4cold::Fault fault {};
 	SecondaryDpFailStage stage { SecondaryDpFailStage::None };
 	uint32_t dprefClkHz { 0u };
 	uint32_t domainPgStatus { 0u };
@@ -1125,9 +1129,42 @@ struct SecondaryDpBringupDiag {
 	bool     dpcdStatusValid { false };
 };
 
-// Cold-start a secondary DisplayPort link + OTG + DCCG/DTBCLK_P + DP_DTO + OPP/OPTC + MSA + DIG stream
-// on an unused pipe without touching any primary pipe/DIG/link registers.
-inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
+inline rdna4modeset::Hw guarded_dp_hw(rdna4cold::Guard<rdna4modeset::Hw> &guard) {
+	using Guard = rdna4cold::Guard<rdna4modeset::Hw>;
+	auto hw = guard.link_ops();
+	if (hw.phyControl) hw.phyControl = [](void *ctx, uint32_t action, uint8_t rate, uint8_t lanes, uint8_t swing, uint8_t pre) {
+		auto &state = *static_cast<Guard *>(ctx);
+		return !state.fault.lost && state.source.phyControl(state.source.cookie, action, rate, lanes, swing, pre);
+	};
+	hw.auxIo.cookie = &guard;
+	if (hw.auxIo.read) hw.auxIo.read = [](void *ctx, uint32_t offset) -> uint32_t {
+		auto &state = *static_cast<Guard *>(ctx);
+		if (state.fault.lost) return UINT32_MAX;
+		const auto &aux = state.source.auxIo;
+		const uint32_t value = aux.read(aux.cookie, offset);
+		if (value == UINT32_MAX) state.fault = { 2u, offset, true };
+		return value;
+	};
+	if (hw.auxIo.write) hw.auxIo.write = [](void *ctx, uint32_t offset, uint32_t value) {
+		auto &state = *static_cast<Guard *>(ctx);
+		const auto &aux = state.source.auxIo;
+		return !state.fault.lost && aux.write(aux.cookie, offset, value);
+	};
+	if (hw.auxIo.nowUs) hw.auxIo.nowUs = [](void *ctx) {
+		const auto &aux = static_cast<Guard *>(ctx)->source.auxIo;
+		return aux.nowUs(aux.cookie);
+	};
+	if (hw.auxIo.delayUs) hw.auxIo.delayUs = [](void *ctx, uint32_t us) {
+		auto &state = *static_cast<Guard *>(ctx);
+		const auto &aux = state.source.auxIo;
+		if (!state.fault.lost) aux.delayUs(aux.cookie, us);
+	};
+	hw.auxIo.readSeg = hw.rdSeg;
+	hw.hpoPhyControl = nullptr;
+	return hw;
+}
+
+inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &source,
                                       const SecondaryRoute &sec,
                                       const rdna4aux::DpcdCaps &dpcd,
                                       const HdmiNegotiatedMode &mode,
@@ -1135,6 +1172,9 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
                                       uint8_t *trainedRateOut = nullptr,
                                       SecondaryDpBringupDiag *diagOut = nullptr) {
 	using namespace rdna4modeset;
+	rdna4cold::Fault localFault {};
+	rdna4cold::Guard<Hw> guard { source, diagOut ? diagOut->fault : localFault };
+	const auto hw = guarded_dp_hw(guard);
 	if (diagOut) {
 		*diagOut = SecondaryDpBringupDiag {};
 		diagOut->dprefClkHz = dprefClkHz;
@@ -1162,7 +1202,6 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 	const uint32_t be = link * kSeg2DigStride;
 	const uint32_t fb = otg * kSeg2FmtStride;
 	const uint32_t oppReg = kSeg2OppPipe0Control + otg * kSeg2OppPipeStride;
-	const uint32_t pgCfgReg = kSeg2Domain0PgConfig + otg * 2u;
 	const uint32_t pgStatReg = kSeg2Domain0PgStatus + otg * 2u;
 	const uint32_t divShift = 1u + otg * 5u;
 	const uint32_t divMask = 0x0fu << divShift;
@@ -1176,10 +1215,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 	};
 
 	uint8_t trainedRate = mode.dpLinkRate;
-	bool touchedDigBe = false;
-	bool touchedSymClkLink = false;
-	bool addedSymClkLinkBit = false;
-	bool touchedSymClkFe = false;
+	rdna4cold::DioClocks dio {};
 	bool touchedPhy = false;
 	bool touchedDigFe = false;
 	bool touchedDccg = false;
@@ -1200,18 +1236,21 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 		if (!diagOut) return;
 		diagOut->stage = st;
 		diagOut->dprefClkHz = dprefClkHz;
-		diagOut->domainPgStatus = hw.rdSeg(hw.cookie, 2u, pgStatReg);
-		diagOut->dtbclkPCntl = hw.rdSeg(hw.cookie, 1u, kSeg1DtbclkPCntl);
-		diagOut->optcInClkCtrl = hw.rdSeg(hw.cookie, 2u, kSeg2OptcInClkCtrl + odmB);
-		diagOut->otgClkCtrl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0ClkCtrl + ob);
-		diagOut->otgControl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
-		diagOut->digBeCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0BeCntl + be);
-		diagOut->digFifoCtrl0 = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
-		diagOut->dpVidStreamCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
+		if (guard.fault.lost) return;
+		if (touchedOtg && touchedDigFe) {
+			diagOut->domainPgStatus = hw.rdSeg(hw.cookie, 2u, pgStatReg);
+			diagOut->dtbclkPCntl = hw.rdSeg(hw.cookie, 1u, kSeg1DtbclkPCntl);
+			diagOut->optcInClkCtrl = hw.rdSeg(hw.cookie, 2u, kSeg2OptcInClkCtrl + odmB);
+			diagOut->otgClkCtrl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0ClkCtrl + ob);
+			diagOut->otgControl = hw.rdSeg(hw.cookie, 2u, kSeg2Otg0Control + ob);
+			diagOut->digBeCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0BeCntl + be);
+			diagOut->digFifoCtrl0 = hw.rdSeg(hw.cookie, 2u, kSeg2Dig0FifoCtrl0 + db);
+			diagOut->dpVidStreamCntl = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
+		}
 		if ((st == SecondaryDpFailStage::LinkTrain ||
 		     st == SecondaryDpFailStage::DigFifoResetTimeout ||
 		     st == SecondaryDpFailStage::VidStreamUnblankTimeout) &&
-		    hw.auxIo.read && out.auxValid) {
+		    !guard.fault.lost && hw.auxIo.read && out.auxValid) {
 			uint8_t laneSt[3] {};
 			if (rdna4aux::dpcdRead(hw.auxIo, out.aux, out.hpd, 0x0202u, laneSt, 3u)) {
 				diagOut->dpcdLane01Status = laneSt[0];
@@ -1224,6 +1263,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 
 	auto failCleanup = [&](SecondaryDpFailStage st) -> bool {
 		captureDiag(st);
+		if (guard.fault.lost) return false;
 
 		if (touchedVidStream) {
 			(void)rmw(2u, kSeg2Dp0VidStreamCntl + db, 1u, 0u);
@@ -1279,17 +1319,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 			(void)rmw(2u, kSeg2Dig0FeClkCntl + db, 0x10u, 0u);
 			(void)rmw(2u, kSeg2Dig0StreamMap + dig, 0x7u, 0u);
 		}
-		if (touchedDigBe) {
-			(void)rmw(2u, kSeg2Dig0BeCntl + be, 0x100u << dig, 0u);
-			(void)rmw(2u, kSeg2Dig0BeEnCntl + be, 1u, 0u);
-			(void)rmw(2u, kSeg2Dig0BeClkCntl + be, 0x10u, 0u);
-		}
-		if (touchedSymClkFe) {
-			(void)rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, 0u);
-		}
-		if (touchedSymClkLink && addedSymClkLinkBit) {
-			(void)rmw(1u, kSeg1SymClkAClkEn + link, 1u, 0u);
-		}
+		dio.restore(hw, link, dig);
 		if (touchedPhy) {
 			(void)hw.phyControl(hw.cookie, 2u, trainedRate, mode.dpLanes, 0u, 0u);
 		}
@@ -1307,67 +1337,13 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 		}
 	}
 
-	// 1. Verify or ungate pipe power domain DOMAIN<otg>_PG before touching OTG/OPP registers.
-	{
-		const uint32_t pgStat0 = hw.rdSeg(hw.cookie, 2u, pgStatReg);
-		if (pgStat0 == 0xffffffffu) {
-			return failCleanup(SecondaryDpFailStage::PowerDomainUngate);
-		}
-		if (((pgStat0 >> 30) & 3u) != 0u) {
-			const uint32_t ipReq = hw.rdSeg(hw.cookie, 2u, kSeg2DcIpReqCntl);
-			const bool toggledIpReq = (ipReq != 0xffffffffu && (ipReq & 1u) == 0u);
-			if (toggledIpReq) {
-				(void)hw.wrSeg(hw.cookie, 2u, kSeg2DcIpReqCntl, ipReq | 1u);
-			}
-			const uint32_t pgCfg = hw.rdSeg(hw.cookie, 2u, pgCfgReg);
-			bool domainOn = false;
-			if (pgCfg != 0xffffffffu && hw.wrSeg(hw.cookie, 2u, pgCfgReg, (pgCfg & ~(1u << 8)) | 1u)) {
-				uint32_t elapsed = 0u;
-				for (;;) {
-					const uint32_t st = hw.rdSeg(hw.cookie, 2u, pgStatReg);
-					if (st != 0xffffffffu && ((st >> 30) & 3u) == 0u) {
-						domainOn = true;
-						break;
-					}
-					if (elapsed >= 10000u) break;
-					const uint32_t step = (elapsed < 1000u) ? 10u : 1000u;
-					hw.delayUs(hw.cookie, step);
-					elapsed += step;
-				}
-			}
-			if (toggledIpReq) {
-				(void)rmw(2u, kSeg2DcIpReqCntl, 1u, 0u);
-			}
-			if (!domainOn) {
-				return failCleanup(SecondaryDpFailStage::PowerDomainUngate);
-			}
-		}
+	uint32_t pgStatus = 0u;
+	if (!rdna4cold::power_plane(hw, otg, pgStatus)) {
+		if (diagOut) diagOut->domainPgStatus = pgStatus;
+		return failCleanup(SecondaryDpFailStage::PowerDomainUngate);
 	}
-
-	// 2. Cold-start DIG BE clock/enable, SYMCLK, DIG_BE_CNTL (HPD + DP mode + FE route),
-	//    and DMUB DIG1_ENCODER_CONTROL BEFORE DP link training.
-	{
-		bool ok = true;
-		ok &= rmw(2u, kSeg2Dig0BeClkCntl + be, 0x7u, 0x10u);
-		ok &= rmw(2u, kSeg2Dig0BeEnCntl + be, 0u, 1u);
-		touchedDigBe = true;
-
-		const uint32_t symLinkBefore = hw.rdSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + link);
-		if (symLinkBefore == 0xffffffffu) {
-			return failCleanup(SecondaryDpFailStage::DigBeInit);
-		}
-		addedSymClkLinkBit = (symLinkBefore & 1u) == 0u;
-		ok &= hw.wrSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + link, symLinkBefore | 1u);
-		touchedSymClkLink = true;
-
-		ok &= rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, ((link & 7u) << 8) | 0x10u);
-		touchedSymClkFe = true;
-
-		ok &= rmw(2u, kSeg2Dig0BeCntl + be, 0x70000007u, ((sec.hpd & 7u) << 28) | (0x100u << dig));
-		if (!ok) {
-			return failCleanup(SecondaryDpFailStage::DigBeInit);
-		}
-	}
+	if (!dio.enable(hw, link, dig, sec.hpd, rdna4dpms::kDigModeDp))
+		return failCleanup(SecondaryDpFailStage::DigBeInit);
 
 	if (hw.dmubSubmit) {
 		rdna4dpms::DmubCmd encCmd {};
@@ -1403,18 +1379,17 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 		                                      mode.pixelClockKhz,
 		                                      /*bitPerColor=*/0u,
 		                                      /*dpLinkRate270Mhz=*/trainedRate);
-		(void)hw.dmubSubmit(hw.cookie, encCmd.dw);
+		if (!hw.dmubSubmit(hw.cookie, encCmd.dw)) return failCleanup(SecondaryDpFailStage::DmubEncoderSetup);
 	}
 
 	// 4. Re-assert DIG BE/SYMCLK routing (in case PHY disable/enable inside link training
 	//    reset BE/SYMCLK fields), then bind DIG FE clocks, enable, stream mapper, and FE->OTG.
 	{
 		bool ok = true;
-		ok &= rmw(2u, kSeg2Dig0BeClkCntl + be, 0x7u, 0x10u);
-		ok &= rmw(2u, kSeg2Dig0BeEnCntl + be, 0u, 1u);
-		ok &= rmw(1u, kSeg1SymClkAClkEn + link, 0u, 1u);
-		ok &= rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, ((link & 7u) << 8) | 0x10u);
-		ok &= rmw(2u, kSeg2Dig0BeCntl + be, 0x70000007u, ((sec.hpd & 7u) << 28) | (0x100u << dig));
+		if (!rmw(1u, kSeg1SymClkAClkEn + link, 0u, 1u) ||
+		    !rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, (link << 8) | 0x10u) ||
+		    !dio.bind(hw, link, dig, sec.hpd, rdna4dpms::kDigModeDp))
+			return failCleanup(SecondaryDpFailStage::DigFeBind);
 		ok &= rmw(2u, kSeg2Dig0FeClkCntl + db, 0x17u, 0x10u);
 		ok &= rmw(2u, kSeg2Dig0FeEnCntl + db, 0u, 1u);
 		ok &= rmw(2u, kSeg2Dig0StreamMap + dig, 0x7u, link & 0x7u);
@@ -1650,9 +1625,9 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 		const uint32_t v = hw.rdSeg(hw.cookie, 2u, kSeg2Dp0VidStreamCntl + db);
 		if (v != 0xffffffffu && (v & 0x10001u) == 0x10001u) {
 			captureDiag(SecondaryDpFailStage::None);
-			return true;
+			return !guard.fault.lost;
 		}
-		if (unblankElapsed >= 50000u) break;
+		if (guard.fault.lost || unblankElapsed >= 50000u) break;
 		const uint32_t step = (unblankElapsed < 1000u) ? 100u : 1000u;
 		hw.delayUs(hw.cookie, step);
 		unblankElapsed += step;
@@ -1662,12 +1637,15 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &hw,
 
 // Cleanly roll back secondary link PHY/DIG/SYMCLK/DCCG/DTO/OPTC/OPP/VTG/OTG state
 // after Step 2 (CRB) or Step 3 (plane/nub) failure or unplug, never touching primaryOtg.
-inline bool disable_secondary_link_hw(const rdna4modeset::Hw &hw,
+inline bool disable_secondary_link_hw(const rdna4modeset::Hw &source,
                                       const SecondaryRoute &sec,
                                       uint32_t primaryOtg,
                                       uint8_t dpRateCode = 0x06u,
                                       uint8_t dpLanes = 4u) {
 	using namespace rdna4modeset;
+	rdna4cold::Fault fault {};
+	rdna4cold::Guard<Hw> guard { source, fault };
+	const auto hw = guarded_dp_hw(guard);
 	if (!hw.rdSeg || !hw.wrSeg || !route_valid(sec) || sec.otg == primaryOtg) {
 		return false;
 	}
@@ -1729,14 +1707,13 @@ inline bool disable_secondary_link_hw(const rdna4modeset::Hw &hw,
 	rmw(2u, kSeg2Dig0BeCntl + be, 0x100u << dig, 0u);
 	rmw(2u, kSeg2Dig0BeEnCntl + be, 1u, 0u);
 	rmw(2u, kSeg2Dig0BeClkCntl + be, 0x10u, 0u);
-	if (sec.isDp) {
-		rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, 0u);
-	}
 	if (hw.phyControl) {
 		const uint8_t lanes = (dpLanes >= 1u && dpLanes <= 4u) ? dpLanes : 4u;
 		(void)hw.phyControl(hw.cookie, 2u, sec.isDp ? dpRateCode : 0u, lanes, 0u, 0u);
 	}
-	return true;
+	rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, 0u);
+	rmw(1u, kSeg1SymClkAClkEn + link, 1u, 0u);
+	return !fault.lost;
 }
 
 enum class SecondaryDpLinkCheck : uint8_t {

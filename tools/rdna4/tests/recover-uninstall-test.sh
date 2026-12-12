@@ -1117,6 +1117,7 @@ cat > "$WORK/ioreg37-accel.out" <<'EOF'
   }
   +-o IOAccelGarnetNativeClient  <class IOAccelGarnetNativeClient, id 0x100000202>
 EOF
+awk 'BEGIN { for (row = 0; row < 20000; row++) print "  |   additional registry properties" }' >> "$WORK/ioreg37-accel.out"
 MOCK_NVRAM_STATE="$STATE37" MOCK_NVRAM_LOG="$WORK/nvram37.log" MOCK_REBOOT_LOG="$WORK/reboot37.log" \
 MOCK_KMUTIL_OUT="$WORK/km37.out" MOCK_IOREG_OUT="$WORK/ioreg37.out" MOCK_IOREG_PCI_OUT="$WORK/ioreg37-pci.out" MOCK_IOREG_ACCEL_OUT="$WORK/ioreg37-accel.out" MOCK_CTL_LOG="$WORK/ctl37.log" \
 MOCK_WINDOWSERVER=1 MOCK_WS_STATE='Is' \

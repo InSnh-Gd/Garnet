@@ -144,6 +144,58 @@ static void test_scanout_flip_state_and_fallbacks(void) {
     assert(gm_scanout_should_poll_bgra_status(180000000ull, 0ull, 0ull, cd));
 }
 
+static void test_shared_primary_across_modeset(void) {
+    const uint32_t primary = RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE;
+    const uint32_t composite = rdna4df_draw_bits("UberCompositeFragment");
+    assert(!gm_scanout_primary_write(true, true, false, 0u));
+    assert(!gm_scanout_primary_write(false, true, false, primary));
+    assert(!gm_scanout_primary_write(true, false, false, primary));
+    assert(!gm_scanout_primary_write(true, true, true, primary));
+    assert(!rdna4df_should_present(composite, 0, 0));
+    assert(!rdna4df_should_present(composite | RDNA4DF_W_PRIMARY_PLANE | RDNA4DF_W_SHADER_FALLBACK, 0, 0));
+    assert(!rdna4df_should_present(RDNA4DF_W_DRAW_FILL | RDNA4DF_W_PRIMARY_PLANE, 0, 0));
+
+    struct rdna4n_scan_status live = { .acquired = 1u };
+    struct rdna4n_scan_query query = { .plane_w = 3840u, .plane_h = 2160u, .pitch_px = 3840u,
+                                      .hubp_format = RDNA4N_SCAN_FMT_ARGB8888, .flags = RDNA4N_SCANQ_GEOM_OK };
+    uint32_t failures = 0u, cursor = 0u;
+    const uint32_t slots[] = { 2u, 0u, 1u };
+    uint64_t serial = 0u;
+    for (unsigned generation = 0u; generation < 2u; ++generation) {
+        if (generation != 0u) {
+            live = (struct rdna4n_scan_status){ .flags = RDNA4N_SCANST_MODE_CHANGE };
+            assert(gm_scanout_status_verdict(0, &live) == GM_SCANOUT_ST_MODE_CHANGE);
+            query.flags = 0u;
+            assert(!gm_scanout_query_valid(&query, true, NULL, NULL));
+            assert(gm_scanout_acquire_verdict(-EBUSY, &failures, 60u) == GM_SCANOUT_ACQ_RETRY);
+            query.flags = RDNA4N_SCANQ_GEOM_OK;
+            query.hubp_format = RDNA4N_SCAN_FMT_ARGB2101010;
+            assert(gm_scanout_acquire_verdict(0, &failures, 60u) == GM_SCANOUT_ACQ_OK);
+            live = (struct rdna4n_scan_status){ .acquired = 1u };
+        }
+        uint32_t pitch = 0u;
+        assert(gm_scanout_query_valid(&query, true, &pitch, NULL));
+        assert(gm_scanout_surface_matches(3840u, 2160u, pitch, query.hubp_format,
+            3840u, 2160u, pitch, (size_t)pitch * 2160u, generation ? GM_SCAN_FOURCC_L10R : GM_SCAN_FOURCC_BGRA));
+        for (uint32_t frame = 0u; frame < 120u; ++frame) {
+            const uint32_t mask = composite | (gm_scanout_primary_write(true, true, false, primary)
+                ? RDNA4DF_W_PRIMARY_PLANE : 0u);
+            assert(rdna4df_should_present(mask, 0, 0));
+            assert(gm_scanout_status_verdict(0, &live) == GM_SCANOUT_ST_OK);
+            const uint32_t previous = (cursor + 2u) % 3u;
+            for (uint32_t index = 0u; index < 3u; ++index) {
+                live.slot[slots[index]].used = 1u;
+                live.slot[slots[index]].flags = index == previous ? RDNA4N_SCANSLOT_INUSE : RDNA4N_SCANSLOT_REUSABLE;
+            }
+            const int slot = gm_scanout_pick_reusable_slot(&live, slots, NULL, 3u, cursor);
+            assert(slot == (int)cursor);
+            assert(gm_scanout_serial_is_current(serial + 1u, serial, serial + 1u));
+            ++serial;
+            cursor = ((uint32_t)slot + 1u) % 3u;
+        }
+    }
+}
+
 int main(void) {
     gm_dispflip_t df;
     gm_dispflip_init(&df, 3u);
@@ -224,6 +276,7 @@ int main(void) {
     gm_dispflip_destroy(&st.core);
 
     test_scanout_flip_state_and_fallbacks();
+    test_shared_primary_across_modeset();
 
     /* Hold-slot reclamation: newer commit for same sid immediately frees older held slot,
      * bumps slot_retry_gen to disarm waking hold task, and leaves other sids/non-held busy slots intact. */

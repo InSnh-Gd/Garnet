@@ -363,6 +363,18 @@ struct KernelEnv {
     }
     void note_scan_owned_submit() { __atomic_add_fetch(&gD.submitScanSkipped, 1ull, __ATOMIC_RELAXED); }
 
+    bool note_display_source(uint64_t pipe, uint64_t surf, uint64_t res, uint64_t md) {
+        const uint32_t count = __atomic_load_n(&gD.mapCount, __ATOMIC_ACQUIRE);
+        for (uint32_t index = 0; index < count && index < rdna4disp::kMaxPipes; ++index) {
+            if (__atomic_load_n(&gD.mapPipe[index], __ATOMIC_ACQUIRE) != pipe) continue;
+            const bool primary = __atomic_load_n(&gD.mapDispIdx[index], __ATOMIC_ACQUIRE) == 0u;
+            return amdgpu::ioaccel_res::note_display_source(reinterpret_cast<void *>(res),
+                                                            reinterpret_cast<void *>(surf), primary,
+                                                            reinterpret_cast<void *>(md));
+        }
+        return false;
+    }
+
     void note_null_pipe() {
         gD.nullPipeAdopts++;
         DLOG("adopt: NULL pipe stored by family display machine");
@@ -456,23 +468,23 @@ struct KernelEnv {
     }
 
     // -- prepared-descriptor cache --
-    bool md_prepare(uint64_t a) {
+    bool md_prepare(uint64_t a, bool writable) {
         uint64_t vt = 0ull;
         if (!rdna4disp::kptr_ok(a) || !rd64(a, &vt) || !rdna4disp::kptr_ok(vt)) return false;
         IOMemoryDescriptor *d = OSDynamicCast(
             IOMemoryDescriptor, reinterpret_cast<OSObject *>(static_cast<uintptr_t>(a)));
         if (!d) return false;
         d->retain();
-        if (d->prepare(kIODirectionOut) != kIOReturnSuccess) {
+        if (d->prepare(writable ? kIODirectionInOut : kIODirectionOut) != kIOReturnSuccess) {
             d->release();
             return false;
         }
         return true;
     }
 
-    void md_unprepare(uint64_t a) {
+    void md_unprepare(uint64_t a, bool writable) {
         IOMemoryDescriptor *d = reinterpret_cast<IOMemoryDescriptor *>(static_cast<uintptr_t>(a));
-        d->complete(kIODirectionOut);
+        d->complete(writable ? kIODirectionInOut : kIODirectionOut);
         d->release();
     }
 

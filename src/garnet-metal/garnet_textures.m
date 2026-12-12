@@ -2569,6 +2569,8 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
     tex->_iosPlane = plane;
     tex->_iosBpr = pbpr;
     tex->_disp = NO;
+    tex->_captureSurface = ((d.usage & MTLTextureUsageRenderTarget) != 0u) &&
+                          rdna4_is_capture_surface_caller();
     tex->_img = val->img;
     tex->_view = val->view;
     tex->_vkUsage = val->vk_usage;
@@ -4214,7 +4216,8 @@ static void gm_ioaccel_vram_mem_retire_cb(void *arg) {
 - (void)rdna4SetLastWriterWasGfxAttachment:(BOOL)v { _lastWriterWasGfxAttachment = v; }
 - (BOOL)rdna4IsDisp {
     RDNA4Texture *root = gm_tex_root(self);
-    return root ? (root->_disp || root->_dispImgOnly) : (_disp || _dispImgOnly);
+    return root && (root->_disp || root->_dispImgOnly ||
+                    atomic_load_explicit(&root->_primaryPlane, memory_order_acquire));
 }
 - (BOOL)rdna4DispImgOnly { return _dispImgOnly; }
 - (IOSurfaceRef)rdna4UCSurface {

@@ -329,6 +329,15 @@ struct MockEnv {
         return pipe_map_disp_index(pipeMap, pipe) == 0u ? primaryPlaneFmt : kPlaneFmtARGB8888;
     }
     void note_scan_owned_submit() { scanSkippedSubmits++; }
+    uint64_t submittedSurface = 0u, submittedResource = 0u;
+    bool note_display_source(uint64_t pipe, uint64_t surf, uint64_t res, uint64_t md) {
+        if (pipe == pipeAddr) {
+            submittedSurface = surf;
+            submittedResource = res;
+        }
+        return sharedBacking && md == mdAddr;
+    }
+    bool sharedBacking = false, mdPreparedWritable = false, mdCompletedWritable = false;
     void note_null_pipe() { nullPipeNotes++; }
     void note_withdraw(bool) {}
 
@@ -385,13 +394,14 @@ struct MockEnv {
         lastPerfReason = reason;
     }
 
-    bool md_prepare(uint64_t a) {
+    bool md_prepare(uint64_t a, bool writable) {
         if (a != mdAddr) return false;
         mdPrepareCount++;
+        mdPreparedWritable = writable;
         return true;
     }
 
-    void md_unprepare(uint64_t) { mdUnprepareCount++; }
+    void md_unprepare(uint64_t, bool writable) { mdUnprepareCount++; mdCompletedWritable = writable; }
     void note_md(uint32_t, uint64_t, uint64_t) {}
 
     uint8_t *standin(uint64_t pipe) {
@@ -705,12 +715,23 @@ void test_adopt_arm_and_hooks(Suite &s) {
     // 8. Scanout-owned bypass on slots 279 and 277.
     env.scanOwned = true;
     const uint64_t writesBefore = env.consoleWrites;
+    env.submittedSurface = env.submittedResource = 0u;
     s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279, 1u, &ret) == 1 &&
             env.scanSkippedSubmits == 1u, "slot 279 skips submit prepare when scanout active");
+    s.check(env.submittedSurface == env.surfAddr && env.submittedResource == env.resAddr &&
+            env.mdPrepareCount == 1u, "scan-owned transaction still identifies the actual primary plane");
     s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args277, 1u, &ret) == 1 &&
             env.lastPerfReason == kPfScanOwned && env.consoleWrites == writesBefore,
             "slot 277 skips BAR0 blit when scanout active");
     env.scanOwned = false;
+    mdc_teardown(env);
+    s.check(!env.mdCompletedWritable, "ordinary DisplayPipe cache completes its read-only wire");
+    env.sharedBacking = true;
+    s.check(submit_prepare(env, env.pipeAddr, env.txnAddr) == kMdFilled && env.mdPreparedWritable,
+            "tracked shared backing is wired bidirectionally before DisplayPipe reads it");
+    mdc_teardown(env);
+    s.check(env.mdCompletedWritable, "tracked shared backing completes its original writable wire");
+    (void)submit_prepare(env, env.pipeAddr, env.txnAddr);
 
     // 9. Resource slot 62 (0xC0 display IOSurface): writes allocSize & bpr, honors bit-4 guard.
     const uint64_t out0Addr = 0xFFFFFF8000250000ull;

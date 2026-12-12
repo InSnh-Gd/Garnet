@@ -260,7 +260,7 @@ static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow,
         if (!t) continue;
         RDNA4Texture *it = t;
         while (it && it->_parentTex) it = it->_parentTex;
-        if (!it || !it->_ios || ![it rdna4IsDisp]) continue;
+        if (!it || !it->_ios) continue;
         uint32_t dispMask = 0u;
         int dfSlot = -1;
         int scanSlot = -1;
@@ -284,6 +284,7 @@ static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow,
                 }
             }
         }
+        if (!commitSeq && ![it rdna4IsDisp]) continue;
         if (dfSlot == -2) continue;
         const uint64_t effSer = commitSeq ? commitSeq : rdna4_disp_next_commit_seq();
         if (scanSlot >= 0) {
@@ -291,6 +292,10 @@ static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow,
              * run adaptive Present Hold + scanout_present on dedicated queue (<2 us here). */
             rdna4_scanout_present_slot_async(scanSlot, scanKsl, scanGen,
                                              it->_iosId, dispMask, dfSlot, commitNs, effSer);
+            continue;
+        }
+        if (it->_ioAccelSharedVram) {
+            rdna4_disp_cancel_slot(dfSlot);
             continue;
         }
         const BOOL scanActive = rdna4_scanout_is_active();
@@ -4417,6 +4422,9 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     RDNA4Texture *root = tex;
     while (root && root->_parentTex) root = root->_parentTex;
     if (!root || ![root rdna4IsDisp] || !root->_ios) return;
+    if (atomic_load_explicit(&root->_primaryPlane, memory_order_acquire)) {
+        bits |= RDNA4DF_W_PRIMARY_PLANE;
+    }
     for (uint32_t i = 0u; i < _nDispWrites; ++i) {
         if (_dispTex[i] == root) {
             _dispMask[i] |= bits;

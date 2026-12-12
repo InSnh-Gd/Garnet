@@ -29,6 +29,7 @@ bool is_cap_advertised();
 
 // True once GarnetOffsetProber has latched kValid across all core pointer checks.
 bool is_prober_valid();
+bool note_display_source(void *res, void *surface, bool primary, void *md);
 
 void shutdown();
 

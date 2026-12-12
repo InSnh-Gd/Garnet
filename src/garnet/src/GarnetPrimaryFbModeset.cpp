@@ -597,7 +597,8 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
     }
 
     bool broughtUp = false;
-    for (uint32_t ri = 0u; ri < nRoutes && !broughtUp; ++ri) {
+    bool mmioUnavailable = false;
+    for (uint32_t ri = 0u; ri < nRoutes && !broughtUp && !mmioUnavailable; ++ri) {
         rdna4hdmiauto::SecondaryRoute cand = sc->routes[ri];
         if (!rdna4hdmiauto::route_valid(cand)) continue;
         const uint32_t hpdVal = driver->mmioRead32(dmuSeg2 + rdna4hpd::hpd_status_reg(cand.hpd));
@@ -715,6 +716,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                     dpHw, cand, sc->dpcd, mode, dprefClkHz, &trainedRate, &diag);
                 dpLease.release();
                 rdna4dcn::ddc_aux_set_modeset_active(cand.auxLine, false);
+                mmioUnavailable = diag.fault.lost;
                 if (!linkOk) {
                     RDNA4LOG("primary-fb: cold-bringup DP rung %u/%u failed stage=%s OTG%u DIG%u AUX%u",
                              rung + 1u, sc->ladder.count, rdna4hdmiauto::sec_dp_fail_stage_name(diag.stage),
@@ -742,8 +744,10 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                     hdmiRes = rdna4dcn::switchHdmiRefreshRate(
                         driver, hRoute, mode.timing, hdmiPlan, prior, avi, nullptr, /*coldStart=*/true);
                     linkOk = (hdmiRes.status == rdna4hdmi::HdmiSwitchStatus::Ok);
+                    mmioUnavailable = hdmiRes.fault.lost;
                 }
             }
+            if (mmioUnavailable) break;
             if (!linkOk) continue;
 
             // Program single-pipe CRB/DET budget and primary HUBP/DPP/MPC scanout plane.
@@ -791,13 +795,14 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                         const rdna4secplane::BringupResult pr =
                             rdna4secplane::bringup_secondary_plane(phw, cfg);
                         planeOk = (pr.status == rdna4secplane::Status::Ok);
+                        mmioUnavailable = pr.status == rdna4secplane::Status::MmioUnavailable;
                         if (!planeOk) {
                             RDNA4LOG("primary-fb: cold-bringup plane FAILED on OTG%u (%s)",
                                      cand.otg, rdna4secplane::status_name(pr.status));
                         }
                     }
                 }
-                if (!planeOk) {
+                if (!planeOk && !mmioUnavailable) {
                     const rdna4modeset::Hw rbHw = make_modeset_hw(&planeCk);
                     (void)rdna4hdmiauto::disable_secondary_link_hw(
                         rbHw, cand, /*primaryOtg=*/0xFFFFFFFFu,
@@ -806,6 +811,7 @@ bool AMDGarnetPrimaryFramebuffer::coldBringupPrimaryLocked(GarnetDriver *driver,
                 }
                 planeLease.release();
             }
+            if (mmioUnavailable) break;
             if (!planeOk) continue;
 
             // Commit live primary output, EDID, console geometry, and mode table.
