@@ -1194,23 +1194,6 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 					(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcConfig1, &zero, 1u);
 				}
 			}
-			if (touchedDmubPhy) {
-				if (plan.transport == HdmiTransport::HdmiFrl && hw.frlPhyOp) {
-					uint8_t zeros[4] {};
-					(void)hw.frlPhyOp(hw.cookie, 0u, 0u, 0u, zeros);
-				} else {
-					const uint8_t phyId = static_cast<uint8_t>(route.link);
-					const uint8_t encMode = (plan.transport == HdmiTransport::HdmiTmds)
-					                            ? static_cast<uint8_t>(rdna4dpms::kDigModeHdmiTmds)
-					                            : static_cast<uint8_t>(rdna4dpms::kDigModeDviTmds);
-					rdna4dpms::DmubCmd xmitOff {};
-					rdna4dpms::build_dmub_transmitter_control(
-					    &xmitOff, phyId, rdna4dpms::kAtomXmitDisable, encMode, 4u, 0u,
-					    static_cast<uint8_t>(route.hpd + 1u), 0u,
-					    rdna4dpms::kConnObjIdHdmiA, 0u);
-					(void)hw.dmubSubmit(hw.cookie, xmitOff.dw);
-				}
-			}
 			if (touchedVtg) {
 				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Vtg0Control + route.otg, 1u << 31, 0u);
 			}
@@ -1239,6 +1222,23 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 				(void)safe_rmw(hw, 2u, rdna4modeset::kSeg2Dig0FeClkCntl + digBase, 0x10u, 0u);
 			}
 			dio.restore(hw, route.link, route.dig);
+			if (touchedDmubPhy) {
+				if (plan.transport == HdmiTransport::HdmiFrl && hw.frlPhyOp) {
+					uint8_t zeros[4] {};
+					(void)hw.frlPhyOp(hw.cookie, 0u, 0u, 0u, zeros);
+				} else {
+					const uint8_t phyId = static_cast<uint8_t>(route.link);
+					const uint8_t encMode = (plan.transport == HdmiTransport::HdmiTmds)
+					                            ? static_cast<uint8_t>(rdna4dpms::kDigModeHdmiTmds)
+					                            : static_cast<uint8_t>(rdna4dpms::kDigModeDviTmds);
+					rdna4dpms::DmubCmd xmitOff {};
+					rdna4dpms::build_dmub_transmitter_control(
+					    &xmitOff, phyId, rdna4dpms::kAtomXmitDisable, encMode, 4u, 0u,
+					    static_cast<uint8_t>(route.hpd + 1u), 0u,
+					    rdna4dpms::kConnObjIdHdmiA, 0u);
+					(void)hw.dmubSubmit(hw.cookie, xmitOff.dw);
+				}
+			}
 			res.rolledBack = !res.fault.lost;
 			res.activeTransport = HdmiTransport::None;
 			return;
@@ -1436,8 +1436,15 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		}
 	}
 
-	// 3b. Cold-start DCCG pipe clocks, OPTC/OTG clock enable + CLK_ON, OPTC source select, and OPP enable.
+	// 3b. Cold-start SYMCLK switch (now that PHYPLL is running), DCCG pipe clocks,
+	//     OPTC/OTG clock enable + CLK_ON, OPTC source select, and OPP enable.
 	if (coldStart) {
+		if (!dio.enable_symclk(hw, route.link, route.dig)) {
+			res.status = HdmiSwitchStatus::ClockDmubFailed;
+			res.failSubstage = HdmiFailSubstage::DigBeSetup;
+			rollback();
+			return res;
+		}
 		const uint32_t gate3Before = hw.rdSeg(hw.cookie, 2u, rdna4hdmiauto::kSeg2DccgGateDisable3);
 		const uint32_t gate5Before = hw.rdSeg(hw.cookie, 1u, rdna4hdmiauto::kSeg1DccgGateDisable5);
 		if (gate3Before == 0xFFFFFFFFu || gate5Before == 0xFFFFFFFFu) {
@@ -1634,7 +1641,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 
 	// 6. Enable OTG, reconnect DIG FE/BE/SYMCLK, resync FIFO, clear AVMUTE.
 	if (coldStart) {
-		if (!safe_rmw(hw, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.link, 1u, 1u) ||
+		if (!dio.enable_symclk(hw, route.link, route.dig) ||
 		    !dio.bind(hw, route.link, route.dig, route.hpd, digMode)) {
 			res.status = HdmiSwitchStatus::ClockDmubFailed;
 			res.failSubstage = HdmiFailSubstage::DigBeSetup;

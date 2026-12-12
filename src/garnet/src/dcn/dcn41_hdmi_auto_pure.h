@@ -1386,8 +1386,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &source,
 	//    reset BE/SYMCLK fields), then bind DIG FE clocks, enable, stream mapper, and FE->OTG.
 	{
 		bool ok = true;
-		if (!rmw(1u, kSeg1SymClkAClkEn + link, 0u, 1u) ||
-		    !rmw(1u, kSeg1SymClkAClkEn + dig, 0x710u, (link << 8) | 0x10u) ||
+		if (!dio.enable_symclk(hw, link, dig) ||
 		    !dio.bind(hw, link, dig, sec.hpd, rdna4dpms::kDigModeDp))
 			return failCleanup(SecondaryDpFailStage::DigFeBind);
 		ok &= rmw(2u, kSeg2Dig0FeClkCntl + db, 0x17u, 0x10u);

@@ -109,6 +109,7 @@ struct FakeHdmiHw {
 	bool sawUnderflowClear { false };
 	bool failMasterLock { false };
 	bool strictColdStartHw { false };
+	bool phyPllRunning { false };
 	uint32_t faultAt { UINT32_MAX };
 	bool failRaiseClocks { false };
 	bool failOtgEnable { false };
@@ -260,6 +261,8 @@ struct FakeHdmiHw {
 		const bool optcClkOn = (regVal(seg2 + rdna4modeset::kSeg2OptcInClkCtrl + odmB) & 4u) != 0u;
 		const bool otgClkOn = (regVal(seg2 + rdna4modeset::kSeg2Otg0ClkCtrl + ob) & (1u << 8)) != 0u;
 		const bool digBeClkOn = (regVal(seg2 + rdna4modeset::kSeg2Dig0BeClkCntl + be) & 0x10u) != 0u;
+		const bool symClkLinkOnPhy = (regVal(seg1 + rdna4modeset::kSeg1SymClkAClkEn + linkIdx) & 1u) != 0u;
+		const bool digBeHasLiveClk = !symClkLinkOnPhy || phyPllRunning;
 		const bool symClkFeOn = (regVal(seg1 + rdna4modeset::kSeg1SymClkAClkEn + digIdx) & 0x10u) != 0u;
 		const bool digFeClkOn = (regVal(seg2 + rdna4modeset::kSeg2Dig0FeClkCntl + db) & 0x10u) != 0u;
 
@@ -294,8 +297,11 @@ struct FakeHdmiHw {
 			           off == rdna4modeset::kSeg2OptcMemCfg + odmB ||
 			           off == rdna4modeset::kSeg2OptcInGlobal + odmB) {
 				ok = pgOn && dccgOn && optcClkOn;
+			} else if (off == rdna4modeset::kSeg2Dig0BeClkCntl + be ||
+			           off == rdna4modeset::kSeg2Dig0BeEnCntl + be) {
+				ok = pgOn && digBeHasLiveClk;
 			} else if (off == rdna4modeset::kSeg2Dig0BeCntl + be) {
-				ok = pgOn && digBeClkOn;
+				ok = pgOn && digBeHasLiveClk && digBeClkOn;
 			} else if (off == rdna4modeset::kSeg2Dig0FeCntl + db ||
 			           off == rdna4modeset::kSeg2Dig0FeEnCntl + db ||
 			           off == rdna4modeset::kSeg2Dig0ClockPattern + db ||
@@ -475,6 +481,11 @@ struct FakeHdmiHw {
 		s->dmubCmds.push_back(copy);
 		if (s->failDmubOnCall != 0u && s->dmubCmds.size() == s->failDmubOnCall) {
 			return false;
+		}
+		if (dw[0] == rdna4dpms::kDmubHdrXmit) {
+			const uint8_t action = static_cast<uint8_t>((dw[1] >> 8) & 0xFFu);
+			if (action == rdna4dpms::kAtomXmitEnable) s->phyPllRunning = true;
+			else if (action == rdna4dpms::kAtomXmitDisable) s->phyPllRunning = false;
 		}
 		return true;
 	}

@@ -584,6 +584,77 @@ void testAudioRateCacheAndReplay() {
 	       cache.requestedChannels == 6u && cache.requestedEndpoint == 1u);
 }
 
+void testLiveAudioIdempotency() {
+	rdna4aux::ActiveOutput out {};
+	out.found = true;
+	out.isDp = false;
+	out.isHpo = false;
+	out.dig = 2u;
+	out.link = 2u;
+
+	rdna4audio::EdidAudioCaps caps {};
+	caps.audioSupported = true;
+	caps.lpcmRateMask = 0x07u;  // 32/44.1/48 kHz
+	caps.maxChannels = 2u;
+	caps.speakerAlloc = 0x01u;
+
+	const rdna4audio::AudioConfig cfg =
+	    rdna4audio::resolveEffectiveAudioConfig(out, caps, nullptr);
+	assert(cfg.sampleRateHz == 48000u && cfg.channels == 2u && cfg.endpoint == 2u);
+
+	rdna4audio::LiveAudioKey live {
+		/*active=*/true,
+		/*azaliaProgrammed=*/true,
+		/*isDp=*/false,
+		/*isHpo=*/false,
+		/*dig=*/2u,
+		/*hpoStreamEnc=*/0u,
+		/*endpoint=*/2u,
+		/*sampleRateHz=*/48000u,
+		/*channels=*/2u,
+		/*bitsPerSample=*/16u,
+		/*speakerAlloc=*/0x01u,
+		/*dpLinkRateCode=*/0x1eu,
+		/*pixelClockHz=*/594000000ULL,
+	};
+
+	// Identical live HDMI re-apply must match (avoid mid-stream HDMI A/V re-sync blank).
+	assert(rdna4audio::liveAudioMatches(live, out, cfg, 594000000ULL, 0x1eu, true));
+	assert(rdna4audio::liveAudioMatches(live, out, cfg, 594000000ULL, 0x1eu, false));
+
+	// Rate, channel, pixelClock, endpoint, DIG, output type, or inactive state must force reprogram.
+	rdna4audio::AudioConfig rateChanged = cfg;
+	rateChanged.sampleRateHz = 44100u;
+	assert(!rdna4audio::liveAudioMatches(live, out, rateChanged, 594000000ULL, 0x1eu, true));
+
+	rdna4audio::AudioConfig chChanged = cfg;
+	chChanged.channels = 6u;
+	assert(!rdna4audio::liveAudioMatches(live, out, chChanged, 594000000ULL, 0x1eu, true));
+
+	assert(!rdna4audio::liveAudioMatches(live, out, cfg, 297000000ULL, 0x1eu, true));
+
+	rdna4aux::ActiveOutput otherDig = out;
+	otherDig.dig = 1u;
+	assert(!rdna4audio::liveAudioMatches(live, otherDig, cfg, 594000000ULL, 0x1eu, true));
+
+	rdna4audio::LiveAudioKey noAzalia = live;
+	noAzalia.azaliaProgrammed = false;
+	assert(!rdna4audio::liveAudioMatches(noAzalia, out, cfg, 594000000ULL, 0x1eu, true));
+	assert(rdna4audio::liveAudioMatches(noAzalia, out, cfg, 594000000ULL, 0x1eu, false));
+
+	rdna4audio::LiveAudioKey inactive = live;
+	inactive.active = false;
+	assert(!rdna4audio::liveAudioMatches(inactive, out, cfg, 594000000ULL, 0x1eu, true));
+
+	// DP link rate change must force DP audio M/N reprogram.
+	rdna4aux::ActiveOutput dpOut = out;
+	dpOut.isDp = true;
+	rdna4audio::LiveAudioKey dpLive = live;
+	dpLive.isDp = true;
+	assert(rdna4audio::liveAudioMatches(dpLive, dpOut, cfg, 594000000ULL, 0x1eu, true));
+	assert(!rdna4audio::liveAudioMatches(dpLive, dpOut, cfg, 594000000ULL, 0x14u, true));
+}
+
 }  // namespace
 
 int main() {
@@ -595,6 +666,7 @@ int main() {
 	testAzaliaAllowlistBoundaries();
 	testHardwareProgramAndTeardownMatrix();
 	testAudioRateCacheAndReplay();
+	testLiveAudioIdempotency();
 	printf("dcn_audio_test: ALL PASS\n");
 	return 0;
 }

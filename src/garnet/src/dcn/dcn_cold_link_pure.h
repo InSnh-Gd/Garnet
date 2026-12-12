@@ -115,6 +115,9 @@ struct DioClocks {
 	bool beEnabled { false };
 	bool routed { false };
 
+	// Pre-PHY setup: ungate DCCG DIO/DIG root clocks while keeping SYMCLK on
+	// REFCLK (bit 0 == 0), then bind DIG_BE on REFCLK. Switching SYMCLK onto
+	// PHYPLL before DMUB/PHY bringup locks DIG_BE MMIO on a stopped clock.
 	template <typename Ops>
 	bool enable(const Ops &hw, uint32_t link, uint32_t dig, uint32_t hpd, uint32_t mode) {
 		using namespace rdna4modeset;
@@ -126,14 +129,24 @@ struct DioClocks {
 		const uint32_t gates5 = hw.rdSeg(hw.cookie, 1u, kDccgGateDisable5);
 		if (gates5 == UINT32_MAX || !hw.wrSeg(hw.cookie, 1u, kDccgGateDisable5, gates5 | roots5)) return false;
 		added5 = roots5 & ~gates5;
-		savedLink = hw.rdSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + link);
-		if (savedLink == UINT32_MAX || !hw.wrSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + link, savedLink | 1u)) return false;
-		linkSet = true;
-		savedFe = hw.rdSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + dig);
-		if (savedFe == UINT32_MAX || !hw.wrSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + dig,
-		                                      (savedFe & ~0x710u) | (link << 8) | 0x10u)) return false;
-		feSet = true;
 		return bind(hw, link, dig, hpd, mode);
+	}
+
+	// Post-PHY bringup: switch SYMCLK[link] from REFCLK onto live PHYPLL and
+	// route SYMCLK_FE[dig] from link. Idempotent across repeated calls.
+	template <typename Ops>
+	bool enable_symclk(const Ops &hw, uint32_t link, uint32_t dig) {
+		using namespace rdna4modeset;
+		const uint32_t linkVal = hw.rdSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + link);
+		if (linkVal == UINT32_MAX || !hw.wrSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + link, linkVal | 1u)) return false;
+		if (!linkSet) savedLink = linkVal;
+		linkSet = true;
+		const uint32_t feVal = hw.rdSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + dig);
+		if (feVal == UINT32_MAX || !hw.wrSeg(hw.cookie, 1u, kSeg1SymClkAClkEn + dig,
+		                                      (feVal & ~0x710u) | (link << 8) | 0x10u)) return false;
+		if (!feSet) savedFe = feVal;
+		feSet = true;
+		return true;
 	}
 
 	template <typename Ops>
@@ -161,11 +174,13 @@ struct DioClocks {
 	void restore(const Ops &hw, uint32_t link, uint32_t dig) const {
 		using namespace rdna4modeset;
 		const uint32_t base = link * kSeg2DigStride;
+		// Return SYMCLK to REFCLK before touching DIG_BE so rollback stays
+		// clocked even if PHYPLL has already stopped or is about to stop.
+		if (feSet) update(hw, 1u, kSeg1SymClkAClkEn + dig, 0x710u, savedFe);
+		if (linkSet) update(hw, 1u, kSeg1SymClkAClkEn + link, 1u, savedLink);
 		if (routed) update(hw, 2u, kSeg2Dig0BeCntl + base, 0x70007f00u, savedRoute);
 		if (beEnabled) update(hw, 2u, kSeg2Dig0BeEnCntl + base, 1u, savedBeEnable);
 		if (beClockSet) update(hw, 2u, kSeg2Dig0BeClkCntl + base, 0x17u, savedBeClock);
-		if (feSet) update(hw, 1u, kSeg1SymClkAClkEn + dig, 0x710u, savedFe);
-		if (linkSet) update(hw, 1u, kSeg1SymClkAClkEn + link, 1u, savedLink);
 		if (added5) update(hw, 1u, kDccgGateDisable5, added5, 0u);
 		if (added6) update(hw, 1u, kSeg1DccgGateDisable6, added6, 0u);
 	}

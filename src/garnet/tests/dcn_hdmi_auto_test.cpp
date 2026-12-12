@@ -865,8 +865,9 @@ struct MockSecDpHw {
 		}
 		if (seg == 2u && off == rdna4modeset::kSeg2Dig0BeClkCntl + linkInst * rdna4modeset::kSeg2DigStride) {
 			const uint32_t roots = (1u << (18u + linkInst)) | (1u << (24u + digInst));
-			missingRoot |= (regs[key(1u, 0x69u)] & roots) != roots ||
-			               !(regs[key(1u, 0xa0u + linkInst)] & 1u);
+			const bool symOnPhyBeforePll = ((regs[key(1u, 0xa0u + linkInst)] & 1u) != 0u) &&
+			                               (phyEnableCalls == 0u);
+			missingRoot |= (regs[key(1u, 0x69u)] & roots) != roots || symOnPhyBeforePll;
 		}
 		if (seg == 2u && off == rdna4aux::auxReg(auxInst, rdna4aux::kAuxRegSwData)) {
 			const uint8_t b = (replyPos < replyLen) ? replyBuf[replyPos++] : 0u;
@@ -1006,12 +1007,11 @@ struct MockSecDpHw {
 					const uint32_t beEn = m->rd(2u, rdna4modeset::kSeg2Dig0BeEnCntl + be);
 					const uint32_t beCntl = m->rd(2u, rdna4modeset::kSeg2Dig0BeCntl + be);
 					const uint32_t symLink = m->rd(1u, rdna4modeset::kSeg1SymClkAClkEn + m->linkInst);
-					const uint32_t symFe = m->rd(1u, rdna4modeset::kSeg1SymClkAClkEn + m->digInst);
 					m->digBeReadyBeforeFirstPhyEnable =
 					    ((beClk & 0x17u) == 0x10u) && ((beEn & 1u) == 1u) &&
 					    ((beCntl & 7u) == 0u) && (((beCntl >> 28) & 7u) == m->hpdInst) &&
 					    ((beCntl & (0x100u << m->digInst)) != 0u) &&
-					    ((symLink & 1u) == 1u) && ((symFe & 0x10u) == 0x10u);
+					    ((symLink & 1u) == 0u);
 					m->dmubEncBeforeFirstPhyEnable = (m->dmubEncCalls >= 1u);
 				}
 				++m->phyEnableCalls;

@@ -167,6 +167,7 @@ void audioPublishProperties(IOService *fb, const AudioRuntimeState &st) {
 void audioRefreshCapabilities(IOService *fb, AudioRuntimeState &st,
                               const uint8_t *edid, size_t edidLen,
                               const rdna4aux::ActiveOutput &out) {
+	const rdna4audio::EldPacket prevEld = st.eld;
 	(void)rdna4audio::parseEdidAudioCaps(edid, edidLen, &st.caps);
 	st.endpoint = rdna4audio::selectEndpointForOutput(out);
 	st.dig = out.found ? out.dig : 0u;
@@ -175,6 +176,10 @@ void audioRefreshCapabilities(IOService *fb, AudioRuntimeState &st,
 		(void)rdna4audio::buildEld(st.caps, connType, build_port_id(out, st.endpoint), &st.eld);
 	} else {
 		st.eld = {};
+	}
+	if (prevEld.valid != st.eld.valid || prevEld.length != st.eld.length ||
+	    (st.eld.length > 0u && memcmp(prevEld.bytes, st.eld.bytes, st.eld.length) != 0)) {
+		st.liveKey.active = false;
 	}
 
 	if (!st.active) {
@@ -207,6 +212,7 @@ bool audioApply(IOService *fb, AudioRuntimeState &st,
 	}
 	if (!out.found || !st.caps.audioSupported) {
 		st.active = false;
+		st.liveKey = {};
 		strlcpy(st.stateText, "unsupported", sizeof(st.stateText));
 		audioPublishProperties(fb, st);
 		return false;
@@ -229,11 +235,27 @@ bool audioApply(IOService *fb, AudioRuntimeState &st,
 		}
 	}
 
+	const rdna4audio::AudioConfig resolvedCfg =
+	    rdna4audio::resolveEffectiveAudioConfig(out, st.caps, effectiveCfg);
+	// Skip live hardware reprogramming when the exact same audio configuration is
+	// already active; rewriting DCCG DTO / Azalia / HDMI ACR mid-stream causes
+	// HDMI sinks to blank briefly while re-locking A/V.
+	if (rdna4audio::liveAudioMatches(st.liveKey, out, resolvedCfg, pixelClockHz,
+	                                 dpLinkRateCode, hw.wrAzaliaSeg2 != nullptr)) {
+		if (overrideCfg) {
+			st.hasOverride = true;
+			st.overrideRateHz = overrideCfg->sampleRateHz;
+			st.overrideChannels = overrideCfg->channels;
+		}
+		return true;
+	}
+
 	const rdna4audio::ProgramResult r =
 	    rdna4audio::configureDisplayAudio(hw, out, st.caps, pixelClockHz,
 	                                      dpLinkRateCode, effectiveCfg);
 	if (!r.ok) {
 		st.active = false;
+		st.liveKey = {};
 		snprintf(st.stateText, sizeof(st.stateText),
 		         "error (DIG%u EP%u)", out.dig, rdna4audio::selectEndpointForOutput(out));
 		audioPublishProperties(fb, st);
@@ -253,6 +275,21 @@ bool audioApply(IOService *fb, AudioRuntimeState &st,
 	st.acrN = r.acrN;
 	st.acrCts = r.acrCts;
 	st.dpAudN = r.dpAudN;
+	st.liveKey = {
+		/*active=*/true,
+		/*azaliaProgrammed=*/r.azaliaProgrammed,
+		/*isDp=*/out.isDp,
+		/*isHpo=*/out.isHpo,
+		/*dig=*/out.dig,
+		/*hpoStreamEnc=*/out.hpoStreamEnc,
+		/*endpoint=*/resolvedCfg.endpoint,
+		/*sampleRateHz=*/resolvedCfg.sampleRateHz,
+		/*channels=*/resolvedCfg.channels,
+		/*bitsPerSample=*/resolvedCfg.bitsPerSample,
+		/*speakerAlloc=*/resolvedCfg.speakerAlloc,
+		/*dpLinkRateCode=*/dpLinkRateCode,
+		/*pixelClockHz=*/pixelClockHz,
+	};
 
 	const uint32_t activeChannels = effectiveCfg ? effectiveCfg->channels
 	                                             : st.caps.maxChannels;
@@ -284,6 +321,7 @@ void audioTeardown(IOService *fb, AudioRuntimeState &st,
 	}
 	st.active = false;
 	st.azaliaProgrammed = false;
+	st.liveKey = {};
 	if (!st.gateEnabled) {
 		snprintf(st.stateText, sizeof(st.stateText), "off (garnet-audio=0)");
 	} else {
