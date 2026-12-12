@@ -238,6 +238,11 @@ int main(void) {
     assert(rdna4df_hold_cap_ns(240000u, GM_DF_HOLD_WINDOW_NS) == 2083333ull);
     assert(rdna4df_retry_delay_ns(160000u) == 6250000ull);
     assert(rdna4df_retry_delay_ns(0u) == 16000000ull);
+    assert(rdna4df_acquire_retry_delay_ns(240000u) == 50000000ull);
+    assert(rdna4df_acquire_retry_delay_ns(160000u) == 50000000ull);
+    assert(rdna4df_acquire_retry_delay_ns(0u) == 50000000ull);
+    assert((uint64_t)GM_SCAN_MAX_TRANSIENT_ACQUIRE * rdna4df_acquire_retry_delay_ns(240000u) >=
+           UINT64_C(3000000000));
 
     /* Retry cap exhaustion at GM_DF_RETRY_CAP. */
     for (uint32_t i = 0u; i < GM_DF_RETRY_CAP; ++i) {

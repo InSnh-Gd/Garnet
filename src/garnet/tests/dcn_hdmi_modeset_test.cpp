@@ -1381,6 +1381,26 @@ void test_hdmi_underflow_mask_and_settle() {
 		expect(hw.sawUnderflowClear && hw.lastUnderflowClearFrame > hw.fifoEnableFrame,
 		       "underflow latch clear runs strictly after >=1 frame post-FIFO-resync");
 	}
+
+	// 4. Cold-start HDMI link bringup has no HUBP/DPP/MPC plane feeding OPTC yet, so OPTC
+	//    underflow bits latched on the cold OTG must not trigger false rollback before plane attach.
+	{
+		FakeHdmiHw hw {};
+		hw.activeFramePeriodUs = 16667ULL;
+		hw.forceUnderflow = true;
+		hw.forcedUnderflowBits = rdna4det::kOptcUnderflowMask;
+		const HdmiRoute coldRoute { 2u, 2u, 2u, 2u, 2u, 0u };
+		const auto plan4k60 = plan_hdmi_mode(t4k60, caps20, scdcOk, 8u, false, false);
+		HdmiPriorLink coldPrior {};
+		coldPrior.transport = HdmiTransport::None;
+		coldPrior.pixelClockKhz = 0u;
+		coldPrior.bpc = 8u;
+		coldPrior.scdcPresent = true;
+		const auto res = switch_hdmi_mode(hw.iface(), coldRoute, t4k60, plan4k60, coldPrior, avi,
+		                                  nullptr, /*verifyFrames=*/true, /*coldStart=*/true);
+		expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack,
+		       "cold-start HDMI link bringup ignores pre-plane OPTC underflow after rate verification");
+	}
 }
 
 void test_hdmi_dml21_hubp_dpp_resize_and_rollback() {

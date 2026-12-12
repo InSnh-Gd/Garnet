@@ -139,6 +139,15 @@ constexpr bool hpd_should_reset_gamma(bool connected, bool onlineEdge, bool isSh
 	return connected && (onlineEdge || !isShort || attemptedRecovery);
 }
 
+// Benign DP short IRQ_HPD (connected, no offline->online edge, no EDID or cold-bringup
+// change) is an in-band sink interrupt, not a display topology change; firing
+// kIOFBConnectInterruptType on it bounces CoreDisplay into ServiceIsSuspended and
+// can cause an infinite modeset loop across DSC/HDR transitions.
+constexpr bool hpd_should_fire_connect_interrupt(bool connected, bool onlineEdge, bool isShort,
+                                                 bool edidUpdated, bool coldBroughtUp) {
+	return !connected || onlineEdge || !isShort || edidUpdated || coldBroughtUp;
+}
+
 // DIG_FIFO_CTRL0 helpers.
 constexpr bool dig_fifo_has_error(uint32_t regVal) {
 	return regVal == 0xffffffffu || (regVal & kDigFifoErrorMask) != 0u;

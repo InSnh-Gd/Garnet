@@ -1840,12 +1840,16 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	}
 
 	// Match DCN 4.01 kOptcUnderflowMask (0x2400: bits 10 & 13); exclude non-underflow bit 11 (0x0800).
-	optcG = rd2(rdna4modeset::kSeg2OptcInGlobal + odmOff);
-	if (optcG != 0xFFFFFFFFu && (optcG & rdna4det::kOptcUnderflowMask) != 0u) {
-		res.status = HdmiSwitchStatus::Underflow;
-		res.diagReg = optcG;
-		rollback();
-		return res;
+	// Cold-start link bringup runs before HUBP/DPP/MPC plane attach, so OPTC has no pixel producer
+	// yet; bringup_secondary_plane verifies zero OPTC/HUBP underflow once the plane is live.
+	if (!coldStart) {
+		optcG = rd2(rdna4modeset::kSeg2OptcInGlobal + odmOff);
+		if (optcG != 0xFFFFFFFFu && (optcG & rdna4det::kOptcUnderflowMask) != 0u) {
+			res.status = HdmiSwitchStatus::Underflow;
+			res.diagReg = optcG;
+			rollback();
+			return res;
+		}
 	}
 
 	if (res.fault.lost) {

@@ -781,7 +781,10 @@ void AMDGarnetPrimaryFramebuffer::onHpdTimer() {
         syncGammaForDisplayTransition(true);
     }
 
-    fireConnectInterrupt();
+    if (rdna4hpd::hpd_should_fire_connect_interrupt(
+            connected, onlineEdge, isShort, edidUpdated, coldBroughtUp)) {
+        fireConnectInterrupt();
+    }
 }
 
 IOReturn AMDGarnetPrimaryFramebuffer::registerForInterruptType(IOSelect interruptType,

@@ -2064,6 +2064,8 @@ static void gm_scanout_keepalive_tick(void) {
 
 static void gm_scanout_bind_locked(void) {
     if (g_scan.bound) return;
+    const uint64_t nowNs = rdna4_now();
+    if (!garnet_scan_health_can_acquire(&g_scan.health, nowNs)) return;
     g_scan.bound = true;
     garnet_scan_health_reset(&g_scan.health);
     for (uint32_t i = 0u; i < RDNA4N_SCAN_MAX_SLOTS; ++i) {
@@ -2104,6 +2106,7 @@ static void gm_scanout_bind_locked(void) {
             rc, &g_scan.transient_fails, GM_SCAN_MAX_TRANSIENT_ACQUIRE);
         if (av == GM_SCANOUT_ACQ_RETRY) {
             g_scan.bound = false;
+            g_scan.health.reacquire_after_ns = nowNs + rdna4df_acquire_retry_delay_ns(g_scan.refresh_mhz);
             return;
         }
         gm_scanout_off_locked("scanout_query failed");
@@ -2351,7 +2354,7 @@ static bool gm_scanout_acquire_locked(void) {
     gm_scanout_acq_verdict_t av = gm_scanout_acquire_verdict(
         rc, &g_scan.transient_fails, GM_SCAN_MAX_TRANSIENT_ACQUIRE);
     if (av == GM_SCANOUT_ACQ_RETRY) {
-        g_scan.health.reacquire_after_ns = nowNs + rdna4df_retry_delay_ns(g_scan.refresh_mhz);
+        g_scan.health.reacquire_after_ns = nowNs + rdna4df_acquire_retry_delay_ns(g_scan.refresh_mhz);
         return false;
     }
     if (av == GM_SCANOUT_ACQ_FAIL_CLOSED) {

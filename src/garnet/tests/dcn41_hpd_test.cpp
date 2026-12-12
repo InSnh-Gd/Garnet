@@ -675,6 +675,24 @@ void test_offline_to_online_gamma_reset_edge() {
 	// Unplug itself must leave the fade-to-black table alone; the reset happens online.
 	expect(!hpd_should_reset_gamma(false, false, false, false),
 	       "unplug does not reprogram the disconnected pipe");
+
+	// Benign DP short IRQ_HPD (connected, no offline->online edge, no EDID/cold-bringup
+	// change) must NOT fire kIOFBConnectInterruptType or CoreDisplay bounces into a
+	// ServiceIsSuspended modeset loop on DSC/HDR transitions.
+	expect(!hpd_should_fire_connect_interrupt(true, benignEdge, true, false, false),
+	       "benign short HPD does not fire connect interrupt");
+	expect(hpd_should_fire_connect_interrupt(false, false, false, false, false),
+	       "unplug fires connect interrupt");
+	expect(hpd_should_fire_connect_interrupt(true, coalescedEdge, true, false, false),
+	       "coalesced reconnect edge fires connect interrupt");
+	expect(hpd_should_fire_connect_interrupt(true, reportedEdge, true, false, false),
+	       "offline -> online reconnect fires connect interrupt");
+	expect(hpd_should_fire_connect_interrupt(true, false, false, false, false),
+	       "long HPD fires connect interrupt");
+	expect(hpd_should_fire_connect_interrupt(true, false, true, true, false),
+	       "EDID update fires connect interrupt");
+	expect(hpd_should_fire_connect_interrupt(true, false, true, false, true),
+	       "cold bringup fires connect interrupt");
 }
 
 void test_healed_hpd_coalescing() {

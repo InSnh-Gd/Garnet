@@ -120,6 +120,16 @@ static inline uint64_t rdna4df_retry_delay_ns(uint32_t refresh_mhz) {
     return period;
 }
 
+/* Modeset / link-retrain transitions can hold displayTransitionBusy() for 500-900 ms
+ * (or longer across chained HDR / dual-display transitions). Floor transient scanout
+ * bind/acquire retry pacing at 50 ms so GM_SCAN_MAX_TRANSIENT_ACQUIRE (60 retries)
+ * covers at least 3.0 s even at 240+ Hz instead of failing closed mid-modeset. */
+static inline uint64_t rdna4df_acquire_retry_delay_ns(uint32_t refresh_mhz) {
+    uint64_t delay = rdna4df_retry_delay_ns(refresh_mhz);
+    if (delay < UINT64_C(50000000)) delay = UINT64_C(50000000);
+    return delay;
+}
+
 static inline uint64_t rdna4df_hold_wait_ns(uint64_t commit_ns, uint64_t now_ns, uint64_t cap_ns) {
     if (commit_ns == 0ull || cap_ns == 0ull || now_ns >= commit_ns + cap_ns) return 0ull;
     uint64_t rem = (commit_ns + cap_ns) - now_ns;
