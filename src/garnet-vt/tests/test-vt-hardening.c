@@ -1898,6 +1898,11 @@ static void test_pr_encoder_pixel_formats_color_and_props(void) {
     assert(garnet_vt_is_benign_encoder_property_key("MoreFramesAfterEnd"));
     assert(garnet_vt_is_benign_encoder_property_key("BaseLayerFrameRate"));
     assert(!garnet_vt_is_benign_encoder_property_key("PreserveAlphaChannel"));
+    assert(!garnet_vt_is_benign_encoder_property_key("kVTCodecPropertyKey_PreserveAlphaChannel"));
+    assert(garnet_vt_is_preserve_alpha_property_key("kVTCodecPropertyKey_PreserveAlphaChannel"));
+    assert(garnet_vt_is_preserve_alpha_property_key("PreserveAlphaChannel"));
+    assert(!garnet_vt_is_preserve_alpha_property_key("FieldDetail"));
+    assert(!garnet_vt_is_preserve_alpha_property_key(NULL));
     assert(!garnet_vt_is_benign_encoder_property_key("FieldDetail"));
     assert(!garnet_vt_is_benign_encoder_property_key("BogusUnknownKey"));
     assert(!garnet_vt_is_benign_encoder_property_key(NULL));
@@ -1910,6 +1915,7 @@ static void test_pr_encoder_pixel_formats_color_and_props(void) {
         GARNET_VT_CODEC_FOURCC_HEVC,
         GARNET_VT_CODEC_FOURCC_AV1,
     };
+    assert(garnet_vt_encoder_prop_mutable_post_init("kVTCodecPropertyKey_PreserveAlphaChannel"));
     assert(garnet_vt_encoder_prop_mutable_post_init("PreserveAlphaChannel"));
     assert(garnet_vt_encoder_prop_mutable_post_init("FieldCount"));
     assert(!garnet_vt_encoder_prop_mutable_post_init("FieldDetail"));

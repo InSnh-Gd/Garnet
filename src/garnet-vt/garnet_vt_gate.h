@@ -338,10 +338,16 @@ static inline bool garnet_vt_is_benign_encoder_property_key(const char *key) {
            strcmp(key, "BaseLayerFrameRate") == 0;
 }
 
+static inline bool garnet_vt_is_preserve_alpha_property_key(const char *key) {
+    if (!key) return false;
+    return strcmp(key, "kVTCodecPropertyKey_PreserveAlphaChannel") == 0 ||
+           strcmp(key, "PreserveAlphaChannel") == 0;
+}
+
 static inline bool garnet_vt_encoder_prop_mutable_post_init(const char *key) {
     if (!key) return false;
     return garnet_vt_is_benign_encoder_property_key(key) ||
-           strcmp(key, "PreserveAlphaChannel") == 0;
+           garnet_vt_is_preserve_alpha_property_key(key);
 }
 
 static inline int32_t garnet_vt_preserve_alpha_policy(uint32_t codecFourCC,

@@ -645,6 +645,11 @@ static void store_rate_property(CFMutableDictionaryRef dict, CFStringRef key, CF
     CFDictionarySetValue(dict, key, value);
 }
 
+static CFStringRef preserve_alpha_property_key(void) {
+    const CFStringRef *sym = dlsym(RTLD_DEFAULT, "kVTCompressionPropertyKey_PreserveAlphaChannel");
+    return (sym && *sym) ? *sym : CFSTR("kVTCodecPropertyKey_PreserveAlphaChannel");
+}
+
 static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CFTypeRef value) {
     struct encoder *state = *encoder_storage(object);
     if (!state || !key || !value) return kVTParameterErr;
@@ -669,10 +674,11 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
     const bool isColor = CFEqual(key, kVTCompressionPropertyKey_ColorPrimaries) ||
                          CFEqual(key, kVTCompressionPropertyKey_TransferFunction) ||
                          CFEqual(key, kVTCompressionPropertyKey_YCbCrMatrix);
-    const bool isPreserveAlpha = CFEqual(key, CFSTR("PreserveAlphaChannel"));
     const bool isFieldCount = CFEqual(key, CFSTR("FieldCount"));
     char keyBuf[64];
     const bool keyIsAscii = CFStringGetCString(key, keyBuf, sizeof(keyBuf), kCFStringEncodingASCII);
+    const bool isPreserveAlpha = CFEqual(key, preserve_alpha_property_key()) ||
+                                 (keyIsAscii && garnet_vt_is_preserve_alpha_property_key(keyBuf));
     const bool isBenignPrProp = keyIsAscii && garnet_vt_is_benign_encoder_property_key(keyBuf);
 
     if (isEntropy && state->codec != kCMVideoCodecType_H264) return kVTPropertyNotSupportedErr;
@@ -839,7 +845,8 @@ static OSStatus copy_encoder_property(CMBaseObjectRef object, CFStringRef key, C
         const bool enabled = state->video.handle ? state->reorder.enabled
                                                  : garnet_vt_reorder_codec_supported(state->codec);
         value = enabled ? kCFBooleanTrue : kCFBooleanFalse;
-    } else if (!value && CFEqual(key, CFSTR("PreserveAlphaChannel"))) {
+    } else if (!value && (CFEqual(key, preserve_alpha_property_key()) ||
+                          CFEqual(key, CFSTR("PreserveAlphaChannel")))) {
         value = garnet_vt_preserve_alpha_default(false, false) ? kCFBooleanTrue : kCFBooleanFalse;
     }
     if (value && out) *(CFTypeRef *)out = CFRetain(value);
@@ -1585,7 +1592,7 @@ static OSStatus encoder_properties(CMBaseObjectRef object, CFDictionaryRef *prop
         kVTCompressionPropertyKey_MaxKeyFrameInterval,
         kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
         kVTCompressionPropertyKey_Quality,
-        CFSTR("PreserveAlphaChannel"),
+        preserve_alpha_property_key(),
         CFSTR("CleanAperture"),
         CFSTR("PixelAspectRatio"),
         CFSTR("FieldCount"),
