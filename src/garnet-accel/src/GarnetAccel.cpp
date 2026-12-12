@@ -642,6 +642,8 @@ extern "C" void garnet_stats_write_perf(GarnetStatistics *self, OSDictionary *di
                 }
                 if (t3.valid_mask & GARNET_TELEM3_VRAM_LARGEST_FREE)
                     garnet_dict_set_u64(dict, "vramLargestFreeBytes", t3.vram_largest_free_bytes);
+                if (t3.valid_mask & GARNET_TELEM3_GFX_VOLTAGE)
+                    garnet_dict_set_u64(dict, "Core Voltage(mV)", t3.gfx_voltage_mv);
             }
         }
         return;

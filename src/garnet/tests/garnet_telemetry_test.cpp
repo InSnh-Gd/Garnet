@@ -329,6 +329,8 @@ static void test_telemetry_v3_and_vram_largest_free_span() {
     in.vclkMhz = 1900u;
     in.pcieGen = 5u;
     in.pcieWidth = 16u;
+    in.gfxVoltageMv = 915u;
+    in.gfxCurrentMa = 0u; // unverified -> must stay unset
     expect(decode_smu_sample_v3(in, &v3), "v3 valid sample decodes");
     expect((v3.valid_mask & GARNET_TELEM3_HOTSPOT_TEMP) == 0u, "v3 0 C hotspot sensor filtered");
     expect((v3.valid_mask & GARNET_TELEM3_VR_TEMP) == 0u, "v3 0 C VR sensor filtered");
@@ -337,6 +339,24 @@ static void test_telemetry_v3_and_vram_largest_free_span() {
     expect_u("v3 socket power", v3.socket_power_w, 185u);
     expect_u("v3 pcie gen", v3.pcie_gen, 5u);
     expect_u("v3 pcie width", v3.pcie_width, 16u);
+    expect((v3.valid_mask & GARNET_TELEM3_GFX_VOLTAGE) != 0u, "v3 plausible gfx voltage valid");
+    expect_u("v3 gfx voltage mv", v3.gfx_voltage_mv, 915u);
+    expect((v3.valid_mask & GARNET_TELEM3_GFX_CURRENT) == 0u, "v3 zero gfx current stays unset");
+
+    // Out-of-bounds voltage (e.g. unscaled or garbage) must fail closed.
+    SmuTelemetryV3Input badVolt = in;
+    badVolt.gfxVoltageMv = 3600u;
+    GarnetTelemetryV3 v3Bad {};
+    expect(decode_smu_sample_v3(badVolt, &v3Bad), "v3 sample still decodes other sensors");
+    expect((v3Bad.valid_mask & GARNET_TELEM3_GFX_VOLTAGE) == 0u, "v3 implausible voltage filtered");
+
+    // Seqlock cache preserves gfx_voltage_mv round-trip.
+    TelemetryV3Cache v3Cache {};
+    cache_write_v3(v3Cache, v3);
+    bool hasV3 = false;
+    GarnetTelemetryV3 v3Read {};
+    expect(cache_read_v3(v3Cache, &hasV3, &v3Read) && hasV3, "v3 cache round-trip ok");
+    expect_u("v3 cache gfx voltage mv", v3Read.gfx_voltage_mv, 915u);
 
     // 3. apply_vram_largest_free sets largest contiguous free span and slab free bytes.
     apply_vram_largest_free(&v3, true, 512ull << 20, 128ull << 20);

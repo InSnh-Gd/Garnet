@@ -2575,7 +2575,7 @@ public enum OpenCoreValidator {
                 "garnet-pat-wc=", "garnet-linkbpc=", "garnet-fb30=", "garnet-hdradv=", "garnet-hdr10=",
                 "garnet-audio=", "garnet-vrr=", "garnet-hdmi-frl=",
                 "garnet-jpeg=", "garnet-mst=", "garnet-odm=", "garnet-mes-umq=",
-                "garnet-bootkc=", "garnet-fanctl=", "garnet-smc-fans=",
+                "garnet-bootkc=", "garnet-fanctl=", "garnet-smc-fans=", "garnet-smc-gpus=",
                 dualDisplayBootArgPrefix,
                 "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
             ] + powerManagedPrefixes + legacyManualDualDisplayPrefixes

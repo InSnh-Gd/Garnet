@@ -11,12 +11,14 @@
 #include <stdint.h>
 #include "GarnetMetalOps.h"
 
-#define GARNET_SMC_FN_SYMBOL     "garnet.smc.ops"
-#define GARNET_SMC_OPS_MAGIC     0x434D5347u /* 'GSMC' little-endian */
-#define GARNET_SMC_OPS_VERSION   1u
-#define GARNET_FAN_SRC_CLI       1u
-#define GARNET_FAN_SRC_APP       2u
-#define GARNET_FAN_SRC_SMC       3u
+#define GARNET_SMC_FN_SYMBOL       "garnet.smc.ops"
+#define GARNET_SMC_OPS_MAGIC       0x434D5347u /* 'GSMC' little-endian */
+#define GARNET_SMC_OPS_VERSION     1u
+#define GARNET_SMC_OPS_VERSION_V2  2u
+#define GARNET_SMC_MAX_GPUS        4u
+#define GARNET_FAN_SRC_CLI         1u
+#define GARNET_FAN_SRC_APP         2u
+#define GARNET_FAN_SRC_SMC         3u
 
 struct GarnetFanState {
     uint32_t valid;
@@ -44,9 +46,16 @@ struct GarnetSmcOpsV1 {
     int32_t (*request_fan)(void *ctx, uint32_t mode, uint32_t pct, uint32_t source);
 };
 
+struct GarnetSmcOpsV2 {
+    struct GarnetSmcOpsV1 v1;
+    uint32_t gpu_index;
+    uint32_t pci_bdf;
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(GarnetFanState) == 48u, "GarnetFanState ABI size mismatch");
 static_assert(sizeof(GarnetSmcOpsV1) == 48u, "GarnetSmcOpsV1 ABI size mismatch");
+static_assert(sizeof(GarnetSmcOpsV2) == 56u, "GarnetSmcOpsV2 ABI size mismatch");
 #endif
 
 #endif // GARNET_SMC_MOCK_OPS_H

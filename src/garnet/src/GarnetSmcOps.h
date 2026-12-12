@@ -16,9 +16,11 @@
 #include <stdint.h>
 #include "GarnetMetalOps.h"
 
-#define GARNET_SMC_FN_SYMBOL     "garnet.smc.ops"
-#define GARNET_SMC_OPS_MAGIC     0x434D5347u /* 'GSMC' little-endian */
-#define GARNET_SMC_OPS_VERSION   1u
+#define GARNET_SMC_FN_SYMBOL       "garnet.smc.ops"
+#define GARNET_SMC_OPS_MAGIC       0x434D5347u /* 'GSMC' little-endian */
+#define GARNET_SMC_OPS_VERSION     1u
+#define GARNET_SMC_OPS_VERSION_V2  2u
+#define GARNET_SMC_MAX_GPUS        4u
 
 #define GARNET_FAN_MODE_AUTO     0u
 #define GARNET_FAN_MODE_MANUAL   1u
@@ -42,6 +44,13 @@ struct GarnetSmcOpsV1 {
     int32_t (*request_fan)(void *ctx, uint32_t mode, uint32_t pct, uint32_t source);
 };
 
+/* Prefix-compatible V2 superset exposing per-GPU identity for multi-GPU SMC routing. */
+struct GarnetSmcOpsV2 {
+    struct GarnetSmcOpsV1 v1;
+    uint32_t gpu_index; /* GarnetInstanceRegistry deviceIndex (0..GARNET_SMC_MAX_GPUS-1) */
+    uint32_t pci_bdf;   /* (bus << 16) | (dev << 8) | func, 0 if unknown */
+};
+
 #ifdef __cplusplus
 #define GARNET_SMC_STATIC_ASSERT(c, m) static_assert(c, m)
 #else
@@ -51,5 +60,7 @@ struct GarnetSmcOpsV1 {
 GARNET_SMC_STATIC_ASSERT(sizeof(struct GarnetFanState) == 48u, "GarnetFanState must be 48 bytes");
 GARNET_SMC_STATIC_ASSERT(sizeof(struct GarnetSmcOpsV1) == 16u + 4u * sizeof(void *),
                          "GarnetSmcOpsV1 ABI size mismatch");
+GARNET_SMC_STATIC_ASSERT(sizeof(struct GarnetSmcOpsV2) == sizeof(struct GarnetSmcOpsV1) + 8u,
+                         "GarnetSmcOpsV2 ABI size mismatch");
 
 #endif /* GARNET_SMC_OPS_H */

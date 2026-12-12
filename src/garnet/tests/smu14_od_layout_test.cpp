@@ -15,8 +15,11 @@
 // Compile-time ABI pins for GarnetSmcOps.h and GarnetUserClientABI.h.
 static_assert(GARNET_SMC_OPS_MAGIC == 0x434D5347u, "GarnetSmcOps magic must be 'GSMC'");
 static_assert(GARNET_SMC_OPS_VERSION == 1u, "GarnetSmcOps version must be 1");
+static_assert(GARNET_SMC_OPS_VERSION_V2 == 2u, "GarnetSmcOps V2 version must be 2");
 static_assert(sizeof(GarnetFanState) == 48u, "GarnetFanState must be 48 B");
 static_assert(sizeof(GarnetSmcOpsV1) == 48u, "GarnetSmcOpsV1 must be 48 B on LP64");
+static_assert(sizeof(GarnetSmcOpsV2) == 56u, "GarnetSmcOpsV2 must be 56 B on LP64");
+static_assert(sizeof(GarnetTelemetryV3) == 80u, "GarnetTelemetryV3 must stay 80 B");
 static_assert(RDNA4_UC_ABI_VERSION == 7u, "UserClient ABI version must be 7");
 static_assert(kGarnetUcFanGet == 22u && kRDNA4SelFanGet == 22u, "FanGet selector must be 22");
 static_assert(kGarnetUcFanSet == 23u && kRDNA4SelFanSet == 23u, "FanSet selector must be 23");

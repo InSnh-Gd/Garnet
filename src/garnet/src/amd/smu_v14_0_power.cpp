@@ -794,12 +794,14 @@ kern_return_t smu_read_metrics(const DeviceContext &dev, SmuMetricsResult *out) 
 void smu_log_metrics(const SmuMetricsResult &res) {
     const SmuMetrics &m = res.metrics;
     SMU_LOG("metrics: if=0x%x verified=%u plausible=%u gfx=%u MHz uclk=%u MHz "
-            "edge=%u C hot=%u C mem=%u C pwr=%u/%u W act=%u%%",
+            "edge=%u C hot=%u C mem=%u C pwr=%u/%u W vddgfx=%u curr=%u act=%u%%",
             res.if_version, res.layout_verified ? 1u : 0u, res.values_plausible ? 1u : 0u,
             smu_effective_gfxclk_mhz(m), m.CurrClock[SMUClk::UCLK],
             m.AvgTemperature[SMUTemp::EDGE], m.AvgTemperature[SMUTemp::HOTSPOT],
             m.AvgTemperature[SMUTemp::MEM],
-            m.AverageSocketPower, m.AverageTotalBoardPower, m.AverageGfxActivity);
+            m.AverageSocketPower, m.AverageTotalBoardPower,
+            m.AvgVoltage[SMUSviPlane::VDD_GFX], m.AvgCurrent[SMUSviPlane::VDD_GFX],
+            m.AverageGfxActivity);
 }
 
 // ---- GFXOFF refcounted guard & power-event lifecycle ----

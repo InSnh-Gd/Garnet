@@ -83,41 +83,56 @@ uint32_t      gBootDeadlineSec      { kBootDeadlineDefaultSec };
 uint32_t      gBootDeadlineInFlight { 0u };
 uint32_t      gBootDeadlineTripped  { 0u };
 
-// Epoch-gated lockless SMC vtable state. SMCGarnetGPU never retains GarnetDriver;
-// stop() bumps the epoch, clears active, and drains in-flight callbacks to zero.
-struct SmcOpsGate {
-    volatile uint32_t epoch    { 0u };
-    volatile uint32_t active   { 0u };
-    volatile uint32_t inFlight { 0u };
+// Per-GPU epoch-gated lockless SMC vtable slots. SMCGarnetGPU never retains
+// GarnetDriver; stop() bumps the owning slot's epoch, clears active, and drains
+// in-flight callbacks to zero without affecting sibling GPUs.
+struct SmcOpsSlot {
+    volatile uint32_t epoch        { 0u };
+    volatile uint32_t active       { 0u };
+    volatile uint32_t inFlight     { 0u };
+    volatile uint32_t hasTelemetry { 0u };
+    GarnetSmcOpsV2    ops          {};
 };
 
-SmcOpsGate gSmcOps {};
+SmcOpsSlot gSmcSlots[garnet_inst::kMaxGarnetGpus] {};
 
-bool smc_ops_enter(void *ctx) {
-    __atomic_fetch_add(&gSmcOps.inFlight, 1u, __ATOMIC_SEQ_CST);
-    const bool ok = (__atomic_load_n(&gSmcOps.active, __ATOMIC_SEQ_CST) != 0u) &&
-                    (ctx != nullptr) &&
-                    (reinterpret_cast<uintptr_t>(ctx) ==
-                     static_cast<uintptr_t>(__atomic_load_n(&gSmcOps.epoch, __ATOMIC_SEQ_CST)));
+bool smc_ops_enter(void *ctx, uint32_t *outSlot) {
+    if (!ctx) return false;
+    const uint64_t token = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx));
+    const uint32_t slotIdx = static_cast<uint32_t>(token >> 32u);
+    const uint32_t wantEpoch = static_cast<uint32_t>(token & 0xFFFFFFFFull);
+    if (slotIdx >= garnet_inst::kMaxGarnetGpus || wantEpoch == 0u) return false;
+    SmcOpsSlot &slot = gSmcSlots[slotIdx];
+    __atomic_fetch_add(&slot.inFlight, 1u, __ATOMIC_SEQ_CST);
+    const bool ok = (__atomic_load_n(&slot.active, __ATOMIC_SEQ_CST) != 0u) &&
+                    (__atomic_load_n(&slot.epoch, __ATOMIC_SEQ_CST) == wantEpoch);
     if (!ok) {
-        __atomic_fetch_sub(&gSmcOps.inFlight, 1u, __ATOMIC_ACQ_REL);
+        __atomic_fetch_sub(&slot.inFlight, 1u, __ATOMIC_ACQ_REL);
         return false;
     }
+    if (outSlot) *outSlot = slotIdx;
     return true;
 }
 
-void smc_ops_leave() {
-    __atomic_fetch_sub(&gSmcOps.inFlight, 1u, __ATOMIC_ACQ_REL);
+void smc_ops_leave(uint32_t slotIdx) {
+    if (slotIdx < garnet_inst::kMaxGarnetGpus) {
+        __atomic_fetch_sub(&gSmcSlots[slotIdx].inFlight, 1u, __ATOMIC_ACQ_REL);
+    }
 }
 
 int32_t smc_ops_read_telemetry(void *ctx, GarnetTelemetryV2 *v2, GarnetTelemetryV3 *v3) {
     if (!v2 && !v3) return static_cast<int32_t>(kIOReturnBadArgument);
-    if (!smc_ops_enter(ctx)) return static_cast<int32_t>(kIOReturnNotReady);
+    uint32_t slotIdx = garnet_inst::kInvalidGpuIndex;
+    if (!smc_ops_enter(ctx, &slotIdx)) return static_cast<int32_t>(kIOReturnNotReady);
+    if (__atomic_load_n(&gSmcSlots[slotIdx].hasTelemetry, __ATOMIC_ACQUIRE) == 0u) {
+        smc_ops_leave(slotIdx);
+        return static_cast<int32_t>(kIOReturnNotReady);
+    }
     int32_t r2 = static_cast<int32_t>(kIOReturnNotReady);
     int32_t r3 = static_cast<int32_t>(kIOReturnNotReady);
     if (v2) r2 = amdgpu::telemetry_v2_read(v2);
     if (v3) r3 = amdgpu::telemetry_v3_read(v3);
-    smc_ops_leave();
+    smc_ops_leave(slotIdx);
     if ((v2 && r2 == static_cast<int32_t>(kIOReturnSuccess)) ||
         (v3 && r3 == static_cast<int32_t>(kIOReturnSuccess))) {
         return static_cast<int32_t>(kIOReturnSuccess);
@@ -127,29 +142,28 @@ int32_t smc_ops_read_telemetry(void *ctx, GarnetTelemetryV2 *v2, GarnetTelemetry
 
 int32_t smc_ops_read_fan(void *ctx, GarnetFanState *out) {
     if (!out) return static_cast<int32_t>(kIOReturnBadArgument);
-    if (!smc_ops_enter(ctx)) return static_cast<int32_t>(kIOReturnNotReady);
+    uint32_t slotIdx = garnet_inst::kInvalidGpuIndex;
+    if (!smc_ops_enter(ctx, &slotIdx)) return static_cast<int32_t>(kIOReturnNotReady);
+    if (__atomic_load_n(&gSmcSlots[slotIdx].hasTelemetry, __ATOMIC_ACQUIRE) == 0u) {
+        smc_ops_leave(slotIdx);
+        return static_cast<int32_t>(kIOReturnNotReady);
+    }
     const int32_t rc = amdgpu::fan_smc_read_state(out);
-    smc_ops_leave();
+    smc_ops_leave(slotIdx);
     return rc;
 }
 
 int32_t smc_ops_request_fan(void *ctx, uint32_t mode, uint32_t pct, uint32_t source) {
-    if (!smc_ops_enter(ctx)) return static_cast<int32_t>(kIOReturnNotReady);
+    uint32_t slotIdx = garnet_inst::kInvalidGpuIndex;
+    if (!smc_ops_enter(ctx, &slotIdx)) return static_cast<int32_t>(kIOReturnNotReady);
+    if (__atomic_load_n(&gSmcSlots[slotIdx].hasTelemetry, __ATOMIC_ACQUIRE) == 0u) {
+        smc_ops_leave(slotIdx);
+        return static_cast<int32_t>(kIOReturnNotReady);
+    }
     const int32_t rc = amdgpu::fan_smc_request_async(mode, pct, source);
-    smc_ops_leave();
+    smc_ops_leave(slotIdx);
     return rc;
 }
-
-GarnetSmcOpsV1 gSmcOpsTable {
-    GARNET_SMC_OPS_MAGIC,
-    GARNET_SMC_OPS_VERSION,
-    static_cast<uint32_t>(sizeof(GarnetSmcOpsV1)),
-    0u,
-    nullptr,
-    &smc_ops_read_telemetry,
-    &smc_ops_read_fan,
-    &smc_ops_request_fan,
-};
 
 void ensure_lock_once(IOLock **slot) {
     if (__atomic_load_n(slot, __ATOMIC_ACQUIRE)) return;
@@ -1048,6 +1062,9 @@ bool GarnetDriver::start(IOService *provider) {
         }
         gpuIndex = claimedIdx;
         pciRegistryEntryId = regId;
+        pciBdf = (static_cast<uint32_t>(pciDevice->getBusNumber()) << 16u) |
+                 (static_cast<uint32_t>(pciDevice->getDeviceNumber()) << 8u) |
+                 static_cast<uint32_t>(pciDevice->getFunctionNumber());
     }
 
     if (!amdgpu::asic_is_selected() || gpuIndex == 0u) {
@@ -1437,21 +1454,41 @@ IOReturn GarnetDriver::newUserClient(task_t owningTask, void *securityID, UInt32
 }
 
 void GarnetDriver::smcOpsActivate() {
-    uint32_t nextEpoch = __atomic_add_fetch(&gSmcOps.epoch, 1u, __ATOMIC_SEQ_CST);
+    const uint32_t slotIdx = (gpuIndex < garnet_inst::kMaxGarnetGpus) ? gpuIndex : 0u;
+    SmcOpsSlot &slot = gSmcSlots[slotIdx];
+    uint32_t nextEpoch = __atomic_add_fetch(&slot.epoch, 1u, __ATOMIC_SEQ_CST);
     if (nextEpoch == 0u) {
-        nextEpoch = __atomic_add_fetch(&gSmcOps.epoch, 1u, __ATOMIC_SEQ_CST);
+        nextEpoch = __atomic_add_fetch(&slot.epoch, 1u, __ATOMIC_SEQ_CST);
     }
-    gSmcOpsTable.ctx = reinterpret_cast<void *>(static_cast<uintptr_t>(nextEpoch));
-    __atomic_store_n(&gSmcOps.active, 1u, __ATOMIC_SEQ_CST);
+    const uint64_t token = (static_cast<uint64_t>(slotIdx) << 32u) | static_cast<uint64_t>(nextEpoch);
+    slot.ops.v1.magic          = GARNET_SMC_OPS_MAGIC;
+    slot.ops.v1.version        = GARNET_SMC_OPS_VERSION_V2;
+    slot.ops.v1.struct_size    = static_cast<uint32_t>(sizeof(GarnetSmcOpsV2));
+    slot.ops.v1.flags          = 0u;
+    slot.ops.v1.ctx            = reinterpret_cast<void *>(static_cast<uintptr_t>(token));
+    slot.ops.v1.read_telemetry = &smc_ops_read_telemetry;
+    slot.ops.v1.read_fan       = &smc_ops_read_fan;
+    slot.ops.v1.request_fan    = &smc_ops_request_fan;
+    slot.ops.gpu_index         = slotIdx;
+    slot.ops.pci_bdf           = pciBdf;
+    // Primary GPU owns global telemetry/fan modules; secondary slots fail closed until per-GPU telemetry attaches.
+    __atomic_store_n(&slot.hasTelemetry, (slotIdx == 0u) ? 1u : 0u, __ATOMIC_RELEASE);
+    smcSlotIndex = slotIdx;
+    __atomic_store_n(&slot.active, 1u, __ATOMIC_SEQ_CST);
 }
 
 void GarnetDriver::smcOpsQuiesceAndDrain() {
-    __atomic_store_n(&gSmcOps.active, 0u, __ATOMIC_SEQ_CST);
-    (void)__atomic_add_fetch(&gSmcOps.epoch, 1u, __ATOMIC_SEQ_CST);
+    const uint32_t slotIdx = (smcSlotIndex < garnet_inst::kMaxGarnetGpus) ? smcSlotIndex : gpuIndex;
+    if (slotIdx >= garnet_inst::kMaxGarnetGpus) return;
+    SmcOpsSlot &slot = gSmcSlots[slotIdx];
+    __atomic_store_n(&slot.active, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&slot.hasTelemetry, 0u, __ATOMIC_SEQ_CST);
+    (void)__atomic_add_fetch(&slot.epoch, 1u, __ATOMIC_SEQ_CST);
     for (uint32_t ms = 0u; ms < 2000u; ++ms) {
-        if (__atomic_load_n(&gSmcOps.inFlight, __ATOMIC_SEQ_CST) == 0u) break;
+        if (__atomic_load_n(&slot.inFlight, __ATOMIC_SEQ_CST) == 0u) break;
         IOSleep(1);
     }
+    smcSlotIndex = garnet_inst::kInvalidGpuIndex;
 }
 
 IOReturn GarnetDriver::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
@@ -1463,10 +1500,12 @@ IOReturn GarnetDriver::callPlatformFunction(const OSSymbol *functionName, bool w
     }
     if (functionName && strcmp(functionName->getCStringNoCopy(), GARNET_SMC_FN_SYMBOL) == 0) {
         if (!param1) return kIOReturnBadArgument;
-        if (isStopping || __atomic_load_n(&gSmcOps.active, __ATOMIC_ACQUIRE) == 0u) {
+        const uint32_t slotIdx = smcSlotIndex;
+        if (isStopping || slotIdx >= garnet_inst::kMaxGarnetGpus ||
+            __atomic_load_n(&gSmcSlots[slotIdx].active, __ATOMIC_ACQUIRE) == 0u) {
             return kIOReturnNotReady;
         }
-        *static_cast<const GarnetSmcOpsV1 **>(param1) = &gSmcOpsTable;
+        *static_cast<const GarnetSmcOpsV1 **>(param1) = &gSmcSlots[slotIdx].ops.v1;
         return kIOReturnSuccess;
     }
     return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);

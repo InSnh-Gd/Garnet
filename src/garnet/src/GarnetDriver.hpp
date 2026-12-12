@@ -279,6 +279,8 @@ private:
     amdgpu::BringupContext    bringup     {};
     const amdgpu::AsicInfo   *asicInfo { nullptr };
     uint32_t                  gpuIndex { garnet_inst::kInvalidGpuIndex };
+    uint32_t                  smcSlotIndex { garnet_inst::kInvalidGpuIndex };
+    uint32_t                  pciBdf { 0u };
     uint64_t                  pciRegistryEntryId { 0ull };
     uint16_t                  pciVendor { 0u };
     uint16_t                  pciDeviceId { 0u };
