@@ -779,12 +779,17 @@ rdna4hdmiauto::Reason bringup_route(GarnetDriver *owner,
 	}
 
 	// 2. Program multi-head CRB/DET budget only once the secondary link is live.
-	const rdna4det::Status crbSt = applyMultiHeadCrbPlan(owner, mhPlan);
+	//    The newly brought-up secondary HUBP is not unblanked until Step 3, so defer
+	//    DET_SIZE_CURRENT verification for that pipe until bringup_secondary_plane Step 6c.
+	const uint32_t deferredCurMask =
+	    (secPipe->hubp < rdna4det::kNumPipes) ? (1u << secPipe->hubp) : 0u;
+	const rdna4det::Status crbSt = applyMultiHeadCrbPlan(owner, mhPlan, deferredCurMask);
 	if (crbSt != rdna4det::kOk) {
 		RDNA4LOG("dual-display: applyMultiHeadCrbPlan failed (status=%u); rolling back secondary link",
 		         static_cast<unsigned>(crbSt));
 		if (!disable_secondary_link_hw(owner, route, secPipe->otg, secPipe->dig, primaryOtg,
 		                               trainedRate, mode.dpLanes)) return rdna4hdmiauto::Reason::MmioUnavailable;
+		rollback_secondary_det_hw(owner, secPipe->hubp);
 		return rdna4hdmiauto::Reason::CrbBudgetInsufficient;
 	}
 

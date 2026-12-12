@@ -41,6 +41,7 @@ struct MockPlaneHw {
 	uint32_t deniedWrites = 0u;
 	uint32_t hazardTouches = 0u;
 	uint32_t optcSoftResetWrites = 0u;
+	uint32_t gatedDppReads = 0u;
 	uint32_t pipe = 1u;
 	uint32_t otg = 1u;
 
@@ -91,6 +92,7 @@ struct MockPlaneHw {
 		deniedWrites = 0u;
 		hazardTouches = 0u;
 		optcSoftResetWrites = 0u;
+		gatedDppReads = 0u;
 		pipe = p;
 		otg = o;
 
@@ -141,7 +143,12 @@ struct MockPlaneHw {
 					return 0xFFFFFFFFu;
 				}
 				const uint32_t hb = m->pipe * kSeg2HubpStride;
+				const uint32_t db = m->pipe * kSeg2DppStride;
 				const uint32_t dpgB = m->otg * kSeg2DpgStride;
+				if (seg == 2u && (off == kSeg2Dscl0LbMemCtrl + db || off == kSeg2Cm0Control + db)) {
+					const uint32_t dppTop = m->regs[key(2u, kSeg2DppTop0Control + db)];
+					if ((dppTop & kDppClockEnableBit) == 0u) ++m->gatedDppReads;
+				}
 				if (seg == 2u && off == rdna4det::kSeg2Det0Ctrl + m->pipe &&
 				    m->detLatchDelayUs > 0u && m->elapsedUs >= m->detLatchDelayUs) {
 					m->regs[key(seg, off)] = (m->detSecSegs << 8) | m->detSecSegs;
@@ -484,8 +491,10 @@ void test_happy_bringup_all_secondary_pipes() {
 		expect(mock.deniedWrites == 0u, "zero allowlist-denied writes during secondary bringup");
 		expect(mock.hazardTouches == 0u, "zero hazard register touches");
 		expect(mock.optcSoftResetWrites == 0u, "OPTC SOFT_RESET bit 0 never touched");
+		expect(mock.gatedDppReads == 0u, "DSCL/CM never read before DPP_TOP_CONTROL clock enable");
 
 		const uint32_t hb = pipe * kSeg2HubpStride;
+		const uint32_t db = pipe * kSeg2DppStride;
 		const uint32_t ob = otg * kSeg2OtgStride;
 		const uint32_t dpgB = otg * kSeg2DpgStride;
 		const uint32_t mb = pipe * kSeg3MpccStride;
@@ -496,6 +505,11 @@ void test_happy_bringup_all_secondary_pipes() {
 		const int iDppClk = mock.findWriteIndex(1u, kSeg1DppClkCtrl);
 		const int iBlank  = mock.findWriteIndex(2u, kSeg2Hubp0Cntl + hb);
 		const int iHubpClk = mock.findWriteIndex(2u, kSeg2Hubp0ClkCntl + hb);
+		const int iDppTop = mock.findWriteIndex(2u, kSeg2DppTop0Control + db);
+		const int iLbMem  = mock.findWriteIndex(2u, kSeg2Dscl0LbMemCtrl + db);
+		const int iCmCtl  = mock.findWriteIndex(2u, kSeg2Cm0Control + db);
+		const int iOppCtl = mock.findWriteIndex(2u, kSeg2OppPipe0Control + dpgB);
+		const int iDpgR   = mock.findWriteIndex(2u, kSeg2Dpg0ColourR + dpgB);
 		const int iLock   = mock.findWriteIndex(2u, kSeg2Otg0MasterLock + ob);
 		const int iAddrHi = mock.findWriteIndex(2u, kSeg2HubpReq0PriAddrHi + hb);
 		const int iAddrLo = mock.findWriteIndex(2u, kSeg2HubpReq0PriAddrLo + hb);
@@ -508,7 +522,9 @@ void test_happy_bringup_all_secondary_pipes() {
 
 		expect(iDppClk >= 0 && iBlank > iDppClk && iHubpClk > iBlank,
 		       "order: DPPCLK -> BLANK_EN=1 -> HUBP_CLK");
-		expect(iLock > iHubpClk && iAddrHi > iLock && iAddrLo == iAddrHi + 1,
+		expect(iDppTop > iHubpClk && iLbMem > iDppTop && iCmCtl > iDppTop && iOppCtl > iCmCtl && iDpgR > iOppCtl,
+		       "order: DPP_TOP clock -> DSCL/CM -> OPP clock -> DPG");
+		expect(iLock > iDpgR && iAddrHi > iLock && iAddrLo == iAddrHi + 1,
 		       "order: atomic OTG lock -> ADDR HI immediately before ADDR LO");
 		expect(iMpcc > iAddrLo && iMux > iMpcc && iCsc > iMux && iUnblank > iCsc && iUnlock > iUnblank,
 		       "order: MPCC + MPC_OUT_MUX + MPC_OUT_CSC (stride 0x0d) + UNBLANK inside OTG lock");

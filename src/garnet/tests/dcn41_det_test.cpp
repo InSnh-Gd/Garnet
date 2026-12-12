@@ -699,6 +699,63 @@ int main() {
 			expect(zero_inactive_pipe_det(m.makeHw(), kNumPipes) == kIoError,
 			       "zero_inactive_pipe_det rejects out-of-range pipe index");
 		}
+
+		// (g) Cold secondary pipe whose OTG is active before HUBP unblank: deferredCurMask
+		//     allows DET_SIZE programming with DET_CUR == 0 while still enforcing strict shrink
+		//     on active primary pipe 0 and strict failure when deferredCurMask == 0.
+		{
+			struct DeferredMock {
+				std::unordered_map<uint32_t, uint32_t> regs;
+				uint32_t rd(uint32_t off) {
+					auto it = regs.find(off);
+					return (it != regs.end()) ? it->second : 0u;
+				}
+				bool wr(uint32_t off, uint32_t val) {
+					if (off == kSeg2Det0Ctrl + 1u) {
+						regs[off] = val & kDetSizeMask;
+						return true;
+					}
+					if (off == kSeg2CompbufCtrl || (off >= kSeg2Det0Ctrl && off < kSeg2Det0Ctrl + 4u)) {
+						const uint32_t req = val & kDetSizeMask;
+						regs[off] = (val & 0x0001001fu) | (req << kDetCurShift);
+						return true;
+					}
+					regs[off] = val;
+					return true;
+				}
+				Hw hw() {
+					return Hw {
+						this,
+						[](void *c, uint32_t o) -> uint32_t { return static_cast<DeferredMock *>(c)->rd(o); },
+						[](void *c, uint32_t o, uint32_t v) -> bool { return static_cast<DeferredMock *>(c)->wr(o, v); },
+						[](void *, uint32_t) {},
+					};
+				}
+			} dm;
+			dm.regs[kSeg2Otg0Control + 0u * kSeg2OtgStride] = kOtgActiveMask;
+			dm.regs[kSeg2Otg0Control + 1u * kSeg2OtgStride] = kOtgActiveMask;
+			dm.regs[kSeg2CompbufCtrl] = 0x00000101u;
+			dm.regs[kSeg2Det0Ctrl + 0u] = 0x00001010u;
+			dm.regs[kSeg2Det0Ctrl + 1u] = 0u;
+
+			CrbPlan plan {};
+			plan.status = kOk;
+			plan.compbufSegs = 1u;
+			plan.detSegs[0] = 10u;
+			plan.detSegs[1] = 7u;
+
+			DetDiag diag {};
+			expect(program_multi_pipe_det(dm.hw(), plan, kDetPollBudgetUs, &diag, 0u) == kPollTimeout &&
+			       diag.failedBlock == 1u && diag.growPhase,
+			       "without deferredCurMask, active-OTG unblank-pending pipe 1 fails with kPollTimeout");
+
+			dm.regs[kSeg2Det0Ctrl + 0u] = 0x00001010u;
+			dm.regs[kSeg2Det0Ctrl + 1u] = 0u;
+			expect(program_multi_pipe_det(dm.hw(), plan, kDetPollBudgetUs, &diag, 1u << 1u) == kOk &&
+			       dm.regs[kSeg2Det0Ctrl + 0u] == 0x00000a0au &&
+			       dm.regs[kSeg2Det0Ctrl + 1u] == 7u,
+			       "with deferredCurMask, primary pipe 0 shrinks strictly and cold pipe 1 programs DET_SIZE=7");
+		}
 	}
 
 	std::printf("dcn41_det_test: %d checks, %d failed\n", gChecks, gFail);

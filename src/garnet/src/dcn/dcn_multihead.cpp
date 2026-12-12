@@ -178,7 +178,8 @@ bool applyOdmCombine(GarnetDriver *owner, const rdna4multi::OdmCombineRegs &regs
 	return ok;
 }
 
-rdna4det::Status applyMultiHeadCrbPlan(GarnetDriver *owner, const rdna4multi::MultiHeadPlan &plan) {
+rdna4det::Status applyMultiHeadCrbPlan(GarnetDriver *owner, const rdna4multi::MultiHeadPlan &plan,
+                                       uint32_t deferredCurMask) {
 	if (!owner || plan.status != rdna4multi::AllocStatus::Ok || plan.crbPlan.status != rdna4det::kOk) {
 		return rdna4det::kSkippedBudget;
 	}
@@ -195,7 +196,7 @@ rdna4det::Status applyMultiHeadCrbPlan(GarnetDriver *owner, const rdna4multi::Mu
 	hw.delayUs = mh_delay_us;
 	rdna4det::DetDiag diag {};
 	const rdna4det::Status st = rdna4det::program_multi_pipe_det(
-		hw, plan.crbPlan, rdna4det::kDetPollBudgetUs, &diag);
+		hw, plan.crbPlan, rdna4det::kDetPollBudgetUs, &diag, deferredCurMask);
 	if (st != rdna4det::kOk) {
 		RDNA4LOG("multihead: CRB/DET failed status=%u block=%u phase=%s target=%u raw=%#x->%#x otg=%#x compbuf=%#x",
 		         static_cast<unsigned>(st), diag.failedBlock, diag.growPhase ? "grow" : "shrink",

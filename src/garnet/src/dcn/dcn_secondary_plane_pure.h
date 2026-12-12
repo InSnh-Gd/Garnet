@@ -563,6 +563,7 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 	    !safe_wr(hw, 2u, kSeg2Hubp0ClkCntl + hb, hclkPrev | kHubpClkEnableMask)) {
 		return fail(Status::ClockFailed);
 	}
+	if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	const uint32_t wmUrgA = safe_rd(hw, 2u, rdna4det::kSeg2WmUrgA);
 	if (wmUrgA != 0xFFFFFFFFu) {
 		(void)safe_wr(hw, 2u, rdna4det::kSeg2WmUrgA, wmUrgA);
@@ -611,14 +612,6 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 	const uint32_t hBlankReg = ((cfg.hBlankEnd & 0x3fffu) << 16) | (cfg.hBlankStart & 0x3fffu);
 	const uint32_t vBlankReg = ((cfg.vBlankEnd & 0x3fffu) << 16) | (cfg.vBlankStart & 0x3fffu);
 
-	const uint32_t dppTop = safe_rd(hw, 2u, kSeg2DppTop0Control + db);
-	const uint32_t lbMem = safe_rd(hw, 2u, kSeg2Dscl0LbMemCtrl + db);
-	const uint32_t cmCtl = safe_rd(hw, 2u, kSeg2Cm0Control + db);
-	const uint32_t oppCtl = safe_rd(hw, 2u, kSeg2OppPipe0Control + dpgB);
-	if (dppTop == 0xFFFFFFFFu || lbMem == 0xFFFFFFFFu || cmCtl == 0xFFFFFFFFu || oppCtl == 0xFFFFFFFFu) {
-		return fail(Status::ProgrammingFailed);
-	}
-
 	bool progOk = true;
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0VmAperLo + hb, vmLo);
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0VmAperHi + hb, vmHi);
@@ -651,8 +644,17 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0RefToPix + hb, refToPix);
 	progOk &= safe_wr(hw, 2u, kSeg2HubpRet0Control + hb, 0x00e40000u);
 
-	// DPP / CNVC / DSCL (unity bypass) / CM
-	progOk &= safe_wr(hw, 2u, kSeg2DppTop0Control + db, dppTop | kDppClockEnableBit);
+	// Enable DPP_TOP clock before reading or programming clock-gated DSCL/CM registers.
+	const uint32_t dppTop = safe_rd(hw, 2u, kSeg2DppTop0Control + db);
+	if (dppTop == 0xFFFFFFFFu || !safe_wr(hw, 2u, kSeg2DppTop0Control + db, dppTop | kDppClockEnableBit)) {
+		return fail(Status::ProgrammingFailed);
+	}
+	if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+	const uint32_t lbMem = safe_rd(hw, 2u, kSeg2Dscl0LbMemCtrl + db);
+	const uint32_t cmCtl = safe_rd(hw, 2u, kSeg2Cm0Control + db);
+	if (lbMem == 0xFFFFFFFFu || cmCtl == 0xFFFFFFFFu) {
+		return fail(Status::ProgrammingFailed);
+	}
 	progOk &= safe_wr(hw, 2u, kSeg2Cnvc0PixFmt + db, 8u); // ARGB8888
 	progOk &= safe_wr(hw, 2u, kSeg2Cnvc0FmtCntl + db, 0x24000100u);
 	progOk &= safe_wr(hw, 2u, kSeg2Cnvc0PreCscMode + db, 0u);
@@ -670,8 +672,12 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 	progOk &= safe_wr(hw, 2u, kSeg2Dscl0LbMemCtrl + db, (lbMem & ~0x3f03u) | 0x3f00u);
 	progOk &= safe_wr(hw, 2u, kSeg2Cm0Control + db, cmCtl | 1u);
 
-	// OPP clock + DPG solid blank active while wiring MPCC/HUBP.
-	progOk &= safe_wr(hw, 2u, kSeg2OppPipe0Control + dpgB, oppCtl | 1u);
+	// Enable OPP pipe clock before programming DPG solid blank.
+	const uint32_t oppCtl = safe_rd(hw, 2u, kSeg2OppPipe0Control + dpgB);
+	if (oppCtl == 0xFFFFFFFFu || !safe_wr(hw, 2u, kSeg2OppPipe0Control + dpgB, oppCtl | 1u)) {
+		return fail(Status::ProgrammingFailed);
+	}
+	if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
 	progOk &= safe_wr(hw, 2u, kSeg2Dpg0ColourR + dpgB, 0u);
 	progOk &= safe_wr(hw, 2u, kSeg2Dpg0ColourG + dpgB, 0u);
 	progOk &= safe_wr(hw, 2u, kSeg2Dpg0ColourB + dpgB, 0u);

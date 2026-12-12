@@ -380,7 +380,8 @@ inline bool can_coexist_with_secondary(const Hw &hw,
 // COMPBUF_RESERVED_SPACE is set at CRB initialization from the pixel chunk size, not here.
 inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan,
                                      uint32_t pollUs = kDetPollBudgetUs,
-                                     DetDiag *diag = nullptr) {
+                                     DetDiag *diag = nullptr,
+                                     uint32_t deferredCurMask = 0u) {
 	if (diag) *diag = DetDiag {};
 	if (!hw.rdSeg2 || !hw.wrSeg2 || plan.status != kOk) return kIoError;
 	if (plan.compbufSegs > kHardwareCrbBudgetSegs) return kSkippedBudget;
@@ -464,7 +465,8 @@ inline Status program_multi_pipe_det(const Hw &hw, const CrbPlan &plan,
 
 	auto det_value_ok = [&](uint32_t block, uint32_t value, uint32_t target) -> bool {
 		const bool comp = (block == kNumPipes);
-		if (comp || pipeActive[block]) {
+		const bool deferCur = !comp && ((deferredCurMask & (1u << block)) != 0u);
+		if (comp || (pipeActive[block] && !deferCur)) {
 			return (value & (kDetSizeMask | kDetCurMask)) == (target | (target << kDetCurShift));
 		}
 		const uint32_t cur = (value & kDetCurMask) >> kDetCurShift;
