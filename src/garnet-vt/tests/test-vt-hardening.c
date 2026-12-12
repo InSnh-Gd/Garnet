@@ -1937,6 +1937,22 @@ static void test_pr_encoder_pixel_formats_color_and_props(void) {
     assert(garnet_vt_field_count_policy(true, -1) == GARNET_VT_PROP_PARAMETER_ERR);
     assert(garnet_vt_field_count_policy(false, 1) == GARNET_VT_PROP_PARAMETER_ERR);
 
+    /* Encoded sample attachments: IDR keyframes omit NotSync while populating DependsOnOthers=false
+     * and EarlierDisplayTimesAllowed=false so CMSampleBufferGetSampleAttachmentsArray(..., false)
+     * is non-NULL; inter frames mirror Apple VideoToolbox's ref vs non-ref attachment keys. */
+    const struct garnet_vt_sample_attachments idrAtt = garnet_vt_encoded_sample_attachments(true, true, true);
+    assert(!idrAtt.setNotSync && !idrAtt.dependsOnOthers && !idrAtt.setIsDependedOnByOthers &&
+           !idrAtt.earlierDisplayTimesAllowed);
+    const struct garnet_vt_sample_attachments pNoReorder = garnet_vt_encoded_sample_attachments(false, true, false);
+    assert(pNoReorder.setNotSync && pNoReorder.dependsOnOthers && !pNoReorder.setIsDependedOnByOthers &&
+           !pNoReorder.earlierDisplayTimesAllowed);
+    const struct garnet_vt_sample_attachments pReorder = garnet_vt_encoded_sample_attachments(false, true, true);
+    assert(pReorder.setNotSync && pReorder.dependsOnOthers && !pReorder.setIsDependedOnByOthers &&
+           pReorder.earlierDisplayTimesAllowed);
+    const struct garnet_vt_sample_attachments bNonRef = garnet_vt_encoded_sample_attachments(false, false, true);
+    assert(bNonRef.setNotSync && bNonRef.dependsOnOthers && bNonRef.setIsDependedOnByOthers &&
+           !bNonRef.isDependedOnByOthers && !bNonRef.earlierDisplayTimesAllowed);
+
     /* Dedicated async encode retirement: acquiring slot 1 via garnet_vt_ring_begin_free_slot
      * after slot 0 already finished on the GPU must NOT silently retire/drop slot 0 before
      * the async retire worker runs. */

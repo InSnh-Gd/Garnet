@@ -43,6 +43,7 @@ struct garnet_vt_h264_picture {
     struct garnet_vt_h264_order order;
     uint16_t unmarked[16];
     uint32_t unmarkedCount;
+    bool hasAdaptiveMarking;
     bool noPriorOutput;
 };
 

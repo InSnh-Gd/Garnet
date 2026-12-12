@@ -27,6 +27,8 @@ struct garnet_vt_h264_encode_pic {
     uint32_t frameNum;
     int32_t poc;
     uint16_t idrId;
+    uint32_t unmarkCount;
+    uint32_t unmarkFrameNums[2];
     bool initialized;
     const StdVideoEncodeH264ReferenceInfo *dpbRefs;
 };

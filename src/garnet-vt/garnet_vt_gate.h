@@ -372,3 +372,34 @@ static inline int32_t garnet_vt_field_count_policy(bool isExactInt, int64_t fiel
     /* VCN 5.0 Vulkan Video encode is progressive-only; fail closed on interlaced FieldCount > 1. */
     return (fieldCount == 1) ? GARNET_VT_PROP_OK : GARNET_VT_PROP_NOT_SUPPORTED;
 }
+
+struct garnet_vt_sample_attachments {
+    bool setNotSync;
+    bool dependsOnOthers;
+    bool setIsDependedOnByOthers;
+    bool isDependedOnByOthers;
+    bool earlierDisplayTimesAllowed;
+};
+
+/* Mirror Apple VideoToolbox's per-sample attachment dictionary on every emitted frame,
+ * including IDR keyframes, so callers querying CMSampleBufferGetSampleAttachmentsArray(..., false)
+ * always observe a 1-entry array instead of NULL on keyframes. */
+static inline struct garnet_vt_sample_attachments
+garnet_vt_encoded_sample_attachments(bool sync, bool isReference, bool earlierDisplayAllowed) {
+    if (sync) {
+        return (struct garnet_vt_sample_attachments){
+            .setNotSync = false,
+            .dependsOnOthers = false,
+            .setIsDependedOnByOthers = false,
+            .isDependedOnByOthers = false,
+            .earlierDisplayTimesAllowed = false,
+        };
+    }
+    return (struct garnet_vt_sample_attachments){
+        .setNotSync = true,
+        .dependsOnOthers = true,
+        .setIsDependedOnByOthers = !isReference,
+        .isDependedOnByOthers = false,
+        .earlierDisplayTimesAllowed = isReference && earlierDisplayAllowed,
+    };
+}

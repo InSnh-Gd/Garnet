@@ -1,4 +1,5 @@
 #include "garnet_vt_sample.h"
+#include "garnet_vt_gate.h"
 #include "garnet_vt_nal.h"
 
 #include <stdlib.h>
@@ -351,7 +352,8 @@ VkResult garnet_vt_create_av1_encode_format(const struct garnet_video_device *de
 }
 
 VkResult garnet_vt_create_encoded_sample(CMVideoFormatDescriptionRef format, const uint8_t *bitstream, size_t bytes,
-                                         const CMSampleTimingInfo *timing, bool sync, CMSampleBufferRef *sample) {
+                                         const CMSampleTimingInfo *timing, bool sync, bool isReference,
+                                         bool earlierDisplayAllowed, CMSampleBufferRef *sample) {
     *sample = NULL;
     if (!format || CMFormatDescriptionGetMediaType(format) != kCMMediaType_Video || !bitstream || !bytes ||
         bytes > UINT32_MAX || !timing) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
@@ -386,15 +388,25 @@ VkResult garnet_vt_create_encoded_sample(CMVideoFormatDescriptionRef format, con
             result = VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
     }
     CFRelease(data);
-    if (result == VK_SUCCESS && !sync) {
+    if (result == VK_SUCCESS) {
         CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(*sample, true);
-        if (!attachments) {
+        if (!attachments || CFArrayGetCount(attachments) < 1) {
             CFRelease(*sample);
             *sample = NULL;
             return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
+        const struct garnet_vt_sample_attachments att =
+            garnet_vt_encoded_sample_attachments(sync, isReference, earlierDisplayAllowed);
         CFMutableDictionaryRef entry = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
-        CFDictionarySetValue(entry, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+        if (att.setNotSync)
+            CFDictionarySetValue(entry, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+        CFDictionarySetValue(entry, kCMSampleAttachmentKey_DependsOnOthers,
+                             att.dependsOnOthers ? kCFBooleanTrue : kCFBooleanFalse);
+        if (att.setIsDependedOnByOthers)
+            CFDictionarySetValue(entry, kCMSampleAttachmentKey_IsDependedOnByOthers,
+                                 att.isDependedOnByOthers ? kCFBooleanTrue : kCFBooleanFalse);
+        CFDictionarySetValue(entry, kCMSampleAttachmentKey_EarlierDisplayTimesAllowed,
+                             att.earlierDisplayTimesAllowed ? kCFBooleanTrue : kCFBooleanFalse);
     }
     return result;
 }

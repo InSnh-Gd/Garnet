@@ -42,6 +42,8 @@ struct pending_encode_slot {
     CMTime duration;
     CMTime dts;
     bool sync;
+    bool isReference;
+    bool earlierDisplayAllowed;
     bool av1HiddenAltref;
 };
 
@@ -336,7 +338,8 @@ static void encoder_slot_complete(void *ctxPtr, struct garnet_vt_ring_slot *slot
     };
     CMSampleBufferRef sample = NULL;
     const VkResult sres = garnet_vt_create_encoded_sample(state->format, sampleBytesPtr, sampleBytesLen,
-                                                          &timing, cur.sync, &sample);
+                                                          &timing, cur.sync, cur.isReference,
+                                                          cur.earlierDisplayAllowed, &sample);
     free(combined);
     if (sres != VK_SUCCESS || !sample) {
         state->poisoned = true;
@@ -507,6 +510,13 @@ static void retire_one_encode_async(void *arg) {
     OSStatus emitStatus = noErr;
     if (shouldEmit) {
         emitStatus = emit_encoded(output, item.frame, item.status, 0, item.status ? NULL : item.sample);
+        if (emitStatus != noErr || item.status != noErr || waitRes != VK_SUCCESS) {
+            VT_LOG("GARNET_VT enc retire: waitRes=%d itemSt=%d emitSt=%d poisoned=%d\n",
+                   (int)waitRes, (int)item.status, (int)emitStatus, (int)state->poisoned);
+        }
+    } else if (waitRes != VK_SUCCESS || state->poisoned) {
+        VT_LOG("GARNET_VT enc retire(no-emit): waitRes=%d valid=%d inv=%d poisoned=%d\n",
+               (int)waitRes, (int)item.valid, (int)state->invalidated, (int)state->poisoned);
     }
     if (item.sample) CFRelease(item.sample);
 
@@ -627,6 +637,9 @@ static OSStatus start_encoder(CMBaseObjectRef object, encoder_session output, CM
     const CFTypeRef profileLevel = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_ProfileLevel);
     const OSStatus status = apply_encoder_pixel_attributes(
         state->codec, state->owner.handles.encodeRgb, required_profile_depth(state->codec, profileLevel), output);
+    VT_LOG("GARNET_VT enc start: codec=0x%08x %dx%d coded=%ux%u rgb=%d st=%d\n",
+           (unsigned)state->codec, (int)dimensions.width, (int)dimensions.height,
+           codedExtent.width, codedExtent.height, (int)state->owner.handles.encodeRgb, (int)status);
     if (status) return status;
     state->extent = extent;
     state->codedExtent = codedExtent;
@@ -684,8 +697,10 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
     if (isEntropy && state->codec != kCMVideoCodecType_H264) return kVTPropertyNotSupportedErr;
     if (!isAvg && !isLimits && !isCbr && !isFps && !isMaxKey && !isMaxKeyDur && !isQuality &&
         !isRealTime && !isReorder && !isProfile && !isLowLat && !isMaxDelay && !isSpeed &&
-        !isEntropy && !isColor && !isPreserveAlpha && !isBenignPrProp)
+        !isEntropy && !isColor && !isPreserveAlpha && !isBenignPrProp) {
+        VT_LOG("GARNET_VT enc setProp UNSUPPORTED key=%s\n", keyIsAscii ? keyBuf : "<non-ascii>");
         return kVTPropertyNotSupportedErr;
+    }
 
     /* Fail closed on PreserveAlphaChannel=true (VCN 5.0 H.264/HEVC/AV1 do not encode alpha);
      * accept explicit false and reject non-boolean values. */
@@ -829,6 +844,9 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
     pthread_mutex_unlock(&state->lock);
     if (status == noErr && refreshOutput) {
         status = apply_encoder_pixel_attributes(codec, encodeRgb, refreshDepth, refreshOutput);
+    }
+    if (status != noErr) {
+        VT_LOG("GARNET_VT enc setProp FAIL key=%s st=%d\n", keyIsAscii ? keyBuf : "<non-ascii>", (int)status);
     }
     return status;
 }
@@ -1011,11 +1029,13 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
     if (allowReorder) {
         if (state->hasMaxFrameDelay && state->maxFrameDelayCount == 2) {
             maxB = 1u;
-        } else if (!av1 && caps.maxDpbSlots >= GARNET_VT_REORDER_DPB_SLOTS &&
+        } else if (hevc && caps.maxDpbSlots >= GARNET_VT_REORDER_DPB_SLOTS &&
                    (!state->hasMaxFrameDelay || state->maxFrameDelayCount < 0 || state->maxFrameDelayCount >= 4) &&
-                   (!hevc || h265.maxSubLayerCount >= 3u)) {
+                   h265.maxSubLayerCount >= 3u) {
             maxB = GARNET_VT_REORDER_MAX_B;
         } else {
+            /* H.264 defaults to flat 2-B (no reference B-frames, reorder depth 1) matching Apple VT;
+             * MainConcept MP4 muxer (Premiere Pro) mis-tags H.264 B_ref as sdtp is_depended_on=NO. */
             maxB = 2u;
         }
     }
@@ -1097,6 +1117,9 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
     } else {
         destroy_encode_resources(state);
     }
+    VT_LOG("GARNET_VT enc session: codec=0x%08x fmt=%d depth=%u full=%d coded=%ux%u reorder=%d(maxB=%u) res=%d\n",
+           (unsigned)state->codec, (int)input, depth, (int)fullRange, coded.width, coded.height,
+           (int)state->reorder.enabled, state->reorder.maxBFrames, (int)result);
     return result;
 }
 
@@ -1154,7 +1177,8 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
                 .decodeTimeStamp = kCMTimeInvalid,
             };
             CMSampleBufferRef sample = NULL;
-            const VkResult sampleRes = garnet_vt_create_encoded_sample(state->format, obu, obuBytes, &timing, false, &sample);
+            const VkResult sampleRes = garnet_vt_create_encoded_sample(state->format, obu, obuBytes, &timing,
+                                                                       false, false, false, &sample);
             if (sampleRes != VK_SUCCESS || !sample) {
                 state->poisoned = true;
                 status = encode_error_status(sampleRes, true);
@@ -1276,6 +1300,8 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
                     .frameNum = job->h264FrameNum,
                     .poc = (int32_t)(job->displayOrder * 2u),
                     .idrId = job->h264IdrId,
+                    .unmarkCount = job->h264UnmarkCount,
+                    .unmarkFrameNums = { job->h264UnmarkFrameNums[0], job->h264UnmarkFrameNums[1] },
                     .initialized = state->sessionInitialized,
                     .dpbRefs = state->h264Slots,
                 };
@@ -1320,6 +1346,8 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
                     .duration = jobDur,
                     .dts = av1 ? kCMTimeInvalid : CMTimeMake(job->dts.value, job->dts.timescale),
                     .sync = sync,
+                    .isReference = job->isReference,
+                    .earlierDisplayAllowed = !sync && job->isReference,
                     .av1HiddenAltref = job->av1HiddenAltref,
                 };
                 ++state->pendingAsyncTasks;
@@ -1356,6 +1384,7 @@ static OSStatus run_reorder_jobs(CMBaseObjectRef object, struct encoder *state,
         }
     }
     if (state->poisoned) release_pending_reorder(state);
+    if (status != noErr) VT_LOG("GARNET_VT enc reorder fail st=%d poisoned=%d\n", (int)status, (int)state->poisoned);
     pthread_mutex_unlock(&state->lock);
     CFRelease((CFTypeRef)object);
     return status;
@@ -1370,7 +1399,10 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
     uint32_t depth = 0;
     bool fullRange = false;
     const VkFormat input = garnet_vt_encode_surface_format_range(pixel, &depth, &fullRange);
-    if (input == VK_FORMAT_UNDEFINED) return kVTParameterErr;
+    if (input == VK_FORMAT_UNDEFINED) {
+        VT_LOG("GARNET_VT enc frame: unsupported pixel=0x%08x\n", (unsigned)pixel);
+        return kVTParameterErr;
+    }
     pthread_mutex_lock(&state->lock);
     if (state->emitting && pthread_equal(state->emitThread, pthread_self())) {
         pthread_mutex_unlock(&state->lock);
@@ -1392,6 +1424,7 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
     if (!state->video.handle) result = create_encode_session(state, input, depth, fullRange, duration);
     else if (state->inputFormat != input || state->fullRange != fullRange) result = VK_ERROR_FORMAT_NOT_SUPPORTED;
     if (result != VK_SUCCESS) {
+        VT_LOG("GARNET_VT enc frame: create/fmt fail res=%d pixel=0x%08x\n", (int)result, (unsigned)pixel);
         pthread_mutex_unlock(&state->lock);
         return encode_error_status(result, false);
     }
@@ -1512,6 +1545,8 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
                 .duration = duration,
                 .dts = kCMTimeInvalid,
                 .sync = sync,
+                .isReference = true,
+                .earlierDisplayAllowed = false,
                 .av1HiddenAltref = false,
             };
             ++state->pendingAsyncTasks;
@@ -1534,6 +1569,7 @@ static OSStatus encode_frame(CMBaseObjectRef object, encoder_frame frame, CVImag
 
     if (slot) garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
     const bool poisoned = state->poisoned;
+    VT_LOG("GARNET_VT enc submit fail res=%d poisoned=%d\n", (int)result, (int)poisoned);
     pthread_mutex_unlock(&state->lock);
     return encode_error_status(result, poisoned);
 }
@@ -1559,6 +1595,7 @@ static OSStatus complete_encoder(CMBaseObjectRef object, CMTime time) {
     }
     const bool ok = wait_encode_ring_locked(state, true);
     const OSStatus status = (ok && !state->poisoned) ? noErr : kVTVideoEncoderMalfunctionErr;
+    VT_LOG("GARNET_VT enc complete: ok=%d poisoned=%d st=%d\n", (int)ok, (int)state->poisoned, (int)status);
     pthread_mutex_unlock(&state->lock);
     return status;
 }
@@ -1704,9 +1741,11 @@ static OSStatus create_encoder(FourCharCode codec, CFAllocatorRef allocator, CMB
         status = CMDerivedObjectCreate(allocator, &encoderTable.base, encoder_class_id(), object);
         if (!status) {
             *encoder_storage(*object) = state;
+            VT_LOG("GARNET_VT enc create ok codec=0x%08x\n", (unsigned)codec);
             return noErr;
         }
     }
+    VT_LOG("GARNET_VT enc create FAIL codec=0x%08x st=%d\n", (unsigned)codec, (int)status);
     garnet_vt_release_device(&state->owner);
 release_properties:
     CFRelease(state->properties);

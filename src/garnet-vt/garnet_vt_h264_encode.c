@@ -36,17 +36,22 @@ VkResult garnet_vt_h264_encode_parameters_cropped(struct garnet_vt_h264_encoder 
         .pic_order_cnt_type = STD_VIDEO_H264_POC_TYPE_0, .log2_max_frame_num_minus4 = 4, .log2_max_pic_order_cnt_lsb_minus4 = 5,
         .max_num_ref_frames = maxNumRefFrames, .pic_width_in_mbs_minus1 = widthMbs - 1, .pic_height_in_map_units_minus1 = heightMbs - 1,
         .frame_crop_right_offset = cropRight, .frame_crop_bottom_offset = cropBottom };
-    if (color && (color->fullRange || color->hasColorDescription)) {
+    const bool needColorVui = color && (color->fullRange || color->hasColorDescription);
+    const bool needReorderVui = maxNumRefFrames > 1u;
+    if (needColorVui || needReorderVui) {
         encoder->vui = (StdVideoH264SequenceParameterSetVui){
             .flags = {
-                .video_signal_type_present_flag = 1,
-                .video_full_range_flag = color->fullRange ? 1 : 0,
-                .color_description_present_flag = color->hasColorDescription ? 1 : 0,
+                .video_signal_type_present_flag = needColorVui ? 1u : 0u,
+                .video_full_range_flag = (needColorVui && color->fullRange) ? 1u : 0u,
+                .color_description_present_flag = (needColorVui && color->hasColorDescription) ? 1u : 0u,
+                .bitstream_restriction_flag = 1u,
             },
-            .video_format = 5,
-            .colour_primaries = color->hasColorDescription ? (color->colorPrimaries ? color->colorPrimaries : 2) : 2,
-            .transfer_characteristics = color->hasColorDescription ? (color->transferCharacteristics ? color->transferCharacteristics : 2) : 2,
-            .matrix_coefficients = color->hasColorDescription ? color->matrixCoefficients : 2,
+            .video_format = needColorVui ? 5u : 0u,
+            .colour_primaries = (needColorVui && color->hasColorDescription) ? (color->colorPrimaries ? color->colorPrimaries : 2u) : 2u,
+            .transfer_characteristics = (needColorVui && color->hasColorDescription) ? (color->transferCharacteristics ? color->transferCharacteristics : 2u) : 2u,
+            .matrix_coefficients = (needColorVui && color->hasColorDescription) ? color->matrixCoefficients : 2u,
+            .max_num_reorder_frames = maxNumRefFrames >= 3u ? 2u : (maxNumRefFrames >= 2u ? 1u : 0u),
+            .max_dec_frame_buffering = maxNumRefFrames,
         };
         encoder->sps.flags.vui_parameters_present_flag = 1;
         encoder->sps.pSequenceParameterSetVui = &encoder->vui;
@@ -201,6 +206,43 @@ VkResult garnet_vt_record_h264_encode_pic(const struct garnet_video_device *devi
     memset(lists.RefPicList1, STD_VIDEO_H264_NO_REFERENCE_PICTURE, sizeof(lists.RefPicList1));
     if (!isIdr) lists.RefPicList0[0] = (uint8_t)pic->l0Slot;
     if (isB) lists.RefPicList1[0] = (uint8_t)pic->l1Slot;
+
+    /* For P-slices after a hierarchical B-pyramid, a higher-frame_num mid-ref B sits ahead of
+     * the previous anchor P in default RefPicList0 (sorted by descending frame_num). Emit explicit
+     * RPLM L0 to bind RefPicList0[0] to l0Slot, and MMCO op=1 to evict stale refs before the
+     * sliding window can drop prevAnchor out from under the next mini-GOP's leaf B-frames. */
+    StdVideoEncodeH264RefListModEntry modL0[1];
+    if (isP) {
+        const uint32_t l0Delta = (pic->frameNum - pic->dpbRefs[pic->l0Slot].FrameNum) & 0xFFu;
+        if (l0Delta == 0u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        if (l0Delta > 1u) {
+            modL0[0] = (StdVideoEncodeH264RefListModEntry){
+                .modification_of_pic_nums_idc = STD_VIDEO_H264_MODIFICATION_OF_PIC_NUMS_IDC_SHORT_TERM_SUBTRACT,
+                .abs_diff_pic_num_minus1 = (uint16_t)(l0Delta - 1u),
+            };
+            lists.flags.ref_pic_list_modification_flag_l0 = 1u;
+            lists.refList0ModOpCount = 1u;
+            lists.pRefList0ModOperations = modL0;
+        }
+    }
+    StdVideoEncodeH264RefPicMarkingEntry mmco[3];
+    if (!isIdr && pic->isReference && pic->unmarkCount > 0u) {
+        if (pic->unmarkCount > 2u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+        uint32_t opCount = 0u;
+        for (uint32_t i = 0u; i < pic->unmarkCount; ++i) {
+            const uint32_t diff = (pic->frameNum - pic->unmarkFrameNums[i]) & 0xFFu;
+            if (diff == 0u) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
+            mmco[opCount++] = (StdVideoEncodeH264RefPicMarkingEntry){
+                .memory_management_control_operation = STD_VIDEO_H264_MEM_MGMT_CONTROL_OP_UNMARK_SHORT_TERM,
+                .difference_of_pic_nums_minus1 = (uint16_t)(diff - 1u),
+            };
+        }
+        mmco[opCount++] = (StdVideoEncodeH264RefPicMarkingEntry){
+            .memory_management_control_operation = STD_VIDEO_H264_MEM_MGMT_CONTROL_OP_END,
+        };
+        lists.refPicMarkingOpCount = (uint8_t)opCount;
+        lists.pRefPicMarkingOperations = mmco;
+    }
 
     const StdVideoEncodeH264PictureInfo pictureInfo = {
         .flags = { .IdrPicFlag = isIdr ? 1u : 0u, .is_reference = pic->isReference ? 1u : 0u },

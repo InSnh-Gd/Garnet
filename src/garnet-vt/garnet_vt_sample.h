@@ -45,4 +45,5 @@ VkResult garnet_vt_record_h265_sample(const struct garnet_video_device *device, 
 VkResult garnet_vt_copy_av1_sample(CMSampleBufferRef sample, const struct garnet_vt_bitstream *bitstream,
                                    size_t *bytesOut);
 VkResult garnet_vt_create_encoded_sample(CMVideoFormatDescriptionRef format, const uint8_t *bitstream, size_t bytes,
-                                         const CMSampleTimingInfo *timing, bool sync, CMSampleBufferRef *sample);
+                                         const CMSampleTimingInfo *timing, bool sync, bool isReference,
+                                         bool earlierDisplayAllowed, CMSampleBufferRef *sample);

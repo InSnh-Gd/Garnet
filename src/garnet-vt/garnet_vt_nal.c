@@ -35,11 +35,13 @@ VkResult garnet_vt_pack_nal_sample(uint32_t codec, uint32_t lengthBytes, garnet_
         if (hevc) {
             if ((header[0] & 1u) || (header[1] >> 3) || !(header[1] & 7u)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
             const uint8_t type = header[0] >> 1;
-            if (type >= 35 && type <= 40) continue;
+            /* Skip in-band VPS(32)/SPS(33)/PPS(34) and delimiter/filler/SEI(35..40); Vulkan Video takes slices only. */
+            if (type >= 32 && type <= 40) continue;
             if (type > 9 && (type < 16 || type > 21)) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         } else {
             const uint8_t type = header[0] & 31u;
-            if (type == 6 || (type >= 9 && type <= 12)) continue;
+            /* Skip in-band SEI(6)/SPS(7)/PPS(8)/AUD(9)/EOS(10..11)/filler(12)/SPS_EXT(13); Vulkan Video takes slices only. */
+            if (type >= 6 && type <= 13) continue;
             if (type != 1 && type != 5) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
         }
         if (length == headerLength) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;

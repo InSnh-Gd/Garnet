@@ -109,6 +109,11 @@ static void emit_idr(struct garnet_vt_reorder_queue *q,
     q->hasAnchor = true;
     q->prevAnchorSlot = 0u;
     q->currAnchorSlot = 0u;
+    q->currAnchorFrameNum = 0u;
+    q->prevAnchorFrameNum = 0u;
+    q->hasPrevAnchor = false;
+    q->midRefFrameNum = 0u;
+    q->hasMidRef = false;
     q->gopDisplay = 1u;
     q->nextFrameNum = 1u;
 
@@ -156,11 +161,20 @@ static void emit_minigop(struct garnet_vt_reorder_queue *q,
         .h264FrameNum = anchorFrameNum,
         .h264IdrId = q->nextIdrId,
     };
+    if (!isAv1 && q->hasMidRef) {
+        pJob->h264UnmarkFrameNums[pJob->h264UnmarkCount++] = q->midRefFrameNum;
+        if (q->hasPrevAnchor)
+            pJob->h264UnmarkFrameNums[pJob->h264UnmarkCount++] = q->prevAnchorFrameNum;
+    }
 
     /* H.264 frame_num increments once after the reference P; non-ref B-frames share the next value. */
     const uint32_t bFrameNum = anchorFrameNum + 1u;
     q->prevAnchorSlot = l0;
     q->currAnchorSlot = setupAnchor;
+    q->prevAnchorFrameNum = q->currAnchorFrameNum;
+    q->hasPrevAnchor = true;
+    q->currAnchorFrameNum = anchorFrameNum;
+    q->hasMidRef = false;
     q->gopDisplay = anchorDisplay + 1u;
     q->nextFrameNum = bFrameNum;
 
@@ -181,6 +195,8 @@ static void emit_minigop(struct garnet_vt_reorder_queue *q,
             .h264FrameNum = bFrameNum,
             .h264IdrId = q->nextIdrId,
         };
+        q->midRefFrameNum = bFrameNum;
+        q->hasMidRef = true;
         const uint32_t leafFrameNum = bFrameNum + 1u;
         q->nextFrameNum = leafFrameNum;
 

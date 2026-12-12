@@ -382,8 +382,24 @@ VkResult garnet_vt_init_rate_control(struct garnet_vt_rate_control *control, con
     *control = (struct garnet_vt_rate_control){0};
     const uint64_t average = request->averageBitrate;
     if (request->constantBitrate && !average) return VK_ERROR_FEATURE_NOT_PRESENT;
-    const uint64_t peak = request->constantBitrate ? average :
-                          (request->maximumBitrate ? request->maximumBitrate : average);
+    uint64_t peak = 0;
+    if (request->constantBitrate) {
+        peak = average;
+    } else if (request->maximumBitrate) {
+        peak = request->maximumBitrate;
+    } else if (average) {
+        /* VideoToolbox AverageBitRate without ConstantBitRate/DataRateLimits is a soft VBR target;
+         * give VBR 1.5x peak headroom when supported so VCN 5.0 does not stuff frames with CBR filler NALs. */
+        if ((capabilities->rateControlModes & VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR) &&
+            average < capabilities->maxBitrate) {
+            const uint64_t headroom = average / 2u;
+            const uint64_t vbrPeak = (UINT64_MAX - average < headroom) ? capabilities->maxBitrate : average + headroom;
+            peak = vbrPeak <= capabilities->maxBitrate ? vbrPeak : capabilities->maxBitrate;
+            if (peak <= average) peak = average + 1u;
+        } else {
+            peak = average;
+        }
+    }
     const uint32_t fpsNumerator = request->frameRate.numerator, fpsDenominator = request->frameRate.denominator;
     if (peak && (!average || !fpsNumerator || !fpsDenominator || average > peak || peak > capabilities->maxBitrate ||
                  !capabilities->maxRateControlLayers)) return VK_ERROR_FEATURE_NOT_PRESENT;
