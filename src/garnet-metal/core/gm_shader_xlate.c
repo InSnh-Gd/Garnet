@@ -1528,7 +1528,7 @@ uint64_t gm_cache_effective_budget(bool is_ws, uint64_t free_bytes,
     return budget;
 }
 
-int gm_cache_mark_dir_hygiene(const char *dir) {
+int gm_cache_mark_dir_hygiene_ex(const char *dir, bool allow_xattr) {
     if (!dir || dir[0] != '/') return -EINVAL;
     struct stat st;
     if (lstat(dir, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return -ENOTDIR;
@@ -1538,14 +1538,22 @@ int gm_cache_mark_dir_hygiene(const char *dir) {
     int fd = open(marker, O_WRONLY | O_CREAT | O_NOFOLLOW, 0600);
     if (fd >= 0) close(fd);
 #ifdef __APPLE__
-    static const uint8_t kTmExcludePlist[] =
-        "bplist00_\x10\x11" "com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01"
-        "\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-        "\x00\x00\x00\x00\x00\x1c";
-    (void)setxattr(dir, "com.apple.metadata:com_apple_backup_excludeItem",
-                   kTmExcludePlist, sizeof(kTmExcludePlist) - 1u, 0, XATTR_NOFOLLOW);
+    if (allow_xattr) {
+        static const uint8_t kTmExcludePlist[] =
+            "bplist00_\x10\x11" "com.apple.backupd\x08\x00\x00\x00\x00\x00\x00\x01\x01"
+            "\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            "\x00\x00\x00\x00\x00\x1c";
+        (void)setxattr(dir, "com.apple.metadata:com_apple_backup_excludeItem",
+                       kTmExcludePlist, sizeof(kTmExcludePlist) - 1u, 0, XATTR_NOFOLLOW);
+    }
+#else
+    (void)allow_xattr;
 #endif
     return 0;
+}
+
+int gm_cache_mark_dir_hygiene(const char *dir) {
+    return gm_cache_mark_dir_hygiene_ex(dir, true);
 }
 
 int gm_cache_plan_tiers(bool is_ws, bool sandboxed, bool no_disk_cache,
@@ -1562,8 +1570,10 @@ int gm_cache_plan_tiers(bool is_ws, bool sandboxed, bool no_disk_cache,
 
     const char *prog = (prog_name && prog_name[0]) ? prog_name : "app";
     const char *ruuid = (radv_uuid8 && radv_uuid8[0]) ? radv_uuid8 : "default0";
-    snprintf(out->pipecache_ro_seed, sizeof(out->pipecache_ro_seed),
-             "/private/var/tmp/garnet-pipecache.bin");
+    if (!sandboxed) {
+        snprintf(out->pipecache_ro_seed, sizeof(out->pipecache_ro_seed),
+                 "/private/var/tmp/garnet-pipecache.bin");
+    }
 
     /* WindowServer MUST keep MESA_SHADER_CACHE_DISABLE=true (SIGBUS/ENOSPC safety). */
     if (is_ws) {
@@ -1631,7 +1641,7 @@ int gm_cache_plan_tiers(bool is_ws, bool sandboxed, bool no_disk_cache,
     }
 
     snprintf(out->cache_root, sizeof(out->cache_root), "%s", root);
-    (void)gm_cache_mark_dir_hygiene(out->cache_root);
+    (void)gm_cache_mark_dir_hygiene_ex(out->cache_root, !sandboxed);
 
     snprintf(out->xlate_parent, sizeof(out->xlate_parent), "%s/xlate-v4", root);
     if (gm_xlate_key_valid(xlate_key)) {

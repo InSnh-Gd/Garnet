@@ -1754,6 +1754,19 @@ static void test_oom_reclaim_helpers_and_free_poll_extra(void) {
     mock_vk_destroy(&mv);
 }
 
+static void test_azero_drain_deadline_helpers(void) {
+    assert(gm_azero_drain_budget_ns(true) == GM_AZERO_DRAIN_BUDGET_WS_NS);
+    assert(gm_azero_drain_budget_ns(false) == GM_AZERO_DRAIN_BUDGET_APP_NS);
+    assert(gm_azero_drain_budget_ns(true) < gm_azero_drain_budget_ns(false));
+
+    const uint64_t t0 = UINT64_C(100000000000);
+    const uint64_t dl = t0 + gm_azero_drain_budget_ns(true);
+    assert(gm_deadline_remaining_ns(t0, dl) == GM_AZERO_DRAIN_BUDGET_WS_NS);
+    assert(gm_deadline_remaining_ns(t0 + UINT64_C(1500000000), dl) == UINT64_C(3500000000));
+    assert(gm_deadline_remaining_ns(dl, dl) == 0ull);
+    assert(gm_deadline_remaining_ns(dl + 1ull, dl) == 0ull);
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_defaults_ws_and_killswitch();
@@ -1771,6 +1784,7 @@ int main(void) {
     test_managed_and_host_cached_fullbar_oom_fallback();
     test_v026_managed_6site_bda_stage_narrowing_and_vram_oom();
     test_managed_adaptive_readonly_compute_skip();
+    test_azero_drain_deadline_helpers();
     puts("PASS test-core-memory-managed");
     return 0;
 }

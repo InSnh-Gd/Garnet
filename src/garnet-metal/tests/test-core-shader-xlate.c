@@ -380,6 +380,7 @@ static void test_persistent_cache_tiers_pruning_and_eviction(void) {
     assert(strstr(app_plan.cache_root, "/Library/Caches/org.garnet") != NULL);
     assert(strstr(app_plan.radv_dir, "/radv-cache/radv1111") != NULL);
     assert(strcmp(app_plan.mesa_max_size, "2G") == 0);
+    assert(strcmp(app_plan.pipecache_ro_seed, "/private/var/tmp/garnet-pipecache.bin") == 0);
     char marker[320];
     snprintf(marker, sizeof(marker), "%s/.metadata_never_index", app_plan.cache_root);
     struct stat mst;
@@ -392,7 +393,7 @@ static void test_persistent_cache_tiers_pruning_and_eviction(void) {
     assert(sb_plan.effective_budget_bytes == GM_CACHE_CLAMP_APP_BYTES);
     assert(sb_plan.drop_n1_grace == true);
     assert(strcmp(sb_plan.mesa_max_size, "128M") == 0);
-    assert(strcmp(sb_plan.pipecache_ro_seed, "/private/var/tmp/garnet-pipecache.bin") == 0);
+    assert(sb_plan.pipecache_ro_seed[0] == '\0');
 
     gm_cache_tier_plan_t crit_plan;
     assert(gm_cache_plan_tiers(false, false, false, home_dir, uc_dir, NULL,

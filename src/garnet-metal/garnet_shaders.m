@@ -95,8 +95,14 @@ static char g_glirReflKey;
 @end
 
 GARNET_INTERNAL BOOL rdna4x_sandboxed(void) {
+    if (rdna4_is_ws()) return NO;
     const char *appContainer = getenv("APP_SANDBOX_CONTAINER_ID");
-    return (appContainer && appContainer[0]) ? YES : NO;
+    if (appContainer && appContainer[0]) return YES;
+#ifdef __APPLE__
+    extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
+    if (sandbox_check(getpid(), NULL, 0) > 0) return YES;
+#endif
+    return NO;
 }
 
 #define GM_LINK_MAX_DEPS 256u

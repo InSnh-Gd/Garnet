@@ -528,6 +528,27 @@ static void gm_darwin_init_grnt_tiers(void) {
 }
 #endif
 
+#ifdef __APPLE__
+extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
+#ifndef SANDBOX_FILTER_NONE
+#define SANDBOX_FILTER_NONE     0
+#endif
+#ifndef SANDBOX_FILTER_PATH
+#define SANDBOX_FILTER_PATH     1
+#endif
+#ifndef SANDBOX_CHECK_NO_REPORT
+#define SANDBOX_CHECK_NO_REPORT 0x40000000
+#endif
+static int gm_darwin_sandbox_check(void *ctx, const char *op, const char *path) {
+    (void)ctx;
+    if (!op) return sandbox_check(getpid(), NULL, SANDBOX_FILTER_NONE);
+    if (path && path[0]) {
+        return sandbox_check(getpid(), op, SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, path);
+    }
+    return sandbox_check(getpid(), op, SANDBOX_FILTER_NONE | SANDBOX_CHECK_NO_REPORT);
+}
+#endif
+
 static gm_platform_ops_t gm_default_platform(void) {
     gm_platform_ops_t ops = gm_platform_posix_default();
     ops.user_cache_dir_fn = gm_darwin_user_cache_dir;
@@ -535,6 +556,7 @@ static gm_platform_ops_t gm_default_platform(void) {
     ops.bundle_res_dir_fn = gm_darwin_bundle_res_dir;
     ops.dispatch_bg_fn = gm_darwin_dispatch_bg;
 #ifdef __APPLE__
+    ops.sandbox_check_fn = gm_darwin_sandbox_check;
     ops.query_bar0_bytes_fn = gm_darwin_query_bar0_bytes;
 #endif
     return ops;
@@ -1039,7 +1061,8 @@ GARNET_INTERNAL BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer 
         sr = vk->queue_submit(RDNA4R.q, 1u, &si, fence);
         rdna4_qunlock();
         if (sr == VK_SUCCESS) {
-            sr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, UINT64_C(10000000000));
+            const uint64_t waitBudgetNs = gm_azero_drain_budget_ns(rdna4_is_ws() ? true : false);
+            sr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, waitBudgetNs);
             if (sr != VK_SUCCESS) {
                 keepLeaked = YES;
                 if (unresolved) *unresolved = YES;
@@ -2377,7 +2400,7 @@ static void gm_open_radv_attempt(void) {
         uint8_t *blob = NULL;
         size_t blobLen = 0u;
         int loaded = gm_pipecache_load_blob(&RDNA4R.coreDev, RDNA4R.cachePlan.pipecache_path, &blob, &blobLen);
-        if (loaded != 0 && !rdna4_is_ws()) {
+        if (loaded != 0 && !rdna4_is_ws() && RDNA4R.cachePlan.pipecache_ro_seed[0]) {
             loaded = gm_pipecache_load_blob(&RDNA4R.coreDev, RDNA4R.cachePlan.pipecache_ro_seed, &blob, &blobLen);
             if (loaded == 0) {
                 RDNA4LOG("pipeline cache seeded read-only from %s", RDNA4R.cachePlan.pipecache_ro_seed);

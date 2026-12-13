@@ -567,6 +567,40 @@ static void test_hic_host_write_gl2_sync_tracking(void) {
     mock_vk_destroy(&mv);
 }
 
+static int fake_sandbox_deny_var_tmp_seed(void *ctx, const char *op, const char *path) {
+    (void)ctx;
+    if (op && strcmp(op, "file-read-data") == 0 &&
+        path && strcmp(path, "/private/var/tmp/garnet-pipecache.bin") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+static void test_sandboxed_pipecache_seed_skip(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* Unsandboxed process retains read-only /private/var/tmp/garnet-pipecache.bin seed path. */
+    gm_vk_device_t dev_open;
+    assert(gm_vk_device_open(&dev_open, &vk, &plat, false) == VK_SUCCESS);
+    assert(strcmp(dev_open.seed_path, "/private/var/tmp/garnet-pipecache.bin") == 0);
+    gm_vk_device_close(&dev_open);
+
+    /* Sandboxed process where Seatbelt denies file-read-data clears seed_path cleanly. */
+    plat.sandbox_check_fn = fake_sandbox_deny_var_tmp_seed;
+    gm_vk_device_t dev_sb;
+    assert(gm_vk_device_open(&dev_sb, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev_sb.seed_path[0] == '\0');
+    gm_vk_device_close(&dev_sb);
+
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_feature_negotiation_and_ws_isolation();
     test_pipecache_seatbelt_fsync_and_quarantine();
@@ -575,6 +609,7 @@ int main(void) {
     test_restored_extensions_and_spec_dependencies();
     test_bar0_sample_resolution_prefers_rebar_property();
     test_hic_host_write_gl2_sync_tracking();
+    test_sandboxed_pipecache_seed_skip();
     puts("PASS test-core-vk-device");
     return 0;
 }

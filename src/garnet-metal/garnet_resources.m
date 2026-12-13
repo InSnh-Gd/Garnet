@@ -150,11 +150,19 @@ static BOOL rdna4_azero_reap_locked(BOOL waitAll, BOOL waitOne, VkResult *faultO
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE || !vk->wait_for_fences) return NO;
 
+    /* Share one cumulative deadline across all queued slots so WindowServer drain
+     * never multiplies per-slot waits under g_azeroMu. */
+    const uint64_t deadlineNs = (waitAll || waitOne)
+        ? (rdna4_now() + gm_azero_drain_budget_ns(rdna4_is_ws() ? true : false))
+        : 0ull;
+
     BOOL reaped = NO;
     while (g_azeroCount > 0u) {
         RDNA4AsyncZeroSlot slot = g_azeroSlots[0];
         const BOOL shouldWait = waitAll || (waitOne && !reaped);
-        const uint64_t timeout = shouldWait ? UINT64_C(10000000000) : 0ull;
+        const uint64_t timeout = shouldWait
+            ? gm_deadline_remaining_ns(rdna4_now(), deadlineNs)
+            : 0ull;
         VkResult wr = vk->wait_for_fences(RDNA4R.dev, 1u, &slot.fence, VK_TRUE, timeout);
         if (wr == VK_TIMEOUT) {
             if (!shouldWait) break;

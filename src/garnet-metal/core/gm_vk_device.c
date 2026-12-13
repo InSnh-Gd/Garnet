@@ -682,7 +682,14 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
                      udir, is_ws ? "WindowServer" : "app");
         }
     }
-    snprintf(d->seed_path, sizeof(d->seed_path), "/private/var/tmp/garnet-pipecache.bin");
+    const bool seed_denied = (d->plat.sandbox_check_fn != NULL) &&
+        (d->plat.sandbox_check_fn(d->plat.ctx, "file-read-data",
+                                  "/private/var/tmp/garnet-pipecache.bin") != 0);
+    if (!seed_denied) {
+        snprintf(d->seed_path, sizeof(d->seed_path), "/private/var/tmp/garnet-pipecache.bin");
+    } else {
+        d->seed_path[0] = '\0';
+    }
 
     if (!is_ws && d->vk.radv_set_service_class)
         d->vk.radv_set_service_class("GarnetAccelerator");

@@ -24,6 +24,17 @@ extern "C" {
 #define GM_POOL_MAX_KEYS             64u
 #define GM_POOL_RETIRE_BACKLOG_CAP   (512ull << 20)
 #define GM_HEAP_SIZE_QUANTUM         (16ull << 10)
+#define GM_AZERO_DRAIN_BUDGET_WS_NS  UINT64_C(5000000000)
+#define GM_AZERO_DRAIN_BUDGET_APP_NS UINT64_C(10000000000)
+
+/* Single cumulative wait budget for async-zero draining and one-shot GPU waits. */
+static inline uint64_t gm_azero_drain_budget_ns(bool is_ws) {
+    return is_ws ? GM_AZERO_DRAIN_BUDGET_WS_NS : GM_AZERO_DRAIN_BUDGET_APP_NS;
+}
+
+static inline uint64_t gm_deadline_remaining_ns(uint64_t now_ns, uint64_t deadline_ns) {
+    return (now_ns < deadline_ns) ? (deadline_ns - now_ns) : 0ull;
+}
 
 /* Metal storage modes (matching MTLStorageMode). */
 enum {

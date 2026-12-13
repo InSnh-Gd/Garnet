@@ -363,6 +363,7 @@ int      gm_cache_plan_tiers(bool is_ws, bool sandboxed, bool no_disk_cache,
                              const char *user_mesa_max_override, uint64_t free_bytes,
                              gm_cache_tier_plan_t *out);
 int      gm_cache_mark_dir_hygiene(const char *dir);
+int      gm_cache_mark_dir_hygiene_ex(const char *dir, bool allow_xattr);
 bool     gm_cache_touch_on_hit(const char *path, uint64_t now_sec);
 uint32_t gm_cache_touch_render_pair(const char *dir, const char *sha, uint64_t now_sec);
 int      gm_cache_write_keymeta(const char *key_dir, const char *xl_uuid, const char *os_ver);
