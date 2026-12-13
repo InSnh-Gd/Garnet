@@ -69,4 +69,15 @@ inline uint32_t rearm_timer_us(uint32_t periodUs, bool hwActive, bool suppressed
 	return (hwActive && suppressedByHw) ? initial_timer_us(periodUs, true) : periodUs;
 }
 
+// Debounces closely spaced HW/SW or spurious VBL edges so IOFramebuffer never receives
+// two VBL callbacks closer than half a nominal refresh period (prevents WindowServer
+// "Invalid actual_host_time received from display" during HW/SW handoff or modeset).
+// Fails open on first tick, zero period, or monotonic clock regression.
+inline bool should_dispatch_vbl_edge(uint64_t nowNs, uint64_t lastDispatchedNs,
+                                     uint32_t periodUs) {
+	if (lastDispatchedNs == 0u || nowNs < lastDispatchedNs || periodUs == 0u) return true;
+	const uint64_t minGapNs = static_cast<uint64_t>(periodUs) * 500ULL;
+	return (nowNs - lastDispatchedNs) >= minGapNs;
+}
+
 }  // namespace rdna4vbl

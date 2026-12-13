@@ -392,6 +392,7 @@ private:
     // [15:0]=timingW, [31:16]=timingH, [47:32]=scaledW, [63:48]=scaledH (updated under fFbLock).
     alignas(8) volatile uint64_t fActiveModeDims { 0ull };
     uint64_t                    fLastHwVblNs    { 0ull };
+    uint64_t                    fLastVblDispatchNs { 0ull };
     uint32_t                    fVblInFlight    { 0u };
     uint32_t                    fConnectInFlight { 0u };
     uint32_t                    fHpdPendingSense { 1u };

@@ -108,6 +108,8 @@ void AMDGarnetPrimaryFramebuffer::teardownVblAndHpdTimers() {
         vblTarget = fVblSlot.target;
         fVblSlot = IrqSlot{};
         fHwVblArmed = false;
+        fLastHwVblNs = 0ull;
+        fLastVblDispatchNs = 0ull;
         IOLockUnlock(fVblLock);
     }
     if (fHpdLock) {
@@ -332,6 +334,7 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
     if (otg != __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE)) return;
 
     const uint64_t nowNs = fb_now_ns();
+    const uint32_t periodUs = __atomic_load_n(&fVblPeriodUs, __ATOMIC_ACQUIRE);
     IOFBInterruptProc proc = nullptr;
     OSObject *target = nullptr;
     void *ref = nullptr;
@@ -343,7 +346,9 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
         stormTripped = true;
     } else if (fHwVblArmed && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
         fLastHwVblNs = nowNs;
-        if (fVblSlot.used && fVblSlot.enabled && fVblSlot.proc) {
+        if (fVblSlot.used && fVblSlot.enabled && fVblSlot.proc &&
+            rdna4vbl::should_dispatch_vbl_edge(nowNs, fLastVblDispatchNs, periodUs)) {
+            fLastVblDispatchNs = nowNs;
             proc   = fVblSlot.proc;
             target = fVblSlot.target;
             ref    = fVblSlot.ref;
@@ -401,7 +406,9 @@ void AMDGarnetPrimaryFramebuffer::onVblTimer() {
     nextUs = rdna4vbl::rearm_timer_us(periodUs, hwActive, suppressed);
     if (!suppressed) {
         needAckRecover = hwActive;
-        if (fVblSlot.used && fVblSlot.enabled && fVblSlot.proc) {
+        if (fVblSlot.used && fVblSlot.enabled && fVblSlot.proc &&
+            rdna4vbl::should_dispatch_vbl_edge(nowNs, fLastVblDispatchNs, periodUs)) {
+            fLastVblDispatchNs = nowNs;
             proc   = fVblSlot.proc;
             target = fVblSlot.target;
             ref    = fVblSlot.ref;
@@ -810,6 +817,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::registerForInterruptType(IOSelect interrup
         fVblSlot.proc    = proc;
         fVblSlot.target  = target;
         fVblSlot.ref     = ref;
+        fLastVblDispatchNs = 0ull;
         *interruptRef    = &fVblSlot;
         needArmHw        = !fHwVblArmed && (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u);
         initUs           = vblInitialTimeoutUs();
@@ -825,6 +833,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::registerForInterruptType(IOSelect interrup
         }
         if (needArmHw) {
             syncHardwareVbl(true);
+            initUs = vblInitialTimeoutUs();
         }
         if (vblTimer) {
             (void)vblTimer->setTimeoutUS(initUs);
@@ -867,6 +876,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::unregisterInterrupt(void *interruptRef) {
         oldTarget = fVblSlot.target;
         fVblSlot = IrqSlot{};
         fHwVblArmed = false;
+        fLastHwVblNs = 0ull;
+        fLastVblDispatchNs = 0ull;
         if (fVblTimer) {
             vblTimer = fVblTimer;
             vblTimer->retain();

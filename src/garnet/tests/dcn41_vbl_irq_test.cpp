@@ -69,6 +69,27 @@ int main() {
 	reset_storm(g);
 	expect(!g.tripped && !record_irq(g, burstBase + 6000000000ULL), "reset clears storm guard");
 
+	// Cross-source VBL edge debounce across multiple refresh rates (60/100/160/240 Hz + VRR).
+	expect(should_dispatch_vbl_edge(10000000ULL, 0ULL, 16667u), "first VBL always dispatches");
+	expect(should_dispatch_vbl_edge(5000000ULL, 10000000ULL, 16667u), "clock regression fails open");
+	expect(should_dispatch_vbl_edge(10000100ULL, 10000000ULL, 0u), "zero period fails open");
+	// 60 Hz (16.667 ms -> 8.3335 ms min gap)
+	expect(!should_dispatch_vbl_edge(10600000ULL, 10000000ULL, 16667u), "60Hz 0.6ms collision suppressed");
+	expect(!should_dispatch_vbl_edge(17200000ULL, 10000000ULL, 16667u), "60Hz 7.2ms collision suppressed");
+	expect(should_dispatch_vbl_edge(18333500ULL, 10000000ULL, 16667u), "60Hz >= 0.5 frame allowed");
+	expect(should_dispatch_vbl_edge(26667000ULL, 10000000ULL, 16667u), "60Hz nominal frame allowed");
+	// 100 Hz (10.0 ms -> 5.0 ms min gap)
+	expect(!should_dispatch_vbl_edge(14999999ULL, 10000000ULL, 10000u), "100Hz < 5ms collision suppressed");
+	expect(should_dispatch_vbl_edge(15000000ULL, 10000000ULL, 10000u), "100Hz 5ms boundary allowed");
+	expect(should_dispatch_vbl_edge(20000000ULL, 10000000ULL, 10000u), "100Hz nominal frame allowed");
+	// 160 Hz (6.25 ms -> 3.125 ms min gap) and VRR slower frames
+	expect(!should_dispatch_vbl_edge(13000000ULL, 10000000ULL, 6250u), "160Hz 3.0ms collision suppressed");
+	expect(should_dispatch_vbl_edge(16250000ULL, 10000000ULL, 6250u), "160Hz nominal frame allowed");
+	expect(should_dispatch_vbl_edge(30833000ULL, 10000000ULL, 6250u), "160Hz VRR 48Hz frame allowed");
+	// 240 Hz (4.167 ms -> 2.0835 ms min gap)
+	expect(!should_dispatch_vbl_edge(12000000ULL, 10000000ULL, 4167u), "240Hz 2.0ms collision suppressed");
+	expect(should_dispatch_vbl_edge(14167000ULL, 10000000ULL, 4167u), "240Hz nominal frame allowed");
+
 	std::printf("dcn41_vbl_irq_test: %d checks, %d failed\n", gChecks, gFailures);
 	return gFailures ? 1 : 0;
 }
