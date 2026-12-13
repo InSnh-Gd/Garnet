@@ -131,6 +131,7 @@ typedef struct {
     uint32_t              sample_count;
     bool                  uses_gpl;
     bool                  async_pending;
+    bool                  is_render_fallback;
 } gm_render_pso_fast_t;
 
 typedef struct {
@@ -224,6 +225,9 @@ GM_HOT void *gm_render_pso_cache_lookup_retained(gm_pipeline_mgr_t *mgr,
                                                  const garnet_render_pso_key_t *key,
                                                  void (*retain_fn)(void *));
 void *gm_render_pso_cache_insert(gm_pipeline_mgr_t *mgr, const garnet_render_pso_key_t *key, void *val);
+bool  gm_render_pso_cache_admit(const gm_pipeline_mgr_t *mgr,
+                                bool is_render_fallback, bool is_tess, bool is_icb,
+                                bool has_vft, bool has_rt);
 
 /* Labeled compute PSO cache admission (excludes reflection/ICB/VFT/RT special cases). */
 bool  gm_comp_pso_cache_admit(const gm_pipeline_mgr_t *mgr,

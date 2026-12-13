@@ -3087,7 +3087,8 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
             fin.depth_clamp[1] = (float)_vp.zfar;
             memcpy(fin.blend_color, _blend, sizeof(fin.blend_color));
 
-            if (!gm_v4_bind_render_set0_dirty_ex(_cb, _dev, cmd, [_pso vkLayout], [_pso dsl:0u], [_pso pushDesc],
+            if (![_pso rdna4IsRenderFallback] &&
+                !gm_v4_bind_render_set0_dirty_ex(_cb, _dev, cmd, [_pso vkLayout], [_pso dsl:0u], [_pso pushDesc],
                                                  plan, &_pb->vslots, &_pb->fslots, &vin, &fin,
                                                  _vRt ? _vRt->as : NULL, _fRt ? _fRt->as : NULL,
                                                  _colorAttViews, &_dd, &_dc)) {

@@ -364,7 +364,7 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
                        options:(NSUInteger)options noFallback:(BOOL)nofb
                    variantJson:(NSData *)variantJson error:(NSError **)err {
     const BOOL forceLegacyRp = ((options & RDNA4_PSO_OPT_LEGACY_RP) != 0u) ? YES : NO;
-    const BOOL forceNoShaderObj =
+    BOOL forceNoShaderObj =
         (nofb || (options & (RDNA4_PSO_OPT_NO_SHADER_OBJ | RDNA4_PSO_OPT_SAMPLE_LOC | RDNA4_PSO_OPT_LEGACY_RP)) != 0u)
             ? YES : NO;
     self = [super init];
@@ -593,12 +593,38 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
         !(variantJson.length
             ? rdna4x_v5_translate_render_pair_variant(d, variantJson, &vsSpv, &fsSpv, &vsMetaData, &fsMetaData, err)
             : rdna4x_v4_translate_render_pair(d, &vsSpv, &fsSpv, &vsMetaData, &fsMetaData, err))) {
-        return nil;
+        const BOOL allowFallback =
+            !nofb && !isTessDesc && !_icb && !hasBinaryArchives && !variantJson.length &&
+            !(options & RDNA4_PIPELINE_OPT_FAIL_ON_ARCHIVE_MISS);
+        if (!allowFallback) {
+            return nil;
+        }
+        uint32_t *fbVs = NULL, *fbFs = NULL;
+        size_t fbVsWords = 0u, fbFsWords = 0u;
+        if (!gm_spv_fallback_module(GM_SPV_MODEL_VERTEX, &fbVs, &fbVsWords) ||
+            (_hasFrag && !gm_spv_fallback_module(GM_SPV_MODEL_FRAGMENT, &fbFs, &fbFsWords))) {
+            free(fbVs);
+            free(fbFs);
+            return nil;
+        }
+        vsSpv = [NSData dataWithBytesNoCopy:fbVs length:fbVsWords * sizeof(uint32_t) freeWhenDone:YES];
+        fsSpv = _hasFrag
+            ? [NSData dataWithBytesNoCopy:fbFs length:fbFsWords * sizeof(uint32_t) freeWhenDone:YES]
+            : nil;
+        vsMetaData = nil;
+        fsMetaData = nil;
+        _isRenderFallback = YES;
+        _fast.is_render_fallback = true;
+        cacheEligible = NO;
+        forceNoShaderObj = YES;
+        if (err) *err = nil;
     }
 
-    if (vsSpv && !(vsSpv = rdna4_storage_alpha_shader(vsSpv, err))) return nil;
-    if (fsSpv && !(fsSpv = rdna4_storage_alpha_shader(fsSpv, err))) return nil;
-    if (fsSpv && !(fsSpv = rdna4_fragment_attachment_exports(fsSpv, d.colorAttachments, err))) return nil;
+    if (!_isRenderFallback) {
+        if (vsSpv && !(vsSpv = rdna4_storage_alpha_shader(vsSpv, err))) return nil;
+        if (fsSpv && !(fsSpv = rdna4_storage_alpha_shader(fsSpv, err))) return nil;
+        if (fsSpv && !(fsSpv = rdna4_fragment_attachment_exports(fsSpv, d.colorAttachments, err))) return nil;
+    }
 
     if (!variantJson.length) {
         rdna4x_v5_parse_facts_from_meta(vsMetaData, &_v5Facts);
@@ -1637,7 +1663,8 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     }
 
 rpso_insert_cache:
-    if (cacheEligible && !baHit && !_isTess && !_icb && !hasVftMeta && !hasRenderRT) {
+    if (cacheEligible && !baHit &&
+        gm_render_pso_cache_admit(&RDNA4R.pipeMgr, _isRenderFallback, _isTess, _icb, hasVftMeta, hasRenderRT)) {
         void *evicted = gm_render_pso_cache_insert(&RDNA4R.pipeMgr, &key, (__bridge_retained void *)self);
         if (evicted) CFRelease(evicted);
     }
@@ -1895,7 +1922,7 @@ rpso_insert_cache:
 - (BOOL)rdna4HasFragment { return _hasFrag; }
 - (BOOL)rdna4HasDS { return _dsVk != VK_FORMAT_UNDEFINED; }
 - (BOOL)rdna4HasDepth { return (_dsAsp & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; }
-- (BOOL)rdna4IsRenderFallback { return NO; }
+- (BOOL)rdna4IsRenderFallback { return _isRenderFallback; }
 - (BOOL)rdna4IsMeshPipeline { return NO; }
 - (BOOL)rdna4IsTessellation { return _isTess; }
 - (const rdna4_tess_cfg_t *)tessCfg { return &_tessCfg; }

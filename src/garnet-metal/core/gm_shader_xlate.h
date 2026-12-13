@@ -139,6 +139,12 @@ struct rdna4x_v4_bind_plan;
 uint32_t gm_spv_readonly_compute_slots(const uint32_t *words, size_t bytes,
                                       const struct rdna4x_v4_bind_plan *plan);
 
+/* Minimal built-in SPIR-V 1.0 fallback module generator (zero inputs/descriptors). */
+#define GM_SPV_MODEL_VERTEX              0u
+#define GM_SPV_MODEL_FRAGMENT            4u
+#define GM_SPV_MODEL_GLCOMPUTE           5u
+bool gm_spv_fallback_module(uint32_t exec_model, uint32_t **out_words, size_t *out_word_count);
+
 /* ---- Tier-2 In-Memory Shader Cache ---- */
 typedef struct gm_mc_parsed_v4 gm_mc_parsed_v4_t;
 

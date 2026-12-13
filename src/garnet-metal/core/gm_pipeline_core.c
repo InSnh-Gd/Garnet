@@ -386,6 +386,14 @@ void *gm_render_pso_cache_insert(gm_pipeline_mgr_t *mgr, const garnet_render_pso
     return evicted;
 }
 
+bool gm_render_pso_cache_admit(const gm_pipeline_mgr_t *mgr,
+                               bool is_render_fallback, bool is_tess, bool is_icb,
+                               bool has_vft, bool has_rt) {
+    if (!mgr || !mgr->render_pso_cache_on) return false;
+    if (is_render_fallback || is_tess || is_icb || has_vft || has_rt) return false;
+    return true;
+}
+
 bool gm_comp_pso_cache_admit(const gm_pipeline_mgr_t *mgr,
                              bool wants_reflection, bool is_icb, bool has_vft, bool is_rt) {
     if (!mgr || !mgr->comp_pso_cache_on) return false;

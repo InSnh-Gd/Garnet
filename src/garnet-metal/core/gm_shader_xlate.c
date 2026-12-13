@@ -2079,3 +2079,80 @@ int gm_msl_cache_device_tag(uint32_t vendor_id, uint32_t device_id, uint32_t rev
                      vendor_id & 0xffffu, device_id & 0xffffu, revision_id & 0xffu, ov);
     return (n > 0 && (size_t)n < cap) ? 0 : -ENAMETOOLONG;
 }
+
+bool gm_spv_fallback_module(uint32_t exec_model, uint32_t **out_words, size_t *out_word_count) {
+    if (!out_words || !out_word_count) return false;
+    *out_words = NULL;
+    *out_word_count = 0u;
+
+    /* Minimal valid SPIR-V 1.0 ("main" = 0x6e69616du, 0x00000000u), zero inputs/descriptors. */
+    static const uint32_t kFallbackVs[] = {
+        0x07230203u, 0x00010000u, 0x00000000u, 14u, 0u,
+        (2u << 16) | 17u, 1u,                                   /* OpCapability Shader */
+        (3u << 16) | 14u, 0u, 1u,                               /* OpMemoryModel Logical GLSL450 */
+        (6u << 16) | 15u, 0u, 4u, 0x6e69616du, 0u, 9u,          /* OpEntryPoint Vertex %4 "main" %9 */
+        (4u << 16) | 71u, 9u, 11u, 0u,                          /* OpDecorate %9 BuiltIn Position */
+        (2u << 16) | 19u, 2u,                                   /* %2 = OpTypeVoid */
+        (3u << 16) | 33u, 3u, 2u,                               /* %3 = OpTypeFunction %2 */
+        (3u << 16) | 22u, 6u, 32u,                              /* %6 = OpTypeFloat 32 */
+        (4u << 16) | 23u, 7u, 6u, 4u,                           /* %7 = OpTypeVector %6 4 */
+        (4u << 16) | 32u, 8u, 3u, 7u,                           /* %8 = OpTypePointer Output %7 */
+        (4u << 16) | 59u, 8u, 9u, 3u,                           /* %9 = OpVariable %8 Output */
+        (4u << 16) | 43u, 6u, 10u, 0x00000000u,                 /* %10 = OpConstant %6 0.0 */
+        (4u << 16) | 43u, 6u, 11u, 0x3f800000u,                 /* %11 = OpConstant %6 1.0 */
+        (7u << 16) | 44u, 7u, 12u, 10u, 10u, 10u, 11u,          /* %12 = OpConstantComposite %7 (0,0,0,1) */
+        (5u << 16) | 54u, 2u, 4u, 0u, 3u,                       /* %4 = OpFunction %2 None %3 */
+        (2u << 16) | 248u, 5u,                                  /* %5 = OpLabel */
+        (3u << 16) | 62u, 9u, 12u,                              /* OpStore %9 %12 */
+        (1u << 16) | 253u,                                      /* OpReturn */
+        (1u << 16) | 56u,                                       /* OpFunctionEnd */
+    };
+    static const uint32_t kFallbackFs[] = {
+        0x07230203u, 0x00010000u, 0x00000000u, 6u, 0u,
+        (2u << 16) | 17u, 1u,                                   /* OpCapability Shader */
+        (3u << 16) | 14u, 0u, 1u,                               /* OpMemoryModel Logical GLSL450 */
+        (5u << 16) | 15u, 4u, 4u, 0x6e69616du, 0u,              /* OpEntryPoint Fragment %4 "main" */
+        (3u << 16) | 16u, 4u, 7u,                               /* OpExecutionMode %4 OriginUpperLeft */
+        (2u << 16) | 19u, 2u,                                   /* %2 = OpTypeVoid */
+        (3u << 16) | 33u, 3u, 2u,                               /* %3 = OpTypeFunction %2 */
+        (5u << 16) | 54u, 2u, 4u, 0u, 3u,                       /* %4 = OpFunction %2 None %3 */
+        (2u << 16) | 248u, 5u,                                  /* %5 = OpLabel */
+        (1u << 16) | 253u,                                      /* OpReturn */
+        (1u << 16) | 56u,                                       /* OpFunctionEnd */
+    };
+    static const uint32_t kFallbackCs[] = {
+        0x07230203u, 0x00010000u, 0x00000000u, 6u, 0u,
+        (2u << 16) | 17u, 1u,                                   /* OpCapability Shader */
+        (3u << 16) | 14u, 0u, 1u,                               /* OpMemoryModel Logical GLSL450 */
+        (5u << 16) | 15u, 5u, 4u, 0x6e69616du, 0u,              /* OpEntryPoint GLCompute %4 "main" */
+        (6u << 16) | 16u, 4u, 17u, 1u, 1u, 1u,                  /* OpExecutionMode %4 LocalSize 1 1 1 */
+        (2u << 16) | 19u, 2u,                                   /* %2 = OpTypeVoid */
+        (3u << 16) | 33u, 3u, 2u,                               /* %3 = OpTypeFunction %2 */
+        (5u << 16) | 54u, 2u, 4u, 0u, 3u,                       /* %4 = OpFunction %2 None %3 */
+        (2u << 16) | 248u, 5u,                                  /* %5 = OpLabel */
+        (1u << 16) | 253u,                                      /* OpReturn */
+        (1u << 16) | 56u,                                       /* OpFunctionEnd */
+    };
+
+    const uint32_t *src = NULL;
+    size_t count = 0u;
+    if (exec_model == GM_SPV_MODEL_VERTEX) {
+        src = kFallbackVs;
+        count = sizeof(kFallbackVs) / sizeof(kFallbackVs[0]);
+    } else if (exec_model == GM_SPV_MODEL_FRAGMENT) {
+        src = kFallbackFs;
+        count = sizeof(kFallbackFs) / sizeof(kFallbackFs[0]);
+    } else if (exec_model == GM_SPV_MODEL_GLCOMPUTE) {
+        src = kFallbackCs;
+        count = sizeof(kFallbackCs) / sizeof(kFallbackCs[0]);
+    } else {
+        return false;
+    }
+
+    uint32_t *copy = (uint32_t *)malloc(count * sizeof(uint32_t));
+    if (!copy) return false;
+    memcpy(copy, src, count * sizeof(uint32_t));
+    *out_words = copy;
+    *out_word_count = count;
+    return true;
+}
