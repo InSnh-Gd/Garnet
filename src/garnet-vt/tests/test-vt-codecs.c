@@ -3001,30 +3001,98 @@ static void test_inband_param_sets_and_h264_mmco_dpb(void) {
            VK_ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR);
 }
 
+static void test_presubmit_failure_dpb_mutation_matrix(void) {
+    /* HEVC: IRAP (16..21) and regular refs (1, 3, 5) mutate DPB; SLNR (0, 2, 4), RADL/RASL (6..9),
+     * and non-VCL (32..40) preserve DPB; malformed/truncated fail closed (true). */
+    const uint8_t hevcIdr[] = { 0, 0, 0, 1, (uint8_t)(19u << 1), 1u, 0xAA };
+    const uint8_t hevcCra[] = { 0, 0, 0, 1, (uint8_t)(21u << 1), 1u, 0xAA };
+    const uint8_t hevcTrailR[] = { 0, 0, 0, 1, (uint8_t)(1u << 1), 1u, 0xAA };
+    const uint8_t hevcTrailN[] = { 0, 0, 0, 1, (uint8_t)(0u << 1), 1u, 0xAA };
+    const uint8_t hevcRaslR[] = { 0, 0, 0, 1, (uint8_t)(9u << 1), 1u, 0xAA };
+    const uint8_t hevcRadlN[] = { 0, 0, 0, 1, (uint8_t)(6u << 1), 1u, 0xAA };
+    const uint8_t hevcSeiOnly[] = { 0, 0, 0, 1, (uint8_t)(39u << 1), 1u, 0xAA };
+    const uint8_t hevcTrunc[] = { 0, 0, 0, 1, (uint8_t)(1u << 1) };
+
+    assert(garnet_vt_annexb_mutates_dpb('hvc1', hevcIdr, sizeof(hevcIdr), 0u));
+    assert(garnet_vt_annexb_mutates_dpb('hvc1', hevcCra, sizeof(hevcCra), 0u));
+    assert(garnet_vt_annexb_mutates_dpb('hvc1', hevcTrailR, sizeof(hevcTrailR), 0u));
+    assert(!garnet_vt_annexb_mutates_dpb('hvc1', hevcTrailN, sizeof(hevcTrailN), 0u));
+    assert(!garnet_vt_annexb_mutates_dpb('hvc1', hevcRaslR, sizeof(hevcRaslR), 0u));
+    assert(!garnet_vt_annexb_mutates_dpb('hvc1', hevcRadlN, sizeof(hevcRadlN), 0u));
+    assert(!garnet_vt_annexb_mutates_dpb('hvc1', hevcSeiOnly, sizeof(hevcSeiOnly), 0u));
+    assert(garnet_vt_annexb_mutates_dpb('hvc1', hevcTrunc, sizeof(hevcTrunc), 0u));
+
+    /* HVCC length-prefixed (2-byte and 4-byte) */
+    const uint8_t hvccTrailR2[] = { 0, 3, (uint8_t)(1u << 1), 1u, 0xAA };
+    const uint8_t hvccTrailN4[] = { 0, 0, 0, 3, (uint8_t)(0u << 1), 1u, 0xAA };
+    assert(garnet_vt_annexb_mutates_dpb('hvc1', hvccTrailR2, sizeof(hvccTrailR2), 2u));
+    assert(!garnet_vt_annexb_mutates_dpb('hvc1', hvccTrailN4, sizeof(hvccTrailN4), 4u));
+
+    /* H.264: IDR (5) and ref slice (nri != 0) mutate DPB; non-ref (nri == 0) preserves DPB. */
+    const uint8_t avcIdr[] = { 0, 0, 1, 0x65, 0x88 };
+    const uint8_t avcRefP[] = { 0, 0, 1, 0x41, 0x9A };
+    const uint8_t avcNonRefB[] = { 0, 0, 1, 0x01, 0x9A };
+    const uint8_t avcBad[] = { 0, 0, 1, 0x81, 0x9A }; /* forbidden_zero_bit set */
+    assert(garnet_vt_annexb_mutates_dpb('avc1', avcIdr, sizeof(avcIdr), 0u));
+    assert(garnet_vt_annexb_mutates_dpb('avc1', avcRefP, sizeof(avcRefP), 0u));
+    assert(!garnet_vt_annexb_mutates_dpb('avc1', avcNonRefB, sizeof(avcNonRefB), 0u));
+    assert(garnet_vt_annexb_mutates_dpb('avc1', avcBad, sizeof(avcBad), 0u));
+
+    /* VP9 pre-submit failure decision and full DPB reset. */
+    struct garnet_vt_vp9_tu_result vp9NonRef = { .outputSlot = -1 };
+    assert(!garnet_vt_vp9_failure_mutates_dpb(&vp9NonRef, true, false));
+    assert(garnet_vt_vp9_failure_mutates_dpb(&vp9NonRef, false, false));
+    assert(garnet_vt_vp9_failure_mutates_dpb(&vp9NonRef, true, true));
+    struct garnet_vt_vp9_tu_result vp9Ref = { .dpbWrittenMask = 1u << 2, .outputSlot = 2 };
+    assert(garnet_vt_vp9_failure_mutates_dpb(&vp9Ref, true, false));
+    struct garnet_vt_vp9_dpb vp9Dpb;
+    memset(&vp9Dpb, 0x11, sizeof(vp9Dpb));
+    garnet_vt_vp9_dpb_reset(&vp9Dpb);
+    assert(!vp9Dpb.initialized && vp9Dpb.previous.slot == -1);
+    for (unsigned i = 0; i < STD_VIDEO_VP9_NUM_REF_FRAMES; ++i)
+        assert(vp9Dpb.references[i].slot == -1);
+
+    /* AV1 pre-submit failure decision and full DPB reset. */
+    struct garnet_vt_av1_tu_result av1ShowExisting = { .outputMirrorIndex = -1, .outputDpbSlot = -1 };
+    assert(!garnet_vt_av1_failure_mutates_dpb(&av1ShowExisting, true, false));
+    assert(garnet_vt_av1_failure_mutates_dpb(&av1ShowExisting, false, false));
+    assert(garnet_vt_av1_failure_mutates_dpb(&av1ShowExisting, true, true));
+    struct garnet_vt_av1_tu_result av1SeqChange = { .sequenceBytes = 12u, .outputMirrorIndex = -1, .outputDpbSlot = -1 };
+    assert(garnet_vt_av1_failure_mutates_dpb(&av1SeqChange, true, false));
+    struct garnet_vt_av1_dpb av1Dpb;
+    memset(&av1Dpb, 0x22, sizeof(av1Dpb));
+    garnet_vt_av1_dpb_reset(&av1Dpb);
+    assert(!av1Dpb.initialized);
+    for (unsigned i = 0; i < STD_VIDEO_AV1_NUM_REF_FRAMES; ++i)
+        assert(av1Dpb.map[i] == UINT8_MAX && av1Dpb.mirrorMap[i] == UINT8_MAX);
+}
+
 int main(void) {
     test_h264_vui_hrd_and_scaling();
-    puts("PASS 1/11 H.264 VUI HRD and custom scaling matrices");
+    puts("PASS 1/12 H.264 VUI HRD and custom scaling matrices");
     test_h264_multi_sps_pps();
-    puts("PASS 2/11 H.264 multi-SPS/PPS and slice selection");
+    puts("PASS 2/12 H.264 multi-SPS/PPS and slice selection");
     test_hevc_hrd_and_scaling();
-    puts("PASS 3/11 HEVC VPS/VUI HRD and custom scaling lists");
+    puts("PASS 3/12 HEVC VPS/VUI HRD and custom scaling lists");
     test_hevc_ltr_and_multi_param_sets();
-    puts("PASS 4/11 HEVC LTR and multi-VPS/SPS/PPS");
+    puts("PASS 4/12 HEVC LTR and multi-VPS/SPS/PPS");
     test_vp9_dynamic_resize();
-    puts("PASS 5/11 VP9 dynamic resolution change and atomic session resize");
+    puts("PASS 5/12 VP9 dynamic resolution change and atomic session resize");
     test_av1_dynamic_resize();
-    puts("PASS 6/11 AV1 dynamic resolution change, RPR, and atomic session resize");
+    puts("PASS 6/12 AV1 dynamic resolution change, RPR, and atomic session resize");
     test_encoder_profile_level_and_helpers();
     test_encoder_vui_entropy_and_dynamic_rate();
-    puts("PASS 7/11 Encoder ProfileLevel, GOP, Quality, dynamic rate control, VUI/color, 420f/xf20, staging");
+    puts("PASS 7/12 Encoder ProfileLevel, GOP, Quality, dynamic rate control, VUI/color, 420f/xf20, staging");
     test_encoder_min_extent_rgba_and_bframe_reorder();
-    puts("PASS 8/11 Encoder minCodedExtent crop, RGBA pitch, H.264/HEVC/AV1 B-frame & pyramid reorder");
+    puts("PASS 8/12 Encoder minCodedExtent crop, RGBA pitch, H.264/HEVC/AV1 B-frame & pyramid reorder");
     test_vcn5_jpeg_parser_planner_and_fuzz();
-    puts("PASS 9/11 VCN 5.0 JPEG baseline parser, chroma layouts, Annex K DHT, IB planner, and fuzz sweep");
+    puts("PASS 9/12 VCN 5.0 JPEG baseline parser, chroma layouts, Annex K DHT, IB planner, and fuzz sweep");
     test_native_dpb_planners_multi_idr_and_show_existing();
-    puts("PASS 10/11 Native DPB planners: multi-IDR reset, AV1 hidden/show_existing_frame/resize, H.264 stale-slot pruning");
+    puts("PASS 10/12 Native DPB planners: multi-IDR reset, AV1 hidden/show_existing_frame/resize, H.264 stale-slot pruning");
     test_inband_param_sets_and_h264_mmco_dpb();
-    puts("PASS 11/11 In-band H.264/HEVC parameter set skipping and H.264 adaptive MMCO vs sliding-window DPB");
-    puts("ALL 11/11 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
+    puts("PASS 11/12 In-band H.264/HEVC parameter set skipping and H.264 adaptive MMCO vs sliding-window DPB");
+    test_presubmit_failure_dpb_mutation_matrix();
+    puts("PASS 12/12 Pre-submit failure DPB mutation matrix and reset invariants across H.264/HEVC/VP9/AV1");
+    puts("ALL 12/12 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
     return 0;
 }

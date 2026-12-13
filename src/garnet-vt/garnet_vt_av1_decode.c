@@ -1263,6 +1263,19 @@ void garnet_vt_av1_dpb_clear_mask(struct garnet_vt_av1_dpb *dpb, uint16_t slotMa
     }
 }
 
+void garnet_vt_av1_dpb_reset(struct garnet_vt_av1_dpb *dpb) {
+    if (!dpb) return;
+    *dpb = (struct garnet_vt_av1_dpb){0};
+    memset(dpb->map, 0xFF, sizeof(dpb->map));
+    memset(dpb->mirrorMap, 0xFF, sizeof(dpb->mirrorMap));
+}
+
+bool garnet_vt_av1_failure_mutates_dpb(const struct garnet_vt_av1_tu_result *summary, bool inspected, bool partialFlushed) {
+    if (!inspected || partialFlushed || !summary) return true;
+    return summary->keyReset || summary->dpbWrittenMask != 0u || summary->requiresSessionResize ||
+           summary->sequenceBytes != 0u;
+}
+
 static VkResult av1_finalize_native_plan(const struct garnet_vt_av1_parameters *active,
                                          const struct av1_frame *current,
                                          struct garnet_vt_av1_dpb *working,

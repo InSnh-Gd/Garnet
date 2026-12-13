@@ -1482,7 +1482,10 @@ IOReturn n1c_query_info(const N1cRef &ref, rdna4n_info *o, uint64_t *chipInfo) {
     o->vram_hi_total  = gmc.vram_alloc_hi.size();
     o->vram_hi_free   = hiFree;
     o->gtt_cap        = gttLim.cap;
-    o->gtt_used       = s->gttBytes;
+    {
+        ScopedLock pool(gVramPoolLock);
+        o->gtt_used = rdna4native::g2::gtt_reported_used(gSysHeldBytes, gSysPendingBytes, gttLim.cap);
+    }
     o->gtt_max_bo     = gttLim.maxBo;
     o->pt_cap         = kPtCap;
     o->pt_used        = static_cast<uint64_t>(s->ptPages) * kPage;

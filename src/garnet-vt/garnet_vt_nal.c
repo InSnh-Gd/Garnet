@@ -2,6 +2,143 @@
 
 #include <string.h>
 
+size_t garnet_vt_h26x_max_packed_bytes(size_t sampleBytes, uint32_t lengthBytes, VkDeviceSize alignment) {
+    if (!sampleBytes) return 0;
+    size_t extra = 0;
+    if (lengthBytes == 1u) {
+        const size_t nals = sampleBytes / 2u + (sampleBytes & 1u);
+        extra = nals <= SIZE_MAX / 3u ? nals * 3u : SIZE_MAX;
+    } else if (lengthBytes == 2u) {
+        const size_t nals = sampleBytes / 3u + ((sampleBytes % 3u) != 0u);
+        extra = nals <= SIZE_MAX / 2u ? nals * 2u : SIZE_MAX;
+    } else if (lengthBytes != 4u) {
+        extra = sampleBytes;
+    }
+    size_t total = (extra > SIZE_MAX - sampleBytes) ? SIZE_MAX : (sampleBytes + extra);
+    if (alignment > 1u) {
+        const size_t a = alignment > SIZE_MAX ? SIZE_MAX : (size_t)alignment;
+        if (total <= SIZE_MAX - (a - 1u)) total = ((total + a - 1u) / a) * a;
+        else total = SIZE_MAX;
+    }
+    return total;
+}
+
+static bool nal_header_mutates_dpb(bool hevc, const uint8_t *header, size_t headerLen, bool *malformedOut) {
+    if (headerLen < (hevc ? 2u : 1u) || (header[0] & 0x80u)) {
+        *malformedOut = true;
+        return true;
+    }
+    if (hevc) {
+        if ((header[0] & 1u) || (header[1] >> 3) || !(header[1] & 7u)) {
+            *malformedOut = true;
+            return true;
+        }
+        const uint8_t type = header[0] >> 1;
+        if (type >= 32u) return false;
+        /* IRAP (BLA/IDR/CRA: 16..21) and regular reference slices (TRAIL_R=1, TSA_R=3, STSA_R=5)
+         * mutate DPB state. Even SLNR (0, 2, 4) and RADL/RASL (6..9) do not invalidate trailing refs. */
+        if (type >= 16u && type <= 21u) return true;
+        if (type < 6u) return (type & 1u) != 0u;
+        if (type <= 9u) return false;
+        *malformedOut = true;
+        return true;
+    }
+    const uint8_t type = header[0] & 31u;
+    const uint8_t nri = (header[0] >> 5) & 3u;
+    if (type >= 6u && type <= 13u) return false;
+    if (type == 5u) return true;
+    if (type >= 1u && type <= 4u) return nri != 0u;
+    *malformedOut = true;
+    return true;
+}
+
+bool garnet_vt_nal_sample_mutates_dpb(uint32_t codec, uint32_t lengthBytes, garnet_vt_sample_reader readSample,
+                                      const void *sample, size_t sampleBytes) {
+    if ((codec != 'avc1' && codec != 'hvc1') || !readSample || !sample || !sampleBytes ||
+        (lengthBytes != 1u && lengthBytes != 2u && lengthBytes != 4u))
+        return true;
+    const bool hevc = (codec == 'hvc1');
+    const size_t headerLen = hevc ? 2u : 1u;
+    for (size_t offset = 0; offset < sampleBytes;) {
+        uint8_t prefix[4];
+        if (sampleBytes - offset < lengthBytes || !readSample(sample, offset, prefix, lengthBytes))
+            return true;
+        uint32_t length = 0;
+        for (uint32_t i = 0; i < lengthBytes; ++i) length = (length << 8) | prefix[i];
+        offset += lengthBytes;
+        uint8_t header[2];
+        if (length < headerLen || length > sampleBytes - offset ||
+            !readSample(sample, offset, header, headerLen))
+            return true;
+        bool malformed = false;
+        if (nal_header_mutates_dpb(hevc, header, headerLen, &malformed) || malformed)
+            return true;
+        offset += length;
+    }
+    return false;
+}
+
+struct nal_mem_slice {
+    const uint8_t *data;
+    size_t bytes;
+};
+
+static bool read_mem_slice(const void *ctx, size_t offset, void *output, size_t length) {
+    const struct nal_mem_slice *slice = ctx;
+    if (offset > slice->bytes || length > slice->bytes - offset) return false;
+    memcpy(output, slice->data + offset, length);
+    return true;
+}
+
+bool garnet_vt_annexb_mutates_dpb(uint32_t codec, const uint8_t *data, size_t bytes, uint32_t nalLengthSize) {
+    if ((codec != 'avc1' && codec != 'hvc1') || !data || !bytes) return true;
+    if (nalLengthSize) {
+        const struct nal_mem_slice slice = { .data = data, .bytes = bytes };
+        return garnet_vt_nal_sample_mutates_dpb(codec, nalLengthSize, read_mem_slice, &slice, bytes);
+    }
+    const bool hevc = (codec == 'hvc1');
+    const size_t headerLen = hevc ? 2u : 1u;
+    size_t pos = 0;
+    bool sawAny = false;
+    while (pos < bytes) {
+        size_t zeros = 0;
+        while (pos < bytes) {
+            if (data[pos] == 0u) {
+                ++zeros;
+                ++pos;
+            } else if (data[pos] == 1u && zeros >= 2u) {
+                ++pos;
+                break;
+            } else {
+                zeros = 0;
+                ++pos;
+            }
+        }
+        if (pos >= bytes) break;
+        const size_t nalStart = pos;
+        zeros = 0;
+        while (pos < bytes) {
+            if (data[pos] == 0u) {
+                ++zeros;
+                ++pos;
+            } else if (data[pos] == 1u && zeros >= 2u) {
+                pos -= zeros;
+                break;
+            } else {
+                zeros = 0;
+                ++pos;
+            }
+        }
+        const size_t nalLen = pos - nalStart;
+        if (nalLen < headerLen) return true;
+        sawAny = true;
+        bool malformed = false;
+        if (nal_header_mutates_dpb(hevc, data + nalStart, headerLen, &malformed) || malformed)
+            return true;
+    }
+    return !sawAny;
+}
+
 VkResult garnet_vt_pack_nal_sample(uint32_t codec, uint32_t lengthBytes, garnet_vt_sample_reader readSample, const void *sample,
                                    size_t sampleBytes, uint8_t *bitstream, size_t capacity,
                                    uint32_t *sliceOffsets, uint32_t maxSlices, size_t *bytesWritten,

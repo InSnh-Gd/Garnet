@@ -131,6 +131,11 @@ constexpr uint64_t host_effective_cap(uint64_t physMemBytes) {
     return physMemBytes == 0ull ? kSysGlobalCap : host_sys_cap(physMemBytes);
 }
 
+constexpr uint64_t gtt_reported_used(uint64_t held, uint64_t pending, uint64_t cap) {
+    const uint64_t used = sat_add(held, pending);
+    return used < cap ? used : cap;
+}
+
 constexpr bool host_reserve_ok(uint64_t held, uint64_t pending, uint64_t add, uint64_t cap) {
     if (add == 0ull) return true;
     const uint64_t used = sat_add(held, pending);

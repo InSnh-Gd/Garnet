@@ -113,6 +113,12 @@ void garnet_vt_destroy_commands(const struct garnet_video_device *device, struct
 VkResult garnet_vt_create_session(const struct garnet_video_device *device, const VkVideoSessionCreateInfoKHR *info,
                                  const void *codecParameters, struct garnet_vt_session *session);
 void garnet_vt_destroy_session(const struct garnet_video_device *device, struct garnet_vt_session *session);
+uint32_t garnet_vt_rank_host_memory_types(const VkPhysicalDeviceMemoryProperties *props,
+                                          uint32_t memoryTypeBits, bool preferDeviceLocal,
+                                          uint32_t outTypes[VK_MAX_MEMORY_TYPES]);
+uint32_t garnet_vt_rank_session_memory_types(const VkPhysicalDeviceMemoryProperties *props,
+                                             uint32_t memoryTypeBits,
+                                             uint32_t outTypes[VK_MAX_MEMORY_TYPES]);
 VkResult garnet_vt_create_bitstream(const struct garnet_video_device *device, const struct garnet_vt_session *session,
                                     const VkVideoProfileInfoKHR *profile, size_t bytes, struct garnet_vt_bitstream *bitstream);
 void garnet_vt_destroy_bitstream(const struct garnet_video_device *device, struct garnet_vt_bitstream *bitstream);

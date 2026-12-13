@@ -645,18 +645,45 @@ VkResult garnet_vt_create_session(const struct garnet_video_device *device, cons
         memory[index].sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR;
     result = requirements(logical, handle, &count, memory);
     if (result != VK_SUCCESS) goto done;
+    PFN_vkGetPhysicalDeviceMemoryProperties getTypes = device->getInstanceProcAddr
+        ? (PFN_vkGetPhysicalDeviceMemoryProperties)device->getInstanceProcAddr(
+              device->instance, "vkGetPhysicalDeviceMemoryProperties")
+        : NULL;
+    VkPhysicalDeviceMemoryProperties memProps;
+    const bool haveProps = getTypes && device->physicalDevice;
+    if (haveProps) getTypes(device->physicalDevice, &memProps);
     for (uint32_t index = 0; index < count; ++index) {
         const VkMemoryRequirements *need = &memory[index].memoryRequirements;
         if (!need->memoryTypeBits || !need->size) {
             result = VK_ERROR_INITIALIZATION_FAILED;
             goto done;
         }
-        const VkMemoryAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .allocationSize = need->size, .memoryTypeIndex = (uint32_t)__builtin_ctz(need->memoryTypeBits) };
+        uint32_t ranked[VK_MAX_MEMORY_TYPES];
+        uint32_t rankedCount = 0;
+        if (haveProps) {
+            rankedCount = garnet_vt_rank_session_memory_types(&memProps, need->memoryTypeBits, ranked);
+        } else {
+            for (uint32_t bit = 0; bit < VK_MAX_MEMORY_TYPES; ++bit) {
+                if (need->memoryTypeBits & (1u << bit)) ranked[rankedCount++] = bit;
+            }
+        }
+        if (!rankedCount) {
+            result = VK_ERROR_FEATURE_NOT_PRESENT;
+            goto done;
+        }
         VkBindVideoSessionMemoryInfoKHR *binding = &session->bindings[index];
         *binding = (VkBindVideoSessionMemoryInfoKHR){ .sType = VK_STRUCTURE_TYPE_BIND_VIDEO_SESSION_MEMORY_INFO_KHR,
             .memoryBindIndex = memory[index].memoryBindIndex, .memorySize = need->size };
-        result = allocate(logical, &allocation, NULL, &binding->memory);
+        result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        for (uint32_t attempt = 0; attempt < rankedCount; ++attempt) {
+            const VkMemoryAllocateInfo allocation = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize = need->size,
+                .memoryTypeIndex = ranked[attempt],
+            };
+            result = allocate(logical, &allocation, NULL, &binding->memory);
+            if (result == VK_SUCCESS) break;
+        }
         if (result != VK_SUCCESS) goto done;
         ++session->bindingCount;
     }
@@ -722,6 +749,71 @@ static bool has_codec_picture(const VkBaseInStructure *chain, VkVideoCodecOperat
     return false;
 }
 
+static bool props_have_full_bar_visible_vram(const VkPhysicalDeviceMemoryProperties *props) {
+    if (!props) return false;
+    const VkMemoryPropertyFlags visVram = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    const uint32_t typeCount = props->memoryTypeCount < VK_MAX_MEMORY_TYPES ? props->memoryTypeCount : VK_MAX_MEMORY_TYPES;
+    const uint32_t heapCount = props->memoryHeapCount < VK_MAX_MEMORY_HEAPS ? props->memoryHeapCount : VK_MAX_MEMORY_HEAPS;
+    for (uint32_t i = 0; i < typeCount; ++i) {
+        const VkMemoryType t = props->memoryTypes[i];
+        if ((t.propertyFlags & visVram) == visVram && t.heapIndex < heapCount &&
+            props->memoryHeaps[t.heapIndex].size > (1ull << 30)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t garnet_vt_rank_host_memory_types(const VkPhysicalDeviceMemoryProperties *props,
+                                          uint32_t memoryTypeBits, bool preferDeviceLocal,
+                                          uint32_t outTypes[VK_MAX_MEMORY_TYPES]) {
+    if (!props || !outTypes || !memoryTypeBits) return 0;
+    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const uint32_t typeCount = props->memoryTypeCount < VK_MAX_MEMORY_TYPES ? props->memoryTypeCount : VK_MAX_MEMORY_TYPES;
+    const bool useVisVramFirst = preferDeviceLocal && props_have_full_bar_visible_vram(props);
+    uint32_t out = 0;
+    for (uint32_t tier = 0; tier < 3u; ++tier) {
+        for (uint32_t i = 0; i < typeCount; ++i) {
+            if (!(memoryTypeBits & (1u << i))) continue;
+            const VkMemoryPropertyFlags flags = props->memoryTypes[i].propertyFlags;
+            if ((flags & host) != host) continue;
+            const bool isDevLocal = (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+            const bool isCached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+            uint32_t matchTier;
+            if (useVisVramFirst) {
+                matchTier = isDevLocal ? 0u : (!isCached ? 1u : 2u);
+            } else {
+                matchTier = (!isDevLocal && isCached) ? 0u : (!isDevLocal ? 1u : 2u);
+            }
+            if (matchTier == tier) outTypes[out++] = i;
+        }
+    }
+    return out;
+}
+
+uint32_t garnet_vt_rank_session_memory_types(const VkPhysicalDeviceMemoryProperties *props,
+                                             uint32_t memoryTypeBits,
+                                             uint32_t outTypes[VK_MAX_MEMORY_TYPES]) {
+    if (!props || !outTypes || !memoryTypeBits) return 0;
+    const uint32_t typeCount = props->memoryTypeCount < VK_MAX_MEMORY_TYPES ? props->memoryTypeCount : VK_MAX_MEMORY_TYPES;
+    const bool fullBar = props_have_full_bar_visible_vram(props);
+    uint32_t out = 0;
+    for (uint32_t tier = 0; tier < 3u; ++tier) {
+        for (uint32_t i = 0; i < typeCount; ++i) {
+            if (!(memoryTypeBits & (1u << i))) continue;
+            const VkMemoryPropertyFlags flags = props->memoryTypes[i].propertyFlags;
+            const bool isDevLocal = (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+            const bool isHostVis = (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+            uint32_t matchTier;
+            if (isDevLocal && !isHostVis) matchTier = 0u;
+            else if (isDevLocal) matchTier = fullBar ? 1u : 2u;
+            else matchTier = fullBar ? 2u : 1u;
+            if (matchTier == tier) outTypes[out++] = i;
+        }
+    }
+    return out;
+}
+
 void garnet_vt_destroy_bitstream(const struct garnet_video_device *device, struct garnet_vt_bitstream *bitstream) {
     if (bitstream->mapping) DeviceProc(vkUnmapMemory)(device->device, bitstream->memory);
     if (bitstream->buffer) DeviceProc(vkDestroyBuffer)(device->device, bitstream->buffer, NULL);
@@ -748,10 +840,11 @@ VkResult garnet_vt_create_bitstream(const struct garnet_video_device *device, co
     if (!create || !requirements || !allocate || !bind || !map || !getTypes || !DeviceProc(vkDestroyBuffer) ||
         !DeviceProc(vkUnmapMemory) || !DeviceProc(vkFreeMemory)) return VK_ERROR_FEATURE_NOT_PRESENT;
 
+    const bool encode = is_encode(session->operation);
     const VkVideoProfileListInfoKHR profiles = { .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR,
         .profileCount = 1, .pProfiles = profile };
     const VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &profiles, .size = size,
-        .usage = is_encode(session->operation) ? VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR : VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR };
+        .usage = encode ? VK_BUFFER_USAGE_VIDEO_ENCODE_DST_BIT_KHR : VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR };
     VkResult result = create(device->device, &info, NULL, &bitstream->buffer);
     if (result != VK_SUCCESS) return result;
     const VkBufferMemoryRequirementsInfo2 query = { .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2,
@@ -761,19 +854,22 @@ VkResult garnet_vt_create_bitstream(const struct garnet_video_device *device, co
     requirements(device->device, &query, &req);
     VkPhysicalDeviceMemoryProperties types;
     getTypes(device->physicalDevice, &types);
-    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    uint32_t type = 0;
-    while (type < types.memoryTypeCount && (!(req.memoryRequirements.memoryTypeBits & (1u << type)) ||
-           (types.memoryTypes[type].propertyFlags & host) != host)) ++type;
-    if (type == types.memoryTypeCount || req.memoryRequirements.size < size) {
+    uint32_t ranked[VK_MAX_MEMORY_TYPES];
+    const uint32_t rankedCount = garnet_vt_rank_host_memory_types(
+        &types, req.memoryRequirements.memoryTypeBits, !encode, ranked);
+    if (!rankedCount || req.memoryRequirements.size < size) {
         result = VK_ERROR_FEATURE_NOT_PRESENT;
     } else {
         const VkMemoryDedicatedAllocateInfo target = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
             .buffer = bitstream->buffer };
-        const VkMemoryAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-            .pNext = dedicated.requiresDedicatedAllocation ? &target : NULL,
-            .allocationSize = req.memoryRequirements.size, .memoryTypeIndex = type };
-        result = allocate(device->device, &allocation, NULL, &bitstream->memory);
+        result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        for (uint32_t attempt = 0; attempt < rankedCount; ++attempt) {
+            const VkMemoryAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .pNext = dedicated.requiresDedicatedAllocation ? &target : NULL,
+                .allocationSize = req.memoryRequirements.size, .memoryTypeIndex = ranked[attempt] };
+            result = allocate(device->device, &allocation, NULL, &bitstream->memory);
+            if (result == VK_SUCCESS) break;
+        }
         if (result == VK_SUCCESS) result = bind(device->device, bitstream->buffer, bitstream->memory, 0);
         if (result == VK_SUCCESS) result = map(device->device, bitstream->memory, 0, size, 0, &bitstream->mapping);
     }

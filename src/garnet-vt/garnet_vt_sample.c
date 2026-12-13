@@ -183,6 +183,44 @@ size_t garnet_vt_sample_length(CMSampleBufferRef sample) {
     return bytes;
 }
 
+size_t garnet_vt_sample_bitstream_bytes(CMSampleBufferRef sample, VkDeviceSize alignment) {
+    const size_t bytes = garnet_vt_sample_length(sample);
+    if (!bytes) return 0;
+    CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
+    int lengthBytes = 4;
+    if (format) {
+        const FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
+        if (codec == kCMVideoCodecType_H264) {
+            if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, NULL, &lengthBytes))
+                lengthBytes = 0;
+        } else if (codec == kCMVideoCodecType_HEVC) {
+            if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, NULL, &lengthBytes))
+                lengthBytes = 0;
+        }
+    }
+    return garnet_vt_h26x_max_packed_bytes(bytes, lengthBytes > 0 ? (uint32_t)lengthBytes : 0u, alignment);
+}
+
+bool garnet_vt_h26x_sample_mutates_dpb(CMSampleBufferRef sample) {
+    CMFormatDescriptionRef format = NULL;
+    CMBlockBufferRef data = NULL;
+    size_t sampleBytes = 0;
+    if (clear_video_sample(sample, &format, &data, &sampleBytes) != VK_SUCCESS)
+        return true;
+    const FourCharCode codec = CMFormatDescriptionGetMediaSubType(format);
+    int lengthBytes = 0;
+    OSStatus status;
+    if (codec == kCMVideoCodecType_H264) {
+        status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, NULL, &lengthBytes);
+    } else if (codec == kCMVideoCodecType_HEVC) {
+        status = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, NULL, &lengthBytes);
+    } else {
+        return true;
+    }
+    if (status || lengthBytes <= 0) return true;
+    return garnet_vt_nal_sample_mutates_dpb(codec, (uint32_t)lengthBytes, read_sample_block, data, sampleBytes);
+}
+
 VkResult garnet_vt_pack_h26x_sample(CMSampleBufferRef sample, uint8_t *bitstream, size_t capacity,
                                     uint32_t *sliceOffsets, uint32_t maxSlices, size_t *bytesWritten,
                                     uint32_t *sliceCount) {

@@ -4,10 +4,13 @@
 #include "garnet_video_device.h"
 #include "garnet_vt_surface_layout.h"
 
-#define GARNET_VT_IMPORT_SLOTS  24u
+#define GARNET_VT_IMPORT_SLOTS          24u
 /* Fits a full 24-surface 4K 10-bit P010 ('x420', ~25-26 MiB/surface) reorder + display pool
  * without per-frame LRU eviction / n1c_bo_free own_wait thrashing. */
-#define GARNET_VT_IMPORT_BUDGET (768ull << 20)
+#define GARNET_VT_IMPORT_BUDGET         (768ull << 20)
+/* Process-wide cap across all active sessions so multiple decoders cannot exhaust the
+ * kernel's shared system-memory quota (gSysHeldBytes). */
+#define GARNET_VT_PROCESS_IMPORT_BUDGET (768ull << 20)
 
 struct garnet_vt_import_key {
     uint32_t id;
@@ -23,6 +26,8 @@ struct garnet_vt_import_entry {
     const void *owner;
     uint32_t type, refs;
     uint64_t age;
+    uint64_t globalAge;
+    bool accounted;
 };
 
 struct garnet_vt_staging {
@@ -64,6 +69,10 @@ struct garnet_vt_import_device {
     pthread_mutex_t lock;
     uint64_t age;
     uint64_t hits, misses, evictions, stagingFallbacks;
+    uint32_t liveEntryCount;
+    uint32_t externalDestroysInFlight;
+    bool registered;
+    struct garnet_vt_import_device *regNext;
     struct garnet_vt_import_entry entries[GARNET_VT_IMPORT_SLOTS];
     struct garnet_vt_staging staging;
     struct garnet_vt_import_cleanup cleanup;
@@ -114,6 +123,7 @@ bool garnet_vt_import_async_init(struct garnet_vt_import_device *device);
 void garnet_vt_import_async_drain(struct garnet_vt_import_device *device);
 bool garnet_vt_import_cache_destroy(struct garnet_vt_import_device *device);
 bool garnet_vt_import_purge(struct garnet_vt_import_device *device);
+uint64_t garnet_vt_import_process_held_bytes(void);
 
 void garnet_vt_release_memory(struct garnet_vt_import_device *device, VkDeviceMemory memory);
 VkResult garnet_vt_record_transfer(struct garnet_vt_import_device *device, const struct garnet_vt_surface *surface,

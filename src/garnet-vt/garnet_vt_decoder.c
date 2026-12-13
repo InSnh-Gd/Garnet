@@ -61,6 +61,7 @@ struct decoder {
     struct garnet_vt_ring ring;
     struct garnet_vt_surface_image pendingStep;
     struct garnet_vt_ring_slot *activeFlushSlot;
+    bool stepFlushed;
     struct pending_decode_frame pendingFrames[GARNET_VT_INFLIGHT_SLOTS];
     CVPixelBufferRef quarantinedPixels[GARNET_VT_INFLIGHT_SLOTS];
     uint8_t *vp9Sample;
@@ -876,11 +877,18 @@ static void apply_color_attachments(const struct decoder *state, CMFormatDescrip
 static VkResult flush_video_step(void *context) {
     struct decoder *state = context;
     if (!state || !state->activeFlushSlot) return VK_ERROR_INITIALIZATION_FAILED;
+    state->stepFlushed = true;
     const VkResult res = garnet_vt_ring_flush_video_step(&state->owner.handles, &state->imports, &state->ring,
                                                          state->activeFlushSlot, &state->pendingStep,
                                                          GARNET_VT_DEFAULT_TIMEOUT_NS);
     if (res != VK_SUCCESS) state->poisoned = true;
     return res;
+}
+
+static void invalidate_h26x_dpb_on_presubmit_failure(struct decoder *state, CMSampleBufferRef sample) {
+    if (!state || !garnet_vt_h26x_sample_mutates_dpb(sample)) return;
+    if (state->codec == kCMVideoCodecType_H264) state->references = (struct garnet_vt_h264_dpb){0};
+    else state->hevc = (struct garnet_vt_h265_dpb){0};
 }
 
 static VkResult ensure_vp9_sample_buffer(struct decoder *state, size_t bytes) {
@@ -1073,12 +1081,16 @@ static OSStatus decode_vp9_frame(struct decoder *state, VTVideoDecoderFrame fram
     const size_t rawLength = garnet_vt_sample_length(sample);
     size_t sampleBytes = 0;
     struct garnet_vt_vp9_tu_result summary = { .outputSlot = -1 };
+    bool inspected = false;
+    state->stepFlushed = false;
     VkResult result = ensure_vp9_sample_buffer(state, rawLength);
     if (result == VK_SUCCESS)
         result = garnet_vt_copy_vp9_sample(sample, state->vp9Sample, state->vp9SampleCapacity, &sampleBytes);
-    if (result == VK_SUCCESS)
+    if (result == VK_SUCCESS) {
         result = garnet_vt_inspect_vp9_tu(state->vp9Sample, sampleBytes, state->coded, state->video.bitDepth,
                                           state->video.fullRange, &state->vp9, &summary);
+        if (result == VK_SUCCESS) inspected = true;
+    }
     if (result == VK_SUCCESS && has_inflight_vp9_conflict(state, &summary)) {
         if (!wait_ring_slot_available_locked(state, true)) {
             const VTVideoDecoderSession output = state->output;
@@ -1111,6 +1123,8 @@ static OSStatus decode_vp9_frame(struct decoder *state, VTVideoDecoderFrame fram
         const VkExtent2D outExtent = summary.outputExtent.width && summary.outputExtent.height ? summary.outputExtent : state->coded;
         const OSStatus allocStatus = acquire_output_pixel_buffer(state, outExtent, &buffer, &surface);
         if (allocStatus != noErr) {
+            if (garnet_vt_vp9_failure_mutates_dpb(&summary, inspected, false))
+                garnet_vt_vp9_dpb_reset(&state->vp9);
             const VTVideoDecoderSession output = state->output;
             pthread_mutex_unlock(&state->frameLock);
             if (info) *info = 0;
@@ -1134,6 +1148,7 @@ static OSStatus decode_vp9_frame(struct decoder *state, VTVideoDecoderFrame fram
         result = garnet_vt_record_dpb(device, &state->dpb, slot->videoCmd);
     if (result == VK_SUCCESS) {
         state->activeFlushSlot = slot;
+        state->stepFlushed = false;
         const VkCommandBuffer videoCmd = summary.decodeCount ? slot->videoCmd : VK_NULL_HANDLE;
         result = garnet_vt_record_vp9_tu(device, &state->video, videoCmd, &slot->bitstream, state->vp9Sample,
                                          sampleBytes, state->coded, scratchOutput, state->slotImages,
@@ -1179,6 +1194,10 @@ static OSStatus decode_vp9_frame(struct decoder *state, VTVideoDecoderFrame fram
     } else if (slot) {
         garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
     }
+    if (result != VK_SUCCESS && !state->poisoned &&
+        garnet_vt_vp9_failure_mutates_dpb(&summary, inspected, state->stepFlushed)) {
+        garnet_vt_vp9_dpb_reset(&state->vp9);
+    }
 
     OSStatus status = (OSStatus)garnet_vt_decode_error_status(result, VK_SUCCESS, false, state->poisoned);
     if (result == VK_SUCCESS && !hasWork) {
@@ -1212,6 +1231,8 @@ static OSStatus decode_av1_frame(struct decoder *state, VTVideoDecoderFrame fram
     const size_t rawLength = garnet_vt_sample_length(sample);
     size_t sampleBytes = 0;
     struct garnet_vt_av1_tu_result summary = { .outputMirrorIndex = -1, .outputDpbSlot = -1 };
+    bool inspected = false;
+    state->stepFlushed = false;
     VkResult result = ensure_vp9_sample_buffer(state, rawLength);
     if (result == VK_SUCCESS) {
         struct garnet_vt_bitstream stagingBs = {
@@ -1223,6 +1244,7 @@ static OSStatus decode_av1_frame(struct decoder *state, VTVideoDecoderFrame fram
     if (result == VK_SUCCESS) {
         result = garnet_vt_inspect_av1_tu(&state->av1Parameters, state->vp9Sample, sampleBytes,
                                           state->coded, &state->av1, &summary);
+        if (result == VK_SUCCESS) inspected = true;
     }
     if (result == VK_SUCCESS && has_inflight_av1_conflict(state, &summary)) {
         if (!wait_ring_slot_available_locked(state, true)) {
@@ -1232,6 +1254,7 @@ static OSStatus decode_av1_frame(struct decoder *state, VTVideoDecoderFrame fram
             return VTDecoderSessionEmitDecodedFrame(output, frame, kVTVideoDecoderMalfunctionErr, 0, NULL);
         }
         /* Re-copy and re-inspect after frameLock was dropped during conflict drain. */
+        inspected = false;
         result = ensure_vp9_sample_buffer(state, rawLength);
         if (result == VK_SUCCESS) {
             struct garnet_vt_bitstream stagingBs = {
@@ -1244,6 +1267,7 @@ static OSStatus decode_av1_frame(struct decoder *state, VTVideoDecoderFrame fram
             summary = (struct garnet_vt_av1_tu_result){ .outputMirrorIndex = -1, .outputDpbSlot = -1 };
             result = garnet_vt_inspect_av1_tu(&state->av1Parameters, state->vp9Sample, sampleBytes,
                                               state->coded, &state->av1, &summary);
+            if (result == VK_SUCCESS) inspected = true;
         }
     }
     if (result == VK_SUCCESS && summary.requiresSessionResize) {
@@ -1274,6 +1298,8 @@ static OSStatus decode_av1_frame(struct decoder *state, VTVideoDecoderFrame fram
         const VkExtent2D outExtent = summary.outputExtent.width && summary.outputExtent.height ? summary.outputExtent : state->coded;
         const OSStatus allocStatus = acquire_output_pixel_buffer(state, outExtent, &buffer, &surface);
         if (allocStatus != noErr) {
+            if (garnet_vt_av1_failure_mutates_dpb(&summary, inspected, false))
+                garnet_vt_av1_dpb_reset(&state->av1);
             const VTVideoDecoderSession output = state->output;
             pthread_mutex_unlock(&state->frameLock);
             if (info) *info = 0;
@@ -1294,6 +1320,7 @@ static OSStatus decode_av1_frame(struct decoder *state, VTVideoDecoderFrame fram
             memcpy(slot->bitstream.mapping, state->vp9Sample, sampleBytes);
         if (result == VK_SUCCESS) {
             state->activeFlushSlot = slot;
+            state->stepFlushed = false;
             const VkCommandBuffer videoCmd = summary.decodeCount ? slot->videoCmd : VK_NULL_HANDLE;
             result = garnet_vt_record_av1_tu(device, &state->video, &state->av1Parameters, videoCmd,
                                              &slot->bitstream, sampleBytes, state->coded, scratchOutput,
@@ -1343,6 +1370,10 @@ static OSStatus decode_av1_frame(struct decoder *state, VTVideoDecoderFrame fram
         }
     } else if (slot) {
         garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
+    }
+    if (result != VK_SUCCESS && !state->poisoned &&
+        garnet_vt_av1_failure_mutates_dpb(&summary, inspected, state->stepFlushed)) {
+        garnet_vt_av1_dpb_reset(&state->av1);
     }
 
     OSStatus status = (OSStatus)garnet_vt_decode_error_status(result, VK_SUCCESS, false, state->poisoned);
@@ -1399,6 +1430,7 @@ static OSStatus decode_frame(VTVideoDecoderRef object, VTVideoDecoderFrame frame
     struct garnet_vt_surface surface = {0};
     const OSStatus allocStatus = acquire_output_pixel_buffer(state, state->pixelPoolExtent, &buffer, &surface);
     if (allocStatus != noErr) {
+        invalidate_h26x_dpb_on_presubmit_failure(state, sample);
         const VTVideoDecoderSession output = state->output;
         pthread_mutex_unlock(&state->frameLock);
         if (info) *info = 0;
@@ -1407,8 +1439,9 @@ static OSStatus decode_frame(VTVideoDecoderRef object, VTVideoDecoderFrame frame
     struct garnet_vt_ring_slot *slot = NULL;
     VkResult result = garnet_vt_ring_begin_free_slot(device, &state->ring, true, true, &slot);
     if (result == VK_SUCCESS) {
-        result = garnet_vt_ring_ensure_bitstream(device, &state->video, &state->profile.info, slot,
-                                                 garnet_vt_sample_length(sample), 32u << 20);
+        result = garnet_vt_ring_ensure_bitstream(
+            device, &state->video, &state->profile.info, slot,
+            garnet_vt_sample_bitstream_bytes(sample, state->video.bitstreamSizeAlignment), 32u << 20);
     }
     VT_LOG("GARNET_VT decode: describe/slot=%d\n", (int)result);
     if (result == VK_SUCCESS && !state->initializedDpb)
@@ -1457,6 +1490,9 @@ static OSStatus decode_frame(VTVideoDecoderRef object, VTVideoDecoderFrame frame
         }
     } else if (slot) {
         garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
+    }
+    if (result != VK_SUCCESS && !state->poisoned) {
+        invalidate_h26x_dpb_on_presubmit_failure(state, sample);
     }
 
     const OSStatus status = (OSStatus)garnet_vt_decode_error_status(result, VK_SUCCESS, false, state->poisoned);

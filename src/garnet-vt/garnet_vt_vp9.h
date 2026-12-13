@@ -81,3 +81,5 @@ void garnet_vt_vp9_dpb_copy(struct garnet_vt_vp9_dpb *dst, const struct garnet_v
 void garnet_vt_commit_vp9(struct garnet_vt_vp9_dpb *dpb, const struct garnet_vt_vp9_frame *decoded);
 void garnet_vt_vp9_dpb_clear_slot(struct garnet_vt_vp9_dpb *dpb, int32_t slot);
 void garnet_vt_vp9_dpb_clear_mask(struct garnet_vt_vp9_dpb *dpb, uint16_t slotMask);
+void garnet_vt_vp9_dpb_reset(struct garnet_vt_vp9_dpb *dpb);
+bool garnet_vt_vp9_failure_mutates_dpb(const struct garnet_vt_vp9_tu_result *summary, bool inspected, bool partialFlushed);

@@ -83,6 +83,7 @@ struct garnet_me_state {
     struct garnet_vt_ring ring;
     struct garnet_vt_surface_image pendingStep;
     struct garnet_vt_ring_slot *activeFlushSlot;
+    bool stepFlushed;
     struct pending_me_frame pendingFrames[GARNET_VT_INFLIGHT_SLOTS];
     CVPixelBufferRef quarantinedPixels[GARNET_VT_INFLIGHT_SLOTS];
     uint8_t *vp9Sample;
@@ -460,6 +461,7 @@ static VkResult ensure_vp9_sample_buffer(struct garnet_me_state *state, size_t b
 static VkResult flush_video_step(void *context) {
     struct garnet_me_state *state = context;
     if (!state || !state->activeFlushSlot) return VK_ERROR_INITIALIZATION_FAILED;
+    state->stepFlushed = true;
     const VkResult res = garnet_vt_ring_flush_video_step(&state->owner.handles, &state->imports, &state->ring,
                                                          state->activeFlushSlot, &state->pendingStep,
                                                          GARNET_VT_DEFAULT_TIMEOUT_NS);
@@ -843,6 +845,8 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
     const size_t rawLength = garnet_vt_sample_length(sampleBuffer);
     size_t sampleBytes = 0;
     struct garnet_vt_av1_tu_result summary = { .outputMirrorIndex = -1, .outputDpbSlot = -1 };
+    bool inspected = false;
+    state->stepFlushed = false;
     VkResult result = ensure_vp9_sample_buffer(state, rawLength);
     if (result == VK_SUCCESS) {
         struct garnet_vt_bitstream stagingBs = {
@@ -854,6 +858,7 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
     if (result == VK_SUCCESS) {
         result = garnet_vt_inspect_av1_tu(&state->av1Parameters, state->vp9Sample, sampleBytes,
                                           state->coded, &state->av1, &summary);
+        if (result == VK_SUCCESS) inspected = true;
     }
     if (result == VK_SUCCESS && me_has_inflight_av1_conflict(state, &summary)) {
         if (!wait_me_ring_slot_locked(state, true)) {
@@ -862,6 +867,7 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
             return;
         }
         /* Re-copy and re-inspect after frameLock was dropped during conflict drain. */
+        inspected = false;
         result = ensure_vp9_sample_buffer(state, rawLength);
         if (result == VK_SUCCESS) {
             struct garnet_vt_bitstream stagingBs = {
@@ -874,6 +880,7 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
             summary = (struct garnet_vt_av1_tu_result){ .outputMirrorIndex = -1, .outputDpbSlot = -1 };
             result = garnet_vt_inspect_av1_tu(&state->av1Parameters, state->vp9Sample, sampleBytes,
                                               state->coded, &state->av1, &summary);
+            if (result == VK_SUCCESS) inspected = true;
         }
     }
     if (result == VK_SUCCESS && summary.requiresSessionResize) {
@@ -917,6 +924,8 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
             NSError *allocErr = nil;
             buffer = [self.pixelBufferManager createPixelBufferAndReturnError:&allocErr];
             if (!buffer) {
+                if (garnet_vt_av1_failure_mutates_dpb(&summary, inspected, false))
+                    garnet_vt_av1_dpb_reset(&state->av1);
                 pthread_mutex_unlock(&state->frameLock);
                 completionHandler(NULL, MEDecodeFrameNoStatus,
                                   allocErr ?: make_me_error(GARNET_ME_ERR_ALLOCATION, @"Pixel buffer allocation failed"));
@@ -944,6 +953,7 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
         }
         if (result == VK_SUCCESS) {
             state->activeFlushSlot = slot;
+            state->stepFlushed = false;
             const VkCommandBuffer videoCmd = summary.decodeCount ? slot->videoCmd : VK_NULL_HANDLE;
             result = garnet_vt_record_av1_tu(device, &state->video, &state->av1Parameters, videoCmd,
                                              &slot->bitstream, sampleBytes, state->coded, scratchOutput,
@@ -1011,6 +1021,10 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
     } else if (slot) {
         garnet_vt_ring_abort_slot(&state->ring, &state->imports, slot);
     }
+    if (result != VK_SUCCESS && !state->poisoned &&
+        garnet_vt_av1_failure_mutates_dpb(&summary, inspected, state->stepFlushed)) {
+        garnet_vt_av1_dpb_reset(&state->av1);
+    }
 
     const struct garnet_me_frame_outcome outcome =
         garnet_me_decide_frame_outcome((int32_t)result, (int32_t)VK_SUCCESS, tuResult.hasOutput,
@@ -1041,12 +1055,15 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
     const size_t rawLength = garnet_vt_sample_length(sampleBuffer);
     size_t sampleBytes = 0;
     struct garnet_vt_vp9_tu_result summary = { .outputSlot = -1 };
+    bool inspected = false;
+    state->stepFlushed = false;
     VkResult result = ensure_vp9_sample_buffer(state, rawLength);
     if (result == VK_SUCCESS)
         result = garnet_vt_copy_vp9_sample(sampleBuffer, state->vp9Sample, state->vp9SampleCapacity, &sampleBytes);
     if (result == VK_SUCCESS) {
         result = garnet_vt_inspect_vp9_tu(state->vp9Sample, sampleBytes, state->coded, state->video.bitDepth,
                                           state->video.fullRange, &state->vp9, &summary);
+        if (result == VK_SUCCESS) inspected = true;
     }
     if (result == VK_SUCCESS && me_has_inflight_vp9_conflict(state, &summary)) {
         if (!wait_me_ring_slot_locked(state, true)) {
@@ -1092,6 +1109,8 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
             NSError *allocErr = nil;
             buffer = [self.pixelBufferManager createPixelBufferAndReturnError:&allocErr];
             if (!buffer) {
+                if (garnet_vt_vp9_failure_mutates_dpb(&summary, inspected, false))
+                    garnet_vt_vp9_dpb_reset(&state->vp9);
                 pthread_mutex_unlock(&state->frameLock);
                 completionHandler(NULL, MEDecodeFrameNoStatus,
                                   allocErr ?: make_me_error(GARNET_ME_ERR_ALLOCATION, @"Pixel buffer allocation failed"));
@@ -1119,6 +1138,7 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
             result = garnet_vt_record_dpb(device, &state->dpb, slot->videoCmd);
         if (result == VK_SUCCESS) {
             state->activeFlushSlot = slot;
+            state->stepFlushed = false;
             const VkCommandBuffer videoCmd = summary.decodeCount ? slot->videoCmd : VK_NULL_HANDLE;
             result = garnet_vt_record_vp9_tu(device, &state->video, videoCmd, &slot->bitstream, state->vp9Sample,
                                              sampleBytes, state->coded, scratchOutput, state->slotImages,
@@ -1181,6 +1201,10 @@ static bool me_has_inflight_vp9_conflict(const struct garnet_me_state *state,
     } else if (result == VK_SUCCESS) {
         garnet_vt_vp9_dpb_copy(&pendingVp9, &state->vp9);
         tuResult = summary;
+    }
+    if (result != VK_SUCCESS && !state->poisoned &&
+        garnet_vt_vp9_failure_mutates_dpb(&summary, inspected, state->stepFlushed)) {
+        garnet_vt_vp9_dpb_reset(&state->vp9);
     }
 
     const struct garnet_me_frame_outcome outcome =

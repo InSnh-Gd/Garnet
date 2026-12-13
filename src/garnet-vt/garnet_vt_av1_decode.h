@@ -45,6 +45,8 @@ typedef VkResult (*garnet_vt_av1_flush_fn)(void *context);
 
 void garnet_vt_av1_dpb_clear_slot(struct garnet_vt_av1_dpb *dpb, int32_t slot);
 void garnet_vt_av1_dpb_clear_mask(struct garnet_vt_av1_dpb *dpb, uint16_t slotMask);
+void garnet_vt_av1_dpb_reset(struct garnet_vt_av1_dpb *dpb);
+bool garnet_vt_av1_failure_mutates_dpb(const struct garnet_vt_av1_tu_result *summary, bool inspected, bool partialFlushed);
 
 struct garnet_vt_av1_native_plan {
     StdVideoAV1SequenceHeader sequence;
