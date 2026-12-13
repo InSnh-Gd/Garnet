@@ -1048,7 +1048,7 @@ GARNET_INTERNAL BOOL rdna4_argument_sampler_scope_work(
                 const BOOL canEpochCache = rdna4_as_buffer_can_use_epoch_cache(
                     rdna4_argument_scan_storage([buffer storageMode]),
                     [buffer rdna4HostReadOnly] ? true : false,
-                    hasActiveWriter ? true : false) ? YES : NO;
+                    hasActiveWriter ? true : false, buffer->_mem.hostImported) ? YES : NO;
                 rdna4_as_status scanStatus;
                 if (canEpochCache && bufferLength >= RDNA4_AS_TOKEN_BYTES) {
                     RDNA4ArgumentIncScanCache *box = rdna4_argument_inc_cache_for(buffer, YES);

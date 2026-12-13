@@ -446,7 +446,8 @@ static void test_coherent_shared_direct_writes(void) {
     CHECK("shared add match init", rdna4_as_match_set_init(&matches, live_n), "init failed");
     oracle_scan_work(buf, len, &full, live_tokens, live_n, oracle);
     CHECK("shared direct write scan OK",
-          rdna4_as_inc_cache_scan_work(&cache, buf, len, &full, &live, true, &matches) == RDNA4_AS_OK,
+          rdna4_as_inc_cache_scan_work(&cache, buf, len, &full, &live,
+              !rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_SHARED, true, false, true), &matches) == RDNA4_AS_OK,
           "scan failed");
     CHECK("shared direct writes detected immediately without didModifyRange:",
           match_set_equals_oracle(&matches, oracle, live_n, &mm),
@@ -742,11 +743,13 @@ static void test_static_epoch_cache_and_invalidation(void) {
     /* Policy matrix: Managed and host-read-only buffers use epoch cache;
      * non-readonly Shared and active GPU writers stay on direct scanning. */
     CHECK("epoch cache policy matrix",
-          rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_MANAGED, false, false) &&
-          rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_SHARED, true, false) &&
-          !rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_SHARED, false, false) &&
-          !rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_MANAGED, false, true) &&
-          !rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_SHARED, true, true),
+          rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_MANAGED, false, false, false) &&
+          rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_SHARED, true, false, false) &&
+          !rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_SHARED, false, false, false) &&
+          !rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_MANAGED, false, true, false) &&
+          !rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_SHARED, true, true, false) &&
+          !rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_MANAGED, false, false, true) &&
+          !rdna4_as_buffer_can_use_epoch_cache(RDNA4_AS_STORAGE_SHARED, true, false, true),
           "unexpected epoch cache policy verdict");
 
     /* Small (<4 KiB) static argument buffer with strided layout gets O(1) epoch hits

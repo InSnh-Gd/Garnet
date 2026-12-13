@@ -119,6 +119,8 @@ BAR2 Page 0 doorbell ranges stay disjoint regardless of `garnet-mes-umq` (`src/g
 
 ## 4. Metal, scanout, and heaps
 
+Imported argument buffers can have writable aliases even when the local mapping is read-only. Scan their covered words directly; reserve generation-based reuse for buffers with tracked writes. `test-argscan-incremental` checks this distinction.
+
 ### Scanout constants and ABI flags
 
 | Symbol | Value | Role |
