@@ -564,6 +564,7 @@ public struct MediaExtensionRegistrationResult: Codable, Equatable, Sendable {
 public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let driverLoaded: Bool
     public let driverAttached: Bool
+    public let loadedDriverUUID: String?
     public let hdauLoaded: Bool
     public let hdauState: String?
     public let accelLoaded: Bool
@@ -628,6 +629,9 @@ public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
     public let installedBuildUTC: String?
     public let payloadBuildUTC: String?
     public let matchesCurrentPayload: Bool
+    public let loadedDriverUUID: String?
+    public let expectedDriverUUID: String?
+    public let driverKextMatchesPayload: Bool?
 
     public var anyProtectedBundlePresent: Bool {
         metalBundlePresent || vaDriverPresent
@@ -640,7 +644,10 @@ public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
         payloadVersion: String? = nil,
         installedBuildUTC: String? = nil,
         payloadBuildUTC: String? = nil,
-        matchesCurrentPayload: Bool
+        matchesCurrentPayload: Bool,
+        loadedDriverUUID: String? = nil,
+        expectedDriverUUID: String? = nil,
+        driverKextMatchesPayload: Bool? = nil
     ) {
         self.metalBundlePresent = metalBundlePresent
         self.vaDriverPresent = vaDriverPresent
@@ -649,6 +656,9 @@ public struct InstalledGPUBundleState: Codable, Equatable, Sendable {
         self.installedBuildUTC = installedBuildUTC
         self.payloadBuildUTC = payloadBuildUTC
         self.matchesCurrentPayload = matchesCurrentPayload
+        self.loadedDriverUUID = loadedDriverUUID
+        self.expectedDriverUUID = expectedDriverUUID
+        self.driverKextMatchesPayload = driverKextMatchesPayload
     }
 }
 
@@ -670,6 +680,7 @@ public enum DiagnosticsManager {
         let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
         let tokens = Set(km.split(whereSeparator: { $0.isWhitespace }).map(String.init))
         let drvLoaded = tokens.contains("org.garnet.driver")
+        let loadedDrvUUID = parseLoadedKextUUID(fromKmutilOutput: km, bundleID: "org.garnet.driver")
         let hdauLoaded = tokens.contains("org.garnet.hdau")
         let accLoaded = tokens.contains("org.garnet.accel")
         let barCompatLoaded = tokens.contains("org.garnet.pcibarcompat")
@@ -915,6 +926,7 @@ public enum DiagnosticsManager {
         return RuntimeStatusReport(
             driverLoaded: drvLoaded,
             driverAttached: drvAttached,
+            loadedDriverUUID: loadedDrvUUID,
             hdauLoaded: hdauLoaded,
             hdauState: hdauState,
             accelLoaded: accLoaded,
@@ -1644,9 +1656,126 @@ public enum DiagnosticsManager {
         return "\(absPath): \(ftype) mode=\(modeHex) size=\(st.st_size)"
     }
 
+    public static func parseLoadedKextUUID(fromKmutilOutput output: String, bundleID: String) -> String? {
+        for rawLine in output.components(separatedBy: .newlines) {
+            let cols = rawLine.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard let idIdx = cols.firstIndex(of: bundleID) else { continue }
+            for token in cols[(idIdx + 1)...] {
+                if isCanonicalUUIDString(token) {
+                    return token.uppercased()
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func isCanonicalUUIDString(_ s: String) -> Bool {
+        let bytes = Array(s.utf8)
+        guard bytes.count == 36 else { return false }
+        for (i, b) in bytes.enumerated() {
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                if b != 45 { return false }
+            } else {
+                let isHex = (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+                if !isHex { return false }
+            }
+        }
+        return true
+    }
+
+    private static func readLE32(_ data: Data, at offset: Int) -> UInt32 {
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+
+    /// Reads the Mach-O LC_UUID (0x1B) from a 64-bit Mach-O executable header without loading the full binary.
+    public static func readMachOUUID(at url: URL) -> String? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        guard let header = try? fh.read(upToCount: 32), header.count == 32 else { return nil }
+        guard readLE32(header, at: 0) == 0xFEEDFACF else { return nil }
+        let ncmds = readLE32(header, at: 16)
+        let sizeofcmds = Int(readLE32(header, at: 20))
+        guard sizeofcmds >= 8, sizeofcmds <= 4 * 1024 * 1024 else { return nil }
+        guard let cmds = try? fh.read(upToCount: sizeofcmds), cmds.count == sizeofcmds else { return nil }
+        var off = 0
+        for _ in 0..<ncmds {
+            guard off + 8 <= cmds.count else { break }
+            let cmd = readLE32(cmds, at: off)
+            let cmdsize = Int(readLE32(cmds, at: off + 4))
+            guard cmdsize >= 8, off + cmdsize <= cmds.count else { return nil }
+            if cmd == 0x1B && cmdsize >= 24 {
+                let u = Array(cmds[(off + 8)..<(off + 24)])
+                return String(
+                    format: "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                    u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7],
+                    u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]
+                )
+            }
+            off += cmdsize
+        }
+        return nil
+    }
+
+    public static func resolvePayloadKextExecutableURL(
+        payloadURL: URL,
+        installMode: OpenCoreInstallMode,
+        bundleFilename: String,
+        executableName: String
+    ) -> URL? {
+        let fm = FileManager.default
+        if installMode == .bootkc {
+            let bootKCExec = payloadURL
+                .appendingPathComponent("optional/bootkc")
+                .appendingPathComponent(bundleFilename)
+                .appendingPathComponent("Contents/MacOS")
+                .appendingPathComponent(executableName)
+            if fm.fileExists(atPath: bootKCExec.path) {
+                return bootKCExec
+            }
+        }
+        let directExec = payloadURL
+            .appendingPathComponent(bundleFilename)
+            .appendingPathComponent("Contents/MacOS")
+            .appendingPathComponent(executableName)
+        return fm.fileExists(atPath: directExec.path) ? directExec : nil
+    }
+
+    /// Verifies that EFI/OC/Kexts/{Garnet,GarnetHDAU,GarnetAccel}.kext match the payload BootKC kexts by LC_UUID.
+    /// Returns `nil` if the payload does not provide readable BootKC kext binaries.
+    public static func efiBootKCKextsMatchPayload(configURL: URL, payloadURL: URL) -> Bool? {
+        let kextsDir = configURL.deletingLastPathComponent().appendingPathComponent("Kexts")
+        let targets: [(bundle: String, exec: String)] = [
+            ("Garnet.kext", "Garnet"),
+            ("GarnetHDAU.kext", "GarnetHDAU"),
+            ("GarnetAccel.kext", "GarnetAccel"),
+        ]
+        for target in targets {
+            guard let payloadExec = resolvePayloadKextExecutableURL(
+                payloadURL: payloadURL,
+                installMode: .bootkc,
+                bundleFilename: target.bundle,
+                executableName: target.exec
+            ), let expectedUUID = readMachOUUID(at: payloadExec) else {
+                return nil
+            }
+            let efiExec = kextsDir
+                .appendingPathComponent(target.bundle)
+                .appendingPathComponent("Contents/MacOS")
+                .appendingPathComponent(target.exec)
+            guard let actualUUID = readMachOUUID(at: efiExec), actualUUID == expectedUUID else {
+                return false
+            }
+        }
+        return true
+    }
+
     public static func inspectInstalledGPUBundleState(
         env: HostEnvironment,
-        payloadURL: URL? = nil
+        payloadURL: URL? = nil,
+        installMode: OpenCoreInstallMode = .auxkc
     ) -> InstalledGPUBundleState {
         let fm = FileManager.default
         let metalURL = env.url(forSystemPath: "\(GarnetPaths.gpuBundlesDir)/GarnetMetal.bundle")
@@ -1689,6 +1818,27 @@ public enum DiagnosticsManager {
             versionMatches = metalPresent
         }
 
+        let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
+        let loadedDriverUUID = parseLoadedKextUUID(fromKmutilOutput: km, bundleID: "org.garnet.driver")
+        let expectedDriverUUID: String?
+        if let payloadURL,
+           let execURL = resolvePayloadKextExecutableURL(
+               payloadURL: payloadURL,
+               installMode: installMode,
+               bundleFilename: "Garnet.kext",
+               executableName: "Garnet"
+           ) {
+            expectedDriverUUID = readMachOUUID(at: execURL)
+        } else {
+            expectedDriverUUID = nil
+        }
+        let driverKextMatchesPayload: Bool?
+        if let loaded = loadedDriverUUID, let expected = expectedDriverUUID {
+            driverKextMatchesPayload = (loaded == expected)
+        } else {
+            driverKextMatchesPayload = nil
+        }
+
         return InstalledGPUBundleState(
             metalBundlePresent: metalPresent,
             vaDriverPresent: vaPresent,
@@ -1696,7 +1846,10 @@ public enum DiagnosticsManager {
             payloadVersion: payloadVersion?.isEmpty == true ? nil : payloadVersion,
             installedBuildUTC: installedBuildUTC?.isEmpty == true ? nil : installedBuildUTC,
             payloadBuildUTC: payloadBuildUTC?.isEmpty == true ? nil : payloadBuildUTC,
-            matchesCurrentPayload: metalPresent && versionMatches
+            matchesCurrentPayload: metalPresent && versionMatches,
+            loadedDriverUUID: loadedDriverUUID,
+            expectedDriverUUID: expectedDriverUUID,
+            driverKextMatchesPayload: driverKextMatchesPayload
         )
     }
 

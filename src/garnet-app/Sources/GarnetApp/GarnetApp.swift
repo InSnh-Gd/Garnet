@@ -249,6 +249,7 @@ final class GarnetAppModel: ObservableObject {
     private var installModeEditedByUser: Bool = false
     private var installModeInitializedFromHost: Bool = false
     @Published var installedBundleState: InstalledGPUBundleState?
+    @Published var bootKCEFIKextsUpToDate: Bool? = nil
     @Published var keepFsSipUnlockedInBootKC: Bool = false
     private var keepFsSipEditedByUser: Bool = false
     @Published var justCompletedBootKCInstall: Bool = false
@@ -378,7 +379,7 @@ final class GarnetAppModel: ObservableObject {
                 } else {
                     pErr = "Embedded driver payload not found in application bundle."
                 }
-                let bState = DiagnosticsManager.inspectInstalledGPUBundleState(env: currentEnv, payloadURL: pURL)
+                let bState = DiagnosticsManager.inspectInstalledGPUBundleState(env: currentEnv, payloadURL: pURL, installMode: effectiveInstallMode)
                 let meReg = DiagnosticsManager.registerMediaExtension(
                     env: currentEnv,
                     forceRegister: false,
@@ -444,8 +445,17 @@ final class GarnetAppModel: ObservableObject {
                 self.powerOptions = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: bootArgs)
             }
             self.refreshEFIPartitions()
+            self.refreshBootKCEFIKextState()
             self.refreshCacheStatus()
         }
+    }
+
+    func refreshBootKCEFIKextState() {
+        guard let cfgURL = activeOpenCoreConfigURL, let pURL = payloadURL else {
+            bootKCEFIKextsUpToDate = nil
+            return
+        }
+        bootKCEFIKextsUpToDate = DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: pURL)
     }
 
     func markOCModeEditedByUser() {
@@ -464,6 +474,7 @@ final class GarnetAppModel: ObservableObject {
            FileManager.default.fileExists(atPath: cfgPath) {
             let cfgURL = URL(fileURLWithPath: cfgPath)
             activeOpenCoreConfigURL = cfgURL
+            refreshBootKCEFIKextState()
             updateRecommendedAMFIMode(configURL: cfgURL, trustAnchorEnabled: verifiedPayload?.trustAnchorEnabled ?? false)
             if !powerOptionsEditedByUser {
                 if let opts = try? OpenCoreValidator.readPowerOptions(configURL: cfgURL) {
@@ -548,6 +559,7 @@ final class GarnetAppModel: ObservableObject {
                 if let ocPath = mounted.openCoreConfigPath {
                     let cfgURL = URL(fileURLWithPath: ocPath)
                     self.activeOpenCoreConfigURL = cfgURL
+                    self.refreshBootKCEFIKextState()
                     self.updateRecommendedAMFIMode(configURL: cfgURL, trustAnchorEnabled: self.verifiedPayload?.trustAnchorEnabled ?? false)
                     if !self.powerOptionsEditedByUser {
                         if let opts = try? OpenCoreValidator.readPowerOptions(configURL: cfgURL) {
@@ -564,6 +576,7 @@ final class GarnetAppModel: ObservableObject {
                 if let active = self.activeOpenCoreConfigURL,
                    !FileManager.default.fileExists(atPath: active.path) {
                     self.activeOpenCoreConfigURL = nil
+                    self.bootKCEFIKextsUpToDate = nil
                 }
                 self.efiStatusMessage = "Unmounted \(deviceID)"
             }
@@ -1265,6 +1278,7 @@ final class GarnetAppModel: ObservableObject {
             experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: configURL)) ?? false
             ocConfigureResult = result
             ocReport = result.report
+            refreshBootKCEFIKextState()
         } catch {
             ocError = "Failed to configure OpenCore: \(error)"
         }

@@ -29,6 +29,31 @@ struct StatusTroubleshootView: View {
                 BootWatchdogParkedBanner(model: model, status: st.bootWatchdog)
             }
 
+            if let bs = model.installedBundleState, bs.driverKextMatchesPayload == false {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Loaded Garnet.kext Does Not Match This Release")
+                            .font(.subheadline).bold()
+                        Text(
+                            model.selectedInstallMode == .bootkc
+                                ? "Loaded Garnet.kext UUID (\(bs.loadedDriverUUID ?? "unknown")) differs from this release payload (\(bs.expectedDriverUUID ?? "unknown")). Run OpenCore Assistant -> Configure OpenCore in Full SIP BootKC mode to update EFI/OC/Kexts/ and reboot."
+                                : "Loaded Garnet.kext UUID (\(bs.loadedDriverUUID ?? "unknown")) differs from this release payload (\(bs.expectedDriverUUID ?? "unknown")). Run Install / Upgrade Driver and reboot."
+                        )
+                        .font(.caption)
+                    }
+                    Spacer()
+                    Button(model.selectedInstallMode == .bootkc ? "OpenCore Assistant" : "Install / Upgrade") {
+                        model.selectedSection = (model.selectedInstallMode == .bootkc) ? .opencore : .install
+                    }
+                    .controlSize(.small)
+                }
+                .padding(12)
+                .background(Color.orange.opacity(0.12))
+                Divider()
+            }
+
             Form {
                 Section("Driver & Display Status") {
                     if let st = model.runtimeStatus {

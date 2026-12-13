@@ -6190,6 +6190,154 @@ struct GarnetCoreTestsRunner {
               detail: "exit=\(res.exitCode) stdoutBytes=\(res.stdout.utf8.count) stderrBytes=\(res.stderr.utf8.count)")
     }
 
+    static func makeMinimalMachOWithUUID(_ uuidBytes: [UInt8]) -> Data {
+        precondition(uuidBytes.count == 16)
+        var data = Data()
+        func appendLE32(_ v: UInt32) {
+            data.append(UInt8(v & 0xFF))
+            data.append(UInt8((v >> 8) & 0xFF))
+            data.append(UInt8((v >> 16) & 0xFF))
+            data.append(UInt8((v >> 24) & 0xFF))
+        }
+        appendLE32(0xFEEDFACF) // MH_MAGIC_64
+        appendLE32(0x01000007) // CPU_TYPE_X86_64
+        appendLE32(3)          // CPU_SUBTYPE_X86_64_ALL
+        appendLE32(11)         // MH_KEXT_BUNDLE
+        appendLE32(1)          // ncmds
+        appendLE32(24)         // sizeofcmds
+        appendLE32(0)          // flags
+        appendLE32(0)          // reserved
+        appendLE32(0x1B)       // LC_UUID
+        appendLE32(24)         // cmdsize
+        data.append(contentsOf: uuidBytes)
+        return data
+    }
+
+    static func runBootKCUpgradeGuardTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("bootkc-upgrade-guards")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let staleUUIDBytes: [UInt8] = [0x59, 0x6D, 0x56, 0xA4, 0x5D, 0xE5, 0x32, 0xAF, 0x8A, 0x6B, 0x8D, 0xB2, 0x1E, 0xCE, 0xD2, 0xD4]
+        let staleUUID = "596D56A4-5DE5-32AF-8A6B-8DB21ECED2D4"
+        let currentUUIDBytes: [UInt8] = [0x6B, 0x7E, 0x34, 0x06, 0x0A, 0x7C, 0x35, 0x2D, 0xAE, 0x57, 0xC2, 0x0E, 0xD2, 0x1C, 0x1E, 0x0B]
+        let currentUUID = "6B7E3406-0A7C-352D-AE57-C20ED21C1E0B"
+        let hdauUUIDBytes: [UInt8] = [0x98, 0x62, 0xFF, 0x22, 0xE6, 0x56, 0x38, 0x8F, 0x8F, 0x2D, 0x2E, 0xF4, 0x20, 0x6A, 0x20, 0x14]
+        let accelUUIDBytes: [UInt8] = [0xF5, 0x78, 0xD4, 0xE0, 0x37, 0x2A, 0x39, 0x39, 0xA6, 0x0E, 0xCE, 0x2C, 0xB5, 0x28, 0x9C, 0xA3]
+
+        // 1. kmutil showloaded UUID parsing
+        let kmSample = """
+          122    1 0xffffff7f95a00000 0x12000    0x12000    org.garnet.pcibarcompat (1.0.0) 631A7DA5-4CB3-3831-B82C-D87A42EA4E6B <10 9>
+          123    1 0xffffff7f95c00000 0x311000   0x311000   org.garnet.driver (0.2.6) 596d56a4-5de5-32af-8a6b-8db21eced2d4 <44 21>
+        """
+        check("parseLoadedKextUUID extracts uppercased UUID for matching bundle ID",
+              DiagnosticsManager.parseLoadedKextUUID(fromKmutilOutput: kmSample, bundleID: "org.garnet.driver") == staleUUID
+              && DiagnosticsManager.parseLoadedKextUUID(fromKmutilOutput: kmSample, bundleID: "org.garnet.accel") == nil)
+
+        // 2. Mach-O LC_UUID reader
+        let goodBin = root.appendingPathComponent("good-macho")
+        let badBin = root.appendingPathComponent("not-macho")
+        try makeMinimalMachOWithUUID(currentUUIDBytes).write(to: goodBin)
+        try Data("not a macho".utf8).write(to: badBin)
+        check("readMachOUUID parses 64-bit LC_UUID and rejects non-Mach-O files",
+              DiagnosticsManager.readMachOUUID(at: goodBin) == currentUUID
+              && DiagnosticsManager.readMachOUUID(at: badBin) == nil)
+
+        // 3. efiBootKCKextsMatchPayload matches and detects stale EFI kexts
+        let iopci = makeIOPCIMachO(uuid: PCIBarCompatCheck.verifiedIOPCIFamilyUUIDs[0].uuid) { body, rel in
+            populateValidIOPCIFunc(bytes: &body, textRel: rel, entryHdrOff: 0x3712E)
+        }
+        let fix = try buildSyntheticKCsAndPayload(root: root, iopciData: iopci)
+
+        func writeKextExec(baseDir: URL, bundle: String, exec: String, uuidBytes: [UInt8]) throws {
+            let macOSDir = baseDir.appendingPathComponent("\(bundle)/Contents/MacOS")
+            try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+            try makeMinimalMachOWithUUID(uuidBytes).write(to: macOSDir.appendingPathComponent(exec))
+        }
+
+        let bootKCPayloadDir = fix.payloadDir.appendingPathComponent("optional/bootkc")
+        try writeKextExec(baseDir: bootKCPayloadDir, bundle: "Garnet.kext", exec: "Garnet", uuidBytes: currentUUIDBytes)
+        try writeKextExec(baseDir: bootKCPayloadDir, bundle: "GarnetHDAU.kext", exec: "GarnetHDAU", uuidBytes: hdauUUIDBytes)
+        try writeKextExec(baseDir: bootKCPayloadDir, bundle: "GarnetAccel.kext", exec: "GarnetAccel", uuidBytes: accelUUIDBytes)
+
+        let ocDir = root.appendingPathComponent("EFI/OC")
+        let efiKextsDir = ocDir.appendingPathComponent("Kexts")
+        let cfgURL = ocDir.appendingPathComponent("config.plist")
+        try fm.createDirectory(at: efiKextsDir, withIntermediateDirectories: true)
+        try "<plist/>".write(to: cfgURL, atomically: true, encoding: .utf8)
+
+        check("efiBootKCKextsMatchPayload returns false when EFI kexts are missing",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == false)
+
+        try writeKextExec(baseDir: efiKextsDir, bundle: "Garnet.kext", exec: "Garnet", uuidBytes: staleUUIDBytes)
+        try writeKextExec(baseDir: efiKextsDir, bundle: "GarnetHDAU.kext", exec: "GarnetHDAU", uuidBytes: hdauUUIDBytes)
+        try writeKextExec(baseDir: efiKextsDir, bundle: "GarnetAccel.kext", exec: "GarnetAccel", uuidBytes: accelUUIDBytes)
+        check("efiBootKCKextsMatchPayload returns false when EFI Garnet.kext has stale UUID",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == false)
+
+        try writeKextExec(baseDir: efiKextsDir, bundle: "Garnet.kext", exec: "Garnet", uuidBytes: currentUUIDBytes)
+        check("efiBootKCKextsMatchPayload returns true when all 3 BootKC EFI kexts match payload UUIDs",
+              DiagnosticsManager.efiBootKCKextsMatchPayload(configURL: cfgURL, payloadURL: fix.payloadDir) == true)
+
+        // 4. PreflightChecker BootKC warnings: legacy /L/E residue + stale loaded Garnet.kext UUID
+        let mock = MockCommandRunner()
+        mock.csrutilStatus = "System Integrity Protection status: enabled (Custom Configuration)."
+        mock.optionsIoreg = "\"csr-active-config\" = <e7030000>\n\"boot-args\" = \"-v\""
+        mock.pciGPUsIoreg = """
+        +-o GFX0@0  <class IOPCIDevice>
+            "vendor-id" = <02100000>
+            "device-id" = <90750000>
+            "revision-id" = <c0000000>
+            "class-code" = <00000300>
+            "assigned-addresses" = <00000000 00000000 00000000 00000004 00000000>
+        """
+        mock.kmutilLoaded = kmSample
+        let kcEnv = HostEnvironment(
+            sysRoot: root,
+            bootKCPath: "/kcs/BootKernelExtensions.kc",
+            systemKCPath: "/kcs/SystemKernelExtensions.kc",
+            runner: mock,
+            effectiveUID: 501
+        )
+
+        let leGarnetDir = kcEnv.url(forSystemPath: "\(GarnetPaths.extensionsDir)/Garnet.kext")
+        try fm.createDirectory(at: leGarnetDir, withIntermediateDirectories: true)
+
+        let stalePF = PreflightChecker.run(env: kcEnv, payloadURL: fix.payloadDir, installMode: .bootkc)
+        let legacyItem = stalePF.checks.first(where: { $0.name == "Legacy AuxKC Kexts" })
+        let loadedDrvItem = stalePF.checks.first(where: { $0.name == "Loaded Kernel Driver" })
+        check("BootKC Preflight warns on legacy /L/E residue and stale loaded Garnet.kext UUID without blocking install",
+              stalePF.canInstall
+              && legacyItem?.level == "WARN" && legacyItem?.passed == false
+              && loadedDrvItem?.level == "WARN" && loadedDrvItem?.passed == false
+              && (loadedDrvItem?.detail.contains(staleUUID) ?? false)
+              && (loadedDrvItem?.detail.contains(currentUUID) ?? false))
+
+        let staleBundleState = DiagnosticsManager.inspectInstalledGPUBundleState(
+            env: kcEnv,
+            payloadURL: fix.payloadDir,
+            installMode: .bootkc
+        )
+        check("inspectInstalledGPUBundleState flags mismatched loaded Garnet.kext UUID",
+              staleBundleState.loadedDriverUUID == staleUUID
+              && staleBundleState.expectedDriverUUID == currentUUID
+              && staleBundleState.driverKextMatchesPayload == false)
+
+        // Remove /L/E residue and match loaded UUID -> both warnings clear
+        try fm.removeItem(at: leGarnetDir)
+        mock.kmutilLoaded = "  123    1 0xffffff7f95c00000 0x322000   0x322000   org.garnet.driver (0.2.6) \(currentUUID) <44 21>\n"
+        let cleanPF = PreflightChecker.run(env: kcEnv, payloadURL: fix.payloadDir, installMode: .bootkc)
+        let cleanBundleState = DiagnosticsManager.inspectInstalledGPUBundleState(
+            env: kcEnv,
+            payloadURL: fix.payloadDir,
+            installMode: .bootkc
+        )
+        check("BootKC Preflight clears legacy AuxKC and loaded kext warnings once residue is removed and UUID matches",
+              cleanPF.checks.first(where: { $0.name == "Legacy AuxKC Kexts" }) == nil
+              && cleanPF.checks.first(where: { $0.name == "Loaded Kernel Driver" }) == nil
+              && cleanBundleState.driverKextMatchesPayload == true)
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -6213,6 +6361,7 @@ struct GarnetCoreTestsRunner {
             try runDiagnosticsProvenanceAndRecoveryTests(tempRoot: tempRoot)
             try runWatchdogHdauAndDiagGapTests(tempRoot: tempRoot)
             try runInstallerAtomicityRollbackAndModeDetectionTests(tempRoot: tempRoot)
+            try runBootKCUpgradeGuardTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)
             try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runHardwareVideoSelfcheckTests(tempRoot: tempRoot) { name, result in check(name, result) }

@@ -162,6 +162,17 @@ struct InstallView: View {
                         .foregroundColor(.orange)
                     }
 
+                    if let bs = model.installedBundleState, bs.driverKextMatchesPayload == false {
+                        Label(
+                            model.selectedInstallMode == .bootkc
+                                ? "Loaded Garnet.kext (\(bs.loadedDriverUUID ?? "unknown")) does not match this release payload (\(bs.expectedDriverUUID ?? "unknown")). Run OpenCore Assistant -> Configure OpenCore in Full SIP BootKC mode to update EFI/OC/Kexts/ and reboot."
+                                : "Loaded Garnet.kext (\(bs.loadedDriverUUID ?? "unknown")) does not match this release payload (\(bs.expectedDriverUUID ?? "unknown")). Run Install / Upgrade Driver and reboot.",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                    }
+
                     if model.selectedInstallMode == .bootkc,
                        let pf = model.preflight,
                        pf.sip.filesystemProtectionsDisabled,
@@ -336,38 +347,57 @@ struct InstallView: View {
     }
 
     private var relockFullSIPCard: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("Re-lock Full SIP (0x00000000) for Daily BootKC Mode", systemImage: "checkmark.shield.fill")
-                .fontWeight(.semibold)
-                .foregroundColor(.green)
-            Text("Garnet driver bundles are installed and up to date, and Filesystem Protection is currently unlocked. Click below to re-lock Full SIP (0x00000000) in OpenCore, then reboot into daily Full SIP mode.")
-                .font(.caption)
-            HStack(spacing: 8) {
-                if model.activeOpenCoreConfigURL == nil,
-                   let part = model.selectedEFIPartition,
-                   !part.isMounted {
+        let efiUpToDate = (model.bootKCEFIKextsUpToDate == true)
+        return VStack(alignment: .leading, spacing: 6) {
+            if efiUpToDate {
+                Label("Re-lock Full SIP (0x00000000) for Daily BootKC Mode", systemImage: "checkmark.shield.fill")
+                    .fontWeight(.semibold)
+                    .foregroundColor(.green)
+                Text("Data-volume bundles and EFI/OC/Kexts/ both match this release payload. Click below to re-lock Full SIP (0x00000000) in OpenCore, then reboot into daily Full SIP mode.")
+                    .font(.caption)
+                HStack(spacing: 8) {
                     Button {
-                        model.mountSelectedEFI()
+                        applyBootKCSipAction(unlockFs: false)
                     } label: {
-                        Label("Mount EFI", systemImage: "externaldrive.badge.plus")
+                        Label("Re-lock Full SIP (0x00000000) in OpenCore", systemImage: "lock.shield.fill")
                     }
+                    .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(model.isBusy || model.isMountingEFI)
+                    Spacer()
                 }
-                Button {
-                    applyBootKCSipAction(unlockFs: false)
-                } label: {
-                    Label(
-                        model.activeOpenCoreConfigURL != nil
-                            ? "Re-lock Full SIP (0x00000000) in OpenCore"
-                            : "Re-lock Full SIP (0x00000000) in OpenCore…",
-                        systemImage: "lock.shield.fill"
-                    )
+            } else {
+                Label("Next Step: Update EFI/OC/Kexts/ in OpenCore Assistant", systemImage: "exclamationmark.triangle.fill")
+                    .fontWeight(.semibold)
+                    .foregroundColor(.orange)
+                Text(
+                    model.bootKCEFIKextsUpToDate == false
+                        ? "Install / Upgrade Driver only updated Data-volume bundles and firmware; EFI/OC/Kexts/ still contains older kexts. Open OpenCore Assistant and run Configure OpenCore (Full SIP BootKC mode) to update EFI/OC/Kexts/ and re-lock SIP before rebooting."
+                        : "Install / Upgrade Driver only updates Data-volume bundles and firmware, not EFI/OC/Kexts/. Mount your EFI and run Configure OpenCore (Full SIP BootKC mode) in OpenCore Assistant to stage the updated kexts and re-lock SIP before rebooting."
+                )
+                .font(.caption)
+                HStack(spacing: 8) {
+                    if model.activeOpenCoreConfigURL == nil,
+                       let part = model.selectedEFIPartition,
+                       !part.isMounted {
+                        Button {
+                            model.mountSelectedEFI()
+                        } label: {
+                            Label("Mount EFI", systemImage: "externaldrive.badge.plus")
+                        }
+                        .controlSize(.small)
+                        .disabled(model.isBusy || model.isMountingEFI)
+                    }
+                    Button {
+                        model.selectedSection = .opencore
+                    } label: {
+                        Label("Open OpenCore Assistant", systemImage: "checklist")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.isBusy)
+                    Spacer()
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(model.isBusy || model.isMountingEFI)
-                Spacer()
             }
             if !model.sipActionMessage.isEmpty {
                 Text(model.sipActionMessage)
@@ -376,7 +406,7 @@ struct InstallView: View {
             }
         }
         .padding(8)
-        .background(Color.green.opacity(0.1))
+        .background((efiUpToDate ? Color.green : Color.orange).opacity(0.1))
         .cornerRadius(6)
     }
 

@@ -393,6 +393,44 @@ public enum PreflightChecker {
             ))
         }
 
+        // Legacy AuxKC residue guard: warn in BootKC mode if old /Library/Extensions/Garnet*.kext remain.
+        if isBootKC {
+            let fm = FileManager.default
+            let leGarnet = fm.fileExists(atPath: env.url(forSystemPath: "\(GarnetPaths.extensionsDir)/Garnet.kext").path)
+            let leAccel = fm.fileExists(atPath: env.url(forSystemPath: "\(GarnetPaths.extensionsDir)/GarnetAccel.kext").path)
+            if leGarnet || leAccel {
+                checks.append(PreflightCheckItem(
+                    name: "Legacy AuxKC Kexts",
+                    passed: false,
+                    level: "WARN",
+                    detail: "Legacy /Library/Extensions/Garnet*.kext detected while in Full SIP BootKC mode. Run Uninstall Garnet (or garnetctl uninstall) while SIP is unlocked to clear AuxKC residue before re-locking SIP to 0x00000000."
+                ))
+            }
+        }
+
+        // Loaded kext UUID check: surface stale EFI/AuxKC kexts that share the same marketing version.
+        if let expectedExec = DiagnosticsManager.resolvePayloadKextExecutableURL(
+               payloadURL: payloadURL,
+               installMode: installMode,
+               bundleFilename: "Garnet.kext",
+               executableName: "Garnet"
+           ),
+           let expectedUUID = DiagnosticsManager.readMachOUUID(at: expectedExec) {
+            let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
+            if let loadedUUID = DiagnosticsManager.parseLoadedKextUUID(fromKmutilOutput: km, bundleID: "org.garnet.driver"),
+               loadedUUID != expectedUUID {
+                let guidance = isBootKC
+                    ? "Update EFI/OC/Kexts/ with OpenCore Assistant (Full SIP BootKC mode) and reboot."
+                    : "Run Install / Upgrade Driver and reboot to load the updated kext."
+                checks.append(PreflightCheckItem(
+                    name: "Loaded Kernel Driver",
+                    passed: false,
+                    level: "WARN",
+                    detail: "Loaded Garnet.kext UUID (\(loadedUUID)) does not match this release payload (\(expectedUUID)). \(guidance)"
+                ))
+            }
+        }
+
         let overall: PreflightStatus
         if hardFailed || (!isBootKC && !sysKCOk) {
             overall = .blocked
