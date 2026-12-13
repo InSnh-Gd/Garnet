@@ -8,6 +8,7 @@
 //
 #include "webkit_mmap_hook.hpp"
 #include "webkit_mmap_hook_pure.h"
+#include "amd/native_s1c.h"
 #include "amd/rdna4_log.h"
 
 #include <IOKit/IOLib.h>
@@ -255,7 +256,8 @@ int hooked_mac_file_check_mmap(void *cred, void *fg, int prot, int flags,
         const ProcBestNameFn procBestFn = __atomic_load_n(&gProcBestName, __ATOMIC_ACQUIRE);
         const char *pname = (p && procBestFn) ? procBestFn(p) : nullptr;
         const bool vtXpcOn = __atomic_load_n(&gVtXpcMmapOn, __ATOMIC_ACQUIRE) != 0u;
-        if (garnet_webkit::is_allowed_mmap_proc(pname, vtXpcOn)) {
+        const bool dynamicDenied = (pname != nullptr) && amdgpu::n1c_app_denied_lockfree(pname);
+        if (garnet_webkit::is_allowed_mmap_proc(pname, dynamicDenied)) {
             vnode_t vp = gFgGetVnode ? gFgGetVnode(fg) : nullptr;
             if (vp != nullptr && vnode_isreg(vp) != 0) {
                 mount_t mp = vnode_mount(vp);
@@ -285,10 +287,11 @@ int hooked_mac_file_check_mmap(void *cred, void *fg, int prot, int flags,
                             }
                             if (garnet_webkit::should_allow_webkit_mmap(
                                     r, true, prot, pname, true, false, pathBuf,
-                                    attrsValid, fileUid, fileMode, vtXpcOn)) {
+                                    attrsValid, fileUid, fileMode, vtXpcOn, dynamicDenied)) {
                                 *maxprot |= garnet_webkit::kVmProtExecute;
                                 __atomic_add_fetch(&gAllowCount, 1ULL, __ATOMIC_RELAXED);
-                                if (garnet_webkit::is_vt_xpc_proc_name(pname)) {
+                                if (garnet_webkit::is_vt_xpc_proc_name(pname) ||
+                                    garnet_webkit::is_garnet_gva_bundle_path(pathBuf)) {
                                     __atomic_add_fetch(&gVtXpcAllowCnt, 1ULL, __ATOMIC_RELAXED);
                                 }
                                 __atomic_sub_fetch(&gActiveCalls, 1u, __ATOMIC_ACQ_REL);

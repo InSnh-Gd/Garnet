@@ -2782,7 +2782,7 @@ public enum OpenCoreValidator {
           - garnet-gfx-cg=0       Disables GFX12 CGCG/CGLS/MGCG/FGCG clock gating (leaves hardware reset defaults).
           - garnet-det0=0         Disables single-pipe DCN41 DET0 CRB expansion (keeps UEFI 192 KiB DET0).
           - garnet-uclk-pin=1     Forces GDDR6 UCLK pinned at top DPM clock (disables DET0-guarded UCLK unpinning).
-          - garnet-webkitgpu=0    Disables Garnet.kext's version-independent _mac_file_check_mmap Safari WebKit.GPU hook.
+          - garnet-webkitgpu=0    Disables Garnet.kext's version-independent _mac_file_check_mmap denylist hook for sandboxed GPU/media clients.
           - garnet-hpd-recover=0  Disables automatic DCN 4.0.1 DisplayPort HPD & link-loss recovery retraining.
           - garnet-idle-dpm=0     Disables activity-driven SMU GFXCLK idle governor (keeps SMUPowerState::Auto).
           - garnet-gfxoff=1 / garnet-gfxoff=0 Opt-in SMU GFXOFF idle GPU power-gating (default OFF; =0 keeps the graphics core awake).
@@ -2790,7 +2790,7 @@ public enum OpenCoreValidator {
           - garnet-vcn-dpg=0      Uses static power gating when VCN is enabled. Use this to diagnose dynamic power gating.
           - garnet-vt=0           Disables kernel VideoToolbox VCN routing (default ON).
           - garnet-jpeg=0         Disables default-ON VCN/JPEG 5.0 hardware decode.
-          - garnet-gva=0 / garnet-gva=1 Disables (or explicitly forces) default-ON AppleGVA IORegistry advertisement and VT/replayd MACF allowlist for GarnetVADriver.bundle.
+          - garnet-gva=0 / garnet-gva=1 Disables (or explicitly forces) default-ON AppleGVA IORegistry advertisement and GarnetVADriver.bundle MACF mmap exemption.
           - garnet-cold-post=1    Enables cold VBIOS POST when firmware did not initialize the GPU (default OFF).
           - garnet-pcie-atomic=0  Disables default-ON PCIe AtomicOps requester enablement on root ports and GPU endpoint.
           - garnet-synth-modes=0  Disables synthetic scaled display modes (keeps raw EDID/GOP modes only).

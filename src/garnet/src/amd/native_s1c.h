@@ -59,6 +59,7 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out);
 void     n1c_close(const N1cRef &ref, const char *how);
 void     n1c_unmap_for_close(const N1cRef &ref, IOUserClient *uc);
 IOReturn n1c_mark_app(const N1cRef &ref, uint64_t key);
+bool     n1c_app_denied_lockfree(const char *comm);
 bool     n1c_app_allowed(const char *comm, bool *struckOut, bool *deniedOut, bool *strictOut);
 void     n1c_video_strike(uint64_t appKey);
 

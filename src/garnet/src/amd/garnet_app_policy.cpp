@@ -86,6 +86,11 @@ bool allowlist_strict_on() {
     return rdna4native::g4::latch_is_on(v);
 }
 
+bool n1c_app_denied_lockfree(const char *comm) {
+    if (!comm || comm[0] == '\0') return false;
+    return rdna4native::g4::dl_contains(gDenyList, rdna4a_comm_key(comm));
+}
+
 bool n1c_app_allowed(const char *comm, bool *struckOut, bool *deniedOut, bool *strictOut) {
     n1c_ensure_locks();
     const bool strict = allowlist_strict_on();
