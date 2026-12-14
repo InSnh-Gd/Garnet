@@ -672,6 +672,29 @@ inline bool programWallDto(const AudioHw &hw, const rdna4aux::ActiveOutput &out,
 	return hw.wrSeg1(hw.cookie, kSeg1AudioDto0Phase, kAudioDtoPhase100Hz);
 }
 
+// Check whether the shared DCCG audio wall-clock DTO still targets `out`
+// (another active display head may have re-aimed DCCG_AUDIO_DTO_SOURCE).
+inline bool wallDtoMatches(const AudioHw &hw, const rdna4aux::ActiveOutput &out,
+                           uint64_t pixelClockHz) {
+	if (!hw.rdSeg1 || !out.found) return false;
+	const uint32_t src = hw.rdSeg1(hw.cookie, kSeg1AudioDtoSource);
+	if (src == 0xffffffffu) return false;
+	if (out.isDp) {
+		if (hw.dpDtoSourceClockKhz == 0u) return false;
+		if ((src & kAudioDtoSelMask) != kAudioDtoSelDp1) return false;
+		const uint32_t mod = hw.rdSeg1(hw.cookie, kSeg1AudioDto1Module);
+		const uint32_t phase = hw.rdSeg1(hw.cookie, kSeg1AudioDto1Phase);
+		return mod == hw.dpDtoSourceClockKhz * 10u && phase == kAudioDtoPhase100Hz;
+	}
+	const uint64_t module = pixelClockHz / 100u;
+	if (module == 0u || module > 0xffffffffull) return false;
+	if ((src & kAudioDtoSelMask) != 0u) return false;
+	if ((src & kAudioDto0SourceMask) != (out.otg & kAudioDto0SourceMask)) return false;
+	const uint32_t mod = hw.rdSeg1(hw.cookie, kSeg1AudioDto0Module);
+	const uint32_t phase = hw.rdSeg1(hw.cookie, kSeg1AudioDto0Phase);
+	return mod == static_cast<uint32_t>(module) && phase == kAudioDtoPhase100Hz;
+}
+
 struct LiveAudioKey {
 	bool active { false };
 	bool azaliaProgrammed { false };

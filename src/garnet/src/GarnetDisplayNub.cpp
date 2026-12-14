@@ -12,9 +12,13 @@
 #include "amd/native_disp.h"
 #include "amd/native_edid_map_pure.h"
 #include "amd/native_s1c.h"
+#include "dcn/GarnetAudioRate.h"
+#include "dcn/GarnetDisplayDdc.hpp"
 #include "dcn/dcn.hpp"
 #include "dcn/dcn41_gamma_hw.hpp"
 #include "dcn/dcn41_hdmi_auto.h"
+#include "dcn/dcn41_i2c_aux_xfer.hpp"
+#include "dcn/dcn_audio.h"
 #include "dcn/dcn_hdmi_modeset.h"
 #include "dcn/dcn_scanout_mt.h"
 #include "dcn/dcn_secondary_plane.h"
@@ -283,6 +287,68 @@ void sec_fill_timing_range_v2(const rdna4fbprimary::TimingRangeV2Spec &s, IODisp
 	tr->dscBlockPredEnable             = s.dscBlockPredEnable;
 }
 
+bool audio_boot_arg_enabled() {
+	uint32_t arg = 1u;
+	const bool present = PE_parse_boot_argn("garnet-audio", &arg, sizeof(arg));
+	return rdna4audio::boot_arg_enabled(present, arg);
+}
+
+struct SecAudioHwCookie {
+	GarnetDriver *drv { nullptr };
+	uint32_t otg { 0u };
+};
+
+uint32_t sec_audio_rd_seg1(void *, uint32_t off) {
+	return rdna4dcn::readSeg(1u, off);
+}
+
+bool sec_audio_wr_seg1(void *, uint32_t off, uint32_t val) {
+	return rdna4dcn::writeSegAllowlisted(1u, off, val, "dispnub-audio");
+}
+
+uint32_t sec_audio_rd_seg2(void *, uint32_t off) {
+	return rdna4dcn::readSeg(2u, off);
+}
+
+bool sec_audio_wr_seg2(void *, uint32_t off, uint32_t val) {
+	return rdna4dcn::writeSegAllowlisted(2u, off, val, "dispnub-audio");
+}
+
+bool sec_audio_wr_azalia(void *, uint32_t off, uint32_t val) {
+	return rdna4dcn::writeAzaliaSeg2(off, val);
+}
+
+uint32_t sec_resolve_dp_dto_khz(const SecAudioHwCookie *cookie) {
+	uint32_t pll = 0u;
+	uint32_t dfs = 0u;
+	rdna4dal::ClockSnapshot snap {};
+	if (rdna4dcn::dcn_dal_clock_snapshot(&snap)) {
+		pll = snap.references.pllRequest;
+		dfs = snap.references.dpRefDfs;
+	}
+	if ((pll == 0u || pll == 0xffffffffu || dfs == 0u || dfs == 0xffffffffu) &&
+	    cookie && cookie->drv) {
+		pll = cookie->drv->mmioRead32(rdna4dal::kRegPllReq);
+		dfs = cookie->drv->mmioRead32(rdna4dal::kRegDpRefDfs);
+	}
+	const uint32_t dtoMod = (cookie && cookie->otg < 4u)
+	                            ? rdna4dcn::readSeg(1u, rdna4modeset::kSeg1DpDto0Modulo + cookie->otg * 4u)
+	                            : 0u;
+	return rdna4hdmiauto::resolve_dpref_clk_hz(pll, dfs, dtoMod) / 1000u;
+}
+
+rdna4audio::AudioHw make_sec_audio_hw(SecAudioHwCookie *cookie) {
+	rdna4audio::AudioHw hw {};
+	hw.cookie              = cookie;
+	hw.rdSeg1              = sec_audio_rd_seg1;
+	hw.wrSeg1              = sec_audio_wr_seg1;
+	hw.rdSeg2              = sec_audio_rd_seg2;
+	hw.wrSeg2              = sec_audio_wr_seg2;
+	hw.wrAzaliaSeg2        = sec_audio_wr_azalia;
+	hw.dpDtoSourceClockKhz = sec_resolve_dp_dto_khz(cookie);
+	return hw;
+}
+
 } // namespace
 
 const GarnetDispOps GarnetDisplayNub::kDispOps = {
@@ -315,8 +381,12 @@ IOReturn GarnetDisplayNub::setPowerState(unsigned long, IOService *) {
 void GarnetDisplayNub::systemWillShutdown(IOOptionBits specifier) {
 	__atomic_store_n(&fStopping, 1u, __ATOMIC_SEQ_CST);
 	OSObject *dropTarget = nullptr;
+	uint32_t slotIndex = 0u;
+	bool wasDdc = false;
 	if (gNubLock) {
 		IOLockLock(gNubLock);
+		slotIndex = fSlotIndex;
+		wasDdc = fDdcAttached;
 		fSnapValid = false;
 		fIrqEnabled = false;
 		fIrqPending = false;
@@ -328,6 +398,10 @@ void GarnetDisplayNub::systemWillShutdown(IOOptionBits specifier) {
 	}
 	if (dropTarget) dropTarget->release();
 	teardownVbl(/*destroyWorkLoop=*/true);
+	if (wasDdc && slotIndex < rdna4ddc::kMaxHeads) {
+		garnet_ddc_on_s3_suspend(slotIndex);
+	}
+	teardownSecondaryAudio("s5-shutdown", /*touchHw=*/false);
 	super::systemWillShutdown(specifier);
 }
 
@@ -1098,12 +1172,19 @@ void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo 
 		fMaxDppClkKhz = linkInfo->maxDppClkKhz;
 		fLinkBpc = linkInfo->linkBpc ? linkInfo->linkBpc : 8u;
 		fHdrActive = linkInfo->hdrActive;
+		fDig = linkInfo->dig;
+		fLink = linkInfo->link;
+		fHpdInst = linkInfo->hpd;
+		fAuxInst = linkInfo->auxLine;
+		fTrainedLinkRate = linkInfo->trainedLinkRate;
+		fIsHdmiMode = linkInfo->isHdmiMode;
 	} else {
 		fDpcdCaps = rdna4aux::DpcdCaps {};
 		fHdmiCaps = rdna4hdmiauto::HdmiSinkCaps {};
 		if (!fIsDp && fSnap.edidLen >= rdna4edidmodes::BlockSize) {
 			(void)rdna4hdmiauto::parse_hdmi_cta_caps(fSnap.edid, fSnap.edidLen, &fHdmiCaps);
 		}
+		fIsHdmiMode = !fIsDp && fHdmiCaps.valid && fHdmiCaps.isHdmi;
 	}
 
 	fCtaCaps = rdna4edidmodes::CtaColorCaps {};
@@ -1333,6 +1414,8 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		if (noOp) return kIOReturnSuccess;
 		if (!owner) return kIOReturnNotReady;
 
+		teardownSecondaryAudio("modeset", /*touchHw=*/true);
+
 		uint8_t newLinkBpc = 8u;
 		bool newHdrActive = false;
 		GarnetDispSnap newSnap {};
@@ -1341,17 +1424,27 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 		    owner, dispIdx, target, req->depth, wantHdr, bpcCap,
 		    edidCopy, edidLen, &newLinkBpc, &newHdrActive, &newSnap, &newHTotal, &newVTotal);
 		owner->release();
-		if (!ok) return kIOReturnUnsupported;
+		if (!ok) {
+			syncSecondaryAudio();
+			return kIOReturnUnsupported;
+		}
 
 		uint32_t updatedOtg = DCN41_NUM_PIPES;
 		uint32_t updatedPeriodUs = 16667u;
 		bool didUpdate = false;
+		rdna4dcn::SecondarySlotLinkInfo refreshedLink {};
+		const bool haveRefreshedLink =
+		    rdna4dcn::querySecondarySlotLinkInfo(dispIdx, &refreshedLink);
 		IOLockLock(gNubLock);
 		if (nub_owned_locked(this, nullptr) && fSnapValid && fModes) {
 			fCurrentMode = req->modeId;
 			fCurrentDepth = req->depth;
 			fLinkBpc = newLinkBpc;
 			fHdrActive = newHdrActive;
+			if (haveRefreshedLink) {
+				fTrainedLinkRate = refreshedLink.trainedLinkRate;
+				fIsHdmiMode = refreshedLink.isHdmiMode;
+			}
 			const uint32_t effHTotal = newHTotal ? newHTotal : (target.width + target.hBlank);
 			const uint32_t effVTotal = newVTotal ? newVTotal : (target.height + target.vBlank);
 			if (garnetdisp_snap_valid_dynamic(&newSnap) == GARNET_DSV_OK) {
@@ -1387,6 +1480,11 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 				updateVblOnlineState(true, updatedOtg, updatedPeriodUs);
 			}
 			(void)rdna4disp_refresh_pipes();
+			if (dispIdx < rdna4ddc::kMaxHeads) {
+				garnet_ddc_set_hdr_active(dispIdx, newHdrActive);
+				garnet_ddc_on_modeset_complete(dispIdx);
+			}
+			syncSecondaryAudio();
 		}
 		return kIOReturnSuccess;
 	}
@@ -1773,6 +1871,372 @@ IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
 	}
 }
 
+rdna4aux::ActiveOutput GarnetDisplayNub::buildActiveOutputLocked() const {
+	rdna4aux::ActiveOutput out {};
+	if (!fSnapValid || fSnap.otg >= DCN41_NUM_PIPES || fDig >= rdna4audio::kMaxDigInstances) {
+		return out;
+	}
+	out.found = true;
+	out.isDp = fIsDp;
+	out.otg = fSnap.otg;
+	out.dig = fDig;
+	out.link = fLink;
+	out.hpd = fHpdInst;
+	if (fIsDp) {
+		out.digMode = rdna4dpms::kDigModeDp;
+		out.aux = fAuxInst;
+		out.auxValid = (fAuxInst < 6u);
+	} else {
+		out.digMode = fIsHdmiMode ? rdna4dpms::kDigModeHdmiTmds : rdna4dpms::kDigModeDviTmds;
+		out.aux = fSnap.ddcLine;
+		out.auxValid = false;
+	}
+	return out;
+}
+
+void GarnetDisplayNub::syncDdcAfterOnline(IOService *fbArg, bool forceAttach) {
+	if (!gNubLock) return;
+	IOService *fb = nullptr;
+	GarnetDdcHeadConfig cfg {};
+	rdna4ddc::SecondaryDdcBusKey nextKey {};
+	rdna4ddc::SecondaryDdcOnlineAction act = rdna4ddc::SecondaryDdcOnlineAction::kNone;
+
+	IOLockLock(gNubLock);
+	const bool online = nub_owned_locked(this, nullptr) && fSnapValid &&
+	                    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u;
+	if (online) {
+		fb = fbArg ? fbArg : fFb;
+		if (fb) {
+			fb->retain();
+			nextKey.isDp = fIsDp;
+			nextKey.ddcLine = static_cast<uint8_t>(fSnap.ddcLine);
+			nextKey.auxInst = fAuxInst;
+			nextKey.hpdInst = fHpdInst;
+			nextKey.edidFingerprint = rdna4ddc::edid_fingerprint(fSnap.edid, fSnap.edidLen);
+			act = forceAttach
+			          ? ((fSlotIndex > 0u && fSlotIndex < rdna4ddc::kMaxHeads)
+			                 ? rdna4ddc::SecondaryDdcOnlineAction::kAttach
+			                 : rdna4ddc::SecondaryDdcOnlineAction::kNone)
+			          : rdna4ddc::decide_secondary_ddc_online_action(
+			                fSlotIndex, true, fDdcAttached, fDdcBusKey, nextKey);
+			cfg.headIndex = fSlotIndex;
+			cfg.isDp = fIsDp;
+			cfg.ddcLine = nextKey.ddcLine;
+			cfg.auxInst = nextKey.auxInst;
+			cfg.hpdInst = nextKey.hpdInst;
+			cfg.mstActive = false;
+			cfg.hdr10Active = fHdrActive;
+			cfg.interfaceId = 0u;
+		}
+	}
+	IOLockUnlock(gNubLock);
+
+	if (!fb || act == rdna4ddc::SecondaryDdcOnlineAction::kNone) {
+		if (fb) fb->release();
+		return;
+	}
+
+	// All GarnetDisplayDdc lifecycle calls execute strictly OUTSIDE gNubLock.
+	if (act == rdna4ddc::SecondaryDdcOnlineAction::kAttach ||
+	    act == rdna4ddc::SecondaryDdcOnlineAction::kReattach) {
+		if (garnet_ddc_attach_display(fb, cfg)) {
+			IOLockLock(gNubLock);
+			fDdcAttached = true;
+			fDdcBusKey = nextKey;
+			IOLockUnlock(gNubLock);
+		}
+	} else if (act == rdna4ddc::SecondaryDdcOnlineAction::kResetAndReconnect) {
+		garnet_ddc_on_hpd(cfg.headIndex, false, nullptr);
+		garnet_ddc_on_hpd(cfg.headIndex, true, &cfg);
+		garnet_ddc_set_hdr_active(cfg.headIndex, cfg.hdr10Active);
+		IOLockLock(gNubLock);
+		fDdcBusKey = nextKey;
+		IOLockUnlock(gNubLock);
+	} else if (act == rdna4ddc::SecondaryDdcOnlineAction::kHpdReconnect) {
+		garnet_ddc_on_hpd(cfg.headIndex, true, &cfg);
+		garnet_ddc_set_hdr_active(cfg.headIndex, cfg.hdr10Active);
+		IOLockLock(gNubLock);
+		fDdcBusKey = nextKey;
+		IOLockUnlock(gNubLock);
+	}
+	fb->release();
+}
+
+void GarnetDisplayNub::mirrorAudioPropertiesToFb(IOService *fb) {
+	if (!fb || !fAudioLock) return;
+	IOLockLock(fAudioLock);
+	rdna4dcn::audioPublishProperties(fb, fAudio);
+	IOLockUnlock(fAudioLock);
+}
+
+void GarnetDisplayNub::syncSecondaryAudio(const rdna4audio::AudioConfig *overrideCfg,
+                                          bool *outApplied) {
+	if (outApplied) *outApplied = false;
+	if (!gNubLock || !fAudioLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+	    garnet_primary_fb_transitions_blocked()) {
+		return;
+	}
+
+	GarnetDriver *owner = nullptr;
+	IOService *fb = nullptr;
+	rdna4aux::ActiveOutput out {};
+	uint8_t edidCopy[256] {};
+	size_t edidLen = 0u;
+	uint64_t pixHz = 0ull;
+	uint8_t trainedRate = 0x1eu;
+
+	IOLockLock(gNubLock);
+	if (nub_owned_locked(this, nullptr) && fSnapValid && fOwner &&
+	    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
+		out = buildActiveOutputLocked();
+		if (out.found) {
+			owner = fOwner;
+			owner->retain();
+			if (fFb) {
+				fb = fFb;
+				fb->retain();
+			}
+			edidLen = (fSnap.edidLen <= sizeof(edidCopy)) ? fSnap.edidLen : 0u;
+			if (edidLen > 0u) memcpy(edidCopy, fSnap.edid, edidLen);
+			pixHz = fSnap.pixHz;
+			trainedRate = fTrainedLinkRate ? fTrainedLinkRate : 0x1eu;
+		}
+	}
+	IOLockUnlock(gNubLock);
+
+	if (!owner || !out.found) {
+		if (fb) fb->release();
+		if (owner) owner->release();
+		return;
+	}
+
+	bool applied = false;
+	IOLockLock(fAudioLock);
+	fAudio.gateEnabled = audio_boot_arg_enabled();
+	rdna4dcn::audioRefreshCapabilities(this, fAudio, edidCopy, edidLen, out);
+	if (rdna4dcn::bind(owner) == 0u) {
+		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+		if (txn.ok) {
+			SecAudioHwCookie cookie { owner, out.otg };
+			const rdna4audio::AudioHw audHw = make_sec_audio_hw(&cookie);
+			if (overrideCfg) {
+				applied = rdna4dcn::audioApply(this, fAudio, audHw, out, pixHz,
+				                               trainedRate, overrideCfg);
+			} else {
+				applied = rdna4dcn::audioApply(this, fAudio, audHw, out, pixHz, trainedRate);
+				if (applied && fAudio.requestedValid) {
+					rdna4audio::AudioRateCache cache {
+						fAudio.requestedValid, fAudio.requestedRateHz,
+						fAudio.requestedChannels, fAudio.requestedEndpoint
+					};
+					uint32_t ep = 0u;
+					if (rdna4audio::shouldReplayAudioRate(
+					        cache, fAudio.gateEnabled, out.found, fAudio.caps,
+					        rdna4audio::selectEndpointForOutput(out), &ep)) {
+						rdna4audio::AudioConfig replayCfg {};
+						replayCfg.sampleRateHz = cache.requestedRateHz;
+						replayCfg.channels = static_cast<uint8_t>(cache.requestedChannels);
+						replayCfg.bitsPerSample = 16u;
+						replayCfg.speakerAlloc =
+						    fAudio.caps.speakerAlloc ? fAudio.caps.speakerAlloc : 0x01u;
+						replayCfg.endpoint = ep;
+						(void)rdna4dcn::audioApply(this, fAudio, audHw, out, pixHz,
+						                           trainedRate, &replayCfg);
+					}
+				}
+			}
+		}
+	}
+	if (fb) {
+		rdna4dcn::audioPublishProperties(fb, fAudio);
+	}
+	IOLockUnlock(fAudioLock);
+
+	if (outApplied) *outApplied = applied;
+	if (fb) fb->release();
+	owner->release();
+}
+
+void GarnetDisplayNub::teardownSecondaryAudio(const char *reason, bool touchHw) {
+	if (!gNubLock || !fAudioLock) return;
+
+	GarnetDriver *owner = nullptr;
+	IOService *fb = nullptr;
+	rdna4aux::ActiveOutput out {};
+
+	IOLockLock(gNubLock);
+	out = buildActiveOutputLocked();
+	if (touchHw && fOwner && !garnet_primary_fb_transitions_blocked()) {
+		owner = fOwner;
+		owner->retain();
+	}
+	if (fFb) {
+		fb = fFb;
+		fb->retain();
+	}
+	IOLockUnlock(gNubLock);
+
+	IOLockLock(fAudioLock);
+	if (touchHw && owner && fAudio.active && out.found && rdna4dcn::bind(owner) == 0u) {
+		rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+		if (txn.ok) {
+			SecAudioHwCookie cookie { owner, out.otg };
+			const rdna4audio::AudioHw audHw = make_sec_audio_hw(&cookie);
+			rdna4dcn::audioTeardown(this, fAudio, audHw, out, reason);
+		} else {
+			rdna4audio::AudioHw noHw {};
+			rdna4aux::ActiveOutput noOut {};
+			rdna4dcn::audioTeardown(this, fAudio, noHw, noOut, reason);
+		}
+	} else {
+		rdna4audio::AudioHw noHw {};
+		rdna4aux::ActiveOutput noOut {};
+		rdna4dcn::audioTeardown(this, fAudio, noHw, noOut, reason);
+	}
+	if (fb) {
+		rdna4dcn::audioPublishProperties(fb, fAudio);
+	}
+	IOLockUnlock(fAudioLock);
+
+	if (fb) fb->release();
+	if (owner) owner->release();
+}
+
+IOReturn GarnetDisplayNub::handleDdcRequest(const GarnetDispDdcReq *req) {
+	if (!req || req->abi != GARNET_DISP_DDC_ABI || !gNubLock) return kIOReturnBadArgument;
+
+	switch (req->op) {
+	case GARNET_DISP_DDC_OP_ATTACH_FB: {
+		IOService *fb = static_cast<IOService *>(req->obj);
+		if (!fb) return kIOReturnBadArgument;
+		IOService *oldFb = nullptr;
+		IOLockLock(gNubLock);
+		if (!nub_owned_locked(this, nullptr) ||
+		    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+			IOLockUnlock(gNubLock);
+			return kIOReturnNotReady;
+		}
+		if (fFb != fb) {
+			oldFb = fFb;
+			fFb = fb;
+			fFb->retain();
+		}
+		IOLockUnlock(gNubLock);
+		if (oldFb) oldFb->release();
+		syncDdcAfterOnline(fb, /*forceAttach=*/false);
+		mirrorAudioPropertiesToFb(fb);
+		return kIOReturnSuccess;
+	}
+
+	case GARNET_DISP_DDC_OP_DETACH_FB: {
+		IOService *fb = static_cast<IOService *>(req->obj);
+		IOService *dropFb = nullptr;
+		uint32_t slotIdx = 0u;
+		bool wasDdc = false;
+		IOLockLock(gNubLock);
+		slotIdx = fSlotIndex;
+		if (!fb || fFb == fb) {
+			dropFb = fFb;
+			fFb = nullptr;
+			wasDdc = fDdcAttached;
+			fDdcAttached = false;
+			fDdcBusKey = {};
+		}
+		IOLockUnlock(gNubLock);
+		if (wasDdc && slotIdx < rdna4ddc::kMaxHeads) {
+			if (garnet_primary_fb_transitions_blocked()) {
+				garnet_ddc_on_s3_suspend(slotIdx);
+			} else {
+				garnet_ddc_detach_display(slotIdx);
+			}
+		}
+		if (dropFb) {
+			rdna4dcn::audioCancelPropertyNotify(dropFb);
+			dropFb->release();
+		}
+		return kIOReturnSuccess;
+	}
+
+	case GARNET_DISP_DDC_OP_I2C_REQ: {
+		auto *i2cReq = static_cast<IOI2CRequest *>(req->obj);
+		if (!i2cReq) return kIOReturnBadArgument;
+		if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) return kIOReturnNotReady;
+		const uint32_t slotIdx = fSlotIndex;
+		if (slotIdx == 0u || slotIdx >= rdna4ddc::kMaxHeads) return kIOReturnUnsupported;
+		return garnet_ddc_do_i2c_request(slotIdx, i2cReq);
+	}
+
+	default:
+		return kIOReturnUnsupported;
+	}
+}
+
+IOReturn GarnetDisplayNub::message(UInt32 type, IOService *provider, void *argument) {
+	if (type != kGarnetAudioSetRateMessage) {
+		return super::message(type, provider, argument);
+	}
+	if (!provider || !provider->getProperty("Garnet,HDAVersion")) {
+		return kIOReturnNotPrivileged;
+	}
+	const auto *req = static_cast<const GarnetAudioRateRequest *>(argument);
+	if (!req || req->magic != kGarnetAudioRateMagic ||
+	    req->version != kGarnetAudioRateVersion || !gNubLock || !fAudioLock) {
+		return kIOReturnBadArgument;
+	}
+	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+	    garnet_primary_fb_transitions_blocked()) {
+		return kIOReturnNotReady;
+	}
+
+	rdna4aux::ActiveOutput out {};
+	IOLockLock(gNubLock);
+	if (nub_owned_locked(this, nullptr) && fSnapValid) {
+		out = buildActiveOutputLocked();
+	}
+	IOLockUnlock(gNubLock);
+	if (!out.found) return kIOReturnNotReady;
+
+	const uint32_t activeEp = rdna4audio::selectEndpointForOutput(out);
+	if (req->endpoint != 0xFFFFFFFFu && req->endpoint != activeEp) {
+		return kIOReturnBadArgument;
+	}
+
+	rdna4audio::AudioConfig cfg {};
+	bool validCaps = false;
+	IOLockLock(fAudioLock);
+	const uint8_t rateBit = rdna4audio::rateBitForHz(req->sample_rate_hz);
+	if (fAudio.gateEnabled && fAudio.caps.audioSupported &&
+	    rateBit != 0u && (fAudio.caps.lpcmRateMask & rateBit) != 0u &&
+	    req->channels >= 2u && req->channels <= fAudio.caps.maxChannels &&
+	    (req->channels & 1u) == 0u) {
+		cfg.sampleRateHz = req->sample_rate_hz;
+		cfg.channels = static_cast<uint8_t>(req->channels);
+		cfg.bitsPerSample = 16u;
+		cfg.speakerAlloc = fAudio.caps.speakerAlloc ? fAudio.caps.speakerAlloc : 0x01u;
+		cfg.endpoint = activeEp;
+		validCaps = true;
+	}
+	IOLockUnlock(fAudioLock);
+
+	if (!validCaps) return kIOReturnUnsupported;
+
+	bool applied = false;
+	syncSecondaryAudio(&cfg, &applied);
+	if (applied) {
+		IOLockLock(fAudioLock);
+		rdna4audio::AudioRateCache cache {};
+		if (rdna4audio::recordAudioRateRequest(cache, req->sample_rate_hz,
+		                                       req->channels, req->endpoint)) {
+			fAudio.requestedValid    = cache.valid;
+			fAudio.requestedRateHz   = cache.requestedRateHz;
+			fAudio.requestedChannels = cache.requestedChannels;
+			fAudio.requestedEndpoint = cache.requestedEndpoint;
+		}
+		IOLockUnlock(fAudioLock);
+	}
+	return applied ? kIOReturnSuccess : kIOReturnIOError;
+}
+
 IOReturn GarnetDisplayNub::callPlatformFunction(const OSSymbol *functionName,
                                                 bool waitForFunction,
                                                 void *param1,
@@ -1821,6 +2285,9 @@ IOReturn GarnetDisplayNub::callPlatformFunction(const OSSymbol *functionName,
 		if (name && strcmp(name, GARNET_DISP_FN_MODES) == 0) {
 			return handleModeRequest(static_cast<GarnetDispModeReq *>(param1));
 		}
+		if (name && strcmp(name, GARNET_DISP_FN_DDC) == 0) {
+			return handleDdcRequest(static_cast<const GarnetDispDdcReq *>(param1));
+		}
 	}
 	return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
@@ -1830,6 +2297,16 @@ void GarnetDisplayNub::free(void) {
 	if (fVblLock) {
 		IOLockFree(fVblLock);
 		fVblLock = nullptr;
+	}
+	rdna4dcn::audioCancelPropertyNotify(this);
+	if (fFb) {
+		rdna4dcn::audioCancelPropertyNotify(fFb);
+		fFb->release();
+		fFb = nullptr;
+	}
+	if (fAudioLock) {
+		IOLockFree(fAudioLock);
+		fAudioLock = nullptr;
 	}
 	if (fModes) {
 		IOFree(fModes, sizeof(rdna4fbprimary::ModeTable));
@@ -1879,23 +2356,45 @@ int GarnetDisplayNub::opPower(void *nub, uint32_t state) {
 	if (!nub || !gNubLock) return 0;
 	if (garnet_primary_fb_transitions_blocked()) return 0;
 	GarnetDriver *owner = nullptr;
+	GarnetDisplayNub *self = nullptr;
 	uint32_t idx = 0u;
 	bool online = false;
+	bool isDp = false;
+	uint8_t auxInst = 0u;
 	IOLockLock(gNubLock);
 	if (nub_owned_locked(nub, &idx)) {
-		GarnetDisplayNub *self = gNubs[idx - 1u];
-		if (self && __atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) == 0u &&
-		    self->fSnapValid && self->fOwner && !self->fOwner->isDriverStopping()) {
+		GarnetDisplayNub *cand = gNubs[idx - 1u];
+		if (cand && __atomic_load_n(&cand->fStopping, __ATOMIC_ACQUIRE) == 0u &&
+		    cand->fSnapValid && cand->fOwner && !cand->fOwner->isDriverStopping()) {
 			online = true;
-			owner = self->fOwner;
+			isDp = cand->fIsDp;
+			auxInst = cand->fAuxInst;
+			self = cand;
+			self->retain();
+			owner = cand->fOwner;
 			owner->retain();
 		}
 	}
 	IOLockUnlock(gNubLock);
-	if (!online || !owner || idx == 0u) return 0;
+	if (!online || !owner || !self || idx == 0u) {
+		if (self) self->release();
+		if (owner) owner->release();
+		return 0;
+	}
 
 	const bool powerOn = (state >= 2u);
+	if (!powerOn) {
+		if (isDp) rdna4dcn::ddc_aux_set_dpms_blanked(auxInst, true);
+		if (idx < rdna4ddc::kMaxHeads) garnet_ddc_on_dpms(idx, true);
+		self->teardownSecondaryAudio("dpms-off", /*touchHw=*/true);
+	}
 	const bool ok = rdna4dcn::setSecondaryPlanePower(owner, idx, powerOn);
+	if (powerOn && ok) {
+		if (isDp) rdna4dcn::ddc_aux_set_dpms_blanked(auxInst, false);
+		if (idx < rdna4ddc::kMaxHeads) garnet_ddc_on_dpms(idx, false);
+		self->syncSecondaryAudio();
+	}
+	self->release();
 	owner->release();
 	return ok ? 0 : -1;
 }
@@ -1929,7 +2428,9 @@ bool GarnetDisplayNub::createSlotLockedUnlocked(GarnetDriver *owner, uint32_t in
 	nub->fGeneration = 1ull;
 	ensure_vbl_lookup_lock();
 	nub->fVblLock = IOLockAlloc();
-	if (!nub->fVblLock) {
+	nub->fAudioLock = IOLockAlloc();
+	nub->fAudio.gateEnabled = audio_boot_arg_enabled();
+	if (!nub->fVblLock || !nub->fAudioLock) {
 		nub->release();
 		return false;
 	}
@@ -2073,6 +2574,8 @@ bool GarnetDisplayNub::publishDynamic(GarnetDriver *owner,
 	       snap.index, snap.otg, snap.w, snap.h, snap.pitchBytes, isDp ? "DP" : "HDMI",
 	       static_cast<unsigned long long>(nub->fGeneration));
 	nub->updateVblOnlineState(true, snap.otg, vbl_period_us_from_timing(snap.pixHz, hTotal, vTotal));
+	nub->syncDdcAfterOnline(nullptr, /*forceAttach=*/false);
+	nub->syncSecondaryAudio();
 	nub->dispatchConnectChange();
 	nub->release();
 	return true;
@@ -2080,13 +2583,26 @@ bool GarnetDisplayNub::publishDynamic(GarnetDriver *owner,
 
 void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
 	if (index < 1u || index > GARNET_DISP_INDEX_MAX || !gNubLock) return;
+	GarnetDisplayNub *audioNub = nullptr;
+	IOLockLock(gNubLock);
+	audioNub = gNubs[index - 1u];
+	if (audioNub) audioNub->retain();
+	IOLockUnlock(gNubLock);
+	if (audioNub) {
+		audioNub->teardownSecondaryAudio(notifyOs ? "hpd-unplug" : "s3-sleep",
+		                                 /*touchHw=*/!garnet_primary_fb_transitions_blocked());
+		audioNub->release();
+	}
+
 	GarnetDisplayNub *nub = nullptr;
 	bool wasOnline = false;
 	bool doNotify = false;
+	bool wasDdc = false;
 	IOLockLock(gNubLock);
 	nub = gNubs[index - 1u];
 	if (nub) {
 		wasOnline = nub->fSnapValid;
+		wasDdc = nub->fDdcAttached;
 		nub->fSnapValid = false;
 		++nub->fGeneration;
 		nub->setProperty("Garnet,Online", kOSBooleanFalse);
@@ -2097,6 +2613,13 @@ void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
 	}
 	IOLockUnlock(gNubLock);
 
+	if (wasDdc && index < rdna4ddc::kMaxHeads) {
+		if (notifyOs) {
+			garnet_ddc_on_hpd(index, false, nullptr);
+		} else {
+			garnet_ddc_on_s3_suspend(index);
+		}
+	}
 	if (wasOnline) {
 		NUBLOG("offline index=%u (notify=%u)", index, notifyOs ? 1u : 0u);
 	}
@@ -2113,11 +2636,13 @@ void GarnetDisplayNub::quiesceAllForShutdown() {
 	if (!gNubLock) return;
 	GarnetDisplayNub *nubs[GARNET_DISP_INDEX_MAX] {};
 	OSObject *dropTargets[GARNET_DISP_INDEX_MAX] {};
+	bool ddcQuiesce[GARNET_DISP_INDEX_MAX] {};
 	IOLockLock(gNubLock);
 	for (uint32_t i = 0u; i < GARNET_DISP_INDEX_MAX; ++i) {
 		GarnetDisplayNub *nub = gNubs[i];
 		if (!nub) continue;
 		__atomic_store_n(&nub->fStopping, 1u, __ATOMIC_SEQ_CST);
+		ddcQuiesce[i] = nub->fDdcAttached;
 		nub->fSnapValid = false;
 		nub->fIrqEnabled = false;
 		nub->fIrqPending = false;
@@ -2133,8 +2658,13 @@ void GarnetDisplayNub::quiesceAllForShutdown() {
 	IOLockUnlock(gNubLock);
 	for (uint32_t i = 0u; i < GARNET_DISP_INDEX_MAX; ++i) {
 		if (dropTargets[i]) dropTargets[i]->release();
+		const uint32_t slotIdx = i + 1u;
+		if (ddcQuiesce[i] && slotIdx < rdna4ddc::kMaxHeads) {
+			garnet_ddc_on_s3_suspend(slotIdx);
+		}
 		if (nubs[i]) {
 			nubs[i]->teardownVbl(/*destroyWorkLoop=*/true);
+			nubs[i]->teardownSecondaryAudio("s5-shutdown", /*touchHw=*/false);
 			nubs[i]->release();
 		}
 	}
@@ -2144,11 +2674,15 @@ void GarnetDisplayNub::withdraw(uint32_t index) {
 	if (index < 1u || index > GARNET_DISP_INDEX_MAX || !gNubLock) return;
 	GarnetDisplayNub *nub = nullptr;
 	OSObject *dropTarget = nullptr;
+	bool wasDdc = false;
 	IOLockLock(gNubLock);
 	nub = gNubs[index - 1u];
 	gNubs[index - 1u] = nullptr;
 	if (nub) {
 		__atomic_store_n(&nub->fStopping, 1u, __ATOMIC_SEQ_CST);
+		wasDdc = nub->fDdcAttached;
+		nub->fDdcAttached = false;
+		nub->fDdcBusKey = {};
 		nub->fSnapValid = false;
 		nub->fIrqEnabled = false;
 		nub->fIrqPending = false;
@@ -2168,6 +2702,16 @@ void GarnetDisplayNub::withdraw(uint32_t index) {
 	if (dropTarget) dropTarget->release();
 	if (!nub) return;
 	nub->teardownVbl(/*destroyWorkLoop=*/true);
+	const bool blocked = garnet_primary_fb_transitions_blocked();
+	if (wasDdc && index < rdna4ddc::kMaxHeads) {
+		if (blocked) {
+			garnet_ddc_on_s3_suspend(index);
+		} else {
+			garnet_ddc_detach_display(index);
+		}
+	}
+	nub->teardownSecondaryAudio("stop", /*touchHw=*/!blocked);
+	rdna4dcn::audioCancelPropertyNotify(nub);
 	// Never call terminate(kIOServiceSynchronous) or PMstop() here: synchronous
 	// terminate on a PM-managed IOFramebuffer provider deadlocks IOPMrootDomain
 	// / PMHaltWorker during shutdown or sleep. free() balances PMstop() cleanly.

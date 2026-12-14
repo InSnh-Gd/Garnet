@@ -18,6 +18,7 @@
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include <sys/kauth.h>
@@ -1126,88 +1127,101 @@ IOMemoryDescriptor *GarnetHDAU::copyControlMemory() {
 	return md;
 }
 
-uint32_t GarnetHDAU::endpointHint() const {
-	if (!fGpuPci) return 0xFFFFFFFFu;
-	OSObject *prop = fGpuPci->copyProperty("Garnet,AudioEndpoint");
-	if (OSNumber *value = OSDynamicCast(OSNumber, prop)) {
-		const uint32_t hint = value->unsigned32BitValue();
-		prop->release();
-		return hint;
-	}
-	if (prop) prop->release();
-	OSIterator *iter = fGpuPci->getChildIterator(gIOServicePlane);
-	if (!iter) return 0xFFFFFFFFu;
-	uint32_t hint = 0xFFFFFFFFu;
-	IOService *child = nullptr;
-	while ((child = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
-		OSObject *cprop = child->copyProperty("Garnet,AudioEndpoint");
-		if (OSNumber *value = OSDynamicCast(OSNumber, cprop)) {
-			hint = value->unsigned32BitValue();
-			cprop->release();
-			break;
+namespace {
+
+constexpr uint32_t kMaxAudioTargets = 12u;
+
+rdna4hda::AudioTargetCandidate describeAudioCandidate(IOService *svc, bool isPrimary, bool isNub) {
+	rdna4hda::AudioTargetCandidate cand {};
+	cand.isPrimary = isPrimary;
+	cand.isNub = isNub;
+	if (!svc) return cand;
+
+	if (OSObject *epObj = svc->copyProperty("Garnet,AudioEndpoint")) {
+		if (const OSNumber *num = OSDynamicCast(OSNumber, epObj)) {
+			cand.endpoint = num->unsigned32BitValue();
 		}
-		if (cprop) cprop->release();
+		epObj->release();
 	}
-	iter->release();
-	return hint;
+	if (OSObject *chObj = svc->copyProperty("Garnet,AudioChannelsMax")) {
+		if (const OSNumber *num = OSDynamicCast(OSNumber, chObj)) {
+			if (num->unsigned32BitValue() > 0u) cand.hasAudioSink = true;
+		}
+		chObj->release();
+	}
+	if (!cand.hasAudioSink) {
+		if (OSObject *eldObj = svc->copyProperty("Garnet,AudioEld")) {
+			cand.hasAudioSink = true;
+			eldObj->release();
+		}
+	}
+	if (OSObject *stObj = svc->copyProperty("Garnet,AudioState")) {
+		if (const OSString *str = OSDynamicCast(OSString, stObj)) {
+			cand.stateReady = rdna4hda::hdau_audio_state_ready(str->getCStringNoCopy());
+		}
+		stObj->release();
+	}
+	return cand;
 }
 
-IOService *GarnetHDAU::copyAudioFramebuffer() const {
-	if (!fGpuPci) return nullptr;
-	auto findUnderGpu = [this](const char *className) -> IOService * {
+uint32_t collectAudioCandidatesUnderGpu(IOPCIDevice *gpuPci,
+                                        IOService *outSvcs[kMaxAudioTargets],
+                                        rdna4hda::AudioTargetCandidate outCands[kMaxAudioTargets]) {
+	if (!gpuPci) return 0u;
+	uint32_t count = 0u;
+	auto collectClass = [&](const char *className, bool isPrimary, bool isNub) {
 		OSDictionary *match = IOService::serviceMatching(className);
-		if (!match) return nullptr;
+		if (!match) return;
 		OSIterator *iter = IOService::getMatchingServices(match);
 		match->release();
-		if (!iter) return nullptr;
-		IOService *found = nullptr;
-		while (OSObject *object = iter->getNextObject()) {
+		if (!iter) return;
+		while (count < kMaxAudioTargets) {
+			OSObject *object = iter->getNextObject();
+			if (!object) break;
 			IOService *service = OSDynamicCast(IOService, object);
 			if (!service || service->isInactive()) continue;
-			if (serviceHasAncestor(service, fGpuPci)) {
-				service->retain();
-				found = service;
-				break;
-			}
+			if (!serviceHasAncestor(service, gpuPci)) continue;
+			service->retain();
+			outSvcs[count] = service;
+			outCands[count] = describeAudioCandidate(service, isPrimary, isNub);
+			++count;
 		}
 		iter->release();
-		return found;
 	};
-	auto hasAudioSink = [](IOService *svc) -> bool {
-		if (!svc) return false;
-		if (OSObject *ch = svc->copyProperty("Garnet,AudioChannelsMax")) {
-			const OSNumber *num = OSDynamicCast(OSNumber, ch);
-			const bool ok = (num && num->unsigned32BitValue() > 0u);
-			ch->release();
-			return ok;
-		}
-		if (OSObject *eld = svc->copyProperty("Garnet,AudioEld")) {
-			eld->release();
-			return true;
-		}
-		return false;
-	};
+	collectClass("AMDGarnetPrimaryFramebuffer", /*isPrimary=*/true, /*isNub=*/false);
+	collectClass("GarnetDisplayNub", /*isPrimary=*/false, /*isNub=*/true);
+	collectClass("GarnetFramebuffer", /*isPrimary=*/false, /*isNub=*/false);
+	return count;
+}
 
-	IOService *primary = findUnderGpu("AMDGarnetPrimaryFramebuffer");
-	const bool primaryHasAudio = hasAudioSink(primary);
-	if (primary && primaryHasAudio) {
-		return primary;
+} // namespace
+
+uint32_t GarnetHDAU::endpointHint() const {
+	if (!fGpuPci) return 0xFFFFFFFFu;
+	IOService *svcs[kMaxAudioTargets] {};
+	rdna4hda::AudioTargetCandidate cands[kMaxAudioTargets] {};
+	const uint32_t count = collectAudioCandidatesUnderGpu(fGpuPci, svcs, cands);
+	const uint32_t ep = rdna4hda::hdau_pick_default_endpoint(cands, count);
+	for (uint32_t i = 0u; i < count; ++i) {
+		if (svcs[i]) svcs[i]->release();
 	}
-	IOService *secFb = findUnderGpu("GarnetFramebuffer");
-	IOService *secNub = secFb ? nullptr : findUnderGpu("GarnetDisplayNub");
-	const rdna4hda::AudioFbChoice choice = rdna4hda::hdau_select_audio_fb(
-	    primary != nullptr, primaryHasAudio, secFb != nullptr, secNub != nullptr);
+	return ep;
+}
 
+IOService *GarnetHDAU::copyAudioFramebuffer(uint32_t endpointHint) const {
+	if (!fGpuPci) return nullptr;
+	IOService *svcs[kMaxAudioTargets] {};
+	rdna4hda::AudioTargetCandidate cands[kMaxAudioTargets] {};
+	const uint32_t count = collectAudioCandidatesUnderGpu(fGpuPci, svcs, cands);
+	const int32_t chosen = rdna4hda::hdau_select_audio_target(cands, count, endpointHint);
 	IOService *selected = nullptr;
-	switch (choice) {
-	case rdna4hda::AudioFbChoice::Primary:      selected = primary; primary = nullptr; break;
-	case rdna4hda::AudioFbChoice::SecondaryFb:  selected = secFb;   secFb   = nullptr; break;
-	case rdna4hda::AudioFbChoice::SecondaryNub: selected = secNub;  secNub  = nullptr; break;
-	case rdna4hda::AudioFbChoice::None:         break;
+	if (chosen >= 0 && static_cast<uint32_t>(chosen) < count) {
+		selected = svcs[chosen];
+		svcs[chosen] = nullptr;
 	}
-	if (primary) primary->release();
-	if (secFb) secFb->release();
-	if (secNub) secNub->release();
+	for (uint32_t i = 0u; i < count; ++i) {
+		if (svcs[i]) svcs[i]->release();
+	}
 	return selected;
 }
 
@@ -1218,7 +1232,7 @@ bool GarnetHDAU::applyDisplayAudioRate(uint32_t rateHz, uint32_t channels,
 		(void)rdna4hda::hdau_rate_replay_record(fRateCache, rateHz, channels, endpoint);
 		IOLockUnlock(fLock);
 	}
-	IOService *fb = copyAudioFramebuffer();
+	IOService *fb = copyAudioFramebuffer(endpoint);
 	if (!fb) {
 		HDA_LOG("no display framebuffer; cached DCN rate %uHz/%uch for replay\n",
 		        rateHz, channels);
@@ -1310,6 +1324,11 @@ bool GarnetHDAU::start(IOService *provider) {
 		fFbNotifier = IOService::addMatchingNotification(
 		    gIOPublishNotification, fbMatch, &GarnetHDAU::fbPublishedTrampoline, this);
 		fbMatch->release();
+	}
+	if (OSDictionary *nubMatch = IOService::serviceMatching("GarnetDisplayNub")) {
+		fNubNotifier = IOService::addMatchingNotification(
+		    gIOPublishNotification, nubMatch, &GarnetHDAU::fbPublishedTrampoline, this);
+		nubMatch->release();
 	}
 	if (OSDictionary *drvMatch = IOService::serviceMatching("GarnetDriver")) {
 		fDriverNotifier = IOService::addMatchingNotification(
@@ -1451,6 +1470,10 @@ void GarnetHDAU::stop(IOService *provider) {
 	if (fFbNotifier) {
 		fFbNotifier->remove();
 		fFbNotifier = nullptr;
+	}
+	if (fNubNotifier) {
+		fNubNotifier->remove();
+		fNubNotifier = nullptr;
 	}
 	if (fFbReplayCall) {
 		(void)thread_call_cancel(fFbReplayCall);

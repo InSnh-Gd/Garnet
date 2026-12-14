@@ -3,7 +3,7 @@
 //
 // GarnetDisplayNub.hpp: Persistent IOService nubs published under IOPCIDevice
 // for secondary display heads, exposing "garnet.disp.ops" (ABI 3) and optional
-// state/gamma/connect-IRQ/VBL-IRQ platform functions so GarnetFramebuffer
+// state/gamma/connect-IRQ/VBL-IRQ/DDC/mode platform functions so GarnetFramebuffer
 // attaches at boot and transitions online <-> offline cleanly across cold boot
 // and hotplug.
 #pragma once
@@ -17,8 +17,10 @@
 
 #include "GarnetDisplayOps.h"
 #include "amd/amdgpu_gmc.h"
+#include "dcn/dcn41_ddc_ci_pure.h"
 #include "dcn/dcn41_hdmi_auto_pure.h"
 #include "dcn/dcn41_vbl_irq_pure.h"
+#include "dcn/dcn_audio.h"
 #include "dcn/edid_modes_pure.h"
 
 namespace rdna4fbprimary {
@@ -38,6 +40,7 @@ public:
 
 	IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
 	                              void *param1, void *param2, void *param3, void *param4) APPLE_KEXT_OVERRIDE;
+	IOReturn message(UInt32 type, IOService *provider, void *argument) APPLE_KEXT_OVERRIDE;
 	unsigned long maxCapabilityForDomainState(IOPMPowerFlags domainState) APPLE_KEXT_OVERRIDE;
 	unsigned long initialPowerStateForDomainState(IOPMPowerFlags domainState) APPLE_KEXT_OVERRIDE;
 	IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
@@ -108,10 +111,17 @@ private:
 	void onVblTimer();
 	void rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo *linkInfo);
 	uint64_t computeMaxPixelClockHzLocked() const;
+	rdna4aux::ActiveOutput buildActiveOutputLocked() const;
 	IOReturn handleGammaRequest(const GarnetDispGammaReq *req);
 	IOReturn handleIrqRequest(const GarnetDispIrqReg *reg);
 	IOReturn handleVblIrqRequest(const GarnetDispIrqReg *reg);
 	IOReturn handleModeRequest(GarnetDispModeReq *req);
+	IOReturn handleDdcRequest(const GarnetDispDdcReq *req);
+	void syncDdcAfterOnline(IOService *fb, bool forceAttach);
+	void syncSecondaryAudio(const rdna4audio::AudioConfig *overrideCfg = nullptr,
+	                        bool *outApplied = nullptr);
+	void teardownSecondaryAudio(const char *reason, bool touchHw = true);
+	void mirrorAudioPropertiesToFb(IOService *fb);
 
 	GarnetDriver           *fOwner { nullptr };
 	GarnetDispSnap          fSnap {};
@@ -168,4 +178,18 @@ private:
 	volatile uint32_t        fVblPeriodUs { 16667u };
 	volatile uint32_t        fVblOnline { 0u };
 	volatile uint32_t        fVblArmedAtomic { 0u };
+
+	uint8_t                 fDig { 0u };
+	uint8_t                 fLink { 0u };
+	uint8_t                 fHpdInst { 0u };
+	uint8_t                 fAuxInst { 0u };
+	uint8_t                 fTrainedLinkRate { 0u };
+	bool                    fIsHdmiMode { false };
+
+	IOService              *fFb { nullptr };
+	bool                    fDdcAttached { false };
+	rdna4ddc::SecondaryDdcBusKey fDdcBusKey {};
+
+	IOLock                 *fAudioLock { nullptr };
+	rdna4dcn::AudioRuntimeState fAudio {};
 };

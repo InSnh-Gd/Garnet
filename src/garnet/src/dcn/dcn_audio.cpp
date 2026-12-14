@@ -14,7 +14,7 @@ namespace rdna4dcn {
 
 namespace {
 
-constexpr uint32_t kMaxAudioNotifySlots = 4u;
+constexpr uint32_t kMaxAudioNotifySlots = 8u;
 
 IOLock *gAudioNotifyLock = nullptr;
 thread_call_t gAudioNotifyCall = nullptr;
@@ -242,6 +242,9 @@ bool audioApply(IOService *fb, AudioRuntimeState &st,
 	// HDMI sinks to blank briefly while re-locking A/V.
 	if (rdna4audio::liveAudioMatches(st.liveKey, out, resolvedCfg, pixelClockHz,
 	                                 dpLinkRateCode, hw.wrAzaliaSeg2 != nullptr)) {
+		if (!rdna4audio::wallDtoMatches(hw, out, pixelClockHz)) {
+			(void)rdna4audio::programWallDto(hw, out, pixelClockHz);
+		}
 		if (overrideCfg) {
 			st.hasOverride = true;
 			st.overrideRateHz = overrideCfg->sampleRateHz;
@@ -304,7 +307,7 @@ bool audioApply(IOService *fb, AudioRuntimeState &st,
 		         r.dig, r.endpoint, r.sampleRateHz,
 		         static_cast<unsigned>(activeChannels), r.acrN, r.acrCts, st.eld.length);
 	}
-	::amdgpu::rdna4_logf("primaryfb: display audio %s (azalia=%u)",
+	::amdgpu::rdna4_logf("dcn-audio: display audio %s (azalia=%u)",
 	                     st.stateText, r.azaliaProgrammed ? 1u : 0u);
 	audioPublishProperties(fb, st);
 	return true;
@@ -316,7 +319,7 @@ void audioTeardown(IOService *fb, AudioRuntimeState &st,
 	const bool wasActive = st.active;
 	if (wasActive && out.found) {
 		(void)rdna4audio::disableDisplayAudio(hw, out, st.endpoint);
-		::amdgpu::rdna4_logf("primaryfb: display audio disabled (%s, DIG%u EP%u)",
+		::amdgpu::rdna4_logf("dcn-audio: display audio disabled (%s, DIG%u EP%u)",
 		                     reason ? reason : "teardown", st.dig, st.endpoint);
 	}
 	st.active = false;
