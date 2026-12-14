@@ -775,6 +775,29 @@ struct GarnetCoreTestsRunner {
         var sqliteLegacyElectionByPath: [String: String] = [:]
         var sqliteExitCode: Int32 = 0
         var calls: [(exe: String, args: [String])] = []
+        var recordedTimeouts: [(exe: String, args: [String], timeout: TimeInterval?)] = []
+        var timeoutPredicate: ((String, [String]) -> Bool)? = nil
+
+        func run(
+            _ executable: String,
+            arguments: [String],
+            environment: [String: String]?,
+            timeoutSeconds: TimeInterval?,
+            maxOutputBytes: Int?
+        ) -> CommandResult {
+            recordedTimeouts.append((executable, arguments, timeoutSeconds))
+            if let pred = timeoutPredicate, pred(executable, arguments) {
+                calls.append((executable, arguments))
+                let desc = timeoutSeconds.map { "\(Int($0.rounded(.up)))s" } ?? "0s"
+                return CommandResult(
+                    exitCode: 124,
+                    stdout: "",
+                    stderr: "command timed out after \(desc)",
+                    timedOut: true
+                )
+            }
+            return run(executable, arguments: arguments, environment: environment)
+        }
 
         func run(_ executable: String, arguments: [String], environment: [String: String]?) -> CommandResult {
             calls.append((executable, arguments))
@@ -4661,7 +4684,7 @@ struct GarnetCoreTestsRunner {
               && (kernel15mCall?.args.last?.contains("process == \"kernel\"") ?? false)
               && (boot24hCall?.args.contains("--style") ?? false)
               && (boot24hCall?.args.contains("compact") ?? false)
-              && (boot24hCall?.args.contains("--info") ?? false)
+              && !(boot24hCall?.args.contains("--info") ?? true)
               && boot24hPred.contains("process == \"kernel\"")
               && boot24hPred.contains("displaypipe")
               && boot24hPred.contains("process == \"amfid\"")
@@ -6221,8 +6244,77 @@ struct GarnetCoreTestsRunner {
             ["-c", "dd if=/dev/zero bs=1024 count=128 2>/dev/null | LC_ALL=C tr '\\000' 'E' >&2; printf 'STDOUT_OK\\n'"]
         )
         check("ProcessCommandRunner drains >64 KiB stderr concurrently with stdout without deadlock",
-              res.exitCode == 0 && res.stdout == "STDOUT_OK\n" && res.stderr.utf8.count == 131_072,
+              res.exitCode == 0 && !res.timedOut && res.stdout == "STDOUT_OK\n" && res.stderr.utf8.count == 131_072,
               detail: "exit=\(res.exitCode) stdoutBytes=\(res.stdout.utf8.count) stderrBytes=\(res.stderr.utf8.count)")
+
+        // Bounded timeout terminates a stalled child instead of blocking indefinitely.
+        let hangStart = Date()
+        let hangRes = ProcessCommandRunner().run("/bin/sleep", ["30"], timeoutSeconds: 0.3)
+        let hangElapsed = Date().timeIntervalSince(hangStart)
+        check("ProcessCommandRunner kills stalled child on timeout and returns timedOut=true",
+              hangRes.timedOut && hangRes.exitCode == 124 && hangElapsed < 4.0,
+              detail: "timedOut=\(hangRes.timedOut) exit=\(hangRes.exitCode) elapsed=\(hangElapsed)")
+
+        // Inherited stdout/stderr in a sleeping grandchild must not block bounded return.
+        let gcStart = Date()
+        let gcRes = ProcessCommandRunner().run(
+            "/bin/sh",
+            ["-c", "(sleep 10) & printf 'CHILD_OK\\n'"],
+            timeoutSeconds: 3.0
+        )
+        let gcElapsed = Date().timeIntervalSince(gcStart)
+        check("ProcessCommandRunner returns promptly when a grandchild holds stdout/stderr open",
+              !gcRes.timedOut && gcRes.exitCode == 0 && gcRes.stdout.contains("CHILD_OK") && gcElapsed < 4.0,
+              detail: "timedOut=\(gcRes.timedOut) exit=\(gcRes.exitCode) elapsed=\(gcElapsed)")
+
+        // Bounded output cap limits buffered stdout cleanly without deadlocking the child.
+        let capRes = ProcessCommandRunner().run(
+            "/bin/sh",
+            ["-c", "dd if=/dev/zero bs=1024 count=64 2>/dev/null | LC_ALL=C tr '\\000' 'X'"],
+            timeoutSeconds: 5.0,
+            maxOutputBytes: 4096
+        )
+        check("ProcessCommandRunner enforces maxOutputBytes cap without stalling child",
+              !capRes.timedOut && capRes.exitCode == 0 && capRes.stdout.utf8.count == 4096,
+              detail: "exit=\(capRes.exitCode) stdoutBytes=\(capRes.stdout.utf8.count)")
+    }
+
+    static func runDiagnosticsTimeoutTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("diag-timeout-root")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let mock = MockCommandRunner()
+        mock.timeoutPredicate = { exe, args in
+            (exe == "/usr/bin/log" && args.contains("24h")) || exe == "/usr/sbin/system_profiler"
+        }
+        let env = HostEnvironment(sysRoot: root, runner: mock, effectiveUID: 501)
+
+        let archiveURL = root.appendingPathComponent("diag-timeout.tar.gz")
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: archiveURL, env: env)
+
+        let extractDir = root.appendingPathComponent("diag-timeout-extract")
+        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        let untarRes = runSystemTar(["-xzf", archiveURL.path, "-C", extractDir.path])
+
+        let summaryText = (try? String(contentsOf: extractDir.appendingPathComponent("capture-summary.txt"), encoding: .utf8)) ?? ""
+        let boot24Text = (try? String(contentsOf: extractDir.appendingPathComponent("boot-history-24h.txt"), encoding: .utf8)) ?? ""
+        let displaysText = (try? String(contentsOf: extractDir.appendingPathComponent("displays.txt"), encoding: .utf8)) ?? ""
+        let allTimed = !mock.calls.isEmpty
+            && mock.recordedTimeouts.count == mock.calls.count
+            && mock.recordedTimeouts.allSatisfy {
+                if let t = $0.timeout { return t > 0 }
+                return false
+            }
+
+        check("exportSanitizedDiagnostics bounds all child commands and records timeouts without aborting export",
+              untarRes.exitCode == 0
+              && allTimed
+              && summaryText.contains("timeout.log-show-24h=timed_out(25s)")
+              && summaryText.contains("timeout.system_profiler-displays=timed_out(20s)")
+              && summaryText.contains("timeouts.count=2")
+              && boot24Text.contains("timed_out=true")
+              && displaysText.contains("timed_out=true"))
     }
 
     static func makeMinimalMachOWithUUID(_ uuidBytes: [UInt8]) -> Data {
@@ -6698,6 +6790,7 @@ struct GarnetCoreTestsRunner {
             try runDisplayOptionsTests(tempRoot: tempRoot)
             try runDiagnosticsProcessAndTraceTests(tempRoot: tempRoot)
             try runDiagnosticsProvenanceAndRecoveryTests(tempRoot: tempRoot)
+            try runDiagnosticsTimeoutTests(tempRoot: tempRoot)
             try runWatchdogHdauAndDiagGapTests(tempRoot: tempRoot)
             try runInstallerAtomicityRollbackAndModeDetectionTests(tempRoot: tempRoot)
             try runBootKCUpgradeGuardTests(tempRoot: tempRoot)

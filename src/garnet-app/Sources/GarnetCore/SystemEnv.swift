@@ -10,32 +10,161 @@ public struct CommandResult: Sendable {
     public let exitCode: Int32
     public let stdout: String
     public let stderr: String
+    public let timedOut: Bool
 
-    public init(exitCode: Int32, stdout: String, stderr: String) {
+    public init(exitCode: Int32, stdout: String, stderr: String, timedOut: Bool = false) {
         self.exitCode = exitCode
         self.stdout = stdout
         self.stderr = stderr
+        self.timedOut = timedOut
     }
 }
 
 public protocol CommandRunning: Sendable {
     func run(_ executable: String, arguments: [String], environment: [String: String]?) -> CommandResult
+    func run(
+        _ executable: String,
+        arguments: [String],
+        environment: [String: String]?,
+        timeoutSeconds: TimeInterval?,
+        maxOutputBytes: Int?
+    ) -> CommandResult
 }
 
 public extension CommandRunning {
     func run(_ executable: String, _ arguments: [String]) -> CommandResult {
         run(executable, arguments: arguments, environment: nil)
     }
+
+    func run(
+        _ executable: String,
+        _ arguments: [String],
+        timeoutSeconds: TimeInterval?,
+        maxOutputBytes: Int? = nil
+    ) -> CommandResult {
+        run(
+            executable,
+            arguments: arguments,
+            environment: nil,
+            timeoutSeconds: timeoutSeconds,
+            maxOutputBytes: maxOutputBytes
+        )
+    }
+
+    func run(
+        _ executable: String,
+        arguments: [String],
+        environment: [String: String]?,
+        timeoutSeconds: TimeInterval?,
+        maxOutputBytes: Int? = nil
+    ) -> CommandResult {
+        run(executable, arguments: arguments, environment: environment)
+    }
 }
 
 private final class PipeDataBox: @unchecked Sendable {
-    var data = Data()
+    private let lock = NSLock()
+    private var data = Data()
+    private var stopRequested = false
+
+    func requestStop() {
+        lock.lock()
+        stopRequested = true
+        lock.unlock()
+    }
+
+    var shouldStop: Bool {
+        lock.lock()
+        let v = stopRequested
+        lock.unlock()
+        return v
+    }
+
+    func append(_ bytes: UnsafeRawPointer, count: Int, maxBytes: Int?) {
+        guard count > 0 else { return }
+        lock.lock()
+        if let maxBytes {
+            if data.count < maxBytes {
+                let take = min(count, maxBytes - data.count)
+                data.append(bytes.assumingMemoryBound(to: UInt8.self), count: take)
+            }
+        } else {
+            data.append(bytes.assumingMemoryBound(to: UInt8.self), count: count)
+        }
+        lock.unlock()
+    }
+
+    func snapshotData() -> Data {
+        lock.lock()
+        let copy = data
+        lock.unlock()
+        return copy
+    }
 }
 
 public final class ProcessCommandRunner: CommandRunning, @unchecked Sendable {
     public init() {}
 
+    private static func drainPipe(
+        _ handle: FileHandle,
+        into box: PipeDataBox,
+        maxBytes: Int?,
+        pollEnabled: Bool
+    ) {
+        let fd = handle.fileDescriptor
+        guard fd >= 0 else { return }
+        var buffer = [UInt8](repeating: 0, count: 16384)
+        while !box.shouldStop {
+            if pollEnabled {
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let pr = poll(&pfd, 1, 100)
+                if pr == 0 {
+                    continue
+                }
+                if pr < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if (pfd.revents & Int16(POLLNVAL)) != 0 {
+                    break
+                }
+            }
+            let n = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return 0 }
+                return read(fd, base, rawBuf.count)
+            }
+            if n > 0 {
+                buffer.withUnsafeBytes { rawBuf in
+                    if let base = rawBuf.baseAddress {
+                        box.append(base, count: n, maxBytes: maxBytes)
+                    }
+                }
+            } else if n == 0 {
+                break
+            } else {
+                if errno == EINTR { continue }
+                break
+            }
+        }
+    }
+
     public func run(_ executable: String, arguments: [String], environment: [String: String]? = nil) -> CommandResult {
+        run(
+            executable,
+            arguments: arguments,
+            environment: environment,
+            timeoutSeconds: nil,
+            maxOutputBytes: nil
+        )
+    }
+
+    public func run(
+        _ executable: String,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        timeoutSeconds: TimeInterval?,
+        maxOutputBytes: Int? = nil
+    ) -> CommandResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
@@ -48,26 +177,75 @@ public final class ProcessCommandRunner: CommandRunning, @unchecked Sendable {
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
+
+        let done = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in done.signal() }
+
         do {
             try proc.run()
         } catch {
             return CommandResult(exitCode: 127, stdout: "", stderr: error.localizedDescription)
         }
-        // Drain stderr concurrently while reading stdout so >64 KiB stderr never deadlocks waitUntilExit.
+
+        // Drain stdout and stderr concurrently so >64 KiB output never deadlocks termination,
+        // while polling when timeout-bounded so inherited grandchild FDs cannot block forever.
+        let pollEnabled = timeoutSeconds != nil
+        let outBox = PipeDataBox()
         let errBox = PipeDataBox()
-        let errDone = DispatchGroup()
-        errDone.enter()
+        let ioGroup = DispatchGroup()
+        ioGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
-            errDone.leave()
+            Self.drainPipe(outPipe.fileHandleForReading, into: outBox, maxBytes: maxOutputBytes, pollEnabled: pollEnabled)
+            ioGroup.leave()
         }
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        errDone.wait()
-        proc.waitUntilExit()
+        ioGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            Self.drainPipe(errPipe.fileHandleForReading, into: errBox, maxBytes: maxOutputBytes, pollEnabled: pollEnabled)
+            ioGroup.leave()
+        }
+
+        if let timeoutSeconds {
+            let clampedTimeout = max(timeoutSeconds, 0.01)
+            if done.wait(timeout: .now() + clampedTimeout) == .timedOut {
+                let pid = proc.processIdentifier
+                proc.terminate()
+                if done.wait(timeout: .now() + 0.5) == .timedOut && proc.isRunning {
+                    #if canImport(Darwin) || canImport(Glibc)
+                    if pid > 0 {
+                        _ = kill(pid, SIGKILL)
+                    }
+                    _ = done.wait(timeout: .now() + 0.5)
+                    #endif
+                }
+                if ioGroup.wait(timeout: .now() + 0.5) == .timedOut {
+                    outBox.requestStop()
+                    errBox.requestStop()
+                    _ = ioGroup.wait(timeout: .now() + 0.25)
+                }
+                let outStr = String(decoding: outBox.snapshotData(), as: UTF8.self)
+                let rawErr = String(decoding: errBox.snapshotData(), as: UTF8.self)
+                let limitDesc = clampedTimeout >= 1.0
+                    ? "\(Int(clampedTimeout.rounded(.up)))s"
+                    : "\(Int((clampedTimeout * 1000.0).rounded(.up)))ms"
+                let note = "command timed out after \(limitDesc)"
+                let errStr = rawErr.isEmpty ? note : "\(rawErr)\n\(note)"
+                return CommandResult(exitCode: 124, stdout: outStr, stderr: errStr, timedOut: true)
+            }
+            if ioGroup.wait(timeout: .now() + 1.0) == .timedOut {
+                outBox.requestStop()
+                errBox.requestStop()
+                _ = ioGroup.wait(timeout: .now() + 0.25)
+            }
+        } else {
+            done.wait()
+            ioGroup.wait()
+        }
+
         return CommandResult(
             exitCode: proc.terminationStatus,
-            stdout: String(decoding: outData, as: UTF8.self),
-            stderr: String(decoding: errBox.data, as: UTF8.self)
+            stdout: String(decoding: outBox.snapshotData(), as: UTF8.self),
+            stderr: String(decoding: errBox.snapshotData(), as: UTF8.self),
+            timedOut: false
         )
     }
 }
@@ -540,19 +718,19 @@ public struct HostEnvironment: Sendable {
     }
 
     public func readProductVersion() -> String {
-        runner.run("/usr/bin/sw_vers", ["-productVersion"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        runner.run("/usr/bin/sw_vers", ["-productVersion"], timeoutSeconds: 10).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public func readBuildVersion() -> String {
-        runner.run("/usr/bin/sw_vers", ["-buildVersion"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        runner.run("/usr/bin/sw_vers", ["-buildVersion"], timeoutSeconds: 10).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public func readArch() -> String {
-        runner.run("/usr/bin/uname", ["-m"]).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        runner.run("/usr/bin/uname", ["-m"], timeoutSeconds: 10).stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public func readIsVM() -> Bool {
-        let out = runner.run("/usr/sbin/sysctl", ["-n", "machdep.cpu.features"]).stdout
+        let out = runner.run("/usr/sbin/sysctl", ["-n", "machdep.cpu.features"], timeoutSeconds: 10).stdout
         return out.split(whereSeparator: { $0.isWhitespace }).contains("VMM")
     }
 
@@ -643,8 +821,8 @@ public struct HostEnvironment: Sendable {
     }
 
     public func readSIPStatus() -> SIPStatusInfo {
-        let ioregOut = runner.run("/usr/sbin/ioreg", ["-rd1", "-p", "IODeviceTree", "-n", "options"]).stdout
-        let csrutilOut = runner.run("/usr/bin/csrutil", ["status"]).stdout
+        let ioregOut = runner.run("/usr/sbin/ioreg", ["-rd1", "-p", "IODeviceTree", "-n", "options"], timeoutSeconds: 10).stdout
+        let csrutilOut = runner.run("/usr/bin/csrutil", ["status"], timeoutSeconds: 10).stdout
 
         var csrVal: UInt32?
         var csrHex: String?
@@ -680,7 +858,7 @@ public struct HostEnvironment: Sendable {
         let kextOff = kextOffByUtil || csrKextBit
         let fsOff = fsOffByUtil || csrFsBit
         let ready = kextOff && fsOff
-        let authRootOut = runner.run("/usr/bin/csrutil", ["authenticated-root", "status"]).stdout
+        let authRootOut = runner.run("/usr/bin/csrutil", ["authenticated-root", "status"], timeoutSeconds: 10).stdout
         let parsedAR = SecurityPostureInfo.parseAuthenticatedRootOutput(authRootOut)
         let authRootSealed: Bool?
         switch parsedAR {
@@ -718,7 +896,7 @@ public struct HostEnvironment: Sendable {
     ) -> SecurityPostureInfo {
         let effectiveSIP = sip ?? readSIPStatus()
         let effectiveAMFI = amfi ?? readAMFIAnchorStatus(bootArgs: effectiveSIP.bootArgs)
-        let authRootOut = runner.run("/usr/bin/csrutil", ["authenticated-root", "status"]).stdout
+        let authRootOut = runner.run("/usr/bin/csrutil", ["authenticated-root", "status"], timeoutSeconds: 10).stdout
         return SecurityPostureInfo.evaluate(
             sip: effectiveSIP,
             amfi: effectiveAMFI,
@@ -731,7 +909,7 @@ public struct HostEnvironment: Sendable {
         let argTokens = Set(effectiveArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
         let amfiOff = argTokens.contains("amfi=0x80")
 
-        let ioregOut = runner.run("/usr/sbin/ioreg", ["-r", "-c", "AMFIAnchor", "-l"]).stdout
+        let ioregOut = runner.run("/usr/sbin/ioreg", ["-r", "-c", "AMFIAnchor", "-l"], timeoutSeconds: 10).stdout
         let servicePresent = ioregOut.contains("AMFIAnchor")
         var installStatus: Int?
         var anchorReady = false

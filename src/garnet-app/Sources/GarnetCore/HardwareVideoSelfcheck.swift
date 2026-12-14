@@ -584,9 +584,9 @@ public enum HardwareVideoSelfcheck {
         prefetchedAccelIoreg: String? = nil,
         prefetchedMediaExtension: MediaExtensionStatus? = nil
     ) -> HardwareVideoSelfcheckReport {
-        let bootArgs = prefetchedBootArgs ?? env.runner.run("/usr/sbin/sysctl", ["-n", "kern.bootargs"]).stdout
-        let driverIoreg = prefetchedDriverIoreg ?? env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"]).stdout
-        let accelIoreg = prefetchedAccelIoreg ?? env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "1"]).stdout
+        let bootArgs = prefetchedBootArgs ?? env.runner.run("/usr/sbin/sysctl", ["-n", "kern.bootargs"], timeoutSeconds: 10).stdout
+        let driverIoreg = prefetchedDriverIoreg ?? env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"], timeoutSeconds: 10).stdout
+        let accelIoreg = prefetchedAccelIoreg ?? env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "1"], timeoutSeconds: 10).stdout
 
         var parsedVcnCtl: VcnCtlParsedStatus?
         let garnettestURL = env.url(forSystemPath: GarnetPaths.garnetTestPath)
@@ -595,7 +595,7 @@ public enum HardwareVideoSelfcheck {
            lstat(garnettestURL.path, &gtStat) == 0,
            (gtStat.st_mode & S_IFMT) == S_IFREG,
            FileManager.default.isExecutableFile(atPath: garnettestURL.path) {
-            let res = env.runner.run(garnettestURL.path, ["accel", "vcnctl", "status"])
+            let res = env.runner.run(garnettestURL.path, ["accel", "vcnctl", "status"], timeoutSeconds: 15)
             if res.exitCode == 0 && !res.stdout.isEmpty {
                 parsedVcnCtl = parseVcnCtlStatus(res.stdout)
             }

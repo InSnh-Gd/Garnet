@@ -685,7 +685,7 @@ public enum DiagnosticsManager {
         "(process == \"kernel\" AND subsystem != \"com.apple.sandbox.reporting\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"lilu\" OR eventMessage CONTAINS[c] \"displaypipe\")) OR process == \"amfid\" OR (process == \"WindowServer\" AND (eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"metal\" OR eventMessage CONTAINS[c] \"amfi\" OR eventMessage CONTAINS[c] \"signature\"))"
 
     public static func collectStatus(env: HostEnvironment, appBundleURL: URL? = nil) -> RuntimeStatusReport {
-        let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
+        let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"], timeoutSeconds: 15).stdout
         let tokens = Set(km.split(whereSeparator: { $0.isWhitespace }).map(String.init))
         let drvLoaded = tokens.contains("org.garnet.driver")
         let loadedDrvUUID = parseLoadedKextUUID(fromKmutilOutput: km, bundleID: "org.garnet.driver")
@@ -694,7 +694,7 @@ public enum DiagnosticsManager {
         let barCompatLoaded = tokens.contains("org.garnet.pcibarcompat")
         let smcLoaded = tokens.contains("org.garnet.smc")
 
-        let hdauIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetHDAU", "-d", "2"]).stdout
+        let hdauIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetHDAU", "-d", "2"], timeoutSeconds: 10).stdout
         var hdauState: String?
         for rawLine in hdauIoreg.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -704,7 +704,7 @@ public enum DiagnosticsManager {
             }
         }
 
-        let drvIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"]).stdout
+        let drvIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "2"], timeoutSeconds: 10).stdout
         var bar0MB: Int?
         var dispStatus: String?
         var bootState: String?
@@ -809,7 +809,7 @@ public enum DiagnosticsManager {
 
         if matchMode == nil {
             for svcClass in ["GarnetPCIBarCompat", "IOPCIDevice"] where matchMode == nil {
-                let pciIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", svcClass, "-d", "1"]).stdout
+                let pciIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", svcClass, "-d", "1"], timeoutSeconds: 10).stdout
                 for rawLine in pciIoreg.components(separatedBy: .newlines) {
                     let line = rawLine.trimmingCharacters(in: .whitespaces)
                     if matchMode == nil && line.contains("\"GarnetPCIBarCompat,MatchMode\"") {
@@ -874,11 +874,11 @@ public enum DiagnosticsManager {
         let legacyTest = env.url(forSystemPath: GarnetPaths.legacyGarnetTestPath)
         let garnettest = FileManager.default.isExecutableFile(atPath: primaryTest.path) ? primaryTest : legacyTest
         if env.effectiveUID == 0 && FileManager.default.isExecutableFile(atPath: garnettest.path) {
-            let vr = env.runner.run(garnettest.path, ["accel", "vramstat"])
+            let vr = env.runner.run(garnettest.path, ["accel", "vramstat"], timeoutSeconds: 15)
             if vr.exitCode == 0 && !vr.stdout.isEmpty {
                 vramSummary = vr.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            let mr = env.runner.run(garnettest.path, ["metrics"])
+            let mr = env.runner.run(garnettest.path, ["metrics"], timeoutSeconds: 15)
             if mr.exitCode == 0 && !mr.stdout.isEmpty {
                 let parsed = parseSmuMetricsOutput(mr.stdout)
                 if let v = parsed.driverIfVersion { smuIfVer = v }
@@ -928,7 +928,8 @@ public enum DiagnosticsManager {
 
         let watchdogOutput = env.runner.run(
             "/usr/sbin/nvram",
-            [bootWatchdogNVRAMKey]
+            [bootWatchdogNVRAMKey],
+            timeoutSeconds: 10
         ).stdout
         let watchdogValue = nvramValue(from: watchdogOutput, key: bootWatchdogNVRAMKey)
         let watchdogBypassed = Set(
@@ -945,7 +946,7 @@ public enum DiagnosticsManager {
             bypassed: watchdogBypassed
         )
 
-        let accelIoregForFan = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "2"]).stdout
+        let accelIoregForFan = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "2"], timeoutSeconds: 10).stdout
         let parsedFan = GarnetFanControl.parseIoregFanSnapshot(driverIoreg: drvIoreg, accelIoreg: accelIoregForFan)
         let fanStatus: GarnetFanSnapshot? = parsedFan.available ? parsedFan : nil
 
@@ -1066,7 +1067,8 @@ public enum DiagnosticsManager {
             if let guiUID = VulkanRoutingManager.activeConsoleUID(env: env) {
                 let res = env.runner.run(
                     "/bin/launchctl",
-                    ["asuser", "\(guiUID)", "/usr/bin/sudo", "-n", "-u", "#\(guiUID)", "--", executable] + arguments
+                    ["asuser", "\(guiUID)", "/usr/bin/sudo", "-n", "-u", "#\(guiUID)", "--", executable] + arguments,
+                    timeoutSeconds: 10
                 )
                 if res.exitCode == 0 || !allowDirectFallbackWhenRoot {
                     return res
@@ -1075,7 +1077,7 @@ public enum DiagnosticsManager {
                 return CommandResult(exitCode: 1, stdout: "", stderr: "no active GUI user session")
             }
         }
-        return env.runner.run(executable, arguments)
+        return env.runner.run(executable, arguments, timeoutSeconds: 10)
     }
 
     public static func collectMediaExtensionStatus(
@@ -1251,7 +1253,7 @@ public enum DiagnosticsManager {
                 continue
             }
             for sql in queries {
-                let res = env.runner.run("/usr/bin/sqlite3", ["-readonly", dbURL.path, sql])
+                let res = env.runner.run("/usr/bin/sqlite3", ["-readonly", dbURL.path, sql], timeoutSeconds: 10)
                 if res.exitCode == 0,
                    let elected = MediaExtensionStatus.parseLaunchServicesElectionOutput(res.stdout) {
                     return elected
@@ -1609,7 +1611,8 @@ public enum DiagnosticsManager {
     }
 
     private static func formatCommandDump(title: String, result: CommandResult) -> String {
-        var parts = ["=== \(title) (exit=\(result.exitCode)) ==="]
+        let statusTag = result.timedOut ? "exit=\(result.exitCode), timed_out=true" : "exit=\(result.exitCode)"
+        var parts = ["=== \(title) (\(statusTag)) ==="]
         if !result.stdout.isEmpty {
             parts.append(result.stdout.trimmingCharacters(in: .newlines))
         }
@@ -1802,7 +1805,7 @@ public enum DiagnosticsManager {
             versionMatches = metalPresent
         }
 
-        let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"]).stdout
+        let km = env.runner.run("/usr/bin/kmutil", ["showloaded", "--list-only"], timeoutSeconds: 15).stdout
         let loadedDriverUUID = parseLoadedKextUUID(fromKmutilOutput: km, bundleID: "org.garnet.driver")
         let expectedDriverUUID: String?
         if let payloadURL,
@@ -1866,6 +1869,7 @@ public enum DiagnosticsManager {
         defer { try? fm.removeItem(at: stageDir) }
 
         var summaryLines: [String] = []
+        var timedOutCount = 0
         let utcFmt = ISO8601DateFormatter()
         summaryLines.append("timestamp_utc=\(utcFmt.string(from: Date()))")
         summaryLines.append("macos=\(env.readProductVersion()) (\(env.readBuildVersion()))")
@@ -1875,6 +1879,27 @@ public enum DiagnosticsManager {
         func writeText(_ name: String, _ text: String) {
             let ok = (try? sanitizeText(text).data(using: .utf8)?.write(to: stageDir.appendingPathComponent(name))) != nil
             summaryLines.append("artifact.\(name)=\(ok ? "written" : "write_failed")")
+        }
+
+        func runDiag(
+            _ label: String,
+            _ executable: String,
+            _ arguments: [String],
+            timeoutSeconds: TimeInterval,
+            maxOutputBytes: Int = 4 * 1024 * 1024
+        ) -> CommandResult {
+            let res = env.runner.run(
+                executable,
+                arguments: arguments,
+                environment: nil,
+                timeoutSeconds: timeoutSeconds,
+                maxOutputBytes: maxOutputBytes
+            )
+            if res.timedOut {
+                timedOutCount += 1
+                summaryLines.append("timeout.\(label)=timed_out(\(Int(timeoutSeconds))s)")
+            }
+            return res
         }
 
         let status = collectStatus(env: env)
@@ -1894,26 +1919,26 @@ public enum DiagnosticsManager {
             summaryLines.append("artifact.preflight.json=skipped(no_payload)")
         }
 
-        let ioregRaw = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "3"]).stdout
+        let ioregRaw = runDiag("ioreg-garnet", "/usr/sbin/ioreg", ["-rc", "GarnetDriver", "-d", "3"], timeoutSeconds: 10).stdout
         writeText("ioreg-garnet.txt", ioregRaw)
 
-        let pciRaw = env.runner.run("/usr/sbin/ioreg", ["-rc", "IOPCIDevice", "-d", "1", "-l"]).stdout
+        let pciRaw = runDiag("ioreg-pci", "/usr/sbin/ioreg", ["-rc", "IOPCIDevice", "-d", "1", "-l"], timeoutSeconds: 10).stdout
         writeText("ioreg-pci.txt", pciRaw)
 
-        let accelIoregRes = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "3", "-l"])
+        let accelIoregRes = runDiag("ioreg-accel", "/usr/sbin/ioreg", ["-rc", "GarnetAccelerator", "-d", "3", "-l"], timeoutSeconds: 10)
         let accelDispParts = [
             ("ioreg -rc GarnetAccelerator -d 3 -l", accelIoregRes),
-            ("ioreg -rc AMDGarnetPrimaryFramebuffer -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "AMDGarnetPrimaryFramebuffer", "-d", "2"])),
-            ("ioreg -rc GarnetDisplayNub -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetDisplayNub", "-d", "2"])),
-            ("ioreg -rc GarnetFramebuffer -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetFramebuffer", "-d", "2"])),
-            ("ioreg -rc GarnetHDAU -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetHDAU", "-d", "2"])),
-            ("ioreg -rc GarnetBootFramebufferHold -d 2", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetBootFramebufferHold", "-d", "2"])),
-            ("ioreg -rc GarnetPCIBarCompat -d 1", env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetPCIBarCompat", "-d", "1"]))
+            ("ioreg -rc AMDGarnetPrimaryFramebuffer -d 2", runDiag("ioreg-primary-fb", "/usr/sbin/ioreg", ["-rc", "AMDGarnetPrimaryFramebuffer", "-d", "2"], timeoutSeconds: 10)),
+            ("ioreg -rc GarnetDisplayNub -d 2", runDiag("ioreg-disp-nub", "/usr/sbin/ioreg", ["-rc", "GarnetDisplayNub", "-d", "2"], timeoutSeconds: 10)),
+            ("ioreg -rc GarnetFramebuffer -d 2", runDiag("ioreg-fb", "/usr/sbin/ioreg", ["-rc", "GarnetFramebuffer", "-d", "2"], timeoutSeconds: 10)),
+            ("ioreg -rc GarnetHDAU -d 2", runDiag("ioreg-hdau", "/usr/sbin/ioreg", ["-rc", "GarnetHDAU", "-d", "2"], timeoutSeconds: 10)),
+            ("ioreg -rc GarnetBootFramebufferHold -d 2", runDiag("ioreg-boot-fb-hold", "/usr/sbin/ioreg", ["-rc", "GarnetBootFramebufferHold", "-d", "2"], timeoutSeconds: 10)),
+            ("ioreg -rc GarnetPCIBarCompat -d 1", runDiag("ioreg-pci-compat", "/usr/sbin/ioreg", ["-rc", "GarnetPCIBarCompat", "-d", "1"], timeoutSeconds: 10))
         ].map { formatCommandDump(title: $0.0, result: $0.1) }
         writeText("ioreg-accel-display.txt", accelDispParts.joined(separator: "\n"))
 
-        let nativeClientIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "IOAccelGarnetNativeClient", "-d", "1"]).stdout
-        let driverUserClientIoreg = env.runner.run("/usr/sbin/ioreg", ["-rc", "GarnetUserClient", "-d", "1"]).stdout
+        let nativeClientIoreg = runDiag("ioreg-native-client", "/usr/sbin/ioreg", ["-rc", "IOAccelGarnetNativeClient", "-d", "1"], timeoutSeconds: 10).stdout
+        let driverUserClientIoreg = runDiag("ioreg-user-client", "/usr/sbin/ioreg", ["-rc", "GarnetUserClient", "-d", "1"], timeoutSeconds: 10).stdout
         let gpuClients = parseGPUUserClients(fromIoregOutputs: [
             accelIoregRes.stdout,
             nativeClientIoreg,
@@ -1921,7 +1946,7 @@ public enum DiagnosticsManager {
             ioregRaw
         ])
 
-        let amfiRaw = env.runner.run("/usr/sbin/ioreg", ["-r", "-c", "AMFIAnchor", "-l"]).stdout
+        let amfiRaw = runDiag("ioreg-amfianchor", "/usr/sbin/ioreg", ["-r", "-c", "AMFIAnchor", "-l"], timeoutSeconds: 10).stdout
         try sanitizeText(amfiRaw).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("ioreg-amfianchor.txt"))
 
         let logTailLimit = 256 * 1024
@@ -1937,21 +1962,21 @@ public enum DiagnosticsManager {
             }
         }
 
-        let kmLoaded = env.runner.run("/usr/bin/kmutil", ["showloaded"]).stdout
+        let kmLoaded = runDiag("kmutil-showloaded", "/usr/bin/kmutil", ["showloaded"], timeoutSeconds: 15).stdout
         writeText("kmutil-showloaded.txt", kmLoaded)
 
         let sysInfoParts = [
-            ("sw_vers", env.runner.run("/usr/bin/sw_vers", [])),
-            ("uname -a", env.runner.run("/usr/bin/uname", ["-a"])),
-            ("sysctl kern.osversion", env.runner.run("/usr/sbin/sysctl", ["-n", "kern.osversion"])),
-            ("sysctl kern.bootargs", env.runner.run("/usr/sbin/sysctl", ["-n", "kern.bootargs"])),
-            ("sysctl kern.boottime", env.runner.run("/usr/sbin/sysctl", ["-n", "kern.boottime"])),
-            ("csrutil status", env.runner.run("/usr/bin/csrutil", ["status"]))
+            ("sw_vers", runDiag("sw_vers", "/usr/bin/sw_vers", [], timeoutSeconds: 10)),
+            ("uname -a", runDiag("uname", "/usr/bin/uname", ["-a"], timeoutSeconds: 10)),
+            ("sysctl kern.osversion", runDiag("sysctl-osversion", "/usr/sbin/sysctl", ["-n", "kern.osversion"], timeoutSeconds: 10)),
+            ("sysctl kern.bootargs", runDiag("sysctl-bootargs", "/usr/sbin/sysctl", ["-n", "kern.bootargs"], timeoutSeconds: 10)),
+            ("sysctl kern.boottime", runDiag("sysctl-boottime", "/usr/sbin/sysctl", ["-n", "kern.boottime"], timeoutSeconds: 10)),
+            ("csrutil status", runDiag("csrutil", "/usr/bin/csrutil", ["status"], timeoutSeconds: 10))
         ].map { formatCommandDump(title: $0.0, result: $0.1) }
         writeText("system-info.txt", sysInfoParts.joined(separator: "\n"))
 
         if env.effectiveUID == 0 {
-            let dmesgRes = env.runner.run("/sbin/dmesg", [])
+            let dmesgRes = runDiag("dmesg", "/sbin/dmesg", [], timeoutSeconds: 15, maxOutputBytes: 2 * 1024 * 1024)
             let dmesgBody = truncateUTF8Tail(formatCommandDump(title: "dmesg", result: dmesgRes), maxBytes: 512 * 1024)
             writeText("dmesg.txt", dmesgBody)
         } else {
@@ -1996,43 +2021,45 @@ public enum DiagnosticsManager {
         }
 
         let nvramParts = [
-            bootWatchdogNVRAMKey,
-            recoverActionNVRAMKey,
-            recoverEspStatusNVRAMKey
-        ].map { key in
+            ("nvram-watchdog", bootWatchdogNVRAMKey),
+            ("nvram-recover-action", recoverActionNVRAMKey),
+            ("nvram-recover-esp", recoverEspStatusNVRAMKey)
+        ].map { label, key in
             formatCommandDump(
                 title: "nvram \(key)",
-                result: env.runner.run("/usr/sbin/nvram", [key])
+                result: runDiag(label, "/usr/sbin/nvram", [key], timeoutSeconds: 10)
             )
         }
         writeText("garnet-nvram.txt", nvramParts.joined(separator: "\n"))
 
         writeText("diagnostic-reports.txt", collectDiagnosticReportsSummary(env: env))
 
-        let launchXlate = env.runner.run("/bin/launchctl", ["print", "system/com.garnet.native-translate"])
+        let launchXlate = runDiag("launchctl-translate", "/bin/launchctl", ["print", "system/com.garnet.native-translate"], timeoutSeconds: 10)
         writeText("launchctl-com.garnet.native-translate.txt", formatCommandDump(title: "launchctl print system/com.garnet.native-translate", result: launchXlate))
 
-        let displaysRes = env.runner.run("/usr/sbin/system_profiler", ["SPDisplaysDataType", "-timeout", "15"])
+        let displaysRes = runDiag("system_profiler-displays", "/usr/sbin/system_profiler", ["SPDisplaysDataType", "-timeout", "15"], timeoutSeconds: 20)
         writeText("displays.txt", formatCommandDump(title: "system_profiler SPDisplaysDataType -timeout 15", result: displaysRes))
 
-        let psRes = env.runner.run("/bin/ps", ["-axww", "-o", "pid,ppid,pcpu,pmem,etime,comm"])
+        let psRes = runDiag("ps", "/bin/ps", ["-axww", "-o", "pid,ppid,pcpu,pmem,etime,comm"], timeoutSeconds: 10)
         let psOut = formatProcessesReport(psResult: psRes, gpuClients: gpuClients)
         writeText("processes.txt", psOut)
 
-        let logShow = env.runner.run("/usr/bin/log", ["show", "--last", "15m", "--predicate", kernelLogs15mPredicate]).stdout
-        writeText("kernel-logs-15m.txt", logShow)
+        let logShowRes = runDiag("log-show-15m", "/usr/bin/log", ["show", "--last", "15m", "--predicate", kernelLogs15mPredicate], timeoutSeconds: 20, maxOutputBytes: 4 * 1024 * 1024)
+        writeText("kernel-logs-15m.txt", logShowRes.timedOut ? formatCommandDump(title: "log show --last 15m", result: logShowRes) : logShowRes.stdout)
 
-        let unifiedRes = env.runner.run("/usr/bin/log", [
+        let unifiedRes = runDiag("log-show-30m", "/usr/bin/log", [
             "show", "--last", "30m", "--style", "compact", "--info", "--predicate",
             "process == \"WindowServer\" OR process == \"kernelmanagerd\" OR eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\" OR eventMessage CONTAINS \"IOAccelerator\""
-        ])
+        ], timeoutSeconds: 20, maxOutputBytes: 8 * 1024 * 1024)
         let unifiedBody = truncateUTF8Tail(formatCommandDump(title: "log show --last 30m", result: unifiedRes), maxBytes: 2 * 1024 * 1024)
         writeText("unified-logs-30m.txt", unifiedBody)
 
-        let bootHistoryRes = env.runner.run("/usr/bin/log", [
-            "show", "--last", "24h", "--style", "compact", "--info", "--predicate",
+        // Omit --info on the 24h window so log show scans only default/error/fault persisted
+        // entries instead of multi-GB .tracev3 info archives.
+        let bootHistoryRes = runDiag("log-show-24h", "/usr/bin/log", [
+            "show", "--last", "24h", "--style", "compact", "--predicate",
             bootHistory24hPredicate
-        ])
+        ], timeoutSeconds: 25, maxOutputBytes: 8 * 1024 * 1024)
         let bootHistoryBody = truncateUTF8Tail(formatCommandDump(title: "log show --last 24h", result: bootHistoryRes), maxBytes: 1024 * 1024)
         writeText("boot-history-24h.txt", bootHistoryBody)
 
@@ -2050,7 +2077,7 @@ public enum DiagnosticsManager {
                 ("garnettest-vcnctl-status.txt", ["accel", "vcnctl", "status"])
             ]
             for (fname, gtArgs) in gtCmds {
-                let res = env.runner.run(garnettest.path, gtArgs)
+                let res = runDiag("garnettest-\(gtArgs.joined(separator: "-"))", garnettest.path, gtArgs, timeoutSeconds: 15)
                 writeText(fname, formatCommandDump(title: "garnettest \(gtArgs.joined(separator: " "))", result: res))
             }
         } else {
@@ -2077,10 +2104,11 @@ public enum DiagnosticsManager {
             writeText("app-action-log.txt", appActionLog)
         }
 
+        summaryLines.append("timeouts.count=\(timedOutCount)")
         try sanitizeText(summaryLines.joined(separator: "\n") + "\n").data(using: .utf8)?.write(to: stageDir.appendingPathComponent("capture-summary.txt"))
 
         try fm.createDirectory(at: archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let tarRes = env.runner.run("/usr/bin/tar", ["-czf", archiveURL.path, "-C", stageDir.path, "."])
+        let tarRes = env.runner.run("/usr/bin/tar", ["-czf", archiveURL.path, "-C", stageDir.path, "."], timeoutSeconds: 30)
         if tarRes.exitCode != 0 {
             throw NSError(domain: "GarnetDiag", code: Int(tarRes.exitCode), userInfo: [NSLocalizedDescriptionKey: "tar failed: \(tarRes.stderr)"])
         }
