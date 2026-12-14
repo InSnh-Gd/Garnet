@@ -125,6 +125,33 @@ bool gm_m4_lower_pass_chain(const gm_m4_pass_node_t *nodes, uint32_t count,
 
 /* ---- Render, Compute, and Blit Recording ---- */
 
+bool gm_render_image_view_ready(VkResult create_rc, VkImageView view) {
+    return create_rc == VK_SUCCESS && view != VK_NULL_HANDLE;
+}
+
+bool gm_render_validate_sample_positions(bool ext_supported,
+                                         uint32_t supported_counts,
+                                         uint32_t sample_count,
+                                         uint32_t pos_count) {
+    if (pos_count == 0u) return true;
+    return ext_supported && sample_count > 0u && pos_count == sample_count &&
+           pos_count <= 8u && (supported_counts & sample_count) != 0u;
+}
+
+bool gm_render_pass_begin_fail(gm_cb_state_t *cb, int err_code,
+                               bool *drop_writes_out,
+                               VkCommandBuffer *vk_cmd_out) {
+    if (cb) gm_cb_fail(cb, err_code);
+    if (drop_writes_out) *drop_writes_out = true;
+    if (vk_cmd_out) *vk_cmd_out = VK_NULL_HANDLE;
+    return true;
+}
+
+bool gm_render_should_emit_commands(bool ended, bool drop_writes,
+                                    VkCommandBuffer vk_cmd) {
+    return !ended && !drop_writes && vk_cmd != VK_NULL_HANDLE;
+}
+
 bool gm_render_validate_attachments(gm_cb_state_t *cb,
                                     const bool *color_ro, uint32_t color_count,
                                     bool depth_ro, bool stencil_ro) {

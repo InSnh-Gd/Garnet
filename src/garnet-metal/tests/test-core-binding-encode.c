@@ -710,6 +710,61 @@ static void test_storage_buf_rebase_and_null_pointer_guard(void) {
            v4in.buf_length[2] == 0ull && v4in.buf_desc_residual[2] == 0u);
 }
 
+static void test_render_pass_fail_disarm_and_image_view_guard(void) {
+    /* 1. Texture image-view creation must fail closed unless rc==VK_SUCCESS and view!=NULL. */
+    assert(!gm_render_image_view_ready(VK_ERROR_OUT_OF_DEVICE_MEMORY, (VkImageView)0x10));
+    assert(!gm_render_image_view_ready(VK_ERROR_DEVICE_LOST, (VkImageView)0x10));
+    assert(!gm_render_image_view_ready(VK_SUCCESS, VK_NULL_HANDLE));
+    assert(gm_render_image_view_ready(VK_SUCCESS, (VkImageView)0x10));
+
+    /* 2. Programmable sample-position validation. */
+    assert(gm_render_validate_sample_positions(false, 0u, 1u, 0u));
+    assert(!gm_render_validate_sample_positions(false, 0x0Fu, 4u, 4u));
+    assert(!gm_render_validate_sample_positions(true, 0x0Fu, 4u, 2u));
+    assert(!gm_render_validate_sample_positions(true, 0x1Fu, 16u, 16u));
+    assert(!gm_render_validate_sample_positions(true, 0x03u, 4u, 4u));
+    assert(gm_render_validate_sample_positions(true, 0x0Fu, 4u, 4u));
+
+    /* 3. Render-pass validation failure marks CB error and disarms Vulkan recording
+     *    so the encoder stays non-nil without emitting commands to a null/invalid pass. */
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_bind_current(&mock);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, false) == VK_SUCCESS);
+
+    gm_cb_state_t cb;
+    gm_cb_state_init(&cb, 99u, (VkCommandBuffer)0x55);
+    bool drop_writes = false;
+    VkCommandBuffer cmd = (VkCommandBuffer)0x55;
+    assert(gm_render_should_emit_commands(false, drop_writes, cmd));
+
+    assert(gm_render_pass_begin_fail(&cb, 43, &drop_writes, &cmd));
+    assert(cb.status == GM_CB_STATUS_ERROR);
+    assert(cb.error_code == 43);
+    assert(drop_writes);
+    assert(cmd == VK_NULL_HANDLE);
+    assert(!gm_render_should_emit_commands(false, drop_writes, cmd));
+    assert(!gm_render_should_emit_commands(true, false, (VkCommandBuffer)0x55));
+
+    gm_draw_cache_t dc;
+    gm_draw_cache_reset(&dc);
+    gm_stage_slots_t slots;
+    memset(&slots, 0, sizeof(slots));
+    const uint32_t draws_before = mock.draw_calls;
+    const uint32_t binds_before = mock.bind_pipe_calls;
+    assert(!gm_render_record_draw(&vkd, &cb, &dc, &slots, &slots,
+                                  0u, 0u, (VkPipeline)0x90, cmd, 3u, 1u, 0u, 0u));
+    assert(mock.draw_calls == draws_before);
+    assert(mock.bind_pipe_calls == binds_before);
+
+    gm_vk_device_close(&vkd);
+}
+
 int main(void) {
     test_bindless_fence_gated_recycling();
     test_draw_cache_backing_gen_and_continuation();
@@ -719,6 +774,7 @@ int main(void) {
     test_depth_stencil_access_queries();
     test_bindless_retry_lod_noop_and_slot0_fallback();
     test_storage_buf_rebase_and_null_pointer_guard();
+    test_render_pass_fail_disarm_and_image_view_guard();
     printf("PASS test-core-binding-encode\n");
     return 0;
 }

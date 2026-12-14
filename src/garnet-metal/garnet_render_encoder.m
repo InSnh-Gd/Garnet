@@ -413,6 +413,32 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     return _fRt;
 }
 
+- (void)rdna4DisarmFailedPass:(int)errCode GM_OBJC_DIRECT {
+    bool dropped = false;
+    VkCommandBuffer cmd = _vkCmd;
+    (void)gm_render_pass_begin_fail(_cb ? &_cb->_core : NULL, errCode, &dropped, &cmd);
+    _hostWriteDropped = dropped ? YES : NO;
+    _vkCmd = cmd;
+    _ws2dCandidate = NO;
+    _attCount = 0u;
+    _colorCount = 0u;
+    _na = 0u;
+    _hasDepthAtt = NO;
+    _hasStencilAtt = NO;
+    _hasResolve = NO;
+    _hasDsResolve = NO;
+    _hasSamplePos = NO;
+    _samplePosCount = 0u;
+    _nCsbEnd = 0u;
+    [_passAtts removeAllObjects];
+    if (_pb) {
+        _pb->dr_desc.color_count = 0u;
+        _pb->dr_built.color_count = 0u;
+        _pb->dr_built.has_depth = false;
+        _pb->dr_built.has_stencil = false;
+    }
+}
+
 - (instancetype)initWithCB:(RDNA4CommandBuffer *)cb descriptor:(MTLRenderPassDescriptor *)d {
     self = [super initWithCommandBuffer:cb];
     if (!self) return nil;
@@ -424,7 +450,11 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         _pb = (gm_render_pass_buf_t *)calloc(1u, sizeof(gm_render_pass_buf_t));
         _pbOwned = (_pb != NULL);
     }
-    if (!_pb) return nil;
+    if (!_pb) {
+        _ended = YES;
+        [super endEncoding];
+        return nil;
+    }
     gm_draw_cache_reset(&_dc);
     gm_draw_dirty_init(&_dd);
     rdna4dc_enc_reset_bound(&_encCache.dc);
@@ -514,8 +544,9 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
         const RDNA4Fmt *f = rdna4_fmt(t->_pf);
         VkImageView colorView = [t rdna4AttachmentViewLevel:ca.level slice:ca.slice layerCount:_rtLayers];
         if (!f || colorView == VK_NULL_HANDLE) {
-            [cb rdna4Fail:rdna4_err(43, @"invalid color attachment view")];
-            return nil;
+            [self rdna4DisarmFailedPass:43];
+            [_cb rdna4Fail:rdna4_err(43, @"invalid color attachment view")];
+            return self;
         }
         const BOOL isIos = [t rdna4IsIOS];
         const BOOL preserveOutsideClear = (isIos && ca.loadAction == MTLLoadActionClear &&
@@ -684,10 +715,12 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     }
 
     if (_hostWriteDropped) {
+        [self rdna4DisarmFailedPass:60];
         [_cb rdna4Fail:rdna4_err(60, @"read-only NoCopy render target attachment rejected")];
         return self;
     }
     if (!gm_render_validate_attachments(&cb->_core, (const bool *)colorRO, colorCount, depthRO ? true : false, stencilRO ? true : false)) {
+        [self rdna4DisarmFailedPass:60];
         [_cb rdna4Fail:rdna4_err(60, @"read-only render attachment rejected")];
         return self;
     }
@@ -866,13 +899,14 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     if (d && [d respondsToSelector:@selector(getSamplePositions:count:)]) {
         NSUInteger spc = [d getSamplePositions:NULL count:0];
         if (spc > 0u) {
-            if (!RDNA4R.sampleLocationsExt || spc != _encSamples || spc > 8u ||
-                !(RDNA4R.sampleLocationCounts & _encSamples)) {
+            if (!gm_render_validate_sample_positions(RDNA4R.sampleLocationsExt ? true : false,
+                                                     RDNA4R.sampleLocationCounts,
+                                                     _encSamples, (uint32_t)spc)) {
                 RDNA4LOG_WARN("render pass: programmable sample positions count %lu for %u samples unsupported (ext %d counts 0x%x); refused",
                               (unsigned long)spc, _encSamples, RDNA4R.sampleLocationsExt, RDNA4R.sampleLocationCounts);
-                _ended = YES;
-                [super endEncoding];
-                return nil;
+                [self rdna4DisarmFailedPass:43];
+                [_cb rdna4Fail:rdna4_err(43, @"unsupported programmable sample positions")];
+                return self;
             }
             [d getSamplePositions:_samplePos count:spc];
             _samplePosCount = (uint32_t)spc;
@@ -893,9 +927,9 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                 !gm_render_counter_index_ok(csb, att.startOfFragmentSampleIndex) ||
                 !gm_render_counter_index_ok(csb, att.endOfFragmentSampleIndex)) {
                 RDNA4LOG_WARN("render pass: sampleBufferAttachments[%lu] invalid; refused", (unsigned long)k);
-                _ended = YES;
-                [super endEncoding];
-                return nil;
+                [self rdna4DisarmFailedPass:43];
+                [_cb rdna4Fail:rdna4_err(43, @"invalid render pass sample buffer attachment")];
+                return self;
             }
         }
     }
@@ -1276,7 +1310,8 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
 }
 
 - (void)rdna4EnsurePass GM_OBJC_DIRECT {
-    if (_inPass || _vkCmd == VK_NULL_HANDLE || !RDNA4R.ok) return;
+    if (_inPass || !gm_render_should_emit_commands(_ended ? true : false, _hostWriteDropped ? true : false, _vkCmd) || !RDNA4R.ok)
+        return;
     [_cb rdna4FlushPendingBarrierForGraphics];
 
     /* If a prior KGQ native PM4 pass modified GFX registers, invalidate all cached
@@ -2756,7 +2791,8 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 
 /* ---- Draw preparation & execution ---- */
 - (BOOL)rdna4PrepareDrawTopology:(VkPrimitiveTopology)topo baseVertex:(uint32_t)baseVtx baseInstance:(uint32_t)baseInst GM_OBJC_DIRECT {
-    if (!_cb || !_pb) return NO;
+    if (!_cb || !_pb || !gm_render_should_emit_commands(_ended ? true : false, _hostWriteDropped ? true : false, _vkCmd))
+        return NO;
     if (_ws2dLayerCount > 0u) {
         (void)[self rdna4FlushWS2DPM4];
         if ([_cb rdna4EnsureRecording]) {
@@ -3132,6 +3168,7 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
 
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start
            vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instCount baseInstance:(NSUInteger)baseInst {
+    if (_ended || _hostWriteDropped) return;
     /* Try WindowServer native 2D PM4 batching when explicitly opted in (GARNET_NATIVE_PM4_WS=1)
      * and shaders + destination GPU VA are resident; any unsupported feature falls back to RADV. */
     if (_ws2dCandidate && _ws2dLayers && _pb && !_passStartedOnce && instCount == 1u &&
@@ -4192,6 +4229,26 @@ static BOOL gm_exec_late_resolve(VkCommandBuffer vkCmd, id dev, RDNA4CommandBuff
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
+    if (_hostWriteDropped) {
+        if (_inPass && _vkCmd != VK_NULL_HANDLE && RDNA4R.ok) {
+            if (_useDynamicRendering) {
+                (void)gm_dr_end(&RDNA4R.coreDev, _vkCmd);
+            } else if (RDNA4R.coreDev.vk.cmd_end_render_pass) {
+                RDNA4R.coreDev.vk.cmd_end_render_pass(_vkCmd);
+            }
+        }
+        _inPass = NO;
+        [_passAtts removeAllObjects];
+        [_passBoundTexs removeAllObjects];
+        [_passWrittenTexs removeAllObjects];
+        for (uint32_t k = 0u; k < _nCsbEnd; ++k) _csbEnd[k] = nil;
+        _nCsbEnd = 0u;
+        [self rdna4ReleaseScratch];
+        [self rdna4ReleasePassBuf];
+        _ownedRes = nil;
+        [super endEncoding];
+        return;
+    }
     if (_ws2dLayerCount > 0u && [self rdna4FlushWS2DPM4]) {
         [self rdna4ReleaseScratch];
         [self rdna4ReleasePassBuf];

@@ -2282,13 +2282,10 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                 }
             }
         }
-        _img = image;
-        gm_dr_tracker_init(&_layoutTracker, _img, _aspects,
-                           gm_dr_unified_layouts_enabled(&RDNA4R.coreDev));
         {
             VkImageViewCreateInfo vci = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                .image = _img,
+                .image = image,
                 .viewType = gm_mtl_to_vk_view_type(_tt),
                 .format = plan.fmt->vk,
                 .components = rdna4_view_map(plan.fmt, _swz),
@@ -2300,7 +2297,31 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                     .layerCount = (uint32_t)(_arr ? _arr : 1u),
                 },
             };
-            (void)rdna4_create_image_view(&vci, plan.create.usage, plan.create.flags, plan.fmt, &_view);
+            VkImageView view = VK_NULL_HANDLE;
+            const VkResult vr = rdna4_create_image_view(&vci, plan.create.usage, plan.create.flags, plan.fmt, &view);
+            if (!gm_render_image_view_ready(vr, view)) {
+                if (heap) {
+                    if (_trackedHeapTex) {
+                        [(RDNA4Heap *)heap rdna4UntrackTexture];
+                        _trackedHeapTex = NO;
+                    }
+                    uint64_t aid = __atomic_exchange_n(&_heapAllocId, 0ull, __ATOMIC_ACQ_REL);
+                    if (aid) {
+                        pthread_mutex_lock(&heap->_allocMu);
+                        gm_heap_alloc_free(&heap->_alloc, aid);
+                        pthread_mutex_unlock(&heap->_allocMu);
+                    }
+                } else {
+                    rdna4_mem_free(&_mem);
+                }
+                if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, image, NULL);
+                if (err) *err = rdna4_err(36, @"vkCreateImageView failed");
+                return nil;
+            }
+            _img = image;
+            _view = view;
+            gm_dr_tracker_init(&_layoutTracker, _img, _aspects,
+                               gm_dr_unified_layouts_enabled(&RDNA4R.coreDev));
         }
     }
     return self;
@@ -2345,16 +2366,10 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
         vk->destroy_image(RDNA4R.dev, image, NULL);
         return nil;
     }
-    _hpOff = offset;
-    _hpSize = (NSUInteger)mr.size;
-    _heapAllocId = [heap rdna4TrackPlacementOffset:(uint64_t)offset extent:(uint64_t)mr.size reqSize:(uint64_t)mr.size];
-    [heap rdna4TrackResource:self];
-    _trackedHeapTex = YES;
-    _img = image;
     {
         VkImageViewCreateInfo vci = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .image = _img,
+            .image = image,
             .viewType = gm_mtl_to_vk_view_type(_tt),
             .format = plan.fmt->vk,
             .components = rdna4_view_map(plan.fmt, _swz),
@@ -2366,7 +2381,20 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                 .layerCount = (uint32_t)(_arr ? _arr : 1u),
             },
         };
-        (void)rdna4_create_image_view(&vci, plan.create.usage, plan.create.flags, plan.fmt, &_view);
+        VkImageView view = VK_NULL_HANDLE;
+        const VkResult vr = rdna4_create_image_view(&vci, plan.create.usage, plan.create.flags, plan.fmt, &view);
+        if (!gm_render_image_view_ready(vr, view)) {
+            if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, image, NULL);
+            if (err) *err = rdna4_err(36, @"vkCreateImageView failed");
+            return nil;
+        }
+        _hpOff = offset;
+        _hpSize = (NSUInteger)mr.size;
+        _heapAllocId = [heap rdna4TrackPlacementOffset:(uint64_t)offset extent:(uint64_t)mr.size reqSize:(uint64_t)mr.size];
+        [heap rdna4TrackResource:self];
+        _trackedHeapTex = YES;
+        _img = image;
+        _view = view;
     }
     return self;
 }
@@ -2440,19 +2468,9 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                                                 (uint32_t)_w, (uint32_t)_h, (uint32_t)_pf,
                                                 (uint32_t)_iosBpr, &linImg, &linMem, &linInited) &&
                 linImg != VK_NULL_HANDLE && linMem != VK_NULL_HANDLE) {
-                _img = linImg;
-                _iosLinearMem = linMem;
-                _iosLinear = YES;
-                _iosLinearCached = YES;
-                _linearSubmitted = linInited;
-                _layout = linInited ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PREINITIALIZED;
-                _iosInitialDirty = YES;
-                _iosLastSeed = IOSurfaceGetSeed(iosurface);
-                gm_dr_tracker_init(&_layoutTracker, _img, _aspects, true);
-                _layoutTracker.current_layout = _layout;
                 VkImageViewCreateInfo vci = {
                     .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                    .image = _img,
+                    .image = linImg,
                     .viewType = VK_IMAGE_VIEW_TYPE_2D,
                     .format = _fmt->vk,
                     .components = rdna4_view_map(_fmt, _swz),
@@ -2464,8 +2482,24 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                         .layerCount = 1u,
                     },
                 };
-                (void)rdna4_create_image_view(&vci, 0u, 0u, _fmt, &_view);
-                boundSpecial = YES;
+                VkImageView linView = VK_NULL_HANDLE;
+                const VkResult vr = rdna4_create_image_view(&vci, 0u, 0u, _fmt, &linView);
+                if (gm_render_image_view_ready(vr, linView)) {
+                    _img = linImg;
+                    _view = linView;
+                    _iosLinearMem = linMem;
+                    _iosLinear = YES;
+                    _iosLinearCached = YES;
+                    _linearSubmitted = linInited;
+                    _layout = linInited ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PREINITIALIZED;
+                    _iosInitialDirty = YES;
+                    _iosLastSeed = IOSurfaceGetSeed(iosurface);
+                    gm_dr_tracker_init(&_layoutTracker, _img, _aspects, true);
+                    _layoutTracker.current_layout = _layout;
+                    boundSpecial = YES;
+                } else {
+                    rdna4_linimg_release(linMem);
+                }
             }
         }
         IOSurfaceUnlock(iosurface, kIOSurfaceLockReadOnly, NULL);
@@ -2517,12 +2551,9 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                 vk->destroy_image(RDNA4R.dev, image, NULL);
                 return nil;
             }
-            _img = image;
-            gm_dr_tracker_init(&_layoutTracker, _img, _aspects,
-                               gm_dr_unified_layouts_enabled(&RDNA4R.coreDev));
             VkImageViewCreateInfo vci = {
                 .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                .image = _img,
+                .image = image,
                 .viewType = gm_mtl_to_vk_view_type(_tt),
                 .format = plan.fmt->vk,
                 .components = rdna4_view_map(plan.fmt, _swz),
@@ -2534,7 +2565,17 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
                     .layerCount = 1u,
                 },
             };
-            (void)rdna4_create_image_view(&vci, plan.create.usage, plan.create.flags, plan.fmt, &_view);
+            VkImageView view = VK_NULL_HANDLE;
+            const VkResult vr = rdna4_create_image_view(&vci, plan.create.usage, plan.create.flags, plan.fmt, &view);
+            if (!gm_render_image_view_ready(vr, view)) {
+                rdna4_mem_free(&_mem);
+                if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, image, NULL);
+                return nil;
+            }
+            _img = image;
+            _view = view;
+            gm_dr_tracker_init(&_layoutTracker, _img, _aspects,
+                               gm_dr_unified_layouts_enabled(&RDNA4R.coreDev));
         }
     }
 
@@ -3185,44 +3226,50 @@ static BOOL gm_buf_tex_linear_imported_enabled(void) {
                         }
                         if (vk->bind_image_memory(RDNA4R.dev, li, bMem,
                                                   (VkDeviceSize)(bMemOff + linearOff)) == VK_SUCCESS) {
-                            self = [self initGarnetStandinWithDevice:buf->_dev];
-                            if (!self) {
-                                if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, li, NULL);
-                                return nil;
-                            }
-                            _dev = buf->_dev;
-                            [self gmPopulateDescFields:d heap:nil];
-                            _parentBuf = buf;
-                            _bufOff = offset;
-                            _bufBpr = bpr;
-                            _hostReadOnly = buf->_hostReadOnly;
-                            _img = li;
-                            _bufLinear = YES;
-                            _linearSubmitted = NO;
-                            _layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
-                            _imageFlags = lic.flags;
-                            _vkUsage = lic.usage;
-                            _hasStorageUsage = (lic.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
-                            gm_dr_tracker_init(&_layoutTracker, _img, _aspects, true);
-                            _layoutTracker.current_layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
-                            VkComponentMapping bcm = rdna4_view_map(_fmt, _swz);
-                            _viewSwz = !rdna4_is_identity_map(&bcm);
+                            const MTLTextureSwizzleChannels swz = gm_descriptor_swizzle(d);
+                            VkComponentMapping bcm = rdna4_view_map(fmt, swz);
                             VkImageViewCreateInfo vci = {
                                 .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-                                .image = _img,
+                                .image = li,
                                 .viewType = VK_IMAGE_VIEW_TYPE_2D,
-                                .format = _fmt->vk,
+                                .format = fmt->vk,
                                 .components = bcm,
                                 .subresourceRange = {
-                                    .aspectMask = _fmt->viewAspect,
+                                    .aspectMask = fmt->viewAspect,
                                     .baseMipLevel = 0u,
                                     .levelCount = 1u,
                                     .baseArrayLayer = 0u,
                                     .layerCount = 1u,
                                 },
                             };
-                            (void)rdna4_create_image_view(&vci, _vkUsage, _imageFlags, _fmt, &_view);
-                            return self;
+                            VkImageView linView = VK_NULL_HANDLE;
+                            const VkResult vr = rdna4_create_image_view(&vci, lic.usage, lic.flags, fmt, &linView);
+                            if (gm_render_image_view_ready(vr, linView)) {
+                                self = [self initGarnetStandinWithDevice:buf->_dev];
+                                if (!self) {
+                                    if (vk->destroy_image_view) vk->destroy_image_view(RDNA4R.dev, linView, NULL);
+                                    if (vk->destroy_image) vk->destroy_image(RDNA4R.dev, li, NULL);
+                                    return nil;
+                                }
+                                _dev = buf->_dev;
+                                [self gmPopulateDescFields:d heap:nil];
+                                _parentBuf = buf;
+                                _bufOff = offset;
+                                _bufBpr = bpr;
+                                _hostReadOnly = buf->_hostReadOnly;
+                                _img = li;
+                                _view = linView;
+                                _bufLinear = YES;
+                                _linearSubmitted = NO;
+                                _layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+                                _imageFlags = lic.flags;
+                                _vkUsage = lic.usage;
+                                _hasStorageUsage = (lic.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+                                gm_dr_tracker_init(&_layoutTracker, _img, _aspects, true);
+                                _layoutTracker.current_layout = VK_IMAGE_LAYOUT_PREINITIALIZED;
+                                _viewSwz = !rdna4_is_identity_map(&bcm);
+                                return self;
+                            }
                         }
                     }
                     if (li != VK_NULL_HANDLE && vk->destroy_image) {
