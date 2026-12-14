@@ -79,7 +79,6 @@ struct MockEnv {
     uint32_t factBits = 0u;
     bool isArmed = false;
     bool isHung = false;
-    bool scanOwned = false;
     bool transitionBusy = false;
     uint32_t primaryPlaneFmt = kPlaneFmtARGB8888;
     bool vramFlipEnabled = true;
@@ -156,7 +155,6 @@ struct MockEnv {
     uint32_t disarms = 0u;
     uint32_t softDisarms = 0u;
     uint32_t clearPipesActiveCalls = 0u;
-    uint32_t releaseScanoutCalls = 0u;
     uint32_t accelUnavailCalls = 0u;
     uint32_t wsRearmNotes = 0u;
     uint32_t autoDisarms = 0u;
@@ -164,7 +162,6 @@ struct MockEnv {
     const char *publishedAutoCause = nullptr;
     uint32_t vblWroteCount = 0u;
     uint32_t lastPerfReason = 0u;
-    uint32_t scanSkippedSubmits = 0u;
     uint32_t nullPipeNotes = 0u;
     uint32_t forgotPipes = 0u;
     uint32_t modeChangeExempts = 0u;
@@ -370,12 +367,6 @@ struct MockEnv {
             if (kptr_ok(pipes[i])) (void)wr8(pipes[i] + kPipeActive, 0u);
         }
     }
-    void release_scanout() {
-        if (scanOwned) {
-            scanOwned = false;
-            releaseScanoutCalls++;
-        }
-    }
     void notify_accel_unavailable() { accelUnavailCalls++; }
     void note_reload(uint32_t) { reloadEvents++; }
     void note_mode_change_exempt() { modeChangeExempts++; }
@@ -405,16 +396,12 @@ struct MockEnv {
         if (reason == kVblWrote) vblWroteCount++;
     }
 
-    bool scan_active(uint64_t pipe) {
-        return pipe_map_disp_index(pipeMap, pipe) == 0u ? scanOwned : false;
-    }
     bool transition_busy(uint64_t pipe) {
         return pipe_map_disp_index(pipeMap, pipe) == 0u ? transitionBusy : false;
     }
     uint32_t plane_format(uint64_t pipe) {
         return pipe_map_disp_index(pipeMap, pipe) == 0u ? primaryPlaneFmt : kPlaneFmtARGB8888;
     }
-    void note_scan_owned_submit() { scanSkippedSubmits++; }
     uint64_t submittedSurface = 0u, submittedResource = 0u;
     bool note_display_source(uint64_t pipe, uint64_t surf, uint64_t res, uint64_t md) {
         if (pipe == pipeAddr) {
@@ -544,7 +531,6 @@ struct MockEnv {
         *out = hwByDisp[dispIdx];
         out->fp16DmlReady = (dmlBppByDisp[dispIdx] == 8u);
         if (dispIdx == 0u) {
-            out->scanOwned      = scanOwned;
             out->transitionBusy = transitionBusy;
             out->fmt            = primaryPlaneFmt;
         }
@@ -572,7 +558,7 @@ struct MockEnv {
                       uint32_t targetCnvcFmt, bool swapRb, bool hdr10Fp16) {
         (void)otg;
         if (programFlipShouldFail || !hubps || nHubps == 0u) return false;
-        if (isPrimary && (scanOwned || transitionBusy)) return false;
+        if (isPrimary && transitionBusy) return false;
         if (isPrimary && dispIdx == 0u) dispFlipOwned = true;
         programFlipCalls++;
         for (uint32_t i = 0u; i < nHubps; ++i) {
@@ -613,7 +599,6 @@ struct MockEnv {
         (void)otg;
         restoreFallbackCalls++;
         consoleWritesAtRestore = consoleWrites;
-        if (dispIdx == 0u && scanOwned) return false;
         // Mirrors dispProgramFlip(..., isRestore=true): clears dispFlipOwned under lock
         // and succeeds even while transitionBusy == true (modeset/DPMS caller IS the transition).
         if (dispIdx == 0u) dispFlipOwned = false;
@@ -972,18 +957,7 @@ void test_adopt_arm_and_hooks(Suite &s) {
     const int h278 = hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 278u, env.pipeAddr, args278, 1u, &ret);
     s.check(h278 == 1 && ret == 1ull, "slot 278 returns complete=1");
 
-    // 8. Scanout-owned bypass on slots 279 and 277.
-    env.scanOwned = true;
-    const uint64_t writesBefore = env.consoleWrites;
-    env.submittedSurface = env.submittedResource = 0u;
-    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279, 1u, &ret) == 1 &&
-            env.scanSkippedSubmits == 1u, "slot 279 skips submit prepare when scanout active");
-    s.check(env.submittedSurface == env.surfAddr && env.submittedResource == env.resAddr &&
-            env.mdPrepareCount == 1u, "scan-owned transaction still identifies the actual primary plane");
-    s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args277, 1u, &ret) == 1 &&
-            env.lastPerfReason == kPfScanOwned && env.consoleWrites == writesBefore,
-            "slot 277 skips BAR0 blit when scanout active");
-    env.scanOwned = false;
+    // 8. MdCache read-only vs shared-backing bidirectional wire discipline.
     mdc_teardown(env);
     s.check(!env.mdCompletedWritable, "ordinary DisplayPipe cache completes its read-only wire");
     env.sharedBacking = true;
@@ -1119,16 +1093,12 @@ void test_multipipe_adopt_present_and_vbl(Suite &s) {
                 ret == static_cast<uint64_t>(reinterpret_cast<uintptr_t>(env.standinBuf[1])),
                 "slot 267 on secondary pipe returns dedicated stand-in slot");
 
-        // Primary native scanout blocks pipe0 presents, but secondary pipe1 still presents cleanly!
-        env.scanOwned = true;
+        // Secondary pipe1 presents cleanly into secondary buffer without touching primary console.
         const uint64_t args279Pri[1] = { env.txnAddr };
         const uint64_t args279Sec[1] = { env.txn2Addr };
-        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279Pri, 1u, &ret) == 1 &&
-                env.scanSkippedSubmits == 1u,
-                "primary scanout skips pipe0 submit");
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipe2Addr, args279Sec, 1u, &ret) == 1 &&
                 ret == kWillPerform && env.mdPrepareCount == 1u,
-                "secondary pipe1 submits and prepares MD even while primary scanout is owned");
+                "secondary pipe1 submits and prepares MD");
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, args279Sec, 1u, &ret) == 1 &&
                 env.lastPerfReason == kPfCopied && env.secWrites == 8u && env.consoleWrites == 0u,
                 "secondary pipe1 copies 8 rows into secondary buffer without touching primary console");
@@ -1141,7 +1111,6 @@ void test_multipipe_adopt_present_and_vbl(Suite &s) {
                 next2 == env.nowAbs + env.vblDelayNs2 && next2 == t2 + env.vblPeriodNs2,
                 "secondary pipe1 stamps its own completed 120 Hz VBL timing");
 
-        env.scanOwned = false;
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279Pri, 1u, &ret) == 1 &&
                 hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279Pri, 1u, &ret) == 1 &&
                 env.consoleWrites == 8u,
@@ -1220,9 +1189,8 @@ void test_bounded_ws_rearm_and_fallback(Suite &s) {
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret) == 1 &&
                 hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 279u, env.pipeAddr, args279, 1u, &ret) == 1,
                 "initial WS #0 registers pipe and prepares MD");
-        env.scanOwned = true;
 
-        // Crash #1 (budget 0 -> 1): soft-disarms, keeps +0xccf=1, releases scanout, clears pipe+kPipeActive/guard/MdCache.
+        // Crash #1 (budget 0 -> 1): soft-disarms, keeps +0xccf=1, clears pipe+kPipeActive/guard/MdCache.
         const uint32_t unprepBefore = env.mdUnprepareCount;
         s.check(!ws_client_closed_flow(env, true), "WS crash #1 consumes bounded re-arm instead of auto-disarm");
         auto permDisarm = [&]() {
@@ -1233,12 +1201,11 @@ void test_bounded_ws_rearm_and_fallback(Suite &s) {
                 !permDisarm() &&
                 env.rd8(env.accelAddr + kAccelPipeGate, &gateByte) && gateByte == 1u &&
                 env.rd8(env.pipeAddr + kPipeActive, &activeByte) && activeByte == 0u &&
-                !env.scanOwned && env.releaseScanoutCalls == 1u &&
                 env.mdUnprepareCount == unprepBefore + 1u &&
                 env.guardSt.n == 0u && env.guardSt.lastPid == 0 &&
                 env.accelUnavailCalls == 0u &&
                 std::strcmp(env.publishedAutoCause, "none") == 0,
-                "WS crash #1 cleanly resets pipe/scanout/guard/MD without triggering permanent disarm");
+                "WS crash #1 cleanly resets pipe/guard/MD without triggering permanent disarm");
 
         // Stray performTransaction during pending window is cleanly skipped.
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
@@ -1259,10 +1226,9 @@ void test_bounded_ws_rearm_and_fallback(Suite &s) {
                 "respawn #1 presents frames normally after re-arm");
 
         // Crash #2 (budget 1 -> 2) + Respawn #2 re-arms cleanly.
-        env.scanOwned = true;
         s.check(!ws_client_closed_flow(env, true) && env.wsRearmSt.count == 2u &&
-                !env.scanOwned && env.releaseScanoutCalls == 2u && env.accelUnavailCalls == 0u,
-                "WS crash #2 consumes 2nd re-arm slot and releases scanout");
+                env.accelUnavailCalls == 0u,
+                "WS crash #2 consumes 2nd re-arm slot");
         env.callerPid = 401;
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 267u, env.pipeAddr, args267, 2u, &ret) == 1 &&
                 env.isArmed && !ws_rearm_pending(env.wsRearmSt) &&
@@ -1270,11 +1236,9 @@ void test_bounded_ws_rearm_and_fallback(Suite &s) {
                 "respawn #2 slot 267 re-arms DisplayPipe");
 
         // Crash #3 (count == 2 >= budget): permanent auto-disarm + +0xccf=0 + onAccelUnavailable().
-        env.scanOwned = true;
         s.check(ws_client_closed_flow(env, true) && !env.isArmed && !ws_rearm_pending(env.wsRearmSt) &&
                 permDisarm() &&
                 env.rd8(env.accelAddr + kAccelPipeGate, &gateByte) && gateByte == 0u &&
-                !env.scanOwned && env.releaseScanoutCalls == 3u &&
                 env.lastAutoCause == kAdWsClose && env.accelUnavailCalls == 1u &&
                 std::strcmp(env.publishedAutoCause, auto_cause_name(kAdWsClose)) == 0,
                 "WS crash #3 exhausts budget, latches permanent disarm, disarms +0xccf, and invokes onAccelUnavailable");
@@ -1596,7 +1560,7 @@ void test_rgha_fallback_multidisplay_and_edge_values(Suite &s) {
             "rgha_to_{bgra8,l10r} clamps NaN and subnormals to 0 and preserves 0.25");
 
     // 2. End-to-end disp:perform 'RGhA' simulation with non-trivial padded row pitch across:
-    //    primary 8-bpc SDR -> primary 10-bpc -> Safe-Metal fallback (scanOwned=false) -> secondary 8-bpc display.
+    //    primary 8-bpc SDR -> primary 10-bpc -> secondary 8-bpc display -> primary 8-bpc fallback.
     MockEnv env;
     env.secondaryPublished = true;
     env.probeInstallsSecondPipe = true;
@@ -1643,7 +1607,6 @@ void test_rgha_fallback_multidisplay_and_edge_values(Suite &s) {
             "submit prepares RGhA MD in MdCache for perform fallback");
 
     // 2a. Primary 8-bpc SDR (ARGB8888) with padded RGhA pitch
-    env.scanOwned = false;
     env.primaryPlaneFmt = kPlaneFmtARGB8888;
     std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
     s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
@@ -1666,8 +1629,7 @@ void test_rgha_fallback_multidisplay_and_edge_values(Suite &s) {
             readBufPx(env.consoleBuf, env.consoleStride, env.consoleW - 1u, env.consoleH - 1u) == want10A,
             "padded RGhA onto primary 10-bpc converts edge pixels cleanly across rows");
 
-    // 2c. Secondary display (pipe2Addr, 8-bpc) presents RGhA independently even while primary scanOwned=true
-    env.scanOwned = true;
+    // 2c. Secondary display (pipe2Addr, 8-bpc) presents RGhA independently
     std::memset(env.secBuf, 0, sizeof(env.secBuf));
     const uint64_t secWritesBefore = env.secWrites;
     s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, args279, 1u, &ret) == 1 &&
@@ -1675,16 +1637,15 @@ void test_rgha_fallback_multidisplay_and_edge_values(Suite &s) {
             env.secWrites > secWritesBefore &&
             readBufPx(env.secBuf, env.consoleStride, 0u, 0u) == 0xFFFF8000u &&
             readBufPx(env.secBuf, env.consoleStride, 1u, 0u) == 0xFF000040u,
-            "secondary 8-bpc display converts padded RGhA fallback even while primary is scanOwned");
+            "secondary 8-bpc display converts padded RGhA fallback cleanly");
 
-    // 2d. Safe-Metal / scanout release fallback (scanOwned transitions true -> false on primary 8-bpc)
-    env.scanOwned = false;
+    // 2d. Primary 8-bpc RGhA fallback resumes cleanly after secondary present
     env.primaryPlaneFmt = kPlaneFmtARGB8888;
     std::memset(env.consoleBuf, 0, sizeof(env.consoleBuf));
     s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
             env.lastPerfReason == kPfCopied &&
             readBufPx(env.consoleBuf, env.consoleStride, 0u, 0u) == 0xFFFF8000u,
-            "Safe-Metal transition (scanOwned->false) resumes primary 8-bpc RGhA fallback cleanly");
+            "primary 8-bpc RGhA fallback resumes cleanly");
 }
 
 void test_atomic_pipe_fb_map_fail_closed(Suite &s) {
@@ -1921,7 +1882,7 @@ void test_vram_flip_pure_validation(Suite &s) {
 }
 
 void test_vram_flip_primary_and_secondary_flow(Suite &s) {
-    // 1. Primary (HDR10 RGhA, pure VRAM BO with sm == 0) + Secondary (even when scanOwned = true).
+    // 1. Primary (HDR10 RGhA, pure VRAM BO with sm == 0) + Secondary concurrent VRAM flip.
     {
         MockEnv env;
         env.setupDefaultObjects();
@@ -2008,8 +1969,7 @@ void test_vram_flip_primary_and_secondary_flow(Suite &s) {
                 env.boLeakCount[kBo1Tok] == 0u,
                 "BO1 refcount retires cleanly (leak=false) once BO2 latches on VBLANK");
 
-        // Secondary Display 1 flips concurrently even while rdna4scan owns Primary (scanOwned = true)!
-        env.scanOwned = true;
+        // Secondary Display 1 flips concurrently alongside Primary Display 0!
         env.mem.wr<uint16_t>(env.surfAddr + kSurfBpe, 4u);
         env.mem.wr<uint32_t>(env.surfAddr + kSurfFmt, kFmtBGRA);
         env.mem.wr<uint64_t>(env.surfAddr + kSurfBpr, 64ull * 4ull);
@@ -2019,16 +1979,12 @@ void test_vram_flip_primary_and_secondary_flow(Suite &s) {
         };
         env.hwFlipLatched[1] = true;
         env.hwEarliestMc[1] = kBoSecMc;
-        s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, perfArg, 1u, &ret) == 1 &&
-                env.lastPerfReason == kPfScanOwned,
-                "primary Display 0 yields cleanly to rdna4scan when scanOwned=true");
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipe2Addr, perfArg, 1u, &ret) == 1 &&
                 env.lastPerfReason == kPfVramFlipped && env.secWrites == 0ull &&
                 env.hwLastMc[1] == kBoSecMc && env.boRefs[kBoSecTok] == 1,
-                "secondary Display 1 performs zero-copy VRAM flip on HUBP1 while rdna4scan owns Primary");
+                "secondary Display 1 performs zero-copy VRAM flip on HUBP1 concurrently with Primary");
 
-        // Primary modeset escapes rdna4scan first, then restores/drops only Display 0 without disturbing Display 1!
-        env.scanOwned = false;
+        // Primary modeset restores/drops only Display 0 without disturbing Display 1!
         flip_teardown_disp_flow(env, 0u, true, false);
         s.check(env.boRefs[kBo2Tok] == 0 && env.boRefs[kBoSecTok] == 1 && !env.dispFlipOwned &&
                 env.restoreFallbackCalls == 1u && env.hwLastMc[0] == env.hwByDisp[0].fallbackMc,
@@ -2375,7 +2331,7 @@ void test_vram_flip_busy_hold_pageoff_and_dynamic_pitch(Suite &s) {
                 "full flip_teardown_flow restores fallbackMc + fallbackPitchPx on all remaining heads");
     }
 
-    // 3. scanAcquire preemption leaves dispFlipOwned == false; modeset/DPMS restore under
+    // 3. Display 0 teardown leaves dispFlipOwned == false; modeset/DPMS restore under
     //    transitionBusy == true succeeds cleanly with zero BO leak while blocking new flips.
     {
         MockEnv env;
@@ -2387,7 +2343,7 @@ void test_vram_flip_busy_hold_pageoff_and_dynamic_pitch(Suite &s) {
         constexpr uint64_t kBoA = 0xB401ull, kMcA = 0x0000020310000000ull;
         constexpr uint64_t kBoB = 0xB402ull, kMcB = 0x0000020320000000ull;
 
-        // Flip BO A on Display 0, then simulate scanAcquire preemption teardown.
+        // Flip BO A on Display 0, then tear down Display 0 cleanly.
         env.boByRes[env.resAddr] = ScanoutBoFlow{
             kBoA, kMcA, 512ull * 8ull, 512u, 64u, 8u, true, 1ull, true, true, 1u, 1u
         };
@@ -2397,7 +2353,7 @@ void test_vram_flip_busy_hold_pageoff_and_dynamic_pitch(Suite &s) {
         flip_teardown_disp_flow(env, 0u, /*restoreHw=*/true, /*leak=*/false, /*syncRelease=*/false);
         s.check(!env.dispFlipOwned && env.hwLastMc[0] == env.hwByDisp[0].fallbackMc &&
                 env.hwLastPitchPx[0] == 64u && env.boRefs[kBoA] == 0 && env.boLeakCount[kBoA] == 0u,
-                "Display 0 restore clears dispFlipOwned (allowing scanAcquire) and retires BO without leak");
+                "Display 0 restore clears dispFlipOwned and retires BO without leak");
 
         // Flip BO B on Display 0, then enter modeset/DPMS transitionBusy=true and restore!
         env.boByRes[env.resAddr] = ScanoutBoFlow{

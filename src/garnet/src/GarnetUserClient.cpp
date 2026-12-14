@@ -397,7 +397,6 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
             (void)fDriver->consoleGeometry(nullptr, nullptr, &hAct, &vAct, nullptr);
         }
         uint64_t flags = 0ull;
-        if (rdna4dcn::scanActive())             flags |= (1ull << 0);
         if (rdna4dcn::dcn_dal_dmub_active())    flags |= (1ull << 1);
         if (rdna4dcn::dcn_dal_dmub_faulted())   flags |= (1ull << 2);
         if (fDriver->displayPeerActive())       flags |= (1ull << 3);
@@ -407,7 +406,7 @@ IOReturn GarnetUserClient::externalMethod(uint32_t selector, IOExternalMethodArg
         args->scalarOutput[1] = (static_cast<uint64_t>(hAct) << 32) | static_cast<uint64_t>(vAct);
         args->scalarOutput[2] = (static_cast<uint64_t>(hTot) << 32) | static_cast<uint64_t>(vTot);
         args->scalarOutput[3] = pclkHz;
-        args->scalarOutput[4] = static_cast<uint64_t>(rdna4dcn::scanGeneration());
+        args->scalarOutput[4] = 0ull;
         args->scalarOutput[5] = flags;
         return kIOReturnSuccess;
     }

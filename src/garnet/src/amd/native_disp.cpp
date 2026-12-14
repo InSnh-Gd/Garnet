@@ -20,7 +20,7 @@
 #include "../GarnetDriverInternal.hpp"
 #include "../GarnetPrimaryFramebuffer.hpp"
 #include "../dcn/dcn.hpp"
-#include "../dcn/dcn_scanout_mt.h"
+#include "../dcn/dcn_display_pipe.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -76,7 +76,6 @@ struct State {
     uint64_t pipeTraces, pipeTracesOurs, pipeTableFull, dmStarts, dmSubst, lastDmProvider;
     uint64_t arms, disarms, adoptTries, sourceLogged, autoDisarms, nullPipeAdopts;
     rdna4disp::Ival ivl;
-    uint64_t submitScanSkipped;
     volatile uint32_t vblOff;
     uint64_t vbl[rdna4disp::kVblCount];
     uint64_t vblLastT, vblLastNext, vblLastPeriodNs, vblLastDelayNs, vblLastPeriodAbs;
@@ -101,7 +100,6 @@ struct State {
 
 State gD {};
 
-constexpr uint32_t kFbMaskReleaseScanout  = 1u << 0;
 constexpr uint32_t kFbMaskAccelUnavail    = 1u << 1;
 constexpr uint32_t kFbMaskReleaseDispFlip = 1u << 2;
 
@@ -123,7 +121,6 @@ bool restore_pipe_fallback_hw(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
     if (fallbackMc == 0ull) return false;
     rdna4dcn::DispPipeHwInfo hw {};
     if (rdna4dcn::dispQueryPipeHw(dispIdx, &hw)) {
-        if (hw.scanOwned) return false;
         const uint64_t mc = hw.fallbackMc ? hw.fallbackMc : fallbackMc;
         const uint32_t pitchPx = hw.fallbackPitchPx ? hw.fallbackPitchPx : fallbackPitchPx;
         const uint32_t fmt = fallbackFmt ? fallbackFmt : hw.fallbackFmt;
@@ -179,7 +176,7 @@ void publish_auto_disarm_cause(uint32_t cause) {
     }
 }
 
-// Asynchronous fallback worker so scanEscape(), onAccelUnavailable(), and BO pool
+// Asynchronous fallback worker so flush_deferred_flips(), onAccelUnavailable(), and BO pool
 // releases never block irqWorkLoop (kAdHung) or IOAccelDisplayPipe's command gate.
 void auto_fallback_cb(thread_call_param_t, thread_call_param_t) {
     __atomic_fetch_add(&gD.autoFallbackInFlight, 1u, __ATOMIC_SEQ_CST);
@@ -191,9 +188,6 @@ void auto_fallback_cb(thread_call_param_t, thread_call_param_t) {
             }
             if ((mask & kFbMaskReleaseDispFlip) != 0u) {
                 flush_deferred_flips();
-            }
-            if ((mask & kFbMaskReleaseScanout) != 0u && rdna4dcn::scanActive()) {
-                rdna4dcn::scanEscape("displaypipe auto-disarm");
             }
             if ((mask & kFbMaskAccelUnavail) != 0u) {
                 garnet_primary_fb_notify_accel_unavailable(nullptr);
@@ -219,9 +213,6 @@ void schedule_auto_fallback(uint32_t bits, bool syncFallbackAllowed) {
         if (syncFallbackAllowed) {
             if ((bits & kFbMaskReleaseDispFlip) != 0u) {
                 flush_deferred_flips();
-            }
-            if ((bits & kFbMaskReleaseScanout) != 0u && rdna4dcn::scanActive()) {
-                rdna4dcn::scanEscape("displaypipe auto-disarm");
             }
             if ((bits & kFbMaskAccelUnavail) != 0u) {
                 garnet_primary_fb_notify_accel_unavailable(nullptr);
@@ -270,7 +261,7 @@ void commit_pipe_map(const rdna4disp::PipeFbMap &m) {
 
 struct KernelEnv {
     rdna4disp::PipeFbMap probedMap {};
-    bool syncScanRelease { false };
+    bool syncFallbackRelease { false };
     template <class T>
     bool rdT(uint64_t a, T *o) {
         if (!rdna4disp::kptr_ok(a)) return false;
@@ -344,17 +335,8 @@ struct KernelEnv {
         }
     }
 
-    void release_scanout() {
-        if (!rdna4dcn::scanActive()) return;
-        if (syncScanRelease) {
-            rdna4dcn::scanEscape("WindowServer client closed");
-        } else {
-            schedule_auto_fallback(kFbMaskReleaseScanout, false);
-        }
-    }
-
     void notify_accel_unavailable() {
-        schedule_auto_fallback(kFbMaskAccelUnavail, syncScanRelease);
+        schedule_auto_fallback(kFbMaskAccelUnavail, syncFallbackRelease);
     }
 
     void note_reload(uint32_t ev) {
@@ -424,9 +406,6 @@ struct KernelEnv {
         }
     }
 
-    bool scan_active(uint64_t pipe) {
-        return disp_index_for_pipe(pipe) == 0u ? rdna4dcn::scanActive() : false;
-    }
     bool transition_busy(uint64_t pipe) {
         return disp_index_for_pipe(pipe) == 0u ? rdna4dcn::displayTransitionBusy() : false;
     }
@@ -442,7 +421,6 @@ struct KernelEnv {
         }
         return 0u;
     }
-    void note_scan_owned_submit() { __atomic_add_fetch(&gD.submitScanSkipped, 1ull, __ATOMIC_RELAXED); }
 
     bool note_display_source(uint64_t pipe, uint64_t surf, uint64_t res, uint64_t md) {
         const uint32_t dispIdx = disp_index_for_pipe(pipe);
@@ -542,7 +520,7 @@ struct KernelEnv {
 
     // -- Zero-copy GarnetSharedVramBo flip helpers --
     bool vram_flip_on() { return rdna4disp_vram_flip_enabled(); }
-    bool sync_flip_release() { return syncScanRelease; }
+    bool sync_flip_release() { return syncFallbackRelease; }
 
     int flip_slot(uint64_t pipe) {
         return rdna4disp::pipe_table_find(gD.pipes, cap_n(), pipe);
@@ -622,7 +600,6 @@ struct KernelEnv {
         rdna4dcn::DispPipeHwInfo hw {};
         if (!rdna4dcn::dispQueryPipeHw(dispIdx, &hw)) return false;
         out->ready           = hw.ready;
-        out->scanOwned       = hw.scanOwned;
         out->transitionBusy  = hw.transitionBusy;
         out->hdr10Active     = hw.hdr10Active;
         out->fp16DmlReady    = hw.fp16DmlReady;
@@ -1201,7 +1178,7 @@ int rdna4disp_res62(void *self, const uint64_t *args, uint32_t nargs, uint64_t *
 void rdna4disp_on_ws_client_closed(bool closingIsWsSession) {
     if (!rdna4disp_latched_on()) return;
     KernelEnv env;
-    env.syncScanRelease = true;
+    env.syncFallbackRelease = true;
     (void)rdna4disp::ws_client_closed_flow(env, closingIsWsSession);
 }
 

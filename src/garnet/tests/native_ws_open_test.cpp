@@ -232,25 +232,14 @@ void test_selector_wire_contract_0_to_58(Suite &s) {
             !selector_wire_args_ok(RDNA4N_SEL_WAITSEQ, 3u, 4u, 0u, 0u, false, false),
             "sel 8 WAITSEQ rejects mismatched scalar counts");
 
-    // 9..14: SCANOUT selectors (exact struct & scalar contract matching Mesa acd_kext_scan_*)
-    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_QUERY, 0u, 0u, 0u, sizeof(rdna4n_scan_query), false, true) &&
-            !selector_wire_args_ok(RDNA4N_SEL_SCAN_QUERY, 0u, 6u, 0u, 0u, false, false),
-            "sel 9 SCAN_QUERY exact (0,0,0,96)");
-    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_ACQUIRE, 1u, 2u, 0u, 0u, false, false) &&
-            !selector_wire_args_ok(RDNA4N_SEL_SCAN_ACQUIRE, 0u, 4u, 0u, 0u, false, false),
-            "sel 10 SCAN_ACQUIRE exact (1,2,0,0)");
-    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_REGISTER, 0u, 2u, sizeof(rdna4n_scan_reg), 0u, true, false) &&
-            !selector_wire_args_ok(RDNA4N_SEL_SCAN_REGISTER, 6u, 4u, 0u, 0u, false, false),
-            "sel 11 SCAN_REGISTER exact (0,2,32,0)");
-    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_PRESENT, 2u, 3u, 0u, 0u, false, false) &&
-            !selector_wire_args_ok(RDNA4N_SEL_SCAN_PRESENT, 3u, 4u, 0u, 0u, false, false),
-            "sel 12 SCAN_PRESENT exact (2,3,0,0)");
-    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_STATUS, 0u, 0u, 0u, sizeof(rdna4n_scan_status), false, true) &&
-            !selector_wire_args_ok(RDNA4N_SEL_SCAN_STATUS, 0u, 6u, 0u, 0u, false, false),
-            "sel 13 SCAN_STATUS exact (0,0,0,256)");
-    s.check(selector_wire_args_ok(RDNA4N_SEL_SCAN_RELEASE, 0u, 2u, 0u, 0u, false, false) &&
-            !selector_wire_args_ok(RDNA4N_SEL_SCAN_RELEASE, 0u, 4u, 0u, 0u, false, false),
-            "sel 14 SCAN_RELEASE exact (0,2,0,0)");
+    // 9..14: Retired SCANOUT selectors are tombstoned (defined==false, active==false, fail-closed Unsupported)
+    for (uint32_t sel = RDNA4N_SEL_SCAN_QUERY; sel <= RDNA4N_SEL_SCAN_RELEASE; ++sel) {
+        s.check(!kSelectorWireTable[sel].defined &&
+                !kSelectorWireTable[sel].active &&
+                selector_is_retired_unsupported(sel) &&
+                !selector_wire_args_ok(sel, 0u, 0u, 0u, 0u, false, false),
+                "sel 9..14 retired SCANOUT tombstoned and rejected fail-closed");
+    }
 
     // 15..20: Retired DAL/mode/nub slots retain exact ABI shapes and active==false
     s.check(!kSelectorWireTable[RDNA4N_SEL_DAL_STEP].active &&
@@ -271,15 +260,14 @@ void test_selector_wire_contract_0_to_58(Suite &s) {
             kSelectorWireTable[RDNA4N_SEL_BO_IMPORT_HOST_APP].canonical == RDNA4N_SEL_BO_IMPORT_HOST,
             "sel 21/31 BO_IMPORT_HOST exact (4,4,0,0)");
 
-    // 22..26: Retired SCANX selectors retain ABI 1.11/1.12 shapes and active==false
-    s.check(!kSelectorWireTable[RDNA4N_SEL_SCANX_ACQUIRE].active &&
-            selector_wire_args_ok(RDNA4N_SEL_SCANX_ACQUIRE, 2u, 4u, 0u, 0u, false, false) &&
-            selector_wire_args_ok(RDNA4N_SEL_SCANX_ACQUIRE, 2u, 5u, 0u, 0u, false, false) &&
-            selector_wire_args_ok(RDNA4N_SEL_SCANX_REGISTER, 1u, 2u, sizeof(rdna4n_scan_reg), 0u, true, false) &&
-            selector_wire_args_ok(RDNA4N_SEL_SCANX_PRESENT, 3u, 3u, 0u, 0u, false, false) &&
-            selector_wire_args_ok(RDNA4N_SEL_SCANX_STATUS, 1u, 4u, 0u, sizeof(rdna4n_scan_status), false, true) &&
-            selector_wire_args_ok(RDNA4N_SEL_SCANX_RELEASE, 1u, 2u, 0u, 0u, false, false),
-            "sel 22..26 retired SCANX specs match ABI 1.11/1.12");
+    // 22..26: Retired SCANX selectors are tombstoned (defined==false, active==false, fail-closed Unsupported)
+    for (uint32_t sel = RDNA4N_SEL_SCANX_ACQUIRE; sel <= RDNA4N_SEL_SCANX_RELEASE; ++sel) {
+        s.check(!kSelectorWireTable[sel].defined &&
+                !kSelectorWireTable[sel].active &&
+                selector_is_retired_unsupported(sel) &&
+                !selector_wire_args_ok(sel, 0u, 0u, 0u, 0u, false, false),
+                "sel 22..26 retired SCANX tombstoned and rejected fail-closed");
+    }
 
     // 27, 28, 39: BUFFER_COPY / BUFFER_FILL / BUFFER_COPY_APP (0, 1, 48, 0)
     s.check(selector_wire_args_ok(RDNA4N_SEL_BUFFER_COPY, 0u, 1u, sizeof(rdna4n_buffer_op), 0u, true, false) &&

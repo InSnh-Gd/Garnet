@@ -133,8 +133,6 @@ struct Bo {
     IOMemoryDescriptor     *hmd  { nullptr };   // Wired host-import descriptor
     uint64_t               *hpages { nullptr }; // Physical page array (GTT or host)
     uint32_t                pageCount  { 0u };
-    uint32_t                scanPinMask { 0u };
-    uint32_t                scanPinGen  { 0u };
     uint8_t                 pinLeak     { 0u };
     uint8_t                 sysCounted  { 0u };
     uint8_t                 visCounted  { 0u };
@@ -185,7 +183,6 @@ struct Session {
     bool      poisoned { false };
     bool      faulted  { false };
     bool      guilty   { false };
-    bool      hasScanout { false };
     uint64_t  appKey   { 0ull };
     uint64_t  lastFaultAddr { 0ull };
     uint32_t  lastFaultProt { 0u };

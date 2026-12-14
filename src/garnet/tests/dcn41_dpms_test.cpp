@@ -510,27 +510,25 @@ int main() {
 
 	// ---- Secondary multi-OTG (OTG1..3) policy + primary OTG0 isolation ----
 	{
-		expect(plan_secondary_dpms(false, 2u, true, true, true, true, false, false, false).action ==
+		expect(plan_secondary_dpms(false, 2u, true, true, true, true, false, false).action ==
 		       SecondaryDpmsAction::Refuse, "secondary DPMS refuses under garnet-dpms=0");
-		expect(plan_secondary_dpms(true, 0u, true, true, true, true, false, false, false).action ==
+		expect(plan_secondary_dpms(true, 0u, true, true, true, true, false, false).action ==
 		       SecondaryDpmsAction::Refuse, "secondary DPMS refuses primary OTG0");
-		expect(plan_secondary_dpms(true, 4u, true, true, true, true, false, false, false).action ==
+		expect(plan_secondary_dpms(true, 4u, true, true, true, true, false, false).action ==
 		       SecondaryDpmsAction::Refuse, "secondary DPMS refuses out-of-range OTG4");
-		expect(plan_secondary_dpms(true, 2u, false, true, true, true, false, false, false).action ==
+		expect(plan_secondary_dpms(true, 2u, false, true, true, true, false, false).action ==
 		       SecondaryDpmsAction::Refuse, "secondary DPMS refuses missing snapshot");
-		expect(plan_secondary_dpms(true, 2u, true, true, false, true, false, false, false).action ==
+		expect(plan_secondary_dpms(true, 2u, true, true, false, true, false, false).action ==
 		       SecondaryDpmsAction::Refuse, "secondary DPMS refuses unheld plane");
-		expect(plan_secondary_dpms(true, 2u, true, true, true, true, true, false, false).action ==
-		       SecondaryDpmsAction::Refuse, "secondary DPMS refuses OFF while scanX holds GPU flips");
-		expect(plan_secondary_dpms(true, 2u, true, true, true, true, true, true, true).action ==
-		       SecondaryDpmsAction::Wake, "secondary DPMS still allows Wake recovery");
-		expect(plan_secondary_dpms(true, 2u, true, true, true, true, false, true, false).action ==
+		expect(plan_secondary_dpms(true, 2u, true, true, true, true, true, true).action ==
+		       SecondaryDpmsAction::Wake, "secondary DPMS allows Wake recovery");
+		expect(plan_secondary_dpms(true, 2u, true, true, true, true, true, false).action ==
 		       SecondaryDpmsAction::NoOp, "secondary DPMS deduplicates already-ON");
-		expect(plan_secondary_dpms(true, 2u, true, true, true, true, false, false, true).action ==
+		expect(plan_secondary_dpms(true, 2u, true, true, true, true, false, true).action ==
 		       SecondaryDpmsAction::NoOp, "secondary DPMS deduplicates already-OFF");
-		expect(plan_secondary_dpms(true, 1u, true, true, true, true, false, false, false).action ==
+		expect(plan_secondary_dpms(true, 1u, true, true, true, true, false, false).action ==
 		       SecondaryDpmsAction::Off, "secondary DPMS admits OTG1 OFF");
-		expect(plan_secondary_dpms(true, 2u, true, true, true, true, false, false, false).action ==
+		expect(plan_secondary_dpms(true, 2u, true, true, true, true, false, false).action ==
 		       SecondaryDpmsAction::Off, "secondary DPMS admits OTG2 OFF");
 
 		// Live dual-head simulation: Primary DP on OTG0/DIG1 + Secondary HDMI TMDS on OTG2/DIG3/PHYD
@@ -605,13 +603,13 @@ int main() {
 	{
 		const SecondaryDpmsPlan allowOtg0 = plan_secondary_dpms(
 		    /*dpmsAllowed=*/true, /*otg=*/0u, /*snapValid=*/true, /*devOk=*/true,
-		    /*held=*/true, /*pinned=*/true, /*scanXGpuHeld=*/false,
+		    /*held=*/true, /*pinned=*/true,
 		    /*wantOn=*/false, /*currentlyOff=*/false, /*primaryOtg=*/1u);
 		expect(allowOtg0.action == SecondaryDpmsAction::Off,
 		       "secondary DPMS admits OTG0 when primary display is on OTG1");
 		const SecondaryDpmsPlan refuseOtg1 = plan_secondary_dpms(
 		    /*dpmsAllowed=*/true, /*otg=*/1u, /*snapValid=*/true, /*devOk=*/true,
-		    /*held=*/true, /*pinned=*/true, /*scanXGpuHeld=*/false,
+		    /*held=*/true, /*pinned=*/true,
 		    /*wantOn=*/false, /*currentlyOff=*/false, /*primaryOtg=*/1u);
 		expect(refuseOtg1.action == SecondaryDpmsAction::Refuse,
 		       "secondary DPMS refuses active primary OTG1");

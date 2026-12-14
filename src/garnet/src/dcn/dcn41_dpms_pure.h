@@ -767,11 +767,11 @@ struct SecondaryDpmsPlan {
 };
 
 // Pure fail-closed admission check for GarnetDisplayNub::op_power().
-// Never admits the active primary OTG, disables hardware action under garnet-dpms=0, requires an
-// active HELD/pinned secondary plane, and refuses blanking while scanX holds GPU flips.
+// Never admits the active primary OTG, disables hardware action under garnet-dpms=0,
+// and requires an active HELD/pinned secondary plane.
 inline SecondaryDpmsPlan plan_secondary_dpms(bool dpmsAllowed, uint32_t otg, bool snapValid,
                                              bool devOk, bool held, bool pinned,
-                                             bool scanXGpuHeld, bool wantOn, bool currentlyOff,
+                                             bool wantOn, bool currentlyOff,
                                              uint32_t primaryOtg = 0u) {
 	if (!dpmsAllowed) return { SecondaryDpmsAction::Refuse, "garnet-dpms=0" };
 	if (!snapValid) return { SecondaryDpmsAction::Refuse, "no-snapshot" };
@@ -779,7 +779,6 @@ inline SecondaryDpmsPlan plan_secondary_dpms(bool dpmsAllowed, uint32_t otg, boo
 	if (!devOk || !held || !pinned) return { SecondaryDpmsAction::Refuse, "plane-not-held" };
 	if (wantOn && !currentlyOff) return { SecondaryDpmsAction::NoOp, "already-on" };
 	if (!wantOn && currentlyOff) return { SecondaryDpmsAction::NoOp, "already-off" };
-	if (!wantOn && scanXGpuHeld) return { SecondaryDpmsAction::Refuse, "scanx-gpu-held" };
 	return wantOn ? SecondaryDpmsPlan { SecondaryDpmsAction::Wake, "wake" }
 	              : SecondaryDpmsPlan { SecondaryDpmsAction::Off, "off" };
 }
@@ -792,7 +791,6 @@ inline SecondaryDpmsPlan plan_hdmi_auto_dpms(bool dpmsAllowed,
                                              uint32_t pixelClockKhz,
                                              bool held,
                                              bool pinned,
-                                             bool scanXGpuHeld,
                                              bool wantOn,
                                              bool currentlyOff,
                                              uint32_t primaryOtg = 0u) {
@@ -805,7 +803,7 @@ inline SecondaryDpmsPlan plan_hdmi_auto_dpms(bool dpmsAllowed,
 		return { SecondaryDpmsAction::Refuse, "not-hdmi-tmds" };
 	}
 	return plan_secondary_dpms(dpmsAllowed, out.otg, /*snapValid=*/true, /*devOk=*/true,
-	                           held, pinned, scanXGpuHeld, wantOn, currentlyOff, primaryOtg);
+	                           held, pinned, wantOn, currentlyOff, primaryOtg);
 }
 
 }  // namespace rdna4dpms

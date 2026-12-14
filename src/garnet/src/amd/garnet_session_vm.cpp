@@ -1029,7 +1029,6 @@ IOReturn n1c_open(BringupContext &ctx, bool ws, N1cRef *out) {
     __atomic_store_n(&chosen->guilty, false, __ATOMIC_RELEASE);
     chosen->lastFaultAddr = 0ull;
     chosen->lastFaultProt = 0u;
-    chosen->hasScanout = false;
     chosen->appKey     = 0ull;
     chosen->nblk       = 0u;
     chosen->pagesInBlk = 4u;
@@ -1249,16 +1248,7 @@ void n1c_close(const N1cRef &ref, const char *how) {
         s->sdmaDirectVmid = 0u;
     }
 
-    // 2. Restore primary scanout console if this session acquired it.
-    if (s->hasScanout) {
-        uint64_t relOut[2] {};
-        if (sessId != 0u) {
-            (void)rdna4dcn::scanRelease(how ? how : "close", relOut, sessId);
-        }
-        s->hasScanout = false;
-    }
-
-    // 3. Release any VCN MMHUB VMID owned by this session; fail closed (leak) if busy/failed.
+    // 2. Release any VCN MMHUB VMID owned by this session; fail closed (leak) if busy/failed.
     if (gCtx && s->emittedVcn != 0ull) {
         const kern_return_t vrel = vcn5::release_user_vmid(*gCtx, reinterpret_cast<uintptr_t>(s));
         if (vrel != kIOReturnSuccess) {

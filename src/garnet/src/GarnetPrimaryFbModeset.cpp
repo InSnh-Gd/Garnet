@@ -32,7 +32,7 @@
 #include "dcn/dcn_audio.h"
 #include "dcn/dcn_hdmi_modeset.h"
 #include "dcn/dcn_multihead.h"
-#include "dcn/dcn_scanout_mt.h"
+#include "dcn/dcn_display_pipe.h"
 #include "dcn/dcn_secondary_plane_pure.h"
 #include "dcn/dcn_vrr.h"
 
@@ -519,7 +519,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
         rdna4dcn::ScopedDisplayTransition transGuard;
         rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
         if (txn.ok) {
-            rdna4dcn::scanEscapeModeChange("depth-change");
             rdna4disp_on_primary_modeset(true);
             const uint64_t clearBytes64 =
                 (fConsoleRow != 0u && fConsoleH != 0u)
@@ -1008,8 +1007,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                               targetPx.bytesPerRow != fConsoleRow);
     const bool needResizePath = geomChanged || (fActiveOutput.isDp && (prePlan.useOdmCombine || fOdmCombined));
 
-    // Pre-solve DML2.1 resize/ODM geometry BEFORE scanEscapeModeChange so WindowServer
-    // cannot race a scanAcquire() into the gap between scanEscapeModeChange and applyMode.
+    // Pre-solve DML2.1 resize/ODM geometry before acquiring the modeset display lease.
     struct ModesetDmlScratch {
         rdna4atom::Board        board;
         rdna4dal::ClockSnapshot clocks;
@@ -1112,7 +1110,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
 
     // Hold display transition guard across the entire modeset while yielding the exclusive
     // display lease across >=1 ms link-training/poll sleeps (matching sec_dp_delay_us) so
-    // IH VBL/HPD ACKs and secondary fast-txns are never stalled, yet rdna4scan/DisplayPipe
+    // IH VBL/HPD ACKs and secondary fast-txns are never stalled, yet DisplayPipe
     // cannot race stale-format writes across format/geometry changes.
     rdna4dcn::ScopedDisplayTransition transGuard;
     PrimaryLeaseHolder modeLease(getRegistryEntryID());
@@ -1122,7 +1120,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         return kIOReturnBusy;
     }
 
-    rdna4dcn::scanEscapeModeChange("modeset");
     rdna4disp_on_primary_modeset(true);
     teardownAudioAndVrrLocked(drv, "modeset", vrrAuxHeld);
 

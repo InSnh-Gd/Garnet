@@ -20,7 +20,7 @@
 #include "dcn/dcn41_i2c_aux_xfer.hpp"
 #include "dcn/dcn_audio.h"
 #include "dcn/dcn_hdmi_modeset.h"
-#include "dcn/dcn_scanout_mt.h"
+#include "dcn/dcn_display_pipe.h"
 #include "dcn/dcn_secondary_plane.h"
 #include "dcn/dcn_secondary_plane_pure.h"
 #include "dcn/garnet_display_lease.h"

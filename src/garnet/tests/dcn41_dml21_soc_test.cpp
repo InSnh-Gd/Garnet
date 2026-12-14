@@ -33,7 +33,7 @@ static Input display(const fixture_mode &mode) {
 		    stream.v_active, stream.v_total, stream.v_front, stream.v_sync, stream.pixel_khz, stream.pitch_pixels,
 		    stream.link == FIXTURE_DP_HBR3 ? Link::DpHbr3 : Link::HdmiTmds,
 		    static_cast<uint8_t>(stream.bpc), static_cast<uint8_t>(stream.lanes), static_cast<uint8_t>(stream.dsc_slices),
-		    static_cast<uint16_t>(stream.dsc_bpp_x16), static_cast<uint16_t>(stream.cursor_width)};
+		    static_cast<uint16_t>(stream.dsc_bpp_x16), static_cast<uint16_t>(stream.cursor_width), 4u};
 	}
 	return input;
 }

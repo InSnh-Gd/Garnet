@@ -19,8 +19,6 @@ namespace rdna4dcn {
 DcnState gDcnInstances[garnet_inst::kMaxGarnetGpus];
 DcnState &gDcn = gDcnInstances[0];
 
-ScanState gScan;
-
 rdna4lr_ro gLrInstances[garnet_inst::kMaxGarnetGpus] {};
 rdna4lr_ro &gLr = gLrInstances[0];
 
@@ -684,8 +682,6 @@ uint32_t hubp_reg(uint32_t baseOff, uint32_t planeIdx) {
     return gDcn.seg[2] + baseOff + 0xdcu * planeIdx;
 }
 
-void scanLogState();
-
 bool ihEntryForGpu(uint32_t gpuIdx, uint32_t clientId, uint32_t srcId, uint32_t srcData0) {
     if (gpuIdx == 0u) {
         return ihEntry(clientId, srcId, srcData0);
@@ -804,11 +800,8 @@ bool ihEntry(uint32_t clientId, uint32_t srcId, uint32_t srcData0) {
             ++gDcn.dceVstartup[evt.inst];
         }
 
-        int ackRc = 0;
-        if (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) == 0u || !scanIrq(evt, tsNs, &ackRc)) {
-            gDcn.tag = "irqack";
-            ackRc = dcn41_irq_ack(&gDcn.d, evt);
-        }
+        gDcn.tag = "irqack";
+        const int ackRc = dcn41_irq_ack(&gDcn.d, evt);
         if (ackRc != DCN41_OK) {
             ++gDcn.ackFailures;
         } else if (evt.kind == DCN41_IRQ_VUPDATE_NO_LOCK) {
@@ -829,8 +822,7 @@ bool ihEntry(uint32_t clientId, uint32_t srcId, uint32_t srcData0) {
             if (rdna4vbl::record_irq(gDcn.primaryVblStorm, tsNs)) {
                 struct dcn41_irq disableEvt { DCN41_IRQ_VUPDATE_NO_LOCK, gDcn.primaryVblOtg };
                 __atomic_store_n(&gDcn.primaryVblEnabled, false, __ATOMIC_RELEASE);
-                if ((__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) == 0u || disableEvt.inst != gScan.otg) &&
-                    (__atomic_load_n(&gDcn.secondaryVblMask, __ATOMIC_ACQUIRE) & (1u << disableEvt.inst)) == 0u) {
+                if ((__atomic_load_n(&gDcn.secondaryVblMask, __ATOMIC_ACQUIRE) & (1u << disableEvt.inst)) == 0u) {
                     gDcn.tag = "vblstorm";
                     (void)dcn41_irq_set(&gDcn.d, disableEvt, false);
                 }
@@ -851,10 +843,7 @@ bool ihEntry(uint32_t clientId, uint32_t srcId, uint32_t srcData0) {
                 const bool sharedPrimary =
                     __atomic_load_n(&gDcn.primaryVblEnabled, __ATOMIC_ACQUIRE) &&
                     evt.inst == gDcn.primaryVblOtg;
-                const bool sharedScan =
-                    __atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u &&
-                    evt.inst == gScan.otg;
-                if (!sharedPrimary && !sharedScan) {
+                if (!sharedPrimary) {
                     gDcn.tag = "svblstorm";
                     (void)dcn41_irq_set(&gDcn.d, disableEvt, false);
                 }
@@ -897,7 +886,6 @@ bool ihEntry(uint32_t clientId, uint32_t srcId, uint32_t srcData0) {
         }
 
         if (gDcn.srcEnabled && !gDcn.stormTripped &&
-            __atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) == 0u &&
             !__atomic_load_n(&gDcn.primaryVblEnabled, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&gDcn.secondaryVblMask, __ATOMIC_ACQUIRE) == 0u &&
             (gDcn.dceEntries - gDcn.entriesAtEnable) > kDceStormCap) {
@@ -1014,8 +1002,6 @@ uint32_t state(uint64_t selectorArg, uint64_t *replyWords, unsigned replyCap) {
              gDcn.stormTripped ? 1u : 0u, gDcn.primaryVblEnabled ? 1u : 0u,
              gDcn.primaryVblOtg, gDcn.primaryVblStorm.tripped ? 1u : 0u);
 
-    scanLogState();
-
     rdna4det::HubpUnderflowSnapshot hubpUf {};
     if (gDcn.armed && gDcn.dev && gDcn.dev->rmmio) {
         rdna4det::Hw detHw {};
@@ -1127,7 +1113,6 @@ bool primaryVblIrqSet(GarnetDriver *owner, uint32_t otg, bool enable) {
     }
 
     auto vupdateSharedByPeer = [](uint32_t pipe) -> bool {
-        if (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u && pipe == gScan.otg) return true;
         if ((__atomic_load_n(&gDcn.secondaryVblMask, __ATOMIC_ACQUIRE) & (1u << pipe)) != 0u) return true;
         if (gDcn.srcEnabled && gDcn.srcKind == DCN41_IRQ_VUPDATE_NO_LOCK && gDcn.srcInst == pipe) {
             return true;
@@ -1197,7 +1182,6 @@ bool secondaryVblIrqSet(GarnetDriver *owner, uint32_t otg, bool enable) {
     }
 
     auto vupdateSharedByPeer = [](uint32_t pipe) -> bool {
-        if (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u && pipe == gScan.otg) return true;
         if (__atomic_load_n(&gDcn.primaryVblEnabled, __ATOMIC_ACQUIRE) && pipe == gDcn.primaryVblOtg) {
             return true;
         }
@@ -1303,16 +1287,11 @@ uint32_t healLatchedVupdateBeforeRelease(HealedHpdBatch *hpdOut) {
         for (uint32_t idx = 0u; idx < pipeCount; ++idx) {
             const uint32_t pipe = targetPipes[idx];
             if (idx > 0u) __atomic_store_n(&gDcn.irqAckRecoveryNeeded, true, __ATOMIC_RELEASE);
-            IOLock *scanLk = (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u && pipe == gScan.otg)
-                ? gScan.lock
-                : nullptr;
-            if (scanLk) IOLockLock(scanLk);
             const bool pendingBefore = __atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE);
             recoverVupdateAckUnderTxn(pipe, false);
             if (pendingBefore && !__atomic_load_n(&gDcn.irqAckRecoveryNeeded, __ATOMIC_ACQUIRE)) {
                 ++recovered;
             }
-            if (scanLk) IOLockUnlock(scanLk);
         }
         if (pipeCount == 0u) {
             __atomic_store_n(&gDcn.irqAckRecoveryNeeded, false, __ATOMIC_RELEASE);
@@ -1461,12 +1440,7 @@ void primaryVblRecoverAckIfNeeded(uint32_t otg) {
     if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) return;
     rdna4_display_fast_txn lease(false);
     if (!lease.ok) return;
-    IOLock *scanLk = (__atomic_load_n(&gScan.active, __ATOMIC_ACQUIRE) != 0u && otg == gScan.otg)
-        ? gScan.lock
-        : nullptr;
-    if (scanLk) IOLockLock(scanLk);
     recoverVupdateAckUnderTxn(otg, true);
-    if (scanLk) IOLockUnlock(scanLk);
 }
 
 bool primaryHpdIrqSet(GarnetDriver *owner, uint32_t hpd, bool enable) {

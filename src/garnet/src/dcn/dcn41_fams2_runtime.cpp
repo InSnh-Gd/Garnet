@@ -263,7 +263,6 @@ ArmResult kernel_configure_mode(RuntimeState &state, const KernelArmParams &para
 		ctx.softwareOccupiedPipeMask = software_occupied_pipe_mask();
 		ctx.det0Allowed = params.det0Allowed;
 		ctx.disp2Active = disp2Active;
-		ctx.scanoutActive = rdna4dcn::scanActive();
 		ctx.fams2Allowed = params.fams2Allowed;
 		ctx.mallAllowed = params.mallAllowed;
 		ctx.subvpStage = params.subvpStage;

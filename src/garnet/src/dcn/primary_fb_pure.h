@@ -56,8 +56,8 @@ constexpr ScalerInfoSpec buildScalerInfoSpec(bool fullBar = true,
 	};
 }
 
-// Small-BAR (<= 256 MiB BAR0, ReBAR OFF) cannot guarantee 3 visible-VRAM scanout slots
-// for rdna4scan, so scaled HiDPI backing stores may fall back to DisplayPipe BAR0 copies.
+// Small-BAR (<= 256 MiB BAR0, ReBAR OFF) has limited visible VRAM for scanout slots,
+// so scaled HiDPI backing stores may fall back to DisplayPipe BAR0 copies.
 // Full-BAR preserves the full 7680x4320 scaler range unchanged; Small-BAR suppresses scaled
 // backing stores whose rowbytes exceed 16384 (sw * 4 > 16384) or exceed DisplayPipe copy bounds.
 constexpr bool scaledBackingAllowedForBar(bool fullBar,
@@ -236,7 +236,7 @@ constexpr uint8_t link_bpc_cap(bool present, uint32_t value) {
 }
 
 // Boot-arg `garnet-fb30` (default ON unless explicitly set to 0; strictly gated on EDID >=10 bpc
-// + link >=10 bpc via fb30_allowed, paired with garnet-metal garnet_scan_classify ARGB2101010 scanout).
+// + link >=10 bpc via fb30_allowed, paired with DisplayPipe zero-copy ARGB2101010 scanout).
 constexpr bool fb30_enabled(bool present, uint32_t value) {
 	return !present || value != 0u;
 }

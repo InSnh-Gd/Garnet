@@ -213,17 +213,6 @@ GarnetDriver *retain_driver_for_provider(IOService *provider, uint32_t route) {
     return nullptr;
 }
 
-void bind_dcn_for_scanout(GarnetDriver *drv) {
-    if (drv) {
-        (void)rdna4dcn::bind(drv);
-        return;
-    }
-    IOService *drvSvc = garnet_driver_service_retained();
-    if (!drvSvc) return;
-    (void)rdna4dcn::bind(static_cast<GarnetDriver *>(drvSvc));
-    drvSvc->release();
-}
-
 } // namespace
 
 void IOAccelGarnetNativeClient::latchBootArgs() {
@@ -603,47 +592,6 @@ IOReturn IOAccelGarnetNativeClient::externalMethod(uint32_t rawSelector,
         args->scalarOutput[2] = out3[2];
         return rc;
     }
-
-    case RDNA4N_SEL_SCAN_QUERY: {
-        bind_dcn_for_scanout(fDriver);
-        rdna4n_scan_query q {};
-        const IOReturn rc = amdgpu::n1c_scan_query(ref, &q);
-        if (rc != kIOReturnSuccess) return rc;
-        memcpy(args->structureOutput, &q, sizeof(q));
-        args->structureOutputSize = sizeof(q);
-        return kIOReturnSuccess;
-    }
-
-    case RDNA4N_SEL_SCAN_ACQUIRE: {
-        bind_dcn_for_scanout(fDriver);
-        return amdgpu::n1c_scan_acquire(ref, args->scalarInput[0], args->scalarOutput);
-    }
-
-    case RDNA4N_SEL_SCAN_REGISTER: {
-        bind_dcn_for_scanout(fDriver);
-        rdna4n_scan_reg in {};
-        memcpy(&in, args->structureInput, sizeof(in));
-        return amdgpu::n1c_scan_register(ref, &in, args->scalarOutput);
-    }
-
-    case RDNA4N_SEL_SCAN_PRESENT: {
-        bind_dcn_for_scanout(fDriver);
-        return amdgpu::n1c_scan_present(
-            ref, args->scalarInput[0], args->scalarInput[1], args->scalarOutput);
-    }
-
-    case RDNA4N_SEL_SCAN_STATUS: {
-        bind_dcn_for_scanout(fDriver);
-        rdna4n_scan_status st {};
-        const IOReturn rc = amdgpu::n1c_scan_status(ref, &st);
-        if (rc != kIOReturnSuccess) return rc;
-        memcpy(args->structureOutput, &st, sizeof(st));
-        args->structureOutputSize = sizeof(st);
-        return kIOReturnSuccess;
-    }
-
-    case RDNA4N_SEL_SCAN_RELEASE:
-        return amdgpu::n1c_scan_release(ref, args->scalarOutput);
 
     case RDNA4N_SEL_BO_IMPORT_HOST: {
         if (!import_caller_ok(current_task(), fTask)) {

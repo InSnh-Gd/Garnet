@@ -109,7 +109,7 @@ VCN_CPP_SRCS := $(sort $(wildcard src/vcn/*.cpp))
 DCN_CPP_SRCS := \
 	src/dcn/agdc_service.cpp \
 	src/dcn/dcn.cpp \
-	src/dcn/dcn_scanout_mt.cpp \
+	src/dcn/dcn_display_pipe.cpp \
 	src/dcn/dcn_dmub_handoff.cpp \
 	src/dcn/dcn_dmub_telemetry.cpp \
 	src/dcn/dcn_multihead.cpp \

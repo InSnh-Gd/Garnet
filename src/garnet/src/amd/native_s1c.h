@@ -75,14 +75,6 @@ IOReturn n1c_submit(const N1cRef &ref, const void *inBuf, uint32_t inBytes, uint
 IOReturn n1c_wait(const N1cRef &ref, uint64_t targetSeq, uint64_t timeoutNs, uint64_t out[3]);
 IOReturn n1c_memory_for_handle(const N1cRef &ref, uint32_t handle, IOOptionBits *options, IOMemoryDescriptor **memory);
 
-// Scanout & display-control selectors (delegated through DCN).
-IOReturn n1c_scan_query(const N1cRef &ref, rdna4n_scan_query *out);
-IOReturn n1c_scan_acquire(const N1cRef &ref, uint64_t flags, uint64_t out[2]);
-IOReturn n1c_scan_register(const N1cRef &ref, const rdna4n_scan_reg *in, uint64_t out[2]);
-IOReturn n1c_scan_present(const N1cRef &ref, uint64_t slotIdx, uint64_t flags, uint64_t out[3]);
-IOReturn n1c_scan_status(const N1cRef &ref, rdna4n_scan_status *out);
-IOReturn n1c_scan_release(const N1cRef &ref, uint64_t out[2]);
-
 // Host import, buffer copy/fill, video info, GPU timestamp.
 IOReturn n1c_bo_import_host(const N1cRef &ref, task_t task, uint64_t hostVa,
                             uint64_t size, uint64_t flags, uint64_t gpuVa, uint64_t out[4]);

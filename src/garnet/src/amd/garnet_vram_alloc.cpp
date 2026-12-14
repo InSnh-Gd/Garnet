@@ -397,12 +397,6 @@ void session_release_all_bos(Session *s, uint32_t mode) {
     if (!s || !s->boUsed || !s->bo) return;
     for (uint32_t h = 1u; h < RDNA4N_MAX_BOS; ++h) {
         if (!s->boUsed[h]) continue;
-        // Unpin any scanout slots held by this BO first.
-        if (s->bo[h].scanPinMask != 0u) {
-            const uint32_t sr = rdna4dcn::scanBoGone(s->bo[h].scanPinMask, s->bo[h].scanPinGen, true, nullptr);
-            if (sr == 2u) s->bo[h].pinLeak = 1u;
-            s->bo[h].scanPinMask = 0u;
-        }
         bo_release_locked(s, h, mode, nullptr);
     }
 }
@@ -764,13 +758,6 @@ IOReturn n1c_bo_free(const N1cRef &ref, uint64_t handle64) {
                 IODelay(200);
             }
         }
-    }
-
-    // 2. Unpin any scanout slots held by this BO (restores console if active/pending).
-    if (s->bo[handle].scanPinMask != 0u) {
-        const uint32_t sr = rdna4dcn::scanBoGone(s->bo[handle].scanPinMask, s->bo[handle].scanPinGen, false, nullptr);
-        if (sr == 2u) s->bo[handle].pinLeak = 1u;
-        s->bo[handle].scanPinMask = 0u;
     }
 
     const bool flushLeak = rdna4native::g2::bofree_release_leaks(n1c_hung(), waitOk, tlbFlushOk);
@@ -1482,112 +1469,6 @@ IOReturn n1c_s3_restore_vram(BringupContext &ctx, uint64_t *outBytes) {
     s3_evict_discard_locked();
     if (outBytes) *outBytes = restored;
     return kIOReturnSuccess;
-}
-
-// ---- Scanout & DAL selector bridges (retired mode-trial returns Unsupported) -
-IOReturn n1c_scan_query(const N1cRef &ref, rdna4n_scan_query *out) {
-    if (!out) return kIOReturnBadArgument;
-    ScopedPmAccess pm;
-    if (!pm.entered) return pm.status;
-    Session *s = session_acquire(ref);
-    if (!s) return kIOReturnNotOpen;
-    IOLockUnlock(s->lock);
-    return static_cast<IOReturn>(rdna4dcn::scanQuery(out));
-}
-
-IOReturn n1c_scan_acquire(const N1cRef &ref, uint64_t flags, uint64_t out[2]) {
-    if (!out || flags != 0ull) return kIOReturnBadArgument;
-    ScopedPmAccess pm;
-    if (!pm.entered) return pm.status;
-    Session *s = session_acquire(ref);
-    if (!s) return kIOReturnNotOpen;
-    if (s->id == 0u) {
-        IOLockUnlock(s->lock);
-        return kIOReturnNotPermitted;
-    }
-    const uint32_t rc = rdna4dcn::scanAcquire(out, s->id);
-    if (rc == 0u) s->hasScanout = true;
-    IOLockUnlock(s->lock);
-    return static_cast<IOReturn>(rc);
-}
-
-IOReturn n1c_scan_register(const N1cRef &ref, const rdna4n_scan_reg *in, uint64_t out[2]) {
-    if (!in || !out || in->reserved0 != 0u ||
-        in->handle == 0u || in->handle >= RDNA4N_MAX_BOS) {
-        return kIOReturnBadArgument;
-    }
-    ScopedPmAccess pm;
-    if (!pm.entered) return pm.status;
-    Session *s = session_acquire(ref);
-    if (!s) return kIOReturnNotOpen;
-    if (!s->hasScanout || s->id == 0u) {
-        IOLockUnlock(s->lock);
-        return kIOReturnNotPermitted;
-    }
-    if (!s->boUsed[in->handle]) {
-        IOLockUnlock(s->lock);
-        return kIOReturnNotFound;
-    }
-    Bo &b = s->bo[in->handle];
-    if (b.kind == kBoHost) {
-        IOLockUnlock(s->lock);
-        return kIOReturnNotPermitted;
-    }
-    const uint32_t gen = rdna4dcn::scanGeneration();
-    if (b.scanPinMask != 0u && b.scanPinGen != gen) b.scanPinMask = 0u;
-    uint64_t tmp[2] {};
-    const uint32_t rc = rdna4dcn::scanRegister(b.kind == kBoVis, b.mc, b.size, in->offset,
-                                               in->pitch_bytes, in->width, in->height,
-                                               in->format, tmp, b.dcc != 0u, s->id);
-    if (rc == 0u) {
-        b.scanPinMask |= (1u << (static_cast<uint32_t>(tmp[0]) & 31u));
-        b.scanPinGen = gen;
-        out[0] = tmp[0];
-        out[1] = tmp[1];
-    }
-    IOLockUnlock(s->lock);
-    return static_cast<IOReturn>(rc);
-}
-
-IOReturn n1c_scan_present(const N1cRef &ref, uint64_t slotIdx, uint64_t flags, uint64_t out[3]) {
-    if (!out) return kIOReturnBadArgument;
-    ScopedPmAccess pm;
-    if (!pm.entered) return pm.status;
-    Session *s = session_acquire(ref);
-    if (!s) return kIOReturnNotOpen;
-    if (!s->hasScanout || s->id == 0u) {
-        IOLockUnlock(s->lock);
-        return kIOReturnNotPermitted;
-    }
-    const uint32_t sid = s->id;
-    IOLockUnlock(s->lock);
-    return static_cast<IOReturn>(rdna4dcn::scanPresent(slotIdx, flags, out, sid));
-}
-
-IOReturn n1c_scan_status(const N1cRef &ref, rdna4n_scan_status *out) {
-    if (!out) return kIOReturnBadArgument;
-    ScopedPmAccess pm;
-    if (!pm.entered) return pm.status;
-    Session *s = session_acquire(ref);
-    if (!s) return kIOReturnNotOpen;
-    IOLockUnlock(s->lock);
-    return static_cast<IOReturn>(rdna4dcn::scanStatus(out));
-}
-
-IOReturn n1c_scan_release(const N1cRef &ref, uint64_t out[2]) {
-    if (!out) return kIOReturnBadArgument;
-    ScopedPmAccess pm;
-    if (!pm.entered) return pm.status;
-    Session *s = session_acquire(ref);
-    if (!s) return kIOReturnNotOpen;
-    if (!s->hasScanout || s->id == 0u) {
-        IOLockUnlock(s->lock);
-        return kIOReturnNotPermitted;
-    }
-    const uint32_t rc = rdna4dcn::scanRelease("user-release", out, s->id);
-    if (rc == 0u) s->hasScanout = false;
-    IOLockUnlock(s->lock);
-    return static_cast<IOReturn>(rc);
 }
 
 } // namespace amdgpu

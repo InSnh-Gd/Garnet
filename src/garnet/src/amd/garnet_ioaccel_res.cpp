@@ -1909,7 +1909,7 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
 
     const bool fullBar = rdna4rebar::is_full_bar_aperture(
         gCtx->dev->bar0Size, gCtx->dev->vramLimit);
-    const bool isScanout = false; // Non-scanout IOSurface BOs; WS _disp stays on rdna4scan.
+    const bool isScanout = false; // DisplayPipe zero-copy scanout BOs use the dedicated scanout allocator.
     const uint64_t slabBytes = ioaccel_slab_alloc_bytes(allocBytes);
 
     VRAMAllocation vramAlloc {};

@@ -182,9 +182,6 @@ void GarnetDriver::quiesceForEarlyShutdown() {
     // secondary OTG/DET hardware cleanly.
     garnet_boot_cancel(this, /*forSystemShutdown=*/true);
 
-    // Fence rdna4scan watchdog without taking a display lease or touching HUBP MMIO.
-    rdna4dcn::scanQuiesceForShutdown();
-
     // Inhibit and wake Runtime PM FIRST, then stop its poll timer permanently so
     // runpm_timer_dispatch can never enter D3hot or arm BacoAudioD3PME/ArmD3 during S5.
     amdgpu::runpm_set_s3_inhibit(runPm, true);
@@ -243,10 +240,9 @@ void GarnetDriver::systemWillShutdown(IOOptionBits specifier) {
 
     // 2. Quiesce primary framebuffer (3-state atomic waits until any parallel PMHaltWorker
     //    finishes FB teardown and sets fStopping=1 before GarnetDriver touches hardware),
-    //    and ensure secondary nubs and scanout watchdog are permanently fenced.
+    //    and ensure secondary nubs are permanently fenced.
     garnet_primary_fb_on_shutdown(this, specifier);
     rdna4dcn::autoSecondaryPrepareShutdown(this, false);
-    rdna4dcn::scanQuiesceForShutdown();
 
     // 3. Fence all subsequent display-peer leases and driver callbacks before D3hot.
     isStopping = true;

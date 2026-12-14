@@ -83,8 +83,10 @@ struct DcnState {
 	uint64_t entriesAtEnable { 0 };
 	bool primaryVblEnabled { false };
 	uint8_t primaryVblOtg { 0 };
+	uint32_t secondaryVblMask { 0 };
 	bool irqAckRecoveryNeeded { false };
 	rdna4vbl::RateStormGuard primaryVblStorm {};
+	rdna4vbl::RateStormGuard secondaryVblStorm[DCN41_NUM_PIPES] {};
 	bool primaryHpdEnabled { false };
 	uint8_t primaryHpdPin { 0 };
 	uint32_t primaryHpdMask { 0 };
@@ -94,16 +96,13 @@ struct DcnState {
 };
 
 static DcnState gDcn;
-static struct {
-	uint32_t active;
-	uint32_t otg;
-} gScan;
 
-static uint32_t gScanCalls;
 static uint32_t gAckCalls;
 static uint32_t gIrqSetCalls;
 static uint32_t gPrimaryVblCalls;
 static uint32_t gPrimaryVblLastOtg;
+static uint32_t gSecondaryVblCalls;
+static uint32_t gSecondaryVblLastOtg;
 static uint32_t gPrimaryHpdCalls;
 static uint32_t gPrimaryHpdLastPin;
 static bool gPrimaryHpdLastShort;
@@ -125,6 +124,14 @@ static void garnet_primary_fb_notify_vbl(uint32_t otg) {
 	expect(!gLeaseActive, "primary FB VBL notification runs AFTER releasing the display lease");
 }
 
+struct GarnetDisplayNub {
+	static void notifyHardwareVbl(uint32_t otg) {
+		gSecondaryVblCalls++;
+		gSecondaryVblLastOtg = otg;
+		expect(!gLeaseActive, "secondary VBL notification runs AFTER releasing the display lease");
+	}
+};
+
 static void garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh) {
 	gPrimaryHpdCalls++;
 	gPrimaryHpdLastPin = hpd;
@@ -135,13 +142,6 @@ static void garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool s
 
 static struct dcn41_irq dcn41_ih_to_irq(uint32_t, uint32_t, uint32_t) {
 	return gFakeIrq;
-}
-
-static bool scanIrq(const struct dcn41_irq &, uint64_t, int *ar) {
-	gScanCalls++;
-	expect(gLeaseActive, "scanIrq runs under the acquired lease");
-	*ar = DCN41_OK;
-	return true;
 }
 
 static int dcn41_irq_ack(int *, struct dcn41_irq) {
@@ -162,10 +162,9 @@ static constexpr uint64_t kDceStormCap = 200000u;
 
 static void reset_world() {
 	gDcn = DcnState {};
-	gScan.active = 0;
-	gScan.otg = 0;
-	gScanCalls = gAckCalls = gIrqSetCalls = 0;
+	gAckCalls = gIrqSetCalls = 0;
 	gPrimaryVblCalls = gPrimaryVblLastOtg = 0;
+	gSecondaryVblCalls = gSecondaryVblLastOtg = 0;
 	gPrimaryHpdCalls = gPrimaryHpdLastPin = 0;
 	gPrimaryHpdLastShort = gPrimaryHpdLastSense = false;
 	gFakeHpdStatus = rdna4hpd::kHpdConnectedMask;
@@ -192,33 +191,21 @@ static void contract_checks() {
 
 	reset_world();
 	gDcn.armed = true;
-	gScan.active = 1u;
-	expect(ihEntry(DCN41_IH_CLIENT_DCE, 7u, 8u),
-	       "a leased DCN entry is consumed");
-	expect(gTxnBegins == 1u && gTxnEnds == 1u && !gLeaseActive && gLastFastAckPriority,
-	       "the successful path creates and releases exactly one ACK-priority fast lease");
-	expect(gScanCalls == 1u, "an active scanout path calls scanIrq once");
-	expect(gAckCalls == 0u, "scanIrq owns the ACK when it handles the entry");
-	expect(gDcn.dceByKind[DCN41_IRQ_VUPDATE_NO_LOCK] == 1u,
-	       "a successfully acknowledged entry keeps the normal kind count");
-	expect(gDcn.ackFailures == 0u && gDcn.irqRefusals == 0u,
-	       "the successful path changes neither failure counter");
-
-	reset_world();
-	gDcn.armed = true;
 	gDcn.dceEntries = kDceStormCap + 1u;
 	gDcn.srcEnabled = true;
 	gDcn.srcKind = DCN41_IRQ_VSTARTUP;
 	gDcn.srcInst = 1u;
 	expect(ihEntry(DCN41_IH_CLIENT_DCE, 9u, 10u),
-	       "the fallback ACK path consumes the entry");
-	expect(gScanCalls == 0u && gAckCalls == 1u,
-	       "an inactive scanout path runs the fallback ACK once");
+	       "the ACK path consumes the entry");
+	expect(gTxnBegins == 1u && gTxnEnds == 1u && !gLeaseActive && gLastFastAckPriority,
+	       "the successful path creates and releases exactly one ACK-priority fast lease");
+	expect(gAckCalls == 1u,
+	       "the ACK path runs the DCN ACK once");
 	expect(gIrqSetCalls == 1u, "the cumulative storm guard disables its source once");
 	expect(gDcn.dceByKind[DCN41_IRQ_VUPDATE_NO_LOCK] == 1u,
-	       "the fallback ACK path keeps the normal kind count");
-	expect(gDcn.ackFailures == 0u,
-	       "a successful fallback ACK does not increment ackFailures");
+	       "the ACK path keeps the normal kind count");
+	expect(gDcn.ackFailures == 0u && gDcn.irqRefusals == 0u,
+	       "a successful ACK changes neither failure counter");
 
 	reset_world();
 	gTxnAllowed = false;
@@ -232,8 +219,8 @@ static void contract_checks() {
 	       "a refused lease consumes the DCN entry");
 	expect(gTxnBegins == 1u && gTxnEnds == 0u && !gLeaseActive,
 	       "the refused path attempts one lease and holds none");
-	expect(gScanCalls == 0u && gAckCalls == 0u && gIrqSetCalls == 0u,
-	       "a refused lease performs no ACK, scanIrq or source write");
+	expect(gAckCalls == 0u && gIrqSetCalls == 0u,
+	       "a refused lease performs no ACK or source write");
 	expect(gDcn.dceEntries == entryBefore + 1u && gDcn.irqRefusals == 1u,
 	       "the refused entry has its own count");
 	expect(gDcn.irqRefusalLogs == 1u, "the refused entry has its own bounded log count");
@@ -248,8 +235,7 @@ static void contract_checks() {
 	expect(gDcn.irqAckRecoveryNeeded,
 	       "a refused lease arms the watchdog ACK-recovery flag");
 
-	// Primary VBL on VUPDATE_NO_LOCK dispatches AFTER releasing rdna4_display_txn
-	// and works both standalone (gScan.active == 0) and shared with native scanout (gScan.active == 1).
+	// Primary VBL on VUPDATE_NO_LOCK dispatches AFTER releasing rdna4_display_txn.
 	reset_world();
 	gDcn.armed = true;
 	gDcn.primaryVblEnabled = true;
@@ -265,17 +251,6 @@ static void contract_checks() {
 	expect(gTxnBegins == 1u && gTxnEnds == 1u && !gLeaseActive,
 	       "primary VBL path releases the display lease cleanly");
 
-	reset_world();
-	gDcn.armed = true;
-	gScan.active = 1u;
-	gDcn.primaryVblEnabled = true;
-	gDcn.primaryVblOtg = 0u;
-	gFakeIrq = dcn41_irq { DCN41_IRQ_VUPDATE_NO_LOCK, 0u };
-	gFakeNowNs = 1500000000ULL;
-	expect(ihEntry(DCN41_IH_CLIENT_DCE, 87u, 0u), "shared scanout+primary VUPDATE_NO_LOCK is consumed");
-	expect(gScanCalls == 1u && gAckCalls == 0u && gPrimaryVblCalls == 1u && gPrimaryVblLastOtg == 0u,
-	       "shared VUPDATE_NO_LOCK serves scanIrq under lease AND notifies primary FB outside lease");
-
 	// Primary VBL rate-based storm guard (> 1000/s) disables inside lease and skips notify.
 	reset_world();
 	gDcn.armed = true;
@@ -287,7 +262,7 @@ static void contract_checks() {
 	gFakeNowNs = 2100000000ULL;
 	expect(ihEntry(DCN41_IH_CLIENT_DCE, 87u, 0u), "storm-tripping VUPDATE_NO_LOCK is consumed");
 	expect(gIrqSetCalls == 1u && !gDcn.primaryVblEnabled && gDcn.primaryVblStorm.tripped,
-	       "primary VBL storm guard disables DCN41_IRQ_VUPDATE_NO_LOCK inside lease when scanout is inactive");
+	       "primary VBL storm guard disables DCN41_IRQ_VUPDATE_NO_LOCK inside lease");
 	expect(gPrimaryVblCalls == 0u, "storm-tripping VUPDATE_NO_LOCK suppresses FB notification");
 
 	// Primary HPD / HPD_RX dispatches AFTER releasing rdna4_display_txn and honors rate storm guard.
@@ -364,21 +339,6 @@ static void contract_checks() {
 	expect(ihEntry(DCN41_IH_CLIENT_DCE, rdna4hpd::kIhSrcHpd, 3u), "HPD3 follow-up entry consumed");
 	expect(gPrimaryHpdCalls == 3u && gPrimaryHpdLastPin == 3u && gDcn.primaryHpdMask == 0x0Bu,
 	       "HPD3 still fires cleanly after HPD2 storm trip");
-
-	// Non-OTG0 scanout preserves shared VUPDATE_NO_LOCK IRQ when primary VBL storm trips.
-	reset_world();
-	gDcn.armed = true;
-	gScan.active = 1u;
-	gScan.otg = 2u;
-	gDcn.primaryVblEnabled = true;
-	gDcn.primaryVblOtg = 2u;
-	gDcn.primaryVblStorm.windowStartNs = 6000000000ULL;
-	gDcn.primaryVblStorm.windowCount = rdna4vbl::kStormWindowMaxIrqs;
-	gFakeIrq = dcn41_irq { DCN41_IRQ_VUPDATE_NO_LOCK, 2u };
-	gFakeNowNs = 6100000000ULL;
-	expect(ihEntry(DCN41_IH_CLIENT_DCE, 87u, 0u), "non-OTG0 shared VUPDATE storm entry consumed");
-	expect(gIrqSetCalls == 0u && !gDcn.primaryVblEnabled,
-	       "primary VBL storm on active scanout OTG2 keeps HW IRQ enabled for scanout");
 }
 
 int main() {

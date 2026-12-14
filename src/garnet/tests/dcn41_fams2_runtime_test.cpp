@@ -1594,18 +1594,17 @@ void test_surface_validation_scanout_and_pin_failure() {
 		       "invalid main HUBP surface fails closed without arming SubVP or DMUB");
 	}
 
-	// Active Metal scanout with a valid linear HUBP0 admits SubVP with offload_flip and flip route.
+	// Active display pipe with a valid linear HUBP0 admits SubVP with offload_flip and flip route.
 	{
 		MockRuntime hw(0u);
 		auto ctx = make_ctx(mode, 0u, 60u);
-		ctx.scanoutActive = true;
 		rdna4fams2rt::RuntimeState state {};
 		const auto arm = rdna4fams2rt::arm_hardware(state, hw.ops(), ctx, plan);
 		expect(arm.outcome == rdna4fams2rt::ArmOutcome::kSubvpArmed &&
 		       state.subvpArmed && state.fams2Armed && hw.dmubBatches == 1u &&
 		       (hw.dmubCmds[0].payload[12] & rdna4fams2::kFeatureEnableOffloadFlip) != 0u &&
 		       hw.flipRouteActive && hw.flipRouteMainPipe == 0u && hw.flipRoutePhantomPipe == 1u,
-		       "active Metal scanout with valid linear HUBP0 admits SubVP and publishes offload flip route");
+		       "valid linear HUBP0 admits SubVP and publishes offload flip route");
 	}
 
 	// Phase 1 failure diagnostics classify missing board/clocks, bad SoC/stream, and multi-pipe solves.
@@ -1634,19 +1633,19 @@ void test_surface_validation_scanout_and_pin_failure() {
 		       "Phase1Fail reports kMultiPipe on 2-ODM solve");
 	}
 
-	// DisarmReason::ScanoutAcquire disarms live SubVP and propagates failed UCLK pin status honestly.
+	// DisarmReason::Modeset disarms live SubVP and propagates failed UCLK pin status honestly.
 	{
 		MockRuntime hw(0u);
 		rdna4fams2rt::RuntimeState state {};
 		expect(rdna4fams2rt::arm_hardware(state, hw.ops(), make_ctx(mode, 0u, 61u), plan).outcome ==
-		       rdna4fams2rt::ArmOutcome::kSubvpArmed, "arm SubVP before scanout acquire disarm");
+		       rdna4fams2rt::ArmOutcome::kSubvpArmed, "arm SubVP before modeset disarm");
 		hw.failUclkPin = true;
 		hw.dmubCmds.clear();
-		const auto dr = rdna4fams2rt::disarm(state, hw.ops(), rdna4fams2rt::DisarmReason::ScanoutAcquire, true);
+		const auto dr = rdna4fams2rt::disarm(state, hw.ops(), rdna4fams2rt::DisarmReason::Modeset, true);
 		expect(dr.uclkPinAttempted && !dr.uclkPinned && dr.dmubDisabled && dr.pipesCleared &&
 		       dr.dalsmcDisarmed && !state.fams2Armed && !state.subvpArmed &&
 		       !state.dalsmcArmed && !state.underflowLatched,
-		       "ScanoutAcquire disarm propagates failed UCLK pin status while still disarming DMUB, phantom pipes, and DALSMC");
+		       "Modeset disarm propagates failed UCLK pin status while still disarming DMUB, phantom pipes, and DALSMC");
 	}
 }
 

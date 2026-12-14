@@ -289,7 +289,6 @@ enum MdEnsure : uint32_t {
     kMdBadPtr        = 5u,
     kMdSkipDisarmed  = 6u,
     kMdNoSource      = 7u,
-    kMdSkipScanOwned = 8u,
 };
 
 enum MdNote : uint32_t {
@@ -430,7 +429,6 @@ struct ScanoutBoFlow {
 
 struct DispPipeHwFlow {
     bool     ready           { false };
-    bool     scanOwned       { false };
     bool     transitionBusy  { false };
     bool     hdr10Active     { false };
     bool     fp16DmlReady    { false };
@@ -604,7 +602,7 @@ inline bool submit_expects_direct_vram_flip(E &e, uint64_t pipe, uint64_t surf, 
     if (base != 0ull || planes > 1u) return false;
     DispPipeHwFlow hw {};
     if (!e.pipe_hw_info(pipe, &hw)) return false;
-    if (!hw.ready || hw.scanOwned || hw.transitionBusy || !hw.vblArmed || hw.nHubps == 0u) return false;
+    if (!hw.ready || hw.transitionBusy || !hw.vblArmed || hw.nHubps == 0u) return false;
     if (hw.sw != 0u || hw.dcc) return false;
     if (static_cast<uint32_t>(sw) != hw.width || static_cast<uint32_t>(sh) != hw.height) {
         return false;
@@ -626,11 +624,6 @@ inline uint32_t submit_prepare(E &e, uint64_t pipe, uint64_t txn) {
     if (!e.armed()) return kMdSkipDisarmed;
     uint64_t surf = 0ull, res = 0ull, sm = 0ull, smLen = 0ull, md = 0ull;
     if (plane0_locate(e, txn, &surf, &res) != 0u) return kMdNoSource;
-    if (e.scan_active(pipe)) {
-        e.note_display_source(pipe, surf, res, 0ull);
-        e.note_scan_owned_submit();
-        return kMdSkipScanOwned;
-    }
     bool producerBusy = false;
     VramFlipFmtSpec fs {};
     uint32_t pitchPx = 0u;
@@ -703,7 +696,6 @@ template <class E>
 inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytesOut) {
     *bytesOut = 0ull;
     if (!e.armed()) return kPfDisarmed;
-    if (e.scan_active(pipe)) return kPfScanOwned;
     if (e.transition_busy(pipe)) return kPfTransition;
     uint64_t surf = 0ull, res = 0ull;
     const uint32_t lr = plane0_locate(e, txn, &surf, &res);
@@ -776,24 +768,6 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         DispPipeHwFlow hw {};
         const bool gotHw = e.pipe_hw_info(pipe, &hw);
 
-        if (gotHw && hw.scanOwned) {
-            if (gotBo && bo.boToken != 0ull) {
-                e.release_scanout_bo(bo.boToken, false);
-            }
-            if (hw.dispIdx == 0u) e.set_disp_flip_owned(false);
-            ReleaseBatch rel {};
-            if (slotIdx >= 0) {
-                e.flip_lock();
-                PipeFlipTable &ft = e.flips();
-                pipe_flip_poll_retire(ft.s[slotIdx], false, false, 0ull, 0ull,
-                                      /*forceRelease=*/true, false, rel);
-                ft.boRetired += rel.count;
-                e.flip_unlock();
-            }
-            release_flip_batch(e, rel, false);
-            return kPfScanOwned;
-        }
-
         VramFlipIn vin {};
         vin.enabled       = true;
         vin.hasBo         = gotBo;
@@ -815,7 +789,7 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
         vin.surfFmt       = s.fmt;
         vin.surfPlanes    = s.planes;
         vin.surfBase      = s.base;
-        vin.pipeReady     = gotHw && hw.ready && !hw.scanOwned && !hw.transitionBusy &&
+        vin.pipeReady     = gotHw && hw.ready && !hw.transitionBusy &&
                             hw.nHubps > 0u && s.sw == static_cast<uint64_t>(s.rw) &&
                             s.sh == static_cast<uint64_t>(s.rh);
         vin.pipeW         = hw.width;
@@ -910,7 +884,7 @@ inline uint32_t perform_inner(E &e, uint64_t pipe, uint64_t txn, uint64_t *bytes
                 fbRestore.fallbackMc      = (gotHw && hw.fallbackMc != 0ull) ? hw.fallbackMc : sl.fallbackMc;
                 fbRestore.fallbackPitchPx = (gotHw && hw.fallbackPitchPx != 0u) ? hw.fallbackPitchPx : sl.fallbackPitchPx;
                 fbRestore.fallbackFmt     = (sl.fallbackFmt != 0u) ? sl.fallbackFmt : (gotHw ? hw.fallbackFmt : 0u);
-                fbRestore.allowHw         = (!gotHw || (!hw.scanOwned && !hw.transitionBusy));
+                fbRestore.allowHw         = (!gotHw || !hw.transitionBusy);
                 if (!pipe_flip_begin_restore(sl, fbRestore.fallbackMc, 0ull, nowNs)) {
                     ReleaseBatch extra {};
                     pipe_flip_poll_retire(sl, false, false, 0ull, nowNs,
@@ -1075,7 +1049,6 @@ inline bool auto_disarm_flow(E &e, uint32_t cause) {
     e.disarm();
     const bool hung = (cause == kAdHung) || e.hung();
     flip_teardown_flow(e, /*restoreHw=*/!hung, /*syncRelease=*/e.sync_flip_release() && !hung, /*leak=*/hung);
-    e.release_scanout();
     mdc_teardown(e);
     reload_shut(e.rw());
     mode_change_shut(e.mc());
@@ -1097,7 +1070,6 @@ inline bool ws_client_closed_flow(E &e, bool closingIsWsSession) {
         e.disarm_soft();
         const bool hung = e.hung();
         flip_teardown_flow(e, /*restoreHw=*/!hung, /*syncRelease=*/!hung, /*leak=*/hung);
-        e.release_scanout();
         mdc_teardown(e);
         e.clear_pipes_active();
         guard_reset(e.guard());

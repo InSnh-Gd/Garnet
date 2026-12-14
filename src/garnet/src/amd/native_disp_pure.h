@@ -745,11 +745,10 @@ enum PerfReason : uint32_t {
     kPfSrcRead      = 17u,
     kPfDstWrite     = 18u,
     kPfNotPrepared  = 19u,
-    kPfScanOwned    = 20u,
-    kPfTransition   = 21u,
-    kPfVramFlipped  = 22u,
-    kPfVramHeldBusy = 23u,
-    kPfCount        = 24u,
+    kPfTransition   = 20u,
+    kPfVramFlipped  = 21u,
+    kPfVramHeldBusy = 22u,
+    kPfCount        = 23u,
 };
 
 constexpr const char *perf_name(uint32_t r) {
@@ -773,7 +772,6 @@ constexpr const char *perf_name(uint32_t r) {
          : r == kPfSrcRead     ? "short source read"
          : r == kPfDstWrite    ? "console write refused"
          : r == kPfNotPrepared ? "descriptor not prepared by submit"
-         : r == kPfScanOwned   ? "scanout plane owned by native client"
          : r == kPfTransition  ? "display mode/depth transition in progress"
          : r == kPfVramFlipped  ? "zero-copy VRAM flip"
          : r == kPfVramHeldBusy ? "VRAM frontbuffer held (producer busy)"

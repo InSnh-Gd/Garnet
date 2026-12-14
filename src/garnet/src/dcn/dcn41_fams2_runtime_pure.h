@@ -321,7 +321,7 @@ inline bool single_active_otg(const rdna4det::Hw &hw, uint32_t mainPipe) {
 }
 
 // Select an idle, non-conflicting phantom pipe (preferring OTG1..3/HUBP1..3) that is unfused,
-// powered on, not software-occupied (disp2/scanX/secondary), OTG-off, and HUBP-idle/blanked.
+// powered on, not software-occupied (disp2/secondary), OTG-off, and HUBP-idle/blanked.
 inline bool select_phantom_pipe(const rdna4det::Hw &hw, uint32_t mainPipe,
                                 uint32_t softwareOccupiedMask,
                                 uint32_t *outPhantomPipe, uint32_t *outEnabledPipes) {
@@ -1155,7 +1155,6 @@ struct ArmContext {
 	uint32_t softwareOccupiedPipeMask { 0u };
 	bool     det0Allowed { true };
 	bool     disp2Active { false };
-	bool     scanoutActive { false };
 	bool     fams2Allowed { true };
 	bool     mallAllowed { false };
 	rdna4pwr::SubvpStage subvpStage { rdna4pwr::SubvpStage::kFullUnpin };
@@ -1180,7 +1179,6 @@ enum class DisarmReason : uint8_t {
 	DriverStop,
 	Underflow,
 	CursorIneligible,
-	ScanoutAcquire,
 	LeaseContention,
 };
 
@@ -1595,7 +1593,6 @@ inline const char *subvp_disarm_status_string(rdna4pwr::SubvpStage stage,
 	case DisarmReason::SleepOrShutdown:  return "fallback:sleep";
 	case DisarmReason::DriverStop:       return "off";
 	case DisarmReason::Modeset:          return "fallback:modeset";
-	case DisarmReason::ScanoutAcquire:   return "fallback:scanout";
 	case DisarmReason::LeaseContention:  return "fallback:lease";
 	}
 	return "fallback:disarmed";

@@ -21,7 +21,7 @@
 #include "amd/garnet_s3_driver_pure.h"
 #include "amd/garnet_s3_pm_pure.h"
 #include "dcn/dcn.hpp"
-#include "dcn/dcn_scanout_mt.h"
+#include "dcn/dcn_display_pipe.h"
 #include "dcn/dcn41_ddc_pad_pure.h"
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_dpms_pure.h"
@@ -868,8 +868,8 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
         return kIOReturnNotReady;
     }
 
-    // Hold display transition guard across DPMS OFF / WAKE so clients cannot race
-    // scanAcquire() against stream blanking, link training, or fDpmsBlankedAtomic update.
+    // Hold display transition guard across DPMS OFF / WAKE so DisplayPipe flips cannot
+    // race against stream blanking, link training, or fDpmsBlankedAtomic updates.
     rdna4dcn::ScopedDisplayTransition transGuard;
 
     if (bound) {
@@ -884,10 +884,6 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                                      : 0u;
 
         if (blank) {
-            // Release zero-copy scanout as a clean mode-change transition BEFORE blanking
-            // stream & PHY so the scanout watchdog stops during display sleep and clients
-            // rebind cleanly on wake instead of latching permanent fallback.
-            rdna4dcn::scanEscapeModeChange("dpms-off");
             if (fActiveOutput.isDp) {
                 rdna4dcn::ddc_aux_set_dpms_blanked(static_cast<uint8_t>(fAuxInst), true);
             }

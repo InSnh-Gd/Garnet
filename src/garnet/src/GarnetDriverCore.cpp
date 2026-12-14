@@ -1368,7 +1368,6 @@ void GarnetDriver::stop(IOService *provider) {
     if (linkAlive) {
         (void)amdgpu::vcn5::teardown(bringup);
     }
-    rdna4dcn::scanShutdown();
     rdna4dcn::primaryVblShutdown();
     rdna4dcn::primaryHpdShutdown();
     rdna4dcn::dmubHandoffShutdown();

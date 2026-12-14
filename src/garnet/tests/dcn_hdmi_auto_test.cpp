@@ -625,20 +625,17 @@ void test_dpms_hpd_s3_state_machine_and_isolation() {
 		SecondaryRoute sec { 2u, 3u, 3u, 3u, 3u, 3u, 2u };
 		const auto hdmiOut = active_output_for_route(sec, true);
 		const auto pOff = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 241500u,
-		                                                 true, true, false, /*wantOn=*/false, /*currentlyOff=*/false, 0u);
+		                                                 true, true, /*wantOn=*/false, /*currentlyOff=*/false, 0u);
 		expect(pOff.action == rdna4dpms::SecondaryDpmsAction::Off, "HDMI TMDS off admitted on non-primary OTG2");
 		const auto pWake = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 241500u,
-		                                                  true, true, false, /*wantOn=*/true, /*currentlyOff=*/true, 0u);
+		                                                  true, true, /*wantOn=*/true, /*currentlyOff=*/true, 0u);
 		expect(pWake.action == rdna4dpms::SecondaryDpmsAction::Wake, "HDMI TMDS wake admitted on non-primary OTG2");
 		const auto pFrl = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 1188000u,
-		                                                 true, true, false, false, false, 0u);
+		                                                 true, true, false, false, 0u);
 		expect(pFrl.action == rdna4dpms::SecondaryDpmsAction::Refuse, "unproven >600 MHz HDMI FRL refused by DPMS planner");
 		const auto pPri = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 241500u,
-		                                                 true, true, false, false, false, /*primaryOtg=*/2u);
+		                                                 true, true, false, false, /*primaryOtg=*/2u);
 		expect(pPri.action == rdna4dpms::SecondaryDpmsAction::Refuse, "DPMS planner refuses touching active primary OTG");
-		const auto pGpu = rdna4dpms::plan_hdmi_auto_dpms(true, hdmiOut, 0x00010001u, 241500u,
-		                                                 true, true, /*scanXGpuHeld=*/true, false, false, 0u);
-		expect(pGpu.action == rdna4dpms::SecondaryDpmsAction::Refuse, "DPMS planner refuses blanking while scanX holds GPU flips");
 	}
 
 	// 3. Full lifecycle: boot unplugged -> debounced HPD plug -> Active -> DPMS off/on ->

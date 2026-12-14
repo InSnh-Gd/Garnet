@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// dcn_scanout_mt.h: Multi-pipe VBL sampling declarations for DCN scanout.
+// dcn_display_pipe.h: Unified GarnetDisplayPipe flip, VBL sampling, and dynamic
+// BPP DML 2.1 planning declarations for DCN 4.01.
 #pragma once
 
 #include <stdint.h>
@@ -17,7 +18,6 @@ void vblInvalidateOtg(uint32_t otg);
 
 struct DispPipeHwInfo {
     bool     ready           { false };
-    bool     scanOwned       { false };
     bool     transitionBusy  { false };
     bool     hdr10Active     { false };
     bool     fp16DmlReady    { false };
@@ -49,9 +49,10 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 bool dispPollFlipStatus(uint32_t hubp, uint64_t expectedMc,
                         bool *outLatched, uint64_t *outEarliestMc);
 void dispSetVramFlipOwned(bool owned);
+bool dispSamplePrimaryFrameCount(uint32_t *frameCountOut);
 
 // Dynamic 4-BPP <-> 8-BPP (dml2_444_64) DML 2.1 planner & RQ/DLG/TTU/DET transition.
-// Must be called strictly outside flipLock, gScan.lock, fFbLock, and display leases.
+// Must be called strictly outside flipLock, DisplayPipe pipe lock, fFbLock, and display leases.
 bool     dispEnsurePipeBppDml(uint32_t dispIdx, uint8_t targetBpp, uint32_t pitchPixels);
 uint8_t  dispQueryPipeBppDml(uint32_t dispIdx);
 void     dispResetPipeBppDml(uint32_t dispIdx);

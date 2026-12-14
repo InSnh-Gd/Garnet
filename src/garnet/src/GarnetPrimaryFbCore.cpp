@@ -39,7 +39,7 @@
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn_hdmi_modeset.h"
 #include "dcn/dcn_multihead.h"
-#include "dcn/dcn_scanout_mt.h"
+#include "dcn/dcn_display_pipe.h"
 
 #if !GARNET_BOOTKC_LATEBIND
 OSDefineMetaClassAndStructors(AMDGarnetPrimaryFramebuffer, IOFramebuffer)

@@ -16,7 +16,8 @@
 #include "dcn41_multihead_dml.h"
 #include "dcn_hdmi_modeset.h"
 #include "dcn_multihead.h"
-#include "dcn_scanout_mt.h"
+#include "dcn_display_pipe.h"
+#include "dcn_display_pipe_pure.h"
 #include "dcn_secondary_plane.h"
 #include "primary_fb_pure.h"
 #include "GarnetDisplayNub.hpp"
@@ -3063,7 +3064,7 @@ volatile uint32_t gPipeDmlInFlight      = 0u;
 uint32_t resolve_live_hubps_for_otg(uint32_t otg, uint32_t outHubps[4]) {
 	if (!outHubps || otg >= DCN41_NUM_PIPES) return 0u;
 	const uint32_t src = readSeg(2u, rdna4modeset::kSeg2OptcDataSrcSel + otg * rdna4modeset::kSeg2OdmStride);
-	uint32_t n = rdna4scan::resolve_hubps_from_optc_src_sel(otg, src, outHubps, DCN41_NUM_PIPES);
+	uint32_t n = rdna4dcn::resolve_hubps_from_optc_src_sel(otg, src, outHubps, DCN41_NUM_PIPES);
 	if (n == 0u) outHubps[n++] = otg;
 	return n;
 }

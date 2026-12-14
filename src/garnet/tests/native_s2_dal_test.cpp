@@ -411,25 +411,17 @@ const NativeS1bState &native_s1b_state() { return gPmfw.s1b; }
 }  // namespace amdgpu
 
 namespace rdna4dcn {
-uint32_t scanStatus(struct rdna4n_scan_status *out) {
-    if (gPmfw.frame_fail) return 0xe00002d8u;
+bool dispSamplePrimaryFrameCount(uint32_t *outFrameCount) {
+    if (!outFrameCount || gPmfw.frame_fail || !gPmfw.lit) return false;
     pthread_mutex_lock(&gPmfw.mu);
     gPmfw.now_ns += 1000ull;
     gPmfw.advance_frames();
-    std::memset(out, 0, sizeof(*out));
-    out->frame_count = static_cast<uint64_t>(gPmfw.frame_acc);
+    *outFrameCount = static_cast<uint32_t>(gPmfw.frame_acc);
     pthread_mutex_unlock(&gPmfw.mu);
-    return 0u;
+    return true;
 }
 
-bool modeTrialBusy() { return gTrialBusy; }
-
-uint32_t scanQuery(struct rdna4n_scan_query *out) {
-    std::memset(out, 0, sizeof(*out));
-    out->flags = (gPmfw.lit ? RDNA4N_SCANQ_LIT : 0u) |
-                 (gPmfw.acquired ? RDNA4N_SCANQ_ACQUIRED : 0u);
-    return 0u;
-}
+bool displayTransitionBusy() { return gTrialBusy; }
 }  // namespace rdna4dcn
 
 namespace {

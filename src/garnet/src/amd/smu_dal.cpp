@@ -17,6 +17,7 @@
 #include "amdgpu_log.h"
 #include "amdgpu_smu.h"
 #include "dcn/dcn.hpp"
+#include "dcn/dcn_display_pipe.h"
 #include "native_s1b.h"
 
 #define DAL_LOG(fmt, ...) ::amdgpu::rdna4_logf("DALSMC: " fmt, ##__VA_ARGS__)
@@ -260,7 +261,7 @@ struct DalOwnerGuard {
                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             return false;
         }
-        if (rdna4dcn::modeTrialBusy()) {
+        if (rdna4dcn::displayTransitionBusy()) {
             __atomic_store_n(&gOwner, kOwnerIdle, __ATOMIC_RELEASE);
             return false;
         }
@@ -614,7 +615,7 @@ kern_return_t dal_run_step(const DeviceContext &dev, uint32_t step, rdna4n_dal_r
     const uint32_t effLevel  = nativeOk ? bootLevel : 0u;
     const bool     latched   = (__atomic_load_n(&gLatched, __ATOMIC_ACQUIRE) != 0u);
     const bool     busyNow   = (__atomic_load_n(&gOwner, __ATOMIC_ACQUIRE) != kOwnerIdle) ||
-                               rdna4dcn::modeTrialBusy();
+                               rdna4dcn::displayTransitionBusy();
 
     out->level = effLevel;
     if (latched) {
@@ -749,39 +750,21 @@ kern_return_t dal_run_step(const DeviceContext &dev, uint32_t step, rdna4n_dal_r
     }
 
     // ---- Steps E2 / E3 / E4: guarded clock raise, dwell, and restore ----
-    rdna4n_scan_query sq {};
-    if (rdna4dcn::scanQuery(&sq) != 0u) {
-        out->verdict = kDenied;
-        out->deny    = kDenyFrames;
-        return kIOReturnSuccess;
-    }
-    if ((sq.flags & RDNA4N_SCANQ_ACQUIRED) != 0u) {
-        out->verdict = kDenied;
-        out->deny    = kDenyAcquired;
-        return kIOReturnSuccess;
-    }
-    if ((sq.flags & RDNA4N_SCANQ_LIT) == 0u) {
-        out->verdict = kDenied;
-        out->deny    = kDenyFrames;
-        return kIOReturnSuccess;
-    }
-
-    rdna4n_scan_status ref0 {}, ref1 {};
+    uint32_t fcRef0 = 0u, fcRef1 = 0u;
     const uint64_t tRef0 = now_us();
-    if (rdna4dcn::scanStatus(&ref0) != 0u) {
+    if (!rdna4dcn::dispSamplePrimaryFrameCount(&fcRef0)) {
         out->verdict = kDenied;
         out->deny    = kDenyFrames;
         return kIOReturnSuccess;
     }
     for (int i = 0; i < 10; ++i) IOSleep(200);
     const uint64_t tRef1 = now_us();
-    if (rdna4dcn::scanStatus(&ref1) != 0u) {
+    if (!rdna4dcn::dispSamplePrimaryFrameCount(&fcRef1)) {
         out->verdict = kDenied;
         out->deny    = kDenyFrames;
         return kIOReturnSuccess;
     }
-    const uint32_t refFrames = frame_delta(static_cast<uint32_t>(ref0.frame_count),
-                                           static_cast<uint32_t>(ref1.frame_count));
+    const uint32_t refFrames = frame_delta(fcRef0, fcRef1);
     const uint32_t refMs     = static_cast<uint32_t>((tRef1 - tRef0) / 1000ull);
     if (refFrames == 0u || refMs == 0u) {
         out->verdict = kDenied;
@@ -873,26 +856,25 @@ kern_return_t dal_run_step(const DeviceContext &dev, uint32_t step, rdna4n_dal_r
     }
 
     if (verdict == kPass && plan.dwellMs > 0u) {
-        rdna4n_scan_status stStart {}, stEnd {};
+        uint32_t fcStart = 0u, fcEnd = 0u;
         const uint64_t tDwell0 = now_us();
-        if (rdna4dcn::scanStatus(&stStart) != 0u) {
+        if (!rdna4dcn::dispSamplePrimaryFrameCount(&fcStart)) {
             verdict = kGlitch;
         } else {
-            out->frame_before = static_cast<uint32_t>(stStart.frame_count & 0xFFFFFFu);
-            uint32_t lastFrame = static_cast<uint32_t>(stStart.frame_count);
+            out->frame_before = fcStart & 0xFFFFFFu;
+            uint32_t lastFrame = fcStart;
             uint64_t lastAdvUs = tDwell0;
-            stEnd = stStart;
+            fcEnd = fcStart;
 
             while ((now_us() - tDwell0) / 1000ull < plan.dwellMs) {
                 IOSleep(100);
-                rdna4n_scan_status stCur {};
+                uint32_t curFrame = 0u;
                 const uint64_t tNow = now_us();
-                if (rdna4dcn::scanStatus(&stCur) != 0u) {
+                if (!rdna4dcn::dispSamplePrimaryFrameCount(&curFrame)) {
                     verdict = kGlitch;
                     break;
                 }
-                stEnd = stCur;
-                const uint32_t curFrame = static_cast<uint32_t>(stCur.frame_count);
+                fcEnd = curFrame;
                 if (frame_delta(lastFrame, curFrame) > 0u) {
                     lastFrame = curFrame;
                     lastAdvUs = tNow;
@@ -915,11 +897,10 @@ kern_return_t dal_run_step(const DeviceContext &dev, uint32_t step, rdna4n_dal_r
             }
 
             const uint64_t tDwell1 = now_us();
-            out->frame_after = static_cast<uint32_t>(stEnd.frame_count & 0xFFFFFFu);
+            out->frame_after = fcEnd & 0xFFFFFFu;
             out->dwell_ms    = static_cast<uint32_t>((tDwell1 - tDwell0) / 1000ull);
             if (verdict == kPass) {
-                const uint32_t dwellFrames = frame_delta(static_cast<uint32_t>(stStart.frame_count),
-                                                         static_cast<uint32_t>(stEnd.frame_count));
+                const uint32_t dwellFrames = frame_delta(fcStart, fcEnd);
                 if (!rate_ok(refFrames, refMs, dwellFrames, out->dwell_ms)) {
                     verdict = kGlitch;
                 }
