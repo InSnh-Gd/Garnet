@@ -7,6 +7,7 @@
 #include "dcn_internal.hpp"
 #include "dcn41_dml21_soc.h"
 #include "dcn41_hdmi_auto_pure.h"
+#include "../amd/native_disp.h"
 
 namespace rdna4dcn {
 namespace {
@@ -422,6 +423,7 @@ bool teardownSecondaryPlane(GarnetDriver *owner, uint32_t displayIndex) {
 			drained = false;
 		}
 	}
+	rdna4disp_on_secondary_teardown(displayIndex, drained);
 
 	amdgpu::BringupContext *ctx = drv ? drv->bringupContext() : nullptr;
 	if (ctx && drained) {

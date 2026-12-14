@@ -89,6 +89,11 @@ constexpr bool latch_is_on(uint32_t latch) {
     return latch == kLatchOn;
 }
 
+// Default ON unless garnet-disp-vram-flip=0 is passed on boot-args.
+constexpr bool vram_flip_boot_enabled(bool argPresent, uint32_t argVal) {
+    return garnetboot::on_unless_zero(argPresent, argVal);
+}
+
 // ---- Surviving diagnostic action admission ---------------------------------
 constexpr uint32_t kActVramStat = 108u;
 
@@ -484,16 +489,19 @@ constexpr uint32_t kFlagCaps         = 8u;
 constexpr uint32_t kFlagShortcut     = 16u;
 constexpr uint32_t kFlagBar0Wc       = 32u;
 constexpr uint32_t kFlagAutoDisarmed = 64u;
+constexpr uint32_t kFlagVramFlip     = 128u;
 constexpr uint32_t kFlagCauseShift   = 8u;
 
 constexpr uint32_t disp_flags(bool on, bool adopted, bool armed, bool caps,
-                              bool shortcut, bool bar0Wc, uint32_t autoCause = 0u) {
+                              bool shortcut, bool bar0Wc, uint32_t autoCause = 0u,
+                              bool vramFlip = false) {
     return (on ? kFlagOn : 0u) |
            (adopted ? kFlagAdopted : 0u) |
            (armed ? kFlagArmed : 0u) |
            (caps ? kFlagCaps : 0u) |
            (shortcut ? kFlagShortcut : 0u) |
            (bar0Wc ? kFlagBar0Wc : 0u) |
+           (vramFlip ? kFlagVramFlip : 0u) |
            (autoCause != 0u && autoCause < kAdCount
                 ? (kFlagAutoDisarmed | (autoCause << kFlagCauseShift))
                 : 0u);
@@ -739,7 +747,9 @@ enum PerfReason : uint32_t {
     kPfNotPrepared  = 19u,
     kPfScanOwned    = 20u,
     kPfTransition   = 21u,
-    kPfCount        = 22u,
+    kPfVramFlipped  = 22u,
+    kPfVramHeldBusy = 23u,
+    kPfCount        = 24u,
 };
 
 constexpr const char *perf_name(uint32_t r) {
@@ -765,6 +775,8 @@ constexpr const char *perf_name(uint32_t r) {
          : r == kPfNotPrepared ? "descriptor not prepared by submit"
          : r == kPfScanOwned   ? "scanout plane owned by native client"
          : r == kPfTransition  ? "display mode/depth transition in progress"
+         : r == kPfVramFlipped  ? "zero-copy VRAM flip"
+         : r == kPfVramHeldBusy ? "VRAM frontbuffer held (producer busy)"
          : "unknown";
 }
 
@@ -1106,5 +1118,416 @@ constexpr bool stamp_reads_in_bounds() {
            in_object(kEmSub, 4u, kEmSize);
 }
 static_assert(stamp_reads_in_bounds(), "event-machine stamp offsets lie inside object");
+
+// ---- Zero-copy GarnetSharedVramBo scanout validation & flip retirement -----
+constexpr uint32_t kPlaneFmtABGR2101010   = 11u;
+constexpr uint32_t kPlaneFmtARGB16161616F = 24u;
+constexpr uint32_t kPlaneFmtABGR16161616F = 25u;
+constexpr uint32_t kFmtAB30               = 0x41423330u; // 'AB30' (ABGR2101010)
+constexpr uint32_t kVramFlipAlign         = 256u;
+constexpr uint32_t kVramFlipMaxPitchPx    = 16384u;
+constexpr uint32_t kVramFlipMaxDim        = 8192u;
+constexpr uint64_t kFlipCompleteTimeoutNs = 100ull * 1000000ull; // 100 ms bounded VBLANK completion
+constexpr uint64_t kFlipRetireTimeoutNs   = 250ull * 1000000ull; // 250 ms bounded BO retirement
+
+// Returns bytes-per-element (4 or 8) when IOSurface FourCC & BPE match the live HUBP/CNVC
+// pixel format without requiring pixel conversion; returns 0 (fail closed) otherwise.
+constexpr uint32_t vram_flip_format_bpe(uint32_t surfFourcc, uint32_t surfBpe, uint32_t pipeFmt) {
+    if (pipeFmt == kPlaneFmtARGB8888) {
+        return (surfFourcc == kFmtBGRA && surfBpe == 4u) ? 4u : 0u;
+    }
+    if (pipeFmt == kPlaneFmtARGB2101010) {
+        return (surfFourcc == kFmtL10R && surfBpe == 4u) ? 4u : 0u;
+    }
+    if (pipeFmt == kPlaneFmtABGR2101010) {
+        return (surfFourcc == kFmtAB30 && surfBpe == 4u) ? 4u : 0u;
+    }
+    if (pipeFmt == kPlaneFmtABGR16161616F || pipeFmt == kPlaneFmtARGB16161616F) {
+        return (surfFourcc == kFmtRGhA && surfBpe == 8u) ? 8u : 0u;
+    }
+    return 0u;
+}
+
+enum VramFlipReject : uint32_t {
+    kVfAdmit           = 0u,
+    kVfDisabled        = 1u,
+    kVfNoBo            = 2u,
+    kVfNotValid        = 3u,
+    kVfSeedStale       = 4u,
+    kVfPipeNotReady    = 5u,
+    kVfTiledOrDcc      = 6u,
+    kVfFormat          = 7u,
+    kVfGeom            = 8u,
+    kVfPitch           = 9u,
+    kVfAlign           = 10u,
+    kVfBounds          = 11u,
+    kVfAperture        = 12u,
+    kVfConsoleHit      = 13u,
+    kVfNotAuthoritative = 14u,
+    kVfProducerBusy    = 15u,
+    kVfRejectCount     = 16u,
+};
+
+constexpr const char *vram_flip_reject_name(uint32_t r) {
+    return r == kVfAdmit            ? "admit"
+         : r == kVfDisabled         ? "disabled (garnet-disp-vram-flip=0)"
+         : r == kVfNoBo             ? "no GarnetSharedVramBo"
+         : r == kVfNotValid         ? "VRAM contents not valid"
+         : r == kVfSeedStale        ? "IOSurface seed stale"
+         : r == kVfPipeNotReady     ? "DCN pipe not ready"
+         : r == kVfTiledOrDcc       ? "pipe tiled or DCC enabled"
+         : r == kVfFormat           ? "format mismatch"
+         : r == kVfGeom             ? "geometry mismatch"
+         : r == kVfPitch            ? "pitch alignment/stride mismatch"
+         : r == kVfAlign            ? "MC address not 256B aligned"
+         : r == kVfBounds           ? "BO size smaller than pitched frame"
+         : r == kVfAperture         ? "MC outside DCN 48-bit scanout aperture"
+         : r == kVfConsoleHit       ? "overlaps static console/fallback region"
+         : r == kVfNotAuthoritative ? "BO not VRAM-authoritative (no PUBLISH_WRITE)"
+         : r == kVfProducerBusy     ? "GPU producer fence not signaled"
+         : "unknown";
+}
+
+struct VramFlipIn {
+    bool     enabled;
+    bool     hasBo;
+    bool     vramValid;
+    uint64_t writeGen;
+    bool     producerReady;
+    bool     seedKnown;
+    uint32_t liveSeed;
+    uint32_t syncedSeed;
+    uint64_t gpuMc;
+    uint64_t boSize;
+    uint32_t vramPitch;
+    uint32_t boWidth;
+    uint32_t boHeight;
+    uint32_t surfW;
+    uint32_t surfH;
+    uint64_t surfBpr;
+    uint32_t surfBpe;
+    uint32_t surfFmt;
+    uint32_t surfPlanes;
+    uint64_t surfBase;
+    bool     pipeReady;
+    uint32_t pipeW;
+    uint32_t pipeH;
+    uint32_t pipePitchPx;
+    uint32_t pipeFmt;
+    uint32_t pipeSwMode;
+    bool     pipeDcc;
+    uint64_t scanoutLo;
+    uint64_t scanoutHi;
+    uint64_t fallbackMc;
+    uint64_t fallbackBytes;
+};
+
+constexpr uint32_t vram_flip_validate(const VramFlipIn &in) {
+    if (!in.enabled) return kVfDisabled;
+    if (!in.hasBo || in.gpuMc == 0ull || in.boSize == 0ull) return kVfNoBo;
+    if (!in.pipeReady || in.pipeW == 0u || in.pipeH == 0u || in.pipePitchPx == 0u) {
+        return kVfPipeNotReady;
+    }
+    if (in.pipeSwMode != 0u || in.pipeDcc) return kVfTiledOrDcc;
+    if (in.surfBase != 0ull || in.surfPlanes > 1u) return kVfFormat;
+
+    const uint32_t bpe = vram_flip_format_bpe(in.surfFmt, in.surfBpe, in.pipeFmt);
+    if (bpe == 0u) return kVfFormat;
+
+    if (in.surfW == 0u || in.surfH == 0u ||
+        in.surfW > kVramFlipMaxDim || in.surfH > kVramFlipMaxDim) {
+        return kVfGeom;
+    }
+    if (in.surfW != in.pipeW || in.surfH != in.pipeH) return kVfGeom;
+    if (in.boWidth != 0u && in.boWidth != in.surfW) return kVfGeom;
+    if (in.boHeight != 0u && in.boHeight != in.surfH) return kVfGeom;
+
+    if ((in.gpuMc & (kVramFlipAlign - 1ull)) != 0ull) return kVfAlign;
+    if (in.vramPitch == 0u || (in.vramPitch & (kVramFlipAlign - 1u)) != 0u) return kVfPitch;
+    if ((in.vramPitch % bpe) != 0u) return kVfPitch;
+    const uint32_t pitchPx = in.vramPitch / bpe;
+    if (pitchPx < in.surfW || pitchPx > kVramFlipMaxPitchPx) return kVfPitch;
+    const uint64_t minRowBytes = static_cast<uint64_t>(in.surfW) * static_cast<uint64_t>(bpe);
+    if (in.surfBpr < minRowBytes || static_cast<uint64_t>(in.vramPitch) < in.surfBpr) {
+        return kVfPitch;
+    }
+
+    const uint64_t frameBytes =
+        static_cast<uint64_t>(in.vramPitch) * static_cast<uint64_t>(in.surfH);
+    if (frameBytes == 0ull || frameBytes > in.boSize) return kVfBounds;
+    if (in.gpuMc > (0xFFFFFFFFFFFFFFFFull - frameBytes)) return kVfBounds;
+    const uint64_t endMc = in.gpuMc + frameBytes;
+
+    // DCN 4.01 HUBP takes full 48-bit MC addresses (PRIMARY_SURFACE_ADDRESS_HIGH[15:0] + LOW[31:0]).
+    if ((in.gpuMc >> 48) != 0ull || ((endMc - 1ull) >> 48) != 0ull) return kVfAperture;
+    if (in.scanoutHi != 0ull && (in.gpuMc < in.scanoutLo || endMc > in.scanoutHi)) {
+        return kVfAperture;
+    }
+    if (in.fallbackMc != 0ull && in.fallbackBytes != 0ull &&
+        in.fallbackMc <= (0xFFFFFFFFFFFFFFFFull - in.fallbackBytes)) {
+        const uint64_t fbEnd = in.fallbackMc + in.fallbackBytes;
+        if (in.gpuMc < fbEnd && endMc > in.fallbackMc) return kVfConsoleHit;
+    }
+
+    // Dynamic residency / producer readiness checks run after structural compatibility so
+    // non-flippable formats/geometries never misclassify as transient kVfProducerBusy holds.
+    if (!in.vramValid) return kVfNotValid;
+    if (in.writeGen == 0ull) return kVfNotAuthoritative;
+    if (!in.producerReady) return kVfProducerBusy;
+    if (in.seedKnown && in.liveSeed != in.syncedSeed) return kVfSeedStale;
+    return kVfAdmit;
+}
+
+constexpr uint32_t kMaxRetiringBos    = 4u;
+constexpr uint32_t kMaxQuarantinedBos = 8u;
+
+struct RetiringBo {
+    uint64_t boToken  { 0ull };
+    uint64_t mc       { 0ull };
+    uint64_t queuedNs { 0ull };
+};
+
+struct PipeFlipSlot {
+    bool       vramActive      { false };
+    bool       restoringFb     { false };
+    uint64_t   activeBo        { 0ull };
+    uint64_t   activeMc        { 0ull };
+    uint64_t   fallbackMc      { 0ull };
+    uint32_t   fallbackPitchPx { 0u };
+    uint32_t   hubp            { 0u };
+    uint32_t   otg             { 0u };
+    uint32_t   dispIdx         { 0u };
+    bool       flipPending     { false };
+    uint64_t   pendingTxn      { 0ull };
+    uint64_t   pendingMc       { 0ull };
+    uint64_t   pendingStartNs  { 0ull };
+    RetiringBo retiring[kMaxRetiringBos] {};
+    uint32_t   retireCount     { 0u };
+    RetiringBo quarantine[kMaxQuarantinedBos] {};
+    uint32_t   quarantineCount { 0u };
+};
+
+struct PipeFlipTable {
+    PipeFlipSlot s[kMaxPipes] {};
+    uint64_t     vramFlips       { 0ull };
+    uint64_t     vramSameBo      { 0ull };
+    uint64_t     vramHeldBusy    { 0ull };
+    uint64_t     fallbackPageoff { 0ull };
+    uint64_t     restores        { 0ull };
+    uint64_t     rejects[kVfRejectCount] {};
+    uint64_t     staleRejects    { 0ull };
+    uint64_t     pageonPerTxn    { 0ull };
+    uint64_t     flipProgFail    { 0ull };
+    uint64_t     txnWaits        { 0ull };
+    uint64_t     txnTimeouts     { 0ull };
+    uint64_t     boRetired       { 0ull };
+    uint64_t     boQuarantined   { 0ull };
+};
+
+struct ReleaseItem {
+    uint64_t boToken { 0ull };
+    bool     leak    { false };
+};
+
+struct ReleaseBatch {
+    static constexpr uint32_t kCap = kMaxRetiringBos + kMaxQuarantinedBos + 1u;
+    ReleaseItem items[kCap] {};
+    uint32_t    count { 0u };
+
+    void push(uint64_t tok, bool leak) {
+        if (tok != 0ull && count < kCap) {
+            items[count++] = ReleaseItem{ tok, leak };
+        }
+    }
+};
+
+inline void pipe_flip_poll_retire(PipeFlipSlot &slot,
+                                  bool pollOk,
+                                  bool hwLatched,
+                                  uint64_t earliestMc,
+                                  uint64_t nowNs,
+                                  bool forceRelease,
+                                  bool leak,
+                                  ReleaseBatch &rel,
+                                  bool *outTimedOut = nullptr,
+                                  uint32_t *outQuarantined = nullptr) {
+    if (outTimedOut) *outTimedOut = false;
+    if (outQuarantined) *outQuarantined = 0u;
+
+    if (slot.flipPending) {
+        const bool timedOut =
+            (nowNs < slot.pendingStartNs) ||
+            ((nowNs - slot.pendingStartNs) >= kFlipCompleteTimeoutNs);
+        if (timedOut && outTimedOut) *outTimedOut = true;
+        if ((pollOk && hwLatched) || timedOut || forceRelease) {
+            slot.flipPending = false;
+            slot.pendingTxn  = 0ull;
+            if (slot.restoringFb) slot.restoringFb = false;
+        }
+    }
+
+    // Re-poll previously quarantined BOs: only recycle once HUBP is provably off them.
+    uint32_t qKeep = 0u;
+    for (uint32_t i = 0u; i < slot.quarantineCount && i < kMaxQuarantinedBos; ++i) {
+        const RetiringBo &q = slot.quarantine[i];
+        if (q.boToken == 0ull) continue;
+        const bool hwAwayFromQ =
+            pollOk && ((hwLatched && q.mc != earliestMc) ||
+                       (earliestMc != 0ull && q.mc != earliestMc && q.mc != slot.activeMc));
+        if (hwAwayFromQ) {
+            rel.push(q.boToken, leak);
+        } else if (forceRelease) {
+            rel.push(q.boToken, true);
+        } else {
+            slot.quarantine[qKeep++] = q;
+        }
+    }
+    for (uint32_t i = qKeep; i < kMaxQuarantinedBos; ++i) {
+        slot.quarantine[i] = RetiringBo {};
+    }
+    slot.quarantineCount = qKeep;
+
+    uint32_t keep = 0u;
+    for (uint32_t i = 0u; i < slot.retireCount && i < kMaxRetiringBos; ++i) {
+        const RetiringBo &r = slot.retiring[i];
+        if (r.boToken == 0ull) continue;
+        const bool retTimedOut =
+            (nowNs < r.queuedNs) || ((nowNs - r.queuedNs) >= kFlipRetireTimeoutNs);
+        const bool hwAwayFromR =
+            pollOk && ((hwLatched && r.mc != earliestMc) ||
+                       (earliestMc != 0ull && r.mc != earliestMc && r.mc != slot.activeMc));
+        if (forceRelease || hwAwayFromR) {
+            rel.push(r.boToken, leak);
+        } else if (retTimedOut) {
+            // Never recycle a BO while HUBP may still be scanning it; quarantine or leak.
+            if (slot.quarantineCount < kMaxQuarantinedBos) {
+                slot.quarantine[slot.quarantineCount++] = r;
+            } else {
+                rel.push(r.boToken, true);
+            }
+            if (outQuarantined) ++(*outQuarantined);
+        } else {
+            slot.retiring[keep++] = r;
+        }
+    }
+    for (uint32_t i = keep; i < kMaxRetiringBos; ++i) {
+        slot.retiring[i] = RetiringBo {};
+    }
+    slot.retireCount = keep;
+
+    if (forceRelease) {
+        if (slot.activeBo != 0ull) {
+            rel.push(slot.activeBo, leak);
+        }
+        slot.activeBo       = 0ull;
+        slot.activeMc       = 0ull;
+        slot.vramActive     = false;
+        slot.restoringFb    = false;
+        slot.flipPending    = false;
+        slot.pendingTxn     = 0ull;
+        slot.pendingMc      = 0ull;
+        slot.pendingStartNs = 0ull;
+    }
+}
+
+constexpr bool pipe_flip_can_commit(const PipeFlipSlot &slot, uint64_t newBo) {
+    return (newBo != 0ull) &&
+           ((slot.vramActive && slot.activeBo == newBo) ||
+            slot.retireCount < kMaxRetiringBos);
+}
+
+inline bool pipe_flip_commit_vram(PipeFlipSlot &slot,
+                                  uint64_t newBo,
+                                  uint64_t newMc,
+                                  uint64_t fallbackMc,
+                                  uint32_t hubp,
+                                  uint32_t otg,
+                                  uint32_t dispIdx,
+                                  uint64_t txn,
+                                  uint64_t nowNs,
+                                  uint64_t *dupBoToDrop,
+                                  uint32_t fallbackPitchPx = 0u) {
+    if (dupBoToDrop) *dupBoToDrop = 0ull;
+    if (!pipe_flip_can_commit(slot, newBo)) return false;
+
+    if (slot.vramActive && slot.activeBo == newBo) {
+        if (dupBoToDrop) *dupBoToDrop = newBo;
+        slot.activeMc = newMc;
+    } else {
+        if (slot.activeBo != 0ull) {
+            slot.retiring[slot.retireCount++] = RetiringBo{ slot.activeBo, slot.activeMc, nowNs };
+        }
+        slot.activeBo    = newBo;
+        slot.activeMc    = newMc;
+        slot.vramActive  = true;
+        slot.restoringFb = false;
+    }
+    slot.fallbackMc = fallbackMc;
+    if (fallbackPitchPx != 0u) slot.fallbackPitchPx = fallbackPitchPx;
+    slot.hubp           = hubp;
+    slot.otg            = otg;
+    slot.dispIdx        = dispIdx;
+    slot.flipPending    = true;
+    slot.pendingTxn     = txn;
+    slot.pendingMc      = newMc;
+    slot.pendingStartNs = nowNs;
+    return true;
+}
+
+inline bool pipe_flip_begin_restore(PipeFlipSlot &slot,
+                                    uint64_t fallbackMc,
+                                    uint64_t txn,
+                                    uint64_t nowNs) {
+    if (slot.activeBo != 0ull && slot.retireCount >= kMaxRetiringBos) {
+        return false;
+    }
+    if (slot.activeBo != 0ull) {
+        slot.retiring[slot.retireCount++] = RetiringBo{ slot.activeBo, slot.activeMc, nowNs };
+    }
+    slot.activeBo       = 0ull;
+    slot.activeMc       = 0ull;
+    slot.vramActive     = false;
+    slot.restoringFb    = true;
+    slot.fallbackMc     = fallbackMc;
+    slot.flipPending    = (txn != 0ull);
+    slot.pendingTxn     = txn;
+    slot.pendingMc      = fallbackMc;
+    slot.pendingStartNs = nowNs;
+    return true;
+}
+
+inline uint64_t pipe_flip_is_complete(PipeFlipSlot &slot,
+                                      uint64_t txn,
+                                      bool armed,
+                                      bool hung,
+                                      bool transitionBusy,
+                                      bool pollOk,
+                                      bool hwLatched,
+                                      uint64_t earliestMc,
+                                      uint64_t nowNs,
+                                      ReleaseBatch &rel,
+                                      bool *outTimedOut = nullptr,
+                                      uint32_t *outQuarantined = nullptr) {
+    if (!armed || hung) {
+        pipe_flip_poll_retire(slot, pollOk, hwLatched, earliestMc, nowNs,
+                              /*forceRelease=*/true, /*leak=*/hung, rel, outTimedOut, outQuarantined);
+        return 1ull;
+    }
+    pipe_flip_poll_retire(slot, pollOk, hwLatched, earliestMc, nowNs,
+                          /*forceRelease=*/false, /*leak=*/false, rel, outTimedOut, outQuarantined);
+    if (!slot.flipPending) {
+        return 1ull;
+    }
+    if (slot.pendingTxn != 0ull && txn != 0ull && slot.pendingTxn != txn) {
+        return 1ull;
+    }
+    if (transitionBusy) {
+        slot.flipPending = false;
+        slot.pendingTxn  = 0ull;
+        slot.restoringFb = false;
+        return 1ull;
+    }
+    return 0ull;
+}
 
 } // namespace rdna4disp

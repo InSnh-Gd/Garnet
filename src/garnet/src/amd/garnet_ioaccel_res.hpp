@@ -53,6 +53,36 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
 // Called by bo_release_locked() when a Session BO aliasing a GarnetSharedVramBo is freed.
 void release_shared_bo(void *sharedBoPtr, bool leak);
 
+// Lock-safe snapshot of a GarnetSharedVramBo backing an IOAccelResource2* / IOSurface*
+// for DisplayPipe zero-copy scanout. When lookup_scanout_bo_for_res() returns true,
+// out->bo_token carries a +1 refcount that the caller must release via release_scanout_bo().
+struct ScanoutBoSnap {
+    void    *bo_token     { nullptr };
+    uint64_t gpu_mc       { 0ull };
+    uint64_t size         { 0ull };
+    uint32_t vram_pitch   { 0u };
+    uint32_t width        { 0u };
+    uint32_t height       { 0u };
+    uint32_t surf_bpr     { 0u };
+    uint32_t iosurface_id { 0u };
+    bool     vis          { false };
+    bool     vram_valid     { false };
+    bool     gpu_dirty      { false };
+    bool     seed_known     { false };
+    uint32_t live_seed      { 0u };
+    uint32_t synced_seed    { 0u };
+    uint64_t write_gen      { 0ull };
+    bool     producer_ready { false };
+};
+
+bool lookup_scanout_bo_for_res(void *resPtr, void *surfPtr, ScanoutBoSnap *out);
+bool prepare_scanout_bo_for_res(void *resPtr, void *surfPtr,
+                                bool *outDidPageon = nullptr,
+                                bool *outProducerBusy = nullptr);
+bool pageoff_scanout_bo_for_fallback(void *resPtr, void *surfPtr, void *mdPtr);
+void retain_scanout_bo(void *boToken);
+void release_scanout_bo(void *boToken, bool leak);
+
 // Called by n1c_s3_evict_vram() to register each unique live GarnetSharedVramBo once.
 bool s3_collect_vram_ranges(S3PushRangeFn fn, void *ctx);
 

@@ -896,6 +896,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
             syncHardwareVbl(false, drv);
             vblDispatchDrain();
             suspendCursorForDpms(drv);
+            rdna4disp_on_primary_modeset(true);
 
             if (fFams2.fams2Armed || fFams2.subvpArmed || fFams2.mallTouched || fFams2.dalsmcArmed) {
                 ++fUclkWatchGeneration;
@@ -1139,6 +1140,7 @@ void AMDGarnetPrimaryFramebuffer::releaseIdleSleepAssertion() {
 }
 
 void AMDGarnetPrimaryFramebuffer::disarmFams2ForSleep(GarnetDriver *driver) {
+    rdna4disp_on_primary_modeset(true);
     if (__atomic_load_n(&fFams2Live, __ATOMIC_SEQ_CST) == 0u) return;
     if (!fFbLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) return;
     IOLockLock(fFbLock);

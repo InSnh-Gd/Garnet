@@ -109,6 +109,7 @@ struct GarnetSharedVramBo {
     uint32_t          display_index          { PrimarySurfaceSet::kUnknownDisp };
     uint32_t          last_synced_seed       { 0u };
     uint64_t          write_gen              { 0ull };
+    uint64_t          producer_signaled_gen  { 0ull };
     uint64_t          producer_fence_token   { 0ull };
     uint64_t          producer_fence_value   { 0ull };
     uint64_t          producer_session_token { 0ull };
@@ -1694,7 +1695,9 @@ struct PagingSnap {
     }
 };
 
-IOReturn wait_producer_bounded(const PagingSnap &sn) {
+constexpr uint64_t kScanoutProducerWaitNs = 16ull * 1000000ull; // 1 vblank (~16 ms) cap
+
+IOReturn wait_producer_bounded(const PagingSnap &sn, uint64_t timeoutNs = kProducerWaitTimeoutNs) {
     if (n1c_hung()) return kIOReturnSuccess;
     const bool hasTimeline = (sn.prod_sess != 0ull && sn.prod_synch != 0u &&
                               sn.prod_val != 0ull && gTimelineMgr.isReady());
@@ -1704,7 +1707,7 @@ IOReturn wait_producer_bounded(const PagingSnap &sn) {
         rdna4n_timeline_wait_out wout {};
         win.handle = sn.prod_synch;
         win.target_value = sn.prod_val;
-        win.timeout_ns = kProducerWaitTimeoutNs;
+        win.timeout_ns = timeoutNs;
         const kern_return_t wkr = gTimelineMgr.waitSync(sn.prod_sess, win, &wout);
         tlRc = static_cast<int32_t>(wkr);
         if (wkr == kIOReturnSuccess || wkr == kIOReturnTimeout) {
@@ -1713,14 +1716,14 @@ IOReturn wait_producer_bounded(const PagingSnap &sn) {
     }
     const bool needGfx = (sn.prod_gfx > gfx_seq_read());
     const int32_t gfxRc = needGfx
-        ? static_cast<int32_t>(wait_gfx_seq(sn.prod_gfx, kProducerWaitTimeoutNs, nullptr))
+        ? static_cast<int32_t>(wait_gfx_seq(sn.prod_gfx, timeoutNs, nullptr))
         : kIoSuccess;
     if (needGfx && gfxRc != kIoSuccess) {
         return static_cast<IOReturn>(producer_wait_result(false, hasTimeline, tlRc, true, gfxRc, false, kIoSuccess));
     }
     const bool needKcq = (sn.prod_kcq > kcq_seq_read());
     const int32_t kcqRc = needKcq
-        ? static_cast<int32_t>(kcq_wait(sn.prod_kcq, kProducerWaitTimeoutNs, nullptr))
+        ? static_cast<int32_t>(kcq_wait(sn.prod_kcq, timeoutNs, nullptr))
         : kIoSuccess;
     return static_cast<IOReturn>(
         producer_wait_result(false, hasTimeline, tlRc, needGfx, gfxRc, needKcq, kcqRc));
@@ -3612,6 +3615,232 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
 
 void release_shared_bo(void *sharedBoPtr, bool leak) {
     release_bo_internal(static_cast<GarnetSharedVramBo *>(sharedBoPtr), leak);
+}
+
+namespace {
+
+GarnetResEntry *find_scanout_res_locked(void *resPtr, void *surfPtr) {
+    if (resPtr) {
+        if (GarnetResEntry *e = find_res_locked(resPtr)) {
+            if (e->bo) return e;
+        }
+    }
+    if (surfPtr && gResTable) {
+        GarnetResEntry *best = nullptr;
+        for (uint32_t i = 0u; i < kResTableCap; ++i) {
+            GarnetResEntry &cand = gResTable[i];
+            if (!cand.inUse || !cand.bo || cand.surf_ptr != surfPtr) continue;
+            if (!best || cand.seq >= best->seq) {
+                best = &cand;
+            }
+        }
+        if (best) return best;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+bool lookup_scanout_bo_for_res(void *resPtr, void *surfPtr, ScanoutBoSnap *out) {
+    if (!out) return false;
+    *out = ScanoutBoSnap {};
+    if (!is_enabled() || !gResRegLock || !gResTable || (!resPtr && !surfPtr)) {
+        return false;
+    }
+
+    OSObject *surfObj = nullptr;
+    {
+        ScopedLock lk(gResRegLock);
+        GarnetResEntry *e = find_scanout_res_locked(resPtr, surfPtr);
+        if (!e || !e->bo) return false;
+        GarnetSharedVramBo *bo = e->bo;
+        retain_bo(bo);
+        out->bo_token     = bo;
+        out->gpu_mc       = bo->gpu_mc;
+        out->size         = bo->size;
+        out->vram_pitch   = bo->vram_pitch ? bo->vram_pitch : e->vram_pitch;
+        out->width        = bo->width ? bo->width : e->width;
+        out->height       = bo->height ? bo->height : e->height;
+        out->surf_bpr     = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
+        out->iosurface_id = bo->iosurface_id ? bo->iosurface_id : e->iosurface_id;
+        out->vis            = bo->vis;
+        out->vram_valid     = bo->vram_valid;
+        out->gpu_dirty      = bo->gpu_dirty;
+        out->synced_seed    = bo->last_synced_seed;
+        out->write_gen      = bo->write_gen;
+        const bool seqReady = (bo->producer_syncobj_h == 0u) &&
+                              (bo->producer_gfx_seq <= gfx_seq_read()) &&
+                              (bo->producer_kcq_seq <= kcq_seq_read());
+        out->producer_ready = (!bo->gpu_dirty) ||
+                              (bo->producer_signaled_gen >= bo->write_gen && bo->write_gen != 0ull) ||
+                              seqReady;
+        if (e->surf_ptr && gMeta.surfGetSeedFn != 0ull) {
+            surfObj = static_cast<OSObject *>(e->surf_ptr);
+            surfObj->retain();
+        }
+    }
+
+    if (surfObj && gMeta.surfGetSeedFn != 0ull) {
+        const auto getSeed = reinterpret_cast<SurfU32GetterFn>(
+            static_cast<uintptr_t>(gMeta.surfGetSeedFn));
+        out->live_seed  = getSeed(surfObj);
+        out->seed_known = true;
+    }
+    if (surfObj) surfObj->release();
+    return true;
+}
+
+bool prepare_scanout_bo_for_res(void *resPtr, void *surfPtr,
+                                bool *outDidPageon,
+                                bool *outProducerBusy) {
+    if (outDidPageon) *outDidPageon = false;
+    if (outProducerBusy) *outProducerBusy = false;
+    if (!is_enabled() || !gResRegLock || !gResTable || (!resPtr && !surfPtr)) {
+        return false;
+    }
+
+    PagingSnap sn {};
+    OSObject *surfObj = nullptr;
+    {
+        ScopedLock lk(gResRegLock);
+        GarnetResEntry *e = find_scanout_res_locked(resPtr, surfPtr);
+        if (!e || !e->bo) return false;
+        GarnetSharedVramBo *bo = e->bo;
+        retain_bo(bo);
+        sn.bo         = bo;
+        sn.retain_md_locked(e->md_ptr);
+        sn.gpu_mc     = bo->gpu_mc;
+        sn.size       = bo->size;
+        sn.vram_pitch = bo->vram_pitch ? bo->vram_pitch : e->vram_pitch;
+        sn.surf_bpr   = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
+        sn.height     = bo->height ? bo->height : e->height;
+        sn.plane_count = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+        sn.vis        = bo->vis;
+        sn.vram_valid = bo->vram_valid;
+        sn.gpu_dirty  = bo->gpu_dirty;
+        sn.last_seed  = bo->last_synced_seed;
+        sn.write_gen  = bo->write_gen;
+        sn.prod_sess  = bo->producer_session_token;
+        sn.prod_synch = bo->producer_syncobj_h;
+        sn.prod_val   = bo->producer_fence_value;
+        sn.prod_gfx   = bo->producer_gfx_seq;
+        sn.prod_kcq   = bo->producer_kcq_seq;
+        if (e->surf_ptr && gMeta.surfGetSeedFn != 0ull) {
+            surfObj = static_cast<OSObject *>(e->surf_ptr);
+            surfObj->retain();
+        }
+    }
+
+    // Bound producer wait to 1 vblank (~16 ms); caller holds frontbuffer or falls back on timeout.
+    if (sn.gpu_dirty) {
+        const IOReturn wkr = wait_producer_bounded(sn, kScanoutProducerWaitNs);
+        if (wkr != kIOReturnSuccess) {
+            if (outProducerBusy) *outProducerBusy = true;
+            if (surfObj) surfObj->release();
+            sn.release_md();
+            release_bo_internal(sn.bo, n1c_hung());
+            return false;
+        }
+        ScopedLock lk(gResRegLock);
+        if (sn.bo->write_gen == sn.write_gen && sn.write_gen != 0ull &&
+            sn.bo->producer_signaled_gen < sn.write_gen) {
+            sn.bo->producer_signaled_gen = sn.write_gen;
+        }
+    }
+
+    // Invoked unlocked outside gResRegLock: IOSurface::getUnlockSeed reads an atomic seed.
+    bool seedKnown = false;
+    uint32_t liveSeed = 0u;
+    if (surfObj && gMeta.surfGetSeedFn != 0ull) {
+        const auto getSeed = reinterpret_cast<SurfU32GetterFn>(
+            static_cast<uintptr_t>(gMeta.surfGetSeedFn));
+        liveSeed = getSeed(surfObj);
+        seedKnown = true;
+    }
+    if (surfObj) surfObj->release();
+
+    bool ok = true;
+    const bool needPageon = (!sn.vram_valid || (seedKnown && liveSeed != sn.last_seed));
+    if (needPageon && sn.md != nullptr && sn.vram_pitch != 0u && sn.surf_bpr != 0u && sn.height != 0u) {
+        bool didTransfer = false;
+        const IOReturn pkr = execute_paging_unlocked(sn, /*vramToSys=*/false, &didTransfer);
+        if (pkr == kIOReturnSuccess) {
+            if (outDidPageon) *outDidPageon = didTransfer;
+            ScopedLock lk(gResRegLock);
+            if (sn.bo->write_gen == sn.write_gen) {
+                sn.bo->vram_valid = true;
+                if (seedKnown) sn.bo->last_synced_seed = liveSeed;
+                if (didTransfer) sn.bo->gpu_dirty = false;
+            }
+        } else {
+            ok = false;
+        }
+    }
+    sn.release_md();
+    release_bo_internal(sn.bo, n1c_hung());
+    return ok;
+}
+
+bool pageoff_scanout_bo_for_fallback(void *resPtr, void *surfPtr, void *mdPtr) {
+    if (!is_enabled() || !gResRegLock || !gResTable || (!resPtr && !surfPtr)) {
+        return false;
+    }
+
+    PagingSnap sn {};
+    {
+        ScopedLock lk(gResRegLock);
+        GarnetResEntry *e = find_scanout_res_locked(resPtr, surfPtr);
+        if (!e || !e->bo) return false;
+        GarnetSharedVramBo *bo = e->bo;
+        if (!bo->vram_valid || !bo->gpu_dirty) return false;
+        void *const useMd = e->md_ptr ? e->md_ptr : mdPtr;
+        if (!useMd) return false;
+        retain_bo(bo);
+        sn.bo          = bo;
+        sn.retain_md_locked(useMd);
+        sn.gpu_mc      = bo->gpu_mc;
+        sn.size        = bo->size;
+        sn.vram_pitch  = bo->vram_pitch ? bo->vram_pitch : e->vram_pitch;
+        sn.surf_bpr    = bo->surf_bpr ? bo->surf_bpr : e->surf_bpr;
+        sn.height      = bo->height ? bo->height : e->height;
+        sn.plane_count = bo->plane_count ? bo->plane_count : (e->plane_count ? e->plane_count : 1u);
+        sn.vis         = bo->vis;
+        sn.vram_valid  = bo->vram_valid;
+        sn.gpu_dirty   = bo->gpu_dirty;
+        sn.write_gen   = bo->write_gen;
+        sn.prod_sess   = bo->producer_session_token;
+        sn.prod_synch  = bo->producer_syncobj_h;
+        sn.prod_val    = bo->producer_fence_value;
+        sn.prod_gfx    = bo->producer_gfx_seq;
+        sn.prod_kcq    = bo->producer_kcq_seq;
+    }
+
+    // Strictly outside gResRegLock and Ranks 0..4: wait for GPU producer and pageoff VRAM -> SysMem.
+    bool didTransfer = false;
+    if (sn.md != nullptr && sn.vram_pitch != 0u && sn.surf_bpr != 0u && sn.height != 0u &&
+        wait_producer_bounded(sn, kScanoutProducerWaitNs) == kIOReturnSuccess) {
+        const IOReturn kr = execute_paging_unlocked(sn, /*vramToSys=*/true, &didTransfer);
+        if (kr == kIOReturnSuccess) {
+            ScopedLock lk(gResRegLock);
+            if (sn.bo->write_gen == sn.write_gen) {
+                if (sn.write_gen != 0ull && sn.bo->producer_signaled_gen < sn.write_gen) {
+                    sn.bo->producer_signaled_gen = sn.write_gen;
+                }
+                if (didTransfer) sn.bo->gpu_dirty = false;
+            }
+        }
+    }
+    sn.release_md();
+    release_bo_internal(sn.bo, n1c_hung());
+    return didTransfer;
+}
+
+void retain_scanout_bo(void *boToken) {
+    retain_bo(static_cast<GarnetSharedVramBo *>(boToken));
+}
+
+void release_scanout_bo(void *boToken, bool leak) {
+    release_bo_internal(static_cast<GarnetSharedVramBo *>(boToken), leak);
 }
 
 bool s3_collect_vram_ranges(S3PushRangeFn fn, void *ctx) {

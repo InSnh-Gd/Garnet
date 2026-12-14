@@ -16,6 +16,7 @@
 #include "amd/amdgpu_asic.h"
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_smu.h"
+#include "amd/native_disp.h"
 #include "amd/smu_dal.h"
 #include "amd/smu_dal_pure.h"
 #include "dcn/dcn.hpp"
@@ -516,6 +517,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
         rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
         if (txn.ok) {
             rdna4dcn::scanEscapeModeChange("depth-change");
+            rdna4disp_on_primary_modeset(true);
             const uint64_t clearBytes64 =
                 (fConsoleRow != 0u && fConsoleH != 0u)
                     ? static_cast<uint64_t>(fConsoleRow) * static_cast<uint64_t>(fConsoleH)
@@ -1118,6 +1120,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
     }
 
     rdna4dcn::scanEscapeModeChange("modeset");
+    rdna4disp_on_primary_modeset(true);
     teardownAudioAndVrrLocked(drv, "modeset", vrrAuxHeld);
 
     const bool needConsoleClear = (depth != fCurrentDepth) ||

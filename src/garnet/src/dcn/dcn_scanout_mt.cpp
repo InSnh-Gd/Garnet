@@ -8,6 +8,7 @@
 #include "dcn41_regs.h"
 #include "dcn_secondary_plane.h"
 #include "GarnetDisplayNub.hpp"
+#include "../GarnetDriverInternal.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
 
 namespace rdna4dcn {
@@ -596,6 +597,294 @@ uint32_t primaryPlaneFormat() {
 }
 
 namespace {
+
+volatile uint32_t gDispVramFlipOwned = 0u;
+
+bool program_hubp_pitch_if_needed(uint32_t hubp, uint32_t pitchPx, bool *outChanged) {
+	if (pitchPx == 0u || pitchPx > 16384u) return true;
+	const uint32_t pitchReg = hubp_reg(kOffSurfPitch, hubp);
+	const uint32_t curPitch = dcn_rreg(&gDcn, pitchReg);
+	if (curPitch == UINT32_MAX) return false;
+	const uint32_t wantPitch = (pitchPx - 1u) & 0x3FFFu;
+	if ((curPitch & 0x3FFFu) != wantPitch) {
+		const uint64_t refBefore = gDcn.allow.refused;
+		gDcn.tag = "disppitch";
+		dcn_wreg(&gDcn, pitchReg, (curPitch & ~0x3FFFu) | wantPitch);
+		if (gDcn.allow.refused != refBefore) return false;
+		if (outChanged) *outChanged = true;
+	}
+	return true;
+}
+
+bool program_single_hubp_flip_atomic(uint32_t hubp, uint64_t targetMc,
+                                     uint32_t pitchPx, bool *outPitchChanged) {
+	const uint32_t flipReg = hubp_reg(kOffFlipControl, hubp);
+	const uint32_t flipBefore = dcn_rreg(&gDcn, flipReg);
+	const bool lockApplied =
+	    (flipBefore != UINT32_MAX) &&
+	    ((flipBefore & DCN41_HUBPREQ_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK_MASK) == 0u);
+	if (lockApplied) {
+		gDcn.tag = "dispfliplk";
+		dcn_wreg(&gDcn, flipReg,
+		         flipBefore | DCN41_HUBPREQ_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK_MASK);
+	}
+	bool pitchOk = program_hubp_pitch_if_needed(hubp, pitchPx, outPitchChanged);
+	gDcn.tag = "dispflip";
+	const int flipRc = pitchOk ? dcn41_hubp_program_flip(&gDcn.d, hubp, targetMc, 0u, false, false)
+	                           : DCN41_E_HW;
+	if (lockApplied) {
+		const uint32_t flipAfter = dcn_rreg(&gDcn, flipReg);
+		if (flipAfter != UINT32_MAX) {
+			dcn_wreg(&gDcn, flipReg,
+			         flipAfter & ~DCN41_HUBPREQ_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK_MASK);
+		}
+	}
+	return pitchOk && (flipRc == DCN41_OK);
+}
+
+} // namespace
+
+void dispSetVramFlipOwned(bool owned) {
+	__atomic_store_n(&gDispVramFlipOwned, owned ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
+	if (!out) return false;
+	*out = DispPipeHwInfo {};
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || gDcn.d.magic != DCN41_DEV_MAGIC) {
+		return false;
+	}
+
+	SecondaryPlaneInfo sec {};
+	if (dispIdx != 0u) {
+		if (!querySecondaryPlane(dispIdx, &sec) || !sec.active || sec.blanked ||
+		    sec.pipe >= DCN41_NUM_PIPES || sec.otg >= DCN41_NUM_PIPES) {
+			return false;
+		}
+	}
+
+	uint64_t fallbackPriMc = 0ull, fallbackPriBytes = 0ull;
+	uint32_t fallbackPriPitchPx = 0u;
+	if (dispIdx == 0u) {
+		uint64_t conOff = 0ull, conLen = 0ull;
+		uint32_t conRow = 0u;
+		if (rdna4_console_region(&conOff, &conLen, nullptr, nullptr, &conRow) &&
+		    gDcn.dev != nullptr && gDcn.dev->vramMcBase != 0ull) {
+			fallbackPriMc = gDcn.dev->vramMcBase + conOff;
+			fallbackPriBytes = conLen;
+			if (conRow >= 4u && (conRow % 4u) == 0u) {
+				fallbackPriPitchPx = conRow / 4u;
+			}
+		}
+	}
+
+	IOLock *mtx = scan_lock();
+	if (!mtx) return false;
+	IOLockLock(mtx);
+
+	out->scanoutLo = gDcn.d.scanout_lo;
+	out->scanoutHi = gDcn.d.scanout_hi;
+	if (dispIdx == 0u) {
+		out->scanOwned = gScan.acquired || gScan.restoring;
+		out->transitionBusy = displayTransitionBusy();
+		uint32_t otg = garnet_primary_fb_active_otg();
+		if (otg >= DCN41_NUM_PIPES) {
+			const int lit = lit_otg();
+			if (lit >= 0 && lit < static_cast<int>(DCN41_NUM_PIPES)) {
+				otg = static_cast<uint32_t>(lit);
+			}
+		}
+		if (otg < DCN41_NUM_PIPES) {
+			out->otg = otg;
+			out->nHubps = resolve_hubps_for_otg(otg, out->hubps);
+			if (out->nHubps > 0u) {
+				uint32_t totalW = 0u;
+				bool okGeom = true;
+				ScanGeom g0 {};
+				for (uint32_t i = 0u; i < out->nHubps; ++i) {
+					ScanGeom gi {};
+					scan_read_geom_pipe(out->hubps[i], &gi);
+					if (i == 0u) g0 = gi;
+					if (gi.w == 0u || gi.h == 0u || gi.fmt == 0u ||
+					    gi.h != g0.h || gi.pitchPx != g0.pitchPx || gi.fmt != g0.fmt ||
+					    gi.sw != 0u || gi.dcc) {
+						okGeom = false;
+						break;
+					}
+					totalW += gi.w;
+				}
+				if (okGeom) {
+					out->width   = totalW;
+					out->height  = g0.h;
+					out->pitchPx = g0.pitchPx;
+					out->fmt     = g0.fmt;
+					out->sw      = g0.sw;
+					out->dcc     = g0.dcc;
+					(void)dcn41_hubp_read_primary_addr(&gDcn.d, out->hubps[0], &out->currentMc);
+					out->fallbackMc      = gScan.haveConsole ? gScan.consoleMc : fallbackPriMc;
+					out->fallbackBytes   = gScan.haveConsole ? gScan.consoleBytes : fallbackPriBytes;
+					out->fallbackPitchPx = fallbackPriPitchPx ? fallbackPriPitchPx : g0.pitchPx;
+					out->ready = (out->width != 0u && out->height != 0u && out->fmt != 0u);
+				}
+			}
+		}
+	} else {
+		out->otg = sec.otg;
+		out->nHubps = 1u;
+		out->hubps[0] = sec.pipe;
+		ScanGeom g {};
+		scan_read_geom_pipe(sec.pipe, &g);
+		out->width   = g.w;
+		out->height  = g.h;
+		out->pitchPx = g.pitchPx;
+		out->fmt     = g.fmt;
+		out->sw      = g.sw;
+		out->dcc     = g.dcc;
+		(void)dcn41_hubp_read_primary_addr(&gDcn.d, sec.pipe, &out->currentMc);
+		out->fallbackMc      = sec.mcA;
+		out->fallbackBytes   = sec.frameBytes;
+		out->fallbackPitchPx = (sec.pitchBytes >= 4u && (sec.pitchBytes % 4u) == 0u)
+		                           ? (sec.pitchBytes / 4u)
+		                           : g.pitchPx;
+		out->ready = (g.w != 0u && g.h != 0u && g.fmt != 0u && g.sw == 0u && !g.dcc);
+	}
+
+	IOLockUnlock(mtx);
+	return out->ready;
+}
+
+bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
+                     uint32_t nHubps, uint64_t targetMc, bool isPrimary,
+                     uint32_t pitchPx, bool isRestore) {
+	if (!hubps || nHubps == 0u || nHubps > 4u || otg >= DCN41_NUM_PIPES || targetMc == 0ull) {
+		return false;
+	}
+	if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) || gDcn.d.magic != DCN41_DEV_MAGIC) {
+		return false;
+	}
+	// Restore callers (modeset/DPMS/scanAcquire preemption) may already hold the
+	// calling thread's display lease; only acquire a fast lease when none is held.
+	uint64_t leaseTok = 0ull;
+	bool acquiredFast = false;
+	if (!(isRestore && rdna4displaytxn::held()) &&
+	    !rdna4displaytxn::covers(rdna4peer::kLeaseLocalFast, 0u)) {
+		if (!rdna4displaytxn::begin_fast(false, &leaseTok, 0u)) {
+			return false;
+		}
+		acquiredFast = true;
+	}
+	auto releaseFastLease = [&]() {
+		if (acquiredFast && leaseTok != 0ull) {
+			rdna4displaytxn::end(leaseTok);
+			leaseTok = 0ull;
+			acquiredFast = false;
+		}
+	};
+
+	IOLock *mtx = scan_lock();
+	if (!mtx) {
+		releaseFastLease();
+		return false;
+	}
+	IOLockLock(mtx);
+
+	bool ok = false;
+	bool pitchChanged = false;
+	const uint32_t prevOwned = __atomic_load_n(&gDispVramFlipOwned, __ATOMIC_ACQUIRE);
+	bool setOwnedHere = false;
+	do {
+		if (!__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) break;
+		if (isPrimary && (gScan.acquired || gScan.restoring)) break;
+		if (!isRestore && isPrimary && displayTransitionBusy()) break;
+		if (isPrimary && dispIdx == 0u) {
+			if (isRestore) {
+				// Console/modeset/preemption restore releases DisplayPipe flip ownership
+				// under gScan.lock so scanAcquire never sees a stale ownership bit.
+				__atomic_store_n(&gDispVramFlipOwned, 0u, __ATOMIC_RELEASE);
+			} else {
+				// Claim ownership under gScan.lock BEFORE programming HUBP so scanAcquire sees it.
+				__atomic_store_n(&gDispVramFlipOwned, 1u, __ATOMIC_RELEASE);
+				setOwnedHere = true;
+			}
+		}
+		if (nHubps == 1u) {
+			if (dcn41_hubp_require_linear(&gDcn.d, hubps[0]) != DCN41_OK) break;
+			ok = program_single_hubp_flip_atomic(hubps[0], targetMc, pitchPx, &pitchChanged);
+		} else {
+			bool linOk = true;
+			for (uint32_t i = 0u; i < nHubps; ++i) {
+				if (dcn41_hubp_require_linear(&gDcn.d, hubps[i]) != DCN41_OK) {
+					linOk = false;
+					break;
+				}
+			}
+			if (!linOk) break;
+			const bool lockedOtg = (dcn41_otg_lock(&gDcn.d, otg) == DCN41_OK);
+			ok = true;
+			for (uint32_t i = 0u; i < nHubps; ++i) {
+				if (!program_hubp_pitch_if_needed(hubps[i], pitchPx, &pitchChanged)) {
+					ok = false;
+				}
+				if (ok && dcn41_hubp_program_flip(&gDcn.d, hubps[i], targetMc, 0u, false, false) != DCN41_OK) {
+					ok = false;
+				}
+			}
+			if (lockedOtg) {
+				(void)dcn41_otg_unlock(&gDcn.d, otg);
+			}
+		}
+	} while (false);
+	if (!ok && setOwnedHere) {
+		__atomic_store_n(&gDispVramFlipOwned, prevOwned, __ATOMIC_RELEASE);
+	}
+
+	IOLockUnlock(mtx);
+
+	bool fams2Disarm = false;
+	if (!isRestore && ok && isPrimary && dispIdx == 0u) {
+		if (pitchChanged && dcn_fams2_flip_route() != 0u) {
+			// Primary pitch diverged from DML-solved FAMS2 phantom/watermarks; disarm FAMS2 outside locks.
+			fams2Disarm = true;
+		} else if (nHubps == 1u) {
+			fams2Disarm = !scan_fams2_passthrough_flip(otg, targetMc);
+			recoverVupdateAckUnderTxn(otg, false);
+		}
+	}
+	releaseFastLease();
+	if (fams2Disarm) {
+		__atomic_store_n(&gScanFams2FaultPending, 1u, __ATOMIC_RELEASE);
+		if (!rdna4displaytxn::held()) {
+			clear_pending_fams2_fault();
+		}
+	}
+	return ok;
+}
+
+bool dispPollFlipStatus(uint32_t hubp, uint64_t expectedMc,
+                        bool *outLatched, uint64_t *outEarliestMc) {
+	if (outLatched) *outLatched = false;
+	if (outEarliestMc) *outEarliestMc = 0ull;
+	if (hubp >= DCN41_NUM_PIPES || !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	IOLock *mtx = scan_lock();
+	if (!mtx) return false;
+	IOLockLock(mtx);
+
+	bool hwPend = true;
+	uint64_t earliestMc = 0ull;
+	const int rc = dcn41_hubp_is_flip_pending(&gDcn.d, hubp, &hwPend, &earliestMc);
+	IOLockUnlock(mtx);
+
+	if (rc != DCN41_OK && rc != DCN41_E_NOREQ) {
+		return false;
+	}
+	if (outEarliestMc) *outEarliestMc = earliestMc;
+	if (outLatched) *outLatched = (!hwPend && earliestMc == expectedMc);
+	return true;
+}
+
+namespace {
 struct VblCache {
 	uint64_t atNs;
 	uint64_t periodNs;
@@ -958,13 +1247,20 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t sessionId) {
 	if (mtx == nullptr) {
 		return kNoResources;
 	}
+	// rdna4scan takes precedence over DisplayPipe VRAM flips: ask DisplayPipe to
+	// restore HUBP to the static console address and yield ownership outside gScan.lock.
+	for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+		if (__atomic_load_n(&gDispVramFlipOwned, __ATOMIC_ACQUIRE) == 0u) break;
+		rdna4disp_on_primary_modeset(true);
+	}
 	IOLockLock(mtx);
 
 	uint32_t rc = kOk;
 	bool enabledIrqHere = false;
 	uint32_t armedOtg = 0u;
 	do {
-		if (gScan.acquired || gScan.restoring) {
+		if (gScan.acquired || gScan.restoring ||
+		    __atomic_load_n(&gDispVramFlipOwned, __ATOMIC_ACQUIRE) != 0u) {
 			rc = kBusy;
 			break;
 		}
