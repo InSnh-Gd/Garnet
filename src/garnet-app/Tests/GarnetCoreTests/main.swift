@@ -6426,6 +6426,119 @@ struct GarnetCoreTestsRunner {
               }))
     }
 
+    static func runESPFreeSpacePreflightTests(tempRoot: URL) throws {
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("esp-free-space-tests")
+        let payloadDir = root.appendingPathComponent("payload")
+        let compatMacOS = payloadDir.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/MacOS")
+        let compatRes = payloadDir.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/Resources")
+        try fm.createDirectory(at: compatMacOS, withIntermediateDirectories: true)
+        try fm.createDirectory(at: compatRes, withIntermediateDirectories: true)
+        try Data("<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>org.garnet.pcibarcompat</string></dict></plist>".utf8)
+            .write(to: payloadDir.appendingPathComponent("optional/GarnetPCIBarCompat.kext/Contents/Info.plist"))
+        try Data("dummy-pcibar".utf8).write(to: compatMacOS.appendingPathComponent("GarnetPCIBarCompat"))
+        let twoMiB = 2 * 1024 * 1024
+        try Data(repeating: 0x5A, count: twoMiB).write(to: compatRes.appendingPathComponent("pad.bin"))
+        try makeSyntheticPE32PlusEFI().write(to: payloadDir.appendingPathComponent("optional/GarnetRecover.efi"))
+
+        let efiRoot = root.appendingPathComponent("ESP")
+        let ocDir = efiRoot.appendingPathComponent("EFI/OC")
+        let kextsDir = ocDir.appendingPathComponent("Kexts")
+        try fm.createDirectory(at: kextsDir, withIntermediateDirectories: true)
+        let cfgURL = ocDir.appendingPathComponent("config.plist")
+        let initialPlist = makeOCPlist(
+            exts: [("Lilu.kext", true)],
+            resizeApple: 0,
+            resizeUefi: 0,
+            increasePciBar: true,
+            secureBoot: "Default",
+            csrHex: "00000000",
+            bootArgs: "-v",
+            deleteKeys: []
+        )
+        try writePlist(initialPlist, to: cfgURL)
+        let origSHA = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
+
+        // 1. Direct checkESPFreeSpace: fresh 2 MiB artifact + 4 MiB margin fails at 5 MiB, passes at 7 MiB.
+        let compatSrc = payloadDir.appendingPathComponent("optional/GarnetPCIBarCompat.kext")
+        let compatDst = kextsDir.appendingPathComponent("GarnetPCIBarCompat.kext")
+        var tightDirectFailed = false
+        do {
+            _ = try OpenCoreValidator.checkESPFreeSpace(
+                volumeURL: ocDir,
+                artifactPairs: [(compatSrc, compatDst)],
+                availableCapacityOverrideBytes: 5 * 1024 * 1024
+            )
+        } catch {
+            tightDirectFailed = "\(error)".contains("Insufficient free space on ESP")
+        }
+        check("checkESPFreeSpace rejects fresh 2 MiB kext when only 5 MiB available (< 2 MiB + 4 MiB margin)",
+              tightDirectFailed)
+
+        let directOk = try OpenCoreValidator.checkESPFreeSpace(
+            volumeURL: ocDir,
+            artifactPairs: [(compatSrc, compatDst)],
+            availableCapacityOverrideBytes: 7 * 1024 * 1024
+        )
+        check("checkESPFreeSpace computes exact staged/replaced/required bytes for fresh install",
+              directOk.stagedBytes >= Int64(twoMiB) && directOk.replacedBytes == 0
+              && directOk.requiredBytes == directOk.stagedBytes + OpenCoreValidator.espSpaceMarginBytes)
+
+        // 2. End-to-end configure: tight ESP (5 MiB) fails closed with zero ESP mutations.
+        var tightConfigureFailed = false
+        do {
+            _ = try OpenCoreValidator.configure(
+                targetURL: efiRoot,
+                mode: .full,
+                payloadURL: payloadDir,
+                espAvailableCapacityOverrideBytes: 5 * 1024 * 1024
+            )
+        } catch {
+            tightConfigureFailed = "\(error)".contains("Insufficient free space on ESP")
+        }
+        let ocEntriesAfterFail = try fm.contentsOfDirectory(atPath: ocDir.path).sorted()
+        let shaAfterFail = try PayloadVerifier.sha256Hex(fileURL: cfgURL)
+        check("OpenCoreValidator.configure fails closed on tight ESP with zero mutations (no backups or kexts written)",
+              tightConfigureFailed && shaAfterFail == origSHA
+              && !fm.fileExists(atPath: compatDst.path)
+              && ocEntriesAfterFail == ["Kexts", "config.plist"])
+
+        // 3. Sufficient capacity (8 MiB) succeeds and stages the 2 MiB kext.
+        let freshRes = try OpenCoreValidator.configure(
+            targetURL: efiRoot,
+            mode: .full,
+            payloadURL: payloadDir,
+            espAvailableCapacityOverrideBytes: 8 * 1024 * 1024
+        )
+        check("OpenCoreValidator.configure succeeds when ESP free space covers staged + 4 MiB margin",
+              freshRes.report.valid && fm.fileExists(atPath: compatDst.path))
+
+        // 4. In-place upgrade replacement credit: 5 MiB (which failed fresh!) now succeeds, while
+        //    below-margin capacity (4095 KiB) still fails closed.
+        let upgradeRes = try OpenCoreValidator.configure(
+            targetURL: efiRoot,
+            mode: .full,
+            payloadURL: payloadDir,
+            espAvailableCapacityOverrideBytes: 5 * 1024 * 1024
+        )
+        check("OpenCoreValidator.configure credits replaced ESP kexts on in-place upgrade",
+              upgradeRes.report.valid)
+
+        var belowMarginFailed = false
+        do {
+            _ = try OpenCoreValidator.configure(
+                targetURL: efiRoot,
+                mode: .full,
+                payloadURL: payloadDir,
+                espAvailableCapacityOverrideBytes: 4095 * 1024
+            )
+        } catch {
+            belowMarginFailed = "\(error)".contains("Insufficient free space on ESP")
+        }
+        check("OpenCoreValidator.configure still enforces >= 4096 KiB margin clamp on in-place upgrade",
+              belowMarginFailed)
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -6451,6 +6564,7 @@ struct GarnetCoreTestsRunner {
             try runWatchdogHdauAndDiagGapTests(tempRoot: tempRoot)
             try runInstallerAtomicityRollbackAndModeDetectionTests(tempRoot: tempRoot)
             try runBootKCUpgradeGuardTests(tempRoot: tempRoot)
+            try runESPFreeSpacePreflightTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)
             try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runHardwareVideoSelfcheckTests(tempRoot: tempRoot) { name, result in check(name, result) }

@@ -164,6 +164,27 @@ ABI v4 exposed single-stage and simplified render-pair entry points, leaving gap
 
 ---
 
+## 9. Do Not Rely on Bare-Metal GFX12 Mid-IB Graphics Queue Preemption (`PRE_ENA` / MES GFX Priority Bands)
+
+- **Status**: Accepted
+- **Date**: 2026-12-14
+- **Repos**: `Garnet` (`src/garnet/src/amd/mes_umq.cpp`, `src/garnet/src/amd/cp_v12_0.cpp`, `src/garnet/src/amd/amdgpu_init.cpp`)
+
+### Context
+Long-running graphics IBs on the single GFX12 graphics pipe can delay interactive compositor submissions when both share the GFX engine. One recurring question is whether bare-metal GFX12 hardware can preempt an in-flight graphics IB mid-draw via MES graphics priority bands or `PRE_ENA` / MCBP (mid-command-buffer preemption) context-save/restore.
+
+### Decision
+- Do **not** build scheduling or WindowServer QoS guarantees around bare-metal GFX12 mid-IB graphics preemption or MES GFX priority-band preemption.
+- On bare-metal GFX12 (non-SR-IOV), graphics queues share a single GFX pipe and MES only switches between graphics HQDs at safe IB/fence boundaries; MCBP (`PRE_ENA` / CSA-based mid-draw preemption) is not supported for arbitrary bare-metal graphics workloads.
+- Maintain compositor responsiveness through Garnet's existing queue separation (direct MES 12.1 per-client UMQs for graphics plus dedicated asynchronous MEC compute queues so heavy compute never serializes behind graphics) and bounded per-submission work rather than chasing GFX hardware preemption bits.
+- Keep `CP_STAT` teardown and idle checks MES-aware: halt MES before halting CP/MEC during S3/S5 teardown and mask `CP_STAT` bit 31 (`0x80000000`) when polling CP idle while MES is active (`rdna4pwr::cp_stat_is_idle()`).
+
+### Consequences
+- Eliminates speculative work on unsupported bare-metal GFX12 preemption bits and eliminates the 1.0 s `CP_STAT` teardown timeout caused by polling `CP_STAT == 0` while MES is still running.
+
+---
+
 ## Change Log
 - `2026-12-10`: Initial functional-domain consolidation from live RX 9060 XT measurements and Mesa/Garnet commits (`d38f592a5a5`, `c1591f39be7`, `1f78b9703f3`, `af0cdaa246a`, `baf78041`).
 - `2026-12-11`: Added Decisions 6–8 covering `partial_threadgroups` vs HW `PARTIAL_TG_EN`, RADV GFX12 hardware extension forwarding (`bits 42..61`), and the ABI v5 bridge -> `0.3.0` `metal2vulkan-runtime` migration roadmap.
+- `2026-12-14`: Added Decision 9 documenting GFX12 bare-metal graphics queue non-preemption and MES-before-CP teardown / `CP_STAT` bit-31 idle masking.

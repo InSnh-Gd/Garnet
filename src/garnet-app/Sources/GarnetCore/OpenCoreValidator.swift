@@ -2054,7 +2054,8 @@ public enum OpenCoreValidator {
         powerOptions: PowerFeatureOptions = PowerFeatureOptions(),
         sealSSV: Bool = false,
         installMode: OpenCoreInstallMode = .auxkc,
-        keepFsSipUnlockedForInstall: Bool = false
+        keepFsSipUnlockedForInstall: Bool = false,
+        espAvailableCapacityOverrideBytes: Int64? = nil
     ) throws -> OpenCoreConfigureResult {
         let fm = FileManager.default
         let configURL = try resolveConfigURL(from: targetURL)
@@ -2202,9 +2203,48 @@ public enum OpenCoreValidator {
             throw OpenCoreConfigureError.failed("Pre-write validation failed (ESP untouched): \(issues)")
         }
 
-        let backupURL = try writeTimestampedBackup(rawData: rawData, nextTo: configURL, label: "garnet-backup")
+        // Preflight ESP free space (exact net delta + 4 MiB FAT32/backup margin) BEFORE creating
+        // backups or mutating EFI/OC/{Kexts,Tools,config.plist}.
         let baselineURL = ocDir.appendingPathComponent(baselineBackupFilename)
         try rejectSymlink(at: baselineURL)
+        let willWriteBaseline = !fm.fileExists(atPath: baselineURL.path) && !wasAlreadyGarnetConfigured
+        var espArtifactPairs: [(source: URL?, destination: URL?)] = []
+        if mode == .full, let payloadURL {
+            espArtifactPairs.append((
+                payloadURL.appendingPathComponent("optional/GarnetPCIBarCompat.kext"),
+                kextsDir.appendingPathComponent("GarnetPCIBarCompat.kext")
+            ))
+        }
+        if willInstallRecover, let recSrc = recoverInPayload {
+            espArtifactPairs.append((recSrc, toolsDir.appendingPathComponent(recoverToolFilename)))
+        }
+        if resolvedAmfiMode == .anchor, let payloadURL {
+            espArtifactPairs.append((
+                payloadURL.appendingPathComponent("optional/GarnetAnchorInjector.kext"),
+                injectorInEFI
+            ))
+            if hasAmfiInPayload {
+                espArtifactPairs.append((
+                    payloadURL.appendingPathComponent("optional/AMFIAnchor.kext"),
+                    amfiAnchorInEFI
+                ))
+            }
+        }
+        if installMode == .bootkc, let gSrc = bootKCGarnetSrc, let hSrc = bootKCHdauSrc, let aSrc = bootKCAccelSrc {
+            espArtifactPairs.append((gSrc, kextsDir.appendingPathComponent("Garnet.kext")))
+            espArtifactPairs.append((hSrc, kextsDir.appendingPathComponent("GarnetHDAU.kext")))
+            espArtifactPairs.append((aSrc, kextsDir.appendingPathComponent("GarnetAccel.kext")))
+        }
+        let configGrowthBytes = max(Int64(0), Int64(newData.count) - Int64(rawData.count))
+        let configBackupBytes = Int64(rawData.count) + (willWriteBaseline ? Int64(rawData.count) : Int64(0))
+        _ = try checkESPFreeSpace(
+            volumeURL: ocDir,
+            artifactPairs: espArtifactPairs,
+            extraWrittenBytes: configBackupBytes + configGrowthBytes,
+            availableCapacityOverrideBytes: espAvailableCapacityOverrideBytes
+        )
+
+        let backupURL = try writeTimestampedBackup(rawData: rawData, nextTo: configURL, label: "garnet-backup")
         var baselineRecordedPath: String?
         if fm.fileExists(atPath: baselineURL.path) {
             baselineRecordedPath = baselineURL.path
@@ -2424,6 +2464,128 @@ public enum OpenCoreValidator {
             restoredFromBackupPath: restoredFrom,
             stripOnly: effectiveStripOnly,
             removedArtifacts: removed
+        )
+    }
+
+    /// Default FAT32 cluster-rounding and config-backup headroom (4096 KiB = 4 MiB).
+    public static let espSpaceMarginBytes: Int64 = 4 * 1024 * 1024
+
+    public struct ESPSpaceCheckResult: Equatable, Sendable {
+        public let availableBytes: Int64
+        public let stagedBytes: Int64
+        public let replacedBytes: Int64
+        public let requiredBytes: Int64
+        public let marginBytes: Int64
+
+        public init(
+            availableBytes: Int64,
+            stagedBytes: Int64,
+            replacedBytes: Int64,
+            requiredBytes: Int64,
+            marginBytes: Int64
+        ) {
+            self.availableBytes = availableBytes
+            self.stagedBytes = stagedBytes
+            self.replacedBytes = replacedBytes
+            self.requiredBytes = requiredBytes
+            self.marginBytes = marginBytes
+        }
+    }
+
+    private static func fileOrDirectorySizeBytes(at url: URL) throws -> Int64 {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return 0 }
+        let fileType = st.st_mode & S_IFMT
+        if fileType == S_IFLNK {
+            return 0
+        }
+        if fileType == S_IFREG {
+            return Int64(st.st_size)
+        }
+        guard fileType == S_IFDIR else { return 0 }
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: Array(keys),
+            options: []
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let itemURL as URL in enumerator {
+            let rv = try itemURL.resourceValues(forKeys: keys)
+            if rv.isSymbolicLink == true { continue }
+            if rv.isRegularFile == true {
+                total += Int64(rv.fileSize ?? 0)
+            }
+        }
+        return total
+    }
+
+    /// Compute exact net delta (`staged - replaced + margin`, clamped `>= margin`) against the ESP's
+    /// available capacity (`URLResourceKey.volumeAvailableCapacityKey`). Fails closed with zero
+    /// mutations when available capacity is insufficient.
+    public static func checkESPFreeSpace(
+        volumeURL: URL,
+        artifactPairs: [(source: URL?, destination: URL?)],
+        extraWrittenBytes: Int64 = 0,
+        marginBytes: Int64 = espSpaceMarginBytes,
+        availableCapacityOverrideBytes: Int64? = nil
+    ) throws -> ESPSpaceCheckResult {
+        guard marginBytes >= 0 else {
+            throw OpenCoreConfigureError.failed("Invalid ESP space margin: \(marginBytes)")
+        }
+        var stagedBytes: Int64 = max(Int64(0), extraWrittenBytes)
+        var replacedBytes: Int64 = 0
+        for pair in artifactPairs {
+            if let src = pair.source {
+                stagedBytes += try fileOrDirectorySizeBytes(at: src)
+            }
+            if let dst = pair.destination {
+                replacedBytes += try fileOrDirectorySizeBytes(at: dst)
+            }
+        }
+        let netDelta = stagedBytes - replacedBytes
+        let requiredBytes = max(marginBytes, netDelta + marginBytes)
+
+        let availableBytes: Int64
+        if let overrideBytes = availableCapacityOverrideBytes {
+            guard overrideBytes >= 0 else {
+                throw OpenCoreConfigureError.failed("Invalid ESP free-space override: \(overrideBytes)")
+            }
+            availableBytes = overrideBytes
+        } else if let envOverride = ProcessInfo.processInfo.environment["GARNET_ESP_FREE_KIB_OVERRIDE"],
+                  !envOverride.isEmpty {
+            guard let kib = Int64(envOverride), kib >= 0, kib <= Int64.max / 1024 else {
+                throw OpenCoreConfigureError.failed("Invalid GARNET_ESP_FREE_KIB_OVERRIDE: \(envOverride)")
+            }
+            availableBytes = kib * 1024
+        } else {
+            let rv = try volumeURL.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+            guard let cap = rv.volumeAvailableCapacity else {
+                throw OpenCoreConfigureError.failed("Unable to determine available free space on ESP (\(volumeURL.path))")
+            }
+            availableBytes = Int64(cap)
+        }
+
+        if availableBytes < requiredBytes {
+            let availKiB = availableBytes / 1024
+            let reqKiB = (requiredBytes + 1023) / 1024
+            let stagedKiB = (stagedBytes + 1023) / 1024
+            let replacedKiB = (replacedBytes + 1023) / 1024
+            let marginKiB = marginBytes / 1024
+            throw OpenCoreConfigureError.failed(
+                "Insufficient free space on ESP (\(volumeURL.path)): \(availKiB) KiB available, need at least \(reqKiB) KiB (staged \(stagedKiB) KiB - replaced \(replacedKiB) KiB + \(marginKiB) KiB margin). Free space on the EFI partition before retrying (ESP untouched)."
+            )
+        }
+
+        return ESPSpaceCheckResult(
+            availableBytes: availableBytes,
+            stagedBytes: stagedBytes,
+            replacedBytes: replacedBytes,
+            requiredBytes: requiredBytes,
+            marginBytes: marginBytes
         )
     }
 
