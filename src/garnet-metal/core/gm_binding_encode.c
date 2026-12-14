@@ -123,9 +123,9 @@ bool gm_storage_buf_rebase(uint64_t vk_base, uint64_t bind_offset, uint64_t buf_
         return true;
     }
     if (bind_offset > UINT64_MAX - vk_base) return false;
-    uint64_t align = min_align < 4ull ? 4ull : min_align;
+    uint64_t align = min_align < 16ull ? 16ull : min_align;
     if ((align & (align - 1ull)) != 0ull) {
-        uint64_t p = 4ull;
+        uint64_t p = 16ull;
         while (p < align && p < (UINT64_C(1) << 30)) p <<= 1;
         align = p;
     }

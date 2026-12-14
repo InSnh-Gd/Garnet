@@ -676,9 +676,26 @@ static void test_storage_buf_rebase_and_null_pointer_guard(void) {
     assert(!r.use_null_page && !r.needs_staging &&
            r.desc_vk_offset == 1024ull && r.bias_bytes == 37u && r.desc_range == 2048ull);
 
-    /* Suballocated vk_base unaligned to min_align cannot back up past vk_base -> flags needs_staging. */
+    /* Sub-page host-imported vk_base unaligned to min_align backs up to page-aligned 0 with exact bias
+     * (never dropped to null page; needs_staging is informational only for sub-page imports). */
     assert(gm_storage_buf_rebase(16ull, 4ull, 1024ull, 64ull, 0ull, &r));
-    assert(!r.use_null_page && r.needs_staging && r.desc_vk_offset == 0ull && r.bias_bytes == 20u);
+    assert(!r.use_null_page && r.needs_staging && r.desc_vk_offset == 0ull && r.bias_bytes == 20u &&
+           r.desc_range == 1040ull);
+    assert(gm_storage_buf_rebase(12ull, 0ull, 256ull, 16ull, 0ull, &r));
+    assert(!r.use_null_page && r.needs_staging && r.desc_vk_offset == 0ull && r.bias_bytes == 12u &&
+           r.desc_range == 268ull);
+
+    /* Device limits below 16 bytes (e.g. RADV minStorageBufferOffsetAlignment=4) clamp up to 16 bytes
+     * to preserve ABI v4 Set-0 residual parity with rdna4x_v4_compute_set0_buf_window. */
+    assert(gm_storage_buf_rebase(0ull, 8ull, 256ull, 4ull, 0ull, &r));
+    assert(!r.use_null_page && !r.needs_staging && r.desc_vk_offset == 0ull && r.bias_bytes == 8u &&
+           r.desc_range == 256ull);
+    assert(gm_storage_buf_rebase(12ull, 0ull, 256ull, 4ull, 0ull, &r));
+    assert(!r.use_null_page && r.needs_staging && r.desc_vk_offset == 0ull && r.bias_bytes == 12u &&
+           r.desc_range == 268ull);
+    assert(gm_storage_buf_rebase(0ull, 20ull, 256ull, 24ull, 0ull, &r));
+    assert(!r.use_null_page && !r.needs_staging && r.desc_vk_offset == 0ull && r.bias_bytes == 20u &&
+           r.desc_range == 256ull);
 
     /* Empty buffer or bind_offset >= buf_len routes cleanly to null-page dummy buffer. */
     assert(gm_storage_buf_rebase(0ull, 0ull, 0ull, 16ull, 0ull, &r) && r.use_null_page && r.bias_bytes == 0u);

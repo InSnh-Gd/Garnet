@@ -1030,7 +1030,7 @@ static BOOL gm_v4_fill_set0_desc_buf_slice_ex(id dev,
                 if (gm_storage_buf_rebase(vkBase,
                                           slots->bufs[b->slot_index].offset,
                                           slots->bufs[b->slot_index].length,
-                                          align, maxR, &reb) && !reb.use_null_page && !reb.needs_staging) {
+                                          align, maxR, &reb) && !reb.use_null_page) {
                     const uint64_t bufEnd = vkBase + slots->bufs[b->slot_index].length;
                     const uint64_t remLen = (reb.desc_vk_offset < bufEnd) ? (bufEnd - reb.desc_vk_offset) : 0ull;
                     const uint64_t effRng = reb.desc_range ? reb.desc_range : remLen;
@@ -1246,7 +1246,7 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, 
                 if (gm_storage_buf_rebase(slots->bufs[b->slot_index].vk_offset,
                                           slots->bufs[b->slot_index].offset,
                                           slots->bufs[b->slot_index].length,
-                                          align, maxR, &reb) && !reb.use_null_page && !reb.needs_staging) {
+                                          align, maxR, &reb) && !reb.use_null_page) {
                     vkb = slots->bufs[b->slot_index].vk_buf;
                     off = (VkDeviceSize)reb.desc_vk_offset;
                     rng = reb.desc_range ? (VkDeviceSize)reb.desc_range : VK_WHOLE_SIZE;
@@ -1678,18 +1678,17 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(RDNA4CommandBuffer *cb, id dev, VkComman
                         ? (uint64_t)[st->buf[b->slot_index].b rdna4VkOffset] : 0ull;
                     const uint64_t mOff = st->buf[b->slot_index].off;
                     const uint64_t len = st->buf[b->slot_index].len;
-                    const uint64_t align = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
-                        ? (RDNA4R.lim.minUniformBufferOffsetAlignment ?: 16ull)
-                        : (RDNA4R.lim.minStorageBufferOffsetAlignment ?: 4ull);
                     const uint64_t maxR = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
                         ? (RDNA4R.lim.maxUniformBufferRange ?: 0ull)
                         : (RDNA4R.lim.maxStorageBufferRange ?: 0ull);
-                    gm_storage_buf_rebase_t reb;
-                    if (gm_storage_buf_rebase(vkBase, mOff, len, align, maxR, &reb) &&
-                        !reb.use_null_page && !reb.needs_staging) {
+                    /* Legacy Set-0 binder has no residual push-constant channel: keep exact
+                     * vkBase + mOff for valid in-bounds buffers and route empty/OOB to dummyVk. */
+                    if (len > 0ull && mOff < len && mOff <= UINT64_MAX - vkBase) {
+                        uint64_t rem = len - mOff;
+                        if (maxR > 0ull && rem > maxR) rem = maxR;
                         vkb = sb;
-                        off = (VkDeviceSize)reb.desc_vk_offset;
-                        rng = reb.desc_range ? (VkDeviceSize)reb.desc_range : VK_WHOLE_SIZE;
+                        off = (VkDeviceSize)(vkBase + mOff);
+                        rng = rem ? (VkDeviceSize)rem : VK_WHOLE_SIZE;
                     }
                 }
             }

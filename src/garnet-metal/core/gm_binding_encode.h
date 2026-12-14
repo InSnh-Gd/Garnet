@@ -137,7 +137,10 @@ GM_HOT void gm_pack_v4_stage_inputs(const gm_stage_slots_t *st,
                                     rdna4x_v4_stage_inputs_t *out);
 
 /* Rebased Vulkan buffer descriptor window for storage/uniform bindings with
- * unaligned Metal byte offsets (e.g. Photoshop compute passes) and null/empty guards. */
+ * unaligned Metal byte offsets and null/empty guards.
+ * Clamps alignment to at least 16 bytes for ABI v4 Set-0 residual parity;
+ * needs_staging notes when desc_vk_offset backs up below vk_base (still valid
+ * inside 4 KiB-aligned host-imported VkBuffers covering [0..hostSpan)). */
 typedef struct {
     uint64_t desc_vk_offset;
     uint64_t desc_range;

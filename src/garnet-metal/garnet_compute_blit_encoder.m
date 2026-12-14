@@ -101,9 +101,9 @@ static void gm_compute_fill_buf_residuals(const rdna4x_v4_bind_plan_t *plan,
     memset(outRes, 0, 31u * sizeof(uint32_t));
     if (!plan || !slots) return;
     const uint64_t minUboAlign  = RDNA4R.lim.minUniformBufferOffsetAlignment ?: 16ull;
-    const uint64_t minSsboAlign = RDNA4R.lim.minStorageBufferOffsetAlignment ?: 4ull;
-    const uint64_t maxUboRange  = RDNA4R.lim.maxUniformBufferRange ?: 65536ull;
-    const uint64_t maxSsboRange = RDNA4R.lim.maxStorageBufferRange ?: UINT64_MAX;
+    const uint64_t minSsboAlign = RDNA4R.lim.minStorageBufferOffsetAlignment ?: 16ull;
+    const uint64_t maxUboRange  = RDNA4R.lim.maxUniformBufferRange ?: 0ull;
+    const uint64_t maxSsboRange = RDNA4R.lim.maxStorageBufferRange ?: 0ull;
     for (uint32_t i = 0u; i < plan->nset0; ++i) {
         const rdna4x_v4_set0_binding_t *b = &plan->set0[i];
         if (b->slot_stage != RDNA4X_V4_STAGE_KERNEL || b->slot_index >= 31u) continue;
@@ -117,7 +117,7 @@ static void gm_compute_fill_buf_residuals(const rdna4x_v4_bind_plan_t *plan,
             if (gm_storage_buf_rebase(slots->bufs[b->slot_index].vk_offset,
                                       slots->bufs[b->slot_index].offset,
                                       slots->bufs[b->slot_index].length,
-                                      align, maxR, &reb) && !reb.use_null_page && !reb.needs_staging) {
+                                      align, maxR, &reb) && !reb.use_null_page) {
                 residual = reb.bias_bytes;
             }
         }
