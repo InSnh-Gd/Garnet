@@ -2945,6 +2945,7 @@ static BOOL gm_buf_tex_linear_imported_enabled(void) {
         _parentBuf = buf;
         _bufOff = offset;
         _bufBpr = bpr;
+        _hostReadOnly = buf->_hostReadOnly;
         if (buf->_hasManaged) {
             /* Pin Managed backing before binding a permanent VkBufferView so backing never migrates. */
             (void)gm_managed_pin_bda(&RDNA4R.managedMgr, &buf->_managed, GM_BDA_PIN_TEXEL_BUFFER);

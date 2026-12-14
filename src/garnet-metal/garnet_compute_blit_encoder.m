@@ -797,7 +797,7 @@ static BOOL gm_try_mps_conv_wmma(const garnet_mps_wmma_kernel_info_t *kinfo,
                 _pm4Fallback = YES;
             }
         }
-        if (root && root->_parentBuf && ![root rdna4IsTexel]) {
+        if (root && gm_tex_parent_buf_should_touch_managed(root->_parentBuf != nil)) {
             [_cb rdna4TouchManaged:root->_parentBuf];
         }
         if (gm_tex_incompatible_with_async_compute(t)) {
@@ -1284,10 +1284,17 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
                 if ([t rdna4IsDisp]) [_cb rdna4DispNote:t bits:RDNA4DF_W_COMPUTE pso:realPso];
                 RDNA4Texture *root = t;
                 while (root && root->_parentTex) root = root->_parentTex;
-                if (root && root->_parentBuf && ![root rdna4IsTexel] && !root->_hostReadOnly) {
-                    if (gm_tex_is_buf_linear(root)) {
+                if (root && root->_parentBuf) {
+                    const BOOL parentRo = root->_hostReadOnly || root->_parentBuf->_hostReadOnly;
+                    const gm_buf_tex_write_action_t wa = gm_tex_parent_buf_write_action(
+                        true,
+                        gm_tex_is_buf_linear(root) ? true : false,
+                        [root rdna4IsTexel] ? true : false,
+                        parentRo ? true : false);
+                    if (wa == GM_BUF_TEX_WRITE_DIRECT_BUF) {
                         [root->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
-                    } else {
+                        [_cb rdna4TouchManaged:root->_parentBuf];
+                    } else if (wa == GM_BUF_TEX_WRITE_STAGE_IMG) {
                         if (!_bufTexDirty) _bufTexDirty = [NSMutableArray array];
                         if (![_bufTexDirty containsObject:root]) [_bufTexDirty addObject:root];
                     }
@@ -2153,6 +2160,13 @@ static VkImageAspectFlags gm_blit_aspect(const RDNA4Fmt *f, MTLBlitOption option
     return f ? f->copyAspect : VK_IMAGE_ASPECT_COLOR_BIT;
 }
 
+static VkImageAspectFlags gm_blit_aspect_tex(RDNA4Texture *tex, const RDNA4Fmt *f, MTLBlitOption options) {
+    if (options & MTLBlitOptionDepthFromDepthStencil) return VK_IMAGE_ASPECT_DEPTH_BIT;
+    if (options & MTLBlitOptionStencilFromDepthStencil) return VK_IMAGE_ASPECT_STENCIL_BIT;
+    if (tex && tex->_pf == MTLPixelFormatX32_Stencil8) return VK_IMAGE_ASPECT_STENCIL_BIT;
+    return f ? f->copyAspect : VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
 static BOOL gm_sdma_blit_env_disabled(void) {
     static BOOL s_disabled = YES;
     static dispatch_once_t once;
@@ -2365,7 +2379,7 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     {
         RDNA4Texture *sroot = st;
         while (sroot && sroot->_parentTex) sroot = sroot->_parentTex;
-        if (sroot && sroot->_parentBuf && ![sroot rdna4IsTexel]) {
+        if (sroot && gm_tex_parent_buf_should_touch_managed(sroot->_parentBuf != nil)) {
             [_cb rdna4TouchManaged:sroot->_parentBuf];
         }
     }
@@ -2425,6 +2439,72 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         [_cb rdna4Fail:rdna4_err(67, @"read-only NoCopy texture-to-texture destination rejected")];
         return;
     }
+    RDNA4Texture *sroot = st;
+    while (sroot->_parentTex) sroot = sroot->_parentTex;
+    RDNA4Texture *droot = dt;
+    while (droot->_parentTex) droot = droot->_parentTex;
+    const RDNA4Fmt *sf = st->_fmt ?: rdna4_fmt(st->_pf);
+    const RDNA4Fmt *df = dt->_fmt ?: rdna4_fmt(dt->_pf);
+    const VkImageAspectFlags srcCopyAspect = gm_blit_aspect_tex(st, sf, options);
+    const VkImageAspectFlags dstCopyAspect = gm_blit_aspect_tex(dt, df, options);
+    const VkImageAspectFlags srcValidAspects =
+        (st->_isView && st->_pf == MTLPixelFormatX32_Stencil8)
+            ? VK_IMAGE_ASPECT_STENCIL_BIT
+            : (sf ? sf->barrierAspect : st->_aspects);
+    const VkImageAspectFlags dstValidAspects =
+        (dt->_isView && dt->_pf == MTLPixelFormatX32_Stencil8)
+            ? VK_IMAGE_ASPECT_STENCIL_BIT
+            : (df ? df->barrierAspect : dt->_aspects);
+    const gm_blit_copy_image_params_t cp = {
+        .src_has_image       = (st->_img != VK_NULL_HANDLE),
+        .dst_has_image       = (dt->_img != VK_NULL_HANDLE),
+        .src_is_texel        = ([st rdna4IsTexel] || [sroot rdna4IsTexel]) ? true : false,
+        .dst_is_texel        = ([dt rdna4IsTexel] || [droot rdna4IsTexel]) ? true : false,
+        .src_vk_fmt          = sf ? sf->vk : VK_FORMAT_UNDEFINED,
+        .dst_vk_fmt          = df ? df->vk : VK_FORMAT_UNDEFINED,
+        .src_valid_aspects   = srcValidAspects,
+        .dst_valid_aspects   = dstValidAspects,
+        .src_copy_aspect     = srcCopyAspect,
+        .dst_copy_aspect     = dstCopyAspect,
+        .src_bytes_per_block = sf ? sf->bpp : 0u,
+        .dst_bytes_per_block = df ? df->bpp : 0u,
+        .src_block_dim       = (sf && sf->blockDim) ? sf->blockDim : 1u,
+        .dst_block_dim       = (df && df->blockDim) ? df->blockDim : 1u,
+        .src_samples         = (uint32_t)(st->_samples ?: 1u),
+        .dst_samples         = (uint32_t)(dt->_samples ?: 1u),
+        .src_width           = (uint32_t)st->_w,
+        .src_height          = (uint32_t)st->_h,
+        .src_depth           = (uint32_t)st->_d,
+        .src_mips            = (uint32_t)st->_mips,
+        .src_layers          = (uint32_t)(st->_arr ?: 1u),
+        .src_parent_level    = (uint32_t)st->_parentLevel,
+        .src_parent_slice    = (uint32_t)st->_parentSlice,
+        .src_root_mips       = (uint32_t)sroot->_mips,
+        .src_root_layers     = (uint32_t)(sroot->_arr ?: 1u),
+        .dst_width           = (uint32_t)dt->_w,
+        .dst_height          = (uint32_t)dt->_h,
+        .dst_depth           = (uint32_t)dt->_d,
+        .dst_mips            = (uint32_t)dt->_mips,
+        .dst_layers          = (uint32_t)(dt->_arr ?: 1u),
+        .dst_parent_level    = (uint32_t)dt->_parentLevel,
+        .dst_parent_slice    = (uint32_t)dt->_parentSlice,
+        .dst_root_mips       = (uint32_t)droot->_mips,
+        .dst_root_layers     = (uint32_t)(droot->_arr ?: 1u),
+        .src_slice           = (uint64_t)sSlice,
+        .src_level           = (uint64_t)sLevel,
+        .src_ox              = (uint64_t)sOrigin.x,
+        .src_oy              = (uint64_t)sOrigin.y,
+        .src_oz              = (uint64_t)sOrigin.z,
+        .dst_slice           = (uint64_t)dSlice,
+        .dst_level           = (uint64_t)dLevel,
+        .dst_ox              = (uint64_t)dOrigin.x,
+        .dst_oy              = (uint64_t)dOrigin.y,
+        .dst_oz              = (uint64_t)dOrigin.z,
+        .ext_w               = (uint64_t)size.width,
+        .ext_h               = (uint64_t)size.height,
+        .ext_d               = (uint64_t)size.depth,
+    };
+    if (!gm_blit_copy_image_compatible(&cp)) return;
     [_cb rdna4Retain:st];
     [_cb rdna4Retain:dt];
     if (gm_tex_incompatible_with_async_compute(st) || gm_tex_incompatible_with_async_compute(dt)) {
@@ -2432,26 +2512,26 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     }
     [_cb rdna4IOWritten:dt];
     if ([dt rdna4IsDisp]) [_cb rdna4DispNote:dt bits:RDNA4DF_W_BLIT pso:nil];
-    RDNA4Texture *droot = dt;
-    while (droot->_parentTex) droot = droot->_parentTex;
     {
-        RDNA4Texture *sroot = st;
-        while (sroot && sroot->_parentTex) sroot = sroot->_parentTex;
-        if (sroot && sroot->_parentBuf && ![sroot rdna4IsTexel]) {
+        if (gm_tex_parent_buf_should_touch_managed(sroot->_parentBuf != nil)) {
             [_cb rdna4TouchManaged:sroot->_parentBuf];
         }
-        if (droot->_parentBuf && ![droot rdna4IsTexel] && !droot->_hostReadOnly) {
-            if (gm_tex_is_buf_linear(droot)) {
+        if (droot->_parentBuf) {
+            const BOOL dParentRo = droot->_hostReadOnly || droot->_parentBuf->_hostReadOnly;
+            const gm_buf_tex_write_action_t wa = gm_tex_parent_buf_write_action(
+                true,
+                gm_tex_is_buf_linear(droot) ? true : false,
+                [droot rdna4IsTexel] ? true : false,
+                dParentRo ? true : false);
+            if (wa == GM_BUF_TEX_WRITE_DIRECT_BUF) {
                 [droot->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
                 [_cb rdna4TouchManaged:droot->_parentBuf];
-            } else {
+            } else if (wa == GM_BUF_TEX_WRITE_STAGE_IMG) {
                 if (!_bufTexDirty) _bufTexDirty = [NSMutableArray array];
                 if (![_bufTexDirty containsObject:droot]) [_bufTexDirty addObject:droot];
             }
         }
     }
-    const RDNA4Fmt *sf = rdna4_fmt(st->_pf);
-    const RDNA4Fmt *df = rdna4_fmt(dt->_pf);
     [_cb rdna4TouchLinearTexture:st];
     [_cb rdna4TouchLinearTexture:dt];
     gm_cb_attach_shadow_tex_wait(_cb, st,
@@ -2478,11 +2558,11 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         if (!sameImg) rdna4_tex_to(_vkCmd, dt, dstSem);
     }
     VkImageCopy ic = {
-        .srcSubresource = { gm_blit_aspect(sf, options), (uint32_t)(sLevel + st->_parentLevel), (uint32_t)(sSlice + st->_parentSlice), 1u },
+        .srcSubresource = { srcCopyAspect, (uint32_t)(sLevel + st->_parentLevel), (uint32_t)(sSlice + st->_parentSlice), 1u },
         .srcOffset = { (int32_t)sOrigin.x, (int32_t)sOrigin.y, (int32_t)sOrigin.z },
-        .dstSubresource = { gm_blit_aspect(df, options), (uint32_t)(dLevel + dt->_parentLevel), (uint32_t)(dSlice + dt->_parentSlice), 1u },
+        .dstSubresource = { dstCopyAspect, (uint32_t)(dLevel + dt->_parentLevel), (uint32_t)(dSlice + dt->_parentSlice), 1u },
         .dstOffset = { (int32_t)dOrigin.x, (int32_t)dOrigin.y, (int32_t)dOrigin.z },
-        .extent = { (uint32_t)(size.width ?: 1), (uint32_t)(size.height ?: 1), (uint32_t)(size.depth ?: 1) },
+        .extent = { (uint32_t)size.width, (uint32_t)size.height, (uint32_t)size.depth },
     };
     if (RDNA4R.coreDev.vk.cmd_copy_image) {
         [self rdna4EmitIntraBlitBarrierIfNeeded];
@@ -2508,11 +2588,20 @@ static BOOL gm_sdma_blit_env_disabled(void) {
              sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount {
     RDNA4Texture *st = [src isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)src : nil;
     RDNA4Texture *dt = [dst isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)dst : nil;
-    if (!st || !dt || !sliceCount || !levelCount) return;
+    if (!st || !dt || st->_img == VK_NULL_HANDLE || dt->_img == VK_NULL_HANDLE) return;
+    if (!gm_blit_subresource_range_ok(
+            (uint64_t)sSlice, (uint64_t)sLevel, (uint64_t)dSlice, (uint64_t)dLevel,
+            (uint64_t)sliceCount, (uint64_t)levelCount,
+            (uint32_t)(st->_arr ?: 1u), (uint32_t)st->_mips,
+            (uint32_t)(dt->_arr ?: 1u), (uint32_t)dt->_mips)) {
+        return;
+    }
     for (NSUInteger sl = 0; sl < sliceCount; ++sl) {
         for (NSUInteger lv = 0; lv < levelCount; ++lv) {
             NSUInteger srcMip = sLevel + lv;
-            MTLSize sz = MTLSizeMake((st->_w >> srcMip) ?: 1, (st->_h >> srcMip) ?: 1, (st->_d >> srcMip) ?: 1);
+            MTLSize sz = MTLSizeMake((srcMip < 32u && (st->_w >> srcMip)) ? (st->_w >> srcMip) : 1u,
+                                     (srcMip < 32u && (st->_h >> srcMip)) ? (st->_h >> srcMip) : 1u,
+                                     (srcMip < 32u && (st->_d >> srcMip)) ? (st->_d >> srcMip) : 1u);
             [self copyFromTexture:src sourceSlice:(sSlice + sl) sourceLevel:srcMip
                      sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:sz
                         toTexture:dst destinationSlice:(dSlice + sl) destinationLevel:(dLevel + lv)
@@ -2524,12 +2613,22 @@ static BOOL gm_sdma_blit_env_disabled(void) {
 - (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst {
     RDNA4Texture *st = [src isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)src : nil;
     RDNA4Texture *dt = [dst isKindOfClass:RDNA4Texture.class] ? (RDNA4Texture *)dst : nil;
-    if (!st || !dt) return;
-    NSUInteger mips = st->_mips < dt->_mips ? st->_mips : dt->_mips;
-    NSUInteger arr = st->_arr < dt->_arr ? st->_arr : dt->_arr;
-    [self copyFromTexture:src sourceSlice:0 sourceLevel:0
-                toTexture:dst destinationSlice:0 destinationLevel:0
-               sliceCount:arr levelCount:mips];
+    if (!st || !dt || st->_img == VK_NULL_HANDLE || dt->_img == VK_NULL_HANDLE) return;
+    const RDNA4Fmt *sf = st->_fmt ?: rdna4_fmt(st->_pf);
+    const RDNA4Fmt *df = dt->_fmt ?: rdna4_fmt(dt->_pf);
+    if (!sf || !df) return;
+    gm_blit_whole_copy_plan_t plan;
+    if (!gm_blit_whole_copy_plan(
+            (uint32_t)st->_w, (uint32_t)st->_h, (uint32_t)st->_d,
+            (uint32_t)st->_mips, (uint32_t)(st->_arr ?: 1u), sf->blockDim ?: 1u,
+            (uint32_t)dt->_w, (uint32_t)dt->_h, (uint32_t)dt->_d,
+            (uint32_t)dt->_mips, (uint32_t)(dt->_arr ?: 1u), df->blockDim ?: 1u,
+            &plan)) {
+        return;
+    }
+    [self copyFromTexture:src sourceSlice:0 sourceLevel:plan.src_base_level
+                toTexture:dst destinationSlice:0 destinationLevel:plan.dst_base_level
+               sliceCount:plan.slice_count levelCount:plan.level_count];
 }
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)tex {

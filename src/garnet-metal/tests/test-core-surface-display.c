@@ -9,6 +9,8 @@
 #include "mock_vk_device.h"
 #include "core/gm_surface_display.h"
 #include "core/gm_ioaccel_vram_cache.h"
+#include "core/gm_managed_lifecycle.h"
+#include "core/gm_command_sched.h"
 #include "garnet_managed_dirty.h"
 
 #include <assert.h>
@@ -2279,6 +2281,301 @@ static void test_wait_scheduled_decoupling_ex(void) {
     assert(gm_ioaccel_vram_import_gpu_writable(1u << 2));
 }
 
+static char *read_text_file_alloc(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz < 0 || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
+    char *buf = (char *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t nr = fread(buf, 1u, (size_t)sz, fp);
+    fclose(fp);
+    buf[nr] = '\0';
+    return buf;
+}
+
+static void test_managed_parent_buf_view_and_texel_write_policy(void) {
+    /* Pure policy classification for buffer-backed roots, texture views, and texel buffers. */
+    assert(gm_tex_parent_buf_write_action(false, false, false, false) == GM_BUF_TEX_WRITE_NONE);
+    assert(gm_tex_parent_buf_write_action(false, true,  false, false) == GM_BUF_TEX_WRITE_NONE);
+    assert(gm_tex_parent_buf_write_action(false, false, true,  false) == GM_BUF_TEX_WRITE_NONE);
+    assert(!gm_tex_parent_buf_should_touch_managed(false));
+
+    /* Read-only backing buffers must never be dirtied by any view/texel write path. */
+    assert(gm_tex_parent_buf_write_action(true, true,  false, true) == GM_BUF_TEX_WRITE_NONE);
+    assert(gm_tex_parent_buf_write_action(true, false, true,  true) == GM_BUF_TEX_WRITE_NONE);
+    assert(gm_tex_parent_buf_write_action(true, false, false, true) == GM_BUF_TEX_WRITE_NONE);
+
+    /* Direct buffer-memory views (linear alias or texel buffer) write parentBuf directly. */
+    assert(gm_tex_parent_buf_write_action(true, true,  false, false) == GM_BUF_TEX_WRITE_DIRECT_BUF);
+    assert(gm_tex_parent_buf_write_action(true, false, true,  false) == GM_BUF_TEX_WRITE_DIRECT_BUF);
+    assert(gm_tex_parent_buf_write_action(true, true,  true,  false) == GM_BUF_TEX_WRITE_DIRECT_BUF);
+    assert(gm_tex_parent_buf_should_touch_managed(true));
+
+    /* Non-linear, non-texel fallback OPTIMAL images use deferred image->buffer writeback. */
+    assert(gm_tex_parent_buf_write_action(true, false, false, false) == GM_BUF_TEX_WRITE_STAGE_IMG);
+
+    /* Behavioral check: Managed dual VRAM buffer written via a texel buffer or linear view
+     * gets vram_dirty_for_host=true and is registered in the CB touched-managed set. */
+    mock_vk_state_t mock;
+    mock_vk_init(&mock);
+    mock_vk_bind_current(&mock);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mock, &plat);
+
+    gm_vk_device_t vkd;
+    assert(gm_vk_device_open(&vkd, &vk, &plat, false) == VK_SUCCESS);
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &vkd, 64ull << 20);
+    gm_managed_mgr_t mgr;
+    gm_managed_mgr_init(&mgr, &vkd, &pool, 8ull << 30);
+
+    gm_managed_buf_t texel_buf;
+    assert(gm_managed_buf_create(&mgr, 128ull << 10, false, NULL, &texel_buf) == VK_SUCCESS);
+    assert(gm_managed_pin_bda(&mgr, &texel_buf, GM_BDA_PIN_TEXEL_BUFFER) != 0ull);
+    assert(texel_buf.managed_dual && !texel_buf.vram_dirty_for_host);
+
+    gm_cb_state_t cb;
+    gm_cb_state_init(&cb, 1u, VK_NULL_HANDLE);
+    if (gm_tex_parent_buf_write_action(true, false, true, false) == GM_BUF_TEX_WRITE_DIRECT_BUF) {
+        (void)gm_managed_on_pre_encode_touch(&mgr, &texel_buf, true, false, 2000u);
+        gm_cb_touch_managed(&cb, &texel_buf);
+    }
+    assert(texel_buf.vram_dirty_for_host == true);
+    assert(cb.touched_count == 1u && cb.touched_inline[0] == &texel_buf);
+
+    gm_cb_state_destroy(&cb);
+    gm_managed_buf_destroy(&mgr, &texel_buf, 1u);
+    gm_managed_mgr_destroy(&mgr);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&vkd);
+
+    /* Production ObjC source wiring invariants (paths relative to src/garnet-metal/tests). */
+    char *cb_src = read_text_file_alloc("../garnet_command_buffer.m");
+    if (!cb_src) cb_src = read_text_file_alloc("src/garnet-metal/garnet_command_buffer.m");
+    assert(cb_src != NULL);
+    const char *iow_fn = strstr(cb_src, "- (void)rdna4IOWritten:(RDNA4Texture *)t skipIoAccelPageon:(BOOL)skipPageon");
+    assert(iow_fn != NULL);
+    const char *iow_end = strstr(iow_fn, "\n}\n");
+    assert(iow_end != NULL);
+    const size_t iow_len = (size_t)(iow_end - iow_fn);
+    char *iow_body = (char *)malloc(iow_len + 1u);
+    assert(iow_body != NULL);
+    memcpy(iow_body, iow_fn, iow_len);
+    iow_body[iow_len] = '\0';
+    assert(strstr(iow_body, "while (t->_parentTex) t = t->_parentTex;") != NULL);
+    assert(strstr(iow_body, "t.rootResource isKindOfClass:RDNA4Texture.class") == NULL);
+    assert(strstr(iow_body, "gm_tex_parent_buf_write_action(") != NULL);
+    assert(strstr(iow_body, "[t rdna4IsTexel]") != NULL);
+    free(iow_body);
+    free(cb_src);
+
+    char *enc_src = read_text_file_alloc("../garnet_compute_blit_encoder.m");
+    if (!enc_src) enc_src = read_text_file_alloc("src/garnet-metal/garnet_compute_blit_encoder.m");
+    assert(enc_src != NULL);
+    assert(strstr(enc_src, "gm_tex_parent_buf_should_touch_managed(") != NULL);
+    assert(strstr(enc_src, "gm_tex_parent_buf_write_action(") != NULL);
+    assert(strstr(enc_src, "gm_blit_copy_image_compatible(&cp)") != NULL);
+    assert(strstr(enc_src, "gm_blit_subresource_range_ok(") != NULL);
+    assert(strstr(enc_src, "gm_blit_whole_copy_plan(") != NULL);
+    free(enc_src);
+}
+
+static gm_blit_copy_image_params_t make_valid_rgba8_copy(uint32_t w, uint32_t h, uint32_t mips, uint32_t layers) {
+    gm_blit_copy_image_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.src_has_image       = true;
+    p.dst_has_image       = true;
+    p.src_vk_fmt          = VK_FORMAT_R8G8B8A8_UNORM;
+    p.dst_vk_fmt          = VK_FORMAT_R8G8B8A8_UNORM;
+    p.src_valid_aspects   = VK_IMAGE_ASPECT_COLOR_BIT;
+    p.dst_valid_aspects   = VK_IMAGE_ASPECT_COLOR_BIT;
+    p.src_copy_aspect     = VK_IMAGE_ASPECT_COLOR_BIT;
+    p.dst_copy_aspect     = VK_IMAGE_ASPECT_COLOR_BIT;
+    p.src_bytes_per_block = 4u;
+    p.dst_bytes_per_block = 4u;
+    p.src_block_dim       = 1u;
+    p.dst_block_dim       = 1u;
+    p.src_samples         = 1u;
+    p.dst_samples         = 1u;
+    p.src_width           = w;
+    p.src_height          = h;
+    p.src_depth           = 1u;
+    p.src_mips            = mips;
+    p.src_layers          = layers;
+    p.src_root_mips       = mips;
+    p.src_root_layers     = layers;
+    p.dst_width           = w;
+    p.dst_height          = h;
+    p.dst_depth           = 1u;
+    p.dst_mips            = mips;
+    p.dst_layers          = layers;
+    p.dst_root_mips       = mips;
+    p.dst_root_layers     = layers;
+    p.ext_w               = w;
+    p.ext_h               = h;
+    p.ext_d               = 1u;
+    return p;
+}
+
+static void test_blit_copy_image_compatible_and_whole_plan(void) {
+    /* 1. Valid baseline uncompressed color copy passes. */
+    gm_blit_copy_image_params_t p = make_valid_rgba8_copy(64u, 32u, 4u, 2u);
+    assert(gm_blit_copy_image_compatible(&p));
+
+    /* 2. Null params, null VkImage handles, and texel buffers fail closed. */
+    assert(!gm_blit_copy_image_compatible(NULL));
+    p = make_valid_rgba8_copy(64u, 32u, 1u, 1u); p.src_has_image = false;
+    assert(!gm_blit_copy_image_compatible(&p));
+    p = make_valid_rgba8_copy(64u, 32u, 1u, 1u); p.dst_has_image = false;
+    assert(!gm_blit_copy_image_compatible(&p));
+    p = make_valid_rgba8_copy(64u, 32u, 1u, 1u); p.src_is_texel = true;
+    assert(!gm_blit_copy_image_compatible(&p));
+    p = make_valid_rgba8_copy(64u, 32u, 1u, 1u); p.dst_is_texel = true;
+    assert(!gm_blit_copy_image_compatible(&p));
+
+    /* 3. Undefined format / zero block metadata fail closed. */
+    p = make_valid_rgba8_copy(64u, 32u, 1u, 1u); p.src_vk_fmt = VK_FORMAT_UNDEFINED;
+    assert(!gm_blit_copy_image_compatible(&p));
+    p = make_valid_rgba8_copy(64u, 32u, 1u, 1u); p.dst_bytes_per_block = 0u;
+    assert(!gm_blit_copy_image_compatible(&p));
+    p = make_valid_rgba8_copy(64u, 32u, 1u, 1u); p.src_block_dim = 0u;
+    assert(!gm_blit_copy_image_compatible(&p));
+
+    /* 4. Sample count mismatch rejected; matching MSAA allowed. */
+    p = make_valid_rgba8_copy(64u, 32u, 1u, 1u); p.src_samples = 4u; p.dst_samples = 1u;
+    assert(!gm_blit_copy_image_compatible(&p));
+    p.dst_samples = 4u;
+    assert(gm_blit_copy_image_compatible(&p));
+
+    /* 5. Aspect mismatch (color vs depth, depth vs stencil, invalid aspect option) rejected. */
+    p = make_valid_rgba8_copy(64u, 32u, 1u, 1u);
+    p.dst_vk_fmt = VK_FORMAT_D32_SFLOAT;
+    p.dst_valid_aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+    p.dst_copy_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    assert(!gm_blit_copy_image_compatible(&p));
+
+    /* Requesting stencil aspect from depth-only texture fails closed. */
+    p = make_valid_rgba8_copy(64u, 32u, 1u, 1u);
+    p.src_vk_fmt = VK_FORMAT_D32_SFLOAT;
+    p.dst_vk_fmt = VK_FORMAT_D32_SFLOAT;
+    p.src_valid_aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+    p.dst_valid_aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+    p.src_copy_aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+    p.dst_copy_aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+    assert(!gm_blit_copy_image_compatible(&p));
+
+    /* Matching depth/stencil VkFormat passes for depth or stencil aspect; mismatched D32 vs D32S8 rejected. */
+    p = make_valid_rgba8_copy(64u, 32u, 1u, 1u);
+    p.src_vk_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    p.dst_vk_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    p.src_valid_aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    p.dst_valid_aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    p.src_copy_aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+    p.dst_copy_aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+    p.src_bytes_per_block = 8u;
+    p.dst_bytes_per_block = 8u;
+    assert(gm_blit_copy_image_compatible(&p));
+    p.dst_vk_fmt = VK_FORMAT_D32_SFLOAT;
+    p.dst_valid_aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+    p.src_copy_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    p.dst_copy_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    assert(!gm_blit_copy_image_compatible(&p));
+
+    /* 6. Color format block-byte compatibility: same bpp allowed, mismatched bpp rejected. */
+    p = make_valid_rgba8_copy(64u, 32u, 1u, 1u);
+    p.dst_vk_fmt = VK_FORMAT_B8G8R8A8_SRGB;
+    assert(gm_blit_copy_image_compatible(&p));
+    p.dst_vk_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+    p.dst_bytes_per_block = 8u;
+    assert(!gm_blit_copy_image_compatible(&p));
+
+    /* 7. Compressed <-> compressed and compressed <-> uncompressed copies. */
+    p = make_valid_rgba8_copy(16u, 16u, 5u, 1u);
+    p.src_vk_fmt = VK_FORMAT_BC7_UNORM_BLOCK;
+    p.dst_vk_fmt = VK_FORMAT_BC7_SRGB_BLOCK;
+    p.src_bytes_per_block = 16u; p.dst_bytes_per_block = 16u;
+    p.src_block_dim = 4u; p.dst_block_dim = 4u;
+    assert(gm_blit_copy_image_compatible(&p));
+    /* Unaligned compressed origin rejected. */
+    p.src_ox = 2u; p.ext_w = 8u;
+    assert(!gm_blit_copy_image_compatible(&p));
+    /* BC7 16x16 (4x4 blocks) -> RGBA32Uint 4x4 (16B/px) passes; -> 2x2 OOB fails. */
+    p = make_valid_rgba8_copy(16u, 16u, 1u, 1u);
+    p.src_vk_fmt = VK_FORMAT_BC7_UNORM_BLOCK;
+    p.dst_vk_fmt = VK_FORMAT_R32G32B32A32_UINT;
+    p.src_bytes_per_block = 16u; p.dst_bytes_per_block = 16u;
+    p.src_block_dim = 4u; p.dst_block_dim = 1u;
+    p.dst_width = 4u; p.dst_height = 4u;
+    assert(gm_blit_copy_image_compatible(&p));
+    p.dst_width = 2u; p.dst_height = 2u;
+    assert(!gm_blit_copy_image_compatible(&p));
+    /* RGBA32Uint 1x1 -> BC7 2x2 tail mip (1 block rounded up to 4x4) passes. */
+    p = make_valid_rgba8_copy(1u, 1u, 1u, 1u);
+    p.src_vk_fmt = VK_FORMAT_R32G32B32A32_UINT;
+    p.dst_vk_fmt = VK_FORMAT_BC7_UNORM_BLOCK;
+    p.src_bytes_per_block = 16u; p.dst_bytes_per_block = 16u;
+    p.src_block_dim = 1u; p.dst_block_dim = 4u;
+    p.dst_width = 2u; p.dst_height = 2u;
+    assert(gm_blit_copy_image_compatible(&p));
+
+    /* 8. OOB mip level, array slice, view parent bounds, extent, and UINT64_MAX overflow. */
+    p = make_valid_rgba8_copy(16u, 16u, 4u, 3u);
+    p.src_level = 4u;
+    assert(!gm_blit_copy_image_compatible(&p));
+    p = make_valid_rgba8_copy(16u, 16u, 4u, 3u);
+    p.dst_slice = 3u;
+    assert(!gm_blit_copy_image_compatible(&p));
+    /* Texture view with parentLevel=2, view mips=2 inside root_mips=4 passes at level=1, fails if root_mips=3. */
+    p = make_valid_rgba8_copy(4u, 4u, 2u, 1u);
+    p.src_parent_level = 2u; p.src_root_mips = 4u; p.src_level = 1u;
+    p.dst_width = 2u; p.dst_height = 2u; p.dst_mips = 1u; p.dst_root_mips = 1u;
+    p.ext_w = 2u; p.ext_h = 2u;
+    assert(gm_blit_copy_image_compatible(&p));
+    p.src_root_mips = 3u;
+    assert(!gm_blit_copy_image_compatible(&p));
+    /* OOB dst mip extent (copying 16x16 into 8x8 dst mip 0) rejected cleanly. */
+    p = make_valid_rgba8_copy(16u, 16u, 1u, 1u);
+    p.dst_width = 8u; p.dst_height = 8u;
+    assert(!gm_blit_copy_image_compatible(&p));
+    /* Overflow origin (NSUIntegerMax) and zero extent rejected cleanly. */
+    p = make_valid_rgba8_copy(16u, 16u, 1u, 1u);
+    p.src_ox = UINT64_MAX;
+    assert(!gm_blit_copy_image_compatible(&p));
+    p = make_valid_rgba8_copy(16u, 16u, 1u, 1u);
+    p.ext_w = 0u;
+    assert(!gm_blit_copy_image_compatible(&p));
+
+    /* 9. Subresource range guard prevents OOB and UINT64_MAX loop hangs. */
+    assert(gm_blit_subresource_range_ok(1u, 1u, 2u, 0u, 2u, 3u, 5u, 4u, 6u, 4u));
+    assert(!gm_blit_subresource_range_ok(0u, 0u, 0u, 0u, UINT64_MAX, 1u, 5u, 4u, 6u, 4u));
+    assert(!gm_blit_subresource_range_ok(4u, 0u, 0u, 0u, 2u, 1u, 5u, 4u, 6u, 4u));
+    assert(!gm_blit_subresource_range_ok(0u, 3u, 0u, 0u, 1u, 2u, 5u, 4u, 6u, 4u));
+    assert(!gm_blit_subresource_range_ok(0u, 0u, 0u, 0u, 0u, 1u, 5u, 4u, 6u, 4u));
+
+    /* 10. Whole-texture copy plan aligns same-size, upsize, and downsize pyramids; rejects mismatched sizes. */
+    gm_blit_whole_copy_plan_t plan;
+    assert(gm_blit_whole_copy_plan(8u, 8u, 1u, 4u, 5u, 1u, 8u, 8u, 1u, 4u, 6u, 1u, &plan));
+    assert(plan.src_base_level == 0u && plan.dst_base_level == 0u &&
+           plan.level_count == 4u && plan.slice_count == 5u);
+
+    /* Upsize: 8x8 (4 mips) -> 16x16 (5 mips) aligns to dst mip 1. */
+    assert(gm_blit_whole_copy_plan(8u, 8u, 1u, 4u, 2u, 1u, 16u, 16u, 1u, 5u, 2u, 1u, &plan));
+    assert(plan.src_base_level == 0u && plan.dst_base_level == 1u &&
+           plan.level_count == 4u && plan.slice_count == 2u);
+
+    /* Downsize: 16x16 (5 mips) -> 8x8 (4 mips) aligns to src mip 1. */
+    assert(gm_blit_whole_copy_plan(16u, 16u, 1u, 5u, 3u, 1u, 8u, 8u, 1u, 4u, 2u, 1u, &plan));
+    assert(plan.src_base_level == 1u && plan.dst_base_level == 0u &&
+           plan.level_count == 4u && plan.slice_count == 2u);
+
+    /* Incompatible single-mip dimensions (100x100 vs 64x64) fail closed. */
+    assert(!gm_blit_whole_copy_plan(100u, 100u, 1u, 1u, 1u, 1u, 64u, 64u, 1u, 1u, 1u, 1u, &plan));
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -2299,6 +2596,8 @@ int main(void) {
     test_ioaccel_vram_cache_staging_cache_and_import_preflight();
     test_ioaccel_vram_cache_hotfix_invariants();
     test_wait_scheduled_decoupling_ex();
+    test_managed_parent_buf_view_and_texel_write_policy();
+    test_blit_copy_image_compatible_and_whole_plan();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

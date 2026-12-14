@@ -122,8 +122,13 @@ GARNET_INTERNAL BOOL rdna4_ios_writeback_for_queue(VkCommandBuffer cmd, RDNA4Tex
     }
     if (![t rdna4IsIOS]) {
         RDNA4Texture *bt = root ?: t;
-        if ([bt rdna4BufLinear]) {
-            if ((forceSync || bt->_gpuDirty || t->_gpuDirty) && bt->_parentBuf && !bt->_hostReadOnly) {
+        if ([bt rdna4BufLinear] || [bt rdna4IsTexel]) {
+            const BOOL parentRo = bt->_hostReadOnly || (bt->_parentBuf && bt->_parentBuf->_hostReadOnly);
+            if ((forceSync || bt->_gpuDirty || t->_gpuDirty) &&
+                gm_tex_parent_buf_write_action(bt->_parentBuf != nil,
+                                               [bt rdna4BufLinear] ? true : false,
+                                               [bt rdna4IsTexel] ? true : false,
+                                               parentRo ? true : false) == GM_BUF_TEX_WRITE_DIRECT_BUF) {
                 [bt->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
             }
             bt->_gpuDirty = NO;
@@ -861,7 +866,12 @@ static inline void gm_cb_track_res_sync(RDNA4CommandBuffer *cb, id obj, BOOL isW
         RDNA4Texture *root = (RDNA4Texture *)obj;
         while (root->_parentTex) root = root->_parentTex;
         (void)gm_cb_res_sync_note(&cb->_resSyncList, &root->_resSync, isWrite ? true : false);
-        if (isWrite && [root rdna4BufLinear] && root->_parentBuf && !root->_hostReadOnly) {
+        const BOOL parentRo = root->_hostReadOnly || (root->_parentBuf && root->_parentBuf->_hostReadOnly);
+        if (isWrite && root->_parentBuf &&
+            gm_tex_parent_buf_write_action(true,
+                                           [root rdna4BufLinear] ? true : false,
+                                           [root rdna4IsTexel] ? true : false,
+                                           parentRo ? true : false) == GM_BUF_TEX_WRITE_DIRECT_BUF) {
             (void)gm_cb_res_sync_note(&cb->_resSyncList, &root->_parentBuf->_resSync, true);
         }
     }
@@ -1303,16 +1313,19 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 
 - (void)rdna4IOWritten:(RDNA4Texture *)t skipIoAccelPageon:(BOOL)skipPageon {
     if (!t) return;
-    if (t->_isView && [t.rootResource isKindOfClass:RDNA4Texture.class]) {
-        t = (RDNA4Texture *)t.rootResource;
-    }
+    /* Walk _parentTex directly: rootResource returns RDNA4Buffer for buffer-backed views. */
+    while (t->_parentTex) t = t->_parentTex;
     [self rdna4TouchLinearTexture:t skipIoAccelPageon:skipPageon];
-    if ([t rdna4BufLinear] && t->_parentBuf && !t->_hostReadOnly) {
+    const BOOL parentRo = t->_hostReadOnly || (t->_parentBuf && t->_parentBuf->_hostReadOnly);
+    if (t->_parentBuf &&
+        gm_tex_parent_buf_write_action(true,
+                                       [t rdna4BufLinear] ? true : false,
+                                       [t rdna4IsTexel] ? true : false,
+                                       parentRo ? true : false) == GM_BUF_TEX_WRITE_DIRECT_BUF) {
         [t->_parentBuf rdna4NotePreEncodeWrite:YES optimalTex:NO];
         [self rdna4TouchManaged:t->_parentBuf];
     }
     RDNA4Texture *root = t;
-    while (root && root->_parentTex) root = root->_parentTex;
     [self rdna4Retain:root];
     gm_cb_track_res_sync(self, root, YES);
     const BOOL isSharedVram = (root && root->_ioAccelSharedVram) ? YES : NO;

@@ -338,6 +338,90 @@ bool     gm_hic_can_transfer(bool hic_supported, bool no_hic_env, bool is_optima
                              uint32_t rw, uint32_t rh, uint32_t rd,
                              uint32_t mip_w, uint32_t mip_h, uint32_t mip_d);
 
+/* Action for synchronizing a buffer-backed texture (root, view, or texel buffer)
+ * when written by the GPU. Callers walk _parentTex to the root texture first. */
+typedef enum {
+    GM_BUF_TEX_WRITE_NONE = 0,
+    GM_BUF_TEX_WRITE_DIRECT_BUF = 1, /* Linear alias or texel buffer: GPU writes parent buffer directly */
+    GM_BUF_TEX_WRITE_STAGE_IMG = 2,  /* Optimal image fallback: defer image-to-buffer copy */
+} gm_buf_tex_write_action_t;
+
+gm_buf_tex_write_action_t gm_tex_parent_buf_write_action(bool has_parent_buf,
+                                                         bool is_buf_linear,
+                                                         bool is_texel,
+                                                         bool host_read_only);
+bool     gm_tex_parent_buf_should_touch_managed(bool has_parent_buf);
+
+/* Fail-closed validation parameters for vkCmdCopyImage texture-to-texture blits. */
+typedef struct {
+    bool               src_has_image;
+    bool               dst_has_image;
+    bool               src_is_texel;
+    bool               dst_is_texel;
+    VkFormat           src_vk_fmt;
+    VkFormat           dst_vk_fmt;
+    VkImageAspectFlags src_valid_aspects;
+    VkImageAspectFlags dst_valid_aspects;
+    VkImageAspectFlags src_copy_aspect;
+    VkImageAspectFlags dst_copy_aspect;
+    uint8_t            src_bytes_per_block;
+    uint8_t            dst_bytes_per_block;
+    uint8_t            src_block_dim;
+    uint8_t            dst_block_dim;
+    uint32_t           src_samples;
+    uint32_t           dst_samples;
+    uint32_t           src_width;
+    uint32_t           src_height;
+    uint32_t           src_depth;
+    uint32_t           src_mips;
+    uint32_t           src_layers;
+    uint32_t           src_parent_level;
+    uint32_t           src_parent_slice;
+    uint32_t           src_root_mips;
+    uint32_t           src_root_layers;
+    uint32_t           dst_width;
+    uint32_t           dst_height;
+    uint32_t           dst_depth;
+    uint32_t           dst_mips;
+    uint32_t           dst_layers;
+    uint32_t           dst_parent_level;
+    uint32_t           dst_parent_slice;
+    uint32_t           dst_root_mips;
+    uint32_t           dst_root_layers;
+    uint64_t           src_slice;
+    uint64_t           src_level;
+    uint64_t           src_ox;
+    uint64_t           src_oy;
+    uint64_t           src_oz;
+    uint64_t           dst_slice;
+    uint64_t           dst_level;
+    uint64_t           dst_ox;
+    uint64_t           dst_oy;
+    uint64_t           dst_oz;
+    uint64_t           ext_w;
+    uint64_t           ext_h;
+    uint64_t           ext_d;
+} gm_blit_copy_image_params_t;
+
+typedef struct {
+    uint32_t src_base_level;
+    uint32_t dst_base_level;
+    uint32_t level_count;
+    uint32_t slice_count;
+} gm_blit_whole_copy_plan_t;
+
+bool     gm_blit_copy_image_compatible(const gm_blit_copy_image_params_t *p);
+bool     gm_blit_subresource_range_ok(uint64_t src_slice, uint64_t src_level,
+                                      uint64_t dst_slice, uint64_t dst_level,
+                                      uint64_t slice_count, uint64_t level_count,
+                                      uint32_t src_layers, uint32_t src_mips,
+                                      uint32_t dst_layers, uint32_t dst_mips);
+bool     gm_blit_whole_copy_plan(uint32_t src_w, uint32_t src_h, uint32_t src_d,
+                                 uint32_t src_mips, uint32_t src_layers, uint8_t src_block_dim,
+                                 uint32_t dst_w, uint32_t dst_h, uint32_t dst_d,
+                                 uint32_t dst_mips, uint32_t dst_layers, uint8_t dst_block_dim,
+                                 gm_blit_whole_copy_plan_t *out);
+
 #ifdef __cplusplus
 }
 #endif

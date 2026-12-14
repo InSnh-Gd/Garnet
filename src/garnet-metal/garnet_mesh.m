@@ -2054,6 +2054,10 @@ static BOOL rdna4_mesh_update_emul_descriptors(VkDescriptorSet ds, uint32_t emul
         if (([t rdna4IsIOS] || [t rdna4DispImgOnly]) && writable) {
             [self->_cb rdna4IOWritten:t];
             [self->_cb rdna4DispNote:t bits:RDNA4DF_W_COMPUTE pso:nil];
+        } else if (writable && t) {
+            RDNA4Texture *wroot = t;
+            while (wroot->_parentTex) wroot = wroot->_parentTex;
+            if (wroot->_parentBuf) [self->_cb rdna4IOWritten:t];
         }
         [self rdna4Need:t layout:l];
     };

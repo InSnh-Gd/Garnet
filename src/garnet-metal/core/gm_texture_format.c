@@ -633,3 +633,262 @@ bool gm_hic_can_transfer(bool hic_supported, bool no_hic_env, bool is_optimal,
         return false;
     return true;
 }
+
+gm_buf_tex_write_action_t gm_tex_parent_buf_write_action(bool has_parent_buf,
+                                                         bool is_buf_linear,
+                                                         bool is_texel,
+                                                         bool host_read_only) {
+    if (!has_parent_buf || host_read_only) return GM_BUF_TEX_WRITE_NONE;
+    if (is_buf_linear || is_texel) return GM_BUF_TEX_WRITE_DIRECT_BUF;
+    return GM_BUF_TEX_WRITE_STAGE_IMG;
+}
+
+bool gm_tex_parent_buf_should_touch_managed(bool has_parent_buf) {
+    return has_parent_buf;
+}
+
+static inline uint32_t gm_blit_mip_dim(uint32_t base, uint32_t level) {
+    if (base == 0u) return 0u;
+    if (level >= 32u) return 1u;
+    const uint32_t d = base >> level;
+    return d ? d : 1u;
+}
+
+static inline bool gm_blit_dims_copy_match(uint32_t sw, uint32_t sh, uint32_t sd, uint8_t sbd,
+                                           uint32_t dw, uint32_t dh, uint32_t dd, uint8_t dbd) {
+    if (sw == 0u || sh == 0u || sd == 0u || dw == 0u || dh == 0u || dd == 0u ||
+        sbd == 0u || dbd == 0u) {
+        return false;
+    }
+    if (sbd == dbd) {
+        return sw == dw && sh == dh && sd == dd;
+    }
+    if (sbd > 1u && dbd == 1u) {
+        const uint64_t bx = ((uint64_t)sw + (uint64_t)sbd - 1ull) / (uint64_t)sbd;
+        const uint64_t by = ((uint64_t)sh + (uint64_t)sbd - 1ull) / (uint64_t)sbd;
+        return bx == (uint64_t)dw && by == (uint64_t)dh && sd == dd;
+    }
+    if (sbd == 1u && dbd > 1u) {
+        const uint64_t bx = ((uint64_t)dw + (uint64_t)dbd - 1ull) / (uint64_t)dbd;
+        const uint64_t by = ((uint64_t)dh + (uint64_t)dbd - 1ull) / (uint64_t)dbd;
+        return (uint64_t)sw == bx && (uint64_t)sh == by && sd == dd;
+    }
+    return false;
+}
+
+bool gm_blit_copy_image_compatible(const gm_blit_copy_image_params_t *p) {
+    if (!p || !p->src_has_image || !p->dst_has_image || p->src_is_texel || p->dst_is_texel) {
+        return false;
+    }
+    if (p->src_vk_fmt == VK_FORMAT_UNDEFINED || p->dst_vk_fmt == VK_FORMAT_UNDEFINED) {
+        return false;
+    }
+    if (p->src_bytes_per_block == 0u || p->dst_bytes_per_block == 0u ||
+        p->src_block_dim == 0u || p->dst_block_dim == 0u) {
+        return false;
+    }
+    const uint32_t src_samples = p->src_samples ? p->src_samples : 1u;
+    const uint32_t dst_samples = p->dst_samples ? p->dst_samples : 1u;
+    if (src_samples != dst_samples) return false;
+
+    /* Vulkan requires identical copy aspect masks valid for both images. */
+    if (p->src_copy_aspect == 0u || p->dst_copy_aspect == 0u ||
+        p->src_copy_aspect != p->dst_copy_aspect) {
+        return false;
+    }
+    if ((p->src_copy_aspect & p->src_valid_aspects) != p->src_copy_aspect ||
+        (p->dst_copy_aspect & p->dst_valid_aspects) != p->dst_copy_aspect) {
+        return false;
+    }
+
+    const VkImageAspectFlags ds_mask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    const bool src_is_ds = (p->src_valid_aspects & ds_mask) != 0u;
+    const bool dst_is_ds = (p->dst_valid_aspects & ds_mask) != 0u;
+    if (src_is_ds != dst_is_ds) return false;
+    if (src_is_ds) {
+        /* Vulkan requires matching VkFormat for depth/stencil vkCmdCopyImage. */
+        if (p->src_vk_fmt != p->dst_vk_fmt) return false;
+    } else if (p->src_bytes_per_block != p->dst_bytes_per_block) {
+        return false;
+    }
+
+    if (p->src_width == 0u || p->src_height == 0u || p->src_depth == 0u ||
+        p->dst_width == 0u || p->dst_height == 0u || p->dst_depth == 0u ||
+        p->src_mips == 0u || p->src_layers == 0u ||
+        p->dst_mips == 0u || p->dst_layers == 0u) {
+        return false;
+    }
+
+    const uint32_t s_root_mips   = p->src_root_mips   ? p->src_root_mips   : p->src_mips;
+    const uint32_t s_root_layers = p->src_root_layers ? p->src_root_layers : p->src_layers;
+    const uint32_t d_root_mips   = p->dst_root_mips   ? p->dst_root_mips   : p->dst_mips;
+    const uint32_t d_root_layers = p->dst_root_layers ? p->dst_root_layers : p->dst_layers;
+
+    if (p->src_level >= (uint64_t)p->src_mips || p->dst_level >= (uint64_t)p->dst_mips) return false;
+    if (p->src_slice >= (uint64_t)p->src_layers || p->dst_slice >= (uint64_t)p->dst_layers) return false;
+
+    if (p->src_level > (uint64_t)UINT32_MAX - (uint64_t)p->src_parent_level ||
+        p->dst_level > (uint64_t)UINT32_MAX - (uint64_t)p->dst_parent_level ||
+        p->src_slice > (uint64_t)UINT32_MAX - (uint64_t)p->src_parent_slice ||
+        p->dst_slice > (uint64_t)UINT32_MAX - (uint64_t)p->dst_parent_slice) {
+        return false;
+    }
+    if (p->src_level + (uint64_t)p->src_parent_level >= (uint64_t)s_root_mips ||
+        p->dst_level + (uint64_t)p->dst_parent_level >= (uint64_t)d_root_mips ||
+        p->src_slice + (uint64_t)p->src_parent_slice >= (uint64_t)s_root_layers ||
+        p->dst_slice + (uint64_t)p->dst_parent_slice >= (uint64_t)d_root_layers) {
+        return false;
+    }
+
+    if (p->ext_w == 0ull || p->ext_h == 0ull || p->ext_d == 0ull ||
+        p->ext_w > (uint64_t)UINT32_MAX || p->ext_h > (uint64_t)UINT32_MAX ||
+        p->ext_d > (uint64_t)UINT32_MAX) {
+        return false;
+    }
+    if (p->src_ox > (uint64_t)INT32_MAX || p->src_oy > (uint64_t)INT32_MAX ||
+        p->src_oz > (uint64_t)INT32_MAX || p->dst_ox > (uint64_t)INT32_MAX ||
+        p->dst_oy > (uint64_t)INT32_MAX || p->dst_oz > (uint64_t)INT32_MAX) {
+        return false;
+    }
+
+    const uint32_t s_mip_w = gm_blit_mip_dim(p->src_width,  (uint32_t)p->src_level);
+    const uint32_t s_mip_h = gm_blit_mip_dim(p->src_height, (uint32_t)p->src_level);
+    const uint32_t s_mip_d = gm_blit_mip_dim(p->src_depth,  (uint32_t)p->src_level);
+    const uint32_t d_mip_w = gm_blit_mip_dim(p->dst_width,  (uint32_t)p->dst_level);
+    const uint32_t d_mip_h = gm_blit_mip_dim(p->dst_height, (uint32_t)p->dst_level);
+    const uint32_t d_mip_d = gm_blit_mip_dim(p->dst_depth,  (uint32_t)p->dst_level);
+
+    if (p->src_ox > (uint64_t)s_mip_w || p->ext_w > (uint64_t)s_mip_w - p->src_ox ||
+        p->src_oy > (uint64_t)s_mip_h || p->ext_h > (uint64_t)s_mip_h - p->src_oy ||
+        p->src_oz > (uint64_t)s_mip_d || p->ext_d > (uint64_t)s_mip_d - p->src_oz) {
+        return false;
+    }
+
+    if (p->src_block_dim > 1u &&
+        ((p->src_ox % (uint64_t)p->src_block_dim) != 0ull ||
+         (p->src_oy % (uint64_t)p->src_block_dim) != 0ull)) {
+        return false;
+    }
+    if (p->dst_block_dim > 1u &&
+        ((p->dst_ox % (uint64_t)p->dst_block_dim) != 0ull ||
+         (p->dst_oy % (uint64_t)p->dst_block_dim) != 0ull)) {
+        return false;
+    }
+
+    uint64_t dst_ext_w = p->ext_w;
+    uint64_t dst_ext_h = p->ext_h;
+    if (p->src_block_dim != p->dst_block_dim) {
+        if (p->src_block_dim > 1u && p->dst_block_dim == 1u) {
+            dst_ext_w = (p->ext_w + (uint64_t)p->src_block_dim - 1ull) / (uint64_t)p->src_block_dim;
+            dst_ext_h = (p->ext_h + (uint64_t)p->src_block_dim - 1ull) / (uint64_t)p->src_block_dim;
+        } else if (p->src_block_dim == 1u && p->dst_block_dim > 1u) {
+            if (p->ext_w > UINT64_MAX / (uint64_t)p->dst_block_dim ||
+                p->ext_h > UINT64_MAX / (uint64_t)p->dst_block_dim) {
+                return false;
+            }
+            dst_ext_w = p->ext_w * (uint64_t)p->dst_block_dim;
+            dst_ext_h = p->ext_h * (uint64_t)p->dst_block_dim;
+            const uint64_t d_round_w =
+                ((uint64_t)d_mip_w + (uint64_t)p->dst_block_dim - 1ull) /
+                (uint64_t)p->dst_block_dim * (uint64_t)p->dst_block_dim;
+            const uint64_t d_round_h =
+                ((uint64_t)d_mip_h + (uint64_t)p->dst_block_dim - 1ull) /
+                (uint64_t)p->dst_block_dim * (uint64_t)p->dst_block_dim;
+            if (p->dst_ox > d_round_w || dst_ext_w > d_round_w - p->dst_ox ||
+                p->dst_oy > d_round_h || dst_ext_h > d_round_h - p->dst_oy ||
+                p->dst_oz > (uint64_t)d_mip_d || p->ext_d > (uint64_t)d_mip_d - p->dst_oz) {
+                return false;
+            }
+            return true;
+        } else {
+            return false;
+        }
+    }
+
+    if (p->dst_ox > (uint64_t)d_mip_w || dst_ext_w > (uint64_t)d_mip_w - p->dst_ox ||
+        p->dst_oy > (uint64_t)d_mip_h || dst_ext_h > (uint64_t)d_mip_h - p->dst_oy ||
+        p->dst_oz > (uint64_t)d_mip_d || p->ext_d > (uint64_t)d_mip_d - p->dst_oz) {
+        return false;
+    }
+    return true;
+}
+
+bool gm_blit_subresource_range_ok(uint64_t src_slice, uint64_t src_level,
+                                  uint64_t dst_slice, uint64_t dst_level,
+                                  uint64_t slice_count, uint64_t level_count,
+                                  uint32_t src_layers, uint32_t src_mips,
+                                  uint32_t dst_layers, uint32_t dst_mips) {
+    if (slice_count == 0ull || level_count == 0ull) return false;
+    if (src_layers == 0u || src_mips == 0u || dst_layers == 0u || dst_mips == 0u) return false;
+    if (src_slice >= (uint64_t)src_layers || slice_count > (uint64_t)src_layers - src_slice) return false;
+    if (dst_slice >= (uint64_t)dst_layers || slice_count > (uint64_t)dst_layers - dst_slice) return false;
+    if (src_level >= (uint64_t)src_mips || level_count > (uint64_t)src_mips - src_level) return false;
+    if (dst_level >= (uint64_t)dst_mips || level_count > (uint64_t)dst_mips - dst_level) return false;
+    return true;
+}
+
+bool gm_blit_whole_copy_plan(uint32_t src_w, uint32_t src_h, uint32_t src_d,
+                             uint32_t src_mips, uint32_t src_layers, uint8_t src_block_dim,
+                             uint32_t dst_w, uint32_t dst_h, uint32_t dst_d,
+                             uint32_t dst_mips, uint32_t dst_layers, uint8_t dst_block_dim,
+                             gm_blit_whole_copy_plan_t *out) {
+    if (!out || src_w == 0u || src_h == 0u || src_d == 0u ||
+        dst_w == 0u || dst_h == 0u || dst_d == 0u ||
+        src_mips == 0u || src_layers == 0u || dst_mips == 0u || dst_layers == 0u ||
+        src_block_dim == 0u || dst_block_dim == 0u) {
+        return false;
+    }
+
+    uint32_t s_base = 0u;
+    uint32_t d_base = 0u;
+    bool aligned = gm_blit_dims_copy_match(src_w, src_h, src_d, src_block_dim,
+                                           dst_w, dst_h, dst_d, dst_block_dim);
+    if (!aligned) {
+        for (uint32_t d = 1u; d < dst_mips; ++d) {
+            if (gm_blit_dims_copy_match(src_w, src_h, src_d, src_block_dim,
+                                        gm_blit_mip_dim(dst_w, d),
+                                        gm_blit_mip_dim(dst_h, d),
+                                        gm_blit_mip_dim(dst_d, d), dst_block_dim)) {
+                d_base = d;
+                aligned = true;
+                break;
+            }
+        }
+    }
+    if (!aligned) {
+        for (uint32_t s = 1u; s < src_mips; ++s) {
+            if (gm_blit_dims_copy_match(gm_blit_mip_dim(src_w, s),
+                                        gm_blit_mip_dim(src_h, s),
+                                        gm_blit_mip_dim(src_d, s), src_block_dim,
+                                        dst_w, dst_h, dst_d, dst_block_dim)) {
+                s_base = s;
+                aligned = true;
+                break;
+            }
+        }
+    }
+    if (!aligned) return false;
+
+    const uint32_t s_rem = src_mips - s_base;
+    const uint32_t d_rem = dst_mips - d_base;
+    const uint32_t max_levels = s_rem < d_rem ? s_rem : d_rem;
+    uint32_t matched_levels = 0u;
+    for (uint32_t lv = 0u; lv < max_levels; ++lv) {
+        if (!gm_blit_dims_copy_match(gm_blit_mip_dim(src_w, s_base + lv),
+                                     gm_blit_mip_dim(src_h, s_base + lv),
+                                     gm_blit_mip_dim(src_d, s_base + lv), src_block_dim,
+                                     gm_blit_mip_dim(dst_w, d_base + lv),
+                                     gm_blit_mip_dim(dst_h, d_base + lv),
+                                     gm_blit_mip_dim(dst_d, d_base + lv), dst_block_dim)) {
+            break;
+        }
+        matched_levels++;
+    }
+    if (matched_levels == 0u) return false;
+
+    out->src_base_level = s_base;
+    out->dst_base_level = d_base;
+    out->level_count    = matched_levels;
+    out->slice_count    = src_layers < dst_layers ? src_layers : dst_layers;
+    return out->slice_count > 0u;
+}
