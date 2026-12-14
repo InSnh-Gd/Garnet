@@ -234,7 +234,8 @@ static VKAPI_ATTR void VKAPI_CALL mk_get_mem_props(VkPhysicalDevice pd, VkPhysic
 
 static VKAPI_ATTR VkResult VKAPI_CALL mk_get_video_caps(VkPhysicalDevice pd, const VkVideoProfileInfoKHR *profile,
                                                         VkVideoCapabilitiesKHR *caps) {
-    (void)pd; (void)profile;
+    (void)pd;
+    assert(profile != NULL && caps != NULL);
     caps->minBitstreamBufferOffsetAlignment = 128;
     caps->minBitstreamBufferSizeAlignment = 256;
     caps->pictureAccessGranularity = (VkExtent2D){16, 16};
@@ -242,7 +243,45 @@ static VKAPI_ATTR VkResult VKAPI_CALL mk_get_video_caps(VkPhysicalDevice pd, con
     caps->maxCodedExtent = (VkExtent2D){8192, 4352};
     caps->maxDpbSlots = 17;
     caps->maxActiveReferencePictures = 16;
+    VkStructureType needDir = VK_STRUCTURE_TYPE_MAX_ENUM;
+    VkStructureType needCodec = VK_STRUCTURE_TYPE_MAX_ENUM;
+    switch (profile->videoCodecOperation) {
+    case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR;
+        break;
+    default:
+        return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    }
+    bool sawDir = false;
+    bool sawCodec = false;
     for (VkBaseOutStructure *n = caps->pNext; n; n = n->pNext) {
+        if (n->sType == needDir) sawDir = true;
+        if (n->sType == needCodec) sawCodec = true;
         if (n->sType == VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR) {
             ((VkVideoDecodeCapabilitiesKHR *)n)->flags = VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR;
         } else if (n->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR) {
@@ -268,6 +307,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL mk_get_video_caps(VkPhysicalDevice pd, con
             h->maxQp = 51;
         }
     }
+    assert(sawDir && sawCodec);
     return VK_SUCCESS;
 }
 

@@ -62,6 +62,9 @@ struct garnet_vt_profile_level {
 bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const char *value,
                                    struct garnet_vt_profile_level *out);
 uint64_t garnet_vt_max_pixels_per_second(VkExtent2D maxCodedExtent, uint32_t fourcc, bool isEncode);
+VkResult garnet_vt_query_video_capabilities(const struct garnet_video_device *device,
+                                            const VkVideoProfileInfoKHR *profile,
+                                            VkVideoCapabilitiesKHR *capsOut);
 bool garnet_vt_probe_encode_444_support(const struct garnet_video_device *device, uint32_t fourcc,
                                         uint32_t bitDepth);
 int32_t garnet_vt_quality_to_qp(double quality, int32_t minQp, int32_t maxQp);

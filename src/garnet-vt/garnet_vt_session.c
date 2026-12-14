@@ -294,10 +294,91 @@ uint64_t garnet_vt_max_pixels_per_second(VkExtent2D maxCodedExtent, uint32_t fou
     return framePixels * refFps;
 }
 
+VkResult garnet_vt_query_video_capabilities(const struct garnet_video_device *device,
+                                            const VkVideoProfileInfoKHR *profile,
+                                            VkVideoCapabilitiesKHR *capsOut) {
+    if (!device || !device->instance || !device->physicalDevice || !device->getInstanceProcAddr ||
+        !profile || !capsOut) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR query =
+        (PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)device->getInstanceProcAddr(
+            device->instance, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
+    if (!query) return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    VkVideoDecodeH264CapabilitiesKHR decH264 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR,
+    };
+    VkVideoDecodeH265CapabilitiesKHR decH265 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR,
+    };
+    VkVideoDecodeAV1CapabilitiesKHR decAv1 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR,
+    };
+    VkVideoDecodeVP9CapabilitiesKHR decVp9 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_CAPABILITIES_KHR,
+    };
+    VkVideoEncodeH264CapabilitiesKHR encH264 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR,
+    };
+    VkVideoEncodeH265CapabilitiesKHR encH265 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR,
+    };
+    VkVideoEncodeAV1CapabilitiesKHR encAv1 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR,
+    };
+    VkVideoDecodeCapabilitiesKHR decCaps = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
+    };
+    VkVideoEncodeCapabilitiesKHR encCaps = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
+    };
+    VkVideoCapabilitiesKHR caps = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
+    };
+
+    switch (profile->videoCodecOperation) {
+    case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
+        decCaps.pNext = &decH264;
+        caps.pNext = &decCaps;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR:
+        decCaps.pNext = &decH265;
+        caps.pNext = &decCaps;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR:
+        decCaps.pNext = &decAv1;
+        caps.pNext = &decCaps;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR:
+        decCaps.pNext = &decVp9;
+        caps.pNext = &decCaps;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR:
+        encCaps.pNext = &encH264;
+        caps.pNext = &encCaps;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR:
+        encCaps.pNext = &encH265;
+        caps.pNext = &encCaps;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR:
+        encCaps.pNext = &encAv1;
+        caps.pNext = &encCaps;
+        break;
+    default:
+        return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    }
+
+    const VkResult res = query(device->physicalDevice, profile, &caps);
+    if (res != VK_SUCCESS) return res;
+    caps.pNext = NULL;
+    *capsOut = caps;
+    return VK_SUCCESS;
+}
+
 bool garnet_vt_probe_encode_444_support(const struct garnet_video_device *device, uint32_t fourcc,
                                         uint32_t bitDepth) {
-    if (!device || !device->instance || !device->physicalDevice || !device->getInstanceProcAddr)
-        return false;
     const StdVideoH264ProfileIdc avcProfile = (fourcc == 'avc1')
         ? STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE
         : STD_VIDEO_H264_PROFILE_IDC_INVALID;
@@ -307,24 +388,9 @@ bool garnet_vt_probe_encode_444_support(const struct garnet_video_device *device
                                avcProfile, false) != VK_SUCCESS) {
         return false;
     }
-    PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR query =
-        (PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)device->getInstanceProcAddr(
-            device->instance, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
-    if (!query) return false;
-    VkVideoEncodeH264CapabilitiesKHR avcCaps = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR };
-    VkVideoEncodeH265CapabilitiesKHR hevcCaps = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR };
-    VkVideoEncodeAV1CapabilitiesKHR av1Caps = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR };
-    VkVideoEncodeCapabilitiesKHR encodeCaps = {
-        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
-        .pNext = fourcc == 'av01' ? (void *)&av1Caps
-               : fourcc == 'hvc1' ? (void *)&hevcCaps
-                                  : (void *)&avcCaps,
-    };
-    VkVideoCapabilitiesKHR caps = {
-        .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
-        .pNext = &encodeCaps,
-    };
-    if (query(device->physicalDevice, &profile.info, &caps) != VK_SUCCESS) return false;
+    VkVideoCapabilitiesKHR caps = {0};
+    if (garnet_vt_query_video_capabilities(device, &profile.info, &caps) != VK_SUCCESS)
+        return false;
     return caps.maxCodedExtent.width > 0u && caps.maxCodedExtent.height > 0u;
 }
 

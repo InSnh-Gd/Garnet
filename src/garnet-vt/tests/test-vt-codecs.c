@@ -138,7 +138,8 @@ static void mock_reset(void) {
 static VKAPI_ATTR VkResult VKAPI_CALL mock_get_video_caps(VkPhysicalDevice pd, const VkVideoProfileInfoKHR *profile,
                                                           VkVideoCapabilitiesKHR *caps) {
     (void)pd;
-    if (mock.reject444Caps && profile && profile->chromaSubsampling == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR)
+    assert(profile != NULL && caps != NULL);
+    if (mock.reject444Caps && profile->chromaSubsampling == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR)
         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
     caps->minBitstreamBufferOffsetAlignment = 128;
     caps->minBitstreamBufferSizeAlignment = 256;
@@ -147,7 +148,45 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_get_video_caps(VkPhysicalDevice pd, c
     caps->maxCodedExtent = (VkExtent2D){8192, 4352};
     caps->maxDpbSlots = 17;
     caps->maxActiveReferencePictures = 16;
+    VkStructureType needDir = VK_STRUCTURE_TYPE_MAX_ENUM;
+    VkStructureType needCodec = VK_STRUCTURE_TYPE_MAX_ENUM;
+    switch (profile->videoCodecOperation) {
+    case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_DECODE_H265_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR;
+        break;
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR:
+        needDir = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR;
+        needCodec = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR;
+        break;
+    default:
+        return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+    }
+    bool sawDir = false;
+    bool sawCodec = false;
     for (VkBaseOutStructure *n = caps->pNext; n; n = n->pNext) {
+        if (n->sType == needDir) sawDir = true;
+        if (n->sType == needCodec) sawCodec = true;
         if (n->sType == VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR) {
             ((VkVideoDecodeCapabilitiesKHR *)n)->flags = VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR;
         } else if (n->sType == VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR) {
@@ -159,7 +198,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_get_video_caps(VkPhysicalDevice pd, c
             e->maxBitrate = 100000000;
         }
     }
-    (void)profile;
+    /* Match RADV radv_GetPhysicalDeviceVideoCapabilitiesKHR: codec-specific caps struct is mandatory. */
+    assert(sawDir && sawCodec);
     return VK_SUCCESS;
 }
 
@@ -3239,6 +3279,35 @@ static void test_screen_sharing_444_av1_grain_and_hevc_resize(void) {
     assert(garnet_vt_probe_encode_444_support(&dev, 'hvc1', 10));
     assert(garnet_vt_probe_encode_444_support(&dev, 'av01', 8));
     assert(!garnet_vt_probe_encode_444_support(NULL, 'hvc1', 8));
+
+    /* 2b. Video capabilities queries must chain the codec-specific caps struct for every codec/direction. */
+    const uint32_t decFourccs[4] = { 'avc1', 'hvc1', 'av01', 'vp09' };
+    for (size_t i = 0; i < 4; ++i) {
+        struct garnet_vt_profile dp = {0};
+        assert(garnet_vt_init_profile(&dp, decFourccs[i], VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                                      VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8,
+                                      STD_VIDEO_H264_PROFILE_IDC_HIGH, false) == VK_SUCCESS);
+        VkVideoCapabilitiesKHR dc = {0};
+        assert(garnet_vt_query_video_capabilities(&dev, &dp.info, &dc) == VK_SUCCESS);
+        assert(dc.pNext == NULL && dc.maxCodedExtent.width == 8192u && dc.maxCodedExtent.height == 4352u);
+    }
+    const uint32_t encFourccs[3] = { 'avc1', 'hvc1', 'av01' };
+    for (size_t i = 0; i < 3; ++i) {
+        struct garnet_vt_profile ep = {0};
+        assert(garnet_vt_init_profile(&ep, encFourccs[i], VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
+                                      VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8,
+                                      STD_VIDEO_H264_PROFILE_IDC_HIGH, false) == VK_SUCCESS);
+        VkVideoCapabilitiesKHR ec = {0};
+        assert(garnet_vt_query_video_capabilities(&dev, &ep.info, &ec) == VK_SUCCESS);
+        assert(ec.pNext == NULL && ec.maxCodedExtent.width == 8192u && ec.maxCodedExtent.height == 4352u);
+    }
+    VkVideoProfileInfoKHR badOp = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
+        .videoCodecOperation = VK_VIDEO_CODEC_OPERATION_NONE_KHR,
+    };
+    VkVideoCapabilitiesKHR badCaps = {0};
+    assert(garnet_vt_query_video_capabilities(&dev, &badOp, &badCaps) ==
+           VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR);
 
     /* 3. AV1 film grain synthesis metadata plumbing (inspect + native planner + binary packing). */
     uint8_t seqObu[64], seqPayload[64], fgFrameObu[128];

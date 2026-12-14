@@ -747,34 +747,16 @@ static OSStatus start_decoder(VTVideoDecoderRef object, VTVideoDecoderSession ou
     state->pixelFormat = pixel;
     state->video.fullRange = fullRange;
     {
-        PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR queryVideoCaps = (PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)
-            device->getInstanceProcAddr(device->instance, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
-        if (queryVideoCaps) {
-            VkVideoDecodeCapabilitiesKHR decCaps = { .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR };
-            VkVideoCapabilitiesKHR caps = {
-                .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
-                .pNext = &decCaps,
-            };
-            if (queryVideoCaps(device->physicalDevice, &state->profile.info, &caps) == VK_SUCCESS)
-                state->maxCodedExtent = caps.maxCodedExtent;
-            if (state->codec == kCMVideoCodecType_AV1) {
-                struct garnet_vt_profile fgProfile = state->profile;
-                fgProfile.codec.decodeAV1.filmGrainSupport = VK_TRUE;
-                fgProfile.info.pNext = &fgProfile.codec.decodeAV1;
-                VkVideoDecodeAV1CapabilitiesKHR av1Caps = {
-                    .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_CAPABILITIES_KHR,
-                };
-                VkVideoDecodeCapabilitiesKHR fgDecCaps = {
-                    .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
-                    .pNext = &av1Caps,
-                };
-                VkVideoCapabilitiesKHR fgCaps = {
-                    .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
-                    .pNext = &fgDecCaps,
-                };
-                state->av1FilmGrainHwSupported =
-                    (queryVideoCaps(device->physicalDevice, &fgProfile.info, &fgCaps) == VK_SUCCESS);
-            }
+        VkVideoCapabilitiesKHR caps = {0};
+        if (garnet_vt_query_video_capabilities(device, &state->profile.info, &caps) == VK_SUCCESS)
+            state->maxCodedExtent = caps.maxCodedExtent;
+        if (state->codec == kCMVideoCodecType_AV1) {
+            struct garnet_vt_profile fgProfile = state->profile;
+            fgProfile.codec.decodeAV1.filmGrainSupport = VK_TRUE;
+            fgProfile.info.pNext = &fgProfile.codec.decodeAV1;
+            VkVideoCapabilitiesKHR fgCaps = {0};
+            state->av1FilmGrainHwSupported =
+                (garnet_vt_query_video_capabilities(device, &fgProfile.info, &fgCaps) == VK_SUCCESS);
         }
     }
     VkExtent2D visible = initialVisible.width && initialVisible.height ? initialVisible : extent;
