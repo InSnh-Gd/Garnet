@@ -289,9 +289,14 @@ final class GarnetAppModel: ObservableObject {
     @Published var powerOptionsEditedByUser: Bool = false
     @Published var powerOptionsUpdateResult: PowerOptionsUpdateResult?
     @Published var powerOptionsUpdateError: String?
-    @Published var experimentalDualDisplayEnabled: Bool = false
-    @Published var dualDisplayToggleResult: DualDisplayToggleResult?
-    @Published var dualDisplayToggleError: String?
+    @Published var displayOptions: OpenCoreValidator.DisplayFeatureOptions = .init()
+    private var displayOptionsInitializedFromConfig: Bool = false
+    @Published var displayOptionsEditedByUser: Bool = false
+    @Published var displayOptionsUpdateResult: DisplayOptionsUpdateResult?
+    @Published var displayOptionsUpdateError: String?
+    @Published var multiDisplayEnabled: Bool = true
+    @Published var multiDisplayToggleResult: MultiDisplayToggleResult?
+    @Published var multiDisplayToggleError: String?
 
     private let env = HostEnvironment()
 
@@ -444,6 +449,10 @@ final class GarnetAppModel: ObservableObject {
                let bootArgs = snap.st.bootArgs {
                 self.powerOptions = OpenCoreValidator.PowerFeatureOptions.from(bootArgs: bootArgs)
             }
+            if !self.displayOptionsEditedByUser && !self.displayOptionsInitializedFromConfig,
+               let bootArgs = snap.st.bootArgs {
+                self.displayOptions = OpenCoreValidator.DisplayFeatureOptions.from(bootArgs: bootArgs)
+            }
             self.refreshEFIPartitions()
             self.refreshBootKCEFIKextState()
             self.refreshCacheStatus()
@@ -482,7 +491,13 @@ final class GarnetAppModel: ObservableObject {
                     powerOptionsInitializedFromConfig = true
                 }
             }
-            experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)) ?? false
+            if !displayOptionsEditedByUser {
+                if let dOpts = try? OpenCoreValidator.readDisplayOptions(configURL: cfgURL) {
+                    displayOptions = dOpts
+                    displayOptionsInitializedFromConfig = true
+                }
+            }
+            multiDisplayEnabled = (try? OpenCoreValidator.readMultiDisplay(configURL: cfgURL)) ?? true
         } else {
             // Selected ESP is unmounted or lacks EFI/OC/config.plist: clear active URL so Apply never patches another ESP.
             activeOpenCoreConfigURL = nil
@@ -567,7 +582,13 @@ final class GarnetAppModel: ObservableObject {
                             self.powerOptionsInitializedFromConfig = true
                         }
                     }
-                    self.experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)) ?? false
+                    if !self.displayOptionsEditedByUser {
+                        if let dOpts = try? OpenCoreValidator.readDisplayOptions(configURL: cfgURL) {
+                            self.displayOptions = dOpts
+                            self.displayOptionsInitializedFromConfig = true
+                        }
+                    }
+                    self.multiDisplayEnabled = (try? OpenCoreValidator.readMultiDisplay(configURL: cfgURL)) ?? true
                     self.efiStatusMessage = "Mounted \(deviceID) at \(mounted.mountPoint ?? "") — detected \(ocPath)"
                 } else {
                     self.efiStatusMessage = "Mounted \(deviceID) at \(mounted.mountPoint ?? "") (no EFI/OC/config.plist found)"
@@ -1207,6 +1228,10 @@ final class GarnetAppModel: ObservableObject {
         powerOptionsEditedByUser = true
     }
 
+    func markDisplayOptionsEdited() {
+        displayOptionsEditedByUser = true
+    }
+
     func validateOpenCoreConfig(at url: URL) {
         ocError = nil
         ocConfigureResult = nil
@@ -1218,8 +1243,11 @@ final class GarnetAppModel: ObservableObject {
             powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? .init()
             powerOptionsInitializedFromConfig = true
             powerOptionsEditedByUser = false
-            experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: configURL)) ?? false
-            dualDisplayToggleError = nil
+            displayOptions = (try? OpenCoreValidator.readDisplayOptions(configURL: configURL)) ?? .init()
+            displayOptionsInitializedFromConfig = true
+            displayOptionsEditedByUser = false
+            multiDisplayEnabled = (try? OpenCoreValidator.readMultiDisplay(configURL: configURL)) ?? true
+            multiDisplayToggleError = nil
             ocReport = try OpenCoreValidator.validate(configURL: configURL, mode: selectedOCMode, amfiMode: selectedAMFIMode, installMode: selectedInstallMode)
         } catch {
             ocReport = nil
@@ -1275,7 +1303,10 @@ final class GarnetAppModel: ObservableObject {
             powerOptions = (try? OpenCoreValidator.readPowerOptions(configURL: configURL)) ?? effectivePower
             powerOptionsInitializedFromConfig = true
             powerOptionsEditedByUser = false
-            experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: configURL)) ?? false
+            displayOptions = (try? OpenCoreValidator.readDisplayOptions(configURL: configURL)) ?? displayOptions
+            displayOptionsInitializedFromConfig = true
+            displayOptionsEditedByUser = false
+            multiDisplayEnabled = (try? OpenCoreValidator.readMultiDisplay(configURL: configURL)) ?? true
             ocConfigureResult = result
             ocReport = result.report
             refreshBootKCEFIKextState()
@@ -1301,6 +1332,23 @@ final class GarnetAppModel: ObservableObject {
         }
     }
 
+    func applyDisplayOptionsOnly(at url: URL) {
+        displayOptionsUpdateError = nil
+        do {
+            let effectiveDisplay = displayOptions.resolved()
+            let res = try OpenCoreValidator.setDisplayOptions(targetURL: url, displayOptions: effectiveDisplay)
+            activeOpenCoreConfigURL = URL(fileURLWithPath: res.configPath)
+            displayOptions = res.displayOptions
+            displayOptionsInitializedFromConfig = true
+            displayOptionsEditedByUser = false
+            displayOptionsUpdateResult = res
+            appendLog("Updated display/HDR boot-args in \(res.configPath) (backup: \(res.backupPath); reboot required)")
+        } catch {
+            displayOptionsUpdateError = "Failed to save display settings: \(error)"
+            appendLog("ERROR [Display Settings]: \(error)")
+        }
+    }
+
     func restoreOpenCore(at url: URL, stripOnly: Bool = false) {
         ocError = nil
         ocConfigureResult = nil
@@ -1314,26 +1362,33 @@ final class GarnetAppModel: ObservableObject {
                 powerOptionsInitializedFromConfig = true
                 powerOptionsEditedByUser = false
             }
-            experimentalDualDisplayEnabled = (try? OpenCoreValidator.readExperimentalDualDisplay(configURL: URL(fileURLWithPath: res.configPath))) ?? false
-            dualDisplayToggleResult = nil
-            dualDisplayToggleError = nil
+            if let dOpts = try? OpenCoreValidator.readDisplayOptions(configURL: URL(fileURLWithPath: res.configPath)) {
+                displayOptions = dOpts
+                displayOptionsInitializedFromConfig = true
+                displayOptionsEditedByUser = false
+            }
+            displayOptionsUpdateResult = nil
+            displayOptionsUpdateError = nil
+            multiDisplayEnabled = (try? OpenCoreValidator.readMultiDisplay(configURL: URL(fileURLWithPath: res.configPath))) ?? true
+            multiDisplayToggleResult = nil
+            multiDisplayToggleError = nil
         } catch {
             ocError = "Failed to restore OpenCore: \(error)"
         }
     }
 
-    func setExperimentalDualDisplay(_ enabled: Bool, at url: URL) {
-        dualDisplayToggleError = nil
+    func setMultiDisplay(_ enabled: Bool, at url: URL) {
+        multiDisplayToggleError = nil
         do {
-            let res = try OpenCoreValidator.setExperimentalDualDisplay(targetURL: url, enabled: enabled)
+            let res = try OpenCoreValidator.setMultiDisplay(targetURL: url, enabled: enabled)
             activeOpenCoreConfigURL = URL(fileURLWithPath: res.configPath)
-            experimentalDualDisplayEnabled = res.enabled
-            dualDisplayToggleResult = res
+            multiDisplayEnabled = res.enabled
+            multiDisplayToggleResult = res
             ocReport = res.report
-            appendLog("Dual Display (DP / HDMI) \(res.enabled ? "enabled" : "disabled") in \(res.configPath) (reboot required)")
+            appendLog("Multi-Display (DP / HDMI) \(res.enabled ? "enabled" : "disabled") in \(res.configPath) (reboot required)")
         } catch {
-            dualDisplayToggleError = "Failed to update dual-display setting: \(error)"
-            appendLog("ERROR [Dual Display]: \(error)")
+            multiDisplayToggleError = "Failed to update multi-display setting: \(error)"
+            appendLog("ERROR [Multi-Display]: \(error)")
         }
     }
 

@@ -1339,7 +1339,10 @@ static void rdna4_mtl4_arm_drawable_signal(id<MTLDrawable> drawable, id queue) {
                 double times[2] = {0};
                 uint64_t retiredHost = 0;
                 if (retired == VK_SUCCESS) {
-                    retired = vkWaitForFences(RDNA4R.dev, 1, &fence, VK_TRUE, UINT64_C(60000000000));
+                    const uint64_t retireWaitNs = rdna4_is_ws()
+                        ? GM_AZERO_DRAIN_BUDGET_WS_NS
+                        : UINT64_C(30000000000);
+                    retired = vkWaitForFences(RDNA4R.dev, 1, &fence, VK_TRUE, retireWaitNs);
                     if (retired == VK_SUCCESS) retiredHost = rdna4_now();
                 }
                 if (retired == VK_SUCCESS && timing.queries) rdna4_mtl4_resolve_timing(timing, earliest, retiredHost, times);

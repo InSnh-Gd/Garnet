@@ -91,7 +91,7 @@ sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode auxkc
 
 | Group | Subcommands |
 | --- | --- |
-| Preflight and OpenCore | `preflight`, `validate-oc`, `configure-oc`, `restore-oc`, `dual-display`, `sip` |
+| Preflight and OpenCore | `preflight`, `validate-oc`, `configure-oc`, `restore-oc`, `multi-display`, `display-options`, `sip` |
 | Install, health, and recovery | `install`, `rebuild-aux`, `uninstall`, `status`, `verify`, `watchdog` |
 | Runtime, APIs, and profiling | `vt-run`, `app-profile`, `launch`, `denylist`, `vulkan`, `opengl`, `cache`, `plugin`, `fx`, `trace` |
 | Export and diagnostics | `export-pcibarcompat`, `export-recovery-tool`, `export-anchor-injector`, `export-diag` |

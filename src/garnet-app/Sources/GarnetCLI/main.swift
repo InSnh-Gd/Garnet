@@ -36,8 +36,10 @@ struct GarnetCLI {
                 return try cmdConfigureOC(rest)
             case "restore-oc":
                 return try cmdRestoreOC(rest)
-            case "dual-display":
-                return try cmdDualDisplay(rest)
+            case "multi-display", "dual-display":
+                return try cmdMultiDisplay(rest)
+            case "display-options":
+                return try cmdDisplayOptions(rest)
             case "sip":
                 return try cmdSIP(rest)
             case "install":
@@ -370,10 +372,10 @@ struct GarnetCLI {
         return 0
     }
 
-    private static func cmdDualDisplay(_ args: [String]) throws -> Int32 {
+    private static func cmdMultiDisplay(_ args: [String]) throws -> Int32 {
         guard let sub = args.first else {
             throw NSError(domain: "garnetctl", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "dual-display requires a subcommand: status, enable, or disable"
+                NSLocalizedDescriptionKey: "multi-display requires a subcommand: status, enable, or disable"
             ])
         }
         let parsed = try parse(Array(args.dropFirst()), valueFlags: ["--config", "--sysroot"], boolFlags: ["--json"])
@@ -386,19 +388,22 @@ struct GarnetCLI {
             if let cfg = parsed.options["--config"] ?? parsed.positional.first {
                 let resolved = try OpenCoreValidator.resolveConfigURL(from: URL(fileURLWithPath: cfg))
                 configPath = resolved.path
-                configEnabled = try OpenCoreValidator.readExperimentalDualDisplay(configURL: resolved)
+                configEnabled = try OpenCoreValidator.readMultiDisplay(configURL: resolved)
             }
             if parsed.flags.contains("--json") {
-                struct DualDisplayStatusJSON: Encodable {
-                    let runtime: DualDisplayStatus
+                struct MultiDisplayStatusJSON: Encodable {
+                    let runtime: MultiDisplayStatus
                     let configPath: String?
                     let configEnabled: Bool?
                 }
-                try emitJSON(DualDisplayStatusJSON(runtime: rep.dualDisplay, configPath: configPath, configEnabled: configEnabled))
+                try emitJSON(MultiDisplayStatusJSON(runtime: rep.multiDisplay, configPath: configPath, configEnabled: configEnabled))
             } else {
-                print("Dual Display (DP / HDMI): \(rep.dualDisplay.summary)")
+                print("Multi-Display (DP / HDMI): \(rep.multiDisplay.summary)")
+                if let activeCount = rep.multiDisplay.activeCount, let slotCount = rep.multiDisplay.slotCount {
+                    print("  Active Secondary Displays: \(activeCount) / \(slotCount) persistent slots")
+                }
                 if let configPath, let configEnabled {
-                    print("OpenCore config (\(configPath)): garnet-dual-display=\(configEnabled ? "1 (enabled)" : "0 (disabled)")")
+                    print("OpenCore config (\(configPath)): garnet-multi-display=\(configEnabled ? "1 (enabled)" : "0 (disabled)")")
                 }
             }
             return 0
@@ -406,27 +411,151 @@ struct GarnetCLI {
             let wantEnabled = (sub == "enable")
             guard let targetPath = parsed.options["--config"] ?? parsed.positional.first else {
                 throw NSError(domain: "garnetctl", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "dual-display \(sub) requires --config <EFI-or-config.plist>"
+                    NSLocalizedDescriptionKey: "multi-display \(sub) requires --config <EFI-or-config.plist>"
                 ])
             }
-            let res = try OpenCoreValidator.setExperimentalDualDisplay(
+            let res = try OpenCoreValidator.setMultiDisplay(
                 targetURL: URL(fileURLWithPath: targetPath),
                 enabled: wantEnabled
             )
             if parsed.flags.contains("--json") {
                 try emitJSON(res)
             } else {
-                print("Dual Display (DP / HDMI) \(res.enabled ? "ENABLED (default)" : "DISABLED (garnet-dual-display=0)"): \(res.configPath)")
+                print("Multi-Display (DP / HDMI) \(res.enabled ? "ENABLED (default)" : "DISABLED (garnet-multi-display=0)"): \(res.configPath)")
                 print("  Backup: \(res.backupPath)")
                 if !res.removedLegacyTokens.isEmpty {
                     print("  Cleaned legacy boot-args: \(res.removedLegacyTokens.joined(separator: " "))")
                 }
-                print("  Reboot required for changes to take effect. Primary DP remains isolated if a secondary display is absent or unsupported.")
+                print("  Reboot required for changes to take effect. Primary display remains isolated if no secondary display is attached or supported.")
             }
             return 0
         default:
             throw NSError(domain: "garnetctl", code: 2, userInfo: [
-                NSLocalizedDescriptionKey: "Unknown dual-display subcommand '\(sub)' (expected status, enable, or disable)"
+                NSLocalizedDescriptionKey: "Unknown multi-display subcommand '\(sub)' (expected status, enable, or disable)"
+            ])
+        }
+    }
+
+    private static func parseOnOff(_ value: String, flag: String) throws -> Bool {
+        switch value.lowercased() {
+        case "on", "1", "true", "yes", "enable", "enabled":
+            return true
+        case "off", "0", "false", "no", "disable", "disabled":
+            return false
+        default:
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid value '\(value)' for \(flag) (expected on or off)"
+            ])
+        }
+    }
+
+    private static func cmdDisplayOptions(_ args: [String]) throws -> Int32 {
+        guard let sub = args.first else {
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "display-options requires a subcommand: status or set"
+            ])
+        }
+        let parsed = try parse(
+            Array(args.dropFirst()),
+            valueFlags: [
+                "--config", "--sysroot", "--hdr", "--link-bpc", "--high-refresh-synth",
+                "--scaler", "--uhbr", "--vrr", "--hdmi-frl",
+            ],
+            boolFlags: ["--json", "--defaults"]
+        )
+        switch sub {
+        case "status":
+            let env = buildEnv(sysRoot: parsed.options["--sysroot"])
+            let rep = DiagnosticsManager.collectStatus(env: env)
+            let liveOpts = OpenCoreValidator.DisplayFeatureOptions.from(bootArgs: rep.bootArgs ?? "")
+            var configPath: String?
+            var configOpts: OpenCoreValidator.DisplayFeatureOptions?
+            if let target = parsed.options["--config"] ?? parsed.positional.first {
+                let resolved = try OpenCoreValidator.resolveConfigURL(from: URL(fileURLWithPath: target))
+                configPath = resolved.path
+                configOpts = try OpenCoreValidator.readDisplayOptions(configURL: resolved)
+            }
+            if parsed.flags.contains("--json") {
+                struct DisplayOptionsStatusJSON: Codable {
+                    let live: OpenCoreValidator.DisplayFeatureOptions
+                    let configPath: String?
+                    let config: OpenCoreValidator.DisplayFeatureOptions?
+                }
+                try emitJSON(DisplayOptionsStatusJSON(live: liveOpts, configPath: configPath, config: configOpts))
+            } else {
+                let show = configOpts ?? liveOpts
+                let source = configPath != nil ? "OpenCore config (\(configPath!))" : "Live boot-args"
+                print("Display, High-Refresh & HDR (\(source)):")
+                print("  HDR10 & 10-bit:           \(show.hdrEnabled ? "ON (default)" : "OFF")")
+                print("  Link color depth cap:     \(show.linkBpcCap) bpc")
+                print("  High-refresh synthesis:   \(show.highRefreshSynth ? "ON (default)" : "OFF")")
+                print("  HiDPI scaler:             \(show.hidpiScaler ? "ON (default)" : "OFF")")
+                print("  DisplayPort UHBR:         \(show.dpUhbr ? "ON (default)" : "OFF")")
+                let vrrStr = show.vrrMode == 0 ? "off" : (show.vrrMode == 2 ? "force" : "standby (default)")
+                print("  Adaptive Sync / VRR:      \(vrrStr)")
+                print("  HDMI 2.1 FRL opt-in:      \(show.hdmiFrlOptIn ? "ON (pending HPO PHY)" : "OFF (default; HDMI 2.0 TMDS <= 600 MHz automatic)")")
+            }
+            return 0
+        case "set":
+            guard let targetPath = parsed.options["--config"] ?? parsed.positional.first else {
+                throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "display-options set requires --config <EFI-or-config.plist>"
+                ])
+            }
+            let targetURL = URL(fileURLWithPath: targetPath)
+            var opts = parsed.flags.contains("--defaults")
+                ? OpenCoreValidator.DisplayFeatureOptions()
+                : try OpenCoreValidator.readDisplayOptions(configURL: targetURL)
+            if let bpcRaw = parsed.options["--link-bpc"] {
+                guard let bpc = Int(bpcRaw), bpc == 8 || bpc == 10 || bpc == 12 else {
+                    throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                        NSLocalizedDescriptionKey: "Invalid --link-bpc '\(bpcRaw)' (expected 8, 10, or 12)"
+                    ])
+                }
+                opts.linkBpcCap = bpc
+                if bpc < 10 { opts.hdrEnabled = false }
+            }
+            if let hdrRaw = parsed.options["--hdr"] {
+                let on = try parseOnOff(hdrRaw, flag: "--hdr")
+                opts.hdrEnabled = on
+                if on && opts.linkBpcCap < 10 { opts.linkBpcCap = 10 }
+            }
+            if let synthRaw = parsed.options["--high-refresh-synth"] {
+                opts.highRefreshSynth = try parseOnOff(synthRaw, flag: "--high-refresh-synth")
+            }
+            if let scalerRaw = parsed.options["--scaler"] {
+                opts.hidpiScaler = try parseOnOff(scalerRaw, flag: "--scaler")
+            }
+            if let uhbrRaw = parsed.options["--uhbr"] {
+                opts.dpUhbr = try parseOnOff(uhbrRaw, flag: "--uhbr")
+            }
+            if let vrrRaw = parsed.options["--vrr"] {
+                switch vrrRaw.lowercased() {
+                case "off", "0": opts.vrrMode = 0
+                case "standby", "1", "default": opts.vrrMode = 1
+                case "force", "2": opts.vrrMode = 2
+                default:
+                    throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                        NSLocalizedDescriptionKey: "Invalid --vrr '\(vrrRaw)' (expected off, standby, or force)"
+                    ])
+                }
+            }
+            if let frlRaw = parsed.options["--hdmi-frl"] {
+                opts.hdmiFrlOptIn = try parseOnOff(frlRaw, flag: "--hdmi-frl")
+            }
+            let res = try OpenCoreValidator.setDisplayOptions(targetURL: targetURL, displayOptions: opts)
+            if parsed.flags.contains("--json") {
+                try emitJSON(res)
+            } else {
+                print("Updated display/HDR settings in \(res.configPath)")
+                print("  Backup:    \(res.backupPath)")
+                print("  boot-args: \(res.bootArgs)")
+                print("  Reboot required for changes to take effect.")
+            }
+            return 0
+        default:
+            throw NSError(domain: "garnetctl", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Unknown display-options subcommand '\(sub)' (expected status or set)"
             ])
         }
     }
@@ -643,7 +772,7 @@ struct GarnetCLI {
                 print("Boot State: \(bs)\(br)\(bt)")
             }
             print("BAR0 Size: \(rep.bar0CurrentMB.map { "\($0) MB" } ?? "unknown") | Display: \(rep.displayPrimaryStatus ?? "unknown")")
-            print("Dual Display (DP / HDMI): \(rep.dualDisplay.summary)")
+            print("Multi-Display (DP / HDMI): \(rep.multiDisplay.summary)")
             print("GarnetPCIBarCompat: mode=\(rep.iopciCompatMatchMode ?? "none"), IOPCIFamilyUUID=\(rep.iopciCompatUUID ?? "unknown")")
             print("SIP Ready For AuxKC: \(rep.sipReadyForAuxKC) | Vulkan ICD: \(rep.vulkanInstalled ? "installed" : "not installed") | VideoToolbox Bridge: \(rep.videoToolboxBridgeInstalled ? "installed" : "not installed") | VA-GVA Driver: \(rep.vaDriverInstalled ? "installed" : "not installed") | Denylist Entries: \(rep.denylistCount)")
             print("MediaExtension: \(rep.mediaExtension.summary)")
@@ -1080,8 +1209,10 @@ struct GarnetCLI {
           validate-oc --config <config.plist> [--mode full|small|auxkc|bootkc] [--bar full|small] [--install-mode auxkc|bootkc] [--amfi anchor|legacy] [--json]
           configure-oc --config <EFI-or-config.plist> [--mode full|small|auxkc|bootkc] [--bar full|small] [--install-mode auxkc|bootkc] [--amfi anchor|legacy] [--seal-ssv] [--payload <dir>] [--json]
           restore-oc --config <EFI-or-config.plist> [--backup <path>] [--strip-only] [--json]
-          dual-display <status|enable|disable> [--config <EFI-or-config.plist>] [--json]
-            Toggle automatic DP / HDMI dual display (enabled by default; sets garnet-dual-display=0 to disable, reboot required).
+          multi-display <status|enable|disable> [--config <EFI-or-config.plist>] [--json]
+            Toggle automatic DP / HDMI multi-display for up to 4 displays (enabled by default; sets garnet-multi-display=0 to disable, reboot required; alias: dual-display).
+          display-options <status|set> [--config <EFI-or-config.plist>] [--hdr on|off] [--link-bpc 8|10|12] [--high-refresh-synth on|off] [--scaler on|off] [--uhbr on|off] [--vrr off|standby|force] [--hdmi-frl on|off] [--defaults] [--json]
+            Inspect or update display, high-refresh, HiDPI, and HDR10 boot-args without modifying kexts, power settings, or SIP.
           sip <status|unlock-fs|lock> [--config <EFI-or-config.plist>] [--json]
             Inspect SIP status or surgically toggle OpenCore csr-active-config between 0x0002 (unlock-fs for /Library/GPUBundles) and 0x00000000 (lock Full SIP).
           install [--payload <dir>] [--mode auxkc|bootkc] [--with-vulkan|--without-vulkan] [--experimental-navi48] [--dry-run] [--json]

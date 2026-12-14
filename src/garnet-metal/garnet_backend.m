@@ -987,6 +987,42 @@ GARNET_INTERNAL VkDeviceAddress rdna4_vkGetBufferAddress(VkDevice dev,
     return RDNA4R.coreDev.vk.get_buffer_device_address(useDev, info);
 }
 
+GARNET_INTERNAL VkResult rdna4_drain_queue_bounded(VkQueue q, int queueKind, uint64_t budgetNs) {
+    if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE || q == VK_NULL_HANDLE ||
+        gm_vk_is_quarantined(&RDNA4R.coreDev)) {
+        return VK_ERROR_DEVICE_LOST;
+    }
+    const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
+    if (!vk->queue_submit || !vk->wait_for_fences) return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkFence fence = VK_NULL_HANDLE;
+    VkResult sr = rdna4_fence_take(&fence);
+    if (sr != VK_SUCCESS) return sr;
+
+    if (queueKind == 1) rdna4_compute_qlock();
+    else if (queueKind == 2) gm_mutex_lock(&RDNA4R.coreDev.transfer_q_mu);
+    else rdna4_qlock();
+    sr = vk->queue_submit(q, 0u, NULL, fence);
+    if (queueKind == 1) rdna4_compute_qunlock();
+    else if (queueKind == 2) gm_mutex_unlock(&RDNA4R.coreDev.transfer_q_mu);
+    else rdna4_qunlock();
+
+    if (sr != VK_SUCCESS) {
+        rdna4_fence_give(fence);
+        if (sr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, sr);
+        return sr;
+    }
+
+    VkResult wr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, budgetNs);
+    if (wr == VK_SUCCESS) {
+        rdna4_fence_give(fence);
+        return VK_SUCCESS;
+    }
+    if (wr == VK_ERROR_DEVICE_LOST) rdna4_quarantine(nil, wr);
+    /* Keep unresolved fence leaked so RADV never signals a recycled/destroyed fence. */
+    return wr;
+}
+
 GARNET_INTERNAL BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer cmd), BOOL *unresolved) {
     if (unresolved) *unresolved = NO;
     if (!block || !RDNA4R.ok || gm_vk_is_quarantined(&RDNA4R.coreDev)) {
@@ -995,7 +1031,8 @@ GARNET_INTERNAL BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer 
     }
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->allocate_command_buffers || !vk->begin_command_buffer ||
-        !vk->end_command_buffer || !vk->queue_submit || !vk->create_fence) {
+        !vk->end_command_buffer || !vk->queue_submit || !vk->create_fence ||
+        !vk->wait_for_fences) {
         if (err) *err = rdna4_err(11, @"RADV command dispatch unavailable");
         return NO;
     }
@@ -1043,29 +1080,36 @@ GARNET_INTERNAL BOOL rdna4_oneshot(NSError **err, void (^block)(VkCommandBuffer 
     VkResult sr = (er == VK_SUCCESS) ? rdna4_fence_take(&fence) : er;
     BOOL keepLeaked = NO;
     if (sr == VK_SUCCESS) {
-        /* Drain in-flight async compute work before one-shot GFX copies (replaceRegion:/getBytes:)
-         * so host transfers observe prior MEC writes and never race with live compute dispatches. */
-        if (RDNA4R.asyncComputeOn && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE && vk->queue_wait_idle) {
-            rdna4_compute_qlock();
-            (void)vk->queue_wait_idle(RDNA4R.coreDev.compute_q);
-            rdna4_compute_qunlock();
-        }
-        VkSubmitInfo si = {
-            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            .commandBufferCount = 1u,
-            .pCommandBuffers = &cmd,
-        };
-        rdna4_qlock();
-        if (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF)
-            gm_wc_sfence();
-        sr = vk->queue_submit(RDNA4R.q, 1u, &si, fence);
-        rdna4_qunlock();
-        if (sr == VK_SUCCESS) {
-            const uint64_t waitBudgetNs = gm_azero_drain_budget_ns(rdna4_is_ws() ? true : false);
-            sr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, waitBudgetNs);
-            if (sr != VK_SUCCESS) {
-                keepLeaked = YES;
+        const uint64_t drainDeadlineNs =
+            rdna4_now() + gm_azero_drain_budget_ns(rdna4_is_ws() ? true : false);
+        /* Drain in-flight async compute work with a bounded fence wait before one-shot GFX copies
+         * so host transfers observe prior MEC writes without unbounded queue_wait_idle stalls. */
+        if (RDNA4R.asyncComputeOn && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE) {
+            const uint64_t compBudgetNs = gm_deadline_remaining_ns(rdna4_now(), drainDeadlineNs);
+            VkResult dr = rdna4_drain_queue_bounded(RDNA4R.coreDev.compute_q, 1, compBudgetNs);
+            if (dr != VK_SUCCESS) {
+                sr = dr;
                 if (unresolved) *unresolved = YES;
+            }
+        }
+        if (sr == VK_SUCCESS) {
+            VkSubmitInfo si = {
+                .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                .commandBufferCount = 1u,
+                .pCommandBuffers = &cmd,
+            };
+            rdna4_qlock();
+            if (RDNA4R.coreDev.bar.full_bar || RDNA4R.coreDev.bar.shared_vram_mode != GM_SHARED_VRAM_FORCE_OFF)
+                gm_wc_sfence();
+            sr = vk->queue_submit(RDNA4R.q, 1u, &si, fence);
+            rdna4_qunlock();
+            if (sr == VK_SUCCESS) {
+                const uint64_t waitBudgetNs = gm_deadline_remaining_ns(rdna4_now(), drainDeadlineNs);
+                sr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, waitBudgetNs);
+                if (sr != VK_SUCCESS) {
+                    keepLeaked = YES;
+                    if (unresolved) *unresolved = YES;
+                }
             }
         }
         if (!keepLeaked) rdna4_fence_give(fence);

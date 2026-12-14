@@ -166,7 +166,7 @@ public struct OpenCoreRestoreResult: Codable, Equatable, Sendable {
     public let removedArtifacts: [String]
 }
 
-public struct DualDisplayToggleResult: Codable, Equatable, Sendable {
+public struct MultiDisplayToggleResult: Codable, Equatable, Sendable {
     public let configPath: String
     public let backupPath: String
     public let enabled: Bool
@@ -179,6 +179,13 @@ public struct PowerOptionsUpdateResult: Codable, Equatable, Sendable {
     public let configPath: String
     public let backupPath: String
     public let powerOptions: OpenCoreValidator.PowerFeatureOptions
+    public let bootArgs: String
+}
+
+public struct DisplayOptionsUpdateResult: Codable, Equatable, Sendable {
+    public let configPath: String
+    public let backupPath: String
+    public let displayOptions: OpenCoreValidator.DisplayFeatureOptions
     public let bootArgs: String
 }
 
@@ -601,33 +608,235 @@ public enum OpenCoreValidator {
         )
     }
 
-    // MARK: - Automatic Dual Display (DP / HDMI)
+    // MARK: - Display, High-Refresh & HDR Options
 
-    public static let dualDisplayBootArgPrefix = "garnet-dual-display="
-    public static let dualDisplayEnabledToken = "garnet-dual-display=1"
-    public static let dualDisplayDisabledToken = "garnet-dual-display=0"
-    static let legacyManualDualDisplayPrefixes = [
+    /// Display, high-refresh, HiDPI, and HDR10 options.
+    /// hdrEnabled, highRefreshSynth, hidpiScaler, dpUhbr default ON (10 bpc, VRR standby);
+    /// hdmiFrlOptIn defaults OFF (experimental HDMI 2.1 FRL > 600 MHz opt-in).
+    public struct DisplayFeatureOptions: Codable, Equatable, Sendable {
+        public var hdrEnabled: Bool
+        public var linkBpcCap: Int
+        public var highRefreshSynth: Bool
+        public var hidpiScaler: Bool
+        public var dpUhbr: Bool
+        public var vrrMode: Int
+        public var hdmiFrlOptIn: Bool
+
+        public init(
+            hdrEnabled: Bool = true,
+            linkBpcCap: Int = 10,
+            highRefreshSynth: Bool = true,
+            hidpiScaler: Bool = true,
+            dpUhbr: Bool = true,
+            vrrMode: Int = 1,
+            hdmiFrlOptIn: Bool = false
+        ) {
+            self.hdrEnabled = hdrEnabled
+            self.linkBpcCap = linkBpcCap
+            self.highRefreshSynth = highRefreshSynth
+            self.hidpiScaler = hidpiScaler
+            self.dpUhbr = dpUhbr
+            self.vrrMode = vrrMode
+            self.hdmiFrlOptIn = hdmiFrlOptIn
+        }
+
+        private static func lastValue(in tokens: [String], prefix: String) -> String? {
+            guard let tok = tokens.last(where: { $0.hasPrefix(prefix) }) else { return nil }
+            return String(tok.dropFirst(prefix.count))
+        }
+
+        public static func from(bootArgs: String) -> DisplayFeatureOptions {
+            let ordered = bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            let hdrAdvOff = lastValue(in: ordered, prefix: "garnet-hdradv=") == "0"
+            let hdr10Off = lastValue(in: ordered, prefix: "garnet-hdr10=") == "0"
+            let fb30Off = lastValue(in: ordered, prefix: "garnet-fb30=") == "0"
+
+            let parsedBpc = Int(lastValue(in: ordered, prefix: "garnet-linkbpc=") ?? "") ?? 10
+            let normBpc = (parsedBpc >= 12) ? 12 : ((parsedBpc >= 10) ? 10 : 8)
+
+            let synthOn = lastValue(in: ordered, prefix: "garnet-synth-modes=") != "0"
+            let scalerOn = lastValue(in: ordered, prefix: "garnet-scaler=") != "0"
+            let uhbrOn = lastValue(in: ordered, prefix: "garnet-uhbr=") != "0"
+
+            let vrrRaw = lastValue(in: ordered, prefix: "garnet-vrr=")
+            let vrrMode: Int
+            if vrrRaw == "0" {
+                vrrMode = 0
+            } else if vrrRaw == "2" {
+                vrrMode = 2
+            } else {
+                vrrMode = 1
+            }
+
+            let frlOn = lastValue(in: ordered, prefix: "garnet-hdmi-frl=") == "1"
+
+            return DisplayFeatureOptions(
+                hdrEnabled: !hdrAdvOff && !hdr10Off && !fb30Off && normBpc >= 10,
+                linkBpcCap: normBpc,
+                highRefreshSynth: synthOn,
+                hidpiScaler: scalerOn,
+                dpUhbr: uhbrOn,
+                vrrMode: vrrMode,
+                hdmiFrlOptIn: frlOn
+            )
+        }
+
+        public func resolved() -> DisplayFeatureOptions {
+            var opts = self
+            opts.linkBpcCap = (opts.linkBpcCap >= 12) ? 12 : ((opts.linkBpcCap >= 10) ? 10 : 8)
+            if opts.linkBpcCap < 10 {
+                opts.hdrEnabled = false
+            }
+            if opts.vrrMode < 0 || opts.vrrMode > 2 {
+                opts.vrrMode = 1
+            }
+            return opts
+        }
+
+        /// Boot-arg tokens for non-default display overrides only (clean default-ON omission).
+        public var bootArgTokens: [String] {
+            let r = resolved()
+            var tokens: [String] = []
+            if !r.hdrEnabled && r.linkBpcCap >= 10 {
+                tokens.append("garnet-hdradv=0")
+            }
+            if r.linkBpcCap != 10 {
+                tokens.append("garnet-linkbpc=\(r.linkBpcCap)")
+            }
+            if !r.highRefreshSynth {
+                tokens.append("garnet-synth-modes=0")
+            }
+            if !r.hidpiScaler {
+                tokens.append("garnet-scaler=0")
+            }
+            if !r.dpUhbr {
+                tokens.append("garnet-uhbr=0")
+            }
+            if r.vrrMode != 1 {
+                tokens.append("garnet-vrr=\(r.vrrMode)")
+            }
+            if r.hdmiFrlOptIn {
+                tokens.append("garnet-hdmi-frl=1")
+            }
+            return tokens
+        }
+    }
+
+    static let displayManagedPrefixes = [
+        "garnet-hdradv=", "garnet-hdr10=", "garnet-fb30=", "garnet-linkbpc=",
+        "garnet-synth-modes=", "garnet-scaler=", "garnet-uhbr=", "garnet-vrr=",
+        "garnet-hdmi-frl=",
+    ]
+
+    public static func readDisplayOptions(configURL: URL) throws -> DisplayFeatureOptions {
+        let resolvedURL = try resolveConfigURL(from: configURL)
+        let rawData = try Data(contentsOf: resolvedURL, options: .mappedIfSafe)
+        let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
+        guard let root = plistAny as? [String: Any] else {
+            return DisplayFeatureOptions()
+        }
+        let nvramAdd = (((root["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[nvramBootGUID] as? [String: Any]) ?? [:]
+        let bootArgs = (nvramAdd["boot-args"] as? String) ?? ""
+        return DisplayFeatureOptions.from(bootArgs: bootArgs)
+    }
+
+    public static func applyDisplayBootArgs(
+        to existing: String,
+        displayOptions: DisplayFeatureOptions
+    ) -> String {
+        var kept = existing
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+            .filter { tok in !displayManagedPrefixes.contains(where: { tok.hasPrefix($0) }) }
+        kept.append(contentsOf: displayOptions.resolved().bootArgTokens)
+        return kept.joined(separator: " ")
+    }
+
+    /// Update only display / high-refresh / HDR boot-args in config.plist
+    /// (with timestamped backup and post-write verification) without touching
+    /// Kernel.Add, Quirks, power options, csr-active-config, or AMFI mode.
+    public static func setDisplayOptions(
+        targetURL: URL,
+        displayOptions: DisplayFeatureOptions
+    ) throws -> DisplayOptionsUpdateResult {
+        let configURL = try resolveConfigURL(from: targetURL)
+        let rawData = try Data(contentsOf: configURL)
+        let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
+        guard var root = plistAny as? [String: Any] else {
+            throw OpenCoreConfigureError.failed("Root object of \(configURL.path) must be a dictionary")
+        }
+
+        let backupURL = try writeTimestampedBackup(rawData: rawData, nextTo: configURL, label: "garnet-backup")
+        let resolved = displayOptions.resolved()
+
+        var nvram = (root["NVRAM"] as? [String: Any]) ?? [:]
+        var nvramAdd = (nvram["Add"] as? [String: Any]) ?? [:]
+        var bootDict = (nvramAdd[nvramBootGUID] as? [String: Any]) ?? [:]
+        let existingArgs = (bootDict["boot-args"] as? String) ?? ""
+        let updatedArgs = applyDisplayBootArgs(to: existingArgs, displayOptions: resolved)
+        bootDict["boot-args"] = updatedArgs
+        nvramAdd[nvramBootGUID] = bootDict
+        nvram["Add"] = nvramAdd
+
+        var nvramDelete = (nvram["Delete"] as? [String: Any]) ?? [:]
+        var deleteKeys = (nvramDelete[nvramBootGUID] as? [String]) ?? []
+        if !deleteKeys.contains("boot-args") {
+            deleteKeys.append("boot-args")
+        }
+        nvramDelete[nvramBootGUID] = deleteKeys
+        nvram["Delete"] = nvramDelete
+        root["NVRAM"] = nvram
+
+        let newData = try PropertyListSerialization.data(fromPropertyList: root, format: .xml, options: 0)
+        try newData.write(to: configURL, options: .atomic)
+
+        let verified = try readDisplayOptions(configURL: configURL)
+        guard verified == resolved else {
+            try? rawData.write(to: configURL, options: .atomic)
+            throw OpenCoreConfigureError.failed("Post-write verification failed for display options (restored original config.plist)")
+        }
+
+        return DisplayOptionsUpdateResult(
+            configPath: configURL.path,
+            backupPath: backupURL.path,
+            displayOptions: resolved,
+            bootArgs: updatedArgs
+        )
+    }
+
+    // MARK: - Automatic Multi-Display (DP / HDMI, up to 4 Displays)
+
+    public static let multiDisplayBootArgPrefix = "garnet-multi-display="
+    public static let multiDisplayEnabledToken = "garnet-multi-display=1"
+    public static let multiDisplayDisabledToken = "garnet-multi-display=0"
+    public static let legacyDualDisplayBootArgPrefix = "garnet-dual-display="
+    static let legacyManualMultiDisplayPrefixes = [
         "garnet-disp2=", "garnet-fb2=", "garnet-m6=",
         "garnet-m6flip=", "garnet-m6flip1=", "garnet-dmubcmd=",
     ]
 
-    public static func experimentalDualDisplayEnabled(in bootArgs: String) -> Bool {
+    public static func multiDisplayEnabled(in bootArgs: String) -> Bool {
         let tokens = bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        let lastToken = tokens.last(where: { $0.hasPrefix(dualDisplayBootArgPrefix) })
-        return lastToken != dualDisplayDisabledToken
+        if let lastMulti = tokens.last(where: { $0.hasPrefix(multiDisplayBootArgPrefix) }) {
+            return lastMulti != multiDisplayDisabledToken
+        }
+        if let lastLegacy = tokens.last(where: { $0.hasPrefix(legacyDualDisplayBootArgPrefix) }) {
+            return lastLegacy != "garnet-dual-display=0"
+        }
+        return true
     }
 
-    public static func readExperimentalDualDisplay(configURL: URL) throws -> Bool {
+    public static func readMultiDisplay(configURL: URL) throws -> Bool {
         let resolvedURL = try resolveConfigURL(from: configURL)
         let rawData = try Data(contentsOf: resolvedURL, options: .mappedIfSafe)
         let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
         guard let root = plistAny as? [String: Any] else { return true }
         let nvramAdd = (((root["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[nvramBootGUID] as? [String: Any]) ?? [:]
         let bootArgs = (nvramAdd["boot-args"] as? String) ?? ""
-        return experimentalDualDisplayEnabled(in: bootArgs)
+        return multiDisplayEnabled(in: bootArgs)
     }
 
-    public static func applyDualDisplayBootArgs(
+    public static func applyMultiDisplayBootArgs(
         to existing: String,
         enabled: Bool
     ) -> (bootArgs: String, removedLegacy: [String]) {
@@ -635,33 +844,34 @@ public enum OpenCoreValidator {
         var removedLegacy: [String] = []
         for raw in existing.split(whereSeparator: { $0.isWhitespace }) {
             let tok = String(raw)
-            if tok == "garnet-dual-display" || tok.hasPrefix(dualDisplayBootArgPrefix) {
+            if tok == "garnet-multi-display" || tok.hasPrefix(multiDisplayBootArgPrefix)
+                || tok == "garnet-dual-display" || tok.hasPrefix(legacyDualDisplayBootArgPrefix) {
                 continue
             }
             if tok == "garnet-dmubcmd=0" {
                 kept.append(tok)
                 continue
             }
-            if legacyManualDualDisplayPrefixes.contains(where: { tok.hasPrefix($0) }) {
+            if legacyManualMultiDisplayPrefixes.contains(where: { tok.hasPrefix($0) }) {
                 removedLegacy.append(tok)
                 continue
             }
             kept.append(tok)
         }
         if !enabled {
-            kept.append(dualDisplayDisabledToken)
+            kept.append(multiDisplayDisabledToken)
         }
         return (kept.joined(separator: " "), removedLegacy)
     }
 
-    /// One-click toggle for automatic DP / HDMI dual display (default ON in Garnet.kext).
-    /// Backs up config.plist, strips redundant `garnet-dual-display=1` and legacy manual
-    /// dual-display boot-args when enabled, writes `garnet-dual-display=0` when disabled,
-    /// ensures NVRAM.Delete clears `boot-args`, and preserves all other settings.
-    public static func setExperimentalDualDisplay(
+    /// One-click toggle for automatic DP / HDMI multi-display (default ON in Garnet.kext).
+    /// Backs up config.plist, strips redundant `garnet-multi-display=1`, legacy `garnet-dual-display=*`,
+    /// and legacy manual multi-display boot-args when enabled, writes `garnet-multi-display=0` when
+    /// disabled, ensures NVRAM.Delete clears `boot-args`, and preserves all other settings.
+    public static func setMultiDisplay(
         targetURL: URL,
         enabled: Bool
-    ) throws -> DualDisplayToggleResult {
+    ) throws -> MultiDisplayToggleResult {
         let configURL = try resolveConfigURL(from: targetURL)
         let rawData = try Data(contentsOf: configURL)
         let plistAny = try PropertyListSerialization.propertyList(from: rawData, options: [], format: nil)
@@ -675,7 +885,7 @@ public enum OpenCoreValidator {
         var nvramAdd = (nvram["Add"] as? [String: Any]) ?? [:]
         var bootDict = (nvramAdd[nvramBootGUID] as? [String: Any]) ?? [:]
         let existingArgs = (bootDict["boot-args"] as? String) ?? ""
-        let updated = applyDualDisplayBootArgs(to: existingArgs, enabled: enabled)
+        let updated = applyMultiDisplayBootArgs(to: existingArgs, enabled: enabled)
         bootDict["boot-args"] = updated.bootArgs
         nvramAdd[nvramBootGUID] = bootDict
         nvram["Add"] = nvramAdd
@@ -715,13 +925,13 @@ public enum OpenCoreValidator {
             amfiMode: hasAnchorEnabled ? .anchor : .legacy,
             installMode: hasBootKCEnabled ? .bootkc : .auxkc
         )
-        let verifiedEnabled = try readExperimentalDualDisplay(configURL: configURL)
+        let verifiedEnabled = try readMultiDisplay(configURL: configURL)
         guard verifiedEnabled == enabled else {
             try? rawData.write(to: configURL, options: .atomic)
-            throw OpenCoreConfigureError.failed("Post-write verification failed for garnet-dual-display (restored original config.plist)")
+            throw OpenCoreConfigureError.failed("Post-write verification failed for garnet-multi-display (restored original config.plist)")
         }
 
-        return DualDisplayToggleResult(
+        return MultiDisplayToggleResult(
             configPath: configURL.path,
             backupPath: backupURL.path,
             enabled: enabled,
@@ -1389,7 +1599,7 @@ public enum OpenCoreValidator {
             ("garnet-jpeg", "VCN/JPEG 5.0 hardware decode"),
             ("garnet-mst", "DisplayPort 1.4/2.1 MST topology and VCPI allocation"),
             ("garnet-dmcub-fw", "DAL DMCUB display power firmware handoff"),
-            ("garnet-dual-display", "automatic DP / HDMI simultaneous dual display"),
+            ("garnet-multi-display", "automatic DP / HDMI multi-display (up to 4 displays)"),
             ("garnet-mes-umq", "MES 12.1 user-mode graphics queue (UMQ)")
         ] {
             let lastTok = argTokens.last(where: { $0.hasPrefix("\(key)=") })
@@ -1407,11 +1617,29 @@ public enum OpenCoreValidator {
                 ))
             }
         }
+        if let lastLegacyDual = argTokens.last(where: { $0.hasPrefix(legacyDualDisplayBootArgPrefix) }) {
+            let hasCanonicalMulti = argTokens.contains(where: { $0.hasPrefix(multiDisplayBootArgPrefix) })
+            if lastLegacyDual == "garnet-dual-display=0" {
+                findings.append(OpenCoreFinding(
+                    severity: hasCanonicalMulti ? .info : .warn,
+                    keyPath: "NVRAM.boot-args[garnet-dual-display]",
+                    message: hasCanonicalMulti
+                        ? "Legacy alias garnet-dual-display=0 is overridden by garnet-multi-display= and can be removed."
+                        : "Legacy alias garnet-dual-display=0 disables automatic DP / HDMI multi-display (prefer garnet-multi-display=0)."
+                ))
+            } else if lastLegacyDual == "garnet-dual-display=1" {
+                findings.append(OpenCoreFinding(
+                    severity: .info,
+                    keyPath: "NVRAM.boot-args[garnet-dual-display]",
+                    message: "Legacy alias garnet-dual-display=1 is redundant (automatic DP / HDMI multi-display is default ON; remove it)."
+                ))
+            }
+        }
         if argSet.contains("garnet-dmubcmd=0") {
             findings.append(OpenCoreFinding(
                 severity: .info,
                 keyPath: "NVRAM.boot-args[garnet-dmubcmd]",
-                message: "garnet-dmubcmd=0 disables DMUB display command submission independently (overrides default-ON garnet-dual-display)."
+                message: "garnet-dmubcmd=0 disables DMUB display command submission independently (overrides default-ON garnet-multi-display)."
             ))
         }
         for (key, desc) in [
@@ -1432,26 +1660,36 @@ public enum OpenCoreValidator {
                 message: "\(key)=0 disables \(desc)."
             ))
         }
-        if experimentalDualDisplayEnabled(in: bootArgsStr) {
+        if multiDisplayEnabled(in: bootArgsStr) {
             let redundantLegacy = argTokens.filter { tok in
                 tok != "garnet-dmubcmd=0" &&
-                legacyManualDualDisplayPrefixes.contains(where: { tok.hasPrefix($0) })
+                legacyManualMultiDisplayPrefixes.contains(where: { tok.hasPrefix($0) })
             }
             if !redundantLegacy.isEmpty {
                 findings.append(OpenCoreFinding(
                     severity: .warn,
-                    keyPath: "NVRAM.boot-args[garnet-dual-display-legacy]",
-                    message: "Redundant legacy dual-display boot-args present alongside default-ON garnet-dual-display: \(redundantLegacy.joined(separator: " ")) (re-apply the one-click Dual Display toggle to clean them)."
+                    keyPath: "NVRAM.boot-args[garnet-multi-display-legacy]",
+                    message: "Redundant legacy multi-display boot-args present alongside default-ON garnet-multi-display: \(redundantLegacy.joined(separator: " ")) (re-apply the one-click Multi-Display toggle to clean them)."
                 ))
             }
         }
-        for tok in argTokens where tok.hasPrefix(dualDisplayBootArgPrefix) {
-            let val = String(tok.dropFirst(dualDisplayBootArgPrefix.count))
+        for tok in argTokens where tok.hasPrefix(multiDisplayBootArgPrefix) {
+            let val = String(tok.dropFirst(multiDisplayBootArgPrefix.count))
+            if val != "0" && val != "1" {
+                findings.append(OpenCoreFinding(
+                    severity: .warn,
+                    keyPath: "NVRAM.boot-args[garnet-multi-display]",
+                    message: "Unexpected \(tok) value for automatic multi-display; expected 0 or 1."
+                ))
+            }
+        }
+        for tok in argTokens where tok.hasPrefix(legacyDualDisplayBootArgPrefix) {
+            let val = String(tok.dropFirst(legacyDualDisplayBootArgPrefix.count))
             if val != "0" && val != "1" {
                 findings.append(OpenCoreFinding(
                     severity: .warn,
                     keyPath: "NVRAM.boot-args[garnet-dual-display]",
-                    message: "Unexpected \(tok) value for automatic dual display; expected 0 or 1."
+                    message: "Unexpected \(tok) value for legacy dual-display alias; expected 0 or 1 (prefer garnet-multi-display=0)."
                 ))
             }
         }
@@ -1468,7 +1706,10 @@ public enum OpenCoreValidator {
         for (key, label) in [
             ("garnet-fb30", "10-bit RGB30 framebuffer"),
             ("garnet-hdradv", "HDR capability advertisement"),
-            ("garnet-hdr10", "HDR10 signaling")
+            ("garnet-hdr10", "HDR10 signaling"),
+            ("garnet-scaler", "HiDPI scaled resolutions"),
+            ("garnet-uhbr", "DisplayPort 2.1 UHBR link rates"),
+            ("garnet-hdmi-frl", "HDMI 2.1 FRL opt-in")
         ] {
             for tok in argTokens where tok.hasPrefix("\(key)=") {
                 let val = String(tok.dropFirst(key.count + 1))
@@ -2576,9 +2817,10 @@ public enum OpenCoreValidator {
                 "garnet-audio=", "garnet-vrr=", "garnet-hdmi-frl=",
                 "garnet-jpeg=", "garnet-mst=", "garnet-odm=", "garnet-mes-umq=",
                 "garnet-bootkc=", "garnet-fanctl=", "garnet-smc-fans=", "garnet-smc-gpus=",
-                dualDisplayBootArgPrefix,
+                multiDisplayBootArgPrefix,
+                legacyDualDisplayBootArgPrefix,
                 "rdna4-", "rdna4bringup", "navi48-", "navi48bringup"
-            ] + powerManagedPrefixes + legacyManualDualDisplayPrefixes
+            ] + powerManagedPrefixes + legacyManualMultiDisplayPrefixes
             let kept = existing.split(whereSeparator: { $0.isWhitespace }).map(String.init).filter { tok in
                 !stripPrefixes.contains(where: { tok.hasPrefix($0) })
             }
@@ -2812,8 +3054,8 @@ public enum OpenCoreValidator {
           - garnet-vrr=0          Disables default-ON DCN 4.0.1 Variable Refresh Rate / FreeSync.
           - garnet-mst=0          Disables default-ON DisplayPort 1.4/2.1 MST topology and VCPI allocation.
           - garnet-hdmi-frl=1 / =0 Opt-in HDMI 2.1 Fixed Rate Link modeset (default OFF; =0 disables).
-          - garnet-dual-display=0 Disables default-ON automatic DP / HDMI simultaneous dual display (single-monitor DP retains full DET0/UCLK power savings when no secondary monitor is attached).
-          - garnet-dmubcmd=0      Disables DMUB display command submission independently (overrides default-ON garnet-dual-display).
+          - garnet-multi-display=0 Disables default-ON automatic DP / HDMI multi-display (up to 4 displays; legacy alias garnet-dual-display=0 is still accepted; single-monitor DP retains full DET0/UCLK power savings when no secondary monitor is attached).
+          - garnet-dmubcmd=0      Disables DMUB display command submission independently (overrides default-ON garnet-multi-display).
         """
     }
 }

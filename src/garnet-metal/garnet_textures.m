@@ -2569,7 +2569,8 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
     tex->_iosPlane = plane;
     tex->_iosBpr = pbpr;
     tex->_disp = NO;
-    tex->_captureSurface = ((d.usage & MTLTextureUsageRenderTarget) != 0u) &&
+    tex->_captureSurface = (d.usage == MTLTextureUsageUnknown ||
+                            (d.usage & MTLTextureUsageRenderTarget) != 0u) &&
                           rdna4_is_capture_surface_caller();
     tex->_img = val->img;
     tex->_view = val->view;

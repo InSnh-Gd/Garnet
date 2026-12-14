@@ -71,7 +71,7 @@ static void test_scanout_flip_state_and_fallbacks(void) {
     tf = 1u;
     assert(gm_scanout_acquire_verdict(0, &tf, 2u) == GM_SCANOUT_ACQ_OK && tf == 0u);
 
-    /* Status verdict: healthy, mode-change rebind, and storm/restore fail-closed. */
+    /* Status verdict: healthy, mode-change/DPMS rebind, and storm/fault/watchdog fail-closed. */
     struct rdna4n_scan_status st;
     memset(&st, 0, sizeof(st));
     st.acquired = 1u;
@@ -82,9 +82,42 @@ static void test_scanout_flip_state_and_fallbacks(void) {
     st.flags = RDNA4N_SCANST_MODE_CHANGE;
     st.watchdog_restores = 0u;
     assert(gm_scanout_status_verdict(0, &st) == GM_SCANOUT_ST_MODE_CHANGE);
+    /* Clean non-storm, non-fault, non-watchdog restore in flight (e.g. DPMS/modeset) rebinds cleanly. */
+    st.acquired = 0u;
+    st.flags = RDNA4N_SCANST_MODE_CHANGE | RDNA4N_SCANST_RESTORING;
+    st.watchdog_restores = 0u;
+    assert(gm_scanout_status_verdict(0, &st) == GM_SCANOUT_ST_MODE_CHANGE);
+    st.acquired = 1u;
+    st.flags = RDNA4N_SCANST_RESTORING;
+    st.watchdog_restores = 0u;
+    assert(gm_scanout_status_verdict(0, &st) == GM_SCANOUT_ST_MODE_CHANGE);
+    st.flags = RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_WANT_RESTORE;
+    assert(gm_scanout_status_verdict(0, &st) == GM_SCANOUT_ST_FAIL_CLOSED);
+    st.flags = RDNA4N_SCANST_RESTORING;
+    st.watchdog_restores = 1u;
+    assert(gm_scanout_status_verdict(0, &st) == GM_SCANOUT_ST_FAIL_CLOSED);
+    st.acquired = 0u;
+    st.flags = 0u;
+    st.watchdog_restores = 0u;
+    assert(gm_scanout_status_verdict(0, &st) == GM_SCANOUT_ST_FAIL_CLOSED);
+    st.acquired = 0u;
+    st.flags = RDNA4N_SCANST_MODE_CHANGE;
     st.watchdog_restores = 1u;
     assert(gm_scanout_status_verdict(0, &st) == GM_SCANOUT_ST_FAIL_CLOSED);
     assert(gm_scanout_status_verdict(-EIO, &st) == GM_SCANOUT_ST_FAIL_CLOSED);
+
+    /* DPMS-blanked query clears LIT and GEOM_OK: query_valid stays false so clients defer
+     * re-acquisition on cooldown instead of burning acquire retries into permanent OFF. */
+    struct rdna4n_scan_query dq;
+    memset(&dq, 0, sizeof(dq));
+    dq.flags = RDNA4N_SCANQ_NATIVE;
+    dq.plane_w = 2560u;
+    dq.plane_h = 1600u;
+    dq.pitch_px = 2560u;
+    dq.hubp_format = RDNA4N_SCAN_FMT_ARGB2101010;
+    assert(!gm_scanout_query_valid(&dq, true, &pitch, &slotBytes));
+    dq.flags = RDNA4N_SCANQ_NATIVE | RDNA4N_SCANQ_LIT | RDNA4N_SCANQ_GEOM_OK;
+    assert(gm_scanout_query_valid(&dq, true, &pitch, &slotBytes) && pitch == 10240u);
 
     /* Present verdict mapping. */
     assert(gm_scanout_present_verdict(0) == GM_SCANOUT_PRES_OK);
@@ -146,11 +179,32 @@ static void test_scanout_flip_state_and_fallbacks(void) {
 
 static void test_shared_primary_across_modeset(void) {
     const uint32_t primary = RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE;
+    const uint32_t secondary = RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE;
     const uint32_t composite = rdna4df_draw_bits("UberCompositeFragment");
     assert(!gm_scanout_primary_write(true, true, false, 0u));
     assert(!gm_scanout_primary_write(false, true, false, primary));
     assert(!gm_scanout_primary_write(true, false, false, primary));
     assert(!gm_scanout_primary_write(true, true, true, primary));
+    assert(gm_scanout_secondary_write(secondary));
+    assert(!gm_scanout_secondary_write(primary));
+    assert(!gm_scanout_secondary_write(0u));
+    /* MTLTextureUsageUnknown (0) and MTLTextureUsageRenderTarget (4) allow primary writes;
+     * ShaderRead-only (1) does not. */
+    assert(gm_scanout_rt_usage_allows_primary(0u));
+    assert(gm_scanout_rt_usage_allows_primary(4u));
+    assert(gm_scanout_rt_usage_allows_primary(1u | 4u));
+    assert(!gm_scanout_rt_usage_allows_primary(1u));
+    assert(!gm_scanout_rt_usage_allows_primary(2u));
+    /* Post-modeset single-display or distinct-geometry ioaccel_vram swapchain surfaces
+     * whose _primaryPlane has not latched yet must NOT be blocked from re-acquiring scanout,
+     * while confirmed secondary surfaces and ambiguous dual_same_geom surfaces ARE rejected. */
+    assert(!gm_scanout_ioaccel_vram_reject(false, false, true, true));
+    assert(!gm_scanout_ioaccel_vram_reject(true, false, false, false));
+    assert(!gm_scanout_ioaccel_vram_reject(true, true, false, false));
+    assert(!gm_scanout_ioaccel_vram_reject(true, true, false, true));
+    assert(gm_scanout_ioaccel_vram_reject(true, false, true, false));
+    assert(gm_scanout_ioaccel_vram_reject(true, false, true, true));
+    assert(gm_scanout_ioaccel_vram_reject(true, false, false, true));
     assert(!rdna4df_should_present(composite, 0, 0));
     assert(!rdna4df_should_present(composite | RDNA4DF_W_PRIMARY_PLANE | RDNA4DF_W_SHADER_FALLBACK, 0, 0));
     assert(!rdna4df_should_present(RDNA4DF_W_DRAW_FILL | RDNA4DF_W_PRIMARY_PLANE, 0, 0));

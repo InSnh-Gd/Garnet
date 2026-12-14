@@ -86,10 +86,10 @@ struct StatusTroubleshootView: View {
                                 Text(st.displayPrimaryStatus ?? "unknown")
                             }
                             GridRow {
-                                Text("Dual Display (DP / HDMI):").bold()
-                                Text(st.dualDisplay.summary)
+                                Text("Multi-Display (DP / HDMI):").bold()
+                                Text(st.multiDisplay.summary)
                                     .font(.system(.caption, design: .monospaced))
-                                    .foregroundColor(dualDisplayColor(st.dualDisplay.badge))
+                                    .foregroundColor(multiDisplayColor(st.multiDisplay.badge))
                                     .gridCellColumns(3)
                             }
                             GridRow {
@@ -651,7 +651,7 @@ struct StatusTroubleshootView: View {
         return .green
     }
 
-    private func dualDisplayColor(_ badge: String) -> Color {
+    private func multiDisplayColor(_ badge: String) -> Color {
         switch badge {
         case "Active": return .green
         case "Probing", "Sleep", "Unplugged": return .blue

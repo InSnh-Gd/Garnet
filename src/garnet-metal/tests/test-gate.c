@@ -275,12 +275,42 @@ static void test_killfile_denylist_and_grnt_probe(void) {
     rmdir(dir);
 }
 
+typedef struct {
+    bool saw_exact_deny_file;
+    bool deny_only_file;
+} exact_deny_probe_ctx_t;
+
+static int fake_sandbox_deny_exact_denylist_file(void *ctx, const char *op, const char *path) {
+    exact_deny_probe_ctx_t *c = (exact_deny_probe_ctx_t *)ctx;
+    if (op && strcmp(op, "file-read-data") == 0 && path &&
+        strcmp(path, GM_PATH_DENY_DIR_PRIMARY "/" GM_PATH_DENY_FILENAME) == 0) {
+        c->saw_exact_deny_file = true;
+        return c->deny_only_file ? 1 : 0;
+    }
+    return 0;
+}
+
+static void test_seatbelt_probes_exact_denylist_file(void) {
+    exact_deny_probe_ctx_t ctx = { .saw_exact_deny_file = false, .deny_only_file = true };
+    gm_platform_ops_t plat = {
+        .ctx = &ctx,
+        .sandbox_check_fn = fake_sandbox_deny_exact_denylist_file,
+    };
+    gm_seatbelt_latch_t latch = { 0 };
+    gm_gate_probe_seatbelt(&latch, &plat);
+    assert(ctx.saw_exact_deny_file);
+    assert(atomic_load(&latch.read_denied) == 1);
+    assert(atomic_load(&latch.stat_denied) == 0);
+    assert(atomic_load(&latch.write_denied) == 0);
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     (void)argv;
     test_process_classification_and_root_gate();
     test_seatbelt_latch_and_ws_m4ex06_lockout();
     test_killfile_denylist_and_grnt_probe();
+    test_seatbelt_probes_exact_denylist_file();
     printf("PASS test-gate\n");
     return 0;
 }

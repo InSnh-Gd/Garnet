@@ -19,6 +19,8 @@
 #include <IOSurface/IOSurface.h>
 #include <time.h>
 
+GARNET_INTERNAL_EXTERN VkResult rdna4_drain_queue_bounded(VkQueue q, int queueKind, uint64_t budgetNs);
+
 @interface GarnetFXRetirement : NSObject {
 @public
     id owner;
@@ -1588,18 +1590,12 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
             }
         }
         return wr == VK_SUCCESS;
-    } else if (RDNA4R.coreDev.vk.queue_wait_idle) {
-        VkResult wr;
-        if (isCompute && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE) {
-            rdna4_compute_qlock();
-            wr = RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.coreDev.compute_q);
-            rdna4_compute_qunlock();
-        } else {
-            rdna4_qlock();
-            wr = RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.q);
-            rdna4_qunlock();
-        }
-        return wr == VK_SUCCESS;
+    } else {
+        VkQueue dq = (isCompute && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE)
+            ? RDNA4R.coreDev.compute_q : RDNA4R.q;
+        const int qKind = (isCompute && dq == RDNA4R.coreDev.compute_q) ? 1 : 0;
+        const uint64_t waitNs = gm_azero_drain_budget_ns(rdna4_is_ws() ? true : false);
+        return rdna4_drain_queue_bounded(dq, qKind, waitNs) == VK_SUCCESS;
     }
     return NO;
 }
@@ -1798,33 +1794,22 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
         return NO;
     }
     _core.ext_wait_count = 0u;
-    VkResult wr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, UINT64_C(10000000000));
+    const uint64_t waitNs = gm_azero_drain_budget_ns(rdna4_is_ws() ? true : false);
+    VkResult wr = vk->wait_for_fences(RDNA4R.dev, 1u, &fence, VK_TRUE, waitNs);
     if (wr == VK_SUCCESS) {
         rdna4_fence_give(fence);
         return YES;
     }
-    if (_hasIOSWritebacks || _hasIOSUploads) {
-        _gpuRetireUnresolved = YES;
+    _gpuRetireUnresolved = YES;
+    if (_hasIOSWritebacks || _hasIOSUploads || wr == VK_ERROR_DEVICE_LOST) {
         rdna4_quarantine(self, wr);
-        return NO;
-    }
-    if (wr == VK_ERROR_DEVICE_LOST) {
-        rdna4_quarantine(self, wr);
-        if (vk->destroy_fence) vk->destroy_fence(RDNA4R.dev, fence, NULL);
-    } else {
-        if (vk->queue_wait_idle) {
-            if (useComp) {
-                rdna4_compute_qlock();
-                (void)vk->queue_wait_idle(RDNA4R.coreDev.compute_q);
-                rdna4_compute_qunlock();
-            } else {
-                rdna4_qlock();
-                (void)vk->queue_wait_idle(RDNA4R.q);
-                rdna4_qunlock();
-            }
+    } else if (RDNA4R.seqnoPage.attached) {
+        bool hung = false, poisoned = false;
+        if (gm_seqno_page_is_faulted(&RDNA4R.seqnoPage, &hung, &poisoned) && hung) {
+            rdna4_quarantine(self, VK_ERROR_DEVICE_LOST);
         }
-        if (vk->destroy_fence) vk->destroy_fence(RDNA4R.dev, fence, NULL);
     }
+    /* Keep unresolved fence leaked rather than falling back to unbounded queue_wait_idle. */
     return NO;
 }
 

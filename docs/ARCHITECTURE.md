@@ -121,7 +121,7 @@ Userspace opens `IOAccelGarnetNativeClient` via `IOServiceOpen(..., GARNETN_UC_T
 
 ### IORegistry telemetry properties
 
-- `GarnetDriver`: `Garnet,Version`, `Garnet,Build`, `Garnet,BootState`, `Garnet,BootReason`, `Garnet,BootKCLateBind`, `Garnet,Watchdog`, `Garnet,WatchdogFailCount`, `Garnet,StageReachedName`, `Garnet,GfxOff`, `Garnet,DalDmub`, `Garnet,PatStatus`, `Garnet,PcieAtomicOps`, `Garnet,S3State`, `Garnet,RunPmStatus`, `Garnet,DualDisplayState`, `Garnet,IRQFaults`, `Garnet,WebKitMmapStatus`.
+- `GarnetDriver`: `Garnet,Version`, `Garnet,Build`, `Garnet,BootState`, `Garnet,BootReason`, `Garnet,BootKCLateBind`, `Garnet,Watchdog`, `Garnet,WatchdogFailCount`, `Garnet,StageReachedName`, `Garnet,GfxOff`, `Garnet,DalDmub`, `Garnet,PatStatus`, `Garnet,PcieAtomicOps`, `Garnet,S3State`, `Garnet,RunPmStatus`, `Garnet,MultiDisplayState`, `Garnet,MultiDisplayActiveCount`, `Garnet,MultiDisplaySlotCount`, `Garnet,IRQFaults`, `Garnet,WebKitMmapStatus`.
 - `GarnetAccelerator`: `Garnet,Ready`, `Garnet,DisplayActive`, `Garnet,VRAMBytes`, `Garnet,MemoryCaps`, `Garnet,MetalABI`, `Garnet,IOReport`, `IODVDBundleName`, `IOGLBundleName`, and `PerformanceStatistics` (`Device Utilization %`, `Core Clock(MHz)`, `Memory Clock(MHz)`, `Temperature(C)`, `Total Power(W)`, `Fan Speed(RPM)`, `Fan Speed(%)`).
 - `AMDGarnetPrimaryFramebuffer` and `GarnetHDAU`: `Garnet,VrrState`, `Garnet,VrrRangeHz`, `Garnet,AudioState`, `Garnet,AudioEld`, `Garnet,SubVP`, `Garnet,HDAState`, `Garnet,HDARunning`.
 
@@ -133,7 +133,7 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 | --- | --- | --- |
 | Boot, PCI, and safety | `garnet`, `garnet-bootkc` (when built with `GARNET_BOOTKC_LATEBIND=1`), `garnet-watchdog`, `garnet-full-bar`, `garnet-rebar-compat`, `garnet-pat-wc`, `garnet-pcie-atomic`, `garnet-ioreport`, `garnet-webkitgpu`, `garnet-gl` | `garnet-watchdog-eager=1`, `garnet-stage=<N>`, `garnet-boot-timeout=<sec>` |
 | Power and clocks | `garnet-gfx-cg`, `garnet-idle-dpm`, `garnet-det0`, `garnet-fams2`, `garnet-dmcub-fw` | `garnet-gfxoff=1`, `garnet-idle-clamp=1`, `garnet-uclk-pin=1`, `garnet-subvp=1` + `garnet-subvp-stage=1..4` (`garnet-mall=0` kills), `garnet-s3=1`, `garnet-runpm=1` |
-| Display, media, compute | `garnet-vrr`, `garnet-hdr10`, `garnet-dual-display`, `garnet-mst`, `garnet-scaler`, `garnet-hwcursor`, `garnet-audio`, `garnet-i2c`, `garnet-ddc`, `garnet-mes-umq`, `garnet-vcn`, `garnet-vcn-dpg`, `garnet-vt`, `garnet-jpeg`, `garnet-gva` | `garnet-hdmi-frl=1`, `garnet-odm=1`, `garnet-same-size=1` |
+| Display, media, compute | `garnet-vrr`, `garnet-hdr10`, `garnet-multi-display` (legacy alias `garnet-dual-display`), `garnet-mst`, `garnet-scaler`, `garnet-hwcursor`, `garnet-audio`, `garnet-i2c`, `garnet-ddc`, `garnet-mes-umq`, `garnet-vcn`, `garnet-vcn-dpg`, `garnet-vt`, `garnet-jpeg`, `garnet-gva` | `garnet-hdmi-frl=1`, `garnet-odm=1`, `garnet-same-size=1` |
 
 ### Canonical `GARNET_*` runtime environment variables
 
@@ -153,11 +153,11 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 | Video decode/encode stutter (`GarnetVT`, `MediaExtension`, VCN 5.0) | `src/garnet-vt/garnet_vt_decoder.c`, `src/garnet-vt/garnet_vt_pipeline.c`, `src/garnet-media-ext/GarnetMediaExtDecoder.m`, `src/garnet-va-gva/garnet_va_gva_bridge.c`, `src/garnet/src/amd/garnet_vcn_ring.cpp`, `src/garnet/src/amd/vcn_v5_0_0.cpp` |
 | Installer, BootKC late-bind, `AMFIAnchor`, OpenCore, watchdog | `src/garnet/src/syskc_latebind.cpp`, `src/garnet-accel/src/accel_latebind.cpp`, `src/garnet/src/amd/garnet_boot_watchdog_pure.h`, `src/garnet-app/Sources/GarnetCore/OpenCoreValidator.swift`, `src/garnet-app/Sources/GarnetCore/SystemDiskInstaller.swift`, `tools/rdna4/recover-uninstall.sh` |
 
-### Display, scanout, HDR10, and dual display
+### Display, scanout, HDR10, and multi-display
 
 - Call path: `WindowServer` -> `GarnetMetal` (`garnet_surface.m`, `core/gm_surface_display.c`, `garnet_hdr_pq.h`) -> `'GRNT'` `RDNA4N_SEL_SCAN_PRESENT` and `RDNA4N_SEL_SCANX_PRESENT` (`GarnetNativeClient.cpp`) -> `dcn_scanout_mt.cpp` (`rdna4scan`) and `GarnetPrimaryFbModeset.cpp` -> `src/dcn41/dcn41_hubp.c` and `dcn41_otg.c`.
-- Multi-display and DisplayPipe: `dcn41_hdmi_auto.cpp`, `GarnetDisplayNub.cpp`, and `GarnetAccelLink.cpp` (`disp_hook`) coordinate secondary pipe bring-up and `GarnetDisplayFramebuffer` handoff.
-- Checks: `Garnet,DisplayActive`, `Garnet,DualDisplayState`, `Garnet,DisplayPeerLastRefusal`, and `rdna4n_scan_query.flags` (`RDNA4N_SCANQ_HDR10`, `RDNA4N_SCANQ_DUAL_ACTIVE`).
+- Multi-display and DisplayPipe (up to 4 displays across 4 OTGs): `dcn41_hdmi_auto.cpp`, `GarnetDisplayNub.cpp`, and `GarnetAccelLink.cpp` (`disp_hook`) coordinate persistent secondary slots, multi-display hotplug bring-up, and `GarnetDisplayFramebuffer` handoff.
+- Checks: `Garnet,DisplayActive`, `Garnet,MultiDisplayState`, `Garnet,MultiDisplayActiveCount`, `Garnet,MultiDisplaySlotCount`, `Garnet,DisplayPeerLastRefusal`, and `rdna4n_scan_query.flags` (`RDNA4N_SCANQ_HDR10`, `RDNA4N_SCANQ_DUAL_ACTIVE`).
 
 ### Idle power, SMU clocks, DPM, GFXOFF, and UCLK
 

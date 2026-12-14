@@ -419,9 +419,45 @@ trigger_recovery_reboot() {
     esac
 }
 
+log_watchdog_diagnostics() {
+    local ioreg_out snap
+    ioreg_out=$("$IOREG_BIN" -rc GarnetDriver -d 2 2>/dev/null || true)
+    if [ -z "$ioreg_out" ]; then
+        log_line "Watchdog snapshot: GarnetDriver=<absent>"
+        return 0
+    fi
+    snap=$(awk '
+        function extract(line, key,    v) {
+            v = line
+            sub("^.*\"" key "\"[[:space:]]*=[[:space:]]*", "", v)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+            if (v ~ /^".*"$/) {
+                sub(/^"/, "", v)
+                sub(/"$/, "", v)
+            }
+            return v
+        }
+        /"Garnet,BootState"[[:space:]]*=/        { if (bs == "") bs = extract($0, "Garnet,BootState") }
+        /"Garnet,BootReason"[[:space:]]*=/       { if (br == "") br = extract($0, "Garnet,BootReason") }
+        /"Garnet,AgdcStatus"[[:space:]]*=/       { if (ag == "") ag = extract($0, "Garnet,AgdcStatus") }
+        /"Garnet,StageReachedName"[[:space:]]*=/ { if (st == "") st = extract($0, "Garnet,StageReachedName") }
+        /"Garnet,AutoDisarmCause"[[:space:]]*=/  { if (ad == "") ad = extract($0, "Garnet,AutoDisarmCause") }
+        END {
+            printf "BootState=%s BootReason=%s AgdcStatus=%s StageReachedName=%s AutoDisarmCause=%s",
+                (bs != "" ? bs : "<unset>"),
+                (br != "" ? br : "<unset>"),
+                (ag != "" ? ag : "<unset>"),
+                (st != "" ? st : "<unset>"),
+                (ad != "" ? ad : "<unset>")
+        }
+    ' <<< "$ioreg_out")
+    log_line "Watchdog snapshot: $snap"
+}
+
 park_and_recover_reboot() {
     local cur_wd=$1
     local reason=$2
+    log_watchdog_diagnostics
     if [ "$WATCHDOG_AUTO_REBOOT" != "1" ]; then
         log_line "Watchdog preserved (auto-reboot disabled): $reason"
         return 0

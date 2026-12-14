@@ -91,7 +91,7 @@ sudo /Applications/Garnet.app/Contents/Resources/garnetctl install --mode auxkc
 
 | 分组 | 子命令 |
 | --- | --- |
-| 预检与 OpenCore | `preflight`、`validate-oc`、`configure-oc`、`restore-oc`、`dual-display`、`sip` |
+| 预检与 OpenCore | `preflight`、`validate-oc`、`configure-oc`、`restore-oc`、`multi-display`、`display-options`、`sip` |
 | 安装、健康检查与恢复 | `install`、`rebuild-aux`、`uninstall`、`status`、`verify`、`watchdog` |
 | 运行时、API 与性能分析 | `vt-run`、`app-profile`、`launch`、`denylist`、`vulkan`、`opengl`、`cache`、`plugin`、`fx`、`trace` |
 | 导出与诊断 | `export-pcibarcompat`、`export-recovery-tool`、`export-anchor-injector`、`export-diag` |

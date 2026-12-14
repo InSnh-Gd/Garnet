@@ -245,22 +245,28 @@ public struct RunPmTelemetry: Equatable, Sendable {
     }
 }
 
-public struct DualDisplayStatus: Codable, Equatable, Sendable {
+public struct MultiDisplayStatus: Codable, Equatable, Sendable {
     public let enabled: Bool?
     public let state: String?
     public let mode: String?
     public let reason: String?
+    public let activeCount: Int?
+    public let slotCount: Int?
 
     public init(
         enabled: Bool? = nil,
         state: String? = nil,
         mode: String? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        activeCount: Int? = nil,
+        slotCount: Int? = nil
     ) {
         self.enabled = enabled
         self.state = state
         self.mode = mode
         self.reason = reason
+        self.activeCount = activeCount
+        self.slotCount = slotCount
     }
 
     public var badge: String {
@@ -282,6 +288,8 @@ public struct DualDisplayStatus: Codable, Equatable, Sendable {
         var parts: [String] = [badge]
         if let mode, !mode.isEmpty, mode != "none" {
             parts.append(mode)
+        } else if state == "unplugged", let slotCount, slotCount > 0 {
+            parts.append("\(slotCount) secondary \(slotCount == 1 ? "slot" : "slots") ready")
         }
         if let reason, !reason.isEmpty, reason != "ok", reason != "disabled" {
             parts.append("reason=\(reason)")
@@ -602,7 +610,7 @@ public struct RuntimeStatusReport: Codable, Equatable, Sendable {
     public let securityPosture: SecurityPostureInfo
     public let recoveryCompleteNotice: String?
     public let powerFeatures: PowerFeatureStatus
-    public let dualDisplay: DualDisplayStatus
+    public let multiDisplay: MultiDisplayStatus
     public let s3OptIn: Bool?
     public let s3State: String?
     public let s3Status: String?
@@ -719,10 +727,16 @@ public enum DiagnosticsManager {
         var runPmStatus: String?
         var patStatus: String?
         var thermalStatus: String?
-        var dualDisplayEnabled: Bool?
-        var dualDisplayState: String?
-        var dualDisplayMode: String?
-        var dualDisplayReason: String?
+        var multiDisplayEnabled: Bool?
+        var multiDisplayState: String?
+        var multiDisplayMode: String?
+        var multiDisplayReason: String?
+        var multiDisplayActiveCount: Int?
+        var multiDisplaySlotCount: Int?
+        var legacyDualEnabled: Bool?
+        var legacyDualState: String?
+        var legacyDualMode: String?
+        var legacyDualReason: String?
 
         for rawLine in drvIoreg.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -770,14 +784,26 @@ public enum DiagnosticsManager {
                 patStatus = s
             } else if line.contains("\"Garnet,Thermal\""), let s = stringValue(from: line) {
                 thermalStatus = s
+            } else if line.contains("\"Garnet,MultiDisplayEnabled\""), let b = boolValue(from: line) {
+                multiDisplayEnabled = b
+            } else if line.contains("\"Garnet,MultiDisplayState\""), let s = stringValue(from: line) {
+                multiDisplayState = s
+            } else if line.contains("\"Garnet,MultiDisplayMode\""), let s = stringValue(from: line) {
+                multiDisplayMode = s
+            } else if line.contains("\"Garnet,MultiDisplayReason\""), let s = stringValue(from: line) {
+                multiDisplayReason = s
+            } else if line.contains("\"Garnet,MultiDisplayActiveCount\""), let v = intValue(from: line) {
+                multiDisplayActiveCount = v
+            } else if line.contains("\"Garnet,MultiDisplaySlotCount\""), let v = intValue(from: line) {
+                multiDisplaySlotCount = v
             } else if line.contains("\"Garnet,DualDisplayEnabled\""), let b = boolValue(from: line) {
-                dualDisplayEnabled = b
+                legacyDualEnabled = b
             } else if line.contains("\"Garnet,DualDisplayState\""), let s = stringValue(from: line) {
-                dualDisplayState = s
+                legacyDualState = s
             } else if line.contains("\"Garnet,DualDisplayMode\""), let s = stringValue(from: line) {
-                dualDisplayMode = s
+                legacyDualMode = s
             } else if line.contains("\"Garnet,DualDisplayReason\""), let s = stringValue(from: line) {
-                dualDisplayReason = s
+                legacyDualReason = s
             }
         }
 
@@ -964,11 +990,13 @@ public enum DiagnosticsManager {
             securityPosture: securityPosture,
             recoveryCompleteNotice: recoveryNotice,
             powerFeatures: powerStatus,
-            dualDisplay: DualDisplayStatus(
-                enabled: dualDisplayEnabled,
-                state: dualDisplayState,
-                mode: dualDisplayMode,
-                reason: dualDisplayReason
+            multiDisplay: MultiDisplayStatus(
+                enabled: multiDisplayEnabled ?? legacyDualEnabled,
+                state: multiDisplayState ?? legacyDualState,
+                mode: multiDisplayMode ?? legacyDualMode,
+                reason: multiDisplayReason ?? legacyDualReason,
+                activeCount: multiDisplayActiveCount,
+                slotCount: multiDisplaySlotCount
             ),
             s3OptIn: s3OptIn,
             s3State: s3State,

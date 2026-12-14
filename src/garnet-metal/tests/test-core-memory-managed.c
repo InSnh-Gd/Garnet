@@ -1767,6 +1767,157 @@ static void test_azero_drain_deadline_helpers(void) {
     assert(gm_deadline_remaining_ns(dl + 1ull, dl) == 0ull);
 }
 
+typedef struct {
+    gm_vk_device_t *dev;
+    uint32_t        created;
+    uint32_t        destroyed;
+    uint32_t        submits;
+    uint32_t        waits;
+    uint32_t        last_wait_count;
+    uint64_t        last_wait_timeout;
+    bool            queue_mu_unlocked_during_wait;
+    VkResult        wait_result;
+    uint32_t        fail_submit_at;
+    VkResult        fail_submit_result;
+} mock_bounded_drain_t;
+
+static mock_bounded_drain_t *g_bd = NULL;
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_bd_create_fence(
+    VkDevice d, const VkFenceCreateInfo *ci, const VkAllocationCallbacks *a, VkFence *out) {
+    (void)d; (void)ci; (void)a;
+    g_bd->created++;
+    *out = (VkFence)(uintptr_t)(0x5000u + g_bd->created);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_bd_destroy_fence(
+    VkDevice d, VkFence f, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (f != VK_NULL_HANDLE) g_bd->destroyed++;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_bd_queue_submit(
+    VkQueue q, uint32_t cnt, const VkSubmitInfo *sis, VkFence f) {
+    (void)q; (void)cnt; (void)sis; (void)f;
+    g_bd->submits++;
+    if (g_bd->fail_submit_at != 0u && g_bd->submits == g_bd->fail_submit_at)
+        return g_bd->fail_submit_result;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_bd_wait_for_fences(
+    VkDevice d, uint32_t cnt, const VkFence *fences, VkBool32 wait_all, uint64_t timeout) {
+    (void)d; (void)fences; (void)wait_all;
+    g_bd->waits++;
+    g_bd->last_wait_count = cnt;
+    g_bd->last_wait_timeout = timeout;
+    if (g_bd->dev) {
+        /* Proves queue locks were released prior to waiting on the GPU. */
+        gm_mutex_lock(&g_bd->dev->queue_mu);
+        g_bd->queue_mu_unlocked_during_wait = true;
+        gm_mutex_unlock(&g_bd->dev->queue_mu);
+    }
+    return g_bd->wait_result;
+}
+
+static void test_oom_wait_idle_bounded_fence_drain(void) {
+    /* 1. Multi-queue WS bounded fence drain: unlocks queue_mu before waiting, uses WS 5s budget,
+     *    destroys all fences on success, advances completed_serial, never calls vkDeviceWaitIdle. */
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mock_vk_bind_current(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    vk.create_fence    = mock_bd_create_fence;
+    vk.destroy_fence   = mock_bd_destroy_fence;
+    vk.queue_submit    = mock_bd_queue_submit;
+    vk.wait_for_fences = mock_bd_wait_for_fences;
+    vk.device_wait_idle = mock_oom_device_wait_idle;
+    g_oom_wait_idle_calls = 0;
+
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);
+    dev.async_compute_on = true;
+    dev.compute_q = (VkQueue)(uintptr_t)0x9001u;
+    dev.async_transfer_on = true;
+    dev.transfer_q = (VkQueue)(uintptr_t)0x9002u;
+
+    mock_bounded_drain_t bd = { .dev = &dev, .wait_result = VK_SUCCESS };
+    g_bd = &bd;
+
+    gm_memory_pool_t pool;
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+
+    uint64_t ser1 = gm_memory_pool_next_serial(&pool);
+    gm_mem_alloc_t big1;
+    assert(gm_memory_pool_alloc(&pool, 0u, 80ull << 20, 4096ull, false, false, false, &big1) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &big1, ser1);
+    assert(pool.nretired == 1u);
+
+    assert(gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(g_oom_wait_idle_calls == 0);
+    assert(bd.created == 3u && bd.destroyed == 3u && bd.submits == 3u && bd.waits == 1u);
+    assert(bd.last_wait_count == 3u && bd.last_wait_timeout == GM_AZERO_DRAIN_BUDGET_WS_NS);
+    assert(bd.queue_mu_unlocked_during_wait);
+    assert(pool.nretired == 0u && atomic_load(&pool.completed_serial) >= ser1);
+
+    /* 2. Timeout fails closed: retired BO stays alive, completed_serial does NOT advance,
+     *    and unresolved submitted fences are NOT destroyed. */
+    uint64_t ser2 = gm_memory_pool_next_serial(&pool);
+    gm_mem_alloc_t big2;
+    assert(gm_memory_pool_alloc(&pool, 0u, 80ull << 20, 4096ull, false, false, false, &big2) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &big2, ser2);
+    assert(pool.nretired == 1u);
+
+    bd.wait_result = VK_TIMEOUT;
+    uint32_t destroyed_before = bd.destroyed;
+    assert(!gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(g_oom_wait_idle_calls == 0);
+    assert(bd.destroyed == destroyed_before);
+    assert(pool.nretired == 1u && atomic_load(&pool.completed_serial) < ser2);
+
+    /* 3. Device lost quarantines device and fails closed without freeing retired BO. */
+    bd.wait_result = VK_ERROR_DEVICE_LOST;
+    destroyed_before = bd.destroyed;
+    assert(!gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(gm_vk_is_quarantined(&dev));
+    assert(bd.destroyed == destroyed_before);
+    assert(pool.nretired == 1u && atomic_load(&pool.completed_serial) < ser2);
+
+    gm_memory_pool_complete_serial(&pool, ser2);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+
+    /* 4. WindowServer without fence procs refuses unbounded vkDeviceWaitIdle fail-closed. */
+    mock_vk_init(&mv);
+    mock_vk_bind_current(&mv);
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    vk.device_wait_idle = mock_oom_device_wait_idle;
+    g_oom_wait_idle_calls = 0;
+
+    assert(gm_vk_device_open(&dev, &vk, &plat, true) == VK_SUCCESS);
+    gm_memory_pool_init(&pool, &dev, 64ull << 20);
+    uint64_t ser3 = gm_memory_pool_next_serial(&pool);
+    gm_mem_alloc_t big3;
+    assert(gm_memory_pool_alloc(&pool, 0u, 80ull << 20, 4096ull, false, false, false, &big3) == VK_SUCCESS);
+    gm_memory_pool_free(&pool, &big3, ser3);
+    assert(!gm_memory_pool_oom_wait_idle(&pool, 0u, true));
+    assert(g_oom_wait_idle_calls == 0 && pool.nretired == 1u);
+
+    gm_memory_pool_complete_serial(&pool, ser3);
+    gm_memory_pool_destroy(&pool);
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+    g_bd = NULL;
+}
+
 int main(void) {
     test_vram_counter_isolation_and_heap_placement();
     test_managed_adaptive_defaults_ws_and_killswitch();
@@ -1785,6 +1936,7 @@ int main(void) {
     test_v026_managed_6site_bda_stage_narrowing_and_vram_oom();
     test_managed_adaptive_readonly_compute_skip();
     test_azero_drain_deadline_helpers();
+    test_oom_wait_idle_bounded_fence_drain();
     puts("PASS test-core-memory-managed");
     return 0;
 }

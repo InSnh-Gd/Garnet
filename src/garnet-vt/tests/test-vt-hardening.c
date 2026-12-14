@@ -1000,6 +1000,35 @@ static void wedged_destroy_fn(void *s) {
     atomic_fetch_add(&d->destroyed, 1);
 }
 
+struct mock_sandbox_state {
+    bool denyRead;
+    bool denyMeta;
+    unsigned readChecks;
+    unsigned metaChecks;
+    unsigned statCalls;
+};
+
+static int mock_vt_sandbox_check(void *ctx, const char *op, const char *path) {
+    struct mock_sandbox_state *s = ctx;
+    assert(path && path[0]);
+    if (strcmp(op, "file-read-data") == 0) {
+        s->readChecks++;
+        return s->denyRead ? 1 : 0;
+    }
+    if (strcmp(op, "file-read-metadata") == 0) {
+        s->metaChecks++;
+        return s->denyMeta ? 1 : 0;
+    }
+    return 0;
+}
+
+static int mock_vt_stat_present(const char *path, void *ctx) {
+    struct mock_sandbox_state *s = ctx;
+    (void)path;
+    s->statCalls++;
+    return 0;
+}
+
 static void test_fault_recovery_and_async_teardown(void) {
     mock_init();
 
@@ -1063,6 +1092,51 @@ static void test_fault_recovery_and_async_teardown(void) {
                                   vtOkFlags | GARNET_VT_INFO_FLAG_KILL_SWITCH));
     assert(!garnet_vt_gate_allows(GM_PROC_OTHER, "1", NULL, GM_KILL_ABSENT, ENOENT, GM_DENY_NONE, 0, true, 15u,
                                   vtOkFlags | GARNET_VT_INFO_FLAG_VT_DENIED));
+
+    /* Seatbelt pre-check skips denylist/kill-file filesystem probes when denied while
+     * preserving full denylist and kill-file enforcement when readable. */
+    {
+        const char *tmpDir = getenv("TMPDIR");
+        if (!tmpDir || !tmpDir[0]) tmpDir = "/tmp";
+        char denyPath[512];
+        const int n = snprintf(denyPath, sizeof(denyPath), "%s/garnet-vt-deny-test-%d.txt",
+                               tmpDir, (int)getpid());
+        assert(n > 0 && (size_t)n < sizeof(denyPath));
+        FILE *fp = fopen(denyPath, "w");
+        assert(fp != NULL);
+        fputs("proc: blockedapp\nbundle: com.example.blocked\n", fp);
+        fclose(fp);
+
+        struct mock_sandbox_state sb = { .denyRead = true, .denyMeta = true };
+        int openErr = 0;
+        assert(garnet_vt_denylist_eval_checked(GM_PROC_OTHER, denyPath, "com.example.blocked", "blockedapp",
+                                               mock_vt_sandbox_check, &sb, &openErr) == GM_DENY_NONE);
+        assert(openErr == EPERM && sb.readChecks == 1u);
+        assert(garnet_vt_gate_allows(GM_PROC_OTHER, NULL, NULL, GM_KILL_UNREADABLE, EPERM,
+                                     GM_DENY_NONE, openErr, true, 15u, vtOkFlags));
+        assert(garnet_vt_denylist_eval_checked(GM_PROC_OTHER, denyPath, "com.apple.MTLCompilerService",
+                                               "MTLCompilerService", mock_vt_sandbox_check, &sb, &openErr) ==
+               GM_DENY_BUILTIN);
+
+        int statErr = 0;
+        assert(garnet_vt_probe_path_checked(denyPath, mock_vt_sandbox_check, &sb,
+                                            mock_vt_stat_present, &sb, &statErr) == -1);
+        assert(statErr == EPERM && sb.metaChecks == 1u && sb.statCalls == 0u);
+
+        sb.denyRead = false;
+        sb.denyMeta = false;
+        openErr = 0;
+        assert(garnet_vt_denylist_eval_checked(GM_PROC_OTHER, denyPath, "com.example.ok", "blockedapp",
+                                               mock_vt_sandbox_check, &sb, &openErr) == GM_DENY_PROC);
+        assert(openErr == 0 && sb.readChecks == 2u);
+        assert(garnet_vt_denylist_eval_checked(GM_PROC_OTHER, denyPath, "com.example.blocked", "okapp",
+                                               mock_vt_sandbox_check, &sb, &openErr) == GM_DENY_BUNDLE);
+        assert(garnet_vt_probe_path_checked(denyPath, mock_vt_sandbox_check, &sb,
+                                            mock_vt_stat_present, &sb, &statErr) == 0);
+        assert(statErr == 0 && sb.metaChecks == 2u && sb.statCalls == 1u);
+
+        (void)unlink(denyPath);
+    }
 
     /* DPB slot clearing removes target reference slots across H.264, H.265, AV1, VP9. */
     struct garnet_vt_h264_dpb h264Dpb = { .active = (1u << 0) | (1u << 2), .hasLastSetupSlot = true, .lastSetupSlot = 2 };

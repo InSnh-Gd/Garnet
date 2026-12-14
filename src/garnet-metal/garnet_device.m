@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 GARNET_INTERNAL_EXTERN BOOL rdna4_mtl4_commands_available(NSError * _Nullable * _Nullable error);
+GARNET_INTERNAL_EXTERN VkResult rdna4_drain_queue_bounded(VkQueue q, int queueKind, uint64_t budgetNs);
 
 /* Immutable pre-open RADV argument-limit snapshot; populated once before Vulkan open. */
 GARNET_INTERNAL rdna4_argument_limit_snapshot RDNA4ALS;
@@ -115,24 +116,19 @@ static void rdna4gl_release_retired(void *retired[RDNA4GL_NUM_BUFFERS], unsigned
 }
 
 static void rdna4gl_drain_queues(void) {
-    if (!RDNA4R.ok || !RDNA4R.dev || !RDNA4R.coreDev.vk.queue_wait_idle) return;
+    if (!RDNA4R.ok || !RDNA4R.dev) return;
+    const uint64_t dl = rdna4_now() + gm_azero_drain_budget_ns(rdna4_is_ws() ? true : false);
     if (RDNA4R.q != VK_NULL_HANDLE) {
-        rdna4_qlock();
-        (void)RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.q);
-        rdna4_qunlock();
+        (void)rdna4_drain_queue_bounded(RDNA4R.q, 0, gm_deadline_remaining_ns(rdna4_now(), dl));
     }
     if (RDNA4R.asyncComputeOn && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE) {
-        rdna4_compute_qlock();
-        (void)RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.coreDev.compute_q);
-        rdna4_compute_qunlock();
+        (void)rdna4_drain_queue_bounded(RDNA4R.coreDev.compute_q, 1, gm_deadline_remaining_ns(rdna4_now(), dl));
     }
     if (RDNA4R.coreDev.async_transfer_on &&
         RDNA4R.coreDev.transfer_q != VK_NULL_HANDLE &&
         RDNA4R.coreDev.transfer_q != RDNA4R.q &&
         RDNA4R.coreDev.transfer_q != RDNA4R.coreDev.compute_q) {
-        gm_mutex_lock(&RDNA4R.coreDev.transfer_q_mu);
-        (void)RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.coreDev.transfer_q);
-        gm_mutex_unlock(&RDNA4R.coreDev.transfer_q_mu);
+        (void)rdna4_drain_queue_bounded(RDNA4R.coreDev.transfer_q, 2, gm_deadline_remaining_ns(rdna4_now(), dl));
     }
 }
 

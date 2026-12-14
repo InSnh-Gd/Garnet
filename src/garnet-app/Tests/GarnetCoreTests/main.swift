@@ -2084,7 +2084,7 @@ struct GarnetCoreTestsRunner {
             "garnet-watchdog=0", "garnet-webkitgpu=0", "garnet-hpd-recover=0",
             "garnet-idle-dpm=0", "garnet-uclk-pin=1",
             "garnet-vrr=0", "garnet-pat-wc=0", "garnet-jpeg=0", "garnet-mst=0",
-            "garnet-dmcub-fw=0", "garnet-dual-display=0", "garnet-mes-umq=0", "garnet-dmubcmd=0"
+            "garnet-dmcub-fw=0", "garnet-multi-display=0", "garnet-mes-umq=0", "garnet-dmubcmd=0"
         ]
         var seededRoot = reconfRoot
         if var nv = seededRoot["NVRAM"] as? [String: Any],
@@ -2109,7 +2109,7 @@ struct GarnetCoreTestsRunner {
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-jpeg]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-mst]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dmcub-fw]" })
-              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" })
+              && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-multi-display]" })
               && syncedRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-mes-umq]" })
               && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dmubcmd]" })
               && syncedRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-gva]" })
@@ -2932,7 +2932,7 @@ struct GarnetCoreTestsRunner {
               && killText.contains("garnet-vrr=0")
               && killText.contains("garnet-mst=0")
               && killText.contains("garnet-hdmi-frl=1")
-              && killText.contains("garnet-dual-display=0")
+              && killText.contains("garnet-multi-display=0")
               && killText.contains("garnet-dmubcmd=0")
               && killText.contains("garnet-watchdog=0")
               && killText.contains("garnetctl watchdog reset")
@@ -4068,28 +4068,36 @@ struct GarnetCoreTestsRunner {
               && parsedEFIs[1].openCoreConfigPath == nil)
     }
 
-    static func runDualDisplayTests(tempRoot: URL) throws {
-        // 1. Default-ON dual display: absent token reads true; enable strips redundant =1 and legacy manual tokens while preserving user args.
-        let ddDir = tempRoot.appendingPathComponent("oc-dual-display/EFI/OC")
-        try FileManager.default.createDirectory(at: ddDir, withIntermediateDirectories: true)
-        let cfgURL = ddDir.appendingPathComponent("config.plist")
+    static func runMultiDisplayTests(tempRoot: URL) throws {
+        // 1. Default-ON multi-display: absent token reads true; enable strips redundant =1, legacy garnet-dual-display=*, and legacy manual tokens while preserving user args.
+        let mdDir = tempRoot.appendingPathComponent("oc-multi-display/EFI/OC")
+        try FileManager.default.createDirectory(at: mdDir, withIntermediateDirectories: true)
+        let cfgURL = mdDir.appendingPathComponent("config.plist")
         let initialPlist = makeOCPlist(
-            bootArgs: "-v keepsyms=1 amfi=0x80 alcid=11 garnet-dual-display=1 garnet-disp2=1 garnet-fb2=1 garnet-m6=1 garnet-m6flip=1 garnet-m6flip1=1 garnet-dmubcmd=1"
+            bootArgs: "-v keepsyms=1 amfi=0x80 alcid=11 garnet-multi-display=1 garnet-dual-display=0 garnet-disp2=1 garnet-fb2=1 garnet-m6=1 garnet-m6flip=1 garnet-m6flip1=1 garnet-dmubcmd=1"
         )
         try writePlist(initialPlist, to: cfgURL)
 
-        let absentURL = ddDir.appendingPathComponent("config-dd-absent.plist")
+        let absentURL = mdDir.appendingPathComponent("config-md-absent.plist")
         try writePlist(makeOCPlist(bootArgs: "-v keepsyms=1 amfi=0x80"), to: absentURL)
-        let beforeAbsent = try OpenCoreValidator.readExperimentalDualDisplay(configURL: absentURL)
-        check("Dual display defaults ON when garnet-dual-display is absent", beforeAbsent)
+        let beforeAbsent = try OpenCoreValidator.readMultiDisplay(configURL: absentURL)
+        check("Multi-display defaults ON when garnet-multi-display is absent", beforeAbsent)
 
-        let enableRes = try OpenCoreValidator.setExperimentalDualDisplay(targetURL: cfgURL, enabled: true)
-        let afterEnable = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
+        // Legacy alias compat: garnet-dual-display=0 disables when garnet-multi-display= is absent,
+        // while garnet-multi-display=1 takes precedence over legacy garnet-dual-display=0.
+        check("Legacy garnet-dual-display=0 disables multi-display when canonical arg is absent",
+              !OpenCoreValidator.multiDisplayEnabled(in: "-v garnet-dual-display=0"))
+        check("Canonical garnet-multi-display=1 overrides legacy garnet-dual-display=0",
+              OpenCoreValidator.multiDisplayEnabled(in: "-v garnet-dual-display=0 garnet-multi-display=1"))
+
+        let enableRes = try OpenCoreValidator.setMultiDisplay(targetURL: cfgURL, enabled: true)
+        let afterEnable = try OpenCoreValidator.readMultiDisplay(configURL: cfgURL)
         let enableTokens = Set(enableRes.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
-        check("One-click enable strips redundant garnet-dual-display=1 and all 6 legacy tokens while preserving user args",
+        check("One-click enable strips redundant garnet-multi-display=1, legacy garnet-dual-display=*, and all 6 legacy tokens while preserving user args",
               enableRes.enabled
               && afterEnable
               && FileManager.default.fileExists(atPath: enableRes.backupPath)
+              && !enableTokens.contains(where: { $0.hasPrefix("garnet-multi-display") })
               && !enableTokens.contains(where: { $0.hasPrefix("garnet-dual-display") })
               && enableTokens.contains("keepsyms=1")
               && enableTokens.contains("alcid=11")
@@ -4100,73 +4108,100 @@ struct GarnetCoreTestsRunner {
               })
               && enableRes.report.valid)
 
-        // 2. One-click disable writes garnet-dual-display=0 while preserving user args and explicit garnet-dmubcmd=0.
-        let dmubOffKeep = OpenCoreValidator.applyDualDisplayBootArgs(to: "-v garnet-dmubcmd=0 garnet-disp2=1", enabled: true)
-        check("applyDualDisplayBootArgs preserves independent garnet-dmubcmd=0 override",
+        // 2. One-click disable writes garnet-multi-display=0 while preserving user args and explicit garnet-dmubcmd=0.
+        let dmubOffKeep = OpenCoreValidator.applyMultiDisplayBootArgs(to: "-v garnet-dmubcmd=0 garnet-disp2=1", enabled: true)
+        check("applyMultiDisplayBootArgs preserves independent garnet-dmubcmd=0 override",
               dmubOffKeep.bootArgs.contains("garnet-dmubcmd=0") && dmubOffKeep.removedLegacy == ["garnet-disp2=1"])
 
-        let disableRes = try OpenCoreValidator.setExperimentalDualDisplay(targetURL: cfgURL, enabled: false)
-        let afterDisable = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
+        let disableRes = try OpenCoreValidator.setMultiDisplay(targetURL: cfgURL, enabled: false)
+        let afterDisable = try OpenCoreValidator.readMultiDisplay(configURL: cfgURL)
         let disableTokens = Set(disableRes.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
-        check("One-click disable writes garnet-dual-display=0 and preserves user args",
+        check("One-click disable writes garnet-multi-display=0 and preserves user args",
               !disableRes.enabled
               && !afterDisable
-              && disableTokens.contains("garnet-dual-display=0")
-              && !disableTokens.contains("garnet-dual-display=1")
+              && disableTokens.contains("garnet-multi-display=0")
+              && !disableTokens.contains("garnet-multi-display=1")
+              && !disableTokens.contains(where: { $0.hasPrefix("garnet-dual-display") })
               && disableTokens.contains("keepsyms=1")
               && disableTokens.contains("alcid=11")
-              && disableRes.report.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" }))
+              && disableRes.report.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-multi-display]" }))
 
-        // 3. OpenCoreValidator.validate flags invalid values, redundant =1 info, and redundant legacy tokens.
-        let warnURL = ddDir.appendingPathComponent("config-dd-warn.plist")
-        try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dual-display=1 garnet-disp2=1 garnet-m6=1"), to: warnURL)
+        // 3. OpenCoreValidator.validate flags invalid values, redundant =1 info, legacy alias, and redundant legacy tokens.
+        let warnURL = mdDir.appendingPathComponent("config-md-warn.plist")
+        try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-multi-display=1 garnet-disp2=1 garnet-m6=1"), to: warnURL)
         let warnRep = try OpenCoreValidator.validate(configURL: warnURL, mode: .full)
-        check("OC validate warns when legacy manual dual-display args coexist and marks garnet-dual-display=1 redundant info",
+        check("OC validate warns when legacy manual multi-display args coexist and marks garnet-multi-display=1 redundant info",
               warnRep.valid
-              && warnRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" })
-              && warnRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display-legacy]" }))
+              && warnRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-multi-display]" })
+              && warnRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-multi-display-legacy]" }))
 
-        let dmubOverrideURL = ddDir.appendingPathComponent("config-dd-dmuboff.plist")
+        let legacyAliasURL = mdDir.appendingPathComponent("config-md-legacy-alias.plist")
+        try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dual-display=0"), to: legacyAliasURL)
+        let legacyAliasRep = try OpenCoreValidator.validate(configURL: legacyAliasURL, mode: .full)
+        check("OC validate warns on legacy garnet-dual-display=0 alias",
+              legacyAliasRep.valid
+              && legacyAliasRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" }))
+
+        let dmubOverrideURL = mdDir.appendingPathComponent("config-md-dmuboff.plist")
         try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dmubcmd=0"), to: dmubOverrideURL)
         let dmubOverrideRep = try OpenCoreValidator.validate(configURL: dmubOverrideURL, mode: .full)
         check("OC validate does not warn on independent garnet-dmubcmd=0 as redundant legacy arg",
               dmubOverrideRep.valid
-              && !dmubOverrideRep.findings.contains(where: { $0.keyPath == "NVRAM.boot-args[garnet-dual-display-legacy]" })
+              && !dmubOverrideRep.findings.contains(where: { $0.keyPath == "NVRAM.boot-args[garnet-multi-display-legacy]" })
               && dmubOverrideRep.findings.contains(where: { $0.severity == .info && $0.keyPath == "NVRAM.boot-args[garnet-dmubcmd]" }))
 
-        let badValURL = ddDir.appendingPathComponent("config-dd-badval.plist")
-        try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-dual-display=2"), to: badValURL)
+        let badValURL = mdDir.appendingPathComponent("config-md-badval.plist")
+        try writePlist(makeOCPlist(bootArgs: "-v amfi=0x80 garnet-multi-display=2"), to: badValURL)
         let badValRep = try OpenCoreValidator.validate(configURL: badValURL, mode: .full)
-        check("OC validate warns on unexpected garnet-dual-display=2 value",
+        check("OC validate warns on unexpected garnet-multi-display=2 value",
               badValRep.valid
-              && badValRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" }))
+              && badValRep.findings.contains(where: { $0.severity == .warn && $0.keyPath == "NVRAM.boot-args[garnet-multi-display]" }))
 
-        // 4. restore-oc --strip-only removes garnet-dual-display=* and legacy manual dual-display tokens.
+        // 4. restore-oc --strip-only removes garnet-multi-display=*, legacy garnet-dual-display=*, and legacy manual tokens.
         _ = try OpenCoreValidator.restore(targetURL: cfgURL, stripOnly: true)
         let strippedRoot = try PropertyListSerialization.propertyList(from: Data(contentsOf: cfgURL), options: [], format: nil) as? [String: Any] ?? [:]
         let strippedArgs = ((((strippedRoot["NVRAM"] as? [String: Any])?["Add"] as? [String: Any])?[OpenCoreValidator.nvramBootGUID] as? [String: Any])?["boot-args"] as? String ?? "")
-        let dualAfterStrip = try OpenCoreValidator.readExperimentalDualDisplay(configURL: cfgURL)
-        check("restore --strip-only strips garnet-dual-display=0 and restores default-ON reading",
-              !strippedArgs.contains("garnet-dual-display") && dualAfterStrip)
+        let multiAfterStrip = try OpenCoreValidator.readMultiDisplay(configURL: cfgURL)
+        check("restore --strip-only strips garnet-multi-display=0 and restores default-ON reading",
+              !strippedArgs.contains("garnet-multi-display") && !strippedArgs.contains("garnet-dual-display") && multiAfterStrip)
 
-        // 5. DiagnosticsManager.collectStatus parses Garnet,DualDisplay* IORegistry telemetry cleanly.
+        // 5. DiagnosticsManager.collectStatus parses Garnet,MultiDisplay* telemetry cleanly (and falls back to legacy Garnet,DualDisplay*).
         let mock = MockCommandRunner()
         mock.garnetDriverIoreg = """
             "ReBAR,BAR0,CurrentMB" = 16384
-            "Garnet,DualDisplayEnabled" = Yes
-            "Garnet,DualDisplayState" = "active"
-            "Garnet,DualDisplayMode" = "2560x1440@60Hz (8bpc SDR HDMI-TMDS)"
-            "Garnet,DualDisplayReason" = "ok"
+            "Garnet,MultiDisplayEnabled" = Yes
+            "Garnet,MultiDisplayState" = "active"
+            "Garnet,MultiDisplayMode" = "3 displays (2560x1440@120Hz DP, 1920x1080@120Hz HDMI)"
+            "Garnet,MultiDisplayReason" = "ok"
+            "Garnet,MultiDisplayActiveCount" = 2
+            "Garnet,MultiDisplaySlotCount" = 3
             """
         let env = HostEnvironment(sysRoot: tempRoot, runner: mock, effectiveUID: 501)
         let activeRep = DiagnosticsManager.collectStatus(env: env)
-        check("collectStatus parses active Garnet,DualDisplay* IORegistry telemetry",
-              activeRep.dualDisplay.enabled == true
-              && activeRep.dualDisplay.state == "active"
-              && activeRep.dualDisplay.mode == "2560x1440@60Hz (8bpc SDR HDMI-TMDS)"
-              && activeRep.dualDisplay.reason == "ok"
-              && activeRep.dualDisplay.badge == "Active"
-              && activeRep.dualDisplay.summary.contains("2560x1440@60Hz"))
+        check("collectStatus parses active Garnet,MultiDisplay* IORegistry telemetry with counts",
+              activeRep.multiDisplay.enabled == true
+              && activeRep.multiDisplay.state == "active"
+              && activeRep.multiDisplay.mode == "3 displays (2560x1440@120Hz DP, 1920x1080@120Hz HDMI)"
+              && activeRep.multiDisplay.reason == "ok"
+              && activeRep.multiDisplay.activeCount == 2
+              && activeRep.multiDisplay.slotCount == 3
+              && activeRep.multiDisplay.badge == "Active"
+              && activeRep.multiDisplay.summary.contains("3 displays"))
+
+        mock.garnetDriverIoreg = """
+            "ReBAR,BAR0,CurrentMB" = 16384
+            "Garnet,MultiDisplayEnabled" = Yes
+            "Garnet,MultiDisplayState" = "unplugged"
+            "Garnet,MultiDisplayMode" = "none"
+            "Garnet,MultiDisplayReason" = "ok"
+            "Garnet,MultiDisplayActiveCount" = 0
+            "Garnet,MultiDisplaySlotCount" = 2
+            """
+        let unpluggedRep = DiagnosticsManager.collectStatus(env: env)
+        check("collectStatus summarizes ready secondary slots when unplugged",
+              unpluggedRep.multiDisplay.badge == "Unplugged"
+              && unpluggedRep.multiDisplay.slotCount == 2
+              && unpluggedRep.multiDisplay.summary.contains("2 secondary slots ready"))
 
         mock.garnetDriverIoreg = """
             "ReBAR,BAR0,CurrentMB" = 16384
@@ -4176,28 +4211,28 @@ struct GarnetCoreTestsRunner {
             "Garnet,DualDisplayReason" = "crb-budget"
             """
         let faultRep = DiagnosticsManager.collectStatus(env: env)
-        check("collectStatus parses faulted DualDisplay telemetry with reason",
-              faultRep.dualDisplay.enabled == true
-              && faultRep.dualDisplay.badge == "Faulted"
-              && faultRep.dualDisplay.summary.contains("reason=crb-budget"))
+        check("collectStatus falls back to legacy Garnet,DualDisplay* telemetry on older kexts",
+              faultRep.multiDisplay.enabled == true
+              && faultRep.multiDisplay.badge == "Faulted"
+              && faultRep.multiDisplay.summary.contains("reason=crb-budget"))
 
         mock.garnetDriverIoreg = "\"ReBAR,BAR0,CurrentMB\" = 16384"
         let absentRep = DiagnosticsManager.collectStatus(env: env)
-        check("collectStatus handles absent Garnet,DualDisplay* keys gracefully on older kexts",
-              absentRep.dualDisplay.enabled == nil
-              && absentRep.dualDisplay.state == nil
-              && absentRep.dualDisplay.badge == "Off")
+        check("collectStatus handles absent Garnet,MultiDisplay* keys gracefully on older kexts",
+              absentRep.multiDisplay.enabled == nil
+              && absentRep.multiDisplay.state == nil
+              && absentRep.multiDisplay.badge == "Off")
 
-        // 6. OpenCoreValidator dual-display copy uses DP / HDMI (not DP + HDMI)
-        let ddWarnFinding = disableRes.report.findings.first(where: { $0.keyPath == "NVRAM.boot-args[garnet-dual-display]" })
-        let ddKillSwitches = OpenCoreValidator.emergencyKillSwitchesText()
-        let ddSampleSnippet = OpenCoreValidator.sampleConfigSnippet(mode: .full)
-        check("OpenCoreValidator dual-display findings and kill-switch copy advertise DP / HDMI",
-              (ddWarnFinding?.message.contains("DP / HDMI") ?? false)
-              && !(ddWarnFinding?.message.contains("DP + HDMI") ?? true)
-              && ddKillSwitches.contains("DP / HDMI")
-              && !ddKillSwitches.contains("DP + HDMI")
-              && !ddSampleSnippet.contains("DP + HDMI"))
+        // 6. OpenCoreValidator multi-display copy uses DP / HDMI (not DP + HDMI)
+        let mdWarnFinding = disableRes.report.findings.first(where: { $0.keyPath == "NVRAM.boot-args[garnet-multi-display]" })
+        let mdKillSwitches = OpenCoreValidator.emergencyKillSwitchesText()
+        let mdSampleSnippet = OpenCoreValidator.sampleConfigSnippet(mode: .full)
+        check("OpenCoreValidator multi-display findings and kill-switch copy advertise DP / HDMI",
+              (mdWarnFinding?.message.contains("DP / HDMI") ?? false)
+              && !(mdWarnFinding?.message.contains("DP + HDMI") ?? true)
+              && mdKillSwitches.contains("DP / HDMI")
+              && !mdKillSwitches.contains("DP + HDMI")
+              && !mdSampleSnippet.contains("DP + HDMI"))
     }
 
     static func runDiagnosticsProcessAndTraceTests(tempRoot: URL) throws {
@@ -6338,6 +6373,59 @@ struct GarnetCoreTestsRunner {
               && cleanBundleState.driverKextMatchesPayload == true)
     }
 
+    static func runDisplayOptionsTests(tempRoot: URL) throws {
+        let dir = tempRoot.appendingPathComponent("oc-display-opts/EFI/OC")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let cfgURL = dir.appendingPathComponent("config.plist")
+        try writePlist(makeOCPlist(bootArgs: "-v keepsyms=1 alcid=11 garnet-gfxoff=1"), to: cfgURL)
+
+        let initial = try OpenCoreValidator.readDisplayOptions(configURL: cfgURL)
+        check("DisplayFeatureOptions defaults ON (HDR10, 10 bpc, synth, scaler, UHBR, VRR standby, FRL off)",
+              initial.hdrEnabled && initial.linkBpcCap == 10 && initial.highRefreshSynth
+              && initial.hidpiScaler && initial.dpUhbr && initial.vrrMode == 1 && !initial.hdmiFrlOptIn
+              && initial.bootArgTokens.isEmpty)
+
+        // Disable HDR + cap 8 bpc + disable synth + force VRR + opt-in FRL; verify non-display args preserved.
+        let custom = OpenCoreValidator.DisplayFeatureOptions(
+            hdrEnabled: true, // resolved() must drop hdrEnabled when linkBpcCap == 8
+            linkBpcCap: 8,
+            highRefreshSynth: false,
+            hidpiScaler: false,
+            dpUhbr: false,
+            vrrMode: 2,
+            hdmiFrlOptIn: true
+        )
+        let res = try OpenCoreValidator.setDisplayOptions(targetURL: cfgURL, displayOptions: custom)
+        let readBack = try OpenCoreValidator.readDisplayOptions(configURL: cfgURL)
+        let toks = Set(res.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+        check("setDisplayOptions resolves 8-bpc->HDR off, writes overrides, and preserves unrelated boot-args",
+              !res.displayOptions.hdrEnabled
+              && readBack == res.displayOptions
+              && FileManager.default.fileExists(atPath: res.backupPath)
+              && toks.contains("alcid=11")
+              && toks.contains("garnet-gfxoff=1")
+              && toks.contains("garnet-linkbpc=8")
+              && toks.contains("garnet-synth-modes=0")
+              && toks.contains("garnet-scaler=0")
+              && toks.contains("garnet-uhbr=0")
+              && toks.contains("garnet-vrr=2")
+              && toks.contains("garnet-hdmi-frl=1"))
+
+        // Reset back to defaults: strips all display tokens cleanly.
+        let resetRes = try OpenCoreValidator.setDisplayOptions(targetURL: cfgURL, displayOptions: .init())
+        let resetToks = Set(resetRes.bootArgs.split(whereSeparator: { $0.isWhitespace }).map(String.init))
+        check("setDisplayOptions defaults strip display tokens while keeping power and user args",
+              resetRes.displayOptions == OpenCoreValidator.DisplayFeatureOptions()
+              && resetToks.contains("alcid=11")
+              && resetToks.contains("garnet-gfxoff=1")
+              && !resetToks.contains(where: {
+                  $0.hasPrefix("garnet-hdr") || $0.hasPrefix("garnet-linkbpc=")
+                  || $0.hasPrefix("garnet-synth-modes=") || $0.hasPrefix("garnet-scaler=")
+                  || $0.hasPrefix("garnet-uhbr=") || $0.hasPrefix("garnet-vrr=")
+                  || $0.hasPrefix("garnet-hdmi-frl=")
+              }))
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -6356,7 +6444,8 @@ struct GarnetCoreTestsRunner {
             try runBootKCFullSIPTests(tempRoot: tempRoot)
             try runAMFIGuardAndWatchdogArmingTests(tempRoot: tempRoot)
             try runPowerFeatureTests(tempRoot: tempRoot)
-            try runDualDisplayTests(tempRoot: tempRoot)
+            try runMultiDisplayTests(tempRoot: tempRoot)
+            try runDisplayOptionsTests(tempRoot: tempRoot)
             try runDiagnosticsProcessAndTraceTests(tempRoot: tempRoot)
             try runDiagnosticsProvenanceAndRecoveryTests(tempRoot: tempRoot)
             try runWatchdogHdauAndDiagGapTests(tempRoot: tempRoot)

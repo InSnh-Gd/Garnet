@@ -19,10 +19,37 @@
 
 #define GM_SCAN_MAX_TRANSIENT_ACQUIRE 60u
 
+#ifndef RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE
+#define RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE (1u << 4)
+#endif
+
 static inline bool gm_scanout_primary_write(bool window_server, bool render_target,
                                              bool capture, uint32_t sync_flags) {
     return window_server && render_target && !capture &&
            (sync_flags & RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE) != 0u;
+}
+
+static inline bool gm_scanout_secondary_write(uint32_t sync_flags) {
+    return (sync_flags & RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE) != 0u;
+}
+
+/* Metal treats MTLTextureUsageUnknown (0) as allowing all usages including RenderTarget. */
+static inline bool gm_scanout_rt_usage_allows_primary(uint32_t mtl_usage) {
+    return mtl_usage == 0u || (mtl_usage & 4u /* MTLTextureUsageRenderTarget */) != 0u;
+}
+
+/* Reject an ioaccel_vram texture from primary scanout only when kernel DisplayPipe confirmed
+ * it belongs to a secondary head, or when dual-head shares identical geometry without
+ * confirmed primary ownership. Never block single-display or distinct-geometry primary
+ * swapchains whose _primaryPlane has not latched yet (e.g. post-modeset). */
+static inline bool gm_scanout_ioaccel_vram_reject(bool ioaccel_shared_vram,
+                                                  bool primary_plane,
+                                                  bool secondary_plane,
+                                                  bool dual_same_geom) {
+    if (!ioaccel_shared_vram) return false;
+    if (secondary_plane) return true;
+    if (dual_same_geom && !primary_plane) return true;
+    return false;
 }
 #ifndef GM_SCAN_SLOT_TRANSIENT_BUSY
 #define GM_SCAN_SLOT_TRANSIENT_BUSY (-2)
@@ -131,13 +158,19 @@ static inline gm_scanout_status_verdict_t gm_scanout_status_verdict(
     int rc,
     const struct rdna4n_scan_status *st) {
     if (rc != 0 || !st) return GM_SCANOUT_ST_FAIL_CLOSED;
-    if (!st->acquired &&
-        (st->flags & RDNA4N_SCANST_MODE_CHANGE) != 0u &&
-        (st->flags & (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_STORM)) == 0u &&
-        st->watchdog_restores == 0u) {
+    if ((st->flags & (RDNA4N_SCANST_STORM | RDNA4N_SCANST_WANT_RESTORE)) != 0u ||
+        st->watchdog_restores != 0u) {
+        return GM_SCANOUT_ST_FAIL_CLOSED;
+    }
+    if ((st->flags & RDNA4N_SCANST_MODE_CHANGE) != 0u) {
         return GM_SCANOUT_ST_MODE_CHANGE;
     }
-    if (!st->acquired || (st->flags & (RDNA4N_SCANST_RESTORING | RDNA4N_SCANST_STORM)) != 0u) {
+    /* A clean non-storm, non-fault, non-watchdog restore in flight (e.g. DPMS or
+     * display transition) should rebind cleanly rather than permanently latching OFF. */
+    if ((st->flags & RDNA4N_SCANST_RESTORING) != 0u) {
+        return GM_SCANOUT_ST_MODE_CHANGE;
+    }
+    if (!st->acquired) {
         return GM_SCANOUT_ST_FAIL_CLOSED;
     }
     return GM_SCANOUT_ST_OK;

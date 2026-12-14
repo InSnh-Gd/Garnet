@@ -351,6 +351,25 @@ bool garnet_vt_allowed_cache_eval(struct garnet_vt_allowed_cache *cache,
 }
 
 #ifdef __APPLE__
+extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
+#ifndef SANDBOX_FILTER_PATH
+#define SANDBOX_FILTER_PATH     1
+#endif
+#ifndef SANDBOX_CHECK_NO_REPORT
+#define SANDBOX_CHECK_NO_REPORT 0x40000000
+#endif
+
+static int garnet_vt_darwin_sandbox_check(void *ctx, const char *op, const char *path) {
+    (void)ctx;
+    if (!op || !path || !path[0]) return 0;
+    return sandbox_check(getpid(), op, SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, path);
+}
+
+static int garnet_vt_darwin_stat_cb(const char *path, void *ctx) {
+    struct stat *st = (struct stat *)ctx;
+    return stat(path, st);
+}
+
 static pthread_mutex_t denylist_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     struct stat file;
@@ -374,10 +393,11 @@ static void check_denylist(gm_proc_class_t cls, const char *identifier, const ch
         *denyHitOut = GM_DENY_BUILTIN;
         return;
     }
-    const int descriptor = open(GARNET_VT_DENYLIST_PRIMARY, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (descriptor < 0) {
-        const int error = errno;
-        if (error == EPERM || error == EACCES) {
+    const bool primaryMetaAllowed = garnet_vt_sandbox_allows_path(
+        garnet_vt_darwin_sandbox_check, NULL, "file-read-metadata", GARNET_VT_DENYLIST_PRIMARY);
+    if (!garnet_vt_sandbox_allows_path(
+            garnet_vt_darwin_sandbox_check, NULL, "file-read-data", GARNET_VT_DENYLIST_PRIMARY)) {
+        if (primaryMetaAllowed) {
             struct stat current;
             pthread_mutex_lock(&denylist_lock);
             const bool matchedSnapshot = !strcmp(denylist_snapshot.identifier, identifier) &&
@@ -390,6 +410,28 @@ static void check_denylist(gm_proc_class_t cls, const char *identifier, const ch
                 if (!snapshotAllowed) *denyHitOut = GM_DENY_PROC;
                 return;
             }
+        }
+        *denyErrOut = EPERM;
+        return;
+    }
+    const int descriptor = open(GARNET_VT_DENYLIST_PRIMARY, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (descriptor < 0) {
+        const int error = errno;
+        if (error == EPERM || error == EACCES) {
+            if (primaryMetaAllowed) {
+                struct stat current;
+                pthread_mutex_lock(&denylist_lock);
+                const bool matchedSnapshot = !strcmp(denylist_snapshot.identifier, identifier) &&
+                                             !strcmp(denylist_snapshot.process, process) &&
+                                             !lstat(GARNET_VT_DENYLIST_PRIMARY, &current) &&
+                                             same_denylist(&denylist_snapshot.file, &current);
+                const bool snapshotAllowed = denylist_snapshot.allowed;
+                pthread_mutex_unlock(&denylist_lock);
+                if (matchedSnapshot) {
+                    if (!snapshotAllowed) *denyHitOut = GM_DENY_PROC;
+                    return;
+                }
+            }
             *denyErrOut = error;
             return;
         }
@@ -398,7 +440,9 @@ static void check_denylist(gm_proc_class_t cls, const char *identifier, const ch
             return;
         }
         int legacyError = 0;
-        *denyHitOut = garnet_vt_denylist_eval(cls, GARNET_VT_DENYLIST_LEGACY, identifier, process, &legacyError);
+        *denyHitOut = garnet_vt_denylist_eval_checked(
+            cls, GARNET_VT_DENYLIST_LEGACY, identifier, process,
+            garnet_vt_darwin_sandbox_check, NULL, &legacyError);
         *denyErrOut = legacyError;
         return;
     }
@@ -412,9 +456,11 @@ static void check_denylist(gm_proc_class_t cls, const char *identifier, const ch
     const bool validFile = !fstat(descriptor, &before) && S_ISREG(before.st_mode) && before.st_uid == 0 &&
                            !(before.st_mode & (S_IWGRP | S_IWOTH));
     const gm_deny_kind_t hit = validFile ? garnet_vt_denylist_check_stream(stream, identifier, process) : GM_DENY_NONE;
-    const bool intact = validFile && !ferror(stream) && !fstat(descriptor, &after) &&
-                        same_denylist(&before, &after) && !lstat(GARNET_VT_DENYLIST_PRIMARY, &current) &&
-                        same_denylist(&after, &current);
+    const bool fdIntact = validFile && !ferror(stream) && !fstat(descriptor, &after) &&
+                          same_denylist(&before, &after);
+    const bool intact = fdIntact &&
+                        (!primaryMetaAllowed ||
+                         (!lstat(GARNET_VT_DENYLIST_PRIMARY, &current) && same_denylist(&after, &current)));
     fclose(stream);
     if (!intact) {
         *denyErrOut = EBADF;
@@ -499,11 +545,15 @@ static bool video_allowed_internal(bool forceRefresh) {
         return false;
 
     struct stat status;
-    const int primary = stat(GM_PATH_KILL_PRIMARY, &status), primaryError = errno;
+    int primaryError = 0;
+    const int primary = garnet_vt_probe_path_checked(
+        GM_PATH_KILL_PRIMARY, garnet_vt_darwin_sandbox_check, NULL,
+        garnet_vt_darwin_stat_cb, &status, &primaryError);
     int legacy = -1, legacyError = ENOENT;
     if (garnet_vt_kill_state(primary, primaryError) == GM_KILL_ABSENT) {
-        legacy = stat(GM_PATH_KILL_LEGACY, &status);
-        legacyError = errno;
+        legacy = garnet_vt_probe_path_checked(
+            GM_PATH_KILL_LEGACY, garnet_vt_darwin_sandbox_check, NULL,
+            garnet_vt_darwin_stat_cb, &status, &legacyError);
     }
     const gm_kill_state_t killState = garnet_vt_kill_state_pair(primary, primaryError, legacy, legacyError, NULL);
     const int killErr = garnet_vt_kill_state(primary, primaryError) == GM_KILL_ABSENT ? legacyError : primaryError;

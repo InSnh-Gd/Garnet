@@ -130,7 +130,7 @@ strip_args() {  # $1 boot-args -> stdout
     printf '%s\n' "${kept# }"
 }
 # Drop retired spellings and profile/installer-managed tokens while preserving user opt-in garnet-* flags
-# (e.g. garnet-pat-wc=1, garnet-s3=1, garnet-dual-display=1, garnet-vrr=1, garnet-audio=1, garnet-gfxoff=1, garnet-mes-umq=1).
+# (e.g. garnet-pat-wc=1, garnet-s3=1, garnet-multi-display=1, garnet-vrr=1, garnet-audio=1, garnet-gfxoff=1, garnet-mes-umq=1).
 strip_install_args() {  # $1 boot-args -> stdout
     local kept= flag
     for flag in $1; do

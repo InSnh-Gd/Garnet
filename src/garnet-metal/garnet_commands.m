@@ -9,6 +9,8 @@
 #include "garnet_resources_internal.h"
 #include <time.h>
 
+GARNET_INTERNAL_EXTERN VkResult rdna4_drain_queue_bounded(VkQueue q, int queueKind, uint64_t budgetNs);
+
 static pthread_mutex_t g_dpPoolMu = PTHREAD_MUTEX_INITIALIZER;
 static garnet_vkpool_t g_dpPool = { .cap = 32u };
 static pthread_mutex_t g_fencePoolMu = PTHREAD_MUTEX_INITIALIZER;
@@ -1167,15 +1169,13 @@ GARNET_INTERNAL void rdna4_event_fail_signals(NSArray *unsignaled) {
 
 - (void)finish {
     [self rdna4FlushHeldCommandBuffers];
-    if (RDNA4R.ok && RDNA4R.coreDev.vk.queue_wait_idle) {
-        rdna4_qlock();
-        RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.q);
-        rdna4_qunlock();
-        if (RDNA4R.asyncComputeOn && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE) {
-            rdna4_compute_qlock();
-            RDNA4R.coreDev.vk.queue_wait_idle(RDNA4R.coreDev.compute_q);
-            rdna4_compute_qunlock();
-        }
+    if (!RDNA4R.ok) return;
+    const uint64_t dl = rdna4_now() + gm_azero_drain_budget_ns(rdna4_is_ws() ? true : false);
+    if (RDNA4R.q != VK_NULL_HANDLE) {
+        (void)rdna4_drain_queue_bounded(RDNA4R.q, 0, gm_deadline_remaining_ns(rdna4_now(), dl));
+    }
+    if (RDNA4R.asyncComputeOn && RDNA4R.coreDev.compute_q != VK_NULL_HANDLE) {
+        (void)rdna4_drain_queue_bounded(RDNA4R.coreDev.compute_q, 1, gm_deadline_remaining_ns(rdna4_now(), dl));
     }
 }
 
@@ -1350,7 +1350,8 @@ static void gm_init_no_tl_batch(void) {
                             .pSemaphores = &headSem,
                             .pValues = &headVal,
                         };
-                        r = vk->wait_semaphores(RDNA4R.dev, &wi, UINT64_C(10000000000));
+                        const uint64_t waitNs = gm_azero_drain_budget_ns(rdna4_is_ws() ? true : false);
+                        r = vk->wait_semaphores(RDNA4R.dev, &wi, waitNs);
                         if (r == VK_ERROR_DEVICE_LOST) {
                             rdna4_quarantine(self, r);
                         } else if (r == VK_SUCCESS || r == VK_TIMEOUT) {

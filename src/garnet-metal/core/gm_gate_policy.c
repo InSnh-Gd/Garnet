@@ -51,7 +51,8 @@ void gm_gate_probe_seatbelt(gm_seatbelt_latch_t *latch, const gm_platform_ops_t 
     int s_den = 0, r_den = 0, w_den = 0;
     if (plat && plat->sandbox_check_fn) {
         s_den = plat->sandbox_check_fn(plat->ctx, "file-read-metadata", GM_PATH_KILL_PRIMARY) != 0 ? 1 : 0;
-        r_den = plat->sandbox_check_fn(plat->ctx, "file-read-data", GM_PATH_DENY_DIR_PRIMARY) != 0 ? 1 : 0;
+        r_den = plat->sandbox_check_fn(plat->ctx, "file-read-data",
+                                       GM_PATH_DENY_DIR_PRIMARY "/" GM_PATH_DENY_FILENAME) != 0 ? 1 : 0;
         w_den = plat->sandbox_check_fn(plat->ctx, "file-write-data", "/private/var/tmp") != 0 ? 1 : 0;
     }
     atomic_store_explicit(&latch->stat_denied, s_den, memory_order_relaxed);

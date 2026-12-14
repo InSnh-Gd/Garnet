@@ -81,6 +81,22 @@ GARNET_INTERNAL void rdna4_shadow_fence_release(uint64_t exportToken) {
     gm_shadow_fence_cache_release(&g_shadowFences, exportToken);
 }
 
+static void gm_ioaccel_apply_plane_flags(RDNA4Texture *root, uint32_t syncFlags) {
+    if (!root) return;
+    const bool primary = gm_scanout_primary_write(
+        rdna4_is_ws(),
+        root->_iosPlane == 0u && gm_scanout_rt_usage_allows_primary((uint32_t)root->_gmUsage),
+        root->_captureSurface,
+        syncFlags);
+    const bool secondary = !primary && gm_scanout_secondary_write(syncFlags);
+    atomic_store_explicit(&root->_primaryPlane, primary, memory_order_release);
+    atomic_store_explicit(&root->_secondaryPlane, secondary, memory_order_release);
+    if (primary) {
+        static dispatch_once_t primaryLogged;
+        dispatch_once(&primaryLogged, ^{ RDNA4LOG("scanout: primary DisplayPipe source confirmed for shared VRAM"); });
+    }
+}
+
 GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed_ex(RDNA4Texture *tex,
                                                     BOOL skipPageon,
                                                     VkSemaphore *outWaitSem,
@@ -133,6 +149,7 @@ GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed_ex(RDNA4Texture *tex,
     }
     if (rc != 0 || outSz < sizeof(out) || out.status != RDNA4N_IOACCEL_RES_OK) {
         atomic_store_explicit(&root->_primaryPlane, false, memory_order_release);
+        atomic_store_explicit(&root->_secondaryPlane, false, memory_order_release);
         pthread_mutex_lock(&g_surfMu);
         if (root->_shadowWaitSem != VK_NULL_HANDLE && root->_shadowWaitVal != 0ull) {
             if (outWaitSem) *outWaitSem = root->_shadowWaitSem;
@@ -142,14 +159,7 @@ GARNET_INTERNAL BOOL rdna4_ioaccel_res_sync_seed_ex(RDNA4Texture *tex,
         return NO;
     }
 
-    const bool primary = gm_scanout_primary_write(rdna4_is_ws(),
-        root->_iosPlane == 0u && (root->_gmUsage & MTLTextureUsageRenderTarget) != 0u,
-        root->_captureSurface, out.flags);
-    atomic_store_explicit(&root->_primaryPlane, primary, memory_order_release);
-    if (primary) {
-        static dispatch_once_t primaryLogged;
-        dispatch_once(&primaryLogged, ^{ RDNA4LOG("scanout: primary DisplayPipe source confirmed for shared VRAM"); });
-    }
+    gm_ioaccel_apply_plane_flags(root, out.flags);
     const BOOL didPageon = ((out.flags & RDNA4N_IOACCEL_SYNC_F_PAGEON_DONE) != 0u) ? YES : NO;
     const BOOL externalWrite = gm_ioaccel_sync_did_external_write(
         didPageon ? true : false, prevSeed, out.synced_seed,
@@ -252,6 +262,7 @@ GARNET_INTERNAL BOOL rdna4_ioaccel_res_publish_write(RDNA4Texture *tex,
         return NO;
     }
 
+    gm_ioaccel_apply_plane_flags(root, out.flags);
     atomic_store_explicit(&root->_iosLastSeed, out.synced_seed, memory_order_release);
     if (out.fence_export_token != 0ull && out.fence_value != 0ull) {
         pthread_mutex_lock(&g_surfMu);
@@ -2039,6 +2050,9 @@ static void gm_scanout_keepalive_tick(void) {
                                 gm_scanout_clear_cs_cache();
                                 RDNA4LOG("scanout: keep-alive updated HDR state -> %u", newHdr);
                             }
+                        } else if ((q.flags & RDNA4N_SCANQ_LIT) == 0u) {
+                            gm_scanout_release_for_reject_locked(
+                                "keep-alive detected display blanked", nowNs);
                         }
                     }
                 }
@@ -2130,6 +2144,11 @@ static void gm_scanout_bind_locked(void) {
         return;
     }
     if (!qValid) {
+        if ((q.flags & RDNA4N_SCANQ_LIT) == 0u) {
+            g_scan.bound = false;
+            g_scan.health.reacquire_after_ns = nowNs + GARNET_SCAN_REACQUIRE_COOLDOWN_NS;
+            return;
+        }
         gm_scanout_off_locked("scanout_query unsupported or invalid plane geometry");
         return;
     }
@@ -3326,7 +3345,7 @@ GARNET_INTERNAL BOOL rdna4_is_capture_surface_caller(void) {
 GARNET_INTERNAL BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger usage,
                                                  NSUInteger texW, NSUInteger texH,
                                                  NSUInteger plane) {
-    if (!surf || plane > 0u || !(usage & MTLTextureUsageRenderTarget)) return NO;
+    if (!surf || plane > 0u || !gm_scanout_rt_usage_allows_primary((uint32_t)usage)) return NO;
     const BOOL testMode = gm_surf_test_dispflip_enabled() ? YES : NO;
     if (!rdna4_is_ws() && !testMode) return NO;
 
@@ -3430,6 +3449,16 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
     if (!vk->cmd_copy_image_to_buffer || !vk->cmd_pipeline_barrier) return NO;
     if (!gm_surface_ensure_init()) return NO;
 
+    RDNA4Texture *root = tex;
+    while (root && root->_parentTex) root = root->_parentTex;
+    if (root && root->_ioAccelSharedVram &&
+        !atomic_load_explicit(&root->_primaryPlane, memory_order_acquire) &&
+        !atomic_load_explicit(&root->_secondaryPlane, memory_order_acquire)) {
+        /* Refresh kernel DisplayPipe primary/secondary ownership without paging before
+         * checking scanout eligibility (handles post-modeset swapchain re-acquire). */
+        (void)rdna4_ioaccel_res_sync_seed_ex(root, YES, NULL, NULL, NULL, NULL);
+    }
+
     IOSurfaceRef surf = tex->_ios;
     const uint32_t surfSid = (uint32_t)IOSurfaceGetID(surf);
     const uint32_t surfW = (uint32_t)IOSurfaceGetWidth(surf);
@@ -3442,6 +3471,14 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
     pthread_mutex_lock(&g_scanMu);
     gm_scanout_bind_locked();
     if (!g_scan.bound || g_scan.state == GM_SCANOUT_OFF) {
+        pthread_mutex_unlock(&g_scanMu);
+        return NO;
+    }
+    if (root && gm_scanout_ioaccel_vram_reject(
+                    root->_ioAccelSharedVram ? true : false,
+                    atomic_load_explicit(&root->_primaryPlane, memory_order_acquire),
+                    atomic_load_explicit(&root->_secondaryPlane, memory_order_acquire),
+                    g_scan.health.dual_same_geom != 0u)) {
         pthread_mutex_unlock(&g_scanMu);
         return NO;
     }

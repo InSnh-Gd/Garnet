@@ -768,9 +768,16 @@ bool gm_memory_pool_oom_reclaim_ready(gm_memory_pool_t *p, uint32_t mem_type, bo
 }
 
 bool gm_memory_pool_oom_wait_idle(gm_memory_pool_t *p, uint32_t mem_type, bool is_dev_local) {
-    if (!p || !p->vkd || !p->vkd->vk.device_wait_idle || gm_vk_is_quarantined(p->vkd))
+    if (!p || !p->vkd || gm_vk_is_quarantined(p->vkd))
         return false;
     if (gm_lock_tls()->depth != 0u) return false;
+
+    const gm_vk_dispatch_t *vk = &p->vkd->vk;
+    const bool can_fence_drain =
+        vk->create_fence && vk->destroy_fence && vk->queue_submit && vk->wait_for_fences &&
+        p->vkd->gfx_q != VK_NULL_HANDLE;
+    if (!can_fence_drain && (p->vkd->is_ws || !vk->device_wait_idle))
+        return false;
 
     gm_mutex_lock(&p->pool_mu);
     bool has_pending = (p->nretired > 0u || p->nrecycled > 0u || p->nslab_deferred > 0u);
@@ -782,17 +789,89 @@ bool gm_memory_pool_oom_wait_idle(gm_memory_pool_t *p, uint32_t mem_type, bool i
     }
     if (!has_pending) return false;
 
-    /* Hold all Vulkan queue locks in fixed canonical order across vkDeviceWaitIdle
-     * so no concurrent vkQueueSubmit violates Vulkan external queue sync rules. */
-    gm_mutex_lock(&p->vkd->queue_mu);
-    pthread_mutex_lock(&p->vkd->compute_q_mu.mu);
-    pthread_mutex_lock(&p->vkd->transfer_q_mu.mu);
-    uint64_t sub = atomic_load_explicit(&p->submitted_serial, memory_order_acquire);
-    VkResult wr = p->vkd->vk.device_wait_idle(p->vkd->dev);
-    pthread_mutex_unlock(&p->vkd->transfer_q_mu.mu);
-    pthread_mutex_unlock(&p->vkd->compute_q_mu.mu);
-    gm_mutex_unlock(&p->vkd->queue_mu);
-    if (wr != VK_SUCCESS) return false;
+    uint64_t sub = 0ull;
+    VkResult wr = VK_SUCCESS;
+    if (can_fence_drain) {
+        VkQueue queues[3];
+        VkFence fences[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
+        uint32_t nq = 0u;
+        queues[nq++] = p->vkd->gfx_q;
+        if (p->vkd->async_compute_on && p->vkd->compute_q != VK_NULL_HANDLE &&
+            p->vkd->compute_q != p->vkd->gfx_q) {
+            queues[nq++] = p->vkd->compute_q;
+        }
+        if (p->vkd->async_transfer_on && p->vkd->transfer_q != VK_NULL_HANDLE &&
+            p->vkd->transfer_q != p->vkd->gfx_q &&
+            p->vkd->transfer_q != p->vkd->compute_q) {
+            queues[nq++] = p->vkd->transfer_q;
+        }
+
+        VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        for (uint32_t i = 0u; i < nq; ++i) {
+            if (vk->create_fence(p->vkd->dev, &fi, NULL, &fences[i]) != VK_SUCCESS) {
+                for (uint32_t j = 0u; j < i; ++j)
+                    vk->destroy_fence(p->vkd->dev, fences[j], NULL);
+                return false;
+            }
+        }
+
+        /* Submit empty drain fences in canonical queue lock order, then unlock before waiting
+         * so concurrent threads are not blocked on queue locks and waits stay strictly bounded. */
+        uint32_t submitted_cnt = 0u;
+        VkResult sr = VK_SUCCESS;
+        gm_mutex_lock(&p->vkd->queue_mu);
+        pthread_mutex_lock(&p->vkd->compute_q_mu.mu);
+        pthread_mutex_lock(&p->vkd->transfer_q_mu.mu);
+        sub = atomic_load_explicit(&p->submitted_serial, memory_order_acquire);
+        for (uint32_t i = 0u; i < nq; ++i) {
+            sr = vk->queue_submit(queues[i], 0u, NULL, fences[i]);
+            if (sr != VK_SUCCESS) break;
+            submitted_cnt++;
+        }
+        pthread_mutex_unlock(&p->vkd->transfer_q_mu.mu);
+        pthread_mutex_unlock(&p->vkd->compute_q_mu.mu);
+        gm_mutex_unlock(&p->vkd->queue_mu);
+
+        if (sr != VK_SUCCESS) {
+            for (uint32_t i = submitted_cnt; i < nq; ++i)
+                vk->destroy_fence(p->vkd->dev, fences[i], NULL);
+            if (sr == VK_ERROR_DEVICE_LOST) {
+                gm_vk_quarantine(p->vkd, sr);
+            } else if (submitted_cnt > 0u) {
+                const uint64_t wait_ns = gm_azero_drain_budget_ns(p->vkd->is_ws);
+                if (vk->wait_for_fences(p->vkd->dev, submitted_cnt, fences, VK_TRUE, wait_ns) == VK_SUCCESS) {
+                    for (uint32_t i = 0u; i < submitted_cnt; ++i)
+                        vk->destroy_fence(p->vkd->dev, fences[i], NULL);
+                }
+            }
+            return false;
+        }
+
+        const uint64_t wait_ns = gm_azero_drain_budget_ns(p->vkd->is_ws);
+        wr = vk->wait_for_fences(p->vkd->dev, nq, fences, VK_TRUE, wait_ns);
+        if (wr == VK_SUCCESS) {
+            for (uint32_t i = 0u; i < nq; ++i)
+                vk->destroy_fence(p->vkd->dev, fences[i], NULL);
+        } else {
+            if (wr == VK_ERROR_DEVICE_LOST) gm_vk_quarantine(p->vkd, wr);
+            /* Keep unresolved submitted fences leaked and fail closed without freeing retired BOs. */
+            return false;
+        }
+    } else {
+        /* Non-WindowServer fallback when fence/submit procs are unavailable in minimal dispatch. */
+        gm_mutex_lock(&p->vkd->queue_mu);
+        pthread_mutex_lock(&p->vkd->compute_q_mu.mu);
+        pthread_mutex_lock(&p->vkd->transfer_q_mu.mu);
+        sub = atomic_load_explicit(&p->submitted_serial, memory_order_acquire);
+        wr = vk->device_wait_idle(p->vkd->dev);
+        pthread_mutex_unlock(&p->vkd->transfer_q_mu.mu);
+        pthread_mutex_unlock(&p->vkd->compute_q_mu.mu);
+        gm_mutex_unlock(&p->vkd->queue_mu);
+        if (wr != VK_SUCCESS) {
+            if (wr == VK_ERROR_DEVICE_LOST) gm_vk_quarantine(p->vkd, wr);
+            return false;
+        }
+    }
 
     gm_memory_pool_complete_all_up_to(p, sub);
     gm_pool_poll_extra_unlocked(p);

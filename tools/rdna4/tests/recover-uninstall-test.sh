@@ -1327,4 +1327,38 @@ for cleaned44 in \
     [ ! -e "$cleaned44" ] && [ ! -L "$cleaned44" ] || fail "Case 44 left residual kext after recovery uninstall: $cleaned44"
 done
 
-printf 'PASS recover-uninstall-test (44/44 cases)\n'
+# Case 45: Watchdog timeout logs Garnet,BootState/BootReason/AgdcStatus/StageReachedName snapshot before reboot.
+STATE45="$WORK/state45"
+LOGS45="$WORK/logs45"
+seed "$STATE45" "$WATCHDOG_KEY" '1'
+: > "$WORK/nvram45.log"
+: > "$WORK/ctl45.log"
+: > "$WORK/reboot45.log"
+printf 'org.garnet.driver\norg.garnet.accel\n' > "$WORK/km45.out"
+cat > "$WORK/ioreg45.out" <<'EOF'
++-o GarnetDriver  <class GarnetDriver, id 0x100000401>
+  {
+    "Garnet,Watchdog" = "armed"
+    "Garnet,BootState" = "HOLDING_FOR_AGDC"
+    "Garnet,BootReason" = "agdc-timeout"
+    "Garnet,AgdcStatus" = "waiting"
+    "Garnet,StageReachedName" = "ComputeDispatch"
+    "Garnet,AutoDisarmCause" = "none"
+  }
+EOF
+MOCK_NVRAM_STATE="$STATE45" MOCK_NVRAM_LOG="$WORK/nvram45.log" MOCK_REBOOT_LOG="$WORK/reboot45.log" \
+MOCK_KMUTIL_OUT="$WORK/km45.out" MOCK_IOREG_OUT="$WORK/ioreg45.out" MOCK_CTL_LOG="$WORK/ctl45.log" \
+MOCK_WINDOWSERVER=0 \
+GARNET_NVRAM_BIN="$WORK/mock-nvram" GARNET_KMUTIL_BIN="$WORK/mock-kmutil" \
+GARNET_REBOOT_BIN="$WORK/mock-reboot" \
+GARNET_GARNETCTL_BIN="$WORK/mock-garnetctl" GARNET_APP_CTL_BIN="$WORK/missing" \
+GARNET_PGREP_BIN="$WORK/mock-pgrep" GARNET_IOREG_BIN="$WORK/mock-ioreg" \
+GARNET_LOGS_DIR="$LOGS45" \
+GARNET_WATCHDOG_WAIT_SEC=0 GARNET_WATCHDOG_POLL_SEC=0 GARNET_WATCHDOG_DWELL_SEC=0 \
+    bash "$SCRIPT"
+[ "$(cat "$STATE45/$WATCHDOG_KEY")" = '2' ] || fail "Case 45 did not park watchdog=2"
+[ -s "$WORK/reboot45.log" ] || fail "Case 45 did not trigger recovery reboot"
+grep -Fq 'Watchdog snapshot: BootState=HOLDING_FOR_AGDC BootReason=agdc-timeout AgdcStatus=waiting StageReachedName=ComputeDispatch AutoDisarmCause=none' "$LOGS45/recovery.log" \
+    || fail "Case 45 missing GarnetDriver watchdog snapshot in recovery.log"
+
+printf 'PASS recover-uninstall-test (45/45 cases)\n'

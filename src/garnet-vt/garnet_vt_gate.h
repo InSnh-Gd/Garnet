@@ -171,6 +171,16 @@ static inline gm_deny_kind_t garnet_vt_denylist_check_stream(FILE *fp,
     return GM_DENY_NONE;
 }
 
+typedef int (*garnet_vt_sandbox_check_fn)(void *ctx, const char *op, const char *path);
+
+static inline bool garnet_vt_sandbox_allows_path(garnet_vt_sandbox_check_fn checkFn,
+                                                 void *checkCtx,
+                                                 const char *op,
+                                                 const char *path) {
+    if (!checkFn || !op || !op[0] || !path || !path[0]) return true;
+    return checkFn(checkCtx, op, path) == 0;
+}
+
 static inline gm_deny_kind_t garnet_vt_denylist_eval(gm_proc_class_t cls,
                                                      const char *path,
                                                      const char *bundleId,
@@ -188,6 +198,44 @@ static inline gm_deny_kind_t garnet_vt_denylist_eval(gm_proc_class_t cls,
     const gm_deny_kind_t hit = garnet_vt_denylist_check_stream(fp, bundleId, procName);
     fclose(fp);
     return hit;
+}
+
+static inline gm_deny_kind_t garnet_vt_denylist_eval_checked(gm_proc_class_t cls,
+                                                             const char *path,
+                                                             const char *bundleId,
+                                                             const char *procName,
+                                                             garnet_vt_sandbox_check_fn checkFn,
+                                                             void *checkCtx,
+                                                             int *openErrOut) {
+    if (openErrOut) *openErrOut = 0;
+    if (cls != GM_PROC_OTHER) return GM_DENY_NONE;
+    if (garnet_vt_denylist_builtin_match(bundleId, procName)) return GM_DENY_BUILTIN;
+    if (!path || !path[0]) return GM_DENY_NONE;
+    if (!garnet_vt_sandbox_allows_path(checkFn, checkCtx, "file-read-data", path)) {
+        if (openErrOut) *openErrOut = EPERM;
+        return GM_DENY_NONE;
+    }
+    return garnet_vt_denylist_eval(cls, path, bundleId, procName, openErrOut);
+}
+
+static inline int garnet_vt_probe_path_checked(const char *path,
+                                               garnet_vt_sandbox_check_fn checkFn,
+                                               void *checkCtx,
+                                               int (*statFn)(const char *, void *),
+                                               void *statCtx,
+                                               int *errOut) {
+    if (errOut) *errOut = 0;
+    if (!path || !path[0] || !statFn) {
+        if (errOut) *errOut = EINVAL;
+        return -1;
+    }
+    if (!garnet_vt_sandbox_allows_path(checkFn, checkCtx, "file-read-metadata", path)) {
+        if (errOut) *errOut = EPERM;
+        return -1;
+    }
+    const int rc = statFn(path, statCtx);
+    if (errOut) *errOut = (rc == 0) ? 0 : errno;
+    return rc;
 }
 
 static inline bool garnet_vt_video_sharing(gm_proc_class_t cls,
