@@ -266,6 +266,7 @@ void GarnetFramebuffer::stop(IOService *provider) {
     if (fNub) {
         GarnetDispIrqReg reg {};
         reg.action = 0u;
+        (void)fNub->callPlatformFunction(GARNET_DISP_FN_VBL_IRQ, false, &reg, nullptr, nullptr, nullptr);
         (void)fNub->callPlatformFunction(GARNET_DISP_FN_IRQ, false, &reg, nullptr, nullptr, nullptr);
         fNub->removeProperty(GARNET_DISP_STARTED_KEY);
     }
@@ -743,7 +744,7 @@ IOReturn GarnetFramebuffer::getDDCBlock(IOIndex connectIndex, UInt32 blockNumber
 IOReturn GarnetFramebuffer::registerForInterruptType(IOSelect interruptType,
                                                      IOFBInterruptProc proc, OSObject *target,
                                                      void *ref, void **interruptRef) {
-    if (interruptType == kIOFBConnectInterruptType) {
+    if (interruptType == kIOFBConnectInterruptType || interruptType == kIOFBVBLInterruptType) {
         if (!proc || !target || !interruptRef) return kIOReturnBadArgument;
         if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fNub) {
             return kIOReturnNotReady;
@@ -754,22 +755,25 @@ IOReturn GarnetFramebuffer::registerForInterruptType(IOSelect interruptType,
         reg.proc = reinterpret_cast<GarnetDispIrqProc>(proc);
         reg.target = target;
         reg.ref = ref;
+        const bool isVbl = (interruptType == kIOFBVBLInterruptType);
         const IOReturn rc = fNub->callPlatformFunction(
-            GARNET_DISP_FN_IRQ, false, &reg, nullptr, nullptr, nullptr);
+            isVbl ? GARNET_DISP_FN_VBL_IRQ : GARNET_DISP_FN_IRQ,
+            false, &reg, nullptr, nullptr, nullptr);
         if (rc != kIOReturnSuccess) return rc;
-        *interruptRef = &fConnectIrqToken;
+        *interruptRef = isVbl ? static_cast<void *>(&fVblIrqToken)
+                              : static_cast<void *>(&fConnectIrqToken);
         return kIOReturnSuccess;
     }
     return IOFramebuffer::registerForInterruptType(interruptType, proc, target, ref, interruptRef);
 }
 
 IOReturn GarnetFramebuffer::unregisterInterrupt(void *interruptRef) {
-    if (interruptRef == &fConnectIrqToken) {
+    if (interruptRef == &fConnectIrqToken || interruptRef == &fVblIrqToken) {
         if (fNub) {
             GarnetDispIrqReg reg {};
             reg.action = 0u;
-            (void)fNub->callPlatformFunction(
-                GARNET_DISP_FN_IRQ, false, &reg, nullptr, nullptr, nullptr);
+            const char *fn = (interruptRef == &fVblIrqToken) ? GARNET_DISP_FN_VBL_IRQ : GARNET_DISP_FN_IRQ;
+            (void)fNub->callPlatformFunction(fn, false, &reg, nullptr, nullptr, nullptr);
         }
         return kIOReturnSuccess;
     }
@@ -777,13 +781,13 @@ IOReturn GarnetFramebuffer::unregisterInterrupt(void *interruptRef) {
 }
 
 IOReturn GarnetFramebuffer::setInterruptState(void *interruptRef, UInt32 state) {
-    if (interruptRef == &fConnectIrqToken) {
+    if (interruptRef == &fConnectIrqToken || interruptRef == &fVblIrqToken) {
         if (fNub) {
             GarnetDispIrqReg reg {};
             reg.action = 2u;
             reg.enabled = state ? 1u : 0u;
-            return fNub->callPlatformFunction(
-                GARNET_DISP_FN_IRQ, false, &reg, nullptr, nullptr, nullptr);
+            const char *fn = (interruptRef == &fVblIrqToken) ? GARNET_DISP_FN_VBL_IRQ : GARNET_DISP_FN_IRQ;
+            return fNub->callPlatformFunction(fn, false, &reg, nullptr, nullptr, nullptr);
         }
         return kIOReturnSuccess;
     }

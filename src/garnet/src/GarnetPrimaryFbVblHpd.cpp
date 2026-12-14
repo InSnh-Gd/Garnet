@@ -86,6 +86,7 @@ void AMDGarnetPrimaryFramebuffer::setupVblAndHpdTimers() {
         fHdrExitTimer = hdrExit;
         IOLockLock(fVblLock);
         fVblTimer = vbl;
+        updateVblArmedLocked();
         IOLockUnlock(fVblLock);
         IOLockLock(fHpdLock);
         fHpdTimer = hpd;
@@ -124,6 +125,7 @@ void AMDGarnetPrimaryFramebuffer::teardownVblAndHpdTimers() {
         fHwVblArmed = false;
         fLastHwVblNs = 0ull;
         fLastVblDispatchNs = 0ull;
+        updateVblArmedLocked();
         IOLockUnlock(fVblLock);
     }
     if (fHpdLock) {
@@ -281,6 +283,7 @@ void AMDGarnetPrimaryFramebuffer::syncHardwareVbl(bool want, GarnetDriver *known
         __atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u) {
         IOLockLock(fVblLock);
         fHwVblArmed = false;
+        updateVblArmedLocked();
         IOLockUnlock(fVblLock);
         (void)rdna4dcn::primaryVblIrqSet(knownDriver, otg, false);
         return;
@@ -304,6 +307,7 @@ void AMDGarnetPrimaryFramebuffer::syncHardwareVbl(bool want, GarnetDriver *known
     if (fHwVblArmed) {
         rdna4vbl::reset_storm(fVblStorm);
     }
+    updateVblArmedLocked();
     disarmRace = armed && !fHwVblArmed;
     IOLockUnlock(fVblLock);
 
@@ -421,6 +425,7 @@ void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
     if (rdna4vbl::record_irq(fVblStorm, nowNs)) {
         fHwVblArmed = false;
         stormTripped = true;
+        updateVblArmedLocked();
     } else if (fHwVblArmed && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
         fLastHwVblNs = nowNs;
         if (fVblSlot.used && fVblSlot.enabled && fVblSlot.proc &&
@@ -902,6 +907,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::registerForInterruptType(IOSelect interrup
             vblTimer = fVblTimer;
             vblTimer->retain();
         }
+        updateVblArmedLocked();
         IOLockUnlock(fVblLock);
 
         if (oldTarget) {
@@ -960,6 +966,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::unregisterInterrupt(void *interruptRef) {
             vblTimer = fVblTimer;
             vblTimer->retain();
         }
+        updateVblArmedLocked();
         IOLockUnlock(fVblLock);
 
         syncHardwareVbl(false);
@@ -1018,6 +1025,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::setInterruptState(void *interruptRef, UInt
             vblTimer = fVblTimer;
             vblTimer->retain();
         }
+        updateVblArmedLocked();
         IOLockUnlock(fVblLock);
 
         if (needArmHw) {

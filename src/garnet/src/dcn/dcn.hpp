@@ -83,6 +83,7 @@ struct HealedHpdBatch {
 };
 
 bool primaryVblIrqSet(GarnetDriver *drv, uint32_t pipeIdx, bool enable);
+bool secondaryVblIrqSet(GarnetDriver *drv, uint32_t pipeIdx, bool enable);
 void primaryVblRecoverAckIfNeeded(uint32_t pipeIdx);
 void primaryVblShutdown();
 bool vupdateHealNeeded();

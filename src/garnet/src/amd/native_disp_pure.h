@@ -1124,28 +1124,49 @@ constexpr uint32_t kPlaneFmtABGR2101010   = 11u;
 constexpr uint32_t kPlaneFmtARGB16161616F = 24u;
 constexpr uint32_t kPlaneFmtABGR16161616F = 25u;
 constexpr uint32_t kFmtAB30               = 0x41423330u; // 'AB30' (ABGR2101010)
+constexpr uint32_t kFmtW30R               = 0x77333072u; // 'w30r' (HDR10 PQ ARGB2101010)
 constexpr uint32_t kVramFlipAlign         = 256u;
 constexpr uint32_t kVramFlipMaxPitchPx    = 16384u;
 constexpr uint32_t kVramFlipMaxDim        = 8192u;
 constexpr uint64_t kFlipCompleteTimeoutNs = 100ull * 1000000ull; // 100 ms bounded VBLANK completion
 constexpr uint64_t kFlipRetireTimeoutNs   = 250ull * 1000000ull; // 250 ms bounded BO retirement
 
-// Returns bytes-per-element (4 or 8) when IOSurface FourCC & BPE match the live HUBP/CNVC
-// pixel format without requiring pixel conversion; returns 0 (fail closed) otherwise.
+struct VramFlipFmtSpec {
+    uint32_t cnvcFmt;     // Target CNVC_SURFACE_PIXEL_FORMAT (8, 10, 25) or 0 (unsupported)
+    uint32_t hubpFmt;     // Target HUBP DCSURF_SURFACE_CONFIG format (8, 10, 24)
+    uint32_t bpe;         // Bytes per element (4 or 8)
+    bool     swapRb;      // True for ABGR memory order ('AB30', 'RGhA') via HUBPRET crossbar
+    bool     isFp16;      // True for 8-BPP linear FP16 ('RGhA')
+    bool     isPqEncoded; // True for pre-encoded ST.2084 PQ 10-bit ('w30r')
+};
+
+// Map IOSurface FourCC + BPE to DCN 4.01 dynamic HUBP/CNVC linear scanout format.
+// 'RGhA' ([R,G,B,A] FP16) ALWAYS maps to CNVC=25 (ABGR16161616F) + HUBPRET R/B swap, never 24.
+constexpr VramFlipFmtSpec vram_flip_resolve_surface_format(uint32_t surfFourcc, uint32_t surfBpe) {
+    if (surfFourcc == kFmtBGRA && surfBpe == 4u) {
+        return VramFlipFmtSpec{ kPlaneFmtARGB8888, kPlaneFmtARGB8888, 4u, false, false, false };
+    }
+    if (surfFourcc == kFmtL10R && surfBpe == 4u) {
+        return VramFlipFmtSpec{ kPlaneFmtARGB2101010, kPlaneFmtARGB2101010, 4u, false, false, false };
+    }
+    if (surfFourcc == kFmtW30R && surfBpe == 4u) {
+        return VramFlipFmtSpec{ kPlaneFmtARGB2101010, kPlaneFmtARGB2101010, 4u, false, false, true };
+    }
+    if (surfFourcc == kFmtAB30 && surfBpe == 4u) {
+        return VramFlipFmtSpec{ kPlaneFmtARGB2101010, kPlaneFmtARGB2101010, 4u, true, false, false };
+    }
+    if (surfFourcc == kFmtRGhA && surfBpe == 8u) {
+        return VramFlipFmtSpec{ kPlaneFmtABGR16161616F, kPlaneFmtARGB16161616F, 8u, true, true, false };
+    }
+    return VramFlipFmtSpec{ 0u, 0u, 0u, false, false, false };
+}
+
+// Returns bytes-per-element (4 or 8) when IOSurface FourCC & BPE are supported for
+// native linear zero-copy scanout on a live DCN pipe; returns 0 (fail closed) otherwise.
 constexpr uint32_t vram_flip_format_bpe(uint32_t surfFourcc, uint32_t surfBpe, uint32_t pipeFmt) {
-    if (pipeFmt == kPlaneFmtARGB8888) {
-        return (surfFourcc == kFmtBGRA && surfBpe == 4u) ? 4u : 0u;
-    }
-    if (pipeFmt == kPlaneFmtARGB2101010) {
-        return (surfFourcc == kFmtL10R && surfBpe == 4u) ? 4u : 0u;
-    }
-    if (pipeFmt == kPlaneFmtABGR2101010) {
-        return (surfFourcc == kFmtAB30 && surfBpe == 4u) ? 4u : 0u;
-    }
-    if (pipeFmt == kPlaneFmtABGR16161616F || pipeFmt == kPlaneFmtARGB16161616F) {
-        return (surfFourcc == kFmtRGhA && surfBpe == 8u) ? 8u : 0u;
-    }
-    return 0u;
+    if (pipeFmt == 0u) return 0u;
+    const VramFlipFmtSpec fs = vram_flip_resolve_surface_format(surfFourcc, surfBpe);
+    return fs.bpe;
 }
 
 enum VramFlipReject : uint32_t {
@@ -1165,7 +1186,8 @@ enum VramFlipReject : uint32_t {
     kVfConsoleHit      = 13u,
     kVfNotAuthoritative = 14u,
     kVfProducerBusy    = 15u,
-    kVfRejectCount     = 16u,
+    kVfNoVbl           = 16u,
+    kVfRejectCount     = 17u,
 };
 
 constexpr const char *vram_flip_reject_name(uint32_t r) {
@@ -1185,6 +1207,7 @@ constexpr const char *vram_flip_reject_name(uint32_t r) {
          : r == kVfConsoleHit       ? "overlaps static console/fallback region"
          : r == kVfNotAuthoritative ? "BO not VRAM-authoritative (no PUBLISH_WRITE)"
          : r == kVfProducerBusy     ? "GPU producer fence not signaled"
+         : r == kVfNoVbl            ? "no armed framebuffer VBL interrupt"
          : "unknown";
 }
 
@@ -1220,6 +1243,8 @@ struct VramFlipIn {
     uint64_t scanoutHi;
     uint64_t fallbackMc;
     uint64_t fallbackBytes;
+    bool     fp16DmlReady;
+    bool     pipeVblArmed;
 };
 
 constexpr uint32_t vram_flip_validate(const VramFlipIn &in) {
@@ -1228,11 +1253,19 @@ constexpr uint32_t vram_flip_validate(const VramFlipIn &in) {
     if (!in.pipeReady || in.pipeW == 0u || in.pipeH == 0u || in.pipePitchPx == 0u) {
         return kVfPipeNotReady;
     }
+    // Async VRAM flips rely on IOFramebuffer kIOFBVBLInterruptType delivery to wake
+    // IOAccelDisplayPipe::transaction_wait_gated; fail closed if VBL is not armed.
+    if (!in.pipeVblArmed) return kVfNoVbl;
     if (in.pipeSwMode != 0u || in.pipeDcc) return kVfTiledOrDcc;
     if (in.surfBase != 0ull || in.surfPlanes > 1u) return kVfFormat;
 
-    const uint32_t bpe = vram_flip_format_bpe(in.surfFmt, in.surfBpe, in.pipeFmt);
-    if (bpe == 0u) return kVfFormat;
+    const VramFlipFmtSpec fs = vram_flip_resolve_surface_format(in.surfFmt, in.surfBpe);
+    if (fs.cnvcFmt == 0u || fs.bpe == 0u || in.pipeFmt == 0u) return kVfFormat;
+    // 8-BPP linear FP16 requires DML 2.1 (dml2_444_64) readiness unless pipe is already in FP16.
+    if (fs.isFp16 && in.pipeFmt != kPlaneFmtABGR16161616F && !in.fp16DmlReady) {
+        return kVfFormat;
+    }
+    const uint32_t bpe = fs.bpe;
 
     if (in.surfW == 0u || in.surfH == 0u ||
         in.surfW > kVramFlipMaxDim || in.surfH > kVramFlipMaxDim) {
@@ -1294,6 +1327,7 @@ struct PipeFlipSlot {
     uint64_t   activeMc        { 0ull };
     uint64_t   fallbackMc      { 0ull };
     uint32_t   fallbackPitchPx { 0u };
+    uint32_t   fallbackFmt     { 0u };
     uint32_t   hubp            { 0u };
     uint32_t   otg             { 0u };
     uint32_t   dispIdx         { 0u };
@@ -1446,10 +1480,12 @@ inline bool pipe_flip_commit_vram(PipeFlipSlot &slot,
                                   uint64_t txn,
                                   uint64_t nowNs,
                                   uint64_t *dupBoToDrop,
-                                  uint32_t fallbackPitchPx = 0u) {
+                                  uint32_t fallbackPitchPx = 0u,
+                                  uint32_t fallbackFmt = 0u) {
     if (dupBoToDrop) *dupBoToDrop = 0ull;
     if (!pipe_flip_can_commit(slot, newBo)) return false;
 
+    const bool wasActive = slot.vramActive;
     if (slot.vramActive && slot.activeBo == newBo) {
         if (dupBoToDrop) *dupBoToDrop = newBo;
         slot.activeMc = newMc;
@@ -1464,6 +1500,10 @@ inline bool pipe_flip_commit_vram(PipeFlipSlot &slot,
     }
     slot.fallbackMc = fallbackMc;
     if (fallbackPitchPx != 0u) slot.fallbackPitchPx = fallbackPitchPx;
+    // Preserve the initial console format across chained dynamic format switches.
+    if ((!wasActive || slot.fallbackFmt == 0u) && fallbackFmt != 0u) {
+        slot.fallbackFmt = fallbackFmt;
+    }
     slot.hubp           = hubp;
     slot.otg            = otg;
     slot.dispIdx        = dispIdx;

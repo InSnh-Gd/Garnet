@@ -2,19 +2,23 @@
 // Copyright (c) 2026 Garnet Contributors.
 //
 // GarnetDisplayNub.hpp: Persistent IOService nubs published under IOPCIDevice
-// for secondary display heads (matching Apple X6000 createFbStubs / nullmoth
-// multi-head slot model), exposing "garnet.disp.ops" (ABI 3) and optional
-// state/gamma/connect-IRQ platform functions so GarnetFramebuffer attaches at
-// boot and transitions online <-> offline cleanly across cold boot and hotplug.
+// for secondary display heads, exposing "garnet.disp.ops" (ABI 3) and optional
+// state/gamma/connect-IRQ/VBL-IRQ platform functions so GarnetFramebuffer
+// attaches at boot and transitions online <-> offline cleanly across cold boot
+// and hotplug.
 #pragma once
 
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #include "GarnetDisplayOps.h"
 #include "amd/amdgpu_gmc.h"
 #include "dcn/dcn41_hdmi_auto_pure.h"
+#include "dcn/dcn41_vbl_irq_pure.h"
 #include "dcn/edid_modes_pure.h"
 
 namespace rdna4fbprimary {
@@ -81,6 +85,8 @@ public:
 	                                    uint32_t *vTotalOut = nullptr);
 	static bool writeRegion(uint32_t index, uint64_t offset, const void *src, size_t len);
 	static bool timingForIndex(uint32_t index, uint32_t *otgOut, uint64_t *pixHzOut);
+	static void notifyHardwareVbl(uint32_t otg);
+	static bool vblArmedForIndex(uint32_t index);
 
 private:
 	static const GarnetDispOps kDispOps;
@@ -88,13 +94,23 @@ private:
 	static int opPower(void *nub, uint32_t state);
 	static void opTrace(uint32_t ev, uint64_t a, uint64_t b);
 	static void connectNotifyCallback(void *p0, void *p1);
+	static void vblTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
 	static bool createSlotLockedUnlocked(GarnetDriver *owner, uint32_t index);
 
 	void dispatchConnectChange();
+	void ensureVblTimer();
+	void teardownVbl(bool destroyWorkLoop);
+	void vblDispatchDrain();
+	void updateVblArmedLocked();
+	void syncHardwareVbl(bool want);
+	void updateVblOnlineState(bool online, uint32_t otg, uint32_t periodUs);
+	void onHardwareVbl(uint32_t otg);
+	void onVblTimer();
 	void rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo *linkInfo);
 	uint64_t computeMaxPixelClockHzLocked() const;
 	IOReturn handleGammaRequest(const GarnetDispGammaReq *req);
 	IOReturn handleIrqRequest(const GarnetDispIrqReg *reg);
+	IOReturn handleVblIrqRequest(const GarnetDispIrqReg *reg);
 	IOReturn handleModeRequest(GarnetDispModeReq *req);
 
 	GarnetDriver           *fOwner { nullptr };
@@ -134,4 +150,22 @@ private:
 	void                   *fIrqRef { nullptr };
 	bool                    fIrqEnabled { false };
 	bool                    fIrqPending { false };
+
+	IOLock                  *fVblLock { nullptr };
+	IOWorkLoop              *fVblWorkLoop { nullptr };
+	IOTimerEventSource      *fVblTimer { nullptr };
+	GarnetDispIrqProc        fVblProc { nullptr };
+	OSObject                *fVblTarget { nullptr };
+	void                    *fVblRef { nullptr };
+	bool                     fVblUsed { false };
+	bool                     fVblEnabled { false };
+	bool                     fHwVblArmed { false };
+	uint64_t                 fLastHwVblNs { 0ull };
+	uint64_t                 fLastVblDispatchNs { 0ull };
+	rdna4vbl::RateStormGuard fVblStorm {};
+	volatile uint32_t        fVblInFlight { 0u };
+	volatile uint32_t        fVblOtg { 0xFFFFFFFFu };
+	volatile uint32_t        fVblPeriodUs { 16667u };
+	volatile uint32_t        fVblOnline { 0u };
+	volatile uint32_t        fVblArmedAtomic { 0u };
 };

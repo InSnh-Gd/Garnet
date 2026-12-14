@@ -5,6 +5,7 @@
 #include "dcn_internal.hpp"
 #include "dcn_vrr_pure.h"
 #include "dcn41_fams2_pure.h"
+#include "dcn41_gamma_hw.hpp"
 #include "dcn41_regs.h"
 #include "dcn_secondary_plane.h"
 #include "GarnetDisplayNub.hpp"
@@ -31,14 +32,29 @@ void read_console_exact(uint32_t hubp, ConsoleExactProps *out) {
 	out->vpStart = dcn_rreg(&gDcn, hubp_reg(kOffViewportStart, hubp));
 }
 
-constexpr uint32_t kSeg2Cnvc0PixFmt = 0x0ccfu;
-constexpr uint32_t kSeg2CnvcStride  = 0x016bu;
+constexpr uint32_t kSeg2Cnvc0PixFmt      = 0x0ccfu;
+constexpr uint32_t kSeg2Cnvc0FmtCntl     = 0x0cd0u;
+constexpr uint32_t kSeg2Cnvc0FcnvBiasR   = 0x0cd1u;
+constexpr uint32_t kSeg2Cnvc0FcnvScaleR  = 0x0cd4u;
+constexpr uint32_t kSeg2Cnvc0Alpha2Bit   = 0x0cddu;
+constexpr uint32_t kSeg2CnvcStride       = 0x016bu;
+constexpr uint32_t kOffHubpRetControl    = 0x066du;
+constexpr uint32_t kHubpRetCbCrMask      = 0x00F00000u; // CROSSBAR_SRC_CB_B[21:20] | CROSSBAR_SRC_CR_R[23:22]
+constexpr uint32_t kHubpRetArgbBar       = (2u << 20) | (3u << 22);
+constexpr uint32_t kHubpRetAbgrBar       = (3u << 20) | (2u << 22);
+constexpr uint32_t kCnvcFmtCntlStandard  = 0x24000100u; // ALPHA_EN=1, CROSSBAR R=0/G=1/B=2, CNVC_BYPASS=0, CNV16=0
+constexpr uint32_t kCnvcFcnvScaleOne     = 0x0001F000u; // 1.0 in S1.6.12 FP19
+constexpr uint32_t kCnvcAlpha2BitDefault = 0xFFAA5500u;
 
 volatile uint32_t gPipeFmtMismatchLogged = 0u;
 volatile uint32_t gOtgFmtMismatchLogged  = 0u;
 
+uint32_t cnvc_reg(uint32_t baseOff, uint32_t pipe) {
+	return gDcn.seg[2] + baseOff + pipe * kSeg2CnvcStride;
+}
+
 uint32_t cnvc_pix_fmt_reg(uint32_t pipe) {
-	return gDcn.seg[2] + kSeg2Cnvc0PixFmt + pipe * kSeg2CnvcStride;
+	return cnvc_reg(kSeg2Cnvc0PixFmt, pipe);
 }
 
 uint32_t resolve_hubps_for_otg(uint32_t otg, uint32_t pipesOut[4]) {
@@ -616,19 +632,85 @@ bool program_hubp_pitch_if_needed(uint32_t hubp, uint32_t pitchPx, bool *outChan
 	return true;
 }
 
-bool program_single_hubp_flip_atomic(uint32_t hubp, uint64_t targetMc,
-                                     uint32_t pitchPx, bool *outPitchChanged) {
-	const uint32_t flipReg = hubp_reg(kOffFlipControl, hubp);
-	const uint32_t flipBefore = dcn_rreg(&gDcn, flipReg);
-	const bool lockApplied =
-	    (flipBefore != UINT32_MAX) &&
-	    ((flipBefore & DCN41_HUBPREQ_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK_MASK) == 0u);
-	if (lockApplied) {
-		gDcn.tag = "dispfliplk";
-		dcn_wreg(&gDcn, flipReg,
-		         flipBefore | DCN41_HUBPREQ_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK_MASK);
+bool pipe_needs_format_update(uint32_t hubp, uint32_t targetCnvcFmt, bool swapRb) {
+	if (targetCnvcFmt != 8u && targetCnvcFmt != 10u && targetCnvcFmt != 25u) return false;
+	const uint32_t wantHubpFmt = (targetCnvcFmt == 25u) ? 24u : targetCnvcFmt;
+	const uint32_t wantBar = swapRb ? kHubpRetAbgrBar : kHubpRetArgbBar;
+	const uint32_t surfCfg = dcn_rreg(&gDcn, hubp_reg(kOffSurfConfig, hubp));
+	const uint32_t cnvcPix = dcn_rreg(&gDcn, cnvc_pix_fmt_reg(hubp));
+	const uint32_t retCtl  = dcn_rreg(&gDcn, hubp_reg(kOffHubpRetControl, hubp));
+	if (surfCfg == UINT32_MAX || cnvcPix == UINT32_MAX || retCtl == UINT32_MAX) return true;
+	return ((surfCfg & 0x7Fu) != wantHubpFmt) ||
+	       ((cnvcPix & 0x17Fu) != targetCnvcFmt) ||
+	       ((retCtl & kHubpRetCbCrMask) != wantBar);
+}
+
+// Program HUBP + HUBPRET crossbar + CNVC pixel format + FCNV bias/scale for
+// ARGB8888 (8), ARGB/ABGR2101010 (10), or ABGR16161616F (HUBP=24 + crossbar + CNVC=25).
+// Caller must hold SURFACE_UPDATE_LOCK or OTG_MASTER_UPDATE_LOCK.
+bool program_pipe_pixel_format_locked(uint32_t hubp, uint32_t targetCnvcFmt,
+                                      bool swapRb, bool *outFmtChanged) {
+	if (targetCnvcFmt == 0u) return true;
+	if (targetCnvcFmt != 8u && targetCnvcFmt != 10u && targetCnvcFmt != 25u) return false;
+	const uint32_t wantHubpFmt = (targetCnvcFmt == 25u) ? 24u : targetCnvcFmt;
+	const uint32_t wantBar = swapRb ? kHubpRetAbgrBar : kHubpRetArgbBar;
+
+	const uint32_t retReg  = hubp_reg(kOffHubpRetControl, hubp);
+	const uint32_t cfgReg  = hubp_reg(kOffSurfConfig, hubp);
+	const uint32_t pixReg  = cnvc_pix_fmt_reg(hubp);
+	const uint32_t ctlReg  = cnvc_reg(kSeg2Cnvc0FmtCntl, hubp);
+
+	const uint32_t curRet = dcn_rreg(&gDcn, retReg);
+	const uint32_t curCfg = dcn_rreg(&gDcn, cfgReg);
+	const uint32_t curPix = dcn_rreg(&gDcn, pixReg);
+	const uint32_t curCtl = dcn_rreg(&gDcn, ctlReg);
+	if (curRet == UINT32_MAX || curCfg == UINT32_MAX ||
+	    curPix == UINT32_MAX || curCtl == UINT32_MAX) {
+		return false;
 	}
-	bool pitchOk = program_hubp_pitch_if_needed(hubp, pitchPx, outPitchChanged);
+
+	const bool changed = ((curCfg & 0x7Fu) != wantHubpFmt) ||
+	                     ((curPix & 0x17Fu) != targetCnvcFmt) ||
+	                     ((curRet & kHubpRetCbCrMask) != wantBar);
+	if (!changed) return true;
+
+	const uint64_t refBefore = gDcn.allow.refused;
+	gDcn.tag = "dispfmt";
+	dcn_wreg(&gDcn, retReg, (curRet & ~kHubpRetCbCrMask) | wantBar);
+	dcn_wreg(&gDcn, cfgReg, (curCfg & ~0x7Fu) | wantHubpFmt);
+	dcn_wreg(&gDcn, pixReg, (curPix & ~0x17Fu) | targetCnvcFmt);
+	dcn_wreg(&gDcn, ctlReg, kCnvcFmtCntlStandard);
+	if (targetCnvcFmt == 10u) {
+		dcn_wreg(&gDcn, cnvc_reg(kSeg2Cnvc0Alpha2Bit, hubp), kCnvcAlpha2BitDefault);
+	}
+	// Match DCN 4.01 dpp35_program_bias_and_scale_fcnv defaults (bias=0, scale=1.0 FP19).
+	for (uint32_t ch = 0u; ch < 3u; ++ch) {
+		dcn_wreg(&gDcn, cnvc_reg(kSeg2Cnvc0FcnvBiasR + ch, hubp), 0u);
+		dcn_wreg(&gDcn, cnvc_reg(kSeg2Cnvc0FcnvScaleR + ch, hubp), kCnvcFcnvScaleOne);
+	}
+	if (gDcn.allow.refused != refBefore) return false;
+	if (outFmtChanged) *outFmtChanged = true;
+	return true;
+}
+
+bool program_single_hubp_flip_atomic(uint32_t hubp, uint64_t targetMc,
+                                     uint32_t pitchPx, uint32_t targetCnvcFmt,
+                                     bool swapRb, bool *outPitchChanged,
+                                     bool *outFmtChanged, bool otgAlreadyLocked) {
+	const uint32_t flipReg = hubp_reg(kOffFlipControl, hubp);
+	bool lockApplied = false;
+	if (!otgAlreadyLocked) {
+		const uint32_t flipBefore = dcn_rreg(&gDcn, flipReg);
+		lockApplied = (flipBefore != UINT32_MAX) &&
+		              ((flipBefore & DCN41_HUBPREQ_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK_MASK) == 0u);
+		if (lockApplied) {
+			gDcn.tag = "dispfliplk";
+			dcn_wreg(&gDcn, flipReg,
+			         flipBefore | DCN41_HUBPREQ_DCSURF_FLIP_CONTROL__SURFACE_UPDATE_LOCK_MASK);
+		}
+	}
+	bool fmtOk = program_pipe_pixel_format_locked(hubp, targetCnvcFmt, swapRb, outFmtChanged);
+	bool pitchOk = fmtOk && program_hubp_pitch_if_needed(hubp, pitchPx, outPitchChanged);
 	gDcn.tag = "dispflip";
 	const int flipRc = pitchOk ? dcn41_hubp_program_flip(&gDcn.d, hubp, targetMc, 0u, false, false)
 	                           : DCN41_E_HW;
@@ -718,6 +800,7 @@ bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
 					out->height  = g0.h;
 					out->pitchPx = g0.pitchPx;
 					out->fmt     = g0.fmt;
+					out->fallbackFmt = (g0.fmt == 25u) ? 10u : g0.fmt;
 					out->sw      = g0.sw;
 					out->dcc     = g0.dcc;
 					(void)dcn41_hubp_read_primary_addr(&gDcn.d, out->hubps[0], &out->currentMc);
@@ -738,6 +821,7 @@ bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
 		out->height  = g.h;
 		out->pitchPx = g.pitchPx;
 		out->fmt     = g.fmt;
+		out->fallbackFmt = (sec.planeDepth == 1) ? 10u : 8u;
 		out->sw      = g.sw;
 		out->dcc     = g.dcc;
 		(void)dcn41_hubp_read_primary_addr(&gDcn.d, sec.pipe, &out->currentMc);
@@ -750,12 +834,22 @@ bool dispQueryPipeHw(uint32_t dispIdx, DispPipeHwInfo *out) {
 	}
 
 	IOLockUnlock(mtx);
+	if (out->ready && out->otg < DCN41_NUM_PIPES) {
+		bool hdr10On = false;
+		if (garnet::dcn::sharedDisplayGammaController().getHdr10Flags(out->otg, &hdr10On, nullptr)) {
+			out->hdr10Active = hdr10On;
+		}
+		out->fp16DmlReady = (dispQueryPipeBppDml(dispIdx) == 8u);
+		out->vblArmed = (dispIdx == 0u) ? garnet_primary_fb_vbl_armed()
+		                                : GarnetDisplayNub::vblArmedForIndex(dispIdx);
+	}
 	return out->ready;
 }
 
 bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
                      uint32_t nHubps, uint64_t targetMc, bool isPrimary,
-                     uint32_t pitchPx, bool isRestore) {
+                     uint32_t pitchPx, bool isRestore,
+                     uint32_t targetCnvcFmt, bool swapRb, bool hdr10Fp16) {
 	if (!hubps || nHubps == 0u || nHubps > 4u || otg >= DCN41_NUM_PIPES || targetMc == 0ull) {
 		return false;
 	}
@@ -781,8 +875,48 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 		}
 	};
 
+	// Determine outside gScan.lock whether HDR10 linear-FP16 OGAM/CSC needs a bank flip.
+	const bool wantHdr10Fp16 = (!isRestore && hdr10Fp16);
+	bool curHdr10Fp16 = false;
+	bool curHdr10Active = false;
+	(void)garnet::dcn::sharedDisplayGammaController().getHdr10Flags(otg, &curHdr10Active, &curHdr10Fp16);
+	const bool hdr10Fp16Transition = (wantHdr10Fp16 && curHdr10Active && !curHdr10Fp16) ||
+	                                 (!wantHdr10Fp16 && curHdr10Fp16);
+	bool fmtWillChange = false;
+	if (targetCnvcFmt != 0u) {
+		for (uint32_t i = 0u; i < nHubps; ++i) {
+			if (pipe_needs_format_update(hubps[i], targetCnvcFmt, swapRb)) {
+				fmtWillChange = true;
+				break;
+			}
+		}
+	}
+
+	// Lock OTG_MASTER_UPDATE_LOCK outside gScan.lock whenever switching HDR10 FP16 PQ
+	// or format/multi-pipe ODM so HUBP, CNVC, CM_POST_CSC, and MPCC_OGAM latch on the same VUPDATE.
+	const bool useOtgLock = (nHubps > 1u) || fmtWillChange || hdr10Fp16Transition;
+	bool lockedOtg = false;
+	if (useOtgLock) {
+		lockedOtg = (dcn41_otg_lock(&gDcn.d, otg) == DCN41_OK);
+		if (!lockedOtg && (fmtWillChange || hdr10Fp16Transition)) {
+			releaseFastLease();
+			return false;
+		}
+	}
+	if (hdr10Fp16Transition) {
+		const dcn41_gamma_status_t gs =
+		    garnet::dcn::sharedDisplayGammaController().setHdr10Fp16Mode(
+		        hubps, nHubps, wantHdr10Fp16, DCN41_HDR_GAMUT_P3_TO_BT2020);
+		if (wantHdr10Fp16 && gs != DCN41_GAMMA_OK) {
+			if (lockedOtg) (void)dcn41_otg_unlock(&gDcn.d, otg);
+			releaseFastLease();
+			return false;
+		}
+	}
+
 	IOLock *mtx = scan_lock();
 	if (!mtx) {
+		if (lockedOtg) (void)dcn41_otg_unlock(&gDcn.d, otg);
 		releaseFastLease();
 		return false;
 	}
@@ -790,6 +924,7 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 
 	bool ok = false;
 	bool pitchChanged = false;
+	bool fmtChanged = false;
 	const uint32_t prevOwned = __atomic_load_n(&gDispVramFlipOwned, __ATOMIC_ACQUIRE);
 	bool setOwnedHere = false;
 	do {
@@ -809,7 +944,9 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 		}
 		if (nHubps == 1u) {
 			if (dcn41_hubp_require_linear(&gDcn.d, hubps[0]) != DCN41_OK) break;
-			ok = program_single_hubp_flip_atomic(hubps[0], targetMc, pitchPx, &pitchChanged);
+			ok = program_single_hubp_flip_atomic(
+			    hubps[0], targetMc, pitchPx, targetCnvcFmt, swapRb,
+			    &pitchChanged, &fmtChanged, lockedOtg);
 		} else {
 			bool linOk = true;
 			for (uint32_t i = 0u; i < nHubps; ++i) {
@@ -819,18 +956,17 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 				}
 			}
 			if (!linOk) break;
-			const bool lockedOtg = (dcn41_otg_lock(&gDcn.d, otg) == DCN41_OK);
 			ok = true;
 			for (uint32_t i = 0u; i < nHubps; ++i) {
-				if (!program_hubp_pitch_if_needed(hubps[i], pitchPx, &pitchChanged)) {
+				if (!program_pipe_pixel_format_locked(hubps[i], targetCnvcFmt, swapRb, &fmtChanged)) {
+					ok = false;
+				}
+				if (ok && !program_hubp_pitch_if_needed(hubps[i], pitchPx, &pitchChanged)) {
 					ok = false;
 				}
 				if (ok && dcn41_hubp_program_flip(&gDcn.d, hubps[i], targetMc, 0u, false, false) != DCN41_OK) {
 					ok = false;
 				}
-			}
-			if (lockedOtg) {
-				(void)dcn41_otg_unlock(&gDcn.d, otg);
 			}
 		}
 	} while (false);
@@ -839,11 +975,14 @@ bool dispProgramFlip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
 	}
 
 	IOLockUnlock(mtx);
+	if (lockedOtg) {
+		(void)dcn41_otg_unlock(&gDcn.d, otg);
+	}
 
 	bool fams2Disarm = false;
 	if (!isRestore && ok && isPrimary && dispIdx == 0u) {
-		if (pitchChanged && dcn_fams2_flip_route() != 0u) {
-			// Primary pitch diverged from DML-solved FAMS2 phantom/watermarks; disarm FAMS2 outside locks.
+		if ((pitchChanged || fmtChanged) && dcn_fams2_flip_route() != 0u) {
+			// Primary pitch or BPP/format diverged from DML-solved FAMS2 parameters; disarm outside locks.
 			fams2Disarm = true;
 		} else if (nHubps == 1u) {
 			fams2Disarm = !scan_fams2_passthrough_flip(otg, targetMc);

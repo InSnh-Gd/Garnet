@@ -33,6 +33,7 @@ void     garnet_primary_fb_drain_system_transitions();
 uint32_t garnet_primary_fb_active_otg();
 bool     garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut);
 bool     garnet_primary_fb_dpms_blanked();
+bool     garnet_primary_fb_vbl_armed();
 void     garnet_primary_fb_notify_vbl(uint32_t otg);
 void     garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
 void     garnet_primary_fb_notify_vbl_for_gpu(uint32_t gpuIdx, uint32_t otg);
@@ -170,6 +171,12 @@ public:
     uint32_t activeOtg() const { return __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE); }
     bool     hdrState(uint32_t *refWhiteNitsOut) const;
     bool     dpmsBlanked() const { return __atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u; }
+    bool     vblArmed() const {
+        return (__atomic_load_n(&fVblArmedAtomic, __ATOMIC_ACQUIRE) != 0u) &&
+               (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) &&
+               (__atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) == 0u) &&
+               (__atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) == 0u);
+    }
     void     onHardwareVbl(uint32_t otg);
     void     onHardwareHpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
     bool     prepareForSecondaryDisplay(GarnetDriver *driver, uint32_t secondarySegs);
@@ -400,7 +407,14 @@ private:
     alignas(8) volatile uint64_t fActiveModeDims { 0ull };
     uint64_t                    fLastHwVblNs    { 0ull };
     uint64_t                    fLastVblDispatchNs { 0ull };
+    void     updateVblArmedLocked() {
+        const bool armed = fVblSlot.used && fVblSlot.enabled && (fVblSlot.proc != nullptr) &&
+                           (fHwVblArmed || fVblTimer != nullptr) &&
+                           (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u);
+        __atomic_store_n(&fVblArmedAtomic, armed ? 1u : 0u, __ATOMIC_RELEASE);
+    }
     uint32_t                    fVblInFlight    { 0u };
+    volatile uint32_t           fVblArmedAtomic { 0u };
     uint32_t                    fConnectInFlight { 0u };
     uint32_t                    fHpdPendingSense { 1u };
     bool                        fHpdPendingShort { false };

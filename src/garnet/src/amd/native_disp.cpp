@@ -49,6 +49,7 @@ struct PendingFlipRestore {
     uint32_t hubp            { 0u };
     uint64_t fallbackMc      { 0ull };
     uint32_t fallbackPitchPx { 0u };
+    uint32_t fallbackFmt     { 0u };
 };
 
 constexpr uint32_t kMaxDeferredFlipRel =
@@ -117,20 +118,24 @@ IOLock *ensure_flip_lock() {
 }
 
 bool restore_pipe_fallback_hw(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
-                              uint64_t fallbackMc, uint32_t fallbackPitchPx) {
+                              uint64_t fallbackMc, uint32_t fallbackPitchPx,
+                              uint32_t fallbackFmt) {
     if (fallbackMc == 0ull) return false;
     rdna4dcn::DispPipeHwInfo hw {};
     if (rdna4dcn::dispQueryPipeHw(dispIdx, &hw)) {
         if (hw.scanOwned) return false;
         const uint64_t mc = hw.fallbackMc ? hw.fallbackMc : fallbackMc;
         const uint32_t pitchPx = hw.fallbackPitchPx ? hw.fallbackPitchPx : fallbackPitchPx;
+        const uint32_t fmt = fallbackFmt ? fallbackFmt : hw.fallbackFmt;
         if (hw.ready && hw.nHubps > 0u) {
             return rdna4dcn::dispProgramFlip(dispIdx, hw.otg, hw.hubps, hw.nHubps,
-                                             mc, dispIdx == 0u, pitchPx, /*isRestore=*/true);
+                                             mc, dispIdx == 0u, pitchPx, /*isRestore=*/true,
+                                             fmt, /*swapRb=*/false, /*hdr10Fp16=*/false);
         }
     }
     return rdna4dcn::dispProgramFlip(dispIdx, otg, &hubp, 1u,
-                                     fallbackMc, dispIdx == 0u, fallbackPitchPx, /*isRestore=*/true);
+                                     fallbackMc, dispIdx == 0u, fallbackPitchPx, /*isRestore=*/true,
+                                     fallbackFmt, /*swapRb=*/false, /*hdr10Fp16=*/false);
 }
 
 void flush_deferred_flips() {
@@ -156,7 +161,7 @@ void flush_deferred_flips() {
     for (uint32_t i = 0u; i < nRest; ++i) {
         (void)restore_pipe_fallback_hw(rests[i].dispIdx, rests[i].otg,
                                        rests[i].hubp, rests[i].fallbackMc,
-                                       rests[i].fallbackPitchPx);
+                                       rests[i].fallbackPitchPx, rests[i].fallbackFmt);
     }
     for (uint32_t i = 0u; i < nRel; ++i) {
         if (rels[i].boToken != 0ull) {
@@ -619,6 +624,9 @@ struct KernelEnv {
         out->ready           = hw.ready;
         out->scanOwned       = hw.scanOwned;
         out->transitionBusy  = hw.transitionBusy;
+        out->hdr10Active     = hw.hdr10Active;
+        out->fp16DmlReady    = hw.fp16DmlReady;
+        out->vblArmed        = hw.vblArmed;
         out->dispIdx         = dispIdx;
         out->otg             = hw.otg;
         out->nHubps          = hw.nHubps;
@@ -628,6 +636,7 @@ struct KernelEnv {
         out->pitchPx         = hw.pitchPx;
         out->fallbackPitchPx = hw.fallbackPitchPx;
         out->fmt             = hw.fmt;
+        out->fallbackFmt     = hw.fallbackFmt;
         out->sw              = hw.sw;
         out->dcc             = hw.dcc;
         out->scanoutLo       = hw.scanoutLo;
@@ -637,9 +646,24 @@ struct KernelEnv {
         return true;
     }
 
+    bool pipe_vbl_armed(uint64_t pipe) {
+        const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return false;
+        return (dispIdx == 0u) ? garnet_primary_fb_vbl_armed()
+                               : GarnetDisplayNub::vblArmedForIndex(dispIdx);
+    }
+
+    bool ensure_pipe_bpp_dml(uint64_t pipe, uint8_t targetBpp, uint32_t pitchPx) {
+        const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return false;
+        return rdna4dcn::dispEnsurePipeBppDml(dispIdx, targetBpp, pitchPx);
+    }
+
     bool program_flip(uint32_t dispIdx, uint32_t otg, const uint32_t *hubps,
-                      uint32_t nHubps, uint64_t mc, bool isPrimary, uint32_t pitchPx) {
-        return rdna4dcn::dispProgramFlip(dispIdx, otg, hubps, nHubps, mc, isPrimary, pitchPx);
+                      uint32_t nHubps, uint64_t mc, bool isPrimary, uint32_t pitchPx,
+                      uint32_t targetCnvcFmt, bool swapRb, bool hdr10Fp16) {
+        return rdna4dcn::dispProgramFlip(dispIdx, otg, hubps, nHubps, mc, isPrimary, pitchPx,
+                                         /*isRestore=*/false, targetCnvcFmt, swapRb, hdr10Fp16);
     }
 
     bool poll_flip_status(uint32_t hubp, uint64_t expectedMc,
@@ -652,17 +676,20 @@ struct KernelEnv {
     }
 
     bool restore_pipe_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
-                               uint64_t fallbackMc, uint32_t fallbackPitchPx) {
-        return restore_pipe_fallback_hw(dispIdx, otg, hubp, fallbackMc, fallbackPitchPx);
+                               uint64_t fallbackMc, uint32_t fallbackPitchPx,
+                               uint32_t fallbackFmt) {
+        return restore_pipe_fallback_hw(dispIdx, otg, hubp, fallbackMc, fallbackPitchPx,
+                                        fallbackFmt);
     }
 
     void defer_restore_fallback(uint32_t dispIdx, uint32_t otg, uint32_t hubp,
-                                uint64_t fallbackMc, uint32_t fallbackPitchPx) {
+                                uint64_t fallbackMc, uint32_t fallbackPitchPx,
+                                uint32_t fallbackFmt) {
         if (fallbackMc == 0ull) return;
         flip_lock();
         if (gD.deferredRestoreCount < rdna4disp::kMaxPipes) {
             gD.deferredRestore[gD.deferredRestoreCount++] =
-                PendingFlipRestore{ dispIdx, otg, hubp, fallbackMc, fallbackPitchPx };
+                PendingFlipRestore{ dispIdx, otg, hubp, fallbackMc, fallbackPitchPx, fallbackFmt };
         }
         flip_unlock();
         schedule_auto_fallback(kFbMaskReleaseDispFlip, false);
@@ -1191,6 +1218,7 @@ void rdna4disp_on_mode_change(void) {
 }
 
 void rdna4disp_on_primary_modeset(bool restoreHw) {
+    rdna4dcn::dispResetPipeBppDml(0u);
     if (!rdna4disp_latched_on()) return;
     KernelEnv env;
     const bool hung = env.hung();
@@ -1202,7 +1230,9 @@ void rdna4disp_on_primary_modeset(bool restoreHw) {
 }
 
 void rdna4disp_on_secondary_teardown(uint32_t displayIndex, bool drainedOk) {
-    if (!rdna4disp_latched_on() || displayIndex == 0u) return;
+    if (displayIndex == 0u) return;
+    rdna4dcn::dispResetPipeBppDml(displayIndex);
+    if (!rdna4disp_latched_on()) return;
     KernelEnv env;
     const bool leak = (!drainedOk) || env.hung();
     rdna4disp::flip_teardown_disp_flow(

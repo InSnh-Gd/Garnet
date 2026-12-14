@@ -261,6 +261,7 @@ void late_fb_stop(void *self, IOService *provider) {
     if (fe->fNub) {
         GarnetDispIrqReg reg {};
         reg.action = 0u;
+        (void)fe->fNub->callPlatformFunction(GARNET_DISP_FN_VBL_IRQ, false, &reg, nullptr, nullptr, nullptr);
         (void)fe->fNub->callPlatformFunction(GARNET_DISP_FN_IRQ, false, &reg, nullptr, nullptr, nullptr);
         fe->fNub->removeProperty(GARNET_DISP_STARTED_KEY);
     }
@@ -745,7 +746,7 @@ IOReturn late_fb_register_irq(void *self, IOSelect interruptType,
                               IOFBInterruptProc proc, OSObject *target, void *ref,
                               void **interruptRef) {
     LateFbExtra *fe = fb_extra(self);
-    if (interruptType == kIOFBConnectInterruptType) {
+    if (interruptType == kIOFBConnectInterruptType || interruptType == kIOFBVBLInterruptType) {
         if (!proc || !target || !interruptRef) return kIOReturnBadArgument;
         if (__atomic_load_n(&fe->fStopping, __ATOMIC_ACQUIRE) != 0u || !fe->fNub) {
             return kIOReturnNotReady;
@@ -756,10 +757,13 @@ IOReturn late_fb_register_irq(void *self, IOSelect interruptType,
         reg.proc = reinterpret_cast<GarnetDispIrqProc>(proc);
         reg.target = target;
         reg.ref = ref;
+        const bool isVbl = (interruptType == kIOFBVBLInterruptType);
         const IOReturn rc = fe->fNub->callPlatformFunction(
-            GARNET_DISP_FN_IRQ, false, &reg, nullptr, nullptr, nullptr);
+            isVbl ? GARNET_DISP_FN_VBL_IRQ : GARNET_DISP_FN_IRQ,
+            false, &reg, nullptr, nullptr, nullptr);
         if (rc != kIOReturnSuccess) return rc;
-        *interruptRef = &fe->fConnectIrqToken;
+        *interruptRef = isVbl ? static_cast<void *>(&fe->fVblIrqToken)
+                              : static_cast<void *>(&fe->fConnectIrqToken);
         return kIOReturnSuccess;
     }
     using BaseFn = IOReturn (*)(void *, IOSelect, IOFBInterruptProc, OSObject *, void *, void **);
@@ -770,12 +774,12 @@ IOReturn late_fb_register_irq(void *self, IOSelect interruptType,
 
 IOReturn late_fb_unregister_irq(void *self, void *interruptRef) {
     LateFbExtra *fe = fb_extra(self);
-    if (interruptRef == &fe->fConnectIrqToken) {
+    if (interruptRef == &fe->fConnectIrqToken || interruptRef == &fe->fVblIrqToken) {
         if (fe->fNub) {
             GarnetDispIrqReg reg {};
             reg.action = 0u;
-            (void)fe->fNub->callPlatformFunction(
-                GARNET_DISP_FN_IRQ, false, &reg, nullptr, nullptr, nullptr);
+            const char *fn = (interruptRef == &fe->fVblIrqToken) ? GARNET_DISP_FN_VBL_IRQ : GARNET_DISP_FN_IRQ;
+            (void)fe->fNub->callPlatformFunction(fn, false, &reg, nullptr, nullptr, nullptr);
         }
         return kIOReturnSuccess;
     }
@@ -786,13 +790,13 @@ IOReturn late_fb_unregister_irq(void *self, void *interruptRef) {
 
 IOReturn late_fb_set_irq_state(void *self, void *interruptRef, UInt32 state) {
     LateFbExtra *fe = fb_extra(self);
-    if (interruptRef == &fe->fConnectIrqToken) {
+    if (interruptRef == &fe->fConnectIrqToken || interruptRef == &fe->fVblIrqToken) {
         if (fe->fNub) {
             GarnetDispIrqReg reg {};
             reg.action = 2u;
             reg.enabled = state ? 1u : 0u;
-            return fe->fNub->callPlatformFunction(
-                GARNET_DISP_FN_IRQ, false, &reg, nullptr, nullptr, nullptr);
+            const char *fn = (interruptRef == &fe->fVblIrqToken) ? GARNET_DISP_FN_VBL_IRQ : GARNET_DISP_FN_IRQ;
+            return fe->fNub->callPlatformFunction(fn, false, &reg, nullptr, nullptr, nullptr);
         }
         return kIOReturnSuccess;
     }

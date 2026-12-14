@@ -409,6 +409,7 @@ static inline uint32_t garnetdisp_snap_valid_for_ops(const struct GarnetDispOps 
 #define GARNET_DISP_FN_STATE     "garnet.disp.state-v1"
 #define GARNET_DISP_FN_GAMMA     "garnet.disp.gamma-v1"
 #define GARNET_DISP_FN_IRQ       "garnet.disp.irq-v1"
+#define GARNET_DISP_FN_VBL_IRQ   "garnet.disp.vbl-irq-v1"
 #define GARNET_DISP_STARTED_KEY  "Garnet,FramebufferStarted"
 #define GARNET_DISP_STATE_ABI    1u
 

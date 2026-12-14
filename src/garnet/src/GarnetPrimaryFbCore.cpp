@@ -543,8 +543,7 @@ bool AMDGarnetPrimaryFramebuffer::start(IOService *provider) {
     setProperty(kIOFBRedGammaScaleKey, static_cast<uint64_t>(gamma.scaleOneQ16), 32);
     setProperty(kIOFBGreenGammaScaleKey, static_cast<uint64_t>(gamma.scaleOneQ16), 32);
     setProperty(kIOFBBlueGammaScaleKey, static_cast<uint64_t>(gamma.scaleOneQ16), 32);
-    // Publish IOFBDependentID/Index before IOFramebuffer::start() (matching
-    // Apple AMDRadeonX6000_AmdRadeonFramebuffer::start) so IOGraphicsFamily
+    // Publish IOFBDependentID/Index before IOFramebuffer::start() so IOGraphicsFamily
     // groups primary (index 0) and persistent secondary framebuffers (1..N)
     // under one IOFBController for CoreDisplay cold boot and runtime hotplug.
     setProperty("IOFBDependentID", pciRegId, 64);
@@ -2398,6 +2397,15 @@ bool garnet_primary_fb_dpms_blanked() {
         fb->release();
     }
     return blanked;
+}
+
+bool garnet_primary_fb_vbl_armed() {
+    bool armed = false;
+    if (AMDGarnetPrimaryFramebuffer *fb = retain_primary_fb()) {
+        armed = fb->vblArmed();
+        fb->release();
+    }
+    return armed;
 }
 
 void garnet_primary_fb_notify_vbl(uint32_t otg) {

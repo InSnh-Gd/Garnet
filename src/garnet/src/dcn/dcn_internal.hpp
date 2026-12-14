@@ -99,6 +99,10 @@ struct DcnState {
     bool irqAckRecoveryNeeded { false };
     rdna4vbl::RateStormGuard primaryVblStorm {};
 
+    // Secondary display nub hardware VUPDATE_NO_LOCK IRQ state (bitmask by OTG 0..3).
+    volatile uint32_t secondaryVblMask { 0u };
+    rdna4vbl::RateStormGuard secondaryVblStorm[DCN41_NUM_PIPES] {};
+
     // Primary framebuffer HPD / HPD_RX IRQ state.
     bool primaryHpdEnabled { false };
     uint8_t primaryHpdPin { 0u };

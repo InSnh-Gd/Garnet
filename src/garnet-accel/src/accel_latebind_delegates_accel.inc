@@ -57,6 +57,7 @@ struct LateFbExtra {
     uint64_t             fSyncedPropsGen;
     volatile uint32_t    fStopping;
     uint32_t             fConnectIrqToken;
+    uint32_t             fVblIrqToken;
 };
 
 struct LateStatsExtra {

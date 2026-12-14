@@ -412,6 +412,7 @@ private:
     uint64_t             fSyncedPropsGen  { 0ull };
     volatile uint32_t    fStopping        { 0u };
     uint32_t             fConnectIrqToken { 0u };
+    uint32_t             fVblIrqToken     { 0u };
 };
 
 // Compile-time instance size sanity checks against the generated parent declarations.
