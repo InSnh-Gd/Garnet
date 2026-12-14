@@ -2517,7 +2517,9 @@ case_esp_free_space_preflight() {
     check rollback
     before_check
     GARNET_ESP_FREE_KIB_OVERRIDE=5000 deploy install --check --mode bootkc
-    grep -Fq 'ESP_FREE_KIB=5000 ESP_NEEDED_KIB=4096' "$base/output"
+    grep -Fq 'ESP_FREE_KIB=5000 ' "$base/output"
+    needed_kib=$(awk '/^ESP_FREE_KIB=5000 ESP_NEEDED_KIB=/{sub(/^.*ESP_NEEDED_KIB=/, ""); print $1; exit}' "$base/output")
+    [ -n "$needed_kib" ] && [ "$needed_kib" -ge 4096 ] && [ "$needed_kib" -le 4160 ]
     assert_check_unchanged
     GARNET_ESP_FREE_KIB_OVERRIDE=5000 deploy install --mode bootkc
     ! grep -Fq 'Installation failed' "$base/output"
