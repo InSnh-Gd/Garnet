@@ -1999,6 +1999,31 @@ static void test_ioaccel_vram_cache_staging_cache_and_import_preflight(void) {
     pitch_overflow.bytes_per_row = 65552ull; /* align_up_256 = 65792 -> 65792 * 8192 > 512 MiB */
     pitch_overflow.alloc_size = 65552ull * 8192ull;
     assert(!gm_ioaccel_tex_import_preflight_ok(42u, &pitch_overflow));
+
+    /* 8-BPP linear FP16 ('RGhA') and 4-BPP extended-range ('w30r'/'AB30') DisplaySurfaces
+     * pass import preflight with 256B-aligned vram_pitch and map cleanly to Metal formats. */
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x52476841u, 8u) == GM_PF_RGBA16Float);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x77333072u, 4u) == GM_PF_BGR10A2Unorm);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x41423330u, 4u) == GM_PF_RGB10A2Unorm);
+    gm_ioaccel_tex_preflight_t fp16_hdr = pf;
+    fp16_hdr.width = 3840u;
+    fp16_hdr.plane_width = 3840u;
+    fp16_hdr.height = 2160u;
+    fp16_hdr.plane_height = 2160u;
+    fp16_hdr.bytes_per_block = 8u;
+    fp16_hdr.bytes_per_row = 3840ull * 8ull; /* 30720 B, 256B-aligned */
+    fp16_hdr.alloc_size = fp16_hdr.bytes_per_row * 2160ull;
+    fp16_hdr.linear_align = 16ull;
+    assert(gm_ioaccel_tex_import_preflight_ok(77u, &fp16_hdr));
+    /* Non-256B-aligned 8-BPP FP16 stride (64B-aligned) also passes for kernel 256B vram_pitch. */
+    gm_ioaccel_tex_preflight_t fp16_non256 = fp16_hdr;
+    fp16_non256.width = 2500u;
+    fp16_non256.plane_width = 2500u;
+    fp16_non256.height = 1400u;
+    fp16_non256.plane_height = 1400u;
+    fp16_non256.bytes_per_row = 20032ull; /* multiple of 64 and 8, non-multiple of 256 */
+    fp16_non256.alloc_size = 20032ull * 1400ull;
+    assert(gm_ioaccel_tex_import_preflight_ok(78u, &fp16_non256));
 }
 
 typedef struct {

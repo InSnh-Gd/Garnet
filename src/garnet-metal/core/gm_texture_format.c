@@ -496,6 +496,8 @@ uint32_t gm_mtl_fmt_for_iosurface_fourcc(uint32_t fourcc, uint32_t bytes_per_ele
     case 0x52474241u: /* 'RGBA' */ return GM_PF_RGBA8Unorm;
     case 0x52476841u: /* 'RGhA' */ return GM_PF_RGBA16Float;
     case 0x6C313072u: /* 'l10r' */ return GM_PF_BGR10A2Unorm;
+    case 0x77333072u: /* 'w30r' */ return GM_PF_BGR10A2Unorm;
+    case 0x41423330u: /* 'AB30' */ return GM_PF_RGB10A2Unorm;
     case 0x5231306Bu: /* 'R10k' */ return GM_PF_RGB10A2Unorm;
     case 0x4C303038u: /* 'L008' */ return GM_PF_R8Unorm;
     case 0x32433038u: /* '2C08' */ return GM_PF_RG8Unorm;

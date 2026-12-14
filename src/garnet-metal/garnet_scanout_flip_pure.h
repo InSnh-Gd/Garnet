@@ -47,10 +47,27 @@ static inline bool gm_mtl_usage_allows_write(uint32_t mtl_usage) {
                          2u /* MTLTextureUsageShaderWrite */)) != 0u;
 }
 
-/* DisplayPipe zero-copy linear VRAM flips own 'BGRA', 'l10r', and 'AB30' across all heads;
- * sideband scanout remains gated strictly to FP16 ('RGhA') and extended-range ('w30r')
- * surfaces that still require compute PQ conversion. */
+/* Emergency triage opt-in for legacy sideband scanout (GARNET_LEGACY_SIDEBAND_SCANOUT=1);
+ * default OFF now that DisplayPipe zero-copy linear VRAM flips own 'BGRA', 'l10r',
+ * 'AB30', 'w30r', and 8-BPP FP16 'RGhA' across all heads. */
+static inline bool gm_scanout_legacy_sideband_opt_in(const char *env_val) {
+    return env_val != NULL && env_val[0] == '1' && env_val[1] == '\0';
+}
+
+/* Default sideband FourCC predicate: false for all display formats once native
+ * DisplayPipe linear VRAM flips handle both SDR/10-bit and linear FP16 ('RGhA'). */
 static inline bool gm_scanout_sideband_fourcc_allowed(uint32_t surf_fourcc) {
+    (void)surf_fourcc;
+    return false;
+}
+
+/* Allow legacy sideband scanout only under explicit test mode or emergency triage
+ * opt-in (GARNET_LEGACY_SIDEBAND_SCANOUT=1 for 'RGhA'/'w30r'). */
+static inline bool gm_scanout_sideband_allowed(uint32_t surf_fourcc,
+                                               bool legacy_opt_in,
+                                               bool test_mode) {
+    if (test_mode) return true;
+    if (!legacy_opt_in) return false;
     return surf_fourcc == GM_SCAN_FOURCC_RGHA || surf_fourcc == GM_SCAN_FOURCC_W30R;
 }
 
@@ -58,17 +75,29 @@ static inline bool gm_scanout_sideband_fourcc_allowed(uint32_t surf_fourcc) {
  * (GarnetSharedVramBo) instead of standin (g_vsCache / host_import).
  * - Preserve backing affinity whenever the IOSurfaceID is already resident in either
  *   cache so two wraps of the same IOSurfaceID never split-brain across allocations.
- * - For fresh surfaces, route all DisplayPipe-native formats (including WindowServer
- *   'BGRA'/'l10r'/'AB30' DisplaySurfaces, regardless of disp) onto ioaccel_vram, while
- *   keeping fresh disp=true 'RGhA'/'w30r' surfaces on standin for sideband PQ compute. */
+ * - By default, route ALL DisplayPipe-native formats ('BGRA', 'l10r'/'AB30', 'w30r',
+ *   and 8-BPP FP16 'RGhA') onto single authoritative ioaccel_vram for both disp=true
+ *   and disp=false wraps; keep fresh disp=true 'RGhA'/'w30r' on standin only under
+ *   explicit emergency triage opt-in. */
+static inline bool gm_iosurface_prefer_ioaccel_vram_ex(bool disp,
+                                                       uint32_t surf_fourcc,
+                                                       bool in_vs_cache,
+                                                       bool in_ioaccel_vram_cache,
+                                                       bool legacy_sideband_opt_in) {
+    if (in_vs_cache) return false;
+    if (in_ioaccel_vram_cache) return true;
+    if (disp && gm_scanout_sideband_allowed(surf_fourcc, legacy_sideband_opt_in, false)) {
+        return false;
+    }
+    return true;
+}
+
 static inline bool gm_iosurface_prefer_ioaccel_vram(bool disp,
                                                     uint32_t surf_fourcc,
                                                     bool in_vs_cache,
                                                     bool in_ioaccel_vram_cache) {
-    if (in_vs_cache) return false;
-    if (in_ioaccel_vram_cache) return true;
-    if (disp && gm_scanout_sideband_fourcc_allowed(surf_fourcc)) return false;
-    return true;
+    return gm_iosurface_prefer_ioaccel_vram_ex(disp, surf_fourcc, in_vs_cache,
+                                               in_ioaccel_vram_cache, false);
 }
 
 /* Even when a display write skips sideband flip (dfSlot == -2), a non-ioaccel_vram

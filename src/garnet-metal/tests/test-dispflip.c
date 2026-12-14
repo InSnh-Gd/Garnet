@@ -261,19 +261,39 @@ static void test_authoritative_ioaccel_display_routing(void) {
     assert(!gm_mtl_usage_allows_write(1u));
     assert(!gm_mtl_usage_allows_write(16u));
 
-    /* Sideband scanout is strictly gated to FP16 ('RGhA') and extended-range ('w30r')
-     * while DisplayPipe zero-copy linear VRAM flips own 'BGRA', 'l10r', and 'AB30'. */
-    assert(gm_scanout_sideband_fourcc_allowed(GM_SCAN_FOURCC_RGHA));
-    assert(gm_scanout_sideband_fourcc_allowed(GM_SCAN_FOURCC_W30R));
+    /* Default sideband gating rejects ALL display formats (including 'RGhA' and 'w30r')
+     * so GarnetDisplayPipe owns zero-copy linear VRAM flips without sideband hijacking;
+     * emergency triage opt-in (GARNET_LEGACY_SIDEBAND_SCANOUT=1) restores 'RGhA'/'w30r'
+     * only, while explicit test mode allows all formats. */
+    assert(!gm_scanout_sideband_fourcc_allowed(GM_SCAN_FOURCC_RGHA));
+    assert(!gm_scanout_sideband_fourcc_allowed(GM_SCAN_FOURCC_W30R));
     assert(!gm_scanout_sideband_fourcc_allowed(GM_SCAN_FOURCC_BGRA));
     assert(!gm_scanout_sideband_fourcc_allowed(GM_SCAN_FOURCC_L10R));
     assert(!gm_scanout_sideband_fourcc_allowed(GM_SCAN_FOURCC_AB30));
     assert(!gm_scanout_sideband_fourcc_allowed(0u));
 
+    assert(!gm_scanout_legacy_sideband_opt_in(NULL));
+    assert(!gm_scanout_legacy_sideband_opt_in(""));
+    assert(!gm_scanout_legacy_sideband_opt_in("0"));
+    assert(!gm_scanout_legacy_sideband_opt_in("10"));
+    assert(gm_scanout_legacy_sideband_opt_in("1"));
+
+    assert(!gm_scanout_sideband_allowed(GM_SCAN_FOURCC_RGHA, false, false));
+    assert(!gm_scanout_sideband_allowed(GM_SCAN_FOURCC_W30R, false, false));
+    assert(!gm_scanout_sideband_allowed(GM_SCAN_FOURCC_BGRA, false, false));
+    assert(!gm_scanout_sideband_allowed(GM_SCAN_FOURCC_L10R, false, false));
+    assert(!gm_scanout_sideband_allowed(GM_SCAN_FOURCC_AB30, false, false));
+    assert(gm_scanout_sideband_allowed(GM_SCAN_FOURCC_RGHA, true, false));
+    assert(gm_scanout_sideband_allowed(GM_SCAN_FOURCC_W30R, true, false));
+    assert(!gm_scanout_sideband_allowed(GM_SCAN_FOURCC_BGRA, true, false));
+    assert(!gm_scanout_sideband_allowed(GM_SCAN_FOURCC_L10R, true, false));
+    assert(gm_scanout_sideband_allowed(GM_SCAN_FOURCC_BGRA, false, true));
+    assert(gm_scanout_sideband_allowed(GM_SCAN_FOURCC_RGHA, false, true));
+
     /* Single authoritative backing + symmetric cache affinity (zero split-brain):
-     * - DisplayPipe-native formats ('BGRA'/'l10r'/'AB30') always route to ioaccel_vram
-     *   whether wrapped via DisplaySurface::GetMTLTexture (disp=true) or not (disp=false).
-     * - Fresh disp=true 'RGhA'/'w30r' stays on standin OPTIMAL+DCC for sideband PQ compute.
+     * - By default, ALL 4 native display formats ('BGRA', 'l10r'/'AB30', 'w30r', and
+     *   8-BPP FP16 'RGhA') route to ioaccel_vram for both disp=true and disp=false wraps.
+     * - Under explicit emergency triage opt-in, fresh disp=true 'RGhA'/'w30r' stays on standin.
      * - Any IOSurfaceID already in g_vsCache stays on standin (never splits to ioaccel_vram).
      * - Any IOSurfaceID already in g_ioAccelVramCache stays on ioaccel_vram even when a
      *   later disp=true wrap arrives (never splits to g_vsCache). */
@@ -282,10 +302,16 @@ static void test_authoritative_ioaccel_display_routing(void) {
     assert(gm_iosurface_prefer_ioaccel_vram(true,  GM_SCAN_FOURCC_L10R, false, false));
     assert(gm_iosurface_prefer_ioaccel_vram(false, GM_SCAN_FOURCC_L10R, false, false));
     assert(gm_iosurface_prefer_ioaccel_vram(true,  GM_SCAN_FOURCC_AB30, false, false));
-    assert(!gm_iosurface_prefer_ioaccel_vram(true, GM_SCAN_FOURCC_RGHA, false, false));
-    assert(!gm_iosurface_prefer_ioaccel_vram(true, GM_SCAN_FOURCC_W30R, false, false));
+    assert(gm_iosurface_prefer_ioaccel_vram(true,  GM_SCAN_FOURCC_RGHA, false, false));
+    assert(gm_iosurface_prefer_ioaccel_vram(true,  GM_SCAN_FOURCC_W30R, false, false));
     assert(gm_iosurface_prefer_ioaccel_vram(false, GM_SCAN_FOURCC_RGHA, false, false));
     assert(gm_iosurface_prefer_ioaccel_vram(false, GM_SCAN_FOURCC_W30R, false, false));
+
+    assert(!gm_iosurface_prefer_ioaccel_vram_ex(true, GM_SCAN_FOURCC_RGHA, false, false, true));
+    assert(!gm_iosurface_prefer_ioaccel_vram_ex(true, GM_SCAN_FOURCC_W30R, false, false, true));
+    assert(gm_iosurface_prefer_ioaccel_vram_ex(true,  GM_SCAN_FOURCC_BGRA, false, false, true));
+    assert(gm_iosurface_prefer_ioaccel_vram_ex(true,  GM_SCAN_FOURCC_L10R, false, false, true));
+    assert(gm_iosurface_prefer_ioaccel_vram_ex(true,  GM_SCAN_FOURCC_RGHA, false, true, true));
 
     assert(!gm_iosurface_prefer_ioaccel_vram(false, GM_SCAN_FOURCC_BGRA, true, false));
     assert(!gm_iosurface_prefer_ioaccel_vram(true,  GM_SCAN_FOURCC_L10R, true, false));

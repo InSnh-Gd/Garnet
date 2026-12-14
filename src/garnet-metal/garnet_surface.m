@@ -83,11 +83,25 @@ GARNET_INTERNAL void rdna4_shadow_fence_release(uint64_t exportToken) {
 
 static inline bool gm_surf_test_dispflip_enabled(void);
 
+static pthread_once_t g_legacySidebandOnce = PTHREAD_ONCE_INIT;
+static BOOL           g_legacySidebandOptIn = NO;
+
+static void gm_legacy_sideband_init_once(void) {
+    g_legacySidebandOptIn = gm_scanout_legacy_sideband_opt_in(
+        garnet_getenv("GARNET_LEGACY_SIDEBAND_SCANOUT")) ? YES : NO;
+}
+
+GARNET_INTERNAL BOOL rdna4_legacy_sideband_scanout_enabled(void) {
+    pthread_once(&g_legacySidebandOnce, gm_legacy_sideband_init_once);
+    return g_legacySidebandOptIn;
+}
+
 static void gm_ioaccel_apply_plane_flags(RDNA4Texture *root, uint32_t syncFlags) {
     if (!root) return;
     const uint32_t surfFourcc = root->_ios ? (uint32_t)IOSurfaceGetPixelFormat(root->_ios) : 0u;
-    const bool sidebandAllowed = gm_surf_test_dispflip_enabled() ||
-                                 gm_scanout_sideband_fourcc_allowed(surfFourcc);
+    const bool sidebandAllowed = gm_scanout_sideband_allowed(
+        surfFourcc, rdna4_legacy_sideband_scanout_enabled() ? true : false,
+        gm_surf_test_dispflip_enabled());
     const bool primary = sidebandAllowed && gm_scanout_primary_write(
         rdna4_is_ws(),
         root->_iosPlane == 0u && gm_scanout_rt_usage_allows_primary((uint32_t)root->_gmUsage),
@@ -3087,7 +3101,9 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
     const uint32_t surfBpr = (uint32_t)IOSurfaceGetBytesPerRow(surf);
     const size_t surfAlloc = IOSurfaceGetAllocSize(surf);
     const uint32_t surfFourcc = (uint32_t)IOSurfaceGetPixelFormat(surf);
-    if (!gm_surf_test_dispflip_enabled() && !gm_scanout_sideband_fourcc_allowed(surfFourcc)) {
+    if (!gm_scanout_sideband_allowed(surfFourcc,
+                                     rdna4_legacy_sideband_scanout_enabled() ? true : false,
+                                     gm_surf_test_dispflip_enabled())) {
         return false;
     }
     const garnet_colorspace_t surfCs = gm_scanout_query_iosurface_cs(surf);
@@ -3470,8 +3486,9 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb_for_queue(VkCommandBuffer cmd, R
     if (outKslot) *outKslot = RDNA4N_SCAN_NO_SLOT;
     if (outGen) *outGen = 0u;
     if (!cmd || !tex || !tex->_ios || tex->_img == VK_NULL_HANDLE || [tex rdna4IOSLinear]) return NO;
-    if (!gm_surf_test_dispflip_enabled() &&
-        !gm_scanout_sideband_fourcc_allowed((uint32_t)IOSurfaceGetPixelFormat(tex->_ios))) {
+    if (!gm_scanout_sideband_allowed((uint32_t)IOSurfaceGetPixelFormat(tex->_ios),
+                                     rdna4_legacy_sideband_scanout_enabled() ? true : false,
+                                     gm_surf_test_dispflip_enabled())) {
         return NO;
     }
     if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE) return NO;

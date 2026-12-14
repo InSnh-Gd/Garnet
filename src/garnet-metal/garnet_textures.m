@@ -20,6 +20,7 @@
 
 GARNET_INTERNAL_EXTERN BOOL rdna4_vs_cache_has_iosurface(uint32_t iosId);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ioaccel_linear_storage_supported(VkFormat vkFmt);
+GARNET_INTERNAL_EXTERN BOOL rdna4_legacy_sideband_scanout_enabled(void);
 
 @interface GarnetSurfaceUpload : NSObject {
 @public
@@ -2687,12 +2688,14 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
     const NSUInteger texH = d.height ?: 1u;
     const BOOL disp = rdna4_classify_disp_surface(iosurface, d.usage, texW, texH, plane);
     const uint32_t surfFourcc = (uint32_t)IOSurfaceGetPixelFormat(iosurface);
-    const BOOL sidebandDisp = (disp && gm_scanout_sideband_fourcc_allowed(surfFourcc)) ? YES : NO;
+    const BOOL legacySideband = rdna4_legacy_sideband_scanout_enabled();
+    const BOOL sidebandDisp = (disp && gm_scanout_sideband_allowed(
+        surfFourcc, legacySideband ? true : false, false)) ? YES : NO;
     const BOOL cacheFmt = (d.pixelFormat != MTLPixelFormatA8Unorm) || (fmt == rdna4_fmt(d.pixelFormat));
 
     /* Shared-VRAM IOAccelResource2 / GarnetVidMemory path for cross-process App and
-     * DisplayPipe-native WindowServer DisplaySurfaces ('BGRA'/'l10r'/'AB30'). Preserve
-     * cache affinity across g_vsCache and g_ioAccelVramCache so a single IOSurfaceID
+     * DisplayPipe-native WindowServer DisplaySurfaces ('BGRA'/'l10r'/'AB30'/'w30r'/'RGhA').
+     * Preserve cache affinity across g_vsCache and g_ioAccelVramCache so a single IOSurfaceID
      * never split-brains across separate GPU allocations. */
     BOOL tryIoAccelVram = NO;
     BOOL wantStorageLin = NO;
@@ -2702,9 +2705,9 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
         ? gm_ioaccel_vram_cache_has_surface(iosId, (uint32_t)plane, (uint32_t)texW, (uint32_t)texH,
                                             (uint32_t)pbpr, (uint64_t)allocSz, (uintptr_t)base, rdna4_now())
         : NO;
-    const BOOL preferIoAccelVram = gm_iosurface_prefer_ioaccel_vram(
+    const BOOL preferIoAccelVram = gm_iosurface_prefer_ioaccel_vram_ex(
         disp ? true : false, surfFourcc, inVsCache ? true : false,
-        inIoAccelVramCache ? true : false) ? YES : NO;
+        inIoAccelVramCache ? true : false, legacySideband ? true : false) ? YES : NO;
     const SEL iosAlignSel = (d.usage == MTLTextureUsageShaderRead)
         ? @selector(iosurfaceReadOnlyTextureAlignmentBytes)
         : @selector(iosurfaceTextureAlignmentBytes);
