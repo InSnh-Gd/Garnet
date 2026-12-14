@@ -16,6 +16,9 @@
 
 #define GM_SCAN_FOURCC_BGRA 0x42475241u /* 'BGRA' */
 #define GM_SCAN_FOURCC_L10R 0x6C313072u /* 'l10r' ARGB2101010LEPacked */
+#define GM_SCAN_FOURCC_AB30 0x41423330u /* 'AB30' ABGR2101010 */
+#define GM_SCAN_FOURCC_RGHA 0x52476841u /* 'RGhA' RGBA16Float */
+#define GM_SCAN_FOURCC_W30R 0x77333072u /* 'w30r' BGR10_XR */
 
 #define GM_SCAN_MAX_TRANSIENT_ACQUIRE 60u
 
@@ -33,9 +36,49 @@ static inline bool gm_scanout_secondary_write(uint32_t sync_flags) {
     return (sync_flags & RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE) != 0u;
 }
 
-/* Metal treats MTLTextureUsageUnknown (0) as allowing all usages including RenderTarget. */
+/* Metal treats MTLTextureUsageUnknown (0) as allowing all usages including RenderTarget/ShaderWrite. */
 static inline bool gm_scanout_rt_usage_allows_primary(uint32_t mtl_usage) {
     return mtl_usage == 0u || (mtl_usage & 4u /* MTLTextureUsageRenderTarget */) != 0u;
+}
+
+static inline bool gm_mtl_usage_allows_write(uint32_t mtl_usage) {
+    return mtl_usage == 0u ||
+           (mtl_usage & (4u /* MTLTextureUsageRenderTarget */ |
+                         2u /* MTLTextureUsageShaderWrite */)) != 0u;
+}
+
+/* DisplayPipe zero-copy linear VRAM flips own 'BGRA', 'l10r', and 'AB30' across all heads;
+ * sideband scanout remains gated strictly to FP16 ('RGhA') and extended-range ('w30r')
+ * surfaces that still require compute PQ conversion. */
+static inline bool gm_scanout_sideband_fourcc_allowed(uint32_t surf_fourcc) {
+    return surf_fourcc == GM_SCAN_FOURCC_RGHA || surf_fourcc == GM_SCAN_FOURCC_W30R;
+}
+
+/* Choose whether an IOSurface texture wrap should take shared-VRAM ioaccel_vram
+ * (GarnetSharedVramBo) instead of standin (g_vsCache / host_import).
+ * - Preserve backing affinity whenever the IOSurfaceID is already resident in either
+ *   cache so two wraps of the same IOSurfaceID never split-brain across allocations.
+ * - For fresh surfaces, route all DisplayPipe-native formats (including WindowServer
+ *   'BGRA'/'l10r'/'AB30' DisplaySurfaces, regardless of disp) onto ioaccel_vram, while
+ *   keeping fresh disp=true 'RGhA'/'w30r' surfaces on standin for sideband PQ compute. */
+static inline bool gm_iosurface_prefer_ioaccel_vram(bool disp,
+                                                    uint32_t surf_fourcc,
+                                                    bool in_vs_cache,
+                                                    bool in_ioaccel_vram_cache) {
+    if (in_vs_cache) return false;
+    if (in_ioaccel_vram_cache) return true;
+    if (disp && gm_scanout_sideband_fourcc_allowed(surf_fourcc)) return false;
+    return true;
+}
+
+/* Even when a display write skips sideband flip (dfSlot == -2), a non-ioaccel_vram
+ * WindowServer OPTIMAL VRAM surface must still flush to IOSurface DRAM whenever
+ * DisplayPipe owns presentation of that surface. */
+static inline bool gm_disp_publish_needs_vs_flush(bool ioaccel_shared_vram,
+                                                  bool vs_owned,
+                                                  uint64_t vs_id,
+                                                  bool surf_needs_flush) {
+    return !ioaccel_shared_vram && vs_owned && vs_id != 0ull && surf_needs_flush;
 }
 
 /* Reject an ioaccel_vram texture from primary scanout only when kernel DisplayPipe confirmed

@@ -250,6 +250,70 @@ static void test_shared_primary_across_modeset(void) {
     }
 }
 
+static void test_authoritative_ioaccel_display_routing(void) {
+    /* MTLTextureUsageUnknown (0), ShaderWrite (2), and RenderTarget (4) all allow writes;
+     * ShaderRead-only (1) does not. */
+    assert(gm_mtl_usage_allows_write(0u));
+    assert(gm_mtl_usage_allows_write(2u));
+    assert(gm_mtl_usage_allows_write(4u));
+    assert(gm_mtl_usage_allows_write(1u | 2u));
+    assert(gm_mtl_usage_allows_write(1u | 4u));
+    assert(!gm_mtl_usage_allows_write(1u));
+    assert(!gm_mtl_usage_allows_write(16u));
+
+    /* Sideband scanout is strictly gated to FP16 ('RGhA') and extended-range ('w30r')
+     * while DisplayPipe zero-copy linear VRAM flips own 'BGRA', 'l10r', and 'AB30'. */
+    assert(gm_scanout_sideband_fourcc_allowed(GM_SCAN_FOURCC_RGHA));
+    assert(gm_scanout_sideband_fourcc_allowed(GM_SCAN_FOURCC_W30R));
+    assert(!gm_scanout_sideband_fourcc_allowed(GM_SCAN_FOURCC_BGRA));
+    assert(!gm_scanout_sideband_fourcc_allowed(GM_SCAN_FOURCC_L10R));
+    assert(!gm_scanout_sideband_fourcc_allowed(GM_SCAN_FOURCC_AB30));
+    assert(!gm_scanout_sideband_fourcc_allowed(0u));
+
+    /* Single authoritative backing + symmetric cache affinity (zero split-brain):
+     * - DisplayPipe-native formats ('BGRA'/'l10r'/'AB30') always route to ioaccel_vram
+     *   whether wrapped via DisplaySurface::GetMTLTexture (disp=true) or not (disp=false).
+     * - Fresh disp=true 'RGhA'/'w30r' stays on standin OPTIMAL+DCC for sideband PQ compute.
+     * - Any IOSurfaceID already in g_vsCache stays on standin (never splits to ioaccel_vram).
+     * - Any IOSurfaceID already in g_ioAccelVramCache stays on ioaccel_vram even when a
+     *   later disp=true wrap arrives (never splits to g_vsCache). */
+    assert(gm_iosurface_prefer_ioaccel_vram(true,  GM_SCAN_FOURCC_BGRA, false, false));
+    assert(gm_iosurface_prefer_ioaccel_vram(false, GM_SCAN_FOURCC_BGRA, false, false));
+    assert(gm_iosurface_prefer_ioaccel_vram(true,  GM_SCAN_FOURCC_L10R, false, false));
+    assert(gm_iosurface_prefer_ioaccel_vram(false, GM_SCAN_FOURCC_L10R, false, false));
+    assert(gm_iosurface_prefer_ioaccel_vram(true,  GM_SCAN_FOURCC_AB30, false, false));
+    assert(!gm_iosurface_prefer_ioaccel_vram(true, GM_SCAN_FOURCC_RGHA, false, false));
+    assert(!gm_iosurface_prefer_ioaccel_vram(true, GM_SCAN_FOURCC_W30R, false, false));
+    assert(gm_iosurface_prefer_ioaccel_vram(false, GM_SCAN_FOURCC_RGHA, false, false));
+    assert(gm_iosurface_prefer_ioaccel_vram(false, GM_SCAN_FOURCC_W30R, false, false));
+
+    assert(!gm_iosurface_prefer_ioaccel_vram(false, GM_SCAN_FOURCC_BGRA, true, false));
+    assert(!gm_iosurface_prefer_ioaccel_vram(true,  GM_SCAN_FOURCC_L10R, true, false));
+    assert(!gm_iosurface_prefer_ioaccel_vram(false, GM_SCAN_FOURCC_RGHA, true, false));
+    assert(!gm_iosurface_prefer_ioaccel_vram(true,  GM_SCAN_FOURCC_RGHA, true, true));
+
+    assert(gm_iosurface_prefer_ioaccel_vram(true,  GM_SCAN_FOURCC_RGHA, false, true));
+    assert(gm_iosurface_prefer_ioaccel_vram(true,  GM_SCAN_FOURCC_W30R, false, true));
+    assert(gm_iosurface_prefer_ioaccel_vram(true,  GM_SCAN_FOURCC_BGRA, false, true));
+    assert(gm_iosurface_prefer_ioaccel_vram(false, GM_SCAN_FOURCC_L10R, false, true));
+
+    /* Fallback standin _vsOwned surfaces must still flush to DRAM on dfSlot == -2 when
+     * DisplayPipe owns presentation; ioaccel_vram surfaces never use vs_flush. */
+    assert(gm_disp_publish_needs_vs_flush(false, true, 42ull, true));
+    assert(!gm_disp_publish_needs_vs_flush(false, true, 42ull, false));
+    assert(!gm_disp_publish_needs_vs_flush(false, true, 0ull, true));
+    assert(!gm_disp_publish_needs_vs_flush(false, false, 42ull, true));
+    assert(!gm_disp_publish_needs_vs_flush(true, true, 42ull, true));
+
+    /* Compute output on a confirmed primary surface presents; clear, blit, unconfirmed
+     * compute, and shader-fallback passes remain rejected. */
+    assert(rdna4df_should_present(RDNA4DF_W_COMPUTE | RDNA4DF_W_PRIMARY_PLANE, 0, 0) == 1);
+    assert(rdna4df_should_present(RDNA4DF_W_COMPUTE | RDNA4DF_W_PRIMARY_PLANE | RDNA4DF_W_SHADER_FALLBACK, 0, 0) == 0);
+    assert(rdna4df_should_present(RDNA4DF_W_CLEAR | RDNA4DF_W_PRIMARY_PLANE, 0, 0) == 0);
+    assert(rdna4df_should_present(RDNA4DF_W_BLIT | RDNA4DF_W_PRIMARY_PLANE, 0, 0) == 0);
+    assert(rdna4df_should_present(RDNA4DF_W_COMPUTE, 0, 1) == 0);
+}
+
 int main(void) {
     gm_dispflip_t df;
     gm_dispflip_init(&df, 3u);
@@ -336,6 +400,7 @@ int main(void) {
 
     test_scanout_flip_state_and_fallbacks();
     test_shared_primary_across_modeset();
+    test_authoritative_ioaccel_display_routing();
 
     /* Hold-slot reclamation: newer commit for same sid immediately frees older held slot,
      * bumps slot_retry_gen to disarm waking hold task, and leaves other sids/non-held busy slots intact. */

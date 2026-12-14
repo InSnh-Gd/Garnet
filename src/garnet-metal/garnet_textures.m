@@ -13,9 +13,13 @@
 #include "garnet_managed_dirty.h"
 #include "garnet_fsr3_metal.h"
 #include "garnet_swizzle.h"
+#include "garnet_scanout_flip_pure.h"
 #include "core/gm_ioaccel_vram_cache.h"
 #include <IOSurface/IOSurface.h>
 #include <string.h>
+
+GARNET_INTERNAL_EXTERN BOOL rdna4_vs_cache_has_iosurface(uint32_t iosId);
+GARNET_INTERNAL_EXTERN BOOL rdna4_ioaccel_linear_storage_supported(VkFormat vkFmt);
 
 @interface GarnetSurfaceUpload : NSObject {
 @public
@@ -1491,6 +1495,49 @@ static uint32_t gm_ioaccel_vram_pressure_level(void) {
     return RDNA4R.vramPressure.supported ? RDNA4R.vramPressure.level : 0u;
 }
 
+static BOOL gm_ioaccel_vram_cache_has_surface(uint32_t iosId, uint32_t plane,
+                                              uint32_t width, uint32_t height,
+                                              uint32_t bpr, uint64_t allocSz,
+                                              uintptr_t hostBase, uint64_t nowNs) {
+    if (iosId == 0u || !atomic_load_explicit(&g_ioAccelVramCachesInited, memory_order_acquire)) {
+        return NO;
+    }
+    const gm_ioaccel_vram_key_t probe = {
+        .iosurface_id = iosId,
+        .width = width,
+        .height = height,
+        .bytes_per_row = bpr,
+        .plane = plane,
+        .alloc_size = allocSz,
+        .host_base = hostBase,
+    };
+    BOOL found = NO;
+    gm_mutex_lock(&g_ioAccelVramCache.mu);
+    if (g_ioAccelVramCache.entries) {
+        for (uint32_t i = 0u; i < g_ioAccelVramCache.cap; ++i) {
+            const gm_ioaccel_vram_entry_t *e = &g_ioAccelVramCache.entries[i];
+            if (e->occupied && !e->stale && e->key.iosurface_id == iosId &&
+                gm_ioaccel_vram_surface_identity_eq(&e->key, &probe)) {
+                found = YES;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        for (uint32_t i = 0u; i < GM_IOACCEL_VRAM_ADMIT_RING_CAP; ++i) {
+            const gm_ioaccel_vram_admit_slot_t *a = &g_ioAccelVramCache.admit_ring[i];
+            if (a->occupied && a->key.iosurface_id == iosId &&
+                nowNs >= a->seen_ns && (nowNs - a->seen_ns) <= GM_IOACCEL_VRAM_ADMIT_WINDOW_NS &&
+                gm_ioaccel_vram_surface_identity_eq(&a->key, &probe)) {
+                found = YES;
+                break;
+            }
+        }
+    }
+    gm_mutex_unlock(&g_ioAccelVramCache.mu);
+    return found;
+}
+
 static void gm_ioaccel_vram_entry_destroy_cb(void *ctx, const gm_ioaccel_vram_val_t *val) {
     (void)ctx;
     if (!val) return;
@@ -2379,7 +2426,7 @@ static BOOL gm_hic_prepare_image(RDNA4Texture *tex, BOOL isWrite, VkImageLayout 
      * (OPTIMAL VRAM + staging + writeback) so shader writes don't fail or miss host publication. */
     if (!boundSpecial && cacheFmt && RDNA4R.ok && RDNA4R.coreDev.feats.external_memory_host &&
         _fmt && !(_fmt->flags & RDNA4F_BC) && !rdna4_fmt_ds(_pf) &&
-        !(_gmUsage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) &&
+        !_disp && !gm_mtl_usage_allows_write((uint32_t)_gmUsage) &&
         IOSurfaceLock(iosurface, kIOSurfaceLockReadOnly, NULL) == kIOReturnSuccess) {
         void *lockedBase = NULL;
         gm_ios_plane_geometry(iosurface, plane, NULL, NULL, NULL, NULL, &lockedBase);
@@ -2560,7 +2607,8 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                                          const gm_ioaccel_vram_val_t *val,
                                          id anchorObj,
                                          BOOL cached,
-                                         BOOL cacheHit) {
+                                         BOOL cacheHit,
+                                         BOOL sidebandDisp) {
     tex->_dev = dev;
     [tex gmPopulateDescFields:d heap:nil];
     CFRetain(iosurface);
@@ -2568,7 +2616,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
     tex->_iosId = iosId;
     tex->_iosPlane = plane;
     tex->_iosBpr = pbpr;
-    tex->_disp = NO;
+    tex->_disp = sidebandDisp;
     tex->_captureSurface = (d.usage == MTLTextureUsageUnknown ||
                             (d.usage & MTLTextureUsageRenderTarget) != 0u) &&
                           rdna4_is_capture_surface_caller();
@@ -2638,17 +2686,25 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
     const NSUInteger texW = d.width ?: 1u;
     const NSUInteger texH = d.height ?: 1u;
     const BOOL disp = rdna4_classify_disp_surface(iosurface, d.usage, texW, texH, plane);
+    const uint32_t surfFourcc = (uint32_t)IOSurfaceGetPixelFormat(iosurface);
+    const BOOL sidebandDisp = (disp && gm_scanout_sideband_fourcc_allowed(surfFourcc)) ? YES : NO;
     const BOOL cacheFmt = (d.pixelFormat != MTLPixelFormatA8Unorm) || (fmt == rdna4_fmt(d.pixelFormat));
 
     /* Shared-VRAM IOAccelResource2 / GarnetVidMemory path for cross-process App and
-     * non-_disp WindowServer IOSurfaces. WindowServer display swapchains stay on standin
-     * OPTIMAL+DCC + scanout. Preflight validates stride/bpp, storageMode, dimension,
-     * plane, bounds, iosurface_id, and kernel BO limit BEFORE calling IOAccelResourceCreate /
-     * IOACCEL_RES_IMPORT; arbitrary 64B/pixel-aligned IOSurface strides stay on ioaccel_vram
-     * via kernel vram_pitch = align_up_256(surf_bpr) + explicit DRM_FORMAT_MOD_LINEAR. */
+     * DisplayPipe-native WindowServer DisplaySurfaces ('BGRA'/'l10r'/'AB30'). Preserve
+     * cache affinity across g_vsCache and g_ioAccelVramCache so a single IOSurfaceID
+     * never split-brains across separate GPU allocations. */
     BOOL tryIoAccelVram = NO;
     BOOL wantStorageLin = NO;
     const uint32_t iosId = IOSurfaceGetID(iosurface);
+    const BOOL inVsCache = (iosId != 0u && rdna4_is_ws()) ? rdna4_vs_cache_has_iosurface(iosId) : NO;
+    const BOOL inIoAccelVramCache = (iosId != 0u && gm_ioaccel_res_enabled())
+        ? gm_ioaccel_vram_cache_has_surface(iosId, (uint32_t)plane, (uint32_t)texW, (uint32_t)texH,
+                                            (uint32_t)pbpr, (uint64_t)allocSz, (uintptr_t)base, rdna4_now())
+        : NO;
+    const BOOL preferIoAccelVram = gm_iosurface_prefer_ioaccel_vram(
+        disp ? true : false, surfFourcc, inVsCache ? true : false,
+        inIoAccelVramCache ? true : false) ? YES : NO;
     const SEL iosAlignSel = (d.usage == MTLTextureUsageShaderRead)
         ? @selector(iosurfaceReadOnlyTextureAlignmentBytes)
         : @selector(iosurfaceTextureAlignmentBytes);
@@ -2682,7 +2738,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
         .linear_align = (uint64_t)linearAlign,
         .max_dim_2d = max2D,
     };
-    if (!disp && cacheFmt &&
+    if (preferIoAccelVram && cacheFmt &&
         geom.offset == 0u &&
         gm_ioaccel_tex_preflight_ok(&pathAPreflight) &&
         gm_ioaccel_tex_import_preflight_ok(iosId, &pathAPreflight) &&
@@ -2702,15 +2758,12 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
             ((void *(*)(id, SEL))objc_msgSend)(dev, @selector(sharedRef)) != NULL &&
             [MTLIOAccelTexture instancesRespondToSelector:@selector(initWithDevice:descriptor:iosurface:plane:field:args:argsSize:)]) {
             tryIoAccelVram = YES;
-            if ((d.usage & MTLTextureUsageShaderWrite) != 0u) {
-                VkFormatProperties lfp;
-                memset(&lfp, 0, sizeof(lfp));
-                if (RDNA4R.coreDev.vk.get_pd_format_properties) {
-                    RDNA4R.coreDev.vk.get_pd_format_properties(RDNA4R.pd, fmt->vk, &lfp);
-                }
-                if ((lfp.linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0u) {
+            const BOOL explicitShaderWrite = ((d.usage & MTLTextureUsageShaderWrite) != 0u);
+            const BOOL unknownUsage = (d.usage == MTLTextureUsageUnknown);
+            if (explicitShaderWrite || unknownUsage) {
+                if (rdna4_ioaccel_linear_storage_supported(fmt->vk)) {
                     wantStorageLin = YES;
-                } else {
+                } else if (explicitShaderWrite) {
                     /* Linear storage image unsupported for this format: fall back to standin. */
                     tryIoAccelVram = NO;
                 }
@@ -2748,7 +2801,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                     return nil;
                 }
                 gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                             &hitVal, (__bridge id)hitVal.anchor, YES, YES);
+                                             &hitVal, (__bridge id)hitVal.anchor, YES, YES, sidebandDisp);
                 return self;
             }
 
@@ -2782,7 +2835,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                                 return nil;
                             }
                             gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                                         &missVal, anchor, YES, NO);
+                                                         &missVal, anchor, YES, NO, sidebandDisp);
                             return self;
                         }
                         /* Concurrent miss race: reuse sibling thread's newly cached entry if present. */
@@ -2794,7 +2847,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                                 return nil;
                             }
                             gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                                         &hitVal, (__bridge id)hitVal.anchor, YES, YES);
+                                                         &hitVal, (__bridge id)hitVal.anchor, YES, YES, sidebandDisp);
                             return self;
                         }
                         /* Cache full/pressured: keep this import directly on an uncached standin wrapper. */
@@ -2808,7 +2861,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                             return nil;
                         }
                         gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                                     &missVal, anchor, NO, NO);
+                                                     &missVal, anchor, NO, NO, sidebandDisp);
                         return self;
                     }
                     if (importIoctlFailed && resId != 0u) {
@@ -2839,7 +2892,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
             if (gm_ioaccel_vram_import_vk_resources(d, fmt, texW, texH, pbpr, iosId, curSeed,
                                                     resId, wantStorageLin, &val, &importIoctlFailed)) {
                 gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                             &val, nil, NO, NO);
+                                             &val, nil, NO, NO, sidebandDisp);
                 return self;
             }
             if (importIoctlFailed && resId != 0u) {

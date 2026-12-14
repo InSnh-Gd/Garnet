@@ -36,6 +36,7 @@ GARNET_INTERNAL _Atomic uint64_t rdna4_vram_alloc_total = 0;
 GARNET_INTERNAL _Atomic uint64_t rdna4_heap_reserved = 0;
 GARNET_INTERNAL _Atomic uint64_t rdna4_pipes_new = 0;
 GARNET_INTERNAL _Atomic int      rdna4_submit_fault = VK_SUCCESS;
+static _Atomic uint32_t          g_ioAccelLinearStorageMask = 0u;
 GARNET_INTERNAL garnet_res_waiter_t RDNA4ResWait = GARNET_RES_WAITER_INIT;
 GARNET_INTERNAL PFN_vkCmdSetSampleLocationsEXT rdna4_vkCmdSetSampleLocationsEXT = NULL;
 GARNET_INTERNAL PFN_vkCmdSetDepthWriteEnable  rdna4_vkCmdSetDepthWriteEnable  = NULL;
@@ -1798,8 +1799,9 @@ static void gm_sync_radv_facade_from_core(void) {
     gm_hex_encode(d->props.pipelineCacheUUID, VK_UUID_SIZE, uuidHex);
     snprintf(RDNA4R.radvUuid8, sizeof(RDNA4R.radvUuid8), "%.8s", uuidHex);
 
-    /* Startup RADV VK_IMAGE_TILING_LINEAR format capability probe for IOAccelResource2 ioaccel_vram. */
+    /* Startup RADV VK_IMAGE_TILING_LINEAR format + storage capability probe for ioaccel_vram. */
     uint32_t linMask = 0u;
+    uint32_t linStorageMask = 0u;
     if (d->ok && d->pd != VK_NULL_HANDLE &&
         d->vk.get_pd_image_format_properties && d->vk.get_pd_format_properties) {
         static const struct {
@@ -1832,30 +1834,56 @@ static void gm_sync_radv_facade_from_core(void) {
                     d->pd, kLinearProbeFmts[i].fmt, VK_IMAGE_TYPE_2D,
                     VK_IMAGE_TILING_LINEAR, probeUsage, 0u, &ifp) == VK_SUCCESS) {
                 linMask |= kLinearProbeFmts[i].bit;
+                if ((fp.linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0u) {
+                    VkImageFormatProperties sifp;
+                    memset(&sifp, 0, sizeof(sifp));
+                    if (d->vk.get_pd_image_format_properties(
+                            d->pd, kLinearProbeFmts[i].fmt, VK_IMAGE_TYPE_2D,
+                            VK_IMAGE_TILING_LINEAR, probeUsage | VK_IMAGE_USAGE_STORAGE_BIT,
+                            0u, &sifp) == VK_SUCCESS) {
+                        linStorageMask |= kLinearProbeFmts[i].bit;
+                    }
+                }
             }
         }
     }
     RDNA4R.ioAccelLinearFmtMask = linMask;
-    RDNA4LOG("ioaccel linear format probe: mask=0x%x importVramBo=%d importTimeline=%d rdna4nCall=%d",
-             linMask, RDNA4R.radvImportVramBo != NULL ? 1 : 0,
+    atomic_store_explicit(&g_ioAccelLinearStorageMask, linStorageMask, memory_order_release);
+    RDNA4LOG("ioaccel linear format probe: mask=0x%x storage=0x%x (bgra8=%d bgr10a2=%d rgba16f=%d) "
+             "importVramBo=%d importTimeline=%d rdna4nCall=%d",
+             linMask, linStorageMask,
+             (linStorageMask & GM_IOACCEL_LIN_FMT_BGRA8) ? 1 : 0,
+             (linStorageMask & GM_IOACCEL_LIN_FMT_BGR10A2) ? 1 : 0,
+             (linStorageMask & GM_IOACCEL_LIN_FMT_RGBA16F) ? 1 : 0,
+             RDNA4R.radvImportVramBo != NULL ? 1 : 0,
              d->vk.radv_import_timeline_syncobj_v1 != NULL ? 1 : 0,
              RDNA4R.radvRdna4nCall != NULL ? 1 : 0);
 }
 
-GARNET_INTERNAL BOOL rdna4_ioaccel_linear_fmt_supported(VkFormat vkFmt) {
-    const uint32_t m = RDNA4R.ioAccelLinearFmtMask;
+static uint32_t gm_ioaccel_linear_fmt_bit(VkFormat vkFmt) {
     switch (vkFmt) {
-    case VK_FORMAT_B8G8R8A8_UNORM:           return (m & GM_IOACCEL_LIN_FMT_BGRA8) != 0u;
-    case VK_FORMAT_R8G8B8A8_UNORM:           return (m & GM_IOACCEL_LIN_FMT_RGBA8) != 0u;
-    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return (m & GM_IOACCEL_LIN_FMT_BGR10A2) != 0u;
-    case VK_FORMAT_R16G16B16A16_SFLOAT:      return (m & GM_IOACCEL_LIN_FMT_RGBA16F) != 0u;
-    case VK_FORMAT_R8_UNORM:                 return (m & GM_IOACCEL_LIN_FMT_R8) != 0u;
-    case VK_FORMAT_R8G8_UNORM:               return (m & GM_IOACCEL_LIN_FMT_RG8) != 0u;
-    case VK_FORMAT_B8G8R8A8_SRGB:            return (m & GM_IOACCEL_LIN_FMT_BGRA8_SRGB) != 0u;
-    case VK_FORMAT_R8G8B8A8_SRGB:            return (m & GM_IOACCEL_LIN_FMT_RGBA8_SRGB) != 0u;
-    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return (m & GM_IOACCEL_LIN_FMT_RGB10A2) != 0u;
-    default:                                 return NO;
+    case VK_FORMAT_B8G8R8A8_UNORM:           return GM_IOACCEL_LIN_FMT_BGRA8;
+    case VK_FORMAT_R8G8B8A8_UNORM:           return GM_IOACCEL_LIN_FMT_RGBA8;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32: return GM_IOACCEL_LIN_FMT_BGR10A2;
+    case VK_FORMAT_R16G16B16A16_SFLOAT:      return GM_IOACCEL_LIN_FMT_RGBA16F;
+    case VK_FORMAT_R8_UNORM:                 return GM_IOACCEL_LIN_FMT_R8;
+    case VK_FORMAT_R8G8_UNORM:               return GM_IOACCEL_LIN_FMT_RG8;
+    case VK_FORMAT_B8G8R8A8_SRGB:            return GM_IOACCEL_LIN_FMT_BGRA8_SRGB;
+    case VK_FORMAT_R8G8B8A8_SRGB:            return GM_IOACCEL_LIN_FMT_RGBA8_SRGB;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return GM_IOACCEL_LIN_FMT_RGB10A2;
+    default:                                 return 0u;
     }
+}
+
+GARNET_INTERNAL BOOL rdna4_ioaccel_linear_fmt_supported(VkFormat vkFmt) {
+    const uint32_t bit = gm_ioaccel_linear_fmt_bit(vkFmt);
+    return bit != 0u && (RDNA4R.ioAccelLinearFmtMask & bit) != 0u;
+}
+
+GARNET_INTERNAL BOOL rdna4_ioaccel_linear_storage_supported(VkFormat vkFmt) {
+    const uint32_t bit = gm_ioaccel_linear_fmt_bit(vkFmt);
+    return bit != 0u &&
+           (atomic_load_explicit(&g_ioAccelLinearStorageMask, memory_order_acquire) & bit) != 0u;
 }
 
 static BOOL gm_alloc_bda_mapped_bo(size_t bytes, VkBuffer *outBuf, VkDeviceMemory *outMem,

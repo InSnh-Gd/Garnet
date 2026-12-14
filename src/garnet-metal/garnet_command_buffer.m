@@ -15,11 +15,16 @@
 #include "garnet_sparse_internal.h"
 #include "garnet_buffer_ranges.h"
 #include "garnet_fsr3_metal.h"
+#include "garnet_scanout_flip_pure.h"
 #include "../garnet-fx/garnet_fx_image_plan.h"
 #include <IOSurface/IOSurface.h>
 #include <time.h>
 
 GARNET_INTERNAL_EXTERN VkResult rdna4_drain_queue_bounded(VkQueue q, int queueKind, uint64_t budgetNs);
+GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_record_in_cb_for_queue(VkCommandBuffer cmd, RDNA4Texture *tex,
+                                                                 BOOL isCompute,
+                                                                 int *outSlotIdx, uint32_t *outKslot,
+                                                                 uint32_t *outGen);
 
 @interface GarnetFXRetirement : NSObject {
 @public
@@ -292,7 +297,15 @@ static void gm_cb_publish_iosurfaces(RDNA4CommandBuffer *cb, NSArray *iow,
             }
         }
         if (!commitSeq && ![it rdna4IsDisp]) continue;
-        if (dfSlot == -2) continue;
+        if (dfSlot == -2) {
+            if (gm_disp_publish_needs_vs_flush(it->_ioAccelSharedVram ? true : false,
+                                               it->_vsOwned ? true : false,
+                                               it->_vsId,
+                                               rdna4_scanout_needs_vs_flush(it->_ios) ? true : false)) {
+                rdna4_vs_flush_one(it->_vsId);
+            }
+            continue;
+        }
         const uint64_t effSer = commitSeq ? commitSeq : rdna4_disp_next_commit_seq();
         if (scanSlot >= 0) {
             /* Fast path: VRAM->visible-VRAM copy already completed inside this CB;
@@ -3927,6 +3940,14 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
          * different-geometry Display 1, or unscanned display write), wait for GPU +
          * IOSurface DRAM flush before returning so DisplayPipe never reads stale frames. */
         [self waitUntilCompleted];
+    } else if (rdna4_is_ws() && _ioAccelWrittenTextures.count > 0u) {
+        /* Ensure deferred submissions finish vkQueueSubmit + PUBLISH_WRITE before WindowServer
+         * submits IOAccelDisplayPipe transactions; never block on GPU completion when the
+         * timeline fence was published cleanly. */
+        gm_cb_wait_submission(self);
+        if (!_ioAccelSharedWritesPublished && !_encErr) {
+            [self waitUntilCompleted];
+        }
     }
 }
 
@@ -4420,6 +4441,7 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
     RDNA4Texture *root = tex;
     while (root && root->_parentTex) root = root->_parentTex;
     if (!root || ![root rdna4IsDisp] || !root->_ios) return;
+    if (atomic_load_explicit(&root->_secondaryPlane, memory_order_acquire)) return;
     if (atomic_load_explicit(&root->_primaryPlane, memory_order_acquire)) {
         bits |= RDNA4DF_W_PRIMARY_PLANE;
     }
@@ -4462,17 +4484,18 @@ static BOOL gm_cb_sync_wait_sched_forced(void) {
                               memory_order_release);
         return;
     }
-    if (_dispCommitSeq[0] != 0ull) return;
     const uint64_t commitNs = rdna4_now();
     for (uint32_t i = 0u; i < _nDispWrites; ++i) {
+        if (_dispCommitSeq[i] != 0ull) continue;
         const uint64_t seq = rdna4_disp_next_commit_seq();
         _dispCommitSeq[i] = seq;
         _dispCommitNs[i] = commitNs;
         _dispSlot[i] = rdna4_disp_commit_begin(_dispTex[i] ? _dispTex[i]->_ios : NULL,
                                                _dispSid[i], _dispMask[i], seq, commitNs);
         if (_dispSlot[i] != -2 && cmd != VK_NULL_HANDLE && _dispTex[i]) {
-            (void)rdna4_scanout_record_in_cb(cmd, _dispTex[i],
-                                             &_dispScanSlot[i], &_dispScanKsl[i], &_dispScanGen[i]);
+            (void)rdna4_scanout_record_in_cb_for_queue(cmd, _dispTex[i],
+                                                       _core.uses_compute_queue ? YES : NO,
+                                                       &_dispScanSlot[i], &_dispScanKsl[i], &_dispScanGen[i]);
         }
     }
     atomic_store_explicit(&_needsDisplayPipeSync,

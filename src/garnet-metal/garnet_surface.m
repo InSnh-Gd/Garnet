@@ -81,9 +81,14 @@ GARNET_INTERNAL void rdna4_shadow_fence_release(uint64_t exportToken) {
     gm_shadow_fence_cache_release(&g_shadowFences, exportToken);
 }
 
+static inline bool gm_surf_test_dispflip_enabled(void);
+
 static void gm_ioaccel_apply_plane_flags(RDNA4Texture *root, uint32_t syncFlags) {
     if (!root) return;
-    const bool primary = gm_scanout_primary_write(
+    const uint32_t surfFourcc = root->_ios ? (uint32_t)IOSurfaceGetPixelFormat(root->_ios) : 0u;
+    const bool sidebandAllowed = gm_surf_test_dispflip_enabled() ||
+                                 gm_scanout_sideband_fourcc_allowed(surfFourcc);
+    const bool primary = sidebandAllowed && gm_scanout_primary_write(
         rdna4_is_ws(),
         root->_iosPlane == 0u && gm_scanout_rt_usage_allows_primary((uint32_t)root->_gmUsage),
         root->_captureSurface,
@@ -590,6 +595,23 @@ static inline bool gm_surf_test_dispflip_enabled(void) {
     return g_surfTestDispflip;
 }
 
+GARNET_INTERNAL BOOL rdna4_vs_cache_has_iosurface(uint32_t iosId) {
+    if (iosId == 0u || !rdna4_is_ws() || !atomic_load_explicit(&g_surfReady, memory_order_acquire)) {
+        return NO;
+    }
+    BOOL found = NO;
+    gm_mutex_lock(&g_vsCache.surface_mu);
+    for (uint32_t i = 0u; i < GM_VS_CACHE_CAP; ++i) {
+        const gm_vram_surf_entry_t *e = &g_vsCache.entries[i];
+        if (e->occupied && e->iosurface_id == iosId && e->opt_img != VK_NULL_HANDLE) {
+            found = YES;
+            break;
+        }
+    }
+    gm_mutex_unlock(&g_vsCache.surface_mu);
+    return found;
+}
+
 GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym) {
     if (!tex || !tex->_ios || tex->_iosPlane > 0u || tex->_ioAccelSharedVram || !RDNA4R.ok) return NO;
     if (!gm_surface_ensure_init()) return NO;
@@ -615,7 +637,7 @@ GARNET_INTERNAL BOOL rdna4_vs_try_bind(RDNA4Texture *tex, const char *callerSym)
     pthread_once(&g_surfEnvOnce, gm_surf_init_env_once);
     const BOOL vsAllowed = g_surfWsVramAllowed;
     const BOOL explicitClass2 = g_surfExplicitClass2;
-    const BOOL wantWrite = ((tex->_gmUsage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
+    const BOOL wantWrite = gm_mtl_usage_allows_write((uint32_t)tex->_gmUsage) ? YES : NO;
     const BOOL wantShaderWrite = ((tex->_gmUsage & MTLTextureUsageShaderWrite) != 0);
     const uint32_t curSeed = IOSurfaceGetSeed(tex->_ios);
     const VkImageLayout initLay = RDNA4R.unifiedLayouts
@@ -3065,6 +3087,9 @@ static bool gm_scanout_try_present(IOSurfaceRef surf, uint32_t sid,
     const uint32_t surfBpr = (uint32_t)IOSurfaceGetBytesPerRow(surf);
     const size_t surfAlloc = IOSurfaceGetAllocSize(surf);
     const uint32_t surfFourcc = (uint32_t)IOSurfaceGetPixelFormat(surf);
+    if (!gm_surf_test_dispflip_enabled() && !gm_scanout_sideband_fourcc_allowed(surfFourcc)) {
+        return false;
+    }
     const garnet_colorspace_t surfCs = gm_scanout_query_iosurface_cs(surf);
 
     if (dfSlot >= 0 && gm_dispflip_is_superseded(&g_dispFlip, dfSlot)) return false;
@@ -3437,13 +3462,18 @@ GARNET_INTERNAL uint64_t rdna4_disp_next_commit_seq(void) {
     return atomic_fetch_add_explicit(&g_dispCommitSeq, 1ull, memory_order_acq_rel) + 1ull;
 }
 
-GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Texture *tex,
-                                                int *outSlotIdx, uint32_t *outKslot,
-                                                uint32_t *outGen) {
+GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb_for_queue(VkCommandBuffer cmd, RDNA4Texture *tex,
+                                                          BOOL isCompute,
+                                                          int *outSlotIdx, uint32_t *outKslot,
+                                                          uint32_t *outGen) {
     if (outSlotIdx) *outSlotIdx = -1;
     if (outKslot) *outKslot = RDNA4N_SCAN_NO_SLOT;
     if (outGen) *outGen = 0u;
     if (!cmd || !tex || !tex->_ios || tex->_img == VK_NULL_HANDLE || [tex rdna4IOSLinear]) return NO;
+    if (!gm_surf_test_dispflip_enabled() &&
+        !gm_scanout_sideband_fourcc_allowed((uint32_t)IOSurfaceGetPixelFormat(tex->_ios))) {
+        return NO;
+    }
     if (!RDNA4R.ok || RDNA4R.dev == VK_NULL_HANDLE) return NO;
     const gm_vk_dispatch_t *vk = &RDNA4R.coreDev.vk;
     if (!vk->cmd_copy_image_to_buffer || !vk->cmd_pipeline_barrier) return NO;
@@ -3639,11 +3669,19 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
      * before CB retirement triggers scanPresent, avoiding a redundant ALL_COMMANDS stall. */
     if (useImgCompute) {
         const VkImageLayout srcLay = rdna4_use_layout(tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        rdna4_tex_to(cmd, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (isCompute) {
+            rdna4_tex_to_compute(cmd, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        } else {
+            rdna4_tex_to(cmd, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
         gm_scanout_hdr_dispatch_compute_pq_img(cmd, tex->_view, srcLay, slotIdx, dstBuf, &compPc);
     } else {
         const VkImageLayout srcLay = rdna4_use_layout(tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        rdna4_tex_to(cmd, tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if (isCompute) {
+            rdna4_tex_to_compute(cmd, tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        } else {
+            rdna4_tex_to(cmd, tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        }
         VkBufferImageCopy bic = {
             .bufferOffset = 0u,
             .bufferRowLength = needCompute ? (scratchPitch / srcBpp) : (pitch / 4u),
@@ -3684,13 +3722,23 @@ GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Textur
         } else {
             vk->cmd_copy_image_to_buffer(cmd, tex->_img, srcLay, dstBuf, 1u, &bic);
         }
-        rdna4_tex_to(cmd, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (isCompute) {
+            rdna4_tex_to_compute(cmd, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        } else {
+            rdna4_tex_to(cmd, tex, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
     }
 
     if (outSlotIdx) *outSlotIdx = slotIdx;
     if (outKslot) *outKslot = ksl;
     if (outGen) *outGen = gen;
     return YES;
+}
+
+GARNET_INTERNAL BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Texture *tex,
+                                                int *outSlotIdx, uint32_t *outKslot,
+                                                uint32_t *outGen) {
+    return rdna4_scanout_record_in_cb_for_queue(cmd, tex, NO, outSlotIdx, outKslot, outGen);
 }
 
 GARNET_INTERNAL void rdna4_scanout_cancel_slot(int slotIdx) {

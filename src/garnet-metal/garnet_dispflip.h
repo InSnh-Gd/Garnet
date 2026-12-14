@@ -91,14 +91,17 @@ static inline uint32_t rdna4df_draw_bits(const char *fragment_name) {
     return RDNA4DF_W_DRAW_OTHER | RDNA4DF_W_DRAW_COMP;
 }
 
-/* Present final GPUPass draws or composites on confirmed primary surfaces or
- * surfaces previously targeted by GPUPass; skip clear-only, ColorFill, pass-nodraw, blit, compute,
- * and shader-fallback passes so recycled swapchain surfaces never flash stale frames. */
+/* Present final GPUPass draws, composites/compute passes on confirmed primary surfaces,
+ * or composites on surfaces previously targeted by GPUPass; skip clear-only, ColorFill,
+ * pass-nodraw, blit, unconfirmed compute, and shader-fallback passes so recycled swapchain
+ * surfaces never flash stale frames. */
 static inline int rdna4df_should_present(uint32_t mask, int presentall, int is_scan_surf) {
     if (mask & RDNA4DF_W_SHADER_FALLBACK) return 0;
     if (presentall) return 1;
     if (mask & RDNA4DF_W_DRAW_FINAL) return 1;
-    if ((is_scan_surf || (mask & RDNA4DF_W_PRIMARY_PLANE)) && (mask & RDNA4DF_W_DRAW_COMP)) return 1;
+    if ((mask & RDNA4DF_W_PRIMARY_PLANE) &&
+        (mask & (RDNA4DF_W_DRAW_COMP | RDNA4DF_W_COMPUTE))) return 1;
+    if (is_scan_surf && (mask & RDNA4DF_W_DRAW_COMP)) return 1;
     return 0;
 }
 
