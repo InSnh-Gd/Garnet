@@ -1235,8 +1235,15 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
 
     // Snapshot session slots under gSessionTableLock, then collect each session's live VRAM
     // BO ranges under s->lock (Rank 1) before taking gVramPoolLock (Rank 2) so concurrent
-    // n1c_close() cannot free s->bo / s->boUsed mid-scan.
-    Session *slots[kMaxSessions] {};
+    // n1c_close() cannot free s->bo / s->boUsed mid-scan. Heap-allocate the 256-slot
+    // snapshot to stay well under the kernel stack-frame limit.
+    constexpr size_t kSlotsBytes = static_cast<size_t>(kMaxSessions) * sizeof(Session *);
+    auto **slots = static_cast<Session **>(IOMalloc(kSlotsBytes));
+    if (!slots) {
+        freeRanges();
+        return kIOReturnNoMemory;
+    }
+    bzero(slots, kSlotsBytes);
     {
         ScopedLock tbl(gSessionTableLock);
         for (uint32_t i = 0u; i < kMaxSessions; ++i) {
@@ -1249,6 +1256,7 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
         ScopedLock sl(s->lock);
         if (!s->open || !s->boUsed || !s->bo) continue;
         if (s->bufIbVram.size != 0ull && !pushRange(s->bufIbVram.gpu_va, s->bufIbVram.size, false)) {
+            IOFree(slots, kSlotsBytes);
             freeRanges();
             return kIOReturnNoMemory;
         }
@@ -1256,12 +1264,14 @@ IOReturn n1c_s3_evict_vram(BringupContext &ctx, uint64_t *outBytes, uint32_t *ou
             if (s->boUsed[h] && s->bo[h].sharedVramBo == nullptr &&
                 (s->bo[h].kind == kBoVis || s->bo[h].kind == kBoHi)) {
                 if (!pushRange(s->bo[h].mc, s->bo[h].size, s->bo[h].kind == kBoHi)) {
+                    IOFree(slots, kSlotsBytes);
                     freeRanges();
                     return kIOReturnNoMemory;
                 }
             }
         }
     }
+    IOFree(slots, kSlotsBytes);
 
     auto pushSharedCb = [](void *pCtx, uint64_t mc, uint64_t sz, bool hi) -> bool {
         auto *fn = static_cast<decltype(pushRange) *>(pCtx);

@@ -178,7 +178,7 @@ IOReturn kcq_submit_timeline(Session *s, uint32_t vmid, const uint64_t *ibVa, co
         // Kick gKcqHang and record owner BEFORE publishing gKcqEmitted so a concurrent
         // hang_poll() on cold start or post-idle never sees nextRaw with stale tProgress.
         const uint64_t kickNs = n1c_now_ns();
-        rdna4native::g2::owner_note(gKcqOwners, nextRaw, static_cast<uint8_t>(s->slot), s->id,
+        rdna4native::g2::owner_note(gKcqOwners, nextRaw, static_cast<uint16_t>(s->slot), s->id,
                                     0ull, static_cast<uint8_t>(vmid), kickNs);
         ring_note_submit_stamp(taggedSeq, s->slot, kickNs);
         {

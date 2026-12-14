@@ -224,6 +224,7 @@ struct Session {
     uint64_t  lastGfxSeq  { 0ull };
     uint64_t  lastKcqSeq  { 0ull };
     uint64_t  lastSdmaSeq { 0ull };
+    rdna4native::g2::GfxQosTracker gfxQos {};
     uint64_t  lastSdmaSubmitNs     { 0ull };
     uint64_t  lastSdmaAccountedSeq { 0ull };
     uint32_t  sdmaDirectSlotMask { 0u };
@@ -284,7 +285,7 @@ extern IOLock          *gWaitLock;
 
 extern BringupContext  *gCtx;
 extern Session          gSess;                   // Slot 0 (static primary/WS slot)
-extern Session         *gSlot[kMaxSessions];     // Slots 0..63
+extern Session         *gSlot[kMaxSessions];     // Slots 0..255
 extern uint32_t         gNextSessionId;
 extern uint32_t         gActiveSessions;
 extern uint32_t         gWsSlot;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// garnet_multisession_pure.h: Pure multi-session slot allocation (64 software
+// garnet_multisession_pure.h: Multi-session slot allocation (256 software
 // sessions / 8 hardware VMIDs 8..15), lockless 256-entry submission owner log,
 // guilty-session attribution, budgeted GFX/KCQ recovery state machines, VRAM
 // and host-system memory budgets, and sessstat page formatting.
@@ -27,20 +27,27 @@ using s1c::kExclusive;
 using s1c::kBusy;
 using s1c::kAborted;
 
-constexpr uint32_t kMaxSessions        = 64u;
+constexpr uint32_t kMaxSessions        = 256u;
 constexpr uint32_t kHwVmids            = 8u;
 constexpr uint32_t kStatGlobal         = 8u;
 constexpr uint32_t kOutN               = 13u;
 constexpr uint32_t kActSessStat        = 103u;
 constexpr uint32_t kNoSlot             = 0xFFFFFFFFu;
 constexpr uint32_t kOwnerN             = 256u;
-constexpr uint8_t  kOwnerKernel        = 0xFFu;
+constexpr uint16_t kOwnerKernel        = 0xFFFFu;
 constexpr uint64_t kMaxAutoRecoveries  = 3ull;
 constexpr uint64_t kVerifyNs           = 1000000000ull;
 constexpr uint64_t kSysGlobalCap       = 6ull << 30;
 constexpr uint64_t kHostSysReserve     = 2ull << 30;
 constexpr uint64_t kAppWsGrowthReserve = 1ull << 30;
 constexpr uint64_t kAppKernelReserve   = 64ull << 20;
+
+// Per-client GFX ring-depth QoS defaults (non-WS clients when WindowServer is active).
+constexpr uint32_t kGfxQosDefaultDepth = 1u;
+constexpr uint32_t kGfxQosMaxDepth     = 16u;
+constexpr uint32_t kGfxQosDepthUnset   = 0xFFFFFFFFu;
+constexpr uint64_t kGfxQosWsWindowNs   = 250000000ull; // 250 ms WS compositing activity window
+constexpr uint64_t kGfxQosMaxWaitNs    = 25000000ull;  // 25 ms bounded lock-free wait budget
 
 enum SlotState : uint8_t {
     kSlotFree = 0u,
@@ -226,6 +233,62 @@ inline void sess_wipe_keep_lock(Sess *s) {
     if (lockEnd < sizeof(Sess)) memset(raw + lockEnd, 0, sizeof(Sess) - lockEnd);
 }
 
+// ---- Per-client GFX ring-depth QoS policy ----------------------------------
+constexpr uint32_t gfx_qos_depth_value(bool present, uint32_t val) {
+    if (!present) return kGfxQosDefaultDepth;
+    if (val == 0u) return 0u; // explicit garnet-gfx-depth=0 kill-switch (unlimited)
+    return val > kGfxQosMaxDepth ? kGfxQosMaxDepth : val;
+}
+
+constexpr bool gfx_qos_ws_active(bool wsOpen, uint64_t lastWsNs, uint64_t nowNs,
+                                 uint64_t windowNs = kGfxQosWsWindowNs) {
+    if (!wsOpen || lastWsNs == 0ull || nowNs < lastWsNs) return false;
+    return (nowNs - lastWsNs) < windowNs;
+}
+
+struct GfxQosTracker {
+    uint64_t seqs[kGfxQosMaxDepth];
+    uint32_t head;
+    uint32_t count;
+};
+
+inline void gfx_qos_reset(GfxQosTracker &t) {
+    for (uint32_t i = 0u; i < kGfxQosMaxDepth; ++i) t.seqs[i] = 0ull;
+    t.head = 0u;
+    t.count = 0u;
+}
+
+inline void gfx_qos_note_submit(GfxQosTracker &t, uint64_t seq) {
+    if (seq == 0ull) return;
+    t.seqs[t.head % kGfxQosMaxDepth] = seq;
+    t.head = (t.head + 1u) % kGfxQosMaxDepth;
+    if (t.count < kGfxQosMaxDepth) ++t.count;
+}
+
+inline uint32_t gfx_qos_in_flight(const GfxQosTracker &t, uint64_t retired) {
+    uint32_t n = 0u;
+    const uint32_t lim = t.count < kGfxQosMaxDepth ? t.count : kGfxQosMaxDepth;
+    for (uint32_t i = 0u; i < lim; ++i) {
+        const uint32_t idx = (t.head + kGfxQosMaxDepth - 1u - i) % kGfxQosMaxDepth;
+        if (t.seqs[idx] > retired) ++n;
+        else break;
+    }
+    return n;
+}
+
+// Returns the seqno this client should wait to retire outside all locks so its
+// in-flight GFX count drops below maxDepth, or 0 when admission needs no wait.
+inline uint64_t gfx_qos_wait_target(const GfxQosTracker &t, uint64_t retired,
+                                    uint32_t maxDepth, bool isWs, bool isGfxIp,
+                                    bool wsActive) {
+    if (maxDepth == 0u || isWs || !isGfxIp || !wsActive) return 0ull;
+    const uint32_t cap = maxDepth > kGfxQosMaxDepth ? kGfxQosMaxDepth : maxDepth;
+    if (gfx_qos_in_flight(t, retired) < cap) return 0ull;
+    const uint32_t idx = (t.head + kGfxQosMaxDepth - cap) % kGfxQosMaxDepth;
+    const uint64_t target = t.seqs[idx];
+    return target > retired ? target : 0ull;
+}
+
 // ---- Per-session waits & submission owner log ------------------------------
 constexpr bool own_idle(uint64_t retired, uint64_t ownLast) {
     return ownLast == 0ull || retired >= ownLast;
@@ -245,16 +308,16 @@ struct OwnerEnt {
     uint64_t startWc;
     uint64_t submitNs;
     uint32_t sessId;
-    uint8_t  slot;
+    uint16_t slot;
     uint8_t  vmid;
-    uint16_t _pad;
+    uint8_t  _pad;
 };
 
 struct OwnerLog {
     OwnerEnt e[kOwnerN];
 };
 
-inline void owner_note(OwnerLog &log, uint64_t seq, uint8_t slot, uint32_t sessId,
+inline void owner_note(OwnerLog &log, uint64_t seq, uint16_t slot, uint32_t sessId,
                        uint64_t startWc, uint8_t vmid = 0u, uint64_t submitNs = 0ull) {
     OwnerEnt &ent = log.e[seq % kOwnerN];
     ent.seq      = seq;
@@ -271,7 +334,7 @@ struct Guilty {
     uint64_t seq;
     uint64_t startWc;
     uint32_t sessId;
-    uint8_t  slot;
+    uint16_t slot;
     uint8_t  vmid;
 };
 
@@ -483,11 +546,13 @@ inline void sess_out(uint32_t slot, const SessView &v, uint64_t o[kOutN]) {
 }
 
 inline void global_out(const GlobalView &g, uint64_t o[kOutN]) {
+    const uint64_t openSat = g.open > 0xFFu ? 0xFFull : static_cast<uint64_t>(g.open);
+    const uint64_t deadSat = g.dead > 0xFFu ? 0xFFull : static_cast<uint64_t>(g.dead);
     const uint64_t visKiB = (g.appVisBytes >> 10) & 0xFFFFFull;
     const uint64_t capMiB = static_cast<uint64_t>(g.appVisCapMiB & 0xFFu);
     const uint64_t flags =
-        (static_cast<uint64_t>(g.open & 0xFFu)) |
-        (static_cast<uint64_t>(g.dead & 0xFFu) << 8) |
+        openSat |
+        (deadSat << 8) |
         (g.hung ? 0x10000ull : 0ull) |
         (static_cast<uint64_t>(g.mappedLeakBos & 0xFFFFu) << 20) |
         (visKiB << 36) |

@@ -1651,9 +1651,30 @@ static void test_mes_umq_exclusive_doorbell_pages() {
         const uint16_t pZeroGen = garnet_umq_session_pasid(0u, 0u);
         const uint16_t pBigIdA  = garnet_umq_session_pasid(5u, 70001u);
         const uint16_t pBigIdB  = garnet_umq_session_pasid(6u, 70001u);
+        const uint16_t pSlot64  = garnet_umq_session_pasid(64u, 70001u);
+        const uint16_t pSlot255 = garnet_umq_session_pasid(255u, 70001u);
         check(pZeroGen != 0u && pBigIdA != 0u && pBigIdB != 0u && pBigIdA != pBigIdB &&
-              (pBigIdA & 0x3Fu) == 5u && (pBigIdB & 0x3Fu) == 6u,
-              "garnet_umq_session_pasid produces unique non-zero 16-bit PASIDs even for session_id > 65535");
+              pSlot64 != pSlot255 && pSlot255 != pBigIdA &&
+              garnet_umq_pasid_slot(pBigIdA) == 5u && garnet_umq_pasid_slot(pBigIdB) == 6u &&
+              garnet_umq_pasid_slot(pSlot64) == 64u && garnet_umq_pasid_slot(pSlot255) == 255u,
+              "garnet_umq_session_pasid produces unique non-zero 16-bit PASIDs across all 256 session slots");
+
+        // Slot 255 (highest of 256 sessions) maps BAR2 Page 256 (0x100000) cleanly on 2 MiB BAR2
+        // and resolves via findSessionByPasid both while active and after clean eviction.
+        rdna4n_umq_create_out highOut{};
+        const uint16_t pasid255 = garnet_umq_session_pasid(255u, 2550u);
+        uint32_t hiSlot = 0xFFFFFFFFu;
+        uint64_t hiTok  = 0ull;
+        bool hiEvicted  = false;
+        check(mgr.createQueue(dev, gmc, mes, 255u, 0x9255ull, pasid255, 0x255000000ull, in0a, ctrl0a, &highOut) == kIOReturnSuccess &&
+              highOut.doorbell_page_index == 256u &&
+              highOut.doorbell_bar2_byte_offset == 0x100000ull &&
+              mgr.findSessionByPasid(pasid255, &hiSlot, &hiTok, &hiEvicted) &&
+              hiSlot == 255u && hiTok == 0x9255ull && !hiEvicted &&
+              mgr.releaseSession(dev, gmc, mes, 0x9255ull) == true &&
+              mgr.findSessionByPasid(pasid255, &hiSlot, &hiTok, &hiEvicted) &&
+              hiSlot == 255u && hiEvicted,
+              "UMQ supports slot 255 (256th session) BAR2 Page 256 and PASID resolution");
 
         // Clean async fault eviction on slot 5: evictedPasid_ absorbs stale IH burst packets and clears on slot reuse.
         rdna4n_umq_create_out cleanOut{};

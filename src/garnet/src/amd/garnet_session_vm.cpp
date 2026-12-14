@@ -120,7 +120,7 @@ volatile uint32_t gLocksReady { 0u };
 
 void ensure_fence_windows_locked() {
     if (gFenceWinBaseMc != 0ull || !gCtx || !gCtx->dev) return;
-    // Reserve RDNA4N_FENCE_SLOTS (16) GART pages per session slot (64 * 16 = 1024 pages = 4 MiB)
+    // Reserve RDNA4N_FENCE_SLOTS (16) GART pages per session slot (256 * 16 = 4096 pages = 16 MiB)
     // so every session owns a fixed, stable GART fence window across VMID rebinds.
     const uint64_t totalPages = static_cast<uint64_t>(kMaxSessions) *
                                 static_cast<uint64_t>(RDNA4N_FENCE_SLOTS);
@@ -2088,6 +2088,7 @@ IOReturn n1c_s3_restore_contexts(BringupContext &ctx) {
         if (s->open) {
             s->boundVmid = 0u;
             ++s->tlbSeq;
+            rdna4native::g2::gfx_qos_reset(s->gfxQos);
             garnet_vcn_ib_ring_reset(&s->videoIbRing);
             // Re-bind live GTT user-fence slots into this session's GART fence window.
             if (s->fWindowMc != 0ull && s->boUsed && s->bo) {
