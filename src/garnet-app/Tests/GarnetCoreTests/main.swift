@@ -762,6 +762,7 @@ struct GarnetCoreTestsRunner {
         var bootFbHoldIoreg = "+-o GarnetBootFramebufferHold  <class GarnetBootFramebufferHold>\n"
         var dmesgStdout = "Garnet: early boot msgbuf for /Users/alice/test\n"
         var unameAllStdout: String?
+        var scutilValues: [String: String] = [:]
         var logUnified30mStdout: String?
         var logBootHistory24hStdout: String?
         var pluginkitStdout = ""
@@ -876,6 +877,12 @@ struct GarnetCoreTestsRunner {
                     return CommandResult(exitCode: 0, stdout: out, stderr: "")
                 }
                 return CommandResult(exitCode: 0, stdout: arch, stderr: "")
+            }
+            if executable == "/usr/sbin/scutil" {
+                if arguments.count == 2 && arguments[0] == "--get", let val = scutilValues[arguments[1]] {
+                    return CommandResult(exitCode: 0, stdout: val + "\n", stderr: "")
+                }
+                return CommandResult(exitCode: 1, stdout: "", stderr: "scutil: not set")
             }
             if executable == "/usr/sbin/sysctl" {
                 if arguments.contains("kern.bootargs") {
@@ -6729,13 +6736,44 @@ struct GarnetCoreTestsRunner {
               && parsedJson?["hardwareUUID"] as? String == "[REDACTED]"
               && parsedJson?["crashReporterKey"] as? String == "[REDACTED]")
 
-        // 3. End-to-end exportSanitizedDiagnostics redacts hostnames & private LAN IPs in exported bundle.
+        // 2b. Verify mixed-case LocalHostName, Bonjour apostrophe ComputerName variants, and crash/spin filenames.
+        let spinCtx = DiagnosticRedactionContext(
+            homeDirectories: [],
+            usernames: [],
+            hostnames: ["MyDev-Box\u{2019}s Mac Pro", "myDev-Boxs-Mac-Pro.local"]
+        )
+        let spinSample = """
+        2026-12-13T08:27:01Z  size=1024  WindowServer_2026-12-13-082701_myDev-Boxs-Mac-Pro.userspace_watchdog_timeout.spin
+        --- WindowServer_2026-12-13-082701_MYDEV-BOXS-MAC-PRO.userspace_watchdog_timeout.spin (2026-12-13T08:27:01Z, size=1024) ---
+        2026-12-13T09:15:00Z  size=512   Garnet_2026-12-13-091500_Old-Lab-Pro.ips
+        2026-12-13T09:16:00Z  size=512   WindowServer-2026-12-13-091600.ips
+        note: mydev-boxs-mac-pro / MyDev-Box\u{2019}s Mac Pro
+        """
+        let spinRedacted = DiagnosticsManager.sanitizeText(spinSample, context: spinCtx)
+        check("DiagnosticRedaction redacts mixed-case LocalHostName, Bonjour ComputerName variants, and .spin/.ips filename host segments",
+              !spinRedacted.lowercased().contains("mydev-boxs-mac-pro")
+              && !spinRedacted.contains("MyDev-Box")
+              && !spinRedacted.contains("Old-Lab-Pro")
+              && spinRedacted.contains("WindowServer_2026-12-13-082701_<HOST>.userspace_watchdog_timeout.spin")
+              && spinRedacted.contains("Garnet_2026-12-13-091500_<HOST>.ips")
+              && spinRedacted.contains("WindowServer-2026-12-13-091600.ips"))
+
+        // 3. End-to-end exportSanitizedDiagnostics redacts hostnames, scutil names, .spin filenames, & private LAN IPs.
         let fm = FileManager.default
         let root = tempRoot.appendingPathComponent("redaction-bundle-\(UUID().uuidString)")
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let reportsDir = root.appendingPathComponent("Library/Logs/DiagnosticReports")
+        try fm.createDirectory(at: reportsDir, withIntermediateDirectories: true)
+        let spinFile = reportsDir.appendingPathComponent(
+            "WindowServer_2026-12-13-082701_myDev-Boxs-Mac-Pro.userspace_watchdog_timeout.spin"
+        )
+        try "Date/Time: 2026-12-13\nHost: myDev-Boxs-Mac-Pro\nNote: from MyDev-Boxs-Mac-Pro\n"
+            .write(to: spinFile, atomically: true, encoding: .utf8)
         let mock = MockCommandRunner()
         mock.unameAllStdout = "Darwin studio-box.local 24.6.0 Darwin Kernel Version 24.6.0 x86_64\n"
-        mock.logUnified30mStdout = "2026-12-14 10:00:00 studio-box.local WindowServer: Garnet connected from 192.168.10.25 user /Users/charlie/Desktop\n"
+        mock.scutilValues["LocalHostName"] = "myDev-Boxs-Mac-Pro"
+        mock.scutilValues["ComputerName"] = "MyDev-Box\u{2019}s Mac Pro"
+        mock.logUnified30mStdout = "2026-12-14 10:00:00 studio-box.local WindowServer: Garnet connected from 192.168.10.25 user /Users/charlie/Desktop host=MYDEV-BOXS-MAC-PRO\n"
         let env = HostEnvironment(sysRoot: root, runner: mock, effectiveUID: 501)
         let archiveURL = root.appendingPathComponent("redacted-bundle.tar.gz")
         _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: archiveURL, env: env)
@@ -6745,10 +6783,11 @@ struct GarnetCoreTestsRunner {
 
         let sysInfo = (try? String(contentsOf: extractDir.appendingPathComponent("system-info.txt"), encoding: .utf8)) ?? ""
         let unified = (try? String(contentsOf: extractDir.appendingPathComponent("unified-logs-30m.txt"), encoding: .utf8)) ?? ""
+        let diagReports = (try? String(contentsOf: extractDir.appendingPathComponent("diagnostic-reports.txt"), encoding: .utf8)) ?? ""
         let statusJsonData = (try? Data(contentsOf: extractDir.appendingPathComponent("status.json"))) ?? Data()
         let statusValidJson = (try? JSONSerialization.jsonObject(with: statusJsonData)) != nil
 
-        check("exportSanitizedDiagnostics automatically redacts hostnames, user paths, and LAN IPs across bundle artifacts while keeping valid status.json",
+        check("exportSanitizedDiagnostics automatically redacts hostnames, scutil names, .spin filenames, user paths, and LAN IPs across bundle artifacts while keeping valid status.json",
               sysInfo.contains("Darwin <HOST> 24.6.0")
               && !sysInfo.contains("studio-box.local")
               && unified.contains("<PRIVATE_IP>")
@@ -6756,6 +6795,9 @@ struct GarnetCoreTestsRunner {
               && !unified.contains("192.168.10.25")
               && !unified.contains("charlie")
               && !unified.contains("studio-box.local")
+              && !unified.lowercased().contains("mydev-boxs-mac-pro")
+              && diagReports.contains("WindowServer_2026-12-13-082701_<HOST>.userspace_watchdog_timeout.spin")
+              && !diagReports.lowercased().contains("mydev-boxs-mac-pro")
               && statusValidJson)
     }
 

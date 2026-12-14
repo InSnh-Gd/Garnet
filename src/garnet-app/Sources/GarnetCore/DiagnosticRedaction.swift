@@ -82,7 +82,10 @@ public enum DiagnosticRedaction {
         pattern: #"(?im)^(\s*(?:Host|Computer Name|Local Host Name)\s*:\s*)(?!<HOST>\s*$).+$"#
     )
     private static let localFqdnRegex = try? NSRegularExpression(
-        pattern: #"(?i)(?<![A-Za-z0-9_-])(?!localhost\b)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.(?:local|lan|home\.arpa)(?![A-Za-z0-9_-])"#
+        pattern: #"(?i)(?<![A-Za-z0-9-])(?!localhost\b)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.(?:local|lan|home\.arpa)(?![A-Za-z0-9-])"#
+    )
+    private static let crashReportFilenameHostRegex = try? NSRegularExpression(
+        pattern: #"(?i)(_\d{4}-\d{2}-\d{2}-\d{6}_)(?!<HOST>(?:\.|$))([A-Za-z0-9][A-Za-z0-9-]{1,62})(?=\.(?:[A-Za-z0-9_.-]+\.)?(?:spin|ips|crash|panic|diag|hang|gpuRestart|wakeups_resource|cpu_resource|diskwrites_resource)\b)"#
     )
     private static let jsonSensitiveIdRegex = try? NSRegularExpression(
         pattern: ##"(?i)("(?:crashReporterKey|deviceId|device_id|hardwareUUID|hardware_uuid|platformUUID|platform_uuid|serialNumber|serial_number|systemUUID|bootUUID|incident_id|os_train_uuid|IOPlatformSerialNumber|IOPlatformUUID)"\s*:\s*")[^"]*(")"##
@@ -137,10 +140,14 @@ public enum DiagnosticRedaction {
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "<HOST>")
         }
+        if let regex = crashReportFilenameHostRegex {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1<HOST>")
+        }
         for hostCandidate in expandedHostTokens(from: context.hostnames) {
             let escaped = NSRegularExpression.escapedPattern(for: hostCandidate)
             if let regex = try? NSRegularExpression(
-                pattern: #"(?i)(?<![A-Za-z0-9_-])"# + escaped + #"(?![A-Za-z0-9_-])"#
+                pattern: #"(?i)(?<![A-Za-z0-9-])"# + escaped + #"(?![A-Za-z0-9-])"#
             ) {
                 let range = NSRange(text.startIndex..<text.endIndex, in: text)
                 text = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "<HOST>")
@@ -212,6 +219,29 @@ public enum DiagnosticRedaction {
         return false
     }
 
+    private static func bonjourHostVariant(from raw: String) -> String? {
+        let stripped = raw
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "\u{2019}", with: "")
+        var out = ""
+        var prevDash = false
+        for scalar in stripped.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) || scalar == "-" {
+                if !out.isEmpty && !prevDash {
+                    out.append("-")
+                    prevDash = true
+                }
+            } else if CharacterSet.alphanumerics.contains(scalar) {
+                out.unicodeScalars.append(scalar)
+                prevDash = false
+            }
+        }
+        while out.hasSuffix("-") {
+            out.removeLast()
+        }
+        return out.count >= 3 ? out : nil
+    }
+
     private static func expandedHostTokens(from rawHosts: [String]) -> [String] {
         var tokens: [String] = []
         var seen: Set<String> = []
@@ -226,8 +256,15 @@ public enum DiagnosticRedaction {
         }
         for host in rawHosts {
             add(host)
+            let shortHost: String
             if let dot = host.firstIndex(of: ".") {
-                add(String(host[..<dot]))
+                shortHost = String(host[..<dot])
+                add(shortHost)
+            } else {
+                shortHost = host
+            }
+            if let bonjour = bonjourHostVariant(from: shortHost) {
+                add(bonjour)
             }
         }
         // Replace longer FQDNs before their short hostname prefix.

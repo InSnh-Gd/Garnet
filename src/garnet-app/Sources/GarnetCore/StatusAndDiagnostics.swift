@@ -1360,6 +1360,31 @@ public enum DiagnosticsManager {
         DiagnosticRedaction.redact(raw, context: context)
     }
 
+    public static func redactionContext(env: HostEnvironment) -> DiagnosticRedactionContext {
+        let base = DiagnosticRedactionContext.current
+        var hosts = base.hostnames
+        for key in ["LocalHostName", "HostName", "ComputerName"] {
+            let res = env.runner.run(
+                "/usr/sbin/scutil",
+                arguments: ["--get", key],
+                environment: nil,
+                timeoutSeconds: 5,
+                maxOutputBytes: 4096
+            )
+            if res.exitCode == 0 {
+                let value = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty && !hosts.contains(value) {
+                    hosts.append(value)
+                }
+            }
+        }
+        return DiagnosticRedactionContext(
+            homeDirectories: base.homeDirectories,
+            usernames: base.usernames,
+            hostnames: hosts
+        )
+    }
+
     private static func readRegularFileTail(at url: URL, maxBytes: Int) -> String? {
         var st = stat()
         guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
@@ -1431,8 +1456,11 @@ public enum DiagnosticsManager {
         return lstat(url.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
     }
 
-    private static func sanitizeDiagnosticHeader(_ raw: String) -> String {
-        DiagnosticRedaction.redact(raw)
+    private static func sanitizeDiagnosticHeader(
+        _ raw: String,
+        context: DiagnosticRedactionContext = .current
+    ) -> String {
+        DiagnosticRedaction.redact(raw, context: context)
     }
 
     public static func collectDiagnosticReportsSummary(
@@ -1444,8 +1472,10 @@ public enum DiagnosticsManager {
         userMaxListed: Int = 15,
         userMaxHeaders: Int = 5,
         userMaxAgeDays: Int = 7,
-        now: Date = Date()
+        now: Date = Date(),
+        redactionContext: DiagnosticRedactionContext? = nil
     ) -> String {
+        let redactionCtx = redactionContext ?? Self.redactionContext(env: env)
         struct ReportEntry {
             let name: String
             let url: URL
@@ -1489,7 +1519,7 @@ public enum DiagnosticsManager {
                 lines.append("--- \(entry.name) (\(ts), size=\(entry.size)) ---")
                 if let headRaw = readRegularFileHead(at: entry.url, maxBytes: maxHeaderBytes) {
                     let headLines = headRaw.components(separatedBy: .newlines).prefix(lineLimit)
-                    let cleaned = sanitizeDiagnosticHeader(headLines.joined(separator: "\n"))
+                    let cleaned = sanitizeDiagnosticHeader(headLines.joined(separator: "\n"), context: redactionCtx)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     lines.append(cleaned.isEmpty ? "(empty)" : cleaned)
                 } else {
@@ -1595,7 +1625,7 @@ public enum DiagnosticsManager {
             headerLimit: userMaxHeaders
         )
 
-        return sanitizeText(lines.joined(separator: "\n") + "\n")
+        return sanitizeText(lines.joined(separator: "\n") + "\n", context: redactionCtx)
     }
 
     private static func truncateUTF8Tail(_ text: String, maxBytes: Int) -> String {
@@ -1622,7 +1652,11 @@ public enum DiagnosticsManager {
         return parts.joined(separator: "\n") + "\n"
     }
 
-    private static func describeSystemPath(_ absPath: String, env: HostEnvironment) -> String {
+    private static func describeSystemPath(
+        _ absPath: String,
+        env: HostEnvironment,
+        context: DiagnosticRedactionContext = .current
+    ) -> String {
         let url = env.url(forSystemPath: absPath)
         var st = stat()
         if lstat(url.path, &st) != 0 {
@@ -1638,7 +1672,7 @@ public enum DiagnosticsManager {
         let modeHex = String(format: "%04o", st.st_mode & 0o7777)
         if ftype == "file" && url.lastPathComponent == "profile" {
             let content = readRegularFileTail(at: url, maxBytes: 1024)?.trimmingCharacters(in: .newlines) ?? "<unreadable>"
-            return "\(absPath): \(ftype) mode=\(modeHex) size=\(st.st_size) content=\(sanitizeText(content))"
+            return "\(absPath): \(ftype) mode=\(modeHex) size=\(st.st_size) content=\(sanitizeText(content, context: context))"
         }
         return "\(absPath): \(ftype) mode=\(modeHex) size=\(st.st_size)"
     }
@@ -1876,8 +1910,9 @@ public enum DiagnosticsManager {
         summaryLines.append("arch=\(env.readArch())")
         summaryLines.append("effective_uid=\(env.effectiveUID)")
 
+        let redactionCtx = redactionContext(env: env)
         func writeText(_ name: String, _ text: String) {
-            let ok = (try? sanitizeText(text).data(using: .utf8)?.write(to: stageDir.appendingPathComponent(name))) != nil
+            let ok = (try? sanitizeText(text, context: redactionCtx).data(using: .utf8)?.write(to: stageDir.appendingPathComponent(name))) != nil
             summaryLines.append("artifact.\(name)=\(ok ? "written" : "write_failed")")
         }
 
@@ -1906,14 +1941,14 @@ public enum DiagnosticsManager {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         let statusRaw = String(decoding: try enc.encode(status), as: UTF8.self)
-        try sanitizeText(statusRaw).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("status.json"))
+        try sanitizeText(statusRaw, context: redactionCtx).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("status.json"))
         summaryLines.append("artifact.status.json=written")
 
         if let pURL = payloadURL {
             let inferredMode = inferredInstallMode(env: env, status: status)
             let preflight = PreflightChecker.run(env: env, payloadURL: pURL, installMode: inferredMode)
             let preflightRaw = String(decoding: try enc.encode(preflight), as: UTF8.self)
-            try sanitizeText(preflightRaw).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("preflight.json"))
+            try sanitizeText(preflightRaw, context: redactionCtx).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("preflight.json"))
             summaryLines.append("artifact.preflight.json=written(mode=\(inferredMode.rawValue))")
         } else {
             summaryLines.append("artifact.preflight.json=skipped(no_payload)")
@@ -1947,7 +1982,7 @@ public enum DiagnosticsManager {
         ])
 
         let amfiRaw = runDiag("ioreg-amfianchor", "/usr/sbin/ioreg", ["-r", "-c", "AMFIAnchor", "-l"], timeoutSeconds: 10).stdout
-        try sanitizeText(amfiRaw).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("ioreg-amfianchor.txt"))
+        try sanitizeText(amfiRaw, context: redactionCtx).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("ioreg-amfianchor.txt"))
 
         let logTailLimit = 256 * 1024
         for (srcAbs, dstName) in [
@@ -2001,7 +2036,7 @@ public enum DiagnosticsManager {
             GarnetPaths.legacyNativeSupportDir,
             GarnetPaths.auxKCPath
         ]
-        writeText("activation-state.txt", activationPaths.map { describeSystemPath($0, env: env) }.joined(separator: "\n") + "\n")
+        writeText("activation-state.txt", activationPaths.map { describeSystemPath($0, env: env, context: redactionCtx) }.joined(separator: "\n") + "\n")
 
         let logFiles: [(name: String, path: String)] = [
             ("recovery.stdout", "\(GarnetPaths.logsDir)/recovery.stdout"),
@@ -2032,7 +2067,7 @@ public enum DiagnosticsManager {
         }
         writeText("garnet-nvram.txt", nvramParts.joined(separator: "\n"))
 
-        writeText("diagnostic-reports.txt", collectDiagnosticReportsSummary(env: env))
+        writeText("diagnostic-reports.txt", collectDiagnosticReportsSummary(env: env, redactionContext: redactionCtx))
 
         let launchXlate = runDiag("launchctl-translate", "/bin/launchctl", ["print", "system/com.garnet.native-translate"], timeoutSeconds: 10)
         writeText("launchctl-com.garnet.native-translate.txt", formatCommandDump(title: "launchctl print system/com.garnet.native-translate", result: launchXlate))
@@ -2105,7 +2140,7 @@ public enum DiagnosticsManager {
         }
 
         summaryLines.append("timeouts.count=\(timedOutCount)")
-        try sanitizeText(summaryLines.joined(separator: "\n") + "\n").data(using: .utf8)?.write(to: stageDir.appendingPathComponent("capture-summary.txt"))
+        try sanitizeText(summaryLines.joined(separator: "\n") + "\n", context: redactionCtx).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("capture-summary.txt"))
 
         try fm.createDirectory(at: archiveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let tarRes = env.runner.run("/usr/bin/tar", ["-czf", archiveURL.path, "-C", stageDir.path, "."], timeoutSeconds: 30)
