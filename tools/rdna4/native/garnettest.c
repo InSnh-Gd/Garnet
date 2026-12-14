@@ -873,12 +873,12 @@ static int accel_pipestat(void) {
 
 static int accel_dcnstate(const char *arg) {
     uint64_t req = 0;
-    if (arg && !parse_u64_strict(arg, &req)) {
-        fprintf(stderr, "usage: garnettest accel dcnstate [0|1]\n");
+    if (arg && (!parse_u64_strict(arg, &req) || req > 2ull)) {
+        fprintf(stderr, "usage: garnettest accel dcnstate [0|1|2]\n");
         return 2;
     }
     uint64_t out[GARNET_SCALAR_OUT_MAX];
-    uint32_t cnt = 13u;
+    uint32_t cnt = 14u;
     kern_return_t kr = KERN_SUCCESS;
     if (invoke_accel_action(GARNET_ACT_DCN_STATE, req, out, &cnt, &kr) != 0) {
         fprintf(stderr, "accel dcnstate: call failed (0x%x)\n", (unsigned)kr);
@@ -887,6 +887,17 @@ static int accel_dcnstate(const char *arg) {
     printf("accel dcnstate:");
     for (uint32_t i = 0; i < cnt && i < 8u; ++i) {
         printf(" [%u]=0x%" PRIx64, i, out[i]);
+    }
+    if (cnt > 13u) {
+        const uint64_t w = out[13];
+        printf(" hubp_uf(active=0x%x uf=0x%x clr=0x%x p0=%u p1=%u p2=%u p3=%u)",
+               (unsigned)(w & 0xfu),
+               (unsigned)((w >> 4) & 0xfu),
+               (unsigned)((w >> 8) & 0xfu),
+               (unsigned)((w >> 16) & 0x7u),
+               (unsigned)((w >> 20) & 0x7u),
+               (unsigned)((w >> 24) & 0x7u),
+               (unsigned)((w >> 28) & 0x7u));
     }
     printf("\n");
     return 0;

@@ -986,6 +986,49 @@ uint32_t state(uint64_t selectorArg, uint64_t *replyWords, unsigned replyCap) {
 
     scanLogState();
 
+    rdna4det::HubpUnderflowSnapshot hubpUf {};
+    if (gDcn.armed && gDcn.dev && gDcn.dev->rmmio) {
+        rdna4det::Hw detHw {};
+        detHw.cookie = &gDcn;
+        detHw.rdSeg2 = [](void *c, uint32_t off) -> uint32_t {
+            auto *st = static_cast<DcnState *>(c);
+            const uint32_t absDw = st->seg[2] + off;
+            if (!st->dev || !st->dev->rmmio || absDw >= (st->dev->rmmioSize / 4u)) {
+                return 0xFFFFFFFFu;
+            }
+            return dcn_rreg(st, absDw);
+        };
+        if (selectorArg == 2ull) {
+            rdna4_display_txn lease(rdna4peer::kLeaseLocalDisplay);
+            if (lease.ok) {
+                detHw.wrSeg2 = [](void *c, uint32_t off, uint32_t val) -> bool {
+                    auto *st = static_cast<DcnState *>(c);
+                    const uint32_t absDw = st->seg[2] + off;
+                    if (!st->dev || !st->dev->rmmio || absDw >= (st->dev->rmmioSize / 4u)) {
+                        return false;
+                    }
+                    const uint64_t refBefore = st->allow.refused;
+                    st->tag = "hubpuf";
+                    dcn_wreg(st, absDw, val);
+                    return st->allow.refused == refBefore;
+                };
+                hubpUf = rdna4det::read_active_hubp_underflows(detHw, /*clear=*/true);
+            } else {
+                hubpUf = rdna4det::read_active_hubp_underflows(detHw, /*clear=*/false);
+            }
+        } else {
+            hubpUf = rdna4det::read_active_hubp_underflows(detHw, /*clear=*/false);
+        }
+        RDNA4LOG("dcn-state: hubp-underflow active=%#x uf=%#x clr=%#x flags=[%u,%u,%u,%u]",
+                 static_cast<unsigned>(hubpUf.activeMask),
+                 static_cast<unsigned>(hubpUf.underflowMask),
+                 static_cast<unsigned>(hubpUf.clearedMask),
+                 static_cast<unsigned>(hubpUf.flags[0]),
+                 static_cast<unsigned>(hubpUf.flags[1]),
+                 static_cast<unsigned>(hubpUf.flags[2]),
+                 static_cast<unsigned>(hubpUf.flags[3]));
+    }
+
     if (selectorArg == 1ull) {
         struct dcn41_allow_state probe {};
         const uint32_t dwords = static_cast<uint32_t>(gDcn.dev ? gDcn.dev->rmmioSize / 4 : 0);
@@ -1031,6 +1074,9 @@ uint32_t state(uint64_t selectorArg, uint64_t *replyWords, unsigned replyCap) {
         };
         for (unsigned idx = 0u; idx < 12u && idx < replyCap; ++idx) {
             replyWords[idx] = fields[idx];
+        }
+        if (replyCap > 13u) {
+            replyWords[13] = rdna4det::pack_hubp_underflow_word(hubpUf);
         }
     }
     return gDcn.armed ? 0u : (gDcn.initStatus == 0xFFFFFFFFu ? 1u : gDcn.initStatus);
