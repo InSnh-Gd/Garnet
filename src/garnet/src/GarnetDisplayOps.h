@@ -526,4 +526,26 @@ _Static_assert(sizeof(struct GarnetDispModeInfo) == 24, "GarnetDispModeInfo size
 _Static_assert(sizeof(struct GarnetDispCapsProps) == 632, "GarnetDispCapsProps size");
 #endif
 
+/* ---- Optional secondary DDC/CI + I2C framebuffer lifecycle platform function ---- */
+#define GARNET_DISP_FN_DDC            "garnet.disp.ddc-v1"
+#define GARNET_DISP_DDC_ABI           1u
+
+#define GARNET_DISP_DDC_OP_ATTACH_FB  1u /* obj = GarnetFramebuffer* (IOService*) */
+#define GARNET_DISP_DDC_OP_DETACH_FB  2u /* obj = GarnetFramebuffer* (IOService*) */
+#define GARNET_DISP_DDC_OP_I2C_REQ    3u /* bus = I2C bus index, obj = IOI2CRequest* */
+
+struct GarnetDispDdcReq {
+    uint32_t abi;
+    uint32_t op;
+    uint32_t bus;
+    uint32_t flags;
+    void    *obj;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(struct GarnetDispDdcReq) == 24, "GarnetDispDdcReq size");
+#else
+_Static_assert(sizeof(struct GarnetDispDdcReq) == 24, "GarnetDispDdcReq size");
+#endif
+
 #endif /* GARNET_DISPLAY_OPS_H */

@@ -254,6 +254,12 @@ bool GarnetFramebuffer::start(IOService *provider) {
     const bool started = IOFramebuffer::start(provider);
     if (started) {
         provider->setProperty(GARNET_DISP_STARTED_KEY, kOSBooleanTrue);
+        GarnetDispDdcReq ddcReq {};
+        ddcReq.abi = GARNET_DISP_DDC_ABI;
+        ddcReq.op = GARNET_DISP_DDC_OP_ATTACH_FB;
+        ddcReq.obj = static_cast<IOService *>(this);
+        (void)provider->callPlatformFunction(
+            GARNET_DISP_FN_DDC, false, &ddcReq, nullptr, nullptr, nullptr);
         if (fOps && fOps->trace) {
             fOps->trace(GARNET_DTR_START_OK, reinterpret_cast<uintptr_t>(this), fIndex);
         }
@@ -264,6 +270,11 @@ bool GarnetFramebuffer::start(IOService *provider) {
 void GarnetFramebuffer::stop(IOService *provider) {
     __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
     if (fNub) {
+        GarnetDispDdcReq ddcReq {};
+        ddcReq.abi = GARNET_DISP_DDC_ABI;
+        ddcReq.op = GARNET_DISP_DDC_OP_DETACH_FB;
+        ddcReq.obj = static_cast<IOService *>(this);
+        (void)fNub->callPlatformFunction(GARNET_DISP_FN_DDC, false, &ddcReq, nullptr, nullptr, nullptr);
         GarnetDispIrqReg reg {};
         reg.action = 0u;
         (void)fNub->callPlatformFunction(GARNET_DISP_FN_VBL_IRQ, false, &reg, nullptr, nullptr, nullptr);
@@ -792,4 +803,23 @@ IOReturn GarnetFramebuffer::setInterruptState(void *interruptRef, UInt32 state) 
         return kIOReturnSuccess;
     }
     return IOFramebuffer::setInterruptState(interruptRef, state);
+}
+
+IOReturn GarnetFramebuffer::doI2CRequest(UInt32 bus, struct IOI2CBusTiming *timing,
+                                         struct IOI2CRequest *request) {
+    if (!request) return kIOReturnBadArgument;
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fNub) {
+        return kIOReturnNotReady;
+    }
+    GarnetDispDdcReq req {};
+    req.abi = GARNET_DISP_DDC_ABI;
+    req.op = GARNET_DISP_DDC_OP_I2C_REQ;
+    req.bus = static_cast<uint32_t>(bus);
+    req.obj = request;
+    const IOReturn rc = fNub->callPlatformFunction(
+        GARNET_DISP_FN_DDC, false, &req, nullptr, nullptr, nullptr);
+    if (rc == kIOReturnUnsupported) {
+        return IOFramebuffer::doI2CRequest(bus, timing, request);
+    }
+    return rc;
 }

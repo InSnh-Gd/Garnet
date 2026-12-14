@@ -147,7 +147,7 @@ struct AccelResolvedSlots {
     bool     ioreportAvailable;
     uint16_t subFree, subSerializeProps, subStart, subStop;
     uint16_t subExtMethod, subClientClose, subClientMemForType;
-    uint16_t fbStart, fbStop, fbSetGammaTable5, fbGetVRAMRange, fbEnableController;
+    uint16_t fbStart, fbStop, fbDoI2CRequest, fbSetGammaTable5, fbGetVRAMRange, fbEnableController;
     uint16_t fbSetDisplayMode, fbGetStartupMode, fbSetCLUT, fbSetGammaTable4;
     uint16_t fbSetAttr, fbGetAttr, fbGetTimingInfo, fbValidateTiming, fbSetDetailedTimings;
     uint16_t fbGetConnCount, fbSetAttrConn, fbGetAttrConn;

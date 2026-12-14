@@ -542,11 +542,17 @@ struct DisplayDdcState {
         return false;
     }
 
-    void set_hdr10_active(bool active) {
+    bool set_hdr10_active(bool active) {
+        const bool exitedHdr = hdr10Active && !active;
         hdr10Active = active;
         if (!active) {
             hdrBrightnessLocked = false;
+            if (exitedHdr) {
+                breaker.reset();
+                reset_probe_retries();
+            }
         }
+        return exitedHdr;
     }
 
     bool has_any_verified_param() const {
@@ -1820,6 +1826,61 @@ inline TransportResult dp_aux_execute(const DpAuxHw &hw, uint32_t auxInst, uint3
 
     res.status = XferStatus::kOk;
     return res;
+}
+
+// ---- Multi-Head Secondary DDC Routing & Topology Rebind Helpers --------------------------------
+
+inline uint32_t edid_fingerprint(const uint8_t *edid, size_t len) {
+    if (!edid || len == 0u) return 0u;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < len; ++i) {
+        h = (h ^ static_cast<uint32_t>(edid[i])) * 16777619u;
+    }
+    return (h == 0u) ? 1u : h;
+}
+
+struct SecondaryDdcBusKey {
+    bool isDp = false;
+    uint8_t ddcLine = 0u;
+    uint8_t auxInst = 0u;
+    uint8_t hpdInst = 0u;
+    uint32_t edidFingerprint = 0u;
+};
+
+enum class SecondaryDdcOnlineAction : uint8_t {
+    kNone = 0u,
+    kAttach,            // First attach on this framebuffer
+    kReattach,          // Transport changed (HDMI <-> DP): recreate GarnetI2CInterface bus type
+    kResetAndReconnect, // Same transport, but bus line/HPD or physical monitor EDID changed
+    kHpdReconnect,      // Same monitor/bus coming back online after disconnect/wake
+};
+
+// Decide how a secondary display slot updates GarnetDisplayDdc when coming online.
+constexpr SecondaryDdcOnlineAction decide_secondary_ddc_online_action(
+    uint32_t headIndex,
+    bool hasFb,
+    bool ddcAttached,
+    const SecondaryDdcBusKey &prev,
+    const SecondaryDdcBusKey &next) {
+    if (headIndex == 0u || headIndex >= kMaxHeads || !hasFb) {
+        return SecondaryDdcOnlineAction::kNone;
+    }
+    if (!ddcAttached) {
+        return SecondaryDdcOnlineAction::kAttach;
+    }
+    if (prev.isDp != next.isDp) {
+        return SecondaryDdcOnlineAction::kReattach;
+    }
+    const bool busChanged = prev.ddcLine != next.ddcLine ||
+                            prev.auxInst != next.auxInst ||
+                            prev.hpdInst != next.hpdInst;
+    const bool edidChanged = prev.edidFingerprint != 0u &&
+                             next.edidFingerprint != 0u &&
+                             prev.edidFingerprint != next.edidFingerprint;
+    if (busChanged || edidChanged) {
+        return SecondaryDdcOnlineAction::kResetAndReconnect;
+    }
+    return SecondaryDdcOnlineAction::kHpdReconnect;
 }
 
 }  // namespace rdna4ddc

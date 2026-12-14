@@ -248,6 +248,12 @@ bool late_fb_start(void *self, IOService *provider) {
     const bool started = base ? reinterpret_cast<BaseStartFn>(base)(self, provider) : false;
     if (started) {
         provider->setProperty(GARNET_DISP_STARTED_KEY, kOSBooleanTrue);
+        GarnetDispDdcReq ddcReq {};
+        ddcReq.abi = GARNET_DISP_DDC_ABI;
+        ddcReq.op = GARNET_DISP_DDC_OP_ATTACH_FB;
+        ddcReq.obj = svc;
+        (void)provider->callPlatformFunction(
+            GARNET_DISP_FN_DDC, false, &ddcReq, nullptr, nullptr, nullptr);
         if (fe->fOps && fe->fOps->trace) {
             fe->fOps->trace(GARNET_DTR_START_OK, reinterpret_cast<uintptr_t>(self), fe->fIndex);
         }
@@ -259,6 +265,11 @@ void late_fb_stop(void *self, IOService *provider) {
     LateFbExtra *fe = fb_extra(self);
     __atomic_store_n(&fe->fStopping, 1u, __ATOMIC_RELEASE);
     if (fe->fNub) {
+        GarnetDispDdcReq ddcReq {};
+        ddcReq.abi = GARNET_DISP_DDC_ABI;
+        ddcReq.op = GARNET_DISP_DDC_OP_DETACH_FB;
+        ddcReq.obj = reinterpret_cast<IOService *>(self);
+        (void)fe->fNub->callPlatformFunction(GARNET_DISP_FN_DDC, false, &ddcReq, nullptr, nullptr, nullptr);
         GarnetDispIrqReg reg {};
         reg.action = 0u;
         (void)fe->fNub->callPlatformFunction(GARNET_DISP_FN_VBL_IRQ, false, &reg, nullptr, nullptr, nullptr);
@@ -805,9 +816,31 @@ IOReturn late_fb_set_irq_state(void *self, void *interruptRef, UInt32 state) {
     return base ? reinterpret_cast<BaseFn>(base)(self, interruptRef, state) : kIOReturnUnsupported;
 }
 
+IOReturn late_fb_do_i2c_request(void *self, UInt32 bus, struct IOI2CBusTiming *timing,
+                                struct IOI2CRequest *request) {
+    if (!request) return kIOReturnBadArgument;
+    LateFbExtra *fe = fb_extra(self);
+    if (!fe || __atomic_load_n(&fe->fStopping, __ATOMIC_ACQUIRE) != 0u || !fe->fNub) {
+        return kIOReturnNotReady;
+    }
+    GarnetDispDdcReq req {};
+    req.abi = GARNET_DISP_DDC_ABI;
+    req.op = GARNET_DISP_DDC_OP_I2C_REQ;
+    req.bus = static_cast<uint32_t>(bus);
+    req.obj = request;
+    const IOReturn rc = fe->fNub->callPlatformFunction(
+        GARNET_DISP_FN_DDC, false, &req, nullptr, nullptr, nullptr);
+    if (rc == kIOReturnUnsupported) {
+        using BaseFn = IOReturn (*)(void *, UInt32, struct IOI2CBusTiming *, struct IOI2CRequest *);
+        const uintptr_t base = parent_slot_fn(kClsFramebuffer, gLate.slots.fbDoI2CRequest);
+        return base ? reinterpret_cast<BaseFn>(base)(self, bus, timing, request) : kIOReturnUnsupported;
+    }
+    return rc;
+}
+
 // ---- 15-class dynamic slot resolver + override table builder ----
 
-constexpr uint32_t kMaxOverridesPerClass = 36u;
+constexpr uint32_t kMaxOverridesPerClass = 40u;
 
 struct OverrideScratch {
     uint16_t  ovrSlots[kAccelClassCount][kMaxOverridesPerClass];
@@ -1006,6 +1039,7 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
 
     if (!resolveSym(kClsFramebuffer, "__ZN13IOFramebuffer5startEP9IOService", 184, outSlots.fbStart) ||
         !resolveSym(kClsFramebuffer, "__ZN13IOFramebuffer4stopEP9IOService", static_cast<int32_t>(outSlots.fbStart) + 1, outSlots.fbStop) ||
+        !resolveSym(kClsFramebuffer, "__ZN13IOFramebuffer12doI2CRequestEjP14IOI2CBusTimingP12IOI2CRequest", 271, outSlots.fbDoI2CRequest) ||
         !resolveSym(kClsFramebuffer, "__ZN13IOFramebuffer13setGammaTableEjjjPvb", 273, outSlots.fbSetGammaTable5) ||
         !resolveSym(kClsFramebuffer, "__ZN13IOFramebuffer12getVRAMRangeEv", static_cast<int32_t>(ov->fbPure[0]) + 1, outSlots.fbGetVRAMRange) ||
         !resolveSym(kClsFramebuffer, "__ZN13IOFramebuffer16enableControllerEv", static_cast<int32_t>(ov->fbPure[0]) + 2, outSlots.fbEnableController) ||
@@ -1205,6 +1239,7 @@ bool populate_15_class_overrides(const uint8_t *accNl, uint32_t accNsyms,
     // [14] GarnetFramebuffer
     if (!add(kClsFramebuffer, outSlots.fbStart,            &late_fb_start) ||
         !add(kClsFramebuffer, outSlots.fbStop,             &late_fb_stop) ||
+        !add(kClsFramebuffer, outSlots.fbDoI2CRequest,     &late_fb_do_i2c_request) ||
         !add(kClsFramebuffer, outSlots.fbSetGammaTable5,   &late_fb_set_gamma5) ||
         !add(kClsFramebuffer, ov->fbPure[0],               &late_fb_get_aperture) ||
         !add(kClsFramebuffer, outSlots.fbGetVRAMRange,     &late_fb_get_vram) ||

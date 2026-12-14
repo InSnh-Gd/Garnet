@@ -1496,9 +1496,21 @@ void garnet_ddc_set_hdr_active(uint32_t headIndex, bool hdr10Active) {
     IOLock *lk = ensure_head_lock(h);
     if (!lk) return;
 
+    const uint64_t nowMs = ddc_now_ms();
+    bool wantProbe = false;
     IOLockLock(lk);
-    h.ddc.set_hdr10_active(hdr10Active);
+    const bool exitedHdr = h.ddc.set_hdr10_active(hdr10Active);
+    if (exitedHdr && h.attached && !h.dpmsBlanked && !h.quiesce.is_stopping() &&
+        h.policy.ddcParamHandlerEnabled) {
+        h.probePending = true;
+        h.nextProbeRetryMs = nowMs + rdna4ddc::kPostWakeSettleMs;
+        wantProbe = true;
+    }
     IOLockUnlock(lk);
+
+    if (wantProbe) {
+        schedule_head_worker(h, rdna4ddc::kPostWakeSettleMs);
+    }
 }
 
 IOReturn garnet_ddc_do_i2c_request(uint32_t headIndex, IOI2CRequest *request) {

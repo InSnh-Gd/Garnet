@@ -18,8 +18,15 @@ namespace rdna4dcn {
 
 struct SecondarySlotLinkInfo {
 	bool                     isDp { false };
+	bool                     isHdmiMode { false };
 	uint8_t                  linkBpc { 8u };
 	bool                     hdrActive { false };
+	uint8_t                  dig { 0u };
+	uint8_t                  link { 0u };
+	uint8_t                  hpd { 0u };
+	uint8_t                  ddcLine { 0u };
+	uint8_t                  auxLine { 0u };
+	uint8_t                  trainedLinkRate { 0u };
 	uint32_t                 maxDispClkKhz { 0u };
 	uint32_t                 maxDppClkKhz { 0u };
 	rdna4aux::DpcdCaps       dpcd {};

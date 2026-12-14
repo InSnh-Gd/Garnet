@@ -1179,16 +1179,121 @@ int test_brightness_write_readback_persistence() {
     CHECK(post_write_needs_display_sync(true, true, true, true, sigAfterReqMute, sigAfterCompleteMute));
 
     // 7. HDR10 exit while HDR brightness write is in flight must not latch hdrBrightnessLocked.
-    ddc.set_hdr10_active(true);
+    CHECK(!ddc.set_hdr10_active(true));
     CHECK(ddc.request_set_param(kParamBrightness, 90u, 9000u, &clamped));
     CHECK(ddc.pop_next_pending_write(9010u, &pw));
     CHECK(pw.isHdrBrightness);
-    ddc.set_hdr10_active(false);
+    CHECK(ddc.set_hdr10_active(false));
     ddc.complete_write(pw, XferStatus::kNack, 9020u);
     CHECK(!ddc.hdrBrightnessLocked);
     CHECK(!ddc.breaker.tripped && ddc.breaker.consecutiveFailures == 0u);
     CHECK(ddc.request_set_param(kParamBrightness, 85u, 9050u, &clamped));
     CHECK(clamped == 85u && ddc.ch[kParamBrightness].cachedValue == 85u);
+
+    return 0;
+}
+
+int test_multihead_hdr_isolation_and_secondary_rebind() {
+    // 1. Per-head DisplayDdcState isolation across primary DP (head 0) + secondary HDMI (head 1).
+    DisplayDdcState head[4] {};
+    const VcpReply rBr50 { true, 0u, kVcpBrightness, 0u, 100u, 50u };
+    const VcpReply rBr80 { true, 0u, kVcpBrightness, 0u, 100u, 80u };
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        CHECK(head[i].apply_continuous_probe(kParamBrightness, (i == 0u) ? rBr50 : rBr80, 1000u));
+    }
+
+    // Combination A: Primary DP in HDR (brightness NACK-locked), secondary HDMI in SDR.
+    CHECK(!head[0].set_hdr10_active(true));
+    uint16_t clamped = 0u;
+    PendingWrite pw {};
+    CHECK(head[0].request_set_param(kParamBrightness, 70u, 2000u, &clamped));
+    CHECK(head[0].pop_next_pending_write(2010u, &pw));
+    CHECK(pw.isHdrBrightness);
+    head[0].complete_write(pw, XferStatus::kNack, 2020u);
+    CHECK(head[0].hdr10Active && head[0].hdrBrightnessLocked);
+    // Secondary HDMI remains completely unlocked and writable.
+    CHECK(!head[1].hdr10Active && !head[1].hdrBrightnessLocked);
+    CHECK(head[1].request_set_param(kParamBrightness, 40u, 2050u, &clamped));
+    CHECK(clamped == 40u && head[1].ch[kParamBrightness].cachedValue == 40u);
+    // Primary DP exits HDR -> SDR: returns exitedHdr=true, unlocks brightness, clears breaker,
+    // and allows immediate SDR brightness writes (never stuck locked at 0.0 in SDR!).
+    head[0].breaker.consecutiveFailures = 3u;
+    head[0].breaker.tripped = true;
+    CHECK(head[0].set_hdr10_active(false));
+    CHECK(!head[0].set_hdr10_active(false)); // idempotent second call returns false
+    CHECK(!head[0].hdr10Active && !head[0].hdrBrightnessLocked);
+    CHECK(!head[0].breaker.tripped && head[0].breaker.consecutiveFailures == 0u);
+    CHECK(head[0].request_set_param(kParamBrightness, 65u, 2200u, &clamped));
+    CHECK(clamped == 65u && head[0].ch[kParamBrightness].cachedValue == 65u);
+
+    // Combination B: Primary DP in SDR, secondary HDMI in HDR (locked), head 2 in SDR.
+    CHECK(!head[1].set_hdr10_active(true));
+    CHECK(head[1].request_set_param(kParamBrightness, 90u, 3000u, &clamped));
+    CHECK(head[1].pop_next_pending_write(3010u, &pw));
+    head[1].complete_write(pw, XferStatus::kNack, 3020u);
+    CHECK(head[1].hdrBrightnessLocked);
+    CHECK(!head[0].hdrBrightnessLocked && !head[2].hdrBrightnessLocked);
+    CHECK(head[0].request_set_param(kParamBrightness, 55u, 3050u, &clamped));
+    CHECK(head[2].request_set_param(kParamBrightness, 30u, 3060u, &clamped));
+
+    // Combination C: Dual HDR (head 0 + head 1 both HDR locked), then head 1 exits HDR while head 0 stays HDR.
+    CHECK(!head[0].set_hdr10_active(true));
+    CHECK(head[0].request_set_param(kParamBrightness, 75u, 4000u, &clamped));
+    CHECK(head[0].pop_next_pending_write(4010u, &pw));
+    head[0].complete_write(pw, XferStatus::kNack, 4020u);
+    CHECK(head[0].hdrBrightnessLocked && head[1].hdrBrightnessLocked);
+    CHECK(head[1].set_hdr10_active(false));
+    CHECK(!head[1].hdrBrightnessLocked);
+    CHECK(head[0].hdrBrightnessLocked); // head 0 unaffected by head 1 HDR exit!
+    CHECK(head[1].request_set_param(kParamBrightness, 60u, 4100u, &clamped));
+    CHECK(clamped == 60u);
+
+    // 2. EDID fingerprint stability and differentiation.
+    uint8_t edidA[128] {};
+    uint8_t edidB[128] {};
+    edidA[0] = 0x00u; edidA[1] = 0xFFu; edidA[8] = 0x38u; edidA[9] = 0xA3u;
+    edidB[0] = 0x00u; edidB[1] = 0xFFu; edidB[8] = 0x1Eu; edidB[9] = 0x6Du;
+    const uint32_t fpA = edid_fingerprint(edidA, sizeof(edidA));
+    const uint32_t fpB = edid_fingerprint(edidB, sizeof(edidB));
+    CHECK(fpA != 0u && fpB != 0u && fpA != fpB);
+    CHECK(edid_fingerprint(nullptr, 0u) == 0u);
+    CHECK(edid_fingerprint(edidA, 0u) == 0u);
+
+    // 3. Secondary DDC online action matrix (attach / reattach / reset+reconnect / hpd-reconnect).
+    SecondaryDdcBusKey hdmiBus { false, 1u, 1u, 1u, fpA };
+    SecondaryDdcBusKey hdmiSameBusNewMon { false, 1u, 1u, 1u, fpB };
+    SecondaryDdcBusKey hdmiNewLine { false, 2u, 1u, 1u, fpA };
+    SecondaryDdcBusKey dpBus { true, 1u, 1u, 1u, fpA };
+
+    // Head 0 (primary) or out-of-range or missing FB -> kNone.
+    CHECK(decide_secondary_ddc_online_action(0u, true, false, SecondaryDdcBusKey {}, hdmiBus) ==
+          SecondaryDdcOnlineAction::kNone);
+    CHECK(decide_secondary_ddc_online_action(4u, true, false, SecondaryDdcBusKey {}, hdmiBus) ==
+          SecondaryDdcOnlineAction::kNone);
+    CHECK(decide_secondary_ddc_online_action(1u, false, false, SecondaryDdcBusKey {}, hdmiBus) ==
+          SecondaryDdcOnlineAction::kNone);
+
+    // First online on head 1 -> kAttach.
+    CHECK(decide_secondary_ddc_online_action(1u, true, false, SecondaryDdcBusKey {}, hdmiBus) ==
+          SecondaryDdcOnlineAction::kAttach);
+
+    // Same monitor, same bus (e.g. hotplug replug or modeset) -> kHpdReconnect.
+    CHECK(decide_secondary_ddc_online_action(1u, true, true, hdmiBus, hdmiBus) ==
+          SecondaryDdcOnlineAction::kHpdReconnect);
+
+    // Different monitor swapped onto same HDMI port (EDID fingerprint changed) -> kResetAndReconnect.
+    CHECK(decide_secondary_ddc_online_action(1u, true, true, hdmiBus, hdmiSameBusNewMon) ==
+          SecondaryDdcOnlineAction::kResetAndReconnect);
+
+    // Connector topology changed (ddcLine changed) -> kResetAndReconnect.
+    CHECK(decide_secondary_ddc_online_action(1u, true, true, hdmiBus, hdmiNewLine) ==
+          SecondaryDdcOnlineAction::kResetAndReconnect);
+
+    // Transport changed (HDMI <-> DP) -> kReattach (recreates interface type!).
+    CHECK(decide_secondary_ddc_online_action(1u, true, true, hdmiBus, dpBus) ==
+          SecondaryDdcOnlineAction::kReattach);
+    CHECK(decide_secondary_ddc_online_action(1u, true, true, dpBus, hdmiBus) ==
+          SecondaryDdcOnlineAction::kReattach);
 
     return 0;
 }
@@ -1206,6 +1311,7 @@ int main() {
     if (test_display_params_preserve_non_ddc_on_republish() != 0) return 1;
     if (test_probe_retry_backoff_modeset_rearm_and_update_recovery() != 0) return 1;
     if (test_brightness_write_readback_persistence() != 0) return 1;
+    if (test_multihead_hdr_isolation_and_secondary_rebind() != 0) return 1;
 
     std::printf("dcn41_ddc_ci_test: PASS (%u checks)\n", gChecks);
     return 0;

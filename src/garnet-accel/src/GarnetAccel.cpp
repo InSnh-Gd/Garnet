@@ -392,6 +392,8 @@ public:
                                               void **interruptRef) override;
     virtual IOReturn unregisterInterrupt(void *interruptRef) override;
     virtual IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
+    virtual IOReturn doI2CRequest(UInt32 bus, struct IOI2CBusTiming *timing,
+                                  struct IOI2CRequest *request) override;
 
 private:
     void initForPM();

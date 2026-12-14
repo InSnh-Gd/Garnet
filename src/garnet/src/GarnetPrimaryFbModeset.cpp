@@ -504,6 +504,9 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyPlaneDepthOnlyLocked(IOIndex depth) {
         fCurrentDepth = 0;
         syncHdr10SignalingLocked(&chg, &act);
         fCurrentDepth = prevDepth;
+        if (chg) {
+            garnet_ddc_set_hdr_active(0u, act);
+        }
     }
 
     IOReturn rc = kIOReturnIOError;

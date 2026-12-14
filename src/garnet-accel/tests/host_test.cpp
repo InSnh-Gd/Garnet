@@ -841,12 +841,19 @@ void test_ioreport_statistics() {
           (st.enabledMask & (1u << 0u)) == 0u &&
           (st.enabledMask & (1u << 1u)) != 0u);
 
-    // Secondary multi-mode / HDR10 platform function ABI invariants.
+    // Secondary multi-mode / HDR10 and multi-head DDC platform function ABI invariants.
     check("GARNET_DISP_FN_MODES ABI struct sizes and op constants",
           strcmp(GARNET_DISP_FN_MODES, "garnet.disp.modes-v1") == 0 &&
           sizeof(GarnetDispModeInfo) == 24u &&
           sizeof(GarnetDispCapsProps) == 632u &&
           GARNET_DISP_MODE_OP_PROPS == 12u);
+    check("GARNET_DISP_FN_DDC ABI struct size and op constants",
+          strcmp(GARNET_DISP_FN_DDC, "garnet.disp.ddc-v1") == 0 &&
+          GARNET_DISP_DDC_ABI == 1u &&
+          GARNET_DISP_DDC_OP_ATTACH_FB == 1u &&
+          GARNET_DISP_DDC_OP_DETACH_FB == 2u &&
+          GARNET_DISP_DDC_OP_I2C_REQ == 3u &&
+          sizeof(GarnetDispDdcReq) == 24u);
 }
 
 } // namespace

@@ -858,8 +858,15 @@ bool publish_secondary_plane_and_nub(GarnetDriver *owner,
 
 	SecondarySlotLinkInfo linkInfo {};
 	linkInfo.isDp = route.isDp;
+	linkInfo.isHdmiMode = mode.isHdmiMode;
 	linkInfo.linkBpc = mode.bpc ? mode.bpc : 8u;
 	linkInfo.hdrActive = mode.hdrEnabled;
+	linkInfo.dig = static_cast<uint8_t>(secPipe.dig);
+	linkInfo.link = route.link;
+	linkInfo.hpd = route.hpd;
+	linkInfo.ddcLine = route.ddcLine;
+	linkInfo.auxLine = route.auxLine;
+	linkInfo.trainedLinkRate = trainedRate ? trainedRate : mode.dpLinkRate;
 	linkInfo.dpcd = dpcd;
 	linkInfo.hdmiCaps = mode.caps;
 	linkInfo.scdc = scdc;
@@ -2471,8 +2478,15 @@ bool querySecondarySlotLinkInfo(uint32_t displayIndex, SecondarySlotLinkInfo *ou
 	const ActiveSecondarySlot &sl = gActiveSlots[displayIndex - 1u];
 	if (sl.active) {
 		out->isDp = sl.route.isDp;
+		out->isHdmiMode = sl.mode.isHdmiMode;
 		out->linkBpc = sl.mode.bpc ? sl.mode.bpc : 8u;
 		out->hdrActive = sl.mode.hdrEnabled;
+		out->dig = sl.route.dig;
+		out->link = sl.route.link;
+		out->hpd = sl.route.hpd;
+		out->ddcLine = sl.route.ddcLine;
+		out->auxLine = sl.route.auxLine;
+		out->trainedLinkRate = sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate;
 		out->dpcd = sl.dpcd;
 		out->hdmiCaps = sl.mode.caps;
 		out->scdc = sl.scdc;

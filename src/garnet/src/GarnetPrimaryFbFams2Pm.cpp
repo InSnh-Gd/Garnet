@@ -924,10 +924,11 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                         if (fHdrActive) {
                             __atomic_store_n(&fHdrActive, false, __ATOMIC_RELEASE);
                             // syncHdr10SignalingLocked() early-returns when both sides are
-                            // already false, so release the gamma controller lock here or
-                            // every post-DPMS SDR gamma update stays HDR10_LOCKED.
+                            // already false, so release the gamma controller and DDC locks here
+                            // or post-DPMS SDR gamma and brightness stay HDR10-locked.
                             (void)garnet::dcn::sharedDisplayGammaController().setHdr10Active(
                                 activeOtg(), false);
+                            garnet_ddc_set_hdr_active(0u, false);
                         }
                     }
                     if (kind == rdna4dpms::OutputKind::Dp) {
@@ -1039,6 +1040,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
             }
             bool hdrChg = false, hdrAct = false;
             syncHdr10SignalingLocked(&hdrChg, &hdrAct);
+            garnet_ddc_set_hdr_active(0u, hdrAct);
         }
     }
 
