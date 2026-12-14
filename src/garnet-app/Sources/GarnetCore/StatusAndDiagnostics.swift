@@ -1351,46 +1351,11 @@ public enum DiagnosticsManager {
         return targetDir.appendingPathComponent("garnet-diagnostics-\(df.string(from: now)).tar.gz")
     }
 
-    public static func sanitizeText(_ raw: String) -> String {
-        var text = raw
-        let home = NSHomeDirectory()
-        if !home.isEmpty && home != "/" {
-            text = text.replacingOccurrences(of: home, with: "/Users/<USER>")
-        }
-        let user = NSUserName()
-        if !user.isEmpty && user != "root" && user != "Shared" {
-            text = text.replacingOccurrences(of: "/Users/\(user)", with: "/Users/<USER>")
-        }
-        if let sudoUser = ProcessInfo.processInfo.environment["SUDO_USER"],
-           !sudoUser.isEmpty, sudoUser != "root", sudoUser != "Shared" {
-            text = text.replacingOccurrences(of: "/Users/\(sudoUser)", with: "/Users/<USER>")
-        }
-        // Redact any remaining /Users/<name> path segments except Shared and <USER> (covers sudo/multi-user logs)
-        if let regex = try? NSRegularExpression(pattern: #"/Users/(?!Shared(?:/|$|\s|"|')|<USER>(?:/|$|\s|"|'))[^/\s"'<>]+"#) {
-            let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
-            text = regex.stringByReplacingMatches(in: text, range: fullRange, withTemplate: "/Users/<USER>")
-        }
-        // Also redact JSON-escaped \/Users\/<name> segments (e.g., .ips diagnostic headers).
-        if let escapedRegex = try? NSRegularExpression(pattern: #"\\/Users\\/(?!Shared(?:\\/|$|\s|"|')|<USER>(?:\\/|$|\s|"|'))[^/\\\s"'<>]+"#) {
-            let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
-            let replacement = NSRegularExpression.escapedTemplate(for: #"\/Users\/<USER>"#)
-            text = escapedRegex.stringByReplacingMatches(in: text, range: fullRange, withTemplate: replacement)
-        }
-        // Mask Mac serial / MLB / hardware UUID lines if present
-        let outLines = text.components(separatedBy: .newlines).map { line -> String in
-            let lower = line.trimmingCharacters(in: .whitespaces).lowercased()
-            if lower.contains("ioplatformserialnumber")
-                || lower.contains("ioplatformuuid")
-                || lower.contains("serial-number")
-                || lower.contains("hardware uuid:")
-                || lower.contains("provisioning udid:")
-                || lower.contains("serial number (system):")
-                || lower.contains("\"mlb\"") {
-                return "  [REDACTED HARDWARE IDENTIFIER]"
-            }
-            return line
-        }
-        return outLines.joined(separator: "\n")
+    public static func sanitizeText(
+        _ raw: String,
+        context: DiagnosticRedactionContext = .current
+    ) -> String {
+        DiagnosticRedaction.redact(raw, context: context)
     }
 
     private static func readRegularFileTail(at url: URL, maxBytes: Int) -> String? {
@@ -1465,16 +1430,7 @@ public enum DiagnosticsManager {
     }
 
     private static func sanitizeDiagnosticHeader(_ raw: String) -> String {
-        var text = sanitizeText(raw)
-        if let keyRegex = try? NSRegularExpression(pattern: ##"("(?:crashReporterKey|deviceId)"\s*:\s*")[^"]*""##) {
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            text = keyRegex.stringByReplacingMatches(in: text, range: range, withTemplate: ##"$1[REDACTED]""##)
-        }
-        if let anonRegex = try? NSRegularExpression(pattern: #"(?i)(Anonymous\s+UUID\s*:\s*)\S+"#) {
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            text = anonRegex.stringByReplacingMatches(in: text, range: range, withTemplate: "$1[REDACTED]")
-        }
-        return text
+        DiagnosticRedaction.redact(raw)
     }
 
     public static func collectDiagnosticReportsSummary(
@@ -1924,13 +1880,15 @@ public enum DiagnosticsManager {
         let status = collectStatus(env: env)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try enc.encode(status).write(to: stageDir.appendingPathComponent("status.json"))
+        let statusRaw = String(decoding: try enc.encode(status), as: UTF8.self)
+        try sanitizeText(statusRaw).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("status.json"))
         summaryLines.append("artifact.status.json=written")
 
         if let pURL = payloadURL {
             let inferredMode = inferredInstallMode(env: env, status: status)
             let preflight = PreflightChecker.run(env: env, payloadURL: pURL, installMode: inferredMode)
-            try enc.encode(preflight).write(to: stageDir.appendingPathComponent("preflight.json"))
+            let preflightRaw = String(decoding: try enc.encode(preflight), as: UTF8.self)
+            try sanitizeText(preflightRaw).data(using: .utf8)?.write(to: stageDir.appendingPathComponent("preflight.json"))
             summaryLines.append("artifact.preflight.json=written(mode=\(inferredMode.rawValue))")
         } else {
             summaryLines.append("artifact.preflight.json=skipped(no_payload)")

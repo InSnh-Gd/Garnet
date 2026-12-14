@@ -6539,6 +6539,143 @@ struct GarnetCoreTestsRunner {
               belowMarginFailed)
     }
 
+    static func runCrashReportRedactionTests(tempRoot: URL) throws {
+        let ctx = DiagnosticRedactionContext(
+            homeDirectories: ["/Users/alice"],
+            usernames: ["alice", "builder"],
+            hostnames: ["studio-workstation.local"]
+        )
+
+        // 1. Usernames, /Users/<name> (raw + JSON-escaped), hostnames, serials/UUIDs, and private LAN IPs.
+        let samplePayload = """
+        Darwin studio-workstation.local 24.6.0 Darwin Kernel Version 24.6.0: root:xnu-11417/RELEASE_X86_64 x86_64
+        Host: studio-workstation.local
+        Computer Name: Alice's Workstation
+        Local Host Name: workstation-lab.lan
+        user=alice email=alice@studio-workstation.local peer=builder host=studio-workstation
+        path=/Users/alice/Projects/demo other=/Users/bob/Desktop shared=/Users/Shared/Garnet/cache
+        {"procPath":"\\/Users\\/alice\\/App","hostName":"studio-workstation.local","crashReporterKey":"AAAA-1111","deviceId":"DEV-999","serialNumber":"C02TESTSERIAL","hardwareUUID":"11111111-2222-3333-4444-555555555555"}
+        IOPlatformSerialNumber = "C02FAKE0001"
+        IOPlatformUUID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+        System UUID: 22222222-3333-4444-5555-666666666666
+        Anonymous UUID: 33333333-4444-5555-6666-777777777777
+        lan1=192.168.42.15 lan2=10.12.34.56 lan3=172.20.1.9 linklocal=169.254.12.34 cgnat=100.64.10.20
+        v6ll=fe80::1a2b:3c4d%en0 v6ula=fd12:3456:789a::1
+        keep_loopback=127.0.0.1 keep_pub=8.8.8.8 keep_ver3=10.15.7 keep_ver4=14.5.1.0 keep_localhost=localhost.local
+        """
+
+        let redacted = DiagnosticsManager.sanitizeText(samplePayload, context: ctx)
+        check("DiagnosticRedaction strips local usernames, /Users paths, and JSON-escaped user paths while preserving /Users/Shared",
+              !redacted.contains("alice")
+              && !redacted.contains("builder")
+              && !redacted.contains("/Users/bob")
+              && redacted.contains("/Users/<USER>/Projects/demo")
+              && redacted.contains("/Users/<USER>/Desktop")
+              && redacted.contains(#"\/Users\/<USER>\/App"#)
+              && redacted.contains("user=<USER>")
+              && redacted.contains("peer=<USER>")
+              && redacted.contains("/Users/Shared/Garnet/cache"))
+
+        check("DiagnosticRedaction strips uname/header/JSON/mDNS hostnames while preserving localhost.local",
+              !redacted.contains("studio-workstation")
+              && !redacted.contains("workstation-lab.lan")
+              && !redacted.contains("Alice's Workstation")
+              && redacted.contains("Darwin <HOST> 24.6.0")
+              && redacted.contains("Host: <HOST>")
+              && redacted.contains("Computer Name: <HOST>")
+              && redacted.contains("Local Host Name: <HOST>")
+              && redacted.contains("\"hostName\":\"<HOST>\"")
+              && redacted.contains("keep_localhost=localhost.local"))
+
+        check("DiagnosticRedaction strips hardware serials, UUIDs, and crash keys in both text and JSON",
+              !redacted.contains("C02TESTSERIAL")
+              && !redacted.contains("C02FAKE0001")
+              && !redacted.contains("11111111-2222-3333-4444-555555555555")
+              && !redacted.contains("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")
+              && !redacted.contains("22222222-3333-4444-5555-666666666666")
+              && !redacted.contains("33333333-4444-5555-6666-777777777777")
+              && !redacted.contains("AAAA-1111")
+              && !redacted.contains("DEV-999")
+              && redacted.contains("\"serialNumber\":\"[REDACTED]\"")
+              && redacted.contains("\"hardwareUUID\":\"[REDACTED]\"")
+              && redacted.contains("Anonymous UUID: [REDACTED]"))
+
+        check("DiagnosticRedaction strips private LAN IPv4/IPv6 while preserving loopback, public IPs, and version strings",
+              !redacted.contains("192.168.42.15")
+              && !redacted.contains("10.12.34.56")
+              && !redacted.contains("172.20.1.9")
+              && !redacted.contains("169.254.12.34")
+              && !redacted.contains("100.64.10.20")
+              && !redacted.contains("fe80::1a2b:3c4d")
+              && !redacted.contains("fd12:3456:789a::1")
+              && redacted.contains("lan1=<PRIVATE_IP>")
+              && redacted.contains("lan2=<PRIVATE_IP>")
+              && redacted.contains("lan3=<PRIVATE_IP>")
+              && redacted.contains("linklocal=<PRIVATE_IP>")
+              && redacted.contains("cgnat=<PRIVATE_IP>")
+              && redacted.contains("v6ll=<PRIVATE_IP>")
+              && redacted.contains("v6ula=<PRIVATE_IP>")
+              && redacted.contains("keep_loopback=127.0.0.1")
+              && redacted.contains("keep_pub=8.8.8.8")
+              && redacted.contains("keep_ver3=10.15.7")
+              && redacted.contains("keep_ver4=14.5.1.0"))
+
+        // 2. Verify JSON payload remains valid JSON after redaction.
+        let jsonLine = redacted.components(separatedBy: .newlines).first { $0.hasPrefix("{\"procPath\"") } ?? ""
+        let parsedJson = (try? JSONSerialization.jsonObject(with: Data(jsonLine.utf8))) as? [String: Any]
+        check("DiagnosticRedaction preserves valid JSON structure for crash-report JSON headers",
+              parsedJson?["hostName"] as? String == "<HOST>"
+              && parsedJson?["serialNumber"] as? String == "[REDACTED]"
+              && parsedJson?["hardwareUUID"] as? String == "[REDACTED]"
+              && parsedJson?["crashReporterKey"] as? String == "[REDACTED]")
+
+        // 3. End-to-end exportSanitizedDiagnostics redacts hostnames & private LAN IPs in exported bundle.
+        let fm = FileManager.default
+        let root = tempRoot.appendingPathComponent("redaction-bundle-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let mock = MockCommandRunner()
+        mock.set("/usr/bin/uname", ["-a"], CommandResult(
+            exitCode: 0,
+            stdout: "Darwin studio-box.local 24.6.0 Darwin Kernel Version 24.6.0 x86_64\n",
+            stderr: ""
+        ))
+        mock.set("/usr/bin/log", [
+            "show", "--last", "30m", "--style", "compact", "--info", "--predicate",
+            "process == \"WindowServer\" OR process == \"kernelmanagerd\" OR eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\" OR eventMessage CONTAINS \"IOAccelerator\""
+        ], CommandResult(
+            exitCode: 0,
+            stdout: "2026-12-14 10:00:00 studio-box.local WindowServer: Garnet connected from 192.168.10.25 user /Users/charlie/Desktop\n",
+            stderr: ""
+        ))
+        mock.fallback = { exe, args in
+            if exe == "/usr/bin/tar" {
+                return ProcessCommandRunner().run(exe, args)
+            }
+            return CommandResult(exitCode: 0, stdout: "", stderr: "")
+        }
+        let env = HostEnvironment(sysRoot: root, runner: mock, effectiveUID: 501)
+        let archiveURL = root.appendingPathComponent("redacted-bundle.tar.gz")
+        _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: archiveURL, env: env)
+        let extractDir = root.appendingPathComponent("extracted")
+        try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+        _ = ProcessCommandRunner().run("/usr/bin/tar", ["-xzf", archiveURL.path, "-C", extractDir.path])
+
+        let sysInfo = (try? String(contentsOf: extractDir.appendingPathComponent("system-info.txt"), encoding: .utf8)) ?? ""
+        let unified = (try? String(contentsOf: extractDir.appendingPathComponent("unified-logs-30m.txt"), encoding: .utf8)) ?? ""
+        let statusJsonData = (try? Data(contentsOf: extractDir.appendingPathComponent("status.json"))) ?? Data()
+        let statusValidJson = (try? JSONSerialization.jsonObject(with: statusJsonData)) != nil
+
+        check("exportSanitizedDiagnostics automatically redacts hostnames, user paths, and LAN IPs across bundle artifacts while keeping valid status.json",
+              sysInfo.contains("Darwin <HOST> 24.6.0")
+              && !sysInfo.contains("studio-box.local")
+              && unified.contains("<PRIVATE_IP>")
+              && unified.contains("/Users/<USER>/Desktop")
+              && !unified.contains("192.168.10.25")
+              && !unified.contains("charlie")
+              && !unified.contains("studio-box.local")
+              && statusValidJson)
+    }
+
     static func main() {
         let fm = FileManager.default
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("garnet-core-tests-\(UUID().uuidString)")
@@ -6565,6 +6702,7 @@ struct GarnetCoreTestsRunner {
             try runInstallerAtomicityRollbackAndModeDetectionTests(tempRoot: tempRoot)
             try runBootKCUpgradeGuardTests(tempRoot: tempRoot)
             try runESPFreeSpacePreflightTests(tempRoot: tempRoot)
+            try runCrashReportRedactionTests(tempRoot: tempRoot)
             runWatchdogTests(tempRoot: tempRoot)
             try runVideoToolboxLaunchTests(tempRoot: tempRoot) { name, result in check(name, result) }
             try runHardwareVideoSelfcheckTests(tempRoot: tempRoot) { name, result in check(name, result) }
