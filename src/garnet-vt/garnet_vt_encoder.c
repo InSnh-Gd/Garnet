@@ -83,6 +83,7 @@ struct encoder {
     CVPixelBufferRef quarantinedPixels[GARNET_VT_INFLIGHT_SLOTS];
     VkExtent2D extent;
     VkExtent2D codedExtent;
+    VkExtent2D maxCodedExtent;
     VkFormat inputFormat;
     CMTime frameDuration;
     CMTime lastKeyPts;
@@ -98,6 +99,8 @@ struct encoder {
     bool hasMaxFrameDelay;
     bool hasLastKeyPts;
     bool fullRange;
+    bool supports444_8;
+    bool supports444_10;
     bool emitting;
     bool padded;
     bool poisoned;
@@ -667,7 +670,10 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
     struct encoder *state = *encoder_storage(object);
     if (!state || !key || !value) return kVTParameterErr;
     if (CFEqual(key, kVTCompressionPropertyKey_EncoderID) ||
-        CFEqual(key, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder))
+        CFEqual(key, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder) ||
+        CFEqual(key, CFSTR("MaxPixelsPerSecond")) ||
+        CFEqual(key, CFSTR("SupportedMaxPixelsPerSecond")) ||
+        CFEqual(key, CFSTR("Supports444Encode")))
         return kVTPropertyReadOnlyErr;
 
     const bool isAvg = CFEqual(key, kVTCompressionPropertyKey_AverageBitRate);
@@ -761,11 +767,18 @@ static OSStatus set_encoder_property(CMBaseObjectRef object, CFStringRef key, CF
             (!CFEqual(value, kVTH264EntropyMode_CABAC) && !CFEqual(value, kVTH264EntropyMode_CAVLC)))
             return kVTParameterErr;
     } else if (isProfile) {
-        struct garnet_vt_profile_level parsed;
-        const bool ok8 = parse_cf_profile_level(state->codec, 8, value, &parsed);
+        struct garnet_vt_profile_level parsed8 = {0};
+        struct garnet_vt_profile_level parsed10 = {0};
+        const bool ok8 = parse_cf_profile_level(state->codec, 8, value, &parsed8);
         const bool ok10 = state->codec != kCMVideoCodecType_H264 &&
-                          parse_cf_profile_level(state->codec, 10, value, &parsed);
+                          parse_cf_profile_level(state->codec, 10, value, &parsed10);
         if (!ok8 && !ok10) return kVTParameterErr;
+        const bool wants444_8 = ok8 && parsed8.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR;
+        const bool wants444_10 = ok10 && parsed10.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR;
+        if ((wants444_8 || wants444_10) &&
+            !((wants444_8 && state->supports444_8) || (wants444_10 && state->supports444_10))) {
+            return kVTPropertyNotSupportedErr;
+        }
     } else if (isColor) {
         if (!read_color_code_point(key, value, NULL, NULL)) return kVTParameterErr;
     }
@@ -857,9 +870,18 @@ static OSStatus copy_encoder_property(CMBaseObjectRef object, CFStringRef key, C
     if (!state || !key) return kVTParameterErr;
     pthread_mutex_lock(&state->lock);
     CFTypeRef value = CFDictionaryGetValue(state->properties, key);
+    bool owned = false;
     if (CFEqual(key, kVTCompressionPropertyKey_EncoderID)) value = encoder_identifier(state->codec);
     else if (CFEqual(key, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder)) value = kCFBooleanTrue;
-    else if (!value && CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) {
+    else if (CFEqual(key, CFSTR("MaxPixelsPerSecond")) || CFEqual(key, CFSTR("SupportedMaxPixelsPerSecond"))) {
+        const int64_t rate = (int64_t)garnet_vt_max_pixels_per_second(state->maxCodedExtent, (uint32_t)state->codec, true);
+        if (rate > 0) {
+            value = CFNumberCreate(NULL, kCFNumberSInt64Type, &rate);
+            owned = (value != NULL);
+        }
+    } else if (CFEqual(key, CFSTR("Supports444Encode"))) {
+        value = (state->supports444_8 || state->supports444_10) ? kCFBooleanTrue : kCFBooleanFalse;
+    } else if (!value && CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) {
         const bool enabled = state->video.handle ? state->reorder.enabled
                                                  : garnet_vt_reorder_codec_supported(state->codec);
         value = enabled ? kCFBooleanTrue : kCFBooleanFalse;
@@ -867,7 +889,8 @@ static OSStatus copy_encoder_property(CMBaseObjectRef object, CFStringRef key, C
                           CFEqual(key, CFSTR("PreserveAlphaChannel")))) {
         value = garnet_vt_preserve_alpha_default(false, false) ? kCFBooleanTrue : kCFBooleanFalse;
     }
-    if (value && out) *(CFTypeRef *)out = CFRetain(value);
+    if (value && out) *(CFTypeRef *)out = owned ? value : CFRetain(value);
+    else if (value && owned) CFRelease(value);
     pthread_mutex_unlock(&state->lock);
     return value ? noErr : kVTPropertyNotSupportedErr;
 }
@@ -888,6 +911,7 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
         .h265Level = STD_VIDEO_H265_LEVEL_IDC_INVALID,
         .av1Profile = STD_VIDEO_AV1_PROFILE_MAIN,
         .av1Level = STD_VIDEO_AV1_LEVEL_INVALID,
+        .chroma = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
         .autoLevel = true,
     };
     if (profileLevel && !parse_cf_profile_level(state->codec, depth, profileLevel, &parsedLevel)) {
@@ -898,9 +922,15 @@ static VkResult create_encode_session(struct encoder *state, VkFormat input, uin
             return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
         }
     }
+    const VkVideoChromaSubsamplingFlagsKHR chroma =
+        parsedLevel.chroma ? parsedLevel.chroma : VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR;
+    if (chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR) {
+        const bool hwSupports444 = (depth == 10u) ? state->supports444_10 : state->supports444_8;
+        if (!hwSupports444) return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+    }
     const StdVideoH264ProfileIdc profileId = av1 || hevc ? STD_VIDEO_H264_PROFILE_IDC_HIGH : parsedLevel.h264Profile;
     VkResult result = garnet_vt_init_profile(&state->profile, state->codec, VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
-                                            VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, depth, profileId, false);
+                                            chroma, depth, profileId, false);
     if (result != VK_SUCCESS) return result;
     const CFTypeRef lowLatency = CFDictionaryGetValue(state->properties, kVTVideoEncoderSpecification_EnableLowLatencyRateControl);
     const CFTypeRef realTime = CFDictionaryGetValue(state->properties, kVTCompressionPropertyKey_RealTime);
@@ -1641,6 +1671,9 @@ static OSStatus encoder_properties(CMBaseObjectRef object, CFDictionaryRef *prop
         CFSTR("BaseLayerFrameRate"),
         kVTCompressionPropertyKey_EncoderID,
         kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+        CFSTR("MaxPixelsPerSecond"),
+        CFSTR("SupportedMaxPixelsPerSecond"),
+        CFSTR("Supports444Encode"),
         kVTCompressionPropertyKey_RealTime,
         kVTCompressionPropertyKey_AllowFrameReordering,
         kVTCompressionPropertyKey_ProfileLevel,
@@ -1655,7 +1688,7 @@ static OSStatus encoder_properties(CMBaseObjectRef object, CFDictionaryRef *prop
     const void *values[] = {
         rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry,
         rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry, rwEntry,
-        roEntry, roEntry,
+        roEntry, roEntry, roEntry, roEntry, roEntry,
         createEntry, createEntry, createEntry, createEntry, createEntry, createEntry, createEntry, createEntry,
         createEntry, createEntry,
     };
@@ -1699,10 +1732,6 @@ _Alignas(8) static const struct {
 static const struct { CMBaseVTable base; const struct encoder_class *encoder; } encoderTable = {
     .base.baseClass = &baseClass.value, .encoder = &encoderClass.value };
 
-static bool supports_encoder(const struct garnet_video_device *device, FourCharCode codec) {
-    return query_encoder_capabilities(device, codec, NULL);
-}
-
 static OSStatus create_encoder(FourCharCode codec, CFAllocatorRef allocator, CMBaseObjectRef *object) {
     if (codec != kCMVideoCodecType_H264 && codec != kCMVideoCodecType_HEVC && codec != kCMVideoCodecType_AV1) return kVTParameterErr;
     if (!garnet_vt_video_allowed_refresh()) return kVTVideoEncoderNotAvailableNowErr;
@@ -1726,8 +1755,14 @@ static OSStatus create_encoder(FourCharCode codec, CFAllocatorRef allocator, CMB
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT };
     VkPhysicalDeviceProperties2 properties = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &host };
     if (query) query(device->physicalDevice, &properties);
-    if (supports_encoder(device, codec) && garnet_vt_import_size(1, host.minImportedHostPointerAlignment) &&
+    VkVideoCapabilitiesKHR encCaps = {0};
+    if (query_encoder_capabilities(device, codec, &encCaps) &&
+        garnet_vt_import_size(1, host.minImportedHostPointerAlignment) &&
         device->getDeviceProcAddr(device->device, "vkDestroyQueryPool")) {
+        state->maxCodedExtent = encCaps.maxCodedExtent;
+        state->supports444_8 = garnet_vt_probe_encode_444_support(device, (uint32_t)codec, 8u);
+        state->supports444_10 = (codec != kCMVideoCodecType_H264) &&
+                                garnet_vt_probe_encode_444_support(device, (uint32_t)codec, 10u);
         state->imports.instance = device->instance;
         state->imports.physicalDevice = device->physicalDevice;
         state->imports.device = device->device;

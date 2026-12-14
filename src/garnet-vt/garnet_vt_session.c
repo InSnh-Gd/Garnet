@@ -50,16 +50,25 @@ VkResult garnet_vt_init_profile(struct garnet_vt_profile *profile, uint32_t four
         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
     const bool encode = direction == VK_QUEUE_VIDEO_ENCODE_BIT_KHR;
     const bool allow12Bit = (fourcc == 'av01' && !encode);
-    if (protectedContent || chroma != VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR ||
+    const bool is420 = chroma == VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR;
+    const bool is444 = chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR;
+    if (protectedContent || (!is420 && !is444) ||
         (bitDepth != 8 && bitDepth != 10 && (!allow12Bit || bitDepth != 12)))
         return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
 
     VkVideoCodecOperationFlagBitsKHR operation;
     switch (fourcc) {
     case 'avc1':
-        if (bitDepth != 8 || (avcProfile != STD_VIDEO_H264_PROFILE_IDC_BASELINE &&
-                              avcProfile != STD_VIDEO_H264_PROFILE_IDC_MAIN && avcProfile != STD_VIDEO_H264_PROFILE_IDC_HIGH))
+        if (bitDepth != 8)
             return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+        if (is444) {
+            if (avcProfile != STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE)
+                return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+        } else if (avcProfile != STD_VIDEO_H264_PROFILE_IDC_BASELINE &&
+                   avcProfile != STD_VIDEO_H264_PROFILE_IDC_MAIN &&
+                   avcProfile != STD_VIDEO_H264_PROFILE_IDC_HIGH) {
+            return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
+        }
         if (encode) {
             operation = VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR;
             profile->codec.encodeH264 = (VkVideoEncodeH264ProfileInfoKHR){
@@ -72,7 +81,9 @@ VkResult garnet_vt_init_profile(struct garnet_vt_profile *profile, uint32_t four
         }
         break;
     case 'hvc1': {
-        const StdVideoH265ProfileIdc hevcProfile = bitDepth == 8 ? STD_VIDEO_H265_PROFILE_IDC_MAIN : STD_VIDEO_H265_PROFILE_IDC_MAIN_10;
+        const StdVideoH265ProfileIdc hevcProfile = is444
+            ? STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS
+            : (bitDepth == 8 ? STD_VIDEO_H265_PROFILE_IDC_MAIN : STD_VIDEO_H265_PROFILE_IDC_MAIN_10);
         if (encode) {
             operation = VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR;
             profile->codec.encodeH265 = (VkVideoEncodeH265ProfileInfoKHR){
@@ -88,16 +99,19 @@ VkResult garnet_vt_init_profile(struct garnet_vt_profile *profile, uint32_t four
         if (encode) {
             operation = VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR;
             profile->codec.encodeAV1 = (VkVideoEncodeAV1ProfileInfoKHR){
-                .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR, .stdProfile = STD_VIDEO_AV1_PROFILE_MAIN };
+                .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_PROFILE_INFO_KHR,
+                .stdProfile = is444 ? STD_VIDEO_AV1_PROFILE_HIGH : STD_VIDEO_AV1_PROFILE_MAIN };
         } else {
             operation = VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR;
             profile->codec.decodeAV1 = (VkVideoDecodeAV1ProfileInfoKHR){
                 .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_PROFILE_INFO_KHR,
-                .stdProfile = bitDepth == 12 ? STD_VIDEO_AV1_PROFILE_PROFESSIONAL : STD_VIDEO_AV1_PROFILE_MAIN };
+                .stdProfile = bitDepth == 12 ? STD_VIDEO_AV1_PROFILE_PROFESSIONAL
+                            : is444          ? STD_VIDEO_AV1_PROFILE_HIGH
+                                             : STD_VIDEO_AV1_PROFILE_MAIN };
         }
         break;
     case 'vp09':
-        if (encode) return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
+        if (encode || is444) return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
         operation = VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
         profile->codec.decodeVP9 = (VkVideoDecodeVP9ProfileInfoKHR){
             .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_VP9_PROFILE_INFO_KHR,
@@ -133,6 +147,7 @@ bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const cha
         .h265Level = STD_VIDEO_H265_LEVEL_IDC_INVALID,
         .av1Profile = STD_VIDEO_AV1_PROFILE_INVALID,
         .av1Level = STD_VIDEO_AV1_LEVEL_INVALID,
+        .chroma = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
     };
     const char *levelStr = NULL;
     if (fourcc == 'avc1') {
@@ -144,6 +159,9 @@ bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const cha
             out->h264Constrained = true;
         } else if (match_prefix(value, "H264_Main_", &levelStr)) {
             out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_MAIN;
+        } else if (match_prefix(value, "H264_High444_", &levelStr)) {
+            out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE;
+            out->chroma = VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR;
         } else if (match_prefix(value, "H264_High_", &levelStr)) {
             out->h264Profile = STD_VIDEO_H264_PROFILE_IDC_HIGH;
         } else if (match_prefix(value, "H264_ConstrainedHigh_", &levelStr)) {
@@ -177,7 +195,15 @@ bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const cha
         return false;
     }
     if (fourcc == 'hvc1') {
-        if (match_prefix(value, "HEVC_Main_", &levelStr)) {
+        if (match_prefix(value, "HEVC_Main44410_", &levelStr)) {
+            if (bitDepth != 10) return false;
+            out->h265Profile = STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS;
+            out->chroma = VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR;
+        } else if (match_prefix(value, "HEVC_Main444_", &levelStr)) {
+            if (bitDepth != 8) return false;
+            out->h265Profile = STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS;
+            out->chroma = VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR;
+        } else if (match_prefix(value, "HEVC_Main_", &levelStr)) {
             if (bitDepth != 8) return false;
             out->h265Profile = STD_VIDEO_H265_PROFILE_IDC_MAIN;
         } else if (match_prefix(value, "HEVC_Main10_", &levelStr)) {
@@ -219,6 +245,9 @@ bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const cha
         } else if (match_prefix(value, "AV1_Main10_", &levelStr)) {
             if (bitDepth != 10) return false;
             out->av1Profile = STD_VIDEO_AV1_PROFILE_MAIN;
+        } else if (match_prefix(value, "AV1_High_", &levelStr)) {
+            out->av1Profile = STD_VIDEO_AV1_PROFILE_HIGH;
+            out->chroma = VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR;
         } else {
             return false;
         }
@@ -249,6 +278,54 @@ bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const cha
         return false;
     }
     return false;
+}
+
+uint64_t garnet_vt_max_pixels_per_second(VkExtent2D maxCodedExtent, uint32_t fourcc, bool isEncode) {
+    if (!maxCodedExtent.width || !maxCodedExtent.height) return 0ull;
+    if (isEncode) {
+        if (fourcc != 'avc1' && fourcc != 'hvc1' && fourcc != 'av01') return 0ull;
+    } else {
+        if (fourcc != 'avc1' && fourcc != 'hvc1' && fourcc != 'av01' && fourcc != 'vp09') return 0ull;
+    }
+    const uint64_t framePixels = (uint64_t)maxCodedExtent.width * (uint64_t)maxCodedExtent.height;
+    /* Up to 4K max coded extent rates at 60 fps; 8K-class extents rate at 30 fps. */
+    const uint64_t refFps = (framePixels <= (4096ull * 2304ull)) ? 60ull : 30ull;
+    if (framePixels > UINT64_MAX / refFps) return UINT64_MAX;
+    return framePixels * refFps;
+}
+
+bool garnet_vt_probe_encode_444_support(const struct garnet_video_device *device, uint32_t fourcc,
+                                        uint32_t bitDepth) {
+    if (!device || !device->instance || !device->physicalDevice || !device->getInstanceProcAddr)
+        return false;
+    const StdVideoH264ProfileIdc avcProfile = (fourcc == 'avc1')
+        ? STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE
+        : STD_VIDEO_H264_PROFILE_IDC_INVALID;
+    struct garnet_vt_profile profile;
+    if (garnet_vt_init_profile(&profile, fourcc, VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
+                               VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR, bitDepth,
+                               avcProfile, false) != VK_SUCCESS) {
+        return false;
+    }
+    PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR query =
+        (PFN_vkGetPhysicalDeviceVideoCapabilitiesKHR)device->getInstanceProcAddr(
+            device->instance, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
+    if (!query) return false;
+    VkVideoEncodeH264CapabilitiesKHR avcCaps = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_CAPABILITIES_KHR };
+    VkVideoEncodeH265CapabilitiesKHR hevcCaps = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_CAPABILITIES_KHR };
+    VkVideoEncodeAV1CapabilitiesKHR av1Caps = { .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_AV1_CAPABILITIES_KHR };
+    VkVideoEncodeCapabilitiesKHR encodeCaps = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_CAPABILITIES_KHR,
+        .pNext = fourcc == 'av01' ? (void *)&av1Caps
+               : fourcc == 'hvc1' ? (void *)&hevcCaps
+                                  : (void *)&avcCaps,
+    };
+    VkVideoCapabilitiesKHR caps = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
+        .pNext = &encodeCaps,
+    };
+    if (query(device->physicalDevice, &profile.info, &caps) != VK_SUCCESS) return false;
+    return caps.maxCodedExtent.width > 0u && caps.maxCodedExtent.height > 0u;
 }
 
 int32_t garnet_vt_quality_to_qp(double quality, int32_t minQp, int32_t maxQp) {

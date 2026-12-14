@@ -1,5 +1,6 @@
 #pragma once
 
+#include "garnet_vt_images.h"
 #include "garnet_vt_session.h"
 
 #define GARNET_VT_H265_MAX_VPS 8u
@@ -80,6 +81,24 @@ const StdVideoH265PictureParameterSet *garnet_vt_h265_find_pps(
     const struct garnet_vt_h265_parameters *parameters, uint8_t ppsId);
 VkResult garnet_vt_h265_decode_session(const struct garnet_video_device *device,
                                       const struct garnet_vt_h265_parameters *parameters, struct garnet_vt_session *session);
+void garnet_vt_h265_copy_parameters(struct garnet_vt_h265_parameters *dst,
+                                    const struct garnet_vt_h265_parameters *src);
+VkExtent2D garnet_vt_h265_sps_coded_extent(const StdVideoH265SequenceParameterSet *sps);
+VkExtent2D garnet_vt_h265_sps_visible_extent(const StdVideoH265SequenceParameterSet *sps);
+bool garnet_vt_h265_needs_session_resize(VkExtent2D currentCoded, uint32_t currentBitDepth,
+                                         const struct garnet_vt_h265_parameters *nextParams,
+                                         VkExtent2D *outCoded, VkExtent2D *outVisible,
+                                         uint32_t *outLayers);
+VkResult garnet_vt_h265_resize_session(const struct garnet_video_device *device,
+                                       const struct garnet_vt_profile *profile,
+                                       const struct garnet_vt_h265_parameters *nextParams,
+                                       VkFormat pixelFormat,
+                                       struct garnet_vt_h265_parameters *parameters,
+                                       struct garnet_vt_session *session,
+                                       struct garnet_vt_dpb_image *dpb,
+                                       struct garnet_vt_h265_dpb *hevcDpb,
+                                       VkExtent2D *codedOut,
+                                       bool *initializedDpb);
 struct garnet_vt_h265_native_plan {
     const StdVideoH265SequenceParameterSet *sps;
     const StdVideoH265PictureParameterSet *pps;

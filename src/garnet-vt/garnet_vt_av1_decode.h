@@ -39,6 +39,8 @@ struct garnet_vt_av1_tu_result {
     VkExtent2D outputExtent;
     bool requiresSessionResize;
     bool keyReset;
+    bool hasFilmGrain;
+    StdVideoAV1FilmGrain filmGrain;
 };
 
 typedef VkResult (*garnet_vt_av1_flush_fn)(void *context);
@@ -84,8 +86,18 @@ struct garnet_vt_av1_native_plan {
     uint32_t sequenceHeight;
     bool hasCdef;
     bool hasRestoration;
+    bool hasFilmGrain;
+    StdVideoAV1FilmGrain filmGrain;
     struct garnet_vt_av1_dpb nextDpb;
 };
+
+#define GARNET_VT_AV1_FILM_GRAIN_META_BYTES 168u
+
+/* Packs parsed AV1 film grain synthesis parameters into a fixed 168-byte binary blob
+ * suitable for CVPixelBuffer attachment propagation. */
+bool garnet_vt_av1_pack_film_grain_meta(const StdVideoAV1FilmGrain *grain,
+                                        uint8_t out[GARNET_VT_AV1_FILM_GRAIN_META_BYTES],
+                                        size_t *outBytes);
 
 #define GARNET_VT_AV1_MAX_TU_PLANS 8u
 

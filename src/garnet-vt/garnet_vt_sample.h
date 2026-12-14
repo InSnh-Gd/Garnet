@@ -9,6 +9,8 @@
 
 VkResult garnet_vt_create_h264_decode_session(const struct garnet_video_device *device, CMVideoFormatDescriptionRef format,
                                               struct garnet_vt_h264_parameters *parameters, struct garnet_vt_session *session);
+VkResult garnet_vt_parse_h265_format_parameters(CMVideoFormatDescriptionRef format,
+                                                struct garnet_vt_h265_parameters *parameters);
 VkResult garnet_vt_create_h265_decode_session(const struct garnet_video_device *device, CMVideoFormatDescriptionRef format,
                                               struct garnet_vt_h265_parameters *parameters, struct garnet_vt_session *session);
 VkResult garnet_vt_create_av1_decode_session(const struct garnet_video_device *device, CMVideoFormatDescriptionRef format,

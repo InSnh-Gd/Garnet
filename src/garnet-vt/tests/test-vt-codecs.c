@@ -127,6 +127,7 @@ static struct {
     VkVideoEncodeAV1PredictionModeKHR lastEncAv1PredMode;
     VkVideoEncodeAV1RateControlGroupKHR lastEncAv1RateGroup;
     int32_t lastEncAv1RefSlots[VK_MAX_VIDEO_AV1_REFERENCES_PER_FRAME_KHR];
+    bool reject444Caps;
 } mock;
 
 static void mock_reset(void) {
@@ -137,6 +138,8 @@ static void mock_reset(void) {
 static VKAPI_ATTR VkResult VKAPI_CALL mock_get_video_caps(VkPhysicalDevice pd, const VkVideoProfileInfoKHR *profile,
                                                           VkVideoCapabilitiesKHR *caps) {
     (void)pd;
+    if (mock.reject444Caps && profile && profile->chromaSubsampling == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR)
+        return VK_ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR;
     caps->minBitstreamBufferOffsetAlignment = 128;
     caps->minBitstreamBufferSizeAlignment = 256;
     caps->pictureAccessGranularity = (VkExtent2D){16, 16};
@@ -3067,6 +3070,311 @@ static void test_presubmit_failure_dpb_mutation_matrix(void) {
         assert(av1Dpb.map[i] == UINT8_MAX && av1Dpb.mirrorMap[i] == UINT8_MAX);
 }
 
+static size_t build_av1_seq_obu_fg(uint8_t *out, size_t cap, uint32_t width, uint32_t height,
+                                   bool filmGrainPresent, uint8_t *payloadOut, size_t *payloadLenOut) {
+    struct bit_writer w = {0};
+    bw_put(&w, 0, 3); /* Main profile */
+    bw_put(&w, 0, 1); /* still_picture */
+    bw_put(&w, 0, 1); /* reduced_still_picture_header */
+    bw_put(&w, 0, 1); /* timing_info_present_flag */
+    bw_put(&w, 0, 1); /* initial_display_delay_present_flag */
+    bw_put(&w, 0, 5); /* operating_points_cnt_minus_1 */
+    bw_put(&w, 0, 12); /* operating_point_idc[0] */
+    bw_put(&w, 8, 5); /* seq_level_idx = 4.0 */
+    bw_put(&w, 0, 1); /* seq_tier = 0 */
+    bw_put(&w, 13, 4); /* frame_width_bits_minus_1 = 13 */
+    bw_put(&w, 12, 4); /* frame_height_bits_minus_1 = 12 */
+    bw_put(&w, width - 1u, 14);
+    bw_put(&w, height - 1u, 13);
+    bw_put(&w, 0, 1); /* frame_id_numbers_present_flag */
+    bw_put(&w, 0, 1); /* use_128x128_superblock */
+    bw_put(&w, 0, 1); /* enable_filter_intra */
+    bw_put(&w, 0, 1); /* enable_intra_edge_filter */
+    bw_put(&w, 0, 1); /* enable_interintra_compound */
+    bw_put(&w, 0, 1); /* enable_masked_compound */
+    bw_put(&w, 0, 1); /* enable_warped_motion */
+    bw_put(&w, 0, 1); /* enable_dual_filter */
+    bw_put(&w, 1, 1); /* enable_order_hint */
+    bw_put(&w, 0, 1); /* enable_jnt_comp */
+    bw_put(&w, 0, 1); /* enable_ref_frame_mvs */
+    bw_put(&w, 1, 1); /* seq_choose_screen_content_tools */
+    bw_put(&w, 1, 1); /* seq_choose_integer_mv */
+    bw_put(&w, 7, 3); /* order_hint_bits_minus_1 = 7 */
+    bw_put(&w, 0, 1); /* enable_superres */
+    bw_put(&w, 0, 1); /* enable_cdef */
+    bw_put(&w, 0, 1); /* enable_restoration */
+    bw_put(&w, 0, 1); /* high_bitdepth = 0 */
+    bw_put(&w, 0, 1); /* mono_chrome = 0 */
+    bw_put(&w, 0, 1); /* color_description_present_flag = 0 */
+    bw_put(&w, 0, 1); /* color_range = 0 */
+    bw_put(&w, 0, 2); /* chroma_sample_position = 0 */
+    bw_put(&w, 0, 1); /* separate_uv_delta_q = 0 */
+    bw_put(&w, filmGrainPresent ? 1u : 0u, 1); /* film_grain_params_present */
+    bw_rbsp_trailing(&w);
+    const size_t pLen = w.bits / 8;
+    assert(pLen < 128 && pLen + 2 <= cap);
+    out[0] = (1u << 3) | 0x02u;
+    out[1] = (uint8_t)pLen;
+    memcpy(out + 2, w.data, pLen);
+    if (payloadOut) memcpy(payloadOut, w.data, pLen);
+    if (payloadLenOut) *payloadLenOut = pLen;
+    return pLen + 2;
+}
+
+static size_t build_av1_keyframe_obu_with_grain(uint8_t *out, size_t cap, uint32_t width, uint32_t height,
+                                                uint16_t seed) {
+    struct bit_writer w = {0};
+    bw_put(&w, 0, 1); /* show_existing_frame = 0 */
+    bw_put(&w, 0, 2); /* KEY_FRAME */
+    bw_put(&w, 1, 1); /* show_frame = 1 */
+    bw_put(&w, 0, 1); /* disable_cdf_update */
+    bw_put(&w, 0, 1); /* allow_screen_content_tools */
+    bw_put(&w, 0, 1); /* frame_size_override_flag */
+    bw_put(&w, 0, 8); /* order_hint */
+    bw_put(&w, 0, 1); /* render_and_frame_size_different */
+    bw_put(&w, 0, 1); /* disable_frame_end_update_cdf */
+    /* tiles: uniform = 1, 1x1 */
+    bw_put(&w, 1, 1);
+    const unsigned across = (width + 63u) / 64u, down = (height + 63u) / 64u;
+    if (across > 1) bw_put(&w, 0, 1);
+    if (down > 1) bw_put(&w, 0, 1);
+    /* quant */
+    bw_put(&w, 100, 8);
+    bw_put(&w, 0, 1); bw_put(&w, 0, 1); bw_put(&w, 0, 1);
+    bw_put(&w, 0, 1); /* using_qmatrix */
+    bw_put(&w, 0, 1); /* segmentation_enabled */
+    bw_put(&w, 0, 1); /* delta_q_present */
+    /* loop filter */
+    bw_put(&w, 0, 6); bw_put(&w, 0, 6);
+    bw_put(&w, 0, 3); /* sharpness */
+    bw_put(&w, 0, 1); /* loop_filter_delta_enabled */
+    bw_put(&w, 0, 1); /* tx_mode */
+    bw_put(&w, 0, 1); /* reduced_tx_set */
+    /* film_grain_params() */
+    bw_put(&w, 1, 1); /* apply_grain = 1 */
+    bw_put(&w, seed, 16); /* grain_seed */
+    /* update_grain is implicitly 1 for KEY_FRAME */
+    bw_put(&w, 2, 4); /* num_y_points = 2 */
+    bw_put(&w, 16, 8); bw_put(&w, 40, 8); /* point_y[0] */
+    bw_put(&w, 128, 8); bw_put(&w, 96, 8); /* point_y[1] */
+    bw_put(&w, 1, 1); /* chroma_scaling_from_luma = 1 */
+    bw_put(&w, 2, 2); /* grain_scaling_minus_8 = 2 */
+    bw_put(&w, 1, 2); /* ar_coeff_lag = 1 (2*1*(1+1) = 4 luma coeffs, 5 chroma coeffs each) */
+    for (unsigned i = 0; i < 4; ++i) bw_put(&w, 10u + i, 8); /* ar_coeffs_y_plus_128 */
+    for (unsigned i = 0; i < 5; ++i) bw_put(&w, 20u + i, 8); /* ar_coeffs_cb_plus_128 */
+    for (unsigned i = 0; i < 5; ++i) bw_put(&w, 30u + i, 8); /* ar_coeffs_cr_plus_128 */
+    bw_put(&w, 1, 2); /* ar_coeff_shift_minus_6 = 1 */
+    bw_put(&w, 2, 2); /* grain_scale_shift = 2 */
+    bw_put(&w, 1, 1); /* overlap_flag = 1 */
+    bw_put(&w, 1, 1); /* clip_to_restricted_range = 1 */
+    while (w.bits & 7u) bw_put(&w, 0, 1);
+    /* append 2 tile bytes */
+    bw_put(&w, 0xaa, 8);
+    bw_put(&w, 0xbb, 8);
+    const size_t pLen = w.bits / 8;
+    assert(pLen < 128 && pLen + 2 <= cap);
+    out[0] = (6u << 3) | 0x02u; /* OBU_FRAME + has_size */
+    out[1] = (uint8_t)pLen;
+    memcpy(out + 2, w.data, pLen);
+    return pLen + 2;
+}
+
+static void test_screen_sharing_444_av1_grain_and_hevc_resize(void) {
+    /* 1. Screen Sharing pixel-rate query helper. */
+    const uint64_t dec8k = garnet_vt_max_pixels_per_second((VkExtent2D){8192, 4352}, 'hvc1', false);
+    assert(dec8k == 8192ull * 4352ull * 30ull);
+    const uint64_t enc4k = garnet_vt_max_pixels_per_second((VkExtent2D){3840, 2160}, 'hvc1', true);
+    assert(enc4k == 3840ull * 2160ull * 60ull);
+    assert(garnet_vt_max_pixels_per_second((VkExtent2D){0, 0}, 'avc1', false) == 0ull);
+    assert(garnet_vt_max_pixels_per_second((VkExtent2D){0, 0}, 'av01', true) == 0ull);
+    assert(garnet_vt_max_pixels_per_second((VkExtent2D){1920, 1080}, 'XXXX', false) == 0ull);
+    assert(garnet_vt_max_pixels_per_second((VkExtent2D){1920, 1080}, 'vp09', false) == 1920ull * 1080ull * 60ull);
+    assert(garnet_vt_max_pixels_per_second((VkExtent2D){1920, 1080}, 'vp09', true) == 0ull);
+
+    /* 2. 4:4:4 encode profile parsing + honest hardware-gated capability probe. */
+    struct garnet_vt_profile_level lvl = {0};
+    assert(garnet_vt_parse_profile_level('avc1', 8, "H264_High444_AutoLevel", &lvl));
+    assert(lvl.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           lvl.h264Profile == STD_VIDEO_H264_PROFILE_IDC_HIGH_444_PREDICTIVE && lvl.autoLevel);
+    assert(garnet_vt_parse_profile_level('avc1', 8, "H264_High444_4_1", &lvl));
+    assert(lvl.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           lvl.h264Level == STD_VIDEO_H264_LEVEL_IDC_4_1 && !lvl.autoLevel);
+    assert(!garnet_vt_parse_profile_level('avc1', 10, "H264_High444_AutoLevel", &lvl));
+
+    assert(garnet_vt_parse_profile_level('hvc1', 8, "HEVC_Main444_AutoLevel", &lvl));
+    assert(lvl.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           lvl.h265Profile == STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS);
+    assert(!garnet_vt_parse_profile_level('hvc1', 10, "HEVC_Main444_AutoLevel", &lvl));
+    assert(garnet_vt_parse_profile_level('hvc1', 10, "HEVC_Main44410_AutoLevel", &lvl));
+    assert(lvl.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           lvl.h265Profile == STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS);
+    assert(!garnet_vt_parse_profile_level('hvc1', 8, "HEVC_Main44410_AutoLevel", &lvl));
+
+    assert(garnet_vt_parse_profile_level('av01', 8, "AV1_High_AutoLevel", &lvl));
+    assert(lvl.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           lvl.av1Profile == STD_VIDEO_AV1_PROFILE_HIGH);
+    assert(garnet_vt_parse_profile_level('av01', 10, "AV1_High_5_1", &lvl));
+    assert(lvl.chroma == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           lvl.av1Level == STD_VIDEO_AV1_LEVEL_5_1);
+
+    struct garnet_vt_profile prof444 = {0};
+    assert(garnet_vt_init_profile(&prof444, 'hvc1', VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
+                                  VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR, 10,
+                                  STD_VIDEO_H264_PROFILE_IDC_INVALID, false) == VK_SUCCESS);
+    assert(prof444.info.chromaSubsampling == VK_VIDEO_CHROMA_SUBSAMPLING_444_BIT_KHR &&
+           prof444.codec.encodeH265.stdProfileIdc == STD_VIDEO_H265_PROFILE_IDC_FORMAT_RANGE_EXTENSIONS);
+
+    mock_reset();
+    const struct garnet_video_device dev = make_mock_device();
+    /* Fail closed when hardware reports 4:4:4 profile unsupported. */
+    mock.reject444Caps = true;
+    assert(!garnet_vt_probe_encode_444_support(&dev, 'avc1', 8));
+    assert(!garnet_vt_probe_encode_444_support(&dev, 'hvc1', 8));
+    assert(!garnet_vt_probe_encode_444_support(&dev, 'hvc1', 10));
+    assert(!garnet_vt_probe_encode_444_support(&dev, 'av01', 10));
+    /* Succeeds only when hardware caps query accepts the 4:4:4 profile. */
+    mock.reject444Caps = false;
+    assert(garnet_vt_probe_encode_444_support(&dev, 'avc1', 8));
+    assert(!garnet_vt_probe_encode_444_support(&dev, 'avc1', 10));
+    assert(garnet_vt_probe_encode_444_support(&dev, 'hvc1', 10));
+    assert(garnet_vt_probe_encode_444_support(&dev, 'av01', 8));
+    assert(!garnet_vt_probe_encode_444_support(NULL, 'hvc1', 8));
+
+    /* 3. AV1 film grain synthesis metadata plumbing (inspect + native planner + binary packing). */
+    uint8_t seqObu[64], seqPayload[64], fgFrameObu[128];
+    size_t seqPayloadLen = 0;
+    build_av1_seq_obu_fg(seqObu, sizeof(seqObu), 640, 360, true, seqPayload, &seqPayloadLen);
+    const size_t fgFrameLen = build_av1_keyframe_obu_with_grain(fgFrameObu, sizeof(fgFrameObu), 640, 360, 0x5A3Cu);
+    struct garnet_vt_av1_parameters av1Params;
+    assert(garnet_vt_av1_parse_sequence(&av1Params, seqPayload, seqPayloadLen) == VK_SUCCESS);
+    assert(av1Params.sequence.flags.film_grain_params_present == 1);
+
+    struct garnet_vt_av1_dpb av1Dpb = {0};
+    struct garnet_vt_av1_tu_result tuSummary = { .outputMirrorIndex = -1, .outputDpbSlot = -1 };
+    assert(garnet_vt_inspect_av1_tu(&av1Params, fgFrameObu, fgFrameLen, (VkExtent2D){640, 360},
+                                    &av1Dpb, &tuSummary) == VK_SUCCESS);
+    assert(tuSummary.hasFilmGrain);
+    assert(tuSummary.filmGrain.grain_seed == 0x5A3Cu);
+    assert(tuSummary.filmGrain.num_y_points == 2u);
+    assert(tuSummary.filmGrain.point_y_value[0] == 16u && tuSummary.filmGrain.point_y_scaling[0] == 40u);
+    assert(tuSummary.filmGrain.point_y_value[1] == 128u && tuSummary.filmGrain.point_y_scaling[1] == 96u);
+    assert(tuSummary.filmGrain.flags.chroma_scaling_from_luma == 1u);
+    assert(tuSummary.filmGrain.flags.overlap_flag == 1u);
+    assert(tuSummary.filmGrain.flags.clip_to_restricted_range == 1u);
+    assert(tuSummary.filmGrain.ar_coeff_lag == 1u && tuSummary.filmGrain.ar_coeffs_y_plus_128[3] == 13);
+
+    struct garnet_vt_av1_native_plan plans[2];
+    uint32_t planCount = 0;
+    assert(garnet_vt_av1_plan_tu(&av1Params, fgFrameObu, fgFrameLen, (VkExtent2D){640, 360},
+                                 &av1Dpb, plans, 2, &planCount, NULL) == VK_SUCCESS);
+    assert(planCount == 1u && plans[0].hasFilmGrain && plans[0].filmGrain.grain_seed == 0x5A3Cu);
+
+    uint8_t packedGrain[GARNET_VT_AV1_FILM_GRAIN_META_BYTES];
+    size_t packedBytes = 0;
+    assert(garnet_vt_av1_pack_film_grain_meta(&tuSummary.filmGrain, packedGrain, &packedBytes));
+    assert(packedBytes == GARNET_VT_AV1_FILM_GRAIN_META_BYTES);
+    assert(memcmp(packedGrain, "GFG1", 4) == 0);
+    assert(packedGrain[4] == (0x01u | 0x02u | 0x04u | 0x08u));
+    assert(packedGrain[5] == 0x3Cu && packedGrain[6] == 0x5Au);
+    assert(packedGrain[20] == 2u); /* num_y_points */
+    StdVideoAV1FilmGrain badGrain = tuSummary.filmGrain;
+    badGrain.num_y_points = STD_VIDEO_AV1_MAX_NUM_Y_POINTS + 1u;
+    assert(!garnet_vt_av1_pack_film_grain_meta(&badGrain, packedGrain, &packedBytes));
+
+    /* 4. HEVC BLA IRAP reset + LTR + mid-stream atomic resolution change with OOM rollback. */
+    mock_reset();
+    uint8_t vps0[128], spsSmall[256], ppsSmall[128];
+    const size_t vps0Len = build_hevc_vps(vps0, sizeof(vps0), 0, false);
+    const size_t spsSmallLen = build_hevc_sps(spsSmall, sizeof(spsSmall), 0, 0, 640, 360, 8, false, false, true, false);
+    const size_t ppsSmallLen = build_hevc_pps(ppsSmall, sizeof(ppsSmall), 0, 0, false);
+    const uint8_t *smallNals[3] = { vps0, spsSmall, ppsSmall };
+    const size_t smallLens[3] = { vps0Len, spsSmallLen, ppsSmallLen };
+
+    uint8_t spsBig[256], ppsBig[128], spsBig10[256];
+    const size_t spsBigLen = build_hevc_sps(spsBig, sizeof(spsBig), 0, 0, 1920, 1080, 8, false, false, true, false);
+    const size_t ppsBigLen = build_hevc_pps(ppsBig, sizeof(ppsBig), 0, 0, false);
+    const size_t spsBig10Len = build_hevc_sps(spsBig10, sizeof(spsBig10), 0, 0, 1920, 1080, 10, false, false, true, false);
+    const uint8_t *bigNals[3] = { vps0, spsBig, ppsBig };
+    const size_t bigLens[3] = { vps0Len, spsBigLen, ppsBigLen };
+    const uint8_t *big10Nals[3] = { vps0, spsBig10, ppsBig };
+    const size_t big10Lens[3] = { vps0Len, spsBig10Len, ppsBigLen };
+
+    struct garnet_vt_h265_parameters smallParams = {0}, bigParams = {0}, big10Params = {0};
+    assert(garnet_vt_h265_parameters_init(&smallParams, smallNals, smallLens) == VK_SUCCESS);
+    assert(garnet_vt_h265_parameters_init(&bigParams, bigNals, bigLens) == VK_SUCCESS);
+    assert(garnet_vt_h265_parameters_init(&big10Params, big10Nals, big10Lens) == VK_SUCCESS);
+
+    VkExtent2D nextCoded = {0}, nextVis = {0};
+    uint32_t nextLayers = 0;
+    assert(!garnet_vt_h265_needs_session_resize((VkExtent2D){640, 360}, 8, &smallParams, &nextCoded, &nextVis, &nextLayers));
+    assert(!garnet_vt_h265_needs_session_resize((VkExtent2D){640, 360}, 8, &big10Params, &nextCoded, &nextVis, &nextLayers));
+    assert(garnet_vt_h265_needs_session_resize((VkExtent2D){640, 360}, 8, &bigParams, &nextCoded, &nextVis, &nextLayers));
+    assert(nextCoded.width == 1920 && nextCoded.height == 1080 && nextVis.width == 1920 && nextVis.height == 1080);
+
+    struct garnet_vt_profile hevcProf = {0};
+    assert(garnet_vt_init_profile(&hevcProf, 'hvc1', VK_QUEUE_VIDEO_DECODE_BIT_KHR,
+                                  VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR, 8,
+                                  STD_VIDEO_H264_PROFILE_IDC_INVALID, false) == VK_SUCCESS);
+    struct garnet_vt_session hevcSession = {0};
+    struct garnet_vt_dpb_image hevcDpbImg = {0};
+    struct garnet_vt_h265_dpb hevcDpb = {0};
+    VkExtent2D activeCoded = {640, 360};
+    bool initDpb = true;
+    assert(garnet_vt_h265_decode_session(&dev, &smallParams, &hevcSession) == VK_SUCCESS);
+    assert(garnet_vt_create_dpb(&dev, &hevcProf.info, activeCoded, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                4, false, &hevcDpbImg) == VK_SUCCESS);
+
+    /* Verify BLA_W_LP (nalType=16) resets DPB cleanly after an IDR + P frame. */
+    uint8_t sliceBuf[128] = {0, 0, 0, 1};
+    const uint32_t off0 = 0;
+    struct garnet_vt_h265_native_plan hevcPlan = {0};
+    size_t slen = build_hevc_slice(sliceBuf + 4, sizeof(sliceBuf) - 4, 19, 0, 2, 0, false, false, 0, 0, 0, 0, false, false, 0);
+    assert(garnet_vt_h265_plan_frame(&smallParams, sliceBuf, 4 + slen, &off0, 1, &hevcDpb, &hevcPlan) == VK_SUCCESS);
+    hevcDpb = hevcPlan.nextDpb;
+    slen = build_hevc_slice(sliceBuf + 4, sizeof(sliceBuf) - 4, 1, 0, 1, 1, true, true, 0, 0, 0, 0, false, false, 0);
+    assert(garnet_vt_h265_plan_frame(&smallParams, sliceBuf, 4 + slen, &off0, 1, &hevcDpb, &hevcPlan) == VK_SUCCESS);
+    hevcDpb = hevcPlan.nextDpb;
+    assert(hevcDpb.active == 0x3u);
+    slen = build_hevc_slice(sliceBuf + 4, sizeof(sliceBuf) - 4, 16, 0, 2, 0, false, true, 0, 0, 0, 0, false, false, 0);
+    assert(garnet_vt_h265_plan_frame(&smallParams, sliceBuf, 4 + slen, &off0, 1, &hevcDpb, &hevcPlan) == VK_SUCCESS);
+    assert(hevcPlan.reset && hevcPlan.nextDpb.active == 0x1u);
+    hevcDpb = hevcPlan.nextDpb;
+
+    /* Inject DPB image OOM during mid-stream resize: old session/DPB must stay intact with zero leaks. */
+    const VkVideoSessionKHR origSession = hevcSession.handle;
+    const VkImage origDpbImg = hevcDpbImg.image;
+    mock.failCreateImageAt = mock.createImageCalls + 1;
+    assert(garnet_vt_h265_resize_session(&dev, &hevcProf, &bigParams, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                         &smallParams, &hevcSession, &hevcDpbImg, &hevcDpb,
+                                         &activeCoded, &initDpb) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(hevcSession.handle == origSession && hevcDpbImg.image == origDpbImg);
+    assert(activeCoded.width == 640 && activeCoded.height == 360 && initDpb == true && hevcDpb.active == 0x1u);
+    assert(mock.liveSessions == 1 && mock.liveParams == 1 && mock.liveImages == 1);
+
+    /* Now allow resize to succeed: 640x360 -> 1920x1080 atomically. */
+    mock.failCreateImageAt = 0;
+    assert(garnet_vt_h265_resize_session(&dev, &hevcProf, &bigParams, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+                                         &smallParams, &hevcSession, &hevcDpbImg, &hevcDpb,
+                                         &activeCoded, &initDpb) == VK_SUCCESS);
+    assert(hevcSession.handle != origSession && hevcDpbImg.image != origDpbImg);
+    assert(activeCoded.width == 1920 && activeCoded.height == 1080 && !initDpb && !hevcDpb.initialized);
+    assert(mock.lastSessionExtent.width == 1920 && mock.lastSessionExtent.height == 1080);
+    assert(mock.liveSessions == 1 && mock.liveParams == 1 && mock.liveImages == 1);
+
+    /* Decode IDR + LTR P-frame on the resized 1920x1080 parameter set. */
+    slen = build_hevc_slice(sliceBuf + 4, sizeof(sliceBuf) - 4, 19, 0, 2, 0, false, false, 0, 0, 0, 0, false, false, 0);
+    assert(garnet_vt_h265_plan_frame(&smallParams, sliceBuf, 4 + slen, &off0, 1, &hevcDpb, &hevcPlan) == VK_SUCCESS);
+    hevcDpb = hevcPlan.nextDpb;
+    slen = build_hevc_slice(sliceBuf + 4, sizeof(sliceBuf) - 4, 1, 0, 1, 1, false, true, 0, 0, 1, 0, true, false, 0);
+    assert(garnet_vt_h265_plan_frame(&smallParams, sliceBuf, 4 + slen, &off0, 1, &hevcDpb, &hevcPlan) == VK_SUCCESS);
+    assert(hevcPlan.refCount == 1 && hevcPlan.refSlots[0] == 0);
+
+    garnet_vt_destroy_dpb(&dev, &hevcDpbImg);
+    garnet_vt_destroy_session(&dev, &hevcSession);
+    assert(mock.liveSessions == 0 && mock.liveParams == 0 && mock.liveImages == 0 &&
+           mock.liveViews == 0 && mock.liveMemories == 0);
+}
+
 int main(void) {
     test_h264_vui_hrd_and_scaling();
     puts("PASS 1/12 H.264 VUI HRD and custom scaling matrices");
@@ -3092,7 +3400,9 @@ int main(void) {
     test_inband_param_sets_and_h264_mmco_dpb();
     puts("PASS 11/12 In-band H.264/HEVC parameter set skipping and H.264 adaptive MMCO vs sliding-window DPB");
     test_presubmit_failure_dpb_mutation_matrix();
-    puts("PASS 12/12 Pre-submit failure DPB mutation matrix and reset invariants across H.264/HEVC/VP9/AV1");
-    puts("ALL 12/12 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
+    puts("PASS 12/13 Pre-submit failure DPB mutation matrix and reset invariants across H.264/HEVC/VP9/AV1");
+    test_screen_sharing_444_av1_grain_and_hevc_resize();
+    puts("PASS 13/13 Screen Sharing pixel-rate, 4:4:4 probe, AV1 film grain meta, HEVC BLA+LTR & mid-stream resize");
+    puts("ALL 13/13 GARNET-VT CODEC, ENCODER, DPB & JPEG SUITES PASSED");
     return 0;
 }

@@ -54,12 +54,16 @@ struct garnet_vt_profile_level {
     StdVideoH265LevelIdc h265Level;
     StdVideoAV1Profile av1Profile;
     StdVideoAV1Level av1Level;
+    VkVideoChromaSubsamplingFlagsKHR chroma;
     bool autoLevel;
     bool h264Constrained;
 };
 
 bool garnet_vt_parse_profile_level(uint32_t fourcc, uint32_t bitDepth, const char *value,
                                    struct garnet_vt_profile_level *out);
+uint64_t garnet_vt_max_pixels_per_second(VkExtent2D maxCodedExtent, uint32_t fourcc, bool isEncode);
+bool garnet_vt_probe_encode_444_support(const struct garnet_video_device *device, uint32_t fourcc,
+                                        uint32_t bitDepth);
 int32_t garnet_vt_quality_to_qp(double quality, int32_t minQp, int32_t maxQp);
 bool garnet_vt_encode_should_keyframe(bool forceKey, bool hasPriorKey, uint32_t framesSinceKey,
                                       double elapsedSec, uint32_t maxKeyInterval, double maxKeyDurationSec);

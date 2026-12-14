@@ -98,10 +98,9 @@ VkResult garnet_vt_create_h264_decode_session(const struct garnet_video_device *
     return garnet_vt_h264_decode_session(device, parameters, session);
 }
 
-VkResult garnet_vt_create_h265_decode_session(const struct garnet_video_device *device, CMVideoFormatDescriptionRef format,
-                                              struct garnet_vt_h265_parameters *parameters, struct garnet_vt_session *session) {
-    *session = (struct garnet_vt_session){0};
-    if (!format || CMFormatDescriptionGetMediaType(format) != kCMMediaType_Video ||
+VkResult garnet_vt_parse_h265_format_parameters(CMVideoFormatDescriptionRef format,
+                                                struct garnet_vt_h265_parameters *parameters) {
+    if (!format || !parameters || CMFormatDescriptionGetMediaType(format) != kCMMediaType_Video ||
         CMFormatDescriptionGetMediaSubType(format) != kCMVideoCodecType_HEVC)
         return VK_ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR;
     if (CMFormatDescriptionGetExtension(format, kCMFormatDescriptionExtension_ProtectedContentOriginalFormat))
@@ -140,9 +139,15 @@ VkResult garnet_vt_create_h265_decode_session(const struct garnet_video_device *
         }
     }
     if (!vpsCount || !spsCount || !ppsCount) return VK_ERROR_INVALID_VIDEO_STD_PARAMETERS_KHR;
-    const VkResult result = garnet_vt_h265_parameters_init_many(parameters, vpsNals, vpsSizes, vpsCount,
-                                                                spsNals, spsSizes, spsCount,
-                                                                ppsNals, ppsSizes, ppsCount);
+    return garnet_vt_h265_parameters_init_many(parameters, vpsNals, vpsSizes, vpsCount,
+                                               spsNals, spsSizes, spsCount,
+                                               ppsNals, ppsSizes, ppsCount);
+}
+
+VkResult garnet_vt_create_h265_decode_session(const struct garnet_video_device *device, CMVideoFormatDescriptionRef format,
+                                              struct garnet_vt_h265_parameters *parameters, struct garnet_vt_session *session) {
+    *session = (struct garnet_vt_session){0};
+    const VkResult result = garnet_vt_parse_h265_format_parameters(format, parameters);
     return result == VK_SUCCESS ? garnet_vt_h265_decode_session(device, parameters, session) : result;
 }
 
