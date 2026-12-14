@@ -235,6 +235,11 @@ void test_scanout_modechange_status_report() {
            "matching 8-bit HUBP/CNVC returns ARGB8888");
     expect(rdna4scan::resolve_pipe_plane_format(0x0000010Au, 0x0000020Au) == rdna4scan::kFmtArgb2101010,
            "matching 10-bit HUBP/CNVC with upper non-format bits returns ARGB2101010");
+    expect(rdna4scan::resolve_pipe_plane_format(24u, 25u) == 25u,
+           "DCN 4.01 linear FP16 ABGR pair (HUBP=24, CNVC=25) resolves to 25");
+    expect(rdna4scan::resolve_pipe_plane_format(24u, 24u) == 24u &&
+           rdna4scan::resolve_pipe_plane_format(25u, 24u) == 0u,
+           "FP16 pair only accepts matching 24/24 or canonical 24/25, never reversed 25/24");
     expect(rdna4scan::resolve_pipe_plane_format(10u, 8u) == 0u,
            "HUBP=10 vs CNVC=8 fails closed");
     expect(rdna4scan::resolve_pipe_plane_format(8u, 10u) == 0u,

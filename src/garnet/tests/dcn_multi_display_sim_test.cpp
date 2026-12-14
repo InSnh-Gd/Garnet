@@ -942,6 +942,18 @@ void test_sim_joint_multihead_dml_and_blanked_det_rollback() {
 		       std::strcmp(rdna4mhdml::fail_stage_name(badClkPlan.failStage), "build-stream") == 0,
 		       "over-range pixel clock reports FailStage::BuildStream idx=0 detail=3");
 
+		// 8-BPP linear FP16 (dml2_444_64) primary + 4-BPP 4K60 secondary solves cleanly via joint DML2.1.
+		rdna4mhdml::HeadStreamSpec fp16Specs[2] = { aliasedSpecs[0], aliasedSpecs[1] };
+		fp16Specs[0].srcBytesPerPixel = 8u;
+		rdna4mhdml::JointPlan fp16Plan {};
+		expect(rdna4mhdml::plan_joint_multihead(soc8, fp16Specs, 2u, cfg, &fp16Plan,
+		                                        scratchIn, scratchOut) &&
+		       fp16Plan.ok && fp16Plan.dmlSolved &&
+		       fp16Plan.heads[0].hubpRegs[0].valid && fp16Plan.heads[1].hubpRegs[0].valid &&
+		       (fp16Plan.compbufSegments + fp16Plan.heads[0].detSegments[0] +
+		        fp16Plan.heads[1].detSegments[0]) <= 21u,
+		       "8-ch Navi 44 joint DML2.1 solves 8-BPP FP16 primary + 4-BPP 4K60 HDMI secondary");
+
 		// DIG collision reports FailStage::TopoAlloc with DigConflict status.
 		rdna4mhdml::HeadStreamSpec digClashSpecs[2] = { aliasedSpecs[0], aliasedSpecs[1] };
 		digClashSpecs[1].dig = digClashSpecs[0].dig;

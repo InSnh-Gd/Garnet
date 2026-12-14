@@ -2550,7 +2550,7 @@ struct DualDisplayStateMachine {
 		                                          : HpdSenseSample::Disconnected;
 	}
 
-	// Unplug confirmation debounce window (matching nullmoth's 1.5 s settle).
+	// Unplug confirmation debounce window (1.5 s HPD low settle before teardown).
 	static constexpr uint32_t kUnplugSettleMs     = 1500u;
 	static constexpr uint32_t kUnplugSettlePollMs = 100u;
 

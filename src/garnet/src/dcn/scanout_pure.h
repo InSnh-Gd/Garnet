@@ -212,8 +212,12 @@ constexpr uint32_t resolve_pipe_plane_format(uint32_t hubpSurfCfg, uint32_t cnvc
     if (hubpSurfCfg == 0xFFFFFFFFu || cnvcPixFmt == 0xFFFFFFFFu) return 0u;
     const uint32_t hubpFmt = hubpSurfCfg & 0x7Fu;
     const uint32_t cnvcFmt = cnvcPixFmt & 0x17Fu;
-    if (hubpFmt == 0u || hubpFmt != cnvcFmt) return 0u;
-    return hubpFmt;
+    if (hubpFmt == 0u) return 0u;
+    if (hubpFmt == cnvcFmt) return hubpFmt;
+    // DCN 4.01 ABGR16161616F programs HUBP=24 (64-bit FP16 + HUBPRET R/B crossbar)
+    // paired with CNVC=25 (ABGR16161616F).
+    if (hubpFmt == 24u && cnvcFmt == 25u) return 25u;
+    return 0u;
 }
 
 // Require every active pipe feeding an OTG (including ODM combine partners) to agree on

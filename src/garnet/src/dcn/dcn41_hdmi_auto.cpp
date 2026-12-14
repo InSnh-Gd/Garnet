@@ -4,8 +4,11 @@
 // dcn41_hdmi_auto.cpp: Automatic AtomBIOS-routed secondary DP/HDMI display
 // bringup, secondary scanout plane + GarnetDisplayNub publication, HPD hotplug,
 // and S3 suspend/resume lifecycle (default ON; garnet-dual-display=0 disables).
+#include <kern/thread_call.h>
+
 #include "dcn41_hdmi_auto.h"
 #include "dcn_internal.hpp"
+#include "dcn41_fams2_runtime_pure.h"
 #include "dcn41_gamma_hw.hpp"
 #include "dcn41_hdmi_auto_pure.h"
 #include "dcn41_hpd_pure.h"
@@ -51,6 +54,9 @@ struct ScopedJointPlan {
 };
 
 constexpr uint32_t kMaxSecondarySlots = GARNET_DISP_INDEX_MAX;
+
+void quiesce_pipe_bpp_dml_worker(bool freeCall);
+void resume_pipe_bpp_dml_worker();
 
 IOLock *gAutoLock = nullptr;
 IOLock *gAutoHwLock = nullptr;
@@ -2350,11 +2356,13 @@ void autoSecondarySuspendForS3(GarnetDriver *owner) {
 			IOSleep(1);
 		}
 	}
+	quiesce_pipe_bpp_dml_worker(/*freeCall=*/false);
 	teardown_active_secondary(owner, /*refreshPipes=*/false, /*forPowerEvent=*/true);
 	if (owner) publish_sm_properties(owner);
 }
 
 void autoSecondaryPrepareShutdown(GarnetDriver *owner, bool mmioOk) {
+	quiesce_pipe_bpp_dml_worker(/*freeCall=*/false);
 	if (gAutoLock) {
 		IOLockLock(gAutoLock);
 		__atomic_store_n(&gAutoStopReq, 1u, __ATOMIC_RELEASE);
@@ -2389,6 +2397,7 @@ void autoSecondaryPrepareShutdown(GarnetDriver *owner, bool mmioOk) {
 }
 
 void autoSecondaryResumeFromS3(GarnetDriver *owner) {
+	resume_pipe_bpp_dml_worker();
 	if (!owner || !multiDisplayLatchedOn()) return;
 	ensure_auto_lock();
 	if (!gAutoLock) return;
@@ -3022,11 +3031,361 @@ bool autoSecondarySwitchMode(GarnetDriver *owner,
 	         target.refreshMilliHz() / 1000u, target.refreshMilliHz() % 1000u,
 	         static_cast<int>(depth), static_cast<unsigned>(nextLinkBpc),
 	         nextHdrActive ? "HDR10" : "SDR");
+	dispResetPipeBppDml(displayIndex);
 	return true;
+}
+
+namespace {
+volatile uint32_t gPipeDmlBpp[4]        = { 4u, 4u, 4u, 4u };
+volatile uint32_t gPipeDmlFailMask      = 0u;
+volatile uint32_t gPipeDmlPendingMask   = 0u;
+volatile uint32_t gPipeDmlReqBpp[4]     = { 4u, 4u, 4u, 4u };
+volatile uint32_t gPipeDmlReqPitchPx[4] = { 0u, 0u, 0u, 0u };
+volatile uint32_t gPipeDmlEpoch[4]      = { 0u, 0u, 0u, 0u };
+thread_call_t     gPipeDmlCall          = nullptr;
+volatile uint32_t gPipeDmlStopping      = 0u;
+volatile uint32_t gPipeDmlInFlight      = 0u;
+
+uint32_t resolve_live_hubps_for_otg(uint32_t otg, uint32_t outHubps[4]) {
+	if (!outHubps || otg >= DCN41_NUM_PIPES) return 0u;
+	const uint32_t src = readSeg(2u, rdna4modeset::kSeg2OptcDataSrcSel + otg * rdna4modeset::kSeg2OdmStride);
+	uint32_t n = rdna4scan::resolve_hubps_from_optc_src_sel(otg, src, outHubps, DCN41_NUM_PIPES);
+	if (n == 0u) outHubps[n++] = otg;
+	return n;
+}
+
+__attribute__((noinline))
+void apply_pipe_bpp_dml_sync(uint32_t dispIdx, uint8_t targetBpp,
+                             uint32_t pitchPixels, uint32_t reqEpoch) {
+	if (dispIdx >= 4u || (targetBpp != 4u && targetBpp != 8u)) return;
+	if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch) return;
+	if (__atomic_load_n(&gPipeDmlBpp[dispIdx], __ATOMIC_ACQUIRE) == targetBpp) return;
+	if (targetBpp == 8u &&
+	    (__atomic_load_n(&gPipeDmlFailMask, __ATOMIC_ACQUIRE) & (1u << dispIdx)) != 0u) {
+		return;
+	}
+	if (__atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u ||
+	    __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u ||
+	    !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) ||
+	    garnet_primary_fb_transitions_blocked() ||
+	    displayTransitionBusy()) {
+		return;
+	}
+
+	auto memoizeFail = [&]() {
+		if (targetBpp == 8u &&
+		    __atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) == reqEpoch) {
+			__atomic_or_fetch(&gPipeDmlFailMask, (1u << dispIdx), __ATOMIC_ACQ_REL);
+		}
+	};
+
+	IOService *svc = garnet_driver_service_retained();
+	auto *owner = static_cast<GarnetDriver *>(svc);
+	do {
+		if (!owner) break;
+		if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch ||
+		    __atomic_load_n(&gPipeDmlBpp[dispIdx], __ATOMIC_ACQUIRE) == targetBpp) {
+			break;
+		}
+		PrimaryPlanContext pctx {};
+		capture_primary_plan_context(owner, &pctx);
+
+		rdna4mhdml::HeadStreamSpec specs[rdna4dml::kMaxStreams] {};
+		uint32_t specOtgs[rdna4dml::kMaxStreams] {};
+		uint32_t nSpecs = 0u;
+		uint32_t targetSpecIdx = 0xFFFFFFFFu;
+
+		specs[nSpecs] = build_primary_stream_spec(pctx);
+		specs[nSpecs].srcBytesPerPixel = (dispIdx == 0u) ? targetBpp : dispQueryPipeBppDml(0u);
+		if (dispIdx == 0u && pitchPixels >= specs[nSpecs].width) {
+			specs[nSpecs].pitchPixels = pitchPixels;
+		}
+		specOtgs[nSpecs] = pctx.primaryOtg;
+		if (dispIdx == 0u) targetSpecIdx = nSpecs;
+		++nSpecs;
+
+		ActiveSecondarySlot activeSnap[kMaxSecondarySlots] {};
+		uint32_t snapCount = 0u;
+		if (gAutoLock) {
+			IOLockLock(gAutoLock);
+			for (uint32_t i = 0u; i < kMaxSecondarySlots; ++i) {
+				if (gActiveSlots[i].active) activeSnap[snapCount++] = gActiveSlots[i];
+			}
+			IOLockUnlock(gAutoLock);
+		}
+		for (uint32_t i = 0u; i < snapCount && nSpecs < rdna4dml::kMaxStreams; ++i) {
+			const ActiveSecondarySlot &sl = activeSnap[i];
+			const bool slFrl = !sl.route.isDp &&
+			                   (sl.hdmiPrior.transport == rdna4hdmi::HdmiTransport::HdmiFrl);
+			specs[nSpecs] = build_secondary_stream_spec(
+			    sl.displayIndex, sl.route, sl.otg, sl.mode.timing,
+			    sl.mode.bpc ? sl.mode.bpc : 8u, sl.mode.dpLanes,
+			    sl.trainedRate ? sl.trainedRate : sl.mode.dpLinkRate, slFrl, sl.planeDepth);
+			const bool isTarget = (sl.displayIndex == dispIdx);
+			specs[nSpecs].srcBytesPerPixel = isTarget ? targetBpp : dispQueryPipeBppDml(sl.displayIndex);
+			if (isTarget && pitchPixels >= specs[nSpecs].width) {
+				specs[nSpecs].pitchPixels = pitchPixels;
+			}
+			specOtgs[nSpecs] = sl.otg;
+			if (isTarget) targetSpecIdx = nSpecs;
+			++nSpecs;
+		}
+		if (targetSpecIdx == 0xFFFFFFFFu || specOtgs[targetSpecIdx] >= DCN41_NUM_PIPES) {
+			memoizeFail();
+			break;
+		}
+
+		ScopedJointPlan jointPlan;
+		if (!jointPlan.ptr || !solveMultiHeadDml(owner, specs, nSpecs, jointPlan.ptr)) {
+			memoizeFail();
+			RDNA4LOG("disp: DML2.1 %u-BPP rejected disp=%u (stage=%s idx=%u detail=%u)",
+			         static_cast<unsigned>(targetBpp), dispIdx,
+			         jointPlan.ptr ? rdna4mhdml::fail_stage_name(jointPlan.ptr->failStage) : "oom",
+			         jointPlan.ptr ? jointPlan.ptr->failHeadIndex : 0u,
+			         jointPlan.ptr ? jointPlan.ptr->failDetail : 0u);
+			break;
+		}
+
+		const uint32_t targetDisplayId = 1u + dispIdx;
+		const rdna4mhdml::SolvedHead *solvedTarget =
+		    rdna4mhdml::find_solved_head(*jointPlan.ptr, targetDisplayId);
+		if (!solvedTarget || !solvedTarget->valid || !solvedTarget->hubpRegs[0].valid) {
+			memoizeFail();
+			break;
+		}
+
+		if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch ||
+		    __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u) {
+			break;
+		}
+
+		// Disarm FAMS2 and raise global DISPCLK/DPPCLK strictly outside display leases.
+		if (dispIdx == 0u || targetBpp == 8u || jointPlan.ptr->disarmFams2) {
+			garnet_primary_fb_disarm_fams2_for_fault();
+		}
+		uint32_t maxDispKhz = 0u, maxDppKhz = 0u;
+		(void)resolve_live_dpref_clk_hz(owner, pctx.primaryOtg, &maxDispKhz, &maxDppKhz);
+		if (jointPlan.ptr->requiredDispClkKhz > 0u || jointPlan.ptr->requiredDppClkKhz > 0u) {
+			SecDpHwCookie clkCk { owner, {}, nullptr, maxDispKhz, maxDppKhz };
+			clkCk.out.otg = specOtgs[targetSpecIdx];
+			if (!sec_dp_raise_clocks(&clkCk, jointPlan.ptr->requiredDispClkKhz,
+			                         jointPlan.ptr->requiredDppClkKhz)) {
+				memoizeFail();
+				break;
+			}
+		}
+
+		// Rebalance DET segments and reprogram HUBP RQ/DLG/TTU atomically under display lease.
+		SecDpLeaseHolder lease;
+		if (!lease.ensure()) {
+			memoizeFail();
+			break;
+		}
+		if (__atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) != reqEpoch ||
+		    __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u) {
+			lease.release();
+			break;
+		}
+		SecDpHwCookie ck { owner, {}, &lease, maxDispKhz, maxDppKhz };
+		rdna4det::Hw detHw {};
+		detHw.cookie = &ck;
+		detHw.rdSeg2 = sec_dp_rd_seg2;
+		detHw.wrSeg2 = sec_dp_wr_seg2;
+		detHw.delayUs = sec_dp_delay_us;
+
+		rdna4det::CrbPlan crbPlan {};
+		crbPlan.status = rdna4det::kOk;
+		crbPlan.compbufSegs = jointPlan.ptr->compbufSegments;
+		for (uint32_t h = 0u; h < nSpecs; ++h) {
+			const rdna4mhdml::SolvedHead *sh =
+			    rdna4mhdml::find_solved_head(*jointPlan.ptr, specs[h].displayId);
+			if (!sh || !sh->valid) continue;
+			uint32_t hHubps[4] {};
+			const uint32_t hCount = resolve_live_hubps_for_otg(specOtgs[h], hHubps);
+			for (uint32_t p = 0u; p < hCount && p < 2u; ++p) {
+				if (hHubps[p] < rdna4det::kNumPipes) {
+					const uint32_t seg = (sh->detSegments[p] > 0u) ? sh->detSegments[p] : sh->detSegments[0];
+					crbPlan.detSegs[hHubps[p]] = seg;
+				}
+			}
+		}
+		const rdna4det::Status detSt = rdna4det::program_multi_pipe_det(detHw, crbPlan);
+		if (detSt != rdna4det::kOk) {
+			lease.release();
+			memoizeFail();
+			RDNA4LOG("disp: DML2.1 %u-BPP DET rebalance failed disp=%u (status=%u)",
+			         static_cast<unsigned>(targetBpp), dispIdx, static_cast<unsigned>(detSt));
+			break;
+		}
+
+		const uint32_t targetOtg = specOtgs[targetSpecIdx];
+		uint32_t nTargetHubps = 0u;
+		bool progOk = true;
+		for (uint32_t h = 0u; h < nSpecs; ++h) {
+			const rdna4mhdml::SolvedHead *sh =
+			    rdna4mhdml::find_solved_head(*jointPlan.ptr, specs[h].displayId);
+			if (!sh || !sh->valid || !sh->hubpRegs[0].valid || specOtgs[h] >= DCN41_NUM_PIPES) {
+				if (h == targetSpecIdx) progOk = false;
+				continue;
+			}
+			uint32_t hHubps[4] {};
+			const uint32_t hCount = resolve_live_hubps_for_otg(specOtgs[h], hHubps);
+			if (h == targetSpecIdx) {
+				nTargetHubps = hCount;
+				if (hCount == 0u) {
+					progOk = false;
+					continue;
+				}
+			}
+			if (hCount == 0u) continue;
+			if (dcn41_otg_lock(&gDcn.d, specOtgs[h]) != DCN41_OK) {
+				if (h == targetSpecIdx) progOk = false;
+				continue;
+			}
+			for (uint32_t p = 0u; p < hCount; ++p) {
+				const uint32_t hb = hHubps[p] * rdna4det::kSeg2HubpStride;
+				const uint32_t curHubpRet = sec_dp_rd_seg2(&ck, rdna4fams2rt::kSeg2HubpRet0Control + hb);
+				const uint32_t sIdx = (p < 2u && sh->hubpRegs[p].valid) ? p : 0u;
+				const bool rqOk = rdna4fams2rt::program_hubp_rq_dlg(detHw, hHubps[p], curHubpRet,
+				                                                    sh->hubpRegs[sIdx]);
+				const bool ttuOk = rdna4det::program_hubp_ttu(detHw, hHubps[p], sh->ttu[sIdx]);
+				if (h == targetSpecIdx) {
+					progOk &= (rqOk && ttuOk);
+				}
+			}
+			(void)dcn41_otg_unlock(&gDcn.d, specOtgs[h]);
+		}
+		lease.release();
+
+		if (progOk && __atomic_load_n(&gPipeDmlEpoch[dispIdx], __ATOMIC_ACQUIRE) == reqEpoch) {
+			__atomic_store_n(&gPipeDmlBpp[dispIdx], static_cast<uint32_t>(targetBpp), __ATOMIC_RELEASE);
+			__atomic_and_fetch(&gPipeDmlFailMask, ~(1u << dispIdx), __ATOMIC_ACQ_REL);
+			RDNA4LOG("disp: DML2.1 BPP switched disp=%u bpp=%u otg=%u pipes=%u det=%u compbuf=%u",
+			         dispIdx, static_cast<unsigned>(targetBpp), targetOtg, nTargetHubps,
+			         solvedTarget->detSegments[0], jointPlan.ptr->compbufSegments);
+		} else if (!progOk) {
+			memoizeFail();
+		}
+	} while (false);
+
+	if (svc) svc->release();
+}
+
+void pipe_bpp_dml_worker_cb(thread_call_param_t, thread_call_param_t) {
+	__atomic_fetch_add(&gPipeDmlInFlight, 1u, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) == 0u) {
+		for (;;) {
+			const uint32_t mask = __atomic_exchange_n(&gPipeDmlPendingMask, 0u, __ATOMIC_ACQ_REL);
+			if (mask == 0u ||
+			    __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u ||
+			    __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u) {
+				break;
+			}
+			for (uint32_t d = 0u; d < 4u; ++d) {
+				if ((mask & (1u << d)) == 0u) continue;
+				const uint32_t epoch = __atomic_load_n(&gPipeDmlEpoch[d], __ATOMIC_ACQUIRE);
+				const uint8_t bpp =
+				    (__atomic_load_n(&gPipeDmlReqBpp[d], __ATOMIC_ACQUIRE) == 8u) ? 8u : 4u;
+				const uint32_t pitch = __atomic_load_n(&gPipeDmlReqPitchPx[d], __ATOMIC_ACQUIRE);
+				apply_pipe_bpp_dml_sync(d, bpp, pitch, epoch);
+			}
+		}
+	}
+	__atomic_fetch_sub(&gPipeDmlInFlight, 1u, __ATOMIC_RELEASE);
+}
+
+void schedule_pipe_bpp_dml_async() {
+	if (__atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u) return;
+	thread_call_t call = __atomic_load_n(&gPipeDmlCall, __ATOMIC_ACQUIRE);
+	if (!call) {
+		thread_call_t created = thread_call_allocate(&pipe_bpp_dml_worker_cb, nullptr);
+		if (created &&
+		    !OSCompareAndSwapPtr(nullptr, created,
+		                         reinterpret_cast<void *volatile *>(&gPipeDmlCall))) {
+			(void)thread_call_free(created);
+		}
+		call = __atomic_load_n(&gPipeDmlCall, __ATOMIC_ACQUIRE);
+	}
+	if (!call || __atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u) return;
+	(void)thread_call_enter(call);
+}
+
+void resume_pipe_bpp_dml_worker() {
+	__atomic_store_n(&gPipeDmlStopping, 0u, __ATOMIC_SEQ_CST);
+}
+
+void quiesce_pipe_bpp_dml_worker(bool freeCall) {
+	__atomic_store_n(&gPipeDmlStopping, 1u, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&gPipeDmlPendingMask, 0u, __ATOMIC_RELEASE);
+	thread_call_t call = freeCall
+	    ? __atomic_exchange_n(&gPipeDmlCall, static_cast<thread_call_t>(nullptr), __ATOMIC_ACQ_REL)
+	    : __atomic_load_n(&gPipeDmlCall, __ATOMIC_ACQUIRE);
+	if (call) {
+		(void)thread_call_cancel(call);
+		for (uint32_t i = 0u;
+		     i < 2000u && __atomic_load_n(&gPipeDmlInFlight, __ATOMIC_ACQUIRE) != 0u;
+		     ++i) {
+			IOSleep(1);
+		}
+		if (freeCall && __atomic_load_n(&gPipeDmlInFlight, __ATOMIC_ACQUIRE) == 0u) {
+			(void)thread_call_free(call);
+		}
+	}
+}
+} // namespace
+
+uint8_t dispQueryPipeBppDml(uint32_t dispIdx) {
+	if (dispIdx >= 4u) return 4u;
+	const uint32_t bpp = __atomic_load_n(&gPipeDmlBpp[dispIdx], __ATOMIC_ACQUIRE);
+	return (bpp == 8u) ? 8u : 4u;
+}
+
+void dispResetPipeBppDml(uint32_t dispIdx) {
+	if (dispIdx >= 4u) {
+		for (uint32_t i = 0u; i < 4u; ++i) {
+			__atomic_add_fetch(&gPipeDmlEpoch[i], 1u, __ATOMIC_ACQ_REL);
+			__atomic_store_n(&gPipeDmlBpp[i], 4u, __ATOMIC_RELEASE);
+		}
+		__atomic_store_n(&gPipeDmlPendingMask, 0u, __ATOMIC_RELEASE);
+		__atomic_store_n(&gPipeDmlFailMask, 0u, __ATOMIC_RELEASE);
+		return;
+	}
+	__atomic_add_fetch(&gPipeDmlEpoch[dispIdx], 1u, __ATOMIC_ACQ_REL);
+	__atomic_and_fetch(&gPipeDmlPendingMask, ~(1u << dispIdx), __ATOMIC_ACQ_REL);
+	__atomic_store_n(&gPipeDmlBpp[dispIdx], 4u, __ATOMIC_RELEASE);
+	__atomic_and_fetch(&gPipeDmlFailMask, ~(1u << dispIdx), __ATOMIC_ACQ_REL);
+}
+
+bool dispEnsurePipeBppDml(uint32_t dispIdx, uint8_t targetBpp, uint32_t pitchPixels) {
+	if (dispIdx >= 4u || (targetBpp != 4u && targetBpp != 8u)) {
+		return false;
+	}
+	if (__atomic_load_n(&gPipeDmlBpp[dispIdx], __ATOMIC_ACQUIRE) == targetBpp) {
+		return true;
+	}
+	if (targetBpp == 8u &&
+	    (__atomic_load_n(&gPipeDmlFailMask, __ATOMIC_ACQUIRE) & (1u << dispIdx)) != 0u) {
+		return false;
+	}
+	if (__atomic_load_n(&gPipeDmlStopping, __ATOMIC_SEQ_CST) != 0u ||
+	    __atomic_load_n(&gAutoStopReq, __ATOMIC_ACQUIRE) != 0u ||
+	    !__atomic_load_n(&gDcn.armed, __ATOMIC_ACQUIRE) ||
+	    garnet_primary_fb_transitions_blocked() ||
+	    displayTransitionBusy()) {
+		return false;
+	}
+	// Never block or take display/SMU locks on WindowServer's submitTransaction thread;
+	// queue the DML 2.1 transition asynchronously and fall back cleanly for 1 frame.
+	__atomic_store_n(&gPipeDmlReqBpp[dispIdx], static_cast<uint32_t>(targetBpp), __ATOMIC_RELEASE);
+	__atomic_store_n(&gPipeDmlReqPitchPx[dispIdx], pitchPixels, __ATOMIC_RELEASE);
+	__atomic_fetch_or(&gPipeDmlPendingMask, (1u << dispIdx), __ATOMIC_ACQ_REL);
+	schedule_pipe_bpp_dml_async();
+	return false;
 }
 
 void autoSecondaryResetStop() {
 	ensure_auto_lock();
+	__atomic_store_n(&gPipeDmlStopping, 0u, __ATOMIC_SEQ_CST);
 	if (gAutoLock) {
 		IOLockLock(gAutoLock);
 		__atomic_store_n(&gAutoStopReq, 0u, __ATOMIC_RELEASE);
@@ -3037,6 +3396,7 @@ void autoSecondaryResetStop() {
 }
 
 void autoSecondaryShutdown() {
+	quiesce_pipe_bpp_dml_worker(/*freeCall=*/true);
 	if (gAutoLock) {
 		IOLockLock(gAutoLock);
 		__atomic_store_n(&gAutoStopReq, 1u, __ATOMIC_RELEASE);

@@ -39,6 +39,7 @@ struct Stream {
 	Link link;
 	uint8_t bpc, lanes, dscSlices;
 	uint16_t dscBppX16, cursorWidth;
+	uint8_t srcBytesPerPixel; // 0 or 4 = 32-bit (ARGB8888/ARGB2101010); 8 = 64-bit FP16 (ABGR16161616F)
 };
 
 struct Input {

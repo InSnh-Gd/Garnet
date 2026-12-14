@@ -599,7 +599,7 @@ static void test_otg_operations(struct mock_hw *hw)
     mock_reset(hw);
     EXPECT_EQ_INT(init_std_dev(&dev, hw), DCN41_OK);
 
-    /* OTG lock timeout on pipe 2: programs LOCK_SEL=2, 11 status reads + 10 udelay(1) */
+    /* OTG lock timeout on pipe 2: programs LOCK_SEL=2, polls 10x10us, and MUST release lock bit */
     mock_clear_log(hw);
     EXPECT_EQ_INT(dcn41_otg_lock(&dev, 2u), DCN41_E_TIMEOUT);
     {
@@ -612,15 +612,17 @@ static void test_otg_operations(struct mock_hw *hw)
                        DCN41_OTG_OTG_GLOBAL_CONTROL2__OTG_MASTER_UPDATE_LOCK_SEL__SHIFT;
 
         EXPECT_EQ_U64(sel, 2u);
+        EXPECT_EQ_U64(hw->regs[lock_addr] &
+                      DCN41_OTG_OTG_MASTER_UPDATE_LOCK__OTG_MASTER_UPDATE_LOCK_MASK, 0u);
         for (uint32_t i = 0u; i < hw->nops; i++) {
             if (hw->log[i].kind == 'D') {
-                EXPECT_EQ_U64(hw->log[i].val, 1u);
+                EXPECT_EQ_U64(hw->log[i].val, 10u);
                 delays++;
             } else if (hw->log[i].kind == 'R' && hw->log[i].addr == lock_addr) {
                 lock_reads++;
             }
         }
-        /* 1 initial RMW read + 10 or 11 status poll reads depending on loop structure */
+        /* 11 status poll reads + 10 udelay(10) before rollback unlock write */
         EXPECT_EQ_U64(delays, 10u);
         EXPECT_TRUE(lock_reads == 11u || lock_reads == 12u);
     }

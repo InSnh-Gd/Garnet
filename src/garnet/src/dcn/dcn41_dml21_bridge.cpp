@@ -30,7 +30,8 @@ bool validStream(const Stream &stream) {
 	    stream.hTotal * 1000u >= stream.pixelKHz * uint64_t{kDcn401NominalVblankUs} ||
 	    stream.pitchPixels < stream.hActive || stream.pitchPixels > kMaxTimingTotal + 1 ||
 	    (stream.pitchPixels % 32) != 0 || stream.cursorWidth > 256 ||
-	    (stream.bpc != 8 && stream.bpc != 10 && stream.bpc != 12))
+	    (stream.bpc != 8 && stream.bpc != 10 && stream.bpc != 12) ||
+	    (stream.srcBytesPerPixel != 0 && stream.srcBytesPerPixel != 4 && stream.srcBytesPerPixel != 8))
 		return false;
 	if (stream.link == Link::HdmiTmds)
 		return !stream.lanes && !stream.dscBppX16 && !stream.dscSlices &&

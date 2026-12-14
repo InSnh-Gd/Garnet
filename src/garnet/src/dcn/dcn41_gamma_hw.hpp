@@ -69,6 +69,18 @@ public:
     // the SDR snapshot; leaving HDR10 restores the preserved SDR LUT/CSC if valid.
     dcn41_gamma_status_t setHdr10Active(uint32_t pipe, bool hdr10Active);
 
+    // Toggle fixed pure-integer HDR10 linear-FP16 pipeline (CM_HDR_MULT 203-nit scale +
+    // CM_POST_CSC Rec.2020 gamut + MPCC_OGAM ST.2084 PQ OETF) across one or more pipes
+    // (including 2:1 ODM partner pipes). Requires HDR10 active on the primary pipe;
+    // disabling restores CM_HDR_MULT=1.0 and BYPASS (for PQ-encoded w30r) or SDR state.
+    dcn41_gamma_status_t setHdr10Fp16Mode(const uint32_t *pipes,
+                                          uint32_t pipeCount,
+                                          bool enable,
+                                          dcn41_hdr_gamut_t gamut = DCN41_HDR_GAMUT_P3_TO_BT2020);
+    dcn41_gamma_status_t setHdr10Fp16Active(uint32_t pipe,
+                                            bool enable,
+                                            dcn41_hdr_gamut_t gamut = DCN41_HDR_GAMUT_P3_TO_BT2020);
+
     // HPD reconnect: force MPCC_OGAM/CM_POST_CSC to BYPASS, then re-apply the last
     // non-black SDR LUT/CSC when available. HDR10 lock is preserved and an all-zero
     // fade-to-black table is never replayed.
@@ -83,6 +95,8 @@ public:
 
     // Read a snapshot of pipe state (metadata + counters + active bank).
     bool getPipeState(uint32_t pipe, dcn41_gamma_pipe_state_t *outState) const;
+    // Lightweight zero-stack HDR10 state query for kernel flip paths.
+    bool getHdr10Flags(uint32_t pipe, bool *outHdr10Active, bool *outHdr10Fp16Active) const;
 
 private:
     void lock() const;
@@ -94,6 +108,8 @@ private:
 
     dcn41_gamma_status_t programOgamLocked(uint32_t pipe, const dcn41_gamma_pwl_t &pwl);
     dcn41_gamma_status_t programCscLocked(uint32_t pipe, const dcn41_csc_encoded_t &csc);
+    dcn41_gamma_status_t programHdrMultLocked(uint32_t pipe, uint32_t multE6m12, bool clearCmBypass);
+    dcn41_gamma_status_t programHdr10Fp16Locked(uint32_t pipe, dcn41_hdr_gamut_t gamut);
     dcn41_gamma_status_t forceBypassLocked(uint32_t pipe);
 
     GammaMmioOps fMmio { nullptr, nullptr, nullptr };

@@ -28,7 +28,7 @@ extern "C" {
 #define RDNA4_AGDC_PIPELINE_CAPS_LEN  0x196cu
 #define RDNA4_AGDC_MAX_FB             7u
 
-// AGDCLinkConfig_t.flags bits (verified against AGDCDiagnose / AMDRadeonX6000).
+// AGDCLinkConfig_t.flags bits (verified against AGDCDiagnose).
 #define RDNA4_AGDC_LINK_FLAG_ONLINE    0x01ull
 #define RDNA4_AGDC_LINK_FLAG_MAY_GROUP 0x02ull
 #define RDNA4_AGDC_LINK_FLAG_FIXED     0x04ull
@@ -40,7 +40,7 @@ extern "C" {
 #define RDNA4_AGDC_STREAM_ENABLED      1u
 #define RDNA4_AGDC_STREAM_DISABLED     0x80000000u
 
-// AGDCPortCapability_t feature & pixel-encoding flags (verified against AMDRadeonX6000).
+// AGDCPortCapability_t feature & pixel-encoding flags (verified against AGDCDiagnose).
 #define RDNA4_AGDC_PORT_FEAT_DP_BASE   0x00000003u
 #define RDNA4_AGDC_PORT_FEAT_MST       0x00000008u
 #define RDNA4_AGDC_PORT_FEAT_HBR3      0x00000010u

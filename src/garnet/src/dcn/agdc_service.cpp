@@ -395,8 +395,8 @@ uint32_t agdc_vendor(void *self, uint32_t cmd, unsigned long *in, unsigned long 
             if (kr) gAg.badLen++;
         }
     } else {
-        // Selectors such as 0x0003 and 0x2001 are not implemented by AMDRadeonX6000 either;
-        // fail closed with kIOReturnUnsupported and keep telemetry in Garnet,AgdcSeen.
+        // Unhandled selectors (e.g., 0x0003 and 0x2001) fail closed with
+        // kIOReturnUnsupported and keep telemetry in Garnet,AgdcSeen.
         gAg.other++;
         agdc_publish_unknown_seen(cmd, in, inLen, len);
     }

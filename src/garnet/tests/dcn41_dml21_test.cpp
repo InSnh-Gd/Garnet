@@ -42,7 +42,7 @@ static Input makeInput(const fixture_soc &soc, const fixture_mode &mode) {
 		                        source.link == FIXTURE_DP_HBR3 ? Link::DpHbr3 : Link::HdmiTmds,
 		                        static_cast<uint8_t>(source.bpc), static_cast<uint8_t>(source.lanes),
 		                        static_cast<uint8_t>(source.dsc_slices), static_cast<uint16_t>(source.dsc_bpp_x16),
-		                        static_cast<uint16_t>(source.cursor_width)};
+		                        static_cast<uint16_t>(source.cursor_width), 4u};
 	}
 	input.enableFams2 = input.enableSubVp = true;
 	input.soc.mallMiB = soc.mall_mib;
@@ -384,4 +384,17 @@ int main() {
 	s.pixelKHz = 533250u; s.pitchPixels = 3840u;
 	rejects(input);
 	puts("DML2.1 solved 1080p60 over RBR and rejected over-bandwidth 4K60 over RBR");
+
+	// 8-BPP linear FP16 (dml2_444_64) solves cleanly and rejects invalid srcBytesPerPixel.
+	auto fp16In = makeInput(fixture_socs[0], fixture_modes[0]);
+	fp16In.streams[0].srcBytesPerPixel = 8u;
+	Result fp16Res {};
+	assert(solve(fp16In, fp16Res));
+	assert(fp16Res.streams[0].mainHubpRegs[0].valid && fp16Res.streams[0].detSegments[0] > 0u);
+	auto badBppIn = fp16In;
+	badBppIn.streams[0].srcBytesPerPixel = 6u;
+	rejects(badBppIn);
+	badBppIn.streams[0].srcBytesPerPixel = 2u;
+	rejects(badBppIn);
+	puts("DML2.1 solved 8-BPP (dml2_444_64) linear FP16 stream and rejected invalid srcBytesPerPixel");
 }

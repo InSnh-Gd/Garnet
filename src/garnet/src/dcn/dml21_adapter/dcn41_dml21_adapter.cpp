@@ -101,7 +101,7 @@ void setStream(dml2_stream_parameters &destination, const Stream &source) {
 void setPlane(dml2_plane_parameters &destination, uint32_t index, const Stream &source,
               const dml2_soc_bb &soc) {
 	destination.stream_index = index;
-	destination.pixel_format = dml2_444_32;
+	destination.pixel_format = (source.srcBytesPerPixel == 8u) ? dml2_444_64 : dml2_444_32;
 	destination.surface.tiling = dml2_sw_linear;
 	destination.surface.plane0 = {source.pitchPixels, source.hActive, source.vActive};
 	auto &composition = destination.composition;

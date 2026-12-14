@@ -669,8 +669,7 @@ void boot_thread_main(void *arg, wait_result_t) {
             break;
         }
 
-        // Pre-create persistent secondary GarnetDisplayNub slots (Apple X6000
-        // createFbStubs / nullmoth nvrm_display_publish model) BEFORE GarnetAccel
+        // Pre-create persistent secondary GarnetDisplayNub slots BEFORE GarnetAccel
         // loads and before WindowServer queries AGDC 0x980, so CoreDisplay sees
         // the complete framebuffer table at boot and runtime hotplug works in place.
         if (d && dispOn && primaryFbReady && !stopped_or_capped(gen)) {
