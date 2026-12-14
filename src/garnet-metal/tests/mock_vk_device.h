@@ -46,6 +46,8 @@ typedef struct {
     bool            omit_bf16_dot_product;
     bool            omit_eds3_sample_locations;
     bool            expose_lazy_mem_type;
+    bool            expose_video_queues;
+    const char     *proc_name;
     bool            inject_device_lost;
     bool            inject_compile_required;
     bool            inject_incompatible_shader_binary;

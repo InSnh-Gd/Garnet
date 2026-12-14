@@ -462,6 +462,7 @@ typedef struct gm_platform_ops {
     int         (*fsync_fn)(void *ctx, int fd);
     void        (*dispatch_bg_fn)(void *ctx, void (*fn)(void *), void *arg);
     void        (*log_fn)(void *ctx, int level, const char *msg);
+    const char *(*proc_name_fn)(void *ctx);
 } gm_platform_ops_t;
 
 /* Monotonic clock fallback using POSIX CLOCK_MONOTONIC. */

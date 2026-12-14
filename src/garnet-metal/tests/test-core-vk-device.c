@@ -692,6 +692,80 @@ static void test_mesa_shader_cache_env_restore(void) {
     mock_vk_destroy(&mv);
 }
 
+static bool mv_has_enabled_ext(const mock_vk_state_t *mv, const char *name) {
+    for (uint32_t i = 0u; i < mv->last_enabled_ext_count; ++i) {
+        if (strcmp(mv->last_enabled_exts[i], name) == 0) return true;
+    }
+    return false;
+}
+
+static void test_video_queue_gating_and_wine_optout(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    mv.expose_video_queues = true;
+    mv.proc_name = "Safari";
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+
+    /* Ordinary non-WS app receives shared VCN decode/encode queues and VK_KHR_video_queue. */
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.video_q[0] != VK_NULL_HANDLE && dev.video_qfi[0] != UINT32_MAX);
+    assert(dev.video_q[1] != VK_NULL_HANDLE && dev.video_qfi[1] != UINT32_MAX);
+    assert(mv_has_enabled_ext(&mv, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+    assert(mock_vk_assert_no_leaks(&mv));
+
+    /* GARNET_NO_VT=1 disables VK_KHR_video_* extensions and VCN queue creation. */
+    mock_vk_set_env(&mv, "GARNET_NO_VT", "1");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.video_q[0] == VK_NULL_HANDLE && dev.video_q[1] == VK_NULL_HANDLE);
+    assert(!mv_has_enabled_ext(&mv, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+    mock_vk_unset_env(&mv, "GARNET_NO_VT");
+
+    /* GARNET_VT=0 disables VK_KHR_video_* and VCN queues symmetrically with GARNET_NO_VT=1. */
+    mock_vk_set_env(&mv, "GARNET_VT", "0");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(dev.video_q[0] == VK_NULL_HANDLE && dev.video_q[1] == VK_NULL_HANDLE);
+    assert(!mv_has_enabled_ext(&mv, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME));
+    gm_vk_device_close(&dev);
+
+    /* Wine/CrossOver host executables skip VCN queues and video bridge even with GARNET_VT=1. */
+    mock_vk_set_env(&mv, "GARNET_VT", "1");
+    static const char *const k_wine_procs[] = {
+        "wineloader",
+        "wineloader64",
+        "wine64-preloader",
+        "wine-preloader",
+        "wine64",
+        "wine",
+        "wineserver",
+        "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wineloader",
+    };
+    for (size_t i = 0u; i < sizeof(k_wine_procs) / sizeof(k_wine_procs[0]); ++i) {
+        mv.proc_name = k_wine_procs[i];
+        assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+        assert(dev.video_q[0] == VK_NULL_HANDLE && dev.video_q[1] == VK_NULL_HANDLE);
+        assert(!mv_has_enabled_ext(&mv, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME));
+        gm_vk_device_close(&dev);
+        assert(!gm_gate_video_bridge_allowed(false, 501u, k_wine_procs[i], "1", NULL));
+    }
+
+    /* Direct video-bridge policy checks for WS, root, GARNET_VT=0, GARNET_NO_VT=1, and normal app. */
+    assert(!gm_gate_video_bridge_allowed(true, 501u, "WindowServer", "1", NULL));
+    assert(!gm_gate_video_bridge_allowed(false, 0u, "Safari", "1", NULL));
+    assert(!gm_gate_video_bridge_allowed(false, 501u, "Safari", "0", NULL));
+    assert(!gm_gate_video_bridge_allowed(false, 501u, "Safari", "1", "1"));
+    assert(gm_gate_video_bridge_allowed(false, 501u, "Safari", NULL, NULL));
+    assert(gm_gate_video_bridge_allowed(false, 501u, "Safari", "1", NULL));
+
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_feature_negotiation_and_ws_isolation();
     test_pipecache_seatbelt_fsync_and_quarantine();
@@ -702,6 +776,7 @@ int main(void) {
     test_hic_host_write_gl2_sync_tracking();
     test_sandboxed_pipecache_seed_skip();
     test_mesa_shader_cache_env_restore();
+    test_video_queue_gating_and_wine_optout();
     puts("PASS test-core-vk-device");
     return 0;
 }

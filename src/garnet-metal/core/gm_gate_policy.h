@@ -221,6 +221,45 @@ unsigned gm_gate_vulkan14_requests(bool is_ws,
 /* Probe 'GRNT' kernel handshake (2-scalar HELLO + QUERYINFO 224-byte ABI 2.0 info struct). */
 bool gm_gate_probe_grnt(const gm_platform_ops_t *plat, gm_grnt_probe_t *out);
 
+/* VideoToolbox bridge / VCN queue opt-out policy shared by GarnetMetal and libgarnetvt. */
+static inline bool gm_gate_vt_env_disabled(const char *garnet_vt_env,
+                                           const char *garnet_no_vt_env) {
+    if (garnet_no_vt_env && strcmp(garnet_no_vt_env, "1") == 0) return true;
+    if (garnet_vt_env && strcmp(garnet_vt_env, "0") == 0) return true;
+    return false;
+}
+
+static inline bool gm_gate_vt_proc_denied(const char *proc_name) {
+    if (!proc_name || !proc_name[0]) return false;
+    const char *slash = strrchr(proc_name, '/');
+    const char *base = (slash && slash[1]) ? (slash + 1) : proc_name;
+    static const char *const k_vt_denied_procs[] = {
+        "wineloader",
+        "wineloader64",
+        "wine64-preloader",
+        "wine-preloader",
+        "wine64",
+        "wine",
+        "wineserver",
+    };
+    for (size_t i = 0u; i < sizeof(k_vt_denied_procs) / sizeof(k_vt_denied_procs[0]); ++i) {
+        if (strcmp(base, k_vt_denied_procs[i]) == 0) return true;
+    }
+    return false;
+}
+
+static inline bool gm_gate_video_bridge_allowed(bool is_ws,
+                                                uint32_t euid,
+                                                const char *proc_name,
+                                                const char *garnet_vt_env,
+                                                const char *garnet_no_vt_env) {
+    if (is_ws) return false;
+    if (euid == 0u) return false;
+    if (gm_gate_vt_env_disabled(garnet_vt_env, garnet_no_vt_env)) return false;
+    if (gm_gate_vt_proc_denied(proc_name)) return false;
+    return true;
+}
+
 /* CoreImage GPU environment policy helper. */
 int gm_cienv_apply(const gm_platform_ops_t *plat, bool gpu_active);
 

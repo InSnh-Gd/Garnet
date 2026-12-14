@@ -298,11 +298,16 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_mem_props(VkPhysicalDevice pd, VkPhysica
 
 static VKAPI_ATTR void VKAPI_CALL mv_pd_qfs(VkPhysicalDevice pd, uint32_t *cnt, VkQueueFamilyProperties *out) {
     (void)pd;
-    if (!out) { *cnt = 3u; return; }
+    const uint32_t total = (g_mock && g_mock->expose_video_queues) ? 5u : 3u;
+    if (!out) { *cnt = total; return; }
     if (*cnt >= 1u) out[0] = (VkQueueFamilyProperties){ VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1u, 64u, {1,1,1} };
     if (*cnt >= 2u) out[1] = (VkQueueFamilyProperties){ VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1u, 64u, {1,1,1} };
     if (*cnt >= 3u) out[2] = (VkQueueFamilyProperties){ VK_QUEUE_TRANSFER_BIT, 1u, 64u, {1,1,1} };
-    if (*cnt > 3u) *cnt = 3u;
+    if (total >= 5u) {
+        if (*cnt >= 4u) out[3] = (VkQueueFamilyProperties){ VK_QUEUE_VIDEO_DECODE_BIT_KHR, 1u, 64u, {1,1,1} };
+        if (*cnt >= 5u) out[4] = (VkQueueFamilyProperties){ VK_QUEUE_VIDEO_ENCODE_BIT_KHR, 1u, 64u, {1,1,1} };
+    }
+    if (*cnt > total) *cnt = total;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const char *layer, uint32_t *cnt, VkExtensionProperties *out) {
@@ -352,7 +357,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
         VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME,
         VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
     };
-    const char *filtered[64];
+    const char *filtered[96];
     uint32_t total = 0u;
     for (uint32_t i = 0u; i < (uint32_t)(sizeof(k_exts) / sizeof(k_exts[0])); ++i) {
         if (g_mock && g_mock->omit_deferred_host_ops &&
@@ -365,6 +370,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL mv_enum_exts(VkPhysicalDevice pd, const ch
             strcmp(k_exts[i], VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME) == 0)
             continue;
         filtered[total++] = k_exts[i];
+    }
+    if (g_mock && g_mock->expose_video_queues) {
+        static const char *const k_video_exts[] = {
+            VK_KHR_VIDEO_QUEUE_EXTENSION_NAME,
+            VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
+            VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME,
+            VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME,
+            VK_KHR_VIDEO_ENCODE_H264_EXTENSION_NAME,
+        };
+        for (uint32_t i = 0u; i < (uint32_t)(sizeof(k_video_exts) / sizeof(k_video_exts[0])); ++i) {
+            filtered[total++] = k_video_exts[i];
+        }
     }
     if (!out) { *cnt = total; return VK_SUCCESS; }
     uint32_t n = *cnt < total ? *cnt : total;
@@ -439,6 +456,7 @@ static VKAPI_ATTR void VKAPI_CALL mv_pd_feats2(VkPhysicalDevice pd, VkPhysicalDe
             f->samplerFilterMinmax = v;
             f->uniformBufferStandardLayout = v;
             f->timelineSemaphore = v;
+            f->hostQueryReset = (g_mock && g_mock->expose_video_queues) ? v : f->hostQueryReset;
             f->scalarBlockLayout = v;
             f->shaderBufferInt64Atomics = v;
             f->shaderSharedInt64Atomics = v;
@@ -1557,6 +1575,11 @@ static int mv_plat_fsync(void *ctx, int fd) {
     return fsync(fd);
 }
 
+static const char *mv_plat_proc_name(void *ctx) {
+    const mock_vk_state_t *st = (const mock_vk_state_t *)ctx;
+    return st ? st->proc_name : NULL;
+}
+
 void mock_vk_fill_platform(mock_vk_state_t *st, gm_platform_ops_t *plat) {
     *plat = gm_platform_posix_default();
     plat->ctx = st;
@@ -1566,4 +1589,5 @@ void mock_vk_fill_platform(mock_vk_state_t *st, gm_platform_ops_t *plat) {
     plat->now_ns_fn = mv_plat_now;
     plat->query_bar0_bytes_fn = mv_plat_bar0;
     plat->fsync_fn = mv_plat_fsync;
+    plat->proc_name_fn = mv_plat_proc_name;
 }

@@ -94,6 +94,7 @@ static inline gm_kill_state_t garnet_vt_kill_state_pair(int primaryRc, int prima
 }
 
 static inline bool garnet_vt_denylist_builtin_match(const char *bundleId, const char *procName) {
+    if (gm_gate_vt_proc_denied(procName)) return true;
     static const char *const kBuiltinProcs[] = {
         "MTLCompilerService",
         "XPCCompilerService",
@@ -244,7 +245,7 @@ static inline bool garnet_vt_video_sharing(gm_proc_class_t cls,
                                            uint32_t abiMinor,
                                            uint32_t infoFlags) {
     return cls == GM_PROC_OTHER &&
-           (!disabled || strcmp(disabled, "1") != 0) &&
+           !gm_gate_vt_env_disabled(optIn, disabled) &&
            abiMinor >= 15u &&
            (infoFlags & GM_GRNT_INFO_FLAG_VIDEO) != 0u &&
            (infoFlags & GARNET_VT_INFO_FLAG_KILL_SWITCH) == 0u &&
@@ -266,7 +267,7 @@ static inline bool garnet_vt_gate_allows(gm_proc_class_t cls,
                                          uint32_t abiMinor,
                                          uint32_t infoFlags) {
     if (cls != GM_PROC_OTHER) return false;
-    if (disabled && strcmp(disabled, "1") == 0) return false;
+    if (gm_gate_vt_env_disabled(optIn, disabled)) return false;
     if (killState == GM_KILL_PRESENT) return false;
     if (killState == GM_KILL_UNREADABLE && killErr != EPERM && killErr != EACCES) return false;
     if (denyHit != GM_DENY_NONE) return false;

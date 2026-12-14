@@ -24,6 +24,15 @@ static const char *gm_vk_env_str(const gm_platform_ops_t *p, const char *key) {
     return (p && p->getenv_fn) ? p->getenv_fn(p->ctx, key) : getenv(key);
 }
 
+static const char *gm_vk_proc_name(const gm_platform_ops_t *p) {
+    if (p && p->proc_name_fn) return p->proc_name_fn(p->ctx);
+#ifdef __APPLE__
+    return getprogname();
+#else
+    return NULL;
+#endif
+}
+
 static const char *const k_mesa_cache_env_keys[3] = {
     "MESA_SHADER_CACHE_DISABLE",
     "MESA_SHADER_CACHE_DIR",
@@ -1844,8 +1853,11 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
 
     /* Optional Vulkan Video decode/encode queue sharing for libgarnetvt (non-WS, non-killed). */
     struct garnet_video_plan video_plan = { .family = { UINT32_MAX, UINT32_MAX } };
-    if (!is_ws && d->feats.external_memory_host &&
-        !gm_vk_env_eq(&d->plat, "GARNET_NO_VT", "1") &&
+    const bool vt_allowed = !is_ws &&
+        !gm_gate_vt_env_disabled(gm_vk_env_str(&d->plat, "GARNET_VT"),
+                                 gm_vk_env_str(&d->plat, "GARNET_NO_VT")) &&
+        !gm_gate_vt_proc_denied(gm_vk_proc_name(&d->plat));
+    if (vt_allowed && d->feats.external_memory_host &&
         vk13_avail.synchronization2 != VK_FALSE &&
         vk12_avail.timelineSemaphore != VK_FALSE &&
         avail && qf_cnt > 0u) {

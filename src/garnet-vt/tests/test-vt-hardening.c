@@ -3116,25 +3116,63 @@ static void test_memory_ranking_ring_growth_and_process_import_budget(void) {
     pthread_mutex_destroy(&devB.lock);
 }
 
+static void test_vt_wine_denylist_and_garnet_vt_zero(void) {
+    const uint32_t enabledFlags = GM_GRNT_INFO_FLAG_VIDEO | GARNET_VT_INFO_FLAG_VT_ENABLED;
+
+    /* Kernel-enabled default-ON VT allows normal apps unless explicitly opted out. */
+    assert(garnet_vt_video_sharing(GM_PROC_OTHER, NULL, NULL, 200u, enabledFlags));
+    assert(garnet_vt_gate_allows(GM_PROC_OTHER, NULL, NULL, GM_KILL_ABSENT, 0,
+                                 GM_DENY_NONE, 0, true, 200u, enabledFlags));
+
+    /* GARNET_VT=0 disables VT symmetrically with GARNET_NO_VT=1 even when kernel VT is enabled. */
+    assert(!garnet_vt_video_sharing(GM_PROC_OTHER, "0", NULL, 200u, enabledFlags));
+    assert(!garnet_vt_video_sharing(GM_PROC_OTHER, NULL, "1", 200u, enabledFlags));
+    assert(!garnet_vt_gate_allows(GM_PROC_OTHER, "0", NULL, GM_KILL_ABSENT, 0,
+                                  GM_DENY_NONE, 0, true, 200u, enabledFlags));
+    assert(!garnet_vt_gate_allows(GM_PROC_OTHER, "1", "1", GM_KILL_ABSENT, 0,
+                                  GM_DENY_NONE, 0, true, 200u, enabledFlags));
+
+    /* Wine/CrossOver host executables are denied in the built-in VT denylist. */
+    static const char *const kWineProcs[] = {
+        "wineloader",
+        "wineloader64",
+        "wine64-preloader",
+        "wine-preloader",
+        "wine64",
+        "wine",
+        "wineserver",
+        "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wineloader",
+    };
+    for (size_t i = 0u; i < sizeof(kWineProcs) / sizeof(kWineProcs[0]); ++i) {
+        assert(garnet_vt_denylist_builtin_match(NULL, kWineProcs[i]));
+        int openErr = -1;
+        assert(garnet_vt_denylist_eval(GM_PROC_OTHER, NULL, NULL, kWineProcs[i], &openErr) == GM_DENY_BUILTIN);
+        assert(openErr == 0);
+    }
+    assert(!garnet_vt_denylist_builtin_match("com.apple.Safari", "Safari"));
+}
+
 int main(void) {
     test_queue_locking_and_shared_device();
-    puts("PASS 1/9 Per-queue VkQueue locking, RADV bundle path, and refcounted shared device");
+    puts("PASS 1/10 Per-queue VkQueue locking, RADV bundle path, and refcounted shared device");
     test_async_3slot_ring_pipeline();
-    puts("PASS 2/9 Bounded 3-slot async decode/encode ring pipeline and clean Flush drain");
+    puts("PASS 2/10 Bounded 3-slot async decode/encode ring pipeline and clean Flush drain");
     test_fault_recovery_and_async_teardown();
-    puts("PASS 3/9 Fault recovery, MalfunctionErr mapping, DPB clear, and async wedged-session teardown");
+    puts("PASS 3/10 Fault recovery, MalfunctionErr mapping, DPB clear, and async wedged-session teardown");
     test_edge_cases_and_telemetry();
-    puts("PASS 4/9 Portrait zero-copy IOSurface, VP9 SVC >2x fail-closed, AV1 10/12-bit + grain, HEVC HDR, 1/fps telemetry");
+    puts("PASS 4/10 Portrait zero-copy IOSurface, VP9 SVC >2x fail-closed, AV1 10/12-bit + grain, HEVC HDR, 1/fps telemetry");
     test_shared_va_gva_engine();
-    puts("PASS 5/9 Shared C H.264/HEVC decode & H.264 encode engine interface with concurrent stress");
+    puts("PASS 5/10 Shared C H.264/HEVC decode & H.264 encode engine interface with concurrent stress");
     test_pr_encoder_pixel_formats_color_and_props();
-    puts("PASS 6/9 PR encoder pixel formats, Unspecified color VUI omit, and benign NLE property allowlist");
+    puts("PASS 6/10 PR encoder pixel formats, Unspecified color VUI omit, and benign NLE property allowlist");
     test_decoder_lag_fixes_and_deferred_pipeline();
-    puts("PASS 7/9 Invalidated async emit, AV1/VP9 write-conflict narrowing, session pixel buffer fallback, deferred VCN0->KCQ");
+    puts("PASS 7/10 Invalidated async emit, AV1/VP9 write-conflict narrowing, session pixel buffer fallback, deferred VCN0->KCQ");
     test_async_import_eviction_and_allowed_ttl_cache();
-    puts("PASS 8/9 Async off-critical-path BO eviction drain and 2 s monotonic TTL video-allowed cache");
+    puts("PASS 8/10 Async off-critical-path BO eviction drain and 2 s monotonic TTL video-allowed cache");
     test_memory_ranking_ring_growth_and_process_import_budget();
-    puts("PASS 9/9 Adaptive Full/Small-BAR memory ranking, non-destructive ring growth, and process-wide 768 MiB import budget");
-    puts("ALL 9/9 GARNET-VT CORE HARDENING SUITES PASSED");
+    puts("PASS 9/10 Adaptive Full/Small-BAR memory ranking, non-destructive ring growth, and process-wide 768 MiB import budget");
+    test_vt_wine_denylist_and_garnet_vt_zero();
+    puts("PASS 10/10 Wine/CrossOver built-in VT denylist and symmetric GARNET_VT=0 disable");
+    puts("ALL 10/10 GARNET-VT CORE HARDENING SUITES PASSED");
     return 0;
 }
