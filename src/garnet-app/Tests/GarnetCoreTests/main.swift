@@ -761,6 +761,8 @@ struct GarnetCoreTestsRunner {
         var hdauIoreg = "+-o GarnetHDAU  <class GarnetHDAU>\n  {\n    \"Garnet,HDAUState\" = \"ready\"\n  }\n"
         var bootFbHoldIoreg = "+-o GarnetBootFramebufferHold  <class GarnetBootFramebufferHold>\n"
         var dmesgStdout = "Garnet: early boot msgbuf for /Users/alice/test\n"
+        var unameAllStdout: String?
+        var logUnified30mStdout: String?
         var logBootHistory24hStdout: String?
         var pluginkitStdout = ""
         var pluginkitByIdStdout = ""
@@ -870,6 +872,9 @@ struct GarnetCoreTestsRunner {
                 return CommandResult(exitCode: 1, stdout: "", stderr: "nvram: Error getting variable")
             }
             if executable == "/usr/bin/uname" {
+                if arguments == ["-a"], let out = unameAllStdout {
+                    return CommandResult(exitCode: 0, stdout: out, stderr: "")
+                }
                 return CommandResult(exitCode: 0, stdout: arch, stderr: "")
             }
             if executable == "/usr/sbin/sysctl" {
@@ -1013,6 +1018,9 @@ struct GarnetCoreTestsRunner {
             if executable == "/usr/bin/log" {
                 if arguments.contains("24h"), let hist = logBootHistory24hStdout {
                     return CommandResult(exitCode: 0, stdout: hist, stderr: "")
+                }
+                if arguments.contains("30m"), let unified = logUnified30mStdout {
+                    return CommandResult(exitCode: 0, stdout: unified, stderr: "")
                 }
                 return CommandResult(exitCode: 0, stdout: "2026-11-23 Garnet: init ok for /Users/\(NSUserName())\n", stderr: "")
             }
@@ -6726,31 +6734,14 @@ struct GarnetCoreTestsRunner {
         let root = tempRoot.appendingPathComponent("redaction-bundle-\(UUID().uuidString)")
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         let mock = MockCommandRunner()
-        mock.set("/usr/bin/uname", ["-a"], CommandResult(
-            exitCode: 0,
-            stdout: "Darwin studio-box.local 24.6.0 Darwin Kernel Version 24.6.0 x86_64\n",
-            stderr: ""
-        ))
-        mock.set("/usr/bin/log", [
-            "show", "--last", "30m", "--style", "compact", "--info", "--predicate",
-            "process == \"WindowServer\" OR process == \"kernelmanagerd\" OR eventMessage CONTAINS[c] \"garnet\" OR eventMessage CONTAINS[c] \"rdna4\" OR eventMessage CONTAINS \"IOAccelerator\""
-        ], CommandResult(
-            exitCode: 0,
-            stdout: "2026-12-14 10:00:00 studio-box.local WindowServer: Garnet connected from 192.168.10.25 user /Users/charlie/Desktop\n",
-            stderr: ""
-        ))
-        mock.fallback = { exe, args in
-            if exe == "/usr/bin/tar" {
-                return ProcessCommandRunner().run(exe, args)
-            }
-            return CommandResult(exitCode: 0, stdout: "", stderr: "")
-        }
+        mock.unameAllStdout = "Darwin studio-box.local 24.6.0 Darwin Kernel Version 24.6.0 x86_64\n"
+        mock.logUnified30mStdout = "2026-12-14 10:00:00 studio-box.local WindowServer: Garnet connected from 192.168.10.25 user /Users/charlie/Desktop\n"
         let env = HostEnvironment(sysRoot: root, runner: mock, effectiveUID: 501)
         let archiveURL = root.appendingPathComponent("redacted-bundle.tar.gz")
         _ = try DiagnosticsManager.exportSanitizedDiagnostics(toArchive: archiveURL, env: env)
         let extractDir = root.appendingPathComponent("extracted")
         try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
-        _ = ProcessCommandRunner().run("/usr/bin/tar", ["-xzf", archiveURL.path, "-C", extractDir.path])
+        _ = runSystemTar(["-xzf", archiveURL.path, "-C", extractDir.path])
 
         let sysInfo = (try? String(contentsOf: extractDir.appendingPathComponent("system-info.txt"), encoding: .utf8)) ?? ""
         let unified = (try? String(contentsOf: extractDir.appendingPathComponent("unified-logs-30m.txt"), encoding: .utf8)) ?? ""

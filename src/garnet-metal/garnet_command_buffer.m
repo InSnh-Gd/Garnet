@@ -1553,7 +1553,7 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 }
 
 - (void)enqueue {
-    int expected = GM_CB_STATUS_NOT_ENQUEUED;
+    gm_cb_status_t expected = GM_CB_STATUS_NOT_ENQUEUED;
     (void)atomic_compare_exchange_strong_explicit(
         &_core.status, &expected, GM_CB_STATUS_ENQUEUED,
         memory_order_acq_rel, memory_order_acquire);
