@@ -9,6 +9,7 @@
 #include "garnet_resources_internal.h"
 #include "garnet_commands_internal.h"
 #include "garnet_async_compute.h"
+#include "core/gm_nocopy_bounds.h"
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <string.h>
@@ -40,6 +41,37 @@ static BOOL gm_host_ptr_is_readonly(const void *ptr, size_t len) {
         addr = next;
     }
     return NO;
+}
+
+static bool gm_mach_vm_region_query(void *ctx, uint64_t query_addr,
+                                    gm_vm_region_span_t *out_span) {
+    const mach_port_t selfTask = *(const mach_port_t *)ctx;
+    mach_vm_address_t cur = (mach_vm_address_t)query_addr;
+    mach_vm_size_t sz = 0u;
+    natural_t depth = 0u;
+    vm_region_submap_short_info_data_64_t info;
+    mach_msg_type_number_t cnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+    kern_return_t kr = mach_vm_region_recurse(selfTask, &cur, &sz, &depth,
+                                              (vm_region_recurse_info_t)&info, &cnt);
+    while (kr == KERN_SUCCESS && cur <= (mach_vm_address_t)query_addr &&
+           sz > 0u && info.is_submap && depth < 16u) {
+        depth++;
+        cnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+        kr = mach_vm_region_recurse(selfTask, &cur, &sz, &depth,
+                                    (vm_region_recurse_info_t)&info, &cnt);
+    }
+    if (kr != KERN_SUCCESS || sz == 0u) return false;
+    out_span->addr = (uint64_t)cur;
+    out_span->size = (uint64_t)sz;
+    out_span->readable = ((info.protection & VM_PROT_READ) != 0);
+    return true;
+}
+
+GARNET_INTERNAL size_t gm_host_ptr_readable_extent(const void *ptr, size_t len) {
+    if (!ptr || len == 0u) return 0u;
+    mach_port_t selfTask = mach_task_self();
+    return gm_vm_readable_extent_walk((uint64_t)(uintptr_t)ptr, len,
+                                      gm_mach_vm_region_query, &selfTask);
 }
 
 @interface RDNA4Buffer () {
@@ -709,6 +741,20 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
         return self;
     }
 
+    gm_nocopy_bounds_t noCopyBounds = gm_nocopy_bounds_plan((size_t)len, (size_t)len, false);
+    BOOL effectiveRo = ro;
+    if (noCopy && bytes != NULL && len > 0u) {
+        const size_t readable = gm_host_ptr_readable_extent(bytes, (size_t)len);
+        if (!effectiveRo && readable > 0u && gm_host_ptr_is_readonly(bytes, readable)) {
+            effectiveRo = YES;
+            _hostReadOnly = YES;
+        }
+        noCopyBounds = gm_nocopy_bounds_plan((size_t)len, readable, !effectiveRo);
+        if (noCopyBounds.fail_closed) {
+            return nil;
+        }
+    }
+
     VkExternalMemoryBufferCreateInfo extBufCi = {
         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
@@ -716,7 +762,8 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     const uint64_t hostAlign = 4096ull;
     uint64_t hostBaseAddr = 0ull, hostSpan = 0ull, hostDelta = 0ull;
     BOOL hostRangeOk = NO;
-    if (noCopy && bytes != NULL && RDNA4R.coreDev.feats.external_memory_host &&
+    if (noCopy && noCopyBounds.allow_host_import && bytes != NULL &&
+        RDNA4R.coreDev.feats.external_memory_host &&
         vk->get_mem_host_ptr_props != NULL) {
         const uint64_t pAddr = (uint64_t)(uintptr_t)bytes;
         hostBaseAddr = pAddr & ~(hostAlign - 1ull);
@@ -863,7 +910,7 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
     }
 
     if (!heap && !wantHostImport) {
-        if (noCopy && !ro) {
+        if (noCopy && !effectiveRo) {
             /* Writable NoCopy buffer MUST alias caller memory; fail closed instead of dropping writeback. */
             vk->destroy_buffer(RDNA4R.dev, _buf, NULL);
             _buf = VK_NULL_HANDLE;
@@ -939,7 +986,14 @@ GARNET_INTERNAL id rdna4_mtl4_indirect_buffer(id dev, uint64_t gpuAddr, uint64_t
             return nil;
         }
         if (bytes && len && _ptr) {
-            memcpy(_ptr, bytes, len);
+            if (noCopy) {
+                if (noCopyBounds.copy_bytes > 0u)
+                    memcpy(_ptr, bytes, noCopyBounds.copy_bytes);
+                if (noCopyBounds.zero_tail_bytes > 0u)
+                    memset((uint8_t *)_ptr + noCopyBounds.copy_bytes, 0, noCopyBounds.zero_tail_bytes);
+            } else {
+                memcpy(_ptr, bytes, len);
+            }
             if (_mem.devLocal) gm_wc_sfence();
         }
     }

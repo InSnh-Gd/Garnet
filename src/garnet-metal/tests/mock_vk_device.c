@@ -44,18 +44,51 @@ void mock_vk_destroy(mock_vk_state_t *st) {
     if (g_mock == st) g_mock = NULL;
 }
 
-void mock_vk_set_env(mock_vk_state_t *st, const char *key, const char *val) {
+void mock_vk_unset_env(mock_vk_state_t *st, const char *key) {
     if (!st || !key) return;
     for (uint32_t i = 0u; i < st->env_count; ++i) {
         if (strcmp(st->env_keys[i], key) == 0) {
-            st->env_vals[i] = val;
+            for (uint32_t j = i + 1u; j < st->env_count; ++j) {
+                memcpy(st->env_keys_buf[j - 1u], st->env_keys_buf[j], sizeof(st->env_keys_buf[0]));
+                memcpy(st->env_vals_buf[j - 1u], st->env_vals_buf[j], sizeof(st->env_vals_buf[0]));
+                st->env_keys[j - 1u] = st->env_keys_buf[j - 1u];
+                st->env_vals[j - 1u] = st->env_vals_buf[j - 1u];
+            }
+            st->env_count--;
+            st->env_keys[st->env_count] = NULL;
+            st->env_vals[st->env_count] = NULL;
+            return;
+        }
+    }
+}
+
+const char *mock_vk_get_env(const mock_vk_state_t *st, const char *key) {
+    if (!st || !key) return NULL;
+    for (uint32_t i = 0u; i < st->env_count; ++i) {
+        if (strcmp(st->env_keys[i], key) == 0) return st->env_vals[i];
+    }
+    return NULL;
+}
+
+void mock_vk_set_env(mock_vk_state_t *st, const char *key, const char *val) {
+    if (!st || !key) return;
+    if (!val) {
+        mock_vk_unset_env(st, key);
+        return;
+    }
+    for (uint32_t i = 0u; i < st->env_count; ++i) {
+        if (strcmp(st->env_keys[i], key) == 0) {
+            snprintf(st->env_vals_buf[i], sizeof(st->env_vals_buf[i]), "%s", val);
+            st->env_vals[i] = st->env_vals_buf[i];
             return;
         }
     }
     if (st->env_count < 16u) {
-        st->env_keys[st->env_count] = key;
-        st->env_vals[st->env_count] = val;
-        st->env_count++;
+        uint32_t idx = st->env_count++;
+        snprintf(st->env_keys_buf[idx], sizeof(st->env_keys_buf[idx]), "%s", key);
+        snprintf(st->env_vals_buf[idx], sizeof(st->env_vals_buf[idx]), "%s", val);
+        st->env_keys[idx] = st->env_keys_buf[idx];
+        st->env_vals[idx] = st->env_vals_buf[idx];
     }
 }
 
@@ -1485,11 +1518,22 @@ void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk) {
 }
 
 static const char *mv_plat_getenv(void *ctx, const char *key) {
+    return mock_vk_get_env((const mock_vk_state_t *)ctx, key);
+}
+
+static int mv_plat_setenv(void *ctx, const char *key, const char *val, int overwrite) {
     mock_vk_state_t *st = (mock_vk_state_t *)ctx;
-    for (uint32_t i = 0u; i < st->env_count; ++i) {
-        if (strcmp(st->env_keys[i], key) == 0) return st->env_vals[i];
-    }
-    return NULL;
+    if (!st || !key || !val) return -1;
+    if (!overwrite && mock_vk_get_env(st, key) != NULL) return 0;
+    mock_vk_set_env(st, key, val);
+    return 0;
+}
+
+static int mv_plat_unsetenv(void *ctx, const char *key) {
+    mock_vk_state_t *st = (mock_vk_state_t *)ctx;
+    if (!st || !key) return -1;
+    mock_vk_unset_env(st, key);
+    return 0;
 }
 
 static uint64_t mv_plat_now(void *ctx) {
@@ -1517,6 +1561,8 @@ void mock_vk_fill_platform(mock_vk_state_t *st, gm_platform_ops_t *plat) {
     *plat = gm_platform_posix_default();
     plat->ctx = st;
     plat->getenv_fn = mv_plat_getenv;
+    plat->setenv_fn = mv_plat_setenv;
+    plat->unsetenv_fn = mv_plat_unsetenv;
     plat->now_ns_fn = mv_plat_now;
     plat->query_bar0_bytes_fn = mv_plat_bar0;
     plat->fsync_fn = mv_plat_fsync;

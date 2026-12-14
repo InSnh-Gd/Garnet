@@ -21,6 +21,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSSymbol.h>
+#include <sys/kauth.h>
 #include <sys/proc.h>
 
 extern "C" {
@@ -291,10 +292,14 @@ uint32_t agdc_vendor(void *self, uint32_t cmd, unsigned long *in, unsigned long 
         uint32_t maxPipes = 0u;
         const uint32_t nfb = agdc_collect_fbs(fbs, dispIdx);
         agdc_build_port_states(dispIdx, nfb, ports, &maxPipes);
+        const uint32_t uid = static_cast<uint32_t>(kauth_getuid());
+        const bool exposeKptrs = rdna4_agdc_caller_sees_kptrs(uid) != 0;
+        uint64_t zeroFbs[RDNA4_AGDC_MAX_FB] {};
+        const uint64_t pciPtr = exposeKptrs ? reinterpret_cast<uint64_t>(gAg.pci) : 0ull;
+        const uint64_t *fbPtrs = exposeKptrs ? fbs : zeroFbs;
         kr = (nfb > 0u && gAg.pci &&
-              !rdna4_agdc_fill_gpu_capability_ex(outBytes, len,
-                                                 reinterpret_cast<uint64_t>(gAg.pci),
-                                                 fbs, ports, nfb, maxPipes))
+              !rdna4_agdc_fill_gpu_capability_ex(outBytes, len, pciPtr,
+                                                 fbPtrs, ports, nfb, maxPipes))
                  ? 0u
                  : 0xe00002c2u;
         if (kr) gAg.badLen++;

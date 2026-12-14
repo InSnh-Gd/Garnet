@@ -601,6 +601,97 @@ static void test_sandboxed_pipecache_seed_skip(void) {
     mock_vk_destroy(&mv);
 }
 
+static mock_vk_state_t *g_env_obs_mv = NULL;
+static PFN_vkCreateInstance g_env_obs_next_create_instance = NULL;
+static char g_seen_mesa_disable[64];
+static char g_seen_mesa_dir[256];
+static bool g_env_obs_fail_instance = false;
+
+static VKAPI_ATTR VkResult VKAPI_CALL observe_env_create_instance(
+    const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *ac, VkInstance *out) {
+    const char *dis = g_env_obs_mv ? mock_vk_get_env(g_env_obs_mv, "MESA_SHADER_CACHE_DISABLE") : NULL;
+    const char *dir = g_env_obs_mv ? mock_vk_get_env(g_env_obs_mv, "MESA_SHADER_CACHE_DIR") : NULL;
+    snprintf(g_seen_mesa_disable, sizeof(g_seen_mesa_disable), "%s", dis ? dis : "<unset>");
+    snprintf(g_seen_mesa_dir, sizeof(g_seen_mesa_dir), "%s", dir ? dir : "<unset>");
+    if (g_env_obs_fail_instance) return VK_ERROR_INITIALIZATION_FAILED;
+    return g_env_obs_next_create_instance(ci, ac, out);
+}
+
+static int fake_user_cache_dir(void *ctx, char *buf, size_t cap) {
+    (void)ctx;
+    snprintf(buf, cap, "/tmp/garnet-test-cache");
+    return 0;
+}
+
+static void test_mesa_shader_cache_env_restore(void) {
+    mock_vk_state_t mv;
+    mock_vk_init(&mv);
+    gm_vk_dispatch_t vk;
+    gm_platform_ops_t plat;
+    mock_vk_fill_dispatch(&vk);
+    mock_vk_fill_platform(&mv, &plat);
+    plat.user_cache_dir_fn = fake_user_cache_dir;
+
+    g_env_obs_mv = &mv;
+    g_env_obs_next_create_instance = vk.create_instance;
+    vk.create_instance = observe_env_create_instance;
+
+    /* 1. Garnet-set MESA_SHADER_CACHE_DIR is visible during vkCreateInstance and unset after open. */
+    g_env_obs_fail_instance = false;
+    gm_vk_device_t dev;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(strcmp(g_seen_mesa_dir, "/tmp/garnet-test-cache/org.garnet.radv-cache") == 0);
+    assert(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DIR") == NULL);
+    assert(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DISABLE") == NULL);
+    gm_vk_device_close(&dev);
+
+    /* 2. GARNET_NO_DISK_CACHE sets MESA_SHADER_CACHE_DISABLE=true during open and unsets on exit. */
+    mock_vk_set_env(&mv, "GARNET_NO_DISK_CACHE", "1");
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(strcmp(g_seen_mesa_disable, "true") == 0);
+    assert(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DISABLE") == NULL);
+    gm_vk_device_close(&dev);
+
+    /* 3. Error path during vkCreateInstance still restores prior user-supplied values. */
+    mock_vk_set_env(&mv, "MESA_SHADER_CACHE_DISABLE", "false");
+    mock_vk_set_env(&mv, "MESA_SHADER_CACHE_DIR", "/user/custom-radv");
+    g_env_obs_fail_instance = true;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_ERROR_INITIALIZATION_FAILED);
+    assert(strcmp(g_seen_mesa_disable, "true") == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DISABLE"), "false") == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DIR"), "/user/custom-radv") == 0);
+
+    /* 4. Pre-existing user MESA_SHADER_CACHE_DIR is never clobbered on disk-cache open. */
+    mock_vk_unset_env(&mv, "GARNET_NO_DISK_CACHE");
+    g_env_obs_fail_instance = false;
+    assert(gm_vk_device_open(&dev, &vk, &plat, false) == VK_SUCCESS);
+    assert(strcmp(g_seen_mesa_dir, "/user/custom-radv") == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DIR"), "/user/custom-radv") == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DISABLE"), "false") == 0);
+    gm_vk_device_close(&dev);
+
+    /* 5. Direct guard test covering all 3 vars: overwrite+restore user var, unset Garnet-only vars. */
+    mock_vk_unset_env(&mv, "MESA_SHADER_CACHE_DISABLE");
+    mock_vk_unset_env(&mv, "MESA_SHADER_CACHE_MAX_SIZE");
+    mock_vk_set_env(&mv, "MESA_SHADER_CACHE_DIR", "/user/keep");
+    gm_mesa_cache_env_guard_t guard;
+    gm_mesa_cache_env_init(&guard);
+    assert(gm_mesa_cache_env_set(&guard, &plat, "MESA_SHADER_CACHE_DISABLE", "false", 0) == 0);
+    assert(gm_mesa_cache_env_set(&guard, &plat, "MESA_SHADER_CACHE_DIR", "/garnet/tmp", 1) == 0);
+    assert(gm_mesa_cache_env_set(&guard, &plat, "MESA_SHADER_CACHE_MAX_SIZE", "512M", 0) == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DISABLE"), "false") == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DIR"), "/garnet/tmp") == 0);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_MAX_SIZE"), "512M") == 0);
+    gm_mesa_cache_env_restore(&guard, &plat);
+    assert(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DISABLE") == NULL);
+    assert(strcmp(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_DIR"), "/user/keep") == 0);
+    assert(mock_vk_get_env(&mv, "MESA_SHADER_CACHE_MAX_SIZE") == NULL);
+
+    g_env_obs_mv = NULL;
+    assert(mock_vk_assert_no_leaks(&mv));
+    mock_vk_destroy(&mv);
+}
+
 int main(void) {
     test_feature_negotiation_and_ws_isolation();
     test_pipecache_seatbelt_fsync_and_quarantine();
@@ -610,6 +701,7 @@ int main(void) {
     test_bar0_sample_resolution_prefers_rebar_property();
     test_hic_host_write_gl2_sync_tracking();
     test_sandboxed_pipecache_seed_skip();
+    test_mesa_shader_cache_env_restore();
     puts("PASS test-core-vk-device");
     return 0;
 }

@@ -4,6 +4,8 @@
  * and complete MTLDevice / MTLDeviceSPI factory & capability surface.
  */
 #include "garnet_metal_internal.h"
+#include "garnet_resources_internal.h"
+#include "core/gm_nocopy_bounds.h"
 #include "garnet_commands_internal.h"
 #include "garnet_pipelines_internal.h"
 #include "garnet_shaders_internal.h"
@@ -1536,14 +1538,25 @@ static BOOL gm_nocopy_tile_pool_enabled(void) {
                                      !gm_nocopy_tile_pool_enabled())) {
         [self lazyInitialize];
         rdna4_radv_open(NULL);
+        const size_t readable = gm_host_ptr_readable_extent(ptr, (size_t)len);
+        const gm_nocopy_bounds_t bounds = gm_nocopy_bounds_plan((size_t)len, readable, false);
         RDNA4Buffer *pbuf = [[RDNA4Buffer alloc] initWithDevice:self
                                                          length:len
-                                                        options:(MTLResourceStorageModeShared | RDNA4_OPT_HOST_CACHED)
-                                                          bytes:ptr
+                                                        options:(MTLResourceStorageModeShared |
+                                                                 RDNA4_OPT_HOST_CACHED |
+                                                                 RDNA4_OPT_NOZERO)
+                                                          bytes:NULL
                                                          noCopy:NO
                                                        readOnly:NO
                                                            heap:nil];
         if (pbuf) {
+            if (pbuf->_ptr) {
+                if (bounds.copy_bytes > 0u)
+                    memcpy(pbuf->_ptr, ptr, bounds.copy_bytes);
+                if (bounds.zero_tail_bytes > 0u)
+                    memset((uint8_t *)pbuf->_ptr + bounds.copy_bytes, 0, bounds.zero_tail_bytes);
+                if (pbuf->_mem.devLocal) gm_wc_sfence();
+            }
             pbuf->_hostReadOnly = YES;
             pbuf->_origHostPtr = ptr;
             pbuf->_deallocator = [dealloc copy];

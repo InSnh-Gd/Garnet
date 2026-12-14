@@ -192,6 +192,28 @@ void test_wire_builders(Suite &s) {
             rdna4_agdc_rd32(cap, 0x2cu) == 4u,
             "0x980 single DP display reports dp:1 dvi:0 aux:port1 max:4");
 
+    // 0x980 kernel-pointer UID filter: only root (0) and WindowServer (88) receive raw kptrs,
+    // and zeroed pci/fbs preserve port masks, stream counts, and maxStreams cleanly.
+    s.check(rdna4_agdc_caller_sees_kptrs(0u) != 0 &&
+            rdna4_agdc_caller_sees_kptrs(88u) != 0 &&
+            rdna4_agdc_caller_sees_kptrs(1u) == 0 &&
+            rdna4_agdc_caller_sees_kptrs(501u) == 0 &&
+            rdna4_agdc_caller_sees_kptrs(0xffffffffu) == 0,
+            "0x980 UID filter allows only root (0) and WindowServer (88)");
+    const uint64_t zeroFbs[2] = {0ull, 0ull};
+    s.check(rdna4_agdc_fill_gpu_capability_ex(cap, sizeof(cap), 0ull, zeroFbs, ports, 2u, 4u) == 0 &&
+            rdna4_agdc_rd64(cap, 0x00u) == 0x6ull &&
+            rdna4_agdc_rd64(cap, 0x10u) == 0x6ull &&
+            rdna4_agdc_rd64(cap, 0x18u) == 0x2ull &&
+            rdna4_agdc_rd32(cap, 0x20u) == 1u &&
+            rdna4_agdc_rd32(cap, 0x24u) == 1u &&
+            rdna4_agdc_rd32(cap, 0x2cu) == 4u &&
+            rdna4_agdc_rd32(cap, 0x30u) == 2u &&
+            rdna4_agdc_rd64(cap, 0x34u) == 0ull &&
+            rdna4_agdc_rd64(cap, 0x3cu) == 0ull &&
+            rdna4_agdc_rd64(cap, 0x44u) == 0ull,
+            "0x980 with zeroed pci/fbs preserves port masks and stream counts without leaking kptrs");
+
     // 0x921 link config: live timing, associated port/stream, flags, polarity, HDR10 color/bpc, DSC.
     rdna4_agdc_raster liveR {2560u, 1440u, 2720u, 1525u, 48u, 32u, 3u, 5u, 597180000ull};
     rdna4_agdc_timing lt {};

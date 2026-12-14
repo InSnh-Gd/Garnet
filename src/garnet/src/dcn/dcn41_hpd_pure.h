@@ -148,6 +148,30 @@ constexpr bool hpd_should_fire_connect_interrupt(bool connected, bool onlineEdge
 	return !connected || onlineEdge || !isShort || edidUpdated || coldBroughtUp;
 }
 
+// Asynchronous replay delay for a kIOFBConnectInterruptType notification that
+// arrived before the framebuffer client registered or enabled its callback.
+constexpr uint32_t kConnectReplayDelayMs = 100u;
+
+struct ConnectOwedLatch {
+	bool owed { false };
+
+	constexpr void record_missed(bool stopping) {
+		owed = !stopping;
+	}
+
+	constexpr void consume_on_dispatch() {
+		owed = false;
+	}
+
+	constexpr bool should_schedule_replay_on_arm(bool stopping, bool slotReady) const {
+		return !stopping && slotReady && owed;
+	}
+
+	constexpr void clear_on_stop() {
+		owed = false;
+	}
+};
+
 // DIG_FIFO_CTRL0 helpers.
 constexpr bool dig_fifo_has_error(uint32_t regVal) {
 	return regVal == 0xffffffffu || (regVal & kDigFifoErrorMask) != 0u;

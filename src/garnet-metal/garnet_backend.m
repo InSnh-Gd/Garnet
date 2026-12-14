@@ -2361,13 +2361,17 @@ static void gm_open_radv_attempt(void) {
                         preXlateKey, radvUuid8, getenv("MESA_SHADER_CACHE_MAX_SIZE"),
                         freeBytes, &RDNA4R.cachePlan);
 
+    gm_platform_ops_t plat = gm_default_platform();
+    gm_mesa_cache_env_guard_t mesaEnvGuard;
+    gm_mesa_cache_env_init(&mesaEnvGuard);
     if (RDNA4R.cachePlan.mesa_cache_disable) {
-        setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+        (void)gm_mesa_cache_env_set(&mesaEnvGuard, &plat, "MESA_SHADER_CACHE_DISABLE", "true", 1);
     } else {
-        if (!getenv("MESA_SHADER_CACHE_DISABLE")) setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
-        if (RDNA4R.cachePlan.radv_dir[0]) setenv("MESA_SHADER_CACHE_DIR", RDNA4R.cachePlan.radv_dir, 1);
-        if (RDNA4R.cachePlan.mesa_max_size[0] && !getenv("MESA_SHADER_CACHE_MAX_SIZE"))
-            setenv("MESA_SHADER_CACHE_MAX_SIZE", RDNA4R.cachePlan.mesa_max_size, 0);
+        (void)gm_mesa_cache_env_set(&mesaEnvGuard, &plat, "MESA_SHADER_CACHE_DISABLE", "false", 0);
+        if (RDNA4R.cachePlan.radv_dir[0])
+            (void)gm_mesa_cache_env_set(&mesaEnvGuard, &plat, "MESA_SHADER_CACHE_DIR", RDNA4R.cachePlan.radv_dir, 1);
+        if (RDNA4R.cachePlan.mesa_max_size[0])
+            (void)gm_mesa_cache_env_set(&mesaEnvGuard, &plat, "MESA_SHADER_CACHE_MAX_SIZE", RDNA4R.cachePlan.mesa_max_size, 0);
     }
 
     /* Requested GPL / dynamic-state-3 / RT extensions configured on Vulkan device open. */
@@ -2389,6 +2393,7 @@ static void gm_open_radv_attempt(void) {
     }
     gm_vk_dispatch_t vk;
     if (!gm_populate_radv_dispatch_preopen(g_radvHandle, &vk)) {
+        gm_mesa_cache_env_restore(&mesaEnvGuard, &plat);
         RDNA4LOG_ERR("failed to load libvulkan_radeon.dylib Vulkan entry points");
         return;
     }
@@ -2397,8 +2402,9 @@ static void gm_open_radv_attempt(void) {
         vk.radv_set_service_class = NULL;
     }
 
-    gm_platform_ops_t plat = gm_default_platform();
-    if (gm_vk_device_open(&RDNA4R.coreDev, &vk, &plat, rdna4_is_ws() ? true : false) != VK_SUCCESS) {
+    VkResult openR = gm_vk_device_open(&RDNA4R.coreDev, &vk, &plat, rdna4_is_ws() ? true : false);
+    gm_mesa_cache_env_restore(&mesaEnvGuard, &plat);
+    if (openR != VK_SUCCESS) {
         return;
     }
 

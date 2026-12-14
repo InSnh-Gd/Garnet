@@ -267,8 +267,10 @@ private:
     void     vblDispatchDrain();
     void     connectDispatchDrain();
     void     fireConnectInterrupt();
+    void     scheduleConnectReplayIfOwed();
     void     onVblTimer();
     void     onHpdTimer();
+    void     onConnectReplayTimer();
     void     syncHardwareVbl(bool want, GarnetDriver *knownDriver = nullptr);
     void     syncHardwareHpd(bool want, GarnetDriver *knownDriver = nullptr);
     void     scheduleVblTimerIfEnabled();
@@ -276,6 +278,7 @@ private:
     void     armHardwareHpdIfReady(GarnetDriver *driver);
     static void vblTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
     static void hpdTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
+    static void connectReplayTimerTrampoline(OSObject *target, IOTimerEventSource *sender);
 
     // Hardware cursor (GarnetPrimaryFbCursor.cpp)
     bool     initCursorSlot(GarnetDriver *driver);
@@ -381,10 +384,12 @@ private:
     IOWorkLoop                 *fWorkLoop       { nullptr };
     IOTimerEventSource         *fVblTimer       { nullptr };
     IOTimerEventSource         *fHpdTimer       { nullptr };
+    IOTimerEventSource         *fConnectReplayTimer { nullptr };
     IOTimerEventSource         *fUclkTimer      { nullptr };
     IOTimerEventSource         *fHdrExitTimer   { nullptr };
     IrqSlot                     fVblSlot        {};
     IrqSlot                     fConnectSlot    {};
+    rdna4hpd::ConnectOwedLatch  fConnectOwed    {};
     bool                        fHwVblArmed     { false };
     bool                        fHwHpdArmed     { false };
     bool                        fHpdRecoverAllowed { true };

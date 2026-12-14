@@ -127,6 +127,13 @@ static inline int rdna4_agdc_fill_vendor_info(uint8_t *out, size_t len)
     return 0;
 }
 
+/* Only root (uid 0) and WindowServer (uid 88) may receive raw kernel object
+ * pointers in AGDC 0x980 replies; unprivileged callers receive zeroed pointers. */
+static inline int rdna4_agdc_caller_sees_kptrs(uint32_t uid)
+{
+    return (uid == 0u || uid == 88u) ? 1 : 0;
+}
+
 static inline int rdna4_agdc_fill_gpu_capability_ex(uint8_t *out, size_t len, uint64_t pci,
                                                     const uint64_t *fbs,
                                                     const rdna4_agdc_port_state *ports,

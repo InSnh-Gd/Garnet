@@ -504,6 +504,24 @@ gm_bar_policy_t gm_vk_derive_bar_policy(uint64_t bar0_bytes,
                                         uint64_t vram_bytes,
                                         bool shared_vram_env);
 
+/* Scoped save/restore guard for MESA_SHADER_CACHE_* env vars set during VkDevice open
+ * so loginwindow/WindowServer never leak Garnet-injected cache vars into child processes
+ * while preserving any pre-existing user-supplied values. */
+typedef struct {
+    bool  modified[3];
+    bool  had_prior[3];
+    char *prior_val[3];
+} gm_mesa_cache_env_guard_t;
+
+void gm_mesa_cache_env_init(gm_mesa_cache_env_guard_t *g);
+int  gm_mesa_cache_env_set(gm_mesa_cache_env_guard_t *g,
+                           const gm_platform_ops_t *plat,
+                           const char *key,
+                           const char *val,
+                           int overwrite);
+void gm_mesa_cache_env_restore(gm_mesa_cache_env_guard_t *g,
+                               const gm_platform_ops_t *plat);
+
 /* Initialize Vulkan 1.3/1.4 device through injected dispatch table (RADV or Mock VkDevice). */
 VkResult gm_vk_device_open(gm_vk_device_t *d,
                            const gm_vk_dispatch_t *vk_in,

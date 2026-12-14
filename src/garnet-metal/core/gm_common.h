@@ -448,6 +448,7 @@ typedef struct gm_platform_ops {
     void        *ctx;
     const char *(*getenv_fn)(void *ctx, const char *key);
     int         (*setenv_fn)(void *ctx, const char *key, const char *val, int overwrite);
+    int         (*unsetenv_fn)(void *ctx, const char *key);
     uint64_t    (*now_ns_fn)(void *ctx);
     int         (*sandbox_check_fn)(void *ctx, const char *op, const char *path);
     int         (*user_cache_dir_fn)(void *ctx, char *buf, size_t cap);
@@ -486,6 +487,16 @@ static inline int gm_posix_setenv(void *ctx, const char *key, const char *val, i
 #endif
 }
 
+static inline int gm_posix_unsetenv(void *ctx, const char *key) {
+    (void)ctx;
+#if (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L) || defined(_GNU_SOURCE) || defined(__APPLE__)
+    return key ? unsetenv(key) : -1;
+#else
+    (void)key;
+    return -1;
+#endif
+}
+
 static inline int gm_posix_fsync(void *ctx, int fd) {
     (void)ctx;
     return fsync(fd);
@@ -496,10 +507,11 @@ static inline gm_platform_ops_t gm_platform_posix_default(void) {
     memset(&ops, 0, sizeof(ops));
     /* Leave getenv_fn NULL for POSIX getenv() so hot-path callers can distinguish
      * real process env (safe to cache via pthread_once) from test-injected mocks. */
-    ops.getenv_fn = NULL;
-    ops.setenv_fn = gm_posix_setenv;
-    ops.now_ns_fn = gm_posix_now_ns;
-    ops.fsync_fn  = gm_posix_fsync;
+    ops.getenv_fn   = NULL;
+    ops.setenv_fn   = gm_posix_setenv;
+    ops.unsetenv_fn = gm_posix_unsetenv;
+    ops.now_ns_fn   = gm_posix_now_ns;
+    ops.fsync_fn    = gm_posix_fsync;
     return ops;
 }
 

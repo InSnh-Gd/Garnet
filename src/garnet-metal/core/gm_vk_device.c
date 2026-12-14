@@ -24,6 +24,92 @@ static const char *gm_vk_env_str(const gm_platform_ops_t *p, const char *key) {
     return (p && p->getenv_fn) ? p->getenv_fn(p->ctx, key) : getenv(key);
 }
 
+static const char *const k_mesa_cache_env_keys[3] = {
+    "MESA_SHADER_CACHE_DISABLE",
+    "MESA_SHADER_CACHE_DIR",
+    "MESA_SHADER_CACHE_MAX_SIZE",
+};
+
+static int gm_mesa_cache_env_slot(const char *key) {
+    if (!key) return -1;
+    for (int i = 0; i < 3; ++i) {
+        if (strcmp(key, k_mesa_cache_env_keys[i]) == 0) return i;
+    }
+    return -1;
+}
+
+void gm_mesa_cache_env_init(gm_mesa_cache_env_guard_t *g) {
+    if (!g) return;
+    memset(g, 0, sizeof(*g));
+}
+
+int gm_mesa_cache_env_set(gm_mesa_cache_env_guard_t *g,
+                          const gm_platform_ops_t *plat,
+                          const char *key,
+                          const char *val,
+                          int overwrite) {
+    if (!g || !key || !val) return -1;
+    const int idx = gm_mesa_cache_env_slot(key);
+    if (idx < 0) return -1;
+    if (plat && !plat->setenv_fn) return 0;
+
+    const char *cur = gm_vk_env_str(plat, key);
+    if (!overwrite && cur != NULL) return 0;
+
+    bool first_mod = false;
+    if (!g->modified[idx]) {
+        if (cur != NULL) {
+            size_t len = strlen(cur) + 1u;
+            char *copy = (char *)malloc(len);
+            if (!copy) return -1;
+            memcpy(copy, cur, len);
+            g->prior_val[idx] = copy;
+            g->had_prior[idx] = true;
+        } else {
+            g->prior_val[idx] = NULL;
+            g->had_prior[idx] = false;
+        }
+        g->modified[idx] = true;
+        first_mod = true;
+    }
+
+    int rc = plat ? plat->setenv_fn(plat->ctx, key, val, overwrite)
+                  : gm_posix_setenv(NULL, key, val, overwrite);
+    if (rc != 0 && first_mod) {
+        free(g->prior_val[idx]);
+        g->prior_val[idx] = NULL;
+        g->had_prior[idx] = false;
+        g->modified[idx] = false;
+    }
+    return rc;
+}
+
+void gm_mesa_cache_env_restore(gm_mesa_cache_env_guard_t *g,
+                               const gm_platform_ops_t *plat) {
+    if (!g) return;
+    for (int i = 0; i < 3; ++i) {
+        if (!g->modified[i]) continue;
+        const char *key = k_mesa_cache_env_keys[i];
+        if (g->had_prior[i] && g->prior_val[i]) {
+            if (plat) {
+                if (plat->setenv_fn) (void)plat->setenv_fn(plat->ctx, key, g->prior_val[i], 1);
+            } else {
+                (void)gm_posix_setenv(NULL, key, g->prior_val[i], 1);
+            }
+        } else {
+            if (plat) {
+                if (plat->unsetenv_fn) (void)plat->unsetenv_fn(plat->ctx, key);
+            } else {
+                (void)gm_posix_unsetenv(NULL, key);
+            }
+        }
+        free(g->prior_val[i]);
+        g->prior_val[i] = NULL;
+        g->had_prior[i] = false;
+        g->modified[i] = false;
+    }
+}
+
 static bool gm_vk_has_ext(const VkExtensionProperties *exts, uint32_t count, const char *name) {
     for (uint32_t i = 0u; i < count; ++i) {
         if (strcmp(exts[i].extensionName, name) == 0) return true;
@@ -666,18 +752,21 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     gm_mutex_init(&d->compute_q_mu, GM_LOCK_RANK_QUEUE, "compute_q_mu");
     gm_mutex_init(&d->transfer_q_mu, GM_LOCK_RANK_QUEUE, "transfer_q_mu");
 
-    /* Configure Darwin RADV disk cache before opening instance. */
+    /* Configure Darwin RADV disk cache before opening instance, restoring any
+     * Garnet-written MESA_SHADER_CACHE_* vars on every exit path. */
+    gm_mesa_cache_env_guard_t env_guard;
+    gm_mesa_cache_env_init(&env_guard);
     const bool no_disk = gm_vk_env_eq(&d->plat, "GARNET_NO_DISK_CACHE", "1") ||
                          gm_vk_env_eq(&d->plat, "GARNET_NOPCACHE", "1");
     d->disk_cache_enabled = !no_disk;
     if (no_disk) {
-        if (d->plat.setenv_fn) d->plat.setenv_fn(d->plat.ctx, "MESA_SHADER_CACHE_DISABLE", "true", 1);
+        (void)gm_mesa_cache_env_set(&env_guard, &d->plat, "MESA_SHADER_CACHE_DISABLE", "true", 1);
     } else if (d->plat.user_cache_dir_fn) {
         char udir[384];
         if (d->plat.user_cache_dir_fn(d->plat.ctx, udir, sizeof(udir)) == 0 && udir[0]) {
             char radv_dir[512];
             snprintf(radv_dir, sizeof(radv_dir), "%s/org.garnet.radv-cache", udir);
-            if (d->plat.setenv_fn) d->plat.setenv_fn(d->plat.ctx, "MESA_SHADER_CACHE_DIR", radv_dir, 0);
+            (void)gm_mesa_cache_env_set(&env_guard, &d->plat, "MESA_SHADER_CACHE_DIR", radv_dir, 0);
             snprintf(d->cache_path, sizeof(d->cache_path), "%s/garnet-pipecache.%s.bin",
                      udir, is_ws ? "WindowServer" : "app");
         }
@@ -715,17 +804,23 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
         d->vk.create_instance = (PFN_vkCreateInstance)d->vk.get_instance_proc_addr(
             VK_NULL_HANDLE, "vkCreateInstance");
     }
-    if (!d->vk.create_instance)
+    if (!d->vk.create_instance) {
+        gm_mesa_cache_env_restore(&env_guard, &d->plat);
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     VkResult r = d->vk.create_instance(&ici, NULL, &d->inst);
-    if (r != VK_SUCCESS) return r;
+    if (r != VK_SUCCESS) {
+        gm_mesa_cache_env_restore(&env_guard, &d->plat);
+        return r;
+    }
 
     /* Stage 2 (post-vkCreateInstance): resolve instance/physical-device procs via GIPA(inst). */
     gm_vk_resolve_instance_procs(&d->vk, d->inst);
     if (!d->vk.enumerate_physical_devices || !d->vk.create_device) {
         if (d->vk.destroy_instance) d->vk.destroy_instance(d->inst, NULL);
         d->inst = VK_NULL_HANDLE;
+        gm_mesa_cache_env_restore(&env_guard, &d->plat);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
@@ -734,6 +829,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || pd_cnt == 0u || d->pd == VK_NULL_HANDLE) {
         if (d->vk.destroy_instance) d->vk.destroy_instance(d->inst, NULL);
         d->inst = VK_NULL_HANDLE;
+        gm_mesa_cache_env_restore(&env_guard, &d->plat);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
@@ -1831,6 +1927,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     if (r != VK_SUCCESS) {
         if (d->vk.destroy_instance) d->vk.destroy_instance(d->inst, NULL);
         d->inst = VK_NULL_HANDLE;
+        gm_mesa_cache_env_restore(&env_guard, &d->plat);
         return r;
     }
 
@@ -2125,6 +2222,7 @@ VkResult gm_vk_device_open(gm_vk_device_t *d,
     }
 
     d->ok = true;
+    gm_mesa_cache_env_restore(&env_guard, &d->plat);
     return VK_SUCCESS;
 }
 

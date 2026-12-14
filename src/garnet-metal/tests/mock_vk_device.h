@@ -155,6 +155,8 @@ typedef struct {
     uint32_t        pipeline_binary_calls;
 
     /* Simulated environment overrides (key=value pairs). */
+    char            env_keys_buf[16][64];
+    char            env_vals_buf[16][512];
     const char     *env_keys[16];
     const char     *env_vals[16];
     uint32_t        env_count;
@@ -163,6 +165,8 @@ typedef struct {
 void mock_vk_init(mock_vk_state_t *st);
 void mock_vk_destroy(mock_vk_state_t *st);
 void mock_vk_set_env(mock_vk_state_t *st, const char *key, const char *val);
+void mock_vk_unset_env(mock_vk_state_t *st, const char *key);
+const char *mock_vk_get_env(const mock_vk_state_t *st, const char *key);
 void mock_vk_fill_dispatch(gm_vk_dispatch_t *vk);
 void mock_vk_fill_platform(mock_vk_state_t *st, gm_platform_ops_t *plat);
 void mock_vk_bind_current(mock_vk_state_t *st);

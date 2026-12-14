@@ -735,6 +735,39 @@ void test_healed_hpd_coalescing() {
 	       "out-of-range HPD pin is ignored safely");
 }
 
+void test_connect_owed_async_replay_latch() {
+	using namespace rdna4hpd;
+
+	ConnectOwedLatch latch {};
+	expect(!latch.owed, "connect-owed latch starts clear");
+	expect(!latch.should_schedule_replay_on_arm(/*stopping=*/false, /*slotReady=*/true),
+	       "arming with no missed connect does not schedule replay");
+
+	// Missed connect before registration/enable latches owed state.
+	latch.record_missed(/*stopping=*/false);
+	expect(latch.owed, "missed connect while running latches owed state");
+	expect(!latch.should_schedule_replay_on_arm(/*stopping=*/false, /*slotReady=*/false),
+	       "disabled/unregistered slot does not schedule replay");
+	expect(latch.should_schedule_replay_on_arm(/*stopping=*/false, /*slotReady=*/true),
+	       "arming a ready slot while owed schedules async replay");
+	expect(kConnectReplayDelayMs == 100u, "async replay delay is 100 ms");
+
+	// Dispatch consumes the latch so a subsequent arm/timer does not double-fire.
+	latch.consume_on_dispatch();
+	expect(!latch.owed, "successful dispatch clears owed latch");
+	expect(!latch.should_schedule_replay_on_arm(/*stopping=*/false, /*slotReady=*/true),
+	       "consumed latch does not reschedule replay");
+
+	// Teardown/stop clears latched owed state and suppresses future latching or replay.
+	latch.record_missed(/*stopping=*/false);
+	expect(!latch.should_schedule_replay_on_arm(/*stopping=*/true, /*slotReady=*/true),
+	       "stopping suppresses replay scheduling");
+	latch.clear_on_stop();
+	expect(!latch.owed, "clear_on_stop clears owed latch");
+	latch.record_missed(/*stopping=*/true);
+	expect(!latch.owed, "record_missed while stopping stays clear");
+}
+
 }  // namespace
 
 int main() {
@@ -749,6 +782,7 @@ int main() {
 	test_watchdog_tick_and_linkloss_d0();
 	test_offline_to_online_gamma_reset_edge();
 	test_healed_hpd_coalescing();
+	test_connect_owed_async_replay_latch();
 	std::printf("dcn41_hpd_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }

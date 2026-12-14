@@ -51,6 +51,15 @@ void AMDGarnetPrimaryFramebuffer::setupVblAndHpdTimers() {
         hpd = nullptr;
     }
 
+    IOTimerEventSource *connReplay = IOTimerEventSource::timerEventSource(
+        this, &AMDGarnetPrimaryFramebuffer::connectReplayTimerTrampoline);
+    if (connReplay && wl->addEventSource(connReplay) == kIOReturnSuccess) {
+        connReplay->enable();
+    } else if (connReplay) {
+        connReplay->release();
+        connReplay = nullptr;
+    }
+
     IOTimerEventSource *uclk = IOTimerEventSource::timerEventSource(
         this, &AMDGarnetPrimaryFramebuffer::uclkWatchdogTrampoline);
     if (uclk && wl->addEventSource(uclk) == kIOReturnSuccess) {
@@ -80,23 +89,28 @@ void AMDGarnetPrimaryFramebuffer::setupVblAndHpdTimers() {
         IOLockUnlock(fVblLock);
         IOLockLock(fHpdLock);
         fHpdTimer = hpd;
+        fConnectReplayTimer = connReplay;
         IOLockUnlock(fHpdLock);
         install = true;
     }
     IOLockUnlock(fFbLock);
 
     if (!install) {
-        if (vbl)     { vbl->cancelTimeout();     vbl->disable();     wl->removeEventSource(vbl);     vbl->release(); }
-        if (hpd)     { hpd->cancelTimeout();     hpd->disable();     wl->removeEventSource(hpd);     hpd->release(); }
-        if (uclk)    { uclk->cancelTimeout();    uclk->disable();    wl->removeEventSource(uclk);    uclk->release(); }
-        if (hdrExit) { hdrExit->cancelTimeout(); hdrExit->disable(); wl->removeEventSource(hdrExit); hdrExit->release(); }
+        if (vbl)        { vbl->cancelTimeout();        vbl->disable();        wl->removeEventSource(vbl);        vbl->release(); }
+        if (hpd)        { hpd->cancelTimeout();        hpd->disable();        wl->removeEventSource(hpd);        hpd->release(); }
+        if (connReplay) { connReplay->cancelTimeout(); connReplay->disable(); wl->removeEventSource(connReplay); connReplay->release(); }
+        if (uclk)       { uclk->cancelTimeout();       uclk->disable();       wl->removeEventSource(uclk);       uclk->release(); }
+        if (hdrExit)    { hdrExit->cancelTimeout();    hdrExit->disable();    wl->removeEventSource(hdrExit);    hdrExit->release(); }
         wl->release();
+    } else {
+        scheduleConnectReplayIfOwed();
     }
 }
 
 void AMDGarnetPrimaryFramebuffer::teardownVblAndHpdTimers() {
     IOTimerEventSource *vbl = nullptr;
     IOTimerEventSource *hpd = nullptr;
+    IOTimerEventSource *connReplay = nullptr;
     IOWorkLoop *wl = nullptr;
     OSObject *vblTarget = nullptr;
     OSObject *connTarget = nullptr;
@@ -116,8 +130,11 @@ void AMDGarnetPrimaryFramebuffer::teardownVblAndHpdTimers() {
         IOLockLock(fHpdLock);
         hpd = fHpdTimer;
         fHpdTimer = nullptr;
+        connReplay = fConnectReplayTimer;
+        fConnectReplayTimer = nullptr;
         connTarget = fConnectSlot.target;
         fConnectSlot = IrqSlot{};
+        fConnectOwed.clear_on_stop();
         fHwHpdArmed = false;
         IOLockUnlock(fHpdLock);
     }
@@ -139,6 +156,12 @@ void AMDGarnetPrimaryFramebuffer::teardownVblAndHpdTimers() {
         hpd->disable();
         if (wl) wl->removeEventSource(hpd);
         hpd->release();
+    }
+    if (connReplay) {
+        connReplay->cancelTimeout();
+        connReplay->disable();
+        if (wl) wl->removeEventSource(connReplay);
+        connReplay->release();
     }
     if (wl) {
         wl->release();
@@ -164,20 +187,31 @@ void AMDGarnetPrimaryFramebuffer::connectDispatchDrain() {
 }
 
 void AMDGarnetPrimaryFramebuffer::fireConnectInterrupt() {
-    if (!fHpdLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) return;
+    if (!fHpdLock) return;
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        IOLockLock(fHpdLock);
+        fConnectOwed.clear_on_stop();
+        IOLockUnlock(fHpdLock);
+        return;
+    }
 
     IOFBInterruptProc proc = nullptr;
     OSObject *target = nullptr;
     void *ref = nullptr;
 
     IOLockLock(fHpdLock);
-    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u &&
-        fConnectSlot.used && fConnectSlot.enabled && fConnectSlot.proc) {
+    const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+    if (stopping) {
+        fConnectOwed.clear_on_stop();
+    } else if (fConnectSlot.used && fConnectSlot.enabled && fConnectSlot.proc) {
+        fConnectOwed.consume_on_dispatch();
         proc   = fConnectSlot.proc;
         target = fConnectSlot.target;
         ref    = fConnectSlot.ref;
         if (target) target->retain();
         __atomic_fetch_add(&fConnectInFlight, 1u, __ATOMIC_ACQ_REL);
+    } else {
+        fConnectOwed.record_missed(false);
     }
     IOLockUnlock(fHpdLock);
 
@@ -185,6 +219,29 @@ void AMDGarnetPrimaryFramebuffer::fireConnectInterrupt() {
         proc(target, ref);
         if (target) target->release();
         __atomic_fetch_sub(&fConnectInFlight, 1u, __ATOMIC_ACQ_REL);
+    }
+}
+
+void AMDGarnetPrimaryFramebuffer::scheduleConnectReplayIfOwed() {
+    if (!fHpdLock) return;
+    IOTimerEventSource *replayTimer = nullptr;
+
+    IOLockLock(fHpdLock);
+    const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+    if (stopping) {
+        fConnectOwed.clear_on_stop();
+    } else {
+        const bool slotReady = fConnectSlot.used && fConnectSlot.enabled && (fConnectSlot.proc != nullptr);
+        if (fConnectOwed.should_schedule_replay_on_arm(false, slotReady) && fConnectReplayTimer) {
+            replayTimer = fConnectReplayTimer;
+            replayTimer->retain();
+        }
+    }
+    IOLockUnlock(fHpdLock);
+
+    if (replayTimer) {
+        (void)replayTimer->setTimeoutMS(rdna4hpd::kConnectReplayDelayMs);
+        replayTimer->release();
     }
 }
 
@@ -323,6 +380,26 @@ void AMDGarnetPrimaryFramebuffer::vblTimerTrampoline(OSObject *target, IOTimerEv
 void AMDGarnetPrimaryFramebuffer::hpdTimerTrampoline(OSObject *target, IOTimerEventSource *) {
     auto *fb = castPrimaryFb(target);
     if (fb) fb->onHpdTimer();
+}
+
+void AMDGarnetPrimaryFramebuffer::connectReplayTimerTrampoline(OSObject *target, IOTimerEventSource *) {
+    auto *fb = castPrimaryFb(target);
+    if (fb) fb->onConnectReplayTimer();
+}
+
+void AMDGarnetPrimaryFramebuffer::onConnectReplayTimer() {
+    if (!fHpdLock) return;
+    bool owed = false;
+    IOLockLock(fHpdLock);
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        fConnectOwed.clear_on_stop();
+    } else {
+        owed = fConnectOwed.owed;
+    }
+    IOLockUnlock(fHpdLock);
+    if (owed) {
+        fireConnectInterrupt();
+    }
 }
 
 void AMDGarnetPrimaryFramebuffer::onHardwareVbl(uint32_t otg) {
@@ -860,6 +937,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::registerForInterruptType(IOSelect interrup
             connectDispatchDrain();
             oldTarget->release();
         }
+        scheduleConnectReplayIfOwed();
         return kIOReturnSuccess;
     }
 
@@ -895,12 +973,21 @@ IOReturn AMDGarnetPrimaryFramebuffer::unregisterInterrupt(void *interruptRef) {
     }
 
     if (interruptRef == &fConnectSlot) {
+        IOTimerEventSource *replayTimer = nullptr;
         OSObject *oldTarget = nullptr;
         IOLockLock(fHpdLock);
         oldTarget = fConnectSlot.target;
         fConnectSlot = IrqSlot{};
+        if (fConnectReplayTimer) {
+            replayTimer = fConnectReplayTimer;
+            replayTimer->retain();
+        }
         IOLockUnlock(fHpdLock);
 
+        if (replayTimer) {
+            replayTimer->cancelTimeout();
+            replayTimer->release();
+        }
         connectDispatchDrain();
         if (oldTarget) oldTarget->release();
         return kIOReturnSuccess;
@@ -946,13 +1033,39 @@ IOReturn AMDGarnetPrimaryFramebuffer::setInterruptState(void *interruptRef, UInt
     }
 
     if (interruptRef == &fConnectSlot) {
+        IOTimerEventSource *replayTimer = nullptr;
+        bool scheduleReplay = false;
+        bool cancelReplay = false;
         IOLockLock(fHpdLock);
         if (!fConnectSlot.used) {
             IOLockUnlock(fHpdLock);
             return kIOReturnBadArgument;
         }
         fConnectSlot.enabled = (state != 0u);
+        const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+        if (stopping) {
+            fConnectOwed.clear_on_stop();
+            cancelReplay = true;
+        } else if (fConnectSlot.enabled) {
+            const bool slotReady = (fConnectSlot.proc != nullptr);
+            scheduleReplay = fConnectOwed.should_schedule_replay_on_arm(false, slotReady);
+        } else {
+            cancelReplay = true;
+        }
+        if ((scheduleReplay || cancelReplay) && fConnectReplayTimer) {
+            replayTimer = fConnectReplayTimer;
+            replayTimer->retain();
+        }
         IOLockUnlock(fHpdLock);
+
+        if (replayTimer) {
+            if (scheduleReplay) {
+                (void)replayTimer->setTimeoutMS(rdna4hpd::kConnectReplayDelayMs);
+            } else {
+                replayTimer->cancelTimeout();
+            }
+            replayTimer->release();
+        }
         return kIOReturnSuccess;
     }
 
