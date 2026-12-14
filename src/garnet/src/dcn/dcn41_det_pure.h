@@ -31,10 +31,15 @@ constexpr uint32_t kSeg2ArbMallCntl     = 0x0525u; // DCHUBBUB_ARB_MALL_CNTL (ab
 constexpr uint32_t kSeg2CtrlStatus      = 0x053au; // DCHUBBUB_CTRL_STATUS (abs 0x39fa)
 constexpr uint32_t kSeg2TimeoutDetect2  = 0x0541u; // DCHUBBUB_TIMEOUT_DETECTION_CTRL2 (abs 0x3a01)
 
+constexpr uint32_t kSeg2Hubp0Cntl        = 0x05f4u; // HUBP0_DCHUBP_CNTL
+constexpr uint32_t kSeg2Hubp0ClkCntl     = 0x05f5u; // HUBP0_HUBP_CLK_CNTL
 constexpr uint32_t kSeg2HubpReq0TtuQosWm = 0x0621u; // HUBPREQ0_DCN_TTU_QOS_WM
 constexpr uint32_t kSeg2HubpReq0Ttu0     = 0x0623u; // HUBPREQ0_DCN_SURF0_TTU_CNTL0
 constexpr uint32_t kSeg2HubpReq0Ttu1     = 0x0624u; // HUBPREQ0_DCN_SURF0_TTU_CNTL1
 constexpr uint32_t kSeg2HubpStride       = 0x00dcu; // HUBPREQ instance stride
+constexpr uint32_t kHubpBlankEnBit       = 0x00000001u;
+constexpr uint32_t kHubpNoOutstandingBit = 0x00000002u; // HUBP_NO_OUTSTANDING_REQ (bit 1)
+constexpr uint32_t kHubpClkEnableMask    = 0x00011111u; // All HUBP/HUBPREQ/HUBPRET clock gates
 
 constexpr uint32_t kSeg2Optc0Global     = 0x1acau; // ODM0_OPTC_INPUT_GLOBAL_CONTROL (abs 0x4f8a)
 constexpr uint32_t kSeg2Optc0DataSrcSel = 0x1acbu; // ODM0_OPTC_DATA_SOURCE_SELECT (abs 0x4f8b)
@@ -240,6 +245,53 @@ inline ExpandResult expand_single_pipe_det(const Hw &hw, uint32_t activeOtg,
 
 inline ExpandResult expand_single_pipe_det0(const Hw &hw, uint32_t targetSegs = kTargetDet0Segs) {
 	return expand_single_pipe_det(hw, 0u, targetSegs);
+}
+
+// Zero a blanked & drained pipe's DET segments while its OTG is still ticking so DCHUBBUB
+// latches DET<pipe>_SIZE_CURRENT -> 0 on VUPDATE before the secondary OTG is shut down.
+// Fails closed if HUBP is not both blanked and drained (NO_OUTSTANDING_REQ == 1).
+inline Status zero_blanked_pipe_det(const Hw &hw, uint32_t pipe,
+                                    uint32_t pollUs = kDetPollBudgetUs * 2u) {
+	if (!hw.rdSeg2 || !hw.wrSeg2 || pipe >= kNumPipes) return kIoError;
+	const uint32_t reg = kSeg2Det0Ctrl + pipe;
+	const uint32_t cur = hw.rdSeg2(hw.cookie, reg);
+	if (cur == 0xffffffffu) return kIoError;
+	if ((cur & kDetSizeMask) == 0u && ((cur & kDetCurMask) >> kDetCurShift) == 0u) {
+		return kOk;
+	}
+
+	const uint32_t hb = pipe * kSeg2HubpStride;
+	const uint32_t hubpCntl = hw.rdSeg2(hw.cookie, kSeg2Hubp0Cntl + hb);
+	if (hubpCntl == 0xffffffffu) return kIoError;
+	if ((hubpCntl & kHubpBlankEnBit) == 0u || (hubpCntl & kHubpNoOutstandingBit) == 0u) {
+		return kSkippedMultiPipe;
+	}
+
+	const uint32_t clkReg = kSeg2Hubp0ClkCntl + hb;
+	const uint32_t clkBefore = hw.rdSeg2(hw.cookie, clkReg);
+	if (clkBefore == 0xffffffffu) return kIoError;
+	const bool tempClocked = (clkBefore & kHubpClkEnableMask) != kHubpClkEnableMask;
+	if (tempClocked) {
+		if (!hw.wrSeg2(hw.cookie, clkReg, clkBefore | kHubpClkEnableMask)) return kIoError;
+		if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
+	}
+
+	Status status = kOk;
+	if (!hw.wrSeg2(hw.cookie, reg, cur & ~kDetSizeMask)) {
+		status = kIoError;
+	} else if (!wait_crb_current(hw, reg, 0u, pollUs)) {
+		status = kPollTimeout;
+	} else {
+		const uint32_t compAfter = hw.rdSeg2(hw.cookie, kSeg2CompbufCtrl);
+		if (compAfter == 0xffffffffu || (compAfter & kCompbufCfgErrMask) != 0u) {
+			status = kIoError;
+		}
+	}
+
+	if (tempClocked) {
+		(void)hw.wrSeg2(hw.cookie, clkReg, clkBefore);
+	}
+	return status;
 }
 
 // Safely zero a single inactive pipe's DET segments (for example, rolling back after a failed

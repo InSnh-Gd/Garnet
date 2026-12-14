@@ -47,3 +47,4 @@ void     rdna4disp_shutdown(void);
 bool     rdna4disp_refresh_pipes(void);
 bool     rdna4disp_pipe_adopted(void);
 bool     rdna4disp_is_armed(void);
+bool     rdna4disp_ws_rearm_pending(void);

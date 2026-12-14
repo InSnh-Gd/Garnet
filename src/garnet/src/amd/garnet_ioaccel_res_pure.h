@@ -905,4 +905,96 @@ struct PureResRegistry {
     }
 };
 
+// Bounded LRU-evicting map of kernel IOSurface* pointers confirmed by DisplayPipe
+// as primary (dispIdx == 0) or secondary (dispIdx > 0) scanout sources, so shared-VRAM
+// BOs imported before or after DisplayPipe submission (or via a sibling IOAccelResource2
+// wrapper) inherit deterministic primary vs secondary ownership.
+struct PrimarySurfaceSet {
+    static constexpr uint32_t kCap = 16u;
+    static constexpr uint32_t kUnknownDisp = 0xFFFFFFFFu;
+    uint64_t ptrs[kCap] {};
+    uint64_t ticks[kCap] {};
+    uint32_t dispIdx[kCap] {
+        kUnknownDisp, kUnknownDisp, kUnknownDisp, kUnknownDisp,
+        kUnknownDisp, kUnknownDisp, kUnknownDisp, kUnknownDisp,
+        kUnknownDisp, kUnknownDisp, kUnknownDisp, kUnknownDisp,
+        kUnknownDisp, kUnknownDisp, kUnknownDisp, kUnknownDisp,
+    };
+    uint64_t clock { 0ull };
+
+    void clear() {
+        for (uint32_t i = 0u; i < kCap; ++i) {
+            ptrs[i] = 0ull;
+            ticks[i] = 0ull;
+            dispIdx[i] = kUnknownDisp;
+        }
+        clock = 0ull;
+    }
+
+    uint32_t display_index(uint64_t surf) const {
+        if (surf == 0ull) return kUnknownDisp;
+        for (uint32_t i = 0u; i < kCap; ++i) {
+            if (ptrs[i] == surf) return dispIdx[i];
+        }
+        return kUnknownDisp;
+    }
+
+    bool contains(uint64_t surf) const {
+        return display_index(surf) == 0u;
+    }
+
+    bool is_secondary(uint64_t surf) const {
+        const uint32_t di = display_index(surf);
+        return di != kUnknownDisp && di != 0u;
+    }
+
+    void mark_display(uint64_t surf, uint32_t disp) {
+        if (surf == 0ull || disp == kUnknownDisp) return;
+        const uint64_t now = ++clock;
+        uint32_t victim = 0u;
+        uint64_t oldest = ~0ull;
+        for (uint32_t i = 0u; i < kCap; ++i) {
+            if (ptrs[i] == surf) {
+                ticks[i] = now;
+                dispIdx[i] = disp;
+                return;
+            }
+            if (ptrs[i] == 0ull) {
+                victim = i;
+                oldest = 0ull;
+            } else if (oldest != 0ull && ticks[i] < oldest) {
+                oldest = ticks[i];
+                victim = i;
+            }
+        }
+        ptrs[victim] = surf;
+        ticks[victim] = now;
+        dispIdx[victim] = disp;
+    }
+
+    void erase(uint64_t surf) {
+        if (surf == 0ull) return;
+        for (uint32_t i = 0u; i < kCap; ++i) {
+            if (ptrs[i] == surf) {
+                ptrs[i] = 0ull;
+                ticks[i] = 0ull;
+                dispIdx[i] = kUnknownDisp;
+            }
+        }
+    }
+
+    void mark(uint64_t surf, bool primary) {
+        mark_display(surf, primary ? 0u : 1u);
+    }
+};
+
+constexpr uint32_t display_plane_sync_flags(bool primaryPlane,
+                                            uint32_t displayIndex,
+                                            uint32_t flagPrimary,
+                                            uint32_t flagSecondary) {
+    if (primaryPlane || displayIndex == 0u) return flagPrimary;
+    if (displayIndex != PrimarySurfaceSet::kUnknownDisp) return flagSecondary;
+    return 0u;
+}
+
 } // namespace garnet_ioaccel

@@ -106,6 +106,7 @@ struct GarnetSharedVramBo {
     bool              vram_valid             { false };
     bool              gpu_dirty              { false };
     bool              primary_plane          { false };
+    uint32_t          display_index          { PrimarySurfaceSet::kUnknownDisp };
     uint32_t          last_synced_seed       { 0u };
     uint64_t          write_gen              { 0ull };
     uint64_t          producer_fence_token   { 0ull };
@@ -207,10 +208,13 @@ volatile uint32_t  gBootLatch         { rdna4latch::kLatchUnset };
 volatile uint32_t  gFailLogged        { 0u };
 volatile uint32_t  gValidLogged       { 0u };
 volatile uint32_t  gSurfLogged        { 0u };
+volatile uint32_t  gPrimaryLogged     { 0u };
+volatile uint32_t  gPrimarySyncLogged { 0u };
 MetaCache          gMeta              {};
 GarnetOffsetProber gProber            {};
 GarnetResEntry    *gResTable          { nullptr };
 GarnetVmEntry     *gVmTable           { nullptr };
+PrimarySurfaceSet  gPrimarySurfaces   {};
 uint64_t           gResSeq            { 0ull };
 uint64_t           gIoAccelStageGartMc { 0ull };
 uint64_t          *gIoAccelStagePages { nullptr };
@@ -1865,6 +1869,14 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                             }
                         }
                         if (!se->vm_self) se->vm_self = vmSelf;
+                        if (se->surf_ptr) {
+                            const uint32_t di = gPrimarySurfaces.display_index(
+                                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(se->surf_ptr)));
+                            if (di != PrimarySurfaceSet::kUnknownDisp) {
+                                existing->display_index = di;
+                                existing->primary_plane = (di == 0u);
+                            }
+                        }
                     }
                 }
                 if (clientRes && clientRes != storageRes) {
@@ -1872,6 +1884,14 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                         if (!ce->bo) {
                             retain_bo(existing);
                             ce->bo = existing;
+                        }
+                        if (ce->surf_ptr) {
+                            const uint32_t di = gPrimarySurfaces.display_index(
+                                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ce->surf_ptr)));
+                            if (di != PrimarySurfaceSet::kUnknownDisp) {
+                                existing->display_index = di;
+                                existing->primary_plane = (di == 0u);
+                            }
                         }
                     }
                 }
@@ -2094,6 +2114,14 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                             retain_bo(winner);
                             se->bo = winner;
                         }
+                        if (se->surf_ptr) {
+                            const uint32_t di = gPrimarySurfaces.display_index(
+                                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(se->surf_ptr)));
+                            if (di != PrimarySurfaceSet::kUnknownDisp) {
+                                winner->display_index = di;
+                                winner->primary_plane = (di == 0u);
+                            }
+                        }
                     }
                 }
                 if (clientRes && clientRes != storageRes) {
@@ -2101,6 +2129,14 @@ IOReturn ensure_vram_bo_unlocked(void *vmSelf, void *storageRes, void *clientRes
                         if (!ce->bo) {
                             retain_bo(winner);
                             ce->bo = winner;
+                        }
+                        if (ce->surf_ptr) {
+                            const uint32_t di = gPrimarySurfaces.display_index(
+                                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ce->surf_ptr)));
+                            if (di != PrimarySurfaceSet::kUnknownDisp) {
+                                winner->display_index = di;
+                                winner->primary_plane = (di == 0u);
+                            }
                         }
                     }
                 }
@@ -2561,6 +2597,14 @@ int handle_res_initialize(void *resSelf, const uint64_t *args, uint32_t nargs, u
         if (bo && !same_proc_uid(bo->owner_uid, callerUid)) {
             bo->was_shared = true;
         }
+        if (bo && surfPtr) {
+            const uint32_t di = gPrimarySurfaces.display_index(
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surfPtr)));
+            if (di != PrimarySurfaceSet::kUnknownDisp) {
+                bo->display_index = di;
+                bo->primary_plane = (di == 0u);
+            }
+        }
         const uint32_t effPlanes = havePlanes ? planeCount : 1u;
         const uint32_t alignedPitch = haveGeom
             ? ((effPlanes > 1u) ? bpr : align_up_256(bpr))
@@ -2687,8 +2731,22 @@ int handle_res_free(void *resSelf, uint64_t *ret) {
     {
         ScopedLock lk(gResRegLock);
         if (GarnetResEntry *e = find_res_locked(resSelf)) {
+            void *freedSurf = e->surf_ptr;
             dropBo = e->bo;
             bzero(e, sizeof(*e));
+            if (freedSurf && gResTable) {
+                bool stillRef = false;
+                for (uint32_t i = 0u; i < kResTableCap; ++i) {
+                    if (gResTable[i].inUse && gResTable[i].surf_ptr == freedSurf) {
+                        stillRef = true;
+                        break;
+                    }
+                }
+                if (!stillRef) {
+                    gPrimarySurfaces.erase(
+                        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(freedSurf)));
+                }
+            }
         }
     }
     if (dropBo) {
@@ -2899,11 +2957,36 @@ bool is_prober_valid() {
 
 bool note_display_source(void *res, void *surface, bool primary, void *md) {
     if (!gResRegLock || !boot_enabled()) return false;
-    ScopedLock lk(gResRegLock);
-    GarnetResEntry *entry = find_res_locked(res);
-    if (!entry || entry->surf_ptr != surface || !entry->bo) return false;
-    entry->bo->primary_plane = primary;
-    return md && entry->md_ptr == md;
+    bool sharedBacking = false;
+    uint32_t markedBos = 0u;
+    {
+        ScopedLock lk(gResRegLock);
+        if (surface) {
+            gPrimarySurfaces.mark(
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surface)), primary);
+        }
+        if (gResTable) {
+            for (uint32_t i = 0u; i < kResTableCap; ++i) {
+                GarnetResEntry &e = gResTable[i];
+                if (!e.inUse || !e.bo) continue;
+                const bool matchRes = (res != nullptr && e.res_self == res &&
+                                       (surface == nullptr || e.surf_ptr == surface || e.surf_ptr == nullptr));
+                const bool matchSurf = (surface != nullptr && e.surf_ptr == surface);
+                if (!matchRes && !matchSurf) continue;
+                e.bo->display_index = primary ? 0u : 1u;
+                e.bo->primary_plane = primary;
+                ++markedBos;
+                if (md != nullptr && e.md_ptr == md) {
+                    sharedBacking = true;
+                }
+            }
+        }
+    }
+    if (primary && markedBos > 0u &&
+        __atomic_exchange_n(&gPrimaryLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        IORES_LOG("primary DisplayPipe source latched on shared VRAM (marked=%u)", markedBos);
+    }
+    return sharedBacking;
 }
 
 void shutdown() {
@@ -2938,6 +3021,7 @@ void shutdown() {
                     }
                 }
             }
+            gPrimarySurfaces.clear();
         }
         if (dropN == 0u) break;
         flushDrops();
@@ -3165,6 +3249,14 @@ IOReturn handle_import(const N1cRef &ref, task_t callerTask,
             errKr = kIOReturnBadArgument;
         } else {
             GarnetSharedVramBo *bo = e->bo;
+            if (e->surf_ptr && bo->display_index == PrimarySurfaceSet::kUnknownDisp) {
+                const uint32_t di = gPrimarySurfaces.display_index(
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e->surf_ptr)));
+                if (di != PrimarySurfaceSet::kUnknownDisp) {
+                    bo->display_index = di;
+                    bo->primary_plane = (di == 0u);
+                }
+            }
             const bool writableImport = (in->flags & RDNA4N_IOACCEL_IMPORT_F_WRITABLE) != 0u;
             if (!same_proc_uid(bo->owner_uid, callerUid)) {
                 bo->was_shared = true;
@@ -3362,6 +3454,14 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
                 return permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
             }
             GarnetSharedVramBo *bo = e->bo;
+            if (e->surf_ptr && bo->display_index == PrimarySurfaceSet::kUnknownDisp) {
+                const uint32_t di = gPrimarySurfaces.display_index(
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e->surf_ptr)));
+                if (di != PrimarySurfaceSet::kUnknownDisp) {
+                    bo->display_index = di;
+                    bo->primary_plane = (di == 0u);
+                }
+            }
             if (!same_proc_uid(bo->owner_uid, callerUid)) {
                 bo->was_shared = true;
                 bo->owner_uid  = 0ull;
@@ -3382,7 +3482,11 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
             out->fence_export_token = bo->producer_fence_token;
             out->fence_value        = bo->producer_fence_value;
             out->synced_seed        = bo->last_synced_seed;
-            out->flags              = RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY | RDNA4N_IOACCEL_SYNC_F_VRAM_VALID;
+            out->flags              = RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY |
+                                      RDNA4N_IOACCEL_SYNC_F_VRAM_VALID |
+                                      display_plane_sync_flags(bo->primary_plane, bo->display_index,
+                                                               RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE,
+                                                               RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE);
             out->status             = RDNA4N_IOACCEL_RES_OK;
 
             if (gMeta.resLifecycleReady && e->res_self) {
@@ -3438,6 +3542,14 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
             return permDenied ? kIOReturnNotPrivileged : kIOReturnNotFound;
         }
         GarnetSharedVramBo *bo = e->bo;
+        if (e->surf_ptr && bo->display_index == PrimarySurfaceSet::kUnknownDisp) {
+            const uint32_t di = gPrimarySurfaces.display_index(
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(e->surf_ptr)));
+            if (di != PrimarySurfaceSet::kUnknownDisp) {
+                bo->display_index = di;
+                bo->primary_plane = (di == 0u);
+            }
+        }
         if (!same_proc_uid(bo->owner_uid, callerUid)) {
             bo->was_shared = true;
         }
@@ -3473,16 +3585,26 @@ IOReturn handle_sync_state(const N1cRef &ref, task_t callerTask,
         sn.release_md();
     }
 
+    bool deliveredPrimary = false;
     {
         ScopedLock lk(gResRegLock);
+        const uint32_t dispFlags = display_plane_sync_flags(
+            sn.bo->primary_plane, sn.bo->display_index,
+            RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE,
+            RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE);
+        deliveredPrimary        = (dispFlags & RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE) != 0u;
         out->fence_export_token = sn.bo->producer_fence_token;
         out->fence_value        = sn.bo->producer_fence_value;
         out->synced_seed        = sn.bo->last_synced_seed;
         out->flags              = (didPageon ? RDNA4N_IOACCEL_SYNC_F_PAGEON_DONE : 0u) |
-                                  (sn.bo->primary_plane ? RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE : 0u) |
+                                  dispFlags |
                                   (sn.bo->gpu_dirty ? RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY : 0u) |
                                   (sn.bo->vram_valid ? RDNA4N_IOACCEL_SYNC_F_VRAM_VALID : 0u);
         out->status             = RDNA4N_IOACCEL_RES_OK;
+    }
+    if (deliveredPrimary &&
+        __atomic_exchange_n(&gPrimarySyncLogged, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        IORES_LOG("primary DisplayPipe flag delivered to shared VRAM client");
     }
     release_bo_internal(sn.bo, n1c_hung());
     return kIOReturnSuccess;

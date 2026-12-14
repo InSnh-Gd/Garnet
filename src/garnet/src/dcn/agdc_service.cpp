@@ -137,26 +137,32 @@ void agdc_build_port_states(const uint32_t dispIdx[RDNA4_AGDC_MAX_FB], uint32_t 
                             rdna4_agdc_port_state out[RDNA4_AGDC_MAX_FB],
                             uint32_t *outMaxPipes) {
     const rdna4_agdc_port_state primary = agdc_snapshot_primary_state();
+    const uint32_t slotCap = GarnetDisplayNub::slotCapacity();
     uint32_t maxPipes = (primary.valid && primary.max_pipes > 0u) ? primary.max_pipes : nfb;
+    if (slotCap > maxPipes) maxPipes = slotCap;
     for (uint32_t i = 0u; i < nfb && i < RDNA4_AGDC_MAX_FB; ++i) {
         if (dispIdx[i] == 0u) {
             out[i] = primary;
         } else {
             rdna4_agdc_port_state sec {};
-            if (!rdna4dcn::querySecondaryAgdcPortState(dispIdx[i], &sec) || !sec.valid) {
+            const bool online = GarnetDisplayNub::onlineForIndex(dispIdx[i]);
+            if (online && rdna4dcn::querySecondaryAgdcPortState(dispIdx[i], &sec) && sec.valid) {
+                if (sec.max_pipes == 0u) sec.max_pipes = maxPipes;
+                out[i] = sec;
+            } else {
                 sec = rdna4_agdc_port_state {};
                 sec.valid              = 1u;
-                sec.connected          = 1u;
-                sec.has_ddc            = 1u;
+                sec.connected          = online ? 1u : 0u;
+                sec.has_ddc            = online ? 1u : 0u;
                 sec.h_positive         = 1u;
                 sec.v_positive         = 1u;
                 sec.pixel_encoding     = 0x0001u;
                 sec.bits_per_component = 0x0002u;
                 sec.colorimetry        = 0x0002u;
                 sec.dynamic_range      = 0x0001u;
+                sec.max_pipes          = maxPipes;
+                out[i] = sec;
             }
-            if (sec.max_pipes == 0u) sec.max_pipes = maxPipes;
-            out[i] = sec;
         }
     }
     if (outMaxPipes) *outMaxPipes = maxPipes;
@@ -253,7 +259,7 @@ uint32_t agdc_collect_fbs(uint64_t fbs[RDNA4_AGDC_MAX_FB], uint32_t dispIdx[RDNA
         ++n;
     }
     for (uint32_t idx = 1u; idx <= GARNET_DISP_INDEX_MAX && n < RDNA4_AGDC_MAX_FB; ++idx) {
-        if (IOService *sec = GarnetDisplayNub::framebufferOf(idx)) {
+        if (IOService *sec = GarnetDisplayNub::framebufferOf(idx, /*requireOnline=*/false)) {
             fbs[n]     = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sec));
             dispIdx[n] = idx;
             ++n;
@@ -304,22 +310,25 @@ uint32_t agdc_vendor(void *self, uint32_t cmd, unsigned long *in, unsigned long 
             kr = 0xe00002f0u;
         } else if (ep > 0u && ep < nfb && dispIdx[ep] > 0u) {
             uint64_t sw = 0ull, sh = 0ull, stride = 0ull, bytes = 0ull, pixHz = 0ull;
-            uint32_t otg = 0u;
-            if (GarnetDisplayNub::activeRegionForIndex(dispIdx[ep], &sw, &sh, &stride, &bytes) &&
-                sw > 0ull && sh > 0ull) {
+            uint32_t snapW = 0u, snapH = 0u, hTot = 0u, vTot = 0u;
+            const bool activePlane =
+                GarnetDisplayNub::activeRegionForIndex(dispIdx[ep], &sw, &sh, &stride, &bytes);
+            const bool onlineSnap =
+                GarnetDisplayNub::displayGeometryForIndex(dispIdx[ep], &snapW, &snapH, &pixHz, &hTot, &vTot);
+            if (!onlineSnap) {
+                uint32_t otg = 0u;
                 (void)GarnetDisplayNub::timingForIndex(dispIdx[ep], &otg, &pixHz);
-                rdna4_agdc_timing lt {};
-                rdna4_agdc_timing_for(static_cast<uint32_t>(sw), static_cast<uint32_t>(sh), nullptr, &lt);
-                if (pixHz > 0ull) lt.pixel_clock = pixHz;
-                kr = rdna4_agdc_fill_link_config_ex(outBytes, len, ep, &lt, &ports[ep])
-                         ? 0xe00002c2u
-                         : 0u;
-                if (kr) gAg.badLen++;
-            } else {
-                uint32_t lw = 0u, lh = 0u;
-                agdc_endpoint(&lw, &lh);
-                kr = agdc_link_config(outBytes, len, ep, lw, lh, &ports[ep]);
             }
+            const rdna4_agdc_sec_geom sg = rdna4_agdc_resolve_secondary_geom(
+                activePlane ? 1 : 0, static_cast<uint32_t>(sw), static_cast<uint32_t>(sh),
+                onlineSnap ? 1 : 0, snapW, snapH, pixHz, hTot, vTot);
+            rdna4_agdc_timing lt {};
+            rdna4_agdc_secondary_link_timing(&sg, &lt);
+            if (!sg.has_geom) ports[ep].connected = 0u;
+            kr = rdna4_agdc_fill_link_config_ex(outBytes, len, ep, &lt, &ports[ep])
+                     ? 0xe00002c2u
+                     : 0u;
+            if (kr) gAg.badLen++;
         } else {
             uint32_t lw = 0u, lh = 0u;
             agdc_endpoint(&lw, &lh);
@@ -348,28 +357,38 @@ uint32_t agdc_vendor(void *self, uint32_t cmd, unsigned long *in, unsigned long 
         uint64_t fbs[RDNA4_AGDC_MAX_FB] {};
         uint32_t dispIdx[RDNA4_AGDC_MAX_FB] {};
         const uint32_t nfb = (ep > 0u) ? agdc_collect_fbs(fbs, dispIdx) : 0u;
-        uint32_t w = 0u, h = 0u;
-        uint64_t sw = 0ull, sh = 0ull, stride = 0ull, bytes = 0ull;
-        rdna4_agdc_port_state epState {};
-        int isPrimary = 1;
-        if (ep > 0u && ep < nfb && dispIdx[ep] > 0u &&
-            GarnetDisplayNub::activeRegionForIndex(dispIdx[ep], &sw, &sh, &stride, &bytes) &&
-            sw > 0ull && sh > 0ull) {
-            isPrimary = 0;
-            w = static_cast<uint32_t>(sw);
-            h = static_cast<uint32_t>(sh);
-            (void)rdna4dcn::querySecondaryAgdcPortState(dispIdx[ep], &epState);
+        if (ep > 0u && (nfb == 0u || ep >= nfb)) {
+            kr = 0xe00002f0u;
         } else {
+            uint32_t w = 0u, h = 0u;
+            rdna4_agdc_port_state epState {};
+            int isPrimary = 1;
             if (ep > 0u) {
                 isPrimary = 0;
+                uint64_t sw = 0ull, sh = 0ull, stride = 0ull, bytes = 0ull, pixHz = 0ull;
+                uint32_t snapW = 0u, snapH = 0u, hTot = 0u, vTot = 0u;
+                const bool activePlane =
+                    (dispIdx[ep] > 0u) &&
+                    GarnetDisplayNub::activeRegionForIndex(dispIdx[ep], &sw, &sh, &stride, &bytes);
+                const bool onlineSnap =
+                    (dispIdx[ep] > 0u) &&
+                    GarnetDisplayNub::displayGeometryForIndex(dispIdx[ep], &snapW, &snapH, &pixHz, &hTot, &vTot);
+                const rdna4_agdc_sec_geom sg = rdna4_agdc_resolve_secondary_geom(
+                    activePlane ? 1 : 0, static_cast<uint32_t>(sw), static_cast<uint32_t>(sh),
+                    onlineSnap ? 1 : 0, snapW, snapH, pixHz, hTot, vTot);
+                if (sg.has_geom) {
+                    w = sg.w;
+                    h = sg.h;
+                    (void)rdna4dcn::querySecondaryAgdcPortState(dispIdx[ep], &epState);
+                }
             } else {
                 epState = agdc_snapshot_primary_state();
+                agdc_endpoint(&w, &h);
             }
-            agdc_endpoint(&w, &h);
+            const uint32_t pixFmts = rdna4_agdc_plane0_pixel_formats(isPrimary, &epState);
+            kr = rdna4_agdc_fill_pipeline_caps_ex(outBytes, len, w, h, pixFmts) ? 0xe00002c2u : 0u;
+            if (kr) gAg.badLen++;
         }
-        const uint32_t pixFmts = rdna4_agdc_plane0_pixel_formats(isPrimary, &epState);
-        kr = rdna4_agdc_fill_pipeline_caps_ex(outBytes, len, w, h, pixFmts) ? 0xe00002c2u : 0u;
-        if (kr) gAg.badLen++;
     } else {
         // Selectors such as 0x0003 and 0x2001 are not implemented by AMDRadeonX6000 either;
         // fail closed with kIOReturnUnsupported and keep telemetry in Garnet,AgdcSeen.

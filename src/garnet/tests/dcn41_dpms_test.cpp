@@ -704,6 +704,45 @@ int main() {
 		       "HPO DP dpStreamOff stays strictly within DCN41 allowlist");
 	}
 
+	// ---- DP wake DSC full-retrain policy & DIO FIFO/steer-FIFO unblank sequence ----
+	{
+		expect(dp_wake_requires_full_retrain(true),
+		       "DSC-active DP stream wake routes to full retrain after DPCD D3 -> D0");
+		expect(!dp_wake_requires_full_retrain(false),
+		       "uncompressed DP stream wake uses fast dpStreamWake path");
+
+		MockDpms mock;
+		mock.initLiveDp(/*otg=*/0u, /*dig=*/1u, /*aux=*/1u);
+		const uint32_t db = 1u * rdna4modeset::kSeg2DigStride;
+		// Simulate high-pixel-clock 2 px/cycle DIG FIFO setting + sticky OPTC underflow prior to wake.
+		mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db] = (1u << 8) | (7u << 2) | 1u;
+		mock.regs[kSeg2 + rdna4modeset::kSeg2OptcInGlobal] = 0x00000400u;
+		const auto hw = mock.makeHw();
+		const auto padHw = mock.makePadHw();
+		const rdna4aux::ActiveOutput out = rdna4aux::detectOutputForOtg(hw.auxIo, 0u);
+		DpSavedState saved {};
+		const OffResult off = dpStreamOff(hw, out, &saved);
+		expect(off.streamBlanked && off.phyDisabled && off.sinkD3Written && saved.valid,
+		       "DP primary stream off saves link state cleanly");
+		const DpWakeResult wake = dpStreamWake(hw, out, &padHw, saved);
+		expect(wake.ok && wake.streamUnblanked && wake.underflowFree,
+		       "DP primary dpStreamWake resets steer/DIG FIFOs, unblanks stream, and clears sticky underflow");
+		const uint32_t steer = mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0SteerFifo + db];
+		const uint32_t fifo = mock.regs[kSeg2 + rdna4modeset::kSeg2Dig0FifoCtrl0 + db];
+		const uint32_t vid = mock.regs[kSeg2 + rdna4modeset::kSeg2Dp0VidStreamCntl + db];
+		const uint32_t optc = mock.regs[kSeg2 + rdna4modeset::kSeg2OptcInGlobal];
+		expect((steer & 3u) == 1u,
+		       "dpStreamWake leaves DP_STEER_FIFO enabled with reset deasserted");
+		expect((fifo & ((3u << 8) | 3u)) == ((1u << 8) | 1u),
+		       "dpStreamWake resets and enables DIG_FIFO_CTRL0 while preserving PIXEL_PER_CYCLE [9:8]");
+		expect((vid & 0x10301u) == 0x10201u,
+		       "dpStreamWake enables DP_VID_STREAM_CNTL with DIS_DEFER=2 and active status");
+		expect((optc & (0x2400u | (1u << 12) | 1u)) == 0u,
+		       "verify_optc_no_underflow pulses and releases bit 12 clear without touching bit 0 soft reset");
+		expect(mock.deniedWrites == 0u && mock.hazardReads == 0u,
+		       "DP primary dpStreamWake stays strictly within DCN41 allowlist");
+	}
+
 	std::printf("dcn41_dpms_test: %d checks, %d failed\n", gChecks, gFail);
 	return gFail ? 1 : 0;
 }

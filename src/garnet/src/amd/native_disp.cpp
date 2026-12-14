@@ -44,12 +44,10 @@ volatile UInt32 gLatch = rdna4disp::kLatchUnset;
 // Lockless atomic state: pipe hooks run on WindowServer's transaction path.
 struct State {
     volatile uint32_t factBits;
-    uint64_t          pipes[rdna4disp::kMaxPipes];
-    volatile uint32_t nPipes;
-    uint64_t          mapPipe[rdna4disp::kMaxPipes];
-    uint32_t          mapDispIdx[rdna4disp::kMaxPipes];
-    volatile uint32_t mapCount;
-    volatile uint32_t adoptBusy, adopted, armed, capsDone, shortcutOff;
+    uint64_t                   pipes[rdna4disp::kMaxPipes];
+    volatile uint32_t          nPipes;
+    rdna4disp::AtomicPipeFbMap pipeMap;
+    volatile uint32_t          adoptBusy, adopted, armed, capsDone, shortcutOff;
     IOService        *accel;
     uint64_t          adoptedPipe;
     uint8_t          *scratch; // 16 KiB row buffer allocated once at first adopt
@@ -168,25 +166,11 @@ void standin_init_vt() {
 }
 
 uint32_t disp_index_for_pipe(uint64_t pipe) {
-    if (pipe == 0ull) return 0u;
-    uint32_t n = __atomic_load_n(&gD.mapCount, __ATOMIC_ACQUIRE);
-    if (n > rdna4disp::kMaxPipes) n = rdna4disp::kMaxPipes;
-    for (uint32_t i = 0u; i < n; ++i) {
-        if (__atomic_load_n(&gD.mapPipe[i], __ATOMIC_ACQUIRE) == pipe) {
-            return __atomic_load_n(&gD.mapDispIdx[i], __ATOMIC_ACQUIRE);
-        }
-    }
-    return 0u;
+    return gD.pipeMap.lookup(pipe);
 }
 
 void commit_pipe_map(const rdna4disp::PipeFbMap &m) {
-    const uint32_t n = m.count > rdna4disp::kMaxPipes ? rdna4disp::kMaxPipes : m.count;
-    __atomic_store_n(&gD.mapCount, 0u, __ATOMIC_RELEASE);
-    for (uint32_t i = 0u; i < rdna4disp::kMaxPipes; ++i) {
-        __atomic_store_n(&gD.mapDispIdx[i], (i < n) ? m.e[i].dispIndex : 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gD.mapPipe[i], (i < n) ? m.e[i].pipe : 0ull, __ATOMIC_RELEASE);
-    }
-    __atomic_store_n(&gD.mapCount, n, __ATOMIC_RELEASE);
+    gD.pipeMap.commit(m);
 }
 
 struct KernelEnv {
@@ -310,6 +294,7 @@ struct KernelEnv {
         nanoseconds_to_absolutetime(1000000000ull, &perSec);
         if (perSec == 0ull || perSec > 0xffffffffull) return false;
         const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return false;
         bool ok = false;
         if (dispIdx == 0u) {
             ok = rdna4dcn::vblSample(&s->periodNs, &s->delayNs, &s->nowAbs);
@@ -352,6 +337,7 @@ struct KernelEnv {
     }
     uint32_t plane_format(uint64_t pipe) {
         const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return 0u;
         if (dispIdx == 0u) {
             return rdna4dcn::primaryPlaneFormat();
         }
@@ -364,15 +350,12 @@ struct KernelEnv {
     void note_scan_owned_submit() { __atomic_add_fetch(&gD.submitScanSkipped, 1ull, __ATOMIC_RELAXED); }
 
     bool note_display_source(uint64_t pipe, uint64_t surf, uint64_t res, uint64_t md) {
-        const uint32_t count = __atomic_load_n(&gD.mapCount, __ATOMIC_ACQUIRE);
-        for (uint32_t index = 0; index < count && index < rdna4disp::kMaxPipes; ++index) {
-            if (__atomic_load_n(&gD.mapPipe[index], __ATOMIC_ACQUIRE) != pipe) continue;
-            const bool primary = __atomic_load_n(&gD.mapDispIdx[index], __ATOMIC_ACQUIRE) == 0u;
-            return amdgpu::ioaccel_res::note_display_source(reinterpret_cast<void *>(res),
-                                                            reinterpret_cast<void *>(surf), primary,
-                                                            reinterpret_cast<void *>(md));
-        }
-        return false;
+        const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return false;
+        return amdgpu::ioaccel_res::note_display_source(reinterpret_cast<void *>(res),
+                                                        reinterpret_cast<void *>(surf),
+                                                        dispIdx == 0u,
+                                                        reinterpret_cast<void *>(md));
     }
 
     void note_null_pipe() {
@@ -389,11 +372,9 @@ struct KernelEnv {
         __atomic_store_n(&gD.adopted, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gD.capsDone, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gD.nPipes, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gD.mapCount, 0u, __ATOMIC_RELEASE);
+        gD.pipeMap.clear();
         for (uint32_t i = 0u; i < rdna4disp::kMaxPipes; ++i) {
             __atomic_store_n(&gD.pipes[i], 0ull, __ATOMIC_RELEASE);
-            __atomic_store_n(&gD.mapPipe[i], 0ull, __ATOMIC_RELEASE);
-            __atomic_store_n(&gD.mapDispIdx[i], 0u, __ATOMIC_RELEASE);
         }
         gD.adoptedPipe = 0ull;
     }
@@ -401,6 +382,7 @@ struct KernelEnv {
     // -- perform --
     bool console(uint64_t pipe, rdna4disp::ConsoleInfo *c) {
         const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return false;
         if (dispIdx != 0u) {
             return GarnetDisplayNub::activeRegionForIndex(dispIdx, &c->width, &c->height, &c->stride, &c->bytes);
         }
@@ -437,6 +419,7 @@ struct KernelEnv {
 
     bool console_write(uint64_t pipe, uint64_t off, const uint8_t *src, uint64_t len) {
         const uint32_t dispIdx = disp_index_for_pipe(pipe);
+        if (dispIdx == 0xFFFFFFFFu) return false;
         if (dispIdx != 0u) {
             return GarnetDisplayNub::writeRegion(dispIdx, off, src, static_cast<size_t>(len));
         }
@@ -611,8 +594,10 @@ struct KernelEnv {
         }
         p.dmReadable = true;
         if (!rd32(dm + rdna4disp::kDmCount, &p.count)) p.count = 0u;
-        const uint32_t pubSec = GarnetDisplayNub::publishedCount();
-        p.maxPipes = (1u + pubSec > rdna4disp::kMaxPipes) ? rdna4disp::kMaxPipes : (1u + pubSec);
+        const uint32_t slotCap = GarnetDisplayNub::slotCapacity();
+        const uint32_t pubCap = 1u + GarnetDisplayNub::publishedCount();
+        const uint32_t cap = (slotCap > pubCap) ? slotCap : pubCap;
+        p.maxPipes = (cap > rdna4disp::kMaxPipes) ? rdna4disp::kMaxPipes : cap;
         if (p.count == 0u) return p;
 
         struct KnownFb {
@@ -635,7 +620,7 @@ struct KernelEnv {
             };
         }
         for (uint32_t idx = 1u; idx <= GARNET_DISP_INDEX_MAX; ++idx) {
-            if (IOService *sec = GarnetDisplayNub::framebufferOf(idx)) {
+            if (IOService *sec = GarnetDisplayNub::framebufferOf(idx, /*requireOnline=*/false)) {
                 uint32_t otg = 0u;
                 (void)GarnetDisplayNub::timingForIndex(idx, &otg, nullptr);
                 known[nKnown++] = KnownFb {
@@ -1032,4 +1017,8 @@ bool rdna4disp_pipe_adopted(void) {
 
 bool rdna4disp_is_armed(void) {
     return __atomic_load_n(&gD.armed, __ATOMIC_ACQUIRE) != 0u;
+}
+
+bool rdna4disp_ws_rearm_pending(void) {
+    return rdna4disp::ws_rearm_pending(gD.wsRearm);
 }

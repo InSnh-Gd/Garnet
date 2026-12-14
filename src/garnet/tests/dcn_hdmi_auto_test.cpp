@@ -178,7 +178,23 @@ struct MockCrbHw {
 void test_unified_policy() {
 	using namespace rdna4hdmiauto;
 
-	// Default ON on absent or nonzero; explicit =0 disables.
+	// Canonical garnet-multi-display + legacy garnet-dual-display alias precedence (default ON; =0 disables).
+	expect(multi_display_boot_enabled(false, 0u, false, 0u), "absent garnet-multi-display and legacy defaults ON");
+	expect(!multi_display_boot_enabled(true, 0u, false, 0u), "garnet-multi-display=0 disables");
+	expect(multi_display_boot_enabled(true, 1u, true, 0u), "garnet-multi-display=1 overrides legacy garnet-dual-display=0");
+	expect(!multi_display_boot_enabled(true, 0u, true, 1u), "garnet-multi-display=0 overrides legacy garnet-dual-display=1");
+	expect(!multi_display_boot_enabled(false, 0u, true, 0u), "legacy garnet-dual-display=0 disables when canonical absent");
+	expect(multi_display_boot_enabled(false, 0u, true, 1u), "legacy garnet-dual-display=1 stays ON");
+	expect(multi_display_latch_value(false, 0u, false, 0u) == kLatchOn &&
+	       multi_display_latch_value(true, 0u, false, 0u) == kLatchOff &&
+	       multi_display_latch_value(true, 1u, true, 0u) == kLatchOn &&
+	       multi_display_latch_value(false, 0u, true, 0u) == kLatchOff &&
+	       multi_display_latch_is_on(kLatchOn) &&
+	       !multi_display_latch_is_on(kLatchOff) &&
+	       !multi_display_latch_is_on(kLatchUnset),
+	       "multi-display latch transitions match canonical-first default-ON / =0 policy");
+
+	// Legacy helper wrapper continues to work identically.
 	expect(dual_display_boot_enabled(false, 0u), "absent garnet-dual-display defaults ON");
 	expect(dual_display_boot_enabled(false, 1u), "absent with stale value 1 defaults ON");
 	expect(!dual_display_boot_enabled(true, 0u), "garnet-dual-display=0 disables");
@@ -816,6 +832,7 @@ struct MockSecDpHw {
 	bool failDigFifoReset = false;
 	bool failUnblank = false;
 	bool failAux = false;
+	uint8_t failRateAbove = 0u;
 
 	static uint64_t key(uint32_t seg, uint32_t off) {
 		return (static_cast<uint64_t>(seg) << 32) | off;
@@ -848,6 +865,7 @@ struct MockSecDpHw {
 		otgMasterReadyBeforeFifoReset = false;
 		failRaiseClocks = failDomainPg = failDmubEnc = false;
 		failOptcClkOn = failOtgClkOn = failOtgMasterEn = failDigFifoReset = failUnblank = failAux = false;
+		failRateAbove = 0u;
 		dpcdMem[0x202] = 0x77u; // lane 0+1 CR+EQ+SYM
 		dpcdMem[0x203] = 0x77u; // lane 2+3 CR+EQ+SYM
 		dpcdMem[0x204] = 0x01u; // INTERLANE_ALIGN_DONE
@@ -922,8 +940,10 @@ struct MockSecDpHw {
 				replyBuf[0] = 0u; // ACK
 				replyLen = 1u;
 				if ((act & 0x10u) != 0u) { // read (0x90)
+					const bool rateFail = (failRateAbove != 0u && dpcdMem[0x100] > failRateAbove);
 					for (uint32_t i = 0u; i < len && (addr + i) < sizeof(dpcdMem); ++i) {
-						replyBuf[1u + i] = dpcdMem[addr + i];
+						const uint32_t a = addr + i;
+						replyBuf[1u + i] = (rateFail && a >= 0x202u && a <= 0x204u) ? 0u : dpcdMem[a];
 					}
 					replyLen = 1u + len;
 				} else { // write (0x80)
@@ -1198,6 +1218,32 @@ void test_atombios_routing_dp_and_frl_budget() {
 		       "secondary DP enables DP_DTO pixel clock mode on OTG2");
 		expect((mock.regs[MockSecDpHw::key(2u, rdna4modeset::kSeg2Otg0Control + 2u * rdna4modeset::kSeg2OtgStride)] & 0x10001u) == 0x10001u,
 		       "secondary DP starts OTG2 MASTER_EN and verifies CURRENT_MASTER_EN_STATE");
+
+		// 6b. 10-bpc DP secondary mode (2560x1600@60Hz, 293.76 MHz -> 8.81 Gbps) must NOT downgrade to HBR1 (8.64 Gbps).
+		{
+			MockSecDpHw mock10;
+			mock10.init(/*aux=*/2u, /*hpd=*/2u, /*dig=*/2u);
+			mock10.failRateAbove = 0x0au; // force downgrade attempt from HBR2 -> HBR1
+			HdmiNegotiatedMode m10 = m1;
+			m10.timing.width = 2560u;
+			m10.timing.height = 1600u;
+			m10.timing.hBlank = 160u;
+			m10.timing.vBlank = 52u;
+			m10.timing.pixelClockHz = 293760000ULL;
+			m10.pixelClockKhz = 293760u;
+			m10.bpc = 10u;
+			m10.dpLinkRate = 0x14u;
+			m10.dpLanes = 4u;
+			uint8_t rate10 = 0u;
+			SecondaryDpBringupDiag diag10 {};
+			expect(!bringup_secondary_dp_link(mock10.makeHw(), dpSec, dpcd, m10, kDefaultDprefClkHz, &rate10, &diag10) &&
+			       diag10.stage == SecondaryDpFailStage::LinkTrain,
+			       "10-bpc 2560x1600@60Hz refuses HBR1 downgrade that would under-provision link bandwidth");
+			mock10.failRateAbove = 0x14u;
+			expect(bringup_secondary_dp_link(mock10.makeHw(), dpSec, dpcd, m10, kDefaultDprefClkHz, &rate10, &diag10) &&
+			       rate10 == 0x14u,
+			       "10-bpc 2560x1600@60Hz trains cleanly at HBR2");
+		}
 
 		// Failure path: stream unblank timeout reports stage + cleans up PHY and all OTG2/DIG2/DCCG regs.
 		mock.failUnblank = true;
@@ -1491,6 +1537,30 @@ void test_secondary_dp_cold_start_and_rollback() {
 		       (mock.rd(1u, kSeg1DtbclkPCntl) & (1u << 2)) != 0u &&
 		       ((mock.rd(1u, rdna4modeset::kSeg1OtgPixRateDiv) >> 1) & 0xfu) == 2u,
 		       "primary OTG0 registers and shared clock slices untouched during secondary bringup");
+
+		// Explicit DML 2.1 GlobalSync overrides OTG VSTARTUP/VUPDATE/VREADY/PSTATE on secondary DP bringup.
+		{
+			MockSecDpHw syncMock;
+			syncMock.init(tc.aux, tc.hpd, tc.dig, tc.link, tc.otg);
+			seedLivePrimary(syncMock, /*priOtg=*/0u, /*priDig=*/0u, /*priLink=*/1u);
+			rdna4dml::GlobalSync gs {};
+			gs.vstartupLines = 24u;
+			gs.vupdateOffsetPixels = 440u;
+			gs.vupdateWidthPixels = 160u;
+			gs.vreadyOffsetPixels = 128u;
+			gs.pstateKeepoutStartLines = 9u;
+			uint8_t gsRate = 0u;
+			SecondaryDpBringupDiag gsDiag {};
+			const bool gsOk = bringup_secondary_dp_link(
+			    syncMock.makeHw(), sec, dpcd, mode1440, kDefaultDprefClkHz, &gsRate, &gsDiag, &gs);
+			const uint32_t ob = tc.otg * rdna4modeset::kSeg2OtgStride;
+			expect(gsOk && syncMock.deniedWrites == 0u && gsDiag.stage == SecondaryDpFailStage::None &&
+			       syncMock.rd(2u, rdna4modeset::kSeg2Otg0VStartup + ob) == 24u &&
+			       syncMock.rd(2u, rdna4modeset::kSeg2Otg0VUpdate + ob) == ((160u << 16) | 440u) &&
+			       syncMock.rd(2u, rdna4modeset::kSeg2Otg0VReady + ob) == 128u &&
+			       (syncMock.rd(2u, rdna4modeset::kSeg2Otg0PstateReg + ob) & 0x7FFFu) == 9u,
+			       "bringup_secondary_dp_link programs explicit DML 2.1 GlobalSync onto secondary OTG");
+		}
 	}
 
 	// 3. Failure injection across every critical stage verifies exact SecondaryDpFailStage,
@@ -2150,6 +2220,83 @@ void test_primary_cold_routes_pcon_and_dp_plus_fallback() {
 		const auto cap600 = probe_and_select_dp_mode(edid, 128u, pcon, 13500u);
 		expect(cap600.ok && cap600.timing.width == 3840u && cap600.timing.height == 2160u,
 		       "600 MHz TMDS PCON admits 533 MHz 4K60 cleanly");
+	}
+	// 4. Tri-state HPD sense classification and persistent secondary slot sizing.
+	{
+		expect(classify_hpd_sense(0xFFFFFFFFu) == HpdSenseSample::Unavailable,
+		       "0xFFFFFFFF unreadable HPD sense classifies as Unavailable (never Disconnected)");
+		expect(classify_hpd_sense(0x00000000u) == HpdSenseSample::Disconnected,
+		       "0x00000000 HPD sense classifies as Disconnected");
+		expect(classify_hpd_sense(rdna4hpd::kHpdConnectedMask) == HpdSenseSample::Connected,
+		       "HPD sense connected bits (0x12) classify as Connected");
+		expect(kUnplugSettleMs >= 1000u && kUnplugSettlePollMs > 0u && kUnplugSettlePollMs <= kUnplugSettleMs,
+		       "unplug confirmation debounce bounds are valid");
+		expect(persistent_secondary_slot_count(0u) == 0u &&
+		       persistent_secondary_slot_count(2u) == 2u &&
+		       persistent_secondary_slot_count(3u) == 3u &&
+		       persistent_secondary_slot_count(6u) == 4u &&
+		       persistent_secondary_slot_count(3u, 2u) == 2u,
+		       "persistent_secondary_slot_count clamps non-primary routes to slot capacity");
+		expect(secondary_det_reserve_segs(0u, false, 1u) == 0u &&
+		       secondary_det_reserve_segs(1u, false, 1u) == 10u &&
+		       secondary_det_reserve_segs(2u, false, 1u) == 12u &&
+		       secondary_det_reserve_segs(3u, false, 1u) == 15u &&
+		       secondary_det_reserve_segs(1u, true, 1u) == 6u &&
+		       secondary_det_reserve_segs(2u, true, 1u) == 10u,
+		       "secondary_det_reserve_segs splits CRB fairly across active pipes");
+	}
+	// 5. PrimaryLiveTiming preserves explicit porch/sync/pitch fields and aligns pitch when omitted.
+	{
+		const auto lt = normalize_primary_live_timing(
+		    false, 3840u, 2160u, 4400u, 2250u, 594000000ULL, 8u, 176u, 88u, 8u, 10u, 0u);
+		expect(lt.fromHardware && !lt.isDp && lt.width == 3840u && lt.height == 2160u &&
+		       lt.hFront == 176u && lt.hSync == 88u && lt.vFront == 8u && lt.vSync == 10u &&
+		       lt.pitchPixels == 3840u && lt.pixelClockKhz == 594000u,
+		       "normalize_primary_live_timing preserves explicit HDMI porch/sync and aligns pitch");
+		const auto ltPitch = normalize_primary_live_timing(
+		    true, 2560u, 1600u, 2720u, 1646u, 268500000ULL, 10u, 48u, 32u, 3u, 6u, 2624u);
+		expect(ltPitch.fromHardware && ltPitch.isDp && ltPitch.pitchPixels == 2624u && ltPitch.bpc == 10u,
+		       "normalize_primary_live_timing preserves live HUBP pitch and bpc");
+
+		// Standard OTG register decode + non-zero sync start offset.
+		const auto decStd = decode_primary_otg_timing(
+		    /*hTotalReg=*/2719u,
+		    /*hBlankSeReg=*/(112u << 16) | 2672u,
+		    /*hSyncAReg=*/(42u << 16) | 10u,
+		    /*vTotalReg=*/1799u,
+		    /*vBlankSeReg=*/(197u << 16) | 1797u,
+		    /*vSyncAReg=*/(8u << 16) | 2u);
+		expect(decStd.hTotal == 2720u && decStd.hActive == 2560u &&
+		       decStd.hFront == 48u && decStd.hSync == 32u &&
+		       decStd.vTotal == 1800u && decStd.vActive == 1600u &&
+		       decStd.vFront == 3u && decStd.vSync == 6u,
+		       "decode_primary_otg_timing decodes standard registers and non-zero sync starts");
+
+		// Wrapped blanking interval (blank_start < blank_end) still yields exact active/front/sync.
+		const auto decWrap = decode_primary_otg_timing(
+		    /*hTotalReg=*/2199u,
+		    /*hBlankSeReg=*/(300u << 16) | 20u,
+		    /*hSyncAReg=*/(152u << 16) | 108u,
+		    /*vTotalReg=*/1124u,
+		    /*vBlankSeReg=*/(55u << 16) | 10u,
+		    /*vSyncAReg=*/(19u << 16) | 14u);
+		expect(decWrap.hTotal == 2200u && decWrap.hActive == 1920u &&
+		       decWrap.hFront == 88u && decWrap.hSync == 44u &&
+		       decWrap.vTotal == 1125u && decWrap.vActive == 1080u &&
+		       decWrap.vFront == 4u && decWrap.vSync == 5u,
+		       "decode_primary_otg_timing handles wrapped blanking intervals cleanly");
+
+		// Implausible DTO clocks (>2.5 GHz, <20 Hz, or >540 Hz) fall back to 60 Hz estimate;
+		// legitimate high-refresh clocks (e.g. 240 Hz) are preserved.
+		expect(!primary_pixel_clock_plausible_hz(3000000000ULL, 2720u, 1800u) &&
+		       !primary_pixel_clock_plausible_hz(50000000ULL, 2720u, 1800u) &&
+		       !primary_pixel_clock_plausible_hz(2400000000ULL, 2200u, 1125u) &&
+		       primary_pixel_clock_plausible_hz(1175050000ULL, 2720u, 1800u),
+		       "primary_pixel_clock_plausible_hz rejects scaled/over-range DTO clocks and admits 240Hz");
+		const auto ltBadClk = normalize_primary_live_timing(
+		    true, 2560u, 1600u, 2720u, 1800u, 3200000000ULL, 10u, 48u, 32u, 3u, 6u, 2560u);
+		expect(ltBadClk.fromHardware && ltBadClk.pixelClockKhz == 293760u,
+		       "normalize_primary_live_timing replaces >2.5 GHz DTO clock with 60 Hz estimate");
 	}
 }
 

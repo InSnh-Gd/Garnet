@@ -46,8 +46,17 @@ struct LateFbExtra {
     const GarnetDispOps *fOps;
     IOService           *fNub;
     GarnetDispSnap       fSnap;
+    GarnetDispState      fState;
+    uint32_t             fIndex;
     uint32_t             fPowerState;
     uint32_t             fConnPower;
+    bool                 fHasStateFn;
+    bool                 fHasModesFn;
+    bool                 fAllow30Bit;
+    bool                 fPmRegistered;
+    uint64_t             fSyncedPropsGen;
+    volatile uint32_t    fStopping;
+    uint32_t             fConnectIrqToken;
 };
 
 struct LateStatsExtra {

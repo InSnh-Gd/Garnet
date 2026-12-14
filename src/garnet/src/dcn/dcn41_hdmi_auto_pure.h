@@ -12,7 +12,9 @@
 #include "amd/smu_dal_pure.h"
 #include "dcn41_atom_pure.h"
 #include "dcn41_det_pure.h"
+#include "dcn41_dml21_bridge.h"
 #include "dcn41_dpms_pure.h"
+#include "dcn41_hpd_pure.h"
 #include "dcn_cold_link_pure.h"
 #include "edid_modes_pure.h"
 
@@ -28,6 +30,26 @@ constexpr uint32_t kMaxSecondaryFallbackModes = 6u;
 constexpr uint32_t kSecondaryFallbackBudgetMs = 3000u;
 constexpr uint32_t kMinSecondaryDetSegs    = rdna4det::kDisp2DetSegs; // 3 segments (192 KiB)
 constexpr uint32_t kMinPrimaryDetSegs      = rdna4det::kDisp2DetSegs; // Never starve primary below 3 segs
+
+// Compute a fair total CRB DET segment reserve for `secondaryHeadCount` secondary
+// pipes so high-bandwidth secondary displays (e.g. 4K60 HDMI) are not starved at 3
+// segments while primary hogs 17 segments.
+inline uint32_t secondary_det_reserve_segs(uint32_t secondaryHeadCount,
+                                           bool primaryOdm,
+                                           uint32_t compbufSegs) {
+	if (secondaryHeadCount == 0u) return 0u;
+	const uint32_t priPipes = primaryOdm ? 2u : 1u;
+	const uint32_t totalPipes = priPipes + secondaryHeadCount;
+	const uint32_t minSecTotal = secondaryHeadCount * kMinSecondaryDetSegs;
+	const uint32_t minPriTotal = priPipes * kMinPrimaryDetSegs;
+	if (compbufSegs >= rdna4det::kHardwareCrbBudgetSegs) return minSecTotal;
+	const uint32_t avail = rdna4det::kHardwareCrbBudgetSegs - compbufSegs;
+	if (avail <= minPriTotal + minSecTotal) return minSecTotal;
+	const uint32_t perPipe = avail / totalPipes;
+	const uint32_t fairSecTotal = secondaryHeadCount * ((perPipe > kMinSecondaryDetSegs) ? perPipe : kMinSecondaryDetSegs);
+	const uint32_t maxSecTotal = avail - minPriTotal;
+	return (fairSecTotal <= maxSecTotal) ? fairSecTotal : maxSecTotal;
+}
 
 // DCN 4.01 DPREFCLK nominal reference (720 MHz) and plausible range (rejects 100 MHz crystal).
 constexpr uint32_t kDefaultDprefClkHz      = 720000000u;
@@ -78,21 +100,39 @@ constexpr uint32_t kVupdateOffset = 680u;
 constexpr uint32_t kVupdateWidth  = 320u;
 constexpr uint32_t kVreadyOffset  = 300u;
 
-// ---- Unified boot-arg policy (garnet-dual-display default ON; =0 disables) ----
+// ---- Unified boot-arg policy (garnet-multi-display default ON; =0 disables;
+//      legacy garnet-dual-display=0 honored when garnet-multi-display is absent) ----
 
 using rdna4latch::kLatchUnset;
 using rdna4latch::kLatchOff;
 using rdna4latch::kLatchOn;
 
+inline bool multi_display_boot_enabled(bool multiPresent, uint32_t multiVal,
+                                       bool legacyDualPresent = false, uint32_t legacyDualVal = 1u) {
+	if (multiPresent) return garnetboot::on_unless_zero(true, multiVal);
+	if (legacyDualPresent) return garnetboot::on_unless_zero(true, legacyDualVal);
+	return true;
+}
+
+inline uint32_t multi_display_latch_value(bool multiPresent, uint32_t multiVal,
+                                          bool legacyDualPresent = false, uint32_t legacyDualVal = 1u) {
+	return multi_display_boot_enabled(multiPresent, multiVal, legacyDualPresent, legacyDualVal)
+	           ? kLatchOn : kLatchOff;
+}
+
 inline bool dual_display_boot_enabled(bool present, uint32_t value) {
-	return garnetboot::on_unless_zero(present, value);
+	return multi_display_boot_enabled(present, value);
 }
 
 inline uint32_t dual_display_latch_value(bool present, uint32_t value) {
-	return dual_display_boot_enabled(present, value) ? kLatchOn : kLatchOff;
+	return multi_display_latch_value(present, value);
 }
 
 inline bool dual_display_latch_is_on(uint32_t latch) {
+	return latch == kLatchOn;
+}
+
+inline bool multi_display_latch_is_on(uint32_t latch) {
 	return latch == kLatchOn;
 }
 
@@ -152,6 +192,7 @@ enum class DualDisplayState : uint8_t {
 	DpmsOff   = 4u,
 	Faulted   = 5u,
 };
+using MultiDisplayState = DualDisplayState;
 
 enum class Reason : uint8_t {
 	Ok = 0u,
@@ -1170,7 +1211,8 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &source,
                                       const HdmiNegotiatedMode &mode,
                                       uint32_t dprefClkHz = kDefaultDprefClkHz,
                                       uint8_t *trainedRateOut = nullptr,
-                                      SecondaryDpBringupDiag *diagOut = nullptr) {
+                                      SecondaryDpBringupDiag *diagOut = nullptr,
+                                      const rdna4dml::GlobalSync *dmlGlobalSync = nullptr) {
 	using namespace rdna4modeset;
 	rdna4cold::Fault localFault {};
 	rdna4cold::Guard<Hw> guard { source, diagOut ? diagOut->fault : localFault };
@@ -1191,6 +1233,20 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &source,
 	if (!computeTimingRegs(mode.timing, dprefClkHz, 0u, 0u, &tr)) {
 		if (diagOut) diagOut->stage = SecondaryDpFailStage::TimingRegs;
 		return false;
+	}
+	if (dmlGlobalSync && dmlGlobalSync->vstartupLines > 0u) {
+		tr.vStartup = dmlGlobalSync->vstartupLines & 0x3FFu;
+		tr.vUpdate = (dmlGlobalSync->vupdateOffsetPixels & 0xFFFFu) |
+		             ((dmlGlobalSync->vupdateWidthPixels & 0x3FFu) << 16);
+		tr.vReady = dmlGlobalSync->vreadyOffsetPixels & 0x3FFFu;
+		const uint32_t vBlankStart = tr.vBlankSE & 0x7FFFu;
+		const uint32_t fp2 = (dmlGlobalSync->vstartupLines > tr.vBlankEnd + 1u)
+		                         ? (dmlGlobalSync->vstartupLines - (tr.vBlankEnd + 1u))
+		                         : 1u;
+		tr.vtgCtrl = (vBlankStart << 16) | (fp2 & 0x7FFFu);
+		if (dmlGlobalSync->pstateKeepoutStartLines > 0u) {
+			tr.pstateReg = (tr.pstateReg & ~0x7FFFu) | (dmlGlobalSync->pstateKeepoutStartLines & 0x7FFFu);
+		}
 	}
 
 	const uint32_t otg = sec.otg;
@@ -1361,7 +1417,8 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &source,
 	}
 
 	// 3. Train secondary DP 1.4 8b/10b link with automatic rate downgrade fallback.
-	const uint64_t reqKbps = rdna4aux::requiredRgbKbps(mode.timing.pixelClockHz, 8u);
+	const uint8_t wireBpc = (mode.bpc == 10u || mode.bpc == 12u) ? mode.bpc : 8u;
+	const uint64_t reqKbps = rdna4aux::requiredRgbKbps(mode.timing.pixelClockHz, wireBpc);
 	touchedPhy = true;
 	if (!trainDpLinkWithFallback(hw, out, dpcd, mode.dpLinkRate, mode.dpLanes,
 	                             /*enableFec=*/false, reqKbps, 1003ULL, 1000ULL, &trainedRate)) {
@@ -1502,7 +1559,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &source,
 		touchedOpp = true;
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Vtg0Control + otg, (tr.vtgCtrl & 0x7fff7fffu) | (1u << 31));
 		touchedVtg = true;
-		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(8u));
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Fmt0BitDepthCntl + fb, fmtBitDepthControl(wireBpc));
 		ok &= rmw(2u, kSeg2Otg0Control + ob, 0x301u | (3u << 20), (2u << 8) | 1u);
 		touchedOtg = true;
 		if (!ok) {
@@ -1527,7 +1584,7 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &source,
 		}
 	}
 
-	// 7. Program DP MSA timing, 8 bpc RGB pixel format, and DP_VID_M/N.
+	// 7. Program DP MSA timing, wireBpc RGB pixel format, and DP_VID_M/N.
 	const uint32_t pixPerCycle = (mode.timing.pixelClockHz > 4ULL * dprefClkHz) ? 3u
 	                           : (mode.timing.pixelClockHz > 2ULL * dprefClkHz) ? 2u
 	                           : (mode.timing.pixelClockHz > dprefClkHz)        ? 1u
@@ -1551,8 +1608,8 @@ inline bool bringup_secondary_dp_link(const rdna4modeset::Hw &source,
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam2 + db, tr.msa2);
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam3 + db, tr.msa3);
 		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaParam4 + db, tr.msa4);
-		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0PixelFormat + db, dpPixelFormatValue(prevPf, 8u, false));
-		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaColorim + db, dpMsaColorimetryValue(prevCol, 8u));
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0PixelFormat + db, dpPixelFormatValue(prevPf, wireBpc, false));
+		ok &= hw.wrSeg(hw.cookie, 2u, kSeg2Dp0MsaColorim + db, dpMsaColorimetryValue(prevCol, wireBpc));
 		ok &= rmw(2u, kSeg2Dp0VidTiming + db, 1u << 8, 0u);
 		ok &= rmw(2u, kSeg2Dp0VidN + db, 0xffffffu, 0x8000u);
 		ok &= rmw(2u, kSeg2Dp0VidM + db, 0xffffffu, mVid & 0xffffffu);
@@ -2030,13 +2087,85 @@ inline bool disable_secondary_otg(const rdna4det::Hw &hw,
 	}
 }
 
-// ---- Live primary display timing normalization for multi-head planning ----
+// ---- Live primary display timing decoding & normalization for multi-head planning ----
+struct DecodedPrimaryOtgTiming {
+	uint32_t hActive { 0u };
+	uint32_t vActive { 0u };
+	uint32_t hTotal  { 0u };
+	uint32_t vTotal  { 0u };
+	uint32_t hFront  { 0u };
+	uint32_t hSync   { 0u };
+	uint32_t vFront  { 0u };
+	uint32_t vSync   { 0u };
+};
+
+// Decode raw DCN 4.01 OTG timing registers (H/V total, blank start/end, sync A),
+// supporting both standard (blank_start > blank_end) and wrapped blanking intervals
+// as well as non-zero H_SYNC_A_START / V_SYNC_A_START offsets.
+inline DecodedPrimaryOtgTiming decode_primary_otg_timing(uint32_t hTotalReg,
+                                                         uint32_t hBlankSeReg,
+                                                         uint32_t hSyncAReg,
+                                                         uint32_t vTotalReg,
+                                                         uint32_t vBlankSeReg,
+                                                         uint32_t vSyncAReg) {
+	DecodedPrimaryOtgTiming out {};
+	constexpr uint32_t kMask15 = 0x7FFFu;
+
+	out.hTotal = (hTotalReg & kMask15) + 1u;
+	out.vTotal = (vTotalReg & kMask15) + 1u;
+
+	const uint32_t hbStart = hBlankSeReg & kMask15;
+	const uint32_t hbEnd   = (hBlankSeReg >> 16) & kMask15;
+	const uint32_t hsStart = hSyncAReg & kMask15;
+	const uint32_t hsEnd   = (hSyncAReg >> 16) & kMask15;
+	out.hSync = (hsEnd > hsStart) ? (hsEnd - hsStart) : hsEnd;
+	if (hbStart > hbEnd && hbStart <= out.hTotal) {
+		out.hActive = hbStart - hbEnd;
+		out.hFront  = (out.hTotal > hbStart) ? (out.hTotal - hbStart) : 0u;
+	} else if (hbEnd > hbStart && hbEnd < out.hTotal) {
+		const uint32_t hBlank = hbEnd - hbStart;
+		out.hActive = (out.hTotal > hBlank) ? (out.hTotal - hBlank) : 0u;
+		out.hFront  = (hsStart > hbStart && hsStart < hbEnd) ? (hsStart - hbStart) : 0u;
+	}
+
+	const uint32_t vbStart = vBlankSeReg & kMask15;
+	const uint32_t vbEnd   = (vBlankSeReg >> 16) & kMask15;
+	const uint32_t vsStart = vSyncAReg & kMask15;
+	const uint32_t vsEnd   = (vSyncAReg >> 16) & kMask15;
+	out.vSync = (vsEnd > vsStart) ? (vsEnd - vsStart) : vsEnd;
+	if (vbStart > vbEnd && vbStart <= out.vTotal) {
+		out.vActive = vbStart - vbEnd;
+		out.vFront  = (out.vTotal > vbStart) ? (out.vTotal - vbStart) : 0u;
+	} else if (vbEnd > vbStart && vbEnd < out.vTotal) {
+		const uint32_t vBlank = vbEnd - vbStart;
+		out.vActive = (out.vTotal > vBlank) ? (out.vTotal - vBlank) : 0u;
+		out.vFront  = (vsStart > vbStart && vsStart < vbEnd) ? (vsStart - vbStart) : 0u;
+	}
+	return out;
+}
+
+inline bool primary_pixel_clock_plausible_hz(uint64_t pixelClockHz,
+                                             uint32_t hTotal,
+                                             uint32_t vTotal) {
+	if (pixelClockHz < 25000000ULL || pixelClockHz > 2500000000ULL ||
+	    hTotal == 0u || vTotal == 0u) {
+		return false;
+	}
+	const uint64_t framePixels = static_cast<uint64_t>(hTotal) * static_cast<uint64_t>(vTotal);
+	return pixelClockHz >= framePixels * 20ULL && pixelClockHz <= framePixels * 540ULL;
+}
+
 struct PrimaryLiveTiming {
 	bool     isDp          { true };
 	uint32_t width         { 1920u };
 	uint32_t height        { 1080u };
 	uint32_t hTotal        { 2200u };
 	uint32_t vTotal        { 1125u };
+	uint32_t hFront        { 88u };
+	uint32_t hSync         { 44u };
+	uint32_t vFront        { 4u };
+	uint32_t vSync         { 5u };
+	uint32_t pitchPixels   { 1920u };
 	uint32_t pixelClockKhz { 148500u };
 	uint8_t  bpc           { 8u };
 	bool     fromHardware  { false };
@@ -2045,22 +2174,36 @@ struct PrimaryLiveTiming {
 inline PrimaryLiveTiming normalize_primary_live_timing(bool isDp,
                                                        uint32_t hActive, uint32_t vActive,
                                                        uint32_t hTotal, uint32_t vTotal,
-                                                       uint64_t pixelClockHz, uint8_t bpc) {
+                                                       uint64_t pixelClockHz, uint8_t bpc,
+                                                       uint32_t hFront = 0u, uint32_t hSync = 0u,
+                                                       uint32_t vFront = 0u, uint32_t vSync = 0u,
+                                                       uint32_t pitchPixels = 0u) {
 	PrimaryLiveTiming out {};
 	out.isDp = isDp;
 	out.bpc  = (bpc == 10u || bpc == 12u) ? bpc : 8u;
 
-	if (hActive >= 640u && vActive >= 480u && hTotal > hActive && vTotal > vActive) {
+	if (hActive >= 640u && vActive >= 480u && hTotal > hActive && vTotal > vActive &&
+	    hTotal <= 32767u && vTotal <= 32767u) {
 		out.width  = hActive;
 		out.height = vActive;
 		out.hTotal = hTotal;
 		out.vTotal = vTotal;
-		if (pixelClockHz >= 25000000ULL) {
+		out.hFront = hFront;
+		out.hSync  = hSync;
+		out.vFront = vFront;
+		out.vSync  = vSync;
+		out.pitchPixels = (pitchPixels >= hActive && pitchPixels <= 32768u)
+		                      ? pitchPixels
+		                      : ((hActive + 63u) & ~63u);
+		if (primary_pixel_clock_plausible_hz(pixelClockHz, hTotal, vTotal)) {
 			out.pixelClockKhz = static_cast<uint32_t>((pixelClockHz + 500ULL) / 1000ULL);
 		} else {
-			// Estimate 60 Hz pixel clock if DTO/raster clock readback was unavailable.
+			// Estimate 60 Hz pixel clock if DTO/raster clock readback was absent or scaled.
 			const uint64_t estHz = static_cast<uint64_t>(hTotal) * static_cast<uint64_t>(vTotal) * 60ULL;
-			out.pixelClockKhz = static_cast<uint32_t>((estHz + 500ULL) / 1000ULL);
+			uint64_t estKhz = (estHz + 500ULL) / 1000ULL;
+			if (estKhz < 25000ULL) estKhz = 25000ULL;
+			if (estKhz > 2500000ULL) estKhz = 2500000ULL;
+			out.pixelClockKhz = static_cast<uint32_t>(estKhz);
 		}
 		out.fromHardware = true;
 		return out;
@@ -2391,6 +2534,31 @@ struct DualDisplayStateMachine {
 	                                                     bool vrrCapsSupported,
 	                                                     bool vrrShouldArm) {
 		return !secondaryActive && !vrrActive && vrrCapsSupported && vrrShouldArm;
+	}
+
+	// Tri-state HPD sense classification so unreadable / quiesced DCN reads
+	// (UINT32_MAX) are never mistaken for an unplugged cable (0x0).
+	enum class HpdSenseSample : uint8_t {
+		Disconnected = 0u,
+		Connected    = 1u,
+		Unavailable  = 2u,
+	};
+
+	inline HpdSenseSample classify_hpd_sense(uint32_t raw) {
+		if (raw == 0xFFFFFFFFu) return HpdSenseSample::Unavailable;
+		return rdna4hpd::hpd_sense_connected(raw) ? HpdSenseSample::Connected
+		                                          : HpdSenseSample::Disconnected;
+	}
+
+	// Unplug confirmation debounce window (matching nullmoth's 1.5 s settle).
+	static constexpr uint32_t kUnplugSettleMs     = 1500u;
+	static constexpr uint32_t kUnplugSettlePollMs = 100u;
+
+	// Compute persistent secondary slot count from non-primary AtomBIOS routes.
+	inline uint32_t persistent_secondary_slot_count(uint32_t nonPrimaryRouteCount,
+	                                                uint32_t maxSlots = 4u) {
+		if (nonPrimaryRouteCount == 0u || maxSlots == 0u) return 0u;
+		return (nonPrimaryRouteCount > maxSlots) ? maxSlots : nonPrimaryRouteCount;
 	}
 
 } // namespace rdna4hdmiauto

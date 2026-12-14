@@ -175,6 +175,23 @@ void test_boot_arg_gates() {
     check("fb_metal_ws_blocks cleared when m6 on", !fb_metal_ws_blocks(true, true));
     check("fb_metal_ws_blocks false when metal-ws absent", !fb_metal_ws_blocks(false, false));
 
+    check("multi_display_enabled absent defaults ON", multi_display_enabled(false, 0u, false, 0u));
+    check("multi_display_enabled garnet-multi-display=0 disables", !multi_display_enabled(true, 0u, false, 0u));
+    check("multi_display_enabled garnet-multi-display=1 overrides legacy =0", multi_display_enabled(true, 1u, true, 0u));
+    check("multi_display_enabled garnet-multi-display=0 overrides legacy =1", !multi_display_enabled(true, 0u, true, 1u));
+    check("multi_display_enabled legacy garnet-dual-display=0 disables when canonical absent", !multi_display_enabled(false, 0u, true, 0u));
+
+    check("fb_secondary_blocked_multi default boot allows secondary FB",
+          !fb_secondary_blocked_multi(false, 1u, false, 1u, false, 0u, false, 0u));
+    check("fb_secondary_blocked_multi garnet-multi-display=0 blocks secondary FB",
+          fb_secondary_blocked_multi(true, 0u, false, 1u, false, 0u, false, 0u));
+    check("fb_secondary_blocked_multi garnet-multi-display=1 overrides legacy =0 and metal-ws=1",
+          !fb_secondary_blocked_multi(true, 1u, true, 0u, true, 1u, false, 0u));
+    check("fb_secondary_blocked_multi legacy garnet-dual-display=0 blocks when canonical absent",
+          fb_secondary_blocked_multi(false, 1u, true, 0u, false, 0u, false, 0u));
+    check("fb_secondary_blocked_multi explicit garnet-m6=1 overrides garnet-multi-display=0",
+          !fb_secondary_blocked_multi(true, 0u, false, 0u, false, 0u, true, 1u));
+
     check("dual_display_enabled absent defaults ON", dual_display_enabled(false, 0u));
     check("dual_display_enabled =0 disables", !dual_display_enabled(true, 0u));
     check("dual_display_enabled =1 stays ON", dual_display_enabled(true, 1u));
@@ -622,6 +639,56 @@ void test_display_ops_and_framebuffer_policy() {
     check("fb_ddc_block 3 out of range", !fb_ddc_block(&s1, 0, 3u, 0u, blk, &blen));
     blen = 64u;
     check("fb_ddc_block short buf rejected", !fb_ddc_block(&s1, 0, 1u, 0u, blk, &blen));
+
+    // Persistent-slot state start verdict, offline/online aperture, mode count, and connection attrs.
+    {
+        GarnetDispState stOff {};
+        stOff.abi = GARNET_DISP_STATE_ABI;
+        stOff.online = 0u;
+        stOff.offlineAperPhys = 0x60000000ull;
+        stOff.offlineAperLen = 65536ull;
+        check("fb_start_state offline valid",
+              fb_start_state_verdict(true, false, true, true, GARNET_DOV_OK, &d3, 1u, true, &stOff, -1, GARNET_DSV_NULL) == kFbStartOk);
+
+        GarnetDispState stOffBad = stOff;
+        stOffBad.offlineAperPhys = 0ull;
+        check("fb_start_state offline missing aperture rejected",
+              fb_start_state_verdict(true, false, true, true, GARNET_DOV_OK, &d3, 1u, true, &stOffBad, -1, GARNET_DSV_NULL) == kFbStartSnapshot);
+
+        GarnetDispState stOn = stOff;
+        stOn.online = 1u;
+        stOn.snap = s1;
+        check("fb_start_state online valid",
+              fb_start_state_verdict(true, false, true, true, GARNET_DOV_OK, &d3, 1u, true, &stOn, -1, GARNET_DSV_NULL) == kFbStartOk);
+        check("fb_start_state online index mismatch rejected",
+              fb_start_state_verdict(true, false, true, true, GARNET_DOV_OK, &d3, 2u, true, &stOn, -1, GARNET_DSV_NULL) == kFbStartSnapshot);
+        check("fb_start_state legacy fallback ok",
+              fb_start_state_verdict(true, false, true, true, GARNET_DOV_OK, &d3, 1u, false, nullptr, 0, GARNET_DSV_OK) == kFbStartOk);
+
+        FbAperture sap {};
+        check("fb_state_aperture offline returns offline backing",
+              fb_state_aperture(&stOff, 0, &sap) && sap.phys == stOff.offlineAperPhys && sap.len == stOff.offlineAperLen);
+        check("fb_state_aperture online returns live snap aperture",
+              fb_state_aperture(&stOn, 0, &sap) && sap.phys == s1.aperPhys && sap.len == s1.aperLen);
+        check("fb_state_mode_count offline=0 online=1",
+              fb_state_mode_count(false) == 0u && fb_state_mode_count(true) == 1u);
+
+        uint64_t sval = 99u;
+        check("fb_connection_attr_state offline enab=0",
+              fb_connection_attr_state(0, kFbAttrEnable, false, 256u, &sval) == kFbAttrHandled && sval == 0u);
+        check("fb_connection_attr_state offline cena=0",
+              fb_connection_attr_state(0, kFbAttrCheckEnable, false, 256u, &sval) == kFbAttrHandled && sval == 0u);
+        check("fb_connection_attr_state chng handled",
+              fb_connection_attr_state(0, kFbAttrChanged, false, 0u, &sval) == kFbAttrHandled && sval == 0u);
+        check("fb_connection_attr_state offline hddc unsupported",
+              fb_connection_attr_state(0, kFbAttrHLDDC, false, 256u, nullptr) == kFbAttrUnsupported);
+        check("fb_connection_attr_state online enab=1",
+              fb_connection_attr_state(0, kFbAttrEnable, true, 256u, &sval) == kFbAttrHandled && sval == 1u);
+        check("fb_connection_attr_state online hddc handled",
+              fb_connection_attr_state(0, kFbAttrHLDDC, true, 256u, nullptr) == kFbAttrHandled);
+        check("fb_has_ddc_state offline=false online=true",
+              !fb_has_ddc_state(0, false, 256u) && fb_has_ddc_state(0, true, 256u) && !fb_has_ddc_state(0, true, 0u));
+    }
 }
 
 void test_metadata_and_header_parity() {
@@ -773,6 +840,13 @@ void test_ioreport_statistics() {
     check("ioreport configure disable clears target bit only",
           (st.enabledMask & (1u << 0u)) == 0u &&
           (st.enabledMask & (1u << 1u)) != 0u);
+
+    // Secondary multi-mode / HDR10 platform function ABI invariants.
+    check("GARNET_DISP_FN_MODES ABI struct sizes and op constants",
+          strcmp(GARNET_DISP_FN_MODES, "garnet.disp.modes-v1") == 0 &&
+          sizeof(GarnetDispModeInfo) == 24u &&
+          sizeof(GarnetDispCapsProps) == 632u &&
+          GARNET_DISP_MODE_OP_PROPS == 12u);
 }
 
 } // namespace

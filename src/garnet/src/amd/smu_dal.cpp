@@ -33,6 +33,18 @@ bool              gE1bDone  = false;
 uint32_t          gMaxDisp  = 0u;
 uint32_t          gMaxDpp   = 0u;
 HoldCtl           gHold     = { kHsIdle, &gOwner, {}, 0u, 0u };
+constexpr uint32_t kMaxClockPipes = 4u;
+uint32_t          gPipeDispFloorKhz[kMaxClockPipes] = {};
+uint32_t          gPipeDppFloorKhz[kMaxClockPipes]  = {};
+
+void clamp_to_active_pipe_floors(uint32_t &dispClkKhz, uint32_t &dppClkKhz) {
+    for (uint32_t i = 0u; i < kMaxClockPipes; ++i) {
+        const uint32_t fDisp = __atomic_load_n(&gPipeDispFloorKhz[i], __ATOMIC_ACQUIRE);
+        const uint32_t fDpp  = __atomic_load_n(&gPipeDppFloorKhz[i], __ATOMIC_ACQUIRE);
+        if (fDisp > dispClkKhz) dispClkKhz = fDisp;
+        if (fDpp > dppClkKhz) dppClkKhz = fDpp;
+    }
+}
 
 uint64_t now_us() {
     uint64_t absTime = 0;
@@ -418,6 +430,9 @@ kern_return_t smu_dal_set_display_clocks(const DeviceContext &dev,
     if (ml_at_interrupt_context()) return kIOReturnNotPermitted;
     if (!dev.smuOnline) return kIOReturnNotReady;
 
+    // Never undercut any active OTG pipe's display clock floor across multi-head topologies.
+    clamp_to_active_pipe_floors(dispClkKhz, dppClkKhz);
+
     if (!smu_dal_clocks_enabled()) {
         Decoded cur {};
         if (read_display_clocks(dev, &cur) && cur.dispKhz >= dispClkKhz && cur.dppKhz >= dppClkKhz) {
@@ -504,6 +519,49 @@ kern_return_t smu_dal_set_display_clocks(const DeviceContext &dev,
     DAL_LOG("set_clocks: disp=%u dpp=%u MHz -> actual disp=%u dpp=%u kHz",
             dispMhz, dppMhz, after.dispKhz, after.dppKhz);
     return kIOReturnSuccess;
+}
+
+kern_return_t smu_dal_set_pipe_display_clocks(const DeviceContext &dev,
+                                              uint32_t otgIdx,
+                                              uint32_t dispClkKhz, uint32_t dppClkKhz,
+                                              uint32_t maxDispKhz, uint32_t maxDppKhz,
+                                              Decoded *afterOut) {
+    if (dispClkKhz == 0u || dppClkKhz == 0u) return kIOReturnBadArgument;
+    uint32_t prevDisp = 0u;
+    uint32_t prevDpp  = 0u;
+    if (otgIdx < kMaxClockPipes) {
+        prevDisp = __atomic_load_n(&gPipeDispFloorKhz[otgIdx], __ATOMIC_ACQUIRE);
+        prevDpp  = __atomic_load_n(&gPipeDppFloorKhz[otgIdx], __ATOMIC_ACQUIRE);
+        __atomic_store_n(&gPipeDispFloorKhz[otgIdx], dispClkKhz, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPipeDppFloorKhz[otgIdx], dppClkKhz, __ATOMIC_RELEASE);
+    }
+    const kern_return_t rc = smu_dal_set_display_clocks(
+        dev, dispClkKhz, dppClkKhz, maxDispKhz, maxDppKhz, afterOut);
+    if (rc != kIOReturnSuccess && otgIdx < kMaxClockPipes) {
+        __atomic_store_n(&gPipeDispFloorKhz[otgIdx], prevDisp, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPipeDppFloorKhz[otgIdx], prevDpp, __ATOMIC_RELEASE);
+    }
+    return rc;
+}
+
+void smu_dal_record_pipe_display_clocks(uint32_t otgIdx,
+                                        uint32_t dispClkKhz, uint32_t dppClkKhz) {
+    if (otgIdx >= kMaxClockPipes) return;
+    __atomic_store_n(&gPipeDispFloorKhz[otgIdx], dispClkKhz, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPipeDppFloorKhz[otgIdx], dppClkKhz, __ATOMIC_RELEASE);
+}
+
+void smu_dal_clear_pipe_display_clocks(uint32_t otgIdx) {
+    if (otgIdx >= kMaxClockPipes) return;
+    __atomic_store_n(&gPipeDispFloorKhz[otgIdx], 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gPipeDppFloorKhz[otgIdx], 0u, __ATOMIC_RELEASE);
+}
+
+void smu_dal_reset_pipe_display_clocks() {
+    for (uint32_t i = 0u; i < kMaxClockPipes; ++i) {
+        __atomic_store_n(&gPipeDispFloorKhz[i], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPipeDppFloorKhz[i], 0u, __ATOMIC_RELEASE);
+    }
 }
 
 kern_return_t smu_dal_send(const DeviceContext &dev, uint32_t msg, uint32_t param, DalMsg *out) {

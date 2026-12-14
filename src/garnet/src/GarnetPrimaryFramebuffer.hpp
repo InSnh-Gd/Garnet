@@ -32,6 +32,7 @@ bool     garnet_primary_fb_transitions_blocked();
 void     garnet_primary_fb_drain_system_transitions();
 uint32_t garnet_primary_fb_active_otg();
 bool     garnet_primary_fb_hdr_state(uint32_t *refWhiteNitsOut);
+bool     garnet_primary_fb_dpms_blanked();
 void     garnet_primary_fb_notify_vbl(uint32_t otg);
 void     garnet_primary_fb_notify_hpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
 void     garnet_primary_fb_notify_vbl_for_gpu(uint32_t gpuIdx, uint32_t otg);
@@ -168,6 +169,7 @@ public:
     void     drainSystemTransitions();
     uint32_t activeOtg() const { return __atomic_load_n(&fVblOtg, __ATOMIC_ACQUIRE); }
     bool     hdrState(uint32_t *refWhiteNitsOut) const;
+    bool     dpmsBlanked() const { return __atomic_load_n(&fDpmsBlankedAtomic, __ATOMIC_ACQUIRE) != 0u; }
     void     onHardwareVbl(uint32_t otg);
     void     onHardwareHpd(uint32_t hpd, bool isShortPulse, bool senseHigh);
     bool     prepareForSecondaryDisplay(GarnetDriver *driver, uint32_t secondarySegs);

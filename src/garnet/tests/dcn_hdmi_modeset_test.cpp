@@ -119,6 +119,8 @@ struct FakeHdmiHw {
 	uint32_t lastDppClkKhz { 0u };
 	bool raiseClocksBeforeAnyWrite { false };
 	bool injectConcurrentIpReqBit { false };
+	bool sinkClearsScdcBeforePhy { false };
+	uint32_t scdcTmdsConfigWrites { 0u };
 
 	// FRL training script
 	struct FrlStep {
@@ -523,6 +525,13 @@ struct FakeHdmiHw {
 			if (addr == rdna4hdmi::kScdcUpdateFlags0 && (src[i] & rdna4hdmi::kScdcUpdFltUpdate) != 0u) {
 				if (s->frlStepCursor < s->frlScript.size()) ++s->frlStepCursor;
 			} else {
+				if (addr == rdna4hdmi::kScdcTmdsConfig) {
+					++s->scdcTmdsConfigWrites;
+					if (s->sinkClearsScdcBeforePhy && !s->phyPllRunning) {
+						s->scdc[addr] = 0u;
+						continue;
+					}
+				}
 				s->scdc[addr] = src[i];
 			}
 		}
@@ -1072,6 +1081,20 @@ void test_cold_start_secondary_hdmi_and_rollback() {
 		expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack &&
 		       res.activeTransport == HdmiTransport::HdmiTmds,
 		       "cold-start secondary HDMI succeeds on unlit power-gated OTG1");
+		static_assert(kHdmiCtrlKeepoutModeBit == (1u << 0), "HDMI_KEEPOUT_MODE must be bit 0");
+		static_assert(kHdmiCtrlScrambleEnBit == (1u << 1), "HDMI_DATA_SCRAMBLE_EN must be bit 1");
+		static_assert(kHdmiCtrlClkRatio40Bit == (1u << 2), "HDMI_CLOCK_CHANNEL_RATE must be bit 2");
+		static_assert(kHdmiCtrlNoExtraNullBit == (1u << 3), "HDMI_NO_EXTRA_NULL_PACKET_FILLED must be bit 3");
+		static_assert(kHdmiCtrlPacketGenV1 == (1u << 4), "HDMI_PACKET_GEN_VERSION must be bit 4");
+		expect(hw.regs[seg2 + kSeg2Dig0HdmiControl + db] == 0x0000001Fu &&
+		       (hw.regs[seg2 + kSeg2Dig0HdmiControl + db] & kHdmiCtrlUnscrambledMask) == 0u,
+		       "cold 4K60 HDMI 2.0 programs DCN 4.01 DIG_HDMI_CONTROL == 0x1F (scramble=bit1, clk40=bit2, pktGen=bit4)");
+		expect(hw.regs[seg2 + kSeg2Dig0HdmiVbiPktCtrl + db] ==
+		           (kHdmiVbiNullSendBit | kHdmiVbiGcSendBit | kHdmiVbiGcContBit),
+		       "cold 4K60 HDMI 2.0 programs DIG_HDMI_VBI_PACKET_CONTROL == 0x31");
+		expect(hw.scdc[kScdcSourceVersion] == 1u &&
+		       hw.scdc[kScdcTmdsConfig] == (kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40),
+		       "cold 4K60 HDMI 2.0 writes SCDC Source_Version=0x01 and TMDS_Config=0x03");
 		expect(!hw.sawHazard && !hw.sawDisallowed, "cold-start HDMI respects allowlist and hazard guard");
 		expect(!hw.sawUnclockedAccess,
 		       "cold-start HDMI performs ZERO reads/writes on clock-gated OTG/VTG/OPTC/FMT/DIG/HDMI before clock un-gating");
@@ -1139,6 +1162,20 @@ void test_cold_start_secondary_hdmi_and_rollback() {
 		       (hw.regs[seg1 + rdna4hdmiauto::kSeg1DccgGateDisable5] & 1u) == 1u &&
 		       hw.regs[seg1 + rdna4modeset::kSeg1SymClkAClkEn + 0u] == 0x00000011u,
 		       "cold-start secondary HDMI preserves primary OTG0/DCCG0/SYMCLK0 bits");
+	}
+
+	// 1a2. HDMI 2.0 >340 MHz cold-start re-asserts SCDC 0x20=0x03 after live TMDS clock starts
+	//      if the sink cleared 0x20 back to 0x00 while TMDS clock was absent before PHY bringup.
+	{
+		FakeHdmiHw hw {};
+		seedPrimaryAndColdSecondary(hw, secRoute);
+		hw.sinkClearsScdcBeforePhy = true;
+		const auto res = switch_hdmi_mode(hw.iface(), secRoute, t4k60, plan, coldPrior, avi,
+		                                  nullptr, /*verifyFrames=*/true, /*coldStart=*/true);
+		expect(res.status == HdmiSwitchStatus::Ok &&
+		       hw.scdcTmdsConfigWrites >= 2u &&
+		       hw.scdc[kScdcTmdsConfig] == (kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40),
+		       "cold-start HDMI 2.0 re-asserts SCDC 0x20=0x03 after TMDS clock is live when sink cleared pre-PHY write");
 	}
 
 	// 1b. Verify DMUB TRANSMITTER_CONTROL passes one-hot digFeSel == (1u << route.dig) across DIG1..DIG3.
@@ -1917,6 +1954,67 @@ void test_hdmi_hotplug_tmds_frl_and_failure_matrix() {
 	       "HDMI hotplug SCDC loss rejects >340 MHz TMDS/FRL and permits 1080p60 TMDS reconnect");
 }
 
+void test_detached_plane_runtime_switch_and_global_sync() {
+	using namespace rdna4hdmi;
+	const HdmiRoute route { /*otg=*/2u, /*dig=*/2u, /*link=*/2u, /*hpd=*/2u, /*ddcLine=*/2u, /*pllIdx=*/2u };
+	const auto t1080p60 = make_timing(1920u, 1080u, 280u, 45u, 148500000ULL);
+	const auto t4k60 = make_timing(3840u, 2160u, 560u, 90u, 594000000ULL);
+	const auto caps20 = make_hdmi21_caps(0u, 600000u);
+	const auto scdcOk = make_scdc_ok();
+	HdmiPriorLink prior {};
+	prior.transport = HdmiTransport::HdmiTmds;
+	prior.pixelClockKhz = 148500u;
+	prior.bpc = 8u;
+	prior.scdcTmdsConfig = 0x00u;
+	prior.frlRate = FrlRate::None;
+	prior.scdcPresent = true;
+	const AviInfoParams avi { HdmiPixelEncoding::Rgb444, HdmiColorimetry::Bt709, HdmiQuantRange::Full };
+
+	const uint32_t seg2 = FakeHdmiHw::segBase(2u);
+	const uint32_t ob = route.otg * rdna4modeset::kSeg2OtgStride;
+
+	// A. With detachedPlane == false and OPTC reporting underflow (no pixel producer), live switch fails closed.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t1080p60);
+		hw.forceUnderflow = true;
+		const auto plan = plan_hdmi_mode(t4k60, caps20, scdcOk, 8u, false, false);
+		const auto res = switch_hdmi_mode(hw.iface(), route, t4k60, plan, prior, avi, nullptr, true, false);
+		expect(res.status == HdmiSwitchStatus::Underflow && res.rolledBack,
+		       "attached-plane HDMI runtime switch still fails closed on OPTC underflow");
+	}
+
+	// B. With detachedPlane == true (secondary plane torn down prior to DML2.1 plane rebuild),
+	//    runtime switch skips no-plane OPTC underflow check while still verifying rate and
+	//    programming DML 2.1 GlobalSync onto OTG2.
+	{
+		FakeHdmiHw hw {};
+		hw.init_active_route(route.otg, route.dig, route.link, t1080p60);
+		hw.forceUnderflow = true;
+		rdna4dml::GlobalSync gs {};
+		gs.vstartupLines = 27u;
+		gs.vupdateOffsetPixels = 512u;
+		gs.vupdateWidthPixels = 256u;
+		gs.vreadyOffsetPixels = 192u;
+		gs.pstateKeepoutStartLines = 11u;
+		rdna4modeset::ModeGeometry syncGeom {};
+		syncGeom.enableResize = false;
+		syncGeom.globalSync = &gs;
+
+		auto plan = plan_hdmi_mode(t4k60, caps20, scdcOk, 8u, false, false);
+		plan.detachedPlane = true;
+		plan.geom = &syncGeom;
+		const auto res = switch_hdmi_mode(hw.iface(), route, t4k60, plan, prior, avi, nullptr, true, false);
+		expect(res.status == HdmiSwitchStatus::Ok && !res.rolledBack && !res.resized &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Otg0VStartup + ob] == 27u &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Otg0VUpdate + ob] == ((256u << 16) | 512u) &&
+		       hw.regs[seg2 + rdna4modeset::kSeg2Otg0VReady + ob] == 192u &&
+		       (hw.regs[seg2 + rdna4modeset::kSeg2Otg0PstateReg + ob] & 0x7FFFu) == 11u &&
+		       !hw.sawHazard && !hw.sawDisallowed,
+		       "detached-plane runtime HDMI switch skips no-plane OPTC underflow and programs DML GlobalSync");
+	}
+}
+
 } // namespace
 
 int main() {
@@ -1929,6 +2027,7 @@ int main() {
 	test_hdmi_underflow_mask_and_settle();
 	test_hdmi_dml21_hubp_dpp_resize_and_rollback();
 	test_hdmi_hotplug_tmds_frl_and_failure_matrix();
+	test_detached_plane_runtime_switch_and_global_sync();
 	std::printf("dcn_hdmi_modeset_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

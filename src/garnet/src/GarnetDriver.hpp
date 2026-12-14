@@ -96,6 +96,7 @@ public:
     const amdgpu::DeviceContext *deviceContext() const { return &devCtx; }
     amdgpu::BringupContext *bringupContext() { return &bringup; }
     const amdgpu::BringupContext *bringupContext() const { return &bringup; }
+    bool isDriverStopping() const { return isStopping; }
     IOPCIDevice            *pci() const { return pciDevice; }
     const amdgpu::AsicInfo *asic() const { return asicInfo; }
     uint32_t                gpuInstanceIndex() const { return gpuIndex; }

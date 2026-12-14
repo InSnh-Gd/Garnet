@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// GarnetDisplayNub.hpp: IOService nub published under IOPCIDevice for each
-// active secondary display pipe, exposing "garnet.disp.ops" (ABI 3) so
-// GarnetFramebuffer in GarnetAccel.kext attaches cleanly.
+// GarnetDisplayNub.hpp: Persistent IOService nubs published under IOPCIDevice
+// for secondary display heads (matching Apple X6000 createFbStubs / nullmoth
+// multi-head slot model), exposing "garnet.disp.ops" (ABI 3) and optional
+// state/gamma/connect-IRQ platform functions so GarnetFramebuffer attaches at
+// boot and transitions online <-> offline cleanly across cold boot and hotplug.
 #pragma once
 
 #include <IOKit/IOService.h>
@@ -11,6 +13,16 @@
 #include <stdint.h>
 
 #include "GarnetDisplayOps.h"
+#include "amd/amdgpu_gmc.h"
+#include "dcn/dcn41_hdmi_auto_pure.h"
+#include "dcn/edid_modes_pure.h"
+
+namespace rdna4fbprimary {
+struct ModeTable;
+}
+namespace rdna4dcn {
+struct SecondarySlotLinkInfo;
+}
 
 class GarnetDriver;
 
@@ -22,25 +34,51 @@ public:
 
 	IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
 	                              void *param1, void *param2, void *param3, void *param4) APPLE_KEXT_OVERRIDE;
+	unsigned long maxCapabilityForDomainState(IOPMPowerFlags domainState) APPLE_KEXT_OVERRIDE;
+	unsigned long initialPowerStateForDomainState(IOPMPowerFlags domainState) APPLE_KEXT_OVERRIDE;
+	IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) APPLE_KEXT_OVERRIDE;
+	void systemWillShutdown(IOOptionBits specifier) APPLE_KEXT_OVERRIDE;
 	void free(void) APPLE_KEXT_OVERRIDE;
 
+	// Pre-create persistent offline secondary nubs (1..count) under owner->pci()
+	// before GarnetAccel/WindowServer enumerate framebuffers.
+	static uint32_t ensureSlots(GarnetDriver *owner, uint32_t count);
+
+	// Upgrade slot snap.index to online in place (creating the slot first if needed)
+	// and dispatch an async connect-change notification to GarnetFramebuffer.
 	static bool publishDynamic(GarnetDriver *owner,
 	                           const GarnetDispSnap &snap,
 	                           uint32_t hTotal,
 	                           uint32_t vTotal,
-	                           bool isDp);
+	                           bool isDp,
+	                           const rdna4dcn::SecondarySlotLinkInfo *linkInfo = nullptr);
+
+	// Transition slot index offline in place without calling synchronous terminate().
+	static void quiesce(uint32_t index, bool notifyOs = true);
+
+	// Fence all nubs for S5/restart without terminating or acquiring display leases.
+	static void quiesceAllForShutdown();
+
 	static void withdraw(uint32_t index);
 	static void shutdownAll();
 
 	static bool anyPublished();
 	static uint32_t publishedCount();
-	static IOService *framebufferOf(uint32_t index);
+	static uint32_t slotCapacity();
+	static bool onlineForIndex(uint32_t index);
+	static IOService *framebufferOf(uint32_t index, bool requireOnline = false);
 
 	static bool activeRegionForIndex(uint32_t index,
 	                                 uint64_t *w,
 	                                 uint64_t *h,
 	                                 uint64_t *stride,
 	                                 uint64_t *bytes);
+	static bool displayGeometryForIndex(uint32_t index,
+	                                    uint32_t *wOut,
+	                                    uint32_t *hOut,
+	                                    uint64_t *pixHzOut = nullptr,
+	                                    uint32_t *hTotalOut = nullptr,
+	                                    uint32_t *vTotalOut = nullptr);
 	static bool writeRegion(uint32_t index, uint64_t offset, const void *src, size_t len);
 	static bool timingForIndex(uint32_t index, uint32_t *otgOut, uint64_t *pixHzOut);
 
@@ -49,11 +87,51 @@ private:
 	static int opSnapshot(void *nub, struct GarnetDispSnap *out);
 	static int opPower(void *nub, uint32_t state);
 	static void opTrace(uint32_t ev, uint64_t a, uint64_t b);
+	static void connectNotifyCallback(void *p0, void *p1);
+	static bool createSlotLockedUnlocked(GarnetDriver *owner, uint32_t index);
 
-	GarnetDriver  *fOwner { nullptr };
-	GarnetDispSnap fSnap {};
-	uint32_t       fHTotal { 0u };
-	uint32_t       fVTotal { 0u };
-	bool           fIsDp { false };
-	bool           fSnapValid { false };
+	void dispatchConnectChange();
+	void rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo *linkInfo);
+	uint64_t computeMaxPixelClockHzLocked() const;
+	IOReturn handleGammaRequest(const GarnetDispGammaReq *req);
+	IOReturn handleIrqRequest(const GarnetDispIrqReg *reg);
+	IOReturn handleModeRequest(GarnetDispModeReq *req);
+
+	GarnetDriver           *fOwner { nullptr };
+	GarnetDispSnap          fSnap {};
+	amdgpu::VRAMAllocation  fOfflineBacking {};
+	bool                    fHasOfflineBacking { false };
+	uint64_t                fOfflineAperPhys { 0ull };
+	uint64_t                fOfflineAperLen { 0ull };
+	uint64_t                fGeneration { 0ull };
+	uint32_t                fSlotIndex { 0u };
+	uint32_t                fHTotal { 0u };
+	uint32_t                fVTotal { 0u };
+	bool                    fIsDp { false };
+	bool                    fSnapValid { false };
+	bool                    fPmInited { false };
+	volatile uint32_t       fStopping { 0u };
+
+	rdna4fbprimary::ModeTable *fModes { nullptr };
+	rdna4edidmodes::CtaColorCaps fCtaCaps {};
+	rdna4aux::DpcdCaps      fDpcdCaps {};
+	rdna4hdmiauto::HdmiSinkCaps fHdmiCaps {};
+	uint32_t                fMaxDispClkKhz { 0u };
+	uint32_t                fMaxDppClkKhz { 0u };
+	int32_t                 fCurrentMode { 1 };
+	int32_t                 fCurrentDepth { 0 };
+	uint8_t                 fLinkBpc { 8u };
+	uint8_t                 fLinkBpcCap { 10u };
+	bool                    fHdrActive { false };
+	bool                    fAllow30Bit { true };
+	bool                    fHdrAdvOn { true };
+	bool                    fHdr10Gate { true };
+	bool                    fSynthOn { true };
+	bool                    fScalerOn { true };
+
+	GarnetDispIrqProc       fIrqProc { nullptr };
+	OSObject               *fIrqTarget { nullptr };
+	void                   *fIrqRef { nullptr };
+	bool                    fIrqEnabled { false };
+	bool                    fIrqPending { false };
 };

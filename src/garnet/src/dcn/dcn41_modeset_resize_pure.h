@@ -296,6 +296,10 @@ inline bool programHubpGeometryAndDlgLocked(const ResizeIo &io,
 	}
 	const uint32_t hb = pipe * rdna4det::kSeg2HubpStride;
 	const uint32_t effRefKhz = (refClkKhz > 0u) ? refClkKhz : 50000u;
+	const uint32_t effHTotal = (hTotal > 0u) ? hTotal : vpW;
+	uint64_t perLineVal = (static_cast<uint64_t>(effHTotal) * effRefKhz) / pixClkKhz;
+	if (perLineVal == 0ull) perLineVal = 1ull;
+	if (perLineVal > 0x1fffu) perLineVal = 0x1fffu;
 
 	bool ok = true;
 	// 1. Surface pitch (pixels - 1; linear non-DCC META_PITCH = 0).
@@ -375,15 +379,15 @@ inline bool programHubpGeometryAndDlgLocked(const ResizeIo &io,
 		ok &= resizeWr(io, 2u, 0x0652u + hb, perLine);
 		ok &= resizeWr(io, 2u, kSeg2HubpReq0DrqLimit + hb, r.dstYDeltaDrqLimit & 0x7fffu);
 		ok &= resizeWr(io, 2u, kSeg2HubpReq0GlobalTtu + hb, globalTtu);
-
-		if (dmlTtu) {
-			const rdna4det::Hw detHw = makeDetHwAdapter(&io);
-			ok &= rdna4det::program_hubp_ttu(detHw, pipe, *dmlTtu);
-		}
 	} else {
-		// Conservative fallback floor when DML2.1 solve is unavailable.
+		// Timing-derived fallback when DML 2.1 solved registers are unavailable.
 		const uint32_t curReq = resizeRd(io, 2u, kSeg2Hubp0ReqSizeCfg + hb);
 		const uint32_t nextReq = (curReq != 0u && curReq != 0xffffffffu) ? curReq : kConservativeReqSizeCfg;
+		const uint32_t chunkCode = (nextReq >> 8) & 0x7u;
+		const uint32_t drqExp = (chunkCode >= 4u) ? 0u : 2u; // <32 KiB chunk uses 4x DRQ expansion
+		const uint32_t expMode = drqExp | (1u << 2) | (1u << 4) | (1u << 6);
+
+		ok &= resizeWr(io, 2u, kSeg2HubpReq0ExpMode + hb, expMode);
 		ok &= resizeWr(io, 2u, kSeg2Hubp0ReqSizeCfg + hb, nextReq);
 		ok &= resizeWr(io, 2u, kSeg2Hubp0ReqSizeCfgC + hb, 0u);
 		ok &= resizeWr(io, 2u, kSeg2Hubp0DebugDb + hb, kHubpDebugDbMissionMode);
@@ -391,20 +395,51 @@ inline bool programHubpGeometryAndDlgLocked(const ResizeIo &io,
 		const uint64_t refHBlank = (static_cast<uint64_t>(hBlankEnd) * effRefKhz) / pixClkKhz;
 		const uint32_t blank0 = ((vBlankEnd & 0x7fffu) << 16) |
 		                        static_cast<uint32_t>((refHBlank > 0x1fffu) ? 0x1fffu : refHBlank);
-		uint64_t refHTotal = ((static_cast<uint64_t>(hTotal) * effRefKhz) << 8) / pixClkKhz;
+		const uint32_t blank1 = (vpH << 2) & 0x3ffffu; // U16.2 min_dst_y_next_start
+		uint64_t refHTotal = ((static_cast<uint64_t>(effHTotal) * effRefKhz) << 8) / pixClkKhz;
+		if (refHTotal == 0ull) refHTotal = 1ull;
 		if (refHTotal > 0x1fffffu) refHTotal = 0x1fffffu;
 		uint64_t refToPix = (static_cast<uint64_t>(effRefKhz) << 19) / pixClkKhz;
 		if (refToPix == 0ull) refToPix = 1ull;
 		if (refToPix > 0x1fffffu) refToPix = 0x1fffffu;
-		uint64_t perLineVal = (static_cast<uint64_t>(hTotal) * effRefKhz) / pixClkKhz;
-		if (perLineVal == 0ull) perLineVal = 1ull;
-		if (perLineVal > 0x1fffu) perLineVal = 0x1fffu;
+
+		const uint32_t dstYPreLines = (vBlankEnd >= 8u) ? 8u : ((vBlankEnd >= 2u) ? vBlankEnd : 2u);
+		const uint32_t prefetch = ((dstYPreLines << 2) << 24) | (1u << 19); // U6.2 dst_y_prefetch | U3.19 unity vratio
+		const uint32_t globalTtu =
+		    (static_cast<uint32_t>(perLineVal) & 0x00ffffffu) | (14u << 28); // QOS_LEVEL_FLIP = 14
 
 		ok &= resizeWr(io, 2u, 0x063bu + hb, blank0);
+		ok &= resizeWr(io, 2u, 0x063cu + hb, blank1);
 		ok &= resizeWr(io, 2u, 0x063du + hb, static_cast<uint32_t>(refHTotal));
+		ok &= resizeWr(io, 2u, 0x063eu + hb, 0u);
+		ok &= resizeWr(io, 2u, kSeg2HubpReq0Prefetch + hb, prefetch);
+		ok &= resizeWr(io, 2u, kSeg2HubpReq0PrefetchC + hb, 0u);
+		ok &= resizeWr(io, 2u, kSeg2HubpReq0Vblank0 + hb, 0u);
 		ok &= resizeWr(io, 2u, 0x0654u + hb, static_cast<uint32_t>(refToPix));
 		ok &= resizeWr(io, 2u, 0x0651u + hb, static_cast<uint32_t>(perLineVal));
 		ok &= resizeWr(io, 2u, 0x0652u + hb, static_cast<uint32_t>(perLineVal));
+		ok &= resizeWr(io, 2u, kSeg2HubpReq0DrqLimit + hb, 0x7fffu);
+		ok &= resizeWr(io, 2u, kSeg2HubpReq0GlobalTtu + hb, globalTtu);
+	}
+
+	const rdna4det::Hw detHw = makeDetHwAdapter(&io);
+	if (dmlTtu) {
+		ok &= rdna4det::program_hubp_ttu(detHw, pipe, *dmlTtu);
+	} else {
+		const uint32_t reqsPerLine = (vpW + 63u) / 64u;
+		uint64_t refPerReq = ((static_cast<uint64_t>(effHTotal) * effRefKhz) << 10) /
+		                     (static_cast<uint64_t>(pixClkKhz) * static_cast<uint64_t>(reqsPerLine));
+		if (refPerReq == 0ull) refPerReq = 1ull;
+		if (refPerReq > 0x7fffffu) refPerReq = 0x7fffffu;
+		const uint64_t highWm64 = perLineVal * 4ull;
+		rdna4det::HubpTtuTiming fallbackTtu {};
+		fallbackTtu.qosLevelLowWm = 0u;
+		fallbackTtu.qosLevelHighWm = (highWm64 > 0x3fffu) ? 0x3fffu : static_cast<uint32_t>(highWm64);
+		fallbackTtu.refcycPerReqDelivery = static_cast<uint32_t>(refPerReq);
+		fallbackTtu.qosLevelFixed = 8u;
+		fallbackTtu.qosRampDisable = false;
+		fallbackTtu.refcycPerReqDeliveryPre = static_cast<uint32_t>(refPerReq);
+		ok &= rdna4det::program_hubp_ttu(detHw, pipe, fallbackTtu);
 	}
 	return ok;
 }

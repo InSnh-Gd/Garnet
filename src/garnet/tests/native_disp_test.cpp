@@ -965,8 +965,12 @@ void test_bounded_ws_rearm_and_fallback(Suite &s) {
         // Crash #1 (budget 0 -> 1): soft-disarms, keeps +0xccf=1, releases scanout, clears pipe+kPipeActive/guard/MdCache.
         const uint32_t unprepBefore = env.mdUnprepareCount;
         s.check(!ws_client_closed_flow(env, true), "WS crash #1 consumes bounded re-arm instead of auto-disarm");
+        auto permDisarm = [&]() {
+            return !env.isHung && env.adopted && !env.isArmed && !ws_rearm_pending(env.wsRearmSt);
+        };
         uint8_t gateByte = 0u, activeByte = 1u;
         s.check(!env.isArmed && ws_rearm_pending(env.wsRearmSt) && env.wsRearmSt.count == 1u &&
+                !permDisarm() &&
                 env.rd8(env.accelAddr + kAccelPipeGate, &gateByte) && gateByte == 1u &&
                 env.rd8(env.pipeAddr + kPipeActive, &activeByte) && activeByte == 0u &&
                 !env.scanOwned && env.releaseScanoutCalls == 1u &&
@@ -974,7 +978,7 @@ void test_bounded_ws_rearm_and_fallback(Suite &s) {
                 env.guardSt.n == 0u && env.guardSt.lastPid == 0 &&
                 env.accelUnavailCalls == 0u &&
                 std::strcmp(env.publishedAutoCause, "none") == 0,
-                "WS crash #1 cleanly resets pipe/scanout/guard/MD while keeping +0xccf open");
+                "WS crash #1 cleanly resets pipe/scanout/guard/MD without triggering permanent disarm");
 
         // Stray performTransaction during pending window is cleanly skipped.
         s.check(hook_dispatch(env, GARNET_VC_DISPLAYPIPE, 277u, env.pipeAddr, args279, 1u, &ret) == 1 &&
@@ -1008,11 +1012,12 @@ void test_bounded_ws_rearm_and_fallback(Suite &s) {
         // Crash #3 (count == 2 >= budget): permanent auto-disarm + +0xccf=0 + onAccelUnavailable().
         env.scanOwned = true;
         s.check(ws_client_closed_flow(env, true) && !env.isArmed && !ws_rearm_pending(env.wsRearmSt) &&
+                permDisarm() &&
                 env.rd8(env.accelAddr + kAccelPipeGate, &gateByte) && gateByte == 0u &&
                 !env.scanOwned && env.releaseScanoutCalls == 3u &&
                 env.lastAutoCause == kAdWsClose && env.accelUnavailCalls == 1u &&
                 std::strcmp(env.publishedAutoCause, auto_cause_name(kAdWsClose)) == 0,
-                "WS crash #3 exhausts budget, disarms +0xccf, publishes cause, and invokes onAccelUnavailable");
+                "WS crash #3 exhausts budget, latches permanent disarm, disarms +0xccf, and invokes onAccelUnavailable");
 
         // Monotonicity: ws_rearm_count never resets on explicit arm_flow(1).
         s.check(arm_flow(env, 1ull) == kOk && env.wsRearmSt.count == 2u &&
@@ -1422,6 +1427,58 @@ void test_rgha_fallback_multidisplay_and_edge_values(Suite &s) {
             "Safe-Metal transition (scanOwned->false) resumes primary 8-bpc RGhA fallback cleanly");
 }
 
+void test_atomic_pipe_fb_map_fail_closed(Suite &s) {
+    // Unmapped / empty PipeFbMap must fail closed to kInvalidDispIndex (never alias Display 0).
+    PipeFbMap empty {};
+    s.check(pipe_map_disp_index(empty, 0ull) == kInvalidDispIndex &&
+            pipe_map_disp_index(empty, 0xFFFFFF8000130000ull) == kInvalidDispIndex,
+            "pipe_map_disp_index fails closed to kInvalidDispIndex on empty map");
+
+    AtomicPipeFbMap amap {};
+    const uint64_t p0 = 0xFFFFFF8000130000ull;
+    const uint64_t p1 = 0xFFFFFF8000131000ull;
+    const uint64_t p2 = 0xFFFFFF8000132000ull;
+    const uint64_t pUnknown = 0xFFFFFF8000139000ull;
+
+    s.check(amap.lookup(0ull) == kInvalidDispIndex &&
+            amap.lookup(p0) == kInvalidDispIndex &&
+            amap.lookup(p2) == kInvalidDispIndex,
+            "AtomicPipeFbMap empty lookup fails closed to kInvalidDispIndex");
+
+    PipeFbMap m1 {};
+    s.check(pipe_map_insert(m1, p0, 0xFFFFFF8000140000ull, 0u, 0u), "insert primary pipe");
+    amap.commit(m1);
+    s.check(amap.lookup(p0) == 0u &&
+            amap.lookup(p1) == kInvalidDispIndex &&
+            amap.lookup(p2) == kInvalidDispIndex,
+            "AtomicPipeFbMap maps primary and rejects unmapped secondary pipes");
+
+    // Atomic refresh from 1 -> 3 pipes (including offline slot 1 and active slot 2).
+    PipeFbMap m3 {};
+    s.check(pipe_map_insert(m3, p0, 0xFFFFFF8000140000ull, 0u, 0u) &&
+            pipe_map_insert(m3, p1, 0xFFFFFF8000141000ull, 1u, 1u) &&
+            pipe_map_insert(m3, p2, 0xFFFFFF8000142000ull, 2u, 2u),
+            "insert 3-pipe map");
+    amap.commit(m3);
+    s.check(amap.lookup(p0) == 0u &&
+            amap.lookup(p1) == 1u &&
+            amap.lookup(p2) == 2u &&
+            amap.lookup(pUnknown) == kInvalidDispIndex,
+            "AtomicPipeFbMap preserves exact multi-head dispIndex and fails closed on unknown pipe");
+
+    // Re-commit with updated OTG/FB still preserves exact mapping across double-buffer flips.
+    amap.commit(m3);
+    s.check(amap.lookup(p0) == 0u && amap.lookup(p1) == 1u && amap.lookup(p2) == 2u,
+            "AtomicPipeFbMap repeated commits stay stable across buffer toggles");
+
+    // Clear atomically reverts all lookups to kInvalidDispIndex (never 0u).
+    amap.clear();
+    s.check(amap.lookup(p0) == kInvalidDispIndex &&
+            amap.lookup(p1) == kInvalidDispIndex &&
+            amap.lookup(p2) == kInvalidDispIndex,
+            "AtomicPipeFbMap clear fails closed to kInvalidDispIndex");
+}
+
 }  // namespace
 
 int main() {
@@ -1435,6 +1492,7 @@ int main() {
     test_format_conversion_and_transition_guard(s);
     test_adopt_mismatch_retry(s);
     test_rgha_fallback_multidisplay_and_edge_values(s);
+    test_atomic_pipe_fb_map_fail_closed(s);
     std::printf("native_disp_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

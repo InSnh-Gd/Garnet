@@ -416,6 +416,11 @@ constexpr bool mode_table_same_size_only(bool forceSameSize, bool canDpSwitch, b
 	return forceSameSize || (!canDpSwitch && !canHdmiSwitch);
 }
 
+// Allow CVT-RB2 refresh-rate step synthesis on both DP and HDMI unless garnet-synth-modes=0.
+constexpr bool mode_table_synth_enabled(bool synthBootArgOn, bool canDpSwitch, bool canHdmiSwitch) {
+	return synthBootArgOn && (canDpSwitch || canHdmiSwitch);
+}
+
 // Primary FB accelerator-unavailable latch state: boot timeout is recoverable when late
 // GarnetAccel bind promotes to Ready; runtime GPU hang or DisplayPipe disarm stays latched.
 struct AccelLatchState {
@@ -1719,6 +1724,17 @@ constexpr PrimaryBringupAction decide_primary_bringup_action(bool foundLiveOutpu
 constexpr bool primary_connected_after_bringup(bool foundLiveOutput,
                                                bool coldBringupSucceeded) {
 	return foundLiveOutput || coldBringupSucceeded;
+}
+
+// DPMS hardware transitions (DCN/DMUB/SMU/timer re-arms) are forbidden once S3 sleep,
+// S5 shutdown/restart, or transition-blocking has begun, or when MMIO is inaccessible.
+// Software power-state fields still update and return success immediately so
+// IOFramebuffer::checkPowerWork() acknowledges IOPMrootDomain without stalling.
+constexpr bool dpms_hw_allowed(bool stopping,
+                               bool systemSleeping,
+                               bool transitionsBlocked,
+                               bool mmioAccessible) {
+	return !stopping && !systemSleeping && !transitionsBlocked && mmioAccessible;
 }
 
 inline rdna4peer::PrimaryView makePrimaryView(const rdna4peer::Snapshot &snap,

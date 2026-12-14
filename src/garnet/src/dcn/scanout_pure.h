@@ -129,6 +129,18 @@ constexpr bool acquire_transition_busy(bool leaseHeld, bool displayTransition) {
     return !leaseHeld || displayTransition;
 }
 
+// Compute LIT/GEOM_OK query flags; suppress both while the primary display is
+// DPMS-blanked (OTG timing stays running across DPMS sleep, so hardware OTG_MASTER_EN
+// alone would mislead clients into re-acquiring scanout against a blanked link).
+constexpr uint32_t query_lit_flags(bool pipeLit,
+                                   bool dpmsBlanked,
+                                   bool geomOk,
+                                   uint32_t flagLit,
+                                   uint32_t flagGeomOk) {
+    if (!pipeLit || dpmsBlanked) return 0u;
+    return flagLit | (geomOk ? flagGeomOk : 0u);
+}
+
 // Compute userspace-visible scanStatus acquired/flags state.
 // A clean mode-change restore reports MODE_CHANGE (without RESTORING) both while
 // in flight and once verified, so clients rebind instead of failing closed;

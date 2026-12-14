@@ -40,23 +40,30 @@ uint64_t now_ns() {
     return ns;
 }
 
-volatile uint32_t gDualDisplayLatch = rdna4hdmiauto::kLatchUnset;
+volatile uint32_t gMultiDisplayLatch = rdna4hdmiauto::kLatchUnset;
+
+bool multiDisplayLatchedOn() {
+    uint32_t state = __atomic_load_n(&gMultiDisplayLatch, __ATOMIC_ACQUIRE);
+    if (state == rdna4hdmiauto::kLatchUnset) {
+        uint32_t multiVal = 1u, legacyVal = 1u;
+        const bool multiFound = PE_parse_boot_argn("garnet-multi-display", &multiVal, sizeof(multiVal));
+        const bool legacyFound = PE_parse_boot_argn("garnet-dual-display", &legacyVal, sizeof(legacyVal));
+        const uint32_t latched = rdna4hdmiauto::multi_display_latch_value(
+            multiFound, multiVal, legacyFound, legacyVal);
+        uint32_t expected = rdna4hdmiauto::kLatchUnset;
+        if (__atomic_compare_exchange_n(&gMultiDisplayLatch, &expected, latched,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+            !rdna4hdmiauto::multi_display_latch_is_on(latched)) {
+            RDNA4LOG("multi-display: boot-arg %s=0 disabled automatic secondary displays",
+                     multiFound ? "garnet-multi-display" : "garnet-dual-display");
+        }
+        state = __atomic_load_n(&gMultiDisplayLatch, __ATOMIC_ACQUIRE);
+    }
+    return rdna4hdmiauto::multi_display_latch_is_on(state);
+}
 
 bool dualDisplayLatchedOn() {
-    uint32_t state = __atomic_load_n(&gDualDisplayLatch, __ATOMIC_ACQUIRE);
-    if (state == rdna4hdmiauto::kLatchUnset) {
-        uint32_t argVal = 1u;
-        const bool found = PE_parse_boot_argn("garnet-dual-display", &argVal, sizeof(argVal));
-        const uint32_t latched = rdna4hdmiauto::dual_display_latch_value(found, argVal);
-        uint32_t expected = rdna4hdmiauto::kLatchUnset;
-        if (__atomic_compare_exchange_n(&gDualDisplayLatch, &expected, latched,
-                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
-            !rdna4hdmiauto::dual_display_latch_is_on(latched)) {
-            RDNA4LOG("dual-display: boot-arg garnet-dual-display=0 disabled automatic secondary display");
-        }
-        state = __atomic_load_n(&gDualDisplayLatch, __ATOMIC_ACQUIRE);
-    }
-    return rdna4hdmiauto::dual_display_latch_is_on(state);
+    return multiDisplayLatchedOn();
 }
 
 volatile uint32_t gDmLatch = RDNA4DM_LATCH_UNSET;
@@ -201,7 +208,9 @@ IOLock *ensure_dal_clock_lock() {
 }
 
 bool set_u32_prop(OSDictionary &dict, const char *key, uint32_t val) {
-    OSNumber *num = OSNumber::withNumber(val, 32);
+    // Store as 64-bit OSNumber so bit-31 flags (e.g. PMFW RawCount 0x80000002)
+    // are not sign-extended by ioreg.
+    OSNumber *num = OSNumber::withNumber(static_cast<unsigned long long>(val), 64);
     if (!num) return false;
     const bool ok = dict.setObject(key, num);
     num->release();

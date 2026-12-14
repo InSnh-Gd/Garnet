@@ -16,10 +16,13 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <kern/clock.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSerialize.h>
@@ -344,6 +347,9 @@ class GarnetFramebuffer : public IOFramebuffer {
     OSDeclareDefaultStructors(GarnetFramebuffer)
 public:
     virtual bool start(IOService *provider) override;
+    virtual void stop(IOService *provider) override;
+    virtual IOReturn setGammaTable(UInt32 channelCount, UInt32 dataCount,
+                                   UInt32 dataWidth, void *data, bool syncToVBL) override;
     virtual IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     virtual IODeviceMemory *getVRAMRange() override;
     virtual IOReturn enableController() override;
@@ -362,8 +368,16 @@ public:
     virtual IOReturn setDisplayMode(IODisplayModeID displayMode, IOIndex depth) override;
     virtual IOReturn getStartupDisplayMode(IODisplayModeID *displayMode,
                                            IOIndex *depth) override;
+    virtual IOReturn setCLUTWithEntries(IOColorEntry *colors, UInt32 index,
+                                        UInt32 numEntries, IOOptionBits options) override;
+    virtual IOReturn setGammaTable(UInt32 channelCount, UInt32 dataCount,
+                                   UInt32 dataWidth, void *data) override;
     virtual IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
     virtual IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override;
+    virtual IOReturn getTimingInfoForDisplayMode(IODisplayModeID displayMode,
+                                                 IOTimingInformation *info) override;
+    virtual IOReturn validateDetailedTiming(void *description, IOByteCount descripSize) override;
+    virtual IOReturn setDetailedTimings(OSArray *array) override;
     virtual IOItemCount getConnectionCount() override;
     virtual IOReturn setAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
                                                uintptr_t value) override;
@@ -373,15 +387,31 @@ public:
     virtual IOReturn getDDCBlock(IOIndex connectIndex, UInt32 blockNumber,
                                  IOSelect blockType, IOOptionBits options,
                                  UInt8 *data, IOByteCount *length) override;
+    virtual IOReturn registerForInterruptType(IOSelect interruptType,
+                                              IOFBInterruptProc proc, OSObject *target, void *ref,
+                                              void **interruptRef) override;
+    virtual IOReturn unregisterInterrupt(void *interruptRef) override;
+    virtual IOReturn setInterruptState(void *interruptRef, UInt32 state) override;
 
 private:
     void initForPM();
+    bool refreshState();
+    void syncDisplayProperties();
 
-    const GarnetDispOps *fOps        { nullptr };
-    IOService           *fNub        { nullptr };
-    GarnetDispSnap       fSnap       {};
-    uint32_t             fPowerState { 2u };
-    uint32_t             fConnPower  { 1u };
+    const GarnetDispOps *fOps             { nullptr };
+    IOService           *fNub             { nullptr };
+    GarnetDispSnap       fSnap            {};
+    GarnetDispState      fState           {};
+    uint32_t             fIndex           { 0u };
+    uint32_t             fPowerState      { 2u };
+    uint32_t             fConnPower       { 1u };
+    bool                 fHasStateFn      { false };
+    bool                 fHasModesFn      { false };
+    bool                 fAllow30Bit      { false };
+    bool                 fPmRegistered    { false };
+    uint64_t             fSyncedPropsGen  { 0ull };
+    volatile uint32_t    fStopping        { 0u };
+    uint32_t             fConnectIrqToken { 0u };
 };
 
 // Compile-time instance size sanity checks against the generated parent declarations.

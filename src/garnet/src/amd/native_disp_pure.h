@@ -284,10 +284,57 @@ inline bool pipe_map_insert(PipeFbMap &m, uint64_t pipe, uint64_t fb,
     return true;
 }
 
+constexpr uint32_t kInvalidDispIndex = 0xFFFFFFFFu;
+
 inline uint32_t pipe_map_disp_index(const PipeFbMap &m, uint64_t pipe) {
     const int idx = pipe_map_find(m, pipe);
-    return idx >= 0 ? m.e[idx].dispIndex : 0u;
+    return idx >= 0 ? m.e[idx].dispIndex : kInvalidDispIndex;
 }
+
+// Lockless double-buffered PipeFbMap with per-slot sequence validation so
+// concurrent DisplayPipe transactions never observe an empty or torn map during
+// rdna4disp_refresh_pipes(), and unmapped/cleared maps always fail closed to
+// kInvalidDispIndex (never aliasing Display 0).
+struct AtomicPipeFbMap {
+    PipeFbMap         slots[2] {};
+    volatile uint32_t slotSeq[2] {};
+    volatile uint32_t activeIdx { 0u };
+
+    void commit(const PipeFbMap &m) {
+        const uint32_t cur = __atomic_load_n(&activeIdx, __ATOMIC_RELAXED) & 1u;
+        const uint32_t next = cur ^ 1u;
+        uint32_t s = __atomic_load_n(&slotSeq[next], __ATOMIC_RELAXED);
+        __atomic_store_n(&slotSeq[next], s + 1u, __ATOMIC_RELEASE); // odd = writing
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        PipeFbMap clamped {};
+        const uint32_t n = m.count > kMaxPipes ? kMaxPipes : m.count;
+        clamped.count = n;
+        for (uint32_t i = 0u; i < n; ++i) {
+            clamped.e[i] = m.e[i];
+        }
+        slots[next] = clamped;
+        __atomic_store_n(&slotSeq[next], s + 2u, __ATOMIC_RELEASE); // even = stable
+        __atomic_store_n(&activeIdx, next, __ATOMIC_RELEASE);
+    }
+
+    void clear() {
+        commit(PipeFbMap {});
+    }
+
+    uint32_t lookup(uint64_t pipe) const {
+        if (pipe == 0ull) return kInvalidDispIndex;
+        for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
+            const uint32_t idx = __atomic_load_n(&activeIdx, __ATOMIC_ACQUIRE) & 1u;
+            const uint32_t s0 = __atomic_load_n(&slotSeq[idx], __ATOMIC_ACQUIRE);
+            if ((s0 & 1u) != 0u) continue;
+            const uint32_t dispIdx = pipe_map_disp_index(slots[idx], pipe);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t s1 = __atomic_load_n(&slotSeq[idx], __ATOMIC_ACQUIRE);
+            if (s0 == s1) return dispIdx;
+        }
+        return kInvalidDispIndex;
+    }
+};
 
 struct PipeProbe {
     bool     accelOk       { false };

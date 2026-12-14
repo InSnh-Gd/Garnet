@@ -1245,6 +1245,57 @@ void test_zero_quarantine_producer_wait_and_multiplane() {
     assert(nv12Full.ok && nv12Full.bulkLinear && nv12Full.totalBytes == nv12SmLen);
 }
 
+void test_primary_surface_set() {
+    PrimarySurfaceSet s {};
+    assert(!s.contains(0ull) && !s.contains(0x1000ull));
+    assert(!s.is_secondary(0ull) && !s.is_secondary(0x1000ull));
+    assert(s.display_index(0x1000ull) == PrimarySurfaceSet::kUnknownDisp);
+    s.mark(0ull, true);
+    assert(!s.contains(0ull) && !s.is_secondary(0ull));
+    s.mark(0x1000ull, true);
+    assert(s.contains(0x1000ull) && !s.is_secondary(0x1000ull) && s.display_index(0x1000ull) == 0u);
+    s.mark(0x1000ull, false);
+    assert(!s.contains(0x1000ull) && s.is_secondary(0x1000ull) && s.display_index(0x1000ull) == 1u);
+    s.mark_display(0x1800ull, 2u);
+    assert(!s.contains(0x1800ull) && s.is_secondary(0x1800ull) && s.display_index(0x1800ull) == 2u);
+    // Promoting a secondary surface to primary updates role cleanly.
+    s.mark_display(0x1800ull, 0u);
+    assert(s.contains(0x1800ull) && !s.is_secondary(0x1800ull) && s.display_index(0x1800ull) == 0u);
+    // Erasing freed surfaces removes them to kUnknownDisp and never inserts or evicts live entries.
+    s.erase(0x1000ull);
+    assert(!s.contains(0x1000ull) && !s.is_secondary(0x1000ull) &&
+           s.display_index(0x1000ull) == PrimarySurfaceSet::kUnknownDisp);
+    for (uint32_t i = 0u; i < PrimarySurfaceSet::kCap * 2u; ++i) {
+        const uint64_t unrelated = 0x50000ull + i * 0x100ull;
+        s.erase(unrelated);
+        assert(!s.contains(unrelated) && !s.is_secondary(unrelated) &&
+               s.display_index(unrelated) == PrimarySurfaceSet::kUnknownDisp);
+    }
+    assert(s.contains(0x1800ull) && s.display_index(0x1800ull) == 0u);
+    s.erase(0x1800ull);
+    assert(!s.contains(0x1800ull) && s.display_index(0x1800ull) == PrimarySurfaceSet::kUnknownDisp);
+    s.clear();
+
+    // Fill capacity and verify LRU eviction preserves hot primary surfaces.
+    for (uint32_t i = 1u; i <= PrimarySurfaceSet::kCap; ++i) {
+        s.mark(0x2000ull + i * 0x100ull, true);
+    }
+    // Touch the first entry so the second becomes oldest.
+    s.mark(0x2100ull, true);
+    s.mark(0x9900ull, true);
+    assert(s.contains(0x2100ull) && s.contains(0x9900ull) && !s.contains(0x2200ull));
+    s.clear();
+    assert(!s.contains(0x2100ull) && !s.contains(0x9900ull) &&
+           s.display_index(0x2100ull) == PrimarySurfaceSet::kUnknownDisp);
+
+    // Sync flag derivation distinguishes primary, confirmed secondary, and unknown surfaces.
+    assert(display_plane_sync_flags(true, 0u, 8u, 16u) == 8u);
+    assert(display_plane_sync_flags(false, 0u, 8u, 16u) == 8u);
+    assert(display_plane_sync_flags(false, 1u, 8u, 16u) == 16u);
+    assert(display_plane_sync_flags(false, 2u, 8u, 16u) == 16u);
+    assert(display_plane_sync_flags(false, PrimarySurfaceSet::kUnknownDisp, 8u, 16u) == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -1282,6 +1333,7 @@ int main() {
     test_mem_get_length_target_selection();
     test_vram_recycle_pool_security_and_bounds();
     test_zero_quarantine_producer_wait_and_multiplane();
+    test_primary_surface_set();
     std::printf("garnet_ioaccel_res_pure_test: ALL PASS\n");
     return 0;
 }

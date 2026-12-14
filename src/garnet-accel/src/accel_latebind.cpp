@@ -30,6 +30,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -37,6 +38,7 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSNumber.h>
@@ -145,8 +147,11 @@ struct AccelResolvedSlots {
     bool     ioreportAvailable;
     uint16_t subFree, subSerializeProps, subStart, subStop;
     uint16_t subExtMethod, subClientClose, subClientMemForType;
-    uint16_t fbStart, fbGetVRAMRange, fbEnableController, fbSetDisplayMode, fbGetStartupMode;
-    uint16_t fbSetAttr, fbGetAttr, fbGetConnCount, fbSetAttrConn, fbGetAttrConn, fbHasDDC, fbGetDDCBlock;
+    uint16_t fbStart, fbStop, fbSetGammaTable5, fbGetVRAMRange, fbEnableController;
+    uint16_t fbSetDisplayMode, fbGetStartupMode, fbSetCLUT, fbSetGammaTable4;
+    uint16_t fbSetAttr, fbGetAttr, fbGetTimingInfo, fbValidateTiming, fbSetDetailedTimings;
+    uint16_t fbGetConnCount, fbSetAttrConn, fbGetAttrConn;
+    uint16_t fbHasDDC, fbGetDDCBlock, fbRegisterIrq, fbUnregisterIrq, fbSetIrqState;
 };
 
 struct LateClassSlot {
@@ -277,9 +282,11 @@ void publish_deferred_accel_personalities() {
     OSNumber *scoreNum = OSNumber::withNumber(1000ULL, 32u);
     OSDictionary *fb1Dict = buildFbPersonality(1u);
     OSDictionary *fb2Dict = buildFbPersonality(2u);
-    OSArray *arr = OSArray::withCapacity(3u);
+    OSDictionary *fb3Dict = buildFbPersonality(3u);
+    OSDictionary *fb4Dict = buildFbPersonality(4u);
+    OSArray *arr = OSArray::withCapacity(5u);
     const bool built =
-        accDict && propMatch && scoreNum && fb1Dict && fb2Dict && arr &&
+        accDict && propMatch && scoreNum && fb1Dict && fb2Dict && fb3Dict && fb4Dict && arr &&
         propMatch->setObject("Garnet,AccelLink", kOSBooleanTrue) &&
         set_accel_dict_str(accDict, "CFBundleIdentifier", "org.garnet.accel") &&
         set_accel_dict_str(accDict, "IOClass", "GarnetAccelerator") &&
@@ -292,9 +299,13 @@ void publish_deferred_accel_personalities() {
         set_accel_dict_str(accDict, "MetalPluginName", "GarnetMetal") &&
         arr->setObject(accDict) &&
         arr->setObject(fb1Dict) &&
-        arr->setObject(fb2Dict);
+        arr->setObject(fb2Dict) &&
+        arr->setObject(fb3Dict) &&
+        arr->setObject(fb4Dict);
     if (built) (void)gIOCatalogue->addDrivers(arr, /*doNubMatching=*/true);
     if (arr) arr->release();
+    if (fb4Dict) fb4Dict->release();
+    if (fb3Dict) fb3Dict->release();
     if (fb2Dict) fb2Dict->release();
     if (fb1Dict) fb1Dict->release();
     if (scoreNum) scoreNum->release();

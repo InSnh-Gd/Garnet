@@ -45,6 +45,7 @@ struct HdmiAuditTag {
     HdmiLeaseHolder *lease { nullptr };
     uint32_t maxDispClkKhz { 0u };
     uint32_t maxDppClkKhz { 0u };
+    uint32_t otg { 0xFFFFFFFFu };
 };
 
 static inline bool dcn_hw_ready() {
@@ -143,16 +144,18 @@ bool hdmi_raise_clocks(void *opaque, uint32_t dispClkKhz, uint32_t dppClkKhz) {
         return true;
     }
 
+    const uint32_t otgIdx = audit ? audit->otg : 0xFFFFFFFFu;
     const uint32_t pllReq = amdgpu::RREG32(*dev, rdna4dal::kRegPllReq);
     const uint32_t dfs0 = amdgpu::RREG32(*dev, rdna4dal::kRegDfs0);
     const uint32_t dfs1 = amdgpu::RREG32(*dev, rdna4dal::kRegDfs1);
     const uint32_t dent = readSeg(1u, rdna4dal::kDmuDentistOff);
     const rdna4dal::Decoded live = rdna4dal::decode_clocks(pllReq, dfs0, dfs1, dent);
     if (live.ok && live.dispKhz >= dispClkKhz && live.dppKhz >= dppClkKhz) {
+        amdgpu::smu_dal_record_pipe_display_clocks(otgIdx, dispClkKhz, dppClkKhz);
         return true;
     }
 
-    // Never lower global DISPCLK/DPPCLK below the primary display's live clock floor.
+    // Never lower global DISPCLK/DPPCLK below any live pipe's clock floor.
     const uint32_t reqDisp = (live.ok && live.dispKhz > dispClkKhz) ? live.dispKhz : dispClkKhz;
     const uint32_t reqDpp  = (live.ok && live.dppKhz > dppClkKhz) ? live.dppKhz : dppClkKhz;
     if (audit->maxDispClkKhz > 0u && reqDisp > audit->maxDispClkKhz) {
@@ -161,9 +164,17 @@ bool hdmi_raise_clocks(void *opaque, uint32_t dispClkKhz, uint32_t dppClkKhz) {
     if (audit->maxDppClkKhz > 0u && reqDpp > audit->maxDppClkKhz) {
         return false;
     }
-    return amdgpu::smu_dal_set_display_clocks(*dev, reqDisp, reqDpp,
-                                              audit->maxDispClkKhz,
-                                              audit->maxDppClkKhz) == kIOReturnSuccess;
+    const kern_return_t rc = amdgpu::smu_dal_set_pipe_display_clocks(
+        *dev, otgIdx, dispClkKhz, dppClkKhz, audit->maxDispClkKhz, audit->maxDppClkKhz);
+    if (rc == kIOReturnSuccess) {
+        // Ensure we also honor live clock floor if live > dispClkKhz across pipes.
+        if (reqDisp > dispClkKhz || reqDpp > dppClkKhz) {
+            (void)amdgpu::smu_dal_set_display_clocks(*dev, reqDisp, reqDpp,
+                                                     audit->maxDispClkKhz, audit->maxDppClkKhz);
+        }
+        return true;
+    }
+    return false;
 }
 
 struct ScdcI2cBus {
@@ -427,6 +438,7 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
         &lease,
         maxDispKhz,
         maxDppKhz,
+        route.otg,
     };
     rdna4hdmi::HdmiHw ops {};
     ops.cookie = &audit;
@@ -452,9 +464,9 @@ rdna4hdmi::HdmiSwitchResult switchHdmiRefreshRate(GarnetDriver *drv,
     const char *linkKind = (plan.transport == rdna4hdmi::HdmiTransport::HdmiFrl)
                                ? rdna4hdmi::frl_rate_name(plan.frlRate)
                                : "TMDS";
-    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s cold=%u resized=%u status=%u substage=%s crb=%u diag=%#x rolledBack=%u measured=%umHz",
+    RDNA4LOG("hdmi-modeset: OTG%u DIG%u %ux%u@%ukHz %ubpc %s cold=%u detached=%u resized=%u status=%u substage=%s crb=%u diag=%#x rolledBack=%u measured=%umHz",
              route.otg, route.dig, target.width, target.height, plan.pixelClockKhz, plan.bpc,
-             linkKind, coldStart ? 1u : 0u, out.resized ? 1u : 0u, static_cast<uint32_t>(out.status),
+             linkKind, coldStart ? 1u : 0u, plan.detachedPlane ? 1u : 0u, out.resized ? 1u : 0u, static_cast<uint32_t>(out.status),
              rdna4hdmi::hdmi_fail_substage_name(out.failSubstage), static_cast<uint32_t>(out.crbStatus),
              out.diagReg, out.rolledBack ? 1u : 0u, out.measuredMilliHz);
     return out;

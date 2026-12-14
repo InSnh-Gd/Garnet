@@ -979,6 +979,7 @@ RDNA4N_STATIC_ASSERT(sizeof(struct rdna4n_trace_read_out) == 4096, "rdna4n_trace
 #define RDNA4N_IOACCEL_SYNC_F_GPU_DIRTY      (1u << 1)
 #define RDNA4N_IOACCEL_SYNC_F_VRAM_VALID     (1u << 2)
 #define RDNA4N_IOACCEL_SYNC_F_PRIMARY_PLANE  (1u << 3)
+#define RDNA4N_IOACCEL_SYNC_F_SECONDARY_PLANE (1u << 4)
 
 struct rdna4n_ioaccel_res_import_in {
     uint32_t iosurface_id;        /*  0 */

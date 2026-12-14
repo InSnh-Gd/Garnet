@@ -42,15 +42,123 @@ bool GarnetMemoryMap::updateGPUPageTable() {
 
 // ---- GarnetFramebuffer ----
 
+static const char *fb_gamma_scale_key(IOSelect attribute) {
+    switch (attribute) {
+    case kIOFBRedGammaScaleAttribute:   return "IOFBRedGammaScale";
+    case kIOFBGreenGammaScaleAttribute: return "IOFBGreenGammaScale";
+    case kIOFBBlueGammaScaleAttribute:  return "IOFBBlueGammaScale";
+    default:                            return nullptr;
+    }
+}
+
+static void fb_publish_gamma_properties(IOService *svc) {
+    svc->setProperty(kIOFBGammaWidthKey, static_cast<uint64_t>(garnetaccel::kFbGammaWidthBits), 32);
+    svc->setProperty(kIOFBGammaCountKey, static_cast<uint64_t>(garnetaccel::kFbGammaEntryCount), 32);
+    svc->setProperty("IOFBGammaHeaderSize", static_cast<uint64_t>(garnetaccel::kFbGammaHeaderBytes), 32);
+    svc->setProperty("IOFBRedGammaScale", static_cast<uint64_t>(garnetaccel::kFbGammaScaleOneQ16), 32);
+    svc->setProperty("IOFBGreenGammaScale", static_cast<uint64_t>(garnetaccel::kFbGammaScaleOneQ16), 32);
+    svc->setProperty("IOFBBlueGammaScale", static_cast<uint64_t>(garnetaccel::kFbGammaScaleOneQ16), 32);
+}
+
+static void fb_copy_dependent_properties(IOService *dst, IOService *provider) {
+    if (!dst || !provider) return;
+    if (OSObject *depId = provider->copyProperty("IOFBDependentID")) {
+        dst->setProperty("IOFBDependentID", depId);
+        depId->release();
+    }
+    if (OSObject *depIdx = provider->copyProperty("IOFBDependentIndex")) {
+        dst->setProperty("IOFBDependentIndex", depIdx);
+        depIdx->release();
+    }
+}
+
+void GarnetFramebuffer::syncDisplayProperties() {
+    if (!fHasModesFn || !fNub) {
+        fSyncedPropsGen = fState.generation;
+        return;
+    }
+    if (fState.online == 0u || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        fAllow30Bit = false;
+        removeProperty(kIOFBTimingRangeKey);
+        removeProperty(kIOFBScalerInfoKey);
+        removeProperty(kIOFBDetailedTimingsKey);
+        removeProperty("DDC,EDID");
+        fSyncedPropsGen = fState.generation;
+        return;
+    }
+    GarnetDispCapsProps props {};
+    GarnetDispModeReq req {};
+    req.abi = GARNET_DISP_MODES_ABI;
+    req.op = GARNET_DISP_MODE_OP_PROPS;
+    req.buf = &props;
+    req.bufLen = sizeof(props);
+    if (fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
+        fAllow30Bit = (props.allow30Bit != 0u);
+        if (props.hasTimingRange != 0u) {
+            if (OSData *d = OSData::withBytes(props.timingRange, sizeof(props.timingRange))) {
+                setProperty(kIOFBTimingRangeKey, d);
+                d->release();
+            }
+        } else {
+            removeProperty(kIOFBTimingRangeKey);
+        }
+        if (props.hasScaler != 0u) {
+            if (OSData *d = OSData::withBytes(props.scalerInfo, sizeof(props.scalerInfo))) {
+                setProperty(kIOFBScalerInfoKey, d);
+                d->release();
+            }
+        } else {
+            removeProperty(kIOFBScalerInfoKey);
+        }
+        if (props.edidLen >= 128u && props.edidLen <= sizeof(props.edid)) {
+            if (OSData *d = OSData::withBytes(props.edid, props.edidLen)) {
+                setProperty("DDC,EDID", d);
+                d->release();
+            }
+        }
+    }
+    fSyncedPropsGen = fState.generation;
+}
+
+bool GarnetFramebuffer::refreshState() {
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+    if (!fHasStateFn) {
+        return fState.online != 0u;
+    }
+    if (!fNub || !fOps) {
+        return false;
+    }
+    GarnetDispState st {};
+    if (fNub->callPlatformFunction(GARNET_DISP_FN_STATE, false, &st, nullptr, nullptr, nullptr) == kIOReturnSuccess &&
+        st.abi == GARNET_DISP_STATE_ABI) {
+        if (st.online != 0u &&
+            garnetaccel::fb_snap_for_index_ops(fOps, &st.snap, fIndex) == GARNET_DSV_OK) {
+            fState = st;
+            fSnap = st.snap;
+        } else {
+            fState = st;
+            fState.online = 0u;
+            bzero(&fSnap, sizeof(fSnap));
+        }
+        if (fHasModesFn && fState.generation != fSyncedPropsGen) {
+            syncDisplayProperties();
+        }
+    }
+    return fState.online != 0u;
+}
+
 bool GarnetFramebuffer::start(IOService *provider) {
     const bool auxOn = !garnet_aux_killed();
 
-    uint32_t dualVal = 1u, mwsVal = 0u, m6Val = 0u;
-    const bool dualPresent = PE_parse_boot_argn("garnet-dual-display", &dualVal, sizeof(dualVal));
-    const bool mwsPresent  = PE_parse_boot_argn("garnet-metal-ws", &mwsVal, sizeof(mwsVal));
-    const bool m6Present   = PE_parse_boot_argn("garnet-m6", &m6Val, sizeof(m6Val));
-    const bool mwsBlocks   = garnetaccel::fb_secondary_blocked(
-        dualPresent, dualVal, mwsPresent, mwsVal, m6Present, m6Val);
+    uint32_t multiVal = 1u, dualVal = 1u, mwsVal = 0u, m6Val = 0u;
+    const bool multiPresent = PE_parse_boot_argn("garnet-multi-display", &multiVal, sizeof(multiVal));
+    const bool dualPresent  = PE_parse_boot_argn("garnet-dual-display", &dualVal, sizeof(dualVal));
+    const bool mwsPresent   = PE_parse_boot_argn("garnet-metal-ws", &mwsVal, sizeof(mwsVal));
+    const bool m6Present    = PE_parse_boot_argn("garnet-m6", &m6Val, sizeof(m6Val));
+    const bool mwsBlocks    = garnetaccel::fb_secondary_blocked_multi(
+        multiPresent, multiVal, dualPresent, dualVal, mwsPresent, mwsVal, m6Present, m6Val);
 
     const bool isNub = provider != nullptr &&
                        provider->getMetaClass() != nullptr &&
@@ -60,6 +168,9 @@ bool GarnetFramebuffer::start(IOService *provider) {
 
     const GarnetDispOps *ops = nullptr;
     uint32_t opsVerdict = GARNET_DOV_NULL;
+    uint32_t pidx = 0u;
+    bool hasStateFn = false;
+    GarnetDispState state {};
     int snapRc = -1;
     uint32_t snapVerdict = GARNET_DSV_NULL;
     GarnetDispSnap snap {};
@@ -69,20 +180,26 @@ bool GarnetFramebuffer::start(IOService *provider) {
             GARNET_DISP_FN_SYMBOL, false, &ops, nullptr, nullptr, nullptr);
         if (fnRc == kIOReturnSuccess) {
             OSNumber *idxNum = OSDynamicCast(OSNumber, provider->getProperty(GARNET_DISP_INDEX_KEY));
-            const uint32_t pidx = garnetaccel::fb_provider_index(
+            pidx = garnetaccel::fb_provider_index(
                 idxNum != nullptr, idxNum ? idxNum->unsigned32BitValue() : 0u);
             opsVerdict = garnetdisp_ops_check_for(ops, pidx);
             if (opsVerdict == GARNET_DOV_OK) {
-                snapRc = ops->snapshot(provider, &snap);
-                if (snapRc == 0) {
-                    snapVerdict = garnetaccel::fb_snap_for_index_ops(ops, &snap, pidx);
+                if (provider->callPlatformFunction(
+                        GARNET_DISP_FN_STATE, false, &state, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
+                    hasStateFn = true;
+                } else {
+                    snapRc = ops->snapshot(provider, &snap);
+                    if (snapRc == 0) {
+                        snapVerdict = garnetaccel::fb_snap_for_index_ops(ops, &snap, pidx);
+                    }
                 }
             }
         }
     }
 
-    const garnetaccel::FbStartVerdict verdict = garnetaccel::fb_start_verdict(
-        auxOn, mwsBlocks, isNub, layoutOk, opsVerdict, snapRc, snapVerdict);
+    const garnetaccel::FbStartVerdict verdict = garnetaccel::fb_start_state_verdict(
+        auxOn, mwsBlocks, isNub, layoutOk, opsVerdict, ops, pidx,
+        hasStateFn, hasStateFn ? &state : nullptr, snapRc, snapVerdict);
     if (verdict != garnetaccel::kFbStartOk) {
         if (ops && ops->trace) {
             ops->trace(GARNET_DTR_START_REFUSED, static_cast<uint64_t>(verdict),
@@ -93,45 +210,110 @@ bool GarnetFramebuffer::start(IOService *provider) {
 
     fOps = ops;
     fNub = provider;
-    fSnap = snap;
+    fIndex = pidx;
+    fHasStateFn = hasStateFn;
+    fHasModesFn = false;
+    fAllow30Bit = false;
+    fSyncedPropsGen = 0ull;
+    fPmRegistered = false;
+    __atomic_store_n(&fStopping, 0u, __ATOMIC_RELEASE);
     fPowerState = 2u;
     fConnPower = 1u;
+    if (hasStateFn) {
+        fState = state;
+        if (state.online != 0u) {
+            fSnap = state.snap;
+        } else {
+            bzero(&fSnap, sizeof(fSnap));
+        }
+    } else {
+        bzero(&fState, sizeof(fState));
+        fState.abi = GARNET_DISP_STATE_ABI;
+        fState.online = 1u;
+        fState.snap = snap;
+        fSnap = snap;
+    }
+
+    {
+        GarnetDispModeReq probeReq {};
+        probeReq.abi = GARNET_DISP_MODES_ABI;
+        probeReq.op = GARNET_DISP_MODE_OP_COUNT;
+        if (provider->callPlatformFunction(
+                GARNET_DISP_FN_MODES, false, &probeReq, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
+            fHasModesFn = true;
+            fAllow30Bit = (probeReq.flags & GARNET_DISP_CAP_ALLOW_30BIT) != 0u;
+        }
+    }
+
+    fb_copy_dependent_properties(this, provider);
+    fb_publish_gamma_properties(this);
+    if (fHasModesFn) {
+        syncDisplayProperties();
+    }
 
     const bool started = IOFramebuffer::start(provider);
-    if (started && fOps && fOps->trace) {
-        fOps->trace(GARNET_DTR_START_OK, reinterpret_cast<uintptr_t>(this), fSnap.index);
+    if (started) {
+        provider->setProperty(GARNET_DISP_STARTED_KEY, kOSBooleanTrue);
+        if (fOps && fOps->trace) {
+            fOps->trace(GARNET_DTR_START_OK, reinterpret_cast<uintptr_t>(this), fIndex);
+        }
     }
     return started;
 }
 
+void GarnetFramebuffer::stop(IOService *provider) {
+    __atomic_store_n(&fStopping, 1u, __ATOMIC_RELEASE);
+    if (fNub) {
+        GarnetDispIrqReg reg {};
+        reg.action = 0u;
+        (void)fNub->callPlatformFunction(GARNET_DISP_FN_IRQ, false, &reg, nullptr, nullptr, nullptr);
+        fNub->removeProperty(GARNET_DISP_STARTED_KEY);
+    }
+    IOFramebuffer::stop(provider);
+}
+
 void GarnetFramebuffer::initForPM() {
+    if (fPmRegistered) return;
+    fPmRegistered = true;
+
     uint32_t s3Val = 0u;
     const bool allowS3 = PE_parse_boot_argn("garnet-s3", &s3Val, sizeof(s3Val)) && s3Val == 1u;
-    const IOPMPowerFlags wakeCaps =
-        kIOPMPowerOn | kIOPMDeviceUsable | kIOPMMaxPerformance |
-        (allowS3 ? 0u : kIOPMPreventSystemSleep);
 
-    static IOPMPowerState states[3] = {
-        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-        { kIOPMPowerStateVersion1, kIOPMDoze, kIOPMDoze, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
-        { kIOPMPowerStateVersion1, 0, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+    static IOPMPowerState powerStates[3] = {
+        { kIOPMPowerStateVersion1, kIOPMPreventSystemSleep,                     0,            0,            0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMPreventSystemSleep,                     0,            kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPreventSystemSleep, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
     };
-    states[2].capabilityFlags = wakeCaps;
-    registerPowerDriver(this, states, 3);
+    static IOPMPowerState s3PowerStates[3] = {
+        { kIOPMPowerStateVersion1, 0,                 0,            0,            0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, 0,                 0,            kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+    };
+
+    registerPowerDriver(this, allowS3 ? s3PowerStates : powerStates, 3);
+    temporaryPowerClampOn();
+    changePowerStateTo(1ul);
+    if (fNub) {
+        fNub->setProperty("IOPMIsPowerManaged", kOSBooleanTrue);
+    }
 }
 
 IOReturn GarnetFramebuffer::enableController() {
     if (garnet_aux_killed() || !fOps) return kIOReturnUnsupported;
+    const IOReturn superRc = IOFramebuffer::enableController();
+    if (superRc != kIOReturnSuccess) return superRc;
     initForPM();
     if (fOps->trace) {
-        fOps->trace(GARNET_DTR_ENABLE, reinterpret_cast<uintptr_t>(this), fSnap.index);
+        fOps->trace(GARNET_DTR_ENABLE, reinterpret_cast<uintptr_t>(this), fIndex);
     }
     return kIOReturnSuccess;
 }
 
 IODeviceMemory *GarnetFramebuffer::getApertureRange(IOPixelAperture aperture) {
+    if (garnet_aux_killed()) return nullptr;
+    (void)refreshState();
     garnetaccel::FbAperture ap {};
-    if (garnet_aux_killed() || !garnetaccel::fb_aperture(&fSnap, aperture, &ap)) {
+    if (!garnetaccel::fb_state_aperture(&fState, aperture, &ap)) {
         return nullptr;
     }
     return IODeviceMemory::withRange(ap.phys, ap.len);
@@ -142,24 +324,83 @@ IODeviceMemory *GarnetFramebuffer::getVRAMRange() {
 }
 
 const char *GarnetFramebuffer::getPixelFormats() {
-    static const char kFormats[] = IO32BitDirectPixels "\0";
-    return kFormats;
+    static const char kFormats30[] =
+        IO32BitDirectPixels "\0--RRRRRRRRRRGGGGGGGGGGBBBBBBBBBB\0";
+    static const char kFormats8[]  = IO32BitDirectPixels "\0";
+    return (fHasModesFn && fAllow30Bit) ? kFormats30 : kFormats8;
 }
 
 IOItemCount GarnetFramebuffer::getDisplayModeCount() {
-    return garnetaccel::fb_mode_count();
+    const bool online = refreshState();
+    if (fHasModesFn && fNub) {
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_COUNT;
+        if (fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess &&
+            req.outCount > 0u) {
+            fAllow30Bit = (req.flags & GARNET_DISP_CAP_ALLOW_30BIT) != 0u;
+            return static_cast<IOItemCount>(req.outCount);
+        }
+    }
+    return garnetaccel::fb_state_mode_count(online);
 }
 
 IOReturn GarnetFramebuffer::getDisplayModes(IODisplayModeID *allDisplayModes) {
     if (!allDisplayModes) return kIOReturnBadArgument;
+    const bool online = refreshState();
+    if (fHasModesFn && fNub) {
+        GarnetDispModeReq cntReq {};
+        cntReq.abi = GARNET_DISP_MODES_ABI;
+        cntReq.op = GARNET_DISP_MODE_OP_COUNT;
+        if (fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &cntReq, nullptr, nullptr, nullptr) == kIOReturnSuccess &&
+            cntReq.outCount > 0u) {
+            GarnetDispModeReq listReq {};
+            listReq.abi = GARNET_DISP_MODES_ABI;
+            listReq.op = GARNET_DISP_MODE_OP_LIST;
+            listReq.count = cntReq.outCount;
+            listReq.buf = allDisplayModes;
+            listReq.bufLen = static_cast<uint64_t>(cntReq.outCount) * sizeof(IODisplayModeID);
+            if (fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &listReq, nullptr, nullptr, nullptr) == kIOReturnSuccess &&
+                listReq.outCount > 0u) {
+                return kIOReturnSuccess;
+            }
+        }
+    }
+    if (!online) return kIOReturnNotReady;
     allDisplayModes[0] = static_cast<IODisplayModeID>(garnetaccel::kFbModeId);
     return kIOReturnSuccess;
 }
 
 IOReturn GarnetFramebuffer::getInformationForDisplayMode(IODisplayModeID displayMode,
                                                          IODisplayModeInformation *info) {
+    if (!info) return kIOReturnBadArgument;
+    const bool online = refreshState();
+    if (fHasModesFn && fNub) {
+        GarnetDispModeInfo mi {};
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_INFO;
+        req.modeId = static_cast<int32_t>(displayMode);
+        req.buf = &mi;
+        req.bufLen = sizeof(mi);
+        const IOReturn rc = fNub->callPlatformFunction(
+            GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+        if (rc == kIOReturnSuccess) {
+            memset(info, 0, sizeof(*info));
+            info->nominalWidth  = mi.nominalWidth;
+            info->nominalHeight = mi.nominalHeight;
+            info->refreshRate   = static_cast<IOFixed1616>(mi.refresh1616);
+            info->maxDepthIndex = static_cast<IOIndex>(mi.maxDepthIndex);
+            info->imageWidth    = mi.imageWidth;
+            info->imageHeight   = mi.imageHeight;
+            info->flags         = mi.flags;
+            return kIOReturnSuccess;
+        }
+        return rc;
+    }
+    if (!online) return kIOReturnBadArgument;
     garnetaccel::FbModeInfo mi {};
-    if (!info || !garnetaccel::fb_mode_info(&fSnap, displayMode, &mi)) {
+    if (!garnetaccel::fb_mode_info(&fSnap, displayMode, &mi)) {
         return kIOReturnBadArgument;
     }
     memset(info, 0, sizeof(*info));
@@ -178,8 +419,42 @@ UInt64 GarnetFramebuffer::getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex
 IOReturn GarnetFramebuffer::getPixelInformation(IODisplayModeID displayMode, IOIndex depth,
                                                 IOPixelAperture aperture,
                                                 IOPixelInformation *pixelInfo) {
+    if (!pixelInfo) return kIOReturnBadArgument;
+    const bool online = refreshState();
+    if (fHasModesFn && fNub) {
+        GarnetDispPixelInfo pi {};
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_PIXEL;
+        req.modeId = static_cast<int32_t>(displayMode);
+        req.depth = static_cast<int32_t>(depth);
+        req.aperture = static_cast<int32_t>(aperture);
+        req.buf = &pi;
+        req.bufLen = sizeof(pi);
+        const IOReturn rc = fNub->callPlatformFunction(
+            GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+        if (rc == kIOReturnSuccess) {
+            memset(pixelInfo, 0, sizeof(*pixelInfo));
+            pixelInfo->bytesPerRow       = pi.bytesPerRow;
+            pixelInfo->bytesPerPlane     = pi.bytesPerPlane;
+            pixelInfo->bitsPerPixel      = pi.bitsPerPixel;
+            pixelInfo->pixelType         = pi.pixelType;
+            pixelInfo->componentCount    = pi.componentCount;
+            pixelInfo->bitsPerComponent  = pi.bitsPerComponent;
+            pixelInfo->componentMasks[0] = pi.componentMasks[0];
+            pixelInfo->componentMasks[1] = pi.componentMasks[1];
+            pixelInfo->componentMasks[2] = pi.componentMasks[2];
+            pixelInfo->flags             = pi.flags;
+            pixelInfo->activeWidth       = pi.activeWidth;
+            pixelInfo->activeHeight      = pi.activeHeight;
+            memcpy(pixelInfo->pixelFormat, pi.pixelFormat, sizeof(pixelInfo->pixelFormat));
+            return kIOReturnSuccess;
+        }
+        return rc;
+    }
+    if (!online) return kIOReturnBadArgument;
     garnetaccel::FbPixelInfo pi {};
-    if (!pixelInfo || !garnetaccel::fb_pixel_info(&fSnap, displayMode, depth, aperture, &pi)) {
+    if (!garnetaccel::fb_pixel_info(&fSnap, displayMode, depth, aperture, &pi)) {
         return kIOReturnBadArgument;
     }
     memset(pixelInfo, 0, sizeof(*pixelInfo));
@@ -191,6 +466,7 @@ IOReturn GarnetFramebuffer::getPixelInformation(IODisplayModeID displayMode, IOI
     pixelInfo->componentMasks[0] = pi.maskR;
     pixelInfo->componentMasks[1] = pi.maskG;
     pixelInfo->componentMasks[2] = pi.maskB;
+    pixelInfo->flags = kFramebufferSupportsGammaCorrection;
     pixelInfo->activeWidth = pi.activeWidth;
     pixelInfo->activeHeight = pi.activeHeight;
     memcpy(pixelInfo->pixelFormat, pi.pixelFormat, sizeof(pixelInfo->pixelFormat));
@@ -198,6 +474,18 @@ IOReturn GarnetFramebuffer::getPixelInformation(IODisplayModeID displayMode, IOI
 }
 
 IOReturn GarnetFramebuffer::getCurrentDisplayMode(IODisplayModeID *displayMode, IOIndex *depth) {
+    const bool online = refreshState();
+    if (fHasModesFn && fNub) {
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_CURRENT;
+        if (fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
+            if (displayMode) *displayMode = static_cast<IODisplayModeID>(req.modeId);
+            if (depth) *depth = static_cast<IOIndex>(req.depth);
+            return kIOReturnSuccess;
+        }
+    }
+    if (!online) return kIOReturnNotReady;
     if (displayMode) *displayMode = static_cast<IODisplayModeID>(garnetaccel::kFbModeId);
     if (depth) *depth = 0;
     return kIOReturnSuccess;
@@ -208,28 +496,100 @@ IOReturn GarnetFramebuffer::setDisplayMode(IODisplayModeID displayMode, IOIndex 
         fOps->trace(GARNET_DTR_SETMODE, static_cast<uint64_t>(displayMode),
                     static_cast<uint64_t>(depth));
     }
+    if (!refreshState()) return kIOReturnNotReady;
+    if (fHasModesFn && fNub) {
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_SET;
+        req.modeId = static_cast<int32_t>(displayMode);
+        req.depth = static_cast<int32_t>(depth);
+        const IOReturn rc = fNub->callPlatformFunction(
+            GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+        if (rc == kIOReturnSuccess) {
+            (void)refreshState();
+        }
+        return rc;
+    }
     return garnetaccel::fb_mode_ok(displayMode, depth) ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
 IOReturn GarnetFramebuffer::getStartupDisplayMode(IODisplayModeID *displayMode, IOIndex *depth) {
+    const bool online = refreshState();
+    if (fHasModesFn && fNub) {
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_CURRENT;
+        if (fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
+            if (displayMode) *displayMode = static_cast<IODisplayModeID>(req.value ? req.value : 1ull);
+            if (depth) *depth = 0;
+            return kIOReturnSuccess;
+        }
+    }
+    if (!online) return kIOReturnNotReady;
     return getCurrentDisplayMode(displayMode, depth);
 }
 
+IOReturn GarnetFramebuffer::setGammaTable(UInt32 channelCount, UInt32 dataCount,
+                                          UInt32 dataWidth, void *data) {
+    return setGammaTable(channelCount, dataCount, dataWidth, data, true);
+}
+
+IOReturn GarnetFramebuffer::setGammaTable(UInt32 channelCount, UInt32 dataCount,
+                                          UInt32 dataWidth, void *data, bool) {
+    if (!data) return kIOReturnBadArgument;
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !refreshState() || !fNub) {
+        return kIOReturnSuccess;
+    }
+    GarnetDispGammaReq req {};
+    req.kind = GARNET_DISP_GAMMA_TABLE;
+    req.channelCount = channelCount;
+    req.dataCount = dataCount;
+    req.dataWidth = dataWidth;
+    req.data = data;
+    const IOReturn rc = fNub->callPlatformFunction(
+        GARNET_DISP_FN_GAMMA, false, &req, nullptr, nullptr, nullptr);
+    return (rc == kIOReturnUnsupported) ? kIOReturnSuccess : rc;
+}
+
+IOReturn GarnetFramebuffer::setCLUTWithEntries(IOColorEntry *colors, UInt32 index,
+                                               UInt32 numEntries, IOOptionBits options) {
+    if (!colors || numEntries == 0u) return kIOReturnBadArgument;
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !refreshState() || !fNub) {
+        return kIOReturnSuccess;
+    }
+    GarnetDispGammaReq req {};
+    req.kind = GARNET_DISP_GAMMA_CLUT;
+    req.dataCount = numEntries;
+    req.clutIndex = index;
+    req.clutOptions = static_cast<uint32_t>(options);
+    req.data = colors;
+    const IOReturn rc = fNub->callPlatformFunction(
+        GARNET_DISP_FN_GAMMA, false, &req, nullptr, nullptr, nullptr);
+    return (rc == kIOReturnUnsupported) ? kIOReturnSuccess : rc;
+}
+
 IOReturn GarnetFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
+    if (const char *gammaKey = fb_gamma_scale_key(attribute)) {
+        return setProperty(gammaKey, static_cast<uint64_t>(value), 32)
+                   ? kIOReturnSuccess
+                   : kIOReturnNotWritable;
+    }
     if (garnetaccel::fb_power_attr(attribute)) {
         const uint32_t next = static_cast<uint32_t>(value);
-        if (next < 2u) {
+        const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+        const bool online = !stopping && refreshState();
+        if (!stopping && next < 2u) {
             handleEvent(kIOFBNotifyWillPowerOff, nullptr);
         }
         fPowerState = next;
         const uint32_t eff = garnetaccel::fb_effective_power(fPowerState, fConnPower);
-        if (fOps && fOps->power) {
+        if (online && fOps && fOps->power) {
             (void)fOps->power(fNub, eff);
         }
-        if (fOps && fOps->trace) {
-            fOps->trace(GARNET_DTR_POWER, eff, fSnap.index);
+        if (!stopping && fOps && fOps->trace) {
+            fOps->trace(GARNET_DTR_POWER, eff, fIndex);
         }
-        if (next >= 2u) {
+        if (!stopping && next >= 2u) {
             handleEvent(kIOFBNotifyDidPowerOn, nullptr);
         }
         return kIOReturnSuccess;
@@ -238,6 +598,12 @@ IOReturn GarnetFramebuffer::setAttribute(IOSelect attribute, uintptr_t value) {
 }
 
 IOReturn GarnetFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value) {
+    if (const char *gammaKey = fb_gamma_scale_key(attribute)) {
+        OSNumber *num = OSDynamicCast(OSNumber, getProperty(gammaKey));
+        if (!num) return kIOReturnNotReadable;
+        if (value) *value = static_cast<uintptr_t>(num->unsigned32BitValue());
+        return kIOReturnSuccess;
+    }
     uint64_t out = 0u;
     const garnetaccel::FbAttrAction act = garnetaccel::fb_attr(attribute, &out);
     if (act == garnetaccel::kFbAttrHandled) {
@@ -251,6 +617,54 @@ IOReturn GarnetFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value) {
     return IOFramebuffer::getAttribute(attribute, value);
 }
 
+IOReturn GarnetFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID displayMode,
+                                                        IOTimingInformation *info) {
+    if (!info) return kIOReturnBadArgument;
+    if (fHasModesFn && fNub && refreshState()) {
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_TIMING;
+        req.modeId = static_cast<int32_t>(displayMode);
+        req.buf = info;
+        req.bufLen = sizeof(*info);
+        return fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+    }
+    return IOFramebuffer::getTimingInfoForDisplayMode(displayMode, info);
+}
+
+IOReturn GarnetFramebuffer::validateDetailedTiming(void *description, IOByteCount descripSize) {
+    if (!description) return kIOReturnBadArgument;
+    if (fHasModesFn && fNub && refreshState()) {
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_VALIDATE;
+        req.buf = description;
+        req.bufLen = static_cast<uint64_t>(descripSize);
+        return fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+    }
+    return IOFramebuffer::validateDetailedTiming(description, descripSize);
+}
+
+IOReturn GarnetFramebuffer::setDetailedTimings(OSArray *array) {
+    if (fHasModesFn && fNub && (array == nullptr || refreshState())) {
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_INSTALL;
+        req.buf = array;
+        const IOReturn rc = fNub->callPlatformFunction(
+            GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr);
+        if (req.outObj) {
+            auto *filtered = static_cast<OSArray *>(req.outObj);
+            setProperty(kIOFBDetailedTimingsKey, filtered);
+            filtered->release();
+        } else {
+            removeProperty(kIOFBDetailedTimingsKey);
+        }
+        return rc;
+    }
+    return IOFramebuffer::setDetailedTimings(array);
+}
+
 IOItemCount GarnetFramebuffer::getConnectionCount() {
     return 1u;
 }
@@ -259,20 +673,33 @@ IOReturn GarnetFramebuffer::setAttributeForConnection(IOIndex connectIndex, IOSe
                                                       uintptr_t value) {
     if (connectIndex == 0 && garnetaccel::fb_power_attr(attribute)) {
         fConnPower = static_cast<uint32_t>(value);
+        const bool stopping = (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u);
+        const bool online = !stopping && refreshState();
         const uint32_t eff = garnetaccel::fb_effective_power(fPowerState, fConnPower);
-        if (fOps && fOps->power) {
+        if (online && fOps && fOps->power) {
             (void)fOps->power(fNub, eff);
         }
         return kIOReturnSuccess;
+    }
+    if (connectIndex == 0 && fHasModesFn && fNub && refreshState()) {
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_CONN_SET;
+        req.attr = static_cast<uint32_t>(attribute);
+        req.value = static_cast<uint64_t>(value);
+        if (fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
+            return kIOReturnSuccess;
+        }
     }
     return IOFramebuffer::setAttributeForConnection(connectIndex, attribute, value);
 }
 
 IOReturn GarnetFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSelect attribute,
                                                       uintptr_t *value) {
+    const bool online = refreshState();
     uint64_t out = 0u;
-    const garnetaccel::FbAttrAction act =
-        garnetaccel::fb_connection_attr(connectIndex, attribute, fSnap.edidLen, &out);
+    const garnetaccel::FbAttrAction act = garnetaccel::fb_connection_attr_state(
+        connectIndex, attribute, online, online ? fSnap.edidLen : 0u, &out);
     if (act == garnetaccel::kFbAttrHandled) {
         if (value && attribute != garnetaccel::kFbAttrHLDDC) {
             *value = static_cast<uintptr_t>(out);
@@ -282,21 +709,83 @@ IOReturn GarnetFramebuffer::getAttributeForConnection(IOIndex connectIndex, IOSe
     if (act == garnetaccel::kFbAttrUnsupported) {
         return kIOReturnUnsupported;
     }
+    if (connectIndex == 0 && online && fHasModesFn && fNub) {
+        GarnetDispModeReq req {};
+        req.abi = GARNET_DISP_MODES_ABI;
+        req.op = GARNET_DISP_MODE_OP_CONN_GET;
+        req.attr = static_cast<uint32_t>(attribute);
+        if (fNub->callPlatformFunction(GARNET_DISP_FN_MODES, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
+            if (value) *value = static_cast<uintptr_t>(req.value);
+            return kIOReturnSuccess;
+        }
+    }
     return IOFramebuffer::getAttributeForConnection(connectIndex, attribute, value);
 }
 
 bool GarnetFramebuffer::hasDDCConnect(IOIndex connectIndex) {
-    return garnetaccel::fb_has_ddc(connectIndex, fSnap.edidLen);
+    const bool online = refreshState();
+    return garnetaccel::fb_has_ddc_state(connectIndex, online, online ? fSnap.edidLen : 0u);
 }
 
 IOReturn GarnetFramebuffer::getDDCBlock(IOIndex connectIndex, UInt32 blockNumber,
                                         IOSelect blockType, IOOptionBits,
                                         UInt8 *data, IOByteCount *length) {
     if (!data || !length) return kIOReturnBadArgument;
+    if (!refreshState()) return kIOReturnUnsupported;
     uint64_t len = static_cast<uint64_t>(*length);
     if (!garnetaccel::fb_ddc_block(&fSnap, connectIndex, blockNumber, blockType, data, &len)) {
         return kIOReturnUnsupported;
     }
     *length = static_cast<IOByteCount>(len);
     return kIOReturnSuccess;
+}
+
+IOReturn GarnetFramebuffer::registerForInterruptType(IOSelect interruptType,
+                                                     IOFBInterruptProc proc, OSObject *target,
+                                                     void *ref, void **interruptRef) {
+    if (interruptType == kIOFBConnectInterruptType) {
+        if (!proc || !target || !interruptRef) return kIOReturnBadArgument;
+        if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u || !fNub) {
+            return kIOReturnNotReady;
+        }
+        GarnetDispIrqReg reg {};
+        reg.action = 1u;
+        reg.enabled = 1u;
+        reg.proc = reinterpret_cast<GarnetDispIrqProc>(proc);
+        reg.target = target;
+        reg.ref = ref;
+        const IOReturn rc = fNub->callPlatformFunction(
+            GARNET_DISP_FN_IRQ, false, &reg, nullptr, nullptr, nullptr);
+        if (rc != kIOReturnSuccess) return rc;
+        *interruptRef = &fConnectIrqToken;
+        return kIOReturnSuccess;
+    }
+    return IOFramebuffer::registerForInterruptType(interruptType, proc, target, ref, interruptRef);
+}
+
+IOReturn GarnetFramebuffer::unregisterInterrupt(void *interruptRef) {
+    if (interruptRef == &fConnectIrqToken) {
+        if (fNub) {
+            GarnetDispIrqReg reg {};
+            reg.action = 0u;
+            (void)fNub->callPlatformFunction(
+                GARNET_DISP_FN_IRQ, false, &reg, nullptr, nullptr, nullptr);
+        }
+        return kIOReturnSuccess;
+    }
+    return IOFramebuffer::unregisterInterrupt(interruptRef);
+}
+
+IOReturn GarnetFramebuffer::setInterruptState(void *interruptRef, UInt32 state) {
+    if (interruptRef == &fConnectIrqToken) {
+        if (fNub) {
+            GarnetDispIrqReg reg {};
+            reg.action = 2u;
+            reg.enabled = state ? 1u : 0u;
+            return fNub->callPlatformFunction(
+                GARNET_DISP_FN_IRQ, false, &reg, nullptr, nullptr, nullptr);
+        }
+        return kIOReturnSuccess;
+    }
+    return IOFramebuffer::setInterruptState(interruptRef, state);
 }

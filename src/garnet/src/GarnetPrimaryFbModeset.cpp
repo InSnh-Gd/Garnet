@@ -31,6 +31,7 @@
 #include "dcn/dcn_audio.h"
 #include "dcn/dcn_hdmi_modeset.h"
 #include "dcn/dcn_multihead.h"
+#include "dcn/dcn_scanout_mt.h"
 #include "dcn/dcn_secondary_plane_pure.h"
 #include "dcn/dcn_vrr.h"
 
@@ -159,9 +160,10 @@ bool hw_raise_clocks(void *cookie, uint32_t dispClkKhz, uint32_t dppClkKhz) {
     const auto &dev = *c->drv->deviceContext();
     if (!dev.smuOnline) return false;
 
+    const uint32_t otgIdx = (c->out && c->out->found) ? c->out->otg : 0u;
     rdna4dal::Decoded after {};
-    return amdgpu::smu_dal_set_display_clocks(
-               dev, dispClkKhz, dppClkKhz, c->maxDispClkKhz, c->maxDppClkKhz, &after) == kIOReturnSuccess;
+    return amdgpu::smu_dal_set_pipe_display_clocks(
+               dev, otgIdx, dispClkKhz, dppClkKhz, c->maxDispClkKhz, c->maxDppClkKhz, &after) == kIOReturnSuccess;
 }
 
 bool hw_dmub_submit(void *cookie, const uint32_t cmdDwords[16]) {
@@ -1129,6 +1131,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
                                     : static_cast<uint32_t>(clearBytes64);
 
     const uint32_t otg = activeOtg();
+    rdna4dcn::vblInvalidateOtg(otg);
     const uint32_t refreshMilliHz = timing.refreshMilliHz();
     IOReturn rc = kIOReturnUnsupported;
 
@@ -1294,6 +1297,7 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyHardwareModeLocked(IODisplayModeID mo
         }
         const uint32_t pclkKhz = static_cast<uint32_t>((timing.pixelClockHz + 500ull) / 1000ull);
         __atomic_store_n(&fActivePixClkKhz, pclkKhz, __ATOMIC_RELEASE);
+        rdna4dcn::vblInvalidateOtg(otg);
         publishActiveModeDimsLocked(modeId);
     }
 

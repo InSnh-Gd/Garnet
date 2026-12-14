@@ -56,6 +56,12 @@ inline bool should_be_on(uint32_t fbPowerState, uint32_t connPower) {
 	return fbPowerState >= 2u && connPower != 0u;
 }
 
+// DPCD D3 -> D0 resets the sink's DSC decoder (DPCD 0x160 / PPS), so waking a
+// compressed DP link requires a full modeset/retrain after dpmsWakePrepare().
+constexpr bool dp_wake_requires_full_retrain(bool dscActive) {
+	return dscActive;
+}
+
 enum class OutputKind : uint32_t {
 	Unknown  = 0u,
 	Dp       = 1u,
@@ -288,8 +294,10 @@ inline bool verify_optc_no_underflow(const rdna4modeset::Hw &hw, uint32_t otg) {
 	const uint32_t regOff = rdna4modeset::kSeg2OptcInGlobal + otg * rdna4modeset::kSeg2OdmStride;
 	const uint32_t cur = hw.rdSeg(hw.cookie, 2u, regOff);
 	if (cur == 0xffffffffu) return false;
-	// Clear latched underflow status (bit 12) while never touching bit 0 soft reset.
-	if (!hw.wrSeg(hw.cookie, 2u, regOff, (cur & ~1u) | (1u << 12))) return false;
+	// Pulse bit 12 (OPTC_UNDERFLOW_CLEAR) then release it while never touching bit 0 soft reset.
+	const uint32_t base = cur & ~0x80003c01u;
+	if (!hw.wrSeg(hw.cookie, 2u, regOff, base | (1u << 12))) return false;
+	if (!hw.wrSeg(hw.cookie, 2u, regOff, base)) return false;
 	hw.delayUs(hw.cookie, kOptcUnderflowCheckUs);
 	const uint32_t after = hw.rdSeg(hw.cookie, 2u, regOff);
 	return after != 0xffffffffu && (after & 0x2400u) == 0u;
@@ -491,14 +499,59 @@ inline DpWakeResult dpStreamWake(const rdna4modeset::Hw &hw,
 	(void)detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dig0StreamMap + out.dig, 7u, link & 7u);
 	(void)detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dig0FeClkCntl + db, 0x10u, 0x10u);
 	(void)detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dig0FeEnCntl + db, 1u, 1u);
-	(void)detail::update_reg(hw, 2u, rdna4modeset::kSeg2Dp0SteerFifo + db, 2u, 0u);
 
-	const uint32_t vid = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
+	// Pulse DP_STEER_FIFO reset, enable FIFO, prime DP_VID_STREAM_CNTL with DIS_DEFER=2,
+	// then reset/enable DIG_FIFO_CTRL0 (preserving DIG_FIFO_OUTPUT_PIXEL_PER_CYCLE [9:8]).
+	uint32_t sf = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0SteerFifo + db);
+	if (sf == 0xffffffffu) return res;
+	sf &= ~0x74u;
+	if (!hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0SteerFifo + db, sf | 2u)) return res;
+	hw.delayUs(hw.cookie, 10u);
+	if (!hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0SteerFifo + db, sf & ~2u) ||
+	    !hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0SteerFifo + db, (sf & ~2u) | 1u)) {
+		return res;
+	}
+
+	uint32_t vid = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
+	if (vid == 0xffffffffu ||
+	    !hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db, (vid & ~0x301u) | 0x201u)) {
+		return res;
+	}
+	hw.delayUs(hw.cookie, 200u);
+
+	uint32_t df = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db);
+	if (df == 0xffffffffu) return res;
+	const uint32_t pixPerCycle = df & (3u << 8);
+	df = (df & ~0x3010037fu) | (7u << 2) | pixPerCycle;
+	if (!hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db, df | 2u)) return res;
+	bool fifoAck = false;
+	for (uint32_t i = 0u; i < kStreamIdlePolls; ++i) {
+		const uint32_t r = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db);
+		if (r != 0xffffffffu && (r & (1u << 20)) != 0u) {
+			fifoAck = true;
+			break;
+		}
+		hw.delayUs(hw.cookie, 10u);
+	}
+	if (!fifoAck || !hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db, df & ~2u)) return res;
+	fifoAck = false;
+	for (uint32_t i = 0u; i < kStreamIdlePolls; ++i) {
+		const uint32_t r = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db);
+		if (r != 0xffffffffu && (r & (1u << 20)) == 0u) {
+			fifoAck = true;
+			break;
+		}
+		hw.delayUs(hw.cookie, 10u);
+	}
+	if (!fifoAck || !hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dig0FifoCtrl0 + db, (df & ~2u) | 1u)) return res;
+	hw.delayUs(hw.cookie, 100u);
+
+	vid = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
 	if (vid != 0xffffffffu &&
-	    hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db, (vid & ~(3u << 8)) | 1u)) {
+	    hw.wrSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db, vid | 1u)) {
 		for (uint32_t i = 0u; i < kStreamIdlePolls; ++i) {
 			const uint32_t r = hw.rdSeg(hw.cookie, 2u, rdna4modeset::kSeg2Dp0VidStreamCntl + db);
-			if (r != 0xffffffffu && (r & (1u << 16)) != 0u) {
+			if (r != 0xffffffffu && (r & 0x10001u) == 0x10001u) {
 				res.streamUnblanked = true;
 				break;
 			}

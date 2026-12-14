@@ -177,7 +177,13 @@ void GarnetDriver::quiesceForEarlyShutdown() {
 
     // Release any in-flight BootSequencer adjustBusy(+1) immediately so early
     // shutdown/reboot can never stall IOKitWaitQuiet or generate a shutdownStall.
-    garnet_boot_cancel(this);
+    // Pass forSystemShutdown=true so we do not trigger a primary FB modeset or
+    // wipe secondary slot state before autoSecondaryPrepareShutdown() turns off
+    // secondary OTG/DET hardware cleanly.
+    garnet_boot_cancel(this, /*forSystemShutdown=*/true);
+
+    // Fence rdna4scan watchdog without taking a display lease or touching HUBP MMIO.
+    rdna4dcn::scanQuiesceForShutdown();
 
     // Inhibit and wake Runtime PM FIRST, then stop its poll timer permanently so
     // runpm_timer_dispatch can never enter D3hot or arm BacoAudioD3PME/ArmD3 during S5.
@@ -190,10 +196,9 @@ void GarnetDriver::quiesceForEarlyShutdown() {
     amdgpu::fan_on_power_event(garnet_fan::PowerEvent::S5Shutdown);
 
     const bool mmioOk = (wakeRc == kIOReturnSuccess) && mmioAccessibleForShutdown();
-    if (mmioOk) {
-        // Tear down secondary OTG1 + DET1 before blocking system transitions.
-        rdna4dcn::autoSecondarySuspendForS3(this);
-    }
+    // Stop secondary auto-worker (bounded), tear down secondary OTG/DET if MMIO is live,
+    // and fence secondary nubs without calling synchronous terminate() inside IOPMrootDomain.
+    rdna4dcn::autoSecondaryPrepareShutdown(this, mmioOk);
     garnet_primary_fb_block_system_transitions(true);
     if (mmioOk) {
         garnet_primary_fb_disarm_fams2_for_sleep(this);
@@ -237,8 +242,11 @@ void GarnetDriver::systemWillShutdown(IOOptionBits specifier) {
     quiesceForEarlyShutdown();
 
     // 2. Quiesce primary framebuffer (3-state atomic waits until any parallel PMHaltWorker
-    //    finishes FB teardown and sets fStopping=1 before GarnetDriver touches hardware).
+    //    finishes FB teardown and sets fStopping=1 before GarnetDriver touches hardware),
+    //    and ensure secondary nubs and scanout watchdog are permanently fenced.
     garnet_primary_fb_on_shutdown(this, specifier);
+    rdna4dcn::autoSecondaryPrepareShutdown(this, false);
+    rdna4dcn::scanQuiesceForShutdown();
 
     // 3. Fence all subsequent display-peer leases and driver callbacks before D3hot.
     isStopping = true;

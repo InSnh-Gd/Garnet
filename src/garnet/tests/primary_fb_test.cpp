@@ -2045,14 +2045,23 @@ int main() {
 		       "5K physical plane fits 64 MiB console aperture even when scaled to 7680x4320");
 	}
 
-	// 13. HDMI 2.1 FRL sameSizeOnly policy (all 8 boolean combinations).
+	// 13. HDMI 2.1 FRL sameSizeOnly & CVT-RB2 refresh synthesis policy (all 8 boolean combinations).
 	{
 		for (int f = 0; f <= 1; ++f) {
 			for (int dp = 0; dp <= 1; ++dp) {
-				for (int frl = 0; frl <= 1; ++frl) {
-					const bool got = mode_table_same_size_only(f != 0, dp != 0, frl != 0);
-					const bool want = (f != 0) || (dp == 0 && frl == 0);
-					expect(got == want, "mode_table_same_size_only unlocks DP and active HDMI 2.1 FRL unless forced");
+				for (int hdmi = 0; hdmi <= 1; ++hdmi) {
+					const bool got = mode_table_same_size_only(f != 0, dp != 0, hdmi != 0);
+					const bool want = (f != 0) || (dp == 0 && hdmi == 0);
+					expect(got == want, "mode_table_same_size_only unlocks DP and HDMI unless forced");
+				}
+			}
+		}
+		for (int s = 0; s <= 1; ++s) {
+			for (int dp = 0; dp <= 1; ++dp) {
+				for (int hdmi = 0; hdmi <= 1; ++hdmi) {
+					const bool got = mode_table_synth_enabled(s != 0, dp != 0, hdmi != 0);
+					const bool want = (s != 0) && (dp != 0 || hdmi != 0);
+					expect(got == want, "mode_table_synth_enabled unlocks CVT-RB2 refresh synthesis on both DP and HDMI");
 				}
 			}
 		}
@@ -2079,6 +2088,22 @@ int main() {
 		       "runtime GPU hang sets runtimeDegraded even when already unavailable from boot timeout");
 		expect(!sync_accel_latch(&hung, false, false, false) && hung.unavailable && hung.runtimeDegraded,
 		       "runtime GPU hang never clears on late accel bind");
+
+		// Bounded WindowServer respawn soft-disarm (wsRearmPending=true, armed=false) must NOT
+		// latch runtimeDegraded or drop scaled/30-bit modes before the respawned WindowServer re-arms.
+		AccelLatchState softDisarm {};
+		auto computeRuntimeDispDisarm = [](bool runtimeHung, bool adopted, bool armed, bool wsRearmPending) {
+			return !runtimeHung && adopted && !armed && !wsRearmPending;
+		};
+		expect(!sync_accel_latch(&softDisarm, false, false,
+		                         computeRuntimeDispDisarm(false, true, false, true)) &&
+		           !softDisarm.unavailable && !softDisarm.runtimeDegraded,
+		       "ws_rearm_pending soft-disarm does not latch fAccelRuntimeDegraded");
+		// Once re-arm budget exhausts (wsRearmPending=false, armed=false), permanent disarm latches.
+		expect(sync_accel_latch(&softDisarm, false, false,
+		                        computeRuntimeDispDisarm(false, true, false, false)) &&
+		           softDisarm.unavailable && softDisarm.runtimeDegraded,
+		       "exhausted ws_rearm_pending latches permanent DisplayPipe disarm");
 
 		// Runtime DisplayPipe auto-disarm stays permanently latched too.
 		AccelLatchState disarm {};
@@ -2110,6 +2135,21 @@ int main() {
 		expect(primary_connected_after_bringup(true, false), "live output keeps fDisplayConnected=true");
 		expect(primary_connected_after_bringup(false, true), "successful cold-bringup sets fDisplayConnected=true");
 		expect(!primary_connected_after_bringup(false, false), "failed cold-bringup fails closed to fDisplayConnected=false");
+	}
+
+	// 16. Shutdown/sleep DPMS hardware fencing (exhaustive 16-state truth table).
+	{
+		for (int stopping = 0; stopping <= 1; ++stopping) {
+			for (int sleeping = 0; sleeping <= 1; ++sleeping) {
+				for (int blocked = 0; blocked <= 1; ++blocked) {
+					for (int mmio = 0; mmio <= 1; ++mmio) {
+						const bool got = dpms_hw_allowed(stopping != 0, sleeping != 0, blocked != 0, mmio != 0);
+						const bool want = (stopping == 0) && (sleeping == 0) && (blocked == 0) && (mmio != 0);
+						expect(got == want, "dpms_hw_allowed permits HW DPMS only when running, awake, unblocked, and MMIO-accessible");
+					}
+				}
+			}
+		}
 	}
 
 	std::printf("primary_fb_test: %d checks, %d failed\n", gRun, gFail);

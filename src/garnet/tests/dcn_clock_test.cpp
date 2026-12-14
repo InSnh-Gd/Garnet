@@ -52,10 +52,26 @@ static void scan_read_geom_pipe(uint32_t, ScanGeom *g) { *g = geometry; }
 [[maybe_unused]] static bool rdna4m6flip1_latched_on() { return false; }
 static bool mockHdrActive = false;
 static uint32_t mockHdrRefWhite = 0u;
+static bool mockDpmsBlanked = false;
 static bool garnet_primary_fb_hdr_state(uint32_t *refWhite) {
     if (refWhite) *refWhite = mockHdrActive ? mockHdrRefWhite : 0u;
     return mockHdrActive;
 }
+static bool garnet_primary_fb_dpms_blanked() {
+    return mockDpmsBlanked;
+}
+#ifndef GARNET_DISP_INDEX_MAX
+#define GARNET_DISP_INDEX_MAX 3u
+#endif
+struct SecondaryPlaneInfo {
+    bool active;
+    uint32_t width;
+    uint32_t height;
+};
+static bool querySecondaryPlane(uint32_t, SecondaryPlaneInfo *) { return false; }
+struct GarnetDisplayNub {
+    static bool displayGeometryForIndex(uint32_t, uint32_t *, uint32_t *) { return false; }
+};
 namespace rdna4native { constexpr uint32_t kGateOn = 1; }
 namespace amdgpu {
 struct NativeState { uint32_t gate; };
@@ -210,6 +226,14 @@ int main() {
            query.hdr_ref_white_nits == 203u, "HDR10 query reports RDNA4N_SCANQ_HDR10 and ref white nits");
     mockHdrActive = false;
     mockHdrRefWhite = 0u;
+    mockDpmsBlanked = true;
+    expect(scanQuery(&query) == 0 &&
+           (query.flags & (RDNA4N_SCANQ_LIT | RDNA4N_SCANQ_GEOM_OK)) == 0u,
+           "DPMS-blanked query clears LIT and GEOM_OK even while OTG timing remains enabled");
+    mockDpmsBlanked = false;
+    expect(scanQuery(&query) == 0 &&
+           (query.flags & (RDNA4N_SCANQ_LIT | RDNA4N_SCANQ_GEOM_OK)) == (RDNA4N_SCANQ_LIT | RDNA4N_SCANQ_GEOM_OK),
+           "unblanked query restores LIT and GEOM_OK cleanly after DPMS wake");
     std::printf("dcn_clock: %u checks, %u failed\n", checks, failures);
     return failures ? 1 : 0;
 }

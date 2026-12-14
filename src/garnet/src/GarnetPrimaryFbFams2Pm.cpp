@@ -16,10 +16,12 @@
 #include "amd/amdgpu_log.h"
 #include "amd/amdgpu_smu.h"
 #include "amd/garnet_vcn_pstate_guard_pure.h"
+#include "amd/native_disp.h"
 #include "amd/smu_dal.h"
 #include "amd/garnet_s3_driver_pure.h"
 #include "amd/garnet_s3_pm_pure.h"
 #include "dcn/dcn.hpp"
+#include "dcn/dcn_scanout_mt.h"
 #include "dcn/dcn41_ddc_pad_pure.h"
 #include "dcn/dcn41_det_pure.h"
 #include "dcn/dcn41_dpms_pure.h"
@@ -836,7 +838,12 @@ void AMDGarnetPrimaryFramebuffer::onUclkWatchdog() {
 
 IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
     if (blank == fDpmsBlanked) return kIOReturnSuccess;
-    if (!fDpmsAllowed) {
+    if (!fDpmsAllowed ||
+        !rdna4fbprimary::dpms_hw_allowed(
+            __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u,
+            __atomic_load_n(&fSystemSleeping, __ATOMIC_ACQUIRE) != 0u,
+            garnet_primary_fb_transitions_blocked(),
+            true)) {
         fDpmsBlanked = blank;
         __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
@@ -848,12 +855,22 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
         __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
         return kIOReturnSuccess;
     }
+    if (!drv->mmioAccessibleForShutdown()) {
+        drv->release();
+        fDpmsBlanked = blank;
+        __atomic_store_n(&fDpmsBlankedAtomic, blank ? 1u : 0u, __ATOMIC_RELEASE);
+        return kIOReturnSuccess;
+    }
 
     const bool bound = (rdna4dcn::bind(drv) == 0u);
     if (blank && !bound) {
         drv->release();
         return kIOReturnNotReady;
     }
+
+    // Hold display transition guard across DPMS OFF / WAKE so clients cannot race
+    // scanAcquire() against stream blanking, link training, or fDpmsBlankedAtomic update.
+    rdna4dcn::ScopedDisplayTransition transGuard;
 
     if (bound) {
         if (!fActiveOutput.found) {
@@ -867,6 +884,10 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                                      : 0u;
 
         if (blank) {
+            // Release zero-copy scanout as a clean mode-change transition BEFORE blanking
+            // stream & PHY so the scanout watchdog stops during display sleep and clients
+            // rebind cleanly on wake instead of latching permanent fallback.
+            rdna4dcn::scanEscapeModeChange("dpms-off");
             if (fActiveOutput.isDp) {
                 rdna4dcn::ddc_aux_set_dpms_blanked(static_cast<uint8_t>(fAuxInst), true);
             }
@@ -965,19 +986,29 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
                         rdna4dpms::classify_output(fActiveOutput, otgCtrl, pclkKhz);
 
                     if (kind == rdna4dpms::OutputKind::Dp) {
+                        const bool dscActive = fDscOn || ((fDpcdCaps.curDscEnable & 1u) != 0u);
                         rdna4dcn::ScopedAuxExclusive auxTxn(static_cast<uint8_t>(fAuxInst));
                         if (auxTxn.held()) {
                             rdna4dcn::ddc_aux_set_modeset_active(
                                 static_cast<uint8_t>(fAuxInst), true);
-                            const rdna4dpms::DpWakeResult wr =
-                                rdna4dpms::dpStreamWake(hw, fActiveOutput, &padHw, fDpmsSavedDp);
+                            if (rdna4dpms::dp_wake_requires_full_retrain(dscActive)) {
+                                const rdna4dpms::WakePrepResult prep =
+                                    rdna4dpms::dpmsWakePrepare(hw, fActiveOutput, &padHw);
+                                RDNA4LOG("primary-fb: DP DPMS WAKE otg=%u dsc=1 d0=%u pad=%u -> full retrain",
+                                         fActiveOutput.otg, prep.sinkD0Written ? 1u : 0u,
+                                         prep.auxPadRestored ? 1u : 0u);
+                                needFullRetrain = true;
+                            } else {
+                                const rdna4dpms::DpWakeResult wr =
+                                    rdna4dpms::dpStreamWake(hw, fActiveOutput, &padHw, fDpmsSavedDp);
+                                RDNA4LOG("primary-fb: DP DPMS WAKE otg=%u ok=%u d0=%u train=%u unblank=%u uflowFree=%u",
+                                         fActiveOutput.otg, wr.ok ? 1u : 0u, wr.sinkD0Written ? 1u : 0u,
+                                         wr.linkTrained ? 1u : 0u, wr.streamUnblanked ? 1u : 0u,
+                                         wr.underflowFree ? 1u : 0u);
+                                if (!wr.ok) needFullRetrain = true;
+                            }
                             rdna4dcn::ddc_aux_set_modeset_active(
                                 static_cast<uint8_t>(fAuxInst), false);
-                            RDNA4LOG("primary-fb: DP DPMS WAKE otg=%u ok=%u d0=%u train=%u unblank=%u uflowFree=%u",
-                                     fActiveOutput.otg, wr.ok ? 1u : 0u, wr.sinkD0Written ? 1u : 0u,
-                                     wr.linkTrained ? 1u : 0u, wr.streamUnblanked ? 1u : 0u,
-                                     wr.underflowFree ? 1u : 0u);
-                            if (!wr.ok) needFullRetrain = true;
                         } else {
                             needFullRetrain = true;
                         }
@@ -1023,12 +1054,26 @@ IOReturn AMDGarnetPrimaryFramebuffer::applyDpmsLocked(bool blank) {
 
     if (!blank) {
         // Recover any level-triggered HPD IRQ (pins 0..3) latched during DPMS blank,
-        // then restore cursor/DET/UCLK/VBL.
+        // then restore cursor/DET/UCLK, clear sticky wake underflow, and refresh VBL.
         rdna4dcn::primaryHpdRecoverAckAll();
         restoreCursorAfterDpms(drv);
         optimizeDet0AndUclkLocked(drv);
+        if (bound && fActiveOutput.found) {
+            rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+            if (txn.ok) {
+                PrimaryHwCookie cookie { drv, &fActiveOutput, "primaryfb-dpms-uflow", fMaxDispClkKhz, fMaxDppClkKhz };
+                const rdna4modeset::Hw hw = make_modeset_hw(&cookie);
+                if (!rdna4dpms::detail::verify_optc_no_underflow(hw, fActiveOutput.otg)) {
+                    RDNA4LOG("primary-fb: DPMS wake post-clear OPTC%u underflow still active", fActiveOutput.otg);
+                }
+            }
+        }
+        rdna4dcn::vblInvalidateOtg(activeOtg());
         syncHardwareVbl(true, drv);
+        transGuard.release();
+        rdna4disp_on_mode_change();
     } else {
+        transGuard.release();
         updateUclkPolicyLocked(drv);
     }
 
@@ -1357,6 +1402,10 @@ void AMDGarnetPrimaryFramebuffer::onSystemShutdown(GarnetDriver *knownDriver, ui
         rdna4dcn::primaryHpdShutdown();
         rdna4dcn::primaryVblShutdown();
     }
+
+    // Release the IOPMrootDomain idle-sleep assertion explicitly on S5/restart so
+    // power-management shutdown never waits on a lingering framebuffer assertion.
+    releaseIdleSleepAssertion();
 
     __atomic_store_n(&fS5Quiesced, 2u, __ATOMIC_RELEASE);
     if (ownDrv) drv->release();

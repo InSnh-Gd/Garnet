@@ -38,8 +38,15 @@ inline bool m6_on(bool present, uint32_t value) {
     return present && value == 1u;
 }
 
+inline bool multi_display_enabled(bool multiPresent, uint32_t multiVal,
+                                  bool legacyDualPresent = false, uint32_t legacyDualVal = 1u) {
+    if (multiPresent) return multiVal != 0u;
+    if (legacyDualPresent) return legacyDualVal != 0u;
+    return true;
+}
+
 inline bool dual_display_enabled(bool present, uint32_t value) {
-    return !present || value != 0u;
+    return multi_display_enabled(present, value);
 }
 
 inline bool fb_metal_ws_blocks(bool metalWsPresent, bool m6On) {
@@ -47,19 +54,29 @@ inline bool fb_metal_ws_blocks(bool metalWsPresent, bool m6On) {
 }
 
 // Secondary GarnetFramebuffer boot-arg gate:
-// - garnet-dual-display=0 disables secondary FB unless legacy garnet-m6=1 is set.
-// - Explicit garnet-metal-ws=1 blocks secondary FB unless explicit garnet-m6=1 or
-//   explicit garnet-dual-display=1 is also passed (default-ON absent garnet-dual-display
-//   does NOT neutralize explicit garnet-metal-ws=1).
+// - garnet-multi-display=0 (or legacy garnet-dual-display=0 when garnet-multi-display
+//   is absent) disables secondary FBs unless legacy garnet-m6=1 is set.
+// - Explicit garnet-metal-ws=1 blocks secondary FBs unless explicit garnet-m6=1 or
+//   explicit garnet-multi-display=1 / garnet-dual-display=1 is also passed.
+inline bool fb_secondary_blocked_multi(bool multiPresent, uint32_t multiVal,
+                                       bool legacyDualPresent, uint32_t legacyDualVal,
+                                       bool mwsPresent, uint32_t mwsVal,
+                                       bool m6Present, uint32_t m6Val) {
+    const bool m6Explicit = m6_on(m6Present, m6Val);
+    if (!multi_display_enabled(multiPresent, multiVal, legacyDualPresent, legacyDualVal) && !m6Explicit) {
+        return true;
+    }
+    const bool explicitMultiOverride = m6Explicit ||
+                                       (multiPresent && multiVal == 1u) ||
+                                       (!multiPresent && legacyDualPresent && legacyDualVal == 1u);
+    return fb_metal_ws_blocks(mwsPresent && metal_ws_on(mwsPresent, mwsVal), explicitMultiOverride);
+}
+
 inline bool fb_secondary_blocked(bool dualPresent, uint32_t dualVal,
                                  bool mwsPresent, uint32_t mwsVal,
                                  bool m6Present, uint32_t m6Val) {
-    const bool m6Explicit = m6_on(m6Present, m6Val);
-    if (!dual_display_enabled(dualPresent, dualVal) && !m6Explicit) {
-        return true;
-    }
-    const bool explicitDualOverride = m6Explicit || (dualPresent && dualVal == 1u);
-    return fb_metal_ws_blocks(mwsPresent && metal_ws_on(mwsPresent, mwsVal), explicitDualOverride);
+    return fb_secondary_blocked_multi(false, 1u, dualPresent, dualVal,
+                                      mwsPresent, mwsVal, m6Present, m6Val);
 }
 
 // ---- GarnetMetalOps validation and capability routing ----
@@ -397,6 +414,37 @@ inline uint32_t fb_snap_for_index_ops(const GarnetDispOps *ops,
     return GARNET_DSV_OK;
 }
 
+inline FbStartVerdict fb_start_state_verdict(bool auxOn, bool metalWsBlocks,
+                                             bool providerIsNub, bool layoutOk,
+                                             uint32_t opsVerdict,
+                                             const GarnetDispOps *ops,
+                                             uint32_t providerIndex,
+                                             bool hasStateFn,
+                                             const GarnetDispState *state,
+                                             int legacySnapRc,
+                                             uint32_t legacySnapVerdict) {
+    if (!auxOn) return kFbStartAuxOff;
+    if (metalWsBlocks) return kFbStartMetalWs;
+    if (!providerIsNub) return kFbStartNotNub;
+    if (!layoutOk) return kFbStartLayout;
+    if (opsVerdict != GARNET_DOV_OK) return kFbStartOps;
+    if (hasStateFn) {
+        if (!state || state->abi != GARNET_DISP_STATE_ABI || providerIndex == 0u) {
+            return kFbStartSnapshot;
+        }
+        if (state->online != 0u) {
+            return (fb_snap_for_index_ops(ops, &state->snap, providerIndex) == GARNET_DSV_OK)
+                       ? kFbStartOk
+                       : kFbStartSnapshot;
+        }
+        return (state->offlineAperPhys != 0ull && state->offlineAperLen != 0ull)
+                   ? kFbStartOk
+                   : kFbStartSnapshot;
+    }
+    if (legacySnapRc != 0 || legacySnapVerdict != GARNET_DSV_OK) return kFbStartSnapshot;
+    return kFbStartOk;
+}
+
 inline uint32_t fb_snap_for_index(const GarnetDispSnap *snap, uint32_t providerIndex) {
     const uint32_t v = garnetdisp_snap_valid(snap);
     if (v != GARNET_DSV_OK) return v;
@@ -484,12 +532,34 @@ inline bool fb_aperture(const GarnetDispSnap *snap, int32_t aperture, FbAperture
     return true;
 }
 
+inline bool fb_state_aperture(const GarnetDispState *st, int32_t aperture, FbAperture *out) {
+    if (!st || !out || aperture != 0) return false;
+    if (st->online != 0u) {
+        return fb_aperture(&st->snap, aperture, out);
+    }
+    if (st->offlineAperPhys == 0ull || st->offlineAperLen == 0ull) return false;
+    out->phys = st->offlineAperPhys;
+    out->len = st->offlineAperLen;
+    return true;
+}
+
+constexpr uint32_t fb_state_mode_count(bool online) {
+    return online ? 1u : 0u;
+}
+
 constexpr uint32_t kFbAttrEnable       = 0x656E6162u; // 'enab'
 constexpr uint32_t kFbAttrCheckEnable  = 0x63656E61u; // 'cena'
+constexpr uint32_t kFbAttrChanged      = 0x63686E67u; // 'chng'
 constexpr uint32_t kFbAttrFlags        = 0x666C6773u; // 'flgs'
 constexpr uint32_t kFbAttrHLDDC        = 0x68646463u; // 'hddc'
 constexpr uint32_t kFbAttrHWCursor     = 0x63727372u; // 'crsr'
 constexpr uint32_t kFbAttrPower        = 0x706F7772u; // 'powr'
+constexpr uint32_t kFbIrqConnect       = 0x64636920u; // 'dci '
+
+constexpr uint32_t kFbGammaWidthBits   = 16u;
+constexpr uint32_t kFbGammaEntryCount  = 256u;
+constexpr uint32_t kFbGammaHeaderBytes = 0u;
+constexpr uint32_t kFbGammaScaleOneQ16 = 0x10000u;
 
 enum FbAttrAction : uint32_t {
     kFbAttrSuper       = 0u,
@@ -517,6 +587,30 @@ inline FbAttrAction fb_connection_attr(int32_t connectIndex, uint32_t attr,
     }
 }
 
+inline FbAttrAction fb_connection_attr_state(int32_t connectIndex, uint32_t attr,
+                                             bool online, uint32_t edidLen,
+                                             uint64_t *value) {
+    if (connectIndex != 0) return kFbAttrUnsupported;
+    switch (attr) {
+    case kFbAttrEnable:
+    case kFbAttrCheckEnable:
+        if (!value) return kFbAttrUnsupported;
+        *value = online ? 1u : 0u;
+        return kFbAttrHandled;
+    case kFbAttrChanged:
+        if (value) *value = 0u;
+        return kFbAttrHandled;
+    case kFbAttrFlags:
+        if (!value) return kFbAttrUnsupported;
+        *value = 0u;
+        return kFbAttrHandled;
+    case kFbAttrHLDDC:
+        return (online && edidLen != 0u) ? kFbAttrHandled : kFbAttrUnsupported;
+    default:
+        return kFbAttrSuper;
+    }
+}
+
 inline FbAttrAction fb_attr(uint32_t attr, uint64_t *value) {
     if (attr == kFbAttrHWCursor) {
         if (!value) return kFbAttrUnsupported;
@@ -536,6 +630,10 @@ inline uint32_t fb_effective_power(uint32_t fbPowerState, uint32_t connPower) {
 
 inline bool fb_has_ddc(int32_t connectIndex, uint32_t edidLen) {
     return connectIndex == 0 && edidLen >= 128u;
+}
+
+inline bool fb_has_ddc_state(int32_t connectIndex, bool online, uint32_t edidLen) {
+    return connectIndex == 0 && online && edidLen >= 128u;
 }
 
 inline bool fb_ddc_block(const GarnetDispSnap *snap, int32_t connectIndex,

@@ -514,6 +514,22 @@ void test_default_boot_clocks_and_snapshot(Suite &s) {
             gPmfw.hardmin_clk_order[1] == kClkDppclk,
             "smu_dal_set_display_clocks raises DISPCLK (clk 6) before DPPCLK (clk 7)");
 
+    // 2b. Per-OTG multi-head clock floor: lower-clock OTG0 must never undercut higher-clock OTG2.
+    amdgpu::smu_dal_reset_pipe_display_clocks();
+    afterSet = Decoded{};
+    rc = amdgpu::smu_dal_set_pipe_display_clocks(gPmfw.dev, 2u, 624000u, 612000u, 0u, 0u, &afterSet);
+    s.check(rc == kIOReturnSuccess && gPmfw.hardmin_disp == 624u && gPmfw.hardmin_dpp == 612u,
+            "smu_dal_set_pipe_display_clocks sets OTG2 4K60 floor (624/612 MHz)");
+    afterSet = Decoded{};
+    rc = amdgpu::smu_dal_set_pipe_display_clocks(gPmfw.dev, 0u, 309000u, 303000u, 0u, 0u, &afterSet);
+    s.check(rc == kIOReturnSuccess && gPmfw.hardmin_disp == 624u && gPmfw.hardmin_dpp == 612u,
+            "OTG0 2560x1600 modeset cannot lower SMU hard-min below active OTG2 4K60 floor");
+    amdgpu::smu_dal_clear_pipe_display_clocks(2u);
+    rc = amdgpu::smu_dal_set_pipe_display_clocks(gPmfw.dev, 0u, 309000u, 303000u, 0u, 0u, &afterSet);
+    s.check(rc == kIOReturnSuccess && gPmfw.hardmin_disp == 309u && gPmfw.hardmin_dpp == 303u,
+            "clearing OTG2 floor lets OTG0 relax DISPCLK/DPPCLK cleanly");
+    amdgpu::smu_dal_reset_pipe_display_clocks();
+
     // 3. Read-only clock snapshot succeeds without garnet-dmcub-fw=1 whenever SMU is online.
     ClockSnapshot snap{};
     const uint32_t timer_reg = 0x34c0u + kDchubTimerOffset;

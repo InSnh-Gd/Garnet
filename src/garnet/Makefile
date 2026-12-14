@@ -113,6 +113,7 @@ DCN_CPP_SRCS := \
 	src/dcn/dcn_dmub_handoff.cpp \
 	src/dcn/dcn_dmub_telemetry.cpp \
 	src/dcn/dcn_multihead.cpp \
+	src/dcn/dcn41_multihead_dml.cpp \
 	src/dcn/dcn_hdmi_modeset.cpp \
 	src/dcn/dcn_secondary_plane.cpp \
 	src/dcn/dcn41_hdmi_auto.cpp \

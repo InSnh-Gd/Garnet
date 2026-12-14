@@ -750,6 +750,327 @@ void test_cold_start_primary_plane_bringup() {
 	       "cold-start primary synthesizes HUBP0 VM_APER_LO/HI from vram_start + BAR0 limit");
 	expect(r.observedDetCur == 14u && r.observedEarliestMc == cfg.buffers.mcA,
 	       "cold-start primary verifies DET segments and earliest in-use console MC address");
+	expect((r.observedHubpCntl & kHubpUnderflowClear) == 0u &&
+	       mock.regs[MockPlaneHw::key(2u, kSeg2Dpg0Control)] == 0u,
+	       "HUBP underflow clear bit is pulsed (not left set) and DPG is disabled before live underflow check");
+}
+
+struct TimingProfile {
+	const char *name;
+	uint32_t width;
+	uint32_t height;
+	uint32_t hTotal;
+	uint32_t vTotal;
+	uint32_t hBlankStart;
+	uint32_t hBlankEnd;
+	uint32_t vBlankStart;
+	uint32_t vBlankEnd;
+	uint32_t pixelClockKhz;
+	uint32_t pipe;
+	uint32_t otg;
+	uint32_t detSegs;
+	uint32_t dchubRefKhz;
+	int32_t  planeDepth;
+};
+
+rdna4secplane::BringupConfig makeProfileConfig(const TimingProfile &p) {
+	rdna4secplane::BringupConfig cfg = makeValidConfig(p.pipe, p.otg);
+	cfg.width = p.width;
+	cfg.height = p.height;
+	cfg.pitchPx = rdna4secplane::aligned_pitch_px(p.width);
+	cfg.hTotal = p.hTotal;
+	cfg.vTotal = p.vTotal;
+	cfg.hBlankStart = p.hBlankStart;
+	cfg.hBlankEnd = p.hBlankEnd;
+	cfg.vBlankStart = p.vBlankStart;
+	cfg.vBlankEnd = p.vBlankEnd;
+	cfg.pixelClockKhz = p.pixelClockKhz;
+	cfg.dchubRefClkKhz = p.dchubRefKhz;
+	cfg.plannedDetSegs = p.detSegs;
+	cfg.planeDepth = p.planeDepth;
+	const uint64_t frameBytes =
+	    (static_cast<uint64_t>(cfg.pitchPx) * 4ULL * static_cast<uint64_t>(cfg.height) + 0xFFFFULL) & ~0xFFFFULL;
+	cfg.buffers.frameBytes = frameBytes;
+	cfg.buffers.mcA = cfg.buffers.vramMcBase + 0x04000000ULL;
+	cfg.buffers.mcB = cfg.buffers.mcA + frameBytes;
+	return cfg;
+}
+
+void buildDmlRegsForProfile(const TimingProfile &p,
+                            rdna4dml::PipeHubpRegs &hubp,
+                            rdna4det::HubpTtuTiming &ttu) {
+	hubp = rdna4dml::PipeHubpRegs {};
+	ttu = rdna4det::HubpTtuTiming {};
+	const uint32_t refKhz = p.dchubRefKhz ? p.dchubRefKhz : 50000u;
+	const uint32_t perLine = static_cast<uint32_t>(
+	    (static_cast<uint64_t>(p.hTotal) * refKhz) / p.pixelClockKhz);
+	const uint32_t reqsPerLine = (p.width + 63u) / 64u;
+	const uint32_t refPerReq = static_cast<uint32_t>(
+	    ((static_cast<uint64_t>(p.hTotal) * refKhz) << 10) /
+	    (static_cast<uint64_t>(p.pixelClockKhz) * reqsPerLine));
+
+	hubp.valid = true;
+	hubp.plane1BaseAddress = 0x12u;
+	hubp.drqExpansionMode = 0u; // 32 KiB chunk
+	hubp.prqExpansionMode = 1u;
+	hubp.mrqExpansionMode = 1u;
+	hubp.crqExpansionMode = 1u;
+	hubp.chunkSize = 4u;          // 32 KiB pixel chunk
+	hubp.minChunkSize = 0u;
+	hubp.dpteGroupSize = 2u;      // 4 KiB dPTE group
+	hubp.mpteGroupSize = 1u;
+	hubp.swathHeight = 0u;        // linear 1-line swath
+	hubp.pteRowHeightLinear = 3u;
+	hubp.refcycHBlankEnd = static_cast<uint32_t>((static_cast<uint64_t>(p.hBlankEnd) * refKhz) / p.pixelClockKhz);
+	hubp.dlgVBlankEnd = p.vBlankEnd;
+	hubp.minDstYNextStart = (p.height + 4u) << 2; // U16.2
+	hubp.refcycPerHTotal = static_cast<uint32_t>(((static_cast<uint64_t>(p.hTotal) * refKhz) << 8) / p.pixelClockKhz);
+	hubp.refcycXAfterScaler = 12u;
+	hubp.dstYAfterScaler = 1u;
+	hubp.refFreqToPixFreq = static_cast<uint32_t>((static_cast<uint64_t>(refKhz) << 19) / p.pixelClockKhz);
+	hubp.dstYPrefetch = 48u;             // 12.0 lines in U6.2
+	hubp.vratioPrefetch = 0x000a0000u;   // 1.25 in U3.19
+	hubp.vratioPrefetchC = 0u;
+	hubp.dstYPerVmVblank = 8u;
+	hubp.dstYPerRowVblank = 12u;
+	hubp.refcycPerPteGroupVblankL = 320u;
+	hubp.refcycPerMetaChunkVblankL = 0u;
+	hubp.dstYPerVmFlip = 4u;
+	hubp.dstYPerRowFlip = 8u;
+	hubp.refcycPerPteGroupFlipL = 160u;
+	hubp.refcycPerMetaChunkFlipL = 0u;
+	hubp.dstYPerPteRowNomL = 64u;
+	hubp.refcycPerPteGroupNomL = 640u;
+	hubp.dstYPerMetaRowNomL = 0u;
+	hubp.refcycPerMetaChunkNomL = 0u;
+	hubp.refcycPerLineDeliveryPreL = (perLine > 4u) ? (perLine - 2u) : perLine;
+	hubp.refcycPerLineDeliveryPreC = 0u;
+	hubp.refcycPerLineDeliveryL = perLine;
+	hubp.refcycPerLineDeliveryC = 0u;
+	hubp.dstYDeltaDrqLimit = 0x7fffu;
+	hubp.minTtuVblank = perLine * 2u;
+	hubp.qosLevelFlip = 14u;
+
+	ttu.qosLevelLowWm = 0u;
+	ttu.qosLevelHighWm = (perLine * 4u > 0x3fffu) ? 0x3fffu : (perLine * 4u);
+	ttu.refcycPerReqDelivery = refPerReq;
+	ttu.qosLevelFixed = 8u;
+	ttu.qosRampDisable = false;
+	ttu.refcycPerReqDeliveryPre = (refPerReq > 8u) ? (refPerReq - 8u) : refPerReq;
+}
+
+void test_dml21_and_fallback_across_profiles() {
+	using namespace rdna4secplane;
+
+	static const TimingProfile kProfiles[] = {
+		{ "3840x2160@60-8b",  3840u, 2160u, 4400u, 2250u, 4016u, 384u, 2242u, 82u, 594000u, 2u, 2u, 10u, 50000u, 0 },
+		{ "2560x1440@120-10b", 2560u, 1440u, 2720u, 1525u, 2640u,  80u, 1517u, 77u, 497750u, 1u, 1u,  6u, 50000u, 1 },
+		{ "1920x1080@60-8b",  1920u, 1080u, 2200u, 1125u, 2112u, 192u, 1121u, 41u, 148500u, 3u, 3u,  2u, 24000u, 0 },
+		{ "2560x1600@60-10b", 2560u, 1600u, 2720u, 1646u, 2640u,  80u, 1640u, 40u, 268627u, 2u, 1u,  5u, 50000u, 1 },
+	};
+
+	for (const TimingProfile &prof : kProfiles) {
+		const uint32_t hb = prof.pipe * kSeg2HubpStride;
+		const uint32_t db = prof.pipe * kSeg2DppStride;
+		const uint32_t wantFmt = (prof.planeDepth == 1) ? 10u : 8u;
+
+		// A. DML 2.1 solved path.
+		{
+			MockPlaneHw mock;
+			mock.init(prof.pipe, prof.otg, /*primaryPipe=*/0u, /*detPri=*/10u, /*detSec=*/prof.detSegs);
+			BringupConfig cfg = makeProfileConfig(prof);
+			rdna4dml::PipeHubpRegs dmlHubp {};
+			rdna4det::HubpTtuTiming dmlTtu {};
+			buildDmlRegsForProfile(prof, dmlHubp, dmlTtu);
+			cfg.dmlHubp = &dmlHubp;
+			cfg.dmlTtu = &dmlTtu;
+
+			const BringupResult r = bringup_secondary_plane(mock.hw(), cfg);
+			expect(r.status == Status::Ok && !r.rolledBack && r.observedDetCur == prof.detSegs,
+			       "DML 2.1 secondary bringup succeeds across generic timing profiles");
+			expect(mock.deniedWrites == 0u && mock.hazardTouches == 0u && mock.gatedDppReads == 0u,
+			       "DML 2.1 secondary bringup stays allowlisted, hazard-free, and clock-safe");
+
+			// Pixel format (8-bit vs 10-bit) + CNVC alpha LUT + HUBPRET crossbar + plane1Base.
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2Hubp0SurfConfig + hb)] == wantFmt &&
+			       mock.regs[MockPlaneHw::key(2u, kSeg2Cnvc0PixFmt + db)] == wantFmt,
+			       "HUBP and CNVC pixel format match planeDepth (8=ARGB8888, 10=ARGB2101010)");
+			const uint32_t alphaLut = mock.regs[MockPlaneHw::key(2u, kSeg2Cnvc0Alpha2BitLut + db)];
+			expect(prof.planeDepth == 1 ? (alphaLut == 0xffaa5500u) : (alphaLut == 0u),
+			       "10-bit planeDepth programs CNVC 2-bit alpha LUT while 8-bit leaves it untouched");
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpRet0Control + hb)] ==
+			           (0x00e40000u | ((dmlHubp.plane1BaseAddress << 4) & rdna4modeset::kHubpRetPlane1BaseMask)),
+			       "HUBPRET_CONTROL preserves ARGB crossbar and applies DML plane1BaseAddress");
+
+			// DML 2.1 REQ_SIZE_CONFIG, EXP_MODE, DLG (24.8 REFCYC_PER_HTOTAL, 0x0651/0x0652), FLIP/NOM, TTU.
+			const uint32_t wantReqCfg =
+			    (dmlHubp.swathHeight & 0x7u) | ((dmlHubp.pteRowHeightLinear & 0x7u) << 4) |
+			    ((dmlHubp.chunkSize & 0x7u) << 8) | ((dmlHubp.minChunkSize & 0x3u) << 11) |
+			    ((dmlHubp.dpteGroupSize & 0x7u) << 20) | ((dmlHubp.mpteGroupSize & 0x7u) << 24);
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2Hubp0ReqSizeCfg + hb)] == wantReqCfg,
+			       "REQ_SIZE_CONFIG matches DML 2.1 output rather than hardcoded constant");
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0ExpMode + hb)] == 0x54u,
+			       "EXP_MODE matches DML 2.1 expansion settings");
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0DstDim + hb)] == dmlHubp.refcycPerHTotal &&
+			       dmlHubp.refcycPerHTotal ==
+			           (((static_cast<uint64_t>(prof.hTotal) * prof.dchubRefKhz) << 8) / prof.pixelClockKhz),
+			       "DST_DIMENSIONS (0x063d) carries exact 24.8 fixed-point REFCYC_PER_HTOTAL");
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0Blank1 + hb)] == dmlHubp.minDstYNextStart &&
+			       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0Blank1 + hb)] > 1u,
+			       "BLANK_OFFSET_1 programs DML 2.1 minDstYNextStart");
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0PerLinePre + hb)] == dmlHubp.refcycPerLineDeliveryPreL &&
+			       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0PerLine + hb)] == dmlHubp.refcycPerLineDeliveryL,
+			       "PER_LINE_DELIVERY_PRE (0x0651) and PER_LINE_DELIVERY (0x0652) match DML 2.1");
+			expect(mock.regs[MockPlaneHw::key(2u, rdna4modeset::kSeg2HubpReq0Flip0 + hb)] ==
+			           (dmlHubp.dstYPerVmFlip | (dmlHubp.dstYPerRowFlip << 8)) &&
+			       mock.regs[MockPlaneHw::key(2u, rdna4modeset::kSeg2HubpReq0Nom0 + hb)] == dmlHubp.dstYPerPteRowNomL,
+			       "FLIP and NOM DLG registers are programmed from DML 2.1");
+			const uint32_t gTtu = mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0GlobalTtu + hb)];
+			expect((gTtu >> 28) == 14u && (gTtu & 0x00ffffffu) == dmlHubp.minTtuVblank,
+			       "GLOBAL_TTU_CNTL programs QOS_LEVEL_FLIP=14 and DML minTtuVblank");
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0TtuQosWm + hb)] ==
+			           (dmlTtu.qosLevelLowWm | (dmlTtu.qosLevelHighWm << 16)) &&
+			       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0SurfTtu0 + hb)] ==
+			           (dmlTtu.refcycPerReqDelivery | (dmlTtu.qosLevelFixed << 24)) &&
+			       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0SurfTtu1 + hb)] == dmlTtu.refcycPerReqDeliveryPre,
+			       "TTU_QOS_WM and SURF0_TTU_CNTL0/1 programmed via rdna4det::program_hubp_ttu");
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2Dscl0SclMode + db)] == 0u &&
+			       mock.regs[MockPlaneHw::key(2u, kSeg2Dscl0RecoutSize + db)] == ((prof.height << 16) | prof.width) &&
+			       mock.regs[MockPlaneHw::key(2u, kSeg2Dscl0LbMemCtrl + db)] == rdna4modeset::kDsclLbMemoryCtrlDefault,
+			       "DSCL unity bypass configured cleanly via programDsclUnityBypass");
+		}
+
+		// B. Timing-derived fallback path (dmlHubp == nullptr, dmlTtu == nullptr).
+		{
+			MockPlaneHw mock;
+			mock.init(prof.pipe, prof.otg, /*primaryPipe=*/0u, /*detPri=*/10u, /*detSec=*/prof.detSegs);
+			BringupConfig cfg = makeProfileConfig(prof);
+			cfg.dmlHubp = nullptr;
+			cfg.dmlTtu = nullptr;
+
+			const BringupResult r = bringup_secondary_plane(mock.hw(), cfg);
+			expect(r.status == Status::Ok && !r.rolledBack,
+			       "timing-derived fallback secondary bringup succeeds across generic profiles");
+			expect(mock.deniedWrites == 0u && mock.hazardTouches == 0u && mock.gatedDppReads == 0u,
+			       "fallback secondary bringup stays allowlisted, hazard-free, and clock-safe");
+
+			const uint32_t effRef = prof.dchubRefKhz ? prof.dchubRefKhz : 50000u;
+			const uint32_t wantRefHTotal = static_cast<uint32_t>(
+			    ((static_cast<uint64_t>(prof.hTotal) * effRef) << 8) / prof.pixelClockKhz);
+			const uint32_t wantPerLine = static_cast<uint32_t>(
+			    (static_cast<uint64_t>(prof.hTotal) * effRef) / prof.pixelClockKhz);
+			const uint32_t reqsPerLine = (prof.width + 63u) / 64u;
+			const uint32_t wantRefPerReq = static_cast<uint32_t>(
+			    ((static_cast<uint64_t>(prof.hTotal) * effRef) << 10) /
+			    (static_cast<uint64_t>(prof.pixelClockKhz) * reqsPerLine));
+			const uint32_t wantHighWm = (wantPerLine * 4u > 0x3fffu) ? 0x3fffu : (wantPerLine * 4u);
+
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2Hubp0ReqSizeCfg + hb)] == rdna4modeset::kConservativeReqSizeCfg,
+			       "fallback uses conservative REQ_SIZE_CONFIG on reset HUBP");
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0ExpMode + hb)] == 0x56u,
+			       "fallback programs 4x DRQ expansion matching 8 KiB chunk");
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0DstDim + hb)] == wantRefHTotal,
+			       "fallback DST_DIMENSIONS (0x063d) carries 24.8 fixed-point << 8 scaling");
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0Blank1 + hb)] == ((prof.height << 2) & 0x3ffffu),
+			       "fallback BLANK_OFFSET_1 derives U16.2 min_dst_y_next_start from height");
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0PerLinePre + hb)] == wantPerLine &&
+			       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0PerLine + hb)] == wantPerLine,
+			       "fallback programs 0x0651 and 0x0652 per-line delivery cycles");
+			const uint32_t gTtu = mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0GlobalTtu + hb)];
+			expect((gTtu >> 28) == 14u && (gTtu & 0x00ffffffu) == wantPerLine,
+			       "fallback GLOBAL_TTU_CNTL sets QOS_LEVEL_FLIP=14 and timing-derived minTtuVblank");
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0TtuQosWm + hb)] == (wantHighWm << 16) &&
+			       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0SurfTtu0 + hb)] == (wantRefPerReq | (8u << 24)) &&
+			       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0SurfTtu1 + hb)] == wantRefPerReq,
+			       "fallback programs timing-derived TTU watermarks and request delivery cycles");
+			expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpRet0Control + hb)] == 0x00e40000u,
+			       "fallback preserves ARGB crossbar in HUBPRET_CONTROL");
+		}
+	}
+
+	// Fail-closed validation: invalid planeDepth and out-of-range plannedDetSegs rejected before MMIO.
+	{
+		MockPlaneHw mock;
+		mock.init(1u, 1u);
+		BringupConfig badDepth = makeValidConfig(1u, 1u);
+		badDepth.planeDepth = 2;
+		expect(bringup_secondary_plane(mock.hw(), badDepth).status == Status::InvalidArgs && mock.writes.empty(),
+		       "invalid planeDepth=2 rejected before any MMIO write");
+		badDepth.planeDepth = -1;
+		expect(bringup_secondary_plane(mock.hw(), badDepth).status == Status::InvalidArgs && mock.writes.empty(),
+		       "invalid planeDepth=-1 rejected before any MMIO write");
+
+		BringupConfig badDet = makeValidConfig(1u, 1u);
+		badDet.plannedDetSegs = 0u;
+		expect(bringup_secondary_plane(mock.hw(), badDet).status == Status::InvalidArgs && mock.writes.empty(),
+		       "plannedDetSegs=0 rejected before any MMIO write");
+		badDet.plannedDetSegs = rdna4det::kHardwareCrbBudgetSegs + 1u;
+		expect(bringup_secondary_plane(mock.hw(), badDet).status == Status::InvalidArgs && mock.writes.empty(),
+		       "plannedDetSegs > CRB budget rejected before any MMIO write");
+	}
+
+	// dmlHubp != nullptr with dmlTtu == nullptr must still program timing-derived fallback TTU.
+	{
+		const TimingProfile &prof = kProfiles[0]; // 3840x2160@60 on pipe 2
+		const uint32_t hb = prof.pipe * kSeg2HubpStride;
+		MockPlaneHw mock;
+		mock.init(prof.pipe, prof.otg, /*primaryPipe=*/0u, /*detPri=*/10u, /*detSec=*/prof.detSegs);
+		BringupConfig cfg = makeProfileConfig(prof);
+		rdna4dml::PipeHubpRegs dmlHubp {};
+		rdna4det::HubpTtuTiming unusedTtu {};
+		buildDmlRegsForProfile(prof, dmlHubp, unusedTtu);
+		cfg.dmlHubp = &dmlHubp;
+		cfg.dmlTtu = nullptr;
+
+		const BringupResult r = bringup_secondary_plane(mock.hw(), cfg);
+		expect(r.status == Status::Ok && !r.rolledBack,
+		       "dmlHubp without dmlTtu succeeds and populates timing-derived fallback TTU");
+		const uint32_t wantPerLine = static_cast<uint32_t>(
+		    (static_cast<uint64_t>(prof.hTotal) * prof.dchubRefKhz) / prof.pixelClockKhz);
+		const uint32_t reqsPerLine = (prof.width + 63u) / 64u;
+		const uint32_t wantRefPerReq = static_cast<uint32_t>(
+		    ((static_cast<uint64_t>(prof.hTotal) * prof.dchubRefKhz) << 10) /
+		    (static_cast<uint64_t>(prof.pixelClockKhz) * reqsPerLine));
+		expect(mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0TtuQosWm + hb)] == ((wantPerLine * 4u) << 16) &&
+		       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0SurfTtu0 + hb)] == (wantRefPerReq | (8u << 24)) &&
+		       mock.regs[MockPlaneHw::key(2u, kSeg2HubpReq0SurfTtu1 + hb)] == wantRefPerReq,
+		       "dmlHubp != nullptr && dmlTtu == nullptr never leaves TTU registers at 0");
+	}
+
+	// HUBP_VREADY_AT_OR_AFTER_VSYNC (bit 8 of DCHUBP_CNTL) must match live OTG global sync
+	// and be preserved through both unblank and post-DPG underflow-clear writes.
+	{
+		const TimingProfile &prof = kProfiles[0]; // vBlankEnd = 82, hTotal = 4400
+		const uint32_t ob = prof.otg * kSeg2OtgStride;
+
+		// Case 1: vStartup = 40 <= vBlankEnd (82) -> vreadyAfterVsync == true -> bit 8 SET.
+		{
+			MockPlaneHw mock;
+			mock.init(prof.pipe, prof.otg, /*primaryPipe=*/0u, /*detPri=*/10u, /*detSec=*/prof.detSegs);
+			mock.regs[MockPlaneHw::key(2u, rdna4modeset::kSeg2Otg0VStartup + ob)] = 40u;
+			mock.regs[MockPlaneHw::key(2u, rdna4modeset::kSeg2Otg0VUpdate + ob)] = (100u << 16) | 200u;
+			mock.regs[MockPlaneHw::key(2u, rdna4modeset::kSeg2Otg0VReady + ob)] = 300u;
+			const BringupResult r = bringup_secondary_plane(mock.hw(), makeProfileConfig(prof));
+			expect(r.status == Status::Ok &&
+			       (r.observedHubpCntl & kHubpVreadyAtOrAfterBit) != 0u &&
+			       ((r.observedHubpCntl & kHubpVtgSelMask) >> kHubpVtgSelShift) == prof.otg,
+			       "vreadyAfterVsync=true sets and preserves DCHUBP_CNTL bit 8 after post-DPG clear");
+		}
+
+		// Case 2: vStartup = 90 > vBlankEnd (82) with linesDelta = 0 -> vreadyAfterVsync == false -> bit 8 CLEAR.
+		{
+			MockPlaneHw mock;
+			mock.init(prof.pipe, prof.otg, /*primaryPipe=*/0u, /*detPri=*/10u, /*detSec=*/prof.detSegs);
+			mock.regs[MockPlaneHw::key(2u, rdna4modeset::kSeg2Otg0VStartup + ob)] = 90u;
+			mock.regs[MockPlaneHw::key(2u, rdna4modeset::kSeg2Otg0VUpdate + ob)] = (100u << 16) | 200u;
+			mock.regs[MockPlaneHw::key(2u, rdna4modeset::kSeg2Otg0VReady + ob)] = 300u;
+			const BringupResult r = bringup_secondary_plane(mock.hw(), makeProfileConfig(prof));
+			expect(r.status == Status::Ok &&
+			       (r.observedHubpCntl & kHubpVreadyAtOrAfterBit) == 0u &&
+			       ((r.observedHubpCntl & kHubpVtgSelMask) >> kHubpVtgSelShift) == prof.otg,
+			       "vreadyAfterVsync=false clears DCHUBP_CNTL bit 8 while keeping VTG_SEL");
+		}
+	}
 }
 
 } // namespace
@@ -763,6 +1084,7 @@ int main() {
 	test_flip_and_blank();
 	test_power_domain_ip_request_rmw();
 	test_cold_start_primary_plane_bringup();
+	test_dml21_and_fallback_across_profiles();
 	std::printf("dcn_secondary_plane_test: %d checks, %d failed\n", gChecks, gFailed);
 	return gFailed ? 1 : 0;
 }

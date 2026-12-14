@@ -7,6 +7,7 @@
 #include "dcn41_fams2_pure.h"
 #include "dcn41_regs.h"
 #include "dcn_secondary_plane.h"
+#include "GarnetDisplayNub.hpp"
 #include "GarnetPrimaryFramebuffer.hpp"
 
 namespace rdna4dcn {
@@ -494,9 +495,6 @@ static void scan_watchdog_loop(uint32_t targetGen) {
 		} else if (rdna4scan::idle_expired(now_ns(), gScan.lastActivityNs)) {
 			restoreReason = "idle watchdog: 5 s without scanout activity";
 		}
-		if (restoreReason != nullptr) {
-			gScan.wdRestores += 1ULL;
-		}
 
 		recoverVupdateAckUnderTxn(gScan.otg, vupdateStalled);
 		IOLockUnlock(mtx);
@@ -509,6 +507,16 @@ static void scan_watchdog_loop(uint32_t targetGen) {
 					break;
 				}
 				continue;
+			}
+			IOLockLock(mtx);
+			const bool stillOwned = gScan.acquired && (gScan.gen == targetGen) && !gScan.restoring;
+			if (stillOwned) {
+				gScan.wdRestores += 1ULL;
+			}
+			IOLockUnlock(mtx);
+			if (!stillOwned) {
+				exclTxn.release();
+				break;
 			}
 			RDNA4LOG("rdna4scan: watchdog triggering console restore: %s", restoreReason);
 			(void)scan_restore(restoreReason, false, targetGen, nullptr);
@@ -824,19 +832,16 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 		scan_read_geom_pipe(queryHubp, &geom);
 	}
 
-	uint32_t qFlags = 0u;
-	if (queryOtg < DCN41_NUM_PIPES) {
-		qFlags |= RDNA4N_SCANQ_LIT;
-	}
+	const bool dpmsBlanked = garnet_primary_fb_dpms_blanked();
+	const bool geomOk = (queryOtg < DCN41_NUM_PIPES && queryHubp < DCN41_NUM_PIPES &&
+	                     geom_check(geom.w, geom.h, geom.pitchPx, geom.fmt, geom.sw, geom.dcc) == kGeomOk);
+	uint32_t qFlags = query_lit_flags(queryOtg < DCN41_NUM_PIPES, dpmsBlanked, geomOk,
+	                                  RDNA4N_SCANQ_LIT, RDNA4N_SCANQ_GEOM_OK);
 	if (amdgpu::native_s1b_state().gate == rdna4native::kGateOn) {
 		qFlags |= RDNA4N_SCANQ_NATIVE;
 	}
 	if (gScan.acquired) {
 		qFlags |= RDNA4N_SCANQ_ACQUIRED;
-	}
-	if (queryOtg < DCN41_NUM_PIPES && queryHubp < DCN41_NUM_PIPES &&
-	    geom_check(geom.w, geom.h, geom.pitchPx, geom.fmt, geom.sw, geom.dcc) == kGeomOk) {
-		qFlags |= RDNA4N_SCANQ_GEOM_OK;
 	}
 
 	struct dcn41_otg_timing rawTiming {};
@@ -905,14 +910,25 @@ uint32_t scanQuery(struct rdna4n_scan_query *o) {
 
 	IOLockUnlock(mtx);
 
-	// Check secondary displays outside gScan.lock (querySecondaryPlane takes gSecPlaneLock).
+	// Check secondary displays outside gScan.lock (querySecondaryPlane takes gSecPlaneLock;
+	// displayGeometryForIndex takes leaf gNubLock). Fall back to the online nub snapshot so
+	// DUAL_ACTIVE / DUAL_SAME_GEOM stay accurate even during transient plane teardown/modesets.
 	const uint32_t priW = geom.w ? geom.w : o->h_active;
 	const uint32_t priH = geom.h ? geom.h : o->v_active;
 	for (uint32_t idx = 1u; idx <= GARNET_DISP_INDEX_MAX; ++idx) {
 		SecondaryPlaneInfo sec {};
-		if (!querySecondaryPlane(idx, &sec) || !sec.active) continue;
+		uint32_t secW = 0u, secH = 0u;
+		bool secOnline = false;
+		if (querySecondaryPlane(idx, &sec) && sec.active) {
+			secOnline = true;
+			secW = sec.width;
+			secH = sec.height;
+		} else if (GarnetDisplayNub::displayGeometryForIndex(idx, &secW, &secH)) {
+			secOnline = true;
+		}
+		if (!secOnline) continue;
 		o->flags |= RDNA4N_SCANQ_DUAL_ACTIVE;
-		if (dual_same_geom(priW, priH, sec.active, sec.width, sec.height)) {
+		if (dual_same_geom(priW, priH, true, secW, secH)) {
 			o->flags |= RDNA4N_SCANQ_DUAL_SAME_GEOM;
 		}
 	}
@@ -934,7 +950,8 @@ uint32_t scanAcquire(uint64_t replyOut[2], uint32_t sessionId) {
 	if (acquire_transition_busy(txn.ok, displayTransitionBusy())) {
 		return kBusy;
 	}
-	if (!gDcn.armed || amdgpu::native_s1b_state().gate != rdna4native::kGateOn) {
+	if (!gDcn.armed || amdgpu::native_s1b_state().gate != rdna4native::kGateOn ||
+	    garnet_primary_fb_dpms_blanked()) {
 		return kNotReady;
 	}
 	IOLock *mtx = scan_lock();
@@ -1607,14 +1624,27 @@ static void scan_shutdown_under_txn() {
 	if (gScan.lock != nullptr) {
 		uint64_t res[2] = { 1ULL, 0ULL };
 		(void)scan_restore("kext stop", true, 0u, res);
-		for (uint32_t ms = 0u; ms < 2000u && __atomic_load_n(&gScan.watchdogAlive, __ATOMIC_ACQUIRE) != 0u; ++ms) {
-			IOSleep(1);
-		}
-		if (__atomic_load_n(&gScan.watchdogAlive, __ATOMIC_ACQUIRE) != 0u) {
-			RDNA4LOG("rdna4scan: kext stop: watchdog still active after 2 s");
-		}
 	}
-	while (__atomic_load_n(&gScan.watchdogAlive, __ATOMIC_ACQUIRE) != 0u) {
+	for (uint32_t ms = 0u; ms < 2000u && __atomic_load_n(&gScan.watchdogAlive, __ATOMIC_ACQUIRE) != 0u; ++ms) {
+		IOSleep(1);
+	}
+	if (__atomic_load_n(&gScan.watchdogAlive, __ATOMIC_ACQUIRE) != 0u) {
+		RDNA4LOG("rdna4scan: kext stop: watchdog still active after 2 s");
+	}
+}
+
+void scanQuiesceForShutdown() {
+	// Fence scan_watchdog_loop without taking a display lease or touching HUBP MMIO
+	// so S5/restart teardown cannot block on lease contention or race PCI quiesce.
+	if (IOLock *mtx = gScan.lock) {
+		IOLockLock(mtx);
+		gScan.acquired = false;
+		gScan.restoring = false;
+		gScan.wantRestore = false;
+		++gScan.gen;
+		IOLockUnlock(mtx);
+	}
+	for (uint32_t ms = 0u; ms < 500u && __atomic_load_n(&gScan.watchdogAlive, __ATOMIC_ACQUIRE) != 0u; ++ms) {
 		IOSleep(1);
 	}
 }

@@ -609,6 +609,79 @@ void test_multidisplay_hotplug_and_format_transitions(Suite &s) {
             "sim step 7: primary 8-bpc downgrade strips RGhA/l10r and preserves 1:1 bounds across 1080p..5K");
 }
 
+void test_secondary_geometry_isolation(Suite &s) {
+    // 1. Active secondary plane takes precedence over snapshot.
+    const rdna4_agdc_sec_geom gActive = rdna4_agdc_resolve_secondary_geom(
+        1, 3840u, 2160u, 1, 1920u, 1080u, 594000000ull, 4400u, 2250u);
+    s.check(gActive.has_geom == 1u && gActive.w == 3840u && gActive.h == 2160u &&
+            gActive.pixel_clock == 594000000ull && gActive.h_total == 4400u && gActive.v_total == 2250u,
+            "secondary geom prefers active plane over snapshot");
+
+    // 2. Transiently inactive plane with online nub snapshot preserves secondary geometry
+    // (never falls back to primary's dimensions during mode switch teardown).
+    const rdna4_agdc_sec_geom gSnap = rdna4_agdc_resolve_secondary_geom(
+        0, 0u, 0u, 1, 1920u, 1080u, 148500000ull, 2200u, 1125u);
+    s.check(gSnap.has_geom == 1u && gSnap.w == 1920u && gSnap.h == 1080u &&
+            gSnap.pixel_clock == 148500000ull && gSnap.h_total == 2200u && gSnap.v_total == 1125u,
+            "secondary geom falls back to online nub snapshot when plane is transiently inactive");
+
+    rdna4_agdc_timing ltOnline {};
+    rdna4_agdc_secondary_link_timing(&gSnap, &ltOnline);
+    s.check(ltOnline.w == 1920u && ltOnline.h == 1080u &&
+            ltOnline.h_blank == 280u && ltOnline.v_blank == 45u &&
+            ltOnline.pixel_clock == 148500000ull,
+            "secondary link timing preserves online snapshot width/height/blanking/pixclk");
+
+    // Custom tight blanking clamps sync offsets cleanly inside h_blank/v_blank.
+    const rdna4_agdc_sec_geom gTight = rdna4_agdc_resolve_secondary_geom(
+        0, 0u, 0u, 1, 2560u, 1440u, 241500000ull, 2640u, 1481u);
+    rdna4_agdc_timing ltTight {};
+    rdna4_agdc_secondary_link_timing(&gTight, &ltTight);
+    s.check(ltTight.w == 2560u && ltTight.h == 1440u &&
+            ltTight.h_blank == 80u && ltTight.v_blank == 41u &&
+            ltTight.h_sync_off + ltTight.h_sync_w <= ltTight.h_blank &&
+            ltTight.v_sync_off + ltTight.v_sync_w <= ltTight.v_blank &&
+            ltTight.pixel_clock == 241500000ull,
+            "secondary link timing clamps sync parameters within reduced blanking");
+
+    // 3. Offline secondary slot resolves to zero geometry (never primary's dimensions).
+    const rdna4_agdc_sec_geom gOffline = rdna4_agdc_resolve_secondary_geom(
+        0, 0u, 0u, 0, 0u, 0u, 0ull, 0u, 0u);
+    s.check(gOffline.has_geom == 0u && gOffline.w == 0u && gOffline.h == 0u,
+            "offline secondary slot reports has_geom=0 without leaking primary geometry");
+
+    rdna4_agdc_timing ltOffline {};
+    ltOffline.w = 2560u;
+    ltOffline.h = 1600u;
+    rdna4_agdc_secondary_link_timing(&gOffline, &ltOffline);
+    rdna4_agdc_port_state psOff {};
+    psOff.valid = 1u;
+    psOff.connected = 0u;
+    uint8_t lc[RDNA4_AGDC_LINK_CONFIG_LEN] {};
+    s.check(ltOffline.w == 0u && ltOffline.h == 0u && ltOffline.pixel_clock == 0ull &&
+            rdna4_agdc_fill_link_config_ex(lc, sizeof(lc), 1u, &ltOffline, &psOff) == 0 &&
+            rdna4_agdc_rd32(lc, 0x44u) == 0u && rdna4_agdc_rd32(lc, 0x54u) == 0u &&
+            rdna4_agdc_rd32(lc, 0xacu) == RDNA4_AGDC_STREAM_RELEASED,
+            "offline secondary 0x921 link config zeroes dimensions and reports STREAM_RELEASED");
+
+    // 4. Offline secondary 0x711 leaves IB and SCALER zeroed (count=0) while keeping GAMMA valid.
+    uint8_t pc[RDNA4_AGDC_PIPELINE_CAPS_LEN] {};
+    rdna4_le32(pc, 0x04u, RDNA4_AGDC_SCALER_TYPE);
+    s.check(rdna4_agdc_fill_pipeline_caps_ex(pc, sizeof(pc), 0u, 0u, RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8) == 0 &&
+            rdna4_agdc_rd32(pc, 0x08u) == 0u && rdna4_agdc_rd32(pc, 0x34u) == 0u && rdna4_agdc_rd32(pc, 0x30u) == 0u,
+            "offline secondary 0x711 SCALER returns count=0 instead of primary bounds");
+
+    rdna4_le32(pc, 0x04u, RDNA4_AGDC_IB_TYPE);
+    s.check(rdna4_agdc_fill_pipeline_caps_ex(pc, sizeof(pc), 0u, 0u, RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8) == 0 &&
+            rdna4_agdc_rd32(pc, 0x08u) == 0u && rdna4_agdc_rd32(pc, 0x1cu) == 0u && rdna4_agdc_rd32(pc, 0x18u) == 0u,
+            "offline secondary 0x711 IB returns count=0 instead of primary bounds");
+
+    rdna4_le32(pc, 0x04u, RDNA4_AGDC_GAMMA_TYPE);
+    s.check(rdna4_agdc_fill_pipeline_caps_ex(pc, sizeof(pc), 0u, 0u, RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8) == 0 &&
+            rdna4_agdc_rd32(pc, 0x08u) == 1u && rdna4_agdc_rd64(pc, 0x34u) == RDNA4_AGDC_GAMMA_ENTRY_COUNT,
+            "offline secondary 0x711 GAMMA keeps 256-entry LUT advertisement intact");
+}
+
 } // namespace
 
 int main() {
@@ -617,6 +690,7 @@ int main() {
     test_dynamic_runtime_resolution(s);
     test_native_flow_ordering(s);
     test_multidisplay_hotplug_and_format_transitions(s);
+    test_secondary_geometry_isolation(s);
     std::printf("native_agdc_test: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;
 }

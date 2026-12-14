@@ -1,24 +1,44 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Garnet Contributors.
 //
-// GarnetDisplayNub.cpp: Dynamic ABI 3 secondary display nub lifecycle and
-// GarnetDispOps platform-function provider.
+// GarnetDisplayNub.cpp: Persistent ABI 3 secondary display nub lifecycle,
+// IOFBDependentID/Index publication, PM passthrough, DCN gamma forwarding,
+// and async connect-change ('dci ') dispatch for cold boot and hotplug.
 #include "GarnetDisplayNub.hpp"
 #include "GarnetDriver.hpp"
+#include "GarnetPrimaryFramebuffer.hpp"
 #include "garnet_version.h"
 #include "amd/amdgpu_log.h"
+#include "amd/native_disp.h"
 #include "amd/native_edid_map_pure.h"
+#include "amd/native_s1c.h"
+#include "dcn/dcn.hpp"
+#include "dcn/dcn41_gamma_hw.hpp"
+#include "dcn/dcn41_hdmi_auto.h"
+#include "dcn/dcn_hdmi_modeset.h"
+#include "dcn/dcn_scanout_mt.h"
 #include "dcn/dcn_secondary_plane.h"
+#include "dcn/dcn_secondary_plane_pure.h"
+#include "dcn/garnet_display_lease.h"
+#include "dcn/primary_fb_pure.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IORegistryEntry.h>
+#include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+#include <kern/thread_call.h>
 #include <libkern/OSAtomic.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 
 #define NUBLOG(fmt, ...) AMDGPU_LOG("dispnub", fmt, ##__VA_ARGS__)
@@ -31,6 +51,15 @@ namespace {
 IOLock *gNubLock = nullptr;
 GarnetDisplayNub *gNubs[GARNET_DISP_INDEX_MAX] {};
 volatile uint32_t gPublishedCount = 0u;
+volatile uint32_t gSlotCapacity = 1u;
+
+// Clean 2-state PM passthrough: state 1 outputs kIOPMPowerOn so child
+// IOFramebuffer's inputPowerRequirement (kIOPMPowerOn) is satisfied immediately
+// without pinning child power states or deadlocking PMHaltWorker on shutdown.
+IOPMPowerState gNubPowerStates[2] = {
+	{ kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+	{ kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+};
 
 void ensure_nub_lock() {
 	if (gNubLock) return;
@@ -41,7 +70,9 @@ void ensure_nub_lock() {
 void recount_published_locked() {
 	uint32_t cnt = 0u;
 	for (uint32_t i = 0u; i < GARNET_DISP_INDEX_MAX; ++i) {
-		if (gNubs[i] != nullptr) ++cnt;
+		if (gNubs[i] != nullptr && gNubs[i]->getProperty("Garnet,Online") == kOSBooleanTrue) {
+			++cnt;
+		}
 	}
 	__atomic_store_n(&gPublishedCount, cnt, __ATOMIC_RELEASE);
 }
@@ -55,6 +86,174 @@ bool nub_owned_locked(const void *raw, uint32_t *indexOut) {
 		}
 	}
 	return false;
+}
+
+thread_call_t gConnectNotifyCall = nullptr;
+volatile uint32_t gConnectNotifyPendingMask = 0u;
+
+void schedule_connect_notify_async(uint32_t slotIndex, thread_call_func_t fn) {
+	if (slotIndex < 1u || slotIndex > GARNET_DISP_INDEX_MAX || !fn) return;
+	thread_call_t call = __atomic_load_n(&gConnectNotifyCall, __ATOMIC_ACQUIRE);
+	if (!call) {
+		thread_call_t created = thread_call_allocate(fn, nullptr);
+		if (!created) return;
+		if (!OSCompareAndSwapPtr(nullptr, created, &gConnectNotifyCall)) {
+			thread_call_free(created);
+		}
+		call = __atomic_load_n(&gConnectNotifyCall, __ATOMIC_ACQUIRE);
+	}
+	if (!call) return;
+	(void)__atomic_fetch_or(&gConnectNotifyPendingMask, 1u << (slotIndex - 1u), __ATOMIC_ACQ_REL);
+	(void)thread_call_enter(call);
+}
+
+IOReturn gamma_status_to_ioreturn(dcn41_gamma_status_t st) {
+	switch (st) {
+	case DCN41_GAMMA_OK:
+	case DCN41_GAMMA_ERR_HW_UNAVAILABLE:
+		return kIOReturnSuccess;
+	case DCN41_GAMMA_ERR_NULL:
+	case DCN41_GAMMA_ERR_BAD_PIPE:
+	case DCN41_GAMMA_ERR_BAD_CHANNELS:
+	case DCN41_GAMMA_ERR_BAD_COUNT:
+	case DCN41_GAMMA_ERR_BAD_WIDTH:
+		return kIOReturnBadArgument;
+	case DCN41_GAMMA_ERR_HDR10_LOCKED:
+		return kIOReturnNotPermitted;
+	case DCN41_GAMMA_ERR_QUIESCED:
+		return kIOReturnNotReady;
+	default:
+		return kIOReturnIOError;
+	}
+}
+
+static_assert(sizeof(IODetailedTimingInformationV2) == 160u,
+              "IODetailedTimingInformationV2 size drift");
+static_assert(sizeof(IODisplayTimingRangeV2) == 312u,
+              "IODisplayTimingRangeV2 size drift");
+static_assert(sizeof(IODisplayScalerInformation) == 48u,
+              "IODisplayScalerInformation size drift");
+static_assert(__builtin_offsetof(IOFBDisplayModeDescription, timingInfo.detailedInfo.v2) == 44u,
+              "IOFBDisplayModeDescription detailedInfo.v2 offset drift");
+
+constexpr size_t kSecV2MaxStretchOff = 150u;
+constexpr size_t kSecV2MaxShrinkOff  = 152u;
+constexpr size_t kSecModeDescV2Off   = __builtin_offsetof(IOFBDisplayModeDescription, timingInfo.detailedInfo.v2);
+
+rdna4fbprimary::DetailedTimingCandidate sec_candidate_from_v2(const IODetailedTimingInformationV2 &v2) {
+	rdna4fbprimary::DetailedTimingCandidate c {};
+	c.modeId                    = v2.__reservedA[0];
+	c.appleTimingId             = v2.__reservedA[1];
+	c.horizontalScaledInset     = v2.horizontalScaledInset;
+	c.verticalScaledInset       = v2.verticalScaledInset;
+	c.scalerFlags               = v2.scalerFlags;
+	c.horizontalScaled          = v2.horizontalScaled;
+	c.verticalScaled            = v2.verticalScaled;
+	c.signalConfig              = v2.signalConfig;
+	c.signalLevels              = v2.signalLevels;
+	c.pixelClockHz              = v2.pixelClock;
+	c.minPixelClockHz           = v2.minPixelClock;
+	c.maxPixelClockHz           = v2.maxPixelClock;
+	c.hActive                   = v2.horizontalActive;
+	c.hBlank                    = v2.horizontalBlanking;
+	c.hSyncOffset               = v2.horizontalSyncOffset;
+	c.hSyncWidth                = v2.horizontalSyncPulseWidth;
+	c.vActive                   = v2.verticalActive;
+	c.vBlank                    = v2.verticalBlanking;
+	c.vSyncOffset               = v2.verticalSyncOffset;
+	c.vSyncWidth                = v2.verticalSyncPulseWidth;
+	c.hSyncConfig               = v2.horizontalSyncConfig;
+	c.vSyncConfig               = v2.verticalSyncConfig;
+	c.numLinks                  = v2.numLinks;
+	c.verticalBlankingExtension = v2.verticalBlankingExtension;
+	c.pixelEncoding             = v2.pixelEncoding;
+	c.bitsPerColorComponent     = v2.bitsPerColorComponent;
+	c.colorimetry               = v2.colorimetry;
+	c.dynamicRange              = v2.dynamicRange;
+	c.dscCompressedBitsPerPixel = v2.dscCompressedBitsPerPixel;
+	c.dscSliceHeight            = v2.dscSliceHeight;
+	c.dscSliceWidth             = v2.dscSliceWidth;
+	const uint8_t *raw = reinterpret_cast<const uint8_t *>(&v2);
+	memcpy(&c.vBlankMaxStretch, raw + kSecV2MaxStretchOff, sizeof(c.vBlankMaxStretch));
+	memcpy(&c.vBlankMaxShrink, raw + kSecV2MaxShrinkOff, sizeof(c.vBlankMaxShrink));
+	return c;
+}
+
+void sec_fill_timing_range_v2(const rdna4fbprimary::TimingRangeV2Spec &s, IODisplayTimingRangeV2 *tr) {
+	bzero(tr, sizeof(*tr));
+	tr->version                        = s.version;
+	tr->minPixelClock                  = s.minPixelClock;
+	tr->maxPixelClock                  = s.maxPixelClock;
+	tr->maxPixelError                  = s.maxPixelError;
+	tr->supportedSyncFlags             = s.supportedSyncFlags;
+	tr->supportedSignalLevels          = s.supportedSignalLevels;
+	tr->supportedSignalConfigs         = s.supportedSignalConfigs;
+	tr->minFrameRate                   = s.minFrameRate;
+	tr->maxFrameRate                   = s.maxFrameRate;
+	tr->minLineRate                    = s.minLineRate;
+	tr->maxLineRate                    = s.maxLineRate;
+	tr->maxHorizontalTotal             = s.maxHorizontalTotal;
+	tr->maxVerticalTotal               = s.maxVerticalTotal;
+	tr->charSizeHorizontalActive       = s.charSizeHorizontalActive;
+	tr->charSizeHorizontalBlanking     = s.charSizeHorizontalBlanking;
+	tr->charSizeHorizontalSyncOffset   = s.charSizeHorizontalSyncOffset;
+	tr->charSizeHorizontalSyncPulse    = s.charSizeHorizontalSyncPulse;
+	tr->charSizeVerticalActive         = s.charSizeVerticalActive;
+	tr->charSizeVerticalBlanking       = s.charSizeVerticalBlanking;
+	tr->charSizeVerticalSyncOffset     = s.charSizeVerticalSyncOffset;
+	tr->charSizeVerticalSyncPulse      = s.charSizeVerticalSyncPulse;
+	tr->charSizeHorizontalBorderLeft   = s.charSizeHorizontalBorderLeft;
+	tr->charSizeHorizontalBorderRight  = s.charSizeHorizontalBorderRight;
+	tr->charSizeVerticalBorderTop      = s.charSizeVerticalBorderTop;
+	tr->charSizeVerticalBorderBottom   = s.charSizeVerticalBorderBottom;
+	tr->charSizeHorizontalTotal        = s.charSizeHorizontalTotal;
+	tr->charSizeVerticalTotal          = s.charSizeVerticalTotal;
+	tr->minHorizontalActiveClocks      = s.minHorizontalActiveClocks;
+	tr->maxHorizontalActiveClocks      = s.maxHorizontalActiveClocks;
+	tr->minHorizontalBlankingClocks    = s.minHorizontalBlankingClocks;
+	tr->maxHorizontalBlankingClocks    = s.maxHorizontalBlankingClocks;
+	tr->minHorizontalSyncOffsetClocks  = s.minHorizontalSyncOffsetClocks;
+	tr->maxHorizontalSyncOffsetClocks  = s.maxHorizontalSyncOffsetClocks;
+	tr->minHorizontalPulseWidthClocks  = s.minHorizontalPulseWidthClocks;
+	tr->maxHorizontalPulseWidthClocks  = s.maxHorizontalPulseWidthClocks;
+	tr->minVerticalActiveClocks        = s.minVerticalActiveClocks;
+	tr->maxVerticalActiveClocks        = s.maxVerticalActiveClocks;
+	tr->minVerticalBlankingClocks      = s.minVerticalBlankingClocks;
+	tr->maxVerticalBlankingClocks      = s.maxVerticalBlankingClocks;
+	tr->minVerticalSyncOffsetClocks    = s.minVerticalSyncOffsetClocks;
+	tr->maxVerticalSyncOffsetClocks    = s.maxVerticalSyncOffsetClocks;
+	tr->minVerticalPulseWidthClocks    = s.minVerticalPulseWidthClocks;
+	tr->maxVerticalPulseWidthClocks    = s.maxVerticalPulseWidthClocks;
+	tr->minHorizontalBorderLeft        = s.minHorizontalBorderLeft;
+	tr->maxHorizontalBorderLeft        = s.maxHorizontalBorderLeft;
+	tr->minHorizontalBorderRight       = s.minHorizontalBorderRight;
+	tr->maxHorizontalBorderRight       = s.maxHorizontalBorderRight;
+	tr->minVerticalBorderTop           = s.minVerticalBorderTop;
+	tr->maxVerticalBorderTop           = s.maxVerticalBorderTop;
+	tr->minVerticalBorderBottom        = s.minVerticalBorderBottom;
+	tr->maxVerticalBorderBottom        = s.maxVerticalBorderBottom;
+	tr->maxNumLinks                    = s.maxNumLinks;
+	tr->minLink0PixelClock             = s.minLink0PixelClock;
+	tr->maxLink0PixelClock             = s.maxLink0PixelClock;
+	tr->minLink1PixelClock             = s.minLink1PixelClock;
+	tr->maxLink1PixelClock             = s.maxLink1PixelClock;
+	tr->supportedPixelEncoding         = s.supportedPixelEncoding;
+	tr->supportedBitsPerColorComponent = s.supportedBitsPerColorComponent;
+	tr->supportedColorimetryModes      = s.supportedColorimetryModes;
+	tr->supportedDynamicRangeModes     = s.supportedDynamicRangeModes;
+	tr->maxBandwidth                   = s.maxBandwidth;
+	tr->dscMinSliceHeight              = s.dscMinSliceHeight;
+	tr->dscMaxSliceHeight              = s.dscMaxSliceHeight;
+	tr->dscMinSliceWidth               = s.dscMinSliceWidth;
+	tr->dscMaxSliceWidth               = s.dscMaxSliceWidth;
+	tr->dscMinSlicePerLine             = s.dscMinSlicePerLine;
+	tr->dscMaxSlicePerLine             = s.dscMaxSlicePerLine;
+	tr->dscMinBPC                      = s.dscMinBPC;
+	tr->dscMaxBPC                      = s.dscMaxBPC;
+	tr->dscMinBPP                      = s.dscMinBPP;
+	tr->dscMaxBPP                      = s.dscMaxBPP;
+	tr->dscVBR                         = s.dscVBR;
+	tr->dscBlockPredEnable             = s.dscBlockPredEnable;
 }
 
 } // namespace
@@ -74,22 +273,1044 @@ const GarnetDispOps GarnetDisplayNub::kDispOps = {
 	nullptr,
 };
 
+unsigned long GarnetDisplayNub::maxCapabilityForDomainState(IOPMPowerFlags domainState) {
+	return (domainState & kIOPMPowerOn) ? 1ul : 0ul;
+}
+
+unsigned long GarnetDisplayNub::initialPowerStateForDomainState(IOPMPowerFlags domainState) {
+	return (domainState & kIOPMPowerOn) ? 1ul : 0ul;
+}
+
+IOReturn GarnetDisplayNub::setPowerState(unsigned long, IOService *) {
+	return kIOPMAckImplied;
+}
+
+void GarnetDisplayNub::systemWillShutdown(IOOptionBits specifier) {
+	__atomic_store_n(&fStopping, 1u, __ATOMIC_SEQ_CST);
+	OSObject *dropTarget = nullptr;
+	if (gNubLock) {
+		IOLockLock(gNubLock);
+		fSnapValid = false;
+		fIrqEnabled = false;
+		fIrqPending = false;
+		fIrqProc = nullptr;
+		dropTarget = fIrqTarget;
+		fIrqTarget = nullptr;
+		fIrqRef = nullptr;
+		IOLockUnlock(gNubLock);
+	}
+	if (dropTarget) dropTarget->release();
+	super::systemWillShutdown(specifier);
+}
+
+void GarnetDisplayNub::connectNotifyCallback(void *, void *) {
+	const uint32_t mask = __atomic_exchange_n(&gConnectNotifyPendingMask, 0u, __ATOMIC_ACQ_REL);
+	if (mask == 0u || !gNubLock) return;
+	for (uint32_t i = 0u; i < GARNET_DISP_INDEX_MAX; ++i) {
+		if ((mask & (1u << i)) == 0u) continue;
+		GarnetDispIrqProc proc = nullptr;
+		OSObject *target = nullptr;
+		void *ref = nullptr;
+		IOLockLock(gNubLock);
+		GarnetDisplayNub *nub = gNubs[i];
+		if (nub && __atomic_load_n(&nub->fStopping, __ATOMIC_ACQUIRE) == 0u &&
+		    nub->fIrqEnabled && nub->fIrqProc && nub->fIrqTarget) {
+			proc = nub->fIrqProc;
+			target = nub->fIrqTarget;
+			target->retain();
+			ref = nub->fIrqRef;
+			nub->fIrqPending = false;
+		}
+		IOLockUnlock(gNubLock);
+		if (proc && target) {
+			proc(target, ref);
+			target->release();
+		}
+	}
+}
+
+void GarnetDisplayNub::dispatchConnectChange() {
+	if (!gNubLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) return;
+	bool shouldSchedule = false;
+	uint32_t slotIndex = 0u;
+	IOLockLock(gNubLock);
+	if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
+		if (fIrqEnabled && fIrqProc && fIrqTarget) {
+			fIrqPending = false;
+			shouldSchedule = true;
+			slotIndex = fSlotIndex;
+		} else {
+			fIrqPending = true;
+		}
+	}
+	IOLockUnlock(gNubLock);
+	if (shouldSchedule) {
+		schedule_connect_notify_async(slotIndex, &GarnetDisplayNub::connectNotifyCallback);
+	}
+}
+
+IOReturn GarnetDisplayNub::handleGammaRequest(const GarnetDispGammaReq *req) {
+	if (!req || !req->data) return kIOReturnBadArgument;
+	if (!gNubLock || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u ||
+	    garnet_primary_fb_transitions_blocked()) {
+		return kIOReturnSuccess;
+	}
+
+	GarnetDriver *owner = nullptr;
+	uint32_t pipe = 0xFFFFFFFFu;
+	bool online = false;
+	bool hdrLocked = false;
+	IOLockLock(gNubLock);
+	if (nub_owned_locked(this, nullptr) && fSnapValid && fOwner) {
+		online = true;
+		pipe = fSnap.otg;
+		hdrLocked = fHdrActive;
+		owner = fOwner;
+		owner->retain();
+	}
+	IOLockUnlock(gNubLock);
+	if (!online || !owner || pipe >= DCN41_NUM_PIPES) {
+		if (owner) owner->release();
+		return kIOReturnSuccess;
+	}
+	if (hdrLocked) {
+		owner->release();
+		return kIOReturnNotPermitted;
+	}
+
+	dcn41_gamma_status_t st = DCN41_GAMMA_ERR_HW_UNAVAILABLE;
+	if (req->kind == GARNET_DISP_GAMMA_TABLE) {
+		if (dcn41_gamma_validate_table(req->channelCount, req->dataCount, req->dataWidth, req->data) != DCN41_GAMMA_OK) {
+			owner->release();
+			return kIOReturnBadArgument;
+		}
+		if (rdna4dcn::bind(owner) == 0u) {
+			rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+			if (txn.ok) {
+				st = garnet::dcn::sharedDisplayGammaController().applyGammaTable(
+				    pipe, req->channelCount, req->dataCount, req->dataWidth, req->data, true);
+			}
+		}
+	} else if (req->kind == GARNET_DISP_GAMMA_CLUT) {
+		const uint32_t numEntries = req->dataCount;
+		const uint32_t index = req->clutIndex;
+		const bool byValue = (req->clutOptions & kSetCLUTByValue) != 0u;
+		const bool withLuma = (req->clutOptions & kSetCLUTWithLuminance) != 0u;
+		if (numEntries == 0u || numEntries > DCN41_GAMMA_CLUT_ENTRIES ||
+		    (!byValue && (index >= DCN41_GAMMA_CLUT_ENTRIES || numEntries > (DCN41_GAMMA_CLUT_ENTRIES - index)))) {
+			owner->release();
+			return kIOReturnBadArgument;
+		}
+		const auto *colors = static_cast<const IOColorEntry *>(req->data);
+		const dcn41_clut_entry_t *clutPtr = nullptr;
+		dcn41_clut_entry_t *staging = nullptr;
+		constexpr size_t kStagingBytes = sizeof(dcn41_clut_entry_t) * DCN41_GAMMA_CLUT_ENTRIES;
+		if (!byValue && !withLuma && index == 0u && numEntries == DCN41_GAMMA_CLUT_ENTRIES) {
+			clutPtr = reinterpret_cast<const dcn41_clut_entry_t *>(colors);
+		} else {
+			staging = static_cast<dcn41_clut_entry_t *>(IOMalloc(kStagingBytes));
+			if (!staging) {
+				owner->release();
+				return kIOReturnNoMemory;
+			}
+			for (uint32_t i = 0u; i < DCN41_GAMMA_CLUT_ENTRIES; ++i) {
+				const uint16_t ramp = static_cast<uint16_t>((i * 65535u) / (DCN41_GAMMA_CLUT_ENTRIES - 1u));
+				staging[i].index = static_cast<uint16_t>(i);
+				staging[i].red = ramp;
+				staging[i].green = ramp;
+				staging[i].blue = ramp;
+			}
+			for (uint32_t i = 0u; i < numEntries; ++i) {
+				const uint32_t dstIdx = byValue ? static_cast<uint32_t>(colors[i].index) : (index + i);
+				if (dstIdx >= DCN41_GAMMA_CLUT_ENTRIES) continue;
+				uint16_t r = colors[i].red;
+				uint16_t g = colors[i].green;
+				uint16_t b = colors[i].blue;
+				if (withLuma) {
+					const uint16_t y = static_cast<uint16_t>((54u * r + 183u * g + 19u * b + 128u) >> 8);
+					r = g = b = y;
+				}
+				staging[dstIdx].index = static_cast<uint16_t>(dstIdx);
+				staging[dstIdx].red = r;
+				staging[dstIdx].green = g;
+				staging[dstIdx].blue = b;
+			}
+			clutPtr = staging;
+		}
+		if (rdna4dcn::bind(owner) == 0u) {
+			rdna4_display_txn txn(rdna4peer::kLeaseLocalDisplay, getRegistryEntryID());
+			if (txn.ok) {
+				st = garnet::dcn::sharedDisplayGammaController().applyClut(
+				    pipe, clutPtr, DCN41_GAMMA_CLUT_ENTRIES);
+			}
+		}
+		if (staging) IOFree(staging, kStagingBytes);
+	} else {
+		owner->release();
+		return kIOReturnBadArgument;
+	}
+
+	owner->release();
+	return gamma_status_to_ioreturn(st);
+}
+
+IOReturn GarnetDisplayNub::handleIrqRequest(const GarnetDispIrqReg *reg) {
+	if (!reg || !gNubLock) return kIOReturnBadArgument;
+	OSObject *oldTarget = nullptr;
+	bool scheduleNow = false;
+	uint32_t slotIndex = 0u;
+
+	IOLockLock(gNubLock);
+	if (reg->action == 0u) {
+		fIrqEnabled = false;
+		fIrqPending = false;
+		fIrqProc = nullptr;
+		oldTarget = fIrqTarget;
+		fIrqTarget = nullptr;
+		fIrqRef = nullptr;
+	} else if (reg->action == 1u) {
+		oldTarget = fIrqTarget;
+		fIrqProc = reg->proc;
+		fIrqTarget = static_cast<OSObject *>(reg->target);
+		if (fIrqTarget) fIrqTarget->retain();
+		fIrqRef = reg->ref;
+		fIrqEnabled = (reg->enabled != 0u);
+		if (fIrqEnabled && fIrqPending && fIrqProc && fIrqTarget &&
+		    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
+			fIrqPending = false;
+			scheduleNow = true;
+			slotIndex = fSlotIndex;
+		}
+	} else if (reg->action == 2u) {
+		fIrqEnabled = (reg->enabled != 0u);
+		if (fIrqEnabled && fIrqPending && fIrqProc && fIrqTarget &&
+		    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u) {
+			fIrqPending = false;
+			scheduleNow = true;
+			slotIndex = fSlotIndex;
+		}
+	}
+	IOLockUnlock(gNubLock);
+
+	if (oldTarget) oldTarget->release();
+	if (scheduleNow) {
+		schedule_connect_notify_async(slotIndex, &GarnetDisplayNub::connectNotifyCallback);
+	}
+	return kIOReturnSuccess;
+}
+
+uint64_t GarnetDisplayNub::computeMaxPixelClockHzLocked() const {
+	if (fIsDp) {
+		if (fDpcdCaps.valid && fDpcdCaps.maxLinkRate >= 0x06u && fDpcdCaps.maxLaneCount > 0u) {
+			uint64_t maxPclk = rdna4modeset::maxSupportedPixelClockHz(
+			    fDpcdCaps, fMaxDispClkKhz, fMaxDppClkKhz,
+			    /*allowRetrain=*/true, /*allowDsc=*/false, /*allowOdm=*/false, /*allowUhbr=*/false);
+			if (maxPclk >= fSnap.pixHz) return maxPclk;
+		}
+		return fSnap.pixHz ? fSnap.pixHz : 600000000ULL;
+	}
+
+	uint64_t maxPclk = 600000000ULL;
+	rdna4fbprimary::hdmiNonFrlTimingLimits(
+	    fHdmiCaps.valid, fHdmiCaps.maxTmdsClockKhz, &maxPclk, nullptr);
+	if (rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady() &&
+	    fHdmiCaps.valid && fHdmiCaps.isHdmi && fHdmiCaps.hasHfVsdb &&
+	    fHdmiCaps.maxFrlRateCode > 0u) {
+		const uint8_t maxCode = (fHdmiCaps.maxFrlRateCode <= 6u) ? fHdmiCaps.maxFrlRateCode : 6u;
+		const rdna4hdmi::FrlRateSpec spec =
+		    rdna4hdmi::frl_rate_spec(rdna4hdmi::frl_rate_from_code(maxCode));
+		if (spec.effectivePayloadKbps > 0ULL) {
+			const uint64_t frlHz = (spec.effectivePayloadKbps / 24ULL) * 1000ULL;
+			if (frlHz > maxPclk) maxPclk = frlHz;
+		}
+	}
+	if (fMaxDispClkKhz > 0u) {
+		const uint64_t d = (static_cast<uint64_t>(fMaxDispClkKhz) * 1000ULL * 100ULL) / 105ULL;
+		if (d < maxPclk) maxPclk = d;
+	}
+	if (fMaxDppClkKhz > 0u) {
+		const uint64_t d = (static_cast<uint64_t>(fMaxDppClkKhz) * 1000ULL * 100ULL) / 103ULL;
+		if (d < maxPclk) maxPclk = d;
+	}
+	return (maxPclk >= fSnap.pixHz) ? maxPclk : fSnap.pixHz;
+}
+
+void GarnetDisplayNub::rebuildModesLocked(const rdna4dcn::SecondarySlotLinkInfo *linkInfo) {
+	if (!fModes) {
+		fModes = static_cast<rdna4fbprimary::ModeTable *>(IOMalloc(sizeof(rdna4fbprimary::ModeTable)));
+		if (!fModes) return;
+		bzero(fModes, sizeof(rdna4fbprimary::ModeTable));
+	}
+
+	uint32_t arg = 1u;
+	const bool fb30Arg = !PE_parse_boot_argn("garnet-fb30", &arg, sizeof(arg)) || arg != 0u;
+	arg = 1u;
+	fHdrAdvOn = !PE_parse_boot_argn("garnet-hdradv", &arg, sizeof(arg)) || arg != 0u;
+	arg = 1u;
+	fHdr10Gate = !PE_parse_boot_argn("garnet-hdr10", &arg, sizeof(arg)) || arg != 0u;
+	arg = 1u;
+	fSynthOn = rdna4fbprimary::synth_modes_enabled(
+	    PE_parse_boot_argn("garnet-synth-modes", &arg, sizeof(arg)), arg);
+	arg = 1u;
+	fScalerOn = rdna4fbprimary::scaler_enabled(
+	    PE_parse_boot_argn("garnet-scaler", &arg, sizeof(arg)), arg);
+	uint32_t bpcArg = 10u;
+	if (PE_parse_boot_argn("garnet-linkbpc", &bpcArg, sizeof(bpcArg))) {
+		fLinkBpcCap = (bpcArg >= 12u) ? 12u : ((bpcArg >= 10u) ? 10u : 8u);
+	} else {
+		fLinkBpcCap = 10u;
+	}
+	fAllow30Bit = fb30Arg;
+
+	if (linkInfo) {
+		fDpcdCaps = linkInfo->dpcd;
+		fHdmiCaps = linkInfo->hdmiCaps;
+		fMaxDispClkKhz = linkInfo->maxDispClkKhz;
+		fMaxDppClkKhz = linkInfo->maxDppClkKhz;
+		fLinkBpc = linkInfo->linkBpc ? linkInfo->linkBpc : 8u;
+		fHdrActive = linkInfo->hdrActive;
+	} else {
+		fDpcdCaps = rdna4aux::DpcdCaps {};
+		fHdmiCaps = rdna4hdmiauto::HdmiSinkCaps {};
+		if (!fIsDp && fSnap.edidLen >= rdna4edidmodes::BlockSize) {
+			(void)rdna4hdmiauto::parse_hdmi_cta_caps(fSnap.edid, fSnap.edidLen, &fHdmiCaps);
+		}
+	}
+
+	fCtaCaps = rdna4edidmodes::CtaColorCaps {};
+	if (fSnap.edidLen >= rdna4edidmodes::BlockSize) {
+		rdna4edidmodes::parseCtaColorCaps(fSnap.edid, fSnap.edidLen, &fCtaCaps);
+	}
+
+	const uint8_t sinkBpc = (fSnap.edidLen >= rdna4edidmodes::BlockSize)
+	                            ? rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen)
+	                            : 8u;
+	const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+	const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(true, fLinkBpc, colorCap);
+	const bool allowBuiltinHdr10 = rdna4fbprimary::allowBuiltinHdr10ForCaps(
+	    fHdrAdvOn, fHdr10Gate, fAllow30Bit, fCtaCaps, sinkBpc, effLinkBpc);
+	const uint64_t maxPixClkHz = computeMaxPixelClockHzLocked();
+	const uint64_t maxAperBytes = rdna4secplane::kMaxFrameBytes;
+
+	rdna4fbprimary::buildModeTable(
+	    fSnap.edidLen >= rdna4edidmodes::BlockSize ? fSnap.edid : nullptr,
+	    fSnap.edidLen,
+	    fSnap.w, fSnap.h, fSnap.pitchBytes,
+	    fModes,
+	    maxPixClkHz,
+	    /*sameSizeOnly=*/false,
+	    /*synthesizeRefreshSteps=*/fSynthOn,
+	    /*capToFramebuffer=*/true,
+	    /*maxApertureBytes=*/maxAperBytes,
+	    allowBuiltinHdr10,
+	    fScalerOn);
+
+	fCurrentMode = static_cast<int32_t>(fModes->activeModeId ? fModes->activeModeId : 1u);
+	fCurrentDepth = 0;
+}
+
+__attribute__((noinline))
+IOReturn GarnetDisplayNub::handleModeRequest(GarnetDispModeReq *req) {
+	if (!req || req->abi != GARNET_DISP_MODES_ABI || !gNubLock) return kIOReturnBadArgument;
+
+	switch (req->op) {
+	case GARNET_DISP_MODE_OP_COUNT: {
+		IOLockLock(gNubLock);
+		if (!nub_owned_locked(this, nullptr) || !fSnapValid || !fModes ||
+		    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+			req->outCount = 1u;
+			req->flags = 0u;
+			IOLockUnlock(gNubLock);
+			return kIOReturnSuccess;
+		}
+		const size_t cnt = rdna4fbprimary::displayModeCount(*fModes);
+		req->outCount = static_cast<uint32_t>(cnt ? cnt : 1u);
+		uint32_t caps = 0u;
+		if (fAllow30Bit) caps |= GARNET_DISP_CAP_ALLOW_30BIT;
+		if (fScalerOn) caps |= GARNET_DISP_CAP_SCALER;
+		if (fSnap.edidLen >= rdna4edidmodes::BlockSize) caps |= GARNET_DISP_CAP_TIMING_RANGE;
+		if (fHdrAdvOn && fHdr10Gate && fAllow30Bit && rdna4fbprimary::ctaHdr10Supported(fCtaCaps)) {
+			caps |= GARNET_DISP_CAP_HDR10;
+		}
+		req->flags = caps;
+		IOLockUnlock(gNubLock);
+		return kIOReturnSuccess;
+	}
+
+	case GARNET_DISP_MODE_OP_LIST: {
+		if (!req->buf || req->count == 0u) return kIOReturnBadArgument;
+		auto *dst = static_cast<int32_t *>(req->buf);
+		IOLockLock(gNubLock);
+		if (!nub_owned_locked(this, nullptr) || !fSnapValid || !fModes) {
+			dst[0] = 1;
+			req->outCount = 1u;
+			IOLockUnlock(gNubLock);
+			return kIOReturnSuccess;
+		}
+		const size_t copied = rdna4fbprimary::copyDisplayModeIds(*fModes, dst, req->count);
+		req->outCount = static_cast<uint32_t>(copied ? copied : 1u);
+		if (copied == 0u) dst[0] = 1;
+		IOLockUnlock(gNubLock);
+		return kIOReturnSuccess;
+	}
+
+	case GARNET_DISP_MODE_OP_INFO: {
+		if (!req->buf || req->bufLen < sizeof(GarnetDispModeInfo)) return kIOReturnBadArgument;
+		auto *out = static_cast<GarnetDispModeInfo *>(req->buf);
+		bzero(out, sizeof(*out));
+		IOLockLock(gNubLock);
+		if (!nub_owned_locked(this, nullptr)) {
+			IOLockUnlock(gNubLock);
+			return kIOReturnNotReady;
+		}
+		rdna4fbprimary::ModeInfoSummary s {};
+		const bool haveModes = (fModes != nullptr);
+		const bool online = fSnapValid && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u;
+		const bool ok = haveModes && rdna4fbprimary::modeInfoForId(*fModes, req->modeId, &s, fAllow30Bit);
+		IOLockUnlock(gNubLock);
+		if (!ok) {
+			if (!online && req->modeId == 1) {
+				out->nominalWidth  = 64u;
+				out->nominalHeight = 64u;
+				out->refresh1616   = 60u << 16;
+				out->maxDepthIndex = 0;
+				out->flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+				return kIOReturnSuccess;
+			}
+			return kIOReturnBadArgument;
+		}
+		out->nominalWidth  = s.nominalWidth;
+		out->nominalHeight = s.nominalHeight;
+		out->refresh1616   = s.refreshFixed16_16;
+		out->maxDepthIndex = static_cast<int32_t>(s.maxDepthIndex);
+		out->imageWidth    = s.imageWidthMm;
+		out->imageHeight   = s.imageHeightMm;
+		out->flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag |
+		                     kDisplayModeValidForHiResFlag | kDisplayModeAcceleratorBackedFlag;
+		if ((s.flags & 0x4u) != 0u) out->flags |= kDisplayModeDefaultFlag;
+		if ((s.flags & kDisplayModeNativeFlag) != 0u) out->flags |= kDisplayModeNativeFlag;
+		return kIOReturnSuccess;
+	}
+
+	case GARNET_DISP_MODE_OP_PIXEL: {
+		if (!req->buf || req->bufLen < sizeof(GarnetDispPixelInfo) || req->depth < 0) {
+			return kIOReturnBadArgument;
+		}
+		auto *out = static_cast<GarnetDispPixelInfo *>(req->buf);
+		bzero(out, sizeof(*out));
+		IOLockLock(gNubLock);
+		if (!nub_owned_locked(this, nullptr)) {
+			IOLockUnlock(gNubLock);
+			return kIOReturnNotReady;
+		}
+		rdna4fbprimary::PixelSpec spec {};
+		const bool haveModes = (fModes != nullptr);
+		const bool online = fSnapValid && __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u;
+		const bool ok = haveModes && rdna4fbprimary::pixelSpecForMode(
+		    *fModes, req->modeId, req->depth, req->aperture == kIOFBSystemAperture, &spec, fAllow30Bit);
+		IOLockUnlock(gNubLock);
+		if (!ok) {
+			if (!online && req->modeId == 1 && req->depth == 0 && req->aperture == kIOFBSystemAperture) {
+				out->bytesPerRow       = 256u;
+				out->bytesPerPlane     = 256u * 64u;
+				out->bitsPerPixel      = 32u;
+				out->pixelType         = kIORGBDirectPixels;
+				out->componentCount    = 3u;
+				out->bitsPerComponent  = 8u;
+				out->componentMasks[0] = 0x00FF0000u;
+				out->componentMasks[1] = 0x0000FF00u;
+				out->componentMasks[2] = 0x000000FFu;
+				out->flags             = DCN41_GAMMA_IOFB_PIXEL_FLAG;
+				out->activeWidth       = 64u;
+				out->activeHeight      = 64u;
+				static constexpr char kFmt32[] = "--------RRRRRRRRGGGGGGGGBBBBBBBB";
+				memcpy(out->pixelFormat, kFmt32, sizeof(kFmt32));
+				return kIOReturnSuccess;
+			}
+			return kIOReturnBadArgument;
+		}
+		out->bytesPerRow       = spec.bytesPerRow;
+		out->bytesPerPlane     = spec.bytesPerPlane;
+		out->bitsPerPixel      = spec.bitsPerPixel;
+		out->pixelType         = kIORGBDirectPixels;
+		out->componentCount    = spec.componentCount;
+		out->bitsPerComponent  = spec.bitsPerComponent;
+		out->componentMasks[0] = spec.componentMasks[0];
+		out->componentMasks[1] = spec.componentMasks[1];
+		out->componentMasks[2] = spec.componentMasks[2];
+		out->flags             = DCN41_GAMMA_IOFB_PIXEL_FLAG;
+		out->activeWidth       = spec.activeWidth;
+		out->activeHeight      = spec.activeHeight;
+		memcpy(out->pixelFormat, spec.pixelFormat, sizeof(out->pixelFormat));
+		return kIOReturnSuccess;
+	}
+
+	case GARNET_DISP_MODE_OP_CURRENT: {
+		IOLockLock(gNubLock);
+		if (!nub_owned_locked(this, nullptr) || !fSnapValid || !fModes) {
+			req->modeId = 1;
+			req->depth = 0;
+			req->value = 1ull;
+			IOLockUnlock(gNubLock);
+			return kIOReturnSuccess;
+		}
+		req->modeId = fCurrentMode;
+		req->depth = fCurrentDepth;
+		req->value = fModes->activeModeId ? fModes->activeModeId : 1ull;
+		IOLockUnlock(gNubLock);
+		return kIOReturnSuccess;
+	}
+
+	case GARNET_DISP_MODE_OP_SET: {
+		if (garnet_primary_fb_transitions_blocked()) return kIOReturnNotReady;
+		GarnetDriver *owner = nullptr;
+		rdna4edidmodes::DetailedTiming target {};
+		uint8_t edidCopy[256] {};
+		size_t edidLen = 0u;
+		uint32_t dispIdx = 0u;
+		uint8_t bpcCap = 10u;
+		bool wantHdr = false;
+		bool noOp = false;
+
+		IOLockLock(gNubLock);
+		if (!nub_owned_locked(this, &dispIdx) || !fSnapValid || !fModes || !fOwner ||
+		    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+			IOLockUnlock(gNubLock);
+			return kIOReturnNotReady;
+		}
+		if (req->depth != 0 && !(req->depth == 1 && fAllow30Bit)) {
+			IOLockUnlock(gNubLock);
+			return kIOReturnUnsupported;
+		}
+		if (!rdna4fbprimary::modeForId(*fModes, req->modeId, &target)) {
+			IOLockUnlock(gNubLock);
+			return kIOReturnBadArgument;
+		}
+		wantHdr = fHdrAdvOn && fHdr10Gate && fAllow30Bit &&
+		          rdna4fbprimary::modeIsHdr10(*fModes, req->modeId) &&
+		          rdna4fbprimary::ctaHdr10Supported(fCtaCaps);
+		if (req->modeId == fCurrentMode && req->depth == fCurrentDepth && wantHdr == fHdrActive) {
+			noOp = true;
+		} else {
+			owner = fOwner;
+			owner->retain();
+			bpcCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+			edidLen = fSnap.edidLen;
+			if (edidLen > sizeof(edidCopy)) edidLen = sizeof(edidCopy);
+			if (edidLen > 0u) memcpy(edidCopy, fSnap.edid, edidLen);
+		}
+		IOLockUnlock(gNubLock);
+
+		if (noOp) return kIOReturnSuccess;
+		if (!owner) return kIOReturnNotReady;
+
+		uint8_t newLinkBpc = 8u;
+		bool newHdrActive = false;
+		GarnetDispSnap newSnap {};
+		uint32_t newHTotal = 0u, newVTotal = 0u;
+		const bool ok = rdna4dcn::autoSecondarySwitchMode(
+		    owner, dispIdx, target, req->depth, wantHdr, bpcCap,
+		    edidCopy, edidLen, &newLinkBpc, &newHdrActive, &newSnap, &newHTotal, &newVTotal);
+		owner->release();
+		if (!ok) return kIOReturnUnsupported;
+
+		uint32_t updatedOtg = DCN41_NUM_PIPES;
+		bool didUpdate = false;
+		IOLockLock(gNubLock);
+		if (nub_owned_locked(this, nullptr) && fSnapValid && fModes) {
+			fCurrentMode = req->modeId;
+			fCurrentDepth = req->depth;
+			fLinkBpc = newLinkBpc;
+			fHdrActive = newHdrActive;
+			const uint32_t effHTotal = newHTotal ? newHTotal : (target.width + target.hBlank);
+			const uint32_t effVTotal = newVTotal ? newVTotal : (target.height + target.vBlank);
+			if (garnetdisp_snap_valid_dynamic(&newSnap) == GARNET_DSV_OK) {
+				fSnap = newSnap;
+			} else {
+				if (target.pixelClockHz > 0ULL) {
+					fSnap.pixHz = target.pixelClockHz;
+					const uint64_t totalPx =
+					    static_cast<uint64_t>(effHTotal) * static_cast<uint64_t>(effVTotal);
+					if (totalPx > 0ULL) {
+						fSnap.refresh1616 = static_cast<uint32_t>((target.pixelClockHz << 16) / totalPx);
+					}
+				}
+				if (target.width > 0u && target.height > 0u) {
+					fSnap.w = target.width;
+					fSnap.h = target.height;
+				}
+			}
+			if (effHTotal > 0u) fHTotal = effHTotal;
+			if (effVTotal > 0u) fVTotal = effVTotal;
+			fModes->consoleWidth = fSnap.w;
+			fModes->consoleHeight = fSnap.h;
+			fModes->consoleRowBytes = fSnap.pitchBytes;
+			updatedOtg = fSnap.otg;
+			didUpdate = true;
+			++fGeneration;
+		}
+		IOLockUnlock(gNubLock);
+		if (didUpdate) {
+			if (updatedOtg < DCN41_NUM_PIPES) {
+				rdna4dcn::vblInvalidateOtg(updatedOtg);
+			}
+			(void)rdna4disp_refresh_pipes();
+		}
+		return kIOReturnSuccess;
+	}
+
+	case GARNET_DISP_MODE_OP_TIMING: {
+		if (!req->buf || req->bufLen < sizeof(IOTimingInformation)) return kIOReturnBadArgument;
+		auto *info = static_cast<IOTimingInformation *>(req->buf);
+		bzero(info, sizeof(*info));
+
+		rdna4fbprimary::InstalledMode im {};
+		rdna4fbprimary::TimingSpec ts {};
+		rdna4fbprimary::BuiltinTimingWireInfo wire {};
+		bool isInstalled = false;
+		bool ok = false;
+
+		IOLockLock(gNubLock);
+		if (nub_owned_locked(this, nullptr) && fSnapValid && fModes) {
+			isInstalled = rdna4fbprimary::installedModeForId(*fModes, req->modeId, &im);
+			if (isInstalled) {
+				ok = true;
+			} else if (rdna4fbprimary::timingSpecForMode(*fModes, req->modeId, &ts)) {
+				const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen);
+				const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+				ok = rdna4fbprimary::builtinTimingWireInfoForMode(
+				    *fModes, req->modeId, sinkBpc, fLinkBpc, colorCap, true, fIsDp, &wire);
+			}
+		}
+		IOLockUnlock(gNubLock);
+		if (!ok) return kIOReturnBadArgument;
+
+		info->flags = kIODetailedTimingValid;
+		auto &d = info->detailedInfo.v2;
+		if (isInstalled) {
+			if (im.isScaled()) info->flags |= kIOScalingInfoValid;
+			info->appleTimingID         = im.appleTimingId ? im.appleTimingId : kIOTimingIDInvalid;
+			d.__reservedA[0]            = im.modeId;
+			d.__reservedA[1]            = im.appleTimingId;
+			d.scalerFlags               = im.scalerFlags;
+			d.horizontalScaled          = im.horizontalScaled;
+			d.verticalScaled            = im.verticalScaled;
+			d.signalConfig              = im.signalConfig;
+			d.signalLevels              = im.signalLevels;
+			d.pixelClock                = im.timing.pixelClockHz;
+			d.minPixelClock             = im.minPixelClockHz ? im.minPixelClockHz : im.timing.pixelClockHz;
+			d.maxPixelClock             = im.maxPixelClockHz ? im.maxPixelClockHz : im.timing.pixelClockHz;
+			d.horizontalActive          = im.timing.width;
+			d.horizontalBlanking        = im.timing.hBlank;
+			d.horizontalSyncOffset      = im.timing.hSyncOffset;
+			d.horizontalSyncPulseWidth  = im.timing.hSyncWidth;
+			d.verticalActive            = im.timing.height;
+			d.verticalBlanking          = im.timing.vBlank;
+			d.verticalSyncOffset        = im.timing.vSyncOffset;
+			d.verticalSyncPulseWidth    = im.timing.vSyncWidth;
+			d.horizontalSyncConfig      = im.timing.hPositive ? kIOSyncPositivePolarity : 0u;
+			d.verticalSyncConfig        = im.timing.vPositive ? kIOSyncPositivePolarity : 0u;
+			d.numLinks                  = im.numLinks ? im.numLinks : 1u;
+			d.verticalBlankingExtension = im.verticalBlankingExtension;
+			d.pixelEncoding             = im.color.pixelEncoding;
+			d.bitsPerColorComponent     = im.color.bitsPerColorComponent;
+			d.colorimetry               = im.color.colorimetry;
+			d.dynamicRange              = im.color.dynamicRange;
+			d.dscCompressedBitsPerPixel = im.dscCompressedBitsPerPixel;
+			d.dscSliceHeight            = im.dscSliceHeight;
+			d.dscSliceWidth             = im.dscSliceWidth;
+			uint8_t *rawDst = reinterpret_cast<uint8_t *>(&d);
+			memcpy(rawDst + kSecV2MaxStretchOff, &im.vBlankMaxStretch, sizeof(im.vBlankMaxStretch));
+			memcpy(rawDst + kSecV2MaxShrinkOff, &im.vBlankMaxShrink, sizeof(im.vBlankMaxShrink));
+			return kIOReturnSuccess;
+		}
+		info->appleTimingID        = kIOTimingIDInvalid;
+		d.signalConfig             = 0u;
+		d.pixelClock               = ts.pixelClockHz;
+		d.minPixelClock            = ts.pixelClockHz;
+		d.maxPixelClock            = ts.pixelClockHz;
+		d.horizontalActive         = ts.hActive;
+		d.horizontalBlanking       = ts.hBlank;
+		d.horizontalSyncOffset     = ts.hSyncOffset;
+		d.horizontalSyncPulseWidth = ts.hSyncWidth;
+		d.verticalActive           = ts.vActive;
+		d.verticalBlanking         = ts.vBlank;
+		d.verticalSyncOffset       = ts.vSyncOffset;
+		d.verticalSyncPulseWidth   = ts.vSyncWidth;
+		d.horizontalSyncConfig     = ts.hPositive ? kIOSyncPositivePolarity : 0u;
+		d.verticalSyncConfig       = ts.vPositive ? kIOSyncPositivePolarity : 0u;
+		d.numLinks                 = wire.numLinks;
+		d.pixelEncoding            = wire.color.pixelEncoding;
+		d.bitsPerColorComponent    = wire.color.bitsPerColorComponent;
+		d.colorimetry              = wire.color.colorimetry;
+		d.dynamicRange             = wire.color.dynamicRange;
+		return kIOReturnSuccess;
+	}
+
+	case GARNET_DISP_MODE_OP_VALIDATE: {
+		if (!req->buf) return kIOReturnBadArgument;
+		const bool isModeDesc = (req->bufLen == sizeof(IOFBDisplayModeDescription));
+		if (!isModeDesc && req->bufLen != sizeof(IODetailedTimingInformationV2)) {
+			return kIOReturnBadArgument;
+		}
+		uint8_t *v2Bytes = static_cast<uint8_t *>(req->buf) + (isModeDesc ? kSecModeDescV2Off : 0u);
+		IODetailedTimingInformationV2 v2Local {};
+		memcpy(&v2Local, v2Bytes, sizeof(v2Local));
+		const rdna4fbprimary::DetailedTimingCandidate cand = sec_candidate_from_v2(v2Local);
+
+		rdna4fbprimary::InstalledMode validated {};
+		bool ok = false;
+		bool allow30 = false;
+		uint32_t consW = 0u, consH = 0u;
+		uint16_t imgW = 0u, imgH = 0u;
+
+		IOLockLock(gNubLock);
+		if (nub_owned_locked(this, nullptr) && fSnapValid && fModes) {
+			const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen);
+			allow30 = fAllow30Bit;
+			const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(allow30, fLinkBpcCap);
+			const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && allow30;
+			const uint64_t maxPclk = computeMaxPixelClockHzLocked();
+			const rdna4fbprimary::TimingRangeCaps trCaps =
+			    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, 0ull, allowHdr10);
+			rdna4fbprimary::DetailedTimingValidationCaps vcaps {};
+			vcaps.maxPixelClockHz        = trCaps.maxPixelClockHz;
+			vcaps.maxApertureBytes       = rdna4secplane::kMaxFrameBytes;
+			vcaps.consoleWidth           = fModes->consoleWidth;
+			vcaps.consoleHeight          = fModes->consoleHeight;
+			vcaps.consoleRowBytes        = fModes->consoleRowBytes;
+			vcaps.limits                 = fModes->list.limits;
+			vcaps.supportedPixelEncoding = trCaps.supportedPixelEncoding;
+			vcaps.supportedBpc           = trCaps.supportedBitsPerColorComponent;
+			vcaps.supportedColorimetry   = trCaps.supportedColorimetryModes;
+			vcaps.supportedDynamicRange  = trCaps.supportedDynamicRangeModes;
+			vcaps.allow30Bit             = allow30;
+			vcaps.dscSupported           = false;
+			vcaps.allowScaledModes       = fModes->allowScaledModes;
+			vcaps.smallBar               = false;
+			ok = rdna4fbprimary::validateDetailedTimingCandidate(cand, vcaps, &validated);
+			consW = fModes->consoleWidth;
+			consH = fModes->consoleHeight;
+			imgW  = fModes->imageWidthMm;
+			imgH  = fModes->imageHeightMm;
+		}
+		IOLockUnlock(gNubLock);
+		if (!ok) return kIOReturnUnsupported;
+
+		if (v2Local.minPixelClock == 0ull) v2Local.minPixelClock = validated.minPixelClockHz;
+		if (v2Local.maxPixelClock == 0ull) v2Local.maxPixelClock = validated.maxPixelClockHz;
+		if (v2Local.numLinks == 0u)        v2Local.numLinks      = 1u;
+		memcpy(v2Bytes, &v2Local, sizeof(v2Local));
+		if (isModeDesc) {
+			auto *modeDesc = static_cast<IOFBDisplayModeDescription *>(req->buf);
+			bzero(&modeDesc->info, sizeof(modeDesc->info));
+			modeDesc->info.nominalWidth  = validated.nominalWidth();
+			modeDesc->info.nominalHeight = validated.nominalHeight();
+			modeDesc->info.refreshRate   = static_cast<IOFixed1616>(validated.timing.refresh1616());
+			modeDesc->info.maxDepthIndex = allow30 ? 1 : 0;
+			modeDesc->info.imageWidth    = imgW;
+			modeDesc->info.imageHeight   = imgH;
+			modeDesc->info.flags         = kDisplayModeValidFlag | kDisplayModeSafeFlag |
+			                               kDisplayModeValidForHiResFlag |
+			                               kDisplayModeAcceleratorBackedFlag;
+			if (!validated.isScaled() &&
+			    validated.timing.width == consW && validated.timing.height == consH) {
+				modeDesc->info.flags |= kDisplayModeNativeFlag;
+			}
+			modeDesc->timingInfo.flags |= kIODetailedTimingValid;
+			if (validated.isScaled()) modeDesc->timingInfo.flags |= kIOScalingInfoValid;
+			else modeDesc->timingInfo.flags &= ~kIOScalingInfoValid;
+		}
+		return kIOReturnSuccess;
+	}
+
+	case GARNET_DISP_MODE_OP_INSTALL: {
+		auto *array = static_cast<OSArray *>(req->buf);
+		req->outObj = nullptr;
+		if (!array) {
+			IOLockLock(gNubLock);
+			if (nub_owned_locked(this, nullptr) && fModes) {
+				rdna4fbprimary::clearInstalledModes(*fModes);
+				rdna4edidmodes::DetailedTiming tmp {};
+				if (!rdna4fbprimary::modeForId(*fModes, fCurrentMode, &tmp)) {
+					fCurrentMode = static_cast<int32_t>(fModes->activeModeId ? fModes->activeModeId : 1u);
+				}
+			}
+			IOLockUnlock(gNubLock);
+			return kIOReturnSuccess;
+		}
+		uint16_t acceptedIdx[rdna4fbprimary::kMaxInstalledModes];
+		for (size_t k = 0u; k < rdna4fbprimary::kMaxInstalledModes; ++k) acceptedIdx[k] = 0xFFFFu;
+		size_t acceptedCount = 0u;
+		bool sawAny = false;
+		const unsigned int n = array->getCount();
+
+		IOLockLock(gNubLock);
+		if (!nub_owned_locked(this, nullptr) || !fSnapValid || !fModes) {
+			IOLockUnlock(gNubLock);
+			return kIOReturnNotReady;
+		}
+		rdna4fbprimary::clearInstalledModes(*fModes);
+		const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen);
+		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+		const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && fAllow30Bit;
+		const uint64_t maxPclk = computeMaxPixelClockHzLocked();
+		const rdna4fbprimary::TimingRangeCaps trCaps =
+		    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, 0ull, allowHdr10);
+		rdna4fbprimary::DetailedTimingValidationCaps vcaps {};
+		vcaps.maxPixelClockHz        = trCaps.maxPixelClockHz;
+		vcaps.maxApertureBytes       = rdna4secplane::kMaxFrameBytes;
+		vcaps.consoleWidth           = fModes->consoleWidth;
+		vcaps.consoleHeight          = fModes->consoleHeight;
+		vcaps.consoleRowBytes        = fModes->consoleRowBytes;
+		vcaps.limits                 = fModes->list.limits;
+		vcaps.supportedPixelEncoding = trCaps.supportedPixelEncoding;
+		vcaps.supportedBpc           = trCaps.supportedBitsPerColorComponent;
+		vcaps.supportedColorimetry   = trCaps.supportedColorimetryModes;
+		vcaps.supportedDynamicRange  = trCaps.supportedDynamicRangeModes;
+		vcaps.allow30Bit             = fAllow30Bit;
+		vcaps.dscSupported           = false;
+		vcaps.allowScaledModes       = fModes->allowScaledModes;
+		vcaps.smallBar               = false;
+
+		for (unsigned int i = 0u; i < n && i < 1024u && fModes->installedCount < rdna4fbprimary::kMaxInstalledModes; ++i) {
+			OSData *d = OSDynamicCast(OSData, array->getObject(i));
+			if (!d || !d->getBytesNoCopy()) continue;
+			const unsigned int dlen = d->getLength();
+			size_t v2Off = 0u;
+			if (dlen == sizeof(IOFBDisplayModeDescription)) v2Off = kSecModeDescV2Off;
+			else if (dlen >= sizeof(IODetailedTimingInformationV2)) v2Off = 0u;
+			else continue;
+			IODetailedTimingInformationV2 tLocal {};
+			memcpy(&tLocal, static_cast<const uint8_t *>(d->getBytesNoCopy()) + v2Off, sizeof(tLocal));
+			sawAny = true;
+			rdna4fbprimary::InstalledMode im {};
+			size_t slot = 0u;
+			if (rdna4fbprimary::validateDetailedTimingCandidate(sec_candidate_from_v2(tLocal), vcaps, &im) &&
+			    im.modeId != 0u &&
+			    rdna4fbprimary::upsertInstalledMode(*fModes, im, &slot) &&
+			    slot < rdna4fbprimary::kMaxInstalledModes) {
+				acceptedIdx[slot] = static_cast<uint16_t>(i);
+			}
+		}
+		acceptedCount = fModes->installedCount;
+		rdna4edidmodes::DetailedTiming curTmp {};
+		if (!rdna4fbprimary::modeForId(*fModes, fCurrentMode, &curTmp)) {
+			fCurrentMode = static_cast<int32_t>(fModes->activeModeId ? fModes->activeModeId : 1u);
+		}
+		IOLockUnlock(gNubLock);
+
+		if (acceptedCount > 0u) {
+			if (OSArray *filtered = OSArray::withCapacity(static_cast<unsigned int>(acceptedCount))) {
+				for (size_t k = 0u; k < acceptedCount; ++k) {
+					if (acceptedIdx[k] < n) {
+						if (OSObject *obj = array->getObject(acceptedIdx[k])) {
+							filtered->setObject(obj);
+						}
+					}
+				}
+				if (filtered->getCount() > 0u) {
+					req->outObj = filtered; // caller owns reference
+				} else {
+					filtered->release();
+				}
+			}
+		}
+		return (sawAny && acceptedCount == 0u) ? kIOReturnUnsupported : kIOReturnSuccess;
+	}
+
+	case GARNET_DISP_MODE_OP_CONN_GET: {
+		IOLockLock(gNubLock);
+		if (!nub_owned_locked(this, nullptr) || !fSnapValid) {
+			IOLockUnlock(gNubLock);
+			return kIOReturnUnsupported;
+		}
+		const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen);
+		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+		const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(true, fLinkBpc, colorCap);
+		IOReturn rc = kIOReturnSuccess;
+		switch (req->attr) {
+		case kConnectionColorMode:
+			req->value = rdna4fbprimary::connectionColorMode();
+			break;
+		case kConnectionColorModesSupported:
+			req->value = rdna4fbprimary::connectionColorModesSupported();
+			break;
+		case kConnectionColorDepthsSupported:
+			req->value = rdna4fbprimary::connectionColorDepthsSupported(sinkBpc, effLinkBpc);
+			break;
+		case kConnectionControllerDepthsSupported:
+			req->value = rdna4fbprimary::controllerDepthsSupported(colorCap);
+			break;
+		case kConnectionControllerColorDepth: {
+			const uint8_t activeBpc = (fLinkBpc < colorCap) ? fLinkBpc : colorCap;
+			req->value = rdna4fbprimary::controllerColorDepth(activeBpc);
+			break;
+		}
+		default:
+			rc = kIOReturnUnsupported;
+			break;
+		}
+		IOLockUnlock(gNubLock);
+		return rc;
+	}
+
+	case GARNET_DISP_MODE_OP_CONN_SET: {
+		IOLockLock(gNubLock);
+		if (!nub_owned_locked(this, nullptr) || !fSnapValid) {
+			IOLockUnlock(gNubLock);
+			return kIOReturnUnsupported;
+		}
+		const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen);
+		const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+		const uint8_t effLinkBpc = rdna4fbprimary::effective30BitLinkBpc(true, fLinkBpc, colorCap);
+		IOReturn rc = kIOReturnUnsupported;
+		if (req->attr == kConnectionColorMode) {
+			rc = rdna4fbprimary::connectionColorModeRequestAllowed(req->value)
+			         ? kIOReturnSuccess : kIOReturnUnsupported;
+		} else if (req->attr == kConnectionColorDepthsSupported ||
+		           req->attr == kConnectionControllerColorDepth) {
+			const uint32_t mask = (req->attr == kConnectionControllerColorDepth)
+			                          ? rdna4fbprimary::controllerDepthsSupported(colorCap)
+			                          : rdna4fbprimary::connectionColorDepthsSupported(sinkBpc, effLinkBpc);
+			rc = rdna4fbprimary::connectionColorDepthRequestAllowed(req->value, mask)
+			         ? kIOReturnSuccess : kIOReturnUnsupported;
+		}
+		IOLockUnlock(gNubLock);
+		return rc;
+	}
+
+	case GARNET_DISP_MODE_OP_PROPS: {
+		if (!req->buf || req->bufLen < sizeof(GarnetDispCapsProps)) return kIOReturnBadArgument;
+		auto *out = static_cast<GarnetDispCapsProps *>(req->buf);
+		bzero(out, sizeof(*out));
+		IOLockLock(gNubLock);
+		if (!nub_owned_locked(this, nullptr) || !fSnapValid || !fModes ||
+		    __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) != 0u) {
+			IOLockUnlock(gNubLock);
+			return kIOReturnSuccess;
+		}
+		out->allow30Bit = fAllow30Bit ? 1u : 0u;
+		out->edidLen = (fSnap.edidLen <= sizeof(out->edid)) ? fSnap.edidLen : 0u;
+		if (out->edidLen > 0u) {
+			memcpy(out->edid, fSnap.edid, out->edidLen);
+		}
+		if (fSnap.edidLen >= rdna4edidmodes::BlockSize) {
+			const uint8_t sinkBpc = rdna4edidmodes::edidMaxBpc(fSnap.edid, fSnap.edidLen);
+			const uint8_t colorCap = rdna4fbprimary::gatedColorLinkBpcCap(fAllow30Bit, fLinkBpcCap);
+			const bool allowHdr10 = fHdrAdvOn && fHdr10Gate && fAllow30Bit;
+			uint64_t maxPclk = computeMaxPixelClockHzLocked();
+			const bool isHdmiNoFrl = !fIsDp && !(rdna4dcn::hdmiFrlLatchedOn() && rdna4dcn::hdmiFrlPhyReady());
+			uint64_t bwBps = 0ULL;
+			if (isHdmiNoFrl) {
+				uint64_t hdmiMaxPclk = maxPclk;
+				rdna4fbprimary::hdmiNonFrlTimingLimits(
+				    fHdmiCaps.valid, fHdmiCaps.maxTmdsClockKhz, &hdmiMaxPclk, &bwBps);
+				if (hdmiMaxPclk < maxPclk) maxPclk = hdmiMaxPclk;
+			} else if (fIsDp && fDpcdCaps.valid && fDpcdCaps.maxLinkRate >= 0x06u && fDpcdCaps.maxLaneCount > 0u) {
+				bwBps = static_cast<uint64_t>(rdna4aux::linkCodeToRateKbps(fDpcdCaps.maxLinkRate)) *
+				        800ULL * static_cast<uint64_t>(fDpcdCaps.maxLaneCount);
+			}
+			const rdna4fbprimary::TimingRangeCaps caps =
+			    rdna4fbprimary::buildTimingRangeCaps(sinkBpc, colorCap, fCtaCaps, maxPclk, bwBps, allowHdr10);
+			const rdna4fbprimary::TimingRangeV2Spec spec = rdna4fbprimary::buildTimingRangeV2Spec(
+			    caps, fModes->list.limits, /*dscSupported=*/false, sinkBpc, colorCap, 0u, false);
+			IODisplayTimingRangeV2 tr {};
+			sec_fill_timing_range_v2(spec, &tr);
+			memcpy(out->timingRange, &tr, sizeof(tr));
+			out->hasTimingRange = 1u;
+		}
+		if (fModes->allowScaledModes) {
+			IODisplayScalerInformation si {};
+			bzero(&si, sizeof(si));
+			const rdna4fbprimary::ScalerInfoSpec ss =
+			    rdna4fbprimary::buildScalerInfoSpec(/*fullBar=*/true, fModes->consoleWidth, fModes->consoleHeight);
+			si.version             = ss.version;
+			si.scalerFeatures      = ss.scalerFeatures;
+			si.maxHorizontalPixels = ss.maxHorizontalPixels;
+			si.maxVerticalPixels   = ss.maxVerticalPixels;
+			memcpy(out->scalerInfo, &si, sizeof(si));
+			out->hasScaler = 1u;
+		}
+		IOLockUnlock(gNubLock);
+		return kIOReturnSuccess;
+	}
+
+	default:
+		return kIOReturnUnsupported;
+	}
+}
+
 IOReturn GarnetDisplayNub::callPlatformFunction(const OSSymbol *functionName,
                                                 bool waitForFunction,
                                                 void *param1,
                                                 void *param2,
                                                 void *param3,
                                                 void *param4) {
-	if (functionName && strcmp(functionName->getCStringNoCopy(), GARNET_DISP_FN_SYMBOL) == 0) {
-		if (!param1) return kIOReturnBadArgument;
-		*static_cast<const GarnetDispOps **>(param1) = &kDispOps;
-		return kIOReturnSuccess;
+	if (functionName) {
+		const char *name = functionName->getCStringNoCopy();
+		if (name && strcmp(name, GARNET_DISP_FN_SYMBOL) == 0) {
+			if (!param1) return kIOReturnBadArgument;
+			*static_cast<const GarnetDispOps **>(param1) = &kDispOps;
+			return kIOReturnSuccess;
+		}
+		if (name && strcmp(name, GARNET_DISP_FN_STATE) == 0) {
+			if (!param1 || !gNubLock) return kIOReturnBadArgument;
+			auto *out = static_cast<GarnetDispState *>(param1);
+			bzero(out, sizeof(*out));
+			out->abi = GARNET_DISP_STATE_ABI;
+			IOLockLock(gNubLock);
+			const bool owned = nub_owned_locked(this, nullptr);
+			if (owned) {
+				const bool liveOnline = fSnapValid &&
+				                        __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) == 0u;
+				out->online = liveOnline ? 1u : 0u;
+				out->generation = fGeneration;
+				out->offlineAperPhys = fOfflineAperPhys;
+				out->offlineAperLen = fOfflineAperLen;
+				if (liveOnline) {
+					out->snap = fSnap;
+				} else {
+					out->snap.index = fSlotIndex;
+				}
+			}
+			IOLockUnlock(gNubLock);
+			return owned ? kIOReturnSuccess : kIOReturnNotAttached;
+		}
+		if (name && strcmp(name, GARNET_DISP_FN_GAMMA) == 0) {
+			return handleGammaRequest(static_cast<const GarnetDispGammaReq *>(param1));
+		}
+		if (name && strcmp(name, GARNET_DISP_FN_IRQ) == 0) {
+			return handleIrqRequest(static_cast<const GarnetDispIrqReg *>(param1));
+		}
+		if (name && strcmp(name, GARNET_DISP_FN_MODES) == 0) {
+			return handleModeRequest(static_cast<GarnetDispModeReq *>(param1));
+		}
 	}
 	return super::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
 
 void GarnetDisplayNub::free(void) {
+	if (fModes) {
+		IOFree(fModes, sizeof(rdna4fbprimary::ModeTable));
+		fModes = nullptr;
+	}
+	if (fIrqTarget) {
+		fIrqTarget->release();
+		fIrqTarget = nullptr;
+	}
+	fIrqProc = nullptr;
+	fIrqRef = nullptr;
+	if (fPmInited) {
+		PMstop();
+		fPmInited = false;
+	}
 	if (fOwner) {
+		if (fHasOfflineBacking && fOwner->bringupContext()) {
+			amdgpu::n1c_vram_free_excl(*fOwner->bringupContext(), fOfflineBacking);
+			fOfflineBacking = amdgpu::VRAMAllocation {};
+			fHasOfflineBacking = false;
+		}
 		fOwner->release();
 		fOwner = nullptr;
 	}
@@ -115,19 +1336,23 @@ int GarnetDisplayNub::opSnapshot(void *nub, struct GarnetDispSnap *out) {
 }
 
 int GarnetDisplayNub::opPower(void *nub, uint32_t state) {
-	if (!nub || !gNubLock) return -1;
+	if (!nub || !gNubLock) return 0;
+	if (garnet_primary_fb_transitions_blocked()) return 0;
 	GarnetDriver *owner = nullptr;
 	uint32_t idx = 0u;
+	bool online = false;
 	IOLockLock(gNubLock);
 	if (nub_owned_locked(nub, &idx)) {
 		GarnetDisplayNub *self = gNubs[idx - 1u];
-		if (self && self->fOwner) {
+		if (self && __atomic_load_n(&self->fStopping, __ATOMIC_ACQUIRE) == 0u &&
+		    self->fSnapValid && self->fOwner && !self->fOwner->isDriverStopping()) {
+			online = true;
 			owner = self->fOwner;
 			owner->retain();
 		}
 	}
 	IOLockUnlock(gNubLock);
-	if (!owner || idx == 0u) return -1;
+	if (!online || !owner || idx == 0u) return 0;
 
 	const bool powerOn = (state >= 2u);
 	const bool ok = rdna4dcn::setSecondaryPlanePower(owner, idx, powerOn);
@@ -140,23 +1365,15 @@ void GarnetDisplayNub::opTrace(uint32_t ev, uint64_t a, uint64_t b) {
 	       ev, static_cast<unsigned long long>(a), static_cast<unsigned long long>(b));
 }
 
-bool GarnetDisplayNub::publishDynamic(GarnetDriver *owner,
-                                      const GarnetDispSnap &snap,
-                                      uint32_t hTotal,
-                                      uint32_t vTotal,
-                                      bool isDp) {
-	if (!owner || !owner->pci()) return false;
-	const uint32_t sv = garnetdisp_snap_valid_dynamic(&snap);
-	if (sv != GARNET_DSV_OK) {
-		NUBLOG("publish refused: snapshot invalid (code=%u index=%u)", sv, snap.index);
-		return false;
-	}
-
+bool GarnetDisplayNub::createSlotLockedUnlocked(GarnetDriver *owner, uint32_t index) {
+	if (!owner || !owner->pci() || index < 1u || index > GARNET_DISP_INDEX_MAX) return false;
 	ensure_nub_lock();
 	if (!gNubLock) return false;
 
-	// Replace any existing nub on this display index cleanly.
-	withdraw(snap.index);
+	IOLockLock(gNubLock);
+	const bool exists = (gNubs[index - 1u] != nullptr);
+	IOLockUnlock(gNubLock);
+	if (exists) return true;
 
 	GarnetDisplayNub *nub = OSTypeAlloc(GarnetDisplayNub);
 	if (!nub) return false;
@@ -167,50 +1384,226 @@ bool GarnetDisplayNub::publishDynamic(GarnetDriver *owner,
 
 	owner->retain();
 	nub->fOwner = owner;
+	nub->fSlotIndex = index;
+	nub->fSnapValid = false;
+	nub->fGeneration = 1ull;
+
+	// Allocate a tiny 64 KiB zeroed offline BAR0 backing so GarnetFramebuffer::getApertureRange()
+	// always returns a valid IODeviceMemory while the persistent connector slot is unplugged.
+	if (auto *ctx = owner->bringupContext();
+	    ctx && owner->hasVerifiedBar0() && owner->bar0Phys != 0ull &&
+	    owner->bar0Phys <= UINT64_MAX - owner->bar0Limit) {
+		constexpr uint64_t kOfflineBytes = rdna4secplane::kBufferAlignBytes;
+		uint64_t off = 0ull;
+		if (amdgpu::n1c_vram_alloc_excl(*ctx, kOfflineBytes, kOfflineBytes, &nub->fOfflineBacking)) {
+			if (rdna4secplane::mc_to_bar0_off(ctx->gmc.vram_start, nub->fOfflineBacking.gpu_va,
+			                                  kOfflineBytes, owner->bar0Limit, &off)) {
+				const uint8_t zeros[256] {};
+				for (uint64_t pos = 0ull; pos < kOfflineBytes; pos += sizeof(zeros)) {
+					(void)owner->vramWrite(off + pos, zeros, sizeof(zeros));
+				}
+				nub->fHasOfflineBacking = true;
+				nub->fOfflineAperPhys = owner->bar0Phys + off;
+				nub->fOfflineAperLen = kOfflineBytes;
+			} else {
+				amdgpu::n1c_vram_free_excl(*ctx, nub->fOfflineBacking);
+				nub->fOfflineBacking = amdgpu::VRAMAllocation {};
+			}
+		}
+	}
+
+	IOPCIDevice *pci = owner->pci();
+	const uint64_t depId = pci->getRegistryEntryID()
+	                           ? pci->getRegistryEntryID()
+	                           : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pci));
+
+	nub->setProperty(GARNET_DISP_INDEX_KEY, index, 32);
+	nub->setProperty("IOFBDependentID", depId, 64);
+	nub->setProperty("IOFBDependentIndex", static_cast<uint64_t>(index), 32);
+	nub->setProperty("Garnet,Online", kOSBooleanFalse);
+
+	if (!nub->attach(pci)) {
+		NUBLOG("slot index=%u attach to IOPCIDevice failed", index);
+		nub->release();
+		return false;
+	}
+
+	nub->PMinit();
+	nub->fPmInited = true;
+	pci->joinPMtree(nub);
+	(void)nub->registerPowerDriver(nub, gNubPowerStates, 2);
+	(void)nub->changePowerStateTo(1ul);
+
+	IOLockLock(gNubLock);
+	if (gNubs[index - 1u] != nullptr) {
+		IOLockUnlock(gNubLock);
+		nub->detach(pci);
+		nub->release();
+		return true;
+	}
+	gNubs[index - 1u] = nub;
+	recount_published_locked();
+	IOLockUnlock(gNubLock);
+
+	nub->registerService();
+	NUBLOG("persistent slot created index=%u depIdx=%u offlineAper=%#llx+%llu",
+	       index, index, static_cast<unsigned long long>(nub->fOfflineAperPhys),
+	       static_cast<unsigned long long>(nub->fOfflineAperLen));
+	return true;
+}
+
+uint32_t GarnetDisplayNub::ensureSlots(GarnetDriver *owner, uint32_t count) {
+	if (!owner || !owner->pci()) return 0u;
+	if (count > GARNET_DISP_INDEX_MAX) count = GARNET_DISP_INDEX_MAX;
+	uint32_t created = 0u;
+	for (uint32_t idx = 1u; idx <= count; ++idx) {
+		if (createSlotLockedUnlocked(owner, idx)) {
+			++created;
+		}
+	}
+	const uint32_t cap = 1u + created;
+	const uint32_t prevCap = __atomic_load_n(&gSlotCapacity, __ATOMIC_ACQUIRE);
+	if (cap > prevCap) {
+		__atomic_store_n(&gSlotCapacity, cap, __ATOMIC_RELEASE);
+	}
+	return created;
+}
+
+bool GarnetDisplayNub::publishDynamic(GarnetDriver *owner,
+                                      const GarnetDispSnap &snap,
+                                      uint32_t hTotal,
+                                      uint32_t vTotal,
+                                      bool isDp,
+                                      const rdna4dcn::SecondarySlotLinkInfo *linkInfoArg) {
+	if (!owner || !owner->pci()) return false;
+	const uint32_t sv = garnetdisp_snap_valid_dynamic(&snap);
+	if (sv != GARNET_DSV_OK) {
+		NUBLOG("publish refused: snapshot invalid (code=%u index=%u)", sv, snap.index);
+		return false;
+	}
+
+	if (!createSlotLockedUnlocked(owner, snap.index)) {
+		return false;
+	}
+	const uint32_t neededCap = 1u + snap.index;
+	if (neededCap > __atomic_load_n(&gSlotCapacity, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&gSlotCapacity, neededCap, __ATOMIC_RELEASE);
+	}
+
+	rdna4dcn::SecondarySlotLinkInfo queriedLinkInfo {};
+	const rdna4dcn::SecondarySlotLinkInfo *effectiveLinkInfo = linkInfoArg;
+	if (!effectiveLinkInfo && rdna4dcn::querySecondarySlotLinkInfo(snap.index, &queriedLinkInfo)) {
+		effectiveLinkInfo = &queriedLinkInfo;
+	}
+
+	GarnetDisplayNub *nub = nullptr;
+	IOLockLock(gNubLock);
+	nub = gNubs[snap.index - 1u];
+	if (!nub || __atomic_load_n(&nub->fStopping, __ATOMIC_ACQUIRE) != 0u) {
+		IOLockUnlock(gNubLock);
+		return false;
+	}
+	nub->retain();
 	nub->fSnap = snap;
 	nub->fHTotal = hTotal;
 	nub->fVTotal = vTotal;
 	nub->fIsDp = isDp;
 	nub->fSnapValid = true;
-
-	nub->setProperty(GARNET_DISP_INDEX_KEY, snap.index, 32);
+	nub->rebuildModesLocked(effectiveLinkInfo);
+	++nub->fGeneration;
 	nub->setProperty("Garnet,DisplayTransport", isDp ? "DP" : "HDMI");
 	nub->setProperty("Garnet,DisplayOTG", snap.otg, 32);
-
-	IOPCIDevice *pci = owner->pci();
-	if (!nub->attach(pci)) {
-		NUBLOG("publish index=%u attach to IOPCIDevice failed", snap.index);
-		nub->release();
-		return false;
-	}
-
-	IOLockLock(gNubLock);
-	gNubs[snap.index - 1u] = nub;
+	nub->setProperty("Garnet,Online", kOSBooleanTrue);
 	recount_published_locked();
 	IOLockUnlock(gNubLock);
 
-	nub->registerService();
-	NUBLOG("published index=%u otg=%u %ux%u pitch=%u %s",
-	       snap.index, snap.otg, snap.w, snap.h, snap.pitchBytes, isDp ? "DP" : "HDMI");
+	NUBLOG("online index=%u otg=%u %ux%u pitch=%u %s gen=%llu",
+	       snap.index, snap.otg, snap.w, snap.h, snap.pitchBytes, isDp ? "DP" : "HDMI",
+	       static_cast<unsigned long long>(nub->fGeneration));
+	nub->dispatchConnectChange();
+	nub->release();
 	return true;
+}
+
+void GarnetDisplayNub::quiesce(uint32_t index, bool notifyOs) {
+	if (index < 1u || index > GARNET_DISP_INDEX_MAX || !gNubLock) return;
+	GarnetDisplayNub *nub = nullptr;
+	bool wasOnline = false;
+	IOLockLock(gNubLock);
+	nub = gNubs[index - 1u];
+	if (nub) {
+		wasOnline = nub->fSnapValid;
+		nub->fSnapValid = false;
+		++nub->fGeneration;
+		nub->setProperty("Garnet,Online", kOSBooleanFalse);
+		nub->removeProperty("Garnet,DisplayOTG");
+		recount_published_locked();
+		if (wasOnline && notifyOs && __atomic_load_n(&nub->fStopping, __ATOMIC_ACQUIRE) == 0u) {
+			nub->retain();
+		} else {
+			nub = nullptr;
+		}
+	}
+	IOLockUnlock(gNubLock);
+
+	if (wasOnline) {
+		NUBLOG("offline index=%u (notify=%u)", index, notifyOs ? 1u : 0u);
+	}
+	if (nub) {
+		nub->dispatchConnectChange();
+		nub->release();
+	}
+}
+
+void GarnetDisplayNub::quiesceAllForShutdown() {
+	if (!gNubLock) return;
+	OSObject *dropTargets[GARNET_DISP_INDEX_MAX] {};
+	IOLockLock(gNubLock);
+	for (uint32_t i = 0u; i < GARNET_DISP_INDEX_MAX; ++i) {
+		GarnetDisplayNub *nub = gNubs[i];
+		if (!nub) continue;
+		__atomic_store_n(&nub->fStopping, 1u, __ATOMIC_SEQ_CST);
+		nub->fSnapValid = false;
+		nub->fIrqEnabled = false;
+		nub->fIrqPending = false;
+		nub->fIrqProc = nullptr;
+		dropTargets[i] = nub->fIrqTarget;
+		nub->fIrqTarget = nullptr;
+		nub->fIrqRef = nullptr;
+		nub->setProperty("Garnet,Online", kOSBooleanFalse);
+	}
+	recount_published_locked();
+	IOLockUnlock(gNubLock);
+	for (uint32_t i = 0u; i < GARNET_DISP_INDEX_MAX; ++i) {
+		if (dropTargets[i]) dropTargets[i]->release();
+	}
 }
 
 void GarnetDisplayNub::withdraw(uint32_t index) {
 	if (index < 1u || index > GARNET_DISP_INDEX_MAX || !gNubLock) return;
 	GarnetDisplayNub *nub = nullptr;
+	OSObject *dropTarget = nullptr;
 	IOLockLock(gNubLock);
 	nub = gNubs[index - 1u];
 	gNubs[index - 1u] = nullptr;
+	if (nub) {
+		__atomic_store_n(&nub->fStopping, 1u, __ATOMIC_SEQ_CST);
+		nub->fSnapValid = false;
+		nub->fIrqEnabled = false;
+		nub->fIrqPending = false;
+		nub->fIrqProc = nullptr;
+		dropTarget = nub->fIrqTarget;
+		nub->fIrqTarget = nullptr;
+		nub->fIrqRef = nullptr;
+	}
 	recount_published_locked();
 	IOLockUnlock(gNubLock);
 
+	if (dropTarget) dropTarget->release();
 	if (!nub) return;
-	nub->fSnapValid = false;
-	IOService *prov = nub->getProvider();
-	(void)nub->terminate(kIOServiceRequired | kIOServiceSynchronous);
-	if (prov) {
-		nub->detach(prov);
-	}
+	// Never call terminate(kIOServiceSynchronous) or PMstop() here: synchronous
+	// terminate on a PM-managed IOFramebuffer provider deadlocks IOPMrootDomain
+	// / PMHaltWorker during shutdown or sleep. free() balances PMstop() cleanly.
 	nub->release();
 	NUBLOG("withdrew index=%u", index);
 }
@@ -219,6 +1612,7 @@ void GarnetDisplayNub::shutdownAll() {
 	for (uint32_t idx = 1u; idx <= GARNET_DISP_INDEX_MAX; ++idx) {
 		withdraw(idx);
 	}
+	__atomic_store_n(&gSlotCapacity, 1u, __ATOMIC_RELEASE);
 }
 
 bool GarnetDisplayNub::anyPublished() {
@@ -229,7 +1623,21 @@ uint32_t GarnetDisplayNub::publishedCount() {
 	return __atomic_load_n(&gPublishedCount, __ATOMIC_ACQUIRE);
 }
 
-IOService *GarnetDisplayNub::framebufferOf(uint32_t index) {
+uint32_t GarnetDisplayNub::slotCapacity() {
+	return __atomic_load_n(&gSlotCapacity, __ATOMIC_ACQUIRE);
+}
+
+bool GarnetDisplayNub::onlineForIndex(uint32_t index) {
+	if (index < 1u || index > GARNET_DISP_INDEX_MAX || !gNubLock) return false;
+	IOLockLock(gNubLock);
+	const GarnetDisplayNub *nub = gNubs[index - 1u];
+	const bool online = nub && nub->fSnapValid &&
+	                    __atomic_load_n(&nub->fStopping, __ATOMIC_ACQUIRE) == 0u;
+	IOLockUnlock(gNubLock);
+	return online;
+}
+
+IOService *GarnetDisplayNub::framebufferOf(uint32_t index, bool requireOnline) {
 	if (index < 1u || index > GARNET_DISP_INDEX_MAX || !gNubLock) return nullptr;
 
 	GarnetDisplayNub *nub = nullptr;
@@ -240,7 +1648,7 @@ IOService *GarnetDisplayNub::framebufferOf(uint32_t index) {
 	if (nub) {
 		nub->retain();
 		snapValid = nub->fSnapValid;
-		snapIndex = nub->fSnap.index;
+		snapIndex = nub->fSnapValid ? nub->fSnap.index : nub->fSlotIndex;
 	}
 	IOLockUnlock(gNubLock);
 	if (!nub) return nullptr;
@@ -258,21 +1666,23 @@ IOService *GarnetDisplayNub::framebufferOf(uint32_t index) {
 			++fbChildren;
 			const OSMetaClass *mc = child->getMetaClass();
 			const char *cname = mc ? mc->getClassName() : nullptr;
-			if (cname && strcmp(cname, "GarnetFramebuffer") == 0) {
+			if (!foundFb && cname && strcmp(cname, "GarnetFramebuffer") == 0) {
 				classOk = true;
 				foundFb = child;
+				foundFb->retain();
 			}
 		}
 		it->release();
 	}
 
 	const rdna4edid::FbVerdict v = rdna4edid::framebuffer_verdict(
-	    /*ownNub=*/true, opsOk, indexOk, snapValid, fbChildren, classOk);
+	    /*ownNub=*/true, opsOk, !requireOnline || indexOk,
+	    !requireOnline || snapValid, fbChildren, classOk);
 	if (v != rdna4edid::kFbOk || !foundFb) {
+		if (foundFb) foundFb->release();
 		nub->release();
 		return nullptr;
 	}
-	foundFb->retain();
 	nub->release();
 	return foundFb;
 }
@@ -289,6 +1699,30 @@ bool GarnetDisplayNub::activeRegionForIndex(uint32_t index,
 	*h = info.height;
 	*stride = info.pitchBytes;
 	*bytes = info.frameBytes;
+	return true;
+}
+
+bool GarnetDisplayNub::displayGeometryForIndex(uint32_t index,
+                                               uint32_t *wOut,
+                                               uint32_t *hOut,
+                                               uint64_t *pixHzOut,
+                                               uint32_t *hTotalOut,
+                                               uint32_t *vTotalOut) {
+	if (index < 1u || index > GARNET_DISP_INDEX_MAX || !gNubLock) return false;
+	IOLockLock(gNubLock);
+	const GarnetDisplayNub *nub = gNubs[index - 1u];
+	if (!nub || !nub->fSnapValid ||
+	    __atomic_load_n(&nub->fStopping, __ATOMIC_ACQUIRE) != 0u ||
+	    nub->fSnap.w == 0u || nub->fSnap.h == 0u) {
+		IOLockUnlock(gNubLock);
+		return false;
+	}
+	if (wOut) *wOut = nub->fSnap.w;
+	if (hOut) *hOut = nub->fSnap.h;
+	if (pixHzOut) *pixHzOut = nub->fSnap.pixHz;
+	if (hTotalOut) *hTotalOut = nub->fHTotal;
+	if (vTotalOut) *vTotalOut = nub->fVTotal;
+	IOLockUnlock(gNubLock);
 	return true;
 }
 

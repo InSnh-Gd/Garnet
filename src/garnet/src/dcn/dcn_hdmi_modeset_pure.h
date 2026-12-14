@@ -53,15 +53,24 @@ constexpr uint32_t kSeg2Dig0HdmiGenPktCtrl2 = 0x20a7u; // DIG0_HDMI_GENERIC_PACK
 constexpr uint32_t kSeg2Dig0HdmiGc          = 0x20b0u; // DIG0_HDMI_GC (AVMUTE[0])
 constexpr uint32_t kSeg2Dig0HdmiDbCtrl      = 0x20b9u; // DIG0_HDMI_DB_CONTROL
 
-// DIG_HDMI_CONTROL field bits
-constexpr uint32_t kHdmiCtrlPacketGenV1     = (1u << 0);
+// DIG_HDMI_CONTROL field bits (verified against DCN 4.01 dcn_4_1_0_sh_mask.h)
+constexpr uint32_t kHdmiCtrlKeepoutModeBit  = (1u << 0);   // HDMI_KEEPOUT_MODE
+constexpr uint32_t kHdmiCtrlScrambleEnBit   = (1u << 1);   // HDMI_DATA_SCRAMBLE_EN
+constexpr uint32_t kHdmiCtrlClkRatio40Bit   = (1u << 2);   // HDMI_CLOCK_CHANNEL_RATE (1/40)
+constexpr uint32_t kHdmiCtrlNoExtraNullBit  = (1u << 3);   // HDMI_NO_EXTRA_NULL_PACKET_FILLED
+constexpr uint32_t kHdmiCtrlPacketGenV1     = (1u << 4);   // HDMI_PACKET_GEN_VERSION
 constexpr uint32_t kHdmiCtrlPixelEncMask    = 0x00001000u; // [12]
 constexpr uint32_t kHdmiCtrlColorFmtMask    = 0x00006000u; // [14:13]
-constexpr uint32_t kHdmiCtrlScrambleEnBit   = (1u << 20);  // HDMI_DATA_SCRAMBLE_EN
-constexpr uint32_t kHdmiCtrlClkRatio40Bit   = (1u << 21);  // HDMI_CLOCK_CHANNEL_RATE (1/40)
+constexpr uint32_t kHdmiCtrlUnscrambledMask = 0x003F0000u; // HDMI_UNSCRAMBLED_CONTROL_LINE_NUM [21:16]
 constexpr uint32_t kHdmiCtrlDeepColorEnBit  = (1u << 24);  // HDMI_DEEP_COLOR_ENABLE
 constexpr uint32_t kHdmiCtrlDeepColorShift  = 28u;         // HDMI_DEEP_COLOR_DEPTH [29:28]
 constexpr uint32_t kHdmiCtrlDeepColorMask   = 0x30000000u;
+
+// DIG_HDMI_VBI_PACKET_CONTROL field bits (DCN 4.01)
+constexpr uint32_t kHdmiVbiNullSendBit      = (1u << 0);   // HDMI_NULL_SEND
+constexpr uint32_t kHdmiVbiGcSendBit        = (1u << 4);   // HDMI_GC_SEND
+constexpr uint32_t kHdmiVbiGcContBit        = (1u << 5);   // HDMI_GC_CONT
+constexpr uint32_t kHdmiVbiAcpSendBit       = (1u << 12);  // HDMI_ACP_SEND
 
 // DIG_HDMI_GC bits
 constexpr uint32_t kHdmiGcAvMuteBit         = (1u << 0);
@@ -193,7 +202,8 @@ struct HdmiModePlan {
 	uint16_t dscBppX16 { 0u };
 	bool hdr10 { false };
 	uint8_t deepColorRatioCode { 0u }; // DMUB SET_PIXEL_CLOCK deep color ratio (0=8bpc, 1=10bpc, 2=12bpc)
-	const rdna4modeset::ModeGeometry *geom { nullptr }; // Optional runtime HUBP/DPP/DSCL/DET resize plan
+	const rdna4modeset::ModeGeometry *geom { nullptr }; // Optional runtime HUBP/DPP/DSCL/DET resize or global-sync plan
+	bool detachedPlane { false }; // True when caller detached HUBP/DPP before link switch and will verify underflow after re-attach
 };
 
 inline uint8_t hdmi_deep_color_code(uint8_t bpc) {
@@ -801,7 +811,7 @@ struct HdmiModesetSnapshot {
 	uint32_t vStartup, vUpdate, vReady, pstateReg, otgCtrl, vtgCtrl, optcDataSrc;
 	uint32_t fmtBitDepth, symClkEn;
 	uint32_t digFeCntl, digFeClk, digFeEn, digClkPat, digFifo0, digBeCntl, digStreamMap;
-	uint32_t hdmiCtrl, hdmiGc, hdmiGen0, hdmiGen1, hdmiGen2, hdmiDbCtrl;
+	uint32_t hdmiCtrl, hdmiVbiPktCtrl, hdmiGc, hdmiGen0, hdmiGen1, hdmiGen2, hdmiDbCtrl;
 };
 
 namespace detail {
@@ -1028,8 +1038,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		snap.digFifo0    = rd2(rdna4modeset::kSeg2Dig0FifoCtrl0 + digBase);
 		snap.digBeCntl   = rd2(rdna4modeset::kSeg2Dig0BeCntl + beBase);
 		snap.digStreamMap = rd2(rdna4modeset::kSeg2Dig0StreamMap + route.dig);
-		snap.hdmiCtrl    = rd2(kSeg2Dig0HdmiControl + digBase);
-		snap.hdmiGc      = rd2(kSeg2Dig0HdmiGc + digBase);
+		snap.hdmiCtrl       = rd2(kSeg2Dig0HdmiControl + digBase);
+		snap.hdmiVbiPktCtrl = rd2(kSeg2Dig0HdmiVbiPktCtrl + digBase);
+		snap.hdmiGc         = rd2(kSeg2Dig0HdmiGc + digBase);
 		snap.hdmiGen0    = rd2(kSeg2Dig0HdmiGenPktCtrl0 + digBase);
 		snap.hdmiGen1    = rd2(kSeg2Dig0HdmiGenPktCtrl1 + digBase);
 		snap.hdmiGen2    = rd2(kSeg2Dig0HdmiGenPktCtrl2 + digBase);
@@ -1115,7 +1126,10 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		res.status = HdmiSwitchStatus::InvalidArgs;
 		return res;
 	}
-	if (resizeActive && effGeom->globalSync && effGeom->globalSync->vstartupLines > 0u) {
+	const bool applyGlobalSync =
+	    (resizeActive || coldStart || plan.detachedPlane) &&
+	    effGeom && effGeom->globalSync && effGeom->globalSync->vstartupLines > 0u;
+	if (applyGlobalSync) {
 		const rdna4dml::GlobalSync &gs = *effGeom->globalSync;
 		tr.vStartup = gs.vstartupLines & 0x3FFu;
 		tr.vUpdate  = (gs.vupdateOffsetPixels & 0xFFFFu) | ((gs.vupdateWidthPixels & 0x3FFu) << 16);
@@ -1125,7 +1139,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		                         ? (gs.vstartupLines - (tr.vBlankEnd + 1u))
 		                         : 1u;
 		tr.vtgCtrl = (vBlankStart << 16) | (fp2 & 0x7FFFu);
-		const uint32_t pstateBase = (snap.pstateReg != 0xFFFFFFFFu) ? snap.pstateReg : 0u;
+		const uint32_t pstateBase = (!coldStart && snap.pstateReg != 0xFFFFFFFFu) ? snap.pstateReg : 0u;
 		if (gs.pstateKeepoutStartLines > 0u) {
 			tr.pstateReg = (pstateBase & ~0x7FFFu) | (gs.pstateKeepoutStartLines & 0x7FFFu);
 		} else {
@@ -1286,6 +1300,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 			(void)safe_wr(hw, 1u, rdna4modeset::kSeg1SymClkAClkEn + route.dig, snap.symClkEn);
 		}
 		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiControl + digBase, snap.hdmiCtrl);
+		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiVbiPktCtrl + digBase, snap.hdmiVbiPktCtrl);
 		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiGenPktCtrl0 + digBase, snap.hdmiGen0);
 		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiGenPktCtrl1 + digBase, snap.hdmiGen1);
 		(void)safe_wr(hw, 2u, kSeg2Dig0HdmiGenPktCtrl2 + digBase, snap.hdmiGen2);
@@ -1410,6 +1425,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		}
 		if (plan.scrambling || prior.scdcPresent) {
 			if (hw.scdcWrite) {
+				const uint8_t srcVer = 1u;
+				(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcSourceVersion, &srcVer, 1u);
 				if (!hw.scdcWrite(hw.cookie, route.ddcLine, kScdcTmdsConfig, &plan.scdcTmdsConfig, 1u)) {
 					if (plan.scrambling) {
 						res.status = HdmiSwitchStatus::ScdcFailed;
@@ -1558,7 +1575,7 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VStartup + otgOff, tr.vStartup);
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VUpdate + otgOff, tr.vUpdate);
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0VReady + otgOff, tr.vReady);
-	if (coldStart || resizeActive) {
+	if (coldStart || resizeActive || applyGlobalSync) {
 		wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Otg0PstateReg + otgOff, tr.pstateReg);
 	}
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Vtg0Control + route.otg,
@@ -1567,13 +1584,16 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	wrOk &= safe_wr(hw, 2u, rdna4modeset::kSeg2Fmt0BitDepthCntl + fmtOff,
 	                rdna4modeset::fmtBitDepthControl(plan.bpc));
 
-	// Update HDMI_CONTROL (packet gen, deep color, scrambling, 1/40 clock channel rate).
+	// Update HDMI_CONTROL (packet gen, keepout, no-extra-null, deep color, scrambling, 1/40 clock)
+	// and HDMI_VBI_PACKET_CONTROL (NULL_SEND, GC_SEND, GC_CONT; clear ACP_SEND).
 	uint32_t nextHdmiCtrl = (coldStart ? 0u : snap.hdmiCtrl) &
-	                        ~(kHdmiCtrlPixelEncMask | kHdmiCtrlColorFmtMask |
-	                          kHdmiCtrlScrambleEnBit | kHdmiCtrlClkRatio40Bit |
+	                        ~(kHdmiCtrlKeepoutModeBit | kHdmiCtrlScrambleEnBit |
+	                          kHdmiCtrlClkRatio40Bit | kHdmiCtrlNoExtraNullBit |
+	                          kHdmiCtrlPacketGenV1 | kHdmiCtrlPixelEncMask |
+	                          kHdmiCtrlColorFmtMask | kHdmiCtrlUnscrambledMask |
 	                          kHdmiCtrlDeepColorEnBit | kHdmiCtrlDeepColorMask);
 	if (plan.transport != HdmiTransport::DviTmds) {
-		nextHdmiCtrl |= kHdmiCtrlPacketGenV1;
+		nextHdmiCtrl |= kHdmiCtrlKeepoutModeBit | kHdmiCtrlNoExtraNullBit | kHdmiCtrlPacketGenV1;
 		if (plan.scrambling) nextHdmiCtrl |= kHdmiCtrlScrambleEnBit;
 		if (plan.clockRatio1to40) nextHdmiCtrl |= kHdmiCtrlClkRatio40Bit;
 		if (plan.bpc > 8u) {
@@ -1583,6 +1603,11 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 		}
 	}
 	wrOk &= safe_wr(hw, 2u, kSeg2Dig0HdmiControl + digBase, nextHdmiCtrl);
+	if (plan.transport != HdmiTransport::DviTmds) {
+		const uint32_t nextVbi = ((coldStart ? 0u : snap.hdmiVbiPktCtrl) & ~kHdmiVbiAcpSendBit) |
+		                         kHdmiVbiNullSendBit | kHdmiVbiGcSendBit | kHdmiVbiGcContBit;
+		wrOk &= safe_wr(hw, 2u, kSeg2Dig0HdmiVbiPktCtrl + digBase, nextVbi);
+	}
 	if (!wrOk) {
 		res.status = HdmiSwitchStatus::ClockDmubFailed;
 		res.failSubstage = HdmiFailSubstage::HdmiCtrlWrite;
@@ -1786,7 +1811,8 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	}
 
 	// 7. Wait one stabilized frame after DIG FIFO resync so transition underflow latches settle,
-	//    clear the latch (never touching bit 0 soft reset), then verify rate and live underflow.
+	//    re-verify HDMI 2.0 SCDC TMDS_Config once live TMDS clock is running, clear the latch
+	//    (never touching bit 0 soft reset), then verify rate and live underflow.
 	if (verifyFrames) {
 		const uint32_t settlePollUs = rdna4modeset::frame_verify_poll_us(wantMilliHz);
 		const uint32_t fSettle0 = rd2(rdna4modeset::kSeg2Otg0StatusFrame + otgOff);
@@ -1799,6 +1825,23 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 				if (tNow < tSettle0 || (tNow - tSettle0) >= 60000ULL) break;
 				hw.delayUs(hw.cookie, settlePollUs);
 			}
+		}
+	}
+
+	// HDMI 2.0 §10.4.1.7: sinks automatically clear SCDC 0x20 (Scrambling_Enable /
+	// TMDS_Bit_Clock_Ratio) whenever TMDS clock was absent >100 ms (such as cold-start
+	// PHY bringup). Re-assert TMDS_Config after live TMDS clock + DIG FIFO are active.
+	if (plan.transport != HdmiTransport::HdmiFrl && plan.scrambling && hw.scdcWrite) {
+		uint8_t curTmdsCfg = 0u;
+		const uint8_t wantMask = kScdcTmdsScrambleEn | kScdcTmdsBitClkRatio40;
+		const bool needReassert =
+		    !hw.scdcRead ||
+		    !hw.scdcRead(hw.cookie, route.ddcLine, kScdcTmdsConfig, &curTmdsCfg, 1u) ||
+		    ((curTmdsCfg & wantMask) != (plan.scdcTmdsConfig & wantMask));
+		if (needReassert) {
+			const uint8_t srcVer = 1u;
+			(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcSourceVersion, &srcVer, 1u);
+			(void)hw.scdcWrite(hw.cookie, route.ddcLine, kScdcTmdsConfig, &plan.scdcTmdsConfig, 1u);
 		}
 	}
 
@@ -1847,9 +1890,9 @@ inline HdmiSwitchResult switch_hdmi_mode(const HdmiHw &source,
 	}
 
 	// Match DCN 4.01 kOptcUnderflowMask (0x2400: bits 10 & 13); exclude non-underflow bit 11 (0x0800).
-	// Cold-start link bringup runs before HUBP/DPP/MPC plane attach, so OPTC has no pixel producer
-	// yet; bringup_secondary_plane verifies zero OPTC/HUBP underflow once the plane is live.
-	if (!coldStart) {
+	// Cold-start link bringup and detached-plane runtime switches run before HUBP/DPP/MPC plane attach,
+	// so OPTC has no pixel producer yet; bringup_secondary_plane verifies zero OPTC/HUBP underflow live.
+	if (!coldStart && !plan.detachedPlane) {
 		optcG = rd2(rdna4modeset::kSeg2OptcInGlobal + odmOff);
 		if (optcG != 0xFFFFFFFFu && (optcG & rdna4det::kOptcUnderflowMask) != 0u) {
 			res.status = HdmiSwitchStatus::Underflow;

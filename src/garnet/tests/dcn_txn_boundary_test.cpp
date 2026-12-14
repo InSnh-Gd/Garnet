@@ -50,6 +50,7 @@ static bool gParentHeld;
 static bool gLeaseHeld;
 static bool gFastHeld;
 static bool gTxnAllowed = true;
+static bool gExclTxnAllowed = true;
 static uint32_t gTxnBegins;
 static uint32_t gTxnEnds;
 static uint32_t gFastBegins;
@@ -70,7 +71,7 @@ struct rdna4_display_txn {
 			return;
 		}
 		gTxnBegins++;
-		ok = gTxnAllowed;
+		ok = gTxnAllowed && gExclTxnAllowed;
 		if (ok) {
 			owns = true;
 			gLeaseHeld = true;
@@ -227,6 +228,7 @@ static void reset_world() {
 	gLeaseHeld = false;
 	gFastHeld = false;
 	gTxnAllowed = true;
+	gExclTxnAllowed = true;
 	gTxnBegins = gTxnEnds = 0;
 	gFastBegins = gFastEnds = 0;
 	gRestoreSawFastReleased = false;
@@ -420,6 +422,28 @@ static void scan_watchdog_checks() {
 	rdna4dcn::scan_watchdog((void *)13u, 0);
 	expect(gRestoreCalls == 0u && rdna4dcn::gScan.wdRestores == 0u,
 	       "watchdog allows steady matching ARGB2101010 (fmt 10) scanout without restore");
+
+	// Lease contention on exclusive restore must NOT poison gScan.wdRestores while
+	// DPMS/modeset holds the display lease and completes a clean mode-change release.
+	reset_world();
+	gScanActive = true;
+	gExclTxnAllowed = false;
+	rdna4dcn::gScan.lock = &gLock;
+	rdna4dcn::gScan.acquired = true;
+	rdna4dcn::gScan.gen = 15u;
+	rdna4dcn::gScan.wantRestore = true;
+	rdna4dcn::gScan.watchdogAlive = 1u;
+	gSleepHookPersistent = true;
+	gSleepHook = [] {
+		if (gSleepCalls >= 2u) {
+			gScanActive = false;
+			rdna4dcn::gScan.acquired = false;
+		}
+	};
+	rdna4dcn::scan_watchdog((void *)15u, 0);
+	expect(gTxnBegins >= 1u && gRestoreCalls == 0u &&
+	       rdna4dcn::gScan.wdRestores == 0u && rdna4dcn::gScan.watchdogAlive == 0u,
+	       "contended exclusive lease during watchdog restore never poisons wdRestores");
 
 	// K-P1-4: scanBoGone queries gScan.hubp (non-0 HUBP) rather than hardcoded HUBP0.
 	reset_world();

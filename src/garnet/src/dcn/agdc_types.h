@@ -295,6 +295,79 @@ static inline void rdna4_agdc_link_timing(uint32_t lw, uint32_t lh,
     rdna4_agdc_timing_for(lw, lh, ok ? &lr : 0, lt);
 }
 
+typedef struct {
+    uint32_t w;
+    uint32_t h;
+    uint64_t pixel_clock;
+    uint32_t h_total;
+    uint32_t v_total;
+    uint8_t  has_geom;
+} rdna4_agdc_sec_geom;
+
+/* Resolve secondary endpoint geometry strictly from that slot's active plane or
+ * online nub snapshot; never fall back to the primary display's raster. */
+static inline rdna4_agdc_sec_geom rdna4_agdc_resolve_secondary_geom(
+    int active_plane_ok, uint32_t plane_w, uint32_t plane_h,
+    int online_snap_ok, uint32_t snap_w, uint32_t snap_h,
+    uint64_t pix_hz, uint32_t h_total, uint32_t v_total)
+{
+    rdna4_agdc_sec_geom out = { 0u, 0u, 0ull, 0u, 0u, 0u };
+    if (active_plane_ok && plane_w > 0u && plane_h > 0u) {
+        out.w = plane_w;
+        out.h = plane_h;
+        out.pixel_clock = pix_hz;
+        out.h_total = h_total;
+        out.v_total = v_total;
+        out.has_geom = 1u;
+        return out;
+    }
+    if (online_snap_ok && snap_w > 0u && snap_h > 0u) {
+        out.w = snap_w;
+        out.h = snap_h;
+        out.pixel_clock = pix_hz;
+        out.h_total = h_total;
+        out.v_total = v_total;
+        out.has_geom = 1u;
+        return out;
+    }
+    return out;
+}
+
+static inline void rdna4_agdc_secondary_link_timing(const rdna4_agdc_sec_geom *sg,
+                                                    rdna4_agdc_timing *t)
+{
+    if (!t) return;
+    t->w = 0u;
+    t->h = 0u;
+    t->h_blank = 0u;
+    t->h_sync_off = 0u;
+    t->h_sync_w = 0u;
+    t->v_blank = 0u;
+    t->v_sync_off = 0u;
+    t->v_sync_w = 0u;
+    t->pixel_clock = 0ull;
+    t->live = 0u;
+    if (!sg || !sg->has_geom || sg->w == 0u || sg->h == 0u) return;
+    rdna4_agdc_timing_for(sg->w, sg->h, 0, t);
+    if (sg->pixel_clock > 0ull) t->pixel_clock = sg->pixel_clock;
+    if (sg->h_total > sg->w) {
+        t->h_blank = sg->h_total - sg->w;
+        if (t->h_sync_off + t->h_sync_w > t->h_blank) {
+            t->h_sync_w = t->h_blank / 3u;
+            if (t->h_sync_w == 0u) t->h_sync_w = 1u;
+            t->h_sync_off = (t->h_blank > t->h_sync_w) ? ((t->h_blank - t->h_sync_w) / 2u) : 0u;
+        }
+    }
+    if (sg->v_total > sg->h) {
+        t->v_blank = sg->v_total - sg->h;
+        if (t->v_sync_off + t->v_sync_w > t->v_blank) {
+            t->v_sync_w = t->v_blank / 3u;
+            if (t->v_sync_w == 0u) t->v_sync_w = 1u;
+            t->v_sync_off = (t->v_blank > t->v_sync_w) ? ((t->v_blank - t->v_sync_w) / 2u) : 0u;
+        }
+    }
+}
+
 static inline int rdna4_agdc_fill_link_config_ex(uint8_t *out, size_t len, uint32_t fb_index,
                                                  const rdna4_agdc_timing *t,
                                                  const rdna4_agdc_port_state *ps)
@@ -425,6 +498,7 @@ static inline int rdna4_agdc_fill_pipeline_caps_ex(uint8_t *out, size_t len, uin
         return 0;
     }
     if (type == RDNA4_AGDC_IB_TYPE) {
+        if (w == 0u || h == 0u) return 0;
         rdna4_le32(out, 0x08u, 1u);
         rdna4_le32(out, 0x0cu, 1u);
         rdna4_le32(out, 0x10u, RDNA4_AGDC_IB_LATENCY);
@@ -435,6 +509,7 @@ static inline int rdna4_agdc_fill_pipeline_caps_ex(uint8_t *out, size_t len, uin
         return 0;
     }
     if (type == RDNA4_AGDC_SCALER_TYPE) {
+        if (w == 0u || h == 0u) return 0;
         const uint32_t fmts = pixel_formats ? pixel_formats : RDNA4_AGDC_PLANE0_PIXEL_FORMATS_SDR8;
         rdna4_le32(out, 0x08u, 1u);
         rdna4_le32(out, 0x0cu, fmts);

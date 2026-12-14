@@ -12,8 +12,10 @@
 #include <stdint.h>
 
 #include "dcn41_det_pure.h"
+#include "dcn41_dml21_bridge.h"
 #include "dcn41_hazard_pure.h"
 #include "dcn41_modeset.h"
+#include "dcn41_modeset_resize_pure.h"
 #include "dcn_cold_link_pure.h"
 
 namespace rdna4secplane {
@@ -77,6 +79,8 @@ constexpr uint32_t kSeg2HubpReq0AfterSc     = 0x063eu;
 constexpr uint32_t kSeg2HubpReq0Prefetch    = 0x063fu;
 constexpr uint32_t kSeg2HubpReq0PrefetchC   = 0x0640u;
 constexpr uint32_t kSeg2HubpReq0Vblank0     = 0x0641u;
+constexpr uint32_t kSeg2HubpReq0PerLinePre  = 0x0651u;
+constexpr uint32_t kSeg2HubpReq0PerLine     = 0x0652u;
 constexpr uint32_t kSeg2HubpReq0RefToPix    = 0x0654u;
 constexpr uint32_t kSeg2HubpRet0Control     = 0x066du;
 
@@ -86,6 +90,7 @@ constexpr uint32_t kHubpNoOutstandingReq    = (1u << 1);
 constexpr uint32_t kHubpInBlankMask         = (1u << 3);
 constexpr uint32_t kHubpVtgSelShift         = 4u;
 constexpr uint32_t kHubpVtgSelMask          = 0x000000f0u;
+constexpr uint32_t kHubpVreadyAtOrAfterBit  = (1u << 8);
 constexpr uint32_t kHubpSegAllocErrMask     = (1u << 11);
 constexpr uint32_t kHubpUnderflowMask       = 0x70000000u; // bits [30:28]
 constexpr uint32_t kHubpUnderflowClear      = (1u << 31);
@@ -98,6 +103,7 @@ constexpr uint32_t kSeg2DppStride           = 0x016bu;
 constexpr uint32_t kSeg2DppTop0Control      = 0x0cc5u;
 constexpr uint32_t kSeg2Cnvc0PixFmt         = 0x0ccfu;
 constexpr uint32_t kSeg2Cnvc0FmtCntl        = 0x0cd0u;
+constexpr uint32_t kSeg2Cnvc0Alpha2BitLut   = rdna4modeset::kSeg2Cnvc0Alpha2BitLut;
 constexpr uint32_t kSeg2Cnvc0PreCscMode     = 0x0cdfu;
 constexpr uint32_t kSeg2Dscl0SclMode        = 0x0d08u;
 constexpr uint32_t kSeg2Dscl0TwoTapCntl     = 0x0d0bu;
@@ -322,6 +328,10 @@ struct BringupConfig {
 	uint32_t plannedDetSegs { rdna4det::kDisp2DetSegs };
 	BufferLayout buffers {};
 	bool coldStartPrimary { false };
+	const rdna4dml::PipeHubpRegs *dmlHubp { nullptr };
+	const rdna4det::HubpTtuTiming *dmlTtu { nullptr };
+	uint32_t dchubRefClkKhz { 0u };
+	int32_t planeDepth { 0 }; // 0 = ARGB8888 (fmt 8), 1 = ARGB2101010 (fmt 10)
 };
 
 struct BringupResult {
@@ -480,7 +490,9 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 	    cfg.width < 640u || cfg.width > 7680u || cfg.height < 480u || cfg.height > 4320u ||
 	    cfg.pitchPx < cfg.width || static_cast<uint64_t>(cfg.pitchPx) * 4ULL > kMaxPitchBytes ||
 	    cfg.hTotal <= cfg.width || cfg.vTotal <= cfg.height ||
-	    cfg.pixelClockKhz == 0u || cfg.plannedDetSegs < rdna4det::kDisp2DetSegs) {
+	    cfg.pixelClockKhz == 0u ||
+	    cfg.plannedDetSegs == 0u || cfg.plannedDetSegs > rdna4det::kHardwareCrbBudgetSegs ||
+	    (cfg.planeDepth != 0 && cfg.planeDepth != 1)) {
 		res.status = Status::InvalidArgs;
 		return res;
 	}
@@ -597,52 +609,30 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 		return fail(Status::ProgrammingFailed);
 	}
 
-	const uint32_t refKhz = cfg.refClkKhz ? cfg.refClkKhz : kDefaultRefClkKhz;
-	const uint64_t refToPix64 = (static_cast<uint64_t>(refKhz) << 19) / static_cast<uint64_t>(cfg.pixelClockKhz);
-	const uint32_t refToPix = (refToPix64 == 0ULL) ? 1u
-	                        : ((refToPix64 > 0x1fffffu) ? 0x1fffffu : static_cast<uint32_t>(refToPix64));
-	const uint64_t refPerH64 = (static_cast<uint64_t>(cfg.hTotal) * static_cast<uint64_t>(refKhz)) /
-	                           static_cast<uint64_t>(cfg.pixelClockKhz);
-	const uint32_t refPerHTotal = (refPerH64 == 0ULL) ? 1u
-	                            : ((refPerH64 > 0x1fffffu) ? 0x1fffffu : static_cast<uint32_t>(refPerH64));
-	const uint64_t refHbe64 = (static_cast<uint64_t>(cfg.hBlankEnd) * static_cast<uint64_t>(refKhz)) /
-	                          static_cast<uint64_t>(cfg.pixelClockKhz);
-	const uint32_t refHBlankEnd = (refHbe64 > 0x1fffu) ? 0x1fffu : static_cast<uint32_t>(refHbe64);
-	const uint32_t vpDim = ((cfg.height & 0xFFFFu) << 16) | (cfg.width & 0xFFFFu);
-	const uint32_t hBlankReg = ((cfg.hBlankEnd & 0x3fffu) << 16) | (cfg.hBlankStart & 0x3fffu);
-	const uint32_t vBlankReg = ((cfg.vBlankEnd & 0x3fffu) << 16) | (cfg.vBlankStart & 0x3fffu);
+	const uint32_t pixFmt = (cfg.planeDepth == 1) ? 10u : 8u; // ARGB2101010 or ARGB8888
+	rdna4modeset::ResizeIo rio {};
+	rio.cookie = hw.cookie;
+	rio.rdSeg = hw.rdSeg;
+	rio.wrSeg = hw.wrSeg;
+	rio.delayUs = hw.delayUs;
 
 	bool progOk = true;
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0VmAperLo + hb, vmLo);
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0VmAperHi + hb, vmHi);
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0VmL1Tlb + hb, vmTlb);
-	progOk &= safe_wr(hw, 2u, kSeg2Hubp0SurfConfig + hb, 8u); // ARGB8888
+	progOk &= safe_wr(hw, 2u, kSeg2Hubp0SurfConfig + hb, pixFmt);
 	progOk &= safe_wr(hw, 2u, kSeg2Hubp0AddrConfig + hb, 0u);
 	progOk &= safe_wr(hw, 2u, kSeg2Hubp0TilingConfig + hb, 0x80u); // linear SW_MODE=0
-	progOk &= safe_wr(hw, 2u, kSeg2Hubp0PriVpStart + hb, 0u);
-	progOk &= safe_wr(hw, 2u, kSeg2Hubp0PriVpDim + hb, vpDim);
-	progOk &= safe_wr(hw, 2u, kSeg2Hubp0SecVpDim + hb, vpDim);
-	progOk &= safe_wr(hw, 2u, kSeg2Hubp0ReqSizeCfg + hb, 0x05500300u);
-	progOk &= safe_wr(hw, 2u, kSeg2Hubp0ReqSizeCfgC + hb, 0u);
-	progOk &= safe_wr(hw, 2u, kSeg2Hubp0DebugDb + hb, (1u << 8));
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0SurfPitch + hb, (cfg.pitchPx - 1u) & 0xFFFFu);
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0Vmid + hb, 0u);
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0SurfCtrl + hb, 0u);
 	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0FlipCtrl + hb, 0u);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0ExpMode + hb, 0x55u);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0TtuQosWm + hb, (0x0400u << 16) | 0x0100u);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0GlobalTtu + hb, 0x00001000u);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0SurfTtu0 + hb, (refPerHTotal < 0x7fffffu) ? refPerHTotal : 0x7fffffu);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0SurfTtu1 + hb, (refPerHTotal < 0x7fffffu) ? refPerHTotal : 0x7fffffu);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0Blank0 + hb, ((cfg.vBlankEnd & 0x7fffu) << 16) | refHBlankEnd);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0Blank1 + hb, 1u);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0DstDim + hb, refPerHTotal);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0AfterSc + hb, 0u);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0Prefetch + hb, 0x01000000u);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0PrefetchC + hb, 0x00100000u);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0Vblank0 + hb, 0u);
-	progOk &= safe_wr(hw, 2u, kSeg2HubpReq0RefToPix + hb, refToPix);
+	// Initialize standard non-swapped ARGB crossbar before DML RMW of plane1BaseAddress.
 	progOk &= safe_wr(hw, 2u, kSeg2HubpRet0Control + hb, 0x00e40000u);
+	progOk &= rdna4modeset::programHubpGeometryAndDlgLocked(
+	    rio, cfg.pipe, 0u, 0u, cfg.width, cfg.height, cfg.pitchPx,
+	    cfg.hTotal, cfg.hBlankEnd, cfg.vBlankEnd,
+	    cfg.pixelClockKhz, cfg.dchubRefClkKhz,
+	    cfg.dmlHubp, cfg.dmlTtu);
 
 	// Enable DPP_TOP clock before reading or programming clock-gated DSCL/CM registers.
 	const uint32_t dppTop = safe_rd(hw, 2u, kSeg2DppTop0Control + db);
@@ -650,26 +640,19 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 		return fail(Status::ProgrammingFailed);
 	}
 	if (hw.delayUs) hw.delayUs(hw.cookie, 10u);
-	const uint32_t lbMem = safe_rd(hw, 2u, kSeg2Dscl0LbMemCtrl + db);
 	const uint32_t cmCtl = safe_rd(hw, 2u, kSeg2Cm0Control + db);
-	if (lbMem == 0xFFFFFFFFu || cmCtl == 0xFFFFFFFFu) {
+	if (cmCtl == 0xFFFFFFFFu) {
 		return fail(Status::ProgrammingFailed);
 	}
-	progOk &= safe_wr(hw, 2u, kSeg2Cnvc0PixFmt + db, 8u); // ARGB8888
+	progOk &= safe_wr(hw, 2u, kSeg2Cnvc0PixFmt + db, pixFmt);
 	progOk &= safe_wr(hw, 2u, kSeg2Cnvc0FmtCntl + db, 0x24000100u);
+	if (cfg.planeDepth == 1) {
+		progOk &= safe_wr(hw, 2u, kSeg2Cnvc0Alpha2BitLut + db, 0xffaa5500u);
+	}
 	progOk &= safe_wr(hw, 2u, kSeg2Cnvc0PreCscMode + db, 0u);
-	progOk &= safe_wr(hw, 2u, kSeg2Dscl0SclMode + db, 1u); // RGB bypass
-	progOk &= safe_wr(hw, 2u, kSeg2Dscl0TwoTapCntl + db, 0x01110111u);
-	progOk &= safe_wr(hw, 2u, kSeg2Dscl0HScaleRatio + db, 0x01000000u);
-	progOk &= safe_wr(hw, 2u, kSeg2Dscl0HInit + db, 0u);
-	progOk &= safe_wr(hw, 2u, kSeg2Dscl0VScaleRatio + db, 0x01000000u);
-	progOk &= safe_wr(hw, 2u, kSeg2Dscl0VInit + db, 0u);
-	progOk &= safe_wr(hw, 2u, kSeg2Dscl0OtgHBlank + db, hBlankReg);
-	progOk &= safe_wr(hw, 2u, kSeg2Dscl0OtgVBlank + db, vBlankReg);
-	progOk &= safe_wr(hw, 2u, kSeg2Dscl0RecoutStart + db, 0u);
-	progOk &= safe_wr(hw, 2u, kSeg2Dscl0RecoutSize + db, vpDim);
-	progOk &= safe_wr(hw, 2u, kSeg2Dscl0MpcSize + db, vpDim);
-	progOk &= safe_wr(hw, 2u, kSeg2Dscl0LbMemCtrl + db, (lbMem & ~0x3f03u) | 0x3f00u);
+	progOk &= rdna4modeset::programDsclUnityBypass(
+	    rio, cfg.pipe, cfg.width, cfg.height,
+	    cfg.hBlankStart, cfg.hBlankEnd, cfg.vBlankStart, cfg.vBlankEnd);
 	progOk &= safe_wr(hw, 2u, kSeg2Cm0Control + db, cmCtl | 1u);
 
 	// Enable OPP pipe clock before programming DPG solid blank.
@@ -689,8 +672,22 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 	// 5. Under atomic OTG_MASTER_UPDATE_LOCK: ADDR + MPCC + MPC_OUT_MUX + UNBLANK.
 	const uint32_t g2 = safe_rd(hw, 2u, kSeg2Otg0GlobalCtrl2 + ob);
 	const uint32_t mpccCtlPrev = safe_rd(hw, 3u, kSeg3Mpcc0Control + mb);
-	if (g2 == 0xFFFFFFFFu || mpccCtlPrev == 0xFFFFFFFFu) {
+	const uint32_t otgVStartup = safe_rd(hw, 2u, rdna4modeset::kSeg2Otg0VStartup + ob);
+	const uint32_t otgVUpdate  = safe_rd(hw, 2u, rdna4modeset::kSeg2Otg0VUpdate + ob);
+	const uint32_t otgVReady   = safe_rd(hw, 2u, rdna4modeset::kSeg2Otg0VReady + ob);
+	if (g2 == 0xFFFFFFFFu || mpccCtlPrev == 0xFFFFFFFFu ||
+	    otgVStartup == 0xFFFFFFFFu || otgVUpdate == 0xFFFFFFFFu || otgVReady == 0xFFFFFFFFu) {
 		return fail(Status::LockTimeout);
+	}
+	const uint32_t vStartupLines = otgVStartup & 0x7fffu;
+	const uint32_t vUpdOffPx     = otgVUpdate & 0xffffu;
+	const uint32_t vUpdWidthPx   = (otgVUpdate >> 16) & 0xffffu;
+	const uint32_t vReadyOffPx   = otgVReady & 0xffffu;
+	bool vreadyAfterVsync = false;
+	if (vStartupLines > 0u && cfg.hTotal > 0u) {
+		const uint32_t linesDelta = (vReadyOffPx + vUpdWidthPx + vUpdOffPx) / cfg.hTotal;
+		vreadyAfterVsync = (vStartupLines <= linesDelta) ||
+		                   ((vStartupLines - linesDelta) <= cfg.vBlankEnd);
 	}
 	const uint32_t g2Next = (g2 & ~kOtgLockSelMask) | ((cfg.otg << kOtgLockSelShift) & kOtgLockSelMask);
 	if (!safe_wr(hw, 2u, kSeg2Otg0GlobalCtrl2 + ob, g2Next) ||
@@ -725,9 +722,12 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 	commitOk &= safe_wr(hw, 3u, muxReg, 0x4100u | (cfg.pipe & 0x0fu));
 	commitOk &= safe_wr(hw, 3u, denormReg, 0x00fff000u);
 	commitOk &= safe_wr(hw, 3u, cscReg, 0u);
-	// Unblank HUBP (clear BLANK_EN while keeping VTG_SEL == otg and clearing underflow).
-	commitOk &= safe_wr(hw, 2u, kSeg2Hubp0Cntl + hb,
-	                    ((cfg.otg << kHubpVtgSelShift) & kHubpVtgSelMask) | kHubpUnderflowClear);
+	// Unblank HUBP (clear BLANK_EN while preserving VTG_SEL, VREADY_AT_OR_AFTER_VSYNC, and pulsing underflow clear).
+	const uint32_t hubpRunCntl =
+	    ((cfg.otg << kHubpVtgSelShift) & kHubpVtgSelMask) |
+	    (vreadyAfterVsync ? kHubpVreadyAtOrAfterBit : 0u);
+	commitOk &= safe_wr(hw, 2u, kSeg2Hubp0Cntl + hb, hubpRunCntl | kHubpUnderflowClear);
+	commitOk &= safe_wr(hw, 2u, kSeg2Hubp0Cntl + hb, hubpRunCntl);
 	// Always unlock OTG_MASTER_UPDATE_LOCK even if a write failed.
 	commitOk &= safe_wr(hw, 2u, kSeg2Otg0MasterLock + ob, 0u);
 	if (!commitOk) return fail(Status::ProgrammingFailed);
@@ -759,8 +759,19 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 		return fail(Status::DetBudgetMismatch);
 	}
 
-	// 6d. Verify zero HUBP underflow/seg-alloc error and zero OPTC underflow
-	// (never touching OPTC bit 0 SOFT_RESET).
+	// 7. Disable DPG and confirm DPG_DOUBLE_BUFFER_PENDING == 0 (50 ms adaptive poll) BEFORE
+	// checking live underflow so HUBP->DPP->MPC->OPP->OPTC scanout is actually verified live.
+	if (!safe_wr(hw, 2u, kSeg2Dpg0Control + dpgB, 0u)) {
+		return fail(Status::DpgPendingTimeout);
+	}
+	const bool dpgClear = poll_vupdate_adaptive(hw, [&]() {
+		const uint32_t st = safe_rd(hw, 2u, kSeg2Dpg0Status + dpgB);
+		return st != 0xFFFFFFFFu && (st & kDpgPendingMask) == 0u;
+	});
+	if (!dpgClear) return fail(Status::DpgPendingTimeout);
+
+	// 8. Clear transition latches and verify zero HUBP underflow/seg-alloc error and zero OPTC
+	// underflow on the live unblanked scanout path (never touching OPTC bit 0 SOFT_RESET).
 	const uint32_t optcReg = rdna4det::kSeg2Optc0Global + odmB;
 	const uint32_t optcBefore = safe_rd(hw, 2u, optcReg);
 	if (optcBefore == 0xFFFFFFFFu || (optcBefore & rdna4det::kOptcSoftResetBit) != 0u) {
@@ -768,7 +779,9 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 	}
 	const uint32_t optcBase = optcBefore & ~rdna4det::kOptcWriteClearMask;
 	if (!safe_wr(hw, 2u, optcReg, optcBase | rdna4det::kOptcUnderflowClear) ||
-	    !safe_wr(hw, 2u, optcReg, optcBase)) {
+	    !safe_wr(hw, 2u, optcReg, optcBase) ||
+	    !safe_wr(hw, 2u, kSeg2Hubp0Cntl + hb, hubpRunCntl | kHubpUnderflowClear) ||
+	    !safe_wr(hw, 2u, kSeg2Hubp0Cntl + hb, hubpRunCntl)) {
 		return fail(Status::UnderflowDetected);
 	}
 	if (hw.delayUs) hw.delayUs(hw.cookie, kUnderflowDwellUs);
@@ -783,16 +796,6 @@ inline BringupResult bringup_secondary_plane(const PlaneHw &source, const Bringu
 	    (hubpAfter & (kHubpUnderflowMask | kHubpSegAllocErrMask)) != 0u) {
 		return fail(Status::UnderflowDetected);
 	}
-
-	// 7. Disable DPG and confirm DPG_DOUBLE_BUFFER_PENDING == 0 (50 ms adaptive poll).
-	if (!safe_wr(hw, 2u, kSeg2Dpg0Control + dpgB, 0u)) {
-		return fail(Status::DpgPendingTimeout);
-	}
-	const bool dpgClear = poll_vupdate_adaptive(hw, [&]() {
-		const uint32_t st = safe_rd(hw, 2u, kSeg2Dpg0Status + dpgB);
-		return st != 0xFFFFFFFFu && (st & kDpgPendingMask) == 0u;
-	});
-	if (!dpgClear) return fail(Status::DpgPendingTimeout);
 
 	if (fault.lost) return fail(Status::MmioUnavailable);
 	res.status = Status::Ok;
