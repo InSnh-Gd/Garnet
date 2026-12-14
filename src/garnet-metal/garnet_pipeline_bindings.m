@@ -1023,22 +1023,21 @@ static BOOL gm_v4_fill_set0_desc_buf_slice_ex(id dev,
             if (slots && b->slot_index < GM_STAGE_MAX_BUFS &&
                 ((slots->buf_mask >> b->slot_index) & 1u) &&
                 slots->bufs[b->slot_index].gpu_va != 0ull) {
-                uint64_t vkOff = 0ull, vkRng = 0ull;
-                int useZero = 0;
-                uint64_t align = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? minUboAlign : minSsboAlign;
-                uint64_t maxR  = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? maxUboRange : maxSsboRange;
+                const uint64_t align = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? minUboAlign : minSsboAlign;
+                const uint64_t maxR  = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? maxUboRange : maxSsboRange;
                 const uint64_t vkBase = slots->bufs[b->slot_index].vk_offset;
-                if (rdna4x_v4_compute_set0_buf_window(vkBase,
-                                                      slots->bufs[b->slot_index].offset,
-                                                      slots->bufs[b->slot_index].length,
-                                                      align, maxR,
-                                                      &vkOff, &vkRng, &residual, &useZero) && !useZero) {
+                gm_storage_buf_rebase_t reb;
+                if (gm_storage_buf_rebase(vkBase,
+                                          slots->bufs[b->slot_index].offset,
+                                          slots->bufs[b->slot_index].length,
+                                          align, maxR, &reb) && !reb.use_null_page && !reb.needs_staging) {
                     const uint64_t bufEnd = vkBase + slots->bufs[b->slot_index].length;
-                    const uint64_t remLen = (vkOff < bufEnd) ? (bufEnd - vkOff) : 0ull;
-                    const uint64_t effRng = vkRng ? vkRng : remLen;
+                    const uint64_t remLen = (reb.desc_vk_offset < bufEnd) ? (bufEnd - reb.desc_vk_offset) : 0ull;
+                    const uint64_t effRng = reb.desc_range ? reb.desc_range : remLen;
                     if (effRng > 0ull) {
-                        bufVa = (slots->bufs[b->slot_index].gpu_va - vkBase) + vkOff;
+                        bufVa = (slots->bufs[b->slot_index].gpu_va - vkBase) + reb.desc_vk_offset;
                         rng = (VkDeviceSize)effRng;
+                        residual = reb.bias_bytes;
                     }
                 }
             }
@@ -1241,18 +1240,17 @@ static GM_OBJC_EXT_RETAINED BOOL gm_v4_emit_set0_writes(RDNA4CommandBuffer *cb, 
             if (slots && b->slot_index < GM_STAGE_MAX_BUFS &&
                 ((slots->buf_mask >> b->slot_index) & 1u) &&
                 slots->bufs[b->slot_index].vk_buf != VK_NULL_HANDLE) {
-                uint64_t vkOff = 0ull, vkRng = 0ull;
-                int useZero = 0;
-                uint64_t align = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? minUboAlign : minSsboAlign;
-                uint64_t maxR  = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? maxUboRange : maxSsboRange;
-                if (rdna4x_v4_compute_set0_buf_window(slots->bufs[b->slot_index].vk_offset,
-                                                      slots->bufs[b->slot_index].offset,
-                                                      slots->bufs[b->slot_index].length,
-                                                      align, maxR,
-                                                      &vkOff, &vkRng, &residual, &useZero) && !useZero) {
+                const uint64_t align = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? minUboAlign : minSsboAlign;
+                const uint64_t maxR  = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? maxUboRange : maxSsboRange;
+                gm_storage_buf_rebase_t reb;
+                if (gm_storage_buf_rebase(slots->bufs[b->slot_index].vk_offset,
+                                          slots->bufs[b->slot_index].offset,
+                                          slots->bufs[b->slot_index].length,
+                                          align, maxR, &reb) && !reb.use_null_page && !reb.needs_staging) {
                     vkb = slots->bufs[b->slot_index].vk_buf;
-                    off = (VkDeviceSize)vkOff;
-                    rng = vkRng ? (VkDeviceSize)vkRng : VK_WHOLE_SIZE;
+                    off = (VkDeviceSize)reb.desc_vk_offset;
+                    rng = reb.desc_range ? (VkDeviceSize)reb.desc_range : VK_WHOLE_SIZE;
+                    residual = reb.bias_bytes;
                 }
             }
             if (inForStage && b->slot_index < 31u) {
@@ -1671,17 +1669,28 @@ GARNET_INTERNAL BOOL rdna4_v4_bind_set0(RDNA4CommandBuffer *cb, id dev, VkComman
         const VkDescriptorType ty = (VkDescriptorType)b->vk_type;
         if (ty == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
             VkBuffer vkb = dummyVk;
-            VkDeviceSize off = 0u, rng = VK_WHOLE_SIZE;
+            VkDeviceSize off = 0u;
+            VkDeviceSize rng = dummy ? (VkDeviceSize)dummy->_len : VK_WHOLE_SIZE;
             if (st && b->slot_index < 31u && ((st->bufMask >> b->slot_index) & 1u)) {
                 VkBuffer sb = st->buf[b->slot_index].vkBuf ? st->buf[b->slot_index].vkBuf : st->buf[b->slot_index].buf;
                 if (sb != VK_NULL_HANDLE) {
                     const uint64_t vkBase = st->buf[b->slot_index].b
                         ? (uint64_t)[st->buf[b->slot_index].b rdna4VkOffset] : 0ull;
                     const uint64_t mOff = st->buf[b->slot_index].off;
-                    vkb = sb;
-                    off = (VkDeviceSize)(vkBase + mOff);
-                    uint64_t len = st->buf[b->slot_index].len;
-                    rng = (len > mOff) ? (VkDeviceSize)(len - mOff) : VK_WHOLE_SIZE;
+                    const uint64_t len = st->buf[b->slot_index].len;
+                    const uint64_t align = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                        ? (RDNA4R.lim.minUniformBufferOffsetAlignment ?: 16ull)
+                        : (RDNA4R.lim.minStorageBufferOffsetAlignment ?: 4ull);
+                    const uint64_t maxR = (ty == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                        ? (RDNA4R.lim.maxUniformBufferRange ?: 0ull)
+                        : (RDNA4R.lim.maxStorageBufferRange ?: 0ull);
+                    gm_storage_buf_rebase_t reb;
+                    if (gm_storage_buf_rebase(vkBase, mOff, len, align, maxR, &reb) &&
+                        !reb.use_null_page && !reb.needs_staging) {
+                        vkb = sb;
+                        off = (VkDeviceSize)reb.desc_vk_offset;
+                        rng = reb.desc_range ? (VkDeviceSize)reb.desc_range : VK_WHOLE_SIZE;
+                    }
                 }
             }
             if (vkb == VK_NULL_HANDLE) continue;

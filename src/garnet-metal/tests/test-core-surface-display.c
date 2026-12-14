@@ -2601,6 +2601,61 @@ static void test_blit_copy_image_compatible_and_whole_plan(void) {
     assert(!gm_blit_whole_copy_plan(100u, 100u, 1u, 1u, 1u, 1u, 64u, 64u, 1u, 1u, 1u, 1u, &plan));
 }
 
+static void test_422_formats_and_simmetalhost_wait_sched(void) {
+    /* 1. MTLPixelFormatGBGR422 (240) and MTLPixelFormatBGRG422 (241) lookup & Vulkan mapping. */
+    const gm_fmt_info_t *gbgr = gm_fmt_lookup(GM_PF_GBGR422);
+    const gm_fmt_info_t *bgrg = gm_fmt_lookup(GM_PF_BGRG422);
+    assert(gbgr != NULL && bgrg != NULL);
+    assert(gbgr->vk_fmt == VK_FORMAT_G8B8G8R8_422_UNORM && gbgr->bytes_per_block == 2u && gbgr->block_dim == 1u);
+    assert(bgrg->vk_fmt == VK_FORMAT_B8G8R8G8_422_UNORM && bgrg->bytes_per_block == 2u && bgrg->block_dim == 1u);
+    assert(gm_fmt_is_422(GM_PF_GBGR422) && gm_fmt_is_422(GM_PF_BGRG422) && !gm_fmt_is_422(GM_PF_BGRA8Unorm));
+
+    /* 422 views are mutually compatible, never alias non-422 16-bit formats. */
+    assert(gm_fmt_view_compatible(GM_PF_GBGR422, GM_PF_BGRG422));
+    assert(gm_fmt_view_compatible(GM_PF_BGRG422, GM_PF_GBGR422));
+    assert(!gm_fmt_view_compatible(GM_PF_GBGR422, GM_PF_RG8Unorm));
+    assert(!gm_fmt_view_compatible(GM_PF_R16Unorm, GM_PF_BGRG422));
+
+    /* Descriptor validation: requires 2D/2DArray, non-MSAA, even width. */
+    gm_tex_desc_t d422 = {
+        .texture_type = GM_TEX_2D, .pixel_format = GM_PF_GBGR422,
+        .width = 1920u, .height = 1080u, .depth = 1u,
+        .mipmap_level_count = 1u, .sample_count = 1u, .array_length = 1u,
+    };
+    assert(gm_tex_validate_desc(&d422, 16384u, 2048u, 2048u, 0xFu));
+    d422.pixel_format = GM_PF_BGRG422;
+    assert(gm_tex_validate_desc(&d422, 16384u, 2048u, 2048u, 0xFu));
+    d422.width = 1921u; /* Odd width rejected */
+    assert(!gm_tex_validate_desc(&d422, 16384u, 2048u, 2048u, 0xFu));
+    d422.width = 1920u;
+    d422.texture_type = GM_TEX_3D;
+    assert(!gm_tex_validate_desc(&d422, 16384u, 2048u, 2048u, 0xFu));
+    d422.texture_type = GM_TEX_2D_MS;
+    d422.sample_count = 4u;
+    assert(!gm_tex_validate_desc(&d422, 16384u, 2048u, 2048u, 0xFu));
+
+    /* Linear-over-buffer rejects 422; IOSurface FourCC round-trips 'yuvs'/'YUY2' & '2vuy'/'UYVY'. */
+    assert(!gm_tex_linear_over_buffer_ok(GM_TEX_2D, GM_PF_GBGR422, 1u, 1u, 3840u, 256u, false, true, false));
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x79757673u, 2u) == GM_PF_GBGR422);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x59555932u, 2u) == GM_PF_GBGR422);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x32767579u, 2u) == GM_PF_BGRG422);
+    assert(gm_mtl_fmt_for_iosurface_fourcc(0x55595659u, 2u) == GM_PF_BGRG422);
+
+    /* 2. SimMetalHost drawn-first waitUntilScheduled guard & GARNET_SYNC_WAIT_SCHEDULED overrides. */
+    assert(gm_cb_proc_requires_drawn_first_sched("SimMetalHost"));
+    assert(gm_cb_proc_requires_drawn_first_sched("/Applications/Xcode.app/Contents/Developer/Platforms/SimMetalHost"));
+    assert(!gm_cb_proc_requires_drawn_first_sched("WindowServer"));
+    assert(!gm_cb_proc_requires_drawn_first_sched("SimMetalHostHelper"));
+    assert(!gm_cb_proc_requires_drawn_first_sched(NULL));
+    assert(!gm_cb_proc_requires_drawn_first_sched(""));
+
+    assert(gm_cb_sync_wait_sched_policy("SimMetalHost", NULL));
+    assert(!gm_cb_sync_wait_sched_policy("SimMetalHost", "0")); /* explicit kill-switch */
+    assert(gm_cb_sync_wait_sched_policy("WindowServer", "1"));  /* explicit triage force */
+    assert(!gm_cb_sync_wait_sched_policy("WindowServer", NULL));
+    assert(!gm_cb_sync_wait_sched_policy("Safari", NULL));
+}
+
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
     test_present_hold_condvar_wakeups();
@@ -2623,6 +2678,7 @@ int main(void) {
     test_wait_scheduled_decoupling_ex();
     test_managed_parent_buf_view_and_texel_write_policy();
     test_blit_copy_image_compatible_and_whole_plan();
+    test_422_formats_and_simmetalhost_wait_sched();
     printf("PASS test-core-surface-display\n");
     return 0;
 }

@@ -90,6 +90,8 @@ enum {
     GM_PF_BC6H_RGBUfloat        = 151u,
     GM_PF_BC7_RGBAUnorm         = 152u,
     GM_PF_BC7_RGBAUnorm_sRGB    = 153u,
+    GM_PF_GBGR422               = 240u,
+    GM_PF_BGRG422               = 241u,
     GM_PF_Depth16Unorm          = 250u,
     GM_PF_Depth32Float          = 252u,
     GM_PF_Stencil8              = 253u,
@@ -164,6 +166,7 @@ const gm_fmt_info_t *gm_fmt_color_view_lookup(uint32_t base_fmt, VkFormat base_v
 bool                 gm_fmt_is_depth(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_stencil(uint32_t mtl_pixel_format);
 bool                 gm_fmt_is_depth_stencil(uint32_t mtl_pixel_format);
+bool                 gm_fmt_is_422(uint32_t mtl_pixel_format);
 bool                 gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt);
 
 /* Integer render target clear saturation & color write-mask mapping. */

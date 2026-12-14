@@ -113,6 +113,57 @@ VkAttachmentLoadOp gm_continuation_load_op(bool has_aspect, VkAttachmentLoadOp r
     return requested;
 }
 
+bool gm_storage_buf_rebase(uint64_t vk_base, uint64_t bind_offset, uint64_t buf_len,
+                           uint64_t min_align, uint64_t max_range,
+                           gm_storage_buf_rebase_t *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (buf_len == 0ull || bind_offset >= buf_len) {
+        out->use_null_page = true;
+        return true;
+    }
+    if (bind_offset > UINT64_MAX - vk_base) return false;
+    uint64_t align = min_align < 4ull ? 4ull : min_align;
+    if ((align & (align - 1ull)) != 0ull) {
+        uint64_t p = 4ull;
+        while (p < align && p < (UINT64_C(1) << 30)) p <<= 1;
+        align = p;
+    }
+    const uint64_t abs_off = vk_base + bind_offset;
+    const uint64_t aligned_off = abs_off & ~(align - 1ull);
+    const uint64_t bias = abs_off - aligned_off;
+    if (bias > UINT32_MAX) return false;
+    const uint64_t rem = buf_len - bind_offset;
+    if (bias > UINT64_MAX - rem) return false;
+    uint64_t range = rem + bias;
+    if (max_range > 0ull && range > max_range) range = max_range;
+    out->desc_vk_offset = aligned_off;
+    out->desc_range = range;
+    out->bias_bytes = (uint32_t)bias;
+    out->needs_staging = (aligned_off < vk_base);
+    return true;
+}
+
+bool gm_resolve_safe_buf_binding(uint64_t gpu_va, uint64_t offset, uint64_t length,
+                                 uint64_t zero_addr,
+                                 uint64_t *out_va, uint64_t *out_off,
+                                 uint64_t *out_len, uint32_t *out_residual) {
+    if (!out_va || !out_off || !out_len || !out_residual) return false;
+    const bool is_null_or_oob = (gpu_va == 0ull) || (length > 0ull && offset >= length);
+    if (is_null_or_oob) {
+        *out_va = zero_addr;
+        *out_off = 0ull;
+        *out_len = 0ull;
+        *out_residual = 0u;
+        return false;
+    }
+    *out_va = gpu_va;
+    *out_off = offset;
+    *out_len = length;
+    *out_residual = (uint32_t)(offset & 0xFFFFFFFFu);
+    return true;
+}
+
 void gm_pack_v4_stage_inputs(const gm_stage_slots_t *st,
                              uint64_t zero_addr,
                              uint64_t arg_table_addr,
@@ -130,11 +181,14 @@ void gm_pack_v4_stage_inputs(const gm_stage_slots_t *st,
         uint32_t i = (uint32_t)__builtin_ctz(bmask);
         bmask &= (bmask - 1u);
         const gm_buf_slot_t *s = &st->bufs[i];
-        /* Use internal non-pinning VA accessor for managed buffers. */
-        out->buf_gpu_addr[i] = s->managed ? gm_managed_internal_va(s->managed) : s->gpu_va;
-        out->buf_bind_offset[i] = s->offset;
-        out->buf_length[i] = s->length;
-        out->buf_desc_residual[i] = (uint32_t)(s->offset & 0xFFFFFFFFu);
+        /* Use internal non-pinning VA accessor for managed buffers; route null/OOB bindings
+         * onto zero_addr so shader storage reads cannot trigger UTCL2 page faults. */
+        const uint64_t raw_va = s->managed ? gm_managed_internal_va(s->managed) : s->gpu_va;
+        (void)gm_resolve_safe_buf_binding(raw_va, s->offset, s->length, zero_addr,
+                                          &out->buf_gpu_addr[i],
+                                          &out->buf_bind_offset[i],
+                                          &out->buf_length[i],
+                                          &out->buf_desc_residual[i]);
     }
 
     uint64_t tlo = st->tex_mask_lo;

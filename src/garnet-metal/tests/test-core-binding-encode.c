@@ -658,6 +658,58 @@ static void test_bindless_retry_lod_noop_and_slot0_fallback(void) {
     assert(fb.minLod == 0.0f && fb.maxLod == 0.0f);
 }
 
+static void test_storage_buf_rebase_and_null_pointer_guard(void) {
+    /* 1. Unaligned storage-buffer offset rebasing (e.g. Photoshop compute byte/4B offsets). */
+    gm_storage_buf_rebase_t r;
+    /* Aligned offset -> zero bias. */
+    assert(gm_storage_buf_rebase(256ull, 64ull, 1024ull, 16ull, 0ull, &r));
+    assert(!r.use_null_page && !r.needs_staging &&
+           r.desc_vk_offset == 320ull && r.bias_bytes == 0u && r.desc_range == 960ull);
+
+    /* Unaligned 4-byte offset under 16-byte minStorageBufferOffsetAlignment -> rebase down + 4B bias. */
+    assert(gm_storage_buf_rebase(256ull, 20ull, 1024ull, 16ull, 0ull, &r));
+    assert(!r.use_null_page && !r.needs_staging &&
+           r.desc_vk_offset == 272ull && r.bias_bytes == 4u && r.desc_range == 1008ull);
+
+    /* Unaligned odd byte offset under 64-byte alignment -> rebase down + 37B bias, clamped by maxRange. */
+    assert(gm_storage_buf_rebase(1024ull, 37ull, 4096ull, 64ull, 2048ull, &r));
+    assert(!r.use_null_page && !r.needs_staging &&
+           r.desc_vk_offset == 1024ull && r.bias_bytes == 37u && r.desc_range == 2048ull);
+
+    /* Suballocated vk_base unaligned to min_align cannot back up past vk_base -> flags needs_staging. */
+    assert(gm_storage_buf_rebase(16ull, 4ull, 1024ull, 64ull, 0ull, &r));
+    assert(!r.use_null_page && r.needs_staging && r.desc_vk_offset == 0ull && r.bias_bytes == 20u);
+
+    /* Empty buffer or bind_offset >= buf_len routes cleanly to null-page dummy buffer. */
+    assert(gm_storage_buf_rebase(0ull, 0ull, 0ull, 16ull, 0ull, &r) && r.use_null_page && r.bias_bytes == 0u);
+    assert(gm_storage_buf_rebase(256ull, 1024ull, 1024ull, 16ull, 0ull, &r) && r.use_null_page);
+    assert(gm_storage_buf_rebase(256ull, 2048ull, 1024ull, 16ull, 0ull, &r) && r.use_null_page);
+
+    /* Overflow rejected fail-closed. */
+    assert(!gm_storage_buf_rebase(UINT64_MAX - 8ull, 16ull, 64ull, 16ull, 0ull, &r));
+
+    /* 2. Shader null-pointer read guard in gm_pack_v4_stage_inputs & gm_resolve_safe_buf_binding. */
+    const uint64_t kZeroPage = 0x700000000ull;
+    gm_stage_slots_t st;
+    memset(&st, 0, sizeof(st));
+    st.buf_mask = (1u << 0) | (1u << 1) | (1u << 2);
+    /* Slot 0: valid buffer */
+    st.bufs[0] = (gm_buf_slot_t){ .gpu_va = 0x800000000ull, .offset = 24ull, .length = 256ull };
+    /* Slot 1: null/zero GPU VA -> must redirect to zero_addr with zero offset/residual */
+    st.bufs[1] = (gm_buf_slot_t){ .gpu_va = 0ull, .offset = 128ull, .length = 512ull };
+    /* Slot 2: out-of-range offset >= length -> must redirect to zero_addr to prevent UTCL2 fault */
+    st.bufs[2] = (gm_buf_slot_t){ .gpu_va = 0x900000000ull, .offset = 256ull, .length = 256ull };
+
+    rdna4x_v4_stage_inputs_t v4in;
+    gm_pack_v4_stage_inputs(&st, kZeroPage, 0x2000ull, 0x3000ull, &v4in);
+    assert(v4in.buf_gpu_addr[0] == 0x800000000ull && v4in.buf_bind_offset[0] == 24ull &&
+           v4in.buf_length[0] == 256ull && v4in.buf_desc_residual[0] == 24u);
+    assert(v4in.buf_gpu_addr[1] == kZeroPage && v4in.buf_bind_offset[1] == 0ull &&
+           v4in.buf_length[1] == 0ull && v4in.buf_desc_residual[1] == 0u);
+    assert(v4in.buf_gpu_addr[2] == kZeroPage && v4in.buf_bind_offset[2] == 0ull &&
+           v4in.buf_length[2] == 0ull && v4in.buf_desc_residual[2] == 0u);
+}
+
 int main(void) {
     test_bindless_fence_gated_recycling();
     test_draw_cache_backing_gen_and_continuation();
@@ -666,6 +718,7 @@ int main(void) {
     test_v021_unaligned_fill_and_constexpr_sampler_mgr();
     test_depth_stencil_access_queries();
     test_bindless_retry_lod_noop_and_slot0_fallback();
+    test_storage_buf_rebase_and_null_pointer_guard();
     printf("PASS test-core-binding-encode\n");
     return 0;
 }

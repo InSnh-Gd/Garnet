@@ -111,15 +111,15 @@ static void gm_compute_fill_buf_residuals(const rdna4x_v4_bind_plan_t *plan,
             b->vk_type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) continue;
         uint32_t residual = 0u;
         if (((slots->buf_mask >> b->slot_index) & 1u) && slots->bufs[b->slot_index].gpu_va != 0ull) {
-            uint64_t vkOff = 0ull, vkRng = 0ull;
-            int useZero = 0;
             const uint64_t align = (b->vk_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? minUboAlign : minSsboAlign;
             const uint64_t maxR  = (b->vk_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ? maxUboRange : maxSsboRange;
-            (void)rdna4x_v4_compute_set0_buf_window(0ull,
-                                                    slots->bufs[b->slot_index].offset,
-                                                    slots->bufs[b->slot_index].length,
-                                                    align, maxR,
-                                                    &vkOff, &vkRng, &residual, &useZero);
+            gm_storage_buf_rebase_t reb;
+            if (gm_storage_buf_rebase(slots->bufs[b->slot_index].vk_offset,
+                                      slots->bufs[b->slot_index].offset,
+                                      slots->bufs[b->slot_index].length,
+                                      align, maxR, &reb) && !reb.use_null_page && !reb.needs_staging) {
+                residual = reb.bias_bytes;
+            }
         }
         outRes[b->slot_index] = residual;
     }

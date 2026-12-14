@@ -78,6 +78,8 @@ static const gm_fmt_info_t k_fmt_table[] = {
     { GM_PF_BC6H_RGBUfloat,        VK_FORMAT_BC6H_UFLOAT_BLOCK,        VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,          16, 4, 3,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
     { GM_PF_BC7_RGBAUnorm,         VK_FORMAT_BC7_UNORM_BLOCK,          VK_FORMAT_BC7_SRGB_BLOCK,    VK_FORMAT_UNDEFINED,          16, 4, 4,  0, GM_FMT_KIND_BC,      false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
     { GM_PF_BC7_RGBAUnorm_sRGB,    VK_FORMAT_BC7_SRGB_BLOCK,           VK_FORMAT_BC7_UNORM_BLOCK,   VK_FORMAT_UNDEFINED,          16, 4, 4,  0, GM_FMT_KIND_BC,      true,  GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_GBGR422,               VK_FORMAT_G8B8G8R8_422_UNORM,       VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           2, 1, 3,  8, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
+    { GM_PF_BGRG422,               VK_FORMAT_B8G8R8G8_422_UNORM,       VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           2, 1, 3,  8, GM_FMT_KIND_UNORM,   false, GM_ASP_C,  GM_ASP_C,  GM_ASP_C  },
     { GM_PF_Depth16Unorm,          VK_FORMAT_D16_UNORM,                VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           2, 1, 1, 16, GM_FMT_KIND_DEPTH,   false, GM_ASP_D,  GM_ASP_D,  GM_ASP_D  },
     { GM_PF_Depth32Float,          VK_FORMAT_D32_SFLOAT,               VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           4, 1, 1, 32, GM_FMT_KIND_DEPTH,   false, GM_ASP_D,  GM_ASP_D,  GM_ASP_D  },
     { GM_PF_Stencil8,              VK_FORMAT_S8_UINT,                  VK_FORMAT_UNDEFINED,         VK_FORMAT_UNDEFINED,           1, 1, 1,  8, GM_FMT_KIND_STENCIL, false, GM_ASP_S,  GM_ASP_S,  GM_ASP_S  },
@@ -120,8 +122,15 @@ bool gm_fmt_is_depth_stencil(uint32_t mtl_pixel_format) {
     return gm_fmt_is_depth(mtl_pixel_format) || gm_fmt_is_stencil(mtl_pixel_format);
 }
 
+bool gm_fmt_is_422(uint32_t mtl_pixel_format) {
+    return mtl_pixel_format == GM_PF_GBGR422 || mtl_pixel_format == GM_PF_BGRG422;
+}
+
 bool gm_fmt_view_compatible(uint32_t base_fmt, uint32_t view_fmt) {
     if (base_fmt == GM_PF_Depth32Float_Stencil8 && view_fmt == 261u) return true;
+    if (gm_fmt_is_422(base_fmt) || gm_fmt_is_422(view_fmt)) {
+        return gm_fmt_is_422(base_fmt) && gm_fmt_is_422(view_fmt);
+    }
     if (base_fmt == view_fmt) return gm_fmt_lookup(base_fmt) != NULL;
     const gm_fmt_info_t *a = gm_fmt_lookup(base_fmt);
     const gm_fmt_info_t *b = gm_fmt_lookup(view_fmt);
@@ -250,6 +259,13 @@ bool gm_tex_validate_desc(const gm_tex_desc_t *desc, uint32_t max_dim_2d,
     if (!gm_fmt_lookup(desc->pixel_format)) return false;
     if (desc->width == 0u || desc->height == 0u || desc->depth == 0u) return false;
     if (desc->mipmap_level_count == 0u || desc->array_length == 0u) return false;
+    if (gm_fmt_is_422(desc->pixel_format)) {
+        /* Packed 4:2:2 requires 2D/2DArray, non-MSAA, and even horizontal texel count. */
+        if ((desc->texture_type != GM_TEX_2D && desc->texture_type != GM_TEX_2D_ARRAY) ||
+            desc->sample_count > 1u || (desc->width & 1u) != 0u) {
+            return false;
+        }
+    }
 
     if (!gm_msaa_sample_count_valid(desc->sample_count, device_sample_mask, desc->texture_type))
         return false;
@@ -333,7 +349,7 @@ bool gm_tex_linear_over_buffer_ok(uint32_t tex_type, uint32_t mtl_fmt,
     if (is_imported && !imported_env) return false;
     if (tex_type != GM_TEX_2D || mip_levels != 1u || array_len != 1u) return false;
     const gm_fmt_info_t *f = gm_fmt_lookup(mtl_fmt);
-    if (!f || f->block_dim != 1u || gm_fmt_is_depth_stencil(mtl_fmt)) return false;
+    if (!f || f->block_dim != 1u || gm_fmt_is_depth_stencil(mtl_fmt) || gm_fmt_is_422(mtl_fmt)) return false;
     if (bytes_per_row == 0u) return false;
     if (pitch_align > 1ull && (bytes_per_row % pitch_align) != 0ull) return false;
     return true;
@@ -433,6 +449,8 @@ static uint32_t gm_iosurface_fourcc_for_mtl_fmt(uint32_t mtl_pixel_format) {
     case GM_PF_RGB10A2Unorm:    return 0x5231306Bu; /* 'R10k' */
     case GM_PF_R8Unorm:         return 0x4C303038u; /* 'L008' */
     case GM_PF_RG8Unorm:        return 0x32433038u; /* '2C08' */
+    case GM_PF_GBGR422:         return 0x79757673u; /* 'yuvs' */
+    case GM_PF_BGRG422:         return 0x32767579u; /* '2vuy' */
     default:                    return 0u;
     }
 }
@@ -501,6 +519,10 @@ uint32_t gm_mtl_fmt_for_iosurface_fourcc(uint32_t fourcc, uint32_t bytes_per_ele
     case 0x5231306Bu: /* 'R10k' */ return GM_PF_RGB10A2Unorm;
     case 0x4C303038u: /* 'L008' */ return GM_PF_R8Unorm;
     case 0x32433038u: /* '2C08' */ return GM_PF_RG8Unorm;
+    case 0x79757673u: /* 'yuvs' */
+    case 0x59555932u: /* 'YUY2' */ return GM_PF_GBGR422;
+    case 0x32767579u: /* '2vuy' */
+    case 0x55595659u: /* 'UYVY' */ return GM_PF_BGRG422;
     case 0u:
         if (bytes_per_element == 8u) return GM_PF_RGBA16Float;
         if (bytes_per_element == 4u) return GM_PF_BGRA8Unorm;

@@ -4024,7 +4024,7 @@ static pthread_once_t g_syncWaitSchedOnce = PTHREAD_ONCE_INIT;
 static BOOL           g_syncWaitSchedForced = NO;
 static void gm_cb_init_sync_wait_sched(void) {
     const char *e = garnet_getenv("GARNET_SYNC_WAIT_SCHEDULED");
-    g_syncWaitSchedForced = (e && strcmp(e, "1") == 0) ? YES : NO;
+    g_syncWaitSchedForced = gm_cb_sync_wait_sched_policy(getprogname(), e) ? YES : NO;
 }
 static BOOL gm_cb_sync_wait_sched_forced(void) {
     pthread_once(&g_syncWaitSchedOnce, gm_cb_init_sync_wait_sched);

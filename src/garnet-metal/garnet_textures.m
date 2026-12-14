@@ -4168,7 +4168,8 @@ static void gm_ioaccel_vram_mem_retire_cb(void *arg) {
 - (VkImageView)rdna4StorageViewForMip:(uint32_t)lv {
     if (_img == VK_NULL_HANDLE || !RDNA4R.ok || !RDNA4R.coreDev.vk.create_image_view) return VK_NULL_HANDLE;
     const RDNA4Fmt *f = _pf == MTLPixelFormatA8Unorm ? _fmt : rdna4_fmt(_pf);
-    if (!f || (f->flags & RDNA4F_BC) || rdna4_fmt_ds(_pf) || _samples > 1u || lv >= (_mips ?: 1u)) {
+    if (!f || (f->flags & RDNA4F_BC) || rdna4_fmt_ds(_pf) || gm_fmt_is_422((uint32_t)_pf) ||
+        _samples > 1u || lv >= (_mips ?: 1u)) {
         return VK_NULL_HANDLE;
     }
     VkFormat stVk = (f->storageVk != VK_FORMAT_UNDEFINED) ? f->storageVk : f->vk;

@@ -548,6 +548,26 @@ static inline bool gm_cb_wait_scheduled_needs_completion_ex(bool force_sync_env,
         has_ios_handoff, schedule_after_publish, allow_ws_async_sched, only_ioaccel_published);
 }
 
+/* Returns true for processes whose cross-process IOSurface presentation assumes
+ * drawn-first synchronous completion inside waitUntilScheduled (e.g. SimMetalHost). */
+static inline bool gm_cb_proc_requires_drawn_first_sched(const char *progname) {
+    if (!progname || !progname[0]) return false;
+    const char *base = progname;
+    for (const char *p = progname; *p; ++p) {
+        if (*p == '/') base = p + 1;
+    }
+    return strcmp(base, "SimMetalHost") == 0;
+}
+
+/* Resolves forced completion-wait policy for waitUntilScheduled:
+ * GARNET_SYNC_WAIT_SCHEDULED=0 disables forced sync (kill-switch), =1 forces sync
+ * for any process, and unset enables drawn-first sync for SimMetalHost. */
+static inline bool gm_cb_sync_wait_sched_policy(const char *progname, const char *sync_env) {
+    if (sync_env && sync_env[0] == '0' && sync_env[1] == '\0') return false;
+    if (sync_env && sync_env[0] == '1' && sync_env[1] == '\0') return true;
+    return gm_cb_proc_requires_drawn_first_sched(progname);
+}
+
 /* Whether periodic idle VRAM->DRAM readback should run: shared-VRAM IOAccelResource2 surfaces
  * never enroll (IOSurfaceLock triggers kernel pageoff on demand); WindowServer OPTIMAL+DCC
  * display surfaces flush to DRAM only when capture/Screen Sharing or explicit readback is active. */
