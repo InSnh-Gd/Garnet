@@ -353,6 +353,35 @@ static inline bool gm_cb_commit_and_hold_should_flush_on_query(bool held_on_queu
     return held_on_queue;
 }
 
+typedef struct {
+    bool wait_prior_handoff;
+    bool publish_new_handoff;
+    bool require_async_retire;
+} gm_cb_iosurface_handoff_plan_t;
+
+/* Plan IOSurface handoff chaining under _commitMu. Writeback CBs publish a new
+ * handoff group; non-writeback CBs presenting drawables still wait on any pending
+ * prior handoff so an empty presentDrawable CB cannot present before publish. */
+static inline gm_cb_iosurface_handoff_plan_t gm_cb_plan_iosurface_handoff(
+    bool has_ios_writebacks,
+    size_t present_drawable_count,
+    bool has_prior_handoff) {
+    gm_cb_iosurface_handoff_plan_t plan = { false, false, false };
+    if (has_ios_writebacks) {
+        plan.wait_prior_handoff = has_prior_handoff;
+        plan.publish_new_handoff = true;
+        plan.require_async_retire = true;
+        return plan;
+    }
+    if (present_drawable_count > 0u && has_prior_handoff) {
+        plan.wait_prior_handoff = true;
+        plan.publish_new_handoff = false;
+        plan.require_async_retire = true;
+        return plan;
+    }
+    return plan;
+}
+
 /* Telemetry ring helpers. */
 void gm_cblog_init(gm_cblog_t *log);
 void gm_cblog_flush_interval(gm_cblog_t *log, uint64_t now_ns);

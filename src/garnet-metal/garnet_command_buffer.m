@@ -1561,13 +1561,19 @@ static void gm_cf_release_bytes_chunk_tag(void *tag) {
 
 // The caller holds _commitMu so a direct wait cannot retire frames out of submission order.
 - (void)rdna4ChainIOSurfaceHandoff GM_OBJC_DIRECT {
-    if (!_hasIOSWritebacks) return;
+    const gm_cb_iosurface_handoff_plan_t plan = gm_cb_plan_iosurface_handoff(
+        _hasIOSWritebacks ? true : false,
+        _presentDrawables.count,
+        _q->_lastIOSurfaceHandoff != nil);
+    if (!plan.require_async_retire) return;
     if (!_retireDoneSem) _retireDoneSem = dispatch_semaphore_create(0);
     _asyncCommitted = YES;
-    _priorIOSurfaceHandoff = _q->_lastIOSurfaceHandoff;
-    _iosHandoff = dispatch_group_create();
-    dispatch_group_enter(_iosHandoff);
-    _q->_lastIOSurfaceHandoff = _iosHandoff;
+    if (plan.wait_prior_handoff) _priorIOSurfaceHandoff = _q->_lastIOSurfaceHandoff;
+    if (plan.publish_new_handoff) {
+        _iosHandoff = dispatch_group_create();
+        dispatch_group_enter(_iosHandoff);
+        _q->_lastIOSurfaceHandoff = _iosHandoff;
+    }
 }
 
 - (BOOL)rdna4WaitTimelineVal:(uint64_t)sigVal onComputeQueue:(BOOL)isCompute GM_OBJC_DIRECT {
@@ -3511,6 +3517,14 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     if (_kernelEnd < _kernelStart) _kernelEnd = _kernelStart;
     _gpuStart = (_kernelEnd > 0.0) ? _kernelEnd : 1e-6;
 
+    /* Chain any pending IOSurface handoff BEFORE gm_cb_submitted so a concurrent
+     * waitUntilCompleted cannot bypass _priorIOSurfaceHandoff on an empty presentDrawable CB. */
+    if (_q) {
+        pthread_mutex_lock(&_q->_commitMu);
+        if (!_iosHandoff && !_priorIOSurfaceHandoff) [self rdna4ChainIOSurfaceHandoff];
+        pthread_mutex_unlock(&_q->_commitMu);
+    }
+
     if (!_scheduleAfterPublish) {
         NSArray *schedH = nil;
         dispatch_semaphore_t schedSem = nil;
@@ -3542,9 +3556,8 @@ static BOOL gm_cb_compute_display_pipe_sync(RDNA4CommandBuffer *cb, BOOL checkPr
     dispatch_queue_t retireQ = gm_cb_retire_dispatch_queue();
     if (_q) {
         pthread_mutex_lock(&_q->_commitMu);
-        if (!_iosHandoff) [self rdna4ChainIOSurfaceHandoff];
+        if (_scheduleAfterPublish) gm_cb_submitted_locked(self);
     }
-    if (_q && _scheduleAfterPublish) gm_cb_submitted_locked(self);
     dispatch_async(retireQ, ^{
         [self rdna4RetireCompletedOnQueue:retireQ];
     });

@@ -1043,6 +1043,29 @@ static void test_commit_and_hold_and_wait_sched_pins(void) {
     free(qbuf);
 }
 
+static void test_present_drawable_iosurface_handoff_plan(void) {
+    /* Writeback CB without prior handoff publishes a new handoff group. */
+    gm_cb_iosurface_handoff_plan_t p1 = gm_cb_plan_iosurface_handoff(true, 0u, false);
+    assert(!p1.wait_prior_handoff && p1.publish_new_handoff && p1.require_async_retire);
+
+    /* Writeback CB with prior handoff chains onto prior AND publishes a new handoff group. */
+    gm_cb_iosurface_handoff_plan_t p2 = gm_cb_plan_iosurface_handoff(true, 0u, true);
+    assert(p2.wait_prior_handoff && p2.publish_new_handoff && p2.require_async_retire);
+
+    /* Empty presentDrawable CB following a pending writeback MUST wait on prior handoff
+     * without overwriting the queue's writeback handoff slot. */
+    gm_cb_iosurface_handoff_plan_t p3 = gm_cb_plan_iosurface_handoff(false, 1u, true);
+    assert(p3.wait_prior_handoff && !p3.publish_new_handoff && p3.require_async_retire);
+
+    /* presentDrawable CB with no prior writeback does not require handoff chaining. */
+    gm_cb_iosurface_handoff_plan_t p4 = gm_cb_plan_iosurface_handoff(false, 1u, false);
+    assert(!p4.wait_prior_handoff && !p4.publish_new_handoff && !p4.require_async_retire);
+
+    /* Non-writeback, non-presenting CB does not spuriously block on a prior writeback. */
+    gm_cb_iosurface_handoff_plan_t p5 = gm_cb_plan_iosurface_handoff(false, 0u, true);
+    assert(!p5.wait_prior_handoff && !p5.publish_new_handoff && !p5.require_async_retire);
+}
+
 int main(void) {
     test_pipelining_fifo_and_superseded_dispcopy();
     test_cb_scoped_managed_filter_and_gfx12_dst_stage();
@@ -1054,6 +1077,7 @@ int main(void) {
     test_event_seg_plan_ios_import_and_rpbuf_size();
     test_targeted_indirect_compute_barrier_and_source_pins();
     test_commit_and_hold_and_wait_sched_pins();
+    test_present_drawable_iosurface_handoff_plan();
     puts("PASS test-core-command-sched");
     return 0;
 }
