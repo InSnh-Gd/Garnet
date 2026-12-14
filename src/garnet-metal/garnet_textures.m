@@ -13,14 +13,12 @@
 #include "garnet_managed_dirty.h"
 #include "garnet_fsr3_metal.h"
 #include "garnet_swizzle.h"
-#include "garnet_scanout_flip_pure.h"
 #include "core/gm_ioaccel_vram_cache.h"
 #include <IOSurface/IOSurface.h>
 #include <string.h>
 
 GARNET_INTERNAL_EXTERN BOOL rdna4_vs_cache_has_iosurface(uint32_t iosId);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ioaccel_linear_storage_supported(VkFormat vkFmt);
-GARNET_INTERNAL_EXTERN BOOL rdna4_legacy_sideband_scanout_enabled(void);
 
 @interface GarnetSurfaceUpload : NSObject {
 @public
@@ -2649,8 +2647,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                                          const gm_ioaccel_vram_val_t *val,
                                          id anchorObj,
                                          BOOL cached,
-                                         BOOL cacheHit,
-                                         BOOL sidebandDisp) {
+                                         BOOL cacheHit) {
     tex->_dev = dev;
     [tex gmPopulateDescFields:d heap:nil];
     CFRetain(iosurface);
@@ -2658,7 +2655,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
     tex->_iosId = iosId;
     tex->_iosPlane = plane;
     tex->_iosBpr = pbpr;
-    tex->_disp = sidebandDisp;
+    tex->_disp = NO;
     tex->_captureSurface = (d.usage == MTLTextureUsageUnknown ||
                             (d.usage & MTLTextureUsageRenderTarget) != 0u) &&
                           rdna4_is_capture_surface_caller();
@@ -2727,11 +2724,6 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
 
     const NSUInteger texW = d.width ?: 1u;
     const NSUInteger texH = d.height ?: 1u;
-    const BOOL disp = rdna4_classify_disp_surface(iosurface, d.usage, texW, texH, plane);
-    const uint32_t surfFourcc = (uint32_t)IOSurfaceGetPixelFormat(iosurface);
-    const BOOL legacySideband = rdna4_legacy_sideband_scanout_enabled();
-    const BOOL sidebandDisp = (disp && gm_scanout_sideband_allowed(
-        surfFourcc, legacySideband ? true : false, false)) ? YES : NO;
     const BOOL cacheFmt = (d.pixelFormat != MTLPixelFormatA8Unorm) || (fmt == rdna4_fmt(d.pixelFormat));
 
     /* Shared-VRAM IOAccelResource2 / GarnetVidMemory path for cross-process App and
@@ -2746,9 +2738,8 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
         ? gm_ioaccel_vram_cache_has_surface(iosId, (uint32_t)plane, (uint32_t)texW, (uint32_t)texH,
                                             (uint32_t)pbpr, (uint64_t)allocSz, (uintptr_t)base, rdna4_now())
         : NO;
-    const BOOL preferIoAccelVram = gm_iosurface_prefer_ioaccel_vram_ex(
-        disp ? true : false, surfFourcc, inVsCache ? true : false,
-        inIoAccelVramCache ? true : false, legacySideband ? true : false) ? YES : NO;
+    const BOOL preferIoAccelVram = gm_iosurface_prefer_ioaccel_vram(
+        inVsCache ? true : false, inIoAccelVramCache ? true : false) ? YES : NO;
     const SEL iosAlignSel = (d.usage == MTLTextureUsageShaderRead)
         ? @selector(iosurfaceReadOnlyTextureAlignmentBytes)
         : @selector(iosurfaceTextureAlignmentBytes);
@@ -2845,7 +2836,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                     return nil;
                 }
                 gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                             &hitVal, (__bridge id)hitVal.anchor, YES, YES, sidebandDisp);
+                                             &hitVal, (__bridge id)hitVal.anchor, YES, YES);
                 return self;
             }
 
@@ -2879,7 +2870,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                                 return nil;
                             }
                             gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                                         &missVal, anchor, YES, NO, sidebandDisp);
+                                                         &missVal, anchor, YES, NO);
                             return self;
                         }
                         /* Concurrent miss race: reuse sibling thread's newly cached entry if present. */
@@ -2891,7 +2882,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                                 return nil;
                             }
                             gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                                         &hitVal, (__bridge id)hitVal.anchor, YES, YES, sidebandDisp);
+                                                         &hitVal, (__bridge id)hitVal.anchor, YES, YES);
                             return self;
                         }
                         /* Cache full/pressured: keep this import directly on an uncached standin wrapper. */
@@ -2905,7 +2896,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
                             return nil;
                         }
                         gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                                     &missVal, anchor, NO, NO, sidebandDisp);
+                                                     &missVal, anchor, NO, NO);
                         return self;
                     }
                     if (importIoctlFailed && resId != 0u) {
@@ -2936,7 +2927,7 @@ static void gm_populate_ioaccel_vram_tex(RDNA4Texture *tex,
             if (gm_ioaccel_vram_import_vk_resources(d, fmt, texW, texH, pbpr, iosId, curSeed,
                                                     resId, wantStorageLin, &val, &importIoctlFailed)) {
                 gm_populate_ioaccel_vram_tex(self, dev, d, iosurface, iosId, plane, pbpr,
-                                             &val, nil, NO, NO, sidebandDisp);
+                                             &val, nil, NO, NO);
                 return self;
             }
             if (importIoctlFailed && resId != 0u) {
@@ -4322,8 +4313,7 @@ static void gm_ioaccel_vram_mem_retire_cb(void *arg) {
 - (void)rdna4SetLastWriterWasGfxAttachment:(BOOL)v { _lastWriterWasGfxAttachment = v; }
 - (BOOL)rdna4IsDisp {
     RDNA4Texture *root = gm_tex_root(self);
-    return root && (root->_disp || root->_dispImgOnly ||
-                    atomic_load_explicit(&root->_primaryPlane, memory_order_acquire));
+    return root && (root->_disp || root->_dispImgOnly);
 }
 - (BOOL)rdna4DispImgOnly { return _dispImgOnly; }
 - (IOSurfaceRef)rdna4UCSurface {

@@ -42,7 +42,7 @@ fi
 dep_check_exports "$lib" "${REQUIRED_SYMBOLS[@]}"
 contents=$(strings "$lib") || dep_fail "cannot inspect strings in $lib"
 grep -F 'GarnetDriver' <<< "$contents" >/dev/null || dep_fail "missing GarnetDriver in $lib"
-if grep -E 'Navi48Bringup|RDNA4Bringup|import_shadow_bo|ac_darwin_shadow' <<< "$contents" >/dev/null; then
+if grep -E 'Navi48Bringup|RDNA4Bringup|import_shadow_bo|ac_darwin_shadow|radv_darwin_scanout_' <<< "$contents" >/dev/null; then
     dep_fail "retired service or symbol name in $lib"
 fi
 dep_verify_rev "$lib" mesa "$MESA_COMMIT" GARNET_ALLOW_STALE_RADV

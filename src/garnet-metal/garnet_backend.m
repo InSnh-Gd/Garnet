@@ -1963,7 +1963,7 @@ static BOOL gm_alloc_bda_mapped_bo(size_t bytes, VkBuffer *outBuf, VkDeviceMemor
     return YES;
 }
 
-/* Typed Mesa 27 RADV Darwin compute PM4 + timeline syncobj transport (radv_darwin_scanout.h). */
+/* Typed Mesa 27 RADV Darwin compute PM4 + timeline syncobj transport. */
 typedef struct {
     gm_radv_submit_compute_pm4_v1_fn submit_fn;
     gm_radv_wait_seqno_v1_fn         wait_fn;

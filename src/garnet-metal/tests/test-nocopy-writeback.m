@@ -748,57 +748,6 @@ static int menuBlitRepaint(const char *mode) {
     return 0;
 }
 
-static void VKAPI_CALL scanoutCopy(VkCommandBuffer command, VkBuffer source, VkBuffer destination,
-        uint32_t count, const VkBufferCopy *regions) {
-    (void)command;
-    for (uint32_t index = 0; index < count; ++index)
-        memcpy((uint8_t *)destination + regions[index].dstOffset,
-            (const uint8_t *)source + regions[index].srcOffset, regions[index].size);
-}
-
-static int scanoutPlaneOffset(BOOL partial, BOOL overflow) {
-    const size_t width = 3840, height = 2160, pitch = 15360, bytes = pitch * height;
-    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
-        (id)kIOSurfaceWidth: @(width), (id)kIOSurfaceHeight: @(height),
-        (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @(pitch),
-        (id)kIOSurfaceAllocSize: @(pitch + bytes), (id)kIOSurfacePixelFormat: @((uint32_t)0x42475241),
-        (id)kIOSurfacePlaneInfo: @[@{
-            (id)kIOSurfacePlaneWidth: @(width), (id)kIOSurfacePlaneHeight: @(height),
-            (id)kIOSurfacePlaneBytesPerElement: @4, (id)kIOSurfacePlaneBytesPerRow: @(pitch),
-            (id)kIOSurfacePlaneOffset: @(pitch), (id)kIOSurfacePlaneSize: @(bytes),
-        }],
-    });
-    require(surface && IOSurfaceGetPlaneCount(surface) == 1 &&
-        IOSurfaceLock(surface, 0, NULL) == kIOReturnSuccess, "cannot create one-plane scanout fixture");
-    uint8_t *allocation = IOSurfaceGetBaseAddress(surface);
-    uint8_t *plane = IOSurfaceGetBaseAddressOfPlane(surface, 0);
-    require(plane == allocation + pitch, "fixture did not preserve the plane offset");
-    uint8_t *previous = malloc(bytes), *slot = malloc(bytes);
-    require(previous && slot, "cannot allocate scanout fixture slots");
-    memset(allocation, 0xff, pitch);
-    memset(previous, 0xee, bytes);
-    memset(slot, 0xdd, bytes);
-    for (size_t row = 0; row < height; ++row) memset(plane + row * pitch, (uint8_t)(row % 237), pitch);
-    RDNA4S.pw = (uint32_t)width; RDNA4S.ph = (uint32_t)height; RDNA4S.pitch = (uint32_t)pitch;
-    RDNA4S.buf[0] = (VkBuffer)previous; RDNA4S.buf[1] = (VkBuffer)slot;
-    rdna4df_plan_t plan = { .slot = 1, .base = partial ? 0 : -1,
-        .rect = {11, 0, 19, overflow ? (int32_t)height : 2} };
-    vkCmdPipelineBarrier = barrier; vkCmdCopyBuffer = scanoutCopy;
-    rdna4s_record_copy(NULL, (VkBuffer)allocation, (size_t)(plane - allocation), &plan);
-    if (partial && !overflow) {
-        for (size_t row = 0; row < 2; ++row)
-            memcpy(previous + row * pitch + 44, plane + row * pitch + 44, 32);
-    }
-    const uint8_t *expected = partial && !overflow ? previous : plane;
-    require(!memcmp(slot, expected, bytes), "scanout did not copy pixels from the IOSurface plane");
-    IOSurfaceUnlock(surface, 0, NULL);
-    CFRelease(surface);
-    free(slot); free(previous);
-    printf("SCANOUT_PLANE_OFFSET_PASS offset=%zu bytes=%zu partial=%d overflow=%d simulated_vulkan=1\n",
-        pitch, bytes, partial, overflow);
-    return 0;
-}
-
 int main(int argc, const char **argv) { @autoreleasepool {
     if (argc != 2) return 2;
     alarm(15);
@@ -814,9 +763,6 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if (!strcmp(argv[1], "menu-init-retry")) return menuAfterAbandonedCommand(YES, NO);
     if (!strcmp(argv[1], "menu-shared-scratch")) return menuAfterAbandonedCommand(NO, YES);
     if (!strncmp(argv[1], "blit-", 5)) return menuBlitRepaint(argv[1]);
-    if (!strcmp(argv[1], "scanout-offset-full")) return scanoutPlaneOffset(NO, NO);
-    if (!strcmp(argv[1], "scanout-offset-partial")) return scanoutPlaneOffset(YES, NO);
-    if (!strcmp(argv[1], "scanout-offset-overflow")) return scanoutPlaneOffset(YES, YES);
     BOOL linear = !strcmp(argv[1], "linear-segment");
     BOOL writable = linear || !strcmp(argv[1], "writable-segment");
     BOOL segment = writable || !strcmp(argv[1], "readonly-segment");

@@ -539,19 +539,7 @@ For completed segments, `W` reports `copies` for image-to-buffer write-back
 and `linear` for direct writes made visible to the host. Earlier logs can omit
 `W` for completed linear writes.
 
-`/private/tmp/garnet-present-capture` (root- or WindowServer-owned regular file)
-enables top-64-row captures after accepted DP presents for WindowServer only
-(rolling 16 records, <=2 Hz with backoff). Normal, deferred-copy and retry
-presents can schedule one background capture at a time. The capture reserves
-the accepted slot through the GPU copy into host-cached staging memory and
-samples the IOSurface before and after that copy. GPU completion and file I/O
-run outside the scanout mutex. For both top and full captures, the observer
-checks the accepted Present ID, the latched slot and its hardware fetch address
-before and after the readback. If a newer frame replaces it, the pixels remain
-available for comparison but are not verified scanout evidence. Legacy top
-captures have no latch binding. Verify offline with the simulated scanout tests.
-- `run-metal-test.sh test-present-capture`
-- `run-metal-test.sh test-crc-observer`
+For offline analysis of archived VRAM capture directories:
 - `analyze-present-capture.py CAPTURE_DIRECTORY --output REPORT.json`
   (regression: `test-present-analysis.py`)
 

@@ -18,7 +18,7 @@
 | `core/gm_managed_lifecycle.{h,c}` | Dedicated VRAM headroom calculation, internal vs external 6-site BDA pinning split, monotonic `backing_gen`, immutable `contents` plus full-usage cached-GTT shadow, hybrid adaptive lazy promotion triggers, and 85%/70% hysteresis idle VRAM shadow-demotion with anti-thrash cooldown. |
 | `core/gm_bytes_ring.{h,c}` | Per-command-buffer linear staging ring backed by pooled `HOST_VISIBLE \| HOST_COHERENT` Vulkan slab chunks for `setVertexBytes:`, `setFragmentBytes:`, and `setBytes:` with 256-byte offset alignment, automatic chunk growth, and GPU-serial chunk retirement. |
 | `core/gm_texture_format.{h,c}` | Metal-to-Vulkan pixel format table (including native `A8Unorm` render targets), depth/stencil/MSAA validation, integer render-target clear saturation and write-mask mapping, descriptor/view/swizzle checks, layout transition barriers (including unified image layouts), and Host Image Copy bounds guards. |
-| `core/gm_surface_display.{h,c}` | CRC32 and row-sampled diff signatures, IOSurface import and linear `VkImage` reuse cache, WindowServer `OPTIMAL` VRAM surface cache (GFX12 DCC format lists, capture exclusion, Class 2 write-observed admission, 50 ms idle flush), byte-range alias detector, resource ledger, multi-slot scanout flip, and adaptive condvar Present Hold. |
+| `core/gm_surface_display.{h,c}` | CRC32 and row-sampled diff signatures, IOSurface import and linear `VkImage` reuse cache, WindowServer `OPTIMAL` VRAM surface cache (GFX12 DCC format lists, capture exclusion, Class 2 write-observed admission, 50 ms idle flush), byte-range alias detector, resource ledger, and unified DisplayPipe sync / fallback flush policy helpers. |
 | `core/gm_shader_xlate.{h,c}` | ABI v4 `libgarnetxlate` coordinator, persistent 64 MiB-stack worker pool and 64-slot coalescer, Tier-2 memcache, `O_NOFOLLOW` atomic disk cache and LRU trim, SPIR-V binary reflection, and WindowServer hot-swap state machine. |
 | `core/gm_pipeline_core.{h,c}` | Flat PSO state structs, 256-entry Render PSO LRU, open-addressing compute specialization hash table, GPL cache plus `"GRBA"` archive merge, graphics-only opt-in async PSO, WindowServer pre-warm planner, and CoreML/MPS/MPSGraph WMMA dispatch hook (`gm_wmma_dispatch_hook`). |
 | `core/gm_dynamic_render.{h,c}` | `VK_KHR_dynamic_rendering`, `VK_KHR_unified_image_layouts`, `VK_KHR_dynamic_rendering_local_read`, and `MTLStorageModeMemoryless` planning helpers. |
@@ -40,7 +40,7 @@
 | `pm4/gm_pm4_gfx12_defs.h` | AMD GFX12 (`gfx1200` / `gfx1201`) PM4 Type-3 packet opcodes, register byte offsets, bitfields, and status codes shared by the compute and WS2D builders. |
 | `pm4/gm_pm4_shader_cache.{h,c}` | Shared RADV/ACO GFX12 shader binary feeder (`ELF64` / `VK_KHR_pipeline_binary` / `libaco`), single-BO VRAM code-heap suballocator, persistent SHA-256 disk cache, and `GARNET_NATIVE_PM4` kill-switch. |
 | `pm4/gm_pm4_compute.{h,c}` | Direct GFX12 KCQ/UMQ compute PM4 IB builder bypassing `VkCommandBuffer` and `VkDescriptorSet`, with dirty-state elision, bounds-checked IB growth, per-encoder RADV fallback classification, and `RDNA4N_SEL_SUBMIT` framing. |
-| `pm4/gm_pm4_ws2d.{h,c}` | WindowServer 2D composite PM4 path with strict per-pass eligibility checks (falling back to RADV for blur, custom CoreImage/QuartzCore filters, 3D transforms, unsupported blends/formats, MSAA/MRT, or depth/stencil) and direct scanout metadata planning. |
+| `pm4/gm_pm4_ws2d.{h,c}` | WindowServer 2D composite PM4 path with strict per-pass eligibility checks (falling back to RADV for blur, custom CoreImage/QuartzCore filters, 3D transforms, unsupported blends/formats, MSAA/MRT, or depth/stencil) and SDMA direct-copy present planning. |
 
 ## Objective-C ABI shell units (`garnet_*.m`)
 
@@ -49,7 +49,7 @@ Production builds (`build.sh`) compile 41 independent Objective-C units with `-D
 | Group | Compilation units | Responsibilities |
 | --- | --- | --- |
 | Device, backend, and resources | `garnet_device.m`, `garnet_backend.m`, `garnet_resources.m`, `garnet_textures.m`, `garnet_heaps.m`, `garnet_states_residency.m`, `garnet_sparse.m`, `garnet_io_queue.m` | `GarnetDevice` (`MTLIOAccelDevice` / Metal 2/3/4 factories), RADV `dlopen` dispatch, buffers, textures, heaps, samplers/residency sets, sparse PRT, and Metal 3 IOQueue |
-| Surface and scanout | `garnet_surface.m`, `garnet_video_device.m` | WindowServer `OPTIMAL` VRAM surface pool, HDR10/PQ scanout and dual-display `rdna4scan` flip handoff, IOSurface shared VRAM shadows, and `libgarnetvt` video queue bridge |
+| Surface and display | `garnet_surface.m`, `garnet_video_device.m` | WindowServer `OPTIMAL` VRAM fallback surface pool (`g_vsCache`), `ioaccel_vram` shared VRAM sync/publish, `host_import` writeback & pending-publish tracking, and `libgarnetvt` video queue bridge |
 | Shaders and pipelines | `garnet_shaders.m`, `garnet_spvcache.m`, `garnet_pipelines.m`, `garnet_compute_pipelines.m`, `garnet_pipeline_bindings.m`, `garnet_binary_archive.m`, `garnet_dynlib_vft.m`, `garnet_mesh.m` | `libgarnetxlate` ABI v4 AIR-to-SPIR-V pool, Tier-1/Tier-2 SPIR-V cache, render/compute PSOs, ABI v4 binding layout, `MTLBinaryArchive`, `MTLDynamicLibrary`/VFT, and mesh/object shaders |
 | Commands and encoders | `garnet_commands.m`, `garnet_command_buffer.m`, `garnet_render_encoder.m`, `garnet_compute_blit_encoder.m`, `garnet_counters.m`, `garnet_logstate.m` | Command queues, bounded FIFO command buffers, render/compute/blit encoders, timestamp counter sampling, and `MTLLogState` |
 | Arguments and indirect execution | `garnet_arguments.m`, `garnet_argument_encoder.m`, `garnet_argument_summary.m`, `garnet_argument_summary_owners.m`, `garnet_icb.m`, `garnet_icb_execute.m`, `garnet_dgc_execute.m` | Argument buffers, GPU pointer summary shader coordination, indirect command buffers (`MTLIndirectCommandBuffer`), and `VK_EXT_device_generated_commands` |
@@ -68,7 +68,6 @@ Alongside the `core/` (`tests/test-core-*.c`) and `pm4/` (`tests/test_pm4_fastpa
 | `garnet_mtl4_pure.h` | `test-mtl4-pure.c` |
 | `garnet_mtl4_ml_pure.h` | `test-mtl4-ml.c` |
 | `garnet_radv_v021_pure.h` | `test-radv-v021.c` |
-| `garnet_scanout_flip_pure.h` | `test-dispflip.c` |
 | `garnet_tensor_pure.h` | `test-mtl4-tensor.c` |
 | `garnet_tensor_matrix_pure.h` | `test-tensor-matrix-pure.c` |
 

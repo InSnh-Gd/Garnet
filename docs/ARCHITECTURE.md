@@ -99,9 +99,9 @@ Userspace opens `IOAccelGarnetNativeClient` via `IOServiceOpen(..., GARNETN_UC_T
 | Selector range | Symbols | Purpose |
 | --- | --- | --- |
 | `0` to `8` | `RDNA4N_SEL_HELLO`, `QUERYINFO`, `READREGS`, `BOCREATE`, `BOFREE`, `GEMVA`, `CTX`, `SUBMIT`, `WAITSEQ` | Session handshake, VRAM/GTT/pressure info, GEM BOs, per-VMID page tables, GFX/Compute/VCN/SDMA command submission |
-| `9` to `18` | `RDNA4N_SEL_SCAN_*`, `DAL_STEP`, `MODE_TRIAL`, `MODE_HOLD`, `MODE_RELEASE` | Primary zero-copy `rdna4scan` flip slots (`0..2`), DALSMC clock step, and display mode hold |
+| `9` to `14`, `22` to `26` | Reserved (retired sideband scanout selectors) | Retired after unifying all display scanout onto `GarnetDisplayPipe` zero-copy VRAM flips |
+| `15` to `18` | `RDNA4N_SEL_DAL_STEP`, `MODE_TRIAL`, `MODE_HOLD`, `MODE_RELEASE` | DALSMC clock step and display mode trial/hold/release |
 | `21` | `RDNA4N_SEL_BO_IMPORT_HOST` | Host memory import into GPU VA space (`256 MiB` per-BO cap, `4 GiB` total cap) |
-| `22` to `26` | `RDNA4N_SEL_SCANX_*` | Secondary display scanout acquire, register, present, status, and release |
 | `27` to `29`, `32` | `RDNA4N_SEL_BUFFER_COPY`, `BUFFER_FILL`, `QUERY_VIDEO`, `QUERY_TIMESTAMP` | Bounded copy/fill (`<= 1 MiB`), VCN 5.0 codec/DPG capability query, and GPU clock query |
 | `30`, `31`, `39` | `RDNA4N_SEL_BOCREATE_APP`, `BO_IMPORT_HOST_APP`, `BUFFER_COPY_APP` | WebKit GPU sandbox selector aliases remapped in `GarnetNativeClient.cpp` to `3`, `21`, `27` |
 | `40` to `45` | `RDNA4N_SEL_SDMA_*`, `IOSURF_SHADOW_BIND`, `IOSURF_SHADOW_SEED` | Async SDMA 7.0 transfer rings and cross-process IOSurface shared VRAM shadows |
@@ -140,14 +140,14 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 | Area | Default-ON or auto (kill-switch) | Opt-in override |
 | --- | --- | --- |
 | Metal device and memory | `GARNET_SHARED_VRAM=auto` (`=0` disables), `GARNET_DYNAMIC_RENDERING` (`=0`), `GARNET_GPL` (`=0`), `GARNET_HIC` (`=0` / `GARNET_NO_HIC=1`), `GARNET_DESC_BUFFER` (`=0`), `GARNET_SHADER_OBJECT` (`=0`), `GARNET_METAL4` (`=0`), `GARNET_MANAGED_DUALCOPY` (`=0`), `GARNET_ASYNC_PREWARM` (`=0`) | `GARNET_ALLOW=1`, `GARNET_NATIVE_PM4=1`, `GARNET_NATIVE_PM4_WS=1`, `GARNET_UNIFIED_LAYOUT=1`, `GARNET_APP_ASYNC_PSO=1`, `GARNET_MANAGED_ADAPTIVE=1` |
-| Scanout, video, and caches | `GARNET_VT` (`GARNET_NO_VT=1` disables), `GARNET_SCANOUT_FLIP` (`=0`), `GARNET_WS_VRAM_SURF` (`=0`) | `GARNET_WSI_PRESENT_MODE`, `GARNET_NO_HDR_BGRA_SCANOUT=1`, `GARNET_NO_DISK_CACHE=1`, `GARNET_PCACHE_DIR`, `GARNET_VERBOSE=1` |
+| Display, video, and caches | `GARNET_VT` (`GARNET_NO_VT=1` disables), `GARNET_WS_VRAM_SURF` (`=0`) | `GARNET_WSI_PRESENT_MODE`, `GARNET_NO_DISK_CACHE=1`, `GARNET_PCACHE_DIR`, `GARNET_VERBOSE=1` |
 | FX, AFMF, OpenGL, OpenCL | `GARNET_METALFX_BACKEND=auto`, `GARNET_AFMF_STRICT=1` (`=0` relaxes guard) | `GARNET_AFMF=1` (`=0` hard disable), `GARNET_MLFG_ENABLE=1`, `GARNET_FSR4_PROVIDER_PATH`, `GARNET_MLFG_WEIGHTS_PATH`, `GARNET_GL_ZINK=1`, `GARNET_GL_FALLBACK`, `GARNET_OPENCL_CLSPV` |
 
 ## Hot-path call maps and symptom routing
 
 | Symptom area | First 4 to 6 files to inspect |
 | --- | --- |
-| Grey screen, DisplayPipe, `rdna4scan`, HDR10, dual display | `src/garnet/src/GarnetPrimaryFbModeset.cpp`, `src/garnet/src/dcn/dcn_scanout_mt.cpp`, `src/garnet/src/dcn/scanout_pure.h`, `src/garnet/src/dcn/dcn41_hdmi_auto.cpp`, `src/garnet-metal/garnet_surface.m`, `src/garnet-metal/garnet_hdr_pq.h` |
+| Grey screen, DisplayPipe, HDR10, dual display | `src/garnet/src/GarnetPrimaryFbModeset.cpp`, `src/garnet/src/amd/native_disp.cpp`, `src/garnet/src/amd/native_disp_flow.h`, `src/garnet/src/dcn/dcn_display_pipe.cpp`, `src/garnet/src/dcn/dcn41_hdmi_auto.cpp`, `src/garnet-metal/garnet_surface.m` |
 | Idle GPU 100%, high idle power, clocks, SMU, DPM, GFXOFF, UCLK | `src/garnet/src/amd/smu_v14_0_power.cpp`, `src/garnet/src/amd/garnet_power_policy_pure.h`, `src/garnet/src/amd/garnet_telemetry.cpp`, `src/garnet/src/GarnetPrimaryFbFams2Pm.cpp`, `src/garnet/src/amd/amdgpu_init.cpp`, `src/garnet/src/amd/garnet_gfxoff_pure.h` |
 | Compute, Metal 3/4, MES UMQ, VM faults, shaders | `src/garnet/src/amd/garnet_session_vm.cpp`, `src/garnet/src/amd/mes_umq.cpp`, `src/garnet/src/amd/utcl2_fault_pure.h`, `src/garnet/src/GarnetDriverIrq.cpp`, `src/garnet-metal/garnet_shaders.m`, `src/garnet-metal/core/gm_hotpath_dispatch.c` |
 | Video decode/encode stutter (`GarnetVT`, `MediaExtension`, VCN 5.0) | `src/garnet-vt/garnet_vt_decoder.c`, `src/garnet-vt/garnet_vt_pipeline.c`, `src/garnet-media-ext/GarnetMediaExtDecoder.m`, `src/garnet-va-gva/garnet_va_gva_bridge.c`, `src/garnet/src/amd/garnet_vcn_ring.cpp`, `src/garnet/src/amd/vcn_v5_0_0.cpp` |
@@ -155,9 +155,9 @@ Production features default ON with explicit `=0` kill-switches; experimental po
 
 ### Display, scanout, HDR10, and multi-display
 
-- Call path: `WindowServer` -> `GarnetMetal` (`garnet_surface.m`, `core/gm_surface_display.c`, `garnet_hdr_pq.h`) -> `'GRNT'` `RDNA4N_SEL_SCAN_PRESENT` and `RDNA4N_SEL_SCANX_PRESENT` (`GarnetNativeClient.cpp`) -> `dcn_scanout_mt.cpp` (`rdna4scan`) and `GarnetPrimaryFbModeset.cpp` -> `src/dcn41/dcn41_hubp.c` and `dcn41_otg.c`.
+- Call path: `WindowServer` -> `GarnetMetal` (`garnet_textures.m`, `garnet_surface.m`, `core/gm_surface_display.c`) rendering directly into `ioaccel_vram` (`GarnetSharedVramBo`) -> `IOAccelDisplayPipe` (`src/garnet/src/amd/native_disp.cpp`, `native_disp_flow.h`) -> `dcn_display_pipe.cpp` and `GarnetPrimaryFbModeset.cpp` -> `src/dcn41/dcn41_hubp.c` and `dcn41_otg.c` (with native `FP16` `'RGhA'` + hardware ST.2084 PQ OETF for HDR10).
 - Multi-display and DisplayPipe (up to 4 displays across 4 OTGs): `dcn41_hdmi_auto.cpp`, `GarnetDisplayNub.cpp`, and `GarnetAccelLink.cpp` (`disp_hook`) coordinate persistent secondary slots, multi-display hotplug bring-up, and `GarnetDisplayFramebuffer` handoff.
-- Checks: `Garnet,DisplayActive`, `Garnet,MultiDisplayState`, `Garnet,MultiDisplayActiveCount`, `Garnet,MultiDisplaySlotCount`, `Garnet,DisplayPeerLastRefusal`, and `rdna4n_scan_query.flags` (`RDNA4N_SCANQ_HDR10`, `RDNA4N_SCANQ_DUAL_ACTIVE`).
+- Checks: `Garnet,DisplayActive`, `Garnet,MultiDisplayState`, `Garnet,MultiDisplayActiveCount`, `Garnet,MultiDisplaySlotCount`, and `Garnet,DisplayPeerLastRefusal`.
 
 ### Idle power, SMU clocks, DPM, GFXOFF, and UCLK
 

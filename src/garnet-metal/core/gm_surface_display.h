@@ -2,7 +2,7 @@
  * gm_surface_display.h - IOSurface import cache, linear VkImage reuse cache,
  * WindowServer OPTIMAL hi-pool VRAM surface cache (GFX12 DCC format lists, Class 2
  * admission, capture exclusion, 50 ms idle flush), alias detector, ledger, CRC32,
- * multi-slot scanout flip state machine, and adaptive condvar Present Hold.
+ * and unified DisplayPipe ioaccel_vram / fallback publication policy.
  */
 #ifndef GARNET_METAL_CORE_GM_SURFACE_DISPLAY_H
 #define GARNET_METAL_CORE_GM_SURFACE_DISPLAY_H
@@ -33,11 +33,6 @@ extern "C" {
 #define GM_VS_CLASS2_CAP_WARN_BYTES     (96ull << 20)        /* 96 MiB warn pressure ceiling */
 #define GM_VS_CLASS2_CAP_CRITICAL_BYTES UINT64_C(0)          /* 0 MiB critical pressure ceiling */
 
-#define GM_DF_MAX_SLOTS             8u
-#define GM_DF_HOLD_ADAPT_DECAY      8u
-#define GM_DF_HOLD_WINDOW_NS        UINT64_C(3000000)    /* 3.0 ms adaptive hold window */
-#define GM_DF_RETRY_CAP             4u
-
 #define GM_LEDGER_MAX_ENTRIES       256u
 #define GM_ALIAS_MAX_ENTRIES        128u
 
@@ -45,7 +40,7 @@ extern "C" {
 uint32_t gm_crc32_update(uint32_t crc, const void *data, size_t len);
 uint32_t gm_crc32(const void *data, size_t len);
 
-/* Row-sampled frame CRC signature for scanout diff telemetry. */
+/* Row-sampled frame CRC signature for surface diff telemetry. */
 uint32_t gm_surface_row_crc(const uint8_t *base, uint32_t width, uint32_t height,
                             uint32_t bpp, size_t bytes_per_row, uint32_t sample_rows);
 
@@ -388,107 +383,51 @@ bool gm_ledger_untouch(gm_ledger_t *l, uint64_t id);
 bool gm_ledger_remove(gm_ledger_t *l, uint64_t id);
 const gm_ledger_entry_t *gm_ledger_find(const gm_ledger_t *l, uint64_t id);
 
-/* ---- Multi-Slot Scanout Flip & Adaptive Condvar Present Hold ---- */
+/* ---- Rectangle Helpers & DisplayPipe Publication Policy ---- */
 typedef struct {
     int32_t x, y, w, h;
 } gm_rect_t;
 
-typedef struct {
-    gm_mutex_t      surface_mu; /* Rank 3 */
-    pthread_cond_t  hold_cond;
-    bool            active;
-    uint32_t        num_slots;
-    bool            inflight[GM_DF_MAX_SLOTS];
-    bool            superseded[GM_DF_MAX_SLOTS];
-    uint32_t        slot_sid[GM_DF_MAX_SLOTS];
-    uint64_t        slot_commit[GM_DF_MAX_SLOTS];
-    uint32_t        slot_retries[GM_DF_MAX_SLOTS];
-    gm_rect_t       slot_damage[GM_DF_MAX_SLOTS];
-
-    /* Adaptive Present Hold state. */
-    uint32_t        single_pass_streak;
-    bool            hold_armed;
-    uint64_t        hold_window_ns;
-    uint64_t        last_single_submit_ns;
-    uint64_t        wake_comp_count;
-    uint64_t        wake_superseded_count;
-    uint64_t        wake_timeout_count;
-} gm_dispflip_t;
-
-void gm_dispflip_init(gm_dispflip_t *df, uint32_t num_slots);
-void gm_dispflip_destroy(gm_dispflip_t *df);
-int  gm_dispflip_acquire_slot(gm_dispflip_t *df, uint32_t sid, uint64_t commit_order,
-                              const gm_rect_t *damage);
-bool gm_dispflip_retry_slot(gm_dispflip_t *df, int slot);
-void gm_dispflip_complete_slot(gm_dispflip_t *df, int slot);
-void gm_dispflip_supersede_older(gm_dispflip_t *df, uint32_t sid, uint64_t newer_commit);
-bool gm_dispflip_is_superseded(gm_dispflip_t *df, int slot);
-void gm_dispflip_note_frame(gm_dispflip_t *df, bool is_comp_commit, uint64_t now_ns);
-
-/* Blocks on hold_cond under surface_mu (never nanosleep); returns 1 if woken by COMP/supersede, 0 on timeout. */
-int  gm_dispflip_present_hold_wait(gm_dispflip_t *df, int slot, uint64_t wait_ns);
-
 gm_rect_t gm_rect_union(gm_rect_t a, gm_rect_t b);
 gm_rect_t gm_rect_clamp(gm_rect_t r, int32_t max_w, int32_t max_h);
 
-#ifndef GM_SCAN_SLOT_TRANSIENT_BUSY
-#define GM_SCAN_SLOT_TRANSIENT_BUSY (-2)
-#endif
-
-/* Per-surface DisplayPipe sync contribution for a WindowServer display texture:
- * - disp_slot == -2 (suppressed same-geometry secondary 'BGRA' on a 10-bit/HDR10 primary,
- *   skipped by gm_cb_publish_iosurfaces) never requires DisplayPipe sync.
- * - Different-geometry Display 1 (disp_slot == -1, needs_vs_flush == true) or any active
- *   display surface that structurally declined in-CB scanout (scan_slot == -1) requires sync.
- * - Transient 3-slot contention (scan_slot == GM_SCAN_SLOT_TRANSIENT_BUSY) on an active
- *   Display 0 surface (needs_vs_flush == false) stays asynchronous on gm_scanout_present_queue(). */
-static inline bool gm_cb_disp_surface_needs_sync(int disp_slot,
-                                                 int scan_slot,
-                                                 bool check_prepared_slots,
-                                                 bool needs_vs_flush) {
-    if (check_prepared_slots && disp_slot == -2) return false;
-    if (needs_vs_flush) return true;
-    if (check_prepared_slots && scan_slot == GM_SCAN_SLOT_TRANSIENT_BUSY) return false;
-    return check_prepared_slots && scan_slot < 0;
+/* Metal treats MTLTextureUsageUnknown (0) as allowing RenderTarget/ShaderWrite. */
+static inline bool gm_mtl_usage_allows_rt(uint32_t mtl_usage) {
+    return mtl_usage == 0u || (mtl_usage & 4u /* MTLTextureUsageRenderTarget */) != 0u;
 }
 
-/* Returns true when an unscanned Display 0 surface should dispatch its scanout fallback
- * asynchronously onto gm_scanout_present_queue() instead of blocking ws_main_thread. */
-static inline bool gm_cb_should_async_present_fallback(bool scanout_active,
-                                                       bool needs_vs_flush,
-                                                       int scan_slot) {
-    return scanout_active && !needs_vs_flush && scan_slot == GM_SCAN_SLOT_TRANSIENT_BUSY;
+static inline bool gm_mtl_usage_allows_write(uint32_t mtl_usage) {
+    return mtl_usage == 0u ||
+           (mtl_usage & (4u /* MTLTextureUsageRenderTarget */ |
+                         2u /* MTLTextureUsageShaderWrite */)) != 0u;
 }
 
-/* Per-CB WindowServer DisplayPipe completion-sync decision: returns true when any active
- * (non-suppressed) display surface written by the CB requires GPU completion + IOSurface
- * DRAM flush before returning to WindowServer. Display-0-only rdna4scan CBs return false
- * so the zero-wait submit fast path stays intact. */
+/* Choose whether an IOSurface texture wrap should take shared-VRAM ioaccel_vram
+ * (GarnetSharedVramBo) instead of standin (g_vsCache / host_import).
+ * Preserve backing affinity whenever the IOSurfaceID is already resident in g_vsCache
+ * so two wraps of the same IOSurfaceID never split-brain across allocations. */
+static inline bool gm_iosurface_prefer_ioaccel_vram(bool in_vs_cache,
+                                                    bool in_ioaccel_vram_cache) {
+    if (in_vs_cache) return false;
+    (void)in_ioaccel_vram_cache;
+    return true;
+}
+
+/* Fallback standin OPTIMAL VRAM WindowServer display surfaces must flush to IOSurface
+ * DRAM when DisplayPipe owns presentation; ioaccel_vram surfaces flip directly in VRAM. */
+static inline bool gm_disp_publish_needs_vs_flush(bool ioaccel_shared_vram,
+                                                  bool vs_owned,
+                                                  uint64_t vs_id,
+                                                  bool is_disp) {
+    return !ioaccel_shared_vram && vs_owned && vs_id != 0ull && is_disp;
+}
+
+/* Per-CB WindowServer DisplayPipe completion-sync decision: returns true only when
+ * the CB wrote a fallback non-ioaccel_vram DisplaySurface requiring DRAM flush before
+ * DisplayPipe reads it. Unified ioaccel_vram display surfaces synchronize via GPU timelines. */
 static inline bool gm_cb_needs_display_pipe_sync(bool is_ws,
-                                                 bool has_disp,
-                                                 bool scanout_active,
-                                                 bool any_disp_needs_vs_flush,
-                                                 bool any_disp_unscanned) {
-    if (!is_ws || !has_disp) return false;
-    if (!scanout_active) return true;
-    return any_disp_needs_vs_flush || any_disp_unscanned;
-}
-
-/* Whether a WindowServer GFX command buffer may fire scheduledHandlers and return on GPU
- * submit instead of waiting for GPU retirement and IOSurface DRAM publication. */
-static inline bool gm_cb_allow_ws_async_sched(bool is_ws,
-                                              bool scanout_active,
-                                              bool needs_display_pipe_sync,
-                                              bool has_non_vs_ios_write,
-                                              bool has_ios_writebacks,
-                                              bool has_event_segments,
-                                              bool uses_compute_queue,
-                                              bool has_pm4_submit,
-                                              bool env_async_allowed) {
-    if (!is_ws || !scanout_active || needs_display_pipe_sync) return false;
-    return !has_non_vs_ios_write && !has_ios_writebacks &&
-           !has_event_segments && !uses_compute_queue &&
-           !has_pm4_submit && env_async_allowed;
+                                                 bool has_non_ioaccel_disp) {
+    return is_ws && has_non_ioaccel_disp;
 }
 
 /* Imported host-memory buffer-backed linear texture policy: default ON unless

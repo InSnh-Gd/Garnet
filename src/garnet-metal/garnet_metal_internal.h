@@ -321,7 +321,6 @@ typedef VkResult (*rdna4_darwin_import_vram_bo_fn)(VkDevice dev,
 #include "garnet_pool.h"
 #include "garnet_impcache.h"
 #include "garnet_vram_surf.h"
-#include "garnet_dispflip.h"
 #include "garnet_drawcache.h"
 #include "garnet_depth.h"
 #include "garnet_intfmt.h"
@@ -336,7 +335,6 @@ typedef VkResult (*rdna4_darwin_import_vram_bo_fn)(VkDevice dev,
 #include "garnet_ioalias.h"
 #include "garnet_cblog.h"
 #include "garnet_plane.h"
-#include "garnet_scanabi.h"
 #include "garnet_msl_cache.h"
 #include "garnet_census.h"
 #include "garnet_residency_set.h"
@@ -1041,8 +1039,6 @@ GARNET_INTERNAL_EXTERN BOOL rdna4_is_identity_map(const VkComponentMapping *cm);
 GARNET_INTERNAL_EXTERN VkComponentMapping rdna4_view_map(const RDNA4Fmt *f, MTLTextureSwizzleChannels swz);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ios_touch(RDNA4CommandBuffer *cb, RDNA4Texture *t,
                                             BOOL inEnc, BOOL writable, void (^endPass)(void));
-GARNET_INTERNAL_EXTERN void rdna4_ios_usek(RDNA4CommandBuffer *cb, RDNA4Texture *t,
-                                           BOOL inEnc, BOOL writable, uint32_t workBits);
 GARNET_INTERNAL_EXTERN BOOL rdna4_ioaccel_res_sync_seed_ex(RDNA4Texture *tex,
                                                             BOOL skipPageon,
                                                             VkSemaphore *outWaitSem,
@@ -1162,36 +1158,15 @@ static inline void rdna4_lk_scope_cleanup(int *unused) {
 }
 #define RDNA4_LK_SCOPE __attribute__((cleanup(rdna4_lk_scope_cleanup))) int _rdna4_lk_guard = 0
 GARNET_INTERNAL_EXTERN NSData *rdna4_function_reflection_data(id<MTLFunction> fn);
-GARNET_INTERNAL_EXTERN uint64_t rdna4_disp_next_commit_seq(void);
-GARNET_INTERNAL_EXTERN int rdna4_disp_commit_begin(IOSurfaceRef surf, uint32_t sid, uint32_t dispMask,
-                                                   uint64_t presentSerial, uint64_t commitNs);
-GARNET_INTERNAL_EXTERN void rdna4_disp_cancel_slot(int dfSlot);
-GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_record_in_cb(VkCommandBuffer cmd, RDNA4Texture *tex,
-                                                       int *outSlotIdx, uint32_t *outKslot,
-                                                       uint32_t *outGen);
-GARNET_INTERNAL_EXTERN void rdna4_scanout_present_slot_async(int slotIdx, uint32_t ksl, uint32_t gen,
-                                                             uint32_t sid, uint32_t dispMask, int dfSlot,
-                                                             uint64_t commitNs, uint64_t presentSerial);
-GARNET_INTERNAL_EXTERN void rdna4_present_iosurface_async(IOSurfaceRef surf, RDNA4Buffer *staging,
-                                                          uint32_t stagingBpr,
-                                                          uint32_t dispMask, int dfSlot,
-                                                          uint64_t commitNs, uint64_t presentSerial);
-GARNET_INTERNAL_EXTERN void rdna4_scanout_cancel_slot(int slotIdx);
 GARNET_INTERNAL_EXTERN void rdna4_vs_set_layout(uint64_t vsId, VkImageLayout layout);
 GARNET_INTERNAL_EXTERN VkImageLayout rdna4_vs_get_layout(uint64_t vsId);
+GARNET_INTERNAL_EXTERN void rdna4_vs_note_submit(void);
 GARNET_INTERNAL_EXTERN void rdna4_vs_note_write_seed(uint64_t vsId, uint32_t seed);
 GARNET_INTERNAL_EXTERN void rdna4_vs_flush_one(uint64_t vsId);
 GARNET_INTERNAL_EXTERN void rdna4_vs_update_vram_pressure(uint32_t level);
 GARNET_INTERNAL_EXTERN void rdna4_ios_begin_pending_publish(uint64_t token, const uint32_t *sids, uint32_t count);
 GARNET_INTERNAL_EXTERN void rdna4_ios_end_pending_publish(uint64_t token);
 GARNET_INTERNAL_EXTERN void rdna4_ios_wait_pending_publish(uint32_t sid);
-GARNET_INTERNAL_EXTERN BOOL rdna4_present_iosurface_ex(IOSurfaceRef surf, RDNA4Buffer *staging,
-                                                       uint32_t stagingBpr,
-                                                       uint32_t dispMask, int dfSlot,
-                                                       uint64_t commitNs, uint64_t presentSerial);
-GARNET_INTERNAL_EXTERN void rdna4_present_iosurface(IOSurfaceRef surf, uint64_t presentSerial);
-GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_is_active(void);
-GARNET_INTERNAL_EXTERN BOOL rdna4_scanout_needs_vs_flush(IOSurfaceRef surf);
 GARNET_INTERNAL_EXTERN BOOL rdna4_is_capture_surface_caller(void);
 GARNET_INTERNAL_EXTERN BOOL rdna4_classify_disp_surface(IOSurfaceRef surf, NSUInteger usage,
                                                         NSUInteger texW, NSUInteger texH,
@@ -1344,8 +1319,6 @@ GARNET_INTERNAL_EXTERN BOOL rdna4x_file_uuid(const char *path, uint8_t uuidOut[1
     BOOL _gmFramebufferOnly;
     BOOL _lastWriterWasGfxAttachment;
     BOOL _disp;
-    _Atomic bool _primaryPlane;
-    _Atomic bool _secondaryPlane;
     BOOL _captureSurface;
     BOOL _dispImgOnly;
     NSUInteger _parentLevel;

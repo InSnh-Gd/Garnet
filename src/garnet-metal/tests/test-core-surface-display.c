@@ -88,57 +88,6 @@ static void test_ws_vram_surface_cache_and_dcc(void) {
 }
 
 typedef struct {
-    gm_dispflip_t *df;
-    int            slot;
-    bool           use_comp;
-} wake_arg_t;
-
-static void *waker_thread(void *arg) {
-    wake_arg_t *wa = (wake_arg_t *)arg;
-    struct timespec ts = { .tv_sec = 0, .tv_nsec = 2000000 }; /* 2 ms */
-    nanosleep(&ts, NULL);
-    if (wa->use_comp) {
-        gm_dispflip_note_frame(wa->df, true, 5000000ull);
-    } else {
-        gm_dispflip_supersede_older(wa->df, 42u, 99u);
-    }
-    return NULL;
-}
-
-static void test_present_hold_condvar_wakeups(void) {
-    gm_dispflip_t df;
-    gm_dispflip_init(&df, 4u);
-
-    gm_rect_t dmg = { 0, 0, 1920, 1080 };
-    int slot = gm_dispflip_acquire_slot(&df, 42u, 10u, &dmg);
-    assert(slot >= 0);
-
-    /* Arm adaptive hold via single-pass frame, then wake immediately via COMP commit. */
-    gm_dispflip_note_frame(&df, false, 1000000ull);
-    assert(df.hold_armed);
-
-    pthread_t th;
-    wake_arg_t wa = { .df = &df, .slot = slot, .use_comp = true };
-    assert(pthread_create(&th, NULL, waker_thread, &wa) == 0);
-    int woken = gm_dispflip_present_hold_wait(&df, slot, 50000000ull);
-    pthread_join(th, NULL);
-    assert(woken == 1);
-    assert(df.wake_comp_count >= 1u);
-
-    /* Now test wakeup via superseded slot. */
-    gm_dispflip_note_frame(&df, false, 6000000ull);
-    wa.use_comp = false;
-    assert(pthread_create(&th, NULL, waker_thread, &wa) == 0);
-    woken = gm_dispflip_present_hold_wait(&df, slot, 50000000ull);
-    pthread_join(th, NULL);
-    assert(woken == 1);
-    assert(df.wake_superseded_count >= 1u);
-
-    gm_dispflip_complete_slot(&df, slot);
-    gm_dispflip_destroy(&df);
-}
-
-typedef struct {
     mock_vk_state_t *mock;
     uint32_t         releases;
     uint32_t         live_at_release;
@@ -982,86 +931,41 @@ static void test_lock_order_nested_pool_alloc_and_capture_syms(void) {
     mock_vk_destroy(&mock);
 }
 
-static void test_dual_display_cb_display_pipe_sync(void) {
-    /* 1. Single-display or Display-0-only rdna4scan CB: zero-wait fast path preserved. */
-    assert(!gm_cb_needs_display_pipe_sync(/*is_ws=*/true, /*has_disp=*/true,
-                                          /*scanout_active=*/true,
-                                          /*any_disp_needs_vs_flush=*/false,
-                                          /*any_disp_unscanned=*/false));
-    assert(gm_cb_allow_ws_async_sched(/*is_ws=*/true, /*scanout_active=*/true,
-                                      /*needs_display_pipe_sync=*/false,
-                                      /*has_non_vs_ios_write=*/false,
-                                      /*has_ios_writebacks=*/false,
-                                      /*has_event_segments=*/false,
-                                      /*uses_compute_queue=*/false,
-                                      /*has_pm4_submit=*/false,
-                                      /*env_async_allowed=*/true));
+static void test_display_pipe_sync_and_iosurface_policy(void) {
+    /* 1. Unified DisplayPipe sync: WindowServer CBs with non-ioaccel_vram display surfaces
+     *    wait for completion so fallback host_import / vs_flush writes reach DRAM before flip;
+     *    pure ioaccel_vram or non-display WS CBs and non-WS clients stay async. */
+    assert(!gm_cb_needs_display_pipe_sync(/*is_ws=*/true, /*has_non_ioaccel_disp=*/false));
+    assert(gm_cb_needs_display_pipe_sync(/*is_ws=*/true, /*has_non_ioaccel_disp=*/true));
+    assert(!gm_cb_needs_display_pipe_sync(/*is_ws=*/false, /*has_non_ioaccel_disp=*/true));
+    assert(!gm_cb_needs_display_pipe_sync(/*is_ws=*/false, /*has_non_ioaccel_disp=*/false));
 
-    /* 2. Different-geometry dual display: Display-1-only CB (needs_vs_flush=true, scanout_active=true
-     *    because Display 0 owns rdna4scan) MUST wait for GPU + DRAM flush before returning. */
-    const bool disp1_sync = gm_cb_needs_display_pipe_sync(true, true, true, true, true);
-    assert(disp1_sync);
-    assert(!gm_cb_allow_ws_async_sched(true, true, disp1_sync,
-                                       false, false, false, false, false, true));
+    /* 2. MTLTextureUsage write / render-target classification. */
+    assert(gm_mtl_usage_allows_rt(0u));          /* MTLTextureUsageUnknown */
+    assert(!gm_mtl_usage_allows_rt(1u));         /* ShaderRead only */
+    assert(!gm_mtl_usage_allows_rt(2u));         /* ShaderWrite only */
+    assert(gm_mtl_usage_allows_rt(4u));          /* RenderTarget */
+    assert(gm_mtl_usage_allows_rt(1u | 4u));
+    assert(gm_mtl_usage_allows_write(0u));       /* Unknown */
+    assert(!gm_mtl_usage_allows_write(1u));      /* ShaderRead only */
+    assert(gm_mtl_usage_allows_write(2u));       /* ShaderWrite */
+    assert(gm_mtl_usage_allows_write(4u));       /* RenderTarget */
+    assert(gm_mtl_usage_allows_write(1u | 2u));
 
-    /* 3. Different-geometry dual display: mixed Display 0 + Display 1 CB (Display 0 scanned,
-     *    Display 1 needs vs_flush) MUST wait for completion so Display 1 DRAM flush finishes. */
-    const bool mixed_sync = gm_cb_needs_display_pipe_sync(true, true, true, true, false);
-    assert(mixed_sync);
-    assert(!gm_cb_allow_ws_async_sched(true, true, mixed_sync,
-                                       false, false, false, false, false, true));
+    /* 3. IOSurface import preference: prefer ioaccel_vram unless already resident in vs_cache
+     *    (preserving backing affinity so two wraps of the same IOSurfaceID never split-brain). */
+    assert(gm_iosurface_prefer_ioaccel_vram(/*in_vs_cache=*/false, /*in_ioaccel_vram_cache=*/false));
+    assert(gm_iosurface_prefer_ioaccel_vram(/*in_vs_cache=*/false, /*in_ioaccel_vram_cache=*/true));
+    assert(!gm_iosurface_prefer_ioaccel_vram(/*in_vs_cache=*/true, /*in_ioaccel_vram_cache=*/true));
+    assert(!gm_iosurface_prefer_ioaccel_vram(/*in_vs_cache=*/true, /*in_ioaccel_vram_cache=*/false));
 
-    /* 4. Display-0 CB where rdna4_scanout_record_in_cb declined (non-superseded _dispScanSlot < 0)
-     *    MUST wait for completion so DisplayPipe fallback receives fresh DRAM. */
-    const bool unscanned_sync = gm_cb_needs_display_pipe_sync(true, true, true, false, true);
-    assert(unscanned_sync);
-    assert(!gm_cb_allow_ws_async_sched(true, true, unscanned_sync,
-                                       false, false, false, false, false, true));
-
-    /* 5. Pre-scanout or same-geometry dual display (scanout_active=false) with display surface
-     *    always syncs; non-display WS CB and non-WS client CB never trigger DisplayPipe sync. */
-    assert(gm_cb_needs_display_pipe_sync(true, true, false, false, false));
-    assert(!gm_cb_needs_display_pipe_sync(true, false, true, false, false));
-    assert(!gm_cb_needs_display_pipe_sync(false, true, true, true, true));
-
-    /* 6. Suppressed same-geometry 'BGRA' on 10-bit/HDR10 Display 0 (dfSlot == -2,
-     *    skipped by gm_cb_publish_iosurfaces) MUST NOT trigger DisplayPipe sync even when
-     *    rdna4_scanout_needs_vs_flush() reports true; different-geometry Display 1
-     *    (dfSlot == -1 via bypassHold) MUST still require sync. */
-    assert(!gm_cb_disp_surface_needs_sync(/*disp_slot=*/-2, /*scan_slot=*/-1,
-                                          /*check_prepared_slots=*/true,
-                                          /*needs_vs_flush=*/true));
-    assert(gm_cb_disp_surface_needs_sync(/*disp_slot=*/-1, /*scan_slot=*/-1,
-                                         /*check_prepared_slots=*/true,
-                                         /*needs_vs_flush=*/true));
-    assert(!gm_cb_disp_surface_needs_sync(/*disp_slot=*/0, /*scan_slot=*/1,
-                                          /*check_prepared_slots=*/true,
-                                          /*needs_vs_flush=*/false));
-    assert(gm_cb_disp_surface_needs_sync(/*disp_slot=*/0, /*scan_slot=*/-1,
-                                         /*check_prepared_slots=*/true,
-                                         /*needs_vs_flush=*/false));
-    /* Transient 3-slot contention (GM_SCAN_SLOT_TRANSIENT_BUSY == -2) on Display 0 keeps
-     * ws_main_thread async when no DRAM flush is needed, and routes fallback asynchronously;
-     * when needs_vs_flush == true (e.g. Display 1 / non-scanout), it stays fail-closed sync. */
-    assert(!gm_cb_disp_surface_needs_sync(/*disp_slot=*/0, /*scan_slot=*/-2,
-                                          /*check_prepared_slots=*/true,
-                                          /*needs_vs_flush=*/false));
-    assert(gm_cb_disp_surface_needs_sync(/*disp_slot=*/0, /*scan_slot=*/-2,
-                                         /*check_prepared_slots=*/true,
-                                         /*needs_vs_flush=*/true));
-    assert(gm_cb_should_async_present_fallback(/*scan_active=*/true, /*needs_vs_flush=*/false, -2));
-    assert(!gm_cb_should_async_present_fallback(/*scan_active=*/true, /*needs_vs_flush=*/true, -2));
-    assert(!gm_cb_should_async_present_fallback(/*scan_active=*/false, /*needs_vs_flush=*/false, -2));
-    assert(!gm_cb_should_async_present_fallback(/*scan_active=*/true, /*needs_vs_flush=*/false, -1));
-    assert(!gm_cb_should_async_present_fallback(/*scan_active=*/true, /*needs_vs_flush=*/false, 0));
-    /* CB containing only suppressed dfSlot == -2 surface keeps async sched fast path. */
-    assert(!gm_cb_needs_display_pipe_sync(true, /*has_disp=*/false, true, false, false));
-    assert(gm_cb_allow_ws_async_sched(true, true, false,
-                                      false, false, false, false, false, true));
-
-    /* 7. GARNET_NO_VS_ASYNC_SCHED=1 kill-switch still disables async sched even on Display 0. */
-    assert(!gm_cb_allow_ws_async_sched(true, true, false,
-                                       false, false, false, false, false, false));
+    /* 4. Fallback vs_cache display DRAM flush predicate: skip ioaccel_vram shared surfaces,
+     *    require vs_owned + non-zero vs_id + is_disp for fallback standin surfaces. */
+    assert(!gm_disp_publish_needs_vs_flush(/*ioaccel_shared_vram=*/true, true, 10u, true));
+    assert(gm_disp_publish_needs_vs_flush(/*ioaccel_shared_vram=*/false, true, 10u, true));
+    assert(!gm_disp_publish_needs_vs_flush(/*ioaccel_shared_vram=*/false, false, 10u, true));
+    assert(!gm_disp_publish_needs_vs_flush(/*ioaccel_shared_vram=*/false, true, 0u, true));
+    assert(!gm_disp_publish_needs_vs_flush(/*ioaccel_shared_vram=*/false, true, 10u, false));
 }
 
 static void test_impcache_byte_cap_lru_idle_and_active_protection(void) {
@@ -2271,7 +2175,7 @@ static void test_wait_scheduled_decoupling_ex(void) {
         false, false, true, false, false, true, true, false, false));
 
     /* 6. Mixed CB (ioaccel_vram + non-ioaccel_vram host_import/DisplayPipe) still syncs
-     * unless WindowServer Display-0 rdna4scan allows async. */
+     * unless async scheduling is explicitly allowed. */
     assert(gm_cb_wait_scheduled_needs_completion_ex(
         false, false, true, false, true, true, true, false, false));
     assert(!gm_cb_wait_scheduled_needs_completion_ex(
@@ -2658,7 +2562,6 @@ static void test_422_formats_and_simmetalhost_wait_sched(void) {
 
 int main(void) {
     test_ws_vram_surface_cache_and_dcc();
-    test_present_hold_condvar_wakeups();
     test_impcache_and_hic_bounds();
     test_ws_vram_idle_flush_quiescence();
     test_v021_vs_cache_refcnt_eviction_and_unlock_flush();
@@ -2667,7 +2570,7 @@ int main(void) {
     test_vs_cache_ios_owner_retain_evict_and_destroy();
     test_class2_storage_barrier_leak_fix_and_pressure_caps();
     test_lock_order_nested_pool_alloc_and_capture_syms();
-    test_dual_display_cb_display_pipe_sync();
+    test_display_pipe_sync_and_iosurface_policy();
     test_impcache_byte_cap_lru_idle_and_active_protection();
     test_impcache_vram_scaled_caps_and_resize();
     test_buf_tex_linear_imported_default_and_killswitch();

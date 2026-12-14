@@ -379,7 +379,6 @@ static const NSUInteger RDNA4_PSO_OPT_LEGACY_RP     = (1ul << 31);
     _v5VariantJson = [variantJson copy];
     _ownerToken = rdna4_vft_next_owner_token();
     _hasFrag = (d.fragmentFunction != nil);
-    _dispDrawBits = rdna4df_draw_bits(d.fragmentFunction.name.UTF8String);
     _dpf = d.depthAttachmentPixelFormat;
     _spf = d.stencilAttachmentPixelFormat;
     _dsAsp = 0u;

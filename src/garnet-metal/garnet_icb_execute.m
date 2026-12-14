@@ -438,7 +438,6 @@
         if ([t rdna4DispImgOnly]) (void)[self->_cb rdna4IOFirstTouch:t];
         if (([t rdna4IsIOS] || [t rdna4DispImgOnly]) && writable) {
             [self->_cb rdna4IOWritten:t];
-            [self->_cb rdna4DispNote:t bits:RDNA4DF_W_COMPUTE pso:nil];
         } else if (writable && t) {
             RDNA4Texture *wroot = t;
             while (wroot->_parentTex) wroot = wroot->_parentTex;
@@ -1405,7 +1404,7 @@ static void rdna4_icb_add_local(const rdna4dc_caps *caps, uint32_t (*locals)[3],
     rdna4_full_barrier(cmd);
 
     void (^needTex)(RDNA4Texture *, VkImageLayout, BOOL) = ^(RDNA4Texture *t, VkImageLayout l, BOOL writable) {
-        rdna4_ios_usek(self->_cb, t, YES, writable, RDNA4DF_W_COMPUTE);
+        (void)rdna4_ios_touch(self->_cb, t, YES, writable, nil);
         rdna4_tex_to([self->_cb vk], t, l);
     };
 

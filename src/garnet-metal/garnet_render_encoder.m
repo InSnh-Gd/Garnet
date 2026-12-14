@@ -350,7 +350,6 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
     VkResolveModeFlagBits _stencilResolveMode;
     VkImageView _attViews[18];
     BOOL _sampleLocEmitted;
-    BOOL _passHasDispAtt;
     float _lineWidth;
     float _pointSize;
     float _alphaTestRef;
@@ -532,12 +531,6 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                                          ca.level == 0u && ca.slice == 0u &&
                                          _rtW >= attW && _rtH >= attH);
         [cb rdna4IOWritten:t skipIoAccelPageon:fullClearOverwrite];
-        if ([t rdna4IsDisp]) {
-            _passHasDispAtt = YES;
-            [cb rdna4DispNote:t
-                         bits:(RDNA4DF_W_PASS | (ca.loadAction == MTLLoadActionClear ? RDNA4DF_W_CLEAR : 0u))
-                          pso:nil];
-        }
         [_passAtts addObject:t];
         if (!_encSamples) _encSamples = (uint32_t)(t->_samples ?: 1u);
 
@@ -620,10 +613,6 @@ static inline VkRect2D gm_mtl_to_vk_scissor(MTLScissorRect r) {
                 (uint32_t)ca.resolveLevel, (uint32_t)ca.resolveSlice,
                 _rtW, _rtH, (uint32_t)rt->_w, (uint32_t)rt->_h) ? YES : NO;
             [cb rdna4IOWritten:rt skipIoAccelPageon:fullResolveOverwrite];
-            if ([rt rdna4IsDisp]) {
-                _passHasDispAtt = YES;
-                [cb rdna4DispNote:rt bits:RDNA4DF_W_PASS pso:nil];
-            }
             [_passAtts addObject:rt];
             RDNA4Texture *passResTex = rt;
             uint32_t passResLevel = (uint32_t)ca.resolveLevel;
@@ -2034,10 +2023,6 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
                 (uint32_t)level, (uint32_t)slice,
                 _rtW, _rtH, (uint32_t)rt->_w, (uint32_t)rt->_h) ? YES : NO;
             [_cb rdna4IOWritten:rt skipIoAccelPageon:fullResolveOverwrite];
-            if ([rt rdna4IsDisp]) {
-                _passHasDispAtt = YES;
-                [_cb rdna4DispNote:rt bits:RDNA4DF_W_PASS pso:nil];
-            }
             _lateColorMeta[idx] = (GMRenderYInvMeta){
                 .active = YES,
                 .yInvert = yInvert,
@@ -2062,10 +2047,6 @@ static inline void gm_dr_upgrade_resolve_store(gm_mtl_store_action_t *sa) {
             (uint32_t)level, (uint32_t)slice,
             _rtW, _rtH, (uint32_t)rt->_w, (uint32_t)rt->_h) ? YES : NO;
         [_cb rdna4IOWritten:rt skipIoAccelPageon:fullResolveOverwrite];
-        if ([rt rdna4IsDisp]) {
-            _passHasDispAtt = YES;
-            [_cb rdna4DispNote:rt bits:RDNA4DF_W_PASS pso:nil];
-        }
         [_passAtts addObject:rt];
     }
     const RDNA4Fmt *srcFmt = srcTex ? rdna4_fmt(srcTex->_pf) : NULL;
@@ -3140,14 +3121,6 @@ static uint32_t gm_render_stage_write_mask(const RDNA4ResourceBindings *bind, ui
         if (gm_occ_on_draw(_occ, &beginIdx) && beginIdx != UINT32_MAX && RDNA4R.coreDev.vk.cmd_begin_query) {
             VkQueryControlFlags qf = (_occ->mode == GM_VIS_MODE_COUNTING) ? VK_QUERY_CONTROL_PRECISE_BIT : 0u;
             RDNA4R.coreDev.vk.cmd_begin_query(cmd, _occPool, beginIdx, qf);
-        }
-    }
-    if (_passHasDispAtt && _cb) {
-        const uint32_t dbits = _pso
-            ? (_pso->_dispDrawBits | ([_pso rdna4IsRenderFallback] ? RDNA4DF_W_SHADER_FALLBACK : 0u))
-            : (RDNA4DF_W_DRAW_OTHER | RDNA4DF_W_DRAW_COMP);
-        for (RDNA4Texture *att in _passAtts) {
-            if ([att rdna4IsDisp]) [_cb rdna4DispNote:att bits:dbits pso:_pso];
         }
     }
     return YES;

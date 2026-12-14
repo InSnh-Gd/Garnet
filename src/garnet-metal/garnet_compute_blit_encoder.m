@@ -1281,7 +1281,6 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
                 RDNA4Texture *t = _st.tex[idx];
                 if (!t || !rdna4_texture_shader_writable(t)) continue;
                 [_cb rdna4IOWritten:t];
-                if ([t rdna4IsDisp]) [_cb rdna4DispNote:t bits:RDNA4DF_W_COMPUTE pso:realPso];
                 RDNA4Texture *root = t;
                 while (root && root->_parentTex) root = root->_parentTex;
                 if (root && root->_parentBuf) {
@@ -1856,7 +1855,6 @@ static void gm_compute_sparse_masks(const rdna4x_v4_bind_plan_t *plan, const RDN
         const BOOL writable = ((usage & MTLResourceUsageWrite) != 0u) && rdna4_texture_shader_writable(t);
         if (writable) {
             [_cb rdna4IOWritten:t];
-            if ([t rdna4IsDisp]) [_cb rdna4DispNote:t bits:RDNA4DF_W_COMPUTE pso:nil];
         }
         const VkImageLayout semLay = writable
             ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -2294,7 +2292,6 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         if (!gm_enc_fallback_to_gfx_if_compute(_cb, &_vkCmd)) return;
     }
     [_cb rdna4IOWritten:dt];
-    if ([dt rdna4IsDisp]) [_cb rdna4DispNote:dt bits:RDNA4DF_W_BLIT pso:nil];
     {
         RDNA4Texture *droot = dt;
         while (droot && droot->_parentTex) droot = droot->_parentTex;
@@ -2511,7 +2508,6 @@ static BOOL gm_sdma_blit_env_disabled(void) {
         if (!gm_enc_fallback_to_gfx_if_compute(_cb, &_vkCmd)) return;
     }
     [_cb rdna4IOWritten:dt];
-    if ([dt rdna4IsDisp]) [_cb rdna4DispNote:dt bits:RDNA4DF_W_BLIT pso:nil];
     {
         if (gm_tex_parent_buf_should_touch_managed(sroot->_parentBuf != nil)) {
             [_cb rdna4TouchManaged:sroot->_parentBuf];
@@ -2651,7 +2647,6 @@ static BOOL gm_sdma_blit_env_disabled(void) {
     [_cb rdna4TouchLinearTexture:t];
     gm_cb_attach_shadow_tex_wait(_cb, t, VK_PIPELINE_STAGE_TRANSFER_BIT);
     [_cb rdna4IOWritten:t];
-    if ([t rdna4IsDisp]) [_cb rdna4DispNote:t bits:RDNA4DF_W_BLIT pso:nil];
     rdna4_cb_sync_texture_upload(_cb, _vkCmd, t, NO, 0ull);
     const RDNA4Fmt *f = rdna4_fmt(t->_pf);
     VkImageAspectFlags asp = f ? f->barrierAspect : VK_IMAGE_ASPECT_COLOR_BIT;

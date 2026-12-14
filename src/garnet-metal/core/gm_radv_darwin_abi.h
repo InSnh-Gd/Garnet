@@ -4,8 +4,8 @@
  *
  * gm_radv_darwin_abi.h - Standalone C11/C++11 mirror of Mesa RADV Darwin
  * compute PM4 ACO shader export and GPU timeline syncobj submission ABI (v1).
- * Matches mesa radv_darwin_scanout.h layout byte-for-byte so host tests build
- * without requiring Mesa headers.
+ * Matches Mesa's Darwin RADV winsys ABI layout byte-for-byte so host tests
+ * build without requiring Mesa headers.
  */
 #ifndef GARNET_METAL_CORE_GM_RADV_DARWIN_ABI_H
 #define GARNET_METAL_CORE_GM_RADV_DARWIN_ABI_H

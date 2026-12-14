@@ -53,12 +53,10 @@ NOARG_TESTS := \
   test-counters-amp \
   test-depth \
   test-devcaps \
-  test-dispflip \
   test-dumpacl \
   test-dynlib-vft \
   test-gather-caps \
   test-glir-bridge \
-  test-hdr-pq \
   test-heap-alloc \
   test-host-display \
   test-host-memory \
@@ -111,7 +109,6 @@ CORE_LINK_TESTS := \
   test-cienv \
   test-compute-icb \
   test-depth \
-  test-dispflip \
   test-dumpacl \
   test-fencewait \
   test-gate \
@@ -227,8 +224,6 @@ $(BUILD)/test-mtl4-tensor: ../garnet_tensor_pure.h
 $(BUILD)/test-logstate: ../garnet_logstate_pure.h ../garnet_xlate_v4_bind.h
 $(BUILD)/test-tensor-matrix-pure: ../garnet_tensor_matrix_pure.h ../garnet_devcaps.h
 $(BUILD)/test-radv-v021: ../garnet_radv_v021_pure.h ../garnet_mtl4_pure.h ../garnet_xlate_v4_bind.h
-$(BUILD)/test-dispflip: ../garnet_scanout_flip_pure.h
-$(BUILD)/test-hdr-pq: ../garnet_hdr_pq.h
 $(BUILD)/test-airr-synth: ../garnet_airr_synth.h
 $(BUILD)/test-xlate-v5: ../garnet_xlate_v5.h ../garnet_xlate_v4.h ../garnet_xlate_v4_bind.h
 

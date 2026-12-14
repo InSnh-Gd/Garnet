@@ -27,15 +27,8 @@ void radv_darwin_export_timeline_syncobj_v1(void) {}
 void radv_darwin_import_timeline_syncobj_v1(void) {}
 void radv_darwin_import_vram_bo(void) {}
 void radv_darwin_internal_get_instance_proc_addr(void) {}
-void radv_darwin_rdna4n_bo_handle(void) {}
 void radv_darwin_rdna4n_call(void) {}
 void radv_darwin_rdna4n_get_conn(void) {}
-void radv_darwin_scanout_acquire(void) {}
-void radv_darwin_scanout_present(void) {}
-void radv_darwin_scanout_query(void) {}
-void radv_darwin_scanout_register(void) {}
-void radv_darwin_scanout_release(void) {}
-void radv_darwin_scanout_status(void) {}
 void radv_darwin_submit_compute_pm4_v1(void) {}
 void radv_darwin_wait_seqno_v1(void) {}
 #ifdef SHADOW_BO_STRING
@@ -43,6 +36,9 @@ const char *shadow_bo_leak(void) { return "import_shadow_bo"; }
 #endif
 #ifdef SHADOW_AC_STRING
 const char *shadow_ac_leak(void) { return "ac_darwin_shadow"; }
+#endif
+#ifdef SCANOUT_STRING
+const char *scanout_leak(void) { return "radv_darwin_scanout_present"; }
 #endif
 C
 build() { "${CC:-clang}" "${shared[@]}" "$@" "$work/exports.c" -o "$lib"; }
@@ -82,6 +78,8 @@ build -DSHADOW_BO_STRING
 GARNET_ALLOW_STALE_RADV=1 reject 'retired'
 build -DSHADOW_AC_STRING
 GARNET_ALLOW_STALE_RADV=1 reject 'retired'
+build -DSCANOUT_STRING
+GARNET_ALLOW_STALE_RADV=1 reject 'retired'
 
 # Synthetic consumer repo checks dynamic derivation and tests/ exclusion.
 synth="$work/synth"
@@ -104,4 +102,4 @@ void radv_darwin_custom_probe_v1(void) {}
 C
 build
 bash "$guard" verify "$synth" "$lib"
-printf 'radv-guard-test: 13 checks passed\n'
+printf 'radv-guard-test: 14 checks passed\n'
