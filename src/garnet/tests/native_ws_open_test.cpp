@@ -80,8 +80,8 @@ void test_open_and_selector_policy(Suite &s) {
             "app allowed buffer copy alias");
     s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_READREGS, false),
             "app blocked from ReadRegs");
-    s.check(!selector_permitted(kRouteAccelerator, false, true, RDNA4N_SEL_SCAN_QUERY, false),
-            "app blocked from scanout query");
+    s.check(!selector_permitted(kRouteAccelerator, false, true, 9u, false),
+            "app blocked from retired scanout slot 9");
 
     // ABI 2.0 SDMA, IOSurface shadow, and timeline selectors for Admin, WS, and apps
     for (uint32_t sel = RDNA4N_SEL_SDMA_RING_ALLOC; sel <= RDNA4N_SEL_SUBMIT_TIMELINE; ++sel) {
@@ -108,7 +108,7 @@ void test_open_and_selector_policy(Suite &s) {
                 "video helper blocked from MES UMQ creation/destruction");
     }
     s.check(!selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_READREGS, false) &&
-            !selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_SCAN_QUERY, false) &&
+            !selector_permitted(kRouteBringup, false, true, 9u, false) &&
             !selector_permitted(kRouteBringup, false, true, RDNA4N_SEL_TRACE_CTRL, false),
             "app on bringup route remains blocked from privileged/display/trace selectors");
     s.check(selector_permitted(kRouteBringup, false, false, RDNA4N_SEL_READREGS, false),
@@ -232,13 +232,13 @@ void test_selector_wire_contract_0_to_58(Suite &s) {
             !selector_wire_args_ok(RDNA4N_SEL_WAITSEQ, 3u, 4u, 0u, 0u, false, false),
             "sel 8 WAITSEQ rejects mismatched scalar counts");
 
-    // 9..14: Retired SCANOUT selectors are tombstoned (defined==false, active==false, fail-closed Unsupported)
-    for (uint32_t sel = RDNA4N_SEL_SCAN_QUERY; sel <= RDNA4N_SEL_SCAN_RELEASE; ++sel) {
+    // 9..14: Retired scanout selector slots are tombstoned (defined==false, active==false, fail-closed Unsupported)
+    for (uint32_t sel = 9u; sel <= 14u; ++sel) {
         s.check(!kSelectorWireTable[sel].defined &&
                 !kSelectorWireTable[sel].active &&
                 selector_is_retired_unsupported(sel) &&
                 !selector_wire_args_ok(sel, 0u, 0u, 0u, 0u, false, false),
-                "sel 9..14 retired SCANOUT tombstoned and rejected fail-closed");
+                "sel 9..14 retired scanout slots tombstoned and rejected fail-closed");
     }
 
     // 15..20: Retired DAL/mode/nub slots retain exact ABI shapes and active==false
@@ -260,13 +260,13 @@ void test_selector_wire_contract_0_to_58(Suite &s) {
             kSelectorWireTable[RDNA4N_SEL_BO_IMPORT_HOST_APP].canonical == RDNA4N_SEL_BO_IMPORT_HOST,
             "sel 21/31 BO_IMPORT_HOST exact (4,4,0,0)");
 
-    // 22..26: Retired SCANX selectors are tombstoned (defined==false, active==false, fail-closed Unsupported)
-    for (uint32_t sel = RDNA4N_SEL_SCANX_ACQUIRE; sel <= RDNA4N_SEL_SCANX_RELEASE; ++sel) {
+    // 22..26: Retired secondary scanout selector slots are tombstoned (defined==false, active==false, fail-closed Unsupported)
+    for (uint32_t sel = 22u; sel <= 26u; ++sel) {
         s.check(!kSelectorWireTable[sel].defined &&
                 !kSelectorWireTable[sel].active &&
                 selector_is_retired_unsupported(sel) &&
                 !selector_wire_args_ok(sel, 0u, 0u, 0u, 0u, false, false),
-                "sel 22..26 retired SCANX tombstoned and rejected fail-closed");
+                "sel 22..26 retired secondary scanout slots tombstoned and rejected fail-closed");
     }
 
     // 27, 28, 39: BUFFER_COPY / BUFFER_FILL / BUFFER_COPY_APP (0, 1, 48, 0)

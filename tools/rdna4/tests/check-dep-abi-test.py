@@ -68,7 +68,7 @@ def main():
             (r"(#define\s+RDNA4N_SEQ_RING_VCN\s+)\([^\n]+?\)", r"\g<1>(1ull << 60)", "RDNA4N_SEQ_RING_VCN"),
             (r"(#define\s+RDNA4N_CAP_VM_PRT\s+)\([^\n]+?\)", r"\g<1>(1u << 3)", "RDNA4N_CAP_VM_PRT"),
             (r"(RDNA4N_SEL_BOCREATE_APP\s*=\s*)30", r"\g<1>40", "RDNA4N_SEL_BOCREATE_APP"),
-            (r"(#define\s+RDNA4N_SCAN_MAX_SLOTS\s+)3u", r"\g<1>1u", "RDNA4N_SCAN_MAX_SLOTS"),
+            (r"(#define\s+RDNA4N_TIMELINE_MAX_DEPS\s+)8u", r"\g<1>4u", "RDNA4N_TIMELINE_MAX_DEPS"),
             (r"(#define\s+RDNA4N_MEM_SEQNO_RO_PAGE\s+)0x80000001u", r"\g<1>0x80000009u", "RDNA4N_MEM_SEQNO_RO_PAGE"),
             (r"(#define\s+RDNA4N_VRAM_PRESSURE_CRITICAL\s+)2u", r"\g<1>3u", "RDNA4N_VRAM_PRESSURE_CRITICAL"),
             (r"(#define\s+RDNA4N_CAP_TIMELINE_SYNCOBJ\s+)\(1u << 18\)", r"\g<1>(1u << 29)", "RDNA4N_CAP_TIMELINE_SYNCOBJ"),
@@ -94,9 +94,9 @@ def main():
         run(mesa, m2v, "rdna4x_v4_device_profile_t")
         translator.write_text(translator_text.replace("#define GARNETX_ABI_VERSION 4u", "#define GARNETX_ABI_VERSION 5u"))
         run(mesa, m2v, "GARNETX_ABI_VERSION")
-        translator.write_text(translator_text.replace("#define GARNETX_V4_OPT_NATIVE_FASTPATH   (1u << 7)", ""))
+        translator.write_text(re.sub(r"#define\s+GARNETX_V4_OPT_NATIVE_FASTPATH\s+\(1u << 7\)", "", translator_text))
         run(mesa, m2v, "GARNETX_V4_OPT_NATIVE_FASTPATH")
-        translator.write_text(translator_text.replace("GARNETX_V4_OPT_NATIVE_FASTPATH   (1u << 7)", "GARNETX_V4_OPT_NATIVE_FASTPATH   (1u << 9)"))
+        translator.write_text(re.sub(r"(GARNETX_V4_OPT_NATIVE_FASTPATH\s+)\(1u << 7\)", r"\g<1>(1u << 9)", translator_text))
         run(mesa, m2v, "translator v4 opt bit")
         translator.write_text(translator_text)
 
