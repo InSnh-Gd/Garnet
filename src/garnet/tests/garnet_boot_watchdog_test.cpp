@@ -236,6 +236,20 @@ int main() {
 	check(d.decision == kWatchdogBypassed,
 	      "garnet-watchdog=0 bypasses disk strike park");
 
+	// Post-mount BootKC disk-strike re-check parks before PSP/GPU bring-up on unproven NVRAM.
+	check(!garnet_watchdog_should_park_after_mount(false, false, 0u),
+	      "post-mount re-check continues with 0 strikes on unproven NVRAM");
+	check(!garnet_watchdog_should_park_after_mount(false, false, 1u),
+	      "post-mount re-check continues with 1 strike on unproven NVRAM");
+	check(garnet_watchdog_should_park_after_mount(false, false, 2u),
+	      "post-mount re-check parks at 2 strikes on unproven NVRAM");
+	check(garnet_watchdog_should_park_after_mount(false, false, 5u),
+	      "post-mount re-check parks above threshold on unproven NVRAM");
+	check(!garnet_watchdog_should_park_after_mount(false, true, 2u),
+	      "post-mount re-check respects garnet-watchdog=0 bypass");
+	check(!garnet_watchdog_should_park_after_mount(true, false, 5u),
+	      "post-mount re-check keeps proven NVRAM authoritative over disk strikes");
+
 	// Disk strike vnode validation rejects symlinks, non-root owners, group/world-writable modes, and oversized files.
 	check(garnet_watchdog_disk_dir_vnode_ok(true, false, 0u, 0755u),
 	      "root 0755 strike dir accepted");

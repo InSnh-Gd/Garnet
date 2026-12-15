@@ -321,6 +321,20 @@ constexpr uint32_t garnet_watchdog_effective_count(
 	return (diskStrikeCount > nvramCount) ? diskStrikeCount : nvramCount;
 }
 
+// Re-evaluate emulated-NVRAM disk strikes after the root filesystem mounts
+// (BootKC start() runs before /Library/Application Support/Garnet is mounted).
+// Proven NVRAM remains authoritative and garnet-watchdog=0 still bypasses.
+constexpr bool garnet_watchdog_should_park_after_mount(
+	bool persistenceProven,
+	bool bypassArg,
+	uint32_t diskStrikeCount
+) {
+	if (persistenceProven || bypassArg) return false;
+	return garnet_watchdog_decide(
+		true, false, garnet_watchdog_effective_count(0u, false, diskStrikeCount)
+	).decision == kWatchdogPark;
+}
+
 // Validate vnode ownership, type, permissions, and bounded size for the disk
 // strike directory or regular file before reading it in kernel context.
 constexpr bool garnet_watchdog_disk_dir_vnode_ok(

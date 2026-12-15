@@ -742,6 +742,54 @@ bool garnet_arm_boot_watchdog_once(IOService *owner) {
     return true;
 }
 
+bool garnet_recheck_boot_watchdog_after_mount(IOService *owner) {
+    ensure_driver_locks();
+    if (__atomic_load_n(&gWatchdogParkedThisBoot, __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+
+    uint32_t wdArg = 1u;
+    const bool wdBypass = PE_parse_boot_argn("garnet-watchdog", &wdArg, sizeof(wdArg)) && wdArg == 0u;
+    if (wdBypass) {
+        return true;
+    }
+
+    if (gWatchdogLock) IOLockLock(gWatchdogLock);
+    if (__atomic_load_n(&gWatchdogParkedThisBoot, __ATOMIC_ACQUIRE) != 0u) {
+        if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
+        return false;
+    }
+    const bool persistenceProven = (__atomic_load_n(&gWatchdogPersistenceProven, __ATOMIC_ACQUIRE) != 0u);
+    if (persistenceProven) {
+        if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
+        return true;
+    }
+    char sigSnap[kWatchdogSigMaxLen + 1u] {};
+    strlcpy(sigSnap, gWatchdogCurrentSig, sizeof(sigSnap));
+    if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
+
+    // Read disk strikes outside gWatchdogLock now that /Library/Application Support/Garnet
+    // is mounted; park before any PSP/GMC/SMU/MES/SDMA/VCN/DCN/Metal bring-up if >= threshold.
+    const uint32_t diskStrikes = read_watchdog_disk_strikes();
+    if (!garnet_watchdog_should_park_after_mount(false, false, diskStrikes)) {
+        return true;
+    }
+
+    if (gWatchdogLock) IOLockLock(gWatchdogLock);
+    __atomic_store_n(&gWatchdogParkedThisBoot, 1u, __ATOMIC_RELEASE);
+    if (gWatchdogLock) IOLockUnlock(gWatchdogLock);
+
+    if (owner) {
+        owner->setProperty("Garnet,Watchdog", "parked");
+        owner->setProperty("Garnet,WatchdogPersistence", "unproven");
+        owner->setProperty("Garnet,WatchdogCount", static_cast<uint64_t>(diskStrikes), 32);
+        owner->setProperty("Garnet,WatchdogFailCount", static_cast<uint64_t>(diskStrikes), 32);
+        if (sigSnap[0] != '\0') owner->setProperty("Garnet,WatchdogBuildSig", sigSnap);
+    }
+    RDNA4LOG("watchdog: parked after rootfs mount before PSP/GPU bring-up (diskStrikes=%u)", diskStrikes);
+    return false;
+}
+
 bool garnet_park_boot_watchdog_nvram(void) {
     __atomic_store_n(&gWatchdogParkedThisBoot, 1u, __ATOMIC_RELEASE);
     const uint32_t cur = read_watchdog_nvram_count();
@@ -1296,6 +1344,18 @@ bool GarnetDriver::start(IOService *provider) {
 
     garnet_boot_deadline_mark(kBootPhaseStagePsp);
     pspSosAlive = stagePSP();
+    if (garnet_boot_watchdog_is_parked()) {
+        RDNA4LOG("start: parked by post-mount boot watchdog before PSP/GPU/DCN bring-up");
+        garnet_webkit::uninstall();
+        unmapBars();
+        garnet_boot_deadline_disarm();
+        amdgpu::dma_mapper_teardown();
+        release_driver_slot(this);
+        gpuIndex = garnet_inst::kInvalidGpuIndex;
+        garnet_boot_cancel(this);
+        releaseBootHoldOnFail();
+        return false;
+    }
     const uint64_t tAfterPsp = core_now_ns();
 
     if (!assembleDeviceContext()) {

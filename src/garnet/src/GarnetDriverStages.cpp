@@ -7,6 +7,7 @@
 // / PSP re-init helpers.
 
 #include "GarnetDriver.hpp"
+#include "GarnetDriverInternal.hpp"
 
 #include <libkern/c++/OSData.h>
 #include <pexpert/pexpert.h>
@@ -279,6 +280,14 @@ bool GarnetDriver::stagePSP() {
         RDNA4LOG("psp: firmware load failed (status=%s source=%s)",
                  fwStatus ? fwStatus : "unknown", fwSource ? fwSource : "unknown");
         setProperty("PSP,Stage", "no-firmware");
+        return false;
+    }
+
+    // BootKC start() runs before /Library/Application Support/Garnet is mounted.
+    // Re-check emulated-NVRAM disk strikes now that fw_ensure_loaded() confirmed
+    // the volume is mounted, before touching PSP/GMC/SMU/MES/SDMA/VCN/DCN hardware.
+    if (!garnet_recheck_boot_watchdog_after_mount(this)) {
+        setProperty("PSP,Stage", "watchdog-parked");
         return false;
     }
 
